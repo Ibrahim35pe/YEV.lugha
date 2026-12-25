@@ -651,6 +651,7 @@ fn usage_text() -> String {
          \x20 yevc doc <file.yev>\n\
          \x20 yevc test <project-dir>\n\
          \x20 yevc publish <project-dir> <registry-dir> [--sign-key <file>]\n\
+         \x20 yevc registry serve <registry-dir> --port <n> --cert <chain.pem> --key <key.pem> [--max-requests <n>]\n\
          \x20 yevc add <project-dir> <name> <version>\n\
          \x20 yevc keygen <key-file>\n\
          \x20 yevc verify <package-dir>\n\
@@ -752,6 +753,7 @@ fn main() -> ExitCode {
         "profile" => return cmd_trace(rest, true),
         "debug" => return cmd_debug(rest),
         "publish" => return cmd_publish_args(rest),
+        "registry" => return cmd_registry(rest),
         "init" => return cmd_init(rest),
         "run" => return cmd_run(rest),
         "remove" => return cmd_remove(rest),
@@ -1668,6 +1670,81 @@ fn cmd_publish(project: &str, registry: &str, sign_key: Option<&str>) -> ExitCod
             let _ = std::fs::remove_dir_all(&staging);
             eprintln!("yevc: publish failed: {e}");
             ExitCode::from(2)
+        }
+    }
+}
+
+/// `yevc registry serve <registry-dir> --port <n> --cert <chain.pem>
+/// --key <key.pem> [--max-requests <n>]`: serve a snapshot of the
+/// registry over TLS 1.3 (std/https.yev). Clients use
+/// YEV_REGISTRY=https://host:port with YEV_REGISTRY_CA_FILE set to
+/// the issuing CA (or a system-trusted certificate).
+fn cmd_registry(rest: &[String]) -> ExitCode {
+    if rest.first().map(|a| a.as_str()) != Some("serve") {
+        return usage_error(
+            "`registry` takes `serve <registry-dir> --port <n> --cert <chain.pem> --key <key.pem> [--max-requests <n>]`",
+        );
+    }
+    let args = &rest[1..];
+    let mut registry: Option<&str> = None;
+    let mut port: Option<u16> = None;
+    let mut cert: Option<&str> = None;
+    let mut key: Option<&str> = None;
+    let mut max_requests: u64 = 0;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--port" | "--cert" | "--key" | "--max-requests" => {
+                let Some(value) = args.get(i + 1) else {
+                    return usage_error(&format!("`{}` takes a value", args[i]));
+                };
+                match args[i].as_str() {
+                    "--port" => {
+                        port = value.parse::<u16>().ok().filter(|p| *p > 0);
+                        if port.is_none() {
+                            return usage_error("--port takes a port number 1..=65535");
+                        }
+                    }
+                    "--cert" => cert = Some(value),
+                    "--key" => key = Some(value),
+                    _ => {
+                        max_requests = match value.parse::<u64>() {
+                            Ok(n) => n,
+                            Err(_) => {
+                                return usage_error("--max-requests takes a count");
+                            }
+                        };
+                    }
+                }
+                i += 2;
+            }
+            other if !other.starts_with('-') && registry.is_none() => {
+                registry = Some(other);
+                i += 1;
+            }
+            other => {
+                return usage_error(&format!(
+                    "unexpected argument `{other}` for `registry serve`"
+                ));
+            }
+        }
+    }
+    let (Some(registry), Some(port), Some(cert), Some(key)) = (registry, port, cert, key) else {
+        return usage_error(
+            "`registry serve` takes <registry-dir> --port <n> --cert <chain.pem> --key <key.pem>",
+        );
+    };
+    match tools::registry_serve_tls(
+        std::path::Path::new(registry),
+        port,
+        std::path::Path::new(cert),
+        std::path::Path::new(key),
+        max_requests,
+    ) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("yevc: registry serve: {e}");
+            ExitCode::from(1)
         }
     }
 }

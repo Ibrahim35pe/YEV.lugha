@@ -1,0 +1,317 @@
+// YEV standard library: HTTPS client fetch and TLS file
+// server (written in YEV), over std/tls.yev + std/http.yev.
+//
+// This is the layer the package registry runs on: `yevc`
+// fetches https:// registries through https_get_raw (with
+// full certificate verification against caller-supplied
+// trust anchors -- there is no skip-verify mode) and
+// `yevc registry serve` serves a registry snapshot through
+// https_serve_files. Both are also usable directly.
+//
+// Limits, stated plainly: one request per connection
+// (Connection: close), GET/HEAD only on the server, request
+// headers capped at 64 KiB, responses capped at 64 MiB on
+// the client, no redirects (the caller decides), no
+// compression. The server serves files under a document
+// root only: percent-decoded path segments that are empty,
+// "." or "..", or contain a backslash or NUL, are refused,
+// so a request cannot escape the root.
+
+import "tls.yev";
+import "http.yev";
+
+const HTTPS_MAX_RESPONSE: Int = 67108864;
+const HTTPS_MAX_REQUEST: Int = 65536;
+
+// One HTTPS GET. `dial_host` is what tcp_connect dials
+// ("localhost" or a dotted IPv4 literal; resolve names with
+// std/dns.yev first), `server_name` is used for SNI and
+// certificate hostname verification, `ca_pem` holds the
+// trust anchors, `path` is the request target, and
+// `host_header` is sent verbatim as the Host header.
+// Returns the raw HTTP response (status line, headers and
+// body) so the caller keeps full control of status and
+// redirect handling. Any TLS or transport failure is Err.
+fn https_get_raw(dial_host: &String, port: Int,
+        server_name: &String, ca_pem: &String, path: &String,
+        host_header: &String) -> Result<String, String> {
+    var result = tls_connect(dial_host, port, server_name,
+        ca_pem, &"");
+    var conn = match result {
+        Ok(connected) => connected,
+        Err(reason) => {
+            return Result::Err(reason);
+        }
+    };
+    let request = "GET " + path + " HTTP/1.1\r\nHost: "
+        + host_header + "\r\nUser-Agent: yev-https\r\n"
+        + "Accept: application/json, */*\r\n"
+        + "Connection: close\r\n\r\n";
+    if !tls_send(&mut conn, &request) {
+        let problem = tls_last_error(&conn);
+        tls_close(&mut conn);
+        return Result::Err("HTTPS send failed: " + problem);
+    }
+    var chunks: List<String> = [];
+    var total = 0;
+    var joined = "";
+    var header_done = false;
+    var body_needed = 0 - 1;
+    var done = false;
+    while !done {
+        let chunk = tls_recv(&mut conn);
+        if chunk.len() == 0 {
+            done = true;
+        } else {
+            total = total + chunk.len();
+            if total > HTTPS_MAX_RESPONSE {
+                tls_close(&mut conn);
+                return Result::Err(
+                    "HTTPS response over the 64 MiB limit");
+            }
+            chunks.push(chunk);
+            if !header_done {
+                joined = http_join_chunks(&chunks);
+                let header_end = http_header_end(&joined);
+                if header_end >= 0 {
+                    header_done = true;
+                    let length = http_content_length(&joined);
+                    if length >= 0 {
+                        body_needed = header_end + length;
+                    }
+                }
+            }
+            if body_needed >= 0 && total >= body_needed {
+                done = true;
+            }
+        }
+    }
+    let problem = tls_last_error(&conn);
+    tls_close(&mut conn);
+    if total == 0 {
+        if problem.len() > 0 {
+            return Result::Err("HTTPS receive failed: " + problem);
+        }
+        return Result::Err("HTTPS server closed without a response");
+    }
+    if body_needed >= 0 && total < body_needed {
+        return Result::Err(
+            "HTTPS response closed early: got " + to_string(total)
+            + " of " + to_string(body_needed) + " bytes");
+    }
+    return Result::Ok(http_join_chunks(&chunks));
+}
+
+// Percent-decode one path segment; "" when malformed. A
+// decoded segment containing '/' or '\' or NUL is refused
+// by the caller, so %2f cannot smuggle a separator.
+fn https_decode_segment(segment: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < segment.len() {
+        let b = segment.byte_at(i);
+        if b == 37 {
+            if i + 2 >= segment.len() {
+                return "";
+            }
+            let hi = http_hex_digit(segment.byte_at(i + 1));
+            let lo = http_hex_digit(segment.byte_at(i + 2));
+            if hi < 0 || lo < 0 {
+                return "";
+            }
+            out = out + byte_string(hi * 16 + lo);
+            i = i + 3;
+        } else {
+            out = out + byte_string(b);
+            i = i + 1;
+        }
+    }
+    return out;
+}
+// Map a request path to a file under `docroot`, or "" when
+// the path is unsafe or names the root itself.
+fn https_docroot_path(docroot: &String,
+        path: &String) -> String {
+    if path.len() == 0 || path.byte_at(0) != 47 {
+        return "";
+    }
+    var out = docroot.slice(0, docroot.len());
+    var i = 1;
+    var segments = 0;
+    while i <= path.len() {
+        var end = i;
+        while end < path.len() && path.byte_at(end) != 47 {
+            end = end + 1;
+        }
+        let raw_segment = path.slice(i, end);
+        let segment = https_decode_segment(&raw_segment);
+        if segment.len() == 0 || &segment == &"."
+            || &segment == &".." {
+            return "";
+        }
+        var j = 0;
+        while j < segment.len() {
+            let b = segment.byte_at(j);
+            if b == 47 || b == 92 || b == 0 {
+                return "";
+            }
+            j = j + 1;
+        }
+        out = out + "/" + segment;
+        segments = segments + 1;
+        i = end + 1;
+    }
+    if segments == 0 {
+        return "";
+    }
+    return out;
+}
+fn https_content_type(path: &String) -> String {
+    if path.ends_with(&".json") {
+        return "application/json";
+    }
+    if path.ends_with(&".yev") || path.ends_with(&".toml")
+        || path.ends_with(&".md") || path.ends_with(&".txt") {
+        return "text/plain; charset=utf-8";
+    }
+    return "application/octet-stream";
+}
+// Serve one accepted TLS connection: read the request
+// headers, answer one GET/HEAD from the document root.
+fn https_serve_one(conn: &mut TlsClient,
+        docroot: &String) -> Unit {
+    var chunks: List<String> = [];
+    var total = 0;
+    var request = "";
+    var complete = false;
+    while !complete && total <= HTTPS_MAX_REQUEST {
+        let chunk = tls_recv(&mut conn);
+        if chunk.len() == 0 {
+            complete = true;
+        } else {
+            total = total + chunk.len();
+            chunks.push(chunk);
+            request = http_join_chunks(&chunks);
+            if http_header_end(&request) >= 0 {
+                complete = true;
+            }
+        }
+    }
+    if total > HTTPS_MAX_REQUEST {
+        tls_send(&mut conn, &http_response(431,
+            &"text/plain", &"request headers too large\n"));
+        tls_close(&mut conn);
+        return;
+    }
+    let method = http_request_method(&request);
+    let path = http_request_path(&request);
+    if method.len() == 0 || path.len() == 0 {
+        tls_send(&mut conn, &http_response(400,
+            &"text/plain", &"malformed request\n"));
+        tls_close(&mut conn);
+        return;
+    }
+    if &method != &"GET" && &method != &"HEAD" {
+        tls_send(&mut conn, &http_response(405,
+            &"text/plain",
+            &"only GET and HEAD are supported\n"));
+        tls_close(&mut conn);
+        return;
+    }
+    let file_path = https_docroot_path(docroot, &path);
+    if file_path.len() == 0 {
+        tls_send(&mut conn, &http_response(404,
+            &"text/plain", &"not found\n"));
+        tls_close(&mut conn);
+        return;
+    }
+    var body = "";
+    var found = true;
+    match read_file(&file_path) {
+        Ok(content) => {
+            body = content;
+        },
+        Err(e) => {
+            found = false;
+        }
+    };
+    if !found {
+        // Index convention: GET /packages/{name} is served
+        // from packages/{name}.json when the exact path is a
+        // directory of versions (the registry layout).
+        let index_path = file_path + ".json";
+        match read_file(&index_path) {
+            Ok(content) => {
+                body = content;
+                found = true;
+            },
+            Err(e) => {
+                found = false;
+            }
+        };
+    }
+    if !found {
+        tls_send(&mut conn, &http_response(404,
+            &"text/plain", &"not found\n"));
+        tls_close(&mut conn);
+        return;
+    }
+    if &method == &"HEAD" {
+        let headers = "HTTP/1.1 200 OK\r\nContent-Type: "
+            + https_content_type(&file_path)
+            + "\r\nContent-Length: " + to_string(body.len())
+            + "\r\nConnection: close\r\n\r\n";
+        tls_send(&mut conn, &headers);
+    } else {
+        tls_send(&mut conn, &http_response(200,
+            &https_content_type(&file_path), &body));
+    }
+    tls_close(&mut conn);
+}
+// Serve files under `docroot` over TLS on `port`, one
+// request per connection. `max_requests` bounds how many
+// connections are served (0 means serve forever); the
+// return value is how many were served. Credentials are
+// validated before listening, so a bad certificate/key
+// pair is an immediate Err, not a first-connection failure.
+// A connection whose handshake fails is counted and
+// serving continues with the next one.
+fn https_serve_files(port: Int, docroot: &String,
+        cert_chain_pem: &String, private_key_pem: &String,
+        max_requests: Int) -> Result<Int, String> {
+    let credentials = tls_load_server_credentials(
+        cert_chain_pem, private_key_pem);
+    if credentials.error.len() > 0 {
+        return Result::Err(credentials.error.slice(0,
+            credentials.error.len()));
+    }
+    let listener = tcp_listen(port);
+    if listener < 0 {
+        return Result::Err("TCP listen failed on port "
+            + to_string(port));
+    }
+    var served = 0;
+    while max_requests == 0 || served < max_requests {
+        let fd = tcp_accept(listener);
+        if fd < 0 {
+            tcp_close(listener);
+            return Result::Err("TCP accept failed");
+        }
+        served = served + 1;
+        var result = tls_accept(fd, cert_chain_pem,
+            private_key_pem, &"");
+        match result {
+            Ok(accepted) => {
+                var conn = accepted;
+                https_serve_one(&mut conn, docroot);
+            },
+            Err(reason) => {
+                // Handshake failure (bad client, plain HTTP
+                // probe, ...): tls_accept already closed the
+                // socket. Keep serving.
+            }
+        };
+    }
+    tcp_close(listener);
+    return Result::Ok(served);
+}

@@ -31,6 +31,31 @@
 //     names/types, `let ... else` refutability and else-block
 //     divergence, bindings not visible in else branches, and
 //     non-Copy bindings out of a borrowed scrutinee (E201);
+//   * contracts: `requires`/`ensures` clauses are Bool, see the
+//     parameters (ensures also `result`); `old(...)` only in
+//     ensures; no clauses on lazy generators, actor handlers or
+//     trait implementations; a parameter named `result`
+//     conflicts with ensures;
+//   * generators: eager `generator fn` returns List<T>, lazy
+//     returns Generator<T>; `yield`/`yield from` only directly
+//     in a generator body with matching element type (yield
+//     from a List needs Copy elements, from a Generator any),
+//     no returning a value or tail value, no borrowed
+//     parameters on a lazy generator; Generator methods
+//     next/take/collect/close/is_closed and for-each;
+//   * actors: fields/handlers, `self: &Self`/`&mut Self`
+//     handlers with owned message parameters, reserved
+//     generated names, tell (Unit handler -> Bool) vs ask
+//     (T handler -> T) handle calls, `Name::spawn(capacity,
+//     fields...) -> (Name, Task<State>)`, generated
+//     stop/is_stopped/mailbox_len/mailbox_capacity, state
+//     fields readable on the joined state but actor fields
+//     not readable through the handle;
+//   * cancellation: CancelToken (Copy), cancel_token(),
+//     cancel/is_cancelled, sleep_cancellable,
+//     spawn_cancellable, Channel recv_cancellable /
+//     send_cancellable; builtin Generator/CancelToken methods
+//     cannot be redefined (impl may add others);
 //   * simple ownership: use after move (owned non-copy value passed
 //     to an owned parameter, bound by let/var, assigned or
 //     returned), &mut+& borrow conflict within one call, returning
@@ -121,7 +146,7 @@ fn is_keyword(word: &String) -> Bool {
 }
 
 fn is_reserved_later(word: &String) -> Bool {
-    return word == "async" || word == "await" || word == "actor"
+    return word == "async" || word == "await"
         || word == "module" || word == "pub" || word == "unsafe"
         || word == "throws" || word == "try";
 }
@@ -413,7 +438,7 @@ fn lex_at(src: &String, pos: Int) -> Tok {
         if is_reserved_later(&word) {
             var msg: String = "`";
             msg = msg + &word;
-            msg = msg + "` is reserved for a later YEV version";
+            msg = msg + "` is not supported by the self-hosted checker yet";
             return Tok { kind: K_EOF, text: "", start: start,
                          end: die_lex_int(src, start, &msg) };
         }
@@ -616,6 +641,27 @@ fn eat(src: &String, pos: Int, text: &String) -> Int {
         if bytes_match(src, start, &">>") {
             return start + 1;
         }
+    }
+    return pos;
+}
+
+// Contextual words (`generator`, `lazy`, `actor`, `yield`,
+// `requires`, `ensures`) lex as plain identifiers.
+// Byte-compare, no token allocation: this runs on every
+// statement (yield check) and item, and allocating a Tok
+// each time OOMs the arena on large files.
+fn at_word(src: &String, pos: Int, word: &String) -> Bool {
+    let start: Int = skip_space(src, pos);
+    if !bytes_match(src, start, word) {
+        return false;
+    }
+    let after: Int = start + word.len();
+    return after >= src.len() || !is_alnum(src.byte_at(after));
+}
+
+fn eat_word(src: &String, pos: Int, word: &String) -> Int {
+    if at_word(src, pos, word) {
+        return skip_space(src, pos) + word.len();
     }
     return pos;
 }
@@ -981,6 +1027,8 @@ struct Checker {
     var_payloads: List<String>,
     meth_owners: List<String>,
     meth_names: List<String>,
+    handler_owners: List<String>,
+    handler_names: List<String>,
     meth_sigs: List<String>,
     meth_tparams: List<String>,
     const_names: List<String>,
@@ -1015,6 +1063,11 @@ struct Checker {
     last_was_moved: Int,
     loop_labels: List<String>,
     pat_borrowed: Int,
+    gen_kind: Int,
+    gen_elem: String,
+    in_ensures: Int,
+    in_requires: Int,
+    last_block_had_tail: Int,
     chain_bares: List<String>,
     chain_bare_tys: List<String>,
     last_block_diverges: Int,
@@ -1030,6 +1083,7 @@ fn new_checker() -> Checker {
         field_owners: [], field_names: [], field_types: [],
         var_owners: [], var_names: [], var_payloads: [],
         meth_owners: [], meth_names: [], meth_sigs: [], meth_tparams: [],
+        handler_owners: [], handler_names: [],
         const_names: [], const_types: [],
         loc_names: [], loc_types: [], loc_mut: [], loc_moved: [],
         visited: [], tparams: [],
@@ -1042,6 +1096,8 @@ fn new_checker() -> Checker {
         last_place: 0, last_borrow_mut: 0,
         suppress_moved: 0, last_was_moved: 0,
         loop_labels: [], pat_borrowed: 0,
+        gen_kind: 0, gen_elem: "?", in_ensures: 0, in_requires: 0,
+        last_block_had_tail: 0,
         chain_bares: [], chain_bare_tys: [],
         last_block_diverges: 0, last_stmt_diverges: 0,
         expr_diverges: 0,
@@ -1493,6 +1549,15 @@ fn is_copy_type(c: &Checker, t_in: &String) -> Bool {
     if is_ref_type(&t) {
         return true;
     }
+    if str_eq(&t, &"CancelToken") {
+        return true;
+    }
+    // An actor handle is Copy (copies share the mailbox); a
+    // Generator is not (moving it transfers the producer).
+    let tidx: Int = find_in(&c.type_names, &t);
+    if tidx >= 0 && str_eq(&c.type_kinds[tidx], &"actor") {
+        return true;
+    }
     let head: String = type_head(&t);
     if str_eq(&head, &"fn-type") {
         return true;
@@ -1527,8 +1592,18 @@ fn validate_type(c: &Checker, src: &String, pos: Int,
     if is_bare_type(t) {
         if str_eq(t, &"Int") || str_eq(t, &"Bool") || str_eq(t, &"Float")
             || str_eq(t, &"String") || str_eq(t, &"Unit")
+            || str_eq(t, &"CancelToken")
             || str_eq(t, &"?") {
             return pos;
+        }
+        if str_eq(t, &"Generator") || str_eq(t, &"Channel")
+            || str_eq(t, &"Task") {
+            var msg: String = "`";
+            msg = msg + t;
+            msg = msg + "` needs a type argument, e.g. `";
+            msg = msg + t;
+            msg = msg + "<Int>`";
+            return die_sem_int(src, pos, &"E102", &msg);
         }
         if str_eq(t, &"Self") {
             if c.allow_self == 1 || c.cur_self.len() > 0 {
@@ -1559,6 +1634,7 @@ fn validate_type(c: &Checker, src: &String, pos: Int,
         }
         let name: String = dup(&args[0]);
         if !str_eq(&name, &"Task") && !str_eq(&name, &"Channel")
+            && !str_eq(&name, &"Generator")
             && find_in(&c.type_names, &name) < 0
             && c.unknown_import == 0 {
             var msg: String = "unknown generic type `";
@@ -1769,7 +1845,10 @@ fn is_builtin_name(name: &String) -> Bool {
         || str_eq(name, &"tcp_accept") || str_eq(name, &"tcp_send")
         || str_eq(name, &"tcp_recv") || str_eq(name, &"tcp_close")
         || str_eq(name, &"spawn")
-        || str_eq(name, &"channel");
+        || str_eq(name, &"channel")
+        || str_eq(name, &"cancel_token")
+        || str_eq(name, &"sleep_cancellable")
+        || str_eq(name, &"spawn_cancellable");
 }
 
 fn skip_block(src: &String, pos: Int) -> Int {
@@ -1870,10 +1949,28 @@ fn tparam_bounds(encoded: &String) -> List<String> {
     return split_char(&parts[1], 44);
 }
 
-// fn header up to (not including) the body block.
-// Res text: name "\n" tparams-encoded "\n" param-names-csv "\n" sig
+// fn header up to (not including) contract clauses or the
+// body block. `generator fn` / `lazy generator fn` prefixes
+// are recognised; the written return type is the element
+// type and the signature return is List<T> / Generator<T>.
+// Res text: name "\n" tparams-encoded "\n" param-names-csv
+// "\n" sig "\n" gen-kind (0/1/2) "\n" elem-type
 fn parse_fn_header(src: &String, pos: Int) -> Res {
-    var p: Int = expect(src, pos, &"fn");
+    var p: Int = pos;
+    var gen: Int = 0;
+    if at_word(src, p, &"lazy") {
+        p = eat_word(src, p, &"lazy");
+        if !at_word(src, p, &"generator") {
+            return Res { text: "", pos: expected_die(
+                src, p, &"`generator` after `lazy`") };
+        }
+        p = eat_word(src, p, &"generator");
+        gen = 2;
+    } else if at_word(src, p, &"generator") {
+        p = eat_word(src, p, &"generator");
+        gen = 1;
+    }
+    p = expect(src, p, &"fn");
     var name_r: Res = expect_ident(src, p);
     p = name_r.pos;
     var tp_r: Res = parse_tparams(src, p, true, &"fn");
@@ -1903,6 +2000,12 @@ fn parse_fn_header(src: &String, pos: Int) -> Res {
     p = expect(src, p, &"->");
     var ret_r: Res = parse_type(src, p, 1);
     p = ret_r.pos;
+    var sig_ret: String = dup(&ret_r.text);
+    if gen == 1 {
+        sig_ret = "(List " + ret_r.text + ")";
+    } else if gen == 2 {
+        sig_ret = "(generic Generator " + ret_r.text + ")";
+    }
     var out: String = dup(&name_r.text);
     out = out + "\n";
     out = out + tp_r.text;
@@ -1911,8 +2014,47 @@ fn parse_fn_header(src: &String, pos: Int) -> Res {
     out = out + "\n";
     out = out + join_strs(&param_types, &";");
     out = out + ">";
+    out = out + sig_ret;
+    out = out + "\n";
+    out = out + int_to_string(gen);
+    out = out + "\n";
     out = out + ret_r.text;
     return Res { text: out, pos: p };
+}
+
+// Step over contract clauses without checking them (register
+// pass; check_fn checks them with parameters in scope).
+fn skip_contract_clauses(c: &mut Checker, src: &String,
+                         pos: Int) -> Int {
+    var p: Int = pos;
+    while at_word(src, p, &"requires")
+        || at_word(src, p, &"ensures") {
+        p = peek(src, p).end;
+        let saved_checking: Int = c.checking;
+        c.checking = 0;
+        var clause_r: Res = parse_expr(c, src, p, true, 1);
+        p = clause_r.pos;
+        c.checking = saved_checking;
+    }
+    return p;
+}
+
+fn die_if_clauses(src: &String, pos: Int, msg: &String) -> Int {
+    if at_word(src, pos, &"requires")
+        || at_word(src, pos, &"ensures") {
+        return die_sem_int(src, pos, &"E002", msg);
+    }
+    return pos;
+}
+
+fn header_gen_kind(parts: &List<String>) -> Int {
+    if parts.len() > 4 && str_eq(&parts[4], &"1") {
+        return 1;
+    }
+    if parts.len() > 4 && str_eq(&parts[4], &"2") {
+        return 2;
+    }
+    return 0;
 }
 
 fn header_parts(encoded: &String) -> List<String> {
@@ -1961,6 +2103,23 @@ fn register_method(c: &mut Checker, src: &String, pos: Int,
                    owner: &String, header: &String) -> Int {
     let parts: List<String> = header_parts(header);
     let name: String = dup(&parts[0]);
+    if str_eq(owner, &"Generator")
+        && (str_eq(&name, &"next") || str_eq(&name, &"take")
+            || str_eq(&name, &"collect") || str_eq(&name, &"close")
+            || str_eq(&name, &"is_closed")) {
+        var msg: String = "method `";
+        msg = msg + &name;
+        msg = msg + "` is a builtin of `Generator` and cannot be redefined";
+        return die_sem_int(src, pos, &"E101", &msg);
+    }
+    if str_eq(owner, &"CancelToken")
+        && (str_eq(&name, &"cancel")
+            || str_eq(&name, &"is_cancelled")) {
+        var msg: String = "method `";
+        msg = msg + &name;
+        msg = msg + "` is a builtin of `CancelToken` and cannot be redefined";
+        return die_sem_int(src, pos, &"E101", &msg);
+    }
     if find_method(c, owner, &name) >= 0 {
         var msg: String = "duplicate method `";
         msg = msg + &name;
@@ -2038,6 +2197,126 @@ fn normalize_path(path: &String) -> String {
     return joined;
 }
 
+// Validate an actor handler header: reserved generated
+// names, `self: &Self`/`&mut Self` first, owned message
+// parameters, plain fn only.
+fn validate_actor_handler(c: &mut Checker, src: &String,
+                          pos: Int, header: &String) -> Int {
+    let parts: List<String> = header_parts(header);
+    let name: String = dup(&parts[0]);
+    if str_eq(&name, &"stop") || str_eq(&name, &"is_stopped")
+        || str_eq(&name, &"mailbox_len")
+        || str_eq(&name, &"mailbox_capacity")
+        || str_eq(&name, &"spawn") {
+        var msg: String = "`";
+        msg = msg + &name;
+        msg = msg + "` is generated for every actor handle; rename this handler";
+        return die_sem_int(src, pos, &"E002", &msg);
+    }
+    if header_gen_kind(&parts) > 0 {
+        return die_sem_int(src, pos, &"E002",
+            &"an actor method cannot be a `generator fn` or `lazy generator fn`; the handler runs on the actor thread and replies with its return value");
+    }
+    let param_names: List<String> = split_char(&parts[2], 44);
+    let params: List<String> = sig_params(&parts[3]);
+    if param_names.len() == 0
+        || !str_eq(&param_names[0], &"self")
+        || params.len() == 0
+        || (!str_eq(&params[0], &"(& Self)")
+            && !str_eq(&params[0], &"(&mut Self)")) {
+        var msg: String = "actor method `";
+        msg = msg + &name;
+        msg = msg + "` must take `self: &Self` (read state) or `self: &mut Self` (mutate state) as its first parameter";
+        return die_sem_int(src, pos, &"E002", &msg);
+    }
+    var i: Int = 1;
+    while i < params.len() {
+        if is_ref_type(&params[i]) {
+            var msg: String = "actor method parameter `";
+            if i < param_names.len() {
+                msg = msg + &param_names[i];
+            }
+            msg = msg + "` cannot be a reference: the message crosses to the actor thread, so pass an owned value";
+            return die_sem_int(src, pos, &"E002", &msg);
+        }
+        i = i + 1;
+    }
+    return pos;
+}
+
+// Register `actor Name { fields, handlers }`: the handle
+// type (kind "actor"), its fields (readable only via `self`
+// inside handlers), handler methods, and the synthetic final
+// state type `$Name$State` whose fields mirror the actor's.
+fn register_actor(c: &mut Checker, src: &String, pos: Int,
+                  item_pos: Int) -> Int {
+    var p: Int = eat_word(src, pos, &"actor");
+    var name_r: Res = expect_ident(src, p);
+    p = name_r.pos;
+    let owner: String = dup(&name_r.text);
+    if at_text(src, p, &"<") {
+        var msg: String = "generic actors are not supported yet: write `actor ";
+        msg = msg + &owner;
+        msg = msg + " { ... }` with concrete field types";
+        return die_sem_int(src, pos, &"E002", &msg);
+    }
+    register_type(c, src, item_pos, dup(&owner), "actor", "", "");
+    var state_name: String = "$";
+    state_name = state_name + &owner;
+    state_name = state_name + "$State";
+    register_type(c, src, item_pos, dup(&state_name), "struct",
+                  "", "");
+    p = expect(src, p, &"{");
+    while !at_text(src, p, &"}") {
+        if at_text(src, p, &"fn") || at_word(src, p, &"generator")
+            || at_word(src, p, &"lazy") {
+            var header_r: Res = parse_fn_header(src, p);
+            p = header_r.pos;
+            validate_actor_handler(c, src, item_pos,
+                                   &header_r.text);
+            register_method(c, src, item_pos, &owner,
+                            &header_r.text);
+            let parts: List<String> =
+                header_parts(&header_r.text);
+            c.handler_owners.push(dup(&owner));
+            c.handler_names.push(dup(&parts[0]));
+            die_if_clauses(src, p,
+                &"contract clauses (`requires`/`ensures`) are not supported on actor methods; check inside the handler body");
+            p = skip_contract_clauses(c, src, p);
+            p = skip_block(src, p);
+        } else {
+            var field_r: Res = expect_ident(src, p);
+            p = field_r.pos;
+            p = expect(src, p, &":");
+            var type_r: Res = parse_type(src, p, 1);
+            p = type_r.pos;
+            register_field(c, src, item_pos, &owner,
+                           dup(&field_r.text), dup(&type_r.text));
+            register_field(c, src, item_pos, &state_name,
+                           dup(&field_r.text), dup(&type_r.text));
+            let comma_end: Int = eat(src, p, &",");
+            if comma_end != p {
+                p = comma_end;
+            }
+        }
+    }
+    p = expect(src, p, &"}");
+    return p;
+}
+
+fn is_actor_handler(c: &Checker, owner: &String,
+                    name: &String) -> Bool {
+    var i: Int = 0;
+    while i < c.handler_names.len() {
+        if str_eq(&c.handler_owners[i], owner)
+            && str_eq(&c.handler_names[i], name) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
 fn register_program(c: &mut Checker, src: &String,
                     path: &String) -> Int {
     var p: Int = 0;
@@ -2076,11 +2355,21 @@ fn register_program(c: &mut Checker, src: &String,
                     register_program(c, &imported, &resolved);
                 }
             }
-        } else if at_text(src, p, &"fn") {
+        } else if at_text(src, p, &"fn")
+            || at_word(src, p, &"generator")
+            || at_word(src, p, &"lazy") {
             var header_r: Res = parse_fn_header(src, p);
             p = header_r.pos;
             register_fn(c, src, item_pos, &header_r.text);
+            if header_gen_kind(&header_parts(&header_r.text)) == 2 {
+                die_if_clauses(src, p,
+                    &"contract clauses (`requires`/`ensures`) are not supported on `lazy generator fn`; check inside the body");
+            }
+            p = skip_contract_clauses(c, src, p);
             p = skip_block(src, p);
+        } else if at_word(src, p, &"actor")
+            && peek_n(src, p, 1).kind == K_IDENT {
+            p = register_actor(c, src, p, item_pos);
         } else if at_text(src, p, &"struct") {
             p = expect(src, p, &"struct");
             var name_r: Res = expect_ident(src, p);
@@ -2202,6 +2491,7 @@ fn register_program(c: &mut Checker, src: &String,
                 p = header_r.pos;
                 register_method(c, src, item_pos, &owner,
                                 &header_r.text);
+                p = skip_contract_clauses(c, src, p);
                 p = skip_block(src, p);
             }
             p = expect(src, p, &"}");
@@ -2235,11 +2525,14 @@ fn register_program(c: &mut Checker, src: &String,
                           "", "");
             p = expect(src, p, &"{");
             while !at_text(src, p, &"}") {
-                if at_text(src, p, &"fn") {
+                if at_text(src, p, &"fn")
+                    || at_word(src, p, &"generator")
+                    || at_word(src, p, &"lazy") {
                     var header_r: Res = parse_fn_header(src, p);
                     p = header_r.pos;
                     register_method(c, src, item_pos, &owner,
                                     &header_r.text);
+                    p = skip_contract_clauses(c, src, p);
                     p = skip_block(src, p);
                 } else {
                     var field_r: Res = expect_ident(src, p);
@@ -3015,6 +3308,54 @@ fn builtin_call_type(c: &mut Checker, src: &String, pos: Int,
         arity_check(c, src, pos, 1, &what);
         return "(generic Channel ?)";
     }
+    if str_eq(name, &"old") {
+        if c.checking == 1 && c.in_requires == 1 {
+            die_sem_int(src, pos, &"E002",
+                &"`old(...)` is only allowed in `ensures`; in `requires` the value is already the entry value");
+        }
+        if c.checking == 1 && c.in_ensures == 0 {
+            die_sem_int(src, pos, &"E101",
+                &"unknown function `old`");
+        }
+        arity_check(c, src, pos, 1, &what);
+        if arg_types.len() == 1 {
+            return dup(&arg_types[0]);
+        }
+        return "?";
+    }
+    if str_eq(name, &"cancel_token") {
+        arity_check(c, src, pos, 0, &what);
+        return "CancelToken";
+    }
+    if str_eq(name, &"sleep_cancellable") {
+        arity_check(c, src, pos, 2, &what);
+        if arg_types.len() == 2 {
+            expect_compat(c, src, pos, &"CancelToken",
+                          &arg_types[0],
+                          &"`sleep_cancellable` token");
+            expect_compat(c, src, pos, &"Int", &arg_types[1],
+                          &"`sleep_cancellable` milliseconds");
+        }
+        return "Bool";
+    }
+    if str_eq(name, &"spawn_cancellable") {
+        arity_check(c, src, pos, 2, &what);
+        if arg_types.len() == 2 {
+            expect_compat(c, src, pos, &"CancelToken",
+                          &arg_types[0],
+                          &"`spawn_cancellable` token");
+            if str_eq(&type_head(&arg_types[1]), &"fn-type") {
+                let args: List<String> = type_args(&arg_types[1]);
+                if args.len() == 2 {
+                    var out: String = "(generic Task (Option ";
+                    out = out + &args[1];
+                    out = out + "))";
+                    return out;
+                }
+            }
+        }
+        return "(generic Task (Option ?))";
+    }
     if str_eq(name, &"spawn") {
         arity_check(c, src, pos, 1, &what);
         if c.arg_types.len() == 1
@@ -3230,7 +3571,86 @@ fn method_call_type(c: &mut Checker, src: &String, pos: Int,
             arity_check(c, src, pos, 0, &what);
             return "Unit";
         }
+        if str_eq(method, &"recv_cancellable") {
+            arity_check(c, src, pos, 1, &what);
+            if arg_types.len() == 1 {
+                expect_compat(c, src, pos, &"CancelToken",
+                              &arg_types[0],
+                              &"`recv_cancellable` token");
+            }
+            return "(Option " + elem + ")";
+        }
+        if str_eq(method, &"send_cancellable") {
+            arity_check(c, src, pos, 2, &what);
+            if arg_types.len() == 2 {
+                expect_compat(c, src, pos, &"CancelToken",
+                              &arg_types[0],
+                              &"`send_cancellable` token");
+                expect_compat(c, src, pos, &elem, &arg_types[1],
+                              &"`send_cancellable` value");
+                maybe_move(c, &arg_bares[1], &arg_types[1]);
+            }
+            return "(Result Unit " + elem + ")";
+        }
         return "?";
+    }
+    if str_eq(&owner, &"Generator") {
+        let gargs: List<String> = generic_args_of(&recv);
+        let elem: String = if gargs.len() == 1 { dup(&gargs[0]) }
+                           else { "?" };
+        if str_eq(method, &"next") {
+            arity_check(c, src, pos, 0, &what);
+            check_mut_receiver(c, src, pos, recv_place,
+                               recv_type, &what);
+            return "(Option " + elem + ")";
+        }
+        if str_eq(method, &"take") {
+            arity_check(c, src, pos, 1, &what);
+            if arg_types.len() == 1 {
+                expect_compat(c, src, pos, &"Int", &arg_types[0],
+                              &"`take` count");
+            }
+            if recv_bare.len() > 0 {
+                mark_moved(c, recv_bare);
+            }
+            return "(List " + elem + ")";
+        }
+        if str_eq(method, &"collect") {
+            arity_check(c, src, pos, 0, &what);
+            if recv_bare.len() > 0 {
+                mark_moved(c, recv_bare);
+            }
+            return "(List " + elem + ")";
+        }
+        if str_eq(method, &"close")
+            || str_eq(method, &"is_closed") {
+            arity_check(c, src, pos, 0, &what);
+            return "Bool";
+        }
+        // Fall through: impl Generator may add methods.
+    }
+    if str_eq(&recv, &"CancelToken") {
+        if str_eq(method, &"cancel")
+            || str_eq(method, &"is_cancelled") {
+            arity_check(c, src, pos, 0, &what);
+            return "Bool";
+        }
+        // Fall through: impl CancelToken may add methods.
+    }
+    let owner_idx: Int = find_in(&c.type_names, &owner);
+    let owner_is_actor: Bool = owner_idx >= 0
+        && str_eq(&c.type_kinds[owner_idx], &"actor");
+    if owner_is_actor && !str_eq(recv_bare, &"self") {
+        if str_eq(method, &"stop")
+            || str_eq(method, &"is_stopped") {
+            arity_check(c, src, pos, 0, &what);
+            return "Bool";
+        }
+        if str_eq(method, &"mailbox_len")
+            || str_eq(method, &"mailbox_capacity") {
+            arity_check(c, src, pos, 0, &what);
+            return "Int";
+        }
     }
     let midx: Int = find_method(c, &owner, method);
     if midx >= 0 {
@@ -3242,7 +3662,12 @@ fn method_call_type(c: &mut Checker, src: &String, pos: Int,
             if str_eq(&params[0], &"Self") {
                 self_owned = true;
             }
-            if starts_with(&params[0], &"(&mut ") {
+            if starts_with(&params[0], &"(&mut ")
+                && !(owner_is_actor
+                     && is_actor_handler(c, &owner, method)
+                     && !str_eq(recv_bare, &"self")) {
+                // A tell through an actor handle needs no
+                // mutable receiver: the mailbox serialises.
                 check_mut_receiver(c, src, pos, recv_place,
                                    recv_type, &what);
             }
@@ -3275,7 +3700,7 @@ fn method_call_type(c: &mut Checker, src: &String, pos: Int,
                                    &subst_values);
             i = i + 1;
         }
-        let ret: String = subst_type(&sig_ret(&sig), &subst_names,
+        var ret: String = subst_type(&sig_ret(&sig), &subst_names,
                                      &subst_values);
         let encoded: String = check_args(c, src, pos, &params,
                                          &tparam_names(&mtparams),
@@ -3283,6 +3708,14 @@ fn method_call_type(c: &mut Checker, src: &String, pos: Int,
         if self_owned && recv_bare.len() > 0
             && !is_copy_type(c, &recv) {
             mark_moved(c, recv_bare);
+        }
+        if owner_is_actor && !str_eq(recv_bare, &"self")
+            && is_actor_handler(c, &owner, method)
+            && str_eq(&ret, &"Unit") {
+            // Tell: a Unit handler returns Bool through the
+            // handle (enqueued, or dropped when stopped). An
+            // ask (T handler) returns T unchanged.
+            ret = "Bool";
         }
         return subst_from_encoded(&ret, &encoded);
     }
@@ -3362,6 +3795,28 @@ fn constructor_type(c: &mut Checker, src: &String, pos: Int,
             i = i + 1;
         }
         out = out + ")";
+        return out;
+    }
+    let oidx2: Int = find_in(&c.type_names, owner);
+    if oidx2 >= 0 && str_eq(&c.type_kinds[oidx2], &"actor")
+        && str_eq(variant, &"spawn") {
+        // Name::spawn(capacity, initial_fields...)
+        //   -> (Name, Task<$Name$State>)
+        var field_types: List<String> = ["Int"];
+        var i: Int = 0;
+        while i < c.field_names.len() {
+            if str_eq(&c.field_owners[i], owner) {
+                field_types.push(dup(&c.field_types[i]));
+            }
+            i = i + 1;
+        }
+        var empty: List<String> = [];
+        check_args(c, src, pos, &field_types, &empty, &what);
+        var out: String = "(tuple-type ";
+        out = out + owner;
+        out = out + " (generic Task $";
+        out = out + owner;
+        out = out + "$State))";
         return out;
     }
     // Associated function Type::name(...)
@@ -3528,7 +3983,8 @@ fn parse_postfix(c: &mut Checker, src: &String, pos: Int, ns: Bool,
                         c, src, call_pos, &sig_params(&sig),
                         &tparam_names(&ftp), &what);
                     ty = subst_from_encoded(&sig_ret(&sig), &encoded);
-                } else if is_builtin_name(&name) {
+                } else if is_builtin_name(&name)
+                    || str_eq(&name, &"old") {
                     ty = builtin_call_type(c, src, call_pos, &name);
                 } else {
                     // Variant constructor by bare name: Some(x),
@@ -3673,6 +4129,23 @@ fn parse_postfix(c: &mut Checker, src: &String, pos: Int, ns: Bool,
                             &field) >= 0;
             let field_exists: Bool = find_field(
                 c, &owner_of(&strip_ref(&recv_type)), &field) >= 0;
+            if !at_text(src, p, &"(") && c.checking == 1
+                && !str_eq(&recv_bare, &"self") {
+                let recv0: String =
+                    expand_alias(c, &strip_ref(&recv_type), 0);
+                let owner0: String = owner_of(&recv0);
+                let oidx0: Int = find_in(&c.type_names, &owner0);
+                if oidx0 >= 0
+                    && str_eq(&c.type_kinds[oidx0], &"actor")
+                    && field_exists {
+                    var msg: String = "actor state is confined to the actor thread; `";
+                    msg = msg + &owner0;
+                    msg = msg + "` has no field `";
+                    msg = msg + &field;
+                    msg = msg + "` through the handle (ask it with a handler, or read the final state after `stop` and `join`)";
+                    die_sem_int(src, dot_pos, &"E101", &msg);
+                }
+            }
             if !at_text(src, p, &"(") && c.checking == 1
                 && str_eq(&fty, &"?") && !is_method
                 && !field_exists {
@@ -4063,7 +4536,7 @@ fn parse_primary(c: &mut Checker, src: &String, pos: Int, ns: Bool,
             return Res { text: fn_type_of_sig(&c.fn_sigs[fidx]),
                          pos: p };
         }
-        if is_builtin_name(&name) {
+        if is_builtin_name(&name) || str_eq(&name, &"old") {
             return Res { text: "?", pos: p };
         }
         let vidx: Int = find_variant_any(c, &name);
@@ -4239,6 +4712,8 @@ fn parse_closure_check(c: &mut Checker, src: &String, pos: Int,
     let saved_loop_depth: Int = c.loop_depth;
     let saved_loop_labels: List<String> = copy_strs(&c.loop_labels);
     let saved_pat_borrowed: Int = c.pat_borrowed;
+    let saved_gen_kind: Int = c.gen_kind;
+    c.gen_kind = 0;
     c.loop_depth = 0;
     c.loop_labels = [];
     c.pat_borrowed = 0;
@@ -4277,6 +4752,7 @@ fn parse_closure_check(c: &mut Checker, src: &String, pos: Int,
     c.loop_depth = saved_loop_depth;
     c.loop_labels = saved_loop_labels;
     c.pat_borrowed = saved_pat_borrowed;
+    c.gen_kind = saved_gen_kind;
     reset_shape(c);
     var out: String = "(fn-type (params";
     i = 0;
@@ -5663,12 +6139,48 @@ fn parse_let_pattern_check(c: &mut Checker, src: &String,
     return p;
 }
 
+fn yield_stmt_ahead(c: &Checker, src: &String, pos: Int) -> Bool {
+    if !at_word(src, pos, &"yield") {
+        return false;
+    }
+    let second: Tok = peek_n(src, pos, 1);
+    let t: String = dup(&second.text);
+    if second.kind == K_EOF || str_eq(&t, &";")
+        || str_eq(&t, &"=") || str_eq(&t, &"+=")
+        || str_eq(&t, &"-=") || str_eq(&t, &"*=")
+        || str_eq(&t, &"/=") || str_eq(&t, &"%=")
+        || str_eq(&t, &".") || str_eq(&t, &"?")
+        || str_eq(&t, &":") || str_eq(&t, &"}") {
+        return false;
+    }
+    if c.gen_kind > 0 {
+        return true;
+    }
+    return second.kind == K_INT || second.kind == K_FLOAT
+        || second.kind == K_STRING || second.kind == K_FSTRING
+        || second.kind == K_IDENT || str_eq(&t, &"true")
+        || str_eq(&t, &"false") || str_eq(&t, &"if")
+        || str_eq(&t, &"match") || str_eq(&t, &"-")
+        || str_eq(&t, &"!") || str_eq(&t, &"~")
+        || str_eq(&t, &"&") || str_eq(&t, &"[");
+}
+
+fn yield_from_ahead(src: &String, pos: Int) -> Bool {
+    let second: Tok = peek_n(src, pos, 1);
+    if second.kind != K_IDENT || !str_eq(&second.text, &"from") {
+        return false;
+    }
+    let third: Tok = peek_n(src, pos, 2);
+    return third.kind == K_IDENT || str_eq(&third.text, &"[");
+}
+
 fn parse_block(c: &mut Checker, src: &String, pos: Int,
                depth: Int) -> Res {
     check_depth(src, pos, depth);
     var p: Int = expect(src, pos, &"{");
     let saved_locals: Int = c.loc_names.len();
     var tail_type: String = "Unit";
+    var had_tail: Bool = false;
     var done: Bool = false;
     var diverges: Bool = false;
     c.pat_let_counts.push(0);
@@ -5680,6 +6192,73 @@ fn parse_block(c: &mut Checker, src: &String, pos: Int,
                          pos: expected_die(src, p, &"`}`") };
         } else if at_text(src, p, &"let") || at_text(src, p, &"var") {
             p = parse_let_check(c, src, p, depth);
+        } else if yield_stmt_ahead(c, src, p) {
+            let yield_pos: Int = skip_space(src, p);
+            p = peek(src, p).end;
+            if c.checking == 1 && c.gen_kind == 0 {
+                die_sem_int(src, yield_pos, &"E102",
+                    &"`yield` is only allowed directly in a `generator fn` body (not in a plain function, closure or `defer`)");
+            }
+            if yield_from_ahead(src, yield_pos) {
+                p = peek(src, p).end;
+                var iter_r: Res = parse_expr(c, src, p, false,
+                                             depth + 1);
+                p = iter_r.pos;
+                let iter_bare: String = dup(&c.last_bare);
+                p = expect(src, p, &";");
+                if c.checking == 1 {
+                    let iter_ty: String = expand_alias(
+                        c, &strip_ref(&iter_r.text), 0);
+                    var elem_ty: String = "?";
+                    var from_list: Bool = false;
+                    if str_eq(&type_head(&iter_ty), &"List") {
+                        from_list = true;
+                        let args: List<String> =
+                            type_args(&iter_ty);
+                        if args.len() == 1 {
+                            elem_ty = dup(&args[0]);
+                        }
+                    } else if str_eq(&owner_of(&iter_ty),
+                                      &"Generator") {
+                        let gargs: List<String> =
+                            generic_args_of(&iter_ty);
+                        if gargs.len() == 1 {
+                            elem_ty = dup(&gargs[0]);
+                        }
+                        if iter_bare.len() > 0 {
+                            mark_moved(c, &iter_bare);
+                        }
+                    } else if !str_eq(&iter_ty, &"?")
+                        && !type_has_tparam(c, &iter_ty) {
+                        var msg: String = "`yield from` needs a generator or `List<";
+                        msg = msg + display_type(&c.gen_elem);
+                        msg = msg + ">`, found ";
+                        msg = msg + display_type(&iter_ty);
+                        die_sem_int(src, yield_pos, &"E102", &msg);
+                    }
+                    let want_elem: String = dup(&c.gen_elem);
+                    expect_compat(c, src, yield_pos, &want_elem,
+                                  &elem_ty,
+                                  &"`yield from` element");
+                    if from_list && !is_copy_type(c, &elem_ty)
+                        && !str_eq(&elem_ty, &"?") {
+                        die_sem_int(src, yield_pos, &"E201",
+                            &"for-each element must be Copy in this version; iterate by index to move elements (a `Generator<T>` yields owned elements and has no such restriction)");
+                    }
+                }
+            } else {
+                var value_r: Res = parse_expr(c, src, p, false,
+                                              depth + 1);
+                p = value_r.pos;
+                let bare: String = dup(&c.last_bare);
+                p = expect(src, p, &";");
+                if c.checking == 1 {
+                    let want_elem: String = dup(&c.gen_elem);
+                    expect_compat(c, src, yield_pos, &want_elem,
+                                  &value_r.text, &"yielded value");
+                    maybe_move(c, &bare, &value_r.text);
+                }
+            }
         } else if at_text(src, p, &"return") {
             diverges = true;
             let return_pos: Int = skip_space(src, p);
@@ -5688,11 +6267,19 @@ fn parse_block(c: &mut Checker, src: &String, pos: Int,
             let semi_end: Int = eat(src, p, &";");
             if semi_end != p {
                 p = semi_end;
-                if c.checking == 1 {
+                if c.checking == 1 && c.gen_kind == 0 {
                     let cur_ret: String = dup(&c.cur_ret);
                     expect_compat(c, src, return_pos, &cur_ret,
                                   &"Unit", &"return value");
                 }
+            } else if c.gen_kind > 0 {
+                if c.checking == 1 {
+                    die_sem_int(src, return_pos, &"E002",
+                        &"a generator cannot `return` a value; use `yield expr;` to produce values and `return;` to finish early");
+                }
+                var value_r: Res = parse_expr(c, src, p, false,
+                                              depth + 1);
+                p = expect(src, value_r.pos, &";");
             } else {
                 var value_r: Res = parse_expr(c, src, p, false,
                                               depth + 1);
@@ -5906,6 +6493,7 @@ fn parse_block(c: &mut Checker, src: &String, pos: Int,
                     }
                 } else if at_text(src, p, &"}") {
                     tail_type = lhs_type;
+                    had_tail = true;
                     if expr_diverged {
                         diverges = true;
                     }
@@ -5926,6 +6514,7 @@ fn parse_block(c: &mut Checker, src: &String, pos: Int,
     };
     reset_shape(c);
     c.last_block_diverges = if diverges { 1 } else { 0 };
+    c.last_block_had_tail = if had_tail { 1 } else { 0 };
     return Res { text: tail_type, pos: p };
 }
 
@@ -6123,6 +6712,18 @@ fn parse_for_check(c: &mut Checker, src: &String, pos: Int,
             if args.len() == 1 {
                 elem_type = dup(&args[0]);
             }
+        } else if str_eq(&owner_of(&iter_type), &"Generator") {
+            let gargs: List<String> =
+                generic_args_of(&iter_type);
+            elem_type = "?";
+            if gargs.len() == 1 {
+                elem_type = dup(&gargs[0]);
+            }
+            // for-each consumes the generator.
+            let iter_bare: String = dup(&c.last_bare);
+            if iter_bare.len() > 0 {
+                mark_moved(c, &iter_bare);
+            }
         } else if str_eq(&iter_type, &"String") {
             elem_type = "String";
         } else {
@@ -6153,6 +6754,57 @@ fn parse_for_check(c: &mut Checker, src: &String, pos: Int,
 
 fn check_fn(c: &mut Checker, src: &String, pos: Int,
             owner: &String) -> Int {
+    return check_fn_ctx(c, src, pos, owner, 0);
+}
+
+// Name of a non-Copy parameter read in an ensures clause
+// outside old(...), or "". Stage 0 moves such parameters into
+// the body, so reading them in ensures is use-after-move;
+// old(param) snapshots are the way to refer to them.
+fn ensures_moved_param(c: &Checker, src: &String, start: Int,
+                       end: Int, param_names: &List<String>,
+                       params: &List<String>) -> String {
+    var p: Int = start;
+    var old_depth: Int = 0;
+    var paren_depth: Int = 0;
+    var prev_dot: Bool = false;
+    while p < end {
+        let tok: Tok = peek(src, p);
+        if tok.kind == K_EOF || tok.start >= end {
+            return "";
+        }
+        let t: String = dup(&tok.text);
+        if tok.kind == K_IDENT && str_eq(&t, &"old")
+            && at_text(src, tok.end, &"(") {
+            old_depth = paren_depth + 1;
+        } else if str_eq(&t, &"(") {
+            paren_depth = paren_depth + 1;
+        } else if str_eq(&t, &")") {
+            paren_depth = paren_depth - 1;
+            if old_depth > paren_depth {
+                old_depth = 0;
+            }
+        } else if tok.kind == K_IDENT && old_depth == 0
+            && !prev_dot {
+            var i: Int = 0;
+            while i < param_names.len() && i < params.len() {
+                if str_eq(&param_names[i], &t)
+                    && !is_copy_type(c, &params[i])
+                    && !at_text(src, tok.end, &":") {
+                    return dup(&t);
+                }
+                i = i + 1;
+            }
+        }
+        prev_dot = str_eq(&t, &".");
+        p = tok.end;
+    }
+    return "";
+}
+
+// ctx: 0 free/inherent/class, 1 actor handler, 2 trait impl.
+fn check_fn_ctx(c: &mut Checker, src: &String, pos: Int,
+                owner: &String, ctx: Int) -> Int {
     var header_r: Res = parse_fn_header(src, pos);
     var p: Int = header_r.pos;
     let parts: List<String> = header_parts(&header_r.text);
@@ -6202,7 +6854,13 @@ fn check_fn(c: &mut Checker, src: &String, pos: Int,
     var ret: String = sig_ret(&parts[3]);
     if owner.len() > 0 {
         var self_names: List<String> = ["Self"];
-        var self_values: List<String> = [dup(owner)];
+        var self_ty: String = dup(owner);
+        if str_eq(owner, &"Generator")
+            || str_eq(owner, &"Channel")
+            || str_eq(owner, &"Task") {
+            self_ty = "(generic " + owner + " ?)";
+        }
+        var self_values: List<String> = [self_ty];
         ret = subst_type(&ret, &self_names, &self_values);
         var k: Int = 0;
         while k < params.len() {
@@ -6242,6 +6900,103 @@ fn check_fn(c: &mut Checker, src: &String, pos: Int,
                    mut_kind);
         i = i + 1;
     }
+    let gen_kind: Int = header_gen_kind(&parts);
+    let saved_gen_kind: Int = c.gen_kind;
+    let saved_gen_elem: String = dup(&c.gen_elem);
+    c.gen_kind = gen_kind;
+    if parts.len() > 5 {
+        var elem_ty: String = dup(&parts[5]);
+        if owner.len() > 0 {
+            var self_names2: List<String> = ["Self"];
+            var self_values2: List<String> = [dup(owner)];
+            elem_ty = subst_type(&elem_ty, &self_names2,
+                                 &self_values2);
+        }
+        validate_type(c, src, pos, &elem_ty);
+        c.gen_elem = elem_ty;
+    }
+    if c.checking == 1 {
+        if gen_kind > 0 && ctx == 1 {
+            die_sem_int(src, pos, &"E002",
+                &"an actor method cannot be a `generator fn` or `lazy generator fn`; the handler runs on the actor thread and replies with its return value");
+        }
+        if gen_kind == 2 && ctx == 2 {
+            die_sem_int(src, pos, &"E002",
+                &"a `lazy generator fn` cannot implement a trait method; declare it as an inherent method or a free function");
+        }
+        if gen_kind == 2 {
+            var i2: Int = 0;
+            while i2 < params.len() {
+                if is_ref_type(&params[i2]) {
+                    var msg: String = "a `lazy generator fn` parameter cannot be a reference (`";
+                    if i2 < param_names.len() {
+                        msg = msg + &param_names[i2];
+                    }
+                    msg = msg + "`): the producer thread may outlive the call; pass an owned value";
+                    die_sem_int(src, pos, &"E002", &msg);
+                }
+                i2 = i2 + 1;
+            }
+        }
+    }
+    // Contract clauses, checked with parameters in scope
+    // (ensures also sees `result`).
+    var saw_ensures: Bool = false;
+    while at_word(src, p, &"requires")
+        || at_word(src, p, &"ensures") {
+        let is_ensures: Bool = at_word(src, p, &"ensures");
+        let clause_pos: Int = skip_space(src, p);
+        if c.checking == 1 {
+            if gen_kind == 2 {
+                die_sem_int(src, clause_pos, &"E002",
+                    &"contract clauses (`requires`/`ensures`) are not supported on `lazy generator fn`; check inside the body");
+            }
+            if ctx == 1 {
+                die_sem_int(src, clause_pos, &"E002",
+                    &"contract clauses (`requires`/`ensures`) are not supported on actor methods; check inside the handler body");
+            }
+            if ctx == 2 {
+                die_sem_int(src, clause_pos, &"E002",
+                    &"contract clauses (`requires`/`ensures`) cannot be declared in a trait implementation; put them on an inherent method or a free function");
+            }
+            if is_ensures && !saw_ensures
+                && contains_str(&param_names, &"result") {
+                die_sem_int(src, pos, &"E002",
+                    &"a parameter named `result` conflicts with the `result` binding in `ensures`; rename the parameter");
+            }
+        }
+        saw_ensures = saw_ensures || is_ensures;
+        p = peek(src, p).end;
+        let expr_start: Int = p;
+        let clause_locals: Int = c.loc_names.len();
+        if is_ensures {
+            push_local(c, "result", dup(&ret), 2);
+            c.in_ensures = 1;
+        } else {
+            c.in_requires = 1;
+        }
+        var clause_r: Res = parse_expr(c, src, p, true, 1);
+        p = clause_r.pos;
+        c.in_ensures = 0;
+        c.in_requires = 0;
+        truncate_locals(c, clause_locals);
+        if c.checking == 1 {
+            expect_compat(c, src, clause_pos, &"Bool",
+                          &clause_r.text, &"contract clause");
+            if is_ensures {
+                let moved_name: String = ensures_moved_param(
+                    c, src, expr_start, p, &param_names, &params);
+                if moved_name.len() > 0 {
+                    var msg: String = "use of moved value `";
+                    msg = msg + &moved_name;
+                    msg = msg + "` in `ensures` (the parameter was moved into the body; snapshot it with `old(";
+                    msg = msg + &moved_name;
+                    msg = msg + ")`)";
+                    die_sem_int(src, clause_pos, &"E201", &msg);
+                }
+            }
+        }
+    }
     c.loop_depth = 0;
     let saved_labels: List<String> = copy_strs(&c.loop_labels);
     c.loop_labels = [];
@@ -6249,11 +7004,16 @@ fn check_fn(c: &mut Checker, src: &String, pos: Int,
     var body_r: Res = parse_block(c, src, p, 1);
     p = body_r.pos;
     if c.checking == 1 {
-        if !str_eq(&body_r.text, &"Unit")
+        if gen_kind > 0 && c.last_block_had_tail == 1 {
+            die_sem_int(src, pos, &"E002",
+                &"a generator body cannot end with a value expression; use `yield expr;` to produce values and `return;` to finish early");
+        }
+        if gen_kind == 0 && !str_eq(&body_r.text, &"Unit")
             && !str_eq(&body_r.text, &"!") {
             expect_compat(c, src, pos, &ret, &body_r.text,
                           &"function result");
-        } else if !str_eq(&ret, &"Unit") && !str_eq(&ret, &"?")
+        } else if gen_kind == 0 && !str_eq(&ret, &"Unit")
+            && !str_eq(&ret, &"?")
             && c.return_count == 0 {
             var msg: String = "function `";
             msg = msg + &fn_name;
@@ -6264,6 +7024,8 @@ fn check_fn(c: &mut Checker, src: &String, pos: Int,
         }
     }
     truncate_locals(c, saved_locals);
+    c.gen_kind = saved_gen_kind;
+    c.gen_elem = saved_gen_elem;
     c.loop_labels = saved_labels;
     c.tparams = saved_tparams;
     c.cur_ret = saved_ret;
@@ -6283,8 +7045,36 @@ fn check_program(c: &mut Checker, src: &String) -> Int {
             let tok: Tok = peek(src, p);
             p = tok.end;
             p = expect(src, p, &";");
-        } else if at_text(src, p, &"fn") {
+        } else if at_text(src, p, &"fn")
+            || at_word(src, p, &"generator")
+            || at_word(src, p, &"lazy") {
             p = check_fn(c, src, p, &"");
+        } else if at_word(src, p, &"actor")
+            && peek_n(src, p, 1).kind == K_IDENT {
+            p = eat_word(src, p, &"actor");
+            var name_r: Res = expect_ident(src, p);
+            p = name_r.pos;
+            let owner: String = dup(&name_r.text);
+            p = expect(src, p, &"{");
+            while !at_text(src, p, &"}") {
+                if at_text(src, p, &"fn")
+                    || at_word(src, p, &"generator")
+                    || at_word(src, p, &"lazy") {
+                    p = check_fn_ctx(c, src, p, &owner, 1);
+                } else {
+                    var field_r: Res = expect_ident(src, p);
+                    p = field_r.pos;
+                    p = expect(src, p, &":");
+                    var type_r: Res = parse_type(src, p, 1);
+                    p = type_r.pos;
+                    validate_type(c, src, item_pos, &type_r.text);
+                    let comma_end: Int = eat(src, p, &",");
+                    if comma_end != p {
+                        p = comma_end;
+                    }
+                }
+            }
+            p = expect(src, p, &"}");
         } else if at_text(src, p, &"struct")
             || at_text(src, p, &"enum") {
             let is_struct: Bool = at_text(src, p, &"struct");
@@ -6387,7 +7177,11 @@ fn check_program(c: &mut Checker, src: &String) -> Int {
                 owner = dup(&type_r.text);
             }
             if c.checking == 1 && c.unknown_import == 0 {
-                if find_in(&c.type_names, &owner) < 0 {
+                if find_in(&c.type_names, &owner) < 0
+                    && !str_eq(&owner, &"Generator")
+                    && !str_eq(&owner, &"CancelToken")
+                    && !str_eq(&owner, &"Channel")
+                    && !str_eq(&owner, &"Task") {
                     var msg: String = "unknown type `";
                     msg = msg + &owner;
                     msg = msg + "` in impl";
@@ -6405,10 +7199,19 @@ fn check_program(c: &mut Checker, src: &String) -> Int {
             var impl_methods: List<String> = [];
             while !at_text(src, p, &"}") {
                 // Peek the method name for trait completeness.
-                let fn_end: Int = expect(src, p, &"fn");
+                var name_pos: Int = p;
+                if at_word(src, name_pos, &"lazy") {
+                    name_pos = peek(src, name_pos).end;
+                }
+                if at_word(src, name_pos, &"generator") {
+                    name_pos = peek(src, name_pos).end;
+                }
+                let fn_end: Int = expect(src, name_pos, &"fn");
                 var mname_r: Res = expect_ident(src, fn_end);
                 impl_methods.push(dup(&mname_r.text));
-                p = check_fn(c, src, p, &owner);
+                let ictx: Int = if trait_name.len() > 0 { 2 }
+                                else { 0 };
+                p = check_fn_ctx(c, src, p, &owner, ictx);
             }
             p = expect(src, p, &"}");
             if trait_name.len() > 0 && c.checking == 1 {
@@ -6465,7 +7268,9 @@ fn check_program(c: &mut Checker, src: &String) -> Int {
             let owner: String = dup(&name_r.text);
             p = expect(src, p, &"{");
             while !at_text(src, p, &"}") {
-                if at_text(src, p, &"fn") {
+                if at_text(src, p, &"fn")
+                    || at_word(src, p, &"generator")
+                    || at_word(src, p, &"lazy") {
                     p = check_fn(c, src, p, &owner);
                 } else {
                     var field_r: Res = expect_ident(src, p);

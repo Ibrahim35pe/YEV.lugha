@@ -1,0 +1,80 @@
+// YEV <-> YEV KeyUpdate probe for run_tls_server.py.
+// Usage: tls_keyupdate <port> <server_name> <ca_pem>
+// Echo round-trip, then tls_key_update(request_peer=true)
+// (the server must answer with its own KeyUpdate and rotate
+// its sending keys), then a second echo round-trip under the
+// rotated keys in both directions.
+import "../../std/tls.yev";
+
+fn parse_port(text: &String) -> Int {
+    var value = 0;
+    var i = 0;
+    while i < text.len() {
+        let digit = text.byte_at(i) - 48;
+        if digit < 0 || digit > 9 {
+            return 0 - 1;
+        }
+        value = value * 10 + digit;
+        i = i + 1;
+    }
+    return value;
+}
+fn echo_round(client: &mut TlsClient, message: &String) -> Bool {
+    if !tls_send(client, message) {
+        return false;
+    }
+    var received = "";
+    var rounds = 0;
+    while received.len() < message.len() && rounds < 20 {
+        let chunk = tls_recv(client);
+        if chunk.len() == 0 {
+            return false;
+        }
+        received = received + chunk;
+        rounds = rounds + 1;
+    }
+    return &received == message;
+}
+
+fn main() -> Int {
+    if arg_count() < 4 {
+        println("usage: tls_keyupdate <port> <name> <ca_pem>");
+        return 2;
+    }
+    let port = parse_port(&arg(1));
+    let ca_pem = match read_file(&arg(3)) {
+        Ok(content) => content,
+        Err(e) => ""
+    };
+    var result = tls_connect(&"127.0.0.1", port, &arg(2),
+        &ca_pem, &"");
+    var client = match result {
+        Ok(connected) => connected,
+        Err(reason) => {
+            println("TLS KEYUPDATE FAILED: " + reason);
+            return 1;
+        }
+    };
+    if !echo_round(&mut client, &"before-keyupdate\n") {
+        println("TLS KEYUPDATE FAILED: first echo: "
+            + tls_last_error(&client));
+        tls_close(&mut client);
+        return 1;
+    }
+    if !tls_key_update(&mut client, true) {
+        println("TLS KEYUPDATE FAILED: send: "
+            + tls_last_error(&client));
+        tls_close(&mut client);
+        return 1;
+    }
+    if !echo_round(&mut client, &"after-keyupdate\n") {
+        println("TLS KEYUPDATE FAILED: second echo: "
+            + tls_last_error(&client));
+        tls_close(&mut client);
+        return 1;
+    }
+    tls_close(&mut client);
+    println("TLS KEYUPDATE OK suite="
+        + tls_negotiated_suite_name(&client));
+    return 0;
+}

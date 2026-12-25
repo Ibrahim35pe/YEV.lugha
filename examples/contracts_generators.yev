@@ -1,0 +1,53 @@
+// Contracts and eager generators, end to end.
+//
+// `squares` is an eager generator: calling it runs the body
+// immediately and returns the List<Int> of yielded values.
+// The contract clauses guard it: `requires` is checked on
+// entry, `ensures` on exit with `result` bound to the list.
+// `withdraw` shows `old(...)`: the balance before the call,
+// snapshotted on entry and compared against the result.
+//
+// Build with Stage 0:   yevc build examples/contracts_generators.yev -o /tmp/cg
+// Or with the self-hosted compiler (selfhost/compiler.yev):
+//   compiler examples/contracts_generators.yev /tmp/cg.s
+//   cc -nostdlib -static /tmp/cg.s -o /tmp/cg
+
+generator fn squares(n: Int) -> Int
+    requires n >= 0
+    ensures result.len() == n
+{
+    var i = 0;
+    while i < n {
+        yield i * i;
+        i += 1;
+    }
+}
+
+generator fn first_squares_plus(n: Int) -> Int {
+    yield from squares(n);
+    yield 100;
+}
+
+fn withdraw(balance: Int, amount: Int) -> Int
+    requires amount > 0
+    requires amount <= balance
+    ensures result == old(balance) - amount
+    ensures result >= 0
+{
+    return balance - amount;
+}
+
+fn main() -> Int {
+    let xs = squares(5);
+    println(xs.len());
+    println(xs[4]);
+
+    var total = 0;
+    for v in first_squares_plus(3) {
+        total += v;
+    }
+    println(total);
+
+    println(withdraw(100, 30));
+    return 0;
+}

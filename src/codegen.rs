@@ -723,6 +723,10 @@ impl<'a> Gen<'a> {
                 self.line(format!("mov rax, {}", n.to_bits() as i64));
                 self.store_temp(*t, "rax");
             }
+            Inst::ConstFloat32(t, n) => {
+                self.line(format!("mov rax, {}", n.to_bits() as i64));
+                self.store_temp(*t, "rax");
+            }
             Inst::ConstStr(t, s) => {
                 let label = format!(".Lyev_str_{}", self.string_counter);
                 self.string_counter += 1;
@@ -773,10 +777,24 @@ impl<'a> Gen<'a> {
                     self.line("movq xmm1, rax");
                     self.line("xorpd xmm0, xmm1");
                     self.line(format!("movsd {}, xmm0", self.slot_temp(*t)));
-                } else {
+                } else if *ty == Type::Float32 {
                     self.load_temp(*a, "rax");
-                    self.line("mov rcx, -9223372036854775808");
-                    self.line("cmp rax, rcx");
+                    self.line("movd xmm0, eax");
+                    self.line("mov rax, 2147483648");
+                    self.line("movd xmm1, eax");
+                    self.line("xorps xmm0, xmm1");
+                    self.line("movd eax, xmm0");
+                    self.store_temp(*t, "rax");
+                } else {
+                    // Signed integer negation, checked against MIN.
+                    self.load_temp(*a, "rax");
+                    let (min, _) = ty.int_range().expect("signed integer");
+                    if min >= i32::MIN as i128 {
+                        self.line(format!("cmp rax, {min}"));
+                    } else {
+                        self.line(format!("mov rcx, {min}"));
+                        self.line("cmp rax, rcx");
+                    }
                     self.line("je yev_rt_overflow");
                     self.line("neg rax");
                     self.store_temp(*t, "rax");
@@ -798,6 +816,13 @@ impl<'a> Gen<'a> {
                 self.store_temp(*t, "rax");
             }
             Inst::Bin(t, op, a, b, operand_ty) => self.gen_bin(*t, *op, *a, *b, operand_ty),
+            Inst::BinWrap(t, op, a, b, operand_ty) => {
+                self.gen_bin_wrap(*t, *op, *a, *b, operand_ty)
+            }
+            Inst::BinOverflow(t, op, a, b, operand_ty) => {
+                self.gen_bin_overflow(*t, *op, *a, *b, operand_ty)
+            }
+            Inst::Convert(t, a, from, to) => self.gen_convert(*t, *a, from, to),
             Inst::Call(t, name, args, arg_tys, ret) => {
                 let target = mangle(name);
                 self.gen_call(&target, args, arg_tys, *t, ret);
@@ -883,13 +908,94 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// Normalize rax to the slot representation of an integer
+    /// type after a wrapping operation: sign-extend signed
+    /// values narrower than 64 bits, mask smaller unsigned ones.
+    fn normalize_int(&mut self, ty: &Type) {
+        let bits = ty.int_bits().unwrap_or(64);
+        if bits >= 64 {
+            return;
+        }
+        if ty.is_signed_int() {
+            self.line(format!("shl rax, {}", 64 - bits));
+            self.line(format!("sar rax, {}", 64 - bits));
+        } else if bits == 32 {
+            self.line("mov eax, eax");
+        } else {
+            self.line(format!("and rax, {}", (1i64 << bits) - 1));
+        }
+    }
+
+    /// Range-check rax (an exact 64-bit result) against a
+    /// narrower integer type, jumping to the overflow panic.
+    fn check_int_range(&mut self, ty: &Type) {
+        let (min, max) = ty.int_range().expect("integer type");
+        if ty.is_signed_int() {
+            self.line(format!("cmp rax, {max}"));
+            self.line("jg yev_rt_overflow");
+            self.line(format!("cmp rax, {min}"));
+            self.line("jl yev_rt_overflow");
+        } else {
+            self.line(format!("mov r8, {max}"));
+            self.line("cmp rax, r8");
+            self.line("ja yev_rt_overflow");
+        }
+    }
+
     fn gen_bin(&mut self, t: Temp, op: BinOp, a: Temp, b: Temp, operand_ty: &Type) {
-        let is_float = *operand_ty == Type::Float;
         let is_cmp = matches!(
             op,
             BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
         );
-        if is_float {
+        if *operand_ty == Type::Float32 {
+            self.load_temp(a, "rax");
+            self.line("movd xmm0, eax");
+            self.load_temp(b, "rcx");
+            self.line("movd xmm1, ecx");
+            match op {
+                BinOp::Add => self.line("addss xmm0, xmm1"),
+                BinOp::Sub => self.line("subss xmm0, xmm1"),
+                BinOp::Mul => self.line("mulss xmm0, xmm1"),
+                BinOp::Div => self.line("divss xmm0, xmm1"),
+                BinOp::Mod => {
+                    // fmod is exact, so widening to f64, calling
+                    // fmod and rounding back gives the exact
+                    // Float32 remainder.
+                    self.line("cvtss2sd xmm0, xmm0");
+                    self.line("cvtss2sd xmm1, xmm1");
+                    self.line("mov eax, 2");
+                    self.line("call yev_rt_fmod");
+                    self.line("cvtsd2ss xmm0, xmm0");
+                }
+                _ if is_cmp => {
+                    self.line("comiss xmm0, xmm1");
+                    let cc = match op {
+                        BinOp::Eq => "sete",
+                        BinOp::NotEq => "setne",
+                        BinOp::Lt => "setb",
+                        BinOp::Le => "setbe",
+                        BinOp::Gt => "seta",
+                        _ => "setae",
+                    };
+                    self.line(format!("{cc} al"));
+                    if op == BinOp::NotEq {
+                        self.line("setp cl");
+                        self.line("or al, cl");
+                    } else {
+                        self.line("setnp cl");
+                        self.line("and al, cl");
+                    }
+                    self.line("movzx eax, al");
+                    self.store_temp(t, "rax");
+                    return;
+                }
+                _ => {}
+            }
+            self.line("movd eax, xmm0");
+            self.store_temp(t, "rax");
+            return;
+        }
+        if *operand_ty == Type::Float {
             self.line(format!("movsd xmm0, {}", self.slot_temp(a)));
             self.line(format!("movsd xmm1, {}", self.slot_temp(b)));
             match op {
@@ -931,34 +1037,62 @@ impl<'a> Gen<'a> {
             self.line(format!("movsd {}, xmm0", self.slot_temp(t)));
             return;
         }
+        // Integer, Char and Bool operands live in the slot as
+        // sign/zero-extended values, so 64-bit operations are
+        // exact for narrower types and only the result needs a
+        // range check.
+        let bits = operand_ty.int_bits().unwrap_or(64);
+        let signed = operand_ty.is_signed_int() || *operand_ty == Type::Char;
         self.load_temp(a, "rax");
         self.load_temp(b, "rcx");
         match op {
-            BinOp::Add => {
-                self.line("add rax, rcx");
-                self.line("jo yev_rt_overflow");
-            }
-            BinOp::Sub => {
-                self.line("sub rax, rcx");
-                self.line("jo yev_rt_overflow");
-            }
-            BinOp::Mul => {
-                self.line("imul rax, rcx");
-                self.line("jo yev_rt_overflow");
+            BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                let mnemonic = match op {
+                    BinOp::Add => "add",
+                    BinOp::Sub => "sub",
+                    _ => "imul",
+                };
+                if *operand_ty == Type::UInt64 && op == BinOp::Mul {
+                    self.line("mul rcx");
+                    self.line("test rdx, rdx");
+                    self.line("jnz yev_rt_overflow");
+                } else {
+                    self.line(format!("{mnemonic} rax, rcx"));
+                    if bits == 64 {
+                        if signed {
+                            self.line("jo yev_rt_overflow");
+                        } else {
+                            self.line("jb yev_rt_overflow");
+                        }
+                    } else {
+                        self.check_int_range(operand_ty);
+                    }
+                }
             }
             BinOp::Div | BinOp::Mod => {
                 self.line("test rcx, rcx");
                 self.line("jz yev_rt_div_zero");
-                self.div_counter += 1;
-                let ok_label = format!(".Ldiv_ok_{}_{}", mangle(&self.f.name), self.div_counter);
-                self.line("mov r8, -9223372036854775808");
-                self.line("cmp rax, r8");
-                self.line(format!("jne {ok_label}"));
-                self.line("cmp rcx, -1");
-                self.line("je yev_rt_overflow");
-                self.out.push_str(&format!("{ok_label}:\n"));
-                self.line("cqo");
-                self.line("idiv rcx");
+                if signed {
+                    self.div_counter += 1;
+                    let ok_label =
+                        format!(".Ldiv_ok_{}_{}", mangle(&self.f.name), self.div_counter);
+                    let (min, _) = operand_ty.int_range().unwrap_or((i64::MIN as i128, 0));
+                    if min >= i32::MIN as i128 {
+                        self.line(format!("cmp rax, {min}"));
+                    } else {
+                        self.line(format!("mov r8, {min}"));
+                        self.line("cmp rax, r8");
+                    }
+                    self.line(format!("jne {ok_label}"));
+                    self.line("cmp rcx, -1");
+                    self.line("je yev_rt_overflow");
+                    self.out.push_str(&format!("{ok_label}:\n"));
+                    self.line("cqo");
+                    self.line("idiv rcx");
+                } else {
+                    self.line("xor edx, edx");
+                    self.line("div rcx");
+                }
                 if op == BinOp::Mod {
                     self.line("mov rax, rdx");
                 }
@@ -967,29 +1101,269 @@ impl<'a> Gen<'a> {
             BinOp::Or | BinOp::BitOr => self.line("or rax, rcx"),
             BinOp::BitXor => self.line("xor rax, rcx"),
             BinOp::Shl | BinOp::Shr => {
-                self.line("cmp rcx, 64");
+                self.line(format!("cmp rcx, {bits}"));
                 self.line("jae yev_rt_shift_overflow");
-                self.line(if op == BinOp::Shl {
-                    "shl rax, cl"
+                if op == BinOp::Shl {
+                    self.line("shl rax, cl");
+                    self.normalize_int(operand_ty);
+                } else if signed {
+                    self.line("sar rax, cl");
                 } else {
-                    "sar rax, cl"
-                });
+                    self.line("shr rax, cl");
+                }
             }
             _ if is_cmp => {
                 self.line("cmp rax, rcx");
-                let cc = match op {
-                    BinOp::Eq => "sete",
-                    BinOp::NotEq => "setne",
-                    BinOp::Lt => "setl",
-                    BinOp::Le => "setle",
-                    BinOp::Gt => "setg",
-                    _ => "setge",
+                let cc = match (op, signed) {
+                    (BinOp::Eq, _) => "sete",
+                    (BinOp::NotEq, _) => "setne",
+                    (BinOp::Lt, true) => "setl",
+                    (BinOp::Le, true) => "setle",
+                    (BinOp::Gt, true) => "setg",
+                    (BinOp::Ge, true) => "setge",
+                    (BinOp::Lt, false) => "setb",
+                    (BinOp::Le, false) => "setbe",
+                    (BinOp::Gt, false) => "seta",
+                    _ => "setae",
                 };
                 self.line(format!("{cc} al"));
                 self.line("movzx eax, al");
             }
             _ => {}
         }
+        self.store_temp(t, "rax");
+    }
+
+    fn gen_bin_wrap(&mut self, t: Temp, op: BinOp, a: Temp, b: Temp, operand_ty: &Type) {
+        self.load_temp(a, "rax");
+        self.load_temp(b, "rcx");
+        let mnemonic = match op {
+            BinOp::Add => "add",
+            BinOp::Sub => "sub",
+            _ => "imul",
+        };
+        self.line(format!("{mnemonic} rax, rcx"));
+        self.normalize_int(operand_ty);
+        self.store_temp(t, "rax");
+    }
+
+    fn gen_bin_overflow(&mut self, t: Temp, op: BinOp, a: Temp, b: Temp, operand_ty: &Type) {
+        let bits = operand_ty.int_bits().unwrap_or(64);
+        self.load_temp(a, "rax");
+        self.load_temp(b, "rcx");
+        if *operand_ty == Type::UInt64 && op == BinOp::Mul {
+            self.line("mul rcx");
+            self.line("test rdx, rdx");
+            self.line("setne al");
+        } else {
+            let mnemonic = match op {
+                BinOp::Add => "add",
+                BinOp::Sub => "sub",
+                _ => "imul",
+            };
+            self.line(format!("{mnemonic} rax, rcx"));
+            if bits == 64 {
+                if operand_ty.is_signed_int() {
+                    self.line("seto al");
+                } else {
+                    self.line("setb al");
+                }
+            } else if operand_ty.is_signed_int() {
+                let (min, max) = operand_ty.int_range().expect("integer type");
+                self.line(format!("cmp rax, {max}"));
+                self.line("setg al");
+                self.line(format!("cmp rax, {min}"));
+                self.line("setl cl");
+                self.line("or al, cl");
+            } else {
+                let (_, max) = operand_ty.int_range().expect("integer type");
+                self.line(format!("mov r8, {max}"));
+                self.line("cmp rax, r8");
+                self.line("seta al");
+            }
+        }
+        self.line("movzx eax, al");
+        self.store_temp(t, "rax");
+    }
+
+    /// Checked explicit conversion. Panics through
+    /// `yev_rt_conversion_overflow` when the value does not fit
+    /// the target type (or is NaN/infinite for an integer
+    /// target, or not a Unicode scalar for Char).
+    fn gen_convert(&mut self, t: Temp, a: Temp, from: &Type, to: &Type) {
+        if from == to {
+            self.load_temp(a, "rax");
+            self.store_temp(t, "rax");
+            return;
+        }
+        // Integer/Char -> integer/Char: range check only; the
+        // slot representation already matches.
+        if (from.is_integer() || *from == Type::Char) && (to.is_integer() || *to == Type::Char) {
+            let (from_min, from_max) = if *from == Type::Char {
+                (0, 0x10FFFF)
+            } else {
+                from.int_range().expect("integer type")
+            };
+            let (to_min, to_max) = if *to == Type::Char {
+                (0, 0x10FFFF)
+            } else {
+                to.int_range().expect("integer type")
+            };
+            self.load_temp(a, "rax");
+            if from_min < to_min {
+                // Source can be negative; signed compare.
+                if to_min >= i32::MIN as i128 {
+                    self.line(format!("cmp rax, {to_min}"));
+                } else {
+                    self.line(format!("mov rcx, {to_min}"));
+                    self.line("cmp rax, rcx");
+                }
+                self.line("jl yev_rt_conversion_overflow");
+            }
+            if from_max > to_max {
+                if from.is_signed_int() {
+                    if to_max <= i32::MAX as i128 {
+                        self.line(format!("cmp rax, {to_max}"));
+                    } else {
+                        self.line(format!("mov rcx, {to_max}"));
+                        self.line("cmp rax, rcx");
+                    }
+                    self.line("jg yev_rt_conversion_overflow");
+                } else {
+                    self.line(format!("mov rcx, {to_max}"));
+                    self.line("cmp rax, rcx");
+                    self.line("ja yev_rt_conversion_overflow");
+                }
+            }
+            if *to == Type::Char {
+                // Reject surrogates U+D800..U+DFFF.
+                self.div_counter += 1;
+                let ok = format!(".Lconv_char_{}_{}", mangle(&self.f.name), self.div_counter);
+                self.line("cmp rax, 55296");
+                self.line(format!("jb {ok}"));
+                self.line("cmp rax, 57343");
+                self.line("jbe yev_rt_conversion_overflow");
+                self.out.push_str(&format!("{ok}:\n"));
+            }
+            self.store_temp(t, "rax");
+            return;
+        }
+        // Integer -> Float/Float32 (round to nearest).
+        if from.is_integer() && to.is_float() {
+            self.load_temp(a, "rax");
+            if *from == Type::UInt64 {
+                // cvtsi2sd is signed; values with the top bit set
+                // go through (x >> 1 | x & 1) * 2, which is
+                // correctly rounded.
+                self.div_counter += 1;
+                let small = format!(".Lconv_u64_{}_{}", mangle(&self.f.name), self.div_counter);
+                let done = format!(".Lconv_u64d_{}_{}", mangle(&self.f.name), self.div_counter);
+                self.line("test rax, rax");
+                self.line(format!("jns {small}"));
+                self.line("mov rcx, rax");
+                self.line("shr rcx, 1");
+                self.line("and rax, 1");
+                self.line("or rax, rcx");
+                self.line("cvtsi2sd xmm0, rax");
+                self.line("addsd xmm0, xmm0");
+                self.line(format!("jmp {done}"));
+                self.out.push_str(&format!("{small}:\n"));
+                self.line("cvtsi2sd xmm0, rax");
+                self.out.push_str(&format!("{done}:\n"));
+            } else {
+                self.line("cvtsi2sd xmm0, rax");
+            }
+            if *to == Type::Float {
+                self.line(format!("movsd {}, xmm0", self.slot_temp(t)));
+            } else {
+                // Via f64 is correctly rounded for Float32:
+                // intermediate precision 53 >= 2*24 + 2 makes
+                // double rounding innocuous.
+                self.line("cvtsd2ss xmm0, xmm0");
+                self.line("movd eax, xmm0");
+                self.store_temp(t, "rax");
+            }
+            return;
+        }
+        // Float32 -> Float (exact widening).
+        if *from == Type::Float32 && *to == Type::Float {
+            self.load_temp(a, "rax");
+            self.line("movd xmm0, eax");
+            self.line("cvtss2sd xmm0, xmm0");
+            self.line(format!("movsd {}, xmm0", self.slot_temp(t)));
+            return;
+        }
+        // Float -> Float32 (round to nearest, overflow to inf).
+        if *from == Type::Float && *to == Type::Float32 {
+            self.line(format!("movsd xmm0, {}", self.slot_temp(a)));
+            self.line("cvtsd2ss xmm0, xmm0");
+            self.line("movd eax, xmm0");
+            self.store_temp(t, "rax");
+            return;
+        }
+        // Float/Float32 -> integer: truncate toward zero, panic
+        // on NaN, infinity or out-of-range.
+        if from.is_float() && to.is_integer() {
+            if *from == Type::Float32 {
+                self.load_temp(a, "rax");
+                self.line("movd xmm0, eax");
+                self.line("cvtss2sd xmm0, xmm0");
+            } else {
+                self.line(format!("movsd xmm0, {}", self.slot_temp(a)));
+            }
+            let (min, max) = to.int_range().expect("integer type");
+            // trunc(x) in [min, max] iff x > min - 1 and
+            // x < max + 1, except Int whose min - 1 is not
+            // representable: there x >= min is the exact bound.
+            let (lower, lower_inclusive) = if *to == Type::Int {
+                (min as f64, true)
+            } else {
+                ((min - 1) as f64, false)
+            };
+            let upper = (max + 1) as f64;
+            self.line("comisd xmm0, xmm0");
+            self.line("jp yev_rt_conversion_overflow");
+            self.line(format!("mov rax, {}", lower.to_bits() as i64));
+            self.line("movq xmm1, rax");
+            self.line("comisd xmm0, xmm1");
+            self.line(if lower_inclusive {
+                "jb yev_rt_conversion_overflow"
+            } else {
+                "jbe yev_rt_conversion_overflow"
+            });
+            self.line(format!("mov rax, {}", upper.to_bits() as i64));
+            self.line("movq xmm1, rax");
+            self.line("comisd xmm0, xmm1");
+            self.line("jae yev_rt_conversion_overflow");
+            if *to == Type::UInt64 {
+                // cvttsd2si is signed; split at 2^63.
+                self.div_counter += 1;
+                let small = format!(".Lconv_f64_{}_{}", mangle(&self.f.name), self.div_counter);
+                let done = format!(".Lconv_f64d_{}_{}", mangle(&self.f.name), self.div_counter);
+                self.line(format!(
+                    "mov rax, {}",
+                    (9223372036854775808.0f64).to_bits() as i64
+                ));
+                self.line("movq xmm1, rax");
+                self.line("comisd xmm0, xmm1");
+                self.line(format!("jb {small}"));
+                self.line("subsd xmm0, xmm1");
+                self.line("cvttsd2si rax, xmm0");
+                self.line("mov rcx, -9223372036854775808");
+                self.line("or rax, rcx");
+                self.line(format!("jmp {done}"));
+                self.out.push_str(&format!("{small}:\n"));
+                self.line("cvttsd2si rax, xmm0");
+                self.out.push_str(&format!("{done}:\n"));
+            } else {
+                self.line("cvttsd2si rax, xmm0");
+            }
+            self.store_temp(t, "rax");
+            return;
+        }
+        // Unreachable for checker-validated conversions; copy
+        // the slot so codegen stays total.
+        self.load_temp(a, "rax");
         self.store_temp(t, "rax");
     }
 }

@@ -11,6 +11,21 @@
 // PGM files (vision_save_pgm / vision_load_pgm) are the portable
 // interchange format: binary P5 written, P5 and ASCII P2 read,
 // maxval up to 65535 scaled to 0..255, '#' comments accepted.
+//
+// Coverage (wave-3 completion bar, docs/WAVE3_ENGINES.md):
+// point operations (threshold/invert/brightness/contrast/gamma/
+// stretch/equalize), filters (box/Gaussian/median/generic
+// convolution), edges (Sobel/Laplacian/Canny), morphology
+// (erode/dilate/open/close/gradient/top-hat/black-hat),
+// geometry (flip/rotate90/rotate/crop/translate/resize nearest
+// + bilinear), analysis (histogram/percentile/Otsu/adaptive
+// threshold/connected components/integral image/template
+// matching/distance transform). Honest limits: grayscale only
+// (colour lives in std/media.yev + std/gfx.yev), no PNG/JPEG
+// codec here (JPEG decode is in std/media.yev), no feature
+// detectors (Harris/SIFT) or Hough transforms, brute-force
+// template matching. Empty/invalid images never crash: every
+// operation tolerates 0x0 and documents its fallback.
 
 struct VisionImage {
     width: Int,
@@ -905,4 +920,867 @@ fn vision_open(img: &VisionImage) -> VisionImage {
 }
 fn vision_close(img: &VisionImage) -> VisionImage {
     return vision_erode(&vision_dilate(img));
+}
+
+// ---- deepen wave 3: median filter, histogram equalization,
+// integral image ----
+
+// 3x3 median filter (edge-replicating borders, like the blurs).
+// Removes salt-and-pepper noise while keeping step edges sharp --
+// the case a box blur visibly fails. Output size equals input.
+fn vision_median3(img: &VisionImage) -> VisionImage {
+    var out = vision_new(img.width, img.height, 0);
+    var y = 0;
+    while y < img.height {
+        var x = 0;
+        while x < img.width {
+            var vals: List<Int> = [];
+            var dy = 0 - 1;
+            while dy <= 1 {
+                var dx = 0 - 1;
+                while dx <= 1 {
+                    vals.push(vision_get_clamped(img, x + dx,
+                                                 y + dy));
+                    dx = dx + 1;
+                }
+                dy = dy + 1;
+            }
+            // Insertion sort of 9 values; median is index 4.
+            var i = 1;
+            while i < 9 {
+                let key = vals[i];
+                var j = i - 1;
+                while j >= 0 && vals[j] > key {
+                    vals[j + 1] = vals[j];
+                    j = j - 1;
+                }
+                vals[j + 1] = key;
+                i = i + 1;
+            }
+            out.pixels[y * img.width + x] = vals[4];
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return out;
+}
+// Histogram equalization: remap each level v through the
+// cumulative distribution, scaled so the darkest present level
+// maps to 0 and the brightest to 255:
+//   out(v) = round((cdf(v) - cdf_min) * 255 / (N - cdf_min))
+// A flat image (single level) is returned unchanged -- there is
+// no contrast to spread, and dividing by N - cdf_min = 0 would
+// be meaningless. Empty image returns empty.
+fn vision_equalize(img: &VisionImage) -> VisionImage {
+    var out = vision_new(img.width, img.height, 0);
+    let n = img.pixels.len();
+    if n == 0 {
+        return vision_clone(&out);
+    }
+    let hist = vision_histogram(img);
+    var cdf: List<Int> = [];
+    var running = 0;
+    var cdf_min = 0;
+    var v = 0;
+    while v < 256 {
+        running = running + hist[v];
+        cdf.push(running);
+        if cdf_min == 0 && hist[v] > 0 {
+            cdf_min = running;
+        }
+        v = v + 1;
+    }
+    if n == cdf_min {
+        var i = 0;
+        while i < n {
+            out.pixels[i] = vision_clamp_pixel(img.pixels[i]);
+            i = i + 1;
+        }
+        return vision_clone(&out);
+    }
+    var lut: List<Int> = [];
+    v = 0;
+    while v < 256 {
+        // Round to nearest: add half the denominator first.
+        let num = (cdf[v] - cdf_min) * 255;
+        let den = n - cdf_min;
+        var mapped = (num + den / 2) / den;
+        if cdf[v] <= cdf_min {
+            mapped = 0;
+        }
+        lut.push(vision_clamp_pixel(mapped));
+        v = v + 1;
+    }
+    var i = 0;
+    while i < n {
+        out.pixels[i] = lut[vision_clamp_pixel(img.pixels[i])];
+        i = i + 1;
+    }
+    return out;
+}
+// Integral image (summed-area table): (width+1) x (height+1)
+// table where entry (x, y) is the sum of all pixels with
+// px < x and py < y. Any axis-aligned rectangle sum is then
+// four lookups -- the basis of fast box blur / Haar features.
+fn vision_integral(img: &VisionImage) -> List<Int> {
+    let stride = img.width + 1;
+    var table: List<Int> = [];
+    var i = 0;
+    while i < stride * (img.height + 1) {
+        table.push(0);
+        i = i + 1;
+    }
+    var y = 0;
+    while y < img.height {
+        var row_sum = 0;
+        var x = 0;
+        while x < img.width {
+            row_sum = row_sum
+                + vision_clamp_pixel(img.pixels[y * img.width + x]);
+            table[(y + 1) * stride + (x + 1)] =
+                table[y * stride + (x + 1)] + row_sum;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return table;
+}
+// Sum of pixels in rectangle [x, x+w) x [y, y+h), clamped to the
+// image; empty/outside rectangles sum to 0. `table` must come
+// from vision_integral(img) -- a wrong-sized table returns 0
+// rather than reading out of bounds.
+fn vision_rect_sum(img: &VisionImage, table: &List<Int>,
+                   x: Int, y: Int, w: Int, h: Int) -> Int {
+    let stride = img.width + 1;
+    if table.len() != stride * (img.height + 1) {
+        return 0;
+    }
+    var x0 = x;
+    var y0 = y;
+    var x1 = x + w;
+    var y1 = y + h;
+    if x0 < 0 { x0 = 0; }
+    if y0 < 0 { y0 = 0; }
+    if x1 > img.width { x1 = img.width; }
+    if y1 > img.height { y1 = img.height; }
+    if x1 <= x0 || y1 <= y0 {
+        return 0;
+    }
+    return table[y1 * stride + x1] - table[y0 * stride + x1]
+        - table[y1 * stride + x0] + table[y0 * stride + x0];
+}
+// Mean of a rectangle in milli-units (mean * 1000), or -1 for an
+// empty rectangle -- integer-exact, no float rounding surprises.
+fn vision_rect_mean_milli(img: &VisionImage, table: &List<Int>,
+                          x: Int, y: Int, w: Int,
+                          h: Int) -> Int {
+    var x0 = x;
+    var y0 = y;
+    var x1 = x + w;
+    var y1 = y + h;
+    if x0 < 0 { x0 = 0; }
+    if y0 < 0 { y0 = 0; }
+    if x1 > img.width { x1 = img.width; }
+    if y1 > img.height { y1 = img.height; }
+    if x1 <= x0 || y1 <= y0 {
+        return 0 - 1;
+    }
+    let sum = vision_rect_sum(img, table, x, y, w, h);
+    return sum * 1000 / ((x1 - x0) * (y1 - y0));
+}
+// Smallest level v such that at least p_milli/1000 of pixels are
+// <= v (p_milli clamped to 0..1000; 0 gives the minimum present
+// level, 1000 the maximum). -1 for an empty image. This is the
+// percentile a contrast-stretch would anchor on.
+fn vision_percentile(img: &VisionImage, p_milli: Int) -> Int {
+    let n = img.pixels.len();
+    if n == 0 {
+        return 0 - 1;
+    }
+    var p = p_milli;
+    if p < 0 { p = 0; }
+    if p > 1000 { p = 1000; }
+    // Rank of the wanted pixel, 1-based, at least 1.
+    var rank = (p * n + 999) / 1000;
+    if rank < 1 { rank = 1; }
+    if rank > n { rank = n; }
+    let hist = vision_histogram(img);
+    var running = 0;
+    var v = 0;
+    while v < 256 {
+        running = running + hist[v];
+        if running >= rank {
+            return v;
+        }
+        v = v + 1;
+    }
+    return 255;
+}
+
+// ---- deepen wave 3 (completion): gamma/stretch, convolution,
+// Canny, bilinear/rotate/translate, adaptive threshold, template
+// matching, distance transform, morphology variants ----
+
+fn vision_abs_float(x: Float) -> Float {
+    if x < 0.0 { return 0.0 - x; }
+    return x;
+}
+fn vision_sin(x: Float) -> Float {
+    // Range-reduce to [-pi, pi], Taylor series.
+    let pi = 3.141592653589793;
+    var r = x;
+    while r > pi { r = r - 2.0 * pi; }
+    while r < 0.0 - pi { r = r + 2.0 * pi; }
+    var term = r;
+    var sum = r;
+    var n = 1;
+    while n <= 10 {
+        term = 0.0 - term * r * r
+            / toFloat((2 * n) * (2 * n + 1));
+        sum = sum + term;
+        n = n + 1;
+    }
+    return sum;
+}
+fn vision_cos(x: Float) -> Float {
+    return vision_sin(x + 1.5707963267948966);
+}
+fn vision_exp(x: Float) -> Float {
+    var t = x;
+    var halvings = 0;
+    while vision_abs_float(t) > 0.25 {
+        t = t / 2.0;
+        halvings = halvings + 1;
+    }
+    var sum: Float = 1.0;
+    var term: Float = 1.0;
+    var n = 1;
+    while n <= 14 {
+        term = term * t / toFloat(n);
+        sum = sum + term;
+        n = n + 1;
+    }
+    var i = 0;
+    while i < halvings {
+        sum = sum * sum;
+        i = i + 1;
+    }
+    return sum;
+}
+fn vision_ln(x: Float) -> Float {
+    if x <= 0.0 {
+        return 0.0 - 1.0e30;
+    }
+    // ln(x) = 2 * atanh((x-1)/(x+1)) after scaling x near 1.
+    var v = x;
+    var k = 0;
+    while v > 1.5 {
+        v = v / 2.0;
+        k = k + 1;
+    }
+    while v < 0.75 {
+        v = v * 2.0;
+        k = k - 1;
+    }
+    let t = (v - 1.0) / (v + 1.0);
+    let t2 = t * t;
+    var term = t;
+    var sum = t;
+    var n = 1;
+    while n <= 12 {
+        term = term * t2;
+        sum = sum + term / toFloat(2 * n + 1);
+        n = n + 1;
+    }
+    return 2.0 * sum + toFloat(k) * 0.6931471805599453;
+}
+fn vision_pow(base: Float, exponent: Float) -> Float {
+    if base <= 0.0 {
+        return 0.0;
+    }
+    return vision_exp(exponent * vision_ln(base));
+}
+// Gamma correction: out = 255 * (v/255)^gamma. gamma < 1
+// brightens shadows, > 1 darkens. gamma <= 0 returns a clone.
+fn vision_gamma(img: &VisionImage, gamma: Float) -> VisionImage {
+    if gamma <= 0.0 {
+        return vision_clone(img);
+    }
+    var lut: List<Int> = [];
+    var v = 0;
+    while v < 256 {
+        let mapped = 255.0 * vision_pow(toFloat(v) / 255.0, gamma);
+        lut.push(vision_clamp_pixel(toInt(mapped + 0.5)));
+        v = v + 1;
+    }
+    var out = vision_new(img.width, img.height, 0);
+    var i = 0;
+    while i < img.pixels.len() {
+        out.pixels[i] = lut[vision_clamp_pixel(img.pixels[i])];
+        i = i + 1;
+    }
+    return out;
+}
+// Contrast stretch: map [lo, hi] linearly onto [0, 255] with
+// clamping outside. hi <= lo returns a clone.
+fn vision_stretch(img: &VisionImage, lo: Int,
+                  hi: Int) -> VisionImage {
+    if hi <= lo {
+        return vision_clone(img);
+    }
+    var out = vision_new(img.width, img.height, 0);
+    var i = 0;
+    while i < img.pixels.len() {
+        let v = vision_clamp_pixel(img.pixels[i]);
+        out.pixels[i] = vision_clamp_pixel(
+            (v - lo) * 255 / (hi - lo));
+        i = i + 1;
+    }
+    return out;
+}
+// Auto stretch to the image's own min/max. A flat image is
+// returned unchanged.
+fn vision_stretch_auto(img: &VisionImage) -> VisionImage {
+    if img.pixels.len() == 0 {
+        return vision_clone(img);
+    }
+    return vision_stretch(img, vision_min(img), vision_max(img));
+}
+// Generic convolution with an odd square kernel (row-major,
+// size*size entries), integer divisor and offset:
+// out = clamp(sum(kernel * neighbourhood) / divisor + offset).
+// Edge-replicating borders. A malformed kernel (even size,
+// wrong length) or divisor 0 returns a clone. Sharpen, emboss,
+// Sobel-X etc. are all one call with the right kernel.
+fn vision_convolve(img: &VisionImage, kernel: &List<Int>,
+                   size: Int, divisor: Int,
+                   offset: Int) -> VisionImage {
+    if size < 1 || size % 2 == 0
+        || kernel.len() != size * size || divisor == 0 {
+        return vision_clone(img);
+    }
+    let radius = size / 2;
+    var out = vision_new(img.width, img.height, 0);
+    var y = 0;
+    while y < img.height {
+        var x = 0;
+        while x < img.width {
+            var sum = 0;
+            var ky = 0;
+            while ky < size {
+                var kx = 0;
+                while kx < size {
+                    sum = sum + kernel[ky * size + kx]
+                        * vision_get_clamped(img,
+                            x + kx - radius, y + ky - radius);
+                    kx = kx + 1;
+                }
+                ky = ky + 1;
+            }
+            var v = sum / divisor;
+            // Round half away from zero for positive sums (the
+            // common case); integer division already truncates
+            // toward zero in YEV, matching C.
+            if sum > 0 && divisor > 0 {
+                v = (sum + divisor / 2) / divisor;
+            }
+            out.pixels[y * img.width + x] =
+                vision_clamp_pixel(v + offset);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return out;
+}
+// Bilinear resize. Pixel-centre alignment: destination pixel
+// centres map proportionally into the source. Non-positive
+// target size gives a 0x0 image; empty source stays empty.
+fn vision_resize_bilinear(img: &VisionImage, new_w: Int,
+                          new_h: Int) -> VisionImage {
+    if new_w <= 0 || new_h <= 0 {
+        return vision_new(0, 0, 0);
+    }
+    var out = vision_new(new_w, new_h, 0);
+    if img.width == 0 || img.height == 0 {
+        return vision_clone(&out);
+    }
+    var y = 0;
+    while y < new_h {
+        let src_y = (toFloat(y) + 0.5) * toFloat(img.height)
+            / toFloat(new_h) - 0.5;
+        var y0 = toInt(src_y);
+        if src_y < 0.0 && toFloat(y0) != src_y {
+            y0 = y0 - 1;
+        }
+        let fy = src_y - toFloat(y0);
+        var x = 0;
+        while x < new_w {
+            let src_x = (toFloat(x) + 0.5) * toFloat(img.width)
+                / toFloat(new_w) - 0.5;
+            var x0 = toInt(src_x);
+            if src_x < 0.0 && toFloat(x0) != src_x {
+                x0 = x0 - 1;
+            }
+            let fx = src_x - toFloat(x0);
+            let p00 = toFloat(vision_get_clamped(img, x0, y0));
+            let p10 = toFloat(vision_get_clamped(img, x0 + 1, y0));
+            let p01 = toFloat(vision_get_clamped(img, x0, y0 + 1));
+            let p11 = toFloat(vision_get_clamped(img,
+                                                 x0 + 1, y0 + 1));
+            let top = p00 + (p10 - p00) * fx;
+            let bottom = p01 + (p11 - p01) * fx;
+            let v = top + (bottom - top) * fy;
+            out.pixels[y * new_w + x] =
+                vision_clamp_pixel(toInt(v + 0.5));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return out;
+}
+// Rotate by an arbitrary angle (degrees, counter-clockwise in
+// mathematical orientation; because y grows downward this
+// appears clockwise on screen -- same convention as most image
+// libraries' positive angle with y-down coordinates documented
+// here explicitly). Output canvas grows to fit the whole image;
+// uncovered corners are `fill`. Bilinear sampling.
+fn vision_rotate(img: &VisionImage, degrees: Float,
+                 fill: Int) -> VisionImage {
+    if img.width == 0 || img.height == 0 {
+        return vision_clone(img);
+    }
+    let rad = degrees * 3.141592653589793 / 180.0;
+    let c = vision_cos(rad);
+    let s = vision_sin(rad);
+    var ac = c;
+    if ac < 0.0 { ac = 0.0 - ac; }
+    var as_ = s;
+    if as_ < 0.0 { as_ = 0.0 - as_; }
+    var new_w = toInt(toFloat(img.width) * ac
+        + toFloat(img.height) * as_ + 0.5);
+    var new_h = toInt(toFloat(img.width) * as_
+        + toFloat(img.height) * ac + 0.5);
+    if new_w < 1 { new_w = 1; }
+    if new_h < 1 { new_h = 1; }
+    var out = vision_new(new_w, new_h, fill);
+    let cx_old = toFloat(img.width - 1) / 2.0;
+    let cy_old = toFloat(img.height - 1) / 2.0;
+    let cx_new = toFloat(new_w - 1) / 2.0;
+    let cy_new = toFloat(new_h - 1) / 2.0;
+    var y = 0;
+    while y < new_h {
+        var x = 0;
+        while x < new_w {
+            let dx = toFloat(x) - cx_new;
+            let dy = toFloat(y) - cy_new;
+            // Inverse rotation.
+            let src_x = c * dx + s * dy + cx_old;
+            let src_y = 0.0 - s * dx + c * dy + cy_old;
+            if src_x >= 0.0 - 0.5 && src_y >= 0.0 - 0.5
+                && src_x <= toFloat(img.width) - 0.5
+                && src_y <= toFloat(img.height) - 0.5 {
+                var x0 = toInt(src_x);
+                if src_x < 0.0 && toFloat(x0) != src_x {
+                    x0 = x0 - 1;
+                }
+                var y0 = toInt(src_y);
+                if src_y < 0.0 && toFloat(y0) != src_y {
+                    y0 = y0 - 1;
+                }
+                let fx = src_x - toFloat(x0);
+                let fy = src_y - toFloat(y0);
+                let p00 = toFloat(vision_get_clamped(img, x0, y0));
+                let p10 = toFloat(vision_get_clamped(img,
+                                                     x0 + 1, y0));
+                let p01 = toFloat(vision_get_clamped(img,
+                                                     x0, y0 + 1));
+                let p11 = toFloat(vision_get_clamped(img,
+                                                     x0 + 1, y0 + 1));
+                let top = p00 + (p10 - p00) * fx;
+                let bottom = p01 + (p11 - p01) * fx;
+                let v = top + (bottom - top) * fy;
+                out.pixels[y * new_w + x] =
+                    vision_clamp_pixel(toInt(v + 0.5));
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return out;
+}
+// Translate by (dx, dy) pixels, same canvas size, exposed area
+// filled with `fill`.
+fn vision_translate(img: &VisionImage, dx: Int, dy: Int,
+                    fill: Int) -> VisionImage {
+    var out = vision_new(img.width, img.height, fill);
+    var y = 0;
+    while y < img.height {
+        var x = 0;
+        while x < img.width {
+            let sx = x - dx;
+            let sy = y - dy;
+            if sx >= 0 && sy >= 0 && sx < img.width
+                && sy < img.height {
+                out.pixels[y * img.width + x] =
+                    vision_clamp_pixel(img.pixels[sy * img.width
+                                                  + sx]);
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return out;
+}
+// Adaptive (local-mean) threshold: a pixel becomes 255 when it
+// exceeds the mean of its (2*radius+1)^2 neighbourhood minus
+// `offset`. Handles uneven lighting that defeats a global
+// threshold. Uses the integral image, so cost is O(1) per pixel
+// at any radius. radius < 1 returns a clone.
+fn vision_adaptive_threshold(img: &VisionImage, radius: Int,
+                             offset: Int) -> VisionImage {
+    if radius < 1 || img.width == 0 || img.height == 0 {
+        return vision_clone(img);
+    }
+    let table = vision_integral(img);
+    var out = vision_new(img.width, img.height, 0);
+    var y = 0;
+    while y < img.height {
+        var x = 0;
+        while x < img.width {
+            let mean_milli = vision_rect_mean_milli(
+                img, &table, x - radius, y - radius,
+                2 * radius + 1, 2 * radius + 1);
+            let v = vision_clamp_pixel(img.pixels[y * img.width + x]);
+            if v * 1000 > mean_milli - offset * 1000 {
+                out.pixels[y * img.width + x] = 255;
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return out;
+}
+struct VisionMatch {
+    found: Bool,
+    x: Int,
+    y: Int,
+    // Mean squared difference at the best position (lower is
+    // better; 0 = exact copy present).
+    score_milli: Int
+}
+// Template matching by exhaustive SSD search. Returns the best
+// top-left position; found=false when the template is empty or
+// larger than the image. O(W*H*tw*th) -- honest brute force for
+// the image sizes this library targets.
+fn vision_template_match(img: &VisionImage,
+                         template: &VisionImage) -> VisionMatch {
+    let none = VisionMatch {
+        found: false, x: 0 - 1, y: 0 - 1, score_milli: 0 - 1
+    };
+    if template.width == 0 || template.height == 0
+        || template.width > img.width
+        || template.height > img.height {
+        return none;
+    }
+    var best_x = 0;
+    var best_y = 0;
+    var best_ssd = 0 - 1;
+    var y = 0;
+    while y + template.height <= img.height {
+        var x = 0;
+        while x + template.width <= img.width {
+            var ssd = 0;
+            var ty = 0;
+            while ty < template.height {
+                var tx = 0;
+                while tx < template.width {
+                    let d = vision_clamp_pixel(
+                            img.pixels[(y + ty) * img.width + x + tx])
+                        - vision_clamp_pixel(
+                            template.pixels[ty * template.width + tx]);
+                    ssd = ssd + d * d;
+                    tx = tx + 1;
+                }
+                ty = ty + 1;
+            }
+            if best_ssd < 0 || ssd < best_ssd {
+                best_ssd = ssd;
+                best_x = x;
+                best_y = y;
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    let area = template.width * template.height;
+    return VisionMatch {
+        found: true, x: best_x, y: best_y,
+        score_milli: best_ssd * 1000 / area
+    };
+}
+// Chamfer distance transform of a binary image: for every
+// foreground pixel (> 0), distance to the nearest background
+// pixel in milli-pixels (orthogonal step 1000, diagonal 1414).
+// Background is 0. Two-pass dynamic programming, exact for the
+// chamfer metric. Empty image gives an empty list.
+fn vision_distance_transform(img: &VisionImage) -> List<Int> {
+    var dist: List<Int> = [];
+    let inf = 1000000000;
+    var i = 0;
+    while i < img.pixels.len() {
+        if vision_clamp_pixel(img.pixels[i]) > 0 {
+            dist.push(inf);
+        } else {
+            dist.push(0);
+        }
+        i = i + 1;
+    }
+    if img.width == 0 || img.height == 0 {
+        var empty: List<Int> = [];
+        return empty;
+    }
+    // Forward pass.
+    var y = 0;
+    while y < img.height {
+        var x = 0;
+        while x < img.width {
+            let idx = y * img.width + x;
+            if dist[idx] > 0 {
+                var best = dist[idx];
+                if x > 0 && dist[idx - 1] + 1000 < best {
+                    best = dist[idx - 1] + 1000;
+                }
+                if y > 0 {
+                    if dist[idx - img.width] + 1000 < best {
+                        best = dist[idx - img.width] + 1000;
+                    }
+                    if x > 0
+                        && dist[idx - img.width - 1] + 1414 < best {
+                        best = dist[idx - img.width - 1] + 1414;
+                    }
+                    if x + 1 < img.width
+                        && dist[idx - img.width + 1] + 1414 < best {
+                        best = dist[idx - img.width + 1] + 1414;
+                    }
+                }
+                dist[idx] = best;
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    // Backward pass.
+    y = img.height - 1;
+    while y >= 0 {
+        var x = img.width - 1;
+        while x >= 0 {
+            let idx = y * img.width + x;
+            if dist[idx] > 0 {
+                var best = dist[idx];
+                if x + 1 < img.width && dist[idx + 1] + 1000 < best {
+                    best = dist[idx + 1] + 1000;
+                }
+                if y + 1 < img.height {
+                    if dist[idx + img.width] + 1000 < best {
+                        best = dist[idx + img.width] + 1000;
+                    }
+                    if x + 1 < img.width
+                        && dist[idx + img.width + 1] + 1414 < best {
+                        best = dist[idx + img.width + 1] + 1414;
+                    }
+                    if x > 0
+                        && dist[idx + img.width - 1] + 1414 < best {
+                        best = dist[idx + img.width - 1] + 1414;
+                    }
+                }
+                dist[idx] = best;
+            }
+            x = x - 1;
+        }
+        y = y - 1;
+    }
+    return dist;
+}
+// Morphological gradient (dilate - erode): outlines of bright
+// structures. Top-hat (image - open): bright detail smaller
+// than the structuring element. Black-hat (close - image):
+// dark detail. All saturating at 0.
+fn vision_morph_gradient(img: &VisionImage) -> VisionImage {
+    let d = vision_dilate(img);
+    let e = vision_erode(img);
+    var out = vision_new(img.width, img.height, 0);
+    var i = 0;
+    while i < img.pixels.len() {
+        out.pixels[i] = vision_clamp_pixel(d.pixels[i]
+                                           - e.pixels[i]);
+        i = i + 1;
+    }
+    return out;
+}
+fn vision_tophat(img: &VisionImage) -> VisionImage {
+    let opened = vision_open(img);
+    var out = vision_new(img.width, img.height, 0);
+    var i = 0;
+    while i < img.pixels.len() {
+        out.pixels[i] = vision_clamp_pixel(
+            vision_clamp_pixel(img.pixels[i]) - opened.pixels[i]);
+        i = i + 1;
+    }
+    return out;
+}
+fn vision_blackhat(img: &VisionImage) -> VisionImage {
+    let closed = vision_close(img);
+    var out = vision_new(img.width, img.height, 0);
+    var i = 0;
+    while i < img.pixels.len() {
+        out.pixels[i] = vision_clamp_pixel(
+            closed.pixels[i]
+                - vision_clamp_pixel(img.pixels[i]));
+        i = i + 1;
+    }
+    return out;
+}
+// Canny edge detection: Gaussian blur, Sobel gradients,
+// non-maximum suppression along the quantised gradient
+// direction, then double-threshold hysteresis (weak pixels
+// survive only when connected to a strong pixel). Thresholds
+// are on gradient magnitude |Gx|+|Gy| (0..1020 for a full
+// step). Output is binary 0/255. Invalid thresholds
+// (low < 0 or high < low) return a blank image of the same
+// size rather than guessing.
+fn vision_canny(img: &VisionImage, low: Int,
+                high: Int) -> VisionImage {
+    var out = vision_new(img.width, img.height, 0);
+    if img.width < 3 || img.height < 3 || low < 0 || high < low {
+        return vision_clone(&out);
+    }
+    let blurred = vision_blur_gaussian3(img);
+    var mag: List<Int> = [];
+    var dir: List<Int> = [];
+    var i = 0;
+    while i < img.pixels.len() {
+        mag.push(0);
+        dir.push(0);
+        i = i + 1;
+    }
+    var y = 1;
+    while y < img.height - 1 {
+        var x = 1;
+        while x < img.width - 1 {
+            let gx = (vision_get_clamped(&blurred, x + 1, y - 1)
+                + 2 * vision_get_clamped(&blurred, x + 1, y)
+                + vision_get_clamped(&blurred, x + 1, y + 1))
+                - (vision_get_clamped(&blurred, x - 1, y - 1)
+                + 2 * vision_get_clamped(&blurred, x - 1, y)
+                + vision_get_clamped(&blurred, x - 1, y + 1));
+            let gy = (vision_get_clamped(&blurred, x - 1, y + 1)
+                + 2 * vision_get_clamped(&blurred, x, y + 1)
+                + vision_get_clamped(&blurred, x + 1, y + 1))
+                - (vision_get_clamped(&blurred, x - 1, y - 1)
+                + 2 * vision_get_clamped(&blurred, x, y - 1)
+                + vision_get_clamped(&blurred, x + 1, y - 1));
+            var agx = gx;
+            if agx < 0 { agx = 0 - agx; }
+            var agy = gy;
+            if agy < 0 { agy = 0 - agy; }
+            let idx = y * img.width + x;
+            mag[idx] = agx + agy;
+            // Quantise direction to 0 (E-W), 1 (NE-SW),
+            // 2 (N-S), 3 (NW-SE) by comparing |gy|/|gx| to
+            // tan(22.5 deg) ~ 0.414 and tan(67.5) ~ 2.414,
+            // in integer form.
+            if agy * 1000 <= agx * 414 {
+                dir[idx] = 0;
+            } else if agy * 1000 >= agx * 2414 {
+                dir[idx] = 2;
+            } else if (gx > 0 && gy > 0) || (gx < 0 && gy < 0) {
+                dir[idx] = 3;
+            } else {
+                dir[idx] = 1;
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    // Non-maximum suppression + threshold classification:
+    // state 0 = none, 1 = weak, 2 = strong.
+    var state: List<Int> = [];
+    i = 0;
+    while i < img.pixels.len() {
+        state.push(0);
+        i = i + 1;
+    }
+    y = 1;
+    while y < img.height - 1 {
+        var x = 1;
+        while x < img.width - 1 {
+            let idx = y * img.width + x;
+            var n1 = 0;
+            var n2 = 0;
+            if dir[idx] == 0 {
+                n1 = mag[idx - 1];
+                n2 = mag[idx + 1];
+            } else if dir[idx] == 2 {
+                n1 = mag[idx - img.width];
+                n2 = mag[idx + img.width];
+            } else if dir[idx] == 3 {
+                n1 = mag[idx - img.width - 1];
+                n2 = mag[idx + img.width + 1];
+            } else {
+                n1 = mag[idx - img.width + 1];
+                n2 = mag[idx + img.width - 1];
+            }
+            if mag[idx] >= n1 && mag[idx] >= n2 {
+                if mag[idx] >= high {
+                    state[idx] = 2;
+                } else if mag[idx] >= low {
+                    state[idx] = 1;
+                }
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    // Hysteresis: flood from strong pixels through weak ones
+    // (8-connected), repeated sweeps until stable.
+    var changed = true;
+    while changed {
+        changed = false;
+        y = 1;
+        while y < img.height - 1 {
+            var x = 1;
+            while x < img.width - 1 {
+                let idx = y * img.width + x;
+                if state[idx] == 1 {
+                    var dy = 0 - 1;
+                    var promoted = false;
+                    while dy <= 1 && !promoted {
+                        var dx = 0 - 1;
+                        while dx <= 1 && !promoted {
+                            if state[(y + dy) * img.width + x + dx]
+                                == 2 {
+                                promoted = true;
+                            }
+                            dx = dx + 1;
+                        }
+                        dy = dy + 1;
+                    }
+                    if promoted {
+                        state[idx] = 2;
+                        changed = true;
+                    }
+                }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+    }
+    i = 0;
+    while i < img.pixels.len() {
+        if state[i] == 2 {
+            out.pixels[i] = 255;
+        }
+        i = i + 1;
+    }
+    return out;
 }

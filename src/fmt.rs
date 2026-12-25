@@ -217,11 +217,19 @@ fn escape(s: &str) -> String {
     out
 }
 
+fn render_bound(b: crate::ast::RangeBound) -> String {
+    match b.suffix {
+        Some(sfx) => format!("{}{}", b.value, sfx.text()),
+        None => b.value.to_string(),
+    }
+}
+
 fn pattern(p: &Pattern) -> String {
     match p {
         Pattern::Wildcard => "_".into(),
         Pattern::Binding(n) => n.clone(),
         Pattern::Literal(LitPat::Int(n)) => n.to_string(),
+        Pattern::Literal(LitPat::Num(v)) => v.render(),
         Pattern::Literal(LitPat::Bool(b)) => b.to_string(),
         Pattern::Literal(LitPat::Str(s)) => format!("\"{}\"", escape(s)),
         Pattern::Tuple(pats) => {
@@ -244,9 +252,9 @@ fn pattern(p: &Pattern) -> String {
         }
         Pattern::Range { lo, hi, inclusive } => format!(
             "{}..{}{}",
-            lo.map(|n| n.to_string()).unwrap_or_default(),
+            lo.map(render_bound).unwrap_or_default(),
             if *inclusive { "=" } else { "" },
-            hi.map(|n| n.to_string()).unwrap_or_default()
+            hi.map(render_bound).unwrap_or_default()
         ),
         Pattern::At(name, inner) => format!("{name} @ {}", pattern(inner)),
         Pattern::Struct { name, fields, rest } => {
@@ -657,6 +665,16 @@ impl Formatter {
     fn expr(&mut self, e: &Expr, parent_prec: u8) -> String {
         match &e.kind {
             ExprKind::Int(n) => n.to_string(),
+            ExprKind::Num(v) => {
+                let s = v.render();
+                // A negative literal in postfix position needs
+                // parentheses: `(-128i8).checked_neg()`.
+                if parent_prec >= 9 && s.starts_with('-') {
+                    format!("({s})")
+                } else {
+                    s
+                }
+            }
             ExprKind::Float(n) => {
                 let s = format!("{n}");
                 if s.contains('.') || s.contains('e') {
@@ -756,7 +774,12 @@ impl Formatter {
                     UnOp::RefMut => "&mut ",
                     UnOp::BitNot => "~",
                 };
-                format!("{prefix}{}", self.expr(inner, 9))
+                let s = format!("{prefix}{}", self.expr(inner, 9));
+                if parent_prec >= 9 {
+                    format!("({s})")
+                } else {
+                    s
+                }
             }
             ExprKind::Binary(op, lhs, rhs) => {
                 let op = *op;

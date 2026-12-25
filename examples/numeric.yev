@@ -1,0 +1,15 @@
+// Expected stdout: 42 / 18446744073709551615 / 3.75 / x / 44 / none
+fn main() -> Int {
+    let a: Int32 = 40i32;
+    let b: Int32 = 2i32;
+    println(a + b);
+    println(UInt64::MAX);
+    println(1.5f32 + 2.25f32);
+    println('x');
+    println(200u8.wrapping_add(100u8));
+    match 200u8.checked_add(100u8) {
+        Some(v) => println(v),
+        None => println("none"),
+    };
+    return 0;
+}

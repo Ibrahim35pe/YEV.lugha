@@ -226,10 +226,220 @@ pub struct Expr {
     pub span: Span,
 }
 
+/// Suffix of a numeric literal (`42i32`, `1.5f32`, `255u8`).
+/// Unsuffixed integer literals are `Int` (Int64) and unsuffixed
+/// float literals are `Float` (Float64); there is no literal
+/// type inference or implicit conversion between numeric types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NumSuffix {
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
+    F32,
+    F64,
+}
+
+impl NumSuffix {
+    pub fn text(self) -> &'static str {
+        match self {
+            NumSuffix::I8 => "i8",
+            NumSuffix::I16 => "i16",
+            NumSuffix::I32 => "i32",
+            NumSuffix::I64 => "i64",
+            NumSuffix::U8 => "u8",
+            NumSuffix::U16 => "u16",
+            NumSuffix::U32 => "u32",
+            NumSuffix::U64 => "u64",
+            NumSuffix::F32 => "f32",
+            NumSuffix::F64 => "f64",
+        }
+    }
+    /// The YEV type name this suffix denotes (`u8` is `Byte`).
+    pub fn type_name(self) -> &'static str {
+        match self {
+            NumSuffix::I8 => "Int8",
+            NumSuffix::I16 => "Int16",
+            NumSuffix::I32 => "Int32",
+            NumSuffix::I64 => "Int",
+            NumSuffix::U8 => "Byte",
+            NumSuffix::U16 => "UInt16",
+            NumSuffix::U32 => "UInt32",
+            NumSuffix::U64 => "UInt64",
+            NumSuffix::F32 => "Float32",
+            NumSuffix::F64 => "Float",
+        }
+    }
+    pub fn is_float(self) -> bool {
+        matches!(self, NumSuffix::F32 | NumSuffix::F64)
+    }
+    /// Inclusive value range of an integer suffix, as i128 so the
+    /// full UInt64 range is representable.
+    pub fn int_range(self) -> Option<(i128, i128)> {
+        let r = match self {
+            NumSuffix::I8 => (i8::MIN as i128, i8::MAX as i128),
+            NumSuffix::I16 => (i16::MIN as i128, i16::MAX as i128),
+            NumSuffix::I32 => (i32::MIN as i128, i32::MAX as i128),
+            NumSuffix::I64 => (i64::MIN as i128, i64::MAX as i128),
+            NumSuffix::U8 => (0, u8::MAX as i128),
+            NumSuffix::U16 => (0, u16::MAX as i128),
+            NumSuffix::U32 => (0, u32::MAX as i128),
+            NumSuffix::U64 => (0, u64::MAX as i128),
+            NumSuffix::F32 | NumSuffix::F64 => return None,
+        };
+        Some(r)
+    }
+}
+
+/// A suffixed numeric or character literal value. Plain `Int` /
+/// `Float` literals keep their own `ExprKind` variants; every
+/// other scalar literal (including `Char` and byte literals,
+/// which are `Byte`) is carried here.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NumValue {
+    Int8(i8),
+    Int16(i16),
+    Int32(i32),
+    Byte(u8),
+    UInt16(u16),
+    UInt32(u32),
+    UInt64(u64),
+    Float32(f32),
+    Char(char),
+}
+
+impl NumValue {
+    pub fn type_name(self) -> &'static str {
+        match self {
+            NumValue::Int8(_) => "Int8",
+            NumValue::Int16(_) => "Int16",
+            NumValue::Int32(_) => "Int32",
+            NumValue::Byte(_) => "Byte",
+            NumValue::UInt16(_) => "UInt16",
+            NumValue::UInt32(_) => "UInt32",
+            NumValue::UInt64(_) => "UInt64",
+            NumValue::Float32(_) => "Float32",
+            NumValue::Char(_) => "Char",
+        }
+    }
+    /// The 8-byte slot representation: signed integers are
+    /// sign-extended, unsigned integers and `Char` codepoints are
+    /// zero-extended, `Float32` is its IEEE-754 bit pattern in the
+    /// low 32 bits with the high bits zero.
+    pub fn slot_bits(self) -> i64 {
+        match self {
+            NumValue::Int8(v) => v as i64,
+            NumValue::Int16(v) => v as i64,
+            NumValue::Int32(v) => v as i64,
+            NumValue::Byte(v) => v as i64,
+            NumValue::UInt16(v) => v as i64,
+            NumValue::UInt32(v) => v as i64,
+            NumValue::UInt64(v) => v as i64,
+            NumValue::Float32(v) => v.to_bits() as i64,
+            NumValue::Char(v) => v as i64,
+        }
+    }
+    /// Build an integer literal value from a suffix and a signed
+    /// value, if it fits the suffix's range.
+    pub fn from_int(sfx: NumSuffix, value: i128) -> Option<NumValue> {
+        let (min, max) = sfx.int_range()?;
+        if value < min || value > max {
+            return None;
+        }
+        Some(match sfx {
+            NumSuffix::I8 => NumValue::Int8(value as i8),
+            NumSuffix::I16 => NumValue::Int16(value as i16),
+            NumSuffix::I32 => NumValue::Int32(value as i32),
+            NumSuffix::U8 => NumValue::Byte(value as u8),
+            NumSuffix::U16 => NumValue::UInt16(value as u16),
+            NumSuffix::U32 => NumValue::UInt32(value as u32),
+            NumSuffix::U64 => NumValue::UInt64(value as u64),
+            NumSuffix::I64 | NumSuffix::F32 | NumSuffix::F64 => return None,
+        })
+    }
+    /// The signed value of an integer literal, if this is one.
+    pub fn int_value(self) -> Option<i128> {
+        Some(match self {
+            NumValue::Int8(v) => v as i128,
+            NumValue::Int16(v) => v as i128,
+            NumValue::Int32(v) => v as i128,
+            NumValue::Byte(v) => v as i128,
+            NumValue::UInt16(v) => v as i128,
+            NumValue::UInt32(v) => v as i128,
+            NumValue::UInt64(v) => v as i128,
+            NumValue::Float32(_) | NumValue::Char(_) => return None,
+        })
+    }
+    pub fn suffix(self) -> Option<NumSuffix> {
+        Some(match self {
+            NumValue::Int8(_) => NumSuffix::I8,
+            NumValue::Int16(_) => NumSuffix::I16,
+            NumValue::Int32(_) => NumSuffix::I32,
+            NumValue::Byte(_) => NumSuffix::U8,
+            NumValue::UInt16(_) => NumSuffix::U16,
+            NumValue::UInt32(_) => NumSuffix::U32,
+            NumValue::UInt64(_) => NumSuffix::U64,
+            NumValue::Float32(_) => NumSuffix::F32,
+            NumValue::Char(_) => return None,
+        })
+    }
+    /// Source rendering with suffix, for the formatter.
+    pub fn render(self) -> String {
+        match self {
+            NumValue::Int8(v) => format!("{v}i8"),
+            NumValue::Int16(v) => format!("{v}i16"),
+            NumValue::Int32(v) => format!("{v}i32"),
+            NumValue::Byte(v) => format!("{v}u8"),
+            NumValue::UInt16(v) => format!("{v}u16"),
+            NumValue::UInt32(v) => format!("{v}u32"),
+            NumValue::UInt64(v) => format!("{v}u64"),
+            NumValue::Float32(v) => {
+                let s = format!("{v}");
+                if s.contains('.') || s.contains('e') {
+                    format!("{s}f32")
+                } else {
+                    format!("{s}.0f32")
+                }
+            }
+            NumValue::Char(v) => render_char_literal(v),
+        }
+    }
+}
+
+/// Source rendering of a character literal, escaping as needed.
+pub fn render_char_literal(c: char) -> String {
+    match c {
+        '\n' => "'\\n'".into(),
+        '\t' => "'\\t'".into(),
+        '\r' => "'\\r'".into(),
+        '\0' => "'\\0'".into(),
+        '\\' => "'\\\\'".into(),
+        '\'' => "'\\''".into(),
+        c if (c as u32) < 0x20 || (c as u32) == 0x7f => format!("'\\u{{{:x}}}'", c as u32),
+        c => format!("'{c}'"),
+    }
+}
+
+/// One bound of an integer range pattern. `value` is the signed
+/// bound (i128 so UInt64 bounds fit); `suffix` records the
+/// written suffix, if any — a suffixed bound must match the
+/// scrutinee type, an unsuffixed bound adopts any integer
+/// scrutinee type it fits in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RangeBound {
+    pub value: i128,
+    pub suffix: Option<NumSuffix>,
+}
+
 #[derive(Clone, Debug)]
 pub enum ExprKind {
     Int(i64),
     Float(f64),
+    Num(NumValue),
     Str(String),
     Bool(bool),
     Name(String),
@@ -306,14 +516,16 @@ pub enum Pattern {
     Tuple(Vec<Pattern>),
     Or(Vec<Pattern>),
     /// Integer range pattern: `1..=9`, `1..10`, `5..`, `..=0`,
-    /// `..10`. At least one bound is present (the parser rejects
-    /// a bare `..`); `inclusive` distinguishes `..=` from `..`
-    /// for the upper bound. Only matches `Int` scrutinees; the
-    /// checker rejects empty ranges and non-`Int` scrutinees.
-    /// A range never makes a match exhaustive by itself.
+    /// `..10`, `0u8..=255u8`. At least one bound is present (the
+    /// parser rejects a bare `..`); `inclusive` distinguishes
+    /// `..=` from `..` for the upper bound. Matches any integer
+    /// scrutinee; the checker rejects empty ranges, bounds that
+    /// do not fit the scrutinee type, and suffixed bounds whose
+    /// type differs from the scrutinee. A range never makes a
+    /// match exhaustive by itself.
     Range {
-        lo: Option<i64>,
-        hi: Option<i64>,
+        lo: Option<RangeBound>,
+        hi: Option<RangeBound>,
         inclusive: bool,
     },
     /// `name @ pattern`: binds the whole scrutinee value to
@@ -334,6 +546,7 @@ pub enum Pattern {
 #[derive(Clone, Debug, PartialEq)]
 pub enum LitPat {
     Int(i64),
+    Num(NumValue),
     Str(String),
     Bool(bool),
 }

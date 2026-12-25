@@ -712,3 +712,272 @@ fn hash_hkdf_sha256_hex(ikm: &String, salt: &String, info: &String,
         None => Option::None
     };
 }
+
+// SHA-512 and SHA-384 (FIPS 180-4), added for the TLS 1.3
+// TLS_AES_256_GCM_SHA384 suite, whose key schedule and
+// transcript hash are SHA-384. 64-bit words are carried as
+// hi/lo 32-bit halves in parallel lists (Int is signed
+// 64-bit and arithmetic aborts on overflow, so a word cannot
+// be held directly). Constants are the fractional parts of
+// the cube roots (K) and square roots (initial values) of
+// the first primes, as FIPS 180-4 defines them.
+
+fn hash_sha512_k_hi() -> List<Int> {
+    return [
+        1116352408, 1899447441, 3049323471, 3921009573,
+        961987163, 1508970993, 2453635748, 2870763221,
+        3624381080, 310598401, 607225278, 1426881987,
+        1925078388, 2162078206, 2614888103, 3248222580,
+        3835390401, 4022224774, 264347078, 604807628,
+        770255983, 1249150122, 1555081692, 1996064986,
+        2554220882, 2821834349, 2952996808, 3210313671,
+        3336571891, 3584528711, 113926993, 338241895,
+        666307205, 773529912, 1294757372, 1396182291,
+        1695183700, 1986661051, 2177026350, 2456956037,
+        2730485921, 2820302411, 3259730800, 3345764771,
+        3516065817, 3600352804, 4094571909, 275423344,
+        430227734, 506948616, 659060556, 883997877,
+        958139571, 1322822218, 1537002063, 1747873779,
+        1955562222, 2024104815, 2227730452, 2361852424,
+        2428436474, 2756734187, 3204031479, 3329325298,
+        3391569614, 3515267271, 3940187606, 4118630271,
+        116418474, 174292421, 289380356, 460393269,
+        685471733, 852142971, 1017036298, 1126000580,
+        1288033470, 1501505948, 1607167915, 1816402316
+    ];
+}
+fn hash_sha512_k_lo() -> List<Int> {
+    return [
+        3609767458, 602891725, 3964484399, 2173295548,
+        4081628472, 3053834265, 2937671579, 3664609560,
+        2734883394, 1164996542, 1323610764, 3590304994,
+        4068182383, 991336113, 633803317, 3479774868,
+        2666613458, 944711139, 2341262773, 2007800933,
+        1495990901, 1856431235, 3175218132, 2198950837,
+        3999719339, 766784016, 2566594879, 3203337956,
+        1034457026, 2466948901, 3758326383, 168717936,
+        1188179964, 1546045734, 1522805485, 2643833823,
+        2343527390, 1014477480, 1206759142, 344077627,
+        1290863460, 3158454273, 3505952657, 106217008,
+        3606008344, 1432725776, 1467031594, 851169720,
+        3100823752, 1363258195, 3750685593, 3785050280,
+        3318307427, 3812723403, 2003034995, 3602036899,
+        1575990012, 1125592928, 2716904306, 442776044,
+        593698344, 3733110249, 2999351573, 3815920427,
+        3928383900, 566280711, 3454069534, 4000239992,
+        1914138554, 2731055270, 3203993006, 320620315,
+        587496836, 1086792851, 365543100, 2618297676,
+        3409855158, 4234509866, 987167468, 1246189591
+    ];
+}
+// Add two 64-bit words held as (hi, lo) into out[at], out[at+1]
+// style parallel lists is awkward in YEV; words are instead
+// two-element lists [hi, lo] throughout this section.
+fn hash_add64w(a: &List<Int>, b: &List<Int>) -> List<Int> {
+    let lo = a[1] + b[1];
+    let carry = lo >> 32;
+    return [(a[0] + b[0] + carry) & 4294967295,
+        lo & 4294967295];
+}
+fn hash_rotr64w(a: &List<Int>, n: Int) -> List<Int> {
+    if n == 32 {
+        return [a[1], a[0]];
+    }
+    if n < 32 {
+        return [((a[0] >> n) | (a[1] << (32 - n))) & 4294967295,
+            ((a[1] >> n) | (a[0] << (32 - n))) & 4294967295];
+    }
+    let m = n - 32;
+    return [((a[1] >> m) | (a[0] << (32 - m))) & 4294967295,
+        ((a[0] >> m) | (a[1] << (32 - m))) & 4294967295];
+}
+fn hash_shr64w(a: &List<Int>, n: Int) -> List<Int> {
+    // Only n < 32 is used (6 and 7 in the message schedule).
+    return [a[0] >> n,
+        ((a[1] >> n) | (a[0] << (32 - n))) & 4294967295];
+}
+fn hash_xor64w(a: &List<Int>, b: &List<Int>) -> List<Int> {
+    return [a[0] ^ b[0], a[1] ^ b[1]];
+}
+fn hash_sha512_core(msg: &List<Int>, iv_hi: &List<Int>,
+        iv_lo: &List<Int>, out_len: Int) -> List<Int> {
+    var padded: List<Int> = [];
+    var i = 0;
+    while i < msg.len() {
+        padded.push(msg[i]);
+        i = i + 1;
+    }
+    let bit_len = msg.len() * 8;
+    padded.push(128);
+    while padded.len() % 128 != 112 {
+        padded.push(0);
+    }
+    // 128-bit big-endian bit length; messages here are far
+    // below 2^64 bits, so the high half is zero.
+    i = 0;
+    while i < 8 {
+        padded.push(0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 8 {
+        padded.push((bit_len >> (56 - i * 8)) & 255);
+        i = i + 1;
+    }
+    var state: List<List<Int>> = [];
+    i = 0;
+    while i < 8 {
+        state.push([iv_hi[i], iv_lo[i]]);
+        i = i + 1;
+    }
+    let k_hi = hash_sha512_k_hi();
+    let k_lo = hash_sha512_k_lo();
+    var block_at = 0;
+    while block_at < padded.len() {
+        var w: List<List<Int>> = [];
+        i = 0;
+        while i < 16 {
+            let at = block_at + i * 8;
+            w.push([
+                (padded[at] << 24) | (padded[at + 1] << 16)
+                    | (padded[at + 2] << 8) | padded[at + 3],
+                (padded[at + 4] << 24) | (padded[at + 5] << 16)
+                    | (padded[at + 6] << 8) | padded[at + 7]
+            ]);
+            i = i + 1;
+        }
+        while w.len() < 80 {
+            let t = w.len();
+            let s0 = hash_xor64w(&hash_xor64w(
+                &hash_rotr64w(&w[t - 15], 1),
+                &hash_rotr64w(&w[t - 15], 8)),
+                &hash_shr64w(&w[t - 15], 7));
+            let s1 = hash_xor64w(&hash_xor64w(
+                &hash_rotr64w(&w[t - 2], 19),
+                &hash_rotr64w(&w[t - 2], 61)),
+                &hash_shr64w(&w[t - 2], 6));
+            w.push(hash_add64w(&hash_add64w(&w[t - 16], &s0),
+                &hash_add64w(&w[t - 7], &s1)));
+        }
+        var a = [state[0][0], state[0][1]];
+        var b = [state[1][0], state[1][1]];
+        var c = [state[2][0], state[2][1]];
+        var d = [state[3][0], state[3][1]];
+        var e = [state[4][0], state[4][1]];
+        var f = [state[5][0], state[5][1]];
+        var g = [state[6][0], state[6][1]];
+        var h = [state[7][0], state[7][1]];
+        var round = 0;
+        while round < 80 {
+            let big_s1 = hash_xor64w(&hash_xor64w(
+                &hash_rotr64w(&e, 14), &hash_rotr64w(&e, 18)),
+                &hash_rotr64w(&e, 41));
+            let ch = [((e[0] & f[0])
+                    ^ ((4294967295 - e[0]) & g[0])),
+                ((e[1] & f[1])
+                    ^ ((4294967295 - e[1]) & g[1]))];
+            let temp1 = hash_add64w(&hash_add64w(
+                &hash_add64w(&h, &big_s1),
+                &hash_add64w(&ch, &[k_hi[round], k_lo[round]])),
+                &w[round]);
+            let big_s0 = hash_xor64w(&hash_xor64w(
+                &hash_rotr64w(&a, 28), &hash_rotr64w(&a, 34)),
+                &hash_rotr64w(&a, 39));
+            let maj = [((a[0] & b[0]) ^ (a[0] & c[0])
+                    ^ (b[0] & c[0])),
+                ((a[1] & b[1]) ^ (a[1] & c[1])
+                    ^ (b[1] & c[1]))];
+            let temp2 = hash_add64w(&big_s0, &maj);
+            h = g;
+            g = f;
+            f = e;
+            e = hash_add64w(&d, &temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = hash_add64w(&temp1, &temp2);
+            round = round + 1;
+        }
+        state[0] = hash_add64w(&state[0], &a);
+        state[1] = hash_add64w(&state[1], &b);
+        state[2] = hash_add64w(&state[2], &c);
+        state[3] = hash_add64w(&state[3], &d);
+        state[4] = hash_add64w(&state[4], &e);
+        state[5] = hash_add64w(&state[5], &f);
+        state[6] = hash_add64w(&state[6], &g);
+        state[7] = hash_add64w(&state[7], &h);
+        block_at = block_at + 128;
+    }
+    var out: List<Int> = [];
+    i = 0;
+    while i < 8 && out.len() < out_len {
+        var j = 0;
+        while j < 4 && out.len() < out_len {
+            out.push((state[i][0] >> (24 - j * 8)) & 255);
+            j = j + 1;
+        }
+        j = 0;
+        while j < 4 && out.len() < out_len {
+            out.push((state[i][1] >> (24 - j * 8)) & 255);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn hash_bytes_of_string(s: &String) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        out.push(s.byte_at(i));
+        i = i + 1;
+    }
+    return out;
+}
+// SHA-512 digest as 64 bytes (FIPS 180-4).
+fn sha512_digest(s: &String) -> List<Int> {
+    return hash_sha512_core(&hash_bytes_of_string(s),
+        &[1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225],
+        &[4089235720, 2227873595, 4271175723, 1595750129, 2917565137, 725511199, 4215389547, 327033209], 64);
+}
+// SHA-384 digest as 48 bytes (FIPS 180-4): the SHA-512 core
+// with the SHA-384 initial values, truncated.
+fn sha384_digest(s: &String) -> List<Int> {
+    return hash_sha512_core(&hash_bytes_of_string(s),
+        &[3418070365, 1654270250, 2438529370, 355462360, 1731405415, 2394180231, 3675008525, 1203062813],
+        &[3238371032, 914150663, 812702999, 4144912697, 4290775857, 1750603025, 1694076839, 3204075428], 48);
+}
+fn sha512_hex(s: &String) -> String {
+    return match hash_digest_hex(&sha512_digest(s)) {
+        Some(text) => text,
+        None => ""
+    };
+}
+fn sha384_hex(s: &String) -> String {
+    return match hash_digest_hex(&sha384_digest(s)) {
+        Some(text) => text,
+        None => ""
+    };
+}
+// HMAC-SHA384 (RFC 2104, block size 128) as 48 bytes.
+fn hmac_sha384_digest(key: &String,
+        message: &String) -> List<Int> {
+    var key_bytes = hash_bytes_of_string(key);
+    if key_bytes.len() > 128 {
+        key_bytes = sha384_digest(key);
+    }
+    while key_bytes.len() < 128 {
+        key_bytes.push(0);
+    }
+    var inner = "";
+    var outer = "";
+    var i = 0;
+    while i < 128 {
+        inner = inner + byte_string(key_bytes[i] ^ 54);
+        outer = outer + byte_string(key_bytes[i] ^ 92);
+        i = i + 1;
+    }
+    let inner_hash = sha384_digest(&(inner + message));
+    return sha384_digest(
+        &(outer + hash_bytes_to_string(&inner_hash)));
+}

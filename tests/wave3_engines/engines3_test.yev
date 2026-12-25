@@ -1,0 +1,773 @@
+// Wave-3 engines completion test: std/vision.yev, std/audio.yev,
+// std/ml.yev against the criteria in docs/WAVE3_ENGINES.md.
+// Prints per-unit check counts and REF lines that
+// scripts/check_engines3.py verifies against independent
+// Python/numpy/Pillow reference computations.
+import "../../std/vision.yev";
+import "../../std/audio.yev";
+import "../../std/ml.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int
+}
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+fn check_int(c: &mut Checks, name: &String, got: Int,
+             want: Int) -> Unit {
+    if got == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn near(got: Float, want: Float, tol: Float) -> Bool {
+    var diff = got - want;
+    if diff < 0.0 {
+        diff = 0.0 - diff;
+    }
+    return diff <= tol;
+}
+fn check_near(c: &mut Checks, name: &String, got: Float,
+              want: Float, tol: Float) -> Unit {
+    if near(got, want, tol) {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        print("FAIL: " + name + " got ");
+        print(got);
+        print(" want ");
+        println(want);
+    }
+}
+fn pixels_sum(img: &VisionImage) -> Int {
+    var sum = 0;
+    var i = 0;
+    while i < img.pixels.len() {
+        sum = sum + img.pixels[i];
+        i = i + 1;
+    }
+    return sum;
+}
+
+// ---------------- vision ----------------
+
+fn test_vision(c: &mut Checks) -> Unit {
+    println("== vision ==");
+    // Deterministic pattern shared with the Python reference.
+    var img = vision_new(8, 8, 0);
+    var y = 0;
+    while y < 8 {
+        var x = 0;
+        while x < 8 {
+            img.pixels[y * 8 + x] = (x * 37 + y * 61) % 256;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    print("REF vision_median_sum=");
+    println(pixels_sum(&vision_median3(&img)));
+    print("REF vision_equalize_sum=");
+    println(pixels_sum(&vision_equalize(&img)));
+    print("REF vision_gamma_sum=");
+    println(pixels_sum(&vision_gamma(&img, 0.5)));
+    let sharpen: List<Int> = [0, 0 - 1, 0, 0 - 1, 5, 0 - 1,
+                              0, 0 - 1, 0];
+    print("REF vision_sharpen_sum=");
+    println(pixels_sum(&vision_convolve(&img, &sharpen, 3, 1, 0)));
+    print("REF vision_bilinear_sum=");
+    println(pixels_sum(&vision_resize_bilinear(&img, 16, 16)));
+    print("REF vision_percentile90=");
+    println(vision_percentile(&img, 900));
+
+    // Median removes salt-and-pepper, keeps flat field.
+    var noisy = vision_new(5, 5, 100);
+    noisy.pixels[12] = 255;
+    noisy.pixels[6] = 0;
+    let cleaned = vision_median3(&noisy);
+    check_int(c, &"median removes salt", cleaned.pixels[12], 100);
+    check_int(c, &"median removes pepper", cleaned.pixels[6], 100);
+    check_int(c, &"median flat corner", cleaned.pixels[0], 100);
+
+    // Equalize: darkest present -> 0, brightest -> 255, flat kept.
+    let two = vision_from_rows(&[[50, 50, 200, 200]]);
+    let eq = vision_equalize(&two);
+    check_int(c, &"equalize dark", eq.pixels[0], 0);
+    check_int(c, &"equalize bright", eq.pixels[2], 255);
+    let flat = vision_new(3, 3, 77);
+    check_int(c, &"equalize flat unchanged",
+              vision_equalize(&flat).pixels[4], 77);
+    check_int(c, &"equalize empty",
+              vision_equalize(&vision_new(0, 0, 0)).pixels.len(), 0);
+
+    // Gamma: identity at 1, brightens at 0.5, invalid clones.
+    let mid = vision_from_rows(&[[64, 128, 255]]);
+    check_int(c, &"gamma identity",
+              vision_gamma(&mid, 1.0).pixels[1], 128);
+    check(c, &"gamma brightens",
+          vision_gamma(&mid, 0.5).pixels[0] > 64);
+    check_int(c, &"gamma invalid clones",
+              vision_gamma(&mid, 0.0).pixels[0], 64);
+    check_int(c, &"gamma white stays",
+              vision_gamma(&mid, 2.2).pixels[2], 255);
+
+    // Stretch.
+    let st = vision_stretch(&mid, 64, 255);
+    check_int(c, &"stretch lo", st.pixels[0], 0);
+    check_int(c, &"stretch hi", st.pixels[2], 255);
+    check_int(c, &"stretch auto min",
+              vision_stretch_auto(&mid).pixels[0], 0);
+    check_int(c, &"stretch invalid clones",
+              vision_stretch(&mid, 200, 100).pixels[0], 64);
+
+    // Convolution: identity kernel, malformed kernels clone.
+    let ident: List<Int> = [0, 0, 0, 0, 1, 0, 0, 0, 0];
+    check_int(c, &"convolve identity",
+              pixels_sum(&vision_convolve(&img, &ident, 3, 1, 0)),
+              pixels_sum(&img));
+    check_int(c, &"convolve even size clones",
+              pixels_sum(&vision_convolve(&img, &ident, 2, 1, 0)),
+              pixels_sum(&img));
+    check_int(c, &"convolve zero divisor clones",
+              pixels_sum(&vision_convolve(&img, &ident, 3, 0, 0)),
+              pixels_sum(&img));
+    let emboss: List<Int> = [0 - 2, 0 - 1, 0, 0 - 1, 0, 1,
+                             0, 1, 2];
+    let flat_emboss = vision_convolve(&flat, &emboss, 3, 1, 128);
+    check_int(c, &"convolve emboss flat is offset",
+              flat_emboss.pixels[4], 128);
+
+    // Integral image / rect sums.
+    let table = vision_integral(&img);
+    check_int(c, &"integral total",
+              vision_rect_sum(&img, &table, 0, 0, 8, 8),
+              pixels_sum(&img));
+    check_int(c, &"integral clamped rect",
+              vision_rect_sum(&img, &table, 0 - 5, 0 - 5, 100, 100),
+              pixels_sum(&img));
+    check_int(c, &"integral empty rect",
+              vision_rect_sum(&img, &table, 2, 2, 0, 3), 0);
+    check_int(c, &"rect mean milli empty",
+              vision_rect_mean_milli(&img, &table, 9, 9, 2, 2),
+              0 - 1);
+    let wrong: List<Int> = [1, 2, 3];
+    check_int(c, &"integral wrong table",
+              vision_rect_sum(&img, &wrong, 0, 0, 8, 8), 0);
+
+    // Percentile edges.
+    check_int(c, &"percentile empty",
+              vision_percentile(&vision_new(0, 0, 0), 500), 0 - 1);
+    check_int(c, &"percentile 0 is min",
+              vision_percentile(&img, 0), vision_min(&img));
+    check_int(c, &"percentile 1000 is max",
+              vision_percentile(&img, 1000), vision_max(&img));
+
+    // Bilinear resize: same size ~identity, upscale smooth.
+    let same = vision_resize_bilinear(&img, 8, 8);
+    check_int(c, &"bilinear same size sum", pixels_sum(&same),
+              pixels_sum(&img));
+    check_int(c, &"bilinear bad size",
+              vision_resize_bilinear(&img, 0, 5).width, 0);
+    let grad = vision_from_rows(&[[0, 255]]);
+    let up = vision_resize_bilinear(&grad, 4, 1);
+    check(c, &"bilinear ramp monotonic",
+          up.pixels[0] <= up.pixels[1]
+              && up.pixels[1] <= up.pixels[2]
+              && up.pixels[2] <= up.pixels[3]);
+
+    // Rotate: 0 degrees identity-ish, 90 swaps dims, 360 back.
+    let rect = vision_from_rows(&[[10, 20, 30], [40, 50, 60]]);
+    let r0 = vision_rotate(&rect, 0.0, 0);
+    check_int(c, &"rotate0 width", r0.width, 3);
+    check_int(c, &"rotate0 pixel", r0.pixels[4], 50);
+    let r90 = vision_rotate(&rect, 90.0, 0);
+    check_int(c, &"rotate90 width", r90.width, 2);
+    check_int(c, &"rotate90 height", r90.height, 3);
+    let r360 = vision_rotate(&rect, 360.0, 0);
+    check_int(c, &"rotate360 pixel", r360.pixels[4], 50);
+    check_int(c, &"rotate empty",
+              vision_rotate(&vision_new(0, 0, 0), 45.0, 0).width, 0);
+
+    // Translate.
+    let dot = vision_from_rows(&[[0, 0, 0], [0, 255, 0],
+                                [0, 0, 0]]);
+    let moved = vision_translate(&dot, 1, 0 - 1, 0);
+    check_int(c, &"translate lands", moved.pixels[2], 255);
+    check_int(c, &"translate vacates", moved.pixels[4], 0);
+    check_int(c, &"translate off-canvas",
+              pixels_sum(&vision_translate(&dot, 10, 0, 0)), 0);
+
+    // Adaptive threshold under uneven lighting: left half dark
+    // background with darker text, right half bright background
+    // with mid text -- global threshold cannot separate both.
+    var uneven = vision_new(16, 8, 0);
+    y = 0;
+    while y < 8 {
+        var x = 0;
+        while x < 16 {
+            if x < 8 {
+                uneven.pixels[y * 16 + x] = 60;
+            } else {
+                uneven.pixels[y * 16 + x] = 220;
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    uneven.pixels[3 * 16 + 3] = 10;
+    uneven.pixels[3 * 16 + 12] = 150;
+    let adapt = vision_adaptive_threshold(&uneven, 3, 10);
+    check_int(c, &"adaptive dark text", adapt.pixels[3 * 16 + 3],
+              0);
+    check_int(c, &"adaptive bright text",
+              adapt.pixels[3 * 16 + 12], 0);
+    check_int(c, &"adaptive dark bg", adapt.pixels[0], 255);
+    check_int(c, &"adaptive bright bg", adapt.pixels[15], 255);
+    check_int(c, &"adaptive bad radius clones",
+              pixels_sum(&vision_adaptive_threshold(&uneven, 0, 10)),
+              pixels_sum(&uneven));
+
+    // Template matching.
+    var scene = vision_new(10, 10, 30);
+    scene.pixels[4 * 10 + 6] = 200;
+    scene.pixels[4 * 10 + 7] = 210;
+    scene.pixels[5 * 10 + 6] = 220;
+    scene.pixels[5 * 10 + 7] = 230;
+    let templ = vision_from_rows(&[[200, 210], [220, 230]]);
+    let m = vision_template_match(&scene, &templ);
+    check(c, &"template found", m.found);
+    check_int(c, &"template x", m.x, 6);
+    check_int(c, &"template y", m.y, 4);
+    check_int(c, &"template exact score", m.score_milli, 0);
+    check(c, &"template too big",
+          !vision_template_match(&scene,
+              &vision_new(11, 2, 0)).found);
+    check(c, &"template empty",
+          !vision_template_match(&scene,
+              &vision_new(0, 0, 0)).found);
+
+    // Distance transform: 5x5 block centre is 2px from edge.
+    var block = vision_new(7, 7, 0);
+    y = 1;
+    while y < 6 {
+        var x = 1;
+        while x < 6 {
+            block.pixels[y * 7 + x] = 255;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    let dist = vision_distance_transform(&block);
+    check_int(c, &"distance background", dist[0], 0);
+    check_int(c, &"distance edge", dist[1 * 7 + 1], 1000);
+    check_int(c, &"distance centre", dist[3 * 7 + 3], 3000);
+    check_int(c, &"distance empty",
+              vision_distance_transform(&vision_new(0, 0, 0)).len(),
+              0);
+
+    // Morphology variants on an isolated bright pixel.
+    var speck = vision_new(5, 5, 0);
+    speck.pixels[12] = 255;
+    check(c, &"tophat keeps speck",
+          vision_tophat(&speck).pixels[12] > 0);
+    check_int(c, &"blackhat ignores speck",
+              vision_blackhat(&speck).pixels[12], 0);
+    check(c, &"morph gradient speck",
+          vision_morph_gradient(&speck).pixels[12] > 0);
+    check_int(c, &"morph gradient flat",
+              vision_morph_gradient(&flat).pixels[4], 0);
+
+    // Canny: vertical step gives a thin edge near the boundary,
+    // flat image gives nothing, invalid thresholds blank.
+    var step = vision_new(16, 16, 0);
+    y = 0;
+    while y < 16 {
+        var x = 8;
+        while x < 16 {
+            step.pixels[y * 16 + x] = 255;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    let edges = vision_canny(&step, 50, 150);
+    var edge_pixels = 0;
+    var edge_x_sum = 0;
+    y = 0;
+    while y < 16 {
+        var x = 0;
+        while x < 16 {
+            if edges.pixels[y * 16 + x] > 0 {
+                edge_pixels = edge_pixels + 1;
+                edge_x_sum = edge_x_sum + x;
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    check(c, &"canny finds edge", edge_pixels >= 10);
+    check(c, &"canny edge thin", edge_pixels <= 48);
+    check(c, &"canny edge at boundary",
+          edge_pixels > 0
+              && edge_x_sum / edge_pixels >= 6
+              && edge_x_sum / edge_pixels <= 9);
+    check_int(c, &"canny flat none",
+              pixels_sum(&vision_canny(&flat, 50, 150)), 0);
+    check_int(c, &"canny invalid thresholds",
+              pixels_sum(&vision_canny(&step, 200, 100)), 0);
+    print("REF vision_canny_edge_pixels=");
+    println(edge_pixels);
+}
+
+// ---------------- audio ----------------
+
+fn test_audio(c: &mut Checks) -> Unit {
+    println("== audio ==");
+    let tone440 = audio_tone(440.0, 250, 8000, 800,
+                             AUDIO_WAVE_SINE);
+    let tone880 = audio_tone(880.0, 250, 8000, 800,
+                             AUDIO_WAVE_SINE);
+    print("REF audio_goertzel440=");
+    println(audio_goertzel_magnitude(&tone440, 440.0));
+    print("REF audio_goertzel880_on440=");
+    println(audio_goertzel_magnitude(&tone440, 880.0));
+    print("REF audio_pitch440=");
+    println(audio_pitch_hz(&tone440, 50.0, 1000.0));
+    print("REF audio_centroid440=");
+    println(audio_spectral_centroid(&tone440, 1024));
+    let mags = audio_fft_magnitudes(&tone440, 1024);
+    var peak_bin = 0;
+    var i = 1;
+    while i < mags.len() {
+        if mags[i] > mags[peak_bin] {
+            peak_bin = i;
+        }
+        i = i + 1;
+    }
+    print("REF audio_fft_peak_bin=");
+    println(peak_bin);
+    print("REF audio_fft_peak_mag=");
+    println(mags[peak_bin]);
+
+    check_near(c, &"goertzel at tone",
+               audio_goertzel_magnitude(&tone440, 440.0), 0.8, 0.05);
+    check(c, &"goertzel off tone small",
+          audio_goertzel_magnitude(&tone440, 880.0) < 0.05);
+    check_near(c, &"goertzel invalid freq",
+               audio_goertzel_magnitude(&tone440, 0.0 - 10.0),
+               0.0 - 1.0, 0.001);
+    check_near(c, &"goertzel above nyquist",
+               audio_goertzel_magnitude(&tone440, 5000.0),
+               0.0 - 1.0, 0.001);
+    let candidates: List<Float> = [220.0, 440.0, 880.0];
+    check_near(c, &"dominant frequency",
+               audio_dominant_frequency(&tone880, &candidates),
+               880.0, 0.001);
+    let no_candidates: List<Float> = [];
+    check_near(c, &"dominant empty candidates",
+               audio_dominant_frequency(&tone880, &no_candidates),
+               0.0 - 1.0, 0.001);
+    check(c, &"zcr sine plausible",
+          audio_zero_crossing_milli(&tone440) > 90
+              && audio_zero_crossing_milli(&tone440) < 130);
+    check_int(c, &"zcr silence",
+              audio_zero_crossing_milli(
+                  &audio_silence(100, 8000, 1)), 0);
+    check_int(c, &"zcr too short",
+              audio_zero_crossing_milli(
+                  &audio_buffer_new(8000, 1)), 0 - 1);
+
+    // FFT: size validation, silence, peak bin near 440 Hz.
+    check_int(c, &"fft bad size",
+              audio_fft_magnitudes(&tone440, 1000).len(), 0);
+    check_int(c, &"fft too small",
+              audio_fft_magnitudes(&tone440, 8).len(), 0);
+    let silence_mags = audio_fft_magnitudes(
+        &audio_silence(250, 8000, 1), 256);
+    check_near(c, &"fft silence zero", silence_mags[10], 0.0,
+               0.001);
+    check(c, &"fft peak bin near 440",
+          peak_bin >= 54 && peak_bin <= 58);
+    check_near(c, &"centroid near tone",
+               audio_spectral_centroid(&tone440, 1024), 440.0,
+               25.0);
+    check_near(c, &"centroid silence",
+               audio_spectral_centroid(
+                   &audio_silence(100, 8000, 1), 256),
+               0.0 - 1.0, 0.001);
+
+    // Pitch: two tones, silence, noise-ish square.
+    check_near(c, &"pitch 440",
+               audio_pitch_hz(&tone440, 50.0, 1000.0), 440.0, 6.0);
+    check_near(c, &"pitch 880",
+               audio_pitch_hz(&tone880, 50.0, 2000.0), 880.0, 12.0);
+    check_near(c, &"pitch silence",
+               audio_pitch_hz(&audio_silence(250, 8000, 1),
+                              50.0, 1000.0),
+               0.0 - 1.0, 0.001);
+    check_near(c, &"pitch bad range",
+               audio_pitch_hz(&tone440, 1000.0, 50.0),
+               0.0 - 1.0, 0.001);
+
+    // Compressor: loud signal above threshold is reduced, quiet
+    // signal passes, invalid params clone.
+    let loud = audio_tone(440.0, 250, 8000, 1000,
+                          AUDIO_WAVE_SINE);
+    let squashed = audio_compress(&loud, 250, 40, 0, 50, 1000);
+    check(c, &"compressor reduces peak",
+          audio_peak(&squashed) < audio_peak(&loud));
+    check(c, &"compressor peak near static curve",
+          audio_peak(&squashed) > 8000
+              && audio_peak(&squashed) < 16000);
+    let quiet = audio_tone(440.0, 250, 8000, 100,
+                           AUDIO_WAVE_SINE);
+    let passed = audio_compress(&quiet, 250, 40, 1, 50, 1000);
+    check(c, &"compressor quiet passes",
+          audio_peak(&passed) > audio_peak(&quiet) * 9 / 10);
+    check_int(c, &"compressor invalid clones",
+              audio_peak(&audio_compress(&loud, 0, 40, 1, 50,
+                                         1000)),
+              audio_peak(&loud));
+    check_int(c, &"compressor bad ratio clones",
+              audio_peak(&audio_compress(&loud, 250, 5, 1, 50,
+                                         1000)),
+              audio_peak(&loud));
+
+    // Limiter.
+    let limited = audio_limit(&loud, 500);
+    check(c, &"limiter ceiling",
+          audio_peak(&limited) <= 16384);
+    check_int(c, &"limiter zero ceiling",
+              audio_peak(&audio_limit(&loud, 0)), 0);
+
+    // Resample: duration preserved, pitch preserved, invalid
+    // rate clones, same rate clones.
+    let up = audio_resample(&tone440, 16000);
+    check_int(c, &"resample up frames", audio_frames(&up),
+              audio_frames(&tone440) * 2);
+    check_near(c, &"resample pitch kept",
+               audio_pitch_hz(&up, 50.0, 1000.0), 440.0, 8.0);
+    let down = audio_resample(&tone440, 4000);
+    check_int(c, &"resample down frames", audio_frames(&down),
+              audio_frames(&tone440) / 2);
+    check_int(c, &"resample invalid clones",
+              audio_frames(&audio_resample(&tone440, 0)),
+              audio_frames(&tone440));
+    check_int(c, &"resample same clones",
+              audio_resample(&tone440, 8000).sample_rate, 8000);
+
+    // Editing: trim, silence trim, crossfade, pan, DC.
+    let trimmed = audio_trim(&tone440, 100, 300);
+    check_int(c, &"trim frames", audio_frames(&trimmed), 200);
+    check_int(c, &"trim clamped",
+              audio_frames(&audio_trim(&tone440, 0 - 50, 99999)),
+              audio_frames(&tone440));
+    check_int(c, &"trim inverted empty",
+              audio_frames(&audio_trim(&tone440, 300, 100)), 0);
+    var padded = audio_silence(50, 8000, 1);
+    padded = audio_concat(&padded, &tone440);
+    padded = audio_concat(&padded, &audio_silence(50, 8000, 1));
+    let unpadded = audio_trim_silence(&padded, 10);
+    check(c, &"trim silence removes pads",
+          audio_frames(&unpadded) <= audio_frames(&tone440)
+              && audio_frames(&unpadded)
+                  > audio_frames(&tone440) - 40);
+    check_int(c, &"trim silence all silent",
+              audio_frames(&audio_trim_silence(
+                  &audio_silence(50, 8000, 1), 10)), 0);
+    let faded = audio_crossfade(&tone440, &tone880, 400);
+    check_int(c, &"crossfade frames", audio_frames(&faded),
+              audio_frames(&tone440) + audio_frames(&tone880)
+                  - 400);
+    check_int(c, &"crossfade mismatch clones",
+              audio_frames(&audio_crossfade(&tone440,
+                  &audio_tone(440.0, 100, 44100, 800,
+                              AUDIO_WAVE_SINE), 100)),
+              audio_frames(&tone440));
+    check_int(c, &"crossfade too long clones",
+              audio_frames(&audio_crossfade(&tone440, &tone880,
+                                            99999)),
+              audio_frames(&tone440));
+    let panned_l = audio_pan(&tone440, 0 - 1000);
+    check_int(c, &"pan channels", panned_l.channels, 2);
+    check(c, &"pan hard left silent right",
+          audio_peak(&audio_channel(&panned_l, 1)) < 100);
+    check(c, &"pan hard left loud left",
+          audio_peak(&audio_channel(&panned_l, 0)) > 20000);
+    let panned_c = audio_pan(&tone440, 0);
+    check(c, &"pan centre balanced",
+          audio_peak(&audio_channel(&panned_c, 0))
+              > audio_peak(&audio_channel(&panned_c, 1)) * 9 / 10);
+    check_int(c, &"pan stereo clones",
+              audio_pan(&panned_c, 500).channels, 2);
+    var dc = audio_buffer_new(8000, 1);
+    i = 0;
+    while i < 100 {
+        dc.samples.push(5000);
+        i = i + 1;
+    }
+    check_int(c, &"dc remove constant",
+              audio_peak(&audio_dc_remove(&dc)), 0);
+}
+
+// ---------------- ml ----------------
+
+fn test_ml(c: &mut Checks) -> Unit {
+    println("== ml ==");
+    // Two well-separated clusters, interleaved by class so
+    // interleaved folds are stratified.
+    let x: List<List<Float>> = [
+        [1.0, 2.0], [5.0, 6.0], [1.2, 2.1], [5.2, 5.9],
+        [0.9, 1.8], [4.8, 6.2], [1.1, 1.9], [5.1, 6.1],
+        [1.3, 2.2], [4.9, 5.8], [0.8, 2.0], [5.3, 6.0]
+    ];
+    let y: List<Int> = [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1];
+
+    // Decision tree.
+    let tree = ml_tree_train(&x, &y, 4, 1);
+    check(c, &"tree trained", tree.trained);
+    check_int(c, &"tree predict class0",
+              ml_tree_predict(&tree, &[1.0, 2.0]), 0);
+    check_int(c, &"tree predict class1",
+              ml_tree_predict(&tree, &[5.0, 6.0]), 1);
+    var correct = 0;
+    var i = 0;
+    while i < x.len() {
+        if ml_tree_predict(&tree, &x[i]) == y[i] {
+            correct = correct + 1;
+        }
+        i = i + 1;
+    }
+    check_int(c, &"tree train accuracy", correct, x.len());
+    check(c, &"tree nodes sane",
+          ml_tree_node_count(&tree) >= 3
+              && ml_tree_node_count(&tree) <= 15);
+    check_int(c, &"tree predict wrong width",
+              ml_tree_predict(&tree, &[1.0]), 0 - 1);
+    check(c, &"tree ragged untrained",
+          !ml_tree_train(&[[1.0], [1.0, 2.0]], &[0, 1], 3, 1)
+              .trained);
+    check(c, &"tree bad depth untrained",
+          !ml_tree_train(&x, &y, 0, 1).trained);
+    let empty_x: List<List<Float>> = [];
+    let empty_y: List<Int> = [];
+    check(c, &"tree empty untrained",
+          !ml_tree_train(&empty_x, &empty_y, 3, 1).trained);
+    // XOR needs depth 2 -- a stump cannot fit it, depth 3 can.
+    let xor_x: List<List<Float>> = [[0.0, 0.0], [0.0, 1.0],
+                                    [1.0, 0.0], [1.0, 1.0]];
+    let xor_y: List<Int> = [0, 1, 1, 0];
+    let xor_tree = ml_tree_train(&xor_x, &xor_y, 3, 1);
+    correct = 0;
+    i = 0;
+    while i < 4 {
+        if ml_tree_predict(&xor_tree, &xor_x[i]) == xor_y[i] {
+            correct = correct + 1;
+        }
+        i = i + 1;
+    }
+    check_int(c, &"tree fits xor", correct, 4);
+    // min_leaf prevents memorising singletons.
+    let stump = ml_tree_train(&x, &y, 4, 100);
+    check_int(c, &"tree min_leaf stump nodes",
+              ml_tree_node_count(&stump), 1);
+    print("REF ml_tree_nodes=");
+    println(ml_tree_node_count(&tree));
+    print("REF ml_tree_root_feature=");
+    println(tree.feature[0]);
+    print("REF ml_tree_root_threshold=");
+    println(tree.threshold[0]);
+
+    // Serialisation round-trip + malformed inputs.
+    let text = ml_tree_serialize(&tree);
+    let restored = ml_tree_deserialize(&text);
+    check(c, &"tree restore trained", restored.trained);
+    check_int(c, &"tree restore predict",
+              ml_tree_predict(&restored, &[5.0, 6.0]), 1);
+    check_int(c, &"tree restore nodes",
+              ml_tree_node_count(&restored),
+              ml_tree_node_count(&tree));
+    check(c, &"tree deserialize garbage",
+          !ml_tree_deserialize(&"hello").trained);
+    check(c, &"tree deserialize truncated",
+          !ml_tree_deserialize(&"YEVTREE1 2 3\n0 100 1").trained);
+    check(c, &"tree deserialize bad index",
+          !ml_tree_deserialize(
+              &"YEVTREE1 2 1\n0 100 5 5 0\n").trained);
+    check(c, &"tree serialize untrained empty",
+          ml_tree_serialize(&ml_tree_untrained()).len() == 0);
+
+    // K-means.
+    let points: List<List<Float>> = [
+        [0.0, 0.0], [0.2, 0.1], [0.1, 0.3],
+        [10.0, 10.0], [10.2, 9.9], [9.8, 10.1]
+    ];
+    let km = ml_kmeans_train(&points, 2, 50);
+    check(c, &"kmeans trained", km.trained);
+    check(c, &"kmeans groups together",
+          km.assignments[0] == km.assignments[1]
+              && km.assignments[1] == km.assignments[2]
+              && km.assignments[3] == km.assignments[4]
+              && km.assignments[0] != km.assignments[3]);
+    check(c, &"kmeans inertia small",
+          km.inertia > 0.0 && km.inertia < 0.5);
+    check_int(c, &"kmeans predict near cluster",
+              ml_kmeans_predict(&km, &[0.1, 0.1]),
+              km.assignments[0]);
+    check_int(c, &"kmeans predict wrong width",
+              ml_kmeans_predict(&km, &[0.1]), 0 - 1);
+    check(c, &"kmeans k too big untrained",
+          !ml_kmeans_train(&points, 7, 10).trained);
+    check(c, &"kmeans k zero untrained",
+          !ml_kmeans_train(&points, 0, 10).trained);
+    let km1 = ml_kmeans_train(&points, 1, 50);
+    check(c, &"kmeans k1 inertia larger",
+          km1.inertia > km.inertia * 10.0);
+    print("REF ml_kmeans_inertia=");
+    println(km.inertia);
+    print("REF ml_kmeans_iterations=");
+    println(km.iterations);
+
+    // Gaussian naive Bayes.
+    let nb = ml_nb_train(&x, &y);
+    check(c, &"nb trained", nb.trained);
+    check_int(c, &"nb predict class0",
+              ml_nb_predict(&nb, &[1.0, 2.0]), 0);
+    check_int(c, &"nb predict class1",
+              ml_nb_predict(&nb, &[5.0, 6.0]), 1);
+    let scores = ml_nb_log_scores(&nb, &[1.0, 2.0]);
+    check_int(c, &"nb scores per class", scores.len(), 2);
+    check(c, &"nb score order", scores[0] > scores[1]);
+    check_int(c, &"nb predict wrong width",
+              ml_nb_predict(&nb, &[1.0]), 0 - 1);
+    check(c, &"nb mismatched untrained",
+          !ml_nb_train(&x, &[0, 1]).trained);
+    print("REF ml_nb_score0=");
+    println(scores[0]);
+    print("REF ml_nb_score1=");
+    println(scores[1]);
+
+    // Scaler.
+    let scaler = ml_scaler_fit(&x);
+    check(c, &"scaler fitted", scaler.fitted);
+    let scaled = ml_scaler_transform_all(&scaler, &x);
+    var col0: List<Float> = [];
+    i = 0;
+    while i < scaled.len() {
+        col0.push(scaled[i][0]);
+        i = i + 1;
+    }
+    check_near(c, &"scaler mean zero", ml_mean(&col0), 0.0, 0.001);
+    check_near(c, &"scaler std one", ml_stddev(&col0), 1.0, 0.001);
+    let round_trip = ml_scaler_inverse(&scaler,
+                                       &scaled[0]);
+    check_near(c, &"scaler inverse", round_trip[0], x[0][0],
+               0.001);
+    check_int(c, &"scaler wrong width",
+              ml_scaler_transform(&scaler, &[1.0]).len(), 0);
+    let const_scaler = ml_scaler_fit(&[[3.0], [3.0], [3.0]]);
+    check_near(c, &"scaler constant feature",
+               ml_scaler_transform(&const_scaler, &[3.0])[0],
+               0.0, 0.001);
+
+    // PCA: data along y=x line -> first component explains ~all.
+    let line: List<List<Float>> = [[1.0, 1.0], [2.0, 2.0],
+                                   [3.0, 3.0], [4.0, 4.0],
+                                   [5.0, 5.0]];
+    let pca = ml_pca_fit(&line, 2);
+    check(c, &"pca fitted", pca.fitted);
+    let ratios = ml_pca_explained_ratio(&pca);
+    check_near(c, &"pca first ratio", ratios[0], 1.0, 0.001);
+    check_near(c, &"pca component unit",
+               ml_norm(&pca.components[0]), 1.0, 0.001);
+    check_near(c, &"pca component direction",
+               pca.components[0][0], 0.70710678, 0.001);
+    let projected = ml_pca_transform(&pca, &[5.0, 5.0]);
+    check_near(c, &"pca projection", projected[0], 2.82842712,
+               0.01);
+    check_near(c, &"pca second projection zero", projected[1],
+               0.0, 0.01);
+    check(c, &"pca too many components",
+          !ml_pca_fit(&line, 3).fitted);
+    check_int(c, &"pca transform wrong width",
+              ml_pca_transform(&pca, &[1.0]).len(), 0);
+    print("REF ml_pca_ratio0=");
+    println(ratios[0]);
+    // 2D data with known covariance (checked vs numpy).
+    let pca2 = ml_pca_fit(&x, 2);
+    print("REF ml_pca2_ratio0=");
+    println(ml_pca_explained_ratio(&pca2)[0]);
+
+    // Cross-validation.
+    check_int(c, &"cv tree perfect",
+              ml_cv_tree_accuracy_milli(&x, &y, 4, 4, 1), 1000);
+    check_int(c, &"cv knn perfect",
+              ml_cv_knn_accuracy_milli(&x, &y, 4, 1), 1000);
+    check_int(c, &"cv bad folds",
+              ml_cv_tree_accuracy_milli(&x, &y, 1, 4, 1), 0 - 1);
+    check_int(c, &"cv folds too many",
+              ml_cv_knn_accuracy_milli(&x, &y, 99, 1), 0 - 1);
+
+    // Metrics.
+    check_near(c, &"r2 perfect",
+               ml_r2_score(&[1.0, 2.0, 3.0], &[1.0, 2.0, 3.0]),
+               1.0, 0.001);
+    check_near(c, &"r2 mean predictor",
+               ml_r2_score(&[2.0, 2.0, 2.0], &[1.0, 2.0, 3.0]),
+               0.0, 0.001);
+    check(c, &"r2 worse than mean negative",
+          ml_r2_score(&[3.0, 2.0, 1.0], &[1.0, 2.0, 3.0]) < 0.0);
+    check_near(c, &"log loss confident correct",
+               ml_log_loss(&[0.99, 0.01], &[1, 0]), 0.01005, 0.001);
+    check(c, &"log loss confident wrong large",
+          ml_log_loss(&[0.01], &[1]) > 4.0);
+    check_near(c, &"log loss bad label",
+               ml_log_loss(&[0.5], &[2]), 0.0 - 1.0, 0.001);
+    print("REF ml_log_loss=");
+    println(ml_log_loss(&[0.9, 0.2, 0.7], &[1, 0, 1]));
+}
+
+fn main() -> Int {
+    var vision_checks = Checks { passed: 0, failed: 0 };
+    test_vision(&mut vision_checks);
+    print("vision checks passed: ");
+    println(vision_checks.passed);
+    print("vision checks failed: ");
+    println(vision_checks.failed);
+
+    var audio_checks = Checks { passed: 0, failed: 0 };
+    test_audio(&mut audio_checks);
+    print("audio checks passed: ");
+    println(audio_checks.passed);
+    print("audio checks failed: ");
+    println(audio_checks.failed);
+
+    var ml_checks = Checks { passed: 0, failed: 0 };
+    test_ml(&mut ml_checks);
+    print("ml checks passed: ");
+    println(ml_checks.passed);
+    print("ml checks failed: ");
+    println(ml_checks.failed);
+
+    let failed = vision_checks.failed + audio_checks.failed
+        + ml_checks.failed;
+    print("checks passed: ");
+    println(vision_checks.passed + audio_checks.passed
+            + ml_checks.passed);
+    print("checks failed: ");
+    println(failed);
+    if failed == 0 {
+        println("ALL CHECKS PASSED");
+        return 0;
+    }
+    return 1;
+}

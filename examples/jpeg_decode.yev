@@ -1,0 +1,47 @@
+// Decode a JPEG file (baseline or progressive) with the
+// std/media.yev decoder and report its size, component count
+// and a pixel checksum. Corrupt or unsupported files print
+// the decoder's named error and exit nonzero.
+//
+//   yevc build examples/jpeg_decode.yev -o jpeg_decode
+//   ./jpeg_decode photo.jpg
+import "../std/media.yev";
+
+fn main() -> Int {
+    if arg_count() < 2 {
+        println("usage: jpeg_decode <file.jpg>");
+        return 2;
+    }
+    match read_file(&arg(1)) {
+        Ok(data) => {
+            match media_jpeg_decode_result(&data) {
+                Ok(image) => {
+                    var checksum = 0;
+                    var i = 0;
+                    while i < image.canvas.pixels.len() {
+                        let pixel = image.canvas.pixels[i];
+                        checksum = checksum + gfx_red_of(pixel) + gfx_green_of(pixel) + gfx_blue_of(pixel);
+                        i = i + 1;
+                    }
+                    print(image.width);
+                    print("x");
+                    print(image.height);
+                    print(" components=");
+                    print(image.components);
+                    print(" checksum=");
+                    println(checksum);
+                    return 0;
+                },
+                Err(message) => {
+                    println("decode error: " + message);
+                    return 1;
+                },
+            };
+        },
+        Err(message) => {
+            println("read error: " + message);
+            return 1;
+        },
+    };
+    return 1;
+}

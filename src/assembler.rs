@@ -563,6 +563,8 @@ fn encode(asm: &mut Asm, mnemonic: &str, ops: &[Operand]) -> Result<(), String> 
                 "jno" => 0x81,
                 "js" => 0x88,
                 "jns" => 0x89,
+                "jp" => 0x8A,
+                "jnp" => 0x8B,
                 _ => return Err(format!("unknown jump `{mnemonic}`")),
             };
             match &ops[0] {
@@ -587,6 +589,10 @@ fn encode(asm: &mut Asm, mnemonic: &str, ops: &[Operand]) -> Result<(), String> 
                 "setae" => 0x93,
                 "setp" => 0x9A,
                 "setnp" => 0x9B,
+                "seto" => 0x90,
+                "setno" => 0x91,
+                "sets" => 0x98,
+                "setns" => 0x99,
                 _ => return Err(format!("unknown setcc `{mnemonic}`")),
             };
             match &ops[0] {
@@ -638,20 +644,35 @@ fn encode(asm: &mut Asm, mnemonic: &str, ops: &[Operand]) -> Result<(), String> 
             }
             _ => return Err("unsupported movzx".into()),
         },
-        "movsd" => match (&ops[0], &ops[1]) {
-            (Operand::Xmm(dst), Operand::Mem(mem)) => {
-                asm.emit(&[0xF2, 0x0F, 0x10]);
-                asm.modrm_mem(*dst, mem);
+        "movsd" | "movss" => {
+            let prefix = if mnemonic == "movsd" { 0xF2 } else { 0xF3 };
+            match (&ops[0], &ops[1]) {
+                (Operand::Xmm(dst), Operand::Mem(mem)) => {
+                    asm.emit(&[prefix, 0x0F, 0x10]);
+                    asm.modrm_mem(*dst, mem);
+                }
+                (Operand::Mem(mem), Operand::Xmm(src)) => {
+                    asm.emit(&[prefix, 0x0F, 0x11]);
+                    asm.modrm_mem(*src, mem);
+                }
+                (Operand::Xmm(dst), Operand::Xmm(src)) => {
+                    asm.emit(&[prefix, 0x0F, 0x10]);
+                    asm.modrm_reg(*dst, *src);
+                }
+                _ => return Err(format!("unsupported {mnemonic}")),
             }
-            (Operand::Mem(mem), Operand::Xmm(src)) => {
-                asm.emit(&[0xF2, 0x0F, 0x11]);
-                asm.modrm_mem(*src, mem);
-            }
-            (Operand::Xmm(dst), Operand::Xmm(src)) => {
-                asm.emit(&[0xF2, 0x0F, 0x10]);
+        }
+        "movd" => match (&ops[0], &ops[1]) {
+            // movd xmm, reg32 / reg32, xmm (66 0F 6E/7E, no REX.W)
+            (Operand::Xmm(dst), Operand::Reg(src, 4)) => {
+                asm.emit(&[0x66, 0x0F, 0x6E]);
                 asm.modrm_reg(*dst, *src);
             }
-            _ => return Err("unsupported movsd".into()),
+            (Operand::Reg(dst, 4), Operand::Xmm(src)) => {
+                asm.emit(&[0x66, 0x0F, 0x7E]);
+                asm.modrm_reg(*src, *dst);
+            }
+            _ => return Err("unsupported movd".into()),
         },
         "movq" => match (&ops[0], &ops[1]) {
             (Operand::Xmm(dst), Operand::Reg(src, _)) => {
@@ -668,29 +689,53 @@ fn encode(asm: &mut Asm, mnemonic: &str, ops: &[Operand]) -> Result<(), String> 
             }
             _ => return Err("unsupported movq".into()),
         },
-        "addsd" | "subsd" | "mulsd" | "divsd" => match (&ops[0], &ops[1]) {
+        "addsd" | "subsd" | "mulsd" | "divsd" | "addss" | "subss" | "mulss" | "divss" => {
+            match (&ops[0], &ops[1]) {
+                (Operand::Xmm(dst), Operand::Xmm(src)) => {
+                    let op = match mnemonic {
+                        "addsd" | "addss" => 0x58,
+                        "subsd" | "subss" => 0x5C,
+                        "mulsd" | "mulss" => 0x59,
+                        _ => 0x5E,
+                    };
+                    let prefix = if mnemonic.ends_with("sd") { 0xF2 } else { 0xF3 };
+                    asm.emit(&[prefix, 0x0F, op]);
+                    asm.modrm_reg(*dst, *src);
+                }
+                _ => return Err(format!("unsupported {mnemonic}")),
+            }
+        }
+        "comisd" | "comiss" => match (&ops[0], &ops[1]) {
             (Operand::Xmm(dst), Operand::Xmm(src)) => {
-                let op = match mnemonic {
-                    "addsd" => 0x58,
-                    "subsd" => 0x5C,
-                    "mulsd" => 0x59,
-                    _ => 0x5E,
-                };
-                asm.emit(&[0xF2, 0x0F, op]);
+                if mnemonic == "comisd" {
+                    asm.emit(&[0x66, 0x0F, 0x2F]);
+                } else {
+                    asm.emit(&[0x0F, 0x2F]);
+                }
                 asm.modrm_reg(*dst, *src);
             }
             _ => return Err(format!("unsupported {mnemonic}")),
         },
-        "comisd" => match (&ops[0], &ops[1]) {
+        "xorpd" | "andpd" | "xorps" | "andps" => match (&ops[0], &ops[1]) {
             (Operand::Xmm(dst), Operand::Xmm(src)) => {
-                asm.emit(&[0x66, 0x0F, 0x2F]);
+                let op = if mnemonic.starts_with("xor") {
+                    0x57
+                } else {
+                    0x54
+                };
+                if mnemonic.ends_with("pd") {
+                    asm.emit(&[0x66, 0x0F, op]);
+                } else {
+                    asm.emit(&[0x0F, op]);
+                }
                 asm.modrm_reg(*dst, *src);
             }
-            _ => return Err("unsupported comisd".into()),
+            _ => return Err(format!("unsupported {mnemonic}")),
         },
-        "xorpd" | "andpd" => match (&ops[0], &ops[1]) {
+        "cvtss2sd" | "cvtsd2ss" => match (&ops[0], &ops[1]) {
             (Operand::Xmm(dst), Operand::Xmm(src)) => {
-                asm.emit(&[0x66, 0x0F, if mnemonic == "xorpd" { 0x57 } else { 0x54 }]);
+                let prefix = if mnemonic == "cvtss2sd" { 0xF3 } else { 0xF2 };
+                asm.emit(&[prefix, 0x0F, 0x5A]);
                 asm.modrm_reg(*dst, *src);
             }
             _ => return Err(format!("unsupported {mnemonic}")),
@@ -703,23 +748,23 @@ fn encode(asm: &mut Asm, mnemonic: &str, ops: &[Operand]) -> Result<(), String> 
             }
             _ => return Err("unsupported roundsd".into()),
         },
-        "cvtsi2sd" => match (&ops[0], &ops[1]) {
+        "cvtsi2sd" | "cvtsi2ss" => match (&ops[0], &ops[1]) {
             (Operand::Xmm(dst), Operand::Reg(src, _)) => {
-                asm.emit(&[0xF2]);
+                asm.emit(&[if mnemonic == "cvtsi2sd" { 0xF2 } else { 0xF3 }]);
                 asm.rex(true, *dst, 0, *src);
                 asm.emit(&[0x0F, 0x2A]);
                 asm.modrm_reg(*dst, *src);
             }
-            _ => return Err("unsupported cvtsi2sd".into()),
+            _ => return Err(format!("unsupported {mnemonic}")),
         },
-        "cvttsd2si" => match (&ops[0], &ops[1]) {
+        "cvttsd2si" | "cvttss2si" => match (&ops[0], &ops[1]) {
             (Operand::Reg(dst, _), Operand::Xmm(src)) => {
-                asm.emit(&[0xF2]);
+                asm.emit(&[if mnemonic == "cvttsd2si" { 0xF2 } else { 0xF3 }]);
                 asm.rex(true, *dst, 0, *src);
                 asm.emit(&[0x0F, 0x2C]);
                 asm.modrm_reg(*dst, *src);
             }
-            _ => return Err("unsupported cvttsd2si".into()),
+            _ => return Err(format!("unsupported {mnemonic}")),
         },
         "lea" => match (&ops[0], &ops[1]) {
             (Operand::Reg(dst, _), Operand::Mem(mem)) => {
@@ -742,10 +787,11 @@ fn encode(asm: &mut Asm, mnemonic: &str, ops: &[Operand]) -> Result<(), String> 
             }
             _ => return Err("unsupported imul".into()),
         },
-        "idiv" | "div" | "neg" | "inc" | "dec" => {
+        "idiv" | "div" | "mul" | "neg" | "inc" | "dec" => {
             let ext = match mnemonic {
                 "idiv" => 7,
                 "div" => 6,
+                "mul" => 4,
                 "neg" => 3,
                 "inc" => 0,
                 _ => 1,
@@ -1438,6 +1484,43 @@ mod tests {
         dbl: .byte 0, 0, 0, 0, 0, 0, 248, 63
             .section .bss
         counter: .zero 16
+        ",
+        );
+    }
+
+    #[test]
+    fn disasm_roundtrip_sse_single_and_unsigned() {
+        assert_disasm_roundtrip(
+            "
+            .text
+            .globl _start
+        _start:
+            movss xmm0, [rip + flt]
+            movss xmm1, xmm0
+            movss [rbp - 8], xmm1
+            addss xmm0, xmm1
+            subss xmm0, xmm1
+            mulss xmm0, xmm1
+            divss xmm0, xmm1
+            comiss xmm0, xmm1
+            xorps xmm2, xmm2
+            andps xmm0, xmm2
+            cvtss2sd xmm3, xmm0
+            cvtsd2ss xmm4, xmm3
+            cvtsi2ss xmm5, rax
+            cvttss2si rdx, xmm5
+            movd xmm6, eax
+            movd ecx, xmm6
+            mul rcx
+            seto al
+            setno cl
+            sets dl
+            setns bl
+            jp _start
+            jnp _start
+            ret
+            .section .rodata
+        flt: .byte 0, 0, 192, 63
         ",
         );
     }
@@ -2233,9 +2316,10 @@ fn decode_one(bytes: &[u8], addr: u64) -> Decoded {
                     };
                     d.done(len, format!("test {reg}, {v}"), vec![])
                 }
-                3 | 6 | 7 => {
+                3 | 4 | 6 | 7 => {
                     let mnemonic = match ext {
                         3 => "neg",
+                        4 => "mul",
                         6 => "div",
                         _ => "idiv",
                     };
@@ -2340,6 +2424,8 @@ fn decode_0f(d: &Decoder) -> Decoded {
                 0x7 => "ja",
                 0x8 => "js",
                 0x9 => "jns",
+                0xA => "jp",
+                0xB => "jnp",
                 0xC => "jl",
                 0xD => "jge",
                 0xE => "jle",
@@ -2361,12 +2447,16 @@ fn decode_0f(d: &Decoder) -> Decoded {
         }
         0x90..=0x9F => {
             let mnemonic = match op & 0xF {
+                0x0 => "seto",
+                0x1 => "setno",
                 0x2 => "setb",
                 0x3 => "setae",
                 0x4 => "sete",
                 0x5 => "setne",
                 0x6 => "setbe",
                 0x7 => "seta",
+                0x8 => "sets",
+                0x9 => "setns",
                 0xA => "setp",
                 0xB => "setnp",
                 0xC => "setl",
@@ -2446,35 +2536,50 @@ fn decode_0f(d: &Decoder) -> Decoded {
                 target.into_iter().collect(),
             )
         }
-        // SSE scalar double forms the assembler emits.
+        // SSE scalar forms the assembler emits (double and single).
         0x10 | 0x11 | 0x58 | 0x5C | 0x59 | 0x5E | 0x2F | 0x57 | 0x54 | 0x6E | 0x7E | 0x2A
-        | 0x2C => {
+        | 0x2C | 0x5A => {
             let m = modrm!();
             let len = after_op + m.len;
             let xmm_reg = format!("xmm{}", m.reg & 7);
+            // Which scalar width the prefix selects, where the
+            // opcode is shared: F2 = double, F3 = single.
+            let width = if d.prefixes_ok(&[0xF2], None) {
+                Some("sd")
+            } else if d.prefixes_ok(&[0xF3], None) {
+                Some("ss")
+            } else {
+                None
+            };
             match op {
                 0x10 => {
-                    // movsd xmm, mem/xmm (F2, no REX)
-                    if !d.prefixes_ok(&[0xF2], None) || m.reg >= 8 {
+                    // movsd/movss xmm, mem/xmm
+                    let Some(w) = width else {
+                        return d.fallback(len);
+                    };
+                    if m.reg >= 8 {
                         return d.fallback(len);
                     }
                     if let Some(code) = m.rm_reg {
                         if code >= 8 {
                             return d.fallback(len);
                         }
-                        return d.done(len, format!("movsd {xmm_reg}, xmm{code}"), vec![]);
+                        return d.done(len, format!("mov{w} {xmm_reg}, xmm{code}"), vec![]);
                     }
                     let Some((rm, target)) = rm_text(&m, 8, addr + len as u64, "") else {
                         return d.fallback(len);
                     };
                     d.done(
                         len,
-                        format!("movsd {xmm_reg}, {rm}"),
+                        format!("mov{w} {xmm_reg}, {rm}"),
                         target.into_iter().collect(),
                     )
                 }
                 0x11 => {
-                    if !d.prefixes_ok(&[0xF2], None) || m.reg >= 8 || m.rm_reg.is_some() {
+                    let Some(w) = width else {
+                        return d.fallback(len);
+                    };
+                    if m.reg >= 8 || m.rm_reg.is_some() {
                         return d.fallback(len);
                     }
                     let Some((rm, target)) = rm_text(&m, 8, addr + len as u64, "") else {
@@ -2482,95 +2587,143 @@ fn decode_0f(d: &Decoder) -> Decoded {
                     };
                     d.done(
                         len,
-                        format!("movsd {rm}, {xmm_reg}"),
+                        format!("mov{w} {rm}, {xmm_reg}"),
                         target.into_iter().collect(),
                     )
                 }
                 0x58 | 0x5C | 0x59 | 0x5E => {
-                    let mnemonic = match op {
-                        0x58 => "addsd",
-                        0x5C => "subsd",
-                        0x59 => "mulsd",
-                        _ => "divsd",
+                    let base = match op {
+                        0x58 => "add",
+                        0x5C => "sub",
+                        0x59 => "mul",
+                        _ => "div",
+                    };
+                    let Some(w) = width else {
+                        return d.fallback(len);
                     };
                     let Some(code) = m.rm_reg else {
                         return d.fallback(len);
                     };
-                    if !d.prefixes_ok(&[0xF2], None) || m.reg >= 8 || code >= 8 {
+                    if m.reg >= 8 || code >= 8 {
+                        return d.fallback(len);
+                    }
+                    d.done(len, format!("{base}{w} {xmm_reg}, xmm{code}"), vec![])
+                }
+                0x2F | 0x57 | 0x54 => {
+                    // comisd/xorpd/andpd take 66; comiss/xorps/andps
+                    // take no prefix.
+                    let (mnemonic, ok) = match (op, d.prefixes_ok(&[0x66], None)) {
+                        (0x2F, true) => ("comisd", true),
+                        (0x57, true) => ("xorpd", true),
+                        (0x54, true) => ("andpd", true),
+                        (0x2F, false) => ("comiss", d.prefixes_ok(&[], None)),
+                        (0x57, false) => ("xorps", d.prefixes_ok(&[], None)),
+                        _ => ("andps", d.prefixes_ok(&[], None)),
+                    };
+                    let Some(code) = m.rm_reg else {
+                        return d.fallback(len);
+                    };
+                    if !ok || m.reg >= 8 || code >= 8 {
                         return d.fallback(len);
                     }
                     d.done(len, format!("{mnemonic} {xmm_reg}, xmm{code}"), vec![])
                 }
-                0x2F | 0x57 | 0x54 => {
-                    let mnemonic = match op {
-                        0x2F => "comisd",
-                        0x57 => "xorpd",
-                        _ => "andpd",
+                0x5A => {
+                    // cvtss2sd (F3) / cvtsd2ss (F2)
+                    let mnemonic = if d.prefixes_ok(&[0xF3], None) {
+                        "cvtss2sd"
+                    } else if d.prefixes_ok(&[0xF2], None) {
+                        "cvtsd2ss"
+                    } else {
+                        return d.fallback(len);
                     };
                     let Some(code) = m.rm_reg else {
                         return d.fallback(len);
                     };
-                    if !d.prefixes_ok(&[0x66], None) || m.reg >= 8 || code >= 8 {
+                    if m.reg >= 8 || code >= 8 {
                         return d.fallback(len);
                     }
                     d.done(len, format!("{mnemonic} {xmm_reg}, xmm{code}"), vec![])
                 }
                 0x6E | 0x7E => {
-                    // movq xmm, reg64 / reg64, xmm (66 REX.W)
+                    // movq xmm, reg64 / reg64, xmm (66 REX.W);
+                    // movd xmm, reg32 / reg32, xmm (66, no REX.W)
                     let Some(code) = m.rm_reg else {
                         return d.fallback(len);
                     };
-                    if !w
-                        || m.reg >= 8
-                        || !d.prefixes_ok(&[0x66], expected_rex(true, m.reg, 0, code))
-                    {
+                    if m.reg >= 8 || code >= 8 {
                         return d.fallback(len);
                     }
-                    if op == 0x6E {
-                        d.done(
-                            len,
-                            format!("movq {xmm_reg}, {}", REG64[code as usize]),
-                            vec![],
-                        )
+                    if w {
+                        if !d.prefixes_ok(&[0x66], expected_rex(true, m.reg, 0, code)) {
+                            return d.fallback(len);
+                        }
+                        if op == 0x6E {
+                            d.done(
+                                len,
+                                format!("movq {xmm_reg}, {}", REG64[code as usize]),
+                                vec![],
+                            )
+                        } else {
+                            d.done(
+                                len,
+                                format!("movq {}, {xmm_reg}", REG64[code as usize]),
+                                vec![],
+                            )
+                        }
                     } else {
-                        d.done(
-                            len,
-                            format!("movq {}, {xmm_reg}", REG64[code as usize]),
-                            vec![],
-                        )
+                        if !d.prefixes_ok(&[0x66], None) {
+                            return d.fallback(len);
+                        }
+                        let Some(reg32) = reg_name(code, 4) else {
+                            return d.fallback(len);
+                        };
+                        if op == 0x6E {
+                            d.done(len, format!("movd {xmm_reg}, {reg32}"), vec![])
+                        } else {
+                            d.done(len, format!("movd {reg32}, {xmm_reg}"), vec![])
+                        }
                     }
                 }
                 0x2A => {
-                    // cvtsi2sd xmm, reg64 (F2 REX.W)
+                    // cvtsi2sd (F2 REX.W) / cvtsi2ss (F3 REX.W)
                     let Some(code) = m.rm_reg else {
                         return d.fallback(len);
                     };
-                    if !w
-                        || m.reg >= 8
-                        || !d.prefixes_ok(&[0xF2], expected_rex(true, m.reg, 0, code))
-                    {
+                    let mnemonic = if d.prefixes_ok(&[0xF2], expected_rex(true, m.reg, 0, code)) {
+                        "cvtsi2sd"
+                    } else if d.prefixes_ok(&[0xF3], expected_rex(true, m.reg, 0, code)) {
+                        "cvtsi2ss"
+                    } else {
+                        return d.fallback(len);
+                    };
+                    if !w || m.reg >= 8 || code >= 8 {
                         return d.fallback(len);
                     }
                     d.done(
                         len,
-                        format!("cvtsi2sd {xmm_reg}, {}", REG64[code as usize]),
+                        format!("{mnemonic} {xmm_reg}, {}", REG64[code as usize]),
                         vec![],
                     )
                 }
                 _ => {
-                    // 0x2C cvttsd2si reg64, xmm (F2 REX.W)
+                    // 0x2C cvttsd2si (F2 REX.W) / cvttss2si (F3 REX.W)
                     let Some(code) = m.rm_reg else {
                         return d.fallback(len);
                     };
-                    if !w
-                        || code >= 8
-                        || !d.prefixes_ok(&[0xF2], expected_rex(true, m.reg, 0, code))
-                    {
+                    let mnemonic = if d.prefixes_ok(&[0xF2], expected_rex(true, m.reg, 0, code)) {
+                        "cvttsd2si"
+                    } else if d.prefixes_ok(&[0xF3], expected_rex(true, m.reg, 0, code)) {
+                        "cvttss2si"
+                    } else {
+                        return d.fallback(len);
+                    };
+                    if !w || code >= 8 || m.reg >= 8 {
                         return d.fallback(len);
                     }
                     d.done(
                         len,
-                        format!("cvttsd2si {}, xmm{code}", REG64[m.reg as usize]),
+                        format!("{mnemonic} {}, xmm{code}", REG64[m.reg as usize]),
                         vec![],
                     )
                 }

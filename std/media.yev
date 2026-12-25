@@ -3142,7 +3142,7 @@ fn media_jpeg_is_jpeg(data: &String) -> Bool {
     return media_jpeg_info(data).ok;
 }
 
-// ---- JPEG baseline decoder (appended) ----
+// ---- JPEG baseline + progressive decoder (appended) ----
 //
 // Real JFIF/JPEG (ITU T.81) sequential DCT decoding written
 // in YEV: marker walk (APPn/COM skipped, Adobe APP14 colour
@@ -3157,6 +3157,17 @@ fn media_jpeg_is_jpeg(data: &String) -> Bool {
 // single-component scans (several SOS segments) both decode.
 // SOF0 (baseline) and SOF1 (extended sequential, Huffman)
 // frames are accepted; the entropy decoding is identical.
+// SOF2 (progressive, Huffman) frames are also accepted:
+// spectral selection (DC-only scans, single-component AC
+// bands) and successive approximation (DC/AC first and
+// refinement scans, EOB runs) accumulate quantized
+// coefficients per block, dequantized and IDCT-transformed
+// once every scan has been read. A progressive frame whose
+// later AC/refinement scans are simply absent renders the
+// coefficients received so far (like libjpeg); a component
+// with no DC scan at all, a refinement scan before its first
+// scan, an out-of-order or duplicate band, and other corrupt
+// scan structure are refused with named errors.
 // Partial edge MCUs/blocks are decoded into padded component
 // planes and cropped to the frame size, so odd dimensions
 // work. Corrupt or truncated input returns an error result
@@ -3164,16 +3175,22 @@ fn media_jpeg_is_jpeg(data: &String) -> Bool {
 // wrappers); it never crashes or allocates without bound
 // (frame size is capped like gfx canvases).
 //
-// Honest limits: no progressive (SOF2), arithmetic-coded
-// (SOF9/SOF10/DAC), lossless (SOF3), hierarchical (DHP),
-// 12-bit precision, or DNL-defined height frames -- each is
-// refused with a named error, not silently mis-decoded.
-// Partial interleaved scans (a subset of components, more
-// than one, in a single SOS) are refused; single-component
-// and all-component scans cover what encoders emit for
-// sequential frames. Upsampling is bilinear, not libjpeg's
-// exact fancy triangle filter, so subsampled chroma edges
-// can differ from libjpeg/Pillow by a few units. EXIF/ICC
+// Honest limits: no arithmetic-coded frames (SOF9/SOF10,
+// including progressive arithmetic, or DAC), lossless
+// (SOF3), hierarchical (DHP), 12-bit precision, or
+// DNL-defined height frames -- each is refused with a named
+// error, not silently mis-decoded. Progressive coefficient
+// storage is capped (see the SOF2 size check) below the
+// largest sequential frame. Partial interleaved scans (a
+// subset of components, more than one, in a single SOS) are
+// refused for sequential frames; progressive DC scans may
+// interleave any subset, and progressive AC scans are
+// single-component as the standard requires. Upsampling is
+// bilinear, not libjpeg's exact fancy triangle filter, so
+// subsampled chroma edges can differ from libjpeg/Pillow by
+// a few units (more at sharp edges for exotic non-2x
+// sampling ratios, where libjpeg uses box upsampling).
+// EXIF/ICC
 // segments are skipped, not interpreted (no orientation or
 // colour-profile application).
 
@@ -3207,6 +3224,8 @@ struct MediaJpegDecoder {
     width: Int,
     height: Int,
     components: Int,
+    progressive: Bool,
+    eobrun: Int,
     hmax: Int,
     vmax: Int,
     restart_interval: Int,
@@ -3221,6 +3240,12 @@ struct MediaJpegDecoder {
     comp_height: List<Int>,
     comp_plane_w: List<Int>,
     comp_offset: List<Int>,
+    comp_blocks_x: List<Int>,
+    comp_blocks_y: List<Int>,
+    comp_coeff_offset: List<Int>,
+    coeffs: List<Int>,
+    dc_stage: List<Int>,
+    ac_stage: List<Int>,
     samples: List<Int>,
     dc_pred: List<Int>,
     scanned: List<Int>,
@@ -3696,6 +3721,437 @@ fn media_jpeg_decode_scan(data: &String,
     }
     return "";
 }
+// ---- Progressive (SOF2) scan decoding ----
+//
+// Quantized coefficients accumulate in dec.coeffs, 64 raster
+// coefficients per block of each component's padded plane.
+// dc_stage[comp] is -1 before the DC first scan, otherwise
+// the Al of the most recent DC scan (the next refinement
+// must have Ah equal to it); ac_stage[comp * 64 + k] is the
+// same per AC coefficient position k (zigzag index). The
+// caller validates band/stage structure before each scan and
+// advances the stages after it succeeds.
+fn media_jpeg_coeff_at(dec: &MediaJpegDecoder, comp: Int,
+                       bx: Int, by: Int, k: Int) -> Int {
+    return dec.comp_coeff_offset[comp]
+        + (by * dec.comp_blocks_x[comp] + bx) * 64
+        + dec.zigzag[k];
+}
+// One refinement bit for an already-nonzero AC coefficient:
+// set the Al magnitude bit when the stream bit is 1 and the
+// bit is not already present.
+fn media_jpeg_prog_refine_coeff(data: &String,
+                                dec: &mut MediaJpegDecoder,
+                                r: &mut MediaJpegBitReader,
+                                at: Int, al: Int) -> Unit {
+    let bit = media_jpeg_br_bit(data, r);
+    if r.error || bit == 0 {
+        return;
+    }
+    let coeff = dec.coeffs[at];
+    var magnitude = coeff;
+    if magnitude < 0 {
+        magnitude = 0 - magnitude;
+    }
+    if (magnitude & (1 << al)) == 0 {
+        if coeff >= 0 {
+            dec.coeffs[at] = coeff + (1 << al);
+        } else {
+            dec.coeffs[at] = coeff - (1 << al);
+        }
+    }
+}
+// DC first scan block (Ah = 0): differential category/value,
+// predictor and stored coefficient shifted by Al.
+fn media_jpeg_prog_dc_first(data: &String,
+                            dec: &mut MediaJpegDecoder,
+                            r: &mut MediaJpegBitReader,
+                            comp: Int, bx: Int, by: Int,
+                            al: Int) -> Bool {
+    if !dec.dc_tables[dec.comp_dc[comp]].present {
+        media_jpeg_br_fail(r,
+            &"scan uses undefined Huffman table");
+        return false;
+    }
+    let category = media_jpeg_huff_decode(data, r,
+        &dec.dc_tables[dec.comp_dc[comp]]);
+    if category < 0 || category > 11 {
+        if !r.error {
+            media_jpeg_br_fail(r, &"bad DC category");
+        }
+        return false;
+    }
+    let diff = media_jpeg_receive_extend(data, r, category);
+    if r.error {
+        return false;
+    }
+    dec.dc_pred[comp] = dec.dc_pred[comp] + diff;
+    let at = media_jpeg_coeff_at(dec, comp, bx, by, 0);
+    dec.coeffs[at] = dec.dc_pred[comp] << al;
+    return true;
+}
+// DC refinement block (Ah = Al + 1): one bit, appended at
+// position Al of the stored coefficient. The stored value is
+// a multiple of 2^(Al+1), so a set bit always adds 2^Al
+// (also for negative coefficients, whose two's-complement
+// low bits were cleared by the first scan's shift).
+fn media_jpeg_prog_dc_refine(data: &String,
+                             dec: &mut MediaJpegDecoder,
+                             r: &mut MediaJpegBitReader,
+                             comp: Int, bx: Int, by: Int,
+                             al: Int) -> Bool {
+    let bit = media_jpeg_br_bit(data, r);
+    if r.error {
+        return false;
+    }
+    if bit == 1 {
+        let at = media_jpeg_coeff_at(dec, comp, bx, by, 0);
+        dec.coeffs[at] = dec.coeffs[at] + (1 << al);
+    }
+    return true;
+}
+// AC first scan block (Ah = 0), band Ss..Se of one component,
+// with EOB runs. Coefficients carry their point-transformed
+// value (magnitude category + value bits) shifted by Al.
+fn media_jpeg_prog_ac_first(data: &String,
+                            dec: &mut MediaJpegDecoder,
+                            r: &mut MediaJpegBitReader,
+                            comp: Int, bx: Int, by: Int,
+                            ss: Int, se: Int,
+                            al: Int) -> Bool {
+    if dec.eobrun > 0 {
+        dec.eobrun = dec.eobrun - 1;
+        return true;
+    }
+    if !dec.ac_tables[dec.comp_ac[comp]].present {
+        media_jpeg_br_fail(r,
+            &"scan uses undefined Huffman table");
+        return false;
+    }
+    var k = ss;
+    while k <= se {
+        let rs = media_jpeg_huff_decode(data, r,
+            &dec.ac_tables[dec.comp_ac[comp]]);
+        if rs < 0 {
+            return false;
+        }
+        let run = rs >> 4;
+        let size = rs & 15;
+        if size == 0 {
+            if run < 15 {
+                dec.eobrun = 1 << run;
+                if run > 0 {
+                    dec.eobrun = dec.eobrun
+                        + media_jpeg_br_bits(data, r, run);
+                    if r.error {
+                        return false;
+                    }
+                }
+                dec.eobrun = dec.eobrun - 1;
+                return true;
+            }
+            k = k + 16;
+            if k > se + 1 {
+                media_jpeg_br_fail(r,
+                    &"AC run overruns block");
+                return false;
+            }
+        } else {
+            if size > 10 {
+                media_jpeg_br_fail(r,
+                    &"bad AC size in progressive first scan");
+                return false;
+            }
+            // Point-transformed coefficient value, as in a
+            // sequential scan, shifted back up by Al. (Only
+            // refinement scans introduce magnitude-1 values.)
+            let value = media_jpeg_receive_extend(data, r,
+                size);
+            if r.error {
+                return false;
+            }
+            k = k + run;
+            if k > se {
+                media_jpeg_br_fail(r,
+                    &"AC run overruns block");
+                return false;
+            }
+            let at = media_jpeg_coeff_at(dec, comp, bx, by, k);
+            dec.coeffs[at] = value << al;
+            k = k + 1;
+        }
+    }
+    return true;
+}
+// AC refinement block (Ah = Al + 1), band Ss..Se of one
+// component. Runs count only still-zero coefficients;
+// already-nonzero coefficients met on the way (including the
+// rest of the band after an EOB-run symbol, and every band
+// position of a block inside an EOB run) each consume one
+// correction bit. The sign bit of a new coefficient follows
+// its RS symbol, before the correction bits of the run.
+fn media_jpeg_prog_ac_refine(data: &String,
+                             dec: &mut MediaJpegDecoder,
+                             r: &mut MediaJpegBitReader,
+                             comp: Int, bx: Int, by: Int,
+                             ss: Int, se: Int,
+                             al: Int) -> Bool {
+    if dec.eobrun > 0 {
+        var k = ss;
+        while k <= se {
+            let at = media_jpeg_coeff_at(dec, comp, bx, by, k);
+            if dec.coeffs[at] != 0 {
+                media_jpeg_prog_refine_coeff(data, dec, r,
+                    at, al);
+                if r.error {
+                    return false;
+                }
+            }
+            k = k + 1;
+        }
+        dec.eobrun = dec.eobrun - 1;
+        return true;
+    }
+    if !dec.ac_tables[dec.comp_ac[comp]].present {
+        media_jpeg_br_fail(r,
+            &"scan uses undefined Huffman table");
+        return false;
+    }
+    var k = ss;
+    while k <= se {
+        let rs = media_jpeg_huff_decode(data, r,
+            &dec.ac_tables[dec.comp_ac[comp]]);
+        if rs < 0 {
+            return false;
+        }
+        let run = rs >> 4;
+        let size = rs & 15;
+        if size == 0 && run < 15 {
+            dec.eobrun = 1 << run;
+            if run > 0 {
+                dec.eobrun = dec.eobrun
+                    + media_jpeg_br_bits(data, r, run);
+                if r.error {
+                    return false;
+                }
+            }
+            while k <= se {
+                let at = media_jpeg_coeff_at(dec, comp,
+                    bx, by, k);
+                if dec.coeffs[at] != 0 {
+                    media_jpeg_prog_refine_coeff(data, dec,
+                        r, at, al);
+                    if r.error {
+                        return false;
+                    }
+                }
+                k = k + 1;
+            }
+            dec.eobrun = dec.eobrun - 1;
+            return true;
+        }
+        var new_value = 0;
+        var skip = run;
+        if size == 0 {
+            // ZRL: skip 16 still-zero coefficients.
+            skip = 16;
+        } else {
+            if size != 1 {
+                media_jpeg_br_fail(r,
+                    &("bad AC size in progressive"
+                    + " refinement scan"));
+                return false;
+            }
+            let sign = media_jpeg_br_bit(data, r);
+            if r.error {
+                return false;
+            }
+            if sign == 1 {
+                new_value = 1 << al;
+            } else {
+                new_value = 0 - (1 << al);
+            }
+        }
+        // Advance over `skip` still-zero coefficients,
+        // refining nonzero ones met on the way; stop on the
+        // zero coefficient a new value belongs to.
+        var placed = false;
+        while !placed {
+            if size == 0 && skip == 0 {
+                // ZRL segment complete; the next coefficient
+                // belongs to the next symbol's segment.
+                placed = true;
+            } else if k > se {
+                media_jpeg_br_fail(r,
+                    &"AC run overruns block");
+                return false;
+            } else {
+                let at = media_jpeg_coeff_at(dec, comp, bx,
+                    by, k);
+                if dec.coeffs[at] != 0 {
+                    media_jpeg_prog_refine_coeff(data, dec,
+                        r, at, al);
+                    if r.error {
+                        return false;
+                    }
+                    k = k + 1;
+                } else if size != 0 && skip == 0 {
+                    dec.coeffs[at] = new_value;
+                    k = k + 1;
+                    placed = true;
+                } else {
+                    skip = skip - 1;
+                    k = k + 1;
+                }
+            }
+        }
+    }
+    return true;
+}
+// Decode one progressive scan. DC scans may interleave any
+// subset of components (MCU geometry as in sequential
+// interleaved scans); a single-component DC scan and every
+// AC scan cover that component's own block grid. Restart
+// markers reset DC predictors and the EOB run.
+fn media_jpeg_decode_scan_progressive(data: &String,
+                                      dec: &mut MediaJpegDecoder,
+                                      r: &mut MediaJpegBitReader,
+                                      scan_comps: &List<Int>,
+                                      ss: Int, se: Int,
+                                      ah: Int,
+                                      al: Int) -> String {
+    let interleaved = scan_comps.len() > 1;
+    var mcus_x = 0;
+    var mcus_y = 0;
+    if interleaved {
+        mcus_x = (dec.width + 8 * dec.hmax - 1)
+            / (8 * dec.hmax);
+        mcus_y = (dec.height + 8 * dec.vmax - 1)
+            / (8 * dec.vmax);
+    } else {
+        let comp = scan_comps[0];
+        mcus_x = (dec.comp_width[comp] + 7) / 8;
+        mcus_y = (dec.comp_height[comp] + 7) / 8;
+    }
+    var i = 0;
+    while i < scan_comps.len() {
+        dec.dc_pred[scan_comps[i]] = 0;
+        i = i + 1;
+    }
+    dec.eobrun = 0;
+    var expected_rst = 0;
+    var mcu = 0;
+    let total = mcus_x * mcus_y;
+    while mcu < total {
+        if dec.restart_interval > 0 && mcu > 0
+            && mcu % dec.restart_interval == 0 {
+            let marker = media_jpeg_take_marker(data, r);
+            if marker < 0 {
+                return r.message.slice(0, r.message.len());
+            }
+            if marker != 208 + expected_rst {
+                return "bad restart marker";
+            }
+            expected_rst = (expected_rst + 1) % 8;
+            i = 0;
+            while i < scan_comps.len() {
+                dec.dc_pred[scan_comps[i]] = 0;
+                i = i + 1;
+            }
+            dec.eobrun = 0;
+        }
+        let mcu_x = mcu % mcus_x;
+        let mcu_y = mcu / mcus_x;
+        i = 0;
+        while i < scan_comps.len() {
+            let comp = scan_comps[i];
+            var blocks_h = 1;
+            var blocks_v = 1;
+            if interleaved {
+                blocks_h = dec.comp_h[comp];
+                blocks_v = dec.comp_v[comp];
+            }
+            var by = 0;
+            while by < blocks_v {
+                var bx = 0;
+                while bx < blocks_h {
+                    var block_x = mcu_x;
+                    var block_y = mcu_y;
+                    if interleaved {
+                        block_x = mcu_x * blocks_h + bx;
+                        block_y = mcu_y * blocks_v + by;
+                    }
+                    var ok = false;
+                    if ss == 0 && ah == 0 {
+                        ok = media_jpeg_prog_dc_first(data,
+                            dec, r, comp, block_x, block_y,
+                            al);
+                    } else if ss == 0 {
+                        ok = media_jpeg_prog_dc_refine(data,
+                            dec, r, comp, block_x, block_y,
+                            al);
+                    } else if ah == 0 {
+                        ok = media_jpeg_prog_ac_first(data,
+                            dec, r, comp, block_x, block_y,
+                            ss, se, al);
+                    } else {
+                        ok = media_jpeg_prog_ac_refine(data,
+                            dec, r, comp, block_x, block_y,
+                            ss, se, al);
+                    }
+                    if !ok {
+                        return r.message.slice(0,
+                            r.message.len());
+                    }
+                    bx = bx + 1;
+                }
+                by = by + 1;
+            }
+            i = i + 1;
+        }
+        mcu = mcu + 1;
+    }
+    return "";
+}
+// Dequantize and IDCT every accumulated progressive block
+// into the component sample planes. "" on success.
+fn media_jpeg_prog_render(dec: &mut MediaJpegDecoder)
+        -> String {
+    var comp = 0;
+    while comp < dec.components {
+        let tq = dec.comp_tq[comp];
+        if !dec.quant_tables[tq].present {
+            return "scan uses undefined quantization table";
+        }
+        var by = 0;
+        while by < dec.comp_blocks_y[comp] {
+            var bx = 0;
+            while bx < dec.comp_blocks_x[comp] {
+                var coeffs: List<Int> = [];
+                var i = 0;
+                while i < 64 {
+                    coeffs.push(0);
+                    i = i + 1;
+                }
+                let base = dec.comp_coeff_offset[comp]
+                    + (by * dec.comp_blocks_x[comp] + bx)
+                    * 64;
+                i = 0;
+                while i < 64 {
+                    coeffs[i] = dec.coeffs[base + i]
+                        * dec.quant_tables[tq].values[i];
+                    i = i + 1;
+                }
+                media_jpeg_idct_block(dec, &coeffs, comp,
+                    bx, by);
+                bx = bx + 1;
+            }
+            by = by + 1;
+        }
+        comp = comp + 1;
+    }
+    return "";
+}
 // One component sample at frame pixel (x, y), bilinearly
 // upsampled when the component is subsampled. Sample
 // centres are aligned the JFIF way (a subsampled sample
@@ -3791,10 +4247,14 @@ fn media_jpeg_decode_result(data: &String)
     }
     var dec = MediaJpegDecoder {
         width: 0, height: 0, components: 0, hmax: 1, vmax: 1,
+        progressive: false, eobrun: 0,
         restart_interval: 0, adobe_transform: 0 - 1,
         comp_id: [], comp_h: [], comp_v: [], comp_tq: [],
         comp_dc: [], comp_ac: [], comp_width: [],
         comp_height: [], comp_plane_w: [], comp_offset: [],
+        comp_blocks_x: [], comp_blocks_y: [],
+        comp_coeff_offset: [], coeffs: [],
+        dc_stage: [], ac_stage: [],
         samples: [], dc_pred: [], scanned: [],
         quant_tables: [], dc_tables: [], ac_tables: [],
         cos_table: media_jpeg_cos_table(),
@@ -3844,7 +4304,9 @@ fn media_jpeg_decode_result(data: &String)
             }
             var c = 0;
             while c < dec.components {
-                if dec.scanned[c] == 0 {
+                if dec.scanned[c] == 0
+                    || (dec.progressive
+                        && dec.dc_stage[c] < 0) {
                     return Result::Err(
                         "frame component never scanned");
                 }
@@ -3977,19 +4439,22 @@ fn media_jpeg_decode_result(data: &String)
                     return Result::Err(
                         "second frame unsupported");
                 }
-                if marker == 194 {
-                    return Result::Err(
-                        "progressive JPEG unsupported");
-                }
                 if marker == 195 {
                     return Result::Err(
                         "lossless JPEG unsupported");
                 }
-                if marker != 192 && marker != 193 {
+                if marker == 202 {
+                    return Result::Err(
+                        "progressive arithmetic JPEG"
+                        + " unsupported");
+                }
+                if marker != 192 && marker != 193
+                    && marker != 194 {
                     return Result::Err(
                         "unsupported frame type (arithmetic"
                         + " or differential)");
                 }
+                dec.progressive = marker == 194;
                 if length < 8 {
                     return Result::Err("short SOF segment");
                 }
@@ -4056,6 +4521,12 @@ fn media_jpeg_decode_result(data: &String)
                     dec.comp_ac.push(0);
                     dec.dc_pred.push(0);
                     dec.scanned.push(0);
+                    dec.dc_stage.push(0 - 1);
+                    var stage_i = 0;
+                    while stage_i < 64 {
+                        dec.ac_stage.push(0 - 1);
+                        stage_i = stage_i + 1;
+                    }
                     c = c + 1;
                 }
                 if sampling_sum > 10 {
@@ -4066,6 +4537,7 @@ fn media_jpeg_decode_result(data: &String)
                 // and to whole interleaved MCUs, whichever is
                 // larger, so edge blocks always have a home.
                 var offset = 0;
+                var coeff_offset = 0;
                 c = 0;
                 while c < dec.components {
                     let cw = media_jpeg_ceil_div(
@@ -4090,14 +4562,32 @@ fn media_jpeg_decode_result(data: &String)
                     dec.comp_height.push(ch);
                     dec.comp_plane_w.push(blocks_x * 8);
                     dec.comp_offset.push(offset);
+                    dec.comp_blocks_x.push(blocks_x);
+                    dec.comp_blocks_y.push(blocks_y);
+                    dec.comp_coeff_offset.push(coeff_offset);
                     offset = offset
                         + blocks_x * 8 * blocks_y * 8;
+                    coeff_offset = coeff_offset
+                        + blocks_x * blocks_y * 64;
                     c = c + 1;
+                }
+                if dec.progressive
+                    && coeff_offset > 67108864 {
+                    return Result::Err(
+                        "progressive frame too large for"
+                        + " coefficient buffer");
                 }
                 var s = 0;
                 while s < offset {
                     dec.samples.push(128);
                     s = s + 1;
+                }
+                if dec.progressive {
+                    s = 0;
+                    while s < coeff_offset {
+                        dec.coeffs.push(0);
+                        s = s + 1;
+                    }
                 }
                 saw_frame = true;
             } else if marker == 218 {
@@ -4113,9 +4603,51 @@ fn media_jpeg_decode_result(data: &String)
                     || length != 6 + ns * 2 {
                     return Result::Err("bad SOS fields");
                 }
-                if ns > 1 && ns != dec.components {
+                if ns > dec.components {
                     return Result::Err(
-                        "partial interleaved scan unsupported");
+                        "scan has more components than frame");
+                }
+                let ss = data.byte_at(seg + 1 + ns * 2);
+                let se = data.byte_at(seg + 2 + ns * 2);
+                let ahal = data.byte_at(seg + 3 + ns * 2);
+                let ah = ahal >> 4;
+                let al = ahal & 15;
+                if dec.progressive {
+                    if ss > se || se > 63 {
+                        return Result::Err(
+                            "bad progressive spectral band");
+                    }
+                    if ah > 13 || al > 13 {
+                        return Result::Err(
+                            "bad progressive successive"
+                            + " approximation");
+                    }
+                    if ah > 0 && al != ah - 1 {
+                        return Result::Err(
+                            "progressive refinement Ah must"
+                            + " equal Al + 1");
+                    }
+                    if ss == 0 && se != 0 {
+                        return Result::Err(
+                            "progressive DC scan must have"
+                            + " Se = 0");
+                    }
+                    if ss > 0 && ns != 1 {
+                        return Result::Err(
+                            "progressive AC scan must be"
+                            + " single-component");
+                    }
+                } else {
+                    if ns > 1 && ns != dec.components {
+                        return Result::Err(
+                            "partial interleaved scan"
+                            + " unsupported");
+                    }
+                    if ss != 0 || se != 63 || ahal != 0 {
+                        return Result::Err(
+                            "spectral-selection scan in"
+                            + " sequential frame");
+                    }
                 }
                 var scan_comps: List<Int> = [];
                 var i = 0;
@@ -4134,7 +4666,8 @@ fn media_jpeg_decode_result(data: &String)
                         return Result::Err(
                             "scan of unknown component");
                     }
-                    if dec.scanned[comp] != 0 {
+                    if !dec.progressive
+                        && dec.scanned[comp] != 0 {
                         return Result::Err(
                             "component scanned twice");
                     }
@@ -4151,26 +4684,98 @@ fn media_jpeg_decode_result(data: &String)
                     scan_comps.push(comp);
                     i = i + 1;
                 }
-                let ss = data.byte_at(seg + 1 + ns * 2);
-                let se = data.byte_at(seg + 2 + ns * 2);
-                let ahal = data.byte_at(seg + 3 + ns * 2);
-                if ss != 0 || se != 63 || ahal != 0 {
-                    return Result::Err(
-                        "spectral-selection scan unsupported"
-                        + " (progressive)");
+                if dec.progressive {
+                    // Band/stage structure: a first scan
+                    // covers unseen coefficients, a refinement
+                    // scan exactly the band whose previous
+                    // Al equals this scan's Ah.
+                    i = 0;
+                    while i < scan_comps.len() {
+                        let comp = scan_comps[i];
+                        if !dec.quant_tables[
+                                dec.comp_tq[comp]].present {
+                            return Result::Err(
+                                "scan uses undefined"
+                                + " quantization table");
+                        }
+                        if ss == 0 {
+                            if ah == 0
+                                && dec.dc_stage[comp] >= 0 {
+                                return Result::Err(
+                                    "duplicate progressive"
+                                    + " DC scan");
+                            }
+                            if ah > 0
+                                && dec.dc_stage[comp] < 0 {
+                                return Result::Err(
+                                    "progressive DC refinement"
+                                    + " before first DC scan");
+                            }
+                            if ah > 0
+                                && dec.dc_stage[comp] != ah {
+                                return Result::Err(
+                                    "progressive DC refinement"
+                                    + " out of order");
+                            }
+                        } else {
+                            var k = ss;
+                            while k <= se {
+                                let stage = dec.ac_stage[
+                                    comp * 64 + k];
+                                if ah == 0 && stage >= 0 {
+                                    return Result::Err(
+                                        "duplicate progressive"
+                                        + " AC band scan");
+                                }
+                                if ah > 0 && stage < 0 {
+                                    return Result::Err(
+                                        "progressive AC"
+                                        + " refinement before"
+                                        + " first AC scan");
+                                }
+                                if ah > 0 && stage != ah {
+                                    return Result::Err(
+                                        "progressive AC"
+                                        + " refinement out of"
+                                        + " order");
+                                }
+                                k = k + 1;
+                            }
+                        }
+                        i = i + 1;
+                    }
                 }
                 var reader = MediaJpegBitReader {
                     pos: seg_end, accumulator: 0, bits: 0,
                     marker: 0 - 1, error: false, message: ""
                 };
-                let scan_error = media_jpeg_decode_scan(data,
-                    &mut dec, &mut reader, &scan_comps);
+                var scan_error = "";
+                if dec.progressive {
+                    scan_error =
+                        media_jpeg_decode_scan_progressive(
+                            data, &mut dec, &mut reader,
+                            &scan_comps, ss, se, ah, al);
+                } else {
+                    scan_error = media_jpeg_decode_scan(data,
+                        &mut dec, &mut reader, &scan_comps);
+                }
                 if scan_error.len() > 0 {
                     return Result::Err(scan_error);
                 }
                 i = 0;
                 while i < scan_comps.len() {
-                    dec.scanned[scan_comps[i]] = 1;
+                    let comp = scan_comps[i];
+                    dec.scanned[comp] = 1;
+                    if dec.progressive && ss == 0 {
+                        dec.dc_stage[comp] = al;
+                    }
+                    if dec.progressive && ss > 0 {
+                        var k = ss;
+                        while k <= se {
+                            dec.ac_stage[comp * 64 + k] = al;
+                            k = k + 1;
+                        }
+                    }
                     i = i + 1;
                 }
                 pos = reader.pos;
@@ -4194,6 +4799,12 @@ fn media_jpeg_decode_result(data: &String)
             if marker != 218 {
                 pos = seg_end;
             }
+        }
+    }
+    if dec.progressive {
+        let render_error = media_jpeg_prog_render(&mut dec);
+        if render_error.len() > 0 {
+            return Result::Err(render_error);
         }
     }
     // Colour conversion to an RGB canvas.

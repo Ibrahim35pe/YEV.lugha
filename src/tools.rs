@@ -961,9 +961,11 @@ pub fn resolve_package(
 // ---------------------------------------------------------------------
 // HTTP package registry (client)
 //
-// Setting YEV_REGISTRY to an http:// URL switches package resolution
-// from a local directory to a registry server (the `yev-studio serve`
-// command in studio/ is the reference server). Protocol:
+// Setting YEV_REGISTRY to an http:// or https:// URL switches package
+// resolution from a local directory to a registry server (the
+// `yev-studio serve` command in studio/ is the reference HTTP server;
+// `yevc registry serve` serves the same protocol over TLS, with the
+// TLS and HTTP layers written in YEV itself, std/https.yev). Protocol:
 //
 //   GET {base}/packages/{name}
 //       -> {"name": "...", "versions": ["1.0.0", ...]}
@@ -983,8 +985,11 @@ pub fn resolve_package(
 // immutable: the server refuses to republish a version). Set
 // YEV_NO_CACHE=1 to force a fresh download.
 //
-// Limits, honestly: http only (the std-only client has no TLS, so use
-// it on localhost or a trusted network). Signed packages are verified
+// https:// fetches run through a helper program compiled from the
+// YEV standard library (std/https.yev over std/tls.yev) and cached
+// under the package cache; certificate verification is always on,
+// against $YEV_REGISTRY_CA_FILE when set, else the system CA bundle.
+// There is no skip-verify option. Signed packages are verified
 // against the publisher's Ed25519 key before anything is cached, and
 // YEV_REQUIRE_SIGNATURE / YEV_TRUSTED_PUBLIC_KEYS can refuse unsigned
 // or untrusted packages; without that policy a malicious server can
@@ -1259,6 +1264,9 @@ fn parse_json(text: &str) -> Result<Json, String> {
 }
 
 struct HttpBase {
+    /// True for https:// (TLS via the YEV std/https.yev helper),
+    /// false for plain http://.
+    https: bool,
     /// `host` or `host:port` or `[ipv6]:port`, for DNS + Host header.
     authority: String,
     /// Path prefix without trailing slash ("" or "/registry").
@@ -1268,15 +1276,15 @@ struct HttpBase {
 }
 
 fn parse_http_base(url: &str) -> Result<HttpBase, String> {
-    if url.starts_with("https://") {
+    let (https, rest) = if let Some(rest) = url.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        (false, rest)
+    } else {
         return Err(format!(
-            "https registry `{url}` is not supported yet: the std-only client has no TLS; \
-             use http:// on localhost or a trusted network"
+            "registry URL `{url}` must start with http:// or https://"
         ));
-    }
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("registry URL `{url}` must start with http://"))?;
+    };
     if rest.contains(['?', '#']) {
         return Err(format!(
             "registry URL `{url}` must not contain a query or fragment"
@@ -1304,6 +1312,7 @@ fn parse_http_base(url: &str) -> Result<HttpBase, String> {
         }
     }
     Ok(HttpBase {
+        https,
         authority: authority.to_string(),
         prefix: prefix.to_string(),
         display: url.trim_end_matches('/').to_string(),
@@ -1335,13 +1344,56 @@ fn url_encode_path(path: &str) -> String {
 const HTTP_MAX_BODY: usize = 32 * 1024 * 1024;
 const HTTP_MAX_HEADER: usize = 64 * 1024;
 
-/// One HTTP/1.1 GET. Follows up to 3 redirects (http only). Returns
-/// the body on 200; any other status is an error quoting the body.
+/// One HTTP/1.1 GET. Follows up to 3 redirects (https redirects
+/// must stay https: a downgrade to http is refused). Returns the
+/// body on 200; any other status is an error quoting the body.
 fn http_get(base: &HttpBase, path: &str) -> Result<Vec<u8>, String> {
     use std::io::{Read, Write};
     let mut authority = base.authority.clone();
     let mut request_path = format!("{}{path}", base.prefix);
     for _redirect in 0..=3 {
+        if base.https {
+            let raw = https_fetch_raw(base, &authority, &request_path)?;
+            let (status, location, body) = parse_raw_http_response(&raw, base, path)?;
+            if matches!(status, 301 | 302 | 307 | 308) {
+                let Some(loc) = location else {
+                    return Err(format!(
+                        "registry {} replied {status} without a Location header",
+                        base.display
+                    ));
+                };
+                if let Some(rest) = loc.strip_prefix("https://") {
+                    let (auth, p) = match rest.find('/') {
+                        Some(i) => (&rest[..i], &rest[i..]),
+                        None => (rest, "/"),
+                    };
+                    authority = auth.to_string();
+                    request_path = p.to_string();
+                } else if loc.starts_with('/') {
+                    request_path = loc;
+                } else if loc.starts_with("http://") {
+                    return Err(format!(
+                        "registry {} tried to redirect https to plain http (`{loc}`); refusing the downgrade",
+                        base.display
+                    ));
+                } else {
+                    return Err(format!(
+                        "registry {} sent an unsupported redirect to `{loc}`",
+                        base.display
+                    ));
+                }
+                continue;
+            }
+            if status != 200 {
+                let snippet: String = String::from_utf8_lossy(&body).chars().take(200).collect();
+                return Err(format!(
+                    "registry {} replied {status} for {path}: {}",
+                    base.display,
+                    snippet.trim()
+                ));
+            }
+            return Ok(body);
+        }
         let addr = {
             use std::net::ToSocketAddrs;
             let with_port = if authority.starts_with('[') {
@@ -1970,7 +2022,24 @@ mod http_registry_tests {
         assert_eq!(b.prefix, "/registry");
         let b = parse_http_base("http://[::1]:9000/reg").unwrap();
         assert_eq!(b.authority, "[::1]:9000");
-        assert!(parse_http_base("https://example.com").is_err());
+        let b = parse_http_base("https://example.com:8443/reg").unwrap();
+        assert!(b.https);
+        assert_eq!(b.authority, "example.com:8443");
+        assert_eq!(b.prefix, "/reg");
+        assert!(!parse_http_base("http://example.com").unwrap().https);
+        assert!(parse_http_base("ftp://example.com").is_err());
+        assert_eq!(
+            split_authority("example.com", 443).unwrap(),
+            ("example.com".to_string(), 443)
+        );
+        assert_eq!(
+            split_authority("127.0.0.1:8443", 443).unwrap(),
+            ("127.0.0.1".to_string(), 8443)
+        );
+        assert_eq!(
+            split_authority("[::1]:8443", 443).unwrap(),
+            ("::1".to_string(), 8443)
+        );
         assert!(parse_http_base("http://host:99999").is_err());
         assert!(parse_http_base("http://user@host").is_err());
         assert!(parse_http_base("http://host/?x=1").is_err());
@@ -5258,4 +5327,665 @@ pub fn sign_target(target: &std::path::Path, key: &std::path::Path) -> ToolResul
         key_fingerprint(&verified.signer.unwrap_or_default()),
         verified.files.len()
     ))
+}
+
+// ---------------------------------------------------------------------
+// HTTPS registry transport + `yevc registry serve`
+//
+// The TLS and HTTP layers are written in YEV (std/tls.yev,
+// std/https.yev). This bootstrap code only orchestrates: it
+// concatenates the relevant std units with a small main program,
+// compiles that with yevc itself, caches the helper binary under
+// the package cache, and runs it. No TLS implementation lives in
+// Rust; removing the YEV std units removes the feature.
+//
+// Trust anchors for https:// registries: $YEV_REGISTRY_CA_FILE
+// (a PEM file) when set, else the first existing system CA bundle.
+// Verification is always on; there is no skip-verify option.
+// ---------------------------------------------------------------------
+
+const YEV_STD_HASH: &str = include_str!("../std/hash.yev");
+const YEV_STD_ENCODING: &str = include_str!("../std/encoding.yev");
+const YEV_STD_CRYPTO: &str = include_str!("../std/crypto.yev");
+const YEV_STD_X509: &str = include_str!("../std/x509.yev");
+const YEV_STD_TLS: &str = include_str!("../std/tls.yev");
+const YEV_STD_HTTP: &str = include_str!("../std/http.yev");
+const YEV_STD_HTTPS: &str = include_str!("../std/https.yev");
+
+/// One self-contained YEV program: the std units the HTTPS layer
+/// needs (imports stripped; they already share one namespace when
+/// imported normally) plus `main_source`.
+fn yev_https_program(main_source: &str) -> String {
+    let mut out = String::new();
+    for unit in [
+        YEV_STD_HASH,
+        YEV_STD_ENCODING,
+        YEV_STD_CRYPTO,
+        YEV_STD_X509,
+        YEV_STD_TLS,
+        YEV_STD_HTTP,
+        YEV_STD_HTTPS,
+    ] {
+        for line in unit.lines() {
+            if !line.starts_with("import \"") {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    out.push_str(main_source);
+    out
+}
+
+const HTTPS_FETCH_MAIN: &str = r#"
+// yevc https registry fetch helper (generated; the TLS/HTTP
+// implementation is std/https.yev above).
+// Args: <dial-host> <port> <server-name> <ca-pem-file>
+//       <request-path> <host-header> <output-file>
+fn helper_parse_port(text: &String) -> Int {
+    var value = 0;
+    var i = 0;
+    while i < text.len() {
+        let digit = text.byte_at(i) - 48;
+        if digit < 0 || digit > 9 {
+            return 0 - 1;
+        }
+        value = value * 10 + digit;
+        i = i + 1;
+    }
+    return value;
+}
+fn main() -> Int {
+    if arg_count() < 7 {
+        eprintln("usage: https-fetch <dial> <port> <name> <ca> <path> <host> <out>");
+        return 2;
+    }
+    let port = helper_parse_port(&arg(2));
+    let ca_pem = match read_file(&arg(4)) {
+        Ok(content) => content,
+        Err(e) => ""
+    };
+    if port <= 0 || ca_pem.len() == 0 {
+        eprintln("https-fetch: bad port or unreadable CA file");
+        return 1;
+    }
+    var result = https_get_raw(&arg(1), port, &arg(3), &ca_pem,
+        &arg(5), &arg(6));
+    match result {
+        Ok(raw) => {
+            if write_file(&arg(7), &raw) {
+                return 0;
+            }
+            eprintln("https-fetch: cannot write output file");
+            return 1;
+        },
+        Err(reason) => {
+            eprintln("https-fetch: " + reason);
+            return 1;
+        }
+    };
+    return 1;
+}
+"#;
+
+const HTTPS_SERVE_MAIN: &str = r#"
+// yevc registry serve helper (generated; the TLS/HTTP
+// implementation is std/https.yev above).
+// Args: <port> <docroot> <cert-chain-pem-file> <key-pem-file>
+//       <max-requests>
+fn helper_parse_port(text: &String) -> Int {
+    var value = 0;
+    var i = 0;
+    while i < text.len() {
+        let digit = text.byte_at(i) - 48;
+        if digit < 0 || digit > 9 {
+            return 0 - 1;
+        }
+        value = value * 10 + digit;
+        i = i + 1;
+    }
+    return value;
+}
+fn main() -> Int {
+    if arg_count() < 6 {
+        eprintln("usage: https-serve <port> <docroot> <chain> <key> <max>");
+        return 2;
+    }
+    let port = helper_parse_port(&arg(1));
+    let max_requests = helper_parse_port(&arg(5));
+    let chain_pem = match read_file(&arg(3)) {
+        Ok(content) => content,
+        Err(e) => ""
+    };
+    let key_pem = match read_file(&arg(4)) {
+        Ok(content) => content,
+        Err(e) => ""
+    };
+    if port <= 0 || max_requests < 0 || chain_pem.len() == 0
+        || key_pem.len() == 0 {
+        eprintln("https-serve: bad arguments or unreadable PEM files");
+        return 1;
+    }
+    println("yev registry serving https://127.0.0.1:"
+        + to_string(port) + "/ (TLS 1.3, std/https.yev)");
+    var result = https_serve_files(port, &arg(2), &chain_pem,
+        &key_pem, max_requests);
+    match result {
+        Ok(served) => {
+            println("yev registry served " + to_string(served)
+                + " connection(s)");
+            return 0;
+        },
+        Err(reason) => {
+            eprintln("https-serve: " + reason);
+            return 1;
+        }
+    };
+    return 1;
+}
+"#;
+
+/// Compile (or reuse) a cached YEV helper program. The cache key
+/// covers the full generated source, so a std change rebuilds.
+fn build_yev_https_helper(name: &str, main_source: &str) -> Result<std::path::PathBuf, String> {
+    let source = yev_https_program(main_source);
+    let root = if let Ok(dir) = std::env::var("YEV_CACHE") {
+        if dir.is_empty() {
+            default_cache_root()
+        } else {
+            std::path::PathBuf::from(dir)
+        }
+    } else {
+        default_cache_root()
+    };
+    let dir = root
+        .join("tls-helpers")
+        .join(format!("{name}-{}", fnv_hash(source.as_bytes())));
+    let binary = dir.join(name);
+    if binary.is_file() {
+        return Ok(binary);
+    }
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("cannot create helper cache {}: {e}", dir.display()))?;
+    let source_path = dir.join(format!("{name}.yev"));
+    std::fs::write(&source_path, &source)
+        .map_err(|e| format!("cannot write helper source {}: {e}", source_path.display()))?;
+    let tmp_binary = dir.join(format!("{name}.tmp-{}", std::process::id()));
+    let yevc =
+        std::env::current_exe().map_err(|e| format!("cannot locate the yevc executable: {e}"))?;
+    let output = std::process::Command::new(&yevc)
+        .arg("build")
+        .arg(&source_path)
+        .arg("-o")
+        .arg(&tmp_binary)
+        .output()
+        .map_err(|e| format!("cannot run yevc to build the https helper: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "building the https helper from std/https.yev failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    match std::fs::rename(&tmp_binary, &binary) {
+        Ok(()) => Ok(binary),
+        Err(_) if binary.is_file() => {
+            // Another process won the race; its binary is identical
+            // (same source hash directory).
+            let _ = std::fs::remove_file(&tmp_binary);
+            Ok(binary)
+        }
+        Err(e) => Err(format!(
+            "cannot install https helper {}: {e}",
+            binary.display()
+        )),
+    }
+}
+
+/// Trust anchors for https registries: $YEV_REGISTRY_CA_FILE, else
+/// the system bundle. No bundle and no override is an error, never
+/// a silent skip of verification.
+fn registry_ca_file() -> Result<std::path::PathBuf, String> {
+    if let Ok(path) = std::env::var("YEV_REGISTRY_CA_FILE") {
+        if !path.is_empty() {
+            let path = std::path::PathBuf::from(&path);
+            if path.is_file() {
+                return Ok(path);
+            }
+            return Err(format!(
+                "YEV_REGISTRY_CA_FILE {} does not exist",
+                path.display()
+            ));
+        }
+    }
+    for candidate in [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/cert.pem",
+        "/usr/local/etc/openssl/cert.pem",
+    ] {
+        let path = std::path::PathBuf::from(candidate);
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+    Err(
+        "no CA bundle found for https registry verification; set YEV_REGISTRY_CA_FILE to a PEM file of trust anchors"
+            .to_string(),
+    )
+}
+
+/// Split `host`, `host:port`, `[ipv6]`, `[ipv6]:port`.
+fn split_authority(authority: &str, default_port: u16) -> Result<(String, u16), String> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((host, tail)) = rest.split_once(']') else {
+            return Err(format!("malformed registry authority `{authority}`"));
+        };
+        let port = match tail.strip_prefix(':') {
+            Some(p) => p
+                .parse::<u16>()
+                .map_err(|_| format!("invalid port in registry authority `{authority}`"))?,
+            None if tail.is_empty() => default_port,
+            None => return Err(format!("malformed registry authority `{authority}`")),
+        };
+        return Ok((host.to_string(), port));
+    }
+    match authority.rsplit_once(':') {
+        Some((host, p)) if !host.is_empty() => Ok((
+            host.to_string(),
+            p.parse::<u16>()
+                .map_err(|_| format!("invalid port in registry authority `{authority}`"))?,
+        )),
+        _ => Ok((authority.to_string(), default_port)),
+    }
+}
+
+/// One https GET through the YEV helper; returns the raw HTTP
+/// response bytes. The hostname is resolved here (the YEV TCP
+/// layer dials IPv4 literals), while SNI and certificate hostname
+/// verification use the original name inside the helper.
+fn https_fetch_raw(
+    base: &HttpBase,
+    authority: &str,
+    request_path: &str,
+) -> Result<Vec<u8>, String> {
+    let (host, port) = split_authority(authority, 443)?;
+    if host.is_empty() {
+        return Err(format!("registry {} has no host", base.display));
+    }
+    let dial = {
+        use std::net::ToSocketAddrs;
+        let addrs: Vec<std::net::SocketAddr> = (host.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|e| format!("cannot resolve registry host `{host}`: {e}"))?
+            .collect();
+        addrs
+            .iter()
+            .find(|a| a.is_ipv4())
+            .map(|a| a.ip().to_string())
+            .ok_or_else(|| {
+                format!(
+                    "registry host `{host}` has no IPv4 address (the YEV TLS client dials IPv4; IPv6 registries are not supported yet)"
+                )
+            })?
+    };
+    let ca_file = registry_ca_file()?;
+    let helper = build_yev_https_helper("https-fetch", HTTPS_FETCH_MAIN)?;
+    let out_path = std::env::temp_dir().join(format!(
+        "yev-https-fetch-{}-{}.out",
+        std::process::id(),
+        fnv_hash(format!("{authority}{request_path}").as_bytes())
+    ));
+    let output = std::process::Command::new(&helper)
+        .arg(&dial)
+        .arg(port.to_string())
+        .arg(&host)
+        .arg(&ca_file)
+        .arg(request_path)
+        .arg(authority)
+        .arg(&out_path)
+        .output()
+        .map_err(|e| format!("cannot run the https fetch helper: {e}"))?;
+    if !output.status.success() {
+        let _ = std::fs::remove_file(&out_path);
+        return Err(format!(
+            "https fetch from registry {} failed: {}",
+            base.display,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let raw = std::fs::read(&out_path)
+        .map_err(|e| format!("cannot read https fetch result {}: {e}", out_path.display()))?;
+    let _ = std::fs::remove_file(&out_path);
+    if raw.len() > HTTP_MAX_BODY + HTTP_MAX_HEADER {
+        return Err(format!(
+            "registry {} sent a response over the {} MiB limit",
+            base.display,
+            HTTP_MAX_BODY / (1024 * 1024)
+        ));
+    }
+    Ok(raw)
+}
+
+/// Parse a complete raw HTTP response (the https helper returns
+/// the whole response): status, Location header, decoded body.
+fn parse_raw_http_response(
+    raw: &[u8],
+    base: &HttpBase,
+    path: &str,
+) -> Result<(u16, Option<String>, Vec<u8>), String> {
+    let header_end = find_subslice(raw, b"\r\n\r\n")
+        .map(|pos| pos + 4)
+        .ok_or_else(|| format!("registry {} sent a malformed response", base.display))?;
+    if header_end > HTTP_MAX_HEADER {
+        return Err(format!(
+            "registry {} sent an oversized response header",
+            base.display
+        ));
+    }
+    let header_text = String::from_utf8_lossy(&raw[..header_end]).to_string();
+    let mut lines = header_text.lines();
+    let status_line = lines.next().unwrap_or("");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| {
+            format!(
+                "registry {} sent a malformed status line `{status_line}`",
+                base.display
+            )
+        })?;
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    let mut location: Option<String> = None;
+    for line in lines {
+        if let Some((key, value)) = line.split_once(':') {
+            let value = value.trim();
+            match key.trim().to_ascii_lowercase().as_str() {
+                "content-length" => content_length = value.parse().ok(),
+                "transfer-encoding" => chunked = value.to_ascii_lowercase().contains("chunked"),
+                "location" => location = Some(value.to_string()),
+                _ => {}
+            }
+        }
+    }
+    let mut body: Vec<u8> = raw[header_end..].to_vec();
+    if chunked {
+        body = decode_chunked(&body)
+            .ok_or_else(|| format!("registry {} sent a malformed chunked body", base.display))?;
+    } else if let Some(len) = content_length {
+        if len > HTTP_MAX_BODY {
+            return Err(format!(
+                "registry {} sent a response over the {} MiB limit",
+                base.display,
+                HTTP_MAX_BODY / (1024 * 1024)
+            ));
+        }
+        if body.len() < len {
+            return Err(format!(
+                "registry {} closed early: got {} of {len} bytes",
+                base.display,
+                body.len()
+            ));
+        }
+        body.truncate(len);
+    }
+    if body.len() > HTTP_MAX_BODY {
+        return Err(format!(
+            "registry {} sent a response over the {} MiB limit",
+            base.display,
+            HTTP_MAX_BODY / (1024 * 1024)
+        ));
+    }
+    let _ = path;
+    Ok((status, location, body))
+}
+
+/// Build the served metadata JSON for one package version: the
+/// on-disk metadata verbatim when it already lists files (so
+/// signatures stay byte-identical), otherwise a constructed
+/// document with the verified file list and any signature fields.
+fn served_metadata(
+    dir: &std::path::Path,
+    name: &str,
+    version: &str,
+) -> Result<(String, Vec<PackageFile>), String> {
+    let meta_path = dir.join("yev-package.json");
+    if meta_path.is_file() {
+        let text = std::fs::read_to_string(&meta_path)
+            .map_err(|e| format!("cannot read {}: {e}", meta_path.display()))?;
+        let verified = verify_package_dir(dir, Some(name), Some(version))?;
+        if verified.meta.files.is_some() {
+            return Ok((text, verified.files));
+        }
+        let files = collect_package_files(dir, true)?;
+        let entry_hash = verified.meta.entry_hash.clone().unwrap_or_else(|| {
+            fnv_hash(&std::fs::read(dir.join(&verified.meta.entry)).unwrap_or_default())
+        });
+        let mut json = format!(
+            "{{\"name\":\"{}\",\"version\":\"{}\",\"entry\":\"{}\",\"entry-hash\":\"{}\"",
+            json_escape(name),
+            json_escape(version),
+            json_escape(&verified.meta.entry),
+            json_escape(&entry_hash)
+        );
+        if let Some(sig) = &verified.meta.signature {
+            json.push_str(&format!(
+                ",\"signature-alg\":\"{}\",\"signature-public-key\":\"{}\",\"signature\":\"{}\"",
+                json_escape(&sig.alg),
+                json_escape(&sig.public_key),
+                json_escape(&sig.signature)
+            ));
+        }
+        json.push_str(",\"files\":[");
+        for (i, f) in files.iter().enumerate() {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push_str(&format!(
+                "{{\"path\":\"{}\",\"sha256\":\"{}\",\"size\":{}}}",
+                json_escape(&f.path),
+                f.sha256,
+                f.size
+            ));
+        }
+        json.push_str("]}\n");
+        return Ok((json, files));
+    }
+    // Legacy package without metadata: conventional entry points,
+    // hashes computed from the files as they are now (the same
+    // trust-on-first-use the Studio server documents).
+    let entry = ["src/lib.yev", "lib.yev", "src/main.yev"]
+        .into_iter()
+        .find(|candidate| dir.join(candidate).is_file())
+        .ok_or_else(|| {
+            format!(
+                "package `{name}` {version} has no yev-package.json and no src/lib.yev, lib.yev or src/main.yev"
+            )
+        })?;
+    let files = collect_package_files(dir, true)?;
+    let entry_bytes = std::fs::read(dir.join(entry))
+        .map_err(|e| format!("cannot read entry of `{name}` {version}: {e}"))?;
+    let mut json = format!(
+        "{{\"name\":\"{}\",\"version\":\"{}\",\"entry\":\"{}\",\"entry-hash\":\"{}\",\"files\":[",
+        json_escape(name),
+        json_escape(version),
+        entry,
+        fnv_hash(&entry_bytes)
+    );
+    for (i, f) in files.iter().enumerate() {
+        if i > 0 {
+            json.push(',');
+        }
+        json.push_str(&format!(
+            "{{\"path\":\"{}\",\"sha256\":\"{}\",\"size\":{}}}",
+            json_escape(&f.path),
+            f.sha256,
+            f.size
+        ));
+    }
+    json.push_str("]}\n");
+    Ok((json, files))
+}
+
+/// Snapshot a registry directory into a document root with the
+/// registry protocol layout:
+///
+///   packages/{name}                                  -> versions JSON
+///   packages/{name}/{version}/yev-package.json       -> metadata
+///   packages/{name}/{version}/files/{path}           -> file bytes
+///
+/// Every package is verified (metadata, file hashes, signature)
+/// before it is snapshotted; a broken package fails the snapshot
+/// instead of being served. Returns the number of package
+/// versions snapshotted.
+pub fn snapshot_registry(
+    registry: &std::path::Path,
+    docroot: &std::path::Path,
+) -> Result<usize, String> {
+    if !registry.is_dir() {
+        return Err(format!(
+            "registry directory {} does not exist",
+            registry.display()
+        ));
+    }
+    let mut count = 0usize;
+    let mut packages: Vec<_> = std::fs::read_dir(registry)
+        .map_err(|e| format!("cannot read registry {}: {e}", registry.display()))?
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("cannot read registry {}: {e}", registry.display()))?;
+    packages.sort_by_key(|e| e.file_name());
+    for package in packages {
+        if !package.path().is_dir() {
+            continue;
+        }
+        let name = package.file_name().to_string_lossy().to_string();
+        if !valid_package_name(&name) {
+            continue;
+        }
+        let mut versions: Vec<String> = std::fs::read_dir(package.path())
+            .map_err(|e| format!("cannot read {}: {e}", package.path().display()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("cannot read {}: {e}", package.path().display()))?
+            .into_iter()
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|v| valid_version(v))
+            .collect();
+        versions.sort_by(|a, b| version_key(a).cmp(&version_key(b)).then(a.cmp(b)));
+        if versions.is_empty() {
+            continue;
+        }
+        let pkg_docroot = docroot.join("packages").join(&name);
+        std::fs::create_dir_all(&pkg_docroot)
+            .map_err(|e| format!("cannot create {}: {e}", pkg_docroot.display()))?;
+        let index = format!(
+            "{{\"name\":\"{}\",\"versions\":[{}]}}\n",
+            json_escape(&name),
+            versions
+                .iter()
+                .map(|v| format!("\"{}\"", json_escape(v)))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        // The versions index lives at packages/{name}.json; the
+        // YEV file server maps GET /packages/{name} onto it with
+        // its "<path>.json" fallback (see std/https.yev), since
+        // packages/{name}/ must also be the versions directory.
+        std::fs::write(
+            docroot.join("packages").join(format!("{name}.json")),
+            &index,
+        )
+        .map_err(|e| format!("cannot write package index for `{name}`: {e}"))?;
+        for version in &versions {
+            let dir = package.path().join(version);
+            let (metadata, files) = served_metadata(&dir, &name, version)?;
+            let version_docroot = pkg_docroot.join(version);
+            std::fs::create_dir_all(version_docroot.join("files"))
+                .map_err(|e| format!("cannot create {}: {e}", version_docroot.display()))?;
+            std::fs::write(version_docroot.join("yev-package.json"), &metadata)
+                .map_err(|e| format!("cannot write metadata for `{name}` {version}: {e}"))?;
+            for file in &files {
+                let source = dir.join(&file.path);
+                let dest = version_docroot.join("files").join(&file.path);
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+                }
+                let bytes = std::fs::read(&source)
+                    .map_err(|e| format!("cannot read {}: {e}", source.display()))?;
+                if bytes.len() as u64 != file.size || sha256_hex(&bytes) != file.sha256 {
+                    return Err(format!(
+                        "package `{name}` {version} file `{}` changed while snapshotting; refusing to serve it",
+                        file.path
+                    ));
+                }
+                std::fs::write(&dest, &bytes)
+                    .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+            }
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// `yevc registry serve`: snapshot the registry, then serve the
+/// snapshot over TLS with the YEV https helper in the foreground.
+/// The snapshot is taken once at startup (restart to pick up new
+/// publishes); publishing over TLS is not supported -- publish
+/// locally with `yevc publish` or over HTTP with `yev-studio`.
+pub fn registry_serve_tls(
+    registry: &std::path::Path,
+    port: u16,
+    cert_chain: &std::path::Path,
+    private_key: &std::path::Path,
+    max_requests: u64,
+) -> Result<(), String> {
+    if !cert_chain.is_file() {
+        return Err(format!(
+            "certificate chain file {} does not exist",
+            cert_chain.display()
+        ));
+    }
+    if !private_key.is_file() {
+        return Err(format!(
+            "private key file {} does not exist",
+            private_key.display()
+        ));
+    }
+    let docroot = std::env::temp_dir().join(format!(
+        "yev-registry-docroot-{}-{}",
+        std::process::id(),
+        fnv_hash(registry.display().to_string().as_bytes())
+    ));
+    if docroot.exists() {
+        std::fs::remove_dir_all(&docroot)
+            .map_err(|e| format!("cannot clear snapshot {}: {e}", docroot.display()))?;
+    }
+    std::fs::create_dir_all(&docroot)
+        .map_err(|e| format!("cannot create snapshot {}: {e}", docroot.display()))?;
+    let result = (|| -> Result<(), String> {
+        let count = snapshot_registry(registry, &docroot)?;
+        eprintln!(
+            "yev registry: snapshotted {count} package version(s) from {}",
+            registry.display()
+        );
+        let helper = build_yev_https_helper("https-serve", HTTPS_SERVE_MAIN)?;
+        let status = std::process::Command::new(&helper)
+            .arg(port.to_string())
+            .arg(&docroot)
+            .arg(cert_chain)
+            .arg(private_key)
+            .arg(max_requests.to_string())
+            .status()
+            .map_err(|e| format!("cannot run the https serve helper: {e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("https registry server exited with {status}"))
+        }
+    })();
+    let _ = std::fs::remove_dir_all(&docroot);
+    result
 }

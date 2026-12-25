@@ -9,14 +9,22 @@
 // for-each, inclusive ranges, bitwise/shift operators, `?`, and
 // match guards / or-patterns, range / `@` / struct patterns,
 // `if let` / `while let` let-chains, pattern `let` / `let ... else`,
-// and loop labels. It does not type-check (that is checker.yev);
+// loop labels, contract clauses (`requires`/`ensures`, with
+// `old(...)` as an ordinary call), eager `generator fn` and
+// `lazy generator fn` with `yield` / `yield from`, and `actor`
+// declarations. It does not type-check (that is checker.yev);
 // see README.md.
 //
 // S-expression format (stable; atoms are bare unless quoted):
 //   (program ITEM...)
 //   (import "path")
 //   (fn NAME [(type-params (NAME [BOUND])...)] (params (NAME TYPE)...)
-//       TYPE BLOCK)
+//       TYPE [(requires EXPR)|(ensures EXPR)]... BLOCK)
+//   (generator-fn NAME ...same as fn...)   ; returns List<TYPE>
+//   (lazy-generator-fn NAME ...same...)    ; returns Generator<TYPE>;
+//       contract clauses on it are rejected, as in Stage 0
+//   (actor NAME (field NAME TYPE)|(fn ...)...)  ; source order;
+//       handlers are plain fn only (no generator/async/contracts)
 //   (struct NAME [(type-params (NAME)...)] (field NAME TYPE)...)
 //   (enum NAME [(type-params (NAME)...)] (variant NAME TYPE...)...)
 //   (const NAME TYPE EXPR)
@@ -46,6 +54,7 @@
 //         | (loop BLOCK) | (for NAME EXPR EXPR BLOCK)
 //         | (for-inclusive NAME EXPR EXPR BLOCK)
 //         | (for-each NAME EXPR BLOCK) | (expr-stmt EXPR)
+//         | (yield EXPR) | (yield-from EXPR)
 //   SEG   = (let-pat PATTERN EXPR) | (cond EXPR)   ; let-chain segment
 //   EXPR  = (int N) | (float TEXT) | (str "TEXT") | (bool true|false)
 //         | (fstr (str "TEXT")|(interp EXPR)...)
@@ -151,7 +160,9 @@ fn is_keyword(word: &String) -> Bool {
 }
 
 fn is_reserved_later(word: &String) -> Bool {
-    return word == "async" || word == "await" || word == "actor"
+    // `actor`/`generator`/`lazy`/`yield`/`requires`/`ensures`
+    // are contextual and handled by the grammar below.
+    return word == "async" || word == "await"
         || word == "module" || word == "pub" || word == "unsafe"
         || word == "throws" || word == "try";
 }
@@ -222,8 +233,20 @@ fn die_int(src: &String, pos: Int, msg: &String) -> Int {
     return pos;
 }
 
+// Generator context is encoded in the depth argument:
+// depth >= GEN_DEPTH_BASE means "inside a generator body"
+// (real nesting depth is depth - GEN_DEPTH_BASE). This avoids
+// threading a context parameter through every parse function;
+// closures reset it (a closure is a new function).
+const GEN_DEPTH_BASE: Int = 1000;
+
 fn check_depth(src: &String, pos: Int, depth: Int) -> Int {
-    if depth > MAX_DEPTH {
+    let real_depth: Int = if depth >= GEN_DEPTH_BASE {
+        depth - GEN_DEPTH_BASE
+    } else {
+        depth
+    };
+    if real_depth > MAX_DEPTH {
         var msg: String = "nesting deeper than ";
         msg = msg + int_to_string(MAX_DEPTH);
         msg = msg + " levels";
@@ -418,7 +441,7 @@ fn lex_at(src: &String, pos: Int) -> Tok {
         if is_reserved_later(&word) {
             var msg: String = "`";
             msg = msg + &word;
-            msg = msg + "` is reserved for a later YEV version";
+            msg = msg + "` is not supported by the self-hosted parser yet";
             return Tok { kind: K_EOF, text: "", start: start,
                          end: die_int(src, start, &msg) };
         }
@@ -621,6 +644,24 @@ fn eat(src: &String, pos: Int, text: &String) -> Int {
         if bytes_match(src, start, &">>") {
             return start + 1;
         }
+    }
+    return pos;
+}
+
+// Contextual words (`generator`, `lazy`, `actor`, `yield`,
+// `requires`, `ensures`) lex as plain identifiers.
+fn at_word(src: &String, pos: Int, word: &String) -> Bool {
+    let start: Int = skip_space(src, pos);
+    if !bytes_match(src, start, word) {
+        return false;
+    }
+    let after: Int = start + word.len();
+    return after >= src.len() || !is_alnum(src.byte_at(after));
+}
+
+fn eat_word(src: &String, pos: Int, word: &String) -> Int {
+    if at_word(src, pos, word) {
+        return skip_space(src, pos) + word.len();
     }
     return pos;
 }
@@ -1016,8 +1057,13 @@ fn parse_item(src: &String, pos: Int) -> Res {
         out = out + ")";
         return Res { text: out, pos: p };
     }
-    if at_text(src, pos, &"fn") {
+    if at_text(src, pos, &"fn") || at_word(src, pos, &"generator")
+        || at_word(src, pos, &"lazy") {
         return parse_fn(src, pos);
+    }
+    if at_word(src, pos, &"actor")
+        && peek_n(src, pos, 1).kind == K_IDENT {
+        return parse_actor(src, pos);
     }
     if at_text(src, pos, &"struct") {
         return parse_struct(src, pos);
@@ -1041,25 +1087,80 @@ fn parse_item(src: &String, pos: Int) -> Res {
         return parse_type_alias(src, pos);
     }
     return Res { text: "",
-                 pos: expected_die(src, pos, &"`fn`, `struct`, `enum`, `const`, `impl`, `trait`, `interface`, `class`, `type` or `import`") };
+                 pos: expected_die(src, pos, &"`fn`, `generator fn`, `lazy generator fn`, `actor`, `struct`, `enum`, `const`, `impl`, `trait`, `interface`, `class`, `type` or `import`") };
+}
+
+// True when the token range contains an `old(` call.
+fn contains_old_call(src: &String, start: Int, end: Int) -> Bool {
+    var p: Int = start;
+    while p < end {
+        let tok: Tok = peek(src, p);
+        if tok.kind == K_EOF || tok.start >= end {
+            return false;
+        }
+        if tok.kind == K_IDENT && str_eq(&tok.text, &"old")
+            && at_text(src, tok.end, &"(") {
+            return true;
+        }
+        p = tok.end;
+    }
+    return false;
 }
 
 fn parse_fn(src: &String, pos: Int) -> Res {
-    var p: Int = expect(src, pos, &"fn");
+    return parse_fn_ctx(src, pos, 0);
+}
+
+// ctx: 0 free/inherent/class method, 1 actor handler,
+// 2 trait-implementation method. The restrictions match
+// Stage 0: no generator/lazy/async or contract clauses on
+// actor handlers, no lazy generator or contract clauses in a
+// trait implementation, no contract clauses on a lazy
+// generator, no `old(...)` in `requires`, and a parameter
+// named `result` conflicts with `ensures`.
+fn parse_fn_ctx(src: &String, pos: Int, ctx: Int) -> Res {
+    var p: Int = pos;
+    var gen: Int = 0;
+    var head: String = "(fn ";
+    if at_word(src, p, &"lazy") {
+        p = eat_word(src, p, &"lazy");
+        if !at_word(src, p, &"generator") {
+            return Res { text: "", pos: expected_die(
+                src, p, &"`generator` after `lazy`") };
+        }
+        p = eat_word(src, p, &"generator");
+        gen = 2;
+        head = "(lazy-generator-fn ";
+    } else if at_word(src, p, &"generator") {
+        p = eat_word(src, p, &"generator");
+        gen = 1;
+        head = "(generator-fn ";
+    }
+    if gen > 0 && ctx == 1 {
+        return Res { text: "", pos: die_int(src, pos,
+            &"an actor method cannot be a `generator fn` or `lazy generator fn`; the handler runs on the actor thread and replies with its return value") };
+    }
+    if gen == 2 && ctx == 2 {
+        return Res { text: "", pos: die_int(src, pos,
+            &"a `lazy generator fn` cannot implement a trait method; declare it as an inherent method or a free function") };
+    }
+    p = expect(src, p, &"fn");
     var name_r: Res = expect_ident(src, p);
     p = name_r.pos;
-    var out: String = "(fn ";
+    var out: String = dup(&head);
     out = out + name_r.text;
     var tp_r: Res = parse_type_params(src, p, true, &"fn");
     p = tp_r.pos;
     out = out + tp_r.text;
     out = out + " (params";
     p = expect(src, p, &"(");
+    var param_names: List<String> = [];
     if !at_text(src, p, &")") {
         var more: Bool = true;
         while more {
             var param_r: Res = expect_ident(src, p);
             p = param_r.pos;
+            param_names.push(dup(&param_r.text));
             p = expect(src, p, &":");
             var type_r: Res = parse_type(src, p, 1);
             p = type_r.pos;
@@ -1083,12 +1184,97 @@ fn parse_fn(src: &String, pos: Int) -> Res {
     p = ret_r.pos;
     out = out + " ";
     out = out + ret_r.text;
-    var body_r: Res = parse_block(src, p, 1);
+    var saw_ensures: Bool = false;
+    while at_word(src, p, &"requires")
+        || at_word(src, p, &"ensures") {
+        let is_ensures: Bool = at_word(src, p, &"ensures");
+        let clause_pos: Int = p;
+        if gen == 2 {
+            return Res { text: "", pos: die_int(src, clause_pos,
+                &"contract clauses (`requires`/`ensures`) are not supported on `lazy generator fn`; check inside the body") };
+        }
+        if ctx == 1 {
+            return Res { text: "", pos: die_int(src, clause_pos,
+                &"contract clauses (`requires`/`ensures`) are not supported on actor methods; check inside the handler body") };
+        }
+        if ctx == 2 {
+            return Res { text: "", pos: die_int(src, clause_pos,
+                &"contract clauses (`requires`/`ensures`) cannot be declared in a trait implementation; put them on an inherent method or a free function") };
+        }
+        if is_ensures && !saw_ensures {
+            saw_ensures = true;
+            var i: Int = 0;
+            while i < param_names.len() {
+                if str_eq(&param_names[i], &"result") {
+                    return Res { text: "", pos: die_int(src, pos,
+                        &"a parameter named `result` conflicts with the `result` binding in `ensures`; rename the parameter") };
+                }
+                i = i + 1;
+            }
+        }
+        p = peek(src, p).end;
+        let expr_start: Int = p;
+        var clause_r: Res = parse_expr(src, p, true, 1);
+        p = clause_r.pos;
+        if !is_ensures
+            && contains_old_call(src, expr_start, p) {
+            return Res { text: "", pos: die_int(src, clause_pos,
+                &"`old(...)` is only allowed in `ensures`; in `requires` the value is already the entry value") };
+        }
+        out = out + if is_ensures { " (ensures " }
+                    else { " (requires " };
+        out = out + clause_r.text;
+        out = out + ")";
+    }
+    var body_r: Res = parse_block(
+        src, p, if gen > 0 { GEN_DEPTH_BASE + 1 } else { 1 });
     p = body_r.pos;
     out = out + " ";
     out = out + body_r.text;
     out = out + ")";
     return Res { text: out, pos: p };
+}
+
+// `actor Name { fields..., handler methods... }`, source
+// order kept like class. Generic actors are rejected, as in
+// Stage 0.
+fn parse_actor(src: &String, pos: Int) -> Res {
+    var p: Int = eat_word(src, pos, &"actor");
+    var name_r: Res = expect_ident(src, p);
+    p = name_r.pos;
+    if at_text(src, p, &"<") {
+        return Res { text: "", pos: die_int(src, pos,
+            &"generic actors are not supported; declare a concrete `actor Name { ... }`") };
+    }
+    var pieces: List<String> = ["(actor ", name_r.text];
+    p = expect(src, p, &"{");
+    while !at_text(src, p, &"}") {
+        if at_text(src, p, &"fn") || at_word(src, p, &"generator")
+            || at_word(src, p, &"lazy") {
+            var method_r: Res = parse_fn_ctx(src, p, 1);
+            p = method_r.pos;
+            pieces.push(" ");
+            pieces.push(method_r.text);
+        } else {
+            var field_r: Res = expect_ident(src, p);
+            p = field_r.pos;
+            p = expect(src, p, &":");
+            var type_r: Res = parse_type(src, p, 1);
+            p = type_r.pos;
+            pieces.push(" (field ");
+            pieces.push(field_r.text);
+            pieces.push(" ");
+            pieces.push(type_r.text);
+            pieces.push(")");
+            let comma_end: Int = eat(src, p, &",");
+            if comma_end != p {
+                p = comma_end;
+            }
+        }
+    }
+    p = expect(src, p, &"}");
+    pieces.push(")");
+    return Res { text: join_pieces(pieces), pos: p };
 }
 
 fn parse_struct(src: &String, pos: Int) -> Res {
@@ -1215,8 +1401,11 @@ fn parse_impl(src: &String, pos: Int) -> Res {
         pieces.push(first_r.text);
     }
     p = expect(src, p, &"{");
+    let ctx: Int = if pieces.len() > 0
+        && text_starts_with(&pieces[0], &"(impl-for") { 2 }
+        else { 0 };
     while !at_text(src, p, &"}") {
-        var method_r: Res = parse_fn(src, p);
+        var method_r: Res = parse_fn_ctx(src, p, ctx);
         p = method_r.pos;
         pieces.push(" ");
         pieces.push(method_r.text);
@@ -1290,7 +1479,8 @@ fn parse_class(src: &String, pos: Int) -> Res {
     var pieces: List<String> = ["(class ", name_r.text];
     p = expect(src, p, &"{");
     while !at_text(src, p, &"}") {
-        if at_text(src, p, &"fn") {
+        if at_text(src, p, &"fn") || at_word(src, p, &"generator")
+            || at_word(src, p, &"lazy") {
             var method_r: Res = parse_fn(src, p);
             p = method_r.pos;
             pieces.push(" ");
@@ -1707,6 +1897,47 @@ fn parse_let_chain_text(src: &String, pos: Int, depth: Int,
     return Res { text: join_pieces(pieces), pos: p };
 }
 
+// Is there a `yield` statement at pos? Contextual, matching
+// Stage 0: `yield = 1;`, `yield(x);`, `yield + 1;`, `yield;`
+// and a loop label `yield: while ...` keep `yield` an
+// ordinary identifier. Inside a generator any other following
+// token starts the yielded expression; outside one the next
+// token must be able to start an expression.
+fn yield_stmt_ahead(src: &String, pos: Int, depth: Int) -> Bool {
+    if !at_word(src, pos, &"yield") {
+        return false;
+    }
+    let second: Tok = peek_n(src, pos, 1);
+    let t: String = dup(&second.text);
+    if second.kind == K_EOF || str_eq(&t, &";")
+        || str_eq(&t, &"=") || str_eq(&t, &"+=")
+        || str_eq(&t, &"-=") || str_eq(&t, &"*=")
+        || str_eq(&t, &"/=") || str_eq(&t, &"%=")
+        || str_eq(&t, &".") || str_eq(&t, &"?")
+        || str_eq(&t, &":") || str_eq(&t, &"}") {
+        return false;
+    }
+    if depth >= GEN_DEPTH_BASE {
+        return true;
+    }
+    return second.kind == K_INT || second.kind == K_FLOAT
+        || second.kind == K_STRING || second.kind == K_FSTRING
+        || second.kind == K_IDENT || str_eq(&t, &"true")
+        || str_eq(&t, &"false") || str_eq(&t, &"if")
+        || str_eq(&t, &"match") || str_eq(&t, &"-")
+        || str_eq(&t, &"!") || str_eq(&t, &"~")
+        || str_eq(&t, &"&") || str_eq(&t, &"[");
+}
+
+fn yield_from_ahead(src: &String, pos: Int) -> Bool {
+    let second: Tok = peek_n(src, pos, 1);
+    if second.kind != K_IDENT || !str_eq(&second.text, &"from") {
+        return false;
+    }
+    let third: Tok = peek_n(src, pos, 2);
+    return third.kind == K_IDENT || str_eq(&third.text, &"[");
+}
+
 fn parse_block(src: &String, pos: Int, depth: Int) -> Res {
     check_depth(src, pos, depth);
     var p: Int = expect(src, pos, &"{");
@@ -1730,12 +1961,38 @@ fn parse_block(src: &String, pos: Int, depth: Int) -> Res {
             p = stmt_r.pos;
             pieces.push(" ");
             pieces.push(stmt_r.text);
+        } else if yield_stmt_ahead(src, p, depth) {
+            let yield_pos: Int = p;
+            p = peek(src, p).end;
+            if yield_from_ahead(src, yield_pos) {
+                p = peek(src, p).end;
+                var iter_r: Res = parse_expr(src, p, false,
+                                             depth + 1);
+                p = iter_r.pos;
+                p = expect(src, p, &";");
+                pieces.push(" (yield-from ");
+                pieces.push(iter_r.text);
+                pieces.push(")");
+            } else {
+                var value_r: Res = parse_expr(src, p, false,
+                                              depth + 1);
+                p = value_r.pos;
+                p = expect(src, p, &";");
+                pieces.push(" (yield ");
+                pieces.push(value_r.text);
+                pieces.push(")");
+            }
         } else if at_text(src, p, &"return") {
+            let return_pos: Int = p;
             p = expect(src, p, &"return");
             let semi_end: Int = eat(src, p, &";");
             if semi_end != p {
                 p = semi_end;
                 pieces.push(" (return)");
+            } else if depth >= GEN_DEPTH_BASE {
+                return Res { text: "", pos: die_int(
+                    src, return_pos,
+                    &"a generator cannot `return` a value; use `yield expr;` to produce values and `return;` to finish early") };
             } else {
                 var value_r: Res = parse_expr(src, p, false, depth + 1);
                 p = value_r.pos;
@@ -1882,6 +2139,11 @@ fn parse_block(src: &String, pos: Int, depth: Int) -> Res {
                     pieces.push(expr_r.text);
                     pieces.push(")");
                 } else if at_text(src, p, &"}") {
+                    if depth == GEN_DEPTH_BASE + 1 {
+                        return Res { text: "", pos: die_int(
+                            src, p,
+                            &"a generator body cannot end with a value expression; use `yield expr;` to produce values and `return;` to finish early") };
+                    }
                     pieces.push(" (tail ");
                     pieces.push(expr_r.text);
                     pieces.push(")");
@@ -2843,10 +3105,15 @@ fn parse_closure(src: &String, pos: Int, ns: Bool, depth: Int) -> Res {
     }
     pieces.push(ret_text);
     pieces.push(" ");
-    var body_r: Res = if at_text(src, p, &"{") {
-        parse_block(src, p, depth + 1)
+    let body_depth: Int = if depth >= GEN_DEPTH_BASE {
+        depth - GEN_DEPTH_BASE + 1
     } else {
-        parse_expr(src, p, ns, depth + 1)
+        depth + 1
+    };
+    var body_r: Res = if at_text(src, p, &"{") {
+        parse_block(src, p, body_depth)
+    } else {
+        parse_expr(src, p, ns, body_depth)
     };
     p = body_r.pos;
     pieces.push(body_r.text);

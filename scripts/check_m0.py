@@ -36,10 +36,13 @@ for kw in ["fn", "struct", "enum", "match", "while", "for"]:
 reserved_later = ["class", "interface", "trait", "async", "await", "actor",
                   "import", "module", "pub", "unsafe", "throws", "try"]
 
-# mobile_reference.yev is a post-M0 example (mobile extensions wave);
-# it legitimately uses `import`, deferred only for the M0 MVP subset.
+# Only the original M0 examples are held to the M0 MVP subset; later
+# examples (mobile_reference, tls_echo, jpeg_decode, vision_audio_ml,
+# numeric, contracts_generators) legitimately use post-M0 features such
+# as `import`/`class`, deferred only for the M0 subset.
+m0_examples = {"hello.yev", "fibonacci.yev", "ownership.yev"}
 yev_files = sorted(p for p in ROOT.glob("examples/*.yev")
-                   if p.name != "mobile_reference.yev") + \
+                   if p.name in m0_examples) + \
     sorted(ROOT.glob("tests/acceptance/**/*.yev"))
 check(len(yev_files) >= 12, f"at least 12 .yev files (found {len(yev_files)})")
 

@@ -77,6 +77,17 @@ const MAX_CHAIN: usize = 512;
 
 type PResult<T> = Result<T, Diagnostic>;
 
+/// The minimum value literal for a signed suffix, folded from
+/// `-128i8` / `-9223372036854775808` (see `Tok::IntMag`).
+fn min_literal_kind(sfx: NumSuffix) -> ExprKind {
+    match sfx {
+        NumSuffix::I8 => ExprKind::Num(NumValue::Int8(i8::MIN)),
+        NumSuffix::I16 => ExprKind::Num(NumValue::Int16(i16::MIN)),
+        NumSuffix::I32 => ExprKind::Num(NumValue::Int32(i32::MIN)),
+        _ => ExprKind::Int(i64::MIN),
+    }
+}
+
 impl Parser {
     pub fn new(toks: Vec<Token>) -> Self {
         Self {
@@ -3033,6 +3044,15 @@ impl Parser {
             }
             Tok::Minus => {
                 self.bump();
+                // `-128i8` / `-9223372036854775808`: the magnitude
+                // token only exists for a signed minimum.
+                if let Tok::IntMag(_, sfx) = self.peek().clone() {
+                    self.bump();
+                    return Ok(Expr {
+                        kind: min_literal_kind(sfx),
+                        span,
+                    });
+                }
                 let e = self.parse_unary()?;
                 Ok(Expr {
                     kind: ExprKind::Unary(UnOp::Neg, Box::new(e)),
@@ -3236,6 +3256,22 @@ impl Parser {
                     span,
                 })
             }
+            Tok::Num(v) => {
+                self.bump();
+                Ok(Expr {
+                    kind: ExprKind::Num(v),
+                    span,
+                })
+            }
+            Tok::IntMag(n, sfx) => Err(Diagnostic::new(
+                span,
+                "E001",
+                format!(
+                    "integer literal `{n}{}` is out of range for {}",
+                    sfx.text(),
+                    sfx.type_name()
+                ),
+            )),
             Tok::Str(s) => {
                 self.bump();
                 Ok(Expr {
@@ -3521,23 +3557,72 @@ impl Parser {
     }
 
     /// One integer bound of a range pattern (or a negative
-    /// integer literal pattern): `-`? integer literal.
-    fn parse_pattern_int(&mut self) -> PResult<i64> {
+    /// integer literal pattern): `-`? integer literal, plain or
+    /// suffixed (`-5`, `255u8`, `-128i8`).
+    fn parse_pattern_bound(&mut self) -> PResult<RangeBound> {
         let neg = self.eat(&Tok::Minus);
+        let span = self.span();
         match self.peek().clone() {
             Tok::Int(n) => {
                 self.bump();
-                if neg {
-                    n.checked_neg().ok_or_else(|| {
-                        Diagnostic::new(
-                            self.span(),
-                            "E002",
-                            "integer pattern is out of range for `Int`",
-                        )
-                    })
-                } else {
-                    Ok(n)
+                Ok(RangeBound {
+                    value: if neg { -(n as i128) } else { n as i128 },
+                    suffix: None,
+                })
+            }
+            Tok::Num(v) => {
+                self.bump();
+                let Some(magnitude) = v.int_value() else {
+                    return Err(Diagnostic::new(
+                        span,
+                        "E002",
+                        format!(
+                            "{} literal cannot be a pattern bound; patterns match integer, Char, String and Bool literals",
+                            v.type_name()
+                        ),
+                    ));
+                };
+                let sfx = v.suffix().expect("integer literal has suffix");
+                let value = if neg { -magnitude } else { magnitude };
+                let (min, max) = sfx.int_range().expect("integer suffix");
+                if value < min || value > max {
+                    return Err(Diagnostic::new(
+                        span,
+                        "E001",
+                        format!(
+                            "integer pattern `{}{}` is out of range for {}",
+                            if neg { "-" } else { "" },
+                            v.render(),
+                            sfx.type_name()
+                        ),
+                    ));
                 }
+                Ok(RangeBound {
+                    value,
+                    suffix: Some(sfx),
+                })
+            }
+            Tok::IntMag(n, sfx) => {
+                self.bump();
+                if !neg {
+                    return Err(Diagnostic::new(
+                        span,
+                        "E001",
+                        format!(
+                            "integer pattern `{n}{}` is out of range for {}",
+                            sfx.text(),
+                            sfx.type_name()
+                        ),
+                    ));
+                }
+                Ok(RangeBound {
+                    value: -n,
+                    suffix: if sfx == NumSuffix::I64 {
+                        None
+                    } else {
+                        Some(sfx)
+                    },
+                })
             }
             _ => Err(self.err_expected("integer pattern bound")),
         }
@@ -3570,28 +3655,41 @@ impl Parser {
             Tok::DotDot | Tok::DotDotEq => {
                 let inclusive = *self.peek() == Tok::DotDotEq;
                 self.bump();
-                if !matches!(self.peek(), Tok::Int(_) | Tok::Minus) {
+                if !matches!(
+                    self.peek(),
+                    Tok::Int(_) | Tok::Num(_) | Tok::IntMag(..) | Tok::Minus
+                ) {
                     return Err(Diagnostic::new(
                         self.span(),
                         "E002",
                         "range pattern needs at least one bound: `..=9`, `..10`, `5..` or `1..=9` (a bare `..` matches everything; use `_`)",
                     ));
                 }
-                let hi = self.parse_pattern_int()?;
+                let hi = self.parse_pattern_bound()?;
                 Ok(Pattern::Range {
                     lo: None,
                     hi: Some(hi),
                     inclusive,
                 })
             }
-            Tok::Int(_) | Tok::Minus => {
-                let lo = self.parse_pattern_int()?;
+            Tok::Int(_) | Tok::Num(_) | Tok::IntMag(..) | Tok::Minus => {
+                // A Char literal pattern stands alone (no ranges).
+                if let Tok::Num(NumValue::Char(_)) = self.peek() {
+                    let Tok::Num(v) = self.bump().tok else {
+                        unreachable!()
+                    };
+                    return Ok(Pattern::Literal(LitPat::Num(v)));
+                }
+                let lo = self.parse_pattern_bound()?;
                 if *self.peek() == Tok::DotDot || *self.peek() == Tok::DotDotEq {
                     let inclusive = *self.peek() == Tok::DotDotEq;
                     self.bump();
                     // `5..` is open-ended; `5..=` must name its end.
-                    let hi = if matches!(self.peek(), Tok::Int(_) | Tok::Minus) {
-                        Some(self.parse_pattern_int()?)
+                    let hi = if matches!(
+                        self.peek(),
+                        Tok::Int(_) | Tok::Num(_) | Tok::IntMag(..) | Tok::Minus
+                    ) {
+                        Some(self.parse_pattern_bound()?)
                     } else if inclusive {
                         return Err(self.err_expected("integer bound after `..=`"));
                     } else {
@@ -3603,7 +3701,12 @@ impl Parser {
                         inclusive,
                     })
                 } else {
-                    Ok(Pattern::Literal(LitPat::Int(lo)))
+                    Ok(Pattern::Literal(match lo.suffix {
+                        None => LitPat::Int(lo.value as i64),
+                        Some(sfx) => LitPat::Num(
+                            NumValue::from_int(sfx, lo.value).expect("bound range-checked"),
+                        ),
+                    }))
                 }
             }
             Tok::Str(s) => {
@@ -4577,6 +4680,7 @@ fn gen_transform_expr(e: &mut Expr, in_defer: bool, lazy: bool) -> PResult<()> {
         }
         ExprKind::Int(_)
         | ExprKind::Float(_)
+        | ExprKind::Num(_)
         | ExprKind::Str(_)
         | ExprKind::Bool(_)
         | ExprKind::Name(_)
@@ -4822,14 +4926,20 @@ fn derive_unsupported(span: Span, derive: &str, what: &str, ty: &TypeExpr) -> Di
 }
 
 fn is_primitive(ty: &TypeExpr) -> bool {
-    matches!(ty, TypeExpr::Named(n, _) if ["Int", "Float", "Bool"].contains(&n.as_str()))
+    matches!(ty, TypeExpr::Named(n, _) if ["Int", "Int8", "Int16", "Int32", "Int64", "Byte", "UInt8", "UInt16", "UInt32", "UInt64", "Float", "Float32", "Float64", "Bool", "Char"].contains(&n.as_str()))
 }
 
 /// Expression rendering `value` (of type `ty`) for `@derive(Debug)`.
 /// `value` must be a pure place expression: it may be duplicated.
 fn debug_value(value: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<Expr> {
     match ty {
-        TypeExpr::Named(n, _) if ["Int", "Float", "Bool", "String"].contains(&n.as_str()) => {
+        TypeExpr::Named(n, _)
+            if [
+                "Int", "Int8", "Int16", "Int32", "Int64", "Byte", "UInt8", "UInt16", "UInt32",
+                "UInt64", "Float", "Float32", "Float64", "Bool", "Char", "String",
+            ]
+            .contains(&n.as_str()) =>
+        {
             Ok(call_ex(name_ex("to_string", span), vec![value], span))
         }
         TypeExpr::Named(_, _) => Ok(method_ex(value, "debug", Vec::new(), span)),
@@ -4999,9 +5109,18 @@ fn debug_value(value: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<Ex
 /// `@derive(Eq)`. Both must be pure place expressions.
 fn eq_value(a: Expr, b: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<Expr> {
     match ty {
-        TypeExpr::Named(n, _) if ["Int", "Float", "Bool", "String"].contains(&n.as_str()) => Ok(
-            ex(ExprKind::Binary(BinOp::Eq, Box::new(a), Box::new(b)), span),
-        ),
+        TypeExpr::Named(n, _)
+            if [
+                "Int", "Int8", "Int16", "Int32", "Int64", "Byte", "UInt8", "UInt16", "UInt32",
+                "UInt64", "Float", "Float32", "Float64", "Bool", "Char", "String",
+            ]
+            .contains(&n.as_str()) =>
+        {
+            Ok(ex(
+                ExprKind::Binary(BinOp::Eq, Box::new(a), Box::new(b)),
+                span,
+            ))
+        }
         TypeExpr::Named(_, _) => Ok(method_ex(
             a,
             "eq",
@@ -5239,7 +5358,15 @@ fn eq_value(a: Expr, b: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<
 /// expression: it may be duplicated.
 fn clone_value(value: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<Expr> {
     match ty {
-        TypeExpr::Named(n, _) if ["Int", "Float", "Bool"].contains(&n.as_str()) => Ok(value),
+        TypeExpr::Named(n, _)
+            if [
+                "Int", "Int8", "Int16", "Int32", "Int64", "Byte", "UInt8", "UInt16", "UInt32",
+                "UInt64", "Float", "Float32", "Float64", "Bool", "Char",
+            ]
+            .contains(&n.as_str()) =>
+        {
+            Ok(value)
+        }
         TypeExpr::Named(n, _) if n == "String" => {
             let len = method_ex(value.clone(), "len", Vec::new(), span);
             Ok(method_ex(
@@ -5385,8 +5512,17 @@ fn clone_value(value: Expr, ty: &TypeExpr, span: Span, what: &str) -> PResult<Ex
 fn default_value(ty: &TypeExpr, span: Span, what: &str) -> PResult<Expr> {
     match ty {
         TypeExpr::Named(n, _) => match n.as_str() {
-            "Int" => Ok(ex(ExprKind::Int(0), span)),
-            "Float" => Ok(ex(ExprKind::Float(0.0), span)),
+            "Int" | "Int64" => Ok(ex(ExprKind::Int(0), span)),
+            "Int8" => Ok(ex(ExprKind::Num(NumValue::Int8(0)), span)),
+            "Int16" => Ok(ex(ExprKind::Num(NumValue::Int16(0)), span)),
+            "Int32" => Ok(ex(ExprKind::Num(NumValue::Int32(0)), span)),
+            "Byte" | "UInt8" => Ok(ex(ExprKind::Num(NumValue::Byte(0)), span)),
+            "UInt16" => Ok(ex(ExprKind::Num(NumValue::UInt16(0)), span)),
+            "UInt32" => Ok(ex(ExprKind::Num(NumValue::UInt32(0)), span)),
+            "UInt64" => Ok(ex(ExprKind::Num(NumValue::UInt64(0)), span)),
+            "Float" | "Float64" => Ok(ex(ExprKind::Float(0.0), span)),
+            "Float32" => Ok(ex(ExprKind::Num(NumValue::Float32(0.0)), span)),
+            "Char" => Ok(ex(ExprKind::Num(NumValue::Char('\0')), span)),
             "Bool" => Ok(ex(ExprKind::Bool(false), span)),
             "String" => Ok(str_ex("", span)),
             "Unit" => Ok(ex(ExprKind::TupleLit(Vec::new()), span)),
@@ -5904,6 +6040,7 @@ fn map_expr(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> PResult<()>) -> PResul
         }
         ExprKind::Int(_)
         | ExprKind::Float(_)
+        | ExprKind::Num(_)
         | ExprKind::Str(_)
         | ExprKind::Bool(_)
         | ExprKind::Name(_)
@@ -6063,6 +6200,7 @@ impl Subst<'_> {
             }
             ExprKind::Int(_)
             | ExprKind::Float(_)
+            | ExprKind::Num(_)
             | ExprKind::Str(_)
             | ExprKind::Bool(_)
             | ExprKind::Name(_)
@@ -6751,6 +6889,7 @@ fn check_default_const_form(
     let ok = match &e.kind {
         ExprKind::Int(_)
         | ExprKind::Float(_)
+        | ExprKind::Num(_)
         | ExprKind::Str(_)
         | ExprKind::Bool(_)
         | ExprKind::Qualified(_) => true,
@@ -7245,8 +7384,8 @@ mod tests {
                     && matches!(
                         **inner,
                         Pattern::Range {
-                            lo: Some(1),
-                            hi: Some(9),
+                            lo: Some(RangeBound { value: 1, suffix: None }),
+                            hi: Some(RangeBound { value: 9, suffix: None }),
                             inclusive: true
                         }
                     )
@@ -7255,14 +7394,20 @@ mod tests {
             arms[1].pattern,
             Pattern::Range {
                 lo: None,
-                hi: Some(0),
+                hi: Some(RangeBound {
+                    value: 0,
+                    suffix: None
+                }),
                 inclusive: false
             }
         ));
         assert!(matches!(
             arms[2].pattern,
             Pattern::Range {
-                lo: Some(10),
+                lo: Some(RangeBound {
+                    value: 10,
+                    suffix: None
+                }),
                 hi: None,
                 inclusive: false
             }

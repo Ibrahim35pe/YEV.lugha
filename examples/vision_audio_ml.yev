@@ -1,0 +1,72 @@
+// Outside-developer example for the wave-3 completed engines:
+// std/vision.yev, std/audio.yev, std/ml.yev used the way an
+// application developer would -- no internals, only the public
+// API documented in docs/WAVE3_ENGINES.md.
+// Run: ./target/debug/yevc build examples/vision_audio_ml.yev
+//        -o /tmp/vision_audio_ml && /tmp/vision_audio_ml
+import "../std/vision.yev";
+import "../std/audio.yev";
+import "../std/ml.yev";
+
+fn main() -> Int {
+    // --- Vision: clean a noisy scan, find its edges ---
+    var scan = vision_new(32, 32, 200);
+    var y = 8;
+    while y < 24 {
+        var x = 8;
+        while x < 24 {
+            scan.pixels[y * 32 + x] = 40;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    scan.pixels[100] = 255;
+    scan.pixels[500] = 0;
+    let cleaned = vision_median3(&scan);
+    let contrasted = vision_equalize(&cleaned);
+    let edges = vision_canny(&contrasted, 50, 150);
+    var edge_pixels = 0;
+    var i = 0;
+    while i < edges.pixels.len() {
+        if edges.pixels[i] > 0 {
+            edge_pixels = edge_pixels + 1;
+        }
+        i = i + 1;
+    }
+    print("vision: square outline edge pixels = ");
+    println(edge_pixels);
+
+    // --- Audio: synthesise, analyse, master, save ---
+    let melody = audio_melody(&[69, 72, 76, 81], 200, 8000,
+                              700, AUDIO_WAVE_SINE);
+    let first_note = audio_trim(&melody, 0, 1600);
+    print("audio: first note pitch Hz = ");
+    println(audio_pitch_hz(&first_note, 100.0, 1000.0));
+    let mastered = audio_limit(
+        &audio_compress(&melody, 400, 30, 5, 80, 1100), 950);
+    print("audio: mastered peak = ");
+    println(audio_peak(&mastered));
+    print("audio: mastered duration ms = ");
+    println(audio_duration_ms(&mastered));
+
+    // --- ML: train, cross-validate, serialise, restore ---
+    let features: List<List<Float>> = [
+        [1.0, 2.0], [5.0, 6.0], [1.2, 2.1], [5.2, 5.9],
+        [0.9, 1.8], [4.8, 6.2], [1.1, 1.9], [5.1, 6.1]
+    ];
+    let labels: List<Int> = [0, 1, 0, 1, 0, 1, 0, 1];
+    let scaler = ml_scaler_fit(&features);
+    let scaled = ml_scaler_transform_all(&scaler, &features);
+    print("ml: tree cross-validation per-mille = ");
+    println(ml_cv_tree_accuracy_milli(&scaled, &labels, 4, 4, 1));
+    let tree = ml_tree_train(&scaled, &labels, 4, 1);
+    let saved = ml_tree_serialize(&tree);
+    let restored = ml_tree_deserialize(&saved);
+    let probe = ml_scaler_transform(&scaler, &[5.0, 6.0]);
+    print("ml: restored tree predicts class ");
+    println(ml_tree_predict(&restored, &probe));
+    let clusters = ml_kmeans_train(&features, 2, 50);
+    print("ml: k-means inertia = ");
+    println(clusters.inertia);
+    return 0;
+}

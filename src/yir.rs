@@ -4,7 +4,10 @@
 //! frozen rules that are checkable at this stage.
 
 use crate::ast::*;
-use crate::checker::{Checker, Type};
+use crate::checker::{
+    associated_const, conversion_target, num_method, num_method_ret, num_method_takes_arg,
+    num_value_type, AssocConst, Checker, NumMethod, Type,
+};
 use crate::diag::Span;
 use std::collections::{HashMap, HashSet};
 
@@ -16,16 +19,33 @@ pub enum Inst {
     Label(String),
     ConstInt(Temp, i64),
     ConstFloat(Temp, f64),
+    /// Float32 constant; stored in the slot as its IEEE-754 bit
+    /// pattern in the low 32 bits, high bits zero. All other
+    /// numeric literals use `ConstInt` with the slot
+    /// representation of their type (sign/zero-extended).
+    ConstFloat32(Temp, f32),
     ConstBool(Temp, bool),
     ConstStr(Temp, String),
     LoadLocal(Temp, Local),
     StoreLocal(Local, Temp),
     AddrLocal(Temp, Local),
     Bin(Temp, BinOp, Temp, Temp, Type),
+    /// Wrapping integer arithmetic (`wrapping_add` etc.):
+    /// result reduced modulo 2^bits, never traps. Only
+    /// Add/Sub/Mul on integer types.
+    BinWrap(Temp, BinOp, Temp, Temp, Type),
+    /// Overflow predicate for checked/saturating arithmetic:
+    /// `true` iff the checked operation would trap. Only
+    /// Add/Sub/Mul on integer types; result is Bool.
+    BinOverflow(Temp, BinOp, Temp, Temp, Type),
     Neg(Temp, Temp, Type),
     Not(Temp, Temp),
     ToFloat(Temp, Temp),
     ToInt(Temp, Temp),
+    /// Checked explicit conversion between numeric types (and
+    /// Char <-> integer): overflow, NaN/infinity to integer and
+    /// invalid Char codepoints panic at runtime.
+    Convert(Temp, Temp, Type, Type),
     Call(Temp, String, Vec<Temp>, Vec<Type>, Type),
     FnAddr(Temp, String),
     CallIndirect(Temp, Temp, Vec<Temp>, Vec<Type>, Type),
@@ -59,7 +79,16 @@ pub struct YirModule {
 pub fn yir_type(ty: &Type) -> &'static str {
     match ty {
         Type::Int => "i64",
+        Type::Int8 => "i8",
+        Type::Int16 => "i16",
+        Type::Int32 => "i32",
+        Type::Byte => "u8",
+        Type::UInt16 => "u16",
+        Type::UInt32 => "u32",
+        Type::UInt64 => "u64",
         Type::Float => "f64",
+        Type::Float32 => "f32",
+        Type::Char => "char",
         Type::Bool => "bool",
         Type::Unit | Type::Never => "unit",
         Type::Ref(_, _) => "ref",
@@ -109,6 +138,9 @@ impl YirModule {
             "yev_rt_list_set",
             "yev_rt_list_elem_ptr",
             "yev_rt_print_int",
+            "yev_rt_print_uint",
+            "yev_rt_eprint_uint",
+            "yev_rt_uint_to_string",
             "yev_rt_print_float",
             "yev_rt_print_bool",
             "yev_rt_print_string",
@@ -242,6 +274,7 @@ fn inst_def_uses(inst: &Inst) -> (Option<Temp>, Vec<Temp>) {
         Inst::Label(_) | Inst::Br(_) | Inst::DropLocal(..) => (None, vec![]),
         Inst::ConstInt(t, _)
         | Inst::ConstFloat(t, _)
+        | Inst::ConstFloat32(t, _)
         | Inst::ConstBool(t, _)
         | Inst::ConstStr(t, _)
         | Inst::LoadLocal(t, _)
@@ -249,10 +282,14 @@ fn inst_def_uses(inst: &Inst) -> (Option<Temp>, Vec<Temp>) {
         | Inst::FnAddr(t, _)
         | Inst::AllocBox(t, _) => (Some(*t), vec![]),
         Inst::StoreLocal(_, t) => (None, vec![*t]),
-        Inst::Bin(t, _, a, b, _) => (Some(*t), vec![*a, *b]),
-        Inst::Neg(t, a, _) | Inst::Not(t, a) | Inst::ToFloat(t, a) | Inst::ToInt(t, a) => {
-            (Some(*t), vec![*a])
-        }
+        Inst::Bin(t, _, a, b, _)
+        | Inst::BinWrap(t, _, a, b, _)
+        | Inst::BinOverflow(t, _, a, b, _) => (Some(*t), vec![*a, *b]),
+        Inst::Neg(t, a, _)
+        | Inst::Not(t, a)
+        | Inst::ToFloat(t, a)
+        | Inst::ToInt(t, a)
+        | Inst::Convert(t, a, _, _) => (Some(*t), vec![*a]),
         Inst::Call(t, _, args, _, _) => (Some(*t), args.clone()),
         Inst::CallIndirect(t, callee, args, _, _) => {
             let mut uses = vec![*callee];
@@ -274,6 +311,7 @@ fn inst_text(inst: &Inst, temp_types: &HashMap<Temp, Type>) -> String {
         Inst::Label(l) => format!("{l}:"),
         Inst::ConstInt(t, n) => format!("  %{t} = const i64 {n}"),
         Inst::ConstFloat(t, n) => format!("  %{t} = const f64 {n}"),
+        Inst::ConstFloat32(t, n) => format!("  %{t} = const f32 {n}"),
         Inst::ConstBool(t, b) => format!("  %{t} = const bool {b}"),
         Inst::ConstStr(t, s) => format!("  %{t} = const.str {s:?}"),
         Inst::LoadLocal(t, l) => format!("  %{t} = load {} %l{l}", ty(t)),
@@ -281,15 +319,16 @@ fn inst_text(inst: &Inst, temp_types: &HashMap<Temp, Type>) -> String {
         Inst::AddrLocal(t, l) => format!("  %{t} = borrow %l{l}"),
         Inst::Bin(t, op, a, b, operand_ty) => {
             let name = match (op, operand_ty) {
-                (BinOp::Add, Type::Int) => "add.checked",
-                (BinOp::Sub, Type::Int) => "sub.checked",
-                (BinOp::Mul, Type::Int) => "mul.checked",
-                (BinOp::Div, Type::Int) => "div.checked",
-                (BinOp::Mod, Type::Int) => "rem.checked",
-                (BinOp::Add, Type::Float) => "fadd",
-                (BinOp::Sub, Type::Float) => "fsub",
-                (BinOp::Mul, Type::Float) => "fmul",
-                (BinOp::Div, Type::Float) => "fdiv",
+                (BinOp::Add, t) if t.is_integer() => "add.checked",
+                (BinOp::Sub, t) if t.is_integer() => "sub.checked",
+                (BinOp::Mul, t) if t.is_integer() => "mul.checked",
+                (BinOp::Div, t) if t.is_integer() => "div.checked",
+                (BinOp::Mod, t) if t.is_integer() => "rem.checked",
+                (BinOp::Add, t) if t.is_float() => "fadd",
+                (BinOp::Sub, t) if t.is_float() => "fsub",
+                (BinOp::Mul, t) if t.is_float() => "fmul",
+                (BinOp::Div, t) if t.is_float() => "fdiv",
+                (BinOp::Mod, t) if t.is_float() => "frem",
                 (BinOp::Eq, _) => "cmp.eq",
                 (BinOp::NotEq, _) => "cmp.ne",
                 (BinOp::Lt, _) => "cmp.lt",
@@ -307,8 +346,26 @@ fn inst_text(inst: &Inst, temp_types: &HashMap<Temp, Type>) -> String {
             };
             format!("  %{t} = {name} {} %{a}, %{b}", yir_type(operand_ty))
         }
+        Inst::BinWrap(t, op, a, b, operand_ty) => {
+            let name = match op {
+                BinOp::Add => "add.wrapping",
+                BinOp::Sub => "sub.wrapping",
+                BinOp::Mul => "mul.wrapping",
+                _ => "binop.wrapping",
+            };
+            format!("  %{t} = {name} {} %{a}, %{b}", yir_type(operand_ty))
+        }
+        Inst::BinOverflow(t, op, a, b, operand_ty) => {
+            let name = match op {
+                BinOp::Add => "add.overflow",
+                BinOp::Sub => "sub.overflow",
+                BinOp::Mul => "mul.overflow",
+                _ => "binop.overflow",
+            };
+            format!("  %{t} = {name} {} %{a}, %{b}", yir_type(operand_ty))
+        }
         Inst::Neg(t, a, operand_ty) => {
-            let name = if *operand_ty == Type::Float {
+            let name = if operand_ty.is_float() {
                 "fneg"
             } else {
                 "neg.checked"
@@ -318,6 +375,11 @@ fn inst_text(inst: &Inst, temp_types: &HashMap<Temp, Type>) -> String {
         Inst::Not(t, a) => format!("  %{t} = not bool %{a}"),
         Inst::ToFloat(t, a) => format!("  %{t} = i64.to.f64 %{a}"),
         Inst::ToInt(t, a) => format!("  %{t} = f64.to.i64 %{a}"),
+        Inst::Convert(t, a, from, to) => format!(
+            "  %{t} = convert.checked {}.to.{} %{a}",
+            yir_type(from),
+            yir_type(to)
+        ),
         Inst::Call(t, name, args, _, ret) => {
             let args: Vec<String> = args.iter().map(|a| format!("%{a}")).collect();
             format!(
@@ -1465,10 +1527,11 @@ impl<'a> Lower<'a> {
                 label,
                 ..
             } => {
-                let (from_t, _) = self.expr(from, Some(&Type::Int));
-                let (to_t, _) = self.expr(to, Some(&Type::Int));
-                let var_id = self.new_local(Type::Int);
-                let end_id = self.new_local(Type::Int);
+                let (from_t, from_ty) = self.expr(from, None);
+                let var_ty = from_ty.deref_ty();
+                let (to_t, _) = self.expr(to, Some(&var_ty));
+                let var_id = self.new_local(var_ty.clone());
+                let end_id = self.new_local(var_ty.clone());
                 self.emit(Inst::StoreLocal(var_id, from_t));
                 self.emit(Inst::StoreLocal(end_id, to_t));
                 let cond_l = self.label("for_cond");
@@ -1477,9 +1540,9 @@ impl<'a> Lower<'a> {
                 let end_l = self.label("for_end");
                 self.emit(Inst::Br(cond_l.clone()));
                 self.emit(Inst::Label(cond_l.clone()));
-                let cur = self.temp(Type::Int);
+                let cur = self.temp(var_ty.clone());
                 self.emit(Inst::LoadLocal(cur, var_id));
-                let end = self.temp(Type::Int);
+                let end = self.temp(var_ty.clone());
                 self.emit(Inst::LoadLocal(end, end_id));
                 let c = self.temp(Type::Bool);
                 self.emit(Inst::Bin(
@@ -1487,7 +1550,7 @@ impl<'a> Lower<'a> {
                     if *inclusive { BinOp::Le } else { BinOp::Lt },
                     cur,
                     end,
-                    Type::Int,
+                    var_ty.clone(),
                 ));
                 self.emit(Inst::BrCond(c, body_l.clone(), end_l.clone()));
                 self.emit(Inst::Label(body_l));
@@ -1496,7 +1559,7 @@ impl<'a> Lower<'a> {
                     name.clone(),
                     LocalInfo {
                         id: var_id,
-                        ty: Type::Int,
+                        ty: var_ty.clone(),
                         moved: false,
                         drop_owned: false,
                     },
@@ -1513,22 +1576,22 @@ impl<'a> Lower<'a> {
                 self.emit(Inst::Br(inc_l.clone()));
                 self.emit(Inst::Label(inc_l));
                 if *inclusive {
-                    let cur0 = self.temp(Type::Int);
+                    let cur0 = self.temp(var_ty.clone());
                     self.emit(Inst::LoadLocal(cur0, var_id));
-                    let end0 = self.temp(Type::Int);
+                    let end0 = self.temp(var_ty.clone());
                     self.emit(Inst::LoadLocal(end0, end_id));
                     let done = self.temp(Type::Bool);
-                    self.emit(Inst::Bin(done, BinOp::Eq, cur0, end0, Type::Int));
+                    self.emit(Inst::Bin(done, BinOp::Eq, cur0, end0, var_ty.clone()));
                     let inc2_l = self.label("for_inc2");
                     self.emit(Inst::BrCond(done, end_l.clone(), inc2_l.clone()));
                     self.emit(Inst::Label(inc2_l));
                 }
-                let cur2 = self.temp(Type::Int);
+                let cur2 = self.temp(var_ty.clone());
                 self.emit(Inst::LoadLocal(cur2, var_id));
-                let one = self.temp(Type::Int);
+                let one = self.temp(var_ty.clone());
                 self.emit(Inst::ConstInt(one, 1));
-                let next = self.temp(Type::Int);
-                self.emit(Inst::Bin(next, BinOp::Add, cur2, one, Type::Int));
+                let next = self.temp(var_ty.clone());
+                self.emit(Inst::Bin(next, BinOp::Add, cur2, one, var_ty.clone()));
                 self.emit(Inst::StoreLocal(var_id, next));
                 self.emit(Inst::Br(cond_l));
                 self.emit(Inst::Label(end_l));
@@ -2182,16 +2245,11 @@ impl<'a> Lower<'a> {
         // checker already validated; resolve without diagnostics
         match te {
             TypeExpr::Named(name, _) => match name.as_str() {
-                "Bool" => Type::Bool,
-                "Int" => Type::Int,
-                "Float" => Type::Float,
-                "String" => Type::Str,
-                "Unit" => Type::Unit,
                 "Self" => match &self.self_type {
                     Some(owner) => self.resolve_named(owner),
                     None => Type::Error,
                 },
-                _ => self.resolve_named(name),
+                _ => Type::from_name(name).unwrap_or_else(|| self.resolve_named(name)),
             },
             TypeExpr::Option(t, _) => Type::Option(Box::new(self.resolve(t))),
             TypeExpr::Result(a, b, _) => {
@@ -2297,16 +2355,12 @@ impl<'a> Lower<'a> {
                 _ => {}
             }
         }
-        match name {
-            "Bool" => Type::Bool,
-            "Int" => Type::Int,
-            "Float" => Type::Float,
-            "String" => Type::Str,
-            "Unit" => Type::Unit,
-            _ => match self.checker.aliases.get(name) {
-                Some(t) => t.clone(),
-                None => Type::Named(name.to_string()),
-            },
+        if let Some(t) = Type::from_name(name) {
+            return t;
+        }
+        match self.checker.aliases.get(name) {
+            Some(t) => t.clone(),
+            None => Type::Named(name.to_string()),
         }
     }
 
@@ -2383,6 +2437,15 @@ impl<'a> Lower<'a> {
                 self.emit(Inst::ConstFloat(t, *n));
                 (t, Type::Float)
             }
+            ExprKind::Num(v) => {
+                let ty = num_value_type(*v);
+                let t = self.temp(ty.clone());
+                match v {
+                    NumValue::Float32(f) => self.emit(Inst::ConstFloat32(t, *f)),
+                    _ => self.emit(Inst::ConstInt(t, v.slot_bits())),
+                }
+                (t, ty)
+            }
             ExprKind::Bool(b) => {
                 let t = self.temp(Type::Bool);
                 self.emit(Inst::ConstBool(t, *b));
@@ -2432,12 +2495,20 @@ impl<'a> Lower<'a> {
                     (t, ty)
                 }
                 UnOp::BitNot => {
-                    let (a, _) = self.expr_borrowed(inner);
-                    let neg_one = self.temp(Type::Int);
-                    self.emit(Inst::ConstInt(neg_one, -1));
-                    let t = self.temp(Type::Int);
-                    self.emit(Inst::Bin(t, BinOp::BitXor, a, neg_one, Type::Int));
-                    (t, Type::Int)
+                    let (a, ty) = self.expr_borrowed(inner);
+                    let ty = ty.deref_ty();
+                    // XOR with all-ones within the type's width:
+                    // -1 for signed (sign-extended slot) and
+                    // UInt64, the width mask for smaller unsigned.
+                    let mask: i64 = match ty.int_range() {
+                        Some((_, max)) if !ty.is_signed_int() => max as i64,
+                        _ => -1,
+                    };
+                    let mask_t = self.temp(ty.clone());
+                    self.emit(Inst::ConstInt(mask_t, mask));
+                    let t = self.temp(ty.clone());
+                    self.emit(Inst::Bin(t, BinOp::BitXor, a, mask_t, ty.clone()));
+                    (t, ty)
                 }
                 UnOp::Not => {
                     let (a, _) = self.expr_borrowed(inner);
@@ -2814,6 +2885,7 @@ impl<'a> Lower<'a> {
         match &e.kind {
             ExprKind::Int(_) => Some(Type::Int),
             ExprKind::Float(_) => Some(Type::Float),
+            ExprKind::Num(v) => Some(num_value_type(*v)),
             ExprKind::Str(_) => Some(Type::Str),
             ExprKind::Bool(_) => Some(Type::Bool),
             ExprKind::Name(name) => self
@@ -2847,7 +2919,7 @@ impl<'a> Lower<'a> {
                     .map(|t| Type::Ref(true, Box::new(t.deref_ty()))),
                 UnOp::Neg => self.guess_ty(inner).map(|t| t.deref_ty()),
                 UnOp::Not => Some(Type::Bool),
-                UnOp::BitNot => Some(Type::Int),
+                UnOp::BitNot => self.guess_ty(inner).map(|t| t.deref_ty()),
             },
             ExprKind::Binary(op, lhs, _) => match op {
                 BinOp::And
@@ -2922,7 +2994,16 @@ impl<'a> Lower<'a> {
                         Type::Str => "String".to_string(),
                         Type::List(_) => "List".to_string(),
                         Type::Int => "Int".to_string(),
+                        Type::Int8 => "Int8".to_string(),
+                        Type::Int16 => "Int16".to_string(),
+                        Type::Int32 => "Int32".to_string(),
+                        Type::Byte => "Byte".to_string(),
+                        Type::UInt16 => "UInt16".to_string(),
+                        Type::UInt32 => "UInt32".to_string(),
+                        Type::UInt64 => "UInt64".to_string(),
                         Type::Float => "Float".to_string(),
+                        Type::Float32 => "Float32".to_string(),
+                        Type::Char => "Char".to_string(),
                         Type::Bool => "Bool".to_string(),
                         Type::Option(_) => "Option".to_string(),
                         Type::Result(_, _) => "Result".to_string(),
@@ -3005,7 +3086,7 @@ impl<'a> Lower<'a> {
                         | (Type::List(elem), "remove") => Some(Type::Option(elem.clone())),
                         (Type::List(_), "len") | (Type::Str, "len") => Some(Type::Int),
                         (Type::Str, _) => Some(Type::Str),
-                        _ => None,
+                        (other, _) => num_method(method).and_then(|m| num_method_ret(other, m)),
                     }
                 }
                 ExprKind::Name(name) => {
@@ -3028,6 +3109,15 @@ impl<'a> Lower<'a> {
                         "read_file" => Some(Type::Result(Box::new(Type::Str), Box::new(Type::Str))),
                         "env" => Some(Type::Option(Box::new(Type::Str))),
                         "toFloat" => Some(Type::Float),
+                        "toInt8" => Some(Type::Int8),
+                        "toInt16" => Some(Type::Int16),
+                        "toInt32" => Some(Type::Int32),
+                        "toByte" => Some(Type::Byte),
+                        "toUInt16" => Some(Type::UInt16),
+                        "toUInt32" => Some(Type::UInt32),
+                        "toUInt64" => Some(Type::UInt64),
+                        "toFloat32" => Some(Type::Float32),
+                        "toChar" => Some(Type::Char),
                         "cancel_token" => Some(Type::Named("CancelToken".to_string())),
                         "sleep_cancellable" => Some(Type::Bool),
                         _ => self.checker.fns.get(name).map(|s| {
@@ -3219,6 +3309,18 @@ impl<'a> Lower<'a> {
         expected: Option<&Type>,
     ) -> (Temp, Type) {
         let (owner, variant) = (&parts[0], &parts[1]);
+        if args.is_empty() {
+            if let Some((ty, value)) = associated_const(owner, variant) {
+                let t = self.temp(ty.clone());
+                match value {
+                    AssocConst::Int(v) => self.emit(Inst::ConstInt(t, v as i64)),
+                    AssocConst::Float(v) => self.emit(Inst::ConstFloat(t, v)),
+                    AssocConst::Float32(v) => self.emit(Inst::ConstFloat32(t, v)),
+                    AssocConst::Char(c) => self.emit(Inst::ConstInt(t, c as i64)),
+                }
+                return (t, ty);
+            }
+        }
         match (owner.as_str(), variant.as_str()) {
             ("Option", "Some") => {
                 let expected_inner = match expected {
@@ -3776,6 +3878,297 @@ impl<'a> Lower<'a> {
         (t, sig.ret)
     }
 
+    /// Constant temp of an integer type from an i128 value
+    /// (slot representation; the value must fit the type).
+    fn const_typed_int(&mut self, ty: &Type, value: i128) -> Temp {
+        let t = self.temp(ty.clone());
+        self.emit(Inst::ConstInt(t, value as i64));
+        t
+    }
+
+    /// `cond ? then_t : else_t` through a local; both temps must
+    /// already be computed (pure values only).
+    fn select(&mut self, cond: Temp, then_t: Temp, else_t: Temp, ty: &Type) -> Temp {
+        let result = self.new_local(ty.clone());
+        let then_l = self.label("select_then");
+        let else_l = self.label("select_else");
+        let end_l = self.label("select_end");
+        self.emit(Inst::BrCond(cond, then_l.clone(), else_l.clone()));
+        self.emit(Inst::Label(then_l));
+        self.emit(Inst::StoreLocal(result, then_t));
+        self.emit(Inst::Br(end_l.clone()));
+        self.emit(Inst::Label(else_l));
+        self.emit(Inst::StoreLocal(result, else_t));
+        self.emit(Inst::Br(end_l.clone()));
+        self.emit(Inst::Label(end_l));
+        let t = self.temp(ty.clone());
+        self.emit(Inst::LoadLocal(t, result));
+        t
+    }
+
+    fn cmp(&mut self, op: BinOp, a: Temp, b: Temp, ty: &Type) -> Temp {
+        let t = self.temp(Type::Bool);
+        self.emit(Inst::Bin(t, op, a, b, ty.clone()));
+        t
+    }
+
+    /// Option<T> box: tag 1 + payload for Some, tag 0 for None.
+    fn option_box(&mut self, payload: Option<Temp>, elem: &Type) -> Temp {
+        let ty = Type::Option(Box::new(elem.clone()));
+        let box_t = self.temp(ty);
+        self.emit(Inst::AllocBox(box_t, 2));
+        let tag = self.const_int(if payload.is_some() { 1 } else { 0 });
+        self.emit(Inst::FieldStore(box_t, 0, tag));
+        if let Some(v) = payload {
+            self.emit(Inst::FieldStore(box_t, 1, v));
+        }
+        box_t
+    }
+
+    /// Lower a builtin numeric method call. The checker has
+    /// already validated receiver, arity and argument type.
+    fn num_method_call(
+        &mut self,
+        base_t: Temp,
+        ty: &Type,
+        method: NumMethod,
+        args: &[Expr],
+    ) -> (Temp, Type) {
+        let ret = num_method_ret(ty, method).expect("validated by checker");
+        let arg_t = if num_method_takes_arg(method) {
+            Some(self.expr(&args[0], Some(ty)).0)
+        } else {
+            None
+        };
+        let result = match method {
+            NumMethod::Wrapping(op) => {
+                let t = self.temp(ty.clone());
+                self.emit(Inst::BinWrap(t, op, base_t, arg_t.unwrap(), ty.clone()));
+                t
+            }
+            NumMethod::WrappingNeg => {
+                let zero = self.const_typed_int(ty, 0);
+                let t = self.temp(ty.clone());
+                self.emit(Inst::BinWrap(t, BinOp::Sub, zero, base_t, ty.clone()));
+                t
+            }
+            NumMethod::Saturating(op) => {
+                let arg = arg_t.unwrap();
+                let wrapped = self.temp(ty.clone());
+                self.emit(Inst::BinWrap(wrapped, op, base_t, arg, ty.clone()));
+                let overflow = self.temp(Type::Bool);
+                self.emit(Inst::BinOverflow(overflow, op, base_t, arg, ty.clone()));
+                let (min, max) = ty.int_range().expect("integer receiver");
+                // Clamp direction: the sign of the true result.
+                let clamp = if ty.is_signed_int() {
+                    let zero = self.const_typed_int(ty, 0);
+                    let positive = match op {
+                        BinOp::Add => self.cmp(BinOp::Ge, arg, zero, ty),
+                        BinOp::Sub => self.cmp(BinOp::Le, arg, zero, ty),
+                        // Mul: same signs (or zero) overflow upward.
+                        _ => {
+                            let a_neg = self.cmp(BinOp::Lt, base_t, zero, ty);
+                            let b_neg = self.cmp(BinOp::Lt, arg, zero, ty);
+                            let t = self.temp(Type::Bool);
+                            self.emit(Inst::Bin(t, BinOp::Eq, a_neg, b_neg, Type::Bool));
+                            t
+                        }
+                    };
+                    let max_t = self.const_typed_int(ty, max);
+                    let min_t = self.const_typed_int(ty, min);
+                    self.select(positive, max_t, min_t, ty)
+                } else {
+                    // Unsigned: add/mul clamp to MAX, sub to 0.
+                    self.const_typed_int(ty, if op == BinOp::Sub { min } else { max })
+                };
+                self.select(overflow, clamp, wrapped, ty)
+            }
+            NumMethod::Checked(op) => {
+                let arg = arg_t.unwrap();
+                let result_local = self.new_local(ret.clone());
+                let none_l = self.label("checked_none");
+                let some_l = self.label("checked_some");
+                let end_l = self.label("checked_end");
+                if matches!(op, BinOp::Div | BinOp::Mod) {
+                    // None on division by zero and MIN / -1.
+                    let zero = self.const_typed_int(ty, 0);
+                    let is_zero = self.cmp(BinOp::Eq, arg, zero, ty);
+                    let bad_l = self.label("checked_bad");
+                    let ok_l = self.label("checked_ok");
+                    self.emit(Inst::BrCond(is_zero, none_l.clone(), bad_l.clone()));
+                    self.emit(Inst::Label(bad_l));
+                    if ty.is_signed_int() {
+                        let (min, _) = ty.int_range().expect("integer receiver");
+                        let min_t = self.const_typed_int(ty, min);
+                        let neg_one = self.const_typed_int(ty, -1);
+                        let is_min = self.cmp(BinOp::Eq, base_t, min_t, ty);
+                        let is_neg_one = self.cmp(BinOp::Eq, arg, neg_one, ty);
+                        let both = self.temp(Type::Bool);
+                        self.emit(Inst::Bin(both, BinOp::And, is_min, is_neg_one, Type::Bool));
+                        self.emit(Inst::BrCond(both, none_l.clone(), ok_l.clone()));
+                    } else {
+                        self.emit(Inst::Br(ok_l.clone()));
+                    }
+                    self.emit(Inst::Label(ok_l));
+                    self.emit(Inst::Br(some_l.clone()));
+                } else {
+                    let overflow = self.temp(Type::Bool);
+                    self.emit(Inst::BinOverflow(overflow, op, base_t, arg, ty.clone()));
+                    self.emit(Inst::BrCond(overflow, none_l.clone(), some_l.clone()));
+                }
+                self.emit(Inst::Label(some_l));
+                let value = self.temp(ty.clone());
+                if matches!(op, BinOp::Div | BinOp::Mod) {
+                    self.emit(Inst::Bin(value, op, base_t, arg, ty.clone()));
+                } else {
+                    self.emit(Inst::BinWrap(value, op, base_t, arg, ty.clone()));
+                }
+                let some_box = self.option_box(Some(value), ty);
+                self.emit(Inst::StoreLocal(result_local, some_box));
+                self.emit(Inst::Br(end_l.clone()));
+                self.emit(Inst::Label(none_l));
+                let none_box = self.option_box(None, ty);
+                self.emit(Inst::StoreLocal(result_local, none_box));
+                self.emit(Inst::Br(end_l.clone()));
+                self.emit(Inst::Label(end_l));
+                let t = self.temp(ret.clone());
+                self.emit(Inst::LoadLocal(t, result_local));
+                t
+            }
+            NumMethod::CheckedNeg => {
+                let (min, _) = ty.int_range().expect("integer receiver");
+                let result_local = self.new_local(ret.clone());
+                let none_l = self.label("checked_neg_none");
+                let some_l = self.label("checked_neg_some");
+                let end_l = self.label("checked_neg_end");
+                if ty.is_signed_int() {
+                    let min_t = self.const_typed_int(ty, min);
+                    let is_min = self.cmp(BinOp::Eq, base_t, min_t, ty);
+                    self.emit(Inst::BrCond(is_min, none_l.clone(), some_l.clone()));
+                } else {
+                    let zero = self.const_typed_int(ty, 0);
+                    let is_zero = self.cmp(BinOp::Eq, base_t, zero, ty);
+                    self.emit(Inst::BrCond(is_zero, some_l.clone(), none_l.clone()));
+                }
+                self.emit(Inst::Label(some_l));
+                let zero = self.const_typed_int(ty, 0);
+                let value = self.temp(ty.clone());
+                self.emit(Inst::BinWrap(value, BinOp::Sub, zero, base_t, ty.clone()));
+                let some_box = self.option_box(Some(value), ty);
+                self.emit(Inst::StoreLocal(result_local, some_box));
+                self.emit(Inst::Br(end_l.clone()));
+                self.emit(Inst::Label(none_l));
+                let none_box = self.option_box(None, ty);
+                self.emit(Inst::StoreLocal(result_local, none_box));
+                self.emit(Inst::Br(end_l.clone()));
+                self.emit(Inst::Label(end_l));
+                let t = self.temp(ret.clone());
+                self.emit(Inst::LoadLocal(t, result_local));
+                t
+            }
+            NumMethod::Abs => {
+                if ty.is_float() {
+                    // Clear the sign bit via conditional negation;
+                    // abs(NaN) is NaN, abs(-0.0) is 0.0.
+                    let zero = self.temp(ty.clone());
+                    if *ty == Type::Float32 {
+                        self.emit(Inst::ConstFloat32(zero, 0.0));
+                    } else {
+                        self.emit(Inst::ConstFloat(zero, 0.0));
+                    }
+                    let neg = self.temp(ty.clone());
+                    self.emit(Inst::Neg(neg, base_t, ty.clone()));
+                    let is_neg = self.cmp(BinOp::Lt, base_t, zero, ty);
+                    // -0.0 is not < 0.0 but must become 0.0; its
+                    // reciprocal is -inf, which exposes the sign.
+                    let one = self.temp(ty.clone());
+                    if *ty == Type::Float32 {
+                        self.emit(Inst::ConstFloat32(one, 1.0));
+                    } else {
+                        self.emit(Inst::ConstFloat(one, 1.0));
+                    }
+                    let recip = self.temp(ty.clone());
+                    self.emit(Inst::Bin(recip, BinOp::Div, one, base_t, ty.clone()));
+                    let recip_neg = self.cmp(BinOp::Lt, recip, zero, ty);
+                    let sign_neg = self.temp(Type::Bool);
+                    self.emit(Inst::Bin(
+                        sign_neg,
+                        BinOp::Or,
+                        is_neg,
+                        recip_neg,
+                        Type::Bool,
+                    ));
+                    self.select(sign_neg, neg, base_t, ty)
+                } else {
+                    // Checked: abs(MIN) panics through Neg.
+                    let zero = self.const_typed_int(ty, 0);
+                    let neg = self.temp(ty.clone());
+                    self.emit(Inst::Neg(neg, base_t, ty.clone()));
+                    let is_neg = self.cmp(BinOp::Lt, base_t, zero, ty);
+                    self.select(is_neg, neg, base_t, ty)
+                }
+            }
+            NumMethod::Min | NumMethod::Max => {
+                let arg = arg_t.unwrap();
+                if ty.is_float() {
+                    // NaN is ignored: min(NaN, x) == min(x, NaN) == x.
+                    let a_nan = self.cmp(BinOp::NotEq, base_t, base_t, ty);
+                    let b_nan = self.cmp(BinOp::NotEq, arg, arg, ty);
+                    let op = if method == NumMethod::Min {
+                        BinOp::Le
+                    } else {
+                        BinOp::Ge
+                    };
+                    let a_wins = self.cmp(op, base_t, arg, ty);
+                    let normal = self.select(a_wins, base_t, arg, ty);
+                    let not_b_nan = self.select(b_nan, base_t, normal, ty);
+                    self.select(a_nan, arg, not_b_nan, ty)
+                } else {
+                    let op = if method == NumMethod::Min {
+                        BinOp::Le
+                    } else {
+                        BinOp::Ge
+                    };
+                    let a_wins = self.cmp(op, base_t, arg, ty);
+                    self.select(a_wins, base_t, arg, ty)
+                }
+            }
+            NumMethod::IsNan => self.cmp(BinOp::NotEq, base_t, base_t, ty),
+            NumMethod::IsInfinite | NumMethod::IsFinite => {
+                let inf = self.temp(ty.clone());
+                let neg_inf = self.temp(ty.clone());
+                if *ty == Type::Float32 {
+                    self.emit(Inst::ConstFloat32(inf, f32::INFINITY));
+                    self.emit(Inst::ConstFloat32(neg_inf, f32::NEG_INFINITY));
+                } else {
+                    self.emit(Inst::ConstFloat(inf, f64::INFINITY));
+                    self.emit(Inst::ConstFloat(neg_inf, f64::NEG_INFINITY));
+                }
+                let is_inf = self.cmp(BinOp::Eq, base_t, inf, ty);
+                let is_neg_inf = self.cmp(BinOp::Eq, base_t, neg_inf, ty);
+                let infinite = self.temp(Type::Bool);
+                self.emit(Inst::Bin(
+                    infinite,
+                    BinOp::Or,
+                    is_inf,
+                    is_neg_inf,
+                    Type::Bool,
+                ));
+                if method == NumMethod::IsInfinite {
+                    infinite
+                } else {
+                    let nan = self.cmp(BinOp::NotEq, base_t, base_t, ty);
+                    let not_finite = self.temp(Type::Bool);
+                    self.emit(Inst::Bin(not_finite, BinOp::Or, infinite, nan, Type::Bool));
+                    let t = self.temp(Type::Bool);
+                    self.emit(Inst::Not(t, not_finite));
+                    t
+                }
+            }
+        };
+        (result, ret)
+    }
+
     fn call(
         &mut self,
         span: Span,
@@ -3837,7 +4230,16 @@ impl<'a> Lower<'a> {
                     crate::checker::builtin_concrete_owner(&base_ty)
                 }
                 Type::Int => Some("Int".to_string()),
+                Type::Int8 => Some("Int8".to_string()),
+                Type::Int16 => Some("Int16".to_string()),
+                Type::Int32 => Some("Int32".to_string()),
+                Type::Byte => Some("Byte".to_string()),
+                Type::UInt16 => Some("UInt16".to_string()),
+                Type::UInt32 => Some("UInt32".to_string()),
+                Type::UInt64 => Some("UInt64".to_string()),
                 Type::Float => Some("Float".to_string()),
+                Type::Float32 => Some("Float32".to_string()),
+                Type::Char => Some("Char".to_string()),
                 Type::Bool => Some("Bool".to_string()),
                 Type::Tuple(_) => Some("Tuple".to_string()),
                 Type::Unit => Some("Unit".to_string()),
@@ -3906,6 +4308,15 @@ impl<'a> Lower<'a> {
                             return (t, sig.ret);
                         }
                     }
+                }
+            }
+            // Builtin numeric methods (wrapping_*/saturating_*/
+            // checked_*/abs/min/max/is_nan/...). User methods
+            // cannot redefine these names on numeric types.
+            if let Some(m) = num_method(method) {
+                let recv_ty = base_ty.deref_ty();
+                if num_method_ret(&recv_ty, m).is_some() {
+                    return self.num_method_call(base_t, &recv_ty, m, args);
                 }
             }
             // Channel methods (user methods on other types were
@@ -4337,10 +4748,22 @@ impl<'a> Lower<'a> {
             match name.as_str() {
                 "to_string" => {
                     let (at, aty) = self.expr_borrowed(&args[0]);
-                    let rt = match aty.deref_ty() {
-                        Type::Int => "yev_rt_int_to_string",
-                        Type::Float => "yev_rt_float_to_string",
+                    let aty = aty.deref_ty();
+                    // Float32 widens exactly to Float for
+                    // formatting; Char formats as its UTF-8 string.
+                    let at = if aty == Type::Float32 {
+                        let w = self.temp(Type::Float);
+                        self.emit(Inst::Convert(w, at, Type::Float32, Type::Float));
+                        w
+                    } else {
+                        at
+                    };
+                    let rt = match aty {
+                        Type::UInt64 => "yev_rt_uint_to_string",
+                        Type::Float | Type::Float32 => "yev_rt_float_to_string",
                         Type::Bool => "yev_rt_bool_to_string",
+                        Type::Char => "yev_rt_char_string",
+                        t if t.is_integer() => "yev_rt_int_to_string",
                         _ => "yev_rt_string_clone",
                     };
                     let t = self.temp(Type::Str);
@@ -4351,16 +4774,30 @@ impl<'a> Lower<'a> {
                     let newline = name == "println" || name == "eprintln";
                     let to_stderr = name.starts_with('e');
                     let (at, aty) = self.expr_borrowed(&args[0]);
+                    let aty = aty.deref_ty();
+                    let at = if aty == Type::Float32 {
+                        let w = self.temp(Type::Float);
+                        self.emit(Inst::Convert(w, at, Type::Float32, Type::Float));
+                        w
+                    } else if aty == Type::Char {
+                        let s = self.temp(Type::Str);
+                        self.emit(Inst::RtCall(s, "yev_rt_char_string", vec![at], Type::Str));
+                        s
+                    } else {
+                        at
+                    };
                     let nl = self.temp(Type::Bool);
                     self.emit(Inst::ConstBool(nl, newline));
-                    let rt = match (aty.deref_ty(), to_stderr) {
-                        (Type::Int, false) => "yev_rt_print_int",
-                        (Type::Float, false) => "yev_rt_print_float",
+                    let rt = match (&aty, to_stderr) {
+                        (Type::UInt64, false) => "yev_rt_print_uint",
+                        (Type::Float | Type::Float32, false) => "yev_rt_print_float",
                         (Type::Bool, false) => "yev_rt_print_bool",
+                        (t, false) if t.is_integer() => "yev_rt_print_int",
                         (_, false) => "yev_rt_print_string",
-                        (Type::Int, true) => "yev_rt_eprint_int",
-                        (Type::Float, true) => "yev_rt_eprint_float",
+                        (Type::UInt64, true) => "yev_rt_eprint_uint",
+                        (Type::Float | Type::Float32, true) => "yev_rt_eprint_float",
                         (Type::Bool, true) => "yev_rt_eprint_bool",
+                        (t, true) if t.is_integer() => "yev_rt_eprint_int",
                         (_, true) => "yev_rt_eprint_string",
                     };
                     let t = self.temp(Type::Unit);
@@ -4430,17 +4867,13 @@ impl<'a> Lower<'a> {
                     self.emit(Inst::RtCall(t, "yev_rt_exit", vec![at], Type::Never));
                     return (t, Type::Never);
                 }
-                "toFloat" => {
-                    let (at, _) = self.expr(&args[0], Some(&Type::Int));
-                    let t = self.temp(Type::Float);
-                    self.emit(Inst::ToFloat(t, at));
-                    return (t, Type::Float);
-                }
-                "toInt" => {
-                    let (at, _) = self.expr(&args[0], Some(&Type::Float));
-                    let t = self.temp(Type::Int);
-                    self.emit(Inst::ToInt(t, at));
-                    return (t, Type::Int);
+                _ if conversion_target(name).is_some() => {
+                    let target = conversion_target(name).expect("guarded");
+                    let (at, aty) = self.expr_borrowed(&args[0]);
+                    let from = aty.deref_ty();
+                    let t = self.temp(target.clone());
+                    self.emit(Inst::Convert(t, at, from, target.clone()));
+                    return (t, target);
                 }
                 "input" => {
                     let t = self.temp(Type::Str);
@@ -4673,6 +5106,11 @@ impl<'a> Lower<'a> {
                         self.emit(Inst::ConstInt(t, *n));
                         t
                     }
+                    LitPat::Num(v) => {
+                        let t = self.temp(num_value_type(*v));
+                        self.emit(Inst::ConstInt(t, v.slot_bits()));
+                        t
+                    }
                     LitPat::Bool(b) => {
                         let t = self.temp(Type::Bool);
                         self.emit(Inst::ConstBool(t, *b));
@@ -4745,12 +5183,13 @@ impl<'a> Lower<'a> {
             // Range bounds are comparisons only (no arithmetic),
             // so `..=9223372036854775807` cannot overflow.
             Pattern::Range { lo, hi, inclusive } => {
+                let scrut_ty = scrut_ty.deref_ty();
                 let mut acc: Option<Temp> = None;
-                let mut add_cmp = |this: &mut Self, op: BinOp, bound: i64| {
-                    let want = this.temp(Type::Int);
-                    this.emit(Inst::ConstInt(want, bound));
+                let mut add_cmp = |this: &mut Self, op: BinOp, bound: i128| {
+                    let want = this.temp(scrut_ty.clone());
+                    this.emit(Inst::ConstInt(want, bound as i64));
                     let c = this.temp(Type::Bool);
-                    this.emit(Inst::Bin(c, op, scrut_t, want, Type::Int));
+                    this.emit(Inst::Bin(c, op, scrut_t, want, scrut_ty.clone()));
                     acc = Some(match acc {
                         None => c,
                         Some(prev) => {
@@ -4761,10 +5200,14 @@ impl<'a> Lower<'a> {
                     });
                 };
                 if let Some(lo) = lo {
-                    add_cmp(self, BinOp::Ge, *lo);
+                    add_cmp(self, BinOp::Ge, lo.value);
                 }
                 if let Some(hi) = hi {
-                    add_cmp(self, if *inclusive { BinOp::Le } else { BinOp::Lt }, *hi);
+                    add_cmp(
+                        self,
+                        if *inclusive { BinOp::Le } else { BinOp::Lt },
+                        hi.value,
+                    );
                 }
                 acc
             }

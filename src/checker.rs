@@ -6,7 +6,18 @@ use std::collections::{HashMap, HashSet};
 pub enum Type {
     Bool,
     Int,
+    Int8,
+    Int16,
+    Int32,
+    /// Unsigned 8-bit integer; `UInt8` is an alias name.
+    Byte,
+    UInt16,
+    UInt32,
+    UInt64,
     Float,
+    Float32,
+    /// A Unicode scalar value (U+0000..U+10FFFF except surrogates).
+    Char,
     Str,
     Unit,
     Never,
@@ -22,6 +33,182 @@ pub enum Type {
     Ref(bool, Box<Type>),
     Named(String),
     Error,
+}
+
+/// The type of a suffixed/character literal value.
+pub fn num_value_type(v: NumValue) -> Type {
+    match v {
+        NumValue::Int8(_) => Type::Int8,
+        NumValue::Int16(_) => Type::Int16,
+        NumValue::Int32(_) => Type::Int32,
+        NumValue::Byte(_) => Type::Byte,
+        NumValue::UInt16(_) => Type::UInt16,
+        NumValue::UInt32(_) => Type::UInt32,
+        NumValue::UInt64(_) => Type::UInt64,
+        NumValue::Float32(_) => Type::Float32,
+        NumValue::Char(_) => Type::Char,
+    }
+}
+
+/// Target type of a builtin conversion function (`toInt32(x)`),
+/// if `name` is one. Conversions are explicit and checked:
+/// integer-to-integer and float-to-integer overflow panics
+/// (decision D5), float-to-integer truncates toward zero, and
+/// there are no implicit conversions between numeric types.
+pub fn conversion_target(name: &str) -> Option<Type> {
+    Some(match name {
+        "toInt" => Type::Int,
+        "toInt8" => Type::Int8,
+        "toInt16" => Type::Int16,
+        "toInt32" => Type::Int32,
+        "toByte" => Type::Byte,
+        "toUInt16" => Type::UInt16,
+        "toUInt32" => Type::UInt32,
+        "toUInt64" => Type::UInt64,
+        "toFloat" => Type::Float,
+        "toFloat32" => Type::Float32,
+        "toChar" => Type::Char,
+        _ => return None,
+    })
+}
+
+/// Whether a value of `from` may be converted to `to` with a
+/// builtin conversion: numeric-to-numeric, Char-to-integer and
+/// integer-to-Char. Bool and String never convert implicitly
+/// or explicitly through these functions.
+pub fn conversion_allowed(from: &Type, to: &Type) -> bool {
+    let from = from.deref();
+    (from.is_numeric() && to.is_numeric())
+        || (from == Type::Char && to.is_integer())
+        || (from.is_integer() && *to == Type::Char)
+}
+
+/// Value of a builtin associated constant (`Int32::MAX`,
+/// `Float::EPSILON`, `Char::MAX`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AssocConst {
+    Int(i128),
+    Float(f64),
+    Float32(f32),
+    Char(char),
+}
+
+/// Resolve `Owner::NAME` for a builtin scalar type's associated
+/// constants. Integer types have `MIN`/`MAX`; floats have
+/// `MAX`/`MIN` (largest/smallest finite, so `MIN == -MAX`),
+/// `MIN_POSITIVE`, `EPSILON`, `INFINITY`, `NEG_INFINITY` and
+/// `NAN`; `Char` has `MIN`/`MAX`.
+pub fn associated_const(owner: &str, name: &str) -> Option<(Type, AssocConst)> {
+    let ty = Type::from_name(owner)?;
+    if ty.is_integer() {
+        let (min, max) = ty.int_range()?;
+        return match name {
+            "MIN" => Some((ty, AssocConst::Int(min))),
+            "MAX" => Some((ty, AssocConst::Int(max))),
+            _ => None,
+        };
+    }
+    match (&ty, name) {
+        (Type::Float, "MAX") => Some((ty.clone(), AssocConst::Float(f64::MAX))),
+        (Type::Float, "MIN") => Some((ty.clone(), AssocConst::Float(f64::MIN))),
+        (Type::Float, "MIN_POSITIVE") => Some((ty.clone(), AssocConst::Float(f64::MIN_POSITIVE))),
+        (Type::Float, "EPSILON") => Some((ty.clone(), AssocConst::Float(f64::EPSILON))),
+        (Type::Float, "INFINITY") => Some((ty.clone(), AssocConst::Float(f64::INFINITY))),
+        (Type::Float, "NEG_INFINITY") => Some((ty.clone(), AssocConst::Float(f64::NEG_INFINITY))),
+        (Type::Float, "NAN") => Some((ty.clone(), AssocConst::Float(f64::NAN))),
+        (Type::Float32, "MAX") => Some((ty.clone(), AssocConst::Float32(f32::MAX))),
+        (Type::Float32, "MIN") => Some((ty.clone(), AssocConst::Float32(f32::MIN))),
+        (Type::Float32, "MIN_POSITIVE") => {
+            Some((ty.clone(), AssocConst::Float32(f32::MIN_POSITIVE)))
+        }
+        (Type::Float32, "EPSILON") => Some((ty.clone(), AssocConst::Float32(f32::EPSILON))),
+        (Type::Float32, "INFINITY") => Some((ty.clone(), AssocConst::Float32(f32::INFINITY))),
+        (Type::Float32, "NEG_INFINITY") => {
+            Some((ty.clone(), AssocConst::Float32(f32::NEG_INFINITY)))
+        }
+        (Type::Float32, "NAN") => Some((ty.clone(), AssocConst::Float32(f32::NAN))),
+        (Type::Char, "MIN") => Some((ty.clone(), AssocConst::Char('\0'))),
+        (Type::Char, "MAX") => Some((ty.clone(), AssocConst::Char('\u{10ffff}'))),
+        _ => None,
+    }
+}
+
+/// Builtin numeric methods. Plain operators are always checked
+/// (D5); these are the explicit escape hatches: `wrapping_*`
+/// reduces modulo 2^bits, `saturating_*` clamps to MIN/MAX and
+/// `checked_*` returns `Option` (`None` on overflow or division
+/// by zero).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NumMethod {
+    Wrapping(BinOp),
+    WrappingNeg,
+    Saturating(BinOp),
+    Checked(BinOp),
+    CheckedNeg,
+    Abs,
+    Min,
+    Max,
+    IsNan,
+    IsInfinite,
+    IsFinite,
+}
+
+pub fn num_method(method: &str) -> Option<NumMethod> {
+    Some(match method {
+        "wrapping_add" => NumMethod::Wrapping(BinOp::Add),
+        "wrapping_sub" => NumMethod::Wrapping(BinOp::Sub),
+        "wrapping_mul" => NumMethod::Wrapping(BinOp::Mul),
+        "wrapping_neg" => NumMethod::WrappingNeg,
+        "saturating_add" => NumMethod::Saturating(BinOp::Add),
+        "saturating_sub" => NumMethod::Saturating(BinOp::Sub),
+        "saturating_mul" => NumMethod::Saturating(BinOp::Mul),
+        "checked_add" => NumMethod::Checked(BinOp::Add),
+        "checked_sub" => NumMethod::Checked(BinOp::Sub),
+        "checked_mul" => NumMethod::Checked(BinOp::Mul),
+        "checked_div" => NumMethod::Checked(BinOp::Div),
+        "checked_rem" => NumMethod::Checked(BinOp::Mod),
+        "checked_neg" => NumMethod::CheckedNeg,
+        "abs" => NumMethod::Abs,
+        "min" => NumMethod::Min,
+        "max" => NumMethod::Max,
+        "is_nan" => NumMethod::IsNan,
+        "is_infinite" => NumMethod::IsInfinite,
+        "is_finite" => NumMethod::IsFinite,
+        _ => return None,
+    })
+}
+
+/// Return type of a builtin numeric method on `ty`, or `None`
+/// when the method does not apply to that receiver type.
+pub fn num_method_ret(ty: &Type, method: NumMethod) -> Option<Type> {
+    match method {
+        NumMethod::Wrapping(_) | NumMethod::WrappingNeg | NumMethod::Saturating(_) => {
+            ty.is_integer().then(|| ty.clone())
+        }
+        NumMethod::Checked(_) | NumMethod::CheckedNeg => {
+            ty.is_integer().then(|| Type::Option(Box::new(ty.clone())))
+        }
+        NumMethod::Abs => (ty.is_signed_int() || ty.is_float()).then(|| ty.clone()),
+        NumMethod::Min | NumMethod::Max => {
+            (ty.is_numeric() || *ty == Type::Char).then(|| ty.clone())
+        }
+        NumMethod::IsNan | NumMethod::IsInfinite | NumMethod::IsFinite => {
+            ty.is_float().then_some(Type::Bool)
+        }
+    }
+}
+
+/// Whether a builtin numeric method takes one argument of the
+/// receiver type.
+pub fn num_method_takes_arg(method: NumMethod) -> bool {
+    matches!(
+        method,
+        NumMethod::Wrapping(_)
+            | NumMethod::Saturating(_)
+            | NumMethod::Checked(_)
+            | NumMethod::Min
+            | NumMethod::Max
+    )
 }
 
 thread_local! {
@@ -66,7 +253,16 @@ impl Type {
         match self {
             Type::Bool => "Bool".into(),
             Type::Int => "Int".into(),
+            Type::Int8 => "Int8".into(),
+            Type::Int16 => "Int16".into(),
+            Type::Int32 => "Int32".into(),
+            Type::Byte => "Byte".into(),
+            Type::UInt16 => "UInt16".into(),
+            Type::UInt32 => "UInt32".into(),
+            Type::UInt64 => "UInt64".into(),
             Type::Float => "Float".into(),
+            Type::Float32 => "Float32".into(),
+            Type::Char => "Char".into(),
             Type::Str => "String".into(),
             Type::Unit => "Unit".into(),
             Type::Never => "Never".into(),
@@ -113,6 +309,73 @@ impl Type {
             other => other.clone(),
         }
     }
+
+    /// The builtin scalar type with this name, if any. `Int64`,
+    /// `Float64` and `UInt8` are alias names for `Int`, `Float`
+    /// and `Byte`.
+    pub fn from_name(name: &str) -> Option<Type> {
+        Some(match name {
+            "Bool" => Type::Bool,
+            "Int" | "Int64" => Type::Int,
+            "Int8" => Type::Int8,
+            "Int16" => Type::Int16,
+            "Int32" => Type::Int32,
+            "Byte" | "UInt8" => Type::Byte,
+            "UInt16" => Type::UInt16,
+            "UInt32" => Type::UInt32,
+            "UInt64" => Type::UInt64,
+            "Float" | "Float64" => Type::Float,
+            "Float32" => Type::Float32,
+            "Char" => Type::Char,
+            "String" => Type::Str,
+            "Unit" => Type::Unit,
+            _ => return None,
+        })
+    }
+
+    pub fn is_integer(&self) -> bool {
+        matches!(
+            self,
+            Type::Int
+                | Type::Int8
+                | Type::Int16
+                | Type::Int32
+                | Type::Byte
+                | Type::UInt16
+                | Type::UInt32
+                | Type::UInt64
+        )
+    }
+    pub fn is_signed_int(&self) -> bool {
+        matches!(self, Type::Int | Type::Int8 | Type::Int16 | Type::Int32)
+    }
+    pub fn is_float(&self) -> bool {
+        matches!(self, Type::Float | Type::Float32)
+    }
+    /// Integer or float (not Char/Bool): arithmetic operands and
+    /// conversion sources/targets.
+    pub fn is_numeric(&self) -> bool {
+        self.is_integer() || self.is_float()
+    }
+    /// Bit width of an integer type.
+    pub fn int_bits(&self) -> Option<u32> {
+        Some(match self {
+            Type::Int8 | Type::Byte => 8,
+            Type::Int16 | Type::UInt16 => 16,
+            Type::Int32 | Type::UInt32 => 32,
+            Type::Int | Type::UInt64 => 64,
+            _ => return None,
+        })
+    }
+    /// Inclusive value range of an integer type, as i128.
+    pub fn int_range(&self) -> Option<(i128, i128)> {
+        let bits = self.int_bits()?;
+        if self.is_signed_int() {
+            Some((-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1))
+        } else {
+            Some((0, (1i128 << bits) - 1))
+        }
+    }
 }
 
 /// Injective encoding of a type for synthesized names. Synthesized
@@ -127,7 +390,16 @@ pub fn type_code(ty: &Type) -> String {
     match ty {
         Type::Bool => "Bool".into(),
         Type::Int => "Int".into(),
+        Type::Int8 => "Int8".into(),
+        Type::Int16 => "Int16".into(),
+        Type::Int32 => "Int32".into(),
+        Type::Byte => "Byte".into(),
+        Type::UInt16 => "UInt16".into(),
+        Type::UInt32 => "UInt32".into(),
+        Type::UInt64 => "UInt64".into(),
         Type::Float => "Float".into(),
+        Type::Float32 => "Float32".into(),
+        Type::Char => "Char".into(),
         Type::Str => "String".into(),
         Type::Unit => "Unit".into(),
         Type::Never => "Never".into(),
@@ -388,7 +660,21 @@ impl Checker {
         let mut seen: HashSet<String> = HashSet::new();
         while let Some(t) = work.pop() {
             match t {
-                Type::Bool | Type::Int | Type::Float | Type::Unit | Type::Never | Type::Error => {}
+                Type::Bool
+                | Type::Int
+                | Type::Int8
+                | Type::Int16
+                | Type::Int32
+                | Type::Byte
+                | Type::UInt16
+                | Type::UInt32
+                | Type::UInt64
+                | Type::Float
+                | Type::Float32
+                | Type::Char
+                | Type::Unit
+                | Type::Never
+                | Type::Error => {}
                 // Shared references copy; `&mut` moves (two live
                 // `&mut` to one place must never exist).
                 Type::Ref(false, _) => {}
@@ -510,7 +796,16 @@ impl Checker {
             Type::Named(n) => Some(n.split('$').next().unwrap_or(n).to_string()),
             Type::Str => Some("String".into()),
             Type::Int => Some("Int".into()),
+            Type::Int8 => Some("Int8".into()),
+            Type::Int16 => Some("Int16".into()),
+            Type::Int32 => Some("Int32".into()),
+            Type::Byte => Some("Byte".into()),
+            Type::UInt16 => Some("UInt16".into()),
+            Type::UInt32 => Some("UInt32".into()),
+            Type::UInt64 => Some("UInt64".into()),
             Type::Float => Some("Float".into()),
+            Type::Float32 => Some("Float32".into()),
+            Type::Char => Some("Char".into()),
             Type::Bool => Some("Bool".into()),
             Type::List(_) => Some("List".into()),
             Type::Option(_) => Some("Option".into()),
@@ -634,11 +929,9 @@ impl Checker {
 
     fn resolve_named(&mut self, name: &str, span: Span) -> Type {
         match name {
-            "Bool" => Type::Bool,
-            "Int" => Type::Int,
-            "Float" => Type::Float,
-            "String" => Type::Str,
-            "Unit" => Type::Unit,
+            "Bool" | "Int" | "Int64" | "Int8" | "Int16" | "Int32" | "Byte" | "UInt8" | "UInt16"
+            | "UInt32" | "UInt64" | "Float" | "Float64" | "Float32" | "Char" | "String"
+            | "Unit" => Type::from_name(name).expect("builtin scalar"),
             "CancelToken" => self.cancel_token_type(),
             "Generator" => {
                 self.err(
@@ -1077,11 +1370,9 @@ impl Checker {
     fn resolve_type_clone_params(&self, te: &TypeExpr, extra_params: &[String]) -> Option<Type> {
         match te {
             TypeExpr::Named(name, _) => match name.as_str() {
-                "Bool" => Some(Type::Bool),
-                "Int" => Some(Type::Int),
-                "Float" => Some(Type::Float),
-                "String" => Some(Type::Str),
-                "Unit" => Some(Type::Unit),
+                "Bool" | "Int" | "Int64" | "Int8" | "Int16" | "Int32" | "Byte" | "UInt8"
+                | "UInt16" | "UInt32" | "UInt64" | "Float" | "Float64" | "Float32" | "Char"
+                | "String" | "Unit" => Type::from_name(name),
                 "CancelToken" => Some(Type::Named("CancelToken".to_string())),
                 "Self" => self.current_impl.as_ref().and_then(|owner| {
                     if owner == "Self" {
@@ -1193,6 +1484,7 @@ impl Checker {
         match &e.kind {
             ExprKind::Int(_) => Some(Type::Int),
             ExprKind::Float(_) => Some(Type::Float),
+            ExprKind::Num(v) => Some(num_value_type(*v)),
             ExprKind::Str(_) => Some(Type::Str),
             ExprKind::Bool(_) => Some(Type::Bool),
             ExprKind::Name(n) => self
@@ -1258,7 +1550,7 @@ impl Checker {
                     .map(|t| Type::Ref(true, Box::new(t.deref()))),
                 UnOp::Neg => self.guess_type(inner).map(|t| t.deref()),
                 UnOp::Not => Some(Type::Bool),
-                UnOp::BitNot => Some(Type::Int),
+                UnOp::BitNot => self.guess_type(inner).map(|t| t.deref()),
             },
             ExprKind::Binary(op, lhs, rhs) => match op {
                 BinOp::And
@@ -1391,6 +1683,15 @@ impl Checker {
                         "tcp_connect" | "tcp_listen" | "tcp_accept" | "arg_count" | "time_ms"
                         | "toInt" => Some(Type::Int),
                         "toFloat" => Some(Type::Float),
+                        "toInt8" => Some(Type::Int8),
+                        "toInt16" => Some(Type::Int16),
+                        "toInt32" => Some(Type::Int32),
+                        "toByte" => Some(Type::Byte),
+                        "toUInt16" => Some(Type::UInt16),
+                        "toUInt32" => Some(Type::UInt32),
+                        "toUInt64" => Some(Type::UInt64),
+                        "toFloat32" => Some(Type::Float32),
+                        "toChar" => Some(Type::Char),
                         "env" => Some(Type::Option(Box::new(Type::Str))),
                         "spawn" => {
                             let t = self.guess_type(args.first()?)?;
@@ -1442,6 +1743,11 @@ impl Checker {
             return None;
         }
         let (owner, variant) = (&parts[0], &parts[1]);
+        if args.is_empty() {
+            if let Some((ty, _)) = associated_const(owner, variant) {
+                return Some(ty);
+            }
+        }
         match (owner.as_str(), variant.as_str()) {
             ("Option", "Some") => self
                 .guess_type(args.first()?)
@@ -1610,14 +1916,26 @@ impl Checker {
             | (Type::Str, "upper")
             | (Type::Str, "lower")
             | (Type::Str, "repeat") => Some(Type::Str),
-            _ => None,
+            (other, _) => num_method(method).and_then(|m| num_method_ret(other, m)),
         }
     }
 
     pub fn check_program(&mut self, prog: &Program) -> Vec<Diagnostic> {
         const RESERVED_TYPES: &[&str] = &[
             "Int",
+            "Int64",
+            "Int8",
+            "Int16",
+            "Int32",
+            "Byte",
+            "UInt8",
+            "UInt16",
+            "UInt32",
+            "UInt64",
             "Float",
+            "Float64",
+            "Float32",
+            "Char",
             "Bool",
             "String",
             "Unit",
@@ -1654,6 +1972,15 @@ impl Checker {
             "exit",
             "toFloat",
             "toInt",
+            "toInt8",
+            "toInt16",
+            "toInt32",
+            "toByte",
+            "toUInt16",
+            "toUInt32",
+            "toUInt64",
+            "toFloat32",
+            "toChar",
             "input",
             "time_ms",
             "env",
@@ -2078,7 +2405,16 @@ impl Checker {
                     }
                     Some(Type::Str)
                     | Some(Type::Int)
+                    | Some(Type::Int8)
+                    | Some(Type::Int16)
+                    | Some(Type::Int32)
+                    | Some(Type::Byte)
+                    | Some(Type::UInt16)
+                    | Some(Type::UInt32)
+                    | Some(Type::UInt64)
                     | Some(Type::Float)
+                    | Some(Type::Float32)
+                    | Some(Type::Char)
                     | Some(Type::Bool)
                     | Some(Type::List(_))
                     | Some(Type::Option(_))
@@ -2108,7 +2444,16 @@ impl Checker {
         const BUILTIN_OWNERS: &[&str] = &[
             "String",
             "Int",
+            "Int8",
+            "Int16",
+            "Int32",
+            "Byte",
+            "UInt16",
+            "UInt32",
+            "UInt64",
             "Float",
+            "Float32",
+            "Char",
             "Bool",
             "List",
             "Option",
@@ -2229,6 +2574,8 @@ impl Checker {
                     "next" | "take" | "collect" | "close" | "is_closed"
                 ),
                 "CancelToken" => matches!(m.name.as_str(), "cancel" | "is_cancelled"),
+                "Int" | "Int8" | "Int16" | "Int32" | "Byte" | "UInt16" | "UInt32" | "UInt64"
+                | "Float" | "Float32" | "Char" => num_method(&m.name).is_some(),
                 _ => false,
             };
             if builtin_collision {
@@ -2589,6 +2936,7 @@ impl Checker {
         match &e.kind {
             ExprKind::Int(_)
             | ExprKind::Float(_)
+            | ExprKind::Num(_)
             | ExprKind::Str(_)
             | ExprKind::Bool(_)
             | ExprKind::Qualified(_) => {}
@@ -3617,12 +3965,10 @@ impl Checker {
                 if let Some(op) = compound {
                     let base = place_ty.deref();
                     let ok = match op {
-                        BinOp::Add => matches!(base, Type::Int | Type::Float | Type::Str),
-                        BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
-                            matches!(base, Type::Int | Type::Float)
-                        }
+                        BinOp::Add => base.is_numeric() || base == Type::Str,
+                        BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => base.is_numeric(),
                         BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
-                            base == Type::Int
+                            base.is_integer()
                         }
                         _ => false,
                     };
@@ -3780,10 +4126,20 @@ impl Checker {
                 body,
                 label,
             } => {
-                let ft = self.check_expr(from, Some(&Type::Int));
-                self.expect_type(from.span, &Type::Int, &ft, "range start");
-                let tt = self.check_expr(to, Some(&Type::Int));
-                self.expect_type(to.span, &Type::Int, &tt, "range end");
+                let ft = self.check_expr(from, None).deref();
+                if !ft.is_integer() && ft != Type::Error {
+                    self.err(
+                        from.span,
+                        "E102",
+                        format!(
+                            "range start must be an integer type, found {}",
+                            ft.display()
+                        ),
+                    );
+                }
+                let tt = self.check_expr(to, Some(&ft));
+                self.expect_type(to.span, &ft, &tt, "range end");
+                let var_ty = if ft.is_integer() { ft } else { Type::Int };
                 self.loop_depth += 1;
                 self.push_loop_label(label, *span);
                 for pass in 0..2 {
@@ -3791,7 +4147,7 @@ impl Checker {
                     self.declare(
                         name,
                         VarInfo {
-                            ty: Type::Int,
+                            ty: var_ty.clone(),
                             mutable: false,
                             moved: false,
                             borrow_of: Vec::new(),
@@ -4386,6 +4742,7 @@ impl Checker {
         match &e.kind {
             ExprKind::Int(_) => Type::Int,
             ExprKind::Float(_) => Type::Float,
+            ExprKind::Num(v) => num_value_type(*v),
             ExprKind::Str(_) => Type::Str,
             ExprKind::Bool(_) => Type::Bool,
             ExprKind::Name(name) => {
@@ -4929,16 +5286,30 @@ impl Checker {
         match op {
             UnOp::Neg => {
                 let t = self.check_expr_borrowed(inner).deref();
-                if t != Type::Int && t != Type::Float && t != Type::Error {
-                    self.err(span, "E102", format!("cannot negate {}", t.display()));
+                if !t.is_signed_int() && !t.is_float() && t != Type::Error {
+                    self.err(
+                        span,
+                        "E102",
+                        format!(
+                            "cannot negate {}; negation needs a signed integer or float (use `wrapping_neg()` on unsigned values)",
+                            t.display()
+                        ),
+                    );
                     return Type::Error;
                 }
                 t
             }
             UnOp::BitNot => {
-                let t = self.check_expr_borrowed(inner);
-                self.expect_type(inner.span, &Type::Int, &t, "`~` operand");
-                Type::Int
+                let t = self.check_expr_borrowed(inner).deref();
+                if !t.is_integer() && t != Type::Error {
+                    self.err(
+                        span,
+                        "E102",
+                        format!("`~` needs an integer operand, found {}", t.display()),
+                    );
+                    return Type::Error;
+                }
+                t
             }
             UnOp::Not => {
                 let t = self.check_expr_borrowed(inner);
@@ -5019,18 +5390,17 @@ impl Checker {
                         format!("cannot compare {} with {}", ld.display(), rd.display()),
                     );
                 }
-                match ld {
-                    Type::Bool
-                    | Type::Int
-                    | Type::Float
-                    | Type::Str
-                    | Type::Error
-                    | Type::Param(_) => {}
-                    other => self.err(
+                if !(ld.is_numeric()
+                    || matches!(
+                        ld,
+                        Type::Bool | Type::Str | Type::Char | Type::Error | Type::Param(_)
+                    ))
+                {
+                    self.err(
                         span,
                         "E102",
-                        format!("{} does not support equality in MVP", other.display()),
-                    ),
+                        format!("{} does not support equality", ld.display()),
+                    );
                 }
                 Type::Bool
             }
@@ -5045,9 +5415,10 @@ impl Checker {
                         format!("cannot compare {} with {}", ld.display(), rd.display()),
                     );
                 }
-                match ld {
-                    Type::Int | Type::Float | Type::Str | Type::Error | Type::Param(_) => {}
-                    other => self.err(span, "E102", format!("{} is not ordered", other.display())),
+                if !(ld.is_numeric()
+                    || matches!(ld, Type::Str | Type::Char | Type::Error | Type::Param(_)))
+                {
+                    self.err(span, "E102", format!("{} is not ordered", ld.display()));
                 }
                 Type::Bool
             }
@@ -5077,11 +5448,16 @@ impl Checker {
                     return Type::Str;
                 }
                 if lt != rt && lt != Type::Error && rt != Type::Error {
+                    let hint = if lt.is_numeric() && rt.is_numeric() {
+                        "; YEV has no implicit numeric conversions, convert explicitly (toInt/toInt32/toFloat/...)"
+                    } else {
+                        ""
+                    };
                     self.err(
                         span,
                         "E102",
                         format!(
-                            "operator `{}` needs matching types, found {} and {}",
+                            "operator `{}` needs matching types, found {} and {}{hint}",
                             op.symbol(),
                             lt.display(),
                             rt.display()
@@ -5092,35 +5468,35 @@ impl Checker {
                 if matches!(
                     op,
                     BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr
-                ) && lt != Type::Int
+                ) && !lt.is_integer()
                     && lt != Type::Error
                 {
                     self.err(
                         span,
                         "E102",
                         format!(
-                            "operator `{}` needs Int operands, found {}",
+                            "operator `{}` needs integer operands, found {}",
                             op.symbol(),
                             lt.display()
                         ),
                     );
                     return Type::Error;
                 }
-                match lt {
-                    Type::Int | Type::Float => lt,
-                    Type::Error => Type::Error,
-                    other => {
-                        self.err(
-                            span,
-                            "E102",
-                            format!(
-                                "operator `{}` not defined for {}",
-                                op.symbol(),
-                                other.display()
-                            ),
-                        );
-                        Type::Error
-                    }
+                if lt.is_numeric() {
+                    lt
+                } else if lt == Type::Error {
+                    Type::Error
+                } else {
+                    self.err(
+                        span,
+                        "E102",
+                        format!(
+                            "operator `{}` not defined for {}",
+                            op.symbol(),
+                            lt.display()
+                        ),
+                    );
+                    Type::Error
                 }
             }
         }
@@ -5143,6 +5519,20 @@ impl Checker {
         }
         self.check_simultaneous_borrows(span, &args.iter().collect::<Vec<_>>());
         let (owner, variant) = (&parts[0], &parts[1]);
+        // Builtin associated constants: `Int32::MAX`, `Float::NAN`.
+        if let Some((ty, _)) = associated_const(owner, variant) {
+            if !args.is_empty() {
+                self.err(
+                    span,
+                    "E102",
+                    format!("`{owner}::{variant}` is a constant, not a function"),
+                );
+                for a in args {
+                    self.check_expr(a, None);
+                }
+            }
+            return ty;
+        }
         match (owner.as_str(), variant.as_str()) {
             ("Option", "Some") => {
                 let inner_expected = match expected {
@@ -6005,14 +6395,15 @@ impl Checker {
                         self.err(span, "E102", "`to_string` takes exactly one argument");
                     }
                     for arg in args {
-                        let t = self.check_expr_borrowed(arg);
-                        match t.deref() {
-                            Type::Str | Type::Int | Type::Float | Type::Bool | Type::Error => {}
-                            other => self.err(
+                        let t = self.check_expr_borrowed(arg).deref();
+                        if !(t.is_numeric()
+                            || matches!(t, Type::Str | Type::Bool | Type::Char | Type::Error))
+                        {
+                            self.err(
                                 arg.span,
                                 "E102",
-                                format!("`to_string` cannot convert {}", other.display()),
-                            ),
+                                format!("`to_string` cannot convert {}", t.display()),
+                            );
                         }
                     }
                     return Type::Str;
@@ -6022,14 +6413,15 @@ impl Checker {
                         self.err(span, "E102", format!("`{name}` takes exactly one argument"));
                     }
                     for arg in args {
-                        let t = self.check_expr_borrowed(arg);
-                        match t.deref() {
-                            Type::Str | Type::Int | Type::Float | Type::Bool | Type::Error => {}
-                            other => self.err(
+                        let t = self.check_expr_borrowed(arg).deref();
+                        if !(t.is_numeric()
+                            || matches!(t, Type::Str | Type::Bool | Type::Char | Type::Error))
+                        {
+                            self.err(
                                 arg.span,
                                 "E102",
-                                format!("`{name}` cannot print {}", other.display()),
-                            ),
+                                format!("`{name}` cannot print {}", t.display()),
+                            );
                         }
                     }
                     return Type::Unit;
@@ -6127,23 +6519,26 @@ impl Checker {
                     }
                     return Type::Never;
                 }
-                "toFloat" => {
+                _ if conversion_target(name).is_some() => {
+                    let target = conversion_target(name).expect("checked");
                     if args.len() != 1 {
-                        self.err(span, "E102", "`toFloat` takes exactly one argument");
+                        self.err(span, "E102", format!("`{name}` takes exactly one argument"));
                     }
                     for arg in args {
-                        self.check_arg(arg, &Type::Int);
+                        let t = self.check_expr_borrowed(arg);
+                        if !conversion_allowed(&t, &target) && t.deref() != Type::Error {
+                            self.err(
+                                arg.span,
+                                "E102",
+                                format!(
+                                    "cannot convert {} to {} with `{name}`",
+                                    t.deref().display(),
+                                    target.display()
+                                ),
+                            );
+                        }
                     }
-                    return Type::Float;
-                }
-                "toInt" => {
-                    if args.len() != 1 {
-                        self.err(span, "E102", "`toInt` takes exactly one argument");
-                    }
-                    for arg in args {
-                        self.check_arg(arg, &Type::Float);
-                    }
-                    return Type::Int;
+                    return target;
                 }
                 "input" | "time_ms" => {
                     if !args.is_empty() {
@@ -7101,6 +7496,44 @@ impl Checker {
                 }
                 Type::Int
             }
+            (other, _) if num_method(method).is_some() => {
+                let m = num_method(method).expect("guarded");
+                match num_method_ret(other, m) {
+                    Some(ret) => {
+                        if num_method_takes_arg(m) {
+                            if args.len() != 1 {
+                                self.err(
+                                    span,
+                                    "E102",
+                                    format!("`{method}` takes exactly one argument"),
+                                );
+                            }
+                            for arg in args {
+                                self.check_arg(arg, other);
+                            }
+                        } else {
+                            if !args.is_empty() {
+                                self.err(span, "E102", format!("`{method}` takes no arguments"));
+                                for arg in args {
+                                    self.check_expr(arg, None);
+                                }
+                            }
+                        }
+                        ret
+                    }
+                    None => {
+                        self.err(
+                            span,
+                            "E101",
+                            format!("{} has no method `{method}`", other.display()),
+                        );
+                        for arg in args {
+                            self.check_expr(arg, None);
+                        }
+                        Type::Error
+                    }
+                }
+            }
             (Type::Error, _) => {
                 for arg in args {
                     self.check_expr(arg, None);
@@ -7139,6 +7572,7 @@ impl Checker {
             Pattern::Literal(lit) => {
                 let lt = match lit {
                     LitPat::Int(_) => Type::Int,
+                    LitPat::Num(v) => num_value_type(*v),
                     LitPat::Str(_) => Type::Str,
                     LitPat::Bool(_) => Type::Bool,
                 };
@@ -7237,19 +7671,50 @@ impl Checker {
                 ),
             },
             Pattern::Range { lo, hi, inclusive } => {
-                if *st != Type::Int && *st != Type::Error {
+                if !st.is_integer() && *st != Type::Error {
                     self.err(
                         span,
                         "E102",
-                        format!("range pattern can only match `Int`, found {}", st.display()),
+                        format!(
+                            "range pattern can only match an integer type, found {}",
+                            st.display()
+                        ),
                     );
+                }
+                for bound in [lo, hi].into_iter().flatten() {
+                    if let Some(sfx) = bound.suffix {
+                        let bt = Type::from_name(sfx.type_name()).expect("suffix type");
+                        if bt != *st && *st != Type::Error {
+                            self.err(
+                                span,
+                                "E102",
+                                format!(
+                                    "range pattern bound type {} does not match scrutinee {}",
+                                    bt.display(),
+                                    st.display()
+                                ),
+                            );
+                        }
+                    } else if let Some((min, max)) = st.int_range() {
+                        if bound.value < min || bound.value > max {
+                            self.err(
+                                span,
+                                "E102",
+                                format!(
+                                    "range pattern bound {} is out of range for {}",
+                                    bound.value,
+                                    st.display()
+                                ),
+                            );
+                        }
+                    }
                 }
                 let empty = match (lo, hi) {
                     (Some(lo), Some(hi)) => {
                         if *inclusive {
-                            lo > hi
+                            lo.value > hi.value
                         } else {
-                            lo >= hi
+                            lo.value >= hi.value
                         }
                     }
                     _ => false,
@@ -7257,9 +7722,9 @@ impl Checker {
                 if empty {
                     let text = format!(
                         "{}..{}{}",
-                        lo.map(|n| n.to_string()).unwrap_or_default(),
+                        lo.map(|b| b.value.to_string()).unwrap_or_default(),
                         if *inclusive { "=" } else { "" },
-                        hi.map(|n| n.to_string()).unwrap_or_default()
+                        hi.map(|b| b.value.to_string()).unwrap_or_default()
                     );
                     self.err(
                         span,
@@ -7479,8 +7944,8 @@ impl Checker {
                 self.expect_type(guard.span, &Type::Bool, &gt, "match guard");
                 covered = covered_before;
                 has_wildcard = wild_before;
-            } else if st == Type::Int {
-                collect_int_intervals(&arm.pattern, &mut int_intervals);
+            } else if let Some((min, max)) = st.int_range() {
+                collect_int_intervals(&arm.pattern, min, max, &mut int_intervals);
             }
             guard_state = self.snapshot_moved();
             let arm_ty = match &arm.body {
@@ -7516,8 +7981,11 @@ impl Checker {
                         if !(covered.contains("Bool(true)") && covered.contains("Bool(false)")) {
                             self.err(span, "E103", "non-exhaustive match on Bool");
                         }
-                    } else if st == Type::Int && int_intervals_cover_all(&int_intervals) {
-                        // Range/literal arms jointly cover every Int.
+                    } else if st
+                        .int_range()
+                        .is_some_and(|(min, max)| int_intervals_cover_all(&int_intervals, min, max))
+                    {
+                        // Range/literal arms jointly cover the type.
                     } else if st != Type::Error {
                         self.err(
                             span,
@@ -7547,20 +8015,26 @@ pub fn root_name(e: &Expr) -> Option<String> {
     }
 }
 
-/// Closed integer intervals a pattern matches, for `Int`
+/// Closed integer intervals a pattern matches, for integer
 /// exhaustiveness: literals, ranges, or-patterns and `@`
 /// contribute; anything else contributes nothing (it is
 /// either a binding/wildcard, already tracked, or ill-typed).
-/// `i128` bounds keep `..=i64::MAX` arithmetic overflow-free.
-fn collect_int_intervals(p: &Pattern, out: &mut Vec<(i128, i128)>) {
+/// Open range ends clamp to the scrutinee type's `min`/`max`;
+/// `i128` bounds keep `..=MAX` arithmetic overflow-free.
+fn collect_int_intervals(p: &Pattern, min: i128, max: i128, out: &mut Vec<(i128, i128)>) {
     match p {
         Pattern::Literal(LitPat::Int(n)) => out.push((*n as i128, *n as i128)),
+        Pattern::Literal(LitPat::Num(v)) => {
+            if let Some(n) = v.int_value() {
+                out.push((n, n));
+            }
+        }
         Pattern::Range { lo, hi, inclusive } => {
-            let start = lo.map(|n| n as i128).unwrap_or(i64::MIN as i128);
+            let start = lo.map(|b| b.value).unwrap_or(min);
             let end = match hi {
-                Some(n) if *inclusive => *n as i128,
-                Some(n) => *n as i128 - 1,
-                None => i64::MAX as i128,
+                Some(b) if *inclusive => b.value,
+                Some(b) => b.value - 1,
+                None => max,
             };
             if start <= end {
                 out.push((start, end));
@@ -7568,29 +8042,29 @@ fn collect_int_intervals(p: &Pattern, out: &mut Vec<(i128, i128)>) {
         }
         Pattern::Or(alts) => {
             for alt in alts {
-                collect_int_intervals(alt, out);
+                collect_int_intervals(alt, min, max, out);
             }
         }
-        Pattern::At(_, inner) => collect_int_intervals(inner, out),
+        Pattern::At(_, inner) => collect_int_intervals(inner, min, max, out),
         _ => {}
     }
 }
 
-/// Do these closed intervals jointly cover every `Int`?
-fn int_intervals_cover_all(intervals: &[(i128, i128)]) -> bool {
+/// Do these closed intervals jointly cover `min..=max`?
+fn int_intervals_cover_all(intervals: &[(i128, i128)], min: i128, max: i128) -> bool {
     let mut sorted: Vec<(i128, i128)> = intervals.to_vec();
     sorted.sort();
-    let mut next = i64::MIN as i128;
+    let mut next = min;
     for (start, end) in sorted {
         if start > next {
             return false;
         }
         next = next.max(end + 1);
-        if next > i64::MAX as i128 {
+        if next > max {
             return true;
         }
     }
-    next > i64::MAX as i128
+    next > max
 }
 
 fn pattern_bound_names(p: &Pattern, out: &mut HashSet<String>) {

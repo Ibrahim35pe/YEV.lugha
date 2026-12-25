@@ -392,12 +392,13 @@ def main():
              None),
             ("truncated no eoi", good[:-2], None),
             ("truncated last byte", good[:-1], None),
-            ("progressive", encode_pillow(
-                make_rgb(32, 24), quality=90, progressive=True),
-             "progressive"),
+            # SOF2 mutated onto a sequential scan: the scan
+            # parameters (Ss=0, Se=63) are invalid for a
+            # progressive DC scan. Progressive decoding
+            # itself is covered by tests/jpeg_progressive/.
             ("sof2 mutated",
              good[:sof_at + 1] + b"\xc2" + good[sof_at + 2:],
-             "progressive"),
+             "Se = 0"),
             ("sof3 lossless mutated",
              good[:sof_at + 1] + b"\xc3" + good[sof_at + 2:],
              "lossless"),

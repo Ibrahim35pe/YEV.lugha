@@ -1,3 +1,4 @@
+use crate::ast::{NumSuffix, NumValue};
 use crate::diag::{Diagnostic, Span};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -5,6 +6,14 @@ pub enum Tok {
     Ident(String),
     Int(i64),
     Float(f64),
+    /// Suffixed numeric literal (`42i32`, `1.5f32`) or a
+    /// character/byte literal (`'a'`, `b'a'`).
+    Num(NumValue),
+    /// Magnitude of a signed type's minimum (`128i8`,
+    /// `9223372036854775808`): only valid directly after a unary
+    /// minus or as a negated pattern bound, where the parser
+    /// folds it to the minimum value. Bare use is an error.
+    IntMag(i128, NumSuffix),
     Str(String),
     Interp(Vec<InterpPart>),
     // keywords
@@ -93,6 +102,8 @@ impl Tok {
             Tok::Ident(s) => format!("identifier `{s}`"),
             Tok::Int(n) => format!("integer `{n}`"),
             Tok::Float(n) => format!("float `{n}`"),
+            Tok::Num(v) => format!("literal `{}`", v.render()),
+            Tok::IntMag(n, sfx) => format!("integer `{n}{}`", sfx.text()),
             Tok::Str(_) => "string literal".into(),
             Tok::Eof => "end of file".into(),
             other => format!("`{}`", other.symbol()),
@@ -195,6 +206,112 @@ pub struct Token {
 }
 
 const RESERVED_LATER: &[&str] = &["module", "pub", "unsafe", "throws", "try"];
+
+/// Numeric literal suffixes, longest first so `i16` wins over a
+/// hypothetical shorter match.
+const SUFFIXES: &[(&str, NumSuffix)] = &[
+    ("i16", NumSuffix::I16),
+    ("i32", NumSuffix::I32),
+    ("i64", NumSuffix::I64),
+    ("u16", NumSuffix::U16),
+    ("u32", NumSuffix::U32),
+    ("u64", NumSuffix::U64),
+    ("f32", NumSuffix::F32),
+    ("f64", NumSuffix::F64),
+    ("i8", NumSuffix::I8),
+    ("u8", NumSuffix::U8),
+];
+
+/// Split a trailing integer suffix off a radix literal's digit
+/// run (`FFu8` -> (`FF`, U8)). Suffixes start with `i`/`u`, which
+/// are never radix digits, so the split is unambiguous; a run
+/// with no valid suffix is returned whole for digit validation.
+fn split_radix_suffix(s: &str) -> (&str, Option<NumSuffix>) {
+    for (text, sfx) in SUFFIXES {
+        if sfx.is_float() {
+            continue;
+        }
+        if let Some(prefix) = s.strip_suffix(text) {
+            if !prefix.is_empty()
+                && prefix
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !prefix.ends_with('_')
+            {
+                return (prefix, Some(*sfx));
+            }
+        }
+    }
+    (s, None)
+}
+
+/// Build the token for an integer literal magnitude with an
+/// optional suffix, range-checking against the target type.
+/// The magnitude of a signed minimum becomes `Tok::IntMag` for
+/// the parser to fold after a unary minus.
+fn int_token(magnitude: i128, suffix: Option<NumSuffix>, text: &str) -> Result<Tok, String> {
+    let sfx = suffix.unwrap_or(NumSuffix::I64);
+    let (min, max) = sfx.int_range().expect("integer suffix");
+    if magnitude > max {
+        if min < 0 && magnitude == -min {
+            return Ok(Tok::IntMag(magnitude, sfx));
+        }
+        return Err(format!(
+            "integer literal `{text}` is out of range for {}",
+            sfx.type_name()
+        ));
+    }
+    let v = magnitude;
+    Ok(match sfx {
+        NumSuffix::I64 => Tok::Int(v as i64),
+        NumSuffix::I8 => Tok::Num(NumValue::Int8(v as i8)),
+        NumSuffix::I16 => Tok::Num(NumValue::Int16(v as i16)),
+        NumSuffix::I32 => Tok::Num(NumValue::Int32(v as i32)),
+        NumSuffix::U8 => Tok::Num(NumValue::Byte(v as u8)),
+        NumSuffix::U16 => Tok::Num(NumValue::UInt16(v as u16)),
+        NumSuffix::U32 => Tok::Num(NumValue::UInt32(v as u32)),
+        NumSuffix::U64 => Tok::Num(NumValue::UInt64(v as u64)),
+        NumSuffix::F32 | NumSuffix::F64 => unreachable!(),
+    })
+}
+
+/// Parse the `{XXXX}` part of a `\u{...}` escape. `chars[i]` is
+/// the character after `u`; on success returns the scalar and
+/// the number of characters consumed.
+fn parse_unicode_escape(chars: &[char], i: usize) -> Result<(char, usize), String> {
+    if i >= chars.len() || chars[i] != '{' {
+        return Err("invalid escape sequence `\\u`: write `\\u{1F600}`".into());
+    }
+    let mut j = i + 1;
+    let mut value: u32 = 0;
+    let mut digits = 0;
+    while j < chars.len() && chars[j] != '}' {
+        let Some(d) = chars[j].to_digit(16) else {
+            return Err(format!(
+                "invalid character `{}` in `\\u{{...}}` escape",
+                chars[j]
+            ));
+        };
+        value = value.saturating_mul(16).saturating_add(d);
+        digits += 1;
+        j += 1;
+        if digits > 6 {
+            return Err("`\\u{...}` escape has more than 6 hex digits".into());
+        }
+    }
+    if j >= chars.len() {
+        return Err("unterminated `\\u{...}` escape".into());
+    }
+    if digits == 0 {
+        return Err("`\\u{}` escape has no hex digits".into());
+    }
+    match char::from_u32(value) {
+        Some(c) => Ok((c, j + 1 - i)),
+        None => Err(format!(
+            "`\\u{{{value:x}}}` is not a valid Unicode scalar value"
+        )),
+    }
+}
 
 pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
     let chars: Vec<char> = src.chars().collect();
@@ -337,6 +454,15 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                         't' => text.push('\t'),
                         'r' => text.push('\r'),
                         '0' => text.push('\0'),
+                        'u' => match parse_unicode_escape(&chars, i) {
+                            Ok((ch, used)) => {
+                                for _ in 0..used {
+                                    adv!();
+                                }
+                                text.push(ch);
+                            }
+                            Err(msg) => errors.push(Diagnostic::new(span, "E001", msg)),
+                        },
                         other => errors.push(Diagnostic::new(
                             span,
                             "E001",
@@ -361,6 +487,149 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                     tok: Tok::Interp(parts),
                     span,
                 });
+            }
+            continue;
+        }
+        // character and byte literals: 'a', '\n', '\u{1F600}', b'a', b'\x41'
+        if c == '\'' || (c == 'b' && i + 1 < chars.len() && chars[i + 1] == '\'') {
+            let is_byte = c == 'b';
+            if is_byte {
+                adv!();
+            }
+            adv!(); // opening '
+            let kind = if is_byte { "byte" } else { "character" };
+            let mut value: Option<NumValue> = None;
+            let mut bad = false;
+            if i >= chars.len() || chars[i] == '\n' {
+                errors.push(Diagnostic::new(
+                    span,
+                    "E001",
+                    format!("unterminated {kind} literal"),
+                ));
+                bad = true;
+            } else if chars[i] == '\'' {
+                adv!();
+                errors.push(Diagnostic::new(
+                    span,
+                    "E001",
+                    format!("empty {kind} literal"),
+                ));
+                bad = true;
+            } else if chars[i] == '\\' {
+                adv!();
+                if i >= chars.len() {
+                    errors.push(Diagnostic::new(
+                        span,
+                        "E001",
+                        format!("unterminated {kind} literal"),
+                    ));
+                    bad = true;
+                } else {
+                    let e = adv!();
+                    let simple = match e {
+                        'n' => Some('\n'),
+                        't' => Some('\t'),
+                        'r' => Some('\r'),
+                        '0' => Some('\0'),
+                        '\\' => Some('\\'),
+                        '\'' => Some('\''),
+                        '"' => Some('"'),
+                        _ => None,
+                    };
+                    if let Some(ch) = simple {
+                        value = Some(if is_byte {
+                            NumValue::Byte(ch as u8)
+                        } else {
+                            NumValue::Char(ch)
+                        });
+                    } else if e == 'u' && !is_byte {
+                        match parse_unicode_escape(&chars, i) {
+                            Ok((ch, used)) => {
+                                for _ in 0..used {
+                                    adv!();
+                                }
+                                value = Some(NumValue::Char(ch));
+                            }
+                            Err(msg) => {
+                                errors.push(Diagnostic::new(span, "E001", msg));
+                                bad = true;
+                            }
+                        }
+                    } else if e == 'x' && is_byte {
+                        let hex: String = chars[i..usize::min(i + 2, chars.len())].iter().collect();
+                        if hex.len() == 2 && hex.chars().all(|h| h.is_ascii_hexdigit()) {
+                            adv!();
+                            adv!();
+                            value = Some(NumValue::Byte(
+                                u8::from_str_radix(&hex, 16).expect("2 hex digits"),
+                            ));
+                        } else {
+                            errors.push(Diagnostic::new(
+                                span,
+                                "E001",
+                                "byte literal `\\x` escape needs exactly 2 hex digits, e.g. `b'\\x41'`",
+                            ));
+                            bad = true;
+                        }
+                    } else {
+                        errors.push(Diagnostic::new(
+                            span,
+                            "E001",
+                            format!("invalid escape sequence `\\{e}` in {kind} literal"),
+                        ));
+                        bad = true;
+                    }
+                }
+            } else {
+                let ch = adv!();
+                if is_byte && !ch.is_ascii() {
+                    errors.push(Diagnostic::new(
+                        span,
+                        "E001",
+                        format!(
+                            "byte literal must be ASCII; use a character literal `'{ch}'` for Unicode"
+                        ),
+                    ));
+                    bad = true;
+                } else {
+                    value = Some(if is_byte {
+                        NumValue::Byte(ch as u8)
+                    } else {
+                        NumValue::Char(ch)
+                    });
+                }
+            }
+            if bad {
+                // Consume the rest of the literal so one bad
+                // literal produces one diagnostic.
+                while i < chars.len() && chars[i] != '\'' && chars[i] != '\n' {
+                    adv!();
+                }
+                if i < chars.len() && chars[i] == '\'' {
+                    adv!();
+                }
+            } else if i < chars.len() && chars[i] == '\'' {
+                adv!();
+                if let Some(v) = value {
+                    out.push(Token {
+                        tok: Tok::Num(v),
+                        span,
+                    });
+                }
+            } else {
+                // Consume up to the closing quote so one bad
+                // literal produces one diagnostic.
+                while i < chars.len() && chars[i] != '\'' && chars[i] != '\n' {
+                    adv!();
+                }
+                if i < chars.len() && chars[i] == '\'' {
+                    adv!();
+                }
+                errors.push(Diagnostic::new(
+                    span,
+                    "E001",
+                    format!("{kind} literal must contain exactly one character"),
+                ));
             }
             continue;
         }
@@ -436,7 +705,8 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                 while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
                     s.push(adv!());
                 }
-                let cleaned: String = s.chars().filter(|&ch| ch != '_').collect();
+                let (digits, suffix) = split_radix_suffix(&s);
+                let cleaned: String = digits.chars().filter(|&ch| ch != '_').collect();
                 if cleaned.is_empty() {
                     errors.push(Diagnostic::new(
                         span,
@@ -450,15 +720,18 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                         format!("invalid digit `{bad}` in {kind} literal `{prefix}{s}`"),
                     ));
                 } else {
-                    match i64::from_str_radix(&cleaned, radix) {
-                        Ok(n) => out.push(Token {
-                            tok: Tok::Int(n),
-                            span,
-                        }),
+                    match i128::from_str_radix(&cleaned, radix) {
+                        Ok(n) => match int_token(n, suffix, &format!("{prefix}{s}")) {
+                            Ok(tok) => out.push(Token { tok, span }),
+                            Err(msg) => errors.push(Diagnostic::new(span, "E001", msg)),
+                        },
                         Err(_) => errors.push(Diagnostic::new(
                             span,
                             "E001",
-                            format!("{kind} literal `{prefix}{s}` is out of range for Int"),
+                            format!(
+                                "{kind} literal `{prefix}{s}` is out of range for {}",
+                                suffix.map(|x| x.type_name()).unwrap_or("Int")
+                            ),
                         )),
                     }
                 }
@@ -497,31 +770,130 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                     }
                 }
             }
+            // type suffix: 42i32, 255u8, 1.5f32, 1f32
+            let mut suffix: Option<NumSuffix> = None;
+            if i < chars.len() && chars[i].is_alphabetic() {
+                let rest: String = chars[i..usize::min(i + 8, chars.len())].iter().collect();
+                let mut matched: Option<(&str, NumSuffix)> = None;
+                for (text, sfx) in SUFFIXES {
+                    if rest.starts_with(text) {
+                        let after = i + text.len();
+                        if after >= chars.len()
+                            || !(chars[after].is_alphanumeric() || chars[after] == '_')
+                        {
+                            matched = Some((text, *sfx));
+                            break;
+                        }
+                    }
+                }
+                match matched {
+                    Some((text, sfx)) => {
+                        for _ in 0..text.len() {
+                            adv!();
+                        }
+                        suffix = Some(sfx);
+                    }
+                    None => {
+                        let mut bad = String::new();
+                        while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                            bad.push(adv!());
+                        }
+                        errors.push(Diagnostic::new(
+                            span,
+                            "E001",
+                            format!(
+                                "invalid suffix `{bad}` on numeric literal `{s}`; use i8/i16/i32/i64/u8/u16/u32/u64/f32/f64"
+                            ),
+                        ));
+                        continue;
+                    }
+                }
+            }
             let cleaned: String = s.chars().filter(|&ch| ch != '_').collect();
-            if is_float {
-                match cleaned.parse::<f64>() {
-                    Ok(n) => out.push(Token {
+            let shown = match suffix {
+                Some(sfx) => format!("{s}{}", sfx.text()),
+                None => s.clone(),
+            };
+            match suffix {
+                Some(sfx) if sfx.is_float() => {
+                    // `1f32` / `1e3f64`: an integer-form literal
+                    // with a float suffix is a float literal.
+                    if sfx == NumSuffix::F32 {
+                        match cleaned.parse::<f32>() {
+                            Ok(n) if n.is_finite() => out.push(Token {
+                                tok: Tok::Num(NumValue::Float32(n)),
+                                span,
+                            }),
+                            Ok(_) => errors.push(Diagnostic::new(
+                                span,
+                                "E001",
+                                format!("float literal `{shown}` is out of range for Float32"),
+                            )),
+                            Err(_) => errors.push(Diagnostic::new(
+                                span,
+                                "E001",
+                                format!("invalid float literal `{shown}`"),
+                            )),
+                        }
+                    } else {
+                        match cleaned.parse::<f64>() {
+                            Ok(n) if n.is_finite() => out.push(Token {
+                                tok: Tok::Float(n),
+                                span,
+                            }),
+                            Ok(_) => errors.push(Diagnostic::new(
+                                span,
+                                "E001",
+                                format!("float literal `{shown}` is out of range for Float"),
+                            )),
+                            Err(_) => errors.push(Diagnostic::new(
+                                span,
+                                "E001",
+                                format!("invalid float literal `{shown}`"),
+                            )),
+                        }
+                    }
+                }
+                Some(sfx) if is_float => {
+                    errors.push(Diagnostic::new(
+                        span,
+                        "E001",
+                        format!(
+                            "integer suffix `{}` on float literal `{shown}`; use f32/f64 or drop the fraction",
+                            sfx.text()
+                        ),
+                    ));
+                }
+                _ if is_float => match cleaned.parse::<f64>() {
+                    Ok(n) if n.is_finite() => out.push(Token {
                         tok: Tok::Float(n),
                         span,
                     }),
+                    Ok(_) => errors.push(Diagnostic::new(
+                        span,
+                        "E001",
+                        format!("float literal `{shown}` is out of range for Float"),
+                    )),
                     Err(_) => errors.push(Diagnostic::new(
                         span,
                         "E001",
-                        format!("invalid float literal `{s}`"),
+                        format!("invalid float literal `{shown}`"),
                     )),
-                }
-            } else {
-                match cleaned.parse::<i64>() {
-                    Ok(n) => out.push(Token {
-                        tok: Tok::Int(n),
-                        span,
-                    }),
+                },
+                _ => match cleaned.parse::<i128>() {
+                    Ok(n) => match int_token(n, suffix, &shown) {
+                        Ok(tok) => out.push(Token { tok, span }),
+                        Err(msg) => errors.push(Diagnostic::new(span, "E001", msg)),
+                    },
                     Err(_) => errors.push(Diagnostic::new(
                         span,
                         "E001",
-                        format!("integer literal `{s}` is out of range for Int"),
+                        format!(
+                            "integer literal `{shown}` is out of range for {}",
+                            suffix.map(|x| x.type_name()).unwrap_or("Int")
+                        ),
                     )),
-                }
+                },
             }
             continue;
         }
@@ -553,6 +925,15 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                         't' => s.push('\t'),
                         'r' => s.push('\r'),
                         '0' => s.push('\0'),
+                        'u' => match parse_unicode_escape(&chars, i) {
+                            Ok((ch, used)) => {
+                                for _ in 0..used {
+                                    adv!();
+                                }
+                                s.push(ch);
+                            }
+                            Err(msg) => errors.push(Diagnostic::new(span, "E001", msg)),
+                        },
                         other => errors.push(Diagnostic::new(
                             span,
                             "E001",
@@ -735,5 +1116,30 @@ mod tests {
         assert_eq!(toks[0].tok, Tok::Int(255));
         assert_eq!(toks[1].tok, Tok::Int(1000));
         assert_eq!(toks[2].tok, Tok::Int(10));
+    }
+
+    #[test]
+    fn suffixed_and_char_literals() {
+        let toks = lex("40i32 255u8 0xFFu8 18446744073709551615u64 1.5f32 2f32 'a' b'A'").unwrap();
+        assert_eq!(toks[0].tok, Tok::Num(NumValue::Int32(40)));
+        assert_eq!(toks[1].tok, Tok::Num(NumValue::Byte(255)));
+        assert_eq!(toks[2].tok, Tok::Num(NumValue::Byte(255)));
+        assert_eq!(toks[3].tok, Tok::Num(NumValue::UInt64(u64::MAX)));
+        assert_eq!(toks[4].tok, Tok::Num(NumValue::Float32(1.5)));
+        assert_eq!(toks[5].tok, Tok::Num(NumValue::Float32(2.0)));
+        assert_eq!(toks[6].tok, Tok::Num(NumValue::Char('a')));
+        assert_eq!(toks[7].tok, Tok::Num(NumValue::Byte(65)));
+        // Hex digits that look like a suffix stay hex.
+        let toks = lex("0x1f32").unwrap();
+        assert_eq!(toks[0].tok, Tok::Int(0x1f32));
+        // The signed-minimum magnitude lexes as IntMag; the
+        // parser accepts it only directly after unary minus.
+        let toks = lex("128i8").unwrap();
+        assert_eq!(toks[0].tok, Tok::IntMag(128, NumSuffix::I8));
+        for src in ["256u8", "5i33", "1.5i32", "1e40f32", "''", "'ab'", "b'é'"] {
+            let err = lex(src).unwrap_err();
+            assert_eq!(err[0].code, "E001", "{src}");
+            assert_eq!(err.len(), 1, "{src}: {err:?}");
+        }
     }
 }

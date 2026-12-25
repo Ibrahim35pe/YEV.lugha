@@ -10,11 +10,15 @@
 //   * HKDF extract/expand over HMAC-SHA256 (RFC 5869); the
 //     one-shot form already lives in std/hash.yev as
 //     hash_hkdf_sha256.
+//   * AES-128/192/256 (FIPS 197, encryption direction) and
+//     AES-GCM (NIST SP 800-38D, 96-bit nonces), including the
+//     pinned AES-128-GCM / AES-256-GCM forms TLS 1.3 uses.
 //   * A 16-bit-limb bignum (Knuth Algorithm D division) plus
 //     RSA verification (RSASSA-PKCS1-v1_5 and RSASSA-PSS with
 //     MGF1-SHA256, RFC 8017) and ECDSA verification over NIST
-//     P-256 (FIPS 186-4). Verification only: there is no RSA or
-//     ECDSA signing here, and no AES (so no AES-GCM suite).
+//     P-256 (FIPS 186-4), plus the matching signing paths
+//     (RSA-PSS with caller-supplied salt, ECDSA with RFC 6979
+//     deterministic nonces) for the TLS server.
 //   * crypto_os_random: bytes from the operating system CSPRNG
 //     via the os_random builtin (getrandom(2)). It returns None
 //     when the OS cannot supply the bytes; there is deliberately
@@ -1465,4 +1469,705 @@ fn ecdsa_p256_sha256_verify(qx: &List<Int>, qy: &List<Int>,
     let affine_x = crypto_bn_modmul(&sum.x, &z_inv_sq, &p);
     let v = crypto_bn_mod(&affine_x, &n);
     return crypto_bn_cmp(&v, r) == 0;
+}
+
+// ---------- AES (FIPS 197) and AES-GCM (NIST SP 800-38D) ----------
+//
+// Encryption direction only: GCM uses the forward cipher for
+// both sealing and opening, so no inverse cipher is needed.
+// The S-box is derived from its definition (multiplicative
+// inverse in GF(2^8) followed by the affine transform) rather
+// than embedded as a 256-entry table, so there is no table to
+// transcribe wrongly; the FIPS 197 and SP 800-38D vectors in
+// tests/tls/02_aes_gcm.yev pin the result byte-for-byte.
+// Keys of 16, 24 and 32 bytes are accepted by the generic
+// entry points (AES-128/192/256); TLS uses 16 and 32. GCM
+// nonces must be exactly 12 bytes (96 bits, the form TLS 1.3
+// uses); other nonce lengths are rejected instead of being
+// run through GHASH derivation. GHASH multiplication is the
+// bit-serial form of SP 800-38D section 6.3: simple and
+// auditable, not constant-time (see the header note).
+
+fn crypto_gf_xtime(a: Int) -> Int {
+    var shifted = (a << 1) & 255;
+    if (a & 128) != 0 {
+        shifted = shifted ^ 27;
+    }
+    return shifted;
+}
+fn crypto_gf_mul(a: Int, b: Int) -> Int {
+    var result = 0;
+    var factor = a;
+    var bits = b;
+    var i = 0;
+    while i < 8 {
+        if (bits & 1) != 0 {
+            result = result ^ factor;
+        }
+        factor = crypto_gf_xtime(factor);
+        bits = bits >> 1;
+        i = i + 1;
+    }
+    return result;
+}
+fn crypto_aes_sbox() -> List<Int> {
+    var sbox: List<Int> = [];
+    var value = 0;
+    while value < 256 {
+        // Multiplicative inverse: value^254 in GF(2^8), with
+        // 0 mapped to 0 (FIPS 197 section 5.1.1).
+        var inverse = 0;
+        if value != 0 {
+            var result = 1;
+            var base = value;
+            var exponent = 254;
+            while exponent > 0 {
+                if (exponent & 1) != 0 {
+                    result = crypto_gf_mul(result, base);
+                }
+                base = crypto_gf_mul(base, base);
+                exponent = exponent >> 1;
+            }
+            inverse = result;
+        }
+        var substituted = inverse ^ 99;
+        var rotation = 1;
+        while rotation < 5 {
+            substituted = substituted
+                ^ (((inverse << rotation)
+                    | (inverse >> (8 - rotation))) & 255);
+            rotation = rotation + 1;
+        }
+        sbox.push(substituted & 255);
+        value = value + 1;
+    }
+    return sbox;
+}
+// Expanded round keys: (Nr + 1) * 16 bytes in the same
+// column-major order as the state.
+fn crypto_aes_expand_key(key: &List<Int>,
+        sbox: &List<Int>) -> List<Int> {
+    let nk = key.len() / 4;
+    let rounds = nk + 6;
+    var expanded = crypto_slice(key, 0, key.len());
+    var rcon = 1;
+    var word = nk;
+    while word < 4 * (rounds + 1) {
+        var temp: List<Int> = [
+            expanded[(word - 1) * 4], expanded[(word - 1) * 4 + 1],
+            expanded[(word - 1) * 4 + 2], expanded[(word - 1) * 4 + 3]
+        ];
+        if word % nk == 0 {
+            temp = [sbox[temp[1]] ^ rcon, sbox[temp[2]],
+                sbox[temp[3]], sbox[temp[0]]];
+            rcon = crypto_gf_xtime(rcon);
+        } else if nk > 6 && word % nk == 4 {
+            temp = [sbox[temp[0]], sbox[temp[1]], sbox[temp[2]],
+                sbox[temp[3]]];
+        }
+        var i = 0;
+        while i < 4 {
+            expanded.push(expanded[(word - nk) * 4 + i] ^ temp[i]);
+            i = i + 1;
+        }
+        word = word + 1;
+    }
+    return expanded;
+}
+fn crypto_aes_add_round_key(state: &mut List<Int>,
+        expanded: &List<Int>, round: Int) -> Unit {
+    var i = 0;
+    while i < 16 {
+        state[i] = state[i] ^ expanded[round * 16 + i];
+        i = i + 1;
+    }
+}
+// One AES block encryption under an already-expanded key, so
+// GCM pays the S-box derivation and key schedule once per
+// operation, not once per block.
+fn crypto_aes_encrypt_expanded(expanded: &List<Int>, rounds: Int,
+        sbox: &List<Int>, block: &List<Int>) -> List<Int> {
+    var state = crypto_slice(block, 0, 16);
+    crypto_aes_add_round_key(&mut state, expanded, 0);
+    var round = 1;
+    while round <= rounds {
+        // SubBytes
+        var i = 0;
+        while i < 16 {
+            state[i] = sbox[state[i]];
+            i = i + 1;
+        }
+        // ShiftRows: row r rotates left by r columns. State
+        // index is r + 4 * c (FIPS 197 section 3.4).
+        var shifted = crypto_zeros(16);
+        var row = 0;
+        while row < 4 {
+            var col = 0;
+            while col < 4 {
+                shifted[row + 4 * col]
+                    = state[row + 4 * ((col + row) % 4)];
+                col = col + 1;
+            }
+            row = row + 1;
+        }
+        state = shifted;
+        if round < rounds {
+            // MixColumns
+            var mixed = crypto_zeros(16);
+            var col = 0;
+            while col < 4 {
+                let a0 = state[4 * col];
+                let a1 = state[4 * col + 1];
+                let a2 = state[4 * col + 2];
+                let a3 = state[4 * col + 3];
+                mixed[4 * col] = crypto_gf_mul(a0, 2)
+                    ^ crypto_gf_mul(a1, 3) ^ a2 ^ a3;
+                mixed[4 * col + 1] = a0 ^ crypto_gf_mul(a1, 2)
+                    ^ crypto_gf_mul(a2, 3) ^ a3;
+                mixed[4 * col + 2] = a0 ^ a1
+                    ^ crypto_gf_mul(a2, 2) ^ crypto_gf_mul(a3, 3);
+                mixed[4 * col + 3] = crypto_gf_mul(a0, 3) ^ a1
+                    ^ a2 ^ crypto_gf_mul(a3, 2);
+                col = col + 1;
+            }
+            state = mixed;
+        }
+        crypto_aes_add_round_key(&mut state, expanded, round);
+        round = round + 1;
+    }
+    return state;
+}
+// One AES block encryption. Key 16/24/32 bytes, block 16.
+fn aes_encrypt_block(key: &List<Int>,
+        block: &List<Int>) -> Option<List<Int>> {
+    if (key.len() != 16 && key.len() != 24 && key.len() != 32)
+        || block.len() != 16 || !crypto_bytes_valid(key)
+        || !crypto_bytes_valid(block) {
+        return Option::None;
+    }
+    let sbox = crypto_aes_sbox();
+    let expanded = crypto_aes_expand_key(key, &sbox);
+    return Option::Some(crypto_aes_encrypt_expanded(&expanded,
+        key.len() / 4 + 6, &sbox, block));
+}
+// GHASH multiplication X * H in GF(2^128) with the GCM
+// polynomial (SP 800-38D section 6.3, Algorithm 1).
+fn crypto_ghash_mul(x: &List<Int>, h: &List<Int>) -> List<Int> {
+    var z = crypto_zeros(16);
+    var v = crypto_slice(h, 0, 16);
+    var i = 0;
+    while i < 128 {
+        if ((x[i / 8] >> (7 - i % 8)) & 1) != 0 {
+            var j = 0;
+            while j < 16 {
+                z[j] = z[j] ^ v[j];
+                j = j + 1;
+            }
+        }
+        let lsb = v[15] & 1;
+        var carry = 0;
+        var j = 0;
+        while j < 16 {
+            let next_carry = (v[j] & 1) << 7;
+            v[j] = (v[j] >> 1) | carry;
+            carry = next_carry;
+            j = j + 1;
+        }
+        if lsb != 0 {
+            v[0] = v[0] ^ 225;
+        }
+        i = i + 1;
+    }
+    return z;
+}
+fn crypto_ghash(h: &List<Int>, aad: &List<Int>,
+        ciphertext: &List<Int>) -> List<Int> {
+    var y = crypto_zeros(16);
+    var at = 0;
+    while at < aad.len() {
+        var block = crypto_zeros(16);
+        var i = 0;
+        while i < 16 && at + i < aad.len() {
+            block[i] = aad[at + i];
+            i = i + 1;
+        }
+        var j = 0;
+        while j < 16 {
+            y[j] = y[j] ^ block[j];
+            j = j + 1;
+        }
+        y = crypto_ghash_mul(&y, h);
+        at = at + 16;
+    }
+    at = 0;
+    while at < ciphertext.len() {
+        var block = crypto_zeros(16);
+        var i = 0;
+        while i < 16 && at + i < ciphertext.len() {
+            block[i] = ciphertext[at + i];
+            i = i + 1;
+        }
+        var j = 0;
+        while j < 16 {
+            y[j] = y[j] ^ block[j];
+            j = j + 1;
+        }
+        y = crypto_ghash_mul(&y, h);
+        at = at + 16;
+    }
+    // Length block: bit lengths of AAD and ciphertext as
+    // 64-bit big-endian integers.
+    var lengths = crypto_zeros(16);
+    let aad_bits = aad.len() * 8;
+    let ct_bits = ciphertext.len() * 8;
+    var i = 0;
+    while i < 8 {
+        lengths[7 - i] = (aad_bits >> (i * 8)) & 255;
+        lengths[15 - i] = (ct_bits >> (i * 8)) & 255;
+        i = i + 1;
+    }
+    var j = 0;
+    while j < 16 {
+        y[j] = y[j] ^ lengths[j];
+        j = j + 1;
+    }
+    return crypto_ghash_mul(&y, h);
+}
+// GCM counter-mode encryption starting at inc32(J0); the same
+// operation decrypts. The 32-bit counter must not wrap inside
+// one call (SP 800-38D limits plaintext to 2^39 - 256 bits;
+// this rejects far earlier, at counter wrap).
+fn crypto_gcm_ctr(expanded: &List<Int>, rounds: Int,
+        sbox: &List<Int>, j0: &List<Int>,
+        data: &List<Int>) -> Option<List<Int>> {
+    let blocks = (data.len() + 15) / 16;
+    if blocks > 4294967294 {
+        return Option::None;
+    }
+    var out: List<Int> = [];
+    var counter = crypto_slice(j0, 0, 16);
+    var at = 0;
+    while at < data.len() {
+        // inc32: increment the rightmost 32 bits modulo 2^32.
+        var carry = 1;
+        var i = 15;
+        while i >= 12 && carry != 0 {
+            let total = counter[i] + carry;
+            counter[i] = total & 255;
+            carry = total >> 8;
+            i = i - 1;
+        }
+        let keystream = crypto_aes_encrypt_expanded(expanded,
+            rounds, sbox, &counter);
+        var k = 0;
+        while k < 16 && at + k < data.len() {
+            out.push(data[at + k] ^ keystream[k]);
+            k = k + 1;
+        }
+        at = at + 16;
+    }
+    return Option::Some(out);
+}
+fn crypto_gcm_tag(expanded: &List<Int>, rounds: Int,
+        sbox: &List<Int>, nonce: &List<Int>, aad: &List<Int>,
+        ciphertext: &List<Int>) -> List<Int> {
+    let h = crypto_aes_encrypt_expanded(expanded, rounds, sbox,
+        &crypto_zeros(16));
+    var j0 = crypto_slice(nonce, 0, 12);
+    j0.push(0);
+    j0.push(0);
+    j0.push(0);
+    j0.push(1);
+    let s = crypto_ghash(&h, aad, ciphertext);
+    let mask = crypto_aes_encrypt_expanded(expanded, rounds,
+        sbox, &j0);
+    var tag: List<Int> = [];
+    var i = 0;
+    while i < 16 {
+        tag.push(s[i] ^ mask[i]);
+        i = i + 1;
+    }
+    return tag;
+}
+// Shared GCM setup: validates the key and expands it once.
+// Returns the expanded key, or an empty list on a bad key.
+fn crypto_gcm_setup(key: &List<Int>,
+        sbox: &List<Int>) -> List<Int> {
+    if (key.len() != 16 && key.len() != 24 && key.len() != 32)
+        || !crypto_bytes_valid(key) {
+        return crypto_zeros(0);
+    }
+    return crypto_aes_expand_key(key, sbox);
+}
+// AES-GCM seal: returns ciphertext || 16-byte tag. Key 16, 24
+// or 32 bytes; nonce exactly 12 bytes.
+fn aes_gcm_encrypt(key: &List<Int>, nonce: &List<Int>,
+        plaintext: &List<Int>, aad: &List<Int>) -> Option<List<Int>> {
+    if nonce.len() != 12 || !crypto_bytes_valid(nonce)
+        || !crypto_bytes_valid(plaintext)
+        || !crypto_bytes_valid(aad) {
+        return Option::None;
+    }
+    let sbox = crypto_aes_sbox();
+    let expanded = crypto_gcm_setup(key, &sbox);
+    if expanded.len() == 0 {
+        return Option::None;
+    }
+    let rounds = key.len() / 4 + 6;
+    var j0 = crypto_slice(nonce, 0, 12);
+    j0.push(0);
+    j0.push(0);
+    j0.push(0);
+    j0.push(1);
+    let ciphertext = match crypto_gcm_ctr(&expanded, rounds,
+            &sbox, &j0, plaintext) {
+        Some(bytes) => bytes,
+        None => { return Option::None; }
+    };
+    let tag = crypto_gcm_tag(&expanded, rounds, &sbox, nonce,
+        aad, &ciphertext);
+    return Option::Some(crypto_concat(&ciphertext, &tag));
+}
+// AES-GCM open: input is ciphertext || 16-byte tag. The tag is
+// verified (constant-time compare) before any plaintext is
+// produced; None on any mismatch or malformed input.
+fn aes_gcm_decrypt(key: &List<Int>, nonce: &List<Int>,
+        ciphertext_and_tag: &List<Int>,
+        aad: &List<Int>) -> Option<List<Int>> {
+    if nonce.len() != 12 || ciphertext_and_tag.len() < 16
+        || !crypto_bytes_valid(nonce)
+        || !crypto_bytes_valid(ciphertext_and_tag)
+        || !crypto_bytes_valid(aad) {
+        return Option::None;
+    }
+    let sbox = crypto_aes_sbox();
+    let expanded = crypto_gcm_setup(key, &sbox);
+    if expanded.len() == 0 {
+        return Option::None;
+    }
+    let rounds = key.len() / 4 + 6;
+    let ct_len = ciphertext_and_tag.len() - 16;
+    let ciphertext = crypto_slice(ciphertext_and_tag, 0, ct_len);
+    let tag = crypto_slice(ciphertext_and_tag, ct_len, 16);
+    let expected = crypto_gcm_tag(&expanded, rounds, &sbox,
+        nonce, aad, &ciphertext);
+    if !crypto_ct_equal(&expected, &tag) {
+        return Option::None;
+    }
+    var j0 = crypto_slice(nonce, 0, 12);
+    j0.push(0);
+    j0.push(0);
+    j0.push(0);
+    j0.push(1);
+    return crypto_gcm_ctr(&expanded, rounds, &sbox, &j0,
+        &ciphertext);
+}
+// AES-128-GCM and AES-256-GCM with the key length pinned, as
+// TLS 1.3 suites TLS_AES_128_GCM_SHA256 (0x1301) and
+// TLS_AES_256_GCM_SHA256 (0x1302) require.
+fn aes128_gcm_encrypt(key: &List<Int>, nonce: &List<Int>,
+        plaintext: &List<Int>, aad: &List<Int>) -> Option<List<Int>> {
+    if key.len() != 16 {
+        return Option::None;
+    }
+    return aes_gcm_encrypt(key, nonce, plaintext, aad);
+}
+fn aes128_gcm_decrypt(key: &List<Int>, nonce: &List<Int>,
+        ciphertext_and_tag: &List<Int>,
+        aad: &List<Int>) -> Option<List<Int>> {
+    if key.len() != 16 {
+        return Option::None;
+    }
+    return aes_gcm_decrypt(key, nonce, ciphertext_and_tag, aad);
+}
+fn aes256_gcm_encrypt(key: &List<Int>, nonce: &List<Int>,
+        plaintext: &List<Int>, aad: &List<Int>) -> Option<List<Int>> {
+    if key.len() != 32 {
+        return Option::None;
+    }
+    return aes_gcm_encrypt(key, nonce, plaintext, aad);
+}
+fn aes256_gcm_decrypt(key: &List<Int>, nonce: &List<Int>,
+        ciphertext_and_tag: &List<Int>,
+        aad: &List<Int>) -> Option<List<Int>> {
+    if key.len() != 32 {
+        return Option::None;
+    }
+    return aes_gcm_decrypt(key, nonce, ciphertext_and_tag, aad);
+}
+
+// ---------- RSA-PSS and ECDSA signing (for the TLS server) ----------
+//
+// The mirror of the verification code above, used by the TLS
+// 1.3 server in std/tls.yev to produce CertificateVerify.
+// RSA-PSS signing takes the salt from the caller (the TLS
+// server passes OS-CSPRNG bytes; tests pass a fixed salt so
+// the signature is reproducible and checked by verifying it
+// with the independent verification path and with OpenSSL).
+// ECDSA signing uses RFC 6979 deterministic nonce generation
+// over HMAC-SHA256, so no random source is needed and nonce
+// reuse across messages cannot happen by accident. Neither
+// path is constant-time (see the header note): the bignum
+// division and the scalar multiplication are variable-time,
+// so a TLS server built on this must not be exposed to
+// timing-attack adversaries without that stated limit.
+
+fn crypto_rsa_pss_encode(modulus: &List<Int>,
+        message: &List<Int>, salt: &List<Int>) -> Option<List<Int>> {
+    let mod_bits = crypto_bn_bit_len(modulus);
+    if mod_bits < 2048 {
+        return Option::None;
+    }
+    let em_len = (mod_bits - 2) / 8 + 1;
+    if em_len < salt.len() + 34 {
+        return Option::None;
+    }
+    var m_prime = crypto_zeros(8);
+    m_prime = crypto_concat(&m_prime, &crypto_sha256_bytes(message));
+    m_prime = crypto_concat(&m_prime, salt);
+    let hash = crypto_sha256_bytes(&m_prime);
+    let db_len = em_len - 33;
+    var db = crypto_zeros(db_len);
+    db[db_len - salt.len() - 1] = 1;
+    var i = 0;
+    while i < salt.len() {
+        db[db_len - salt.len() + i] = salt[i];
+        i = i + 1;
+    }
+    let mask = crypto_mgf1_sha256(&hash, db_len);
+    var masked_db: List<Int> = [];
+    i = 0;
+    while i < db_len {
+        masked_db.push(db[i] ^ mask[i]);
+        i = i + 1;
+    }
+    let unused_bits = 8 * em_len - (mod_bits - 1);
+    if unused_bits > 0 {
+        masked_db[0] = masked_db[0] & (255 >> unused_bits);
+    }
+    var em = crypto_concat(&masked_db, &hash);
+    em.push(188);
+    return Option::Some(em);
+}
+// RSASSA-PSS-SIGN with SHA-256 / MGF1-SHA256 and the given
+// salt, using the private exponent directly. modulus and
+// private_exponent are bignums (little-endian 16-bit limbs).
+fn rsa_pss_sha256_sign(modulus: &List<Int>,
+        private_exponent: &List<Int>, message: &List<Int>,
+        salt: &List<Int>) -> Option<List<Int>> {
+    let em = match crypto_rsa_pss_encode(modulus, message, salt) {
+        Some(bytes) => bytes,
+        None => { return Option::None; }
+    };
+    let m = crypto_bn_from_bytes_be(&em);
+    if crypto_bn_cmp(&m, modulus) >= 0 {
+        return Option::None;
+    }
+    let s = crypto_bn_modexp(&m, private_exponent, modulus);
+    let k = (crypto_bn_bit_len(modulus) + 7) / 8;
+    return crypto_bn_to_bytes_be(&s, k);
+}
+// The same signature via the CRT parameters (p, q, dP, dQ,
+// qInv as in a PKCS#1 private key): two half-size
+// exponentiations and Garner recombination, roughly four
+// times faster than the direct form at 2048 bits. The result
+// is verified against the public exponent before returning,
+// so a corrupted CRT parameter cannot silently produce a
+// wrong-but-plausible signature (the classic Bellcore fault
+// would also leak the factorization; verification here is
+// the standard countermeasure).
+fn rsa_pss_sha256_sign_crt(modulus: &List<Int>,
+        public_exponent: &List<Int>, p: &List<Int>,
+        q: &List<Int>, dp: &List<Int>, dq: &List<Int>,
+        qinv: &List<Int>, message: &List<Int>,
+        salt: &List<Int>) -> Option<List<Int>> {
+    let em = match crypto_rsa_pss_encode(modulus, message, salt) {
+        Some(bytes) => bytes,
+        None => { return Option::None; }
+    };
+    let m = crypto_bn_from_bytes_be(&em);
+    if crypto_bn_cmp(&m, modulus) >= 0 {
+        return Option::None;
+    }
+    let m1 = crypto_bn_modexp(&crypto_bn_mod(&m, p), dp, p);
+    let m2 = crypto_bn_modexp(&crypto_bn_mod(&m, q), dq, q);
+    // h = qInv * (m1 - m2) mod p; s = m2 + h * q.
+    let diff = crypto_bn_modsub(&m1, &crypto_bn_mod(&m2, p), p);
+    let h = crypto_bn_modmul(qinv, &diff, p);
+    let s = crypto_bn_add(&m2, &crypto_bn_mul(&h, q));
+    // Verify s^e == m (mod n) before releasing the signature.
+    let check = crypto_bn_modexp(&s, public_exponent, modulus);
+    if crypto_bn_cmp(&check, &m) != 0 {
+        return Option::None;
+    }
+    let k = (crypto_bn_bit_len(modulus) + 7) / 8;
+    return crypto_bn_to_bytes_be(&s, k);
+}
+
+struct EcdsaSignature {
+    r: List<Int>,
+    s: List<Int>
+}
+// RFC 6979 section 3.2 nonce generation with HMAC-SHA256 for
+// P-256: qlen = 256, rolen = 32. `attempt` re-keys the DRBG
+// the way step h.3 prescribes when a candidate is rejected,
+// so the caller can retry deterministically.
+fn crypto_rfc6979_k(private_key: &List<Int>,
+        digest: &List<Int>, attempt: Int) -> List<Int> {
+    let n = crypto_p256_n();
+    let x = match crypto_bn_to_bytes_be(private_key, 32) {
+        Some(bytes) => bytes,
+        None => crypto_zeros(32)
+    };
+    // bits2octets(h1): reduce the digest modulo n.
+    let reduced = crypto_bn_mod(
+        &crypto_bn_from_bytes_be(digest), &n);
+    let h1 = match crypto_bn_to_bytes_be(&reduced, 32) {
+        Some(bytes) => bytes,
+        None => crypto_zeros(32)
+    };
+    var v = crypto_zeros(32);
+    var i = 0;
+    while i < 32 {
+        v[i] = 1;
+        i = i + 1;
+    }
+    var k_state = crypto_zeros(32);
+    var round = 0;
+    while round < 2 {
+        var input = crypto_slice(&v, 0, 32);
+        input.push(round);
+        input = crypto_concat(&input, &x);
+        input = crypto_concat(&input, &h1);
+        let k_text = crypto_string_of(&k_state);
+        let input_text = crypto_string_of(&input);
+        k_state = hmac_sha256_digest(&k_text, &input_text);
+        let v_text = crypto_string_of(&v);
+        let k_text2 = crypto_string_of(&k_state);
+        v = hmac_sha256_digest(&k_text2, &v_text);
+        round = round + 1;
+    }
+    var skipped = 0;
+    var candidate = crypto_bn_zero();
+    var searching = true;
+    while searching {
+        let v_text = crypto_string_of(&v);
+        let k_text = crypto_string_of(&k_state);
+        v = hmac_sha256_digest(&k_text, &v_text);
+        candidate = crypto_bn_from_bytes_be(&v);
+        if !crypto_bn_is_zero(&candidate)
+            && crypto_bn_cmp(&candidate, &n) < 0 {
+            if skipped >= attempt {
+                searching = false;
+            } else {
+                skipped = skipped + 1;
+                var input = crypto_slice(&v, 0, 32);
+                input.push(0);
+                let input_text = crypto_string_of(&input);
+                k_state = hmac_sha256_digest(&k_text, &input_text);
+                let v_text2 = crypto_string_of(&v);
+                let k_text2 = crypto_string_of(&k_state);
+                v = hmac_sha256_digest(&k_text2, &v_text2);
+            }
+        } else {
+            var input = crypto_slice(&v, 0, 32);
+            input.push(0);
+            let input_text = crypto_string_of(&input);
+            k_state = hmac_sha256_digest(&k_text, &input_text);
+            let v_text2 = crypto_string_of(&v);
+            let k_text2 = crypto_string_of(&k_state);
+            v = hmac_sha256_digest(&k_text2, &v_text2);
+        }
+    }
+    return candidate;
+}
+// ECDSA signing over P-256 with SHA-256 and an RFC 6979
+// deterministic nonce. The signature is normalized to low-s.
+// None when the private key is outside [1, n - 1].
+fn ecdsa_p256_sha256_sign(private_key: &List<Int>,
+        message: &List<Int>) -> Option<EcdsaSignature> {
+    let n = crypto_p256_n();
+    if crypto_bn_is_zero(private_key)
+        || crypto_bn_cmp(private_key, &n) >= 0 {
+        return Option::None;
+    }
+    let digest = crypto_sha256_bytes(message);
+    let e = crypto_bn_mod(&crypto_bn_from_bytes_be(&digest), &n);
+    let generator = crypto_p256_generator();
+    let p = crypto_p256_p();
+    var attempt = 0;
+    while attempt < 16 {
+        let k = crypto_rfc6979_k(private_key, &digest, attempt);
+        let point = crypto_p256_scalar_mul(&k, &generator);
+        if !crypto_p256_is_infinity(&point) {
+            let z_inv = crypto_bn_modinv_prime(&point.z, &p);
+            let z_inv_sq = crypto_bn_modmul(&z_inv, &z_inv, &p);
+            let affine_x = crypto_bn_modmul(&point.x, &z_inv_sq,
+                &p);
+            let r = crypto_bn_mod(&affine_x, &n);
+            if !crypto_bn_is_zero(&r) {
+                let k_inv = crypto_bn_modinv_prime(&k, &n);
+                let rd = crypto_bn_modmul(&r, private_key, &n);
+                let sum = crypto_bn_modadd(&e, &rd, &n);
+                var s = crypto_bn_modmul(&k_inv, &sum, &n);
+                if !crypto_bn_is_zero(&s) {
+                    // Low-s normalization: s = min(s, n - s).
+                    let half = crypto_bn_shr_bits(&n, 1);
+                    if crypto_bn_cmp(&s, &half) > 0 {
+                        s = crypto_bn_sub(&n, &s);
+                    }
+                    return Option::Some(EcdsaSignature {
+                        r: r,
+                        s: s
+                    });
+                }
+            }
+        }
+        attempt = attempt + 1;
+    }
+    return Option::None;
+}
+
+// ---------- HKDF-SHA384 (RFC 5869 with SHA-384) ----------
+//
+// The TLS_AES_256_GCM_SHA384 suite runs its whole key
+// schedule on SHA-384, so the HKDF pair above needs this
+// mirror. Same contract: empty salt means HashLen zeros.
+
+fn crypto_sha384_bytes(data: &List<Int>) -> List<Int> {
+    let text = crypto_string_of(data);
+    return sha384_digest(&text);
+}
+fn crypto_hkdf_extract384(salt: &List<Int>,
+        ikm: &List<Int>) -> List<Int> {
+    var effective = crypto_slice(salt, 0, salt.len());
+    if effective.len() == 0 {
+        effective = crypto_zeros(48);
+    }
+    let salt_text = crypto_string_of(&effective);
+    let ikm_text = crypto_string_of(ikm);
+    return hmac_sha384_digest(&salt_text, &ikm_text);
+}
+fn crypto_hkdf_expand384(prk: &List<Int>, info: &List<Int>,
+        length: Int) -> Option<List<Int>> {
+    if prk.len() != 48 || length < 1 || length > 12240 {
+        return Option::None;
+    }
+    let prk_text = crypto_string_of(prk);
+    var out: List<Int> = [];
+    var previous: List<Int> = [];
+    var counter = 1;
+    while out.len() < length {
+        var input = crypto_concat(&previous, info);
+        input.push(counter);
+        let input_text = crypto_string_of(&input);
+        previous = hmac_sha384_digest(&prk_text, &input_text);
+        var k = 0;
+        while k < 48 && out.len() < length {
+            out.push(previous[k]);
+            k = k + 1;
+        }
+        counter = counter + 1;
+    }
+    return Option::Some(out);
 }

@@ -1,0 +1,213 @@
+// AES / AES-GCM / signing vectors: FIPS 197 appendix C block
+// vectors, NIST SP 800-38D (McGrew-Viega) GCM cases 1-4 and
+// the AES-256 case with AAD, and the RFC 6979 appendix A.2.5
+// ECDSA P-256 deterministic signature. run_tls_server.py
+// re-derives the GCM values with an independent Python
+// reference before running this program.
+import "../../std/crypto.yev";
+import "../../std/hash.yev";
+
+struct Checks {
+    passed: Int,
+    failed: Int,
+}
+
+fn check(c: &mut Checks, name: &String, cond: Bool) -> Unit {
+    if cond {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name);
+    }
+}
+fn hex_of(v: Option<List<Int>>) -> String {
+    return match v {
+        Some(bytes) => crypto_hex(&bytes),
+        None => "<none>"
+    };
+}
+fn check_hex(c: &mut Checks, name: &String,
+        got: Option<List<Int>>, want: &String) -> Unit {
+    let text = hex_of(got);
+    if &text == want {
+        c.passed = c.passed + 1;
+    } else {
+        c.failed = c.failed + 1;
+        println("FAIL: " + name + " got " + text + " want " + want);
+    }
+}
+fn unhex(text: &String) -> List<Int> {
+    return crypto_const_hex(text);
+}
+fn is_none(v: Option<List<Int>>) -> Bool {
+    return match v {
+        Some(bytes) => false,
+        None => true
+    };
+}
+
+fn main() -> Int {
+    var c = Checks { passed: 0, failed: 0 };
+    let block = unhex(&"00112233445566778899aabbccddeeff");
+
+    // ---- FIPS 197 appendix C ----
+    check_hex(&mut c, &"aes128 block (FIPS 197 C.1)",
+        aes_encrypt_block(
+            &unhex(&"000102030405060708090a0b0c0d0e0f"), &block),
+        &"69c4e0d86a7b0430d8cdb78070b4c55a");
+    check_hex(&mut c, &"aes192 block (FIPS 197 C.2)",
+        aes_encrypt_block(&unhex(
+            &"000102030405060708090a0b0c0d0e0f1011121314151617"),
+            &block),
+        &"dda97ca4864cdfe06eaf70a0ec0d7191");
+    check_hex(&mut c, &"aes256 block (FIPS 197 C.3)",
+        aes_encrypt_block(&unhex(
+            &"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"),
+            &block),
+        &"8ea2b7ca516745bfeafc49904b496089");
+    check(&mut c, &"aes rejects 15-byte key", is_none(
+        aes_encrypt_block(&crypto_zeros(15), &block)));
+    check(&mut c, &"aes rejects 15-byte block", is_none(
+        aes_encrypt_block(&crypto_zeros(16), &crypto_zeros(15))));
+
+    // ---- AES-128-GCM, SP 800-38D cases 1 and 2 ----
+    let zero_key128 = crypto_zeros(16);
+    let zero_nonce = crypto_zeros(12);
+    check_hex(&mut c, &"aes128-gcm case1 empty",
+        aes128_gcm_encrypt(&zero_key128, &zero_nonce,
+            &crypto_zeros(0), &crypto_zeros(0)),
+        &"58e2fccefa7e3061367f1d57a4e7455a");
+    check_hex(&mut c, &"aes128-gcm zero block (RFC 5116)",
+        aes128_gcm_encrypt(&zero_key128, &zero_nonce,
+            &crypto_zeros(16), &crypto_zeros(0)),
+        &"0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf");
+
+    // ---- AES-256-GCM, zero key ----
+    check_hex(&mut c, &"aes256-gcm empty",
+        aes256_gcm_encrypt(&crypto_zeros(32), &zero_nonce,
+            &crypto_zeros(0), &crypto_zeros(0)),
+        &"530f8afbc74536b9a963b4f1c4cb738b");
+
+    // ---- SP 800-38D cases 3 and 4 (AES-128, with/without AAD) ----
+    let key3 = unhex(&"feffe9928665731c6d6a8f9467308308");
+    let nonce3 = unhex(&"cafebabefacedbaddecaf888");
+    let plain64 = unhex(
+        &"d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255");
+    let aad4 = unhex(&"feedfacedeadbeeffeedfacedeadbeefabaddad2");
+    check_hex(&mut c, &"aes128-gcm case3",
+        aes128_gcm_encrypt(&key3, &nonce3, &plain64,
+            &crypto_zeros(0)),
+        &"42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f59854d5c2af327cd64a62cf35abd2ba6fab4");
+    let plain60 = crypto_slice(&plain64, 0, 60);
+    check_hex(&mut c, &"aes128-gcm case4 with aad",
+        aes128_gcm_encrypt(&key3, &nonce3, &plain60, &aad4),
+        &"42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a47");
+
+    // ---- AES-256-GCM with AAD (SP 800-38D case 14 shape) ----
+    let key14 = unhex(
+        &"feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308");
+    check_hex(&mut c, &"aes256-gcm with aad",
+        aes256_gcm_encrypt(&key14, &nonce3, &plain60, &aad4),
+        &"522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f66276fc6ece0f4e1768cddf8853bb2d551b");
+
+    // ---- decrypt: round-trip and rejection ----
+    let sealed = match aes256_gcm_encrypt(&key14, &nonce3,
+            &plain60, &aad4) {
+        Some(bytes) => bytes,
+        None => crypto_zeros(0)
+    };
+    check_hex(&mut c, &"aes256-gcm decrypt round-trip",
+        aes256_gcm_decrypt(&key14, &nonce3, &sealed, &aad4),
+        &crypto_hex(&plain60));
+    var tampered = crypto_slice(&sealed, 0, sealed.len());
+    tampered[0] = tampered[0] ^ 1;
+    check(&mut c, &"aes256-gcm tampered ciphertext rejected",
+        is_none(aes256_gcm_decrypt(&key14, &nonce3, &tampered,
+            &aad4)));
+    var bad_tag = crypto_slice(&sealed, 0, sealed.len());
+    bad_tag[sealed.len() - 1] = bad_tag[sealed.len() - 1] ^ 1;
+    check(&mut c, &"aes256-gcm tampered tag rejected",
+        is_none(aes256_gcm_decrypt(&key14, &nonce3, &bad_tag,
+            &aad4)));
+    check(&mut c, &"aes256-gcm wrong aad rejected",
+        is_none(aes256_gcm_decrypt(&key14, &nonce3, &sealed,
+            &crypto_zeros(0))));
+    check(&mut c, &"aes-gcm rejects 16-byte nonce",
+        is_none(aes128_gcm_encrypt(&key3, &crypto_zeros(16),
+            &plain60, &aad4)));
+    check(&mut c, &"aes128-gcm rejects 32-byte key",
+        is_none(aes128_gcm_encrypt(&key14, &nonce3, &plain60,
+            &aad4)));
+    check(&mut c, &"aes256-gcm rejects 16-byte key",
+        is_none(aes256_gcm_encrypt(&key3, &nonce3, &plain60,
+            &aad4)));
+
+    // ---- ECDSA P-256 signing, RFC 6979 appendix A.2.5 ----
+    // Private key and message "sample" with SHA-256. The RFC
+    // signature is r = efd48b2a..., s = f7cb1c94...; this
+    // implementation normalizes to low-s, so s must be n - s.
+    let ec_private = crypto_bn_from_bytes_be(&unhex(
+        &"c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"));
+    let message = crypto_bytes_of(&"sample");
+    let signature = match ecdsa_p256_sha256_sign(&ec_private,
+            &message) {
+        Some(sig) => sig,
+        None => EcdsaSignature {
+            r: crypto_bn_zero(),
+            s: crypto_bn_zero()
+        }
+    };
+    let r_bytes = match crypto_bn_to_bytes_be(&signature.r, 32) {
+        Some(bytes) => bytes,
+        None => crypto_zeros(0)
+    };
+    let s_bytes = match crypto_bn_to_bytes_be(&signature.s, 32) {
+        Some(bytes) => bytes,
+        None => crypto_zeros(0)
+    };
+    check(&mut c, &"ecdsa rfc6979 r",
+        &crypto_hex(&r_bytes)
+            == &"efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716");
+    check(&mut c, &"ecdsa rfc6979 s (low-s form)",
+        &crypto_hex(&s_bytes)
+            == &"0834e36ad29a83bf2bc9385e491d6099c8fdf9d1ed67aa7ea5f51f93782857a9");
+    // The signature verifies under the public key derived from
+    // the same private key.
+    let generator = crypto_p256_generator();
+    let public_point = crypto_p256_scalar_mul(&ec_private,
+        &generator);
+    let p = crypto_p256_p();
+    let z_inv = crypto_bn_modinv_prime(&public_point.z, &p);
+    let z_inv_sq = crypto_bn_modmul(&z_inv, &z_inv, &p);
+    let z_inv_cu = crypto_bn_modmul(&z_inv_sq, &z_inv, &p);
+    let qx = crypto_bn_modmul(&public_point.x, &z_inv_sq, &p);
+    let qy = crypto_bn_modmul(&public_point.y, &z_inv_cu, &p);
+    check(&mut c, &"ecdsa signature verifies",
+        ecdsa_p256_sha256_verify(&qx, &qy, &message,
+            &signature.r, &signature.s));
+    check(&mut c, &"ecdsa rejects zero private key",
+        match ecdsa_p256_sha256_sign(&crypto_bn_zero(),
+                &message) {
+            Some(sig) => false,
+            None => true
+        });
+
+    // ---- SHA-384 / SHA-512 (FIPS 180-4 examples) ----
+    check(&mut c, &"sha384 empty",
+        &sha384_hex(&"")
+            == &"38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b");
+    check(&mut c, &"sha384 abc",
+        &sha384_hex(&"abc")
+            == &"cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7");
+    check(&mut c, &"sha512 abc",
+        &sha512_hex(&"abc")
+            == &"ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f");
+
+    println("aes-gcm checks passed=" + to_string(c.passed)
+        + " failed=" + to_string(c.failed));
+    if c.failed == 0 {
+        println("ALL CHECKS PASSED");
+        return 0;
+    }
+    return 1;
+}

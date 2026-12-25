@@ -43,7 +43,7 @@ Assembly مطابق حرفيًا. التفاصيل والحدود في `docs/SPE
 | 4 | بنية النظام البيئي | جزئي | مترجم+runtime+std+studio+سجل محلي/HTTP | لا سجل عام، لا منصات كاملة |
 | 5 | ملفات ومشاريع ووحدات واستيراد | جزئي | `.yev`، `yev.toml`، `yev.lock`، `import "path"` و`import "pkg:name"` | لا `.yevi/.yepkg/.yevo/.yevmod/.yres/yev.workspace`، استيراد غني (مجمع/alias/إعادة تصدير/شرطي) وvisibility كاملة غير موجودة |
 | 6 | قواعد ورموز وكلمات محفوظة | جزئي | `docs/GRAMMAR.ebnf`، `src/lexer.rs`، `src/parser.rs`، f-strings، أعداد hex/binary | معرفات Unicode وأعداد octal ولواحق أنواع وقائمة كلمات الوثيقة الضخمة غير كاملة |
-| 7 | نظام الأنواع والقيم والبيانات | جزئي | Int=Int64، Float=Float64، Bool، String، Unit، List، Option، Result، struct/enum/class/trait، generics بـmonomorphization، closures، tuples | لا Int8/16/32/128 ولا UInt ولا Float16/32 ولا Decimal ولا Char/StringView/Bytes/Any/Dynamic ولا Array<T,N>/Map/Set كلغة ولا Slice/Span ولا sealed/record/union |
+| 7 | نظام الأنواع والقيم والبيانات | جزئي | Int8/16/32/Int=Int64، Byte/UInt16/32/64، Float32/Float=Float64، Char، Bool، String، Unit، List، Option، Result، struct/enum/class/trait، generics بـmonomorphization، closures، tuples؛ حرفيات بلاحقة وحرف/بايت، تحويلات صريحة مفحوصة، wrapping/saturating/checked (docs/NUMERIC_TYPES.md) | لا Int128/UInt128 ولا Float16 ولا Decimal ولا StringView/Bytes/Any/Dynamic ولا Array<T,N>/Map/Set كلغة ولا Slice/Span ولا sealed/record/union ولا تصنيف Unicode على Char |
 | 8 | دوال وإجراءات وتعبيرات | جزئي | دوال، closures وأنواع دوال، `?`، compound assignment، bitwise | لا وسائط مسماة/افتراضية/متغيرة، لا overloading، لا generators/yield، لا operator overloading، لا pipeline |
 | 9 | OOP وواجهات وأنماط | جزئي | struct/enum، `impl`، trait + `impl Trait` + bounds، class كـstruct+impl بلا وراثة، interface كاسم بديل لـtrait | لا وراثة class، لا record/union/actor/extension، لا خصائص getter/setter/computed/lazy، لا constructors/destructors بمعنى الوثيقة |
 | 10 | تحكم وتطابق | جزئي | if/while/loop/for مدى وقائمة ونص، match بحراس وor-patterns وشمولية مفحوصة في Stage 0 | لا labels، لا when/guard كجملة (guard أضيف في موجة الوثيقة)، لا defer في الأساس (أضيف في موجة الوثيقة)، لا iterators كسولة/generators |
@@ -51,7 +51,7 @@ Assembly مطابق حرفيًا. التفاصيل والحدود في `docs/SPE
 | 12 | أخطاء واستثناءات وعقود | جزئي | Result/Option و`?` وpanic برسائل وخروج 101 | لا throws/try/catch، لا عقود pre/post/invariants |
 | 13 | تزامن ومهام وتدفقات | جزئي | `spawn`/`join`/`Task<T>`، `Channel<T>` MPMC محدودة (`tests/deep/07_channels.yev`) | لا actors/select/timeout/TaskGroup/Stream/Mutex/Atomic بمعنى الوثيقة؛ async/await وselect أضيفا في موجة الوثيقة ومتحقق منهما في الدمج |
 | 14 | ميتابرامجة وماكرو وانعكاس | جزئي | annotations مؤثرة وderive وmacros وreflection وقت ترجمة (`tests/meta/`) | لا procedural macros ولا reflection وقت تشغيل؛ macros/reflection نفس الملف فقط |
-| 15 | حزم واعتماديات وسلسلة إمداد | جزئي | `yev.toml`/`yev.lock`، بصمات SHA-256، سجل محلي وHTTP (`YEV_REGISTRY`)، كاش offline يكشف التلف، إصدارات ثابتة | عميل TLS 1.3 مكتوب بـYEV أضيف في موجة التعميق الثانية لكن السجل لم يُوصل به بعد ولا سجل إنترنت عام؛ التوقيع/SBOM/audit أضيفت في موجة الوثيقة ومتحقق منها في الدمج؛ لا سياسة yank/ملكية كاملة |
+| 15 | حزم واعتماديات وسلسلة إمداد | جزئي | `yev.toml`/`yev.lock`، بصمات SHA-256، سجل محلي وHTTP (`YEV_REGISTRY`)، كاش offline يكشف التلف، إصدارات ثابتة | عميل وخادم TLS 1.3 مكتوبان بـYEV والسجل موصول بـTLS (`yevc registry serve` + `https://` بتحقق شهادة) لكن لا سجل إنترنت عام ولا نشر فوق TLS؛ التوقيع/SBOM/audit أضيفت في موجة الوثيقة ومتحقق منها في الدمج؛ لا سياسة yank/ملكية كاملة |
 | 16 | مترجم وIR وتحسين | جزئي | lexer/parser/checker/YIR 0.1 نصي SSA مع verifier إلزامي (`docs/YIR.md`)، `--opt` طي ثوابت وفروع ميتة، backend x86-64 وAArch64 | لا تحسينات الوثيقة الكاملة (inlining/devirtualization/escape/vectorization/LTO/PGO)، لا أوضاع Profile/Sanitized/Reproducible |
 | 17 | نواة وruntime وإدارة موارد | جزئي | runtime syscall فقط بلا libc في المسار الرسمي، مخصص، خيوط/قنوات | لا بيئات Embedded/WASM/Plugin، لا وحدات ديناميكية، لا scheduler بمعنى الوثيقة |
 | 18 | محركات YEV المتخصصة | جزئي | انظر جدول المحركات أدناه | محركات كثيرة برمجية/جزئية، بعضها ناقص |
@@ -77,7 +77,7 @@ Assembly مطابق حرفيًا. التفاصيل والحدود في `docs/SPE
 | Runtime | جزئي | syscall فقط، خيوط وقنوات؛ بلا بيئات الوثيقة |
 | Memory | جزئي | ملكية/استعارة محافظة، تسريبات محافظة |
 | Task | جزئي | spawn/join/Channel؛ لا actors/TaskGroup |
-| Package | جزئي | محلي/HTTP ببصمات؛ لا عام، وTLS لم يُوصل بالسجل بعد |
+| Package | جزئي | محلي/HTTP/HTTPS ببصمات وتوقيع؛ لا سجل عام، ولا نشر فوق TLS |
 | Build | جزئي | `yevc build` ملف/مشروع، Android APK |
 | Diagnostics | جزئي | أكواد مجمدة، LSP تشخيص/hover/تعريف/إكمال |
 | Native Bridge | جزئي | Android NativeActivity؛ لا JVM/Apple |
@@ -143,7 +143,7 @@ Assembly مطابق حرفيًا. التفاصيل والحدود في `docs/SPE
    وcancellation؛ async/select قيد الدمج بالتوازي.
 3. **المنصات**: iOS محظور بيئيًا هنا، Windows/macOS/WASM/
    Embedded ناقصة، AArch64/Android بلا تحقق جهاز.
-4. **الأدوات**: مصحح مستقل، Studio بصري، سجل عام بـTLS،
+4. **الأدوات**: مصحح مستقل، Studio بصري، سجل عام (TLS جاهز، النشر فوقه لا)،
    تحسينات مترجم كاملة، Studio بصري.
 5. **الاستضافة الذاتية**: المترجم الذاتي الآن واسع ويترجم
    مصدره بنقطة ثبات، لكنه نطاق فرعي؛ الكاملة تحتاج أن يترجم

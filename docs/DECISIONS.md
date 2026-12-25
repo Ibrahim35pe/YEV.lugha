@@ -33,3 +33,13 @@ aarch64-linux-android. هدف المنتج (Android/iOS أولًا) لا يتغ�
 ## D9 — نطاق مؤجل صريح لا محذوف
 class/interface/trait/async/UI/حزم/FFI مؤجلة لمراحلها في `ROADMAP.md`،
 وتُضاف دون كسر برامج MVP.
+
+## D10 — عائلة عددية كاملة بلا تحويلات ضمنية
+Int8/16/32/Int=Int64 وByte/UInt16/32/64 وFloat32/Float=Float64
+وChar (Unicode scalar). الحرفيات بلاحقة نوع (40i32، 1.5f32،
+'a'، b'A') وبلا لاحقة تبقى Int/Float كما كانت. لا خلط أنواع
+ولا توسيع/تضييق ضمني أبدًا؛ التحويل صريح ومفحوص
+(toInt32/toByte/toFloat32/toChar...) والتجاوز توقف واضح امتدادًا
+لـD5. الالتفاف/التشبع/الفحص الاختياري طرق صريحة
+(wrapping_*/saturating_*/checked_*). التفاصيل والحدود في
+`docs/NUMERIC_TYPES.md`.

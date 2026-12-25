@@ -568,6 +568,15 @@ const BUILTINS: &[&str] = &[
     "exit",
     "toFloat",
     "toInt",
+    "toInt8",
+    "toInt16",
+    "toInt32",
+    "toByte",
+    "toUInt16",
+    "toUInt32",
+    "toUInt64",
+    "toFloat32",
+    "toChar",
     "to_string",
     "char_string",
     "tcp_connect",
@@ -1726,7 +1735,16 @@ fn semantic_tokens(source: &str, range: Option<(usize, usize)>) -> Vec<u32> {
                 }
             }
             Tok::Str(_) | Tok::Interp(_) => (scan_literal(source, t.span), 6, 0),
-            Tok::Int(_) | Tok::Float(_) => (scan_number(source, t.span), 7, 0),
+            Tok::Int(_) | Tok::Float(_) | Tok::Num(_) | Tok::IntMag(..) => {
+                // Char/byte literals scan as literals, suffixed
+                // numbers as numbers.
+                let rest = source_at(source, t.span);
+                if rest.starts_with('\'') || rest.starts_with("b'") {
+                    (scan_char_literal(source, t.span), 6, 0)
+                } else {
+                    (scan_number(source, t.span), 7, 0)
+                }
+            }
             Tok::Fn
             | Tok::Struct
             | Tok::Enum
@@ -1809,6 +1827,34 @@ fn scan_number(source: &str, span: Span) -> String {
             out.push(c);
             i += 1;
         } else {
+            break;
+        }
+    }
+    out
+}
+
+fn scan_char_literal(source: &str, span: Span) -> String {
+    let rest = source_at(source, span);
+    let chars: Vec<char> = rest.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    if chars.get(i) == Some(&'b') {
+        out.push('b');
+        i += 1;
+    }
+    if chars.get(i) != Some(&'\'') {
+        return out;
+    }
+    out.push('\'');
+    i += 1;
+    while i < chars.len() {
+        let c = chars[i];
+        out.push(c);
+        i += 1;
+        if c == '\\' && i < chars.len() {
+            out.push(chars[i]);
+            i += 1;
+        } else if c == '\'' {
             break;
         }
     }

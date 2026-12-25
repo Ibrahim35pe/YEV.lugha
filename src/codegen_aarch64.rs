@@ -567,6 +567,10 @@ impl<'a> Gen<'a> {
                 self.line(format!("ldr x0, ={}", n.to_bits() as i64));
                 self.store_temp(*t, "x0");
             }
+            Inst::ConstFloat32(t, n) => {
+                self.line(format!("ldr x0, ={}", n.to_bits() as i64));
+                self.store_temp(*t, "x0");
+            }
             Inst::ConstStr(t, s) => {
                 let label = format!(".Lyev_str_{}", self.string_counter);
                 self.string_counter += 1;
@@ -622,9 +626,16 @@ impl<'a> Gen<'a> {
                     self.load_temp(*a, "d0");
                     self.line("fneg d0, d0");
                     self.store_temp(*t, "d0");
+                } else if *ty == Type::Float32 {
+                    self.load_temp(*a, "x0");
+                    self.line("fmov s0, w0");
+                    self.line("fneg s0, s0");
+                    self.line("fmov w0, s0");
+                    self.store_temp(*t, "x0");
                 } else {
                     self.load_temp(*a, "x0");
-                    self.line("ldr x1, =-9223372036854775808");
+                    let (min, _) = ty.int_range().expect("signed integer");
+                    self.line(format!("ldr x1, ={min}"));
                     self.line("cmp x0, x1");
                     self.line("b.eq yev_rt_overflow");
                     self.line("neg x0, x0");
@@ -647,6 +658,13 @@ impl<'a> Gen<'a> {
                 self.store_temp(*t, "x0");
             }
             Inst::Bin(t, op, a, b, operand_ty) => self.gen_bin(*t, *op, *a, *b, operand_ty),
+            Inst::BinWrap(t, op, a, b, operand_ty) => {
+                self.gen_bin_wrap(*t, *op, *a, *b, operand_ty)
+            }
+            Inst::BinOverflow(t, op, a, b, operand_ty) => {
+                self.gen_bin_overflow(*t, *op, *a, *b, operand_ty)
+            }
+            Inst::Convert(t, a, from, to) => self.gen_convert(*t, *a, from, to),
             Inst::Call(t, name, args, arg_tys, ret) => {
                 let target = mangle(name);
                 self.gen_call(&target, args, arg_tys, *t, ret);
@@ -733,13 +751,79 @@ impl<'a> Gen<'a> {
         }
     }
 
+    fn normalize_int(&mut self, ty: &Type) {
+        let bits = ty.int_bits().unwrap_or(64);
+        if bits >= 64 {
+            return;
+        }
+        if ty.is_signed_int() {
+            self.line(format!("lsl x0, x0, {}", 64 - bits));
+            self.line(format!("asr x0, x0, {}", 64 - bits));
+        } else if bits == 32 {
+            self.line("mov w0, w0");
+        } else {
+            self.line(format!("and x0, x0, {}", (1i64 << bits) - 1));
+        }
+    }
+
+    fn check_int_range(&mut self, ty: &Type) {
+        let (min, max) = ty.int_range().expect("integer type");
+        if ty.is_signed_int() {
+            self.line(format!("ldr x2, ={max}"));
+            self.line("cmp x0, x2");
+            self.line("b.gt yev_rt_overflow");
+            self.line(format!("ldr x2, ={min}"));
+            self.line("cmp x0, x2");
+            self.line("b.lt yev_rt_overflow");
+        } else {
+            self.line(format!("ldr x2, ={max}"));
+            self.line("cmp x0, x2");
+            self.line("b.hi yev_rt_overflow");
+        }
+    }
+
     fn gen_bin(&mut self, t: Temp, op: BinOp, a: Temp, b: Temp, operand_ty: &Type) {
-        let is_float = *operand_ty == Type::Float;
         let is_cmp = matches!(
             op,
             BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
         );
-        if is_float {
+        if *operand_ty == Type::Float32 {
+            self.load_temp(a, "x0");
+            self.line("fmov s0, w0");
+            self.load_temp(b, "x1");
+            self.line("fmov s1, w1");
+            match op {
+                BinOp::Add => self.line("fadd s0, s0, s1"),
+                BinOp::Sub => self.line("fsub s0, s0, s1"),
+                BinOp::Mul => self.line("fmul s0, s0, s1"),
+                BinOp::Div => self.line("fdiv s0, s0, s1"),
+                BinOp::Mod => {
+                    self.line("fcvt d0, s0");
+                    self.line("fcvt d1, s1");
+                    self.line("bl yev_rt_fmod");
+                    self.line("fcvt s0, d0");
+                }
+                _ if is_cmp => {
+                    self.line("fcmp s0, s1");
+                    let cc = match op {
+                        BinOp::Eq => "eq",
+                        BinOp::NotEq => "ne",
+                        BinOp::Lt => "lo",
+                        BinOp::Le => "ls",
+                        BinOp::Gt => "gt",
+                        _ => "ge",
+                    };
+                    self.line(format!("cset x0, {cc}"));
+                    self.store_temp(t, "x0");
+                    return;
+                }
+                _ => {}
+            }
+            self.line("fmov w0, s0");
+            self.store_temp(t, "x0");
+            return;
+        }
+        if *operand_ty == Type::Float {
             self.load_temp(a, "d0");
             self.load_temp(b, "d1");
             match op {
@@ -769,39 +853,67 @@ impl<'a> Gen<'a> {
             self.store_temp(t, "d0");
             return;
         }
+        let bits = operand_ty.int_bits().unwrap_or(64);
+        let signed = operand_ty.is_signed_int() || *operand_ty == Type::Char;
         self.load_temp(a, "x0");
         self.load_temp(b, "x1");
         match op {
-            BinOp::Add => {
-                self.line("adds x0, x0, x1");
-                self.line("b.vs yev_rt_overflow");
-            }
-            BinOp::Sub => {
-                self.line("subs x0, x0, x1");
-                self.line("b.vs yev_rt_overflow");
+            BinOp::Add | BinOp::Sub => {
+                let mnemonic = if op == BinOp::Add { "add" } else { "sub" };
+                if bits == 64 {
+                    self.line(format!("{mnemonic}s x0, x0, x1"));
+                    if signed {
+                        self.line("b.vs yev_rt_overflow");
+                    } else if op == BinOp::Add {
+                        self.line("b.cs yev_rt_overflow");
+                    } else {
+                        self.line("b.cc yev_rt_overflow");
+                    }
+                } else {
+                    self.line(format!("{mnemonic} x0, x0, x1"));
+                    self.check_int_range(operand_ty);
+                }
             }
             BinOp::Mul => {
-                self.line("mul x2, x0, x1");
-                self.line("smulh x3, x0, x1");
-                self.line("asr x4, x2, 63");
-                self.line("cmp x3, x4");
-                self.line("b.ne yev_rt_overflow");
-                self.line("mov x0, x2");
+                if *operand_ty == Type::UInt64 {
+                    self.line("mul x2, x0, x1");
+                    self.line("umulh x3, x0, x1");
+                    self.line("cbnz x3, yev_rt_overflow");
+                    self.line("mov x0, x2");
+                } else if bits == 64 {
+                    self.line("mul x2, x0, x1");
+                    self.line("smulh x3, x0, x1");
+                    self.line("asr x4, x2, 63");
+                    self.line("cmp x3, x4");
+                    self.line("b.ne yev_rt_overflow");
+                    self.line("mov x0, x2");
+                } else {
+                    self.line("mul x0, x0, x1");
+                    self.check_int_range(operand_ty);
+                }
             }
             BinOp::Div | BinOp::Mod => {
-                self.div_counter += 1;
-                let ok = format!(".Ldiv_ok_{}_{}", mangle(&self.f.name), self.div_counter);
                 self.line("cbz x1, yev_rt_div_zero");
-                self.line("ldr x2, =-9223372036854775808");
-                self.line("cmp x0, x2");
-                self.line(format!("b.ne {ok}"));
-                self.line("cmp x1, -1");
-                self.line("b.eq yev_rt_overflow");
-                self.out.push_str(&format!("{ok}:\n"));
-                if op == BinOp::Div {
-                    self.line("sdiv x0, x0, x1");
+                if signed {
+                    self.div_counter += 1;
+                    let ok = format!(".Ldiv_ok_{}_{}", mangle(&self.f.name), self.div_counter);
+                    let (min, _) = operand_ty.int_range().unwrap_or((i64::MIN as i128, 0));
+                    self.line(format!("ldr x2, ={min}"));
+                    self.line("cmp x0, x2");
+                    self.line(format!("b.ne {ok}"));
+                    self.line("cmp x1, -1");
+                    self.line("b.eq yev_rt_overflow");
+                    self.out.push_str(&format!("{ok}:\n"));
+                    if op == BinOp::Div {
+                        self.line("sdiv x0, x0, x1");
+                    } else {
+                        self.line("sdiv x2, x0, x1");
+                        self.line("msub x0, x2, x1, x0");
+                    }
+                } else if op == BinOp::Div {
+                    self.line("udiv x0, x0, x1");
                 } else {
-                    self.line("sdiv x2, x0, x1");
+                    self.line("udiv x2, x0, x1");
                     self.line("msub x0, x2, x1, x0");
                 }
             }
@@ -809,28 +921,225 @@ impl<'a> Gen<'a> {
             BinOp::Or | BinOp::BitOr => self.line("orr x0, x0, x1"),
             BinOp::BitXor => self.line("eor x0, x0, x1"),
             BinOp::Shl | BinOp::Shr => {
-                self.line("cmp x1, 64");
+                self.line(format!("cmp x1, {bits}"));
                 self.line("b.hs yev_rt_shift_overflow");
-                self.line(if op == BinOp::Shl {
-                    "lsl x0, x0, x1"
+                if op == BinOp::Shl {
+                    self.line("lsl x0, x0, x1");
+                    self.normalize_int(operand_ty);
+                } else if signed {
+                    self.line("asr x0, x0, x1");
                 } else {
-                    "asr x0, x0, x1"
-                });
+                    self.line("lsr x0, x0, x1");
+                }
             }
             _ if is_cmp => {
                 self.line("cmp x0, x1");
-                let cc = match op {
-                    BinOp::Eq => "eq",
-                    BinOp::NotEq => "ne",
-                    BinOp::Lt => "lt",
-                    BinOp::Le => "le",
-                    BinOp::Gt => "gt",
-                    _ => "ge",
+                let cc = match (op, signed) {
+                    (BinOp::Eq, _) => "eq",
+                    (BinOp::NotEq, _) => "ne",
+                    (BinOp::Lt, true) => "lt",
+                    (BinOp::Le, true) => "le",
+                    (BinOp::Gt, true) => "gt",
+                    (BinOp::Ge, true) => "ge",
+                    (BinOp::Lt, false) => "lo",
+                    (BinOp::Le, false) => "ls",
+                    (BinOp::Gt, false) => "hi",
+                    _ => "hs",
                 };
                 self.line(format!("cset x0, {cc}"));
             }
             _ => {}
         }
+        self.store_temp(t, "x0");
+    }
+
+    fn gen_bin_wrap(&mut self, t: Temp, op: BinOp, a: Temp, b: Temp, operand_ty: &Type) {
+        self.load_temp(a, "x0");
+        self.load_temp(b, "x1");
+        let mnemonic = match op {
+            BinOp::Add => "add",
+            BinOp::Sub => "sub",
+            _ => "mul",
+        };
+        self.line(format!("{mnemonic} x0, x0, x1"));
+        self.normalize_int(operand_ty);
+        self.store_temp(t, "x0");
+    }
+
+    fn gen_bin_overflow(&mut self, t: Temp, op: BinOp, a: Temp, b: Temp, operand_ty: &Type) {
+        let bits = operand_ty.int_bits().unwrap_or(64);
+        self.load_temp(a, "x0");
+        self.load_temp(b, "x1");
+        if bits == 64 {
+            match op {
+                BinOp::Add => {
+                    self.line("adds x0, x0, x1");
+                    self.line(if operand_ty.is_signed_int() {
+                        "cset x0, vs"
+                    } else {
+                        "cset x0, cs"
+                    });
+                }
+                BinOp::Sub => {
+                    self.line("subs x0, x0, x1");
+                    self.line(if operand_ty.is_signed_int() {
+                        "cset x0, vs"
+                    } else {
+                        "cset x0, cc"
+                    });
+                }
+                _ => {
+                    if operand_ty.is_signed_int() {
+                        self.line("mul x2, x0, x1");
+                        self.line("smulh x3, x0, x1");
+                        self.line("asr x4, x2, 63");
+                        self.line("cmp x3, x4");
+                    } else {
+                        self.line("umulh x3, x0, x1");
+                        self.line("cmp x3, 0");
+                    }
+                    self.line("cset x0, ne");
+                }
+            }
+        } else {
+            let mnemonic = match op {
+                BinOp::Add => "add",
+                BinOp::Sub => "sub",
+                _ => "mul",
+            };
+            self.line(format!("{mnemonic} x0, x0, x1"));
+            if operand_ty.is_signed_int() {
+                let (min, max) = operand_ty.int_range().expect("integer type");
+                self.line(format!("ldr x2, ={max}"));
+                self.line("cmp x0, x2");
+                self.line("cset x2, gt");
+                self.line(format!("ldr x3, ={min}"));
+                self.line("cmp x0, x3");
+                self.line("cset x0, lt");
+                self.line("orr x0, x0, x2");
+            } else {
+                let (_, max) = operand_ty.int_range().expect("integer type");
+                self.line(format!("ldr x2, ={max}"));
+                self.line("cmp x0, x2");
+                self.line("cset x0, hi");
+            }
+        }
+        self.store_temp(t, "x0");
+    }
+
+    fn gen_convert(&mut self, t: Temp, a: Temp, from: &Type, to: &Type) {
+        if from == to {
+            self.load_temp(a, "x0");
+            self.store_temp(t, "x0");
+            return;
+        }
+        if (from.is_integer() || *from == Type::Char) && (to.is_integer() || *to == Type::Char) {
+            let (from_min, from_max) = if *from == Type::Char {
+                (0, 0x10FFFF)
+            } else {
+                from.int_range().expect("integer type")
+            };
+            let (to_min, to_max) = if *to == Type::Char {
+                (0, 0x10FFFF)
+            } else {
+                to.int_range().expect("integer type")
+            };
+            self.load_temp(a, "x0");
+            if from_min < to_min {
+                self.line(format!("ldr x1, ={to_min}"));
+                self.line("cmp x0, x1");
+                self.line("b.lt yev_rt_conversion_overflow");
+            }
+            if from_max > to_max {
+                self.line(format!("ldr x1, ={to_max}"));
+                self.line("cmp x0, x1");
+                self.line(if from.is_signed_int() {
+                    "b.gt yev_rt_conversion_overflow"
+                } else {
+                    "b.hi yev_rt_conversion_overflow"
+                });
+            }
+            if *to == Type::Char {
+                self.div_counter += 1;
+                let ok = format!(".Lconv_char_{}_{}", mangle(&self.f.name), self.div_counter);
+                self.line("cmp x0, 55296");
+                self.line(format!("b.lo {ok}"));
+                self.line("cmp x0, 57343");
+                self.line("b.ls yev_rt_conversion_overflow");
+                self.out.push_str(&format!("{ok}:\n"));
+            }
+            self.store_temp(t, "x0");
+            return;
+        }
+        if from.is_integer() && to.is_float() {
+            self.load_temp(a, "x0");
+            let cvt = if from.is_signed_int() {
+                "scvtf"
+            } else {
+                "ucvtf"
+            };
+            if *to == Type::Float {
+                self.line(format!("{cvt} d0, x0"));
+                self.store_temp(t, "d0");
+            } else {
+                self.line(format!("{cvt} s0, x0"));
+                self.line("fmov w0, s0");
+                self.store_temp(t, "x0");
+            }
+            return;
+        }
+        if *from == Type::Float32 && *to == Type::Float {
+            self.load_temp(a, "x0");
+            self.line("fmov s0, w0");
+            self.line("fcvt d0, s0");
+            self.store_temp(t, "d0");
+            return;
+        }
+        if *from == Type::Float && *to == Type::Float32 {
+            self.load_temp(a, "d0");
+            self.line("fcvt s0, d0");
+            self.line("fmov w0, s0");
+            self.store_temp(t, "x0");
+            return;
+        }
+        if from.is_float() && to.is_integer() {
+            if *from == Type::Float32 {
+                self.load_temp(a, "x0");
+                self.line("fmov s0, w0");
+                self.line("fcvt d0, s0");
+            } else {
+                self.load_temp(a, "d0");
+            }
+            let (min, max) = to.int_range().expect("integer type");
+            let (lower, lower_inclusive) = if *to == Type::Int {
+                (min as f64, true)
+            } else {
+                ((min - 1) as f64, false)
+            };
+            let upper = (max + 1) as f64;
+            self.line("fcmp d0, d0");
+            self.line("b.vs yev_rt_conversion_overflow");
+            self.line(format!("ldr x1, ={}", lower.to_bits() as i64));
+            self.line("fmov d1, x1");
+            self.line("fcmp d0, d1");
+            self.line(if lower_inclusive {
+                "b.lo yev_rt_conversion_overflow"
+            } else {
+                "b.ls yev_rt_conversion_overflow"
+            });
+            self.line(format!("ldr x1, ={}", upper.to_bits() as i64));
+            self.line("fmov d1, x1");
+            self.line("fcmp d0, d1");
+            self.line("b.hs yev_rt_conversion_overflow");
+            if to.is_signed_int() {
+                self.line("fcvtzs x0, d0");
+            } else {
+                self.line("fcvtzu x0, d0");
+            }
+            self.store_temp(t, "x0");
+            return;
+        }
+        self.load_temp(a, "x0");
         self.store_temp(t, "x0");
     }
 }

@@ -1,0 +1,82 @@
+// TLS 1.3 server probe for run_tls_server.py.
+// Usage: tls_server <port> <cert_chain_pem> <key_pem> [alpn]
+// Accepts one connection, echoes each received chunk back
+// until close_notify, prints the negotiated suite/ALPN.
+// Exit 0 only on a clean handshake + echo + close.
+import "../../std/tls.yev";
+
+fn parse_port(text: &String) -> Int {
+    var value = 0;
+    var i = 0;
+    while i < text.len() {
+        let digit = text.byte_at(i) - 48;
+        if digit < 0 || digit > 9 {
+            return 0 - 1;
+        }
+        value = value * 10 + digit;
+        i = i + 1;
+    }
+    return value;
+}
+
+fn main() -> Int {
+    if arg_count() < 4 {
+        println("usage: tls_server <port> <chain_pem> <key_pem>");
+        return 2;
+    }
+    let port = parse_port(&arg(1));
+    let chain_pem = match read_file(&arg(2)) {
+        Ok(content) => content,
+        Err(e) => ""
+    };
+    let key_pem = match read_file(&arg(3)) {
+        Ok(content) => content,
+        Err(e) => ""
+    };
+    let alpn = if arg_count() >= 5 { arg(4) } else { "" };
+    if port <= 0 || chain_pem.len() == 0 || key_pem.len() == 0 {
+        println("TLS SERVER FAILED: bad args");
+        return 1;
+    }
+    println("TLS SERVER LISTENING");
+    var result = tls_accept_port(port, &chain_pem, &key_pem,
+        &alpn);
+    var conn = match result {
+        Ok(accepted) => accepted,
+        Err(reason) => {
+            println("TLS SERVER FAILED: " + reason);
+            return 1;
+        }
+    };
+    println("TLS SERVER CONNECTED suite="
+        + tls_negotiated_suite_name(&conn) + " alpn="
+        + tls_negotiated_alpn(&conn));
+    var echoed = 0;
+    var rounds = 0;
+    while rounds < 10000 {
+        let chunk = tls_recv(&mut conn);
+        if chunk.len() == 0 {
+            break;
+        }
+        echoed = echoed + chunk.len();
+        if !tls_send(&mut conn, &chunk) {
+            println("TLS SERVER FAILED: send: "
+                + tls_last_error(&conn));
+            tls_close(&mut conn);
+            return 1;
+        }
+        rounds = rounds + 1;
+    }
+    let problem = tls_last_error(&conn);
+    tls_close(&mut conn);
+    // A peer that closes TCP without close_notify (Python's
+    // SSLSocket.close does) is reported by the library as an
+    // error, correctly; this probe accepts it as end of echo.
+    if problem.len() > 0
+        && &problem != &"connection closed by peer" {
+        println("TLS SERVER FAILED: " + problem);
+        return 1;
+    }
+    println("TLS SERVER OK echoed=" + to_string(echoed));
+    return 0;
+}

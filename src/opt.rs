@@ -155,10 +155,14 @@ fn optimize_fn(f: &mut YirFn, stats: &mut OptStats) {
 fn inst_uses(inst: &Inst) -> Vec<Temp> {
     match inst {
         Inst::StoreLocal(_, t) => vec![*t],
-        Inst::Bin(_, _, a, b, _) => vec![*a, *b],
-        Inst::Neg(_, a, _) | Inst::Not(_, a) | Inst::ToFloat(_, a) | Inst::ToInt(_, a) => {
-            vec![*a]
-        }
+        Inst::Bin(_, _, a, b, _)
+        | Inst::BinWrap(_, _, a, b, _)
+        | Inst::BinOverflow(_, _, a, b, _) => vec![*a, *b],
+        Inst::Neg(_, a, _)
+        | Inst::Not(_, a)
+        | Inst::ToFloat(_, a)
+        | Inst::ToInt(_, a)
+        | Inst::Convert(_, a, _, _) => vec![*a],
         Inst::Call(_, _, args, _, _) => args.clone(),
         Inst::CallIndirect(_, callee, args, _, _) => {
             let mut v = vec![*callee];
@@ -179,6 +183,7 @@ fn inst_def(inst: &Inst) -> Option<Temp> {
     match inst {
         Inst::ConstInt(t, _)
         | Inst::ConstFloat(t, _)
+        | Inst::ConstFloat32(t, _)
         | Inst::ConstBool(t, _)
         | Inst::ConstStr(t, _)
         | Inst::LoadLocal(t, _)
@@ -186,10 +191,13 @@ fn inst_def(inst: &Inst) -> Option<Temp> {
         | Inst::FnAddr(t, _)
         | Inst::AllocBox(t, _)
         | Inst::Bin(t, _, _, _, _)
+        | Inst::BinWrap(t, _, _, _, _)
+        | Inst::BinOverflow(t, _, _, _, _)
         | Inst::Neg(t, _, _)
         | Inst::Not(t, _)
         | Inst::ToFloat(t, _)
         | Inst::ToInt(t, _)
+        | Inst::Convert(t, _, _, _)
         | Inst::Call(t, _, _, _, _)
         | Inst::CallIndirect(t, _, _, _, _)
         | Inst::RtCall(t, _, _, _)
@@ -209,11 +217,17 @@ fn rewrite_uses(inst: &mut Inst, map: &HashMap<Temp, Temp>) {
     };
     match inst {
         Inst::StoreLocal(_, t) => r(t),
-        Inst::Bin(_, _, a, b, _) => {
+        Inst::Bin(_, _, a, b, _)
+        | Inst::BinWrap(_, _, a, b, _)
+        | Inst::BinOverflow(_, _, a, b, _) => {
             r(a);
             r(b);
         }
-        Inst::Neg(_, a, _) | Inst::Not(_, a) | Inst::ToFloat(_, a) | Inst::ToInt(_, a) => r(a),
+        Inst::Neg(_, a, _)
+        | Inst::Not(_, a)
+        | Inst::ToFloat(_, a)
+        | Inst::ToInt(_, a)
+        | Inst::Convert(_, a, _, _) => r(a),
         Inst::Call(_, _, args, _, _) => args.iter_mut().for_each(r),
         Inst::CallIndirect(_, callee, args, _, _) => {
             r(callee);
@@ -579,12 +593,18 @@ fn shift_inst(
         Inst::Label(name) => Inst::Label(rename(name)),
         Inst::ConstInt(a, v) => Inst::ConstInt(t(*a), *v),
         Inst::ConstFloat(a, v) => Inst::ConstFloat(t(*a), *v),
+        Inst::ConstFloat32(a, v) => Inst::ConstFloat32(t(*a), *v),
         Inst::ConstBool(a, v) => Inst::ConstBool(t(*a), *v),
         Inst::ConstStr(a, v) => Inst::ConstStr(t(*a), v.clone()),
         Inst::LoadLocal(a, x) => Inst::LoadLocal(t(*a), l(*x)),
         Inst::StoreLocal(x, a) => Inst::StoreLocal(l(*x), t(*a)),
         Inst::AddrLocal(a, x) => Inst::AddrLocal(t(*a), l(*x)),
         Inst::Bin(a, op, x, y, ty) => Inst::Bin(t(*a), *op, t(*x), t(*y), ty.clone()),
+        Inst::BinWrap(a, op, x, y, ty) => Inst::BinWrap(t(*a), *op, t(*x), t(*y), ty.clone()),
+        Inst::BinOverflow(a, op, x, y, ty) => {
+            Inst::BinOverflow(t(*a), *op, t(*x), t(*y), ty.clone())
+        }
+        Inst::Convert(a, x, from, to) => Inst::Convert(t(*a), t(*x), from.clone(), to.clone()),
         Inst::Neg(a, x, ty) => Inst::Neg(t(*a), t(*x), ty.clone()),
         Inst::Not(a, x) => Inst::Not(t(*a), t(*x)),
         Inst::ToFloat(a, x) => Inst::ToFloat(t(*a), t(*x)),
@@ -655,11 +675,16 @@ fn eliminate_dead_fns(module: &mut YirModule) -> usize {
 // Constant folding (never folds a trapping operation)
 // ---------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum Const {
     Int(i64),
     Float(u64),
+    Float32(u32),
     Bool(bool),
+    /// Integer/Char constant of a non-Int type: signed value
+    /// (codepoint for Char) and its type. Folding must respect
+    /// the type's width and signedness, never i64 semantics.
+    TypedInt(i128, Type),
 }
 
 fn const_map(f: &YirFn) -> HashMap<Temp, Const> {
@@ -667,10 +692,21 @@ fn const_map(f: &YirFn) -> HashMap<Temp, Const> {
     for inst in &f.insts {
         match inst {
             Inst::ConstInt(t, n) => {
-                map.insert(*t, Const::Int(*n));
+                let ty = f.temp_types.get(t).cloned().unwrap_or(Type::Int);
+                let c = if ty == Type::Int {
+                    Const::Int(*n)
+                } else if ty.is_integer() || ty == Type::Char {
+                    Const::TypedInt(slot_value(*n, &ty), ty)
+                } else {
+                    continue;
+                };
+                map.insert(*t, c);
             }
             Inst::ConstFloat(t, n) => {
                 map.insert(*t, Const::Float(n.to_bits()));
+            }
+            Inst::ConstFloat32(t, n) => {
+                map.insert(*t, Const::Float32(n.to_bits()));
             }
             Inst::ConstBool(t, b) => {
                 map.insert(*t, Const::Bool(*b));
@@ -681,68 +717,143 @@ fn const_map(f: &YirFn) -> HashMap<Temp, Const> {
     map
 }
 
-fn fold_bin(op: BinOp, a: Const, b: Const) -> Option<Inst> {
-    match (a, b) {
-        (Const::Int(x), Const::Int(y)) => {
-            let int_result = match op {
-                BinOp::Add => x.checked_add(y),
-                BinOp::Sub => x.checked_sub(y),
-                BinOp::Mul => x.checked_mul(y),
-                BinOp::Div => {
-                    if y == 0 {
-                        None
-                    } else {
-                        x.checked_div(y)
-                    }
-                }
-                BinOp::Mod => {
-                    if y == 0 {
-                        None
-                    } else {
-                        x.checked_rem(y)
-                    }
-                }
-                BinOp::BitAnd => Some(x & y),
-                BinOp::BitOr => Some(x | y),
-                BinOp::BitXor => Some(x ^ y),
-                BinOp::Shl => {
-                    if (0..64).contains(&y) {
-                        Some(x << y)
-                    } else {
-                        None
-                    }
-                }
-                BinOp::Shr => {
-                    if (0..64).contains(&y) {
-                        Some(x >> y)
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
-            if let Some(v) = int_result {
-                return Some(Inst::ConstInt(0, v));
+/// Signed value of a slot bit pattern for an integer/Char type.
+fn slot_value(bits: i64, ty: &Type) -> i128 {
+    if ty.is_signed_int() {
+        bits as i128
+    } else {
+        bits as u64 as i128
+    }
+}
+
+/// Slot bit pattern of a value that fits an integer/Char type.
+fn value_slot(value: i128) -> i64 {
+    value as i64
+}
+
+fn const_int_value(c: &Const) -> Option<i128> {
+    match c {
+        Const::Int(v) => Some(*v as i128),
+        Const::TypedInt(v, _) => Some(*v),
+        _ => None,
+    }
+}
+
+/// Checked integer arithmetic in i128, range-checked against
+/// `ty`. Returns the result value, or None when the operation
+/// would trap (overflow, division by zero, shift out of range)
+/// and therefore must not fold.
+fn fold_int_bin(op: BinOp, x: i128, y: i128, ty: &Type) -> Option<i128> {
+    let (min, max) = ty.int_range()?;
+    let bits = ty.int_bits()?;
+    let result = match op {
+        BinOp::Add => x.checked_add(y)?,
+        BinOp::Sub => x.checked_sub(y)?,
+        BinOp::Mul => x.checked_mul(y)?,
+        BinOp::Div => {
+            if y == 0 {
+                return None;
             }
-            let bool_result = match op {
-                BinOp::Eq => Some(x == y),
-                BinOp::NotEq => Some(x != y),
-                BinOp::Lt => Some(x < y),
-                BinOp::Le => Some(x <= y),
-                BinOp::Gt => Some(x > y),
-                BinOp::Ge => Some(x >= y),
-                _ => None,
-            };
-            bool_result.map(|v| Inst::ConstBool(0, v))
+            x.checked_div(y)?
         }
+        BinOp::Mod => {
+            if y == 0 {
+                return None;
+            }
+            x.checked_rem(y)?
+        }
+        BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+            // Bitwise on the width-limited two's-complement form.
+            let mask: i128 = if bits == 64 {
+                u64::MAX as i128
+            } else {
+                (1i128 << bits) - 1
+            };
+            let (ux, uy) = (x & mask, y & mask);
+            let u = match op {
+                BinOp::BitAnd => ux & uy,
+                BinOp::BitOr => ux | uy,
+                _ => ux ^ uy,
+            };
+            if ty.is_signed_int() && u > max {
+                u - (mask + 1)
+            } else {
+                u
+            }
+        }
+        BinOp::Shl => {
+            if y < 0 || y >= bits as i128 {
+                return None;
+            }
+            // Bits shifted out are discarded (wrapping within
+            // the width), matching runtime shift semantics.
+            let mask: i128 = if bits == 64 {
+                u64::MAX as i128
+            } else {
+                (1i128 << bits) - 1
+            };
+            let u = ((x & mask) << y) & mask;
+            if ty.is_signed_int() && u > max {
+                u - (mask + 1)
+            } else {
+                u
+            }
+        }
+        BinOp::Shr => {
+            if y < 0 || y >= bits as i128 {
+                return None;
+            }
+            if ty.is_signed_int() {
+                x >> y
+            } else {
+                (x as u128 >> y) as i128
+            }
+        }
+        _ => return None,
+    };
+    if result < min || result > max {
+        return None;
+    }
+    Some(result)
+}
+
+fn fold_cmp(op: BinOp, ord: std::cmp::Ordering) -> Option<bool> {
+    use std::cmp::Ordering::*;
+    Some(match op {
+        BinOp::Eq => ord == Equal,
+        BinOp::NotEq => ord != Equal,
+        BinOp::Lt => ord == Less,
+        BinOp::Le => ord != Greater,
+        BinOp::Gt => ord == Greater,
+        BinOp::Ge => ord != Less,
+        _ => return None,
+    })
+}
+
+fn fold_bin(op: BinOp, a: &Const, b: &Const, operand_ty: &Type) -> Option<Inst> {
+    // Integer and Char operands: fold with the operand type's
+    // own width/signedness (Char only compares).
+    if operand_ty.is_integer() || *operand_ty == Type::Char {
+        let (x, y) = (const_int_value(a)?, const_int_value(b)?);
+        if let Some(v) = fold_cmp(op, x.cmp(&y)) {
+            return Some(Inst::ConstBool(0, v));
+        }
+        if *operand_ty == Type::Char {
+            return None;
+        }
+        let v = fold_int_bin(op, x, y, operand_ty)?;
+        return Some(Inst::ConstInt(0, value_slot(v)));
+    }
+    match (a, b) {
         (Const::Float(xb), Const::Float(yb)) => {
-            let x = f64::from_bits(xb);
-            let y = f64::from_bits(yb);
+            let x = f64::from_bits(*xb);
+            let y = f64::from_bits(*yb);
             let float_result = match op {
                 BinOp::Add => Some(x + y),
                 BinOp::Sub => Some(x - y),
                 BinOp::Mul => Some(x * y),
                 BinOp::Div => Some(x / y),
+                BinOp::Mod => Some(x % y),
                 _ => None,
             };
             if let Some(v) = float_result {
@@ -762,10 +873,38 @@ fn fold_bin(op: BinOp, a: Const, b: Const) -> Option<Inst> {
             };
             bool_result.map(|v| Inst::ConstBool(0, v))
         }
+        (Const::Float32(xb), Const::Float32(yb)) => {
+            let x = f32::from_bits(*xb);
+            let y = f32::from_bits(*yb);
+            let float_result = match op {
+                BinOp::Add => Some(x + y),
+                BinOp::Sub => Some(x - y),
+                BinOp::Mul => Some(x * y),
+                BinOp::Div => Some(x / y),
+                BinOp::Mod => Some(x % y),
+                _ => None,
+            };
+            if let Some(v) = float_result {
+                if v.is_finite() {
+                    return Some(Inst::ConstFloat32(0, v));
+                }
+                return None;
+            }
+            let bool_result = match op {
+                BinOp::Eq => Some(x == y),
+                BinOp::NotEq => Some(x != y),
+                BinOp::Lt => Some(x < y),
+                BinOp::Le => Some(x <= y),
+                BinOp::Gt => Some(x > y),
+                BinOp::Ge => Some(x >= y),
+                _ => None,
+            };
+            bool_result.map(|v| Inst::ConstBool(0, v))
+        }
         (Const::Bool(x), Const::Bool(y)) => {
             let v = match op {
-                BinOp::And => Some(x && y),
-                BinOp::Or => Some(x || y),
+                BinOp::And => Some(*x && *y),
+                BinOp::Or => Some(*x || *y),
                 BinOp::Eq => Some(x == y),
                 BinOp::NotEq => Some(x != y),
                 _ => None,
@@ -776,16 +915,80 @@ fn fold_bin(op: BinOp, a: Const, b: Const) -> Option<Inst> {
     }
 }
 
+/// Fold a checked conversion of a constant. Returns None when
+/// the conversion would panic at runtime (never fold a trap).
+fn fold_convert(c: &Const, from: &Type, to: &Type) -> Option<Inst> {
+    if from == to {
+        return match c {
+            Const::Int(v) => Some(Inst::ConstInt(0, *v)),
+            Const::TypedInt(v, _) => Some(Inst::ConstInt(0, value_slot(*v))),
+            Const::Float(b) => Some(Inst::ConstFloat(0, f64::from_bits(*b))),
+            Const::Float32(b) => Some(Inst::ConstFloat32(0, f32::from_bits(*b))),
+            Const::Bool(_) => None,
+        };
+    }
+    // Integer/Char source.
+    if let Some(v) = const_int_value(c) {
+        if to.is_integer() {
+            let (min, max) = to.int_range()?;
+            if v < min || v > max {
+                return None;
+            }
+            return Some(Inst::ConstInt(0, value_slot(v)));
+        }
+        if *to == Type::Char {
+            let ch = u32::try_from(v).ok().and_then(char::from_u32)?;
+            return Some(Inst::ConstInt(0, ch as i64));
+        }
+        if *to == Type::Float {
+            // i128 -> f64 rounds to nearest, as cvtsi2sd does
+            // for the in-range source values.
+            return Some(Inst::ConstFloat(0, v as f64));
+        }
+        if *to == Type::Float32 {
+            return Some(Inst::ConstFloat32(0, v as f32));
+        }
+        return None;
+    }
+    // Float source.
+    let fv: f64 = match c {
+        Const::Float(b) => f64::from_bits(*b),
+        Const::Float32(b) => f32::from_bits(*b) as f64,
+        _ => return None,
+    };
+    if to.is_integer() {
+        if !fv.is_finite() {
+            return None;
+        }
+        let trunc = fv.trunc();
+        let (min, max) = to.int_range()?;
+        // trunc is integral; compare in f64 with the exclusive
+        // upper bound max+1 (exact for all widths up to 64).
+        if trunc < min as f64 || trunc >= (max as f64) + 1.0 {
+            return None;
+        }
+        return Some(Inst::ConstInt(0, value_slot(trunc as i128)));
+    }
+    if *to == Type::Float {
+        return Some(Inst::ConstFloat(0, fv));
+    }
+    if *to == Type::Float32 {
+        return Some(Inst::ConstFloat32(0, fv as f32));
+    }
+    None
+}
+
 fn fold_constants(f: &mut YirFn) -> usize {
     let consts = const_map(f);
     let mut changed = 0;
     for inst in &mut f.insts {
         let replacement = match inst {
-            Inst::Bin(t, op, a, b, _) => match (consts.get(a), consts.get(b)) {
-                (Some(x), Some(y)) => fold_bin(*op, *x, *y).map(|mut r| {
+            Inst::Bin(t, op, a, b, ty) => match (consts.get(a), consts.get(b)) {
+                (Some(x), Some(y)) => fold_bin(*op, x, y, ty).map(|mut r| {
                     match &mut r {
                         Inst::ConstInt(rt, _)
                         | Inst::ConstFloat(rt, _)
+                        | Inst::ConstFloat32(rt, _)
                         | Inst::ConstBool(rt, _) => *rt = *t,
                         _ => {}
                     }
@@ -793,9 +996,76 @@ fn fold_constants(f: &mut YirFn) -> usize {
                 }),
                 _ => None,
             },
-            Inst::Neg(t, a, _) => match consts.get(a) {
+            Inst::BinWrap(t, op, a, b, ty) => match (consts.get(a), consts.get(b)) {
+                (Some(x), Some(y)) => {
+                    let (x, y) = (const_int_value(x), const_int_value(y));
+                    match (x, y) {
+                        (Some(x), Some(y)) => {
+                            let raw = match op {
+                                BinOp::Add => Some(x.wrapping_add(y)),
+                                BinOp::Sub => Some(x.wrapping_sub(y)),
+                                BinOp::Mul => Some(x.wrapping_mul(y)),
+                                _ => None,
+                            };
+                            raw.and_then(|raw| {
+                                let bits = ty.int_bits()?;
+                                let mask: i128 = if bits == 64 {
+                                    u64::MAX as i128
+                                } else {
+                                    (1i128 << bits) - 1
+                                };
+                                let u = raw & mask;
+                                let (_, max) = ty.int_range()?;
+                                let v = if ty.is_signed_int() && u > max {
+                                    u - (mask + 1)
+                                } else {
+                                    u
+                                };
+                                Some(Inst::ConstInt(*t, value_slot(v)))
+                            })
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+            Inst::BinOverflow(t, op, a, b, ty) => match (consts.get(a), consts.get(b)) {
+                (Some(x), Some(y)) => match (const_int_value(x), const_int_value(y)) {
+                    (Some(x), Some(y)) => fold_int_bin(*op, x, y, ty)
+                        .map_or(Some(Inst::ConstBool(*t, true)), |_| {
+                            Some(Inst::ConstBool(*t, false))
+                        }),
+                    _ => None,
+                },
+                _ => None,
+            },
+            Inst::Convert(t, a, from, to) => match consts.get(a) {
+                Some(c) => fold_convert(c, from, to).map(|mut r| {
+                    match &mut r {
+                        Inst::ConstInt(rt, _)
+                        | Inst::ConstFloat(rt, _)
+                        | Inst::ConstFloat32(rt, _) => *rt = *t,
+                        _ => {}
+                    }
+                    r
+                }),
+                None => None,
+            },
+            Inst::Neg(t, a, ty) => match consts.get(a) {
                 Some(Const::Int(x)) => x.checked_neg().map(|v| Inst::ConstInt(*t, v)),
+                Some(Const::TypedInt(x, _)) => {
+                    let (min, max) = ty
+                        .int_range()
+                        .unwrap_or((i64::MIN as i128, i64::MAX as i128));
+                    let v = -*x;
+                    if v < min || v > max {
+                        None
+                    } else {
+                        Some(Inst::ConstInt(*t, value_slot(v)))
+                    }
+                }
                 Some(Const::Float(xb)) => Some(Inst::ConstFloat(*t, -f64::from_bits(*xb))),
+                Some(Const::Float32(xb)) => Some(Inst::ConstFloat32(*t, -f32::from_bits(*xb))),
                 _ => None,
             },
             Inst::Not(t, a) => match consts.get(a) {
@@ -1089,6 +1359,7 @@ fn cse_key(inst: &Inst, addr_taken: &HashSet<Local>) -> Option<String> {
     match inst {
         Inst::ConstInt(_, v) => Some(format!("ci:{v}")),
         Inst::ConstFloat(_, v) => Some(format!("cf:{}", v.to_bits())),
+        Inst::ConstFloat32(_, v) => Some(format!("cf32:{}", v.to_bits())),
         Inst::ConstBool(_, v) => Some(format!("cb:{v}")),
         Inst::LoadLocal(_, l) if !addr_taken.contains(l) => Some(format!("load:{l}")),
         Inst::AddrLocal(_, l) => Some(format!("addr:{l}")),
@@ -1098,6 +1369,9 @@ fn cse_key(inst: &Inst, addr_taken: &HashSet<Local>) -> Option<String> {
         Inst::Not(_, a) => Some(format!("not:{a}")),
         Inst::ToFloat(_, a) => Some(format!("tof:{a}")),
         Inst::ToInt(_, a) => Some(format!("toi:{a}")),
+        Inst::Convert(_, a, from, to) => Some(format!("cvt:{a}:{from:?}:{to:?}")),
+        Inst::BinWrap(_, op, a, b, ty) => Some(format!("binwrap:{op:?}:{a}:{b}:{ty:?}")),
+        Inst::BinOverflow(_, op, a, b, ty) => Some(format!("binover:{op:?}:{a}:{b}:{ty:?}")),
         Inst::Bin(_, op, a, b, ty) => {
             // Commutative normalization only where it is exact.
             let commutative = matches!(
@@ -1353,7 +1627,7 @@ fn remove_unreachable(f: &mut YirFn) -> usize {
 // ---------------------------------------------------------------------
 
 fn is_scalar(ty: &Type) -> bool {
-    matches!(ty, Type::Int | Type::Float | Type::Bool)
+    ty.is_numeric() || matches!(ty, Type::Bool | Type::Char)
 }
 
 fn remove_dead_stores(f: &mut YirFn) -> usize {
@@ -1446,6 +1720,7 @@ fn is_pure(inst: &Inst) -> bool {
     match inst {
         Inst::ConstInt(..)
         | Inst::ConstFloat(..)
+        | Inst::ConstFloat32(..)
         | Inst::ConstBool(..)
         | Inst::FnAddr(..)
         | Inst::LoadLocal(..)
@@ -1454,9 +1729,11 @@ fn is_pure(inst: &Inst) -> bool {
         | Inst::Not(..)
         | Inst::ToFloat(..)
         | Inst::ToInt(..) => true,
+        // Wrapping ops and overflow predicates never trap.
+        Inst::BinWrap(..) | Inst::BinOverflow(..) => true,
         // Checked integer ops can trap; only non-trapping ops are pure.
         Inst::Bin(_, op, _, _, ty) => {
-            *ty == Type::Float
+            ty.is_float()
                 || matches!(
                     op,
                     BinOp::BitAnd
@@ -1472,7 +1749,7 @@ fn is_pure(inst: &Inst) -> bool {
                         | BinOp::Or
                 )
         }
-        Inst::Neg(_, _, ty) => *ty == Type::Float,
+        Inst::Neg(_, _, ty) => ty.is_float(),
         _ => false,
     }
 }

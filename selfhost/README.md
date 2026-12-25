@@ -7,7 +7,7 @@
 | `lexer.yev` | محلل معجمي: يطبع توكن واحدًا في كل سطر `kind:text` |
 | `parser.yev` | محلل قواعد لنحو اللغة كاملًا بما فيه موجات العمق: يقرأ ملف `.yev` ويطبع AST بصيغة S-expression ثابتة |
 | `checker.yev` | فاحص دلالي: أسماء/أنواع أساسية/قابلية تعديل/شمولية match/ملكية مبسطة، ويرفض البرامج الخاطئة بأكواد `E1xx/E2xx/E3xx` |
-| `compiler.yev` | مترجم لنطاق فرعي واسع (Int/Bool/String/List/struct/enum/match/Option/Result) يولّد Assembly x86-64؛ يترجم مصدره نفسه بنقطة ثبات حرفية |
+| `compiler.yev` | مترجم لنطاق فرعي واسع (Int/Bool/String/List/struct/enum/match/Option/Result/عقود/مولّدات فورية) يولّد Assembly x86-64؛ يترجم مصدره نفسه بنقطة ثبات حرفية |
 
 الاستضافة الذاتية الكاملة (مترجم YEV كامل بـYEV يبني نفسه) لم
 تكتمل بعد؛ هذا تقدم Stage 1: الـparser والـchecker يغطيان نحو
@@ -275,7 +275,7 @@ cc -nostdlib -static /tmp/fib.s -o /tmp/fib && /tmp/fib   # 55
   `write_file`/`append_file`/`file_exists`/`remove_file`،
   `time_ms`/`sleep_ms`، `char_string`/`byte_string`.
 - الـAssembly المولّد فيه `_start` وruntime خاص به (syscall
-  فقط، بلا libc، مخصّص bump على mmap بحجم 256MiB لا يحرّر).
+  فقط، بلا libc، مخصّص bump على mmap بحجم 1GiB افتراضيًا لا يحرّر؛ رُفع من 256MiB لأن فحص/ترجمة مصادر selfhost نفسها (~260KB) تجاوزها، والصفحات المقيمة هي الملموسة فقط).
   تمثيل القيم خاص بهذا المترجم وليس ABI 0: كل قيمة خانة 8
   بايتات، String مؤشر `[len][bytes]`، List خلية إلى
   `[len][cap][elems]`، enum/Option/Result مؤشر
@@ -285,7 +285,10 @@ cc -nostdlib -static /tmp/fib.s -o /tmp/fib && /tmp/fib   # 55
 `impl`/`trait`/`interface`/`class` وطرق أنواع المستخدم،
 tuples وأنماط tuple (فك tuple بـ`let` مرفوض هنا رغم قبول
 parser/checker/Stage 0 له)، imports، spawn/channels، TCP
-builtins، type aliases، مساواة مركبة. وحدود داخل النطاق:
+builtins، type aliases، مساواة مركبة، والمزايا المعتمدة على
+خيوط runtime: `lazy generator`/`Generator<T>` و`actor`
+و`CancelToken` و`async` — تُرفض برسالة نطاق فرعي واضحة
+(parser/checker يفهمانها دلاليًا؛ انظر الموجة الثالثة). وحدود داخل النطاق:
 
 - بدائل Or التي تربط الاسم نفسه من مواضع مختلفة في
   scrutinee (مثل `Point { x: v, y: _ } | Point { x: _, y: v }`)
@@ -305,6 +308,57 @@ builtins، type aliases، مساواة مركبة. وحدود داخل النط�
   (Unit مقابل Int)؛ تساهل معروف.
 - لا تحسينات؛ كل متغير خانة مكدس وتُعاد الخانات بين الكتل
   الشقيقة. الذاكرة لا تُحرّر أبدًا (arena).
+
+## نتائج الموجة الثالثة: عقود ومولّدات فورية، وتكافؤ lazy/actor/إلغاء (2026-12-25)
+
+معيار الاكتمال المعلن قبل التنفيذ: العقود
+(`requires`/`ensures`/`old()`/`result`) والمولّدات الفورية
+(`generator fn`/`yield`/`yield from`) مكتملة في الأدوات
+الثلاث بنفس دلالات Stage 0 (بما فيها رسائل ذعر انتهاك
+العقد حرفيًا بمواضعها، وفحص `ensures` على كل مخرج بما فيه
+انتشار `?`)؛ و`lazy generator` و`actor` والإلغاء التعاوني
+(`CancelToken`) مفهومة قواعديًا ودلاليًا في parser/checker
+بتكافؤ قبول/رفض مع Stage 0، ومرفوضة في compiler برسالة
+نطاق فرعي واضحة لأن تنفيذها يحتاج خيوط runtime لا يملكها
+النطاق الفرعي بعد. الاختبار
+`tests/selfhost3/test_selfhost3.py` (ويشغّله
+`scripts/check_selfhost3.py`) تفاضلي ضد Stage 0: النتيجة
+الفعلية **213/213 فحصًا ناجحًا** في نحو 30 ثانية، منها:
+
+- parser: صيغ `(generator-fn ...)` و`(lazy-generator-fn ...)`
+  و`(actor ...)` وبنود `(requires ...)`/`(ensures ...)` و
+  `(yield ...)`/`(yield-from ...)`، و12 حالة رفض قواعدي
+  مطابقة لـStage 0 (عقود على lazy/actor/trait-impl، `old()`
+  في requires، تعارض معامل `result`، yield خارج مولّد،
+  قيمة إرجاع/ذيل في مولّد، actor عام، handler بلا self،
+  أسماء handler محجوزة).
+- checker: 13 برنامجًا صحيحًا و21 خاطئًا تفاضليًا: عقود
+  (old/result/نوع البند/نقل معامل في ensures)، مولّدات
+  فورية وكسولة (نوع yield، yield-from Copy/Generator، نقل
+  Generator، `next` على قيمة ثابتة، معامل مستعار في lazy،
+  إعادة تعريف طرق Generator/CancelToken)، actors (tell/ask/
+  spawn/stop/حالة نهائية، قراءة حقل عبر المقبض، معاملات
+  مستعارة، أسماء محجوزة)، إلغاء (`cancel_token`/
+  `sleep_cancellable`/`spawn_cancellable` وقنوات قابلة
+  للإلغاء).
+- compiler: 21 برنامجًا صحيحًا يطابق Stage 0 في stdout
+  وstderr وكود الخروج حرفيًا (عقود منتهكة وغير منتهكة،
+  `old()` متداخل، ensures على مخرج `?`، مولّدات بعقود و
+  yield-from وخروج مبكر)، و11 مرفوضًا من الطرفين، و7
+  رفض نطاق فرعي صريح (lazy/actor/CancelToken/async وأنواعها).
+- مثال مطوّر خارجي `examples/contracts_generators.yev`
+  يعمل عبر الأدوات الأربع بالمخرجات نفسها.
+- انحدار: parser يحلل ملفات selfhost الأربعة وchecker
+  يقبلها كلها، وcompiler يطابق Stage 0 في hello/fibonacci.
+- نقطة الثبات: الـcompiler الذاتي يترجم `compiler.yev`
+  إلى Assembly، والنسخة الناتجة تترجم المصدر نفسه إلى
+  Assembly **مطابق حرفيًا (1212923 بايت)**، ثم تترجم
+  برنامج عقود/مولّدات وتشغّله بنجاح.
+
+حدود باقية بصراحة: تنفيذ lazy/actor/إلغاء/async في
+compiler الذاتي (خيوط runtime)، وasync/await/defer/select/
+guard في parser/checker الذاتيين، إضافة لقائمة
+«ما لا يدعمه» أعلاه.
 
 ## نتائج الموجة الثانية: أنماط مدى/@/بنية/if-let/while-let/let-else (2026-12-25)
 

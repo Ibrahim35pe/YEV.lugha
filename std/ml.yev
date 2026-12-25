@@ -1,16 +1,23 @@
 // YEV ML engine (written in YEV): small, real, trainable models --
 // least-squares linear regression, multi-feature regression and
-// binary logistic regression trained by gradient descent, kNN
-// classification -- plus the small dense-matrix algebra they need
-// and honest evaluation metrics. Everything is deterministic:
-// same data in, same model out (no randomness anywhere).
+// binary logistic regression trained by gradient descent, kNN,
+// CART decision tree and Gaussian naive Bayes classification,
+// k-means clustering, PCA dimensionality reduction, a fitted
+// standard scaler, k-fold cross-validation and honest evaluation
+// metrics, plus the small dense-matrix algebra they need.
+// Everything is deterministic: same data in, same model out
+// (no randomness anywhere; splits use a seeded shuffle).
 //
 // Scope, honestly: dense Float data that fits in memory, no GPU,
-// no autograd, no neural networks, no model file format. Invalid
-// shapes never crash: constructors/trainers return models with
+// no autograd, no neural networks, no SVM/ensemble methods, no
+// sparse data, no external model runtime (ONNX etc. -- the spec
+// ML engine's trusted-backend story is not this file). Decision
+// trees serialise to a documented text format
+// (ml_tree_serialize); other models do not yet. Invalid shapes
+// never crash: constructors/trainers return models with
 // trained=false (or 0x0 matrices), predictors return 0 / -1 as
 // documented per function, and metrics on mismatched input
-// return -1.0 rather than a plausible-looking number.
+// return a documented sentinel rather than a plausible number.
 
 // ---------- scalar helpers ----------
 fn ml_abs(x: Float) -> Float {
@@ -858,4 +865,1288 @@ fn ml_poly_features(x: Float, degree: Int) -> List<Float> {
         i = i + 1;
     }
     return out;
+}
+
+// ---- deepen wave 3: decision tree (CART), k-means ----
+
+// A classification tree stored as flat node arrays: node 0 is
+// the root; feature[node] = -1 marks a leaf predicting
+// label[node]; otherwise go left when x[feature] <= threshold.
+struct MlTreeModel {
+    feature: List<Int>,
+    threshold: List<Float>,
+    left: List<Int>,
+    right: List<Int>,
+    label: List<Int>,
+    trained: Bool,
+    dims: Int
+}
+fn ml_tree_untrained() -> MlTreeModel {
+    return MlTreeModel {
+        feature: [], threshold: [], left: [], right: [],
+        label: [], trained: false, dims: 0
+    };
+}
+// Gini impurity of the label multiset at `indices`:
+// 1 - sum(p_c^2). 0 = pure.
+fn ml_gini(labels: &List<Int>, indices: &List<Int>) -> Float {
+    if indices.len() == 0 {
+        return 0.0;
+    }
+    var classes: List<Int> = [];
+    var counts: List<Int> = [];
+    var i = 0;
+    while i < indices.len() {
+        let lab = labels[indices[i]];
+        var found = 0 - 1;
+        var c = 0;
+        while c < classes.len() {
+            if classes[c] == lab {
+                found = c;
+            }
+            c = c + 1;
+        }
+        if found < 0 {
+            classes.push(lab);
+            counts.push(1);
+        } else {
+            counts[found] = counts[found] + 1;
+        }
+        i = i + 1;
+    }
+    var sum_sq: Float = 0.0;
+    var c = 0;
+    while c < counts.len() {
+        let p = toFloat(counts[c]) / toFloat(indices.len());
+        sum_sq = sum_sq + p * p;
+        c = c + 1;
+    }
+    return 1.0 - sum_sq;
+}
+// Majority label at indices; ties keep the smallest label so
+// training is fully deterministic.
+fn ml_majority_label(labels: &List<Int>,
+                     indices: &List<Int>) -> Int {
+    var best_label = 0;
+    var best_count = 0 - 1;
+    var i = 0;
+    while i < indices.len() {
+        let lab = labels[indices[i]];
+        var count = 0;
+        var j = 0;
+        while j < indices.len() {
+            if labels[indices[j]] == lab {
+                count = count + 1;
+            }
+            j = j + 1;
+        }
+        if count > best_count
+            || (count == best_count && lab < best_label) {
+            best_count = count;
+            best_label = lab;
+        }
+        i = i + 1;
+    }
+    return best_label;
+}
+// Recursive CART builder; returns the new node's index.
+// Splits on the (feature, midpoint threshold) pair with the
+// lowest weighted Gini impurity, requiring both sides to hold
+// at least min_leaf samples. A zero-gain split is still taken
+// (as in scikit-learn's default): XOR-like structure has zero
+// gain at the root and only pays off one level down, so
+// requiring strict improvement would refuse to learn it.
+// Depth and min_leaf bound the growth.
+fn ml_tree_build(model: &mut MlTreeModel,
+                 features: &List<List<Float>>,
+                 labels: &List<Int>, indices: &List<Int>,
+                 depth: Int, max_depth: Int,
+                 min_leaf: Int) -> Int {
+    let node = model.feature.len();
+    model.feature.push(0 - 1);
+    model.threshold.push(0.0);
+    model.left.push(0 - 1);
+    model.right.push(0 - 1);
+    model.label.push(ml_majority_label(labels, indices));
+    let own_gini = ml_gini(labels, indices);
+    if depth >= max_depth || own_gini <= 0.0
+        || indices.len() < 2 * min_leaf {
+        return node;
+    }
+    let dims = features[0].len();
+    var best_feature = 0 - 1;
+    var best_threshold: Float = 0.0;
+    // Epsilon above own impurity: zero-gain splits qualify.
+    var best_score = own_gini + 0.000000001;
+    var f = 0;
+    while f < dims {
+        // Candidate thresholds: midpoints between consecutive
+        // distinct sorted values of feature f.
+        var order: List<Int> = [];
+        var i = 0;
+        while i < indices.len() {
+            order.push(indices[i]);
+            i = i + 1;
+        }
+        // Insertion sort by feature value (stable, deterministic).
+        i = 1;
+        while i < order.len() {
+            let key = order[i];
+            var j = i - 1;
+            while j >= 0
+                && features[order[j]][f] > features[key][f] {
+                order[j + 1] = order[j];
+                j = j - 1;
+            }
+            order[j + 1] = key;
+            i = i + 1;
+        }
+        var split_at = min_leaf;
+        while split_at <= order.len() - min_leaf {
+            let lo_v = features[order[split_at - 1]][f];
+            let hi_v = features[order[split_at]][f];
+            if hi_v > lo_v {
+                var left_idx: List<Int> = [];
+                var right_idx: List<Int> = [];
+                var k = 0;
+                while k < order.len() {
+                    if k < split_at {
+                        left_idx.push(order[k]);
+                    } else {
+                        right_idx.push(order[k]);
+                    }
+                    k = k + 1;
+                }
+                let score = (toFloat(left_idx.len())
+                        * ml_gini(labels, &left_idx)
+                    + toFloat(right_idx.len())
+                        * ml_gini(labels, &right_idx))
+                    / toFloat(order.len());
+                if score < best_score {
+                    best_score = score;
+                    best_feature = f;
+                    best_threshold = (lo_v + hi_v) / 2.0;
+                }
+            }
+            split_at = split_at + 1;
+        }
+        f = f + 1;
+    }
+    if best_feature < 0 {
+        return node;
+    }
+    var left_idx: List<Int> = [];
+    var right_idx: List<Int> = [];
+    var i = 0;
+    while i < indices.len() {
+        if features[indices[i]][best_feature] <= best_threshold {
+            left_idx.push(indices[i]);
+        } else {
+            right_idx.push(indices[i]);
+        }
+        i = i + 1;
+    }
+    if left_idx.len() == 0 || right_idx.len() == 0 {
+        return node;
+    }
+    let left_node = ml_tree_build(model, features, labels,
+                                  &left_idx, depth + 1,
+                                  max_depth, min_leaf);
+    let right_node = ml_tree_build(model, features, labels,
+                                   &right_idx, depth + 1,
+                                   max_depth, min_leaf);
+    model.feature[node] = best_feature;
+    model.threshold[node] = best_threshold;
+    model.left[node] = left_node;
+    model.right[node] = right_node;
+    return node;
+}
+// Train a CART classification tree. max_depth <= 0 means a
+// single majority leaf is refused (untrained) -- pass a real
+// depth; min_leaf < 1 is treated as 1. Ragged/empty/mismatched
+// input returns trained=false, never a crash.
+fn ml_tree_train(features: &List<List<Float>>,
+                 labels: &List<Int>, max_depth: Int,
+                 min_leaf: Int) -> MlTreeModel {
+    if features.len() == 0 || features.len() != labels.len()
+        || max_depth <= 0 {
+        return ml_tree_untrained();
+    }
+    let dims = features[0].len();
+    if dims == 0 {
+        return ml_tree_untrained();
+    }
+    var i = 0;
+    while i < features.len() {
+        if features[i].len() != dims {
+            return ml_tree_untrained();
+        }
+        i = i + 1;
+    }
+    var leaf = min_leaf;
+    if leaf < 1 { leaf = 1; }
+    var model = ml_tree_untrained();
+    model.dims = dims;
+    var all: List<Int> = [];
+    i = 0;
+    while i < features.len() {
+        all.push(i);
+        i = i + 1;
+    }
+    ml_tree_build(&mut model, features, labels, &all, 0,
+                  max_depth, leaf);
+    model.trained = true;
+    return model;
+}
+// Predicted label, or -1 for an untrained model / wrong width.
+fn ml_tree_predict(model: &MlTreeModel,
+                   x: &List<Float>) -> Int {
+    if !model.trained || x.len() != model.dims
+        || model.feature.len() == 0 {
+        return 0 - 1;
+    }
+    var node = 0;
+    var steps = 0;
+    while model.feature[node] >= 0 && steps <= model.feature.len() {
+        if x[model.feature[node]] <= model.threshold[node] {
+            node = model.left[node];
+        } else {
+            node = model.right[node];
+        }
+        if node < 0 || node >= model.feature.len() {
+            return 0 - 1;
+        }
+        steps = steps + 1;
+    }
+    return model.label[node];
+}
+fn ml_tree_node_count(model: &MlTreeModel) -> Int {
+    return model.feature.len();
+}
+
+// K-means (Lloyd's algorithm) with deterministic farthest-point
+// initialisation: first centroid is the point farthest from the
+// data mean, each next is farthest from the chosen set. Same
+// data in, same clusters out -- no RNG anywhere.
+struct MlKMeansModel {
+    centroids: List<List<Float>>,
+    assignments: List<Int>,
+    inertia: Float,
+    iterations: Int,
+    trained: Bool,
+    dims: Int
+}
+fn ml_kmeans_untrained() -> MlKMeansModel {
+    return MlKMeansModel {
+        centroids: [], assignments: [], inertia: 0.0 - 1.0,
+        iterations: 0, trained: false, dims: 0
+    };
+}
+fn ml_sq_distance(a: &List<Float>, b: &List<Float>) -> Float {
+    var sum: Float = 0.0;
+    var i = 0;
+    while i < a.len() && i < b.len() {
+        let d = a[i] - b[i];
+        sum = sum + d * d;
+        i = i + 1;
+    }
+    return sum;
+}
+fn ml_copy_point(p: &List<Float>) -> List<Float> {
+    var out: List<Float> = [];
+    var i = 0;
+    while i < p.len() {
+        out.push(p[i]);
+        i = i + 1;
+    }
+    return out;
+}
+// Train k-means. k must be 1..n; max_iter <= 0 is refused.
+// Inertia is the final sum of squared distances to the assigned
+// centroid. An emptied cluster keeps its previous centroid
+// (documented; with farthest-point init on distinct points this
+// is rare, and it keeps the result deterministic).
+fn ml_kmeans_train(points: &List<List<Float>>, k: Int,
+                   max_iter: Int) -> MlKMeansModel {
+    if points.len() == 0 || k < 1 || k > points.len()
+        || max_iter <= 0 {
+        return ml_kmeans_untrained();
+    }
+    let dims = points[0].len();
+    if dims == 0 {
+        return ml_kmeans_untrained();
+    }
+    var i = 0;
+    while i < points.len() {
+        if points[i].len() != dims {
+            return ml_kmeans_untrained();
+        }
+        i = i + 1;
+    }
+    // Farthest-point initialisation.
+    var mean: List<Float> = [];
+    var d = 0;
+    while d < dims {
+        var sum: Float = 0.0;
+        i = 0;
+        while i < points.len() {
+            sum = sum + points[i][d];
+            i = i + 1;
+        }
+        mean.push(sum / toFloat(points.len()));
+        d = d + 1;
+    }
+    var centroids: List<List<Float>> = [];
+    var first = 0;
+    var first_dist: Float = 0.0 - 1.0;
+    i = 0;
+    while i < points.len() {
+        let dist = ml_sq_distance(&points[i], &mean);
+        if dist > first_dist {
+            first_dist = dist;
+            first = i;
+        }
+        i = i + 1;
+    }
+    centroids.push(ml_copy_point(&points[first]));
+    while centroids.len() < k {
+        var best = 0;
+        var best_dist: Float = 0.0 - 1.0;
+        i = 0;
+        while i < points.len() {
+            var nearest: Float = 0.0 - 1.0;
+            var c = 0;
+            while c < centroids.len() {
+                let dist = ml_sq_distance(&points[i],
+                                          &centroids[c]);
+                if nearest < 0.0 || dist < nearest {
+                    nearest = dist;
+                }
+                c = c + 1;
+            }
+            if nearest > best_dist {
+                best_dist = nearest;
+                best = i;
+            }
+            i = i + 1;
+        }
+        centroids.push(ml_copy_point(&points[best]));
+    }
+    var assignments: List<Int> = [];
+    i = 0;
+    while i < points.len() {
+        assignments.push(0 - 1);
+        i = i + 1;
+    }
+    var iterations = 0;
+    var changed = true;
+    while changed && iterations < max_iter {
+        changed = false;
+        iterations = iterations + 1;
+        // Assign.
+        i = 0;
+        while i < points.len() {
+            var best = 0;
+            var best_dist = ml_sq_distance(&points[i],
+                                           &centroids[0]);
+            var c = 1;
+            while c < k {
+                let dist = ml_sq_distance(&points[i],
+                                          &centroids[c]);
+                if dist < best_dist {
+                    best_dist = dist;
+                    best = c;
+                }
+                c = c + 1;
+            }
+            if assignments[i] != best {
+                assignments[i] = best;
+                changed = true;
+            }
+            i = i + 1;
+        }
+        if !changed {
+            iterations = iterations - 1;
+        } else {
+            // Recompute centroids as cluster means.
+            var sums: List<List<Float>> = [];
+            var counts: List<Int> = [];
+            var c = 0;
+            while c < k {
+                var row: List<Float> = [];
+                d = 0;
+                while d < dims {
+                    row.push(0.0);
+                    d = d + 1;
+                }
+                sums.push(row);
+                counts.push(0);
+                c = c + 1;
+            }
+            i = 0;
+            while i < points.len() {
+                let a = assignments[i];
+                counts[a] = counts[a] + 1;
+                d = 0;
+                while d < dims {
+                    sums[a][d] = sums[a][d] + points[i][d];
+                    d = d + 1;
+                }
+                i = i + 1;
+            }
+            c = 0;
+            while c < k {
+                if counts[c] > 0 {
+                    d = 0;
+                    while d < dims {
+                        centroids[c][d] = sums[c][d]
+                            / toFloat(counts[c]);
+                        d = d + 1;
+                    }
+                }
+                c = c + 1;
+            }
+        }
+    }
+    var inertia: Float = 0.0;
+    i = 0;
+    while i < points.len() {
+        inertia = inertia + ml_sq_distance(
+            &points[i], &centroids[assignments[i]]);
+        i = i + 1;
+    }
+    return MlKMeansModel {
+        centroids: centroids, assignments: assignments,
+        inertia: inertia, iterations: iterations,
+        trained: true, dims: dims
+    };
+}
+// Nearest centroid index for a new point, or -1.
+fn ml_kmeans_predict(model: &MlKMeansModel,
+                     x: &List<Float>) -> Int {
+    if !model.trained || x.len() != model.dims
+        || model.centroids.len() == 0 {
+        return 0 - 1;
+    }
+    var best = 0;
+    var best_dist = ml_sq_distance(x, &model.centroids[0]);
+    var c = 1;
+    while c < model.centroids.len() {
+        let dist = ml_sq_distance(x, &model.centroids[c]);
+        if dist < best_dist {
+            best_dist = dist;
+            best = c;
+        }
+        c = c + 1;
+    }
+    return best;
+}
+
+// ---- deepen wave 3 (completion): scaler, Gaussian naive
+// Bayes, PCA, cross-validation, R2/log-loss, tree serialisation
+
+fn ml_ln(x: Float) -> Float {
+    if x <= 0.0 {
+        return 0.0 - 1.0e30;
+    }
+    var v = x;
+    var k = 0;
+    while v > 1.5 {
+        v = v / 2.0;
+        k = k + 1;
+    }
+    while v < 0.75 {
+        v = v * 2.0;
+        k = k - 1;
+    }
+    let t = (v - 1.0) / (v + 1.0);
+    let t2 = t * t;
+    var term = t;
+    var sum = t;
+    var n = 1;
+    while n <= 12 {
+        term = term * t2;
+        sum = sum + term / toFloat(2 * n + 1);
+        n = n + 1;
+    }
+    return 2.0 * sum + toFloat(k) * 0.6931471805599453;
+}
+fn ml_data_dims(features: &List<List<Float>>) -> Int {
+    if features.len() == 0 {
+        return 0 - 1;
+    }
+    let dims = features[0].len();
+    if dims == 0 {
+        return 0 - 1;
+    }
+    var i = 0;
+    while i < features.len() {
+        if features[i].len() != dims {
+            return 0 - 1;
+        }
+        i = i + 1;
+    }
+    return dims;
+}
+
+// Standard scaler fitted on training data, applied unchanged to
+// later data (the train/test hygiene every ML library enforces
+// by separating fit from transform). Constant features get
+// scale 1 so transform yields 0 there, never NaN.
+struct MlScaler {
+    means: List<Float>,
+    scales: List<Float>,
+    fitted: Bool,
+    dims: Int
+}
+fn ml_scaler_fit(features: &List<List<Float>>) -> MlScaler {
+    let dims = ml_data_dims(features);
+    if dims < 0 {
+        return MlScaler {
+            means: [], scales: [], fitted: false, dims: 0
+        };
+    }
+    var means: List<Float> = [];
+    var scales: List<Float> = [];
+    var d = 0;
+    while d < dims {
+        var sum: Float = 0.0;
+        var i = 0;
+        while i < features.len() {
+            sum = sum + features[i][d];
+            i = i + 1;
+        }
+        let mean = sum / toFloat(features.len());
+        var var_sum: Float = 0.0;
+        i = 0;
+        while i < features.len() {
+            let diff = features[i][d] - mean;
+            var_sum = var_sum + diff * diff;
+            i = i + 1;
+        }
+        var scale = ml_sqrt(var_sum / toFloat(features.len()));
+        if scale == 0.0 {
+            scale = 1.0;
+        }
+        means.push(mean);
+        scales.push(scale);
+        d = d + 1;
+    }
+    return MlScaler {
+        means: means, scales: scales, fitted: true, dims: dims
+    };
+}
+fn ml_scaler_transform(scaler: &MlScaler,
+                       x: &List<Float>) -> List<Float> {
+    var out: List<Float> = [];
+    if !scaler.fitted || x.len() != scaler.dims {
+        return [];
+    }
+    var d = 0;
+    while d < scaler.dims {
+        out.push((x[d] - scaler.means[d]) / scaler.scales[d]);
+        d = d + 1;
+    }
+    return out;
+}
+fn ml_scaler_transform_all(scaler: &MlScaler,
+                           features: &List<List<Float>>)
+        -> List<List<Float>> {
+    var out: List<List<Float>> = [];
+    var i = 0;
+    while i < features.len() {
+        out.push(ml_scaler_transform(scaler, &features[i]));
+        i = i + 1;
+    }
+    return out;
+}
+fn ml_scaler_inverse(scaler: &MlScaler,
+                     x: &List<Float>) -> List<Float> {
+    var out: List<Float> = [];
+    if !scaler.fitted || x.len() != scaler.dims {
+        return [];
+    }
+    var d = 0;
+    while d < scaler.dims {
+        out.push(x[d] * scaler.scales[d] + scaler.means[d]);
+        d = d + 1;
+    }
+    return out;
+}
+
+// Gaussian naive Bayes: per class, per feature mean/variance
+// (variance floored at 1e-9 for constant features), class prior
+// from frequencies. Prediction by maximum log posterior.
+struct MlNaiveBayesModel {
+    classes: List<Int>,
+    means: List<List<Float>>,
+    variances: List<List<Float>>,
+    log_priors: List<Float>,
+    trained: Bool,
+    dims: Int
+}
+fn ml_nb_untrained() -> MlNaiveBayesModel {
+    return MlNaiveBayesModel {
+        classes: [], means: [], variances: [], log_priors: [],
+        trained: false, dims: 0
+    };
+}
+fn ml_nb_train(features: &List<List<Float>>,
+               labels: &List<Int>) -> MlNaiveBayesModel {
+    let dims = ml_data_dims(features);
+    if dims < 0 || features.len() != labels.len() {
+        return ml_nb_untrained();
+    }
+    var classes: List<Int> = [];
+    var i = 0;
+    while i < labels.len() {
+        var seen = false;
+        var c = 0;
+        while c < classes.len() {
+            if classes[c] == labels[i] { seen = true; }
+            c = c + 1;
+        }
+        if !seen {
+            classes.push(labels[i]);
+        }
+        i = i + 1;
+    }
+    // Sort classes ascending for determinism.
+    var a = 1;
+    while a < classes.len() {
+        let key = classes[a];
+        var b = a - 1;
+        while b >= 0 && classes[b] > key {
+            classes[b + 1] = classes[b];
+            b = b - 1;
+        }
+        classes[b + 1] = key;
+        a = a + 1;
+    }
+    var means: List<List<Float>> = [];
+    var variances: List<List<Float>> = [];
+    var log_priors: List<Float> = [];
+    var c = 0;
+    while c < classes.len() {
+        var count = 0;
+        i = 0;
+        while i < labels.len() {
+            if labels[i] == classes[c] { count = count + 1; }
+            i = i + 1;
+        }
+        log_priors.push(ml_ln(toFloat(count)
+                              / toFloat(labels.len())));
+        var mean_row: List<Float> = [];
+        var var_row: List<Float> = [];
+        var d = 0;
+        while d < dims {
+            var sum: Float = 0.0;
+            i = 0;
+            while i < labels.len() {
+                if labels[i] == classes[c] {
+                    sum = sum + features[i][d];
+                }
+                i = i + 1;
+            }
+            let mean = sum / toFloat(count);
+            var var_sum: Float = 0.0;
+            i = 0;
+            while i < labels.len() {
+                if labels[i] == classes[c] {
+                    let diff = features[i][d] - mean;
+                    var_sum = var_sum + diff * diff;
+                }
+                i = i + 1;
+            }
+            var variance = var_sum / toFloat(count);
+            if variance < 1.0e-9 {
+                variance = 1.0e-9;
+            }
+            mean_row.push(mean);
+            var_row.push(variance);
+            d = d + 1;
+        }
+        means.push(mean_row);
+        variances.push(var_row);
+        c = c + 1;
+    }
+    return MlNaiveBayesModel {
+        classes: classes, means: means, variances: variances,
+        log_priors: log_priors, trained: true, dims: dims
+    };
+}
+// Unnormalised log posterior per class (same order as
+// model.classes); empty list when untrained/wrong width.
+fn ml_nb_log_scores(model: &MlNaiveBayesModel,
+                    x: &List<Float>) -> List<Float> {
+    var out: List<Float> = [];
+    if !model.trained || x.len() != model.dims {
+        return [];
+    }
+    var c = 0;
+    while c < model.classes.len() {
+        var score = model.log_priors[c];
+        var d = 0;
+        while d < model.dims {
+            let variance = model.variances[c][d];
+            let diff = x[d] - model.means[c][d];
+            score = score - 0.5 * ml_ln(2.0 * 3.141592653589793
+                                         * variance)
+                - diff * diff / (2.0 * variance);
+            d = d + 1;
+        }
+        out.push(score);
+        c = c + 1;
+    }
+    return out;
+}
+fn ml_nb_predict(model: &MlNaiveBayesModel,
+                 x: &List<Float>) -> Int {
+    let scores = ml_nb_log_scores(model, x);
+    if scores.len() == 0 {
+        return 0 - 1;
+    }
+    var best = 0;
+    var c = 1;
+    while c < scores.len() {
+        if scores[c] > scores[best] {
+            best = c;
+        }
+        c = c + 1;
+    }
+    return model.classes[best];
+}
+
+// PCA by power iteration on the covariance matrix with
+// deflation. Components are unit vectors; sign is fixed by
+// making the largest-magnitude entry positive, so results are
+// deterministic across runs.
+struct MlPcaModel {
+    means: List<Float>,
+    components: List<List<Float>>,
+    explained_variance: List<Float>,
+    total_variance: Float,
+    fitted: Bool,
+    dims: Int
+}
+fn ml_pca_unfitted() -> MlPcaModel {
+    return MlPcaModel {
+        means: [], components: [], explained_variance: [],
+        total_variance: 0.0, fitted: false, dims: 0
+    };
+}
+// Subtract projections onto existing components and
+// renormalise. Returns an empty list when nothing orthogonal
+// remains (degenerate direction).
+fn ml_orthogonalize(vec: &List<Float>,
+                    components: &List<List<Float>>)
+        -> List<Float> {
+    var out = ml_copy_point(vec);
+    var c = 0;
+    while c < components.len() {
+        let proj = ml_dot(&out, &components[c]);
+        var d = 0;
+        while d < out.len() {
+            out[d] = out[d] - proj * components[c][d];
+            d = d + 1;
+        }
+        c = c + 1;
+    }
+    let norm = ml_norm(&out);
+    if norm < 1.0e-12 {
+        var empty: List<Float> = [];
+        return empty;
+    }
+    var d = 0;
+    while d < out.len() {
+        out[d] = out[d] / norm;
+        d = d + 1;
+    }
+    return out;
+}
+fn ml_pca_fit(features: &List<List<Float>>,
+              n_components: Int) -> MlPcaModel {
+    let dims = ml_data_dims(features);
+    if dims < 0 || n_components < 1 || n_components > dims
+        || features.len() < 2 {
+        return ml_pca_unfitted();
+    }
+    var means: List<Float> = [];
+    var d = 0;
+    while d < dims {
+        var sum: Float = 0.0;
+        var i = 0;
+        while i < features.len() {
+            sum = sum + features[i][d];
+            i = i + 1;
+        }
+        means.push(sum / toFloat(features.len()));
+        d = d + 1;
+    }
+    // Covariance matrix (population, /n).
+    var cov: List<List<Float>> = [];
+    var r = 0;
+    while r < dims {
+        var row: List<Float> = [];
+        var c = 0;
+        while c < dims {
+            var sum: Float = 0.0;
+            var i = 0;
+            while i < features.len() {
+                sum = sum + (features[i][r] - means[r])
+                    * (features[i][c] - means[c]);
+                i = i + 1;
+            }
+            row.push(sum / toFloat(features.len()));
+            c = c + 1;
+        }
+        cov.push(row);
+        r = r + 1;
+    }
+    var total_variance: Float = 0.0;
+    d = 0;
+    while d < dims {
+        total_variance = total_variance + cov[d][d];
+        d = d + 1;
+    }
+    var components: List<List<Float>> = [];
+    var explained: List<Float> = [];
+    var comp = 0;
+    while comp < n_components {
+        // Deterministic start: basis vector of the largest
+        // remaining diagonal, tilted so equal diagonals still
+        // converge to the true direction.
+        var start = 0;
+        d = 1;
+        while d < dims {
+            if cov[d][d] > cov[start][start] {
+                start = d;
+            }
+            d = d + 1;
+        }
+        var vec: List<Float> = [];
+        d = 0;
+        while d < dims {
+            if d == start {
+                vec.push(1.0);
+            } else {
+                vec.push(0.01);
+            }
+            d = d + 1;
+        }
+        // Start orthogonal to previous components; if the
+        // tilted start degenerates, fall back to basis vectors.
+        var ortho = ml_orthogonalize(&vec, &components);
+        if ortho.len() == 0 {
+            var basis = 0;
+            while basis < dims && ortho.len() == 0 {
+                var candidate: List<Float> = [];
+                d = 0;
+                while d < dims {
+                    if d == basis {
+                        candidate.push(1.0);
+                    } else {
+                        candidate.push(0.0);
+                    }
+                    d = d + 1;
+                }
+                ortho = ml_orthogonalize(&candidate, &components);
+                basis = basis + 1;
+            }
+        }
+        if ortho.len() > 0 {
+            vec = ortho;
+        }
+        var eigenvalue: Float = 0.0;
+        var iter = 0;
+        while iter < 500 {
+            var next: List<Float> = [];
+            r = 0;
+            while r < dims {
+                var sum: Float = 0.0;
+                var c = 0;
+                while c < dims {
+                    sum = sum + cov[r][c] * vec[c];
+                    c = c + 1;
+                }
+                next.push(sum);
+                r = r + 1;
+            }
+            let norm = ml_norm(&next);
+            if norm < 1.0e-15 {
+                // No variance left in this direction (data is
+                // lower-rank than requested): keep the current
+                // orthogonal vec with eigenvalue 0.
+                eigenvalue = 0.0;
+                iter = 500;
+            } else {
+                d = 0;
+                while d < dims {
+                    next[d] = next[d] / norm;
+                    d = d + 1;
+                }
+                // Keep iterates orthogonal to previous
+                // components -- deflation alone lets rounding
+                // pull later components back onto earlier ones
+                // when eigenvalues are (near) zero.
+                let ortho_next = ml_orthogonalize(&next,
+                                                  &components);
+                if ortho_next.len() > 0 {
+                    next = ortho_next;
+                }
+                var change: Float = 0.0;
+                d = 0;
+                while d < dims {
+                    let diff = ml_abs(next[d] - vec[d]);
+                    if diff > change { change = diff; }
+                    d = d + 1;
+                }
+                vec = next;
+                eigenvalue = norm;
+                if change < 1.0e-12 {
+                    iter = 500;
+                } else {
+                    iter = iter + 1;
+                }
+            }
+        }
+        // Sign convention: largest-magnitude entry positive.
+        var biggest = 0;
+        d = 1;
+        while d < dims {
+            if ml_abs(vec[d]) > ml_abs(vec[biggest]) {
+                biggest = d;
+            }
+            d = d + 1;
+        }
+        if vec[biggest] < 0.0 {
+            d = 0;
+            while d < dims {
+                vec[d] = 0.0 - vec[d];
+                d = d + 1;
+            }
+        }
+        components.push(ml_copy_point(&vec));
+        explained.push(eigenvalue);
+        // Deflate: cov -= eigenvalue * v v^T.
+        r = 0;
+        while r < dims {
+            var c = 0;
+            while c < dims {
+                cov[r][c] = cov[r][c]
+                    - eigenvalue * vec[r] * vec[c];
+                c = c + 1;
+            }
+            r = r + 1;
+        }
+        comp = comp + 1;
+    }
+    return MlPcaModel {
+        means: means, components: components,
+        explained_variance: explained,
+        total_variance: total_variance, fitted: true,
+        dims: dims
+    };
+}
+// Project one point onto the components (centred by the fitted
+// means). Empty list when unfitted/wrong width.
+fn ml_pca_transform(model: &MlPcaModel,
+                    x: &List<Float>) -> List<Float> {
+    var out: List<Float> = [];
+    if !model.fitted || x.len() != model.dims {
+        return [];
+    }
+    var centred: List<Float> = [];
+    var d = 0;
+    while d < model.dims {
+        centred.push(x[d] - model.means[d]);
+        d = d + 1;
+    }
+    var c = 0;
+    while c < model.components.len() {
+        out.push(ml_dot(&centred, &model.components[c]));
+        c = c + 1;
+    }
+    return out;
+}
+// Fraction of total variance per component; empty when unfitted
+// or total variance is 0.
+fn ml_pca_explained_ratio(model: &MlPcaModel) -> List<Float> {
+    var out: List<Float> = [];
+    if !model.fitted || model.total_variance <= 0.0 {
+        return [];
+    }
+    var c = 0;
+    while c < model.explained_variance.len() {
+        out.push(model.explained_variance[c]
+                 / model.total_variance);
+        c = c + 1;
+    }
+    return out;
+}
+
+// K-fold cross-validation accuracy in per-mille. Folds are
+// interleaved (sample i goes to fold i % k) after no shuffling:
+// deterministic, and stratified enough when the data is not
+// sorted by class -- shuffle first if it is (ml_test_indices
+// documents the seeded shuffle). -1 on invalid input.
+fn ml_cv_tree_accuracy_milli(features: &List<List<Float>>,
+                            labels: &List<Int>, folds: Int,
+                            max_depth: Int,
+                            min_leaf: Int) -> Int {
+    let dims = ml_data_dims(features);
+    if dims < 0 || features.len() != labels.len() || folds < 2
+        || folds > features.len() {
+        return 0 - 1;
+    }
+    var correct = 0;
+    var fold = 0;
+    while fold < folds {
+        var train_x: List<List<Float>> = [];
+        var train_y: List<Int> = [];
+        var i = 0;
+        while i < features.len() {
+            if i % folds != fold {
+                train_x.push(ml_copy_point(&features[i]));
+                train_y.push(labels[i]);
+            }
+            i = i + 1;
+        }
+        let model = ml_tree_train(&train_x, &train_y, max_depth,
+                                  min_leaf);
+        if !model.trained {
+            return 0 - 1;
+        }
+        i = 0;
+        while i < features.len() {
+            if i % folds == fold
+                && ml_tree_predict(&model, &features[i])
+                    == labels[i] {
+                correct = correct + 1;
+            }
+            i = i + 1;
+        }
+        fold = fold + 1;
+    }
+    return correct * 1000 / features.len();
+}
+fn ml_cv_knn_accuracy_milli(features: &List<List<Float>>,
+                           labels: &List<Int>, folds: Int,
+                           k: Int) -> Int {
+    let dims = ml_data_dims(features);
+    if dims < 0 || features.len() != labels.len() || folds < 2
+        || folds > features.len() {
+        return 0 - 1;
+    }
+    var correct = 0;
+    var fold = 0;
+    while fold < folds {
+        var train_x: List<List<Float>> = [];
+        var train_y: List<Int> = [];
+        var i = 0;
+        while i < features.len() {
+            if i % folds != fold {
+                train_x.push(ml_copy_point(&features[i]));
+                train_y.push(labels[i]);
+            }
+            i = i + 1;
+        }
+        let model = ml_knn_train(&train_x, &train_y, k);
+        if !model.trained {
+            return 0 - 1;
+        }
+        i = 0;
+        while i < features.len() {
+            if i % folds == fold
+                && ml_knn_predict(&model, &features[i])
+                    == labels[i] {
+                correct = correct + 1;
+            }
+            i = i + 1;
+        }
+        fold = fold + 1;
+    }
+    return correct * 1000 / features.len();
+}
+// R^2 of predictions against actuals; -1e30 sentinel on
+// mismatch/empty, 1.0 for perfect, 0.0 for mean-predictor
+// quality, negative when worse than predicting the mean.
+fn ml_r2_score(predicted: &List<Float>,
+               actual: &List<Float>) -> Float {
+    if predicted.len() == 0
+        || predicted.len() != actual.len() {
+        return 0.0 - 1.0e30;
+    }
+    let mean = ml_mean(actual);
+    var ss_res: Float = 0.0;
+    var ss_tot: Float = 0.0;
+    var i = 0;
+    while i < actual.len() {
+        let r = actual[i] - predicted[i];
+        let t = actual[i] - mean;
+        ss_res = ss_res + r * r;
+        ss_tot = ss_tot + t * t;
+        i = i + 1;
+    }
+    if ss_tot == 0.0 {
+        if ss_res == 0.0 {
+            return 1.0;
+        }
+        return 0.0;
+    }
+    return 1.0 - ss_res / ss_tot;
+}
+// Binary log loss; probabilities clamped to [1e-15, 1-1e-15].
+// -1.0 on mismatch/empty or labels outside {0, 1}.
+fn ml_log_loss(probabilities: &List<Float>,
+               labels: &List<Int>) -> Float {
+    if probabilities.len() == 0
+        || probabilities.len() != labels.len() {
+        return 0.0 - 1.0;
+    }
+    var total: Float = 0.0;
+    var i = 0;
+    while i < labels.len() {
+        if labels[i] != 0 && labels[i] != 1 {
+            return 0.0 - 1.0;
+        }
+        var p = probabilities[i];
+        if p < 1.0e-15 { p = 1.0e-15; }
+        if p > 1.0 - 1.0e-15 { p = 1.0 - 1.0e-15; }
+        if labels[i] == 1 {
+            total = total - ml_ln(p);
+        } else {
+            total = total - ml_ln(1.0 - p);
+        }
+        i = i + 1;
+    }
+    return total / toFloat(labels.len());
+}
+
+// Tree serialisation: a stable text format another YEV program
+// (or a human) can read back.
+//   YEVTREE1 <dims> <nodes>
+//   <feature> <threshold_micro> <left> <right> <label>   (per node)
+// threshold_micro is threshold * 1e6 rounded -- thresholds are
+// recovered to 1e-6 absolute, documented precision. An
+// untrained model serialises to "".
+fn ml_tree_serialize(model: &MlTreeModel) -> String {
+    if !model.trained {
+        return "";
+    }
+    var out = "YEVTREE1 " + to_string(model.dims) + " "
+        + to_string(model.feature.len()) + "\n";
+    var i = 0;
+    while i < model.feature.len() {
+        var micro = toInt(model.threshold[i] * 1000000.0);
+        if model.threshold[i] < 0.0
+            && toFloat(micro) != model.threshold[i] * 1000000.0 {
+            micro = micro - 1;
+        }
+        out = out + to_string(model.feature[i]) + " "
+            + to_string(micro) + " "
+            + to_string(model.left[i]) + " "
+            + to_string(model.right[i]) + " "
+            + to_string(model.label[i]) + "\n";
+        i = i + 1;
+    }
+    return out;
+}
+fn ml_parse_int_at(s: &String, pos: Int) -> List<Int> {
+    // Returns [value, next_pos, ok]. Skips spaces/newlines first.
+    var out: List<Int> = [0, pos, 0];
+    var i = pos;
+    while i < s.len() && (s.byte_at(i) == 32
+                          || s.byte_at(i) == 10
+                          || s.byte_at(i) == 13
+                          || s.byte_at(i) == 9) {
+        i = i + 1;
+    }
+    var neg = false;
+    if i < s.len() && s.byte_at(i) == 45 {
+        neg = true;
+        i = i + 1;
+    }
+    var value = 0;
+    var digits = 0;
+    while i < s.len() && s.byte_at(i) >= 48
+        && s.byte_at(i) <= 57 {
+        value = value * 10 + (s.byte_at(i) - 48);
+        digits = digits + 1;
+        i = i + 1;
+    }
+    if digits == 0 {
+        var failed: List<Int> = [0, i, 0];
+        return failed;
+    }
+    if neg {
+        value = 0 - value;
+    }
+    out[0] = value;
+    out[1] = i;
+    out[2] = 1;
+    return out;
+}
+// Parse ml_tree_serialize output. Any malformation (bad magic,
+// truncated, node index out of range, feature out of range)
+// returns an untrained model rather than a half-valid tree.
+fn ml_tree_deserialize(text: &String) -> MlTreeModel {
+    let magic = "YEVTREE1";
+    if text.len() < magic.len() {
+        return ml_tree_untrained();
+    }
+    var i = 0;
+    while i < magic.len() {
+        if text.byte_at(i) != magic.byte_at(i) {
+            return ml_tree_untrained();
+        }
+        i = i + 1;
+    }
+    var parsed = ml_parse_int_at(text, magic.len());
+    if parsed[2] == 0 {
+        return ml_tree_untrained();
+    }
+    let dims = parsed[0];
+    parsed = ml_parse_int_at(text, parsed[1]);
+    if parsed[2] == 0 || dims < 1 {
+        return ml_tree_untrained();
+    }
+    let nodes = parsed[0];
+    if nodes < 1 || nodes > 1000000 {
+        return ml_tree_untrained();
+    }
+    var model = ml_tree_untrained();
+    model.dims = dims;
+    var pos = parsed[1];
+    var n = 0;
+    while n < nodes {
+        var fields: List<Int> = [];
+        var f = 0;
+        while f < 5 {
+            parsed = ml_parse_int_at(text, pos);
+            if parsed[2] == 0 {
+                return ml_tree_untrained();
+            }
+            fields.push(parsed[0]);
+            pos = parsed[1];
+            f = f + 1;
+        }
+        if fields[0] < 0 - 1 || fields[0] >= dims {
+            return ml_tree_untrained();
+        }
+        if fields[0] >= 0 {
+            if fields[2] < 0 || fields[2] >= nodes
+                || fields[3] < 0 || fields[3] >= nodes {
+                return ml_tree_untrained();
+            }
+        }
+        model.feature.push(fields[0]);
+        model.threshold.push(toFloat(fields[1]) / 1000000.0);
+        model.left.push(fields[2]);
+        model.right.push(fields[3]);
+        model.label.push(fields[4]);
+        n = n + 1;
+    }
+    model.trained = true;
+    return model;
 }

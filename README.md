@@ -55,17 +55,32 @@ YEV لغة برمجة عامة الغرض، مستقلة بذاتها: نمتل�
   مولّدات كسولة وactors وإلغاء تعاوني، مفكّك JPEG، وLSP أعمق
   مع إصلاح منسّق ملفات الميتا. الحالة والحدود بصراحة في
   `docs/DEEPEN2_WAVE.md`.
-- مفكّك JPEG أساسي مكتوب بـYEV في `std/media.yev`: ‏4:4:4/
-  4:2:2/4:2:0، علامات إعادة تشغيل، رمادي وملون وCMYK،
-  موثّق ضد Pillow (أسوأ خطأ 3). الحالة في
+- موجة التعميق الثالثة (خمسة مسارات، اكتمال حقيقي لا عرض):
+  خادم TLS 1.3 وAES-GCM وسجل فوق TLS (74 وحدة `std/`)، أنواع
+  عددية وChar كاملة بمعاييرها، JPEG تقدّمي، عقود ومولّدات في
+  المترجم الذاتي، وvision/audio/ml بمعايير اكتمال معلنة.
+  التصنيف والحدود بصراحة في `docs/DEEPEN3_WAVE.md`.
+- مفكّك JPEG أساسي وتقدّمي (progressive) مكتوب بـYEV في
+  `std/media.yev`: اختيار طيفي وتقريب متتابع كاملان،
+  4:4:4/4:2:2/4:2:0، علامات إعادة تشغيل، رمادي وملون
+  وCMYK، موثّق ضد Pillow وسكربتات مسح مخصصة (أسوأ خطأ
+  للملفات الكاملة 3). الحالة ومعايير الاكتمال في
   `docs/JPEG_DECODE.md`، والتحقق
-  `python3 scripts/check_jpeg_decode.py`.
+  `python3 scripts/check_jpeg_decode.py` و
+  `python3 scripts/check_jpeg_progressive.py`.
 - موجة TLS/التشفير: وحدات crypto/x509/tls مكتوبة بـYEV نفسها
   فصارت 73 وحدة `std/` — X25519 وChaCha20-Poly1305 وHKDF
   بمتجهات RFC، تحقق X.509 كامل، وعميل TLS 1.3
   (ChaCha20-Poly1305) بتحقق شهادة واسم مضيف إلزامي بلا وضع
   تخطٍّ، مختبَر ضد `openssl s_server` محليًا. الحالة والحدود
   في `docs/TLS_WAVE.md`، والتحقق `python3 scripts/check_tls.py`.
+- موجة تعميق TLS (المسار 1): AES-128/256-GCM وSHA-384 وتوقيع
+  RSA-PSS/ECDSA بـYEV، خادم TLS 1.3 كامل الحزم الثلاث
+  (AES-GCM وChaCha20-Poly1305) مع HelloRetryRequest وKeyUpdate،
+  ووحدة `std/https.yev` فصارت 74 وحدة — السجل يعمل فوق TLS:
+  `yevc registry serve` و`YEV_REGISTRY=https://...` بتحقق شهادة
+  إلزامي. معايير الاكتمال والتصنيف والحدود في `docs/TLS.md`،
+  والتحقق `python3 scripts/check_tls_server.py`.
 - موجة تعميق اللغة: مولّدات كسولة `lazy generator fn` ترجع
   `Generator<T>` (لا نهائية مع `take`، تنظيف مضمون عند `break`،
   `yield from`)، و`actor` بصندوق بريد مكتوب الأنواع (tell/ask/
@@ -80,6 +95,13 @@ YEV لغة برمجة عامة الغرض، مستقلة بذاتها: نمتل�
   وتنسيق على كل ملفات `.yev` الـ200. الحالة في
   `docs/TOOLS_WAVE.md`، والتحقق
   `python3 tests/tools_wave/run_all.py`.
+- الأنواع العددية الكاملة: `Int8/16/32/Int` و`Byte/UInt16/32/64`
+  و`Float32/Float` و`Char`، بحرفيات بلاحقة (`40i32`، `1.5f32`،
+  `'é'`، `b'A'`) وحساب مفحوص وتحويلات صريحة مفحوصة وطرق
+  `wrapping_*`/`saturating_*`/`checked_*` وثوابت `MIN`/`MAX`.
+  التوثيق في `docs/NUMERIC_TYPES.md`، والمثال
+  `examples/numeric.yev`، والتحقق
+  `python3 scripts/check_numeric.py`.
 - `yevc check|emit-yir|emit-asm <file.yev>` و`yevc build <file.yev> -o <output>` ينتج ملفًا تنفيذيًا ثابتًا x86-64 Linux بمجمّع ورابط YEV، بلا libc ولا أدوات لغة أخرى في مسار البناء (`--linker=cc` مسار انتقالي اختياري).
 
 ## وثائق M0

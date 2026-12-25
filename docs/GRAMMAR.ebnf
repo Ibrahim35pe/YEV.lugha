@@ -58,7 +58,14 @@ struct_lit     = ident "{" field_init { "," field_init } [ "," ] "}" ;
 field_init     = ident ":" expr ;
 list_lit       = "[" [ expr { "," expr } ] "]" ;
 
-literal        = int_lit | float_lit | string_lit | "true" | "false" ;
+literal        = int_lit | float_lit | string_lit | "true" | "false"
+               | char_lit | byte_lit ;
+                 (* int_lit/float_lit may carry a type suffix:
+                    i8 i16 i32 i64 u8 u16 u32 u64 f32 f64, e.g.
+                    40i32, 0xFFu8, 1.5f32, 2f32; unsuffixed
+                    literals are Int/Float. char_lit is 'a',
+                    '\n', '\u{1F600}'; byte_lit is b'a', b'\x41'
+                    (ASCII only). See docs/NUMERIC_TYPES.md. *)
 ident          = ( letter | "_" ) { letter | digit | "_" } ;
 
 (* Reserved in MVP: fn struct enum const let var if else while for in

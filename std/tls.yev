@@ -1,31 +1,53 @@
-// YEV standard library: TLS 1.3 client (written in YEV),
-// RFC 8446, over the TCP syscalls and std/crypto.yev +
-// std/x509.yev.
+// YEV standard library: TLS 1.3 client and server (written
+// in YEV), RFC 8446, over the TCP syscalls and std/crypto.yev
+// + std/x509.yev.
 //
-// Exactly one cipher suite and group are offered:
-// TLS_CHACHA20_POLY1305_SHA256 (0x1303) with X25519 key share.
-// CertificateVerify accepts rsa_pss_rsae_sha256 and
-// ecdsa_secp256r1_sha256; the chain is verified by
-// std/x509.yev (signatures, validity, hostname, CA and usage
-// constraints) against trust anchors the caller supplies as
-// PEM. There is no skip-verify mode anywhere in this file:
-// every failure aborts the handshake with an error.
+// Cipher suites: TLS_AES_128_GCM_SHA256 (0x1301),
+// TLS_AES_256_GCM_SHA384 (0x1302) and
+// TLS_CHACHA20_POLY1305_SHA256 (0x1303), all with X25519 key
+// share. The client offers all three; the server selects the
+// first suite the client offered that it supports (client
+// preference order). CertificateVerify uses
+// rsa_pss_rsae_sha256 for RSA keys and
+// ecdsa_secp256r1_sha256 for EC P-256 keys, both directions:
+// the client verifies the chain with std/x509.yev
+// (signatures, validity, hostname, CA and usage constraints)
+// against trust anchors the caller supplies as PEM, and the
+// server signs with an unencrypted PKCS#8 / PKCS#1 / SEC 1
+// private key. There is no skip-verify mode anywhere in this
+// file: every failure aborts the handshake with an error and,
+// where the record layer allows it, a fatal alert.
 //
-// Verified in tests/tls/ against `openssl s_server` (TLS 1.3,
-// ChaCha20-Poly1305) with RSA and EC certificates, including
-// wrong-CA and wrong-hostname rejections, and against a
-// Python ssl echo server.
+// HelloRetryRequest is supported on both sides (the server
+// asks for an X25519 share when the client offered the group
+// without a share; the client answers a retry that selects
+// X25519 and echoes any cookie). KeyUpdate is honored and can
+// be sent with tls_key_update. NewSessionTicket messages from
+// a server are parsed and ignored: no resumption is offered,
+// so a ticket can never be used. ALPN: the client offers one
+// protocol name, the server selects it when configured with
+// the same name. SNI is sent by the client and acknowledged
+// by the server, which serves one certificate regardless of
+// the name asked for.
 //
-// Limits, stated plainly: no TLS 1.2 or earlier, no other
-// cipher suites (no AES-GCM -- std/crypto.yev has no AES), no
-// HelloRetryRequest, no PSK/session resumption (NewSessionTicket
-// messages are parsed and ignored), no client certificates, no
-// 0-RTT, no post-handshake client authentication. KeyUpdate
-// from the server is honored and answered when requested.
-// tcp_connect reaches "localhost" or a dotted IPv4 literal
-// only (see std/dns.yev to resolve a name first); the TLS
-// server name is a separate parameter used for SNI and
-// hostname verification.
+// Verified in tests/tls/ against `openssl s_server` /
+// `openssl s_client` and Python ssl peers in both directions
+// and all three suites, including wrong-CA, wrong-hostname
+// and expired-certificate rejections (scripts/check_tls.py
+// and scripts/check_tls_server.py).
+//
+// Limits, stated plainly (see docs/TLS.md for the completion
+// criteria and classification): no TLS 1.2 or earlier, no
+// groups other than X25519, no PSK or session resumption, no
+// client certificates (the server never requests one and the
+// client cannot present one), no 0-RTT, no OCSP stapling, no
+// post-handshake authentication, one ALPN protocol name per
+// endpoint. tcp_connect reaches "localhost" or a dotted IPv4
+// literal only (see std/dns.yev to resolve a name first); the
+// TLS server name is a separate parameter used for SNI and
+// hostname verification. The connection handle is TlsClient
+// on both sides (the name predates the server); tls_is_server
+// tells them apart.
 
 import "crypto.yev";
 import "x509.yev";
@@ -35,8 +57,12 @@ const TLS_MAX_RECORD: Int = 18432;
 
 struct TlsKeys {
     key: List<Int>,
-    iv: List<Int>
+    iv: List<Int>,
+    suite: Int
 }
+const TLS_SUITE_AES128_GCM: Int = 4865;
+const TLS_SUITE_AES256_GCM: Int = 4866;
+const TLS_SUITE_CHACHA20_POLY1305: Int = 4867;
 struct TlsClient {
     fd: Int,
     raw_buffer: List<Int>,
@@ -48,7 +74,10 @@ struct TlsClient {
     server_seq: Int,
     closed: Bool,
     error: String,
-    negotiated_alpn: String
+    negotiated_alpn: String,
+    suite: Int,
+    is_server: Bool,
+    pending_handshake: List<Int>
 }
 struct TlsRecord {
     record_type: Int,
@@ -86,8 +115,35 @@ fn tls_u24_at(bytes: &List<Int>, at: Int) -> Int {
 
 // ---------- key schedule (RFC 8446 section 7.1) ----------
 
+// The hash a suite's key schedule and transcript run on:
+// SHA-384 for TLS_AES_256_GCM_SHA384, SHA-256 for the other
+// two (RFC 8446 appendix B.4). Getting this wrong still
+// produces a plausible-looking handshake that no real peer
+// can decrypt, which is why the check scripts force each
+// suite against OpenSSL and Python separately.
+fn tls_hash_len(suite: Int) -> Int {
+    if suite == TLS_SUITE_AES256_GCM {
+        return 48;
+    }
+    return 32;
+}
+fn tls_transcript_hash(suite: Int,
+        data: &List<Int>) -> List<Int> {
+    if suite == TLS_SUITE_AES256_GCM {
+        return crypto_sha384_bytes(data);
+    }
+    return crypto_sha256_bytes(data);
+}
+fn tls_hkdf_extract(suite: Int, salt: &List<Int>,
+        ikm: &List<Int>) -> List<Int> {
+    if suite == TLS_SUITE_AES256_GCM {
+        return crypto_hkdf_extract384(salt, ikm);
+    }
+    return crypto_hkdf_extract(salt, ikm);
+}
 fn tls_expand_label(secret: &List<Int>, label: &String,
-        context: &List<Int>, length: Int) -> List<Int> {
+        context: &List<Int>, length: Int,
+        suite: Int) -> List<Int> {
     var info: List<Int> = [];
     tls_push_u16(&mut info, length);
     let full_label = "tls13 " + label;
@@ -95,20 +151,77 @@ fn tls_expand_label(secret: &List<Int>, label: &String,
     tls_push_bytes(&mut info, &crypto_bytes_of(&full_label));
     info.push(context.len());
     tls_push_bytes(&mut info, context);
-    return match crypto_hkdf_expand(secret, &info, length) {
+    var expanded = crypto_hkdf_expand(secret, &info, length);
+    if suite == TLS_SUITE_AES256_GCM {
+        expanded = crypto_hkdf_expand384(secret, &info, length);
+    }
+    return match expanded {
         Some(bytes) => bytes,
         None => crypto_zeros(0)
     };
 }
 fn tls_derive_secret(secret: &List<Int>, label: &String,
-        transcript_hash: &List<Int>) -> List<Int> {
-    return tls_expand_label(secret, label, transcript_hash, 32);
+        transcript_hash: &List<Int>, suite: Int) -> List<Int> {
+    return tls_expand_label(secret, label, transcript_hash,
+        tls_hash_len(suite), suite);
 }
-fn tls_traffic_keys(secret: &List<Int>) -> TlsKeys {
+fn tls_suite_key_len(suite: Int) -> Int {
+    if suite == TLS_SUITE_AES128_GCM {
+        return 16;
+    }
+    return 32;
+}
+fn tls_suite_name(suite: Int) -> String {
+    if suite == TLS_SUITE_AES128_GCM {
+        return "TLS_AES_128_GCM_SHA256";
+    }
+    if suite == TLS_SUITE_AES256_GCM {
+        return "TLS_AES_256_GCM_SHA384";
+    }
+    if suite == TLS_SUITE_CHACHA20_POLY1305 {
+        return "TLS_CHACHA20_POLY1305_SHA256";
+    }
+    return "unknown suite " + to_string(suite);
+}
+fn tls_traffic_keys(secret: &List<Int>, suite: Int) -> TlsKeys {
     return TlsKeys {
-        key: tls_expand_label(secret, &"key", &crypto_zeros(0), 32),
-        iv: tls_expand_label(secret, &"iv", &crypto_zeros(0), 12)
+        key: tls_expand_label(secret, &"key", &crypto_zeros(0),
+            tls_suite_key_len(suite), suite),
+        iv: tls_expand_label(secret, &"iv", &crypto_zeros(0), 12,
+            suite),
+        suite: suite
     };
+}
+fn tls_aead_encrypt(keys: &TlsKeys, nonce: &List<Int>,
+        plaintext: &List<Int>, aad: &List<Int>) -> List<Int> {
+    var sealed = chacha20_poly1305_encrypt(&keys.key, nonce,
+        plaintext, aad);
+    if keys.suite == TLS_SUITE_AES128_GCM {
+        sealed = aes128_gcm_encrypt(&keys.key, nonce, plaintext,
+            aad);
+    }
+    if keys.suite == TLS_SUITE_AES256_GCM {
+        sealed = aes256_gcm_encrypt(&keys.key, nonce, plaintext,
+            aad);
+    }
+    return match sealed {
+        Some(bytes) => bytes,
+        None => crypto_zeros(0)
+    };
+}
+fn tls_aead_decrypt(keys: &TlsKeys, nonce: &List<Int>,
+        ciphertext: &List<Int>,
+        aad: &List<Int>) -> Option<List<Int>> {
+    if keys.suite == TLS_SUITE_AES128_GCM {
+        return aes128_gcm_decrypt(&keys.key, nonce, ciphertext,
+            aad);
+    }
+    if keys.suite == TLS_SUITE_AES256_GCM {
+        return aes256_gcm_decrypt(&keys.key, nonce, ciphertext,
+            aad);
+    }
+    return chacha20_poly1305_decrypt(&keys.key, nonce,
+        ciphertext, aad);
 }
 fn tls_record_nonce(iv: &List<Int>, seq: Int) -> List<Int> {
     var nonce = crypto_slice(iv, 0, 12);
@@ -129,11 +242,8 @@ fn tls_encrypt_record(keys: &TlsKeys, seq: Int, content_type: Int,
     var header: List<Int> = [23, 3, 3];
     tls_push_u16(&mut header, ciphertext_len);
     let nonce = tls_record_nonce(&keys.iv, seq);
-    let ciphertext = match chacha20_poly1305_encrypt(&keys.key,
-            &nonce, &inner, &header) {
-        Some(bytes) => bytes,
-        None => crypto_zeros(0)
-    };
+    let ciphertext = tls_aead_encrypt(keys, &nonce, &inner,
+        &header);
     return crypto_concat(&header, &ciphertext);
 }
 // Decrypt one record payload; None on tag failure or malformed
@@ -141,8 +251,8 @@ fn tls_encrypt_record(keys: &TlsKeys, seq: Int, content_type: Int,
 fn tls_decrypt_record(keys: &TlsKeys, seq: Int,
         header: &List<Int>, payload: &List<Int>) -> Option<TlsPlaintext> {
     let nonce = tls_record_nonce(&keys.iv, seq);
-    let inner = match chacha20_poly1305_decrypt(&keys.key, &nonce,
-            payload, header) {
+    let inner = match tls_aead_decrypt(keys, &nonce, payload,
+            header) {
         Some(bytes) => bytes,
         None => { return Option::None; }
     };
@@ -322,12 +432,21 @@ fn tls_is_ipv4_literal(name: &String) -> Bool {
 fn tls_build_client_hello(random: &List<Int>,
         session_id: &List<Int>, public_key: &List<Int>,
         server_name: &String, alpn: &String) -> List<Int> {
+    return tls_build_client_hello_cookie(random, session_id,
+        public_key, server_name, alpn, &crypto_zeros(0));
+}
+fn tls_build_client_hello_cookie(random: &List<Int>,
+        session_id: &List<Int>, public_key: &List<Int>,
+        server_name: &String, alpn: &String,
+        cookie: &List<Int>) -> List<Int> {
     var body: List<Int> = [3, 3];
     tls_push_bytes(&mut body, random);
     body.push(session_id.len());
     tls_push_bytes(&mut body, session_id);
-    tls_push_u16(&mut body, 2);
-    tls_push_u16(&mut body, 4867);
+    tls_push_u16(&mut body, 6);
+    tls_push_u16(&mut body, TLS_SUITE_AES128_GCM);
+    tls_push_u16(&mut body, TLS_SUITE_AES256_GCM);
+    tls_push_u16(&mut body, TLS_SUITE_CHACHA20_POLY1305);
     body.push(1);
     body.push(0);
     var extensions: List<Int> = [];
@@ -377,6 +496,13 @@ fn tls_build_client_hello(random: &List<Int>,
     tls_push_u16(&mut extensions, 3);
     extensions.push(2);
     tls_push_u16(&mut extensions, 772);
+    if cookie.len() > 0 {
+        // cookie (44), echoed from a HelloRetryRequest.
+        tls_push_u16(&mut extensions, 44);
+        tls_push_u16(&mut extensions, cookie.len() + 2);
+        tls_push_u16(&mut extensions, cookie.len());
+        tls_push_bytes(&mut extensions, cookie);
+    }
     // key_share: one x25519 entry.
     tls_push_u16(&mut extensions, 51);
     tls_push_u16(&mut extensions, 38);
@@ -393,73 +519,73 @@ fn tls_build_client_hello(random: &List<Int>,
 }
 struct TlsServerHello {
     server_public: List<Int>,
+    suite: Int,
+    is_retry: Bool,
+    cookie: List<Int>,
     error: String
+}
+fn tls_bad_server_hello(problem: &String) -> TlsServerHello {
+    return TlsServerHello {
+        server_public: crypto_zeros(0),
+        suite: 0,
+        is_retry: false,
+        cookie: crypto_zeros(0),
+        error: problem.slice(0, problem.len())
+    };
 }
 fn tls_parse_server_hello(message: &List<Int>,
         session_id: &List<Int>) -> TlsServerHello {
-    // message includes the 4-byte handshake header.
+    // message includes the 4-byte handshake header. A
+    // HelloRetryRequest is a ServerHello with the magic random
+    // (RFC 8446 section 4.1.3); it is reported with is_retry
+    // set, the selected group in place of a key share, and
+    // any cookie the client must echo.
     if message.len() < 4 + 2 + 32 + 1 + 2 + 1 + 2 {
-        return TlsServerHello {
-            server_public: crypto_zeros(0),
-            error: "ServerHello too short"
-        };
+        return tls_bad_server_hello(&"ServerHello too short");
     }
     let body = crypto_slice(message, 4, message.len() - 4);
     if tls_u16_at(&body, 0) != 771 {
-        return TlsServerHello {
-            server_public: crypto_zeros(0),
-            error: "ServerHello legacy version not 0x0303"
-        };
+        return tls_bad_server_hello(
+            &"ServerHello legacy version not 0x0303");
     }
     let random = crypto_slice(&body, 2, 32);
     let hrr_magic_hex = "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c";
-    if crypto_ct_equal(&random, &crypto_const_hex(&hrr_magic_hex)) {
-        return TlsServerHello {
-            server_public: crypto_zeros(0),
-            error: "HelloRetryRequest not supported"
-        };
-    }
+    let is_retry = crypto_ct_equal(&random,
+        &crypto_const_hex(&hrr_magic_hex));
     var at = 34;
     let echo_len = body[at];
     at = at + 1;
     if at + echo_len + 2 + 1 + 2 > body.len() {
-        return TlsServerHello {
-            server_public: crypto_zeros(0),
-            error: "ServerHello truncated"
-        };
+        return tls_bad_server_hello(&"ServerHello truncated");
     }
     let echo = crypto_slice(&body, at, echo_len);
     if !crypto_ct_equal(&echo, session_id) {
-        return TlsServerHello {
-            server_public: crypto_zeros(0),
-            error: "ServerHello session id echo mismatch"
-        };
+        return tls_bad_server_hello(
+            &"ServerHello session id echo mismatch");
     }
     at = at + echo_len;
-    if tls_u16_at(&body, at) != 4867 {
-        return TlsServerHello {
-            server_public: crypto_zeros(0),
-            error: "server chose an unoffered cipher suite"
-        };
+    let suite = tls_u16_at(&body, at);
+    if suite != TLS_SUITE_AES128_GCM
+        && suite != TLS_SUITE_AES256_GCM
+        && suite != TLS_SUITE_CHACHA20_POLY1305 {
+        return tls_bad_server_hello(
+            &"server chose an unoffered cipher suite");
     }
     at = at + 2;
     if body[at] != 0 {
-        return TlsServerHello {
-            server_public: crypto_zeros(0),
-            error: "ServerHello compression not null"
-        };
+        return tls_bad_server_hello(
+            &"ServerHello compression not null");
     }
     at = at + 1;
     let extensions_len = tls_u16_at(&body, at);
     at = at + 2;
     if at + extensions_len != body.len() {
-        return TlsServerHello {
-            server_public: crypto_zeros(0),
-            error: "ServerHello extensions length mismatch"
-        };
+        return tls_bad_server_hello(
+            &"ServerHello extensions length mismatch");
     }
     var version_ok = false;
     var key_share: List<Int> = [];
+    var cookie: List<Int> = [];
     var problem = "";
     let limit = at + extensions_len;
     while at + 4 <= limit && problem.len() == 0 {
@@ -475,11 +601,27 @@ fn tls_parse_server_hello(message: &List<Int>,
                 version_ok = true;
             }
         } else if ext_type == 51 {
-            if ext_len != 36 || tls_u16_at(&body, at) != 29
+            if is_retry {
+                // In a retry, key_share carries only the
+                // selected group; anything but x25519 is a
+                // group this client cannot do.
+                if ext_len != 2 || tls_u16_at(&body, at) != 29 {
+                    problem =
+                        "HelloRetryRequest selects a group other than x25519";
+                } else {
+                    key_share = crypto_zeros(32);
+                }
+            } else if ext_len != 36 || tls_u16_at(&body, at) != 29
                 || tls_u16_at(&body, at + 2) != 32 {
                 problem = "server key_share is not x25519";
             } else {
                 key_share = crypto_slice(&body, at + 4, 32);
+            }
+        } else if ext_type == 44 && is_retry {
+            if ext_len < 2 || tls_u16_at(&body, at) != ext_len - 2 {
+                problem = "malformed HelloRetryRequest cookie";
+            } else {
+                cookie = crypto_slice(&body, at + 2, ext_len - 2);
             }
         } else {
             problem = "unexpected ServerHello extension "
@@ -491,9 +633,15 @@ fn tls_parse_server_hello(message: &List<Int>,
         && (at != limit || !version_ok || key_share.len() != 32) {
         problem = "ServerHello missing required extension";
     }
+    if problem.len() > 0 {
+        return tls_bad_server_hello(&problem);
+    }
     return TlsServerHello {
         server_public: key_share,
-        error: problem
+        suite: suite,
+        is_retry: is_retry,
+        cookie: cookie,
+        error: ""
     };
 }
 // Read handshake messages from the encrypted flight until
@@ -789,11 +937,96 @@ fn tls_verify_certificate_verify(message: &List<Int>,
     return "unoffered CertificateVerify scheme " + to_string(scheme);
 }
 fn tls_finished_verify_data(secret: &List<Int>,
-        transcript_hash: &List<Int>) -> List<Int> {
-    let finished_key = tls_expand_label(secret, &"finished", &crypto_zeros(0), 32);
+        transcript_hash: &List<Int>, suite: Int) -> List<Int> {
+    let finished_key = tls_expand_label(secret, &"finished",
+        &crypto_zeros(0), tls_hash_len(suite), suite);
     let key_text = crypto_string_of(&finished_key);
     let hash_text = crypto_string_of(transcript_hash);
+    if suite == TLS_SUITE_AES256_GCM {
+        return hmac_sha384_digest(&key_text, &hash_text);
+    }
     return hmac_sha256_digest(&key_text, &hash_text);
+}
+
+// Read one plaintext handshake message (ClientHello on the
+// server, ServerHello/HelloRetryRequest on the client),
+// reassembling across records when the peer fragments it.
+// Dummy ChangeCipherSpec records are skipped; alerts and
+// other record types are errors. Leftover bytes after the
+// message stay in the transport buffer only at record
+// granularity: a peer that coalesces a second plaintext
+// handshake message into the same record is rejected, since
+// neither side of a TLS 1.3 handshake may do that before
+// keys exist (the one legal second message, a retried
+// ClientHello, follows a round trip).
+struct TlsPlainHandshake {
+    message: List<Int>,
+    error: String
+}
+fn tls_read_plaintext_handshake(
+        transport: &mut TlsTransport) -> TlsPlainHandshake {
+    var stream: List<Int> = [];
+    var wanted = 0 - 1;
+    while wanted < 0 || stream.len() < wanted {
+        let record = match tls_transport_read_record(transport) {
+            Some(value) => value,
+            None => {
+                return TlsPlainHandshake {
+                    message: crypto_zeros(0),
+                    error: transport.error.slice(0,
+                        transport.error.len())
+                };
+            }
+        };
+        if record.record_type == 20 {
+            if record.payload.len() != 6 || record.payload[5] != 1 {
+                return TlsPlainHandshake {
+                    message: crypto_zeros(0),
+                    error: "malformed ChangeCipherSpec"
+                };
+            }
+        } else if record.record_type == 21 {
+            let body = crypto_slice(&record.payload, 5,
+                record.payload.len() - 5);
+            if body.len() == 2 {
+                return TlsPlainHandshake {
+                    message: crypto_zeros(0),
+                    error: "peer alert " + tls_alert_name(body[1])
+                };
+            }
+            return TlsPlainHandshake {
+                message: crypto_zeros(0),
+                error: "peer alert (malformed)"
+            };
+        } else if record.record_type != 22 {
+            return TlsPlainHandshake {
+                message: crypto_zeros(0),
+                error: "expected handshake record, got type "
+                    + to_string(record.record_type)
+            };
+        } else {
+            let payload = crypto_slice(&record.payload, 5,
+                record.payload.len() - 5);
+            stream = crypto_concat(&stream, &payload);
+            if stream.len() >= 4 && wanted < 0 {
+                let length = tls_u24_at(&stream, 1);
+                if length > 262144 {
+                    return TlsPlainHandshake {
+                        message: crypto_zeros(0),
+                        error: "handshake message too large"
+                    };
+                }
+                wanted = 4 + length;
+            }
+        }
+    }
+    if stream.len() != wanted {
+        return TlsPlainHandshake {
+            message: crypto_zeros(0),
+            error: "coalesced plaintext handshake messages"
+        };
+    }
+    return TlsPlainHandshake { message: stream, error: "" };
 }
 
 // Connect and complete the TLS 1.3 handshake. `host` is what
@@ -849,46 +1082,65 @@ fn tls_connect(host: &String, port: Int, server_name: &String,
         tcp_close(fd);
         return Result::Err(transport.error.slice(0, transport.error.len()));
     }
-    // ServerHello (plaintext record).
-    let record = match tls_transport_read_record(&mut transport) {
-        Some(value) => value,
-        None => {
+    // ServerHello, with at most one HelloRetryRequest round
+    // trip (RFC 8446 section 4.1.4): the transcript restarts
+    // from the synthetic message_hash of the first
+    // ClientHello, then the retry and the second ClientHello.
+    var server_hello: List<Int> = [];
+    var parsed_hello = tls_bad_server_hello(&"unread");
+    var retries = 0;
+    var hello_done = false;
+    while !hello_done {
+        let plain = tls_read_plaintext_handshake(&mut transport);
+        if plain.error.len() > 0 {
+            let problem = plain.error.slice(0, plain.error.len());
             tcp_close(fd);
-            return Result::Err(transport.error.slice(0, transport.error.len()));
+            return Result::Err(problem);
         }
-    };
-    if record.record_type == 21 {
-        tcp_close(fd);
-        let body = crypto_slice(&record.payload, 5,
-            record.payload.len() - 5);
-        if body.len() == 2 {
-            return Result::Err("server alert "
-                + tls_alert_name(body[1]));
+        server_hello = plain.message;
+        if server_hello.len() < 4 || server_hello[0] != 2 {
+            tcp_close(fd);
+            return Result::Err("malformed ServerHello");
         }
-        return Result::Err("server alert (malformed)");
+        parsed_hello = tls_parse_server_hello(&server_hello,
+            &session_id);
+        if parsed_hello.error.len() > 0 {
+            let problem = parsed_hello.error.slice(0,
+                parsed_hello.error.len());
+            tls_send_alert(&mut transport, 47);
+            tcp_close(fd);
+            return Result::Err(problem);
+        }
+        if parsed_hello.is_retry {
+            if retries >= 1 {
+                tls_send_alert(&mut transport, 10);
+                tcp_close(fd);
+                return Result::Err("second HelloRetryRequest");
+            }
+            retries = retries + 1;
+            var synthetic: List<Int> = [254, 0, 0,
+                tls_hash_len(parsed_hello.suite)];
+            synthetic = crypto_concat(&synthetic,
+                &tls_transcript_hash(parsed_hello.suite,
+                    &transcript));
+            transcript = crypto_concat(&synthetic, &server_hello);
+            let retry_hello = tls_build_client_hello_cookie(
+                &random, &session_id, &public_key, server_name,
+                alpn, &parsed_hello.cookie);
+            transcript = crypto_concat(&transcript, &retry_hello);
+            if !tls_send_plaintext_record(&mut transport, 22,
+                    &retry_hello) {
+                tcp_close(fd);
+                return Result::Err(transport.error.slice(0,
+                    transport.error.len()));
+            }
+        } else {
+            hello_done = true;
+        }
     }
-    if record.record_type != 22 {
-        tcp_close(fd);
-        return Result::Err("expected ServerHello record");
-    }
-    let server_hello = crypto_slice(&record.payload, 5,
-        record.payload.len() - 5);
-    if server_hello.len() < 4 || server_hello[0] != 2
-        || 4 + tls_u24_at(&server_hello, 1) != server_hello.len() {
-        tcp_close(fd);
-        return Result::Err("malformed ServerHello");
-    }
-    let parsed_hello = tls_parse_server_hello(&server_hello,
-        &session_id);
-    let server_public = crypto_slice(&parsed_hello.server_public, 0,
-        parsed_hello.server_public.len());
-    if parsed_hello.error.len() > 0 {
-        let problem = parsed_hello.error.slice(0,
-            parsed_hello.error.len());
-        tls_send_alert(&mut transport, 47);
-        tcp_close(fd);
-        return Result::Err(problem);
-    }
+    let suite = parsed_hello.suite;
+    let server_public = crypto_slice(&parsed_hello.server_public,
+        0, parsed_hello.server_public.len());
     transcript = crypto_concat(&transcript, &server_hello);
     let shared = match x25519_shared(&private_key,
             &server_public) {
@@ -900,19 +1152,19 @@ fn tls_connect(host: &String, port: Int, server_name: &String,
         }
     };
     // Key schedule through handshake secrets.
-    let empty_hash = crypto_sha256_bytes(&crypto_zeros(0));
-    let early_secret = crypto_hkdf_extract(&crypto_zeros(0),
-        &crypto_zeros(32));
+    let empty_hash = tls_transcript_hash(suite, &crypto_zeros(0));
+    let early_secret = tls_hkdf_extract(suite, &crypto_zeros(0),
+        &crypto_zeros(tls_hash_len(suite)));
     let derived = tls_derive_secret(&early_secret, &"derived",
-        &empty_hash);
-    let handshake_secret = crypto_hkdf_extract(&derived, &shared);
-    let transcript_hash = crypto_sha256_bytes(&transcript);
+        &empty_hash, suite);
+    let handshake_secret = tls_hkdf_extract(suite, &derived, &shared);
+    let transcript_hash = tls_transcript_hash(suite, &transcript);
     let client_hs_secret = tls_derive_secret(&handshake_secret,
-        &"c hs traffic", &transcript_hash);
+        &"c hs traffic", &transcript_hash, suite);
     let server_hs_secret = tls_derive_secret(&handshake_secret,
-        &"s hs traffic", &transcript_hash);
-    let server_hs_keys = tls_traffic_keys(&server_hs_secret);
-    let client_hs_keys = tls_traffic_keys(&client_hs_secret);
+        &"s hs traffic", &transcript_hash, suite);
+    let server_hs_keys = tls_traffic_keys(&server_hs_secret, suite);
+    let client_hs_keys = tls_traffic_keys(&client_hs_secret, suite);
     // Encrypted flight: EncryptedExtensions, Certificate,
     // CertificateVerify, Finished.
     let flight = tls_read_flight(&mut transport, &server_hs_keys,
@@ -922,10 +1174,8 @@ fn tls_connect(host: &String, port: Int, server_name: &String,
         tcp_close(fd);
         return Result::Err(problem);
     }
-    if flight.stream.len() > 0 {
-        tcp_close(fd);
-        return Result::Err("trailing bytes in handshake flight");
-    }
+    let pending_handshake = crypto_slice(&flight.stream, 0,
+        flight.stream.len());
     let messages = flight.messages;
     // EncryptedExtensions
     transcript = crypto_concat(&transcript, &messages[0]);
@@ -964,20 +1214,23 @@ fn tls_connect(host: &String, port: Int, server_name: &String,
     };
     // CertificateVerify over transcript through Certificate.
     let cv_problem = tls_verify_certificate_verify(&messages[2],
-        &chain[0], &crypto_sha256_bytes(&transcript));
+        &chain[0], &tls_transcript_hash(suite, &transcript));
     if cv_problem.len() > 0 {
         tcp_close(fd);
         return Result::Err(cv_problem);
     }
     transcript = crypto_concat(&transcript, &messages[2]);
     // Finished over transcript through CertificateVerify.
-    if messages[3].len() != 4 + 32 || messages[3][0] != 20 {
+    if messages[3].len() != 4 + tls_hash_len(suite)
+        || messages[3][0] != 20 {
         tcp_close(fd);
         return Result::Err("expected Finished");
     }
     let expected_finished = tls_finished_verify_data(
-        &server_hs_secret, &crypto_sha256_bytes(&transcript));
-    let received_finished = crypto_slice(&messages[3], 4, 32);
+        &server_hs_secret, &tls_transcript_hash(suite, &transcript),
+        suite);
+    let received_finished = crypto_slice(&messages[3], 4,
+        tls_hash_len(suite));
     if !crypto_ct_equal(&expected_finished, &received_finished) {
         tcp_close(fd);
         return Result::Err("server Finished verification failed");
@@ -985,19 +1238,19 @@ fn tls_connect(host: &String, port: Int, server_name: &String,
     transcript = crypto_concat(&transcript, &messages[3]);
     // Application secrets from transcript through server
     // Finished; client Finished uses the same transcript hash.
-    let final_hash = crypto_sha256_bytes(&transcript);
+    let final_hash = tls_transcript_hash(suite, &transcript);
     let derived2 = tls_derive_secret(&handshake_secret, &"derived",
-        &empty_hash);
-    let master_secret = crypto_hkdf_extract(&derived2,
-        &crypto_zeros(32));
+        &empty_hash, suite);
+    let master_secret = tls_hkdf_extract(suite, &derived2,
+        &crypto_zeros(tls_hash_len(suite)));
     let client_app_secret = tls_derive_secret(&master_secret,
-        &"c ap traffic", &final_hash);
+        &"c ap traffic", &final_hash, suite);
     let server_app_secret = tls_derive_secret(&master_secret,
-        &"s ap traffic", &final_hash);
+        &"s ap traffic", &final_hash, suite);
     let client_finished_data = tls_finished_verify_data(
-        &client_hs_secret, &final_hash);
+        &client_hs_secret, &final_hash, suite);
     var client_finished: List<Int> = [20];
-    tls_push_u24(&mut client_finished, 32);
+    tls_push_u24(&mut client_finished, tls_hash_len(suite));
     tls_push_bytes(&mut client_finished, &client_finished_data);
     // Middlebox-compatibility dummy ChangeCipherSpec,
     // immediately before the client's second flight
@@ -1012,19 +1265,28 @@ fn tls_connect(host: &String, port: Int, server_name: &String,
     return Result::Ok(TlsClient {
         fd: fd,
         raw_buffer: transport.buffer,
-        client_keys: tls_traffic_keys(&client_app_secret),
-        server_keys: tls_traffic_keys(&server_app_secret),
+        client_keys: tls_traffic_keys(&client_app_secret, suite),
+        server_keys: tls_traffic_keys(&server_app_secret, suite),
         client_secret: client_app_secret,
         server_secret: server_app_secret,
         client_seq: 0,
         server_seq: 0,
         closed: false,
         error: "",
-        negotiated_alpn: negotiated_alpn
+        negotiated_alpn: negotiated_alpn,
+        suite: suite,
+        is_server: false,
+        pending_handshake: pending_handshake
     });
 }
 
 // ---------- application data ----------
+//
+// One connection handle serves both sides: on a client the
+// sending keys are client_keys, on a server they are
+// server_keys (and vice versa for receiving). The helpers
+// below pick by is_server so tls_send / tls_recv / tls_close
+// work identically for both.
 
 fn tls_last_error(client: &TlsClient) -> String {
     return client.error.slice(0, client.error.len());
@@ -1032,11 +1294,126 @@ fn tls_last_error(client: &TlsClient) -> String {
 fn tls_is_closed(client: &TlsClient) -> Bool {
     return client.closed;
 }
+fn tls_is_server(client: &TlsClient) -> Bool {
+    return client.is_server;
+}
 fn tls_negotiated_alpn(client: &TlsClient) -> String {
     return client.negotiated_alpn.slice(0,
         client.negotiated_alpn.len());
 }
+fn tls_negotiated_suite(client: &TlsClient) -> Int {
+    return client.suite;
+}
+fn tls_negotiated_suite_name(client: &TlsClient) -> String {
+    return tls_suite_name(client.suite);
+}
+fn tls_clone_keys(keys: &TlsKeys) -> TlsKeys {
+    return TlsKeys {
+        key: crypto_slice(&keys.key, 0, keys.key.len()),
+        iv: crypto_slice(&keys.iv, 0, keys.iv.len()),
+        suite: keys.suite
+    };
+}
+fn tls_send_keys(client: &TlsClient) -> TlsKeys {
+    if client.is_server {
+        return tls_clone_keys(&client.server_keys);
+    }
+    return tls_clone_keys(&client.client_keys);
+}
+fn tls_recv_keys(client: &TlsClient) -> TlsKeys {
+    if client.is_server {
+        return tls_clone_keys(&client.client_keys);
+    }
+    return tls_clone_keys(&client.server_keys);
+}
+fn tls_send_seq(client: &TlsClient) -> Int {
+    if client.is_server {
+        return client.server_seq;
+    }
+    return client.client_seq;
+}
+fn tls_recv_seq(client: &TlsClient) -> Int {
+    if client.is_server {
+        return client.client_seq;
+    }
+    return client.server_seq;
+}
+fn tls_bump_send_seq(client: &mut TlsClient) -> Unit {
+    if client.is_server {
+        client.server_seq = client.server_seq + 1;
+    } else {
+        client.client_seq = client.client_seq + 1;
+    }
+}
+fn tls_bump_recv_seq(client: &mut TlsClient) -> Unit {
+    if client.is_server {
+        client.client_seq = client.client_seq + 1;
+    } else {
+        client.server_seq = client.server_seq + 1;
+    }
+}
+// Rotate the sending traffic secret after a KeyUpdate has
+// been sent (RFC 8446 section 7.2).
+fn tls_rotate_send_keys(client: &mut TlsClient) -> Unit {
+    if client.is_server {
+        client.server_secret = tls_expand_label(
+            &client.server_secret, &"traffic upd",
+            &crypto_zeros(0), tls_hash_len(client.suite),
+            client.suite);
+        client.server_keys = tls_traffic_keys(
+            &client.server_secret, client.suite);
+        client.server_seq = 0;
+    } else {
+        client.client_secret = tls_expand_label(
+            &client.client_secret, &"traffic upd",
+            &crypto_zeros(0), tls_hash_len(client.suite),
+            client.suite);
+        client.client_keys = tls_traffic_keys(
+            &client.client_secret, client.suite);
+        client.client_seq = 0;
+    }
+}
+fn tls_rotate_recv_keys(client: &mut TlsClient) -> Unit {
+    if client.is_server {
+        client.client_secret = tls_expand_label(
+            &client.client_secret, &"traffic upd",
+            &crypto_zeros(0), tls_hash_len(client.suite),
+            client.suite);
+        client.client_keys = tls_traffic_keys(
+            &client.client_secret, client.suite);
+        client.client_seq = 0;
+    } else {
+        client.server_secret = tls_expand_label(
+            &client.server_secret, &"traffic upd",
+            &crypto_zeros(0), tls_hash_len(client.suite),
+            client.suite);
+        client.server_keys = tls_traffic_keys(
+            &client.server_secret, client.suite);
+        client.server_seq = 0;
+    }
+}
+// Send one encrypted record of the given content type under
+// the current sending keys.
+fn tls_send_record(client: &mut TlsClient, content_type: Int,
+        data: &List<Int>) -> Bool {
+    var transport = TlsTransport {
+        fd: client.fd,
+        buffer: crypto_zeros(0),
+        error: ""
+    };
+    let record = tls_encrypt_record(&tls_send_keys(client),
+        tls_send_seq(client), content_type, data);
+    tls_bump_send_seq(client);
+    if !tls_transport_send(&mut transport, &record) {
+        client.error = transport.error.slice(0,
+            transport.error.len());
+        client.closed = true;
+        return false;
+    }
+    return true;
+}
 // Send application data, fragmented to the record limit.
+// Empty data sends one zero-length record.
 fn tls_send(client: &mut TlsClient, data: &String) -> Bool {
     if client.closed {
         client.error = "connection closed";
@@ -1044,23 +1421,13 @@ fn tls_send(client: &mut TlsClient, data: &String) -> Bool {
     }
     let bytes = crypto_bytes_of(data);
     var at = 0;
-    var transport = TlsTransport {
-        fd: client.fd,
-        buffer: crypto_zeros(0),
-        error: ""
-    };
     while at < bytes.len() || (bytes.len() == 0 && at == 0) {
         var chunk_len = bytes.len() - at;
         if chunk_len > TLS_MAX_PLAINTEXT {
             chunk_len = TLS_MAX_PLAINTEXT;
         }
         let chunk = crypto_slice(&bytes, at, chunk_len);
-        let record = tls_encrypt_record(&client.client_keys,
-            client.client_seq, 23, &chunk);
-        client.client_seq = client.client_seq + 1;
-        if !tls_transport_send(&mut transport, &record) {
-            client.error = transport.error.slice(0, transport.error.len());
-            client.closed = true;
+        if !tls_send_record(client, 23, &chunk) {
             return false;
         }
         at = at + chunk_len;
@@ -1070,11 +1437,35 @@ fn tls_send(client: &mut TlsClient, data: &String) -> Bool {
     }
     return true;
 }
+// Send a KeyUpdate and rotate the sending keys. When
+// request_peer is true the peer must answer with its own
+// KeyUpdate (handled inside tls_recv).
+fn tls_key_update(client: &mut TlsClient,
+        request_peer: Bool) -> Bool {
+    if client.closed {
+        client.error = "connection closed";
+        return false;
+    }
+    var update: List<Int> = [24];
+    tls_push_u24(&mut update, 1);
+    var flag = 0;
+    if request_peer {
+        flag = 1;
+    }
+    update.push(flag);
+    if !tls_send_record(client, 22, &update) {
+        return false;
+    }
+    tls_rotate_send_keys(client);
+    return true;
+}
 // Receive one application-data record's plaintext. Returns ""
 // on close_notify, on error (see tls_last_error), or for a
 // zero-length record; check tls_is_closed / tls_last_error to
 // tell them apart. Post-handshake handshake messages
-// (NewSessionTicket, KeyUpdate) are handled internally.
+// (NewSessionTicket, KeyUpdate) are handled internally,
+// including any that arrived coalesced with the handshake
+// flight.
 fn tls_recv(client: &mut TlsClient) -> String {
     var transport = TlsTransport {
         fd: client.fd,
@@ -1087,20 +1478,51 @@ fn tls_recv(client: &mut TlsClient) -> String {
     while !done {
         if client.closed {
             done = true;
+        } else if client.pending_handshake.len() >= 4
+            && client.pending_handshake.len()
+                >= 4 + tls_u24_at(&client.pending_handshake, 1) {
+            let pending = crypto_slice(&client.pending_handshake,
+                0, client.pending_handshake.len());
+            client.pending_handshake = crypto_zeros(0);
+            let problem = tls_handle_post_handshake(client,
+                &pending, &mut transport);
+            if problem.len() > 0 {
+                client.error = problem;
+                client.closed = true;
+                done = true;
+            }
         } else {
             let record = match tls_transport_read_record(
                     &mut transport) {
                 Some(value) => value,
                 None => {
-                    client.error = transport.error.slice(0, transport.error.len());
+                    client.error = transport.error.slice(0,
+                        transport.error.len());
                     client.closed = true;
                     done = true;
-                    TlsRecord { record_type: 0, payload: crypto_zeros(0) }
+                    TlsRecord {
+                        record_type: 0,
+                        payload: crypto_zeros(0)
+                    }
                 }
             };
             if !done {
                 if record.record_type == 20 {
                     // Late dummy ChangeCipherSpec: ignore.
+                } else if record.record_type == 21 {
+                    // Plaintext alert after the handshake is
+                    // not legal TLS 1.3, but report it plainly
+                    // instead of a generic record error.
+                    let body = crypto_slice(&record.payload, 5,
+                        record.payload.len() - 5);
+                    if body.len() == 2 {
+                        client.error = "peer alert "
+                            + tls_alert_name(body[1]);
+                    } else {
+                        client.error = "peer alert (malformed)";
+                    }
+                    client.closed = true;
+                    done = true;
                 } else if record.record_type != 23 {
                     client.error = "unexpected record type "
                         + to_string(record.record_type);
@@ -1111,8 +1533,9 @@ fn tls_recv(client: &mut TlsClient) -> String {
                     let payload = crypto_slice(&record.payload, 5,
                         record.payload.len() - 5);
                     let plain = match tls_decrypt_record(
-                            &client.server_keys, client.server_seq,
-                            &header, &payload) {
+                            &tls_recv_keys(client),
+                            tls_recv_seq(client), &header,
+                            &payload) {
                         Some(value) => value,
                         None => {
                             client.error =
@@ -1126,7 +1549,7 @@ fn tls_recv(client: &mut TlsClient) -> String {
                         }
                     };
                     if !done {
-                        client.server_seq = client.server_seq + 1;
+                        tls_bump_recv_seq(client);
                         if plain.content_type == 23 {
                             result = crypto_string_of(&plain.data);
                             done = true;
@@ -1135,7 +1558,7 @@ fn tls_recv(client: &mut TlsClient) -> String {
                                 && plain.data[1] == 0 {
                                 client.closed = true;
                             } else if plain.data.len() == 2 {
-                                client.error = "server alert "
+                                client.error = "peer alert "
                                     + tls_alert_name(plain.data[1]);
                                 client.closed = true;
                             } else {
@@ -1144,13 +1567,9 @@ fn tls_recv(client: &mut TlsClient) -> String {
                             }
                             done = true;
                         } else if plain.content_type == 22 {
-                            let problem = tls_handle_post_handshake(
-                                client, &plain.data, &mut transport);
-                            if problem.len() > 0 {
-                                client.error = problem;
-                                client.closed = true;
-                                done = true;
-                            }
+                            client.pending_handshake = crypto_concat(
+                                &client.pending_handshake,
+                                &plain.data);
                         } else {
                             client.error = "unexpected content type";
                             client.closed = true;
@@ -1164,21 +1583,40 @@ fn tls_recv(client: &mut TlsClient) -> String {
     client.raw_buffer = transport.buffer;
     return result;
 }
-// NewSessionTicket (ignored: no resumption) and KeyUpdate
-// (honored; answered when the server requests it). The data
-// may carry several handshake messages.
+// NewSessionTicket (client side only; parsed for framing and
+// ignored -- no resumption is offered) and KeyUpdate
+// (honored; answered when the peer requests it). The data may
+// carry several handshake messages, and may end mid-message
+// when a flight was coalesced or a message is fragmented
+// across records: the remainder is kept in
+// pending_handshake and completed by the next handshake
+// record (tls_recv drives that; application data arriving
+// while a handshake message is incomplete is an error).
 fn tls_handle_post_handshake(client: &mut TlsClient,
         data: &List<Int>,
         transport: &mut TlsTransport) -> String {
     var at = 0;
-    while at + 4 <= data.len() {
+    while at < data.len() {
+        if at + 4 > data.len() {
+            client.pending_handshake = crypto_slice(data, at,
+                data.len() - at);
+            return "";
+        }
         let msg_type = data[at];
         let length = tls_u24_at(data, at + 1);
+        if length > 262144 {
+            return "post-handshake message too large";
+        }
         if at + 4 + length > data.len() {
-            return "truncated post-handshake message";
+            client.pending_handshake = crypto_slice(data, at,
+                data.len() - at);
+            return "";
         }
         if msg_type == 4 {
-            // NewSessionTicket: parsed for framing only.
+            if client.is_server {
+                return "client sent NewSessionTicket";
+            }
+            // Parsed for framing only; never used.
         } else if msg_type == 24 {
             if length != 1 {
                 return "malformed KeyUpdate";
@@ -1187,27 +1625,20 @@ fn tls_handle_post_handshake(client: &mut TlsClient,
             if requested > 1 {
                 return "malformed KeyUpdate";
             }
-            client.server_secret = tls_expand_label(
-                &client.server_secret, &"traffic upd", &crypto_zeros(0), 32);
-            client.server_keys = tls_traffic_keys(
-                &client.server_secret);
-            client.server_seq = 0;
+            tls_rotate_recv_keys(client);
             if requested == 1 {
                 var update: List<Int> = [24];
                 tls_push_u24(&mut update, 1);
                 update.push(0);
                 let record = tls_encrypt_record(
-                    &client.client_keys, client.client_seq, 22,
-                    &update);
-                client.client_seq = client.client_seq + 1;
+                    &tls_send_keys(client), tls_send_seq(client),
+                    22, &update);
+                tls_bump_send_seq(client);
                 if !tls_transport_send(transport, &record) {
-                    return transport.error.slice(0, transport.error.len());
+                    return transport.error.slice(0,
+                        transport.error.len());
                 }
-                client.client_secret = tls_expand_label(
-                    &client.client_secret, &"traffic upd", &crypto_zeros(0), 32);
-                client.client_keys = tls_traffic_keys(
-                    &client.client_secret);
-                client.client_seq = 0;
+                tls_rotate_send_keys(client);
             }
         } else {
             return "unexpected post-handshake message "
@@ -1215,23 +1646,885 @@ fn tls_handle_post_handshake(client: &mut TlsClient,
         }
         at = at + 4 + length;
     }
-    if at != data.len() {
-        return "trailing post-handshake bytes";
-    }
     return "";
 }
 // Send close_notify and close the socket.
 fn tls_close(client: &mut TlsClient) -> Unit {
     if !client.closed {
-        var transport = TlsTransport {
-            fd: client.fd,
-            buffer: crypto_zeros(0),
-            error: ""
-        };
-        let record = tls_encrypt_record(&client.client_keys,
-            client.client_seq, 21, &[1, 0]);
-        tls_transport_send(&mut transport, &record);
+        tls_send_record(client, 21, &[1, 0]);
         client.closed = true;
     }
     tcp_close(client.fd);
+}
+
+// ---------- server ----------
+
+struct TlsClientHello {
+    suites: List<Int>,
+    session_id: List<Int>,
+    x25519_share: List<Int>,
+    offers_x25519_group: Bool,
+    sig_schemes: List<Int>,
+    alpn_offered: List<String>,
+    has_sni: Bool,
+    cookie: List<Int>,
+    error: String,
+    alert: Int
+}
+fn tls_bad_client_hello(problem: &String,
+        alert: Int) -> TlsClientHello {
+    return TlsClientHello {
+        suites: [],
+        session_id: crypto_zeros(0),
+        x25519_share: crypto_zeros(0),
+        offers_x25519_group: false,
+        sig_schemes: [],
+        alpn_offered: [],
+        has_sni: false,
+        cookie: crypto_zeros(0),
+        error: problem.slice(0, problem.len()),
+        alert: alert
+    };
+}
+// Parse a ClientHello message (with handshake header). Every
+// length is bounds-checked; unknown extensions are ignored
+// (a server must), duplicate extensions are rejected, and
+// the checks RFC 8446 makes mandatory are enforced:
+// supported_versions must offer TLS 1.3, a key_share group
+// must also be in supported_groups, compression must offer
+// null. A pre_shared_key extension is ignored, which is the
+// legal way to decline resumption.
+fn tls_parse_client_hello(message: &List<Int>) -> TlsClientHello {
+    if message.len() < 4 || message[0] != 1 {
+        return tls_bad_client_hello(&"expected ClientHello", 10);
+    }
+    let body = crypto_slice(message, 4, message.len() - 4);
+    if body.len() < 2 + 32 + 1 + 2 + 1 + 2 {
+        return tls_bad_client_hello(&"ClientHello too short", 50);
+    }
+    if tls_u16_at(&body, 0) != 771 {
+        return tls_bad_client_hello(
+            &"ClientHello legacy version not 0x0303", 47);
+    }
+    var at = 34;
+    let session_len = body[at];
+    at = at + 1;
+    if session_len > 32 || at + session_len + 2 > body.len() {
+        return tls_bad_client_hello(
+            &"ClientHello session id malformed", 50);
+    }
+    let session_id = crypto_slice(&body, at, session_len);
+    at = at + session_len;
+    let suites_len = tls_u16_at(&body, at);
+    at = at + 2;
+    if suites_len < 2 || suites_len % 2 != 0
+        || at + suites_len + 1 > body.len() {
+        return tls_bad_client_hello(
+            &"ClientHello cipher suites malformed", 50);
+    }
+    var suites: List<Int> = [];
+    var i = 0;
+    while i < suites_len {
+        suites.push(tls_u16_at(&body, at + i));
+        i = i + 2;
+    }
+    at = at + suites_len;
+    let compression_len = body[at];
+    at = at + 1;
+    if compression_len < 1 || at + compression_len + 2 > body.len() {
+        return tls_bad_client_hello(
+            &"ClientHello compression malformed", 50);
+    }
+    var null_compression = false;
+    i = 0;
+    while i < compression_len {
+        if body[at + i] == 0 {
+            null_compression = true;
+        }
+        i = i + 1;
+    }
+    if !null_compression {
+        return tls_bad_client_hello(
+            &"ClientHello does not offer null compression", 47);
+    }
+    at = at + compression_len;
+    let extensions_len = tls_u16_at(&body, at);
+    at = at + 2;
+    if at + extensions_len != body.len() {
+        return tls_bad_client_hello(
+            &"ClientHello extensions length mismatch", 50);
+    }
+    var offers_tls13 = false;
+    var offers_x25519_group = false;
+    var x25519_share: List<Int> = [];
+    var share_groups: List<Int> = [];
+    var sig_schemes: List<Int> = [];
+    var alpn_offered: List<String> = [];
+    var has_sni = false;
+    var cookie: List<Int> = [];
+    var seen: List<Int> = [];
+    var problem = "";
+    var alert = 50;
+    let limit = at + extensions_len;
+    while at + 4 <= limit && problem.len() == 0 {
+        let ext_type = tls_u16_at(&body, at);
+        let ext_len = tls_u16_at(&body, at + 2);
+        at = at + 4;
+        if at + ext_len > limit {
+            problem = "ClientHello extension truncated";
+        } else {
+            var duplicate = false;
+            var d = 0;
+            while d < seen.len() {
+                if seen[d] == ext_type {
+                    duplicate = true;
+                }
+                d = d + 1;
+            }
+            if duplicate {
+                problem = "duplicate ClientHello extension "
+                    + to_string(ext_type);
+                alert = 47;
+            }
+            seen.push(ext_type);
+        }
+        if problem.len() == 0 && ext_type == 43 {
+            // supported_versions: list of u16, must offer 772.
+            if ext_len < 3 || body[at] != ext_len - 1
+                || body[at] % 2 != 0 {
+                problem = "malformed supported_versions";
+            } else {
+                var v = at + 1;
+                while v + 1 < at + ext_len {
+                    if tls_u16_at(&body, v) == 772 {
+                        offers_tls13 = true;
+                    }
+                    v = v + 2;
+                }
+            }
+        } else if problem.len() == 0 && ext_type == 10 {
+            // supported_groups
+            if ext_len < 4 || tls_u16_at(&body, at) != ext_len - 2
+                || (ext_len - 2) % 2 != 0 {
+                problem = "malformed supported_groups";
+            } else {
+                var v = at + 2;
+                while v + 1 < at + ext_len {
+                    if tls_u16_at(&body, v) == 29 {
+                        offers_x25519_group = true;
+                    }
+                    v = v + 2;
+                }
+            }
+        } else if problem.len() == 0 && ext_type == 51 {
+            // key_share: list of (group, length, share)
+            if ext_len < 2 || tls_u16_at(&body, at) != ext_len - 2 {
+                problem = "malformed key_share";
+            } else {
+                var v = at + 2;
+                let share_limit = at + ext_len;
+                while v + 4 <= share_limit && problem.len() == 0 {
+                    let group = tls_u16_at(&body, v);
+                    let share_len = tls_u16_at(&body, v + 2);
+                    v = v + 4;
+                    if v + share_len > share_limit {
+                        problem = "key_share entry truncated";
+                    } else {
+                        share_groups.push(group);
+                        if group == 29 {
+                            if share_len != 32 {
+                                problem =
+                                    "x25519 share is not 32 bytes";
+                            } else {
+                                x25519_share = crypto_slice(&body,
+                                    v, 32);
+                            }
+                        }
+                        v = v + share_len;
+                    }
+                }
+                if problem.len() == 0 && v != share_limit {
+                    problem = "key_share trailing bytes";
+                }
+            }
+        } else if problem.len() == 0 && ext_type == 13 {
+            // signature_algorithms
+            if ext_len < 4 || tls_u16_at(&body, at) != ext_len - 2
+                || (ext_len - 2) % 2 != 0 {
+                problem = "malformed signature_algorithms";
+            } else {
+                var v = at + 2;
+                while v + 1 < at + ext_len {
+                    sig_schemes.push(tls_u16_at(&body, v));
+                    v = v + 2;
+                }
+            }
+        } else if problem.len() == 0 && ext_type == 16 {
+            // ALPN: list of length-prefixed names
+            if ext_len < 3 || tls_u16_at(&body, at) != ext_len - 2 {
+                problem = "malformed ALPN extension";
+            } else {
+                var v = at + 2;
+                let alpn_limit = at + ext_len;
+                while v < alpn_limit && problem.len() == 0 {
+                    let name_len = body[v];
+                    v = v + 1;
+                    if name_len == 0 || v + name_len > alpn_limit {
+                        problem = "malformed ALPN name";
+                    } else {
+                        alpn_offered.push(crypto_string_of(
+                            &crypto_slice(&body, v, name_len)));
+                        v = v + name_len;
+                    }
+                }
+            }
+        } else if problem.len() == 0 && ext_type == 0 {
+            has_sni = true;
+        } else if problem.len() == 0 && ext_type == 44 {
+            if ext_len < 2 || tls_u16_at(&body, at) != ext_len - 2 {
+                problem = "malformed cookie extension";
+            } else {
+                cookie = crypto_slice(&body, at + 2, ext_len - 2);
+            }
+        }
+        at = at + ext_len;
+    }
+    if problem.len() == 0 && at != limit {
+        problem = "ClientHello extensions trailing bytes";
+    }
+    if problem.len() == 0 && !offers_tls13 {
+        problem = "client does not offer TLS 1.3";
+        alert = 70;
+    }
+    if problem.len() > 0 {
+        return tls_bad_client_hello(&problem, alert);
+    }
+    return TlsClientHello {
+        suites: suites,
+        session_id: session_id,
+        x25519_share: x25519_share,
+        offers_x25519_group: offers_x25519_group,
+        sig_schemes: sig_schemes,
+        alpn_offered: alpn_offered,
+        has_sni: has_sni,
+        cookie: cookie,
+        error: "",
+        alert: 0
+    };
+}
+fn tls_choose_suite(suites: &List<Int>) -> Int {
+    var i = 0;
+    while i < suites.len() {
+        if suites[i] == TLS_SUITE_AES128_GCM
+            || suites[i] == TLS_SUITE_AES256_GCM
+            || suites[i] == TLS_SUITE_CHACHA20_POLY1305 {
+            return suites[i];
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+fn tls_build_server_hello(random: &List<Int>,
+        session_id: &List<Int>, suite: Int,
+        public_key: &List<Int>, is_retry: Bool,
+        cookie: &List<Int>) -> List<Int> {
+    var body: List<Int> = [3, 3];
+    if is_retry {
+        let magic_hex = "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c";
+        tls_push_bytes(&mut body, &crypto_const_hex(&magic_hex));
+    } else {
+        tls_push_bytes(&mut body, random);
+    }
+    body.push(session_id.len());
+    tls_push_bytes(&mut body, session_id);
+    tls_push_u16(&mut body, suite);
+    body.push(0);
+    var extensions: List<Int> = [];
+    // supported_versions: TLS 1.3
+    tls_push_u16(&mut extensions, 43);
+    tls_push_u16(&mut extensions, 2);
+    tls_push_u16(&mut extensions, 772);
+    // key_share: selected group only in a retry, else the
+    // server's x25519 share.
+    tls_push_u16(&mut extensions, 51);
+    if is_retry {
+        tls_push_u16(&mut extensions, 2);
+        tls_push_u16(&mut extensions, 29);
+    } else {
+        tls_push_u16(&mut extensions, 36);
+        tls_push_u16(&mut extensions, 29);
+        tls_push_u16(&mut extensions, 32);
+        tls_push_bytes(&mut extensions, public_key);
+    }
+    if is_retry && cookie.len() > 0 {
+        tls_push_u16(&mut extensions, 44);
+        tls_push_u16(&mut extensions, cookie.len() + 2);
+        tls_push_u16(&mut extensions, cookie.len());
+        tls_push_bytes(&mut extensions, cookie);
+    }
+    tls_push_u16(&mut body, extensions.len());
+    tls_push_bytes(&mut body, &extensions);
+    var message: List<Int> = [2];
+    tls_push_u24(&mut message, body.len());
+    tls_push_bytes(&mut message, &body);
+    return message;
+}
+fn tls_der_integer(value: &List<Int>) -> List<Int> {
+    // Minimal DER INTEGER for a non-negative bignum.
+    var bytes = match crypto_bn_to_bytes_be(value, 32) {
+        Some(encoded) => encoded,
+        None => crypto_zeros(32)
+    };
+    var start = 0;
+    while start + 1 < bytes.len() && bytes[start] == 0
+        && (bytes[start + 1] & 128) == 0 {
+        start = start + 1;
+    }
+    bytes = crypto_slice(&bytes, start, bytes.len() - start);
+    var out: List<Int> = [2];
+    if (bytes[0] & 128) != 0 {
+        out.push(bytes.len() + 1);
+        out.push(0);
+    } else {
+        out.push(bytes.len());
+    }
+    tls_push_bytes(&mut out, &bytes);
+    return out;
+}
+// CertificateVerify message signed with the server key over
+// the transcript hash through the Certificate message.
+fn tls_sign_certificate_verify(key: &X509PrivateKey,
+        transcript_hash: &List<Int>) -> Option<List<Int>> {
+    var signed = crypto_zeros(64);
+    var i = 0;
+    while i < 64 {
+        signed[i] = 32;
+        i = i + 1;
+    }
+    let context = "TLS 1.3, server CertificateVerify";
+    signed = crypto_concat(&signed, &crypto_bytes_of(&context));
+    signed.push(0);
+    signed = crypto_concat(&signed, transcript_hash);
+    var scheme = 0;
+    var signature: List<Int> = [];
+    if key.kind == X509_KEY_RSA {
+        scheme = 2052;
+        let salt = match crypto_os_random(32) {
+            Some(bytes) => bytes,
+            None => { return Option::None; }
+        };
+        signature = match rsa_pss_sha256_sign_crt(
+                &key.rsa_modulus, &key.rsa_exponent, &key.rsa_p,
+                &key.rsa_q, &key.rsa_dp, &key.rsa_dq,
+                &key.rsa_qinv, &signed, &salt) {
+            Some(bytes) => bytes,
+            None => { return Option::None; }
+        };
+    } else if key.kind == X509_KEY_EC_P256 {
+        scheme = 1027;
+        let sig = match ecdsa_p256_sha256_sign(&key.ec_private,
+                &signed) {
+            Some(value) => value,
+            None => { return Option::None; }
+        };
+        var der_body = tls_der_integer(&sig.r);
+        der_body = crypto_concat(&der_body,
+            &tls_der_integer(&sig.s));
+        signature.push(48);
+        signature.push(der_body.len());
+        signature = crypto_concat(&signature, &der_body);
+    } else {
+        return Option::None;
+    }
+    var body: List<Int> = [];
+    tls_push_u16(&mut body, scheme);
+    tls_push_u16(&mut body, signature.len());
+    tls_push_bytes(&mut body, &signature);
+    var message: List<Int> = [15];
+    tls_push_u24(&mut message, body.len());
+    tls_push_bytes(&mut message, &body);
+    return Option::Some(message);
+}
+// Check the private key actually belongs to the leaf
+// certificate, so a mismatched pair fails at startup with a
+// clear error instead of mid-handshake at the peer.
+fn tls_key_matches_leaf(key: &X509PrivateKey,
+        leaf: &X509Certificate) -> Bool {
+    if key.kind != leaf.key_kind {
+        return false;
+    }
+    if key.kind == X509_KEY_RSA {
+        return crypto_bn_cmp(&key.rsa_modulus,
+                &leaf.rsa_modulus) == 0
+            && crypto_bn_cmp(&key.rsa_exponent,
+                &leaf.rsa_exponent) == 0;
+    }
+    if key.kind == X509_KEY_EC_P256 {
+        let generator = crypto_p256_generator();
+        let point = crypto_p256_scalar_mul(&key.ec_private,
+            &generator);
+        if crypto_p256_is_infinity(&point) {
+            return false;
+        }
+        let p = crypto_p256_p();
+        let z_inv = crypto_bn_modinv_prime(&point.z, &p);
+        let z_inv_sq = crypto_bn_modmul(&z_inv, &z_inv, &p);
+        let z_inv_cu = crypto_bn_modmul(&z_inv_sq, &z_inv, &p);
+        let qx = crypto_bn_modmul(&point.x, &z_inv_sq, &p);
+        let qy = crypto_bn_modmul(&point.y, &z_inv_cu, &p);
+        return crypto_bn_cmp(&qx, &leaf.ec_x) == 0
+            && crypto_bn_cmp(&qy, &leaf.ec_y) == 0;
+    }
+    return false;
+}
+// Complete the server side of a TLS 1.3 handshake on an
+// already-accepted TCP socket `fd`. `cert_chain_pem` is the
+// leaf-first PEM chain to present, `private_key_pem` the
+// matching unencrypted key, `alpn` "" or the one protocol
+// name to select when the client offers it. On failure the
+// socket is closed, a fatal alert is sent when the record
+// layer allows it, and Err(reason) is returned.
+struct TlsServerCredentials {
+    chain_der: List<List<Int>>,
+    leaf: X509Certificate,
+    key: X509PrivateKey,
+    error: String
+}
+fn tls_bad_credentials(problem: &String) -> TlsServerCredentials {
+    return TlsServerCredentials {
+        chain_der: [],
+        leaf: x509_empty_cert(),
+        key: x509_empty_private_key(),
+        error: problem.slice(0, problem.len())
+    };
+}
+// Parse and cross-check the server certificate chain and
+// private key. tls_accept_port runs this before listening,
+// so a bad pair fails at startup, not on first connection.
+fn tls_load_server_credentials(cert_chain_pem: &String,
+        private_key_pem: &String) -> TlsServerCredentials {
+    let chain_der = match x509_certificate_der_all(
+            cert_chain_pem) {
+        Some(blocks) => blocks,
+        None => {
+            return tls_bad_credentials(
+                &"cannot parse certificate PEM");
+        }
+    };
+    if chain_der.len() == 0 {
+        return tls_bad_credentials(&"no certificates supplied");
+    }
+    let leaf = match x509_parse_certificate(&chain_der[0]) {
+        Some(parsed) => parsed,
+        None => {
+            return tls_bad_credentials(
+                &"cannot parse leaf certificate");
+        }
+    };
+    var cert_index = 1;
+    while cert_index < chain_der.len() {
+        match x509_parse_certificate(&chain_der[cert_index]) {
+            Some(parsed) => {
+                if parsed.key_kind == 0 {
+                    return tls_bad_credentials(
+                        &"cannot parse chain certificate");
+                }
+            },
+            None => {
+                return tls_bad_credentials(
+                    &"cannot parse chain certificate");
+            }
+        };
+        cert_index = cert_index + 1;
+    }
+    let key = match x509_parse_private_key_pem(private_key_pem) {
+        Some(parsed) => parsed,
+        None => {
+            return tls_bad_credentials(
+                &"cannot parse private key PEM (unencrypted PKCS#8, PKCS#1 or SEC 1, RSA 2048+ or EC P-256 required)");
+        }
+    };
+    if !tls_key_matches_leaf(&key, &leaf) {
+        return tls_bad_credentials(
+            &"private key does not match leaf certificate");
+    }
+    return TlsServerCredentials {
+        chain_der: chain_der,
+        leaf: leaf,
+        key: key,
+        error: ""
+    };
+}
+fn tls_accept(fd: Int, cert_chain_pem: &String,
+        private_key_pem: &String,
+        alpn: &String) -> Result<TlsClient, String> {
+    let credentials = tls_load_server_credentials(
+        cert_chain_pem, private_key_pem);
+    if credentials.error.len() > 0 {
+        let problem = credentials.error.slice(0,
+            credentials.error.len());
+        tcp_close(fd);
+        return Result::Err(problem);
+    }
+    var chain_der: List<List<Int>> = [];
+    var copy_index = 0;
+    while copy_index < credentials.chain_der.len() {
+        chain_der.push(crypto_slice(
+            &credentials.chain_der[copy_index], 0,
+            credentials.chain_der[copy_index].len()));
+        copy_index = copy_index + 1;
+    }
+    let key = credentials.key;
+    var cert_index = 0;
+    let wanted_scheme = if key.kind == X509_KEY_RSA {
+        2052
+    } else {
+        1027
+    };
+    var transport = TlsTransport {
+        fd: fd,
+        buffer: crypto_zeros(0),
+        error: ""
+    };
+    var transcript: List<Int> = [];
+    var suite = 0;
+    var session_id: List<Int> = [];
+    var client_share: List<Int> = [];
+    var negotiated_alpn = "";
+    var has_sni = false;
+    var retry_cookie: List<Int> = [];
+    var retried = false;
+    var ccs_sent = false;
+    var hello_done = false;
+    while !hello_done {
+        let plain = tls_read_plaintext_handshake(&mut transport);
+        if plain.error.len() > 0 {
+            let problem = plain.error.slice(0, plain.error.len());
+            tcp_close(fd);
+            return Result::Err(problem);
+        }
+        let hello = tls_parse_client_hello(&plain.message);
+        if hello.error.len() > 0 {
+            let problem = hello.error.slice(0, hello.error.len());
+            tls_send_alert(&mut transport, hello.alert);
+            tcp_close(fd);
+            return Result::Err(problem);
+        }
+        let chosen = tls_choose_suite(&hello.suites);
+        if chosen == 0 {
+            tls_send_alert(&mut transport, 40);
+            tcp_close(fd);
+            return Result::Err(
+                "client offered no supported cipher suite");
+        }
+        var scheme_ok = false;
+        var i = 0;
+        while i < hello.sig_schemes.len() {
+            if hello.sig_schemes[i] == wanted_scheme {
+                scheme_ok = true;
+            }
+            i = i + 1;
+        }
+        if !scheme_ok {
+            tls_send_alert(&mut transport, 40);
+            tcp_close(fd);
+            return Result::Err(
+                "client does not accept the server signature "
+                + "scheme");
+        }
+        if retried {
+            // The second ClientHello must be the first one
+            // plus the requested share and cookie: same
+            // suite choice, same session id, cookie echoed.
+            if chosen != suite
+                || !crypto_ct_equal(&hello.session_id,
+                    &session_id)
+                || !crypto_ct_equal(&hello.cookie, &retry_cookie) {
+                tls_send_alert(&mut transport, 47);
+                tcp_close(fd);
+                return Result::Err(
+                    "retried ClientHello changed the handshake");
+            }
+        }
+        suite = chosen;
+        session_id = crypto_slice(&hello.session_id, 0,
+            hello.session_id.len());
+        has_sni = hello.has_sni;
+        // ALPN selection.
+        negotiated_alpn = "";
+        if alpn.len() > 0 && hello.alpn_offered.len() > 0 {
+            var found = false;
+            i = 0;
+            while i < hello.alpn_offered.len() {
+                if &hello.alpn_offered[i] == alpn {
+                    found = true;
+                }
+                i = i + 1;
+            }
+            if !found {
+                tls_send_alert(&mut transport, 120);
+                tcp_close(fd);
+                return Result::Err(
+                    "client did not offer the configured ALPN");
+            }
+            negotiated_alpn = alpn.slice(0, alpn.len());
+        }
+        if hello.x25519_share.len() != 32 {
+            if retried || !hello.offers_x25519_group {
+                tls_send_alert(&mut transport, 40);
+                tcp_close(fd);
+                return Result::Err(
+                    "client offered no x25519 key share");
+            }
+            // HelloRetryRequest: ask for the x25519 share,
+            // with a cookie the retry must echo.
+            retry_cookie = match crypto_os_random(32) {
+                Some(bytes) => bytes,
+                None => {
+                    tcp_close(fd);
+                    return Result::Err(
+                        "OS random source unavailable");
+                }
+            };
+            let retry = tls_build_server_hello(
+                &crypto_zeros(32), &session_id, suite,
+                &crypto_zeros(0), true, &retry_cookie);
+            var synthetic: List<Int> = [254, 0, 0,
+                tls_hash_len(suite)];
+            synthetic = crypto_concat(&synthetic,
+                &tls_transcript_hash(suite, &plain.message));
+            transcript = crypto_concat(&synthetic, &retry);
+            if !tls_send_plaintext_record(&mut transport, 22,
+                    &retry) {
+                tcp_close(fd);
+                return Result::Err(transport.error.slice(0,
+                    transport.error.len()));
+            }
+            tls_transport_send(&mut transport,
+                &[20, 3, 3, 0, 1, 1]);
+            ccs_sent = true;
+            retried = true;
+        } else {
+            client_share = crypto_slice(&hello.x25519_share, 0,
+                32);
+            transcript = crypto_concat(&transcript,
+                &plain.message);
+            hello_done = true;
+        }
+    }
+    let private_key = match crypto_os_random(32) {
+        Some(bytes) => bytes,
+        None => {
+            tcp_close(fd);
+            return Result::Err("OS random source unavailable");
+        }
+    };
+    let random = match crypto_os_random(32) {
+        Some(bytes) => bytes,
+        None => {
+            tcp_close(fd);
+            return Result::Err("OS random source unavailable");
+        }
+    };
+    let public_key = match x25519_public_key(&private_key) {
+        Some(bytes) => bytes,
+        None => {
+            tcp_close(fd);
+            return Result::Err("key generation failed");
+        }
+    };
+    let shared = match x25519_shared(&private_key, &client_share) {
+        Some(bytes) => bytes,
+        None => {
+            tls_send_alert(&mut transport, 47);
+            tcp_close(fd);
+            return Result::Err("client key share is small-order");
+        }
+    };
+    let server_hello = tls_build_server_hello(&random,
+        &session_id, suite, &public_key, false, &crypto_zeros(0));
+    transcript = crypto_concat(&transcript, &server_hello);
+    if !tls_send_plaintext_record(&mut transport, 22,
+            &server_hello) {
+        tcp_close(fd);
+        return Result::Err(transport.error.slice(0,
+            transport.error.len()));
+    }
+    if !ccs_sent {
+        tls_transport_send(&mut transport, &[20, 3, 3, 0, 1, 1]);
+    }
+    // Key schedule through handshake secrets.
+    let empty_hash = tls_transcript_hash(suite, &crypto_zeros(0));
+    let early_secret = tls_hkdf_extract(suite, &crypto_zeros(0),
+        &crypto_zeros(tls_hash_len(suite)));
+    let derived = tls_derive_secret(&early_secret, &"derived",
+        &empty_hash, suite);
+    let handshake_secret = tls_hkdf_extract(suite, &derived, &shared);
+    let transcript_hash = tls_transcript_hash(suite, &transcript);
+    let client_hs_secret = tls_derive_secret(&handshake_secret,
+        &"c hs traffic", &transcript_hash, suite);
+    let server_hs_secret = tls_derive_secret(&handshake_secret,
+        &"s hs traffic", &transcript_hash, suite);
+    let server_hs_keys = tls_traffic_keys(&server_hs_secret,
+        suite);
+    let client_hs_keys = tls_traffic_keys(&client_hs_secret,
+        suite);
+    // EncryptedExtensions
+    var ee_extensions: List<Int> = [];
+    if has_sni {
+        tls_push_u16(&mut ee_extensions, 0);
+        tls_push_u16(&mut ee_extensions, 0);
+    }
+    if negotiated_alpn.len() > 0 {
+        var protocols: List<Int> = [];
+        protocols.push(negotiated_alpn.len());
+        tls_push_bytes(&mut protocols,
+            &crypto_bytes_of(&negotiated_alpn));
+        tls_push_u16(&mut ee_extensions, 16);
+        tls_push_u16(&mut ee_extensions, protocols.len() + 2);
+        tls_push_u16(&mut ee_extensions, protocols.len());
+        tls_push_bytes(&mut ee_extensions, &protocols);
+    }
+    var ee_body: List<Int> = [];
+    tls_push_u16(&mut ee_body, ee_extensions.len());
+    tls_push_bytes(&mut ee_body, &ee_extensions);
+    var encrypted_extensions: List<Int> = [8];
+    tls_push_u24(&mut encrypted_extensions, ee_body.len());
+    tls_push_bytes(&mut encrypted_extensions, &ee_body);
+    // Certificate
+    var cert_list: List<Int> = [];
+    cert_index = 0;
+    while cert_index < chain_der.len() {
+        tls_push_u24(&mut cert_list, chain_der[cert_index].len());
+        tls_push_bytes(&mut cert_list, &chain_der[cert_index]);
+        tls_push_u16(&mut cert_list, 0);
+        cert_index = cert_index + 1;
+    }
+    var cert_body: List<Int> = [0];
+    tls_push_u24(&mut cert_body, cert_list.len());
+    tls_push_bytes(&mut cert_body, &cert_list);
+    var certificate: List<Int> = [11];
+    tls_push_u24(&mut certificate, cert_body.len());
+    tls_push_bytes(&mut certificate, &cert_body);
+    // CertificateVerify over the transcript through Certificate.
+    transcript = crypto_concat(&transcript, &encrypted_extensions);
+    transcript = crypto_concat(&transcript, &certificate);
+    let certificate_verify = match tls_sign_certificate_verify(
+            &key, &tls_transcript_hash(suite, &transcript)) {
+        Some(message) => message,
+        None => {
+            tcp_close(fd);
+            return Result::Err("CertificateVerify signing failed");
+        }
+    };
+    transcript = crypto_concat(&transcript, &certificate_verify);
+    // Finished over the transcript through CertificateVerify.
+    let finished_data = tls_finished_verify_data(
+        &server_hs_secret, &tls_transcript_hash(suite, &transcript),
+        suite);
+    var finished: List<Int> = [20];
+    tls_push_u24(&mut finished, tls_hash_len(suite));
+    tls_push_bytes(&mut finished, &finished_data);
+    transcript = crypto_concat(&transcript, &finished);
+    // Send the flight, fragmented to the record limit.
+    var flight = crypto_concat(&encrypted_extensions,
+        &certificate);
+    flight = crypto_concat(&flight, &certificate_verify);
+    flight = crypto_concat(&flight, &finished);
+    var at = 0;
+    var server_seq = 0;
+    while at < flight.len() {
+        var chunk_len = flight.len() - at;
+        if chunk_len > TLS_MAX_PLAINTEXT {
+            chunk_len = TLS_MAX_PLAINTEXT;
+        }
+        let record = tls_encrypt_record(&server_hs_keys,
+            server_seq, 22, &crypto_slice(&flight, at, chunk_len));
+        server_seq = server_seq + 1;
+        if !tls_transport_send(&mut transport, &record) {
+            tcp_close(fd);
+            return Result::Err(transport.error.slice(0,
+                transport.error.len()));
+        }
+        at = at + chunk_len;
+    }
+    // Client Finished, verified against the transcript through
+    // the server Finished.
+    let client_flight = tls_read_flight(&mut transport,
+        &client_hs_keys, 0, &crypto_zeros(0), 1);
+    if client_flight.error.len() > 0 {
+        let problem = client_flight.error.slice(0,
+            client_flight.error.len());
+        tcp_close(fd);
+        return Result::Err(problem);
+    }
+    let client_finished = crypto_slice(
+        &client_flight.messages[0], 0,
+        client_flight.messages[0].len());
+    if client_finished.len() != 4 + tls_hash_len(suite)
+        || client_finished[0] != 20 {
+        tcp_close(fd);
+        return Result::Err("expected client Finished");
+    }
+    let expected = tls_finished_verify_data(&client_hs_secret,
+        &tls_transcript_hash(suite, &transcript), suite);
+    let received = crypto_slice(&client_finished, 4,
+        tls_hash_len(suite));
+    if !crypto_ct_equal(&expected, &received) {
+        tcp_close(fd);
+        return Result::Err("client Finished verification failed");
+    }
+    // Application secrets from the transcript through the
+    // server Finished (already in `transcript`).
+    let final_hash = tls_transcript_hash(suite, &transcript);
+    let derived2 = tls_derive_secret(&handshake_secret,
+        &"derived", &empty_hash, suite);
+    let master_secret = tls_hkdf_extract(suite, &derived2,
+        &crypto_zeros(tls_hash_len(suite)));
+    let client_app_secret = tls_derive_secret(&master_secret,
+        &"c ap traffic", &final_hash, suite);
+    let server_app_secret = tls_derive_secret(&master_secret,
+        &"s ap traffic", &final_hash, suite);
+    let pending_handshake = crypto_slice(&client_flight.stream,
+        0, client_flight.stream.len());
+    return Result::Ok(TlsClient {
+        fd: fd,
+        raw_buffer: transport.buffer,
+        client_keys: tls_traffic_keys(&client_app_secret, suite),
+        server_keys: tls_traffic_keys(&server_app_secret, suite),
+        client_secret: client_app_secret,
+        server_secret: server_app_secret,
+        client_seq: 0,
+        server_seq: 0,
+        closed: false,
+        error: "",
+        negotiated_alpn: negotiated_alpn,
+        suite: suite,
+        is_server: true,
+        pending_handshake: pending_handshake
+    });
+}
+// Listen on `port`, accept one connection, and complete the
+// server handshake on it. The listener is closed after the
+// accept; use tcp_listen / tcp_accept with tls_accept to
+// serve more than one connection.
+fn tls_accept_port(port: Int, cert_chain_pem: &String,
+        private_key_pem: &String,
+        alpn: &String) -> Result<TlsClient, String> {
+    let credentials = tls_load_server_credentials(
+        cert_chain_pem, private_key_pem);
+    if credentials.error.len() > 0 {
+        return Result::Err(credentials.error.slice(0,
+            credentials.error.len()));
+    }
+    let listener = tcp_listen(port);
+    if listener < 0 {
+        return Result::Err("TCP listen failed");
+    }
+    let fd = tcp_accept(listener);
+    tcp_close(listener);
+    if fd < 0 {
+        return Result::Err("TCP accept failed");
+    }
+    return tls_accept(fd, cert_chain_pem, private_key_pem, alpn);
 }

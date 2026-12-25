@@ -267,6 +267,26 @@ yev_rt_print_int:
     ldp x29, x30, [sp], 16
     ret
 
+    .globl yev_rt_print_uint
+yev_rt_print_uint:
+    stp x29, x30, [sp, -16]!
+    mov x29, sp
+    cbz x1, .Lpui_nonl
+    adrp x1, .Lfmt_uint_nl
+    add x1, x1, :lo12:.Lfmt_uint_nl
+    b .Lpui_go
+.Lpui_nonl:
+    adrp x1, .Lfmt_uint
+    add x1, x1, :lo12:.Lfmt_uint
+.Lpui_go:
+    mov x2, x0
+    adrp x0, :got:stdout
+    ldr x0, [x0, :got_lo12:stdout]
+    ldr x0, [x0]
+    bl fprintf
+    ldp x29, x30, [sp], 16
+    ret
+
     .globl yev_rt_print_float
 yev_rt_print_float:
     stp x29, x30, [sp, -32]!
@@ -361,6 +381,11 @@ yev_rt_div_zero:
 yev_rt_shift_overflow:
     adrp x0, .Lmsg_shift
     add x0, x0, :lo12:.Lmsg_shift
+    b yev_rt_die
+    .globl yev_rt_conversion_overflow
+yev_rt_conversion_overflow:
+    adrp x0, .Lmsg_conversion
+    add x0, x0, :lo12:.Lmsg_conversion
     b yev_rt_die
 
     .globl yev_rt_drop_string
@@ -466,6 +491,26 @@ yev_rt_eprint_int:
     bl fprintf
     ldp x29, x30, [sp], 16
     ret
+    .globl yev_rt_eprint_uint
+yev_rt_eprint_uint:
+    stp x29, x30, [sp, -16]!
+    mov x29, sp
+    cbz x1, .Lpeui_nonl
+    adrp x1, .Lfmt_uint_nl
+    add x1, x1, :lo12:.Lfmt_uint_nl
+    b .Lpeui_go
+.Lpeui_nonl:
+    adrp x1, .Lfmt_uint
+    add x1, x1, :lo12:.Lfmt_uint
+.Lpeui_go:
+    mov x2, x0
+    adrp x0, :got:stderr
+    ldr x0, [x0, :got_lo12:stderr]
+    ldr x0, [x0]
+    bl fprintf
+    ldp x29, x30, [sp], 16
+    ret
+
     .globl yev_rt_eprint_bool
 yev_rt_eprint_bool:
     stp x29, x30, [sp, -32]!
@@ -625,6 +670,8 @@ yev_rt_write_file:
 .Lfmt_panic:    .asciz "yev panic: %.*s\n"
 .Lfmt_int:      .asciz "%lld"
 .Lfmt_int_nl:   .asciz "%lld\n"
+.Lfmt_uint:     .asciz "%llu"
+.Lfmt_uint_nl:  .asciz "%llu\n"
 .Lfmt_float:    .asciz "%g"
 .Lfmt_float_nl: .asciz "%g\n"
 .Lstr_true:     .asciz "true"
@@ -638,6 +685,7 @@ yev_rt_write_file:
 .Lmsg_div_zero: .asciz "division by zero"
 .Lmsg_cannot_read: .asciz "cannot read file"
 .Lmsg_shift:    .asciz "shift amount out of range"
+.Lmsg_conversion: .asciz "conversion overflow"
 .La64_str_localhost: .asciz "localhost"
 
 
@@ -672,6 +720,27 @@ yev_rt_int_to_string:
     mov x1, 32
     adrp x3, .Lfmt_int
     add x3, x3, :lo12:.Lfmt_int
+    mov x4, x2
+    mov x2, x3
+    mov x3, x4
+    bl snprintf
+    add x0, sp, 16
+    bl strlen
+    mov x1, x0
+    add x0, sp, 16
+    bl yev_rt_string_from
+    ldp x29, x30, [sp], 48
+    ret
+
+    .globl yev_rt_uint_to_string
+yev_rt_uint_to_string:
+    stp x29, x30, [sp, -48]!
+    mov x29, sp
+    mov x2, x0
+    add x0, sp, 16
+    mov x1, 32
+    adrp x3, .Lfmt_uint
+    add x3, x3, :lo12:.Lfmt_uint
     mov x4, x2
     mov x2, x3
     mov x3, x4

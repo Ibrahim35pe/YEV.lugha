@@ -333,6 +333,26 @@ yev_rt_print_int:
     pop rbp
     ret
 
+# ---- print_uint: rdi=value, rsi=newline ----
+    .globl yev_rt_print_uint
+yev_rt_print_uint:
+    push rbp
+    mov rbp, rsp
+    test rsi, rsi
+    jz .Lpui_nonl
+    lea rsi, [rip + .Lfmt_uint_nl]
+    jmp .Lpui_go
+.Lpui_nonl:
+    lea rsi, [rip + .Lfmt_uint]
+.Lpui_go:
+    mov rdx, rdi
+    mov rdi, [rip + stdout@GOTPCREL]
+    mov rdi, [rdi]
+    xor eax, eax
+    call fprintf@PLT
+    pop rbp
+    ret
+
 # ---- print_float: xmm0=value, rdi=newline ----
     .globl yev_rt_print_float
 yev_rt_print_float:
@@ -423,6 +443,10 @@ yev_rt_div_zero:
 yev_rt_shift_overflow:
     lea rdi, [rip + .Lmsg_shift]
     jmp yev_rt_die
+    .globl yev_rt_conversion_overflow
+yev_rt_conversion_overflow:
+    lea rdi, [rip + .Lmsg_conversion]
+    jmp yev_rt_die
 
 # ---- drops ----
     .globl yev_rt_drop_string
@@ -474,6 +498,8 @@ yev_rt_drop_box:
 .Lfmt_panic:    .asciz "yev panic: %.*s\n"
 .Lfmt_int:      .asciz "%lld"
 .Lfmt_int_nl:   .asciz "%lld\n"
+.Lfmt_uint:     .asciz "%llu"
+.Lfmt_uint_nl:  .asciz "%llu\n"
 .Lfmt_float:    .asciz "%g"
 .Lfmt_float_nl: .asciz "%g\n"
 .Lstr_true:     .asciz "true"
@@ -483,6 +509,7 @@ yev_rt_drop_box:
 .Lmsg_overflow: .asciz "integer overflow"
 .Lmsg_div_zero: .asciz "division by zero"
 .Lmsg_shift:    .asciz "shift amount out of range"
+.Lmsg_conversion: .asciz "conversion overflow"
 .Lstr_localhost: .asciz "localhost"
 
     .section .note.GNU-stack,"",@progbits
@@ -567,6 +594,24 @@ yev_rt_eprint_int:
 .Lpei2_nonl:
     lea rsi, [rip + .Lfmt_int]
 .Lpei2_go:
+    mov rdx, rdi
+    mov rdi, [rip + stderr@GOTPCREL]
+    mov rdi, [rdi]
+    xor eax, eax
+    call fprintf@PLT
+    pop rbp
+    ret
+    .globl yev_rt_eprint_uint
+yev_rt_eprint_uint:
+    push rbp
+    mov rbp, rsp
+    test rsi, rsi
+    jz .Lpeui_nonl
+    lea rsi, [rip + .Lfmt_uint_nl]
+    jmp .Lpeui_go
+.Lpeui_nonl:
+    lea rsi, [rip + .Lfmt_uint]
+.Lpeui_go:
     mov rdx, rdi
     mov rdi, [rip + stderr@GOTPCREL]
     mov rdi, [rdi]
@@ -788,6 +833,31 @@ yev_rt_int_to_string:
     dec r12
     mov byte ptr [r12], 45
 .Lits_make:
+    lea rsi, [rsp + 40]
+    sub rsi, r12
+    mov rdi, r12
+    call yev_rt_string_from
+    add rsp, 40
+    pop r12
+    pop rbx
+    ret
+    .globl yev_rt_uint_to_string
+yev_rt_uint_to_string:
+    push rbx
+    push r12
+    sub rsp, 40
+    lea r12, [rsp + 40]
+    mov rax, rdi
+    mov rcx, 10
+.Luics_loop:
+    xor edx, edx
+    div rcx
+    add dl, 48
+    dec r12
+    mov [r12], dl
+    test rax, rax
+    jnz .Luics_loop
+.Luics_make:
     lea rsi, [rsp + 40]
     sub rsi, r12
     mov rdi, r12

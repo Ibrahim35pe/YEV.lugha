@@ -9,10 +9,12 @@ std/tls.yev.
 3. The YEV TLS 1.3 client (tests/tls/tls_client.yev) is run
    against real local servers with certificates generated here
    by OpenSSL:
-   * Python ssl echo servers (TLS 1.3, ChaCha20-Poly1305 only)
-     with an RSA leaf / RSA CA, an EC P-256 leaf / RSA CA, and
-     an RSA leaf / EC P-256 CA, so both CertificateVerify
-     algorithms and both chain signature algorithms run;
+   * Python ssl echo servers (TLS 1.3; the client offers
+     AES-128-GCM, AES-256-GCM-SHA384 and ChaCha20-Poly1305,
+     Python picks AES-256-GCM-SHA384) with an RSA leaf /
+     RSA CA, an EC P-256 leaf / RSA CA, and an RSA leaf /
+     EC P-256 CA, so both CertificateVerify algorithms and
+     both chain signature algorithms run;
    * `openssl s_server` (TLS 1.3, ChaCha20-Poly1305 only),
      app-data round-trip both directions;
    * ALPN negotiation;
@@ -217,17 +219,16 @@ def make_leaf(tmp, name, key_spec, ca):
 # ---------- servers ----------
 
 class EchoServer(threading.Thread):
-    """One-connection Python ssl echo server, TLS 1.3 +
-    ChaCha20-Poly1305 only."""
+    """One-connection Python ssl echo server, TLS 1.3."""
 
     def __init__(self, tmp, leaf, ca, alpn=None):
         super().__init__(daemon=True)
         self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.ctx.minimum_version = ssl.TLSVersion.TLSv1_3
         self.ctx.maximum_version = ssl.TLSVersion.TLSv1_3
-        # Python ssl cannot restrict TLS 1.3 suites; the YEV
-        # client offers only ChaCha20-Poly1305, and the test
-        # asserts that is what got negotiated.
+        # Python ssl cannot restrict TLS 1.3 suites; the test
+        # asserts one of the three offered suites negotiated
+        # (in practice AES-256-GCM-SHA384).
         chain = tmp / f"{leaf}-chain.pem"
         chain.write_text((tmp / f"{leaf}.pem").read_text()
                          + (tmp / f"{ca}.pem").read_text())
@@ -290,7 +291,10 @@ def echo_case(binary, tmp, name, leaf, ca, anchor, server_name,
     if expect_ok:
         ok = (proc.returncode == 0 and "TLS CLIENT OK" in out
               and server.received == b"ping-from-yev\n"
-              and "CHACHA20" in server.cipher)
+              and server.cipher in (
+                  "TLS_AES_128_GCM_SHA256",
+                  "TLS_AES_256_GCM_SHA384",
+                  "TLS_CHACHA20_POLY1305_SHA256"))
         if alpn:
             ok = ok and f"alpn={alpn}" in out
         check(name, ok,

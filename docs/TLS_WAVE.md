@@ -1,5 +1,11 @@
 # TLS/crypto wave — state and limits
 
+> Superseded in part by the deepen-wave-3 TLS track: AES-GCM,
+> SHA-384, signing, a TLS 1.3 server, HelloRetryRequest and
+> the registry over TLS now exist. Current state, completion
+> criteria and classification are in `docs/TLS.md`; this file
+> remains the record of the original client wave.
+
 Three new std units written in YEV itself (73 std units total),
 plus one new builtin. Everything below is verified by
 `python3 scripts/check_tls.py` (`tests/tls/run_tls.py`); nothing
