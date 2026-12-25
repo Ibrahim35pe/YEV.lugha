@@ -2,7 +2,8 @@
 
 The TLS stack is written in YEV itself: `std/crypto.yev`
 (primitives), `std/x509.yev` (certificates and private keys),
-`std/tls.yev` (TLS 1.3 client and server), `std/https.yev`
+`std/tls.yev` (TLS 1.3 + TLS 1.2 client and server,
+client certificates, PSK/session resumption), `std/https.yev`
 (HTTPS fetch and TLS file serving, the layer the package
 registry runs on), plus SHA-384/SHA-512 in `std/hash.yev`.
 Rust is Stage-0 bootstrap only: `yevc` compiles and runs
@@ -32,8 +33,9 @@ to be able to do:
    hostname and expired certificates fail real handshakes.
    There is no skip-verify option anywhere, in the library
    or the registry client.
-4. **Failure is clean.** Malformed handshakes, TLS 1.2-only
-   peers, ALPN mismatch, mismatched cert/key pairs and
+4. **Failure is clean.** Malformed handshakes, peers below
+   the configured minimum version, ALPN mismatch, mismatched
+   cert/key pairs and
    tampered registry content produce errors (and fatal
    alerts where the record layer allows), never hangs or
    silently accepted data.
@@ -52,19 +54,27 @@ to be able to do:
 - **AES-GCM (128/192/256) + SHA-384/512 + signing
   (RSA-PSS, ECDSA P-256 RFC 6979): complete by the
   criteria above.** Not constant-time (see below).
-- **TLS 1.3 client: partial.** Complete for the three
-  suites, X25519, SNI, single-name ALPN, HRR, KeyUpdate,
-  mandatory verification. Missing vs Go/Rustls: TLS 1.2,
-  other groups (P-256/P-384 key share), client
-  certificates, session resumption/PSK, OCSP stapling,
-  multiple ALPN names, IPv6 dialing.
-- **TLS 1.3 server: partial.** Same suite/group set, HRR
-  with cookie, ALPN selection, SNI acknowledgement (one
-  certificate regardless of name), KeyUpdate. Missing:
-  TLS 1.2, client-certificate requests, session tickets /
-  resumption, OCSP stapling, SNI-based certificate
-  selection, concurrent connection handling in the library
-  (the accept loop is the caller's).
+- **TLS client (1.3 + 1.2): complete by the wave-6
+  criteria, partial vs Go/Rustls overall.** Three 1.3
+  suites + six ECDHE+AEAD 1.2 suites + three ECDHE-PSK
+  1.2 suites, X25519/secp256r1, SNI, single-name ALPN,
+  HRR, KeyUpdate, EMS, downgrade sentinel, client
+  certificates, PSK + ticket resumption with exported
+  sessions, mandatory verification. Missing: P-384/X448
+  groups, SHA-384/512 signature schemes (chain or
+  handshake), OCSP stapling, multiple ALPN names, IPv6
+  dialing, session-ID resumption, 0-RTT (never sent).
+- **TLS server (1.3 + 1.2): complete by the wave-6
+  criteria, partial vs Go/Rustls overall.** Same suite/
+  group set, HRR with cookie, ALPN selection, SNI
+  acknowledgement (one certificate regardless of name),
+  client-certificate request/require with clientAuth
+  verification, stateless AEAD-encrypted tickets (caller
+  supplies `ticket_key`; without it no tickets are
+  issued), external PSK, KeyUpdate. Missing: OCSP
+  stapling, SNI-based certificate selection, ticket-key
+  rotation, concurrent connection handling in the library
+  (the accept loop is the caller's), session-ID cache.
 - **X.509: partial.** RSA/EC P-256, SHA-256-family chain
   signatures, SAN/wildcard/IP, validity, CA/usage
   constraints, unknown critical extensions rejected.
@@ -72,10 +82,12 @@ to be able to do:
   name constraints, revocation (CRL/OCSP), AIA fetching,
   cross-signed path search.
 - **HTTPS + registry over TLS: partial.** Fetch with
-  verification and downgrade-refusing redirects; serve a
-  verified snapshot. Missing: publish over TLS (publish
-  locally or via Studio HTTP), live reload of the snapshot
-  (restart to pick up new versions), a public registry.
+  verification and downgrade-refusing redirects; dynamic
+  serve (publish/yank visible without restart) with
+  authenticated publish over TLS, ownership, yank and an
+  audit log (wave 7, `docs/REGISTRY.md`). Missing: a hosted
+  public registry instance and the account/operations layer
+  around it (see REGISTRY.md classification).
 
 ## Security notes, plainly
 
@@ -93,14 +105,71 @@ to be able to do:
   there is no passphrase handling.
 - The server checks the private key matches the leaf
   certificate before listening.
+- Exported sessions (`tls_export_session`) and the server
+  `ticket_key` are credentials: the session string carries
+  the resumption/master secret, and anyone with the ticket
+  key can mint tickets carrying any client identity. Store
+  both like private keys. Tickets expire after 24 h
+  (server-issued); a tampered/expired ticket is declined
+  and a full verified handshake runs instead, while a
+  valid ticket with a wrong PSK binder aborts.
+- TLS 1.2 renegotiation is refused (`no_renegotiation`);
+  only the secure-renegotiation indication is sent.
+  Compression, CBC, static RSA and TLS < 1.2 are not
+  offered or accepted.
 
 ## Verification
 
 - `python3 scripts/check_tls.py` — client wave: RFC vectors
   and client handshakes against Python/OpenSSL servers.
+- `python3 scripts/check_tls12.py` — wave 6: PRF/P-256/
+  binder/ticket vectors, every TLS 1.2 suite forced in
+  both directions against Python/OpenSSL, mTLS
+  accept/reject in 1.2 and 1.3, resumption second
+  connections (YEV/Python/OpenSSL each side), external
+  PSK, downgrade sentinel, version pinning.
 - `python3 scripts/check_tls_server.py` — AES-GCM/SHA-384/
   signing vectors, server and AES-suite client against
   OpenSSL/Python in both directions with each suite forced,
   HRR completion against raw peers (OpenSSL/Python never
   trigger it), KeyUpdate, rejections, and the HTTPS
   registry end-to-end (`tests/tools_https_registry_e2e.py`).
+
+## Wave 6 criteria (TLS 1.2, client certificates, PSK/resumption)
+
+Declared before implementation, against RFC 5246/5288/5077/
+7627/7905/8446 and Go `crypto/tls` / Rustls behaviour:
+
+1. TLS 1.2 client+server, ECDHE+AEAD only: ECDHE-RSA and
+   ECDHE-ECDSA with AES-128-GCM-SHA256, AES-256-GCM-SHA384
+   and CHACHA20-POLY1305-SHA256; X25519 and secp256r1 groups;
+   SNI, ALPN, extended master secret, secure renegotiation
+   indication, downgrade sentinel checks. No CBC, RC4, static
+   RSA key transport, TLS < 1.2, compression, or renegotiation.
+   Version range is configurable (min/max); default negotiates
+   1.3 down to 1.2.
+2. Client certificates both directions, TLS 1.2 and 1.3:
+   server may request (optionally or required) and verifies
+   chain/validity/clientAuth EKU against caller-supplied client
+   CA anchors; client presents chain+key when asked. Required
+   + absent/wrong-CA/expired/wrong-EKU fails the handshake.
+   Server never accepts an unverified client certificate;
+   client never sends one unasked. No skip-verify anywhere.
+3. Resumption/PSK: TLS 1.3 PSK resumption (client captures
+   NewSessionTicket, exports/imports an opaque session, offers
+   psk_dhe_ke with binder; server issues stateless encrypted
+   tickets when a ticket key is configured and validates
+   binder/expiry); TLS 1.2 session-ticket resumption (RFC 5077,
+   abbreviated handshake, EMS binding); external PSK for
+   TLS 1.3 (both sides) and ECDHE-PSK AEAD suites for TLS 1.2
+   where the peer supports them. Tickets are AEAD-encrypted
+   under a caller-supplied key, carry expiry + client identity,
+   and a resumed connection reports `tls_resumed` and the
+   authenticated peer identity.
+4. Interop verified against real peers both directions:
+   OpenSSL `s_server`/`s_client` and Python `ssl`, forced
+   TLS 1.2 per suite, forced TLS 1.3, mTLS accept/reject cases,
+   resumption second-connection cases; wrong CA/hostname/
+   expired still rejected in 1.2. Existing TLS 1.3 checks keep
+   passing (the old "TLS 1.2-only peer rejected" case becomes
+   "rejected when min version is pinned to 1.3").

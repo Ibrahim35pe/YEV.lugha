@@ -1,0 +1,96 @@
+// Generic structs and enums: one definition, many
+// instantiations. Type arguments are written in type
+// position (Box<Int>); construction is bare and the
+// arguments are inferred from the values or the
+// expected type.
+
+struct Box<T> {
+    value: T
+}
+
+impl Box {
+    fn get(self: Self) -> T {
+        return self.value;
+    }
+    fn map_int(self: Self, f: fn(T) -> Int) -> Int {
+        return f(self.value);
+    }
+}
+
+struct Pair<A, B> {
+    first: A,
+    second: B
+}
+
+enum Wrap<T> {
+    Empty,
+    Full(T)
+}
+
+impl Wrap {
+    fn is_full(self: &Self) -> Bool {
+        return match self {
+            Empty => false,
+            Full(_) => true
+        };
+    }
+}
+
+trait Show {
+    fn show(self: &Self) -> String;
+}
+
+impl Show for Box {
+    fn show(self: &Self) -> String {
+        return "a box";
+    }
+}
+
+fn show_it<T: Show>(x: &T) -> String {
+    return x.show();
+}
+
+fn unbox<T>(b: Box<T>) -> T {
+    return b.value;
+}
+
+fn wrap<T>(x: T) -> Box<T> {
+    return Box { value: x };
+}
+
+fn main() -> Int {
+    let a: Box<Int> = Box { value: 7 };
+    let b: Box<String> = wrap("hello");
+    println(a.value);
+    println(b.get());
+    println(wrap(21).map_int(|v: Int| -> Int {
+        return v * 2;
+    }));
+    println(show_it(&a));
+    println(a.get());
+    println(unbox(wrap(41)) + 1);
+
+    let p: Pair<Int, String> = Pair { first: 1, second: "one" };
+    println(p.first);
+    println(p.second);
+
+    let nested: Box<Box<Int>> = Box { value: Box { value: 3 } };
+    println(nested.value.value);
+
+    let boxes: List<Box<Int>> = [Box { value: 1 }, Box { value: 2 }];
+    var total: Int = 0;
+    for bx in boxes {
+        total = total + bx.value;
+    }
+    println(total);
+
+    let w: Wrap<Int> = Wrap::Full(9);
+    println(w.is_full());
+    match w {
+        Empty => println(0),
+        Full(v) => println(v)
+    };
+    let e: Wrap<Int> = Wrap::Empty;
+    println(e.is_full());
+    return 0;
+}

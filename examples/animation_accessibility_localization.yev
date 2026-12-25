@@ -1,0 +1,98 @@
+// Outside-developer example for the wave-5 engines: an Arabic
+// store screen that negotiates its locale, formats a pluralised
+// cart message and a price, animates a banner in, and describes
+// itself to a screen reader (with a modal focus trap + audit).
+import "../std/animation.yev";
+import "../std/accessibility.yev";
+import "../std/localization.yev";
+
+fn main() -> Int {
+    // 1. Pick a locale from the request header.
+    var available: List<String> = ["en", "ar-EG", "fr"];
+    let locale = loc_negotiate(
+        &available, &"ar-EG,ar;q=0.9,en;q=0.8", &"en");
+    println("locale: " + &locale);
+
+    // 2. Messages with ICU plural rules, money, compact counts,
+    //    and a delivery date.
+    var cat = loc_new(&"en");
+    let cart_en = "{count, plural, =0 {Your cart is empty} "
+        + "one {# item in your cart} "
+        + "other {# items in your cart}}";
+    loc_add(&mut cat, &"en", &"cart", &cart_en);
+    let cart_ar = "{count, plural, zero {سلة التسوق فارغة} "
+        + "one {منتج واحد في السلة} two {منتجان في السلة} "
+        + "few {# منتجات في السلة} many {# منتجًا في السلة} "
+        + "other {# منتج في السلة}}";
+    loc_add(&mut cat, &"ar", &"cart", &cart_ar);
+    var names: List<String> = ["count"];
+    var values: List<String> = ["5"];
+    println(loc_tr_message(&cat, &locale, &"cart",
+                           &names, &values));
+    values[0] = "2";
+    println(loc_tr_message(&cat, &locale, &"cart",
+                           &names, &values));
+    println("total: " + loc_format_currency_code(
+        &locale, 123456, &"EGP"));
+    println("sold: " + loc_format_compact(&locale, 1234567));
+    println("delivery: " + loc_format_date(
+        &locale, 2026, 12, 25, LOC_DATE_LONG));
+
+    // 3. Animate the banner: a quart ease-out tween, a stepped
+    //    badge, and a spring that settles on its target.
+    var banner = anim_tween_new(0.0, 100.0, 400,
+                                ANIM_EASE_OUT_QUART);
+    anim_tween_play(&mut banner);
+    var frame = 0;
+    while frame < 4 {
+        let opacity = anim_tween_update(&mut banner, 100);
+        print("banner opacity: ");
+        println(opacity);
+        frame = frame + 1;
+    }
+    print("badge step: ");
+    println(anim_steps(4, ANIM_JUMP_END, 0.6));
+    var spring = anim_spring_new(0.0, 100.0, 170.0, 20.0, 1.0);
+    var ticks = 0;
+    while ticks < 200 && !anim_spring_is_settled(&spring, 0.01) {
+        anim_spring_update(&mut spring, 16);
+        ticks = ticks + 1;
+    }
+    anim_spring_snap(&mut spring);
+    print("spring settled at: ");
+    println(anim_spring_value(&spring));
+
+    // 4. Describe the screen to a screen reader, trap focus in
+    //    the checkout dialog, and audit the tree.
+    var tree = a11y_new();
+    let main = a11y_add(&mut tree, 0 - 1, A11Y_ROLE_MAIN, &"");
+    let heading = a11y_add(&mut tree, main, A11Y_ROLE_HEADING,
+                           &"متجر فازي");
+    a11y_set_level(&mut tree, heading, 1);
+    let pay = a11y_add(&mut tree, main, A11Y_ROLE_BUTTON,
+                       &"ادفع الآن");
+    a11y_set_bounds(&mut tree, pay, 16, 400, 200, 48);
+    a11y_set_colors(&mut tree, pay, 16777215, 0x1B5E20);
+    let dialog = a11y_add(&mut tree, 0 - 1, A11Y_ROLE_DIALOG,
+                          &"تأكيد الطلب");
+    let confirm = a11y_add(&mut tree, dialog, A11Y_ROLE_BUTTON,
+                           &"تأكيد");
+    let cancel = a11y_add(&mut tree, dialog, A11Y_ROLE_BUTTON,
+                          &"إلغاء");
+    println(a11y_describe(&tree, heading));
+    println(a11y_describe(&tree, pay));
+    print("dialog focus: ");
+    println(a11y_describe(&tree,
+            a11y_focus_trap_next(&mut tree, dialog)));
+    print("dialog focus: ");
+    println(a11y_describe(&tree,
+            a11y_focus_trap_next(&mut tree, dialog)));
+    print("dialog focus wraps: ");
+    println(a11y_describe(&tree,
+            a11y_focus_trap_next(&mut tree, dialog)));
+    print("audit issues: ");
+    println(a11y_audit(&tree).len());
+    print("pay contrast milli: ");
+    println(a11y_contrast_milli(16777215, 0x1B5E20));
+    return 0;
+}

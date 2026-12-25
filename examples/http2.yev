@@ -1,0 +1,75 @@
+// HTTP/2 example: one program, both sides (h2c cleartext
+// with prior knowledge; see docs/HTTP2.md for TLS ALPN).
+//
+//   yevc build examples/http2.yev -o http2_example
+//
+//   # terminal 1: serve on port 8080
+//   ./http2_example serve 8080
+//
+//   # terminal 2: fetch /hello
+//   ./http2_example get 8080 /hello
+//
+// The server also answers curl:
+//   curl --http2-prior-knowledge http://127.0.0.1:8080/hello
+import "../std/http2.yev";
+
+fn parse_port(text: &String) -> Int {
+    var value = 0;
+    var i = 0;
+    while i < text.len() {
+        value = value * 10 + (text.byte_at(i) - 48);
+        i = i + 1;
+    }
+    return value;
+}
+fn handler(request: Http2Request)
+    -> Http2ServerResponse {
+    if &request.path == &"/hello" {
+        return http2_text_response(200,
+            &"hello from yev http2\n");
+    }
+    if &request.path == &"/echo" {
+        return Http2ServerResponse {
+            status: 200, headers: [],
+            body: http2_clone_string(&request.body),
+            trailers: []
+        };
+    }
+    return http2_text_response(404, &"not found\n");
+}
+fn main() -> Int {
+    let mode = arg(1);
+    let port = parse_port(&arg(2));
+    if &mode == &"serve" {
+        println("serving h2c on port " + to_string(port));
+        let failure = http2_serve(port, http2_config(),
+            handler);
+        println("serve failed: " + failure);
+        return 1;
+    }
+    if &mode == &"get" {
+        let path = arg(3);
+        var conn = match http2_client_connect(
+                &"127.0.0.1", port, http2_config()) {
+            Ok(connected) => connected,
+            Err(reason) => {
+                println("connect failed: " + reason);
+                return 1;
+            }
+        };
+        let response = match http2_client_get(&mut conn,
+                &path, &"localhost") {
+            Ok(got) => got,
+            Err(reason) => {
+                println("request failed: " + reason);
+                return 1;
+            }
+        };
+        println("status " + to_string(response.status));
+        print(response.body);
+        http2_conn_close(&mut conn);
+        return 0;
+    }
+    println("usage: http2_example serve|get <port> [path]");
+    return 2;
+}

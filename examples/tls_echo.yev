@@ -1,4 +1,7 @@
-// TLS 1.3 echo example: one program, both sides.
+// TLS echo example: one program, both sides. Negotiates
+// TLS 1.3 down to 1.2 by default; see TlsClientConfig /
+// TlsServerConfig in std/tls.yev for version pinning,
+// client certificates, PSK and session resumption.
 //
 //   yevc build examples/tls_echo.yev -o tls_echo
 //
@@ -47,7 +50,8 @@ fn read_pem(path: &String) -> String {
 }
 
 fn echo_connection(conn: &mut TlsClient) -> Unit {
-    println("connected: " + tls_negotiated_suite_name(conn)
+    println("connected: " + tls_version_name(conn) + " "
+        + tls_negotiated_suite_name(conn)
         + " alpn=" + tls_negotiated_alpn(conn));
     var done = false;
     while !done {

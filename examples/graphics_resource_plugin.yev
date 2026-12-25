@@ -1,0 +1,78 @@
+// Outside-developer example for the wave-7 engines:
+// graphics3d (quaternion camera orbit + z-buffer render),
+// resource (locale-variant bundle with fingerprint), plugin
+// (dependency-ordered load + upgrade). Run:
+//   yevc build examples/graphics_resource_plugin.yev -o /tmp/ex
+import "../std/graphics3d.yev";
+import "../std/resource.yev";
+import "../std/plugin.yev";
+
+fn greet(argument: String) -> String {
+    return "مرحبا " + argument;
+}
+
+fn main() -> Int {
+    // --- graphics3d: orbit a cube with a quaternion, render
+    // with the depth-buffer renderer, report geometry.
+    let cube = g3_cube(2.0);
+    print("cube volume: ");
+    println(g3_round_to_int(
+        g3_mesh_signed_volume(&cube) * 1000.0));
+    let orbit = g3_quat_axis_angle(&g3_vec(0.0, 1.0, 0.0), 35.0);
+    let eye = g3_quat_rotate(&orbit, &g3_vec(0.0, 2.0, 6.0));
+    let camera = g3_camera_new(eye, g3_vec_zero());
+    var canvas = gfx_canvas_new(80, 60, GFX_BLACK);
+    let drawn = g3_render_depth(&mut canvas, &cube, &camera,
+                                &g3_vec(0.5, 1.0, 0.5), true);
+    print("triangles drawn: ");
+    println(drawn);
+    let frustum = g3_frustum_from_vp(
+        &g3_view_projection(&camera, 80.0 / 60.0));
+    print("cube in frustum: ");
+    println(g3_frustum_intersects_bounds(
+        &frustum, &g3_mesh_bounds(&cube)));
+
+    // --- resource: bundle with Arabic/English variants.
+    var bundle = resource_new();
+    resource_add_text(&mut bundle, &"ui/title", &"Store");
+    resource_add_text(&mut bundle, &"ui/title@ar", &"متجر");
+    resource_add_text(&mut bundle, &"ui/title@ar-EG",
+                      &"المتجر");
+    print("title ar-SA: ");
+    match resource_get_variant(&bundle, &"ui/title", &"ar-SA") {
+        Some(text) => {
+            println(text);
+        },
+        None => {
+            println("<missing>");
+        }
+    };
+    print("bundle fingerprint: ");
+    println(resource_fingerprint_bundle(&bundle));
+    let serialised = resource_serialize(&bundle);
+    let parsed = resource_parse(&serialised);
+    print("roundtrip ok: ");
+    println(parsed.ok);
+
+    // --- plugin: dependency-ordered registry + upgrade.
+    var reg = plugin_registry_new(&["log"], 100);
+    let greeter = "// @plugin name=greeter version=1.2.0\n"
+        + "// @capability greet\n// @permission log\n"
+        + "// @entry greet_main\n"
+        + "fn greet_main(x: String) -> String { return x; }\n";
+    let app = "// @plugin name=app version=0.1.0\n"
+        + "// @capability run-app\n// @depends greet@^1.0.0\n"
+        + "// @entry app_main\n"
+        + "fn app_main(x: String) -> String { return x; }\n";
+    plugin_load(&mut reg, &app);
+    plugin_load(&mut reg, &greeter);
+    print("load order: ");
+    println(plugin_join_csv(&plugin_load_order(&reg)));
+    plugin_register_handler(&mut reg, &"greet");
+    let result = plugin_call(&mut reg, &"greet", &"إبراهيم",
+                             greet);
+    println(result.output);
+    print("snapshot:\n");
+    print(plugin_snapshot(&reg));
+    return 0;
+}

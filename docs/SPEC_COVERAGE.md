@@ -25,6 +25,22 @@ Assembly مطابق حرفيًا. التفاصيل والحدود في `docs/SPE
 الفصول الجزئية، ولا تجعل أي فصل تقني «منفذًا» كاملًا بمعنى
 الوثيقة، والفصل 14 صار جزئيًا في موجة الإكمال (`docs/COMPLETE_WAVE.md`).
 
+تحديث موجة التعميق السادسة (2026-12-25): 79 وحدة `std/`؛
+TLS 1.2 وmTLS وPSK/استئناف، ممثلون عامّون وإشراف وتزامن
+مهيكل، state/navigation/observability بمعايير اكتمال معلنة،
+SQLite WAL وإنفاذ CHECK/FK/triggers، وclosures ودوال عامة
+في المترجم الذاتي (`docs/DEEPEN6_WAVE.md`). العدّاد لم
+يتغير: 0 فصل و0 محرك/مكتبة مكتمل بمعنى الوثيقتين الكامل.
+المحظور بفحص مخاطر التنفيذ بانتظار تأكيد إبراهيم: الفئات
+العامة وتوابعها واكتمال YAML/Markdown/Template.
+
+تحديث موجة التعميق السابعة (2026-12-25): 80 وحدة `std/`؛
+سجل حزم بنشر موثّق فوق TLS وملكية/yank/تدقيق، JPEG حسابي
+و12-بت، graphics3d/resource/plugin بمعايير اكتمال معلنة،
+عقود وقت تشغيل واختبار خصائص، وبنى/تعدادات عامة في
+المترجم الذاتي (`docs/DEEPEN7_WAVE.md`). العدّاد لم يتغير:
+0 فصل و0 محرك/مكتبة مكتمل بمعنى الوثيقتين الكامل.
+
 ## ملخص الفصول
 
 31 فصلًا: **منفذ 3** (فصول وثائقية بطبيعتها)، **جزئي 28**،
@@ -48,10 +64,10 @@ Assembly مطابق حرفيًا. التفاصيل والحدود في `docs/SPE
 | 9 | OOP وواجهات وأنماط | جزئي | struct/enum، `impl`، trait + `impl Trait` + bounds، وراثة class مفردة `extends` + `implements` مع إرسال ديناميكي و`super` و`abstract`/`final`/`sealed` ورؤية `pub`/`protected`/`private` وقيم افتراضية وتحويل صاعد/نازل مفحوص وخصائص افتراضية (`docs/INHERITANCE.md`، `scripts/check_inheritance.py` 60 فحصًا)، interface كاسم بديل لـtrait | لا record/union/actor/extension، لا generic classes ولا `@derive` على فئة موروثة، لا constructors/destructors بمعنى الوثيقة الكامل (لا `super(...)`)، لا انعكاس وقت تشغيل عام |
 | 10 | تحكم وتطابق | جزئي | if/while/loop/for مدى وقائمة ونص، match بحراس وor-patterns وشمولية مفحوصة في Stage 0 | لا labels، لا when/guard كجملة (guard أضيف في موجة الوثيقة)، لا defer في الأساس (أضيف في موجة الوثيقة)، لا iterators كسولة/generators |
 | 11 | ذاكرة وملكية وسلامة | جزئي | فاحص ملكية/استعارة بأكواد مجمدة (`src/checker.rs`)، RAII ضمني، بلا GC افتراضي | محافظ: لا أعمار كاملة/NLL، إرجاع مرجع ممنوع (قرار D4)، تسريبات محافظة في مسارات، لا unsafe مدقق ولا أدوات تسريب كاملة |
-| 12 | أخطاء واستثناءات وعقود | جزئي | Result/Option و`?` وpanic برسائل وخروج 101 | لا throws/try/catch، لا عقود pre/post/invariants |
+| 12 | أخطاء واستثناءات وعقود | جزئي | Result/Option و`?` وpanic برسائل وخروج 101؛ عقود runtime كاملة بمعايير معلنة: requires/ensures/result/old، ثوابت فئات وحلقات، variant متناقص، وراثة عقود (pre أضعف/post أقوى)، مستويات فحص `--contracts=off\|pre\|ensure\|invariant\|all`، تشخيص بموقع file:line:col (`docs/CONTRACTS.md`، `scripts/check_contracts7.py`)؛ محرك اختبار خصائص `std/proptest.yev` (توليد/تقليص/بذرة/replay) | لا throws/try/catch؛ وراثة العقود داخل نفس الملف فقط؛ لا إثبات ساكن؛ لا عقود على async/actor/lazy؛ لا اختبار stateful في proptest |
 | 13 | تزامن ومهام وتدفقات | جزئي | `spawn`/`join`/`Task<T>`، `Channel<T>` MPMC محدودة (`tests/deep/07_channels.yev`) | لا actors/select/timeout/TaskGroup/Stream/Mutex/Atomic بمعنى الوثيقة؛ async/await وselect أضيفا في موجة الوثيقة ومتحقق منهما في الدمج |
 | 14 | ميتابرامجة وماكرو وانعكاس | جزئي | annotations مؤثرة وderive وmacros وreflection وقت ترجمة (`tests/meta/`) | لا procedural macros ولا reflection وقت تشغيل؛ macros/reflection نفس الملف فقط |
-| 15 | حزم واعتماديات وسلسلة إمداد | جزئي | `yev.toml`/`yev.lock`، بصمات SHA-256، سجل محلي وHTTP (`YEV_REGISTRY`)، كاش offline يكشف التلف، إصدارات ثابتة | عميل وخادم TLS 1.3 مكتوبان بـYEV والسجل موصول بـTLS (`yevc registry serve` + `https://` بتحقق شهادة) لكن لا سجل إنترنت عام ولا نشر فوق TLS؛ التوقيع/SBOM/audit أضيفت في موجة الوثيقة ومتحقق منها في الدمج؛ لا سياسة yank/ملكية كاملة |
+| 15 | حزم واعتماديات وسلسلة إمداد | جزئي | `yev.toml`/`yev.lock`، بصمات SHA-256، سجل محلي وHTTP/HTTPS (`YEV_REGISTRY`)، كاش offline يكشف التلف، إصدارات ثابتة؛ موجة 7: نشر فوق TLS بمصادقة توكن (بصمات SHA-256 فقط) وتوقيع Ed25519 إلزامي، ملكية وتثبيت موقّع، yank/unyank، سجل تدقيق بسلسلة بصمات (`docs/REGISTRY.md`، `scripts/check_registry7.py` 32 فحص TLS حقيقي) | لا نسخة مستضافة عامة (نطاق/شهادة عامة/تشغيل) ولا حسابات ذاتية/2FA/تدوير مفاتيح/بحث/واجهة ويب/حد معدلات؛ الخادم متسلسل اتصالًا واحدًا؛ التوقيع/SBOM/audit أضيفت في موجة الوثيقة ومتحقق منها في الدمج |
 | 16 | مترجم وIR وتحسين | جزئي | lexer/parser/checker/YIR 0.1 نصي SSA مع verifier إلزامي (`docs/YIR.md`)، `--opt` طي ثوابت وفروع ميتة، backend x86-64 وAArch64 | لا تحسينات الوثيقة الكاملة (inlining/devirtualization/escape/vectorization/LTO/PGO)، لا أوضاع Profile/Sanitized/Reproducible |
 | 17 | نواة وruntime وإدارة موارد | جزئي | runtime syscall فقط بلا libc في المسار الرسمي، مخصص، خيوط/قنوات | لا بيئات Embedded/WASM/Plugin، لا وحدات ديناميكية، لا scheduler بمعنى الوثيقة |
 | 18 | محركات YEV المتخصصة | جزئي | انظر جدول المحركات أدناه | محركات كثيرة برمجية/جزئية، بعضها ناقص |

@@ -246,10 +246,13 @@ the same YIR (no device execution claim).
 The YEV-written self-host parser (`selfhost/parser.yev`)
 parses the full inheritance syntax into a structured form
 (`(extends Parent)`, `(implements T)`, `(member MODS NODE)`,
-`(abstract-fn ...)`, field defaults). The self-hosted checker
-and compiler reject inheritance with a clear subset diagnostic
-instead of miscompiling — executing inheritance in the
-self-hosted compiler is a named gap.
+`(abstract-fn ...)`, field defaults). Since wave 5
+(`docs/SELFHOST5_WAVE.md`) the self-hosted checker validates
+inheritance semantics and the self-hosted compiler executes
+inheritance programs with Stage-0-identical behaviour
+(differential corpus `tests/selfhost5/`, byte-identical fixed
+point preserved); properties and compiler imports remain
+clear subset rejections there.
 
 ## Diagnostics
 
@@ -292,7 +295,9 @@ message fragment):
 12. Plain-class compatibility, including extending a plain class.
 13. Imported parent across files.
 14. Formatter/doc/inspect/AArch64-emit basics; self-host parser
-    awareness + checker/compiler subset rejection.
+    awareness + checker/compiler subset rejection (superseded
+    by wave 5: checker validation + compiler execution, see
+    `docs/SELFHOST5_WAVE.md`).
 15. Outside-developer trial: `examples/inheritance.yev`
     (shapes + employees) compiles and runs native.
 

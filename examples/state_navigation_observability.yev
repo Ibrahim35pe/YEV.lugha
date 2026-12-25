@@ -1,0 +1,126 @@
+// Outside-developer example for the wave-6 engines: an Arabic
+// store screen whose cart is reactive state (signals + selector
+// + watch), whose screens are routes (optional/constrained
+// params, a redirect, a login guard, a deep link, back/forward),
+// and which reports itself through observability (structured
+// log with context + redaction, labelled metrics with HELP,
+// a W3C-traced request, health checks).
+import "../std/state.yev";
+import "../std/navigation.yev";
+import "../std/observability.yev";
+
+fn main() -> Int {
+    // 1. Reactive cart: count and price signals, a total
+    // computed, and a selector for the "free shipping" badge
+    // that only re-renders when the badge flips.
+    var g = state_new();
+    let items = state_signal(&mut g, 0);
+    let unit_price = state_signal(&mut g, 250);
+    let total = state_computed(&mut g,
+        |gg: &mut StateGraph| -> Int {
+            return state_get(gg, items)
+                * state_get(gg, unit_price);
+        });
+    let badge = state_effect(&mut g,
+        |gg: &mut StateGraph| -> Int {
+            if state_get(gg, total) >= 500 {
+                return 1;
+            }
+            return 0;
+        });
+    state_batch(&mut g,
+        |gg: &mut StateGraph| -> Int {
+            state_set(gg, items, 1);
+            state_set(gg, items, 2);
+            return 0;
+        });
+    print("cart total: ");
+    println(state_peek(&mut g, total));
+    print("free shipping badge: ");
+    println(state_peek(&mut g, badge));
+    print("badge renders: ");
+    println(state_effect_runs(&g, badge));
+
+    // 2. Navigation: constrained product route, optional tab,
+    // an old-link redirect, and a login guard on checkout.
+    var nav = nav_new();
+    nav_add_route(&mut nav, &"/home", &"home");
+    nav_add_route(&mut nav, &"/product/:id([0-9]+)", &"product");
+    nav_add_route(&mut nav, &"/cart/:tab?", &"cart");
+    nav_add_route(&mut nav, &"/checkout", &"checkout");
+    nav_add_route(&mut nav, &"/login", &"login");
+    nav_add_redirect(&mut nav, &"/item/:id", &"/product/:id");
+    nav_set_route_guard(&mut nav, &"checkout",
+        |from_path: &String, to_path: &String| -> String {
+            return "/login";
+        });
+    nav_push(&mut nav, &"/home");
+    nav_push(&mut nav, &"/item/42");
+    println("after old link: " + nav_current_path(&nav));
+    nav_push(&mut nav, &"/cart");
+    nav_push(&mut nav, &"/checkout");
+    println("checkout while logged out: "
+        + nav_current_path(&nav));
+    // After login the app swaps the guard for an allowing one
+    // (closures capture by value, so re-registering is the way
+    // to change guard behaviour).
+    nav_set_route_guard(&mut nav, &"checkout",
+        |from_path: &String, to_path: &String| -> String {
+            return "";
+        });
+    nav_push(&mut nav, &"/checkout");
+    println("checkout while logged in: "
+        + nav_current_path(&nav));
+    nav_back(&mut nav);
+    println("back: " + nav_current_path(&nav));
+    nav_forward(&mut nav);
+    println("forward: " + nav_current_path(&nav));
+    let link = nav_parse_deep_link(
+        &"yev://store.example.com/product/7?ref=push");
+    println("deep link: " + nav_deep_link_url(&link));
+
+    // 3. Observability: structured log, labelled metrics,
+    // traced request, health.
+    var logger = obs_logger_new(OBS_INFO, 100);
+    var ctx_n: List<String> = ["service"];
+    var ctx_v: List<String> = ["store"];
+    obs_logger_set_context(&mut logger, &ctx_n, &ctx_v);
+    obs_logger_redact(&mut logger, &"password");
+    var f_n: List<String> = ["items", "password"];
+    var f_v: List<String> = ["2", "secret123"];
+    obs_log_fields_at(&mut logger, 1766700000123, OBS_INFO,
+                      &"cart", &"checkout done", &f_n, &f_v);
+    println(obs_log_logfmt(&logger, 0));
+
+    var metrics = obs_metrics_new();
+    var ln: List<String> = ["method", "status"];
+    var lv: List<String> = ["POST", "200"];
+    obs_counter_add_labels(&mut metrics,
+                           &"http_requests_total", 1, &ln, &lv);
+    obs_metric_help(&mut metrics, &"http_requests_total",
+                    &"Total HTTP requests");
+    var bounds: List<Int> = [10, 50, 100, 500];
+    obs_histogram_new(&mut metrics, &"checkout_ms", &bounds);
+    obs_histogram_observe(&mut metrics, &"checkout_ms", 42);
+    obs_histogram_observe(&mut metrics, &"checkout_ms", 87);
+    print(obs_metrics_prometheus(&metrics));
+    print("checkout p50 ms: ");
+    println(obs_histogram_quantile_milli(
+        &metrics, &"checkout_ms", 500) / 1000);
+
+    var tracer = obs_tracer_new_seeded(7);
+    let root = obs_span_start_remote_at(
+        &mut tracer, &"POST /checkout", 1000,
+        &"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+    let db = obs_span_start_at(&mut tracer, &"db.query", 1010);
+    obs_span_end_at(&mut tracer, db, 1090, OBS_SPAN_OK);
+    obs_span_end_at(&mut tracer, root, 1150, OBS_SPAN_OK);
+    print(obs_trace_render(&tracer));
+    println("traceparent: " + obs_span_traceparent(&tracer, db));
+
+    var health = obs_health_new();
+    obs_health_set_at(&mut health, &"db", true, &"connected",
+                      OBS_HEALTH_READINESS, 1000, 5000);
+    println("health: " + obs_health_json(&health, 2000));
+    return 0;
+}

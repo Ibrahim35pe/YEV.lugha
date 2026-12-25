@@ -115,6 +115,20 @@ compound_assign= place ( "+=" | "-=" | "*=" | "/=" | "%=" ) expr ";" ;
 loop_stmt      = "loop" block ;
 for_stmt_ext   = "for" ident "in" expr ( ".." | "..=" ) expr block
                | "for" ident "in" expr block ;
+(* Contracts (chapter 12, docs/CONTRACTS.md): clauses sit
+   between a signature and its body (or ";" for abstract/
+   trait methods); class and loop invariants and the loop
+   variant are contextual identifiers. `ensures` reads
+   `result` and `old(expr)` snapshots taken on entry. *)
+contract_clause = ( "requires" | "ensures" ) expr ;
+fn_decl_ext    = "fn" ident "(" [ params ] ")" "->" type
+                 { contract_clause } block ;
+class_invariant = "invariant" expr [ ";" ] ;
+loop_clause    = "invariant" expr | "variant" expr ;
+while_ext      = "while" expr { loop_clause } block ;
+loop_ext       = "loop" { loop_clause } block ;
+for_ext        = "for" ident "in" expr [ ( ".." | "..=" ) expr ]
+                 { loop_clause } block ;
 let_tuple      = ( "let" | "var" ) "(" ident { "," ident } ")" "=" expr ";" ;
 arm_ext        = pattern { "|" pattern } [ "if" expr ] "=>" ( expr | block ) ;
 tuple_pattern  = "(" pattern { "," pattern } ")" ;
@@ -452,21 +466,30 @@ call_args_ext  = "(" [ ( expr | named_arg )
    construction are E102; the builtin methods cannot be redefined
    (E101), but `impl Generator` may add methods.
 
-   Actors: `actor Name { fields..., handler methods... }`. State
-   is confined to the actor thread; handlers take `self: &Self` or
+   Actors: `actor Name { fields..., handler methods... }`, or
+   generic `actor Name<T, ...> { ... }` with fields/handlers
+   using the type parameters (no bounds, no duplicate or
+   `Self`/own-name parameters: E002). State is confined to the
+   actor thread; handlers take `self: &Self` or
    `self: &mut Self`. A Unit handler is a tell (handle method
    returns Bool: enqueued, blocking while the bounded mailbox is
-   full, or false when stopped); a T handler is an ask (handle
-   method returns T, blocking for the reply; asking a stopped
+   full, or false when stopped); an R handler is an ask (handle
+   method returns R, blocking for the reply; asking a stopped
    actor panics). `Name::spawn(capacity, initial_fields...)`
-   returns (Name, Task<State>); the handle is Copy (copies share
-   the mailbox). Generated handle methods stop/is_stopped/
-   mailbox_len/mailbox_capacity are reserved handler names.
-   stop() drains queued messages gracefully, then join yields the
-   final state (its generated type can be inferred and its fields
-   read, not written in an annotation). Generic actors, async/
-   generator/contract/property/annotation handlers and borrowed
-   message parameters are E002. No supervision/restart.
+   returns (Name, Task<State>) and infers generic type
+   arguments from the initial fields; the handle is Copy
+   (copies share the mailbox). Generated handle methods
+   stop/is_stopped/mailbox_len/mailbox_capacity are reserved
+   handler names. stop() drains queued messages gracefully,
+   then join yields the final state (its generated type can be
+   inferred and its fields read, not written in an annotation).
+   Async/generator/contract/property/annotation handlers,
+   generic handler methods and borrowed message parameters are
+   E002. A handler cannot move a `T` field out of borrowed
+   `self` (no Copy bound in the language; E201). Supervision
+   trees, structured concurrency and the generic supervised
+   actor `GenActor<S, M>` live in std/supervision.yev and
+   std/concurrent.yev (docs/SUPERVISION.md).
 
    Cooperative cancellation: cancel_token() -> CancelToken
    (Copy, shared state), token.cancel() -> Bool,
@@ -486,7 +509,8 @@ lazy_generator_decl = "lazy" "generator" "fn" ident [ type_params ]
 yield_stmt          = "yield" expr ";" ;
 yield_from_stmt     = "yield" "from" expr ";" ;
 generator_type      = "Generator" "<" type ">" ;
-actor_decl          = "actor" ident "{" { actor_field | actor_method } "}" ;
+actor_decl          = "actor" ident [ type_params ] "{"
+                      { actor_field | actor_method } "}" ;
 actor_field         = ident ":" type [ "," ] ;
 actor_method        = "fn" ident "(" ( "self" ":" ( "&" | "&mut" ) "Self" )
                       { "," param } ")" "->" type block ;

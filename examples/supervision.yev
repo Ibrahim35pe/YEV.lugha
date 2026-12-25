@@ -1,0 +1,119 @@
+// Outside-developer trial: generic actors, a supervision tree
+// and structured concurrency used the way an application would.
+//
+//   yevc run examples/supervision.yev
+//
+// A tiny order service: a generic config actor, a supervised
+// order-counter actor that crashes once and is restarted with
+// its queued messages intact, and a structured-concurrency
+// scope pricing a batch in parallel with one bad order.
+
+import "../std/supervision.yev";
+
+// Generic actor: one declaration, instantiated per value type.
+actor Store<T> {
+    value: T,
+    puts: Int,
+    fn put(self: &mut Self, v: T) -> Unit {
+        self.value = v;
+        self.puts += 1;
+    }
+    fn echo(self: &Self, v: T) -> T { return v; }
+    fn put_count(self: &Self) -> Int { return self.puts; }
+}
+
+enum CounterMsg {
+    Order,
+    Count(Channel<Int>),
+    Crash
+}
+
+struct CounterState { orders: Int }
+
+fn main() -> Int {
+    // Generic actors, two instantiations.
+    let (region, region_done) = Store::spawn(8, "eu", 0);
+    region.put("me");
+    println(region.echo("region ready"));
+    println(region.put_count());
+    let (limit, limit_done) = Store::spawn(8, 100, 0);
+    limit.put(250);
+    println(limit.echo(250));
+    region.stop();
+    limit.stop();
+    println(region_done.join().value);
+    println(limit_done.join().value);
+
+    // Supervised counter: crashes on demand, restarts with
+    // fresh state, queued orders are not lost.
+    let counter: GenActor<CounterMsg> = gen_actor_new(64);
+    let spec = child_spec("order-counter",
+        gen_actor_child(counter,
+            || -> CounterState { return CounterState { orders: 0 }; },
+            |state: &mut CounterState, msg: CounterMsg| -> ActorFlow {
+                match msg {
+                    Order => {
+                        state.orders += 1;
+                        return ActorFlow::Continue;
+                    },
+                    Count(reply) => {
+                        reply.send(state.orders);
+                        return ActorFlow::Continue;
+                    },
+                    Crash => {
+                        return ActorFlow::Crash("counter exploded");
+                    },
+                };
+            }),
+        RestartType::Permanent, 1000);
+    match supervisor_start(
+        supervisor_config(RestartStrategy::OneForOne, 5, 5000), [spec]) {
+        Ok(sup) => {
+            gen_actor_tell(counter, CounterMsg::Order);
+            gen_actor_tell(counter, CounterMsg::Order);
+            gen_actor_tell(counter, CounterMsg::Crash);
+            gen_actor_tell(counter, CounterMsg::Order);
+            gen_actor_tell(counter, CounterMsg::Order);
+            gen_actor_tell(counter, CounterMsg::Order);
+            match gen_actor_ask(counter,
+                    |reply: Channel<Int>| -> CounterMsg {
+                        return CounterMsg::Count(reply);
+                    }, 2000) {
+                Some(n) => println(n),
+                None => println(0 - 1)
+            };
+            let report = supervisor_shutdown(sup);
+            println(report.total_restarts);
+            println(report.outcome_code);
+        },
+        Err(reason) => println(reason)
+    };
+
+    // Structured concurrency: price five orders in parallel,
+    // collect every result and the one failure.
+    let outcome = scope_run(ScopeMode::CollectAll,
+        |scope: TaskScope<Int>| -> TaskExit<Int> {
+            var i = 0;
+            while i < 5 {
+                let n = i;
+                scope_spawn(scope, |token: CancelToken| -> TaskExit<Int> {
+                    if n == 2 {
+                        return TaskExit::Failed("order 2 has no price");
+                    }
+                    return TaskExit::Done((n + 1) * 10);
+                });
+                i += 1;
+            }
+            return TaskExit::Done(0);
+        });
+    var total: Int = 0;
+    var i = 0;
+    while i < outcome.results.len() {
+        total += outcome.results[i].1;
+        i += 1;
+    }
+    println(total);
+    println(outcome.errors.len());
+    println(outcome.errors[0].1);
+    return 0;
+}

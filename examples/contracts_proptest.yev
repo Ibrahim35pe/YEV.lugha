@@ -1,0 +1,90 @@
+// Runtime contracts + property-based testing, end to end.
+//
+// Build:  yevc build examples/contracts_proptest.yev -o /tmp/cp
+// Levels: yevc build examples/contracts_proptest.yev -o /tmp/cp --contracts=off
+//
+// The account guards itself with a class invariant plus
+// pre/postconditions; the loop proves its own progress with
+// an invariant and a variant; the properties then hammer
+// the same operations with generated inputs and shrink any
+// counterexample before reporting it.
+import "../std/proptest.yev";
+
+class Account {
+    balance: Int,
+    invariant self.balance >= 0
+    fn new(balance: Int) -> Account
+        requires balance >= 0
+    {
+        return Account { balance: balance };
+    }
+    fn deposit(self: &mut Self, amount: Int) -> Int
+        requires amount > 0
+        ensures result == old(self.balance) + amount
+    {
+        self.balance = self.balance + amount;
+        return self.balance;
+    }
+    fn withdraw(self: &mut Self, amount: Int) -> Int
+        requires amount > 0
+        requires amount <= self.balance
+        ensures result == old(self.balance) - amount
+    {
+        self.balance = self.balance - amount;
+        return self.balance;
+    }
+    fn get(self: &Self) -> Int { return self.balance; }
+}
+
+fn sum_to(n: Int) -> Int
+    requires n >= 0
+    ensures result == n * (n - 1) / 2
+{
+    var i = 0;
+    var sum = 0;
+    while i < n
+        invariant sum == i * (i - 1) / 2
+        invariant i >= 0 && i <= n
+        variant n - i
+    {
+        sum = sum + i;
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn main() -> Int {
+    var account = Account::new(100);
+    println(account.deposit(50));
+    println(account.withdraw(30));
+    println(sum_to(10));
+
+    var suite = testkit_suite_new(&"contracts-proptest", 42);
+    let cfg = prop_config_cases(42, 200);
+
+    // Deposit then withdraw the same amount restores the
+    // balance, for every generated pair in range.
+    let round_trip = prop_for_all_pair_int(
+        &cfg, &"deposit-withdraw-round-trip", 0, 10000,
+        |start: Int, amount: Int| -> Bool {
+            if amount == 0 {
+                return true;
+            }
+            var a = Account::new(start);
+            a.deposit(amount);
+            a.withdraw(amount);
+            return a.get() == start;
+        });
+    println(prop_result_report(&round_trip));
+    prop_assert(&mut suite, &round_trip);
+
+    // sum_to matches the closed form (its own ensures).
+    let sums = prop_for_all_int(
+        &cfg, &"sum-to-closed-form", 0, 500,
+        |n: Int| -> Bool { return sum_to(n) == n * (n - 1) / 2; });
+    println(prop_result_report(&sums));
+    prop_assert(&mut suite, &sums);
+
+    println(testkit_report(&suite));
+    return testkit_exit_code(&suite);
+}

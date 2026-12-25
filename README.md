@@ -72,6 +72,29 @@ YEV لغة برمجة عامة الغرض، مستقلة بذاتها: نمتل�
   الاكتمال في `docs/INHERITANCE.md`، والمثال
   `examples/inheritance.yev`، والتحقق
   `python3 scripts/check_inheritance.py` (60 فحصًا).
+- موجة التعميق الخامسة: HTTP/2 عميلًا وخادمًا بـYEV ضد
+  curl/nghttp2 (78 وحدة `std/`)، animation/accessibility/
+  localization بمعايير اكتمال معلنة ومراجع CLDR/WCAG، ووراثة
+  منفذة في الفاحص والمترجم المكتوبين بـYEV بنقطة ثبات حرفية.
+  مسارا الفئات العامة وYAML/Markdown/Template محظوران بفحص
+  مخاطر التنفيذ. التصنيف والحدود في `docs/DEEPEN5_WAVE.md`.
+- موجة التعميق السادسة (79 وحدة `std/`): TLS 1.2 وشهادات
+  عميل وPSK/استئناف جلسات بتحقق إلزامي ضد OpenSSL/Python،
+  ممثلون عامّون `actor Store<T>` وأشجار إشراف في
+  `std/supervision.yev` وتزامن مهيكل `TaskScope<T>`،
+  محركات state/navigation/observability بمعايير اكتمال
+  معلنة، SQLite WAL وإنفاذ CHECK/FK/triggers متوافقًا مع
+  Python `sqlite3` في الاتجاهين، وclosures ودوال عامة في
+  المترجم المكتوب بـYEV بنقطة ثبات حرفية. التصنيف والحدود
+  بصراحة في `docs/DEEPEN6_WAVE.md`.
+- موجة التعميق السابعة (80 وحدة `std/`): سجل حزم بنشر
+  موثّق فوق TLS وملكية وتثبيت موقّع وyank وسجل تدقيق،
+  فك JPEG حسابي و12-بت بمستوى libjpeg، محركات
+  graphics3d/resource/plugin بمعايير اكتمال معلنة، عقود
+  وقت تشغيل كاملة (ثوابت فئات وحلقات ووراثة عقود ومستويات
+  فحص) ومحرك اختبار خصائص `std/proptest.yev` بتقليص حقيقي،
+  وبنى وتعدادات عامة في المترجم المكتوب بـYEV بنقطة ثبات
+  حرفية. التصنيف والحدود بصراحة في `docs/DEEPEN7_WAVE.md`.
 - مفكّك JPEG أساسي وتقدّمي (progressive) مكتوب بـYEV في
   `std/media.yev`: اختيار طيفي وتقريب متتابع كاملان،
   4:4:4/4:2:2/4:2:0، علامات إعادة تشغيل، رمادي وملون
