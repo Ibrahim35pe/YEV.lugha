@@ -25,6 +25,8 @@
 //   * plays are rate-limited (minimum interval + per-minute
 //     cap) so a buggy loop cannot vibrate the phone to death.
 
+import "json.yev";
+
 const HAP_CATEGORY_FEEDBACK: Int = 0;
 const HAP_CATEGORY_NOTIFICATION: Int = 1;
 const HAP_CATEGORY_ALARM: Int = 2;
@@ -866,4 +868,512 @@ fn hap_pattern_parse(text: &String) -> HapPattern {
         return hap_pattern_new(&"");
     }
     return out;
+}
+
+// ---- wave 11: Apple AHAP import/export ----
+// Closes the wave-10 (a) remainder. AHAP is JSON:
+// {"Version":1.0,"Metadata":{...},"Pattern":[
+//   {"Event":{"Time":0.0,"EventType":"HapticContinuous",
+//     "EventDuration":0.08,"EventParameters":[
+//       {"ParameterID":"HapticIntensity","ParameterValue":0.6},
+//       {"ParameterID":"HapticSharpness","ParameterValue":0.4}]}},
+//   {"ParameterCurve":{...}}]}
+// Validation is structural and strict (unknown event types,
+// parameter IDs, keys, duplicates and out-of-range values are
+// named refusals). Conversion to the segment model is honest
+// about representability: audio events and parameter curves
+// validate as AHAP but do NOT convert -- they are refused
+// whole rather than silently dropped or approximated.
+
+fn hap_ahap_pad(value: Int, width: Int) -> String {
+    var text = to_string(value);
+    while text.len() < width {
+        text = "0" + text;
+    }
+    return text;
+}
+fn hap_ahap_seconds(ms: Int) -> String {
+    return to_string(ms / 1000) + "."
+        + hap_ahap_pad(ms % 1000, 3);
+}
+fn hap_ahap_fraction(percent: Int) -> String {
+    if percent >= 100 {
+        return "1.00";
+    }
+    if percent <= 0 {
+        return "0.00";
+    }
+    return "0." + hap_ahap_pad(percent, 2);
+}
+// Pattern -> AHAP JSON. Active segments become
+// HapticContinuous events at their absolute times; pauses are
+// the gaps between events. A trailing pause has no AHAP
+// representation and is not preserved (documented, and the
+// round-trip tests use patterns without one). Invalid pattern
+// gives "".
+fn hap_pattern_to_ahap(pattern: &HapPattern) -> String {
+    if !hap_pattern_valid(pattern) {
+        return "";
+    }
+    var out = "{\"Version\":1.0,\"Metadata\":{\"Project\":\""
+        + json_escape(&pattern.name)
+        + "\",\"CreatedBy\":\"YEV\"},\"Pattern\":[";
+    var cursor = 0;
+    var first = true;
+    var i = 0;
+    while i < pattern.segments.len() {
+        let seg = &pattern.segments[i];
+        if seg.intensity > 0 {
+            if !first {
+                out += ",";
+            }
+            first = false;
+            out += "{\"Event\":{\"Time\":"
+                + hap_ahap_seconds(cursor)
+                + ",\"EventType\":\"HapticContinuous\""
+                + ",\"EventDuration\":"
+                + hap_ahap_seconds(seg.duration_ms)
+                + ",\"EventParameters\":["
+                + "{\"ParameterID\":\"HapticIntensity\""
+                + ",\"ParameterValue\":"
+                + hap_ahap_fraction(seg.intensity) + "},"
+                + "{\"ParameterID\":\"HapticSharpness\""
+                + ",\"ParameterValue\":"
+                + hap_ahap_fraction(seg.sharpness) + "}]}}";
+        }
+        cursor = cursor + seg.duration_ms;
+        i = i + 1;
+    }
+    out += "]}";
+    return out;
+}
+
+struct HapAhapNumber {
+    found: Bool,
+    value: Float
+}
+struct HapAhapText {
+    found: Bool,
+    value: String
+}
+struct HapAhapValue {
+    found: Bool,
+    value: Json
+}
+fn hap_ahap_get(obj: &Json, key: &String) -> HapAhapValue {
+    let at = json_object_index(obj, key);
+    if at < 0 {
+        return HapAhapValue { found: false, value: json_null() };
+    }
+    return HapAhapValue {
+        found: true,
+        value: json_clone(&obj.items[at])
+    };
+}
+fn hap_ahap_get_number(obj: &Json,
+                       key: &String) -> HapAhapNumber {
+    let got = hap_ahap_get(obj, key);
+    if !got.found || got.value.kind != JSON_NUMBER {
+        return HapAhapNumber { found: false, value: 0.0 };
+    }
+    return HapAhapNumber { found: true, value: got.value.n };
+}
+fn hap_ahap_get_text(obj: &Json, key: &String) -> HapAhapText {
+    let got = hap_ahap_get(obj, key);
+    if !got.found || got.value.kind != JSON_STRING {
+        return HapAhapText { found: false, value: "" };
+    }
+    return HapAhapText {
+        found: true,
+        value: hap_copy(&got.value.s)
+    };
+}
+fn hap_ahap_keys_subset(obj: &Json,
+                        allowed: &List<String>) -> Bool {
+    if obj.kind != JSON_OBJECT {
+        return false;
+    }
+    var i = 0;
+    while i < obj.keys.len() {
+        var known = false;
+        var j = 0;
+        while j < allowed.len() {
+            if obj.keys[i] == &allowed[j] {
+                known = true;
+            }
+            j = j + 1;
+        }
+        if !known {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn hap_ahap_parameter_known(id: &String) -> Bool {
+    return id == "HapticIntensity" || id == "HapticSharpness"
+        || id == "AttackTime" || id == "DecayTime"
+        || id == "ReleaseTime" || id == "Sustained"
+        || id == "AudioVolume" || id == "AudioPitch"
+        || id == "AudioPan" || id == "AudioBrightness";
+}
+fn hap_ahap_parameter_range_ok(id: &String,
+                               value: Float) -> Bool {
+    if value != value {
+        return false;
+    }
+    if id == "HapticIntensity" || id == "HapticSharpness"
+        || id == "AudioVolume" || id == "AudioBrightness" {
+        return value >= 0.0 && value <= 1.0;
+    }
+    if id == "AttackTime" || id == "DecayTime"
+        || id == "ReleaseTime" {
+        return value >= 0.0 && value <= 3600.0;
+    }
+    if id == "Sustained" {
+        return value == 0.0 || value == 1.0;
+    }
+    if id == "AudioPitch" || id == "AudioPan" {
+        return value >= 0.0 - 1.0 && value <= 1.0;
+    }
+    return false;
+}
+fn hap_ahap_event_type_known(kind: &String) -> Bool {
+    return kind == "HapticTransient"
+        || kind == "HapticContinuous"
+        || kind == "AudioCustom"
+        || kind == "AudioContinuous";
+}
+fn hap_ahap_event_error(event: &Json) -> String {
+    var allowed: List<String> = [
+        "Time", "EventType", "EventDuration",
+        "EventParameters", "EventWaveformPath",
+        "EventWaveformUseVolumeEnvelope"
+    ];
+    if !hap_ahap_keys_subset(event, &allowed) {
+        return "unknown-event-key";
+    }
+    let time = hap_ahap_get_number(event, &"Time");
+    if !time.found || time.value < 0.0
+        || time.value > 3600.0 {
+        return "bad-event-time";
+    }
+    let kind = hap_ahap_get_text(event, &"EventType");
+    if !kind.found || !hap_ahap_event_type_known(&kind.value) {
+        return "unknown-event-type";
+    }
+    let duration = hap_ahap_get_number(event, &"EventDuration");
+    if kind.value == "HapticContinuous"
+        || kind.value == "AudioContinuous" {
+        if !duration.found || duration.value <= 0.0
+            || duration.value > 3600.0 {
+            return "continuous-event-needs-duration";
+        }
+    } else if duration.found
+        && (duration.value < 0.0 || duration.value > 3600.0) {
+        return "bad-event-duration";
+    }
+    if kind.value == "AudioCustom" {
+        let path = hap_ahap_get_text(event,
+                                     &"EventWaveformPath");
+        if !path.found || path.value.len() == 0 {
+            return "audio-custom-needs-waveform-path";
+        }
+    }
+    let params = hap_ahap_get(event, &"EventParameters");
+    if params.found {
+        if params.value.kind != JSON_ARRAY
+            || params.value.items.len() > 16 {
+            return "bad-event-parameters";
+        }
+        var seen: List<String> = [];
+        var i = 0;
+        while i < params.value.items.len() {
+            let param = &params.value.items[i];
+            var param_keys: List<String> = [
+                "ParameterID", "ParameterValue"
+            ];
+            if !hap_ahap_keys_subset(param, &param_keys)
+                || param.keys.len() != 2 {
+                return "bad-event-parameter";
+            }
+            let id = hap_ahap_get_text(param, &"ParameterID");
+            let value = hap_ahap_get_number(param,
+                                            &"ParameterValue");
+            if !id.found
+                || !hap_ahap_parameter_known(&id.value) {
+                return "unknown-parameter-id";
+            }
+            if !value.found
+                || !hap_ahap_parameter_range_ok(&id.value,
+                                                value.value) {
+                return "parameter-value-out-of-range";
+            }
+            var j = 0;
+            while j < seen.len() {
+                if seen[j] == &id.value {
+                    return "duplicate-parameter-id";
+                }
+                j = j + 1;
+            }
+            seen.push(hap_copy(&id.value));
+            i = i + 1;
+        }
+    }
+    return "";
+}
+fn hap_ahap_curve_error(curve: &Json) -> String {
+    var allowed: List<String> = [
+        "ParameterID", "Time", "ParameterCurveControlPoints"
+    ];
+    if !hap_ahap_keys_subset(curve, &allowed)
+        || curve.keys.len() != 3 {
+        return "bad-parameter-curve";
+    }
+    let id = hap_ahap_get_text(curve, &"ParameterID");
+    if !id.found || !hap_ahap_parameter_known(&id.value) {
+        return "unknown-parameter-id";
+    }
+    let time = hap_ahap_get_number(curve, &"Time");
+    if !time.found || time.value < 0.0
+        || time.value > 3600.0 {
+        return "bad-curve-time";
+    }
+    let points = hap_ahap_get(curve,
+                              &"ParameterCurveControlPoints");
+    if !points.found || points.value.kind != JSON_ARRAY
+        || points.value.items.len() == 0
+        || points.value.items.len() > 64 {
+        return "bad-curve-control-points";
+    }
+    var previous = 0.0 - 1.0;
+    var i = 0;
+    while i < points.value.items.len() {
+        let point = &points.value.items[i];
+        var point_keys: List<String> = [
+            "Time", "ParameterValue"
+        ];
+        if !hap_ahap_keys_subset(point, &point_keys)
+            || point.keys.len() != 2 {
+            return "bad-curve-control-point";
+        }
+        let at = hap_ahap_get_number(point, &"Time");
+        let value = hap_ahap_get_number(point,
+                                        &"ParameterValue");
+        if !at.found || at.value < 0.0 || at.value < previous {
+            return "curve-points-not-in-time-order";
+        }
+        if !value.found
+            || !hap_ahap_parameter_range_ok(&id.value,
+                                            value.value) {
+            return "parameter-value-out-of-range";
+        }
+        previous = at.value;
+        i = i + 1;
+    }
+    return "";
+}
+// "" when the document is well-formed AHAP, else the reason.
+fn hap_ahap_error(text: &String) -> String {
+    if text.len() == 0 || text.len() > 262144 {
+        return "bad-length";
+    }
+    let parsed: Result<Json, String> = json_parse(text);
+    var root = json_null();
+    var parsed_ok = false;
+    match parsed {
+        Ok(value) => {
+            root = value;
+            parsed_ok = true;
+        },
+        Err(message) => {
+            parsed_ok = false;
+        }
+    };
+    if !parsed_ok {
+        return "invalid-json";
+    }
+    var root_keys: List<String> = [
+        "Version", "Metadata", "Pattern"
+    ];
+    if !hap_ahap_keys_subset(&root, &root_keys) {
+        return "unknown-root-key";
+    }
+    let version = hap_ahap_get_number(&root, &"Version");
+    if !version.found || version.value <= 0.0
+        || version.value > 1.0 {
+        return "unsupported-version";
+    }
+    let metadata = hap_ahap_get(&root, &"Metadata");
+    if metadata.found
+        && metadata.value.kind != JSON_OBJECT {
+        return "bad-metadata";
+    }
+    let pattern = hap_ahap_get(&root, &"Pattern");
+    if !pattern.found || pattern.value.kind != JSON_ARRAY
+        || pattern.value.items.len() == 0
+        || pattern.value.items.len() > 128 {
+        return "bad-pattern";
+    }
+    var i = 0;
+    while i < pattern.value.items.len() {
+        let entry = &pattern.value.items[i];
+        var entry_keys: List<String> = [
+            "Event", "ParameterCurve"
+        ];
+        if !hap_ahap_keys_subset(entry, &entry_keys)
+            || entry.keys.len() != 1 {
+            return "bad-pattern-entry";
+        }
+        let event = hap_ahap_get(entry, &"Event");
+        if event.found {
+            let problem = hap_ahap_event_error(&event.value);
+            if problem.len() > 0 {
+                return problem;
+            }
+        } else {
+            let curve = hap_ahap_get(entry, &"ParameterCurve");
+            let problem = hap_ahap_curve_error(&curve.value);
+            if problem.len() > 0 {
+                return problem;
+            }
+        }
+        i = i + 1;
+    }
+    return "";
+}
+fn hap_ahap_valid(text: &String) -> Bool {
+    return hap_ahap_error(text).len() == 0;
+}
+fn hap_ahap_event_count(text: &String) -> Int {
+    if !hap_ahap_valid(text) {
+        return 0 - 1;
+    }
+    let parsed: Result<Json, String> = json_parse(text);
+    var count = 0 - 1;
+    match parsed {
+        Ok(root) => {
+            let pattern = hap_ahap_get(&root, &"Pattern");
+            count = pattern.value.items.len();
+        },
+        Err(message) => {
+            count = 0 - 1;
+        }
+    };
+    return count;
+}
+fn hap_ahap_parameter_value(event: &Json, id: &String,
+                            fallback: Float) -> Float {
+    let params = hap_ahap_get(event, &"EventParameters");
+    if !params.found {
+        return fallback;
+    }
+    var i = 0;
+    while i < params.value.items.len() {
+        let param = &params.value.items[i];
+        let param_id = hap_ahap_get_text(param,
+                                         &"ParameterID");
+        if param_id.found && param_id.value == id {
+            let value = hap_ahap_get_number(param,
+                                            &"ParameterValue");
+            if value.found {
+                return value.value;
+            }
+        }
+        i = i + 1;
+    }
+    return fallback;
+}
+// AHAP -> pattern. HapticTransient/HapticContinuous events in
+// time order become segments, gaps become pauses. Defaults
+// follow CHHaptics: intensity 1.0, sharpness 0.5, and a
+// transient with no EventDuration lasts 30 ms in this model.
+// Audio events, parameter curves, overlapping events and
+// anything past the pattern bounds give an empty invalid
+// pattern -- refused whole, never approximated.
+fn hap_ahap_to_pattern(text: &String) -> HapPattern {
+    if !hap_ahap_valid(text) {
+        return hap_pattern_new(&"");
+    }
+    let parsed: Result<Json, String> = json_parse(text);
+    var root = json_null();
+    match parsed {
+        Ok(value) => {
+            root = value;
+        },
+        Err(message) => {
+            root = json_null();
+        }
+    };
+    var name = "ahap";
+    let metadata = hap_ahap_get(&root, &"Metadata");
+    if metadata.found {
+        let project = hap_ahap_get_text(&metadata.value,
+                                        &"Project");
+        if project.found && project.value.len() > 0 {
+            name = project.value;
+        }
+    }
+    let pattern = hap_ahap_get(&root, &"Pattern");
+    var out = hap_pattern_new(&name);
+    var cursor_ms = 0;
+    var i = 0;
+    while i < pattern.value.items.len() {
+        let entry = &pattern.value.items[i];
+        let event = hap_ahap_get(entry, &"Event");
+        if !event.found {
+            return hap_pattern_new(&"");
+        }
+        let kind = hap_ahap_get_text(&event.value,
+                                     &"EventType");
+        if kind.value != "HapticTransient"
+            && kind.value != "HapticContinuous" {
+            return hap_pattern_new(&"");
+        }
+        let time = hap_ahap_get_number(&event.value, &"Time");
+        let start_ms = toInt(time.value * 1000.0 + 0.5);
+        if start_ms < cursor_ms {
+            return hap_pattern_new(&"");
+        }
+        if start_ms > cursor_ms {
+            if !hap_pattern_add_pause(&mut out,
+                                      start_ms - cursor_ms) {
+                return hap_pattern_new(&"");
+            }
+            cursor_ms = start_ms;
+        }
+        let duration = hap_ahap_get_number(&event.value,
+                                           &"EventDuration");
+        var duration_ms = 30;
+        if duration.found {
+            duration_ms = toInt(duration.value * 1000.0 + 0.5);
+        }
+        if duration_ms <= 0 {
+            return hap_pattern_new(&"");
+        }
+        let intensity_value = hap_ahap_parameter_value(
+            &event.value, &"HapticIntensity", 1.0);
+        let sharpness_value = hap_ahap_parameter_value(
+            &event.value, &"HapticSharpness", 0.5);
+        var intensity = toInt(intensity_value * 100.0 + 0.5);
+        if intensity_value > 0.0 && intensity == 0 {
+            intensity = 1;
+        }
+        let sharpness = toInt(sharpness_value * 100.0 + 0.5);
+        if !hap_pattern_add(&mut out, duration_ms, intensity,
+                            sharpness) {
+            return hap_pattern_new(&"");
+        }
+        cursor_ms = cursor_ms + duration_ms;
+        i = i + 1;
+    }
+    if !hap_pattern_valid(&out) {
+        return hap_pattern_new(&"");
+    }
+    return out;
+}
+// True when the AHAP both validates and converts losslessly
+// enough to the segment model (no audio, no curves, in bounds).
+fn hap_ahap_representable(text: &String) -> Bool {
+    return hap_pattern_valid(&hap_ahap_to_pattern(text));
 }

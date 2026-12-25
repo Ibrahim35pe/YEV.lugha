@@ -15,12 +15,22 @@
 // (spec 20.11, mobile 7.2 ordinary settings storage -- NOT the
 // secure store: values are plaintext, never put secrets here).
 // The Cache type from spec 20.11 is KvCache at the bottom of
-// this file (in-memory, TTL + LRU). Honest limits: single
-// writer (no inter-process locking primitive exists), and
-// kv_delete/kv_compact rewrite in place because the runtime
-// has no rename/fsync builtin, so a crash mid-rewrite can lose
-// the file -- appends (kv_put) are the crash-safer path, and a
-// torn final line without '=' is ignored on read.
+// this file (in-memory, TTL + LRU).
+//
+// Durability / multi-writer model (wave 11 runtime primitives):
+// every mutator (put, put_many, delete, compact, clear, pop,
+// increment, put_if_absent) takes an exclusive non-blocking
+// flock on "<path>.lock" for the whole read-modify-write and
+// returns its failure value (false / -1 / None) when another
+// process holds it -- writers never interleave, but a contended
+// writer fails fast instead of queueing. Readers take no lock:
+// rewrites are crash-atomic (write "<path>.tmp", fsync it,
+// rename over the store, fsync the directory), so a reader or
+// a crash sees the old file or the new file, never a torn one;
+// appends are fsynced before success is reported. The .lock
+// and .tmp sidecar files are part of the store; the rename
+// replaces the inode, so file permissions/ownership of a
+// pre-existing store file are not preserved across a rewrite.
 
 import "text.yev";
 
@@ -184,14 +194,83 @@ fn kv_lines(content: &String) -> List<String> {
     return lines;
 }
 
+// ---- wave 11: locking + crash-atomic replace helpers ----
+// Directory part of a store path ("." for a bare filename,
+// "/" for a root-level file), for fsync_dir after a rename.
+fn kv_dir_of(path: &String) -> String {
+    var last = 0 - 1;
+    var i = 0;
+    while i < path.len() {
+        if path.byte_at(i) == 47 {
+            last = i;
+        }
+        i = i + 1;
+    }
+    if last < 0 {
+        return ".";
+    }
+    if last == 0 {
+        return "/";
+    }
+    return path.slice(0, last);
+}
+fn kv_lock_path(path: &String) -> String {
+    return path.slice(0, path.len()) + ".lock";
+}
+// Acquire the store writer lock; -1 when contended or the lock
+// file cannot be created. Holders must kv_unlock exactly once.
+fn kv_lock(path: &String) -> Int {
+    return file_try_lock(&kv_lock_path(path));
+}
+fn kv_unlock(handle: Int) -> Bool {
+    return file_unlock(handle);
+}
+// Crash-atomic whole-file replace: write the temp file in the
+// same directory, fsync it, rename over the store (atomic),
+// then fsync the directory so the rename itself is durable.
+// On any failure the temp file is removed and the old store
+// is left in place.
+fn kv_atomic_replace(path: &String, content: &String) -> Bool {
+    let tmp = path.slice(0, path.len()) + ".tmp";
+    if !write_file(&tmp, content) {
+        return false;
+    }
+    if !fsync_file(&tmp) {
+        remove_file(&tmp);
+        return false;
+    }
+    if !rename_file(&tmp, path) {
+        remove_file(&tmp);
+        return false;
+    }
+    let dir = kv_dir_of(path);
+    return fsync_dir(&dir);
+}
+// fsync the store after an append; when the append created
+// the file, fsync the directory too so the new directory
+// entry is durable.
+fn kv_sync_append(path: &String, existed: Bool) -> Bool {
+    if !fsync_file(path) {
+        return false;
+    }
+    if !existed {
+        let dir = kv_dir_of(path);
+        return fsync_dir(&dir);
+    }
+    return true;
+}
+
 // Append one entry. Returns false when the file cannot be written.
 // The existing file is only read to check whether it ends with a
 // newline (so appending never merges into the last line); it is not
 // rewritten, so put is O(entry) written bytes, not O(file).
-fn kv_put(path: &String, key: &String, value: &String) -> Bool {
+fn kv_put_unlocked(path: &String, key: &String,
+                   value: &String) -> Bool {
     var prefix = "";
+    var existed = false;
     match read_file(path) {
         Ok(content) => {
+            existed = true;
             if content.len() > 0 && content.byte_at(content.len() - 1) != 10 {
                 prefix = "\n";
             }
@@ -201,7 +280,19 @@ fn kv_put(path: &String, key: &String, value: &String) -> Bool {
         }
     };
     let line = prefix + kv_escape(key) + "=" + kv_escape(value) + "\n";
-    return append_file(path, &line);
+    if !append_file(path, &line) {
+        return false;
+    }
+    return kv_sync_append(path, existed);
+}
+fn kv_put(path: &String, key: &String, value: &String) -> Bool {
+    let handle = kv_lock(path);
+    if handle < 0 {
+        return false;
+    }
+    let ok = kv_put_unlocked(path, key, value);
+    kv_unlock(handle);
+    return ok;
 }
 // Latest value for key, or None when absent / file unreadable.
 // (kv_get below keeps the older ""-for-missing convention.)
@@ -254,9 +345,19 @@ fn kv_has(path: &String, key: &String) -> Bool {
 // Blank lines and unrecognised lines are preserved verbatim, and
 // when nothing matches the file is not touched at all.
 // Returns true only when at least one entry was removed AND the
-// rewrite succeeded; a failed write returns false (the entries are
-// still there), never a silent success.
+// crash-atomic rewrite succeeded; a failed rewrite returns
+// false (the entries are still there), never a silent success.
+// Fails fast (false) while another process holds the store lock.
 fn kv_delete(path: &String, key: &String) -> Bool {
+    let handle = kv_lock(path);
+    if handle < 0 {
+        return false;
+    }
+    let ok = kv_delete_unlocked(path, key);
+    kv_unlock(handle);
+    return ok;
+}
+fn kv_delete_unlocked(path: &String, key: &String) -> Bool {
     var removed = false;
     var write_ok = false;
     match read_file(path) {
@@ -289,7 +390,7 @@ fn kv_delete(path: &String, key: &String) -> Bool {
             }
             if removed {
                 let kept = kv_join_pieces(pieces);
-                write_ok = write_file(path, &kept);
+                write_ok = kv_atomic_replace(path, &kept);
             }
         },
         Err(e) => {
@@ -414,7 +515,7 @@ fn kv_parse_int_checked(s: &String) -> Option<Int> {
 // non-integer value, an out-of-range stored value, or a result
 // that would overflow Int is refused (returns false, file
 // untouched for that key) -- never an abort, never a wrap.
-// NOT atomic across processes: single-writer only.
+// Atomic across processes under the store lock (below).
 fn kv_increment(path: &String, key: &String, delta: Int) -> Bool {
     match kv_increment_value(path, key, delta) {
         Some(v) => { return true; },
@@ -422,40 +523,64 @@ fn kv_increment(path: &String, key: &String, delta: Int) -> Bool {
     };
 }
 // Like kv_increment but returns the new value (None = refused,
-// see above; also None when the write itself fails).
+// see above; also None when the write itself fails or another
+// process holds the store lock). The read-modify-write runs
+// under the store lock, so concurrent increments in other
+// processes cannot lose an update.
 fn kv_increment_value(path: &String, key: &String,
                       delta: Int) -> Option<Int> {
+    let handle = kv_lock(path);
+    if handle < 0 {
+        return Option::None;
+    }
+    var result: Option<Int> = Option::None;
     var current = 0;
+    var refused = false;
     match kv_get_opt(path, key) {
         Some(v) => {
             match kv_parse_int_checked(&v) {
                 Some(parsed) => { current = parsed; },
-                None => { return Option::None; }
+                None => { refused = true; }
             };
         },
         None => {
         }
     };
-    if delta > 0 && current > 9223372036854775807 - delta {
-        return Option::None;
+    if !refused && delta > 0
+        && current > 9223372036854775807 - delta {
+        refused = true;
     }
-    if delta < 0
+    if !refused && delta < 0
         && current < (0 - 9223372036854775807 - 1) - delta {
-        return Option::None;
+        refused = true;
     }
-    let next = current + delta;
-    if !kv_put(path, key, &to_string(next)) {
-        return Option::None;
+    if !refused {
+        let next = current + delta;
+        if kv_put_unlocked(path, key, &to_string(next)) {
+            result = Option::Some(next);
+        }
     }
-    return Option::Some(next);
+    kv_unlock(handle);
+    return result;
 }
 // Rewrite the file keeping only the latest value per key (plus
 // nothing else: blank/junk lines are dropped, unlike kv_delete
 // which preserves them). Returns live key count, or -1 on I/O
 // failure (including a missing file: compact does not create
-// one). Single pass over the file. Reclaims space from
-// append-only overwrites. Not crash-atomic: see header.
+// one) or while another process holds the store lock. Single
+// pass over the file; the rewrite is crash-atomic (temp +
+// fsync + rename + directory fsync). Reclaims space from
+// append-only overwrites.
 fn kv_compact(path: &String) -> Int {
+    let handle = kv_lock(path);
+    if handle < 0 {
+        return 0 - 1;
+    }
+    let count = kv_compact_unlocked(path);
+    kv_unlock(handle);
+    return count;
+}
+fn kv_compact_unlocked(path: &String) -> Int {
     var keys: List<String> = [];
     var values: List<String> = [];
     var read_ok = false;
@@ -501,7 +626,7 @@ fn kv_compact(path: &String) -> Int {
             + kv_escape(&values[i]) + "\n");
         i = i + 1;
     }
-    if !write_file(path, &kv_join_pieces(pieces)) {
+    if !kv_atomic_replace(path, &kv_join_pieces(pieces)) {
         return 0 - 1;
     }
     return keys.len();
@@ -616,39 +741,58 @@ fn kv_get_or_default(path: &String, key: &String,
 // Returns true when this call wrote the value.
 fn kv_put_if_absent(path: &String, key: &String,
                     value: &String) -> Bool {
-    if kv_has(path, key) {
+    let handle = kv_lock(path);
+    if handle < 0 {
         return false;
     }
-    return kv_put(path, key, value);
+    var ok = false;
+    if !kv_has(path, key) {
+        ok = kv_put_unlocked(path, key, value);
+    }
+    kv_unlock(handle);
+    return ok;
 }
-// Get and delete (dict.pop). None when absent.
+// Get and delete (dict.pop). None when absent, or while
+// another process holds the store lock.
 fn kv_pop(path: &String, key: &String) -> Option<String> {
-    let current = kv_get_opt(path, key);
-    match current {
+    let handle = kv_lock(path);
+    if handle < 0 {
+        return Option::None;
+    }
+    var result: Option<String> = Option::None;
+    match kv_get_opt(path, key) {
         Some(value) => {
-            if kv_delete(path, key) {
-                return Option::Some(value.slice(0, value.len()));
+            if kv_delete_unlocked(path, key) {
+                result = Option::Some(
+                    value.slice(0, value.len()));
             }
-            return Option::None;
         },
         None => {
-            return Option::None;
         }
     };
+    kv_unlock(handle);
+    return result;
 }
-// Batch append: all entries in one append write. Later entries
-// in the batch win over earlier ones for the same key. This is
-// one write syscall sequence, not a transaction: a crash can
+// Batch append: all entries in one append write under the
+// store lock, fsynced before success. Later entries in the
+// batch win over earlier ones for the same key. This is one
+// write syscall sequence, not a transaction: a crash can
 // leave a prefix of the batch (torn final line is ignored on
-// read). Returns false without writing when the batch is empty
-// is NOT an error: empty batch returns true.
+// read). An empty batch is NOT an error: it returns true
+// without touching the store (or the lock).
 fn kv_put_many(path: &String, entries: &List<KvPair>) -> Bool {
     if entries.len() == 0 {
         return true;
     }
+    let handle = kv_lock(path);
+    if handle < 0 {
+        return false;
+    }
     var prefix = "";
+    var existed = false;
     match read_file(path) {
         Ok(content) => {
+            existed = true;
             if content.len() > 0
                 && content.byte_at(content.len() - 1) != 10 {
                 prefix = "\n";
@@ -665,12 +809,25 @@ fn kv_put_many(path: &String, entries: &List<KvPair>) -> Bool {
             + kv_escape(&entries[i].value) + "\n");
         i = i + 1;
     }
-    return append_file(path, &kv_join_pieces(pieces));
+    var ok = false;
+    if append_file(path, &kv_join_pieces(pieces)) {
+        ok = kv_sync_append(path, existed);
+    }
+    kv_unlock(handle);
+    return ok;
 }
-// Remove every entry (dict.clear). The file is truncated to
-// empty; a missing file is created empty. Returns write success.
+// Remove every entry (dict.clear) by crash-atomic replace
+// with an empty file; a missing file is created empty.
+// Returns write success; fails fast while another process
+// holds the store lock.
 fn kv_clear(path: &String) -> Bool {
-    return write_file(path, &"");
+    let handle = kv_lock(path);
+    if handle < 0 {
+        return false;
+    }
+    let ok = kv_atomic_replace(path, &"");
+    kv_unlock(handle);
+    return ok;
 }
 
 // Typed preferences (SharedPreferences-style). Getters return

@@ -757,8 +757,8 @@ def example_tests(h):
 
 def import_tests(h):
     # Checker follows imports: imported parent accepted,
-    # sealed cross-file subclass rejected. Compiler has no
-    # imports (pre-existing subset), so it subset-rejects.
+    # sealed cross-file subclass rejected. Wave 11: the
+    # self compiler inlines relative imports.
     (h.tmp / "shapes.yev").write_text("""
 sealed class Token {
     abstract fn text(self: &Self) -> String;
@@ -797,8 +797,8 @@ fn main() -> Int { return 0; }
           (out + err).strip()[:300])
     rc, _, err = run([h.tools["compiler"], ok_main,
                       h.tmp / "import.s"])
-    check("import: self compiler subset-rejects imports",
-          rc != 0, err.strip()[:300])
+    check("import: self compiler accepts imports (wave 11)",
+          rc == 0, err.strip()[:300])
 
 
 def selfhost_source_tests(h):

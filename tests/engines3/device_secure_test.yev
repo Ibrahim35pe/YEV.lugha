@@ -1448,17 +1448,18 @@ fn test_secure_storage(c: &mut Checks) -> Unit {
               sec_snapshot_import(&mut restored,
                                   &"not a snapshot", 2001),
               SEC_ERR_TAMPERED_SNAPSHOT);
-    // A crafted snapshot carrying a sensitive setting still
-    // gets redacted in diagnostics (defence in depth).
+    // Wave 11: a crafted snapshot carrying a sensitive
+    // setting is refused whole (it used to import and rely
+    // on diagnostic redaction alone).
     var crafted = "YEVSEC1\nS "
         + base64_encode(&"api_token") + " "
         + base64_encode(&"leaked-value") + "\n";
     let crafted_full = crafted + "END "
         + sha256_hex(&crafted) + "\n";
-    check_int(c, &"crafted snapshot imports",
+    check_int(c, &"crafted snapshot refused",
               sec_snapshot_import(&mut restored,
                                   &crafted_full, 2002),
-              SEC_OK);
+              SEC_ERR_TAMPERED_SNAPSHOT);
     let crafted_diag = sec_diagnostics(&restored, 2002);
     check(c, &"sensitive setting redacted in diagnostics",
           !crafted_diag.contains(&"leaked-value"));

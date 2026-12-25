@@ -179,6 +179,23 @@ impl YirModule {
             "yev_rt_byte_string",
             "yev_rt_tcp_listen",
             "yev_rt_tcp_accept",
+            "yev_rt_udp_bind",
+            "yev_rt_udp_connect",
+            "yev_rt_udp_send",
+            "yev_rt_udp_send_to",
+            "yev_rt_udp_recv",
+            "yev_rt_udp_recv_from",
+            "yev_rt_udp_peer_host",
+            "yev_rt_udp_peer_port",
+            "yev_rt_udp_close",
+            "yev_rt_udp_local_port",
+            "yev_rt_tcp_set_timeout",
+            "yev_rt_udp_set_timeout",
+            "yev_rt_rename_file",
+            "yev_rt_fsync_file",
+            "yev_rt_fsync_dir",
+            "yev_rt_file_try_lock",
+            "yev_rt_file_unlock",
             "yev_rt_list_pop",
             "yev_rt_list_get_opt",
             "yev_rt_list_remove",
@@ -3344,7 +3361,14 @@ impl<'a> Lower<'a> {
                     }
                     match name.as_str() {
                         "to_string" | "input" | "arg" | "char_string" | "byte_string"
-                        | "tcp_recv" | "os_random" => Some(Type::Str),
+                        | "tcp_recv" | "os_random" | "udp_recv" | "udp_recv_from"
+                        | "udp_peer_host" => Some(Type::Str),
+                        "udp_connect" | "udp_send" | "udp_send_to" | "udp_close"
+                        | "tcp_set_timeout" | "udp_set_timeout" | "rename_file" | "fsync_file"
+                        | "fsync_dir" | "file_unlock" => Some(Type::Bool),
+                        "udp_bind" | "udp_peer_port" | "udp_local_port" | "file_try_lock" => {
+                            Some(Type::Int)
+                        }
                         "print" | "println" | "eprint" | "eprintln" | "sleep_ms" => {
                             Some(Type::Unit)
                         }
@@ -5439,6 +5463,92 @@ impl<'a> Lower<'a> {
                     let zero = self.const_int(0);
                     self.emit(Inst::FieldStore(box_t, 2, zero));
                     return (box_t, ty);
+                }
+                "udp_bind" | "udp_recv" | "udp_recv_from" | "udp_peer_host" | "udp_peer_port"
+                | "udp_close" | "udp_local_port" | "file_unlock" => {
+                    let a = self.expr(&args[0], Some(&Type::Int)).0;
+                    let (rt, ty) = match name.as_str() {
+                        "udp_bind" => ("yev_rt_udp_bind", Type::Int),
+                        "udp_recv" => ("yev_rt_udp_recv", Type::Str),
+                        "udp_recv_from" => ("yev_rt_udp_recv_from", Type::Str),
+                        "udp_peer_host" => ("yev_rt_udp_peer_host", Type::Str),
+                        "udp_peer_port" => ("yev_rt_udp_peer_port", Type::Int),
+                        "udp_close" => ("yev_rt_udp_close", Type::Bool),
+                        "udp_local_port" => ("yev_rt_udp_local_port", Type::Int),
+                        _ => ("yev_rt_file_unlock", Type::Bool),
+                    };
+                    let t = self.temp(ty.clone());
+                    self.emit(Inst::RtCall(t, rt, vec![a], ty.clone()));
+                    return (t, ty);
+                }
+                "udp_connect" => {
+                    let a = self.expr(&args[0], Some(&Type::Int)).0;
+                    let b = self.expr_borrowed(&args[1]).0;
+                    let c = self.expr(&args[2], Some(&Type::Int)).0;
+                    let t = self.temp(Type::Bool);
+                    self.emit(Inst::RtCall(
+                        t,
+                        "yev_rt_udp_connect",
+                        vec![a, b, c],
+                        Type::Bool,
+                    ));
+                    return (t, Type::Bool);
+                }
+                "udp_send" => {
+                    let a = self.expr(&args[0], Some(&Type::Int)).0;
+                    let b = self.expr_borrowed(&args[1]).0;
+                    let t = self.temp(Type::Bool);
+                    self.emit(Inst::RtCall(t, "yev_rt_udp_send", vec![a, b], Type::Bool));
+                    return (t, Type::Bool);
+                }
+                "udp_send_to" => {
+                    let a = self.expr(&args[0], Some(&Type::Int)).0;
+                    let b = self.expr_borrowed(&args[1]).0;
+                    let c = self.expr(&args[2], Some(&Type::Int)).0;
+                    let d = self.expr_borrowed(&args[3]).0;
+                    let t = self.temp(Type::Bool);
+                    self.emit(Inst::RtCall(
+                        t,
+                        "yev_rt_udp_send_to",
+                        vec![a, b, c, d],
+                        Type::Bool,
+                    ));
+                    return (t, Type::Bool);
+                }
+                "tcp_set_timeout" | "udp_set_timeout" => {
+                    let a = self.expr(&args[0], Some(&Type::Int)).0;
+                    let b = self.expr(&args[1], Some(&Type::Int)).0;
+                    let rt = if name == "tcp_set_timeout" {
+                        "yev_rt_tcp_set_timeout"
+                    } else {
+                        "yev_rt_udp_set_timeout"
+                    };
+                    let t = self.temp(Type::Bool);
+                    self.emit(Inst::RtCall(t, rt, vec![a, b], Type::Bool));
+                    return (t, Type::Bool);
+                }
+                "rename_file" => {
+                    let a = self.expr_borrowed(&args[0]).0;
+                    let b = self.expr_borrowed(&args[1]).0;
+                    let t = self.temp(Type::Bool);
+                    self.emit(Inst::RtCall(
+                        t,
+                        "yev_rt_rename_file",
+                        vec![a, b],
+                        Type::Bool,
+                    ));
+                    return (t, Type::Bool);
+                }
+                "fsync_file" | "fsync_dir" | "file_try_lock" => {
+                    let a = self.expr_borrowed(&args[0]).0;
+                    let (rt, ty) = match name.as_str() {
+                        "fsync_file" => ("yev_rt_fsync_file", Type::Bool),
+                        "fsync_dir" => ("yev_rt_fsync_dir", Type::Bool),
+                        _ => ("yev_rt_file_try_lock", Type::Int),
+                    };
+                    let t = self.temp(ty.clone());
+                    self.emit(Inst::RtCall(t, rt, vec![a], ty.clone()));
+                    return (t, ty);
                 }
                 "append_file" => {
                     let a = self.expr_borrowed(&args[0]).0;

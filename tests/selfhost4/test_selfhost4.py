@@ -11,8 +11,7 @@ generator methods; Stage-0 parity (identical stdout/stderr/
 exit code) on valid programs and joint rejection of invalid
 ones (duplicate/missing/extra/mismatched trait methods,
 duplicate impls, &mut on immutable receivers, builtin method
-redefinition, ...); clear subset rejection of async methods,
-Float/numeric owners and builtin numeric methods; the
+redefinition, ...); clear subset rejection of async methods; the
 byte-identical fixed point, with the second-generation
 compiler compiling a methods program; examples/methods.yev
 through Stage 0, parser, checker and the self compiler.
@@ -131,6 +130,28 @@ class Harness:
 
 
 VALID = [
+    # Wave 11: numeric owners/methods joined the subset.
+    ("impl Float wave11", """
+impl Float {
+    fn is_pos(self: Self) -> Bool { return self > 0.0; }
+}
+fn main() -> Int {
+    println((1.5).is_pos());
+    return 0;
+}
+""", "true\n"),
+    ("impl Int8 wave11", """
+impl Int8 {
+    fn dbl(self: Self) -> Int8 { return self; }
+}
+fn main() -> Int { return 0; }
+""", ""),
+    ("builtin numeric method wave11", """
+fn main() -> Int {
+    println((0 - 5).abs());
+    return 0;
+}
+""", "5\n"),
     ("inherent impl + assoc + mut", """
 struct Point { x: Int, y: Int }
 impl Point {
@@ -949,27 +970,6 @@ SUBSET = [
 trait T { fn a(self: &Self) -> Int requires true; }
 fn main() -> Int { return 0; }
 """, "expected `;`"),
-    ("impl Float", """
-impl Float {
-    fn is_pos(self: Self) -> Bool { return self > 0.0; }
-}
-fn main() -> Int {
-    println((1.5).is_pos());
-    return 0;
-}
-""", "compiler subset: `impl Float`"),
-    ("impl Int8", """
-impl Int8 {
-    fn dbl(self: Self) -> Int8 { return self; }
-}
-fn main() -> Int { return 0; }
-""", "compiler subset: `impl Int8`"),
-    ("builtin numeric method call", """
-fn main() -> Int {
-    println((0 - 5).abs());
-    return 0;
-}
-""", "compiler subset: builtin numeric method `abs`"),
 ]
 
 

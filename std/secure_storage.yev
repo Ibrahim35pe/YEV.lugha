@@ -51,11 +51,40 @@ const SEC_ERR_USE_SECRETS: Int = 7;
 const SEC_ERR_LOCKOUT: Int = 8;
 const SEC_ERR_BAD_INPUT: Int = 9;
 const SEC_ERR_TAMPERED_SNAPSHOT: Int = 10;
+// Wave 11 outcomes: the distinctions Android Keystore / iOS
+// Keychain + LocalAuthentication actually report, kept explicit
+// instead of collapsing everything into "locked".
+const SEC_ERR_AUTH_REQUIRED: Int = 11;
+const SEC_ERR_AUTH_UNAVAILABLE: Int = 12;
+const SEC_ERR_INVALIDATED: Int = 13;
+const SEC_ERR_KEYSTORE_UNAVAILABLE: Int = 14;
+const SEC_ERR_POLICY_DENIED: Int = 15;
+
+// Compartments (the separation the spec requires).
+const SEC_COMPARTMENT_SETTINGS: Int = 0;
+const SEC_COMPARTMENT_FILES: Int = 1;
+const SEC_COMPARTMENT_SECRETS: Int = 2;
+
+// Access classes, modelled on iOS kSecAttrAccessible* and
+// Android KeyGenParameterSpec user-authentication settings.
+const SEC_ACCESS_WHEN_UNLOCKED: Int = 0;
+const SEC_ACCESS_AFTER_FIRST_UNLOCK: Int = 1;
+const SEC_ACCESS_WHEN_PASSCODE_SET: Int = 2;
+
+// Platforms whose keystore the adapter reports. The model never
+// assumes one platform's semantics on the other.
+const SEC_PLATFORM_UNKNOWN: Int = 0;
+const SEC_PLATFORM_ANDROID: Int = 1;
+const SEC_PLATFORM_IOS: Int = 2;
 
 const SEC_MAX_SETTINGS_VALUE: Int = 4096;
 const SEC_MAX_FILE_BYTES: Int = 1048576;
 const SEC_MAX_SECRET_BYTES: Int = 65536;
 const SEC_MAX_ENTRIES: Int = 1024;
+// Per-entry caps alone allowed 1024 x 1 MiB of "private files"
+// and 1024 x 64 KiB of secrets; totals are bounded too.
+const SEC_MAX_TOTAL_FILE_BYTES: Int = 16777216;
+const SEC_MAX_TOTAL_SECRET_BYTES: Int = 1048576;
 const SEC_UNLOCK_IDLE_SECONDS: Int = 300;
 const SEC_MAX_UNLOCK_FAILURES: Int = 5;
 
@@ -78,7 +107,11 @@ fn sec_lower(s: &String) -> String {
     return out;
 }
 // Keys/names: 1..128 printable chars, no whitespace, no '=',
-// no ".." segment (file names stay inside the compartment).
+// no backslash, and no path trickery: a leading/trailing slash,
+// an empty segment ("a//b"), a "." segment or any ".." made
+// "/etc/passwd" and "a/./b" valid file names before. File names
+// stay inside the compartment, lexically at least; the adapter
+// must still not follow symlinks out of it.
 fn sec_key_valid(key: &String) -> Bool {
     if key.len() == 0 || key.len() > 128 {
         return false;
@@ -86,14 +119,29 @@ fn sec_key_valid(key: &String) -> Bool {
     if key == "." || key == ".." {
         return false;
     }
+    if key.byte_at(0) == 47
+        || key.byte_at(key.len() - 1) == 47 {
+        return false;
+    }
     var i = 0;
     while i < key.len() {
         let b = key.byte_at(i);
-        if b <= 32 || b == 127 || b == 61 {
+        if b <= 32 || b == 127 || b == 61 || b == 92 {
             return false;
         }
         if b == 46 && i + 1 < key.len()
             && key.byte_at(i + 1) == 46 {
+            return false;
+        }
+        if b == 47 && i + 1 < key.len()
+            && key.byte_at(i + 1) == 47 {
+            return false;
+        }
+        // A "." as a whole path segment.
+        if b == 46
+            && (i == 0 || key.byte_at(i - 1) == 47)
+            && (i + 1 == key.len()
+                || key.byte_at(i + 1) == 47) {
             return false;
         }
         i = i + 1;
@@ -101,13 +149,73 @@ fn sec_key_valid(key: &String) -> Bool {
     return true;
 }
 // Does this key name look like it holds a secret? Whole-word
-// style check on separators so "tokenizer" and "monkey" pass
-// but "api_token", "password", "client-secret" do not.
+// style check so "tokenizer", "monkey" and "keyboard" pass but
+// "api_token", "password" and "client-secret" do not. CamelCase
+// is split too: "authToken", "privateKey" and "APIKey" used to
+// walk straight past the separator-only check into plain
+// settings, as did the fused forms "apikey"/"secretkey".
+fn sec_word_sensitive(word: &String) -> Bool {
+    // Trailing digits do not disguise a word ("token2").
+    var end = word.len();
+    while end > 0 {
+        let b = word.byte_at(end - 1);
+        if b >= 48 && b <= 57 {
+            end = end - 1;
+        } else {
+            end = 0 - end;
+        }
+    }
+    if end < 0 {
+        end = 0 - end;
+    }
+    let w = word.slice(0, end);
+    return w == "password" || w == "passwd" || w == "pwd"
+        || w == "passphrase" || w == "secret" || w == "token"
+        || w == "key" || w == "pin" || w == "otp"
+        || w == "credential" || w == "credentials"
+        || w == "private" || w == "auth" || w == "bearer"
+        || w == "cookie" || w == "session" || w == "apikey"
+        || w == "secretkey" || w == "privatekey"
+        || w == "accesstoken" || w == "refreshtoken"
+        || w == "authtoken" || w == "clientsecret";
+}
 fn sec_key_looks_sensitive(key: &String) -> Bool {
-    let lower = sec_lower(key);
+    // Normalise: lower-case, with '_' inserted at camelCase
+    // boundaries ("authToken" -> "auth_token",
+    // "APIKey" -> "api_key").
+    var lower = "";
+    var i = 0;
+    while i < key.len() {
+        let b = key.byte_at(i);
+        if b >= 65 && b <= 90 {
+            var boundary = false;
+            if i > 0 {
+                let prev = key.byte_at(i - 1);
+                if (prev >= 97 && prev <= 122)
+                    || (prev >= 48 && prev <= 57) {
+                    boundary = true;
+                }
+                if prev >= 65 && prev <= 90
+                    && i + 1 < key.len() {
+                    let next = key.byte_at(i + 1);
+                    if next >= 97 && next <= 122 {
+                        boundary = true;
+                    }
+                }
+            }
+            if boundary {
+                lower += "_";
+            }
+            let letters = "abcdefghijklmnopqrstuvwxyz";
+            lower += letters.slice(b - 65, b - 64);
+        } else {
+            lower += key.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
     var words: List<String> = [];
     var start = 0;
-    var i = 0;
+    i = 0;
     while i <= lower.len() {
         if i == lower.len() || lower.byte_at(i) == 95
             || lower.byte_at(i) == 45
@@ -122,11 +230,7 @@ fn sec_key_looks_sensitive(key: &String) -> Bool {
     }
     var j = 0;
     while j < words.len() {
-        let w = &words[j];
-        if w == "password" || w == "passwd" || w == "secret"
-            || w == "token" || w == "key" || w == "pin"
-            || w == "otp" || w == "credential"
-            || w == "credentials" || w == "private" {
+        if sec_word_sensitive(&words[j]) {
             return true;
         }
         j = j + 1;
@@ -202,14 +306,24 @@ fn sec_vault_new(salt: &String) -> SecVault {
 }
 fn sec_tag(vault: &SecVault, key: &String,
            value: &String) -> String {
-    let material = vault.salt + ":" + key + ":" + value;
+    // Length-prefixed fields: plain "salt:key:value" let
+    // key="a:b",value="c" and key="a",value="b:c" produce the
+    // identical tag material, so a tag was not bound to the
+    // key it claimed to protect.
+    let material = "yevsec-tag-v2:"
+        + to_string(vault.salt.len()) + ":" + vault.salt
+        + ":" + to_string(key.len()) + ":" + key
+        + ":" + to_string(value.len()) + ":" + value;
     return sha256_hex(&material);
 }
 
 // ---- lock state ----
 
 fn sec_is_unlocked(vault: &SecVault, now: Int) -> Bool {
-    return vault.unlocked
+    // A regressed clock (now before last activity) used to
+    // satisfy the idle check with a negative difference and
+    // report the vault unlocked in the past.
+    return vault.unlocked && now >= vault.last_activity
         && now - vault.last_activity <= SEC_UNLOCK_IDLE_SECONDS;
 }
 // Adapter reports the OS unlock verdict. `verified` true opens
@@ -222,17 +336,22 @@ fn sec_unlock(vault: &mut SecVault, verified: Bool,
         return SEC_ERR_LOCKOUT;
     }
     if !verified {
+        // A failed (re-)authentication locks the vault now;
+        // it used to stay unlocked through four failures.
+        vault.unlocked = false;
         vault.unlock_failures = vault.unlock_failures + 1;
         if vault.unlock_failures >= SEC_MAX_UNLOCK_FAILURES {
             vault.lockout_count = vault.lockout_count + 1;
             var delay = 60;
             var i = 1;
-            while i < vault.lockout_count {
+            // Capped loop: the count grows for the vault's
+            // whole life, the delay does not need it walked.
+            while i < vault.lockout_count && delay < 1800 {
                 delay = delay * 2;
-                if delay > 1800 {
-                    delay = 1800;
-                }
                 i = i + 1;
+            }
+            if delay > 1800 {
+                delay = 1800;
             }
             vault.lockout_until = now + delay;
             vault.unlock_failures = 0;
@@ -244,6 +363,9 @@ fn sec_unlock(vault: &mut SecVault, verified: Bool,
     vault.unlocked = true;
     vault.last_activity = now;
     vault.unlock_failures = 0;
+    // A genuine unlock resets lockout escalation; before, the
+    // delay kept doubling across successful unlocks forever.
+    vault.lockout_count = 0;
     return SEC_OK;
 }
 fn sec_lock(vault: &mut SecVault) -> Unit {
@@ -259,6 +381,12 @@ fn sec_lockout_remaining(vault: &SecVault, now: Int) -> Int {
 fn sec_require_unlocked(vault: &mut SecVault,
                         now: Int) -> Int {
     if !vault.unlocked {
+        return SEC_ERR_LOCKED;
+    }
+    if now < vault.last_activity {
+        // Regressed clock: lock rather than refresh activity
+        // into the past and extend the session.
+        vault.unlocked = false;
         return SEC_ERR_LOCKED;
     }
     if now - vault.last_activity > SEC_UNLOCK_IDLE_SECONDS {
@@ -365,6 +493,14 @@ fn sec_files_put(vault: &mut SecVault, name: &String,
         return SEC_ERR_TOO_BIG;
     }
     let at = sec_file_index(vault, name);
+    var old_bytes = 0;
+    if at >= 0 {
+        old_bytes = vault.files[at].content.len();
+    }
+    if sec_files_total_bytes(vault) - old_bytes
+        + content.len() > SEC_MAX_TOTAL_FILE_BYTES {
+        return SEC_ERR_TOO_BIG;
+    }
     if at >= 0 {
         vault.files[at].content = sec_copy(content);
         vault.files[at].updated_at = now;
@@ -461,8 +597,16 @@ fn sec_secret_put(vault: &mut SecVault, key: &String,
     if expires_at != 0 && expires_at <= now {
         return SEC_ERR_EXPIRED;
     }
-    let tag = sec_tag(vault, key, value);
     let at = sec_secret_index(vault, key);
+    var old_bytes = 0;
+    if at >= 0 {
+        old_bytes = vault.secrets[at].value.len();
+    }
+    if sec_secrets_total_bytes(vault) - old_bytes
+        + value.len() > SEC_MAX_TOTAL_SECRET_BYTES {
+        return SEC_ERR_TOO_BIG;
+    }
+    let tag = sec_tag(vault, key, value);
     if at >= 0 {
         vault.secrets[at].value = sec_copy(value);
         vault.secrets[at].tag = sec_copy(&tag);
@@ -582,7 +726,15 @@ fn sec_secret_names(vault: &mut SecVault,
     }
     return out;
 }
+// Version is metadata about a secret's existence, so it is
+// gated like the names list: -1 while locked, exactly as for a
+// missing key. (It used to answer while locked, contradicting
+// sec_secret_names.) Use sec_secret_metadata for the full
+// idle-aware gated view.
 fn sec_secret_version(vault: &SecVault, key: &String) -> Int {
+    if !vault.unlocked {
+        return 0 - 1;
+    }
     let at = sec_secret_index(vault, key);
     if at < 0 {
         return 0 - 1;
@@ -694,20 +846,48 @@ fn sec_diagnostics(vault: &SecVault, now: Int) -> String {
 // A tampered or truncated snapshot is rejected whole and the
 // vault is left untouched.
 
-fn sec_snapshot_export(vault: &SecVault) -> String {
-    var out = "YEVSEC1\n";
+// Entries whose name looks sensitive are excluded from the
+// snapshot (backup exclusion): a file called "credentials.json"
+// in the files compartment used to be exported in the clear
+// even though secrets proper never are. The exclusion is
+// countable via sec_snapshot_excluded_count so it is a visible
+// decision, not silent data loss.
+fn sec_snapshot_excluded_count(vault: &SecVault) -> Int {
+    var n = 0;
     var i = 0;
     while i < vault.settings.len() {
-        out += "S " + base64_encode(&vault.settings[i].key)
-            + " " + base64_encode(&vault.settings[i].value)
-            + "\n";
+        if sec_key_looks_sensitive(&vault.settings[i].key) {
+            n = n + 1;
+        }
         i = i + 1;
     }
     var j = 0;
     while j < vault.files.len() {
-        out += "F " + base64_encode(&vault.files[j].name)
-            + " " + base64_encode(&vault.files[j].content)
-            + "\n";
+        if sec_key_looks_sensitive(&vault.files[j].name) {
+            n = n + 1;
+        }
+        j = j + 1;
+    }
+    return n;
+}
+fn sec_snapshot_export(vault: &SecVault) -> String {
+    var out = "YEVSEC1\n";
+    var i = 0;
+    while i < vault.settings.len() {
+        if !sec_key_looks_sensitive(&vault.settings[i].key) {
+            out += "S " + base64_encode(&vault.settings[i].key)
+                + " " + base64_encode(&vault.settings[i].value)
+                + "\n";
+        }
+        i = i + 1;
+    }
+    var j = 0;
+    while j < vault.files.len() {
+        if !sec_key_looks_sensitive(&vault.files[j].name) {
+            out += "F " + base64_encode(&vault.files[j].name)
+                + " " + base64_encode(&vault.files[j].content)
+                + "\n";
+        }
         j = j + 1;
     }
     let checksum = sha256_hex(&out);
@@ -803,8 +983,27 @@ fn sec_snapshot_import(vault: &mut SecVault,
         if !decoded || !sec_key_valid(&key) {
             return SEC_ERR_TAMPERED_SNAPSHOT;
         }
+        // A snapshot must not smuggle a secret-named entry into
+        // plain settings/files (export excludes them, so one
+        // arriving here was crafted), nor duplicate a key --
+        // duplicates made get/delete disagree about which copy
+        // was real.
+        if sec_key_looks_sensitive(&key) {
+            return SEC_ERR_TAMPERED_SNAPSHOT;
+        }
         if parts[0] == "S" {
             if value.len() > SEC_MAX_SETTINGS_VALUE {
+                return SEC_ERR_TAMPERED_SNAPSHOT;
+            }
+            var dup = false;
+            var d = 0;
+            while d < new_settings.len() {
+                if new_settings[d].key == &key {
+                    dup = true;
+                }
+                d = d + 1;
+            }
+            if dup {
                 return SEC_ERR_TAMPERED_SNAPSHOT;
             }
             new_settings.push(SecSetting {
@@ -813,6 +1012,19 @@ fn sec_snapshot_import(vault: &mut SecVault,
             });
         } else if parts[0] == "F" {
             if value.len() > SEC_MAX_FILE_BYTES {
+                return SEC_ERR_TAMPERED_SNAPSHOT;
+            }
+            var dup_file = false;
+            var total = value.len();
+            var d = 0;
+            while d < new_files.len() {
+                if new_files[d].name == &key {
+                    dup_file = true;
+                }
+                total = total + new_files[d].content.len();
+                d = d + 1;
+            }
+            if dup_file || total > SEC_MAX_TOTAL_FILE_BYTES {
                 return SEC_ERR_TAMPERED_SNAPSHOT;
             }
             new_files.push(SecFile {
@@ -866,6 +1078,21 @@ fn sec_error_name(code: Int) -> String {
     }
     if code == SEC_ERR_TAMPERED_SNAPSHOT {
         return "tampered-snapshot";
+    }
+    if code == SEC_ERR_AUTH_REQUIRED {
+        return "auth-required";
+    }
+    if code == SEC_ERR_AUTH_UNAVAILABLE {
+        return "auth-unavailable";
+    }
+    if code == SEC_ERR_INVALIDATED {
+        return "invalidated";
+    }
+    if code == SEC_ERR_KEYSTORE_UNAVAILABLE {
+        return "keystore-unavailable";
+    }
+    if code == SEC_ERR_POLICY_DENIED {
+        return "policy-denied";
     }
     return "invalid";
 }
@@ -961,6 +1188,12 @@ fn sec_constant_time_equal(a: &String, b: &String) -> Bool {
 fn sec_secret_rotate(vault: &mut SecVault, key: &String,
                      new_value: &String, now: Int,
                      expires_at: Int) -> Int {
+    // Gate first: checking existence before the lock leaked
+    // which keys exist to a locked caller (NOT_FOUND vs LOCKED).
+    let gate = sec_require_unlocked(vault, now);
+    if gate != SEC_OK {
+        return gate;
+    }
     if sec_secret_index(vault, key) < 0 {
         return SEC_ERR_NOT_FOUND;
     }
@@ -970,6 +1203,9 @@ fn sec_secret_rotate(vault: &mut SecVault, key: &String,
 // expired ones count too); 0-expiry (never) is excluded.
 fn sec_expiring_within(vault: &SecVault, now: Int,
                        window_s: Int) -> Int {
+    if window_s < 0 {
+        return 0 - 1;
+    }
     var n = 0;
     var i = 0;
     while i < vault.secrets.len() {
@@ -978,4 +1214,796 @@ fn sec_expiring_within(vault: &SecVault, now: Int,
         i = i + 1;
     }
     return n;
+}
+
+// ---- wave 11: access policy, keystore abstraction, backup ----
+// Mobile Extensions 7.2 + 10.1 and competitor parity (Android
+// Keystore/EncryptedFile, iOS Keychain/Data Protection). This
+// layer still invents no cryptography: it names the platform
+// mechanism and the access policy, decides whether an access
+// may proceed given adapter-reported device state, and refuses
+// with the explicit outcome the platform would report. The
+// adapter owns keys, ciphers and biometric prompts.
+
+struct SecAccessPolicy {
+    access_class: Int,
+    this_device_only: Bool,
+    backup_excluded: Bool,
+    biometric_required: Bool,
+    // 0 = none, 1 = weak (Class 2), 2 = strong (Class 3 /
+    // Face ID / Touch ID), matching std/biometric.yev.
+    biometric_strength: Int,
+    device_credential_allowed: Bool,
+    // Seconds a successful authentication stays valid for this
+    // secret; 0 = authenticate on every use (Android
+    // setUserAuthenticationValidityDurationSeconds(0) /
+    // iOS per-use ACL).
+    auth_validity_seconds: Int,
+    invalidate_on_enrollment_change: Bool,
+    hardware_backed_required: Bool,
+    key_alias: String
+}
+// Strict default: when-unlocked, this-device-only, excluded
+// from backup, invalidated when biometrics enrollment changes.
+fn sec_policy_new(key_alias: &String) -> SecAccessPolicy {
+    return SecAccessPolicy {
+        access_class: SEC_ACCESS_WHEN_UNLOCKED,
+        this_device_only: true,
+        backup_excluded: true,
+        biometric_required: false,
+        biometric_strength: 0,
+        device_credential_allowed: true,
+        auth_validity_seconds: 0,
+        invalidate_on_enrollment_change: true,
+        hardware_backed_required: false,
+        key_alias: sec_copy(key_alias)
+    };
+}
+fn sec_policy_clone(p: &SecAccessPolicy) -> SecAccessPolicy {
+    return SecAccessPolicy {
+        access_class: p.access_class,
+        this_device_only: p.this_device_only,
+        backup_excluded: p.backup_excluded,
+        biometric_required: p.biometric_required,
+        biometric_strength: p.biometric_strength,
+        device_credential_allowed: p.device_credential_allowed,
+        auth_validity_seconds: p.auth_validity_seconds,
+        invalidate_on_enrollment_change:
+            p.invalidate_on_enrollment_change,
+        hardware_backed_required: p.hardware_backed_required,
+        key_alias: sec_copy(&p.key_alias)
+    };
+}
+// "" when valid, else the reason. Contradictions are refused
+// up front, not discovered at first use on a user's phone.
+fn sec_policy_error(p: &SecAccessPolicy) -> String {
+    if p.access_class < SEC_ACCESS_WHEN_UNLOCKED
+        || p.access_class > SEC_ACCESS_WHEN_PASSCODE_SET {
+        return "bad-access-class";
+    }
+    if p.biometric_strength < 0 || p.biometric_strength > 2 {
+        return "bad-biometric-strength";
+    }
+    if p.biometric_required && p.biometric_strength == 0 {
+        return "biometric-required-without-strength";
+    }
+    if !p.biometric_required && p.biometric_strength != 0 {
+        return "biometric-strength-without-requirement";
+    }
+    if p.auth_validity_seconds < 0
+        || p.auth_validity_seconds > 86400 {
+        return "bad-auth-validity";
+    }
+    if p.auth_validity_seconds > 0 && !p.biometric_required
+        && !p.device_credential_allowed {
+        return "auth-validity-without-auth";
+    }
+    if !sec_key_valid(&p.key_alias) {
+        return "bad-key-alias";
+    }
+    // WhenPasscodeSetThisDeviceOnly semantics: the item dies
+    // with the passcode and never leaves the device, so asking
+    // for backup inclusion or device transfer is incoherent.
+    if p.access_class == SEC_ACCESS_WHEN_PASSCODE_SET
+        && (!p.this_device_only || !p.backup_excluded) {
+        return "passcode-set-must-be-this-device-only";
+    }
+    return "";
+}
+fn sec_policy_valid(p: &SecAccessPolicy) -> Bool {
+    return sec_policy_error(p).len() == 0;
+}
+fn sec_access_class_name(access_class: Int) -> String {
+    if access_class == SEC_ACCESS_WHEN_UNLOCKED {
+        return "when-unlocked";
+    }
+    if access_class == SEC_ACCESS_AFTER_FIRST_UNLOCK {
+        return "after-first-unlock";
+    }
+    if access_class == SEC_ACCESS_WHEN_PASSCODE_SET {
+        return "when-passcode-set-this-device-only";
+    }
+    return "invalid";
+}
+fn sec_compartment_name(compartment: Int) -> String {
+    if compartment == SEC_COMPARTMENT_SETTINGS {
+        return "settings";
+    }
+    if compartment == SEC_COMPARTMENT_FILES {
+        return "files";
+    }
+    if compartment == SEC_COMPARTMENT_SECRETS {
+        return "secrets";
+    }
+    return "invalid";
+}
+// Where should this key live? A sensitive-looking name always
+// belongs in secrets whatever the caller declared; that is the
+// 7.2 separation rule as a decision the app can ask for first.
+fn sec_recommended_compartment(key: &String,
+                                declared: Int) -> Int {
+    if sec_key_looks_sensitive(key) {
+        return SEC_COMPARTMENT_SECRETS;
+    }
+    if declared < SEC_COMPARTMENT_SETTINGS
+        || declared > SEC_COMPARTMENT_SECRETS {
+        return SEC_COMPARTMENT_SETTINGS;
+    }
+    return declared;
+}
+
+struct SecDeviceState {
+    platform: Int,
+    keystore_available: Bool,
+    device_unlocked: Bool,
+    first_unlock_done: Bool,
+    passcode_set: Bool,
+    biometric_enrolled: Bool,
+    biometric_strength: Int,
+    hardware_backed_available: Bool,
+    // Android StrongBox / iOS Secure Enclave.
+    secure_element_available: Bool,
+    enrollment_version: Int
+}
+fn sec_device_new(platform: Int) -> SecDeviceState {
+    return SecDeviceState {
+        platform: platform,
+        keystore_available: false,
+        device_unlocked: false,
+        first_unlock_done: false,
+        passcode_set: false,
+        biometric_enrolled: false,
+        biometric_strength: 0,
+        hardware_backed_available: false,
+        secure_element_available: false,
+        enrollment_version: 0
+    };
+}
+// Decide one access. `last_auth_at` is when the adapter last
+// reported a successful user authentication for this secret
+// (0 = never / not in this session), and
+// `enrollment_version_at_store` is the enrollment counter when
+// the secret was stored. Outcomes are the platform's own
+// distinctions: locked vs prompt-needed vs prompt-impossible
+// vs key-invalidated vs keystore-absent.
+fn sec_policy_decision(p: &SecAccessPolicy,
+                       device: &SecDeviceState, now: Int,
+                       last_auth_at: Int,
+                       enrollment_version_at_store: Int) -> Int {
+    if !sec_policy_valid(p) {
+        return SEC_ERR_POLICY_DENIED;
+    }
+    if device.platform != SEC_PLATFORM_ANDROID
+        && device.platform != SEC_PLATFORM_IOS {
+        return SEC_ERR_KEYSTORE_UNAVAILABLE;
+    }
+    if !device.keystore_available {
+        return SEC_ERR_KEYSTORE_UNAVAILABLE;
+    }
+    if p.hardware_backed_required
+        && !device.hardware_backed_available {
+        return SEC_ERR_KEYSTORE_UNAVAILABLE;
+    }
+    if p.invalidate_on_enrollment_change
+        && device.enrollment_version
+            != enrollment_version_at_store {
+        return SEC_ERR_INVALIDATED;
+    }
+    if p.access_class == SEC_ACCESS_WHEN_PASSCODE_SET
+        && !device.passcode_set {
+        return SEC_ERR_INVALIDATED;
+    }
+    if p.access_class == SEC_ACCESS_WHEN_UNLOCKED
+        && !device.device_unlocked {
+        return SEC_ERR_LOCKED;
+    }
+    if p.access_class == SEC_ACCESS_AFTER_FIRST_UNLOCK
+        && !device.first_unlock_done {
+        return SEC_ERR_LOCKED;
+    }
+    if p.biometric_required {
+        if !device.biometric_enrolled
+            || device.biometric_strength
+                < p.biometric_strength {
+            // A device-credential fallback may still save the
+            // flow; without one the prompt cannot even run.
+            if p.device_credential_allowed
+                && device.passcode_set {
+                // fall through to the freshness check
+            } else {
+                return SEC_ERR_AUTH_UNAVAILABLE;
+            }
+        }
+        if last_auth_at <= 0 || now < last_auth_at {
+            return SEC_ERR_AUTH_REQUIRED;
+        }
+        if p.auth_validity_seconds == 0 {
+            // Per-use authentication: only an authentication
+            // at this very moment counts.
+            if last_auth_at != now {
+                return SEC_ERR_AUTH_REQUIRED;
+            }
+        } else if now - last_auth_at
+            > p.auth_validity_seconds {
+            return SEC_ERR_AUTH_REQUIRED;
+        }
+    }
+    return SEC_OK;
+}
+// Backup/transfer inclusion. Secrets travel only when the
+// policy explicitly allows both backup and leaving the device
+// (the iOS ThisDeviceOnly rule); settings/files follow the
+// backup-exclusion flag alone.
+fn sec_backup_included(p: &SecAccessPolicy,
+                       compartment: Int) -> Bool {
+    if !sec_policy_valid(p) {
+        return false;
+    }
+    if compartment == SEC_COMPARTMENT_SECRETS {
+        return !p.backup_excluded && !p.this_device_only;
+    }
+    if compartment == SEC_COMPARTMENT_SETTINGS
+        || compartment == SEC_COMPARTMENT_FILES {
+        return !p.backup_excluded;
+    }
+    return false;
+}
+
+// The adapter's keystore, described -- never implemented here.
+// Algorithm names are an allowlist of platform mechanisms so a
+// home-made cipher name cannot be dressed up as a keystore.
+struct SecKeystoreInfo {
+    platform: Int,
+    hardware_backed: Bool,
+    secure_element: Bool,
+    key_alias: String,
+    algorithm: String
+}
+fn sec_algorithm_allowed(algorithm: &String) -> Bool {
+    return algorithm == "AES-256-GCM"
+        || algorithm == "AES256-GCM-HKDF-4KB"
+        || algorithm == "ChaCha20-Poly1305"
+        || algorithm == "EC-P256-SECURE-ENCLAVE"
+        || algorithm == "RSA-2048-OAEP";
+}
+fn sec_keystore_error(info: &SecKeystoreInfo) -> String {
+    if info.platform != SEC_PLATFORM_ANDROID
+        && info.platform != SEC_PLATFORM_IOS {
+        return "bad-platform";
+    }
+    if !sec_key_valid(&info.key_alias) {
+        return "bad-key-alias";
+    }
+    if !sec_algorithm_allowed(&info.algorithm) {
+        return "algorithm-not-a-platform-mechanism";
+    }
+    if info.secure_element && !info.hardware_backed {
+        return "secure-element-without-hardware-backing";
+    }
+    if info.algorithm == "EC-P256-SECURE-ENCLAVE"
+        && !info.secure_element {
+        return "secure-enclave-key-without-secure-element";
+    }
+    return "";
+}
+fn sec_keystore_meets_policy(p: &SecAccessPolicy,
+                             info: &SecKeystoreInfo) -> Bool {
+    if !sec_policy_valid(p)
+        || sec_keystore_error(info).len() > 0 {
+        return false;
+    }
+    if info.key_alias != &p.key_alias {
+        return false;
+    }
+    if p.hardware_backed_required && !info.hardware_backed {
+        return false;
+    }
+    return true;
+}
+
+// ---- redaction for logs/diagnostics (10.1, 11.2) ----
+// The value shown for a key in any log line: secret-compartment
+// and sensitive-named values are always "[redacted]".
+fn sec_redacted_value(compartment: Int, key: &String,
+                      value: &String) -> String {
+    if compartment == SEC_COMPARTMENT_SECRETS
+        || sec_key_looks_sensitive(key) {
+        return "[redacted]";
+    }
+    return sec_copy(value);
+}
+// Redact "name=value" pairs inside a log line when the name
+// looks sensitive. Other text passes through unchanged; this
+// is a safety net for adapter logs, not a parser.
+fn sec_redact_log_line(line: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < line.len() {
+        var word_end = i;
+        var scanning = true;
+        while scanning && word_end < line.len() {
+            let b = line.byte_at(word_end);
+            let word_byte = (b >= 97 && b <= 122)
+                || (b >= 65 && b <= 90)
+                || (b >= 48 && b <= 57) || b == 95 || b == 45;
+            if word_byte {
+                word_end = word_end + 1;
+            } else {
+                scanning = false;
+            }
+        }
+        if word_end > i && word_end < line.len()
+            && line.byte_at(word_end) == 61 {
+            let name = line.slice(i, word_end);
+            if sec_key_looks_sensitive(&name) {
+                out += name + "=[redacted]";
+                i = word_end + 1;
+                while i < line.len()
+                    && line.byte_at(i) > 32
+                    && line.byte_at(i) != 44
+                    && line.byte_at(i) != 59 {
+                    i = i + 1;
+                }
+            } else {
+                out += line.slice(i, word_end + 1);
+                i = word_end + 1;
+            }
+        } else if word_end > i {
+            out += line.slice(i, word_end);
+            i = word_end;
+        } else {
+            out += line.slice(i, i + 1);
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+// ---- typed settings (SharedPreferences/DataStore parity) ----
+struct SecIntResult {
+    ok: Bool,
+    error: Int,
+    value: Int
+}
+fn sec_settings_put_int(vault: &mut SecVault, key: &String,
+                        value: Int) -> Int {
+    return sec_settings_put(vault, key, &to_string(value));
+}
+fn sec_settings_put_bool(vault: &mut SecVault, key: &String,
+                         value: Bool) -> Int {
+    if value {
+        return sec_settings_put(vault, key, &"true");
+    }
+    return sec_settings_put(vault, key, &"false");
+}
+// Missing and malformed are different outcomes; a defaulting
+// getter that conflates them hides corrupted preferences.
+fn sec_settings_get_int(vault: &SecVault,
+                        key: &String) -> SecIntResult {
+    let at = sec_setting_index(vault, key);
+    if at < 0 {
+        return SecIntResult {
+            ok: false, error: SEC_ERR_NOT_FOUND, value: 0
+        };
+    }
+    let text = &vault.settings[at].value;
+    var i = 0;
+    var negative = false;
+    if text.len() > 0 && text.byte_at(0) == 45 {
+        negative = true;
+        i = 1;
+    }
+    if i >= text.len() {
+        return SecIntResult {
+            ok: false, error: SEC_ERR_BAD_INPUT, value: 0
+        };
+    }
+    var value = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b < 48 || b > 57 {
+            return SecIntResult {
+                ok: false, error: SEC_ERR_BAD_INPUT, value: 0
+            };
+        }
+        if value > 922337203685477580
+            || (value == 922337203685477580 && b - 48 > 7) {
+            return SecIntResult {
+                ok: false, error: SEC_ERR_BAD_INPUT, value: 0
+            };
+        }
+        value = value * 10 + (b - 48);
+        i = i + 1;
+    }
+    if negative {
+        value = 0 - value;
+    }
+    return SecIntResult { ok: true, error: SEC_OK, value: value };
+}
+struct SecBoolResult {
+    ok: Bool,
+    error: Int,
+    value: Bool
+}
+fn sec_settings_get_bool(vault: &SecVault,
+                         key: &String) -> SecBoolResult {
+    let at = sec_setting_index(vault, key);
+    if at < 0 {
+        return SecBoolResult {
+            ok: false, error: SEC_ERR_NOT_FOUND, value: false
+        };
+    }
+    let text = &vault.settings[at].value;
+    if text == "true" {
+        return SecBoolResult {
+            ok: true, error: SEC_OK, value: true
+        };
+    }
+    if text == "false" {
+        return SecBoolResult {
+            ok: true, error: SEC_OK, value: false
+        };
+    }
+    return SecBoolResult {
+        ok: false, error: SEC_ERR_BAD_INPUT, value: false
+    };
+}
+
+// ---- files metadata / rename, secrets metadata / wipe ----
+struct SecFileInfo {
+    found: Bool,
+    size: Int,
+    updated_at: Int
+}
+fn sec_files_info(vault: &SecVault,
+                  name: &String) -> SecFileInfo {
+    let at = sec_file_index(vault, name);
+    if at < 0 {
+        return SecFileInfo {
+            found: false, size: 0, updated_at: 0
+        };
+    }
+    return SecFileInfo {
+        found: true,
+        size: vault.files[at].content.len(),
+        updated_at: vault.files[at].updated_at
+    };
+}
+// Rename refuses to overwrite an existing name (no silent loss).
+fn sec_files_rename(vault: &mut SecVault, from: &String,
+                    to: &String, now: Int) -> Int {
+    if !sec_key_valid(to) {
+        return SEC_ERR_BAD_KEY;
+    }
+    let at = sec_file_index(vault, from);
+    if at < 0 {
+        return SEC_ERR_NOT_FOUND;
+    }
+    if sec_file_index(vault, to) >= 0 {
+        return SEC_ERR_BAD_INPUT;
+    }
+    vault.files[at].name = sec_copy(to);
+    vault.files[at].updated_at = now;
+    return SEC_OK;
+}
+fn sec_secrets_total_bytes(vault: &SecVault) -> Int {
+    var total = 0;
+    var i = 0;
+    while i < vault.secrets.len() {
+        total = total + vault.secrets[i].value.len();
+        i = i + 1;
+    }
+    return total;
+}
+fn sec_vault_salt_ok(vault: &SecVault) -> Bool {
+    // The adapter supplies a per-vault random salt; an empty or
+    // trivial one scopes integrity tags to nothing.
+    return vault.salt.len() >= 16;
+}
+fn sec_unlock_remaining(vault: &SecVault, now: Int) -> Int {
+    if !sec_is_unlocked(vault, now) {
+        return 0;
+    }
+    return SEC_UNLOCK_IDLE_SECONDS
+        - (now - vault.last_activity);
+}
+struct SecSecretMetadata {
+    ok: Bool,
+    error: Int,
+    version: Int,
+    created_at: Int,
+    expires_at: Int,
+    access_count: Int,
+    last_access: Int,
+    expired: Bool
+}
+// Gated metadata without the value: version/age/expiry for
+// rotation decisions, never the secret itself.
+fn sec_secret_metadata(vault: &mut SecVault, key: &String,
+                       now: Int) -> SecSecretMetadata {
+    let gate = sec_require_unlocked(vault, now);
+    if gate != SEC_OK {
+        return SecSecretMetadata {
+            ok: false, error: gate, version: 0, created_at: 0,
+            expires_at: 0, access_count: 0, last_access: 0,
+            expired: false
+        };
+    }
+    let at = sec_secret_index(vault, key);
+    if at < 0 {
+        return SecSecretMetadata {
+            ok: false, error: SEC_ERR_NOT_FOUND, version: 0,
+            created_at: 0, expires_at: 0, access_count: 0,
+            last_access: 0, expired: false
+        };
+    }
+    let s = &vault.secrets[at];
+    return SecSecretMetadata {
+        ok: true,
+        error: SEC_OK,
+        version: s.version,
+        created_at: s.created_at,
+        expires_at: s.expires_at,
+        access_count: s.access_count,
+        last_access: s.last_access,
+        expired: s.expires_at != 0 && now >= s.expires_at
+    };
+}
+// Should this secret be rotated? Age beyond max_age_seconds
+// (<= 0 = no age rule) or expiry inside the warning window.
+fn sec_secret_needs_rotation(vault: &mut SecVault,
+                             key: &String, now: Int,
+                             max_age_seconds: Int,
+                             warn_window_seconds: Int) -> Bool {
+    let meta = sec_secret_metadata(vault, key, now);
+    if !meta.ok {
+        return false;
+    }
+    if meta.expired {
+        return true;
+    }
+    if max_age_seconds > 0
+        && now - meta.created_at > max_age_seconds {
+        return true;
+    }
+    if warn_window_seconds >= 0 && meta.expires_at != 0
+        && meta.expires_at - now <= warn_window_seconds {
+        return true;
+    }
+    return false;
+}
+// Count of secrets whose integrity tag does not verify.
+// Gated: the answer is an oracle about stored material.
+// Returns -1 when locked.
+fn sec_verify_integrity(vault: &mut SecVault, now: Int) -> Int {
+    if sec_require_unlocked(vault, now) != SEC_OK {
+        return 0 - 1;
+    }
+    var bad = 0;
+    var i = 0;
+    while i < vault.secrets.len() {
+        let key = vault.secrets[i].key.slice(
+            0, vault.secrets[i].key.len());
+        let value = vault.secrets[i].value.slice(
+            0, vault.secrets[i].value.len());
+        let tag = vault.secrets[i].tag.slice(
+            0, vault.secrets[i].tag.len());
+        let expected = sec_tag(vault, &key, &value);
+        if !sec_tags_equal(&tag, &expected) {
+            bad = bad + 1;
+        }
+        i = i + 1;
+    }
+    return bad;
+}
+// Wipe paths for account deletion / key invalidation. Returns
+// how many secrets were destroyed; the vault locks. (In-memory
+// zeroization remains the adapter's duty, as the header says.)
+fn sec_wipe_secrets(vault: &mut SecVault) -> Int {
+    let n = vault.secrets.len();
+    var empty: List<SecSecret> = [];
+    vault.secrets = empty;
+    vault.unlocked = false;
+    return n;
+}
+fn sec_wipe_all(vault: &mut SecVault) -> Int {
+    let n = vault.settings.len() + vault.files.len()
+        + vault.secrets.len();
+    var no_settings: List<SecSetting> = [];
+    var no_files: List<SecFile> = [];
+    vault.settings = no_settings;
+    vault.files = no_files;
+    sec_wipe_secrets(vault);
+    return n;
+}
+
+// ---- per-secret policies, enforced on the managed path ----
+// The developer holds a vault plus this policy store. Storing
+// through sec_managed_secret_put records the policy and the
+// enrollment version; reading through sec_managed_secret_get
+// re-decides access against current device state first, so a
+// biometric enrollment change or a locked device is honoured
+// even though the vault session itself is unlocked.
+struct SecPolicyEntry {
+    key: String,
+    policy: SecAccessPolicy,
+    enrollment_version_at_store: Int,
+    stored_at: Int
+}
+struct SecPolicyStore {
+    entries: List<SecPolicyEntry>
+}
+fn sec_policy_store_new() -> SecPolicyStore {
+    return SecPolicyStore { entries: [] };
+}
+fn sec_policy_index(store: &SecPolicyStore,
+                    key: &String) -> Int {
+    var i = 0;
+    while i < store.entries.len() {
+        if store.entries[i].key == key {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn sec_policy_store_remove(store: &mut SecPolicyStore,
+                           key: &String) -> Bool {
+    let at = sec_policy_index(store, key);
+    if at < 0 {
+        return false;
+    }
+    var kept: List<SecPolicyEntry> = [];
+    var i = 0;
+    while i < store.entries.len() {
+        if i != at {
+            kept.push(SecPolicyEntry {
+                key: sec_copy(&store.entries[i].key),
+                policy: sec_policy_clone(
+                    &store.entries[i].policy),
+                enrollment_version_at_store:
+                    store.entries[i].enrollment_version_at_store,
+                stored_at: store.entries[i].stored_at
+            });
+        }
+        i = i + 1;
+    }
+    store.entries = kept;
+    return true;
+}
+fn sec_managed_secret_put(vault: &mut SecVault,
+                          store: &mut SecPolicyStore,
+                          device: &SecDeviceState,
+                          key: &String, value: &String,
+                          policy: &SecAccessPolicy, now: Int,
+                          expires_at: Int,
+                          last_auth_at: Int) -> Int {
+    let decision = sec_policy_decision(
+        policy, device, now, last_auth_at,
+        device.enrollment_version);
+    if decision != SEC_OK {
+        return decision;
+    }
+    let stored = sec_secret_put(vault, key, value, now,
+                                expires_at);
+    if stored != SEC_OK {
+        return stored;
+    }
+    let at = sec_policy_index(store, key);
+    if at >= 0 {
+        store.entries[at].policy = sec_policy_clone(policy);
+        store.entries[at].enrollment_version_at_store
+            = device.enrollment_version;
+        store.entries[at].stored_at = now;
+    } else {
+        store.entries.push(SecPolicyEntry {
+            key: sec_copy(key),
+            policy: sec_policy_clone(policy),
+            enrollment_version_at_store:
+                device.enrollment_version,
+            stored_at: now
+        });
+    }
+    return SEC_OK;
+}
+fn sec_managed_secret_get(vault: &mut SecVault,
+                          store: &mut SecPolicyStore,
+                          device: &SecDeviceState,
+                          key: &String, now: Int,
+                          last_auth_at: Int) -> SecSecretResult {
+    let at = sec_policy_index(store, key);
+    if at < 0 {
+        // No recorded policy: this secret was not stored on
+        // the managed path, so its access terms are unknown.
+        // Refuse rather than guess a permissive default.
+        return SecSecretResult {
+            ok: false, error: SEC_ERR_POLICY_DENIED, value: ""
+        };
+    }
+    let policy = sec_policy_clone(&store.entries[at].policy);
+    let stored_enrollment
+        = store.entries[at].enrollment_version_at_store;
+    let decision = sec_policy_decision(
+        &policy, device, now, last_auth_at, stored_enrollment);
+    if decision == SEC_ERR_INVALIDATED {
+        // The platform destroys such keys; mirror that: the
+        // secret and its policy are gone, not merely refused
+        // once. The caller must re-provision.
+        sec_secret_remove_at(vault,
+                             sec_secret_index(vault, key));
+        sec_policy_store_remove(store, key);
+        return SecSecretResult {
+            ok: false, error: SEC_ERR_INVALIDATED, value: ""
+        };
+    }
+    if decision != SEC_OK {
+        return SecSecretResult {
+            ok: false, error: decision, value: ""
+        };
+    }
+    return sec_secret_get(vault, key, now);
+}
+fn sec_managed_secret_delete(vault: &mut SecVault,
+                             store: &mut SecPolicyStore,
+                             key: &String, now: Int) -> Int {
+    let deleted = sec_secret_delete(vault, key, now);
+    if deleted == SEC_OK {
+        sec_policy_store_remove(store, key);
+    }
+    return deleted;
+}
+// The adapter reports a biometric enrollment change: lock the
+// vault immediately and report how many managed secrets are
+// invalidated by it (their next managed read destroys them).
+fn sec_on_enrollment_changed(vault: &mut SecVault,
+                             store: &SecPolicyStore,
+                             new_enrollment_version: Int) -> Int {
+    vault.unlocked = false;
+    var invalidated = 0;
+    var i = 0;
+    while i < store.entries.len() {
+        let entry_policy = &store.entries[i].policy;
+        if entry_policy.invalidate_on_enrollment_change
+            && store.entries[i].enrollment_version_at_store
+                != new_enrollment_version {
+            invalidated = invalidated + 1;
+        }
+        i = i + 1;
+    }
+    return invalidated;
+}
+// Keys whose policy excludes them from backup/transfer -- the
+// list a backup manifest must honour.
+fn sec_backup_excluded_keys(store: &SecPolicyStore)
+        -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < store.entries.len() {
+        if !sec_backup_included(&store.entries[i].policy,
+                                SEC_COMPARTMENT_SECRETS) {
+            out.push(sec_copy(&store.entries[i].key));
+        }
+        i = i + 1;
+    }
+    return out;
 }

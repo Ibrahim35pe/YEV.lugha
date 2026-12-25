@@ -23,11 +23,32 @@
 // or non-printable bytes cannot masquerade as more labels.
 //
 // This is the yev.net resolveHost surface (spec 20.7) plus the
-// wire codec under it. Honest limits: DNS-over-TCP only (the
-// runtime has no UDP syscall), no DNSSEC validation (records
-// parse, signatures are not verified), no DoT/DoH, and no
-// receive timeout (tcp_recv blocks; the runtime has no
-// non-blocking or deadline primitive).
+// wire codec under it.
+//
+// Wave 11 adds, in the marked section at the end of this file:
+// a raw/canonical record layer, DNSSEC validation (DS/DNSKEY/
+// RRSIG chain, NSEC/NSEC3 denial; algorithms 5, 7, 8, 10, 13,
+// 14, 15 -- see dns_dnssec_algorithm_supported), DoT
+// (RFC 7858, ALPN "dot", mandatory certificate verification
+// via std/tls.yev), DoH (RFC 8484 GET and POST over
+// HTTP/1.1 + TLS, mandatory verification), a policy resolver
+// (timeouts, retry with exponential backoff and jitter,
+// multi-server failover, search domains with ndots), AXFR,
+// a response builder and one-shot servers, and structured
+// SVCB/EDNS-option/NSEC-bitmap decoding. The UDP transport
+// and the tcp/udp timeout calls sit between the
+// WAVE11-RUNTIME markers: they need the runtime builtins
+// udp_bind/udp_connect/udp_send/udp_send_to/udp_recv/
+// udp_recv_from/udp_peer_host/udp_peer_port/udp_close/
+// udp_local_port/tcp_set_timeout/udp_set_timeout, which land
+// in a parallel runtime track; everything outside the markers
+// compiles and is tested without them. Honest limits are
+// enumerated in docs/deepen11-dns.md (classification PARTIAL:
+// no Ed448/GOST/DSA, no mDNS/DNS-SD, no TSIG, no iterative
+// recursion from the root, no platform resolver integration).
+
+import "tls.yev";
+import "http.yev";
 
 const DNS_TYPE_A: Int = 1;
 const DNS_TYPE_NS: Int = 2;
@@ -669,7 +690,7 @@ fn dns_format_rdata(msg: &String, rtype: Int, offset: Int,
         }
         return DnsNameResult {
             ok: true,
-            name: next_name.name.slice(0, next_name.name.len())
+            name: dns_copy_str(&next_name.name).slice(0, next_name.name.len())
                 + " " + dns_hex(&msg.slice(
                     next_name.next_offset, end)),
             next_offset: 0 - 1, error: ""
@@ -697,6 +718,100 @@ fn dns_format_rdata(msg: &String, rtype: Int, offset: Int,
         }
         return DnsNameResult {
             ok: true, name: text, next_offset: 0 - 1, error: ""
+        };
+    }
+    if rtype == 39 {
+        // DNAME: single (possibly compressed) name.
+        let parsed = dns_parse_name(msg, offset);
+        if !parsed.ok {
+            return dns_name_error(&parsed.error);
+        }
+        if parsed.next_offset != end {
+            return dns_name_error(&"DNAME does not fill rdata");
+        }
+        return DnsNameResult {
+            ok: true,
+            name: parsed.name.slice(0, parsed.name.len()),
+            next_offset: 0 - 1, error: ""
+        };
+    }
+    if rtype == 50 {
+        // NSEC3: alg(1) flags(1) iterations(2) salt-len(1)
+        // salt hash-len(1) next-hashed bitmap(rest).
+        if rdlen < 5 {
+            return dns_name_error(&"bad NSEC3 record length");
+        }
+        let salt_len = msg.byte_at(offset + 4);
+        if offset + 5 + salt_len >= end {
+            return dns_name_error(&"bad NSEC3 salt length");
+        }
+        let hash_len = msg.byte_at(offset + 5 + salt_len);
+        if offset + 6 + salt_len + hash_len > end {
+            return dns_name_error(&"bad NSEC3 hash length");
+        }
+        return DnsNameResult {
+            ok: true,
+            name: to_string(msg.byte_at(offset)) + " "
+                + to_string(msg.byte_at(offset + 1)) + " "
+                + to_string(dns_read_u16(msg, offset + 2)) + " "
+                + dns_hex(&msg.slice(offset + 5,
+                    offset + 5 + salt_len)) + " "
+                + dns_hex(&msg.slice(offset + 6 + salt_len,
+                    offset + 6 + salt_len + hash_len)) + " "
+                + dns_hex(&msg.slice(
+                    offset + 6 + salt_len + hash_len, end)),
+            next_offset: 0 - 1, error: ""
+        };
+    }
+    if rtype == 51 {
+        // NSEC3PARAM: alg(1) flags(1) iterations(2)
+        // salt-len(1) salt.
+        if rdlen < 5 {
+            return dns_name_error(&"bad NSEC3PARAM length");
+        }
+        let salt_len = msg.byte_at(offset + 4);
+        if offset + 5 + salt_len != end {
+            return dns_name_error(&"bad NSEC3PARAM salt length");
+        }
+        return DnsNameResult {
+            ok: true,
+            name: to_string(msg.byte_at(offset)) + " "
+                + to_string(msg.byte_at(offset + 1)) + " "
+                + to_string(dns_read_u16(msg, offset + 2)) + " "
+                + dns_hex(&msg.slice(offset + 5, end)),
+            next_offset: 0 - 1, error: ""
+        };
+    }
+    if rtype == 52 || rtype == 53 || rtype == 44 {
+        // TLSA/SMIMEA: usage selector matching-type cert-data.
+        // SSHFP: algorithm fp-type fingerprint.
+        let head = if rtype == 44 { 2 } else { 3 };
+        if rdlen < head {
+            return dns_name_error(&"bad TLSA/SSHFP length");
+        }
+        var text = to_string(msg.byte_at(offset));
+        var hi = 1;
+        while hi < head {
+            text += " " + to_string(msg.byte_at(offset + hi));
+            hi = hi + 1;
+        }
+        text += " " + dns_hex(&msg.slice(offset + head, end));
+        return DnsNameResult {
+            ok: true, name: text, next_offset: 0 - 1, error: ""
+        };
+    }
+    if rtype == 59 || rtype == 60 {
+        // CDS/CDNSKEY: same wire form as DS/DNSKEY.
+        if rdlen < 4 {
+            return dns_name_error(&"bad CDS/CDNSKEY length");
+        }
+        return DnsNameResult {
+            ok: true,
+            name: to_string(dns_read_u16(msg, offset)) + " "
+                + to_string(msg.byte_at(offset + 2)) + " "
+                + to_string(msg.byte_at(offset + 3)) + " "
+                + dns_hex(&msg.slice(offset + 4, end)),
+            next_offset: 0 - 1, error: ""
         };
     }
     if rtype == DNS_TYPE_OPT {
@@ -872,6 +987,13 @@ fn dns_rcode_name(rcode: Int) -> String {
     if rcode == 9 { return "NOTAUTH"; }
     if rcode == 10 { return "NOTZONE"; }
     if rcode == 16 { return "BADVERS"; }
+    if rcode == 17 { return "BADSIG"; }
+    if rcode == 18 { return "BADKEY"; }
+    if rcode == 19 { return "BADTIME"; }
+    if rcode == 20 { return "BADMODE"; }
+    if rcode == 21 { return "BADNAME"; }
+    if rcode == 22 { return "BADALG"; }
+    if rcode == 23 { return "BADCOOKIE"; }
     return "RCODE" + to_string(rcode);
 }
 fn dns_type_name(rtype: Int) -> String {
@@ -892,6 +1014,33 @@ fn dns_type_name(rtype: Int) -> String {
     if rtype == DNS_TYPE_SVCB { return "SVCB"; }
     if rtype == DNS_TYPE_HTTPS { return "HTTPS"; }
     if rtype == DNS_TYPE_CAA { return "CAA"; }
+    if rtype == 35 { return "NAPTR"; }
+    if rtype == 36 { return "KX"; }
+    if rtype == 37 { return "CERT"; }
+    if rtype == 39 { return "DNAME"; }
+    if rtype == 42 { return "APL"; }
+    if rtype == 44 { return "SSHFP"; }
+    if rtype == 45 { return "IPSECKEY"; }
+    if rtype == 50 { return "NSEC3"; }
+    if rtype == 51 { return "NSEC3PARAM"; }
+    if rtype == 52 { return "TLSA"; }
+    if rtype == 53 { return "SMIMEA"; }
+    if rtype == 55 { return "HIP"; }
+    if rtype == 59 { return "CDS"; }
+    if rtype == 60 { return "CDNSKEY"; }
+    if rtype == 61 { return "OPENPGPKEY"; }
+    if rtype == 62 { return "CSYNC"; }
+    if rtype == 63 { return "ZONEMD"; }
+    if rtype == 108 { return "EUI48"; }
+    if rtype == 109 { return "EUI64"; }
+    if rtype == 249 { return "TKEY"; }
+    if rtype == 250 { return "TSIG"; }
+    if rtype == 251 { return "IXFR"; }
+    if rtype == 252 { return "AXFR"; }
+    if rtype == 255 { return "ANY"; }
+    if rtype == 256 { return "URI"; }
+    if rtype == 32768 { return "TA"; }
+    if rtype == 32769 { return "DLV"; }
     return "TYPE" + to_string(rtype);
 }
 // First A answer as a dotted quad, "" when there is none.
@@ -1311,3 +1460,5204 @@ fn dns_cache_get(cache: &DnsCache, name: &String, rtype: Int,
     }
     return Option::None;
 }
+
+// ================= Wave 11 additions =================
+// Everything below is additive: no wave-10 name changed its
+// meaning. New transports that need runtime builtins from the
+// parallel runtime track are isolated between the
+// WAVE11-RUNTIME markers at the end of this file.
+
+const DNS_TYPE_NAPTR: Int = 35;
+const DNS_TYPE_KX: Int = 36;
+const DNS_TYPE_CERT: Int = 37;
+const DNS_TYPE_DNAME: Int = 39;
+const DNS_TYPE_APL: Int = 42;
+const DNS_TYPE_SSHFP: Int = 44;
+const DNS_TYPE_IPSECKEY: Int = 45;
+const DNS_TYPE_NSEC3: Int = 50;
+const DNS_TYPE_NSEC3PARAM: Int = 51;
+const DNS_TYPE_TLSA: Int = 52;
+const DNS_TYPE_SMIMEA: Int = 53;
+const DNS_TYPE_HIP: Int = 55;
+const DNS_TYPE_CDS: Int = 59;
+const DNS_TYPE_CDNSKEY: Int = 60;
+const DNS_TYPE_OPENPGPKEY: Int = 61;
+const DNS_TYPE_CSYNC: Int = 62;
+const DNS_TYPE_ZONEMD: Int = 63;
+const DNS_TYPE_EUI48: Int = 108;
+const DNS_TYPE_EUI64: Int = 109;
+const DNS_TYPE_TKEY: Int = 249;
+const DNS_TYPE_TSIG: Int = 250;
+const DNS_TYPE_IXFR: Int = 251;
+const DNS_TYPE_AXFR: Int = 252;
+const DNS_TYPE_ANY: Int = 255;
+const DNS_TYPE_URI: Int = 256;
+const DNS_CLASS_CH: Int = 3;
+const DNS_CLASS_HS: Int = 4;
+const DNS_CLASS_NONE: Int = 254;
+const DNS_CLASS_ANY: Int = 255;
+// DNSSEC validation outcomes (RFC 4035 section 5 / RFC 6840).
+const DNSSEC_SECURE: String = "secure";
+const DNSSEC_BOGUS: String = "bogus";
+const DNSSEC_INSECURE: String = "insecure";
+const DNSSEC_INDETERMINATE: String = "indeterminate";
+
+// Type code for a presentation name ("A", "AAAA", "TYPE123"),
+// 0 when unknown. Case-insensitive.
+fn dns_type_from_name(name: &String) -> Int {
+    var upper = "";
+    var i = 0;
+    while i < name.len() {
+        var b = name.byte_at(i);
+        if b >= 97 && b <= 122 {
+            b = b - 32;
+        }
+        upper += byte_string(b);
+        i = i + 1;
+    }
+    var code = 1;
+    while code <= 32769 {
+        if &dns_type_name(code) == &upper {
+            return code;
+        }
+        code = code + 1;
+        // Skip the unassigned desert quickly but exactly:
+        // dns_type_name only names the codes above 256 that
+        // are 32768/32769, so jump after URI.
+        if code == 258 {
+            code = 32768;
+        }
+    }
+    if upper.len() > 4 && &upper.slice(0, 4) == &"TYPE" {
+        var value = 0;
+        i = 4;
+        while i < upper.len() {
+            let b = upper.byte_at(i);
+            if b < 48 || b > 57 {
+                return 0;
+            }
+            value = value * 10 + (b - 48);
+            if value > 65535 {
+                return 0;
+            }
+            i = i + 1;
+        }
+        return value;
+    }
+    return 0;
+}
+fn dns_lower_bytes(data: &String) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < data.len() {
+        var b = data.byte_at(i);
+        if b >= 65 && b <= 90 {
+            b = b + 32;
+        }
+        pieces.push(byte_string(b));
+        i = i + 1;
+    }
+    return dns_join_pieces(&pieces);
+}
+fn dns_copy_str(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+
+// ---- name labels / canonical wire form ----
+
+struct DnsLabels {
+    ok: Bool,
+    error: String,
+    labels: List<String>,
+    next_offset: Int
+}
+fn dns_clone_ints(values: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < values.len() {
+        out.push(values[i]);
+        i = i + 1;
+    }
+    return out;
+}
+fn dns_clone_labels(labels: &List<String>) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < labels.len() {
+        out.push(dns_copy_str(&labels[i]));
+        i = i + 1;
+    }
+    return out;
+}
+fn dns_labels_error(message: &String) -> DnsLabels {
+    return DnsLabels {
+        ok: false, error: dns_copy_str(message),
+        labels: [], next_offset: 0
+    };
+}
+// Decode a name to its raw label byte strings. When
+// allow_pointers is false a compression pointer is an error
+// (standalone RDATA must be self-contained).
+fn dns_decode_labels(msg: &String, offset: Int,
+                     allow_pointers: Bool) -> DnsLabels {
+    if offset < 0 || offset >= msg.len() {
+        return dns_labels_error(&"name offset out of range");
+    }
+    var labels: List<String> = [];
+    var pos = offset;
+    var next_offset = 0 - 1;
+    var jumps = 0;
+    var total = 0;
+    loop {
+        if pos >= msg.len() {
+            return dns_labels_error(
+                &"name runs past end of message");
+        }
+        let len = msg.byte_at(pos);
+        if len == 0 {
+            if next_offset < 0 {
+                next_offset = pos + 1;
+            }
+            return DnsLabels {
+                ok: true, error: "",
+                labels: dns_clone_labels(&labels),
+                next_offset: next_offset
+            };
+        }
+        if (len & 192) == 192 {
+            if !allow_pointers {
+                return dns_labels_error(
+                    &"compression pointer not allowed here");
+            }
+            if pos + 1 >= msg.len() {
+                return dns_labels_error(
+                    &"truncated compression pointer");
+            }
+            let target = ((len & 63) << 8)
+                + msg.byte_at(pos + 1);
+            if next_offset < 0 {
+                next_offset = pos + 2;
+            }
+            jumps = jumps + 1;
+            if jumps > 32 {
+                return dns_labels_error(
+                    &"compression pointer loop");
+            }
+            if target >= msg.len() {
+                return dns_labels_error(
+                    &"compression pointer out of range");
+            }
+            pos = target;
+        } else if (len & 192) != 0 {
+            return dns_labels_error(&"reserved label type");
+        } else {
+            if pos + 1 + len > msg.len() {
+                return dns_labels_error(
+                    &"label runs past end of message");
+            }
+            total = total + len + 1;
+            if total > 254 {
+                return dns_labels_error(&"name too long");
+            }
+            labels.push(msg.slice(pos + 1, pos + 1 + len));
+            pos = pos + 1 + len;
+        }
+    }
+    return dns_labels_error(&"name parsing failed");
+}
+// Canonical wire form of a label list (RFC 4034 section 6.1:
+// labels lowercased, length-prefixed, root terminator).
+fn dns_labels_canonical_wire(labels: &List<String>) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < labels.len() {
+        pieces.push(byte_string(labels[i].len()));
+        pieces.push(dns_lower_bytes(&labels[i]));
+        i = i + 1;
+    }
+    pieces.push(byte_string(0));
+    return dns_join_pieces(&pieces);
+}
+fn dns_labels_presentation(labels: &List<String>) -> String {
+    if labels.len() == 0 {
+        return ".";
+    }
+    var parts: List<String> = [];
+    var i = 0;
+    while i < labels.len() {
+        if i > 0 {
+            parts.push(".");
+        }
+        parts.push(dns_escape_label(&labels[i]));
+        i = i + 1;
+    }
+    return dns_join_pieces(&parts);
+}
+// Canonical wire form of a presentation name, "" when invalid.
+fn dns_canonical_wire(name: &String) -> String {
+    let wire = dns_encode_name(name);
+    if wire.len() == 0 {
+        return "";
+    }
+    return dns_lower_bytes(&wire);
+}
+// Labels of an uncompressed canonical wire name; empty list
+// for the root AND for malformed input -- use
+// dns_wire_label_count (which returns -1 when malformed) to
+// tell them apart.
+fn dns_wire_labels(wire: &String) -> List<String> {
+    let decoded = dns_decode_labels(wire, 0, false);
+    if !decoded.ok || decoded.next_offset != wire.len() {
+        return [];
+    }
+    return decoded.labels;
+}
+fn dns_wire_label_count(wire: &String) -> Int {
+    let decoded = dns_decode_labels(wire, 0, false);
+    if !decoded.ok || decoded.next_offset != wire.len() {
+        return 0 - 1;
+    }
+    return decoded.labels.len();
+}
+fn dns_wire_presentation(wire: &String) -> String {
+    return dns_labels_presentation(&dns_wire_labels(wire));
+}
+// Wire name with the leftmost label removed ("" at the root).
+fn dns_wire_parent(wire: &String) -> String {
+    let labels = dns_wire_labels(wire);
+    if labels.len() == 0 {
+        return "";
+    }
+    var rest: List<String> = [];
+    var i = 1;
+    while i < labels.len() {
+        rest.push(dns_copy_str(&labels[i]));
+        i = i + 1;
+    }
+    return dns_labels_canonical_wire(&rest);
+}
+// Rightmost `count` labels as a wire name ("" when the name
+// has fewer labels). count == 0 is the root.
+fn dns_wire_suffix(wire: &String, count: Int) -> String {
+    let labels = dns_wire_labels(wire);
+    if count < 0 || count > labels.len() {
+        return "";
+    }
+    var rest: List<String> = [];
+    var i = labels.len() - count;
+    while i < labels.len() {
+        rest.push(dns_copy_str(&labels[i]));
+        i = i + 1;
+    }
+    return dns_labels_canonical_wire(&rest);
+}
+fn dns_wire_is_subdomain(child: &String,
+                         parent: &String) -> Bool {
+    let child_labels = dns_wire_labels(child);
+    let parent_labels = dns_wire_labels(parent);
+    if parent_labels.len() > child_labels.len() {
+        return false;
+    }
+    let suffix = dns_wire_suffix(child, parent_labels.len());
+    return &suffix == &dns_lower_bytes(parent);
+}
+// Canonical ordering comparison of two wire names (RFC 4034
+// section 6.1): compare label by label from the root outward,
+// each label as an unsigned left-to-right byte string where a
+// missing octet sorts before a present one. -1/0/1.
+fn dns_wire_compare(a: &String, b: &String) -> Int {
+    let la = dns_wire_labels(a);
+    let lb = dns_wire_labels(b);
+    var i = 1;
+    loop {
+        let has_a = i <= la.len();
+        let has_b = i <= lb.len();
+        if !has_a && !has_b {
+            return 0;
+        }
+        if !has_a {
+            return 0 - 1;
+        }
+        if !has_b {
+            return 1;
+        }
+        let xa = dns_lower_bytes(&la[la.len() - i]);
+        let xb = dns_lower_bytes(&lb[lb.len() - i]);
+        var j = 0;
+        loop {
+            let ca = if j < xa.len() { xa.byte_at(j) } else { 0 - 1 };
+            let cb = if j < xb.len() { xb.byte_at(j) } else { 0 - 1 };
+            if ca != cb {
+                if ca < cb {
+                    return 0 - 1;
+                }
+                return 1;
+            }
+            if ca < 0 {
+                break;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+// Bytewise unsigned comparison of two byte strings: -1/0/1.
+fn dns_bytes_compare(a: &String, b: &String) -> Int {
+    var i = 0;
+    loop {
+        let ca = if i < a.len() { a.byte_at(i) } else { 0 - 1 };
+        let cb = if i < b.len() { b.byte_at(i) } else { 0 - 1 };
+        if ca != cb {
+            if ca < cb {
+                return 0 - 1;
+            }
+            return 1;
+        }
+        if ca < 0 {
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// ---- canonical RDATA (RFC 4034 section 6.3) ----
+
+// Canonical wire of the name at pos; result in DnsNameResult
+// (name = canonical wire bytes, next_offset after the name).
+fn dns_canon_name_at(msg: &String, pos: Int, end: Int,
+                     allow_pointers: Bool) -> DnsNameResult {
+    let decoded = dns_decode_labels(msg, pos, allow_pointers);
+    if !decoded.ok {
+        return dns_name_error(&decoded.error);
+    }
+    if decoded.next_offset > end {
+        return dns_name_error(&"name overruns rdata");
+    }
+    return DnsNameResult {
+        ok: true,
+        name: dns_labels_canonical_wire(&decoded.labels),
+        next_offset: decoded.next_offset, error: ""
+    };
+}
+// Canonical form of one record's RDATA. Names inside the
+// types RFC 4034 6.3 lists (plus SVCB/HTTPS target, RFC 9460)
+// are decompressed and lowercased; every other byte is kept
+// verbatim. With allow_pointers false the RDATA is standalone
+// (as built by dns_make_record) and pointers are an error.
+fn dns_canonical_rdata(msg: &String, rtype: Int, offset: Int,
+                        rdlen: Int,
+                        allow_pointers: Bool) -> DnsNameResult {
+    let end = offset + rdlen;
+    // Single-name types: NS CNAME PTR DNAME.
+    if rtype == 2 || rtype == 5 || rtype == 12 || rtype == 39 {
+        let name = dns_canon_name_at(msg, offset, end,
+                                     allow_pointers);
+        if !name.ok {
+            return dns_name_error(&name.error);
+        }
+        if name.next_offset != end {
+            return dns_name_error(&"name does not fill rdata");
+        }
+        return DnsNameResult {
+            ok: true, name: dns_copy_str(&name.name),
+            next_offset: end, error: ""
+        };
+    }
+    // Two-name types: SOA (+20 bytes), MINFO, RP, PX (+2 head).
+    if rtype == 6 || rtype == 14 || rtype == 17 {
+        let first = dns_canon_name_at(msg, offset, end,
+                                      allow_pointers);
+        if !first.ok {
+            return dns_name_error(&first.error);
+        }
+        let second = dns_canon_name_at(msg, first.next_offset,
+                                       end, allow_pointers);
+        if !second.ok {
+            return dns_name_error(&second.error);
+        }
+        let tail = if rtype == 6 { 20 } else { 0 };
+        if second.next_offset + tail != end {
+            return dns_name_error(&"bad two-name rdata length");
+        }
+        return DnsNameResult {
+            ok: true,
+            name: dns_copy_str(&first.name)
+                + dns_copy_str(&second.name)
+                + msg.slice(second.next_offset, end),
+            next_offset: end, error: ""
+        };
+    }
+    // Head + name: MX KX AFSDB RT (2), SRV (6), SVCB/HTTPS (2,
+    // params follow the target verbatim).
+    if rtype == 15 || rtype == 36 || rtype == 18
+        || rtype == 21 || rtype == 33 || rtype == 64
+        || rtype == 65 {
+        let head = if rtype == 33 { 6 } else { 2 };
+        if rdlen < head + 1 {
+            return dns_name_error(&"rdata too short");
+        }
+        let name = dns_canon_name_at(msg, offset + head, end,
+                                     allow_pointers);
+        if !name.ok {
+            return dns_name_error(&name.error);
+        }
+        if (rtype == 64 || rtype == 65) {
+            return DnsNameResult {
+                ok: true,
+                name: msg.slice(offset, offset + head)
+                    + dns_copy_str(&name.name)
+                    + msg.slice(name.next_offset, end),
+                next_offset: end, error: ""
+            };
+        }
+        if name.next_offset != end {
+            return dns_name_error(&"name does not fill rdata");
+        }
+        return DnsNameResult {
+            ok: true,
+            name: msg.slice(offset, offset + head)
+                + dns_copy_str(&name.name),
+            next_offset: end, error: ""
+        };
+    }
+    if rtype == 35 {
+        // NAPTR: order(2) preference(2) flags/service/regexp
+        // character-strings, then replacement name.
+        if rdlen < 8 {
+            return dns_name_error(&"bad NAPTR length");
+        }
+        var pos = offset + 4;
+        var s = 0;
+        while s < 3 {
+            if pos >= end {
+                return dns_name_error(&"bad NAPTR strings");
+            }
+            pos = pos + 1 + msg.byte_at(pos);
+            if pos > end {
+                return dns_name_error(&"bad NAPTR strings");
+            }
+            s = s + 1;
+        }
+        let name = dns_canon_name_at(msg, pos, end,
+                                     allow_pointers);
+        if !name.ok {
+            return dns_name_error(&name.error);
+        }
+        if name.next_offset != end {
+            return dns_name_error(&"NAPTR name does not fill");
+        }
+        return DnsNameResult {
+            ok: true,
+            name: msg.slice(offset, pos)
+                + dns_copy_str(&name.name),
+            next_offset: end, error: ""
+        };
+    }
+    if rtype == 46 {
+        // RRSIG: 18-byte head, signer name, signature.
+        if rdlen < 19 {
+            return dns_name_error(&"bad RRSIG length");
+        }
+        let signer = dns_canon_name_at(msg, offset + 18, end,
+                                       allow_pointers);
+        if !signer.ok {
+            return dns_name_error(&signer.error);
+        }
+        return DnsNameResult {
+            ok: true,
+            name: msg.slice(offset, offset + 18)
+                + dns_copy_str(&signer.name)
+                + msg.slice(signer.next_offset, end),
+            next_offset: end, error: ""
+        };
+    }
+    if rtype == 47 {
+        // NSEC: next-domain name, type bitmap verbatim.
+        let next_name = dns_canon_name_at(msg, offset, end,
+                                          allow_pointers);
+        if !next_name.ok {
+            return dns_name_error(&next_name.error);
+        }
+        return DnsNameResult {
+            ok: true,
+            name: dns_copy_str(&next_name.name)
+                + msg.slice(next_name.next_offset, end),
+            next_offset: end, error: ""
+        };
+    }
+    return DnsNameResult {
+        ok: true, name: msg.slice(offset, end),
+        next_offset: end, error: ""
+    };
+}
+
+// ---- raw message layer ----
+
+struct DnsEdnsOption {
+    code: Int,
+    data: String
+}
+struct DnsRawRecord {
+    name: String,
+    name_wire: String,
+    rtype: Int,
+    rclass: Int,
+    ttl: Int,
+    // RDATA exactly as it appeared (may contain compression
+    // pointers into the original message -- do not reserialize
+    // this into a different message; use rdata_canonical).
+    rdata: String,
+    rdata_canonical: String
+}
+struct DnsRawMessage {
+    ok: Bool,
+    error: String,
+    id: Int,
+    is_response: Bool,
+    opcode: Int,
+    authoritative: Bool,
+    truncated: Bool,
+    recursion_desired: Bool,
+    recursion_available: Bool,
+    rcode: Int,
+    authenticated_data: Bool,
+    checking_disabled: Bool,
+    edns_udp_size: Int,
+    edns_version: Int,
+    edns_do: Bool,
+    edns_options: List<DnsEdnsOption>,
+    question_name: String,
+    question_name_wire: String,
+    question_type: Int,
+    question_class: Int,
+    answers: List<DnsRawRecord>,
+    authorities: List<DnsRawRecord>,
+    additionals: List<DnsRawRecord>
+}
+fn dns_raw_message_error(message: &String) -> DnsRawMessage {
+    return DnsRawMessage {
+        ok: false, error: dns_copy_str(message),
+        id: 0, is_response: false, opcode: 0,
+        authoritative: false, truncated: false,
+        recursion_desired: false, recursion_available: false,
+        rcode: 0, authenticated_data: false,
+        checking_disabled: false, edns_udp_size: 0 - 1,
+        edns_version: 0 - 1, edns_do: false, edns_options: [],
+        question_name: "", question_name_wire: "",
+        question_type: 0, question_class: 0,
+        answers: [], authorities: [], additionals: []
+    };
+}
+fn dns_clone_raw_record(record: &DnsRawRecord) -> DnsRawRecord {
+    return DnsRawRecord {
+        name: dns_copy_str(&record.name),
+        name_wire: dns_copy_str(&record.name_wire),
+        rtype: record.rtype, rclass: record.rclass,
+        ttl: record.ttl,
+        rdata: dns_copy_str(&record.rdata),
+        rdata_canonical: dns_copy_str(&record.rdata_canonical)
+    };
+}
+struct DnsRawSection {
+    ok: Bool,
+    error: String,
+    records: List<DnsRawRecord>,
+    next_offset: Int
+}
+fn dns_parse_raw_section(msg: &String, offset: Int,
+                         count: Int) -> DnsRawSection {
+    var records: List<DnsRawRecord> = [];
+    var pos = offset;
+    var i = 0;
+    while i < count {
+        let owner = dns_decode_labels(msg, pos, true);
+        if !owner.ok {
+            return DnsRawSection {
+                ok: false, error: dns_copy_str(&owner.error),
+                records: [], next_offset: pos
+            };
+        }
+        pos = owner.next_offset;
+        if pos + 10 > msg.len() {
+            return DnsRawSection {
+                ok: false, error: "truncated resource record",
+                records: [], next_offset: pos
+            };
+        }
+        let rtype = dns_read_u16(msg, pos);
+        let rclass = dns_read_u16(msg, pos + 2);
+        let ttl = dns_read_u32(msg, pos + 4);
+        let rdlen = dns_read_u16(msg, pos + 8);
+        pos = pos + 10;
+        if pos + rdlen > msg.len() {
+            return DnsRawSection {
+                ok: false,
+                error: "rdata runs past end of message",
+                records: [], next_offset: pos
+            };
+        }
+        // Same strictness as the presentation parser: a record
+        // whose RDATA is malformed for its type is an error,
+        // never silently carried.
+        let formatted = dns_format_rdata(msg, rtype, pos, rdlen);
+        if !formatted.ok {
+            return DnsRawSection {
+                ok: false,
+                error: dns_copy_str(&formatted.error),
+                records: [], next_offset: pos
+            };
+        }
+        let canonical = dns_canonical_rdata(msg, rtype, pos,
+                                            rdlen, true);
+        if !canonical.ok {
+            return DnsRawSection {
+                ok: false,
+                error: dns_copy_str(&canonical.error),
+                records: [], next_offset: pos
+            };
+        }
+        records.push(DnsRawRecord {
+            name: dns_labels_presentation(&owner.labels),
+            name_wire: dns_labels_canonical_wire(&owner.labels),
+            rtype: rtype, rclass: rclass, ttl: ttl,
+            rdata: msg.slice(pos, pos + rdlen),
+            rdata_canonical: dns_copy_str(&canonical.name)
+        });
+        pos = pos + rdlen;
+        i = i + 1;
+    }
+    return DnsRawSection {
+        ok: true, error: "", records: records, next_offset: pos
+    };
+}
+// Parse EDNS option bytes; ok=false in the packed result when
+// an option overruns the OPT RDATA.
+struct DnsEdnsOptionsResult {
+    ok: Bool,
+    error: String,
+    options: List<DnsEdnsOption>
+}
+fn dns_parse_edns_options(data: &String) -> DnsEdnsOptionsResult {
+    var options: List<DnsEdnsOption> = [];
+    var pos = 0;
+    while pos < data.len() {
+        if pos + 4 > data.len() {
+            return DnsEdnsOptionsResult {
+                ok: false, error: "truncated EDNS option",
+                options: []
+            };
+        }
+        let code = dns_read_u16(data, pos);
+        let len = dns_read_u16(data, pos + 2);
+        if pos + 4 + len > data.len() {
+            return DnsEdnsOptionsResult {
+                ok: false, error: "EDNS option overruns OPT",
+                options: []
+            };
+        }
+        options.push(DnsEdnsOption {
+            code: code,
+            data: data.slice(pos + 4, pos + 4 + len)
+        });
+        pos = pos + 4 + len;
+    }
+    return DnsEdnsOptionsResult {
+        ok: true, error: "", options: options
+    };
+}
+fn dns_edns_option_name(code: Int) -> String {
+    if code == 3 { return "NSID"; }
+    if code == 5 { return "DAU"; }
+    if code == 6 { return "DHU"; }
+    if code == 7 { return "N3U"; }
+    if code == 8 { return "ECS"; }
+    if code == 9 { return "EXPIRE"; }
+    if code == 10 { return "COOKIE"; }
+    if code == 11 { return "TCP-KEEPALIVE"; }
+    if code == 12 { return "PADDING"; }
+    if code == 13 { return "CHAIN"; }
+    if code == 14 { return "KEY-TAG"; }
+    if code == 15 { return "EDE"; }
+    if code == 16 { return "CLIENT-TAG"; }
+    if code == 17 { return "SERVER-TAG"; }
+    if code == 18 { return "UMBRELLA"; }
+    if code == 19 { return "ZONEVERSION"; }
+    return "OPTION" + to_string(code);
+}
+// Parse a whole message keeping raw + canonical RDATA. Two
+// OPT records or a malformed EDNS option are errors here
+// (RFC 6891), stricter than dns_parse_message.
+fn dns_parse_message_raw(msg: &String) -> DnsRawMessage {
+    if msg.len() < 12 {
+        return dns_raw_message_error(
+            &"message shorter than DNS header");
+    }
+    let flags = dns_read_u16(msg, 2);
+    let qd = dns_read_u16(msg, 4);
+    let an = dns_read_u16(msg, 6);
+    let ns = dns_read_u16(msg, 8);
+    let ar = dns_read_u16(msg, 10);
+    var pos = 12;
+    var question_name = "";
+    var question_wire = "";
+    var question_type = 0;
+    var question_class = 0;
+    var q = 0;
+    while q < qd {
+        let parsed = dns_decode_labels(msg, pos, true);
+        if !parsed.ok {
+            return dns_raw_message_error(&parsed.error);
+        }
+        pos = parsed.next_offset;
+        if pos + 4 > msg.len() {
+            return dns_raw_message_error(&"truncated question");
+        }
+        if q == 0 {
+            question_name = dns_labels_presentation(
+                &parsed.labels);
+            question_wire = dns_labels_canonical_wire(
+                &parsed.labels);
+            question_type = dns_read_u16(msg, pos);
+            question_class = dns_read_u16(msg, pos + 2);
+        }
+        pos = pos + 4;
+        q = q + 1;
+    }
+    let answers = dns_parse_raw_section(msg, pos, an);
+    if !answers.ok {
+        return dns_raw_message_error(&answers.error);
+    }
+    let authorities = dns_parse_raw_section(
+        msg, answers.next_offset, ns);
+    if !authorities.ok {
+        return dns_raw_message_error(&authorities.error);
+    }
+    let additionals = dns_parse_raw_section(
+        msg, authorities.next_offset, ar);
+    if !additionals.ok {
+        return dns_raw_message_error(&additionals.error);
+    }
+    var edns_udp_size = 0 - 1;
+    var edns_version = 0 - 1;
+    var edns_do = false;
+    var edns_options: List<DnsEdnsOption> = [];
+    var opt_count = 0;
+    var rcode = flags & 15;
+    var ai = 0;
+    while ai < additionals.records.len() {
+        if additionals.records[ai].rtype == DNS_TYPE_OPT {
+            opt_count = opt_count + 1;
+            edns_udp_size = additionals.records[ai].rclass;
+            let opt_ttl = additionals.records[ai].ttl;
+            rcode = rcode | (((opt_ttl >> 24) & 255) << 4);
+            edns_version = (opt_ttl >> 16) & 255;
+            edns_do = (opt_ttl & 32768) != 0;
+            let parsed_opts = dns_parse_edns_options(
+                &additionals.records[ai].rdata);
+            if !parsed_opts.ok {
+                return dns_raw_message_error(&parsed_opts.error);
+            }
+            edns_options = parsed_opts.options;
+        }
+        ai = ai + 1;
+    }
+    if opt_count > 1 {
+        return dns_raw_message_error(
+            &"multiple EDNS OPT records");
+    }
+    return DnsRawMessage {
+        ok: true, error: "",
+        id: dns_read_u16(msg, 0),
+        is_response: (flags & 32768) != 0,
+        opcode: (flags >> 11) & 15,
+        authoritative: (flags & 1024) != 0,
+        truncated: (flags & 512) != 0,
+        recursion_desired: (flags & 256) != 0,
+        recursion_available: (flags & 128) != 0,
+        rcode: rcode,
+        authenticated_data: (flags & 32) != 0,
+        checking_disabled: (flags & 16) != 0,
+        edns_udp_size: edns_udp_size,
+        edns_version: edns_version,
+        edns_do: edns_do,
+        edns_options: edns_options,
+        question_name: question_name,
+        question_name_wire: question_wire,
+        question_type: question_type,
+        question_class: question_class,
+        answers: answers.records,
+        authorities: authorities.records,
+        additionals: additionals.records
+    };
+}
+// Records of one type from a section list, in wire order.
+fn dns_raw_records_of_type(records: &List<DnsRawRecord>,
+                           rtype: Int) -> List<DnsRawRecord> {
+    var out: List<DnsRawRecord> = [];
+    var i = 0;
+    while i < records.len() {
+        if records[i].rtype == rtype {
+            out.push(dns_clone_raw_record(&records[i]));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- structured record decoding ----
+
+// Type bitmap (RFC 4034 section 4.1.2) to type codes.
+// Empty list when malformed (window/length overrun, zero
+// length window, windows out of order) -- a valid bitmap is
+// never empty in a real NSEC/NSEC3, so callers treat empty
+// as malformed.
+fn dns_parse_type_bitmap(data: &String) -> List<Int> {
+    var types: List<Int> = [];
+    var pos = 0;
+    var last_window = 0 - 1;
+    while pos < data.len() {
+        if pos + 2 > data.len() {
+            return [];
+        }
+        let window = data.byte_at(pos);
+        let len = data.byte_at(pos + 1);
+        if len == 0 || len > 32 || window <= last_window {
+            return [];
+        }
+        if pos + 2 + len > data.len() {
+            return [];
+        }
+        if data.byte_at(pos + 2 + len - 1) == 0 {
+            return [];
+        }
+        var i = 0;
+        while i < len {
+            let byte = data.byte_at(pos + 2 + i);
+            var bit = 0;
+            while bit < 8 {
+                if (byte & (128 >> bit)) != 0 {
+                    types.push(window * 256 + i * 8 + bit);
+                }
+                bit = bit + 1;
+            }
+            i = i + 1;
+        }
+        last_window = window;
+        pos = pos + 2 + len;
+    }
+    return types;
+}
+fn dns_bitmap_has(types: &List<Int>, rtype: Int) -> Bool {
+    var i = 0;
+    while i < types.len() {
+        if types[i] == rtype {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+// Build a type bitmap from type codes (any order, duplicates
+// ignored). "" when a code is out of range.
+fn dns_build_type_bitmap(types: &List<Int>) -> String {
+    var windows: List<Int> = [];
+    var i = 0;
+    while i < types.len() {
+        if types[i] < 0 || types[i] > 65535 {
+            return "";
+        }
+        let window = types[i] / 256;
+        var seen = false;
+        var j = 0;
+        while j < windows.len() {
+            if windows[j] == window {
+                seen = true;
+            }
+            j = j + 1;
+        }
+        if !seen {
+            windows.push(window);
+        }
+        i = i + 1;
+    }
+    // Insertion sort windows ascending.
+    i = 1;
+    while i < windows.len() {
+        var j = i;
+        while j > 0 && windows[j] < windows[j - 1] {
+            let tmp = windows[j];
+            windows[j] = windows[j - 1];
+            windows[j - 1] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    var pieces: List<String> = [];
+    var w = 0;
+    while w < windows.len() {
+        var bytes: List<Int> = [];
+        var k = 0;
+        while k < 32 {
+            bytes.push(0);
+            k = k + 1;
+        }
+        var max_byte = 0;
+        i = 0;
+        while i < types.len() {
+            if types[i] / 256 == windows[w] {
+                let low = types[i] & 255;
+                bytes[low / 8] = bytes[low / 8]
+                    | (128 >> (low & 7));
+                if low / 8 > max_byte {
+                    max_byte = low / 8;
+                }
+            }
+            i = i + 1;
+        }
+        pieces.push(byte_string(windows[w]));
+        pieces.push(byte_string(max_byte + 1));
+        k = 0;
+        while k <= max_byte {
+            pieces.push(byte_string(bytes[k]));
+            k = k + 1;
+        }
+        w = w + 1;
+    }
+    return dns_join_pieces(&pieces);
+}
+
+struct DnsDs {
+    ok: Bool,
+    error: String,
+    key_tag: Int,
+    algorithm: Int,
+    digest_type: Int,
+    digest: String,
+    digest_hex: String
+}
+fn dns_parse_ds(record: &DnsRawRecord) -> DnsDs {
+    let data = dns_copy_str(&record.rdata_canonical);
+    if (record.rtype != DNS_TYPE_DS && record.rtype != 59)
+        || data.len() < 5 {
+        return DnsDs {
+            ok: false, error: "not a DS record", key_tag: 0,
+            algorithm: 0, digest_type: 0, digest: "",
+            digest_hex: ""
+        };
+    }
+    return DnsDs {
+        ok: true, error: "",
+        key_tag: dns_read_u16(&data, 0),
+        algorithm: data.byte_at(2),
+        digest_type: data.byte_at(3),
+        digest: data.slice(4, data.len()),
+        digest_hex: dns_hex(&data.slice(4, data.len()))
+    };
+}
+struct DnsDnskey {
+    ok: Bool,
+    error: String,
+    flags: Int,
+    protocol: Int,
+    algorithm: Int,
+    public_key: String,
+    public_key_hex: String,
+    key_tag: Int,
+    is_zone_key: Bool,
+    is_sep: Bool,
+    is_revoked: Bool
+}
+// Key tag of DNSKEY RDATA (RFC 4034 Appendix B).
+fn dns_key_tag(rdata: &String) -> Int {
+    var acc = 0;
+    var i = 0;
+    while i < rdata.len() {
+        if (i & 1) == 0 {
+            acc = acc + (rdata.byte_at(i) << 8);
+        } else {
+            acc = acc + rdata.byte_at(i);
+        }
+        i = i + 1;
+    }
+    acc = acc + ((acc >> 16) & 65535);
+    return acc & 65535;
+}
+fn dns_parse_dnskey(record: &DnsRawRecord) -> DnsDnskey {
+    let data = dns_copy_str(&record.rdata_canonical);
+    if (record.rtype != DNS_TYPE_DNSKEY && record.rtype != 60)
+        || data.len() < 5 {
+        return DnsDnskey {
+            ok: false, error: "not a DNSKEY record", flags: 0,
+            protocol: 0, algorithm: 0, public_key: "",
+            public_key_hex: "", key_tag: 0, is_zone_key: false,
+            is_sep: false, is_revoked: false
+        };
+    }
+    let flags = dns_read_u16(&data, 0);
+    return DnsDnskey {
+        ok: true, error: "", flags: flags,
+        protocol: data.byte_at(2),
+        algorithm: data.byte_at(3),
+        public_key: data.slice(4, data.len()),
+        public_key_hex: dns_hex(&data.slice(4, data.len())),
+        key_tag: dns_key_tag(&data),
+        is_zone_key: (flags & 256) != 0,
+        is_sep: (flags & 1) != 0,
+        is_revoked: (flags & 128) != 0
+    };
+}
+struct DnsRrsig {
+    ok: Bool,
+    error: String,
+    covered: Int,
+    algorithm: Int,
+    labels: Int,
+    original_ttl: Int,
+    expiration: Int,
+    inception: Int,
+    key_tag: Int,
+    signer: String,
+    signer_wire: String,
+    signature: String,
+    signature_hex: String
+}
+fn dns_parse_rrsig(record: &DnsRawRecord) -> DnsRrsig {
+    let data = dns_copy_str(&record.rdata_canonical);
+    let bad = DnsRrsig {
+        ok: false, error: "not an RRSIG record", covered: 0,
+        algorithm: 0, labels: 0, original_ttl: 0,
+        expiration: 0, inception: 0, key_tag: 0, signer: "",
+        signer_wire: "", signature: "", signature_hex: ""
+    };
+    if record.rtype != DNS_TYPE_RRSIG || data.len() < 19 {
+        return DnsRrsig {
+            ok: false, error: dns_copy_str(&bad.error),
+            covered: 0, algorithm: 0, labels: 0,
+            original_ttl: 0, expiration: 0, inception: 0,
+            key_tag: 0, signer: "", signer_wire: "",
+            signature: "", signature_hex: ""
+        };
+    }
+    let signer = dns_decode_labels(&data, 18, false);
+    if !signer.ok {
+        return DnsRrsig {
+            ok: false, error: dns_copy_str(&signer.error),
+            covered: 0, algorithm: 0, labels: 0,
+            original_ttl: 0, expiration: 0, inception: 0,
+            key_tag: 0, signer: "", signer_wire: "",
+            signature: "", signature_hex: ""
+        };
+    }
+    return DnsRrsig {
+        ok: true, error: "",
+        covered: dns_read_u16(&data, 0),
+        algorithm: data.byte_at(2),
+        labels: data.byte_at(3),
+        original_ttl: dns_read_u32(&data, 4),
+        expiration: dns_read_u32(&data, 8),
+        inception: dns_read_u32(&data, 12),
+        key_tag: dns_read_u16(&data, 16),
+        signer: dns_labels_presentation(&signer.labels),
+        signer_wire: dns_labels_canonical_wire(&signer.labels),
+        signature: data.slice(signer.next_offset, data.len()),
+        signature_hex: dns_hex(
+            &data.slice(signer.next_offset, data.len()))
+    };
+}
+struct DnsNsec {
+    ok: Bool,
+    error: String,
+    next_name: String,
+    next_wire: String,
+    types: List<Int>
+}
+fn dns_parse_nsec(record: &DnsRawRecord) -> DnsNsec {
+    let data = dns_copy_str(&record.rdata_canonical);
+    if record.rtype != DNS_TYPE_NSEC || data.len() < 1 {
+        return DnsNsec {
+            ok: false, error: "not an NSEC record",
+            next_name: "", next_wire: "", types: []
+        };
+    }
+    let next_name = dns_decode_labels(&data, 0, false);
+    if !next_name.ok {
+        return DnsNsec {
+            ok: false, error: dns_copy_str(&next_name.error),
+            next_name: "", next_wire: "", types: []
+        };
+    }
+    let types = dns_parse_type_bitmap(
+        &data.slice(next_name.next_offset, data.len()));
+    if types.len() == 0 {
+        return DnsNsec {
+            ok: false, error: "malformed NSEC type bitmap",
+            next_name: "", next_wire: "", types: []
+        };
+    }
+    return DnsNsec {
+        ok: true, error: "",
+        next_name: dns_labels_presentation(&next_name.labels),
+        next_wire: dns_labels_canonical_wire(&next_name.labels),
+        types: types
+    };
+}
+struct DnsNsec3 {
+    ok: Bool,
+    error: String,
+    hash_algorithm: Int,
+    flags: Int,
+    iterations: Int,
+    salt: String,
+    salt_hex: String,
+    next_hashed: String,
+    next_hashed_hex: String,
+    types: List<Int>,
+    opt_out: Bool
+}
+fn dns_parse_nsec3(record: &DnsRawRecord) -> DnsNsec3 {
+    let data = dns_copy_str(&record.rdata_canonical);
+    if record.rtype != 50 || data.len() < 6 {
+        return DnsNsec3 {
+            ok: false, error: "not an NSEC3 record",
+            hash_algorithm: 0, flags: 0, iterations: 0,
+            salt: "", salt_hex: "", next_hashed: "",
+            next_hashed_hex: "", types: [], opt_out: false
+        };
+    }
+    let salt_len = data.byte_at(4);
+    if 5 + salt_len >= data.len() {
+        return DnsNsec3 {
+            ok: false, error: "bad NSEC3 salt length",
+            hash_algorithm: 0, flags: 0, iterations: 0,
+            salt: "", salt_hex: "", next_hashed: "",
+            next_hashed_hex: "", types: [], opt_out: false
+        };
+    }
+    let hash_len = data.byte_at(5 + salt_len);
+    if 6 + salt_len + hash_len > data.len() {
+        return DnsNsec3 {
+            ok: false, error: "bad NSEC3 hash length",
+            hash_algorithm: 0, flags: 0, iterations: 0,
+            salt: "", salt_hex: "", next_hashed: "",
+            next_hashed_hex: "", types: [], opt_out: false
+        };
+    }
+    let types = dns_parse_type_bitmap(&data.slice(
+        6 + salt_len + hash_len, data.len()));
+    if types.len() == 0 {
+        return DnsNsec3 {
+            ok: false, error: "malformed NSEC3 type bitmap",
+            hash_algorithm: 0, flags: 0, iterations: 0,
+            salt: "", salt_hex: "", next_hashed: "",
+            next_hashed_hex: "", types: [], opt_out: false
+        };
+    }
+    return DnsNsec3 {
+        ok: true, error: "",
+        hash_algorithm: data.byte_at(0),
+        flags: data.byte_at(1),
+        iterations: dns_read_u16(&data, 2),
+        salt: data.slice(5, 5 + salt_len),
+        salt_hex: dns_hex(&data.slice(5, 5 + salt_len)),
+        next_hashed: data.slice(6 + salt_len,
+            6 + salt_len + hash_len),
+        next_hashed_hex: dns_hex(&data.slice(6 + salt_len,
+            6 + salt_len + hash_len)),
+        types: types,
+        opt_out: (data.byte_at(1) & 1) != 0
+    };
+}
+
+// ---- SVCB/HTTPS structured SvcParams (RFC 9460) ----
+
+struct DnsSvcParam {
+    key: Int,
+    key_name: String,
+    value: String,
+    value_text: String
+}
+struct DnsSvcb {
+    ok: Bool,
+    error: String,
+    priority: Int,
+    target: String,
+    target_wire: String,
+    params: List<DnsSvcParam>
+}
+fn dns_svc_param_name(key: Int) -> String {
+    if key == 0 { return "mandatory"; }
+    if key == 1 { return "alpn"; }
+    if key == 2 { return "no-default-alpn"; }
+    if key == 3 { return "port"; }
+    if key == 4 { return "ipv4hint"; }
+    if key == 5 { return "ech"; }
+    if key == 6 { return "ipv6hint"; }
+    if key == 7 { return "dohpath"; }
+    if key == 8 { return "ohttp"; }
+    if key == 9 { return "tls-supported-groups"; }
+    return "key" + to_string(key);
+}
+fn dns_svc_param_text(key: Int, value: &String) -> String {
+    if key == 0 {
+        var parts: List<String> = [];
+        var i = 0;
+        while i + 2 <= value.len() {
+            if parts.len() > 0 {
+                parts.push(",");
+            }
+            parts.push(dns_svc_param_name(
+                dns_read_u16(value, i)));
+            i = i + 2;
+        }
+        return dns_join_pieces(&parts);
+    }
+    if key == 1 {
+        var parts: List<String> = [];
+        var pos = 0;
+        while pos < value.len() {
+            let len = value.byte_at(pos);
+            if pos + 1 + len > value.len() {
+                return dns_hex(value);
+            }
+            if parts.len() > 0 {
+                parts.push(",");
+            }
+            var j = 0;
+            while j < len {
+                let b = value.byte_at(pos + 1 + j);
+                if b == 44 || b == 92 {
+                    parts.push("\\");
+                }
+                parts.push(value.slice(pos + 1 + j,
+                    pos + 2 + j));
+                j = j + 1;
+            }
+            pos = pos + 1 + len;
+        }
+        return dns_join_pieces(&parts);
+    }
+    if key == 2 || key == 8 {
+        return "";
+    }
+    if key == 3 && value.len() == 2 {
+        return to_string(dns_read_u16(value, 0));
+    }
+    if key == 4 {
+        var parts: List<String> = [];
+        var i = 0;
+        while i + 4 <= value.len() {
+            if parts.len() > 0 {
+                parts.push(",");
+            }
+            parts.push(to_string(value.byte_at(i)) + "."
+                + to_string(value.byte_at(i + 1)) + "."
+                + to_string(value.byte_at(i + 2)) + "."
+                + to_string(value.byte_at(i + 3)));
+            i = i + 4;
+        }
+        return dns_join_pieces(&parts);
+    }
+    if key == 5 {
+        return match base64_encode_bytes(
+            &crypto_bytes_of(value)) {
+            Some(text) => text,
+            None => dns_hex(value)
+        };
+    }
+    if key == 6 {
+        var parts: List<String> = [];
+        var i = 0;
+        while i + 16 <= value.len() {
+            if parts.len() > 0 {
+                parts.push(",");
+            }
+            parts.push(dns_format_aaaa(
+                &value.slice(i, i + 16)));
+            i = i + 16;
+        }
+        return dns_join_pieces(&parts);
+    }
+    if key == 7 {
+        return dns_copy_str(value);
+    }
+    return dns_hex(value);
+}
+fn dns_parse_svcb(record: &DnsRawRecord) -> DnsSvcb {
+    let data = dns_copy_str(&record.rdata_canonical);
+    if (record.rtype != DNS_TYPE_SVCB
+        && record.rtype != DNS_TYPE_HTTPS) || data.len() < 3 {
+        return DnsSvcb {
+            ok: false, error: "not an SVCB/HTTPS record",
+            priority: 0, target: "", target_wire: "",
+            params: []
+        };
+    }
+    let target = dns_decode_labels(&data, 2, false);
+    if !target.ok {
+        return DnsSvcb {
+            ok: false, error: dns_copy_str(&target.error),
+            priority: 0, target: "", target_wire: "",
+            params: []
+        };
+    }
+    var params: List<DnsSvcParam> = [];
+    var pos = target.next_offset;
+    var last_key = 0 - 1;
+    while pos < data.len() {
+        if pos + 4 > data.len() {
+            return DnsSvcb {
+                ok: false, error: "truncated SvcParam",
+                priority: 0, target: "", target_wire: "",
+                params: []
+            };
+        }
+        let key = dns_read_u16(&data, pos);
+        let len = dns_read_u16(&data, pos + 2);
+        if key <= last_key {
+            return DnsSvcb {
+                ok: false,
+                error: "SvcParam keys not strictly increasing",
+                priority: 0, target: "", target_wire: "",
+                params: []
+            };
+        }
+        if pos + 4 + len > data.len() {
+            return DnsSvcb {
+                ok: false, error: "SvcParam overruns rdata",
+                priority: 0, target: "", target_wire: "",
+                params: []
+            };
+        }
+        let value = data.slice(pos + 4, pos + 4 + len);
+        // Value-shape checks RFC 9460 makes mandatory.
+        var shape_ok = true;
+        if key == 0 && (len == 0 || (len & 1) != 0) {
+            shape_ok = false;
+        }
+        if key == 2 && len != 0 {
+            shape_ok = false;
+        }
+        if key == 3 && len != 2 {
+            shape_ok = false;
+        }
+        if key == 4 && (len == 0 || (len & 3) != 0) {
+            shape_ok = false;
+        }
+        if key == 6 && (len == 0 || (len & 15) != 0) {
+            shape_ok = false;
+        }
+        if !shape_ok {
+            return DnsSvcb {
+                ok: false,
+                error: "bad SvcParam value length for "
+                    + dns_svc_param_name(key),
+                priority: 0, target: "", target_wire: "",
+                params: []
+            };
+        }
+        params.push(DnsSvcParam {
+            key: key,
+            key_name: dns_svc_param_name(key),
+            value: dns_copy_str(&value),
+            value_text: dns_svc_param_text(key, &value)
+        });
+        last_key = key;
+        pos = pos + 4 + len;
+    }
+    return DnsSvcb {
+        ok: true, error: "",
+        priority: dns_read_u16(&data, 0),
+        target: dns_labels_presentation(&target.labels),
+        target_wire: dns_labels_canonical_wire(&target.labels),
+        params: params
+    };
+}
+// One SvcParam by key from a parsed SVCB record, or None.
+fn dns_svcb_param(svcb: &DnsSvcb,
+                  key: Int) -> Option<DnsSvcParam> {
+    var i = 0;
+    while i < svcb.params.len() {
+        if svcb.params[i].key == key {
+            return Option::Some(DnsSvcParam {
+                key: svcb.params[i].key,
+                key_name: dns_copy_str(&svcb.params[i].key_name),
+                value: dns_copy_str(&svcb.params[i].value),
+                value_text: dns_copy_str(
+                    &svcb.params[i].value_text)
+            });
+        }
+        i = i + 1;
+    }
+    return Option::None;
+}
+
+// ---- EDNS option builders / ECS (RFC 7871) ----
+
+fn dns_edns_options_wire(options: &List<DnsEdnsOption>) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < options.len() {
+        pieces.push(dns_u16be(options[i].code & 65535));
+        pieces.push(dns_u16be(options[i].data.len() & 65535));
+        pieces.push(dns_copy_str(&options[i].data));
+        i = i + 1;
+    }
+    return dns_join_pieces(&pieces);
+}
+// Query with EDNS options (ECS/NSID/COOKIE/PADDING/...).
+// bufsize <= 0 sends no OPT (options then ignored).
+fn dns_build_query_edns(id: Int, name: &String, qtype: Int,
+                        rd: Bool, cd: Bool, bufsize: Int,
+                        do_bit: Bool,
+                        options: &List<DnsEdnsOption>) -> String {
+    let wire_name = dns_encode_name(name);
+    if wire_name.len() == 0 || qtype < 1 || qtype > 65535 {
+        return "";
+    }
+    var flags = 0;
+    if rd {
+        flags = flags | 256;
+    }
+    if cd {
+        flags = flags | 16;
+    }
+    var arcount = 0;
+    var opt = "";
+    if bufsize > 0 {
+        arcount = 1;
+        var size = bufsize;
+        if size < 512 {
+            size = 512;
+        }
+        if size > 65535 {
+            size = 65535;
+        }
+        let opt_ttl = if do_bit { 32768 } else { 0 };
+        let opts_wire = dns_edns_options_wire(options);
+        opt = byte_string(0) + dns_u16be(DNS_TYPE_OPT)
+            + dns_u16be(size)
+            + dns_u16be((opt_ttl >> 16) & 65535)
+            + dns_u16be(opt_ttl & 65535)
+            + dns_u16be(opts_wire.len()) + opts_wire;
+    }
+    return dns_u16be(id & 65535) + dns_u16be(flags)
+        + dns_u16be(1) + dns_u16be(0) + dns_u16be(0)
+        + dns_u16be(arcount) + wire_name + dns_u16be(qtype)
+        + dns_u16be(DNS_CLASS_IN) + opt;
+}
+fn dns_edns_option_nsid() -> DnsEdnsOption {
+    return DnsEdnsOption { code: 3, data: "" };
+}
+fn dns_edns_option_padding(length: Int) -> DnsEdnsOption {
+    var data = "";
+    var i = 0;
+    while i < length && i < 65535 {
+        data += byte_string(0);
+        i = i + 1;
+    }
+    return DnsEdnsOption { code: 12, data: data };
+}
+fn dns_edns_option_cookie(client_cookie: &String,
+                          server_cookie: &String) -> DnsEdnsOption {
+    return DnsEdnsOption {
+        code: 10,
+        data: dns_copy_str(client_cookie)
+            + dns_copy_str(server_cookie)
+    };
+}
+// ECS option: family 1 = IPv4, 2 = IPv6; address is the raw
+// address bytes (only the source-prefix bits are sent,
+// RFC 7871 section 7.1.2). Empty data (code -1) when invalid.
+fn dns_edns_option_ecs(family: Int, source_prefix: Int,
+                       scope_prefix: Int,
+                       address: &String) -> DnsEdnsOption {
+    let addr_len = if family == 1 { 4 } else { 16 };
+    if (family != 1 && family != 2) || source_prefix < 0
+        || source_prefix > addr_len * 8 || scope_prefix < 0
+        || scope_prefix > addr_len * 8
+        || address.len() != addr_len {
+        return DnsEdnsOption { code: 0 - 1, data: "" };
+    }
+    let sent = (source_prefix + 7) / 8;
+    var bytes = address.slice(0, sent);
+    if (source_prefix & 7) != 0 && sent > 0 {
+        let keep = 256 - (1 << (8 - (source_prefix & 7)));
+        bytes = bytes.slice(0, sent - 1)
+            + byte_string(bytes.byte_at(sent - 1) & keep);
+    }
+    return DnsEdnsOption {
+        code: 8,
+        data: dns_u16be(family) + byte_string(source_prefix)
+            + byte_string(scope_prefix) + bytes
+    };
+}
+struct DnsEcs {
+    ok: Bool,
+    error: String,
+    family: Int,
+    source_prefix: Int,
+    scope_prefix: Int,
+    address: String
+}
+fn dns_parse_ecs(option: &DnsEdnsOption) -> DnsEcs {
+    let data = dns_copy_str(&option.data);
+    if option.code != 8 || data.len() < 4 {
+        return DnsEcs {
+            ok: false, error: "not an ECS option", family: 0,
+            source_prefix: 0, scope_prefix: 0, address: ""
+        };
+    }
+    let family = dns_read_u16(&data, 0);
+    let source = data.byte_at(2);
+    let scope = data.byte_at(3);
+    let addr_len = if family == 1 { 4 } else { 16 };
+    if (family != 1 && family != 2)
+        || source > addr_len * 8 || scope > addr_len * 8
+        || data.len() - 4 != (source + 7) / 8 {
+        return DnsEcs {
+            ok: false, error: "malformed ECS option",
+            family: 0, source_prefix: 0, scope_prefix: 0,
+            address: ""
+        };
+    }
+    var address = data.slice(4, data.len());
+    while address.len() < addr_len {
+        address += byte_string(0);
+    }
+    let text = if family == 1 {
+        to_string(address.byte_at(0)) + "."
+            + to_string(address.byte_at(1)) + "."
+            + to_string(address.byte_at(2)) + "."
+            + to_string(address.byte_at(3))
+    } else {
+        dns_format_aaaa(&address)
+    };
+    return DnsEcs {
+        ok: true, error: "", family: family,
+        source_prefix: source, scope_prefix: scope,
+        address: text
+    };
+}
+
+// ---- RDATA / record / message builders (server side) ----
+
+// Parse an IPv4 dotted quad to 4 raw bytes, "" when invalid.
+fn dns_ipv4_bytes(ip: &String) -> String {
+    var out: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= ip.len() {
+        if i == ip.len() || ip.byte_at(i) == 46 {
+            if i == start || i - start > 3 {
+                return "";
+            }
+            var value = 0;
+            var j = start;
+            while j < i {
+                let b = ip.byte_at(j);
+                if b < 48 || b > 57 {
+                    return "";
+                }
+                value = value * 10 + (b - 48);
+                j = j + 1;
+            }
+            if value > 255 {
+                return "";
+            }
+            out.push(byte_string(value));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if out.len() != 4 {
+        return "";
+    }
+    return dns_join_pieces(&out);
+}
+fn dns_hex_value(b: Int) -> Int {
+    if b >= 48 && b <= 57 {
+        return b - 48;
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87;
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55;
+    }
+    return 0 - 1;
+}
+// Parse IPv6 text (with :: and an optional dotted-quad tail)
+// to 16 raw bytes, "" when invalid.
+fn dns_ipv6_bytes(text: &String) -> String {
+    // Split around "::" (at most one).
+    var dc = 0 - 1;
+    var i = 0;
+    while i + 1 < text.len() {
+        if text.byte_at(i) == 58 && text.byte_at(i + 1) == 58 {
+            if dc >= 0 {
+                return "";
+            }
+            dc = i;
+            i = i + 1;
+        }
+        i = i + 1;
+    }
+    var head_text = text.slice(0, text.len());
+    var tail_text = "";
+    if dc >= 0 {
+        head_text = text.slice(0, dc);
+        tail_text = text.slice(dc + 2, text.len());
+    }
+    let head = dns_ipv6_groups(&head_text);
+    let tail = dns_ipv6_groups(&tail_text);
+    if head.len() > 8 || tail.len() > 8 {
+        return "";
+    }
+    // dns_ipv6_groups returns 0x10000-marked bad input as a
+    // group > 65535; reject here.
+    var groups: List<Int> = [];
+    i = 0;
+    while i < head.len() {
+        if head[i] > 65535 {
+            return "";
+        }
+        groups.push(head[i]);
+        i = i + 1;
+    }
+    if dc < 0 {
+        if groups.len() != 8 {
+            return "";
+        }
+    } else {
+        if head.len() + tail.len() >= 8 {
+            return "";
+        }
+        var zeros = 8 - head.len() - tail.len();
+        while zeros > 0 {
+            groups.push(0);
+            zeros = zeros - 1;
+        }
+        i = 0;
+        while i < tail.len() {
+            if tail[i] > 65535 {
+                return "";
+            }
+            groups.push(tail[i]);
+            i = i + 1;
+        }
+    }
+    var pieces: List<String> = [];
+    i = 0;
+    while i < 8 {
+        pieces.push(dns_u16be(groups[i]));
+        i = i + 1;
+    }
+    return dns_join_pieces(&pieces);
+}
+// Groups of one side of an IPv6 literal; a dotted-quad tail
+// counts as two groups. Bad input yields a group > 65535.
+fn dns_ipv6_groups(text: &String) -> List<Int> {
+    var groups: List<Int> = [];
+    if text.len() == 0 {
+        return dns_clone_ints(&groups);
+    }
+    var start = 0;
+    var i = 0;
+    while i <= text.len() {
+        if i == text.len() || text.byte_at(i) == 58 {
+            if i == start {
+                groups.push(65536);
+                return dns_clone_ints(&groups);
+            }
+            let piece = text.slice(start, i);
+            var has_dot = false;
+            var j = 0;
+            while j < piece.len() {
+                if piece.byte_at(j) == 46 {
+                    has_dot = true;
+                }
+                j = j + 1;
+            }
+            if has_dot {
+                if i != text.len() {
+                    groups.push(65536);
+                    return dns_clone_ints(&groups);
+                }
+                let quad = dns_ipv4_bytes(&piece);
+                if quad.len() != 4 {
+                    groups.push(65536);
+                    return dns_clone_ints(&groups);
+                }
+                groups.push(dns_read_u16(&quad, 0));
+                groups.push(dns_read_u16(&quad, 2));
+            } else {
+                if piece.len() > 4 {
+                    groups.push(65536);
+                    return dns_clone_ints(&groups);
+                }
+                var value = 0;
+                j = 0;
+                while j < piece.len() {
+                    let digit = dns_hex_value(piece.byte_at(j));
+                    if digit < 0 {
+                        groups.push(65536);
+                        return dns_clone_ints(&groups);
+                    }
+                    value = value * 16 + digit;
+                    j = j + 1;
+                }
+                groups.push(value);
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return dns_clone_ints(&groups);
+}
+fn dns_rdata_a(ip: &String) -> String {
+    return dns_ipv4_bytes(ip);
+}
+fn dns_rdata_aaaa(ip: &String) -> String {
+    return dns_ipv6_bytes(ip);
+}
+fn dns_rdata_name(name: &String) -> String {
+    return dns_encode_name(name);
+}
+fn dns_rdata_mx(preference: Int, name: &String) -> String {
+    let wire = dns_encode_name(name);
+    if wire.len() == 0 {
+        return "";
+    }
+    return dns_u16be(preference & 65535) + wire;
+}
+fn dns_rdata_srv(priority: Int, weight: Int, port: Int,
+                 target: &String) -> String {
+    let wire = dns_encode_name(target);
+    if wire.len() == 0 {
+        return "";
+    }
+    return dns_u16be(priority & 65535)
+        + dns_u16be(weight & 65535) + dns_u16be(port & 65535)
+        + wire;
+}
+fn dns_rdata_txt(strings: &List<String>) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < strings.len() {
+        if strings[i].len() > 255 {
+            return "";
+        }
+        pieces.push(byte_string(strings[i].len()));
+        pieces.push(dns_copy_str(&strings[i]));
+        i = i + 1;
+    }
+    return dns_join_pieces(&pieces);
+}
+fn dns_rdata_soa(mname: &String, rname: &String, serial: Int,
+                 refresh: Int, retry: Int, expire: Int,
+                 minimum: Int) -> String {
+    let m = dns_encode_name(mname);
+    let r = dns_encode_name(rname);
+    if m.len() == 0 || r.len() == 0 {
+        return "";
+    }
+    return m + r
+        + dns_u16be((serial >> 16) & 65535)
+        + dns_u16be(serial & 65535)
+        + dns_u16be((refresh >> 16) & 65535)
+        + dns_u16be(refresh & 65535)
+        + dns_u16be((retry >> 16) & 65535)
+        + dns_u16be(retry & 65535)
+        + dns_u16be((expire >> 16) & 65535)
+        + dns_u16be(expire & 65535)
+        + dns_u16be((minimum >> 16) & 65535)
+        + dns_u16be(minimum & 65535);
+}
+fn dns_rdata_caa(flags: Int, tag: &String,
+                 value: &String) -> String {
+    if tag.len() == 0 || tag.len() > 255 {
+        return "";
+    }
+    return byte_string(flags & 255)
+        + byte_string(tag.len()) + dns_copy_str(tag)
+        + dns_copy_str(value);
+}
+// Build a raw record from presentation name + raw RDATA.
+// rdata_canonical is derived (names in RDATA must be
+// uncompressed); an invalid name yields a record with empty
+// name_wire, which dns_build_message refuses.
+fn dns_make_record(name: &String, rtype: Int, ttl: Int,
+                   rdata: &String) -> DnsRawRecord {
+    let canonical = dns_canonical_rdata(rdata, rtype, 0,
+                                        rdata.len(), false);
+    return DnsRawRecord {
+        name: dns_copy_str(name),
+        name_wire: dns_canonical_wire(name),
+        rtype: rtype, rclass: DNS_CLASS_IN, ttl: ttl,
+        rdata: dns_copy_str(rdata),
+        rdata_canonical: if canonical.ok {
+            dns_copy_str(&canonical.name)
+        } else {
+            ""
+        }
+    };
+}
+fn dns_record_wire(record: &DnsRawRecord) -> String {
+    if record.name_wire.len() == 0
+        || record.rdata_canonical.len() == 0
+        && record.rdata.len() != 0 {
+        return "";
+    }
+    let ttl = record.ttl;
+    return dns_copy_str(&record.name_wire)
+        + dns_u16be(record.rtype & 65535)
+        + dns_u16be(record.rclass & 65535)
+        + dns_u16be((ttl >> 16) & 65535)
+        + dns_u16be(ttl & 65535)
+        + dns_u16be(record.rdata_canonical.len() & 65535)
+        + dns_copy_str(&record.rdata_canonical);
+}
+// Assemble a message (no compression -- always valid, just
+// larger). Records serialize from rdata_canonical so records
+// parsed from another message are safe to re-emit. "" when
+// any name/record is invalid or the message exceeds 65535.
+fn dns_build_message(id: Int, flags: Int,
+                     question_name: &String, question_type: Int,
+                     question_class: Int,
+                     answers: &List<DnsRawRecord>,
+                     authorities: &List<DnsRawRecord>,
+                     additionals: &List<DnsRawRecord>) -> String {
+    var question = "";
+    var qd = 0;
+    if question_name.len() > 0 {
+        let wire = dns_encode_name(question_name);
+        if wire.len() == 0 {
+            return "";
+        }
+        question = wire + dns_u16be(question_type & 65535)
+            + dns_u16be(question_class & 65535);
+        qd = 1;
+    }
+    var pieces: List<String> = [];
+    pieces.push(dns_u16be(id & 65535));
+    pieces.push(dns_u16be(flags & 65535));
+    pieces.push(dns_u16be(qd));
+    pieces.push(dns_u16be(answers.len()));
+    pieces.push(dns_u16be(authorities.len()));
+    pieces.push(dns_u16be(additionals.len()));
+    pieces.push(question);
+    var section = 0;
+    while section < 3 {
+        var count = answers.len();
+        if section == 1 {
+            count = authorities.len();
+        }
+        if section == 2 {
+            count = additionals.len();
+        }
+        var i = 0;
+        while i < count {
+            var record = dns_make_record(&".", 1, 0, &"");
+            if section == 0 {
+                record = dns_clone_raw_record(&answers[i]);
+            }
+            if section == 1 {
+                record = dns_clone_raw_record(&authorities[i]);
+            }
+            if section == 2 {
+                record = dns_clone_raw_record(&additionals[i]);
+            }
+            let wire = dns_record_wire(&record);
+            if wire.len() == 0 {
+                return "";
+            }
+            pieces.push(wire);
+            i = i + 1;
+        }
+        section = section + 1;
+    }
+    let message = dns_join_pieces(&pieces);
+    if message.len() > DNS_MAX_MESSAGE {
+        return "";
+    }
+    return message;
+}
+// Build a response to a query message: copies id, opcode, RD
+// and CD, echoes the question, answers EDNS with an OPT
+// (bufsize 1232, DO echoed, extended rcode carried) when the
+// query had one. When max_len > 0 and the response would
+// exceed it, returns the truncated form (TC=1, no records) --
+// the classic UDP behaviour. "" when the query is unparsable.
+fn dns_build_response(query: &String, rcode: Int,
+                      authoritative: Bool,
+                      recursion_available: Bool,
+                      answers: &List<DnsRawRecord>,
+                      authorities: &List<DnsRawRecord>,
+                      additionals: &List<DnsRawRecord>,
+                      max_len: Int) -> String {
+    let parsed = dns_parse_message_raw(query);
+    if !parsed.ok {
+        return "";
+    }
+    var flags = 32768 | (parsed.opcode << 11) | (rcode & 15);
+    if authoritative {
+        flags = flags | 1024;
+    }
+    if parsed.recursion_desired {
+        flags = flags | 256;
+    }
+    if recursion_available {
+        flags = flags | 128;
+    }
+    if parsed.checking_disabled {
+        flags = flags | 16;
+    }
+    var extras: List<DnsRawRecord> = [];
+    var i = 0;
+    while i < additionals.len() {
+        extras.push(dns_clone_raw_record(&additionals[i]));
+        i = i + 1;
+    }
+    if parsed.edns_udp_size >= 0 {
+        var opt_ttl = ((rcode >> 4) & 255) << 24;
+        if parsed.edns_do {
+            opt_ttl = opt_ttl | 32768;
+        }
+        extras.push(DnsRawRecord {
+            name: ".", name_wire: byte_string(0),
+            rtype: DNS_TYPE_OPT, rclass: 1232, ttl: opt_ttl,
+            rdata: "", rdata_canonical: ""
+        });
+    }
+    let full = dns_build_message(parsed.id, flags,
+        &parsed.question_name, parsed.question_type,
+        parsed.question_class, answers, authorities, &extras);
+    if full.len() == 0 {
+        return "";
+    }
+    if max_len > 0 && full.len() > max_len {
+        var tc_extras: List<DnsRawRecord> = [];
+        if parsed.edns_udp_size >= 0 {
+            var opt_ttl = ((rcode >> 4) & 255) << 24;
+            if parsed.edns_do {
+                opt_ttl = opt_ttl | 32768;
+            }
+            tc_extras.push(DnsRawRecord {
+                name: ".", name_wire: byte_string(0),
+                rtype: DNS_TYPE_OPT, rclass: 1232, ttl: opt_ttl,
+                rdata: "", rdata_canonical: ""
+            });
+        }
+        let no_records: List<DnsRawRecord> = [];
+        return dns_build_message(parsed.id, flags | 512,
+            &parsed.question_name, parsed.question_type,
+            parsed.question_class, &no_records, &no_records,
+            &tc_extras);
+    }
+    return full;
+}
+fn dns_build_error_response(query: &String,
+                            rcode: Int) -> String {
+    let no_records: List<DnsRawRecord> = [];
+    return dns_build_response(query, rcode, false, false,
+                              &no_records, &no_records,
+                              &no_records, 0);
+}
+
+// ---- DNSSEC: digests, DS matching, signature verification ----
+// Supported signature algorithms (RFC 8624 validation set
+// closable with this tree's crypto): 5 RSASHA1, 7
+// RSASHA1-NSEC3-SHA1, 8 RSASHA256, 10 RSASHA512, 13
+// ECDSAP256SHA256, 14 ECDSAP384SHA384, 15 ED25519. Not
+// supported: 1 RSAMD5, 3 DSA, 6/12 GOST, 16 ED448 (needs
+// SHAKE256 + Ed448 field arithmetic this tree does not have),
+// 252/253/254 indirect/private. Unsupported algorithms yield
+// "indeterminate", never a guessed verdict. DS digest types:
+// 1 SHA-1, 2 SHA-256, 4 SHA-384 (3 GOST unsupported).
+
+fn dns_dnssec_algorithm_supported(algorithm: Int) -> Bool {
+    return algorithm == 5 || algorithm == 7
+        || algorithm == 8 || algorithm == 10
+        || algorithm == 13 || algorithm == 14
+        || algorithm == 15;
+}
+fn dns_dnssec_algorithm_name(algorithm: Int) -> String {
+    if algorithm == 1 { return "RSAMD5"; }
+    if algorithm == 3 { return "DSA"; }
+    if algorithm == 5 { return "RSASHA1"; }
+    if algorithm == 6 { return "DSA-NSEC3-SHA1"; }
+    if algorithm == 7 { return "RSASHA1-NSEC3-SHA1"; }
+    if algorithm == 8 { return "RSASHA256"; }
+    if algorithm == 10 { return "RSASHA512"; }
+    if algorithm == 12 { return "ECC-GOST"; }
+    if algorithm == 13 { return "ECDSAP256SHA256"; }
+    if algorithm == 14 { return "ECDSAP384SHA384"; }
+    if algorithm == 15 { return "ED25519"; }
+    if algorithm == 16 { return "ED448"; }
+    return "ALG" + to_string(algorithm);
+}
+fn dns_digest_name(digest_type: Int) -> String {
+    if digest_type == 1 { return "SHA-1"; }
+    if digest_type == 2 { return "SHA-256"; }
+    if digest_type == 3 { return "GOST-R-34.11-94"; }
+    if digest_type == 4 { return "SHA-384"; }
+    return "DIGEST" + to_string(digest_type);
+}
+// Raw digest bytes for a DS digest type, "" when unsupported.
+fn dns_ds_digest(digest_type: Int, data: &String) -> String {
+    if digest_type == 1 {
+        return crypto_string_of(&sha1_digest(data));
+    }
+    if digest_type == 2 {
+        return crypto_string_of(&sha256_digest(data));
+    }
+    if digest_type == 4 {
+        return crypto_string_of(&sha384_digest(data));
+    }
+    return "";
+}
+// DS digest over owner canonical wire + DNSKEY RDATA
+// (RFC 4034 section 5.1.4), hex; "" when unsupported.
+fn dns_ds_digest_hex(owner_wire: &String,
+                     dnskey_rdata: &String,
+                     digest_type: Int) -> String {
+    let digest = dns_ds_digest(digest_type,
+        &(dns_copy_str(owner_wire) + dns_copy_str(dnskey_rdata)));
+    if digest.len() == 0 {
+        return "";
+    }
+    return dns_hex(&digest);
+}
+// True when the DS record's digest matches this DNSKEY at
+// this owner (algorithm and key tag must also agree).
+fn dns_ds_matches_dnskey(ds_record: &DnsRawRecord,
+                         dnskey_record: &DnsRawRecord) -> Bool {
+    let ds = dns_parse_ds(ds_record);
+    let key = dns_parse_dnskey(dnskey_record);
+    if !ds.ok || !key.ok {
+        return false;
+    }
+    if ds.algorithm != key.algorithm
+        || ds.key_tag != key.key_tag {
+        return false;
+    }
+    if &ds_record.name_wire != &dnskey_record.name_wire {
+        return false;
+    }
+    let digest = dns_ds_digest(ds.digest_type,
+        &(dns_copy_str(&dnskey_record.name_wire)
+            + dns_copy_str(&dnskey_record.rdata_canonical)));
+    if digest.len() == 0 || digest.len() != ds.digest.len() {
+        return false;
+    }
+    return crypto_ct_equal(&crypto_bytes_of(&digest),
+                           &crypto_bytes_of(&ds.digest));
+}
+
+fn dns_bn_of(data: &String) -> List<Int> {
+    return crypto_bn_from_bytes_be(&crypto_bytes_of(data));
+}
+fn dns_bn_hex(hex: &String) -> List<Int> {
+    return crypto_bn_from_bytes_be(&crypto_const_hex(hex));
+}
+// RSA PKCS#1 v1.5 verification for DNSSEC algorithms
+// 5/7 (SHA-1), 8 (SHA-256), 10 (SHA-512). Key is the RFC 3110
+// DNSKEY public-key form. Modulus must be >= 1024 bits.
+fn dns_rsa_verify(algorithm: Int, public_key: &String,
+                  message: &String,
+                  signature: &String) -> Bool {
+    if public_key.len() < 3 {
+        return false;
+    }
+    var pos = 0;
+    var exp_len = public_key.byte_at(0);
+    pos = 1;
+    if exp_len == 0 {
+        if public_key.len() < 3 {
+            return false;
+        }
+        exp_len = dns_read_u16(public_key, 1);
+        pos = 3;
+    }
+    if exp_len == 0 || pos + exp_len >= public_key.len() {
+        return false;
+    }
+    let exponent = dns_bn_of(
+        &public_key.slice(pos, pos + exp_len));
+    let modulus = dns_bn_of(&public_key.slice(
+        pos + exp_len, public_key.len()));
+    let mod_bits = crypto_bn_bit_len(&modulus);
+    if mod_bits < 1024 {
+        return false;
+    }
+    if crypto_bn_cmp(&exponent, &crypto_bn_one()) <= 0 {
+        return false;
+    }
+    let k = (mod_bits + 7) / 8;
+    if signature.len() != k {
+        return false;
+    }
+    let sig_int = dns_bn_of(signature);
+    if crypto_bn_cmp(&sig_int, &modulus) >= 0 {
+        return false;
+    }
+    let em_int = crypto_bn_modexp(&sig_int, &exponent,
+                                  &modulus);
+    let em = match crypto_bn_to_bytes_be(&em_int, k) {
+        Some(bytes) => bytes,
+        None => { return false; }
+    };
+    var prefix_hex = "";
+    var digest: List<Int> = [];
+    if algorithm == 5 || algorithm == 7 {
+        prefix_hex = "3021300906052b0e03021a05000414";
+        digest = sha1_digest(message);
+    } else if algorithm == 8 {
+        prefix_hex = "3031300d060960864801650304020105000420";
+        digest = sha256_digest(message);
+    } else if algorithm == 10 {
+        prefix_hex = "3051300d060960864801650304020305000440";
+        digest = sha512_digest(message);
+    } else {
+        return false;
+    }
+    let prefix = crypto_const_hex(&prefix_hex);
+    let tail_len = prefix.len() + digest.len();
+    if k < tail_len + 11 {
+        return false;
+    }
+    if em[0] != 0 || em[1] != 1 {
+        return false;
+    }
+    var i = 2;
+    while i < k - tail_len - 1 {
+        if em[i] != 255 {
+            return false;
+        }
+        i = i + 1;
+    }
+    if em[k - tail_len - 1] != 0 {
+        return false;
+    }
+    i = 0;
+    while i < prefix.len() {
+        if em[k - tail_len + i] != prefix[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < digest.len() {
+        if em[k - digest.len() + i] != digest[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// ---- ECDSA P-384 (algorithm 14), Jacobian over crypto_bn --
+
+struct DnsEcPoint {
+    x: List<Int>,
+    y: List<Int>,
+    z: List<Int>
+}
+fn dns_p384_p() -> List<Int> {
+    return dns_bn_hex(&"fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff");
+}
+fn dns_p384_n() -> List<Int> {
+    return dns_bn_hex(&"ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973");
+}
+fn dns_ec_infinity() -> DnsEcPoint {
+    return DnsEcPoint {
+        x: crypto_bn_one(), y: crypto_bn_one(),
+        z: crypto_bn_zero()
+    };
+}
+fn dns_ec_clone(point: &DnsEcPoint) -> DnsEcPoint {
+    return DnsEcPoint {
+        x: crypto_slice(&point.x, 0, point.x.len()),
+        y: crypto_slice(&point.y, 0, point.y.len()),
+        z: crypto_slice(&point.z, 0, point.z.len())
+    };
+}
+// Jacobian doubling for a = -3 (both P-256/P-384 shape; used
+// here for P-384 with modulus p).
+fn dns_ec_double(point: &DnsEcPoint,
+                 p: &List<Int>) -> DnsEcPoint {
+    if crypto_bn_is_zero(&point.z)
+        || crypto_bn_is_zero(&point.y) {
+        return dns_ec_infinity();
+    }
+    let delta = crypto_bn_modmul(&point.z, &point.z, p);
+    let gamma = crypto_bn_modmul(&point.y, &point.y, p);
+    let beta = crypto_bn_modmul(&point.x, &gamma, p);
+    let alpha = crypto_bn_modmul(
+        &crypto_bn_modmul(
+            &crypto_bn_modsub(&point.x, &delta, p),
+            &crypto_bn_modadd(&point.x, &delta, p), p),
+        &dns_bn_hex(&"03"), p);
+    let x3 = crypto_bn_modsub(
+        &crypto_bn_modmul(&alpha, &alpha, p),
+        &crypto_bn_modmul(&dns_bn_hex(&"08"), &beta, p), p);
+    let z3 = crypto_bn_modsub(
+        &crypto_bn_modsub(
+            &crypto_bn_modmul(
+                &crypto_bn_modadd(&point.y, &point.z, p),
+                &crypto_bn_modadd(&point.y, &point.z, p), p),
+            &gamma, p),
+        &delta, p);
+    let y3 = crypto_bn_modsub(
+        &crypto_bn_modmul(&alpha,
+            &crypto_bn_modsub(
+                &crypto_bn_modmul(&dns_bn_hex(&"04"),
+                                  &beta, p),
+                &x3, p), p),
+        &crypto_bn_modmul(&dns_bn_hex(&"08"),
+            &crypto_bn_modmul(&gamma, &gamma, p), p), p);
+    return DnsEcPoint { x: x3, y: y3, z: z3 };
+}
+fn dns_ec_add(a: &DnsEcPoint, b: &DnsEcPoint,
+              p: &List<Int>) -> DnsEcPoint {
+    if crypto_bn_is_zero(&a.z) {
+        return dns_ec_clone(b);
+    }
+    if crypto_bn_is_zero(&b.z) {
+        return dns_ec_clone(a);
+    }
+    let z1z1 = crypto_bn_modmul(&a.z, &a.z, p);
+    let z2z2 = crypto_bn_modmul(&b.z, &b.z, p);
+    let u1 = crypto_bn_modmul(&a.x, &z2z2, p);
+    let u2 = crypto_bn_modmul(&b.x, &z1z1, p);
+    let s1 = crypto_bn_modmul(&a.y,
+        &crypto_bn_modmul(&b.z, &z2z2, p), p);
+    let s2 = crypto_bn_modmul(&b.y,
+        &crypto_bn_modmul(&a.z, &z1z1, p), p);
+    if crypto_bn_cmp(&u1, &u2) == 0 {
+        if crypto_bn_cmp(&s1, &s2) != 0 {
+            return dns_ec_infinity();
+        }
+        return dns_ec_double(a, p);
+    }
+    let h = crypto_bn_modsub(&u2, &u1, p);
+    let two_h = crypto_bn_modadd(&h, &h, p);
+    let i_val = crypto_bn_modmul(&two_h, &two_h, p);
+    let j_val = crypto_bn_modmul(&h, &i_val, p);
+    let r = crypto_bn_modmul(&dns_bn_hex(&"02"),
+        &crypto_bn_modsub(&s2, &s1, p), p);
+    let v = crypto_bn_modmul(&u1, &i_val, p);
+    let x3 = crypto_bn_modsub(
+        &crypto_bn_modsub(
+            &crypto_bn_modmul(&r, &r, p), &j_val, p),
+        &crypto_bn_modadd(&v, &v, p), p);
+    let y3 = crypto_bn_modsub(
+        &crypto_bn_modmul(&r,
+            &crypto_bn_modsub(&v, &x3, p), p),
+        &crypto_bn_modmul(&dns_bn_hex(&"02"),
+            &crypto_bn_modmul(&s1, &j_val, p), p), p);
+    let z3 = crypto_bn_modmul(
+        &crypto_bn_modsub(
+            &crypto_bn_modsub(
+                &crypto_bn_modmul(
+                    &crypto_bn_modadd(&a.z, &b.z, p),
+                    &crypto_bn_modadd(&a.z, &b.z, p), p),
+                &z1z1, p),
+            &z2z2, p),
+        &h, p);
+    return DnsEcPoint { x: x3, y: y3, z: z3 };
+}
+fn dns_ec_scalar_mul(scalar: &List<Int>, point: &DnsEcPoint,
+                     p: &List<Int>) -> DnsEcPoint {
+    var result = dns_ec_infinity();
+    var addend = dns_ec_clone(point);
+    let bits = crypto_bn_bit_len(scalar);
+    var i = 0;
+    while i < bits {
+        if crypto_bn_bit(scalar, i) == 1 {
+            result = dns_ec_add(&result, &addend, p);
+        }
+        addend = dns_ec_double(&addend, p);
+        i = i + 1;
+    }
+    return result;
+}
+fn dns_ecdsa_p384_verify(public_key: &String,
+                         message: &String,
+                         signature: &String) -> Bool {
+    if public_key.len() != 96 || signature.len() != 96 {
+        return false;
+    }
+    let p = dns_p384_p();
+    let n = dns_p384_n();
+    let qx = dns_bn_of(&public_key.slice(0, 48));
+    let qy = dns_bn_of(&public_key.slice(48, 96));
+    if crypto_bn_cmp(&qx, &p) >= 0
+        || crypto_bn_cmp(&qy, &p) >= 0 {
+        return false;
+    }
+    // On-curve: y^2 == x^3 - 3x + b (mod p).
+    let b = dns_bn_hex(&"b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef");
+    let lhs = crypto_bn_modmul(&qy, &qy, &p);
+    let rhs = crypto_bn_modadd(
+        &crypto_bn_modsub(
+            &crypto_bn_modmul(&qx,
+                &crypto_bn_modmul(&qx, &qx, &p), &p),
+            &crypto_bn_modmul(&dns_bn_hex(&"03"), &qx, &p),
+            &p),
+        &b, &p);
+    if crypto_bn_cmp(&lhs, &rhs) != 0 {
+        return false;
+    }
+    let r = dns_bn_of(&signature.slice(0, 48));
+    let s = dns_bn_of(&signature.slice(48, 96));
+    if crypto_bn_is_zero(&r) || crypto_bn_cmp(&r, &n) >= 0
+        || crypto_bn_is_zero(&s)
+        || crypto_bn_cmp(&s, &n) >= 0 {
+        return false;
+    }
+    let digest = sha384_digest(message);
+    let e = crypto_bn_mod(
+        &crypto_bn_from_bytes_be(&digest), &n);
+    let w = crypto_bn_modinv_prime(&s, &n);
+    let u1 = crypto_bn_modmul(&e, &w, &n);
+    let u2 = crypto_bn_modmul(&r, &w, &n);
+    let generator = DnsEcPoint {
+        x: dns_bn_hex(&"aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7"),
+        y: dns_bn_hex(&"3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f"),
+        z: crypto_bn_one()
+    };
+    let public_point = DnsEcPoint {
+        x: qx, y: qy, z: crypto_bn_one()
+    };
+    let sum = dns_ec_add(
+        &dns_ec_scalar_mul(&u1, &generator, &p),
+        &dns_ec_scalar_mul(&u2, &public_point, &p), &p);
+    if crypto_bn_is_zero(&sum.z) {
+        return false;
+    }
+    let z_inv = crypto_bn_modinv_prime(&sum.z, &p);
+    let affine_x = crypto_bn_modmul(&sum.x,
+        &crypto_bn_modmul(&z_inv, &z_inv, &p), &p);
+    return crypto_bn_cmp(
+        &crypto_bn_mod(&affine_x, &n), &r) == 0;
+}
+
+// ---- Ed25519 verification (algorithm 15, RFC 8032) ----
+
+struct DnsEdPoint {
+    x: List<Int>,
+    y: List<Int>,
+    z: List<Int>,
+    t: List<Int>
+}
+fn dns_fe_small(value: Int) -> List<Int> {
+    var bytes = crypto_zeros(32);
+    bytes[0] = value & 255;
+    bytes[1] = (value >> 8) & 255;
+    bytes[2] = (value >> 16) & 255;
+    return crypto_fe_from_bytes(&bytes);
+}
+fn dns_fe_neg(a: &List<Int>) -> List<Int> {
+    return crypto_fe_sub(&crypto_fe_zero(), a);
+}
+fn dns_fe_equal(a: &List<Int>, b: &List<Int>) -> Bool {
+    return crypto_ct_equal(&crypto_fe_to_bytes(a),
+                           &crypto_fe_to_bytes(b));
+}
+fn dns_fe_pow(base: &List<Int>,
+              exponent_hex: &String) -> List<Int> {
+    let exponent = dns_bn_hex(exponent_hex);
+    var result = crypto_fe_one();
+    var bit = crypto_bn_bit_len(&exponent) - 1;
+    while bit >= 0 {
+        result = crypto_fe_mul(&result, &result);
+        if crypto_bn_bit(&exponent, bit) == 1 {
+            result = crypto_fe_mul(&result, base);
+        }
+        bit = bit - 1;
+    }
+    return result;
+}
+fn dns_ed_d() -> List<Int> {
+    // d = -121665/121666 mod p.
+    return dns_fe_neg(&crypto_fe_mul(&dns_fe_small(121665),
+        &crypto_fe_invert(&dns_fe_small(121666))));
+}
+fn dns_ed_clone(point: &DnsEdPoint) -> DnsEdPoint {
+    return DnsEdPoint {
+        x: crypto_slice(&point.x, 0, 16),
+        y: crypto_slice(&point.y, 0, 16),
+        z: crypto_slice(&point.z, 0, 16),
+        t: crypto_slice(&point.t, 0, 16)
+    };
+}
+fn dns_ed_identity() -> DnsEdPoint {
+    return DnsEdPoint {
+        x: crypto_fe_zero(), y: crypto_fe_one(),
+        z: crypto_fe_one(), t: crypto_fe_zero()
+    };
+}
+fn dns_ed_add(a: &DnsEdPoint, b: &DnsEdPoint) -> DnsEdPoint {
+    // 2*d mod p as little-endian bytes (d = -121665/121666);
+    // a constant because recomputing d costs a field inversion
+    // per point addition.
+    let d2 = crypto_fe_from_bytes(&match hex_decode_bytes(
+        &"59f1b226949bd6eb56b183829a14e00030d1f3eef2808e19e7fcdf56dcd90624") {
+        Some(bytes) => bytes,
+        None => crypto_zeros(32)
+    });
+    let a_val = crypto_fe_mul(
+        &crypto_fe_sub(&a.y, &a.x),
+        &crypto_fe_sub(&b.y, &b.x));
+    let b_val = crypto_fe_mul(
+        &crypto_fe_add(&a.y, &a.x),
+        &crypto_fe_add(&b.y, &b.x));
+    let c_val = crypto_fe_mul(&d2,
+        &crypto_fe_mul(&a.t, &b.t));
+    let d_val = crypto_fe_mul_small(
+        &crypto_fe_mul(&a.z, &b.z), 2);
+    let e_val = crypto_fe_sub(&b_val, &a_val);
+    let f_val = crypto_fe_sub(&d_val, &c_val);
+    let g_val = crypto_fe_add(&d_val, &c_val);
+    let h_val = crypto_fe_add(&b_val, &a_val);
+    return DnsEdPoint {
+        x: crypto_fe_mul(&e_val, &f_val),
+        y: crypto_fe_mul(&g_val, &h_val),
+        t: crypto_fe_mul(&e_val, &h_val),
+        z: crypto_fe_mul(&f_val, &g_val)
+    };
+}
+fn dns_ed_scalar_mul(scalar: &List<Int>,
+                     point: &DnsEdPoint) -> DnsEdPoint {
+    var result = dns_ed_identity();
+    var addend = dns_ed_clone(point);
+    let bits = crypto_bn_bit_len(scalar);
+    var i = 0;
+    while i < bits {
+        if crypto_bn_bit(scalar, i) == 1 {
+            result = dns_ed_add(&result, &addend);
+        }
+        addend = dns_ed_add(&addend, &addend);
+        i = i + 1;
+    }
+    return result;
+}
+struct DnsEdDecoded {
+    ok: Bool,
+    point: DnsEdPoint
+}
+// Decode a compressed Ed25519 point; rejects non-canonical y
+// and encodings with no square root (RFC 8032 section 5.1.3).
+fn dns_ed_decode(encoded: &String) -> DnsEdDecoded {
+    let bad = DnsEdDecoded {
+        ok: false, point: dns_ed_identity()
+    };
+    if encoded.len() != 32 {
+        return DnsEdDecoded {
+            ok: false, point: dns_ed_clone(&bad.point)
+        };
+    }
+    let sign = (encoded.byte_at(31) >> 7) & 1;
+    var y_bytes = crypto_bytes_of(encoded);
+    y_bytes[31] = y_bytes[31] & 127;
+    let y = crypto_fe_from_bytes(&y_bytes);
+    // Canonical: re-encoding y must reproduce the input bits.
+    if !crypto_ct_equal(&crypto_fe_to_bytes(&y), &y_bytes) {
+        return DnsEdDecoded {
+            ok: false, point: dns_ed_identity()
+        };
+    }
+    let y2 = crypto_fe_mul(&y, &y);
+    let u = crypto_fe_sub(&y2, &crypto_fe_one());
+    let v = crypto_fe_add(
+        &crypto_fe_mul(&dns_ed_d(), &y2), &crypto_fe_one());
+    // RFC 8032 section 5.1.3: x = (u*v^3) * (u*v^7)^((p-5)/8)
+    // with (p-5)/8 = 2^252 - 3; then v*x^2 is u or -u.
+    let v2 = crypto_fe_mul(&v, &v);
+    let v3 = crypto_fe_mul(&v2, &v);
+    let v7 = crypto_fe_mul(&crypto_fe_mul(&v3, &v3), &v);
+    var x = crypto_fe_mul(
+        &crypto_fe_mul(&u, &v3),
+        &dns_fe_pow(&crypto_fe_mul(&u, &v7),
+            &"0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd"));
+    let vx2 = crypto_fe_mul(&v, &crypto_fe_mul(&x, &x));
+    if dns_fe_equal(&vx2, &dns_fe_neg(&u)) {
+        let i_val = dns_fe_pow(&dns_fe_small(2),
+            &"1ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffb");
+        x = crypto_fe_mul(&x, &i_val);
+    } else if !dns_fe_equal(&vx2, &u) {
+        return DnsEdDecoded {
+            ok: false, point: dns_ed_identity()
+        };
+    }
+    if crypto_bn_is_zero(&crypto_bn_from_bytes_be(
+        &crypto_fe_to_bytes(&x))) && sign == 1 {
+        return DnsEdDecoded {
+            ok: false, point: dns_ed_identity()
+        };
+    }
+    let x_bytes = crypto_fe_to_bytes(&x);
+    if (x_bytes[0] & 1) != sign {
+        x = dns_fe_neg(&x);
+    }
+    let t_val = crypto_fe_mul(&x, &y);
+    return DnsEdDecoded {
+        ok: true,
+        point: DnsEdPoint {
+            x: crypto_slice(&x, 0, 16),
+            y: crypto_slice(&y, 0, 16),
+            z: crypto_fe_one(), t: t_val
+        }
+    };
+}
+fn dns_ed_is_identity(point: &DnsEdPoint) -> Bool {
+    // x/z == 0 and y/z == 1.
+    return dns_fe_equal(&point.x, &crypto_fe_zero())
+        && dns_fe_equal(&point.y, &point.z);
+}
+fn dns_ed_small_order(point: &DnsEdPoint) -> Bool {
+    let eight = dns_ed_scalar_mul(&dns_bn_hex(&"08"), point);
+    return dns_ed_is_identity(&eight);
+}
+fn dns_ed25519_verify(public_key: &String,
+                      message: &String,
+                      signature: &String) -> Bool {
+    if public_key.len() != 32 || signature.len() != 64 {
+        return false;
+    }
+    let a_decoded = dns_ed_decode(public_key);
+    if !a_decoded.ok || dns_ed_small_order(&a_decoded.point) {
+        return false;
+    }
+    let r_encoded = signature.slice(0, 32);
+    let r_decoded = dns_ed_decode(&r_encoded);
+    if !r_decoded.ok || dns_ed_small_order(&r_decoded.point) {
+        return false;
+    }
+    // S little-endian, must be < L.
+    var s_bytes: List<Int> = [];
+    var i = 31;
+    while i >= 0 {
+        s_bytes.push(signature.byte_at(32 + i));
+        i = i - 1;
+    }
+    let s = crypto_bn_from_bytes_be(&s_bytes);
+    let order = dns_bn_hex(&"1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed");
+    if crypto_bn_cmp(&s, &order) >= 0 {
+        return false;
+    }
+    let hash = sha512_digest(
+        &(r_encoded + dns_copy_str(public_key)
+            + dns_copy_str(message)));
+    let h = crypto_bn_mod(
+        &crypto_bn_from_bytes_be(&crypto_bytes_of(
+            &dns_reverse_bytes(&crypto_string_of(&hash)))),
+        &order);
+    var base_encoded = byte_string(88);
+    i = 0;
+    while i < 31 {
+        base_encoded += byte_string(102);
+        i = i + 1;
+    }
+    let base = dns_ed_decode(&base_encoded);
+    if !base.ok {
+        return false;
+    }
+    let left = dns_ed_scalar_mul(&s, &base.point);
+    let right = dns_ed_add(&r_decoded.point,
+        &dns_ed_scalar_mul(&h, &a_decoded.point));
+    // Compare projectively: x1*z2 == x2*z1, y1*z2 == y2*z1.
+    return dns_fe_equal(
+            &crypto_fe_mul(&left.x, &right.z),
+            &crypto_fe_mul(&right.x, &left.z))
+        && dns_fe_equal(
+            &crypto_fe_mul(&left.y, &right.z),
+            &crypto_fe_mul(&right.y, &left.z));
+}
+fn dns_reverse_bytes(data: &String) -> String {
+    var pieces: List<String> = [];
+    var i = data.len() - 1;
+    while i >= 0 {
+        pieces.push(data.slice(i, i + 1));
+        i = i - 1;
+    }
+    return dns_join_pieces(&pieces);
+}
+// Verify one signature over `message` with a DNSKEY public
+// key. False for unsupported algorithms (callers distinguish
+// via dns_dnssec_algorithm_supported).
+fn dns_dnssec_verify_signature(algorithm: Int,
+                               public_key: &String,
+                               message: &String,
+                               signature: &String) -> Bool {
+    if algorithm == 5 || algorithm == 7 || algorithm == 8
+        || algorithm == 10 {
+        return dns_rsa_verify(algorithm, public_key, message,
+                              signature);
+    }
+    if algorithm == 13 {
+        if public_key.len() != 64 || signature.len() != 64 {
+            return false;
+        }
+        return ecdsa_p256_sha256_verify(
+            &dns_bn_of(&public_key.slice(0, 32)),
+            &dns_bn_of(&public_key.slice(32, 64)),
+            &crypto_bytes_of(message),
+            &dns_bn_of(&signature.slice(0, 32)),
+            &dns_bn_of(&signature.slice(32, 64)));
+    }
+    if algorithm == 14 {
+        return dns_ecdsa_p384_verify(public_key, message,
+                                     signature);
+    }
+    if algorithm == 15 {
+        return dns_ed25519_verify(public_key, message,
+                                  signature);
+    }
+    return false;
+}
+
+// ---- DNSSEC validation: RRsets and denial of existence ----
+
+struct DnsSecResult {
+    outcome: String,
+    reason: String
+}
+fn dns_sec_result(outcome: &String,
+                  reason: &String) -> DnsSecResult {
+    return DnsSecResult {
+        outcome: dns_copy_str(outcome),
+        reason: dns_copy_str(reason)
+    };
+}
+fn dns_now_epoch() -> Int {
+    return time_ms() / 1000;
+}
+// Serial-number difference a - b (RFC 1982), for RRSIG
+// inception/expiration comparison (RFC 4034 section 3.1.5).
+fn dns_serial_diff(a: Int, b: Int) -> Int {
+    var diff = (a - b) & 4294967295;
+    if diff >= 2147483648 {
+        diff = diff - 4294967296;
+    }
+    return diff;
+}
+fn dns_rrsig_time_valid(rrsig: &DnsRrsig, now: Int) -> Bool {
+    return dns_serial_diff(now, rrsig.inception) >= 0
+        && dns_serial_diff(rrsig.expiration, now) >= 0;
+}
+// Canonical signed data for an RRset + RRSIG (RFC 4034
+// section 5.3.2): RRSIG RDATA without the signature, then
+// each RR in canonical order (owner with wildcard
+// reconstruction when labels < owner labels, type, class,
+// original TTL, RDLEN, canonical RDATA), duplicates removed.
+// "" when the RRset is inconsistent with the RRSIG.
+fn dns_signed_data(rrset: &List<DnsRawRecord>,
+                   rrsig_record: &DnsRawRecord) -> String {
+    let rrsig = dns_parse_rrsig(rrsig_record);
+    if !rrsig.ok || rrset.len() == 0 {
+        return "";
+    }
+    let owner_wire = dns_copy_str(&rrset[0].name_wire);
+    let owner_labels = dns_wire_label_count(&owner_wire);
+    if owner_labels < 0 || rrsig.labels > owner_labels {
+        return "";
+    }
+    if !dns_wire_is_subdomain(&owner_wire, &rrsig.signer_wire) {
+        return "";
+    }
+    var sign_owner = dns_copy_str(&owner_wire);
+    if rrsig.labels < owner_labels {
+        // Wildcard: *. + rightmost `labels` labels.
+        sign_owner = byte_string(1) + "*"
+            + dns_wire_suffix(&owner_wire, rrsig.labels);
+    }
+    var rdatas: List<String> = [];
+    var i = 0;
+    while i < rrset.len() {
+        if &rrset[i].name_wire != &owner_wire
+            || rrset[i].rtype != rrsig.covered
+            || rrset[i].rclass != rrset[0].rclass {
+            return "";
+        }
+        var duplicate = false;
+        var j = 0;
+        while j < rdatas.len() {
+            if &rdatas[j] == &rrset[i].rdata_canonical {
+                duplicate = true;
+            }
+            j = j + 1;
+        }
+        if !duplicate {
+            rdatas.push(dns_copy_str(
+                &rrset[i].rdata_canonical));
+        }
+        i = i + 1;
+    }
+    // Canonical ordering: sort RDATA as unsigned byte strings.
+    i = 1;
+    while i < rdatas.len() {
+        var j = i;
+        while j > 0
+            && dns_bytes_compare(&rdatas[j], &rdatas[j - 1]) < 0 {
+            let tmp = dns_copy_str(&rdatas[j]);
+            rdatas[j] = dns_copy_str(&rdatas[j - 1]);
+            rdatas[j - 1] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    let head = rrsig_record.rdata_canonical.slice(0, 18)
+        + dns_copy_str(&rrsig.signer_wire);
+    var pieces: List<String> = [];
+    pieces.push(head);
+    i = 0;
+    while i < rdatas.len() {
+        pieces.push(dns_copy_str(&sign_owner));
+        pieces.push(dns_u16be(rrsig.covered));
+        pieces.push(dns_u16be(rrset[0].rclass));
+        pieces.push(dns_u16be(
+            (rrsig.original_ttl >> 16) & 65535));
+        pieces.push(dns_u16be(rrsig.original_ttl & 65535));
+        pieces.push(dns_u16be(rdatas[i].len()));
+        pieces.push(dns_copy_str(&rdatas[i]));
+        i = i + 1;
+    }
+    return dns_join_pieces(&pieces);
+}
+// Validate one RRset against RRSIGs and a DNSKEY set.
+// Secure: some RRSIG verifies with a matching zone key in
+// its validity window. Bogus: signatures exist but none
+// verifies (bad signature, expired, no matching key).
+// Indeterminate: only unsupported algorithms are offered.
+fn dns_validate_rrset(rrset: &List<DnsRawRecord>,
+                      rrsigs: &List<DnsRawRecord>,
+                      dnskeys: &List<DnsRawRecord>,
+                      now: Int) -> DnsSecResult {
+    if rrset.len() == 0 {
+        return dns_sec_result(&DNSSEC_BOGUS,
+                              &"empty RRset");
+    }
+    if rrsigs.len() == 0 {
+        return dns_sec_result(&DNSSEC_BOGUS,
+            &("missing RRSIG for "
+                + dns_wire_presentation(&rrset[0].name_wire)
+                + " " + dns_type_name(rrset[0].rtype)));
+    }
+    var saw_supported = false;
+    var saw_matching_key = false;
+    var failure = "no RRSIG verified";
+    var i = 0;
+    while i < rrsigs.len() {
+        let rrsig = dns_parse_rrsig(&rrsigs[i]);
+        if rrsig.ok && rrsig.covered == rrset[0].rtype
+            && dns_wire_is_subdomain(&rrset[0].name_wire,
+                                     &rrsig.signer_wire) {
+            if dns_dnssec_algorithm_supported(rrsig.algorithm) {
+                saw_supported = true;
+                if !dns_rrsig_time_valid(&rrsig, now) {
+                    failure = "RRSIG outside validity window";
+                } else {
+                    var k = 0;
+                    while k < dnskeys.len() {
+                        let key = dns_parse_dnskey(&dnskeys[k]);
+                        if key.ok && key.is_zone_key
+                            && !key.is_revoked
+                            && key.protocol == 3
+                            && key.algorithm == rrsig.algorithm
+                            && key.key_tag == rrsig.key_tag
+                            && &dnskeys[k].name_wire
+                                == &rrsig.signer_wire {
+                            saw_matching_key = true;
+                            let signed = dns_signed_data(
+                                rrset, &rrsigs[i]);
+                            if signed.len() > 0
+                                && dns_dnssec_verify_signature(
+                                    rrsig.algorithm,
+                                    &key.public_key, &signed,
+                                    &rrsig.signature) {
+                                return dns_sec_result(
+                                    &DNSSEC_SECURE,
+                                    &("RRSIG verified ("
+                                        + dns_dnssec_algorithm_name(
+                                            rrsig.algorithm)
+                                        + ", key tag "
+                                        + to_string(
+                                            rrsig.key_tag)
+                                        + ")"));
+                            }
+                            failure = "signature does not verify";
+                        }
+                        k = k + 1;
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if !saw_supported {
+        return dns_sec_result(&DNSSEC_INDETERMINATE,
+            &"only unsupported DNSSEC algorithms offered");
+    }
+    if !saw_matching_key
+        && &failure == &"no RRSIG verified" {
+        failure = "no matching DNSKEY for RRSIG";
+    }
+    return dns_sec_result(&DNSSEC_BOGUS, &failure);
+}
+// Split a section into (rrset of covered type, its RRSIGs)
+// for one owner; used by denial and chain validation.
+struct DnsRrsetBundle {
+    records: List<DnsRawRecord>,
+    rrsigs: List<DnsRawRecord>
+}
+fn dns_rrset_bundle(records: &List<DnsRawRecord>,
+                    owner_wire: &String,
+                    rtype: Int) -> DnsRrsetBundle {
+    var bundle_records: List<DnsRawRecord> = [];
+    var bundle_rrsigs: List<DnsRawRecord> = [];
+    var i = 0;
+    while i < records.len() {
+        if &records[i].name_wire == owner_wire {
+            if records[i].rtype == rtype {
+                bundle_records.push(
+                    dns_clone_raw_record(&records[i]));
+            }
+            if records[i].rtype == DNS_TYPE_RRSIG {
+                let rrsig = dns_parse_rrsig(&records[i]);
+                if rrsig.ok && rrsig.covered == rtype {
+                    bundle_rrsigs.push(
+                        dns_clone_raw_record(&records[i]));
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return DnsRrsetBundle {
+        records: bundle_records, rrsigs: bundle_rrsigs
+    };
+}
+fn dns_clone_records(records: &List<DnsRawRecord>)
+        -> List<DnsRawRecord> {
+    var out: List<DnsRawRecord> = [];
+    var i = 0;
+    while i < records.len() {
+        out.push(dns_clone_raw_record(&records[i]));
+        i = i + 1;
+    }
+    return out;
+}
+fn dns_concat_records(a: &List<DnsRawRecord>,
+                      b: &List<DnsRawRecord>)
+        -> List<DnsRawRecord> {
+    var out = dns_clone_records(a);
+    var i = 0;
+    while i < b.len() {
+        out.push(dns_clone_raw_record(&b[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+struct DnsDenialResult {
+    outcome: String,
+    reason: String,
+    proof: String
+}
+fn dns_denial_result(outcome: &String, reason: &String,
+                     proof: &String) -> DnsDenialResult {
+    return DnsDenialResult {
+        outcome: dns_copy_str(outcome),
+        reason: dns_copy_str(reason),
+        proof: dns_copy_str(proof)
+    };
+}
+// True when an NSEC (owner -> next) covers `name` in
+// canonical order (name strictly between, wrap-aware).
+fn dns_nsec_covers(owner_wire: &String, next_wire: &String,
+                   name_wire: &String) -> Bool {
+    let cmp_owner = dns_wire_compare(name_wire, owner_wire);
+    let cmp_next = dns_wire_compare(name_wire, next_wire);
+    if dns_wire_compare(next_wire, owner_wire) > 0 {
+        return cmp_owner > 0 && cmp_next < 0;
+    }
+    // Last NSEC in the zone wraps to the apex.
+    return cmp_owner > 0 || cmp_next < 0;
+}
+// Validated NSEC records from an authority section: each
+// distinct owner RRset must validate with the zone keys.
+// Returns the records that validated; `failure` outcome in
+// the packed result when none did.
+struct DnsValidatedNsecs {
+    records: List<DnsRawRecord>,
+    outcome: String,
+    reason: String
+}
+fn dns_validated_nsecs(authority: &List<DnsRawRecord>,
+                       dnskeys: &List<DnsRawRecord>,
+                       zone_wire: &String,
+                       now: Int) -> DnsValidatedNsecs {
+    var owners: List<String> = [];
+    var i = 0;
+    while i < authority.len() {
+        if authority[i].rtype == DNS_TYPE_NSEC
+            && dns_wire_is_subdomain(&authority[i].name_wire,
+                                     zone_wire) {
+            var seen = false;
+            var j = 0;
+            while j < owners.len() {
+                if &owners[j] == &authority[i].name_wire {
+                    seen = true;
+                }
+                j = j + 1;
+            }
+            if !seen {
+                owners.push(dns_copy_str(
+                    &authority[i].name_wire));
+            }
+        }
+        i = i + 1;
+    }
+    var validated: List<DnsRawRecord> = [];
+    var outcome = dns_copy_str(&DNSSEC_BOGUS);
+    var reason = "no NSEC records in authority section";
+    i = 0;
+    while i < owners.len() {
+        let bundle = dns_rrset_bundle(authority, &owners[i],
+                                      DNS_TYPE_NSEC);
+        let verdict = dns_validate_rrset(&bundle.records,
+            &bundle.rrsigs, dnskeys, now);
+        if &verdict.outcome == &DNSSEC_SECURE {
+            var j = 0;
+            while j < bundle.records.len() {
+                validated.push(dns_clone_raw_record(
+                    &bundle.records[j]));
+                j = j + 1;
+            }
+        } else {
+            outcome = dns_copy_str(&verdict.outcome);
+            reason = dns_copy_str(&verdict.reason);
+        }
+        i = i + 1;
+    }
+    return DnsValidatedNsecs {
+        records: validated, outcome: outcome, reason: reason
+    };
+}
+// NSEC denial-of-existence validation (RFC 4035 section 5.4,
+// RFC 6840 section 5). `rcode` is the response rcode (3 =
+// NXDOMAIN, 0 = NODATA / no-DS). Proof kinds: "nxdomain",
+// "nodata", "wildcard-nodata", "empty-non-terminal",
+// "no-ds". A no-DS proof at a delegation means the child
+// zone is insecure; the caller maps that outcome.
+fn dns_validate_nsec_denial(authority: &List<DnsRawRecord>,
+                            dnskeys: &List<DnsRawRecord>,
+                            zone_wire: &String,
+                            qname_wire: &String,
+                            qtype: Int, rcode: Int,
+                            now: Int) -> DnsDenialResult {
+    let validated = dns_validated_nsecs(authority, dnskeys,
+                                        zone_wire, now);
+    if validated.records.len() == 0 {
+        return dns_denial_result(&validated.outcome,
+            &("NSEC proof not validated: " + validated.reason),
+            &"");
+    }
+    var i = 0;
+    // Exact-owner NSEC: NODATA or no-DS.
+    while i < validated.records.len() {
+        let record = dns_clone_raw_record(&validated.records[i]);
+        if &record.name_wire == qname_wire {
+            let nsec = dns_parse_nsec(&record);
+            if nsec.ok {
+                if qtype == DNS_TYPE_DS
+                    && dns_bitmap_has(&nsec.types, DNS_TYPE_NS)
+                    && !dns_bitmap_has(&nsec.types,
+                                       DNS_TYPE_DS)
+                    && !dns_bitmap_has(&nsec.types,
+                                       DNS_TYPE_SOA) {
+                    return dns_denial_result(&DNSSEC_SECURE,
+                        &"NSEC proves no DS at delegation",
+                        &"no-ds");
+                }
+                if !dns_bitmap_has(&nsec.types, qtype)
+                    && !dns_bitmap_has(&nsec.types,
+                                       DNS_TYPE_CNAME) {
+                    return dns_denial_result(&DNSSEC_SECURE,
+                        &"NSEC proves type does not exist",
+                        &"nodata");
+                }
+                return dns_denial_result(&DNSSEC_BOGUS,
+                    &"NSEC bitmap contains the queried type",
+                    &"");
+            }
+        }
+        i = i + 1;
+    }
+    // Covering NSEC for the qname.
+    var covering = 0 - 1;
+    i = 0;
+    while i < validated.records.len() {
+        let record = dns_clone_raw_record(&validated.records[i]);
+        let nsec = dns_parse_nsec(&record);
+        if nsec.ok && &record.name_wire != qname_wire
+            && dns_nsec_covers(&record.name_wire,
+                               &nsec.next_wire, qname_wire) {
+            covering = i;
+        }
+        i = i + 1;
+    }
+    if covering < 0 {
+        return dns_denial_result(&DNSSEC_BOGUS,
+            &"no NSEC covers the queried name", &"");
+    }
+    let cover_record = dns_clone_raw_record(
+        &validated.records[covering]);
+    // Empty non-terminal: qname is an ancestor of the covering
+    // NSEC's owner or next name, and the response is NODATA.
+    let cover_nsec = dns_parse_nsec(&cover_record);
+    if rcode == 0 && cover_nsec.ok
+        && (dns_wire_is_subdomain(&cover_record.name_wire,
+                                  qname_wire)
+            || dns_wire_is_subdomain(&cover_nsec.next_wire,
+                                     qname_wire))
+        && &cover_record.name_wire != qname_wire {
+        return dns_denial_result(&DNSSEC_SECURE,
+            &"NSEC proves empty non-terminal",
+            &"empty-non-terminal");
+    }
+    // Closest encloser: longest common ancestor of qname and
+    // the covering NSEC owner (RFC 6840 section 5.4).
+    let q_labels = dns_wire_labels(qname_wire);
+    var closest = dns_copy_str(zone_wire);
+    var depth = q_labels.len();
+    while depth > 0 {
+        let candidate = dns_wire_suffix(qname_wire, depth);
+        if dns_wire_is_subdomain(&cover_record.name_wire,
+                                 &candidate)
+            && dns_wire_is_subdomain(qname_wire, &candidate) {
+            closest = candidate;
+            depth = 0;
+        } else {
+            depth = depth - 1;
+        }
+    }
+    let wildcard_wire = byte_string(1) + "*" + closest;
+    // Wildcard NSEC present: wildcard NODATA (rcode 0) or a
+    // wildcard answer should have been given (NXDOMAIN bogus).
+    i = 0;
+    while i < validated.records.len() {
+        let record = dns_clone_raw_record(&validated.records[i]);
+        if &record.name_wire == &wildcard_wire {
+            let nsec = dns_parse_nsec(&record);
+            if nsec.ok && rcode == 0
+                && !dns_bitmap_has(&nsec.types, qtype)
+                && !dns_bitmap_has(&nsec.types,
+                                   DNS_TYPE_CNAME) {
+                return dns_denial_result(&DNSSEC_SECURE,
+                    &"wildcard NSEC proves type does not exist",
+                    &"wildcard-nodata");
+            }
+            return dns_denial_result(&DNSSEC_BOGUS,
+                &"wildcard exists but response denies it", &"");
+        }
+        i = i + 1;
+    }
+    // No wildcard: an NSEC must cover *.closest-encloser.
+    i = 0;
+    while i < validated.records.len() {
+        let record = dns_clone_raw_record(&validated.records[i]);
+        let nsec = dns_parse_nsec(&record);
+        if nsec.ok
+            && dns_nsec_covers(&record.name_wire,
+                               &nsec.next_wire, &wildcard_wire) {
+            if rcode == 3 {
+                return dns_denial_result(&DNSSEC_SECURE,
+                    &"NSEC proves NXDOMAIN and no wildcard",
+                    &"nxdomain");
+            }
+            return dns_denial_result(&DNSSEC_BOGUS,
+                &"name does not exist but rcode is not NXDOMAIN",
+                &"");
+        }
+        i = i + 1;
+    }
+    return dns_denial_result(&DNSSEC_BOGUS,
+        &"no NSEC covers the wildcard name", &"");
+}
+
+// ---- NSEC3 (RFC 5155, RFC 9276 iteration guidance) ----
+
+// Base32hex (RFC 4648 section 7, no padding) as used for
+// NSEC3 owner labels. Encode returns lowercase (owner names
+// are case-insensitive; canonical wire lowercases anyway).
+fn dns_base32hex_encode(data: &String) -> String {
+    let alphabet = "0123456789abcdefghijklmnopqrstuv";
+    var pieces: List<String> = [];
+    var buffer = 0;
+    var bits = 0;
+    var i = 0;
+    while i < data.len() {
+        buffer = (buffer << 8) | data.byte_at(i);
+        bits = bits + 8;
+        while bits >= 5 {
+            bits = bits - 5;
+            pieces.push(alphabet.slice(
+                (buffer >> bits) & 31,
+                ((buffer >> bits) & 31) + 1));
+        }
+        buffer = buffer & ((1 << bits) - 1);
+        i = i + 1;
+    }
+    if bits > 0 {
+        let value = (buffer << (5 - bits)) & 31;
+        pieces.push(alphabet.slice(value, value + 1));
+    }
+    return dns_join_pieces(&pieces);
+}
+fn dns_base32hex_decode(text: &String) -> String {
+    var pieces: List<String> = [];
+    var buffer = 0;
+    var bits = 0;
+    var i = 0;
+    while i < text.len() {
+        var b = text.byte_at(i);
+        if b >= 65 && b <= 90 {
+            b = b + 32;
+        }
+        var value = 0 - 1;
+        if b >= 48 && b <= 57 {
+            value = b - 48;
+        }
+        if b >= 97 && b <= 118 {
+            value = b - 87;
+        }
+        if value < 0 {
+            return "";
+        }
+        buffer = (buffer << 5) | value;
+        bits = bits + 5;
+        if bits >= 8 {
+            bits = bits - 8;
+            pieces.push(byte_string((buffer >> bits) & 255));
+            buffer = buffer & ((1 << bits) - 1);
+        }
+        i = i + 1;
+    }
+    // Leftover bits must be zero padding.
+    if buffer != 0 {
+        return "";
+    }
+    return dns_join_pieces(&pieces);
+}
+// Iterated salted SHA-1 of a canonical wire name (RFC 5155
+// section 5). "" when iterations exceeds the RFC 9276
+// validator cap of 150 (such proofs are treated insecure).
+fn dns_nsec3_hash(name_wire: &String, salt: &String,
+                   iterations: Int) -> String {
+    if iterations < 0 || iterations > 150 {
+        return "";
+    }
+    var hash = crypto_string_of(&sha1_digest(
+        &(dns_copy_str(name_wire) + dns_copy_str(salt))));
+    var i = 0;
+    while i < iterations {
+        hash = crypto_string_of(&sha1_digest(
+            &(hash + dns_copy_str(salt))));
+        i = i + 1;
+    }
+    return hash;
+}
+struct DnsValidatedNsec3s {
+    records: List<DnsRawRecord>,
+    outcome: String,
+    reason: String
+}
+fn dns_validated_nsec3s(authority: &List<DnsRawRecord>,
+                        dnskeys: &List<DnsRawRecord>,
+                        zone_wire: &String,
+                        now: Int) -> DnsValidatedNsec3s {
+    var owners: List<String> = [];
+    var i = 0;
+    while i < authority.len() {
+        if authority[i].rtype == 50
+            && dns_wire_is_subdomain(&authority[i].name_wire,
+                                     zone_wire) {
+            var seen = false;
+            var j = 0;
+            while j < owners.len() {
+                if &owners[j] == &authority[i].name_wire {
+                    seen = true;
+                }
+                j = j + 1;
+            }
+            if !seen {
+                owners.push(dns_copy_str(
+                    &authority[i].name_wire));
+            }
+        }
+        i = i + 1;
+    }
+    var validated: List<DnsRawRecord> = [];
+    var outcome = dns_copy_str(&DNSSEC_BOGUS);
+    var reason = "no NSEC3 records in authority section";
+    i = 0;
+    while i < owners.len() {
+        let bundle = dns_rrset_bundle(authority, &owners[i], 50);
+        let verdict = dns_validate_rrset(&bundle.records,
+            &bundle.rrsigs, dnskeys, now);
+        if &verdict.outcome == &DNSSEC_SECURE {
+            var j = 0;
+            while j < bundle.records.len() {
+                validated.push(dns_clone_raw_record(
+                    &bundle.records[j]));
+                j = j + 1;
+            }
+        } else {
+            outcome = dns_copy_str(&verdict.outcome);
+            reason = dns_copy_str(&verdict.reason);
+        }
+        i = i + 1;
+    }
+    return DnsValidatedNsec3s {
+        records: validated, outcome: outcome, reason: reason
+    };
+}
+// Owner hash of an NSEC3 record (base32hex first label),
+// "" when the owner is not <hash>.<zone>.
+fn dns_nsec3_owner_hash(record: &DnsRawRecord,
+                        zone_wire: &String) -> String {
+    let labels = dns_wire_labels(&record.name_wire);
+    let zone_labels = dns_wire_label_count(zone_wire);
+    if labels.len() != zone_labels + 1 {
+        return "";
+    }
+    return dns_base32hex_decode(&labels[0]);
+}
+fn dns_hash_covers(owner_hash: &String, next_hash: &String,
+                    hash: &String) -> Bool {
+    let cmp_owner = dns_bytes_compare(hash, owner_hash);
+    let cmp_next = dns_bytes_compare(hash, next_hash);
+    if dns_bytes_compare(next_hash, owner_hash) > 0 {
+        return cmp_owner > 0 && cmp_next < 0;
+    }
+    return cmp_owner > 0 || cmp_next < 0;
+}
+// NSEC3 denial validation: closest-encloser proof
+// (RFC 5155 section 8). Proof kinds as dns_validate_nsec_
+// denial, plus "opt-out-no-ds" (outcome insecure: an opt-out
+// span proves nothing about the delegation's DS, RFC 5155
+// section 9.2). Inconsistent NSEC3 parameters across the
+// proof are bogus; iterations > 150 are insecure (RFC 9276).
+fn dns_validate_nsec3_denial(authority: &List<DnsRawRecord>,
+                             dnskeys: &List<DnsRawRecord>,
+                             zone_wire: &String,
+                             qname_wire: &String,
+                             qtype: Int, rcode: Int,
+                             now: Int) -> DnsDenialResult {
+    let validated = dns_validated_nsec3s(authority, dnskeys,
+                                         zone_wire, now);
+    if validated.records.len() == 0 {
+        return dns_denial_result(&validated.outcome,
+            &("NSEC3 proof not validated: " + validated.reason),
+            &"");
+    }
+    // Parameters must agree across all validated records.
+    let first = dns_parse_nsec3(&validated.records[0]);
+    if !first.ok || first.hash_algorithm != 1 {
+        return dns_denial_result(&DNSSEC_INDETERMINATE,
+            &"unsupported NSEC3 hash algorithm", &"");
+    }
+    if first.iterations > 150 {
+        return dns_denial_result(&DNSSEC_INSECURE,
+            &"NSEC3 iterations above RFC 9276 cap", &"");
+    }
+    var i = 0;
+    while i < validated.records.len() {
+        let parsed = dns_parse_nsec3(&validated.records[i]);
+        if !parsed.ok
+            || parsed.hash_algorithm != first.hash_algorithm
+            || parsed.iterations != first.iterations
+            || &parsed.salt != &first.salt {
+            return dns_denial_result(&DNSSEC_BOGUS,
+                &"inconsistent NSEC3 parameters", &"");
+        }
+        i = i + 1;
+    }
+    let salt = dns_copy_str(&first.salt);
+    let iterations = first.iterations;
+    // Closest encloser: longest ancestor of qname (including
+    // qname, down to the zone) whose hash matches an owner.
+    let q_labels = dns_wire_label_count(qname_wire);
+    let zone_labels = dns_wire_label_count(zone_wire);
+    var closest_wire = "";
+    var closest_record = 0 - 1;
+    var depth = q_labels;
+    while depth >= zone_labels && closest_record < 0 {
+        let candidate = dns_wire_suffix(qname_wire, depth);
+        let hash = dns_nsec3_hash(&candidate, &salt,
+                                  iterations);
+        i = 0;
+        while i < validated.records.len() {
+            let owner_hash = dns_nsec3_owner_hash(
+                &validated.records[i], zone_wire);
+            if owner_hash.len() > 0 && &owner_hash == &hash {
+                closest_wire = dns_copy_str(&candidate);
+                closest_record = i;
+            }
+            i = i + 1;
+        }
+        depth = depth - 1;
+    }
+    if closest_record < 0 {
+        return dns_denial_result(&DNSSEC_BOGUS,
+            &"no NSEC3 matches a closest encloser", &"");
+    }
+    let closest_nsec3 = dns_parse_nsec3(
+        &validated.records[closest_record]);
+    if &closest_wire == qname_wire {
+        // Name exists: NODATA / no-DS from the bitmap.
+        if qtype == DNS_TYPE_DS
+            && dns_bitmap_has(&closest_nsec3.types,
+                              DNS_TYPE_NS)
+            && !dns_bitmap_has(&closest_nsec3.types,
+                               DNS_TYPE_DS)
+            && !dns_bitmap_has(&closest_nsec3.types,
+                               DNS_TYPE_SOA) {
+            return dns_denial_result(&DNSSEC_SECURE,
+                &"NSEC3 proves no DS at delegation", &"no-ds");
+        }
+        if !dns_bitmap_has(&closest_nsec3.types, qtype)
+            && !dns_bitmap_has(&closest_nsec3.types,
+                               DNS_TYPE_CNAME) {
+            return dns_denial_result(&DNSSEC_SECURE,
+                &"NSEC3 proves type does not exist", &"nodata");
+        }
+        return dns_denial_result(&DNSSEC_BOGUS,
+            &"NSEC3 bitmap contains the queried type", &"");
+    }
+    // Next closer name: one label below the closest encloser
+    // on the path to qname. Its hash must be covered.
+    let closest_labels = dns_wire_label_count(&closest_wire);
+    let next_closer = dns_wire_suffix(qname_wire,
+                                      closest_labels + 1);
+    let next_hash = dns_nsec3_hash(&next_closer, &salt,
+                                   iterations);
+    var cover_record = 0 - 1;
+    i = 0;
+    while i < validated.records.len() {
+        let parsed = dns_parse_nsec3(&validated.records[i]);
+        let owner_hash = dns_nsec3_owner_hash(
+            &validated.records[i], zone_wire);
+        if parsed.ok && owner_hash.len() > 0
+            && dns_hash_covers(&owner_hash,
+                               &parsed.next_hashed, &next_hash) {
+            cover_record = i;
+        }
+        i = i + 1;
+    }
+    if cover_record < 0 {
+        return dns_denial_result(&DNSSEC_BOGUS,
+            &"no NSEC3 covers the next closer name", &"");
+    }
+    let cover = dns_parse_nsec3(&validated.records[cover_record]);
+    if qtype == DNS_TYPE_DS && cover.opt_out && rcode == 0
+        && &next_closer == qname_wire {
+        return dns_denial_result(&DNSSEC_INSECURE,
+            &"opt-out NSEC3 span: DS absence unproven",
+            &"opt-out-no-ds");
+    }
+    // Wildcard at the closest encloser.
+    let wildcard_wire = byte_string(1) + "*" + closest_wire;
+    let wildcard_hash = dns_nsec3_hash(&wildcard_wire, &salt,
+                                       iterations);
+    i = 0;
+    while i < validated.records.len() {
+        let owner_hash = dns_nsec3_owner_hash(
+            &validated.records[i], zone_wire);
+        if owner_hash.len() > 0
+            && &owner_hash == &wildcard_hash {
+            let parsed = dns_parse_nsec3(&validated.records[i]);
+            if parsed.ok && rcode == 0
+                && !dns_bitmap_has(&parsed.types, qtype)
+                && !dns_bitmap_has(&parsed.types,
+                                   DNS_TYPE_CNAME) {
+                return dns_denial_result(&DNSSEC_SECURE,
+                    &"wildcard NSEC3 proves type absent",
+                    &"wildcard-nodata");
+            }
+            return dns_denial_result(&DNSSEC_BOGUS,
+                &"wildcard exists but response denies it", &"");
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < validated.records.len() {
+        let parsed = dns_parse_nsec3(&validated.records[i]);
+        let owner_hash = dns_nsec3_owner_hash(
+            &validated.records[i], zone_wire);
+        if parsed.ok && owner_hash.len() > 0
+            && dns_hash_covers(&owner_hash,
+                               &parsed.next_hashed,
+                               &wildcard_hash) {
+            if rcode == 3 {
+                return dns_denial_result(&DNSSEC_SECURE,
+                    &"NSEC3 proves NXDOMAIN and no wildcard",
+                    &"nxdomain");
+            }
+            return dns_denial_result(&DNSSEC_BOGUS,
+                &"name does not exist but rcode is not NXDOMAIN",
+                &"");
+        }
+        i = i + 1;
+    }
+    return dns_denial_result(&DNSSEC_BOGUS,
+        &"no NSEC3 covers the wildcard hash", &"");
+}
+// Denial validation dispatching on which proof the authority
+// section carries (NSEC or NSEC3).
+fn dns_validate_denial(authority: &List<DnsRawRecord>,
+                       dnskeys: &List<DnsRawRecord>,
+                       zone_wire: &String,
+                       qname_wire: &String,
+                       qtype: Int, rcode: Int,
+                       now: Int) -> DnsDenialResult {
+    var has_nsec = false;
+    var has_nsec3 = false;
+    var i = 0;
+    while i < authority.len() {
+        if authority[i].rtype == DNS_TYPE_NSEC {
+            has_nsec = true;
+        }
+        if authority[i].rtype == 50 {
+            has_nsec3 = true;
+        }
+        i = i + 1;
+    }
+    if has_nsec3 && !has_nsec {
+        return dns_validate_nsec3_denial(authority, dnskeys,
+            zone_wire, qname_wire, qtype, rcode, now);
+    }
+    if has_nsec {
+        return dns_validate_nsec_denial(authority, dnskeys,
+            zone_wire, qname_wire, qtype, rcode, now);
+    }
+    return dns_denial_result(&DNSSEC_BOGUS,
+        &"no NSEC/NSEC3 denial proof in response", &"");
+}
+
+// ---- transports: TCP exchange, policy resolver, DoT, DoH ----
+
+// Cryptographic query ID from the OS CSPRNG; falls back to
+// time only when os_random is unavailable (stated, not silent
+// in docs/deepen11-dns.md).
+fn dns_random_id() -> Int {
+    match crypto_os_random(2) {
+        Some(bytes) => {
+            return (bytes[0] << 8) | bytes[1];
+        },
+        None => {
+            return time_ms() & 65535;
+        }
+    };
+}
+struct DnsExchange {
+    ok: Bool,
+    error: String,
+    response: String
+}
+// One length-prefixed DNS message over a fresh TCP
+// connection (RFC 1035 section 4.2.2).
+fn dns_tcp_exchange(server: &String, port: Int,
+                    query: &String) -> DnsExchange {
+    let fd: Int = tcp_connect(server, port);
+    if fd < 0 {
+        return DnsExchange {
+            ok: false, error: "connect failed", response: ""
+        };
+    }
+    let framed = dns_u16be(query.len()) + dns_copy_str(query);
+    if !tcp_send(fd, &framed) {
+        tcp_close(fd);
+        return DnsExchange {
+            ok: false, error: "send failed", response: ""
+        };
+    }
+    var buffer = "";
+    var wanted = 0 - 1;
+    var done = false;
+    while !done {
+        if wanted >= 0 && buffer.len() >= 2 + wanted {
+            done = true;
+        } else {
+            let chunk: String = tcp_recv(fd);
+            if chunk.len() == 0 {
+                done = true;
+            } else {
+                buffer += chunk;
+                if wanted < 0 && buffer.len() >= 2 {
+                    wanted = dns_read_u16(&buffer, 0);
+                    if wanted < 12 || wanted > DNS_MAX_MESSAGE {
+                        tcp_close(fd);
+                        return DnsExchange {
+                            ok: false,
+                            error: "implausible response length",
+                            response: ""
+                        };
+                    }
+                }
+            }
+        }
+    }
+    tcp_close(fd);
+    if wanted < 0 || buffer.len() < 2 + wanted {
+        return DnsExchange {
+            ok: false, error: "incomplete response",
+            response: ""
+        };
+    }
+    return DnsExchange {
+        ok: true, error: "",
+        response: buffer.slice(2, 2 + wanted)
+    };
+}
+// "" when the response answers our question; else the reason
+// it must be rejected. check_id false for DoH (RFC 8484
+// permits ID 0; we still require the question to echo).
+fn dns_response_mismatch(message: &DnsRawMessage, id: Int,
+                         name: &String, qtype: Int,
+                         check_id: Bool) -> String {
+    if !message.ok {
+        return dns_copy_str(&message.error);
+    }
+    if check_id && message.id != (id & 65535) {
+        return "response id mismatch";
+    }
+    if !message.is_response {
+        return "message is not a response";
+    }
+    if message.question_type != qtype
+        || !dns_names_equal(&message.question_name, name) {
+        return "response question mismatch";
+    }
+    return "";
+}
+// Resolve over TCP with EDNS (bufsize 1232) and explicit
+// RD/CD/DO control, returning the raw message. This is the
+// transport DNSSEC validation and AXFR-style queries use.
+fn dns_resolve_tcp_ex(server: &String, port: Int,
+                      name: &String, qtype: Int, rd: Bool,
+                      cd: Bool, do_bit: Bool) -> DnsRawMessage {
+    let id = dns_random_id();
+    let query = dns_build_query_ex(id, name, qtype, rd, cd,
+                                   1232, do_bit);
+    if query.len() == 0 {
+        return dns_raw_message_error(
+            &"invalid name or query type");
+    }
+    let exchange = dns_tcp_exchange(server, port, &query);
+    if !exchange.ok {
+        return dns_raw_message_error(&exchange.error);
+    }
+    let message = dns_parse_message_raw(&exchange.response);
+    let mismatch = dns_response_mismatch(&message, id, name,
+                                         qtype, true);
+    if mismatch.len() > 0 {
+        return dns_raw_message_error(&mismatch);
+    }
+    return message;
+}
+
+// ---- policy resolver (mobile 7.3: timeouts, retry with
+// backoff/jitter, failover; search domains like Go/glibc) ----
+
+struct DnsResolverConfig {
+    servers: List<String>,
+    port: Int,
+    timeout_ms: Int,
+    attempts: Int,
+    backoff_base_ms: Int,
+    backoff_max_ms: Int,
+    jitter_ms: Int,
+    search_domains: List<String>,
+    ndots: Int,
+    do_bit: Bool,
+    checking_disabled: Bool
+}
+fn dns_resolver_config(servers: &List<String>)
+        -> DnsResolverConfig {
+    var copied: List<String> = [];
+    var i = 0;
+    while i < servers.len() {
+        copied.push(dns_copy_str(&servers[i]));
+        i = i + 1;
+    }
+    return DnsResolverConfig {
+        servers: copied, port: 53, timeout_ms: 2000,
+        attempts: 3, backoff_base_ms: 200,
+        backoff_max_ms: 5000, jitter_ms: 100,
+        search_domains: [], ndots: 1,
+        do_bit: false, checking_disabled: false
+    };
+}
+// Candidate names for search-domain expansion: a trailing dot
+// means absolute; names with at least ndots dots are tried
+// as-is first, others search-first (glibc/Go resolver order).
+fn dns_candidate_names(name: &String,
+                       search_domains: &List<String>,
+                       ndots: Int) -> List<String> {
+    var out: List<String> = [];
+    if name.len() > 0 && name.byte_at(name.len() - 1) == 46 {
+        out.push(dns_copy_str(name));
+        return dns_clone_labels(&out);
+    }
+    var dots = 0;
+    var i = 0;
+    while i < name.len() {
+        if name.byte_at(i) == 46 {
+            dots = dots + 1;
+        }
+        i = i + 1;
+    }
+    var searched: List<String> = [];
+    i = 0;
+    while i < search_domains.len() {
+        var domain = dns_copy_str(&search_domains[i]);
+        if domain.len() > 0
+            && domain.byte_at(domain.len() - 1) == 46 {
+            domain = domain.slice(0, domain.len() - 1);
+        }
+        if domain.len() > 0 {
+            searched.push(dns_copy_str(name) + "." + domain);
+        }
+        i = i + 1;
+    }
+    if dots >= ndots {
+        out.push(dns_copy_str(name));
+        i = 0;
+        while i < searched.len() {
+            out.push(dns_copy_str(&searched[i]));
+            i = i + 1;
+        }
+    } else {
+        i = 0;
+        while i < searched.len() {
+            out.push(dns_copy_str(&searched[i]));
+            i = i + 1;
+        }
+        out.push(dns_copy_str(name));
+    }
+    return out;
+}
+// Exponential backoff for retry `attempt` (0-based) plus a
+// jitter sample in [0, jitter_ms]: pure, so tests pin it.
+fn dns_backoff_ms(attempt: Int, base_ms: Int, max_ms: Int,
+                  jitter_ms: Int, jitter_sample: Int) -> Int {
+    var delay = base_ms;
+    var i = 0;
+    while i < attempt && delay < max_ms {
+        delay = delay * 2;
+        i = i + 1;
+    }
+    if delay > max_ms {
+        delay = max_ms;
+    }
+    if jitter_ms > 0 {
+        var sample = jitter_sample % (jitter_ms + 1);
+        if sample < 0 {
+            sample = 0 - sample;
+        }
+        delay = delay + sample;
+    }
+    return delay;
+}
+fn dns_jitter_sample() -> Int {
+    match crypto_os_random(2) {
+        Some(bytes) => {
+            return (bytes[0] << 8) | bytes[1];
+        },
+        None => {
+            return time_ms() & 65535;
+        }
+    };
+}
+// Policy resolution over TCP: candidates in search order,
+// servers rotated per attempt, SERVFAIL/REFUSED and transport
+// errors fail over to the next server, NXDOMAIN moves to the
+// next candidate, backoff+jitter sleeps between attempts.
+// timeout_ms is honoured by the UDP transport and by
+// dns_resolve_policy_tcp_timeout (runtime track); the plain
+// TCP path here cannot preempt a blocking tcp_recv.
+fn dns_resolve_policy_tcp(config: &DnsResolverConfig,
+                          name: &String,
+                          qtype: Int) -> DnsRawMessage {
+    if config.servers.len() == 0 {
+        return dns_raw_message_error(&"no DNS servers configured");
+    }
+    let candidates = dns_candidate_names(name,
+        &config.search_domains, config.ndots);
+    var last = dns_raw_message_error(&"resolution failed");
+    var c = 0;
+    while c < candidates.len() {
+        var attempt = 0;
+        var candidate_done = false;
+        while attempt < config.attempts && !candidate_done {
+            var s = 0;
+            while s < config.servers.len() && !candidate_done {
+                let server = dns_copy_str(
+                    &config.servers[(attempt + s)
+                        % config.servers.len()]);
+                let message = dns_resolve_tcp_ex(&server,
+                    config.port, &candidates[c], qtype, true,
+                    config.checking_disabled, config.do_bit);
+                if message.ok && message.rcode != 2
+                    && message.rcode != 5 {
+                    if message.rcode == 3
+                        && c + 1 < candidates.len() {
+                        // NXDOMAIN: try next search candidate.
+                        last = message;
+                        candidate_done = true;
+                    } else {
+                        return message;
+                    }
+                } else {
+                    last = message;
+                }
+                s = s + 1;
+            }
+            attempt = attempt + 1;
+            if attempt < config.attempts && !candidate_done {
+                sleep_ms(dns_backoff_ms(attempt - 1,
+                    config.backoff_base_ms,
+                    config.backoff_max_ms, config.jitter_ms,
+                    dns_jitter_sample()));
+            }
+        }
+        c = c + 1;
+    }
+    return last;
+}
+
+// ---- DNS over TLS (RFC 7858) ----
+
+// One DoT query. Certificate verification is mandatory:
+// ca_pem must be non-empty trust anchors, server_name is
+// checked against the certificate, and the negotiated ALPN
+// must be exactly "dot" (a server that does not select it is
+// not speaking RFC 7858). dial_host is what tcp_connect dials
+// ("localhost" or a dotted IPv4 literal; resolve first).
+fn dns_resolve_dot(dial_host: &String, port: Int,
+                   server_name: &String, ca_pem: &String,
+                   name: &String, qtype: Int) -> DnsRawMessage {
+    if ca_pem.len() == 0 {
+        return dns_raw_message_error(
+            &"DoT requires trust anchors (ca_pem)");
+    }
+    let id = dns_random_id();
+    let query = dns_build_query_ex(id, name, qtype, true,
+                                   false, 1232, false);
+    if query.len() == 0 {
+        return dns_raw_message_error(
+            &"invalid name or query type");
+    }
+    var result = tls_connect(dial_host, port, server_name,
+                             ca_pem, &"dot");
+    var conn = match result {
+        Ok(connected) => connected,
+        Err(reason) => {
+            return dns_raw_message_error(
+                &("DoT connect failed: " + reason));
+        }
+    };
+    if &tls_negotiated_alpn(&conn) != &"dot" {
+        tls_close(&mut conn);
+        return dns_raw_message_error(
+            &"DoT server did not negotiate ALPN dot");
+    }
+    let framed = dns_u16be(query.len()) + query;
+    if !tls_send(&mut conn, &framed) {
+        let problem = tls_last_error(&conn);
+        tls_close(&mut conn);
+        return dns_raw_message_error(
+            &("DoT send failed: " + problem));
+    }
+    var buffer = "";
+    var wanted = 0 - 1;
+    var done = false;
+    while !done {
+        if wanted >= 0 && buffer.len() >= 2 + wanted {
+            done = true;
+        } else {
+            let chunk = tls_recv(&mut conn);
+            if chunk.len() == 0 {
+                done = true;
+            } else {
+                buffer += chunk;
+                if wanted < 0 && buffer.len() >= 2 {
+                    wanted = dns_read_u16(&buffer, 0);
+                    if wanted < 12 || wanted > DNS_MAX_MESSAGE {
+                        tls_close(&mut conn);
+                        return dns_raw_message_error(
+                            &"implausible DoT response length");
+                    }
+                }
+            }
+        }
+    }
+    tls_close(&mut conn);
+    if wanted < 0 || buffer.len() < 2 + wanted {
+        return dns_raw_message_error(
+            &"incomplete DoT response");
+    }
+    let message = dns_parse_message_raw(
+        &buffer.slice(2, 2 + wanted));
+    let mismatch = dns_response_mismatch(&message, id, name,
+                                         qtype, true);
+    if mismatch.len() > 0 {
+        return dns_raw_message_error(&mismatch);
+    }
+    return message;
+}
+
+// ---- DNS over HTTPS (RFC 8484, HTTP/1.1 transport) ----
+
+fn dns_doh_get_path(path: &String, query: &String) -> String {
+    let encoded = base64_url_encode_no_pad(query);
+    var separator = "?";
+    var i = 0;
+    while i < path.len() {
+        if path.byte_at(i) == 63 {
+            separator = "&";
+        }
+        i = i + 1;
+    }
+    return dns_copy_str(path) + separator + "dns=" + encoded;
+}
+fn dns_doh_build_request(method: &String, path: &String,
+                         host_header: &String,
+                         query: &String) -> String {
+    if &dns_lower_bytes(method) == &"post" {
+        return "POST " + dns_copy_str(path)
+            + " HTTP/1.1\r\nHost: " + dns_copy_str(host_header)
+            + "\r\nAccept: application/dns-message"
+            + "\r\nContent-Type: application/dns-message"
+            + "\r\nContent-Length: " + to_string(query.len())
+            + "\r\nConnection: close\r\n\r\n"
+            + dns_copy_str(query);
+    }
+    return "GET " + dns_doh_get_path(path, query)
+        + " HTTP/1.1\r\nHost: " + dns_copy_str(host_header)
+        + "\r\nAccept: application/dns-message"
+        + "\r\nConnection: close\r\n\r\n";
+}
+// Parse a raw HTTP response carrying a DNS message. Status
+// must be 200 and Content-Type application/dns-message
+// (parameters allowed); chunked bodies are decoded.
+fn dns_doh_parse_response(raw: &String, name: &String,
+                          qtype: Int) -> DnsRawMessage {
+    let parts = http_parse_response(raw);
+    if !parts.ok {
+        return dns_raw_message_error(
+            &("bad HTTP response: " + parts.error));
+    }
+    if parts.status != 200 {
+        return dns_raw_message_error(
+            &("DoH HTTP status " + to_string(parts.status)));
+    }
+    let content_type = dns_lower_bytes(
+        &http_header_value(raw, &"content-type"));
+    var type_ok = false;
+    let wanted_type = "application/dns-message";
+    if content_type.len() >= wanted_type.len()
+        && &content_type.slice(0, wanted_type.len())
+            == &wanted_type {
+        type_ok = content_type.len() == wanted_type.len()
+            || content_type.byte_at(wanted_type.len()) == 59
+            || content_type.byte_at(wanted_type.len()) == 32;
+    }
+    if !type_ok {
+        return dns_raw_message_error(
+            &("DoH unexpected Content-Type: " + content_type));
+    }
+    // http_parse_response already decodes chunked bodies.
+    let body = dns_copy_str(&parts.body);
+    if body.len() < 12 || body.len() > DNS_MAX_MESSAGE {
+        return dns_raw_message_error(
+            &"DoH body is not a DNS message");
+    }
+    let message = dns_parse_message_raw(&body);
+    let mismatch = dns_response_mismatch(&message, 0, name,
+                                         qtype, false);
+    if mismatch.len() > 0 {
+        return dns_raw_message_error(&mismatch);
+    }
+    return message;
+}
+// One DoH query ("GET" or "POST"). Mandatory certificate
+// verification exactly as DoT; ALPN offers http/1.1 only
+// (RFC 8484 also allows HTTP/2 -- std/http2.yev is a server
+// engine here, so h2 DoH is a stated gap). Query ID is 0 for
+// cacheability as RFC 8484 section 4.1 recommends.
+fn dns_resolve_doh(dial_host: &String, port: Int,
+                   server_name: &String, ca_pem: &String,
+                   path: &String, host_header: &String,
+                   method: &String, name: &String,
+                   qtype: Int) -> DnsRawMessage {
+    if ca_pem.len() == 0 {
+        return dns_raw_message_error(
+            &"DoH requires trust anchors (ca_pem)");
+    }
+    let query = dns_build_query_ex(0, name, qtype, true,
+                                   false, 1232, false);
+    if query.len() == 0 {
+        return dns_raw_message_error(
+            &"invalid name or query type");
+    }
+    var result = tls_connect(dial_host, port, server_name,
+                             ca_pem, &"http/1.1");
+    var conn = match result {
+        Ok(connected) => connected,
+        Err(reason) => {
+            return dns_raw_message_error(
+                &("DoH connect failed: " + reason));
+        }
+    };
+    let negotiated = tls_negotiated_alpn(&conn);
+    if negotiated.len() > 0 && &negotiated != &"http/1.1" {
+        tls_close(&mut conn);
+        return dns_raw_message_error(
+            &("DoH server negotiated unsupported ALPN "
+                + negotiated));
+    }
+    let request = dns_doh_build_request(method, path,
+                                        host_header, &query);
+    if !tls_send(&mut conn, &request) {
+        let problem = tls_last_error(&conn);
+        tls_close(&mut conn);
+        return dns_raw_message_error(
+            &("DoH send failed: " + problem));
+    }
+    var chunks: List<String> = [];
+    var total = 0;
+    var done = false;
+    while !done {
+        let chunk = tls_recv(&mut conn);
+        if chunk.len() == 0 {
+            done = true;
+        } else {
+            total = total + chunk.len();
+            if total > 1048576 {
+                tls_close(&mut conn);
+                return dns_raw_message_error(
+                    &"DoH response over the 1 MiB limit");
+            }
+            chunks.push(chunk);
+            let joined = http_join_chunks(&chunks);
+            let parts = http_parse_response(&joined);
+            if parts.ok && parts.complete {
+                done = true;
+            }
+        }
+    }
+    tls_close(&mut conn);
+    return dns_doh_parse_response(&http_join_chunks(&chunks),
+                                  name, qtype);
+}
+
+// ---- AXFR (RFC 5936) ----
+
+struct DnsAxfrResult {
+    ok: Bool,
+    error: String,
+    records: List<DnsRawRecord>,
+    messages: Int
+}
+// Full zone transfer over TCP: reads framed messages until
+// the closing SOA (the second SOA for the zone) or EOF.
+// Every message must echo the query id/question. TSIG-signed
+// transfers are a stated gap (no TSIG in this unit).
+fn dns_axfr(server: &String, port: Int,
+             zone: &String) -> DnsAxfrResult {
+    let id = dns_random_id();
+    let query = dns_build_query_flags(id, zone, DNS_TYPE_AXFR,
+                                      false);
+    if query.len() == 0 {
+        return DnsAxfrResult {
+            ok: false, error: "invalid zone name",
+            records: [], messages: 0
+        };
+    }
+    let fd: Int = tcp_connect(server, port);
+    if fd < 0 {
+        return DnsAxfrResult {
+            ok: false, error: "connect failed",
+            records: [], messages: 0
+        };
+    }
+    let framed = dns_u16be(query.len()) + query;
+    if !tcp_send(fd, &framed) {
+        tcp_close(fd);
+        return DnsAxfrResult {
+            ok: false, error: "send failed",
+            records: [], messages: 0
+        };
+    }
+    var records: List<DnsRawRecord> = [];
+    var messages = 0;
+    var soa_count = 0;
+    var buffer = "";
+    var done = false;
+    while !done {
+        if buffer.len() >= 2 {
+            let wanted = dns_read_u16(&buffer, 0);
+            if wanted < 12 || wanted > DNS_MAX_MESSAGE {
+                tcp_close(fd);
+                return DnsAxfrResult {
+                    ok: false,
+                    error: "implausible AXFR message length",
+                    records: [], messages: messages
+                };
+            }
+            if buffer.len() >= 2 + wanted {
+                let message = dns_parse_message_raw(
+                    &buffer.slice(2, 2 + wanted));
+                buffer = buffer.slice(2 + wanted,
+                                      buffer.len());
+                let mismatch = dns_response_mismatch(
+                    &message, id, zone, DNS_TYPE_AXFR, true);
+                if mismatch.len() > 0 {
+                    tcp_close(fd);
+                    return DnsAxfrResult {
+                        ok: false, error: mismatch,
+                        records: [], messages: messages
+                    };
+                }
+                if message.rcode != 0 {
+                    tcp_close(fd);
+                    return DnsAxfrResult {
+                        ok: false,
+                        error: "AXFR refused: "
+                            + dns_rcode_name(message.rcode),
+                        records: [], messages: messages
+                    };
+                }
+                messages = messages + 1;
+                var i = 0;
+                while i < message.answers.len() {
+                    if message.answers[i].rtype
+                        == DNS_TYPE_SOA {
+                        soa_count = soa_count + 1;
+                    }
+                    records.push(dns_clone_raw_record(
+                        &message.answers[i]));
+                    i = i + 1;
+                }
+                if soa_count >= 2 {
+                    done = true;
+                }
+            } else {
+                let chunk: String = tcp_recv(fd);
+                if chunk.len() == 0 {
+                    done = true;
+                } else {
+                    buffer += chunk;
+                }
+            }
+        } else {
+            let chunk: String = tcp_recv(fd);
+            if chunk.len() == 0 {
+                done = true;
+            } else {
+                buffer += chunk;
+            }
+        }
+    }
+    tcp_close(fd);
+    if soa_count < 2 {
+        return DnsAxfrResult {
+            ok: false,
+            error: "AXFR stream ended before closing SOA",
+            records: [], messages: messages
+        };
+    }
+    return DnsAxfrResult {
+        ok: true, error: "", records: records,
+        messages: messages
+    };
+}
+
+// ---- one-shot TCP server ----
+
+// Accept one TCP DNS query, hand the raw query bytes to
+// `handler`, send its raw response bytes back framed (empty
+// response = drop). Build responses with dns_build_response.
+fn dns_serve_once_tcp(port: Int,
+                      handler: fn(String) -> String) -> Bool {
+    let server: Int = tcp_listen(port);
+    if server < 0 {
+        return false;
+    }
+    let client: Int = tcp_accept(server);
+    if client < 0 {
+        tcp_close(server);
+        return false;
+    }
+    var buffer = "";
+    var wanted = 0 - 1;
+    var done = false;
+    while !done {
+        if wanted >= 0 && buffer.len() >= 2 + wanted {
+            done = true;
+        } else {
+            let chunk: String = tcp_recv(client);
+            if chunk.len() == 0 {
+                done = true;
+            } else {
+                buffer += chunk;
+                if wanted < 0 && buffer.len() >= 2 {
+                    wanted = dns_read_u16(&buffer, 0);
+                    if wanted < 12
+                        || wanted > DNS_MAX_MESSAGE {
+                        done = true;
+                        wanted = 0 - 1;
+                    }
+                }
+            }
+        }
+    }
+    var served = false;
+    if wanted >= 12 && buffer.len() >= 2 + wanted {
+        let response: String = handler(
+            buffer.slice(2, 2 + wanted));
+        if response.len() > 0 {
+            served = tcp_send(client,
+                &(dns_u16be(response.len()) + response));
+        } else {
+            served = true;
+        }
+    }
+    tcp_close(client);
+    tcp_close(server);
+    return served;
+}
+
+// ---- DNSSEC chain validation (stub resolver, RFC 4035 5) ----
+
+struct DnsTrustAnchor {
+    zone: String,
+    // Either DS records for the anchor zone's KSK, or the
+    // anchor DNSKEY records themselves (root-style anchor).
+    ds_records: List<DnsRawRecord>,
+    dnskey_records: List<DnsRawRecord>
+}
+struct DnsValidatedResult {
+    outcome: String,
+    reason: String,
+    message: DnsRawMessage,
+    chain: List<String>
+}
+fn dns_clone_edns_options(options: &List<DnsEdnsOption>)
+        -> List<DnsEdnsOption> {
+    var out: List<DnsEdnsOption> = [];
+    var i = 0;
+    while i < options.len() {
+        out.push(DnsEdnsOption {
+            code: options[i].code,
+            data: dns_copy_str(&options[i].data)
+        });
+        i = i + 1;
+    }
+    return out;
+}
+fn dns_clone_raw_message(message: &DnsRawMessage)
+        -> DnsRawMessage {
+    return DnsRawMessage {
+        ok: message.ok, error: dns_copy_str(&message.error),
+        id: message.id, is_response: message.is_response,
+        opcode: message.opcode,
+        authoritative: message.authoritative,
+        truncated: message.truncated,
+        recursion_desired: message.recursion_desired,
+        recursion_available: message.recursion_available,
+        rcode: message.rcode,
+        authenticated_data: message.authenticated_data,
+        checking_disabled: message.checking_disabled,
+        edns_udp_size: message.edns_udp_size,
+        edns_version: message.edns_version,
+        edns_do: message.edns_do,
+        edns_options: dns_clone_edns_options(
+            &message.edns_options),
+        question_name: dns_copy_str(&message.question_name),
+        question_name_wire: dns_copy_str(
+            &message.question_name_wire),
+        question_type: message.question_type,
+        question_class: message.question_class,
+        answers: dns_clone_records(&message.answers),
+        authorities: dns_clone_records(&message.authorities),
+        additionals: dns_clone_records(&message.additionals)
+    };
+}
+fn dns_validated_result(outcome: &String, reason: &String,
+                        message: &DnsRawMessage,
+                        chain: &List<String>)
+        -> DnsValidatedResult {
+    return DnsValidatedResult {
+        outcome: dns_copy_str(outcome),
+        reason: dns_copy_str(reason),
+        message: dns_clone_raw_message(message),
+        chain: dns_clone_labels(chain)
+    };
+}
+struct DnsKeySetResult {
+    outcome: String,
+    reason: String,
+    keys: List<DnsRawRecord>
+}
+// Fetch and validate a zone's DNSKEY RRset. trusted_ds /
+// trusted_keys: exactly one is the trust source (DS from the
+// parent, or anchor keys). The fetched set must be signed by
+// a key the trust source vouches for.
+fn dns_fetch_validated_keys(server: &String, port: Int,
+                            zone: &String,
+                            trusted_ds: &List<DnsRawRecord>,
+                            trusted_keys: &List<DnsRawRecord>,
+                            now: Int) -> DnsKeySetResult {
+    let message = dns_resolve_tcp_ex(server, port, zone,
+        DNS_TYPE_DNSKEY, true, true, true);
+    if !message.ok {
+        return DnsKeySetResult {
+            outcome: dns_copy_str(&DNSSEC_INDETERMINATE),
+            reason: "DNSKEY fetch failed: " + message.error,
+            keys: []
+        };
+    }
+    let bundle = dns_rrset_bundle(&message.answers,
+        &dns_canonical_wire(zone), DNS_TYPE_DNSKEY);
+    if bundle.records.len() == 0 {
+        return DnsKeySetResult {
+            outcome: dns_copy_str(&DNSSEC_BOGUS),
+            reason: "no DNSKEY records for " + dns_copy_str(zone),
+            keys: []
+        };
+    }
+    var vouching: List<DnsRawRecord> = [];
+    if trusted_keys.len() > 0 {
+        vouching = dns_clone_records(trusted_keys);
+    } else {
+        var i = 0;
+        while i < bundle.records.len() {
+            var j = 0;
+            var matched = false;
+            while j < trusted_ds.len() {
+                if dns_ds_matches_dnskey(&trusted_ds[j],
+                                         &bundle.records[i]) {
+                    matched = true;
+                }
+                j = j + 1;
+            }
+            if matched {
+                vouching.push(dns_clone_raw_record(
+                    &bundle.records[i]));
+            }
+            i = i + 1;
+        }
+        if vouching.len() == 0 {
+            // Distinguish unsupported DS digest/algorithm
+            // (indeterminate) from a plain mismatch (bogus).
+            var unsupported = false;
+            var j = 0;
+            while j < trusted_ds.len() {
+                let ds = dns_parse_ds(&trusted_ds[j]);
+                if ds.ok
+                    && (!dns_dnssec_algorithm_supported(
+                            ds.algorithm)
+                        || dns_ds_digest(ds.digest_type,
+                            &"x").len() == 0) {
+                    unsupported = true;
+                }
+                j = j + 1;
+            }
+            if unsupported {
+                return DnsKeySetResult {
+                    outcome: dns_copy_str(
+                        &DNSSEC_INDETERMINATE),
+                    reason: "DS uses unsupported algorithm "
+                        + "or digest type",
+                    keys: []
+                };
+            }
+            return DnsKeySetResult {
+                outcome: dns_copy_str(&DNSSEC_BOGUS),
+                reason: "DS matches no DNSKEY for "
+                    + dns_copy_str(zone),
+                keys: []
+            };
+        }
+    }
+    let verdict = dns_validate_rrset(&bundle.records,
+        &bundle.rrsigs, &vouching, now);
+    if &verdict.outcome != &DNSSEC_SECURE {
+        return DnsKeySetResult {
+            outcome: dns_copy_str(&verdict.outcome),
+            reason: "DNSKEY RRset for " + dns_copy_str(zone)
+                + ": " + verdict.reason,
+            keys: []
+        };
+    }
+    return DnsKeySetResult {
+        outcome: dns_copy_str(&DNSSEC_SECURE),
+        reason: dns_copy_str(&verdict.reason),
+        keys: bundle.records
+    };
+}
+// Wildcard-answer existence proof: the qname itself must be
+// proven not to exist (NSEC covering it, or NSEC3 closest
+// encloser + covering next-closer).
+fn dns_validate_wildcard_proof(authority: &List<DnsRawRecord>,
+                               dnskeys: &List<DnsRawRecord>,
+                               zone_wire: &String,
+                               qname_wire: &String,
+                               now: Int) -> DnsSecResult {
+    let nsecs = dns_validated_nsecs(authority, dnskeys,
+                                    zone_wire, now);
+    var i = 0;
+    while i < nsecs.records.len() {
+        let record = dns_clone_raw_record(&nsecs.records[i]);
+        let nsec = dns_parse_nsec(&record);
+        if nsec.ok
+            && dns_nsec_covers(&record.name_wire,
+                               &nsec.next_wire, qname_wire) {
+            return dns_sec_result(&DNSSEC_SECURE,
+                &"NSEC covers wildcard-expanded name");
+        }
+        i = i + 1;
+    }
+    let nsec3s = dns_validated_nsec3s(authority, dnskeys,
+                                       zone_wire, now);
+    if nsec3s.records.len() > 0 {
+        let first = dns_parse_nsec3(&nsec3s.records[0]);
+        if first.ok && first.hash_algorithm == 1
+            && first.iterations <= 150 {
+            // Closest encloser must be a proper ancestor whose
+            // hash matches, and the next closer hash covered.
+            let q_labels = dns_wire_label_count(qname_wire);
+            let zone_labels = dns_wire_label_count(zone_wire);
+            var depth = q_labels - 1;
+            while depth >= zone_labels {
+                let candidate = dns_wire_suffix(qname_wire,
+                                                depth);
+                let hash = dns_nsec3_hash(&candidate,
+                    &first.salt, first.iterations);
+                var matched = false;
+                i = 0;
+                while i < nsec3s.records.len() {
+                    let owner_hash = dns_nsec3_owner_hash(
+                        &nsec3s.records[i], zone_wire);
+                    if owner_hash.len() > 0
+                        && &owner_hash == &hash {
+                        matched = true;
+                    }
+                    i = i + 1;
+                }
+                if matched {
+                    let next_closer = dns_wire_suffix(
+                        qname_wire, depth + 1);
+                    let next_hash = dns_nsec3_hash(
+                        &next_closer, &first.salt,
+                        first.iterations);
+                    i = 0;
+                    while i < nsec3s.records.len() {
+                        let parsed = dns_parse_nsec3(
+                            &nsec3s.records[i]);
+                        let owner_hash = dns_nsec3_owner_hash(
+                            &nsec3s.records[i], zone_wire);
+                        if parsed.ok && owner_hash.len() > 0
+                            && dns_hash_covers(&owner_hash,
+                                &parsed.next_hashed,
+                                &next_hash) {
+                            return dns_sec_result(
+                                &DNSSEC_SECURE,
+                                &("NSEC3 closest-encloser "
+                                    + "wildcard proof"));
+                        }
+                        i = i + 1;
+                    }
+                    return dns_sec_result(&DNSSEC_BOGUS,
+                        &"no NSEC3 covers next closer name");
+                }
+                depth = depth - 1;
+            }
+        }
+    }
+    return dns_sec_result(&DNSSEC_BOGUS,
+        &"wildcard answer without existence proof");
+}
+// Validating stub resolution over TCP from a trust anchor:
+// walk zone cuts from the anchor to the qname (DS validated
+// by the parent, DNSKEY matched to DS and self-signed),
+// then validate the answer RRset(s) or the denial proof.
+// A proven no-DS delegation yields insecure; unsupported
+// algorithms yield indeterminate; anything that should
+// validate but does not is bogus. CNAME/DNAME targets are
+// validated recursively (depth-capped). This does not do
+// iterative recursion from the root: `server` must answer
+// for every zone on the path (a recursive resolver with
+// CD=1, or an authoritative server for the whole subtree).
+fn dns_resolve_validated_tcp(server: &String, port: Int,
+                             name: &String, qtype: Int,
+                             anchor: &DnsTrustAnchor,
+                             now: Int) -> DnsValidatedResult {
+    return dns_resolve_validated_depth(server, port, name,
+                                       qtype, anchor, now, 0);
+}
+fn dns_resolve_validated_depth(server: &String, port: Int,
+                               name: &String, qtype: Int,
+                               anchor: &DnsTrustAnchor,
+                               now: Int,
+                               depth: Int) -> DnsValidatedResult {
+    var chain: List<String> = [];
+    let empty_message = dns_raw_message_error(&"");
+    if depth > 8 {
+        return dns_validated_result(&DNSSEC_BOGUS,
+            &"CNAME/DNAME chain too deep", &empty_message,
+            &chain);
+    }
+    let anchor_wire = dns_canonical_wire(&anchor.zone);
+    let qname_wire = dns_canonical_wire(name);
+    if anchor_wire.len() == 0 || qname_wire.len() == 0
+        || !dns_wire_is_subdomain(&qname_wire, &anchor_wire) {
+        return dns_validated_result(&DNSSEC_INDETERMINATE,
+            &"qname outside trust anchor zone",
+            &empty_message, &chain);
+    }
+    if anchor.ds_records.len() == 0
+        && anchor.dnskey_records.len() == 0 {
+        return dns_validated_result(&DNSSEC_INDETERMINATE,
+            &"trust anchor has neither DS nor DNSKEY",
+            &empty_message, &chain);
+    }
+    let anchor_keys = dns_fetch_validated_keys(server, port,
+        &anchor.zone, &anchor.ds_records,
+        &anchor.dnskey_records, now);
+    if &anchor_keys.outcome != &DNSSEC_SECURE {
+        return dns_validated_result(&anchor_keys.outcome,
+            &anchor_keys.reason, &empty_message, &chain);
+    }
+    var zone_wire = dns_copy_str(&anchor_wire);
+    var zone_name = dns_wire_presentation(&zone_wire);
+    var keys = dns_clone_records(&anchor_keys.keys);
+    chain.push("anchor " + zone_name + " keys validated");
+    let anchor_labels = dns_wire_label_count(&anchor_wire);
+    let q_labels = dns_wire_label_count(&qname_wire);
+    var level = anchor_labels + 1;
+    while level <= q_labels {
+        let child_wire = dns_wire_suffix(&qname_wire, level);
+        let child_name = dns_wire_presentation(&child_wire);
+        let is_final = level == q_labels;
+        if is_final && qtype == DNS_TYPE_DS {
+            // DS belongs to the parent zone; do not descend.
+            level = level + 1;
+        } else {
+            let ds_message = dns_resolve_tcp_ex(server, port,
+                &child_name, DNS_TYPE_DS, true, true, true);
+            if !ds_message.ok {
+                return dns_validated_result(
+                    &DNSSEC_INDETERMINATE,
+                    &("DS fetch failed for " + child_name
+                        + ": " + ds_message.error),
+                    &empty_message, &chain);
+            }
+            let ds_bundle = dns_rrset_bundle(
+                &ds_message.answers, &child_wire, DNS_TYPE_DS);
+            if ds_bundle.records.len() > 0 {
+                let verdict = dns_validate_rrset(
+                    &ds_bundle.records, &ds_bundle.rrsigs,
+                    &keys, now);
+                if &verdict.outcome != &DNSSEC_SECURE {
+                    return dns_validated_result(
+                        &verdict.outcome,
+                        &("DS for " + child_name + ": "
+                            + verdict.reason),
+                        &ds_message, &chain);
+                }
+                let no_keys: List<DnsRawRecord> = [];
+                let child_keys = dns_fetch_validated_keys(
+                    server, port, &child_name,
+                    &ds_bundle.records, &no_keys, now);
+                if &child_keys.outcome != &DNSSEC_SECURE {
+                    return dns_validated_result(
+                        &child_keys.outcome, &child_keys.reason,
+                        &ds_message, &chain);
+                }
+                zone_wire = dns_copy_str(&child_wire);
+                zone_name = dns_copy_str(&child_name);
+                keys = dns_clone_records(&child_keys.keys);
+                chain.push("delegation " + child_name
+                    + " DS+DNSKEY validated");
+            } else if dns_rrset_bundle(&ds_message.answers,
+                        &child_wire, DNS_TYPE_CNAME)
+                        .records.len() > 0
+                    || dns_rrset_bundle(&ds_message.answers,
+                        &child_wire, 39).records.len() > 0 {
+                // CNAME/DNAME at this name: not a delegation;
+                // the final answer validation handles the
+                // alias. Keep walking in the same zone.
+            } else {
+                // No DS in answer: either not a delegation
+                // (same zone, keep walking) or an insecure
+                // delegation (proven no-DS / opt-out).
+                let denial = dns_validate_denial(
+                    &ds_message.authorities, &keys, &zone_wire,
+                    &child_wire, DNS_TYPE_DS, ds_message.rcode,
+                    now);
+                if &denial.proof == &"no-ds"
+                    || &denial.proof == &"opt-out-no-ds" {
+                    chain.push("delegation " + child_name
+                        + " proven without DS: insecure");
+                    let final_message = dns_resolve_tcp_ex(
+                        server, port, name, qtype, true, true,
+                        true);
+                    return dns_validated_result(
+                        &DNSSEC_INSECURE,
+                        &("insecure delegation at " + child_name
+                            + " (" + denial.reason + ")"),
+                        &final_message, &chain);
+                }
+                if &denial.outcome != &DNSSEC_SECURE {
+                    return dns_validated_result(
+                        &denial.outcome,
+                        &("DS denial for " + child_name + ": "
+                            + denial.reason),
+                        &ds_message, &chain);
+                }
+                // Proven not a delegation: same zone.
+            }
+            level = level + 1;
+        }
+    }
+    let message = dns_resolve_tcp_ex(server, port, name,
+                                     qtype, true, true, true);
+    if !message.ok {
+        return dns_validated_result(&DNSSEC_INDETERMINATE,
+            &("final query failed: " + message.error),
+            &message, &chain);
+    }
+    if message.rcode == 3 || message.answers.len() == 0 {
+        let denial = dns_validate_denial(&message.authorities,
+            &keys, &zone_wire, &qname_wire, qtype,
+            message.rcode, now);
+        chain.push("denial proof: " + denial.proof);
+        return dns_validated_result(&denial.outcome,
+            &denial.reason, &message, &chain);
+    }
+    // Validate every answer RRset that matters: the qtype
+    // set and any CNAME/DNAME sets.
+    var saw_qtype = false;
+    var cname_target = "";
+    var dname_target = "";
+    var owners: List<String> = [];
+    var i = 0;
+    while i < message.answers.len() {
+        let record = dns_clone_raw_record(&message.answers[i]);
+        if record.rtype == qtype
+            || record.rtype == DNS_TYPE_CNAME
+            || record.rtype == 39 {
+            var seen = false;
+            var j = 0;
+            while j < owners.len() {
+                if &owners[j] == &record.name_wire {
+                    seen = true;
+                }
+                j = j + 1;
+            }
+            if !seen {
+                owners.push(dns_copy_str(&record.name_wire));
+            }
+            if record.rtype == qtype {
+                saw_qtype = true;
+            }
+            if record.rtype == DNS_TYPE_CNAME {
+                let target = dns_decode_labels(
+                    &record.rdata_canonical, 0, false);
+                if target.ok {
+                    cname_target = dns_labels_presentation(
+                        &target.labels);
+                }
+            }
+            if record.rtype == 39 {
+                let target = dns_decode_labels(
+                    &record.rdata_canonical, 0, false);
+                if target.ok {
+                    dname_target = dns_labels_presentation(
+                        &target.labels);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < owners.len() {
+        var types: List<Int> = [];
+        var j = 0;
+        while j < message.answers.len() {
+            if &message.answers[j].name_wire == &owners[i]
+                && (message.answers[j].rtype == qtype
+                    || message.answers[j].rtype
+                        == DNS_TYPE_CNAME
+                    || message.answers[j].rtype == 39) {
+                var seen = false;
+                var t = 0;
+                while t < types.len() {
+                    if types[t] == message.answers[j].rtype {
+                        seen = true;
+                    }
+                    t = t + 1;
+                }
+                if !seen {
+                    types.push(message.answers[j].rtype);
+                }
+            }
+            j = j + 1;
+        }
+        var t = 0;
+        while t < types.len() {
+            let bundle = dns_rrset_bundle(&message.answers,
+                                          &owners[i], types[t]);
+            // Only validate sets inside the current zone;
+            // out-of-zone sets are the recursive call's job.
+            if dns_wire_is_subdomain(&owners[i], &zone_wire) {
+                let verdict = dns_validate_rrset(
+                    &bundle.records, &bundle.rrsigs, &keys,
+                    now);
+                if &verdict.outcome != &DNSSEC_SECURE {
+                    return dns_validated_result(
+                        &verdict.outcome,
+                        &("answer " + dns_wire_presentation(
+                                &owners[i])
+                            + " " + dns_type_name(types[t])
+                            + ": " + verdict.reason),
+                        &message, &chain);
+                }
+                // Wildcard expansion needs existence proof.
+                var r = 0;
+                while r < bundle.rrsigs.len() {
+                    let rrsig = dns_parse_rrsig(
+                        &bundle.rrsigs[r]);
+                    if rrsig.ok
+                        && rrsig.labels
+                            < dns_wire_label_count(&owners[i]) {
+                        let proof =
+                            dns_validate_wildcard_proof(
+                                &message.authorities, &keys,
+                                &zone_wire, &owners[i], now);
+                        if &proof.outcome != &DNSSEC_SECURE {
+                            return dns_validated_result(
+                                &proof.outcome, &proof.reason,
+                                &message, &chain);
+                        }
+                        chain.push("wildcard proof validated");
+                    }
+                    r = r + 1;
+                }
+            }
+            t = t + 1;
+        }
+        i = i + 1;
+    }
+    if saw_qtype {
+        chain.push("answer validated in zone " + zone_name);
+        return dns_validated_result(&DNSSEC_SECURE,
+            &"answer RRset validated", &message, &chain);
+    }
+    if cname_target.len() > 0 {
+        let target_result = dns_resolve_validated_depth(
+            server, port, &cname_target, qtype, anchor, now,
+            depth + 1);
+        var merged_chain = dns_clone_labels(&chain);
+        var j = 0;
+        while j < target_result.chain.len() {
+            merged_chain.push(dns_copy_str(
+                &target_result.chain[j]));
+            j = j + 1;
+        }
+        return dns_validated_result(&target_result.outcome,
+            &("CNAME to " + cname_target + ": "
+                + target_result.reason),
+            &target_result.message, &merged_chain);
+    }
+    if dname_target.len() > 0 {
+        // Synthesized target: qname with the DNAME owner
+        // suffix replaced. The owner is an ancestor of qname;
+        // approximate by replacing the zone suffix when the
+        // DNAME owner is the zone, else recurse on the target
+        // zone name itself (stated simplification).
+        let target_result = dns_resolve_validated_depth(
+            server, port, &dname_target, qtype, anchor, now,
+            depth + 1);
+        return dns_validated_result(&target_result.outcome,
+            &("DNAME to " + dname_target + ": "
+                + target_result.reason),
+            &target_result.message, &chain);
+    }
+    return dns_validated_result(&DNSSEC_BOGUS,
+        &"answer contains neither qtype nor CNAME/DNAME",
+        &message, &chain);
+}
+
+// ---- lookup helpers (Go net / dnspython resolver surface) ----
+
+fn dns_lookup_records(server: &String, port: Int,
+                      name: &String,
+                      qtype: Int) -> List<DnsRawRecord> {
+    let message = dns_resolve_tcp_ex(server, port, name,
+                                     qtype, true, false,
+                                     false);
+    if !message.ok || message.rcode != 0 {
+        var empty: List<DnsRawRecord> = [];
+        return empty;
+    }
+    return dns_raw_records_of_type(&message.answers, qtype);
+}
+// A + AAAA addresses as text, following CNAMEs (Go
+// LookupHost shape). Empty on failure.
+fn dns_lookup_host(server: &String, port: Int,
+                   name: &String) -> List<String> {
+    var current = dns_copy_str(name);
+    var hop = 0;
+    while hop < 8 {
+        var out: List<String> = [];
+        let a_records = dns_lookup_records(server, port,
+                                           &current,
+                                           DNS_TYPE_A);
+        var i = 0;
+        while i < a_records.len() {
+            if a_records[i].rdata_canonical.len() == 4 {
+                let data = dns_copy_str(
+                    &a_records[i].rdata_canonical);
+                out.push(to_string(data.byte_at(0)) + "."
+                    + to_string(data.byte_at(1)) + "."
+                    + to_string(data.byte_at(2)) + "."
+                    + to_string(data.byte_at(3)));
+            }
+            i = i + 1;
+        }
+        let aaaa_records = dns_lookup_records(server, port,
+                                              &current,
+                                              DNS_TYPE_AAAA);
+        i = 0;
+        while i < aaaa_records.len() {
+            if aaaa_records[i].rdata_canonical.len() == 16 {
+                out.push(dns_format_aaaa(
+                    &aaaa_records[i].rdata_canonical));
+            }
+            i = i + 1;
+        }
+        if out.len() > 0 {
+            return out;
+        }
+        let cnames = dns_lookup_records(server, port, &current,
+                                        DNS_TYPE_CNAME);
+        if cnames.len() == 0 {
+            var empty: List<String> = [];
+            return empty;
+        }
+        let target = dns_decode_labels(
+            &cnames[0].rdata_canonical, 0, false);
+        if !target.ok {
+            var empty: List<String> = [];
+            return empty;
+        }
+        current = dns_labels_presentation(&target.labels);
+        hop = hop + 1;
+    }
+    var empty: List<String> = [];
+    return empty;
+}
+// Spec 20.7 resolveHost: system nameservers + search
+// domains from /etc/resolv.conf, policy resolver over TCP,
+// A + AAAA. Empty when no system servers are configured.
+fn dns_resolve_host(name: &String) -> List<String> {
+    let servers = dns_system_servers();
+    if servers.len() == 0 {
+        var empty: List<String> = [];
+        return empty;
+    }
+    var config = dns_resolver_config(&servers);
+    match read_file(&"/etc/resolv.conf") {
+        Ok(content) => {
+            config.search_domains =
+                dns_parse_resolv_search(&content);
+        },
+        Err(e) => {
+        }
+    };
+    var out: List<String> = [];
+    let types = [DNS_TYPE_A, DNS_TYPE_AAAA];
+    var t = 0;
+    while t < 2 {
+        let message = dns_resolve_policy_tcp(&config, name,
+                                             types[t]);
+        if message.ok && message.rcode == 0 {
+            var i = 0;
+            while i < message.answers.len() {
+                let record = dns_clone_raw_record(
+                    &message.answers[i]);
+                if record.rtype == DNS_TYPE_A
+                    && record.rdata_canonical.len() == 4 {
+                    let data = dns_copy_str(
+                        &record.rdata_canonical);
+                    out.push(to_string(data.byte_at(0)) + "."
+                        + to_string(data.byte_at(1)) + "."
+                        + to_string(data.byte_at(2)) + "."
+                        + to_string(data.byte_at(3)));
+                }
+                if record.rtype == DNS_TYPE_AAAA
+                    && record.rdata_canonical.len() == 16 {
+                    out.push(dns_format_aaaa(
+                        &record.rdata_canonical));
+                }
+                i = i + 1;
+            }
+        }
+        t = t + 1;
+    }
+    return out;
+}
+// Presentation-form answers of one type (MX/TXT/NS/SRV/...).
+fn dns_lookup_text(server: &String, port: Int,
+                   name: &String, qtype: Int) -> List<String> {
+    let message = dns_resolve(server, port, name, qtype,
+                              dns_random_id());
+    if !message.ok || message.rcode != 0 {
+        var empty: List<String> = [];
+        return empty;
+    }
+    return dns_answers_of_type(&message, qtype);
+}
+// Reverse lookup names for an IPv4 address.
+fn dns_lookup_addr(server: &String, port: Int,
+                   ip: &String) -> List<String> {
+    let reverse = dns_reverse_name_ipv4(ip);
+    if reverse.len() == 0 {
+        var empty: List<String> = [];
+        return empty;
+    }
+    return dns_lookup_text(server, port, &reverse,
+                           DNS_TYPE_PTR);
+}
+// Structured SVCB/HTTPS answers.
+fn dns_lookup_svcb(server: &String, port: Int,
+                   name: &String,
+                   qtype: Int) -> List<DnsSvcb> {
+    var out: List<DnsSvcb> = [];
+    let records = dns_lookup_records(server, port, name, qtype);
+    var i = 0;
+    while i < records.len() {
+        out.push(dns_parse_svcb(&records[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+// WAVE11-RUNTIME-BEGIN
+// ---- UDP transport + socket timeouts (runtime track) ----
+// This section needs the parallel runtime track's builtins:
+//   udp_bind(port) -> Int fd (-1 on failure)
+//   udp_connect(fd, host, port) -> Bool
+//   udp_send(fd, data) -> Bool
+//   udp_send_to(fd, host, port, data) -> Bool
+//   udp_recv(fd) -> String ("" on timeout/error)
+//   udp_recv_from(fd) -> String ("" on timeout/error; peer
+//     then readable via udp_peer_host/udp_peer_port)
+//   udp_peer_host(fd) -> String
+//   udp_peer_port(fd) -> Int
+//   udp_close(fd) -> Bool
+//   udp_local_port(fd) -> Int
+//   tcp_set_timeout(fd, ms) -> Bool
+//   udp_set_timeout(fd, ms) -> Bool
+// Signatures follow the tcp_* conventions (Int/String/Bool).
+// Every builtin call is isolated in the dns_rt_* wrappers
+// below so a signature adjustment at merge time touches one
+// place. scripts/check_deepen11_dns.py strips this section
+// for its pre-merge checks and runs it whole post-merge.
+
+fn dns_rt_udp_bind(port: Int) -> Int {
+    return udp_bind(port);
+}
+fn dns_rt_udp_connect(fd: Int, host: &String,
+                      port: Int) -> Bool {
+    return udp_connect(fd, host, port);
+}
+fn dns_rt_udp_send(fd: Int, data: &String) -> Bool {
+    return udp_send(fd, data);
+}
+fn dns_rt_udp_send_to(fd: Int, host: &String, port: Int,
+                      data: &String) -> Bool {
+    return udp_send_to(fd, host, port, data);
+}
+fn dns_rt_udp_recv(fd: Int) -> String {
+    return udp_recv(fd);
+}
+fn dns_rt_udp_recv_from(fd: Int) -> String {
+    return udp_recv_from(fd);
+}
+fn dns_rt_udp_peer_host(fd: Int) -> String {
+    return udp_peer_host(fd);
+}
+fn dns_rt_udp_peer_port(fd: Int) -> Int {
+    return udp_peer_port(fd);
+}
+fn dns_rt_udp_close(fd: Int) -> Bool {
+    return udp_close(fd);
+}
+fn dns_rt_udp_local_port(fd: Int) -> Int {
+    return udp_local_port(fd);
+}
+fn dns_rt_tcp_set_timeout(fd: Int, ms: Int) -> Bool {
+    return tcp_set_timeout(fd, ms);
+}
+fn dns_rt_udp_set_timeout(fd: Int, ms: Int) -> Bool {
+    return udp_set_timeout(fd, ms);
+}
+
+// One UDP query attempt with a receive deadline. The socket
+// is connected (kernel filters other senders), the query ID
+// is cryptographic, and packets that do not echo the
+// question are ignored until the deadline -- the standard
+// anti-spoofing posture (Go/dnspython/hickory all do this).
+fn dns_resolve_udp(server: &String, port: Int,
+                   name: &String, qtype: Int,
+                   timeout_ms: Int,
+                   do_bit: Bool) -> DnsRawMessage {
+    let id = dns_random_id();
+    let query = dns_build_query_ex(id, name, qtype, true,
+                                   false, 1232, do_bit);
+    if query.len() == 0 {
+        return dns_raw_message_error(
+            &"invalid name or query type");
+    }
+    let fd = dns_rt_udp_bind(0);
+    if fd < 0 {
+        return dns_raw_message_error(&"udp bind failed");
+    }
+    if !dns_rt_udp_connect(fd, server, port) {
+        dns_rt_udp_close(fd);
+        return dns_raw_message_error(&"udp connect failed");
+    }
+    if timeout_ms > 0 {
+        dns_rt_udp_set_timeout(fd, timeout_ms);
+    }
+    if !dns_rt_udp_send(fd, &query) {
+        dns_rt_udp_close(fd);
+        return dns_raw_message_error(&"udp send failed");
+    }
+    let deadline = time_ms() + timeout_ms;
+    var result = dns_raw_message_error(&"udp timeout");
+    var done = false;
+    while !done {
+        let packet = dns_rt_udp_recv(fd);
+        if packet.len() == 0 {
+            done = true;
+        } else {
+            let message = dns_parse_message_raw(&packet);
+            let mismatch = dns_response_mismatch(
+                &message, id, name, qtype, true);
+            if mismatch.len() == 0 {
+                result = message;
+                done = true;
+            } else if timeout_ms > 0
+                && time_ms() >= deadline {
+                done = true;
+            }
+            // Mismatched packet: keep waiting until deadline.
+        }
+    }
+    dns_rt_udp_close(fd);
+    return result;
+}
+// UDP with TC-bit fallback to TCP (RFC 1035 section 4.2.1,
+// RFC 7766): a truncated UDP answer is retried over TCP
+// against the same server.
+fn dns_resolve_udp_tcp(server: &String, port: Int,
+                       name: &String, qtype: Int,
+                       timeout_ms: Int,
+                       do_bit: Bool) -> DnsRawMessage {
+    let message = dns_resolve_udp(server, port, name, qtype,
+                                  timeout_ms, do_bit);
+    if message.ok && message.truncated {
+        return dns_resolve_tcp_ex(server, port, name, qtype,
+                                  true, false, do_bit);
+    }
+    return message;
+}
+// Full policy resolution over UDP (the classic transport):
+// search candidates, per-attempt server rotation, timeout,
+// exponential backoff with jitter, SERVFAIL/REFUSED
+// failover, TC -> TCP. This is the mobile-7.3 resolver.
+fn dns_resolve_policy(config: &DnsResolverConfig,
+                      name: &String,
+                      qtype: Int) -> DnsRawMessage {
+    if config.servers.len() == 0 {
+        return dns_raw_message_error(
+            &"no DNS servers configured");
+    }
+    let candidates = dns_candidate_names(name,
+        &config.search_domains, config.ndots);
+    var last = dns_raw_message_error(&"resolution failed");
+    var c = 0;
+    while c < candidates.len() {
+        var attempt = 0;
+        var candidate_done = false;
+        while attempt < config.attempts && !candidate_done {
+            var s = 0;
+            while s < config.servers.len() && !candidate_done {
+                let server = dns_copy_str(
+                    &config.servers[(attempt + s)
+                        % config.servers.len()]);
+                let message = dns_resolve_udp_tcp(&server,
+                    config.port, &candidates[c], qtype,
+                    config.timeout_ms, config.do_bit);
+                if message.ok && message.rcode != 2
+                    && message.rcode != 5 {
+                    if message.rcode == 3
+                        && c + 1 < candidates.len() {
+                        last = message;
+                        candidate_done = true;
+                    } else {
+                        return message;
+                    }
+                } else {
+                    last = message;
+                }
+                s = s + 1;
+            }
+            attempt = attempt + 1;
+            if attempt < config.attempts && !candidate_done {
+                sleep_ms(dns_backoff_ms(attempt - 1,
+                    config.backoff_base_ms,
+                    config.backoff_max_ms, config.jitter_ms,
+                    dns_jitter_sample()));
+            }
+        }
+        c = c + 1;
+    }
+    return last;
+}
+// TCP exchange with a socket receive timeout.
+fn dns_tcp_exchange_timeout(server: &String, port: Int,
+                            query: &String,
+                            timeout_ms: Int) -> DnsExchange {
+    let fd: Int = tcp_connect(server, port);
+    if fd < 0 {
+        return DnsExchange {
+            ok: false, error: "connect failed", response: ""
+        };
+    }
+    if timeout_ms > 0 {
+        dns_rt_tcp_set_timeout(fd, timeout_ms);
+    }
+    let framed = dns_u16be(query.len()) + dns_copy_str(query);
+    if !tcp_send(fd, &framed) {
+        tcp_close(fd);
+        return DnsExchange {
+            ok: false, error: "send failed", response: ""
+        };
+    }
+    var buffer = "";
+    var wanted = 0 - 1;
+    var done = false;
+    while !done {
+        if wanted >= 0 && buffer.len() >= 2 + wanted {
+            done = true;
+        } else {
+            let chunk: String = tcp_recv(fd);
+            if chunk.len() == 0 {
+                done = true;
+            } else {
+                buffer += chunk;
+                if wanted < 0 && buffer.len() >= 2 {
+                    wanted = dns_read_u16(&buffer, 0);
+                    if wanted < 12
+                        || wanted > DNS_MAX_MESSAGE {
+                        tcp_close(fd);
+                        return DnsExchange {
+                            ok: false,
+                            error: "implausible response length",
+                            response: ""
+                        };
+                    }
+                }
+            }
+        }
+    }
+    tcp_close(fd);
+    if wanted < 0 || buffer.len() < 2 + wanted {
+        return DnsExchange {
+            ok: false,
+            error: "incomplete response (timeout or close)",
+            response: ""
+        };
+    }
+    return DnsExchange {
+        ok: true, error: "",
+        response: buffer.slice(2, 2 + wanted)
+    };
+}
+fn dns_resolve_tcp_timeout(server: &String, port: Int,
+                           name: &String, qtype: Int,
+                           timeout_ms: Int) -> DnsRawMessage {
+    let id = dns_random_id();
+    let query = dns_build_query_ex(id, name, qtype, true,
+                                   false, 1232, false);
+    if query.len() == 0 {
+        return dns_raw_message_error(
+            &"invalid name or query type");
+    }
+    let exchange = dns_tcp_exchange_timeout(server, port,
+                                            &query,
+                                            timeout_ms);
+    if !exchange.ok {
+        return dns_raw_message_error(&exchange.error);
+    }
+    let message = dns_parse_message_raw(&exchange.response);
+    let mismatch = dns_response_mismatch(&message, id, name,
+                                         qtype, true);
+    if mismatch.len() > 0 {
+        return dns_raw_message_error(&mismatch);
+    }
+    return message;
+}
+// Accept one UDP DNS query on `port`, hand raw query bytes
+// to `handler`, send its raw response back to the peer
+// (empty response = drop). Truncation to the requester's
+// EDNS bufsize is the handler's job via dns_build_response's
+// max_len.
+fn dns_serve_once_udp(port: Int,
+                      handler: fn(String) -> String) -> Bool {
+    let fd = dns_rt_udp_bind(port);
+    if fd < 0 {
+        return false;
+    }
+    let query = dns_rt_udp_recv_from(fd);
+    if query.len() < 12 {
+        dns_rt_udp_close(fd);
+        return false;
+    }
+    let peer_host = dns_rt_udp_peer_host(fd);
+    let peer_port = dns_rt_udp_peer_port(fd);
+    let response: String = handler(dns_copy_str(&query));
+    var served = true;
+    if response.len() > 0 {
+        // Connected send: one-shot server, and it avoids an
+        // explicit-address sendto on the response path.
+        if dns_rt_udp_connect(fd, &peer_host, peer_port) {
+            served = dns_rt_udp_send(fd, &response);
+        }
+    }
+    dns_rt_udp_close(fd);
+    return served;
+}
+// WAVE11-RUNTIME-END

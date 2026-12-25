@@ -40,6 +40,8 @@ POSITIVE = [
     "tests/acceptance/valid/04_struct_enum_match.yev",
     "tests/acceptance/valid/05_option_result.yev",
     "tests/acceptance/valid/06_ownership_list.yev",
+    # Wave 11: Float joined the self-hosted compiler subset.
+    "tests/engines/selfhost_spec_neg_float.yev",
 ]
 
 # (program, stderr substring, stage0_also_rejects)
@@ -50,10 +52,6 @@ NEGATIVE = [
      "unknown name", True),
     ("tests/engines/selfhost_spec_neg_qualified.yev",
      "qualified variant pattern", True),
-    # Float is valid Stage 0 YEV but outside the self-hosted
-    # compiler's subset; it must say so, not miscompile.
-    ("tests/engines/selfhost_spec_neg_float.yev",
-     "compiler subset", False),
 ]
 
 ENV = dict(os.environ, YEV_SELFHOST_SPEC_X="env-value")

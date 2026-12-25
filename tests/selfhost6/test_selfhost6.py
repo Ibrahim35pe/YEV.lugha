@@ -168,6 +168,13 @@ class Harness:
 
 
 VALID = [
+    ("float-closure wave11", """
+fn main() -> Int {
+    let f: fn(Float) -> Float = |x: Float| -> Float { return x + 1.0; };
+    println(f(1.5));
+    return 0;
+}
+""", "2.5\n"),
     ("capture-copy", """
 fn main() -> Int {
     var count: Int = 0;
@@ -700,15 +707,7 @@ fn main() -> Int { println(bad(1)); return 0; }
 """, "E102"),
 ]
 
-SUBSET = [
-    ("float-closure", """
-fn main() -> Int {
-    let f: fn(Float) -> Float = |x: Float| -> Float { return x + 1.0; };
-    println(f(1.5));
-    return 0;
-}
-""", "Float"),
-]
+SUBSET = []  # float-closure joined the subset in wave 11
 
 CHECKER_GAP = [
     ("closure-param-infer", """

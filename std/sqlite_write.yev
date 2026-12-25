@@ -112,12 +112,20 @@
 // databases (refused), no STRICT-table enforcement, no
 // DEFAULT expressions beyond literals (inserting a row that
 // omits such a column is refused), no -shm wal-index
-// maintenance (see the WAL model boundary in 8), no file
-// locking or concurrent writers (single-writer model, with
-// stale-writer detection in WAL mode), and no fsync (the
-// language has no fsync/pwrite builtin yet: durability
-// ordering against power loss is only as strong as the OS
-// write-back). The page image is held in memory; rollback
+// maintenance (see the WAL model boundary in 8), and no
+// concurrent writers (single-writer model, with stale-writer
+// detection in WAL mode). Durability (wave 11): journal, WAL
+// and main-file writes are fsynced in commit order and the
+// containing directory is fsynced after journal/WAL creation
+// and deletion, and every persist/checkpoint/journal-mode
+// change/recovery runs under an exclusive non-blocking flock
+// on "<path>-yevlock" (a contended writer fails fast with
+// "database is locked by another writer" instead of
+// interleaving file writes). This is not SQLite's own POSIX
+// byte-range locking: a live SQLite connection is still
+// detected/refused only as described in 8, and there is no
+// pwrite, so whole-file rewrites remain. The page image is
+// held in memory; rollback
 // mode rewrites the whole file per commit and WAL checkpoint
 // rewrites the main file, so this is not yet a
 // large-database/high-throughput writer; batch bulk work in
@@ -3598,6 +3606,36 @@ fn sqlitew_freelist_count(db: &SqliteWDb) -> Int {
     return db.freelist_count;
 }
 
+// ---- wave 11: durability + writer lock helpers ----
+// Directory part of a database path, for fsync_dir.
+fn sqlitew_dir_of(path: &String) -> String {
+    var last = 0 - 1;
+    var i = 0;
+    while i < path.len() {
+        if path.byte_at(i) == 47 {
+            last = i;
+        }
+        i = i + 1;
+    }
+    if last < 0 {
+        return ".";
+    }
+    if last == 0 {
+        return "/";
+    }
+    return path.slice(0, last);
+}
+fn sqlitew_sync_dir_of(path: &String) -> Bool {
+    let dir = sqlitew_dir_of(path);
+    return fsync_dir(&dir);
+}
+// Exclusive non-blocking writer lock on "<path>-yevlock";
+// -1 when another process is persisting/checkpointing.
+fn sqlitew_try_lock(path: &String) -> Int {
+    let lock_path = path.slice(0, path.len()) + "-yevlock";
+    return file_try_lock(&lock_path);
+}
+
 // ---- rollback journal ----
 
 fn sqlitew_journal_path(path: &String) -> String {
@@ -3666,6 +3704,11 @@ fn sqlitew_write_rollback_journal(db: &mut SqliteWDb) -> Bool {
     if !write_file(&jpath, &journal) {
         return sqlitew_fail(db, &"cannot write rollback journal");
     }
+    // The journal must be durable before the database file is
+    // touched, or a power loss could leave neither recoverable.
+    if !fsync_file(&jpath) || !sqlitew_sync_dir_of(&db.path) {
+        return sqlitew_fail(db, &"cannot fsync rollback journal");
+    }
     return true;
 }
 // Recover a hot rollback journal next to `path`, exactly as
@@ -3674,6 +3717,19 @@ fn sqlitew_write_rollback_journal(db: &mut SqliteWDb) -> Bool {
 // magic or checksum is not hot and is simply removed.
 // Returns false only on an I/O failure during recovery.
 fn sqlitew_recover_journal(path: &String) -> Bool {
+    // Recovery rewrites the database file: never race a live
+    // writer's commit. A contended lock means another process
+    // is mid-persist, so opening fails instead of "recovering"
+    // its in-flight journal.
+    let handle = sqlitew_try_lock(path);
+    if handle < 0 {
+        return false;
+    }
+    let ok = sqlitew_recover_journal_unlocked(path);
+    file_unlock(handle);
+    return ok;
+}
+fn sqlitew_recover_journal_unlocked(path: &String) -> Bool {
     let jpath = sqlitew_journal_path(path);
     if !file_exists(&jpath) {
         return true;
@@ -3768,14 +3824,27 @@ fn sqlitew_recover_journal(path: &String) -> Bool {
     } else if !write_file(path, &sqlitew_join_pieces(pages)) {
         return false;
     }
+    if !fsync_file(path) {
+        return false;
+    }
     remove_file(&jpath);
-    return true;
+    return sqlitew_sync_dir_of(path);
 }
 // Persist the current image. Rollback mode: journal first,
 // then the database file, then delete the journal. WAL mode:
 // append commit frames to the -wal file and leave the main
 // file untouched until checkpoint. Bumps the change counter.
 fn sqlitew_persist(db: &mut SqliteWDb) -> Bool {
+    let handle = sqlitew_try_lock(&db.path);
+    if handle < 0 {
+        return sqlitew_fail(db,
+            &"database is locked by another writer");
+    }
+    let ok = sqlitew_persist_unlocked(db);
+    file_unlock(handle);
+    return ok;
+}
+fn sqlitew_persist_unlocked(db: &mut SqliteWDb) -> Bool {
     if db.journal_mode == "wal" {
         return sqlitew_persist_wal(db);
     }
@@ -3793,7 +3862,15 @@ fn sqlitew_persist(db: &mut SqliteWDb) -> Bool {
         // Journal stays in place for recovery on next open.
         return sqlitew_fail(db, &"cannot write database file");
     }
+    if !fsync_file(&db.path) {
+        // Journal stays in place for recovery on next open.
+        return sqlitew_fail(db, &"cannot fsync database file");
+    }
     remove_file(&sqlitew_journal_path(&db.path));
+    if !sqlitew_sync_dir_of(&db.path) {
+        return sqlitew_fail(db,
+            &"cannot fsync database directory");
+    }
     db.main_change_counter = db.change_counter;
     db.committed_pages = sqlitew_copy_pages(&db.pages);
     db.committed_exists = true;
@@ -4034,6 +4111,18 @@ fn sqlitew_persist_wal(db: &mut SqliteWDb) -> Bool {
         sqlitew_render_header(db);
         return sqlitew_fail(db, &"cannot append to WAL file");
     }
+    // Commit frames are durable only once the WAL is fsynced
+    // (and, for a fresh WAL, its directory entry too).
+    var synced = fsync_file(&wal_path);
+    if synced && db.wal_valid_bytes == 0 {
+        synced = sqlitew_sync_dir_of(&db.path);
+    }
+    if !synced {
+        db.change_counter = (db.change_counter - 1)
+            & 4294967295;
+        sqlitew_render_header(db);
+        return sqlitew_fail(db, &"cannot fsync WAL file");
+    }
     if db.wal_valid_bytes == 0 {
         db.wal_valid_bytes = 32;
     }
@@ -4050,7 +4139,7 @@ fn sqlitew_persist_wal(db: &mut SqliteWDb) -> Bool {
     // auto-checkpoint does not fail the commit).
     if db.wal_autocheckpoint > 0
         && db.wal_frames >= db.wal_autocheckpoint {
-        sqlitew_wal_checkpoint(db);
+        sqlitew_wal_checkpoint_unlocked(db);
         db.error = "";
     }
     return true;
@@ -4062,6 +4151,20 @@ fn sqlitew_persist_wal(db: &mut SqliteWDb) -> Bool {
 // (db.error set). Uncommitted transaction changes are not
 // checkpointed; they stay in memory.
 fn sqlitew_wal_checkpoint(db: &mut SqliteWDb) -> Int {
+    if db.ok && db.journal_mode != "wal" {
+        return 0;
+    }
+    let handle = sqlitew_try_lock(&db.path);
+    if handle < 0 {
+        sqlitew_fail(db,
+            &"database is locked by another writer");
+        return 0 - 1;
+    }
+    let frames = sqlitew_wal_checkpoint_unlocked(db);
+    file_unlock(handle);
+    return frames;
+}
+fn sqlitew_wal_checkpoint_unlocked(db: &mut SqliteWDb) -> Int {
     if !db.ok {
         sqlitew_fail(db, &"database is not open");
         return 0 - 1;
@@ -4094,10 +4197,21 @@ fn sqlitew_wal_checkpoint(db: &mut SqliteWDb) -> Int {
             &"cannot write database file at checkpoint");
         return 0 - 1;
     }
+    if !fsync_file(&db.path) {
+        sqlitew_fail(db,
+            &"cannot fsync database file at checkpoint");
+        return 0 - 1;
+    }
     let wal_path = sqlitew_wal_path(&db.path);
     if file_exists(&wal_path) {
         if !write_file(&wal_path, &"") {
             sqlitew_fail(db, &"cannot truncate WAL file");
+            return 0 - 1;
+        }
+        if !fsync_file(&wal_path)
+            || !sqlitew_sync_dir_of(&db.path) {
+            sqlitew_fail(db,
+                &"cannot fsync WAL file at checkpoint");
             return 0 - 1;
         }
     }
@@ -4135,6 +4249,17 @@ fn sqlitew_set_wal_autocheckpoint(db: &mut SqliteWDb,
 // checkpoints first and removes the -wal file.
 fn sqlitew_set_journal_mode(db: &mut SqliteWDb,
                             mode: &String) -> Bool {
+    let handle = sqlitew_try_lock(&db.path);
+    if handle < 0 {
+        return sqlitew_fail(db,
+            &"database is locked by another writer");
+    }
+    let ok = sqlitew_set_journal_mode_unlocked(db, mode);
+    file_unlock(handle);
+    return ok;
+}
+fn sqlitew_set_journal_mode_unlocked(db: &mut SqliteWDb,
+                                     mode: &String) -> Bool {
     if !db.ok {
         return sqlitew_fail(db, &"database is not open");
     }
@@ -4158,7 +4283,7 @@ fn sqlitew_set_journal_mode(db: &mut SqliteWDb,
             &"WAL database is open in another SQLite connection (-shm present): close it before changing journal mode");
     }
     if wanted == "delete" {
-        if sqlitew_wal_checkpoint(db) < 0 {
+        if sqlitew_wal_checkpoint_unlocked(db) < 0 {
             return false;
         }
     }
@@ -4171,10 +4296,15 @@ fn sqlitew_set_journal_mode(db: &mut SqliteWDb,
     if !write_file(&db.path, &image) {
         return sqlitew_fail(db, &"cannot write database file");
     }
+    if !fsync_file(&db.path)
+        || !sqlitew_sync_dir_of(&db.path) {
+        return sqlitew_fail(db, &"cannot fsync database file");
+    }
     db.committed_exists = true;
     db.main_change_counter = db.change_counter;
     if wanted == "delete" {
         remove_file(&sqlitew_wal_path(&db.path));
+        sqlitew_sync_dir_of(&db.path);
         db.wal_frames = 0;
         db.wal_valid_bytes = 0;
         db.wal_checksum1 = 0;

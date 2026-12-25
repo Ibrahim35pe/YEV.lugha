@@ -40,10 +40,42 @@ const FSH_ERR_BAD_INPUT: Int = 6;
 const FSH_ERR_TARGET_REJECTS: Int = 7;
 const FSH_ERR_TOO_BIG_FOR_TARGET: Int = 8;
 const FSH_ERR_GRANT_DENIED: Int = 9;
+// Wave 11 explicit outcomes (picker/share-sheet/link/stream):
+// cancellation and unavailability are results, not errors
+// squeezed into bad-input.
+const FSH_ERR_CANCELLED: Int = 10;
+const FSH_ERR_UNAVAILABLE: Int = 11;
+const FSH_ERR_DENIED: Int = 12;
+const FSH_ERR_TOO_MANY: Int = 13;
+const FSH_ERR_CONFLICT: Int = 14;
+const FSH_ERR_INVALID_LINK: Int = 15;
+const FSH_ERR_STREAM_STATE: Int = 16;
+
+// Picker modes (Android SAF / iOS document picker).
+const FSH_PICKER_OPEN: Int = 0;
+const FSH_PICKER_OPEN_MULTIPLE: Int = 1;
+const FSH_PICKER_SAVE: Int = 2;
+
+// Share-sheet outcomes as the platforms report them.
+const FSH_SHARE_COMPLETED: Int = 0;
+const FSH_SHARE_CANCELLED: Int = 1;
+const FSH_SHARE_UNAVAILABLE: Int = 2;
+const FSH_SHARE_FAILED: Int = 3;
+
+// Streaming transfer states.
+const FSH_STREAM_OPEN: Int = 0;
+const FSH_STREAM_PAUSED: Int = 1;
+const FSH_STREAM_COMPLETED: Int = 2;
+const FSH_STREAM_CANCELLED: Int = 3;
+const FSH_STREAM_FAILED: Int = 4;
 
 const FSH_MAX_PATH_LEN: Int = 512;
 const FSH_MAX_NAME_LEN: Int = 128;
 const FSH_MAX_TEXT_SHARE: Int = 100000;
+const FSH_MAX_ATTACHMENTS: Int = 32;
+// Sizes are accounted in Int; without a cap, usage sums and
+// quota projections overflowed on absurd adapter reports.
+const FSH_MAX_FILE_SIZE: Int = 4611686018427387904;
 
 fn fsh_copy(s: &String) -> String {
     return s.slice(0, s.len());
@@ -56,6 +88,21 @@ fn fsh_lower(s: &String) -> String {
         if b >= 65 && b <= 90 {
             let letters = "abcdefghijklmnopqrstuvwxyz";
             out += letters.slice(b - 65, b - 64);
+        } else {
+            out += s.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn fsh_upper_ascii(s: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b >= 97 && b <= 122 {
+            let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+            out += letters.slice(b - 97, b - 96);
         } else {
             out += s.slice(i, i + 1);
         }
@@ -204,16 +251,37 @@ fn fsh_sanitize_filename(raw: &String) -> String {
     var out = "";
     var j = 0;
     while j < base.len() {
-        let b = base.byte_at(j);
-        let illegal = b < 32 || b == 127 || b == 58 || b == 42
-            || b == 63 || b == 34 || b == 60 || b == 62
-            || b == 124;
-        if illegal {
-            out += "_";
+        // Strip Unicode bidi/zero-width controls (U+202A-202E,
+        // U+2066-2069, U+200B-200F, BOM): "photo<RLO>gpj.exe"
+        // style names spoof their real extension in every
+        // file manager that renders them.
+        if j + 2 < base.len() && base.byte_at(j) == 226
+            && ((base.byte_at(j + 1) == 128
+                    && base.byte_at(j + 2) >= 139
+                    && base.byte_at(j + 2) <= 143)
+                || (base.byte_at(j + 1) == 128
+                    && base.byte_at(j + 2) >= 170
+                    && base.byte_at(j + 2) <= 174)
+                || (base.byte_at(j + 1) == 129
+                    && base.byte_at(j + 2) >= 166
+                    && base.byte_at(j + 2) <= 169)) {
+            j = j + 3;
+        } else if j + 2 < base.len() && base.byte_at(j) == 239
+            && base.byte_at(j + 1) == 187
+            && base.byte_at(j + 2) == 191 {
+            j = j + 3;
         } else {
-            out += base.slice(j, j + 1);
+            let b = base.byte_at(j);
+            let illegal = b < 32 || b == 127 || b == 58
+                || b == 42 || b == 63 || b == 34 || b == 60
+                || b == 62 || b == 124;
+            if illegal {
+                out += "_";
+            } else {
+                out += base.slice(j, j + 1);
+            }
+            j = j + 1;
         }
-        j = j + 1;
     }
     while out.len() > 0 && out.byte_at(0) == 46 {
         out = out.slice(1, out.len());
@@ -226,13 +294,54 @@ fn fsh_sanitize_filename(raw: &String) -> String {
     if out.len() == 0 {
         return "file";
     }
+    // Windows reserved device names, with or without an
+    // extension ("CON", "nul.txt", "COM1"): storing one is an
+    // error or a device on that platform, never a file.
+    var stem = fsh_copy(&out);
+    var dot = 0 - 1;
+    var d = 0;
+    while d < out.len() {
+        if out.byte_at(d) == 46 && dot < 0 {
+            dot = d;
+        }
+        d = d + 1;
+    }
+    if dot > 0 {
+        stem = out.slice(0, dot);
+    }
+    let upper_stem = fsh_upper_ascii(&stem);
+    if upper_stem == "CON" || upper_stem == "PRN"
+        || upper_stem == "AUX" || upper_stem == "NUL"
+        || upper_stem == "COM1" || upper_stem == "COM2"
+        || upper_stem == "COM3" || upper_stem == "COM4"
+        || upper_stem == "COM5" || upper_stem == "COM6"
+        || upper_stem == "COM7" || upper_stem == "COM8"
+        || upper_stem == "COM9" || upper_stem == "LPT1"
+        || upper_stem == "LPT2" || upper_stem == "LPT3"
+        || upper_stem == "LPT4" || upper_stem == "LPT5"
+        || upper_stem == "LPT6" || upper_stem == "LPT7"
+        || upper_stem == "LPT8" || upper_stem == "LPT9" {
+        out = "_" + out;
+    }
     if out.len() > FSH_MAX_NAME_LEN {
         let ext = fsh_extension(&out);
         if ext.len() > 0 && ext.len() < 16 {
-            let keep = FSH_MAX_NAME_LEN - ext.len() - 1;
+            var keep = FSH_MAX_NAME_LEN - ext.len() - 1;
+            // Do not split a UTF-8 sequence at the cut.
+            while keep > 0 && keep < out.len()
+                && out.byte_at(keep) >= 128
+                && out.byte_at(keep) < 192 {
+                keep = keep - 1;
+            }
             out = out.slice(0, keep) + "." + ext;
         } else {
-            out = out.slice(0, FSH_MAX_NAME_LEN);
+            var keep = FSH_MAX_NAME_LEN;
+            while keep > 0 && keep < out.len()
+                && out.byte_at(keep) >= 128
+                && out.byte_at(keep) < 192 {
+                keep = keep - 1;
+            }
+            out = out.slice(0, keep);
         }
     }
     return out;
@@ -261,7 +370,36 @@ fn fsh_mime_valid(mime: &String) -> Bool {
         }
         i = i + 1;
     }
-    return slash > 0 && slash < m.len() - 1;
+    if slash <= 0 || slash >= m.len() - 1 {
+        return false;
+    }
+    // "-/-", ".png/x", "image/.png" and "image/png." passed
+    // before: type and subtype must start alphanumeric, not
+    // end in '.'/'-', and contain no "..".
+    let type_first = m.byte_at(0);
+    let subtype_first = m.byte_at(slash + 1);
+    let last = m.byte_at(m.len() - 1);
+    let type_last = m.byte_at(slash - 1);
+    if !((type_first >= 97 && type_first <= 122)
+        || (type_first >= 48 && type_first <= 57)) {
+        return false;
+    }
+    if !((subtype_first >= 97 && subtype_first <= 122)
+        || (subtype_first >= 48 && subtype_first <= 57)) {
+        return false;
+    }
+    if last == 46 || last == 45 || type_last == 46
+        || type_last == 45 {
+        return false;
+    }
+    var j = 0;
+    while j + 1 < m.len() {
+        if m.byte_at(j) == 46 && m.byte_at(j + 1) == 46 {
+            return false;
+        }
+        j = j + 1;
+    }
+    return true;
 }
 // Guess from extension; "application/octet-stream" when unknown
 // (said plainly, never a confident wrong guess).
@@ -308,6 +446,87 @@ fn fsh_mime_for_name(name: &String) -> String {
     }
     if ext == "csv" {
         return "text/csv";
+    }
+    if ext == "heic" {
+        return "image/heic";
+    }
+    if ext == "heif" {
+        return "image/heif";
+    }
+    if ext == "avif" {
+        return "image/avif";
+    }
+    if ext == "bmp" {
+        return "image/bmp";
+    }
+    if ext == "tif" || ext == "tiff" {
+        return "image/tiff";
+    }
+    if ext == "mov" {
+        return "video/quicktime";
+    }
+    if ext == "mkv" {
+        return "video/x-matroska";
+    }
+    if ext == "webm" {
+        return "video/webm";
+    }
+    if ext == "avi" {
+        return "video/x-msvideo";
+    }
+    if ext == "m4a" {
+        return "audio/mp4";
+    }
+    if ext == "ogg" || ext == "oga" {
+        return "audio/ogg";
+    }
+    if ext == "flac" {
+        return "audio/flac";
+    }
+    if ext == "aac" {
+        return "audio/aac";
+    }
+    if ext == "xml" {
+        return "application/xml";
+    }
+    if ext == "rtf" {
+        return "application/rtf";
+    }
+    if ext == "doc" {
+        return "application/msword";
+    }
+    if ext == "docx" {
+        return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    }
+    if ext == "xls" {
+        return "application/vnd.ms-excel";
+    }
+    if ext == "xlsx" {
+        return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+    }
+    if ext == "ppt" {
+        return "application/vnd.ms-powerpoint";
+    }
+    if ext == "pptx" {
+        return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+    }
+    if ext == "epub" {
+        return "application/epub+zip";
+    }
+    if ext == "gz" {
+        return "application/gzip";
+    }
+    if ext == "tar" {
+        return "application/x-tar";
+    }
+    if ext == "apk" {
+        return "application/vnd.android.package-archive";
+    }
+    if ext == "ics" {
+        return "text/calendar";
+    }
+    if ext == "vcf" {
+        return "text/vcard";
     }
     return "application/octet-stream";
 }
@@ -358,10 +577,19 @@ struct FshStore {
 // Quotas in bytes per area; a quota <= 0 means unlimited for
 // that area (explicitly chosen by the caller, never a default
 // surprise for cache: pass a real number there).
+fn fsh_clamp_quota(quota: Int) -> Int {
+    if quota > FSH_MAX_FILE_SIZE {
+        return FSH_MAX_FILE_SIZE;
+    }
+    return quota;
+}
 fn fsh_store_new(documents_quota: Int, cache_quota: Int,
                  temp_quota: Int, inbox_quota: Int) -> FshStore {
     var quotas: List<Int> = [
-        documents_quota, cache_quota, temp_quota, inbox_quota
+        fsh_clamp_quota(documents_quota),
+        fsh_clamp_quota(cache_quota),
+        fsh_clamp_quota(temp_quota),
+        fsh_clamp_quota(inbox_quota)
     ];
     return FshStore { files: [], quotas: quotas };
 }
@@ -416,7 +644,7 @@ fn fsh_put(store: &mut FshStore, area: Int, path: &String,
     if normalized.len() == 0 {
         return FSH_ERR_BAD_PATH;
     }
-    if size < 0 {
+    if size < 0 || size > FSH_MAX_FILE_SIZE {
         return FSH_ERR_BAD_INPUT;
     }
     var final_mime = fsh_lower(mime);
@@ -430,6 +658,11 @@ fn fsh_put(store: &mut FshStore, area: Int, path: &String,
     var old_size = 0;
     if existing >= 0 {
         old_size = store.files[existing].size;
+    }
+    // Total accounting itself must not overflow, quota or not.
+    if fsh_area_usage(store, area) - old_size
+        > FSH_MAX_FILE_SIZE - size {
+        return FSH_ERR_OVER_QUOTA;
     }
     let quota = store.quotas[area];
     if quota > 0 {
@@ -642,6 +875,13 @@ fn fsh_target_index(sheet: &FshShareSheet,
 }
 fn fsh_target_accepts(target: &FshTarget, mime: &String,
                        size: Int) -> Int {
+    // A negative size used to be "accepted" by every target.
+    if size < 0 || size > FSH_MAX_FILE_SIZE {
+        return FSH_ERR_BAD_INPUT;
+    }
+    if !fsh_mime_valid(mime) {
+        return FSH_ERR_BAD_MIME;
+    }
     var i = 0;
     var accepted = false;
     while i < target.patterns.len() {
@@ -789,7 +1029,9 @@ fn fsh_grant_allows(grants: &FshGrants, id: Int,
         return false;
     }
     let grant = &grants.grants[at];
-    if grant.revoked || now > grant.expires_at {
+    // expires_at is exclusive: at the expiry instant the
+    // grant is dead (it used to live one tick past its ttl).
+    if grant.revoked || now >= grant.expires_at {
         return false;
     }
     if grant.target_id != target_id || grant.area != area {
@@ -818,7 +1060,7 @@ fn fsh_prune_grants(grants: &mut FshGrants, now: Int) -> Int {
     var i = 0;
     while i < grants.grants.len() {
         let g = &grants.grants[i];
-        if g.revoked || now > g.expires_at {
+        if g.revoked || now >= g.expires_at {
             dropped = dropped + 1;
         } else {
             kept.push(FshGrant {
@@ -883,6 +1125,27 @@ fn fsh_error_name(code: Int) -> String {
     if code == FSH_ERR_GRANT_DENIED {
         return "grant-denied";
     }
+    if code == FSH_ERR_CANCELLED {
+        return "cancelled";
+    }
+    if code == FSH_ERR_UNAVAILABLE {
+        return "unavailable";
+    }
+    if code == FSH_ERR_DENIED {
+        return "denied";
+    }
+    if code == FSH_ERR_TOO_MANY {
+        return "too-many";
+    }
+    if code == FSH_ERR_CONFLICT {
+        return "conflict";
+    }
+    if code == FSH_ERR_INVALID_LINK {
+        return "invalid-link";
+    }
+    if code == FSH_ERR_STREAM_STATE {
+        return "stream-state";
+    }
     return "invalid";
 }
 
@@ -892,7 +1155,12 @@ fn fsh_error_name(code: Int) -> String {
 fn fsh_chunk_count(size: Int, chunk_bytes: Int) -> Int {
     if chunk_bytes <= 0 || size < 0 { return 0 - 1; }
     if size == 0 { return 0; }
-    return (size + chunk_bytes - 1) / chunk_bytes;
+    // Overflow-safe form of ceil(size / chunk_bytes).
+    var count = size / chunk_bytes;
+    if size % chunk_bytes != 0 {
+        count = count + 1;
+    }
+    return count;
 }
 fn fsh_chunk_size(size: Int, chunk_bytes: Int,
                   index: Int) -> Int {
@@ -932,7 +1200,24 @@ fn fsh_quota_milli(store: &FshStore, area: Int) -> Int {
     if area >= store.quotas.len() { return 0 - 1; }
     let quota = store.quotas[area];
     if quota <= 0 { return 0; }
-    return fsh_area_usage(store, area) * 1000 / quota;
+    // Divide before multiplying: usage * 1000 overflowed for
+    // large (but individually valid) files.
+    let usage = fsh_area_usage(store, area);
+    var milli = (usage / quota) * 1000;
+    // (usage % quota) * 1000 / quota by repeated addition:
+    // remainder < quota <= 2^62, so every partial sum fits.
+    let remainder = usage % quota;
+    var acc = 0;
+    var step = 0;
+    while step < 1000 {
+        acc = acc + remainder;
+        while acc >= quota {
+            acc = acc - quota;
+            milli = milli + 1;
+        }
+        step = step + 1;
+    }
+    return milli;
 }
 // Largest file path in an area ("" when the area is empty).
 fn fsh_largest_file(store: &FshStore, area: Int) -> String {
@@ -948,4 +1233,1349 @@ fn fsh_largest_file(store: &FshStore, area: Int) -> String {
         i = i + 1;
     }
     return best;
+}
+
+// ---- wave 11: UTI, path safety, area policy, grants ----
+// Mobile Extensions ch.6 (Files&Share: open/save/share through
+// system pickers, respecting the granted scope), 8.3 deep
+// links, 14 MediaPicker; parity with Android SAF/ShareSheet
+// and iOS document picker/share sheet/UTType.
+
+// iOS Uniform Type Identifiers for the common MIME types.
+// "" when there is no honest mapping (never a guessed UTI).
+fn fsh_uti_for_mime(mime: &String) -> String {
+    let m = fsh_lower(mime);
+    if m == "image/png" { return "public.png"; }
+    if m == "image/jpeg" { return "public.jpeg"; }
+    if m == "image/gif" { return "com.compuserve.gif"; }
+    if m == "image/heic" { return "public.heic"; }
+    if m == "image/heif" { return "public.heif"; }
+    if m == "image/tiff" { return "public.tiff"; }
+    if m == "image/svg+xml" { return "public.svg-image"; }
+    if m == "video/mp4" { return "public.mpeg-4"; }
+    if m == "video/quicktime" { return "com.apple.quicktime-movie"; }
+    if m == "audio/mpeg" { return "public.mp3"; }
+    if m == "audio/wav" { return "com.microsoft.waveform-audio"; }
+    if m == "audio/mp4" { return "public.mpeg-4-audio"; }
+    if m == "application/pdf" { return "com.adobe.pdf"; }
+    if m == "text/plain" { return "public.plain-text"; }
+    if m == "text/html" { return "public.html"; }
+    if m == "text/csv" { return "public.comma-separated-values-text"; }
+    if m == "application/json" { return "public.json"; }
+    if m == "application/zip" { return "public.zip-archive"; }
+    if m == "application/epub+zip" { return "org.idpf.epub-container"; }
+    if m == "text/calendar" { return "public.calendar-event"; }
+    if m == "text/vcard" { return "public.vcard"; }
+    if m == "application/octet-stream" { return "public.data"; }
+    return "";
+}
+fn fsh_mime_for_uti(uti: &String) -> String {
+    let u = fsh_lower(uti);
+    if u == "public.png" { return "image/png"; }
+    if u == "public.jpeg" { return "image/jpeg"; }
+    if u == "com.compuserve.gif" { return "image/gif"; }
+    if u == "public.heic" { return "image/heic"; }
+    if u == "public.heif" { return "image/heif"; }
+    if u == "public.tiff" { return "image/tiff"; }
+    if u == "public.svg-image" { return "image/svg+xml"; }
+    if u == "public.mpeg-4" { return "video/mp4"; }
+    if u == "com.apple.quicktime-movie" { return "video/quicktime"; }
+    if u == "public.mp3" { return "audio/mpeg"; }
+    if u == "com.microsoft.waveform-audio" { return "audio/wav"; }
+    if u == "public.mpeg-4-audio" { return "audio/mp4"; }
+    if u == "com.adobe.pdf" { return "application/pdf"; }
+    if u == "public.plain-text" { return "text/plain"; }
+    if u == "public.html" { return "text/html"; }
+    if u == "public.comma-separated-values-text" { return "text/csv"; }
+    if u == "public.json" { return "application/json"; }
+    if u == "public.zip-archive" { return "application/zip"; }
+    if u == "org.idpf.epub-container" { return "application/epub+zip"; }
+    if u == "public.calendar-event" { return "text/calendar"; }
+    if u == "public.vcard" { return "text/vcard"; }
+    if u == "public.data" { return "application/octet-stream"; }
+    return "";
+}
+// UTType conformance for the types above (a png IS an image IS
+// data; plain text IS text). Reflexive; unknown types conform
+// only to themselves and public.data.
+fn fsh_uti_conforms(child: &String, parent: &String) -> Bool {
+    let c = fsh_lower(child);
+    let p = fsh_lower(parent);
+    if c.len() == 0 || p.len() == 0 {
+        return false;
+    }
+    if c == &p {
+        return true;
+    }
+    if p == "public.data" {
+        return true;
+    }
+    if p == "public.image" {
+        return c == "public.png" || c == "public.jpeg"
+            || c == "com.compuserve.gif" || c == "public.heic"
+            || c == "public.heif" || c == "public.tiff"
+            || c == "public.svg-image";
+    }
+    if p == "public.movie" || p == "public.audiovisual-content" {
+        return c == "public.mpeg-4"
+            || c == "com.apple.quicktime-movie";
+    }
+    if p == "public.audio" {
+        return c == "public.mp3"
+            || c == "com.microsoft.waveform-audio"
+            || c == "public.mpeg-4-audio";
+    }
+    if p == "public.text" {
+        return c == "public.plain-text" || c == "public.html"
+            || c == "public.comma-separated-values-text"
+            || c == "public.json";
+    }
+    if p == "public.archive" {
+        return c == "public.zip-archive"
+            || c == "org.idpf.epub-container";
+    }
+    return false;
+}
+
+// ---- path helpers beyond normalization ----
+// Parent directory of a normalized path ("" at the root or
+// when invalid).
+fn fsh_dirname(path: &String) -> String {
+    let normalized = fsh_normalize_path(path);
+    if normalized.len() == 0 {
+        return "";
+    }
+    var last_sep = 0 - 1;
+    var i = 0;
+    while i < normalized.len() {
+        if normalized.byte_at(i) == 47 {
+            last_sep = i;
+        }
+        i = i + 1;
+    }
+    if last_sep < 0 {
+        return "";
+    }
+    return normalized.slice(0, last_sep);
+}
+// Join a directory and a single file name. The name must be
+// one segment: "a/b", "..", "/x" as the name are refused, so
+// an incoming name can never choose its own directory.
+fn fsh_join_path(dir: &String, name: &String) -> String {
+    if name.len() == 0 || name.len() > FSH_MAX_NAME_LEN {
+        return "";
+    }
+    var i = 0;
+    while i < name.len() {
+        let b = name.byte_at(i);
+        if b == 47 || b == 92 || b < 32 || b == 127 {
+            return "";
+        }
+        i = i + 1;
+    }
+    if name == "." || name == ".." {
+        return "";
+    }
+    if dir.len() == 0 {
+        return fsh_normalize_path(name);
+    }
+    let base = fsh_normalize_path(dir);
+    if base.len() == 0 {
+        return "";
+    }
+    return fsh_normalize_path(&(base + "/" + name));
+}
+// Is `path` inside directory `dir` (strictly below it)?
+fn fsh_is_child(dir: &String, path: &String) -> Bool {
+    let base = fsh_normalize_path(dir);
+    let target = fsh_normalize_path(path);
+    if base.len() == 0 || target.len() <= base.len() + 1 {
+        return false;
+    }
+    return target.slice(0, base.len()) == &base
+        && target.byte_at(base.len()) == 47;
+}
+// Strict lexical safety for grant/incoming paths: normalization
+// alone collapses "a/../b" to "b", which is only safe if "a"
+// is not a symlink out of the sandbox. Strict paths contain no
+// "." or ".." segment at all, so lexical and real resolution
+// agree unless a symlink is involved (see FshSymlinks below).
+fn fsh_path_strictly_safe(path: &String) -> Bool {
+    let normalized = fsh_normalize_path(path);
+    if normalized.len() == 0 {
+        return false;
+    }
+    let segments = fsh_split(path, 47);
+    var i = 0;
+    while i < segments.len() {
+        if segments[i] == ".." || segments[i] == "." {
+            return false;
+        }
+        i = i + 1;
+    }
+    return normalized == path;
+}
+
+// ---- area policy (backup / persistence / launch) ----
+// Documents are the user's data: backed up, persistent.
+// Cache/temp/inbox are working space: excluded from backup
+// (both platforms' guidance), temp cleared on launch.
+fn fsh_area_backup_included(area: Int) -> Bool {
+    return area == FSH_AREA_DOCUMENTS;
+}
+fn fsh_area_persistent(area: Int) -> Bool {
+    return area == FSH_AREA_DOCUMENTS || area == FSH_AREA_INBOX;
+}
+fn fsh_area_clear_on_launch(area: Int) -> Bool {
+    return area == FSH_AREA_TEMP;
+}
+// The LRU victims a cache write of `incoming_size` would evict,
+// in eviction order, WITHOUT changing anything -- the adapter
+// needs the list to delete real files; fsh_put alone used to
+// drop the records silently. Empty when it fits as-is or can
+// never fit.
+fn fsh_cache_eviction_plan(store: &FshStore, incoming_size: Int,
+                           exclude_path: &String)
+        -> List<String> {
+    var plan: List<String> = [];
+    if incoming_size < 0 {
+        var empty1: List<String> = [];
+        return empty1;
+    }
+    let quota = store.quotas[FSH_AREA_CACHE];
+    if quota <= 0 {
+        var empty2: List<String> = [];
+        return empty2;
+    }
+    if incoming_size > quota {
+        var empty3: List<String> = [];
+        return empty3;
+    }
+    let normalized = fsh_normalize_path(exclude_path);
+    var old_size = 0;
+    let existing = fsh_file_index(store, FSH_AREA_CACHE,
+                                  &normalized);
+    if existing >= 0 {
+        old_size = store.files[existing].size;
+    }
+    var projected = fsh_area_usage(store, FSH_AREA_CACHE)
+        - old_size + incoming_size;
+    // Repeatedly pick the LRU entry not already planned.
+    while projected > quota {
+        var best = 0 - 1;
+        var i = 0;
+        while i < store.files.len() {
+            if store.files[i].area == FSH_AREA_CACHE
+                && store.files[i].path != &normalized {
+                var planned = false;
+                var p = 0;
+                while p < plan.len() {
+                    if plan[p] == &store.files[i].path {
+                        planned = true;
+                    }
+                    p = p + 1;
+                }
+                if !planned && (best < 0
+                    || store.files[i].last_access
+                        < store.files[best].last_access) {
+                    best = i;
+                }
+            }
+            i = i + 1;
+        }
+        if best < 0 {
+            var empty: List<String> = [];
+            return empty;
+        }
+        projected = projected - store.files[best].size;
+        plan.push(fsh_copy(&store.files[best].path));
+    }
+    return plan;
+}
+// Rename within an area; refuses to overwrite (conflict is an
+// explicit outcome, never silent loss of the target).
+fn fsh_rename(store: &mut FshStore, area: Int,
+              from: &String, to: &String, now: Int) -> Int {
+    if !fsh_area_valid(area) {
+        return FSH_ERR_BAD_AREA;
+    }
+    let source = fsh_normalize_path(from);
+    let target = fsh_normalize_path(to);
+    if source.len() == 0 || target.len() == 0 {
+        return FSH_ERR_BAD_PATH;
+    }
+    let at = fsh_file_index(store, area, &source);
+    if at < 0 {
+        return FSH_ERR_NOT_FOUND;
+    }
+    if fsh_file_index(store, area, &target) >= 0 {
+        return FSH_ERR_CONFLICT;
+    }
+    store.files[at].path = target;
+    store.files[at].last_access = now;
+    return FSH_OK;
+}
+// Would copying this file to another area fit its quota?
+// (Cache destinations evict, so they fit when the file alone
+// fits.) The adapter copies bytes; this is the decision.
+fn fsh_copy_check(store: &FshStore, from_area: Int,
+                  path: &String, to_area: Int,
+                  to_path: &String) -> Int {
+    if !fsh_area_valid(from_area) || !fsh_area_valid(to_area) {
+        return FSH_ERR_BAD_AREA;
+    }
+    let source = fsh_normalize_path(path);
+    let target = fsh_normalize_path(to_path);
+    if source.len() == 0 || target.len() == 0 {
+        return FSH_ERR_BAD_PATH;
+    }
+    let at = fsh_file_index(store, from_area, &source);
+    if at < 0 {
+        return FSH_ERR_NOT_FOUND;
+    }
+    if fsh_file_index(store, to_area, &target) >= 0 {
+        return FSH_ERR_CONFLICT;
+    }
+    let quota = store.quotas[to_area];
+    if quota > 0 {
+        let size = store.files[at].size;
+        if to_area == FSH_AREA_CACHE {
+            if size > quota {
+                return FSH_ERR_OVER_QUOTA;
+            }
+        } else if fsh_area_usage(store, to_area) + size
+            > quota {
+            return FSH_ERR_OVER_QUOTA;
+        }
+    }
+    return FSH_OK;
+}
+// Revoke every grant held by one target (permission revoked /
+// app uninstalled / user withdrew sharing). Returns how many
+// live grants were revoked.
+fn fsh_revoke_all_grants_for_target(grants: &mut FshGrants,
+                                    target_id: &String,
+                                    now: Int) -> Int {
+    var revoked = 0;
+    var i = 0;
+    while i < grants.grants.len() {
+        if grants.grants[i].target_id == target_id
+            && !grants.grants[i].revoked
+            && now < grants.grants[i].expires_at {
+            grants.grants[i].revoked = true;
+            revoked = revoked + 1;
+        }
+        i = i + 1;
+    }
+    return revoked;
+}
+// Grant check that also requires the granted file to still
+// exist for reads: deleting a file must end read access to
+// its path, not leave a live grant over whatever replaces it.
+fn fsh_grant_allows_existing(grants: &FshGrants,
+                             store: &FshStore, id: Int,
+                             target_id: &String, area: Int,
+                             path: &String, write: Bool,
+                             now: Int) -> Bool {
+    if !fsh_grant_allows(grants, id, target_id, area, path,
+                         write, now) {
+        return false;
+    }
+    if !write {
+        return fsh_exists(store, area, path);
+    }
+    return true;
+}
+fn fsh_live_grant_count(grants: &FshGrants, now: Int) -> Int {
+    var n = 0;
+    var i = 0;
+    while i < grants.grants.len() {
+        if !grants.grants[i].revoked
+            && now < grants.grants[i].expires_at {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+// ---- system picker model (SAF / document picker) ----
+// The picker is the permission: the user grants scoped access
+// to exactly what they chose. This model validates the request
+// before presentation and the selection the adapter reports
+// back, so a buggy/hostile adapter result cannot widen scope.
+struct FshPickerRequest {
+    mode: Int,
+    patterns: List<String>,
+    max_count: Int,
+    max_bytes_each: Int
+}
+fn fsh_picker_new(mode: Int, patterns: &List<String>,
+                  max_count: Int,
+                  max_bytes_each: Int) -> FshPickerRequest {
+    var clean: List<String> = [];
+    var i = 0;
+    while i < patterns.len() {
+        clean.push(fsh_lower(&patterns[i]));
+        i = i + 1;
+    }
+    return FshPickerRequest {
+        mode: mode,
+        patterns: clean,
+        max_count: max_count,
+        max_bytes_each: max_bytes_each
+    };
+}
+// "" when the request may be presented, else the reason.
+fn fsh_picker_error(request: &FshPickerRequest) -> String {
+    if request.mode < FSH_PICKER_OPEN
+        || request.mode > FSH_PICKER_SAVE {
+        return "bad-mode";
+    }
+    if request.patterns.len() == 0 {
+        return "no-types-declared";
+    }
+    var i = 0;
+    while i < request.patterns.len() {
+        let p = &request.patterns[i];
+        var valid = p == "*/*" || fsh_mime_valid(p);
+        if p.len() > 2 && p.slice(p.len() - 2, p.len()) == "/*"
+            && fsh_mime_valid(&(p.slice(0, p.len() - 2)
+                + "/x")) {
+            valid = true;
+        }
+        if !valid {
+            return "bad-type-pattern";
+        }
+        i = i + 1;
+    }
+    if request.max_count <= 0 || request.max_count > 100 {
+        return "bad-max-count";
+    }
+    if request.mode != FSH_PICKER_OPEN_MULTIPLE
+        && request.max_count != 1 {
+        return "single-picker-max-count-must-be-1";
+    }
+    if request.max_bytes_each < 0
+        || request.max_bytes_each > FSH_MAX_FILE_SIZE {
+        return "bad-max-bytes";
+    }
+    return "";
+}
+// Validate what the picker returned. Cancellation is reported
+// by the adapter as its own outcome (FSH_ERR_CANCELLED at the
+// call site), never as an empty selection pretending success.
+fn fsh_picker_validate_selection(request: &FshPickerRequest,
+                                 mimes: &List<String>,
+                                 sizes: &List<Int>) -> Int {
+    if fsh_picker_error(request).len() > 0 {
+        return FSH_ERR_BAD_INPUT;
+    }
+    if mimes.len() != sizes.len() {
+        return FSH_ERR_BAD_INPUT;
+    }
+    if mimes.len() == 0 {
+        return FSH_ERR_CANCELLED;
+    }
+    if mimes.len() > request.max_count {
+        return FSH_ERR_TOO_MANY;
+    }
+    var i = 0;
+    while i < mimes.len() {
+        if sizes[i] < 0 || sizes[i] > FSH_MAX_FILE_SIZE {
+            return FSH_ERR_BAD_INPUT;
+        }
+        if request.max_bytes_each > 0
+            && sizes[i] > request.max_bytes_each {
+            return FSH_ERR_TOO_BIG_FOR_TARGET;
+        }
+        var accepted = false;
+        var j = 0;
+        while j < request.patterns.len() {
+            if fsh_mime_matches(&request.patterns[j],
+                                &mimes[i]) {
+                accepted = true;
+            }
+            j = j + 1;
+        }
+        if !accepted {
+            return FSH_ERR_TARGET_REJECTS;
+        }
+        i = i + 1;
+    }
+    return FSH_OK;
+}
+// Save-picker suggested name: sanitized, and its extension
+// must agree with the declared type (a ".png" name for a PDF
+// payload misleads every later reader).
+fn fsh_save_suggested_name(raw_name: &String,
+                           mime: &String) -> String {
+    if !fsh_mime_valid(mime) {
+        return "";
+    }
+    let clean = fsh_sanitize_filename(raw_name);
+    if fsh_mime_mismatch(&clean, mime) {
+        return "";
+    }
+    return clean;
+}
+
+// ---- share payload: text + subject + link + attachments ----
+struct FshAttachment {
+    name: String,
+    mime: String,
+    size: Int,
+    area: Int,
+    path: String
+}
+struct FshSharePayload {
+    subject: String,
+    text: String,
+    url: String,
+    attachments: List<FshAttachment>
+}
+fn fsh_payload_new(subject: &String, text: &String,
+                   url: &String) -> FshSharePayload {
+    return FshSharePayload {
+        subject: fsh_copy(subject),
+        text: fsh_copy(text),
+        url: fsh_copy(url),
+        attachments: []
+    };
+}
+fn fsh_payload_add_attachment(payload: &mut FshSharePayload,
+                              name: &String, mime: &String,
+                              size: Int, area: Int,
+                              path: &String) -> Int {
+    if payload.attachments.len() >= FSH_MAX_ATTACHMENTS {
+        return FSH_ERR_TOO_MANY;
+    }
+    if size < 0 || size > FSH_MAX_FILE_SIZE {
+        return FSH_ERR_BAD_INPUT;
+    }
+    if !fsh_area_valid(area) {
+        return FSH_ERR_BAD_AREA;
+    }
+    let normalized = fsh_normalize_path(path);
+    if normalized.len() == 0 {
+        return FSH_ERR_BAD_PATH;
+    }
+    var final_mime = fsh_lower(mime);
+    if final_mime.len() == 0 {
+        final_mime = fsh_mime_for_name(&normalized);
+    }
+    if !fsh_mime_valid(&final_mime) {
+        return FSH_ERR_BAD_MIME;
+    }
+    let clean_name = fsh_sanitize_filename(name);
+    payload.attachments.push(FshAttachment {
+        name: clean_name,
+        mime: final_mime,
+        size: size,
+        area: area,
+        path: normalized
+    });
+    return FSH_OK;
+}
+// Attachment describing a stored file (found=false fields when
+// absent, so the caller checks one flag).
+struct FshAttachmentResult {
+    found: Bool,
+    attachment: FshAttachment
+}
+fn fsh_attachment_for_file(store: &FshStore, area: Int,
+                           path: &String)
+        -> FshAttachmentResult {
+    let normalized = fsh_normalize_path(path);
+    if normalized.len() == 0 {
+        return FshAttachmentResult {
+            found: false,
+            attachment: FshAttachment {
+                name: "", mime: "", size: 0, area: area, path: ""
+            }
+        };
+    }
+    let at = fsh_file_index(store, area, &normalized);
+    if at < 0 {
+        return FshAttachmentResult {
+            found: false,
+            attachment: FshAttachment {
+                name: "", mime: "", size: 0, area: area, path: ""
+            }
+        };
+    }
+    let file = &store.files[at];
+    return FshAttachmentResult {
+        found: true,
+        attachment: FshAttachment {
+            name: fsh_sanitize_filename(
+                &fsh_basename(&file.path)),
+            mime: fsh_copy(&file.mime),
+            size: file.size,
+            area: area,
+            path: fsh_copy(&file.path)
+        }
+    };
+}
+fn fsh_payload_total_bytes(payload: &FshSharePayload) -> Int {
+    var total = payload.text.len();
+    var i = 0;
+    while i < payload.attachments.len() {
+        let size = payload.attachments[i].size;
+        if size > FSH_MAX_FILE_SIZE - total {
+            return FSH_MAX_FILE_SIZE;
+        }
+        total = total + size;
+        i = i + 1;
+    }
+    return total;
+}
+// "" when shareable, else the reason. An empty payload (no
+// text, no link, no attachment) is a bug, not a share.
+fn fsh_payload_error(payload: &FshSharePayload) -> String {
+    if payload.text.len() > FSH_MAX_TEXT_SHARE {
+        return "text-too-big";
+    }
+    if payload.subject.len() > 512 {
+        return "subject-too-big";
+    }
+    if payload.url.len() > 0
+        && fsh_link_error(&payload.url).len() > 0 {
+        return "bad-url";
+    }
+    if payload.attachments.len() > FSH_MAX_ATTACHMENTS {
+        return "too-many-attachments";
+    }
+    if payload.text.len() == 0 && payload.url.len() == 0
+        && payload.attachments.len() == 0 {
+        return "empty-payload";
+    }
+    return "";
+}
+// Verdict for one target receiving the whole payload: every
+// attachment type must be accepted and the TOTAL size must fit
+// the target limit (per-file checks alone let 32 attachments
+// sail past a limit meant for the share).
+fn fsh_check_share_payload(sheet: &FshShareSheet,
+                           payload: &FshSharePayload,
+                           target_id: &String) -> Int {
+    if fsh_payload_error(payload).len() > 0 {
+        return FSH_ERR_BAD_INPUT;
+    }
+    let ti = fsh_target_index(sheet, target_id);
+    if ti < 0 {
+        return FSH_ERR_NOT_FOUND;
+    }
+    let target = &sheet.targets[ti];
+    if payload.text.len() > 0 || payload.url.len() > 0 {
+        let text_verdict = fsh_target_accepts(
+            target, &"text/plain", payload.text.len());
+        if text_verdict == FSH_ERR_TARGET_REJECTS
+            && payload.attachments.len() > 0 {
+            // Text rides along with attachments on both
+            // platforms; only a text-only share needs a
+            // text-accepting target.
+        } else if text_verdict != FSH_OK {
+            return text_verdict;
+        }
+    }
+    var i = 0;
+    while i < payload.attachments.len() {
+        let verdict = fsh_target_accepts(
+            target, &payload.attachments[i].mime,
+            payload.attachments[i].size);
+        if verdict != FSH_OK {
+            return verdict;
+        }
+        i = i + 1;
+    }
+    if target.max_bytes > 0
+        && fsh_payload_total_bytes(payload) > target.max_bytes {
+        return FSH_ERR_TOO_BIG_FOR_TARGET;
+    }
+    return FSH_OK;
+}
+fn fsh_payload_eligible_targets(sheet: &FshShareSheet,
+                                payload: &FshSharePayload)
+        -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < sheet.targets.len() {
+        if fsh_check_share_payload(sheet, payload,
+                                   &sheet.targets[i].id)
+            == FSH_OK {
+            out.push(fsh_copy(&sheet.targets[i].id));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// What the sheet reported. iOS often cannot name the chosen
+// activity, so completed-with-unknown-target is valid; a
+// cancellation claiming a target is not.
+struct FshShareResult {
+    outcome: Int,
+    target_id: String
+}
+fn fsh_share_result_valid(result: &FshShareResult) -> Bool {
+    if result.outcome < FSH_SHARE_COMPLETED
+        || result.outcome > FSH_SHARE_FAILED {
+        return false;
+    }
+    if result.outcome == FSH_SHARE_CANCELLED
+        && result.target_id.len() > 0 {
+        return false;
+    }
+    return true;
+}
+fn fsh_share_outcome_name(outcome: Int) -> String {
+    if outcome == FSH_SHARE_COMPLETED { return "completed"; }
+    if outcome == FSH_SHARE_CANCELLED { return "cancelled"; }
+    if outcome == FSH_SHARE_UNAVAILABLE { return "unavailable"; }
+    if outcome == FSH_SHARE_FAILED { return "failed"; }
+    return "invalid";
+}
+
+// ---- share / deep links (8.3: validate incoming links) ----
+// Only https links with a real host; no embedded credentials,
+// no control characters, and no percent-encoded traversal in
+// the path -- the classic way a deep link escapes its route.
+fn fsh_link_host(url: &String) -> String {
+    if url.len() < 9 || url.slice(0, 8) != "https://" {
+        return "";
+    }
+    var end = 8;
+    while end < url.len() {
+        let b = url.byte_at(end);
+        if b == 47 || b == 63 || b == 35 {
+            end = url.len() + 1;
+        } else {
+            end = end + 1;
+        }
+    }
+    if end > url.len() {
+        // Recompute: scan again for the first delimiter.
+        end = 8;
+        var scanning = true;
+        while scanning && end < url.len() {
+            let b = url.byte_at(end);
+            if b == 47 || b == 63 || b == 35 {
+                scanning = false;
+            } else {
+                end = end + 1;
+            }
+        }
+    }
+    if end <= 8 {
+        return "";
+    }
+    var host = url.slice(8, end);
+    // Strip an optional :port (digits only).
+    var colon = 0 - 1;
+    var i = 0;
+    while i < host.len() {
+        if host.byte_at(i) == 58 {
+            colon = i;
+        }
+        i = i + 1;
+    }
+    if colon >= 0 {
+        if colon == 0 || colon == host.len() - 1 {
+            return "";
+        }
+        var p = colon + 1;
+        while p < host.len() {
+            let b = host.byte_at(p);
+            if b < 48 || b > 57 {
+                return "";
+            }
+            p = p + 1;
+        }
+        host = host.slice(0, colon);
+    }
+    return fsh_lower(&host);
+}
+fn fsh_link_error(url: &String) -> String {
+    if url.len() == 0 || url.len() > 2048 {
+        return "bad-length";
+    }
+    if url.len() < 8 || url.slice(0, 8) != "https://" {
+        return "not-https";
+    }
+    var i = 0;
+    while i < url.len() {
+        let b = url.byte_at(i);
+        if b <= 32 || b == 127 || b == 92 || b == 34
+            || b == 60 || b == 62 {
+            return "bad-character";
+        }
+        i = i + 1;
+    }
+    let host = fsh_link_host(url);
+    if host.len() == 0 {
+        return "bad-host";
+    }
+    // Credentials in the authority ("https://user@host/") are
+    // a phishing shape, never a share link.
+    var j = 8;
+    var authority_end = url.len();
+    var scanning = true;
+    while scanning && j < url.len() {
+        let b = url.byte_at(j);
+        if b == 47 || b == 63 || b == 35 {
+            authority_end = j;
+            scanning = false;
+        } else {
+            j = j + 1;
+        }
+    }
+    var k = 8;
+    while k < authority_end {
+        if url.byte_at(k) == 64 {
+            return "credentials-in-url";
+        }
+        k = k + 1;
+    }
+    // Host labels: alphanumerics, hyphens, dots; must contain a
+    // dot (or be localhost) and not start/end with dot/hyphen.
+    var has_dot = false;
+    var h = 0;
+    while h < host.len() {
+        let b = host.byte_at(h);
+        let ok = (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 45 || b == 46;
+        if !ok {
+            return "bad-host";
+        }
+        if b == 46 {
+            has_dot = true;
+            if h == 0 || h == host.len() - 1
+                || host.byte_at(h - 1) == 46 {
+                return "bad-host";
+            }
+        }
+        h = h + 1;
+    }
+    if !has_dot && host != "localhost" {
+        return "bad-host";
+    }
+    if host.byte_at(0) == 45
+        || host.byte_at(host.len() - 1) == 45 {
+        return "bad-host";
+    }
+    // Percent-encoded traversal/separators anywhere after the
+    // authority, plus literal ".." path segments.
+    let lower = fsh_lower(url);
+    if fsh_contains(&lower, &"%2e")
+        || fsh_contains(&lower, &"%2f")
+        || fsh_contains(&lower, &"%5c")
+        || fsh_contains(&lower, &"%00") {
+        return "encoded-traversal";
+    }
+    if fsh_contains(url, &"/../")
+        || (url.len() >= 3
+            && url.slice(url.len() - 3, url.len()) == "/..") {
+        return "path-traversal";
+    }
+    return "";
+}
+fn fsh_contains(haystack: &String, needle: &String) -> Bool {
+    if needle.len() == 0 || needle.len() > haystack.len() {
+        return false;
+    }
+    var i = 0;
+    while i + needle.len() <= haystack.len() {
+        if haystack.slice(i, i + needle.len()) == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+// Host allowlist for app/universal links: exact host or a
+// subdomain of an allowed host, never a lookalike suffix
+// ("evil-example.com" does not match "example.com").
+fn fsh_link_allowed(url: &String,
+                    allowed_hosts: &List<String>) -> Bool {
+    if fsh_link_error(url).len() > 0 {
+        return false;
+    }
+    let host = fsh_link_host(url);
+    var i = 0;
+    while i < allowed_hosts.len() {
+        let allowed = fsh_lower(&allowed_hosts[i]);
+        if host == &allowed {
+            return true;
+        }
+        if host.len() > allowed.len() + 1
+            && host.slice(host.len() - allowed.len(),
+                          host.len()) == &allowed
+            && host.byte_at(host.len() - allowed.len() - 1)
+                == 46 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+// The route a deep link names ("share/abc123"), or "" when the
+// link is invalid, not allowlisted, or names no route. Query
+// and fragment are not part of the route.
+fn fsh_deep_link_route(url: &String,
+                       allowed_hosts: &List<String>) -> String {
+    if !fsh_link_allowed(url, allowed_hosts) {
+        return "";
+    }
+    var start = 8;
+    while start < url.len() && url.byte_at(start) != 47 {
+        start = start + 1;
+    }
+    if start >= url.len() {
+        return "";
+    }
+    var end = start + 1;
+    var scanning = true;
+    while scanning && end < url.len() {
+        let b = url.byte_at(end);
+        if b == 63 || b == 35 {
+            scanning = false;
+        } else {
+            end = end + 1;
+        }
+    }
+    let route = url.slice(start + 1, end);
+    if route.len() == 0 {
+        return "";
+    }
+    // The route must itself be a strictly safe path.
+    if !fsh_path_strictly_safe(&route) {
+        return "";
+    }
+    return route;
+}
+// Build a share link from an https base and an opaque id.
+fn fsh_share_link(base: &String, id: &String) -> String {
+    if fsh_link_error(base).len() > 0 {
+        return "";
+    }
+    if fsh_contains(base, &"?") || fsh_contains(base, &"#") {
+        return "";
+    }
+    if id.len() == 0 || id.len() > 128 {
+        return "";
+    }
+    var i = 0;
+    while i < id.len() {
+        let b = id.byte_at(i);
+        let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+            || (b >= 48 && b <= 57) || b == 45 || b == 95;
+        if !ok {
+            return "";
+        }
+        i = i + 1;
+    }
+    var trimmed = fsh_copy(base);
+    while trimmed.len() > 8
+        && trimmed.byte_at(trimmed.len() - 1) == 47 {
+        trimmed = trimmed.slice(0, trimmed.len() - 1);
+    }
+    return trimmed + "/" + id;
+}
+
+// ---- streaming transfer (size/streaming, attachments) ----
+// Chunked upload/download state: progress, pause/resume,
+// cancellation, and completion only when the byte count
+// actually arrived. total_bytes -1 = unknown length stream.
+struct FshStream {
+    total_bytes: Int,
+    transferred: Int,
+    chunk_bytes: Int,
+    state: Int
+}
+fn fsh_stream_new(total_bytes: Int,
+                  chunk_bytes: Int) -> FshStream {
+    var state = FSH_STREAM_OPEN;
+    if chunk_bytes <= 0 || total_bytes < 0 - 1
+        || total_bytes > FSH_MAX_FILE_SIZE {
+        state = FSH_STREAM_FAILED;
+    }
+    return FshStream {
+        total_bytes: total_bytes,
+        transferred: 0,
+        chunk_bytes: chunk_bytes,
+        state: state
+    };
+}
+fn fsh_stream_next_chunk(stream: &FshStream) -> Int {
+    if stream.state != FSH_STREAM_OPEN {
+        return 0 - 1;
+    }
+    if stream.total_bytes < 0 {
+        return stream.chunk_bytes;
+    }
+    let remaining = stream.total_bytes - stream.transferred;
+    if remaining <= 0 {
+        return 0;
+    }
+    if remaining < stream.chunk_bytes {
+        return remaining;
+    }
+    return stream.chunk_bytes;
+}
+// Record one transferred chunk. Overshooting the declared
+// total, or a chunk larger than the agreed chunk size, is
+// refused and changes nothing.
+fn fsh_stream_advance(stream: &mut FshStream,
+                      bytes: Int) -> Int {
+    if stream.state != FSH_STREAM_OPEN {
+        return FSH_ERR_STREAM_STATE;
+    }
+    if bytes <= 0 || bytes > stream.chunk_bytes {
+        return FSH_ERR_BAD_INPUT;
+    }
+    if stream.total_bytes >= 0
+        && bytes > stream.total_bytes - stream.transferred {
+        return FSH_ERR_BAD_INPUT;
+    }
+    stream.transferred = stream.transferred + bytes;
+    return FSH_OK;
+}
+fn fsh_stream_pause(stream: &mut FshStream) -> Int {
+    if stream.state != FSH_STREAM_OPEN {
+        return FSH_ERR_STREAM_STATE;
+    }
+    stream.state = FSH_STREAM_PAUSED;
+    return FSH_OK;
+}
+fn fsh_stream_resume(stream: &mut FshStream) -> Int {
+    if stream.state != FSH_STREAM_PAUSED {
+        return FSH_ERR_STREAM_STATE;
+    }
+    stream.state = FSH_STREAM_OPEN;
+    return FSH_OK;
+}
+fn fsh_stream_cancel(stream: &mut FshStream) -> Int {
+    if stream.state == FSH_STREAM_COMPLETED
+        || stream.state == FSH_STREAM_CANCELLED {
+        return FSH_ERR_STREAM_STATE;
+    }
+    stream.state = FSH_STREAM_CANCELLED;
+    return FSH_OK;
+}
+// Completion is earned: with a known total, transferred must
+// equal it exactly. A short stream completing is data loss
+// dressed as success.
+fn fsh_stream_complete(stream: &mut FshStream) -> Int {
+    if stream.state != FSH_STREAM_OPEN
+        && stream.state != FSH_STREAM_PAUSED {
+        return FSH_ERR_STREAM_STATE;
+    }
+    if stream.total_bytes >= 0
+        && stream.transferred != stream.total_bytes {
+        return FSH_ERR_STREAM_STATE;
+    }
+    stream.state = FSH_STREAM_COMPLETED;
+    return FSH_OK;
+}
+fn fsh_stream_progress_milli(stream: &FshStream) -> Int {
+    if stream.total_bytes < 0 {
+        return 0 - 1;
+    }
+    if stream.total_bytes == 0 {
+        return 1000;
+    }
+    // transferred <= total <= 2^62; repeated-addition scaling
+    // as in fsh_quota_milli avoids overflow.
+    var milli = (stream.transferred / stream.total_bytes)
+        * 1000;
+    let remainder = stream.transferred % stream.total_bytes;
+    var acc = 0;
+    var step = 0;
+    while step < 1000 {
+        acc = acc + remainder;
+        while acc >= stream.total_bytes {
+            acc = acc - stream.total_bytes;
+            milli = milli + 1;
+        }
+        step = step + 1;
+    }
+    return milli;
+}
+fn fsh_stream_state_name(state: Int) -> String {
+    if state == FSH_STREAM_OPEN { return "open"; }
+    if state == FSH_STREAM_PAUSED { return "paused"; }
+    if state == FSH_STREAM_COMPLETED { return "completed"; }
+    if state == FSH_STREAM_CANCELLED { return "cancelled"; }
+    if state == FSH_STREAM_FAILED { return "failed"; }
+    return "invalid";
+}
+
+// ---- persistable grants / security-scoped bookmarks ----
+// Android persistable URI permissions and iOS security-scoped
+// bookmarks outlive the session but remain revocable and bound
+// to one target, one path, and the file identity observed at
+// grant time (size + creation time): a replaced file does not
+// inherit the grant.
+struct FshBookmark {
+    id: Int,
+    target_id: String,
+    area: Int,
+    path: String,
+    can_read: Bool,
+    can_write: Bool,
+    persistable: Bool,
+    created_at: Int,
+    // 0 = until revoked (persistable only); otherwise expiry.
+    expires_at: Int,
+    file_size: Int,
+    file_created_at: Int,
+    revoked: Bool
+}
+struct FshBookmarks {
+    bookmarks: List<FshBookmark>,
+    next_id: Int
+}
+fn fsh_bookmarks_new() -> FshBookmarks {
+    return FshBookmarks { bookmarks: [], next_id: 1 };
+}
+// Returns the bookmark id (> 0) or a negative error code.
+fn fsh_bookmark_issue(bookmarks: &mut FshBookmarks,
+                      store: &FshStore, target_id: &String,
+                      area: Int, path: &String,
+                      can_read: Bool, can_write: Bool,
+                      persistable: Bool, now: Int,
+                      ttl_seconds: Int) -> Int {
+    if target_id.len() == 0 || (!can_read && !can_write) {
+        return 0 - FSH_ERR_BAD_INPUT;
+    }
+    if !persistable
+        && (ttl_seconds <= 0 || ttl_seconds > 86400) {
+        return 0 - FSH_ERR_BAD_INPUT;
+    }
+    if persistable && ttl_seconds < 0 {
+        return 0 - FSH_ERR_BAD_INPUT;
+    }
+    if !fsh_area_valid(area) {
+        return 0 - FSH_ERR_BAD_AREA;
+    }
+    let normalized = fsh_normalize_path(path);
+    if normalized.len() == 0
+        || !fsh_path_strictly_safe(&normalized) {
+        return 0 - FSH_ERR_BAD_PATH;
+    }
+    if can_write && area != FSH_AREA_INBOX
+        && area != FSH_AREA_TEMP {
+        return 0 - FSH_ERR_GRANT_DENIED;
+    }
+    var file_size = 0 - 1;
+    var file_created_at = 0;
+    let at = fsh_file_index(store, area, &normalized);
+    if can_read && at < 0 {
+        return 0 - FSH_ERR_NOT_FOUND;
+    }
+    if at >= 0 {
+        file_size = store.files[at].size;
+        file_created_at = store.files[at].created_at;
+    }
+    var expires_at = 0;
+    if ttl_seconds > 0 {
+        expires_at = now + ttl_seconds;
+    }
+    let id = bookmarks.next_id;
+    bookmarks.next_id = bookmarks.next_id + 1;
+    bookmarks.bookmarks.push(FshBookmark {
+        id: id,
+        target_id: fsh_copy(target_id),
+        area: area,
+        path: normalized,
+        can_read: can_read,
+        can_write: can_write,
+        persistable: persistable,
+        created_at: now,
+        expires_at: expires_at,
+        file_size: file_size,
+        file_created_at: file_created_at,
+        revoked: false
+    });
+    return id;
+}
+fn fsh_bookmark_index(bookmarks: &FshBookmarks,
+                      id: Int) -> Int {
+    var i = 0;
+    while i < bookmarks.bookmarks.len() {
+        if bookmarks.bookmarks[i].id == id {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn fsh_bookmark_allows(bookmarks: &FshBookmarks,
+                       store: &FshStore, id: Int,
+                       target_id: &String, area: Int,
+                       path: &String, write: Bool,
+                       now: Int) -> Bool {
+    let at = fsh_bookmark_index(bookmarks, id);
+    if at < 0 {
+        return false;
+    }
+    let mark = &bookmarks.bookmarks[at];
+    if mark.revoked {
+        return false;
+    }
+    if mark.expires_at != 0 && now >= mark.expires_at {
+        return false;
+    }
+    if mark.target_id != target_id || mark.area != area {
+        return false;
+    }
+    let normalized = fsh_normalize_path(path);
+    if normalized.len() == 0 || mark.path != &normalized {
+        return false;
+    }
+    if write {
+        return mark.can_write;
+    }
+    if !mark.can_read {
+        return false;
+    }
+    // Identity: the file that exists now must be the file the
+    // grant was issued for.
+    let file_at = fsh_file_index(store, area, &normalized);
+    if file_at < 0 {
+        return false;
+    }
+    return store.files[file_at].size == mark.file_size
+        && store.files[file_at].created_at
+            == mark.file_created_at;
+}
+fn fsh_bookmark_revoke(bookmarks: &mut FshBookmarks,
+                       id: Int) -> Bool {
+    let at = fsh_bookmark_index(bookmarks, id);
+    if at < 0 || bookmarks.bookmarks[at].revoked {
+        return false;
+    }
+    bookmarks.bookmarks[at].revoked = true;
+    return true;
+}
+fn fsh_bookmark_revoke_all_for_target(
+        bookmarks: &mut FshBookmarks,
+        target_id: &String) -> Int {
+    var revoked = 0;
+    var i = 0;
+    while i < bookmarks.bookmarks.len() {
+        if bookmarks.bookmarks[i].target_id == target_id
+            && !bookmarks.bookmarks[i].revoked {
+            bookmarks.bookmarks[i].revoked = true;
+            revoked = revoked + 1;
+        }
+        i = i + 1;
+    }
+    return revoked;
+}
+fn fsh_bookmark_prune(bookmarks: &mut FshBookmarks,
+                      now: Int) -> Int {
+    var kept: List<FshBookmark> = [];
+    var dropped = 0;
+    var i = 0;
+    while i < bookmarks.bookmarks.len() {
+        let mark = &bookmarks.bookmarks[i];
+        if mark.revoked
+            || (mark.expires_at != 0 && now >= mark.expires_at) {
+            dropped = dropped + 1;
+        } else {
+            kept.push(FshBookmark {
+                id: mark.id,
+                target_id: fsh_copy(&mark.target_id),
+                area: mark.area,
+                path: fsh_copy(&mark.path),
+                can_read: mark.can_read,
+                can_write: mark.can_write,
+                persistable: mark.persistable,
+                created_at: mark.created_at,
+                expires_at: mark.expires_at,
+                file_size: mark.file_size,
+                file_created_at: mark.file_created_at,
+                revoked: mark.revoked
+            });
+        }
+        i = i + 1;
+    }
+    bookmarks.bookmarks = kept;
+    return dropped;
+}
+
+// ---- symlink-aware resolution ----
+// The adapter reports symlinks it finds in the sandbox; a link
+// target must itself be a sandbox-relative strictly-safe path.
+// Resolution substitutes link prefixes iteratively with a hop
+// cap, so loops and escapes resolve to "" (refused), never to
+// a path outside the area.
+struct FshSymlink {
+    path: String,
+    target: String
+}
+struct FshSymlinks {
+    links: List<FshSymlink>
+}
+fn fsh_symlinks_new() -> FshSymlinks {
+    return FshSymlinks { links: [] };
+}
+fn fsh_symlink_add(links: &mut FshSymlinks, path: &String,
+                   target: &String) -> Int {
+    let normalized = fsh_normalize_path(path);
+    let resolved_target = fsh_normalize_path(target);
+    if normalized.len() == 0 || resolved_target.len() == 0
+        || !fsh_path_strictly_safe(&normalized)
+        || !fsh_path_strictly_safe(&resolved_target) {
+        return FSH_ERR_BAD_PATH;
+    }
+    var i = 0;
+    while i < links.links.len() {
+        if links.links[i].path == &normalized {
+            return FSH_ERR_CONFLICT;
+        }
+        i = i + 1;
+    }
+    links.links.push(FshSymlink {
+        path: normalized,
+        target: resolved_target
+    });
+    return FSH_OK;
+}
+fn fsh_resolve_with_symlinks(links: &FshSymlinks,
+                             path: &String) -> String {
+    var current = fsh_normalize_path(path);
+    if current.len() == 0 || !fsh_path_strictly_safe(&current) {
+        return "";
+    }
+    var hops = 0;
+    var substituted = true;
+    while substituted {
+        substituted = false;
+        hops = hops + 1;
+        if hops > 8 {
+            return "";
+        }
+        var i = 0;
+        while i < links.links.len() && !substituted {
+            let link = &links.links[i];
+            if current == &link.path {
+                current = fsh_copy(&link.target);
+                substituted = true;
+            } else if fsh_is_child(&link.path, &current) {
+                let rest = current.slice(link.path.len() + 1,
+                                         current.len());
+                current = link.target + "/" + rest;
+                substituted = true;
+            }
+            i = i + 1;
+        }
+        if substituted
+            && (fsh_normalize_path(&current).len() == 0
+                || !fsh_path_strictly_safe(&current)) {
+            return "";
+        }
+    }
+    return current;
 }
