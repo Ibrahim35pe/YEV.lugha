@@ -34,7 +34,10 @@
 //! blocks get line events, so stepping enters them
 //! (async closures are not instrumented: their body runs
 //! on another thread and must not read the debugger's
-//! stdin). Values render for scalars,
+//! stdin). Closure12: nested struct fields (`set p.q.x 5`,
+//! depth-capped), closure parameters (same shadow-copy
+//! trick), and DAP `setVariable` on top of the same
+//! settable registry the REPL uses. Values render for scalars,
 //! String, Char, List<scalar>, Option<scalar>, tuples of
 //! renderable elements and structs one field level deep —
 //! anything else renders as `<Type>` rather than a fake value.
@@ -506,14 +509,18 @@ impl Ctx {
                 ),
                 then: Block {
                     stmts: vec![Stmt::Assign {
-                        // `p.x` assigns the field; a plain
-                        // name assigns the local/parameter.
-                        place: match var.name.split_once('.') {
-                            Some((base, field)) => expr(
-                                span,
-                                ExprKind::Field(Box::new(name_expr(span, base)), field.to_string()),
-                            ),
-                            None => name_expr(span, &var.name),
+                        // `p.x` / `p.q.x` assigns the (nested)
+                        // field; a plain name assigns the
+                        // local/parameter.
+                        place: {
+                            let mut parts = var.name.split('.');
+                            let base = parts.next().unwrap_or(&var.name);
+                            let mut place = name_expr(span, base);
+                            for field in parts {
+                                place =
+                                    expr(span, ExprKind::Field(Box::new(place), field.to_string()));
+                            }
+                            place
                         },
                         value,
                         span,
@@ -788,8 +795,36 @@ fn is_settable_ty(ty: &Option<TypeExpr>) -> bool {
 impl Ctx {
     /// Mutable scalar/String locals and parameters, plus
     /// (closure11) scalar/String fields of mutable struct
-    /// locals as `name.field` entries.
+    /// locals as `name.field` entries, recursing into nested
+    /// struct fields (closure12, `name.inner.field`, depth
+    /// capped so recursive struct types terminate).
     fn settable_vars(&self, scope: &[Vec<VarInfo>]) -> Vec<VarInfo> {
+        fn expand(
+            ctx: &Ctx,
+            out: &mut Vec<VarInfo>,
+            prefix: &str,
+            ty: &Option<TypeExpr>,
+            depth: usize,
+        ) {
+            if depth > 4 {
+                return;
+            }
+            if let Some(TypeExpr::Named(struct_name, _)) = ty {
+                if let Some(fields) = ctx.structs.get(struct_name) {
+                    for (field, field_ty) in fields {
+                        let name = format!("{prefix}.{field}");
+                        if is_settable_ty(&Some(field_ty.clone())) {
+                            out.push(VarInfo {
+                                name: name.clone(),
+                                ty: Some(field_ty.clone()),
+                                mutable: true,
+                            });
+                        }
+                        expand(ctx, out, &name, &Some(field_ty.clone()), depth + 1);
+                    }
+                }
+            }
+        }
         let mut out: Vec<VarInfo> = Vec::new();
         for var in visible_vars(scope) {
             if !var.mutable {
@@ -798,19 +833,7 @@ impl Ctx {
             if is_settable_ty(&var.ty) {
                 out.push(var.clone());
             }
-            if let Some(TypeExpr::Named(struct_name, _)) = &var.ty {
-                if let Some(fields) = self.structs.get(struct_name) {
-                    for (field, field_ty) in fields {
-                        if is_settable_ty(&Some(field_ty.clone())) {
-                            out.push(VarInfo {
-                                name: format!("{}.{field}", var.name),
-                                ty: Some(field_ty.clone()),
-                                mutable: true,
-                            });
-                        }
-                    }
-                }
-            }
+            expand(self, &mut out, &var.name, &var.ty, 1);
         }
         out
     }
@@ -1239,23 +1262,47 @@ impl Ctx {
                         var.mutable = false;
                     }
                 }
+                // Closure12: in debug mode closure parameters
+                // are shadowed by mutable copies (same trick
+                // as function parameters), so `set <param>`
+                // and `set <param>.field` work at pauses
+                // inside the closure. Reference parameters
+                // keep their name and stay unsettable.
+                let debug = self.mode == Mode::Debug;
+                let shadowed =
+                    |ty: &Option<TypeExpr>| debug && !matches!(ty, Some(TypeExpr::Ref(..)));
                 scope.push(
                     params
                         .iter()
                         .map(|(name, ty, _)| VarInfo {
                             name: name.clone(),
                             ty: ty.clone(),
-                            mutable: false,
+                            mutable: shadowed(ty),
                         })
                         .collect(),
                 );
+                let shadow_decls: Vec<Stmt> = params
+                    .iter()
+                    .filter(|(_, ty, _)| shadowed(ty))
+                    .map(|(name, ty, _)| Stmt::Let {
+                        name: name.clone(),
+                        span,
+                        mutable: true,
+                        ty: ty.clone(),
+                        value: name_expr(span, &format!("{}param_{name}", self.prefix)),
+                    })
+                    .collect();
                 let new_body = match &body.kind {
-                    ExprKind::Block(block) => expr(
-                        body.span,
-                        ExprKind::Block(self.instrument_block(block, fn_name, file_idx, scope)),
-                    ),
+                    ExprKind::Block(block) => {
+                        let mut inner = self.instrument_block(block, fn_name, file_idx, scope);
+                        let mut stmts = shadow_decls;
+                        stmts.extend(inner.stmts);
+                        inner.stmts = stmts;
+                        expr(body.span, ExprKind::Block(inner))
+                    }
                     _ => {
-                        let stmts = self.expr_pause_stmts(body.span, fn_name, file_idx, scope);
+                        let mut stmts = shadow_decls;
+                        stmts.extend(self.expr_pause_stmts(body.span, fn_name, file_idx, scope));
                         let tail = self.instrument_expr(body, fn_name, file_idx, scope);
                         expr(
                             body.span,
@@ -1274,7 +1321,16 @@ impl Ctx {
                     }
                 }
                 ExprKind::Lambda {
-                    params: params.clone(),
+                    params: params
+                        .iter()
+                        .map(|(name, ty, pspan)| {
+                            if shadowed(ty) {
+                                (format!("{}param_{name}", self.prefix), ty.clone(), *pspan)
+                            } else {
+                                (name.clone(), ty.clone(), *pspan)
+                            }
+                        })
+                        .collect(),
                     ret: ret.clone(),
                     body: Box::new(new_body),
                 }
@@ -2991,8 +3047,9 @@ pub fn run_session(bin: &std::path::Path, prog_args: &[String], info: SessionInf
 // instrumented child as `yevc debug`: initialize, launch,
 // setBreakpoints (line + condition + hitCondition count),
 // configurationDone, stopped/continued/exited/terminated events,
-// threads, stackTrace, scopes, variables, continue/next/stepIn/
-// stepOut, evaluate (the print-expression evaluator), disconnect.
+// threads, stackTrace, scopes, variables, setVariable
+// (closure12), continue/next/stepIn/stepOut, evaluate (the
+// print-expression evaluator), disconnect.
 // The program is fixed by the command line (the instrumented
 // binary is built before the session, like `yevc debug`); a
 // launch request naming a different program is refused rather
@@ -3282,6 +3339,12 @@ pub fn run_dap_session(bin: &std::path::Path, prog_args: &[String], info: Sessio
     let mut skip_first_line: Option<(String, usize)> = None;
     let mut pending_release = false;
     let mut paused_on_exit = false;
+    // Closure12 DAP setVariable: where the child is paused
+    // (file, function, line, is-exit) and the sets queued for
+    // release, validated against the same settable registry
+    // the REPL `set` command uses.
+    let mut paused_at: Option<(usize, String, usize, bool)> = None;
+    let mut pending_sets: Vec<(String, String)> = Vec::new();
 
     let file_label = |idx: usize| -> String {
         info.files
@@ -3410,6 +3473,12 @@ pub fn run_dap_session(bin: &std::path::Path, prog_args: &[String], info: Sessio
                 // arrive while it blocks on stdin.
                 pending_release = true;
                 paused_on_exit = ev.kind == EventKind::Exit;
+                paused_at = Some((
+                    ev.file_idx,
+                    ev.fn_name.clone(),
+                    ev.line,
+                    ev.kind == EventKind::Exit,
+                ));
             } else {
                 if let Some(stdin) = child_in.as_mut() {
                     let _ = stdin.write_all(b"go\n");
@@ -3448,7 +3517,7 @@ pub fn run_dap_session(bin: &std::path::Path, prog_args: &[String], info: Sessio
                             request_seq,
                             &command,
                             true,
-                            "{\"supportsConfigurationDoneRequest\":true,\"supportsConditionalBreakpoints\":true,\"supportsHitConditionalBreakpoints\":true,\"supportsEvaluateForHovers\":true,\"supportsStepBack\":false,\"supportTerminateDebuggee\":true}",
+                            "{\"supportsConfigurationDoneRequest\":true,\"supportsConditionalBreakpoints\":true,\"supportsHitConditionalBreakpoints\":true,\"supportsEvaluateForHovers\":true,\"supportsSetVariable\":true,\"supportsStepBack\":false,\"supportTerminateDebuggee\":true}",
                         );
                     }
                     "launch" => {
@@ -3785,6 +3854,82 @@ pub fn run_dap_session(bin: &std::path::Path, prog_args: &[String], info: Sessio
                             ),
                         }
                     }
+                    "setVariable" => {
+                        let name = args
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let value = args
+                            .get("value")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let known =
+                            paused_at
+                                .as_ref()
+                                .and_then(|(file_idx, fn_name, line, is_exit)| {
+                                    if *is_exit {
+                                        return None;
+                                    }
+                                    info.settable
+                                        .get(&(*file_idx, fn_name.clone(), *line))
+                                        .and_then(|vars| {
+                                            vars.iter()
+                                                .find(|(n, _)| n == &name)
+                                                .map(|(_, kind)| kind.clone())
+                                        })
+                                });
+                        match known {
+                            Some(kind) => {
+                                let valid = match kind.as_str() {
+                                    "int" => value.parse::<i64>().is_ok(),
+                                    "bool" => matches!(
+                                        value.as_str(),
+                                        "true" | "false"
+                                    ),
+                                    "float" => value
+                                        .parse::<f64>()
+                                        .map(|v| v.is_finite())
+                                        .unwrap_or(false),
+                                    _ => true,
+                                };
+                                if valid {
+                                    pending_sets
+                                        .push((name, value.clone()));
+                                    writer.response(
+                                        request_seq,
+                                        &command,
+                                        true,
+                                        &format!(
+                                            "{{\"value\":\"{}\",\"variablesReference\":0}}",
+                                            dap_escape(&value)
+                                        ),
+                                    );
+                                } else {
+                                    writer.response(
+                                        request_seq,
+                                        &command,
+                                        false,
+                                        &format!(
+                                            "{{\"error\":{{\"id\":4,\"format\":\"invalid {} value `{}`\"}}}}",
+                                            kind,
+                                            dap_escape(&value)
+                                        ),
+                                    );
+                                }
+                            }
+                            None => writer.response(
+                                request_seq,
+                                &command,
+                                false,
+                                &format!(
+                                    "{{\"error\":{{\"id\":4,\"format\":\"`{}` is not a mutable Int/Float/Bool/String local, parameter or field at this pause\"}}}}",
+                                    dap_escape(&name)
+                                ),
+                            ),
+                        }
+                    }
                     "continue" | "next" | "stepIn" | "stepOut" | "pause" => {
                         let depth = stack.len();
                         mode = match command.as_str() {
@@ -3815,9 +3960,14 @@ pub fn run_dap_session(bin: &std::path::Path, prog_args: &[String], info: Sessio
                                 "{\"threadId\":1,\"allThreadsContinued\":true}",
                             );
                             if let Some(stdin) = child_in.as_mut() {
+                                for (name, value) in &pending_sets {
+                                    let _ = writeln!(stdin, "set\t{name}\t{value}");
+                                }
                                 let _ = stdin.write_all(b"go\n");
                                 let _ = stdin.flush();
                             }
+                            pending_sets.clear();
+                            paused_at = None;
                             if paused_on_exit {
                                 paused_on_exit = false;
                                 stack.pop();

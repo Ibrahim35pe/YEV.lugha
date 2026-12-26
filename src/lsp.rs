@@ -802,6 +802,7 @@ const BUILTINS: &[&str] = &[
     "io_rmdir",
     "io_list_dir",
     "io_stat",
+    "io_statvfs",
     "io_watch_open",
     "io_watch_next",
     "io_watch_close",
@@ -827,6 +828,15 @@ const BUILTINS: &[&str] = &[
     "class_name",
     "class_parent_name",
     "class_ancestors",
+    "class_depth",
+    "class_is_abstract",
+    "class_is_final",
+    "class_is_sealed",
+    "class_fields",
+    "class_methods",
+    "class_traits",
+    "class_subclasses",
+    "class_metadata",
 ];
 
 struct Doc {
@@ -2122,7 +2132,10 @@ fn decl_end_pos(source: &str, span: Span, braced: bool) -> Pos {
         while i < toks.len() {
             match toks[i].tok {
                 Tok::LBrace => depth += 1,
-                Tok::RBrace => {
+                // A closing brace before the declaration's
+                // opening brace (span at a preceding item's
+                // end) is not ours to match.
+                Tok::RBrace if depth > 0 => {
                     depth -= 1;
                     if depth == 0 {
                         return span_end_pos(source, toks[i].span, "}");
@@ -5171,6 +5184,10 @@ const BUILTIN_SIGS: &[(&str, &str)] = &[
     (
         "io_stat",
         "fn io_stat(path: String, follow: Bool) -> List<Int>",
+    ),
+    (
+        "io_statvfs",
+        "fn io_statvfs(path: String) -> List<Int>",
     ),
     ("io_watch_open", "fn io_watch_open(path: String) -> Int"),
     (

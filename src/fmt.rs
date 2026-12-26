@@ -17,8 +17,12 @@
 //! same-line comments stay trailing, end-of-block comments
 //! stay inside the block, and a blank line separating
 //! statements or a comment group is preserved (collapsed to
-//! one). A comment inside an expression moves to trailing
-//! position on the enclosing statement. Formatting is
+//! one). A comment inside an expression or argument/parameter
+//! list stays inside it (closure12 stage 9): a block comment
+//! prints inline before the sub-expression or parameter that
+//! followed it, and a line comment prints there too, with the
+//! rest of the expression continuing on the next line at one
+//! extra indent level. Formatting is
 //! idempotent: `fmt(fmt(x)) == fmt(x)` byte for byte, proven
 //! over the corpus by `scripts/check_deepen9_fmt.py`.
 use crate::ast::*;
@@ -37,7 +41,7 @@ pub fn format_program_with_source(prog: &Program, source: &str) -> String {
     };
     let mut out = String::new();
     let mut first = true;
-    for item in prog.items.iter() {
+    for (index, item) in prog.items.iter().enumerate() {
         // Synthetic constants are not source code. A preserving
         // parse does not produce them; this guards callers that
         // hand over a normal parse.
@@ -60,9 +64,15 @@ pub fn format_program_with_source(prog: &Program, source: &str) -> String {
         // line range (header/signature comments no member
         // claimed, or a comment after the closing brace on
         // the same line) stay with the item.
+        let next_start = prog
+            .items
+            .get(index + 1)
+            .map(item_start)
+            .unwrap_or((usize::MAX, usize::MAX));
         fmt.take_trailing(
             item_span(item).line,
             item_span(item).end_pos().0,
+            next_start,
             0,
             &mut text,
         );
@@ -239,6 +249,25 @@ fn try_wrap_at(line: &str, bytes: &[char], open: usize) -> Option<String> {
     Some(out)
 }
 
+/// Effective start of an expression: operator/postfix spans
+/// sit on the operator token, so the leftmost sub-expression
+/// decides where the expression begins. Inline-comment
+/// attachment keys off this, so `1 /* c */ + 2` keeps the
+/// comment inside the sum (before `2`) instead of pulling it
+/// before `1`.
+fn expr_start(e: &Expr) -> (usize, usize) {
+    match &e.kind {
+        ExprKind::Binary(_, lhs, _)
+        | ExprKind::Coalesce(lhs, _)
+        | ExprKind::Call(lhs, _)
+        | ExprKind::Field(lhs, _)
+        | ExprKind::Index(lhs, _)
+        | ExprKind::Try(lhs)
+        | ExprKind::SafeNav(lhs, _, _) => expr_start(lhs),
+        _ => (e.span.line, e.span.col),
+    }
+}
+
 fn item_span(item: &Item) -> Span {
     match item {
         Item::Import(_, span, _, _) => *span,
@@ -275,6 +304,41 @@ fn start_with_annotations(anns: &[Annotation], span: Span) -> (usize, usize) {
     }
 }
 
+/// Last source line of a statement, including its blocks.
+/// Some statement spans end before their `else` block (a
+/// pattern `let ... else` span ends at the value), which made
+/// the blank-line logic invent a blank line after it on the
+/// second format (closure12 stage 9).
+fn stmt_end_line(stmt: &Stmt) -> usize {
+    fn block_end(b: &Block) -> usize {
+        b.span.end_pos().0
+    }
+    fn else_end(els: &Option<Box<StmtOrBlock>>) -> usize {
+        match els {
+            Some(boxed) => match &**boxed {
+                StmtOrBlock::Block(b) => block_end(b),
+                StmtOrBlock::If(inner) => stmt_end_line(inner),
+            },
+            None => 0,
+        }
+    }
+    let own = stmt_span(stmt).end_pos().0;
+    let nested = match stmt {
+        Stmt::LocalFn(decl) => block_end(&decl.body),
+        Stmt::GuardLet { els, .. } => block_end(els),
+        Stmt::LetPattern { els, .. } => els.as_ref().map(block_end).unwrap_or(0),
+        Stmt::If { then, els, .. } | Stmt::IfLet { then, els, .. } => {
+            block_end(then).max(else_end(els))
+        }
+        Stmt::While { body, .. }
+        | Stmt::WhileLet { body, .. }
+        | Stmt::For { body, .. }
+        | Stmt::ForEach { body, .. } => block_end(body),
+        _ => 0,
+    };
+    own.max(nested)
+}
+
 fn stmt_span(stmt: &Stmt) -> Span {
     match stmt {
         Stmt::Let { span, .. }
@@ -309,100 +373,168 @@ struct Comment {
 }
 
 /// Collect `//` (including `///` doc) and `/* */` comments,
-/// ignoring comment markers inside string, interpolated
-/// string and character literals.
+/// ignoring comment markers inside string and character
+/// literals and in the text of an interpolated string. A
+/// comment inside an interpolation hole (`f"{/* c */ x}"`) is
+/// code, not string text, and is collected (closure12
+/// stage 9: it used to be dropped by formatting).
 fn extract_comments(source: &str) -> Vec<Comment> {
-    let chars: Vec<char> = source.chars().collect();
-    let mut comments = Vec::new();
-    let mut i = 0usize;
-    let mut line = 1usize;
-    let mut line_start = 0usize; // char index of line start
-    let mut code_on_line = false;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '\n' {
-            line += 1;
-            i += 1;
-            line_start = i;
-            code_on_line = false;
-        } else if c == '"' || (c == 'f' && chars.get(i + 1) == Some(&'"')) {
-            code_on_line = true;
-            if c == 'f' {
-                i += 1;
-            }
-            i += 1;
-            while i < chars.len() && chars[i] != '"' && chars[i] != '\n' {
-                if chars[i] == '\\' {
-                    i += 1;
+    let mut scanner = CommentScanner {
+        chars: source.chars().collect(),
+        i: 0,
+        line: 1,
+        line_start: 0,
+        code_on_line: false,
+        comments: Vec::new(),
+    };
+    scanner.scan_code(false);
+    scanner.comments
+}
+
+struct CommentScanner {
+    chars: Vec<char>,
+    i: usize,
+    line: usize,
+    line_start: usize, // char index of line start
+    code_on_line: bool,
+    comments: Vec<Comment>,
+}
+
+impl CommentScanner {
+    fn peek(&self, ahead: usize) -> Option<char> {
+        self.chars.get(self.i + ahead).copied()
+    }
+
+    /// Scan code until EOF, or (when `in_hole`) until the `}`
+    /// closing the interpolation hole at brace depth zero,
+    /// which is consumed.
+    fn scan_code(&mut self, in_hole: bool) {
+        let mut brace_depth = 0usize;
+        while self.i < self.chars.len() {
+            let c = self.chars[self.i];
+            if c == '\n' {
+                self.line += 1;
+                self.i += 1;
+                self.line_start = self.i;
+                self.code_on_line = false;
+            } else if in_hole && c == '}' && brace_depth == 0 {
+                self.i += 1;
+                self.code_on_line = true;
+                return;
+            } else if c == '"' || (c == 'f' && self.peek(1) == Some('"')) {
+                self.scan_string(c == 'f');
+            } else if c == '\''
+                && (self.peek(2) == Some('\'')
+                    || (self.peek(1) == Some('\\') && self.peek(3) == Some('\'')))
+            {
+                // Character literal: `'/'`, `'\''`, …
+                self.code_on_line = true;
+                self.i += if self.peek(1) == Some('\\') { 4 } else { 3 };
+            } else if c == '/' && self.peek(1) == Some('/') {
+                let start_line = self.line;
+                let col = self.i - self.line_start + 1;
+                let trailing = self.code_on_line;
+                let mut text = String::new();
+                while self.i < self.chars.len() && self.chars[self.i] != '\n' {
+                    text.push(self.chars[self.i]);
+                    self.i += 1;
                 }
-                i += 1;
-            }
-            i += 1;
-        } else if c == '\''
-            && (chars.get(i + 2) == Some(&'\'')
-                || (chars.get(i + 1) == Some(&'\\') && chars.get(i + 3) == Some(&'\'')))
-        {
-            // Character literal: `'/'`, `'\''`, …
-            code_on_line = true;
-            i += if chars.get(i + 1) == Some(&'\\') {
-                4
+                self.comments.push(Comment {
+                    line: start_line,
+                    col,
+                    end_line: start_line,
+                    text: text.trim_end().to_string(),
+                    trailing,
+                });
+            } else if c == '/' && self.peek(1) == Some('*') {
+                let start_line = self.line;
+                let col = self.i - self.line_start + 1;
+                let trailing = self.code_on_line;
+                let mut text = String::new();
+                while self.i < self.chars.len() {
+                    if self.chars[self.i] == '*' && self.peek(1) == Some('/') {
+                        text.push_str("*/");
+                        self.i += 2;
+                        break;
+                    }
+                    if self.chars[self.i] == '\n' {
+                        self.line += 1;
+                        text.push(self.chars[self.i]);
+                        self.i += 1;
+                        self.line_start = self.i;
+                        continue;
+                    }
+                    text.push(self.chars[self.i]);
+                    self.i += 1;
+                }
+                // Code before a following comment on the closing
+                // line is whatever preceded this comment.
+                self.comments.push(Comment {
+                    line: start_line,
+                    col,
+                    end_line: self.line,
+                    text: text.trim_end().to_string(),
+                    trailing,
+                });
             } else {
-                3
-            };
-        } else if c == '/' && chars.get(i + 1) == Some(&'/') {
-            let start_line = line;
-            let col = i - line_start + 1;
-            let trailing = code_on_line;
-            let mut text = String::new();
-            while i < chars.len() && chars[i] != '\n' {
-                text.push(chars[i]);
-                i += 1;
-            }
-            comments.push(Comment {
-                line: start_line,
-                col,
-                end_line: start_line,
-                text: text.trim_end().to_string(),
-                trailing,
-            });
-        } else if c == '/' && chars.get(i + 1) == Some(&'*') {
-            let start_line = line;
-            let col = i - line_start + 1;
-            let trailing = code_on_line;
-            let mut text = String::new();
-            while i < chars.len() {
-                if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
-                    text.push_str("*/");
-                    i += 2;
-                    break;
+                if in_hole {
+                    match c {
+                        '{' => brace_depth += 1,
+                        '}' => brace_depth = brace_depth.saturating_sub(1),
+                        _ => {}
+                    }
                 }
-                if chars[i] == '\n' {
-                    line += 1;
-                    text.push(chars[i]);
-                    i += 1;
-                    line_start = i;
-                    continue;
+                if !c.is_whitespace() {
+                    self.code_on_line = true;
                 }
-                text.push(chars[i]);
-                i += 1;
+                self.i += 1;
             }
-            // Code before a following comment on the closing
-            // line is whatever preceded this comment.
-            comments.push(Comment {
-                line: start_line,
-                col,
-                end_line: line,
-                text: text.trim_end().to_string(),
-                trailing,
-            });
-        } else {
-            if !c.is_whitespace() {
-                code_on_line = true;
-            }
-            i += 1;
         }
     }
-    comments
+
+    /// Scan a string literal starting at the opening quote
+    /// (or the `f` before it). Interpolated holes are scanned
+    /// as code so their comments are collected; `{{` and
+    /// `}}` are literal braces in the text.
+    fn scan_string(&mut self, interpolated: bool) {
+        self.code_on_line = true;
+        if interpolated {
+            self.i += 1; // the `f`
+        }
+        self.i += 1; // opening quote
+        while self.i < self.chars.len() {
+            let c = self.chars[self.i];
+            if c == '\n' {
+                // Unterminated on this line (the parser reports
+                // it); stop so later lines still scan as code.
+                // An interpolated string may legitimately span
+                // lines inside a hole, which scan_code handles.
+                return;
+            }
+            if c == '\\' {
+                self.i += 2;
+                continue;
+            }
+            if c == '"' {
+                self.i += 1;
+                return;
+            }
+            if interpolated && c == '{' {
+                if self.peek(1) == Some('{') {
+                    self.i += 2;
+                    continue;
+                }
+                self.i += 1; // opening brace of the hole
+                self.scan_code(true);
+                continue;
+            }
+            if interpolated && c == '}' && self.peek(1) == Some('}') {
+                self.i += 2;
+                continue;
+            }
+            self.i += 1;
+        }
+    }
 }
 
 struct Formatter {
@@ -452,8 +584,12 @@ impl Formatter {
     }
 
     /// Append pending trailing comments whose start line is
-    /// in `start_line..=end_line` to the end of `text` (the
-    /// construct they trail or sit inside). Standalone
+    /// in `start_line..=end_line` and which start before
+    /// `before` (the next construct, so a same-line
+    /// intra-expression comment of the next statement is not
+    /// stolen as this one's trailing comment; closure12
+    /// stage 9) to the end of `text` (the construct they
+    /// trail or sit inside). Standalone
     /// comments in the range are left for the next leading
     /// step; queue order is source order, so a standalone
     /// comment blocks later trailing ones from being taken
@@ -462,18 +598,57 @@ impl Formatter {
         &mut self,
         start_line: usize,
         end_line: usize,
+        before: (usize, usize),
         indent: usize,
         text: &mut String,
     ) {
         let mut taken: Vec<Comment> = Vec::new();
         while let Some(comment) = self.peek_comment() {
-            if !comment.trailing || comment.line < start_line || comment.line > end_line {
+            if !comment.trailing
+                || comment.line < start_line
+                || comment.line > end_line
+                || (comment.line, comment.col) >= before
+            {
                 break;
             }
             taken.push(comment.clone());
             self.next_comment += 1;
         }
         append_trailing(text, &taken, indent);
+    }
+
+    /// Consume pending comments starting before `pos` and
+    /// render them inline, for a comment that sat inside an
+    /// expression, argument list, parameter list or header
+    /// (closure12 stage 9). The caller is about to print the
+    /// sub-expression or parameter at `pos`; every construct
+    /// starting earlier has already claimed its leading
+    /// comments, so what is still pending here belongs to
+    /// this construct's interior. A block comment prints
+    /// inline (`/* c */ expr`); a line comment prints inline
+    /// and the expression continues on the next line, one
+    /// indent level deeper, so the comment cannot swallow
+    /// code. The result is empty, or ends with the separator
+    /// (a space, or newline + pad) before the construct.
+    fn take_inline_before(&mut self, pos: (usize, usize), indent: usize) -> String {
+        let mut out = String::new();
+        while let Some(comment) = self.peek_comment() {
+            if (comment.line, comment.col) >= pos {
+                break;
+            }
+            let comment = comment.clone();
+            self.next_comment += 1;
+            if comment.text.starts_with("//") {
+                out.push_str(&comment.text);
+                out.push('\n');
+                out.push_str(&"    ".repeat(indent + 1));
+            } else {
+                let pad = "    ".repeat(indent + 1);
+                out.push_str(&render_comment(&comment.text, &pad));
+                out.push(' ');
+            }
+        }
+        out
     }
 
     /// Blank-line separation before a construct: one blank
@@ -552,6 +727,19 @@ fn render_comment(text: &str, pad: &str) -> String {
         out.push_str(line[common.min(line.len())..].trim_end());
     }
     out
+}
+
+fn ty_span(t: &TypeExpr) -> Span {
+    match t {
+        TypeExpr::Named(_, span)
+        | TypeExpr::Option(_, span)
+        | TypeExpr::Result(_, _, span)
+        | TypeExpr::List(_, span)
+        | TypeExpr::Tuple(_, span)
+        | TypeExpr::Generic(_, _, span)
+        | TypeExpr::Fn(_, _, span)
+        | TypeExpr::Ref(_, _, span) => *span,
+    }
 }
 
 pub(crate) fn ty(t: &TypeExpr) -> String {
@@ -840,7 +1028,13 @@ impl Formatter {
                         prev_end,
                     );
                     Self::blank_before(&mut members, prev_end, last, span.line);
-                    self.take_trailing(span.line, span.end_pos().0, indent + 1, &mut line);
+                    self.take_trailing(
+                        span.line,
+                        span.end_pos().0,
+                        (usize::MAX, usize::MAX),
+                        indent + 1,
+                        &mut line,
+                    );
                     members.push_str(&line);
                     members.push('\n');
                     prev_end = Some(span.end_pos().0);
@@ -876,7 +1070,13 @@ impl Formatter {
                             payload.iter().map(ty).collect::<Vec<_>>().join(", ")
                         )
                     };
-                    self.take_trailing(span.line, span.end_pos().0, indent + 1, &mut line);
+                    self.take_trailing(
+                        span.line,
+                        span.end_pos().0,
+                        (usize::MAX, usize::MAX),
+                        indent + 1,
+                        &mut line,
+                    );
                     members.push_str(&line);
                     members.push('\n');
                     prev_end = Some(span.end_pos().0);
@@ -904,7 +1104,13 @@ impl Formatter {
                         Some(d) => format!("{pad}    type {aname} = {};", ty(d)),
                         None => format!("{pad}    type {aname};"),
                     };
-                    self.take_trailing(aspan.line, aspan.end_pos().0, indent + 1, &mut line);
+                    self.take_trailing(
+                        aspan.line,
+                        aspan.end_pos().0,
+                        (usize::MAX, usize::MAX),
+                        indent + 1,
+                        &mut line,
+                    );
                     members.push_str(&line);
                     members.push('\n');
                     prev_end = Some(aspan.end_pos().0);
@@ -917,12 +1123,13 @@ impl Formatter {
                         prev_end,
                     );
                     Self::blank_before(&mut members, prev_end, last, m.span.line);
-                    let params = m
-                        .params
-                        .iter()
-                        .map(|(n, t, _)| format!("{n}: {}", ty(t)))
-                        .collect::<Vec<_>>()
-                        .join(", ");
+                    let mut param_parts: Vec<String> = Vec::new();
+                    for (n, t, span) in &m.params {
+                        let mut part = self.take_inline_before((span.line, span.col), indent + 1);
+                        part.push_str(&format!("{n}: {}", ty(t)));
+                        param_parts.push(part);
+                    }
+                    let params = param_parts.join(", ");
                     let mut line = if m.async_postfix {
                         format!("{pad}    fn {}({params}) async -> {}", m.name, ty(&m.ret))
                     } else {
@@ -936,7 +1143,13 @@ impl Formatter {
                     };
                     line.push_str(&self.clauses(&m.requires, &m.ensures, indent + 1));
                     line.push(';');
-                    self.take_trailing(m.span.line, m.span.end_pos().0, indent + 1, &mut line);
+                    self.take_trailing(
+                        m.span.line,
+                        m.span.end_pos().0,
+                        (usize::MAX, usize::MAX),
+                        indent + 1,
+                        &mut line,
+                    );
                     members.push_str(&line);
                     members.push('\n');
                     prev_end = Some(m.span.end_pos().0);
@@ -1005,7 +1218,13 @@ impl Formatter {
                             );
                             Self::blank_before(&mut members, prev_end, last, span.line);
                             let mut line = format!("{pad}    type {name} = {};", ty(t));
-                            self.take_trailing(span.line, span.end_pos().0, indent + 1, &mut line);
+                            self.take_trailing(
+                                span.line,
+                                span.end_pos().0,
+                                (usize::MAX, usize::MAX),
+                                indent + 1,
+                                &mut line,
+                            );
                             members.push_str(&line);
                             members.push('\n');
                             prev_end = Some(span.end_pos().0);
@@ -1023,7 +1242,13 @@ impl Formatter {
                                 ty(t),
                                 self.expr(init, 0, indent + 1)
                             );
-                            self.take_trailing(span.line, span.end_pos().0, indent + 1, &mut line);
+                            self.take_trailing(
+                                span.line,
+                                span.end_pos().0,
+                                (usize::MAX, usize::MAX),
+                                indent + 1,
+                                &mut line,
+                            );
                             members.push_str(&line);
                             members.push('\n');
                             prev_end = Some(span.end_pos().0);
@@ -1066,7 +1291,13 @@ impl Formatter {
                             );
                             Self::blank_before(&mut body, prev_end, last, span.line);
                             let mut line = format!("{pad}    {name}: {},", ty(t));
-                            self.take_trailing(span.line, span.end_pos().0, indent + 1, &mut line);
+                            self.take_trailing(
+                                span.line,
+                                span.end_pos().0,
+                                (usize::MAX, usize::MAX),
+                                indent + 1,
+                                &mut line,
+                            );
                             body.push_str(&line);
                             body.push('\n');
                             prev_end = Some(span.end_pos().0);
@@ -1189,6 +1420,7 @@ impl Formatter {
                     self.take_trailing(
                         field.span.line,
                         field.span.end_pos().0,
+                        (usize::MAX, usize::MAX),
                         indent + 1,
                         &mut line,
                     );
@@ -1222,7 +1454,13 @@ impl Formatter {
                     );
                     Self::blank_before(&mut body, prev_end, last, inv.span.line);
                     let mut line = format!("{pad}    invariant {}", self.expr(inv, 0, indent + 1));
-                    self.take_trailing(inv.span.line, inv.span.end_pos().0, indent + 1, &mut line);
+                    self.take_trailing(
+                        inv.span.line,
+                        inv.span.end_pos().0,
+                        (usize::MAX, usize::MAX),
+                        indent + 1,
+                        &mut line,
+                    );
                     body.push_str(&line);
                     body.push('\n');
                     prev_end = Some(inv.span.end_pos().0);
@@ -1259,7 +1497,13 @@ impl Formatter {
             "{pad}{prefix}{}",
             self.fn_decl(decl, indent + 1, is_abstract)
         );
-        self.take_trailing(decl.span.line, decl.span.end_pos().0, indent + 1, &mut text);
+        self.take_trailing(
+            decl.span.line,
+            decl.span.end_pos().0,
+            (usize::MAX, usize::MAX),
+            indent + 1,
+            &mut text,
+        );
         out.push_str(&text);
         out.push('\n');
         Some(decl.span.end_pos().0)
@@ -1311,26 +1555,29 @@ impl Formatter {
             }
             return self.sig_and_body(sig, f, indent);
         }
-        let params = f
-            .params
-            .iter()
-            .enumerate()
-            .map(|(i, (n, t, _))| {
-                let mut param = if f.variadic && i + 1 == f.params.len() {
-                    match t {
-                        TypeExpr::List(inner, _) => format!("{n}: ...{}", ty(inner)),
-                        _ => format!("{n}: {}", ty(t)),
-                    }
-                } else {
-                    format!("{n}: {}", ty(t))
-                };
-                if let Some(Some(default)) = f.defaults.get(i) {
-                    param.push_str(&format!(" = {}", self.expr(default, 0, indent)));
+        let mut param_parts: Vec<String> = Vec::new();
+        for (i, (n, t, span)) in f.params.iter().enumerate() {
+            // A comment inside the parameter list stays there,
+            // before the parameter that followed it.
+            let mut param = self.take_inline_before((span.line, span.col), indent);
+            if f.variadic && i + 1 == f.params.len() {
+                match t {
+                    TypeExpr::List(inner, _) => param.push_str(&format!("{n}: ...{}", ty(inner))),
+                    _ => param.push_str(&format!("{n}: {}", ty(t))),
                 }
-                param
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
+            } else {
+                param.push_str(&format!("{n}: {}", ty(t)));
+            }
+            if let Some(Some(default)) = f.defaults.get(i) {
+                param.push_str(&format!(" = {}", self.expr(default, 0, indent)));
+            }
+            param_parts.push(param);
+        }
+        let params = param_parts.join(", ");
+        // A comment before the return type stays in the
+        // signature, before the type that followed it.
+        let ret_prefix =
+            self.take_inline_before((ty_span(&f.ret).line, ty_span(&f.ret).col), indent);
         let tp = if f.type_params.is_empty() {
             String::new()
         } else {
@@ -1359,15 +1606,19 @@ impl Formatter {
             if f.is_tailrec { "tailrec " } else { "" },
             if f.is_static { "static " } else { "" }
         );
-        let mut sig = if f.async_postfix {
+        // `init(params) { ... }` stays in its written form
+        // (closure batch 12); semantics are `fn new -> Self`.
+        let mut sig = if f.is_init {
+            format!("{modifiers}init{tp}({params})")
+        } else if f.async_postfix {
             format!(
-                "{modifiers}{generator}fn {}{tp}({params}) async -> {}",
+                "{modifiers}{generator}fn {}{tp}({params}) async -> {ret_prefix}{}",
                 f.name,
                 ty(&f.ret)
             )
         } else {
             format!(
-                "{modifiers}{generator}{}fn {}{tp}({params}) -> {}",
+                "{modifiers}{generator}{}fn {}{tp}({params}) -> {ret_prefix}{}",
                 if f.is_async { "async " } else { "" },
                 f.name,
                 ty(&f.ret)
@@ -1437,26 +1688,37 @@ impl Formatter {
         }
         let mut out = String::from("{\n");
         let mut prev_end: Option<usize> = None;
-        for stmt in &b.stmts {
+        for (index, stmt) in b.stmts.iter().enumerate() {
             let span = stmt_span(stmt);
             let last = self.take_leading((span.line, span.col), indent + 1, &mut out, prev_end);
             Self::blank_before(&mut out, prev_end, last, span.line);
             let mut text = format!("{pad}{}", self.stmt_str(stmt, indent + 1));
-            self.take_trailing(span.line, span.end_pos().0, indent + 1, &mut text);
+            let next_start = b
+                .stmts
+                .get(index + 1)
+                .map(|next| {
+                    let span = stmt_span(next);
+                    (span.line, span.col)
+                })
+                .or_else(|| b.tail.as_ref().map(|tail| (tail.span.line, tail.span.col)))
+                .unwrap_or(end_pos);
+            self.take_trailing(
+                span.line,
+                span.end_pos().0,
+                next_start,
+                indent + 1,
+                &mut text,
+            );
             out.push_str(&text);
             out.push('\n');
-            prev_end = Some(match stmt {
-                Stmt::LocalFn(decl) => decl.body.span.end_pos().0,
-                Stmt::GuardLet { els, .. } => els.span.end_pos().0,
-                _ => span.end_pos().0,
-            });
+            prev_end = Some(stmt_end_line(stmt));
         }
         if let Some(tail) = &b.tail {
             let span = tail.span;
             let last = self.take_leading((span.line, span.col), indent + 1, &mut out, prev_end);
             Self::blank_before(&mut out, prev_end, last, span.line);
             let mut text = format!("{pad}{}", self.expr_indent(tail, indent + 1));
-            self.take_trailing(span.line, span.end_pos().0, indent + 1, &mut text);
+            self.take_trailing(span.line, span.end_pos().0, end_pos, indent + 1, &mut text);
             out.push_str(&text);
             out.push('\n');
             prev_end = Some(span.end_pos().0);
@@ -1711,6 +1973,12 @@ impl Formatter {
     }
 
     fn expr_indent(&mut self, e: &Expr, indent: usize) -> String {
+        let prefix = self.take_inline_before(expr_start(e), indent);
+        let body = self.expr_indent_inner(e, indent);
+        format!("{prefix}{body}")
+    }
+
+    fn expr_indent_inner(&mut self, e: &Expr, indent: usize) -> String {
         match &e.kind {
             ExprKind::Block(b) => self.block(b, indent),
             ExprKind::Defer(b) => format!("defer {}", self.block(b, indent)),
@@ -1727,7 +1995,7 @@ impl Formatter {
                 let close = "    ".repeat(indent);
                 let mut s = String::from("select {\n");
                 let mut prev_end = None;
-                for arm in arms {
+                for (index, arm) in arms.iter().enumerate() {
                     let last = self.take_leading(
                         (arm.span.line, arm.span.col),
                         indent + 1,
@@ -1766,7 +2034,17 @@ impl Formatter {
                     line.push_str(" => ");
                     line.push_str(&self.block(&arm.body, indent + 1));
                     line.push(',');
-                    self.take_trailing(arm.span.line, arm.span.end_pos().0, indent + 1, &mut line);
+                    let next_start = arms
+                        .get(index + 1)
+                        .map(|next| (next.span.line, next.span.col))
+                        .unwrap_or_else(|| e.span.end_pos());
+                    self.take_trailing(
+                        arm.span.line,
+                        arm.span.end_pos().0,
+                        next_start,
+                        indent + 1,
+                        &mut line,
+                    );
                     s.push_str(&line);
                     s.push('\n');
                     prev_end = Some(arm.span.end_pos().0);
@@ -1802,7 +2080,7 @@ impl Formatter {
                 let close = "    ".repeat(indent);
                 let mut s = format!("{kw} {} {{\n", self.expr(scrut, 0, indent));
                 let mut prev_end = None;
-                for arm in arms {
+                for (index, arm) in arms.iter().enumerate() {
                     let last = self.take_leading(
                         (arm.span.line, arm.span.col),
                         indent + 1,
@@ -1820,7 +2098,17 @@ impl Formatter {
                         ArmBody::Block(b) => line.push_str(&self.block(b, indent + 1)),
                     }
                     line.push(',');
-                    self.take_trailing(arm.span.line, arm.span.end_pos().0, indent + 1, &mut line);
+                    let next_start = arms
+                        .get(index + 1)
+                        .map(|next| (next.span.line, next.span.col))
+                        .unwrap_or_else(|| e.span.end_pos());
+                    self.take_trailing(
+                        arm.span.line,
+                        arm.span.end_pos().0,
+                        next_start,
+                        indent + 1,
+                        &mut line,
+                    );
                     s.push_str(&line);
                     s.push('\n');
                     prev_end = Some(arm.span.end_pos().0);
@@ -1835,6 +2123,17 @@ impl Formatter {
     }
 
     fn expr(&mut self, e: &Expr, parent_prec: u8, indent: usize) -> String {
+        // Intra-expression comments (closure12 stage 9): any
+        // comment still pending before this sub-expression sat
+        // inside the enclosing expression/argument list/header
+        // and prints here, in place, instead of relocating to
+        // trailing position on the enclosing statement.
+        let prefix = self.take_inline_before(expr_start(e), indent);
+        let body = self.expr_inner(e, parent_prec, indent);
+        format!("{prefix}{body}")
+    }
+
+    fn expr_inner(&mut self, e: &Expr, parent_prec: u8, indent: usize) -> String {
         match &e.kind {
             ExprKind::Int(n) => n.to_string(),
             ExprKind::Num(v) => {
@@ -1945,14 +2244,16 @@ impl Formatter {
                 } else {
                     ""
                 };
-                let ps = params
-                    .iter()
-                    .map(|(n, t, _)| match t {
-                        Some(t) => format!("{n}: {}", ty(t)),
-                        None => n.clone(),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let mut ps_parts: Vec<String> = Vec::new();
+                for (n, t, span) in params {
+                    let mut part = self.take_inline_before((span.line, span.col), indent);
+                    match t {
+                        Some(t) => part.push_str(&format!("{n}: {}", ty(t))),
+                        None => part.push_str(n),
+                    }
+                    ps_parts.push(part);
+                }
+                let ps = ps_parts.join(", ");
                 let r = match ret {
                     Some(t) => format!(" -> {}", ty(t)),
                     None => String::new(),
@@ -2161,6 +2462,24 @@ mod tests {
             once.contains("println(1); // trailing\n\n    // standalone\n    return 0;"),
             "{once}"
         );
+        assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
+    fn intra_expression_comments_stay_in_place() {
+        let src = "fn add(a: Int, /* second */ b: Int) -> Int { return a /* lhs */ + b; }\n\
+                   fn main() -> Int { let xs = [1, /* two */ 2]; \
+                   println(f\"v={/* hole */ xs[1]}\"); \
+                   println(add(xs[0], // first\n xs[1])); return 0; }\n";
+        let once = fmt(src);
+        assert!(
+            once.contains("fn add(a: Int, /* second */ b: Int)"),
+            "{once}"
+        );
+        assert!(once.contains("return a + /* lhs */ b;"), "{once}");
+        assert!(once.contains("[1, /* two */ 2]"), "{once}");
+        assert!(once.contains("f\"v={/* hole */ xs[1]}\""), "{once}");
+        assert!(once.contains("add(xs[0], // first\n"), "{once}");
         assert_eq!(fmt(&once), once);
     }
 
