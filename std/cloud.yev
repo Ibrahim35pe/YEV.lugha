@@ -23,12 +23,25 @@
 // Closure14: mTLS client certificates (cloud_set_mtls /
 // cloud_set_client_cert / cloud_client_from_url_mtls) on
 // both the one-shot and pooled paths; an incomplete
-// cert/key pair is refused by name. HTTP/2 in this client
-// remains the named remainder (https.yev owns h2).
+// cert/key pair is refused by name. Closure16: HTTP/2 in
+// this client, opt-in via cloud_set_http2 -- ALPN offers
+// h2 first and falls back to HTTP/1.1. Closure17: with
+// keep-alive on, an h2-negotiated connection is pooled
+// and reused across requests (pool_opened/pool_reused
+// count it, a stale pooled connection is retried once
+// for idempotent methods, GOAWAY drops the pool);
+// without keep-alive an h2 request still uses one
+// connection and closes it. Closure18: when the peer
+// declines h2 (http/1.1 or no ALPN), HTTP/1.1 is spoken
+// on the already-open connection as the pooled
+// connection and the decline is remembered
+// (h2_declined), so no request reconnects just to fall
+// back; cloud_set_http2 re-offers h2.
 
 import "hash.yev";
 import "http.yev";
 import "tls.yev";
+import "https.yev";
 
 struct CloudClient {
     host: String,
@@ -54,13 +67,35 @@ struct CloudClient {
     // connect time, never silently sent without identity.
     client_cert_pem: String,
     client_key_pem: String,
+    // Closure16 HTTP/2: opt-in via cloud_set_http2.
+    // prefer_h2 offers ALPN ["h2", "http/1.1"] and speaks
+    // whichever the server negotiates (no ALPN or
+    // http/1.1 keeps the HTTP/1.1 path); last_alpn records
+    // what the last cloud_request/cloud_request_full
+    // negotiated ("" before any, or plain HTTP).
+    prefer_h2: Bool,
+    last_alpn: String,
     keep_alive: Bool,
     pooled_fd: Int,
     pooled_tls: TlsClient,
     pooled_has_tls: Bool,
     pooled_buffer: String,
     pool_opened: Int,
-    pool_reused: Int
+    pool_reused: Int,
+    // Closure17 pooled HTTP/2 connection (keep-alive +
+    // prefer_h2 + negotiated h2 only).
+    pooled_h2: Http2Conn,
+    pooled_has_h2: Bool,
+    // Closure18: the peer negotiated http/1.1 (or no
+    // ALPN) when h2 was offered. Remembered so later
+    // requests go straight to the pooled HTTP/1.1 path
+    // instead of re-offering h2 and reconnecting;
+    // cloud_set_http2 resets it. pooled_fresh marks a
+    // pooled connection that has not carried a request
+    // yet (the ALPN-fallback connection), so its first
+    // use is not counted as a reuse.
+    h2_declined: Bool,
+    pooled_fresh: Bool
 }
 struct CloudResponse {
     ok: Bool,
@@ -104,6 +139,12 @@ fn cloud_empty_tls() -> TlsClient {
         ems: false, session_id_bytes: []
     };
 }
+// Inert Http2Conn placeholder (fd -1, closed; the
+// preface send fails and closes it, never sent on).
+fn cloud_empty_h2() -> Http2Conn {
+    return http2_conn_start(0 - 1, false,
+        cloud_empty_tls(), true, http2_config());
+}
 fn cloud_client_new(host: &String, port: Int) -> CloudClient {
     return CloudClient {
         host: cloud_copy(host), port: port, base_path: "",
@@ -112,9 +153,12 @@ fn cloud_client_new(host: &String, port: Int) -> CloudClient {
         requests: 0, retries: 0, timeout_ms: 30000,
         use_tls: false, ca_pem: "", server_name: "",
         client_cert_pem: "", client_key_pem: "",
+        prefer_h2: false, last_alpn: "",
         keep_alive: false, pooled_fd: 0 - 1,
         pooled_tls: cloud_empty_tls(), pooled_has_tls: false,
-        pooled_buffer: "", pool_opened: 0, pool_reused: 0
+        pooled_buffer: "", pool_opened: 0, pool_reused: 0,
+        pooled_h2: cloud_empty_h2(), pooled_has_h2: false,
+        h2_declined: false, pooled_fresh: false
     };
 }
 // Configure credentials and retry policy. max_retries is clamped
@@ -1004,7 +1048,10 @@ struct CloudAttemptEx {
     body: String,
     error: String,
     header_names: List<String>,
-    header_values: List<String>
+    header_values: List<String>,
+    // Negotiated ALPN for this attempt (closure16):
+    // "h2", "http/1.1", or "" (plain HTTP / no ALPN).
+    alpn: String
 }
 fn cloud_copy_strings(list: &List<String>) -> List<String> {
     var out: List<String> = [];
@@ -1037,12 +1084,14 @@ fn cloud_attempt_ex(client: &CloudClient, method: &String,
     // cloud_request / cloud_request_full.
     var fd = 0 - 1;
     var tls_conn = cloud_empty_tls();
+    var negotiated = "";
+    var tls_name = "";
     if client.use_tls {
         if client.ca_pem.len() == 0 {
             return CloudAttemptEx {
                 status: 0, body: "",
                 error: "tls ca_pem not configured (verification is mandatory)",
-                header_names: [], header_values: []
+                header_names: [], header_values: [], alpn: ""
             };
         }
         let cert_problem = cloud_client_cert_problem(client);
@@ -1050,11 +1099,12 @@ fn cloud_attempt_ex(client: &CloudClient, method: &String,
             return CloudAttemptEx {
                 status: 0, body: "",
                 error: cert_problem,
-                header_names: [], header_values: []
+                header_names: [], header_values: [], alpn: ""
             };
         }
         var name = cloud_copy(&client.server_name);
         if name.len() == 0 { name = cloud_copy(&client.host); }
+        tls_name = cloud_copy(&name);
         var config = cloud_tls_config(client);
         var result = tls_connect_config(&client.host,
             client.port, &name, &config);
@@ -1064,17 +1114,29 @@ fn cloud_attempt_ex(client: &CloudClient, method: &String,
                 return CloudAttemptEx {
                     status: 0, body: "",
                     error: "tls connect failed: " + reason,
-                    header_names: [], header_values: []
+                    header_names: [], header_values: [], alpn: ""
                 };
             }
         };
         fd = tls_conn.fd;
+        negotiated = tls_negotiated_alpn(&tls_conn);
+        if negotiated.len() > 0 && &negotiated != &"h2"
+            && &negotiated != &"http/1.1" {
+            tls_close(&mut tls_conn);
+            return CloudAttemptEx {
+                status: 0, body: "",
+                error: "unsupported negotiated ALPN: "
+                    + cloud_copy(&negotiated),
+                header_names: [], header_values: [],
+                alpn: cloud_copy(&negotiated)
+            };
+        }
     } else {
         fd = tcp_connect(&client.host, client.port);
         if fd < 0 {
             return CloudAttemptEx {
                 status: 0, body: "", error: "connect failed",
-                header_names: [], header_values: []
+                header_names: [], header_values: [], alpn: ""
             };
         }
     }
@@ -1128,6 +1190,46 @@ fn cloud_attempt_ex(client: &CloudClient, method: &String,
                                 request.len());
         }
     }
+    if client.use_tls && &negotiated == &"h2" {
+        // Closure16: speak HTTP/2 on this connection via
+        // https.yev; it consumes and closes it. The raw
+        // response it returns parses exactly like HTTP/1.1.
+        var h2_conn = tls_conn;
+        tls_conn = cloud_empty_tls();
+        let h2_result = https_request_via_h2(h2_conn,
+                                             &tls_name,
+                                             &request);
+        let raw_h2 = match h2_result {
+            Ok(raw_response) => raw_response,
+            Err(reason) => {
+                return CloudAttemptEx {
+                    status: 0, body: "",
+                    error: "http/2 request failed: " + reason,
+                    header_names: [], header_values: [],
+                    alpn: cloud_copy(&negotiated)
+                };
+            }
+        };
+        let status_h2 = cloud_response_status(&raw_h2);
+        if status_h2 == 0 {
+            return CloudAttemptEx {
+                status: 0, body: "",
+                error: "malformed response",
+                header_names: [], header_values: [],
+                alpn: cloud_copy(&negotiated)
+            };
+        }
+        var names_h2: List<String> = [];
+        var values_h2: List<String> = [];
+        cloud_parse_headers(&raw_h2, &mut names_h2,
+                            &mut values_h2);
+        return CloudAttemptEx {
+            status: status_h2,
+            body: cloud_response_body(&raw_h2),
+            error: "", header_names: names_h2,
+            header_values: values_h2, alpn: cloud_copy(&negotiated)
+        };
+    }
     var sent = false;
     if client.use_tls {
         sent = tls_send(&mut tls_conn, &request);
@@ -1142,7 +1244,7 @@ fn cloud_attempt_ex(client: &CloudClient, method: &String,
         }
         return CloudAttemptEx {
             status: 0, body: "", error: "send failed",
-            header_names: [], header_values: []
+            header_names: [], header_values: [], alpn: cloud_copy(&negotiated)
         };
     }
     var chunks: List<String> = [];
@@ -1179,14 +1281,14 @@ fn cloud_attempt_ex(client: &CloudClient, method: &String,
         }
         return CloudAttemptEx {
             status: 0, body: "", error: empty_error,
-            header_names: [], header_values: []
+            header_names: [], header_values: [], alpn: cloud_copy(&negotiated)
         };
     }
     let status = cloud_response_status(&raw);
     if status == 0 {
         return CloudAttemptEx {
             status: 0, body: "", error: "malformed response",
-            header_names: [], header_values: []
+            header_names: [], header_values: [], alpn: cloud_copy(&negotiated)
         };
     }
     var names: List<String> = [];
@@ -1194,7 +1296,7 @@ fn cloud_attempt_ex(client: &CloudClient, method: &String,
     cloud_parse_headers(&raw, &mut names, &mut values);
     return CloudAttemptEx {
         status: status, body: cloud_response_body(&raw),
-        error: "", header_names: names, header_values: values
+        error: "", header_names: names, header_values: values, alpn: cloud_copy(&negotiated)
     };
 }
 // Resolve a redirect Location against this client. Returns the
@@ -2112,11 +2214,36 @@ fn cloud_client_cert_problem(client: &CloudClient) -> String {
 fn cloud_tls_config(client: &CloudClient) -> TlsClientConfig {
     var config = tls_client_config(&client.ca_pem,
                                    &"http/1.1");
+    if client.prefer_h2 {
+        // Closure16: offer HTTP/2 first, HTTP/1.1 as the
+        // fallback; the negotiated protocol decides the
+        // transport, never a guess.
+        config.alpn_list = ["h2", "http/1.1"];
+    }
     config.client_cert_pem =
         cloud_copy(&client.client_cert_pem);
     config.client_key_pem =
         cloud_copy(&client.client_key_pem);
     return config;
+}
+// Opt in to HTTP/2 (closure16 stage 8): TLS requests
+// offer ALPN ["h2", "http/1.1"] and speak whichever the
+// server negotiates; a server negotiating neither (or
+// http/1.1) gets the existing HTTP/1.1 path, and any
+// other negotiated protocol is refused by name. The mTLS
+// identity and mandatory CA verification apply on both
+// transports. With keep-alive on, an h2 connection is
+// pooled and reused (closure17); without it, one
+// connection per h2 request. Switching drops any
+// pooled connection. Plain-HTTP clients are
+// unaffected (h2c is not offered).
+fn cloud_set_http2(client: &mut CloudClient,
+                   enabled: Bool) -> Unit {
+    cloud_close_pool(client);
+    client.prefer_h2 = enabled;
+    // Re-enabling h2 re-offers it: a peer that declined
+    // before may have been upgraded since.
+    client.h2_declined = false;
 }
 // Set (or, with both empty, clear) the mTLS identity.
 // Returns false and changes nothing when exactly one PEM
@@ -2228,6 +2355,11 @@ fn cloud_set_keep_alive(client: &mut CloudClient,
 }
 // Close and forget any pooled connection (plain or TLS).
 fn cloud_close_pool(client: &mut CloudClient) -> Unit {
+    if client.pooled_has_h2 {
+        http2_conn_close(&mut client.pooled_h2);
+        client.pooled_has_h2 = false;
+        client.pooled_h2 = cloud_empty_h2();
+    }
     if client.pooled_has_tls {
         tls_close(&mut client.pooled_tls);
         client.pooled_has_tls = false;
@@ -2238,6 +2370,7 @@ fn cloud_close_pool(client: &mut CloudClient) -> Unit {
         client.pooled_fd = 0 - 1;
     }
     client.pooled_buffer = "";
+    client.pooled_fresh = false;
 }
 fn cloud_method_idempotent(method: &String) -> Bool {
     return method == &"GET" || method == &"HEAD"
@@ -2317,6 +2450,277 @@ fn cloud_pool_connect(client: &mut CloudClient) -> String {
     client.pool_opened = client.pool_opened + 1;
     return "";
 }
+// Closure17 stage 8: pooled HTTP/2 attempt. The
+// connection is opened on demand (TLS + ALPN through
+// the same cloud_tls_config, so mandatory CA
+// verification and the mTLS identity apply), kept in
+// the pool when the server negotiates h2, and reused
+// for later requests -- pool_opened/pool_reused count
+// h2 connections exactly like HTTP/1.1 ones. A server
+// negotiating http/1.1 (or no ALPN) falls back to the
+// one-shot HTTP/1.1 attempt; any other ALPN is refused
+// by name. A pooled connection the peer dropped
+// (closed/GOAWAY before the request, or a failed
+// request on a reused connection) is replaced, with a
+// single fresh retry for idempotent methods only -- a
+// non-idempotent request is never replayed. Requests
+// are sequential on the pooled connection (no
+// concurrent multiplexing from this client).
+fn cloud_h2_pooled_attempt(client: &mut CloudClient,
+        method: &String, path: &String,
+        body: &String, headers: &List<CloudHeader>,
+        content_type: &String) -> CloudAttemptEx {
+    var stale_retried = false;
+    loop {
+        if client.pooled_has_h2
+            && (client.pooled_h2.closed
+                || client.pooled_h2.goaway_received) {
+            http2_conn_close(&mut client.pooled_h2);
+            client.pooled_has_h2 = false;
+            client.pooled_h2 = cloud_empty_h2();
+        }
+        var reused = false;
+        if client.pooled_has_h2 {
+            reused = true;
+            client.pool_reused = client.pool_reused + 1;
+        } else {
+            if client.ca_pem.len() == 0 {
+                return CloudAttemptEx {
+                    status: 0, body: "",
+                    error: "tls ca_pem not configured (verification is mandatory)",
+                    header_names: [], header_values: [],
+                    alpn: ""
+                };
+            }
+            let cert_problem =
+                cloud_client_cert_problem(client);
+            if cert_problem.len() > 0 {
+                return CloudAttemptEx {
+                    status: 0, body: "",
+                    error: cert_problem,
+                    header_names: [], header_values: [],
+                    alpn: ""
+                };
+            }
+            var name = cloud_copy(&client.server_name);
+            if name.len() == 0 {
+                name = cloud_copy(&client.host);
+            }
+            var config = cloud_tls_config(client);
+            var result = tls_connect_config(&client.host,
+                client.port, &name, &config);
+            var conn = match result {
+                Ok(connected) => connected,
+                Err(reason) => {
+                    return CloudAttemptEx {
+                        status: 0, body: "",
+                        error: "tls connect failed: "
+                            + reason,
+                        header_names: [],
+                        header_values: [], alpn: ""
+                    };
+                }
+            };
+            let negotiated = tls_negotiated_alpn(&conn);
+            if &negotiated != &"h2" {
+                if negotiated.len() == 0
+                    || &negotiated == &"http/1.1" {
+                    // Closure18 ALPN fallback on the
+                    // already-open connection: speak
+                    // HTTP/1.1 on it as the pooled
+                    // connection instead of closing and
+                    // reconnecting (the batch-17
+                    // remainder), and remember the peer
+                    // declined h2 so later requests use
+                    // the pooled HTTP/1.1 path directly.
+                    if client.timeout_ms > 0 {
+                        tcp_set_timeout(conn.fd,
+                            client.timeout_ms);
+                    }
+                    client.pooled_tls = conn;
+                    client.pooled_has_tls = true;
+                    client.pooled_fresh = true;
+                    client.pool_opened =
+                        client.pool_opened + 1;
+                    client.h2_declined = true;
+                    client.last_alpn =
+                        cloud_copy(&negotiated);
+                    return cloud_attempt_mut(client,
+                        method, path, body, headers,
+                        content_type);
+                } else {
+                    tls_close(&mut conn);
+                    return CloudAttemptEx {
+                        status: 0, body: "",
+                        error: "unsupported negotiated ALPN: "
+                            + cloud_copy(&negotiated),
+                        header_names: [], header_values: [],
+                        alpn: cloud_copy(&negotiated)
+                    };
+                }
+            } else {
+                if client.timeout_ms > 0 {
+                    tcp_set_timeout(conn.fd,
+                                    client.timeout_ms);
+                }
+                var h2_config = http2_config();
+                h2_config.max_body_size = 33554432;
+                if client.timeout_ms > 0 {
+                    h2_config.timeout_ms = client.timeout_ms;
+                }
+                let fd = conn.fd;
+                var h2 = http2_conn_start(fd, true, conn,
+                                          true, h2_config);
+                if h2.closed {
+                    let problem = cloud_copy(&h2.error);
+                    http2_conn_close(&mut h2);
+                    return CloudAttemptEx {
+                        status: 0, body: "",
+                        error: "http/2 connection failed: "
+                            + problem,
+                        header_names: [], header_values: [],
+                        alpn: "h2"
+                    };
+                }
+                client.pooled_h2 = h2;
+                client.pooled_has_h2 = true;
+                client.pool_opened = client.pool_opened + 1;
+            }
+        }
+        // Request headers mirroring cloud_build_request
+        // (authority, api key, HMAC signing, content
+        // type) plus the caller's headers; connection-
+        // specific headers have no HTTP/2 form.
+        var authority = "";
+        if client.host.contains(&":") {
+            authority = "[" + &client.host + "]";
+        } else {
+            authority = cloud_copy(&client.host);
+        }
+        authority += ":";
+        authority += to_string(client.port);
+        var h2_headers: List<Http2Header> = [];
+        if client.api_key.len() > 0 {
+            h2_headers.push(http2_header_never_indexed(
+                &"x-api-key", &client.api_key));
+        }
+        if client.secret.len() > 0 {
+            let timestamp = time_ms();
+            h2_headers.push(http2_header(
+                &"x-yev-timestamp",
+                &to_string(timestamp)));
+            h2_headers.push(http2_header_never_indexed(
+                &"x-yev-signature",
+                &("sha256=" + cloud_sign(&client.secret,
+                    method, path, timestamp, body))));
+        }
+        var i = 0;
+        while i < headers.len() {
+            let lower = cloud_lower_ascii(
+                &headers[i].name);
+            if &lower != &"host"
+                && &lower != &"content-length"
+                && &lower != &"connection"
+                && &lower != &"transfer-encoding"
+                && &lower != &"keep-alive"
+                && &lower != &"proxy-connection"
+                && &lower != &"upgrade"
+                && &lower != &"te" {
+                if &lower == &"authorization"
+                    || &lower == &"cookie" {
+                    h2_headers.push(
+                        http2_header_never_indexed(
+                            &lower, &headers[i].value));
+                } else {
+                    h2_headers.push(http2_header(
+                        &lower, &headers[i].value));
+                }
+            }
+            i = i + 1;
+        }
+        if content_type.len() > 0 {
+            h2_headers.push(http2_header(
+                &"content-type", content_type));
+        } else if body.len() > 0
+            || method == &"POST" || method == &"PUT"
+            || method == &"PATCH" {
+            h2_headers.push(http2_header(
+                &"content-type",
+                &"application/octet-stream"));
+        }
+        var result = http2_client_request(
+            &mut client.pooled_h2, method, &"https", path,
+            &authority, &h2_headers, body);
+        var resp_status = 0;
+        var resp_body = "";
+        var resp_headers: List<Http2Header> = [];
+        var resp_error = "";
+        match result {
+            Ok(got) => {
+                resp_status = got.status;
+                resp_body = cloud_copy(&got.body);
+                var hi = 0;
+                while hi < got.headers.len() {
+                    resp_headers.push(http2_clone_header(
+                        &got.headers[hi]));
+                    hi = hi + 1;
+                }
+            },
+            Err(reason) => {
+                resp_error = cloud_copy(&reason);
+            }
+        };
+        if resp_error.len() > 0 {
+            http2_conn_close(&mut client.pooled_h2);
+            client.pooled_has_h2 = false;
+            client.pooled_h2 = cloud_empty_h2();
+            if reused && !stale_retried
+                && cloud_method_idempotent(method) {
+                stale_retried = true;
+                continue;
+            }
+            return CloudAttemptEx {
+                status: 0, body: "",
+                error: "http/2 request failed: "
+                    + resp_error,
+                header_names: [], header_values: [],
+                alpn: "h2"
+            };
+        }
+        if client.pooled_h2.closed
+            || client.pooled_h2.goaway_received {
+            // The peer is shutting the connection down;
+            // this response stands, the next request
+            // opens a fresh connection.
+            http2_conn_close(&mut client.pooled_h2);
+            client.pooled_has_h2 = false;
+            client.pooled_h2 = cloud_empty_h2();
+        }
+        var names: List<String> = [];
+        var values: List<String> = [];
+        i = 0;
+        while i < resp_headers.len() {
+            let hname = cloud_copy(&resp_headers[i].name);
+            if hname.len() > 0
+                && hname.byte_at(0) != 58 {
+                names.push(cloud_copy(&hname));
+                values.push(cloud_copy(
+                    &resp_headers[i].value));
+            }
+            i = i + 1;
+        }
+        return CloudAttemptEx {
+            status: resp_status,
+            body: resp_body,
+            error: "", header_names: names,
+            header_values: values, alpn: "h2"
+        };
+    }
+    return CloudAttemptEx {
+        status: 0, body: "", error: "unreachable",
+        header_names: [], header_values: [], alpn: ""
+    };
+}
 // One attempt over the pooled connection (opened on demand,
 // reused when keep_alive, closed after use otherwise). A
 // pooled connection the peer silently dropped is retried once
@@ -2328,6 +2732,28 @@ fn cloud_attempt_mut(client: &mut CloudClient,
                      body: &String,
                      headers: &List<CloudHeader>,
                      content_type: &String) -> CloudAttemptEx {
+    if client.use_tls && client.prefer_h2
+        && !client.h2_declined {
+        // Closure16/17: h2 with keep-alive pools and
+        // reuses the h2 connection; without keep-alive
+        // it is one connection per request, never the
+        // HTTP/1.1 pool, so an h2-negotiated connection
+        // is never reused as HTTP/1.1. Record what
+        // actually negotiated.
+        if client.keep_alive {
+            let hop = cloud_h2_pooled_attempt(client,
+                method, path, body, headers,
+                content_type);
+            client.last_alpn = cloud_copy(&hop.alpn);
+            return hop;
+        }
+        cloud_close_pool(client);
+        let hop = cloud_attempt_ex(client, method, path,
+                                   body, headers,
+                                   content_type);
+        client.last_alpn = cloud_copy(&hop.alpn);
+        return hop;
+    }
     var request = cloud_build_request(client, method, path,
                                       body, time_ms());
     if headers.len() > 0 || content_type.len() > 0 {
@@ -2367,14 +2793,18 @@ fn cloud_attempt_mut(client: &mut CloudClient,
         if !client.use_tls && client.pooled_fd >= 0 {
             reused = true;
         }
-        if reused {
+        if reused && client.pooled_fresh {
+            // First request on the ALPN-fallback
+            // connection: an open, not a reuse.
+            client.pooled_fresh = false;
+        } else if reused {
             client.pool_reused = client.pool_reused + 1;
         } else {
             let problem = cloud_pool_connect(client);
             if problem.len() > 0 {
                 return CloudAttemptEx {
                     status: 0, body: "", error: problem,
-                    header_names: [], header_values: []
+                    header_names: [], header_values: [], alpn: ""
                 };
             }
         }
@@ -2394,7 +2824,7 @@ fn cloud_attempt_mut(client: &mut CloudClient,
             }
             return CloudAttemptEx {
                 status: 0, body: "", error: "send failed",
-                header_names: [], header_values: []
+                header_names: [], header_values: [], alpn: ""
             };
         }
         var raw = cloud_copy(&client.pooled_buffer);
@@ -2446,7 +2876,7 @@ fn cloud_attempt_mut(client: &mut CloudClient,
             }
             return CloudAttemptEx {
                 status: 0, body: "", error: empty_error,
-                header_names: [], header_values: []
+                header_names: [], header_values: [], alpn: ""
             };
         }
         let status = cloud_response_status(&raw);
@@ -2455,7 +2885,7 @@ fn cloud_attempt_mut(client: &mut CloudClient,
             return CloudAttemptEx {
                 status: 0, body: "",
                 error: "malformed response",
-                header_names: [], header_values: []
+                header_names: [], header_values: [], alpn: ""
             };
         }
         var response_raw = cloud_copy(&raw);
@@ -2480,12 +2910,12 @@ fn cloud_attempt_mut(client: &mut CloudClient,
             status: status,
             body: cloud_response_body(&response_raw),
             error: "", header_names: names,
-            header_values: values
+            header_values: values, alpn: cloud_copy(&client.last_alpn)
         };
     }
     return CloudAttemptEx {
         status: 0, body: "", error: "unreachable",
-        header_names: [], header_values: []
+        header_names: [], header_values: [], alpn: ""
     };
 }
 

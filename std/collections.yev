@@ -1860,44 +1860,38 @@ fn compare_floats(a: &Float, b: &Float) -> Ordering {
     }
     return Ordering::Equal;
 }
-// Effect: IEEE 754 totalOrder as far as the language can
-// observe it (no float bitcast exists, so NaN sign/payload are
-// unobservable and every NaN is treated as +NaN):
-// -inf < negative finite < -0.0 < +0.0 < positive finite
-// < +inf < NaN. Errors: none. Cost: O(1).
+// Effect: IEEE 754 totalOrder, including NaN sign/payload
+// (observable since closure15 through float_bits):
+// -NaN < -inf < negative finite < -0.0 < +0.0 < positive
+// finite < +inf < +NaN. Errors: none. Cost: O(1).
 fn compare_floats_total(a: &Float, b: &Float) -> Ordering {
-    let a_nan = a != a;
-    let b_nan = b != b;
-    if a_nan && b_nan {
+    let a_bits = float_bits(a);
+    let b_bits = float_bits(b);
+    if a_bits == b_bits {
         return Ordering::Equal;
     }
-    if a_nan {
-        return Ordering::Greater;
-    }
-    if b_nan {
+    let a_neg = a_bits < 0;
+    let b_neg = b_bits < 0;
+    if a_neg && !b_neg {
         return Ordering::Less;
     }
-    if a < b {
-        return Ordering::Less;
-    }
-    if a > b {
+    if b_neg && !a_neg {
         return Ordering::Greater;
     }
-    // Numerically equal: only -0.0 vs +0.0 can differ, seen
-    // through the sign of the reciprocal.
-    if a == 0.0 {
-        let a_neg = 1.0 / a < 0.0;
-        let b_neg = 1.0 / b < 0.0;
-        if a_neg && !b_neg {
-            return Ordering::Less;
-        }
-        if !a_neg && b_neg {
+    let mask = 9223372036854775807;
+    let a_mag = a_bits & mask;
+    let b_mag = b_bits & mask;
+    if a_mag < b_mag {
+        if a_neg {
             return Ordering::Greater;
         }
+        return Ordering::Less;
     }
-    return Ordering::Equal;
+    if a_neg {
+        return Ordering::Less;
+    }
+    return Ordering::Greater;
 }
-
 // Hashable: types usable by distinct_hashed. Contract: equal
 // values (==) must produce equal hash_value; unequal values
 // may collide. The value is not stable across versions and
@@ -1941,8 +1935,9 @@ impl Hashable for Bool {
         return 1237;
     }
 }
-// No Hashable for Float: without a float bitcast, equal
-// floats at extreme magnitudes cannot be hashed reliably.
+// No Hashable for Float: equal floats must hash equally,
+// but -0.0 == +0.0 with different bit patterns, so a
+// bit-pattern hash would break the contract.
 // distinct (equality) and distinct_floats_total cover Float.
 
 // ---------- Generic Map<K, V> (spec Map type) ----------

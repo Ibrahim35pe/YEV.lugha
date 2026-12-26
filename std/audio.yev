@@ -4161,6 +4161,24 @@ fn audio_flac_apodization_window(kind: Int, i: Int,
 fn audio_flac_plan_subframe_windows(
         samples: &List<Int>, bps: Int,
         search: Bool) -> AudioFlacPlan {
+    return audio_flac_plan_subframe_mode(
+        samples, bps, if search { 1 } else { 0 });
+}
+
+// Planning modes: 0 = Hann window only (the original
+// LPC encoder), 1 = apodization search (batch 14: every
+// window, orders 1..12/16/20/24/32, precision 15),
+// 2 = exhaustive candidates (batch 15): Hann /
+// Blackman-Harris / Tukey / Gaussian windows, orders
+// 1..12/14/16/18/20/24/28/32, and coefficient
+// precisions 15/12/10/8 at orders >= 16. The exhaustive
+// encoder seeds with the mode-1 stream, so the result
+// is never larger than apodization by construction;
+// the candidate set is pruned because the full cross
+// product took minutes per 8k-sample signal here.
+fn audio_flac_plan_subframe_mode(
+        samples: &List<Int>, bps: Int,
+        mode: Int) -> AudioFlacPlan {
     let n = samples.len();
     var best = AudioFlacPlan {
         kind: 1, order: 0, wasted: 0, precision: 0,
@@ -4237,13 +4255,15 @@ fn audio_flac_plan_subframe_windows(
     if max_order >= n {
         max_order = n - 1;
     }
-    var window_count = 1;
-    if search {
-        window_count = audio_flac_apodization_windows()
-            .len();
+    var window_kinds: List<Int> = [0];
+    if mode == 1 {
+        window_kinds = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    } else if mode >= 2 {
+        window_kinds = [0, 3, 6, 9];
     }
-    var window_kind = 0;
-    while window_kind < window_count {
+    var window_index = 0;
+    while window_index < window_kinds.len() {
+    let window_kind = window_kinds[window_index];
     if max_order >= 1 {
         var windowed: List<Float> = [];
         i = 0;
@@ -4296,9 +4316,26 @@ fn audio_flac_plan_subframe_windows(
                     error = error * (1.0 - lambda * lambda);
                     // Quantise at 15-bit precision (the
                     // FLAC maximum); lower precisions save
-                    // only order*(15-p) header bits.
+                    // only order*(15-p) header bits, which
+                    // the exhaustive mode (batch 15) also
+                    // searches, along with every order.
                     var precisions: List<Int> = [15];
-                    if order > 12 && order != 16
+                    if mode >= 2 {
+                        // Exhaustive order set (batch 15):
+                        // 1..12, then even steps to 32.
+                        // Precisions below 15 only at
+                        // orders >= 16, where the header
+                        // saving can repay coarser
+                        // coefficients.
+                        if order > 12 && order != 14
+                            && order != 16 && order != 18
+                            && order != 20 && order != 24
+                            && order != 28 && order != 32 {
+                            precisions = [];
+                        } else if order >= 16 {
+                            precisions = [15, 12, 10, 8];
+                        }
+                    } else if order > 12 && order != 16
                         && order != 20 && order != 24
                         && order != 32 {
                         precisions = [];
@@ -4396,7 +4433,7 @@ fn audio_flac_plan_subframe_windows(
             }
         }
     }
-    window_kind = window_kind + 1;
+    window_index = window_index + 1;
     }
     return best;
 }
@@ -4473,14 +4510,26 @@ fn audio_flac_write_plan(bw: &mut AudioBitWriter,
 fn audio_flac_encode_parts_mode(buf: &AudioBuffer,
                                 search: Bool)
         -> List<String> {
+    return audio_flac_encode_parts_block(
+        buf, if search { 1 } else { 0 }, 4096);
+}
+
+// Encode parts at a chosen planning mode and block
+// size (batch 15 exhaustive search). The frame header
+// writes the block size explicitly (code 7 + 16-bit
+// count-1), so any block size up to 65535 is legal.
+fn audio_flac_encode_parts_block(buf: &AudioBuffer,
+                                 mode: Int,
+                                 blocksize: Int)
+        -> List<String> {
     var parts: List<String> = [];
     if !audio_is_valid(buf) || buf.channels > 8
-        || buf.sample_rate > 1048575 {
+        || buf.sample_rate > 1048575
+        || blocksize < 16 || blocksize > 65535 {
         var empty: List<String> = [];
         return empty;
     }
     let frames = audio_frames(buf);
-    let blocksize = 4096;
     var frame_pieces: List<String> = [];
     var min_block = blocksize;
     var max_block = 0;
@@ -4548,10 +4597,10 @@ fn audio_flac_encode_parts_mode(buf: &AudioBuffer,
                     }
                     i = i + 1;
                 }
-                let p0 = audio_flac_plan_subframe_windows(
-                    &s0, b0, search);
-                let p1 = audio_flac_plan_subframe_windows(
-                    &s1, b1, search);
+                let p0 = audio_flac_plan_subframe_mode(
+                    &s0, b0, mode);
+                let p1 = audio_flac_plan_subframe_mode(
+                    &s1, b1, mode);
                 if p0.bits + p1.bits < best_bits {
                     best_bits = p0.bits + p1.bits;
                     assignment = cand;
@@ -4567,8 +4616,8 @@ fn audio_flac_encode_parts_mode(buf: &AudioBuffer,
                 plan_samples.push(channels_data[ch]);
                 plan_bps.push(16);
                 plans.push(
-                    audio_flac_plan_subframe_windows(
-                        &channels_data[ch], 16, search));
+                    audio_flac_plan_subframe_mode(
+                        &channels_data[ch], 16, mode));
                 ch = ch + 1;
             }
         }
@@ -4677,6 +4726,52 @@ fn audio_flac_encode_lpc(buf: &AudioBuffer) -> String {
 fn audio_flac_encode_lpc_apodization(
         buf: &AudioBuffer) -> String {
     return audio_flac_encode_lpc_mode(buf, true);
+}
+
+// Exhaustive FLAC search (batch 15): seeds with the
+// apodization stream, then tries block sizes
+// 512/1024/2048/8192/16384 with the mode-2 candidate
+// set (4 windows, expanded order set, precision search
+// at high orders), keeping the smallest stream — never
+// larger than audio_flac_encode_lpc_apodization by
+// construction. Opt-in and slow. Invalid buffers
+// encode as "".
+fn audio_flac_exhaustive_blocksizes() -> List<Int> {
+    return [4096, 512, 1024, 2048, 8192, 16384];
+}
+
+fn audio_flac_encode_exhaustive(
+        buf: &AudioBuffer) -> String {
+    // Seed with the apodization stream: the guarantee
+    // holds by construction, and the 4096 candidate
+    // (already covered by it) is skipped below.
+    var best = audio_flac_encode_lpc_apodization(buf);
+    let blocksizes = audio_flac_exhaustive_blocksizes();
+    var bi = 0;
+    while bi < blocksizes.len() {
+        if blocksizes[bi] == 4096 {
+            bi = bi + 1;
+            continue;
+        }
+        let parts = audio_flac_encode_parts_block(
+            buf, 2, blocksizes[bi]);
+        if parts.len() > 0 {
+            var pieces: List<String> = ["fLaC"];
+            var i = 0;
+            while i < parts.len() {
+                pieces.push(parts[i].slice(
+                    0, parts[i].len()));
+                i = i + 1;
+            }
+            let encoded = audio_join_pieces(pieces);
+            if best.len() == 0
+                || encoded.len() < best.len() {
+                best = encoded;
+            }
+        }
+        bi = bi + 1;
+    }
+    return best;
 }
 
 // The 16 STREAMINFO MD5 bytes, or [] when absent.
@@ -4862,8 +4957,16 @@ fn audio_ogg_page(packet: &String, header_type: Int,
 // samples. Invalid buffers encode as "".
 fn audio_flac_encode_ogg_mode(buf: &AudioBuffer,
                               search: Bool) -> String {
-    let parts = audio_flac_encode_parts_mode(
-        buf, search);
+    return audio_flac_encode_ogg_parts(
+        buf,
+        audio_flac_encode_parts_mode(buf, search),
+        4096);
+}
+
+fn audio_flac_encode_ogg_parts(buf: &AudioBuffer,
+                               parts: List<String>,
+                               blocksize: Int)
+        -> String {
     if parts.len() == 0 {
         return "";
     }
@@ -4894,9 +4997,9 @@ fn audio_flac_encode_ogg_mode(buf: &AudioBuffer,
     var granule = 0;
     var i = 1;
     while i < parts.len() {
-        // Frames are 4096 samples except the last.
+        // Frames are `blocksize` samples except the last.
         if i < parts.len() - 1 {
-            granule = granule + 4096;
+            granule = granule + blocksize;
         } else {
             granule = frames_total;
         }
@@ -4921,6 +5024,34 @@ fn audio_flac_encode_ogg(buf: &AudioBuffer) -> String {
 fn audio_flac_encode_ogg_apodization(
         buf: &AudioBuffer) -> String {
     return audio_flac_encode_ogg_mode(buf, true);
+}
+
+// Ogg-FLAC with the exhaustive search (batch 15):
+// smallest stream over the same block sizes, never
+// larger than the apodization Ogg stream.
+fn audio_flac_encode_ogg_exhaustive(
+        buf: &AudioBuffer) -> String {
+    var best = audio_flac_encode_ogg_apodization(buf);
+    let blocksizes = audio_flac_exhaustive_blocksizes();
+    var bi = 0;
+    while bi < blocksizes.len() {
+        if blocksizes[bi] == 4096 {
+            bi = bi + 1;
+            continue;
+        }
+        let encoded = audio_flac_encode_ogg_parts(
+            buf,
+            audio_flac_encode_parts_block(
+                buf, 2, blocksizes[bi]),
+            blocksizes[bi]);
+        if encoded.len() > 0
+            && (best.len() == 0
+                || encoded.len() < best.len()) {
+            best = encoded;
+        }
+        bi = bi + 1;
+    }
+    return best;
 }
 
 // Ogg-FLAC decode. Verifies page CRCs and a single

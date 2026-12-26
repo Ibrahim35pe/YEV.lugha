@@ -3241,3 +3241,329 @@ fn cc_vfreebusy_parse(text: &String) -> List<CcBusyPeriod> {
     }
     return periods;
 }
+
+// ---------- closure16: EXDATE / RDATE occurrence merge ----------
+// RFC 5545 3.8.5: the recurrence set is RRULE/RDATE minus
+// EXDATE. Merge explicit additions into expanded
+// occurrences, drop exclusions, sort, de-duplicate.
+fn cc16_occurrences_merge(occurrences: &List<Int>,
+                          rdates: &List<Int>,
+                          exdates: &List<Int>)
+    -> List<Int> {
+    var all: List<Int> = [];
+    var i = 0;
+    while i < occurrences.len() {
+        all.push(occurrences[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < rdates.len() {
+        all.push(rdates[i]);
+        i = i + 1;
+    }
+    var kept: List<Int> = [];
+    i = 0;
+    while i < all.len() {
+        var excluded = false;
+        var j = 0;
+        while j < exdates.len() {
+            if exdates[j] == all[i] {
+                excluded = true;
+            }
+            j = j + 1;
+        }
+        if !excluded {
+            kept.push(all[i]);
+        }
+        i = i + 1;
+    }
+    // Insertion sort + dedup (occurrence lists are bounded
+    // by CC_MAX_OCCURRENCES).
+    var a = 1;
+    while a < kept.len() {
+        let v = kept[a];
+        var b = a - 1;
+        while b >= 0 && kept[b] > v {
+            kept[b + 1] = kept[b];
+            b = b - 1;
+        }
+        kept[b + 1] = v;
+        a = a + 1;
+    }
+    var out: List<Int> = [];
+    i = 0;
+    while i < kept.len() {
+        if out.len() == 0 || out[out.len() - 1] != kept[i] {
+            out.push(kept[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- closure17: BYSETPOS (RFC 5545
+// 3.3.10) ----------
+// The RRULE parser refuses BYSETPOS whole ("anything
+// else ... is refused"); the selection semantics now
+// close as the decision layer an expander consumes:
+// within one FREQ period, the BYxxx rules produce a
+// sorted candidate set and BYSETPOS picks positions
+// from it (1 = first, -1 = last, range +-1..366,
+// 0 invalid). cc17_bysetpos_apply takes the period's
+// candidates (any order; sorted and de-duplicated
+// here, as the recurrence set is a set) and the
+// positions, and returns the selected occurrences
+// sorted. A position outside the candidate count
+// selects nothing for that position (RFC: it simply
+// does not occur that period); a structurally invalid
+// position (0 or beyond +-366) refuses the whole
+// selection, reported by cc17_bysetpos_valid so the
+// caller can reject the rule instead of guessing.
+// Remainder stays (2): adapter read/write of the
+// phone databases + device proof only.
+fn cc17_bysetpos_valid(positions: &List<Int>) -> Bool {
+    if positions.len() == 0 {
+        return false;
+    }
+    var i = 0;
+    while i < positions.len() {
+        let p = positions[i];
+        if p == 0 || p > 366 || p < 0 - 366 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn cc17_bysetpos_apply(candidates: &List<Int>,
+                       positions: &List<Int>)
+        -> List<Int> {
+    var empty: List<Int> = [];
+    if !cc17_bysetpos_valid(positions) {
+        return empty;
+    }
+    // Sort + dedup candidates (insertion sort, same
+    // bounded-list discipline as cc16_occurrences_merge).
+    var sorted: List<Int> = [];
+    var i = 0;
+    while i < candidates.len() {
+        sorted.push(candidates[i]);
+        i = i + 1;
+    }
+    var a = 1;
+    while a < sorted.len() {
+        let v = sorted[a];
+        var b = a - 1;
+        while b >= 0 && sorted[b] > v {
+            sorted[b + 1] = sorted[b];
+            b = b - 1;
+        }
+        sorted[b + 1] = v;
+        a = a + 1;
+    }
+    var set: List<Int> = [];
+    i = 0;
+    while i < sorted.len() {
+        if set.len() == 0
+            || set[set.len() - 1] != sorted[i] {
+            set.push(sorted[i]);
+        }
+        i = i + 1;
+    }
+    var picked: List<Int> = [];
+    i = 0;
+    while i < positions.len() {
+        let p = positions[i];
+        var index = p - 1;
+        if p < 0 {
+            index = set.len() + p;
+        }
+        if index >= 0 && index < set.len() {
+            picked.push(set[index]);
+        }
+        i = i + 1;
+    }
+    // Reuse the merge to sort + dedup the selection.
+    var none: List<Int> = [];
+    return cc16_occurrences_merge(&picked, &none, &none);
+}
+// Parse a BYSETPOS value list ("1,-1,3") strictly:
+// empty items, non-digits and out-of-range positions
+// refuse whole (empty result + valid=false via the
+// companion check on the raw text length).
+fn cc17_bysetpos_parse(text: &String) -> List<Int> {
+    var out: List<Int> = [];
+    var ok = text.len() > 0;
+    var i = 0;
+    var start = 0;
+    while ok && i <= text.len() {
+        if i == text.len() || text.byte_at(i) == 44 {
+            if i == start {
+                ok = false;
+            } else {
+                var j = start;
+                var sign = 1;
+                if text.byte_at(j) == 45 {
+                    sign = 0 - 1;
+                    j = j + 1;
+                } else if text.byte_at(j) == 43 {
+                    j = j + 1;
+                }
+                if j >= i {
+                    ok = false;
+                }
+                var value = 0;
+                while ok && j < i {
+                    let d = text.byte_at(j);
+                    if d < 48 || d > 57 {
+                        ok = false;
+                    } else {
+                        value = value * 10 + d - 48;
+                        if value > 366 {
+                            ok = false;
+                        }
+                    }
+                    j = j + 1;
+                }
+                if ok && value == 0 {
+                    ok = false;
+                }
+                if ok {
+                    out.push(sign * value);
+                }
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if !ok {
+        var bad: List<Int> = [];
+        return bad;
+    }
+    return out;
+}
+
+// ---------- closure18: BYHOUR / BYMINUTE /
+// BYSECOND expansion ----------
+// contacts_calendar stays (2): adapter read/write
+// + device proof only. The RRULE parser refused
+// BYHOUR/BYMINUTE/BYSECOND whole (named at the
+// parser); their expansion semantics (RFC 5545
+// 3.3.10: within each day of the recurrence set,
+// the cross product of the listed hours, minutes
+// and seconds, sorted, de-duplicated) close here
+// as a pure function the adapter/parser feeds.
+// Empty lists are refused (empty result): absent
+// BYxxx means "from DTSTART", which only the
+// caller knows, so it must pass that value in.
+
+// Strict comma list of ints in [0, max]; [] on any
+// malformed element (empty, signed, over max,
+// non-digit) -- never a partial list.
+fn cc18_time_list_parse(text: &String, max: Int)
+        -> List<Int> {
+    var out: List<Int> = [];
+    if text.len() == 0 || max < 0 {
+        var bad: List<Int> = [];
+        return bad;
+    }
+    var start = 0;
+    var i = 0;
+    while i <= text.len() {
+        if i == text.len() || text.byte_at(i) == 44 {
+            if i == start {
+                var bad: List<Int> = [];
+                return bad;
+            }
+            var value = 0;
+            var j = start;
+            while j < i {
+                let d = text.byte_at(j);
+                if d < 48 || d > 57 {
+                    var bad: List<Int> = [];
+                    return bad;
+                }
+                value = value * 10 + d - 48;
+                if value > max {
+                    var bad: List<Int> = [];
+                    return bad;
+                }
+                j = j + 1;
+            }
+            out.push(value);
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Sorted unique cross product for one day, as
+// epoch seconds. day_start_sec must be a UTC day
+// boundary the caller computed (timezone is the
+// caller's, as everywhere in this unit). [] when
+// any list is empty or a value is out of range.
+fn cc18_expand_day_seconds(day_start_sec: Int,
+        hours: &List<Int>, minutes: &List<Int>,
+        seconds: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    if hours.len() == 0 || minutes.len() == 0
+        || seconds.len() == 0 {
+        var bad: List<Int> = [];
+        return bad;
+    }
+    var h = 0;
+    while h < hours.len() {
+        if hours[h] < 0 || hours[h] > 23 {
+            var bad: List<Int> = [];
+            return bad;
+        }
+        var m = 0;
+        while m < minutes.len() {
+            if minutes[m] < 0 || minutes[m] > 59 {
+                var bad: List<Int> = [];
+                return bad;
+            }
+            var s = 0;
+            while s < seconds.len() {
+                if seconds[s] < 0 || seconds[s] > 60 {
+                    var bad: List<Int> = [];
+                    return bad;
+                }
+                // Second 60 is the leap second
+                // (RFC 5545 allows it); it lands on
+                // the next minute's :00 in epoch
+                // seconds and de-duplicates there.
+                let at = day_start_sec + hours[h] * 3600
+                    + minutes[m] * 60 + seconds[s];
+                var seen = false;
+                var k = 0;
+                while k < out.len() {
+                    if out[k] == at {
+                        seen = true;
+                    }
+                    k = k + 1;
+                }
+                if !seen {
+                    out.push(at);
+                }
+                s = s + 1;
+            }
+            m = m + 1;
+        }
+        h = h + 1;
+    }
+    // Insertion sort: lists are small (<= 24*60*61
+    // worst case, in practice a handful).
+    var i = 1;
+    while i < out.len() {
+        let v = out[i];
+        var j = i - 1;
+        while j >= 0 && out[j] > v {
+            out[j + 1] = out[j];
+            j = j - 1;
+        }
+        out[j + 1] = v;
+        i = i + 1;
+    }
+    return out;
+}
