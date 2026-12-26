@@ -1,0 +1,15 @@
+// Runnable example for std/time.yev (see docs/std/time.md).
+// Build and run: yevc run examples/std/time.yev
+// Expected stdout:
+// seconds=5400
+// ms=2000
+// epoch=1000
+import "../../std/time.yev";
+
+fn main() -> Int {
+    let span = duration_of_minutes(90);
+    println("seconds=" + to_string(duration_to_seconds(&span)));
+    println("ms=" + to_string(duration_to_ms(&duration_of_seconds(2))));
+    println("epoch=" + to_string(instant_epoch_ms(&instant_from_epoch_ms(1000))));
+    return 0;
+}

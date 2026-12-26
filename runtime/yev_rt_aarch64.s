@@ -813,13 +813,19 @@ yev_rt_float_to_string:
     cmp x2, x1
     b.eq .La64_ft_inf
     fabs d1, d0
-    ldr x1, =0x4341c37937e08000
+    movz x1, 0x8000
+    movk x1, 0x37e0, lsl 16
+    movk x1, 0xc379, lsl 32
+    movk x1, 0x4341, lsl 48
     fmov d2, x1
     fcmp d1, d2
     b.hs .La64_ft_sci
     fcmp d1, 0.0
     b.eq .La64_ft_plain
-    ldr x1, =0x3f1a36e2eb1c432d
+    movz x1, 0x432d
+    movk x1, 0xeb1c, lsl 16
+    movk x1, 0x36e2, lsl 32
+    movk x1, 0x3f1a, lsl 48
     fmov d2, x1
     fcmp d1, d2
     b.lo .La64_ft_sci
@@ -1229,7 +1235,8 @@ yev_rt_char_string:
     // invalid code points become U+FFFD
     cmp x0, 0
     b.lt .La64_char_repl
-    ldr x1, =0x10FFFF
+    movz x1, 0xffff
+    movk x1, 0x10, lsl 16
     cmp x0, x1
     b.gt .La64_char_repl
     mov x1, 0xD800
@@ -1340,7 +1347,7 @@ yev_rt_tcp_send:
     mov x0, x19
     mov x1, x20
     mov x2, x21
-    mov x3, 0
+    mov x3, 16384
     bl send
     cmp x0, 0
     b.le .La64_ts_fail
@@ -1938,6 +1945,15 @@ yev_rt_join:
     ldp x29, x30, [sp], 32
     ret
 
+    .globl yev_rt_task_done
+yev_rt_task_done:
+    cbz x0, .La64_task_done_yes
+    ldr x0, [x0]
+    ret
+.La64_task_done_yes:
+    mov x0, 1
+    ret
+
     .section .rodata
 .La64_fmt_float6: .asciz "%.6f"
 .La64_fmt_float_e: .asciz "%.6e"
@@ -1984,7 +2000,8 @@ yev_w11_parse_host:
     mov x2, 9
     bl memcmp
     cbnz w0, .La64_w11_pton
-    ldr w0, =0x0100007f
+    movz w0, 0x007f
+    movk w0, 0x0100, lsl 16
     str w0, [x20]
     mov x0, 1
     b .La64_w11_ph_ret
@@ -4403,7 +4420,8 @@ yev_a64_now_ms:
     mov x1, 1000
     mul x0, x0, x1
     ldr x1, [sp, 24]
-    ldr x2, =1000000
+    movz x2, 0x4240
+    movk x2, 0xf, lsl 16
     udiv x1, x1, x2
     add x0, x0, x1
     ldp x29, x30, [sp], 48
@@ -7211,6 +7229,16 @@ yev_rt_io_rename:
     bl yev_io_errno
     ldp x29, x30, [sp], 16
     ret
+    .globl yev_rt_io_chmod
+yev_rt_io_chmod:
+    stp x29, x30, [sp, -16]!
+    mov x29, sp
+    ldr x0, [x0]
+    bl chmod
+    cbz w0, .La64_io_zero
+    bl yev_io_errno
+    ldp x29, x30, [sp], 16
+    ret
     .globl yev_rt_io_remove
 yev_rt_io_remove:
     stp x29, x30, [sp, -16]!
@@ -7374,7 +7402,8 @@ yev_rt_io_stat:
     mov x10, 1000
     mul x9, x9, x10
     ldr x10, [sp, 136]
-    ldr x11, =1000000
+    movz x11, 0x4240
+    movk x11, 0xf, lsl 16
     udiv x10, x10, x11
     add x20, x9, x10
     ldr x0, [sp, 160]
@@ -7628,4 +7657,55 @@ yev_rt_io_watch_next:
 .La64_io_space: .asciz " "
 .La64_io_nl: .asciz "\n"
 .La64_io_e: .asciz "E"
+    .text
+
+# ---- SIMD lane pairs (optimizer vectorisation, spec 16.3) ----
+    .globl yev_rt_simd_add_i64x2
+yev_rt_simd_add_i64x2:
+    ldr q0, [x1]
+    ldr q1, [x2]
+    add v0.2d, v0.2d, v1.2d
+    str q0, [x0]
+    ret
+    .globl yev_rt_simd_sub_i64x2
+yev_rt_simd_sub_i64x2:
+    ldr q0, [x1]
+    ldr q1, [x2]
+    sub v0.2d, v0.2d, v1.2d
+    str q0, [x0]
+    ret
+    .globl yev_rt_simd_add_f64x2
+yev_rt_simd_add_f64x2:
+    ldr q0, [x1]
+    ldr q1, [x2]
+    fadd v0.2d, v0.2d, v1.2d
+    str q0, [x0]
+    ret
+    .globl yev_rt_simd_sub_f64x2
+yev_rt_simd_sub_f64x2:
+    ldr q0, [x1]
+    ldr q1, [x2]
+    fsub v0.2d, v0.2d, v1.2d
+    str q0, [x0]
+    ret
+    .globl yev_rt_simd_mul_f64x2
+yev_rt_simd_mul_f64x2:
+    ldr q0, [x1]
+    ldr q1, [x2]
+    fmul v0.2d, v0.2d, v1.2d
+    str q0, [x0]
+    ret
+# ---- sanitizer pointer check (--mode=sanitized) ----
+    .globl yev_rt_sanitize_ptr
+yev_rt_sanitize_ptr:
+    cbz x0, .Lsan_fail
+    tst x0, 7
+    b.ne .Lsan_fail
+    ret
+.Lsan_fail:
+    adrp x0, .Lmsg_sanitize
+    add x0, x0, :lo12:.Lmsg_sanitize
+    b yev_rt_die
+    .section .rodata
+.Lmsg_sanitize: .asciz "sanitizer: null or misaligned box pointer"
     .text

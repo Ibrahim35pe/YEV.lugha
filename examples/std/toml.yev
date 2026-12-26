@@ -1,0 +1,14 @@
+// Runnable example for std/toml.yev (see docs/std/toml.md).
+// Build and run: yevc run examples/std/toml.yev
+// Expected stdout:
+// name = "yev"
+// port = 8080
+import "../../std/toml.yev";
+
+fn main() -> Int {
+    match toml_parse(&"name = \"yev\"\nport = 8080\n") {
+        Ok(config) => println(toml_stringify(&config)),
+        Err(e) => println("error=" + e),
+    };
+    return 0;
+}

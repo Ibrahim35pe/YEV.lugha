@@ -1,0 +1,14 @@
+// Runnable example for std/tzdata.yev (see docs/std/tzdata.md).
+// Build and run: yevc run examples/std/tzdata.yev
+// Expected stdout:
+// zones=498
+// version_known=true
+// cairo_known=true
+import "../../std/tzdata.yev";
+
+fn main() -> Int {
+    println("zones=" + to_string(tzdata_zone_count()));
+    println("version_known=" + to_string(tzdata_version().len() > 0));
+    println("cairo_known=" + to_string(tzdata_record(&"Africa/Cairo").len() > 0));
+    return 0;
+}

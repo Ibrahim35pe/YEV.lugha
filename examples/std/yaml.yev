@@ -1,0 +1,14 @@
+// Runnable example for std/yaml.yev (see docs/std/yaml.md).
+// Build and run: yevc run examples/std/yaml.yev
+// Expected stdout:
+// name: yev
+// port: 8080
+import "../../std/yaml.yev";
+
+fn main() -> Int {
+    match yaml_parse(&"name: yev\nport: 8080\n") {
+        Ok(value) => println(yaml_dump(&value)),
+        Err(e) => println("error=" + e),
+    };
+    return 0;
+}

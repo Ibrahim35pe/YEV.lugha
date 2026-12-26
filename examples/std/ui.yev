@@ -1,0 +1,13 @@
+// Runnable example for std/ui.yev (see docs/std/ui.md).
+// Build and run: yevc run examples/std/ui.yev
+// Expected stdout:
+// widgets=2
+import "../../std/ui.yev";
+
+fn main() -> Int {
+    var app = ui_app_new(320, 240);
+    ui_add_label(&mut app, 10, 10, 200, 24, &"Hello YEV");
+    ui_add_button(&mut app, 10, 50, 120, 40, &"Save");
+    println("widgets=" + to_string(ui_widget_count(&app)));
+    return 0;
+}

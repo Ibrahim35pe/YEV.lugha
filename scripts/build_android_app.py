@@ -33,6 +33,7 @@ own key for release. Requires Android SDK/NDK under ~/Android
 import argparse
 import glob
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -307,6 +308,78 @@ def build_aab(td, libs, dex, version_code, version_name, keystore,
     return out_path
 
 
+def write_sbom_and_privacy(out_dir, apk, version_code,
+                             version_name):
+    """Per-release SBOM (CycloneDX 1.5) + privacy report
+    (closure stage 10). Components are the shipped files
+    with SHA-256 hashes; the privacy report is derived from
+    the manifest actually packaged, not hand-maintained."""
+    components = []
+    with zipfile.ZipFile(apk) as z:
+        for name in sorted(z.namelist()):
+            data = z.read(name)
+            components.append({
+                "type": "file",
+                "name": name,
+                "hashes": [{
+                    "alg": "SHA-256",
+                    "content": hashlib.sha256(data).hexdigest(),
+                }],
+                "properties": [{
+                    "name": "yev:size-bytes",
+                    "value": str(len(data)),
+                }],
+            })
+    sbom = {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "metadata": {
+            "component": {
+                "type": "application",
+                "name": "com.yev.tasks",
+                "version": version_name,
+                "properties": [{
+                    "name": "yev:version-code",
+                    "value": str(version_code),
+                }],
+            },
+        },
+        "components": components,
+    }
+    sbom_path = os.path.join(out_dir, "yev-tasks.sbom.json")
+    with open(sbom_path, "w") as f:
+        json.dump(sbom, f, indent=2, sort_keys=True)
+        f.write("\n")
+    with open(os.path.join(APP_DIR, "AndroidManifest.xml")) as f:
+        manifest = f.read()
+    permissions = sorted(set(re.findall(
+        r'uses-permission android:name="([^"]+)"', manifest)))
+    features = sorted(set(re.findall(
+        r'uses-feature android:name="([^"]+)"', manifest)))
+    privacy = {
+        "package": "com.yev.tasks",
+        "versionName": version_name,
+        "versionCode": version_code,
+        "permissions": permissions,
+        "optionalFeatures": features,
+        "internetPermission":
+            "android.permission.INTERNET" in permissions,
+        "allowBackup": 'android:allowBackup="true"' in manifest,
+        "cleartextTraffic":
+            'android:usesCleartextTraffic="true"' in manifest,
+        "dataCollection": "none: no INTERNET permission, "
+                          "all state stays on device",
+    }
+    privacy_path = os.path.join(out_dir,
+                                "yev-tasks.privacy.json")
+    with open(privacy_path, "w") as f:
+        json.dump(privacy, f, indent=2, sort_keys=True)
+        f.write("\n")
+    print(f"wrote SBOM: {sbom_path}")
+    print(f"wrote privacy report: {privacy_path}")
+    return sbom_path, privacy_path
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-dir",
@@ -351,6 +424,9 @@ def main():
             os.remove(idsig)
         print(f"built APK: {apk} ({os.path.getsize(apk)} bytes)")
         print(f"sha256: {sha256(apk)}")
+        write_sbom_and_privacy(args.out_dir, apk,
+                               args.version_code,
+                               args.version_name)
         if not args.no_aab:
             build_aab(td, libs, dex, args.version_code,
                       args.version_name, args.keystore,

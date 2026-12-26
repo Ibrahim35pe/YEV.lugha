@@ -60,6 +60,52 @@ yev_rt_write_checked:
     pop rbx
     ret
 
+# ---- send_checked: rdi=fd, rsi=buf, rdx=len -> rax=bool ----
+# sendto with MSG_NOSIGNAL (16384): writing to a socket whose
+# peer went away returns EPIPE instead of raising SIGPIPE,
+# which would kill the whole process (a concurrent server
+# must survive one client disconnecting mid-response).
+yev_rt_send_checked:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+.Lsc_loop:
+    test r13, r13
+    jz .Lsc_ok
+    mov rax, 44
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    mov r10, 16384
+    xor r8d, r8d
+    xor r9d, r9d
+    syscall
+    cmp rax, -4
+    je .Lsc_loop
+    test rax, rax
+    jg .Lsc_advance
+    test rax, rax
+    jz .Lsc_fail
+    call yev_w12_set_err
+    jmp .Lsc_fail
+.Lsc_advance:
+    add r12, rax
+    sub r13, rax
+    jmp .Lsc_loop
+.Lsc_ok:
+    mov rax, 1
+    jmp .Lsc_ret
+.Lsc_fail:
+    xor eax, eax
+.Lsc_ret:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
 # ---- write_all: best-effort (printing) ----
 yev_rt_write_all:
     jmp yev_rt_write_checked
@@ -1163,10 +1209,11 @@ yev_rt_tcp_connect:
 
     .globl yev_rt_tcp_send
 yev_rt_tcp_send:
-    # rdi = fd, rsi = &String -> Bool
+    # rdi = fd, rsi = &String -> Bool (MSG_NOSIGNAL: a
+    # disconnected peer is EPIPE, never SIGPIPE death)
     mov rdx, [rsi + 8]
     mov rsi, [rsi]
-    jmp yev_rt_write_checked
+    jmp yev_rt_send_checked
 
     .globl yev_rt_tcp_recv
 yev_rt_tcp_recv:
@@ -2154,6 +2201,16 @@ yev_rt_join:
 .Lw6_join_zero:
     xor eax, eax
     pop rbx
+    ret
+
+    .globl yev_rt_task_done
+yev_rt_task_done:
+    test rdi, rdi
+    jz .Ltask_done_yes
+    mov rax, [rdi]
+    ret
+.Ltask_done_yes:
+    mov eax, 1
     ret
 
     .text
@@ -10427,6 +10484,18 @@ yev_rt_io_rename:
     ret
 # io_remove: rdi=&String path -> Int errno (unlink; a directory
 # is EISDIR, a symlink itself is removed, never its target).
+# io_chmod: rdi=&String path, rsi=mode -> Int errno (chmod(2);
+# follows symlinks, like Python os.chmod). Added by the
+# closure-security pass so a secure store can force 0600.
+    .globl yev_rt_io_chmod
+yev_rt_io_chmod:
+    mov rax, 90
+    mov rdi, [rdi]
+    syscall
+    test rax, rax
+    jz .Lio_zero
+    neg rax
+    ret
     .globl yev_rt_io_remove
 yev_rt_io_remove:
     mov rax, 87
@@ -10878,4 +10947,72 @@ yev_rt_io_watch_next:
 yev_libc_capture_args:
     mov [rip + yev_argc], rdi
     mov [rip + yev_argv], rsi
+    # Ignore SIGPIPE: closed-socket writes return EPIPE
+    # instead of killing the process (see syscall runtime).
+    sub rsp, 48
+    mov qword ptr [rsp], 1
+    mov qword ptr [rsp + 8], 0
+    mov qword ptr [rsp + 16], 0
+    mov qword ptr [rsp + 24], 0
+    mov qword ptr [rsp + 32], 0
+    mov rax, 13
+    mov rdi, 13
+    mov rsi, rsp
+    xor edx, edx
+    mov r10, 8
+    syscall
+    add rsp, 48
     ret
+
+# ---- SIMD lane pairs (optimizer vectorisation, spec 16.3) ----
+# (dst, a, b) box pointers; two 8-byte lanes at offsets 0 and 8.
+    .globl yev_rt_simd_add_i64x2
+yev_rt_simd_add_i64x2:
+    movdqu xmm0, [rsi]
+    movdqu xmm1, [rdx]
+    paddq xmm0, xmm1
+    movdqu [rdi], xmm0
+    ret
+    .globl yev_rt_simd_sub_i64x2
+yev_rt_simd_sub_i64x2:
+    movdqu xmm0, [rsi]
+    movdqu xmm1, [rdx]
+    psubq xmm0, xmm1
+    movdqu [rdi], xmm0
+    ret
+    .globl yev_rt_simd_add_f64x2
+yev_rt_simd_add_f64x2:
+    movupd xmm0, [rsi]
+    movupd xmm1, [rdx]
+    addpd xmm0, xmm1
+    movupd [rdi], xmm0
+    ret
+    .globl yev_rt_simd_sub_f64x2
+yev_rt_simd_sub_f64x2:
+    movupd xmm0, [rsi]
+    movupd xmm1, [rdx]
+    subpd xmm0, xmm1
+    movupd [rdi], xmm0
+    ret
+    .globl yev_rt_simd_mul_f64x2
+yev_rt_simd_mul_f64x2:
+    movupd xmm0, [rsi]
+    movupd xmm1, [rdx]
+    mulpd xmm0, xmm1
+    movupd [rdi], xmm0
+    ret
+
+# ---- sanitizer pointer check (--mode=sanitized) ----
+    .globl yev_rt_sanitize_ptr
+yev_rt_sanitize_ptr:
+    test rdi, rdi
+    je .Lsan_fail
+    test rdi, 7
+    jne .Lsan_fail
+    ret
+.Lsan_fail:
+    lea rdi, [rip + .Lmsg_sanitize]
+    call yev_rt_die
+    .section .rodata
+.Lmsg_sanitize: .asciz "sanitizer: null or misaligned box pointer"
+    .text

@@ -1,0 +1,16 @@
+// Runnable example for std/zip.yev (see docs/std/zip.md).
+// Build and run: yevc run examples/std/zip.yev
+// Expected stdout:
+// archive_bytes=125
+// name_ok=true
+// traversal_ok=false
+import "../../std/zip.yev";
+
+fn main() -> Int {
+    let entries = [ZipEntry { name: "hello.txt", data: "hello yev" }];
+    let archive = zip_build_epoch(&entries);
+    println("archive_bytes=" + to_string(archive.len()));
+    println("name_ok=" + to_string(zip_validate_entry_name(&"docs/hello.txt")));
+    println("traversal_ok=" + to_string(zip_validate_entry_name(&"../evil.txt")));
+    return 0;
+}

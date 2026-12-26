@@ -1,0 +1,14 @@
+// Runnable example for std/validation.yev (see docs/std/validation.md).
+// Build and run: yevc run examples/std/validation.yev
+// Expected stdout:
+// email_error=none
+// host_label=true
+// lower=yev
+import "../../std/validation.yev";
+
+fn main() -> Int {
+    println("email_error=" + valid_error_name(valid_email_error(&"ibrahim@example.com")));
+    println("host_label=" + to_string(valid_host_label_ok(&"example")));
+    println("lower=" + valid_lower(&"YEV"));
+    return 0;
+}

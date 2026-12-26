@@ -1,0 +1,15 @@
+// Runnable example for std/websocket.yev (see docs/std/websocket.md).
+// Build and run: yevc run examples/std/websocket.yev
+// Expected stdout:
+// key_valid=true
+// accept_len=28
+// opcode=true
+import "../../std/websocket.yev";
+
+fn main() -> Int {
+    let key = ws_make_client_key(42);
+    println("key_valid=" + to_string(ws_is_valid_client_key(&key)));
+    println("accept_len=" + to_string(ws_accept_key(&key).len()));
+    println("opcode=" + to_string(ws_opcode_valid(1)));
+    return 0;
+}

@@ -1,0 +1,13 @@
+// Runnable example for std/url.yev (see docs/std/url.md).
+// Build and run: yevc run examples/std/url.yev
+// Expected stdout:
+// url=https://example.com:8443/items?page=2
+import "../../std/url.yev";
+
+fn main() -> Int {
+    match url_parse(&"https://example.com:8443/items?page=2") {
+        Some(url) => println("url=" + url_to_string(&url)),
+        None => println("invalid url"),
+    };
+    return 0;
+}

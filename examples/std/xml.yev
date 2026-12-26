@@ -1,0 +1,17 @@
+// Runnable example for std/xml.yev (see docs/std/xml.md).
+// Build and run: yevc run examples/std/xml.yev
+// Expected stdout:
+// xml=<app name="yev"><version>1</version></app>
+// text=1
+import "../../std/xml.yev";
+
+fn main() -> Int {
+    match xml_parse(&"<app name=\"yev\"><version>1</version></app>") {
+        Ok(node) => {
+            println("xml=" + xml_serialize(&node));
+            println("text=" + xml_text_content(&node));
+        },
+        Err(e) => println("error=" + e),
+    };
+    return 0;
+}

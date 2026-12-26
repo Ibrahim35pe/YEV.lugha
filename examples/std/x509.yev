@@ -1,0 +1,12 @@
+// Runnable example for std/x509.yev (see docs/std/x509.md).
+// Build and run: yevc run examples/std/x509.yev
+// Expected stdout:
+// oid=1.2.840.113549.1.1.11
+// days=1
+import "../../std/x509.yev";
+
+fn main() -> Int {
+    println("oid=" + x509_oid_string(&[42, 134, 72, 134, 247, 13, 1, 1, 11]));
+    println("days=" + to_string(x509_days_from_civil(1970, 1, 2)));
+    return 0;
+}

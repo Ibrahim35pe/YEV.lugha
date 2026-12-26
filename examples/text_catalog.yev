@@ -1,0 +1,49 @@
+// yev.text catalog (spec 20.2) as an outside developer would
+// use it: normalize Arabic/Latin mixed text, count what a user
+// sees, case-map with a locale, segment words, sort names in
+// collation order, and format a receipt line.
+//
+// Build: yevc build examples/text_catalog.yev -o /tmp/textcat
+import "../std/text.yev";
+
+fn main() -> Int {
+    // normalize: the same "é" written two ways becomes one form.
+    let composed = "café";
+    let decomposed = "cafe\u{301}";
+    println(text_equal_canonical(&composed, &decomposed));
+    println(normalize(&decomposed, UnicodeForm::NFC));
+
+    // length counts codepoints; graphemes count what users see.
+    let family = "👨‍👩‍👧‍👦";
+    println(length(&family));
+    println(length_graphemes(&family));
+
+    // Locale-aware case mapping (Turkish dotted I).
+    println(toUpper(&"istanbul", Option::Some("tr")));
+    println(toLower(&"IĞDIR", Option::Some("tr")));
+
+    // Word segmentation keeps numbers and contractions together.
+    let sentence = "don't pay 3.14 now";
+    println(words(&sentence).len());
+
+    // Collation order, not codepoint order.
+    println(text_collate_compare(&"resume", &"résumé", 3));
+    println(text_collate_compare(&"apple", &"Banana", 3));
+
+    // Typed parse errors instead of silent failure.
+    match parseInt(&"42x") {
+        Ok(value) => { println(value); },
+        Err(error) => {
+            println(parse_error_name(error.kind));
+            println(error.position);
+        }
+    };
+
+    // format with a Map<String, Any>.
+    var values: Map<String, Any> = gmap_new();
+    gmap_put(&mut values, "item", any_string(&"قهوة"));
+    gmap_put(&mut values, "price", any_float(12.5));
+    gmap_put(&mut values, "count", any_int(3));
+    println(format(&"{item} x{count}: {price:.2f}", &values));
+    return 0;
+}

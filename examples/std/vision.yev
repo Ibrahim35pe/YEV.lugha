@@ -1,0 +1,16 @@
+// Runnable example for std/vision.yev (see docs/std/vision.md).
+// Build and run: yevc run examples/std/vision.yev
+// Expected stdout:
+// valid=true
+// pixel=200
+// mean=125
+import "../../std/vision.yev";
+
+fn main() -> Int {
+    var image = vision_new(2, 2, 100);
+    vision_set(&mut image, 0, 0, 200);
+    println("valid=" + to_string(vision_is_valid(&image)));
+    println("pixel=" + to_string(vision_get(&image, 0, 0)));
+    println("mean=" + to_string(vision_mean(&image)));
+    return 0;
+}

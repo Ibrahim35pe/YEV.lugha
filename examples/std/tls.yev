@@ -1,0 +1,12 @@
+// Runnable example for std/tls.yev (see docs/std/tls.md).
+// Build and run: yevc run examples/std/tls.yev
+// Expected stdout:
+// sha384_suite=true
+// hash_len=32
+import "../../std/tls.yev";
+
+fn main() -> Int {
+    println("sha384_suite=" + to_string(tls_suite_is_sha384(4866)));
+    println("hash_len=" + to_string(tls_hash_len(4865)));
+    return 0;
+}
