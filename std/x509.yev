@@ -3485,3 +3485,896 @@ fn x509_parse_private_key_pem_passphrase(pem: &String, passphrase: &String) -> O
     }
     return x509_parse_private_key_pem(pem);
 }
+
+// ---------- closure batch 13 (stage 6): live OCSP responder ----------
+//
+// The serving half of RFC 6960, complementing the client
+// request building / response validation / live fetch
+// above: parse an OCSPRequest, answer it from a caller-
+// supplied serial-status table, sign the BasicOCSPResponse
+// with the issuer key itself or a delegated responder
+// certificate (OCSP-signing EKU, included in the response),
+// echo a request nonce, and serve it over HTTP
+// (x509_ocsp_serve_n, POST application/ocsp-request and
+// the RFC 6960 GET base64url form). One issuer per
+// responder: a CertID whose issuer name/key hashes do not
+// match this issuer gets an `unauthorized` error response,
+// an unknown serial gets certStatus `unknown` (never
+// silently `good`), and a malformed request gets
+// `malformedRequest`. Signing supports RSA
+// (sha256WithRSAEncryption), ECDSA P-256/384/521 and
+// Ed448 keys -- the kinds this unit parses -- and the
+// signature is verified against the signer certificate
+// before the response is returned, so a mismatched key
+// yields no response rather than a bad one. Signed
+// requests (optionalSignature) are accepted and ignored:
+// the response does not depend on them, and requiring
+// them is a policy this layer does not impose.
+
+struct X509OcspRequestEntry {
+    hash_oid: String,
+    issuer_name_hash: List<Int>,
+    issuer_key_hash: List<Int>,
+    serial: List<Int>,
+    cert_id_der: List<Int>
+}
+struct X509OcspRequest {
+    ok: Bool,
+    error: String,
+    entries: List<X509OcspRequestEntry>,
+    nonce: List<Int>
+}
+struct X509OcspStatusEntry {
+    serial: List<Int>,
+    // 0 good, 1 revoked, 2 unknown.
+    status: Int,
+    revocation_time: Int,
+    // CRLReason code, -1 = omit.
+    reason: Int
+}
+fn x509_ocsp_status_entry(serial: &List<Int>,
+                          status: Int)
+        -> X509OcspStatusEntry {
+    return X509OcspStatusEntry {
+        serial: crypto_slice(serial, 0, serial.len()),
+        status: status, revocation_time: 0, reason: 0 - 1
+    };
+}
+fn x509_ocsp_request_bad(error: &String)
+        -> X509OcspRequest {
+    return X509OcspRequest {
+        ok: false, error: error.slice(0, error.len()),
+        entries: [], nonce: []
+    };
+}
+fn x509_ocsp_parse_request(der: &List<Int>)
+        -> X509OcspRequest {
+    if der.len() == 0 || der.len() > 65536 {
+        return x509_ocsp_request_bad(
+            &"OCSP request size out of range");
+    }
+    let top = match x509_der_at(der, 0, der.len()) {
+        Some(el) => el,
+        None => {
+            return x509_ocsp_request_bad(
+                &"OCSP request malformed");
+        },
+    };
+    if !x509_der_is(&top, 0, true, 16)
+            || x509_der_end(&top) != der.len() {
+        return x509_ocsp_request_bad(
+            &"OCSP request malformed");
+    }
+    let outer = match x509_der_children(der, &top) {
+        Some(list) => list,
+        None => {
+            return x509_ocsp_request_bad(
+                &"OCSP request malformed");
+        },
+    };
+    if outer.len() < 1 || outer.len() > 2
+            || !x509_der_is(&outer[0], 0, true, 16) {
+        return x509_ocsp_request_bad(
+            &"OCSP request has no TBSRequest");
+    }
+    let tbs = match x509_der_children(der, &outer[0]) {
+        Some(list) => list,
+        None => {
+            return x509_ocsp_request_bad(
+                &"OCSP TBSRequest malformed");
+        },
+    };
+    var at = 0;
+    if at < tbs.len() && tbs[at].cls == 2
+            && tbs[at].tag == 0 {
+        at = at + 1;
+    }
+    if at < tbs.len() && tbs[at].cls == 2
+            && tbs[at].tag == 1 {
+        at = at + 1;
+    }
+    if at >= tbs.len()
+            || !x509_der_is(&tbs[at], 0, true, 16) {
+        return x509_ocsp_request_bad(
+            &"OCSP requestList missing");
+    }
+    let requests = match x509_der_children(der, &tbs[at]) {
+        Some(list) => list,
+        None => {
+            return x509_ocsp_request_bad(
+                &"OCSP requestList malformed");
+        },
+    };
+    at = at + 1;
+    if requests.len() == 0 || requests.len() > 64 {
+        return x509_ocsp_request_bad(
+            &"OCSP requestList size out of range");
+    }
+    var nonce: List<Int> = [];
+    if at < tbs.len() && tbs[at].cls == 2
+            && tbs[at].tag == 2 && tbs[at].constructed {
+        let wrapped = match x509_der_children(
+                der, &tbs[at]) {
+            Some(list) => list,
+            None => {
+                return x509_ocsp_request_bad(
+                    &"OCSP request extensions malformed");
+            },
+        };
+        if wrapped.len() == 1
+                && x509_der_is(&wrapped[0], 0, true, 16) {
+            let extensions = match x509_der_children(
+                    der, &wrapped[0]) {
+                Some(list) => list,
+                None => {
+                    return x509_ocsp_request_bad(
+                        &"OCSP request extensions malformed");
+                },
+            };
+            var e = 0;
+            while e < extensions.len() {
+                let ext = match x509_der_children(
+                        der, &extensions[e]) {
+                    Some(list) => list,
+                    None => {
+                        return x509_ocsp_request_bad(
+                            &"OCSP extension malformed");
+                    },
+                };
+                if ext.len() >= 2
+                        && x509_oid_string(
+                            &x509_der_content(der, &ext[0]))
+                            == "1.3.6.1.5.5.7.48.1.2" {
+                    let value = x509_der_content(
+                        der, &ext[ext.len() - 1]);
+                    // Value is an OCTET STRING wrapping
+                    // the nonce OCTET STRING (some clients
+                    // send the nonce bytes directly).
+                    let inner = match x509_der_at(
+                            &value, 0, value.len()) {
+                        Some(el) => el,
+                        None => {
+                            return x509_ocsp_request_bad(
+                                &"OCSP nonce malformed");
+                        },
+                    };
+                    if x509_der_is(&inner, 0, false, 4)
+                            && x509_der_end(&inner)
+                                == value.len() {
+                        nonce = x509_der_content(
+                            &value, &inner);
+                    } else {
+                        nonce = crypto_slice(
+                            &value, 0, value.len());
+                    }
+                    if nonce.len() > 64 {
+                        return x509_ocsp_request_bad(
+                            &"OCSP nonce too long");
+                    }
+                }
+                e = e + 1;
+            }
+        }
+        at = at + 1;
+    }
+    if at != tbs.len() {
+        return x509_ocsp_request_bad(
+            &"OCSP TBSRequest has trailing fields");
+    }
+    var entries: List<X509OcspRequestEntry> = [];
+    var i = 0;
+    while i < requests.len() {
+        let request = match x509_der_children(
+                der, &requests[i]) {
+            Some(list) => list,
+            None => {
+                return x509_ocsp_request_bad(
+                    &"OCSP request entry malformed");
+            },
+        };
+        if request.len() < 1 || request.len() > 2
+                || !x509_der_is(&request[0], 0, true, 16) {
+            return x509_ocsp_request_bad(
+                &"OCSP CertID missing");
+        }
+        let cert_id = match x509_der_children(
+                der, &request[0]) {
+            Some(list) => list,
+            None => {
+                return x509_ocsp_request_bad(
+                    &"OCSP CertID malformed");
+            },
+        };
+        if cert_id.len() != 4
+                || !x509_der_is(&cert_id[1], 0, false, 4)
+                || !x509_der_is(&cert_id[2], 0, false, 4)
+                || !x509_der_is(&cert_id[3], 0, false, 2) {
+            return x509_ocsp_request_bad(
+                &"OCSP CertID malformed");
+        }
+        let alg = match x509_der_children(
+                der, &cert_id[0]) {
+            Some(list) => list,
+            None => {
+                return x509_ocsp_request_bad(
+                    &"OCSP CertID hash malformed");
+            },
+        };
+        if alg.len() < 1 || alg.len() > 2 {
+            return x509_ocsp_request_bad(
+                &"OCSP CertID hash malformed");
+        }
+        let hash_oid = x509_oid_string(
+            &x509_der_content(der, &alg[0]));
+        let probe: List<Int> = [0];
+        let digest_len = x509_hash_for_ocsp(
+            &hash_oid, &probe).len();
+        let name_hash = x509_der_content(der, &cert_id[1]);
+        let key_hash = x509_der_content(der, &cert_id[2]);
+        if digest_len == 0
+                || name_hash.len() != digest_len
+                || key_hash.len() != digest_len {
+            return x509_ocsp_request_bad(
+                &"OCSP CertID hash unsupported");
+        }
+        let serial_content = x509_der_content(
+            der, &cert_id[3]);
+        if serial_content.len() == 0
+                || serial_content.len() > 33
+                || (serial_content[0] & 128) == 128 {
+            return x509_ocsp_request_bad(
+                &"OCSP CertID serial malformed");
+        }
+        var serial_at = 0;
+        while serial_at + 1 < serial_content.len()
+                && serial_content[serial_at] == 0 {
+            serial_at = serial_at + 1;
+        }
+        entries.push(X509OcspRequestEntry {
+            hash_oid: hash_oid,
+            issuer_name_hash: name_hash,
+            issuer_key_hash: key_hash,
+            serial: crypto_slice(&serial_content,
+                serial_at,
+                serial_content.len() - serial_at),
+            cert_id_der: x509_der_full(der, &request[0])
+        });
+        i = i + 1;
+    }
+    return X509OcspRequest {
+        ok: true, error: "", entries: entries,
+        nonce: nonce
+    };
+}
+// OCSPResponse with only a responseStatus (RFC 6960
+// section 4.2.1): 1 malformedRequest, 2 internalError,
+// 3 tryLater, 5 sigRequired, 6 unauthorized.
+fn x509_ocsp_error_response(status: Int) -> List<Int> {
+    var content: List<Int> = [status];
+    let enumerated = x509_der_encode_tlv(10, &content);
+    return x509_der_encode_tlv(48, &enumerated);
+}
+fn x509_generalized_time(epoch: Int) -> List<Int> {
+    // Civil-from-days (Howard Hinnant's algorithm).
+    var days = epoch / 86400;
+    var secs = epoch % 86400;
+    if secs < 0 {
+        secs = secs + 86400;
+        days = days - 1;
+    }
+    let z = days + 719468;
+    var era = z / 146097;
+    if z < 0 && z % 146097 != 0 {
+        era = era - 1;
+    }
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524
+        - doe / 146096) / 365;
+    var year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    var month = mp + 3;
+    if mp >= 10 {
+        month = mp - 9;
+    }
+    if month <= 2 {
+        year = year + 1;
+    }
+    let hour = secs / 3600;
+    let minute = (secs % 3600) / 60;
+    let second = secs % 60;
+    var text = to_string(year);
+    while text.len() < 4 {
+        text = "0" + text;
+    }
+    let fields: List<Int> = [month, day, hour, minute,
+        second];
+    var i = 0;
+    while i < fields.len() {
+        if fields[i] < 10 {
+            text = text + "0";
+        }
+        text = text + to_string(fields[i]);
+        i = i + 1;
+    }
+    text = text + "Z";
+    return x509_der_encode_tlv(24,
+        &crypto_bytes_of(&text));
+}
+
+fn x509_ocsp_concat(parts: &List<List<Int>>)
+        -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < parts.len() {
+        var k = 0;
+        while k < parts[i].len() {
+            out.push(parts[i][k]);
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Sign tbs with key; returns (sig_alg, alg_id_der,
+// signature) packed as [alg_id, signature] plus sig_alg
+// through the first byte trick is avoided: callers use
+// x509_ocsp_sign_alg to know the algorithm.
+fn x509_ocsp_sign_alg(key: &X509PrivateKey) -> Int {
+    if key.kind == X509_KEY_RSA {
+        return X509_SIG_RSA_PKCS1_SHA256;
+    }
+    if key.kind == X509_KEY_EC_P256 {
+        return X509_SIG_ECDSA_SHA256;
+    }
+    if key.kind == X509_KEY_EC_P384 {
+        return X509_SIG_ECDSA_SHA384;
+    }
+    if key.kind == X509_KEY_EC_P521 {
+        return X509_SIG_ECDSA_SHA512;
+    }
+    if key.kind == X509_KEY_ED448 {
+        return X509_SIG_ED448;
+    }
+    return 0;
+}
+fn x509_ocsp_sign(key: &X509PrivateKey,
+                  tbs: &List<Int>) -> List<Int> {
+    if key.kind == X509_KEY_RSA {
+        return match rsa_pkcs1_sign_crt_hash(
+                &key.rsa_modulus, &key.rsa_exponent,
+                &key.rsa_p, &key.rsa_q, &key.rsa_dp,
+                &key.rsa_dq, &key.rsa_qinv, tbs, 256) {
+            Some(bytes) => bytes,
+            None => [],
+        };
+    }
+    if key.kind == X509_KEY_EC_P256
+            || key.kind == X509_KEY_EC_P384
+            || key.kind == X509_KEY_EC_P521 {
+        var sig = ecdsa_p521_sign_hash(
+            &key.ec_private, tbs, 512);
+        if key.kind == X509_KEY_EC_P256 {
+            sig = ecdsa_p256_sign_hash(
+                &key.ec_private, tbs, 256);
+        } else if key.kind == X509_KEY_EC_P384 {
+            sig = ecdsa_p384_sign_hash(
+                &key.ec_private, tbs, 384);
+        }
+        return match sig {
+            Some(value) => {
+                let r_bytes = match crypto_bn_to_bytes_be(
+                        &value.r, 66) {
+                    Some(encoded) => encoded,
+                    None => [],
+                };
+                let s_bytes = match crypto_bn_to_bytes_be(
+                        &value.s, 66) {
+                    Some(encoded) => encoded,
+                    None => [],
+                };
+                if r_bytes.len() == 0
+                        || s_bytes.len() == 0 {
+                    return [];
+                }
+                var body = x509_der_encode_tlv(2,
+                    &x509_ocsp_integer_bytes(&r_bytes));
+                let s_tlv = x509_der_encode_tlv(2,
+                    &x509_ocsp_integer_bytes(&s_bytes));
+                var k = 0;
+                while k < s_tlv.len() {
+                    body.push(s_tlv[k]);
+                    k = k + 1;
+                }
+                x509_der_encode_tlv(48, &body)
+            },
+            None => [],
+        };
+    }
+    if key.kind == X509_KEY_ED448 {
+        return match ed448_sign(&key.ed_seed, tbs) {
+            Some(bytes) => bytes,
+            None => [],
+        };
+    }
+    return [];
+}
+// Non-negative INTEGER content for a big-endian value.
+fn x509_ocsp_integer_bytes(value: &List<Int>)
+        -> List<Int> {
+    var at = 0;
+    while at + 1 < value.len() && value[at] == 0 {
+        at = at + 1;
+    }
+    var out: List<Int> = [];
+    if value.len() == 0 {
+        return [0];
+    }
+    if (value[at] & 128) == 128 {
+        out.push(0);
+    }
+    var i = at;
+    while i < value.len() {
+        out.push(value[i]);
+        i = i + 1;
+    }
+    return out;
+}
+fn x509_ocsp_alg_id(sig_alg: Int) -> List<Int> {
+    var oid = "";
+    var null_params = false;
+    if sig_alg == X509_SIG_RSA_PKCS1_SHA256 {
+        oid = "1.2.840.113549.1.1.11";
+        null_params = true;
+    } else if sig_alg == X509_SIG_ECDSA_SHA256 {
+        oid = "1.2.840.10045.4.3.2";
+    } else if sig_alg == X509_SIG_ECDSA_SHA384 {
+        oid = "1.2.840.10045.4.3.3";
+    } else if sig_alg == X509_SIG_ECDSA_SHA512 {
+        oid = "1.2.840.10045.4.3.4";
+    } else if sig_alg == X509_SIG_ED448 {
+        oid = "1.3.101.113";
+    } else {
+        return [];
+    }
+    var content = x509_der_encode_tlv(
+        6, &x509_der_encode_oid(&oid));
+    if null_params {
+        let empty: List<Int> = [];
+        let null_tlv = x509_der_encode_tlv(5, &empty);
+        var i = 0;
+        while i < null_tlv.len() {
+            content.push(null_tlv[i]);
+            i = i + 1;
+        }
+    }
+    return x509_der_encode_tlv(48, &content);
+}
+// Answer one OCSPRequest DER. `responder` with empty raw
+// means the issuer signs directly; otherwise it must be a
+// delegated responder issued by `issuer` with the
+// OCSP-signing EKU (or the issuer itself) and is included
+// in the response. [] when the signer/key do not check
+// out; an OCSP error response for a malformed request or
+// a foreign issuer. Times are epoch seconds;
+// next_update 0 omits nextUpdate.
+fn x509_ocsp_respond(request_der: &List<Int>,
+                     issuer: &X509Certificate,
+                     responder: &X509Certificate,
+                     key: &X509PrivateKey,
+                     statuses: &List<X509OcspStatusEntry>,
+                     this_update: Int,
+                     next_update: Int,
+                     produced_at: Int) -> List<Int> {
+    let request = x509_ocsp_parse_request(request_der);
+    if !request.ok {
+        return x509_ocsp_error_response(1);
+    }
+    let delegated = responder.raw.len() > 0;
+    var signer = x509_clone_cert(issuer);
+    if delegated {
+        let is_issuer_itself = crypto_ct_equal(
+                &responder.subject_der, &issuer.subject_der)
+            && crypto_ct_equal(&responder.public_key_bytes,
+                &issuer.public_key_bytes);
+        if !crypto_ct_equal(&responder.issuer_der,
+                &issuer.subject_der)
+                || !(responder.ext_key_usage_ocsp_signing
+                    || is_issuer_itself)
+                || !x509_verify_signature(responder, issuer) {
+            return [];
+        }
+        signer = x509_clone_cert(responder);
+    }
+    let sig_alg = x509_ocsp_sign_alg(key);
+    if sig_alg == 0 || key.kind != signer.key_kind {
+        return [];
+    }
+    var singles: List<List<Int>> = [];
+    var i = 0;
+    while i < request.entries.len() {
+        let entry = &request.entries[i];
+        let expected_name = x509_hash_for_ocsp(
+            &entry.hash_oid, &issuer.subject_der);
+        let expected_key = x509_hash_for_ocsp(
+            &entry.hash_oid, &issuer.public_key_bytes);
+        if !crypto_ct_equal(&expected_name,
+                &entry.issuer_name_hash)
+                || !crypto_ct_equal(&expected_key,
+                    &entry.issuer_key_hash) {
+            return x509_ocsp_error_response(6);
+        }
+        var status = 2;
+        var revocation_time = 0;
+        var reason = 0 - 1;
+        var s = 0;
+        while s < statuses.len() {
+            var serial_at = 0;
+            while serial_at + 1
+                    < statuses[s].serial.len()
+                    && statuses[s].serial[serial_at] == 0 {
+                serial_at = serial_at + 1;
+            }
+            let known = crypto_slice(&statuses[s].serial,
+                serial_at,
+                statuses[s].serial.len() - serial_at);
+            if crypto_ct_equal(&known, &entry.serial) {
+                status = statuses[s].status;
+                revocation_time =
+                    statuses[s].revocation_time;
+                reason = statuses[s].reason;
+                s = statuses.len();
+            } else {
+                s = s + 1;
+            }
+        }
+        var status_der: List<Int> = [];
+        if status == 0 {
+            status_der = [128, 0];
+        } else if status == 1 {
+            var revoked_at = this_update;
+            if revocation_time > 0 {
+                revoked_at = revocation_time;
+            }
+            var revoked = x509_generalized_time(
+                revoked_at);
+            if reason >= 0 {
+                var reason_content: List<Int> = [reason];
+                let enumerated = x509_der_encode_tlv(
+                    10, &reason_content);
+                let tagged = x509_der_encode_tlv(
+                    160, &enumerated);
+                var k = 0;
+                while k < tagged.len() {
+                    revoked.push(tagged[k]);
+                    k = k + 1;
+                }
+            }
+            status_der = x509_der_encode_tlv(161, &revoked);
+        } else {
+            status_der = [130, 0];
+        }
+        var single_parts: List<List<Int>> = [];
+        single_parts.push(crypto_slice(&entry.cert_id_der,
+            0, entry.cert_id_der.len()));
+        single_parts.push(status_der);
+        single_parts.push(
+            x509_generalized_time(this_update));
+        if next_update > 0 {
+            single_parts.push(x509_der_encode_tlv(160,
+                &x509_generalized_time(next_update)));
+        }
+        singles.push(x509_der_encode_tlv(48,
+            &x509_ocsp_concat(&single_parts)));
+        i = i + 1;
+    }
+    var tbs_parts: List<List<Int>> = [];
+    // responderID byName [1] EXPLICIT.
+    tbs_parts.push(x509_der_encode_tlv(161,
+        &signer.subject_der));
+    tbs_parts.push(x509_generalized_time(produced_at));
+    tbs_parts.push(x509_der_encode_tlv(48,
+        &x509_ocsp_concat(&singles)));
+    if request.nonce.len() > 0 {
+        let inner = x509_der_encode_tlv(4, &request.nonce);
+        var ext_content = x509_der_encode_tlv(6,
+            &x509_der_encode_oid(&"1.3.6.1.5.5.7.48.1.2"));
+        let value_tlv = x509_der_encode_tlv(4, &inner);
+        var k = 0;
+        while k < value_tlv.len() {
+            ext_content.push(value_tlv[k]);
+            k = k + 1;
+        }
+        let extension = x509_der_encode_tlv(48,
+            &ext_content);
+        let extensions = x509_der_encode_tlv(48,
+            &extension);
+        tbs_parts.push(x509_der_encode_tlv(161,
+            &extensions));
+    }
+    let tbs = x509_der_encode_tlv(48,
+        &x509_ocsp_concat(&tbs_parts));
+    let signature = x509_ocsp_sign(key, &tbs);
+    if signature.len() == 0
+            || !x509_verify_sig_with_key(
+                sig_alg, &tbs, &signature, &signer) {
+        return [];
+    }
+    var bit_content: List<Int> = [0];
+    var k = 0;
+    while k < signature.len() {
+        bit_content.push(signature[k]);
+        k = k + 1;
+    }
+    var basic_parts: List<List<Int>> = [];
+    basic_parts.push(tbs);
+    basic_parts.push(x509_ocsp_alg_id(sig_alg));
+    basic_parts.push(x509_der_encode_tlv(3, &bit_content));
+    if delegated {
+        let certs = x509_der_encode_tlv(48, &signer.raw);
+        basic_parts.push(x509_der_encode_tlv(160, &certs));
+    }
+    let basic = x509_der_encode_tlv(48,
+        &x509_ocsp_concat(&basic_parts));
+    var rb_content = x509_der_encode_tlv(6,
+        &x509_der_encode_oid(&"1.3.6.1.5.5.7.48.1.1"));
+    let basic_octet = x509_der_encode_tlv(4, &basic);
+    k = 0;
+    while k < basic_octet.len() {
+        rb_content.push(basic_octet[k]);
+        k = k + 1;
+    }
+    let response_bytes = x509_der_encode_tlv(48,
+        &rb_content);
+    var status_content: List<Int> = [0];
+    var outer_parts: List<List<Int>> = [];
+    outer_parts.push(x509_der_encode_tlv(
+        10, &status_content));
+    outer_parts.push(x509_der_encode_tlv(
+        160, &response_bytes));
+    return x509_der_encode_tlv(48,
+        &x509_ocsp_concat(&outer_parts));
+}
+
+// HTTP transport for the responder: POST with an
+// application/ocsp-request body, or GET /<base64url
+// request> (RFC 6960 appendix A). One request per
+// connection, Connection: close, response
+// application/ocsp-response. Returns requests answered
+// (error responses count), or -1 when listen fails.
+fn x509_ocsp_http_header_end(raw: &String) -> Int {
+    var i = 0;
+    while i + 3 < raw.len() {
+        if raw.byte_at(i) == 13 && raw.byte_at(i + 1) == 10
+                && raw.byte_at(i + 2) == 13
+                && raw.byte_at(i + 3) == 10 {
+            return i + 4;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn x509_ocsp_http_content_length(head: &String) -> Int {
+    var lower = "";
+    var i = 0;
+    while i < head.len() {
+        var b = head.byte_at(i);
+        if b >= 65 && b <= 90 {
+            b = b + 32;
+        }
+        lower = lower + byte_string(b);
+        i = i + 1;
+    }
+    let marker = "content-length:";
+    var at = 0 - 1;
+    i = 0;
+    while i + marker.len() <= lower.len() && at < 0 {
+        if &lower.slice(i, i + marker.len()) == &marker {
+            at = i + marker.len();
+        }
+        i = i + 1;
+    }
+    if at < 0 {
+        return 0;
+    }
+    var value = 0;
+    var seen = false;
+    i = at;
+    while i < lower.len() {
+        let b = lower.byte_at(i);
+        if b >= 48 && b <= 57 {
+            value = value * 10 + (b - 48);
+            seen = true;
+            if value > 65536 {
+                return 0 - 1;
+            }
+        } else if seen {
+            return value;
+        } else if b != 32 && b != 9 {
+            return 0 - 1;
+        }
+        i = i + 1;
+    }
+    if seen {
+        return value;
+    }
+    return 0 - 1;
+}
+fn x509_ocsp_base64url_decode(text: &String)
+        -> List<Int> {
+    var standard = "";
+    var i = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b == 45 {
+            standard = standard + "+";
+        } else if b == 95 {
+            standard = standard + "/";
+        } else if b == 37 && i + 2 < text.len() {
+            // Percent-encoded byte (GET form).
+            var value = 0;
+            var ok = true;
+            var k = 1;
+            while k <= 2 {
+                let h = text.byte_at(i + k);
+                value = value * 16;
+                if h >= 48 && h <= 57 {
+                    value = value + h - 48;
+                } else if h >= 65 && h <= 70 {
+                    value = value + h - 55;
+                } else if h >= 97 && h <= 102 {
+                    value = value + h - 87;
+                } else {
+                    ok = false;
+                }
+                k = k + 1;
+            }
+            if !ok {
+                return [];
+            }
+            standard = standard + byte_string(value);
+            i = i + 2;
+        } else {
+            standard = standard + byte_string(b);
+        }
+        i = i + 1;
+    }
+    while standard.len() % 4 != 0 {
+        standard = standard + "=";
+    }
+    return match base64_decode_bytes(&standard) {
+        Some(bytes) => bytes,
+        None => [],
+    };
+}
+fn x509_ocsp_serve_n(port: Int,
+                     issuer: &X509Certificate,
+                     responder: &X509Certificate,
+                     key: &X509PrivateKey,
+                     statuses: &List<X509OcspStatusEntry>,
+                     max_requests: Int,
+                     read_timeout_ms: Int,
+                     validity_seconds: Int) -> Int {
+    let listener: Int = tcp_listen(port);
+    if listener < 0 {
+        return 0 - 1;
+    }
+    var handled = 0;
+    while max_requests <= 0 || handled < max_requests {
+        let fd: Int = tcp_accept(listener);
+        if fd < 0 {
+            break;
+        }
+        if read_timeout_ms > 0 {
+            tcp_set_timeout(fd, read_timeout_ms);
+        }
+        var raw = "";
+        var header_end = 0 - 1;
+        while header_end < 0 && raw.len() <= 65536 {
+            let chunk: String = tcp_recv(fd);
+            if chunk.len() == 0 {
+                break;
+            }
+            raw = raw + chunk;
+            header_end = x509_ocsp_http_header_end(&raw);
+        }
+        var request_der: List<Int> = [];
+        var http_ok = false;
+        if header_end > 0 {
+            let head = raw.slice(0, header_end);
+            var line_end = 0;
+            while line_end < head.len()
+                    && head.byte_at(line_end) != 13
+                    && head.byte_at(line_end) != 10 {
+                line_end = line_end + 1;
+            }
+            let line = head.slice(0, line_end);
+            if line.len() > 5
+                    && &line.slice(0, 5) == &"POST " {
+                let length =
+                    x509_ocsp_http_content_length(&head);
+                if length > 0 {
+                    var body = raw.slice(
+                        header_end, raw.len());
+                    while body.len() < length {
+                        let chunk: String = tcp_recv(fd);
+                        if chunk.len() == 0 {
+                            break;
+                        }
+                        body = body + chunk;
+                    }
+                    if body.len() >= length {
+                        request_der = crypto_bytes_of(
+                            &body.slice(0, length));
+                        http_ok = true;
+                    }
+                }
+            } else if line.len() > 5
+                    && &line.slice(0, 4) == &"GET " {
+                var path_end = 4;
+                while path_end < line.len()
+                        && line.byte_at(path_end) != 32 {
+                    path_end = path_end + 1;
+                }
+                var path = line.slice(4, path_end);
+                if path.len() > 0
+                        && path.byte_at(0) == 47 {
+                    path = path.slice(1, path.len());
+                }
+                request_der =
+                    x509_ocsp_base64url_decode(&path);
+                http_ok = request_der.len() > 0;
+            }
+        }
+        if !http_ok {
+            tcp_send(fd,
+                &"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            tcp_close(fd);
+            handled = handled + 1;
+            continue;
+        }
+        let now = time_ms() / 1000;
+        var next_update = 0;
+        if validity_seconds > 0 {
+            next_update = now + validity_seconds;
+        }
+        var response = x509_ocsp_respond(&request_der,
+            issuer, responder, key, statuses, now,
+            next_update, now);
+        if response.len() == 0 {
+            response = x509_ocsp_error_response(2);
+        }
+        let head = "HTTP/1.1 200 OK\r\n"
+            + "Content-Type: application/ocsp-response\r\n"
+            + "Content-Length: "
+            + to_string(response.len())
+            + "\r\nConnection: close\r\n\r\n";
+        tcp_send(fd, &head);
+        tcp_send(fd, &crypto_string_of(&response));
+        tcp_close(fd);
+        handled = handled + 1;
+    }
+    tcp_close(listener);
+    return handled;
+}
