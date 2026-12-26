@@ -1,0 +1,1228 @@
+// YEV standard library: closure batch 11 regex remainders
+// (written in YEV) -- stages 10-13.
+//
+// Three named remainders from docs/closure-stage10.md,
+// closure-stage11.md and closure-stage1213.md are closed
+// here, additions only; std/regex.yev and
+// std/regex_bytes.yev keep their contracts:
+//
+// 1. True byte mode spelled (?-u). regex11_compile accepts
+//    a leading flag group that turns Unicode off --
+//    (?-u), (?i-u), (?-u:...) wrapping the whole pattern,
+//    and the other inline flags alongside -- and routes
+//    the pattern to the byte engine in std/regex.yev
+//    (regex_bytes_*): pattern and text are raw bytes
+//    0..255, '.' is one byte, \d\w\s\b are ASCII, invalid
+//    UTF-8 is ordinary data. (?u) / no flag routes to the
+//    Unicode engine. A scoped (?-u:...) that does not wrap
+//    the whole pattern, or a bare (?-u) after pattern
+//    atoms, is refused by name (error field), never
+//    silently treated as Unicode: mixing byte and Unicode
+//    atoms in one NFA is the named remainder. Byte-mode
+//    captures are not reported by this dispatcher (the
+//    byte NFA counts groups but emits no SAVE states);
+//    std/regex_bytes.yev (rb_*) remains the byte engine
+//    with captures, in its own unit because both units
+//    define a RegexBytes struct and cannot be imported
+//    together -- that collision is pre-existing and named
+//    in docs/closure11-stage1013.md.
+//
+// 2. Full case folding (CaseFolding.txt status F, the
+//    ß = SS class). regex11_full_fold folds a whole string
+//    (multi-codepoint folds for all 104 codepoints whose
+//    full fold is longer than one codepoint, simple fold
+//    otherwise) and returns byte-offset maps back to the
+//    original text. regex11_full_fold_search rewrites the
+//    pattern's literals/classes so a literal ß matches
+//    SS/ss/ß/ẞ in the text and a literal ss matches ß,
+//    matches case-insensitively over the folded text, and
+//    maps match and capture spans back to original byte
+//    offsets. Locale "tr"/"az" folds I to dotless ı and
+//    İ to i (Turkic tailoring); other locales use the
+//    default fold. Named limits: a negated class or an
+//    intersection/nested class containing a multi-fold
+//    codepoint is refused by name; '.' or a positive
+//    class can match inside one fold expansion (the span
+//    then rounds out to the whole original character);
+//    (?-i) scopes are refused because full-fold search is
+//    case-insensitive by definition.
+//
+// 3. POSIX submatch-longest captures. The Unicode engine
+//    already finds the leftmost-longest span; its captures
+//    follow priority order. regex11_posix_captures picks,
+//    among all parses of the longest match at the
+//    leftmost start, the one POSIX (IEEE Std 1003.1,
+//    re_format(7)) specifies: each subexpression from
+//    left to right matches the longest possible substring
+//    subject to the whole match, a null submatch counting
+//    longer than no submatch. (This is the standard's
+//    rule; glibc is known to differ on some patterns.)
+//    Implementation is an exhaustive NFA walk with a
+//    visited set on (state, position, captures) and a
+//    step budget: `complete` is false when the budget
+//    was exhausted, so a truncated answer is never
+//    presented as the POSIX answer. Worst case is
+//    exponential in pathological patterns -- that is the
+//    honest price of exact submatch-longest without a
+//    tag DFA, and the budget makes it explicit.
+
+import "regex.yev";
+
+// ---------- (?-u) dispatcher ----------
+
+struct Regex11 {
+    ok: Bool,
+    error: String,
+    byte_mode: Bool,
+    pattern: String,
+    re: Regex,
+    bre: RegexBytes
+}
+
+fn regex11_dummy_re() -> Regex {
+    return Regex {
+        kinds: [], chars: [], out1: [], out2: [],
+        classes: [], start: 0, group_count: 0,
+        group_names: [], leftmost_first: false,
+        word_ranges: []
+    };
+}
+fn regex11_dummy_bre() -> RegexBytes {
+    return RegexBytes {
+        kinds: [], chars: [], out1: [], out2: [],
+        classes: [], start: 0, group_count: 0
+    };
+}
+fn regex11_error(message: &String) -> Regex11 {
+    return Regex11 {
+        ok: false,
+        error: message.slice(0, message.len()),
+        byte_mode: false, pattern: "",
+        re: regex11_dummy_re(),
+        bre: regex11_dummy_bre()
+    };
+}
+fn regex11_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+fn regex11_copy_strings(xs: &List<String>)
+        -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < xs.len() {
+        out.push(regex11_copy(&xs[i]));
+        i = i + 1;
+    }
+    return out;
+}
+// Scan a leading "(?flags)" or "(?flags:" group. Returns
+// (kind, flags, rest_offset): kind 0 = none, 1 = bare flag
+// group, 2 = scoped group, 3 = malformed flag group.
+fn regex11_leading_flags(pattern: &String)
+        -> (Int, String, Int) {
+    if pattern.len() < 3
+        || pattern.byte_at(0) != 40
+        || pattern.byte_at(1) != 63 {
+        return (0, "", 0);
+    }
+    var i = 2;
+    var flags = "";
+    while i < pattern.len() {
+        let b = pattern.byte_at(i);
+        if b == 41 {
+            return (1, regex11_copy(&flags), i + 1);
+        }
+        if b == 58 {
+            return (2, regex11_copy(&flags), i + 1);
+        }
+        let is_flag = b == 105 || b == 109 || b == 115
+            || b == 120 || b == 97 || b == 117
+            || b == 82 || b == 45;
+        if !is_flag {
+            return (0, "", 0);
+        }
+        flags += byte_string(b);
+        i = i + 1;
+    }
+    return (3, regex11_copy(&flags), i);
+}
+// Does a flag string turn Unicode off? "u" after the '-'
+// and not re-enabled (flags are set-then-negate only, so
+// "-u" anywhere after the dash wins; "u-u" is off).
+fn regex11_flags_byte_mode(flags: &String) -> Bool {
+    var negated = false;
+    var byte_mode = false;
+    var i = 0;
+    while i < flags.len() {
+        let b = flags.byte_at(i);
+        if b == 45 {
+            negated = true;
+        } else if b == 117 {
+            byte_mode = negated;
+        }
+        i = i + 1;
+    }
+    return byte_mode;
+}
+fn regex11_flags_without_u(flags: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < flags.len() {
+        let b = flags.byte_at(i);
+        if b != 117 {
+            out += byte_string(b);
+        }
+        i = i + 1;
+    }
+    // A trailing or doubled '-' with nothing after it is
+    // invalid in the engines; drop a dangling dash.
+    var cleaned = "";
+    i = 0;
+    while i < out.len() {
+        let b = out.byte_at(i);
+        if b == 45 && (i + 1 >= out.len()
+                || out.byte_at(i + 1) == 45) {
+            i = i + 1;
+            continue;
+        }
+        cleaned += byte_string(b);
+        i = i + 1;
+    }
+    return cleaned;
+}
+// True when `pattern` contains a scoped (?-u:...) or bare
+// (?-u) anywhere (used to refuse mixed mode by name).
+fn regex11_contains_byte_flag(pattern: &String) -> Bool {
+    var i = 0;
+    while i + 2 < pattern.len() {
+        if pattern.byte_at(i) == 92 {
+            i = i + 2;
+            continue;
+        }
+        if pattern.byte_at(i) == 40
+            && pattern.byte_at(i + 1) == 63 {
+            var j = i + 2;
+            var flags = "";
+            var scoped = false;
+            var closed = false;
+            while j < pattern.len() {
+                let b = pattern.byte_at(j);
+                if b == 41 {
+                    closed = true;
+                    break;
+                }
+                if b == 58 {
+                    scoped = true;
+                    closed = true;
+                    break;
+                }
+                let is_flag = b == 105 || b == 109
+                    || b == 115 || b == 120 || b == 97
+                    || b == 117 || b == 82 || b == 45;
+                if !is_flag {
+                    break;
+                }
+                flags += byte_string(b);
+                j = j + 1;
+            }
+            if closed && regex11_flags_byte_mode(&flags) {
+                return true;
+            }
+            i = j;
+            continue;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+// Compile with (?-u) byte-mode routing. The whole pattern
+// is either byte mode or Unicode mode.
+fn regex11_compile(pattern: &String) -> Regex11 {
+    let (kind, flags, rest_at) =
+        regex11_leading_flags(pattern);
+    if kind == 3 {
+        return regex11_error(
+            &"malformed leading flag group");
+    }
+    if kind == 1 || kind == 2 {
+        if regex11_flags_byte_mode(&flags) {
+            var inner = "";
+            if kind == 1 {
+                inner = pattern.slice(rest_at,
+                                      pattern.len());
+            } else {
+                // Scoped group must wrap the whole pattern:
+                // its closing paren is the last byte and
+                // parens balance only there.
+                if pattern.len() == 0
+                    || pattern.byte_at(pattern.len() - 1)
+                        != 41 {
+                    return regex11_error(&(
+                        "scoped (?-u:...) must wrap the "
+                        + "whole pattern"));
+                }
+                inner = pattern.slice(rest_at,
+                                      pattern.len() - 1);
+                // Reject when the group closes early.
+                var depth = 1;
+                var i = 0;
+                var early = false;
+                while i < inner.len() {
+                    let b = inner.byte_at(i);
+                    if b == 92 {
+                        i = i + 2;
+                        continue;
+                    }
+                    if b == 91 {
+                        // Skip a class.
+                        i = i + 1;
+                        if i < inner.len()
+                            && inner.byte_at(i) == 94 {
+                            i = i + 1;
+                        }
+                        if i < inner.len()
+                            && inner.byte_at(i) == 93 {
+                            i = i + 1;
+                        }
+                        while i < inner.len()
+                            && inner.byte_at(i) != 93 {
+                            if inner.byte_at(i) == 92 {
+                                i = i + 1;
+                            }
+                            i = i + 1;
+                        }
+                    } else if b == 40 {
+                        depth = depth + 1;
+                    } else if b == 41 {
+                        depth = depth - 1;
+                        if depth == 0 {
+                            early = true;
+                        }
+                    }
+                    i = i + 1;
+                }
+                if early || depth != 1 {
+                    return regex11_error(&(
+                        "scoped (?-u:...) must wrap the "
+                        + "whole pattern"));
+                }
+            }
+            if regex11_contains_byte_flag(&inner) {
+                return regex11_error(&(
+                    "nested (?-u) inside byte mode is "
+                    + "not supported"));
+            }
+            let kept = regex11_flags_without_u(&flags);
+            var byte_pattern = regex11_copy(&inner);
+            if kept.len() > 0 {
+                byte_pattern = "(?" + kept + ")" + inner;
+            }
+            let compiled = regex_bytes_compile(
+                &byte_pattern);
+            return match compiled {
+                Some(bre) => Regex11 {
+                    ok: true, error: "",
+                    byte_mode: true,
+                    pattern: regex11_copy(pattern),
+                    re: regex11_dummy_re(), bre: bre
+                },
+                None => regex11_error(
+                    &"invalid byte-mode pattern")
+            };
+        }
+        // Leading flags without -u: Unicode mode, but a
+        // later (?-u) would mix modes.
+        if regex11_contains_byte_flag(pattern) {
+            return regex11_error(&(
+                "mixed Unicode and (?-u) byte atoms in "
+                + "one pattern are not supported"));
+        }
+    } else if regex11_contains_byte_flag(pattern) {
+        return regex11_error(&(
+            "mixed Unicode and (?-u) byte atoms in "
+            + "one pattern are not supported"));
+    }
+    let compiled = regex_compile(pattern);
+    return match compiled {
+        Some(re) => Regex11 {
+            ok: true, error: "", byte_mode: false,
+            pattern: regex11_copy(pattern),
+            re: re, bre: regex11_dummy_bre()
+        },
+        None => regex11_error(&"invalid pattern")
+    };
+}
+// Leftmost match span (start, end) byte offsets, or
+// (-1, -1). Byte mode: longest at the leftmost start.
+// Unicode mode: the engine's leftmost-longest span.
+fn regex11_search(re: &Regex11, text: &String)
+        -> (Int, Int) {
+    if !re.ok {
+        return (0 - 1, 0 - 1);
+    }
+    if re.byte_mode {
+        return match regex_bytes_search(&re.bre, text) {
+            Some(span) => span,
+            None => (0 - 1, 0 - 1)
+        };
+    }
+    return match regex_search(&re.re, text) {
+        Some(span) => span,
+        None => (0 - 1, 0 - 1)
+    };
+}
+fn regex11_full_match(re: &Regex11, text: &String)
+        -> Bool {
+    if !re.ok {
+        return false;
+    }
+    if re.byte_mode {
+        return regex_bytes_full_match(&re.bre, text);
+    }
+    return regex_full_match(&re.re, text);
+}
+// All non-overlapping match spans, flattened
+// [s0, e0, s1, e1, ...].
+fn regex11_find_all(re: &Regex11, text: &String)
+        -> List<Int> {
+    if !re.ok {
+        return [];
+    }
+    if re.byte_mode {
+        return regex_bytes_find_all(&re.bre, text);
+    }
+    return regex_find_all(&re.re, text);
+}
+fn regex11_group_count(re: &Regex11) -> Int {
+    if re.byte_mode {
+        return regex_bytes_group_count(&re.bre);
+    }
+    return regex_group_count(&re.re);
+}
+
+// ---------- full case folding ----------
+
+// Flat [cp, count, folded...] table: every codepoint
+// whose CaseFolding.txt full fold (status F) is longer
+// than one codepoint (104 entries, Unicode 15.1 data as
+// in std/regex.yev).
+fn regex11_full_fold_table() -> List<Int> {
+    return [
+        223, 2, 115, 115, 304, 2, 105, 775, 329, 2, 700, 110,
+        496, 2, 106, 780, 912, 3, 953, 776, 769, 944, 3, 965,
+        776, 769, 1415, 2, 1381, 1410, 7830, 2, 104, 817, 7831, 2,
+        116, 776, 7832, 2, 119, 778, 7833, 2, 121, 778, 7834, 2,
+        97, 702, 7838, 2, 115, 115, 8016, 2, 965, 787, 8018, 3,
+        965, 787, 768, 8020, 3, 965, 787, 769, 8022, 3, 965, 787,
+        834, 8064, 2, 7936, 953, 8065, 2, 7937, 953, 8066, 2, 7938,
+        953, 8067, 2, 7939, 953, 8068, 2, 7940, 953, 8069, 2, 7941,
+        953, 8070, 2, 7942, 953, 8071, 2, 7943, 953, 8072, 2, 7936,
+        953, 8073, 2, 7937, 953, 8074, 2, 7938, 953, 8075, 2, 7939,
+        953, 8076, 2, 7940, 953, 8077, 2, 7941, 953, 8078, 2, 7942,
+        953, 8079, 2, 7943, 953, 8080, 2, 7968, 953, 8081, 2, 7969,
+        953, 8082, 2, 7970, 953, 8083, 2, 7971, 953, 8084, 2, 7972,
+        953, 8085, 2, 7973, 953, 8086, 2, 7974, 953, 8087, 2, 7975,
+        953, 8088, 2, 7968, 953, 8089, 2, 7969, 953, 8090, 2, 7970,
+        953, 8091, 2, 7971, 953, 8092, 2, 7972, 953, 8093, 2, 7973,
+        953, 8094, 2, 7974, 953, 8095, 2, 7975, 953, 8096, 2, 8032,
+        953, 8097, 2, 8033, 953, 8098, 2, 8034, 953, 8099, 2, 8035,
+        953, 8100, 2, 8036, 953, 8101, 2, 8037, 953, 8102, 2, 8038,
+        953, 8103, 2, 8039, 953, 8104, 2, 8032, 953, 8105, 2, 8033,
+        953, 8106, 2, 8034, 953, 8107, 2, 8035, 953, 8108, 2, 8036,
+        953, 8109, 2, 8037, 953, 8110, 2, 8038, 953, 8111, 2, 8039,
+        953, 8114, 2, 8048, 953, 8115, 2, 945, 953, 8116, 2, 940,
+        953, 8118, 2, 945, 834, 8119, 3, 945, 834, 953, 8124, 2,
+        945, 953, 8130, 2, 8052, 953, 8131, 2, 951, 953, 8132, 2,
+        942, 953, 8134, 2, 951, 834, 8135, 3, 951, 834, 953, 8140,
+        2, 951, 953, 8146, 3, 953, 776, 768, 8147, 3, 953, 776,
+        769, 8150, 2, 953, 834, 8151, 3, 953, 776, 834, 8162, 3,
+        965, 776, 768, 8163, 3, 965, 776, 769, 8164, 2, 961, 787,
+        8166, 2, 965, 834, 8167, 3, 965, 776, 834, 8178, 2, 8060,
+        953, 8179, 2, 969, 953, 8180, 2, 974, 953, 8182, 2, 969,
+        834, 8183, 3, 969, 834, 953, 8188, 2, 969, 953, 64256, 2,
+        102, 102, 64257, 2, 102, 105, 64258, 2, 102, 108, 64259, 3,
+        102, 102, 105, 64260, 3, 102, 102, 108, 64261, 2, 115, 116,
+        64262, 2, 115, 116, 64275, 2, 1396, 1398, 64276, 2, 1396, 1381,
+        64277, 2, 1396, 1387, 64278, 2, 1406, 1398, 64279, 2, 1396, 1389,
+    ];
+}
+// The multi-codepoint full fold of cp, or "" when cp
+// folds to a single codepoint (or itself).
+fn regex11_multi_fold(cp: Int) -> String {
+    let table = regex11_full_fold_table();
+    var i = 0;
+    while i < table.len() {
+        let at = table[i];
+        let count = table[i + 1];
+        if at == cp {
+            var out = "";
+            var j = 0;
+            while j < count {
+                out += regex_encode_cp(table[i + 2 + j]);
+                j = j + 1;
+            }
+            return out;
+        }
+        if at > cp {
+            return "";
+        }
+        i = i + 2 + count;
+    }
+    return "";
+}
+fn regex11_is_turkic(locale: &String) -> Bool {
+    return locale == &"tr" || locale == &"az"
+        || locale == &"tr-TR" || locale == &"az-AZ";
+}
+// Full fold of one codepoint under a locale ("" = the
+// default Unicode fold).
+fn regex11_fold_cp(cp: Int, locale: &String) -> String {
+    if regex11_is_turkic(locale) {
+        if cp == 73 {
+            // I -> dotless ı
+            return regex_encode_cp(305);
+        }
+        if cp == 304 {
+            // İ -> i
+            return "i";
+        }
+    }
+    let multi = regex11_multi_fold(cp);
+    if multi.len() > 0 {
+        return multi;
+    }
+    return regex_encode_cp(regex_fold_cp(cp));
+}
+
+struct Regex11Folded {
+    text: String,
+    // start_map[b] = original byte offset of the
+    // character that produced folded byte b;
+    // end_map[b] = original byte offset just past the
+    // character that produced folded byte b-1.
+    // Both have text.len()+1 entries.
+    start_map: List<Int>,
+    end_map: List<Int>
+}
+
+fn regex11_full_fold_locale(text: &String,
+                            locale: &String)
+        -> Regex11Folded {
+    var folded = "";
+    var start_map: List<Int> = [];
+    var end_map: List<Int> = [];
+    end_map.push(0);
+    var pos = 0;
+    while pos < text.len() {
+        let (cp, step) = regex_decode_cp(text, pos);
+        var piece = "";
+        if cp >= 1114112 {
+            // Invalid UTF-8 byte: preserved as itself.
+            piece = text.slice(pos, pos + 1);
+        } else {
+            piece = regex11_fold_cp(cp, locale);
+        }
+        var k = 0;
+        while k < piece.len() {
+            start_map.push(pos);
+            end_map.push(pos + step);
+            k = k + 1;
+        }
+        folded += piece;
+        pos = pos + step;
+    }
+    start_map.push(text.len());
+    return Regex11Folded {
+        text: folded,
+        start_map: start_map, end_map: end_map
+    };
+}
+fn regex11_full_fold(text: &String) -> Regex11Folded {
+    return regex11_full_fold_locale(text, &"");
+}
+// Map a folded span back to original byte offsets.
+fn regex11_unfold_span(folded: &Regex11Folded,
+                       start: Int, end: Int)
+        -> (Int, Int) {
+    if start < 0 || end < start
+        || end > folded.text.len() {
+        return (0 - 1, 0 - 1);
+    }
+    return (folded.start_map[start],
+            folded.end_map[end]);
+}
+
+// Pattern rewriting for full-fold search. Returns
+// (ok, rewritten, error).
+fn regex11_escape_literal(s: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        let special = b == 92 || b == 46 || b == 42
+            || b == 43 || b == 63 || b == 40 || b == 41
+            || b == 91 || b == 93 || b == 123 || b == 125
+            || b == 124 || b == 94 || b == 36;
+        if special {
+            out += "\\";
+        }
+        out += byte_string(b);
+        i = i + 1;
+    }
+    return out;
+}
+fn regex11_hex_value(b: Int) -> Int {
+    if b >= 48 && b <= 57 {
+        return b - 48;
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87;
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55;
+    }
+    return 0 - 1;
+}
+// Decode a \xHH / \uHHHH / \u{...} / \x{...} escape at
+// pattern[pos] == '\\'. Returns (codepoint, next_pos) or
+// (-1, pos) when it is not such an escape.
+fn regex11_decode_escape_cp(pattern: &String, pos: Int)
+        -> (Int, Int) {
+    if pos + 2 >= pattern.len() {
+        return (0 - 1, pos);
+    }
+    let kind = pattern.byte_at(pos + 1);
+    if kind != 120 && kind != 117 {
+        return (0 - 1, pos);
+    }
+    var i = pos + 2;
+    if i < pattern.len() && pattern.byte_at(i) == 123 {
+        i = i + 1;
+        var value = 0;
+        var digits = 0;
+        while i < pattern.len()
+            && regex11_hex_value(pattern.byte_at(i)) >= 0 {
+            value = value * 16
+                + regex11_hex_value(pattern.byte_at(i));
+            digits = digits + 1;
+            i = i + 1;
+        }
+        if digits == 0 || i >= pattern.len()
+            || pattern.byte_at(i) != 125 {
+            return (0 - 1, pos);
+        }
+        return (value, i + 1);
+    }
+    let want = if kind == 120 { 2 } else { 4 };
+    var value = 0;
+    var digits = 0;
+    while digits < want && i < pattern.len()
+        && regex11_hex_value(pattern.byte_at(i)) >= 0 {
+        value = value * 16
+            + regex11_hex_value(pattern.byte_at(i));
+        digits = digits + 1;
+        i = i + 1;
+    }
+    if digits != want {
+        return (0 - 1, pos);
+    }
+    return (value, i);
+}
+
+struct Regex11Rewrite {
+    ok: Bool,
+    pattern: String,
+    error: String
+}
+fn regex11_rewrite_error(message: &String)
+        -> Regex11Rewrite {
+    return Regex11Rewrite {
+        ok: false, pattern: "",
+        error: regex11_copy(message)
+    };
+}
+// Rewrite one class starting at pattern[pos] == '['.
+// Returns (ok, replacement, next_pos, error).
+fn regex11_rewrite_class(pattern: &String, pos: Int,
+                         locale: &String)
+        -> (Bool, String, Int, String) {
+    var i = pos + 1;
+    var negated = false;
+    if i < pattern.len() && pattern.byte_at(i) == 94 {
+        negated = true;
+        i = i + 1;
+    }
+    // Collect raw items until the closing ']'. A ']'
+    // first is a literal in this engine only when
+    // escaped; "[]" is the empty class (stage 10).
+    var items: List<String> = [];
+    var singles: List<Int> = [];
+    var has_multi = false;
+    var complex = false;
+    var closed = false;
+    while i < pattern.len() {
+        let b = pattern.byte_at(i);
+        if b == 93 {
+            closed = true;
+            i = i + 1;
+            break;
+        }
+        if b == 91 || (b == 38 && i + 1 < pattern.len()
+                && pattern.byte_at(i + 1) == 38) {
+            complex = true;
+        }
+        if b == 92 {
+            let (cp, next) =
+                regex11_decode_escape_cp(pattern, i);
+            if cp >= 0 {
+                if regex11_multi_fold(cp).len() > 0 {
+                    has_multi = true;
+                    singles.push(cp);
+                    items.push("");
+                } else {
+                    singles.push(0 - 1);
+                    items.push(pattern.slice(i, next));
+                }
+                i = next;
+                continue;
+            }
+            // Other escape: copy two bytes (or \p{...}).
+            var stop = i + 2;
+            if stop > pattern.len() {
+                stop = pattern.len();
+            }
+            if i + 2 < pattern.len()
+                && (pattern.byte_at(i + 1) == 112
+                    || pattern.byte_at(i + 1) == 80)
+                && pattern.byte_at(i + 2) == 123 {
+                stop = i + 3;
+                while stop < pattern.len()
+                    && pattern.byte_at(stop) != 125 {
+                    stop = stop + 1;
+                }
+                if stop < pattern.len() {
+                    stop = stop + 1;
+                }
+            }
+            singles.push(0 - 1);
+            items.push(pattern.slice(i, stop));
+            i = stop;
+            continue;
+        }
+        let (cp, step) = regex_decode_cp(pattern, i);
+        if cp < 1114112
+            && regex11_multi_fold(cp).len() > 0 {
+            has_multi = true;
+            singles.push(cp);
+            items.push("");
+        } else {
+            singles.push(0 - 1);
+            items.push(pattern.slice(i, i + step));
+        }
+        i = i + step;
+    }
+    if !closed {
+        return (false, "", pos, "unterminated class");
+    }
+    if !has_multi {
+        return (true, pattern.slice(pos, i), i, "");
+    }
+    if negated {
+        return (false, "", pos, "negated class containing "
+            + "a full-fold codepoint is not supported");
+    }
+    if complex {
+        return (false, "", pos, "nested/intersection "
+            + "class containing a full-fold codepoint "
+            + "is not supported");
+    }
+    // Ranges covering a multi-fold codepoint: the '-'
+    // items are raw; a range a-ÿ would keep ß inside the
+    // class, matching the folded text wrongly. Detect a
+    // raw range whose endpoints straddle a multi-fold cp
+    // and refuse by name rather than approximate.
+    var k = 0;
+    while k < items.len() {
+        if items[k].len() == 1
+            && items[k].byte_at(0) == 45
+            && k > 0 && k + 1 < items.len() {
+            return (false, "", pos, "class range beside "
+                + "a full-fold codepoint is not "
+                + "supported; spell the range out");
+        }
+        k = k + 1;
+    }
+    var rest = "";
+    var alternatives: List<String> = [];
+    k = 0;
+    while k < items.len() {
+        if singles[k] >= 0 {
+            alternatives.push(regex11_escape_literal(
+                &regex11_fold_cp(singles[k], locale)));
+        } else {
+            rest += items[k];
+        }
+        k = k + 1;
+    }
+    var out = "(?:";
+    var first = true;
+    if rest.len() > 0 {
+        out += "[" + rest + "]";
+        first = false;
+    }
+    k = 0;
+    while k < alternatives.len() {
+        if !first {
+            out += "|";
+        }
+        out += alternatives[k];
+        first = false;
+        k = k + 1;
+    }
+    out += ")";
+    return (true, out, i, "");
+}
+fn regex11_rewrite_pattern(pattern: &String,
+                           locale: &String)
+        -> Regex11Rewrite {
+    var out = "(?i)";
+    var i = 0;
+    while i < pattern.len() {
+        let b = pattern.byte_at(i);
+        if b == 92 {
+            let (cp, next) =
+                regex11_decode_escape_cp(pattern, i);
+            if cp >= 0
+                && regex11_multi_fold(cp).len() > 0 {
+                out += "(?:"
+                    + regex11_escape_literal(
+                        &regex11_fold_cp(cp, locale))
+                    + ")";
+                i = next;
+                continue;
+            }
+            // Copy the escape verbatim (2 bytes, or a
+            // \p{...} / \b{...} form).
+            var stop = i + 2;
+            if stop > pattern.len() {
+                stop = pattern.len();
+            }
+            if i + 2 < pattern.len()
+                && pattern.byte_at(i + 2) == 123 {
+                stop = i + 3;
+                while stop < pattern.len()
+                    && pattern.byte_at(stop) != 125 {
+                    stop = stop + 1;
+                }
+                if stop < pattern.len() {
+                    stop = stop + 1;
+                }
+            }
+            out += pattern.slice(i, stop);
+            i = stop;
+            continue;
+        }
+        if b == 91 {
+            let (ok, replacement, next, problem) =
+                regex11_rewrite_class(pattern, i, locale);
+            if !ok {
+                return regex11_rewrite_error(&problem);
+            }
+            out += replacement;
+            i = next;
+            continue;
+        }
+        if b == 40 && i + 2 < pattern.len()
+            && pattern.byte_at(i + 1) == 63 {
+            // Flag group: refuse -i (full-fold search is
+            // case-insensitive) and -u (byte mode).
+            var j = i + 2;
+            var flags = "";
+            while j < pattern.len() {
+                let fb = pattern.byte_at(j);
+                if fb == 41 || fb == 58 {
+                    break;
+                }
+                flags += byte_string(fb);
+                j = j + 1;
+            }
+            var negated = false;
+            var k = 0;
+            while k < flags.len() {
+                let fb = flags.byte_at(k);
+                if fb == 45 {
+                    negated = true;
+                } else if negated && fb == 105 {
+                    return regex11_rewrite_error(&(
+                        "(?-i) is not supported in "
+                        + "full-fold search"));
+                } else if negated && fb == 117 {
+                    return regex11_rewrite_error(&(
+                        "(?-u) byte mode does not apply "
+                        + "to full-fold search"));
+                }
+                k = k + 1;
+            }
+            out += pattern.slice(i, j);
+            i = j;
+            continue;
+        }
+        let (cp, step) = regex_decode_cp(pattern, i);
+        if cp < 1114112
+            && regex11_multi_fold(cp).len() > 0 {
+            out += "(?:"
+                + regex11_escape_literal(
+                    &regex11_fold_cp(cp, locale))
+                + ")";
+        } else {
+            out += pattern.slice(i, i + step);
+        }
+        i = i + step;
+    }
+    return Regex11Rewrite {
+        ok: true, pattern: out, error: ""
+    };
+}
+
+struct Regex11FoldMatch {
+    ok: Bool,
+    error: String,
+    found: Bool,
+    start: Int,
+    end: Int,
+    // Flattened capture spans in original offsets,
+    // group 0 first; (-1, -1) = did not participate.
+    captures: List<Int>
+}
+// Case-insensitive search with full case folding.
+// Spans are byte offsets into the original text.
+fn regex11_full_fold_search_locale(pattern: &String,
+                                   text: &String,
+                                   locale: &String)
+        -> Regex11FoldMatch {
+    let rewritten =
+        regex11_rewrite_pattern(pattern, locale);
+    if !rewritten.ok {
+        return Regex11FoldMatch {
+            ok: false, error: regex11_copy(&rewritten.error),
+            found: false, start: 0 - 1, end: 0 - 1,
+            captures: []
+        };
+    }
+    let compiled = regex_compile(&rewritten.pattern);
+    let re = match compiled {
+        Some(value) => value,
+        None => {
+            return Regex11FoldMatch {
+                ok: false,
+                error: "invalid pattern",
+                found: false, start: 0 - 1, end: 0 - 1,
+                captures: []
+            };
+        }
+    };
+    let folded = regex11_full_fold_locale(text, locale);
+    let caps = regex_captures(&re, &folded.text);
+    return match caps {
+        Some(spans) => {
+            var mapped: List<Int> = [];
+            var k = 0;
+            while k + 1 < spans.len() {
+                if spans[k] < 0 {
+                    mapped.push(0 - 1);
+                    mapped.push(0 - 1);
+                } else {
+                    let (s, e) = regex11_unfold_span(
+                        &folded, spans[k], spans[k + 1]);
+                    mapped.push(s);
+                    mapped.push(e);
+                }
+                k = k + 2;
+            }
+            Regex11FoldMatch {
+                ok: true, error: "", found: true,
+                start: mapped[0], end: mapped[1],
+                captures: mapped
+            }
+        },
+        None => Regex11FoldMatch {
+            ok: true, error: "", found: false,
+            start: 0 - 1, end: 0 - 1, captures: []
+        }
+    };
+}
+fn regex11_full_fold_search(pattern: &String,
+                            text: &String)
+        -> Regex11FoldMatch {
+    return regex11_full_fold_search_locale(
+        pattern, text, &"");
+}
+
+// ---------- POSIX submatch-longest ----------
+
+struct Regex11Posix {
+    found: Bool,
+    // False when the step budget ran out: captures are
+    // the best found so far, not proven POSIX.
+    complete: Bool,
+    steps: Int,
+    start: Int,
+    end: Int,
+    captures: List<Int>
+}
+
+struct Regex11Walk {
+    re: Regex,
+    text: String,
+    budget: Int,
+    steps: Int,
+    exhausted: Bool,
+    best_end: Int,
+    best_caps: List<Int>,
+    visited: List<String>
+}
+// Is caps_a better than caps_b under POSIX rules at the
+// same overall end? Group lengths left to right; a null
+// submatch (len 0) beats no submatch (len -1); ties keep
+// the earlier group start.
+fn regex11_caps_better(a: &List<Int>, b: &List<Int>)
+        -> Bool {
+    var g = 1;
+    while 2 * g + 1 < a.len() {
+        let a_len = if a[2 * g] < 0 {
+            0 - 1
+        } else {
+            a[2 * g + 1] - a[2 * g]
+        };
+        let b_len = if b[2 * g] < 0 {
+            0 - 1
+        } else {
+            b[2 * g + 1] - b[2 * g]
+        };
+        if a_len != b_len {
+            return a_len > b_len;
+        }
+        if a[2 * g] != b[2 * g] {
+            if a[2 * g] < 0 {
+                return false;
+            }
+            if b[2 * g] < 0 {
+                return true;
+            }
+            return a[2 * g] < b[2 * g];
+        }
+        g = g + 1;
+    }
+    return false;
+}
+fn regex11_walk_key(state: Int, pos: Int,
+                    caps: &List<Int>) -> String {
+    var key = to_string(state) + ":" + to_string(pos);
+    var i = 0;
+    while i < caps.len() {
+        key += "," + to_string(caps[i]);
+        i = i + 1;
+    }
+    return key;
+}
+fn regex11_walk(w: &mut Regex11Walk, state: Int,
+                pos: Int, caps: &List<Int>) -> Unit {
+    if w.exhausted {
+        return;
+    }
+    w.steps = w.steps + 1;
+    if w.steps > w.budget {
+        w.exhausted = true;
+        return;
+    }
+    let key = regex11_walk_key(state, pos, caps);
+    var seen = false;
+    var i = 0;
+    while i < w.visited.len() {
+        if &w.visited[i] == &key {
+            seen = true;
+        }
+        i = i + 1;
+    }
+    if seen {
+        return;
+    }
+    w.visited.push(key);
+    let kind = w.re.kinds[state];
+    if kind == REGEX_MATCH {
+        var final_caps = regex_copy_ints(caps);
+        final_caps[1] = pos;
+        if pos > w.best_end
+            || (pos == w.best_end
+                && regex11_caps_better(&final_caps,
+                                       &w.best_caps)) {
+            w.best_end = pos;
+            w.best_caps = final_caps;
+        }
+        return;
+    }
+    if kind == REGEX_SPLIT {
+        regex11_walk(w, w.re.out1[state], pos, caps);
+        regex11_walk(w, w.re.out2[state], pos, caps);
+        return;
+    }
+    if kind == REGEX_EPSILON {
+        regex11_walk(w, w.re.out1[state], pos, caps);
+        return;
+    }
+    if kind == REGEX_SAVE {
+        var next_caps = regex_copy_ints(caps);
+        next_caps[w.re.chars[state]] = pos;
+        regex11_walk(w, w.re.out1[state], pos, &next_caps);
+        return;
+    }
+    if kind == REGEX_ASSERT_START
+        || kind == REGEX_ASSERT_END
+        || kind == REGEX_ASSERT_WORD {
+        if regex_assertion_passes(&w.re, state, &w.text,
+                                  pos) {
+            regex11_walk(w, w.re.out1[state], pos, caps);
+        }
+        return;
+    }
+    if pos >= w.text.len() {
+        return;
+    }
+    if kind == REGEX_GRAPHEME {
+        let step = regex_grapheme_len_at(&w.text, pos);
+        if step > 0 {
+            regex11_walk(w, w.re.out1[state],
+                         pos + step, caps);
+        }
+        return;
+    }
+    let (cp, step) = regex_decode_cp(&w.text, pos);
+    if regex_state_matches(&w.re, state, cp) {
+        regex11_walk(w, w.re.out1[state], pos + step, caps);
+    }
+}
+// POSIX captures anchored at start_pos with an explicit
+// step budget (<= 0 selects the default 2000000).
+fn regex11_posix_captures_at_budget(re: &Regex,
+                                    text: &String,
+                                    start_pos: Int,
+                                    budget: Int)
+        -> Regex11Posix {
+    var caps0: List<Int> = [];
+    var i = 0;
+    while i < 2 * (re.group_count + 1) {
+        caps0.push(0 - 1);
+        i = i + 1;
+    }
+    if start_pos < 0 || start_pos > text.len() {
+        return Regex11Posix {
+            found: false, complete: true, steps: 0,
+            start: 0 - 1, end: 0 - 1,
+            captures: regex_copy_ints(&caps0)
+        };
+    }
+    caps0[0] = start_pos;
+    // Clone the Regex value: Regex11Walk owns it.
+    let owned = Regex {
+        kinds: regex_copy_ints(&re.kinds),
+        chars: regex_copy_ints(&re.chars),
+        out1: regex_copy_ints(&re.out1),
+        out2: regex_copy_ints(&re.out2),
+        classes: regex11_copy_strings(&re.classes),
+        start: re.start,
+        group_count: re.group_count,
+        group_names: regex11_copy_strings(&re.group_names),
+        leftmost_first: re.leftmost_first,
+        word_ranges: regex_copy_ints(&re.word_ranges)
+    };
+    var walk = Regex11Walk {
+        re: owned,
+        text: regex11_copy(text),
+        budget: if budget > 0 { budget } else { 2000000 },
+        steps: 0, exhausted: false,
+        best_end: 0 - 1,
+        best_caps: regex_copy_ints(&caps0),
+        visited: []
+    };
+    regex11_walk(&mut walk, re.start, start_pos, &caps0);
+    if walk.best_end < 0 {
+        return Regex11Posix {
+            found: false,
+            complete: !walk.exhausted,
+            steps: walk.steps,
+            start: 0 - 1, end: 0 - 1,
+            captures: regex_copy_ints(&caps0)
+        };
+    }
+    return Regex11Posix {
+        found: true,
+        complete: !walk.exhausted,
+        steps: walk.steps,
+        start: start_pos, end: walk.best_end,
+        captures: walk.best_caps
+    };
+}
+fn regex11_posix_captures_at(re: &Regex, text: &String,
+                             start_pos: Int)
+        -> Regex11Posix {
+    return regex11_posix_captures_at_budget(
+        re, text, start_pos, 0);
+}
+// Leftmost POSIX match: earliest start with any match,
+// longest overall there, submatches longest left to
+// right.
+fn regex11_posix_captures(re: &Regex, text: &String)
+        -> Regex11Posix {
+    var start = 0;
+    var total_steps = 0;
+    while start <= text.len() {
+        let result = regex11_posix_captures_at(
+            re, text, start);
+        total_steps = total_steps + result.steps;
+        if result.found {
+            return Regex11Posix {
+                found: true,
+                complete: result.complete,
+                steps: total_steps,
+                start: result.start, end: result.end,
+                captures: regex_copy_ints(&result.captures)
+            };
+        }
+        if !result.complete {
+            return Regex11Posix {
+                found: false, complete: false,
+                steps: total_steps,
+                start: 0 - 1, end: 0 - 1,
+                captures: regex_copy_ints(&result.captures)
+            };
+        }
+        start = start + regex_unit_len(text, start);
+    }
+    var caps0: List<Int> = [];
+    var i = 0;
+    while i < 2 * (re.group_count + 1) {
+        caps0.push(0 - 1);
+        i = i + 1;
+    }
+    return Regex11Posix {
+        found: false, complete: true,
+        steps: total_steps,
+        start: 0 - 1, end: 0 - 1,
+            captures: regex_copy_ints(&caps0)
+    };
+}
+// Convenience: compile (Unicode, leftmost-longest) and
+// take POSIX captures. found=false with complete=true
+// also covers an invalid pattern; check with
+// regex_compile first when the distinction matters.
+fn regex11_posix_search(pattern: &String, text: &String)
+        -> Regex11Posix {
+    let compiled = regex_compile(pattern);
+    return match compiled {
+        Some(re) => regex11_posix_captures(&re, text),
+        None => Regex11Posix {
+            found: false, complete: true, steps: 0,
+            start: 0 - 1, end: 0 - 1, captures: []
+        }
+    };
+}
