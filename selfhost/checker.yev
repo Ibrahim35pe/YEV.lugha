@@ -2329,6 +2329,7 @@ struct Checker {
     loc_moved: List<Int>,
     visited: List<String>,
     tparams: List<String>,
+    tparam_bounds_cur: List<String>,
     arg_types: List<String>,
     arg_names: List<String>,
     arg_bares: List<String>,
@@ -2425,7 +2426,7 @@ fn new_checker() -> Checker {
         handler_owners: [], handler_names: [],
         const_names: [], const_types: [], const_exprs: [],
         loc_names: [], loc_types: [], loc_mut: [], loc_moved: [],
-        visited: [], tparams: [],
+        visited: [], tparams: [], tparam_bounds_cur: [],
         arg_types: [], arg_names: [], arg_bares: [], arg_borrows: [],
         arg_borrow_muts: [],
         cur_ret: "?", cur_self: "", cur_fn: "", expr_name: "", expr_recv: "",
@@ -2859,6 +2860,15 @@ fn compatible_inner(c: &Checker, a_in: &String, b_in: &String,
         && str_eq(&strip_ref(&b), &"String") {
         return true;
     }
+    // &T where T is expected copies for numeric/Bool T
+    // (Stage 0: `let y: Int = x` with x: &Int; Char and
+    // String do not copy this way). Directional: expected
+    // is a, got is b.
+    if is_ref_type(&b) && !is_ref_type(&a)
+        && (num_is_scalar_type(&a) || str_eq(&a, &"Bool"))
+        && str_eq(&strip_ref(&b), &a) {
+        return true;
+    }
     // Bare generic name vs instantiated: Box vs Box<Int>.
     if is_bare_type(&a) && str_eq(&type_head(&b), &"generic") {
         let args: List<String> = type_args(&b);
@@ -3167,6 +3177,9 @@ fn validate_type(c: &Checker, src: &String, pos: Int,
         let nidx: Int = find_in(&c.type_names, &name);
         if !str_eq(&name, &"Task") && !str_eq(&name, &"Channel")
             && !str_eq(&name, &"Generator")
+            && !str_eq(&name, &"List")
+            && !str_eq(&name, &"Option")
+            && !str_eq(&name, &"Result")
             && nidx < 0
             && c.unknown_import == 0 {
             var msg: String = "unknown generic type `";
@@ -3558,7 +3571,7 @@ fn merge_moved(c: &mut Checker, a: &List<Int>,
 // "name:ARGS>RET;..." with I Int, S &String, B Bool,
 // L List<String>. Returns "ARGS>RET" or "".
 fn net_builtin_sig(name: &String) -> String {
-    let table: String = "tcp_connect:SI>I;tcp_listen:I>I;tcp_accept:I>I;tcp_send:IS>B;tcp_recv:I>S;tcp_close:I>B;udp_bind:I>I;udp_connect:ISI>B;udp_send:IS>B;udp_send_to:ISIS>B;udp_recv:I>S;udp_recv_from:I>S;udp_peer_host:I>S;udp_peer_port:I>I;udp_local_port:I>I;udp_close:I>B;tcp_set_timeout:II>B;udp_set_timeout:II>B;net_resolve:S>S;net_parse_ip:S>S;net_last_error:>I;net_error_string:I>S;net_hostname:>S;tcp_connect_timeout:SII>I;tcp_listen_addr:SI>I;tcp_listen6:I>I;tcp_accept_timeout:II>I;tcp_peer_host:I>S;tcp_peer_port:I>I;tcp_local_host:I>S;tcp_local_port:I>I;tcp_recv_n:II>S;tcp_shutdown:II>B;tcp_set_read_timeout:II>B;tcp_set_write_timeout:II>B;udp_set_read_timeout:II>B;udp_set_write_timeout:II>B;tcp_set_nodelay:IB>B;tcp_get_nodelay:I>I;tcp_set_keepalive:IB>B;tcp_get_keepalive:I>I;tcp_set_keepalive_params:IIII>B;udp_bind_addr:SI>I;udp_bind6:I>I;udp_bind_reuse_addr:SI>I;udp_local_host:I>S;udp_disconnect:I>B;udp_peek:I>S;udp_set_broadcast:IB>B;udp_get_broadcast:I>I;udp_set_ttl:II>B;udp_get_ttl:I>I;udp_set_multicast_ttl:II>B;udp_set_multicast_loop:IB>B;udp_join_multicast:IS>B;udp_leave_multicast:IS>B;sock_set_recv_buffer:II>B;sock_set_send_buffer:II>B;sock_get_recv_buffer:I>I;sock_get_send_buffer:I>I;sock_set_reuseaddr:IB>B;sock_get_reuseaddr:I>I;net_clear_error:>I;net_idna_to_ascii:S>S;net_search_domains:>S;tcp_connect_happy:SIII>I;tcp_connect_start:SI>I;sock_connect_result:I>I;tcp_connect_deadline:SII>I;tcp_accept_deadline:II>I;sock_poll:III>I;sock_poll_cancel:IIII>I;net_cancel_new:>I;net_cancel_signal:I>B;sock_set_nonblocking:IB>B;sock_get_nonblocking:I>I;sock_set_read_deadline:II>B;sock_set_write_deadline:II>B;udp_shutdown:II>B;udp_recv_trunc:II>S;udp_last_datagram_len:>I;tcp_send_parts:IL>I;udp_send_parts:IL>B;udp_send_batch:IL>I;udp_recv_batch:III>S;sock_set_reuseport:IB>B;sock_get_reuseport:I>I;sock_set_v6only:IB>B;sock_get_v6only:I>I;sock_set_linger:IBI>B;sock_get_linger:I>I;tcp_info:I>S;tcp_set_quickack:IB>B;tcp_get_quickack:I>I;tcp_set_cork:IB>B;udp_join_multicast_if:ISS>B;udp_leave_multicast_if:ISS>B;udp_join_source_multicast:ISSS>B;udp_leave_source_multicast:ISSS>B;udp_set_multicast_if:IS>B;udp_join_multicast6:ISI>B;udp_leave_multicast6:ISI>B;sock_family:I>I;io_read_file:S>R;io_write_file:SS>I;io_append_file:SS>I;io_copy_file:SS>I;io_rename:SS>I;io_remove:S>I;io_mkdir:S>I;io_rmdir:S>I;io_list_dir:S>D;io_stat:SB>N;io_watch_open:S>I;io_watch_next:II>S;io_watch_close:I>B;io_chmod:SI>I";
+    let table: String = "tcp_connect:SI>I;tcp_listen:I>I;tcp_accept:I>I;tcp_send:IS>B;tcp_recv:I>S;tcp_close:I>B;udp_bind:I>I;udp_connect:ISI>B;udp_send:IS>B;udp_send_to:ISIS>B;udp_recv:I>S;udp_recv_from:I>S;udp_peer_host:I>S;udp_peer_port:I>I;udp_local_port:I>I;udp_close:I>B;tcp_set_timeout:II>B;udp_set_timeout:II>B;net_resolve:S>S;net_parse_ip:S>S;net_last_error:>I;net_error_string:I>S;net_hostname:>S;tcp_connect_timeout:SII>I;tcp_listen_addr:SI>I;tcp_listen6:I>I;tcp_accept_timeout:II>I;tcp_peer_host:I>S;tcp_peer_port:I>I;tcp_local_host:I>S;tcp_local_port:I>I;tcp_recv_n:II>S;tcp_shutdown:II>B;tcp_set_read_timeout:II>B;tcp_set_write_timeout:II>B;udp_set_read_timeout:II>B;udp_set_write_timeout:II>B;tcp_set_nodelay:IB>B;tcp_get_nodelay:I>I;tcp_set_keepalive:IB>B;tcp_get_keepalive:I>I;tcp_set_keepalive_params:IIII>B;udp_bind_addr:SI>I;udp_bind6:I>I;udp_bind_reuse_addr:SI>I;udp_local_host:I>S;udp_disconnect:I>B;udp_peek:I>S;udp_set_broadcast:IB>B;udp_get_broadcast:I>I;udp_set_ttl:II>B;udp_get_ttl:I>I;udp_set_multicast_ttl:II>B;udp_set_multicast_loop:IB>B;udp_join_multicast:IS>B;udp_leave_multicast:IS>B;sock_set_recv_buffer:II>B;sock_set_send_buffer:II>B;sock_get_recv_buffer:I>I;sock_get_send_buffer:I>I;sock_set_reuseaddr:IB>B;sock_get_reuseaddr:I>I;net_clear_error:>I;net_idna_to_ascii:S>S;net_search_domains:>S;tcp_connect_happy:SIII>I;tcp_connect_start:SI>I;sock_connect_result:I>I;tcp_connect_deadline:SII>I;tcp_accept_deadline:II>I;sock_poll:III>I;sock_poll_cancel:IIII>I;net_cancel_new:>I;net_cancel_signal:I>B;sock_set_nonblocking:IB>B;sock_get_nonblocking:I>I;sock_set_read_deadline:II>B;sock_set_write_deadline:II>B;udp_shutdown:II>B;udp_recv_trunc:II>S;udp_last_datagram_len:>I;tcp_send_parts:IL>I;udp_send_parts:IL>B;udp_send_batch:IL>I;udp_recv_batch:III>S;sock_set_reuseport:IB>B;sock_get_reuseport:I>I;sock_set_v6only:IB>B;sock_get_v6only:I>I;sock_set_linger:IBI>B;sock_get_linger:I>I;tcp_info:I>S;tcp_set_quickack:IB>B;tcp_get_quickack:I>I;tcp_set_cork:IB>B;udp_join_multicast_if:ISS>B;udp_leave_multicast_if:ISS>B;udp_join_source_multicast:ISSS>B;udp_leave_source_multicast:ISSS>B;udp_set_multicast_if:IS>B;udp_join_multicast6:ISI>B;udp_leave_multicast6:ISI>B;sock_family:I>I;io_read_file:S>R;io_read_range:SII>R;io_write_file:SS>I;io_append_file:SS>I;io_copy_file:SS>I;io_rename:SS>I;io_remove:S>I;io_mkdir:S>I;io_rmdir:S>I;io_list_dir:S>D;io_stat:SB>N;io_watch_open:S>I;io_watch_next:II>S;io_watch_close:I>B;io_chmod:SI>I";
     var i: Int = 0;
     while i < table.len() {
         var end: Int = i;
@@ -3694,7 +3707,15 @@ fn parse_tparams(src: &String, pos: Int, allow_bounds: Bool,
             p = colon_end;
             var bound_r: Res = expect_ident(src, p);
             p = bound_r.pos;
-            bounds.push(bound_r.text);
+            var bound_text: String = dup(&bound_r.text);
+            var plus_end: Int = eat(src, p, &"+");
+            while plus_end != p {
+                var more_r: Res = expect_ident(src, plus_end);
+                p = more_r.pos;
+                bound_text = bound_text + "+" + &more_r.text;
+                plus_end = eat(src, p, &"+");
+            }
+            bounds.push(bound_text);
         } else {
             bounds.push("");
         }
@@ -5314,6 +5335,12 @@ fn validate_const_initializer(c: &mut Checker,
                               name: &String,
                               text: &String) -> Unit {
     if c.checking != 1 {
+        return;
+    }
+    // Desugared static-field cells: the initializer is a
+    // runtime initializer (checked as an expression and in
+    // the generated init function), not a const initializer.
+    if starts_with(name, &"__yev_static_") {
         return;
     }
     let idx: Int = find_in(&c.const_names, name);
@@ -7599,6 +7626,13 @@ fn constructor_type(c: &mut Checker, src: &String, pos: Int,
         }
         return result;
     }
+    if contains_str(&c.tparams, owner) {
+        // Associated function on a type parameter
+        // (T::default(), T::data_encode_name()): the
+        // bound trait provides it; stay gradual on the
+        // result type.
+        return "?";
+    }
     if c.checking == 1 && c.unknown_import == 0 {
         if find_in(&c.type_names, owner) < 0
             && !str_eq(owner, &"Option") && !str_eq(owner, &"Result") {
@@ -8178,39 +8212,94 @@ fn parse_postfix(c: &mut Checker, src: &String, pos: Int, ns: Bool,
                                 &strip_ref(
                                     &enc_values[bound_idx]),
                                 0);
-                            if !str_eq(&value_ty, &"?")
-                                && !type_has_tparam(c, &value_ty) {
-                                var satisfied: Bool = false;
-                                let value_owner: String =
-                                    owner_of(&value_ty);
-                                var mi: Int = 0;
-                                while mi < c.trait_impl_owner.len() {
-                                    let meth_owner: String =
-                                        dup(&c.trait_impl_owner[mi]);
-                                    if str_eq(
-                                            &c.trait_impl_trait[mi],
-                                            &bound)
-                                        && (str_eq(&meth_owner,
-                                                   &value_owner)
-                                            || is_subtype_name(
-                                                c, &value_owner,
-                                                &meth_owner)) {
-                                        satisfied = true;
-                                    }
-                                    mi = mi + 1;
-                                }
-                                if !satisfied {
-                                    var msg: String =
-                                        display_type(&value_ty);
-                                    msg = msg
-                                        + " does not implement trait `";
-                                    msg = msg + &bound;
-                                    msg = msg + "` (bound on `";
-                                    msg = msg + &tp_names[tpi];
-                                    msg = msg + "`)";
-                                    die_sem_int(src, call_pos,
+                            let each_bound: List<String> =
+                                split_char(&bound, 43);
+                            var ebi: Int = 0;
+                            while ebi < each_bound.len() {
+                                let one_bound: String =
+                                    dup(&each_bound[ebi]);
+                                if !str_eq(&value_ty, &"?")
+                                    && type_has_tparam(
+                                           c, &value_ty) {
+                                    // A type parameter of the
+                                    // enclosing function must
+                                    // itself declare the bound.
+                                    let cur_idx: Int = find_in(
+                                        &c.tparams, &value_ty);
+                                    if cur_idx >= 0 {
+                                        var declared: Bool =
+                                            false;
+                                        if cur_idx
+                                            < c.tparam_bounds_cur
+                                                .len() {
+                                            let cur_bounds:
+                                                List<String> =
+                                                split_char(
+                                                    &c.tparam_bounds_cur[cur_idx],
+                                                    43);
+                                            if contains_str(
+                                                   &cur_bounds,
+                                                   &one_bound) {
+                                                declared = true;
+                                            }
+                                        }
+                                        if !declared {
+                                            var msg: String =
+                                                "type parameter `";
+                                            msg = msg + &value_ty;
+                                            msg = msg
+                                                + "` does not declare bound `";
+                                            msg = msg + &one_bound;
+                                            msg = msg
+                                                + "` (required by bound on `";
+                                            msg = msg
+                                                + &tp_names[tpi];
+                                            msg = msg + "`)";
+                                            die_sem_int(
+                                                src, call_pos,
                                                 &"E102", &msg);
+                                        }
+                                    }
+                                } else if !str_eq(&value_ty, &"?") {
+                                    var satisfied: Bool = false;
+                                    let value_owner: String =
+                                        owner_of(&value_ty);
+                                    var mi: Int = 0;
+                                    while mi
+                                        < c.trait_impl_owner
+                                            .len() {
+                                        let meth_owner: String =
+                                            dup(&c.trait_impl_owner[mi]);
+                                        if str_eq(
+                                                &c.trait_impl_trait[mi],
+                                                &one_bound)
+                                            && (str_eq(
+                                                    &meth_owner,
+                                                    &value_owner)
+                                                || is_subtype_name(
+                                                    c, &value_owner,
+                                                    &meth_owner)) {
+                                            satisfied = true;
+                                        }
+                                        mi = mi + 1;
+                                    }
+                                    if !satisfied {
+                                        var msg: String =
+                                            display_type(&value_ty);
+                                        msg = msg
+                                            + " does not implement trait `";
+                                        msg = msg + &one_bound;
+                                        msg = msg
+                                            + "` (bound on `";
+                                        msg = msg
+                                            + &tp_names[tpi];
+                                        msg = msg + "`)";
+                                        die_sem_int(
+                                            src, call_pos,
+                                            &"E102", &msg);
+                                    }
                                 }
+                                ebi = ebi + 1;
                             }
                         }
                         if bound_idx < 0 {
@@ -8432,6 +8521,20 @@ fn parse_postfix(c: &mut Checker, src: &String, pos: Int, ns: Bool,
                     msg = msg + &field;
                     msg = msg + "`";
                     die_sem_int(src, dot_pos, &"E101", &msg);
+                }
+                if !str_eq(&recv, &"?")
+                    && !type_has_tparam(c, &recv)
+                    && c.unknown_import == 0
+                    && (num_is_scalar_type(&recv)
+                        || str_eq(&recv, &"Bool")
+                        || str_eq(&recv, &"Char")
+                        || str_eq(&recv, &"String")
+                        || str_eq(&type_head(&recv), &"List")
+                        || str_eq(&type_head(&recv), &"Option")
+                        || str_eq(&type_head(&recv), &"Result")) {
+                    var msg: String = display_type(&recv);
+                    msg = msg + " has no fields or properties";
+                    die_sem_int(src, dot_pos, &"E102", &msg);
                 }
             }
             let is_fn_field: Bool = at_text(src, p, &"(")
@@ -8950,13 +9053,48 @@ fn parse_primary(c: &mut Checker, src: &String, pos: Int, ns: Bool,
                 };
             }
             if c.checking == 1 && c.unknown_import == 0
-                && find_in(&c.type_names, &name) < 0
-                && !str_eq(&name, &"Option")
-                && !str_eq(&name, &"Result") {
-                var msg: String = "unknown name `";
-                msg = msg + &name;
-                msg = msg + "`";
-                die_sem_int(src, pos, &"E101", &msg);
+                && !at_text(src, p, &"(") {
+                let oidx3: Int = find_in(&c.type_names, &name);
+                if oidx3 < 0
+                    && !str_eq(&name, &"Option")
+                    && !str_eq(&name, &"Result") {
+                    var msg: String = "unknown name `";
+                    msg = msg + &name;
+                    msg = msg + "`";
+                    die_sem_int(src, pos, &"E101", &msg);
+                }
+                if oidx3 >= 0
+                    && str_eq(&c.type_kinds[oidx3], &"enum") {
+                    var msg: String = "enum `";
+                    msg = msg + &name;
+                    msg = msg + "` has no variant `";
+                    msg = msg + &part;
+                    msg = msg + "`";
+                    die_sem_int(src, pos, &"E101", &msg);
+                }
+                if oidx3 >= 0 {
+                    var cell_name: String = "__yev_static_";
+                    cell_name = cell_name + &name;
+                    cell_name = cell_name + "_";
+                    cell_name = cell_name + &part;
+                    let cell_idx: Int = find_in(
+                        &c.const_names, &cell_name);
+                    if cell_idx >= 0 {
+                        c.last_bare = dup(&cell_name);
+                        c.last_place = 1;
+                        return Res {
+                            text: dup(
+                                &c.const_types[cell_idx]),
+                            pos: p
+                        };
+                    }
+                    var msg: String = "unknown name `";
+                    msg = msg + &name;
+                    msg = msg + "::";
+                    msg = msg + &part;
+                    msg = msg + "`";
+                    die_sem_int(src, pos, &"E101", &msg);
+                }
             }
             return Res { text: "?", pos: p };
         }
@@ -9009,6 +9147,10 @@ fn parse_primary(c: &mut Checker, src: &String, pos: Int, ns: Bool,
                                       &"", &name, &"constant");
             }
             c.last_place = 2;
+            if starts_with(&name, &"__yev_static_") {
+                c.last_bare = dup(&name);
+                c.last_place = 1;
+            }
             return Res { text: dup(&c.const_types[cidx]), pos: p };
         }
         let fidx: Int = find_in(&c.fn_names, &name);
@@ -9160,6 +9302,8 @@ fn parse_struct_lit(c: &mut Checker, src: &String, pos: Int,
             let fowner: String = dup(&c.field_owners[i]);
             if is_subtype_name(c, &name, &fowner)
                 && c.field_def[i] == 0
+                && !starts_with(&c.field_names[i],
+                                &"__yev_lazy_")
                 && !contains_str(&seen, &c.field_names[i]) {
                 var msg: String = "missing field `";
                 msg = msg + &c.field_names[i];
@@ -10200,7 +10344,9 @@ fn parse_pattern_atom_check(c: &mut Checker, src: &String, pos: Int,
                 while fi < c.field_names.len() {
                     let fowner: String = dup(&c.field_owners[fi]);
                     if is_subtype_name(c, &name, &fowner)
-                        && !contains_str(&seen, &c.field_names[fi]) {
+                        && !contains_str(&seen, &c.field_names[fi])
+                        && !starts_with(&c.field_names[fi],
+                                        &"__yev_lazy_") {
                         missing.push(dup(&c.field_names[fi]));
                     }
                     fi = fi + 1;
@@ -11554,7 +11700,12 @@ fn parse_block(c: &mut Checker, src: &String, pos: Int,
                         die_sem_int(src, stmt_pos, &"E104",
                                     &wmsg);
                     }
-                    if lhs_place != 1 && lhs_place != 3 {
+                    if lhs_place != 1 && lhs_place != 3
+                        && !starts_with(&lhs_bare,
+                                        &"__yev_static_")
+                        && !lt_contains(
+                               &src.slice(stmt_pos, p),
+                               &"__yev_lazy_") {
                         var msg: String =
                             "cannot assign to an immutable value";
                         if lhs_bare.len() > 0 {
@@ -11592,7 +11743,12 @@ fn parse_block(c: &mut Checker, src: &String, pos: Int,
                                     &rmsg);
                     }
                     if lhs_place != 1 && lhs_place != 3
-                        && lhs_prop_kind == 0 {
+                        && lhs_prop_kind == 0
+                        && !starts_with(&lhs_bare,
+                                        &"__yev_static_")
+                        && !lt_contains(
+                               &src.slice(stmt_pos, p),
+                               &"__yev_lazy_") {
                         var msg: String =
                             "cannot assign to an immutable value";
                         if lhs_bare.len() > 0 {
@@ -11960,6 +12116,8 @@ fn check_fn_ctx(c: &mut Checker, src: &String, pos: Int,
     let parts: List<String> = header_parts(&header_r.text);
     let fn_name: String = dup(&parts[0]);
     let saved_tparams: List<String> = copy_strs(&c.tparams);
+    let saved_tparam_bounds: List<String> =
+        copy_strs(&c.tparam_bounds_cur);
     let saved_ret: String = dup(&c.cur_ret);
     let saved_self: String = dup(&c.cur_self);
     let saved_fn: String = dup(&c.cur_fn);
@@ -11979,9 +12137,18 @@ fn check_fn_ctx(c: &mut Checker, src: &String, pos: Int,
     c.tparams = tparam_names(&parts[1]);
     // Owner type parameters are also in scope inside methods.
     if str_eq(owner, &"Channel") || str_eq(owner, &"Generator")
-        || str_eq(owner, &"Task") {
+        || str_eq(owner, &"Task") || str_eq(owner, &"List")
+        || str_eq(owner, &"Option") {
         if !contains_str(&c.tparams, &"T") {
             c.tparams.push("T");
+        }
+    }
+    if str_eq(owner, &"Result") {
+        if !contains_str(&c.tparams, &"T") {
+            c.tparams.push("T");
+        }
+        if !contains_str(&c.tparams, &"E") {
+            c.tparams.push("E");
         }
     }
     if owner.len() > 0 {
@@ -11999,15 +12166,23 @@ fn check_fn_ctx(c: &mut Checker, src: &String, pos: Int,
         }
     }
     let bounds: List<String> = tparam_bounds(&parts[1]);
+    c.tparam_bounds_cur = copy_strs(&bounds);
     var i: Int = 0;
     while i < bounds.len() {
         if bounds[i].len() > 0 && c.checking == 1
-            && find_in(&c.type_names, &bounds[i]) < 0
             && c.unknown_import == 0 {
-            var msg: String = "unknown trait `";
-            msg = msg + &bounds[i];
-            msg = msg + "` in type parameter bound";
-            die_sem_int(src, pos, &"E101", &msg);
+            let each_bound: List<String> =
+                split_char(&bounds[i], 43);
+            var bi: Int = 0;
+            while bi < each_bound.len() {
+                if find_in(&c.type_names, &each_bound[bi]) < 0 {
+                    var msg: String = "unknown trait `";
+                    msg = msg + &each_bound[bi];
+                    msg = msg + "` in type parameter bound";
+                    die_sem_int(src, pos, &"E101", &msg);
+                }
+                bi = bi + 1;
+            }
         }
         i = i + 1;
     }
@@ -12039,8 +12214,12 @@ fn check_fn_ctx(c: &mut Checker, src: &String, pos: Int,
         var self_ty: String = dup(owner);
         if str_eq(owner, &"Generator")
             || str_eq(owner, &"Channel")
-            || str_eq(owner, &"Task") {
+            || str_eq(owner, &"Task")
+            || str_eq(owner, &"List")
+            || str_eq(owner, &"Option") {
             self_ty = "(generic " + owner + " T)";
+        } else if str_eq(owner, &"Result") {
+            self_ty = "(generic Result T E)";
         } else {
             let oidx: Int = find_in(&c.type_names, owner);
             if oidx >= 0
@@ -12269,6 +12448,7 @@ fn check_fn_ctx(c: &mut Checker, src: &String, pos: Int,
     c.gen_elem = saved_gen_elem;
     c.loop_labels = saved_labels;
     c.tparams = saved_tparams;
+    c.tparam_bounds_cur = saved_tparam_bounds;
     c.cur_ret = saved_ret;
     c.cur_self = saved_self;
     c.cur_fn = saved_fn;
@@ -12342,6 +12522,24 @@ fn override_sig_matches(c: &Checker, child_sig: &String,
         i = i + 1;
     }
     return true;
+}
+
+// Display name for a desugared overload method:
+// __yev_lt_ovm_<name>__... shows as <name>.
+fn demangle_ovm(name: &String) -> String {
+    if starts_with(name, &"__yev_lt_ovm_") {
+        let rest: String = name.slice(13, name.len());
+        var i: Int = 0;
+        while i + 1 < rest.len() {
+            if rest.byte_at(i) == 95
+                && rest.byte_at(i + 1) == 95 {
+                return rest.slice(0, i);
+            }
+            i = i + 1;
+        }
+        return rest;
+    }
+    return dup(name);
 }
 
 fn validate_inheritance(c: &mut Checker, src: &String) -> Int {
@@ -12481,7 +12679,7 @@ fn validate_inheritance(c: &mut Checker, src: &String) -> Int {
                 }
                 if (c.type_flags[oidx] & 5) == 0 {
                     var msg: String = "`abstract` method `";
-                    msg = msg + &mname;
+                    msg = msg + &demangle_ovm(&mname);
                     msg = msg + "` in class `";
                     msg = msg + &owner;
                     msg = msg + "`, which is not `abstract` or `sealed`";
@@ -12491,21 +12689,21 @@ fn validate_inheritance(c: &mut Checker, src: &String) -> Int {
                 let sk: Int = sig_self_kind(&msig);
                 if sk != 2 && sk != 3 {
                     var msg: String = "`abstract` method `";
-                    msg = msg + &mname;
+                    msg = msg + &demangle_ovm(&mname);
                     msg = msg + "` must take `self: &Self` or `self: &mut Self`";
                     die_sem_int(src, c.meth_pos[mi], &"E102",
                                 &msg);
                 }
                 if c.meth_vis[mi] == 2 {
                     var msg: String = "`abstract` method `";
-                    msg = msg + &mname;
+                    msg = msg + &demangle_ovm(&mname);
                     msg = msg + "` cannot be `private`";
                     die_sem_int(src, c.meth_pos[mi], &"E102",
                                 &msg);
                 }
                 if (c.meth_flags[mi] & 2) != 0 {
                     var msg: String = "method `";
-                    msg = msg + &mname;
+                    msg = msg + &demangle_ovm(&mname);
                     msg = msg + "` cannot be both `abstract` and `final`";
                     die_sem_int(src, c.meth_pos[mi], &"E102",
                                 &msg);
@@ -12524,7 +12722,7 @@ fn validate_inheritance(c: &mut Checker, src: &String) -> Int {
                     || c.meth_async[ancestor] == 1)
                     && (ask != 0 || msk != 0) {
                     var omsg: String = "`";
-                    omsg = omsg + &mname;
+                    omsg = omsg + &demangle_ovm(&mname);
                     omsg = omsg + "` in class `";
                     omsg = omsg + &owner;
                     omsg = omsg
@@ -12535,14 +12733,14 @@ fn validate_inheritance(c: &mut Checker, src: &String) -> Int {
                 if ask == 0 && msk == 0 {
                     if (c.meth_flags[mi] & 4) != 0 {
                         var msg: String = "associated function `";
-                        msg = msg + &mname;
+                        msg = msg + &demangle_ovm(&mname);
                         msg = msg + "` cannot be marked `override`";
                         die_sem_int(src, c.meth_pos[mi],
                                     &"E102", &msg);
                     }
                 } else if ask == 0 || msk == 0 {
                     var msg: String = "method `";
-                    msg = msg + &mname;
+                    msg = msg + &demangle_ovm(&mname);
                     msg = msg + "` in class `";
                     msg = msg + &owner;
                     msg = msg + "` conflicts with an ancestor associated function/method";
@@ -12552,7 +12750,7 @@ fn validate_inheritance(c: &mut Checker, src: &String) -> Int {
                     if c.meth_trait[mi].len() == 0
                         && (c.meth_flags[mi] & 4) == 0 {
                         var msg: String = "method `";
-                        msg = msg + &mname;
+                        msg = msg + &demangle_ovm(&mname);
                         msg = msg + "` in class `";
                         msg = msg + &owner;
                         msg = msg + "` overrides an ancestor method; mark it `override`";
@@ -12561,14 +12759,14 @@ fn validate_inheritance(c: &mut Checker, src: &String) -> Int {
                     }
                     if (c.meth_flags[ancestor] & 2) != 0 {
                         var msg: String = "method `";
-                        msg = msg + &mname;
+                        msg = msg + &demangle_ovm(&mname);
                         msg = msg + "` cannot override a `final` method";
                         die_sem_int(src, c.meth_pos[mi],
                                     &"E102", &msg);
                     }
                     if msk == 1 {
                         var msg: String = "method `";
-                        msg = msg + &mname;
+                        msg = msg + &demangle_ovm(&mname);
                         msg = msg + "` takes `self` by value and cannot override a virtual method";
                         die_sem_int(src, c.meth_pos[mi],
                                     &"E102", &msg);
@@ -12576,7 +12774,7 @@ fn validate_inheritance(c: &mut Checker, src: &String) -> Int {
                     if msk != ask
                         || !override_sig_matches(c, &msig, &asig, &mname) {
                         var msg: String = "override `";
-                        msg = msg + &mname;
+                        msg = msg + &demangle_ovm(&mname);
                         msg = msg + "` in class `";
                         msg = msg + &owner;
                         msg = msg + "` does not match the ancestor signature";
@@ -12585,7 +12783,7 @@ fn validate_inheritance(c: &mut Checker, src: &String) -> Int {
                     }
                     if c.meth_vis[mi] > c.meth_vis[ancestor] {
                         var msg: String = "override `";
-                        msg = msg + &mname;
+                        msg = msg + &demangle_ovm(&mname);
                         msg = msg + "` in class `";
                         msg = msg + &owner;
                         msg = msg + "` narrows the visibility of the ancestor method";
@@ -12595,7 +12793,7 @@ fn validate_inheritance(c: &mut Checker, src: &String) -> Int {
                 }
             } else if (c.meth_flags[mi] & 4) != 0 {
                 var msg: String = "`override` method `";
-                msg = msg + &mname;
+                msg = msg + &demangle_ovm(&mname);
                 msg = msg + "` in class `";
                 msg = msg + &owner;
                 msg = msg + "` overrides nothing: no ancestor declares it";
@@ -12603,7 +12801,7 @@ fn validate_inheritance(c: &mut Checker, src: &String) -> Int {
             }
         } else if c.meth_flags[mi] != 0 {
             var msg: String = "`abstract`/`final`/`override` method `";
-            msg = msg + &c.meth_names[mi];
+            msg = msg + &demangle_ovm(&c.meth_names[mi]);
             msg = msg + "` is only allowed in a class or an inherent `impl` of a class";
             die_sem_int(src, c.meth_pos[mi], &"E102", &msg);
         }
@@ -12626,7 +12824,7 @@ fn validate_inheritance(c: &mut Checker, src: &String) -> Int {
                         var msg: String = "class `";
                         msg = msg + &owner;
                         msg = msg + "` does not implement `abstract` method `";
-                        msg = msg + &mname;
+                        msg = msg + &demangle_ovm(&mname);
                         msg = msg + "`; implement it with `override` or declare the class `abstract`";
                         die_sem_int(src, c.type_pos[ti],
                                     &"E102", &msg);
@@ -13022,6 +13220,39 @@ fn check_program(c: &mut Checker, src: &String) -> Int {
             var value_r: Res = parse_expr(c, src, p, false, 1);
             p = value_r.pos;
             p = expect(src, p, &";");
+            if c.checking == 1
+                && starts_with(&name_r.text,
+                               &"__yev_lt_rich_") {
+                // Grouped-import marker from the desugar:
+                // __yev_lt_rich_<len>_<orig>_<suffix>. The
+                // selected name must exist among the
+                // registered (imported) declarations.
+                let rest: String = name_r.text.slice(
+                    14, name_r.text.len());
+                var ulen: Int = 0;
+                var ui: Int = 0;
+                while ui < rest.len()
+                    && rest.byte_at(ui) >= 48
+                    && rest.byte_at(ui) <= 57 {
+                    ulen = ulen * 10
+                        + (rest.byte_at(ui) - 48);
+                    ui = ui + 1;
+                }
+                if ui + 1 + ulen <= rest.len() {
+                    let orig: String = rest.slice(
+                        ui + 1, ui + 1 + ulen);
+                    if find_in(&c.fn_names, &orig) < 0
+                        && find_in(&c.type_names, &orig) < 0
+                        && find_in(&c.const_names, &orig)
+                            < 0 {
+                        var rmsg: String =
+                            "grouped import selects unknown name `";
+                        rmsg = rmsg + &orig + "`";
+                        die_sem_int(src, item_pos, &"E101",
+                                    &rmsg);
+                    }
+                }
+            }
             var what: String = "initializer of const `";
             what = what + &name_r.text;
             what = what + "`";
@@ -13124,6 +13355,74 @@ fn check_program(c: &mut Checker, src: &String) -> Int {
             if trait_name.len() > 0 && c.checking == 1 {
                 var i: Int = 0;
                 while i < c.meth_names.len() {
+                    if str_eq(&c.meth_owners[i], &trait_name)
+                        && contains_str(&impl_methods,
+                                        &c.meth_names[i]) {
+                        // Signature must match the trait
+                        // (Self := owner on both sides).
+                        var j: Int = 0;
+                        var impl_idx: Int = 0 - 1;
+                        while j < c.meth_names.len() {
+                            if str_eq(&c.meth_owners[j], &owner)
+                                && str_eq(&c.meth_trait[j],
+                                          &trait_name)
+                                && str_eq(&c.meth_names[j],
+                                          &c.meth_names[i]) {
+                                impl_idx = j;
+                            }
+                            j = j + 1;
+                        }
+                        if impl_idx >= 0 {
+                            var self_names: List<String> =
+                                ["Self"];
+                            var self_values: List<String> =
+                                [dup(&owner)];
+                            let want_sig: String = subst_type(
+                                &c.meth_sigs[i], &self_names,
+                                &self_values);
+                            let got_sig: String = subst_type(
+                                &c.meth_sigs[impl_idx],
+                                &self_names, &self_values);
+                            let want_params: List<String> =
+                                sig_params(&want_sig);
+                            let got_params: List<String> =
+                                sig_params(&got_sig);
+                            var sig_ok: Bool =
+                                want_params.len()
+                                    == got_params.len()
+                                && c.meth_async[i]
+                                    == c.meth_async[impl_idx];
+                            var pi: Int = 0;
+                            while sig_ok
+                                && pi < want_params.len() {
+                                if !compatible(
+                                        c, &want_params[pi],
+                                        &got_params[pi])
+                                    || !compatible(
+                                           c, &got_params[pi],
+                                           &want_params[pi]) {
+                                    sig_ok = false;
+                                }
+                                pi = pi + 1;
+                            }
+                            if sig_ok
+                                && !compatible(
+                                       c, &sig_ret(&want_sig),
+                                       &sig_ret(&got_sig)) {
+                                sig_ok = false;
+                            }
+                            if !sig_ok {
+                                var msg: String = "method `";
+                                msg = msg + &c.meth_names[i];
+                                msg = msg
+                                    + "` does not match trait `";
+                                msg = msg + &trait_name;
+                                msg = msg + "`";
+                                die_sem_int(src, item_pos,
+                                            &"E102", &msg);
+                            }
+                        }
+                    }
                     if str_eq(&c.meth_owners[i], &trait_name)
                         && !contains_str(&impl_methods,
                                          &c.meth_names[i]) {
@@ -21110,13 +21409,10 @@ fn lt_where_merge(toks: &List<MTok>, e: &mut LtEdits,
                 lt_die(toks, wi, &"E002", &msg);
             }
             if bnds[idx].len() > 0 {
-                var msg: String =
-                    "multiple bounds on type parameter `";
-                msg = msg + &pname;
-                msg = msg + "` are not supported";
-                lt_die(toks, wi, &"E102", &msg);
+                bnds[idx] = bnds[idx] + "+" + &bound;
+            } else {
+                bnds[idx] = bound;
             }
-            bnds[idx] = bound;
         }
         k = k + 1;
     }
@@ -24932,7 +25228,6 @@ fn lt_method_candidate(d: &LtDecls, fi: Int) -> Bool {
     return d.fn_owner[fi].len() > 0
         && !meta_starts(&d.fn_name[fi], &"$")
         && !meta_starts(&d.fn_name[fi], &"__yev_lt_")
-        && !lt_is_op_name(&d.fn_name[fi])
         && !lt_decl_in_trait(d, fi);
 }
 
@@ -25667,17 +25962,84 @@ fn lt_op_prec(op: &String) -> Int {
 }
 
 // Find an operator method on owner; returns fn index or -1.
+// Overloaded operator sets arrive mangled as
+// __yev_lt_ovm_<mname>__... from the method-overload pass.
+fn lt_op_name_matches(name: &String, mname: &String) -> Bool {
+    if str_eq(name, mname) {
+        return true;
+    }
+    var prefix: String = "__yev_lt_ovm_";
+    prefix = prefix + mname + "__";
+    return meta_starts(name, &prefix);
+}
+
 fn lt_find_op_method(d: &LtDecls, owner: &String,
                      mname: &String) -> Int {
     var fi: Int = 0;
     while fi < d.fn_name.len() {
         if str_eq(&d.fn_owner[fi], owner)
-            && str_eq(&d.fn_name[fi], mname) {
+            && lt_op_name_matches(&d.fn_name[fi], mname) {
             return fi;
         }
         fi = fi + 1;
     }
     return 0 - 1;
+}
+
+// Operator candidate whose non-self parameter type matches
+// the right-hand type (overload sets); falls back to the
+// first candidate when the type is unknown.
+fn lt_op_candidate_count(d: &LtDecls, owner: &String,
+                         mname: &String) -> Int {
+    var count: Int = 0;
+    var fi: Int = 0;
+    while fi < d.fn_name.len() {
+        if str_eq(&d.fn_owner[fi], owner)
+            && lt_op_name_matches(&d.fn_name[fi], mname) {
+            count = count + 1;
+        }
+        fi = fi + 1;
+    }
+    return count;
+}
+
+fn lt_find_op_method_typed(d: &LtDecls, owner: &String,
+                           mname: &String,
+                           rhs_ty: &String) -> Int {
+    var first: Int = 0 - 1;
+    var fi: Int = 0;
+    while fi < d.fn_name.len() {
+        if str_eq(&d.fn_owner[fi], owner)
+            && lt_op_name_matches(&d.fn_name[fi], mname) {
+            if first < 0 {
+                first = fi;
+            }
+            if rhs_ty.len() > 0 {
+                let params: List<Int> = lt_fn_params(d, fi);
+                var k: Int = 0;
+                while k < params.len() {
+                    if d.par_self[params[k]] == 0 {
+                        var pty: String =
+                            dup(&d.par_ty[params[k]]);
+                        if meta_starts(&pty, &"&mut") {
+                            pty = pty.slice(4, pty.len());
+                        } else if meta_starts(&pty, &"&") {
+                            pty = pty.slice(1, pty.len());
+                        }
+                        if str_eq(&pty, rhs_ty)
+                            || str_eq(
+                                   &lt_type_head(&pty),
+                                   &lt_type_head(rhs_ty)) {
+                            return fi;
+                        }
+                    }
+                    k = k + 1;
+                }
+            }
+        }
+        fi = fi + 1;
+    }
+    return first;
 }
 
 // End of an operator right-hand side: a unary primary,
@@ -25810,14 +26172,37 @@ fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
                 && lt_find_type(&d, &head) >= 0 {
                 var mname: String = lt_op_method(&t);
                 var negate: Bool = false;
-                var mi: Int = lt_find_op_method(&d, &head,
-                                                &mname);
+                // Infer the RHS type only for overload
+                // sets; single candidates need no typing
+                // (this pass runs on the self-host
+                // sources at fixed-point time).
+                var mi: Int = lt_find_op_method(
+                    &d, &head, &mname);
+                if lt_op_candidate_count(&d, &head, &mname)
+                    > 1 {
+                    let rhs_ty0: String = lt_infer_type(
+                        toks, &d, &vars, i + 1,
+                        lt_op_rhs_end(toks, i + 1, prec));
+                    mi = lt_find_op_method_typed(
+                        &d, &head, &mname, &rhs_ty0);
+                }
                 if mi < 0 && str_eq(&t, &"!=") {
                     mi = lt_find_op_method(&d, &head, &"eq");
+                    if lt_op_candidate_count(&d, &head, &"eq")
+                        > 1 {
+                        let rhs_ty1: String = lt_infer_type(
+                            toks, &d, &vars, i + 1,
+                            lt_op_rhs_end(toks, i + 1, prec));
+                        mi = lt_find_op_method_typed(
+                            &d, &head, &"eq", &rhs_ty1);
+                    }
                     if mi >= 0 {
                         mname = "eq";
                         negate = true;
                     }
+                }
+                if mi >= 0 {
+                    mname = dup(&d.fn_name[mi]);
                 }
                 if mi >= 0 {
                     if prec == 1 {
@@ -25914,12 +26299,16 @@ fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
             } else {
                 "not"
             };
-            if head.len() > 0
-                && lt_find_op_method(&d, &head, &mname) >= 0 {
+            let umi: Int = if head.len() > 0 {
+                lt_find_op_method(&d, &head, &mname)
+            } else {
+                0 - 1
+            };
+            if umi >= 0 {
                 var text: String = lt_join_sp(toks, i + 1,
                                               pe);
                 text = text + ".";
-                text = text + &mname;
+                text = text + &d.fn_name[umi];
                 text = text + "()";
                 lt_edit(&mut e, i, pe, &text,
                         lt_line(toks, i));
@@ -25934,11 +26323,19 @@ fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
             let recv_ty: String = lt_infer_type(
                 toks, &d, &vars, recv_a, i);
             let head: String = lt_type_head(&recv_ty);
-            let mi: Int = if head.len() > 0 {
-                lt_find_op_method(&d, &head, &"get")
-            } else {
-                0 - 1
-            };
+            var mi: Int = 0 - 1;
+            if head.len() > 0 {
+                mi = lt_find_op_method(&d, &head, &"get");
+                if lt_op_candidate_count(&d, &head, &"get")
+                    > 1 {
+                    let idx_close0: Int = lt_match(toks, i);
+                    let idx_ty: String = lt_infer_type(
+                        toks, &d, &vars, i + 1,
+                        idx_close0 - 1);
+                    mi = lt_find_op_method_typed(
+                        &d, &head, &"get", &idx_ty);
+                }
+            }
             if mi >= 0
                 && lt_find_type(&d, &head) >= 0 {
                 let close: Int = lt_match(toks, i);
@@ -25955,7 +26352,9 @@ fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
                 }
                 var text: String = lt_join_sp(toks, recv_a,
                                               i);
-                text = text + ".get(";
+                text = text + ".";
+                text = text + &d.fn_name[mi];
+                text = text + "(";
                 if borrow {
                     text = text + "&";
                 }
@@ -29558,6 +29957,807 @@ fn lt_pass_derive_super(toks: &List<MTok>) -> LtOut {
 // conservative: a missed trigger leaves the form for the
 // core parser/checker/compiler, which reject it with their
 // subset diagnostics rather than miscompiling it.
+// ---- closure10: langtools2 tail ----
+//
+// Rich imports (alias/grouped/re-export/conditional),
+// static fields, lazy fields, companion objects and
+// generic-method turbofish, rewritten into the subset:
+// - `import "x" as geo;` becomes a plain import and
+//   `geo::name` becomes `name` (a local declaration with
+//   the same name is a clear subset diagnostic, never a
+//   silent capture). Grouped imports become a plain
+//   import plus renames and a marker const the checker
+//   validates against the imported declarations.
+//   `pub import` becomes a plain import (transitive
+//   registration/summary already re-exports). Conditional
+//   imports keep/drop by host (linux/unix/debug here).
+// - `static count: Int = 7` in a struct/class/companion
+//   becomes a `__yev_static_<Owner>_count` const cell:
+//   the checker allows assignment to it, the self-host
+//   compiler emits a .bss cell, loads/stores it, and
+//   calls the generated `__yev_static_init_<hash>`
+//   before main (declaration order). `Owner::count`
+//   rewrites to the cell name.
+// - `lazy v: T = init` becomes a hidden
+//   `__yev_lazy_v: List<List<T>>` field (literals gain
+//   `[[]]`) plus a property getter that computes once
+//   and caches; assignment stays read-only, as Stage 0.
+// - `companion S { ... }` becomes `impl S { ... }` with
+//   its static/lazy members handled as above.
+// - `recv.method::<Args>(...)` rewrites to the hoisted
+//   generic free function with explicit type arguments
+//   when the declaration is visible; otherwise the
+//   turbofish is stripped for the later passes/core.
+
+struct LtSL {
+    owners: List<String>,
+    names: List<String>,
+    kinds: List<String>,
+    append: String,
+    init_text: String
+}
+
+fn lt_sl_new() -> LtSL {
+    return LtSL { owners: [], names: [], kinds: [],
+                  append: "", init_text: "" };
+}
+
+// Scan members in [a, b) of owner for static/lazy fields,
+// adding edits and appended declarations.
+fn lt_scan_static_lazy(toks: &List<MTok>, d: &LtDecls,
+                       owner: &String, a: Int, b: Int,
+                       e: &mut LtEdits,
+                       sl: &mut LtSL) -> Unit {
+    let ti: Int = lt_find_type(d, owner);
+    let generic_owner: Bool = ti >= 0
+        && d.ty_params[ti].len() > 0;
+    var i: Int = a;
+    while i < b {
+        let start: Int = i;
+        var is_static: Bool = false;
+        var is_lazy: Bool = false;
+        var vis: String = "";
+        var j: Int = i;
+        while j < b && mt_kind(toks, j) == 0
+            && lt_is_modifier(&lt_txt(toks, j)) {
+            let m: String = lt_txt(toks, j);
+            if str_eq(&m, &"static") {
+                is_static = true;
+            }
+            if str_eq(&m, &"lazy") {
+                is_lazy = true;
+            }
+            if str_eq(&m, &"pub")
+                || str_eq(&m, &"protected")
+                || str_eq(&m, &"private") {
+                vis = dup(&m);
+            }
+            j = j + 1;
+        }
+        if (is_static || is_lazy) && mt_kind(toks, j) == 0
+            && lt_is(toks, j + 1, &":") {
+            if generic_owner {
+                var msg: String =
+                    "static/lazy fields on generic owner `";
+                msg = msg + owner;
+                msg = msg
+                    + "` are not supported by the self-hosted tools yet";
+                lt_die(toks, start, &"E205", &msg);
+            }
+            let fname: String = lt_txt(toks, j);
+            let ta: Int = j + 2;
+            let te: Int = lt_type_end(toks, ta);
+            let fty: String = lt_join_sp(toks, ta, te);
+            var init_text: String = "";
+            var k: Int = te;
+            if lt_is(toks, k, &"=") {
+                let ia: Int = k + 1;
+                var depth: Int = 0;
+                k = ia;
+                var scanning: Bool = true;
+                while scanning && k < b {
+                    let t: String = lt_txt(toks, k);
+                    if str_eq(&t, &"(") || str_eq(&t, &"[")
+                        || str_eq(&t, &"{") {
+                        depth = depth + 1;
+                    } else if str_eq(&t, &")")
+                        || str_eq(&t, &"]")
+                        || str_eq(&t, &"}") {
+                        if depth == 0 {
+                            scanning = false;
+                        } else {
+                            depth = depth - 1;
+                        }
+                    } else if depth == 0
+                        && (str_eq(&t, &",")
+                            || str_eq(&t, &";")) {
+                        scanning = false;
+                    }
+                    if scanning {
+                        k = k + 1;
+                    }
+                }
+                init_text = lt_join_sp(toks, ia, k);
+            }
+            var member_end: Int = k;
+            if lt_is(toks, member_end, &",")
+                || lt_is(toks, member_end, &";") {
+                member_end = member_end + 1;
+            }
+            if is_static {
+                if init_text.len() == 0 {
+                    var msg: String = "static field `";
+                    msg = msg + &fname;
+                    msg = msg + "` needs an initializer";
+                    lt_die(toks, start, &"E002", &msg);
+                }
+                sl.owners.push(dup(owner));
+                sl.names.push(dup(&fname));
+                sl.kinds.push("static");
+                var cell: String = "__yev_static_";
+                cell = cell + owner + "_" + &fname;
+                var decl: String = "const ";
+                decl = decl + &cell + ": " + &fty + " = "
+                    + &init_text + ";\n";
+                sl.append = sl.append + &decl;
+                sl.init_text = sl.init_text + "    "
+                    + &cell + " = " + &init_text + ";\n";
+                lt_edit(e, start, member_end, &"",
+                        lt_line(toks, start));
+            } else {
+                if init_text.len() == 0 {
+                    var msg: String = "lazy field `";
+                    msg = msg + &fname;
+                    msg = msg + "` needs an initializer";
+                    lt_die(toks, start, &"E002", &msg);
+                }
+                sl.owners.push(dup(owner));
+                sl.names.push(dup(&fname));
+                sl.kinds.push("lazy");
+                var hidden: String = "";
+                if vis.len() > 0 {
+                    hidden = hidden + &vis + " ";
+                }
+                hidden = hidden + "__yev_lazy_" + &fname
+                    + ": List<List<" + &fty + ">>,";
+                lt_edit(e, start, member_end, &hidden,
+                        lt_line(toks, start));
+                var getter: String = "impl ";
+                getter = getter + owner + " { get "
+                    + &fname + " -> " + &fty
+                    + " { if self.__yev_lazy_" + &fname
+                    + "[0].len() == 0 { self.__yev_lazy_"
+                    + &fname + "[0] = [" + &init_text
+                    + "]; } return self.__yev_lazy_"
+                    + &fname + "[0][0]; } }\n";
+                sl.append = sl.append + &getter;
+            }
+            i = member_end;
+        } else if lt_is(toks, j, &"fn")
+            || lt_is(toks, j, &"get")
+            || lt_is(toks, j, &"set") {
+            // Skip a method/property whole.
+            var k: Int = j;
+            var scanning: Bool = true;
+            while scanning && k < b {
+                if lt_is(toks, k, &"{") {
+                    k = lt_match(toks, k);
+                    scanning = false;
+                } else if lt_is(toks, k, &";") {
+                    k = k + 1;
+                    scanning = false;
+                } else if lt_is(toks, k, &"(")
+                    || lt_is(toks, k, &"[") {
+                    k = lt_match(toks, k);
+                } else {
+                    k = k + 1;
+                }
+            }
+            i = k;
+        } else {
+            i = i + 1;
+        }
+    }
+}
+
+fn lt_pass_langtools2(toks: &List<MTok>) -> LtOut {
+    // Cheap trigger scan: this pass runs first in every
+    // desugar iteration, and the self-host sources (the
+    // fixed-point input) contain none of these forms, so
+    // it must not rescan declarations every iteration.
+    var triggered: Bool = false;
+    var ti0: Int = 0;
+    while ti0 < toks.len() && !triggered {
+        if mt_kind(toks, ti0) == 0 {
+            if lt_is(toks, ti0, &"companion")
+                && mt_kind(toks, ti0 + 1) == 0
+                && (lt_is(toks, ti0 + 2, &"{")
+                    || lt_is(toks, ti0 + 2, &"<")) {
+                triggered = true;
+            } else if lt_is(toks, ti0, &"import")
+                && mt_kind(toks, ti0 + 1) == 2
+                && (lt_is(toks, ti0 + 2, &"as")
+                    || lt_is(toks, ti0 + 2, &"{")
+                    || lt_is(toks, ti0 + 2, &"if")) {
+                triggered = true;
+            } else if lt_is(toks, ti0, &"pub")
+                && lt_is(toks, ti0 + 1, &"import")
+                && mt_kind(toks, ti0 + 2) == 2 {
+                triggered = true;
+            } else if (lt_is(toks, ti0, &"static")
+                    || lt_is(toks, ti0, &"lazy"))
+                && mt_kind(toks, ti0 + 1) == 0
+                && lt_is(toks, ti0 + 2, &":") {
+                triggered = true;
+            } else if lt_is(toks, ti0 + 1, &"::")
+                && mt_kind(toks, ti0 + 2) == 0
+                && (lt_is(toks, ti0 + 3, &"=")
+                    || lt_is(toks, ti0 + 3, &"+=")
+                    || lt_is(toks, ti0 + 3, &"-=")
+                    || lt_is(toks, ti0 + 3, &"*=")
+                    || lt_is(toks, ti0 + 3, &"/=")
+                    || lt_is(toks, ti0 + 3, &"%=")) {
+                triggered = true;
+            } else if lt_is(toks, ti0 + 1, &"::")
+                && lt_is(toks, ti0 + 2, &"<")
+                && (lt_is(toks, ti0 - 1, &".")
+                    || lt_is(toks, ti0 - 1, &"::")) {
+                triggered = true;
+            }
+        }
+        ti0 = ti0 + 1;
+    }
+    if !triggered {
+        // Empty token list: lt_desugar only adopts the
+        // result when changed == 1, and copying the whole
+        // token list every iteration is exactly the cost
+        // this guard exists to avoid.
+        return LtOut { toks: [], changed: 0 };
+    }
+    let d: LtDecls = lt_scan_decls(toks);
+    var e: LtEdits = lt_edits_new();
+    var sl: LtSL = lt_sl_new();
+    var append: String = "";
+    let suffix: String = lt_hash_suffix(toks);
+    // Static/lazy members of declared types.
+    var ti: Int = 0;
+    while ti < d.ty_name.len() {
+        if str_eq(&d.ty_kind[ti], &"struct")
+            || str_eq(&d.ty_kind[ti], &"class")
+            || str_eq(&d.ty_kind[ti], &"record") {
+            lt_scan_static_lazy(
+                toks, &d, &d.ty_name[ti],
+                d.ty_body_a[ti], d.ty_body_b[ti],
+                &mut e, &mut sl);
+        }
+        ti = ti + 1;
+    }
+    // Companion objects at top level.
+    var depth: Int = 0;
+    var i: Int = 0;
+    while i < toks.len() {
+        if lt_is(toks, i, &"{") {
+            depth = depth + 1;
+        } else if lt_is(toks, i, &"}") {
+            depth = depth - 1;
+        }
+        if depth == 0 && lt_is(toks, i, &"companion")
+            && mt_kind(toks, i + 1) == 0 {
+            let owner: String = lt_txt(toks, i + 1);
+            if lt_is(toks, i + 2, &"<") {
+                lt_die(toks, i, &"E205",
+                       &"generic companion objects are not supported by the self-hosted tools yet");
+            }
+            if lt_is(toks, i + 2, &"{") {
+                let close: Int = lt_match(toks, i + 2);
+                lt_edit(&mut e, i, i + 1, &"impl",
+                        lt_line(toks, i));
+                lt_scan_static_lazy(
+                    toks, &d, &owner, i + 3, close - 1,
+                    &mut e, &mut sl);
+                i = close - 1;
+            }
+        }
+        i = i + 1;
+    }
+    // Rich imports at top level.
+    var alias_names: List<String> = [];
+    var rename_from: List<String> = [];
+    var rename_to: List<String> = [];
+    depth = 0;
+    i = 0;
+    while i < toks.len() {
+        if lt_is(toks, i, &"{") {
+            depth = depth + 1;
+        } else if lt_is(toks, i, &"}") {
+            depth = depth - 1;
+        }
+        var imp_i: Int = 0 - 1;
+        var is_pub: Bool = false;
+        if depth == 0 && lt_is(toks, i, &"import")
+            && mt_kind(toks, i + 1) == 2 {
+            imp_i = i;
+        } else if depth == 0 && lt_is(toks, i, &"pub")
+            && lt_is(toks, i + 1, &"import")
+            && mt_kind(toks, i + 2) == 2 {
+            imp_i = i + 1;
+            is_pub = true;
+        }
+        if imp_i >= 0 {
+            let target: String = lt_txt(toks, imp_i + 1);
+            let after: Int = imp_i + 2;
+            var semi: Int = after;
+            while semi < toks.len()
+                && !lt_is(toks, semi, &";") {
+                if lt_is(toks, semi, &"{") {
+                    semi = lt_match(toks, semi);
+                } else {
+                    semi = semi + 1;
+                }
+            }
+            var plain: String = "import ";
+            plain = plain + &target + ";";
+            if lt_is(toks, after, &";") {
+                if is_pub {
+                    lt_edit(&mut e, i, semi + 1, &plain,
+                            lt_line(toks, i));
+                }
+            } else if lt_is(toks, after, &"as")
+                && mt_kind(toks, after + 1) == 0 {
+                alias_names.push(lt_txt(toks, after + 1));
+                lt_edit(&mut e, i, semi + 1, &plain,
+                        lt_line(toks, i));
+            } else if lt_is(toks, after, &"{") {
+                let close: Int = lt_match(toks, after);
+                let pieces: LtRanges = lt_split_top(
+                    toks, after + 1, close - 1, &",");
+                var k: Int = 0;
+                while k < pieces.starts.len() {
+                    let pa: Int = pieces.starts[k];
+                    let pb: Int = pieces.ends[k];
+                    if pa < pb && mt_kind(toks, pa) == 0 {
+                        let orig: String =
+                            lt_txt(toks, pa);
+                        if lt_is(toks, pa + 1, &"as")
+                            && mt_kind(toks, pa + 2) == 0 {
+                            let alias: String =
+                                lt_txt(toks, pa + 2);
+                            if !str_eq(&alias, &orig) {
+                                rename_from.push(alias);
+                                rename_to.push(dup(&orig));
+                            }
+                        }
+                        var marker: String =
+                            "const __yev_lt_rich_";
+                        marker = marker
+                            + &int_to_string(orig.len())
+                            + "_" + &orig + "_" + &suffix
+                            + ": String = \"yevrich\";\n";
+                        append = append + &marker;
+                    }
+                    k = k + 1;
+                }
+                lt_edit(&mut e, i, semi + 1, &plain,
+                        lt_line(toks, i));
+            } else if lt_is(toks, after, &"if") {
+                var j: Int = after + 1;
+                var negated: Bool = false;
+                if lt_is(toks, j, &"!") {
+                    negated = true;
+                    j = j + 1;
+                }
+                let cond: String = lt_txt(toks, j);
+                var known: Bool = true;
+                var holds: Bool = false;
+                if str_eq(&cond, &"linux")
+                    || str_eq(&cond, &"unix")
+                    || str_eq(&cond, &"debug") {
+                    holds = true;
+                } else if str_eq(&cond, &"macos")
+                    || str_eq(&cond, &"windows")
+                    || str_eq(&cond, &"android")
+                    || str_eq(&cond, &"ios")
+                    || str_eq(&cond, &"release") {
+                    holds = false;
+                } else {
+                    known = false;
+                }
+                if !known {
+                    var msg: String =
+                        "unknown import condition `";
+                    msg = msg + &cond;
+                    msg = msg
+                        + "`; use linux/macos/windows/android/ios/unix/debug/release";
+                    lt_die(toks, after, &"E002", &msg);
+                }
+                if negated {
+                    holds = !holds;
+                }
+                if holds {
+                    lt_edit(&mut e, i, semi + 1, &plain,
+                            lt_line(toks, i));
+                } else {
+                    lt_edit(&mut e, i, semi + 1, &"",
+                            lt_line(toks, i));
+                }
+            }
+            i = semi;
+        }
+        i = i + 1;
+    }
+    // Local declaration names, for capture checks.
+    var local_names: List<String> = [];
+    ti = 0;
+    while ti < d.ty_name.len() {
+        local_names.push(dup(&d.ty_name[ti]));
+        ti = ti + 1;
+    }
+    var fi: Int = 0;
+    while fi < d.fn_name.len() {
+        if d.fn_owner[fi].len() == 0 {
+            local_names.push(dup(&d.fn_name[fi]));
+        }
+        fi = fi + 1;
+    }
+    var ci: Int = 0;
+    while ci < d.cn_name.len() {
+        local_names.push(dup(&d.cn_name[ci]));
+        ci = ci + 1;
+    }
+    // Alias references, grouped renames, static cells.
+    i = 0;
+    while i < toks.len() {
+        if mt_kind(toks, i) == 0
+            && lt_is(toks, i + 1, &"::")
+            && mt_kind(toks, i + 2) == 0
+            && !lt_is(toks, i - 1, &".") {
+            let head: String = lt_txt(toks, i);
+            let member: String = lt_txt(toks, i + 2);
+            if lt_in_list(&alias_names, &head) {
+                if lt_in_list(&local_names, &member) {
+                    var msg: String =
+                        "rich import alias `";
+                    msg = msg + &head + "::" + &member
+                        + "` collides with a local declaration of `"
+                        + &member
+                        + "` in the self-hosted tools";
+                    lt_die(toks, i, &"E205", &msg);
+                }
+                lt_edit(&mut e, i, i + 3, &member,
+                        lt_line(toks, i));
+                i = i + 2;
+            } else {
+                var found_static: Bool = false;
+                var si: Int = 0;
+                while si < sl.names.len() {
+                    if str_eq(&sl.kinds[si], &"static")
+                        && str_eq(&sl.owners[si], &head)
+                        && str_eq(&sl.names[si], &member) {
+                        found_static = true;
+                        var cell: String =
+                            "__yev_static_";
+                        cell = cell + &head + "_"
+                            + &member;
+                        lt_edit(&mut e, i, i + 3, &cell,
+                                lt_line(toks, i));
+                    }
+                    si = si + 1;
+                }
+                if !found_static {
+                    // Imported static assignment target:
+                    // `Owner::name = ...` / `+= ...` /
+                    // `Owner::name.field = ...` can only
+                    // be a static cell (the declaring
+                    // file emitted it); reads resolve in
+                    // the checker/compiler cores.
+                    var j: Int = i + 3;
+                    var scanning_steps: Bool = true;
+                    while scanning_steps {
+                        if lt_is(toks, j, &".")
+                            && mt_kind(toks, j + 1) == 0 {
+                            j = j + 2;
+                        } else if lt_is(toks, j, &"[") {
+                            j = lt_match(toks, j);
+                        } else {
+                            scanning_steps = false;
+                        }
+                    }
+                    if lt_is(toks, j, &"=")
+                        || lt_is(toks, j, &"+=")
+                        || lt_is(toks, j, &"-=")
+                        || lt_is(toks, j, &"*=")
+                        || lt_is(toks, j, &"/=")
+                        || lt_is(toks, j, &"%=") {
+                        var cell2: String =
+                            "__yev_static_";
+                        cell2 = cell2 + &head + "_"
+                            + &member;
+                        lt_edit(&mut e, i, i + 3, &cell2,
+                                lt_line(toks, i));
+                    }
+                }
+            }
+        } else if mt_kind(toks, i) == 0
+            && lt_in_list(&rename_from, &lt_txt(toks, i))
+            && !lt_is(toks, i - 1, &".")
+            && !lt_is(toks, i - 1, &"::")
+            && !lt_is(toks, i + 1, &":")
+            && !lt_is(toks, i - 1, &"fn")
+            && !lt_is(toks, i - 1, &"struct")
+            && !lt_is(toks, i - 1, &"class")
+            && !lt_is(toks, i - 1, &"enum")
+            && !lt_is(toks, i - 1, &"trait")
+            && !lt_is(toks, i - 1, &"const")
+            && !lt_is(toks, i - 1, &"type")
+            && !lt_is(toks, i - 1, &"as")
+            && !lt_is(toks, i - 1, &"import") {
+            let alias: String = lt_txt(toks, i);
+            if lt_in_list(&local_names, &alias) {
+                var msg: String =
+                    "grouped import alias `";
+                msg = msg + &alias
+                    + "` collides with a local declaration in the self-hosted tools";
+                lt_die(toks, i, &"E205", &msg);
+            }
+            var ri: Int = 0;
+            while ri < rename_from.len() {
+                if str_eq(&rename_from[ri], &alias) {
+                    lt_edit(&mut e, i, i + 1,
+                            &rename_to[ri],
+                            lt_line(toks, i));
+                }
+                ri = ri + 1;
+            }
+        }
+        i = i + 1;
+    }
+    // Lazy hidden fields in struct/class literals.
+    var has_lazy: Bool = false;
+    var si2: Int = 0;
+    while si2 < sl.names.len() {
+        if str_eq(&sl.kinds[si2], &"lazy") {
+            has_lazy = true;
+        }
+        si2 = si2 + 1;
+    }
+    if has_lazy {
+        i = 0;
+        while i + 1 < toks.len() {
+            if mt_kind(toks, i) == 0
+                && lt_is(toks, i + 1, &"{")
+                && !lt_is(toks, i - 1, &"struct")
+                && !lt_is(toks, i - 1, &"class")
+                && !lt_is(toks, i - 1, &"record")
+                && !lt_is(toks, i - 1, &"enum")
+                && !lt_is(toks, i - 1, &"impl")
+                && !lt_is(toks, i - 1, &"trait")
+                && !lt_is(toks, i - 1, &"companion")
+                && !lt_is(toks, i - 1, &"fn")
+                && !lt_is(toks, i - 1, &".")
+                && !lt_is(toks, i - 1, &"::") {
+                let owner: String = lt_txt(toks, i);
+                // Lazy fields of owner and its ancestors.
+                var hidden_names: List<String> = [];
+                var cur: String = dup(&owner);
+                var steps: Int = 0;
+                while cur.len() > 0 && steps < 64 {
+                    var sj: Int = 0;
+                    while sj < sl.names.len() {
+                        if str_eq(&sl.kinds[sj], &"lazy")
+                            && str_eq(&sl.owners[sj],
+                                      &cur)
+                            && !lt_in_list(
+                                   &hidden_names,
+                                   &sl.names[sj]) {
+                            hidden_names.push(
+                                dup(&sl.names[sj]));
+                        }
+                        sj = sj + 1;
+                    }
+                    let cti: Int = lt_find_type(&d, &cur);
+                    if cti < 0
+                        || d.ty_parent[cti].len() == 0 {
+                        cur = "";
+                    } else {
+                        cur = lt_type_head(
+                            &d.ty_parent[cti]);
+                    }
+                    steps = steps + 1;
+                }
+                if hidden_names.len() > 0 {
+                    let close: Int = lt_match(toks, i + 1);
+                    // Literal shape: empty, or every
+                    // top-level piece is `name: expr`,
+                    // and no pattern introducer before it
+                    // in the statement.
+                    var literal: Bool = true;
+                    if close > i + 3 {
+                        let pieces: LtRanges =
+                            lt_split_top(toks, i + 2,
+                                         close - 1, &",");
+                        var k: Int = 0;
+                        while k < pieces.starts.len() {
+                            let pa: Int =
+                                pieces.starts[k];
+                            let pb: Int = pieces.ends[k];
+                            if pa < pb
+                                && !(mt_kind(toks, pa)
+                                         == 0
+                                     && lt_is(toks,
+                                              pa + 1,
+                                              &":")) {
+                                literal = false;
+                            }
+                            k = k + 1;
+                        }
+                    }
+                    if lt_is(toks, close, &"=>") {
+                        literal = false;
+                    }
+                    var back: Int = i - 1;
+                    var scanning_back: Bool = true;
+                    while scanning_back && back >= 0 {
+                        let bt: String =
+                            lt_txt(toks, back);
+                        if str_eq(&bt, &";")
+                            || str_eq(&bt, &"{")
+                            || str_eq(&bt, &"}") {
+                            scanning_back = false;
+                        } else if str_eq(&bt, &"=") {
+                            scanning_back = false;
+                        } else if str_eq(&bt, &"let")
+                            || str_eq(&bt, &"var")
+                            || str_eq(&bt, &"match")
+                            || str_eq(&bt, &"for")
+                            || str_eq(&bt, &"if")
+                            || str_eq(&bt, &"while") {
+                            literal = false;
+                            scanning_back = false;
+                        } else {
+                            back = back - 1;
+                        }
+                    }
+                    if literal {
+                        var insert: String = "";
+                        var hj: Int = 0;
+                        while hj < hidden_names.len() {
+                            if close > i + 3
+                                && !lt_is(toks, close - 2,
+                                          &",") {
+                                insert = insert + ", ";
+                            }
+                            insert = insert
+                                + "__yev_lazy_"
+                                + &hidden_names[hj]
+                                + ": [[]], ";
+                            hj = hj + 1;
+                        }
+                        lt_edit(&mut e, close - 1,
+                                close - 1, &insert,
+                                lt_line(toks, i));
+                    }
+                }
+            }
+            i = i + 1;
+        }
+    }
+    // Generic-method turbofish.
+    let vars: LtVars = lt_var_types(toks, &d);
+    i = 0;
+    while i + 3 < toks.len() {
+        if mt_kind(toks, i) == 0
+            && lt_is(toks, i + 1, &"::")
+            && lt_is(toks, i + 2, &"<")
+            && (lt_is(toks, i - 1, &".")
+                || lt_is(toks, i - 1, &"::")) {
+            let close: Int = lt_angle_close(toks, i + 2);
+            if close > 0 && lt_is(toks, close + 1, &"(") {
+                let mname: String = lt_txt(toks, i);
+                let targs: String = lt_join_sp(
+                    toks, i + 3, close);
+                let args_end: Int = lt_match(
+                    toks, close + 1);
+                let arg_text: String = lt_join_sp(
+                    toks, close + 2, args_end - 1);
+                var done: Bool = false;
+                if lt_is(toks, i - 1, &".") {
+                    let recv_a: Int =
+                        lt_primary_start(toks, i - 1);
+                    let recv_ty: String = lt_infer_type(
+                        toks, &d, &vars, recv_a, i - 1);
+                    let recv_head: String =
+                        lt_type_head(&recv_ty);
+                    fi = 0;
+                    while fi < d.fn_name.len() && !done {
+                        if d.fn_owner[fi].len() > 0
+                            && str_eq(&d.fn_name[fi],
+                                      &mname)
+                            && d.fn_params[fi].len() > 0
+                            && (recv_head.len() == 0
+                                || lt_owner_matches(
+                                       &d,
+                                       &d.fn_owner[fi],
+                                       &recv_head)) {
+                            let params: List<Int> =
+                                lt_fn_params(&d, fi);
+                            var self_kind: Int = 1;
+                            var k: Int = 0;
+                            while k < params.len() {
+                                if d.par_self[params[k]]
+                                    > 0 {
+                                    self_kind =
+                                        d.par_self[
+                                            params[k]];
+                                }
+                                k = k + 1;
+                            }
+                            var text: String =
+                                lt_gm_mangled(&d, fi);
+                            text = text + "::<" + &targs
+                                + ">(";
+                            if self_kind == 2 {
+                                text = text + "&";
+                            } else if self_kind == 3 {
+                                text = text + "&mut ";
+                            }
+                            text = text + &lt_join_sp(
+                                toks, recv_a, i - 1);
+                            if arg_text.len() > 0 {
+                                text = text + ", "
+                                    + &arg_text;
+                            }
+                            text = text + ")";
+                            lt_edit(&mut e, recv_a,
+                                    args_end, &text,
+                                    lt_line(toks, i));
+                            done = true;
+                        }
+                        fi = fi + 1;
+                    }
+                } else if mt_kind(toks, i - 2) == 0 {
+                    let owner: String =
+                        lt_txt(toks, i - 2);
+                    fi = 0;
+                    while fi < d.fn_name.len() && !done {
+                        if str_eq(&d.fn_owner[fi], &owner)
+                            && str_eq(&d.fn_name[fi],
+                                      &mname)
+                            && d.fn_params[fi].len() > 0 {
+                            var text: String =
+                                lt_gm_mangled(&d, fi);
+                            text = text + "::<" + &targs
+                                + ">(" + &arg_text + ")";
+                            lt_edit(&mut e, i - 2,
+                                    args_end, &text,
+                                    lt_line(toks, i));
+                            done = true;
+                        }
+                        fi = fi + 1;
+                    }
+                }
+                if !done {
+                    // Strip the turbofish; later passes
+                    // or the core resolve/reject the call.
+                    lt_edit(&mut e, i + 1, close + 1, &"",
+                            lt_line(toks, i));
+                }
+                i = args_end - 1;
+            }
+        }
+        i = i + 1;
+    }
+    append = append + &sl.append;
+    if sl.init_text.len() > 0 {
+        var init_fn: String = "fn __yev_static_init_";
+        init_fn = init_fn + &suffix + "() -> Unit {\n";
+        init_fn = init_fn + &sl.init_text + "}\n";
+        append = append + &init_fn;
+    }
+    return lt_apply_edits(
+        toks, &e, &append,
+        lt_line(toks, toks.len() - 1));
+}
+
 fn lt_needs_desugar(toks: &List<MTok>) -> Bool {
     var i: Int = 0;
     var depth: Int = 0;
@@ -29694,6 +30894,47 @@ fn lt_needs_desugar(toks: &List<MTok>) -> Bool {
         if mt_kind(toks, i) == 0 {
             if lt_is(toks, i, &"super")
                 && lt_is(toks, i + 1, &"(") {
+                return true;
+            }
+            if lt_is(toks, i, &"companion")
+                && mt_kind(toks, i + 1) == 0
+                && (lt_is(toks, i + 2, &"{")
+                    || lt_is(toks, i + 2, &"<")) {
+                return true;
+            }
+            if lt_is(toks, i, &"import")
+                && mt_kind(toks, i + 1) == 2
+                && (lt_is(toks, i + 2, &"as")
+                    || lt_is(toks, i + 2, &"{")
+                    || lt_is(toks, i + 2, &"if")) {
+                return true;
+            }
+            if lt_is(toks, i, &"pub")
+                && lt_is(toks, i + 1, &"import")
+                && mt_kind(toks, i + 2) == 2 {
+                return true;
+            }
+            if (lt_is(toks, i, &"static")
+                    || lt_is(toks, i, &"lazy"))
+                && mt_kind(toks, i + 1) == 0
+                && lt_is(toks, i + 2, &":") {
+                return true;
+            }
+            if lt_is(toks, i + 1, &"::")
+                && mt_kind(toks, i + 2) == 0
+                && (lt_is(toks, i + 3, &"=")
+                    || lt_is(toks, i + 3, &"+=")
+                    || lt_is(toks, i + 3, &"-=")
+                    || lt_is(toks, i + 3, &"*=")
+                    || lt_is(toks, i + 3, &"/=")
+                    || lt_is(toks, i + 3, &"%=")) {
+                // Imported static assignment target.
+                return true;
+            }
+            if lt_is(toks, i + 1, &"::")
+                && lt_is(toks, i + 2, &"<")
+                && (lt_is(toks, i - 1, &".")
+                    || lt_is(toks, i - 1, &"::")) {
                 return true;
             }
             if lt_is(toks, i, &"deserialize")
@@ -29861,8 +31102,24 @@ fn lt_desugar(src: &String) -> String {
     }
     var changed_any: Int = 0;
     var iter: Int = 0;
+    // Langtools2 source forms are rewritten by the first
+    // pass that sees them; once it reports no change it
+    // is not run again (later passes generate subset
+    // forms only). Re-running it every iteration made
+    // the fixed-point compile of compiler.yev segfault
+    // under token-list copying.
+    var langtools2_done: Bool = false;
     while iter < 40 {
         var changed: Int = 0;
+        if !langtools2_done {
+            var out0: LtOut = lt_pass_langtools2(&toks);
+            if out0.changed == 1 {
+                changed = 1;
+                toks = out0.toks;
+            } else {
+                langtools2_done = true;
+            }
+        }
         var out1: LtOut = lt_pass_simple(&toks);
         if out1.changed == 1 {
             changed = 1;
@@ -35677,6 +36934,37 @@ fn main() -> Int {
     register_program(&mut checker, &expanded, &path);
     validate_inheritance(&mut checker, &expanded);
     check_program(&mut checker, &expanded);
+    // Imported-body rechecking: bodies of transitive
+    // relative and pkg: imports are checked too, each as
+    // its own library file (Stage 0 rejects a bad body in
+    // an imported file even when it is never called).
+    var imp_visited: List<String> = [];
+    imp_visited.push(meta_normalize_path(&path));
+    var imp_paths: List<String> = [];
+    var imp_srcs: List<String> = [];
+    var imp_meta: Meta = meta_new(&source, 1, 1, 0);
+    lt_collect_imports(&mut imp_meta, &lt_desugar(&source),
+                       &path, &mut imp_visited,
+                       &mut imp_paths, &mut imp_srcs);
+    var imp_i: Int = 0;
+    while imp_i < imp_paths.len() {
+        let imp_path: String = dup(&imp_paths[imp_i]);
+        let imp_src: String = dup(&imp_srcs[imp_i]);
+        let imp_expanded: String =
+            lt_expand_file_with_extern(&imp_src, &imp_path,
+                                       1, 0);
+        var imp_checker: Checker = new_checker();
+        imp_checker.visited.push(
+            normalize_path(&imp_path));
+        imp_checker.import_stack.push(
+            normalize_path(&imp_path));
+        register_program(&mut imp_checker, &imp_expanded,
+                         &imp_path);
+        validate_inheritance(&mut imp_checker,
+                             &imp_expanded);
+        check_program(&mut imp_checker, &imp_expanded);
+        imp_i = imp_i + 1;
+    }
     if !lib {
         let midx: Int = find_in(&checker.fn_names, &"main");
         if midx < 0 {
