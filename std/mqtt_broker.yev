@@ -3116,3 +3116,1124 @@ fn mqtt_broker_load_persistence(
     }
     state.last_persisted = mqtt_broker_persist_encode(state);
 }
+
+// ---- closure batch 12 (stage 4): MQTT bridging ----
+//
+// A bridge connects a local broker to a remote broker and
+// forwards messages between them under topic-mapping
+// rules (the Mosquitto bridge model): each rule has a
+// direction (in = remote -> local, out = local ->
+// remote, both), a wildcard filter matched against the
+// topic remainder after the source prefix, and local /
+// remote prefixes the remainder is re-rooted under. QoS
+// is capped per rule, retain can be preserved, cleared
+// or set, and loop prevention is explicit: every
+// forwarded message carries a `yev-bridge` user property
+// listing the bridge ids it has crossed; a bridge drops
+// a message whose path already contains its own id, or
+// whose path reaches the configured hop limit. The
+// bridge's own subscriptions are No Local, so it never
+// receives its own forwards from either broker.
+//
+// The decision layer (validate / decide / decide_all /
+// subscription filters / queue policy) is pure and
+// testable without sockets. The execution layer
+// (mqtt_bridge_run_n / mqtt_bridge_serve) connects to
+// both brokers as an MQTT 5.0 client, subscribes per
+// rule, forwards with properties preserved (subscription
+// identifiers and topic alias stripped, bridge path
+// updated), queues QoS 1/2 messages boundedly while a
+// side is down, reconnects with exponential backoff and
+// resubscribes, publishes retained bridge-state
+// notifications with a will, and pings for keep-alive.
+// Clustering (shared session/retained state between
+// broker nodes) remains a named remainder; a bridge is
+// not a cluster.
+
+const MQTT_BRIDGE_IN: Int = 1;
+const MQTT_BRIDGE_OUT: Int = 2;
+const MQTT_BRIDGE_BOTH: Int = 3;
+const MQTT_BRIDGE_RETAIN_PRESERVE: Int = 0;
+const MQTT_BRIDGE_RETAIN_CLEAR: Int = 1;
+const MQTT_BRIDGE_RETAIN_SET: Int = 2;
+const MQTT_BRIDGE_DROP: Int = 0;
+const MQTT_BRIDGE_FORWARD: Int = 1;
+
+struct MqttBridgeRule {
+    direction: Int,
+    // Wildcard filter matched on the remainder after the
+    // source prefix ("" means "#", everything).
+    filter: String,
+    local_prefix: String,
+    remote_prefix: String,
+    qos_cap: Int,
+    retain_mode: Int,
+    enabled: Bool
+}
+fn mqtt_bridge_rule(direction: Int, filter: &String,
+                    local_prefix: &String,
+                    remote_prefix: &String)
+        -> MqttBridgeRule {
+    return MqttBridgeRule {
+        direction: direction,
+        filter: filter.slice(0, filter.len()),
+        local_prefix: local_prefix.slice(
+            0, local_prefix.len()),
+        remote_prefix: remote_prefix.slice(
+            0, remote_prefix.len()),
+        qos_cap: 2,
+        retain_mode: MQTT_BRIDGE_RETAIN_PRESERVE,
+        enabled: true
+    };
+}
+fn mqtt_bridge_clone_rule(rule: &MqttBridgeRule)
+        -> MqttBridgeRule {
+    return MqttBridgeRule {
+        direction: rule.direction,
+        filter: rule.filter.slice(0, rule.filter.len()),
+        local_prefix: rule.local_prefix.slice(
+            0, rule.local_prefix.len()),
+        remote_prefix: rule.remote_prefix.slice(
+            0, rule.remote_prefix.len()),
+        qos_cap: rule.qos_cap,
+        retain_mode: rule.retain_mode,
+        enabled: rule.enabled
+    };
+}
+struct MqttBridgeConfig {
+    id: String,
+    local_host: String,
+    local_port: Int,
+    remote_host: String,
+    remote_port: Int,
+    // Base client id; "-local" / "-remote" are appended.
+    client_id: String,
+    // Credentials used on both sides ("" = anonymous).
+    username: String,
+    password: String,
+    keep_alive: Int,
+    clean_start: Bool,
+    rules: List<MqttBridgeRule>,
+    max_hops: Int,
+    // Bounded offline queue per side (0 = drop QoS 1/2
+    // forwards while a side is down, counted).
+    queue_max: Int,
+    // Retained $SYS/bridge/<id>/state notifications.
+    notify: Bool,
+    reconnect_attempts: Int,
+    base_delay_ms: Int,
+    max_delay_ms: Int
+}
+fn mqtt_bridge_config(id: &String,
+                      local_host: &String, local_port: Int,
+                      remote_host: &String, remote_port: Int)
+        -> MqttBridgeConfig {
+    return MqttBridgeConfig {
+        id: id.slice(0, id.len()),
+        local_host: local_host.slice(0, local_host.len()),
+        local_port: local_port,
+        remote_host: remote_host.slice(
+            0, remote_host.len()),
+        remote_port: remote_port,
+        client_id: "yev-bridge-" + id.slice(0, id.len()),
+        username: "", password: "",
+        keep_alive: 60, clean_start: false,
+        rules: [], max_hops: 8, queue_max: 1024,
+        notify: true, reconnect_attempts: 5,
+        base_delay_ms: 100, max_delay_ms: 5000
+    };
+}
+fn mqtt_bridge_clone_config(config: &MqttBridgeConfig)
+        -> MqttBridgeConfig {
+    var rules: List<MqttBridgeRule> = [];
+    var i = 0;
+    while i < config.rules.len() {
+        rules.push(mqtt_bridge_clone_rule(&config.rules[i]));
+        i = i + 1;
+    }
+    return MqttBridgeConfig {
+        id: config.id.slice(0, config.id.len()),
+        local_host: config.local_host.slice(
+            0, config.local_host.len()),
+        local_port: config.local_port,
+        remote_host: config.remote_host.slice(
+            0, config.remote_host.len()),
+        remote_port: config.remote_port,
+        client_id: config.client_id.slice(
+            0, config.client_id.len()),
+        username: config.username.slice(
+            0, config.username.len()),
+        password: config.password.slice(
+            0, config.password.len()),
+        keep_alive: config.keep_alive,
+        clean_start: config.clean_start,
+        rules: rules, max_hops: config.max_hops,
+        queue_max: config.queue_max, notify: config.notify,
+        reconnect_attempts: config.reconnect_attempts,
+        base_delay_ms: config.base_delay_ms,
+        max_delay_ms: config.max_delay_ms
+    };
+}
+fn mqtt_bridge_normalize_prefix(prefix: &String) -> String {
+    var end = prefix.len();
+    while end > 0 && prefix.byte_at(end - 1) == 47 {
+        end = end - 1;
+    }
+    return prefix.slice(0, end);
+}
+// "" when the configuration is usable, else the reason.
+fn mqtt_bridge_validate(config: &MqttBridgeConfig)
+        -> String {
+    if config.id.len() == 0 {
+        return "bridge id is empty";
+    }
+    var i = 0;
+    while i < config.id.len() {
+        let b = config.id.byte_at(i);
+        if b == 47 || b == 44 || b == 32 || b == 35
+                || b == 43 {
+            return "bridge id must not contain '/', ',', "
+                + "space or wildcards";
+        }
+        i = i + 1;
+    }
+    if config.local_host.len() == 0
+            || config.remote_host.len() == 0 {
+        return "bridge host is empty";
+    }
+    if config.local_port < 1 || config.local_port > 65535
+            || config.remote_port < 1
+            || config.remote_port > 65535 {
+        return "bridge port out of range";
+    }
+    if config.rules.len() == 0 {
+        return "bridge has no rules";
+    }
+    if config.max_hops < 1 {
+        return "bridge max_hops must be at least 1";
+    }
+    if config.queue_max < 0 {
+        return "bridge queue_max must not be negative";
+    }
+    i = 0;
+    while i < config.rules.len() {
+        let rule = mqtt_bridge_clone_rule(&config.rules[i]);
+        if rule.direction != MQTT_BRIDGE_IN
+                && rule.direction != MQTT_BRIDGE_OUT
+                && rule.direction != MQTT_BRIDGE_BOTH {
+            return "bridge rule direction is invalid";
+        }
+        if rule.filter.len() > 0
+                && !mqtt_validate_topic_filter(&rule.filter) {
+            return "bridge rule filter is invalid: "
+                + rule.filter;
+        }
+        let local_prefix = mqtt_bridge_normalize_prefix(
+            &rule.local_prefix);
+        let remote_prefix = mqtt_bridge_normalize_prefix(
+            &rule.remote_prefix);
+        if local_prefix.len() > 0
+                && !mqtt_validate_publish_topic(
+                    &local_prefix) {
+            return "bridge rule local prefix is invalid: "
+                + rule.local_prefix;
+        }
+        if remote_prefix.len() > 0
+                && !mqtt_validate_publish_topic(
+                    &remote_prefix) {
+            return "bridge rule remote prefix is invalid: "
+                + rule.remote_prefix;
+        }
+        if rule.qos_cap < 0 || rule.qos_cap > 2 {
+            return "bridge rule qos_cap out of range";
+        }
+        if rule.retain_mode < 0 || rule.retain_mode > 2 {
+            return "bridge rule retain_mode is invalid";
+        }
+        if rule.direction == MQTT_BRIDGE_BOTH
+                && &local_prefix == &remote_prefix {
+            return "bridge rule maps a prefix onto itself "
+                + "in both directions and would loop";
+        }
+        var j = i + 1;
+        while j < config.rules.len() {
+            let other = mqtt_bridge_clone_rule(
+                &config.rules[j]);
+            if other.direction == rule.direction
+                    && &other.filter == &rule.filter
+                    && &mqtt_bridge_normalize_prefix(
+                        &other.local_prefix) == &local_prefix
+                    && &mqtt_bridge_normalize_prefix(
+                        &other.remote_prefix)
+                        == &remote_prefix {
+                return "duplicate bridge rule";
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+// Remainder of topic after prefix, or a leading NUL
+// marker string when the topic is not under the prefix.
+// (Topics cannot contain NUL, so it is unambiguous.)
+fn mqtt_bridge_remainder(prefix: &String, topic: &String)
+        -> String {
+    let normalized = mqtt_bridge_normalize_prefix(prefix);
+    if normalized.len() == 0 {
+        return topic.slice(0, topic.len());
+    }
+    if topic == &normalized {
+        return "";
+    }
+    if topic.len() > normalized.len() + 1
+            && topic.slice(0, normalized.len()) == normalized
+            && topic.byte_at(normalized.len()) == 47 {
+        return topic.slice(normalized.len() + 1,
+            topic.len());
+    }
+    return byte_string(0);
+}
+fn mqtt_bridge_join(prefix: &String, remainder: &String)
+        -> String {
+    let normalized = mqtt_bridge_normalize_prefix(prefix);
+    if normalized.len() == 0 {
+        return remainder.slice(0, remainder.len());
+    }
+    if remainder.len() == 0 {
+        return normalized.slice(0, normalized.len());
+    }
+    return normalized + "/" + remainder;
+}
+// Subscription filter a rule needs on one side
+// (direction IN subscribes on the remote side, OUT on
+// the local side).
+fn mqtt_bridge_subscription_filter(rule: &MqttBridgeRule,
+                                   direction: Int) -> String {
+    let prefix = if direction == MQTT_BRIDGE_IN {
+        rule.remote_prefix.slice(0, rule.remote_prefix.len())
+    } else {
+        rule.local_prefix.slice(0, rule.local_prefix.len())
+    };
+    var filter = rule.filter.slice(0, rule.filter.len());
+    if filter.len() == 0 {
+        filter = "#";
+    }
+    return mqtt_bridge_join(&prefix, &filter);
+}
+fn mqtt_bridge_path_contains(path: &String, id: &String)
+        -> Bool {
+    var start = 0;
+    var i = 0;
+    while i <= path.len() {
+        if i == path.len() || path.byte_at(i) == 44 {
+            if i > start && path.slice(start, i) == id {
+                return true;
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+fn mqtt_bridge_path_hops(path: &String) -> Int {
+    if path.len() == 0 {
+        return 0;
+    }
+    var hops = 1;
+    var i = 0;
+    while i < path.len() {
+        if path.byte_at(i) == 44 {
+            hops = hops + 1;
+        }
+        i = i + 1;
+    }
+    return hops;
+}
+struct MqttBridgeDecision {
+    action: Int,
+    // "forward", "loop", "hop-limit", "no-rule",
+    // "invalid", "disabled"
+    reason: String,
+    dest_topic: String,
+    qos: Int,
+    retain: Bool,
+    origin_path: String,
+    rule_index: Int
+}
+fn mqtt_bridge_drop(reason: &String) -> MqttBridgeDecision {
+    return MqttBridgeDecision {
+        action: MQTT_BRIDGE_DROP,
+        reason: reason.slice(0, reason.len()),
+        dest_topic: "", qos: 0, retain: false,
+        origin_path: "", rule_index: 0 - 1
+    };
+}
+fn mqtt_bridge_copy_decisions(
+        decisions: &List<MqttBridgeDecision>)
+        -> List<MqttBridgeDecision> {
+    var out: List<MqttBridgeDecision> = [];
+    var i = 0;
+    while i < decisions.len() {
+        let d = decisions[i];
+        out.push(MqttBridgeDecision {
+            action: d.action,
+            reason: d.reason.slice(0, d.reason.len()),
+            dest_topic: d.dest_topic.slice(
+                0, d.dest_topic.len()),
+            qos: d.qos, retain: d.retain,
+            origin_path: d.origin_path.slice(
+                0, d.origin_path.len()),
+            rule_index: d.rule_index
+        });
+        i = i + 1;
+    }
+    return out;
+}
+// Every forwarding decision for one message (fan-out:
+// one per matching enabled rule), or a single drop.
+fn mqtt_bridge_decide_all(config: &MqttBridgeConfig,
+                          direction: Int,
+                          topic: &String, qos: Int,
+                          retain: Bool,
+                          origin_path: &String)
+        -> List<MqttBridgeDecision> {
+    var out: List<MqttBridgeDecision> = [];
+    if direction != MQTT_BRIDGE_IN
+            && direction != MQTT_BRIDGE_OUT {
+        out.push(mqtt_bridge_drop(&"invalid"));
+        return mqtt_bridge_copy_decisions(&out);
+    }
+    if !mqtt_validate_publish_topic(topic)
+            || qos < 0 || qos > 2 {
+        out.push(mqtt_bridge_drop(&"invalid"));
+        return mqtt_bridge_copy_decisions(&out);
+    }
+    if mqtt_bridge_path_contains(origin_path, &config.id) {
+        out.push(mqtt_bridge_drop(&"loop"));
+        return mqtt_bridge_copy_decisions(&out);
+    }
+    if mqtt_bridge_path_hops(origin_path) >= config.max_hops {
+        out.push(mqtt_bridge_drop(&"hop-limit"));
+        return mqtt_bridge_copy_decisions(&out);
+    }
+    var path_out = config.id.slice(0, config.id.len());
+    if origin_path.len() > 0 {
+        path_out = origin_path.slice(0, origin_path.len())
+            + "," + path_out;
+    }
+    var i = 0;
+    while i < config.rules.len() {
+        let rule = mqtt_bridge_clone_rule(&config.rules[i]);
+        if rule.enabled
+                && (rule.direction == direction
+                    || rule.direction == MQTT_BRIDGE_BOTH) {
+            let source_prefix = if direction
+                    == MQTT_BRIDGE_IN {
+                rule.remote_prefix.slice(
+                    0, rule.remote_prefix.len())
+            } else {
+                rule.local_prefix.slice(
+                    0, rule.local_prefix.len())
+            };
+            let dest_prefix = if direction
+                    == MQTT_BRIDGE_IN {
+                rule.local_prefix.slice(
+                    0, rule.local_prefix.len())
+            } else {
+                rule.remote_prefix.slice(
+                    0, rule.remote_prefix.len())
+            };
+            let remainder = mqtt_bridge_remainder(
+                &source_prefix, topic);
+            if remainder.len() == 0
+                    || remainder.byte_at(0) != 0 {
+                var filter = rule.filter.slice(
+                    0, rule.filter.len());
+                if filter.len() == 0 {
+                    filter = "#";
+                }
+                let matches = if remainder.len() == 0 {
+                    &filter == &"#"
+                } else {
+                    mqtt_topic_matches(&filter, &remainder)
+                };
+                if matches {
+                    var forward_qos = qos;
+                    if forward_qos > rule.qos_cap {
+                        forward_qos = rule.qos_cap;
+                    }
+                    var forward_retain = retain;
+                    if rule.retain_mode
+                            == MQTT_BRIDGE_RETAIN_CLEAR {
+                        forward_retain = false;
+                    } else if rule.retain_mode
+                            == MQTT_BRIDGE_RETAIN_SET {
+                        forward_retain = true;
+                    }
+                    out.push(MqttBridgeDecision {
+                        action: MQTT_BRIDGE_FORWARD,
+                        reason: "forward",
+                        dest_topic: mqtt_bridge_join(
+                            &dest_prefix, &remainder),
+                        qos: forward_qos,
+                        retain: forward_retain,
+                        origin_path: path_out.slice(
+                            0, path_out.len()),
+                        rule_index: i
+                    });
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if out.len() == 0 {
+        out.push(mqtt_bridge_drop(&"no-rule"));
+    }
+    return mqtt_bridge_copy_decisions(&out);
+}
+// First decision only (single-forward convenience).
+fn mqtt_bridge_decide(config: &MqttBridgeConfig,
+                      direction: Int, topic: &String,
+                      qos: Int, retain: Bool,
+                      origin_path: &String)
+        -> MqttBridgeDecision {
+    let all = mqtt_bridge_decide_all(config, direction,
+        topic, qos, retain, origin_path);
+    let first = all[0];
+    return MqttBridgeDecision {
+        action: first.action,
+        reason: first.reason.slice(0, first.reason.len()),
+        dest_topic: first.dest_topic.slice(
+            0, first.dest_topic.len()),
+        qos: first.qos, retain: first.retain,
+        origin_path: first.origin_path.slice(
+            0, first.origin_path.len()),
+        rule_index: first.rule_index
+    };
+}
+fn mqtt_bridge_notify_topic(config: &MqttBridgeConfig)
+        -> String {
+    return "$SYS/bridge/" + config.id + "/state";
+}
+
+// ---- bridge execution layer ----
+
+struct MqttBridgeQueued {
+    dest_topic: String,
+    payload: String,
+    qos: Int,
+    retain: Bool,
+    properties: Mqtt5Properties
+}
+struct MqttBridgeStats {
+    ok: Bool,
+    error: String,
+    forwarded_in: Int,
+    forwarded_out: Int,
+    dropped_loop: Int,
+    dropped_no_rule: Int,
+    dropped_invalid: Int,
+    queued: Int,
+    dropped_queue: Int,
+    reconnects: Int,
+    last_error: String
+}
+struct MqttBridgeConn {
+    ok: Bool,
+    error: String,
+    conn: Mqtt5Conn
+}
+// Connect one side, subscribe its rules (No Local,
+// retain-as-published, at each rule's QoS cap), and
+// publish the retained online notification.
+fn mqtt_bridge_connect_side(config: &MqttBridgeConfig,
+                            direction: Int)
+        -> MqttBridgeConn {
+    // direction: which forwarding direction this side
+    // feeds (IN = remote side, OUT = local side).
+    var options = mqtt5_connect_options(
+        &(config.client_id
+            + if direction == MQTT_BRIDGE_IN {
+                "-remote"
+            } else {
+                "-local"
+            }));
+    options.clean_start = config.clean_start;
+    options.keep_alive = config.keep_alive;
+    if config.username.len() > 0 {
+        options.username = config.username.slice(
+            0, config.username.len());
+    }
+    if config.password.len() > 0 {
+        options.password = config.password.slice(
+            0, config.password.len());
+        options.has_password = true;
+    }
+    if config.notify {
+        options.will_topic = mqtt_bridge_notify_topic(config);
+        options.will_payload = "0";
+        options.will_qos = 1;
+        options.will_retain = true;
+    }
+    let host = if direction == MQTT_BRIDGE_IN {
+        config.remote_host.slice(0, config.remote_host.len())
+    } else {
+        config.local_host.slice(0, config.local_host.len())
+    };
+    let port = if direction == MQTT_BRIDGE_IN {
+        config.remote_port
+    } else {
+        config.local_port
+    };
+    var attempt = 0;
+    var attempts = config.reconnect_attempts;
+    if attempts < 1 {
+        attempts = 1;
+    }
+    var last_error = "";
+    while attempt < attempts {
+        if attempt > 0 {
+            sleep_ms(mqtt5_backoff_ms(config.base_delay_ms,
+                config.max_delay_ms, attempt - 1));
+        }
+        let result = mqtt5_connect(&host, port, &options);
+        if result.ok {
+            var conn = mqtt5_clone_conn(&result.conn);
+            var subs: List<Mqtt5Subscription> = [];
+            var i = 0;
+            while i < config.rules.len() {
+                let rule = mqtt_bridge_clone_rule(
+                    &config.rules[i]);
+                if rule.enabled
+                        && (rule.direction == direction
+                            || rule.direction
+                                == MQTT_BRIDGE_BOTH) {
+                    var sub = mqtt5_subscription(
+                        &mqtt_bridge_subscription_filter(
+                            &rule, direction),
+                        rule.qos_cap);
+                    sub.no_local = true;
+                    sub.retain_as_published = true;
+                    subs.push(sub);
+                }
+                i = i + 1;
+            }
+            var subscribed = true;
+            if subs.len() > 0 {
+                let codes = mqtt5_subscribe_many(
+                    &mut conn, &subs, &mqtt5_properties());
+                if codes.len() != subs.len() {
+                    subscribed = false;
+                    last_error = "bridge subscribe failed: "
+                        + conn.last_error;
+                } else {
+                    var k = 0;
+                    while k < codes.len() {
+                        if codes[k] >= 128 {
+                            subscribed = false;
+                            last_error = "bridge subscribe "
+                                + "refused: "
+                                + mqtt5_reason_name(codes[k]);
+                        }
+                        k = k + 1;
+                    }
+                }
+            }
+            if subscribed && config.notify {
+                if !mqtt5_publish_simple(&mut conn,
+                        &mqtt_bridge_notify_topic(config),
+                        &"1", 1, true) {
+                    subscribed = false;
+                    last_error = "bridge notify failed: "
+                        + conn.last_error;
+                }
+            }
+            if subscribed {
+                return MqttBridgeConn {
+                    ok: true, error: "",
+                    conn: mqtt5_clone_conn(&conn)
+                };
+            }
+            mqtt5_conn_close(&mut conn);
+        } else {
+            last_error = result.error.slice(
+                0, result.error.len());
+        }
+        attempt = attempt + 1;
+    }
+    return MqttBridgeConn {
+        ok: false, error: last_error, conn: mqtt5_dead_conn()
+    };
+}
+fn mqtt_bridge_forward_properties(
+        message: &Mqtt5Message, origin_path: &String)
+        -> Mqtt5Properties {
+    var props = mqtt5_clone_properties(&message.properties);
+    props.subscription_identifiers = [];
+    props.topic_alias = 0;
+    var kept: List<Mqtt5UserProperty> = [];
+    var i = 0;
+    while i < props.user_properties.len() {
+        if &props.user_properties[i].key != &"yev-bridge" {
+            kept.push(Mqtt5UserProperty {
+                key: props.user_properties[i].key.slice(
+                    0, props.user_properties[i].key.len()),
+                value: props.user_properties[i].value.slice(
+                    0, props.user_properties[i].value.len())
+            });
+        }
+        i = i + 1;
+    }
+    kept.push(Mqtt5UserProperty {
+        key: "yev-bridge",
+        value: origin_path.slice(0, origin_path.len())
+    });
+    props.user_properties = kept;
+    return props;
+}
+// Run the bridge until max_forwarded messages have been
+// forwarded (<= 0 = no count bound) or timeout_ms
+// elapses (<= 0 = no time bound). Both bounds absent
+// serves forever (mqtt_bridge_serve).
+fn mqtt_bridge_run_n(config_in: &MqttBridgeConfig,
+                     max_forwarded: Int, timeout_ms: Int)
+        -> MqttBridgeStats {
+    let config = mqtt_bridge_clone_config(config_in);
+    var forwarded_in = 0;
+    var forwarded_out = 0;
+    var dropped_loop = 0;
+    var dropped_no_rule = 0;
+    var dropped_invalid = 0;
+    var queued = 0;
+    var dropped_queue = 0;
+    var reconnects = 0;
+    var last_error = mqtt_bridge_validate(&config);
+    if last_error.len() > 0 {
+        return MqttBridgeStats {
+            ok: false,
+            error: last_error.slice(0, last_error.len()),
+            forwarded_in: 0, forwarded_out: 0,
+            dropped_loop: 0, dropped_no_rule: 0,
+            dropped_invalid: 0, queued: 0,
+            dropped_queue: 0, reconnects: 0,
+            last_error: last_error.slice(0, last_error.len())
+        };
+    }
+    let local_result = mqtt_bridge_connect_side(
+        &config, MQTT_BRIDGE_OUT);
+    if !local_result.ok {
+        return MqttBridgeStats {
+            ok: false,
+            error: "bridge local connect failed: "
+                + local_result.error,
+            forwarded_in: 0, forwarded_out: 0,
+            dropped_loop: 0, dropped_no_rule: 0,
+            dropped_invalid: 0, queued: 0,
+            dropped_queue: 0, reconnects: 0,
+            last_error: local_result.error.slice(
+                0, local_result.error.len())
+        };
+    }
+    var local = mqtt5_clone_conn(&local_result.conn);
+    let remote_result = mqtt_bridge_connect_side(
+        &config, MQTT_BRIDGE_IN);
+    if !remote_result.ok {
+        mqtt5_disconnect(&mut local);
+        return MqttBridgeStats {
+            ok: false,
+            error: "bridge remote connect failed: "
+                + remote_result.error,
+            forwarded_in: 0, forwarded_out: 0,
+            dropped_loop: 0, dropped_no_rule: 0,
+            dropped_invalid: 0, queued: 0,
+            dropped_queue: 0, reconnects: 0,
+            last_error: remote_result.error.slice(
+                0, remote_result.error.len())
+        };
+    }
+    var remote = mqtt5_clone_conn(&remote_result.conn);
+    var local_up = true;
+    var remote_up = true;
+    var to_local: List<MqttBridgeQueued> = [];
+    var to_remote: List<MqttBridgeQueued> = [];
+    let deadline = if timeout_ms > 0 {
+        time_ms() + timeout_ms
+    } else {
+        0
+    };
+    var last_ping_ms = time_ms();
+    var done = false;
+    while !done {
+        if max_forwarded > 0
+                && forwarded_in + forwarded_out
+                    >= max_forwarded {
+            done = true;
+        } else if deadline > 0 && time_ms() >= deadline {
+            done = true;
+        } else {
+            var progressed = false;
+            // One pass per side: 0 = local (forwards out),
+            // 1 = remote (forwards in).
+            var side = 0;
+            while side < 2 && !done {
+                let direction = if side == 0 {
+                    MQTT_BRIDGE_OUT
+                } else {
+                    MQTT_BRIDGE_IN
+                };
+                let up = if side == 0 {
+                    local_up
+                } else {
+                    remote_up
+                };
+                var ready = false;
+                if up {
+                    if side == 0 {
+                        ready = local.inbox.len() > 0
+                            || local.buffer.len() > 0
+                            || sock_poll(local.fd, 1, 2) != 0;
+                    } else {
+                        ready = remote.inbox.len() > 0
+                            || remote.buffer.len() > 0
+                            || sock_poll(remote.fd, 1, 2) != 0;
+                    }
+                }
+                if ready {
+                    progressed = true;
+                    let received = if side == 0 {
+                        mqtt5_recv_message(&mut local)
+                    } else {
+                        mqtt5_recv_message(&mut remote)
+                    };
+                    if !received.ok {
+                        last_error = received.error.slice(
+                            0, received.error.len());
+                        if side == 0 {
+                            local_up = false;
+                        } else {
+                            remote_up = false;
+                        }
+                    } else {
+                        let message = mqtt5_clone_message(
+                            &received.message);
+                        let origin = mqtt5_user_property(
+                            &message.properties,
+                            &"yev-bridge");
+                        let decisions = mqtt_bridge_decide_all(
+                            &config, direction,
+                            &message.topic, message.qos,
+                            message.retain, &origin);
+                        var d = 0;
+                        while d < decisions.len() {
+                            let decision = decisions[d];
+                            if decision.action
+                                    != MQTT_BRIDGE_FORWARD {
+                                if &decision.reason == &"loop"
+                                        || &decision.reason
+                                            == &"hop-limit" {
+                                    dropped_loop
+                                        = dropped_loop + 1;
+                                } else if &decision.reason
+                                        == &"no-rule" {
+                                    dropped_no_rule
+                                        = dropped_no_rule + 1;
+                                } else {
+                                    dropped_invalid
+                                        = dropped_invalid + 1;
+                                }
+                            } else {
+                                let item = MqttBridgeQueued {
+                                    dest_topic: decision
+                                        .dest_topic.slice(
+                                            0, decision
+                                                .dest_topic
+                                                .len()),
+                                    payload: message.payload
+                                        .slice(0, message
+                                            .payload.len()),
+                                    qos: decision.qos,
+                                    retain: decision.retain,
+                                    properties:
+                                        mqtt_bridge_forward_properties(
+                                            &message,
+                                            &decision
+                                                .origin_path)
+                                };
+                                let dest_up = if side == 0 {
+                                    remote_up
+                                } else {
+                                    local_up
+                                };
+                                var sent = false;
+                                if dest_up {
+                                    var options =
+                                        mqtt5_publish_options(
+                                            item.qos);
+                                    options.retain
+                                        = item.retain;
+                                    options.properties =
+                                        mqtt5_clone_properties(
+                                            &item.properties);
+                                    sent = if side == 0 {
+                                        mqtt5_publish(
+                                            &mut remote,
+                                            &item.dest_topic,
+                                            &item.payload,
+                                            &options)
+                                    } else {
+                                        mqtt5_publish(
+                                            &mut local,
+                                            &item.dest_topic,
+                                            &item.payload,
+                                            &options)
+                                    };
+                                    if !sent {
+                                        last_error = if side == 0 {
+                                            remote.last_error
+                                                .slice(0, remote
+                                                    .last_error
+                                                    .len())
+                                        } else {
+                                            local.last_error
+                                                .slice(0, local
+                                                    .last_error
+                                                    .len())
+                                        };
+                                        if side == 0 {
+                                            remote_up = false;
+                                        } else {
+                                            local_up = false;
+                                        }
+                                    }
+                                }
+                                if sent {
+                                    if direction
+                                            == MQTT_BRIDGE_IN {
+                                        forwarded_in
+                                            = forwarded_in + 1;
+                                    } else {
+                                        forwarded_out
+                                            = forwarded_out + 1;
+                                    }
+                                } else if item.qos > 0
+                                        && config.queue_max > 0 {
+                                    if side == 0 {
+                                        if to_remote.len()
+                                                >= config
+                                                    .queue_max {
+                                            match to_remote
+                                                    .remove(0) {
+                                                Some(old) => {},
+                                                None => {},
+                                            };
+                                            dropped_queue
+                                                = dropped_queue
+                                                    + 1;
+                                        }
+                                        to_remote.push(item);
+                                    } else {
+                                        if to_local.len()
+                                                >= config
+                                                    .queue_max {
+                                            match to_local
+                                                    .remove(0) {
+                                                Some(old) => {},
+                                                None => {},
+                                            };
+                                            dropped_queue
+                                                = dropped_queue
+                                                    + 1;
+                                        }
+                                        to_local.push(item);
+                                    }
+                                    queued = queued + 1;
+                                } else {
+                                    dropped_queue
+                                        = dropped_queue + 1;
+                                }
+                            }
+                            d = d + 1;
+                        }
+                    }
+                }
+                side = side + 1;
+            }
+            // Reconnect a down side, flush its queue.
+            if !local_up || !remote_up {
+                progressed = true;
+                var side2 = 0;
+                while side2 < 2 {
+                    let down = if side2 == 0 {
+                        !local_up
+                    } else {
+                        !remote_up
+                    };
+                    if down {
+                        let direction2 = if side2 == 0 {
+                            MQTT_BRIDGE_OUT
+                        } else {
+                            MQTT_BRIDGE_IN
+                        };
+                        // One attempt per pass: the full
+                        // retry/backoff loop would block
+                        // reading the other side, so
+                        // messages could not queue while
+                        // this side is down. The outer
+                        // loop retries with a pause.
+                        var attempt_config =
+                            mqtt_bridge_clone_config(&config);
+                        attempt_config.reconnect_attempts = 1;
+                        let result = mqtt_bridge_connect_side(
+                            &attempt_config, direction2);
+                        if result.ok {
+                            reconnects = reconnects + 1;
+                            if side2 == 0 {
+                                local = mqtt5_clone_conn(
+                                    &result.conn);
+                                local_up = true;
+                            } else {
+                                remote = mqtt5_clone_conn(
+                                    &result.conn);
+                                remote_up = true;
+                            }
+                            // Flush queued forwards to the
+                            // side that just came back.
+                            var flushing = true;
+                            while flushing {
+                                var item = MqttBridgeQueued {
+                                    dest_topic: "",
+                                    payload: "", qos: 0,
+                                    retain: false,
+                                    properties:
+                                        mqtt5_properties()
+                                };
+                                var has_item = false;
+                                if side2 == 0
+                                        && to_local.len() > 0 {
+                                    match to_local.remove(0) {
+                                        Some(taken) => {
+                                            item = taken;
+                                            has_item = true;
+                                        },
+                                        None => {},
+                                    };
+                                } else if side2 == 1
+                                        && to_remote.len() > 0 {
+                                    match to_remote.remove(0) {
+                                        Some(taken) => {
+                                            item = taken;
+                                            has_item = true;
+                                        },
+                                        None => {},
+                                    };
+                                }
+                                if !has_item {
+                                    flushing = false;
+                                } else {
+                                    var options =
+                                        mqtt5_publish_options(
+                                            item.qos);
+                                    options.retain
+                                        = item.retain;
+                                    options.properties =
+                                        mqtt5_clone_properties(
+                                            &item.properties);
+                                    let sent = if side2 == 0 {
+                                        mqtt5_publish(
+                                            &mut local,
+                                            &item.dest_topic,
+                                            &item.payload,
+                                            &options)
+                                    } else {
+                                        mqtt5_publish(
+                                            &mut remote,
+                                            &item.dest_topic,
+                                            &item.payload,
+                                            &options)
+                                    };
+                                    if sent {
+                                        if side2 == 0 {
+                                            forwarded_in
+                                                = forwarded_in
+                                                    + 1;
+                                        } else {
+                                            forwarded_out
+                                                = forwarded_out
+                                                    + 1;
+                                        }
+                                    } else {
+                                        if side2 == 0 {
+                                            local_up = false;
+                                        } else {
+                                            remote_up = false;
+                                        }
+                                        flushing = false;
+                                    }
+                                }
+                            }
+                        } else {
+                            last_error = result.error.slice(
+                                0, result.error.len());
+                            sleep_ms(config.base_delay_ms);
+                        }
+                    }
+                    side2 = side2 + 1;
+                }
+            }
+            if config.keep_alive > 0
+                    && time_ms() - last_ping_ms
+                        > config.keep_alive * 500 {
+                last_ping_ms = time_ms();
+                if local_up && !mqtt5_ping(&mut local) {
+                    local_up = false;
+                }
+                if remote_up && !mqtt5_ping(&mut remote) {
+                    remote_up = false;
+                }
+                progressed = true;
+            }
+            if !progressed {
+                sleep_ms(2);
+            }
+        }
+    }
+    if config.notify {
+        if local_up {
+            mqtt5_publish_simple(&mut local,
+                &mqtt_bridge_notify_topic(&config),
+                &"0", 1, true);
+        }
+        if remote_up {
+            mqtt5_publish_simple(&mut remote,
+                &mqtt_bridge_notify_topic(&config),
+                &"0", 1, true);
+        }
+    }
+    if local_up {
+        mqtt5_disconnect(&mut local);
+    }
+    if remote_up {
+        mqtt5_disconnect(&mut remote);
+    }
+    return MqttBridgeStats {
+        ok: true, error: "",
+        forwarded_in: forwarded_in,
+        forwarded_out: forwarded_out,
+        dropped_loop: dropped_loop,
+        dropped_no_rule: dropped_no_rule,
+        dropped_invalid: dropped_invalid,
+        queued: queued, dropped_queue: dropped_queue,
+        reconnects: reconnects,
+        last_error: last_error.slice(0, last_error.len())
+    };
+}
+// Serve forever (until the process is stopped).
+fn mqtt_bridge_serve(config: &MqttBridgeConfig) -> Int {
+    let stats = mqtt_bridge_run_n(config, 0, 0);
+    if stats.ok {
+        return 0;
+    }
+    eprintln("mqtt bridge: " + stats.error);
+    return 1;
+}

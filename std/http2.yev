@@ -70,11 +70,23 @@
 // server tunnel handler (http2_serve_connection_with_connect)
 // that accepts/rejects the tunnel and echoes DATA until
 // END_STREAM instead of buffering it as a request body.
-// Honest limits: no background reader thread (the caller
-// drives the event pump; a timeout bounds each read/write),
-// no 0-RTT, one connection object is single-threaded.
+// Closure batch 12: a stream-callback tunnel handler
+// (http2_serve_connection_with_tunnel: on_data consumes
+// each DATA chunk and returns the reply bytes / close
+// decision) beside the echo/greeting decision API, and a
+// background reader (http2_background_start: a reader
+// thread pumps frames into an event channel while the
+// caller sends through the shared, mutex-guarded
+// connection).
+// Honest limits: no 0-RTT; one bare Http2Conn object is
+// single-threaded (share it only through
+// Http2Background); a background send that blocks on flow
+// control pumps inline under the lock, queueing events
+// for the reader to deliver afterwards.
 
 import "tls.yev";
+
+import "concurrent.yev";
 
 // Frame types (RFC 9113 section 6).
 const HTTP2_FRAME_DATA: Int = 0;
@@ -3324,26 +3336,49 @@ fn http2_conn_process_settings(conn: &mut Http2Conn,
 // a connection error was sent); queued events remain
 // available through http2_conn_next_event.
 fn http2_conn_pump(conn: &mut Http2Conn) -> Bool {
-    if conn.closed { return false; }
+    return http2_conn_pump_mode(conn, false) > 0;
+}
+
+// Pump with an optional would-block outcome for the
+// background reader: 1 = a frame was processed, 0 = the
+// socket timed out with no complete frame yet (partial
+// bytes stay buffered; only when `allow_timeout`), -1 =
+// the connection is finished. A TLS read timeout marks
+// the TlsClient closed inside tls_recv; that is undone
+// here because the partial record is preserved in its
+// raw buffer and the next read resumes it.
+fn http2_conn_pump_mode(conn: &mut Http2Conn,
+        allow_timeout: Bool) -> Int {
+    if conn.closed { return 0 - 1; }
     var frame = http2_frame_decode(&conn.buffer,
         conn.config.max_frame_size);
     while !frame.complete {
         let chunk = http2_conn_recv_raw(conn);
         if chunk.len() == 0 {
-            if conn.config.timeout_ms > 0
-                && (net_last_error() == 110
-                    || net_last_error() == 11) {
-                return http2_conn_fail(conn,
-                    HTTP2_SETTINGS_TIMEOUT,
-                    &("timed out waiting for peer "
-                    + "(timeout_ms="
-                    + to_string(conn.config.timeout_ms)
-                    + ")"));
+            if net_last_error() == 110
+                || net_last_error() == 11 {
+                if allow_timeout {
+                    if conn.use_tls {
+                        conn.tls.closed = false;
+                        conn.tls.error = "";
+                    }
+                    return 0;
+                }
+                if conn.config.timeout_ms > 0 {
+                    http2_conn_fail(conn,
+                        HTTP2_SETTINGS_TIMEOUT,
+                        &("timed out waiting for peer "
+                        + "(timeout_ms="
+                        + to_string(conn.config.timeout_ms)
+                        + ")"));
+                    return 0 - 1;
+                }
             }
             if conn.buffer.len() > 0 {
-                return http2_conn_fail(conn,
+                http2_conn_fail(conn,
                     HTTP2_PROTOCOL_ERROR,
                     &"connection closed mid-frame");
+                return 0 - 1;
             }
             var event = http2_event(HTTP2_EVENT_CLOSED, 0);
             if conn.use_tls {
@@ -3356,7 +3391,7 @@ fn http2_conn_pump(conn: &mut Http2Conn) -> Bool {
             }
             http2_conn_queue_event(conn, event);
             http2_conn_close_transport_quiet(conn);
-            return false;
+            return 0 - 1;
         }
         conn.buffer += chunk;
         frame = http2_frame_decode(&conn.buffer,
@@ -3365,18 +3400,21 @@ fn http2_conn_pump(conn: &mut Http2Conn) -> Bool {
     conn.buffer = conn.buffer.slice(frame.consumed,
         conn.buffer.len());
     if !frame.ok {
-        return http2_conn_fail(conn, frame.error_code,
+        http2_conn_fail(conn, frame.error_code,
             &frame.error);
+        return 0 - 1;
     }
     if conn.frag_stream >= 0
         && frame.frame_type != HTTP2_FRAME_CONTINUATION {
-        return http2_conn_fail(conn, HTTP2_PROTOCOL_ERROR,
+        http2_conn_fail(conn, HTTP2_PROTOCOL_ERROR,
             &"frame interleaved inside a header block");
+        return 0 - 1;
     }
     if !conn.first_frame_seen
         && frame.frame_type != HTTP2_FRAME_SETTINGS {
-        return http2_conn_fail(conn, HTTP2_PROTOCOL_ERROR,
+        http2_conn_fail(conn, HTTP2_PROTOCOL_ERROR,
             &"first frame is not SETTINGS");
+        return 0 - 1;
     }
     var alive = true;
     if frame.frame_type == HTTP2_FRAME_SETTINGS {
@@ -3817,7 +3855,10 @@ fn http2_conn_pump(conn: &mut Http2Conn) -> Bool {
             HTTP2_ENHANCE_YOUR_CALM,
             &"too much unread DATA queued");
     }
-    return alive;
+    if alive {
+        return 1;
+    }
+    return 0 - 1;
 }
 // Next event, blocking until one arrives or the
 // connection finishes. After the final CLOSED / ERROR
@@ -4439,6 +4480,78 @@ fn http2_connect_reject(status: Int)
         echo: false, greeting: ""
     };
 }
+// Stream-callback tunnel handler (closure batch 12): the
+// decision handler accepts/rejects like
+// Http2ConnectDecision, and `on_data` is then called for
+// every DATA chunk (and once with end_stream=true on the
+// client's half-close or trailers) with the tunnel
+// request, the chunk bytes and the half-close flag. Its
+// reply is sent as tunnel DATA; `close` ends our side
+// after the reply even when the client has not
+// half-closed (later client DATA is drained). A handler
+// that needs state captures a channel / mutex / actor
+// handle in its closure. The reply to the half-close
+// call is sent with END_STREAM.
+struct Http2TunnelReply {
+    data: String,
+    close: Bool
+}
+fn http2_tunnel_reply(data: &String) -> Http2TunnelReply {
+    return Http2TunnelReply {
+        data: http2_clone_string(data), close: false
+    };
+}
+fn http2_tunnel_reply_close(data: &String)
+    -> Http2TunnelReply {
+    return Http2TunnelReply {
+        data: http2_clone_string(data), close: true
+    };
+}
+fn http2_tunnel_discard(request: Http2Request,
+        data: String, end_stream: Bool)
+    -> Http2TunnelReply {
+    return http2_tunnel_reply(&"");
+}
+fn http2_tunnel_echo(request: Http2Request,
+        data: String, end_stream: Bool)
+    -> Http2TunnelReply {
+    return http2_tunnel_reply(&data);
+}
+struct Http2TunnelDecision {
+    accept: Bool,
+    status: Int,
+    headers: List<Http2Header>,
+    greeting: String,
+    on_data: fn(Http2Request, String, Bool)
+        -> Http2TunnelReply
+}
+fn http2_tunnel_accept(greeting: &String,
+        on_data: fn(Http2Request, String, Bool)
+            -> Http2TunnelReply) -> Http2TunnelDecision {
+    return Http2TunnelDecision {
+        accept: true, status: 200, headers: [],
+        greeting: http2_clone_string(greeting),
+        on_data: on_data
+    };
+}
+fn http2_tunnel_accept_with_headers(status: Int,
+        headers: &List<Http2Header>, greeting: &String,
+        on_data: fn(Http2Request, String, Bool)
+            -> Http2TunnelReply) -> Http2TunnelDecision {
+    return Http2TunnelDecision {
+        accept: true, status: status,
+        headers: http2_clone_headers(headers),
+        greeting: http2_clone_string(greeting),
+        on_data: on_data
+    };
+}
+fn http2_tunnel_reject(status: Int)
+    -> Http2TunnelDecision {
+    return Http2TunnelDecision {
+        accept: false, status: status, headers: [],
+        greeting: "", on_data: http2_tunnel_discard
+    };
+}
 fn http2_clone_request(request: &Http2Request)
     -> Http2Request {
     return Http2Request {
@@ -4464,9 +4577,26 @@ fn http2_serve_connection_inner(conn: &mut Http2Conn,
             -> Http2ServerResponse>,
         connect_handlers: &List<fn(Http2Request)
             -> Http2ConnectDecision>) -> String {
+    var no_tunnel: List<fn(Http2Request)
+        -> Http2TunnelDecision> = [];
+    return http2_serve_connection_inner_tunnel(conn,
+        handlers, connect_handlers, &no_tunnel);
+}
+fn http2_serve_connection_inner_tunnel(
+        conn: &mut Http2Conn,
+        handlers: &List<fn(Http2Request)
+            -> Http2ServerResponse>,
+        connect_handlers: &List<fn(Http2Request)
+            -> Http2ConnectDecision>,
+        tunnel_handlers: &List<fn(Http2Request)
+            -> Http2TunnelDecision>) -> String {
     var assemblies: List<Http2Assembly> = [];
     var tunnel_ids: List<Int> = [];
     var tunnel_echo: List<Bool> = [];
+    var tunnel_requests: List<Http2Request> = [];
+    var tunnel_callbacks: List<fn(Http2Request, String,
+        Bool) -> Http2TunnelReply> = [];
+    var tunnel_use_callback: List<Bool> = [];
     loop {
         let event = http2_conn_next_event(conn);
         if event.kind == HTTP2_EVENT_HEADERS {
@@ -4479,7 +4609,8 @@ fn http2_serve_connection_inner(conn: &mut Http2Conn,
             };
             let declared_length = http2_content_length(
                 &event.headers);
-            let is_tunnel = connect_handlers.len() > 0
+            let is_tunnel = (connect_handlers.len() > 0
+                || tunnel_handlers.len() > 0)
                 && http2_headers_get(&event.headers,
                     &":method") == "CONNECT"
                 && http2_headers_get(&event.headers,
@@ -4514,13 +4645,54 @@ fn http2_serve_connection_inner(conn: &mut Http2Conn,
                         return failure;
                     }
                 } else {
-                    let decision = connect_handlers[0](
-                        http2_clone_request(&request));
-                    if !decision.accept
-                            || decision.status < 200
-                            || decision.status > 299 {
-                        var status = decision.status;
-                        if decision.accept
+                    var decision_accept = false;
+                    var decision_status = 403;
+                    var decision_headers:
+                        List<Http2Header> = [];
+                    var decision_echo = false;
+                    var decision_greeting = "";
+                    var decision_callback:
+                        fn(Http2Request, String, Bool)
+                            -> Http2TunnelReply
+                        = http2_tunnel_discard;
+                    var use_callback = false;
+                    if tunnel_handlers.len() > 0 {
+                        let tunnel_decision =
+                            tunnel_handlers[0](
+                                http2_clone_request(
+                                    &request));
+                        decision_accept
+                            = tunnel_decision.accept;
+                        decision_status
+                            = tunnel_decision.status;
+                        decision_headers
+                            = http2_clone_headers(
+                                &tunnel_decision.headers);
+                        decision_greeting
+                            = http2_clone_string(
+                                &tunnel_decision
+                                    .greeting);
+                        decision_callback
+                            = tunnel_decision.on_data;
+                        use_callback = true;
+                    } else {
+                        let decision = connect_handlers[0](
+                            http2_clone_request(&request));
+                        decision_accept = decision.accept;
+                        decision_status = decision.status;
+                        decision_headers
+                            = http2_clone_headers(
+                                &decision.headers);
+                        decision_echo = decision.echo;
+                        decision_greeting
+                            = http2_clone_string(
+                                &decision.greeting);
+                    }
+                    if !decision_accept
+                            || decision_status < 200
+                            || decision_status > 299 {
+                        var status = decision_status;
+                        if decision_accept
                                 || status < 400
                                 || status > 599 {
                             status = 403;
@@ -4538,31 +4710,49 @@ fn http2_serve_connection_inner(conn: &mut Http2Conn,
                         var head: List<Http2Header> = [];
                         head.push(http2_header(
                             &":status",
-                            &to_string(decision.status)));
+                            &to_string(decision_status)));
                         var hi = 0;
                         while hi
-                                < decision.headers.len() {
+                                < decision_headers.len() {
                             head.push(
                                 http2_clone_header(
-                                    &decision
-                                        .headers[hi]));
+                                    &decision_headers[hi]));
                             hi = hi + 1;
                         }
+                        // A callback tunnel that is already
+                        // half-closed still gets its
+                        // end_stream call, so the greeting
+                        // must not end our side first.
                         let close_now = event.end_stream
-                            && decision.greeting.len()
-                                == 0;
+                            && decision_greeting.len()
+                                == 0
+                            && !use_callback;
                         var failure =
                             http2_conn_send_headers(conn,
                                 event.stream_id, &head,
                                 close_now);
                         if failure.len() == 0
-                                && decision.greeting
+                                && decision_greeting
                                     .len() > 0 {
                             failure =
                                 http2_conn_send_data(conn,
                                     event.stream_id,
-                                    &decision.greeting,
-                                    event.end_stream);
+                                    &decision_greeting,
+                                    event.end_stream
+                                        && !use_callback);
+                        }
+                        if failure.len() == 0
+                                && use_callback
+                                && event.end_stream {
+                            let reply = decision_callback(
+                                http2_clone_request(
+                                    &request),
+                                http2_clone_string(&""),
+                                true);
+                            failure =
+                                http2_conn_send_data(conn,
+                                    event.stream_id,
+                                    &reply.data, true);
                         }
                         if failure.len() > 0 {
                             return failure;
@@ -4571,7 +4761,14 @@ fn http2_serve_connection_inner(conn: &mut Http2Conn,
                             tunnel_ids.push(
                                 event.stream_id);
                             tunnel_echo.push(
-                                decision.echo);
+                                decision_echo);
+                            tunnel_requests.push(
+                                http2_clone_request(
+                                    &request));
+                            tunnel_callbacks.push(
+                                decision_callback);
+                            tunnel_use_callback.push(
+                                use_callback);
                         }
                     }
                 }
@@ -4684,11 +4881,30 @@ fn http2_serve_connection_inner(conn: &mut Http2Conn,
                 ti = ti + 1;
             }
             if tunnel_at >= 0 {
-                // Tunnel DATA is not a request body: echo
-                // it (or discard it) frame by frame, and
-                // the client's half-close closes our side.
+                // Tunnel DATA is not a request body. The
+                // callback handler consumes each chunk and
+                // returns the reply; the decision API
+                // echoes it (or discards it) frame by
+                // frame. The client's half-close closes
+                // our side after the final reply.
                 var failure = "";
-                if event.kind == HTTP2_EVENT_DATA
+                var close_tunnel = event.end_stream;
+                if tunnel_use_callback[tunnel_at] {
+                    let reply = tunnel_callbacks[tunnel_at](
+                        http2_clone_request(
+                            &tunnel_requests[tunnel_at]),
+                        http2_clone_string(&event.data),
+                        event.end_stream);
+                    if reply.close {
+                        close_tunnel = true;
+                    }
+                    if reply.data.len() > 0
+                            || close_tunnel {
+                        failure = http2_conn_send_data(
+                            conn, event.stream_id,
+                            &reply.data, close_tunnel);
+                    }
+                } else if event.kind == HTTP2_EVENT_DATA
                         && tunnel_echo[tunnel_at]
                         && event.data.len() > 0 {
                     failure = http2_conn_send_data(conn,
@@ -4698,9 +4914,12 @@ fn http2_serve_connection_inner(conn: &mut Http2Conn,
                     failure = http2_conn_send_data(conn,
                         event.stream_id, &"", true);
                 }
-                if event.end_stream {
+                if close_tunnel {
                     tunnel_ids.remove(tunnel_at);
                     tunnel_echo.remove(tunnel_at);
+                    tunnel_requests.remove(tunnel_at);
+                    tunnel_callbacks.remove(tunnel_at);
+                    tunnel_use_callback.remove(tunnel_at);
                 }
                 if failure.len() > 0 {
                     return failure;
@@ -4803,6 +5022,9 @@ fn http2_serve_connection_inner(conn: &mut Http2Conn,
                 if tunnel_ids[i] == event.stream_id {
                     tunnel_ids.remove(i);
                     tunnel_echo.remove(i);
+                    tunnel_requests.remove(i);
+                    tunnel_callbacks.remove(i);
+                    tunnel_use_callback.remove(i);
                 } else {
                     i = i + 1;
                 }
@@ -4898,6 +5120,65 @@ fn http2_serve_once_with_connect(port: Int,
     };
     let failure = http2_serve_connection_with_connect(
         &mut conn, handler, connect_handler);
+    http2_conn_close(&mut conn);
+    return failure;
+}
+// Serve one connection with a stream-callback tunnel
+// handler (see Http2TunnelDecision). Ordinary requests
+// still go to `handler`.
+fn http2_serve_connection_with_tunnel(
+        conn: &mut Http2Conn,
+        handler: fn(Http2Request) -> Http2ServerResponse,
+        tunnel_handler: fn(Http2Request)
+            -> Http2TunnelDecision) -> String {
+    var handlers: List<fn(Http2Request)
+        -> Http2ServerResponse> = [];
+    handlers.push(handler);
+    var no_connect: List<fn(Http2Request)
+        -> Http2ConnectDecision> = [];
+    var tunnel_handlers: List<fn(Http2Request)
+        -> Http2TunnelDecision> = [];
+    tunnel_handlers.push(tunnel_handler);
+    return http2_serve_connection_inner_tunnel(conn,
+        &handlers, &no_connect, &tunnel_handlers);
+}
+// Serve exactly one h2c connection with a stream-callback
+// tunnel handler. `config` must carry
+// enable_connect_protocol = true.
+fn http2_serve_once_with_tunnel(port: Int,
+        config: Http2Config,
+        handler: fn(Http2Request) -> Http2ServerResponse,
+        tunnel_handler: fn(Http2Request)
+            -> Http2TunnelDecision) -> String {
+    var conn = match http2_server_listen_accept(port,
+            config) {
+        Ok(connected) => connected,
+        Err(reason) => {
+            return reason;
+        }
+    };
+    let failure = http2_serve_connection_with_tunnel(
+        &mut conn, handler, tunnel_handler);
+    http2_conn_close(&mut conn);
+    return failure;
+}
+// Serve exactly one TLS (ALPN h2) connection with a
+// stream-callback tunnel handler.
+fn http2_serve_once_tls_with_tunnel(port: Int,
+        cert_chain_pem: &String,
+        private_key_pem: &String, config: Http2Config,
+        handler: fn(Http2Request) -> Http2ServerResponse,
+        tunnel_handler: fn(Http2Request)
+            -> Http2TunnelDecision) -> String {
+    var conn = match http2_server_listen_accept_tls(port,
+            cert_chain_pem, private_key_pem, config) {
+        Ok(connected) => connected,
+        Err(reason) => {
+            return reason;
+        }
+    };
+    let failure = http2_serve_connection_with_tunnel(
+        &mut conn, handler, tunnel_handler);
     http2_conn_close(&mut conn);
     return failure;
 }
@@ -6182,4 +6463,415 @@ fn http2_server_accept_upgrade(fd: Int,
         return Result::Err(failure);
     }
     return Result::Ok(conn);
+}
+
+// ---- closure batch 12: background reader ----
+
+// A connection with a background reader thread: the
+// reader pumps frames as they arrive (SETTINGS/PING/
+// WINDOW_UPDATE handling and DATA replenishment happen
+// without the caller driving http2_conn_next_event) and
+// delivers every event, in wire order, on an internal
+// channel read with http2_background_next. The caller
+// sends through the http2_background_* operations, which
+// take the same mutex the reader holds only for one
+// frame pump, so sends and reads interleave safely on
+// one connection (client or server). The reader polls
+// with a socket timeout of poll_ms, which is therefore
+// also the worst-case latency for a send to acquire the
+// connection and for http2_background_close to stop the
+// reader; config.timeout_ms, when set, remains the idle
+// timeout (measured on the monotonic clock, not by
+// counting polls) after which the reader fails the
+// connection. After an idle poll -- and periodically
+// during a frame burst -- the reader sleeps briefly
+// before re-taking the mutex: Mutex is a capacity-1
+// channel whose recv does not queue fairly, so a reader
+// that unlocks and immediately re-locks barges ahead of
+// a sender already waiting for the connection and can
+// starve it until the idle timeout kills the connection
+// (observed: a waiter starved for hundreds of 20 ms
+// unlock cycles). The yield gives the woken sender a
+// window to acquire the mutex first.
+// Events are buffered up to event_capacity; a consumer
+// that falls further behind back-pressures the reader
+// (and, through flow control, the peer) instead of
+// growing memory without bound. Do not use the bare
+// Http2Conn after handing it to http2_background_start.
+struct Http2Background {
+    shared: Mutex<Http2Conn>,
+    events: Channel<Http2Event>,
+    task: Task<Int>,
+    stop: Channel<Int>,
+    poll_ms: Int
+}
+
+fn http2_background_drain(conn: &mut Http2Conn)
+    -> List<Http2Event> {
+    var drained: List<Http2Event> = [];
+    while conn.events.len() > 0 {
+        let event = match conn.events.remove(0) {
+            Some(value) => value,
+            None => http2_event(HTTP2_EVENT_CLOSED, 0)
+        };
+        if event.kind == HTTP2_EVENT_DATA {
+            conn.queued_data_bytes
+                = conn.queued_data_bytes
+                - event.data.len();
+        }
+        drained.push(event);
+    }
+    return drained;
+}
+
+fn http2_background_reader(
+        shared: Mutex<Http2Conn>,
+        events: Channel<Http2Event>,
+        stop: Channel<Int>, poll_ms: Int) -> Int {
+    var frames = 0;
+    var last_frame_ms = monotonic_ms();
+    var frames_since_yield = 0;
+    var yield_ms = poll_ms;
+    if yield_ms > 5 {
+        yield_ms = 5;
+    }
+    if yield_ms < 1 {
+        yield_ms = 1;
+    }
+    var running = true;
+    while running {
+        match stop.try_recv() {
+            Some(signal) => {
+                running = false;
+            },
+            None => {
+            },
+        };
+        if running {
+            var conn = mutex_lock(shared);
+            if conn.fd >= 0 {
+                tcp_set_timeout(conn.fd, poll_ms);
+            }
+            var status = http2_conn_pump_mode(&mut conn,
+                true);
+            if status == 0 {
+                if conn.config.timeout_ms > 0
+                    && monotonic_ms() - last_frame_ms
+                        >= conn.config.timeout_ms {
+                    http2_conn_fail(&mut conn,
+                        HTTP2_SETTINGS_TIMEOUT,
+                        &("timed out waiting for peer "
+                        + "(timeout_ms="
+                        + to_string(
+                            conn.config.timeout_ms)
+                        + ")"));
+                    status = 0 - 1;
+                }
+            } else if status > 0 {
+                frames = frames + 1;
+                frames_since_yield
+                    = frames_since_yield + 1;
+                last_frame_ms = monotonic_ms();
+            }
+            let drained = http2_background_drain(
+                &mut conn);
+            mutex_unlock(shared, conn);
+            var i = 0;
+            while i < drained.len() {
+                match events.send(drained[i]) {
+                    Ok(sent) => {
+                    },
+                    Err(rejected) => {
+                        running = false;
+                    },
+                };
+                i = i + 1;
+            }
+            if status < 0 {
+                running = false;
+            }
+            // Fairness yield (see the section comment):
+            // do not barge back into the mutex ahead of a
+            // sender the unlock just woke. Idle polls are
+            // when a sender is most likely waiting; the
+            // periodic burst yield bounds sender latency
+            // under a continuous inbound stream too.
+            if running && (status == 0
+                    || frames_since_yield >= 64) {
+                frames_since_yield = 0;
+                sleep_ms(yield_ms);
+            }
+        }
+    }
+    events.close();
+    return frames;
+}
+
+// Start the background reader on an established
+// connection. poll_ms <= 0 means 100; event_capacity
+// <= 0 means 1024.
+fn http2_background_start(conn: Http2Conn, poll_ms: Int,
+        event_capacity: Int) -> Http2Background {
+    var poll = poll_ms;
+    if poll <= 0 {
+        poll = 100;
+    }
+    var capacity = event_capacity;
+    if capacity <= 0 {
+        capacity = 1024;
+    }
+    let shared = mutex_new(conn);
+    let events: Channel<Http2Event> = channel(capacity);
+    let stop: Channel<Int> = channel(1);
+    let task = spawn(|| -> Int {
+        return http2_background_reader(shared, events,
+            stop, poll);
+    });
+    return Http2Background {
+        shared: shared, events: events, task: task,
+        stop: stop, poll_ms: poll
+    };
+}
+
+// Next event from the reader, blocking. After the final
+// CLOSED / ERROR event (or after close) further calls
+// keep returning CLOSED.
+fn http2_background_next(bg: &Http2Background)
+    -> Http2Event {
+    match bg.events.recv() {
+        Some(event) => {
+            return event;
+        },
+        None => {
+            return http2_event(HTTP2_EVENT_CLOSED, 0);
+        },
+    };
+}
+fn http2_background_try_next(bg: &Http2Background)
+    -> Option<Http2Event> {
+    return bg.events.try_recv();
+}
+fn http2_background_is_closed(bg: &Http2Background)
+    -> Bool {
+    var conn = mutex_lock(bg.shared);
+    let closed = conn.closed;
+    mutex_unlock(bg.shared, conn);
+    return closed;
+}
+fn http2_background_stream_state(bg: &Http2Background,
+        stream_id: Int) -> Int {
+    var conn = mutex_lock(bg.shared);
+    let state = http2_conn_stream_state(&conn, stream_id);
+    mutex_unlock(bg.shared, conn);
+    return state;
+}
+fn http2_background_error(bg: &Http2Background)
+    -> String {
+    var conn = mutex_lock(bg.shared);
+    let problem = http2_clone_string(&conn.error);
+    mutex_unlock(bg.shared, conn);
+    return problem;
+}
+// Wait (up to timeout_ms; <= 0 waits until the connection
+// closes) for the peer's first SETTINGS, which the
+// reader processes in the background.
+fn http2_background_wait_settings(bg: &Http2Background,
+        timeout_ms: Int) -> String {
+    var waited = 0;
+    loop {
+        var conn = mutex_lock(bg.shared);
+        let received = conn.peer_settings_received;
+        let closed = conn.closed;
+        let problem = http2_clone_string(&conn.error);
+        mutex_unlock(bg.shared, conn);
+        if received {
+            return "";
+        }
+        if closed {
+            if problem.len() > 0 {
+                return problem;
+            }
+            return "connection closed before SETTINGS";
+        }
+        if timeout_ms > 0 && waited >= timeout_ms {
+            return "timed out waiting for peer SETTINGS";
+        }
+        sleep_ms(5);
+        waited = waited + 5;
+    }
+    return "unreachable";
+}
+fn http2_background_open_stream(bg: &Http2Background,
+        headers: &List<Http2Header>, end_stream: Bool)
+    -> Http2OpenResult {
+    var conn = mutex_lock(bg.shared);
+    if conn.fd >= 0 {
+        tcp_set_timeout(conn.fd, conn.config.timeout_ms);
+    }
+    let result = http2_conn_open_stream(&mut conn,
+        headers, end_stream);
+    mutex_unlock(bg.shared, conn);
+    return result;
+}
+// Extended CONNECT through the background connection:
+// waits for the reader to process peer SETTINGS, then
+// refuses unless ENABLE_CONNECT_PROTOCOL was advertised.
+fn http2_background_open_extended_connect(
+        bg: &Http2Background, protocol: &String,
+        scheme: &String, path: &String,
+        authority: &String,
+        headers: &List<Http2Header>) -> Http2OpenResult {
+    if protocol.len() == 0
+        || !http2_valid_field_value(protocol) {
+        return Http2OpenResult {
+            ok: false, stream_id: 0,
+            error: "extended CONNECT needs a protocol"
+        };
+    }
+    if authority.len() == 0 {
+        return Http2OpenResult {
+            ok: false, stream_id: 0,
+            error: "extended CONNECT needs an authority"
+        };
+    }
+    let wait_failure = http2_background_wait_settings(bg,
+        0);
+    if wait_failure.len() > 0 {
+        return Http2OpenResult {
+            ok: false, stream_id: 0, error: wait_failure
+        };
+    }
+    var all: List<Http2Header> = [];
+    all.push(http2_header(&":method", &"CONNECT"));
+    all.push(http2_header(&":protocol", protocol));
+    all.push(http2_header(&":scheme", scheme));
+    all.push(http2_header(&":path", path));
+    all.push(http2_header(&":authority", authority));
+    var i = 0;
+    while i < headers.len() {
+        all.push(http2_clone_header(&headers[i]));
+        i = i + 1;
+    }
+    var conn = mutex_lock(bg.shared);
+    var result = Http2OpenResult {
+        ok: false, stream_id: 0,
+        error: "server did not advertise "
+            + "SETTINGS_ENABLE_CONNECT_PROTOCOL"
+    };
+    if conn.peer_enable_connect_protocol {
+        if conn.fd >= 0 {
+            tcp_set_timeout(conn.fd,
+                conn.config.timeout_ms);
+        }
+        result = http2_conn_open_stream(&mut conn, &all,
+            false);
+    }
+    mutex_unlock(bg.shared, conn);
+    return result;
+}
+fn http2_background_send_headers(bg: &Http2Background,
+        stream_id: Int, headers: &List<Http2Header>,
+        end_stream: Bool) -> String {
+    var conn = mutex_lock(bg.shared);
+    if conn.fd >= 0 {
+        tcp_set_timeout(conn.fd, conn.config.timeout_ms);
+    }
+    let result = http2_conn_send_headers(&mut conn,
+        stream_id, headers, end_stream);
+    mutex_unlock(bg.shared, conn);
+    return result;
+}
+// Send DATA. When the flow-control window is closed this
+// pumps inline under the lock (queueing events for the
+// reader to deliver), exactly like the foreground send.
+fn http2_background_send_data(bg: &Http2Background,
+        stream_id: Int, data: &String, end_stream: Bool)
+    -> String {
+    var conn = mutex_lock(bg.shared);
+    if conn.fd >= 0 {
+        tcp_set_timeout(conn.fd, conn.config.timeout_ms);
+    }
+    let result = http2_conn_send_data(&mut conn,
+        stream_id, data, end_stream);
+    mutex_unlock(bg.shared, conn);
+    return result;
+}
+fn http2_background_send_ping(bg: &Http2Background,
+        data: &String) -> String {
+    var conn = mutex_lock(bg.shared);
+    if conn.fd >= 0 {
+        tcp_set_timeout(conn.fd, conn.config.timeout_ms);
+    }
+    let result = http2_conn_send_ping(&mut conn, data);
+    mutex_unlock(bg.shared, conn);
+    return result;
+}
+fn http2_background_reset(bg: &Http2Background,
+        stream_id: Int, error_code: Int) -> Bool {
+    var conn = mutex_lock(bg.shared);
+    if conn.fd >= 0 {
+        tcp_set_timeout(conn.fd, conn.config.timeout_ms);
+    }
+    let result = http2_conn_reset(&mut conn, stream_id,
+        error_code);
+    mutex_unlock(bg.shared, conn);
+    return result;
+}
+fn http2_background_send_goaway(bg: &Http2Background,
+        error_code: Int, debug: &String) -> String {
+    var conn = mutex_lock(bg.shared);
+    if conn.fd >= 0 {
+        tcp_set_timeout(conn.fd, conn.config.timeout_ms);
+    }
+    let result = http2_conn_send_goaway(&mut conn,
+        error_code, debug);
+    mutex_unlock(bg.shared, conn);
+    return result;
+}
+fn http2_background_send_window_update(
+        bg: &Http2Background, stream_id: Int,
+        increment: Int) -> String {
+    var conn = mutex_lock(bg.shared);
+    if conn.fd >= 0 {
+        tcp_set_timeout(conn.fd, conn.config.timeout_ms);
+    }
+    let result = http2_conn_send_window_update(&mut conn,
+        stream_id, increment);
+    mutex_unlock(bg.shared, conn);
+    return result;
+}
+// Stop the reader and close the connection gracefully
+// (GOAWAY, then transport close). Events already queued
+// stay readable through http2_background_next until the
+// channel drains. Returns the number of frames the
+// reader processed. Safe to call when the peer already
+// closed the connection. Consumes the handle.
+fn http2_background_close(bg: Http2Background) -> Int {
+    match bg.stop.try_send(1) {
+        Ok(sent) => {
+        },
+        Err(rejected) => {
+        },
+    };
+    // Drain while joining so a reader blocked on a full
+    // event channel can finish; drained events here are
+    // discarded, so read what you need before closing.
+    while !bg.task.is_done() {
+        match bg.events.try_recv() {
+            Some(event) => {
+            },
+            None => {
+                sleep_ms(5);
+            },
+        };
+    }
+    let shared = bg.shared;
+    let frames = bg.task.join();
+    var conn = mutex_lock(shared);
+    if conn.fd >= 0 {
+        tcp_set_timeout(conn.fd, conn.config.timeout_ms);
+    }
+    http2_conn_close(&mut conn);
+    mutex_unlock(shared, conn);
+    return frames;
 }

@@ -1,0 +1,935 @@
+// YEV standard library: QUIC congestion-control execution
+// layer (written in YEV) -- closure batch 12, stages 12-13.
+//
+// Batch 11 (std/quic_cc.yev) closed CUBIC, the pacing token
+// bucket, the ECN validation decision layer and the
+// multi-connection server, and named the remainders:
+// HyStart, ECN marking in the runtime, and binding
+// CUBIC/pacing inside a live send loop (the connection
+// engine still defaults to NewReno). This unit closes the
+// closable parts, additions only:
+//
+// 1. HyStart++ (RFC 9406) slow-start exit: per-round
+//    minimum-RTT tracking, eta = clamp(lastRoundMinRTT/8,
+//    4ms, 16ms), entry into Conservative Slow Start (CSS)
+//    after L=8 RTT samples in a round whose minimum rose
+//    by at least eta, CSS window growth divided by 4,
+//    exit back to slow start when the round minimum falls
+//    below the CSS baseline + eta, and exit from slow
+//    start (ssthresh = cwnd) after 5 CSS rounds. A round
+//    here is one cwnd of newly acknowledged bytes (the
+//    byte-counting equivalent of the RFC's packet round
+//    boundary); that substitution is named, not hidden.
+//
+// 2. BBR (draft-ietf-ccwg-bbr, version 1 model): delivery
+//    -rate estimation, windowed-max bandwidth filter over
+//    the last 10 rounds, min-RTT filter with 10s expiry,
+//    STARTUP (pacing gain 2.885, cwnd gain 2) with
+//    full-pipe detection (bandwidth growth under 25% for
+//    3 rounds), DRAIN (pacing gain 1/2.885) until inflight
+//    reaches the BDP, PROBE_BW gain cycling
+//    (1.25, 0.75, 1, 1, 1, 1, 1, 1) advancing once per
+//    round, and PROBE_RTT (cwnd capped at 4 datagrams
+//    for 200ms) when the min-RTT filter expires. BBR v1
+//    does not respond to loss or CE marks by shrinking
+//    the window; persistent congestion still collapses
+//    to the minimum window. That is the algorithm, stated
+//    plainly so nobody mistakes it for a missing branch.
+//
+// 3. Algorithm decision + unified execution: a
+//    deterministic policy chooses NewReno / CUBIC / BBR
+//    from path signals (queueing delay, loss rate, window
+//    size, RTT), and Quic12Cc executes the chosen
+//    controller together with HyStart++ (Reno/CUBIC slow
+//    start), the batch-11 pacer and the batch-11 ECN
+//    validator as one send gate: quic12_cc_send_gate
+//    answers allowed / wait_ms / ECN mark / reason for
+//    the next datagram, quic12_cc_on_send accounts it,
+//    quic12_cc_on_ack consumes ACK + ECN counts (a CE
+//    increase is exactly one congestion response for
+//    Reno/CUBIC), quic12_cc_on_loss consumes loss. This
+//    is the binding a live send loop calls per datagram;
+//    std/quic.yev's internal NewReno remains the engine
+//    default because additions-only forbids rewiring it,
+//    and that boundary is named in the closure doc.
+//
+// 4. Multi-connection server execution wrapper over the
+//    batch-11 server: one Quic12Cc per connection slot
+//    (kept in sync across slot creation/reaping by peer
+//    identity), gated stream sends, round-robin fairness
+//    across readable slots, and idle-slot reporting.
+//    ECN marking itself still needs a socket surface
+//    (IP_TOS / IPV6_TCLASS) the runtime does not expose;
+//    the gate returns the exact codepoint to apply and
+//    the validator consumes the counts that already
+//    arrive in ACK_ECN frames. Runtime marking remains
+//    the named remainder -- it is not faked here.
+
+import "quic_cc.yev";
+
+fn quic12_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+
+// ---------- algorithm decision ----------
+
+const QUIC12_ALGO_RENO: Int = 0;
+const QUIC12_ALGO_CUBIC: Int = 1;
+const QUIC12_ALGO_BBR: Int = 2;
+
+fn quic12_algo_name(algo: Int) -> String {
+    if algo == QUIC12_ALGO_RENO { return "newreno"; }
+    if algo == QUIC12_ALGO_CUBIC { return "cubic"; }
+    if algo == QUIC12_ALGO_BBR { return "bbr"; }
+    return "unknown";
+}
+
+// Deterministic selection policy. Inputs are path signals
+// a sender can actually measure: min/smoothed RTT (ms),
+// recent loss in permille, current cwnd (bytes).
+//   * queueing delay (smoothed >= 2x min, min >= 5ms)
+//     means a standing queue: BBR drains it, loss-based
+//     control keeps it full.
+//   * loss >= 2% with no queue signal is the classic
+//     random-loss path where Reno/CUBIC collapse: BBR.
+//   * a large window on a long path is CUBIC's design
+//     point (RFC 9438): cwnd >= 256 KiB and RTT >= 50ms.
+//   * a small window on a short path needs nothing
+//     exotic: NewReno, the RFC 9002 baseline.
+//   * everything else: CUBIC, the modern default.
+fn quic12_choose_cc(min_rtt_ms: Int, smoothed_rtt_ms: Int,
+                    loss_permille: Int, cwnd_bytes: Int)
+        -> Int {
+    if min_rtt_ms >= 5
+        && smoothed_rtt_ms >= 2 * min_rtt_ms {
+        return QUIC12_ALGO_BBR;
+    }
+    if loss_permille >= 20 {
+        return QUIC12_ALGO_BBR;
+    }
+    if cwnd_bytes >= 262144 && smoothed_rtt_ms >= 50 {
+        return QUIC12_ALGO_CUBIC;
+    }
+    if cwnd_bytes < 65536 && smoothed_rtt_ms < 20 {
+        return QUIC12_ALGO_RENO;
+    }
+    return QUIC12_ALGO_CUBIC;
+}
+fn quic12_choose_cc_reason(min_rtt_ms: Int,
+                           smoothed_rtt_ms: Int,
+                           loss_permille: Int,
+                           cwnd_bytes: Int) -> String {
+    if min_rtt_ms >= 5
+        && smoothed_rtt_ms >= 2 * min_rtt_ms {
+        return "standing queue: smoothed RTT at least "
+            + "twice min RTT, BBR drains it";
+    }
+    if loss_permille >= 20 {
+        return "loss at least 2%: loss-based control "
+            + "collapses, BBR models the path";
+    }
+    if cwnd_bytes >= 262144 && smoothed_rtt_ms >= 50 {
+        return "large window, long path: CUBIC design "
+            + "point (RFC 9438)";
+    }
+    if cwnd_bytes < 65536 && smoothed_rtt_ms < 20 {
+        return "small window, short path: NewReno "
+            + "baseline (RFC 9002)";
+    }
+    return "default: CUBIC";
+}
+
+// ---------- HyStart++ (RFC 9406) ----------
+
+const QUIC12_HS_ACT_NONE: Int = 0;
+const QUIC12_HS_ACT_ENTER_CSS: Int = 1;
+const QUIC12_HS_ACT_EXIT_CSS: Int = 2;
+const QUIC12_HS_ACT_EXIT_SLOW_START: Int = 3;
+
+const QUIC12_HS_L: Int = 8;
+const QUIC12_HS_CSS_ROUNDS: Int = 5;
+const QUIC12_HS_CSS_GROWTH_DIVISOR: Int = 4;
+
+fn quic12_hystart_eta(last_round_min_rtt_ms: Int) -> Int {
+    var eta = last_round_min_rtt_ms / 8;
+    if eta < 4 {
+        eta = 4;
+    }
+    if eta > 16 {
+        eta = 16;
+    }
+    return eta;
+}
+
+struct Quic12HyStart {
+    in_css: Bool,
+    exited: Bool,
+    css_rounds: Int,
+    round_min_rtt_ms: Int,
+    last_round_min_rtt_ms: Int,
+    css_baseline_rtt_ms: Int,
+    rtt_samples: Int,
+    total_acked: Int,
+    round_end_acked: Int,
+    css_growth_credit: Float
+}
+fn quic12_hystart_new(initial_cwnd: Int) -> Quic12HyStart {
+    var round_end = initial_cwnd;
+    if round_end < 1 {
+        round_end = 1;
+    }
+    return Quic12HyStart {
+        in_css: false, exited: false, css_rounds: 0,
+        round_min_rtt_ms: 0 - 1,
+        last_round_min_rtt_ms: 0 - 1,
+        css_baseline_rtt_ms: 0 - 1,
+        rtt_samples: 0, total_acked: 0,
+        round_end_acked: round_end,
+        css_growth_credit: 0.0
+    };
+}
+struct Quic12HyStartResult {
+    cwnd: Int,
+    ssthresh: Int,
+    action: Int
+}
+// One ACK in slow start. acked_bytes newly acknowledged,
+// rtt_ms the RTT sample carried by this ACK (<= 0 = no
+// sample), cwnd the window before this ACK. Returns the
+// window after HyStart++ growth; ssthresh is -1 unless
+// slow start exits on this ACK (then ssthresh == cwnd).
+fn quic12_hystart_on_ack(hs: &mut Quic12HyStart,
+                         acked_bytes: Int, rtt_ms: Int,
+                         cwnd: Int)
+        -> Quic12HyStartResult {
+    var action = QUIC12_HS_ACT_NONE;
+    var ssthresh = 0 - 1;
+    var window = cwnd;
+    if hs.exited || acked_bytes <= 0 {
+        return Quic12HyStartResult {
+            cwnd: window, ssthresh: ssthresh,
+            action: action
+        };
+    }
+    hs.total_acked = hs.total_acked + acked_bytes;
+    if rtt_ms > 0 {
+        if hs.round_min_rtt_ms < 0
+            || rtt_ms < hs.round_min_rtt_ms {
+            hs.round_min_rtt_ms = rtt_ms;
+        }
+        hs.rtt_samples = hs.rtt_samples + 1;
+    }
+    // CSS entry / exit on the round-minimum signal,
+    // evaluated once L samples back the round minimum.
+    if hs.rtt_samples >= QUIC12_HS_L
+        && hs.round_min_rtt_ms > 0 {
+        if !hs.in_css && hs.last_round_min_rtt_ms > 0 {
+            let eta = quic12_hystart_eta(
+                hs.last_round_min_rtt_ms);
+            if hs.round_min_rtt_ms
+                >= hs.last_round_min_rtt_ms + eta {
+                hs.in_css = true;
+                hs.css_rounds = 0;
+                // Baseline is the pre-rise round
+                // minimum (RFC 9406): CSS persists
+                // while the rise persists.
+                hs.css_baseline_rtt_ms =
+                    hs.last_round_min_rtt_ms;
+                hs.css_growth_credit = 0.0;
+                action = QUIC12_HS_ACT_ENTER_CSS;
+            }
+        } else if hs.in_css {
+            let eta = quic12_hystart_eta(
+                hs.css_baseline_rtt_ms);
+            if hs.round_min_rtt_ms
+                < hs.css_baseline_rtt_ms + eta {
+                hs.in_css = false;
+                hs.css_rounds = 0;
+                action = QUIC12_HS_ACT_EXIT_CSS;
+            }
+        }
+    }
+    // Window growth: exponential in slow start, divided
+    // by the CSS growth divisor in CSS (credit carries
+    // the fraction so small ACKs still grow the window).
+    if hs.in_css {
+        hs.css_growth_credit = hs.css_growth_credit
+            + toFloat(acked_bytes)
+                / toFloat(QUIC12_HS_CSS_GROWTH_DIVISOR);
+        let growth = toInt(hs.css_growth_credit);
+        if growth > 0 {
+            window = window + growth;
+            hs.css_growth_credit =
+                hs.css_growth_credit - toFloat(growth);
+        }
+    } else {
+        window = window + acked_bytes;
+    }
+    // Round completion: one cwnd of ACKs closes the
+    // round; its minimum becomes the reference for the
+    // next round, and CSS rounds are counted here.
+    if hs.total_acked >= hs.round_end_acked {
+        if hs.in_css {
+            hs.css_rounds = hs.css_rounds + 1;
+            if hs.css_rounds >= QUIC12_HS_CSS_ROUNDS {
+                hs.exited = true;
+                hs.in_css = false;
+                ssthresh = window;
+                action = QUIC12_HS_ACT_EXIT_SLOW_START;
+            }
+        }
+        hs.last_round_min_rtt_ms = hs.round_min_rtt_ms;
+        hs.round_min_rtt_ms = 0 - 1;
+        hs.rtt_samples = 0;
+        hs.round_end_acked = hs.total_acked + window;
+    }
+    return Quic12HyStartResult {
+        cwnd: window, ssthresh: ssthresh, action: action
+    };
+}
+
+// ---------- BBR (v1 model) ----------
+
+const QUIC12_BBR_STARTUP: Int = 0;
+const QUIC12_BBR_DRAIN: Int = 1;
+const QUIC12_BBR_PROBE_BW: Int = 2;
+const QUIC12_BBR_PROBE_RTT: Int = 3;
+
+fn quic12_bbr_state_name(state: Int) -> String {
+    if state == QUIC12_BBR_STARTUP { return "startup"; }
+    if state == QUIC12_BBR_DRAIN { return "drain"; }
+    if state == QUIC12_BBR_PROBE_BW { return "probe_bw"; }
+    if state == QUIC12_BBR_PROBE_RTT {
+        return "probe_rtt";
+    }
+    return "unknown";
+}
+fn quic12_bbr_cycle_gain(index: Int) -> Float {
+    let phase = index % 8;
+    if phase == 0 { return 1.25; }
+    if phase == 1 { return 0.75; }
+    return 1.0;
+}
+
+struct Quic12Bbr {
+    state: Int,
+    cwnd: Int,
+    max_datagram: Int,
+    bw_bytes_per_ms: Float,
+    bw_window: List<Float>,
+    round_bw_max: Float,
+    delivered_total: Int,
+    round_start_delivered: Int,
+    round_target: Int,
+    min_rtt_ms: Int,
+    min_rtt_stamp_ms: Int,
+    pacing_gain: Float,
+    cwnd_gain: Float,
+    cycle_index: Int,
+    full_bw: Float,
+    full_bw_count: Int,
+    filled_pipe: Bool,
+    probe_rtt_until_ms: Int,
+    rounds: Int
+}
+fn quic12_bbr_new(max_datagram: Int, now_ms: Int)
+        -> Quic12Bbr {
+    let base = quic_congestion_new(max_datagram);
+    var empty: List<Float> = [];
+    return Quic12Bbr {
+        state: QUIC12_BBR_STARTUP, cwnd: base.cwnd,
+        max_datagram: max_datagram,
+        bw_bytes_per_ms: 0.0, bw_window: empty,
+        round_bw_max: 0.0, delivered_total: 0,
+        round_start_delivered: 0,
+        round_target: base.cwnd,
+        min_rtt_ms: 0, min_rtt_stamp_ms: now_ms,
+        pacing_gain: 2.885, cwnd_gain: 2.0,
+        cycle_index: 0, full_bw: 0.0, full_bw_count: 0,
+        filled_pipe: false, probe_rtt_until_ms: 0 - 1,
+        rounds: 0
+    };
+}
+fn quic12_bbr_bdp(bbr: &Quic12Bbr) -> Int {
+    if bbr.bw_bytes_per_ms <= 0.0 || bbr.min_rtt_ms <= 0 {
+        return 0;
+    }
+    return toInt(bbr.bw_bytes_per_ms
+        * toFloat(bbr.min_rtt_ms));
+}
+fn quic12_bbr_pacing_rate(bbr: &Quic12Bbr) -> Float {
+    return bbr.pacing_gain * bbr.bw_bytes_per_ms;
+}
+fn quic12_bbr_enter_probe_bw(bbr: &mut Quic12Bbr)
+        -> Unit {
+    bbr.state = QUIC12_BBR_PROBE_BW;
+    bbr.cycle_index = 0;
+    bbr.pacing_gain = quic12_bbr_cycle_gain(0);
+    bbr.cwnd_gain = 2.0;
+}
+// One ACK: acked_bytes delivered over interval_ms (the
+// delivery-rate sample interval), rtt_ms the RTT sample
+// (<= 0 = none), inflight_bytes after this ACK.
+fn quic12_bbr_on_ack(bbr: &mut Quic12Bbr,
+                     acked_bytes: Int, interval_ms: Int,
+                     rtt_ms: Int, inflight_bytes: Int,
+                     now_ms: Int) -> Unit {
+    if acked_bytes <= 0 {
+        return;
+    }
+    // Delivery-rate sample and per-round maximum.
+    if interval_ms > 0 {
+        let rate = toFloat(acked_bytes)
+            / toFloat(interval_ms);
+        if rate > bbr.round_bw_max {
+            bbr.round_bw_max = rate;
+        }
+        if rate > bbr.bw_bytes_per_ms
+            && bbr.bw_window.len() == 0 {
+            bbr.bw_bytes_per_ms = rate;
+        }
+    }
+    bbr.delivered_total = bbr.delivered_total
+        + acked_bytes;
+    // Min-RTT filter: expiry forces PROBE_RTT before the
+    // fresh sample can refresh the stamp and hide it.
+    let min_expired = bbr.min_rtt_ms > 0
+        && now_ms - bbr.min_rtt_stamp_ms > 10000;
+    if min_expired
+        && bbr.state != QUIC12_BBR_PROBE_RTT
+        && inflight_bytes > 4 * bbr.max_datagram {
+        bbr.state = QUIC12_BBR_PROBE_RTT;
+        bbr.probe_rtt_until_ms = now_ms + 200;
+        bbr.pacing_gain = 1.0;
+        bbr.cwnd_gain = 1.0;
+    }
+    if rtt_ms > 0 && (bbr.min_rtt_ms == 0
+        || rtt_ms < bbr.min_rtt_ms
+        || min_expired) {
+        bbr.min_rtt_ms = rtt_ms;
+        bbr.min_rtt_stamp_ms = now_ms;
+    }
+    if bbr.state == QUIC12_BBR_PROBE_RTT
+        && now_ms >= bbr.probe_rtt_until_ms {
+        if bbr.filled_pipe {
+            quic12_bbr_enter_probe_bw(bbr);
+        } else {
+            bbr.state = QUIC12_BBR_STARTUP;
+            bbr.pacing_gain = 2.885;
+            bbr.cwnd_gain = 2.0;
+        }
+    }
+    // Round completion: windowed-max filter, full-pipe
+    // detection, gain cycling.
+    if bbr.delivered_total - bbr.round_start_delivered
+        >= bbr.round_target {
+        bbr.rounds = bbr.rounds + 1;
+        bbr.bw_window.push(bbr.round_bw_max);
+        while bbr.bw_window.len() > 10 {
+            match bbr.bw_window.remove(0) {
+                Some(value) => {},
+                None => {}
+            };
+        }
+        var best = 0.0;
+        var i = 0;
+        while i < bbr.bw_window.len() {
+            if bbr.bw_window[i] > best {
+                best = bbr.bw_window[i];
+            }
+            i = i + 1;
+        }
+        bbr.bw_bytes_per_ms = best;
+        bbr.round_bw_max = 0.0;
+        bbr.round_start_delivered = bbr.delivered_total;
+        bbr.round_target = bbr.cwnd;
+        if bbr.round_target < bbr.max_datagram {
+            bbr.round_target = bbr.max_datagram;
+        }
+        if bbr.state == QUIC12_BBR_STARTUP {
+            if bbr.bw_bytes_per_ms
+                <= bbr.full_bw * 1.25 {
+                bbr.full_bw_count =
+                    bbr.full_bw_count + 1;
+            } else {
+                bbr.full_bw = bbr.bw_bytes_per_ms;
+                bbr.full_bw_count = 0;
+            }
+            if bbr.full_bw_count >= 3 {
+                bbr.filled_pipe = true;
+                bbr.state = QUIC12_BBR_DRAIN;
+                bbr.pacing_gain = 1.0 / 2.885;
+                bbr.cwnd_gain = 2.0;
+            }
+        } else if bbr.state == QUIC12_BBR_PROBE_BW {
+            bbr.cycle_index = bbr.cycle_index + 1;
+            bbr.pacing_gain = quic12_bbr_cycle_gain(
+                bbr.cycle_index);
+        }
+    }
+    // DRAIN ends when the queue built in STARTUP is gone.
+    if bbr.state == QUIC12_BBR_DRAIN {
+        let bdp = quic12_bbr_bdp(bbr);
+        if bdp > 0 && inflight_bytes <= bdp {
+            quic12_bbr_enter_probe_bw(bbr);
+        }
+    }
+    // Window: grow by acked toward gain*BDP, shrink to
+    // the cap when above it, floor of 4 datagrams
+    // (PROBE_RTT pins exactly that floor).
+    let minimum = 4 * bbr.max_datagram;
+    if bbr.state == QUIC12_BBR_PROBE_RTT {
+        bbr.cwnd = minimum;
+        return;
+    }
+    let bdp = quic12_bbr_bdp(bbr);
+    if bdp > 0 {
+        var cap = toInt(bbr.cwnd_gain * toFloat(bdp));
+        if cap < minimum {
+            cap = minimum;
+        }
+        if bbr.cwnd < cap {
+            bbr.cwnd = bbr.cwnd + acked_bytes;
+            if bbr.cwnd > cap {
+                bbr.cwnd = cap;
+            }
+        } else {
+            bbr.cwnd = cap;
+        }
+    } else {
+        // No path model yet: slow-start growth.
+        bbr.cwnd = bbr.cwnd + acked_bytes;
+    }
+    if bbr.cwnd < minimum {
+        bbr.cwnd = minimum;
+    }
+}
+// BBR v1 does not shrink on loss/CE; only persistent
+// congestion collapses the window. Returns whether the
+// window responded.
+fn quic12_bbr_on_loss(bbr: &mut Quic12Bbr,
+                      persistent: Bool) -> Bool {
+    if persistent {
+        bbr.cwnd = 4 * bbr.max_datagram;
+        return true;
+    }
+    return false;
+}
+
+// ---------- unified execution ----------
+
+const QUIC12_GATE_OK: Int = 0;
+const QUIC12_GATE_CWND: Int = 1;
+const QUIC12_GATE_PACING: Int = 2;
+
+struct Quic12Cc {
+    algo: Int,
+    reno: QuicCongestion,
+    cubic: Quic11Cubic,
+    bbr: Quic12Bbr,
+    hystart: Quic12HyStart,
+    pacer: Quic11Pacer,
+    ecn: Quic11Ecn,
+    max_datagram: Int,
+    smoothed_rtt_ms: Int,
+    bytes_in_flight: Int,
+    recovery_start_ms: Int
+}
+fn quic12_cc_new(algo: Int, max_datagram: Int,
+                 now_ms: Int) -> Quic12Cc {
+    let reno = quic_congestion_new(max_datagram);
+    return Quic12Cc {
+        algo: algo, reno: reno,
+        cubic: quic11_cubic_new(max_datagram),
+        bbr: quic12_bbr_new(max_datagram, now_ms),
+        hystart: quic12_hystart_new(reno.cwnd),
+        pacer: quic11_pacer_new(reno.cwnd, 333,
+            max_datagram, now_ms),
+        ecn: quic11_ecn_new(),
+        max_datagram: max_datagram,
+        smoothed_rtt_ms: 333, bytes_in_flight: 0,
+        recovery_start_ms: 0 - 1
+    };
+}
+fn quic12_cc_cwnd(cc: &Quic12Cc) -> Int {
+    if cc.algo == QUIC12_ALGO_CUBIC {
+        return cc.cubic.cwnd;
+    }
+    if cc.algo == QUIC12_ALGO_BBR {
+        return cc.bbr.cwnd;
+    }
+    return cc.reno.cwnd;
+}
+fn quic12_cc_ssthresh(cc: &Quic12Cc) -> Int {
+    if cc.algo == QUIC12_ALGO_CUBIC {
+        return cc.cubic.ssthresh;
+    }
+    if cc.algo == QUIC12_ALGO_BBR {
+        // BBR has no ssthresh; report the window so
+        // "cwnd < ssthresh" slow-start tests stay false.
+        return cc.bbr.cwnd;
+    }
+    return cc.reno.ssthresh;
+}
+fn quic12_cc_pacing_rate(cc: &Quic12Cc) -> Float {
+    return cc.pacer.rate;
+}
+fn quic12_cc_refresh_pacer(cc: &mut Quic12Cc) -> Unit {
+    if cc.algo == QUIC12_ALGO_BBR
+        && cc.bbr.bw_bytes_per_ms > 0.0 {
+        cc.pacer.rate = quic12_bbr_pacing_rate(&cc.bbr);
+        var burst = cc.bbr.cwnd / 4;
+        if burst < 4 * cc.max_datagram {
+            burst = 4 * cc.max_datagram;
+        }
+        if burst > cc.bbr.cwnd {
+            burst = cc.bbr.cwnd;
+        }
+        cc.pacer.burst = burst;
+        return;
+    }
+    quic11_pacer_update(&mut cc.pacer, quic12_cc_cwnd(cc),
+        cc.smoothed_rtt_ms, cc.max_datagram);
+}
+struct Quic12Gate {
+    allowed: Bool,
+    wait_ms: Int,
+    mark: Int,
+    reason: Int
+}
+// The send decision for the next datagram: congestion
+// window, pacing bucket and ECN codepoint in one answer.
+fn quic12_cc_send_gate(cc: &mut Quic12Cc, bytes: Int,
+                       now_ms: Int) -> Quic12Gate {
+    let mark = quic11_ecn_mark(&cc.ecn);
+    let cwnd = quic12_cc_cwnd(cc);
+    if cc.bytes_in_flight > 0
+        && cc.bytes_in_flight + bytes > cwnd {
+        return Quic12Gate {
+            allowed: false, wait_ms: 0 - 1, mark: mark,
+            reason: QUIC12_GATE_CWND
+        };
+    }
+    let wait = quic11_pacer_wait_ms(&mut cc.pacer,
+        bytes, now_ms);
+    if wait != 0 {
+        return Quic12Gate {
+            allowed: false, wait_ms: wait, mark: mark,
+            reason: QUIC12_GATE_PACING
+        };
+    }
+    return Quic12Gate {
+        allowed: true, wait_ms: 0, mark: mark,
+        reason: QUIC12_GATE_OK
+    };
+}
+fn quic12_cc_on_send(cc: &mut Quic12Cc, bytes: Int,
+                     mark: Int, now_ms: Int) -> Unit {
+    cc.bytes_in_flight = cc.bytes_in_flight + bytes;
+    quic11_pacer_on_send(&mut cc.pacer, bytes, now_ms);
+    quic11_ecn_on_send(&mut cc.ecn, mark);
+}
+// One congestion response (loss or CE), at most once per
+// recovery period for Reno/CUBIC (RFC 9002 7.3.2).
+fn quic12_cc_congestion_event(cc: &mut Quic12Cc,
+                              event_time_ms: Int,
+                              now_ms: Int,
+                              persistent: Bool) -> Bool {
+    if cc.algo == QUIC12_ALGO_BBR {
+        return quic12_bbr_on_loss(&mut cc.bbr,
+            persistent);
+    }
+    if cc.recovery_start_ms >= 0
+        && event_time_ms <= cc.recovery_start_ms
+        && !persistent {
+        return false;
+    }
+    cc.recovery_start_ms = now_ms;
+    cc.hystart.exited = true;
+    cc.hystart.in_css = false;
+    if cc.algo == QUIC12_ALGO_CUBIC {
+        return quic11_cubic_on_loss(&mut cc.cubic,
+            event_time_ms, now_ms, persistent);
+    }
+    quic_cc_on_loss(&mut cc.reno, persistent);
+    return true;
+}
+struct Quic12AckResult {
+    ecn_action: Int,
+    hystart_action: Int,
+    congestion_responded: Bool,
+    cwnd: Int,
+    pacing_rate: Float
+}
+// Consume one ACK: newly acked bytes/packets, RTT sample,
+// delivery interval, cumulative ECN counts.
+fn quic12_cc_on_ack(cc: &mut Quic12Cc, acked_bytes: Int,
+                    acked_packets: Int, rtt_ms: Int,
+                    interval_ms: Int, ecn0: Int,
+                    ecn1: Int, ce: Int, now_ms: Int)
+        -> Quic12AckResult {
+    cc.bytes_in_flight = cc.bytes_in_flight - acked_bytes;
+    if cc.bytes_in_flight < 0 {
+        cc.bytes_in_flight = 0;
+    }
+    if rtt_ms > 0 {
+        if cc.smoothed_rtt_ms == 333
+            && cc.hystart.total_acked == 0
+            && cc.bbr.delivered_total == 0 {
+            cc.smoothed_rtt_ms = rtt_ms;
+        } else {
+            cc.smoothed_rtt_ms =
+                (7 * cc.smoothed_rtt_ms + rtt_ms) / 8;
+            if cc.smoothed_rtt_ms < 1 {
+                cc.smoothed_rtt_ms = 1;
+            }
+        }
+    }
+    let ecn_action = quic11_ecn_on_ack(&mut cc.ecn,
+        ecn0, ecn1, ce, acked_packets);
+    var responded = false;
+    if ecn_action == QUIC11_ECN_ACT_CONGESTION {
+        // One response per recovery period (RFC 9002
+        // 7.3.2). The CE-marked packet's send time is
+        // not carried by ACK_ECN counts, so the period
+        // is approximated as one smoothed RTT from the
+        // last response -- named, not hidden.
+        if cc.recovery_start_ms < 0
+            || now_ms - cc.recovery_start_ms
+                > cc.smoothed_rtt_ms {
+            responded = quic12_cc_congestion_event(cc,
+                now_ms, now_ms, false);
+        }
+    }
+    var hs_action = QUIC12_HS_ACT_NONE;
+    if cc.algo == QUIC12_ALGO_BBR {
+        quic12_bbr_on_ack(&mut cc.bbr, acked_bytes,
+            interval_ms, rtt_ms, cc.bytes_in_flight,
+            now_ms);
+    } else if !cc.hystart.exited
+        && quic12_cc_cwnd(cc) < quic12_cc_ssthresh(cc) {
+        // Slow start under HyStart++: it owns growth and
+        // may set ssthresh on CSS exit.
+        let result = quic12_hystart_on_ack(
+            &mut cc.hystart, acked_bytes, rtt_ms,
+            quic12_cc_cwnd(cc));
+        hs_action = result.action;
+        if cc.algo == QUIC12_ALGO_CUBIC {
+            cc.cubic.cwnd = result.cwnd;
+            if result.ssthresh >= 0 {
+                cc.cubic.ssthresh = result.ssthresh;
+            }
+        } else {
+            cc.reno.cwnd = result.cwnd;
+            if result.ssthresh >= 0 {
+                cc.reno.ssthresh = result.ssthresh;
+            }
+        }
+    } else if cc.algo == QUIC12_ALGO_CUBIC {
+        quic11_cubic_on_ack(&mut cc.cubic, acked_bytes,
+            now_ms);
+    } else {
+        quic_cc_on_ack(&mut cc.reno, acked_bytes);
+    }
+    quic12_cc_refresh_pacer(cc);
+    return Quic12AckResult {
+        ecn_action: ecn_action, hystart_action: hs_action,
+        congestion_responded: responded,
+        cwnd: quic12_cc_cwnd(cc),
+        pacing_rate: cc.pacer.rate
+    };
+}
+fn quic12_cc_on_loss(cc: &mut Quic12Cc, lost_bytes: Int,
+                     loss_time_ms: Int, now_ms: Int,
+                     persistent: Bool) -> Bool {
+    cc.bytes_in_flight = cc.bytes_in_flight - lost_bytes;
+    if cc.bytes_in_flight < 0 {
+        cc.bytes_in_flight = 0;
+    }
+    let responded = quic12_cc_congestion_event(cc,
+        loss_time_ms, now_ms, persistent);
+    quic12_cc_refresh_pacer(cc);
+    return responded;
+}
+
+// ---------- multi-connection execution wrapper ----------
+
+struct Quic12MultiServer {
+    inner: Quic11MultiServer,
+    ccs: List<Quic12Cc>,
+    cc_peers: List<String>,
+    algo: Int,
+    max_datagram: Int,
+    rr_cursor: Int
+}
+fn quic12_multi_listen(port: Int,
+                       config: &QuicServerConfig,
+                       max_conns: Int,
+                       max_per_address: Int, algo: Int)
+        -> Result<Quic12MultiServer, String> {
+    let inner = match quic11_multi_listen(port, config,
+            max_conns, max_per_address) {
+        Ok(server) => server,
+        Err(message) => {
+            return Result::Err(quic12_copy(&message));
+        }
+    };
+    var empty_ccs: List<Quic12Cc> = [];
+    var empty_peers: List<String> = [];
+    return Result::Ok(Quic12MultiServer {
+        inner: inner, ccs: empty_ccs,
+        cc_peers: empty_peers, algo: algo,
+        max_datagram: config.max_datagram, rr_cursor: 0
+    });
+}
+// Keep one controller per slot across creation and
+// reaping; identity is the peer address, so a reaped
+// middle slot does not hand its controller to a stranger.
+fn quic12_multi_sync_ccs(server: &mut Quic12MultiServer)
+        -> Unit {
+    var ccs: List<Quic12Cc> = [];
+    var peers: List<String> = [];
+    var slot = 0;
+    while slot < server.inner.conns.len() {
+        let peer = quic12_copy(
+            &server.inner.slots[slot].peer_host)
+            + ":" + to_string(
+                server.inner.slots[slot].peer_port);
+        var found = 0 - 1;
+        var i = 0;
+        while i < server.cc_peers.len() {
+            if &server.cc_peers[i] == &peer {
+                found = i;
+            }
+            i = i + 1;
+        }
+        if found >= 0 {
+            ccs.push(server.ccs[found]);
+        } else {
+            ccs.push(quic12_cc_new(server.algo,
+                server.max_datagram, time_ms()));
+        }
+        peers.push(peer);
+        slot = slot + 1;
+    }
+    server.ccs = ccs;
+    server.cc_peers = peers;
+}
+fn quic12_multi_pump(server: &mut Quic12MultiServer,
+                     wait_ms: Int) -> Int {
+    let processed = quic11_multi_pump(&mut server.inner,
+        wait_ms);
+    quic12_multi_sync_ccs(server);
+    return processed;
+}
+fn quic12_multi_conn_count(server: &Quic12MultiServer)
+        -> Int {
+    return quic11_multi_conn_count(&server.inner);
+}
+fn quic12_multi_established_count(
+        server: &Quic12MultiServer) -> Int {
+    return quic11_multi_established_count(&server.inner);
+}
+// Round-robin over a readiness vector: first ready index
+// at or after cursor, wrapping; -1 when none is ready.
+fn quic12_round_robin(ready: &List<Bool>, cursor: Int)
+        -> Int {
+    if ready.len() == 0 {
+        return 0 - 1;
+    }
+    var step = 0;
+    while step < ready.len() {
+        let index = (cursor + step) % ready.len();
+        if ready[index] {
+            return index;
+        }
+        step = step + 1;
+    }
+    return 0 - 1;
+}
+// Next slot with stream data, fairly: scanning starts
+// after the last served slot so one busy connection
+// cannot starve the others.
+fn quic12_multi_next_readable(
+        server: &mut Quic12MultiServer) -> Int {
+    var ready: List<Bool> = [];
+    var slot = 0;
+    while slot < server.inner.conns.len() {
+        ready.push(quic11_multi_readable_stream(
+            &server.inner, slot) >= 0);
+        slot = slot + 1;
+    }
+    let next = quic12_round_robin(&ready,
+        server.rr_cursor);
+    if next >= 0 {
+        server.rr_cursor = next + 1;
+    }
+    return next;
+}
+fn quic12_multi_readable_stream(
+        server: &Quic12MultiServer, slot: Int) -> Int {
+    return quic11_multi_readable_stream(&server.inner,
+        slot);
+}
+fn quic12_multi_stream_recv(
+        server: &mut Quic12MultiServer, slot: Int,
+        stream_id: Int) -> QuicStreamRead {
+    return quic11_multi_stream_recv(&mut server.inner,
+        slot, stream_id);
+}
+struct Quic12SendResult {
+    sent: Bool,
+    wait_ms: Int,
+    mark: Int,
+    reason: Int
+}
+// Gated stream send: the slot's controller (cwnd +
+// pacing + ECN mark) decides before bytes are queued.
+// Stream bytes are accounted as datagram bytes; framing
+// overhead is the engine's, named in the closure doc.
+fn quic12_multi_stream_send(
+        server: &mut Quic12MultiServer, slot: Int,
+        stream_id: Int, data: &String, fin: Bool,
+        now_ms: Int) -> Quic12SendResult {
+    if slot < 0 || slot >= server.inner.conns.len() {
+        return Quic12SendResult {
+            sent: false, wait_ms: 0 - 1, mark: 0,
+            reason: QUIC12_GATE_CWND
+        };
+    }
+    quic12_multi_sync_ccs(server);
+    let gate = quic12_cc_send_gate(&mut server.ccs[slot],
+        data.len(), now_ms);
+    if !gate.allowed {
+        return Quic12SendResult {
+            sent: false, wait_ms: gate.wait_ms,
+            mark: gate.mark, reason: gate.reason
+        };
+    }
+    let sent = quic11_multi_stream_send(
+        &mut server.inner, slot, stream_id, data, fin);
+    if sent {
+        quic12_cc_on_send(&mut server.ccs[slot],
+            data.len(), gate.mark, now_ms);
+    }
+    return Quic12SendResult {
+        sent: sent, wait_ms: 0, mark: gate.mark,
+        reason: QUIC12_GATE_OK
+    };
+}
+// Slots idle past idle_ms (indices, highest first, as
+// quic11_expired_slots reports them). Reporting only:
+// the pump reaps closed connections; idle policy (send
+// CONNECTION_CLOSE vs keep) stays the application's.
+fn quic12_multi_idle_slots(server: &Quic12MultiServer,
+                           now_ms: Int, idle_ms: Int)
+        -> List<Int> {
+    return quic11_expired_slots(&server.inner.slots,
+        now_ms, idle_ms);
+}
+fn quic12_multi_close(server: &mut Quic12MultiServer)
+        -> Unit {
+    quic11_multi_close(&mut server.inner);
+    server.ccs = [];
+    server.cc_peers = [];
+}
