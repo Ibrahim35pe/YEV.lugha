@@ -9,10 +9,12 @@
 //   * DER decoding with strict length checks (definite form
 //     only, no indefinite lengths, no overlong length-of-length
 //     beyond 4 bytes, elements must fit their parent exactly).
-//   * RSA (2048+ bit) and EC P-256 subject public keys.
+//   * RSA (2048+ bit), EC P-256/P-384/P-521 and Ed448
+//     subject public keys (closure10 stage 6).
 //   * Signature algorithms sha256/384/512WithRSAEncryption,
 //     RSASSA-PSS (SHA-256/384/512 with matching MGF1 hash
-//     parameters), and ecdsa-with-SHA256/384/512.
+//     parameters), ecdsa-with-SHA256/384/512 and Ed448
+//     (RFC 8410, parameters absent).
 //     Certificates signed with other hashes or other curves
 //     are rejected, not silently accepted.
 //   * Validity window (UTCTime and GeneralizedTime, Z or
@@ -198,6 +200,10 @@ const X509_KEY_EC_P256: Int = 2;
 
 const X509_KEY_EC_P384: Int = 3;
 
+const X509_KEY_EC_P521: Int = 4;
+
+const X509_KEY_ED448: Int = 5;
+
 const X509_SIG_RSA_PKCS1_SHA256: Int = 1;
 
 const X509_SIG_RSA_PSS_SHA256: Int = 2;
@@ -215,6 +221,8 @@ const X509_SIG_RSA_PSS_SHA512: Int = 7;
 const X509_SIG_ECDSA_SHA384: Int = 8;
 
 const X509_SIG_ECDSA_SHA512: Int = 9;
+
+const X509_SIG_ED448: Int = 10;
 
 struct X509Certificate {
     raw: List<Int>,
@@ -480,6 +488,13 @@ fn x509_sig_alg_of(bytes: &List<Int>, alg_element: &DerElement) -> Int {
     if oid == "1.2.840.10045.4.3.4" {
         return X509_SIG_ECDSA_SHA512;
     }
+    if oid == "1.3.101.113" {
+        // Ed448 (RFC 8410): parameters MUST be absent.
+        if children.len() != 1 {
+            return 0;
+        }
+        return X509_SIG_ED448;
+    }
     if oid == "1.2.840.113549.1.1.10" {
         if children.len() != 2 {
             return 0;
@@ -734,9 +749,31 @@ fn x509_parse_certificate(der: &List<Int>) -> Option<X509Certificate> {
                 return Option::None;
             }
             cert.key_kind = X509_KEY_EC_P384;
+        } else if curve_oid == "1.3.132.0.35" {
+            if key_bytes.len() != 133 || key_bytes[0] != 4 {
+                return Option::None;
+            }
+            cert.ec_x = crypto_bn_from_bytes_be(&crypto_slice(&key_bytes, 1, 66));
+            cert.ec_y = crypto_bn_from_bytes_be(&crypto_slice(&key_bytes, 67, 66));
+            if !p521_point_on_curve(&cert.ec_x, &cert.ec_y) {
+                return Option::None;
+            }
+            cert.key_kind = X509_KEY_EC_P521;
         } else {
             return Option::None;
         }
+    } else if key_oid == "1.3.101.113" {
+        // Ed448 (RFC 8410): parameters MUST be absent, the
+        // subjectPublicKey is the 57-byte compressed point,
+        // and it must decode to a non-small-order point.
+        if spki_alg.len() != 1 || key_bytes.len() != 57 {
+            return Option::None;
+        }
+        let decoded = crypto_ed448_decode(&key_bytes);
+        if !decoded.ok || crypto_ed448_small_order(&decoded.point) {
+            return Option::None;
+        }
+        cert.key_kind = X509_KEY_ED448;
     } else {
         return Option::None;
     }
@@ -1486,7 +1523,7 @@ fn x509_verify_signature(cert: &X509Certificate, issuer: &X509Certificate) -> Bo
         return rsa_pss_verify_hash(&issuer.rsa_modulus, &issuer.rsa_exponent, &cert.tbs, &cert.signature, 0 - 1, x509_sig_hash_id(cert.sig_alg));
     }
     if cert.sig_alg == X509_SIG_ECDSA_SHA256 || cert.sig_alg == X509_SIG_ECDSA_SHA384 || cert.sig_alg == X509_SIG_ECDSA_SHA512 {
-        if issuer.key_kind != X509_KEY_EC_P256 && issuer.key_kind != X509_KEY_EC_P384 {
+        if issuer.key_kind != X509_KEY_EC_P256 && issuer.key_kind != X509_KEY_EC_P384 && issuer.key_kind != X509_KEY_EC_P521 {
             return false;
         }
         // Ecdsa-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }
@@ -1520,10 +1557,19 @@ fn x509_verify_signature(cert: &X509Certificate, issuer: &X509Certificate) -> Bo
                 return false;
             },
         };
+        if issuer.key_kind == X509_KEY_EC_P521 {
+            return ecdsa_p521_verify_hash(&issuer.ec_x, &issuer.ec_y, &cert.tbs, &r, &s, x509_sig_hash_id(cert.sig_alg));
+        }
         if issuer.key_kind == X509_KEY_EC_P384 {
             return ecdsa_p384_verify_hash(&issuer.ec_x, &issuer.ec_y, &cert.tbs, &r, &s, x509_sig_hash_id(cert.sig_alg));
         }
         return ecdsa_p256_verify_hash(&issuer.ec_x, &issuer.ec_y, &cert.tbs, &r, &s, x509_sig_hash_id(cert.sig_alg));
+    }
+    if cert.sig_alg == X509_SIG_ED448 {
+        if issuer.key_kind != X509_KEY_ED448 {
+            return false;
+        }
+        return ed448_verify(&issuer.public_key_bytes, &cert.tbs, &cert.signature);
     }
     return false;
 }
@@ -1926,10 +1972,11 @@ struct X509PrivateKey {
     rsa_dq: List<Int>,
     rsa_qinv: List<Int>,
     ec_private: List<Int>,
+    ed_seed: List<Int>,
 }
 
 fn x509_empty_private_key() -> X509PrivateKey {
-    return X509PrivateKey { kind: 0, rsa_modulus: [], rsa_exponent: [], rsa_private_exponent: [], rsa_p: [], rsa_q: [], rsa_dp: [], rsa_dq: [], rsa_qinv: [], ec_private: [] };
+    return X509PrivateKey { kind: 0, rsa_modulus: [], rsa_exponent: [], rsa_private_exponent: [], rsa_p: [], rsa_q: [], rsa_dp: [], rsa_dq: [], rsa_qinv: [], ec_private: [], ed_seed: [] };
 }
 
 // All PEM blocks of one label in `pem`, as DER byte lists.
@@ -2077,7 +2124,7 @@ fn x509_parse_ec_private_key(der: &List<Int>) -> Option<X509PrivateKey> {
         return Option::None;
     }
     let scalar_bytes = x509_der_content(der, &fields[1]);
-    if scalar_bytes.len() != 32 && scalar_bytes.len() != 48 {
+    if scalar_bytes.len() != 32 && scalar_bytes.len() != 48 && scalar_bytes.len() != 66 {
         return Option::None;
     }
     var curve_oid = "";
@@ -2101,7 +2148,15 @@ fn x509_parse_ec_private_key(der: &List<Int>) -> Option<X509PrivateKey> {
     }
     let scalar = crypto_bn_from_bytes_be(&scalar_bytes);
     var key = x509_empty_private_key();
-    if scalar_bytes.len() == 48 {
+    if scalar_bytes.len() == 66 {
+        if curve_oid.len() > 0 && curve_oid != "1.3.132.0.35" {
+            return Option::None;
+        }
+        if crypto_bn_is_zero(&scalar) || crypto_bn_cmp(&scalar, &crypto_p521_n()) >= 0 {
+            return Option::None;
+        }
+        key.kind = X509_KEY_EC_P521;
+    } else if scalar_bytes.len() == 48 {
         if curve_oid.len() > 0 && curve_oid != "1.3.132.0.34" {
             return Option::None;
         }
@@ -2184,10 +2239,35 @@ fn x509_parse_pkcs8_private_key(der: &List<Int>) -> Option<X509PrivateKey> {
             },
         };
         let parsed_kind = parsed.kind;
-        if curve_oid == "1.2.840.10045.3.1.7" && parsed_kind == X509_KEY_EC_P256 || curve_oid == "1.3.132.0.34" && parsed_kind == X509_KEY_EC_P384 {
+        if curve_oid == "1.2.840.10045.3.1.7" && parsed_kind == X509_KEY_EC_P256 || curve_oid == "1.3.132.0.34" && parsed_kind == X509_KEY_EC_P384 || curve_oid == "1.3.132.0.35" && parsed_kind == X509_KEY_EC_P521 {
             return Option::Some(parsed);
         }
         return Option::None;
+    }
+    if oid == "1.3.101.113" {
+        // Ed448 (RFC 8410): parameters MUST be absent and
+        // privateKey wraps a CurvePrivateKey OCTET STRING
+        // holding the 57-byte seed.
+        if algorithm.len() != 1 {
+            return Option::None;
+        }
+        let seed_element = match x509_der_at(&inner, 0, inner.len()) {
+            Some(element) => element,
+            None => {
+                return Option::None;
+            },
+        };
+        if !x509_der_is(&seed_element, 0, false, 4) || x509_der_end(&seed_element) != inner.len() {
+            return Option::None;
+        }
+        let seed = x509_der_content(&inner, &seed_element);
+        if seed.len() != 57 {
+            return Option::None;
+        }
+        var key = x509_empty_private_key();
+        key.kind = X509_KEY_ED448;
+        key.ed_seed = seed;
+        return Option::Some(key);
     }
     return Option::None;
 }
