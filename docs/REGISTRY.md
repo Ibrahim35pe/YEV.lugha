@@ -57,11 +57,13 @@ is deployment work on top of this code.
 ## Architecture
 
 TLS and HTTP framing are YEV (`std/https.yev` over
-`std/tls.yev`): `https_request_raw` on the client,
-`https_serve_dynamic` on the server. The server helper frames
-one request per connection and exchanges raw request/response
-with the `yevc` host process through a private IPC directory
-(sequence-numbered ready files); registry policy (auth,
+`std/tls.yev` + `std/http2.yev`): `https_request_raw` on the
+client, `https_serve_dynamic` on the server. The server
+helper frames each request (HTTP/2 streams and HTTP/1.1
+alike, concurrently — see the closure-batch-8 update at the
+end) and exchanges raw request/response with the `yevc` host
+process through a private IPC directory (per-request
+sequence-numbered ready files); registry policy (auth,
 ownership, signatures, yank, audit) lives in `src/tools.rs`.
 No TLS implementation lives in Rust.
 
@@ -76,11 +78,12 @@ Registry state sits beside the packages:
   .registry/audit.log         hash-chained audit entries
 ```
 
-State files are written atomically (temp + rename). The server
-is sequential (one connection at a time), which serializes
-mutations; running operator CLI commands against the same
-directory while serving is last-writer-wins per file — stop the
-server for token/owner surgery.
+State files are written atomically (temp + rename). Serving
+is concurrent with mutations serialized in the handler (see
+the closure-batch-8 update); running operator CLI commands
+against the same directory while serving is still
+last-writer-wins per file — stop the server for token/owner
+surgery.
 
 ## Operator flow
 
@@ -169,3 +172,212 @@ needs, and this wave does not provide:
 Spec chapter 15 therefore remains **partial** overall; the
 registry publish/auth/yank/audit slice is complete against the
 criteria declared here.
+
+## Update — closure stage 3 (2026-12-26)
+
+Superseding the "partial / not claimed" list above where it
+conflicts, the registry now also implements (verified in
+`scripts/check_closure_stage3.py`, 83/83 with the other
+stage-3 tracks): channels `stable`/`beta`/`nightly` (owner-set
+via `POST /packages/{name}/channels/{channel}`, resolved by
+local and HTTP consumers; the index carries `channels`),
+search (`GET /packages?q=&limit=`), download counts (successful
+metadata GETs — not completed installs), an operator blocklist
+(`.registry/blocked.json`, publish refused 403 and audited,
+hidden from search), operator advisories
+(`.registry/advisories.json`, `GET /advisories`, embedded in the
+index, client stderr warnings), global fixed-window rate
+limiting (`YEV_REGISTRY_RATE_LIMIT` requests/minute, 429; not
+per-IP/per-owner), owner add/remove (`POST
+/packages/{name}/owners`, last owner cannot be removed) and
+signer rotation (`POST /packages/{name}/rotate-signer`) — all
+owner-authenticated, audit-chain-checked before mutation, and
+audited. New state files: `.registry/channels.json`,
+`downloads.json`, `blocked.json`, `advisories.json`,
+`rate.json`. Still not claimed: a hosted public instance,
+self-service accounts (signup/email/2FA/OAuth/trusted
+publishing), concurrent serving, HTTP/2, compression, chunked
+request bodies, transparency-log witnessing, a web UI,
+per-IP rate limits, completed-install counts, external
+advisory sync. Spec chapter 15 remains partial overall.
+
+## Update — blocklist re-added (closure batch 7, 2026-12-26)
+
+The stage-3 operator blocklist above was lost in the stage-7
+merge (the docs survived, the code did not) and is re-added,
+preserving every stage-7 registry feature (search, download
+counts, owners, signer rotation, channels, advisories, SBOM,
+audit-head anchor, rate limit). Verified by
+`scripts/check_closure_blocklist.py` (43/43, real TLS +
+outside consumer) and a Rust unit test.
+
+- State: `.registry/blocked.json`, a JSON array of package
+  names (`{"blocked": [...]}` also accepted on read), read
+  live per request. Managed operator-locally with
+  `yevc registry block|unblock <dir> <package>` and
+  `yevc registry blocked <dir>` (atomic write, audited as
+  `block`/`unblock`); blocking a never-published name is
+  allowed (pre-emptive squat/abuse protection). There is no
+  https block route: the operator runs it on the registry
+  host, like token management.
+- A blocked name: publish refused 403 and audited (https and
+  local-directory publish alike), hidden from search (https
+  and local), and index/metadata/files/SBOM refused 403, so
+  it cannot be downloaded and refused downloads are not
+  counted. Local resolution from the registry directory
+  refuses it too; vendor/cache copies already downloaded are
+  unaffected (same rule as yanked versions). Advisories for a
+  blocked package stay visible so consumers see the warning.
+- A corrupt `blocked.json` fails closed (500 / CLI error),
+  never silently unblocks. Unblocking restores publish,
+  search and download exactly as before.
+- Still not claimed: per-version or pattern block rules,
+  block reasons/expiry in the state file, an https operator
+  route, hosted public instance (unchanged). Spec chapter 15
+  remains partial overall; chapters 0/31.
+
+## Update — stage-3 registry routes restored (closure batch 7, 2026-12-26)
+
+The stage-7 registry reimplementation kept the features but
+changed several routes/body shapes, so clients built against
+the stage-3 surface above got 404/400. Both generations now
+work on the same state files; nothing stage-7 was removed.
+Verified by `scripts/check_closure_stage3.py` (83/83,
+end-to-end), `scripts/check_closure_stage7.py` (78/78),
+`scripts/check_closure_blocklist.py` (43/43), a Rust unit
+test (`stage3_and_stage7_registry_routes_coexist`), and an
+outside-developer trial (publish → both searches → named
+channel → consumer `add mathx stable` builds and runs the
+channel version, advisory warning on stderr, signed CLI
+rotation, SBOM, audit head, global rate limit).
+
+Restored stage-3 surface, beside the stage-7 equivalent:
+
+- Search: `GET /packages?q=&limit=` (default 50, cap 500)
+  beside `GET /search?q=`; results carry `versions` (live
+  count) as well as name/latest/description/license/owners/
+  downloads/channels/advisories. Blocked names hidden on both.
+- Channels: `POST /packages/{name}/channels/{stable|beta|
+  nightly}` with `{"version":"…"}` (owner only, published
+  non-yanked version; `{"version":"none"}` clears) and
+  `GET …/channels/{channel}`, beside stage-7
+  `POST /packages/{name}/{version}/channel` and
+  `GET /packages/{name}/channels`. Same `channels.json`.
+- Index: `GET /packages/{name}` (and static snapshots) again
+  carries `channels`, `downloads` and embedded `advisories`
+  beside `versions`/`yanked`; consumers warn on stderr about
+  embedded advisories when resolving.
+- Advisories: `GET /advisories` beside
+  `GET /packages/{name}/advisories`. The operator file is
+  read in both shapes (stage-3 bare array with `versions[]`,
+  stage-7 `{"advisories":[…]}` with singular `version`);
+  saving writes the stage-7 object with both fields, so a
+  stage-3 file upgrades in place without losing entries.
+  Advisory JSON always carries both `version` and `versions`.
+- Owners: `{"add":"…"}` / `{"remove":"…"}` bodies beside
+  stage-7 `{"action":…,"owner":…}` (transfer stays stage-7).
+- Signer rotation: stage-3 `{"signer":"<hex>"}` (owner token
+  only) beside the stage-7 signed form
+  (`new_signer` + both signatures), which the CLI sends and
+  which remains the recommended form — a partial signed form
+  never falls back to the legacy one, and the response names
+  which form was used (`"rotation":"signed"|"stage3-signer"`).
+- Download counts: a successful metadata GET counts again
+  (stage 3), as does a file GET (stage 7); HEAD and refused
+  (blocked/yanked-file) requests do not. Still counts
+  requests, not completed installs.
+- Rate limiting: stage-3 `YEV_REGISTRY_RATE_LIMIT`
+  (global fixed window over all routes, `.registry/rate.json`,
+  off unless set) beside stage-7
+  `YEV_REGISTRY_RATE_LIMIT_PER_MIN` (per-credential,
+  mutations + both search routes). Both apply when both set.
+- Consumer channel resolution fixed end to end: a dist-tag
+  requirement (`stable`/`beta`/`nightly`/`latest`) is no
+  longer mistaken for a legacy exact version, `yevc add
+  <pkg> stable` and manifest channel requirements resolve
+  through the graph (local and https), other requirements
+  must match the channel version, a channel yanked after
+  being set does not resolve fresh, and the lock pin from a
+  channel resolution is honoured until `yevc update`
+  re-resolves the channel.
+
+Still not claimed: a hosted public instance, self-service
+accounts, concurrent serving, HTTP/2, per-IP rate limits,
+completed-install counts, external advisory sync (unchanged).
+Spec chapter 15 remains partial overall; chapters 0/31.
+
+## Update — concurrent serving + HTTP/2 (closure batch 8, 2026-12-26)
+
+Superseding the "concurrent serving / HTTP/2" remainders
+above: the registry server is now concurrent and speaks
+HTTP/2, verified end to end by
+`scripts/check_closure8_registry.py` (real TLS peers:
+curl/nghttp2, openssl s_client, Python ssl, plus the
+yevc client and an outside consumer that adds, builds
+and runs a package). Every earlier registry feature is
+preserved on both transports — search (both routes),
+downloads, owners, signer rotation, channels,
+advisories, SBOM, audit-head anchor, both rate limits,
+and the operator blocklist were re-exercised over h2
+and under parallel load, beside the existing
+blocklist/stage-3/stage-7 checks.
+
+- **Transports on one port.** ALPN offers `h2` then
+  `http/1.1`. HTTP/2 clients get multiplexed streams
+  (std/http2.yev: HPACK, flow control, SETTINGS/PING/
+  GOAWAY/RST, header validation, `Expect: 100-continue`
+  answered); HTTP/1.1 and no-ALPN clients keep the exact
+  previous behaviour (one request per connection,
+  `Connection: close`); a client offering only an
+  unknown ALPN fails negotiation in the handshake. Each
+  h2 stream is translated to the same raw request the
+  host handler already parses and the raw response is
+  translated back, so auth/ownership/signature/yank/
+  audit policy is identical per transport, including
+  HEAD declared-length, yanked-file 410, and the 16 MiB
+  body cap (a declared Content-Length over the cap is
+  refused 413 from the headers alone, before the body
+  is read). The yevc client likewise offers
+  `["h2", "http/1.1"]` and speaks what negotiates (no
+  ALPN = HTTP/1.1 as before; certificate verification
+  unchanged and mandatory, Authorization never-indexed
+  in HPACK).
+- **Concurrent serving.** One spawned thread per
+  connection in the YEV helper (TLS handshake included,
+  at most 64 in flight, further connections wait in the
+  backlog; 120 s socket timeout per connection), and
+  the host answers each framed request on its own
+  thread via per-request IPC files
+  (`req-<seq>.*`/`resp-<seq>.*`). A silent or trickling
+  client no longer blocks anyone, and a client
+  vanishing mid-download ends only its connection
+  (runtime `tcp_send` now uses `MSG_NOSIGNAL`: EPIPE,
+  not a process-killing SIGPIPE).
+- **Correctness under parallelism.** Registry mutations
+  (PUT/POST) are serialized inside
+  `registry_handle_request` (write lock), reads run in
+  parallel (read lock; state files and packages appear
+  by atomic rename), and the download/rate counters hold
+  their own mutex — proven by: exactly-one-winner
+  parallel publish of one version (the loser gets the
+  immutability refusal), six parallel publishes landing,
+  24 parallel downloads counting exactly 24, parallel
+  channel mutations leaving a verifiable audit chain,
+  and the global rate limit still tripping under
+  parallel load.
+- **Limits, named.** Requests on one h2 connection are
+  answered in completion order (the connection object
+  is single-threaded; other connections run parallel);
+  HTTP/1.1 keep-alive is still not offered (one request
+  per connection); compression and chunked request
+  bodies remain unsupported; TLS throughput is the YEV
+  crypto cost it was before (large packages are slow,
+  which is why oversized bodies are refused from the
+  headers). Still not claimed: a hosted public instance
+  (host/domain/public CA/uptime/backups/abuse handling
+  are deployment, external), self-service accounts
+  (signup/email/2FA/OAuth/trusted publishing),
+  transparency-log witnessing, a web UI, per-IP rate
+  limits, completed-install counts, external advisory
+  sync. Spec chapter 15 remains partial overall;
+  chapters 0/31, counters unchanged by this batch.

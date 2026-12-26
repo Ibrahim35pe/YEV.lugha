@@ -138,30 +138,32 @@ of writing):
 
 **Complete** for the core protocol as a client and server
 over h2c prior knowledge and TLS ALPN, by the criteria
-above. **Partial** against the full Go/Rust surface,
-named plainly:
+above. Closure stage 5 (`docs/closure-stage5.md`) added
+the former remainders: opt-in server push
+(`config.enable_push`, default off), HTTP/1.1 Upgrade
+to h2c in both directions, socket timeouts
+(`config.timeout_ms`), RFC 9218 priority fields +
+PRIORITY_UPDATE + a prioritised DATA batch scheduler,
+Alt-Svc parsing with a connection-coalescing decision,
+and an extended CONNECT helper. Verified by
+`scripts/check_closure_stage5.py` (curl/nghttp2 peers,
+raw Python peer with libnghttp2 HPACK) on top of
+`scripts/check_http2.py`.
 
-- No server push: `SETTINGS_ENABLE_PUSH=0` is advertised
-  by the client and PUSH_PROMISE is a connection error.
-  (Go deprecated push and browsers removed it; nghttp2
-  can still send it.)
-- No HTTP/1.1 Upgrade to h2c (prior knowledge and ALPN
-  only), no connection coalescing / Alt-Svc / 0-RTT.
-- PRIORITY is parsed, recorded and sendable, but not
-  used for scheduling; DATA is sent in call order.
-  RFC 9218 `priority` fields pass through as headers.
-- No background reader thread and no socket timeouts —
-  the YEV runtime has neither. The caller drives the
+Remaining limits, named plainly:
+
+- No 0-RTT; connection coalescing is decision logic,
+  the caller opens/reuses the connection.
+- No background reader thread — the caller drives the
   event pump (`http2_conn_next_event` /
-  `http2_conn_pump`); a silent peer blocks a read, and
-  `http2_conn_send_data` blocks pumping while a window
-  is closed. One connection object is single-threaded;
-  the convenience server handles connections
-  sequentially (streams within a connection are
-  multiplexed).
+  `http2_conn_pump`); `config.timeout_ms` bounds each
+  read/write so a silent peer no longer blocks forever.
+  One connection object is single-threaded; the
+  convenience server handles connections sequentially
+  (streams within a connection are multiplexed).
 - Extended CONNECT / tunnelling works at the connection
   layer (headers + DATA both ways) but the convenience
   handler assembles a complete request before running,
   so it is not a tunnel API.
-- `tcp_connect` reaches `localhost` or a dotted IPv4
-  literal only (see `std/dns.yev`).
+- Device proof (on-phone network) is the last stage,
+  as ordered.

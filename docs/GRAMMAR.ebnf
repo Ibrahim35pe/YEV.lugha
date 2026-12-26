@@ -155,7 +155,8 @@ tuple_pattern  = "(" pattern { "," pattern } ")" ;
      ch.capacity()  -> Int
    Together with spawn(|| -> T { ... }) -> Task<T> and t.join(). *)
 channel_type   = "Channel" "<" type ">" ;
-channel_ctor   = "channel" [ "::<" type ">" ] "(" expr ")" ;
+channel_ctor   = "channel" [ "::<" type ">" ] "(" [ expr ] ")" ;
+                (* no argument = capacity 0, rendezvous *)
                 (* without ::<T>, T is inferred from an expected
                    Channel<T> type; otherwise it is an error *)
 
@@ -235,12 +236,12 @@ channel_ctor   = "channel" [ "::<" type ">" ] "(" expr ")" ;
                   ready wins -- not random-fair), sleep 1 ms,
                   repeat. Channel expressions and the timeout are
                   evaluated once on entry. timeout(ms) fires when
-                  the wall clock (time_ms, CLOCK_REALTIME) passes
-                  entry+max(ms,0); default fires after the first
-                  poll with nothing ready. At most one timeout and
-                  one default, never both (E102). break/continue
-                  in an arm target the enclosing loop. Receive
-                  arms only in this wave (no send arms); a select
+                  the monotonic clock passes entry+max(ms,0);
+                  default fires after the first poll with nothing
+                  ready. At most one timeout and one default, never
+                  both (E102). break/continue in an arm target the
+                  enclosing loop. Send arms were added by the
+                  yev.concurrent closure (end of file); a select
                   with no timeout/default on a channel that never
                   delivers blocks forever (no deadlock detection).
 
@@ -262,6 +263,8 @@ await_expr     = "await" unary_expr ;
 defer_stmt     = "defer" ( block | expr ";" ) ;
 select_stmt    = "select" "{" { select_arm [ "," ] } "}" ;
 select_arm     = ( ident | "_" ) "=" expr "." "recv" "(" ")" "=>" block
+               | [ ( ident | "_" ) "=" ] expr "." "send" "(" expr ")"
+                 "=>" block
                | "timeout" "(" expr ")" "=>" block
                | "default" "=>" block ;
 guard_stmt     = "guard" expr "else" block ;
@@ -534,3 +537,53 @@ char_range_pattern = char_lit ( ".." | "..=" ) char_lit
                    | char_lit ".." | ".." char_lit | "..=" char_lit ;
 char_for_stmt      = "for" ident "in" expr ( ".." | "..=" ) expr block ;
                    (* both range ends Char *)
+
+(* ---- yev.concurrent closure (spec 20.10 + chapter 13,
+   2026-12-26). Full evidence: docs/closure-concurrent.md;
+   memory model: docs/MEMORY_MODEL.md; catalog library:
+   std/concurrent.yev (join/cancel/withTaskGroup/withTimeout/
+   mutex/lock/unlock/atomicLoad/atomicStore/stream).
+
+   Rendezvous channels: channel() / channel(0) is an unbuffered
+   channel. A blocking send completes only when a receiver
+   takes the value (handoff); try_send succeeds only while a
+   receiver is waiting (blocked in recv, or polling in select /
+   recv_cancellable). len() reports the pending handoff (0/1),
+   capacity() is 0. Closing wakes a blocked sender with
+   Err(value) unless a receiver already took it -- exactly one
+   outcome, decided under the channel mutex. Capacity outside
+   0..=1048576 is a runtime death, never a silent clamp.
+
+   Select send arms: `r = ch.send(v) => { ... }` or bare
+   `ch.send(v) => { ... }`. The binding has type Result<Unit, T>:
+   Ok when the value was enqueued/handed off, Err(v) when the
+   channel is closed (a ready arm, ownership returned). The
+   value expression is evaluated once on entry; unchosen send
+   values are dropped when another arm wins. Arms are polled in
+   written order (deterministic priority, not random fairness).
+
+   Task<T>: join() consumes and yields the result; is_done()
+   -> Bool observes completion without consuming (it is an
+   observation, not a synchronization substitute for join).
+   A detached task does not outlive the process: main returning
+   (or exit/panic in any task) exits the whole process with
+   that code, on both linkers.
+
+   Actors: beside tell/ask, every handler also generates
+   try_<name>(args) (non-blocking enqueue: Bool for tell,
+   Option<R> for ask, None/false when full or stopped),
+   <name>_cancellable(args, token) (Bool / Option<R>), and for
+   asks <name>_timeout(args, timeout_ms) -> Option<R> (one
+   monotonic deadline over enqueue + reply; None on timeout or
+   stopped; a message already enqueued may still run). Handler
+   names colliding with a generated name are E002.
+
+   Sendable / boundary copy: values crossing a thread boundary
+   (spawn/async captures and arguments, channel send, select
+   send) are ownership-transferred (non-Copy) or deep-copied
+   (Copy structs/enums/tuples/Option/Result), so two tasks
+   never alias one mutable box. A Copy class value contains a
+   shared heap box and is rejected at a boundary (E203) unless
+   inside a synchronized container (Channel<T>, Mutex<T>);
+   wrap it in Mutex<T> or use an actor. Capturing a non-Copy
+   value into two tasks is use-after-move (E201). *)

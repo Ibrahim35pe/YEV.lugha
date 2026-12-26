@@ -1277,6 +1277,9 @@ fn yev_a11y_walk(app: &mut YevTasksApp, id: Int,
             + to_string(mui_max(app.ui.nodes[at].w, 1)) + "|"
             + to_string(mui_max(app.ui.nodes[at].h, 1)) + "|"
             + to_string(live) + "|" + to_string(level)
+            + "|" + to_string(app.ui.nodes[at].min_value)
+            + "|" + to_string(app.ui.nodes[at].max_value)
+            + "|" + to_string(app.ui.nodes[at].value)
             + "\n";
         pieces.push(line);
     }

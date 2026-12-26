@@ -101,5 +101,17 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
+        <!-- Binary file sharing (closure stage 10): serves
+             only files/share, read-only, per-URI grants. -->
+        <provider android:name="com.yev.tasks.YevFileProvider"
+        <!-- Binary file sharing (stage 11): content:// URIs
+             into the app-private share root, readable only
+             with a per-URI grant from the share intent.
+             Not exported; no permission declared. -->
+        <provider
+            android:name="com.yev.tasks.YevShareProvider"
+            android:authorities="com.yev.tasks.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>

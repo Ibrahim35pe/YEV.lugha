@@ -173,3 +173,97 @@ Declared before implementation, against RFC 5246/5288/5077/
    expired still rejected in 1.2. Existing TLS 1.3 checks keep
    passing (the old "TLS 1.2-only peer rejected" case becomes
    "rejected when min version is pinned to 1.3").
+
+## Update — closure stage 2 (2026-12-26)
+
+Superseding the "missing" lists above where they conflict:
+SHA-384/SHA-512 chain signatures and handshake signature
+schemes (RSA PKCS#1, RSA-PSS with matching MGF1, ECDSA
+P-256), multiple ALPN names (`alpn_list`, server
+preference, unoffered selection refused), SNI-based
+certificate selection (`sni_certs`, exact beats
+single-label wildcard, `require_sni_match` refuses with
+unrecognized_name), and ticket-key rotation
+(`ticket_keys_old` opens, `ticket_key` seals) are
+implemented and verified against Python ssl/OpenSSL in
+`scripts/check_closure_stage2.py` (82/82 with the other
+stage-2 tracks). Mandatory verification is unchanged: no
+skip-verify anywhere, wrong CA/hostname still rejected.
+Still missing, named in `docs/closure-stage2.md`: P-384/
+X448 groups, OCSP stapling, name constraints, CRL/OCSP
+revocation, AIA, cross-signed path search, session-ID
+resumption, encrypted private keys, IPv6 dialing,
+constant-time audit. 0-RTT is never sent, deliberately.
+
+## Update — closure stage 3 (2026-12-26)
+
+Superseding the "missing" lists above where they conflict:
+name constraints (DNS/IP permitted+excluded, unevaluated
+permitted types fail closed), CRL revocation (client and
+server client-certificate paths, fail-closed, optional
+coverage requirement), OCSP stapling both directions (TLS 1.3
+CertificateEntry and TLS 1.2 CertificateStatus, client
+`request_ocsp`/`require_ocsp`, server `ocsp_response_hex`),
+AIA/CRL distribution-point URL extraction (fetching inside
+path validation deliberately not done — no SSRF-shaped
+default), cross-signed path search over an unordered
+intermediate pool, and IPv6 literal dialing (`::1` proven)
+are implemented and verified against OpenSSL/Python ssl in
+`scripts/check_closure_stage3.py` (83/83 with the other
+stage-3 tracks), including OpenSSL `s_client -status`
+verifying a YEV server's staple. Mandatory verification is
+unchanged: no skip-verify anywhere; wrong CA/hostname,
+revoked certificates and a missing required staple fail real
+handshakes. Still missing, named in `docs/closure-stage3.md`:
+P-384/X448 groups, encrypted private keys, session-ID
+resumption, AIA/OCSP/CRL fetching and OCSP request
+generation, policy processing beyond name constraints,
+constant-time audit. 0-RTT is never sent, deliberately.
+## Update — closure stage 6 (2026-12-26)
+
+Superseding the stage-2 "still missing" list: P-384/X448
+groups (server preference, HelloRetryRequest, `groups`
+config), P-384 certificates and mTLS, name constraints,
+CRL revocation (`crl_pem`/`require_crl`, fail-closed),
+OCSP stapling with must-staple enforcement, AIA parsing
+plus opt-in plain-HTTP caIssuers fetch (`fetch_aia`),
+cross-signed/out-of-order-intermediate path search,
+TLS 1.2 session-ID resumption (`TlsServer` cache), and
+encrypted PKCS#8 keys (PBES2/PBKDF2/AES-CBC,
+`key_passphrase`) are implemented and verified against
+OpenSSL/Python ssl in `scripts/check_closure_stage6.py`
+(104/104 with the other stage-6 tracks), including IPv6
+dialing and wrong-CA/hostname rejection. Still missing,
+named in `docs/closure-stage6.md`: constant-time audit,
+AIA over https, live OCSP requests, P-521/Ed448. 0-RTT
+is never sent, deliberately.
+
+## Update — closure batch 7 OCSP restore (2026-12-26)
+
+The stage-6 merge had dropped the stage-3 OCSP config names
+(`request_ocsp`/`require_ocsp`, server `ocsp_response_hex`)
+and related stage-3 x509 names (`serial`,
+`permitted_dns`/`excluded_dns`, `permitted_ips`/`excluded_ips`,
+`aia_ocsp_urls`, `aia_issuer_urls`, `crl_urls`,
+`x509_clone_cert`, leaf-form `x509_verify_chain_pool`), and
+the TLS 1.2 client rejected the ServerHello `status_request`
+extension (5) its own server sends. All are restored
+alongside the stage-6 names with unified semantics: either
+request name sends `status_request` (default on; both false
+disables), `require_ocsp` implies the request and refuses a
+missing staple in TLS 1.3 and 1.2, a presented staple is
+always verified, must-staple stays enforced, the server
+staples `ocsp_response_hex` or `ocsp_staple_hex` (both set
+to different values is a configuration error), and the
+1.2 ServerHello/CertificateStatus pair must agree.
+Mandatory verification is unchanged: no skip-verify
+anywhere. Verified: stage-3 TLS/pool checks (good/revoked/
+missing-required staple in both versions, OpenSSL
+`s_client -status`, name constraints, CRL, cross-signed
+pool) and stage-6 104/104 (P-384/X448, must-staple, AIA
+fetch, session-ID). The stage-3 registry section still
+fails on this base for the separate stage-3-vs-stage-7
+registry API divergence (search/channels/downloads/
+owners/rotation/advisories routes), not TLS. Still
+missing: constant-time audit, AIA over https, live OCSP
+requests, P-521/Ed448. 0-RTT is never sent, deliberately.

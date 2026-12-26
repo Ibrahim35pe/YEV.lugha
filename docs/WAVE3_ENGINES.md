@@ -110,3 +110,23 @@ WAV/PGM, colour vision, and ML backends remain open, as do all
 other engines/libraries (unchanged this wave, still partial).
 Total std units: 73, every named engine/library still has its
 standalone `std/*.yev` file.
+
+## Update — closure stage 3 (2026-12-26)
+
+The named gaps above that were closable here are now closed
+(verified in `scripts/check_closure_stage3.py`, 83/83 with the
+TLS/registry tracks): vision gained colour RGB + HSV, PPM
+P6/P3, bilateral filtering, Harris corners, Hough lines and
+NCC template matching; audio gained the full RBJ biquad set
+(band-pass/notch/peaking/shelves), Blackman windowed-sinc
+anti-aliased resampling, G.711 mu-law/A-law, Standard MIDI
+File read/write and MFCCs; ml gained an MLP, linear and RBF
+kernel SVMs, random forest (bagged CART + OOB, no per-split
+feature subsampling), gradient boosting, sparse vectors,
+grid search and linear/SVM/k-means/MLP serialisation.
+Remaining named gaps: SIFT/descriptors and FFT matching,
+PNG/JPEG in the vision unit, camera/playback/recording
+device backends, MP3/AAC/FLAC, GPU, general autograd,
+ONNX/trusted external model runtime, sparse training beyond
+vector ops. Classification stays partial against the full
+spec engines; see `docs/closure-stage3.md`.

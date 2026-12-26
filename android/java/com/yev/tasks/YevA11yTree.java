@@ -13,7 +13,12 @@ import java.util.List;
  *
  * Line format:
  *   index|parent|mui_id|role|label|value|hint|state_bits|
- *   x|y|w|h|live|level
+ *   x|y|w|h|live|level[|range_min|range_max|range_current]
+ * The range triple (closure stage 10) is present for
+ * slider/progress nodes; older 14-field lines still parse.
+ *   x|y|w|h|live|level[|range_min|range_max|range_now]
+ * The three range fields (slider/progress, stage 11) are
+ * optional so older producers still parse.
  * label/value/hint are percent-escaped (%25 %7C %0A %0D).
  * Bounds are dp. Roles mirror std/accessibility.yev A11Y_ROLE_*.
  */
@@ -83,6 +88,11 @@ public final class YevA11yTree {
         public int h;
         public int live;
         public int level;
+        public int rangeMin;
+        public int rangeMax;
+        public int rangeCurrent;
+        public boolean hasRange;
+        public int rangeNow;
         public final List<Integer> children =
             new ArrayList<Integer>();
 
@@ -126,7 +136,7 @@ public final class YevA11yTree {
         }
         // -1 keeps trailing empty fields.
         String[] f = line.split("\\|", -1);
-        if (f.length != 14) {
+        if (f.length != 14 && f.length != 17) {
             return null;
         }
         try {
@@ -145,6 +155,32 @@ public final class YevA11yTree {
             node.h = Integer.parseInt(f[11]);
             node.live = Integer.parseInt(f[12]);
             node.level = Integer.parseInt(f[13]);
+            if (f.length == 17) {
+                node.rangeMin = Integer.parseInt(f[14]);
+                node.rangeMax = Integer.parseInt(f[15]);
+                node.rangeCurrent = Integer.parseInt(f[16]);
+                node.hasRange = node.rangeMax > node.rangeMin
+                    && (node.role == ROLE_SLIDER
+                        || node.role == ROLE_PROGRESSBAR);
+                if (node.rangeCurrent < node.rangeMin) {
+                    node.rangeCurrent = node.rangeMin;
+                }
+                if (node.rangeCurrent > node.rangeMax) {
+                    node.rangeCurrent = node.rangeMax;
+                }
+                node.rangeNow = Integer.parseInt(f[16]);
+                // A degenerate or inverted range is not
+                // advertised to TalkBack.
+                node.hasRange = node.rangeMax > node.rangeMin
+                    && (node.role == ROLE_SLIDER
+                        || node.role == ROLE_PROGRESSBAR);
+                if (node.rangeNow < node.rangeMin) {
+                    node.rangeNow = node.rangeMin;
+                }
+                if (node.rangeNow > node.rangeMax) {
+                    node.rangeNow = node.rangeMax;
+                }
+            }
             if (node.w < 1) {
                 node.w = 1;
             }

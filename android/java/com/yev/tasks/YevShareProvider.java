@@ -1,0 +1,217 @@
+package com.yev.tasks;
+
+import android.content.ContentProvider;
+import android.content.ContentValues;
+import android.database.Cursor;
+import android.database.MatrixCursor;
+import android.net.Uri;
+import android.os.ParcelFileDescriptor;
+import android.provider.OpenableColumns;
+
+import java.io.File;
+import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.util.Locale;
+
+/**
+ * Toolchain-internal FileProvider equivalent (stage 11):
+ * serves files from the app-private share root
+ * (filesDir/share) through content:// URIs so binary
+ * attachments can be shared with per-URI grants instead
+ * of file:// paths (which Android forbids since API 24).
+ *
+ * The developer writes only YEV; std/secure_files_adapter
+ * computes and validates the share plan (authority, path,
+ * grant flags) and this provider enforces the same path
+ * rules again at the trust boundary: relative paths only,
+ * no traversal segments, and the canonical file must stay
+ * inside the share root (symlinks included). The provider
+ * is exported=false with grantUriPermissions=true, so a
+ * URI is readable only by an app the share intent granted.
+ *
+ * Read-only: insert/update/delete are refused; openFile
+ * accepts only mode "r" (an editable share writes through
+ * SAF, not through this provider).
+ */
+public class YevShareProvider extends ContentProvider {
+
+    static final String SHARE_DIR = "share";
+
+    @Override
+    public boolean onCreate() {
+        return true;
+    }
+
+    private File shareRoot() {
+        return new File(getContext().getFilesDir(), SHARE_DIR);
+    }
+
+    /**
+     * Validate a share-relative path; returns an error
+     * name or null when valid. Mirrors
+     * sfa_share_path_error in std/secure_files_adapter.yev.
+     * Pure and static so it is host-testable.
+     */
+    public static String sharePathError(String path) {
+        if (path == null || path.length() == 0) {
+            return "empty share path";
+        }
+        if (path.length() > 512) {
+            return "share path too long";
+        }
+        if (path.charAt(0) == '/') {
+            return "share path must be relative";
+        }
+        String[] segments = path.split("/", -1);
+        for (int i = 0; i < segments.length; i++) {
+            String seg = segments[i];
+            if (seg.length() == 0) {
+                return "empty segment in share path";
+            }
+            if (seg.equals("..") || seg.equals(".")) {
+                return "traversal segment in share path";
+            }
+            for (int j = 0; j < seg.length(); j++) {
+                char c = seg.charAt(j);
+                if (c == '\\') {
+                    return "backslash in share path";
+                }
+                if (c < 32 || c == 127) {
+                    return "control character in share path";
+                }
+            }
+        }
+        return null;
+    }
+
+    /** MIME by extension; unknown is octet-stream. Pure. */
+    public static String mimeForPath(String path) {
+        String lower = path.toLowerCase(Locale.US);
+        if (lower.endsWith(".pdf")) {
+            return "application/pdf";
+        }
+        if (lower.endsWith(".png")) {
+            return "image/png";
+        }
+        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) {
+            return "image/jpeg";
+        }
+        if (lower.endsWith(".gif")) {
+            return "image/gif";
+        }
+        if (lower.endsWith(".webp")) {
+            return "image/webp";
+        }
+        if (lower.endsWith(".mp4")) {
+            return "video/mp4";
+        }
+        if (lower.endsWith(".mp3")) {
+            return "audio/mpeg";
+        }
+        if (lower.endsWith(".txt")) {
+            return "text/plain";
+        }
+        if (lower.endsWith(".json")) {
+            return "application/json";
+        }
+        if (lower.endsWith(".zip")) {
+            return "application/zip";
+        }
+        return "application/octet-stream";
+    }
+
+    private File resolve(Uri uri) throws FileNotFoundException {
+        String path = uri.getPath();
+        if (path == null || path.length() <= 1) {
+            throw new FileNotFoundException("empty share uri");
+        }
+        String relative = path.substring(1);
+        String error = sharePathError(relative);
+        if (error != null) {
+            throw new FileNotFoundException(error);
+        }
+        try {
+            File root = shareRoot().getCanonicalFile();
+            File file = new File(root, relative)
+                .getCanonicalFile();
+            String rootPath = root.getPath();
+            if (!file.getPath().equals(rootPath)
+                    && !file.getPath().startsWith(
+                        rootPath + File.separator)) {
+                throw new FileNotFoundException(
+                    "share path escapes share root");
+            }
+            return file;
+        } catch (IOException e) {
+            throw new FileNotFoundException(
+                "cannot resolve share path");
+        }
+    }
+
+    @Override
+    public ParcelFileDescriptor openFile(Uri uri, String mode)
+            throws FileNotFoundException {
+        if (!"r".equals(mode)) {
+            throw new FileNotFoundException(
+                "share provider is read-only");
+        }
+        File file = resolve(uri);
+        if (!file.isFile()) {
+            throw new FileNotFoundException("not a file");
+        }
+        return ParcelFileDescriptor.open(
+            file, ParcelFileDescriptor.MODE_READ_ONLY);
+    }
+
+    @Override
+    public Cursor query(Uri uri, String[] projection,
+                        String selection,
+                        String[] selectionArgs,
+                        String sortOrder) {
+        MatrixCursor cursor = new MatrixCursor(new String[] {
+            OpenableColumns.DISPLAY_NAME,
+            OpenableColumns.SIZE
+        });
+        try {
+            File file = resolve(uri);
+            if (file.isFile()) {
+                cursor.addRow(new Object[] {
+                    file.getName(), Long.valueOf(file.length())
+                });
+            }
+        } catch (FileNotFoundException e) {
+            // Empty cursor: the name is not shared.
+        }
+        return cursor;
+    }
+
+    @Override
+    public String getType(Uri uri) {
+        String path = uri.getPath();
+        if (path == null) {
+            return "application/octet-stream";
+        }
+        return mimeForPath(path);
+    }
+
+    @Override
+    public Uri insert(Uri uri, ContentValues values) {
+        throw new UnsupportedOperationException(
+            "share provider is read-only");
+    }
+
+    @Override
+    public int update(Uri uri, ContentValues values,
+                      String selection,
+                      String[] selectionArgs) {
+        throw new UnsupportedOperationException(
+            "share provider is read-only");
+    }
+
+    @Override
+    public int delete(Uri uri, String selection,
+                      String[] selectionArgs) {
+        throw new UnsupportedOperationException(
+            "share provider is read-only");
+    }
+}

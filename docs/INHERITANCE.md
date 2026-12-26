@@ -83,11 +83,12 @@ constructor such as `Square::new`) initializing inherited and
 own fields together. Initializers and field defaults evaluate
 in flattened root-to-leaf declaration order — base fields
 before derived fields — regardless of the order written in the
-literal. There is no `super(...)` constructor call (E102 with
-guidance): initialize inherited fields in the literal, give
-private parent fields defaults, and expose associated
-constructors. Constructors/destructors in the specification's
-full sense remain a named gap (below).
+literal. `super(args);` as the first statement of a subclass
+associated constructor chains to the parent's `new(args)` and
+supplies the inherited fields the literal omits (closure
+stage 1, `docs/closure-langtools.md`). Constructors/
+destructors in the specification's full sense remain a named
+gap (below).
 
 Field shadowing an inherited field, and field/method/property
 name collisions anywhere in the chain, are E101.
@@ -265,7 +266,7 @@ abstract obligation, override, cycle, sealed cross-file,
 container invariance, implicit/unrelated downcast, `super`
 misuse), E104 visibility (private/protected access, override
 narrowing), E201 moved value, E202 borrow conflict, E205
-metaprogramming (`@derive` on an extended/inheriting class).
+metaprogramming (unknown `@derive`, derive on abstract/sealed).
 
 ## Completeness criteria and classification
 
@@ -309,19 +310,23 @@ partial, 3 documentary) — the counts do not change.
 
 ## Named gaps
 
-- Generic classes and extending a generic class (E002).
-- `@derive` and other class annotations on extended/inheriting
-  classes (E205); plain-class derive is unchanged.
-- Constructors/destructors in the specification's full sense;
-  no `super(...)` constructor chaining (associated constructors
-  + field defaults are the mechanism).
+- Generic classes, extending a generic class, `@derive` on
+  extended/generic classes and `super(...)` chaining are
+  implemented (closure stage 1, `docs/closure-langtools.md`);
+  self-host parity for them remains a named gap.
+- Constructors/destructors in the specification's full sense
+  (RAII `drop`); `init(...)` initializers (closure stage 4,
+  desugaring to `fn new(...) -> Self`), associated
+  constructors + `super(...)` + field defaults are the
+  mechanism. The formatter prints the desugared form.
 - Container covariance is intentionally absent (invariance).
 - No boxed trait-object type beyond class upcasting.
 - Compile-time reflection sees inherited fields only when the
   whole chain is in the same file (existing reflection limit).
 - Runtime reflection is limited to `is_a`/`downcast`/
-  `class_name`; no general RTTI/metadata, no pattern-matching
-  downcast.
+  `class_name`/`class_parent_name`/`class_ancestors`
+  (closure stage 4); no general RTTI/metadata, no
+  pattern-matching downcast.
 - Covariant return types are not allowed (invariant override
   signatures); async/by-value/associated methods cannot be
   virtual.

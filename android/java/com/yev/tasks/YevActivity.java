@@ -260,6 +260,50 @@ public class YevActivity extends NativeActivity {
         });
     }
 
+    /** Share a binary file from the app-private share
+     * directory through YevFileProvider (closure stage 10):
+     * the receiver gets a per-URI read grant, never a raw
+     * file:// path. name must be a plain file name. */
+    public void yevShareFile(final String name,
+                             final String mimeType) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                java.io.File dir = new java.io.File(
+                    getFilesDir(), "share");
+                java.io.File file =
+                    new java.io.File(dir, name);
+                if (name == null || name.contains("/")
+                        || name.contains("..")
+                        || !file.isFile()) {
+                    nativeFileResult(3,
+                        OUTCOME_NOT_FOUND, "");
+                    return;
+                }
+                android.net.Uri uri = new android.net.Uri
+                    .Builder()
+                    .scheme("content")
+                    .authority(
+                        "com.yev.tasks.fileprovider")
+                    .appendPath(name)
+                    .build();
+                Intent send = new Intent(Intent.ACTION_SEND);
+                send.setType(mimeType == null
+                    ? "application/octet-stream" : mimeType);
+                send.putExtra(Intent.EXTRA_STREAM, uri);
+                send.addFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                try {
+                    startActivity(Intent.createChooser(
+                        send, "مشاركة ملف"));
+                } catch (ActivityNotFoundException e) {
+                    nativeFileResult(3,
+                        OUTCOME_UNAVAILABLE, "");
+                }
+            }
+        });
+    }
+
     public void yevPickFile() {
         runOnUiThread(new Runnable() {
             @Override
@@ -748,6 +792,19 @@ public class YevActivity extends NativeActivity {
                     node.has(YevA11yTree.STATE_SELECTED)
                         ? "محدد" : "غير محدد");
             }
+        }
+        if (node.hasRange) {
+            // TalkBack announces slider/progress position
+            // from RangeInfo (closure stage 10).
+            // Slider/progress range for TalkBack (stage 11):
+            // spoken as a percentage/value, adjustable via
+            // the standard scroll actions.
+            info.setRangeInfo(
+                AccessibilityNodeInfo.RangeInfo.obtain(
+                    AccessibilityNodeInfo.RangeInfo
+                        .RANGE_TYPE_INT,
+                    node.rangeMin, node.rangeMax,
+                    node.rangeCurrent));
         }
         if (node.role == YevA11yTree.ROLE_LIST) {
             info.setCollectionInfo(
