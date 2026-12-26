@@ -7,6 +7,21 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _check_tmp_parent():
+    """Scratch parent for this check: disk-backed
+    target/check-tmp (gitignored) unless TMPDIR is set.
+    The default temp dir can be a small shared tmpfs
+    (512 MB /tmp here) that fills with ENOSPC under
+    parallel check batches holding many YEV binaries."""
+    if os.environ.get("TMPDIR"):
+        return None
+    parent = os.path.join(ROOT, "target", "check-tmp")
+    os.makedirs(parent, exist_ok=True)
+    return parent
+
+
 YEVC = os.path.join(ROOT, "target", "debug", "yevc")
 
 
@@ -17,7 +32,7 @@ def build(src, out, extra=None):
 
 
 def run_expected(src, expected_path, extra=None):
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(dir=_check_tmp_parent()) as td:
         binary = os.path.join(td, "bin")
         build(src, binary, extra)
         r = subprocess.run([binary], capture_output=True, text=True, timeout=60)
@@ -43,7 +58,7 @@ def main():
                  os.path.join(engines, "std_more.expected"))
 
     # Gfx demo scene -> real PPM file with verified size/header
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(dir=_check_tmp_parent()) as td:
         binary = os.path.join(td, "demo")
         build(os.path.join(engines, "gfx_demo.yev"), binary)
         r = subprocess.run([binary], capture_output=True, text=True, timeout=60)
@@ -56,7 +71,7 @@ def main():
 
     # Self-hosting: parser covers deep syntax; checker (in YEV) rejects the
     # invalid acceptance suite with the frozen codes and accepts valid code.
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(dir=_check_tmp_parent()) as td:
         parser = os.path.join(td, "parser")
         build(os.path.join(ROOT, "selfhost", "parser.yev"), parser)
         for rel in ["tests/deep/01_language.yev", "tests/deep/07_channels.yev",

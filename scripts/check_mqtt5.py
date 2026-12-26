@@ -44,6 +44,21 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def _check_tmp_parent():
+    """Scratch parent for this check: disk-backed
+    target/check-tmp (gitignored) unless TMPDIR is set.
+    The default temp dir can be a small shared tmpfs
+    (512 MB /tmp here) that fills with ENOSPC under
+    parallel check batches holding many YEV binaries."""
+    if os.environ.get("TMPDIR"):
+        return None
+    parent = os.path.join(ROOT, "target", "check-tmp")
+    os.makedirs(parent, exist_ok=True)
+    return parent
+
+
 YEVC = os.environ.get("YEVC", str(ROOT / "target" / "debug" / "yevc"))
 
 failures = []
@@ -750,7 +765,7 @@ def main():
               "with spec byte vectors + independent raw-socket "
               "Python peer + YEV client<->YEV broker")
 
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(dir=_check_tmp_parent()) as tmp:
         exes = build_programs(Path(tmp))
         # 1. Byte vectors.
         r = subprocess.run([str(exes["unit"])], capture_output=True,

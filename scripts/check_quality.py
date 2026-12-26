@@ -7,11 +7,26 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _check_tmp_parent():
+    """Scratch parent for this check: disk-backed
+    target/check-tmp (gitignored) unless TMPDIR is set.
+    The default temp dir can be a small shared tmpfs
+    (512 MB /tmp here) that fills with ENOSPC under
+    parallel check batches holding many YEV binaries."""
+    if os.environ.get("TMPDIR"):
+        return None
+    parent = os.path.join(ROOT, "target", "check-tmp")
+    os.makedirs(parent, exist_ok=True)
+    return parent
+
+
 YEVC = os.path.join(ROOT, "target", "debug", "yevc")
 
 
 def build_run(src_text, expect_out=None, expect_exit=0):
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(dir=_check_tmp_parent()) as td:
         src = os.path.join(td, "t.yev")
         out = os.path.join(td, "t")
         open(src, "w").write(src_text)
@@ -27,7 +42,7 @@ def build_run(src_text, expect_out=None, expect_exit=0):
 
 
 def build_rejected(src_text, code):
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(dir=_check_tmp_parent()) as td:
         src = os.path.join(td, "t.yev")
         open(src, "w").write(src_text)
         r = subprocess.run([YEVC, "check", src], capture_output=True, text=True)
@@ -36,7 +51,7 @@ def build_rejected(src_text, code):
 
 
 def run_file(rel, expected_rel):
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(dir=_check_tmp_parent()) as td:
         out = os.path.join(td, "bin")
         src = os.path.join(ROOT, rel)
         r = subprocess.run([YEVC, "build", src, "-o", out],
@@ -78,7 +93,7 @@ def main():
     run_file("tests/engines/std_edge.yev", "tests/engines/std_edge.expected")
 
     # self-hosting lexer/parser fixtures
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(dir=_check_tmp_parent()) as td:
         for name in ["lexer", "parser"]:
             out = os.path.join(td, name)
             src = os.path.join(ROOT, "selfhost", f"{name}.yev")

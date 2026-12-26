@@ -63,9 +63,18 @@ impl AnnArg {
 /// Prefix of synthetic metaprogramming constants (see above).
 pub const META_PREFIX: &str = "$meta$";
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum ImportKind {
+    All,
+    Alias(String),
+    Names(Vec<(String, Option<String>)>),
+    Reexport,
+}
+
 #[derive(Clone, Debug)]
 pub enum Item {
-    Import(String, Span),
+    /// path, span, kind, cfg condition (`linux`, `!windows`)
+    Import(String, Span, ImportKind, Option<String>),
     Fn(FnDecl),
     Struct(StructDecl),
     Enum(EnumDecl),
@@ -150,8 +159,22 @@ impl Visibility {
 pub struct ClassDecl {
     pub name: String,
     pub span: Span,
+    /// `class Box<T: Bound, ...>`: generic class type
+    /// parameters (empty for a non-generic class). A generic
+    /// class is a template; each concrete use monomorphizes
+    /// to its own class in the checker (docs/closure-langtools.md).
+    pub type_params: Vec<(String, Option<String>)>,
     /// `extends Parent` (single inheritance, specification 9.2).
     pub parent: Option<(String, Span)>,
+    /// Type arguments of a generic parent:
+    /// `extends Box<Int>` / `extends Box<T>`.
+    pub parent_args: Vec<TypeExpr>,
+    /// `@derive(Clone, Eq, ...)` names on an extended or
+    /// generic class. The checker synthesizes these methods
+    /// once the flattened (inherited + own) field set is
+    /// known; empty in a source-preserving parse, where
+    /// `annotations` carries the written form.
+    pub derives: Vec<String>,
     /// `implements Trait, ...`: each named trait/interface must
     /// be implemented for this class or inherited from an
     /// ancestor (checked in the checker).
@@ -190,6 +213,13 @@ pub struct ClassField {
     /// `field: Type = expr`: evaluated at each construction
     /// that omits the field, in root-to-leaf declaration order.
     pub default: Option<Expr>,
+    /// `lazy field: Type = expr` as written (formatter
+    /// only; a normal parse expands it to a hidden cache
+    /// field plus a getter).
+    pub is_lazy: bool,
+    /// `static field: Type = expr` as written (formatter
+    /// only; a normal parse emits a `$static$…` item).
+    pub is_static: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -238,6 +268,15 @@ pub struct FnDecl {
     /// Default value per parameter, parallel to `params`
     /// (empty when no parameter has a default).
     pub defaults: Vec<Option<Expr>>,
+    /// Last parameter is variadic (`xs: ...Int`): its type
+    /// is `List<Int>` and calls collect trailing arguments.
+    pub variadic: bool,
+    /// `pure` / `inline` / `noinline` / `tailrec` modifiers.
+    pub is_pure: bool,
+    pub is_inline: bool,
+    pub is_noinline: bool,
+    pub is_tailrec: bool,
+    pub is_static: bool,
     pub requires: Vec<Expr>,
     pub ensures: Vec<Expr>,
     pub generator: GeneratorKind,
@@ -258,6 +297,15 @@ pub struct StructDecl {
     pub fields: Vec<(String, TypeExpr, Span)>,
     /// Annotations as written (`@derive(...)`); formatter only.
     pub annotations: Vec<Annotation>,
+    /// `@derive(...)` names on a generic struct: the checker
+    /// synthesizes per concrete instance (a plain struct's
+    /// derives are expanded by the parser instead).
+    pub derives: Vec<String>,
+    /// `lazy`/`static` fields as written (formatter only;
+    /// empty in a normal parse, where they expand to a
+    /// cache field + getter / a `$static$` cell).
+    /// (is_lazy, name, type, initializer, span)
+    pub special_fields: Vec<(bool, String, TypeExpr, Expr, Span)>,
 }
 
 #[derive(Clone, Debug)]
@@ -268,6 +316,9 @@ pub struct EnumDecl {
     pub variants: Vec<(String, Vec<TypeExpr>, Span)>,
     /// Annotations as written (`@derive(...)`); formatter only.
     pub annotations: Vec<Annotation>,
+    /// `@derive(...)` names on a generic enum (checker
+    /// synthesis per instance, like a generic struct).
+    pub derives: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -286,13 +337,26 @@ pub struct ImplDecl {
     pub trait_name: Option<String>,
     pub span: Span,
     pub methods: Vec<FnDecl>,
+    /// Written as `companion Name { ... }` (formatter only;
+    /// a normal parse expands statics to `$static$` cells).
+    pub companion: bool,
+    pub companion_statics: Vec<(String, TypeExpr, Expr, Span)>,
+    /// Associated type assignments (`type Item = Int;`)
+    /// in a trait implementation.
+    pub assoc_types: Vec<(String, TypeExpr, Span)>,
 }
 
 #[derive(Clone, Debug)]
 pub struct TraitDecl {
     pub name: String,
     pub span: Span,
+    /// `trait Converter<T>`: type parameter names. A use
+    /// `Converter<Int>` instantiates the trait (checker
+    /// monomorphization, encoded `Converter$Int`).
+    pub type_params: Vec<String>,
     pub methods: Vec<TraitMethod>,
+    /// Associated types: (name, default, span).
+    pub assoc_types: Vec<(String, Option<TypeExpr>, Span)>,
 }
 
 #[derive(Clone, Debug)]
@@ -390,6 +454,19 @@ pub enum Stmt {
         mutable: bool,
         value: Expr,
     },
+    /// `guard let x = option else { ... }` as written;
+    /// formatter only (a normal parse desugars to a
+    /// continuation match over the rest of the block).
+    GuardLet {
+        name: String,
+        span: Span,
+        value: Expr,
+        els: Block,
+    },
+    /// Local `fn name(...) { ... }` as written; formatter
+    /// only (a normal parse hoists it to a mangled
+    /// top-level function).
+    LocalFn(Box<FnDecl>),
     Expr(Expr),
 }
 
@@ -419,6 +496,9 @@ pub enum NumSuffix {
     U16,
     U32,
     U64,
+    I128,
+    U128,
+    F16,
     F32,
     F64,
 }
@@ -434,6 +514,9 @@ impl NumSuffix {
             NumSuffix::U16 => "u16",
             NumSuffix::U32 => "u32",
             NumSuffix::U64 => "u64",
+            NumSuffix::I128 => "i128",
+            NumSuffix::U128 => "u128",
+            NumSuffix::F16 => "f16",
             NumSuffix::F32 => "f32",
             NumSuffix::F64 => "f64",
         }
@@ -449,12 +532,15 @@ impl NumSuffix {
             NumSuffix::U16 => "UInt16",
             NumSuffix::U32 => "UInt32",
             NumSuffix::U64 => "UInt64",
+            NumSuffix::I128 => "Int128",
+            NumSuffix::U128 => "UInt128",
+            NumSuffix::F16 => "Float16",
             NumSuffix::F32 => "Float32",
             NumSuffix::F64 => "Float",
         }
     }
     pub fn is_float(self) -> bool {
-        matches!(self, NumSuffix::F32 | NumSuffix::F64)
+        matches!(self, NumSuffix::F16 | NumSuffix::F32 | NumSuffix::F64)
     }
     /// Inclusive value range of an integer suffix, as i128 so the
     /// full UInt64 range is representable.
@@ -468,7 +554,11 @@ impl NumSuffix {
             NumSuffix::U16 => (0, u16::MAX as i128),
             NumSuffix::U32 => (0, u32::MAX as i128),
             NumSuffix::U64 => (0, u64::MAX as i128),
-            NumSuffix::F32 | NumSuffix::F64 => return None,
+            NumSuffix::I128 => (i128::MIN, i128::MAX),
+            // UInt128 max exceeds i128; the lexer handles
+            // the full u128 magnitude separately.
+            NumSuffix::U128 => (0, i128::MAX),
+            NumSuffix::F16 | NumSuffix::F32 | NumSuffix::F64 => return None,
         };
         Some(r)
     }
@@ -487,6 +577,9 @@ pub enum NumValue {
     UInt16(u16),
     UInt32(u32),
     UInt64(u64),
+    Int128(i128),
+    UInt128(u128),
+    Float16(u16),
     Float32(f32),
     Char(char),
 }
@@ -501,6 +594,9 @@ impl NumValue {
             NumValue::UInt16(_) => "UInt16",
             NumValue::UInt32(_) => "UInt32",
             NumValue::UInt64(_) => "UInt64",
+            NumValue::Int128(_) => "Int128",
+            NumValue::UInt128(_) => "UInt128",
+            NumValue::Float16(_) => "Float16",
             NumValue::Float32(_) => "Float32",
             NumValue::Char(_) => "Char",
         }
@@ -518,6 +614,9 @@ impl NumValue {
             NumValue::UInt16(v) => v as i64,
             NumValue::UInt32(v) => v as i64,
             NumValue::UInt64(v) => v as i64,
+            NumValue::Int128(v) => v as i64,
+            NumValue::UInt128(v) => v as i64,
+            NumValue::Float16(v) => v as i64,
             NumValue::Float32(v) => v.to_bits() as i64,
             NumValue::Char(v) => v as i64,
         }
@@ -537,7 +636,9 @@ impl NumValue {
             NumSuffix::U16 => NumValue::UInt16(value as u16),
             NumSuffix::U32 => NumValue::UInt32(value as u32),
             NumSuffix::U64 => NumValue::UInt64(value as u64),
-            NumSuffix::I64 | NumSuffix::F32 | NumSuffix::F64 => return None,
+            NumSuffix::I128 => NumValue::Int128(value),
+            NumSuffix::U128 => NumValue::UInt128(value as u128),
+            NumSuffix::I64 | NumSuffix::F16 | NumSuffix::F32 | NumSuffix::F64 => return None,
         })
     }
     /// The signed value of an integer literal, if this is one.
@@ -550,7 +651,9 @@ impl NumValue {
             NumValue::UInt16(v) => v as i128,
             NumValue::UInt32(v) => v as i128,
             NumValue::UInt64(v) => v as i128,
-            NumValue::Float32(_) | NumValue::Char(_) => return None,
+            NumValue::Int128(v) => v,
+            NumValue::UInt128(v) => v as i128,
+            NumValue::Float16(_) | NumValue::Float32(_) | NumValue::Char(_) => return None,
         })
     }
     pub fn suffix(self) -> Option<NumSuffix> {
@@ -562,6 +665,9 @@ impl NumValue {
             NumValue::UInt16(_) => NumSuffix::U16,
             NumValue::UInt32(_) => NumSuffix::U32,
             NumValue::UInt64(_) => NumSuffix::U64,
+            NumValue::Int128(_) => NumSuffix::I128,
+            NumValue::UInt128(_) => NumSuffix::U128,
+            NumValue::Float16(_) => NumSuffix::F16,
             NumValue::Float32(_) => NumSuffix::F32,
             NumValue::Char(_) => return None,
         })
@@ -576,6 +682,9 @@ impl NumValue {
             NumValue::UInt16(v) => format!("{v}u16"),
             NumValue::UInt32(v) => format!("{v}u32"),
             NumValue::UInt64(v) => format!("{v}u64"),
+            NumValue::Int128(v) => format!("{v}i128"),
+            NumValue::UInt128(v) => format!("{v}u128"),
+            NumValue::Float16(v) => format!("{}f16", render_float64(f16_to_f64(v))),
             NumValue::Float32(v) => format!("{}f32", render_float32(v)),
             NumValue::Char(v) => render_char_literal(v),
         }
@@ -614,6 +723,59 @@ pub fn render_float32(v: f32) -> String {
     } else {
         format!("{s}.0")
     }
+}
+
+/// IEEE-754 binary16 bits to f64 (exact).
+pub fn f16_to_f64(bits: u16) -> f64 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = ((bits >> 10) & 0x1f) as i32;
+    let frac = (bits & 0x3ff) as f64;
+    if exp == 0 {
+        sign * (frac / 1024.0) * f64::powi(2.0, -14)
+    } else if exp == 31 {
+        if frac == 0.0 {
+            sign * f64::INFINITY
+        } else {
+            f64::NAN
+        }
+    } else {
+        sign * (1.0 + frac / 1024.0) * f64::powi(2.0, exp - 15)
+    }
+}
+
+/// f64 to IEEE-754 binary16 bits, round-to-nearest-even.
+pub fn f64_to_f16_bits(v: f64) -> u16 {
+    if v.is_nan() {
+        return 0x7e00;
+    }
+    let sign: u16 = if v.is_sign_negative() { 0x8000 } else { 0 };
+    let a = v.abs();
+    if a.is_infinite() || a >= 65520.0 {
+        return sign | 0x7c00;
+    }
+    if a == 0.0 {
+        return sign;
+    }
+    // Scale into mantissa integer with rounding.
+    let exp = a.log2().floor() as i32;
+    if exp < -24 {
+        return sign;
+    }
+    if exp < -14 {
+        // Subnormal: value = m * 2^-24, m in 1..1024.
+        let m = (a * f64::powi(2.0, 24)).round_ties_even() as u16;
+        return sign | m.min(0x3ff + 1).min(0x400);
+    }
+    let mut e = exp;
+    let mut m = ((a / f64::powi(2.0, e) - 1.0) * 1024.0).round_ties_even() as i32;
+    if m == 1024 {
+        m = 0;
+        e += 1;
+        if e > 15 {
+            return sign | 0x7c00;
+        }
+    }
+    sign | (((e + 15) as u16) << 10) | (m as u16)
 }
 
 /// Source rendering of a character literal, escaping as needed.
@@ -708,6 +870,20 @@ pub enum ExprKind {
     /// only (a normal parse rewrites the call to positional
     /// form, filling defaults).
     NamedArg(String, Box<Expr>),
+    /// `...list` spread argument (formatter form; a normal
+    /// parse encodes it as a `$spread` marker until call
+    /// resolution rewrites the variadic call).
+    Spread(Box<Expr>),
+    /// `a?.field` / `a?.method(args)` as written; formatter
+    /// only (a normal parse desugars to an Option match).
+    SafeNav(Box<Expr>, String, Option<Vec<Expr>>),
+    /// `a ?? b` as written; formatter only.
+    Coalesce(Box<Expr>, Box<Expr>),
+    /// `when x { ... }` as written; formatter only.
+    When(Box<Expr>, Vec<Arm>),
+    /// `[a, ...list, b]` as written (spread elements are
+    /// `Spread`); formatter only.
+    SpreadList(Vec<Expr>),
     If(Box<Expr>, Block, Block),
     Match(Box<Expr>, Vec<Arm>),
     Block(Block),
@@ -842,6 +1018,16 @@ pub enum SelectArmKind {
     Recv {
         binding: Option<String>,
         channel: Expr,
+    },
+    /// `[binding =] channel.send(value) => { ... }`: ready when
+    /// the value can be enqueued (or handed off on a rendezvous
+    /// channel), or when the channel is closed. The binding has
+    /// type `Result<Unit, T>`: `Err(value)` on close returns the
+    /// value. The value expression is evaluated once on entry.
+    Send {
+        binding: Option<String>,
+        channel: Expr,
+        value: Expr,
     },
     /// `timeout(ms) => { ... }`: fires if no recv arm is ready
     /// within `ms` milliseconds of entering the select.

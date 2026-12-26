@@ -662,6 +662,38 @@ fn encode(asm: &mut Asm, mnemonic: &str, ops: &[Operand]) -> Result<(), String> 
                 _ => return Err(format!("unsupported {mnemonic}")),
             }
         }
+        // Packed SIMD (optimizer vectorisation runtime):
+        // movdqu/movupd xmm, [mem] and [mem], xmm; paddq/psubq
+        // and addpd/subpd/mulpd xmm, xmm. Low xmm registers
+        // only (no REX.R), which is all the runtime uses.
+        "movdqu" | "movupd" => {
+            let prefix = if mnemonic == "movdqu" { 0xF3 } else { 0x66 };
+            match (&ops[0], &ops[1]) {
+                (Operand::Xmm(dst), Operand::Mem(mem)) => {
+                    asm.emit(&[prefix, 0x0F, 0x6F]);
+                    asm.modrm_mem(*dst, mem);
+                }
+                (Operand::Mem(mem), Operand::Xmm(src)) => {
+                    asm.emit(&[prefix, 0x0F, 0x7F]);
+                    asm.modrm_mem(*src, mem);
+                }
+                _ => return Err(format!("unsupported {mnemonic}")),
+            }
+        }
+        "paddq" | "psubq" | "addpd" | "subpd" | "mulpd" => match (&ops[0], &ops[1]) {
+            (Operand::Xmm(dst), Operand::Xmm(src)) => {
+                let op = match mnemonic {
+                    "paddq" => 0xD4,
+                    "psubq" => 0xFB,
+                    "addpd" => 0x58,
+                    "subpd" => 0x5C,
+                    _ => 0x59,
+                };
+                asm.emit(&[0x66, 0x0F, op]);
+                asm.modrm_reg(*dst, *src);
+            }
+            _ => return Err(format!("unsupported {mnemonic}")),
+        },
         "movd" => match (&ops[0], &ops[1]) {
             // movd xmm, reg32 / reg32, xmm (66 0F 6E/7E, no REX.W)
             (Operand::Xmm(dst), Operand::Reg(src, 4)) => {
@@ -1074,6 +1106,207 @@ fn encode_alu(asm: &mut Asm, mnemonic: &str, dst: &Operand, src: &Operand) -> Re
 /// Link assembled sections into a static ELF64 executable.
 /// Layout: ELF+program headers, .text+.rodata (R-X), .bss (RW).
 pub fn link_elf(asm: &Assembled, entry_label: &str) -> Result<Vec<u8>, String> {
+    link_elf_opts(asm, entry_label, false, &[])
+}
+
+/// One function's source location for DWARF emission.
+#[derive(Clone, Debug)]
+pub struct DebugFn {
+    pub symbol: String,
+    pub name: String,
+    pub file: String,
+    pub line: u32,
+}
+
+fn uleb(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+fn sleb(out: &mut Vec<u8>, mut v: i64) {
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if (v == 0 && b & 0x40 == 0) || (v == -1 && b & 0x40 != 0) {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+/// DWARF4 `.debug_abbrev` / `.debug_info` / `.debug_line` for
+/// the given functions (matched to symbols for addresses):
+/// one compile unit, one subprogram DIE per function with
+/// decl file/line and low/high pc, and a line program with
+/// one row per function start. Function-level granularity —
+/// YIR carries no per-instruction line table yet, and this
+/// does not pretend otherwise (docs/closure-compiler.md).
+fn dwarf_sections(
+    debug: &[DebugFn],
+    symbols: &[(String, u64, u64)],
+    text_addr: u64,
+    text_len: usize,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    // Resolve + sort by address; dedup files (1-based).
+    let mut fns: Vec<(&DebugFn, u64, u64)> = Vec::new();
+    for d in debug {
+        if let Some((_, addr, size)) = symbols.iter().find(|(n, _, _)| *n == d.symbol) {
+            fns.push((d, *addr, *size));
+        }
+    }
+    fns.sort_by_key(|(_, a, _)| *a);
+    let mut files: Vec<String> = Vec::new();
+    for (d, _, _) in &fns {
+        if !files.contains(&d.file) {
+            files.push(d.file.clone());
+        }
+    }
+    let file_idx = |f: &str| files.iter().position(|x| x == f).unwrap() as u64 + 1;
+
+    // .debug_abbrev: code 1 = compile unit, code 2 = subprogram.
+    let mut abbrev = Vec::new();
+    let abbrev_entry =
+        |out: &mut Vec<u8>, code: u64, tag: u64, children: u8, attrs: &[(u64, u64)]| {
+            uleb(out, code);
+            uleb(out, tag);
+            out.push(children);
+            for (a, f) in attrs {
+                uleb(out, *a);
+                uleb(out, *f);
+            }
+            out.push(0);
+            out.push(0);
+        };
+    // DW_TAG_compile_unit, DW_AT_producer/name/comp_dir string,
+    // language data2, low/high pc addr, stmt_list sec_offset.
+    abbrev_entry(
+        &mut abbrev,
+        1,
+        0x11,
+        1,
+        &[
+            (0x25, 0x08),
+            (0x13, 0x05),
+            (0x03, 0x08),
+            (0x1b, 0x08),
+            (0x11, 0x01),
+            (0x12, 0x01),
+            (0x10, 0x17),
+        ],
+    );
+    // DW_TAG_subprogram: name, decl_file data1, decl_line
+    // udata, low/high pc addr.
+    abbrev_entry(
+        &mut abbrev,
+        2,
+        0x2e,
+        0,
+        &[
+            (0x03, 0x08),
+            (0x3a, 0x0b),
+            (0x3b, 0x0f),
+            (0x11, 0x01),
+            (0x12, 0x01),
+        ],
+    );
+    abbrev.push(0);
+
+    // .debug_info
+    let mut info_body = Vec::new();
+    info_body.extend_from_slice(&4u16.to_le_bytes()); // version
+    info_body.extend_from_slice(&0u32.to_le_bytes()); // abbrev offset
+    info_body.push(8); // address size
+    uleb(&mut info_body, 1);
+    info_body.extend_from_slice(b"yevc 0.1.0\0");
+    info_body.extend_from_slice(&0x8001u16.to_le_bytes()); // DW_LANG_lo_user: YEV
+    let cu_name = files.first().cloned().unwrap_or_else(|| "yev".into());
+    info_body.extend_from_slice(cu_name.as_bytes());
+    info_body.push(0);
+    info_body.extend_from_slice(b".\0"); // comp_dir: relative, reproducible
+    info_body.extend_from_slice(&text_addr.to_le_bytes());
+    info_body.extend_from_slice(&(text_addr + text_len as u64).to_le_bytes());
+    info_body.extend_from_slice(&0u32.to_le_bytes()); // stmt_list
+    for (d, addr, size) in &fns {
+        uleb(&mut info_body, 2);
+        info_body.extend_from_slice(d.name.as_bytes());
+        info_body.push(0);
+        info_body.push(file_idx(&d.file) as u8);
+        uleb(&mut info_body, d.line.max(1) as u64);
+        info_body.extend_from_slice(&addr.to_le_bytes());
+        info_body.extend_from_slice(&(addr + size).to_le_bytes());
+    }
+    info_body.push(0); // end of CU children
+    let mut info = Vec::new();
+    info.extend_from_slice(&(info_body.len() as u32).to_le_bytes());
+    info.extend_from_slice(&info_body);
+
+    // .debug_line
+    // minimum_instruction_length, maximum_operations_per_
+    // instruction, default_is_stmt, line_base, line_range,
+    // opcode_base
+    let mut header = vec![1, 1, 1, (-5i8) as u8, 14, 13];
+    header.extend_from_slice(&[0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]);
+    header.push(0); // no include directories
+    for f in &files {
+        header.extend_from_slice(f.as_bytes());
+        header.push(0);
+        uleb(&mut header, 0); // dir index
+        uleb(&mut header, 0); // mtime (zero: reproducible)
+        uleb(&mut header, 0); // size
+    }
+    header.push(0);
+    let mut program = Vec::new();
+    let mut cur_line: i64 = 1;
+    for (d, addr, _) in &fns {
+        // DW_LNE_set_address
+        program.push(0);
+        uleb(&mut program, 9);
+        program.push(2);
+        program.extend_from_slice(&addr.to_le_bytes());
+        // DW_LNS_set_file
+        program.push(4);
+        uleb(&mut program, file_idx(&d.file));
+        // DW_LNS_advance_line + DW_LNS_copy
+        let target = d.line.max(1) as i64;
+        program.push(3);
+        sleb(&mut program, target - cur_line);
+        cur_line = target;
+        program.push(1);
+    }
+    // End sequence at text end.
+    program.push(0);
+    uleb(&mut program, 9);
+    program.push(2);
+    program.extend_from_slice(&(text_addr + text_len as u64).to_le_bytes());
+    program.push(0);
+    uleb(&mut program, 1);
+    program.push(1); // DW_LNE_end_sequence
+    let mut line = Vec::new();
+    let unit_len = 2 + 4 + header.len() + program.len();
+    line.extend_from_slice(&(unit_len as u32).to_le_bytes());
+    line.extend_from_slice(&4u16.to_le_bytes());
+    line.extend_from_slice(&(header.len() as u32).to_le_bytes());
+    line.extend_from_slice(&header);
+    line.extend_from_slice(&program);
+    (abbrev, info, line)
+}
+
+/// `link_elf` with release stripping (no symtab/strtab) and
+/// optional DWARF debug sections (debug/profile modes).
+pub fn link_elf_opts(
+    asm: &Assembled,
+    entry_label: &str,
+    strip: bool,
+    debug: &[DebugFn],
+) -> Result<Vec<u8>, String> {
     const BASE: u64 = 0x400000;
     const HEADER_SIZE: usize = 64 + 56 * 2;
     let text_addr = BASE + HEADER_SIZE as u64;
@@ -1171,12 +1404,70 @@ pub fn link_elf(asm: &Assembled, entry_label: &str) -> Result<Vec<u8>, String> {
         symtab.extend_from_slice(&addr.to_le_bytes());
         symtab.extend_from_slice(&size.to_le_bytes());
     }
-    let shstrtab: &[u8] = b"\0.text\0.rodata\0.bss\0.symtab\0.strtab\0.shstrtab\0";
-    // name offsets in shstrtab: .text=1 .rodata=7 .bss=15 .symtab=20 .strtab=28 .shstrtab=36
+    if strip {
+        symtab.clear();
+        strtab.clear();
+    }
+    let (dbg_abbrev, dbg_info, dbg_line) = if debug.is_empty() {
+        (Vec::new(), Vec::new(), Vec::new())
+    } else {
+        dwarf_sections(debug, &symbols, text_addr, asm.text.len())
+    };
+    // Section name table, built in emission order.
+    let mut shstrtab: Vec<u8> = vec![0];
+    let mut sh_name = |name: &str| -> u32 {
+        let off = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(name.as_bytes());
+        shstrtab.push(0);
+        off
+    };
+    let n_text = sh_name(".text");
+    let n_rodata = sh_name(".rodata");
+    let n_bss = sh_name(".bss");
+    let n_symtab = if strip { 0 } else { sh_name(".symtab") };
+    let n_strtab = if strip { 0 } else { sh_name(".strtab") };
+    let n_dbg_abbrev = if debug.is_empty() {
+        0
+    } else {
+        sh_name(".debug_abbrev")
+    };
+    let n_dbg_info = if debug.is_empty() {
+        0
+    } else {
+        sh_name(".debug_info")
+    };
+    let n_dbg_line = if debug.is_empty() {
+        0
+    } else {
+        sh_name(".debug_line")
+    };
+    let n_shstrtab = sh_name(".shstrtab");
+    // Section indices: 0 null, 1 text, 2 rodata, 3 bss, then
+    // symtab/strtab and/or debug sections, shstrtab last.
+    let mut idx = 4u16;
+    let i_symtab = if strip {
+        0
+    } else {
+        let i = idx;
+        idx += 2;
+        i
+    };
+    let i_dbg = if debug.is_empty() {
+        0
+    } else {
+        let i = idx;
+        idx += 3;
+        i
+    };
+    let i_shstrtab = idx;
+    let shnum = idx + 1;
 
     let symtab_offset = bss_offset_in_file;
     let strtab_offset = symtab_offset + symtab.len();
-    let shstrtab_offset = strtab_offset + strtab.len();
+    let dbg_abbrev_offset = strtab_offset + strtab.len();
+    let dbg_info_offset = dbg_abbrev_offset + dbg_abbrev.len();
+    let dbg_line_offset = dbg_info_offset + dbg_info.len();
+    let shstrtab_offset = dbg_line_offset + dbg_line.len();
     let shoff = (shstrtab_offset + shstrtab.len() + 7) & !7;
 
     let mut elf = Vec::new();
@@ -1194,8 +1485,8 @@ pub fn link_elf(asm: &Assembled, entry_label: &str) -> Result<Vec<u8>, String> {
     elf.extend_from_slice(&56u16.to_le_bytes()); // phentsize
     elf.extend_from_slice(&2u16.to_le_bytes()); // phnum
     elf.extend_from_slice(&64u16.to_le_bytes()); // shentsize
-    elf.extend_from_slice(&7u16.to_le_bytes()); // shnum
-    elf.extend_from_slice(&6u16.to_le_bytes()); // shstrndx
+    elf.extend_from_slice(&shnum.to_le_bytes()); // shnum
+    elf.extend_from_slice(&i_shstrtab.to_le_bytes()); // shstrndx
 
     // PT_LOAD R-X: headers + text + rodata
     let rx_filesz = (HEADER_SIZE + text.len() + rodata.len()) as u64;
@@ -1226,7 +1517,10 @@ pub fn link_elf(asm: &Assembled, entry_label: &str) -> Result<Vec<u8>, String> {
     }
     elf.extend_from_slice(&symtab);
     elf.extend_from_slice(&strtab);
-    elf.extend_from_slice(shstrtab);
+    elf.extend_from_slice(&dbg_abbrev);
+    elf.extend_from_slice(&dbg_info);
+    elf.extend_from_slice(&dbg_line);
+    elf.extend_from_slice(&shstrtab);
     while elf.len() < shoff {
         elf.push(0);
     }
@@ -1256,7 +1550,7 @@ pub fn link_elf(asm: &Assembled, entry_label: &str) -> Result<Vec<u8>, String> {
     section(&mut elf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     section(
         &mut elf,
-        1,
+        n_text,
         1,
         0x6,
         text_addr,
@@ -1269,7 +1563,7 @@ pub fn link_elf(asm: &Assembled, entry_label: &str) -> Result<Vec<u8>, String> {
     );
     section(
         &mut elf,
-        7,
+        n_rodata,
         1,
         0x2,
         rodata_addr,
@@ -1282,7 +1576,7 @@ pub fn link_elf(asm: &Assembled, entry_label: &str) -> Result<Vec<u8>, String> {
     );
     section(
         &mut elf,
-        15,
+        n_bss,
         8,
         0x3,
         bss_addr,
@@ -1293,35 +1587,79 @@ pub fn link_elf(asm: &Assembled, entry_label: &str) -> Result<Vec<u8>, String> {
         8,
         0,
     );
+    if !strip {
+        section(
+            &mut elf,
+            n_symtab,
+            2,
+            0,
+            0,
+            symtab_offset as u64,
+            symtab.len() as u64,
+            (i_symtab + 1) as u32,
+            1,
+            8,
+            24,
+        );
+        section(
+            &mut elf,
+            n_strtab,
+            3,
+            0,
+            0,
+            strtab_offset as u64,
+            strtab.len() as u64,
+            0,
+            0,
+            1,
+            0,
+        );
+    }
+    if !debug.is_empty() {
+        let _ = i_dbg;
+        section(
+            &mut elf,
+            n_dbg_abbrev,
+            1,
+            0,
+            0,
+            dbg_abbrev_offset as u64,
+            dbg_abbrev.len() as u64,
+            0,
+            0,
+            1,
+            0,
+        );
+        section(
+            &mut elf,
+            n_dbg_info,
+            1,
+            0,
+            0,
+            dbg_info_offset as u64,
+            dbg_info.len() as u64,
+            0,
+            0,
+            1,
+            0,
+        );
+        section(
+            &mut elf,
+            n_dbg_line,
+            1,
+            0,
+            0,
+            dbg_line_offset as u64,
+            dbg_line.len() as u64,
+            0,
+            0,
+            1,
+            0,
+        );
+    }
     section(
         &mut elf,
-        20,
-        2,
-        0,
-        0,
-        symtab_offset as u64,
-        symtab.len() as u64,
-        5,
-        1,
-        8,
-        24,
-    );
-    section(
-        &mut elf,
-        28,
-        3,
-        0,
-        0,
-        strtab_offset as u64,
-        strtab.len() as u64,
-        0,
-        0,
-        1,
-        0,
-    );
-    section(
-        &mut elf,
-        36,
+        n_shstrtab,
         3,
         0,
         0,
