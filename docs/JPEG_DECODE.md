@@ -172,3 +172,28 @@ Adobe تُقرأ عبر `media_jpeg_metadata`، والمستويات الخام
 ffmpeg ljpeg). الباقي المسمى في `docs/closure-stage2.md`:
 SOF11، hierarchical/differential، مشفّر حسابي/12-بت/
 lossless، تطبيق ملف ICC اللوني (استخراج فقط).
+
+## تحديث — دفعتا الإغلاق 10 و11 (2026-12-26)
+
+يُبطل قائمة «الباقي المسمى» أعلاه عند التعارض. الدفعة 10
+(`docs/closure10-stage2.md`): فكّ وترميز SOF11 (lossless
+حسابي، نموذج سياق ثنائي الأبعاد H.1.2.3)، فكّ
+hierarchical/differential (DHP/EXP، SOF5-7/SOF13-15)،
+ترميز hierarchical lossless، وترميز progressive
+arithmetic ‏(SOF10) فكّه Pillow/libjpeg.
+
+الدفعة 11 (`docs/closure11-jpeg.md`): ترميز SOF11 بحدود
+تكييف DAC صريحة (`media_jpeg_encode_lossless_arith_planes_dac`)،
+ترميز hierarchical DCT ‏(SOF5 Huffman وSOF13 حسابي،
+رمادي/لون، 8/12-bit)، ترميز SOF10 بفواصل إعادة تشغيل
+DRI/RSTn (`..._planes_restart`، فكّه Pillow)، وفكّ
+hierarchical بإطارات مختزلة العينات ومجموعات مكونات
+(per-component-group: إطار غير تفاضلي لاحق يقدّم مكونات
+جديدة، وإطار تفاضلي يحدّث مجموعة جزئية). إطار بمكونين
+يُفك الآن (اللوحة رمادية من المستوى الأول والمستويان في
+`plane_samples`). الباقي المسمى: لا مرجع خارجي SOF11/
+hierarchical في الأدوات المحلية (Pillow/libjpeg يرفض
+hierarchical — لوحظ في فحص الدفعة 11)، فالتحقق بنموذج
+Python من المواصفة وتحليل علامات؛ ترميز hierarchical
+بمستويين فقط (نصف ثم كامل)؛ لا ترميز differential
+تقدّمي (SOF6/SOF14 فكّ فقط).
