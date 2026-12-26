@@ -46,12 +46,19 @@
 //   * Emphasis/strong (* and _) use the CommonMark
 //     delimiter-stack algorithm (flanking rules, rule of 3),
 //     so pathological nesting such as "*a **b* c**" matches
-//     the reference. Flanking classification is byte-based:
-//     ASCII whitespace/punctuation exactly, a multibyte
-//     character counts as a letter (Unicode punctuation
-//     adjacent to a delimiter is the named remainder).
-//     Strikethrough/highlight/sub/superscript keep the
-//     simpler search and do not span emphasis boundaries.
+//     the reference. Flanking classification is by code
+//     point (batch 19): Unicode whitespace (Zs + tab/LF/FF/CR)
+//     and punctuation (categories P/S) per the CommonMark
+//     definitions, tables from Unicode 15.0.
+//     Strikethrough (~~), highlight (==), subscript (~)
+//     and superscript (^) resolve in the same delimiter
+//     stack (batch 20): flanking rules decide open/close,
+//     a closer matches the nearest same-character opener
+//     of the same run length, and delimiters between a
+//     matched pair stay literal, so crossing spans such
+//     as "*a ~~b* c~~" nest the way the stack dictates
+//     instead of producing crossed tags. Runs longer
+//     than the marker (~~~, ===, ^^) stay literal.
 //   * Emoji shortcodes cover a common subset, not GitHub's full
 //     table; unknown names stay literal.
 struct MdHeading {
@@ -272,6 +279,412 @@ fn md_is_punct(b: Int) -> Bool {
 
 fn md_is_alnum(b: Int) -> Bool {
     return b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b >= 128;
+}
+
+// Unicode flanking classes (closure batch 19): the
+// CommonMark definitions -- a Unicode whitespace
+// character is category Zs or tab/LF/FF/CR, and a
+// punctuation character is ASCII punctuation or a
+// code point in general category P or S. Tables
+// generated from Unicode 15.0 general categories
+// (the data commonmark.py uses); 338 P/S ranges.
+fn md_cp_is_unicode_ws(cp: Int) -> Bool {
+    return cp == 9 || cp == 10 || cp == 12 || cp == 13
+        || cp == 32 || cp == 160 || cp == 5760
+        || cp >= 8192 && cp <= 8202 || cp == 8239
+        || cp == 8287 || cp == 12288;
+}
+
+fn md_cp_is_punct(cp: Int) -> Bool {
+    if cp >= 33 && cp <= 47 { return true; }
+    if cp >= 58 && cp <= 64 { return true; }
+    if cp >= 91 && cp <= 96 { return true; }
+    if cp >= 123 && cp <= 126 { return true; }
+    if cp >= 161 && cp <= 169 { return true; }
+    if cp >= 171 && cp <= 172 { return true; }
+    if cp >= 174 && cp <= 177 { return true; }
+    if cp == 180 { return true; }
+    if cp >= 182 && cp <= 184 { return true; }
+    if cp == 187 { return true; }
+    if cp == 191 { return true; }
+    if cp == 215 { return true; }
+    if cp == 247 { return true; }
+    if cp >= 706 && cp <= 709 { return true; }
+    if cp >= 722 && cp <= 735 { return true; }
+    if cp >= 741 && cp <= 747 { return true; }
+    if cp == 749 { return true; }
+    if cp >= 751 && cp <= 767 { return true; }
+    if cp == 885 { return true; }
+    if cp == 894 { return true; }
+    if cp >= 900 && cp <= 901 { return true; }
+    if cp == 903 { return true; }
+    if cp == 1014 { return true; }
+    if cp == 1154 { return true; }
+    if cp >= 1370 && cp <= 1375 { return true; }
+    if cp >= 1417 && cp <= 1418 { return true; }
+    if cp >= 1421 && cp <= 1423 { return true; }
+    if cp == 1470 { return true; }
+    if cp == 1472 { return true; }
+    if cp == 1475 { return true; }
+    if cp == 1478 { return true; }
+    if cp >= 1523 && cp <= 1524 { return true; }
+    if cp >= 1542 && cp <= 1551 { return true; }
+    if cp == 1563 { return true; }
+    if cp >= 1565 && cp <= 1567 { return true; }
+    if cp >= 1642 && cp <= 1645 { return true; }
+    if cp == 1748 { return true; }
+    if cp == 1758 { return true; }
+    if cp == 1769 { return true; }
+    if cp >= 1789 && cp <= 1790 { return true; }
+    if cp >= 1792 && cp <= 1805 { return true; }
+    if cp >= 2038 && cp <= 2041 { return true; }
+    if cp >= 2046 && cp <= 2047 { return true; }
+    if cp >= 2096 && cp <= 2110 { return true; }
+    if cp == 2142 { return true; }
+    if cp == 2184 { return true; }
+    if cp >= 2404 && cp <= 2405 { return true; }
+    if cp == 2416 { return true; }
+    if cp >= 2546 && cp <= 2547 { return true; }
+    if cp >= 2554 && cp <= 2555 { return true; }
+    if cp == 2557 { return true; }
+    if cp == 2678 { return true; }
+    if cp >= 2800 && cp <= 2801 { return true; }
+    if cp == 2928 { return true; }
+    if cp >= 3059 && cp <= 3066 { return true; }
+    if cp == 3191 { return true; }
+    if cp == 3199 { return true; }
+    if cp == 3204 { return true; }
+    if cp == 3407 { return true; }
+    if cp == 3449 { return true; }
+    if cp == 3572 { return true; }
+    if cp == 3647 { return true; }
+    if cp == 3663 { return true; }
+    if cp >= 3674 && cp <= 3675 { return true; }
+    if cp >= 3841 && cp <= 3863 { return true; }
+    if cp >= 3866 && cp <= 3871 { return true; }
+    if cp == 3892 { return true; }
+    if cp == 3894 { return true; }
+    if cp == 3896 { return true; }
+    if cp >= 3898 && cp <= 3901 { return true; }
+    if cp == 3973 { return true; }
+    if cp >= 4030 && cp <= 4037 { return true; }
+    if cp >= 4039 && cp <= 4044 { return true; }
+    if cp >= 4046 && cp <= 4058 { return true; }
+    if cp >= 4170 && cp <= 4175 { return true; }
+    if cp >= 4254 && cp <= 4255 { return true; }
+    if cp == 4347 { return true; }
+    if cp >= 4960 && cp <= 4968 { return true; }
+    if cp >= 5008 && cp <= 5017 { return true; }
+    if cp == 5120 { return true; }
+    if cp >= 5741 && cp <= 5742 { return true; }
+    if cp >= 5787 && cp <= 5788 { return true; }
+    if cp >= 5867 && cp <= 5869 { return true; }
+    if cp >= 5941 && cp <= 5942 { return true; }
+    if cp >= 6100 && cp <= 6102 { return true; }
+    if cp >= 6104 && cp <= 6107 { return true; }
+    if cp >= 6144 && cp <= 6154 { return true; }
+    if cp == 6464 { return true; }
+    if cp >= 6468 && cp <= 6469 { return true; }
+    if cp >= 6622 && cp <= 6655 { return true; }
+    if cp >= 6686 && cp <= 6687 { return true; }
+    if cp >= 6816 && cp <= 6822 { return true; }
+    if cp >= 6824 && cp <= 6829 { return true; }
+    if cp >= 7002 && cp <= 7018 { return true; }
+    if cp >= 7028 && cp <= 7038 { return true; }
+    if cp >= 7164 && cp <= 7167 { return true; }
+    if cp >= 7227 && cp <= 7231 { return true; }
+    if cp >= 7294 && cp <= 7295 { return true; }
+    if cp >= 7360 && cp <= 7367 { return true; }
+    if cp == 7379 { return true; }
+    if cp == 8125 { return true; }
+    if cp >= 8127 && cp <= 8129 { return true; }
+    if cp >= 8141 && cp <= 8143 { return true; }
+    if cp >= 8157 && cp <= 8159 { return true; }
+    if cp >= 8173 && cp <= 8175 { return true; }
+    if cp >= 8189 && cp <= 8190 { return true; }
+    if cp >= 8208 && cp <= 8231 { return true; }
+    if cp >= 8240 && cp <= 8286 { return true; }
+    if cp >= 8314 && cp <= 8318 { return true; }
+    if cp >= 8330 && cp <= 8334 { return true; }
+    if cp >= 8352 && cp <= 8384 { return true; }
+    if cp >= 8448 && cp <= 8449 { return true; }
+    if cp >= 8451 && cp <= 8454 { return true; }
+    if cp >= 8456 && cp <= 8457 { return true; }
+    if cp == 8468 { return true; }
+    if cp >= 8470 && cp <= 8472 { return true; }
+    if cp >= 8478 && cp <= 8483 { return true; }
+    if cp == 8485 { return true; }
+    if cp == 8487 { return true; }
+    if cp == 8489 { return true; }
+    if cp == 8494 { return true; }
+    if cp >= 8506 && cp <= 8507 { return true; }
+    if cp >= 8512 && cp <= 8516 { return true; }
+    if cp >= 8522 && cp <= 8525 { return true; }
+    if cp == 8527 { return true; }
+    if cp >= 8586 && cp <= 8587 { return true; }
+    if cp >= 8592 && cp <= 9254 { return true; }
+    if cp >= 9280 && cp <= 9290 { return true; }
+    if cp >= 9372 && cp <= 9449 { return true; }
+    if cp >= 9472 && cp <= 10101 { return true; }
+    if cp >= 10132 && cp <= 11123 { return true; }
+    if cp >= 11126 && cp <= 11157 { return true; }
+    if cp >= 11159 && cp <= 11263 { return true; }
+    if cp >= 11493 && cp <= 11498 { return true; }
+    if cp >= 11513 && cp <= 11516 { return true; }
+    if cp >= 11518 && cp <= 11519 { return true; }
+    if cp == 11632 { return true; }
+    if cp >= 11776 && cp <= 11822 { return true; }
+    if cp >= 11824 && cp <= 11869 { return true; }
+    if cp >= 11904 && cp <= 11929 { return true; }
+    if cp >= 11931 && cp <= 12019 { return true; }
+    if cp >= 12032 && cp <= 12245 { return true; }
+    if cp >= 12272 && cp <= 12283 { return true; }
+    if cp >= 12289 && cp <= 12292 { return true; }
+    if cp >= 12296 && cp <= 12320 { return true; }
+    if cp == 12336 { return true; }
+    if cp >= 12342 && cp <= 12343 { return true; }
+    if cp >= 12349 && cp <= 12351 { return true; }
+    if cp >= 12443 && cp <= 12444 { return true; }
+    if cp == 12448 { return true; }
+    if cp == 12539 { return true; }
+    if cp >= 12688 && cp <= 12689 { return true; }
+    if cp >= 12694 && cp <= 12703 { return true; }
+    if cp >= 12736 && cp <= 12771 { return true; }
+    if cp >= 12800 && cp <= 12830 { return true; }
+    if cp >= 12842 && cp <= 12871 { return true; }
+    if cp == 12880 { return true; }
+    if cp >= 12896 && cp <= 12927 { return true; }
+    if cp >= 12938 && cp <= 12976 { return true; }
+    if cp >= 12992 && cp <= 13311 { return true; }
+    if cp >= 19904 && cp <= 19967 { return true; }
+    if cp >= 42128 && cp <= 42182 { return true; }
+    if cp >= 42238 && cp <= 42239 { return true; }
+    if cp >= 42509 && cp <= 42511 { return true; }
+    if cp == 42611 { return true; }
+    if cp == 42622 { return true; }
+    if cp >= 42738 && cp <= 42743 { return true; }
+    if cp >= 42752 && cp <= 42774 { return true; }
+    if cp >= 42784 && cp <= 42785 { return true; }
+    if cp >= 42889 && cp <= 42890 { return true; }
+    if cp >= 43048 && cp <= 43051 { return true; }
+    if cp >= 43062 && cp <= 43065 { return true; }
+    if cp >= 43124 && cp <= 43127 { return true; }
+    if cp >= 43214 && cp <= 43215 { return true; }
+    if cp >= 43256 && cp <= 43258 { return true; }
+    if cp == 43260 { return true; }
+    if cp >= 43310 && cp <= 43311 { return true; }
+    if cp == 43359 { return true; }
+    if cp >= 43457 && cp <= 43469 { return true; }
+    if cp >= 43486 && cp <= 43487 { return true; }
+    if cp >= 43612 && cp <= 43615 { return true; }
+    if cp >= 43639 && cp <= 43641 { return true; }
+    if cp >= 43742 && cp <= 43743 { return true; }
+    if cp >= 43760 && cp <= 43761 { return true; }
+    if cp == 43867 { return true; }
+    if cp >= 43882 && cp <= 43883 { return true; }
+    if cp == 44011 { return true; }
+    if cp == 64297 { return true; }
+    if cp >= 64434 && cp <= 64450 { return true; }
+    if cp >= 64830 && cp <= 64847 { return true; }
+    if cp == 64975 { return true; }
+    if cp >= 65020 && cp <= 65023 { return true; }
+    if cp >= 65040 && cp <= 65049 { return true; }
+    if cp >= 65072 && cp <= 65106 { return true; }
+    if cp >= 65108 && cp <= 65126 { return true; }
+    if cp >= 65128 && cp <= 65131 { return true; }
+    if cp >= 65281 && cp <= 65295 { return true; }
+    if cp >= 65306 && cp <= 65312 { return true; }
+    if cp >= 65339 && cp <= 65344 { return true; }
+    if cp >= 65371 && cp <= 65381 { return true; }
+    if cp >= 65504 && cp <= 65510 { return true; }
+    if cp >= 65512 && cp <= 65518 { return true; }
+    if cp >= 65532 && cp <= 65533 { return true; }
+    if cp >= 65792 && cp <= 65794 { return true; }
+    if cp >= 65847 && cp <= 65855 { return true; }
+    if cp >= 65913 && cp <= 65929 { return true; }
+    if cp >= 65932 && cp <= 65934 { return true; }
+    if cp >= 65936 && cp <= 65948 { return true; }
+    if cp == 65952 { return true; }
+    if cp >= 66000 && cp <= 66044 { return true; }
+    if cp == 66463 { return true; }
+    if cp == 66512 { return true; }
+    if cp == 66927 { return true; }
+    if cp == 67671 { return true; }
+    if cp >= 67703 && cp <= 67704 { return true; }
+    if cp == 67871 { return true; }
+    if cp == 67903 { return true; }
+    if cp >= 68176 && cp <= 68184 { return true; }
+    if cp == 68223 { return true; }
+    if cp == 68296 { return true; }
+    if cp >= 68336 && cp <= 68342 { return true; }
+    if cp >= 68409 && cp <= 68415 { return true; }
+    if cp >= 68505 && cp <= 68508 { return true; }
+    if cp == 69293 { return true; }
+    if cp >= 69461 && cp <= 69465 { return true; }
+    if cp >= 69510 && cp <= 69513 { return true; }
+    if cp >= 69703 && cp <= 69709 { return true; }
+    if cp >= 69819 && cp <= 69820 { return true; }
+    if cp >= 69822 && cp <= 69825 { return true; }
+    if cp >= 69952 && cp <= 69955 { return true; }
+    if cp >= 70004 && cp <= 70005 { return true; }
+    if cp >= 70085 && cp <= 70088 { return true; }
+    if cp == 70093 { return true; }
+    if cp == 70107 { return true; }
+    if cp >= 70109 && cp <= 70111 { return true; }
+    if cp >= 70200 && cp <= 70205 { return true; }
+    if cp == 70313 { return true; }
+    if cp >= 70731 && cp <= 70735 { return true; }
+    if cp >= 70746 && cp <= 70747 { return true; }
+    if cp == 70749 { return true; }
+    if cp == 70854 { return true; }
+    if cp >= 71105 && cp <= 71127 { return true; }
+    if cp >= 71233 && cp <= 71235 { return true; }
+    if cp >= 71264 && cp <= 71276 { return true; }
+    if cp == 71353 { return true; }
+    if cp >= 71484 && cp <= 71487 { return true; }
+    if cp == 71739 { return true; }
+    if cp >= 72004 && cp <= 72006 { return true; }
+    if cp == 72162 { return true; }
+    if cp >= 72255 && cp <= 72262 { return true; }
+    if cp >= 72346 && cp <= 72348 { return true; }
+    if cp >= 72350 && cp <= 72354 { return true; }
+    if cp >= 72448 && cp <= 72457 { return true; }
+    if cp >= 72769 && cp <= 72773 { return true; }
+    if cp >= 72816 && cp <= 72817 { return true; }
+    if cp >= 73463 && cp <= 73464 { return true; }
+    if cp >= 73539 && cp <= 73551 { return true; }
+    if cp >= 73685 && cp <= 73713 { return true; }
+    if cp == 73727 { return true; }
+    if cp >= 74864 && cp <= 74868 { return true; }
+    if cp >= 77809 && cp <= 77810 { return true; }
+    if cp >= 92782 && cp <= 92783 { return true; }
+    if cp == 92917 { return true; }
+    if cp >= 92983 && cp <= 92991 { return true; }
+    if cp >= 92996 && cp <= 92997 { return true; }
+    if cp >= 93847 && cp <= 93850 { return true; }
+    if cp == 94178 { return true; }
+    if cp == 113820 { return true; }
+    if cp == 113823 { return true; }
+    if cp >= 118608 && cp <= 118723 { return true; }
+    if cp >= 118784 && cp <= 119029 { return true; }
+    if cp >= 119040 && cp <= 119078 { return true; }
+    if cp >= 119081 && cp <= 119140 { return true; }
+    if cp >= 119146 && cp <= 119148 { return true; }
+    if cp >= 119171 && cp <= 119172 { return true; }
+    if cp >= 119180 && cp <= 119209 { return true; }
+    if cp >= 119214 && cp <= 119274 { return true; }
+    if cp >= 119296 && cp <= 119361 { return true; }
+    if cp == 119365 { return true; }
+    if cp >= 119552 && cp <= 119638 { return true; }
+    if cp == 120513 { return true; }
+    if cp == 120539 { return true; }
+    if cp == 120571 { return true; }
+    if cp == 120597 { return true; }
+    if cp == 120629 { return true; }
+    if cp == 120655 { return true; }
+    if cp == 120687 { return true; }
+    if cp == 120713 { return true; }
+    if cp == 120745 { return true; }
+    if cp == 120771 { return true; }
+    if cp >= 120832 && cp <= 121343 { return true; }
+    if cp >= 121399 && cp <= 121402 { return true; }
+    if cp >= 121453 && cp <= 121460 { return true; }
+    if cp >= 121462 && cp <= 121475 { return true; }
+    if cp >= 121477 && cp <= 121483 { return true; }
+    if cp == 123215 { return true; }
+    if cp == 123647 { return true; }
+    if cp >= 125278 && cp <= 125279 { return true; }
+    if cp == 126124 { return true; }
+    if cp == 126128 { return true; }
+    if cp == 126254 { return true; }
+    if cp >= 126704 && cp <= 126705 { return true; }
+    if cp >= 126976 && cp <= 127019 { return true; }
+    if cp >= 127024 && cp <= 127123 { return true; }
+    if cp >= 127136 && cp <= 127150 { return true; }
+    if cp >= 127153 && cp <= 127167 { return true; }
+    if cp >= 127169 && cp <= 127183 { return true; }
+    if cp >= 127185 && cp <= 127221 { return true; }
+    if cp >= 127245 && cp <= 127405 { return true; }
+    if cp >= 127462 && cp <= 127490 { return true; }
+    if cp >= 127504 && cp <= 127547 { return true; }
+    if cp >= 127552 && cp <= 127560 { return true; }
+    if cp >= 127568 && cp <= 127569 { return true; }
+    if cp >= 127584 && cp <= 127589 { return true; }
+    if cp >= 127744 && cp <= 128727 { return true; }
+    if cp >= 128732 && cp <= 128748 { return true; }
+    if cp >= 128752 && cp <= 128764 { return true; }
+    if cp >= 128768 && cp <= 128886 { return true; }
+    if cp >= 128891 && cp <= 128985 { return true; }
+    if cp >= 128992 && cp <= 129003 { return true; }
+    if cp == 129008 { return true; }
+    if cp >= 129024 && cp <= 129035 { return true; }
+    if cp >= 129040 && cp <= 129095 { return true; }
+    if cp >= 129104 && cp <= 129113 { return true; }
+    if cp >= 129120 && cp <= 129159 { return true; }
+    if cp >= 129168 && cp <= 129197 { return true; }
+    if cp >= 129200 && cp <= 129201 { return true; }
+    if cp >= 129280 && cp <= 129619 { return true; }
+    if cp >= 129632 && cp <= 129645 { return true; }
+    if cp >= 129648 && cp <= 129660 { return true; }
+    if cp >= 129664 && cp <= 129672 { return true; }
+    if cp >= 129680 && cp <= 129725 { return true; }
+    if cp >= 129727 && cp <= 129733 { return true; }
+    if cp >= 129742 && cp <= 129755 { return true; }
+    if cp >= 129760 && cp <= 129768 { return true; }
+    if cp >= 129776 && cp <= 129784 { return true; }
+    if cp >= 129792 && cp <= 129938 { return true; }
+    if cp >= 129940 && cp <= 129994 { return true; }
+    return false;
+}
+
+// Code point starting at byte i, or -1 if the bytes
+// there are not valid UTF-8 (then the caller treats
+// the byte itself as a letter, as before).
+fn md_cp_at(s: &String, i: Int) -> Int {
+    let b0 = s.byte_at(i);
+    if b0 < 128 { return b0; }
+    if b0 >= 194 && b0 <= 223 && i + 1 < s.len() {
+        let b1 = s.byte_at(i + 1);
+        if b1 >= 128 && b1 <= 191 {
+            return (b0 - 192) * 64 + b1 - 128;
+        }
+    }
+    if b0 >= 224 && b0 <= 239 && i + 2 < s.len() {
+        let b1 = s.byte_at(i + 1);
+        let b2 = s.byte_at(i + 2);
+        if b1 >= 128 && b1 <= 191 && b2 >= 128 && b2 <= 191 {
+            let cp = (b0 - 224) * 4096 + (b1 - 128) * 64 + b2 - 128;
+            if cp >= 2048 && !(cp >= 55296 && cp <= 57343) {
+                return cp;
+            }
+        }
+    }
+    if b0 >= 240 && b0 <= 244 && i + 3 < s.len() {
+        let b1 = s.byte_at(i + 1);
+        let b2 = s.byte_at(i + 2);
+        let b3 = s.byte_at(i + 3);
+        if b1 >= 128 && b1 <= 191 && b2 >= 128 && b2 <= 191 && b3 >= 128 && b3 <= 191 {
+            let cp = (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + b3 - 128;
+            if cp >= 65536 && cp <= 1114111 {
+                return cp;
+            }
+        }
+    }
+    return 0 - 1;
+}
+
+// Code point ending at byte i (exclusive), scanning
+// back over continuation bytes; -1 if invalid UTF-8.
+fn md_cp_before(s: &String, i: Int) -> Int {
+    var start = i - 1;
+    var steps = 0;
+    while start > 0 && steps < 3
+        && s.byte_at(start) >= 128
+        && s.byte_at(start) <= 191 {
+        start = start - 1;
+        steps = steps + 1;
+    }
+    return md_cp_at(s, start);
 }
 
 fn md_codepoint_string(cp: Int) -> String {
@@ -1110,8 +1523,8 @@ fn md_process_emphasis(kinds: &mut List<Int>, texts: &mut List<String>, dchars: 
             var oi = ci - 1;
             var matched = 0 - 1;
             while oi >= 0 && matched < 0 {
-                if kinds[oi] == 1 && dchars[oi] == dchars[ci] && dopen[oi] && dcounts[oi] > 0 {
-                    let odd = (dclose[oi] || dopen[ci]) && (dcounts[oi] + dcounts[ci]) % 3 == 0 && !(dcounts[oi] % 3 == 0 && dcounts[ci] % 3 == 0);
+                if kinds[oi] == 1 && dchars[oi] == dchars[ci] && dopen[oi] && dcounts[oi] > 0 && (dchars[ci] == 42 || dchars[ci] == 95 || dcounts[oi] == dcounts[ci]) {
+                    let odd = (dchars[ci] == 42 || dchars[ci] == 95) && (dclose[oi] || dopen[ci]) && (dcounts[oi] + dcounts[ci]) % 3 == 0 && !(dcounts[oi] % 3 == 0 && dcounts[ci] % 3 == 0);
                     if !odd {
                         matched = oi;
                     }
@@ -1134,8 +1547,13 @@ fn md_process_emphasis(kinds: &mut List<Int>, texts: &mut List<String>, dchars: 
                 ci = ci + 1;
             } else {
                 var use = 1;
-                if dcounts[matched] >= 2 && dcounts[ci] >= 2 {
-                    use = 2;
+                if dchars[ci] == 42 || dchars[ci] == 95 {
+                    if dcounts[matched] >= 2 && dcounts[ci] >= 2 {
+                        use = 2;
+                    }
+                } else {
+                    // ~~/==/~/^ consume the whole run.
+                    use = dcounts[ci];
                 }
                 dcounts[matched] = dcounts[matched] - use;
                 dcounts[ci] = dcounts[ci] - use;
@@ -1157,7 +1575,19 @@ fn md_process_emphasis(kinds: &mut List<Int>, texts: &mut List<String>, dchars: 
                 }
                 var open_tag = "<em>";
                 var close_tag = "</em>";
-                if use == 2 {
+                if dchars[ci] == 126 && use == 2 {
+                    open_tag = "<del>";
+                    close_tag = "</del>";
+                } else if dchars[ci] == 126 {
+                    open_tag = "<sub>";
+                    close_tag = "</sub>";
+                } else if dchars[ci] == 61 {
+                    open_tag = "<mark>";
+                    close_tag = "</mark>";
+                } else if dchars[ci] == 94 {
+                    open_tag = "<sup>";
+                    close_tag = "</sup>";
+                } else if use == 2 {
                     open_tag = "<strong>";
                     close_tag = "</strong>";
                 }
@@ -1396,26 +1826,44 @@ fn md_inline(ctx: &mut MdCtx, s: &String) -> String {
                 md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("&amp;"));
                 i = i + 1;
             }
-        } else if b == 42 || b == 95 {
+        } else if b == 42 || b == 95 || b == 126 || b == 61 || b == 94 {
             var run = 0;
             while i + run < s.len() && s.byte_at(i + run) == b {
                 run = run + 1;
             }
+            if (b == 126 && run > 2) || (b == 61 && run != 2) || (b == 94 && run != 1) {
+                // Not a marker run (~~~, =, ===, ^^):
+                // literal text, never a delimiter.
+                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &(s.slice(i, i + run)));
+                i = i + run;
+            } else {
             // CommonMark flanking: class of the neighbouring
             // characters (start/end count as whitespace).
             var prev_ws = true;
             var prev_punct = false;
             if i > 0 {
-                let pb = s.byte_at(i - 1);
-                prev_ws = pb == 32 || pb == 10 || pb == 9 || pb == 13;
-                prev_punct = md_is_punct(pb);
+                // Batch 19: classify the neighbouring code
+                // point, not byte -- Unicode punctuation
+                // (e.g. «, ،, —) and Zs whitespace (NBSP,
+                // ideographic space) flank per spec.
+                let pcp = md_cp_before(s, i);
+                if pcp >= 0 {
+                    prev_ws = md_cp_is_unicode_ws(pcp);
+                    prev_punct = md_cp_is_punct(pcp);
+                } else {
+                    prev_ws = false;
+                }
             }
             var next_ws = true;
             var next_punct = false;
             if i + run < s.len() {
-                let nb = s.byte_at(i + run);
-                next_ws = nb == 32 || nb == 10 || nb == 9 || nb == 13;
-                next_punct = md_is_punct(nb);
+                let ncp = md_cp_at(s, i + run);
+                if ncp >= 0 {
+                    next_ws = md_cp_is_unicode_ws(ncp);
+                    next_punct = md_cp_is_punct(ncp);
+                } else {
+                    next_ws = false;
+                }
             }
             let left_flanking = !next_ws && (!next_punct || prev_ws || prev_punct);
             let right_flanking = !prev_ws && (!prev_punct || next_ws || next_punct);
@@ -1432,45 +1880,6 @@ fn md_inline(ctx: &mut MdCtx, s: &String) -> String {
             dopen.push(can_open);
             dclose.push(can_close);
             i = i + run;
-        } else if b == 126 && i + 2 < s.len() && s.byte_at(i + 1) == 126 && s.byte_at(i + 2) != 32 {
-            let close = md_find_em_close(s, i + 2, 126, 2);
-            if close >= 0 {
-                let content = s.slice(i + 2, close);
-                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("<del>" + md_inline(ctx, &content) + "</del>"));
-                i = close + 2;
-            } else {
-                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("~~"));
-                i = i + 2;
-            }
-        } else if b == 61 && i + 2 < s.len() && s.byte_at(i + 1) == 61 && s.byte_at(i + 2) != 32 && s.byte_at(i + 2) != 61 {
-            let close = md_find_em_close(s, i + 2, 61, 2);
-            if close >= 0 {
-                let content = s.slice(i + 2, close);
-                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("<mark>" + md_inline(ctx, &content) + "</mark>"));
-                i = close + 2;
-            } else {
-                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("=="));
-                i = i + 2;
-            }
-        } else if b == 126 && i + 1 < s.len() && s.byte_at(i + 1) != 126 && s.byte_at(i + 1) != 32 {
-            let close = md_find_em_close(s, i + 1, 126, 1);
-            if close >= 0 {
-                let content = s.slice(i + 1, close);
-                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("<sub>" + md_inline(ctx, &content) + "</sub>"));
-                i = close + 1;
-            } else {
-                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("~"));
-                i = i + 1;
-            }
-        } else if b == 94 && i + 1 < s.len() && s.byte_at(i + 1) != 32 {
-            let close = md_find_em_close(s, i + 1, 94, 1);
-            if close >= 0 {
-                let content = s.slice(i + 1, close);
-                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("<sup>" + md_inline(ctx, &content) + "</sup>"));
-                i = close + 1;
-            } else {
-                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("^"));
-                i = i + 1;
             }
         } else if b == 36 && i + 1 < s.len() && s.byte_at(i + 1) != 32 && s.byte_at(i + 1) != 36 {
             var j = i + 1;

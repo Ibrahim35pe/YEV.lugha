@@ -3748,9 +3748,25 @@ fn ml_tape_backward(tape: &mut MlTape,
 // external files' bytes by location name; nothing is
 // fetched from disk by the library) and sequence tensors
 // (SequenceEmpty/Construct/Insert/At/Length/Erase,
-// SplitToSequence, ConcatFromSequence). Everything else
-// -- unknown ops, non-standard domains, string tensors,
-// control-flow subgraphs, training info -- fails closed
+// SplitToSequence, ConcatFromSequence). Closure batch 19
+// adds control-flow subgraphs (If, Loop incl. scan
+// outputs, Scan) and string tensors (string_data
+// initializers / Constant, Identity/Concat/Gather/
+// Reshape/Transpose/Squeeze/Unsqueeze/Flatten/Size/
+// Shape/Equal/Cast over strings; results carry
+// strings/is_string). Closure batch 20 adds sparse
+// tensors (sparse_initializer in a graph, sparse_value
+// on Constant, densified with validation), tensor-list
+// and sparse-tensor-list attributes plus string-list
+// attributes (parsed and kept on the node), external
+// data inside control-flow subgraphs (the caller's
+// files are threaded through execution), Constant's
+// value_float/value_int/value_string and plural forms,
+// and training_info (counted and validated as
+// well-formed protobuf on the model; inference still
+// runs the graph -- training execution is not claimed).
+// Everything else -- unknown ops, non-standard domains
+// -- fails closed
 // with a named error code instead of a plausible wrong
 // answer. Parse errors: 1 malformed protobuf, 2 no
 // graph, 3 unsupported tensor type/data. Run errors:
@@ -3760,7 +3776,11 @@ fn ml_tape_backward(tape: &mut MlTape,
 struct MlOnnxTensor {
     name: String,
     shape: List<Int>,
-    data: List<Float>
+    data: List<Float>,
+    // Batch 19 string tensors (data_type 8): elements in
+    // string_data order; data stays empty then.
+    strings: List<String>,
+    is_string: Bool
 }
 
 struct MlOnnxNode {
@@ -3769,16 +3789,31 @@ struct MlOnnxNode {
     inputs: List<String>,
     outputs: List<String>,
     attr_names: List<String>,
-    // 0 int, 1 float, 2 ints, 3 floats, 4 string.
+    // 0 int, 1 float, 2 ints, 3 floats, 4 string,
+    // 5 strings.
     attr_kinds: List<Int>,
     attr_ints: List<Int>,
     attr_floats: List<Float>,
     attr_int_lists: List<List<Int>>,
     attr_float_lists: List<List<Float>>,
     attr_strings: List<String>,
+    // Batch 20: string-list attributes (kind 5) and
+    // tensor / sparse-tensor list attributes, kept in
+    // attribute order on the node.
+    attr_string_lists: List<List<String>>,
+    const_list_shapes: List<List<Int>>,
+    const_list_datas: List<List<Float>>,
+    const_list_strings: List<List<String>>,
+    const_list_is_string: List<Bool>,
     has_const: Bool,
     const_shape: List<Int>,
-    const_data: List<Float>
+    const_data: List<Float>,
+    const_strings: List<String>,
+    const_is_string: Bool,
+    // Batch 19 control flow: subgraph attributes kept as
+    // raw GraphProto bytes, parsed at execution time.
+    sub_names: List<String>,
+    sub_bytes: List<String>
 }
 
 struct MlOnnxModel {
@@ -3790,7 +3825,13 @@ struct MlOnnxModel {
     nodes: List<MlOnnxNode>,
     initializers: List<MlOnnxTensor>,
     inputs: List<String>,
-    outputs: List<String>
+    outputs: List<String>,
+    // Batch 20: caller-supplied external files, kept so
+    // subgraph initializers/Constants can resolve them
+    // at execution; training_info entries counted.
+    ext_names: List<String>,
+    ext_contents: List<String>,
+    training_info_count: Int
 }
 
 struct MlOnnxResult {
@@ -3800,7 +3841,11 @@ struct MlOnnxResult {
     detail: String,
     output_name: String,
     shape: List<Int>,
-    data: List<Float>
+    data: List<Float>,
+    // Batch 19: when is_string, the output elements are
+    // in strings and data is empty.
+    strings: List<String>,
+    is_string: Bool
 }
 
 fn ml_onnx_bad_model(error: Int) -> MlOnnxModel {
@@ -3811,17 +3856,21 @@ fn ml_onnx_bad_model(error: Int) -> MlOnnxModel {
     return MlOnnxModel {
         ok: false, error: error, ir_version: 0, opset: 0,
         graph_name: "", nodes: nodes, initializers: inits,
-        inputs: inputs, outputs: outputs };
+        inputs: inputs, outputs: outputs,
+        ext_names: [], ext_contents: [],
+        training_info_count: 0 };
 }
 
 fn ml_onnx_bad_result(error: Int,
                       detail: &String) -> MlOnnxResult {
     var shape: List<Int> = [];
     var data: List<Float> = [];
+    var no_strings: List<String> = [];
     return MlOnnxResult {
         ok: false, error: error,
         detail: detail.slice(0, detail.len()),
-        output_name: "", shape: shape, data: data };
+        output_name: "", shape: shape, data: data,
+        strings: no_strings, is_string: false };
 }
 
 struct MlProtoReader {
@@ -4060,6 +4109,7 @@ fn ml_onnx_parse_tensor(r: &mut MlProtoReader,
         -> MlOnnxTensor {
     var shape: List<Int> = [];
     var data: List<Float> = [];
+    var strings: List<String> = [];
     var name = "";
     var data_type = 0;
     var raw = "";
@@ -4098,6 +4148,8 @@ fn ml_onnx_parse_tensor(r: &mut MlProtoReader,
                 data.push(toFloat(ml_proto_varint(&mut sub)));
             }
             if !sub.ok { r.ok = false; }
+        } else if field == 6 && wire == 2 {
+            strings.push(ml_proto_string(r));
         } else if field == 8 && wire == 2 {
             name = ml_proto_string(r);
         } else if field == 9 && wire == 2 {
@@ -4188,6 +4240,10 @@ fn ml_onnx_parse_tensor(r: &mut MlProtoReader,
             }
         }
     }
+    if has_raw && data_type == 8 && error[0] == 0 {
+        // String tensors carry string_data, never raw.
+        error[0] = 3;
+    }
     if has_raw && error[0] == 0 {
         var elem = 0;
         if data_type == 1 { elem = 4; }
@@ -4266,18 +4322,151 @@ fn ml_onnx_parse_tensor(r: &mut MlProtoReader,
             numel = numel * shape[i];
             i = i + 1;
         }
-        if data.len() != numel {
+        if data_type == 8 {
+            if strings.len() != numel
+                    || data.len() != 0 {
+                error[0] = 3;
+            }
+        } else if data.len() != numel
+                || strings.len() != 0 {
             error[0] = 3;
         }
         if data_type != 1 && data_type != 11
             && data_type != 10 && data_type != 7
             && data_type != 6 && data_type != 3
-            && data_type != 2 && data_type != 9 {
+            && data_type != 2 && data_type != 9
+            && data_type != 8 {
             error[0] = 3;
         }
     }
     return MlOnnxTensor {
-        name: name, shape: shape, data: data };
+        name: name, shape: shape, data: data,
+        strings: strings, is_string: data_type == 8 };
+}
+
+// Batch 20: SparseTensorProto (values=1, indices=2,
+// dims=3) densified into an MlOnnxTensor. Indices are
+// [nnz] for a rank-1 dense shape and [nnz, rank]
+// otherwise, per the ONNX spec; every index must be an
+// integer inside its dimension, duplicates keep the
+// last value (numpy_helper.to_array semantics), string
+// values are refused, and the dense size is capped so a
+// hostile dims cannot force a huge allocation. Any
+// violation is parse error 3, never a guess.
+fn ml_onnx_parse_sparse_tensor(
+        r: &mut MlProtoReader, error: &mut List<Int>,
+        ext_names: &List<String>,
+        ext_contents: &List<String>) -> MlOnnxTensor {
+    var values = MlOnnxTensor {
+        name: "", shape: [], data: [],
+        strings: [], is_string: false };
+    var indices = MlOnnxTensor {
+        name: "", shape: [], data: [],
+        strings: [], is_string: false };
+    var have_values = false;
+    var have_indices = false;
+    var dims: List<Int> = [];
+    while r.ok && r.pos < r.end {
+        let tag = ml_proto_varint(r);
+        let field = tag >> 3;
+        let wire = tag & 7;
+        if field == 1 && wire == 2 {
+            var sub = ml_proto_sub(r);
+            values = ml_onnx_parse_tensor(
+                &mut sub, error, ext_names, ext_contents);
+            if !sub.ok { r.ok = false; }
+            have_values = true;
+        } else if field == 2 && wire == 2 {
+            var sub = ml_proto_sub(r);
+            indices = ml_onnx_parse_tensor(
+                &mut sub, error, ext_names, ext_contents);
+            if !sub.ok { r.ok = false; }
+            have_indices = true;
+        } else if field == 3 && wire == 0 {
+            dims.push(ml_proto_varint(r));
+        } else if field == 3 && wire == 2 {
+            var sub = ml_proto_sub(r);
+            while sub.ok && sub.pos < sub.end {
+                dims.push(ml_proto_varint(&mut sub));
+            }
+            if !sub.ok { r.ok = false; }
+        } else {
+            ml_proto_skip(r, wire);
+        }
+    }
+    if !r.ok {
+        error[0] = 1;
+    }
+    var dense: List<Float> = [];
+    if error[0] == 0 {
+        if !have_values || !have_indices
+                || dims.len() == 0 || values.is_string
+                || indices.is_string
+                || values.shape.len() != 1 {
+            error[0] = 3;
+        }
+    }
+    if error[0] == 0 {
+        let nnz = values.shape[0];
+        var numel = 1;
+        var i = 0;
+        while i < dims.len() {
+            if dims[i] < 0 {
+                error[0] = 3;
+            }
+            numel = numel * dims[i];
+            if numel > 67108864 {
+                error[0] = 3;
+            }
+            i = i + 1;
+        }
+        var want_indices = nnz * dims.len();
+        if dims.len() == 1 {
+            want_indices = nnz;
+        }
+        if indices.data.len() != want_indices {
+            error[0] = 3;
+        }
+        if error[0] == 0 {
+            i = 0;
+            while i < numel {
+                dense.push(0.0);
+                i = i + 1;
+            }
+            var n = 0;
+            while n < nnz && error[0] == 0 {
+                var offset = 0;
+                var axis = 0;
+                while axis < dims.len()
+                        && error[0] == 0 {
+                    var at = n * dims.len() + axis;
+                    if dims.len() == 1 {
+                        at = n;
+                    }
+                    let raw = indices.data[at];
+                    let coord = toInt(raw);
+                    if toFloat(coord) != raw
+                            || coord < 0
+                            || coord >= dims[axis] {
+                        error[0] = 3;
+                    } else {
+                        offset = offset * dims[axis]
+                            + coord;
+                    }
+                    axis = axis + 1;
+                }
+                if error[0] == 0 {
+                    dense[offset] = values.data[n];
+                }
+                n = n + 1;
+            }
+        }
+    }
+    var no_strings: List<String> = [];
+    return MlOnnxTensor {
+        name: values.name.slice(0, values.name.len()),
+        shape: dims, data: dense,
+        strings: no_strings, is_string: false };
 }
 
 fn ml_onnx_parse_attribute(r: &mut MlProtoReader,
@@ -4293,6 +4482,8 @@ fn ml_onnx_parse_attribute(r: &mut MlProtoReader,
     var int_list: List<Int> = [];
     var float_list: List<Float> = [];
     var string_value = "";
+    var string_list: List<String> = [];
+    var sub_graphs: List<String> = [];
     while r.ok && r.pos < r.end {
         let tag = ml_proto_varint(r);
         let field = tag >> 3;
@@ -4317,6 +4508,9 @@ fn ml_onnx_parse_attribute(r: &mut MlProtoReader,
                 &tensor.shape);
             node.const_data = ml_onnx_copy_data(
                 &tensor.data);
+            node.const_strings = ml_onnx_copy_strings(
+                &tensor.strings);
+            node.const_is_string = tensor.is_string;
             kind = 4;
             string_value = name.slice(0, name.len());
         } else if field == 7 && wire == 5 {
@@ -4340,11 +4534,67 @@ fn ml_onnx_parse_attribute(r: &mut MlProtoReader,
                 int_list.push(ml_proto_varint(&mut sub));
             }
             if !sub.ok { r.ok = false; }
-        } else if field == 6 || field == 10 || field == 11 {
-            // Subgraph / tensor-list attributes: control
-            // flow is outside the subset.
-            error[0] = 3;
-            ml_proto_skip(r, wire);
+        } else if (field == 6 || field == 11)
+                && wire == 2 {
+            // Batch 19: subgraph (g) / subgraph list
+            // (graphs) kept as raw GraphProto bytes; the
+            // attribute name may follow, so they are
+            // attached to the node after the loop.
+            sub_graphs.push(ml_proto_string(r));
+        } else if field == 9 && wire == 2 {
+            // Batch 20: string-list attribute.
+            kind = 5;
+            string_list.push(ml_proto_string(r));
+        } else if field == 10 && wire == 2 {
+            // Batch 20: tensor-list attribute, kept on
+            // the node in order.
+            var sub = ml_proto_sub(r);
+            let tensor = ml_onnx_parse_tensor(
+                &mut sub, error, ext_names, ext_contents);
+            if !sub.ok { r.ok = false; }
+            node.const_list_shapes.push(
+                ml_onnx_copy_shape(&tensor.shape));
+            node.const_list_datas.push(
+                ml_onnx_copy_data(&tensor.data));
+            node.const_list_strings.push(
+                ml_onnx_copy_strings(&tensor.strings));
+            node.const_list_is_string.push(
+                tensor.is_string);
+            kind = 4;
+            string_value = name.slice(0, name.len());
+        } else if field == 22 && wire == 2 {
+            // Batch 20: sparse tensor attribute
+            // (Constant's sparse_value), densified.
+            var sub = ml_proto_sub(r);
+            let tensor = ml_onnx_parse_sparse_tensor(
+                &mut sub, error, ext_names, ext_contents);
+            if !sub.ok { r.ok = false; }
+            node.has_const = true;
+            node.const_shape = ml_onnx_copy_shape(
+                &tensor.shape);
+            node.const_data = ml_onnx_copy_data(
+                &tensor.data);
+            node.const_strings = ml_onnx_copy_strings(
+                &tensor.strings);
+            node.const_is_string = tensor.is_string;
+            kind = 4;
+            string_value = name.slice(0, name.len());
+        } else if field == 23 && wire == 2 {
+            // Batch 20: sparse-tensor-list attribute.
+            var sub = ml_proto_sub(r);
+            let tensor = ml_onnx_parse_sparse_tensor(
+                &mut sub, error, ext_names, ext_contents);
+            if !sub.ok { r.ok = false; }
+            node.const_list_shapes.push(
+                ml_onnx_copy_shape(&tensor.shape));
+            node.const_list_datas.push(
+                ml_onnx_copy_data(&tensor.data));
+            node.const_list_strings.push(
+                ml_onnx_copy_strings(&tensor.strings));
+            node.const_list_is_string.push(
+                tensor.is_string);
+            kind = 4;
+            string_value = name.slice(0, name.len());
         } else {
             ml_proto_skip(r, wire);
         }
@@ -4352,6 +4602,22 @@ fn ml_onnx_parse_attribute(r: &mut MlProtoReader,
     if !r.ok {
         error[0] = 1;
         return;
+    }
+    if sub_graphs.len() > 0 {
+        if name.len() == 0 {
+            error[0] = 1;
+            return;
+        }
+        var gi = 0;
+        while gi < sub_graphs.len() {
+            node.sub_names.push(
+                name.slice(0, name.len()));
+            node.sub_bytes.push(sub_graphs[gi].slice(
+                0, sub_graphs[gi].len()));
+            gi = gi + 1;
+        }
+        kind = 4;
+        string_value = name.slice(0, name.len());
     }
     if name.len() > 0 && kind >= 0 {
         node.attr_names.push(name);
@@ -4361,6 +4627,7 @@ fn ml_onnx_parse_attribute(r: &mut MlProtoReader,
         node.attr_int_lists.push(int_list);
         node.attr_float_lists.push(float_list);
         node.attr_strings.push(string_value);
+        node.attr_string_lists.push(string_list);
     }
 }
 
@@ -4374,16 +4641,33 @@ fn ml_onnx_empty_node() -> MlOnnxNode {
     var int_lists: List<List<Int>> = [];
     var float_lists: List<List<Float>> = [];
     var strings: List<String> = [];
+    var string_lists: List<List<String>> = [];
+    var cl_shapes: List<List<Int>> = [];
+    var cl_datas: List<List<Float>> = [];
+    var cl_strings: List<List<String>> = [];
+    var cl_is_string: List<Bool> = [];
     var const_shape: List<Int> = [];
     var const_data: List<Float> = [];
+    var const_strings: List<String> = [];
+    var sub_names: List<String> = [];
+    var sub_bytes: List<String> = [];
     return MlOnnxNode {
         op: "", domain: "", inputs: inputs,
         outputs: outputs, attr_names: names,
         attr_kinds: kinds, attr_ints: ints,
         attr_floats: floats, attr_int_lists: int_lists,
         attr_float_lists: float_lists,
-        attr_strings: strings, has_const: false,
-        const_shape: const_shape, const_data: const_data };
+        attr_strings: strings,
+        attr_string_lists: string_lists,
+        const_list_shapes: cl_shapes,
+        const_list_datas: cl_datas,
+        const_list_strings: cl_strings,
+        const_list_is_string: cl_is_string,
+        has_const: false,
+        const_shape: const_shape, const_data: const_data,
+        const_strings: const_strings,
+        const_is_string: false,
+        sub_names: sub_names, sub_bytes: sub_bytes };
 }
 
 fn ml_onnx_parse_node(r: &mut MlProtoReader,
@@ -4467,6 +4751,19 @@ fn ml_onnx_parse_with_external(
         } else if field == 7 && wire == 2 {
             graph_reader = ml_proto_sub(&mut r);
             have_graph = true;
+        } else if field == 10 && wire == 2 {
+            // Batch 20: training_info -- counted and
+            // validated as well-formed protobuf (each
+            // nested field skippable); training itself
+            // is not executed, inference runs the graph.
+            var sub = ml_proto_sub(&mut r);
+            while sub.ok && sub.pos < sub.end {
+                let t2 = ml_proto_varint(&mut sub);
+                ml_proto_skip(&mut sub, t2 & 7);
+            }
+            if !sub.ok { r.ok = false; }
+            model.training_info_count =
+                model.training_info_count + 1;
         } else if field == 8 && wire == 2 {
             var sub = ml_proto_sub(&mut r);
             var domain = "";
@@ -4516,6 +4813,14 @@ fn ml_onnx_parse_with_external(
                 ext_contents);
             if !sub.ok { g.ok = false; }
             model.initializers.push(tensor);
+        } else if field == 15 && wire == 2 {
+            // Batch 20: sparse_initializer, densified.
+            var sub = ml_proto_sub(&mut g);
+            let tensor = ml_onnx_parse_sparse_tensor(
+                &mut sub, &mut error, ext_names,
+                ext_contents);
+            if !sub.ok { g.ok = false; }
+            model.initializers.push(tensor);
         } else if field == 11 && wire == 2 {
             var sub = ml_proto_sub(&mut g);
             model.inputs.push(
@@ -4539,6 +4844,18 @@ fn ml_onnx_parse_with_external(
         bad.opset = model.opset;
         return bad;
     }
+    var ei = 0;
+    while ei < ext_names.len() {
+        model.ext_names.push(ext_names[ei].slice(
+            0, ext_names[ei].len()));
+        ei = ei + 1;
+    }
+    ei = 0;
+    while ei < ext_contents.len() {
+        model.ext_contents.push(ext_contents[ei].slice(
+            0, ext_contents[ei].len()));
+        ei = ei + 1;
+    }
     model.ok = true;
     model.error = 0;
     return model;
@@ -4554,7 +4871,14 @@ struct MlOnnxStore {
     // element shapes and datas in order.
     seq_names: List<String>,
     seq_shapes: List<List<List<Int>>>,
-    seq_datas: List<List<List<Float>>>
+    seq_datas: List<List<List<Float>>>,
+    // String tensors (batch 19).
+    str_names: List<String>,
+    str_shapes: List<List<Int>>,
+    str_datas: List<List<String>>,
+    // Batch 20: external files for subgraph parsing.
+    ext_names: List<String>,
+    ext_contents: List<String>
 }
 
 fn ml_onnx_store_index(store: &MlOnnxStore,
@@ -4759,6 +5083,17 @@ fn ml_onnx_copy_data(data: &List<Float>) -> List<Float> {
 // error code; `detail` receives the offending name.
 
 // Closure batch 11 helpers for the CNN op subset.
+fn ml_onnx_copy_strings(data: &List<String>)
+        -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < data.len() {
+        out.push(data[i].slice(0, data[i].len()));
+        i = i + 1;
+    }
+    return out;
+}
+
 fn ml_onnx_attr_string(node: &MlOnnxNode, name: &String,
                        fallback: &String) -> String {
     var i = 0;
@@ -5322,6 +5657,1502 @@ fn ml_onnx_exec_sequence(store: &mut MlOnnxStore,
     return 0;
 }
 
+// ---- ONNX control flow + string tensors (batch 19) ----
+//
+// If / Loop (incl. scan outputs) / Scan over subgraph
+// attributes kept as raw GraphProto bytes. A subgraph
+// runs in a child store cloned from the parent, so it
+// captures outer tensors by name exactly as ONNX
+// specifies; its declared outputs are copied back
+// positionally. Loop-carried and Scan state may be
+// numeric or string tensors; scan outputs stack along
+// the scan axis (Loop: a new leading axis). Iteration
+// is capped at 1,000,000 as a safety bound (error 4).
+// String tensors support Identity, Concat, Gather,
+// Reshape, Transpose, Squeeze, Unsqueeze, Flatten,
+// Size, Shape, Equal and Cast to/from string. The
+// numeric store does not track element type, so a bool
+// tensor cast to string formats as 1/0, not true/false
+// (named remainder, shared with the numeric subset).
+
+fn ml_onnx_str_index(store: &MlOnnxStore,
+                     name: &String) -> Int {
+    var i = 0;
+    while i < store.str_names.len() {
+        if store.str_names[i] == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn ml_onnx_str_put(store: &mut MlOnnxStore,
+                   name: &String, shape: &List<Int>,
+                   data: &List<String>) -> Unit {
+    let at = ml_onnx_str_index(store, name);
+    if at >= 0 {
+        store.str_shapes[at] = ml_onnx_copy_shape(shape);
+        store.str_datas[at] = ml_onnx_copy_strings(data);
+    } else {
+        store.str_names.push(name.slice(0, name.len()));
+        store.str_shapes.push(ml_onnx_copy_shape(shape));
+        store.str_datas.push(ml_onnx_copy_strings(data));
+    }
+}
+
+fn ml_onnx_empty_store() -> MlOnnxStore {
+    return MlOnnxStore {
+        names: [], shapes: [], datas: [],
+        seq_names: [], seq_shapes: [], seq_datas: [],
+        str_names: [], str_shapes: [], str_datas: [],
+        ext_names: [], ext_contents: [] };
+}
+
+fn ml_onnx_clone_store(parent: &MlOnnxStore)
+        -> MlOnnxStore {
+    var store = ml_onnx_empty_store();
+    var i = 0;
+    while i < parent.names.len() {
+        ml_onnx_store_put(&mut store, &parent.names[i],
+            &parent.shapes[i], &parent.datas[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < parent.seq_names.len() {
+        ml_onnx_seq_put(&mut store, &parent.seq_names[i],
+            &parent.seq_shapes[i], &parent.seq_datas[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < parent.str_names.len() {
+        ml_onnx_str_put(&mut store, &parent.str_names[i],
+            &parent.str_shapes[i], &parent.str_datas[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < parent.ext_names.len() {
+        store.ext_names.push(parent.ext_names[i].slice(
+            0, parent.ext_names[i].len()));
+        store.ext_contents.push(
+            parent.ext_contents[i].slice(
+                0, parent.ext_contents[i].len()));
+        i = i + 1;
+    }
+    return store;
+}
+
+struct MlOnnxGraph {
+    ok: Bool,
+    error: Int,
+    nodes: List<MlOnnxNode>,
+    initializers: List<MlOnnxTensor>,
+    inputs: List<String>,
+    outputs: List<String>
+}
+
+fn ml_onnx_parse_graph(bytes: &String,
+                       ext_names: &List<String>,
+                       ext_contents: &List<String>)
+        -> MlOnnxGraph {
+    var error: List<Int> = [0];
+    var nodes: List<MlOnnxNode> = [];
+    var inits: List<MlOnnxTensor> = [];
+    var inputs: List<String> = [];
+    var outputs: List<String> = [];
+    var g = MlProtoReader {
+        data: bytes.slice(0, bytes.len()), pos: 0,
+        end: bytes.len(), ok: true };
+    while g.ok && g.pos < g.end {
+        let tag = ml_proto_varint(&mut g);
+        let field = tag >> 3;
+        let wire = tag & 7;
+        if field == 1 && wire == 2 {
+            var sub = ml_proto_sub(&mut g);
+            let node = ml_onnx_parse_node(
+                &mut sub, &mut error,
+                ext_names, ext_contents);
+            if !sub.ok { g.ok = false; }
+            nodes.push(node);
+        } else if field == 5 && wire == 2 {
+            var sub = ml_proto_sub(&mut g);
+            let tensor = ml_onnx_parse_tensor(
+                &mut sub, &mut error,
+                ext_names, ext_contents);
+            if !sub.ok { g.ok = false; }
+            inits.push(tensor);
+        } else if field == 15 && wire == 2 {
+            var sub = ml_proto_sub(&mut g);
+            let tensor = ml_onnx_parse_sparse_tensor(
+                &mut sub, &mut error,
+                ext_names, ext_contents);
+            if !sub.ok { g.ok = false; }
+            inits.push(tensor);
+        } else if field == 11 && wire == 2 {
+            var sub = ml_proto_sub(&mut g);
+            inputs.push(
+                ml_onnx_parse_value_info_name(&mut sub));
+            if !sub.ok { g.ok = false; }
+        } else if field == 12 && wire == 2 {
+            var sub = ml_proto_sub(&mut g);
+            outputs.push(
+                ml_onnx_parse_value_info_name(&mut sub));
+            if !sub.ok { g.ok = false; }
+        } else {
+            ml_proto_skip(&mut g, wire);
+        }
+    }
+    if !g.ok {
+        error[0] = 1;
+    }
+    return MlOnnxGraph {
+        ok: error[0] == 0, error: error[0],
+        nodes: nodes, initializers: inits,
+        inputs: inputs, outputs: outputs };
+}
+
+fn ml_onnx_run_graph(store: &mut MlOnnxStore,
+                     graph: &MlOnnxGraph,
+                     detail: &mut List<String>) -> Int {
+    var i = 0;
+    while i < graph.initializers.len() {
+        let init = graph.initializers[i];
+        if init.is_string {
+            ml_onnx_str_put(store, &init.name,
+                &init.shape, &init.strings);
+        } else {
+            ml_onnx_store_put(store, &init.name,
+                &init.shape, &init.data);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < graph.nodes.len() {
+        let code = ml_onnx_exec_node(
+            store, &graph.nodes[i], detail);
+        if code != 0 {
+            return code;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Copy one named value (numeric, string or sequence)
+// from a child store to the parent under a new name.
+fn ml_onnx_copy_value(child: &MlOnnxStore,
+                      parent: &mut MlOnnxStore,
+                      from: &String, to: &String,
+                      detail: &mut List<String>) -> Int {
+    let at = ml_onnx_store_index(child, from);
+    if at >= 0 {
+        ml_onnx_store_put(parent, to,
+            &child.shapes[at], &child.datas[at]);
+        return 0;
+    }
+    let sat = ml_onnx_str_index(child, from);
+    if sat >= 0 {
+        ml_onnx_str_put(parent, to,
+            &child.str_shapes[sat],
+            &child.str_datas[sat]);
+        return 0;
+    }
+    let qat = ml_onnx_seq_index(child, from);
+    if qat >= 0 {
+        ml_onnx_seq_put(parent, to,
+            &child.seq_shapes[qat],
+            &child.seq_datas[qat]);
+        return 0;
+    }
+    detail[0] = from.slice(0, from.len());
+    return 2;
+}
+
+fn ml_onnx_subgraph_index(node: &MlOnnxNode,
+                          name: &String) -> Int {
+    var i = 0;
+    while i < node.sub_names.len() {
+        if node.sub_names[i] == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn ml_onnx_int_to_string(n: Int) -> String {
+    if n == 0 {
+        return "0";
+    }
+    var v = n;
+    var sign = "";
+    if v < 0 {
+        sign = "-";
+        v = 0 - v;
+    }
+    var digits = "";
+    while v > 0 {
+        digits = byte_string(48 + v % 10) + digits;
+        v = v / 10;
+    }
+    return sign + digits;
+}
+
+// Decimal formatting for Cast-to-string: integers exact,
+// fractions to 10 decimal places with trailing zeros
+// trimmed (a runtime's exact float formatting may
+// differ in the last digits; named remainder).
+fn ml_onnx_float_to_string(x: Float) -> String {
+    if x != x {
+        return "nan";
+    }
+    if x > 1.0e308 {
+        return "inf";
+    }
+    if x < 0.0 - 1.0e308 {
+        return "-inf";
+    }
+    let whole = toInt(x);
+    if toFloat(whole) == x
+            && x < 9007199254740992.0
+            && x > 0.0 - 9007199254740992.0 {
+        return ml_onnx_int_to_string(whole);
+    }
+    var sign = "";
+    var v = x;
+    if v < 0.0 {
+        sign = "-";
+        v = 0.0 - v;
+    }
+    let int_part = toInt(v);
+    var frac = v - toFloat(int_part);
+    var digits = "";
+    var i = 0;
+    while i < 10 {
+        frac = frac * 10.0;
+        let d = toInt(frac);
+        digits = digits + byte_string(48 + d);
+        frac = frac - toFloat(d);
+        i = i + 1;
+    }
+    while digits.len() > 0
+            && digits.byte_at(digits.len() - 1) == 48 {
+        digits = digits.slice(0, digits.len() - 1);
+    }
+    if digits.len() == 0 {
+        return sign + ml_onnx_int_to_string(int_part);
+    }
+    return sign + ml_onnx_int_to_string(int_part)
+        + "." + digits;
+}
+
+// Parse a decimal float/int string for Cast-from-string.
+// ok[0] is set false on any malformed input.
+fn ml_onnx_parse_float_string(s: &String,
+                              ok: &mut List<Bool>)
+        -> Float {
+    var i = 0;
+    var sign = 1.0;
+    if i < s.len() && s.byte_at(i) == 45 {
+        sign = 0.0 - 1.0;
+        i = i + 1;
+    } else if i < s.len() && s.byte_at(i) == 43 {
+        i = i + 1;
+    }
+    var value = 0.0;
+    var seen_digit = false;
+    while i < s.len() && s.byte_at(i) >= 48
+            && s.byte_at(i) <= 57 {
+        value = value * 10.0
+            + toFloat(s.byte_at(i) - 48);
+        seen_digit = true;
+        i = i + 1;
+    }
+    if i < s.len() && s.byte_at(i) == 46 {
+        i = i + 1;
+        var place = 0.1;
+        while i < s.len() && s.byte_at(i) >= 48
+                && s.byte_at(i) <= 57 {
+            value = value
+                + toFloat(s.byte_at(i) - 48) * place;
+            place = place / 10.0;
+            seen_digit = true;
+            i = i + 1;
+        }
+    }
+    if i < s.len()
+            && (s.byte_at(i) == 101
+                || s.byte_at(i) == 69) {
+        i = i + 1;
+        var exp_sign = 1;
+        if i < s.len() && s.byte_at(i) == 45 {
+            exp_sign = 0 - 1;
+            i = i + 1;
+        } else if i < s.len() && s.byte_at(i) == 43 {
+            i = i + 1;
+        }
+        var exp = 0;
+        var seen_exp = false;
+        while i < s.len() && s.byte_at(i) >= 48
+                && s.byte_at(i) <= 57 {
+            exp = exp * 10 + s.byte_at(i) - 48;
+            seen_exp = true;
+            i = i + 1;
+        }
+        if !seen_exp {
+            ok[0] = false;
+            return 0.0;
+        }
+        var scale = 1.0;
+        var e = 0;
+        while e < exp {
+            scale = scale * 10.0;
+            e = e + 1;
+        }
+        if exp_sign > 0 {
+            value = value * scale;
+        } else {
+            value = value / scale;
+        }
+    }
+    if !seen_digit || i != s.len() {
+        ok[0] = false;
+        return 0.0;
+    }
+    ok[0] = true;
+    return sign * value;
+}
+
+// Stack per-iteration values (all same shape/kind) into
+// one tensor with a new axis inserted at `axis`;
+// direction 1 reverses iteration order.
+fn ml_onnx_stack_values(store: &mut MlOnnxStore,
+                        name: &String, kind: Int,
+                        shapes: &List<List<Int>>,
+                        datas: &List<List<Float>>,
+                        strdatas: &List<List<String>>,
+                        axis: Int, direction: Int,
+                        detail: &mut List<String>)
+        -> Int {
+    if shapes.len() == 0 {
+        detail[0] = name.slice(0, name.len());
+        return 4;
+    }
+    let inner = ml_onnx_copy_shape(&shapes[0]);
+    var ax = axis;
+    if ax < 0 {
+        ax = ax + inner.len() + 1;
+    }
+    if ax < 0 || ax > inner.len() {
+        detail[0] = name.slice(0, name.len());
+        return 4;
+    }
+    var out_shape: List<Int> = [];
+    var d = 0;
+    while d <= inner.len() {
+        if d == ax {
+            out_shape.push(shapes.len());
+        }
+        if d < inner.len() {
+            out_shape.push(inner[d]);
+        }
+        d = d + 1;
+    }
+    let total = ml_onnx_numel(&out_shape);
+    var out_data: List<Float> = [];
+    var out_strings: List<String> = [];
+    var idx = 0;
+    while idx < total {
+        let coords = ml_onnx_coords(idx, &out_shape);
+        var iter = coords[ax];
+        if direction == 1 {
+            iter = shapes.len() - 1 - iter;
+        }
+        var inner_coords: List<Int> = [];
+        d = 0;
+        while d < coords.len() {
+            if d != ax {
+                inner_coords.push(coords[d]);
+            }
+            d = d + 1;
+        }
+        let off = ml_onnx_offset(&inner_coords, &inner);
+        if kind == 1 {
+            out_strings.push(strdatas[iter][off].slice(
+                0, strdatas[iter][off].len()));
+        } else {
+            out_data.push(datas[iter][off]);
+        }
+        idx = idx + 1;
+    }
+    if kind == 1 {
+        ml_onnx_str_put(store, name, &out_shape,
+            &out_strings);
+    } else {
+        ml_onnx_store_put(store, name, &out_shape,
+            &out_data);
+    }
+    return 0;
+}
+
+// One slice along `axis` at `index`, axis removed.
+fn ml_onnx_slice_axis(shape: &List<Int>,
+                      data: &List<Float>,
+                      strdata: &List<String>, kind: Int,
+                      axis: Int, index: Int,
+                      out_shape: &mut List<Int>,
+                      out_data: &mut List<Float>,
+                      out_strings: &mut List<String>)
+        -> Unit {
+    var d = 0;
+    while d < shape.len() {
+        if d != axis {
+            out_shape.push(shape[d]);
+        }
+        d = d + 1;
+    }
+    let total = ml_onnx_numel(out_shape);
+    var idx = 0;
+    while idx < total {
+        let coords = ml_onnx_coords(idx, out_shape);
+        var full: List<Int> = [];
+        d = 0;
+        var src = 0;
+        while d < shape.len() {
+            if d == axis {
+                full.push(index);
+            } else {
+                full.push(coords[src]);
+                src = src + 1;
+            }
+            d = d + 1;
+        }
+        let off = ml_onnx_offset(&full, shape);
+        if kind == 1 {
+            out_strings.push(
+                strdata[off].slice(0, strdata[off].len()));
+        } else {
+            out_data.push(data[off]);
+        }
+        idx = idx + 1;
+    }
+}
+
+// Read a state value by name from a store into parallel
+// kind/shape/data/strdata lists at position `at`.
+fn ml_onnx_read_state(store: &MlOnnxStore,
+                       name: &String, at: Int,
+                       kinds: &mut List<Int>,
+                       shapes: &mut List<List<Int>>,
+                       datas: &mut List<List<Float>>,
+                       strdatas: &mut List<List<String>>,
+                       detail: &mut List<String>)
+        -> Int {
+    let idx = ml_onnx_store_index(store, name);
+    if idx >= 0 {
+        kinds[at] = 0;
+        shapes[at] = ml_onnx_copy_shape(
+            &store.shapes[idx]);
+        datas[at] = ml_onnx_copy_data(&store.datas[idx]);
+        return 0;
+    }
+    let sidx = ml_onnx_str_index(store, name);
+    if sidx >= 0 {
+        kinds[at] = 1;
+        shapes[at] = ml_onnx_copy_shape(
+            &store.str_shapes[sidx]);
+        strdatas[at] = ml_onnx_copy_strings(
+            &store.str_datas[sidx]);
+        return 0;
+    }
+    detail[0] = name.slice(0, name.len());
+    return 2;
+}
+
+fn ml_onnx_write_state(store: &mut MlOnnxStore,
+                       name: &String, at: Int,
+                       kinds: &List<Int>,
+                       shapes: &List<List<Int>>,
+                       datas: &List<List<Float>>,
+                       strdatas: &List<List<String>>)
+        -> Unit {
+    if kinds[at] == 1 {
+        ml_onnx_str_put(store, name, &shapes[at],
+            &strdatas[at]);
+    } else {
+        ml_onnx_store_put(store, name, &shapes[at],
+            &datas[at]);
+    }
+}
+
+// Returns -1 when the op is not a string-tensor op (or
+// its first input is numeric and it is not Cast-to-
+// string), else the usual run error code.
+fn ml_onnx_exec_string(store: &mut MlOnnxStore,
+                       node: &MlOnnxNode,
+                       detail: &mut List<String>) -> Int {
+    let op = node.op.slice(0, node.op.len());
+    if node.inputs.len() == 0
+            || node.inputs[0].len() == 0 {
+        return 0 - 1;
+    }
+    let sat = ml_onnx_str_index(store, &node.inputs[0]);
+    let to = ml_onnx_attr_int(node, &"to", 0 - 1);
+    if sat < 0 {
+        if op == "Cast" && to == 8 {
+            let at = ml_onnx_store_index(
+                store, &node.inputs[0]);
+            if at < 0 {
+                detail[0] = node.inputs[0].slice(
+                    0, node.inputs[0].len());
+                return 2;
+            }
+            var out: List<String> = [];
+            var i = 0;
+            while i < store.datas[at].len() {
+                out.push(ml_onnx_float_to_string(
+                    store.datas[at][i]));
+                i = i + 1;
+            }
+            let cast_shape = ml_onnx_copy_shape(
+                &store.shapes[at]);
+            ml_onnx_str_put(store, &node.outputs[0],
+                &cast_shape, &out);
+            return 0;
+        }
+        return 0 - 1;
+    }
+    let a_shape = ml_onnx_copy_shape(
+        &store.str_shapes[sat]);
+    let a_data = ml_onnx_copy_strings(
+        &store.str_datas[sat]);
+    if op == "Identity" {
+        ml_onnx_str_put(store, &node.outputs[0],
+            &a_shape, &a_data);
+        return 0;
+    }
+    if op == "Size" {
+        var shape: List<Int> = [];
+        var data: List<Float> = [
+            toFloat(ml_onnx_numel(&a_shape))];
+        ml_onnx_store_put(store, &node.outputs[0],
+            &shape, &data);
+        return 0;
+    }
+    if op == "Shape" {
+        var shape: List<Int> = [a_shape.len()];
+        var data: List<Float> = [];
+        var i = 0;
+        while i < a_shape.len() {
+            data.push(toFloat(a_shape[i]));
+            i = i + 1;
+        }
+        ml_onnx_store_put(store, &node.outputs[0],
+            &shape, &data);
+        return 0;
+    }
+    if op == "Cast" {
+        if to == 8 {
+            ml_onnx_str_put(store, &node.outputs[0],
+                &a_shape, &a_data);
+            return 0;
+        }
+        if to != 1 && to != 6 && to != 7 && to != 9
+                && to != 11 {
+            detail[0] = op.slice(0, op.len());
+            return 5;
+        }
+        var out: List<Float> = [];
+        var i = 0;
+        while i < a_data.len() {
+            var ok: List<Bool> = [false];
+            var v = 0.0;
+            if a_data[i] == "true" {
+                v = 1.0;
+                ok[0] = true;
+            } else if a_data[i] == "false" {
+                v = 0.0;
+                ok[0] = true;
+            } else {
+                v = ml_onnx_parse_float_string(
+                    &a_data[i], &mut ok);
+            }
+            if !ok[0] {
+                detail[0] = a_data[i].slice(
+                    0, a_data[i].len());
+                return 4;
+            }
+            if to == 6 || to == 7 {
+                v = toFloat(toInt(v));
+            }
+            if to == 9 {
+                if v != 0.0 { v = 1.0; } else { v = 0.0; }
+            }
+            out.push(v);
+            i = i + 1;
+        }
+        ml_onnx_store_put(store, &node.outputs[0],
+            &a_shape, &out);
+        return 0;
+    }
+    if op == "Concat" {
+        var axis = ml_onnx_attr_int(node, &"axis", 0);
+        if axis < 0 {
+            axis = axis + a_shape.len();
+        }
+        if axis < 0 || axis >= a_shape.len() {
+            detail[0] = op.slice(0, op.len());
+            return 4;
+        }
+        var shapes: List<List<Int>> = [
+            ml_onnx_copy_shape(&a_shape)];
+        var datas: List<List<String>> = [
+            ml_onnx_copy_strings(&a_data)];
+        var total_axis = a_shape[axis];
+        var i = 1;
+        while i < node.inputs.len() {
+            let at = ml_onnx_str_index(
+                store, &node.inputs[i]);
+            if at < 0 {
+                detail[0] = node.inputs[i].slice(
+                    0, node.inputs[i].len());
+                return 2;
+            }
+            let shape = ml_onnx_copy_shape(
+                &store.str_shapes[at]);
+            if shape.len() != a_shape.len() {
+                detail[0] = op.slice(0, op.len());
+                return 4;
+            }
+            var d = 0;
+            while d < shape.len() {
+                if d != axis && shape[d] != a_shape[d] {
+                    detail[0] = op.slice(0, op.len());
+                    return 4;
+                }
+                d = d + 1;
+            }
+            total_axis = total_axis + shape[axis];
+            shapes.push(shape);
+            datas.push(ml_onnx_copy_strings(
+                &store.str_datas[at]));
+            i = i + 1;
+        }
+        var out_shape = ml_onnx_copy_shape(&a_shape);
+        out_shape[axis] = total_axis;
+        var out: List<String> = [];
+        let total = ml_onnx_numel(&out_shape);
+        var idx = 0;
+        while idx < total {
+            let coords = ml_onnx_coords(idx, &out_shape);
+            var which = 0;
+            var base = 0;
+            while which < shapes.len()
+                    && coords[axis] >= base
+                        + shapes[which][axis] {
+                base = base + shapes[which][axis];
+                which = which + 1;
+            }
+            var inner = ml_onnx_copy_shape(&coords);
+            inner[axis] = coords[axis] - base;
+            let off = ml_onnx_offset(
+                &inner, &shapes[which]);
+            out.push(datas[which][off].slice(
+                0, datas[which][off].len()));
+            idx = idx + 1;
+        }
+        ml_onnx_str_put(store, &node.outputs[0],
+            &out_shape, &out);
+        return 0;
+    }
+    if op == "Gather" {
+        if node.inputs.len() < 2 {
+            detail[0] = op.slice(0, op.len());
+            return 2;
+        }
+        let iat = ml_onnx_store_index(
+            store, &node.inputs[1]);
+        if iat < 0 {
+            detail[0] = node.inputs[1].slice(
+                0, node.inputs[1].len());
+            return 2;
+        }
+        var axis = ml_onnx_attr_int(node, &"axis", 0);
+        if axis < 0 {
+            axis = axis + a_shape.len();
+        }
+        if axis < 0 || axis >= a_shape.len() {
+            detail[0] = op.slice(0, op.len());
+            return 4;
+        }
+        let idx_shape = ml_onnx_copy_shape(
+            &store.shapes[iat]);
+        let idx_data = ml_onnx_copy_data(
+            &store.datas[iat]);
+        var out_shape: List<Int> = [];
+        var d = 0;
+        while d < axis {
+            out_shape.push(a_shape[d]);
+            d = d + 1;
+        }
+        d = 0;
+        while d < idx_shape.len() {
+            out_shape.push(idx_shape[d]);
+            d = d + 1;
+        }
+        d = axis + 1;
+        while d < a_shape.len() {
+            out_shape.push(a_shape[d]);
+            d = d + 1;
+        }
+        var out: List<String> = [];
+        let total = ml_onnx_numel(&out_shape);
+        var idx = 0;
+        while idx < total {
+            let coords = ml_onnx_coords(idx, &out_shape);
+            var idx_coords: List<Int> = [];
+            d = 0;
+            while d < idx_shape.len() {
+                idx_coords.push(coords[axis + d]);
+                d = d + 1;
+            }
+            var pick = toInt(idx_data[
+                ml_onnx_offset(&idx_coords, &idx_shape)]);
+            if pick < 0 {
+                pick = pick + a_shape[axis];
+            }
+            if pick < 0 || pick >= a_shape[axis] {
+                detail[0] = op.slice(0, op.len());
+                return 4;
+            }
+            var full: List<Int> = [];
+            d = 0;
+            while d < a_shape.len() {
+                if d < axis {
+                    full.push(coords[d]);
+                } else if d == axis {
+                    full.push(pick);
+                } else {
+                    full.push(coords[d - 1
+                        + idx_shape.len()]);
+                }
+                d = d + 1;
+            }
+            let off = ml_onnx_offset(&full, &a_shape);
+            out.push(a_data[off].slice(
+                0, a_data[off].len()));
+            idx = idx + 1;
+        }
+        ml_onnx_str_put(store, &node.outputs[0],
+            &out_shape, &out);
+        return 0;
+    }
+    if op == "Reshape" || op == "Flatten" {
+        var wanted: List<Int> = [];
+        if op == "Flatten" {
+            var axis = ml_onnx_attr_int(node, &"axis", 1);
+            if axis < 0 {
+                axis = axis + a_shape.len();
+            }
+            var left = 1;
+            var right = 1;
+            var d = 0;
+            while d < a_shape.len() {
+                if d < axis {
+                    left = left * a_shape[d];
+                } else {
+                    right = right * a_shape[d];
+                }
+                d = d + 1;
+            }
+            wanted.push(left);
+            wanted.push(right);
+        } else {
+            if node.inputs.len() < 2 {
+                detail[0] = op.slice(0, op.len());
+                return 2;
+            }
+            let at = ml_onnx_store_index(
+                store, &node.inputs[1]);
+            if at < 0 {
+                detail[0] = node.inputs[1].slice(
+                    0, node.inputs[1].len());
+                return 2;
+            }
+            var i = 0;
+            while i < store.datas[at].len() {
+                wanted.push(toInt(store.datas[at][i]));
+                i = i + 1;
+            }
+        }
+        let numel = ml_onnx_numel(&a_shape);
+        var known = 1;
+        var infer = 0 - 1;
+        var i = 0;
+        while i < wanted.len() {
+            if wanted[i] == 0 - 1 {
+                if infer >= 0 {
+                    detail[0] = op.slice(0, op.len());
+                    return 4;
+                }
+                infer = i;
+            } else if wanted[i] == 0 {
+                if i >= a_shape.len() {
+                    detail[0] = op.slice(0, op.len());
+                    return 4;
+                }
+                wanted[i] = a_shape[i];
+                known = known * wanted[i];
+            } else {
+                known = known * wanted[i];
+            }
+            i = i + 1;
+        }
+        if infer >= 0 {
+            if known == 0 || numel % known != 0 {
+                detail[0] = op.slice(0, op.len());
+                return 4;
+            }
+            wanted[infer] = numel / known;
+        } else if known != numel {
+            detail[0] = op.slice(0, op.len());
+            return 4;
+        }
+        ml_onnx_str_put(store, &node.outputs[0],
+            &wanted, &a_data);
+        return 0;
+    }
+    if op == "Transpose" {
+        var perm = ml_onnx_attr_ints(node, &"perm");
+        if perm.len() == 0 {
+            var d = a_shape.len() - 1;
+            while d >= 0 {
+                perm.push(d);
+                d = d - 1;
+            }
+        }
+        if perm.len() != a_shape.len() {
+            detail[0] = op.slice(0, op.len());
+            return 4;
+        }
+        var out_shape: List<Int> = [];
+        var d = 0;
+        while d < perm.len() {
+            if perm[d] < 0 || perm[d] >= a_shape.len() {
+                detail[0] = op.slice(0, op.len());
+                return 4;
+            }
+            out_shape.push(a_shape[perm[d]]);
+            d = d + 1;
+        }
+        var out: List<String> = [];
+        let total = ml_onnx_numel(&out_shape);
+        var idx = 0;
+        while idx < total {
+            let coords = ml_onnx_coords(idx, &out_shape);
+            var full: List<Int> = [];
+            d = 0;
+            while d < a_shape.len() {
+                full.push(0);
+                d = d + 1;
+            }
+            d = 0;
+            while d < perm.len() {
+                full[perm[d]] = coords[d];
+                d = d + 1;
+            }
+            let off = ml_onnx_offset(&full, &a_shape);
+            out.push(a_data[off].slice(
+                0, a_data[off].len()));
+            idx = idx + 1;
+        }
+        ml_onnx_str_put(store, &node.outputs[0],
+            &out_shape, &out);
+        return 0;
+    }
+    if op == "Squeeze" || op == "Unsqueeze" {
+        var axes = ml_onnx_attr_ints(node, &"axes");
+        if axes.len() == 0 && node.inputs.len() > 1
+                && node.inputs[1].len() > 0 {
+            let at = ml_onnx_store_index(
+                store, &node.inputs[1]);
+            if at < 0 {
+                detail[0] = node.inputs[1].slice(
+                    0, node.inputs[1].len());
+                return 2;
+            }
+            var i = 0;
+            while i < store.datas[at].len() {
+                axes.push(toInt(store.datas[at][i]));
+                i = i + 1;
+            }
+        }
+        var out_shape: List<Int> = [];
+        if op == "Squeeze" {
+            var d = 0;
+            while d < a_shape.len() {
+                var drop = false;
+                if axes.len() == 0 {
+                    drop = a_shape[d] == 1;
+                } else {
+                    var i = 0;
+                    while i < axes.len() {
+                        var ax = axes[i];
+                        if ax < 0 {
+                            ax = ax + a_shape.len();
+                        }
+                        if ax == d {
+                            drop = true;
+                        }
+                        i = i + 1;
+                    }
+                }
+                if drop && a_shape[d] != 1 {
+                    detail[0] = op.slice(0, op.len());
+                    return 4;
+                }
+                if !drop {
+                    out_shape.push(a_shape[d]);
+                }
+                d = d + 1;
+            }
+        } else {
+            let rank = a_shape.len() + axes.len();
+            var d = 0;
+            var src = 0;
+            while d < rank {
+                var insert = false;
+                var i = 0;
+                while i < axes.len() {
+                    var ax = axes[i];
+                    if ax < 0 {
+                        ax = ax + rank;
+                    }
+                    if ax == d {
+                        insert = true;
+                    }
+                    i = i + 1;
+                }
+                if insert {
+                    out_shape.push(1);
+                } else {
+                    if src >= a_shape.len() {
+                        detail[0] = op.slice(0, op.len());
+                        return 4;
+                    }
+                    out_shape.push(a_shape[src]);
+                    src = src + 1;
+                }
+                d = d + 1;
+            }
+        }
+        ml_onnx_str_put(store, &node.outputs[0],
+            &out_shape, &a_data);
+        return 0;
+    }
+    if op == "Equal" {
+        if node.inputs.len() < 2 {
+            detail[0] = op.slice(0, op.len());
+            return 2;
+        }
+        let bat = ml_onnx_str_index(
+            store, &node.inputs[1]);
+        if bat < 0 {
+            detail[0] = node.inputs[1].slice(
+                0, node.inputs[1].len());
+            return 2;
+        }
+        let b_shape = ml_onnx_copy_shape(
+            &store.str_shapes[bat]);
+        let b_data = ml_onnx_copy_strings(
+            &store.str_datas[bat]);
+        let out_shape = ml_onnx_broadcast_shape(
+            &a_shape, &b_shape);
+        if out_shape.len() == 1 && out_shape[0] < 0 {
+            detail[0] = op.slice(0, op.len());
+            return 4;
+        }
+        var out: List<Float> = [];
+        let total = ml_onnx_numel(&out_shape);
+        var idx = 0;
+        while idx < total {
+            let x = a_data[ml_onnx_broadcast_offset(
+                idx, &out_shape, &a_shape)];
+            let y = b_data[ml_onnx_broadcast_offset(
+                idx, &out_shape, &b_shape)];
+            if x == y {
+                out.push(1.0);
+            } else {
+                out.push(0.0);
+            }
+            idx = idx + 1;
+        }
+        ml_onnx_store_put(store, &node.outputs[0],
+            &out_shape, &out);
+        return 0;
+    }
+    detail[0] = op.slice(0, op.len());
+    return 3;
+}
+
+// Returns -1 when the op is not If/Loop/Scan.
+fn ml_onnx_exec_control(store: &mut MlOnnxStore,
+                        node: &MlOnnxNode,
+                        detail: &mut List<String>)
+        -> Int {
+    let op = node.op.slice(0, node.op.len());
+    if op == "If" {
+        if node.inputs.len() < 1 {
+            detail[0] = op.slice(0, op.len());
+            return 2;
+        }
+        let cat = ml_onnx_store_index(
+            store, &node.inputs[0]);
+        if cat < 0 || store.datas[cat].len() != 1 {
+            detail[0] = node.inputs[0].slice(
+                0, node.inputs[0].len());
+            return 2;
+        }
+        var branch = "else_branch";
+        if store.datas[cat][0] != 0.0 {
+            branch = "then_branch";
+        }
+        let at = ml_onnx_subgraph_index(node, &branch);
+        if at < 0 {
+            detail[0] = branch.slice(0, branch.len());
+            return 5;
+        }
+        let graph = ml_onnx_parse_graph(
+            &node.sub_bytes[at], &store.ext_names,
+            &store.ext_contents);
+        if !graph.ok {
+            detail[0] = branch.slice(0, branch.len());
+            return 3;
+        }
+        if graph.outputs.len() != node.outputs.len() {
+            detail[0] = op.slice(0, op.len());
+            return 4;
+        }
+        var child = ml_onnx_clone_store(store);
+        let code = ml_onnx_run_graph(
+            &mut child, &graph, detail);
+        if code != 0 {
+            return code;
+        }
+        var i = 0;
+        while i < node.outputs.len() {
+            let copied = ml_onnx_copy_value(
+                &child, store, &graph.outputs[i],
+                &node.outputs[i], detail);
+            if copied != 0 {
+                return copied;
+            }
+            i = i + 1;
+        }
+        return 0;
+    }
+    if op == "Loop" {
+        let at = ml_onnx_subgraph_index(node, &"body");
+        if at < 0 || node.inputs.len() < 2 {
+            detail[0] = op.slice(0, op.len());
+            return 5;
+        }
+        let graph = ml_onnx_parse_graph(
+            &node.sub_bytes[at], &store.ext_names,
+            &store.ext_contents);
+        if !graph.ok {
+            detail[0] = op.slice(0, op.len());
+            return 3;
+        }
+        let state_count = node.inputs.len() - 2;
+        if graph.inputs.len() != state_count + 2
+                || graph.outputs.len() < state_count + 1
+                || node.outputs.len()
+                    != graph.outputs.len() - 1 {
+            detail[0] = op.slice(0, op.len());
+            return 4;
+        }
+        var max_trip = 1000000;
+        if node.inputs[0].len() > 0 {
+            let mat = ml_onnx_store_index(
+                store, &node.inputs[0]);
+            if mat < 0 || store.datas[mat].len() != 1 {
+                detail[0] = node.inputs[0].slice(
+                    0, node.inputs[0].len());
+                return 2;
+            }
+            max_trip = toInt(store.datas[mat][0]);
+            if max_trip > 1000000 {
+                max_trip = 1000000;
+            }
+        }
+        var cond = true;
+        if node.inputs[1].len() > 0 {
+            let cat = ml_onnx_store_index(
+                store, &node.inputs[1]);
+            if cat < 0 || store.datas[cat].len() != 1 {
+                detail[0] = node.inputs[1].slice(
+                    0, node.inputs[1].len());
+                return 2;
+            }
+            cond = store.datas[cat][0] != 0.0;
+        }
+        var kinds: List<Int> = [];
+        var shapes: List<List<Int>> = [];
+        var datas: List<List<Float>> = [];
+        var strdatas: List<List<String>> = [];
+        var i = 0;
+        while i < state_count {
+            kinds.push(0);
+            shapes.push([]);
+            datas.push([]);
+            strdatas.push([]);
+            let code = ml_onnx_read_state(
+                store, &node.inputs[i + 2], i,
+                &mut kinds, &mut shapes, &mut datas,
+                &mut strdatas, detail);
+            if code != 0 {
+                return code;
+            }
+            i = i + 1;
+        }
+        let scan_count = graph.outputs.len()
+            - 1 - state_count;
+        var scan_kinds: List<Int> = [];
+        var scan_shapes: List<List<List<Int>>> = [];
+        var scan_datas: List<List<List<Float>>> = [];
+        var scan_strs: List<List<List<String>>> = [];
+        i = 0;
+        while i < scan_count {
+            scan_kinds.push(0);
+            scan_shapes.push([]);
+            scan_datas.push([]);
+            scan_strs.push([]);
+            i = i + 1;
+        }
+        var iter = 0;
+        while cond && iter < max_trip {
+            var child = ml_onnx_clone_store(store);
+            var scalar: List<Int> = [];
+            var iter_data: List<Float> = [
+                toFloat(iter)];
+            ml_onnx_store_put(&mut child,
+                &graph.inputs[0], &scalar, &iter_data);
+            var cond_data: List<Float> = [0.0];
+            if cond {
+                cond_data[0] = 1.0;
+            }
+            ml_onnx_store_put(&mut child,
+                &graph.inputs[1], &scalar, &cond_data);
+            i = 0;
+            while i < state_count {
+                ml_onnx_write_state(&mut child,
+                    &graph.inputs[i + 2], i, &kinds,
+                    &shapes, &datas, &strdatas);
+                i = i + 1;
+            }
+            let code = ml_onnx_run_graph(
+                &mut child, &graph, detail);
+            if code != 0 {
+                return code;
+            }
+            let cat = ml_onnx_store_index(
+                &child, &graph.outputs[0]);
+            if cat < 0 || child.datas[cat].len() != 1 {
+                detail[0] = graph.outputs[0].slice(
+                    0, graph.outputs[0].len());
+                return 2;
+            }
+            cond = child.datas[cat][0] != 0.0;
+            i = 0;
+            while i < state_count {
+                let read = ml_onnx_read_state(
+                    &child, &graph.outputs[i + 1], i,
+                    &mut kinds, &mut shapes, &mut datas,
+                    &mut strdatas, detail);
+                if read != 0 {
+                    return read;
+                }
+                i = i + 1;
+            }
+            i = 0;
+            while i < scan_count {
+                var one_kind: List<Int> = [0];
+                var one_shape: List<List<Int>> = [[]];
+                var one_data: List<List<Float>> = [[]];
+                var one_str: List<List<String>> = [[]];
+                let read = ml_onnx_read_state(
+                    &child,
+                    &graph.outputs[1 + state_count + i],
+                    0, &mut one_kind, &mut one_shape,
+                    &mut one_data, &mut one_str, detail);
+                if read != 0 {
+                    return read;
+                }
+                scan_kinds[i] = one_kind[0];
+                scan_shapes[i].push(one_shape[0]);
+                scan_datas[i].push(one_data[0]);
+                scan_strs[i].push(one_str[0]);
+                i = i + 1;
+            }
+            iter = iter + 1;
+        }
+        if cond && iter >= 1000000 {
+            detail[0] = op.slice(0, op.len());
+            return 4;
+        }
+        i = 0;
+        while i < state_count {
+            ml_onnx_write_state(store,
+                &node.outputs[i], i, &kinds, &shapes,
+                &datas, &strdatas);
+            i = i + 1;
+        }
+        i = 0;
+        while i < scan_count {
+            if scan_shapes[i].len() == 0 {
+                detail[0] = op.slice(0, op.len());
+                return 4;
+            }
+            let code = ml_onnx_stack_values(store,
+                &node.outputs[state_count + i],
+                scan_kinds[i], &scan_shapes[i],
+                &scan_datas[i], &scan_strs[i], 0, 0,
+                detail);
+            if code != 0 {
+                return code;
+            }
+            i = i + 1;
+        }
+        return 0;
+    }
+    if op == "Scan" {
+        let at = ml_onnx_subgraph_index(node, &"body");
+        let num_scan = ml_onnx_attr_int(
+            node, &"num_scan_inputs", 0 - 1);
+        if at < 0 || num_scan <= 0
+                || node.inputs.len() < num_scan {
+            detail[0] = op.slice(0, op.len());
+            return 5;
+        }
+        let graph = ml_onnx_parse_graph(
+            &node.sub_bytes[at], &store.ext_names,
+            &store.ext_contents);
+        if !graph.ok {
+            detail[0] = op.slice(0, op.len());
+            return 3;
+        }
+        let state_count = node.inputs.len() - num_scan;
+        if graph.inputs.len() != node.inputs.len()
+                || graph.outputs.len()
+                    != node.outputs.len()
+                || graph.outputs.len() < state_count {
+            detail[0] = op.slice(0, op.len());
+            return 4;
+        }
+        var axes = ml_onnx_attr_ints(
+            node, &"scan_input_axes");
+        if axes.len() == 0 {
+            axes = ml_onnx_attr_ints(node, &"axes");
+        }
+        var directions = ml_onnx_attr_ints(
+            node, &"scan_input_directions");
+        if directions.len() == 0 {
+            directions = ml_onnx_attr_ints(
+                node, &"directions");
+        }
+        let out_axes = ml_onnx_attr_ints(
+            node, &"scan_output_axes");
+        let out_directions = ml_onnx_attr_ints(
+            node, &"scan_output_directions");
+        var kinds: List<Int> = [];
+        var shapes: List<List<Int>> = [];
+        var datas: List<List<Float>> = [];
+        var strdatas: List<List<String>> = [];
+        var i = 0;
+        while i < state_count {
+            kinds.push(0);
+            shapes.push([]);
+            datas.push([]);
+            strdatas.push([]);
+            let code = ml_onnx_read_state(
+                store, &node.inputs[i], i,
+                &mut kinds, &mut shapes, &mut datas,
+                &mut strdatas, detail);
+            if code != 0 {
+                return code;
+            }
+            i = i + 1;
+        }
+        var scan_kinds: List<Int> = [];
+        var scan_shapes_in: List<List<Int>> = [];
+        var scan_datas_in: List<List<Float>> = [];
+        var scan_strs_in: List<List<String>> = [];
+        var scan_axes: List<Int> = [];
+        var trip = 0 - 1;
+        i = 0;
+        while i < num_scan {
+            scan_kinds.push(0);
+            scan_shapes_in.push([]);
+            scan_datas_in.push([]);
+            scan_strs_in.push([]);
+            let code = ml_onnx_read_state(
+                store, &node.inputs[state_count + i], i,
+                &mut scan_kinds, &mut scan_shapes_in,
+                &mut scan_datas_in, &mut scan_strs_in,
+                detail);
+            if code != 0 {
+                return code;
+            }
+            var axis = 0;
+            if i < axes.len() {
+                axis = axes[i];
+            }
+            if axis < 0 {
+                axis = axis + scan_shapes_in[i].len();
+            }
+            if axis < 0
+                    || axis >= scan_shapes_in[i].len() {
+                detail[0] = op.slice(0, op.len());
+                return 4;
+            }
+            scan_axes.push(axis);
+            if trip < 0 {
+                trip = scan_shapes_in[i][axis];
+            } else if scan_shapes_in[i][axis] != trip {
+                detail[0] = op.slice(0, op.len());
+                return 4;
+            }
+            i = i + 1;
+        }
+        let scan_out_count = graph.outputs.len()
+            - state_count;
+        var out_kinds: List<Int> = [];
+        var out_shapes: List<List<List<Int>>> = [];
+        var out_datas: List<List<List<Float>>> = [];
+        var out_strs: List<List<List<String>>> = [];
+        i = 0;
+        while i < scan_out_count {
+            out_kinds.push(0);
+            out_shapes.push([]);
+            out_datas.push([]);
+            out_strs.push([]);
+            i = i + 1;
+        }
+        var iter = 0;
+        while iter < trip {
+            var child = ml_onnx_clone_store(store);
+            i = 0;
+            while i < state_count {
+                ml_onnx_write_state(&mut child,
+                    &graph.inputs[i], i, &kinds,
+                    &shapes, &datas, &strdatas);
+                i = i + 1;
+            }
+            i = 0;
+            while i < num_scan {
+                var direction = 0;
+                if i < directions.len() {
+                    direction = directions[i];
+                }
+                var index = iter;
+                if direction == 1 {
+                    index = trip - 1 - iter;
+                }
+                var slice_shape: List<Int> = [];
+                var slice_data: List<Float> = [];
+                var slice_strs: List<String> = [];
+                ml_onnx_slice_axis(
+                    &scan_shapes_in[i],
+                    &scan_datas_in[i],
+                    &scan_strs_in[i], scan_kinds[i],
+                    scan_axes[i], index,
+                    &mut slice_shape, &mut slice_data,
+                    &mut slice_strs);
+                var one_kind: List<Int> = [
+                    scan_kinds[i]];
+                var one_shape: List<List<Int>> = [
+                    slice_shape];
+                var one_data: List<List<Float>> = [
+                    slice_data];
+                var one_str: List<List<String>> = [
+                    slice_strs];
+                ml_onnx_write_state(&mut child,
+                    &graph.inputs[state_count + i], 0,
+                    &one_kind, &one_shape, &one_data,
+                    &one_str);
+                i = i + 1;
+            }
+            let code = ml_onnx_run_graph(
+                &mut child, &graph, detail);
+            if code != 0 {
+                return code;
+            }
+            i = 0;
+            while i < state_count {
+                let read = ml_onnx_read_state(
+                    &child, &graph.outputs[i], i,
+                    &mut kinds, &mut shapes, &mut datas,
+                    &mut strdatas, detail);
+                if read != 0 {
+                    return read;
+                }
+                i = i + 1;
+            }
+            i = 0;
+            while i < scan_out_count {
+                var one_kind: List<Int> = [0];
+                var one_shape: List<List<Int>> = [[]];
+                var one_data: List<List<Float>> = [[]];
+                var one_str: List<List<String>> = [[]];
+                let read = ml_onnx_read_state(
+                    &child,
+                    &graph.outputs[state_count + i], 0,
+                    &mut one_kind, &mut one_shape,
+                    &mut one_data, &mut one_str, detail);
+                if read != 0 {
+                    return read;
+                }
+                out_kinds[i] = one_kind[0];
+                out_shapes[i].push(one_shape[0]);
+                out_datas[i].push(one_data[0]);
+                out_strs[i].push(one_str[0]);
+                i = i + 1;
+            }
+            iter = iter + 1;
+        }
+        i = 0;
+        while i < state_count {
+            ml_onnx_write_state(store,
+                &node.outputs[i], i, &kinds, &shapes,
+                &datas, &strdatas);
+            i = i + 1;
+        }
+        i = 0;
+        while i < scan_out_count {
+            var axis = 0;
+            if i < out_axes.len() {
+                axis = out_axes[i];
+            }
+            var direction = 0;
+            if i < out_directions.len() {
+                direction = out_directions[i];
+            }
+            let code = ml_onnx_stack_values(store,
+                &node.outputs[state_count + i],
+                out_kinds[i], &out_shapes[i],
+                &out_datas[i], &out_strs[i], axis,
+                direction, detail);
+            if code != 0 {
+                return code;
+            }
+            i = i + 1;
+        }
+        return 0;
+    }
+    return 0 - 1;
+}
+
 fn ml_onnx_exec_node(store: &mut MlOnnxStore,
                      node: &MlOnnxNode,
                      detail: &mut List<String>) -> Int {
@@ -5337,17 +7168,89 @@ fn ml_onnx_exec_node(store: &mut MlOnnxStore,
     // Constant needs no input tensor.
     if op == "Constant" {
         if !node.has_const {
+            // Batch 20: value_float / value_int /
+            // value_string and the plural forms
+            // (value_floats / value_ints /
+            // value_strings), per the Constant spec.
+            if ml_onnx_has_attr(node, &"value_float") {
+                ml_onnx_store_put(store, &node.outputs[0],
+                    &[], &[ml_onnx_attr_float(
+                        node, &"value_float", 0.0)]);
+                return 0;
+            }
+            if ml_onnx_has_attr(node, &"value_int") {
+                ml_onnx_store_put(store, &node.outputs[0],
+                    &[], &[toFloat(ml_onnx_attr_int(
+                        node, &"value_int", 0))]);
+                return 0;
+            }
+            if ml_onnx_has_attr(node, &"value_string") {
+                ml_onnx_str_put(store, &node.outputs[0],
+                    &[], &[ml_onnx_attr_string(
+                        node, &"value_string", &"")]);
+                return 0;
+            }
+            var ai = 0;
+            while ai < node.attr_names.len() {
+                if node.attr_names[ai] == "value_floats"
+                        && node.attr_kinds[ai] == 3 {
+                    ml_onnx_store_put(
+                        store, &node.outputs[0],
+                        &[node.attr_float_lists[ai].len()],
+                        &node.attr_float_lists[ai]);
+                    return 0;
+                }
+                if node.attr_names[ai] == "value_ints"
+                        && node.attr_kinds[ai] == 2 {
+                    var vals: List<Float> = [];
+                    var vi2 = 0;
+                    while vi2
+                            < node.attr_int_lists[ai].len() {
+                        vals.push(toFloat(
+                            node.attr_int_lists[ai][vi2]));
+                        vi2 = vi2 + 1;
+                    }
+                    ml_onnx_store_put(
+                        store, &node.outputs[0],
+                        &[vals.len()], &vals);
+                    return 0;
+                }
+                if node.attr_names[ai] == "value_strings"
+                        && node.attr_kinds[ai] == 5 {
+                    ml_onnx_str_put(
+                        store, &node.outputs[0],
+                        &[node.attr_string_lists[ai].len()],
+                        &node.attr_string_lists[ai]);
+                    return 0;
+                }
+                ai = ai + 1;
+            }
             detail[0] = op.slice(0, op.len());
             return 5;
         }
-        ml_onnx_store_put(store, &node.outputs[0],
-            &node.const_shape, &node.const_data);
+        if node.const_is_string {
+            ml_onnx_str_put(store, &node.outputs[0],
+                &node.const_shape, &node.const_strings);
+        } else {
+            ml_onnx_store_put(store, &node.outputs[0],
+                &node.const_shape, &node.const_data);
+        }
         return 0;
     }
     let seq_code = ml_onnx_exec_sequence(
         store, node, detail);
     if seq_code >= 0 {
         return seq_code;
+    }
+    let control_code = ml_onnx_exec_control(
+        store, node, detail);
+    if control_code >= 0 {
+        return control_code;
+    }
+    let string_code = ml_onnx_exec_string(
+        store, node, detail);
+    if string_code >= 0 {
+        return string_code;
     }
     // Resolve inputs ("" means an omitted optional input).
     var in_idx: List<Int> = [];
@@ -5415,7 +7318,10 @@ fn ml_onnx_exec_node(store: &mut MlOnnxStore,
             i = i + 1;
         }
     } else if op == "Add" || op == "Sub" || op == "Mul"
-        || op == "Div" {
+        || op == "Div" || op == "Less" || op == "Greater"
+        || op == "Equal" || op == "LessOrEqual"
+        || op == "GreaterOrEqual" || op == "And"
+        || op == "Or" || op == "Xor" {
         if in_idx.len() < 2 || in_idx[1] < 0 {
             detail[0] = op.slice(0, op.len());
             return 2;
@@ -5448,7 +7354,78 @@ fn ml_onnx_exec_node(store: &mut MlOnnxStore,
                 }
                 v = x / y;
             }
+            // Batch 19 comparison/logical ops (bool
+            // results as 1.0/0.0, broadcasting as Add).
+            if op == "Less" && x < y { v = 1.0; }
+            if op == "Greater" && x > y { v = 1.0; }
+            if op == "Equal" && x == y { v = 1.0; }
+            if op == "LessOrEqual" && x <= y { v = 1.0; }
+            if op == "GreaterOrEqual" && x >= y {
+                v = 1.0;
+            }
+            if op == "And" && x != 0.0 && y != 0.0 {
+                v = 1.0;
+            }
+            if op == "Or" && (x != 0.0 || y != 0.0) {
+                v = 1.0;
+            }
+            if op == "Xor" && (x != 0.0) != (y != 0.0) {
+                v = 1.0;
+            }
             out_data.push(v);
+            i = i + 1;
+        }
+    } else if op == "Not" {
+        out_shape = ml_onnx_copy_shape(&a_shape);
+        i = 0;
+        while i < a_data.len() {
+            if a_data[i] == 0.0 {
+                out_data.push(1.0);
+            } else {
+                out_data.push(0.0);
+            }
+            i = i + 1;
+        }
+    } else if op == "Where" {
+        if in_idx.len() < 3 || in_idx[1] < 0
+                || in_idx[2] < 0 {
+            detail[0] = op.slice(0, op.len());
+            return 2;
+        }
+        let b_shape = ml_onnx_copy_shape(
+            &store.shapes[in_idx[1]]);
+        let b_data = ml_onnx_copy_data(
+            &store.datas[in_idx[1]]);
+        let c_shape = ml_onnx_copy_shape(
+            &store.shapes[in_idx[2]]);
+        let c_data = ml_onnx_copy_data(
+            &store.datas[in_idx[2]]);
+        out_shape = ml_onnx_broadcast_shape(
+            &a_shape, &b_shape);
+        if out_shape.len() == 1 && out_shape[0] < 0 {
+            detail[0] = op.slice(0, op.len());
+            return 4;
+        }
+        out_shape = ml_onnx_broadcast_shape(
+            &out_shape, &c_shape);
+        if out_shape.len() == 1 && out_shape[0] < 0 {
+            detail[0] = op.slice(0, op.len());
+            return 4;
+        }
+        let n = ml_onnx_numel(&out_shape);
+        i = 0;
+        while i < n {
+            let cond = a_data[ml_onnx_broadcast_offset(
+                i, &out_shape, &a_shape)];
+            if cond != 0.0 {
+                out_data.push(b_data[
+                    ml_onnx_broadcast_offset(
+                        i, &out_shape, &b_shape)]);
+            } else {
+                out_data.push(c_data[
+                    ml_onnx_broadcast_offset(
+                        i, &out_shape, &c_shape)]);
+            }
             i = i + 1;
         }
     } else if op == "MatMul" {
@@ -9005,6 +10982,37 @@ fn ml_onnx_run_output(model: &MlOnnxModel,
                       datas: &List<List<Float>>,
                       wanted: &String)
         -> MlOnnxResult {
+    var no_names: List<String> = [];
+    var no_shapes: List<List<Int>> = [];
+    var no_datas: List<List<String>> = [];
+    return ml_onnx_run_full(model, names, shapes, datas,
+        &no_names, &no_shapes, &no_datas, wanted);
+}
+
+// Batch 19: run with string-tensor inputs as well; the
+// result carries strings/is_string when the wanted (or
+// first) graph output is a string tensor.
+fn ml_onnx_run_with_strings(
+        model: &MlOnnxModel, names: &List<String>,
+        shapes: &List<List<Int>>,
+        datas: &List<List<Float>>,
+        str_names: &List<String>,
+        str_shapes: &List<List<Int>>,
+        str_datas: &List<List<String>>,
+        wanted: &String) -> MlOnnxResult {
+    return ml_onnx_run_full(model, names, shapes, datas,
+        str_names, str_shapes, str_datas, wanted);
+}
+
+fn ml_onnx_run_full(model: &MlOnnxModel,
+                    names: &List<String>,
+                    shapes: &List<List<Int>>,
+                    datas: &List<List<Float>>,
+                    str_names: &List<String>,
+                    str_shapes: &List<List<Int>>,
+                    str_datas: &List<List<String>>,
+                    wanted: &String)
+        -> MlOnnxResult {
     if !model.ok {
         return ml_onnx_bad_result(1, &"model");
     }
@@ -9012,14 +11020,43 @@ fn ml_onnx_run_output(model: &MlOnnxModel,
         || names.len() != datas.len() {
         return ml_onnx_bad_result(4, &"inputs");
     }
-    var store = MlOnnxStore {
-        names: [], shapes: [], datas: [], seq_names: [], seq_shapes: [], seq_datas: [] };
+    var store = ml_onnx_empty_store();
+    var ei = 0;
+    while ei < model.ext_names.len() {
+        store.ext_names.push(model.ext_names[ei].slice(
+            0, model.ext_names[ei].len()));
+        ei = ei + 1;
+    }
+    ei = 0;
+    while ei < model.ext_contents.len() {
+        store.ext_contents.push(
+            model.ext_contents[ei].slice(
+                0, model.ext_contents[ei].len()));
+        ei = ei + 1;
+    }
     var i = 0;
     while i < model.initializers.len() {
-        ml_onnx_store_put(&mut store,
-            &model.initializers[i].name,
-            &model.initializers[i].shape,
-            &model.initializers[i].data);
+        if model.initializers[i].is_string {
+            ml_onnx_str_put(&mut store,
+                &model.initializers[i].name,
+                &model.initializers[i].shape,
+                &model.initializers[i].strings);
+        } else {
+            ml_onnx_store_put(&mut store,
+                &model.initializers[i].name,
+                &model.initializers[i].shape,
+                &model.initializers[i].data);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < str_names.len() {
+        if str_datas[i].len()
+                != ml_onnx_numel(&str_shapes[i]) {
+            return ml_onnx_bad_result(4, &str_names[i]);
+        }
+        ml_onnx_str_put(&mut store, &str_names[i],
+            &str_shapes[i], &str_datas[i]);
         i = i + 1;
     }
     i = 0;
@@ -9053,14 +11090,29 @@ fn ml_onnx_run_output(model: &MlOnnxModel,
         }
     }
     let at = ml_onnx_store_index(&store, &output_name);
-    if at < 0 {
-        return ml_onnx_bad_result(2, &output_name);
+    if at >= 0 {
+        var no_strings: List<String> = [];
+        return MlOnnxResult {
+            ok: true, error: 0, detail: "",
+            output_name: output_name.slice(0, output_name.len()),
+            shape: ml_onnx_copy_shape(&store.shapes[at]),
+            data: ml_onnx_copy_data(&store.datas[at]),
+            strings: no_strings, is_string: false };
     }
-    return MlOnnxResult {
-        ok: true, error: 0, detail: "",
-        output_name: output_name,
-        shape: ml_onnx_copy_shape(&store.shapes[at]),
-        data: ml_onnx_copy_data(&store.datas[at]) };
+    let sat = ml_onnx_str_index(&store, &output_name);
+    if sat >= 0 {
+        var no_data: List<Float> = [];
+        return MlOnnxResult {
+            ok: true, error: 0, detail: "",
+            output_name: output_name.slice(0, output_name.len()),
+            shape: ml_onnx_copy_shape(
+                &store.str_shapes[sat]),
+            data: no_data,
+            strings: ml_onnx_copy_strings(
+                &store.str_datas[sat]),
+            is_string: true };
+    }
+    return ml_onnx_bad_result(2, &output_name);
 }
 
 fn ml_onnx_run(model: &MlOnnxModel, input_name: &String,
