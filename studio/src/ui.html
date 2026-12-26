@@ -103,6 +103,11 @@
     <button data-add="progress">تقدم</button>
     <button data-add="textfield">حقل نص</button>
     <button id="designer-delete">حذف المحدد</button>
+    <button id="designer-undo" title="تراجع">تراجع</button>
+    <button id="designer-redo" title="إعادة">إعادة</button>
+    <button id="designer-save" title="حفظ التصميم JSON">حفظ التصميم</button>
+    <button id="designer-load" title="تحميل تصميم JSON">تحميل تصميم</button>
+    <input id="designer-file" type="file" accept="application/json,.json" hidden>
     <button id="designer-generate" class="primary">توليد كود YEV</button>
   </div>
   <div id="designer-body">
@@ -116,6 +121,8 @@
       <label>الارتفاع <input id="dp-h" type="number" dir="ltr"></label>
       <label>القيمة <input id="dp-value" type="number" min="0" max="100" dir="ltr"></label>
       <label><input id="dp-checked" type="checkbox"> مُعلّم</label>
+      <label>الأب <input id="dp-parent" dir="ltr" placeholder="panel name / فارغ"></label>
+      <div id="designer-preview" dir="ltr" aria-label="معاينة حية"></div>
     </div>
   </div>
 </section>
@@ -133,6 +140,7 @@
   .dw.textfield { background: #fff; }
   .dw.selected { outline: 2px solid #f59e0b; }
   #designer-props { display: flex; flex-direction: column; gap: 8px; font-size: 13px; color: #93a4c4; }
+  #designer-preview { font-size: 12px; white-space: pre-wrap; max-width: 320px; }
   #designer-props input { background: #0b101c; color: #e6ebf5; border: 1px solid #263354;
     border-radius: 6px; padding: 4px 8px; }
 </style>
@@ -706,90 +714,194 @@ fetch("/api/health", { headers: authHeaders() }).then(r => r.json()).then(data =
 </script>
 <script>
 "use strict";
-// Visual designer: flat widget list on a canvas; panels in
-// the generated code parent the widgets placed after them
-// only when nested via the JSON tree — here every widget is
-// top-level with absolute geometry, exactly what std/ui
-// renders. Generation is server-side (/api/design) so the
-// code is produced by the same tested codegen.
-const designWidgets = [];
-let designSelected = -1;
+// Visual designer: nested widget tree on a canvas. Every
+// edit is one validated operation against the server-side
+// designer session decision layer (/api/designer), which
+// owns the tree, undo/redo history, save/load shape, and
+// the live-preview flattening (absolute coordinates
+// through panel parents). Adding a widget while a panel
+// is selected nests it inside that panel.
+let designSession = null;
+let designWidgets = [];
+let designPreview = [];
+let designSelected = "";
 let designCounter = 0;
 const designCanvas = document.getElementById("designer-canvas");
+function findDesignWidget(widgets, name) {
+  for (const w of widgets) {
+    if (w.name === name) return w;
+    const found = findDesignWidget(w.children || [], name);
+    if (found) return found;
+  }
+  return null;
+}
+function parentOfDesignWidget(widgets, name, parent) {
+  for (const w of widgets) {
+    if (w.name === name) return parent || "";
+    const found = parentOfDesignWidget(w.children || [], name, w.name);
+    if (found !== null) return found;
+  }
+  return null;
+}
+async function designOp(op) {
+  try {
+    const r = await fetch("/api/designer", { method: "POST",
+      headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
+      body: JSON.stringify({ session: designSession, op }) });
+    const data = await r.json();
+    if (!data.ok) { setStatus("خطأ في التصميم: " + (data.error || r.status), "err"); return null; }
+    designSession = data.session;
+    designWidgets = data.design.widgets;
+    designPreview = data.preview.widgets;
+    document.getElementById("designer-undo").disabled = !data.can_undo;
+    document.getElementById("designer-redo").disabled = !data.can_redo;
+    renderDesign();
+    return data;
+  } catch (err) { setStatus("خطأ في الاتصال بالخادم", "err"); return null; }
+}
 function renderDesign() {
   designCanvas.innerHTML = "";
-  designWidgets.forEach((w, i) => {
-    const el = document.createElement("div");
-    el.className = "dw " + w.kind + (i === designSelected ? " selected" : "");
-    el.style.left = w.x + "px"; el.style.top = w.y + "px";
-    el.style.width = w.w + "px"; el.style.height = w.h + "px";
-    el.textContent = w.kind === "checkbox" ? (w.checked ? "☑ " : "☐ ") + w.text
-      : (w.kind === "slider" || w.kind === "progress") ? w.name + " " + w.value + "%"
-      : w.text || w.name;
-    el.addEventListener("pointerdown", ev => {
-      designSelected = i; syncDesignProps(); renderDesign();
-      const dx = ev.clientX - w.x, dy = ev.clientY - w.y;
-      const move = e2 => { w.x = Math.max(0, e2.clientX - dx); w.y = Math.max(0, e2.clientY - dy); syncDesignProps(); renderDesign(); };
-      const up = () => { removeEventListener("pointermove", move); removeEventListener("pointerup", up); };
-      addEventListener("pointermove", move); addEventListener("pointerup", up);
-    });
-    designCanvas.appendChild(el);
-  });
+  const renderInto = (widgets, host) => {
+    for (const w of widgets) {
+      const el = document.createElement("div");
+      el.className = "dw " + w.kind + (w.name === designSelected ? " selected" : "");
+      el.style.left = w.x + "px"; el.style.top = w.y + "px";
+      el.style.width = w.w + "px"; el.style.height = w.h + "px";
+      el.textContent = w.kind === "checkbox" ? (w.checked ? "☑ " : "☐ ") + w.text
+        : (w.kind === "slider" || w.kind === "progress") ? w.name + " " + w.value + "%"
+        : w.text || w.name;
+      el.addEventListener("pointerdown", ev => {
+        ev.stopPropagation();
+        designSelected = w.name; syncDesignProps(); renderDesign();
+        const dx = ev.clientX - w.x, dy = ev.clientY - w.y;
+        let moved = false;
+        const move = e2 => { moved = true;
+          w.x = Math.max(0, e2.clientX - dx); w.y = Math.max(0, e2.clientY - dy);
+          syncDesignProps(); renderDesign(); };
+        const up = () => { removeEventListener("pointermove", move); removeEventListener("pointerup", up);
+          if (moved) designOp({ op: "set", name: w.name, props: { x: w.x, y: w.y } }); };
+        addEventListener("pointermove", move); addEventListener("pointerup", up);
+      });
+      host.appendChild(el);
+      renderInto(w.children || [], el);
+    }
+  };
+  renderInto(designWidgets, designCanvas);
+  const preview = document.getElementById("designer-preview");
+  preview.textContent = designPreview.map(r =>
+    "  ".repeat(r.depth) + r.name + " (" + r.kind + ") @ " + r.x + "," + r.y +
+    (r.parent ? " in " + r.parent : "")).join("\n");
 }
 function syncDesignProps() {
-  const w = designWidgets[designSelected];
+  const w = findDesignWidget(designWidgets, designSelected);
   const set = (id, v) => { document.getElementById(id).value = v; };
   if (!w) return;
   set("dp-name", w.name); set("dp-text", w.text); set("dp-x", w.x); set("dp-y", w.y);
   set("dp-w", w.w); set("dp-h", w.h); set("dp-value", w.value);
+  set("dp-parent", parentOfDesignWidget(designWidgets, w.name, "") || "");
   document.getElementById("dp-checked").checked = !!w.checked;
 }
-for (const [id, key, numeric] of [["dp-name","name",0],["dp-text","text",0],["dp-x","x",1],
-    ["dp-y","y",1],["dp-w","w",1],["dp-h","h",1],["dp-value","value",1]]) {
-  document.getElementById(id).addEventListener("input", ev => {
-    const w = designWidgets[designSelected]; if (!w) return;
-    w[key] = numeric ? (parseInt(ev.target.value, 10) || 0) : ev.target.value;
-    renderDesign();
-  });
+let designPropTimer = null;
+function queueDesignProps() {
+  clearTimeout(designPropTimer);
+  designPropTimer = setTimeout(async () => {
+    const w = findDesignWidget(designWidgets, designSelected);
+    if (!w) return;
+    const get = id => document.getElementById(id).value;
+    const num = id => parseInt(get(id), 10) || 0;
+    const oldName = w.name;
+    const data = await designOp({ op: "set", name: oldName, props: {
+      name: get("dp-name") || oldName, text: get("dp-text"),
+      x: num("dp-x"), y: num("dp-y"), w: Math.max(1, num("dp-w")),
+      h: Math.max(1, num("dp-h")), value: num("dp-value"),
+      checked: document.getElementById("dp-checked").checked } });
+    if (data) {
+      designSelected = get("dp-name") || oldName;
+      const parent = get("dp-parent").trim();
+      if (parent !== (parentOfDesignWidget(designWidgets, designSelected, "") || "")) {
+        await designOp({ op: "reparent", name: designSelected,
+          parent: parent || null });
+      }
+      syncDesignProps(); renderDesign();
+    }
+  }, 300);
 }
-document.getElementById("dp-checked").addEventListener("change", ev => {
-  const w = designWidgets[designSelected]; if (w) { w.checked = ev.target.checked; renderDesign(); }
-});
+for (const id of ["dp-name","dp-text","dp-x","dp-y","dp-w","dp-h","dp-value","dp-parent"]) {
+  document.getElementById(id).addEventListener("input", queueDesignProps);
+}
+document.getElementById("dp-checked").addEventListener("change", queueDesignProps);
 document.querySelectorAll("[data-add]").forEach(btn => {
-  btn.addEventListener("click", () => {
+  btn.addEventListener("click", async () => {
     const kind = btn.getAttribute("data-add");
     designCounter += 1;
-    designWidgets.push({ kind, name: kind + designCounter, text: kind,
-      x: 16 + (designCounter % 5) * 24, y: 16 + (designCounter % 5) * 24,
+    const selected = findDesignWidget(designWidgets, designSelected);
+    const parent = selected && selected.kind === "panel" ? selected.name : null;
+    const name = kind + designCounter;
+    const data = await designOp({ op: "add", parent, widget: {
+      kind, name, text: kind,
+      x: parent ? 12 : 16 + (designCounter % 5) * 24,
+      y: parent ? 12 + (designCounter % 5) * 24 : 16 + (designCounter % 5) * 24,
       w: kind === "panel" ? 320 : 160, h: kind === "panel" ? 200 : 36,
-      value: 50, checked: false, children: [] });
-    designSelected = designWidgets.length - 1;
-    syncDesignProps(); renderDesign();
+      value: 50, checked: false, children: [] } });
+    if (data) { designSelected = name; syncDesignProps(); renderDesign(); }
   });
 });
-document.getElementById("designer-delete").addEventListener("click", () => {
-  if (designSelected >= 0) { designWidgets.splice(designSelected, 1); designSelected = -1; renderDesign(); }
+document.getElementById("designer-delete").addEventListener("click", async () => {
+  if (designSelected) {
+    const data = await designOp({ op: "delete", name: designSelected });
+    if (data) { designSelected = ""; renderDesign(); }
+  }
+});
+document.getElementById("designer-undo").addEventListener("click", async () => {
+  if (await designOp({ op: "undo" })) { syncDesignProps(); renderDesign(); }
+});
+document.getElementById("designer-redo").addEventListener("click", async () => {
+  if (await designOp({ op: "redo" })) { syncDesignProps(); renderDesign(); }
+});
+document.getElementById("designer-save").addEventListener("click", () => {
+  const saved = JSON.stringify(designSession ||
+    { design: { width: 640, height: 480, widgets: designWidgets }, undo: [], redo: [] }, null, 2);
+  try { localStorage.setItem("yev-designer-session", saved); } catch (err) {}
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([saved], { type: "application/json" }));
+  a.download = "yev-design.json";
+  a.click();
+  URL.revokeObjectURL(a.href);
+  setStatus("تم حفظ التصميم", "ok");
+});
+document.getElementById("designer-load").addEventListener("click", () => {
+  document.getElementById("designer-file").click();
+});
+document.getElementById("designer-file").addEventListener("change", async ev => {
+  const file = ev.target.files[0];
+  if (!file) return;
+  try {
+    const parsed = JSON.parse(await file.text());
+    const design = parsed.design || parsed;
+    const data = await designOp({ op: "load", design });
+    if (data) { designSelected = ""; renderDesign(); setStatus("تم تحميل التصميم", "ok"); }
+  } catch (err) { setStatus("ملف تصميم غير صالح", "err"); }
+  ev.target.value = "";
 });
 document.getElementById("designer-generate").addEventListener("click", async () => {
-  const design = { width: 640, height: 480, widgets: designWidgets };
-  try {
-    const r = await fetch("/api/design", { method: "POST",
-      headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
-      body: JSON.stringify(design) });
-    const data = await r.json();
-    if (data.ok) {
-      const editor = document.getElementById("editor");
-      editor.value = data.source;
-      editor.dispatchEvent(new Event("input"));
-      setStatus("تم توليد الكود من المصمم — احفظه في جذر المشروع حتى يعمل استيراد std/ui.yev", "ok");
-    } else {
-      setStatus("خطأ في التصميم: " + (data.error || r.status), "err");
-    }
-  } catch (err) { setStatus("خطأ في الاتصال بالخادم", "err"); }
+  const data = await designOp(null);
+  if (data) {
+    const editor = document.getElementById("editor");
+    editor.value = data.source;
+    editor.dispatchEvent(new Event("input"));
+    setStatus("تم توليد الكود من المصمم — احفظه في جذر المشروع حتى يعمل استيراد std/ui.yev", "ok");
+  }
 });
-document.getElementById("btn-designer").addEventListener("click", () => {
+document.getElementById("btn-designer").addEventListener("click", async () => {
   const panel = document.getElementById("designer");
   panel.hidden = !panel.hidden;
+  if (!panel.hidden && !designSession) {
+    try {
+      const saved = localStorage.getItem("yev-designer-session");
+      if (saved) designSession = JSON.parse(saved);
+    } catch (err) {}
+    await designOp(null);
+  }
   if (!panel.hidden) renderDesign();
 });
 </script>
