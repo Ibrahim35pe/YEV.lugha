@@ -1,0 +1,85 @@
+// Outside-developer trial for closure batch 11 track A
+// (stages 2/7): SOF11 with DAC conditioning bounds, the
+// hierarchical DCT encoder, and progressive arithmetic
+// with restart intervals. LSP generic receiver inference,
+// attributed code lens and on-type indent are exercised
+// over JSON-RPC in scripts/check_closure11_jpeg.py.
+import "../std/media.yev";
+
+fn main() -> Int {
+    var samples: List<Int> = [];
+    var y = 0;
+    while y < 29 {
+        var x = 0;
+        while x < 37 {
+            samples.push(40 + x * 3 + y * 2);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    // SOF11 lossless arithmetic with DAC bounds L=2, U=5.
+    let dac = media_jpeg_encode_lossless_arith_planes_dac(
+        37, 29, 1, 8, 4, 0, 0, &samples, 2, 5);
+    match media_jpeg_decode_result(&dac) {
+        Ok(img) => {
+            var bad = 0;
+            var i = 0;
+            while i < samples.len() {
+                if img.plane_samples[i] != samples[i] {
+                    bad = bad + 1;
+                }
+                i = i + 1;
+            }
+            println("sof11-dac bytes " + to_string(dac.len())
+                + " mismatches " + to_string(bad));
+        },
+        Err(e) => { println("sof11-dac error " + e); },
+    };
+    // Hierarchical DCT: half-resolution base frame, EXP,
+    // differential frame.
+    let hier = media_jpeg_encode_hierarchical_dct_planes(
+        37, 29, 1, 8, false, 90, &samples);
+    match media_jpeg_decode_result(&hier) {
+        Ok(img) => {
+            var max_diff = 0;
+            var i = 0;
+            while i < samples.len() {
+                var d = img.plane_samples[i] - samples[i];
+                if d < 0 {
+                    d = 0 - d;
+                }
+                if d > max_diff {
+                    max_diff = d;
+                }
+                i = i + 1;
+            }
+            println("hierarchical-dct bytes " + to_string(hier.len())
+                + " maxdiff " + to_string(max_diff));
+        },
+        Err(e) => { println("hierarchical-dct error " + e); },
+    };
+    // Progressive arithmetic (SOF10) with restart markers
+    // every 2 MCUs.
+    let prog = media_jpeg_encode_progressive_arithmetic_planes_restart(
+        37, 29, 1, 8, 90, &samples, 2);
+    match media_jpeg_decode_result(&prog) {
+        Ok(img) => {
+            var max_diff = 0;
+            var i = 0;
+            while i < samples.len() {
+                var d = img.plane_samples[i] - samples[i];
+                if d < 0 {
+                    d = 0 - d;
+                }
+                if d > max_diff {
+                    max_diff = d;
+                }
+                i = i + 1;
+            }
+            println("sof10-restart bytes " + to_string(prog.len())
+                + " maxdiff " + to_string(max_diff));
+        },
+        Err(e) => { println("sof10-restart error " + e); },
+    };
+    return 0;
+}
