@@ -25,9 +25,16 @@
 //!
 //! Boundaries (documented in docs/deepen8-debugger.md): free
 //! functions only (methods, generic, async and
-//! reference-returning functions are reported as skipped);
-//! statements inside expression-position blocks/match arms/
-//! closures get no line event; values render for scalars,
+//! reference-returning functions are reported as skipped).
+//! Closure11: `set` also works on parameters (shadowed by
+//! mutable copies in the instrumented body, since YEV
+//! parameters are immutable) and on scalar/String fields
+//! of mutable struct locals (`set p.x 5`), and statements
+//! inside match arms, closures and expression-position
+//! blocks get line events, so stepping enters them
+//! (async closures are not instrumented: their body runs
+//! on another thread and must not read the debugger's
+//! stdin). Values render for scalars,
 //! String, Char, List<scalar>, Option<scalar>, tuples of
 //! renderable elements and structs one field level deep —
 //! anything else renders as `<Type>` rather than a fake value.
@@ -499,7 +506,15 @@ impl Ctx {
                 ),
                 then: Block {
                     stmts: vec![Stmt::Assign {
-                        place: name_expr(span, &var.name),
+                        // `p.x` assigns the field; a plain
+                        // name assigns the local/parameter.
+                        place: match var.name.split_once('.') {
+                            Some((base, field)) => expr(
+                                span,
+                                ExprKind::Field(Box::new(name_expr(span, base)), field.to_string()),
+                            ),
+                            None => name_expr(span, &var.name),
+                        },
                         value,
                         span,
                         compound: None,
@@ -719,6 +734,17 @@ impl Ctx {
                 }
                 Some(TypeExpr::Tuple(ts, span))
             }
+            // Closure11: match/block/if values infer from
+            // their tails so locals bound from them render
+            // (and are settable) instead of showing `?`.
+            ExprKind::Match(_, arms) => arms.iter().find_map(|arm| match &arm.body {
+                ArmBody::Expr(body) => self.infer(body, scope),
+                ArmBody::Block(block) => {
+                    block.tail.as_ref().and_then(|tail| self.infer(tail, scope))
+                }
+            }),
+            ExprKind::Block(block) => block.tail.as_ref().and_then(|tail| self.infer(tail, scope)),
+            ExprKind::If(_, then, _) => then.tail.as_ref().and_then(|tail| self.infer(tail, scope)),
             ExprKind::Try(inner) => match self.infer(inner, scope)? {
                 TypeExpr::Result(ok, _, _) => Some(*ok),
                 TypeExpr::Option(t, _) => Some(*t),
@@ -754,15 +780,40 @@ fn visible_vars(scope: &[Vec<VarInfo>]) -> Vec<VarInfo> {
     out
 }
 
-fn settable_vars(scope: &[Vec<VarInfo>]) -> Vec<VarInfo> {
-    visible_vars(scope)
-        .into_iter()
-        .filter(|v| {
-            v.mutable
-                && matches!(&v.ty, Some(TypeExpr::Named(n, _))
-                    if matches!(n.as_str(), "Int" | "Float" | "Bool" | "String"))
-        })
-        .collect()
+fn is_settable_ty(ty: &Option<TypeExpr>) -> bool {
+    matches!(ty, Some(TypeExpr::Named(n, _))
+        if matches!(n.as_str(), "Int" | "Float" | "Bool" | "String"))
+}
+
+impl Ctx {
+    /// Mutable scalar/String locals and parameters, plus
+    /// (closure11) scalar/String fields of mutable struct
+    /// locals as `name.field` entries.
+    fn settable_vars(&self, scope: &[Vec<VarInfo>]) -> Vec<VarInfo> {
+        let mut out: Vec<VarInfo> = Vec::new();
+        for var in visible_vars(scope) {
+            if !var.mutable {
+                continue;
+            }
+            if is_settable_ty(&var.ty) {
+                out.push(var.clone());
+            }
+            if let Some(TypeExpr::Named(struct_name, _)) = &var.ty {
+                if let Some(fields) = self.structs.get(struct_name) {
+                    for (field, field_ty) in fields {
+                        if is_settable_ty(&Some(field_ty.clone())) {
+                            out.push(VarInfo {
+                                name: format!("{}.{field}", var.name),
+                                ty: Some(field_ty.clone()),
+                                mutable: true,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
 }
 
 fn stmt_span(stmt: &Stmt) -> Span {
@@ -841,7 +892,7 @@ impl Ctx {
             }
             let vars = visible_vars(scope);
             stmts.push(self.marker_stmt(span, LINE_MARKER, "line", fn_name, line, file_idx, &vars));
-            let settable = settable_vars(scope);
+            let settable = self.settable_vars(scope);
             if !settable.is_empty() {
                 let entry = self
                     .settable
@@ -892,9 +943,13 @@ impl Ctx {
                 _ => {}
             }
         }
+        let tail = block
+            .tail
+            .as_ref()
+            .map(|tail| Box::new(self.instrument_expr(tail, fn_name, file_idx, scope)));
         let out = Block {
             stmts,
-            tail: block.tail.clone(),
+            tail,
             span: block.span,
         };
         scope.pop();
@@ -915,7 +970,7 @@ impl Ctx {
                 els,
                 span,
             } => Stmt::If {
-                cond: cond.clone(),
+                cond: self.instrument_expr(cond, fn_name, file_idx, scope),
                 then: self.instrument_block(then, fn_name, file_idx, scope),
                 els: els.as_ref().map(|e| {
                     Box::new(match &**e {
@@ -951,7 +1006,7 @@ impl Ctx {
                 is_loop: false,
                 invariants: Vec::new(),
                 variant: None,
-                cond: cond.clone(),
+                cond: self.instrument_expr(cond, fn_name, file_idx, scope),
                 body: self.instrument_block(body, fn_name, file_idx, scope),
                 span: *span,
                 label: label.clone(),
@@ -978,8 +1033,8 @@ impl Ctx {
                     variant: None,
                     name: name.clone(),
                     span: *span,
-                    from: from.clone(),
-                    to: to.clone(),
+                    from: self.instrument_expr(from, fn_name, file_idx, scope),
+                    to: self.instrument_expr(to, fn_name, file_idx, scope),
                     inclusive: *inclusive,
                     body,
                     label: label.clone(),
@@ -1001,6 +1056,7 @@ impl Ctx {
                     },
                     _ => None,
                 };
+                let iter = self.instrument_expr(iter, fn_name, file_idx, scope);
                 scope.push(vec![VarInfo {
                     name: name.clone(),
                     ty: elem_ty,
@@ -1013,13 +1069,315 @@ impl Ctx {
                     variant: None,
                     name: name.clone(),
                     span: *span,
-                    iter: iter.clone(),
+                    iter,
                     body,
                     label: label.clone(),
                 }
             }
+            Stmt::Let {
+                name,
+                span,
+                mutable,
+                ty,
+                value,
+            } => Stmt::Let {
+                name: name.clone(),
+                span: *span,
+                mutable: *mutable,
+                ty: ty.clone(),
+                value: self.instrument_expr(value, fn_name, file_idx, scope),
+            },
+            Stmt::LetTuple {
+                names,
+                span,
+                mutable,
+                value,
+            } => Stmt::LetTuple {
+                names: names.clone(),
+                span: *span,
+                mutable: *mutable,
+                value: self.instrument_expr(value, fn_name, file_idx, scope),
+            },
+            Stmt::Assign {
+                place,
+                value,
+                span,
+                compound,
+            } => Stmt::Assign {
+                place: self.instrument_expr(place, fn_name, file_idx, scope),
+                value: self.instrument_expr(value, fn_name, file_idx, scope),
+                span: *span,
+                compound: *compound,
+            },
+            Stmt::Return(value, span) => Stmt::Return(
+                value
+                    .as_ref()
+                    .map(|v| self.instrument_expr(v, fn_name, file_idx, scope)),
+                *span,
+            ),
+            Stmt::Expr(e) => Stmt::Expr(self.instrument_expr(e, fn_name, file_idx, scope)),
             other => other.clone(),
         }
+    }
+
+    /// Line-event prefix for an expression-position pause
+    /// (match arm / closure body): marker + wait in debug
+    /// mode, coverage marker in coverage mode. Registers
+    /// the line and its settable variables like a
+    /// statement line does.
+    fn expr_pause_stmts(
+        &mut self,
+        span: Span,
+        fn_name: &str,
+        file_idx: usize,
+        scope: &[Vec<VarInfo>],
+    ) -> Vec<Stmt> {
+        let line = span.line % self.line_offset.max(1);
+        self.lines.push((file_idx, fn_name.to_string(), line));
+        if self.mode == Mode::Coverage {
+            return vec![self.marker_stmt(span, COV_MARKER, "line", fn_name, line, file_idx, &[])];
+        }
+        let vars = visible_vars(scope);
+        let settable = self.settable_vars(scope);
+        if !settable.is_empty() {
+            let entry = self
+                .settable
+                .entry((file_idx, fn_name.to_string(), line))
+                .or_default();
+            for v in &settable {
+                let kind = match &v.ty {
+                    Some(TypeExpr::Named(n, _)) if n == "Int" => "int",
+                    Some(TypeExpr::Named(n, _)) if n == "Bool" => "bool",
+                    Some(TypeExpr::Named(n, _)) if n == "Float" => "float",
+                    _ => "string",
+                };
+                let pair = (v.name.clone(), kind.to_string());
+                if !entry.contains(&pair) {
+                    entry.push(pair);
+                }
+            }
+        }
+        let mut stmts =
+            vec![self.marker_stmt(span, LINE_MARKER, "line", fn_name, line, file_idx, &vars)];
+        stmts.extend(self.wait_stmts(span, &settable));
+        stmts
+    }
+
+    /// Instrument match arms, closures and
+    /// expression-position blocks inside `e` (closure11),
+    /// recursing through ordinary subexpressions. Async
+    /// closures are left alone (their body runs on
+    /// another thread and must not read debugger stdin).
+    fn instrument_expr(
+        &mut self,
+        e: &Expr,
+        fn_name: &str,
+        file_idx: usize,
+        scope: &mut Vec<Vec<VarInfo>>,
+    ) -> Expr {
+        let span = e.span;
+        let kind = match &e.kind {
+            ExprKind::Match(scrut, arms) => {
+                let scrut = self.instrument_expr(scrut, fn_name, file_idx, scope);
+                let mut new_arms = Vec::new();
+                for arm in arms {
+                    let mut bindings = Vec::new();
+                    pattern_bindings(&arm.pattern, &mut bindings);
+                    scope.push(
+                        bindings
+                            .iter()
+                            .map(|name| VarInfo {
+                                name: name.clone(),
+                                ty: None,
+                                mutable: false,
+                            })
+                            .collect(),
+                    );
+                    let guard = arm
+                        .guard
+                        .as_ref()
+                        .map(|g| self.instrument_expr(g, fn_name, file_idx, scope));
+                    let body = match &arm.body {
+                        ArmBody::Block(block) => {
+                            ArmBody::Block(self.instrument_block(block, fn_name, file_idx, scope))
+                        }
+                        ArmBody::Expr(body) => {
+                            // Pause at the arm, then evaluate
+                            // its expression as the block tail.
+                            let mut stmts =
+                                self.expr_pause_stmts(arm.span, fn_name, file_idx, scope);
+                            let tail = self.instrument_expr(body, fn_name, file_idx, scope);
+                            let _ = &mut stmts;
+                            ArmBody::Block(Block {
+                                stmts,
+                                tail: Some(Box::new(tail)),
+                                span: arm.span,
+                            })
+                        }
+                    };
+                    scope.pop();
+                    new_arms.push(Arm {
+                        pattern: arm.pattern.clone(),
+                        guard,
+                        body,
+                        span: arm.span,
+                    });
+                }
+                ExprKind::Match(Box::new(scrut), new_arms)
+            }
+            ExprKind::Lambda { params, ret, body } => {
+                // Captured outer variables are readable in
+                // the snapshot but not settable here:
+                // assigning a capture may not write through
+                // to the outer binding.
+                let saved_mutable: Vec<Vec<bool>> = scope
+                    .iter()
+                    .map(|frame| frame.iter().map(|v| v.mutable).collect())
+                    .collect();
+                for frame in scope.iter_mut() {
+                    for var in frame.iter_mut() {
+                        var.mutable = false;
+                    }
+                }
+                scope.push(
+                    params
+                        .iter()
+                        .map(|(name, ty, _)| VarInfo {
+                            name: name.clone(),
+                            ty: ty.clone(),
+                            mutable: false,
+                        })
+                        .collect(),
+                );
+                let new_body = match &body.kind {
+                    ExprKind::Block(block) => expr(
+                        body.span,
+                        ExprKind::Block(self.instrument_block(block, fn_name, file_idx, scope)),
+                    ),
+                    _ => {
+                        let stmts = self.expr_pause_stmts(body.span, fn_name, file_idx, scope);
+                        let tail = self.instrument_expr(body, fn_name, file_idx, scope);
+                        expr(
+                            body.span,
+                            ExprKind::Block(Block {
+                                stmts,
+                                tail: Some(Box::new(tail)),
+                                span: body.span,
+                            }),
+                        )
+                    }
+                };
+                scope.pop();
+                for (frame, saved) in scope.iter_mut().zip(saved_mutable.iter()) {
+                    for (var, mutable) in frame.iter_mut().zip(saved.iter()) {
+                        var.mutable = *mutable;
+                    }
+                }
+                ExprKind::Lambda {
+                    params: params.clone(),
+                    ret: ret.clone(),
+                    body: Box::new(new_body),
+                }
+            }
+            ExprKind::Block(block) => {
+                ExprKind::Block(self.instrument_block(block, fn_name, file_idx, scope))
+            }
+            ExprKind::If(cond, then, els) => ExprKind::If(
+                Box::new(self.instrument_expr(cond, fn_name, file_idx, scope)),
+                self.instrument_block(then, fn_name, file_idx, scope),
+                self.instrument_block(els, fn_name, file_idx, scope),
+            ),
+            ExprKind::Call(callee, args) => ExprKind::Call(
+                Box::new(self.instrument_expr(callee, fn_name, file_idx, scope)),
+                args.iter()
+                    .map(|a| self.instrument_expr(a, fn_name, file_idx, scope))
+                    .collect(),
+            ),
+            ExprKind::Binary(op, a, b) => ExprKind::Binary(
+                *op,
+                Box::new(self.instrument_expr(a, fn_name, file_idx, scope)),
+                Box::new(self.instrument_expr(b, fn_name, file_idx, scope)),
+            ),
+            ExprKind::Unary(op, inner) => ExprKind::Unary(
+                *op,
+                Box::new(self.instrument_expr(inner, fn_name, file_idx, scope)),
+            ),
+            ExprKind::Field(base, field) => ExprKind::Field(
+                Box::new(self.instrument_expr(base, fn_name, file_idx, scope)),
+                field.clone(),
+            ),
+            ExprKind::Index(base, index) => ExprKind::Index(
+                Box::new(self.instrument_expr(base, fn_name, file_idx, scope)),
+                Box::new(self.instrument_expr(index, fn_name, file_idx, scope)),
+            ),
+            ExprKind::StructLit(name, fields) => ExprKind::StructLit(
+                name.clone(),
+                fields
+                    .iter()
+                    .map(|(field, value, fspan)| {
+                        (
+                            field.clone(),
+                            self.instrument_expr(value, fn_name, file_idx, scope),
+                            *fspan,
+                        )
+                    })
+                    .collect(),
+            ),
+            ExprKind::ListLit(items) => ExprKind::ListLit(
+                items
+                    .iter()
+                    .map(|item| self.instrument_expr(item, fn_name, file_idx, scope))
+                    .collect(),
+            ),
+            ExprKind::TupleLit(items) => ExprKind::TupleLit(
+                items
+                    .iter()
+                    .map(|item| self.instrument_expr(item, fn_name, file_idx, scope))
+                    .collect(),
+            ),
+            ExprKind::Try(inner) => ExprKind::Try(Box::new(
+                self.instrument_expr(inner, fn_name, file_idx, scope),
+            )),
+            ExprKind::Await(inner) => ExprKind::Await(Box::new(
+                self.instrument_expr(inner, fn_name, file_idx, scope),
+            )),
+            ExprKind::GenericCall(name, type_args, args) => ExprKind::GenericCall(
+                name.clone(),
+                type_args.clone(),
+                args.iter()
+                    .map(|a| self.instrument_expr(a, fn_name, file_idx, scope))
+                    .collect(),
+            ),
+            ExprKind::Guard { cond, els } => ExprKind::Guard {
+                cond: Box::new(self.instrument_expr(cond, fn_name, file_idx, scope)),
+                els: self.instrument_block(els, fn_name, file_idx, scope),
+            },
+            other => other.clone(),
+        };
+        Expr { kind, span }
+    }
+}
+
+/// Names a pattern binds (for debugger scope snapshots).
+fn pattern_bindings(pattern: &Pattern, out: &mut Vec<String>) {
+    match pattern {
+        Pattern::Binding(name) => out.push(name.clone()),
+        Pattern::Variant(_, names) => out.extend(names.iter().cloned()),
+        Pattern::Tuple(patterns) | Pattern::Or(patterns) => {
+            for pattern in patterns {
+                pattern_bindings(pattern, out);
+            }
+        }
+        Pattern::At(name, inner) => {
+            out.push(name.clone());
+            pattern_bindings(inner, out);
+        }
+        Pattern::Struct { fields, .. } => {
+            for (_, pattern) in fields {
+                pattern_bindings(pattern, out);
+            }
+        }
+        Pattern::Wildcard | Pattern::Literal(_) | Pattern::Range { .. } => {}
     }
 }
 
@@ -1081,6 +1439,68 @@ pub fn instrument(
     let mut traced = Vec::new();
     let mut skipped = Vec::new();
     for item in &prog.items {
+        // Closure11: coverage also instruments method
+        // bodies (impl and class methods), not only free
+        // functions. Abstract methods have empty bodies
+        // and contribute no lines.
+        if mode == Mode::Coverage {
+            let cover_method = |ctx: &mut Ctx, owner: &str, f: &FnDecl| -> FnDecl {
+                let mut covered = f.clone();
+                if !f.type_params.is_empty()
+                    || f.is_async
+                    || matches!(f.ret, TypeExpr::Ref(..))
+                    || f.name.starts_with("__yev")
+                    || f.body.stmts.is_empty() && f.body.tail.is_none()
+                {
+                    return covered;
+                }
+                let file_idx = f.span.line / line_offset.max(1);
+                if root_only && file_idx != 0 {
+                    return covered;
+                }
+                let param_vars: Vec<VarInfo> = f
+                    .params
+                    .iter()
+                    .map(|(name, ty, _)| VarInfo {
+                        name: name.clone(),
+                        ty: Some(ty.clone()),
+                        mutable: false,
+                    })
+                    .collect();
+                let mut scope: Vec<Vec<VarInfo>> = vec![param_vars];
+                covered.body = ctx.instrument_block(
+                    &f.body,
+                    &format!("{owner}::{}", f.name),
+                    file_idx,
+                    &mut scope,
+                );
+                covered
+            };
+            match item {
+                Item::Impl(impl_decl) => {
+                    let mut covered = impl_decl.clone();
+                    covered.methods = impl_decl
+                        .methods
+                        .iter()
+                        .map(|m| cover_method(&mut ctx, &impl_decl.type_name, m))
+                        .collect();
+                    items.push(Item::Impl(covered));
+                    continue;
+                }
+                Item::Class(class_decl) if class_decl.type_params.is_empty() => {
+                    let mut covered = class_decl.clone();
+                    for method in covered.methods.iter_mut() {
+                        if !method.is_abstract {
+                            method.decl =
+                                cover_method(&mut ctx, &class_decl.name, &method.decl.clone());
+                        }
+                    }
+                    items.push(Item::Class(covered));
+                    continue;
+                }
+                _ => {}
+            }
+        }
         let Item::Fn(f) = item else {
             items.push(item.clone());
             continue;
@@ -1131,27 +1551,66 @@ pub fn instrument(
         let span = f.span;
         let file_idx = span.line / line_offset.max(1);
         let def_line = span.line % line_offset.max(1);
+        // Closure11: in debug mode parameters are shadowed
+        // by mutable copies (YEV parameters are immutable),
+        // so `set <param> <value>` works at the entry and
+        // line pauses. Reference parameters keep their
+        // name and are not settable.
+        let debug = mode == Mode::Debug;
         let param_vars: Vec<VarInfo> = f
             .params
             .iter()
             .map(|(name, ty, _)| VarInfo {
                 name: name.clone(),
                 ty: Some(ty.clone()),
-                mutable: false,
+                mutable: debug && !matches!(ty, TypeExpr::Ref(..)),
             })
             .collect();
+        let shadow_params = |f: &FnDecl| -> Vec<(String, TypeExpr, Span)> {
+            f.params
+                .iter()
+                .map(|(name, ty, pspan)| {
+                    if debug && !matches!(ty, TypeExpr::Ref(..)) {
+                        (format!("{prefix}param_{name}"), ty.clone(), *pspan)
+                    } else {
+                        (name.clone(), ty.clone(), *pspan)
+                    }
+                })
+                .collect()
+        };
+        let shadow_decls = |f: &FnDecl| -> Vec<Stmt> {
+            if !debug {
+                return Vec::new();
+            }
+            f.params
+                .iter()
+                .filter(|(_, ty, _)| !matches!(ty, TypeExpr::Ref(..)))
+                .map(|(name, ty, _)| Stmt::Let {
+                    name: name.clone(),
+                    span,
+                    mutable: true,
+                    ty: Some(ty.clone()),
+                    value: name_expr(span, &format!("{prefix}param_{name}")),
+                })
+                .collect()
+        };
 
         // Original body, line-instrumented in debug mode.
         let mut orig = f.clone();
         orig.name = orig_name.clone();
-        if mode == Mode::Debug {
+        if debug {
+            orig.params = shadow_params(f);
             let mut scope: Vec<Vec<VarInfo>> = vec![param_vars.clone()];
-            orig.body = ctx.instrument_block(&f.body, &f.name, file_idx, &mut scope);
+            let mut body = ctx.instrument_block(&f.body, &f.name, file_idx, &mut scope);
+            let mut stmts = shadow_decls(f);
+            stmts.extend(body.stmts);
+            body.stmts = stmts;
+            orig.body = body;
         }
         items.push(Item::Fn(orig));
 
         // Wrapper: enter event (+wait), call, exit event (+wait).
-        let mut stmts: Vec<Stmt> = Vec::new();
+        let mut stmts: Vec<Stmt> = shadow_decls(f);
         stmts.push(ctx.marker_stmt(
             span,
             TRACE_MARKER,
@@ -1161,8 +1620,27 @@ pub fn instrument(
             file_idx,
             &param_vars,
         ));
-        if mode == Mode::Debug {
-            stmts.extend(ctx.wait_stmts(span, &[]));
+        if debug {
+            let settable = ctx.settable_vars(&[param_vars.clone()]);
+            if !settable.is_empty() {
+                let entry = ctx
+                    .settable
+                    .entry((file_idx, f.name.clone(), def_line))
+                    .or_default();
+                for v in &settable {
+                    let kind = match &v.ty {
+                        Some(TypeExpr::Named(n, _)) if n == "Int" => "int",
+                        Some(TypeExpr::Named(n, _)) if n == "Bool" => "bool",
+                        Some(TypeExpr::Named(n, _)) if n == "Float" => "float",
+                        _ => "string",
+                    };
+                    let pair = (v.name.clone(), kind.to_string());
+                    if !entry.contains(&pair) {
+                        entry.push(pair);
+                    }
+                }
+            }
+            stmts.extend(ctx.wait_stmts(span, &settable));
         }
         let args: Vec<Expr> = f
             .params
@@ -1222,6 +1700,7 @@ pub fn instrument(
             vis: None,
             is_final: false,
             is_override: false,
+            params: shadow_params(f),
             body: Block {
                 stmts,
                 tail: None,
@@ -2279,20 +2758,19 @@ pub fn run_session(bin: &std::path::Path, prog_args: &[String], info: SessionInf
                         }
                         None => println!("usage: watch <var>"),
                     },
-                    Some("set") => {
-                        match (parts.get(1), parts.get(2)) {
-                            (Some(name), Some(_)) => {
-                                let value = parts[2..].join(" ");
-                                if ev.kind != EventKind::Line {
-                                    println!("set is only available at a line pause (locals are live there)");
-                                } else {
-                                    let key = (cur_file, cur_fn.clone(), cur_line);
-                                    let known = info
-                                        .settable
-                                        .get(&key)
-                                        .and_then(|vars| vars.iter().find(|(n, _)| n == name))
-                                        .map(|(_, kind)| kind.clone());
-                                    match known {
+                    Some("set") => match (parts.get(1), parts.get(2)) {
+                        (Some(name), Some(_)) => {
+                            let value = parts[2..].join(" ");
+                            if ev.kind == EventKind::Exit {
+                                println!("set is only available at a line or entry pause (locals are live there)");
+                            } else {
+                                let key = (cur_file, cur_fn.clone(), cur_line);
+                                let known = info
+                                    .settable
+                                    .get(&key)
+                                    .and_then(|vars| vars.iter().find(|(n, _)| n == name))
+                                    .map(|(_, kind)| kind.clone());
+                                match known {
                                     Some(kind) => {
                                         let valid = match kind.as_str() {
                                             "int" => value.parse::<i64>().is_ok(),
@@ -2312,14 +2790,13 @@ pub fn run_session(bin: &std::path::Path, prog_args: &[String], info: SessionInf
                                         }
                                     }
                                     None => println!(
-                                        "`{name}` is not a mutable Int/Float/Bool/String local at this line"
+                                        "`{name}` is not a mutable Int/Float/Bool/String local, parameter or field at this line"
                                     ),
                                 }
-                                }
                             }
-                            _ => println!("usage: set <var> <value>"),
                         }
-                    }
+                        _ => println!("usage: set <var> <value>"),
+                    },
                     Some("p" | "print") => match (parts.get(1), frame) {
                         (Some(_), Some(f)) => {
                             let expr = command
