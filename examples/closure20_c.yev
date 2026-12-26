@@ -1,0 +1,87 @@
+// Closure batch 20 track C example: kv GETDEL / SET
+// options / MSETNX, Android foreground-service
+// background-start decisions, byte-mode \b{start}
+// boundaries and S3 multipart validation, imported
+// together (device proof last; no request is made and
+// the kv path is a scratch file).
+import "../std/regex_bytes.yev";
+import "../std/kv.yev";
+import "../std/android_decisions.yev";
+import "../std/cloud.yev";
+
+fn show_opt(value: &Option<String>) -> String {
+    match value {
+        Some(found) => {
+            return found.slice(0, found.len());
+        },
+        None => { return "none"; }
+    };
+}
+
+fn main() -> Int {
+    let path = "closure20-c-example.kv";
+    remove_file(&path);
+    let set1 = kv_set_options_at(&path, &"greet",
+        &"merhaba", &"nx", 60000, false, true, 1000);
+    println("set-nx=" + to_string(set1.applied)
+        + "," + show_opt(&set1.old));
+    let set2 = kv_set_options_at(&path, &"greet",
+        &"selam", &"nx", 0, false, true, 1000);
+    println("set-nx-again=" + to_string(set2.applied)
+        + "," + show_opt(&set2.old));
+    let set3 = kv_set_options_at(&path, &"greet",
+        &"selam", &"xx", 0, true, true, 1000);
+    println("set-xx-keepttl=" + to_string(set3.applied)
+        + "," + show_opt(&set3.old));
+    var pairs: List<KvPair> = [];
+    pairs.push(KvPair { key: "a", value: "1" });
+    pairs.push(KvPair { key: "b", value: "2" });
+    println("msetnx=" + to_string(
+        kv_mset_nx_at(&path, &pairs, 1000)));
+    println("msetnx-again=" + to_string(
+        kv_mset_nx_at(&path, &pairs, 1000)));
+    var keys: List<String> = ["a", "missing", "b"];
+    let values = kv_mget_at(&path, &keys, 1000);
+    println("mget=" + show_opt(&values[0]) + ","
+        + show_opt(&values[1]) + ","
+        + show_opt(&values[2]));
+    println("getdel=" + show_opt(
+        &kv_get_del_at(&path, &"greet", 1000)));
+    println("getdel-again=" + show_opt(
+        &kv_get_del_at(&path, &"greet", 1000)));
+    remove_file(&path);
+
+    let blocked = and11_fgs_start_decide(31, false,
+        &"", &"dataSync");
+    println("fgs-bg=" + to_string(blocked.action));
+    let exempt = and11_fgs_start_decide(31, false,
+        &"exact_alarm", &"dataSync");
+    println("fgs-exempt=" + to_string(exempt.action)
+        + "," + to_string(
+            exempt.start_foreground_within_ms));
+    let boot = and11_fgs_start_decide(35, false,
+        &"boot_completed", &"camera");
+    println("fgs-boot35=" + to_string(boot.action));
+
+    let re = rb_compile(&"\\b{start}cat\\b{end}");
+    let hit = rb_search(&re, &"a cat here");
+    println("rb-boundary=" + to_string(hit.start)
+        + "," + to_string(hit.end));
+    let miss = rb_search(&re, &"concatenate");
+    println("rb-boundary-miss=" + to_string(miss.found));
+
+    println("xml=" + cloud_xml_tag_text(
+        &"<Result><UploadId>a&amp;b</UploadId></Result>",
+        &"UploadId"));
+    var client = cloud_client_new(&"127.0.0.1", 9);
+    let creds = CloudS3Credentials {
+        access_key: "ak", secret_key: "sk",
+        region: "eu-central-1"
+    };
+    let refused = cloud_s3_multipart_upload(
+        &mut client, &creds, &"/bucket/key",
+        &"small", 2, &"20261226T120000Z",
+        &"20261226");
+    println("multipart-small-part=" + refused.error);
+    return 0;
+}

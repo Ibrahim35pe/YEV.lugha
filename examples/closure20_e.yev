@@ -1,0 +1,42 @@
+// Closure batch 20 track E: operators, index and
+// compound assignment through `dyn Trait` in Stage 0,
+// with `Self` arguments unwrapped and `Self` returns
+// rewrapped under the receiver's vtable.
+trait Ops {
+    fn add(self: &Self, other: &Self) -> Self;
+    fn neg(self: &Self) -> Self;
+    fn eq(self: &Self, other: &Self) -> Bool;
+    fn get(self: &Self, i: Int) -> Int;
+    fn set(self: &mut Self, i: Int, v: Int) -> Unit;
+    fn val(self: &Self) -> Int;
+}
+struct V { x: Int }
+impl Ops for V {
+    fn add(self: &Self, other: &Self) -> V {
+        return V { x: self.x + other.x };
+    }
+    fn neg(self: &Self) -> V { return V { x: 0 - self.x }; }
+    fn eq(self: &Self, other: &Self) -> Bool {
+        return self.x == other.x;
+    }
+    fn get(self: &Self, i: Int) -> Int { return self.x + i; }
+    fn set(self: &mut Self, i: Int, v: Int) -> Unit {
+        self.x = v + i;
+    }
+    fn val(self: &Self) -> Int { return self.x; }
+}
+fn main() -> Int {
+    var a: dyn Ops = V { x: 3 };
+    var b: dyn Ops = V { x: 3 };
+    println(a == b);
+    println((a + b).val());
+    println((-a).val());
+    println(a[10]);
+    a[1] = 40;
+    a[0] += 2;
+    println(a.val());
+    var d: dyn Ops = V { x: 5 };
+    d += b;
+    println(d.val());
+    return 0;
+}

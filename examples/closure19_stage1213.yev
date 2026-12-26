@@ -1,0 +1,161 @@
+import "../std/quic_live15.yev";
+import "../std/dns_signing14.yev";
+import "../std/dns_root15.yev";
+import "../std/maps.yev";
+import "../std/contacts_calendar.yev";
+import "../std/video.yev";
+import "../std/sensors.yev";
+import "../std/android_transport15.yev";
+
+fn hex(s: &String) -> String {
+    let digits = "0123456789abcdef";
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        out = out + digits.slice(b / 16, b / 16 + 1)
+            + digits.slice(b % 16, b % 16 + 1);
+        i = i + 1;
+    }
+    return out;
+}
+fn chr(b: Int) -> String {
+    var v: List<Int> = [b & 255];
+    return crypto_string_of(&v);
+}
+fn micro(x: Float) -> Int {
+    if x >= 0.0 {
+        return toInt(x * 1000000.0 + 0.5);
+    }
+    return 0 - toInt(0.0 - x * 1000000.0 + 0.5);
+}
+fn main() -> Int {
+    // QUIC RTT estimator / PTO / ACK delay.
+    println(quic19_ack_delay_decode(100, 3));
+    println(quic19_ack_delay_decode(100, 21));
+    let first = quic19_rtt_update(0, 0, 0, 100000,
+                                  0, 25000, false);
+    println(first[0]); println(first[1]);
+    println(first[2]);
+    let second = quic19_rtt_update(first[0],
+        first[1], first[2], 120000, 10000, 25000,
+        true);
+    println(second[0]); println(second[1]);
+    println(second[2]);
+    let third = quic19_rtt_update(second[0],
+        second[1], second[2], 90000, 50000, 25000,
+        true);
+    println(third[0]); println(third[1]);
+    println(third[2]);
+    println(quic19_rtt_update(0, 0, 0, 0, 0, 0,
+                              false).len());
+    println(quic19_pto_us(100000, 50000, 25000, 0));
+    println(quic19_pto_us(100000, 100, 25000, 2));
+    println(quic19_pto_us(0, 0, 25000, 0));
+    // DNS RRSIG serial time (window wraps 2^32).
+    println(dns19_signature_window_seconds(
+        4294967200, 1000));
+    println(dns19_signature_window_seconds(
+        1000, 1000));
+    println(dns19_rrsig_time_state(4294967250,
+                                   4294967200, 1000));
+    println(dns19_rrsig_time_state(500,
+                                   4294967200, 1000));
+    println(dns19_rrsig_time_state(1000,
+                                   4294967200, 1000));
+    println(dns19_rrsig_time_state(4294967100,
+                                   4294967200, 1000));
+    println(dns19_rrsig_time_state(500, 1000, 999));
+    // Resolver cache decisions.
+    println(dns19_negative_cache_ttl(3600, 300, 0));
+    println(dns19_negative_cache_ttl(3600, 300, 60));
+    println(dns19_negative_cache_ttl(0 - 1, 300, 0));
+    println(dns19_serve_stale_decision(3600, 86400,
+                                       true, 0));
+    println(dns19_serve_stale_decision(3600, 86400,
+                                       false, 1799));
+    println(dns19_serve_stale_decision(3600, 86400,
+                                       false, 1800));
+    println(dns19_serve_stale_decision(90000, 86400,
+                                       true, 9999));
+    println(dns19_serve_stale_decision(0, 86400,
+                                       true, 9999));
+    // Maps rhumb destination: Cairo, bearing 45,
+    // 100 km; and due east on the equator.
+    let dest = maps19_rhumb_destination(
+        &maps_point(30.0444, 31.2357), 45.0, 100000.0);
+    println(micro(dest.lat));
+    println(micro(dest.lon));
+    let east = maps19_rhumb_destination(
+        &maps_point(0.0, 0.0), 90.0, 111195.0);
+    println(micro(east.lat));
+    println(micro(east.lon));
+    let bad = maps19_rhumb_destination(
+        &maps_point(91.0, 0.0), 90.0, 1000.0);
+    println(maps_is_nan(bad.lat));
+    // Contacts strict duration.
+    println(cc19_duration_seconds(&"P1DT2H30M").value);
+    println(cc19_duration_seconds(&"P2W").value);
+    println(cc19_duration_seconds(&"-PT15M").value);
+    println(cc19_duration_seconds(&"PT0S").value);
+    println(cc19_duration_seconds(&"P1W2D").ok);
+    println(cc19_duration_seconds(&"PT1H2H").ok);
+    println(cc19_duration_seconds(&"P1DT").ok);
+    println(cc19_duration_seconds(&"P").ok);
+    println(cc19_duration_seconds(&"PT1S2M").ok);
+    println(cc19_duration_format(95400));
+    println(cc19_duration_format(0));
+    println(cc19_duration_format(0 - 900));
+    println(cc19_duration_format(86400));
+    // Video box walk + ftyp brands.
+    let ftyp = chr(0) + chr(0) + chr(0) + chr(24)
+        + "ftyp" + "isom" + chr(0) + chr(0)
+        + chr(2) + chr(0) + "isom" + "iso2";
+    let free = chr(0) + chr(0) + chr(0) + chr(8)
+        + "free";
+    let mdat = chr(0) + chr(0) + chr(0) + chr(0)
+        + "mdat" + "payload!";
+    let walk = vid19_box_walk(&(ftyp + free + mdat));
+    println(walk[0]); println(walk[1]);
+    println(vid19_box_walk(&(ftyp + "junk")).len());
+    println(vid19_box_walk(&"").len());
+    println(vid19_ftyp_brand_supported(
+        &(ftyp + free), &"iso2"));
+    println(vid19_ftyp_brand_supported(
+        &(ftyp + free), &"avc1"));
+    println(vid19_ftyp_brand_supported(
+        &(free + ftyp), &"isom"));
+    // Sensors step delta + event gate.
+    let steps = sens19_step_delta(1000, 1250);
+    println(steps[0]); println(steps[1]);
+    let reboot = sens19_step_delta(1000, 30);
+    println(reboot[0]); println(reboot[1]);
+    println(sens19_step_delta(0 - 1, 5).len());
+    println(sens19_event_decision(1000, 1500, 1000,
+                                  3, 2));
+    println(sens19_event_decision(1000, 2500, 1000,
+                                  3, 2));
+    println(sens19_event_decision(2000, 1500, 1000,
+                                  3, 2));
+    println(sens19_event_decision(1000, 1500, 1000,
+                                  0 - 1, 2));
+    println(sens19_event_decision(1000, 1500, 1000,
+                                  9, 2));
+    // Android BLE UUID list + parameter validity.
+    var uuids: List<Int> = [0x180D, 0x180F];
+    println(hex(&and19_ble_ad_uuid16_list(&uuids,
+                                          true)));
+    println(hex(&and19_ble_ad_uuid16_list(&uuids,
+                                          false)));
+    var dup: List<Int> = [0x180D, 0x180D];
+    println(and19_ble_ad_uuid16_list(&dup,
+                                     true).len());
+    println(and19_ble_conn_params_valid(24, 0, 200));
+    println(and19_ble_conn_params_valid(24, 100, 200));
+    println(and19_ble_conn_params_valid(5, 0, 200));
+    println(and19_ble_conn_params_valid(24, 0, 9));
+    println(and19_scan_params_valid(16, 160));
+    println(and19_scan_params_valid(160, 16));
+    println(and19_scan_params_valid(3, 160));
+    return 0;
+}

@@ -713,7 +713,7 @@ fn main() -> Int {
         ("relaxation_undecided", """
 fn f(x: Int) -> Int
     requires x > 1
-    ensures result > x
+    ensures result > x + 1
 { return x * x; }
 fn main() -> Int { return f(2); }
 """, 0, ["prove: f ensures[0] unproven "

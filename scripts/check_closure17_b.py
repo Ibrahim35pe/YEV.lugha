@@ -807,7 +807,7 @@ fn main() -> Int { return f(1); }
         ("unproven", """
 fn f(x: Int) -> Int
     requires x > 1
-    ensures result > x
+    ensures result > x + 1
 {
     return x * x;
 }

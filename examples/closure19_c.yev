@@ -1,0 +1,64 @@
+// Closure batch 19 track C example: Turkish regex
+// folding, kv string operations, Android standby
+// decisions and cloud h2c opt-in, imported together
+// (device proof last; no request is made and the kv
+// path is a scratch file).
+import "../std/regex.yev";
+import "../std/kv.yev";
+import "../std/android_decisions.yev";
+import "../std/cloud.yev";
+
+fn locale_span(pattern: &String, text: &String,
+               locale: &String) -> String {
+    match regex_compile_locale(pattern, true, locale) {
+        Some(re) => {
+            match regex_search(&re, text) {
+                Some(p) => {
+                    return to_string(p.0) + ","
+                        + to_string(p.1);
+                },
+                None => { return "none"; }
+            };
+        },
+        None => { return "refused"; }
+    };
+}
+
+fn main() -> Int {
+    println("tr-I-dotless="
+        + locale_span(&"I", &"ı", &"tr"));
+    println("tr-I-i=" + locale_span(&"I", &"i", &"tr"));
+    println("tr-i-dotted="
+        + locale_span(&"i", &"İ", &"az"));
+    println("default-I-i="
+        + locale_span(&"I", &"i", &"root"));
+    let path = "closure19-c-example.kv";
+    remove_file(&path);
+    println("append=" + to_string(
+        kv_append_at(&path, &"greet", &"mer", 1000)));
+    println("append2=" + to_string(
+        kv_append_at(&path, &"greet", &"haba", 1000)));
+    println("range=" + kv_get_range_at(
+        &path, &"greet", 0 - 3, 0 - 1, 1000));
+    match kv_incr_by_float_at(&path, &"score", 1.5,
+            1000) {
+        Some(v) => {
+            println("score=" + to_string(v));
+        },
+        None => { println("score=none"); }
+    };
+    remove_file(&path);
+    let rare = and11_background_decide(34,
+        AND11_BUCKET_RARE, false, false, false);
+    println("rare-action=" + to_string(rare.action));
+    let active = and11_background_decide(34,
+        AND11_BUCKET_ACTIVE, false, false, false);
+    println("active-minutes="
+        + to_string(active.min_periodic_minutes));
+    var client = cloud_client_new(&"127.0.0.1", 8080);
+    cloud_set_http2(&mut client, true);
+    println("cloud-h2c-optin="
+        + to_string(client.prefer_h2)
+        + "," + to_string(client.use_tls));
+    return 0;
+}
