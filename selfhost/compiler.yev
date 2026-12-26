@@ -5137,6 +5137,11 @@ fn runtime_asm() -> String {
     // allocator arena (one parts.push per asm line cost
     // more compile-time allocation than the text itself).
     var parts: List<String> = [];
+    // Closure20-e: call-depth guard, as Stage 0 emits
+    // in every function (60000 limit, clean exit 101).
+    // Before this, deep recursion in a self-host-compiled
+    // program segfaulted where Stage 0 died cleanly.
+    parts.push("    .section .bss\nyev_call_depth: .zero 8\n    .text\n    .globl yev_rt_depth_enter\nyev_rt_depth_enter:\n    lock inc qword ptr [rip + yev_call_depth]\n    mov rax, [rip + yev_call_depth]\n    cmp rax, 60000\n    jg .Lyev_depth_die\n    ret\n.Lyev_depth_die:\n    lea rsi, [rip + .Lyev_msg_stack_overflow]\n    mov rdi, 2\n    mov rdx, 39\n    call yev_write_all\n    mov rax, 231\n    mov rdi, 101\n    syscall\n    .globl yev_rt_depth_exit\nyev_rt_depth_exit:\n    lock dec qword ptr [rip + yev_call_depth]\n    ret\n.Lyev_msg_stack_overflow: .asciz \"yev: stack overflow (call depth limit)\\n\"\n");
     parts.push("yev_init:\n    push rbx\n    push r12\n    mov rbx, rdi\n    mov r12, rsi\n    sub rsp, 48\n    mov qword ptr [rsp], 1\n    mov qword ptr [rsp + 8], 0\n    mov qword ptr [rsp + 16], 0\n    mov qword ptr [rsp + 24], 0\n    mov qword ptr [rsp + 32], 0\n    mov rax, 13\n    mov rdi, 13\n    mov rsi, rsp\n    xor edx, edx\n    mov r10, 8\n    syscall\n    add rsp, 48\n    lea rax, [rsp + 24]\n    mov [rip + yev_stack_base], rax\n    mov [rip + yev_argc], rbx\n    mov [rip + yev_argv], r12\n    lea rax, [rbx + 1]\n    lea rax, [r12 + rax * 8]\n    mov [rip + yev_envp], rax\n    call yev_gc_init_main\n    pop r12\n    pop rbx\n    ret\n# Allocator entry: spinlock around the core below. Every\n# register is saved first so the GC stack root scan sees\n# pointers held only in registers.\nyev_alloc:\n    push rbx\n    push rax\n    push rcx\n    push rdx\n    push rsi\n    push rdi\n    push r8\n    push r9\n    push r10\n    push r11\n    push r12\n    push r13\n    push r14\n    push r15\n    push rbp\n    mov rbx, rdi\n    call yev_gc_lock\n    mov rdi, rbx\n    call yev_alloc_core\n    mov rbx, rax\n    call yev_gc_unlock\n    mov rax, rbx\n    pop rbp\n    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop r11\n    pop r10\n    pop r9\n    pop r8\n    pop rdi\n    pop rsi\n    pop rdx\n    pop rcx\n    add rsp, 8\n    pop rbx\n    ret\nyev_free:\n    push rbx\n    push rax\n    push rcx\n    push rdx\n    push rsi\n    push rdi\n    push r8\n    push r9\n    push r10\n    push r11\n    push r12\n    push r13\n    push r14\n    push r15\n    push rbp\n    mov rbx, rdi\n    call yev_gc_lock\n    mov rdi, rbx\n    call yev_free_core\n    call yev_gc_unlock\n    pop rbp\n    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop r11\n    pop r10\n    pop r9\n    pop r8\n    pop rdi\n    pop rsi\n    pop rdx\n    pop rcx\n    pop rax\n    pop rbx\n    ret\n# ---- allocator: bump arena + size-class free bins + GC ----\n# Closure batch 8 (arena freeing), batch 9 (threaded\n# collection, coalescing, page/chunk return; same allocator\n# as the Stage 0 syscall/libc runtimes). Blocks tile each mmap\n# chunk contiguously: header 16 bytes before the payload,\n# [size|flags][next_all]; flags bit0 = GC mark, bit1 =\n# free. A free block threads its bin list through payload\n# word 0. Allocation reuses a free block from the size\n# bins (splitting a large remainder back into its bin)\n# before bump-allocating, so freed arena space is reused\n# instead of growing resident memory without bound.\n#\n# When bin misses show enough allocation churn since the\n# last collection, a conservative mark-sweep runs: roots\n# are the machine stacks of every registered thread (the\n# collector's own plus every spawned thread, stopped with\n# a SIGUSR2 handshake that copies their registers and\n# parks them on a futex), the slot roots (spawn handle /\n# closure boxes), and .bss outside the allocator's own\n# internal globals. A word that points into a live block\n# (start or interior) marks it; marked blocks' payload\n# words are scanned transitively. Values are plain 8-byte\n# slots with no pointer tagging, so conservative marking\n# cannot miss a reachable block; it may only retain a dead\n# block whose address happens to appear as data. SIGUSR2\n# is reserved by the runtime for this handshake.\n#\n# Collection is skipped (bump + explicit-free reuse only,\n# the previous behaviour) while a spawned thread is still\n# registering, when no entry stack was recorded, after a\n# fork (registry tids are stale), or if a thread does not\n# park within the handshake deadline (then collection is\n# disabled permanently rather than hanging). Moving\n# compaction is not safe under conservative roots (an\n# ambiguous word cannot be rewritten), so the sweep\n# instead coalesces adjacent free blocks into single\n# runs, returns page-aligned interiors of large free runs\n# to the OS with MADV_DONTNEED, resets and releases an\n# empty current chunk, and munmaps wholly empty\n# non-current chunks.\n#\n# Pointer-to-block lookup uses a per-chunk granule table\n# (one entry per 256 bytes, mmap'd beside the chunk):\n# the entry names a block header at or before the\n# granule, and blocks tile the chunk, so walking forward\n# by block sizes reaches the containing block. Chunks\n# where coalescing merged blocks get their granule table\n# rebuilt during the sweep.\n#\n# Thread slot layout (320 bytes, 128 slots):\n#   +0 state (0 empty, 2 running, 3 parked, 4 exited,\n#      5 abandoned by a timed-out handshake)\n#   +8 tid, +16 stack_top, +24 saved_rsp, +32 root box,\n#   +40 park generation, +48 saved registers (23 words)\n\n# bin index: rdi = size -> rax (0..127), clobbers rcx\nyev_gc_bin_index:\n    cmp rdi, 1024\n    ja .Lgc_bi_large\n    mov rax, rdi\n    shr rax, 4\n    dec rax\n    ret\n.Lgc_bi_large:\n    xor eax, eax\n    mov rcx, rdi\n.Lgc_bi_loop:\n    shr rcx, 1\n    inc rax\n    cmp rcx, 1\n    ja .Lgc_bi_loop\n    add rax, 54\n    cmp rax, 127\n    jbe .Lgc_bi_done\n    mov rax, 127\n.Lgc_bi_done:\n    ret\n\n# push free block: rdi = header. Preserves rbx, r12-r15.\nyev_gc_bin_push:\n    push rbx\n    mov rbx, rdi\n    mov rdi, [rbx]\n    and rdi, -16\n    call yev_gc_bin_index\n    lea rcx, [rip + yev_gc_bins]\n    mov rdx, [rcx + rax * 8]\n    mov [rbx + 16], rdx\n    mov [rcx + rax * 8], rbx\n    pop rbx\n    ret\n\nyev_gc_collect:\n    jmp yev_gc_collect_impl\n# Ticket lock around the allocator core (yev_alloc_lock\n# hands out tickets; shared with the yev_alloc/yev_free\n# entry wrappers, which call yev_gc_lock/unlock).\n# Collection runs under it, so the thread registry is\n# stable while other threads are parked; a thread\n# waiting for the lock is parked by the handshake.\n# Ticket lock (closure batch 13): yev_alloc_lock hands\n# out tickets, yev_gc_mutex_serving holds the lock;\n# strict FIFO like Stage 0, no barging spinlock.\nyev_gc_lock:\n    push rbx\n    lea rbx, [rip + yev_alloc_lock]\n    mov rax, [rbx]\n.Lgc_lock_ticket:\n    lea rcx, [rax + 1]\n    lock cmpxchg qword ptr [rbx], rcx\n    jne .Lgc_lock_ticket\n    lea rcx, [rip + yev_gc_mutex_serving]\n    cmp rax, [rcx]\n    je .Lgc_lock_done\n    push r12\n    push r13\n    mov rbx, rcx\n    mov r12, rax\n    mov r13, 64\n.Lgc_lock_spin:\n    mov rax, [rbx]\n    cmp rax, r12\n    je .Lgc_lock_acquired\n    pause\n    dec r13\n    jnz .Lgc_lock_spin\n.Lgc_lock_wait:\n    mov rax, [rbx]\n    cmp rax, r12\n    je .Lgc_lock_acquired\n    mov edx, eax\n    mov rdi, rbx\n    xor esi, esi\n    xor r10d, r10d\n    mov rax, 202\n    syscall\n    jmp .Lgc_lock_wait\n.Lgc_lock_acquired:\n    pop r13\n    pop r12\n.Lgc_lock_done:\n    pop rbx\n    ret\nyev_gc_unlock:\n    lea rcx, [rip + yev_gc_mutex_serving]\n    mov rax, [rcx]\n    inc rax\n    mov [rcx], rax\n    lea rdi, [rip + yev_alloc_lock]\n    cmp rax, [rdi]\n    je .Lgc_unlock_done\n    mov rdi, rcx\n    mov esi, 1\n    mov edx, 2147483647\n    mov rax, 202\n    syscall\n.Lgc_unlock_done:\n    ret\n\n# SIGUSR2 stop-the-world handler. The kernel restores the\n# interrupted context on sigreturn, so registers may be\n# clobbered freely. Copies the interrupted registers and\n# stack pointer into the thread's slot, parks on the slot\n# state word, and self-resumes if the collection it parked\n# for has ended (spurious or late signal).\nyev_gc_stw_handler:\n    cmp qword ptr [rip + yev_gc_collecting], 0\n    je .Lgc_h_ret\n    mov rax, 186\n    syscall\n    cmp rax, [rip + yev_gc_collector_tid]\n    je .Lgc_h_ret\n    mov rbx, rax\n    lea r12, [rip + yev_gc_threads]\n    xor ecx, ecx\n.Lgc_h_find:\n    cmp rcx, 128\n    jae .Lgc_h_ret\n    cmp [r12 + 8], rbx\n    jne .Lgc_h_next\n    cmp qword ptr [r12], 2\n    je .Lgc_h_found\n.Lgc_h_next:\n    add r12, 320\n    inc rcx\n    jmp .Lgc_h_find\n.Lgc_h_found:\n    lea rsi, [rdx + 40]\n    lea rdi, [r12 + 48]\n    xor ecx, ecx\n.Lgc_h_copy:\n    cmp rcx, 23\n    jae .Lgc_h_copied\n    mov rax, [rsi + rcx * 8]\n");
     parts.push("    mov [rdi + rcx * 8], rax\n    inc rcx\n    jmp .Lgc_h_copy\n.Lgc_h_copied:\n    mov rax, [rdx + 160]\n    mov [r12 + 24], rax\n    mov rax, 2\n    mov rcx, 3\n    lock cmpxchg [r12], rcx\n    je .Lgc_h_park\n    cmp qword ptr [r12], 5\n    jne .Lgc_h_ret\n    mov rax, 5\n    mov rcx, 2\n    lock cmpxchg [r12], rcx\n    ret\n.Lgc_h_park:\n    sub rsp, 32\n.Lgc_h_wait:\n    cmp qword ptr [r12], 3\n    jne .Lgc_h_wake\n    cmp qword ptr [rip + yev_gc_collecting], 0\n    je .Lgc_h_self_resume\n    mov rax, [rip + yev_gc_collect_gen]\n    cmp rax, [r12 + 40]\n    jne .Lgc_h_self_resume\n    mov qword ptr [rsp], 0\n    mov qword ptr [rsp + 8], 100000000\n    mov rax, 202\n    mov rdi, r12\n    xor esi, esi\n    mov edx, 3\n    mov r10, rsp\n    syscall\n    jmp .Lgc_h_wait\n.Lgc_h_self_resume:\n    mov rax, 3\n    mov rcx, 2\n    lock cmpxchg [r12], rcx\n.Lgc_h_wake:\n    add rsp, 32\n.Lgc_h_ret:\n    ret\nyev_gc_stw_restorer:\n    mov rax, 15\n    syscall\n\n# Install the SIGUSR2 handler once. Caller holds the\n# allocator lock (or is the only thread). Failure disables\n# collection; allocation continues with bin reuse.\nyev_gc_install_handler:\n    cmp qword ptr [rip + yev_gc_handler_ok], 0\n    jne .Lgc_ih_ret\n    sub rsp, 48\n    lea rax, [rip + yev_gc_stw_handler]\n    mov [rsp], rax\n    mov qword ptr [rsp + 8], 335544324\n    lea rax, [rip + yev_gc_stw_restorer]\n    mov [rsp + 16], rax\n    mov qword ptr [rsp + 24], 0\n    mov rax, 13\n    mov rdi, 12\n    mov rsi, rsp\n    xor edx, edx\n    mov r10, 8\n    syscall\n    add rsp, 48\n    test rax, rax\n    jnz .Lgc_ih_fail\n    mov rax, 39\n    syscall\n    mov [rip + yev_gc_pid], rax\n    mov qword ptr [rip + yev_gc_handler_ok], 1\n    ret\n.Lgc_ih_fail:\n    mov qword ptr [rip + yev_gc_disabled], 1\n.Lgc_ih_ret:\n    ret\n\n# Register the current thread. rdi = stack_top, rsi = root\n# box (spawn handle/closure, or 0 for main), rdx = 1 when\n# this registration completes a spawn (decrements the\n# starting count the spawner incremented). Caller holds\n# the allocator lock. A full table disables collection.\nyev_gc_register_locked:\n    push rbx\n    push r12\n    push r13\n    mov rbx, rdi\n    mov r12, rsi\n    mov r13, rdx\n    call yev_gc_install_handler\n    lea rdx, [rip + yev_gc_threads]\n    xor ecx, ecx\n.Lgc_reg_find:\n    cmp rcx, 128\n    jae .Lgc_reg_full\n    cmp qword ptr [rdx], 0\n    je .Lgc_reg_use\n    cmp qword ptr [rdx], 4\n    je .Lgc_reg_use\n    add rdx, 320\n    inc rcx\n    jmp .Lgc_reg_find\n.Lgc_reg_use:\n    mov [rdx + 16], rbx\n    mov [rdx + 32], r12\n    mov qword ptr [rdx + 24], 0\n    mov rax, 186\n    syscall\n    mov [rdx + 8], rax\n    mov rax, 2\n    xchg [rdx], rax\n    jmp .Lgc_reg_done\n.Lgc_reg_full:\n    mov qword ptr [rip + yev_gc_disabled], 1\n.Lgc_reg_done:\n    test r13, r13\n    jz .Lgc_reg_ret\n    lock dec qword ptr [rip + yev_gc_starting]\n.Lgc_reg_ret:\n    pop r13\n    pop r12\n    pop rbx\n    ret\n\n# Entry registration for the main thread; yev_stack_base\n# must already hold the entry stack pointer.\n    .globl yev_gc_init_main\nyev_gc_init_main:\n    cmp qword ptr [rip + yev_stack_base], 0\n    je .Lgc_im_ret\n    push rbx\n    call yev_gc_lock\n    mov rdi, [rip + yev_stack_base]\n    xor esi, esi\n    xor edx, edx\n    call yev_gc_register_locked\n    call yev_gc_unlock\n    pop rbx\n.Lgc_im_ret:\n    ret\n\n# Spawner: announce a thread that is about to exist so\n# collection skips until it registers (or aborts).\n    .globl yev_gc_spawn_begin\nyev_gc_spawn_begin:\n    lock inc qword ptr [rip + yev_gc_starting]\n    ret\n    .globl yev_gc_spawn_abort\nyev_gc_spawn_abort:\n    lock dec qword ptr [rip + yev_gc_starting]\n    ret\n\n# Spawned thread entry: rdi = stack_top, rsi = root box.\n    .globl yev_gc_thread_register\nyev_gc_thread_register:\n    push rbx\n    push r12\n    mov rbx, rdi\n    mov r12, rsi\n    call yev_gc_lock\n    mov rdi, rbx\n    mov rsi, r12\n    mov rdx, 1\n    call yev_gc_register_locked\n    call yev_gc_unlock\n    pop r12\n    pop rbx\n    ret\n\n# Spawned thread exit, after its result is stored in the\n# root box and before the done flag is published. Never\n# takes the allocator lock: the collector may hold it and\n# be waiting for this thread to park or exit.\n    .globl yev_gc_thread_exit\nyev_gc_thread_exit:\n    push rbx\n    push r12\n    mov rax, 186\n    syscall\n    mov rbx, rax\n    lea r12, [rip + yev_gc_threads]\n    xor ecx, ecx\n.Lgc_te_find:\n    cmp rcx, 128\n    jae .Lgc_te_ret\n    cmp [r12 + 8], rbx\n    jne .Lgc_te_next\n    cmp qword ptr [r12], 0\n    je .Lgc_te_next\n    cmp qword ptr [r12], 4\n    je .Lgc_te_next\n    mov rax, 4\n    xchg [r12], rax\n    jmp .Lgc_te_ret\n.Lgc_te_next:\n    add r12, 320\n    inc rcx\n    jmp .Lgc_te_find\n.Lgc_te_ret:\n    pop r12\n    pop rbx\n    ret\n\n# Join: release the exited thread's slot (and its root)\n# for reuse. rdi = root box.\n    .globl yev_gc_thread_clear\nyev_gc_thread_clear:\n    push rbx\n    push r12\n    mov rbx, rdi\n    call yev_gc_lock\n    lea r12, [rip + yev_gc_threads]\n    xor ecx, ecx\n.Lgc_tc_find:\n    cmp rcx, 128\n    jae .Lgc_tc_done\n    cmp [r12 + 32], rbx\n    jne .Lgc_tc_next\n    cmp qword ptr [r12], 4\n    jne .Lgc_tc_next\n    mov qword ptr [r12 + 32], 0\n    mov qword ptr [r12 + 8], 0\n    mov qword ptr [r12], 0\n    jmp .Lgc_tc_done\n.Lgc_tc_next:\n    add r12, 320\n    inc rcx\n    jmp .Lgc_tc_find\n.Lgc_tc_done:\n    call yev_gc_unlock\n    pop r12\n    pop rbx\n    ret\n\n# Stop every other registered thread. Caller holds the\n# allocator lock. Returns rax = 1 when all are parked (or\n# exited), 0 to skip this collection. On handshake\n# timeout the parked threads are resumed and collection\n# is disabled permanently: a thread that cannot park\n# (blocked signal, uninterruptible sleep) must not hang\n# allocation forever.\nyev_gc_stop_world:\n    push rbx\n    push r12\n    push r13\n    push r14\n    push r15\n    sub rsp, 48\n    cmp qword ptr [rip + yev_gc_starting], 0\n    jne .Lgc_sw_skip\n    call yev_gc_install_handler\n    cmp qword ptr [rip + yev_gc_disabled], 0\n    jne .Lgc_sw_skip\n    mov rax, 39\n    syscall\n    cmp rax, [rip + yev_gc_pid]\n    jne .Lgc_sw_forked\n    mov rax, 186\n    syscall\n    mov rbx, rax\n    mov [rip + yev_gc_collector_tid], rax\n    lock inc qword ptr [rip + yev_gc_collect_gen]\n    mov qword ptr [rip + yev_gc_collecting], 1\n    # signal every running peer\n    lea r12, [rip + yev_gc_threads]\n    xor r13d, r13d\n.Lgc_sw_signal:\n    cmp r13, 128\n    jae .Lgc_sw_wait_init\n    cmp qword ptr [r12], 2\n    jne .Lgc_sw_signal_next\n    cmp [r12 + 8], rbx\n    je .Lgc_sw_signal_next\n    mov rax, [rip + yev_gc_collect_gen]\n    mov [r12 + 40], rax\n    mov rax, 234\n    mov rdi, [rip + yev_gc_pid]\n    mov rsi, [r12 + 8]\n    mov rdx, 12\n    syscall\n    cmp rax, -3\n    jne .Lgc_sw_signal_next\n    mov rax, 4\n    xchg [r12], rax\n.Lgc_sw_signal_next:\n    add r12, 320\n    inc r13\n    jmp .Lgc_sw_signal\n.Lgc_sw_wait_init:\n    mov rax, 228\n    mov rdi, 1\n    mov rsi, rsp\n    syscall\n    xor r14d, r14d\n.Lgc_sw_wait:\n    lea r12, [rip + yev_gc_threads]\n    xor r13d, r13d\n    xor r15d, r15d\n.Lgc_sw_scan:\n    cmp r13, 128\n    jae .Lgc_sw_scan_done\n");
     parts.push("    cmp qword ptr [r12], 2\n    jne .Lgc_sw_scan_next\n    cmp [r12 + 8], rbx\n    je .Lgc_sw_scan_next\n    mov r15, 1\n.Lgc_sw_scan_next:\n    add r12, 320\n    inc r13\n    jmp .Lgc_sw_scan\n.Lgc_sw_scan_done:\n    test r15, r15\n    jz .Lgc_sw_ok\n    inc r14\n    cmp r14, 1024\n    jb .Lgc_sw_yield\n    xor r14d, r14d\n    mov rax, 228\n    mov rdi, 1\n    lea rsi, [rsp + 16]\n    syscall\n    mov rax, [rsp + 16]\n    sub rax, [rsp]\n    cmp rax, 5\n    ja .Lgc_sw_timeout\n    jb .Lgc_sw_yield\n    mov rax, [rsp + 24]\n    cmp rax, [rsp + 8]\n    jae .Lgc_sw_timeout\n.Lgc_sw_yield:\n    mov rax, 24\n    syscall\n    jmp .Lgc_sw_wait\n.Lgc_sw_ok:\n    mov rax, 1\n    jmp .Lgc_sw_ret\n.Lgc_sw_timeout:\n    # Abandon unparked peers (their handler, if it ever\n    # runs, resets the slot and returns), resume parked\n    # ones, and never collect again.\n    lea r12, [rip + yev_gc_threads]\n    xor r13d, r13d\n.Lgc_sw_abandon:\n    cmp r13, 128\n    jae .Lgc_sw_abandoned\n    cmp [r12 + 8], rbx\n    je .Lgc_sw_abandon_next\n    mov rax, 2\n    mov rcx, 5\n    lock cmpxchg [r12], rcx\n.Lgc_sw_abandon_next:\n    add r12, 320\n    inc r13\n    jmp .Lgc_sw_abandon\n.Lgc_sw_abandoned:\n    mov qword ptr [rip + yev_gc_disabled], 1\n    call yev_gc_resume_world\n    xor eax, eax\n    jmp .Lgc_sw_ret\n.Lgc_sw_forked:\n    mov qword ptr [rip + yev_gc_disabled], 1\n.Lgc_sw_skip:\n    xor eax, eax\n.Lgc_sw_ret:\n    add rsp, 48\n    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop rbx\n    ret\n\n# Resume every parked thread.\nyev_gc_resume_world:\n    push rbx\n    push r12\n    push r13\n    mov qword ptr [rip + yev_gc_collecting], 0\n    lea r12, [rip + yev_gc_threads]\n    xor r13d, r13d\n.Lgc_rw_loop:\n    cmp r13, 128\n    jae .Lgc_rw_done\n    cmp qword ptr [r12], 3\n    jne .Lgc_rw_next\n    mov rax, 2\n    xchg [r12], rax\n    mov rax, 202\n    mov rdi, r12\n    mov esi, 1\n    mov edx, 2147483647\n    syscall\n.Lgc_rw_next:\n    add r12, 320\n    inc r13\n    jmp .Lgc_rw_loop\n.Lgc_rw_done:\n    mov qword ptr [rip + yev_gc_collector_tid], 0\n    pop r13\n    pop r12\n    pop rbx\n    ret\n\n# Flush one coalesced free run [rdi, rsi) into its bin,\n# link it into the rebuilt all-blocks list (rdx head,\n# returns new head in rax), and return its page-aligned\n# interior to the OS when large. The header and bin link\n# stay resident. Preserves rbx, r12-r15.\nyev_gc_flush_free:\n    push rbx\n    push r12\n    push r13\n    mov rbx, rdi\n    mov r12, rsi\n    mov r13, rdx\n    mov rax, r12\n    sub rax, rbx\n    sub rax, 16\n    or rax, 2\n    mov [rbx], rax\n    mov [rbx + 8], r13\n    mov rdi, rbx\n    call yev_gc_bin_push\n    lea rax, [rbx + 24]\n    add rax, 4095\n    and rax, -4096\n    mov rcx, r12\n    and rcx, -4096\n    sub rcx, rax\n    cmp rcx, 65536\n    jb .Lgc_ff_done\n    mov rdi, rax\n    mov rsi, rcx\n    mov rdx, 4\n    mov rax, 28\n    syscall\n.Lgc_ff_done:\n    mov rax, rbx\n    pop r13\n    pop r12\n    pop rbx\n    ret\n\n# mark one root/payload word: rdi = word.\n# Preserves rbx, r12-r15, rbp.\nyev_gc_mark_word:\n    mov rax, [rip + yev_gc_heap_lo]\n    cmp rdi, rax\n    jb .Lgc_mw_ret\n    mov rax, [rip + yev_gc_heap_hi]\n    cmp rdi, rax\n    jae .Lgc_mw_ret\n    xor r8d, r8d\n    mov r9, [rip + yev_gc_nchunks]\n    lea r10, [rip + yev_gc_chunks]\n.Lgc_mw_chunk:\n    cmp r8, r9\n    jae .Lgc_mw_ret\n    mov rax, r8\n    shl rax, 5\n    lea r11, [r10 + rax]\n    cmp rdi, [r11]\n    jb .Lgc_mw_next\n    cmp rdi, [r11 + 16]\n    jae .Lgc_mw_next\n    mov rax, rdi\n    sub rax, [r11]\n    shr rax, 8\n    mov rcx, [r11 + 24]\n    lea r8, [rcx + rax * 8]\n    mov rax, [r8]\n    test rax, rax\n    jz .Lgc_mw_ret\n.Lgc_mw_walk:\n    mov rcx, [rax]\n    mov rdx, rcx\n    and rdx, -16\n    lea rsi, [rax + rdx + 16]\n    cmp rdi, rsi\n    jb .Lgc_mw_found\n    mov rax, rsi\n    cmp rax, [r11 + 16]\n    jb .Lgc_mw_walk\n    ret\n.Lgc_mw_found:\n    test rcx, 3\n    jnz .Lgc_mw_ret\n    or rcx, 1\n    mov [rax], rcx\n    mov rcx, [rip + yev_gc_mark_len]\n    cmp rcx, [rip + yev_gc_mark_cap]\n    jae .Lgc_mw_grow\n    mov rdx, [rip + yev_gc_mark_stack]\n    mov [rdx + rcx * 8], rax\n    inc rcx\n    mov [rip + yev_gc_mark_len], rcx\n    ret\n.Lgc_mw_grow:\n    push rax\n    push rdi\n    mov rdi, [rip + yev_gc_mark_stack]\n    mov rsi, [rip + yev_gc_mark_cap]\n    shl rsi, 3\n    lea rdx, [rsi + rsi]\n    mov r10, 1\n    xor r8d, r8d\n    mov rax, 25\n    syscall\n    cmp rax, -4095\n    jae .Lgc_mw_overflow\n    mov [rip + yev_gc_mark_stack], rax\n    mov rax, [rip + yev_gc_mark_cap]\n    add rax, rax\n    mov [rip + yev_gc_mark_cap], rax\n    pop rdi\n    pop rax\n    mov rcx, [rip + yev_gc_mark_len]\n    mov rdx, [rip + yev_gc_mark_stack]\n    mov [rdx + rcx * 8], rax\n    inc rcx\n    mov [rip + yev_gc_mark_len], rcx\n    ret\n.Lgc_mw_overflow:\n    pop rdi\n    pop rax\n    mov qword ptr [rip + yev_gc_overflow], 1\n    ret\n.Lgc_mw_next:\n    inc r8\n    jmp .Lgc_mw_chunk\n.Lgc_mw_ret:\n    ret\n\n# conservative mark-sweep collection (see header note).\n# Caller holds the allocator lock. Preserves rbx, r12-r15,\n# rbp.\nyev_gc_collect_impl:\n    mov rax, [rip + yev_gc_disabled]\n    test rax, rax\n    jnz .Lgc_ret0\n    push rbx\n    push r12\n    push r13\n    push r14\n    push r15\n    push rbp\n    sub rsp, 104\n    # own stack top: registered slot, else entry stack\n    mov rax, 186\n    syscall\n    mov rbx, rax\n    mov rax, [rip + yev_stack_base]\n    mov [rsp + 88], rax\n    lea r12, [rip + yev_gc_threads]\n    xor ecx, ecx\n.Lgc_own_find:\n    cmp rcx, 128\n    jae .Lgc_own_done\n    cmp [r12 + 8], rbx\n    jne .Lgc_own_next\n    cmp qword ptr [r12], 2\n    jne .Lgc_own_next\n    mov rax, [r12 + 16]\n    mov [rsp + 88], rax\n    jmp .Lgc_own_done\n.Lgc_own_next:\n    add r12, 320\n    inc rcx\n    jmp .Lgc_own_find\n.Lgc_own_done:\n    cmp qword ptr [rsp + 88], 0\n    je .Lgc_skip\n    mov rax, [rip + yev_gc_mark_stack]\n    test rax, rax\n    jnz .Lgc_have_stack\n    mov rax, 9\n    xor edi, edi\n    mov rsi, 16777216\n    mov rdx, 3\n    mov r10, 34\n    mov r8, -1\n    xor r9d, r9d\n    syscall\n    cmp rax, -4095\n    jae .Lgc_no_stack\n    mov [rip + yev_gc_mark_stack], rax\n    mov qword ptr [rip + yev_gc_mark_cap], 2097152\n.Lgc_have_stack:\n    call yev_gc_stop_world\n    test rax, rax\n    jz .Lgc_skip\n    mov qword ptr [rip + yev_gc_mark_len], 0\n    mov qword ptr [rip + yev_gc_overflow], 0\n    # roots: own machine stack\n    lea r12, [rsp + 104]\n    mov r13, [rsp + 88]\n.Lgc_scan_stack:\n    cmp r12, r13\n    jae .Lgc_scan_threads\n    mov rdi, [r12]\n    call yev_gc_mark_word\n    add r12, 8\n    jmp .Lgc_scan_stack\n    # roots: parked peers (registers + stack) and every\n    # slot root box\n.Lgc_scan_threads:\n    lea rbx, [rip + yev_gc_threads]\n    xor r14d, r14d\n.Lgc_st_loop:\n    cmp r14, 128\n    jae .Lgc_scan_bss1\n    cmp qword ptr [rbx], 0\n    je .Lgc_st_next\n    mov rdi, [rbx + 32]\n    call yev_gc_mark_word\n    cmp qword ptr [rbx], 3\n    jne .Lgc_st_next\n    lea r12, [rbx + 48]\n    lea r13, [rbx + 232]\n.Lgc_st_regs:\n    cmp r12, r13\n    jae .Lgc_st_stack_init\n    mov rdi, [r12]\n    call yev_gc_mark_word\n    add r12, 8\n    jmp .Lgc_st_regs\n.Lgc_st_stack_init:\n    mov r12, [rbx + 24]\n    mov r13, [rbx + 16]\n");
@@ -8125,6 +8130,43 @@ fn validate_inheritance(ctx: &mut Ctx, src: &String) -> Unit {
 // every trait method present with a matching signature
 // (receiver kind, parameter types and borrows, return type,
 // Self substituted), and no method the trait does not declare.
+// Closure20-e: trait-signature type equality for an
+// impl on a generic owner. `Self` in the trait is the
+// owner placeholder, but the impl may spell the return
+// (or a parameter) as the generic instance over the
+// template's own parameters (`-> Box<T>` in
+// `impl Clone for Box`), which Stage 0 accepts and
+// this compiler rejected as a signature mismatch.
+// Accept exactly that spelling: same template, and
+// every argument is the corresponding parameter type.
+fn impl_sig_ty_eq(ctx: &Ctx, want: Int, got: Int,
+                  owner: Int) -> Bool {
+    if want == got {
+        return true;
+    }
+    if want != owner || got < 0
+        || ctx.tys_tmpl[owner] < 0
+        || ctx.tys_tmpl[got] != ctx.tys_tmpl[owner] {
+        return false;
+    }
+    let gt: Int = ctx.tys_tmpl[owner];
+    if ctx.tys_arg_cnt[got] != ctx.gt_tp_cnt[gt] {
+        return false;
+    }
+    var j: Int = 0;
+    while j < ctx.gt_tp_cnt[gt] {
+        let arg: Int =
+            ctx.gt_args[ctx.tys_arg_off[got] + j];
+        let pname: String =
+            ctx.gt_tp_name[ctx.gt_tp_off[gt] + j];
+        if !str_eq(&ctx.tys_name[arg], &pname) {
+            return false;
+        }
+        j = j + 1;
+    }
+    return true;
+}
+
 fn validate_impls(ctx: &mut Ctx, src: &String) -> Unit {
     var b: Int = 0;
     while b < ctx.imp_trait.len() {
@@ -8185,8 +8227,10 @@ fn validate_impls(ctx: &mut Ctx, src: &String) -> Unit {
                 if ctx.fn_params[fn_idx] != ctx.tm_params[tm] {
                     mismatch = true;
                 }
-                if subst_self(ctx, ctx.tm_ret[tm], owner)
-                    != ctx.fn_ret[fn_idx] {
+                if !impl_sig_ty_eq(
+                    ctx,
+                    subst_self(ctx, ctx.tm_ret[tm], owner),
+                    ctx.fn_ret[fn_idx], owner) {
                     mismatch = true;
                 }
                 if !mismatch {
@@ -8194,8 +8238,10 @@ fn validate_impls(ctx: &mut Ctx, src: &String) -> Unit {
                     while i < ctx.tm_params[tm] {
                         let want_ty: Int = subst_self(
                             ctx, ctx.ptys[ctx.tm_poff[tm] + i], owner);
-                        if want_ty
-                            != ctx.ptys[ctx.fn_poff[fn_idx] + i] {
+                        if !impl_sig_ty_eq(
+                            ctx, want_ty,
+                            ctx.ptys[ctx.fn_poff[fn_idx] + i],
+                            owner) {
                             mismatch = true;
                         }
                         if ctx.fn_pborrow[ctx.tm_poff[tm] + i]
@@ -9056,7 +9102,7 @@ fn compile_actor_run(ctx: &mut Ctx, src: &String,
         hi = hi + 1;
     }
     var out: String = actor_run_label(idx);
-    out = out + ":\n    push rbp\n    mov rbp, rsp\n";
+    out = out + ":\n    push rbp\n    mov rbp, rsp\n    call yev_rt_depth_enter\n";
     out = out + "    sub rsp, 32\n";
     out = out + "    mov [rbp - 8], rdi\n";
     out = out + "    mov [rbp - 16], rsi\n";
@@ -9112,7 +9158,7 @@ fn compile_actor_run(ctx: &mut Ctx, src: &String,
     }
     out = out + label_text(done_label);
     out = out + ":\n    mov rax, [rbp - 8]\n";
-    out = out + "    leave\n    ret\n";
+    out = out + "    call yev_rt_depth_exit\n    leave\n    ret\n";
     return out;
 }
 
@@ -9568,7 +9614,7 @@ fn compile_fn(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
     if gen == 2 {
         parts.push("_lazyprod");
     }
-    parts.push(":\n    push rbp\n    mov rbp, rsp\n");
+    parts.push(":\n    push rbp\n    mov rbp, rsp\n    call yev_rt_depth_enter\n");
     parts.push("    sub rsp, ");
     parts.push(int_to_string(frame));
     parts.push("\n");
@@ -9606,7 +9652,7 @@ fn compile_fn(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
     }
     parts.push("    mov rax, ");
     parts.push(slot_ref(ctx.result_slot));
-    parts.push("\n    leave\n    ret\n");
+    parts.push("\n    call yev_rt_depth_exit\n    leave\n    ret\n");
     if gen == 2 {
         // Wrapper: the callable itself. Creates the
         // capacity-1 channel, spawns the producer body with
@@ -9615,7 +9661,7 @@ fn compile_fn(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         let n: Int = param_names.len();
         let wframe: Int = (((n + 2) * 8 + 15) / 16) * 16;
         parts.push(dup(&base_label));
-        parts.push(":\n    push rbp\n    mov rbp, rsp\n");
+        parts.push(":\n    push rbp\n    mov rbp, rsp\n    call yev_rt_depth_enter\n");
         parts.push("    sub rsp, ");
         parts.push(int_to_string(wframe));
         parts.push("\n");
@@ -9659,7 +9705,7 @@ fn compile_fn(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         parts.push(slot_ref(n + 1));
         parts.push("\n    mov [rax], rcx\n");
         parts.push("    mov qword ptr [rax + 16], 0\n");
-        parts.push("    leave\n    ret\n");
+        parts.push("    call yev_rt_depth_exit\n    leave\n    ret\n");
     }
     ctx.cur_gen_elem = 0 - 1;
     ctx.cur_gen_lazy = 0;
@@ -18729,7 +18775,7 @@ fn compile_closure_body(ctx: &mut Ctx, src: &String,
     }
     let frame: Int = ((ctx.max_slot * 8 + 15) / 16) * 16;
     var out: String = label_text(ctx.cl_label[idx]);
-    out = out + ":\n    push rbp\n    mov rbp, rsp\n";
+    out = out + ":\n    push rbp\n    mov rbp, rsp\n    call yev_rt_depth_enter\n";
     out = out + "    sub rsp, ";
     out = out + int_to_string(frame);
     out = out + "\n";
@@ -18746,7 +18792,7 @@ fn compile_closure_body(ctx: &mut Ctx, src: &String,
     out = out + slot_ref(ctx.result_slot);
     out = out + ", rax\n    mov rax, ";
     out = out + slot_ref(ctx.result_slot);
-    out = out + "\n    leave\n    ret\n";
+    out = out + "\n    call yev_rt_depth_exit\n    leave\n    ret\n";
     ctx.subst_names = [];
     ctx.subst_tys = [];
     ctx.env_slot = 0;
@@ -36298,6 +36344,21 @@ fn lt_infer_type(toks: &List<MTok>, d: &LtDecls,
             }
             fi = fi + 1;
         }
+        // Closure19-e: index read through a trait
+        // bound guesses the bound `get` return type
+        // (`Self` is the parameter itself).
+        let scopes: LtBoundScopes = lt_bound_scopes(d);
+        let bmi: Int = lt_op_method_for(
+            d, &scopes, a, &head, &"get");
+        if bmi >= 0 {
+            var self_params: List<String> = [];
+            self_params.push("Self");
+            var self_args: List<String> = [];
+            self_args.push(dup(&head));
+            return lt_subst_type(&d.fn_ret[bmi],
+                                 &self_params,
+                                 &self_args);
+        }
         return "";
     }
     if lt_is(toks, b - 1, &")") {
@@ -36451,6 +36512,22 @@ fn lt_infer_type(toks: &List<MTok>, d: &LtDecls,
                         return "Task<" + &result_ty + ">";
                     }
                     return result_ty;
+                }
+                // Closure19-e: method call through a
+                // trait bound guesses the bound method's
+                // return type (`Self` is the parameter).
+                let scopes: LtBoundScopes =
+                    lt_bound_scopes(d);
+                let bmi: Int = lt_op_method_for(
+                    d, &scopes, a, &head, &mname);
+                if bmi >= 0 {
+                    var self_params: List<String> = [];
+                    self_params.push("Self");
+                    var self_args: List<String> = [];
+                    self_args.push(dup(&head));
+                    return lt_subst_type(
+                        &d.fn_ret[bmi], &self_params,
+                        &self_args);
                 }
                 return "";
             }
@@ -39672,22 +39749,39 @@ fn lt_op_method(op: &String) -> String {
     if str_eq(op, &"<=") { return "le"; }
     if str_eq(op, &">") { return "gt"; }
     if str_eq(op, &">=") { return "ge"; }
+    if str_eq(op, &"&") { return "bitand"; }
+    if str_eq(op, &"|") { return "bitor"; }
+    if str_eq(op, &"^") { return "bitxor"; }
+    if str_eq(op, &"<<") { return "shl"; }
+    if str_eq(op, &">>") { return "shr"; }
     return "";
 }
 
 fn lt_op_prec(op: &String) -> Int {
     if str_eq(op, &"*") || str_eq(op, &"/")
         || str_eq(op, &"%") {
-        return 3;
+        return 7;
     }
     if str_eq(op, &"+") || str_eq(op, &"-") {
-        return 2;
+        return 6;
+    }
+    if str_eq(op, &"<<") || str_eq(op, &">>") {
+        return 5;
     }
     if str_eq(op, &"<") || str_eq(op, &"<=")
         || str_eq(op, &">") || str_eq(op, &">=") {
-        return 1;
+        return 4;
     }
     if str_eq(op, &"==") || str_eq(op, &"!=") {
+        return 3;
+    }
+    if str_eq(op, &"&") {
+        return 2;
+    }
+    if str_eq(op, &"^") {
+        return 1;
+    }
+    if str_eq(op, &"|") {
         return 0;
     }
     return 0 - 1;
@@ -39774,6 +39868,240 @@ fn lt_find_op_method_typed(d: &LtDecls, owner: &String,
     return first;
 }
 
+
+// Closure19-e: operator dispatch through a trait bound.
+// A generic body keeps its type parameter in the lt
+// passes (the core compiler instantiates it later), so
+// `v + v` with `v: &T` and `T: Ops` rewrites to the
+// bound trait's method call here, exactly as a concrete
+// receiver rewrites to its own method. Bound scopes are
+// collected once per pass: kind 0 is a function's type
+// parameters (an unbounded parameter still records a
+// scope, so it shadows a same-named type parameter),
+// kind 1 is a type's parameters plus `Self` inside a
+// trait/interface declaration.
+struct LtBoundScopes {
+    a: List<Int>,
+    b: List<Int>,
+    param: List<String>,
+    traits: List<String>,
+    kind: List<Int>
+}
+
+fn lt_bound_scopes(d: &LtDecls) -> LtBoundScopes {
+    var scopes: LtBoundScopes = LtBoundScopes {
+        a: [], b: [], param: [], traits: [], kind: []
+    };
+    var fi: Int = 0;
+    while fi < d.fn_name.len() {
+        if d.fn_params[fi].len() > 0
+            && d.fn_body_a[fi] >= 0 {
+            let params: List<String> = lt_split(
+                &d.fn_params[fi], 44);
+            let bounds: List<String> = lt_split(
+                &d.fn_bounds[fi], 59);
+            var k: Int = 0;
+            while k < params.len() {
+                scopes.a.push(d.fn_body_a[fi]);
+                scopes.b.push(d.fn_body_b[fi]);
+                scopes.param.push(dup(&params[k]));
+                if k < bounds.len() {
+                    scopes.traits.push(dup(&bounds[k]));
+                } else {
+                    scopes.traits.push("");
+                }
+                scopes.kind.push(0);
+                k = k + 1;
+            }
+        }
+        fi = fi + 1;
+    }
+    var ti: Int = 0;
+    while ti < d.ty_name.len() {
+        if d.ty_body_a[ti] >= 0 {
+            if str_eq(&d.ty_kind[ti], &"trait")
+                || str_eq(&d.ty_kind[ti], &"interface") {
+                scopes.a.push(d.ty_body_a[ti]);
+                scopes.b.push(d.ty_body_b[ti]);
+                scopes.param.push("Self");
+                scopes.traits.push(dup(&d.ty_name[ti]));
+                scopes.kind.push(1);
+            }
+            if d.ty_params[ti].len() > 0 {
+                let params: List<String> = lt_split(
+                    &d.ty_params[ti], 44);
+                let bounds: List<String> = lt_split(
+                    &d.ty_bounds[ti], 59);
+                var k: Int = 0;
+                while k < params.len() {
+                    scopes.a.push(d.ty_body_a[ti]);
+                    scopes.b.push(d.ty_body_b[ti]);
+                    scopes.param.push(dup(&params[k]));
+                    if k < bounds.len() {
+                        scopes.traits.push(
+                            dup(&bounds[k]));
+                    } else {
+                        scopes.traits.push("");
+                    }
+                    scopes.kind.push(1);
+                    k = k + 1;
+                }
+            }
+        }
+        ti = ti + 1;
+    }
+    // Closure20-e: an impl block for a generic type
+    // brings the type's parameters (with their bounds)
+    // into scope for the whole impl body, as Stage 0's
+    // impl_type_params does; the core-trait rule adds
+    // `Clone`/`Default` as the bound of every parameter
+    // inside `impl Clone/Default for Generic`. Before
+    // this, operators and bound method calls on `T`
+    // inside such an impl body did not rewrite.
+    var ii: Int = 0;
+    while ii < d.imp_owner.len() {
+        let owner_head: String =
+            lt_type_head(&d.imp_owner[ii]);
+        let ti2: Int = lt_find_type(d, &owner_head);
+        var params2: List<String> = [];
+        var bounds2: List<String> = [];
+        if ti2 >= 0 && d.ty_params[ti2].len() > 0 {
+            params2 = lt_split(&d.ty_params[ti2], 44);
+            bounds2 = lt_split(&d.ty_bounds[ti2], 59);
+        } else if str_eq(&owner_head, &"List")
+            || str_eq(&owner_head, &"Option")
+            || str_eq(&owner_head, &"Channel")
+            || str_eq(&owner_head, &"Task")
+            || str_eq(&owner_head, &"Generator") {
+            params2.push("T");
+        } else if str_eq(&owner_head, &"Result") {
+            params2.push("T");
+            params2.push("E");
+        }
+        let core_bound: String =
+            lt_type_head(&d.imp_trait[ii]);
+        var k2: Int = 0;
+        while k2 < params2.len() {
+            var bound2: String = "";
+            if k2 < bounds2.len() {
+                bound2 = dup(&bounds2[k2]);
+            }
+            if bound2.len() == 0
+                && (str_eq(&core_bound, &"Clone")
+                    || str_eq(&core_bound, &"Default")) {
+                bound2 = dup(&core_bound);
+            }
+            scopes.a.push(d.imp_body_a[ii]);
+            scopes.b.push(d.imp_body_b[ii]);
+            scopes.param.push(dup(&params2[k2]));
+            scopes.traits.push(bound2);
+            scopes.kind.push(1);
+            k2 = k2 + 1;
+        }
+        ii = ii + 1;
+    }
+    return scopes;
+}
+
+// Operator method for a receiver head at pos: the
+// concrete type's method when it has one, otherwise the
+// method declared by a trait bound on the type
+// parameter (or `Self`) in scope at pos. -1 when neither
+// applies, so unbounded parameters keep the core
+// compiler's plain-operator error.
+fn lt_op_method_for(d: &LtDecls,
+                    scopes: &LtBoundScopes, pos: Int,
+                    head: &String,
+                    mname: &String) -> Int {
+    if head.len() == 0 {
+        return 0 - 1;
+    }
+    if lt_find_type(d, head) >= 0 {
+        let concrete: Int = lt_find_op_method(
+            d, head, mname);
+        if concrete >= 0 {
+            return concrete;
+        }
+    }
+    var kind: Int = 0;
+    while kind <= 1 {
+        var si: Int = 0;
+        while si < scopes.a.len() {
+            if scopes.kind[si] == kind
+                && pos >= scopes.a[si]
+                && pos <= scopes.b[si]
+                && str_eq(&scopes.param[si], head) {
+                let traits: List<String> = lt_split(
+                    &scopes.traits[si], 43);
+                var k: Int = 0;
+                while k < traits.len() {
+                    let trait_head: String =
+                        lt_type_head(&traits[k]);
+                    let mi: Int = lt_find_op_method(
+                        d, &trait_head, mname);
+                    if mi >= 0 {
+                        return mi;
+                    }
+                    k = k + 1;
+                }
+                return 0 - 1;
+            }
+            si = si + 1;
+        }
+        kind = kind + 1;
+    }
+    return 0 - 1;
+}
+
+fn lt_compound_base_op(t: &String) -> String {
+    if str_eq(t, &"+=") { return "+"; }
+    if str_eq(t, &"-=") { return "-"; }
+    if str_eq(t, &"*=") { return "*"; }
+    if str_eq(t, &"/=") { return "/"; }
+    if str_eq(t, &"%=") { return "%"; }
+    if str_eq(t, &"&=") { return "&"; }
+    if str_eq(t, &"|=") { return "|"; }
+    if str_eq(t, &"^=") { return "^"; }
+    return "";
+}
+
+fn lt_is_compound(t: &String) -> Bool {
+    return lt_compound_base_op(t).len() > 0;
+}
+
+// True when the method's non-self parameter is a
+// reference, so the rewritten call borrows its argument.
+fn lt_method_borrows_arg(d: &LtDecls, mi: Int) -> Bool {
+    let params: List<Int> = lt_fn_params(d, mi);
+    var k: Int = 0;
+    while k < params.len() {
+        if d.par_self[params[k]] == 0
+            && lt_starts(&d.par_ty[params[k]], &"&") {
+            return true;
+        }
+        k = k + 1;
+    }
+    return false;
+}
+
+// Matching `[` for the `]` at close, or -1.
+fn lt_reverse_open(toks: &List<MTok>, close: Int) -> Int {
+    var dep: Int = 0;
+    var j: Int = close;
+    while j >= 0 {
+        if lt_is(toks, j, &"]") {
+            dep = dep + 1;
+        } else if lt_is(toks, j, &"[") {
+            dep = dep - 1;
+            if dep == 0 {
+                return j;
+            }
+        }
+        j = j - 1;
+    }
+    return 0 - 1;
+}
+
 // End of an operator right-hand side: a unary primary,
 // extended by tighter-binding operators.
 fn lt_op_rhs_end(toks: &List<MTok>, start: Int,
@@ -39807,6 +40135,7 @@ fn lt_op_rhs_end(toks: &List<MTok>, start: Int,
 fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
     let d: LtDecls = lt_scan_decls(toks);
     let vars: LtVars = lt_var_types(toks, &d);
+    let scopes: LtBoundScopes = lt_bound_scopes(&d);
     // First find the highest precedence level with a
     // rewritable operator, so tighter operators rewrite
     // before looser ones consume their operands.
@@ -39827,20 +40156,22 @@ fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
             let lhs_ty: String = lt_infer_type(
                 toks, &d, &vars, lhs_a, i);
             let head: String = lt_type_head(&lhs_ty);
-            if head.len() > 0
-                && lt_find_type(&d, &head) >= 0 {
+            if head.len() > 0 {
                 let mname: String = lt_op_method(&t);
-                if lt_find_op_method(&d, &head, &mname) >= 0
+                if lt_op_method_for(&d, &scopes, i,
+                                    &head, &mname) >= 0
                     || (str_eq(&t, &"!=")
-                        && lt_find_op_method(&d, &head,
-                                             &"eq") >= 0) {
+                        && lt_op_method_for(&d, &scopes,
+                                            i, &head,
+                                            &"eq") >= 0) {
                     if prec > max_prec {
                         max_prec = prec;
                     }
                 }
             }
         }
-        if (str_eq(&t, &"-") || str_eq(&t, &"!"))
+        if (str_eq(&t, &"-") || str_eq(&t, &"!")
+            || str_eq(&t, &"~"))
             && (i == 0 || lt_is(toks, i - 1, &"=")
                 || lt_is(toks, i - 1, &"(")
                 || lt_is(toks, i - 1, &",")
@@ -39849,19 +40180,27 @@ fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
                 || lt_is(toks, i - 1, &"{")
                 || lt_is(toks, i - 1, &";")
                 || lt_is(toks, i - 1, &"[")
+                || lt_is(toks, i - 1, &"while")
+                || lt_is(toks, i - 1, &"if")
+                || lt_is(toks, i - 1, &"&&")
+                || lt_is(toks, i - 1, &"||")
+                || lt_is_compound(&lt_txt(toks, i - 1))
                 || lt_op_prec(&lt_txt(toks, i - 1)) >= 0) {
             let pe: Int = lt_primary_end(toks, i + 1);
             let ty: String = lt_infer_type(toks, &d, &vars,
                                            i + 1, pe);
             let head: String = lt_type_head(&ty);
-            let mname: String = if str_eq(&t, &"-") {
-                "neg"
-            } else {
-                "not"
-            };
+            var mname: String = "not";
+            if str_eq(&t, &"-") {
+                mname = "neg";
+            }
+            if str_eq(&t, &"~") {
+                mname = "bitnot";
+            }
             if head.len() > 0
-                && lt_find_op_method(&d, &head, &mname) >= 0 {
-                max_prec = 4;
+                && lt_op_method_for(&d, &scopes, i,
+                                    &head, &mname) >= 0 {
+                max_prec = 8;
             }
         }
         if str_eq(&t, &"[") && i > 0
@@ -39872,10 +40211,62 @@ fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
             let recv_ty: String = lt_infer_type(
                 toks, &d, &vars, recv_a, i);
             let head: String = lt_type_head(&recv_ty);
+            let close: Int = lt_match(toks, i);
+            // `recv[idx] = v` is a `set` call, never a
+            // `get` read; compound index assignment is
+            // handled by the compound scan below.
             if head.len() > 0
-                && lt_find_type(&d, &head) >= 0
-                && lt_find_op_method(&d, &head, &"get") >= 0 {
-                max_prec = 4;
+                && ((lt_is(toks, close, &"=")
+                     && lt_op_method_for(
+                            &d, &scopes, i, &head,
+                            &"set") >= 0)
+                    || (!lt_is(toks, close, &"=")
+                        && !lt_is_compound(
+                               &lt_txt(toks, close))
+                        && lt_op_method_for(
+                               &d, &scopes, i, &head,
+                               &"get") >= 0)) {
+                max_prec = 8;
+            }
+        }
+        if lt_is_compound(&t) && i > 0 {
+            let place_a: Int = lt_primary_start(toks, i);
+            if place_a < i {
+                let place_ty: String = lt_infer_type(
+                    toks, &d, &vars, place_a, i);
+                let head: String = lt_type_head(
+                    &place_ty);
+                let mname: String = lt_op_method(
+                    &lt_compound_base_op(&t));
+                if head.len() > 0
+                    && lt_op_method_for(&d, &scopes, i,
+                                        &head,
+                                        &mname) >= 0 {
+                    max_prec = 8;
+                } else if lt_is(toks, i - 1, &"]") {
+                    // Compound through an index whose
+                    // element is plain: `g[i] += 10`
+                    // needs the receiver's get/set pair.
+                    let open: Int = lt_reverse_open(
+                        toks, i - 1);
+                    if open > place_a {
+                        let recv_ty: String =
+                            lt_infer_type(toks, &d,
+                                          &vars, place_a,
+                                          open);
+                        let rhead: String =
+                            lt_type_head(&recv_ty);
+                        if rhead.len() > 0
+                            && lt_op_method_for(
+                                   &d, &scopes, i,
+                                   &rhead, &"get") >= 0
+                            && lt_op_method_for(
+                                   &d, &scopes, i,
+                                   &rhead, &"set") >= 0 {
+                            max_prec = 8;
+                        }
+                    }
+                }
             }
         }
         i = i + 1;
@@ -39900,16 +40291,15 @@ fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
             let lhs_ty: String = lt_infer_type(
                 toks, &d, &vars, lhs_a, i);
             let head: String = lt_type_head(&lhs_ty);
-            if head.len() > 0
-                && lt_find_type(&d, &head) >= 0 {
+            if head.len() > 0 {
                 var mname: String = lt_op_method(&t);
                 var negate: Bool = false;
                 // Infer the RHS type only for overload
                 // sets; single candidates need no typing
                 // (this pass runs on the self-host
                 // sources at fixed-point time).
-                var mi: Int = lt_find_op_method(
-                    &d, &head, &mname);
+                var mi: Int = lt_op_method_for(
+                    &d, &scopes, i, &head, &mname);
                 if lt_op_candidate_count(&d, &head, &mname)
                     > 1 {
                     let rhs_ty0: String = lt_infer_type(
@@ -39919,7 +40309,8 @@ fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
                         &d, &head, &mname, &rhs_ty0);
                 }
                 if mi < 0 && str_eq(&t, &"!=") {
-                    mi = lt_find_op_method(&d, &head, &"eq");
+                    mi = lt_op_method_for(&d, &scopes, i,
+                                          &head, &"eq");
                     if lt_op_candidate_count(&d, &head, &"eq")
                         > 1 {
                         let rhs_ty1: String = lt_infer_type(
@@ -39937,16 +40328,20 @@ fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
                     mname = dup(&d.fn_name[mi]);
                 }
                 if mi >= 0 {
-                    if prec == 1 {
+                    if prec == 4 {
                         // Ordering needs the full set.
-                        if lt_find_op_method(&d, &head,
-                                             &"lt") < 0
-                            || lt_find_op_method(
-                                &d, &head, &"le") < 0
-                            || lt_find_op_method(
-                                &d, &head, &"gt") < 0
-                            || lt_find_op_method(
-                                &d, &head, &"ge") < 0 {
+                        if lt_op_method_for(&d, &scopes,
+                                            i, &head,
+                                            &"lt") < 0
+                            || lt_op_method_for(
+                                   &d, &scopes, i,
+                                   &head, &"le") < 0
+                            || lt_op_method_for(
+                                   &d, &scopes, i,
+                                   &head, &"gt") < 0
+                            || lt_op_method_for(
+                                   &d, &scopes, i,
+                                   &head, &"ge") < 0 {
                             var msg: String = dup(&head);
                             msg = msg + " is not ordered";
                             lt_die(toks, i, &"E102", &msg);
@@ -40011,8 +40406,9 @@ fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
                     i = rhs_b - 1;
                 }
             }
-        } else if max_prec == 4
-            && (str_eq(&t, &"-") || str_eq(&t, &"!"))
+        } else if max_prec == 8
+            && (str_eq(&t, &"-") || str_eq(&t, &"!")
+                || str_eq(&t, &"~"))
             && (i == 0 || lt_is(toks, i - 1, &"=")
                 || lt_is(toks, i - 1, &"(")
                 || lt_is(toks, i - 1, &",")
@@ -40021,18 +40417,26 @@ fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
                 || lt_is(toks, i - 1, &"{")
                 || lt_is(toks, i - 1, &";")
                 || lt_is(toks, i - 1, &"[")
+                || lt_is(toks, i - 1, &"while")
+                || lt_is(toks, i - 1, &"if")
+                || lt_is(toks, i - 1, &"&&")
+                || lt_is(toks, i - 1, &"||")
+                || lt_is_compound(&lt_txt(toks, i - 1))
                 || lt_op_prec(&lt_txt(toks, i - 1)) >= 0) {
             let pe: Int = lt_primary_end(toks, i + 1);
             let ty: String = lt_infer_type(toks, &d, &vars,
                                            i + 1, pe);
             let head: String = lt_type_head(&ty);
-            let mname: String = if str_eq(&t, &"-") {
-                "neg"
-            } else {
-                "not"
-            };
+            var mname: String = "not";
+            if str_eq(&t, &"-") {
+                mname = "neg";
+            }
+            if str_eq(&t, &"~") {
+                mname = "bitnot";
+            }
             let umi: Int = if head.len() > 0 {
-                lt_find_op_method(&d, &head, &mname)
+                lt_op_method_for(&d, &scopes, i,
+                                 &head, &mname)
             } else {
                 0 - 1
             };
@@ -40046,7 +40450,7 @@ fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
                         lt_line(toks, i));
                 i = pe - 1;
             }
-        } else if max_prec == 4 && str_eq(&t, &"[")
+        } else if max_prec == 8 && str_eq(&t, &"[")
             && i > 0
             && (mt_kind(toks, i - 1) == 0
                 || lt_is(toks, i - 1, &")")
@@ -40055,47 +40459,229 @@ fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
             let recv_ty: String = lt_infer_type(
                 toks, &d, &vars, recv_a, i);
             let head: String = lt_type_head(&recv_ty);
-            var mi: Int = 0 - 1;
-            if head.len() > 0 {
-                mi = lt_find_op_method(&d, &head, &"get");
+            let close: Int = lt_match(toks, i);
+            if head.len() > 0 && lt_is(toks, close, &"=") {
+                // Index assignment is a `set` call with
+                // receiver, index and value each
+                // evaluated once.
+                let smi: Int = lt_op_method_for(
+                    &d, &scopes, i, &head, &"set");
+                if smi >= 0 {
+                    let rhs_b: Int = lt_expr_end(
+                        toks, close + 1);
+                    var text: String = lt_join_sp(
+                        toks, recv_a, i);
+                    text = text + ".";
+                    text = text + &d.fn_name[smi];
+                    text = text + "(";
+                    text = text + &lt_join_sp(
+                        toks, i + 1, close - 1);
+                    text = text + ", ";
+                    text = text + &lt_join_sp(
+                        toks, close + 1, rhs_b);
+                    text = text + ")";
+                    lt_edit(&mut e, recv_a, rhs_b, &text,
+                            lt_line(toks, i));
+                    i = rhs_b - 1;
+                }
+            } else if head.len() > 0
+                && !lt_is_compound(&lt_txt(toks, close)) {
+                var mi: Int = lt_op_method_for(
+                    &d, &scopes, i, &head, &"get");
                 if lt_op_candidate_count(&d, &head, &"get")
                     > 1 {
-                    let idx_close0: Int = lt_match(toks, i);
                     let idx_ty: String = lt_infer_type(
                         toks, &d, &vars, i + 1,
-                        idx_close0 - 1);
+                        close - 1);
                     mi = lt_find_op_method_typed(
                         &d, &head, &"get", &idx_ty);
                 }
-            }
-            if mi >= 0
-                && lt_find_type(&d, &head) >= 0 {
-                let close: Int = lt_match(toks, i);
-                let params: List<Int> = lt_fn_params(&d, mi);
-                var borrow: Bool = false;
-                var k: Int = 0;
-                while k < params.len() {
-                    if d.par_self[params[k]] == 0
-                        && lt_starts(&d.par_ty[params[k]],
-                                     &"&") {
-                        borrow = true;
+                if mi >= 0 {
+                    let borrow: Bool =
+                        lt_method_borrows_arg(&d, mi);
+                    var text: String = lt_join_sp(
+                        toks, recv_a, i);
+                    text = text + ".";
+                    text = text + &d.fn_name[mi];
+                    text = text + "(";
+                    if borrow {
+                        text = text + "&";
                     }
-                    k = k + 1;
+                    text = text + &lt_join_sp(
+                        toks, i + 1, close - 1);
+                    text = text + ")";
+                    lt_edit(&mut e, recv_a, close, &text,
+                            lt_line(toks, i));
+                    i = close - 1;
                 }
-                var text: String = lt_join_sp(toks, recv_a,
-                                              i);
-                text = text + ".";
-                text = text + &d.fn_name[mi];
-                text = text + "(";
-                if borrow {
-                    text = text + "&";
+            }
+        } else if max_prec == 8 && lt_is_compound(&t)
+            && i > 0 {
+            // Compound assignment through an operator
+            // method: `acc += v` is
+            // `acc = acc.add(&v)`, and compound through
+            // an index is a get/set pair with the index
+            // and right-hand side evaluated once into
+            // temporaries.
+            let place_a: Int = lt_primary_start(toks, i);
+            let rhs_a: Int = i + 1;
+            let rhs_b: Int = lt_expr_end(toks, rhs_a);
+            let base_op: String = lt_compound_base_op(&t);
+            let mname: String = lt_op_method(&base_op);
+            var done: Bool = false;
+            if place_a < i && lt_is(toks, i - 1, &"]") {
+                let open: Int = lt_reverse_open(
+                    toks, i - 1);
+                if open > place_a {
+                    let recv_ty: String = lt_infer_type(
+                        toks, &d, &vars, place_a, open);
+                    let rhead: String = lt_type_head(
+                        &recv_ty);
+                    let gmi: Int = if rhead.len() > 0 {
+                        lt_op_method_for(&d, &scopes, i,
+                                         &rhead, &"get")
+                    } else {
+                        0 - 1
+                    };
+                    let smi: Int = if rhead.len() > 0 {
+                        lt_op_method_for(&d, &scopes, i,
+                                         &rhead, &"set")
+                    } else {
+                        0 - 1
+                    };
+                    if gmi >= 0 && smi >= 0 {
+                        let recv_text: String =
+                            lt_join_sp(toks, place_a,
+                                       open);
+                        let idx_text: String =
+                            lt_join_sp(toks, open + 1,
+                                       i - 1);
+                        let rhs_text: String =
+                            lt_join_sp(toks, rhs_a, rhs_b);
+                        let iname: String = lt_temp(
+                            toks, i, &"idx");
+                        let rname: String = lt_temp(
+                            toks, i, &"rhs");
+                        // Element operator method, when
+                        // the element type has one (for a
+                        // bound `get` returning `Self`,
+                        // the declaring trait is the
+                        // bound trait itself).
+                        let elem_head: String =
+                            lt_type_head(&d.fn_ret[gmi]);
+                        var emi: Int = lt_op_method_for(
+                            &d, &scopes, i, &elem_head,
+                            &mname);
+                        if emi < 0 {
+                            emi = lt_find_op_method(
+                                &d, &d.fn_owner[gmi],
+                                &mname);
+                            if !str_eq(&elem_head,
+                                       &"Self")
+                                && !str_eq(&elem_head,
+                                           &rhead) {
+                                emi = 0 - 1;
+                            }
+                        }
+                        var text: String = "({ var ";
+                        text = text + &iname;
+                        text = text + " = ";
+                        text = text + &idx_text;
+                        text = text + "; var ";
+                        text = text + &rname;
+                        text = text + " = ";
+                        text = text + &rhs_text;
+                        text = text + "; ";
+                        text = text + &recv_text;
+                        text = text + ".";
+                        text = text + &d.fn_name[smi];
+                        text = text + "(";
+                        text = text + &iname;
+                        text = text + ", ";
+                        text = text + &recv_text;
+                        text = text + ".";
+                        text = text + &d.fn_name[gmi];
+                        text = text + "(";
+                        text = text + &iname;
+                        text = text + ")";
+                        if emi >= 0 {
+                            text = text + ".";
+                            text = text + &d.fn_name[emi];
+                            text = text + "(";
+                            if lt_method_borrows_arg(
+                                   &d, emi) {
+                                text = text + "&";
+                            }
+                            text = text + &rname;
+                            text = text + ")";
+                        } else {
+                            text = text + " ";
+                            text = text + &base_op;
+                            text = text + " ";
+                            text = text + &rname;
+                        }
+                        text = text + ") })";
+                        lt_edit(&mut e, place_a, rhs_b,
+                                &text, lt_line(toks, i));
+                        i = rhs_b - 1;
+                        done = true;
+                    }
                 }
-                text = text + &lt_join_sp(toks, i + 1,
-                                          close - 1);
-                text = text + ")";
-                lt_edit(&mut e, recv_a, close, &text,
-                        lt_line(toks, i));
-                i = close - 1;
+            }
+            if !done && place_a < i {
+                let place_ty: String = lt_infer_type(
+                    toks, &d, &vars, place_a, i);
+                let head: String = lt_type_head(
+                    &place_ty);
+                let mi: Int = if head.len() > 0 {
+                    lt_op_method_for(&d, &scopes, i,
+                                     &head, &mname)
+                } else {
+                    0 - 1
+                };
+                if mi >= 0 {
+                    let place_text: String = lt_join_sp(
+                        toks, place_a, i);
+                    let rhs_text: String = lt_join_sp(
+                        toks, rhs_a, rhs_b);
+                    let borrow: Bool =
+                        lt_method_borrows_arg(&d, mi);
+                    var text: String = "";
+                    if borrow
+                        && lt_primary_end(toks, rhs_a)
+                            != rhs_b {
+                        let tname: String = lt_temp(
+                            toks, i, &"rhs");
+                        text = "({ var ";
+                        text = text + &tname;
+                        text = text + " = ";
+                        text = text + &rhs_text;
+                        text = text + "; ";
+                        text = text + &place_text;
+                        text = text + " = ";
+                        text = text + &place_text;
+                        text = text + ".";
+                        text = text + &d.fn_name[mi];
+                        text = text + "(&";
+                        text = text + &tname;
+                        text = text + "); })";
+                    } else {
+                        text = dup(&place_text);
+                        text = text + " = ";
+                        text = text + &place_text;
+                        text = text + ".";
+                        text = text + &d.fn_name[mi];
+                        text = text + "(";
+                        if borrow {
+                            text = text + "&";
+                        }
+                        text = text + &rhs_text;
+                        text = text + ")";
+                    }
+                    lt_edit(&mut e, place_a, rhs_b,
+                            &text, lt_line(toks, i));
+                    i = rhs_b - 1;
+                }
             }
         }
         i = i + 1;
