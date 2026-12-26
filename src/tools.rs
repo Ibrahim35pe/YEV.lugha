@@ -149,6 +149,10 @@ fn collect_calls_expr(e: &Expr, out: &mut HashSet<String>) {
                     crate::ast::SelectArmKind::Recv { channel, .. } => {
                         collect_calls_expr(channel, out)
                     }
+                    crate::ast::SelectArmKind::Send { channel, value, .. } => {
+                        collect_calls_expr(channel, out);
+                        collect_calls_expr(value, out);
+                    }
                     crate::ast::SelectArmKind::Timeout(e) => collect_calls_expr(e, out),
                     crate::ast::SelectArmKind::Default => {}
                 }
@@ -267,6 +271,10 @@ fn names_in_expr(e: &Expr, out: &mut HashSet<String>) {
             for arm in arms {
                 match &arm.kind {
                     crate::ast::SelectArmKind::Recv { channel, .. } => names_in_expr(channel, out),
+                    crate::ast::SelectArmKind::Send { channel, value, .. } => {
+                        names_in_expr(channel, out);
+                        names_in_expr(value, out);
+                    }
                     crate::ast::SelectArmKind::Timeout(e) => names_in_expr(e, out),
                     crate::ast::SelectArmKind::Default => {}
                 }
@@ -313,6 +321,8 @@ fn stmt_span(s: &Stmt) -> crate::diag::Span {
         | Stmt::ForEach { span, .. }
         | Stmt::LetTuple { span, .. } => *span,
         Stmt::Expr(e) => e.span,
+        Stmt::GuardLet { span, .. } => *span,
+        Stmt::LocalFn(decl) => decl.span,
     }
 }
 
@@ -387,6 +397,22 @@ pub struct Manifest {
     /// `[workspace] members = [...]` relative member directories.
     /// Empty for a plain package.
     pub workspace_members: Vec<String>,
+    /// `[workspace.dependencies]` declared at a workspace root;
+    /// members inherit with `name = { workspace = true }`.
+    pub workspace_dependencies: Vec<(String, String)>,
+    pub workspace_path_dependencies: Vec<(String, String)>,
+    /// Dependency names declared `{ workspace = true }`, resolved
+    /// against the workspace root in `load_workspace`.
+    pub inherited_dependencies: Vec<String>,
+    /// `[dev-dependencies]`: parsed and validated, excluded from
+    /// normal builds (test tooling consumes them separately).
+    pub dev_dependencies: Vec<(String, String)>,
+    /// Optional dependencies (`optional = true`) not enabled by
+    /// the default feature set; excluded from resolution.
+    pub optional_dependencies: Vec<(String, String)>,
+    /// `[features] name = ["dep", ...]`; `default` enables the
+    /// optional dependencies it names.
+    pub features: Vec<(String, Vec<String>)>,
     /// Whether each field was actually declared (vs. defaulted).
     pub has_name: bool,
     pub has_version: bool,
@@ -538,6 +564,12 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
         dependencies: Vec::new(),
         path_dependencies: Vec::new(),
         workspace_members: Vec::new(),
+        workspace_dependencies: Vec::new(),
+        workspace_path_dependencies: Vec::new(),
+        inherited_dependencies: Vec::new(),
+        dev_dependencies: Vec::new(),
+        optional_dependencies: Vec::new(),
+        features: Vec::new(),
         has_name: false,
         has_version: false,
         has_entry: false,
@@ -603,6 +635,31 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
             "yev.toml:{start_line}: unterminated array/table value for `{key}`"
         ));
     }
+    // Optional dependencies resolve only when the default
+    // feature set names them.
+    if !m.optional_dependencies.is_empty() {
+        let enabled: Vec<String> = m
+            .features
+            .iter()
+            .find(|(name, _)| name == "default")
+            .map(|(_, members)| members.clone())
+            .unwrap_or_default();
+        let optional_names: Vec<String> = m
+            .optional_dependencies
+            .iter()
+            .map(|(n, _)| n.clone())
+            .collect();
+        m.optional_dependencies.clear();
+        let mut kept = Vec::new();
+        for dep in m.dependencies.drain(..) {
+            if optional_names.contains(&dep.0) && !enabled.contains(&dep.0) {
+                m.optional_dependencies.push(dep);
+            } else {
+                kept.push(dep);
+            }
+        }
+        m.dependencies = kept;
+    }
     Ok(m)
 }
 
@@ -613,8 +670,23 @@ fn apply_manifest_value(
     raw_value: &str,
     lineno: usize,
 ) -> Result<(), String> {
-    if section == "dependencies" {
-        if m.dependencies.iter().any(|(n, _)| n == key) {
+    if section == "features" {
+        let members = toml_string_array(raw_value).ok_or_else(|| {
+            format!("yev.toml:{lineno}: [features] {key} must be an array of names")
+        })?;
+        m.features.push((key.to_string(), members));
+        return Ok(());
+    }
+    if section == "dependencies"
+        || section == "dev-dependencies"
+        || section == "workspace.dependencies"
+    {
+        let existing = match section {
+            "dev-dependencies" => &m.dev_dependencies,
+            "workspace.dependencies" => &m.workspace_dependencies,
+            _ => &m.dependencies,
+        };
+        if existing.iter().any(|(n, _)| n == key) {
             return Err(format!(
                 "yev.toml:{lineno}: duplicate dependency `{key}` (declare it once)"
             ));
@@ -630,6 +702,8 @@ fn apply_manifest_value(
                 })?;
             let mut req: Option<String> = None;
             let mut path: Option<String> = None;
+            let mut workspace = false;
+            let mut optional = false;
             for part in split_top_level(inner) {
                 let Some((k, v)) = part.split_once('=') else {
                     return Err(format!(
@@ -639,26 +713,62 @@ fn apply_manifest_value(
                 match toml_key(k).as_str() {
                     "version" => req = Some(toml_string(v)),
                     "path" => path = Some(toml_string(v)),
+                    "workspace" => workspace = v.trim() == "true",
+                    "optional" => optional = v.trim() == "true",
                     other => {
                         return Err(format!(
                             "yev.toml:{lineno}: unknown key `{other}` in dependency `{key}` \
-                             (supported: version, path)"
+                             (supported: version, path, workspace, optional)"
                         ));
                     }
                 }
             }
-            if req.is_none() && path.is_none() {
+            if workspace && (req.is_some() || path.is_some()) {
+                return Err(format!(
+                    "yev.toml:{lineno}: dependency `{key}` combines workspace = true with version/path"
+                ));
+            }
+            if !workspace && req.is_none() && path.is_none() {
                 return Err(format!(
                     "yev.toml:{lineno}: dependency `{key}` declares neither version nor path"
                 ));
             }
-            m.dependencies
-                .push((key.to_string(), req.unwrap_or_else(|| "*".to_string())));
-            if let Some(path) = path {
-                m.path_dependencies.push((key.to_string(), path));
+            let req_text = req.unwrap_or_else(|| "*".to_string());
+            match section {
+                "dev-dependencies" => {
+                    m.dev_dependencies.push((key.to_string(), req_text));
+                }
+                "workspace.dependencies" => {
+                    m.workspace_dependencies.push((key.to_string(), req_text));
+                    if let Some(path) = path {
+                        m.workspace_path_dependencies.push((key.to_string(), path));
+                    }
+                }
+                _ => {
+                    m.dependencies.push((key.to_string(), req_text));
+                    if let Some(path) = path {
+                        m.path_dependencies.push((key.to_string(), path));
+                    }
+                    if workspace {
+                        m.inherited_dependencies.push(key.to_string());
+                    }
+                    if optional {
+                        m.optional_dependencies
+                            .push((key.to_string(), String::new()));
+                    }
+                }
             }
         } else {
-            m.dependencies.push((key.to_string(), toml_string(value)));
+            let req_text = toml_string(value);
+            match section {
+                "dev-dependencies" => {
+                    m.dev_dependencies.push((key.to_string(), req_text));
+                }
+                "workspace.dependencies" => {
+                    m.workspace_dependencies.push((key.to_string(), req_text));
+                }
+                _ => m.dependencies.push((key.to_string(), req_text)),
+            }
         }
         return Ok(());
     }
@@ -898,12 +1008,21 @@ struct Comparator {
     version: SemVer,
 }
 
-/// A parsed version requirement: a conjunction of comparators.
+/// One alternative of a version requirement: a conjunction of
+/// comparators (`*` matches every stable version).
+#[derive(Clone, Debug)]
+struct VersionReqAlt {
+    comparators: Vec<Comparator>,
+    any: bool,
+}
+
+/// A parsed version requirement: alternatives separated by
+/// `||`, each a conjunction of comparators. Hyphen ranges
+/// (`1.2.3 - 2.3.4`, partial upper bounds widen like npm:
+/// `1.2 - 2.3` is `>=1.2.0 <2.4.0`) are one alternative.
 #[derive(Clone, Debug)]
 pub struct VersionReq {
-    comparators: Vec<Comparator>,
-    /// True for `*` / empty: matches every stable version.
-    any: bool,
+    alternatives: Vec<VersionReqAlt>,
 }
 
 impl VersionReq {
@@ -918,29 +1037,31 @@ impl VersionReq {
     }
 
     fn matches_semver(&self, v: &SemVer) -> bool {
-        if v.is_prerelease() {
-            // npm rule: a prerelease only matches when some
-            // comparator mentions a prerelease of the same core.
-            let mentioned = self
-                .comparators
-                .iter()
-                .any(|c| c.version.is_prerelease() && c.version.core() == v.core());
-            if !mentioned {
-                return false;
+        self.alternatives.iter().any(|alt| {
+            if v.is_prerelease() {
+                // npm rule: a prerelease only matches when some
+                // comparator mentions a prerelease of the same core.
+                let mentioned = alt
+                    .comparators
+                    .iter()
+                    .any(|c| c.version.is_prerelease() && c.version.core() == v.core());
+                if !mentioned {
+                    return false;
+                }
             }
-        }
-        if self.any {
-            return true;
-        }
-        self.comparators.iter().all(|c| {
-            let ord = compare_semver(v, &c.version);
-            match c.op {
-                CmpOp::Eq => ord == std::cmp::Ordering::Equal,
-                CmpOp::Gt => ord == std::cmp::Ordering::Greater,
-                CmpOp::Ge => ord != std::cmp::Ordering::Less,
-                CmpOp::Lt => ord == std::cmp::Ordering::Less,
-                CmpOp::Le => ord != std::cmp::Ordering::Greater,
+            if alt.any {
+                return true;
             }
+            alt.comparators.iter().all(|c| {
+                let ord = compare_semver(v, &c.version);
+                match c.op {
+                    CmpOp::Eq => ord == std::cmp::Ordering::Equal,
+                    CmpOp::Gt => ord == std::cmp::Ordering::Greater,
+                    CmpOp::Ge => ord != std::cmp::Ordering::Less,
+                    CmpOp::Lt => ord == std::cmp::Ordering::Less,
+                    CmpOp::Le => ord != std::cmp::Ordering::Greater,
+                }
+            })
         })
     }
 }
@@ -951,26 +1072,101 @@ pub fn parse_requirement(text: &str) -> Result<VersionReq, String> {
     let text = text.trim();
     if text.is_empty() || text == "*" || text.eq_ignore_ascii_case("x") {
         return Ok(VersionReq {
-            comparators: Vec::new(),
-            any: true,
+            alternatives: vec![VersionReqAlt {
+                comparators: Vec::new(),
+                any: true,
+            }],
         });
     }
-    let mut comparators = Vec::new();
-    for token in text.split(|c: char| c == ',' || c.is_whitespace()) {
-        let token = token.trim();
-        if token.is_empty() {
+    let mut alternatives = Vec::new();
+    for alt_text in text.split("||") {
+        let alt_text = alt_text.trim();
+        if alt_text.is_empty() {
+            return Err(format!(
+                "invalid version requirement `{text}`: empty alternative"
+            ));
+        }
+        if alt_text == "*" || alt_text.eq_ignore_ascii_case("x") {
+            alternatives.push(VersionReqAlt {
+                comparators: Vec::new(),
+                any: true,
+            });
             continue;
         }
-        parse_comparator(token, &mut comparators)
-            .map_err(|e| format!("invalid version requirement `{text}`: {e}"))?;
+        let tokens: Vec<&str> = alt_text
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|tok| !tok.is_empty())
+            .collect();
+        let mut comparators = Vec::new();
+        let mut i = 0;
+        while i < tokens.len() {
+            // Hyphen range: `low - high` (spaces required, so
+            // prerelease hyphens are never mistaken for it).
+            if i + 2 < tokens.len() && tokens[i + 1] == "-" {
+                parse_hyphen_range(tokens[i], tokens[i + 2], &mut comparators)
+                    .map_err(|e| format!("invalid version requirement `{text}`: {e}"))?;
+                i += 3;
+                continue;
+            }
+            if tokens[i] == "-" {
+                return Err(format!("invalid version requirement `{text}`: stray `-`"));
+            }
+            parse_comparator(tokens[i], &mut comparators)
+                .map_err(|e| format!("invalid version requirement `{text}`: {e}"))?;
+            i += 1;
+        }
+        if comparators.is_empty() {
+            return Err(format!("invalid version requirement `{text}`: empty"));
+        }
+        alternatives.push(VersionReqAlt {
+            comparators,
+            any: false,
+        });
     }
-    if comparators.is_empty() {
-        return Err(format!("invalid version requirement `{text}`: empty"));
+    Ok(VersionReq { alternatives })
+}
+
+fn parse_hyphen_range(low: &str, high: &str, out: &mut Vec<Comparator>) -> Result<(), String> {
+    let (low_v, low_written) =
+        parse_semver_partial(low).ok_or_else(|| format!("`{low}` is not a valid version"))?;
+    let (high_v, high_written) =
+        parse_semver_partial(high).ok_or_else(|| format!("`{high}` is not a valid version"))?;
+    if low_written < 3 && low_v.is_prerelease() {
+        return Err(format!(
+            "`{low}`: a partial version cannot carry a prerelease"
+        ));
     }
-    Ok(VersionReq {
-        comparators,
-        any: false,
-    })
+    out.push(Comparator {
+        op: CmpOp::Ge,
+        version: low_v,
+    });
+    if high_written == 3 {
+        out.push(Comparator {
+            op: CmpOp::Le,
+            version: high_v,
+        });
+    } else if high_written == 2 {
+        out.push(Comparator {
+            op: CmpOp::Lt,
+            version: SemVer {
+                major: high_v.major,
+                minor: high_v.minor + 1,
+                patch: 0,
+                pre: Vec::new(),
+            },
+        });
+    } else {
+        out.push(Comparator {
+            op: CmpOp::Lt,
+            version: SemVer {
+                major: high_v.major + 1,
+                minor: 0,
+                patch: 0,
+                pre: Vec::new(),
+            },
+        });
+    }
+    Ok(())
 }
 
 fn parse_comparator(token: &str, out: &mut Vec<Comparator>) -> Result<(), String> {
@@ -1152,8 +1348,18 @@ fn push_partial_range(out: &mut Vec<Comparator>, base: &SemVer, written: usize) 
     });
 }
 
+/// A dist-tag requirement (`latest`, `stable`, `beta`,
+/// `nightly`): resolved against the registry's release
+/// channels at resolution time, never by version matching.
+pub fn requirement_dist_tag(text: &str) -> Option<&str> {
+    match text.trim() {
+        tag @ ("latest" | "stable" | "beta" | "nightly") => Some(tag),
+        _ => None,
+    }
+}
+
 pub fn valid_requirement(text: &str) -> bool {
-    parse_requirement(text).is_ok()
+    requirement_dist_tag(text).is_some() || parse_requirement(text).is_ok()
 }
 
 /// When a requirement names exactly one version (bare/`=` full
@@ -1163,6 +1369,13 @@ pub fn valid_requirement(text: &str) -> bool {
 /// resolving the version they named.
 pub fn requirement_exact(text: &str) -> Option<String> {
     let text = text.trim();
+    // Dist-tags are channel names, never exact versions: the
+    // legacy-exact rule below would otherwise claim `stable`
+    // (a valid path component) and HTTP resolution would fetch
+    // /packages/{name}/stable/... instead of the channel.
+    if requirement_dist_tag(text).is_some() {
+        return None;
+    }
     if let Some(rest) = text.strip_prefix('=') {
         let rest = rest.trim();
         if parse_semver(rest).is_some() {
@@ -1304,8 +1517,98 @@ fn fn_signature(f: &FnDecl) -> String {
     format!("fn {}{}({}) -> {}", f.name, tp, params, ty_str(&f.ret))
 }
 
-/// Generate Markdown API documentation from a program's declarations.
-pub fn generate_doc(prog: &Program, title: &str) -> String {
+/// Doc comments (`///` lines and `/** ... */` blocks, spec ch6.1)
+/// immediately preceding a declaration, keyed by declaration name.
+/// Attribute lines (`@derive(...)`) between the comment and the
+/// declaration do not break the attachment; anything else does.
+fn doc_comments(source: &str) -> std::collections::HashMap<String, String> {
+    let mut map: std::collections::HashMap<String, String> = Default::default();
+    let mut pending: Vec<String> = Vec::new();
+    let mut in_block = false;
+    for raw in source.lines() {
+        let line = raw.trim();
+        if in_block {
+            if let Some(end) = line.find("*/") {
+                let text = line[..end].trim().trim_start_matches('*').trim();
+                if !text.is_empty() {
+                    pending.push(text.to_string());
+                }
+                in_block = false;
+            } else {
+                let text = line.trim_start_matches('*').trim();
+                pending.push(text.to_string());
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("///") {
+            pending.push(rest.trim().to_string());
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("/**") {
+            if let Some(end) = rest.find("*/") {
+                let text = rest[..end].trim();
+                if !text.is_empty() {
+                    pending.push(text.to_string());
+                }
+            } else {
+                if !rest.trim().is_empty() {
+                    pending.push(rest.trim().to_string());
+                }
+                in_block = true;
+            }
+            continue;
+        }
+        if line.starts_with('@') {
+            continue;
+        }
+        if !pending.is_empty() {
+            let decl = [
+                "fn ",
+                "async fn ",
+                "generator fn ",
+                "struct ",
+                "record ",
+                "enum ",
+                "union ",
+                "trait ",
+                "interface ",
+                "class ",
+                "abstract class ",
+                "final class ",
+                "sealed class ",
+                "const ",
+                "type ",
+                "macro ",
+                "actor ",
+                "extension ",
+            ]
+            .iter()
+            .find_map(|kw| line.strip_prefix(kw));
+            if let Some(rest) = decl {
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if !name.is_empty() {
+                    map.entry(name).or_insert_with(|| pending.join("\n"));
+                }
+            }
+            pending.clear();
+        }
+    }
+    map
+}
+
+/// Generate Markdown API documentation from a program's declarations,
+/// including each declaration's `///` / `/** */` doc comment.
+pub fn generate_doc(prog: &Program, title: &str, source: &str) -> String {
+    let docs = doc_comments(source);
+    let doc_for = |name: &str| -> String {
+        match docs.get(name) {
+            Some(text) => format!("{text}\n\n"),
+            None => String::new(),
+        }
+    };
     let mut out = format!("# {title}\n\nGenerated by `yevc doc`.\n");
     for item in &prog.items {
         match item {
@@ -1316,8 +1619,9 @@ pub fn generate_doc(prog: &Program, title: &str) -> String {
                     continue;
                 }
                 out.push_str(&format!(
-                    "\n## `{}`\n\n```yev\n{}\n```\n",
+                    "\n## `{}`\n\n{}```yev\n{}\n```\n",
                     f.name,
+                    doc_for(&f.name),
                     fn_signature(f)
                 ));
             }
@@ -1328,8 +1632,10 @@ pub fn generate_doc(prog: &Program, title: &str) -> String {
                     format!("<{}>", s.type_params.join(", "))
                 };
                 out.push_str(&format!(
-                    "\n## `struct {}{}`\n\n| field | type |\n|---|---|\n",
-                    s.name, tp
+                    "\n## `struct {}{}`\n\n{}| field | type |\n|---|---|\n",
+                    s.name,
+                    tp,
+                    doc_for(&s.name)
                 ));
                 for (name, t, _) in &s.fields {
                     out.push_str(&format!("| `{name}` | `{}` |\n", ty_str(t)));
@@ -1341,7 +1647,12 @@ pub fn generate_doc(prog: &Program, title: &str) -> String {
                 } else {
                     format!("<{}>", e.type_params.join(", "))
                 };
-                out.push_str(&format!("\n## `enum {}{}`\n\n", e.name, tp));
+                out.push_str(&format!(
+                    "\n## `enum {}{}`\n\n{}",
+                    e.name,
+                    tp,
+                    doc_for(&e.name)
+                ));
                 for (name, payload, _) in &e.variants {
                     if payload.is_empty() {
                         out.push_str(&format!("- `{name}`\n"));
@@ -1355,7 +1666,7 @@ pub fn generate_doc(prog: &Program, title: &str) -> String {
                 }
             }
             Item::Trait(t) => {
-                out.push_str(&format!("\n## `trait {}`\n\n", t.name));
+                out.push_str(&format!("\n## `trait {}`\n\n{}", t.name, doc_for(&t.name)));
                 for m in &t.methods {
                     let params = m
                         .params
@@ -1398,10 +1709,20 @@ pub fn generate_doc(prog: &Program, title: &str) -> String {
                 if c.name.starts_with('$') {
                     continue;
                 }
-                out.push_str(&format!("\n## `const {}: {}`\n", c.name, ty_str(&c.ty)));
+                out.push_str(&format!(
+                    "\n## `const {}: {}`\n\n{}",
+                    c.name,
+                    ty_str(&c.ty),
+                    doc_for(&c.name)
+                ));
             }
             Item::TypeAlias(a) => {
-                out.push_str(&format!("\n## `type {} = {}`\n", a.name, ty_str(&a.ty)));
+                out.push_str(&format!(
+                    "\n## `type {} = {}`\n\n{}",
+                    a.name,
+                    ty_str(&a.ty),
+                    doc_for(&a.name)
+                ));
             }
             Item::Class(c) => {
                 let mut head = String::new();
@@ -1428,7 +1749,7 @@ pub fn generate_doc(prog: &Program, title: &str) -> String {
                             .join(", ")
                     ));
                 }
-                out.push_str(&format!("\n## `{head}`\n\n"));
+                out.push_str(&format!("\n## `{head}`\n\n{}", doc_for(&c.name)));
                 for field in &c.fields {
                     out.push_str(&format!(
                         "- `{} {}: {}`\n",
@@ -1468,13 +1789,14 @@ pub fn generate_doc(prog: &Program, title: &str) -> String {
             }
             Item::Macro(m) => {
                 out.push_str(&format!(
-                    "\n## `macro {}({})`\n",
+                    "\n## `macro {}({})`\n\n{}",
                     m.name,
-                    m.params.join(", ")
+                    m.params.join(", "),
+                    doc_for(&m.name)
                 ));
             }
             Item::Actor(a) => {
-                out.push_str(&format!("\n## `actor {}`\n\n", a.name));
+                out.push_str(&format!("\n## `actor {}`\n\n{}", a.name, doc_for(&a.name)));
                 for (name, t, _) in &a.fields {
                     out.push_str(&format!("- `{name}: {}`\n", ty_str(t)));
                 }
@@ -1484,7 +1806,7 @@ pub fn generate_doc(prog: &Program, title: &str) -> String {
                     }
                 }
             }
-            Item::Import(_, _) => {}
+            Item::Import(_, _, _, _) => {}
         }
     }
     out
@@ -1698,6 +2020,18 @@ pub fn resolve_in_registry(
     if !valid_package_name(name) {
         return Err(format!("invalid package name `{name}`"));
     }
+    // Operator blocklist (.registry/blocked.json): a blocked name
+    // never resolves from this registry, whatever version or
+    // channel was asked for. Vendor/cache directories carry no
+    // .registry state, so already-downloaded packages are
+    // unaffected (same rule as yanked versions below).
+    if registry_is_blocked(registry, name)? {
+        return Err(format!(
+            "package `{name}` is blocked by registry policy in {}; \
+             refusing to resolve it",
+            registry.display()
+        ));
+    }
     let pkg_dir = registry.join(name);
     if std::fs::symlink_metadata(&pkg_dir)
         .map(|m| m.file_type().is_symlink())
@@ -1715,6 +2049,37 @@ pub fn resolve_in_registry(
     // already-downloaded packages keep resolving offline after a yank.
     let yanked = yanked_versions(registry, name)?;
     let version = match version {
+        Some(req) if requirement_dist_tag(req).is_some() => {
+            let tag = requirement_dist_tag(req).unwrap();
+            if tag == "latest" {
+                let versions = available_versions_in_registry(registry, name)?;
+                latest_version(&versions).cloned().ok_or_else(|| {
+                    format!(
+                        "package `{name}` has no published (non-yanked) versions in registry {}",
+                        registry.display()
+                    )
+                })?
+            } else {
+                let channels = load_channels(registry)?;
+                let picked = channels
+                    .get(name)
+                    .and_then(|m| m.get(tag))
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!(
+                            "package `{name}` has no `{tag}` channel in registry {}",
+                            registry.display()
+                        )
+                    })?;
+                if yanked.iter().any(|y| y == &picked) && !allow_yanked() {
+                    return Err(format!(
+                        "package `{name}` {picked} (channel `{tag}`) is yanked in registry {}",
+                        registry.display()
+                    ));
+                }
+                picked
+            }
+        }
         Some(req) => match requirement_exact(req) {
             Some(exact) => {
                 if !valid_version(&exact) {
@@ -2004,7 +2369,7 @@ pub fn resolve_package(
         return Err(format!("invalid package name `{name}`"));
     }
     if let Some(req) = version {
-        if requirement_exact(req).is_none() {
+        if requirement_exact(req).is_none() && requirement_dist_tag(req).is_none() {
             parse_requirement(req).map_err(|e| format!("package `{name}`: {e}"))?;
         }
     }
@@ -2955,6 +3320,46 @@ fn cache_is_valid(
     })
 }
 
+/// Warn (stderr) about advisories embedded in a registry index
+/// (stage-3 route/field, spec 15.3: warn about
+/// known-vulnerable packages). Both advisory shapes are read:
+/// stage-7 `version` and stage-3 `versions` list.
+fn warn_index_advisories(json: &Json, name: &str) {
+    if let Some(advisories) = json.get("advisories").and_then(Json::as_arr) {
+        for advisory in advisories {
+            let id = advisory.get("id").and_then(Json::as_str).unwrap_or("");
+            let severity = advisory
+                .get("severity")
+                .and_then(Json::as_str)
+                .unwrap_or("");
+            let summary = advisory.get("summary").and_then(Json::as_str).unwrap_or("");
+            let versions = advisory
+                .get("versions")
+                .and_then(Json::as_arr)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .filter(|v| !v.is_empty())
+                .or_else(|| {
+                    advisory
+                        .get("version")
+                        .and_then(Json::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_default();
+            if versions.is_empty() {
+                eprintln!("warning: advisory {id} ({severity}) for `{name}`: {summary}");
+            } else {
+                eprintln!("warning: advisory {id} ({severity}) for `{name}` {versions}: {summary}");
+            }
+        }
+    }
+}
+
 /// Published (non-yanked) versions from an HTTP registry index.
 fn http_index_versions(base_url: &str, name: &str) -> Result<Vec<String>, String> {
     let base = parse_http_base(base_url)?;
@@ -2971,6 +3376,7 @@ fn http_index_versions(base_url: &str, name: &str) -> Result<Vec<String>, String
             base.display
         )
     })?;
+    warn_index_advisories(&json, name);
     let yanked: Vec<String> = json
         .get("yanked")
         .and_then(Json::as_arr)
@@ -3031,6 +3437,55 @@ fn resolve_package_http(
                 http_index_versions(base_url, name)?
             };
             let picked = match version {
+                Some(req) if requirement_dist_tag(req) == Some("latest") => {
+                    latest_version(&versions).cloned().ok_or_else(|| {
+                        format!(
+                            "package `{name}` has no published versions in registry {}",
+                            base.display
+                        )
+                    })?
+                }
+                Some(req) if requirement_dist_tag(req).is_some() => {
+                    let tag = requirement_dist_tag(req).unwrap();
+                    if offline_mode() {
+                        return Err(format!(
+                            "package `{name}` channel `{tag}` cannot be resolved offline; vendor it with `yevc vendor` or unset YEV_OFFLINE"
+                        ));
+                    }
+                    let body = http_get(
+                        &base,
+                        &format!("/packages/{}/channels", url_encode_segment(name)),
+                    )?;
+                    let text = String::from_utf8(body).map_err(|_| {
+                        format!("registry {} sent non-UTF-8 channel data", base.display)
+                    })?;
+                    let json = parse_json(&text).map_err(|e| {
+                        format!("registry {} sent invalid channel data: {e}", base.display)
+                    })?;
+                    let picked = json
+                        .get("channels")
+                        .and_then(|c| c.get(tag))
+                        .and_then(|v| v.as_str())
+                        .map(|v| v.to_string())
+                        .ok_or_else(|| {
+                            format!(
+                                "package `{name}` has no `{tag}` channel in registry {}",
+                                base.display
+                            )
+                        })?;
+                    // A channel yanked after it was set must not
+                    // resolve fresh (the index list above already
+                    // excludes yanked versions; lockfile
+                    // reproduction sets YEV_ALLOW_YANKED=1).
+                    if !versions.iter().any(|v| v == &picked) && !allow_yanked() {
+                        return Err(format!(
+                            "package `{name}` {picked} (channel `{tag}`) is yanked \
+                             or not published in registry {}",
+                            base.display
+                        ));
+                    }
+                    picked
+                }
                 Some(req) => best_satisfying(&versions, &[req]).cloned().ok_or_else(|| {
                     format!(
                         "no published version of `{name}` in registry {} satisfies \
@@ -5112,6 +5567,41 @@ pub fn load_workspace(root: &std::path::Path) -> Result<Workspace, String> {
         }
         members.push((dir, manifest));
     }
+    // [workspace.dependencies] inheritance: a member's
+    // `{ workspace = true }` takes the root requirement (and
+    // root-relative path, made absolute) verbatim.
+    for (dir, manifest) in members.iter_mut() {
+        for name in manifest.inherited_dependencies.clone() {
+            let Some((_, req)) = root_manifest
+                .workspace_dependencies
+                .iter()
+                .find(|(n, _)| n == &name)
+            else {
+                return Err(format!(
+                    "workspace member `{}` inherits dependency `{name}` but the root [workspace.dependencies] does not declare it",
+                    manifest.name
+                ));
+            };
+            let req = req.clone();
+            for dep in manifest.dependencies.iter_mut() {
+                if dep.0 == name {
+                    dep.1 = req.clone();
+                }
+            }
+            if let Some((_, path)) = root_manifest
+                .workspace_path_dependencies
+                .iter()
+                .find(|(n, _)| n == &name)
+            {
+                let absolute = root.join(path);
+                manifest
+                    .path_dependencies
+                    .push((name.clone(), absolute.to_string_lossy().to_string()));
+            }
+            let _ = dir;
+        }
+        manifest.inherited_dependencies.clear();
+    }
     Ok(Workspace {
         root: root.to_path_buf(),
         root_manifest,
@@ -5412,9 +5902,28 @@ pub fn resolve_graph(
                 ));
             }
             // Registry/vendor resolution with unification.
+            // Dist-tag requirements (stable/beta/nightly/latest)
+            // name a registry channel, not a version range:
+            // they resolve through the registry (local
+            // channels.json or the https channels route), and
+            // every other requirement must match the channel's
+            // version. A lock pin recorded from an earlier
+            // channel resolution is honoured (reproducible
+            // builds; `yevc update` drops pins and re-resolves
+            // the channel).
             let exacts: Vec<String> = reqs.iter().filter_map(|r| requirement_exact(r)).collect();
+            let mut tags: Vec<&str> = Vec::new();
+            for req in &reqs {
+                if let Some(tag) = requirement_dist_tag(req) {
+                    if !tags.contains(&tag) {
+                        tags.push(tag);
+                    }
+                }
+            }
             let version = if let Some(pin) = pins.iter().find(|p| &p.name == name) {
-                if reqs.iter().all(|r| requirement_matches(r, &pin.version)) {
+                if reqs.iter().all(|r| {
+                    requirement_dist_tag(r).is_some() || requirement_matches(r, &pin.version)
+                }) {
                     Some(pin.version.clone())
                 } else {
                     None
@@ -5424,6 +5933,45 @@ pub fn resolve_graph(
             };
             let version = match version {
                 Some(v) => v,
+                None if !tags.is_empty() => {
+                    let mut picked: Option<String> = None;
+                    for tag in &tags {
+                        let cache_key = (name.clone(), format!("@{tag}"), false);
+                        let pkg = match resolve_cache.get(&cache_key) {
+                            Some(pkg) => pkg.clone(),
+                            None => {
+                                let pkg = resolve_package(name, Some(tag), extra).map_err(|e| {
+                                    format!("dependency `{name}` {tag} ({}): {e}", describe(&cons))
+                                })?;
+                                resolve_cache.insert(cache_key, pkg.clone());
+                                pkg
+                            }
+                        };
+                        match &picked {
+                            None => picked = Some(pkg.version.clone()),
+                            Some(existing) if *existing != pkg.version => {
+                                return Err(format!(
+                                    "conflicting requirements for `{name}`: {} — channels \
+                                     resolve to different versions ({existing} vs {})",
+                                    describe(&cons),
+                                    pkg.version
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                    let picked = picked.expect("at least one tag");
+                    if !reqs.iter().all(|r| {
+                        requirement_dist_tag(r).is_some() || requirement_matches(r, &picked)
+                    }) {
+                        return Err(format!(
+                            "conflicting requirements for `{name}`: {} — channel version \
+                             {picked} does not satisfy all of them",
+                            describe(&cons)
+                        ));
+                    }
+                    picked
+                }
                 None if !exacts.is_empty() => {
                     let exact = exacts[0].clone();
                     if !reqs.iter().all(|r| requirement_matches(r, &exact)) {
@@ -6031,6 +6579,12 @@ pub fn instrument_program(
         items.push(Item::Fn(FnDecl {
             annotations: Vec::new(),
             defaults: Vec::new(),
+            variadic: false,
+            is_pure: false,
+            is_inline: false,
+            is_noinline: false,
+            is_tailrec: false,
+            is_static: false,
             requires: Vec::new(),
             ensures: Vec::new(),
             generator: GeneratorKind::None,
@@ -6133,7 +6687,7 @@ pub fn validate_manifest_basic(m: &Manifest, require_declared: bool) -> Result<(
                 "invalid dependency name `{dep_name}` in yev.toml (letters, digits, `-`, `_` only)"
             ));
         }
-        if requirement_exact(dep_req).is_none() {
+        if requirement_exact(dep_req).is_none() && requirement_dist_tag(dep_req).is_none() {
             parse_requirement(dep_req).map_err(|e| {
                 format!("invalid dependency `{dep_name} = \"{dep_req}\"` in yev.toml: {e}")
             })?;
@@ -6789,8 +7343,16 @@ pub fn outdated_dependencies(dir: &std::path::Path) -> ToolResult<Vec<OutdatedRo
         let versions = available_versions(&name, &ctx.extra)
             .map_err(|e| ToolError::refused(format!("cannot check `{name}` for updates: {e}")))?;
         let req_refs: Vec<&str> = reqs.iter().map(|r| r.as_str()).collect();
+        // A channel requirement wants the channel's current
+        // version, not the highest in a range.
+        let wanted = match reqs.iter().find_map(|r| requirement_dist_tag(r)) {
+            Some(tag) => resolve_package(&name, Some(tag), &ctx.extra)
+                .map(|pkg| pkg.version)
+                .ok(),
+            None => best_satisfying(&versions, &req_refs).cloned(),
+        };
         rows.push(OutdatedRow {
-            wanted: best_satisfying(&versions, &req_refs).cloned(),
+            wanted,
             latest: latest_version(&versions).cloned(),
             name,
             requirement: reqs.join(", "),
@@ -7711,6 +8273,7 @@ const YEV_STD_CRYPTO: &str = include_str!("../std/crypto.yev");
 const YEV_STD_X509: &str = include_str!("../std/x509.yev");
 const YEV_STD_TLS: &str = include_str!("../std/tls.yev");
 const YEV_STD_HTTP: &str = include_str!("../std/http.yev");
+const YEV_STD_HTTP2: &str = include_str!("../std/http2.yev");
 const YEV_STD_HTTPS: &str = include_str!("../std/https.yev");
 
 /// One self-contained YEV program: the std units the HTTPS layer
@@ -7725,6 +8288,7 @@ fn yev_https_program(main_source: &str) -> String {
         YEV_STD_X509,
         YEV_STD_TLS,
         YEV_STD_HTTP,
+        YEV_STD_HTTP2,
         YEV_STD_HTTPS,
     ] {
         for line in unit.lines() {
@@ -7887,7 +8451,8 @@ fn main() -> Int {
         return 1;
     }
     println("yev registry serving https://127.0.0.1:"
-        + to_string(port) + "/ (TLS, std/https.yev)");
+        + to_string(port)
+        + "/ (TLS, HTTP/2 + HTTP/1.1, concurrent, std/https.yev)");
     var result = https_serve_dynamic(port, &arg(2),
         &chain_pem, &key_pem, max_requests);
     match result {
@@ -8382,7 +8947,7 @@ pub fn snapshot_registry(
         std::fs::create_dir_all(&pkg_docroot)
             .map_err(|e| format!("cannot create {}: {e}", pkg_docroot.display()))?;
         let yanked = yanked_versions(registry, &name)?;
-        let index = registry_index_json(&name, &versions, &yanked);
+        let index = registry_index_json_full(registry, &name, &versions, &yanked);
         // The versions index lives at packages/{name}.json; the
         // YEV file server maps GET /packages/{name} onto it with
         // its "<path>.json" fallback (see std/https.yev), since
@@ -8428,10 +8993,14 @@ pub fn snapshot_registry(
 /// `yevc registry serve`: verify every published package, then
 /// serve the live registry over TLS in the foreground. The YEV
 /// https helper (std/https.yev `https_serve_dynamic`) terminates
-/// TLS and frames one request per connection; this process
-/// decides each response (`registry_handle_request`: index,
-/// metadata, files, authenticated publish/yank), so publishes
-/// and yanks take effect without a restart. Startup still
+/// TLS and frames requests concurrently -- HTTP/2 (ALPN "h2",
+/// multiplexed streams) and HTTP/1.1 (one request per
+/// connection) on the same port, one thread per connection;
+/// this process decides each response on its own thread
+/// (`registry_handle_request`: index, metadata, files,
+/// authenticated publish/yank; mutations serialized inside),
+/// so publishes and yanks take effect without a restart and
+/// parallel clients are served in parallel. Startup still
 /// snapshots the registry once purely as verification: a
 /// tampered package refuses the serve instead of being served.
 /// Publishing/yanking require a configured token
@@ -8523,51 +9092,96 @@ pub fn registry_serve_tls(
             .arg(max_requests.to_string())
             .spawn()
             .map_err(|e| format!("cannot run the https serve helper: {e}"))?;
-        // Host loop: answer each framed request until the helper
-        // exits (max_requests reached or a fatal error).
+        // Host loop (closure batch 8): the helper serves
+        // connections concurrently (HTTP/2 streams and
+        // HTTP/1.1 alike) and frames each request as
+        // req-<seq>.bin/.ready; answer every framed request
+        // on its own thread until the helper exits
+        // (max_requests reached and drained, or a fatal
+        // error). registry_handle_request serializes
+        // mutations internally, so parallel threads cannot
+        // race registry state (see its locking note).
+        let registry_owned = registry.to_path_buf();
+        let ipc_owned = ipc_dir.clone();
         loop {
-            let req_ready = ipc_dir.join("req.ready");
-            if req_ready.is_file() {
-                let ready_text = std::fs::read_to_string(&req_ready).unwrap_or_default();
-                let mut fields = ready_text.split_whitespace();
-                let seq: u64 = fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-                let declared: usize = fields
-                    .next()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(usize::MAX);
-                let request = std::fs::read(ipc_dir.join("req.bin")).unwrap_or_default();
-                let _ = std::fs::remove_file(&req_ready);
-                let _ = std::fs::remove_file(ipc_dir.join("req.bin"));
-                let response = if request.len() == declared {
-                    registry_handle_request(registry, &request)
-                } else {
-                    registry_error_response(400, "malformed request framing")
-                };
-                // One log line per request (method, path,
-                // status; never headers or bodies, so no token
-                // material reaches the log).
-                let request_line = String::from_utf8_lossy(&request)
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .split_whitespace()
-                    .take(2)
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let status = String::from_utf8_lossy(&response)
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap_or("?")
-                    .to_string();
-                eprintln!("yev registry: {request_line} -> {status}");
-                std::fs::write(ipc_dir.join("resp.bin"), &response)
-                    .map_err(|e| format!("cannot write registry response: {e}"))?;
-                std::fs::write(
-                    ipc_dir.join("resp.ready"),
-                    format!("{seq} {}", response.len()),
-                )
-                .map_err(|e| format!("cannot write registry response: {e}"))?;
-                continue;
+            let mut claimed_any = false;
+            if let Ok(entries) = std::fs::read_dir(&ipc_owned) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let Some(seq_text) = name
+                        .strip_prefix("req-")
+                        .and_then(|rest| rest.strip_suffix(".ready"))
+                    else {
+                        continue;
+                    };
+                    let Ok(seq) = seq_text.parse::<u64>() else {
+                        continue;
+                    };
+                    let req_ready = entry.path();
+                    let ready_text = std::fs::read_to_string(&req_ready).unwrap_or_default();
+                    let mut fields = ready_text.split_whitespace();
+                    // Ready files arrive via rename, so a
+                    // complete frame is expected; a partial
+                    // one is left for the next scan instead of
+                    // being answered malformed.
+                    let (Some(ready_seq), Some(declared)) = (
+                        fields.next().and_then(|s| s.parse::<u64>().ok()),
+                        fields.next().and_then(|s| s.parse::<usize>().ok()),
+                    ) else {
+                        continue;
+                    };
+                    if ready_seq != seq {
+                        continue;
+                    }
+                    let req_bin = ipc_owned.join(format!("req-{seq}.bin"));
+                    let request = std::fs::read(&req_bin).unwrap_or_default();
+                    // Claim the request before spawning, so
+                    // the next scan cannot answer it twice.
+                    let _ = std::fs::remove_file(&req_ready);
+                    let _ = std::fs::remove_file(&req_bin);
+                    claimed_any = true;
+                    let registry_thread = registry_owned.clone();
+                    let ipc_thread = ipc_owned.clone();
+                    std::thread::spawn(move || {
+                        let response = if request.len() == declared {
+                            registry_handle_request(&registry_thread, &request)
+                        } else {
+                            registry_error_response(400, "malformed request framing")
+                        };
+                        // One log line per request (method,
+                        // path, status; never headers or
+                        // bodies, so no token material reaches
+                        // the log).
+                        let request_line = String::from_utf8_lossy(&request)
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .split_whitespace()
+                            .take(2)
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let status = String::from_utf8_lossy(&response)
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("?")
+                            .to_string();
+                        eprintln!("yev registry: {request_line} -> {status}");
+                        let resp_bin = ipc_thread.join(format!("resp-{seq}.bin"));
+                        if std::fs::write(&resp_bin, &response).is_err() {
+                            return;
+                        }
+                        // resp-<seq>.ready via rename: the
+                        // helper polls for it and must never
+                        // observe a truncated frame.
+                        let ready_tmp = ipc_thread.join(format!("resp-{seq}.ready.tmp"));
+                        if std::fs::write(&ready_tmp, format!("{seq} {}", response.len())).is_ok() {
+                            let _ = std::fs::rename(
+                                &ready_tmp,
+                                ipc_thread.join(format!("resp-{seq}.ready")),
+                            );
+                        }
+                    });
+                }
             }
             match child.try_wait() {
                 Ok(Some(status)) => {
@@ -8576,7 +9190,11 @@ pub fn registry_serve_tls(
                     }
                     return Err(format!("https registry server exited with {status}"));
                 }
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(2)),
+                Ok(None) => {
+                    if !claimed_any {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                }
                 Err(e) => return Err(format!("https registry server wait failed: {e}")),
             }
         }
@@ -8629,7 +9247,12 @@ fn atomic_write(path: &std::path::Path, bytes: &[u8], private: bool) -> Result<(
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    // Unique temp per call: concurrent handler threads in
+    // one process must not share a temp path (pid alone
+    // collided once serving became concurrent).
+    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp-{}-{unique}", std::process::id()));
     {
         use std::io::Write;
         let mut options = std::fs::OpenOptions::new();
@@ -9244,6 +9867,50 @@ fn registry_index_json(name: &str, versions: &[String], yanked: &[String]) -> St
     )
 }
 
+/// Full index JSON served at GET /packages/{name} (and written
+/// into static snapshots): the versions index above plus the
+/// stage-3 fields `channels`, `downloads` and `advisories`
+/// (embedded advisory objects, both shapes). Corrupt channel/
+/// download state degrades to empty/0 here rather than failing
+/// resolution; corrupt advisories likewise (the dedicated
+/// /advisories routes surface that error). Blocked packages
+/// never reach this: the router refuses them first.
+fn registry_index_json_full(
+    registry: &std::path::Path,
+    name: &str,
+    versions: &[String],
+    yanked: &[String],
+) -> String {
+    let base = registry_index_json(name, versions, yanked);
+    let channels = load_channels(registry)
+        .ok()
+        .and_then(|all| all.get(name).cloned())
+        .unwrap_or_default();
+    let channel_json = channels
+        .iter()
+        .map(|(c, v)| format!("\"{}\":\"{}\"", json_escape(c), json_escape(v)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let downloads = load_downloads(registry)
+        .ok()
+        .and_then(|all| all.get(name).copied())
+        .unwrap_or(0);
+    let advisories = load_advisories(registry)
+        .unwrap_or_default()
+        .iter()
+        .filter(|a| a.package == name)
+        .map(advisory_json)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{},\"channels\":{{{}}},\"downloads\":{},\"advisories\":[{}]}}\n",
+        base.trim_end().trim_end_matches('}'),
+        channel_json,
+        downloads,
+        advisories
+    )
+}
+
 fn registry_package_versions(
     registry: &std::path::Path,
     name: &str,
@@ -9528,6 +10195,7 @@ fn registry_status_text(status: u16) -> &'static str {
         411 => "Length Required",
         413 => "Content Too Large",
         422 => "Unprocessable Content",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",
@@ -9755,7 +10423,7 @@ fn registry_publish(
                     403,
                     format!(
                         "package `{name}` is pinned to signer {}; this publish is signed by {} \
-                         (key rotation is an operator action on owners.json)",
+                         (rotate it with POST /packages/{name}/rotate-signer)",
                         key_fingerprint(&record.signer),
                         key_fingerprint(&signer)
                     ),
@@ -9807,9 +10475,12 @@ fn registry_publish(
     }
     // Stage beside the destination, verify the staged tree as a
     // consumer would, then rename into place.
-    let staging = registry
-        .join(name)
-        .join(format!(".staging-{version}-{}", std::process::id()));
+    static STAGING_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let staging_unique = STAGING_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let staging = registry.join(name).join(format!(
+        ".staging-{version}-{}-{staging_unique}",
+        std::process::id()
+    ));
     let staged = (|| -> Result<(), String> {
         if staging.exists() {
             std::fs::remove_dir_all(&staging).map_err(|e| e.to_string())?;
@@ -9923,6 +10594,1284 @@ fn registry_yank(
     }
 }
 
+// --- Stage-7 registry remainders -------------------------------------------
+//
+// Additions over wave 7 (docs/closure-stage7.md): search,
+// download counts, owner add/remove/transfer, signer rotation
+// (proof by BOTH the old pinned key and the new key; mandatory
+// Ed25519 signing is unchanged), release channels
+// (stable/beta/nightly, spec 15.4), vulnerability advisories
+// (spec 15.3/15.4), a per-version SBOM endpoint, an audit-head
+// anchor for external witnessing, and a per-credential rate
+// limit on mutating/search routes. State files sit beside the
+// wave-7 ones and are written atomically like them:
+//   downloads.json   package -> successful metadata/file GETs
+//   blocked.json     operator blocklist of package names
+//                    (stage-3 feature, re-added after the
+//                    stage-7 merge dropped it)
+//   channels.json    package -> channel -> version
+//   advisories.json  [{package,version,versions,id,severity,
+//                      summary,fixed_in,ts}] (stage-3 bare-array
+//                      operator files are also read)
+//   ratelimit.json   credential-hash -> recent request times
+//   rate.json        stage-3 global fixed-window counter
+//
+// Closure batch 7 also restores the stage-3 registry surface
+// the stage-7 reimplementation dropped, as additions beside
+// the stage-7 routes (both generations work on the same
+// state): GET /packages?q= search, POST
+// /packages/{name}/channels/{channel} {"version":...},
+// index channels/downloads/advisories fields, GET
+// /advisories, owner {"add"/"remove"} bodies, signer-only
+// {"signer":...} rotation, metadata-GET download counting,
+// the YEV_REGISTRY_RATE_LIMIT global limit, and client
+// advisory warnings from the index.
+
+fn registry_reject(status: u16, message: String) -> (u16, String) {
+    (
+        status,
+        format!("{{\"error\":\"{}\"}}\n", json_escape(&message)),
+    )
+}
+
+fn load_downloads(
+    registry: &std::path::Path,
+) -> Result<std::collections::BTreeMap<String, u64>, String> {
+    let path = registry_state_dir(registry).join("downloads.json");
+    let Some(json) = read_state_json(&path)? else {
+        return Ok(Default::default());
+    };
+    let packages = match json.get("downloads") {
+        Some(Json::Obj(pairs)) => pairs.clone(),
+        _ => {
+            return Err(format!(
+                "registry state {} has no \"downloads\" object",
+                path.display()
+            ))
+        }
+    };
+    Ok(packages
+        .iter()
+        .filter_map(|(name, value)| value.as_u64().map(|n| (name.clone(), n)))
+        .collect())
+}
+
+fn record_download(registry: &std::path::Path, name: &str) {
+    // Read-modify-write under the counter lock: parallel
+    // metadata/file GETs must each count exactly once.
+    let _guard = REGISTRY_COUNTER_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Counting must never break serving: a corrupt counter file
+    // is left alone (the next operator write surfaces it), the
+    // file bytes still go out.
+    if let Ok(mut downloads) = load_downloads(registry) {
+        *downloads.entry(name.to_string()).or_insert(0) += 1;
+        let items: Vec<String> = downloads
+            .iter()
+            .map(|(n, count)| format!("\"{}\":{}", json_escape(n), count))
+            .collect();
+        let text = format!("{{\"downloads\":{{{}}}}}\n", items.join(","));
+        let _ = atomic_write(
+            &registry_state_dir(registry).join("downloads.json"),
+            text.as_bytes(),
+            false,
+        );
+    }
+}
+
+/// Operator blocklist (.registry/blocked.json): a JSON array of
+/// package names, or {"blocked": [...]}. A blocked name cannot
+/// be published (https or local), is hidden from search, and
+/// its index/metadata/files/SBOM are refused 403, so it cannot
+/// be downloaded; local resolution from the registry directory
+/// refuses it too. Absent file = nothing blocked. A corrupt
+/// file is an error everywhere (fail closed, like the audit
+/// chain): silently unblocking on a typo would defeat the list.
+/// Advisories stay visible for a blocked package, so consumers
+/// still see why it was pulled. Managed with
+/// `yevc registry block|unblock|blocked <dir> [name]` or by
+/// editing the file; the server reads it live per request.
+fn load_blocked(registry: &std::path::Path) -> Result<Vec<String>, String> {
+    let path = registry_state_dir(registry).join("blocked.json");
+    let Some(json) = read_state_json(&path)? else {
+        return Ok(Vec::new());
+    };
+    let items = match &json {
+        Json::Arr(items) => items.clone(),
+        _ => match json.get("blocked") {
+            Some(Json::Arr(items)) => items.clone(),
+            _ => {
+                return Err(format!(
+                    "registry state {} is not a JSON array of blocked names",
+                    path.display()
+                ))
+            }
+        },
+    };
+    let mut names: Vec<String> = Vec::new();
+    for item in &items {
+        let Some(name) = item.as_str() else {
+            return Err(format!(
+                "registry state {} has a non-string blocked entry",
+                path.display()
+            ));
+        };
+        if !valid_package_name(name) {
+            return Err(format!(
+                "registry state {} has an invalid blocked name `{name}`",
+                path.display()
+            ));
+        }
+        if !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn save_blocked(registry: &std::path::Path, names: &[String]) -> Result<(), String> {
+    let items: Vec<String> = names
+        .iter()
+        .map(|n| format!("\"{}\"", json_escape(n)))
+        .collect();
+    atomic_write(
+        &registry_state_dir(registry).join("blocked.json"),
+        format!("[{}]\n", items.join(",")).as_bytes(),
+        false,
+    )
+}
+
+/// Is `name` on the operator blocklist of this registry?
+pub fn registry_is_blocked(registry: &std::path::Path, name: &str) -> Result<bool, String> {
+    Ok(load_blocked(registry)?.iter().any(|b| b == name))
+}
+
+/// The blocked names of this registry, sorted.
+pub fn registry_blocked_names(registry: &std::path::Path) -> Result<Vec<String>, String> {
+    load_blocked(registry)
+}
+
+/// Operator block/unblock (local directory only, like token
+/// management): updates blocked.json atomically and audits the
+/// change. Blocking a name that was never published is allowed
+/// (pre-emptive squat/abuse protection). Unblocking restores
+/// publish/search/download exactly as before.
+pub fn registry_block_local(
+    registry: &std::path::Path,
+    name: &str,
+    block: bool,
+) -> Result<String, String> {
+    if !valid_package_name(name) {
+        return Err(format!("invalid package name `{name}`"));
+    }
+    if !registry.is_dir() {
+        std::fs::create_dir_all(registry)
+            .map_err(|e| format!("cannot create registry {}: {e}", registry.display()))?;
+    }
+    let mut names = load_blocked(registry)?;
+    let changed = if block {
+        if names.iter().any(|n| n == name) {
+            false
+        } else {
+            names.push(name.to_string());
+            names.sort();
+            true
+        }
+    } else {
+        let before = names.len();
+        names.retain(|n| n != name);
+        names.len() != before
+    };
+    if changed {
+        save_blocked(registry, &names)?;
+    }
+    audit_append(
+        registry,
+        if block { "block" } else { "unblock" },
+        name,
+        "",
+        "local",
+        "",
+        "ok",
+        if changed { "" } else { "already in state" },
+    )?;
+    Ok(format!(
+        "{} {name} in {}{}",
+        if block { "blocked" } else { "unblocked" },
+        registry.display(),
+        if changed {
+            ""
+        } else {
+            " (already in that state)"
+        }
+    ))
+}
+
+/// 403 response when `name` is blocked, 500 when the blocklist
+/// itself is corrupt; None when the name may be served.
+fn blocked_response(registry: &std::path::Path, name: &str) -> Option<Vec<u8>> {
+    match registry_is_blocked(registry, name) {
+        Ok(true) => Some(registry_error_response(
+            403,
+            &format!("package `{name}` is blocked by registry policy"),
+        )),
+        Ok(false) => None,
+        Err(e) => Some(registry_error_response(500, &e)),
+    }
+}
+
+fn load_channels(
+    registry: &std::path::Path,
+) -> Result<std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>, String>
+{
+    let path = registry_state_dir(registry).join("channels.json");
+    let Some(json) = read_state_json(&path)? else {
+        return Ok(Default::default());
+    };
+    let packages = match json.get("channels") {
+        Some(Json::Obj(pairs)) => pairs.clone(),
+        _ => {
+            return Err(format!(
+                "registry state {} has no \"channels\" object",
+                path.display()
+            ))
+        }
+    };
+    let mut out = std::collections::BTreeMap::new();
+    for (name, value) in &packages {
+        if let Some(Json::Obj(channels)) = value.get("channels").or(Some(value)) {
+            let map: std::collections::BTreeMap<String, String> = channels
+                .iter()
+                .filter_map(|(channel, version)| {
+                    version
+                        .as_str()
+                        .filter(|v| valid_version(v))
+                        .map(|v| (channel.clone(), v.to_string()))
+                })
+                .collect();
+            if !map.is_empty() {
+                out.insert(name.clone(), map);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn save_channels(
+    registry: &std::path::Path,
+    channels: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+) -> Result<(), String> {
+    let items: Vec<String> = channels
+        .iter()
+        .filter(|(_, map)| !map.is_empty())
+        .map(|(name, map)| {
+            let inner: Vec<String> = map
+                .iter()
+                .map(|(channel, version)| {
+                    format!("\"{}\":\"{}\"", json_escape(channel), json_escape(version))
+                })
+                .collect();
+            format!("\"{}\":{{{}}}", json_escape(name), inner.join(","))
+        })
+        .collect();
+    let text = format!("{{\"channels\":{{{}}}}}\n", items.join(","));
+    atomic_write(
+        &registry_state_dir(registry).join("channels.json"),
+        text.as_bytes(),
+        false,
+    )
+}
+
+pub struct RegistryAdvisory {
+    pub package: String,
+    /// Stage-7 singular version (first of `versions` when the
+    /// advisory came from a stage-3 operator file).
+    pub version: String,
+    /// Stage-3 version list (all affected versions; `[version]`
+    /// for a stage-7 advisory). Both fields are always emitted
+    /// so either client generation reads its own shape.
+    pub versions: Vec<String>,
+    pub id: String,
+    pub severity: String,
+    pub summary: String,
+    pub fixed_in: String,
+    pub ts: u64,
+}
+
+/// Operator vulnerability advisories
+/// (.registry/advisories.json), read live per request. Two
+/// on-disk shapes are accepted, because both shipped: the
+/// stage-3 operator file is a bare JSON array of
+/// `{id, package, versions[], severity, summary}` and the
+/// stage-7 file is `{"advisories":[{package, version, id,
+/// severity, summary, fixed_in, ts}]}`. Saving always writes
+/// the stage-7 object with both `version` and `versions`, so
+/// a stage-3 file is upgraded in place without losing data.
+/// A corrupt file is an error (fail closed), like the
+/// blocklist.
+fn load_advisories(registry: &std::path::Path) -> Result<Vec<RegistryAdvisory>, String> {
+    let path = registry_state_dir(registry).join("advisories.json");
+    let Some(json) = read_state_json(&path)? else {
+        return Ok(Vec::new());
+    };
+    let items = match &json {
+        Json::Arr(items) => items.clone(),
+        _ => match json.get("advisories").and_then(Json::as_arr) {
+            Some(items) => items.to_vec(),
+            None => {
+                return Err(format!(
+                    "registry state {} is not a JSON array of advisories \
+                     or an object with an \"advisories\" list",
+                    path.display()
+                ))
+            }
+        },
+    };
+    let mut out = Vec::new();
+    for item in &items {
+        let field = |key: &str| {
+            item.get(key)
+                .and_then(Json::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let mut versions: Vec<String> = item
+            .get("versions")
+            .and_then(Json::as_arr)
+            .map(|vs| {
+                vs.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut version = field("version");
+        if version.is_empty() {
+            version = versions.first().cloned().unwrap_or_default();
+        }
+        if versions.is_empty() && !version.is_empty() {
+            versions.push(version.clone());
+        }
+        out.push(RegistryAdvisory {
+            package: field("package"),
+            version,
+            versions,
+            id: field("id"),
+            severity: field("severity"),
+            summary: field("summary"),
+            fixed_in: field("fixed_in"),
+            ts: item.get("ts").and_then(Json::as_u64).unwrap_or(0),
+        });
+    }
+    Ok(out)
+}
+
+fn save_advisories(
+    registry: &std::path::Path,
+    advisories: &[RegistryAdvisory],
+) -> Result<(), String> {
+    let items: Vec<String> = advisories.iter().map(advisory_json).collect();
+    let text = format!("{{\"advisories\":[{}]}}\n", items.join(","));
+    atomic_write(
+        &registry_state_dir(registry).join("advisories.json"),
+        text.as_bytes(),
+        false,
+    )
+}
+
+fn advisory_json(a: &RegistryAdvisory) -> String {
+    // Both shapes in one object: stage-7 `version`/`fixed_in`/
+    // `ts` and stage-3 `versions` list.
+    let versions: Vec<String> = a
+        .versions
+        .iter()
+        .map(|v| format!("\"{}\"", json_escape(v)))
+        .collect();
+    format!(
+        "{{\"package\":\"{}\",\"version\":\"{}\",\"versions\":[{}],\"id\":\"{}\",\
+         \"severity\":\"{}\",\"summary\":\"{}\",\"fixed_in\":\"{}\",\"ts\":{}}}",
+        json_escape(&a.package),
+        json_escape(&a.version),
+        versions.join(","),
+        json_escape(&a.id),
+        json_escape(&a.severity),
+        json_escape(&a.summary),
+        json_escape(&a.fixed_in),
+        a.ts
+    )
+}
+
+/// Stage-3 global rate limit: YEV_REGISTRY_RATE_LIMIT
+/// requests per minute across ALL routes (fixed window,
+/// persisted in .registry/rate.json; 0/unset = off). This is
+/// independent of the stage-7 per-credential limit below:
+/// when both variables are set, both limits apply. Not
+/// per-IP/per-owner (named remainder, as in stage 3).
+fn registry_global_rate_ok(registry: &std::path::Path) -> bool {
+    let limit: u64 = std::env::var("YEV_REGISTRY_RATE_LIMIT")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    if limit == 0 {
+        return true;
+    }
+    // Fixed-window counter is read-modify-write: serialize
+    // it so parallel requests cannot under-count the window.
+    let _guard = REGISTRY_COUNTER_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = registry_state_dir(registry).join("rate.json");
+    let window = unix_now() / 60;
+    let (mut seen_window, mut count) = (window, 0u64);
+    if let Ok(Some(json)) = read_state_json(&path) {
+        seen_window = json.get("window").and_then(Json::as_u64).unwrap_or(window);
+        count = json.get("count").and_then(Json::as_u64).unwrap_or(0);
+    }
+    if seen_window != window {
+        seen_window = window;
+        count = 0;
+    }
+    count += 1;
+    let _ = atomic_write(
+        &path,
+        format!("{{\"window\":{seen_window},\"count\":{count}}}\n").as_bytes(),
+        false,
+    );
+    count <= limit
+}
+
+/// Rate limit for mutating + search routes, per credential
+/// (SHA-256 of the Authorization header, or "anon"): at most
+/// YEV_REGISTRY_RATE_LIMIT_PER_MIN requests in any rolling
+/// minute (default 600; 0 disables). Returns false when the
+/// caller must answer 429. Persisted so the sequential server
+/// and operator CLI share one view; a corrupt file fails open
+/// for reads but this is only consulted on mutations/search.
+fn registry_rate_ok(registry: &std::path::Path, request: &RegistryRequest) -> bool {
+    let limit: usize = std::env::var("YEV_REGISTRY_RATE_LIMIT_PER_MIN")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(600);
+    if limit == 0 {
+        return true;
+    }
+    // Bucket update is read-modify-write: serialize it so
+    // a parallel flood cannot slip past the limit.
+    let _guard = REGISTRY_COUNTER_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let key = match request.header("authorization") {
+        Some(header) => sha256_hex(header.as_bytes())[..16].to_string(),
+        None => "anon".to_string(),
+    };
+    let path = registry_state_dir(registry).join("ratelimit.json");
+    let mut buckets: std::collections::BTreeMap<String, Vec<u64>> = Default::default();
+    if let Ok(Some(json)) = read_state_json(&path) {
+        if let Some(Json::Obj(pairs)) = json.get("buckets") {
+            for (name, value) in pairs {
+                if let Some(items) = value.as_arr() {
+                    buckets.insert(
+                        name.clone(),
+                        items.iter().filter_map(|v| v.as_u64()).collect(),
+                    );
+                }
+            }
+        }
+    }
+    let now = unix_now();
+    let bucket = buckets.entry(key).or_default();
+    bucket.retain(|ts| now.saturating_sub(*ts) < 60);
+    if bucket.len() >= limit {
+        return false;
+    }
+    bucket.push(now);
+    let items: Vec<String> = buckets
+        .iter()
+        .filter(|(_, times)| !times.is_empty())
+        .map(|(name, times)| {
+            format!(
+                "\"{}\":[{}]",
+                json_escape(name),
+                times
+                    .iter()
+                    .map(|t| t.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        })
+        .collect();
+    let text = format!("{{\"buckets\":{{{}}}}}\n", items.join(","));
+    let _ = atomic_write(&path, text.as_bytes(), true);
+    true
+}
+
+fn require_package_owner(
+    registry: &std::path::Path,
+    owner: &str,
+    name: &str,
+    action: &str,
+) -> Result<std::collections::BTreeMap<String, PackageOwner>, (u16, String)> {
+    let owners = load_registry_owners(registry).map_err(|e| registry_reject(500, e))?;
+    match owners.get(name) {
+        Some(record) if record.owners.iter().any(|o| o == owner) => Ok(owners),
+        Some(record) => Err(registry_reject(
+            403,
+            format!(
+                "package `{name}` is owned by {}; `{owner}` cannot {action} it",
+                record.owners.join(", ")
+            ),
+        )),
+        None => Err(registry_reject(
+            403,
+            format!(
+                "package `{name}` has no recorded owner (published locally?); \
+                 claim ownership by publishing a new version first"
+            ),
+        )),
+    }
+}
+
+fn request_json(request: &RegistryRequest) -> Result<Json, (u16, String)> {
+    let text = std::str::from_utf8(&request.body)
+        .map_err(|_| registry_reject(400, "request body is not UTF-8 JSON".into()))?;
+    parse_json(text).map_err(|e| registry_reject(400, format!("invalid JSON body: {e}")))
+}
+
+fn registry_body_field(json: &Json, key: &str) -> Result<String, (u16, String)> {
+    json.get(key)
+        .and_then(Json::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| registry_reject(400, format!("JSON body has no \"{key}\" string")))
+}
+
+/// Owner add/remove/transfer (spec 15.3 ownership policy).
+/// Transfer replaces the whole owner list; remove refuses to
+/// drop the last owner (a package must never become ownerless
+/// through the API). Two body shapes are accepted, because
+/// both shipped: stage-7 `{"action":"add|remove|transfer",
+/// "owner":"<name>"}` and stage-3 `{"add":"<name>"}` /
+/// `{"remove":"<name>"}`.
+fn registry_owner_change(
+    registry: &std::path::Path,
+    owner: &str,
+    name: &str,
+    request: &RegistryRequest,
+) -> (u16, String) {
+    let json = match request_json(request) {
+        Ok(json) => json,
+        Err(pair) => return pair,
+    };
+    let field = |key: &str| json.get(key).and_then(Json::as_str).map(str::to_string);
+    let (action, target) = match (field("action"), field("owner")) {
+        (Some(action), Some(target)) => (action, target),
+        _ => match (field("add"), field("remove")) {
+            (Some(target), _) => ("add".to_string(), target),
+            (_, Some(target)) => ("remove".to_string(), target),
+            _ => {
+                return registry_reject(
+                    400,
+                    "JSON body must be {\"action\":\"add|remove|transfer\",\
+                     \"owner\":\"<name>\"} or {\"add\":\"<name>\"} / \
+                     {\"remove\":\"<name>\"}"
+                        .into(),
+                )
+            }
+        },
+    };
+    if !valid_package_name(&target) {
+        return registry_reject(400, format!("invalid owner name `{target}`"));
+    }
+    let mut owners = match require_package_owner(registry, owner, name, "change owners of") {
+        Ok(owners) => owners,
+        Err(pair) => return pair,
+    };
+    let record = owners.get_mut(name).expect("owner checked above");
+    match action.as_str() {
+        "add" => {
+            if !record.owners.contains(&target) {
+                record.owners.push(target.clone());
+            }
+        }
+        "remove" => {
+            if record.owners.len() <= 1 && record.owners.contains(&target) {
+                return registry_reject(
+                    409,
+                    format!("cannot remove the last owner of `{name}`; transfer instead"),
+                );
+            }
+            record.owners.retain(|o| o != &target);
+        }
+        "transfer" => {
+            record.owners = vec![target.clone()];
+        }
+        other => {
+            return registry_reject(
+                400,
+                format!("unknown owner action `{other}` (add|remove|transfer)"),
+            )
+        }
+    }
+    let list: Vec<String> = record
+        .owners
+        .iter()
+        .map(|o| format!("\"{}\"", json_escape(o)))
+        .collect();
+    if let Err(e) = save_registry_owners(registry, &owners) {
+        return registry_reject(500, e);
+    }
+    (
+        200,
+        format!(
+            "{{\"name\":\"{}\",\"package\":\"{}\",\"action\":\"{}\",\"owners\":[{}]}}\n",
+            json_escape(name),
+            json_escape(name),
+            json_escape(&action),
+            list.join(",")
+        ),
+    )
+}
+
+/// The exact message both keys sign for a signer rotation.
+/// Binding name + old + new keys prevents replaying a rotation
+/// signature for another package or another target key.
+pub fn registry_rotation_message(name: &str, old_signer: &str, new_signer: &str) -> String {
+    format!(
+        "yev-registry-rotate-signer\n{name}\n{}\n{}\n",
+        old_signer.to_ascii_lowercase(),
+        new_signer.to_ascii_lowercase()
+    )
+}
+
+fn hex32(text: &str) -> Option<[u8; 32]> {
+    let bytes = hex_decode(text)?;
+    bytes.try_into().ok()
+}
+
+fn hex64(text: &str) -> Option<[u8; 64]> {
+    let bytes = hex_decode(text)?;
+    bytes.try_into().ok()
+}
+
+/// Signer rotation, two body shapes because both shipped:
+/// stage-7 `{"new_signer","old_signature","new_signature"}`
+/// (owner token AND an Ed25519 signature by the currently
+/// pinned key AND one by the new key, both over
+/// `registry_rotation_message`; a stolen token alone cannot
+/// rotate in this form) and the restored stage-3
+/// `{"signer":"<32-byte hex>"}` (owner token only). The
+/// signed form is the one the CLI sends and the recommended
+/// one; the stage-3 form is kept for compatibility with
+/// clients built against it, and is only taken when neither
+/// signature field is present — a partial signed form never
+/// falls back to it. A lost old key remains an operator
+/// action (documented).
+fn registry_rotate_signer(
+    registry: &std::path::Path,
+    owner: &str,
+    name: &str,
+    request: &RegistryRequest,
+) -> (u16, String) {
+    let json = match request_json(request) {
+        Ok(json) => json,
+        Err(pair) => return pair,
+    };
+    let field = |key: &str| {
+        json.get(key)
+            .and_then(Json::as_str)
+            .map(|v| v.to_ascii_lowercase())
+    };
+    let legacy_signer = field("signer");
+    let signed_signer = field("new_signer");
+    if let (Some(legacy), Some(signed)) = (&legacy_signer, &signed_signer) {
+        if legacy != signed {
+            return registry_reject(
+                400,
+                "body carries both \"signer\" and a different \"new_signer\"".into(),
+            );
+        }
+    }
+    let Some(new_signer) = signed_signer.or_else(|| legacy_signer.clone()) else {
+        return registry_reject(
+            400,
+            "JSON body has no \"new_signer\" (signed form) or \"signer\" \
+             (stage-3 form) string"
+                .into(),
+        );
+    };
+    let old_sig = field("old_signature");
+    let new_sig = field("new_signature");
+    let legacy_form = legacy_signer.is_some() && old_sig.is_none() && new_sig.is_none();
+    // Owner check before any signature work, so a non-owner
+    // gets 403 in both forms (stage-3 behaviour).
+    let mut owners = match require_package_owner(registry, owner, name, "rotate the signer of") {
+        Ok(owners) => owners,
+        Err(pair) => return pair,
+    };
+    let record = owners.get_mut(name).expect("owner checked above");
+    if record.signer.is_empty() {
+        return registry_reject(
+            409,
+            format!("package `{name}` has no pinned signer to rotate"),
+        );
+    }
+    if new_signer == record.signer {
+        return registry_reject(409, "new signer is already the pinned signer".into());
+    }
+    if legacy_form {
+        if hex32(&new_signer).is_none() {
+            return registry_reject(
+                400,
+                "signer must be a 32-byte Ed25519 public key in hex".into(),
+            );
+        }
+    } else {
+        let (Some(old_sig), Some(new_sig)) = (old_sig, new_sig) else {
+            return registry_reject(
+                400,
+                "signed rotation needs both \"old_signature\" and \
+                 \"new_signature\" (or the stage-3 {\"signer\":...} form)"
+                    .into(),
+            );
+        };
+        let (Some(old_key), Some(new_key), Some(old_signature), Some(new_signature)) = (
+            hex32(&record.signer),
+            hex32(&new_signer),
+            hex64(&old_sig),
+            hex64(&new_sig),
+        ) else {
+            return registry_reject(
+                400,
+                "new_signer must be 32 bytes of hex and signatures 64 bytes of hex".into(),
+            );
+        };
+        let message = registry_rotation_message(name, &record.signer, &new_signer);
+        if !ed25519_verify(&old_key, message.as_bytes(), &old_signature) {
+            return registry_reject(
+                403,
+                "old-signer signature does not verify against the pinned key".into(),
+            );
+        }
+        if !ed25519_verify(&new_key, message.as_bytes(), &new_signature) {
+            return registry_reject(
+                403,
+                "new-signer signature does not verify (proof of possession required)".into(),
+            );
+        }
+    }
+    let old_fingerprint = key_fingerprint(&record.signer);
+    record.signer = new_signer.clone();
+    if let Err(e) = save_registry_owners(registry, &owners) {
+        return registry_reject(500, e);
+    }
+    (
+        200,
+        format!(
+            "{{\"name\":\"{}\",\"package\":\"{}\",\"signer\":\"{}\",\
+             \"signer-fingerprint\":\"{}\",\
+             \"previous-signer-fingerprint\":\"{}\",\"rotation\":\"{}\"}}\n",
+            json_escape(name),
+            json_escape(name),
+            new_signer,
+            key_fingerprint(&new_signer),
+            old_fingerprint,
+            if legacy_form {
+                "stage3-signer"
+            } else {
+                "signed"
+            }
+        ),
+    )
+}
+
+/// Local-directory owner change / rotation (filesystem access
+/// is the authority, like local yank; rotation still requires
+/// both key signatures so a copied directory cannot silently
+/// re-pin). Used by the operator CLI.
+pub fn registry_owner_local(
+    registry: &std::path::Path,
+    name: &str,
+    action: &str,
+    target: &str,
+) -> Result<String, String> {
+    if !valid_package_name(name) || !valid_package_name(target) {
+        return Err("invalid package or owner name".into());
+    }
+    let mut owners = load_registry_owners(registry)?;
+    let record = owners
+        .get_mut(name)
+        .ok_or_else(|| format!("package `{name}` has no recorded owner"))?;
+    match action {
+        "add" => {
+            if !record.owners.contains(&target.to_string()) {
+                record.owners.push(target.to_string());
+            }
+        }
+        "remove" => {
+            if record.owners.len() <= 1 && record.owners.iter().any(|o| o == target) {
+                return Err(format!(
+                    "cannot remove the last owner of `{name}`; transfer instead"
+                ));
+            }
+            record.owners.retain(|o| o != target);
+        }
+        "transfer" => record.owners = vec![target.to_string()],
+        other => {
+            return Err(format!(
+                "unknown owner action `{other}` (add|remove|transfer)"
+            ))
+        }
+    }
+    let list = record.owners.join(", ");
+    save_registry_owners(registry, &owners)?;
+    audit_append(registry, "owner", name, "", "local", "", "ok", action)?;
+    Ok(format!("owners of {name}: {list}"))
+}
+
+pub fn registry_rotate_signer_local(
+    registry: &std::path::Path,
+    name: &str,
+    old_seed: &[u8; 32],
+    new_seed: &[u8; 32],
+) -> Result<String, String> {
+    let mut owners = load_registry_owners(registry)?;
+    let record = owners
+        .get_mut(name)
+        .ok_or_else(|| format!("package `{name}` has no recorded owner"))?;
+    let old_public = hex_encode(&ed25519_public_key(old_seed));
+    if old_public != record.signer {
+        return Err(format!(
+            "old key {} is not the pinned signer of `{name}` ({})",
+            key_fingerprint(&old_public),
+            key_fingerprint(&record.signer)
+        ));
+    }
+    let new_public = hex_encode(&ed25519_public_key(new_seed));
+    if new_public == record.signer {
+        return Err("new signer is already the pinned signer".into());
+    }
+    let message = registry_rotation_message(name, &record.signer, &new_public);
+    let old_sig = ed25519_sign(old_seed, message.as_bytes());
+    let new_sig = ed25519_sign(new_seed, message.as_bytes());
+    // Verify exactly what the https route verifies.
+    let old_key = hex32(&record.signer).ok_or("pinned signer is malformed")?;
+    let new_key = hex32(&new_public).ok_or("new signer is malformed")?;
+    if !ed25519_verify(&old_key, message.as_bytes(), &old_sig)
+        || !ed25519_verify(&new_key, message.as_bytes(), &new_sig)
+    {
+        return Err("rotation signature self-check failed".into());
+    }
+    record.signer = new_public.clone();
+    save_registry_owners(registry, &owners)?;
+    audit_append(
+        registry,
+        "rotate-signer",
+        name,
+        "",
+        "local",
+        &key_fingerprint(&new_public),
+        "ok",
+        "",
+    )?;
+    Ok(format!(
+        "signer of {name} rotated to {}",
+        key_fingerprint(&new_public)
+    ))
+}
+
+/// Release channels (spec 15.4): stable/beta/nightly point at
+/// one published, non-yanked version; "none" clears.
+fn registry_set_channel(
+    registry: &std::path::Path,
+    owner: &str,
+    name: &str,
+    version: &str,
+    request: &RegistryRequest,
+) -> (u16, String) {
+    let json = match request_json(request) {
+        Ok(json) => json,
+        Err(pair) => return pair,
+    };
+    let channel = match registry_body_field(&json, "channel") {
+        Ok(channel) => channel,
+        Err(pair) => return pair,
+    };
+    if !matches!(channel.as_str(), "stable" | "beta" | "nightly" | "none") {
+        return registry_reject(
+            400,
+            format!("unknown channel `{channel}` (stable|beta|nightly|none)"),
+        );
+    }
+    if let Err(pair) = require_package_owner(registry, owner, name, "set channels of") {
+        return pair;
+    }
+    if channel != "none" {
+        if !registry.join(name).join(version).is_dir() {
+            return registry_reject(404, format!("package `{name}` {version} not found"));
+        }
+        match yanked_versions(registry, name) {
+            Ok(yanked) if yanked.iter().any(|y| y == version) => {
+                return registry_reject(
+                    409,
+                    format!("package `{name}` {version} is yanked; unyank before channelling"),
+                )
+            }
+            Ok(_) => {}
+            Err(e) => return registry_reject(500, e),
+        }
+    }
+    let mut channels = match load_channels(registry) {
+        Ok(channels) => channels,
+        Err(e) => return registry_reject(500, e),
+    };
+    if channel == "none" {
+        if let Some(map) = channels.get_mut(name) {
+            map.retain(|_, v| v != version);
+        }
+    } else {
+        channels
+            .entry(name.to_string())
+            .or_default()
+            .insert(channel.clone(), version.to_string());
+    }
+    if let Err(e) = save_channels(registry, &channels) {
+        return registry_reject(500, e);
+    }
+    (
+        200,
+        format!(
+            "{{\"name\":\"{}\",\"package\":\"{}\",\"version\":\"{}\",\"channel\":\"{}\"}}\n",
+            json_escape(name),
+            json_escape(name),
+            json_escape(version),
+            json_escape(&channel)
+        ),
+    )
+}
+
+/// Stage-3 channel route: POST
+/// /packages/{name}/channels/{stable|beta|nightly} with
+/// `{"version":"<published, non-yanked version>"}` (owner
+/// only), alongside the stage-7 POST
+/// /packages/{name}/{version}/channel `{"channel":...}`.
+/// Both write the same channels.json, so a channel set either
+/// way is read by both the index `channels` field and GET
+/// /packages/{name}/channels. `{"version":"none"}` clears
+/// the named channel.
+fn registry_set_channel_named(
+    registry: &std::path::Path,
+    owner: &str,
+    name: &str,
+    channel: &str,
+    request: &RegistryRequest,
+) -> (u16, String) {
+    if !matches!(channel, "stable" | "beta" | "nightly") {
+        return registry_reject(
+            400,
+            format!("unknown channel `{channel}` (stable|beta|nightly)"),
+        );
+    }
+    let json = match request_json(request) {
+        Ok(json) => json,
+        Err(pair) => return pair,
+    };
+    let version = match registry_body_field(&json, "version") {
+        Ok(version) => version,
+        Err(pair) => return pair,
+    };
+    if let Err(pair) = require_package_owner(registry, owner, name, "set channels of") {
+        return pair;
+    }
+    if version != "none" {
+        if !valid_version(&version) || !registry.join(name).join(&version).is_dir() {
+            return registry_reject(404, format!("package `{name}` {version} not found"));
+        }
+        match yanked_versions(registry, name) {
+            Ok(yanked) if yanked.iter().any(|y| y == &version) => {
+                return registry_reject(
+                    409,
+                    format!("package `{name}` {version} is yanked; unyank before channelling"),
+                )
+            }
+            Ok(_) => {}
+            Err(e) => return registry_reject(500, e),
+        }
+    }
+    let mut channels = match load_channels(registry) {
+        Ok(channels) => channels,
+        Err(e) => return registry_reject(500, e),
+    };
+    if version == "none" {
+        if let Some(map) = channels.get_mut(name) {
+            map.remove(channel);
+        }
+    } else {
+        channels
+            .entry(name.to_string())
+            .or_default()
+            .insert(channel.to_string(), version.clone());
+    }
+    if let Err(e) = save_channels(registry, &channels) {
+        return registry_reject(500, e);
+    }
+    (
+        200,
+        format!(
+            "{{\"name\":\"{}\",\"package\":\"{}\",\"channel\":\"{}\",\"version\":\"{}\"}}\n",
+            json_escape(name),
+            json_escape(name),
+            json_escape(channel),
+            json_escape(&version)
+        ),
+    )
+}
+
+/// Vulnerability advisory for one version (spec 15.3/15.4).
+/// Owner-only; ids are unique per package+version.
+fn registry_add_advisory(
+    registry: &std::path::Path,
+    owner: &str,
+    name: &str,
+    version: &str,
+    request: &RegistryRequest,
+) -> (u16, String) {
+    let json = match request_json(request) {
+        Ok(json) => json,
+        Err(pair) => return pair,
+    };
+    let id = match registry_body_field(&json, "id") {
+        Ok(id) => id,
+        Err(pair) => return pair,
+    };
+    let severity = match registry_body_field(&json, "severity") {
+        Ok(severity) => severity,
+        Err(pair) => return pair,
+    };
+    let summary = match registry_body_field(&json, "summary") {
+        Ok(summary) => summary,
+        Err(pair) => return pair,
+    };
+    let fixed_in = json
+        .get("fixed_in")
+        .and_then(Json::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if id.is_empty() || id.len() > 64 || summary.is_empty() || summary.len() > 512 {
+        return registry_reject(
+            400,
+            "advisory id (1..64) and summary (1..512) required".into(),
+        );
+    }
+    if !matches!(severity.as_str(), "low" | "medium" | "high" | "critical") {
+        return registry_reject(
+            400,
+            format!("unknown severity `{severity}` (low|medium|high|critical)"),
+        );
+    }
+    if !fixed_in.is_empty() && !valid_version(&fixed_in) {
+        return registry_reject(400, format!("invalid fixed_in version `{fixed_in}`"));
+    }
+    if let Err(pair) = require_package_owner(registry, owner, name, "advise on") {
+        return pair;
+    }
+    if !registry.join(name).join(version).is_dir() {
+        return registry_reject(404, format!("package `{name}` {version} not found"));
+    }
+    let mut advisories = match load_advisories(registry) {
+        Ok(advisories) => advisories,
+        Err(e) => return registry_reject(500, e),
+    };
+    if advisories.iter().any(|a| {
+        a.package == name
+            && (a.version == version || a.versions.iter().any(|v| v == version))
+            && a.id == id
+    }) {
+        return registry_reject(
+            409,
+            format!("advisory `{id}` already recorded for `{name}` {version}"),
+        );
+    }
+    let advisory = RegistryAdvisory {
+        package: name.to_string(),
+        version: version.to_string(),
+        versions: vec![version.to_string()],
+        id,
+        severity,
+        summary,
+        fixed_in,
+        ts: unix_now(),
+    };
+    let body = advisory_json(&advisory);
+    advisories.push(advisory);
+    if let Err(e) = save_advisories(registry, &advisories) {
+        return registry_reject(500, e);
+    }
+    (201, format!("{body}\n"))
+}
+
+fn manifest_field(dir: &std::path::Path, key: &str) -> String {
+    let Ok(text) = std::fs::read_to_string(dir.join("yev.toml")) else {
+        return String::new();
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix(key) {
+            if let Some(value) = rest.trim_start().strip_prefix('=') {
+                return value.trim().trim_matches('"').chars().take(256).collect();
+            }
+        }
+    }
+    String::new()
+}
+
+/// Search published packages by name/description/license
+/// substring (case-insensitive). Yanked-only packages are
+/// omitted; results sort by downloads then name, capped.
+fn registry_search_json(
+    registry: &std::path::Path,
+    query: &str,
+    limit: usize,
+) -> Result<String, String> {
+    let needle = query.to_ascii_lowercase();
+    let blocked = load_blocked(registry)?;
+    let downloads = load_downloads(registry).unwrap_or_default();
+    let owners = load_registry_owners(registry).unwrap_or_default();
+    let channels = load_channels(registry).unwrap_or_default();
+    let advisories = load_advisories(registry).unwrap_or_default();
+    let mut results: Vec<(u64, String, String)> = Vec::new();
+    let Ok(entries) = std::fs::read_dir(registry) else {
+        return Ok("{\"results\":[]}\n".to_string());
+    };
+    for entry in entries.filter_map(|e| e.ok()) {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || !valid_package_name(&name) {
+            continue;
+        }
+        if blocked.iter().any(|b| b == &name) {
+            continue;
+        }
+        if entry
+            .path()
+            .symlink_metadata()
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true)
+        {
+            continue;
+        }
+        let versions = registry_package_versions(registry, &name).unwrap_or_default();
+        let yanked = yanked_versions(registry, &name).unwrap_or_default();
+        let live: Vec<&String> = versions
+            .iter()
+            .filter(|v| !yanked.iter().any(|y| y == *v))
+            .collect();
+        let Some(latest) = live.last() else {
+            continue;
+        };
+        let dir = registry.join(&name).join(latest);
+        let description = manifest_field(&dir, "description");
+        let license = manifest_field(&dir, "license");
+        let haystack = format!("{name} {description} {license}").to_ascii_lowercase();
+        if !needle.is_empty() && !haystack.contains(&needle) {
+            continue;
+        }
+        let count = downloads.get(&name).copied().unwrap_or(0);
+        let owner_list: Vec<String> = owners
+            .get(&name)
+            .map(|r| {
+                r.owners
+                    .iter()
+                    .map(|o| format!("\"{}\"", json_escape(o)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let channel_list: Vec<String> = channels
+            .get(&name)
+            .map(|map| {
+                map.iter()
+                    .map(|(c, v)| format!("\"{}\":\"{}\"", json_escape(c), json_escape(v)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let advisory_count = advisories.iter().filter(|a| a.package == name).count();
+        let json = format!(
+            "{{\"name\":\"{}\",\"latest\":\"{}\",\"versions\":{},\"description\":\"{}\",\
+             \"license\":\"{}\",\"owners\":[{}],\"downloads\":{},\
+             \"channels\":{{{}}},\"advisories\":{}}}",
+            json_escape(&name),
+            json_escape(latest),
+            live.len(),
+            json_escape(&description),
+            json_escape(&license),
+            owner_list.join(","),
+            count,
+            channel_list.join(","),
+            advisory_count
+        );
+        results.push((count, name, json));
+    }
+    results.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    // Stage-3 search capped at 500; stage-7 callers pass a
+    // smaller limit, so the wider cap only widens /packages.
+    results.truncate(limit.clamp(1, 500));
+    Ok(format!(
+        "{{\"results\":[{}]}}\n",
+        results
+            .iter()
+            .map(|(_, _, json)| json.clone())
+            .collect::<Vec<_>>()
+            .join(",")
+    ))
+}
+
+/// Audit-chain head (seq + hash) for external witnessing: an
+/// operator publishes this anchor elsewhere, after which any
+/// rewrite of history changes the head and is detectable.
+pub fn registry_audit_head(registry: &std::path::Path) -> Result<String, String> {
+    let entries = registry_audit_verify(registry)?;
+    let path = audit_log_path(registry);
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let hash = text
+        .lines()
+        .last()
+        .and_then(|line| parse_json(line).ok())
+        .and_then(|json| json.get("hash").and_then(Json::as_str).map(str::to_string))
+        .unwrap_or_default();
+    Ok(format!(
+        "{{\"entries\":{},\"head\":\"{}\"}}\n",
+        entries.len(),
+        hash
+    ))
+}
+
+fn query_param(query: &str, key: &str) -> String {
+    for pair in query.split('&') {
+        if let Some((name, value)) = pair.split_once('=') {
+            if name == key {
+                let decoded = value.replace('+', " ");
+                // Minimal percent decoding for search text.
+                let bytes = decoded.as_bytes();
+                let mut out = Vec::new();
+                let mut i = 0;
+                while i < bytes.len() {
+                    if bytes[i] == b'%' && i + 2 < bytes.len() {
+                        let hi = (bytes[i + 1] as char).to_digit(16);
+                        let lo = (bytes[i + 2] as char).to_digit(16);
+                        if let (Some(hi), Some(lo)) = (hi, lo) {
+                            out.push((hi * 16 + lo) as u8);
+                            i += 3;
+                            continue;
+                        }
+                    }
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+                return String::from_utf8_lossy(&out).to_string();
+            }
+        }
+    }
+    String::new()
+}
+
 // --- Request router ---------------------------------------------------------
 
 /// Decide the response to one raw HTTP request against a
@@ -9930,13 +11879,145 @@ fn registry_yank(
 /// TLS helper frames requests, this function owns policy.
 /// Mutating routes are audited (success and rejection); reads
 /// are not.
+/// Shared mutating-route policy: authenticate, fail closed on
+/// a broken audit chain, run the handler, audit success and
+/// rejection alike. (Publish/yank keep their original inline
+/// form; stage-7 routes use this.)
+fn registry_mutation<F>(
+    registry: &std::path::Path,
+    request: &RegistryRequest,
+    name: &str,
+    version: &str,
+    action: &str,
+    handler: F,
+) -> Vec<u8>
+where
+    F: FnOnce(&std::path::Path, &str) -> (u16, String),
+{
+    if request.method != "POST" {
+        return registry_error_response(405, "method not allowed (POST)");
+    }
+    if !valid_package_name(name) || (!version.is_empty() && !valid_version(version)) {
+        return registry_error_response(400, "invalid package name or version");
+    }
+    let owner = match registry_authenticate(registry, request) {
+        Ok(RegistryAuth::Owner(owner)) => owner,
+        Ok(RegistryAuth::Disabled) => {
+            return registry_error_response(
+                403,
+                "mutations are disabled on this registry (no tokens configured)",
+            )
+        }
+        Err((status, message)) => {
+            let _ = audit_append(
+                registry, "auth", name, version, "", "", "rejected", &message,
+            );
+            return registry_error_response(status, &message);
+        }
+    };
+    if let Err(e) = registry_audit_verify(registry) {
+        return registry_error_response(500, &format!("audit log: {e}"));
+    }
+    let (status, body) = handler(registry, &owner);
+    let detail = if (200..300).contains(&status) {
+        String::new()
+    } else {
+        body.trim().to_string()
+    };
+    if let Err(e) = audit_append(
+        registry,
+        action,
+        name,
+        version,
+        &owner,
+        "",
+        if (200..300).contains(&status) {
+            "ok"
+        } else {
+            "rejected"
+        },
+        &detail,
+    ) {
+        return registry_error_response(500, &format!("audit log: {e}"));
+    }
+    registry_json_response(status, &body, false)
+}
+
+/// Concurrency control for the registry handler (closure
+/// batch 8). The server answers requests on parallel
+/// threads (concurrent connections, HTTP/2 streams), so
+/// handler execution is locked here, at the one entry
+/// point every transport shares:
+/// - mutations (PUT/POST: publish, yank, owners, signer
+///   rotation, channels, advisories) take the write lock,
+///   so check-then-write sequences (version immutability,
+///   owner/signer pinning, audit-chain append) can never
+///   interleave -- two parallel publishes of one version
+///   yield exactly one 201 and one 409, and the audit
+///   chain stays a single chain;
+/// - reads (GET/HEAD and everything else) take the read
+///   lock and run in parallel with each other. State files
+///   are replaced atomically (temp + rename) and packages
+///   appear by staging + rename, so a read concurrent
+///   with a mutation sees the old or the new state whole,
+///   never a torn file. The two read-side counters that
+///   write (download counts, rate-limit buckets) hold
+///   their own mutexes below, so parallel reads still
+///   count exactly.
+///   One lock for the process: a server process serves one
+///   registry, and correctness beats cross-registry
+///   parallelism for embedded/test callers.
+static REGISTRY_HANDLER_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+static REGISTRY_COUNTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn registry_handle_request(registry: &std::path::Path, raw: &[u8]) -> Vec<u8> {
+    let method = raw
+        .split(|b| *b == b' ' || *b == b'\r' || *b == b'\n')
+        .next()
+        .unwrap_or(b"");
+    if method == b"PUT" || method == b"POST" {
+        let _guard = REGISTRY_HANDLER_LOCK
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry_handle_request_inner(registry, raw)
+    } else {
+        let _guard = REGISTRY_HANDLER_LOCK
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry_handle_request_inner(registry, raw)
+    }
+}
+
+fn registry_handle_request_inner(registry: &std::path::Path, raw: &[u8]) -> Vec<u8> {
     let request = match parse_registry_request(raw) {
         Ok(request) => request,
         Err((status, message)) => return registry_error_response(status, &message),
     };
     let head_only = request.method == "HEAD";
     let segments: Vec<&str> = request.segments.iter().map(String::as_str).collect();
+    // Stage-3 global fixed-window limit (YEV_REGISTRY_RATE_LIMIT,
+    // off unless the operator sets it) covers every route,
+    // reads included, exactly as stage 3 shipped it.
+    if !registry_global_rate_ok(registry) {
+        return registry_error_response(
+            429,
+            "rate limit exceeded; retry shortly (YEV_REGISTRY_RATE_LIMIT)",
+        );
+    }
+    // Stage-7 per-credential limit on mutations and search
+    // (both search routes; other reads stay unlimited so
+    // installs never throttle); 429 is audited nowhere (it is
+    // the abuse control itself, and auditing it would let a
+    // flood grow the log).
+    let rate_limited_route = matches!(request.method.as_str(), "PUT" | "POST")
+        || segments.first() == Some(&"search")
+        || segments.as_slice() == ["packages"];
+    if rate_limited_route && !registry_rate_ok(registry, &request) {
+        return registry_error_response(
+            429,
+            "rate limit exceeded; retry after a minute              (YEV_REGISTRY_RATE_LIMIT_PER_MIN)",
+        );
+    }
     match segments.as_slice() {
         [] => {
             if matches!(request.method.as_str(), "GET" | "HEAD") {
@@ -9945,11 +12026,47 @@ pub fn registry_handle_request(registry: &std::path::Path, raw: &[u8]) -> Vec<u8
                     "{\"name\":\"yev-registry\",\"protocol\":1,\
                      \"index\":\"GET /packages/{name}\",\
                      \"publish\":\"PUT /packages/{name}/{version} (Bearer token, signed tar)\",\
-                     \"yank\":\"POST /packages/{name}/{version}/yank\"}\n",
+                     \"yank\":\"POST /packages/{name}/{version}/yank\",\"search\":\"GET /search?q=\",\"search-packages\":\"GET /packages?q={text}&limit=\",\"owners\":\"POST /packages/{name}/owners\",\"rotate-signer\":\"POST /packages/{name}/rotate-signer\",\"channel\":\"POST /packages/{name}/{version}/channel\",\"channels\":\"POST /packages/{name}/channels/{stable|beta|nightly}\",\"advisory\":\"POST /packages/{name}/{version}/advisory\",\"advisories\":\"GET /advisories\",\"package-advisories\":\"GET /packages/{name}/advisories\",\"sbom\":\"GET /packages/{name}/{version}/sbom.json\",\"audit-head\":\"GET /audit/head\",\"blocklist\":\"operator .registry/blocked.json (yevc registry block|unblock|blocked)\"}\n",
                     head_only,
                 )
             } else {
                 registry_error_response(405, "method not allowed")
+            }
+        }
+        // Stage-3 search route, alongside stage-7 GET /search:
+        // same results JSON, stage-3 defaults (limit 50, cap
+        // 500). Blocked names are hidden by the shared search.
+        ["packages"] => {
+            if !matches!(request.method.as_str(), "GET" | "HEAD") {
+                return registry_error_response(405, "method not allowed");
+            }
+            let query = query_param(&request.query, "q");
+            let limit: usize = query_param(&request.query, "limit")
+                .parse()
+                .unwrap_or(50)
+                .min(500);
+            match registry_search_json(registry, &query, limit) {
+                Ok(body) => registry_json_response(200, &body, head_only),
+                Err(e) => registry_error_response(500, &e),
+            }
+        }
+        // Stage-3 global advisories, alongside stage-7
+        // GET /packages/{name}/advisories. Visible even for
+        // blocked packages, so consumers see the warning.
+        ["advisories"] => {
+            if !matches!(request.method.as_str(), "GET" | "HEAD") {
+                return registry_error_response(405, "method not allowed");
+            }
+            match load_advisories(registry) {
+                Ok(advisories) => {
+                    let items: Vec<String> = advisories.iter().map(advisory_json).collect();
+                    registry_json_response(
+                        200,
+                        &format!("{{\"advisories\":[{}]}}\n", items.join(",")),
+                        head_only,
+                    )
+                }
+                Err(e) => registry_error_response(500, &e),
             }
         }
         ["packages", name] => {
@@ -9958,6 +12075,9 @@ pub fn registry_handle_request(registry: &std::path::Path, raw: &[u8]) -> Vec<u8
             }
             if !valid_package_name(name) {
                 return registry_error_response(404, &format!("package `{name}` not found"));
+            }
+            if let Some(response) = blocked_response(registry, name) {
+                return response;
             }
             let versions = match registry_package_versions(registry, name) {
                 Ok(versions) => versions,
@@ -9969,13 +12089,18 @@ pub fn registry_handle_request(registry: &std::path::Path, raw: &[u8]) -> Vec<u8
             match yanked_versions(registry, name) {
                 Ok(yanked) => registry_json_response(
                     200,
-                    &registry_index_json(name, &versions, &yanked),
+                    &registry_index_json_full(registry, name, &versions, &yanked),
                     head_only,
                 ),
                 Err(e) => registry_error_response(500, &e),
             }
         }
         ["packages", name, "owners"] => {
+            if request.method == "POST" {
+                return registry_mutation(registry, &request, name, "", "owner", |reg, owner| {
+                    registry_owner_change(reg, owner, name, &request)
+                });
+            }
             if !matches!(request.method.as_str(), "GET" | "HEAD") {
                 return registry_error_response(405, "method not allowed");
             }
@@ -10013,6 +12138,9 @@ pub fn registry_handle_request(registry: &std::path::Path, raw: &[u8]) -> Vec<u8
             if !valid_package_name(name) || !valid_version(version) {
                 return registry_error_response(404, "package version not found");
             }
+            if let Some(response) = blocked_response(registry, name) {
+                return response;
+            }
             let dir = registry.join(name).join(version);
             if !dir.is_dir() {
                 return registry_error_response(
@@ -10025,7 +12153,18 @@ pub fn registry_handle_request(registry: &std::path::Path, raw: &[u8]) -> Vec<u8
                 Err(e) => return registry_error_response(500, &e),
             };
             match served_metadata(&dir, name, version, yanked) {
-                Ok((metadata, _)) => registry_json_response(200, &metadata, head_only),
+                Ok((metadata, _)) => {
+                    // Stage-3 download counting: a successful
+                    // metadata GET counts, as does a stage-7
+                    // file GET. HEAD and refused (blocked/
+                    // yanked-file) requests do not. Counts
+                    // metadata/file requests, not completed
+                    // installs (named, as in stage 3).
+                    if !head_only {
+                        record_download(registry, name);
+                    }
+                    registry_json_response(200, &metadata, head_only)
+                }
                 Err(e) => registry_error_response(
                     500,
                     &format!("package `{name}` {version} failed verification: {e}"),
@@ -10038,6 +12177,9 @@ pub fn registry_handle_request(registry: &std::path::Path, raw: &[u8]) -> Vec<u8
             }
             if !valid_package_name(name) || !valid_version(version) {
                 return registry_error_response(404, "package version not found");
+            }
+            if let Some(response) = blocked_response(registry, name) {
+                return response;
             }
             let dir = registry.join(name).join(version);
             if !dir.is_dir() {
@@ -10095,6 +12237,9 @@ pub fn registry_handle_request(registry: &std::path::Path, raw: &[u8]) -> Vec<u8
                     } else {
                         "application/octet-stream"
                     };
+                    if !head_only {
+                        record_download(registry, name);
+                    }
                     registry_response(200, content_type, &bytes, head_only)
                 }
                 Ok(_) => registry_error_response(
@@ -10105,6 +12250,115 @@ pub fn registry_handle_request(registry: &std::path::Path, raw: &[u8]) -> Vec<u8
                     ),
                 ),
                 Err(e) => registry_error_response(500, &format!("cannot read file: {e}")),
+            }
+        }
+        ["packages", name, "rotate-signer"] => registry_mutation(
+            registry,
+            &request,
+            name,
+            "",
+            "rotate-signer",
+            |reg, owner| registry_rotate_signer(reg, owner, name, &request),
+        ),
+        ["packages", name, "channels"] => {
+            if !matches!(request.method.as_str(), "GET" | "HEAD") {
+                return registry_error_response(405, "method not allowed");
+            }
+            match load_channels(registry) {
+                Ok(channels) => {
+                    let map = channels.get(*name);
+                    let inner: Vec<String> = map
+                        .map(|m| {
+                            m.iter()
+                                .map(|(c, v)| {
+                                    format!("\"{}\":\"{}\"", json_escape(c), json_escape(v))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    registry_json_response(
+                        200,
+                        &format!(
+                            "{{\"name\":\"{}\",\"channels\":{{{}}}}}\n",
+                            json_escape(name),
+                            inner.join(",")
+                        ),
+                        head_only,
+                    )
+                }
+                Err(e) => registry_error_response(500, &e),
+            }
+        }
+        // Stage-3 named channel: POST sets it (owner, audited
+        // through the shared mutation path), GET reads one.
+        ["packages", name, "channels", channel] => {
+            if request.method == "POST" {
+                // Audit under the version being channelled.
+                let audit_version = request_json(&request)
+                    .ok()
+                    .and_then(|json| {
+                        json.get("version")
+                            .and_then(Json::as_str)
+                            .map(str::to_string)
+                    })
+                    .filter(|v| valid_version(v))
+                    .unwrap_or_default();
+                return registry_mutation(
+                    registry,
+                    &request,
+                    name,
+                    &audit_version,
+                    "channel",
+                    |reg, owner| registry_set_channel_named(reg, owner, name, channel, &request),
+                );
+            }
+            if !matches!(request.method.as_str(), "GET" | "HEAD") {
+                return registry_error_response(405, "method not allowed");
+            }
+            if !matches!(*channel, "stable" | "beta" | "nightly") {
+                return registry_error_response(
+                    400,
+                    &format!("unknown channel `{channel}` (stable|beta|nightly)"),
+                );
+            }
+            match load_channels(registry) {
+                Ok(channels) => match channels.get(*name).and_then(|map| map.get(*channel)) {
+                    Some(version) => registry_json_response(
+                        200,
+                        &format!(
+                            "{{\"name\":\"{}\",\"channel\":\"{}\",\"version\":\"{}\"}}\n",
+                            json_escape(name),
+                            json_escape(channel),
+                            json_escape(version)
+                        ),
+                        head_only,
+                    ),
+                    None => registry_error_response(
+                        404,
+                        &format!("package `{name}` has no `{channel}` channel"),
+                    ),
+                },
+                Err(e) => registry_error_response(500, &e),
+            }
+        }
+        ["packages", name, "advisories"] => {
+            if !matches!(request.method.as_str(), "GET" | "HEAD") {
+                return registry_error_response(405, "method not allowed");
+            }
+            match load_advisories(registry) {
+                Ok(advisories) => {
+                    let items: Vec<String> = advisories
+                        .iter()
+                        .filter(|a| a.package == *name)
+                        .map(advisory_json)
+                        .collect();
+                    registry_json_response(
+                        200,
+                        &format!("{{\"advisories\":[{}]}}\n", items.join(",")),
+                        head_only,
+                    )
+                }
+                Err(e) => registry_error_response(500, &e),
             }
         }
         ["packages", name, version] => {
@@ -10140,6 +12394,28 @@ pub fn registry_handle_request(registry: &std::path::Path, raw: &[u8]) -> Vec<u8
             // mutate a registry whose history cannot be extended.
             if let Err(e) = registry_audit_verify(registry) {
                 return registry_error_response(500, &format!("audit log: {e}"));
+            }
+            // Operator blocklist: a blocked name cannot be
+            // published, whoever asks; the refusal is audited.
+            match registry_is_blocked(registry, name) {
+                Ok(true) => {
+                    let _ = audit_append(
+                        registry,
+                        "publish",
+                        name,
+                        version,
+                        &owner,
+                        "",
+                        "rejected",
+                        "package name is blocked by registry policy",
+                    );
+                    return registry_error_response(
+                        403,
+                        &format!("package `{name}` is blocked by registry policy"),
+                    );
+                }
+                Ok(false) => {}
+                Err(e) => return registry_error_response(500, &e),
             }
             let (status, body) = registry_publish(registry, &owner, name, version, &request.body);
             let signer = if status == 201 {
@@ -10217,6 +12493,110 @@ pub fn registry_handle_request(registry: &std::path::Path, raw: &[u8]) -> Vec<u8
                 return registry_error_response(500, &format!("audit log: {e}"));
             }
             registry_json_response(status, &body, false)
+        }
+        ["search"] => {
+            if !matches!(request.method.as_str(), "GET" | "HEAD") {
+                return registry_error_response(405, "method not allowed");
+            }
+            let query = query_param(&request.query, "q");
+            let limit: usize = query_param(&request.query, "limit").parse().unwrap_or(20);
+            match registry_search_json(registry, &query, limit) {
+                Ok(body) => registry_json_response(200, &body, head_only),
+                Err(e) => registry_error_response(500, &e),
+            }
+        }
+        ["audit", "head"] => {
+            if !matches!(request.method.as_str(), "GET" | "HEAD") {
+                return registry_error_response(405, "method not allowed");
+            }
+            match registry_audit_head(registry) {
+                Ok(body) => registry_json_response(200, &body, head_only),
+                Err(e) => registry_error_response(500, &format!("audit log: {e}")),
+            }
+        }
+        ["packages", name, version, "channel"] => registry_mutation(
+            registry,
+            &request,
+            name,
+            version,
+            "channel",
+            |reg, owner| registry_set_channel(reg, owner, name, version, &request),
+        ),
+        ["packages", name, version, "advisory"] => registry_mutation(
+            registry,
+            &request,
+            name,
+            version,
+            "advisory",
+            |reg, owner| registry_add_advisory(reg, owner, name, version, &request),
+        ),
+        ["packages", name, version, "sbom.json"] => {
+            if !matches!(request.method.as_str(), "GET" | "HEAD") {
+                return registry_error_response(405, "method not allowed");
+            }
+            if !valid_package_name(name) || !valid_version(version) {
+                return registry_error_response(404, "package version not found");
+            }
+            if let Some(response) = blocked_response(registry, name) {
+                return response;
+            }
+            let dir = registry.join(name).join(version);
+            if !dir.is_dir() {
+                return registry_error_response(
+                    404,
+                    &format!("package `{name}` {version} not found"),
+                );
+            }
+            let yanked = yanked_versions(registry, name)
+                .map(|y| y.iter().any(|v| v == version))
+                .unwrap_or(false);
+            match served_metadata(&dir, name, version, yanked) {
+                Ok((_, files)) => {
+                    let license = manifest_field(&dir, "license");
+                    let signer = load_registry_owners(registry)
+                        .ok()
+                        .and_then(|owners| owners.get(*name).map(|r| key_fingerprint(&r.signer)))
+                        .unwrap_or_default();
+                    let components: Vec<String> = files
+                        .iter()
+                        .map(|f| {
+                            format!(
+                                "{{\"type\":\"file\",\"name\":\"{}\",\"hashes\":\
+                                 {{\"SHA-256\":\"{}\"}},\"size\":{}}}",
+                                json_escape(&f.path),
+                                f.sha256,
+                                f.size
+                            )
+                        })
+                        .collect();
+                    registry_json_response(
+                        200,
+                        &format!(
+                            "{{\"bomFormat\":\"CycloneDX\",\"specVersion\":\"1.5\",\
+                             \"metadata\":{{\"component\":{{\"type\":\"library\",\
+                             \"name\":\"{}\",\"version\":\"{}\",\"licenses\":\
+                             [{{\"license\":{{\"name\":\"{}\"}}}}],\
+                             \"signer-fingerprint\":\"{}\",\"yanked\":{}}}}},\
+                             \"components\":[{}]}}\n",
+                            json_escape(name),
+                            json_escape(version),
+                            json_escape(if license.is_empty() {
+                                "NOASSERTION"
+                            } else {
+                                &license
+                            }),
+                            signer,
+                            yanked,
+                            components.join(",")
+                        ),
+                        head_only,
+                    )
+                }
+                Err(e) => registry_error_response(
+                    500,
+                    &format!("package `{name}` {version} failed verification: {e}"),
+                ),
+            }
         }
         _ => registry_error_response(404, "not found"),
     }
@@ -10376,6 +12756,72 @@ pub fn registry_yank_https(
         &body,
         200,
     )
+}
+
+/// POST one JSON body to an https registry route (owner,
+/// rotate-signer, channel, advisory). Mandatory TLS
+/// verification and bearer token, exactly like publish/yank.
+pub fn registry_post_https(
+    base_url: &str,
+    path: &str,
+    json_body: &str,
+    token: &str,
+) -> Result<String, String> {
+    let (status, body) = registry_client_request(
+        base_url,
+        "POST",
+        path,
+        token,
+        "application/json",
+        json_body.as_bytes(),
+    )?;
+    if (200..300).contains(&status) {
+        Ok(body.trim().to_string())
+    } else {
+        let message = parse_json(&body)
+            .ok()
+            .and_then(|json| json.get("error").and_then(Json::as_str).map(str::to_string))
+            .unwrap_or_else(|| body.trim().to_string());
+        Err(format!(
+            "registry {} refused POST {path} ({status}): {message}",
+            base_url.trim_end_matches('/')
+        ))
+    }
+}
+
+/// GET one public https registry route (search, channels,
+/// advisories, sbom, audit head) with mandatory certificate
+/// verification and no credential.
+pub fn registry_get_https(base_url: &str, path: &str) -> Result<String, String> {
+    let base = parse_http_base(base_url)?;
+    if !base.https {
+        return Err(format!(
+            "refusing plain http registry ({}); use https://",
+            base.display
+        ));
+    }
+    let request = format!(
+        "GET {}{path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: yevc\r\n\
+         Connection: close\r\n\r\n",
+        base.prefix, base.authority
+    );
+    let (status, body) = https_send_raw(&base, request.as_bytes())?;
+    let text = String::from_utf8_lossy(&body).to_string();
+    if status == 200 {
+        Ok(text.trim().to_string())
+    } else {
+        Err(format!(
+            "registry {} refused GET {path} ({status}): {}",
+            base.display,
+            text.trim()
+        ))
+    }
+}
+
+/// Local-directory search (same JSON as GET /search; blocked
+/// names hidden, corrupt blocklist is an error).
+pub fn registry_search_local(registry: &std::path::Path, query: &str) -> Result<String, String> {
+    registry_search_json(registry, query, 20)
 }
 
 #[cfg(test)]
@@ -10674,6 +13120,367 @@ mod registry_tests {
     }
 
     #[test]
+    fn blocklist_blocks_publish_search_download_then_unblock_restores() {
+        let registry = temp_registry("blocklist");
+        let seed = [11u8; 32];
+        let alice = registry_token_add(&registry, "alice").unwrap();
+        let (status, body) = request(
+            &registry,
+            "PUT",
+            "/packages/mathx/1.0.0",
+            Some(&alice),
+            &signed_tar(&seed, "1.0.0", LIB),
+        );
+        assert_eq!(status, 201, "{body}");
+
+        // Operator blocks the published name (and a never-published
+        // one, pre-emptively); both are listed, sorted, idempotent.
+        registry_block_local(&registry, "mathx", true).unwrap();
+        registry_block_local(&registry, "evilpkg", true).unwrap();
+        let again = registry_block_local(&registry, "mathx", true).unwrap();
+        assert!(again.contains("already in that state"), "{again}");
+        assert_eq!(
+            registry_blocked_names(&registry).unwrap(),
+            vec!["evilpkg".to_string(), "mathx".to_string()]
+        );
+        assert!(registry_is_blocked(&registry, "mathx").unwrap());
+
+        // Publish of a blocked name: 403, audited as rejected.
+        let (status, body) = request(
+            &registry,
+            "PUT",
+            "/packages/mathx/1.1.0",
+            Some(&alice),
+            &signed_tar(&seed, "1.1.0", LIB),
+        );
+        assert_eq!(status, 403, "{body}");
+        assert!(body.contains("blocked"), "{body}");
+        let audit = std::fs::read_to_string(audit_log_path(&registry)).unwrap();
+        assert!(audit.contains("\"action\":\"block\""), "{audit}");
+        assert!(audit.contains("blocked by registry policy"), "{audit}");
+
+        // Hidden from search (https route and local), and every
+        // download surface refuses: index, metadata, files, SBOM.
+        let (status, body) = request(&registry, "GET", "/search?q=mathx", None, b"");
+        assert_eq!(status, 200);
+        assert!(!body.contains("mathx"), "{body}");
+        assert!(!registry_search_local(&registry, "mathx")
+            .unwrap()
+            .contains("mathx"));
+        for path in [
+            "/packages/mathx",
+            "/packages/mathx/1.0.0/yev-package.json",
+            "/packages/mathx/1.0.0/files/src/lib.yev",
+            "/packages/mathx/1.0.0/sbom.json",
+        ] {
+            let (status, body) = request(&registry, "GET", path, None, b"");
+            assert_eq!(status, 403, "{path}: {body}");
+            assert!(body.contains("blocked"), "{path}: {body}");
+        }
+        // Local resolution from the registry directory refuses too,
+        // and no download was counted for the refused file GET.
+        let err = resolve_in_registry(&registry, "mathx", Some("1.0.0")).unwrap_err();
+        assert!(err.contains("blocked"), "{err}");
+        assert_eq!(
+            load_downloads(&registry)
+                .unwrap()
+                .get("mathx")
+                .copied()
+                .unwrap_or(0),
+            0
+        );
+        // Advisories stay visible so consumers see the warning.
+        let (status, _) = request(
+            &registry,
+            "POST",
+            "/packages/mathx/1.0.0/advisory",
+            Some(&alice),
+            br#"{"id":"YEV-2026-9","severity":"high","summary":"blocked pkg"}"#,
+        );
+        assert_eq!(status, 201);
+        let (status, body) = request(&registry, "GET", "/packages/mathx/advisories", None, b"");
+        assert_eq!(status, 200);
+        assert!(body.contains("YEV-2026-9"), "{body}");
+
+        // A corrupt blocklist fails closed (500), never silently
+        // unblocks.
+        let blocked_path = registry_state_dir(&registry).join("blocked.json");
+        std::fs::write(&blocked_path, "not json").unwrap();
+        let (status, _) = request(
+            &registry,
+            "GET",
+            "/packages/mathx/1.0.0/files/src/lib.yev",
+            None,
+            b"",
+        );
+        assert_eq!(status, 500);
+        assert!(registry_is_blocked(&registry, "mathx").is_err());
+        std::fs::write(&blocked_path, "[\"mathx\",\"evilpkg\"]\n").unwrap();
+
+        // Unblock restores publish/search/download exactly.
+        registry_block_local(&registry, "mathx", false).unwrap();
+        assert!(!registry_is_blocked(&registry, "mathx").unwrap());
+        let (status, body) = request(&registry, "GET", "/search?q=mathx", None, b"");
+        assert_eq!(status, 200);
+        assert!(body.contains("mathx"), "{body}");
+        let (status, body) = request(
+            &registry,
+            "GET",
+            "/packages/mathx/1.0.0/files/src/lib.yev",
+            None,
+            b"",
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body, LIB);
+        let (status, body) = request(
+            &registry,
+            "PUT",
+            "/packages/mathx/1.1.0",
+            Some(&alice),
+            &signed_tar(&seed, "1.1.0", LIB),
+        );
+        assert_eq!(status, 201, "{body}");
+        assert!(resolve_in_registry(&registry, "mathx", Some("1.1.0")).is_ok());
+        // Audit chain still verifies end to end.
+        assert!(registry_audit_verify(&registry).is_ok());
+
+        let _ = std::fs::remove_dir_all(&registry);
+    }
+
+    #[test]
+    fn stage3_and_stage7_registry_routes_coexist() {
+        // Closure batch 7: the stage-3 registry surface
+        // (search at /packages?q=, named channels, index
+        // fields, /advisories, {"add"/"remove"} owners,
+        // {"signer"} rotation, metadata download counting)
+        // works beside the stage-7 routes on the same state.
+        let registry = temp_registry("stage3routes");
+        let seed = [13u8; 32];
+        let alice = registry_token_add(&registry, "alice").unwrap();
+        let bob = registry_token_add(&registry, "bob").unwrap();
+        for version in ["1.0.0", "1.1.0"] {
+            let (status, body) = request(
+                &registry,
+                "PUT",
+                &format!("/packages/mathx/{version}"),
+                Some(&alice),
+                &signed_tar(&seed, version, LIB),
+            );
+            assert_eq!(status, 201, "{body}");
+        }
+        // Both search routes, same results shape.
+        for path in ["/packages?q=math", "/search?q=math"] {
+            let (status, body) = request(&registry, "GET", path, None, b"");
+            assert_eq!(status, 200, "{path}: {body}");
+            assert!(body.contains("\"name\":\"mathx\""), "{path}: {body}");
+            assert!(body.contains("\"latest\":\"1.1.0\""), "{path}: {body}");
+            assert!(body.contains("\"versions\":2"), "{path}: {body}");
+        }
+        let (status, body) = request(&registry, "GET", "/packages?q=zzz", None, b"");
+        assert_eq!(status, 200);
+        assert!(body.contains("\"results\":[]"), "{body}");
+        // Named channel: non-owner refused, owner sets, both
+        // read routes and the index agree; stage-7 form then
+        // moves it and the named GET follows.
+        let (status, _) = request(
+            &registry,
+            "POST",
+            "/packages/mathx/channels/stable",
+            Some(&bob),
+            br#"{"version":"1.0.0"}"#,
+        );
+        assert_eq!(status, 403);
+        let (status, body) = request(
+            &registry,
+            "POST",
+            "/packages/mathx/channels/stable",
+            Some(&alice),
+            br#"{"version":"1.0.0"}"#,
+        );
+        assert_eq!(status, 200, "{body}");
+        let (status, body) = request(
+            &registry,
+            "GET",
+            "/packages/mathx/channels/stable",
+            None,
+            b"",
+        );
+        assert_eq!(status, 200);
+        assert!(body.contains("\"version\":\"1.0.0\""), "{body}");
+        let (status, body) = request(&registry, "GET", "/packages/mathx", None, b"");
+        assert_eq!(status, 200);
+        assert!(
+            body.contains("\"channels\":{\"stable\":\"1.0.0\"}"),
+            "{body}"
+        );
+        assert!(body.contains("\"downloads\":"), "{body}");
+        assert!(body.contains("\"advisories\":[]"), "{body}");
+        let (status, body) = request(
+            &registry,
+            "POST",
+            "/packages/mathx/1.1.0/channel",
+            Some(&alice),
+            br#"{"channel":"stable"}"#,
+        );
+        assert_eq!(status, 200, "{body}");
+        let (_, body) = request(
+            &registry,
+            "GET",
+            "/packages/mathx/channels/stable",
+            None,
+            b"",
+        );
+        assert!(body.contains("\"version\":\"1.1.0\""), "{body}");
+        // Metadata GET counts as a download (stage 3), file
+        // GET too (stage 7), HEAD does not.
+        let before = load_downloads(&registry)
+            .unwrap()
+            .get("mathx")
+            .copied()
+            .unwrap_or(0);
+        let (status, _) = request(
+            &registry,
+            "GET",
+            "/packages/mathx/1.0.0/yev-package.json",
+            None,
+            b"",
+        );
+        assert_eq!(status, 200);
+        let (status, _) = request(
+            &registry,
+            "HEAD",
+            "/packages/mathx/1.0.0/yev-package.json",
+            None,
+            b"",
+        );
+        assert_eq!(status, 200);
+        let after = load_downloads(&registry)
+            .unwrap()
+            .get("mathx")
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(after, before + 1);
+        // Stage-3 owner bodies beside stage-7 ones.
+        let (status, body) = request(
+            &registry,
+            "POST",
+            "/packages/mathx/owners",
+            Some(&alice),
+            br#"{"add":"bob"}"#,
+        );
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"bob\""), "{body}");
+        let (status, body) = request(
+            &registry,
+            "POST",
+            "/packages/mathx/owners",
+            Some(&alice),
+            br#"{"remove":"bob"}"#,
+        );
+        assert_eq!(status, 200, "{body}");
+        assert!(!body.contains("bob"), "{body}");
+        // Stage-3 operator advisories file (bare array,
+        // versions list): global route, per-package route and
+        // the index all carry it, in both shapes.
+        std::fs::write(
+            registry_state_dir(&registry).join("advisories.json"),
+            "[{\"id\":\"YEV-2026-1\",\"package\":\"mathx\",\
+             \"versions\":[\"1.0.0\"],\"severity\":\"high\",\
+             \"summary\":\"test advisory\"}]\n",
+        )
+        .unwrap();
+        for path in [
+            "/advisories",
+            "/packages/mathx/advisories",
+            "/packages/mathx",
+        ] {
+            let (status, body) = request(&registry, "GET", path, None, b"");
+            assert_eq!(status, 200, "{path}: {body}");
+            assert!(body.contains("YEV-2026-1"), "{path}: {body}");
+            assert!(body.contains("\"versions\":[\"1.0.0\"]"), "{path}: {body}");
+            assert!(body.contains("\"version\":\"1.0.0\""), "{path}: {body}");
+        }
+        // A stage-7 advisory add upgrades the file in place
+        // without dropping the stage-3 entry; a duplicate of
+        // the stage-3 id for a listed version is refused.
+        let (status, _) = request(
+            &registry,
+            "POST",
+            "/packages/mathx/1.0.0/advisory",
+            Some(&alice),
+            br#"{"id":"YEV-2026-1","severity":"low","summary":"dup"}"#,
+        );
+        assert_eq!(status, 409);
+        let (status, body) = request(
+            &registry,
+            "POST",
+            "/packages/mathx/1.1.0/advisory",
+            Some(&alice),
+            br#"{"id":"YEV-2026-2","severity":"low","summary":"second"}"#,
+        );
+        assert_eq!(status, 201, "{body}");
+        let (_, body) = request(&registry, "GET", "/advisories", None, b"");
+        assert!(
+            body.contains("YEV-2026-1") && body.contains("YEV-2026-2"),
+            "{body}"
+        );
+        // Stage-3 signer-only rotation: non-owner refused,
+        // owner rotates, old signer can no longer publish,
+        // new signer can. Partial signed form never falls
+        // back to the legacy form.
+        let new_seed = [17u8; 32];
+        let new_signer = hex_encode(&ed25519_public_key(&new_seed));
+        let legacy = format!("{{\"signer\":\"{new_signer}\"}}");
+        let (status, _) = request(
+            &registry,
+            "POST",
+            "/packages/mathx/rotate-signer",
+            Some(&bob),
+            legacy.as_bytes(),
+        );
+        assert_eq!(status, 403);
+        let partial = format!(
+            "{{\"signer\":\"{new_signer}\",\"old_signature\":\"{}\"}}",
+            "00".repeat(64)
+        );
+        let (status, _) = request(
+            &registry,
+            "POST",
+            "/packages/mathx/rotate-signer",
+            Some(&alice),
+            partial.as_bytes(),
+        );
+        assert_eq!(status, 400);
+        let (status, body) = request(
+            &registry,
+            "POST",
+            "/packages/mathx/rotate-signer",
+            Some(&alice),
+            legacy.as_bytes(),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"rotation\":\"stage3-signer\""), "{body}");
+        let (status, _) = request(
+            &registry,
+            "PUT",
+            "/packages/mathx/1.2.0",
+            Some(&alice),
+            &signed_tar(&seed, "1.2.0", LIB),
+        );
+        assert_eq!(status, 403);
+        let (status, body) = request(
+            &registry,
+            "PUT",
+            "/packages/mathx/1.2.0",
+            Some(&alice),
+            &signed_tar(&new_seed, "1.2.0", LIB),
+        );
+        assert_eq!(status, 201, "{body}");
+        assert!(registry_audit_verify(&registry).is_ok());
+        let _ = std::fs::remove_dir_all(&registry);
+    }
+
+    #[test]
     fn yank_unyank_and_audit_chain() {
         let registry = temp_registry("yank");
         let seed = [3u8; 32];
@@ -10822,6 +13629,66 @@ mod registry_tests {
         let err = parse_tar(&traversal).unwrap_err();
         assert!(err.contains("unsafe path"), "{err}");
     }
+
+    #[test]
+    fn concurrent_handler_publish_race_and_download_count() {
+        // Closure batch 8: the handler is called from
+        // parallel threads (concurrent connections / h2
+        // streams). Mutations serialize, so one publish
+        // wins and the rest get the immutability refusal;
+        // parallel reads count downloads exactly.
+        let registry = temp_registry("concurrent");
+        let alice = registry_token_add(&registry, "alice").unwrap();
+        let tar = signed_tar(&[7u8; 32], "1.0.0", LIB);
+        let statuses: Vec<u16> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        request(
+                            &registry,
+                            "PUT",
+                            "/packages/mathx/1.0.0",
+                            Some(&alice),
+                            &tar,
+                        )
+                        .0
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(
+            statuses.iter().filter(|s| **s == 201).count(),
+            1,
+            "{statuses:?}"
+        );
+        assert_eq!(
+            statuses.iter().filter(|s| **s == 409).count(),
+            7,
+            "{statuses:?}"
+        );
+
+        let statuses: Vec<u16> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..24)
+                .map(|_| {
+                    scope.spawn(|| {
+                        request(
+                            &registry,
+                            "GET",
+                            "/packages/mathx/1.0.0/yev-package.json",
+                            None,
+                            &[],
+                        )
+                        .0
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert!(statuses.iter().all(|s| *s == 200), "{statuses:?}");
+        assert_eq!(load_downloads(&registry).unwrap()["mathx"], 24);
+        assert!(registry_audit_verify(&registry).is_ok());
+    }
 }
 
 #[cfg(test)]
@@ -10909,6 +13776,13 @@ mod pkg9_tests {
             ("^1.0.0-beta", "1.0.0", true),
             ("^1.0.0-beta", "1.2.0-beta", false),
             ("1.0.0-beta", "1.0.0-beta", true),
+            // Closure stage 9: hyphen ranges and || alternation.
+            ("1.2.3 - 2.3.4", "2.3.4", true),
+            ("1.2.3 - 2.3.4", "2.3.5", false),
+            ("1.2 - 2.3", "2.3.9", true),
+            ("1.2 - 2.3", "2.4.0", false),
+            ("^1.0.0 || ^3.0.0", "3.1.0", true),
+            ("^1.0.0 || ^3.0.0", "2.0.0", false),
             (">=1.0.0-alpha, <1.0.0", "1.0.0-rc.1", true),
         ];
         for (req, version, expected) in cases {
@@ -10919,13 +13793,7 @@ mod pkg9_tests {
             );
         }
         for bad in [
-            "^",
-            ">=1.2",
-            "1.2.3.4",
-            "^x.y",
-            "=>1.0.0",
-            "~1.2.3.4",
-            "1.2.3 || 2.0.0",
+            "^", ">=1.2", "1.2.3.4", "^x.y", "=>1.0.0", "~1.2.3.4", "1.2.3 ||", "1.2.3 -",
         ] {
             assert!(parse_requirement(bad).is_err(), "{bad} must be invalid");
         }

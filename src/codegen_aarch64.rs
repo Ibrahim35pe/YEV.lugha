@@ -96,13 +96,13 @@ yev_rt_channel_new:
     mov x29, sp
     str x19, [sp, 16]
     mov x19, x0
-    cmp x19, 1
+    cmp x19, 0
     b.lt .Lchan_bad_cap
     mov x9, 1048576
     cmp x19, x9
     b.gt .Lchan_bad_cap
     lsl x0, x19, 3
-    add x0, x0, 64
+    add x0, x0, 96
     bl yev_rt_alloc_zero
     str x19, [x0, 16]
     ldr x19, [sp, 16]
@@ -116,7 +116,7 @@ yev_rt_channel_new:
     ldp x29, x30, [sp], 32
     ret
     .section .rodata
-.Lchan_bad_cap_msg: .asciz "channel capacity must be between 1 and 1048576"
+.Lchan_bad_cap_msg: .asciz "channel capacity must be between 0 and 1048576"
     .text
 // send: x0 = channel, x1 = value, x2 = blocking
     .globl yev_rt_channel_send
@@ -138,37 +138,104 @@ yev_rt_channel_try_send_float:
     mov x2, 0
     b yev_chan_send_common
 yev_chan_send_common:
-    stp x29, x30, [sp, -48]!
+    stp x29, x30, [sp, -64]!
     mov x29, sp
     str x19, [sp, 16]
     str x20, [sp, 24]
     str x21, [sp, 32]
     str x22, [sp, 40]
+    str x23, [sp, 48]
+    str x24, [sp, 56]
     mov x19, x0
     mov x20, x1
     mov x21, x2
+    mov x23, 0
     mov x0, x19
     bl yev_chan_lock
 .Lchan_send_loop:
+    cbnz x23, .Lchan_send_wait_done
     ldr x9, [x19, 8]
     cbnz x9, .Lchan_send_reject
+    ldr x9, [x19, 16]
+    cbz x9, .Lchan_send_rendezvous
     ldr x9, [x19, 24]
     ldr x10, [x19, 16]
     cmp x9, x10
     b.lo .Lchan_send_enqueue
     cbz x21, .Lchan_send_reject
-    ldr x22, [x19, 48]
+    b .Lchan_send_wait
+.Lchan_send_rendezvous:
+    ldr x9, [x19, 24]
+    cbnz x9, .Lchan_send_rendezvous_full
+    cbnz x21, .Lchan_send_handoff
+    ldr x9, [x19, 80]
+    cbz x9, .Lchan_send_reject
+.Lchan_send_handoff:
+    str x20, [x19, 88]
+    mov x9, 1
+    str x9, [x19, 24]
+    ldr x9, [x19, 64]
+    add x9, x9, 1
+    str x9, [x19, 64]
+    mov x22, x9
+    mov x23, 1
+    ldr x9, [x19, 56]
+    add x9, x9, 1
+    str x9, [x19, 56]
+    mov x0, x19
+    bl yev_chan_unlock
+    add x0, x19, 56
+    mov x1, 1
+    bl yev_chan_futex_wake
+    cbz x21, .Lchan_send_ok_box
+    mov x0, x19
+    bl yev_chan_lock
+    b .Lchan_send_loop
+.Lchan_send_rendezvous_full:
+    cbz x21, .Lchan_send_reject
+    b .Lchan_send_wait
+.Lchan_send_wait_done:
+    ldr x9, [x19, 72]
+    cmp x9, x22
+    b.hs .Lchan_send_success
+    ldr x9, [x19, 8]
+    cbnz x9, .Lchan_send_remove
+.Lchan_send_wait:
+    ldr x24, [x19, 48]
     mov x0, x19
     bl yev_chan_unlock
     add x0, x19, 48
-    mov x1, x22
+    mov x1, x24
     bl yev_chan_futex_wait
     mov x0, x19
     bl yev_chan_lock
     b .Lchan_send_loop
+.Lchan_send_remove:
+    str xzr, [x19, 24]
+    str xzr, [x19, 88]
+    ldr x9, [x19, 48]
+    add x9, x9, 1
+    str x9, [x19, 48]
+    mov x0, x19
+    bl yev_chan_unlock
+    add x0, x19, 48
+    mov x1, 2147483647
+    bl yev_chan_futex_wake
+    mov x0, 1
+    mov x1, x20
+    bl yev_chan_box
+    b .Lchan_send_ret
+.Lchan_send_success:
+    mov x0, x19
+    bl yev_chan_unlock
+.Lchan_send_ok_box:
+    mov x0, 0
+    mov x1, 0
+    bl yev_chan_box
+    b .Lchan_send_ret
 .Lchan_send_enqueue:
     ldr x9, [x19, 40]
-    add x10, x19, 64
+    add x10, x19, 88
     str x20, [x10, x9, lsl 3]
     add x9, x9, 1
     ldr x10, [x19, 16]
@@ -203,7 +270,9 @@ yev_chan_send_common:
     ldr x20, [sp, 24]
     ldr x21, [sp, 32]
     ldr x22, [sp, 40]
-    ldp x29, x30, [sp], 48
+    ldr x23, [sp, 48]
+    ldr x24, [sp, 56]
+    ldp x29, x30, [sp], 64
     ret
 // recv: x0 = channel, x2 = blocking
     .globl yev_rt_channel_recv
@@ -215,11 +284,12 @@ yev_rt_channel_try_recv:
     mov x2, 0
     b yev_chan_recv_common
 yev_chan_recv_common:
-    stp x29, x30, [sp, -48]!
+    stp x29, x30, [sp, -64]!
     mov x29, sp
     str x19, [sp, 16]
     str x20, [sp, 24]
     str x21, [sp, 32]
+    str x22, [sp, 40]
     mov x19, x0
     mov x20, x2
     mov x0, x19
@@ -230,6 +300,9 @@ yev_chan_recv_common:
     ldr x9, [x19, 8]
     cbnz x9, .Lchan_recv_none
     cbz x20, .Lchan_recv_none
+    ldr x9, [x19, 80]
+    add x9, x9, 1
+    str x9, [x19, 80]
     ldr x21, [x19, 56]
     mov x0, x19
     bl yev_chan_unlock
@@ -238,10 +311,13 @@ yev_chan_recv_common:
     bl yev_chan_futex_wait
     mov x0, x19
     bl yev_chan_lock
+    ldr x9, [x19, 80]
+    sub x9, x9, 1
+    str x9, [x19, 80]
     b .Lchan_recv_loop
 .Lchan_recv_dequeue:
     ldr x9, [x19, 32]
-    add x10, x19, 64
+    add x10, x19, 88
     ldr x20, [x10, x9, lsl 3]
     str xzr, [x10, x9, lsl 3]
     add x9, x9, 1
@@ -254,13 +330,22 @@ yev_chan_recv_common:
     ldr x9, [x19, 24]
     sub x9, x9, 1
     str x9, [x19, 24]
+    ldr x9, [x19, 16]
+    cbnz x9, .Lchan_recv_seq
+    ldr x9, [x19, 64]
+    str x9, [x19, 72]
+.Lchan_recv_seq:
     ldr x9, [x19, 48]
     add x9, x9, 1
     str x9, [x19, 48]
+    ldr x22, [x19, 16]
     mov x0, x19
     bl yev_chan_unlock
     add x0, x19, 48
     mov x1, 1
+    cbnz x22, .Lchan_recv_wake
+    mov x1, 2147483647
+.Lchan_recv_wake:
     bl yev_chan_futex_wake
     mov x0, 1
     mov x1, x20
@@ -276,7 +361,41 @@ yev_chan_recv_common:
     ldr x19, [sp, 16]
     ldr x20, [sp, 24]
     ldr x21, [sp, 32]
-    ldp x29, x30, [sp], 48
+    ldr x22, [sp, 40]
+    ldp x29, x30, [sp], 64
+    ret
+// poll registration: select/recv_cancellable count as receivers
+    .globl yev_rt_channel_poll_begin
+yev_rt_channel_poll_begin:
+    stp x29, x30, [sp, -32]!
+    mov x29, sp
+    str x19, [sp, 16]
+    mov x19, x0
+    mov x0, x19
+    bl yev_chan_lock
+    ldr x9, [x19, 80]
+    add x9, x9, 1
+    str x9, [x19, 80]
+    mov x0, x19
+    bl yev_chan_unlock
+    ldr x19, [sp, 16]
+    ldp x29, x30, [sp], 32
+    ret
+    .globl yev_rt_channel_poll_end
+yev_rt_channel_poll_end:
+    stp x29, x30, [sp, -32]!
+    mov x29, sp
+    str x19, [sp, 16]
+    mov x19, x0
+    mov x0, x19
+    bl yev_chan_lock
+    ldr x9, [x19, 80]
+    sub x9, x9, 1
+    str x9, [x19, 80]
+    mov x0, x19
+    bl yev_chan_unlock
+    ldr x19, [sp, 16]
+    ldp x29, x30, [sp], 32
     ret
 // close: x0 = channel -> x0 = 1 iff this call closed it
     .globl yev_rt_channel_close
@@ -371,7 +490,35 @@ pub fn emit_asm_aarch64(module: &YirModule) -> String {
         };
         g.gen_fn();
         out.push_str(&g.out);
+        // Dump the literal pool after every function as
+        // a safeguard. Immediates are movz/movk (see
+        // load_imm), so nothing here should need a pool
+        // entry; `.ltorg` alone cannot save a duplicate
+        // `ldr reg, =imm` literal, which the assembler
+        // deduplicates file-wide past the +-1MiB fixup
+        // range in a large module.
+        out.push_str("    .ltorg\n");
         all_strings.extend(g.strings);
+    }
+    let mut globals: Vec<String> = Vec::new();
+    for f in &module.fns {
+        for inst in &f.insts {
+            let name = match inst {
+                Inst::GlobalLoad(_, name, _) | Inst::GlobalStore(name, _) => Some(name),
+                _ => None,
+            };
+            if let Some(name) = name {
+                if !globals.contains(name) {
+                    globals.push(name.clone());
+                }
+            }
+        }
+    }
+    if !globals.is_empty() {
+        out.push_str("\n    .section .bss\n    .align 3\n");
+        for name in &globals {
+            out.push_str(&format!("{}: .zero 8\n", mangle(&format!("static${name}"))));
+        }
     }
     out.push_str("\n    .section .rodata\n");
     for (label, value) in &all_strings {
@@ -411,7 +558,7 @@ impl<'a> Gen<'a> {
         if pos <= 32760 {
             self.line(format!("ldr {reg}, [sp, {pos}]"));
         } else {
-            self.line(format!("mov x9, {pos}"));
+            self.load_imm("x9", pos as u64);
             self.line("add x9, sp, x9");
             self.line(format!("ldr {reg}, [x9]"));
         }
@@ -421,7 +568,7 @@ impl<'a> Gen<'a> {
         if pos <= 32760 {
             self.line(format!("str {reg}, [sp, {pos}]"));
         } else {
-            self.line(format!("mov x9, {pos}"));
+            self.load_imm("x9", pos as u64);
             self.line("add x9, sp, x9");
             self.line(format!("str {reg}, [x9]"));
         }
@@ -434,6 +581,39 @@ impl<'a> Gen<'a> {
     }
     fn temp_ty(&self, t: Temp) -> Type {
         self.f.temp_types.get(&t).cloned().unwrap_or(Type::Int)
+    }
+    /// Load a full 64-bit immediate. Never emit
+    /// `ldr reg, =imm`: its literal-pool fixup only
+    /// reaches +-1MiB, and LLVM's assembler deduplicates
+    /// identical literals file-wide, placing the single
+    /// pool entry at the last use -- so in a large module
+    /// (std/storage probe, where codegen's Char bound
+    /// 1114111 recurs in the appended runtime) the first
+    /// use failed with "fixup value out of range" despite
+    /// a `.ltorg` after every function. movz/movk chunks
+    /// always assemble and need no pool.
+    fn load_imm(&mut self, reg: &str, value: u64) {
+        if value == 0 {
+            self.line(format!("mov {reg}, 0"));
+            return;
+        }
+        let mut first = true;
+        for chunk in 0..4 {
+            let part = (value >> (chunk * 16)) & 0xffff;
+            if part == 0 && !first {
+                continue;
+            }
+            if first {
+                if chunk == 0 {
+                    self.line(format!("movz {reg}, {part}"));
+                } else {
+                    self.line(format!("movz {reg}, {part}, lsl {}", chunk * 16));
+                }
+                first = false;
+            } else {
+                self.line(format!("movk {reg}, {part}, lsl {}", chunk * 16));
+            }
+        }
     }
     fn line(&mut self, s: impl Into<String>) {
         self.out.push_str("    ");
@@ -454,14 +634,14 @@ impl<'a> Gen<'a> {
         if frame <= 4095 {
             self.line(format!("sub sp, sp, {frame}"));
         } else {
-            self.line(format!("mov x9, {frame}"));
+            self.load_imm("x9", frame as u64);
             self.line("sub sp, sp, x9");
         }
         self.line("stp x29, x30, [sp]");
         if frame - 16 <= 4095 {
             self.line(format!("add x29, sp, {}", frame - 16));
         } else {
-            self.line(format!("mov x9, {}", frame - 16));
+            self.load_imm("x9", (frame - 16) as u64);
             self.line("add x29, sp, x9");
         }
         // incoming args -> param locals
@@ -556,7 +736,7 @@ impl<'a> Gen<'a> {
                     .push_str(&format!(".L{}_{l}:\n", mangle(&self.f.name)));
             }
             Inst::ConstInt(t, n) => {
-                self.line(format!("ldr x0, ={n}"));
+                self.load_imm("x0", *n as u64);
                 self.store_temp(*t, "x0");
             }
             Inst::ConstBool(t, b) => {
@@ -564,11 +744,11 @@ impl<'a> Gen<'a> {
                 self.store_temp(*t, "x0");
             }
             Inst::ConstFloat(t, n) => {
-                self.line(format!("ldr x0, ={}", n.to_bits() as i64));
+                self.load_imm("x0", n.to_bits());
                 self.store_temp(*t, "x0");
             }
             Inst::ConstFloat32(t, n) => {
-                self.line(format!("ldr x0, ={}", n.to_bits() as i64));
+                self.load_imm("x0", n.to_bits() as u64);
                 self.store_temp(*t, "x0");
             }
             Inst::ConstStr(t, s) => {
@@ -577,7 +757,7 @@ impl<'a> Gen<'a> {
                 self.strings.push((label.clone(), s.clone()));
                 self.line(format!("adrp x0, {label}"));
                 self.line(format!("add x0, x0, :lo12:{label}"));
-                self.line(format!("mov x1, {}", s.len()));
+                self.load_imm("x1", s.len() as u64);
                 self.line("bl yev_rt_string_from");
                 self.store_temp(*t, "x0");
             }
@@ -594,13 +774,13 @@ impl<'a> Gen<'a> {
                 if pos <= 4095 {
                     self.line(format!("add x0, sp, {pos}"));
                 } else {
-                    self.line(format!("mov x0, {pos}"));
+                    self.load_imm("x0", pos as u64);
                     self.line("add x0, sp, x0");
                 }
                 self.store_temp(*t, "x0");
             }
             Inst::AllocBox(t, slots) => {
-                self.line(format!("mov x0, {}", slots * 8));
+                self.load_imm("x0", (slots * 8) as u64);
                 self.line("bl yev_rt_alloc_zero");
                 self.store_temp(*t, "x0");
             }
@@ -635,7 +815,7 @@ impl<'a> Gen<'a> {
                 } else {
                     self.load_temp(*a, "x0");
                     let (min, _) = ty.int_range().expect("signed integer");
-                    self.line(format!("ldr x1, ={min}"));
+                    self.load_imm("x1", min as u64);
                     self.line("cmp x0, x1");
                     self.line("b.eq yev_rt_overflow");
                     self.line("neg x0, x0");
@@ -681,6 +861,10 @@ impl<'a> Gen<'a> {
                 all_args.extend(args.iter().copied());
                 self.gen_call("blr x16", &all_args, arg_tys, *t, ret);
             }
+            Inst::CallPtr(t, callee, args, arg_tys, ret) => {
+                self.load_temp(*callee, "x16");
+                self.gen_call("blr x16", args, arg_tys, *t, ret);
+            }
             Inst::RtCall(t, name, args, ret) => {
                 // Same word ABI as x86-64: Float elements/payloads
                 // travel as bit patterns in x registers; only the
@@ -711,11 +895,25 @@ impl<'a> Gen<'a> {
                 };
                 self.gen_call(name, args, &arg_tys, *t, &ret_ty);
             }
+            Inst::GlobalLoad(t, name, _) => {
+                let label = mangle(&format!("static${name}"));
+                self.line(format!("adrp x0, {label}"));
+                self.line(format!("add x0, x0, :lo12:{label}"));
+                self.line("ldr x0, [x0]");
+                self.store_temp(*t, "x0");
+            }
+            Inst::GlobalStore(name, t) => {
+                let label = mangle(&format!("static${name}"));
+                self.load_temp(*t, "x0");
+                self.line(format!("adrp x1, {label}"));
+                self.line(format!("add x1, x1, :lo12:{label}"));
+                self.line("str x0, [x1]");
+            }
             Inst::DropLocal(l, ty) => {
                 self.load_local(*l, "x0");
                 let rt = match ty {
                     Type::Str => "yev_rt_drop_string",
-                    Type::List(_) => "yev_rt_drop_list",
+                    Type::List(_) | Type::Array(_, _) => "yev_rt_drop_list",
                     _ => "yev_rt_drop_box",
                 };
                 self.line(format!("bl {rt}"));
@@ -743,7 +941,7 @@ impl<'a> Gen<'a> {
                 if frame <= 4095 {
                     self.line(format!("add sp, sp, {frame}"));
                 } else {
-                    self.line(format!("mov x9, {frame}"));
+                    self.load_imm("x9", frame as u64);
                     self.line("add sp, sp, x9");
                 }
                 self.line("ret");
@@ -769,14 +967,14 @@ impl<'a> Gen<'a> {
     fn check_int_range(&mut self, ty: &Type) {
         let (min, max) = ty.int_range().expect("integer type");
         if ty.is_signed_int() {
-            self.line(format!("ldr x2, ={max}"));
+            self.load_imm("x2", max as u64);
             self.line("cmp x0, x2");
             self.line("b.gt yev_rt_overflow");
-            self.line(format!("ldr x2, ={min}"));
+            self.load_imm("x2", min as u64);
             self.line("cmp x0, x2");
             self.line("b.lt yev_rt_overflow");
         } else {
-            self.line(format!("ldr x2, ={max}"));
+            self.load_imm("x2", max as u64);
             self.line("cmp x0, x2");
             self.line("b.hi yev_rt_overflow");
         }
@@ -898,7 +1096,7 @@ impl<'a> Gen<'a> {
                     self.div_counter += 1;
                     let ok = format!(".Ldiv_ok_{}_{}", mangle(&self.f.name), self.div_counter);
                     let (min, _) = operand_ty.int_range().unwrap_or((i64::MIN as i128, 0));
-                    self.line(format!("ldr x2, ={min}"));
+                    self.load_imm("x2", min as u64);
                     self.line("cmp x0, x2");
                     self.line(format!("b.ne {ok}"));
                     self.line("cmp x1, -1");
@@ -1010,16 +1208,16 @@ impl<'a> Gen<'a> {
             self.line(format!("{mnemonic} x0, x0, x1"));
             if operand_ty.is_signed_int() {
                 let (min, max) = operand_ty.int_range().expect("integer type");
-                self.line(format!("ldr x2, ={max}"));
+                self.load_imm("x2", max as u64);
                 self.line("cmp x0, x2");
                 self.line("cset x2, gt");
-                self.line(format!("ldr x3, ={min}"));
+                self.load_imm("x3", min as u64);
                 self.line("cmp x0, x3");
                 self.line("cset x0, lt");
                 self.line("orr x0, x0, x2");
             } else {
                 let (_, max) = operand_ty.int_range().expect("integer type");
-                self.line(format!("ldr x2, ={max}"));
+                self.load_imm("x2", max as u64);
                 self.line("cmp x0, x2");
                 self.line("cset x0, hi");
             }
@@ -1046,12 +1244,12 @@ impl<'a> Gen<'a> {
             };
             self.load_temp(a, "x0");
             if from_min < to_min {
-                self.line(format!("ldr x1, ={to_min}"));
+                self.load_imm("x1", to_min as u64);
                 self.line("cmp x0, x1");
                 self.line("b.lt yev_rt_conversion_overflow");
             }
             if from_max > to_max {
-                self.line(format!("ldr x1, ={to_max}"));
+                self.load_imm("x1", to_max as u64);
                 self.line("cmp x0, x1");
                 self.line(if from.is_signed_int() {
                     "b.gt yev_rt_conversion_overflow"
@@ -1062,9 +1260,14 @@ impl<'a> Gen<'a> {
             if *to == Type::Char {
                 self.div_counter += 1;
                 let ok = format!(".Lconv_char_{}_{}", mangle(&self.f.name), self.div_counter);
-                self.line("cmp x0, 55296");
+                // cmp immediates only encode 0..4095 on
+                // AArch64; load the surrogate bounds instead
+                // (the immediate form did not assemble).
+                self.load_imm("x1", 55296);
+                self.line("cmp x0, x1");
                 self.line(format!("b.lo {ok}"));
-                self.line("cmp x0, 57343");
+                self.load_imm("x1", 57343);
+                self.line("cmp x0, x1");
                 self.line("b.ls yev_rt_conversion_overflow");
                 self.out.push_str(&format!("{ok}:\n"));
             }
@@ -1119,7 +1322,7 @@ impl<'a> Gen<'a> {
             let upper = (max + 1) as f64;
             self.line("fcmp d0, d0");
             self.line("b.vs yev_rt_conversion_overflow");
-            self.line(format!("ldr x1, ={}", lower.to_bits() as i64));
+            self.load_imm("x1", lower.to_bits());
             self.line("fmov d1, x1");
             self.line("fcmp d0, d1");
             self.line(if lower_inclusive {
@@ -1127,7 +1330,7 @@ impl<'a> Gen<'a> {
             } else {
                 "b.ls yev_rt_conversion_overflow"
             });
-            self.line(format!("ldr x1, ={}", upper.to_bits() as i64));
+            self.load_imm("x1", upper.to_bits());
             self.line("fmov d1, x1");
             self.line("fcmp d0, d1");
             self.line("b.hs yev_rt_conversion_overflow");

@@ -49,12 +49,19 @@ pub enum Inst {
     Call(Temp, String, Vec<Temp>, Vec<Type>, Type),
     FnAddr(Temp, String),
     CallIndirect(Temp, Temp, Vec<Temp>, Vec<Type>, Type),
+    /// Direct function-pointer call (dyn dispatch):
+    /// callee temp holds the code address itself.
+    CallPtr(Temp, Temp, Vec<Temp>, Vec<Type>, Type),
     RtCall(Temp, &'static str, Vec<Temp>, Type),
     AllocBox(Temp, usize), // zeroed heap box of N 8-byte slots
     FieldLoad(Temp, Temp, usize, Type),
     FieldStore(Temp, usize, Temp),
     FieldAddr(Temp, Temp, usize),
     DropLocal(Local, Type),
+    /// Static field cell load/store (`Owner$field` global
+    /// slot, one 8-byte word like every value).
+    GlobalLoad(Temp, String, Type),
+    GlobalStore(String, Temp),
     Br(String),
     BrCond(Temp, String, String),
     Ret(Option<Temp>, Type),
@@ -69,6 +76,10 @@ pub struct YirFn {
     pub locals: Vec<Type>,
     pub temp_types: HashMap<Temp, Type>,
     pub insts: Vec<Inst>,
+    /// `inline` = 1, `noinline` = -1, neither = 0.
+    pub inline_hint: i8,
+    /// Declared `tailrec`: self tail calls become a loop.
+    pub tailrec: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -127,6 +138,12 @@ impl YirModule {
     /// runtime-call whitelist, no returning a `ref`.
     pub fn verify(&self) -> Result<(), String> {
         const RT_WHITELIST: &[&str] = &[
+            "yev_rt_simd_add_i64x2",
+            "yev_rt_simd_sub_i64x2",
+            "yev_rt_simd_add_f64x2",
+            "yev_rt_simd_sub_f64x2",
+            "yev_rt_simd_mul_f64x2",
+            "yev_rt_sanitize_ptr",
             "yev_rt_string_from",
             "yev_rt_string_concat",
             "yev_rt_string_eq",
@@ -291,6 +308,7 @@ impl YirModule {
             "yev_rt_io_watch_open",
             "yev_rt_io_watch_next",
             "yev_rt_io_watch_close",
+            "yev_rt_io_chmod",
             "yev_rt_fsync_file",
             "yev_rt_fsync_dir",
             "yev_rt_list_dir",
@@ -330,6 +348,9 @@ impl YirModule {
             "yev_rt_channel_is_closed",
             "yev_rt_channel_len",
             "yev_rt_channel_capacity",
+            "yev_rt_channel_poll_begin",
+            "yev_rt_channel_poll_end",
+            "yev_rt_task_done",
         ];
         for f in &self.fns {
             if matches!(f.ret, Type::Ref(_, _)) {
@@ -403,6 +424,8 @@ fn inst_def_uses(inst: &Inst) -> (Option<Temp>, Vec<Temp>) {
         | Inst::FnAddr(t, _)
         | Inst::AllocBox(t, _) => (Some(*t), vec![]),
         Inst::StoreLocal(_, t) => (None, vec![*t]),
+        Inst::GlobalLoad(t, _, _) => (Some(*t), vec![]),
+        Inst::GlobalStore(_, t) => (None, vec![*t]),
         Inst::Bin(t, _, a, b, _)
         | Inst::BinWrap(t, _, a, b, _)
         | Inst::BinOverflow(t, _, a, b, _) => (Some(*t), vec![*a, *b]),
@@ -412,7 +435,7 @@ fn inst_def_uses(inst: &Inst) -> (Option<Temp>, Vec<Temp>) {
         | Inst::ToInt(t, a)
         | Inst::Convert(t, a, _, _) => (Some(*t), vec![*a]),
         Inst::Call(t, _, args, _, _) => (Some(*t), args.clone()),
-        Inst::CallIndirect(t, callee, args, _, _) => {
+        Inst::CallIndirect(t, callee, args, _, _) | Inst::CallPtr(t, callee, args, _, _) => {
             let mut uses = vec![*callee];
             uses.extend(args.iter().copied());
             (Some(*t), uses)
@@ -527,12 +550,24 @@ fn inst_text(inst: &Inst, temp_types: &HashMap<Temp, Type>) -> String {
                 yir_type(ret)
             )
         }
+        Inst::CallPtr(t, callee, args, _, ret) => {
+            let args: Vec<String> = args.iter().map(|a| format!("%{a}")).collect();
+            format!(
+                "  %{t} = call.ptr %{callee}({}) -> {}",
+                args.join(", "),
+                yir_type(ret)
+            )
+        }
         Inst::FieldLoad(t, base, idx, fty) => {
             format!("  %{t} = field.load {} %{base}, {idx}", yir_type(fty))
         }
         Inst::FieldStore(base, idx, val) => format!("  field.store %{base}, {idx}, %{val}"),
         Inst::FieldAddr(t, base, idx) => format!("  %{t} = field.ptr %{base}, {idx}"),
         Inst::DropLocal(l, ty) => format!("  drop {} %l{l}", yir_type(ty)),
+        Inst::GlobalLoad(t, name, ty) => {
+            format!("  %{t} = global.load {} @{name}", yir_type(ty))
+        }
+        Inst::GlobalStore(name, v) => format!("  global.store @{name}, %{v}"),
         Inst::Br(l) => format!("  br {l}"),
         Inst::BrCond(c, a, b) => format!("  br.cond bool %{c}, {a}, {b}"),
         Inst::Ret(Some(t), rty) => format!("  ret {} %{t}", yir_type(rty)),
@@ -579,6 +614,11 @@ enum PreparedPlace {
         /// without dynamic dispatch.
         direct: bool,
     },
+    /// Static field cell (`Owner::field`).
+    Global {
+        name: String,
+        ty: Type,
+    },
     Invalid,
 }
 
@@ -588,6 +628,7 @@ impl PreparedPlace {
             PreparedPlace::Local { ty, .. }
             | PreparedPlace::Field { ty, .. }
             | PreparedPlace::Property { ty, .. }
+            | PreparedPlace::Global { ty, .. }
             | PreparedPlace::Index { ty, .. } => ty.clone(),
             PreparedPlace::Invalid => Type::Error,
         }
@@ -629,7 +670,15 @@ struct Lower<'a> {
     lambda_counter: usize,
     fn_key: String,
     capture_env: Option<(Local, HashMap<String, (usize, Type)>)>,
+    /// Result of a leading `super(...)` call: (local holding
+    /// the parent-constructor value, parent class). Missing
+    /// inherited literal fields load from it.
+    super_value: Option<(Local, String)>,
     const_depth: usize,
+    /// Set while lowering a `spawn`/`spawn_cancellable` closure
+    /// literal: its captures cross a thread boundary and Copy
+    /// composites are deep-copied (see `copy_for_thread_boundary`).
+    boundary_captures: bool,
 }
 
 /// Body of an async spawn wrapper: direct-call `key` (a function or
@@ -751,9 +800,14 @@ pub fn lower(prog: &Program, checker: &mut Checker) -> YirModule {
     for item in &prog.items {
         match item {
             Item::Fn(f) if f.type_params.is_empty() => {
+                let key = checker
+                    .overload_decl_keys
+                    .get(&(f.span.line, f.span.col))
+                    .cloned()
+                    .unwrap_or_else(|| f.name.clone());
                 let (f, lifted) = lower_fn(
                     f,
-                    &f.name,
+                    &key,
                     None,
                     checker,
                     &const_exprs,
@@ -766,6 +820,7 @@ pub fn lower(prog: &Program, checker: &mut Checker) -> YirModule {
             Item::Impl(im) => {
                 if checker.struct_templates.contains_key(&im.type_name)
                     || checker.enum_templates.contains_key(&im.type_name)
+                    || checker.class_templates.contains_key(&im.type_name)
                     || im.type_name == "Channel"
                     || im.type_name == "Task"
                     || im.type_name == "Generator"
@@ -777,7 +832,11 @@ pub fn lower(prog: &Program, checker: &mut Checker) -> YirModule {
                     continue;
                 }
                 for m in &im.methods {
-                    let key = format!("{}${}", im.type_name, m.name);
+                    let key = checker
+                        .method_overload_decl_keys
+                        .get(&(m.span.line, m.span.col))
+                        .cloned()
+                        .unwrap_or_else(|| format!("{}${}", im.type_name, m.name));
                     let (f, lifted) = lower_fn(
                         m,
                         &key,
@@ -792,6 +851,11 @@ pub fn lower(prog: &Program, checker: &mut Checker) -> YirModule {
                 }
             }
             Item::Class(c) => {
+                if !c.type_params.is_empty() {
+                    // Generic class template: methods lower
+                    // per concrete instance below.
+                    continue;
+                }
                 for m in &c.methods {
                     if m.is_abstract {
                         continue;
@@ -813,24 +877,160 @@ pub fn lower(prog: &Program, checker: &mut Checker) -> YirModule {
             _ => {}
         }
     }
+    // Generic-class instance methods, synthesized derives
+    // and generic-function instantiations can each create
+    // more of the others while lowering; loop to a fixed
+    // point.
     let mut idx = 0;
-    while idx < checker.instantiations.len() {
-        let (decl, mangled, subst) = checker.instantiations[idx].clone();
-        idx += 1;
-        if fns.iter().any(|f| f.name == mangled) {
-            continue;
+    loop {
+        let before = fns.len();
+        while idx < checker.instantiations.len() {
+            let (decl, mangled, subst) = checker.instantiations[idx].clone();
+            idx += 1;
+            if fns.iter().any(|f| f.name == mangled) {
+                continue;
+            }
+            let (f, lifted) = lower_fn(
+                &decl,
+                &mangled,
+                None,
+                checker,
+                &const_exprs,
+                subst,
+                Vec::new(),
+            );
+            fns.push(f);
+            fns.extend(lifted);
         }
-        let (f, lifted) = lower_fn(
-            &decl,
-            &mangled,
-            None,
-            checker,
-            &const_exprs,
-            subst,
-            Vec::new(),
-        );
-        fns.push(f);
-        fns.extend(lifted);
+        // Generic-class instance methods and checker-synthesized
+        // `@derive` methods: lower each concrete class's
+        // declared methods once (virtual dispatch targets may
+        // never be called directly, so on-demand lowering at
+        // call sites is not enough). New instances can appear
+        // while lowering (a generic function instantiation
+        // mentioning `Box<Int>`), so loop to a fixed point.
+        loop {
+            let mut progress = false;
+            let owners: Vec<String> = checker.class_order.clone();
+            for owner in owners {
+                let Some(info) = checker.classes.get(&owner).cloned() else {
+                    continue;
+                };
+                if info
+                    .type_args
+                    .iter()
+                    .any(crate::checker::type_contains_param)
+                {
+                    continue;
+                }
+                let subst: HashMap<String, Type> = match &info.template {
+                    Some(tpl) => checker
+                        .class_templates
+                        .get(tpl)
+                        .map(|t| {
+                            t.type_params
+                                .iter()
+                                .map(|(n, _)| n.clone())
+                                .zip(info.type_args.iter().cloned())
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    None => HashMap::new(),
+                };
+                for m in &info.declared_methods {
+                    if m.is_abstract {
+                        continue;
+                    }
+                    // Ordinary class-body/impl methods of a
+                    // non-generic class already lowered above;
+                    // instance methods and synthesized derives
+                    // lower here.
+                    let synthesized = checker
+                        .synthesized_methods
+                        .iter()
+                        .any(|(o, d)| o == &owner && d.name == m.name);
+                    if info.template.is_none() && !synthesized {
+                        continue;
+                    }
+                    let key = format!("{owner}${}", m.name);
+                    if fns.iter().any(|f| f.name == key) {
+                        continue;
+                    }
+                    let Some(decl) = checker
+                        .method_decls
+                        .get(&(owner.clone(), m.name.clone()))
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    let (f, lifted) = lower_fn(
+                        &decl,
+                        &key,
+                        Some(owner.clone()),
+                        checker,
+                        &const_exprs,
+                        subst.clone(),
+                        Vec::new(),
+                    );
+                    fns.push(f);
+                    fns.extend(lifted);
+                    progress = true;
+                }
+            }
+            // Synthesized methods on non-class owners:
+            // `@derive` on a generic struct/enum instance
+            // and `$deep_clone` helpers (which can be
+            // requested while lowering other synthesized
+            // bodies, hence the fixed point).
+            let synth: Vec<(String, crate::ast::FnDecl)> = checker.synthesized_methods.clone();
+            for (owner, decl) in synth {
+                if checker.classes.contains_key(&owner) {
+                    continue;
+                }
+                let subst: HashMap<String, Type> = match crate::checker::generic_instance(&owner) {
+                    Some((base, args)) => {
+                        if args.iter().any(crate::checker::type_contains_param) {
+                            continue;
+                        }
+                        let params: Vec<String> = checker
+                            .struct_templates
+                            .get(&base)
+                            .map(|t| t.type_params.clone())
+                            .or_else(|| {
+                                checker
+                                    .enum_templates
+                                    .get(&base)
+                                    .map(|t| t.type_params.clone())
+                            })
+                            .unwrap_or_default();
+                        params.into_iter().zip(args).collect()
+                    }
+                    None => HashMap::new(),
+                };
+                let key = format!("{owner}${}", decl.name);
+                if fns.iter().any(|f| f.name == key) {
+                    continue;
+                }
+                let (f, lifted) = lower_fn(
+                    &decl,
+                    &key,
+                    Some(owner.clone()),
+                    checker,
+                    &const_exprs,
+                    subst,
+                    Vec::new(),
+                );
+                fns.push(f);
+                fns.extend(lifted);
+                progress = true;
+            }
+            if !progress {
+                break;
+            }
+        }
+        if fns.len() == before {
+            break;
+        }
     }
     YirModule { fns }
 }
@@ -874,7 +1074,9 @@ fn lower_fn(
         lambda_counter: 0,
         fn_key: key.to_string(),
         capture_env: None,
+        super_value: None,
         const_depth: 0,
+        boundary_captures: false,
     };
     lo.emit(Inst::Label("entry".into()));
     let mut params = Vec::new();
@@ -914,6 +1116,15 @@ fn lower_fn(
         }
         lo.capture_env = Some((env_id, cap_map));
     }
+    if key == "main" {
+        // Static fields initialize once, in declaration
+        // order, before the program body.
+        let statics = lo.checker.static_fields.clone();
+        for (owner, field, ty, init) in &statics {
+            let (vt, _) = lo.expr(init, Some(ty));
+            lo.emit(Inst::GlobalStore(format!("{owner}${field}"), vt));
+        }
+    }
     let tail = lo.block(&f.body, Some(&sig.ret));
     // drop owned params/locals not moved, then return tail value
     lo.drop_scope_locals(0);
@@ -940,6 +1151,14 @@ fn lower_fn(
             locals: lo.locals,
             temp_types: lo.temp_types,
             insts: lo.insts,
+            tailrec: f.is_tailrec,
+            inline_hint: if f.is_inline {
+                1
+            } else if f.is_noinline {
+                -1
+            } else {
+                0
+            },
         },
         lifted,
     )
@@ -1060,7 +1279,242 @@ impl<'a> Lower<'a> {
     /// its producer joined first (RAII cleanup: forgetting a
     /// generator cannot leave its producer blocked on `yield`
     /// forever); other types keep the plain shallow box drop.
+    /// Does destroying a value of this type run user code
+    /// (a `drop` destructor on it or anything inside it)?
+    fn type_has_destructor(&self, ty: &Type, visiting: &mut Vec<String>) -> bool {
+        match ty {
+            Type::Option(t) | Type::List(t) | Type::Array(t, _) => {
+                self.type_has_destructor(t, visiting)
+            }
+            Type::Result(a, b) => {
+                self.type_has_destructor(a, visiting) || self.type_has_destructor(b, visiting)
+            }
+            Type::Tuple(ts) => ts.iter().any(|t| self.type_has_destructor(t, visiting)),
+            Type::Named(name) => {
+                if self.checker.has_destructor(name) {
+                    return true;
+                }
+                if visiting.contains(name) {
+                    return false;
+                }
+                visiting.push(name.clone());
+                let found = if let Some(info) = self.checker.structs.get(name) {
+                    info.fields
+                        .iter()
+                        .any(|(_, t)| self.type_has_destructor(t, visiting))
+                } else if let Some(info) = self.checker.enums.get(name) {
+                    info.variants
+                        .iter()
+                        .any(|(_, ts)| ts.iter().any(|t| self.type_has_destructor(t, visiting)))
+                } else {
+                    false
+                };
+                visiting.pop();
+                found
+            }
+            _ => false,
+        }
+    }
+
+    /// Run destructors for the value in temp `t`: its own
+    /// `drop` first (subclass before ancestor), then fields
+    /// / payload / elements in reverse order. The box itself
+    /// is freed by the caller's `DropLocal` (or leaks as a
+    /// field box, like every nested box today).
+    fn emit_destructors(&mut self, t: Temp, ty: &Type) {
+        let mut visiting = Vec::new();
+        if !self.type_has_destructor(ty, &mut visiting) {
+            return;
+        }
+        match ty {
+            Type::Named(name) => {
+                // Own destructor(s): every class in the chain
+                // that declares `drop`, subclass first; a
+                // struct/enum declares at most one.
+                let owners: Vec<String> = if self.checker.classes.contains_key(name) {
+                    self.checker.class_chain(name)
+                } else {
+                    vec![name.clone()]
+                };
+                for owner in &owners {
+                    let declares = self
+                        .checker
+                        .lookup_declared_method(owner, "drop")
+                        .map(|(decl, _)| decl == *owner)
+                        .unwrap_or(false)
+                        || self
+                            .checker
+                            .methods
+                            .contains_key(&(owner.clone(), "drop".to_string()));
+                    if !declares {
+                        continue;
+                    }
+                    let concrete = if self.checker.classes.contains_key(owner) {
+                        owner.clone()
+                    } else {
+                        name.clone()
+                    };
+                    if let Some((key, sig)) = self.ensure_method_lowered(owner, "drop", &concrete) {
+                        let out = self.temp(Type::Unit);
+                        self.emit(Inst::Call(
+                            out,
+                            key,
+                            vec![t],
+                            sig.params.clone(),
+                            sig.ret.clone(),
+                        ));
+                    }
+                }
+                if let Some(info) = self.checker.structs.get(name).cloned() {
+                    for (i, (_, fty)) in info.fields.iter().enumerate().rev() {
+                        let mut visiting = Vec::new();
+                        if self.type_has_destructor(fty, &mut visiting) {
+                            let ft = self.temp(fty.clone());
+                            self.emit(Inst::FieldLoad(ft, t, i, fty.clone()));
+                            self.emit_destructors(ft, fty);
+                        }
+                    }
+                } else if let Some(info) = self.checker.enums.get(name).cloned() {
+                    // Dispatch on the tag; each arm destroys
+                    // its payload in reverse order.
+                    let result_end = self.label("drop_enum_end");
+                    let tag = self.temp(Type::Int);
+                    self.emit(Inst::FieldLoad(tag, t, 0, Type::Int));
+                    let mut arm_labels = Vec::new();
+                    for _ in &info.variants {
+                        arm_labels.push(self.label("drop_variant"));
+                    }
+                    for (i, label) in arm_labels.iter().enumerate() {
+                        let want = self.const_int(i as i64);
+                        let is_it = self.temp(Type::Bool);
+                        self.emit(Inst::Bin(is_it, BinOp::Eq, tag, want, Type::Int));
+                        let next_l = self.label("drop_variant_next");
+                        self.emit(Inst::BrCond(is_it, label.clone(), next_l.clone()));
+                        self.emit(Inst::Label(next_l));
+                    }
+                    self.emit(Inst::Br(result_end.clone()));
+                    for (i, (_, payload)) in info.variants.iter().enumerate() {
+                        self.emit(Inst::Label(arm_labels[i].clone()));
+                        for (j, pty) in payload.iter().enumerate().rev() {
+                            let mut visiting = Vec::new();
+                            if self.type_has_destructor(pty, &mut visiting) {
+                                let ft = self.temp(pty.clone());
+                                self.emit(Inst::FieldLoad(ft, t, j + 1, pty.clone()));
+                                self.emit_destructors(ft, pty);
+                            }
+                        }
+                        self.emit(Inst::Br(result_end.clone()));
+                    }
+                    self.emit(Inst::Label(result_end));
+                }
+            }
+            Type::Option(inner) => {
+                let inner = (**inner).clone();
+                let tag = self.temp(Type::Int);
+                self.emit(Inst::FieldLoad(tag, t, 0, Type::Int));
+                let one = self.const_int(1);
+                let is_some = self.temp(Type::Bool);
+                self.emit(Inst::Bin(is_some, BinOp::Eq, tag, one, Type::Int));
+                let some_l = self.label("drop_some");
+                let end_l = self.label("drop_opt_end");
+                self.emit(Inst::BrCond(is_some, some_l.clone(), end_l.clone()));
+                self.emit(Inst::Label(some_l));
+                let payload = self.temp(inner.clone());
+                self.emit(Inst::FieldLoad(payload, t, 1, inner.clone()));
+                self.emit_destructors(payload, &inner);
+                self.emit(Inst::Label(end_l));
+            }
+            Type::Result(a, b) => {
+                let (a, b) = ((**a).clone(), (**b).clone());
+                let tag = self.temp(Type::Int);
+                self.emit(Inst::FieldLoad(tag, t, 0, Type::Int));
+                let zero = self.const_int(0);
+                let is_ok = self.temp(Type::Bool);
+                self.emit(Inst::Bin(is_ok, BinOp::Eq, tag, zero, Type::Int));
+                let ok_l = self.label("drop_ok");
+                let err_l = self.label("drop_err");
+                let end_l = self.label("drop_res_end");
+                self.emit(Inst::BrCond(is_ok, ok_l.clone(), err_l.clone()));
+                for (label, payload_ty) in [(ok_l, a), (err_l, b)] {
+                    self.emit(Inst::Label(label));
+                    let mut visiting = Vec::new();
+                    if self.type_has_destructor(&payload_ty, &mut visiting) {
+                        let payload = self.temp(payload_ty.clone());
+                        self.emit(Inst::FieldLoad(payload, t, 1, payload_ty.clone()));
+                        self.emit_destructors(payload, &payload_ty);
+                    }
+                    self.emit(Inst::Br(end_l.clone()));
+                }
+                self.emit(Inst::Label(end_l));
+            }
+            Type::Tuple(ts) => {
+                for (i, fty) in ts.clone().iter().enumerate().rev() {
+                    let mut visiting = Vec::new();
+                    if self.type_has_destructor(fty, &mut visiting) {
+                        let ft = self.temp(fty.clone());
+                        self.emit(Inst::FieldLoad(ft, t, i, fty.clone()));
+                        self.emit_destructors(ft, fty);
+                    }
+                }
+            }
+            Type::List(elem) | Type::Array(elem, _) => {
+                let elem = (**elem).clone();
+                let src = self.new_local(ty.clone());
+                self.emit(Inst::StoreLocal(src, t));
+                let idx_id = self.new_local(Type::Int);
+                let len_t = self.temp(Type::Int);
+                self.emit(Inst::RtCall(len_t, "yev_rt_list_len", vec![t], Type::Int));
+                let one = self.const_int(1);
+                let last = self.temp(Type::Int);
+                self.emit(Inst::Bin(last, BinOp::Sub, len_t, one, Type::Int));
+                self.emit(Inst::StoreLocal(idx_id, last));
+                let cond_l = self.label("drop_list_cond");
+                let body_l = self.label("drop_list_body");
+                let end_l = self.label("drop_list_end");
+                self.emit(Inst::Br(cond_l.clone()));
+                self.emit(Inst::Label(cond_l.clone()));
+                let idx_t = self.temp(Type::Int);
+                self.emit(Inst::LoadLocal(idx_t, idx_id));
+                let zero = self.const_int(0);
+                let ge = self.temp(Type::Bool);
+                self.emit(Inst::Bin(ge, BinOp::Ge, idx_t, zero, Type::Int));
+                self.emit(Inst::BrCond(ge, body_l.clone(), end_l.clone()));
+                self.emit(Inst::Label(body_l));
+                let src_t = self.temp(ty.clone());
+                self.emit(Inst::LoadLocal(src_t, src));
+                let idx_t = self.temp(Type::Int);
+                self.emit(Inst::LoadLocal(idx_t, idx_id));
+                let elem_t = self.temp(elem.clone());
+                self.emit(Inst::RtCall(
+                    elem_t,
+                    "yev_rt_list_get",
+                    vec![src_t, idx_t],
+                    elem.clone(),
+                ));
+                self.emit_destructors(elem_t, &elem);
+                let idx_t = self.temp(Type::Int);
+                self.emit(Inst::LoadLocal(idx_t, idx_id));
+                let one = self.const_int(1);
+                let prev = self.temp(Type::Int);
+                self.emit(Inst::Bin(prev, BinOp::Sub, idx_t, one, Type::Int));
+                self.emit(Inst::StoreLocal(idx_id, prev));
+                self.emit(Inst::Br(cond_l));
+                self.emit(Inst::Label(end_l));
+            }
+            _ => {}
+        }
+    }
+
     fn emit_drop_local(&mut self, id: Local, ty: &Type) {
+        // RAII: destructors run before the box is freed.
+        {
+            let mut visiting = Vec::new();
+            if self.type_has_destructor(ty, &mut visiting) {
+                let t = self.temp(ty.clone());
+                self.emit(Inst::LoadLocal(t, id));
+                self.emit_destructors(t, ty);
+            }
+        }
         if let Type::Named(name) = ty {
             if let Some(elem) = crate::checker::Checker::generator_elem(name) {
                 let elem = crate::checker::subst_type(&elem, &self.subst);
@@ -1233,6 +1687,15 @@ impl<'a> Lower<'a> {
         self.emit(Inst::StoreLocal(result_id, none_t));
         let poll_l = self.label("recv_cancel_poll");
         let end_l = self.label("recv_cancel_end");
+        // Count as a waiting receiver so a rendezvous try_send
+        // can hand off to this poll loop.
+        let begin_t = self.temp(Type::Unit);
+        self.emit(Inst::RtCall(
+            begin_t,
+            "yev_rt_channel_poll_begin",
+            vec![chan_t],
+            Type::Unit,
+        ));
         self.emit(Inst::Br(poll_l.clone()));
         self.emit(Inst::Label(poll_l.clone()));
         let val_t = self.temp(opt_ty.clone());
@@ -1283,6 +1746,13 @@ impl<'a> Lower<'a> {
         self.sleep_1ms();
         self.emit(Inst::Br(poll_l));
         self.emit(Inst::Label(end_l));
+        let end_t = self.temp(Type::Unit);
+        self.emit(Inst::RtCall(
+            end_t,
+            "yev_rt_channel_poll_end",
+            vec![chan_t],
+            Type::Unit,
+        ));
         let t = self.temp(opt_ty);
         self.emit(Inst::LoadLocal(t, result_id));
         t
@@ -1549,7 +2019,11 @@ impl<'a> Lower<'a> {
                         let old = self.load_prepared(&prepared);
                         let operand_ty = place_ty.deref_ty();
                         let (rhs, _) = self.expr(value, Some(&operand_ty));
-                        let result = if operand_ty == Type::Str && *op == BinOp::Add {
+                        let result = if operand_ty == Type::Int128 || operand_ty == Type::UInt128 {
+                            self.i128_binary(*op, old, rhs, operand_ty.clone()).0
+                        } else if operand_ty == Type::Float16 {
+                            self.f16_binary(*op, old, rhs).0
+                        } else if operand_ty == Type::Str && *op == BinOp::Add {
                             let t = self.temp(Type::Str);
                             self.emit(Inst::RtCall(
                                 t,
@@ -1774,7 +2248,7 @@ impl<'a> Lower<'a> {
                     self.foreach_generator(name, iter, body, label, iter_t, &elem);
                 } else {
                     let (elem_ty, is_string) = match iter_ty.deref_ty() {
-                        Type::List(e) => (*e, false),
+                        Type::List(e) | Type::Array(e, _) => (*e, false),
                         Type::Str => (Type::Int, true),
                         _ => (Type::Error, false),
                     };
@@ -1904,6 +2378,7 @@ impl<'a> Lower<'a> {
                     self.expr(e, None);
                 }
             },
+            Stmt::GuardLet { .. } | Stmt::LocalFn(_) => panic!("formatter-only form reached YIR"),
         }
     }
 
@@ -2000,7 +2475,11 @@ impl<'a> Lower<'a> {
         struct ArmInfo {
             chan_local: Option<Local>,
             elem: Option<Type>,
+            // Recv: Option<elem> result. Send: Result<Unit, elem>.
             val_local: Option<Local>,
+            // Send only: the value being offered, evaluated once.
+            send_local: Option<Local>,
+            is_send: bool,
             label: String,
         }
         let end_l = self.label("select_end");
@@ -2012,7 +2491,8 @@ impl<'a> Lower<'a> {
         for arm in arms {
             let label = self.label("select_arm");
             match &arm.kind {
-                SelectArmKind::Recv { channel, .. } => {
+                SelectArmKind::Recv { channel, .. } | SelectArmKind::Send { channel, .. } => {
+                    let is_send = matches!(arm.kind, SelectArmKind::Send { .. });
                     let (ct, cty) = self.expr_borrowed(channel);
                     let elem = match cty.deref_ty() {
                         Type::Named(name) => crate::checker::Checker::channel_elem(&name)
@@ -2023,11 +2503,26 @@ impl<'a> Lower<'a> {
                     let chan_ty = self.checker.channel_type(&elem);
                     let chan_local = self.new_local(chan_ty);
                     self.emit(Inst::StoreLocal(chan_local, ct));
-                    let val_local = self.new_local(Type::Option(Box::new(elem.clone())));
+                    let (val_local, send_local) = if is_send {
+                        let value = match &arm.kind {
+                            SelectArmKind::Send { value, .. } => value,
+                            _ => unreachable!(),
+                        };
+                        let (vt, _) = self.expr(value, Some(&elem));
+                        let vt = self.copy_for_thread_boundary(vt, &elem);
+                        let send_local = self.new_local(elem.clone());
+                        self.emit(Inst::StoreLocal(send_local, vt));
+                        let res_ty = Type::Result(Box::new(Type::Unit), Box::new(elem.clone()));
+                        (self.new_local(res_ty), Some(send_local))
+                    } else {
+                        (self.new_local(Type::Option(Box::new(elem.clone()))), None)
+                    };
                     infos.push(ArmInfo {
                         chan_local: Some(chan_local),
                         elem: Some(elem),
                         val_local: Some(val_local),
+                        send_local,
+                        is_send,
                         label,
                     });
                 }
@@ -2057,6 +2552,8 @@ impl<'a> Lower<'a> {
                         chan_local: None,
                         elem: None,
                         val_local: None,
+                        send_local: None,
+                        is_send: false,
                         label,
                     });
                 }
@@ -2066,8 +2563,28 @@ impl<'a> Lower<'a> {
                         chan_local: None,
                         elem: None,
                         val_local: None,
+                        send_local: None,
+                        is_send: false,
                         label,
                     });
+                }
+            }
+        }
+        // Register recv arms as waiting receivers so a rendezvous
+        // try_send (another select, send_cancellable, try_send)
+        // can hand off to this select.
+        for info in &infos {
+            if !info.is_send {
+                if let Some(chan_local) = info.chan_local {
+                    let chan_t = self.temp(Type::Int);
+                    self.emit(Inst::LoadLocal(chan_t, chan_local));
+                    let t = self.temp(Type::Unit);
+                    self.emit(Inst::RtCall(
+                        t,
+                        "yev_rt_channel_poll_begin",
+                        vec![chan_t],
+                        Type::Unit,
+                    ));
                 }
             }
         }
@@ -2079,8 +2596,53 @@ impl<'a> Lower<'a> {
             else {
                 continue;
             };
-            let opt_ty = Type::Option(Box::new(elem.clone()));
             let next_l = self.label("select_next");
+            if info.is_send {
+                let send_local = info.send_local.unwrap();
+                let res_ty = Type::Result(Box::new(Type::Unit), Box::new(elem.clone()));
+                let chan_t = self.temp(Type::Int);
+                self.emit(Inst::LoadLocal(chan_t, chan_local));
+                let value_t = self.temp(elem.clone());
+                self.emit(Inst::LoadLocal(value_t, send_local));
+                let rt = if *elem == Type::Float {
+                    "yev_rt_channel_try_send_float"
+                } else {
+                    "yev_rt_channel_try_send"
+                };
+                let res_t = self.temp(res_ty.clone());
+                self.emit(Inst::RtCall(res_t, rt, vec![chan_t, value_t], res_ty));
+                self.emit(Inst::StoreLocal(val_local, res_t));
+                let tag = self.temp(Type::Int);
+                self.emit(Inst::FieldLoad(tag, res_t, 0, Type::Int));
+                let zero = self.const_int(0);
+                let is_ok = self.temp(Type::Bool);
+                self.emit(Inst::Bin(is_ok, BinOp::Eq, tag, zero, Type::Int));
+                let err_l = self.label("select_send_err");
+                self.emit(Inst::BrCond(is_ok, info.label.clone(), err_l.clone()));
+                // Err: closed is ready (binding gets the value
+                // back); full/not-ready restores the value and
+                // polls the next arm.
+                self.emit(Inst::Label(err_l));
+                let chan_t2 = self.temp(Type::Int);
+                self.emit(Inst::LoadLocal(chan_t2, chan_local));
+                let closed = self.temp(Type::Bool);
+                self.emit(Inst::RtCall(
+                    closed,
+                    "yev_rt_channel_is_closed",
+                    vec![chan_t2],
+                    Type::Bool,
+                ));
+                let restore_l = self.label("select_send_restore");
+                self.emit(Inst::BrCond(closed, info.label.clone(), restore_l.clone()));
+                self.emit(Inst::Label(restore_l));
+                let back_t = self.temp(elem.clone());
+                self.emit(Inst::FieldLoad(back_t, res_t, 1, elem.clone()));
+                self.emit(Inst::StoreLocal(send_local, back_t));
+                self.emit(Inst::Br(next_l.clone()));
+                self.emit(Inst::Label(next_l));
+                continue;
+            }
+            let opt_ty = Type::Option(Box::new(elem.clone()));
             let closed_l = self.label("select_closed_check");
             let recheck_l = self.label("select_recheck");
             // try_recv; Some -> arm
@@ -2156,28 +2718,61 @@ impl<'a> Lower<'a> {
         }
         let before = self.snapshot_moved();
         let mut merged: Option<HashMap<Local, bool>> = None;
-        for (arm, info) in arms.iter().zip(infos.iter()) {
+        for (idx, (arm, info)) in arms.iter().zip(infos.iter()).enumerate() {
             self.restore_moved(&before);
             self.emit(Inst::Label(info.label.clone()));
+            // Unregister recv arms before the body runs (the body
+            // may break/return out of the select).
+            for other in &infos {
+                if !other.is_send {
+                    if let Some(chan_local) = other.chan_local {
+                        let chan_t = self.temp(Type::Int);
+                        self.emit(Inst::LoadLocal(chan_t, chan_local));
+                        let t = self.temp(Type::Unit);
+                        self.emit(Inst::RtCall(
+                            t,
+                            "yev_rt_channel_poll_end",
+                            vec![chan_t],
+                            Type::Unit,
+                        ));
+                    }
+                }
+            }
+            // Drop send values of arms that did not win.
+            for (j, other) in infos.iter().enumerate() {
+                if j != idx {
+                    if let (Some(send_local), Some(elem)) = (other.send_local, &other.elem) {
+                        self.emit(Inst::DropLocal(send_local, elem.clone()));
+                    }
+                }
+            }
             self.scopes.push(HashMap::new());
-            if let (SelectArmKind::Recv { binding, .. }, Some(elem), Some(val_local)) =
-                (&arm.kind, &info.elem, info.val_local)
-            {
-                let opt_ty = Type::Option(Box::new(elem.clone()));
-                match binding {
+            let arm_binding = match &arm.kind {
+                SelectArmKind::Recv { binding, .. } | SelectArmKind::Send { binding, .. } => {
+                    binding
+                }
+                _ => &None,
+            };
+            if let (Some(elem), Some(val_local)) = (&info.elem, info.val_local) {
+                let binding_ty = if info.is_send {
+                    Type::Result(Box::new(Type::Unit), Box::new(elem.clone()))
+                } else {
+                    Type::Option(Box::new(elem.clone()))
+                };
+                match arm_binding {
                     Some(name) => {
                         self.scopes.last_mut().unwrap().insert(
                             name.clone(),
                             LocalInfo {
                                 id: val_local,
-                                ty: opt_ty,
+                                ty: binding_ty,
                                 moved: false,
                                 drop_owned: true,
                             },
                         );
                     }
                     None => {
-                        self.emit(Inst::DropLocal(val_local, opt_ty));
+                        self.emit(Inst::DropLocal(val_local, binding_ty));
                     }
                 }
             }
@@ -2219,6 +2814,7 @@ impl<'a> Lower<'a> {
             },
             ExprKind::Field(base, field) => {
                 let (base_t, base_ty) = self.expr_borrowed(base);
+                self.ensure_instance(&base_ty);
                 let derefed = base_ty.deref_ty();
                 if let Type::Tuple(ts) = &derefed {
                     if let Ok(idx) = field.parse::<usize>() {
@@ -2263,13 +2859,27 @@ impl<'a> Lower<'a> {
                 let (base_t, base_ty) = self.expr_borrowed(base);
                 let (idx_t, _) = self.expr(idx, Some(&Type::Int));
                 let elem = match base_ty.deref_ty() {
-                    Type::List(elem) => *elem,
+                    Type::List(elem) | Type::Array(elem, _) => *elem,
                     _ => Type::Error,
                 };
                 PreparedPlace::Index {
                     base_t,
                     idx_t,
                     ty: elem,
+                }
+            }
+            ExprKind::Qualified(parts) if parts.len() == 2 => {
+                match self
+                    .checker
+                    .static_fields
+                    .iter()
+                    .find(|(o, f, _, _)| o == &parts[0] && f == &parts[1])
+                {
+                    Some((o, f, ty, _)) => PreparedPlace::Global {
+                        name: format!("{o}${f}"),
+                        ty: ty.clone(),
+                    },
+                    None => PreparedPlace::Invalid,
                 }
             }
             _ => PreparedPlace::Invalid,
@@ -2495,6 +3105,11 @@ impl<'a> Lower<'a> {
                 ));
                 t
             }
+            PreparedPlace::Global { name, .. } => {
+                let t = self.temp(ty.clone());
+                self.emit(Inst::GlobalLoad(t, name.clone(), ty));
+                t
+            }
             PreparedPlace::Invalid => {
                 let t = self.temp(Type::Int);
                 self.emit(Inst::ConstInt(t, 0));
@@ -2533,7 +3148,13 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
-            PreparedPlace::Field { base_t, idx, .. } => {
+            PreparedPlace::Field { base_t, idx, ty } => {
+                let mut visiting = Vec::new();
+                if self.type_has_destructor(ty, &mut visiting) {
+                    let old = self.temp(ty.clone());
+                    self.emit(Inst::FieldLoad(old, *base_t, *idx, ty.clone()));
+                    self.emit_destructors(old, ty);
+                }
                 self.emit(Inst::FieldStore(*base_t, *idx, temp));
             }
             PreparedPlace::Property {
@@ -2554,7 +3175,54 @@ impl<'a> Lower<'a> {
                     Type::Unit,
                 ));
             }
+            PreparedPlace::Global { name, ty } => {
+                let mut visiting = Vec::new();
+                if self.type_has_destructor(ty, &mut visiting) {
+                    let old = self.temp(ty.clone());
+                    self.emit(Inst::GlobalLoad(old, name.clone(), ty.clone()));
+                    self.emit_destructors(old, ty);
+                }
+                self.emit(Inst::GlobalStore(name.clone(), temp));
+            }
             PreparedPlace::Invalid => {}
+        }
+    }
+
+    /// A generic instance created by substitution during
+    /// monomorphization (e.g. `CancellableTask$Int` inside a
+    /// generic wrapper) may never have been registered in the
+    /// checker's struct table, because no checked source wrote
+    /// that type. Register it on first use so field access and
+    /// struct literals find their layout instead of panicking.
+    fn ensure_instance(&mut self, ty: &Type) {
+        match ty {
+            Type::Named(name) => {
+                if !self.checker.structs.contains_key(name)
+                    && !self.checker.enums.contains_key(name)
+                {
+                    if let Some((base, args)) = crate::checker::generic_instance(name) {
+                        for arg in &args {
+                            self.ensure_instance(arg);
+                        }
+                        self.checker
+                            .instantiate_named(&base, &args, Span::default());
+                    }
+                }
+            }
+            Type::Option(inner) | Type::List(inner) | Type::Array(inner, _) => {
+                self.ensure_instance(inner)
+            }
+            Type::Result(a, b) => {
+                self.ensure_instance(a);
+                self.ensure_instance(b);
+            }
+            Type::Tuple(ts) => {
+                for t in ts {
+                    self.ensure_instance(t);
+                }
+            }
+            Type::Ref(_, inner) => self.ensure_instance(inner),
+            _ => {}
         }
     }
 
@@ -2577,6 +3245,52 @@ impl<'a> Lower<'a> {
             TypeExpr::Tuple(ts, _) => {
                 let resolved: Vec<Type> = ts.iter().map(|t| self.resolve(t)).collect();
                 Type::Tuple(resolved)
+            }
+            TypeExpr::Generic(name, args, _) if name == "Array" && args.len() == 2 => {
+                let elem = self.resolve(&args[0]);
+                let n = match &args[1] {
+                    TypeExpr::Named(c, _) => c
+                        .strip_prefix("$const")
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(0),
+                    _ => 0,
+                };
+                Type::Array(Box::new(elem), n)
+            }
+            TypeExpr::Generic(name, args, _) if name == "$dyn" => match args.first() {
+                Some(TypeExpr::Named(n, _)) => Type::Dyn(n.clone()),
+                _ => Type::Error,
+            },
+            TypeExpr::Generic(name, args, _) if name == "$assoc" => {
+                let owner = match args.first() {
+                    Some(TypeExpr::Named(n, _)) => n.clone(),
+                    _ => String::new(),
+                };
+                let assoc = match args.get(1) {
+                    Some(TypeExpr::Named(n, _)) => n.clone(),
+                    _ => String::new(),
+                };
+                if let Some(t) = self.subst.get(&format!("{owner}::{assoc}")) {
+                    return t.clone();
+                }
+                let concrete_owner = if owner == "Self" {
+                    self.self_type.clone().unwrap_or_default()
+                } else if let Some(Type::Named(n)) = self.subst.get(&owner) {
+                    n.clone()
+                } else {
+                    owner.clone()
+                };
+                self.checker
+                    .assoc_impls
+                    .iter()
+                    .find(|((_, o, a), _)| {
+                        (o == &concrete_owner
+                            || o.as_str()
+                                == crate::checker::Checker::base_owner_name(&concrete_owner))
+                            && *a == assoc
+                    })
+                    .map(|(_, t)| t.clone())
+                    .unwrap_or(Type::Error)
             }
             TypeExpr::Generic(name, args, span) if name == "$async_fn" => match args.first() {
                 Some(TypeExpr::Fn(params, ret, _)) => {
@@ -2681,6 +3395,23 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Is this place rooted in a borrowed value (`&Self`
+    /// field chain, captured variable)? A non-Copy field
+    /// read from such a place clones; from an owned root it
+    /// moves the root instead.
+    fn place_root_borrowed(&self, base: &Expr, base_ty: &Type) -> bool {
+        if matches!(base_ty, Type::Ref(_, _)) {
+            return true;
+        }
+        match crate::checker::root_name(base) {
+            Some(root) => self
+                .lookup(&root)
+                .map(|v| matches!(v.ty, Type::Ref(_, _)))
+                .unwrap_or(false),
+            None => false,
+        }
+    }
+
     fn expr_borrowed(&mut self, e: &Expr) -> (Temp, Type) {
         match &e.kind {
             ExprKind::Name(name) => {
@@ -2731,10 +3462,24 @@ impl<'a> Lower<'a> {
                 self.expr(e, None)
             }
             ExprKind::Index(base, idx) => {
+                if let Some(Type::Named(owner)) = self.guess_ty(base).map(|t| t.deref_ty()) {
+                    if self.checker.lookup_method(&owner, "get").is_some() {
+                        let callee = Expr {
+                            kind: ExprKind::Field(Box::new((**base).clone()), "get".to_string()),
+                            span: e.span,
+                        };
+                        return self.call(
+                            e.span,
+                            &callee,
+                            std::slice::from_ref(idx.as_ref()),
+                            None,
+                        );
+                    }
+                }
                 let (base_t, base_ty) = self.expr_borrowed(base);
                 let (idx_t, _) = self.expr(idx, Some(&Type::Int));
                 let elem = match base_ty.deref_ty() {
-                    Type::List(elem) => *elem,
+                    Type::List(elem) | Type::Array(elem, _) => *elem,
                     _ => Type::Error,
                 };
                 let t = self.temp(elem.clone());
@@ -2751,6 +3496,39 @@ impl<'a> Lower<'a> {
     }
 
     fn expr(&mut self, e: &Expr, expected: Option<&Type>) -> (Temp, Type) {
+        let (t, ty) = self.expr_inner(e, expected);
+        if let Some(Type::Dyn(trait_name)) = expected {
+            if let Type::Named(owner) = &ty {
+                return self.wrap_dyn(t, owner, trait_name);
+            }
+        }
+        (t, ty)
+    }
+
+    /// Box a concrete value as `dyn Trait`:
+    /// [value, method fn ptrs in trait order].
+    fn wrap_dyn(&mut self, value_t: Temp, owner: &str, trait_name: &str) -> (Temp, Type) {
+        let methods = self.checker.dyn_trait_methods(trait_name);
+        let dyn_ty = Type::Dyn(trait_name.to_string());
+        let box_t = self.temp(dyn_ty.clone());
+        self.emit(Inst::AllocBox(box_t, methods.len() + 1));
+        self.emit(Inst::FieldStore(box_t, 0, value_t));
+        for (i, method) in methods.iter().enumerate() {
+            let key = match self.checker.lookup_method(owner, method) {
+                Some((decl_owner, _, _)) => self
+                    .ensure_method_lowered(&decl_owner, method, owner)
+                    .map(|(k, _)| k)
+                    .unwrap_or_else(|| format!("{decl_owner}${method}")),
+                None => format!("{owner}${method}"),
+            };
+            let addr = self.temp(Type::Int);
+            self.emit(Inst::FnAddr(addr, key));
+            self.emit(Inst::FieldStore(box_t, i + 1, addr));
+        }
+        (box_t, dyn_ty)
+    }
+
+    fn expr_inner(&mut self, e: &Expr, expected: Option<&Type>) -> (Temp, Type) {
         match &e.kind {
             ExprKind::Int(n) => {
                 let t = self.temp(Type::Int);
@@ -2764,12 +3542,28 @@ impl<'a> Lower<'a> {
             }
             ExprKind::Num(v) => {
                 let ty = num_value_type(*v);
-                let t = self.temp(ty.clone());
                 match v {
-                    NumValue::Float32(f) => self.emit(Inst::ConstFloat32(t, *f)),
-                    _ => self.emit(Inst::ConstInt(t, v.slot_bits())),
+                    NumValue::Int128(n) => {
+                        let lo = self.const_int(*n as i64);
+                        let hi = self.const_int((*n >> 64) as i64);
+                        (self.box128(lo, hi, ty.clone()), ty)
+                    }
+                    NumValue::UInt128(n) => {
+                        let lo = self.const_int(*n as i64);
+                        let hi = self.const_int((*n >> 64) as i64);
+                        (self.box128(lo, hi, ty.clone()), ty)
+                    }
+                    NumValue::Float32(f) => {
+                        let t = self.temp(ty.clone());
+                        self.emit(Inst::ConstFloat32(t, *f));
+                        (t, ty)
+                    }
+                    _ => {
+                        let t = self.temp(ty.clone());
+                        self.emit(Inst::ConstInt(t, v.slot_bits()));
+                        (t, ty)
+                    }
                 }
-                (t, ty)
             }
             ExprKind::Bool(b) => {
                 let t = self.temp(Type::Bool);
@@ -2801,9 +3595,19 @@ impl<'a> Lower<'a> {
                     self.const_depth -= 1;
                     result
                 } else if matches!(expected, Some(Type::Fn(_, _, _)))
-                    && self.checker.fns.contains_key(name)
+                    && (self.checker.fns.contains_key(name)
+                        || self
+                            .checker
+                            .overload_call_keys
+                            .contains_key(&(e.span.line, e.span.col)))
                 {
-                    self.fn_value(name, expected.unwrap().clone())
+                    let key = self
+                        .checker
+                        .overload_call_keys
+                        .get(&(e.span.line, e.span.col))
+                        .cloned()
+                        .unwrap_or_else(|| name.clone());
+                    self.fn_value(&key, expected.unwrap().clone())
                 } else {
                     let t = self.temp(Type::Error);
                     self.emit(Inst::ConstInt(t, 0));
@@ -2812,12 +3616,36 @@ impl<'a> Lower<'a> {
             }
             ExprKind::Qualified(parts) => self.qualified(e.span, parts, &[], expected),
             ExprKind::Unary(op, inner) => match op {
+                UnOp::Neg | UnOp::Not if matches!(self.guess_ty(inner).map(|t| t.deref_ty()), Some(Type::Named(owner)) if self.checker.lookup_method(&owner, if *op == UnOp::Neg { "neg" } else { "not" }).is_some()) =>
+                {
+                    let method = if *op == UnOp::Neg { "neg" } else { "not" };
+                    let callee = Expr {
+                        kind: ExprKind::Field(Box::new((**inner).clone()), method.to_string()),
+                        span: e.span,
+                    };
+                    self.call(e.span, &callee, &[], expected)
+                }
                 UnOp::Neg => {
                     let (a, ty) = self.expr_borrowed(inner);
                     let ty = ty.deref_ty();
-                    let t = self.temp(ty.clone());
-                    self.emit(Inst::Neg(t, a, ty.clone()));
-                    (t, ty)
+                    if ty == Type::Int128 || ty == Type::UInt128 {
+                        let parts = self.unbox128(a);
+                        if ty == Type::Int128 {
+                            let z = self.const_int(0);
+                            let min_hi = self.const_int(i64::MIN);
+                            let is_min = self.cmp128(BinOp::Eq, parts, (z, min_hi), false);
+                            self.panic_if(is_min, "integer overflow");
+                        }
+                        let n = self.neg128(parts);
+                        (self.box128(n.0, n.1, ty.clone()), ty)
+                    } else if ty == Type::Float16 {
+                        let flipped = self.wbin_c(BinOp::BitXor, a, 0x8000);
+                        (flipped, ty)
+                    } else {
+                        let t = self.temp(ty.clone());
+                        self.emit(Inst::Neg(t, a, ty.clone()));
+                        (t, ty)
+                    }
                 }
                 UnOp::BitNot => {
                     let (a, ty) = self.expr_borrowed(inner);
@@ -2829,11 +3657,19 @@ impl<'a> Lower<'a> {
                         Some((_, max)) if !ty.is_signed_int() => max as i64,
                         _ => -1,
                     };
-                    let mask_t = self.temp(ty.clone());
-                    self.emit(Inst::ConstInt(mask_t, mask));
-                    let t = self.temp(ty.clone());
-                    self.emit(Inst::Bin(t, BinOp::BitXor, a, mask_t, ty.clone()));
-                    (t, ty)
+                    if ty == Type::Int128 || ty == Type::UInt128 {
+                        let parts = self.unbox128(a);
+                        let m = self.const_int(-1);
+                        let lo = self.wbin(BinOp::BitXor, parts.0, m);
+                        let hi = self.wbin(BinOp::BitXor, parts.1, m);
+                        (self.box128(lo, hi, ty.clone()), ty)
+                    } else {
+                        let mask_t = self.temp(ty.clone());
+                        self.emit(Inst::ConstInt(mask_t, mask));
+                        let t = self.temp(ty.clone());
+                        self.emit(Inst::Bin(t, BinOp::BitXor, a, mask_t, ty.clone()));
+                        (t, ty)
+                    }
                 }
                 UnOp::Not => {
                     let (a, _) = self.expr_borrowed(inner);
@@ -2849,7 +3685,75 @@ impl<'a> Lower<'a> {
                     (t, ref_ty)
                 }
             },
-            ExprKind::Binary(op, lhs, rhs) => self.binary(*op, lhs, rhs),
+            ExprKind::Binary(op, lhs, rhs) => {
+                let op_method = match op {
+                    BinOp::Add => Some("add"),
+                    BinOp::Sub => Some("sub"),
+                    BinOp::Mul => Some("mul"),
+                    BinOp::Div => Some("div"),
+                    BinOp::Mod => Some("rem"),
+                    BinOp::Eq => Some("eq"),
+                    BinOp::NotEq => Some("ne"),
+                    BinOp::Lt => Some("lt"),
+                    BinOp::Le => Some("le"),
+                    BinOp::Gt => Some("gt"),
+                    BinOp::Ge => Some("ge"),
+                    _ => None,
+                };
+                if let Some(method) = op_method {
+                    if let Some(Type::Named(owner)) = self.guess_ty(lhs).map(|t| t.deref_ty()) {
+                        let has = self
+                            .checker
+                            .lookup_method(&owner, method)
+                            .map(|(_, key, has_self)| {
+                                has_self
+                                    && self
+                                        .checker
+                                        .fns
+                                        .get(&key)
+                                        .map(|sig| sig.params.len() == 2)
+                                        .unwrap_or(false)
+                            })
+                            .unwrap_or(false);
+                        if has {
+                            let arg = if matches!(op, BinOp::Eq | BinOp::NotEq)
+                                && !matches!(rhs.kind, ExprKind::Unary(UnOp::Ref, _))
+                            {
+                                Expr {
+                                    kind: ExprKind::Unary(UnOp::Ref, Box::new((**rhs).clone())),
+                                    span: rhs.span,
+                                }
+                            } else {
+                                (**rhs).clone()
+                            };
+                            let callee = Expr {
+                                kind: ExprKind::Field(
+                                    Box::new((**lhs).clone()),
+                                    method.to_string(),
+                                ),
+                                span: e.span,
+                            };
+                            return self.call(e.span, &callee, &[arg], expected);
+                        }
+                        if *op == BinOp::NotEq && self.checker.lookup_method(&owner, "eq").is_some()
+                        {
+                            let arg = Expr {
+                                kind: ExprKind::Unary(UnOp::Ref, Box::new((**rhs).clone())),
+                                span: rhs.span,
+                            };
+                            let callee = Expr {
+                                kind: ExprKind::Field(Box::new((**lhs).clone()), "eq".to_string()),
+                                span: e.span,
+                            };
+                            let (t, _) = self.call(e.span, &callee, &[arg], expected);
+                            let out = self.temp(Type::Bool);
+                            self.emit(Inst::Not(out, t));
+                            return (out, Type::Bool);
+                        }
+                    }
+                }
+                self.binary(*op, lhs, rhs)
+            }
             ExprKind::Call(callee, args) => self.call(e.span, callee, args, expected),
             ExprKind::GenericCall(name, _, args) => self.generic_call(e.span, name, args),
             ExprKind::Lambda { params, ret, body } => {
@@ -2904,7 +3808,8 @@ impl<'a> Lower<'a> {
             ExprKind::Yield(_)
             | ExprKind::YieldFrom(_)
             | ExprKind::MacroCall(..)
-            | ExprKind::NamedArg(..) => {
+            | ExprKind::NamedArg(..)
+            | ExprKind::Spread(..) => {
                 // The checker rejects a surviving `yield` (and a
                 // normal parse expands macro/named forms away);
                 // lowering stays total for error recovery.
@@ -2927,13 +3832,20 @@ impl<'a> Lower<'a> {
             }
             ExprKind::Field(base, field) => {
                 let (base_t, base_ty) = self.expr_borrowed(base);
+                self.ensure_instance(&base_ty);
                 let derefed = base_ty.deref_ty();
                 if let Type::Tuple(ts) = &derefed {
                     if let Ok(idx) = field.parse::<usize>() {
                         if let Some(fty) = ts.get(idx).cloned() {
                             let t = self.temp(fty.clone());
                             self.emit(Inst::FieldLoad(t, base_t, idx, fty.clone()));
-                            if !self.checker.is_copy(&fty) && !matches!(base_ty, Type::Ref(_, _)) {
+                            if self.place_root_borrowed(base, &base_ty) {
+                                // Field through a borrow: the reader
+                                // owns an independent deep copy.
+                                let t = self.clone_owned(t, &fty, e.span);
+                                return (t, fty);
+                            }
+                            if !self.checker.is_copy(&fty) {
                                 if let Some(root) = crate::checker::root_name(base) {
                                     self.mark_moved(&root);
                                 }
@@ -2953,7 +3865,13 @@ impl<'a> Lower<'a> {
                             let fty = fty.clone();
                             let t = self.temp(fty.clone());
                             self.emit(Inst::FieldLoad(t, base_t, idx, fty.clone()));
-                            if !self.checker.is_copy(&fty) && !matches!(base_ty, Type::Ref(_, _)) {
+                            if self.place_root_borrowed(base, &base_ty) {
+                                // Field through a borrow: the reader
+                                // owns an independent deep copy.
+                                let t = self.clone_owned(t, &fty, e.span);
+                                return (t, fty);
+                            }
+                            if !self.checker.is_copy(&fty) {
                                 if let Some(root) = crate::checker::root_name(base) {
                                     self.mark_moved(&root);
                                 }
@@ -2978,7 +3896,7 @@ impl<'a> Lower<'a> {
                 let (base_t, base_ty) = self.expr_borrowed(base);
                 let (idx_t, _) = self.expr(idx, Some(&Type::Int));
                 let elem = match base_ty.deref_ty() {
-                    Type::List(elem) => *elem,
+                    Type::List(elem) | Type::Array(elem, _) => *elem,
                     _ => Type::Error,
                 };
                 let t = self.temp(elem.clone());
@@ -2988,9 +3906,23 @@ impl<'a> Lower<'a> {
                     vec![base_t, idx_t],
                     elem.clone(),
                 ));
+                // The element stays in the list; the reader
+                // owns an independent deep copy (a shallow
+                // copy double-freed heap fields on drop).
+                let t = self.clone_owned(t, &elem, e.span);
                 (t, elem)
             }
             ExprKind::StructLit(name, fields) => {
+                if name == "$variadic" {
+                    return match fields.first() {
+                        Some((_, v, _)) => self.expr(v, expected),
+                        None => {
+                            let t = self.temp(Type::Unit);
+                            self.emit(Inst::ConstInt(t, 0));
+                            (t, Type::Unit)
+                        }
+                    };
+                }
                 let concrete = if self.checker.structs.contains_key(name) {
                     name.clone()
                 } else if let Some(Type::Named(n)) = expected
@@ -2998,38 +3930,115 @@ impl<'a> Lower<'a> {
                 {
                     n.clone()
                 } else {
-                    // Infer type arguments from field guesses before
-                    // evaluating anything, so empty-list/None fields
-                    // still get their concrete expected type.
-                    let tpl = self.checker.struct_templates.get(name).cloned().unwrap();
+                    // Infer type arguments from field guesses
+                    // (and an expected ancestor instance) before
+                    // evaluating anything, so empty-list/None
+                    // fields still get their concrete type.
+                    let param_names: Vec<String> =
+                        if let Some(tpl) = self.checker.struct_templates.get(name) {
+                            tpl.type_params.clone()
+                        } else if let Some(tpl) = self.checker.class_templates.get(name) {
+                            tpl.type_params.iter().map(|(n, _)| n.clone()).collect()
+                        } else {
+                            Vec::new()
+                        };
                     let mut subst: HashMap<String, Type> = HashMap::new();
-                    let saved = std::mem::replace(
-                        &mut self.subst,
-                        tpl.type_params
-                            .iter()
-                            .map(|n| (n.clone(), Type::Param(n.clone())))
-                            .collect(),
-                    );
-                    for (fname, value, _) in fields {
-                        if let Some((_, fty, _)) = tpl.fields.iter().find(|(n, _, _)| n == fname) {
-                            let pattern = self.resolve(fty);
-                            if let Some(actual) = self.guess_ty(value) {
-                                crate::checker::Checker::unify(&pattern, &actual, &mut subst);
+                    // Current substitution may already pin the
+                    // parameters (inside a generic function or
+                    // a generic-class instance method).
+                    for pname in &param_names {
+                        if let Some(t) = self.subst.get(pname) {
+                            if !crate::checker::type_contains_param(t) {
+                                subst.insert(pname.clone(), t.clone());
                             }
                         }
                     }
-                    self.subst = saved;
-                    let arg_tys: Vec<Type> = tpl
-                        .type_params
+                    if let Some(Type::Named(exp)) = expected {
+                        if let Some((exp_base, exp_args)) = crate::checker::generic_instance(exp) {
+                            let args: Vec<Type> =
+                                param_names.iter().map(|n| Type::Param(n.clone())).collect();
+                            if let Type::Named(param_instance) =
+                                self.checker.instantiate_named(name, &args, e.span)
+                            {
+                                for anc in self.checker.class_chain(&param_instance) {
+                                    if let Some(ai) = self.checker.classes.get(&anc) {
+                                        if ai.template.as_deref() == Some(exp_base.as_str()) {
+                                            for (pat, act) in
+                                                ai.type_args.iter().zip(exp_args.iter())
+                                            {
+                                                crate::checker::Checker::unify(
+                                                    pat, act, &mut subst,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let patterns: Vec<Option<Type>> =
+                        if let Some(tpl) = self.checker.struct_templates.get(name).cloned() {
+                            let saved = std::mem::replace(
+                                &mut self.subst,
+                                tpl.type_params
+                                    .iter()
+                                    .map(|n| (n.clone(), Type::Param(n.clone())))
+                                    .collect(),
+                            );
+                            let pats = fields
+                                .iter()
+                                .map(|(fname, _, _)| {
+                                    tpl.fields
+                                        .iter()
+                                        .find(|(n, _, _)| n == fname)
+                                        .map(|(_, fty, _)| self.resolve(fty))
+                                })
+                                .collect();
+                            self.subst = saved;
+                            pats
+                        } else {
+                            let args: Vec<Type> =
+                                param_names.iter().map(|n| Type::Param(n.clone())).collect();
+                            let param_instance =
+                                match self.checker.instantiate_named(name, &args, e.span) {
+                                    Type::Named(n) => n,
+                                    _ => name.clone(),
+                                };
+                            fields
+                                .iter()
+                                .map(|(fname, _, _)| {
+                                    self.checker
+                                        .lookup_field(&param_instance, fname)
+                                        .map(|(_, f)| f.ty)
+                                })
+                                .collect()
+                        };
+                    for ((_, value, _), pattern) in fields.iter().zip(patterns.iter()) {
+                        if let (Some(pattern), Some(actual)) = (pattern, self.guess_ty(value)) {
+                            crate::checker::Checker::unify(pattern, &actual, &mut subst);
+                        }
+                    }
+                    let arg_tys: Vec<Type> = param_names
                         .iter()
-                        .map(|n| subst.get(n).cloned().unwrap_or(Type::Int))
+                        .map(|n| {
+                            subst
+                                .get(n)
+                                .cloned()
+                                .unwrap_or_else(|| self.subst.get(n).cloned().unwrap_or(Type::Int))
+                        })
                         .collect();
                     match self.checker.instantiate_named(name, &arg_tys, e.span) {
                         Type::Named(n) => n,
                         _ => name.clone(),
                     }
                 };
-                let info = self.checker.structs.get(&concrete).cloned().unwrap();
+                self.ensure_instance(&Type::Named(concrete.clone()));
+                let info = self
+                    .checker
+                    .structs
+                    .get(&concrete)
+                    .cloned()
+                    .unwrap_or_else(|| panic!("struct literal `{concrete}` not instantiated"));
                 let mut values: Vec<(usize, Temp)> = Vec::new();
                 if self.checker.classes.contains_key(&concrete) {
                     // Class construction: initializers and field
@@ -3047,6 +4056,24 @@ impl<'a> Lower<'a> {
                         if let Some((_, value, _)) = fields.iter().find(|(n, _, _)| n == fname) {
                             let value = value.clone();
                             let (vt, _) = self.expr(&value, Some(&fty));
+                            values.push((idx, vt));
+                        } else if let Some((local, _parent)) =
+                            self.super_value.clone().filter(|(local, _)| {
+                                *local != usize::MAX
+                                    && self
+                                        .checker
+                                        .lookup_field(&concrete, fname)
+                                        .map(|(declaring, _)| declaring != concrete)
+                                        .unwrap_or(false)
+                            })
+                        {
+                            // Inherited field supplied by
+                            // `super(...)`: parent layout is a
+                            // prefix, so the index aligns.
+                            let super_t = self.temp(Type::Named(concrete.clone()));
+                            self.emit(Inst::LoadLocal(super_t, local));
+                            let vt = self.temp(fty.clone());
+                            self.emit(Inst::FieldLoad(vt, super_t, idx, fty.clone()));
                             values.push((idx, vt));
                         } else if let Some(default) = self
                             .checker
@@ -3071,6 +4098,15 @@ impl<'a> Lower<'a> {
                         }
                     }
                 }
+                // A lazy cache field omitted from the literal
+                // starts as an empty list (uncomputed).
+                for (idx, (fname, fty)) in info.fields.iter().enumerate() {
+                    if fname.starts_with("$lazy$") && !values.iter().any(|(i, _)| *i == idx) {
+                        let vt = self.temp(fty.clone());
+                        self.emit(Inst::RtCall(vt, "yev_rt_list_new", vec![], fty.clone()));
+                        values.push((idx, vt));
+                    }
+                }
                 let box_t = self.temp(Type::Named(concrete.clone()));
                 self.emit(Inst::AllocBox(box_t, info.fields.len().max(1)));
                 for (idx, vt) in values {
@@ -3079,8 +4115,13 @@ impl<'a> Lower<'a> {
                 (box_t, Type::Named(concrete))
             }
             ExprKind::ListLit(elems) => {
+                let expected_array = match expected {
+                    Some(Type::Array(t, n)) => Some(((**t).clone(), *n)),
+                    _ => None,
+                };
                 let expected_elem = match expected {
                     Some(Type::List(t)) => Some((**t).clone()),
+                    Some(Type::Array(t, _)) => Some((**t).clone()),
                     _ => None,
                 };
                 let list_t = self.temp(Type::List(Box::new(
@@ -3122,7 +4163,10 @@ impl<'a> Lower<'a> {
                     ));
                 }
                 let elem_ty = elem_ty.unwrap_or(Type::Int);
-                let list_ty = Type::List(Box::new(elem_ty));
+                let list_ty = match expected_array {
+                    Some((_, n)) => Type::Array(Box::new(elem_ty), n),
+                    None => Type::List(Box::new(elem_ty)),
+                };
                 self.temp_types.insert(list_t, list_ty.clone());
                 (list_t, list_ty)
             }
@@ -3250,6 +4294,10 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
+            ExprKind::SafeNav(..)
+            | ExprKind::Coalesce(..)
+            | ExprKind::When(..)
+            | ExprKind::SpreadList(_) => panic!("formatter-only form reached YIR"),
         }
     }
 
@@ -3339,7 +4387,7 @@ impl<'a> Lower<'a> {
                 self.checker.readable_field_type(&bt, field)
             }
             ExprKind::Index(base, _) => match self.guess_ty(base)?.deref_ty() {
-                Type::List(elem) => Some(*elem),
+                Type::List(elem) | Type::Array(elem, _) => Some(*elem),
                 _ => None,
             },
             ExprKind::Call(callee, args) => match &callee.kind {
@@ -3412,6 +4460,9 @@ impl<'a> Lower<'a> {
                         (Type::Named(name), "join") if name.starts_with("Task$") => {
                             crate::checker::generic_instance(name)
                                 .and_then(|(_, tys)| tys.into_iter().next())
+                        }
+                        (Type::Named(name), "is_done") if name.starts_with("Task$") => {
+                            Some(Type::Bool)
                         }
                         (Type::Named(name), "send") | (Type::Named(name), "try_send")
                             if name.starts_with("Channel$") =>
@@ -3598,6 +4649,20 @@ impl<'a> Lower<'a> {
     }
 
     fn binary(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr) -> (Temp, Type) {
+        if !matches!(op, BinOp::And | BinOp::Or) {
+            if let Some(lty) = self.guess_ty(lhs).map(|t| t.deref_ty()) {
+                if lty == Type::Int128 || lty == Type::UInt128 {
+                    let (lt, _) = self.expr_borrowed(lhs);
+                    let (rt, _) = self.expr_borrowed(rhs);
+                    return self.i128_binary(op, lt, rt, lty);
+                }
+                if lty == Type::Float16 {
+                    let (lt, _) = self.expr_borrowed(lhs);
+                    let (rt, _) = self.expr_borrowed(rhs);
+                    return self.f16_binary(op, lt, rt);
+                }
+            }
+        }
         match op {
             BinOp::And | BinOp::Or => {
                 let result_id = self.new_local(Type::Bool);
@@ -3794,8 +4859,8 @@ impl<'a> Lower<'a> {
                 // `default::<List<Int>>()` followed by
                 // `default::<Bool>()` must not reuse the
                 // `List$Int` owner for the Bool call.
-                let concrete = crate::checker::builtin_concrete_owner(&ty)
-                    .unwrap_or_else(|| owner.clone());
+                let concrete =
+                    crate::checker::builtin_concrete_owner(&ty).unwrap_or_else(|| owner.clone());
                 self.checker
                     .assoc_instantiations
                     .insert((span.line, span.col), concrete);
@@ -3806,6 +4871,20 @@ impl<'a> Lower<'a> {
         };
         let (owner, variant) = (&parts[0], &parts[1]);
         if args.is_empty() {
+            if let Some((o, f, ty, _)) = self
+                .checker
+                .static_fields
+                .iter()
+                .find(|(o, f, _, _)| o == owner && f == variant)
+                .cloned()
+            {
+                let t = self.temp(ty.clone());
+                self.emit(Inst::GlobalLoad(t, format!("{o}${f}"), ty.clone()));
+                // The cell keeps its value; the reader owns
+                // an independent copy.
+                let t = self.clone_owned(t, &ty, span);
+                return (t, ty);
+            }
             if let Some((ty, value)) = associated_const(owner, variant) {
                 let t = self.temp(ty.clone());
                 match value {
@@ -3905,8 +4984,15 @@ impl<'a> Lower<'a> {
                             _ => owner.clone(),
                         },
                     };
-                    if let Some((key, sig)) =
-                        self.ensure_method_lowered(owner, variant, &concrete_owner)
+                    let chosen_overload = self
+                        .checker
+                        .overload_call_keys
+                        .get(&(span.line, span.col))
+                        .cloned()
+                        .filter(|k| k.contains("$ov"))
+                        .and_then(|k| self.checker.fns.get(&k).cloned().map(|sig| (k, sig)));
+                    if let Some((key, sig)) = chosen_overload
+                        .or_else(|| self.ensure_method_lowered(owner, variant, &concrete_owner))
                     {
                         let mut arg_temps = Vec::new();
                         for (arg, pty) in args.iter().zip(sig.params.iter()) {
@@ -4018,11 +5104,361 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Deep-copy a Copy composite value crossing a thread boundary
+    /// (spawn/async capture, channel send). Plain structs, enums,
+    /// tuples and Option/Result are heap boxes: copying the slot
+    /// alone would alias the sender's box, so concurrent field
+    /// mutation would race (spec 13.2). The copy is recursive for
+    /// composite fields; scalars, `Channel`/`CancelToken` handles
+    /// (synchronized by construction), fn values, generic
+    /// parameters and non-Copy values (moved exclusively) pass
+    /// through unchanged. Classes are reference types and are
+    /// rejected at the boundary by the checker, so they are not
+    /// copied here (copying would slice a subclass box). A
+    /// recursive Copy type is copied shallowly at the recursion
+    /// point rather than unrolling forever.
+    fn copy_for_thread_boundary(&mut self, t: Temp, ty: &Type) -> Temp {
+        let mut visiting: Vec<String> = Vec::new();
+        self.copy_boundary_rec(t, ty, &mut visiting)
+    }
+
+    fn copy_boundary_rec(&mut self, t: Temp, ty: &Type, visiting: &mut Vec<String>) -> Temp {
+        if !self.checker.is_copy(ty) {
+            return t;
+        }
+        match ty {
+            Type::Tuple(ts) => {
+                let box_t = self.temp(ty.clone());
+                self.emit(Inst::AllocBox(box_t, ts.len().max(1)));
+                for (i, fty) in ts.clone().iter().enumerate() {
+                    let ft = self.temp(fty.clone());
+                    self.emit(Inst::FieldLoad(ft, t, i, fty.clone()));
+                    let ct = self.copy_boundary_rec(ft, fty, visiting);
+                    self.emit(Inst::FieldStore(box_t, i, ct));
+                }
+                box_t
+            }
+            Type::Option(inner) => {
+                let inner = (**inner).clone();
+                let result = self.new_local(ty.clone());
+                let tag = self.temp(Type::Int);
+                self.emit(Inst::FieldLoad(tag, t, 0, Type::Int));
+                let one = self.const_int(1);
+                let is_some = self.temp(Type::Bool);
+                self.emit(Inst::Bin(is_some, BinOp::Eq, tag, one, Type::Int));
+                let some_l = self.label("boundary_some");
+                let none_l = self.label("boundary_none");
+                let end_l = self.label("boundary_end");
+                self.emit(Inst::BrCond(is_some, some_l.clone(), none_l.clone()));
+                self.emit(Inst::Label(some_l));
+                let box_t = self.temp(ty.clone());
+                self.emit(Inst::AllocBox(box_t, 2));
+                self.emit(Inst::FieldStore(box_t, 0, one));
+                let payload = self.temp(inner.clone());
+                self.emit(Inst::FieldLoad(payload, t, 1, inner.clone()));
+                let copied = self.copy_boundary_rec(payload, &inner, visiting);
+                self.emit(Inst::FieldStore(box_t, 1, copied));
+                self.emit(Inst::StoreLocal(result, box_t));
+                self.emit(Inst::Br(end_l.clone()));
+                self.emit(Inst::Label(none_l));
+                let box_t = self.temp(ty.clone());
+                self.emit(Inst::AllocBox(box_t, 2));
+                self.emit(Inst::StoreLocal(result, box_t));
+                self.emit(Inst::Br(end_l.clone()));
+                self.emit(Inst::Label(end_l));
+                let out = self.temp(ty.clone());
+                self.emit(Inst::LoadLocal(out, result));
+                out
+            }
+            Type::Result(a, b) => {
+                let (a, b) = ((**a).clone(), (**b).clone());
+                let result = self.new_local(ty.clone());
+                let tag = self.temp(Type::Int);
+                self.emit(Inst::FieldLoad(tag, t, 0, Type::Int));
+                let zero = self.const_int(0);
+                let is_ok = self.temp(Type::Bool);
+                self.emit(Inst::Bin(is_ok, BinOp::Eq, tag, zero, Type::Int));
+                let ok_l = self.label("boundary_ok");
+                let err_l = self.label("boundary_err");
+                let end_l = self.label("boundary_end");
+                self.emit(Inst::BrCond(is_ok, ok_l.clone(), err_l.clone()));
+                for (label, payload_ty, tag_val) in [(ok_l, a, 0i64), (err_l, b, 1i64)] {
+                    self.emit(Inst::Label(label));
+                    let box_t = self.temp(ty.clone());
+                    self.emit(Inst::AllocBox(box_t, 2));
+                    let tag_t = self.const_int(tag_val);
+                    self.emit(Inst::FieldStore(box_t, 0, tag_t));
+                    let payload = self.temp(payload_ty.clone());
+                    self.emit(Inst::FieldLoad(payload, t, 1, payload_ty.clone()));
+                    let copied = self.copy_boundary_rec(payload, &payload_ty, visiting);
+                    self.emit(Inst::FieldStore(box_t, 1, copied));
+                    self.emit(Inst::StoreLocal(result, box_t));
+                    self.emit(Inst::Br(end_l.clone()));
+                }
+                self.emit(Inst::Label(end_l));
+                let out = self.temp(ty.clone());
+                self.emit(Inst::LoadLocal(out, result));
+                out
+            }
+            Type::Named(name) => {
+                if name.starts_with("Channel$")
+                    || name.starts_with("Task$")
+                    || name.starts_with("Generator$")
+                    || name == "CancelToken"
+                    || self
+                        .checker
+                        .classes
+                        .contains_key(&crate::checker::Checker::base_owner_name(name))
+                    || visiting.contains(name)
+                {
+                    return t;
+                }
+                if let Some(info) = self.checker.structs.get(name).cloned() {
+                    visiting.push(name.clone());
+                    let box_t = self.temp(ty.clone());
+                    self.emit(Inst::AllocBox(box_t, info.fields.len().max(1)));
+                    for (i, (_, fty)) in info.fields.iter().enumerate() {
+                        let ft = self.temp(fty.clone());
+                        self.emit(Inst::FieldLoad(ft, t, i, fty.clone()));
+                        let ct = self.copy_boundary_rec(ft, fty, visiting);
+                        self.emit(Inst::FieldStore(box_t, i, ct));
+                    }
+                    visiting.pop();
+                    box_t
+                } else if let Some(info) = self.checker.enums.get(name).cloned() {
+                    visiting.push(name.clone());
+                    let result = self.new_local(ty.clone());
+                    let tag = self.temp(Type::Int);
+                    self.emit(Inst::FieldLoad(tag, t, 0, Type::Int));
+                    let end_l = self.label("boundary_end");
+                    let mut arm_labels = Vec::new();
+                    for _ in &info.variants {
+                        arm_labels.push(self.label("boundary_variant"));
+                    }
+                    // Dispatch on the tag; an out-of-range tag
+                    // (checker-rejected program) falls to the end
+                    // with the original value.
+                    self.emit(Inst::StoreLocal(result, t));
+                    for (i, label) in arm_labels.iter().enumerate() {
+                        let want = self.const_int(i as i64);
+                        let is_it = self.temp(Type::Bool);
+                        self.emit(Inst::Bin(is_it, BinOp::Eq, tag, want, Type::Int));
+                        let next_l = self.label("boundary_next");
+                        self.emit(Inst::BrCond(is_it, label.clone(), next_l.clone()));
+                        self.emit(Inst::Label(next_l));
+                    }
+                    self.emit(Inst::Br(end_l.clone()));
+                    for (i, (_, payload)) in info.variants.iter().enumerate() {
+                        self.emit(Inst::Label(arm_labels[i].clone()));
+                        let box_t = self.temp(ty.clone());
+                        self.emit(Inst::AllocBox(box_t, payload.len() + 1));
+                        let tag_t = self.const_int(i as i64);
+                        self.emit(Inst::FieldStore(box_t, 0, tag_t));
+                        for (j, pty) in payload.iter().enumerate() {
+                            let ft = self.temp(pty.clone());
+                            self.emit(Inst::FieldLoad(ft, t, j + 1, pty.clone()));
+                            let ct = self.copy_boundary_rec(ft, pty, visiting);
+                            self.emit(Inst::FieldStore(box_t, j + 1, ct));
+                        }
+                        self.emit(Inst::StoreLocal(result, box_t));
+                        self.emit(Inst::Br(end_l.clone()));
+                    }
+                    self.emit(Inst::Label(end_l));
+                    visiting.pop();
+                    let out = self.temp(ty.clone());
+                    self.emit(Inst::LoadLocal(out, result));
+                    out
+                } else {
+                    t
+                }
+            }
+            _ => t,
+        }
+    }
+
+    /// Independent deep copy of a borrowed value being read
+    /// into an owned position (indexing a list, a `T` field
+    /// through a borrow). Scalars and reference types
+    /// (classes, channels, handles) alias; strings, lists,
+    /// options, results, tuples and named structs/enums copy
+    /// their heap contents, named types through the checker's
+    /// synthesized `$deep_clone` helper so recursive types
+    /// (`Any`) clone to full depth. The source keeps its own
+    /// buffers: neither side's drop can free the other's.
+    fn clone_owned(&mut self, t: Temp, ty: &Type, span: crate::diag::Span) -> Temp {
+        if self.checker.is_copy(ty) {
+            // Copy composites (struct/enum/tuple of scalars)
+            // still need their own box: the source box is
+            // dropped by its owner.
+            return self.copy_for_thread_boundary(t, ty);
+        }
+        match ty {
+            Type::Str => {
+                let out = self.temp(Type::Str);
+                self.emit(Inst::RtCall(out, "yev_rt_string_clone", vec![t], Type::Str));
+                out
+            }
+            Type::List(elem) | Type::Array(elem, _) => {
+                let elem = (**elem).clone();
+                let src = self.new_local(ty.clone());
+                self.emit(Inst::StoreLocal(src, t));
+                let out_id = self.new_local(ty.clone());
+                let empty = self.temp(ty.clone());
+                self.emit(Inst::RtCall(empty, "yev_rt_list_new", vec![], ty.clone()));
+                self.emit(Inst::StoreLocal(out_id, empty));
+                let idx_id = self.new_local(Type::Int);
+                let zero = self.const_int(0);
+                self.emit(Inst::StoreLocal(idx_id, zero));
+                let cond_l = self.label("clone_list_cond");
+                let body_l = self.label("clone_list_body");
+                let end_l = self.label("clone_list_end");
+                self.emit(Inst::Br(cond_l.clone()));
+                self.emit(Inst::Label(cond_l.clone()));
+                let src_t = self.temp(ty.clone());
+                self.emit(Inst::LoadLocal(src_t, src));
+                let len_t = self.temp(Type::Int);
+                self.emit(Inst::RtCall(
+                    len_t,
+                    "yev_rt_list_len",
+                    vec![src_t],
+                    Type::Int,
+                ));
+                let idx_t = self.temp(Type::Int);
+                self.emit(Inst::LoadLocal(idx_t, idx_id));
+                let lt = self.temp(Type::Bool);
+                self.emit(Inst::Bin(lt, BinOp::Lt, idx_t, len_t, Type::Int));
+                self.emit(Inst::BrCond(lt, body_l.clone(), end_l.clone()));
+                self.emit(Inst::Label(body_l));
+                let src_t = self.temp(ty.clone());
+                self.emit(Inst::LoadLocal(src_t, src));
+                let idx_t = self.temp(Type::Int);
+                self.emit(Inst::LoadLocal(idx_t, idx_id));
+                let elem_t = self.temp(elem.clone());
+                self.emit(Inst::RtCall(
+                    elem_t,
+                    "yev_rt_list_get",
+                    vec![src_t, idx_t],
+                    elem.clone(),
+                ));
+                let cloned = self.clone_owned(elem_t, &elem, span);
+                let out_t = self.temp(ty.clone());
+                self.emit(Inst::LoadLocal(out_t, out_id));
+                let push_t = self.temp(Type::Unit);
+                self.emit(Inst::RtCall(
+                    push_t,
+                    "yev_rt_list_push",
+                    vec![out_t, cloned],
+                    Type::Unit,
+                ));
+                let idx_t = self.temp(Type::Int);
+                self.emit(Inst::LoadLocal(idx_t, idx_id));
+                let one = self.const_int(1);
+                let next = self.temp(Type::Int);
+                self.emit(Inst::Bin(next, BinOp::Add, idx_t, one, Type::Int));
+                self.emit(Inst::StoreLocal(idx_id, next));
+                self.emit(Inst::Br(cond_l));
+                self.emit(Inst::Label(end_l));
+                let out = self.temp(ty.clone());
+                self.emit(Inst::LoadLocal(out, out_id));
+                out
+            }
+            Type::Option(inner) => {
+                let inner = (**inner).clone();
+                let result = self.new_local(ty.clone());
+                let tag = self.temp(Type::Int);
+                self.emit(Inst::FieldLoad(tag, t, 0, Type::Int));
+                let one = self.const_int(1);
+                let is_some = self.temp(Type::Bool);
+                self.emit(Inst::Bin(is_some, BinOp::Eq, tag, one, Type::Int));
+                let some_l = self.label("clone_some");
+                let none_l = self.label("clone_none");
+                let end_l = self.label("clone_opt_end");
+                self.emit(Inst::BrCond(is_some, some_l.clone(), none_l.clone()));
+                self.emit(Inst::Label(some_l));
+                let payload = self.temp(inner.clone());
+                self.emit(Inst::FieldLoad(payload, t, 1, inner.clone()));
+                let cloned = self.clone_owned(payload, &inner, span);
+                let box_t = self.temp(ty.clone());
+                self.emit(Inst::AllocBox(box_t, 2));
+                self.emit(Inst::FieldStore(box_t, 0, one));
+                self.emit(Inst::FieldStore(box_t, 1, cloned));
+                self.emit(Inst::StoreLocal(result, box_t));
+                self.emit(Inst::Br(end_l.clone()));
+                self.emit(Inst::Label(none_l));
+                let box_t = self.temp(ty.clone());
+                self.emit(Inst::AllocBox(box_t, 2));
+                self.emit(Inst::StoreLocal(result, box_t));
+                self.emit(Inst::Br(end_l.clone()));
+                self.emit(Inst::Label(end_l));
+                let out = self.temp(ty.clone());
+                self.emit(Inst::LoadLocal(out, result));
+                out
+            }
+            Type::Result(a, b) => {
+                let (a, b) = ((**a).clone(), (**b).clone());
+                let result = self.new_local(ty.clone());
+                let tag = self.temp(Type::Int);
+                self.emit(Inst::FieldLoad(tag, t, 0, Type::Int));
+                let zero = self.const_int(0);
+                let is_ok = self.temp(Type::Bool);
+                self.emit(Inst::Bin(is_ok, BinOp::Eq, tag, zero, Type::Int));
+                let ok_l = self.label("clone_ok");
+                let err_l = self.label("clone_err");
+                let end_l = self.label("clone_res_end");
+                self.emit(Inst::BrCond(is_ok, ok_l.clone(), err_l.clone()));
+                for (label, payload_ty, tag_val) in [(ok_l, a, 0i64), (err_l, b, 1i64)] {
+                    self.emit(Inst::Label(label));
+                    let payload = self.temp(payload_ty.clone());
+                    self.emit(Inst::FieldLoad(payload, t, 1, payload_ty.clone()));
+                    let cloned = self.clone_owned(payload, &payload_ty, span);
+                    let box_t = self.temp(ty.clone());
+                    self.emit(Inst::AllocBox(box_t, 2));
+                    let tag_t = self.const_int(tag_val);
+                    self.emit(Inst::FieldStore(box_t, 0, tag_t));
+                    self.emit(Inst::FieldStore(box_t, 1, cloned));
+                    self.emit(Inst::StoreLocal(result, box_t));
+                    self.emit(Inst::Br(end_l.clone()));
+                }
+                self.emit(Inst::Label(end_l));
+                let out = self.temp(ty.clone());
+                self.emit(Inst::LoadLocal(out, result));
+                out
+            }
+            Type::Tuple(ts) => {
+                let box_t = self.temp(ty.clone());
+                self.emit(Inst::AllocBox(box_t, ts.len().max(1)));
+                for (i, fty) in ts.clone().iter().enumerate() {
+                    let ft = self.temp(fty.clone());
+                    self.emit(Inst::FieldLoad(ft, t, i, fty.clone()));
+                    let ct = self.clone_owned(ft, fty, span);
+                    self.emit(Inst::FieldStore(box_t, i, ct));
+                }
+                box_t
+            }
+            Type::Named(_) => match self.checker.ensure_deep_clone(ty, span) {
+                Some(key) => {
+                    let out = self.temp(ty.clone());
+                    self.emit(Inst::Call(
+                        out,
+                        key,
+                        vec![t],
+                        vec![Type::Ref(false, Box::new(ty.clone()))],
+                        ty.clone(),
+                    ));
+                    out
+                }
+                None => t,
+            },
+            _ => t,
+        }
+    }
+
     fn closure_box(
         &mut self,
         lifted_name: &str,
         captures: &[(String, Type, bool)],
         fn_ty: Type,
+        copy_captures: bool,
     ) -> (Temp, Type) {
         let box_t = self.temp(fn_ty.clone());
         self.emit(Inst::AllocBox(box_t, captures.len() + 1));
@@ -4036,7 +5472,11 @@ impl<'a> Lower<'a> {
                 if !self.checker.is_copy(ty) {
                     self.mark_moved(name);
                 }
-                t
+                if copy_captures {
+                    self.copy_for_thread_boundary(t, ty)
+                } else {
+                    t
+                }
             } else {
                 let t = self.temp(ty.clone());
                 self.emit(Inst::ConstInt(t, 0));
@@ -4072,6 +5512,12 @@ impl<'a> Lower<'a> {
         let decl = FnDecl {
             annotations: Vec::new(),
             defaults: Vec::new(),
+            variadic: false,
+            is_pure: false,
+            is_inline: false,
+            is_noinline: false,
+            is_tailrec: false,
+            is_static: false,
             requires: Vec::new(),
             ensures: Vec::new(),
             generator: GeneratorKind::None,
@@ -4129,7 +5575,7 @@ impl<'a> Lower<'a> {
         );
         self.lifted.push(lifted_fn);
         self.lifted.extend(nested);
-        self.closure_box(&wrapper, &[], fn_ty)
+        self.closure_box(&wrapper, &[], fn_ty, false)
     }
 
     fn lambda_expr(
@@ -4191,6 +5637,12 @@ impl<'a> Lower<'a> {
         let decl = FnDecl {
             annotations: Vec::new(),
             defaults: Vec::new(),
+            variadic: false,
+            is_pure: false,
+            is_inline: false,
+            is_noinline: false,
+            is_tailrec: false,
+            is_static: false,
             requires: Vec::new(),
             ensures: Vec::new(),
             generator: GeneratorKind::None,
@@ -4229,7 +5681,12 @@ impl<'a> Lower<'a> {
         self.lifted.push(lifted_fn);
         self.lifted.extend(nested);
         let fn_ty = Type::Fn(is_async, param_tys, Box::new(ret_ty));
-        self.closure_box(&lifted_name, &captures, fn_ty)
+        self.closure_box(
+            &lifted_name,
+            &captures,
+            fn_ty,
+            is_async || self.boundary_captures,
+        )
     }
 
     /// Spawn a closure box on a thread; returns the `Task<ret>` box.
@@ -4287,6 +5744,12 @@ impl<'a> Lower<'a> {
         let decl = FnDecl {
             annotations: Vec::new(),
             defaults: Vec::new(),
+            variadic: false,
+            is_pure: false,
+            is_inline: false,
+            is_noinline: false,
+            is_tailrec: false,
+            is_static: false,
             requires: Vec::new(),
             ensures: Vec::new(),
             generator: GeneratorKind::None,
@@ -4331,13 +5794,18 @@ impl<'a> Lower<'a> {
         self.lifted.push(lifted_fn);
         self.lifted.extend(nested);
         let fn_ty = Type::Fn(false, Vec::new(), Box::new(ret.clone()));
-        let (closure_t, _) = self.closure_box(&wrapper, &cap_names, fn_ty);
+        let (closure_t, _) = self.closure_box(&wrapper, &cap_names, fn_ty, true);
         self.spawn_box(closure_t, ret)
     }
 
     /// Lower `channel(capacity)` for a known element type.
     fn channel_new(&mut self, elem: Type, args: &[Expr]) -> (Temp, Type) {
-        let cap_t = self.expr(&args[0], Some(&Type::Int)).0;
+        // No capacity argument: rendezvous channel (spec 13.3
+        // `channel<T>(capacity: Int = 0)`).
+        let cap_t = match args.first() {
+            Some(arg) => self.expr(arg, Some(&Type::Int)).0,
+            None => self.const_int(0),
+        };
         let ty = self.checker.channel_type(&elem);
         let t = self.temp(ty.clone());
         self.emit(Inst::RtCall(
@@ -4426,10 +5894,31 @@ impl<'a> Lower<'a> {
         (t, ret)
     }
 
-    /// `class_name(&value)`: the dynamic class name, selected
-    /// by the hidden `$vtable` id (the static name for a
-    /// standalone class with no hierarchy).
-    fn class_name_builtin(&mut self, args: &[Expr]) -> (Temp, Type) {
+    /// `class_name(&value)` / `class_parent_name(&value)` /
+    /// `class_ancestors(&value)`: runtime reflection over the
+    /// dynamic class, selected by the hidden `$vtable` id
+    /// (the static class for a standalone class with no
+    /// hierarchy). Parent is "" for a root class; ancestors
+    /// is the comma-joined chain from the dynamic class up
+    /// to the root, e.g. "Dog,Animal".
+    fn class_name_builtin(&mut self, args: &[Expr], mode: &str) -> (Temp, Type) {
+        let reflect = |checker: &crate::checker::Checker, class: &str| -> String {
+            match mode {
+                "class_parent_name" => checker
+                    .classes
+                    .get(class)
+                    .and_then(|c| c.parent.clone())
+                    .map(|parent| Type::Named(parent).display())
+                    .unwrap_or_default(),
+                "class_ancestors" => checker
+                    .class_chain(class)
+                    .iter()
+                    .map(|c| Type::Named(c.clone()).display())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                _ => Type::Named(class.to_string()).display(),
+            }
+        };
         let (value_t, value_ty) = self.expr_borrowed(&args[0]);
         let static_name = match value_ty.deref_ty() {
             Type::Named(n) => n,
@@ -4443,7 +5932,8 @@ impl<'a> Lower<'a> {
             .unwrap_or(false);
         if !in_hierarchy {
             let t = self.temp(Type::Str);
-            self.emit(Inst::ConstStr(t, static_name));
+            let text = reflect(self.checker, &static_name);
+            self.emit(Inst::ConstStr(t, text));
             return (t, Type::Str);
         }
         let id_t = self.temp(Type::Int);
@@ -4459,13 +5949,15 @@ impl<'a> Lower<'a> {
             self.emit(Inst::BrCond(eq, hit_l.clone(), next_l.clone()));
             self.emit(Inst::Label(hit_l));
             let name_t = self.temp(Type::Str);
-            self.emit(Inst::ConstStr(name_t, class));
+            let text = reflect(self.checker, &class);
+            self.emit(Inst::ConstStr(name_t, text));
             self.emit(Inst::StoreLocal(result, name_t));
             self.emit(Inst::Br(end_l.clone()));
             self.emit(Inst::Label(next_l));
         }
         let fallback = self.temp(Type::Str);
-        self.emit(Inst::ConstStr(fallback, static_name));
+        let text = reflect(self.checker, &static_name);
+        self.emit(Inst::ConstStr(fallback, text));
         self.emit(Inst::StoreLocal(result, fallback));
         self.emit(Inst::Br(end_l.clone()));
         self.emit(Inst::Label(end_l));
@@ -4478,9 +5970,67 @@ impl<'a> Lower<'a> {
         let (template, arg_tys) = self
             .checker
             .call_instantiations
-            .get(&(span.line, span.col))
+            .get(&(span.line, span.col, name.to_string()))
             .cloned()
             .unwrap_or_else(|| (name.to_string(), Vec::new()));
+        if template == "$spread_concat" {
+            // Concatenate two lists preserving order and
+            // ownership: pop each into a reverse buffer,
+            // then pop that into the result. Runtime list
+            // values are untyped pointers; element type is
+            // tracked in temp_types from the arguments.
+            let (a_t, a_ty) = self.expr(&args[0], None);
+            let (b_t, _) = self.expr(&args[1], Some(&a_ty));
+            let out_t = self.temp(a_ty.clone());
+            self.emit(Inst::RtCall(out_t, "yev_rt_list_new", vec![], a_ty.clone()));
+            for src_t in [a_t, b_t] {
+                let rev_t = self.temp(a_ty.clone());
+                self.emit(Inst::RtCall(rev_t, "yev_rt_list_new", vec![], a_ty.clone()));
+                for (from_t, into_t) in [(src_t, rev_t), (rev_t, out_t)] {
+                    let head = self.label("spread_head");
+                    let body_l = self.label("spread_body");
+                    let end_l = self.label("spread_end");
+                    self.emit(Inst::Br(head.clone()));
+                    self.emit(Inst::Label(head.clone()));
+                    let len_t = self.temp(Type::Int);
+                    self.emit(Inst::RtCall(
+                        len_t,
+                        "yev_rt_list_len",
+                        vec![from_t],
+                        Type::Int,
+                    ));
+                    let zero = self.const_int(0);
+                    let cond = self.cmp(BinOp::Gt, len_t, zero, &Type::Int);
+                    self.emit(Inst::BrCond(cond, body_l.clone(), end_l.clone()));
+                    self.emit(Inst::Label(body_l));
+                    let elem_ty = match &a_ty {
+                        Type::List(elem) => (**elem).clone(),
+                        _ => Type::Int,
+                    };
+                    let opt_ty = Type::Option(Box::new(elem_ty.clone()));
+                    let popped = self.temp(opt_ty.clone());
+                    self.emit(Inst::RtCall(
+                        popped,
+                        "yev_rt_list_pop",
+                        vec![from_t],
+                        opt_ty,
+                    ));
+                    // Option box: tag at 0, payload at 1.
+                    let payload = self.temp(elem_ty.clone());
+                    self.emit(Inst::FieldLoad(payload, popped, 1, elem_ty));
+                    let unit_t = self.temp(Type::Unit);
+                    self.emit(Inst::RtCall(
+                        unit_t,
+                        "yev_rt_list_push",
+                        vec![into_t, payload],
+                        Type::Unit,
+                    ));
+                    self.emit(Inst::Br(head));
+                    self.emit(Inst::Label(end_l));
+                }
+            }
+            return (out_t, a_ty);
+        }
         if template == "channel" {
             let elem = arg_tys
                 .first()
@@ -4846,6 +6396,1140 @@ impl<'a> Lower<'a> {
         (result, ret)
     }
 
+    /// `super(args);`: call the parent class's associated
+    /// `new`, keep the result for the returned literal's
+    /// missing inherited fields, and in a method assign the
+    /// inherited fields into `self` (base reinitialization).
+    fn super_call(&mut self, args: &[Expr]) -> (Temp, Type) {
+        let owner = self.self_type.clone().unwrap_or_default();
+        let parent = self
+            .checker
+            .classes
+            .get(&owner)
+            .and_then(|info| info.parent.clone())
+            .unwrap_or_default();
+        let ctor =
+            self.checker
+                .lookup_method(&parent, "new")
+                .and_then(
+                    |(declaring, _, has_self)| {
+                        if has_self {
+                            None
+                        } else {
+                            Some(declaring)
+                        }
+                    },
+                );
+        if let Some(declaring) = ctor {
+            if let Some((key, sig)) = self.ensure_method_lowered(&declaring, "new", &parent) {
+                let mut arg_temps = Vec::new();
+                for (arg, pty) in args.iter().zip(sig.params.iter()) {
+                    arg_temps.push(self.expr(arg, Some(pty)).0);
+                }
+                let result_t = self.temp(sig.ret.clone());
+                self.emit(Inst::Call(
+                    result_t,
+                    key,
+                    arg_temps,
+                    sig.params.clone(),
+                    sig.ret.clone(),
+                ));
+                let local = self.new_local(sig.ret.clone());
+                self.emit(Inst::StoreLocal(local, result_t));
+                self.super_value = Some((local, parent.clone()));
+                // Method context: assign inherited fields
+                // into self. Parent layout is a prefix of
+                // the subclass layout, so indices align.
+                if let Some(self_info) = self.lookup("self") {
+                    let self_t = self.temp(Type::Named(owner.clone()));
+                    self.emit(Inst::LoadLocal(self_t, self_info.id));
+                    if let Some(parent_info) = self.checker.structs.get(&parent).cloned() {
+                        for (idx, (fname, fty)) in parent_info.fields.iter().enumerate() {
+                            if fname == "$vtable" {
+                                continue;
+                            }
+                            let vt = self.temp(fty.clone());
+                            self.emit(Inst::FieldLoad(vt, result_t, idx, fty.clone()));
+                            self.emit(Inst::FieldStore(self_t, idx, vt));
+                        }
+                    }
+                }
+            }
+        } else {
+            // No parent `new`: default inherited
+            // initialization; the literal's defaults apply.
+            self.super_value = Some((usize::MAX, parent));
+        }
+        let t = self.temp(Type::Unit);
+        self.emit(Inst::ConstInt(t, 0));
+        (t, Type::Unit)
+    }
+
+    /// Binary-search membership in a sorted UCD range
+    /// table, emitted as branching YIR.
+    fn ucd_contains(&mut self, value_t: Temp, ranges: &[(i64, i64)]) -> Temp {
+        let result_id = self.new_local(Type::Bool);
+        let false_t = self.const_bool(false);
+        self.emit(Inst::StoreLocal(result_id, false_t));
+        let end_l = self.label("ucd_end");
+        self.ucd_search(value_t, ranges, result_id, &end_l);
+        self.emit(Inst::Label(end_l));
+        let out = self.temp(Type::Bool);
+        self.emit(Inst::LoadLocal(out, result_id));
+        out
+    }
+
+    fn ucd_search(&mut self, value_t: Temp, ranges: &[(i64, i64)], result_id: Local, end_l: &str) {
+        if ranges.is_empty() {
+            return;
+        }
+        let mid = ranges.len() / 2;
+        let (lo, hi) = ranges[mid];
+        let lo_t = self.const_int(lo);
+        let lt = self.temp(Type::Bool);
+        self.emit(Inst::Bin(lt, BinOp::Lt, value_t, lo_t, Type::Int));
+        let left_l = self.label("ucd_left");
+        let right_l = self.label("ucd_right");
+        self.emit(Inst::BrCond(lt, left_l.clone(), right_l.clone()));
+        self.emit(Inst::Label(left_l));
+        self.ucd_search(value_t, &ranges[..mid], result_id, end_l);
+        self.emit(Inst::Br(end_l.to_string()));
+        self.emit(Inst::Label(right_l));
+        let hi_t = self.const_int(hi);
+        let le = self.temp(Type::Bool);
+        self.emit(Inst::Bin(le, BinOp::Le, value_t, hi_t, Type::Int));
+        let found_l = self.label("ucd_found");
+        let go_right_l = self.label("ucd_goright");
+        self.emit(Inst::BrCond(le, found_l.clone(), go_right_l.clone()));
+        self.emit(Inst::Label(found_l));
+        let true_t = self.const_bool(true);
+        self.emit(Inst::StoreLocal(result_id, true_t));
+        self.emit(Inst::Br(end_l.to_string()));
+        self.emit(Inst::Label(go_right_l));
+        self.ucd_search(value_t, &ranges[mid + 1..], result_id, end_l);
+        self.emit(Inst::Br(end_l.to_string()));
+    }
+
+    /// Simple case mapping via binary search over the
+    /// (from, to) pair table; identity when absent.
+    fn ucd_case_map(&mut self, value_t: Temp, pairs: &[(i64, i64)]) -> Temp {
+        let result_id = self.new_local(Type::Char);
+        self.emit(Inst::StoreLocal(result_id, value_t));
+        let end_l = self.label("ucd_case_end");
+        self.ucd_case_search(value_t, pairs, result_id, &end_l);
+        self.emit(Inst::Label(end_l));
+        let out = self.temp(Type::Char);
+        self.emit(Inst::LoadLocal(out, result_id));
+        out
+    }
+
+    fn ucd_case_search(
+        &mut self,
+        value_t: Temp,
+        pairs: &[(i64, i64)],
+        result_id: Local,
+        end_l: &str,
+    ) {
+        if pairs.is_empty() {
+            return;
+        }
+        let mid = pairs.len() / 2;
+        let (from, to) = pairs[mid];
+        let from_t = self.const_int(from);
+        let lt = self.temp(Type::Bool);
+        self.emit(Inst::Bin(lt, BinOp::Lt, value_t, from_t, Type::Int));
+        let left_l = self.label("ucd_case_left");
+        let right_l = self.label("ucd_case_right");
+        self.emit(Inst::BrCond(lt, left_l.clone(), right_l.clone()));
+        self.emit(Inst::Label(left_l));
+        self.ucd_case_search(value_t, &pairs[..mid], result_id, end_l);
+        self.emit(Inst::Br(end_l.to_string()));
+        self.emit(Inst::Label(right_l));
+        let eq = self.temp(Type::Bool);
+        self.emit(Inst::Bin(eq, BinOp::Eq, value_t, from_t, Type::Int));
+        let found_l = self.label("ucd_case_found");
+        let go_right_l = self.label("ucd_case_goright");
+        self.emit(Inst::BrCond(eq, found_l.clone(), go_right_l.clone()));
+        self.emit(Inst::Label(found_l));
+        let to_t = self.const_int(to);
+        self.emit(Inst::StoreLocal(result_id, to_t));
+        self.emit(Inst::Br(end_l.to_string()));
+        self.emit(Inst::Label(go_right_l));
+        self.ucd_case_search(value_t, &pairs[mid + 1..], result_id, end_l);
+        self.emit(Inst::Br(end_l.to_string()));
+    }
+
+    // ---- Int128/UInt128 (boxed [lo, hi]) and Float16 ----
+    fn wbin(&mut self, op: BinOp, a: Temp, b: Temp) -> Temp {
+        // BinWrap codegen covers only Add/Sub/Mul; bitwise
+        // and shift ops go through Bin (they cannot overflow
+        // in the checked sense for UInt64).
+        let t = self.temp(Type::UInt64);
+        if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
+            self.emit(Inst::BinWrap(t, op, a, b, Type::UInt64));
+        } else {
+            self.emit(Inst::Bin(t, op, a, b, Type::UInt64));
+        }
+        t
+    }
+    fn wbin_c(&mut self, op: BinOp, a: Temp, c: i64) -> Temp {
+        let ct = self.const_int(c);
+        self.wbin(op, a, ct)
+    }
+    fn cmp64_c(&mut self, op: BinOp, a: Temp, c: i64, signed: bool) -> Temp {
+        let ct = self.const_int(c);
+        self.cmp64(op, a, ct, signed)
+    }
+    fn cmp64(&mut self, op: BinOp, a: Temp, b: Temp, signed: bool) -> Temp {
+        let ty = if signed { Type::Int } else { Type::UInt64 };
+        let t = self.temp(Type::Bool);
+        self.emit(Inst::Bin(t, op, a, b, ty));
+        t
+    }
+    fn box128(&mut self, lo: Temp, hi: Temp, ty: Type) -> Temp {
+        let b = self.temp(ty);
+        self.emit(Inst::AllocBox(b, 2));
+        self.emit(Inst::FieldStore(b, 0, lo));
+        self.emit(Inst::FieldStore(b, 1, hi));
+        b
+    }
+    fn unbox128(&mut self, v: Temp) -> (Temp, Temp) {
+        let lo = self.temp(Type::UInt64);
+        self.emit(Inst::FieldLoad(lo, v, 0, Type::UInt64));
+        let hi = self.temp(Type::UInt64);
+        self.emit(Inst::FieldLoad(hi, v, 1, Type::UInt64));
+        (lo, hi)
+    }
+    fn add128(&mut self, a: (Temp, Temp), b: (Temp, Temp)) -> (Temp, Temp) {
+        let lo = self.wbin(BinOp::Add, a.0, b.0);
+        let carry = self.cmp64(BinOp::Lt, lo, a.0, false);
+        let hi0 = self.wbin(BinOp::Add, a.1, b.1);
+        let hi = self.wbin(BinOp::Add, hi0, carry);
+        (lo, hi)
+    }
+    fn sub128(&mut self, a: (Temp, Temp), b: (Temp, Temp)) -> (Temp, Temp) {
+        let lo = self.wbin(BinOp::Sub, a.0, b.0);
+        let borrow = self.cmp64(BinOp::Lt, a.0, b.0, false);
+        let hi0 = self.wbin(BinOp::Sub, a.1, b.1);
+        let hi = self.wbin(BinOp::Sub, hi0, borrow);
+        (lo, hi)
+    }
+    fn neg128(&mut self, a: (Temp, Temp)) -> (Temp, Temp) {
+        let zero = self.const_int(0);
+        self.sub128((zero, zero), a)
+    }
+    fn mul128(&mut self, a: (Temp, Temp), b: (Temp, Temp)) -> (Temp, Temp) {
+        let mask = self.const_int(0xffff_ffff);
+        let c32 = self.const_int(32);
+        let a0 = self.wbin(BinOp::BitAnd, a.0, mask);
+        let a1 = self.wbin(BinOp::Shr, a.0, c32);
+        let b0 = self.wbin(BinOp::BitAnd, b.0, mask);
+        let b1 = self.wbin(BinOp::Shr, b.0, c32);
+        let p00 = self.wbin(BinOp::Mul, a0, b0);
+        let p01 = self.wbin(BinOp::Mul, a0, b1);
+        let p10 = self.wbin(BinOp::Mul, a1, b0);
+        let p11 = self.wbin(BinOp::Mul, a1, b1);
+        let p00_hi = self.wbin(BinOp::Shr, p00, c32);
+        let p01_lo = self.wbin(BinOp::BitAnd, p01, mask);
+        let p10_lo = self.wbin(BinOp::BitAnd, p10, mask);
+        let mid0 = self.wbin(BinOp::Add, p00_hi, p01_lo);
+        let mid = self.wbin(BinOp::Add, mid0, p10_lo);
+        let mid_hi = self.wbin(BinOp::Shr, mid, c32);
+        let mid_lo = self.wbin(BinOp::BitAnd, mid, mask);
+        let mid_shift = self.wbin(BinOp::Shl, mid_lo, c32);
+        let p00_lo = self.wbin(BinOp::BitAnd, p00, mask);
+        let lo = self.wbin(BinOp::BitOr, p00_lo, mid_shift);
+        let p01_hi = self.wbin(BinOp::Shr, p01, c32);
+        let p10_hi = self.wbin(BinOp::Shr, p10, c32);
+        let hi0 = self.wbin(BinOp::Add, p11, p01_hi);
+        let hi1 = self.wbin(BinOp::Add, hi0, p10_hi);
+        let hi2 = self.wbin(BinOp::Add, hi1, mid_hi);
+        let cross1 = self.wbin(BinOp::Mul, a.0, b.1);
+        let cross2 = self.wbin(BinOp::Mul, a.1, b.0);
+        let hi3 = self.wbin(BinOp::Add, hi2, cross1);
+        let hi = self.wbin(BinOp::Add, hi3, cross2);
+        (lo, hi)
+    }
+    fn cmp128(&mut self, op: BinOp, a: (Temp, Temp), b: (Temp, Temp), signed: bool) -> Temp {
+        // Returns Bool for op in Eq/NotEq/Lt/Le/Gt/Ge.
+        let hi_eq = self.cmp64(BinOp::Eq, a.1, b.1, false);
+        let lo_eq = self.cmp64(BinOp::Eq, a.0, b.0, false);
+        let eq = self.temp(Type::Bool);
+        self.emit(Inst::Bin(eq, BinOp::And, hi_eq, lo_eq, Type::Bool));
+        if op == BinOp::Eq {
+            return eq;
+        }
+        if op == BinOp::NotEq {
+            let t = self.temp(Type::Bool);
+            self.emit(Inst::Not(t, eq));
+            return t;
+        }
+        let hi_lt = self.cmp64(BinOp::Lt, a.1, b.1, signed);
+        let lo_lt = self.cmp64(BinOp::Lt, a.0, b.0, false);
+        let lo_part = self.temp(Type::Bool);
+        self.emit(Inst::Bin(lo_part, BinOp::And, hi_eq, lo_lt, Type::Bool));
+        let lt = self.temp(Type::Bool);
+        self.emit(Inst::Bin(lt, BinOp::Or, hi_lt, lo_part, Type::Bool));
+        match op {
+            BinOp::Lt => lt,
+            BinOp::Ge => {
+                let t = self.temp(Type::Bool);
+                self.emit(Inst::Not(t, lt));
+                t
+            }
+            BinOp::Le => {
+                let t = self.temp(Type::Bool);
+                self.emit(Inst::Bin(t, BinOp::Or, lt, eq, Type::Bool));
+                t
+            }
+            _ => {
+                // Gt = !lt && !eq
+                let nlt = self.temp(Type::Bool);
+                self.emit(Inst::Not(nlt, lt));
+                let neq = self.temp(Type::Bool);
+                self.emit(Inst::Not(neq, eq));
+                let t = self.temp(Type::Bool);
+                self.emit(Inst::Bin(t, BinOp::And, nlt, neq, Type::Bool));
+                t
+            }
+        }
+    }
+    /// Unsigned divmod by bitwise long division.
+    fn divmod128u(&mut self, a: (Temp, Temp), b: (Temp, Temp)) -> ((Temp, Temp), (Temp, Temp)) {
+        let zero = self.const_int(0);
+        let is_zero = self.cmp128(BinOp::Eq, b, (zero, zero), false);
+        let ok_l = self.label("i128_div_ok");
+        let bad_l = self.label("i128_div_zero");
+        self.emit(Inst::BrCond(is_zero, bad_l.clone(), ok_l.clone()));
+        self.emit(Inst::Label(bad_l));
+        let msg = self.temp(Type::Str);
+        self.emit(Inst::ConstStr(msg, "division by zero".to_string()));
+        let never = self.temp(Type::Never);
+        self.emit(Inst::RtCall(never, "yev_rt_panic", vec![msg], Type::Never));
+        self.emit(Inst::Br(ok_l.clone()));
+        self.emit(Inst::Label(ok_l));
+        let rem_lo = self.new_local(Type::UInt64);
+        let rem_hi = self.new_local(Type::UInt64);
+        let quo_lo = self.new_local(Type::UInt64);
+        let quo_hi = self.new_local(Type::UInt64);
+        let idx = self.new_local(Type::Int);
+        for id in [rem_lo, rem_hi, quo_lo, quo_hi] {
+            let z = self.const_int(0);
+            self.emit(Inst::StoreLocal(id, z));
+        }
+        let start = self.const_int(127);
+        self.emit(Inst::StoreLocal(idx, start));
+        let loop_l = self.label("i128_div_loop");
+        let body_l = self.label("i128_div_body");
+        let end_l = self.label("i128_div_end");
+        self.emit(Inst::Br(loop_l.clone()));
+        self.emit(Inst::Label(loop_l.clone()));
+        let i = self.temp(Type::Int);
+        self.emit(Inst::LoadLocal(i, idx));
+        let neg_one = self.const_int(-1);
+        let cont = self.cmp64(BinOp::Gt, i, neg_one, true);
+        self.emit(Inst::BrCond(cont, body_l.clone(), end_l.clone()));
+        self.emit(Inst::Label(body_l));
+        // rem <<= 1
+        let rl = self.temp(Type::UInt64);
+        self.emit(Inst::LoadLocal(rl, rem_lo));
+        let rh = self.temp(Type::UInt64);
+        self.emit(Inst::LoadLocal(rh, rem_hi));
+        let c63 = self.const_int(63);
+        let carry = self.wbin(BinOp::Shr, rl, c63);
+        let one = self.const_int(1);
+        let rh_shift = self.wbin(BinOp::Shl, rh, one);
+        let rh_new = self.wbin(BinOp::BitOr, rh_shift, carry);
+        let rl_shift = self.wbin(BinOp::Shl, rl, one);
+        // bit i of dividend
+        let c64 = self.const_int(64);
+        let in_hi = self.cmp64(BinOp::Ge, i, c64, true);
+        let bit_id = self.new_local(Type::UInt64);
+        let hi_l = self.label("i128_bit_hi");
+        let lo_l = self.label("i128_bit_lo");
+        let bit_end = self.label("i128_bit_end");
+        self.emit(Inst::BrCond(in_hi, hi_l.clone(), lo_l.clone()));
+        self.emit(Inst::Label(hi_l));
+        let shift_hi = self.wbin(BinOp::Sub, i, c64);
+        let shifted_hi = self.wbin(BinOp::Shr, a.1, shift_hi);
+        let bit_hi = self.wbin(BinOp::BitAnd, shifted_hi, one);
+        self.emit(Inst::StoreLocal(bit_id, bit_hi));
+        self.emit(Inst::Br(bit_end.clone()));
+        self.emit(Inst::Label(lo_l));
+        let shifted_lo = self.wbin(BinOp::Shr, a.0, i);
+        let bit_lo = self.wbin(BinOp::BitAnd, shifted_lo, one);
+        self.emit(Inst::StoreLocal(bit_id, bit_lo));
+        self.emit(Inst::Br(bit_end.clone()));
+        self.emit(Inst::Label(bit_end));
+        let bit = self.temp(Type::UInt64);
+        self.emit(Inst::LoadLocal(bit, bit_id));
+        let rl_new = self.wbin(BinOp::BitOr, rl_shift, bit);
+        self.emit(Inst::StoreLocal(rem_lo, rl_new));
+        self.emit(Inst::StoreLocal(rem_hi, rh_new));
+        // if rem >= b { rem -= b; quot |= 1<<i }
+        let ge = self.cmp128(BinOp::Ge, (rl_new, rh_new), b, false);
+        let sub_l = self.label("i128_div_sub");
+        let next_l = self.label("i128_div_next");
+        self.emit(Inst::BrCond(ge, sub_l.clone(), next_l.clone()));
+        self.emit(Inst::Label(sub_l));
+        let diff = self.sub128((rl_new, rh_new), b);
+        self.emit(Inst::StoreLocal(rem_lo, diff.0));
+        self.emit(Inst::StoreLocal(rem_hi, diff.1));
+        let ql = self.temp(Type::UInt64);
+        self.emit(Inst::LoadLocal(ql, quo_lo));
+        let qh = self.temp(Type::UInt64);
+        self.emit(Inst::LoadLocal(qh, quo_hi));
+        let qhi_l = self.label("i128_q_hi");
+        let qlo_l = self.label("i128_q_lo");
+        let qend_l = self.label("i128_q_end");
+        self.emit(Inst::BrCond(in_hi, qhi_l.clone(), qlo_l.clone()));
+        self.emit(Inst::Label(qhi_l));
+        let qbit_hi = self.wbin(BinOp::Shl, one, shift_hi);
+        let qh_new = self.wbin(BinOp::BitOr, qh, qbit_hi);
+        self.emit(Inst::StoreLocal(quo_hi, qh_new));
+        self.emit(Inst::Br(qend_l.clone()));
+        self.emit(Inst::Label(qlo_l));
+        let qbit_lo = self.wbin(BinOp::Shl, one, i);
+        let ql_new = self.wbin(BinOp::BitOr, ql, qbit_lo);
+        self.emit(Inst::StoreLocal(quo_lo, ql_new));
+        self.emit(Inst::Br(qend_l.clone()));
+        self.emit(Inst::Label(qend_l));
+        self.emit(Inst::Br(next_l.clone()));
+        self.emit(Inst::Label(next_l));
+        let i_dec = self.wbin(BinOp::Sub, i, one);
+        self.emit(Inst::StoreLocal(idx, i_dec));
+        self.emit(Inst::Br(loop_l));
+        self.emit(Inst::Label(end_l));
+        let qlo = self.temp(Type::UInt64);
+        self.emit(Inst::LoadLocal(qlo, quo_lo));
+        let qhi = self.temp(Type::UInt64);
+        self.emit(Inst::LoadLocal(qhi, quo_hi));
+        let rlo = self.temp(Type::UInt64);
+        self.emit(Inst::LoadLocal(rlo, rem_lo));
+        let rhi = self.temp(Type::UInt64);
+        self.emit(Inst::LoadLocal(rhi, rem_hi));
+        ((qlo, qhi), (rlo, rhi))
+    }
+    fn divmod128(
+        &mut self,
+        a: (Temp, Temp),
+        b: (Temp, Temp),
+        signed: bool,
+    ) -> ((Temp, Temp), (Temp, Temp)) {
+        if !signed {
+            return self.divmod128u(a, b);
+        }
+        let zero = self.const_int(0);
+        let a_neg = self.cmp64(BinOp::Lt, a.1, zero, true);
+        let b_neg = self.cmp64(BinOp::Lt, b.1, zero, true);
+        let a_abs = self.abs128_cond(a, a_neg);
+        let b_abs = self.abs128_cond(b, b_neg);
+        let (q, r) = self.divmod128u(a_abs, b_abs);
+        let q_neg = self.temp(Type::Bool);
+        self.emit(Inst::Bin(q_neg, BinOp::NotEq, a_neg, b_neg, Type::Bool));
+        let q_signed = self.abs128_cond(q, q_neg);
+        let r_signed = self.abs128_cond(r, a_neg);
+        (q_signed, r_signed)
+    }
+    fn abs128_cond(&mut self, v: (Temp, Temp), neg: Temp) -> (Temp, Temp) {
+        let lo_id = self.new_local(Type::UInt64);
+        let hi_id = self.new_local(Type::UInt64);
+        self.emit(Inst::StoreLocal(lo_id, v.0));
+        self.emit(Inst::StoreLocal(hi_id, v.1));
+        let neg_l = self.label("i128_abs_neg");
+        let end_l = self.label("i128_abs_end");
+        self.emit(Inst::BrCond(neg, neg_l.clone(), end_l.clone()));
+        self.emit(Inst::Label(neg_l));
+        let n = self.neg128(v);
+        self.emit(Inst::StoreLocal(lo_id, n.0));
+        self.emit(Inst::StoreLocal(hi_id, n.1));
+        self.emit(Inst::Br(end_l.clone()));
+        self.emit(Inst::Label(end_l));
+        let lo = self.temp(Type::UInt64);
+        self.emit(Inst::LoadLocal(lo, lo_id));
+        let hi = self.temp(Type::UInt64);
+        self.emit(Inst::LoadLocal(hi, hi_id));
+        (lo, hi)
+    }
+    fn panic_if(&mut self, cond: Temp, msg: &str) {
+        let bad_l = self.label("panic_if_bad");
+        let ok_l = self.label("panic_if_ok");
+        self.emit(Inst::BrCond(cond, bad_l.clone(), ok_l.clone()));
+        self.emit(Inst::Label(bad_l));
+        let m = self.temp(Type::Str);
+        self.emit(Inst::ConstStr(m, msg.to_string()));
+        let never = self.temp(Type::Never);
+        self.emit(Inst::RtCall(never, "yev_rt_panic", vec![m], Type::Never));
+        self.emit(Inst::Br(ok_l.clone()));
+        self.emit(Inst::Label(ok_l));
+    }
+    fn sign128(&mut self, v: (Temp, Temp)) -> Temp {
+        self.cmp64_c(BinOp::Lt, v.1, 0, true)
+    }
+    fn i128_binary(&mut self, op: BinOp, lt: Temp, rt: Temp, ty: Type) -> (Temp, Type) {
+        let signed = ty == Type::Int128;
+        let a = self.unbox128(lt);
+        let b = self.unbox128(rt);
+        match op {
+            BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                (self.cmp128(op, a, b, signed), Type::Bool)
+            }
+            BinOp::Add => {
+                let r = self.add128(a, b);
+                if signed {
+                    let sa = self.sign128(a);
+                    let sb = self.sign128(b);
+                    let sr = self.sign128(r);
+                    let same = self.temp(Type::Bool);
+                    self.emit(Inst::Bin(same, BinOp::Eq, sa, sb, Type::Bool));
+                    let diff = self.temp(Type::Bool);
+                    self.emit(Inst::Bin(diff, BinOp::NotEq, sr, sa, Type::Bool));
+                    let ovf = self.temp(Type::Bool);
+                    self.emit(Inst::Bin(ovf, BinOp::And, same, diff, Type::Bool));
+                    self.panic_if(ovf, "integer overflow");
+                } else {
+                    let ovf = self.cmp128(BinOp::Lt, r, a, false);
+                    self.panic_if(ovf, "integer overflow");
+                }
+                (self.box128(r.0, r.1, ty.clone()), ty)
+            }
+            BinOp::Sub => {
+                let r = self.sub128(a, b);
+                if signed {
+                    let sa = self.sign128(a);
+                    let sb = self.sign128(b);
+                    let sr = self.sign128(r);
+                    let diff_sign = self.temp(Type::Bool);
+                    self.emit(Inst::Bin(diff_sign, BinOp::NotEq, sa, sb, Type::Bool));
+                    let diff = self.temp(Type::Bool);
+                    self.emit(Inst::Bin(diff, BinOp::NotEq, sr, sa, Type::Bool));
+                    let ovf = self.temp(Type::Bool);
+                    self.emit(Inst::Bin(ovf, BinOp::And, diff_sign, diff, Type::Bool));
+                    self.panic_if(ovf, "integer overflow");
+                } else {
+                    let ovf = self.cmp128(BinOp::Gt, r, a, false);
+                    self.panic_if(ovf, "integer overflow");
+                }
+                (self.box128(r.0, r.1, ty.clone()), ty)
+            }
+            BinOp::Mul => {
+                let r = self.mul128(a, b);
+                // Overflow check: r / a != b (a != 0), plus
+                // the min * -1 corner the division cannot see.
+                let zero = self.const_int(0);
+                let a_zero = self.cmp128(BinOp::Eq, a, (zero, zero), false);
+                let check_l = self.label("i128_mul_check");
+                let done_l = self.label("i128_mul_done");
+                self.emit(Inst::BrCond(a_zero, done_l.clone(), check_l.clone()));
+                self.emit(Inst::Label(check_l));
+                let (q, _) = self.divmod128(r, a, signed);
+                let bad = self.cmp128(BinOp::NotEq, q, b, false);
+                self.panic_if(bad, "integer overflow");
+                if signed {
+                    let neg_one = self.const_int(-1);
+                    let a_neg_one = self.cmp128(BinOp::Eq, a, (neg_one, neg_one), false);
+                    let b_min = {
+                        let z = self.const_int(0);
+                        let min_hi = self.const_int(i64::MIN);
+                        self.cmp128(BinOp::Eq, b, (z, min_hi), false)
+                    };
+                    let corner = self.temp(Type::Bool);
+                    self.emit(Inst::Bin(corner, BinOp::And, a_neg_one, b_min, Type::Bool));
+                    self.panic_if(corner, "integer overflow");
+                }
+                self.emit(Inst::Br(done_l.clone()));
+                self.emit(Inst::Label(done_l));
+                (self.box128(r.0, r.1, ty.clone()), ty)
+            }
+            BinOp::Div | BinOp::Mod => {
+                if signed && op == BinOp::Div {
+                    let z = self.const_int(0);
+                    let min_hi = self.const_int(i64::MIN);
+                    let a_min = self.cmp128(BinOp::Eq, a, (z, min_hi), false);
+                    let neg_one = self.const_int(-1);
+                    let b_neg_one = self.cmp128(BinOp::Eq, b, (neg_one, neg_one), false);
+                    let corner = self.temp(Type::Bool);
+                    self.emit(Inst::Bin(corner, BinOp::And, a_min, b_neg_one, Type::Bool));
+                    self.panic_if(corner, "integer overflow");
+                }
+                let (q, r) = self.divmod128(a, b, signed);
+                let v = if op == BinOp::Div { q } else { r };
+                (self.box128(v.0, v.1, ty.clone()), ty)
+            }
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                let lo = self.wbin(op, a.0, b.0);
+                let hi = self.wbin(op, a.1, b.1);
+                (self.box128(lo, hi, ty.clone()), ty)
+            }
+            BinOp::Shl | BinOp::Shr => {
+                // Shift count is the low word of the right
+                // operand (same-type operands); counts
+                // outside 0..128 panic like other shifts.
+                let count = b.0;
+                let too_big = self.cmp64_c(BinOp::Ge, count, 128, false);
+                self.panic_if(too_big, "shift overflow");
+                let lo_id = self.new_local(Type::UInt64);
+                let hi_id = self.new_local(Type::UInt64);
+                let big = self.cmp64_c(BinOp::Ge, count, 64, false);
+                let big_l = self.label("i128_shift_big");
+                let small_l = self.label("i128_shift_small");
+                let end_l = self.label("i128_shift_end");
+                self.emit(Inst::BrCond(big, big_l.clone(), small_l.clone()));
+                self.emit(Inst::Label(big_l));
+                let count64 = self.wbin_c(BinOp::Sub, count, 64);
+                if op == BinOp::Shl {
+                    let hi = self.wbin(BinOp::Shl, a.0, count64);
+                    let zero = self.const_int(0);
+                    self.emit(Inst::StoreLocal(lo_id, zero));
+                    self.emit(Inst::StoreLocal(hi_id, hi));
+                } else {
+                    // Arithmetic for Int128, logical for UInt128.
+                    let hi_shifted = if signed {
+                        let t = self.temp(Type::Int);
+                        self.emit(Inst::Bin(t, BinOp::Shr, a.1, count64, Type::Int));
+                        t
+                    } else {
+                        self.wbin(BinOp::Shr, a.1, count64)
+                    };
+                    let fill = if signed {
+                        let t = self.temp(Type::Int);
+                        let c63 = self.const_int(63);
+                        self.emit(Inst::Bin(t, BinOp::Shr, a.1, c63, Type::Int));
+                        t
+                    } else {
+                        self.const_int(0)
+                    };
+                    self.emit(Inst::StoreLocal(lo_id, hi_shifted));
+                    self.emit(Inst::StoreLocal(hi_id, fill));
+                }
+                self.emit(Inst::Br(end_l.clone()));
+                self.emit(Inst::Label(small_l));
+                if op == BinOp::Shl {
+                    let lo = self.wbin(BinOp::Shl, a.0, count);
+                    let hi_shift = self.wbin(BinOp::Shl, a.1, count);
+                    // bits crossing from lo into hi; count==0
+                    // would shift by 64, so guard it.
+                    let cross_id = self.new_local(Type::UInt64);
+                    let zero = self.const_int(0);
+                    self.emit(Inst::StoreLocal(cross_id, zero));
+                    let nonzero = self.cmp64_c(BinOp::Gt, count, 0, false);
+                    let cross_l = self.label("i128_shift_cross");
+                    let cross_end = self.label("i128_shift_cross_end");
+                    self.emit(Inst::BrCond(nonzero, cross_l.clone(), cross_end.clone()));
+                    self.emit(Inst::Label(cross_l));
+                    let shift_back = {
+                        let c64 = self.const_int(64);
+                        self.wbin(BinOp::Sub, c64, count)
+                    };
+                    let cross = self.wbin(BinOp::Shr, a.0, shift_back);
+                    self.emit(Inst::StoreLocal(cross_id, cross));
+                    self.emit(Inst::Br(cross_end.clone()));
+                    self.emit(Inst::Label(cross_end));
+                    let cross = self.temp(Type::UInt64);
+                    self.emit(Inst::LoadLocal(cross, cross_id));
+                    let hi = self.wbin(BinOp::BitOr, hi_shift, cross);
+                    self.emit(Inst::StoreLocal(lo_id, lo));
+                    self.emit(Inst::StoreLocal(hi_id, hi));
+                } else {
+                    let hi = if signed {
+                        let t = self.temp(Type::Int);
+                        self.emit(Inst::Bin(t, BinOp::Shr, a.1, count, Type::Int));
+                        t
+                    } else {
+                        self.wbin(BinOp::Shr, a.1, count)
+                    };
+                    let lo_shift = self.wbin(BinOp::Shr, a.0, count);
+                    let cross_id = self.new_local(Type::UInt64);
+                    let zero = self.const_int(0);
+                    self.emit(Inst::StoreLocal(cross_id, zero));
+                    let nonzero = self.cmp64_c(BinOp::Gt, count, 0, false);
+                    let cross_l = self.label("i128_shift_cross");
+                    let cross_end = self.label("i128_shift_cross_end");
+                    self.emit(Inst::BrCond(nonzero, cross_l.clone(), cross_end.clone()));
+                    self.emit(Inst::Label(cross_l));
+                    let shift_back = {
+                        let c64 = self.const_int(64);
+                        self.wbin(BinOp::Sub, c64, count)
+                    };
+                    let cross = self.wbin(BinOp::Shl, a.1, shift_back);
+                    self.emit(Inst::StoreLocal(cross_id, cross));
+                    self.emit(Inst::Br(cross_end.clone()));
+                    self.emit(Inst::Label(cross_end));
+                    let cross = self.temp(Type::UInt64);
+                    self.emit(Inst::LoadLocal(cross, cross_id));
+                    let lo = self.wbin(BinOp::BitOr, lo_shift, cross);
+                    self.emit(Inst::StoreLocal(lo_id, lo));
+                    self.emit(Inst::StoreLocal(hi_id, hi));
+                }
+                self.emit(Inst::Br(end_l.clone()));
+                self.emit(Inst::Label(end_l));
+                let lo = self.temp(Type::UInt64);
+                self.emit(Inst::LoadLocal(lo, lo_id));
+                let hi = self.temp(Type::UInt64);
+                self.emit(Inst::LoadLocal(hi, hi_id));
+                (self.box128(lo, hi, ty.clone()), ty)
+            }
+            _ => {
+                let zero = self.const_int(0);
+                (self.box128(zero, zero, ty.clone()), ty)
+            }
+        }
+    }
+    fn i128_to_string(&mut self, v: Temp, signed: bool) -> Temp {
+        let parts = self.unbox128(v);
+        let zero = self.const_int(0);
+        let is_neg = if signed {
+            self.cmp64(BinOp::Lt, parts.1, zero, true)
+        } else {
+            self.const_bool(false)
+        };
+        let abs = self.abs128_cond(parts, is_neg);
+        let cur_lo = self.new_local(Type::UInt64);
+        let cur_hi = self.new_local(Type::UInt64);
+        self.emit(Inst::StoreLocal(cur_lo, abs.0));
+        self.emit(Inst::StoreLocal(cur_hi, abs.1));
+        let out_id = self.new_local(Type::Str);
+        let empty = self.temp(Type::Str);
+        self.emit(Inst::ConstStr(empty, String::new()));
+        self.emit(Inst::StoreLocal(out_id, empty));
+        let loop_l = self.label("i128_str_loop");
+        let end_l = self.label("i128_str_end");
+        self.emit(Inst::Br(loop_l.clone()));
+        self.emit(Inst::Label(loop_l.clone()));
+        let cl = self.temp(Type::UInt64);
+        self.emit(Inst::LoadLocal(cl, cur_lo));
+        let ch = self.temp(Type::UInt64);
+        self.emit(Inst::LoadLocal(ch, cur_hi));
+        let ten = self.const_int(10);
+        let (q, r) = self.divmod128u((cl, ch), (ten, zero));
+        let digit = self.wbin_c(BinOp::Add, r.0, 48);
+        let digit_str = self.temp(Type::Str);
+        self.emit(Inst::RtCall(
+            digit_str,
+            "yev_rt_char_string",
+            vec![digit],
+            Type::Str,
+        ));
+        let cur_out = self.temp(Type::Str);
+        self.emit(Inst::LoadLocal(cur_out, out_id));
+        let joined = self.temp(Type::Str);
+        self.emit(Inst::RtCall(
+            joined,
+            "yev_rt_string_concat",
+            vec![digit_str, cur_out],
+            Type::Str,
+        ));
+        self.emit(Inst::StoreLocal(out_id, joined));
+        self.emit(Inst::StoreLocal(cur_lo, q.0));
+        self.emit(Inst::StoreLocal(cur_hi, q.1));
+        let q_zero = self.cmp128(BinOp::Eq, q, (zero, zero), false);
+        self.emit(Inst::BrCond(q_zero, end_l.clone(), loop_l.clone()));
+        self.emit(Inst::Label(end_l));
+        let result_id = self.new_local(Type::Str);
+        let body = self.temp(Type::Str);
+        self.emit(Inst::LoadLocal(body, out_id));
+        self.emit(Inst::StoreLocal(result_id, body));
+        let neg_l = self.label("i128_str_neg");
+        let done_l = self.label("i128_str_done");
+        self.emit(Inst::BrCond(is_neg, neg_l.clone(), done_l.clone()));
+        self.emit(Inst::Label(neg_l));
+        let minus = self.temp(Type::Str);
+        self.emit(Inst::ConstStr(minus, "-".to_string()));
+        let with_minus = self.temp(Type::Str);
+        self.emit(Inst::RtCall(
+            with_minus,
+            "yev_rt_string_concat",
+            vec![minus, body],
+            Type::Str,
+        ));
+        self.emit(Inst::StoreLocal(result_id, with_minus));
+        self.emit(Inst::Br(done_l.clone()));
+        self.emit(Inst::Label(done_l));
+        let out = self.temp(Type::Str);
+        self.emit(Inst::LoadLocal(out, result_id));
+        out
+    }
+    fn f16_to_float(&mut self, bits: Temp) -> Temp {
+        // Widen binary16 to Float via runtime-free bit
+        // construction: use Convert Float32 path after
+        // building f32 bits in an Int, then bit-cast via
+        // runtime helper is unavailable, so compute with
+        // Float arithmetic on sign/exp/frac fields.
+        let sign_bit = self.wbin_c(BinOp::Shr, bits, 15);
+        let exp = {
+            let shifted = self.wbin_c(BinOp::Shr, bits, 10);
+            self.wbin_c(BinOp::BitAnd, shifted, 31)
+        };
+        let frac = self.wbin_c(BinOp::BitAnd, bits, 1023);
+        let exp_f = self.temp(Type::Float);
+        self.emit(Inst::Convert(exp_f, exp, Type::UInt64, Type::Float));
+        let frac_f = self.temp(Type::Float);
+        self.emit(Inst::Convert(frac_f, frac, Type::UInt64, Type::Float));
+        let sign_f = self.temp(Type::Float);
+        self.emit(Inst::Convert(sign_f, sign_bit, Type::UInt64, Type::Float));
+        // magnitude via locals and branches on exp class
+        let mag_id = self.new_local(Type::Float);
+        let zero_f = self.temp(Type::Float);
+        self.emit(Inst::ConstFloat(zero_f, 0.0));
+        self.emit(Inst::StoreLocal(mag_id, zero_f));
+        let is_zero_exp = self.cmp64_c(BinOp::Eq, exp, 0, false);
+        let is_inf_exp = self.cmp64_c(BinOp::Eq, exp, 31, false);
+        let sub_l = self.label("f16_sub");
+        let check_inf_l = self.label("f16_check_inf");
+        let inf_l = self.label("f16_inf");
+        let normal_l = self.label("f16_normal");
+        let end_l = self.label("f16_end");
+        self.emit(Inst::BrCond(
+            is_zero_exp,
+            sub_l.clone(),
+            check_inf_l.clone(),
+        ));
+        self.emit(Inst::Label(sub_l));
+        // frac/1024 * 2^-14
+        let m = self.temp(Type::Float);
+        let c1024 = self.temp(Type::Float);
+        self.emit(Inst::ConstFloat(c1024, 1024.0));
+        self.emit(Inst::Bin(m, BinOp::Div, frac_f, c1024, Type::Float));
+        let scale = self.temp(Type::Float);
+        self.emit(Inst::ConstFloat(scale, f64::powi(2.0, -14)));
+        let v = self.temp(Type::Float);
+        self.emit(Inst::Bin(v, BinOp::Mul, m, scale, Type::Float));
+        self.emit(Inst::StoreLocal(mag_id, v));
+        self.emit(Inst::Br(end_l.clone()));
+        self.emit(Inst::Label(check_inf_l));
+        self.emit(Inst::BrCond(is_inf_exp, inf_l.clone(), normal_l.clone()));
+        self.emit(Inst::Label(inf_l));
+        let frac_zero = self.cmp64_c(BinOp::Eq, frac, 0, false);
+        let inf_only_l = self.label("f16_inf_only");
+        let nan_l = self.label("f16_nan");
+        let inf_end_l = self.label("f16_inf_end");
+        self.emit(Inst::BrCond(frac_zero, inf_only_l.clone(), nan_l.clone()));
+        self.emit(Inst::Label(inf_only_l));
+        let inf = self.temp(Type::Float);
+        self.emit(Inst::ConstFloat(inf, f64::INFINITY));
+        self.emit(Inst::StoreLocal(mag_id, inf));
+        self.emit(Inst::Br(inf_end_l.clone()));
+        self.emit(Inst::Label(nan_l));
+        let nan = self.temp(Type::Float);
+        self.emit(Inst::ConstFloat(nan, f64::NAN));
+        self.emit(Inst::StoreLocal(mag_id, nan));
+        self.emit(Inst::Br(inf_end_l.clone()));
+        self.emit(Inst::Label(inf_end_l));
+        self.emit(Inst::Br(end_l.clone()));
+        self.emit(Inst::Label(normal_l));
+        // (1+frac/1024) * 2^(exp-15): loop multiply/divide
+        let mant = self.temp(Type::Float);
+        let c1024b = self.temp(Type::Float);
+        self.emit(Inst::ConstFloat(c1024b, 1024.0));
+        let frac_part = self.temp(Type::Float);
+        self.emit(Inst::Bin(
+            frac_part,
+            BinOp::Div,
+            frac_f,
+            c1024b,
+            Type::Float,
+        ));
+        let one_f = self.temp(Type::Float);
+        self.emit(Inst::ConstFloat(one_f, 1.0));
+        self.emit(Inst::Bin(mant, BinOp::Add, one_f, frac_part, Type::Float));
+        let val_id = self.new_local(Type::Float);
+        self.emit(Inst::StoreLocal(val_id, mant));
+        let e_id = self.new_local(Type::Int);
+        let e_start = self.wbin_c(BinOp::Sub, exp, 15);
+        self.emit(Inst::StoreLocal(e_id, e_start));
+        let loop_l = self.label("f16_pow_loop");
+        let up_l = self.label("f16_pow_up");
+        let down_l = self.label("f16_pow_down");
+        let pow_end_l = self.label("f16_pow_end");
+        self.emit(Inst::Br(loop_l.clone()));
+        self.emit(Inst::Label(loop_l.clone()));
+        let e = self.temp(Type::Int);
+        self.emit(Inst::LoadLocal(e, e_id));
+        let e_pos = self.cmp64_c(BinOp::Gt, e, 0, true);
+        let e_neg = self.cmp64_c(BinOp::Lt, e, 0, true);
+        self.emit(Inst::BrCond(e_pos, up_l.clone(), down_l.clone()));
+        self.emit(Inst::Label(up_l));
+        let cur = self.temp(Type::Float);
+        self.emit(Inst::LoadLocal(cur, val_id));
+        let two = self.temp(Type::Float);
+        self.emit(Inst::ConstFloat(two, 2.0));
+        let doubled = self.temp(Type::Float);
+        self.emit(Inst::Bin(doubled, BinOp::Mul, cur, two, Type::Float));
+        self.emit(Inst::StoreLocal(val_id, doubled));
+        let e_dec = self.wbin_c(BinOp::Sub, e, 1);
+        self.emit(Inst::StoreLocal(e_id, e_dec));
+        self.emit(Inst::Br(loop_l.clone()));
+        self.emit(Inst::Label(down_l));
+        let halve_l = self.label("f16_pow_halve");
+        self.emit(Inst::BrCond(e_neg, halve_l.clone(), pow_end_l.clone()));
+        self.emit(Inst::Label(halve_l));
+        let cur2 = self.temp(Type::Float);
+        self.emit(Inst::LoadLocal(cur2, val_id));
+        let half = self.temp(Type::Float);
+        self.emit(Inst::ConstFloat(half, 0.5));
+        let halved = self.temp(Type::Float);
+        self.emit(Inst::Bin(halved, BinOp::Mul, cur2, half, Type::Float));
+        self.emit(Inst::StoreLocal(val_id, halved));
+        let e_inc = self.wbin_c(BinOp::Add, e, 1);
+        self.emit(Inst::StoreLocal(e_id, e_inc));
+        self.emit(Inst::Br(loop_l.clone()));
+        self.emit(Inst::Label(pow_end_l));
+        let val = self.temp(Type::Float);
+        self.emit(Inst::LoadLocal(val, val_id));
+        self.emit(Inst::StoreLocal(mag_id, val));
+        self.emit(Inst::Br(end_l.clone()));
+        self.emit(Inst::Label(end_l));
+        let magnitude = self.temp(Type::Float);
+        self.emit(Inst::LoadLocal(magnitude, mag_id));
+        // apply sign: magnitude * (1 - 2*sign)
+        let two_f = self.temp(Type::Float);
+        self.emit(Inst::ConstFloat(two_f, 2.0));
+        let twice_sign = self.temp(Type::Float);
+        self.emit(Inst::Bin(
+            twice_sign,
+            BinOp::Mul,
+            two_f,
+            sign_f,
+            Type::Float,
+        ));
+        let one_fb = self.temp(Type::Float);
+        self.emit(Inst::ConstFloat(one_fb, 1.0));
+        let factor = self.temp(Type::Float);
+        self.emit(Inst::Bin(
+            factor,
+            BinOp::Sub,
+            one_fb,
+            twice_sign,
+            Type::Float,
+        ));
+        let out = self.temp(Type::Float);
+        self.emit(Inst::Bin(out, BinOp::Mul, magnitude, factor, Type::Float));
+        out
+    }
+
+    fn round_ties_even_int(&mut self, v: Temp) -> Temp {
+        // v >= 0 Float; returns Int rounded ties-to-even.
+        let trunc = self.temp(Type::Int);
+        self.emit(Inst::Convert(trunc, v, Type::Float, Type::Int));
+        let trunc_f = self.temp(Type::Float);
+        self.emit(Inst::Convert(trunc_f, trunc, Type::Int, Type::Float));
+        let frac = self.temp(Type::Float);
+        self.emit(Inst::Bin(frac, BinOp::Sub, v, trunc_f, Type::Float));
+        let half = self.temp(Type::Float);
+        self.emit(Inst::ConstFloat(half, 0.5));
+        let gt = self.temp(Type::Bool);
+        self.emit(Inst::Bin(gt, BinOp::Gt, frac, half, Type::Float));
+        let eq = self.temp(Type::Bool);
+        self.emit(Inst::Bin(eq, BinOp::Eq, frac, half, Type::Float));
+        let odd_bit = self.wbin_c(BinOp::BitAnd, trunc, 1);
+        let is_odd = self.cmp64_c(BinOp::Eq, odd_bit, 1, false);
+        let tie_up = self.temp(Type::Bool);
+        self.emit(Inst::Bin(tie_up, BinOp::And, eq, is_odd, Type::Bool));
+        let up = self.temp(Type::Bool);
+        self.emit(Inst::Bin(up, BinOp::Or, gt, tie_up, Type::Bool));
+        self.wbin(BinOp::Add, trunc, up)
+    }
+    fn float_to_f16(&mut self, v: Temp) -> Temp {
+        let result_id = self.new_local(Type::Int);
+        let zero = self.const_int(0);
+        self.emit(Inst::StoreLocal(result_id, zero));
+        let end_l = self.label("f16_from_end");
+        // NaN
+        let is_nan = self.temp(Type::Bool);
+        self.emit(Inst::Bin(is_nan, BinOp::NotEq, v, v, Type::Float));
+        let nan_l = self.label("f16_from_nan");
+        let not_nan_l = self.label("f16_from_not_nan");
+        self.emit(Inst::BrCond(is_nan, nan_l.clone(), not_nan_l.clone()));
+        self.emit(Inst::Label(nan_l));
+        let nan_bits = self.const_int(0x7e00);
+        self.emit(Inst::StoreLocal(result_id, nan_bits));
+        self.emit(Inst::Br(end_l.clone()));
+        self.emit(Inst::Label(not_nan_l));
+        let zero_f = self.temp(Type::Float);
+        self.emit(Inst::ConstFloat(zero_f, 0.0));
+        let is_neg = self.temp(Type::Bool);
+        self.emit(Inst::Bin(is_neg, BinOp::Lt, v, zero_f, Type::Float));
+        // -0.0 sign: 1/v < 0
+        let one_f = self.temp(Type::Float);
+        self.emit(Inst::ConstFloat(one_f, 1.0));
+        let recip = self.temp(Type::Float);
+        self.emit(Inst::Bin(recip, BinOp::Div, one_f, v, Type::Float));
+        let recip_neg = self.temp(Type::Bool);
+        self.emit(Inst::Bin(recip_neg, BinOp::Lt, recip, zero_f, Type::Float));
+        let sign_bool = self.temp(Type::Bool);
+        self.emit(Inst::Bin(
+            sign_bool,
+            BinOp::Or,
+            is_neg,
+            recip_neg,
+            Type::Bool,
+        ));
+        let sign_bits = self.wbin_c(BinOp::Shl, sign_bool, 15);
+        let neg_one_f = self.temp(Type::Float);
+        self.emit(Inst::ConstFloat(neg_one_f, -1.0));
+        let neg_v = self.temp(Type::Float);
+        self.emit(Inst::Bin(neg_v, BinOp::Mul, v, neg_one_f, Type::Float));
+        let abs_id = self.new_local(Type::Float);
+        self.emit(Inst::StoreLocal(abs_id, v));
+        let abs_neg_l = self.label("f16_abs_neg");
+        let abs_end_l = self.label("f16_abs_end");
+        self.emit(Inst::BrCond(is_neg, abs_neg_l.clone(), abs_end_l.clone()));
+        self.emit(Inst::Label(abs_neg_l));
+        self.emit(Inst::StoreLocal(abs_id, neg_v));
+        self.emit(Inst::Br(abs_end_l.clone()));
+        self.emit(Inst::Label(abs_end_l));
+        let abs_v = self.temp(Type::Float);
+        self.emit(Inst::LoadLocal(abs_v, abs_id));
+        // inf / overflow threshold
+        let limit = self.temp(Type::Float);
+        self.emit(Inst::ConstFloat(limit, 65520.0));
+        let too_big = self.temp(Type::Bool);
+        self.emit(Inst::Bin(too_big, BinOp::Ge, abs_v, limit, Type::Float));
+        let big_l = self.label("f16_from_big");
+        let small_l = self.label("f16_from_small");
+        self.emit(Inst::BrCond(too_big, big_l.clone(), small_l.clone()));
+        self.emit(Inst::Label(big_l));
+        let inf_bits = self.wbin_c(BinOp::BitOr, sign_bits, 0x7c00);
+        self.emit(Inst::StoreLocal(result_id, inf_bits));
+        self.emit(Inst::Br(end_l.clone()));
+        self.emit(Inst::Label(small_l));
+        let is_zero = self.temp(Type::Bool);
+        self.emit(Inst::Bin(is_zero, BinOp::Eq, abs_v, zero_f, Type::Float));
+        let zero_l = self.label("f16_from_zero");
+        let norm_l = self.label("f16_from_norm");
+        self.emit(Inst::BrCond(is_zero, zero_l.clone(), norm_l.clone()));
+        self.emit(Inst::Label(zero_l));
+        self.emit(Inst::StoreLocal(result_id, sign_bits));
+        self.emit(Inst::Br(end_l.clone()));
+        self.emit(Inst::Label(norm_l));
+        // normalize a into [1,2), tracking exp
+        let a_id = self.new_local(Type::Float);
+        self.emit(Inst::StoreLocal(a_id, abs_v));
+        let exp_id = self.new_local(Type::Int);
+        self.emit(Inst::StoreLocal(exp_id, zero));
+        let up_loop = self.label("f16_norm_up");
+        let up_body = self.label("f16_norm_up_body");
+        let down_loop = self.label("f16_norm_down");
+        let down_body = self.label("f16_norm_down_body");
+        let norm_done = self.label("f16_norm_done");
+        self.emit(Inst::Br(up_loop.clone()));
+        self.emit(Inst::Label(up_loop.clone()));
+        let a1 = self.temp(Type::Float);
+        self.emit(Inst::LoadLocal(a1, a_id));
+        let two_f = self.temp(Type::Float);
+        self.emit(Inst::ConstFloat(two_f, 2.0));
+        let ge_two = self.temp(Type::Bool);
+        self.emit(Inst::Bin(ge_two, BinOp::Ge, a1, two_f, Type::Float));
+        self.emit(Inst::BrCond(ge_two, up_body.clone(), down_loop.clone()));
+        self.emit(Inst::Label(up_body));
+        let half_f = self.temp(Type::Float);
+        self.emit(Inst::ConstFloat(half_f, 0.5));
+        let a_halved = self.temp(Type::Float);
+        self.emit(Inst::Bin(a_halved, BinOp::Mul, a1, half_f, Type::Float));
+        self.emit(Inst::StoreLocal(a_id, a_halved));
+        let e1 = self.temp(Type::Int);
+        self.emit(Inst::LoadLocal(e1, exp_id));
+        let e1_inc = self.wbin_c(BinOp::Add, e1, 1);
+        self.emit(Inst::StoreLocal(exp_id, e1_inc));
+        self.emit(Inst::Br(up_loop.clone()));
+        self.emit(Inst::Label(down_loop.clone()));
+        let a2 = self.temp(Type::Float);
+        self.emit(Inst::LoadLocal(a2, a_id));
+        let lt_one = self.temp(Type::Bool);
+        self.emit(Inst::Bin(lt_one, BinOp::Lt, a2, one_f, Type::Float));
+        self.emit(Inst::BrCond(lt_one, down_body.clone(), norm_done.clone()));
+        self.emit(Inst::Label(down_body));
+        let a_doubled = self.temp(Type::Float);
+        self.emit(Inst::Bin(a_doubled, BinOp::Mul, a2, two_f, Type::Float));
+        self.emit(Inst::StoreLocal(a_id, a_doubled));
+        let e2 = self.temp(Type::Int);
+        self.emit(Inst::LoadLocal(e2, exp_id));
+        let e2_dec = self.wbin_c(BinOp::Sub, e2, 1);
+        self.emit(Inst::StoreLocal(exp_id, e2_dec));
+        self.emit(Inst::Br(down_loop.clone()));
+        self.emit(Inst::Label(norm_done));
+        let exp_v = self.temp(Type::Int);
+        self.emit(Inst::LoadLocal(exp_v, exp_id));
+        let a_v = self.temp(Type::Float);
+        self.emit(Inst::LoadLocal(a_v, a_id));
+        let subnormal = self.cmp64_c(BinOp::Lt, exp_v, -14, true);
+        let sub_l = self.label("f16_from_sub");
+        let normal_l = self.label("f16_from_normal");
+        self.emit(Inst::BrCond(subnormal, sub_l.clone(), normal_l.clone()));
+        self.emit(Inst::Label(sub_l));
+        let scale = self.temp(Type::Float);
+        self.emit(Inst::ConstFloat(scale, 16777216.0));
+        let scaled = self.temp(Type::Float);
+        self.emit(Inst::Bin(scaled, BinOp::Mul, abs_v, scale, Type::Float));
+        let m = self.round_ties_even_int(scaled);
+        let bits = self.wbin(BinOp::BitOr, sign_bits, m);
+        self.emit(Inst::StoreLocal(result_id, bits));
+        self.emit(Inst::Br(end_l.clone()));
+        self.emit(Inst::Label(normal_l));
+        let mant_frac = {
+            let diff = self.temp(Type::Float);
+            self.emit(Inst::Bin(diff, BinOp::Sub, a_v, one_f, Type::Float));
+            let c = self.temp(Type::Float);
+            self.emit(Inst::ConstFloat(c, 1024.0));
+            let scaled = self.temp(Type::Float);
+            self.emit(Inst::Bin(scaled, BinOp::Mul, diff, c, Type::Float));
+            self.round_ties_even_int(scaled)
+        };
+        // mantissa may round up to 1024
+        let mant_id = self.new_local(Type::Int);
+        self.emit(Inst::StoreLocal(mant_id, mant_frac));
+        let exp2_id = self.new_local(Type::Int);
+        self.emit(Inst::StoreLocal(exp2_id, exp_v));
+        let carry = self.cmp64_c(BinOp::Eq, mant_frac, 1024, false);
+        let carry_l = self.label("f16_mant_carry");
+        let carry_end = self.label("f16_mant_carry_end");
+        self.emit(Inst::BrCond(carry, carry_l.clone(), carry_end.clone()));
+        self.emit(Inst::Label(carry_l));
+        self.emit(Inst::StoreLocal(mant_id, zero));
+        let exp_inc = self.wbin_c(BinOp::Add, exp_v, 1);
+        self.emit(Inst::StoreLocal(exp2_id, exp_inc));
+        self.emit(Inst::Br(carry_end.clone()));
+        self.emit(Inst::Label(carry_end));
+        let exp_final = self.temp(Type::Int);
+        self.emit(Inst::LoadLocal(exp_final, exp2_id));
+        let mant_final = self.temp(Type::Int);
+        self.emit(Inst::LoadLocal(mant_final, mant_id));
+        let overflow = self.cmp64_c(BinOp::Gt, exp_final, 15, true);
+        let ovf_l = self.label("f16_from_ovf");
+        let ok_l = self.label("f16_from_ok");
+        self.emit(Inst::BrCond(overflow, ovf_l.clone(), ok_l.clone()));
+        self.emit(Inst::Label(ovf_l));
+        let inf2 = self.wbin_c(BinOp::BitOr, sign_bits, 0x7c00);
+        self.emit(Inst::StoreLocal(result_id, inf2));
+        self.emit(Inst::Br(end_l.clone()));
+        self.emit(Inst::Label(ok_l));
+        let biased = self.wbin_c(BinOp::Add, exp_final, 15);
+        let exp_bits = self.wbin_c(BinOp::Shl, biased, 10);
+        let bits0 = self.wbin(BinOp::BitOr, sign_bits, exp_bits);
+        let bits = self.wbin(BinOp::BitOr, bits0, mant_final);
+        self.emit(Inst::StoreLocal(result_id, bits));
+        self.emit(Inst::Br(end_l.clone()));
+        self.emit(Inst::Label(end_l));
+        let out = self.temp(Type::Float16);
+        self.emit(Inst::LoadLocal(out, result_id));
+        out
+    }
+    fn f16_binary(&mut self, op: BinOp, lt: Temp, rt: Temp) -> (Temp, Type) {
+        let lf = self.f16_to_float(lt);
+        let rf = self.f16_to_float(rt);
+        match op {
+            BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let t = self.temp(Type::Bool);
+                self.emit(Inst::Bin(t, op, lf, rf, Type::Float));
+                (t, Type::Bool)
+            }
+            _ => {
+                let r = self.temp(Type::Float);
+                self.emit(Inst::Bin(r, op, lf, rf, Type::Float));
+                (self.float_to_f16(r), Type::Float16)
+            }
+        }
+    }
     fn call(
         &mut self,
         span: Span,
@@ -4896,10 +7580,39 @@ impl<'a> Lower<'a> {
                 return (t, sig.ret);
             }
         }
+        if let ExprKind::Name(name) = &callee.kind {
+            if name == "super" && self.lookup("super").is_none() {
+                return self.super_call(args);
+            }
+        }
         if let ExprKind::Field(base, method) = &callee.kind {
             // The receiver is evaluated exactly once; dispatch uses
             // its actual type.
             let (base_t, base_ty) = self.expr_borrowed(base);
+            if let Type::Dyn(trait_name) = base_ty.deref_ty() {
+                let methods = self.checker.dyn_trait_methods(&trait_name);
+                if let Some(idx) = methods.iter().position(|m| m == method) {
+                    let sig = self.checker.dyn_method_sig(&trait_name, method);
+                    let (params, ret) = match sig {
+                        Some(sig) => (sig.params, sig.ret),
+                        None => (Vec::new(), Type::Error),
+                    };
+                    let fn_t = self.temp(Type::Int);
+                    self.emit(Inst::FieldLoad(fn_t, base_t, idx + 1, Type::Int));
+                    let recv_t = self.temp(Type::Int);
+                    self.emit(Inst::FieldLoad(recv_t, base_t, 0, Type::Int));
+                    let mut arg_temps = vec![recv_t];
+                    let mut arg_tys = vec![Type::Int];
+                    for (arg, pty) in args.iter().zip(params.iter().skip(1)) {
+                        let (at, aty) = self.expr(arg, Some(pty));
+                        arg_temps.push(at);
+                        arg_tys.push(aty);
+                    }
+                    let t = self.temp(ret.clone());
+                    self.emit(Inst::CallPtr(t, fn_t, arg_temps, arg_tys, ret.clone()));
+                    return (t, ret);
+                }
+            }
             let owner = match base_ty.deref_ty() {
                 Type::Named(n) => Some(n),
                 Type::Str => Some("String".to_string()),
@@ -4941,6 +7654,117 @@ impl<'a> Lower<'a> {
                         }
                     };
                     if has_self {
+                        // Overloaded inherent method: direct
+                        // call to the overload the checker
+                        // chose by argument types.
+                        if let Some(chosen) = self
+                            .checker
+                            .overload_call_keys
+                            .get(&(span.line, span.col))
+                            .cloned()
+                        {
+                            if chosen.contains("$ov") {
+                                if let Some(sig) = self.checker.fns.get(&chosen).cloned() {
+                                    let self_ty = sig.params.first().cloned().unwrap_or(Type::Unit);
+                                    self.temp_types.insert(base_t, self_ty.clone());
+                                    if !matches!(self_ty, Type::Ref(_, _))
+                                        && !self.checker.is_copy(&base_ty.deref_ty())
+                                    {
+                                        if let Some(root) = crate::checker::root_name(base) {
+                                            self.mark_moved(&root);
+                                        }
+                                    }
+                                    let mut arg_temps = vec![base_t];
+                                    for (arg, pty) in args.iter().zip(sig.params.iter().skip(1)) {
+                                        arg_temps.push(self.expr(arg, Some(pty)).0);
+                                    }
+                                    let t = self.temp(sig.ret.clone());
+                                    self.emit(Inst::Call(
+                                        t,
+                                        chosen,
+                                        arg_temps,
+                                        sig.params.clone(),
+                                        sig.ret.clone(),
+                                    ));
+                                    return (t, sig.ret);
+                                }
+                            }
+                        }
+                        // Generic method: direct call to the
+                        // instantiation recorded by the checker.
+                        let template_key = format!("{decl_owner}${method}");
+                        if self.checker.generic_fns.contains_key(&template_key) {
+                            if let Some((template, arg_tys)) = self
+                                .checker
+                                .call_instantiations
+                                .get(&(span.line, span.col, template_key.clone()))
+                                .cloned()
+                            {
+                                let concrete_tys: Vec<Type> = arg_tys
+                                    .iter()
+                                    .map(|t| crate::checker::subst_type(t, &self.subst))
+                                    .collect();
+                                let mangled = format!(
+                                    "{}${}",
+                                    template,
+                                    concrete_tys
+                                        .iter()
+                                        .map(crate::checker::type_code)
+                                        .collect::<Vec<_>>()
+                                        .join("$")
+                                );
+                                if !self.checker.fns.contains_key(&mangled) {
+                                    if let Some(tpl) =
+                                        self.checker.generic_fns.get(&template).cloned()
+                                    {
+                                        let subst: HashMap<String, Type> = tpl
+                                            .type_params
+                                            .iter()
+                                            .map(|(n, _)| n.clone())
+                                            .zip(concrete_tys.iter().cloned())
+                                            .collect();
+                                        let template_sig =
+                                            self.checker.fns.get(&template).cloned().unwrap();
+                                        let sig = crate::checker::FnSig {
+                                            params: template_sig
+                                                .params
+                                                .iter()
+                                                .map(|t| crate::checker::subst_type(t, &subst))
+                                                .collect(),
+                                            ret: crate::checker::subst_type(
+                                                &template_sig.ret,
+                                                &subst,
+                                            ),
+                                            is_async: template_sig.is_async,
+                                        };
+                                        self.checker.fns.insert(mangled.clone(), sig);
+                                        if self.checker.instantiations.len() < 512 {
+                                            self.checker.instantiations.push((
+                                                tpl,
+                                                mangled.clone(),
+                                                subst,
+                                            ));
+                                        }
+                                    }
+                                }
+                                let sig = self.checker.fns.get(&mangled).cloned().unwrap();
+                                let self_ty = sig.params.first().cloned().unwrap_or(Type::Unit);
+                                self.temp_types.insert(base_t, self_ty);
+                                let mut arg_temps = vec![base_t];
+                                for (arg, pty) in args.iter().zip(sig.params.iter().skip(1)) {
+                                    arg_temps.push(self.expr(arg, Some(pty)).0);
+                                }
+                                let t = self.temp(sig.ret.clone());
+                                self.emit(Inst::Call(
+                                    t,
+                                    mangled,
+                                    arg_temps,
+                                    sig.params.clone(),
+                                    sig.ret.clone(),
+                                ));
+                                return (t, sig.ret);
+                            }
+                        }
                         // An inherited class method lowers once,
                         // under its declaring class (so `super`
                         // inside it means the declaring class's
@@ -5008,6 +7832,49 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
+            // Builtin Char classification/conversion over
+            // the full Unicode Character Database tables
+            // in src/ucd.rs (binary search, not a
+            // major-script subset).
+            if base_ty.deref_ty() == Type::Char
+                && matches!(
+                    method.as_str(),
+                    "is_alphabetic"
+                        | "is_digit"
+                        | "is_numeric"
+                        | "is_alphanumeric"
+                        | "is_whitespace"
+                        | "is_uppercase"
+                        | "is_lowercase"
+                        | "to_uppercase"
+                        | "to_lowercase"
+                        | "code_point"
+                )
+            {
+                if method == "code_point" {
+                    return (base_t, Type::Int);
+                }
+                if method == "to_uppercase" || method == "to_lowercase" {
+                    let pairs = if method == "to_uppercase" {
+                        crate::ucd::UCD_TO_UPPER
+                    } else {
+                        crate::ucd::UCD_TO_LOWER
+                    };
+                    let result = self.ucd_case_map(base_t, pairs);
+                    return (result, Type::Char);
+                }
+                let ranges: &[(i64, i64)] = match method.as_str() {
+                    "is_alphabetic" => crate::ucd::UCD_ALPHA,
+                    "is_digit" => crate::ucd::UCD_DIGIT,
+                    "is_numeric" => crate::ucd::UCD_NUMERIC,
+                    "is_alphanumeric" => crate::ucd::UCD_ALNUM,
+                    "is_whitespace" => crate::ucd::UCD_SPACE,
+                    "is_uppercase" => crate::ucd::UCD_UPPER,
+                    _ => crate::ucd::UCD_LOWER,
+                };
+                let result = self.ucd_contains(base_t, ranges);
+                return (result, Type::Bool);
+            }
             // Builtin numeric methods (wrapping_*/saturating_*/
             // checked_*/abs/min/max/is_nan/...). User methods
             // cannot redefine these names on numeric types.
@@ -5026,6 +7893,7 @@ impl<'a> Lower<'a> {
                     match method.as_str() {
                         "send" | "try_send" => {
                             let (vt, _) = self.expr(&args[0], Some(&elem));
+                            let vt = self.copy_for_thread_boundary(vt, &elem);
                             let ty = Type::Result(Box::new(Type::Unit), Box::new(elem.clone()));
                             let rt = match (method.as_str(), &elem) {
                                 ("send", Type::Float) => "yev_rt_channel_send_float",
@@ -5079,6 +7947,7 @@ impl<'a> Lower<'a> {
                             let token_ty = Type::Named("CancelToken".to_string());
                             let (token_t, _) = self.expr(&args[0], Some(&token_ty));
                             let (vt, _) = self.expr(&args[1], Some(&elem));
+                            let vt = self.copy_for_thread_boundary(vt, &elem);
                             let ty = Type::Result(Box::new(Type::Unit), Box::new(elem.clone()));
                             let t = self.channel_send_cancellable(base_t, token_t, vt, &elem);
                             return (t, ty);
@@ -5266,6 +8135,19 @@ impl<'a> Lower<'a> {
                     ));
                     return (t, Type::Str);
                 }
+                "is_done" if matches!(base_ty.deref_ty(), Type::Named(ref n) if n.starts_with("Task$")) =>
+                {
+                    let handle_t = self.temp(Type::Int);
+                    self.emit(Inst::FieldLoad(handle_t, base_t, 0, Type::Int));
+                    let t = self.temp(Type::Bool);
+                    self.emit(Inst::RtCall(
+                        t,
+                        "yev_rt_task_done",
+                        vec![handle_t],
+                        Type::Bool,
+                    ));
+                    return (t, Type::Bool);
+                }
                 "join" => {
                     let owner_name = match base_ty.deref_ty() {
                         Type::Named(n) => n,
@@ -5291,7 +8173,7 @@ impl<'a> Lower<'a> {
                 }
                 "pop" | "get" | "remove" => {
                     let elem = match base_ty.deref_ty() {
-                        Type::List(e) => *e,
+                        Type::List(e) | Type::Array(e, _) => *e,
                         _ => Type::Int,
                     };
                     let ty = Type::Option(Box::new(elem));
@@ -5334,9 +8216,9 @@ impl<'a> Lower<'a> {
                     ));
                     return (t, Type::Unit);
                 }
-                "contains" if matches!(base_ty.deref_ty(), Type::List(_)) => {
+                "contains" if matches!(base_ty.deref_ty(), Type::List(_) | Type::Array(_, _)) => {
                     let elem = match base_ty.deref_ty() {
-                        Type::List(e) => *e,
+                        Type::List(e) | Type::Array(e, _) => *e,
                         _ => Type::Int,
                     };
                     let vt = self.expr_borrowed(&args[0]).0;
@@ -5440,12 +8322,17 @@ impl<'a> Lower<'a> {
                     return (t, *ret);
                 }
             }
-            if self.checker.generic_fns.contains_key(name) {
+            if self.checker.generic_fns.contains_key(name)
+                && !self
+                    .checker
+                    .overload_call_keys
+                    .contains_key(&(span.line, span.col))
+            {
                 return self.generic_call(span, name, args);
             }
             match name.as_str() {
-                "class_name" => {
-                    return self.class_name_builtin(args);
+                "class_name" | "class_parent_name" | "class_ancestors" => {
+                    return self.class_name_builtin(args, name);
                 }
                 "to_string" => {
                     let (at, aty) = self.expr_borrowed(&args[0]);
@@ -5459,6 +8346,21 @@ impl<'a> Lower<'a> {
                     } else {
                         at
                     };
+                    if aty == Type::Int128 || aty == Type::UInt128 {
+                        let t = self.i128_to_string(at, aty == Type::Int128);
+                        return (t, Type::Str);
+                    }
+                    if aty == Type::Float16 {
+                        let f = self.f16_to_float(at);
+                        let t = self.temp(Type::Str);
+                        self.emit(Inst::RtCall(
+                            t,
+                            "yev_rt_float_to_string",
+                            vec![f],
+                            Type::Str,
+                        ));
+                        return (t, Type::Str);
+                    }
                     let rt = match aty {
                         Type::UInt64 => "yev_rt_uint_to_string",
                         Type::Float | Type::Float32 => "yev_rt_float_to_string",
@@ -5476,7 +8378,11 @@ impl<'a> Lower<'a> {
                     let to_stderr = name.starts_with('e');
                     let (at, aty) = self.expr_borrowed(&args[0]);
                     let aty = aty.deref_ty();
-                    let at = if aty == Type::Float32 {
+                    let at = if aty == Type::Int128 || aty == Type::UInt128 {
+                        self.i128_to_string(at, aty == Type::Int128)
+                    } else if aty == Type::Float16 {
+                        self.f16_to_float(at)
+                    } else if aty == Type::Float32 {
                         let w = self.temp(Type::Float);
                         self.emit(Inst::Convert(w, at, Type::Float32, Type::Float));
                         w
@@ -5490,6 +8396,10 @@ impl<'a> Lower<'a> {
                     let nl = self.temp(Type::Bool);
                     self.emit(Inst::ConstBool(nl, newline));
                     let rt = match (&aty, to_stderr) {
+                        (Type::Int128 | Type::UInt128, false) => "yev_rt_print_string",
+                        (Type::Int128 | Type::UInt128, true) => "yev_rt_eprint_string",
+                        (Type::Float16, false) => "yev_rt_print_float",
+                        (Type::Float16, true) => "yev_rt_eprint_float",
                         (Type::UInt64, false) => "yev_rt_print_uint",
                         (Type::Float | Type::Float32, false) => "yev_rt_print_float",
                         (Type::Bool, false) => "yev_rt_print_bool",
@@ -5572,6 +8482,133 @@ impl<'a> Lower<'a> {
                     let target = conversion_target(name).expect("guarded");
                     let (at, aty) = self.expr_borrowed(&args[0]);
                     let from = aty.deref_ty();
+                    // Int128/UInt128/Float16 conversions are
+                    // lowered here; codegen Convert handles
+                    // the 64-bit scalar set.
+                    if target == Type::Int128 || target == Type::UInt128 {
+                        if from == Type::Int128 || from == Type::UInt128 {
+                            let parts = self.unbox128(at);
+                            return (self.box128(parts.0, parts.1, target.clone()), target);
+                        }
+                        if from == Type::Float16 {
+                            let f = self.f16_to_float(at);
+                            let i = self.temp(Type::Int);
+                            self.emit(Inst::Convert(i, f, Type::Float, Type::Int));
+                            let hi = self.wbin_c(BinOp::Shr, i, 63);
+                            // arithmetic sign extension for
+                            // signed source value in i
+                            let hi = if target == Type::Int128 {
+                                let sign = self.cmp64_c(BinOp::Lt, i, 0, true);
+                                let neg = self.const_int(-1);
+                                let zero = self.const_int(0);
+                                let hi_id = self.new_local(Type::UInt64);
+                                self.emit(Inst::StoreLocal(hi_id, zero));
+                                let neg_l = self.label("conv128_neg");
+                                let end_l = self.label("conv128_end");
+                                self.emit(Inst::BrCond(sign, neg_l.clone(), end_l.clone()));
+                                self.emit(Inst::Label(neg_l));
+                                self.emit(Inst::StoreLocal(hi_id, neg));
+                                self.emit(Inst::Br(end_l.clone()));
+                                self.emit(Inst::Label(end_l));
+                                let h = self.temp(Type::UInt64);
+                                self.emit(Inst::LoadLocal(h, hi_id));
+                                h
+                            } else {
+                                hi
+                            };
+                            return (self.box128(i, hi, target.clone()), target);
+                        }
+                        if from.is_float() {
+                            let i = self.temp(Type::Int);
+                            self.emit(Inst::Convert(i, at, from.clone(), Type::Int));
+                            let zero = self.const_int(0);
+                            return (self.box128(i, zero, target.clone()), target);
+                        }
+                        // integer source: sign-extend signed,
+                        // zero-extend unsigned.
+                        let hi = if from.is_signed_int() || from == Type::Char {
+                            let sign = self.cmp64_c(BinOp::Lt, at, 0, true);
+                            let neg = self.const_int(-1);
+                            let zero = self.const_int(0);
+                            let hi_id = self.new_local(Type::UInt64);
+                            self.emit(Inst::StoreLocal(hi_id, zero));
+                            let neg_l = self.label("conv128_neg");
+                            let end_l = self.label("conv128_end");
+                            self.emit(Inst::BrCond(sign, neg_l.clone(), end_l.clone()));
+                            self.emit(Inst::Label(neg_l));
+                            self.emit(Inst::StoreLocal(hi_id, neg));
+                            self.emit(Inst::Br(end_l.clone()));
+                            self.emit(Inst::Label(end_l));
+                            let h = self.temp(Type::UInt64);
+                            self.emit(Inst::LoadLocal(h, hi_id));
+                            h
+                        } else {
+                            self.const_int(0)
+                        };
+                        return (self.box128(at, hi, target.clone()), target);
+                    }
+                    if from == Type::Int128 || from == Type::UInt128 {
+                        let parts = self.unbox128(at);
+                        if target == Type::Float16 {
+                            let f = self.temp(Type::Float);
+                            self.emit(Inst::Convert(f, parts.0, Type::Int, Type::Float));
+                            return (self.float_to_f16(f), target);
+                        }
+                        if target.is_float() {
+                            // Approximate via hi*2^64+lo for
+                            // large magnitudes.
+                            let lo_f = self.temp(Type::Float);
+                            self.emit(Inst::Convert(lo_f, parts.0, Type::UInt64, Type::Float));
+                            let hi_f = self.temp(Type::Float);
+                            let hi_ty = if from == Type::Int128 {
+                                Type::Int
+                            } else {
+                                Type::UInt64
+                            };
+                            self.emit(Inst::Convert(hi_f, parts.1, hi_ty, Type::Float));
+                            let scale = self.temp(Type::Float);
+                            self.emit(Inst::ConstFloat(scale, 18446744073709551616.0));
+                            let hi_scaled = self.temp(Type::Float);
+                            self.emit(Inst::Bin(hi_scaled, BinOp::Mul, hi_f, scale, Type::Float));
+                            let sum = self.temp(Type::Float);
+                            self.emit(Inst::Bin(sum, BinOp::Add, hi_scaled, lo_f, Type::Float));
+                            if target == Type::Float32 {
+                                let t = self.temp(Type::Float32);
+                                self.emit(Inst::Convert(t, sum, Type::Float, Type::Float32));
+                                return (t, target);
+                            }
+                            return (sum, target);
+                        }
+                        // integer target: low word, then
+                        // range conversion of that word.
+                        if target == Type::Int || target == Type::UInt64 {
+                            return (parts.0, target);
+                        }
+                        let t = self.temp(target.clone());
+                        self.emit(Inst::Convert(t, parts.0, Type::Int, target.clone()));
+                        return (t, target);
+                    }
+                    if target == Type::Float16 {
+                        let f = if from == Type::Float16 {
+                            return (at, target);
+                        } else if from == Type::Float {
+                            at
+                        } else {
+                            let t = self.temp(Type::Float);
+                            self.emit(Inst::Convert(t, at, from.clone(), Type::Float));
+                            t
+                        };
+                        return (self.float_to_f16(f), target);
+                    }
+                    if from == Type::Float16 {
+                        let f = self.f16_to_float(at);
+                        if target == Type::Float {
+                            return (f, target);
+                        }
+                        let t = self.temp(target.clone());
+                        self.emit(Inst::Convert(t, f, Type::Float, target.clone()));
+                        return (t, target);
+                    }
                     let t = self.temp(target.clone());
                     self.emit(Inst::Convert(t, at, from, target.clone()));
                     return (t, target);
@@ -5628,7 +8665,7 @@ impl<'a> Lower<'a> {
                     let elem = self
                         .checker
                         .call_instantiations
-                        .get(&(span.line, span.col))
+                        .get(&(span.line, span.col, "channel".to_string()))
                         .and_then(|(_, tys)| tys.first().cloned())
                         .map(|t| crate::checker::subst_type(&t, &self.subst))
                         .or_else(|| match expected {
@@ -5639,7 +8676,9 @@ impl<'a> Lower<'a> {
                     return self.channel_new(elem, args);
                 }
                 "spawn" => {
+                    let saved = std::mem::replace(&mut self.boundary_captures, true);
                     let (ct, cty) = self.expr(&args[0], None);
+                    self.boundary_captures = saved;
                     let ret = match cty {
                         Type::Fn(_, _, r) => *r,
                         _ => Type::Int,
@@ -5670,7 +8709,9 @@ impl<'a> Lower<'a> {
                 "spawn_cancellable" => {
                     let token_ty = Type::Named("CancelToken".to_string());
                     let (token_t, _) = self.expr(&args[0], Some(&token_ty));
+                    let saved = std::mem::replace(&mut self.boundary_captures, true);
                     let (ct, cty) = self.expr(&args[1], None);
+                    self.boundary_captures = saved;
                     let ret = match cty.clone() {
                         Type::Fn(_, _, r) => *r,
                         _ => Type::Int,
@@ -5833,7 +8874,13 @@ impl<'a> Lower<'a> {
                 }
                 _ => {}
             }
-            let sig = self.checker.fns.get(name).cloned().unwrap();
+            let key = self
+                .checker
+                .overload_call_keys
+                .get(&(span.line, span.col))
+                .cloned()
+                .unwrap_or_else(|| name.clone());
+            let sig = self.checker.fns.get(&key).cloned().unwrap();
             let mut arg_temps = Vec::new();
             for (arg, pty) in args.iter().zip(sig.params.iter()) {
                 let (at, _) = self.expr(arg, Some(pty));
@@ -5845,13 +8892,12 @@ impl<'a> Lower<'a> {
                     .zip(sig.params.iter().cloned())
                     .collect();
                 let ret = sig.ret.clone();
-                let key = name.clone();
                 return self.spawn_wrapped(captures, ret, |names| direct_call_expr(&key, names));
             }
             let t = self.temp(sig.ret.clone());
             self.emit(Inst::Call(
                 t,
-                name.clone(),
+                key,
                 arg_temps,
                 sig.params.clone(),
                 sig.ret.clone(),

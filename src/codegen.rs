@@ -17,7 +17,16 @@ const RUNTIME_ASM_SYSCALL: &str = include_str!("../runtime/yev_rt_syscall.s");
 ///   0 mutex (futex word)   8 closed        16 capacity
 ///  24 count               32 head         40 tail
 ///  48 send_seq (futex)    56 recv_seq (futex)
-///  64 ring buffer of `capacity` value slots
+///  64 handoff_gen         72 taken_gen     80 recv_waiters
+///  88 ring buffer of max(capacity,1) value slots
+/// Capacity 0 is a rendezvous channel (spec 13.3 default): a
+/// blocking send enqueues into the single slot and waits until a
+/// receiver takes the value (taken_gen reaches its handoff
+/// generation) or the channel closes with the value still pending
+/// (then it removes it and returns Err). `try_send` on a
+/// rendezvous channel succeeds only while a receiver is waiting
+/// (blocked in recv, or registered by select/recv_cancellable
+/// polling via poll_begin/poll_end).
 /// Waiters snapshot a sequence word under the mutex, drop the mutex,
 /// and futex-wait on the snapshot; state changes bump the sequence
 /// under the mutex and wake after unlocking, so no wakeup is lost.
@@ -95,11 +104,11 @@ yev_chan_box:
 yev_rt_channel_new:
     push rbx
     mov rbx, rdi
-    cmp rbx, 1
+    cmp rbx, 0
     jl .Lchan_bad_cap
     cmp rbx, 1048576
     jg .Lchan_bad_cap
-    lea rdi, [rbx * 8 + 64]
+    lea rdi, [rbx * 8 + 96]
     call yev_rt_alloc_zero
     mov [rax + 16], rbx
     pop rbx
@@ -109,7 +118,7 @@ yev_rt_channel_new:
     call yev_rt_die
     pop rbx
     ret
-.Lchan_bad_cap_msg: .asciz "channel capacity must be between 1 and 1048576"
+.Lchan_bad_cap_msg: .asciz "channel capacity must be between 0 and 1048576"
 # ---- send: rdi = channel, rsi = value, rdx = blocking ----
     .globl yev_rt_channel_send
 yev_rt_channel_send:
@@ -138,28 +147,91 @@ yev_chan_send_common:
     mov rbx, rdi
     mov r12, rsi
     mov r13, rdx
+    xor r15d, r15d
     mov rdi, rbx
     call yev_chan_lock
 .Lchan_send_loop:
+    test r15, r15
+    jnz .Lchan_send_wait_done
     cmp qword ptr [rbx + 8], 0
     jne .Lchan_send_reject
+    cmp qword ptr [rbx + 16], 0
+    je .Lchan_send_rendezvous
     mov rax, [rbx + 24]
     cmp rax, [rbx + 16]
     jb .Lchan_send_enqueue
     test r13, r13
     jz .Lchan_send_reject
-    mov r14, [rbx + 48]
+    jmp .Lchan_send_wait
+.Lchan_send_rendezvous:
+    cmp qword ptr [rbx + 24], 0
+    jne .Lchan_send_rendezvous_full
+    test r13, r13
+    jnz .Lchan_send_handoff
+    cmp qword ptr [rbx + 80], 0
+    je .Lchan_send_reject
+.Lchan_send_handoff:
+    mov [rbx + 88], r12
+    mov qword ptr [rbx + 24], 1
+    inc qword ptr [rbx + 64]
+    mov r14, [rbx + 64]
+    mov r15, 1
+    inc qword ptr [rbx + 56]
+    mov rdi, rbx
+    call yev_chan_unlock
+    lea rdi, [rbx + 56]
+    mov esi, 1
+    call yev_chan_futex_wake
+    test r13, r13
+    jz .Lchan_send_ok_box
+    mov rdi, rbx
+    call yev_chan_lock
+    jmp .Lchan_send_loop
+.Lchan_send_rendezvous_full:
+    test r13, r13
+    jz .Lchan_send_reject
+    jmp .Lchan_send_wait
+.Lchan_send_wait_done:
+    mov rax, [rbx + 72]
+    cmp rax, r14
+    jae .Lchan_send_success
+    cmp qword ptr [rbx + 8], 0
+    jne .Lchan_send_remove
+.Lchan_send_wait:
+    mov rax, [rbx + 48]
+    push rax
     mov rdi, rbx
     call yev_chan_unlock
     lea rdi, [rbx + 48]
-    mov rsi, r14
+    pop rsi
     call yev_chan_futex_wait
     mov rdi, rbx
     call yev_chan_lock
     jmp .Lchan_send_loop
+.Lchan_send_remove:
+    mov qword ptr [rbx + 24], 0
+    mov qword ptr [rbx + 88], 0
+    inc qword ptr [rbx + 48]
+    mov rdi, rbx
+    call yev_chan_unlock
+    lea rdi, [rbx + 48]
+    mov esi, 2147483647
+    call yev_chan_futex_wake
+    mov edi, 1
+    mov rsi, r12
+    call yev_chan_box
+    jmp .Lchan_send_ret
+.Lchan_send_success:
+    mov rdi, rbx
+    call yev_chan_unlock
+.Lchan_send_ok_box:
+    xor edi, edi
+    xor esi, esi
+    call yev_chan_box
+    jmp .Lchan_send_ret
 .Lchan_send_enqueue:
     mov rax, [rbx + 40]
-    lea rcx, [rbx + 64]
+    lea rcx, [rbx + 88]
     mov [rcx + rax * 8], r12
     inc rax
     cmp rax, [rbx + 16]
@@ -215,18 +287,21 @@ yev_chan_recv_common:
     jne .Lchan_recv_none
     test r12, r12
     jz .Lchan_recv_none
-    mov r13, [rbx + 56]
+    inc qword ptr [rbx + 80]
+    mov rax, [rbx + 56]
+    push rax
     mov rdi, rbx
     call yev_chan_unlock
     lea rdi, [rbx + 56]
-    mov rsi, r13
+    pop rsi
     call yev_chan_futex_wait
     mov rdi, rbx
     call yev_chan_lock
+    dec qword ptr [rbx + 80]
     jmp .Lchan_recv_loop
 .Lchan_recv_dequeue:
     mov rax, [rbx + 32]
-    lea rcx, [rbx + 64]
+    lea rcx, [rbx + 88]
     mov r12, [rcx + rax * 8]
     mov qword ptr [rcx + rax * 8], 0
     inc rax
@@ -236,11 +311,21 @@ yev_chan_recv_common:
 .Lchan_recv_head_ok:
     mov [rbx + 32], rax
     dec qword ptr [rbx + 24]
+    cmp qword ptr [rbx + 16], 0
+    jne .Lchan_recv_seq
+    mov rax, [rbx + 64]
+    mov [rbx + 72], rax
+.Lchan_recv_seq:
     inc qword ptr [rbx + 48]
+    mov r13, [rbx + 16]
     mov rdi, rbx
     call yev_chan_unlock
     lea rdi, [rbx + 48]
     mov esi, 1
+    test r13, r13
+    jnz .Lchan_recv_wake
+    mov esi, 2147483647
+.Lchan_recv_wake:
     call yev_chan_futex_wake
     mov edi, 1
     mov rsi, r12
@@ -255,6 +340,29 @@ yev_chan_recv_common:
 .Lchan_recv_ret:
     pop r13
     pop r12
+    pop rbx
+    ret
+# ---- poll registration: select/recv_cancellable count as receivers ----
+    .globl yev_rt_channel_poll_begin
+yev_rt_channel_poll_begin:
+    push rbx
+    mov rbx, rdi
+    mov rdi, rbx
+    call yev_chan_lock
+    inc qword ptr [rbx + 80]
+    mov rdi, rbx
+    call yev_chan_unlock
+    pop rbx
+    ret
+    .globl yev_rt_channel_poll_end
+yev_rt_channel_poll_end:
+    push rbx
+    mov rbx, rdi
+    mov rdi, rbx
+    call yev_chan_lock
+    dec qword ptr [rbx + 80]
+    mov rdi, rbx
+    call yev_chan_unlock
     pop rbx
     ret
 # ---- close: rdi = channel -> rax = 1 iff this call closed it ----
@@ -408,6 +516,16 @@ yev_rt_join:
     pop rbx
     ret
 
+    .globl yev_rt_task_done
+yev_rt_task_done:
+    test rdi, rdi
+    jz .Lw6p_task_done_yes
+    mov rax, [rdi]
+    ret
+.Lw6p_task_done_yes:
+    mov eax, 1
+    ret
+
 "#;
 
 const ALLOC_LOCK_ASM_X86: &str = r#"
@@ -417,7 +535,19 @@ yev_alloc_mutex: .zero 8
     .text
     .globl yev_rt_alloc_zero
 yev_rt_alloc_zero:
+    # Save every register: the allocator's GC root scan
+    # reads the stack, so a pointer held only in a
+    # caller-saved register must be visible there.
     push rbx
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
     mov rbx, rdi
     lea rdi, [rip + yev_alloc_mutex]
     call yev_chan_lock
@@ -427,6 +557,15 @@ yev_rt_alloc_zero:
     lea rdi, [rip + yev_alloc_mutex]
     call yev_chan_unlock
     mov rax, rbx
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    add rsp, 8
     pop rbx
     ret
 yev_rt_free:
@@ -476,7 +615,11 @@ struct Gen<'a> {
 }
 
 pub fn emit_asm(module: &YirModule, runtime: Runtime) -> String {
-    let mut out = String::from("    .intel_syntax noprefix\n    .text\n");
+    // yev_bss_start/yev_bss_end bound every .bss global
+    // (static fields, runtime state) for the syscall
+    // runtime allocator's GC root scan.
+    let mut out =
+        String::from("    .intel_syntax noprefix\n    .section .bss\nyev_bss_start:\n    .text\n");
     let mut all_strings = Vec::new();
     for f in &module.fns {
         let mut g = Gen {
@@ -489,6 +632,27 @@ pub fn emit_asm(module: &YirModule, runtime: Runtime) -> String {
         g.gen_fn();
         out.push_str(&g.out);
         all_strings.extend(g.strings);
+    }
+    // Static field cells: one zeroed word each.
+    let mut globals: Vec<String> = Vec::new();
+    for f in &module.fns {
+        for inst in &f.insts {
+            let name = match inst {
+                Inst::GlobalLoad(_, name, _) | Inst::GlobalStore(name, _) => Some(name),
+                _ => None,
+            };
+            if let Some(name) = name {
+                if !globals.contains(name) {
+                    globals.push(name.clone());
+                }
+            }
+        }
+    }
+    if !globals.is_empty() {
+        out.push_str("\n    .section .bss\n    .align 8\n");
+        for name in &globals {
+            out.push_str(&format!("{}: .zero 8\n", mangle(&format!("static${name}"))));
+        }
     }
     out.push_str("\n    .section .rodata\n");
     for (label, value) in &all_strings {
@@ -580,6 +744,7 @@ pub fn emit_asm(module: &YirModule, runtime: Runtime) -> String {
             }
         }
     }
+    out.push_str("\n    .section .bss\nyev_bss_end:\n    .text\n");
     out
 }
 
@@ -838,6 +1003,10 @@ impl<'a> Gen<'a> {
                 all_args.extend(args.iter().copied());
                 self.gen_call("r11", &all_args, arg_tys, *t, ret);
             }
+            Inst::CallPtr(t, callee, args, arg_tys, ret) => {
+                self.load_temp(*callee, "r11");
+                self.gen_call("r11", args, arg_tys, *t, ret);
+            }
             Inst::RtCall(t, name, args, ret) => {
                 // Runtime ABI: values are 8-byte words. A Float
                 // element/payload (list_push, list_get, box, ...)
@@ -873,11 +1042,25 @@ impl<'a> Gen<'a> {
                 };
                 self.gen_call(name, args, &arg_tys, *t, &ret_ty);
             }
+            Inst::GlobalLoad(t, name, _) => {
+                self.line(format!(
+                    "mov rax, [rip + {}]",
+                    mangle(&format!("static${name}"))
+                ));
+                self.store_temp(*t, "rax");
+            }
+            Inst::GlobalStore(name, t) => {
+                self.load_temp(*t, "rax");
+                self.line(format!(
+                    "mov [rip + {}], rax",
+                    mangle(&format!("static${name}"))
+                ));
+            }
             Inst::DropLocal(l, ty) => {
                 self.line(format!("mov rdi, {}", self.slot_local(*l)));
                 let rt = match ty {
                     Type::Str => "yev_rt_drop_string",
-                    Type::List(_) => "yev_rt_drop_list",
+                    Type::List(_) | Type::Array(_, _) => "yev_rt_drop_list",
                     _ => "yev_rt_drop_box",
                 };
                 self.line(format!("call {rt}"));

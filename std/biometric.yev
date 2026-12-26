@@ -572,3 +572,213 @@ fn bio_live_token_count(engine: &BioEngine, now: Int) -> Int {
     }
     return n;
 }
+
+// ---------- closure stage 9: per-operation policies, persistence ----------
+// A policy binds one operation to its required strength, token
+// TTL and credential-fallback permission. Policies persist as
+// plain text lines "operation|strength|ttl|fallback" (operation
+// names are restricted to [A-Za-z0-9._-]) so an app can store
+// them next to its settings and reload them at start; malformed
+// text is refused whole, never partially applied.
+const BIO_AUTH_WEAK: Int = 1;
+const BIO_AUTH_STRONG: Int = 2;
+const BIO_AUTH_DEVICE_CREDENTIAL: Int = 4;
+// AndroidX forbids combining WEAK with STRONG or with
+// DEVICE_CREDENTIAL in one authenticator set.
+fn bio_authenticator_set_valid(mask: Int) -> Bool {
+    if mask <= 0 || mask > 7 {
+        return false;
+    }
+    if (mask & BIO_AUTH_WEAK) != 0 && mask != BIO_AUTH_WEAK {
+        return false;
+    }
+    return true;
+}
+struct BioPolicy {
+    operation: String,
+    required_strength: Int,
+    token_ttl_seconds: Int,
+    allow_credential_fallback: Bool
+}
+struct BioPolicyStore {
+    policies: List<BioPolicy>
+}
+fn bio_operation_name_valid(name: &String) -> Bool {
+    if name.len() == 0 || name.len() > 128 {
+        return false;
+    }
+    var i = 0;
+    while i < name.len() {
+        let b = name.byte_at(i);
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122) || b == 46 || b == 95
+            || b == 45;
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn bio_policy_store_new() -> BioPolicyStore {
+    return BioPolicyStore { policies: [] };
+}
+fn bio_policy_set(store: &mut BioPolicyStore, operation: &String,
+        required_strength: Int, token_ttl_seconds: Int,
+        allow_credential_fallback: Bool) -> Bool {
+    if !bio_operation_name_valid(operation)
+        || required_strength < BIO_STRENGTH_WEAK
+        || required_strength > BIO_STRENGTH_STRONG
+        || token_ttl_seconds < 1 || token_ttl_seconds > 86400 {
+        return false;
+    }
+    var i = 0;
+    while i < store.policies.len() {
+        if store.policies[i].operation == operation {
+            store.policies[i].required_strength = required_strength;
+            store.policies[i].token_ttl_seconds = token_ttl_seconds;
+            store.policies[i].allow_credential_fallback =
+                allow_credential_fallback;
+            return true;
+        }
+        i = i + 1;
+    }
+    store.policies.push(BioPolicy {
+        operation: bio_copy(operation),
+        required_strength: required_strength,
+        token_ttl_seconds: token_ttl_seconds,
+        allow_credential_fallback: allow_credential_fallback
+    });
+    return true;
+}
+fn bio_policy_get(store: &BioPolicyStore,
+        operation: &String) -> Option<BioPolicy> {
+    var i = 0;
+    while i < store.policies.len() {
+        if store.policies[i].operation == operation {
+            return Option::Some(BioPolicy {
+                operation: bio_copy(&store.policies[i].operation),
+                required_strength:
+                    store.policies[i].required_strength,
+                token_ttl_seconds:
+                    store.policies[i].token_ttl_seconds,
+                allow_credential_fallback:
+                    store.policies[i].allow_credential_fallback
+            });
+        }
+        i = i + 1;
+    }
+    return Option::None;
+}
+fn bio_policy_remove(store: &mut BioPolicyStore,
+        operation: &String) -> Bool {
+    var kept: List<BioPolicy> = [];
+    var removed = false;
+    var i = 0;
+    while i < store.policies.len() {
+        if store.policies[i].operation == operation {
+            removed = true;
+        } else {
+            kept.push(BioPolicy {
+                operation: bio_copy(&store.policies[i].operation),
+                required_strength:
+                    store.policies[i].required_strength,
+                token_ttl_seconds:
+                    store.policies[i].token_ttl_seconds,
+                allow_credential_fallback:
+                    store.policies[i].allow_credential_fallback
+            });
+        }
+        i = i + 1;
+    }
+    store.policies = kept;
+    return removed;
+}
+// Decision for one operation under its policy: BIO_AVAILABLE
+// when a prompt may start, the availability error otherwise,
+// BIO_ERR_BAD_INPUT when no policy exists for the operation.
+fn bio_policy_decision(engine: &BioEngine,
+        store: &BioPolicyStore, operation: &String,
+        now: Int) -> Int {
+    match bio_policy_get(store, operation) {
+        Some(policy) => {
+            return bio_availability(engine,
+                policy.required_strength, now);
+        },
+        None => { return BIO_ERR_BAD_INPUT; }
+    };
+}
+fn bio_policies_encode(store: &BioPolicyStore) -> String {
+    var out = "";
+    var i = 0;
+    while i < store.policies.len() {
+        let p = store.policies[i];
+        var fallback = "0";
+        if p.allow_credential_fallback {
+            fallback = "1";
+        }
+        out = &out + &p.operation;
+        out = &out + &"|";
+        out = &out + &to_string(p.required_strength);
+        out = &out + &"|";
+        out = &out + &to_string(p.token_ttl_seconds);
+        out = &out + &"|";
+        out = &out + &fallback;
+        out = &out + &"\n";
+        i = i + 1;
+    }
+    return out;
+}
+fn bio_parse_uint(text: &String) -> Int {
+    if text.len() == 0 || text.len() > 9 {
+        return 0 - 1;
+    }
+    var value = 0;
+    var i = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b < 48 || b > 57 {
+            return 0 - 1;
+        }
+        value = value * 10 + (b - 48);
+        i = i + 1;
+    }
+    return value;
+}
+fn bio_policies_decode(text: &String) -> Option<BioPolicyStore> {
+    var store = bio_policy_store_new();
+    var start = 0;
+    var i = 0;
+    while i <= text.len() {
+        if i == text.len() || text.byte_at(i) == 10 {
+            let line = text.slice(start, i);
+            if line.len() > 0 {
+                var fields: List<String> = [];
+                var field_start = 0;
+                var j = 0;
+                while j <= line.len() {
+                    if j == line.len() || line.byte_at(j) == 124 {
+                        fields.push(line.slice(field_start, j));
+                        field_start = j + 1;
+                    }
+                    j = j + 1;
+                }
+                if fields.len() != 4 {
+                    return Option::None;
+                }
+                let strength = bio_parse_uint(&fields[1]);
+                let ttl = bio_parse_uint(&fields[2]);
+                if fields[3] != "0" && fields[3] != "1" {
+                    return Option::None;
+                }
+                if !bio_policy_set(&mut store, &fields[0],
+                        strength, ttl, fields[3] == "1") {
+                    return Option::None;
+                }
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return Option::Some(store);
+}

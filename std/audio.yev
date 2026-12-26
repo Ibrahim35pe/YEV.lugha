@@ -12,9 +12,12 @@
 // echo, compressor, limiter, resampling) and analysis (peak,
 // RMS, Goertzel probe, FFT magnitude spectrum, spectral
 // centroid, autocorrelation pitch, zero-crossing rate) complete
-// the wave-3 bar in docs/WAVE3_ENGINES.md. There is no audio
-// device here: playback/recording/sessions/routing are a
-// platform backend's job (session policy model:
+// the wave-3 bar in docs/WAVE3_ENGINES.md. Closure stage 3 adds
+// the full RBJ biquad set (band-pass/notch/peaking/shelves),
+// Blackman windowed-sinc anti-aliased resampling, G.711
+// mu-law/A-law, Standard MIDI File read/write and MFCCs. There
+// is no audio device here: playback/recording/sessions/routing
+// are a platform backend's job (session policy model:
 // std/media_session.yev); no MP3/AAC/FLAC codec. This layer
 // makes and inspects the samples. (std/media.yev has a broader
 // media toolkit; this package is the focused audio one.)
@@ -1521,4 +1524,768 @@ fn audio_pitch_hz(buf: &AudioBuffer, min_hz: Float,
         return 0.0 - 1.0;
     }
     return sr / refined;
+}
+
+// ---- closure stage 3 additions (2026-12-26) ----
+// RBJ band-pass/notch/peaking/shelf biquads, windowed-sinc
+// anti-aliased resampling, G.711 mu-law/A-law, Standard MIDI
+// File read/write, and MFCC features: the closable-here
+// remainders named in docs/WAVE3_ENGINES.md. Playback/recording
+// and MP3/AAC/FLAC remain named gaps (device/codec).
+
+fn audio_ln(x: Float) -> Float {
+    if x <= 0.0 {
+        return 0.0 - 100.0;
+    }
+    var v = x;
+    var e = 0;
+    while v >= 2.0 {
+        v = v / 2.0;
+        e = e + 1;
+    }
+    while v < 1.0 {
+        v = v * 2.0;
+        e = e - 1;
+    }
+    // ln(v) for v in [1,2) via atanh series.
+    let t = (v - 1.0) / (v + 1.0);
+    let t2 = t * t;
+    var term = t;
+    var sum = 0.0;
+    var n = 1;
+    while n <= 25 {
+        sum = sum + term / toFloat(n);
+        term = term * t2;
+        n = n + 2;
+    }
+    return 2.0 * sum + toFloat(e) * 0.6931471805599453;
+}
+
+fn audio_exp(x: Float) -> Float {
+    var t = x;
+    var halvings = 0;
+    while t > 0.25 || t < 0.0 - 0.25 {
+        t = t / 2.0;
+        halvings = halvings + 1;
+    }
+    var sum = 1.0;
+    var term = 1.0;
+    var n = 1;
+    while n <= 12 {
+        term = term * t / toFloat(n);
+        sum = sum + term;
+        n = n + 1;
+    }
+    var i = 0;
+    while i < halvings {
+        sum = sum * sum;
+        i = i + 1;
+    }
+    return sum;
+}
+
+// Generic RBJ biquad. kind: 0 lowpass, 1 highpass, 2 bandpass
+// (constant 0 dB peak gain), 3 notch, 4 peaking, 5 low shelf,
+// 6 high shelf. q > 0; gain_db only for peaking/shelves.
+fn audio_biquad_rbj(buf: &AudioBuffer, kind: Int,
+                    freq_hz: Float, q: Float,
+                    gain_db: Float) -> AudioBuffer {
+    if !audio_is_valid(buf) || freq_hz <= 0.0 || q <= 0.0
+        || kind < 0 || kind > 6 {
+        return audio_clone(buf);
+    }
+    var freq = freq_hz;
+    let nyquist = toFloat(buf.sample_rate) / 2.0;
+    if freq >= nyquist {
+        freq = nyquist * 0.99;
+    }
+    let w0 = 6.283185307179586 * freq / toFloat(buf.sample_rate);
+    let alpha = audio_sin(w0) / (2.0 * q);
+    let cos_w0 = audio_cos(w0);
+    let big_a = audio_exp(gain_db * 0.05756462732485115);
+    var b0 = 0.0;
+    var b1 = 0.0;
+    var b2 = 0.0;
+    var a0 = 1.0 + alpha;
+    var a1 = 0.0 - 2.0 * cos_w0;
+    var a2 = 1.0 - alpha;
+    if kind == 0 {
+        b0 = (1.0 - cos_w0) / 2.0;
+        b1 = 1.0 - cos_w0;
+        b2 = (1.0 - cos_w0) / 2.0;
+    } else if kind == 1 {
+        b0 = (1.0 + cos_w0) / 2.0;
+        b1 = 0.0 - (1.0 + cos_w0);
+        b2 = (1.0 + cos_w0) / 2.0;
+    } else if kind == 2 {
+        b0 = alpha;
+        b1 = 0.0;
+        b2 = 0.0 - alpha;
+    } else if kind == 3 {
+        b0 = 1.0;
+        b1 = 0.0 - 2.0 * cos_w0;
+        b2 = 1.0;
+    } else if kind == 4 {
+        b0 = 1.0 + alpha * big_a;
+        b1 = 0.0 - 2.0 * cos_w0;
+        b2 = 1.0 - alpha * big_a;
+        a0 = 1.0 + alpha / big_a;
+        a2 = 1.0 - alpha / big_a;
+    } else if kind == 5 {
+        let sq = 2.0 * audio_sqrt_float(big_a) * alpha;
+        b0 = big_a * ((big_a + 1.0) - (big_a - 1.0) * cos_w0 + sq);
+        b1 = 2.0 * big_a
+            * ((big_a - 1.0) - (big_a + 1.0) * cos_w0);
+        b2 = big_a * ((big_a + 1.0) - (big_a - 1.0) * cos_w0 - sq);
+        a0 = (big_a + 1.0) + (big_a - 1.0) * cos_w0 + sq;
+        a1 = 0.0 - 2.0
+            * ((big_a - 1.0) + (big_a + 1.0) * cos_w0);
+        a2 = (big_a + 1.0) + (big_a - 1.0) * cos_w0 - sq;
+    } else {
+        let sq = 2.0 * audio_sqrt_float(big_a) * alpha;
+        b0 = big_a * ((big_a + 1.0) + (big_a - 1.0) * cos_w0 + sq);
+        b1 = 0.0 - 2.0 * big_a
+            * ((big_a - 1.0) + (big_a + 1.0) * cos_w0);
+        b2 = big_a * ((big_a + 1.0) + (big_a - 1.0) * cos_w0 - sq);
+        a0 = (big_a + 1.0) - (big_a - 1.0) * cos_w0 + sq;
+        a1 = 2.0 * ((big_a - 1.0) - (big_a + 1.0) * cos_w0);
+        a2 = (big_a + 1.0) - (big_a - 1.0) * cos_w0 - sq;
+    }
+    var out = audio_buffer_new(buf.sample_rate, buf.channels);
+    let channels = buf.channels;
+    var x1: List<Float> = [];
+    var x2: List<Float> = [];
+    var y1: List<Float> = [];
+    var y2: List<Float> = [];
+    var ch = 0;
+    while ch < channels {
+        x1.push(0.0);
+        x2.push(0.0);
+        y1.push(0.0);
+        y2.push(0.0);
+        ch = ch + 1;
+    }
+    var i = 0;
+    while i < buf.samples.len() {
+        let c = i % channels;
+        let x = toFloat(buf.samples[i]);
+        let y = (b0 * x + b1 * x1[c] + b2 * x2[c]
+            - a1 * y1[c] - a2 * y2[c]) / a0;
+        x2[c] = x1[c];
+        x1[c] = x;
+        y2[c] = y1[c];
+        y1[c] = y;
+        out.samples.push(audio_clamp_sample(
+            toInt(y + (if y >= 0.0 { 0.5 } else { 0.0 - 0.5 }))));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn audio_bandpass(buf: &AudioBuffer, freq_hz: Float,
+                  q: Float) -> AudioBuffer {
+    return audio_biquad_rbj(buf, 2, freq_hz, q, 0.0);
+}
+
+fn audio_notch(buf: &AudioBuffer, freq_hz: Float,
+               q: Float) -> AudioBuffer {
+    return audio_biquad_rbj(buf, 3, freq_hz, q, 0.0);
+}
+
+fn audio_peaking(buf: &AudioBuffer, freq_hz: Float, q: Float,
+                 gain_db: Float) -> AudioBuffer {
+    return audio_biquad_rbj(buf, 4, freq_hz, q, gain_db);
+}
+
+fn audio_low_shelf(buf: &AudioBuffer, freq_hz: Float, q: Float,
+                   gain_db: Float) -> AudioBuffer {
+    return audio_biquad_rbj(buf, 5, freq_hz, q, gain_db);
+}
+
+fn audio_high_shelf(buf: &AudioBuffer, freq_hz: Float, q: Float,
+                    gain_db: Float) -> AudioBuffer {
+    return audio_biquad_rbj(buf, 6, freq_hz, q, gain_db);
+}
+
+// Anti-aliased resampling: windowed-sinc (Blackman window,
+// half_width zero crossings each side) with the sinc scaled by
+// min(1, out/in) so downsampling low-passes below the new
+// Nyquist instead of folding aliases back, unlike the linear
+// audio_resample. half_width <= 0 selects 16.
+fn audio_resample_sinc(buf: &AudioBuffer, new_sample_rate: Int,
+                       half_width: Int) -> AudioBuffer {
+    if !audio_is_valid(buf) || new_sample_rate <= 0 {
+        return audio_clone(buf);
+    }
+    if new_sample_rate == buf.sample_rate {
+        return audio_clone(buf);
+    }
+    let frames = audio_frames(buf);
+    var out = audio_buffer_new(new_sample_rate, buf.channels);
+    if frames == 0 {
+        return audio_buffer_new(new_sample_rate, buf.channels);
+    }
+    var hw = half_width;
+    if hw <= 0 { hw = 16; }
+    if hw > 128 { hw = 128; }
+    let ratio = toFloat(new_sample_rate)
+        / toFloat(buf.sample_rate);
+    var cutoff = ratio;
+    if cutoff > 1.0 { cutoff = 1.0; }
+    var out_frames = (frames * new_sample_rate
+        + buf.sample_rate / 2) / buf.sample_rate;
+    if out_frames < 1 { out_frames = 1; }
+    let span = toFloat(hw) / cutoff;
+    var f = 0;
+    while f < out_frames {
+        let pos = toFloat(f) / ratio;
+        var lo = toInt(pos - span);
+        if toFloat(lo) > pos - span {
+            lo = lo - 1;
+        }
+        var hi = toInt(pos + span) + 1;
+        var ch = 0;
+        while ch < buf.channels {
+            var sum = 0.0;
+            var wsum = 0.0;
+            var i = lo;
+            while i <= hi {
+                if i >= 0 && i < frames {
+                    let d = (pos - toFloat(i)) * cutoff;
+                    var sinc = 1.0;
+                    if d > 0.000001 || d < 0.0 - 0.000001 {
+                        sinc = audio_sin(
+                            3.141592653589793 * d)
+                            / (3.141592653589793 * d);
+                    }
+                    let u = (pos - toFloat(i)) / span;
+                    var window = 0.0;
+                    if u > 0.0 - 1.0 && u < 1.0 {
+                        window = 0.42
+                            + 0.5 * audio_cos(
+                                3.141592653589793 * u)
+                            + 0.08 * audio_cos(
+                                6.283185307179586 * u);
+                    }
+                    let w = sinc * window;
+                    sum = sum + w * toFloat(
+                        buf.samples[i * buf.channels + ch]);
+                    wsum = wsum + w;
+                }
+                i = i + 1;
+            }
+            var v = 0.0;
+            if wsum > 0.000001 || wsum < 0.0 - 0.000001 {
+                v = sum / wsum;
+            }
+            out.samples.push(audio_clamp_sample(toInt(
+                v + (if v >= 0.0 { 0.5 } else { 0.0 - 0.5 }))));
+            ch = ch + 1;
+        }
+        f = f + 1;
+    }
+    return out;
+}
+
+// G.711 mu-law (North America/Japan) and A-law (Europe)
+// companding, byte per sample, standard segment tables.
+fn audio_mulaw_encode_sample(sample: Int) -> Int {
+    var v = audio_clamp_sample(sample);
+    var sign = 0;
+    if v < 0 {
+        sign = 128;
+        v = 0 - v;
+    }
+    if v > 32635 { v = 32635; }
+    v = v + 132;
+    var exponent = 7;
+    var mask = 16384;
+    while exponent > 0 && (v & mask) == 0 {
+        exponent = exponent - 1;
+        mask = mask / 2;
+    }
+    let mantissa = (v >> (exponent + 3)) & 15;
+    return 255 - (sign | (exponent << 4) | mantissa);
+}
+
+fn audio_mulaw_decode_sample(code: Int) -> Int {
+    let c = 255 - (code & 255);
+    let sign = c & 128;
+    let exponent = (c >> 4) & 7;
+    let mantissa = c & 15;
+    var v = ((mantissa << 3) + 132) << exponent;
+    v = v - 132;
+    if sign != 0 {
+        return 0 - v;
+    }
+    return v;
+}
+
+fn audio_alaw_encode_sample(sample: Int) -> Int {
+    var v = audio_clamp_sample(sample);
+    var sign = 0;
+    if v >= 0 {
+        sign = 128;
+    } else {
+        v = 0 - v;
+    }
+    if v > 32767 { v = 32767; }
+    var exponent = 7;
+    var mask = 16384;
+    while exponent > 0 && (v & mask) == 0 {
+        exponent = exponent - 1;
+        mask = mask / 2;
+    }
+    var mantissa = 0;
+    if exponent == 0 {
+        mantissa = (v >> 4) & 15;
+    } else {
+        mantissa = (v >> (exponent + 3)) & 15;
+    }
+    return (sign | (exponent << 4) | mantissa) ^ 85;
+}
+
+fn audio_alaw_decode_sample(code: Int) -> Int {
+    let c = (code & 255) ^ 85;
+    let sign = c & 128;
+    let exponent = (c >> 4) & 7;
+    let mantissa = c & 15;
+    var v = 0;
+    if exponent == 0 {
+        v = (mantissa << 4) + 8;
+    } else {
+        v = ((mantissa << 4) + 264) << (exponent - 1);
+    }
+    if sign == 0 {
+        return 0 - v;
+    }
+    return v;
+}
+
+// law: 0 = mu-law, 1 = A-law. Encode returns one byte per
+// sample as a String; decode rebuilds a buffer at the given
+// rate/channel count (interleaving preserved).
+fn audio_g711_encode(buf: &AudioBuffer, law: Int) -> String {
+    var pieces: List<String> = [];
+    if !audio_is_valid(buf) {
+        return "";
+    }
+    var i = 0;
+    while i < buf.samples.len() {
+        var code = 0;
+        if law == 1 {
+            code = audio_alaw_encode_sample(buf.samples[i]);
+        } else {
+            code = audio_mulaw_encode_sample(buf.samples[i]);
+        }
+        pieces.push(byte_string(code));
+        i = i + 1;
+    }
+    return audio_join_pieces(pieces);
+}
+
+fn audio_g711_decode(data: &String, law: Int, sample_rate: Int,
+                     channels: Int) -> AudioBuffer {
+    var out = audio_buffer_new(sample_rate, channels);
+    var i = 0;
+    while i < data.len() {
+        var v = 0;
+        if law == 1 {
+            v = audio_alaw_decode_sample(data.byte_at(i));
+        } else {
+            v = audio_mulaw_decode_sample(data.byte_at(i));
+        }
+        out.samples.push(v);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Standard MIDI File: one note list, ticks at 480 PPQ.
+// Encode writes format 0 (single track, tempo meta from bpm);
+// decode reads format 0/1, merges tracks, honours running
+// status and note-on velocity 0 as note-off, skips meta/sysex.
+struct AudioMidiNote {
+    start_tick: Int,
+    duration_tick: Int,
+    channel: Int,
+    pitch: Int,
+    velocity: Int
+}
+
+struct AudioMidiFile {
+    format: Int,
+    ticks_per_quarter: Int,
+    tempo_bpm: Int,
+    notes: List<AudioMidiNote>
+}
+
+fn audio_midi_vlq(value: Int) -> String {
+    var v = value;
+    if v < 0 { v = 0; }
+    var bytes: List<Int> = [];
+    bytes.push(v & 127);
+    v = v >> 7;
+    while v > 0 {
+        bytes.push((v & 127) | 128);
+        v = v >> 7;
+    }
+    var pieces: List<String> = [];
+    var i = bytes.len() - 1;
+    while i >= 0 {
+        pieces.push(byte_string(bytes[i]));
+        i = i - 1;
+    }
+    return audio_join_pieces(pieces);
+}
+
+fn audio_u16be(v: Int) -> String {
+    var pieces: List<String> = [];
+    pieces.push(byte_string((v >> 8) & 255));
+    pieces.push(byte_string(v & 255));
+    return audio_join_pieces(pieces);
+}
+
+fn audio_u32be(v: Int) -> String {
+    var pieces: List<String> = [];
+    pieces.push(byte_string((v >> 24) & 255));
+    pieces.push(byte_string((v >> 16) & 255));
+    pieces.push(byte_string((v >> 8) & 255));
+    pieces.push(byte_string(v & 255));
+    return audio_join_pieces(pieces);
+}
+
+fn audio_midi_encode(notes: &List<AudioMidiNote>,
+                     tempo_bpm: Int) -> String {
+    // Event list as parallel arrays sorted by tick (insertion
+    // sort; note counts in a file we write are modest).
+    var ticks: List<Int> = [];
+    var kinds: List<Int> = [];
+    var chans: List<Int> = [];
+    var pitches: List<Int> = [];
+    var vels: List<Int> = [];
+    var i = 0;
+    while i < notes.len() {
+        let n = notes[i];
+        if n.pitch >= 0 && n.pitch <= 127
+            && n.duration_tick > 0 {
+            var ch = n.channel & 15;
+            var vel = n.velocity;
+            if vel < 1 { vel = 1; }
+            if vel > 127 { vel = 127; }
+            var start = n.start_tick;
+            if start < 0 { start = 0; }
+            ticks.push(start);
+            kinds.push(1);
+            chans.push(ch);
+            pitches.push(n.pitch);
+            vels.push(vel);
+            ticks.push(start + n.duration_tick);
+            kinds.push(0);
+            chans.push(ch);
+            pitches.push(n.pitch);
+            vels.push(0);
+        }
+        i = i + 1;
+    }
+    var a = 1;
+    while a < ticks.len() {
+        var b = a;
+        while b > 0 && (ticks[b] < ticks[b - 1]
+            || (ticks[b] == ticks[b - 1]
+                && kinds[b] < kinds[b - 1])) {
+            let tt = ticks[b]; ticks[b] = ticks[b - 1];
+            ticks[b - 1] = tt;
+            let tk = kinds[b]; kinds[b] = kinds[b - 1];
+            kinds[b - 1] = tk;
+            let tc = chans[b]; chans[b] = chans[b - 1];
+            chans[b - 1] = tc;
+            let tp = pitches[b]; pitches[b] = pitches[b - 1];
+            pitches[b - 1] = tp;
+            let tv = vels[b]; vels[b] = vels[b - 1];
+            vels[b - 1] = tv;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    var bpm = tempo_bpm;
+    if bpm <= 0 { bpm = 120; }
+    let us_per_quarter = 60000000 / bpm;
+    var track: List<String> = [];
+    track.push(audio_midi_vlq(0));
+    track.push(byte_string(255));
+    track.push(byte_string(81));
+    track.push(byte_string(3));
+    track.push(byte_string((us_per_quarter >> 16) & 255));
+    track.push(byte_string((us_per_quarter >> 8) & 255));
+    track.push(byte_string(us_per_quarter & 255));
+    var last_tick = 0;
+    i = 0;
+    while i < ticks.len() {
+        track.push(audio_midi_vlq(ticks[i] - last_tick));
+        last_tick = ticks[i];
+        var status = 128;
+        if kinds[i] == 1 {
+            status = 144;
+        }
+        track.push(byte_string(status | chans[i]));
+        track.push(byte_string(pitches[i]));
+        track.push(byte_string(vels[i]));
+        i = i + 1;
+    }
+    track.push(audio_midi_vlq(0));
+    track.push(byte_string(255));
+    track.push(byte_string(47));
+    track.push(byte_string(0));
+    let track_bytes = audio_join_pieces(track);
+    var pieces: List<String> = [];
+    pieces.push("MThd");
+    pieces.push(audio_u32be(6));
+    pieces.push(audio_u16be(0));
+    pieces.push(audio_u16be(1));
+    pieces.push(audio_u16be(480));
+    pieces.push("MTrk");
+    pieces.push(audio_u32be(track_bytes.len()));
+    pieces.push(track_bytes);
+    return audio_join_pieces(pieces);
+}
+
+fn audio_read_u16be(data: &String, at: Int) -> Int {
+    return data.byte_at(at) * 256 + data.byte_at(at + 1);
+}
+
+fn audio_read_u32be(data: &String, at: Int) -> Int {
+    return data.byte_at(at) * 16777216
+        + data.byte_at(at + 1) * 65536
+        + data.byte_at(at + 2) * 256 + data.byte_at(at + 3);
+}
+
+fn audio_midi_decode(data: &String) -> Option<AudioMidiFile> {
+    if data.len() < 14
+        || !audio_tag_equals(data, 0, &"MThd") {
+        return Option::None;
+    }
+    let header_len = audio_read_u32be(data, 4);
+    if header_len < 6 || 8 + header_len > data.len() {
+        return Option::None;
+    }
+    let format = audio_read_u16be(data, 8);
+    let track_count = audio_read_u16be(data, 10);
+    let division = audio_read_u16be(data, 12);
+    if format > 1 || division == 0 || division >= 32768 {
+        return Option::None;
+    }
+    var notes: List<AudioMidiNote> = [];
+    var tempo_bpm = 120;
+    var pos = 8 + header_len;
+    var track_index = 0;
+    while track_index < track_count && pos + 8 <= data.len() {
+        if !audio_tag_equals(data, pos, &"MTrk") {
+            return Option::None;
+        }
+        let track_len = audio_read_u32be(data, pos + 4);
+        var p = pos + 8;
+        let track_end = p + track_len;
+        if track_end > data.len() {
+            return Option::None;
+        }
+        var tick = 0;
+        var running = 0;
+        // Open notes: parallel arrays keyed channel*128+pitch.
+        var open_tick: List<Int> = [];
+        var open_vel: List<Int> = [];
+        var oi = 0;
+        while oi < 16 * 128 {
+            open_tick.push(0 - 1);
+            open_vel.push(0);
+            oi = oi + 1;
+        }
+        while p < track_end {
+            // Delta time VLQ.
+            var delta = 0;
+            var gcount = 0;
+            var more = true;
+            while more && p < track_end && gcount < 5 {
+                let bb = data.byte_at(p);
+                p = p + 1;
+                delta = (delta << 7) | (bb & 127);
+                more = (bb & 128) != 0;
+                gcount = gcount + 1;
+            }
+            tick = tick + delta;
+            if p >= track_end {
+                return Option::None;
+            }
+            var status = data.byte_at(p);
+            if status < 128 {
+                if running == 0 {
+                    return Option::None;
+                }
+                status = running;
+            } else {
+                p = p + 1;
+                if status < 240 {
+                    running = status;
+                } else {
+                    running = 0;
+                }
+            }
+            if status == 255 {
+                if p >= track_end {
+                    return Option::None;
+                }
+                let meta = data.byte_at(p);
+                p = p + 1;
+                var meta_len = 0;
+                var mg = 0;
+                var mmore = true;
+                while mmore && p < track_end && mg < 5 {
+                    let bb = data.byte_at(p);
+                    p = p + 1;
+                    meta_len = (meta_len << 7) | (bb & 127);
+                    mmore = (bb & 128) != 0;
+                    mg = mg + 1;
+                }
+                if meta == 81 && meta_len == 3
+                    && p + 3 <= track_end {
+                    let us = data.byte_at(p) * 65536
+                        + data.byte_at(p + 1) * 256
+                        + data.byte_at(p + 2);
+                    if us > 0 {
+                        tempo_bpm = 60000000 / us;
+                    }
+                }
+                p = p + meta_len;
+            } else if status == 240 || status == 247 {
+                var sysex_len = 0;
+                var sg = 0;
+                var smore = true;
+                while smore && p < track_end && sg < 5 {
+                    let bb = data.byte_at(p);
+                    p = p + 1;
+                    sysex_len = (sysex_len << 7) | (bb & 127);
+                    smore = (bb & 128) != 0;
+                    sg = sg + 1;
+                }
+                p = p + sysex_len;
+            } else {
+                let kind = status & 240;
+                let channel = status & 15;
+                var data_bytes = 2;
+                if kind == 192 || kind == 208 {
+                    data_bytes = 1;
+                }
+                if p + data_bytes > track_end {
+                    return Option::None;
+                }
+                let d1 = data.byte_at(p) & 127;
+                var d2 = 0;
+                if data_bytes == 2 {
+                    d2 = data.byte_at(p + 1) & 127;
+                }
+                p = p + data_bytes;
+                if kind == 144 && d2 > 0 {
+                    open_tick[channel * 128 + d1] = tick;
+                    open_vel[channel * 128 + d1] = d2;
+                } else if kind == 128
+                    || (kind == 144 && d2 == 0) {
+                    let started = open_tick[channel * 128 + d1];
+                    if started >= 0 {
+                        notes.push(AudioMidiNote {
+                            start_tick: started,
+                            duration_tick: tick - started,
+                            channel: channel, pitch: d1,
+                            velocity: open_vel[
+                                channel * 128 + d1] });
+                        open_tick[channel * 128 + d1] = 0 - 1;
+                    }
+                }
+            }
+            if p > track_end {
+                return Option::None;
+            }
+        }
+        pos = track_end;
+        track_index = track_index + 1;
+    }
+    return Option::Some(AudioMidiFile {
+        format: format, ticks_per_quarter: division,
+        tempo_bpm: tempo_bpm, notes: notes });
+}
+
+// MFCC features for one frame: pre-emphasis is the caller's
+// choice; here: Hann window, power spectrum, mel filterbank
+// (26 filters default shape), log, DCT-II, first `count`
+// coefficients (c0 included). Frame = first fft_size frames,
+// mono-mixed; shorter input is zero-padded by the FFT helper.
+fn audio_empty_floats() -> List<Float> {
+    var empty: List<Float> = [];
+    return empty;
+}
+
+fn audio_mfcc(buf: &AudioBuffer, fft_size: Int, filters: Int,
+              count: Int) -> List<Float> {
+    var out: List<Float> = [];
+    if !audio_is_valid(buf) || filters <= 0 || count <= 0 {
+        return audio_empty_floats();
+    }
+    let mags = audio_fft_magnitudes(buf, fft_size);
+    if mags.len() == 0 {
+        return audio_empty_floats();
+    }
+    let nyquist = toFloat(buf.sample_rate) / 2.0;
+    let mel_low = 2595.0 * audio_ln(1.0) / 2.302585092994046;
+    let mel_high = 2595.0
+        * audio_ln(1.0 + nyquist / 700.0) / 2.302585092994046;
+    var points: List<Float> = [];
+    var i = 0;
+    while i < filters + 2 {
+        let mel = mel_low + (mel_high - mel_low)
+            * toFloat(i) / toFloat(filters + 1);
+        let freq = 700.0
+            * (audio_exp(mel * 2.302585092994046 / 2595.0) - 1.0);
+        points.push(freq * toFloat(fft_size)
+            / toFloat(buf.sample_rate));
+        i = i + 1;
+    }
+    var log_energies: List<Float> = [];
+    var f = 0;
+    while f < filters {
+        let left = points[f];
+        let centre = points[f + 1];
+        let right = points[f + 2];
+        var energy = 0.0;
+        var bin = 0;
+        while bin < mags.len() {
+            let bf = toFloat(bin);
+            var w = 0.0;
+            if bf > left && bf <= centre && centre > left {
+                w = (bf - left) / (centre - left);
+            } else if bf > centre && bf < right
+                && right > centre {
+                w = (right - bf) / (right - centre);
+            }
+            energy = energy + w * mags[bin] * mags[bin];
+            bin = bin + 1;
+        }
+        if energy < 0.0000000001 {
+            energy = 0.0000000001;
+        }
+        log_energies.push(audio_ln(energy));
+        f = f + 1;
+    }
+    var c = 0;
+    while c < count {
+        var sum = 0.0;
+        f = 0;
+        while f < filters {
+            sum = sum + log_energies[f] * audio_cos(
+                3.141592653589793 * toFloat(c)
+                    * (toFloat(f) + 0.5) / toFloat(filters));
+            f = f + 1;
+        }
+        out.push(sum);
+        c = c + 1;
+    }
+    return out;
 }

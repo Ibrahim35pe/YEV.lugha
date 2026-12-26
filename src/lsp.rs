@@ -30,9 +30,12 @@
 //! the file, within the one open file; they are token-based so
 //! strings and comments never match, member accesses are
 //! excluded from top-level renames, and occurrences shadowed
-//! by a local binding are excluded. Cross-file references and
-//! rename, call/type hierarchy, range formatting and a debugger
-//! are not implemented. Symbols come from the expanded AST, so
+//! by a local binding are excluded. References/rename also
+//! cross files: the declaring file plus open/workspace files
+//! that import it. Range formatting formats the selected
+//! lines (expanding to the whole document when formatting
+//! changes the line count). Call/type hierarchy and a
+//! debugger are not implemented. Symbols come from the expanded AST, so
 //! a `class` appears as its struct with methods merged in, and
 //! `@derive` methods may appear under their impl. Formatting
 //! uses a source-preserving parse, so metaprogramming files
@@ -788,6 +791,7 @@ const BUILTINS: &[&str] = &[
     "io_watch_open",
     "io_watch_next",
     "io_watch_close",
+    "io_chmod",
     "fsync_file",
     "fsync_dir",
     "list_dir",
@@ -807,6 +811,8 @@ const BUILTINS: &[&str] = &[
     "downcast",
     "is_a",
     "class_name",
+    "class_parent_name",
+    "class_ancestors",
 ];
 
 struct Doc {
@@ -973,7 +979,7 @@ pub fn run() -> std::process::ExitCode {
                     &mut out,
                     &id,
                     &format!(
-                        "{{\"capabilities\":{{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{{\"openClose\":true,\"change\":2,\"save\":{{\"includeText\":true}}}},\"hoverProvider\":true,\"definitionProvider\":true,\"declarationProvider\":true,\"typeDefinitionProvider\":true,\"implementationProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\",\":\",\"\\\"\"]}},\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"],\"retriggerCharacters\":[\",\"]}},\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"referencesProvider\":true,\"renameProvider\":{{\"prepareProvider\":true}},\"documentHighlightProvider\":true,\"documentFormattingProvider\":true,\"foldingRangeProvider\":true,\"documentLinkProvider\":{{\"resolveProvider\":false}},\"inlayHintProvider\":true,\"codeActionProvider\":{{\"codeActionKinds\":[\"quickfix\",\"source.formatAll\"]}},\"semanticTokensProvider\":{{\"legend\":{{\"tokenTypes\":[\"keyword\",\"function\",\"type\",\"variable\",\"property\",\"enumMember\",\"string\",\"number\",\"comment\",\"parameter\"],\"tokenModifiers\":[\"declaration\",\"readonly\"]}},\"full\":true,\"range\":true}}}},\"serverInfo\":{{\"name\":\"yev-lsp\",\"version\":\"{}\"}}}}",
+                        "{{\"capabilities\":{{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{{\"openClose\":true,\"change\":2,\"save\":{{\"includeText\":true}}}},\"hoverProvider\":true,\"definitionProvider\":true,\"declarationProvider\":true,\"typeDefinitionProvider\":true,\"implementationProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\",\":\",\"\\\"\"]}},\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"],\"retriggerCharacters\":[\",\"]}},\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"referencesProvider\":true,\"renameProvider\":{{\"prepareProvider\":true}},\"documentHighlightProvider\":true,\"documentFormattingProvider\":true,\"documentRangeFormattingProvider\":true,\"selectionRangeProvider\":true,\"callHierarchyProvider\":true,\"typeHierarchyProvider\":true,\"codeLensProvider\":{{\"resolveProvider\":false}},\"documentOnTypeFormattingProvider\":{{\"firstTriggerCharacter\":\"\\n\",\"moreTriggerCharacter\":[\"}}\",\";\"]}},\"foldingRangeProvider\":true,\"documentLinkProvider\":{{\"resolveProvider\":false}},\"inlayHintProvider\":true,\"codeActionProvider\":{{\"codeActionKinds\":[\"quickfix\",\"source.formatAll\"]}},\"semanticTokensProvider\":{{\"legend\":{{\"tokenTypes\":[\"keyword\",\"function\",\"type\",\"variable\",\"property\",\"enumMember\",\"string\",\"number\",\"comment\",\"parameter\"],\"tokenModifiers\":[\"declaration\",\"readonly\"]}},\"full\":true,\"range\":true}}}},\"serverInfo\":{{\"name\":\"yev-lsp\",\"version\":\"{}\"}}}}",
                         crate::VERSION
                     ),
                 );
@@ -1288,34 +1294,42 @@ pub fn run() -> std::process::ExitCode {
                 let source = docs.get(&uri).map(|d| d.text.clone()).unwrap_or_default();
                 let texts = doc_texts(&docs);
                 let resolved = resolve_at(&source, &uri, &texts, line, character);
-                // Occurrence set for the resolved symbol, when
-                // it lives in this file and is safe to touch.
-                let occurrence_set = |include_declaration: bool| -> Option<Vec<(Pos, Pos)>> {
-                    let (_, _, _, r) = resolved.as_ref()?;
-                    if r.is_builtin || r.uri.is_some() {
-                        return None;
-                    }
-                    if r.is_local {
-                        let local = r.local.as_ref()?;
-                        Some(local_occurrences(&source, local, include_declaration))
-                    } else if r.is_top {
-                        Some(occurrences(
-                            &source,
-                            &r.name,
-                            r.name_span,
-                            include_declaration,
-                        ))
-                    } else if unique_member(&source, &r.name) {
-                        Some(member_occurrences(
-                            &source,
-                            &r.name,
-                            r.name_span,
-                            include_declaration,
-                        ))
-                    } else {
-                        None
-                    }
-                };
+                // Occurrence set for the resolved symbol:
+                // locals stay in this file; top-level and
+                // unique-member symbols cross files (the
+                // declaring file plus importers).
+                let occurrence_set =
+                    |include_declaration: bool| -> Option<Vec<(String, Vec<(Pos, Pos)>)>> {
+                        let (_, _, _, r) = resolved.as_ref()?;
+                        if r.is_builtin {
+                            return None;
+                        }
+                        if r.is_local {
+                            let local = r.local.as_ref()?;
+                            Some(vec![(
+                                uri.clone(),
+                                local_occurrences(&source, local, include_declaration),
+                            )])
+                        } else if r.is_top
+                            || unique_member(r.target_source.as_deref().unwrap_or(&source), &r.name)
+                        {
+                            let target_uri = r.uri.clone().unwrap_or_else(|| uri.clone());
+                            let target_source =
+                                r.target_source.clone().unwrap_or_else(|| source.clone());
+                            Some(cross_file_occurrences(
+                                &target_uri,
+                                &target_source,
+                                &r.name,
+                                r.name_span,
+                                include_declaration,
+                                !r.is_top,
+                                &texts,
+                                &roots,
+                            ))
+                        } else {
+                            None
+                        }
+                    };
                 match method.as_str() {
                     "textDocument/references" => {
                         let include_declaration = params
@@ -1325,12 +1339,14 @@ pub fn run() -> std::process::ExitCode {
                         let locations = occurrence_set(include_declaration)
                             .unwrap_or_default()
                             .iter()
-                            .map(|(s, e)| {
-                                format!(
-                                    "{{\"uri\":\"{}\",\"range\":{}}}",
-                                    json_escape(&uri),
-                                    range_json(*s, *e)
-                                )
+                            .flat_map(|(file_uri, occs)| {
+                                occs.iter().map(move |(s, e)| {
+                                    format!(
+                                        "{{\"uri\":\"{}\",\"range\":{}}}",
+                                        json_escape(file_uri),
+                                        range_json(*s, *e)
+                                    )
+                                })
                             })
                             .collect::<Vec<_>>()
                             .join(",");
@@ -1338,8 +1354,13 @@ pub fn run() -> std::process::ExitCode {
                     }
                     "textDocument/documentHighlight" => {
                         let toks = tokens_of(&source);
-                        let highlights = occurrence_set(true)
+                        let current_occs: Vec<(Pos, Pos)> = occurrence_set(true)
                             .unwrap_or_default()
+                            .into_iter()
+                            .filter(|(u, _)| u == &uri)
+                            .flat_map(|(_, occs)| occs)
+                            .collect();
+                        let highlights = current_occs
                             .iter()
                             .map(|(s, e)| {
                                 // Write when followed by an
@@ -1390,23 +1411,37 @@ pub fn run() -> std::process::ExitCode {
                             .unwrap_or_default()
                             .to_string();
                         match (&resolved, occurrence_set(true)) {
-                            (Some((word, _, _, r)), Some(occs)) => {
+                            (Some((word, _, _, r)), Some(per_file)) => {
+                                let target_source = r
+                                    .target_source
+                                    .clone()
+                                    .unwrap_or_else(|| source.clone());
                                 let validation = if r.is_local {
                                     valid_local_name(&new_name, &source, r)
                                 } else if r.is_top {
-                                    valid_new_name(&new_name, &source, word)
+                                    valid_new_name(&new_name, &target_source, word)
                                 } else {
-                                    valid_member_name(&new_name, &source, r)
+                                    valid_member_name(&new_name, &target_source, r)
                                 };
                                 match validation {
                                     Ok(()) => {
-                                        let edits = occs
+                                        let changes = per_file
                                             .iter()
-                                            .map(|(s, e)| {
+                                            .map(|(file_uri, occs)| {
+                                                let edits = occs
+                                                    .iter()
+                                                    .map(|(s, e)| {
+                                                        format!(
+                                                            "{{\"range\":{},\"newText\":\"{}\"}}",
+                                                            range_json(*s, *e),
+                                                            json_escape(&new_name)
+                                                        )
+                                                    })
+                                                    .collect::<Vec<_>>()
+                                                    .join(",");
                                                 format!(
-                                                    "{{\"range\":{},\"newText\":\"{}\"}}",
-                                                    range_json(*s, *e),
-                                                    json_escape(&new_name)
+                                                    "\"{}\":[{edits}]",
+                                                    json_escape(file_uri)
                                                 )
                                             })
                                             .collect::<Vec<_>>()
@@ -1414,10 +1449,7 @@ pub fn run() -> std::process::ExitCode {
                                         send_result(
                                             &mut out,
                                             &id,
-                                            &format!(
-                                                "{{\"changes\":{{\"{}\":[{edits}]}}}}",
-                                                json_escape(&uri)
-                                            ),
+                                            &format!("{{\"changes\":{{{changes}}}}}"),
                                         );
                                     }
                                     Err(message) => {
@@ -1425,12 +1457,6 @@ pub fn run() -> std::process::ExitCode {
                                     }
                                 }
                             }
-                            (Some((_, _, _, r)), None) if r.uri.is_some() => send_error(
-                                &mut out,
-                                &id,
-                                -32602,
-                                "rename across files is not supported; rename it in the file that declares it",
-                            ),
                             (Some((_, _, _, r)), None) if !r.is_top && !r.is_local => {
                                 send_error(
                                     &mut out,
@@ -1443,7 +1469,7 @@ pub fn run() -> std::process::ExitCode {
                                 &mut out,
                                 &id,
                                 -32602,
-                                "rename is supported for top-level declarations, locals and unique members in this file",
+                                "rename is supported for top-level declarations, locals and unique members",
                             ),
                         }
                     }
@@ -1476,6 +1502,54 @@ pub fn run() -> std::process::ExitCode {
                         let formatted = reindent(&formatted, tab_size, insert_spaces);
                         let result = if formatted == source {
                             "[]".to_string()
+                        } else if method == "textDocument/rangeFormatting" {
+                            // Format the selected lines: when
+                            // formatting keeps the line count,
+                            // return an edit for exactly the
+                            // requested lines; otherwise the
+                            // selection cannot be mapped, so
+                            // return a whole-document edit.
+                            let range = params.get("range");
+                            let start_line = range
+                                .and_then(|r| r.get("start"))
+                                .and_then(|p| p.get("line"))
+                                .and_then(|v| v.as_usize())
+                                .unwrap_or(0);
+                            let end_line = range
+                                .and_then(|r| r.get("end"))
+                                .and_then(|p| p.get("line"))
+                                .and_then(|v| v.as_usize())
+                                .unwrap_or(start_line);
+                            let src_lines: Vec<&str> = source.lines().collect();
+                            let fmt_lines: Vec<&str> = formatted.lines().collect();
+                            if src_lines.len() == fmt_lines.len() && end_line < fmt_lines.len() {
+                                let new_text = fmt_lines[start_line..=end_line].join("\n");
+                                let old_text = src_lines[start_line..=end_line].join("\n");
+                                if new_text == old_text {
+                                    "[]".to_string()
+                                } else {
+                                    format!(
+                                        "[{{\"range\":{},\"newText\":\"{}\"}}]",
+                                        range_json(
+                                            (start_line, 0),
+                                            (
+                                                end_line,
+                                                src_lines[end_line]
+                                                    .chars()
+                                                    .map(|c| c.len_utf16())
+                                                    .sum()
+                                            )
+                                        ),
+                                        json_escape(&new_text)
+                                    )
+                                }
+                            } else {
+                                format!(
+                                    "[{{\"range\":{},\"newText\":\"{}\"}}]",
+                                    range_json((0, 0), doc_end_pos(&source)),
+                                    json_escape(&formatted)
+                                )
+                            }
                         } else {
                             format!(
                                 "[{{\"range\":{},\"newText\":\"{}\"}}]",
@@ -1486,6 +1560,74 @@ pub fn run() -> std::process::ExitCode {
                         send_result(&mut out, &id, &result);
                     }
                 }
+            }
+            "textDocument/rangeFormatting" => {
+                let id = id.unwrap_or(Json::Num("1".into()));
+                let uri = param_uri(&params);
+                let source = docs.get(&uri).map(|d| d.text.clone()).unwrap_or_default();
+                let options = params.get("options");
+                let tab_size = options
+                    .and_then(|o| o.get("tabSize"))
+                    .and_then(|v| v.as_usize())
+                    .unwrap_or(4)
+                    .clamp(1, 16);
+                let insert_spaces = options
+                    .and_then(|o| o.get("insertSpaces"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let range = params.get("range");
+                let start_line = range
+                    .and_then(|r| r.get("start"))
+                    .and_then(|p| p.get("line"))
+                    .and_then(|v| v.as_usize())
+                    .unwrap_or(0);
+                let end_line = range
+                    .and_then(|r| r.get("end"))
+                    .and_then(|p| p.get("line"))
+                    .and_then(|v| v.as_usize())
+                    .unwrap_or(start_line);
+                match parse_doc_fmt(&source) {
+                    None => send_error(
+                        &mut out,
+                        &id,
+                        -32602,
+                        "cannot format: the document does not parse",
+                    ),
+                    Some(prog) => {
+                        let formatted = crate::fmt::format_program_with_source(&prog, &source);
+                        let formatted = reindent(&formatted, tab_size, insert_spaces);
+                        let edits = range_format_edits(&source, &formatted, start_line, end_line);
+                        let result = edits
+                            .iter()
+                            .map(|(s, e, text)| {
+                                format!(
+                                    "{{\"range\":{},\"newText\":\"{}\"}}",
+                                    range_json(*s, *e),
+                                    json_escape(text)
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        send_result(&mut out, &id, &format!("[{result}]"));
+                    }
+                }
+            }
+            "textDocument/selectionRange" => {
+                let id = id.unwrap_or(Json::Num("1".into()));
+                let uri = param_uri(&params);
+                let source = docs.get(&uri).map(|d| d.text.clone()).unwrap_or_default();
+                let mut results: Vec<String> = Vec::new();
+                if let Some(Json::Arr(positions)) = params.get("positions") {
+                    for position in positions {
+                        let line = position.get("line").and_then(|v| v.as_usize()).unwrap_or(0);
+                        let character = position
+                            .get("character")
+                            .and_then(|v| v.as_usize())
+                            .unwrap_or(0);
+                        results.push(selection_range_json(&source, line, character));
+                    }
+                }
+                send_result(&mut out, &id, &format!("[{}]", results.join(",")));
             }
             "textDocument/semanticTokens/full" | "textDocument/semanticTokens/range" => {
                 let id = id.unwrap_or(Json::Num("1".into()));
@@ -1573,6 +1715,96 @@ pub fn run() -> std::process::ExitCode {
                 };
                 let actions = code_actions(&source, &uri, &diags, only.as_deref());
                 send_result(&mut out, &id, &format!("[{}]", actions.join(",")));
+            }
+
+            "textDocument/prepareCallHierarchy" | "textDocument/prepareTypeHierarchy" => {
+                let id = id.unwrap_or(Json::Num("1".into()));
+                let uri = param_uri(&params);
+                let source = docs.get(&uri).map(|d| d.text.clone()).unwrap_or_default();
+                let (line, character) = param_position(&params);
+                let result = if method == "textDocument/prepareCallHierarchy" {
+                    prepare_call_hierarchy(&source, &uri, line, character)
+                } else {
+                    prepare_type_hierarchy(&source, &uri, line, character)
+                };
+                send_result(&mut out, &id, &result);
+            }
+            "callHierarchy/incomingCalls"
+            | "callHierarchy/outgoingCalls"
+            | "typeHierarchy/supertypes"
+            | "typeHierarchy/subtypes" => {
+                let id = id.unwrap_or(Json::Num("1".into()));
+                let item = params.get("item");
+                let uri = item
+                    .and_then(|i| i.get("uri"))
+                    .and_then(|u| u.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let name = item
+                    .and_then(|i| i.get("data"))
+                    .and_then(|d| d.get("name"))
+                    .and_then(|n| n.as_str())
+                    .or_else(|| item.and_then(|i| i.get("name")).and_then(|n| n.as_str()))
+                    .unwrap_or_default()
+                    .to_string();
+                let source = docs.get(&uri).map(|d| d.text.clone()).unwrap_or_default();
+                let result = match method.as_str() {
+                    "callHierarchy/incomingCalls" => {
+                        call_hierarchy_calls(&source, &uri, &name, true)
+                    }
+                    "callHierarchy/outgoingCalls" => {
+                        call_hierarchy_calls(&source, &uri, &name, false)
+                    }
+                    "typeHierarchy/supertypes" => {
+                        type_hierarchy_related(&source, &uri, &name, true)
+                    }
+                    _ => type_hierarchy_related(&source, &uri, &name, false),
+                };
+                send_result(&mut out, &id, &result);
+            }
+            "textDocument/codeLens" => {
+                let id = id.unwrap_or(Json::Num("1".into()));
+                let uri = param_uri(&params);
+                let source = docs.get(&uri).map(|d| d.text.clone()).unwrap_or_default();
+                send_result(&mut out, &id, &code_lenses(&source, &uri));
+            }
+            "textDocument/onTypeFormatting" => {
+                let id = id.unwrap_or(Json::Num("1".into()));
+                let uri = param_uri(&params);
+                let source = docs.get(&uri).map(|d| d.text.clone()).unwrap_or_default();
+                let ch = params
+                    .get("ch")
+                    .and_then(|c| c.as_str())
+                    .unwrap_or_default();
+                // Only structural triggers reformat; other
+                // characters are a no-op edit list. Unparseable
+                // mid-typing code is also a no-op, never an
+                // error the editor surfaces while typing.
+                let mut result = "[]".to_string();
+                if matches!(ch, "\n" | "}" | ";") {
+                    if let Some(prog) = parse_doc_fmt(&source) {
+                        let options = params.get("options");
+                        let tab_size = options
+                            .and_then(|o| o.get("tabSize"))
+                            .and_then(|v| v.as_usize())
+                            .unwrap_or(4)
+                            .clamp(1, 16);
+                        let insert_spaces = options
+                            .and_then(|o| o.get("insertSpaces"))
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true);
+                        let formatted = crate::fmt::format_program_with_source(&prog, &source);
+                        let formatted = reindent(&formatted, tab_size, insert_spaces);
+                        if formatted != source {
+                            result = format!(
+                                "[{{\"range\":{},\"newText\":\"{}\"}}]",
+                                range_json((0, 0), doc_end_pos(&source)),
+                                json_escape(&formatted)
+                            );
+                        }
+                    }
+                }
+                send_result(&mut out, &id, &result);
             }
             "workspace/symbol" => {
                 let id = id.unwrap_or(Json::Num("1".into()));
@@ -1947,7 +2179,7 @@ fn document_symbols(source: &str) -> Vec<Symbol> {
     let mut out: Vec<Symbol> = Vec::new();
     for (i, item) in prog.items.iter().enumerate() {
         match item {
-            Item::Import(_, _) => {}
+            Item::Import(_, _, _, _) => {}
             Item::Fn(f) => {
                 if !f.name.starts_with('$') {
                     out.push(leaf_symbol(
@@ -2192,7 +2424,7 @@ fn top_level_decls(source: &str) -> Vec<(String, u32, Span, String)> {
             Item::Class(c) => (&c.name, 5, c.span),
             Item::Macro(m) => (&m.name, 12, m.span),
             Item::Actor(a) => (&a.name, 5, a.span),
-            Item::Import(_, _) | Item::Impl(_) => continue,
+            Item::Import(_, _, _, _) | Item::Impl(_) => continue,
         };
         if name.starts_with('$') {
             continue;
@@ -2262,6 +2494,70 @@ fn word_range_at(source: &str, line: usize, character_utf16: usize) -> Option<(S
 /// (parameter, `let`/`var`, loop, pattern or closure binding) —
 /// renaming the top-level name must not touch the local's uses.
 /// Strings and comments never produce tokens, so they never match.
+/// Occurrences of a top-level (or unique-member) symbol
+/// across files: the declaring file, plus every open or
+/// workspace file that imports it. Files declaring their
+/// own top-level symbol of the same name are skipped.
+#[allow(clippy::too_many_arguments)]
+fn cross_file_occurrences(
+    target_uri: &str,
+    target_source: &str,
+    name: &str,
+    decl_name_span: Span,
+    include_declaration: bool,
+    is_member: bool,
+    docs: &std::collections::HashMap<String, String>,
+    roots: &[String],
+) -> Vec<(String, Vec<(Pos, Pos)>)> {
+    let mut files: Vec<(String, String)> = Vec::new();
+    let open_paths: Vec<String> = docs.keys().map(|uri| uri_to_path(uri)).collect();
+    for (uri, text) in scan_workspace(roots) {
+        if !open_paths.contains(&uri_to_path(&uri)) {
+            files.push((uri, text));
+        }
+    }
+    let mut uris: Vec<&String> = docs.keys().collect();
+    uris.sort();
+    for uri in uris {
+        files.push((uri.clone(), docs[uri].clone()));
+    }
+    if !files.iter().any(|(u, _)| u == target_uri) {
+        files.push((target_uri.to_string(), target_source.to_string()));
+    }
+    let target_path = uri_to_path(target_uri);
+    let mut out = Vec::new();
+    for (file_uri, text) in &files {
+        let is_target = uri_to_path(file_uri) == target_path;
+        if !is_target {
+            if !is_member && all_decls(text).iter().any(|d| d.is_top && d.name == name) {
+                continue;
+            }
+            let imports_target = imports_of(text).iter().any(|(written, _)| {
+                read_import(file_uri, docs, written)
+                    .map(|(u, _)| uri_to_path(&u) == target_path)
+                    .unwrap_or(false)
+            });
+            if !imports_target {
+                continue;
+            }
+        }
+        let decl_span = if is_target {
+            decl_name_span
+        } else {
+            Span::default()
+        };
+        let occs = if is_member {
+            member_occurrences(text, name, decl_span, include_declaration)
+        } else {
+            occurrences(text, name, decl_span, include_declaration)
+        };
+        if !occs.is_empty() {
+            out.push((file_uri.clone(), occs));
+        }
+    }
+    out
+}
+
 fn occurrences(
     source: &str,
     name: &str,
@@ -2969,7 +3265,7 @@ fn all_decls(source: &str) -> Vec<DeclInfo> {
     };
     for item in &prog.items {
         match item {
-            Item::Import(_, _) => {}
+            Item::Import(_, _, _, _) => {}
             Item::Fn(f) => push(decl_info(
                 source,
                 &f.name,
@@ -3591,6 +3887,17 @@ fn stmt_locals(source: &str, stmt: &Stmt, block_end: Span, out: &mut Vec<LocalIn
         }
         Stmt::Expr(expr) => expr_locals(source, expr, out),
         Stmt::Break(_, _) | Stmt::Continue(_, _) => {}
+        Stmt::GuardLet { value, els, .. } => {
+            expr_locals(source, value, out);
+            for s in &els.stmts {
+                stmt_locals(source, s, block_end, out);
+            }
+        }
+        Stmt::LocalFn(decl) => {
+            for s in &decl.body.stmts {
+                stmt_locals(source, s, block_end, out);
+            }
+        }
     }
 }
 
@@ -3688,9 +3995,24 @@ fn expr_locals(source: &str, expr: &Expr, out: &mut Vec<LocalInfo>) {
         ExprKind::Block(block) | ExprKind::Defer(block) => block_locals(source, block, out),
         ExprKind::Select(arms) => {
             for arm in arms {
-                if let SelectArmKind::Recv { binding, channel } = &arm.kind {
-                    expr_locals(source, channel, out);
-                    if let Some(name) = binding {
+                let arm_binding = match &arm.kind {
+                    SelectArmKind::Recv { binding, channel } => {
+                        expr_locals(source, channel, out);
+                        binding
+                    }
+                    SelectArmKind::Send {
+                        binding,
+                        channel,
+                        value,
+                    } => {
+                        expr_locals(source, channel, out);
+                        expr_locals(source, value, out);
+                        binding
+                    }
+                    _ => &None,
+                };
+                {
+                    if let Some(name) = arm_binding {
                         if name != "_" {
                             let name_span =
                                 name_token_span(source, name, arm.span).unwrap_or(arm.span);
@@ -3715,9 +4037,10 @@ fn expr_locals(source: &str, expr: &Expr, out: &mut Vec<LocalInfo>) {
             expr_locals(source, cond, out);
             block_locals(source, els, out);
         }
-        ExprKind::Yield(inner) | ExprKind::YieldFrom(inner) | ExprKind::NamedArg(_, inner) => {
-            expr_locals(source, inner, out)
-        }
+        ExprKind::Yield(inner)
+        | ExprKind::YieldFrom(inner)
+        | ExprKind::NamedArg(_, inner)
+        | ExprKind::Spread(inner) => expr_locals(source, inner, out),
         ExprKind::MacroCall(_, args) => {
             for arg in args {
                 expr_locals(source, arg, out);
@@ -3730,6 +4053,31 @@ fn expr_locals(source: &str, expr: &Expr, out: &mut Vec<LocalInfo>) {
         | ExprKind::Bool(_)
         | ExprKind::Name(_)
         | ExprKind::Qualified(_) => {}
+        ExprKind::SafeNav(inner, _, args) => {
+            expr_locals(source, inner, out);
+            if let Some(args) = args {
+                for a in args {
+                    expr_locals(source, a, out);
+                }
+            }
+        }
+        ExprKind::Coalesce(a, b) => {
+            expr_locals(source, a, out);
+            expr_locals(source, b, out);
+        }
+        ExprKind::When(scrut, arms) => {
+            expr_locals(source, scrut, out);
+            for arm in arms {
+                if let ArmBody::Expr(e) = &arm.body {
+                    expr_locals(source, e, out);
+                }
+            }
+        }
+        ExprKind::SpreadList(items) => {
+            for i in items {
+                expr_locals(source, i, out);
+            }
+        }
     }
 }
 
@@ -3851,6 +4199,10 @@ const BUILTIN_SIGS: &[(&str, &str)] = &[
         "fn io_watch_next(handle: Int, timeout_ms: Int) -> String",
     ),
     ("io_watch_close", "fn io_watch_close(handle: Int) -> Bool"),
+    (
+        "io_chmod",
+        "fn io_chmod(path: String, mode: Int) -> Int",
+    ),
     ("fsync_file", "fn fsync_file(path: String) -> Bool"),
     ("fsync_dir", "fn fsync_dir(path: String) -> Bool"),
     (
@@ -4297,7 +4649,7 @@ fn imports_of(source: &str) -> Vec<(String, Span)> {
             .items
             .iter()
             .filter_map(|item| match item {
-                Item::Import(path, span) => Some((path.clone(), *span)),
+                Item::Import(path, span, _, _) => Some((path.clone(), *span)),
                 _ => None,
             })
             .collect(),
@@ -5191,6 +5543,17 @@ fn inlay_hints(source: &str, range: Option<(usize, usize)>) -> Vec<String> {
             }
             Stmt::Expr(expr) => walk_expr(source, expr, decls, in_range, out),
             Stmt::Break(_, _) | Stmt::Continue(_, _) => {}
+            Stmt::GuardLet { value, els, .. } => {
+                walk_expr(source, value, decls, in_range, out);
+                for s in &els.stmts {
+                    walk_stmt(source, s, decls, in_range, out);
+                }
+            }
+            Stmt::LocalFn(decl) => {
+                for s in &decl.body.stmts {
+                    walk_stmt(source, s, decls, in_range, out);
+                }
+            }
         }
     }
     fn walk_expr(
@@ -5438,6 +5801,179 @@ fn doc_end_pos(source: &str) -> Pos {
             last.chars().map(|c| c.len_utf16()).sum(),
         )
     }
+}
+
+/// Range formatting edits: format the whole document, diff
+/// old vs new lines (LCS), and return only the edit hunks
+/// whose old lines intersect the requested line range.
+/// Lines outside the selection are never rewritten, even
+/// when the formatter would change them.
+fn range_format_edits(
+    source: &str,
+    formatted: &str,
+    start_line: usize,
+    end_line: usize,
+) -> Vec<(Pos, Pos, String)> {
+    if source == formatted {
+        return Vec::new();
+    }
+    let old: Vec<&str> = source.lines().collect();
+    let new: Vec<&str> = formatted.lines().collect();
+    // LCS table over lines (documents are editor-sized; cap
+    // the quadratic table and fall back to one whole-range
+    // edit for very large files).
+    if old.len() > 4000 || new.len() > 4000 {
+        let end = end_line.min(old.len().saturating_sub(1));
+        let replacement: Vec<&str> = new
+            .iter()
+            .skip(start_line)
+            .take(end + 1 - start_line.min(end))
+            .cloned()
+            .collect();
+        return vec![(
+            (start_line, 0),
+            (
+                end,
+                old.get(end)
+                    .map(|l| l.chars().map(|c| c.len_utf16()).sum())
+                    .unwrap_or(0),
+            ),
+            replacement.join("\n"),
+        )];
+    }
+    let mut lcs = vec![vec![0usize; new.len() + 1]; old.len() + 1];
+    for i in (0..old.len()).rev() {
+        for j in (0..new.len()).rev() {
+            lcs[i][j] = if old[i] == new[j] {
+                lcs[i + 1][j + 1] + 1
+            } else {
+                lcs[i + 1][j].max(lcs[i][j + 1])
+            };
+        }
+    }
+    // Walk the diff, grouping consecutive delete+insert runs
+    // into hunks (old_start, old_end_exclusive, new_lines).
+    let mut hunks: Vec<(usize, usize, Vec<String>)> = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < old.len() || j < new.len() {
+        if i < old.len() && j < new.len() && old[i] == new[j] {
+            i += 1;
+            j += 1;
+            continue;
+        }
+        let hunk_old_start = i;
+        let mut inserted: Vec<String> = Vec::new();
+        while i < old.len() || j < new.len() {
+            if i < old.len() && j < new.len() && old[i] == new[j] {
+                break;
+            }
+            if j < new.len() && (i >= old.len() || lcs[i][j + 1] >= lcs[i + 1][j]) {
+                inserted.push(new[j].to_string());
+                j += 1;
+            } else if i < old.len() {
+                i += 1;
+            }
+        }
+        hunks.push((hunk_old_start, i, inserted));
+    }
+    let mut edits = Vec::new();
+    for (hunk_start, hunk_end, inserted) in hunks {
+        // Pure insertions at a line boundary belong to the
+        // selection when the boundary line is inside it.
+        let intersects = if hunk_start == hunk_end {
+            hunk_start >= start_line && hunk_start <= end_line + 1
+        } else {
+            hunk_start <= end_line && hunk_end > start_line
+        };
+        if !intersects {
+            continue;
+        }
+        let edit_start = (hunk_start, 0);
+        let edit_end = if hunk_end > hunk_start {
+            let last = hunk_end - 1;
+            (
+                last,
+                old.get(last)
+                    .map(|l| l.chars().map(|c| c.len_utf16()).sum())
+                    .unwrap_or(0),
+            )
+        } else {
+            (hunk_start, 0)
+        };
+        let mut text = inserted.join("\n");
+        if hunk_start == hunk_end && !text.is_empty() {
+            text.push('\n');
+        }
+        edits.push((edit_start, edit_end, text));
+    }
+    edits
+}
+
+/// Selection ranges: word -> line -> enclosing brace block
+/// -> whole document, as a nested parent chain.
+fn selection_range_json(source: &str, line: usize, character: usize) -> String {
+    let lines: Vec<&str> = source.lines().collect();
+    let line_text = lines.get(line).cloned().unwrap_or("");
+    let char_idx = char_index_at_utf16(line_text, character);
+    let chars: Vec<char> = line_text.chars().collect();
+    let mut word_start = char_idx.min(chars.len());
+    while word_start > 0
+        && (chars[word_start - 1].is_alphanumeric() || chars[word_start - 1] == '_')
+    {
+        word_start -= 1;
+    }
+    let mut word_end = char_idx.min(chars.len());
+    while word_end < chars.len() && (chars[word_end].is_alphanumeric() || chars[word_end] == '_') {
+        word_end += 1;
+    }
+    let utf16 = |idx: usize| -> usize { chars.iter().take(idx).map(|c| c.len_utf16()).sum() };
+    let line_len_utf16: usize = chars.iter().map(|c| c.len_utf16()).sum();
+    // Enclosing brace block by token scan (strings/comments
+    // never produce brace tokens).
+    let toks = tokens_of(source);
+    let mut block: Option<(Pos, Pos)> = None;
+    let mut stack: Vec<Pos> = Vec::new();
+    for t in &toks {
+        let pos = span_pos(source, t.span);
+        match t.tok {
+            Tok::LBrace => stack.push(pos),
+            Tok::RBrace => {
+                if let Some(open) = stack.pop() {
+                    if open.0 <= line && line <= pos.0 {
+                        let candidate = (open, (pos.0, pos.1 + 1));
+                        if block
+                            .map(|(s, e)| (candidate.1 .0 - candidate.0 .0) <= (e.0 - s.0))
+                            .unwrap_or(true)
+                        {
+                            block = Some(candidate);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let doc_end = doc_end_pos(source);
+    let mut ranges: Vec<(Pos, Pos)> = vec![
+        ((line, utf16(word_start)), (line, utf16(word_end))),
+        ((line, 0), (line, line_len_utf16)),
+    ];
+    if let Some(b) = block {
+        ranges.push(b);
+    }
+    ranges.push(((0, 0), doc_end));
+    ranges.dedup();
+    // Build nested JSON innermost-first.
+    let mut json = String::new();
+    for (idx, (s, e)) in ranges.iter().enumerate().rev() {
+        let parent = if idx + 1 < ranges.len() {
+            format!(",\"parent\":{json}")
+        } else {
+            String::new()
+        };
+        json = format!("{{\"range\":{}{}}}", range_json(*s, *e), parent);
+    }
+    json
 }
 
 /// Scan workspace roots for .yev files (bounded), returning
@@ -5805,6 +6341,363 @@ fn fallback_locals(source: &str) -> Vec<LocalInfo> {
         i += 1;
     }
     out
+}
+
+// ---- closure stage 8: call/type hierarchy, code lens ----
+// The stage-2 LSP remainders closable here. Single-file model,
+// like documentHighlight: callers/callees and super/subtypes
+// resolve against declarations in the same document (cross-file
+// references/rename already exist for top-level names; hierarchy
+// across files is named in docs/closure-stage8.md).
+
+struct CallableUnit {
+    name: String,
+    container: Option<String>,
+    kind: u32,
+    name_span: Span,
+    start_line: usize,
+    end_line: usize,
+}
+
+fn callable_units(source: &str) -> Vec<CallableUnit> {
+    let mut units = Vec::new();
+    let Some(prog) = parse_doc(source) else {
+        return units;
+    };
+    let push = |name: &str,
+                container: Option<String>,
+                kind: u32,
+                span: Span,
+                units: &mut Vec<CallableUnit>| {
+        if name.starts_with('$') {
+            return;
+        }
+        if let Some(name_span) = name_token_span(source, name, span) {
+            units.push(CallableUnit {
+                name: name.to_string(),
+                container,
+                kind,
+                name_span,
+                start_line: span.line.saturating_sub(1),
+                end_line: decl_end_pos(source, span, true).0,
+            });
+        }
+    };
+    for item in &prog.items {
+        match item {
+            Item::Fn(f) => push(&f.name, None, 12, f.span, &mut units),
+            Item::Impl(im) => {
+                for m in &im.methods {
+                    push(&m.name, Some(im.type_name.clone()), 6, m.span, &mut units);
+                }
+            }
+            Item::Class(c) => {
+                for m in &c.methods {
+                    push(
+                        &m.decl.name,
+                        Some(c.name.clone()),
+                        6,
+                        m.decl.span,
+                        &mut units,
+                    );
+                }
+            }
+            Item::Trait(t) => {
+                for m in &t.methods {
+                    push(&m.name, Some(t.name.clone()), 6, m.span, &mut units);
+                }
+            }
+            _ => {}
+        }
+    }
+    units
+}
+
+fn hierarchy_item_json(
+    source: &str,
+    uri: &str,
+    name: &str,
+    kind: u32,
+    name_span: Span,
+    detail: &str,
+) -> String {
+    let range = range_json(
+        span_pos(source, name_span),
+        span_end_pos(source, name_span, name),
+    );
+    format!(
+        "{{\"name\":\"{}\",\"kind\":{},\"detail\":\"{}\",\"uri\":\"{}\",\"range\":{},\"selectionRange\":{},\"data\":{{\"name\":\"{}\"}}}}",
+        json_escape(name),
+        kind,
+        json_escape(detail),
+        json_escape(uri),
+        range,
+        range,
+        json_escape(name)
+    )
+}
+
+/// Call sites of `name` inside `unit`: identifier tokens
+/// followed by `(`, excluding the unit's own declaration name.
+/// A free function must not be a member access (`x.name(` is a
+/// method call); a method target accepts member calls.
+fn call_sites_in(source: &str, unit: &CallableUnit, name: &str, member: bool) -> Vec<(Pos, Pos)> {
+    let toks = tokens_of(source);
+    let mut out = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        if !matches!(&t.tok, Tok::Ident(n) if n == name) {
+            continue;
+        }
+        let line = t.span.line.saturating_sub(1);
+        if line < unit.start_line || line > unit.end_line {
+            continue;
+        }
+        if t.span == unit.name_span && unit.name == name {
+            continue;
+        }
+        let prev = if i > 0 { Some(&toks[i - 1].tok) } else { None };
+        let next = toks.get(i + 1).map(|t| &t.tok);
+        if next != Some(&Tok::LParen) {
+            continue;
+        }
+        match prev {
+            Some(Tok::Fn) => continue,
+            Some(Tok::Dot) | Some(Tok::ColonColon) if !member => continue,
+            _ => {}
+        }
+        out.push((span_pos(source, t.span), span_end_pos(source, t.span, name)));
+    }
+    out
+}
+
+fn prepare_call_hierarchy(source: &str, uri: &str, line: usize, character: usize) -> String {
+    let word = word_at(source, line, character);
+    if word.is_empty() {
+        return "null".to_string();
+    }
+    let units = callable_units(source);
+    // Prefer a free function; a unique method is fine too.
+    let found = units
+        .iter()
+        .find(|u| u.name == word && u.container.is_none())
+        .or_else(|| {
+            let mut methods = units.iter().filter(|u| u.name == word);
+            match (methods.next(), methods.next()) {
+                (Some(one), None) => Some(one),
+                _ => None,
+            }
+        });
+    match found {
+        Some(unit) => format!(
+            "[{}]",
+            hierarchy_item_json(
+                source,
+                uri,
+                &unit.name,
+                unit.kind,
+                unit.name_span,
+                unit.container.as_deref().unwrap_or("")
+            )
+        ),
+        None => "null".to_string(),
+    }
+}
+
+fn call_hierarchy_calls(source: &str, uri: &str, name: &str, incoming: bool) -> String {
+    let units = callable_units(source);
+    let target_member = !units
+        .iter()
+        .any(|u| u.name == name && u.container.is_none());
+    let mut entries: Vec<String> = Vec::new();
+    if incoming {
+        for unit in &units {
+            let sites = call_sites_in(source, unit, name, target_member);
+            if sites.is_empty() {
+                continue;
+            }
+            let ranges = sites
+                .iter()
+                .map(|(s, e)| range_json(*s, *e))
+                .collect::<Vec<_>>()
+                .join(",");
+            entries.push(format!(
+                "{{\"from\":{},\"fromRanges\":[{}]}}",
+                hierarchy_item_json(
+                    source,
+                    uri,
+                    &unit.name,
+                    unit.kind,
+                    unit.name_span,
+                    unit.container.as_deref().unwrap_or("")
+                ),
+                ranges
+            ));
+        }
+    } else {
+        // Outgoing: callees of the named unit(s).
+        let mut by_callee: Vec<(String, Vec<(Pos, Pos)>)> = Vec::new();
+        for unit in units.iter().filter(|u| u.name == name) {
+            for callee in &units {
+                let member = callee.container.is_some();
+                let sites = call_sites_in(source, unit, &callee.name, member);
+                if sites.is_empty() {
+                    continue;
+                }
+                match by_callee.iter_mut().find(|(n, _)| n == &callee.name) {
+                    Some((_, all)) => all.extend(sites),
+                    None => by_callee.push((callee.name.clone(), sites)),
+                }
+            }
+        }
+        for (callee_name, sites) in &by_callee {
+            let Some(callee) = units.iter().find(|u| &u.name == callee_name) else {
+                continue;
+            };
+            let ranges = sites
+                .iter()
+                .map(|(s, e)| range_json(*s, *e))
+                .collect::<Vec<_>>()
+                .join(",");
+            entries.push(format!(
+                "{{\"to\":{},\"fromRanges\":[{}]}}",
+                hierarchy_item_json(
+                    source,
+                    uri,
+                    &callee.name,
+                    callee.kind,
+                    callee.name_span,
+                    callee.container.as_deref().unwrap_or("")
+                ),
+                ranges
+            ));
+        }
+    }
+    format!("[{}]", entries.join(","))
+}
+
+struct TypeUnit {
+    name: String,
+    kind: u32,
+    name_span: Span,
+    parents: Vec<(String, Span)>,
+}
+
+fn type_units(source: &str) -> Vec<TypeUnit> {
+    let mut units = Vec::new();
+    let Some(prog) = parse_doc(source) else {
+        return units;
+    };
+    for item in &prog.items {
+        let (name, kind, span, parents): (&str, u32, Span, Vec<(String, Span)>) = match item {
+            Item::Struct(s) => (&s.name, 23, s.span, Vec::new()),
+            Item::Enum(e) => (&e.name, 10, e.span, Vec::new()),
+            Item::Trait(t) => (&t.name, 11, t.span, Vec::new()),
+            Item::Class(c) => {
+                let mut parents = Vec::new();
+                if let Some((parent, pspan)) = &c.parent {
+                    parents.push((parent.clone(), *pspan));
+                }
+                for (iface, ispan) in &c.implements {
+                    parents.push((iface.clone(), *ispan));
+                }
+                (&c.name, 5, c.span, parents)
+            }
+            _ => continue,
+        };
+        if name.starts_with('$') {
+            continue;
+        }
+        if let Some(name_span) = name_token_span(source, name, span) {
+            units.push(TypeUnit {
+                name: name.to_string(),
+                kind,
+                name_span,
+                parents,
+            });
+        }
+    }
+    units
+}
+
+fn prepare_type_hierarchy(source: &str, uri: &str, line: usize, character: usize) -> String {
+    let word = word_at(source, line, character);
+    match type_units(source).iter().find(|u| u.name == word) {
+        Some(unit) => format!(
+            "[{}]",
+            hierarchy_item_json(source, uri, &unit.name, unit.kind, unit.name_span, "")
+        ),
+        None => "null".to_string(),
+    }
+}
+
+fn type_hierarchy_related(source: &str, uri: &str, name: &str, supertypes: bool) -> String {
+    let units = type_units(source);
+    let mut entries: Vec<String> = Vec::new();
+    if supertypes {
+        if let Some(unit) = units.iter().find(|u| u.name == name) {
+            for (parent, pspan) in &unit.parents {
+                match units.iter().find(|u| &u.name == parent) {
+                    Some(decl) => entries.push(hierarchy_item_json(
+                        source,
+                        uri,
+                        &decl.name,
+                        decl.kind,
+                        decl.name_span,
+                        "",
+                    )),
+                    // Unresolved in this file: still report the
+                    // named supertype at its use site rather than
+                    // hiding the inheritance edge.
+                    None => entries.push(hierarchy_item_json(
+                        source,
+                        uri,
+                        parent,
+                        5,
+                        *pspan,
+                        "unresolved in this file",
+                    )),
+                }
+            }
+        }
+    } else {
+        for unit in &units {
+            if unit.parents.iter().any(|(p, _)| p == name) {
+                entries.push(hierarchy_item_json(
+                    source,
+                    uri,
+                    &unit.name,
+                    unit.kind,
+                    unit.name_span,
+                    "",
+                ));
+            }
+        }
+    }
+    format!("[{}]", entries.join(","))
+}
+
+/// One lens per top-level declaration: reference count from the
+/// same occurrence model as references/rename.
+fn code_lenses(source: &str, uri: &str) -> String {
+    let mut lenses: Vec<String> = Vec::new();
+    for decl in all_decls(source).iter().filter(|d| d.is_top) {
+        let refs = occurrences(source, &decl.name, decl.name_span, false).len();
+        let title = if refs == 1 {
+            "1 reference".to_string()
+        } else {
+            format!("{refs} references")
+        };
+        let pos = span_pos(source, decl.name_span);
+        lenses.push(format!(
+            "{{\"range\":{},\"command\":{{\"title\":\"{}\",\"command\":\"yev.showReferences\",\"arguments\":[\"{}\",{},{}]}}}}",
+            range_json(pos, span_end_pos(source, decl.name_span, &decl.name)),
+            title,
+            json_escape(uri),
+            pos.0,
+            pos.1
+        ));
+    }
+    format!("[{}]", lenses.join(","))
 }
 
 #[cfg(test)]

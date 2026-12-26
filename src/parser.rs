@@ -15,6 +15,21 @@ pub struct Parser {
     /// Free functions defined in this file: name -> parameters with
     /// their default values, for named/default argument resolution.
     fn_sigs: std::collections::HashMap<String, Vec<(String, Option<Expr>)>>,
+    /// Variadic free functions / methods in this file, and
+    /// method signatures (excluding `self`) for named/default
+    /// /variadic resolution when the method name is unique
+    /// in the file. Ambiguous names are recorded so a call
+    /// needing resolution gets a clear diagnostic instead of
+    /// a guessed owner.
+    fn_variadic: std::collections::HashSet<String>,
+    fn_overloaded: std::collections::HashSet<String>,
+    method_sigs: std::collections::HashMap<String, Vec<(String, Option<Expr>)>>,
+    method_variadic: std::collections::HashSet<String>,
+    method_ambiguous: std::collections::HashSet<String>,
+    /// Hoisted local functions (`fn` inside a block),
+    /// mangled to `$local$N$name` and appended as items.
+    local_fns: Vec<Item>,
+    local_fn_counter: usize,
     /// Positive while parsing a `generator fn` body (reset inside a
     /// closure body, where `yield` is not allowed).
     in_generator: usize,
@@ -187,7 +202,7 @@ fn min_literal_kind(sfx: NumSuffix) -> ExprKind {
 /// Record a construct's end position on its span.
 fn set_item_end(item: &mut Item, end: Span) {
     let span = match item {
-        Item::Import(_, span) => span,
+        Item::Import(_, span, _, _) => span,
         Item::Fn(f) => &mut f.span,
         Item::Struct(d) => &mut d.span,
         Item::Enum(d) => &mut d.span,
@@ -215,6 +230,8 @@ fn set_stmt_end(stmt: &mut Stmt, end: Span) {
         | Stmt::ForEach { span, .. }
         | Stmt::LetTuple { span, .. } => span,
         Stmt::Expr(e) => &mut e.span,
+        Stmt::GuardLet { span, .. } => span,
+        Stmt::LocalFn(decl) => &mut decl.span,
     };
     *span = span.with_end(end);
 }
@@ -228,6 +245,13 @@ impl Parser {
             depth: 0,
             macros: Vec::new(),
             fn_sigs: std::collections::HashMap::new(),
+            fn_variadic: std::collections::HashSet::new(),
+            fn_overloaded: std::collections::HashSet::new(),
+            method_sigs: std::collections::HashMap::new(),
+            method_variadic: std::collections::HashSet::new(),
+            method_ambiguous: std::collections::HashSet::new(),
+            local_fns: Vec::new(),
+            local_fn_counter: 0,
             in_generator: 0,
             in_actor: false,
             let_pattern_depth: 0,
@@ -405,7 +429,10 @@ impl Parser {
                 items.extend(self.parse_class(anns)?);
             } else if self.at_actor_decl() {
                 items.extend(self.parse_actor(anns)?);
-            } else if self.at_generator_decl() || self.at_lazy_generator_decl() {
+            } else if self.at_generator_decl()
+                || self.at_lazy_generator_decl()
+                || self.at_fn_modifier_decl()
+            {
                 let (decl, meta, extra) = self.parse_fn(None, anns, false)?;
                 items.push(Item::Fn(decl));
                 for inner in extra {
@@ -425,6 +452,7 @@ impl Parser {
                 set_item_end(item, end);
             }
         }
+        items.extend(std::mem::take(&mut self.local_fns));
         let items = if self.preserve_source {
             items
         } else {
@@ -466,6 +494,16 @@ impl Parser {
     /// `actor Name<T, ...> { ... }` at item position starts an
     /// actor declaration, so `actor` stays usable as an ordinary
     /// identifier everywhere else.
+    /// `pure`/`inline`/`noinline`/`tailrec`/`static` before
+    /// a function declaration.
+    fn at_fn_modifier_decl(&self) -> bool {
+        matches!(self.peek(), Tok::Ident(n)
+            if matches!(n.as_str(), "pure" | "inline" | "noinline" | "tailrec" | "static"))
+            && (matches!(self.peek2(), Tok::Fn | Tok::Async)
+                || matches!(self.peek2(), Tok::Ident(m)
+                    if matches!(m.as_str(), "pure" | "inline" | "noinline" | "tailrec" | "static" | "generator" | "lazy")))
+    }
+
     fn at_actor_decl(&self) -> bool {
         matches!(self.peek(), Tok::Ident(n) if n == "actor")
             && matches!(self.peek2(), Tok::Ident(_))
@@ -484,6 +522,15 @@ impl Parser {
     /// `get name -> T { ... }` / `set name(v: T) { ... }` declare
     /// a computed property. A field named `get`/`set` (`get: Int`)
     /// and a method `fn get(...)` are unaffected.
+    /// `init(params) { ... }` inside a class/impl: the
+    /// specification's initializer form (chapter 9), sugar
+    /// for the associated constructor `fn new(params) ->
+    /// Self`. A field named `init` (`init: Int`) is
+    /// unaffected.
+    fn at_init_decl(&self) -> bool {
+        matches!(self.peek(), Tok::Ident(n) if n == "init") && *self.peek2() == Tok::LParen
+    }
+
     fn at_property_decl(&self) -> bool {
         matches!(self.peek(), Tok::Ident(n) if n == "get" || n == "set")
             && matches!(self.peek2(), Tok::Ident(_))
@@ -631,24 +678,22 @@ impl Parser {
             span = class_span;
         }
         let (name, _) = self.ident()?;
-        if *self.peek() == Tok::Lt {
-            return Err(Diagnostic::new(
-                self.span(),
-                "E002",
-                format!(
-                    "generic classes are not supported yet: write `class {name} {{ ... }}` with concrete field types"
-                ),
-            ));
-        }
+        // Generic class: `class Box<T: Bound, ...> { ... }`.
+        // The class is a template; the checker monomorphizes
+        // each concrete instantiation (docs/closure-langtools.md).
+        let mut type_params = self.parse_type_params()?;
         let mut parent = None;
+        let mut parent_args: Vec<TypeExpr> = Vec::new();
         if self.eat_ident("extends") {
             let (pname, pspan) = self.ident()?;
-            if *self.peek() == Tok::Lt {
-                return Err(Diagnostic::new(
-                    self.span(),
-                    "E002",
-                    "extending a generic class is not supported yet; the parent must be a plain class name",
-                ));
+            if self.eat(&Tok::Lt) {
+                loop {
+                    parent_args.push(self.parse_type()?);
+                    if !self.eat(&Tok::Comma) {
+                        break;
+                    }
+                }
+                self.expect_gt()?;
             }
             parent = Some((pname, pspan));
             if self.at_ident("extends") || *self.peek() == Tok::Comma {
@@ -662,12 +707,13 @@ impl Parser {
         let mut implements = Vec::new();
         if self.eat_ident("implements") {
             loop {
-                implements.push(self.ident()?);
+                implements.push(self.parse_trait_use()?);
                 if !self.eat(&Tok::Comma) {
                     break;
                 }
             }
         }
+        self.parse_where_bounds(&mut type_params)?;
         self.expect(&Tok::LBrace, "`{`")?;
         // Members with unresolved visibility: the field default
         // (private in an extended class, public in a plain one)
@@ -678,6 +724,8 @@ impl Parser {
             vis: Option<Visibility>,
             ty: TypeExpr,
             default: Option<Expr>,
+            is_lazy: bool,
+            is_static: bool,
         }
         struct RawMethod {
             vis: Option<Visibility>,
@@ -702,12 +750,21 @@ impl Parser {
             let mut m_abstract = false;
             let mut m_final = false;
             let mut m_override = false;
+            let mut m_lazy = false;
+            let mut m_static = false;
             loop {
                 let word = match self.peek() {
                     Tok::Ident(n)
                         if matches!(
                             n.as_str(),
-                            "pub" | "protected" | "private" | "abstract" | "final" | "override"
+                            "pub"
+                                | "protected"
+                                | "private"
+                                | "abstract"
+                                | "final"
+                                | "override"
+                                | "lazy"
+                                | "static"
                         ) =>
                     {
                         n.clone()
@@ -733,6 +790,21 @@ impl Parser {
                             "protected" => Visibility::Protected,
                             _ => Visibility::Private,
                         });
+                    }
+                    "lazy" | "static" => {
+                        let slot = if word == "lazy" {
+                            &mut m_lazy
+                        } else {
+                            &mut m_static
+                        };
+                        if *slot {
+                            return Err(Diagnostic::new(
+                                wspan,
+                                "E002",
+                                format!("duplicate `{word}` on a class member"),
+                            ));
+                        }
+                        *slot = true;
                     }
                     "abstract" | "final" | "override" => {
                         let slot = match word.as_str() {
@@ -768,7 +840,7 @@ impl Parser {
                 && *self.peek2() != Tok::Colon
             {
                 let ispan = self.span();
-                if vis.is_some() || m_abstract || m_final || m_override {
+                if vis.is_some() || m_abstract || m_final || m_override || m_lazy || m_static {
                     return Err(Diagnostic::new(
                         ispan,
                         "E002",
@@ -800,7 +872,23 @@ impl Parser {
             if matches!(self.peek(), Tok::Fn | Tok::Async)
                 || self.at_generator_decl()
                 || self.at_lazy_generator_decl()
+                || self.at_fn_modifier_decl()
+                || self.at_init_decl()
             {
+                if m_lazy && !self.at_generator_decl() {
+                    return Err(Diagnostic::new(
+                        self.span(),
+                        "E002",
+                        "`lazy` applies to a field (`lazy x: T = expr`) or a `lazy generator fn`, not a plain method",
+                    ));
+                }
+                if m_static && m_abstract {
+                    return Err(Diagnostic::new(
+                        self.span(),
+                        "E002",
+                        "a `static` method cannot be `abstract`; it has no instance to dispatch on",
+                    ));
+                }
                 if m_abstract {
                     if !manns.is_empty() {
                         return Err(Diagnostic::new(
@@ -832,7 +920,13 @@ impl Parser {
                     };
                     let parsed = self.parse_fn(Some(&name), manns, false);
                     self.pending_contract_parent = None;
-                    let (method, meta, extras) = parsed?;
+                    let (mut method, meta, extras) = parsed?;
+                    if m_static {
+                        method.is_static = true;
+                    }
+                    if m_lazy {
+                        method.generator = GeneratorKind::Lazy;
+                    }
                     methods.push(RawMethod {
                         vis,
                         is_abstract: false,
@@ -844,6 +938,13 @@ impl Parser {
                     extra.extend(meta);
                 }
             } else if self.at_property_decl() {
+                if m_lazy || m_static {
+                    return Err(Diagnostic::new(
+                        self.span(),
+                        "E002",
+                        "`lazy`/`static` do not apply to a property; use a `lazy`/`static` field or a `static fn`",
+                    ));
+                }
                 if m_abstract {
                     if !manns.is_empty() {
                         return Err(Diagnostic::new(
@@ -894,13 +995,69 @@ impl Parser {
                 } else {
                     None
                 };
-                fields.push(RawField {
-                    name: fname,
-                    span: fspan,
-                    vis,
-                    ty,
-                    default,
-                });
+                if m_lazy && m_static {
+                    return Err(Diagnostic::new(
+                        fspan,
+                        "E002",
+                        "a field cannot be both `lazy` and `static`",
+                    ));
+                }
+                if (m_lazy || m_static) && default.is_none() {
+                    return Err(Diagnostic::new(
+                        fspan,
+                        "E002",
+                        format!(
+                            "a `{}` field needs an initializer: `{} {fname}: Type = expr`",
+                            if m_lazy { "lazy" } else { "static" },
+                            if m_lazy { "lazy" } else { "static" }
+                        ),
+                    ));
+                }
+                if m_static && !self.preserve_source {
+                    // One shared cell per owner, initialized
+                    // once before `main`; the checker/YIR
+                    // read the `$static$Owner$field` item.
+                    self.meta_expanded = true;
+                    extra.push(Item::Const(ConstDecl {
+                        annotations: Vec::new(),
+                        name: format!("$static${name}${fname}"),
+                        span: fspan,
+                        ty,
+                        value: default.unwrap(),
+                    }));
+                } else if m_lazy && !self.preserve_source {
+                    // Hidden cache + getter: the initializer
+                    // runs on first access, exactly once, and
+                    // every access returns an owned copy.
+                    self.meta_expanded = true;
+                    let init = default.unwrap();
+                    fields.push(RawField {
+                        name: format!("$lazy${fname}"),
+                        span: fspan,
+                        vis: Some(Visibility::Private),
+                        ty: TypeExpr::List(Box::new(ty.clone()), fspan),
+                        default: Some(ex(ExprKind::ListLit(Vec::new()), fspan)),
+                        is_lazy: false,
+                        is_static: false,
+                    });
+                    methods.push(RawMethod {
+                        vis,
+                        is_abstract: false,
+                        is_final: m_final,
+                        is_override: m_override,
+                        decl: lazy_getter_decl(&fname, ty, init, fspan),
+                    });
+                } else {
+                    fields.push(RawField {
+                        name: fname,
+                        span: fspan,
+                        vis,
+                        ty,
+                        default,
+                        is_lazy: m_lazy,
+                        is_static: m_static,
+                    });
+                }
                 self.eat(&Tok::Comma);
             }
             // Record the member's end position for the
@@ -953,6 +1110,12 @@ impl Parser {
                     FnDecl {
                         annotations: Vec::new(),
                         defaults: Vec::new(),
+                        variadic: false,
+                        is_pure: false,
+                        is_inline: false,
+                        is_noinline: false,
+                        is_tailrec: false,
+                        is_static: false,
                         requires: Vec::new(),
                         ensures: Vec::new(),
                         generator: GeneratorKind::None,
@@ -982,6 +1145,7 @@ impl Parser {
         let extended = is_abstract
             || is_final
             || is_sealed
+            || !type_params.is_empty()
             || parent.is_some()
             || !implements.is_empty()
             || fields
@@ -995,11 +1159,13 @@ impl Parser {
             // `$class$` marker so the checker knows it may be
             // extended from another file.
             let decl = StructDecl {
+                derives: Vec::new(),
                 annotations: Vec::new(),
                 name: name.clone(),
                 span,
                 type_params: Vec::new(),
                 fields: fields.into_iter().map(|f| (f.name, f.ty, f.span)).collect(),
+                special_fields: Vec::new(),
             };
             let mut plain_methods: Vec<FnDecl> = methods.into_iter().map(|m| m.decl).collect();
             if let Some(check) = invariant_check {
@@ -1013,6 +1179,9 @@ impl Parser {
                 trait_name: None,
                 span,
                 methods: plain_methods,
+                companion: false,
+                companion_statics: Vec::new(),
+                assoc_types: Vec::new(),
             }));
             items.push(Item::Const(ConstDecl {
                 annotations: Vec::new(),
@@ -1024,19 +1193,18 @@ impl Parser {
             items.extend(extra);
             return Ok(items);
         }
-        if !self.preserve_source {
-            if let Some(ann) = anns.first() {
-                return Err(Diagnostic::new(
-                    ann.span,
-                    "E205",
-                    if ann.name == "derive" {
-                        "`@derive` is not supported on a class that uses inheritance, visibility or field defaults; write the methods explicitly"
-                    } else {
-                        "annotations are not supported on a class that uses inheritance, visibility or field defaults; annotate its methods"
-                    },
-                ));
-            }
-        }
+        // `@derive(...)` on an extended/generic class: the
+        // checker synthesizes the methods once the flattened
+        // inherited + own field set is known (the parent may
+        // live in an imported file, so the parser cannot).
+        // Other annotations stay rejected here.
+        let derives = if self.preserve_source {
+            // Validate exactly as a normal parse would.
+            derive_names(&anns, &format!("class `{name}`"))?;
+            Vec::new()
+        } else {
+            derive_names(&anns, &format!("class `{name}`"))?
+        };
         let mut class_methods: Vec<ClassMethod> = methods
             .into_iter()
             .map(|m| ClassMethod {
@@ -1067,7 +1235,10 @@ impl Parser {
             invariants: decl_invariants,
             name: name.clone(),
             span,
+            type_params,
             parent,
+            parent_args,
+            derives,
             implements,
             is_abstract,
             is_final,
@@ -1090,6 +1261,8 @@ impl Parser {
                     }),
                     ty: f.ty,
                     default: f.default,
+                    is_lazy: f.is_lazy,
+                    is_static: f.is_static,
                 })
                 .collect(),
             methods: class_methods,
@@ -1105,6 +1278,9 @@ impl Parser {
                 trait_name: None,
                 span,
                 methods: extra_methods,
+                companion: false,
+                companion_statics: Vec::new(),
+                assoc_types: Vec::new(),
             }));
         }
         items.extend(extra);
@@ -1125,7 +1301,7 @@ impl Parser {
         let async_prefix = self.eat(&Tok::Async);
         let span = self.expect(&Tok::Fn, "`fn`")?;
         let (name, _) = self.ident()?;
-        let type_params = self.parse_type_params()?;
+        let mut type_params = self.parse_type_params()?;
         self.expect(&Tok::LParen, "`(`")?;
         let mut params = Vec::new();
         if *self.peek() != Tok::RParen {
@@ -1157,6 +1333,7 @@ impl Parser {
         }
         self.expect(&Tok::Arrow, "`->`")?;
         let ret = self.parse_type()?;
+        self.parse_where_bounds(&mut type_params)?;
         // An abstract method may declare the contract every
         // implementation must honor; it is registered here and
         // merged into each override later in this file.
@@ -1168,13 +1345,6 @@ impl Parser {
         } else {
             self.inherit_contract(&name, &params, requires, ensures)
         };
-        if (!requires.is_empty() || !ensures.is_empty()) && (async_prefix || async_postfix) {
-            return Err(Diagnostic::new(
-                span,
-                "E002",
-                "contract clauses (`requires`/`ensures`) are not supported on `async fn`; check inside the body or wrap the call",
-            ));
-        }
         if !ensures.is_empty() && params.iter().any(|(n, _, _)| n == "result") {
             return Err(Diagnostic::new(
                 span,
@@ -1208,6 +1378,12 @@ impl Parser {
         Ok(FnDecl {
             annotations: Vec::new(),
             defaults: Vec::new(),
+            variadic: false,
+            is_pure: false,
+            is_inline: false,
+            is_noinline: false,
+            is_tailrec: false,
+            is_static: false,
             requires: if self.preserve_source {
                 written_requires
             } else {
@@ -1283,6 +1459,12 @@ impl Parser {
         Ok(FnDecl {
             annotations: Vec::new(),
             defaults: Vec::new(),
+            variadic: false,
+            is_pure: false,
+            is_inline: false,
+            is_noinline: false,
+            is_tailrec: false,
+            is_static: false,
             requires: Vec::new(),
             ensures: Vec::new(),
             generator: GeneratorKind::None,
@@ -1399,6 +1581,7 @@ impl Parser {
             if matches!(self.peek(), Tok::Fn | Tok::Async)
                 || self.at_generator_decl()
                 || self.at_lazy_generator_decl()
+                || self.at_fn_modifier_decl()
             {
                 if !manns.is_empty() {
                     return Err(Diagnostic::new(
@@ -1486,6 +1669,23 @@ impl Parser {
                     method.span,
                     "E002",
                     format!("duplicate method `{}` in actor `{name}`", method.name),
+                ));
+            }
+            // `try_<handler>`, `<handler>_timeout` and
+            // `<handler>_cancellable` are generated on the handle.
+            if methods.iter().any(|m| {
+                m.name != method.name
+                    && (method.name == format!("try_{}", m.name)
+                        || method.name == format!("{}_timeout", m.name)
+                        || method.name == format!("{}_cancellable", m.name))
+            }) {
+                return Err(Diagnostic::new(
+                    method.span,
+                    "E002",
+                    format!(
+                        "`{}` is generated for another actor handler; rename this handler",
+                        method.name
+                    ),
                 ));
             }
             if !method.type_params.is_empty() {
@@ -1633,6 +1833,12 @@ impl Parser {
                 handle_methods.push(FnDecl {
                     annotations: Vec::new(),
                     defaults: Vec::new(),
+                    variadic: false,
+                    is_pure: false,
+                    is_inline: false,
+                    is_noinline: false,
+                    is_tailrec: false,
+                    is_static: false,
                     requires: Vec::new(),
                     ensures: Vec::new(),
                     generator: GeneratorKind::None,
@@ -1765,6 +1971,12 @@ impl Parser {
                 handle_methods.push(FnDecl {
                     annotations: Vec::new(),
                     defaults: Vec::new(),
+                    variadic: false,
+                    is_pure: false,
+                    is_inline: false,
+                    is_noinline: false,
+                    is_tailrec: false,
+                    is_static: false,
                     requires: Vec::new(),
                     ensures: Vec::new(),
                     generator: GeneratorKind::None,
@@ -1781,6 +1993,433 @@ impl Parser {
                 });
             }
         }
+
+        // ---- generated try/timeout/cancellable handle methods ----
+        // Tell: `try_<name>(args) -> Bool` (non-blocking enqueue),
+        // `<name>_cancellable(args, token) -> Bool`.
+        // Ask: `try_<name>(args) -> Option<R>` (None when the
+        // mailbox is full or stopped, instead of blocking/panic),
+        // `<name>_timeout(args, timeout_ms) -> Option<R>` (one
+        // monotonic deadline covering enqueue + reply),
+        // `<name>_cancellable(args, token) -> Option<R>`.
+        for method in &methods {
+            let mspan = method.span;
+            let base_params = |extra: Option<(String, TypeExpr, Span)>| {
+                let mut params = vec![self_ref(mspan)];
+                params.extend(method.params[1..].iter().cloned());
+                if let Some(e) = extra {
+                    params.push(e);
+                }
+                params
+            };
+            let msg_args: Vec<Expr> = method.params[1..]
+                .iter()
+                .map(|(pname, _, pspan)| name_ex(pname, *pspan))
+                .collect();
+            let variant = format!("$msg${}", method.name);
+            let msg_expr = |args: Vec<Expr>| {
+                call_ex(
+                    ex(
+                        ExprKind::Qualified(vec![msg_name.clone(), variant.clone()]),
+                        mspan,
+                    ),
+                    args,
+                    mspan,
+                )
+            };
+            let make_fn = |name: String,
+                           params: Vec<(String, TypeExpr, Span)>,
+                           ret: TypeExpr,
+                           body: Block| FnDecl {
+                annotations: Vec::new(),
+                defaults: Vec::new(),
+                variadic: false,
+                is_pure: false,
+                is_inline: false,
+                is_noinline: false,
+                is_tailrec: false,
+                is_static: false,
+                requires: Vec::new(),
+                ensures: Vec::new(),
+                generator: GeneratorKind::None,
+                vis: None,
+                is_final: false,
+                is_override: false,
+                name,
+                is_async: false,
+                span: mspan,
+                type_params: Vec::new(),
+                params,
+                ret,
+                body,
+            };
+            let bool_match = |send_expr: Expr| Block {
+                stmts: Vec::new(),
+                tail: Some(Box::new(ex(
+                    ExprKind::Match(
+                        Box::new(send_expr),
+                        vec![
+                            Arm {
+                                pattern: Pattern::Variant(
+                                    "Ok".to_string(),
+                                    vec!["$sent".to_string()],
+                                ),
+                                guard: None,
+                                body: ArmBody::Expr(ex(ExprKind::Bool(true), mspan)),
+                                span: mspan,
+                            },
+                            Arm {
+                                pattern: Pattern::Variant(
+                                    "Err".to_string(),
+                                    vec!["$rejected".to_string()],
+                                ),
+                                guard: None,
+                                body: ArmBody::Expr(ex(ExprKind::Bool(false), mspan)),
+                                span: mspan,
+                            },
+                        ],
+                    ),
+                    mspan,
+                ))),
+                span: mspan,
+            };
+            if is_tell(method) {
+                handle_methods.push(make_fn(
+                    format!("try_{}", method.name),
+                    base_params(None),
+                    named_ty("Bool", mspan),
+                    bool_match(method_ex(
+                        mailbox(mspan),
+                        "try_send",
+                        vec![msg_expr(msg_args.clone())],
+                        mspan,
+                    )),
+                ));
+                handle_methods.push(make_fn(
+                    format!("{}_cancellable", method.name),
+                    base_params(Some((
+                        "$token".to_string(),
+                        named_ty("CancelToken", mspan),
+                        mspan,
+                    ))),
+                    named_ty("Bool", mspan),
+                    bool_match(method_ex(
+                        mailbox(mspan),
+                        "send_cancellable",
+                        vec![name_ex("$token", mspan), msg_expr(msg_args.clone())],
+                        mspan,
+                    )),
+                ));
+                continue;
+            }
+            // Ask variants share the reply channel.
+            let reply_let = |span: Span| Stmt::Let {
+                name: "$reply".to_string(),
+                span,
+                mutable: false,
+                ty: Some(TypeExpr::Generic(
+                    "Channel".to_string(),
+                    vec![method.ret.clone()],
+                    span,
+                )),
+                value: call_ex(
+                    name_ex("channel", span),
+                    vec![ex(ExprKind::Int(1), span)],
+                    span,
+                ),
+            };
+            let option_ret = TypeExpr::Option(Box::new(method.ret.clone()), mspan);
+            let none_expr = || {
+                ex(
+                    ExprKind::Qualified(vec!["Option".to_string(), "None".to_string()]),
+                    mspan,
+                )
+            };
+            let return_none = || Stmt::Return(Some(none_expr()), mspan);
+            // try_<name>: non-blocking enqueue, then wait for reply.
+            {
+                let mut args = msg_args.clone();
+                args.push(name_ex("$reply", mspan));
+                let body = Block {
+                    stmts: vec![
+                        reply_let(mspan),
+                        Stmt::Expr(ex(
+                            ExprKind::Match(
+                                Box::new(method_ex(
+                                    mailbox(mspan),
+                                    "try_send",
+                                    vec![msg_expr(args)],
+                                    mspan,
+                                )),
+                                vec![
+                                    Arm {
+                                        pattern: Pattern::Variant(
+                                            "Ok".to_string(),
+                                            vec!["$sent".to_string()],
+                                        ),
+                                        guard: None,
+                                        body: ArmBody::Block(Block {
+                                            stmts: vec![Stmt::Return(
+                                                Some(method_ex(
+                                                    name_ex("$reply", mspan),
+                                                    "recv",
+                                                    Vec::new(),
+                                                    mspan,
+                                                )),
+                                                mspan,
+                                            )],
+                                            tail: None,
+                                            span: mspan,
+                                        }),
+                                        span: mspan,
+                                    },
+                                    Arm {
+                                        pattern: Pattern::Variant(
+                                            "Err".to_string(),
+                                            vec!["$rejected".to_string()],
+                                        ),
+                                        guard: None,
+                                        body: ArmBody::Block(Block {
+                                            stmts: vec![return_none()],
+                                            tail: None,
+                                            span: mspan,
+                                        }),
+                                        span: mspan,
+                                    },
+                                ],
+                            ),
+                            mspan,
+                        )),
+                        return_none(),
+                    ],
+                    tail: None,
+                    span: mspan,
+                };
+                handle_methods.push(make_fn(
+                    format!("try_{}", method.name),
+                    base_params(None),
+                    option_ret.clone(),
+                    body,
+                ));
+            }
+            // <name>_cancellable: cancellable enqueue + reply wait.
+            {
+                let mut args = msg_args.clone();
+                args.push(name_ex("$reply", mspan));
+                let body = Block {
+                    stmts: vec![
+                        reply_let(mspan),
+                        Stmt::Expr(ex(
+                            ExprKind::Match(
+                                Box::new(method_ex(
+                                    mailbox(mspan),
+                                    "send_cancellable",
+                                    vec![name_ex("$token", mspan), msg_expr(args)],
+                                    mspan,
+                                )),
+                                vec![
+                                    Arm {
+                                        pattern: Pattern::Variant(
+                                            "Ok".to_string(),
+                                            vec!["$sent".to_string()],
+                                        ),
+                                        guard: None,
+                                        body: ArmBody::Block(Block {
+                                            stmts: vec![Stmt::Return(
+                                                Some(method_ex(
+                                                    name_ex("$reply", mspan),
+                                                    "recv_cancellable",
+                                                    vec![name_ex("$token", mspan)],
+                                                    mspan,
+                                                )),
+                                                mspan,
+                                            )],
+                                            tail: None,
+                                            span: mspan,
+                                        }),
+                                        span: mspan,
+                                    },
+                                    Arm {
+                                        pattern: Pattern::Variant(
+                                            "Err".to_string(),
+                                            vec!["$rejected".to_string()],
+                                        ),
+                                        guard: None,
+                                        body: ArmBody::Block(Block {
+                                            stmts: vec![return_none()],
+                                            tail: None,
+                                            span: mspan,
+                                        }),
+                                        span: mspan,
+                                    },
+                                ],
+                            ),
+                            mspan,
+                        )),
+                        return_none(),
+                    ],
+                    tail: None,
+                    span: mspan,
+                };
+                handle_methods.push(make_fn(
+                    format!("{}_cancellable", method.name),
+                    base_params(Some((
+                        "$token".to_string(),
+                        named_ty("CancelToken", mspan),
+                        mspan,
+                    ))),
+                    option_ret.clone(),
+                    body,
+                ));
+            }
+            // <name>_timeout: one monotonic deadline for both the
+            // enqueue (select send arm) and the reply (select recv).
+            {
+                let mut args = msg_args.clone();
+                args.push(name_ex("$reply", mspan));
+                let remaining = |name: &str| Stmt::Let {
+                    name: name.to_string(),
+                    span: mspan,
+                    mutable: false,
+                    ty: None,
+                    value: ex(
+                        ExprKind::Binary(
+                            BinOp::Sub,
+                            Box::new(name_ex("$deadline", mspan)),
+                            Box::new(call_ex(name_ex("monotonic_ms", mspan), Vec::new(), mspan)),
+                        ),
+                        mspan,
+                    ),
+                };
+                let select_send = ex(
+                    ExprKind::Select(vec![
+                        SelectArm {
+                            kind: SelectArmKind::Send {
+                                binding: Some("$sent".to_string()),
+                                channel: mailbox(mspan),
+                                value: msg_expr(args),
+                            },
+                            body: Block {
+                                stmts: vec![Stmt::Expr(ex(
+                                    ExprKind::Match(
+                                        Box::new(name_ex("$sent", mspan)),
+                                        vec![
+                                            Arm {
+                                                pattern: Pattern::Variant(
+                                                    "Ok".to_string(),
+                                                    vec!["$ok".to_string()],
+                                                ),
+                                                guard: None,
+                                                body: ArmBody::Block(Block {
+                                                    stmts: Vec::new(),
+                                                    tail: None,
+                                                    span: mspan,
+                                                }),
+                                                span: mspan,
+                                            },
+                                            Arm {
+                                                pattern: Pattern::Variant(
+                                                    "Err".to_string(),
+                                                    vec!["$rejected".to_string()],
+                                                ),
+                                                guard: None,
+                                                body: ArmBody::Block(Block {
+                                                    stmts: vec![return_none()],
+                                                    tail: None,
+                                                    span: mspan,
+                                                }),
+                                                span: mspan,
+                                            },
+                                        ],
+                                    ),
+                                    mspan,
+                                ))],
+                                tail: None,
+                                span: mspan,
+                            },
+                            span: mspan,
+                        },
+                        SelectArm {
+                            kind: SelectArmKind::Timeout(name_ex("$remaining1", mspan)),
+                            body: Block {
+                                stmts: vec![return_none()],
+                                tail: None,
+                                span: mspan,
+                            },
+                            span: mspan,
+                        },
+                    ]),
+                    mspan,
+                );
+                let select_recv = ex(
+                    ExprKind::Select(vec![
+                        SelectArm {
+                            kind: SelectArmKind::Recv {
+                                binding: Some("$answer".to_string()),
+                                channel: name_ex("$reply", mspan),
+                            },
+                            body: Block {
+                                stmts: vec![Stmt::Return(Some(name_ex("$answer", mspan)), mspan)],
+                                tail: None,
+                                span: mspan,
+                            },
+                            span: mspan,
+                        },
+                        SelectArm {
+                            kind: SelectArmKind::Timeout(name_ex("$remaining2", mspan)),
+                            body: Block {
+                                stmts: vec![return_none()],
+                                tail: None,
+                                span: mspan,
+                            },
+                            span: mspan,
+                        },
+                    ]),
+                    mspan,
+                );
+                let body = Block {
+                    stmts: vec![
+                        reply_let(mspan),
+                        Stmt::Let {
+                            name: "$deadline".to_string(),
+                            span: mspan,
+                            mutable: false,
+                            ty: None,
+                            value: ex(
+                                ExprKind::Binary(
+                                    BinOp::Add,
+                                    Box::new(call_ex(
+                                        name_ex("monotonic_ms", mspan),
+                                        Vec::new(),
+                                        mspan,
+                                    )),
+                                    Box::new(name_ex("$timeout_ms", mspan)),
+                                ),
+                                mspan,
+                            ),
+                        },
+                        remaining("$remaining1"),
+                        Stmt::Expr(select_send),
+                        remaining("$remaining2"),
+                        Stmt::Expr(select_recv),
+                        return_none(),
+                    ],
+                    tail: None,
+                    span: mspan,
+                };
+                handle_methods.push(make_fn(
+                    format!("{}_timeout", method.name),
+                    base_params(Some((
+                        "$timeout_ms".to_string(),
+                        named_ty("Int", mspan),
+                        mspan,
+                    ))),
+                    option_ret.clone(),
+                    body,
+                ));
+            }
+        }
+
         // Lifecycle methods on the handle.
         for (lname, channel_method, ret_name) in [
             ("stop", "close", "Bool"),
@@ -1791,6 +2430,12 @@ impl Parser {
             handle_methods.push(FnDecl {
                 annotations: Vec::new(),
                 defaults: Vec::new(),
+                variadic: false,
+                is_pure: false,
+                is_inline: false,
+                is_noinline: false,
+                is_tailrec: false,
+                is_static: false,
                 requires: Vec::new(),
                 ensures: Vec::new(),
                 generator: GeneratorKind::None,
@@ -1832,6 +2477,12 @@ impl Parser {
         handle_methods.push(FnDecl {
             annotations: Vec::new(),
             defaults: Vec::new(),
+            variadic: false,
+            is_pure: false,
+            is_inline: false,
+            is_noinline: false,
+            is_tailrec: false,
+            is_static: false,
             requires: Vec::new(),
             ensures: Vec::new(),
             generator: GeneratorKind::None,
@@ -1980,6 +2631,12 @@ impl Parser {
         let run_fn = FnDecl {
             annotations: Vec::new(),
             defaults: Vec::new(),
+            variadic: false,
+            is_pure: false,
+            is_inline: false,
+            is_noinline: false,
+            is_tailrec: false,
+            is_static: false,
             requires: Vec::new(),
             ensures: Vec::new(),
             generator: GeneratorKind::None,
@@ -2081,13 +2738,16 @@ impl Parser {
 
         Ok(vec![
             Item::Struct(StructDecl {
+                derives: Vec::new(),
                 annotations: Vec::new(),
                 name: state_name.clone(),
                 span,
                 type_params: type_params.clone(),
                 fields,
+                special_fields: Vec::new(),
             }),
             Item::Enum(EnumDecl {
+                derives: Vec::new(),
                 annotations: Vec::new(),
                 name: msg_name.clone(),
                 span,
@@ -2095,6 +2755,7 @@ impl Parser {
                 variants,
             }),
             Item::Struct(StructDecl {
+                derives: Vec::new(),
                 annotations: Vec::new(),
                 name: name.clone(),
                 span,
@@ -2108,21 +2769,101 @@ impl Parser {
                     ),
                     span,
                 )],
+                special_fields: Vec::new(),
             }),
             Item::Impl(ImplDecl {
                 type_name: state_name,
                 trait_name: None,
                 span,
                 methods,
+                companion: false,
+                companion_statics: Vec::new(),
+                assoc_types: Vec::new(),
             }),
             Item::Impl(ImplDecl {
                 type_name: name,
                 trait_name: None,
                 span,
                 methods: handle_methods,
+                companion: false,
+                companion_statics: Vec::new(),
+                assoc_types: Vec::new(),
             }),
             Item::Fn(run_fn),
         ])
+    }
+
+    /// After `import` / `pub import`: `"path"`, optionally
+    /// `as alias`, `{a, b as c}`, and/or `if cfg`, then `;`.
+    fn parse_import_tail(&mut self, span: Span, reexport: bool) -> PResult<Vec<Item>> {
+        let path = match self.peek().clone() {
+            Tok::Str(path) => {
+                self.bump();
+                path
+            }
+            _ => return Err(self.err_expected("import path string")),
+        };
+        let mut kind = if reexport {
+            ImportKind::Reexport
+        } else {
+            ImportKind::All
+        };
+        if self.eat_ident("as") {
+            if reexport {
+                return Err(Diagnostic::new(
+                    span,
+                    "E002",
+                    "`pub import` cannot take an alias; re-export brings the names themselves",
+                ));
+            }
+            let (alias, _) = self.ident()?;
+            kind = ImportKind::Alias(alias);
+        } else if self.eat(&Tok::LBrace) {
+            if reexport {
+                return Err(Diagnostic::new(
+                    span,
+                    "E002",
+                    "`pub import` cannot select names yet; write `pub import \"path\";`",
+                ));
+            }
+            let mut names = Vec::new();
+            loop {
+                let (name, _) = self.ident()?;
+                let alias = if self.eat_ident("as") {
+                    Some(self.ident()?.0)
+                } else {
+                    None
+                };
+                names.push((name, alias));
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+                if *self.peek() == Tok::RBrace {
+                    break;
+                }
+            }
+            self.expect(&Tok::RBrace, "`}`")?;
+            kind = ImportKind::Names(names);
+        }
+        let cfg = if self.eat(&Tok::If) {
+            let neg = self.eat(&Tok::Bang);
+            let (name, nspan) = self.ident()?;
+            if !matches!(
+                name.as_str(),
+                "linux" | "macos" | "windows" | "android" | "ios" | "unix" | "debug" | "release"
+            ) {
+                return Err(Diagnostic::new(
+                    nspan,
+                    "E002",
+                    format!("unknown import condition `{name}`; use linux/macos/windows/android/ios/unix/debug/release"),
+                ));
+            }
+            Some(if neg { format!("!{name}") } else { name })
+        } else {
+            None
+        };
+        self.expect(&Tok::Semi, "`;`")?;
+        Ok(vec![Item::Import(path, span, kind, cfg)])
     }
 
     fn parse_item(&mut self, anns: Vec<Annotation>) -> PResult<Vec<Item>> {
@@ -2130,14 +2871,13 @@ impl Parser {
             Tok::Import => {
                 reject_annotations(&anns, "an `import`")?;
                 let span = self.bump().span;
-                match self.peek().clone() {
-                    Tok::Str(path) => {
-                        self.bump();
-                        self.expect(&Tok::Semi, "`;`")?;
-                        Ok(vec![Item::Import(path, span)])
-                    }
-                    _ => Err(self.err_expected("import path string")),
-                }
+                self.parse_import_tail(span, false)
+            }
+            Tok::Ident(kw) if kw == "pub" && matches!(self.peek2(), Tok::Import) => {
+                reject_annotations(&anns, "an `import`")?;
+                let span = self.bump().span; // `pub`
+                self.bump(); // `import`
+                self.parse_import_tail(span, true)
             }
             Tok::Fn | Tok::Async => {
                 let (decl, meta, extra) = self.parse_fn(None, anns, false)?;
@@ -2163,10 +2903,40 @@ impl Parser {
                 reject_annotations(&anns, "a type alias")?;
                 Ok(vec![Item::TypeAlias(self.parse_type_alias()?)])
             }
+            Tok::Ident(kw) if kw == "extension" => {
+                reject_annotations(&anns, "an `extension` block (annotate its methods)")?;
+                self.parse_extension()
+            }
+            Tok::Ident(kw) if kw == "companion" => {
+                reject_annotations(&anns, "a `companion` block (annotate its methods)")?;
+                self.parse_companion()
+            }
+            Tok::Ident(kw) if kw == "record" => self.parse_record(anns),
+            Tok::Ident(kw) if kw == "union" => self.parse_union(anns),
             _ => Err(self.err_expected(
-                "`fn`, `async fn`, `generator fn`, `lazy generator fn`, `actor`, `struct`, `enum`, `const`, `impl`, `type`, `macro` or `import`",
+                "`fn`, `async fn`, `generator fn`, `lazy generator fn`, `actor`, `struct`, `enum`, `class`, `record`, `union`, `extension`, `const`, `impl`, `type`, `macro` or `import`",
             )),
         }
+    }
+
+    /// A trait bound / trait use name, with optional type
+    /// arguments encoded `Converter$Int` (generic traits).
+    fn parse_trait_use(&mut self) -> PResult<(String, Span)> {
+        let (name, span) = self.ident()?;
+        if !self.eat(&Tok::Lt) {
+            return Ok((name, span));
+        }
+        let mut encoded = name;
+        loop {
+            let arg = self.parse_type()?;
+            encoded.push('$');
+            encoded.push_str(&encode_type_expr(&arg));
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        self.expect_gt()?;
+        Ok((encoded, span))
     }
 
     fn parse_type_params(&mut self) -> PResult<Vec<(String, Option<String>)>> {
@@ -2174,8 +2944,15 @@ impl Parser {
         if self.eat(&Tok::Lt) {
             loop {
                 let (name, _) = self.ident()?;
+                // Multiple bounds `T: A + B` are stored
+                // joined with `+` (trait names cannot contain
+                // it); the checker splits them back out.
                 let bound = if self.eat(&Tok::Colon) {
-                    Some(self.ident()?.0)
+                    let mut bounds = vec![self.parse_trait_use()?.0];
+                    while self.eat(&Tok::Plus) {
+                        bounds.push(self.parse_trait_use()?.0);
+                    }
+                    Some(bounds.join("+"))
                 } else {
                     None
                 };
@@ -2187,6 +2964,45 @@ impl Parser {
             self.expect_gt()?;
         }
         Ok(params)
+    }
+
+    /// `where T: Trait, U: Trait` bounds, merged into the
+    /// type parameters already parsed.
+    fn parse_where_bounds(&mut self, type_params: &mut [(String, Option<String>)]) -> PResult<()> {
+        if !self.eat_ident("where") {
+            return Ok(());
+        }
+        loop {
+            let (name, nspan) = self.ident()?;
+            self.expect(&Tok::Colon, "`:` after type parameter in `where` clause")?;
+            let mut bounds = vec![self.parse_trait_use()?.0];
+            while self.eat(&Tok::Plus) {
+                bounds.push(self.parse_trait_use()?.0);
+            }
+            let bound = bounds.join("+");
+            match type_params.iter_mut().find(|(n, _)| *n == name) {
+                Some((_, slot)) => {
+                    // A `where` bound adds to any inline bound.
+                    match slot {
+                        Some(existing) => {
+                            *existing = format!("{existing}+{bound}");
+                        }
+                        None => *slot = Some(bound),
+                    }
+                }
+                None => {
+                    return Err(Diagnostic::new(
+                        nspan,
+                        "E002",
+                        format!("`where` clause bounds unknown type parameter `{name}`"),
+                    ))
+                }
+            }
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// `owner` is `Some(type)` for impl/class methods, `None` for a
@@ -2311,6 +3127,60 @@ impl Parser {
         anns: Vec<Annotation>,
         in_trait_impl: bool,
     ) -> PResult<(FnDecl, Vec<Item>, Vec<FnDecl>)> {
+        // `pure` / `inline` / `noinline` / `tailrec` /
+        // `static` modifiers (contextual, before `fn`).
+        let mut is_pure = false;
+        let mut is_inline = false;
+        let mut is_noinline = false;
+        let mut is_tailrec = false;
+        let mut is_static = false;
+        loop {
+            let word = match self.peek() {
+                Tok::Ident(n)
+                    if matches!(
+                        n.as_str(),
+                        "pure" | "inline" | "noinline" | "tailrec" | "static"
+                    ) && (matches!(self.peek2(), Tok::Fn | Tok::Async)
+                        || matches!(self.peek2(), Tok::Ident(m)
+                        if matches!(m.as_str(), "pure" | "inline" | "noinline" | "tailrec" | "static" | "generator" | "lazy"))) =>
+                {
+                    n.clone()
+                }
+                _ => break,
+            };
+            let wspan = self.span();
+            self.bump();
+            let slot = match word.as_str() {
+                "pure" => &mut is_pure,
+                "inline" => &mut is_inline,
+                "noinline" => &mut is_noinline,
+                "tailrec" => &mut is_tailrec,
+                _ => &mut is_static,
+            };
+            if *slot {
+                return Err(Diagnostic::new(
+                    wspan,
+                    "E002",
+                    format!("duplicate `{word}` modifier"),
+                ));
+            }
+            *slot = true;
+            self.meta_expanded = true;
+        }
+        if is_inline && is_noinline {
+            return Err(Diagnostic::new(
+                self.span(),
+                "E002",
+                "a function cannot be both `inline` and `noinline`",
+            ));
+        }
+        if is_static && owner.is_none() {
+            return Err(Diagnostic::new(
+                self.span(),
+                "E002",
+                "`static` applies to a class/impl method (an associated function); a free function is already static",
+            ));
+        }
         let is_lazy = if self.at_lazy_generator_decl() {
             self.bump(); // `lazy`
             true
@@ -2340,31 +3210,96 @@ impl Parser {
         // `async fn name(...) -> T` and the specification form
         // `fn name(...) async -> T` are the same declaration.
         let async_prefix = self.eat(&Tok::Async);
-        let span = self.expect(&Tok::Fn, "`fn`")?;
-        let (name, _) = self.ident()?;
-        let type_params = self.parse_type_params()?;
+        // Initializer: `init(params) { ... }` in a class or
+        // inherent impl desugars to `fn new(params) -> Self`
+        // (chapter 9 constructors/initializers). The body
+        // returns the constructed value, exactly like an
+        // associated constructor; `super(...)` chaining and
+        // field defaults work unchanged.
+        let is_init = owner.is_some() && !in_trait_impl && self.at_init_decl();
+        let (span, name) = if is_init {
+            if async_prefix || is_generator || is_lazy {
+                return Err(Diagnostic::new(
+                    self.span(),
+                    "E002",
+                    "an `init` initializer cannot be `async` or a generator",
+                ));
+            }
+            self.meta_expanded = true;
+            let span = self.bump().span; // `init`
+            (span, "new".to_string())
+        } else {
+            let span = self.expect(&Tok::Fn, "`fn`")?;
+            let (name, _) = self.ident()?;
+            (span, name)
+        };
+        let mut type_params = self.parse_type_params()?;
         self.expect(&Tok::LParen, "`(`")?;
         let mut params = Vec::new();
         let mut defaults: Vec<(String, Option<Expr>)> = Vec::new();
         let mut seen_default = false;
+        let mut variadic = false;
         if *self.peek() != Tok::RParen {
             loop {
+                if variadic {
+                    return Err(Diagnostic::new(
+                        self.span(),
+                        "E002",
+                        "a variadic parameter (`xs: ...Int`) must be the last parameter",
+                    ));
+                }
                 let (pname, pspan) = self.ident()?;
                 self.expect(&Tok::Colon, "`:`")?;
-                let ty = self.parse_type()?;
-                let default = if self.eat(&Tok::Eq) {
-                    if owner.is_some() {
+                let variadic_prefix = self.eat(&Tok::Ellipsis);
+                let elem_ty = self.parse_type()?;
+                let variadic_suffix = self.eat(&Tok::Ellipsis);
+                if variadic_prefix && variadic_suffix {
+                    return Err(Diagnostic::new(
+                        pspan,
+                        "E002",
+                        "write a variadic parameter once: `xs: ...Int` (or `xs: Int...`), not both",
+                    ));
+                }
+                let is_variadic = variadic_prefix || variadic_suffix;
+                if is_variadic {
+                    if pname == "self" {
+                        return Err(Diagnostic::new(pspan, "E002", "`self` cannot be variadic"));
+                    }
+                    if in_trait_impl {
                         return Err(Diagnostic::new(
                             pspan,
                             "E205",
-                            "default parameter values are only supported on free functions, not methods",
+                            "a trait implementation method cannot be variadic; the trait signature is fixed",
+                        ));
+                    }
+                    variadic = true;
+                    self.meta_expanded = true;
+                }
+                let ty = if is_variadic {
+                    TypeExpr::List(Box::new(elem_ty), pspan)
+                } else {
+                    elem_ty
+                };
+                let default = if self.eat(&Tok::Eq) {
+                    if is_variadic {
+                        return Err(Diagnostic::new(
+                            pspan,
+                            "E205",
+                            "a variadic parameter has no default value; it collects zero or more arguments",
+                        ));
+                    }
+                    if in_trait_impl {
+                        return Err(Diagnostic::new(
+                            pspan,
+                            "E205",
+                            "default parameter values are not supported on trait implementation methods; the trait signature is fixed",
                         ));
                     }
                     seen_default = true;
                     self.meta_expanded = true;
                     Some(self.parse_expr()?)
                 } else {
-                    if seen_default {
+                    if seen_default && !is_variadic {
                         return Err(Diagnostic::new(
                             pspan,
                             "E205",
@@ -2391,8 +3326,39 @@ impl Parser {
                 "duplicate `async`: write `async fn` or `fn ... async`, not both",
             ));
         }
-        self.expect(&Tok::Arrow, "`->`")?;
-        let mut ret = self.parse_type()?;
+        let mut ret = if is_init && *self.peek() != Tok::Arrow {
+            TypeExpr::Named("Self".to_string(), span)
+        } else {
+            self.expect(&Tok::Arrow, "`->`")?;
+            self.parse_type()?
+        };
+        if is_init {
+            if params.iter().any(|(n, _, _)| n == "self") {
+                return Err(Diagnostic::new(
+                    span,
+                    "E002",
+                    "an `init` initializer has no `self` parameter; it constructs and returns the new value",
+                ));
+            }
+            match &ret {
+                TypeExpr::Named(n, _) if Some(n.as_str()) == owner || n == "Self" => {}
+                _ => {
+                    return Err(Diagnostic::new(
+                        span,
+                        "E002",
+                        "an `init` initializer returns the class itself; write `init(...) { ... }` with no return type",
+                    ));
+                }
+            }
+        }
+        self.parse_where_bounds(&mut type_params)?;
+        if is_static && params.iter().any(|(n, _, _)| n == "self") {
+            return Err(Diagnostic::new(
+                span,
+                "E002",
+                "a `static` method has no `self` parameter; remove it (call it as `Type::name(...)`)",
+            ));
+        }
         // Contract clauses (chapter 12): `requires expr` /
         // `ensures expr` between the signature and the body, any
         // number of each. `requires` is checked on entry (it may
@@ -2462,13 +3428,6 @@ impl Parser {
                     "contract clauses (`requires`/`ensures`) are not supported on `lazy generator fn`; check inside the body",
                 ));
             }
-            if is_async {
-                return Err(Diagnostic::new(
-                    span,
-                    "E002",
-                    "contract clauses (`requires`/`ensures`) are not supported on `async fn`; check inside the body or wrap the call",
-                ));
-            }
             // Trait implementations may carry clauses: they are
             // merged with the trait's contract (precondition
             // weakened, postcondition strengthened) by
@@ -2509,6 +3468,12 @@ impl Parser {
             extra.push(FnDecl {
                 annotations: Vec::new(),
                 defaults: Vec::new(),
+                variadic: false,
+                is_pure: false,
+                is_inline: false,
+                is_noinline: false,
+                is_tailrec: false,
+                is_static: false,
                 requires: Vec::new(),
                 ensures: Vec::new(),
                 generator: GeneratorKind::None,
@@ -2527,7 +3492,57 @@ impl Parser {
         }
         let decl_defaults: Vec<Option<Expr>> = defaults.iter().map(|(_, d)| d.clone()).collect();
         if owner.is_none() {
-            self.fn_sigs.entry(name.clone()).or_insert(defaults);
+            if self.fn_sigs.contains_key(&name) {
+                // Overloaded free function: named/default
+                // resolution is shared only when every
+                // overload has the same parameter names,
+                // defaults and variadic shape (checked in
+                // expansion); otherwise calls must be
+                // positional and the checker picks by type.
+                self.fn_overloaded.insert(name.clone());
+                let same_shape = self.fn_sigs.get(&name).map(|existing| {
+                    existing.len() == defaults.len()
+                        && existing
+                            .iter()
+                            .zip(defaults.iter())
+                            .all(|((a, da), (b, db))| a == b && da.is_some() == db.is_some())
+                }) == Some(true);
+                if !same_shape {
+                    self.fn_sigs.remove(&name);
+                }
+            } else if !self.fn_overloaded.contains(&name) {
+                self.fn_sigs.insert(name.clone(), defaults.clone());
+            }
+            if variadic {
+                self.fn_variadic.insert(name.clone());
+            }
+        } else {
+            let method_params: Vec<(String, Option<Expr>)> = defaults
+                .iter()
+                .filter(|(n, _)| n != "self")
+                .cloned()
+                .collect();
+            match self.method_sigs.get(&name) {
+                Some(existing)
+                    if existing.len() != method_params.len()
+                        || existing
+                            .iter()
+                            .zip(method_params.iter())
+                            .any(|((a, da), (b, db))| a != b || da.is_some() != db.is_some()) =>
+                {
+                    self.method_sigs.remove(&name);
+                    self.method_ambiguous.insert(name.clone());
+                }
+                Some(_) => {}
+                None => {
+                    if !self.method_ambiguous.contains(&name) {
+                        self.method_sigs.insert(name.clone(), method_params);
+                    }
+                }
+            }
+            if variadic {
+                self.method_variadic.insert(name.clone());
+            }
         }
         let key = match owner {
             Some(owner) => format!("{owner}${name}"),
@@ -2541,6 +3556,12 @@ impl Parser {
         let mut decl = FnDecl {
             annotations: Vec::new(),
             defaults: Vec::new(),
+            variadic: false,
+            is_pure: false,
+            is_inline: false,
+            is_noinline: false,
+            is_tailrec: false,
+            is_static: false,
             requires: Vec::new(),
             ensures: Vec::new(),
             generator: GeneratorKind::None,
@@ -2555,6 +3576,12 @@ impl Parser {
             ret: ret.clone(),
             body,
         };
+        decl.variadic = variadic;
+        decl.is_pure = is_pure;
+        decl.is_inline = is_inline;
+        decl.is_noinline = is_noinline;
+        decl.is_tailrec = is_tailrec;
+        decl.is_static = is_static;
         decl.generator = if is_lazy {
             GeneratorKind::Lazy
         } else if is_generator {
@@ -2700,6 +3727,12 @@ impl Parser {
                     Vec::new()
                 },
                 defaults: Vec::new(),
+                variadic: false,
+                is_pure: false,
+                is_inline: false,
+                is_noinline: false,
+                is_tailrec: false,
+                is_static: false,
                 requires: Vec::new(),
                 ensures: Vec::new(),
                 generator: GeneratorKind::None,
@@ -2728,6 +3761,9 @@ impl Parser {
         let type_params: Vec<String> = raw_params.into_iter().map(|(n, _)| n).collect();
         self.expect(&Tok::LBrace, "`{`")?;
         let mut fields = Vec::new();
+        let mut special_fields = Vec::new();
+        let mut extra_items: Vec<Item> = Vec::new();
+        let mut lazy_getters: Vec<FnDecl> = Vec::new();
         while *self.peek() != Tok::RBrace {
             let fann = self.parse_annotations()?;
             if !fann.is_empty() {
@@ -2737,16 +3773,70 @@ impl Parser {
                     "annotations on struct fields are not supported; annotate the struct itself",
                 ));
             }
+            // `lazy name: T = init` / `static name: T = init`
+            // (a field actually named `lazy`/`static` is
+            // followed by `:` and stays a field).
+            let mut m_lazy = false;
+            let mut m_static = false;
+            if matches!(self.peek(), Tok::Ident(n) if n == "lazy" || n == "static")
+                && matches!(self.peek2(), Tok::Ident(_))
+                && *self.peek_at(2) == Tok::Colon
+            {
+                let kw = match self.peek() {
+                    Tok::Ident(n) => n.clone(),
+                    _ => unreachable!(),
+                };
+                self.bump();
+                if kw == "lazy" {
+                    m_lazy = true;
+                } else {
+                    m_static = true;
+                }
+                self.meta_expanded = true;
+            }
             let (fname, fspan) = self.ident()?;
             self.expect(&Tok::Colon, "`:`")?;
             let ty = self.parse_type()?;
-            fields.push((fname, ty, fspan.with_end(self.prev_span())));
+            if m_lazy || m_static {
+                self.expect(&Tok::Eq, "`=` (a lazy/static field needs an initializer)")?;
+                let init = self.parse_expr()?;
+                if self.preserve_source {
+                    special_fields.push((m_lazy, fname, ty, init, fspan));
+                } else if m_static {
+                    extra_items.push(Item::Const(ConstDecl {
+                        annotations: Vec::new(),
+                        name: format!("$static${name}${fname}"),
+                        span: fspan,
+                        ty,
+                        value: init,
+                    }));
+                } else {
+                    fields.push((
+                        format!("$lazy${fname}"),
+                        TypeExpr::List(Box::new(ty.clone()), fspan),
+                        fspan,
+                    ));
+                    lazy_getters.push(lazy_getter_decl(&fname, ty, init, fspan));
+                }
+            } else {
+                fields.push((fname, ty, fspan.with_end(self.prev_span())));
+            }
             if !self.eat(&Tok::Comma) {
                 break;
             }
         }
         self.expect(&Tok::RBrace, "`}`")?;
+        // A generic struct's derives synthesize in the
+        // checker per concrete instance (`Pair<Int>` clones
+        // because `Int` does); a plain struct's expand here.
+        let derives = if type_params.is_empty() {
+            Vec::new()
+        } else {
+            derive_names(&anns, &format!("struct `{name}`"))?
+        };
+        let generic = !type_params.is_empty();
         let decl = StructDecl {
+            derives,
             annotations: if self.preserve_source {
                 anns.clone()
             } else {
@@ -2756,11 +3846,16 @@ impl Parser {
             span,
             type_params,
             fields,
+            special_fields,
         };
         let mut items = vec![Item::Struct(decl.clone())];
-        if !self.preserve_source {
+        if !self.preserve_source && !generic {
             items.extend(derive_items_struct(&decl, &anns)?);
         }
+        if !lazy_getters.is_empty() {
+            items.push(derive_impl(&decl.name, lazy_getters, span));
+        }
+        items.extend(extra_items);
         Ok(items)
     }
 
@@ -2803,7 +3898,14 @@ impl Parser {
             }
         }
         self.expect(&Tok::RBrace, "`}`")?;
+        let derives = if type_params.is_empty() {
+            Vec::new()
+        } else {
+            derive_names(&anns, &format!("enum `{name}`"))?
+        };
+        let generic = !type_params.is_empty();
         let decl = EnumDecl {
+            derives,
             annotations: if self.preserve_source {
                 anns.clone()
             } else {
@@ -2815,7 +3917,7 @@ impl Parser {
             variants,
         };
         let mut items = vec![Item::Enum(decl.clone())];
-        if !self.preserve_source {
+        if !self.preserve_source && !generic {
             items.extend(derive_items_enum(&decl, &anns)?);
         }
         Ok(items)
@@ -2863,18 +3965,201 @@ impl Parser {
 
     fn parse_impl(&mut self) -> PResult<Vec<Item>> {
         let span = self.expect(&Tok::Impl, "`impl`")?;
-        let (first, _) = self.ident()?;
+        let (first, _) = self.parse_trait_use()?;
         let (trait_name, type_name) = if self.eat(&Tok::For) {
             (Some(first), self.ident()?.0)
         } else {
-            (None, first)
+            // Inherent impl on a generic type written with
+            // arguments (`impl Box<T>`): owner is the base.
+            (None, first.split('$').next().unwrap_or(&first).to_string())
         };
+        self.parse_impl_body(span, trait_name, type_name)
+    }
+
+    /// `extension Type { methods }` and
+    /// `extension Box<T> { methods }`: an inherent impl
+    /// block under the specification's name. Extension
+    /// methods are ordinary methods of the type (no separate
+    /// dispatch); the type parameters name the template's.
+    fn parse_extension(&mut self) -> PResult<Vec<Item>> {
+        let span = self.bump().span; // `extension`
+        self.meta_expanded = true;
+        let (type_name, _) = self.ident()?;
+        if self.eat(&Tok::Lt) {
+            loop {
+                let _ = self.ident()?;
+                if self.eat(&Tok::Colon) {
+                    let _ = self.ident()?;
+                }
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+            self.expect_gt()?;
+        }
+        self.parse_impl_body(span, None, type_name)
+    }
+
+    /// `companion Name { ... }`: the companion object of a
+    /// type — associated functions and `static` fields that
+    /// belong to the type itself, reached as `Name::member`.
+    /// Methods become an inherent `impl Name`; a static
+    /// field becomes the shared `$static$Name$field` cell.
+    fn parse_companion(&mut self) -> PResult<Vec<Item>> {
+        let span = self.bump().span; // `companion`
+        self.meta_expanded = true;
+        let (type_name, _) = self.ident()?;
+        if self.eat(&Tok::Lt) {
+            loop {
+                let _ = self.ident()?;
+                if self.eat(&Tok::Colon) {
+                    let _ = self.ident()?;
+                }
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+            self.expect_gt()?;
+        }
+        // Static fields first (they may be interleaved with
+        // methods in the source; collect both in one pass by
+        // peeking for `static name:`).
+        let mut items = Vec::new();
+        self.expect(&Tok::LBrace, "`{` after companion type name")?;
+        let mut methods = Vec::new();
+        let mut statics = Vec::new();
+        while *self.peek() != Tok::RBrace {
+            let is_static_field = matches!(self.peek(), Tok::Ident(n) if n == "static")
+                && matches!(self.peek2(), Tok::Ident(_))
+                && *self.peek_at(2) == Tok::Colon;
+            if is_static_field {
+                self.bump(); // `static`
+                let (fname, fspan) = self.ident()?;
+                self.expect(&Tok::Colon, "`:`")?;
+                let ty = self.parse_type()?;
+                self.expect(&Tok::Eq, "`=` (a static field needs an initializer)")?;
+                let value = self.parse_expr()?;
+                self.eat(&Tok::Semi);
+                self.eat(&Tok::Comma);
+                if self.preserve_source {
+                    statics.push((fname, ty, value, fspan));
+                } else {
+                    items.push(Item::Const(ConstDecl {
+                        annotations: Vec::new(),
+                        name: format!("$static${type_name}${fname}"),
+                        span: fspan,
+                        ty,
+                        value,
+                    }));
+                }
+            } else {
+                // One method (with its annotations/meta).
+                let manns = self.parse_annotations()?;
+                let (decl, meta, extra) = self.parse_fn(Some(&type_name), manns, false)?;
+                methods.push(decl);
+                methods.extend(extra);
+                items.extend(meta);
+            }
+        }
+        self.expect(&Tok::RBrace, "`}`")?;
+        if !methods.is_empty() || self.preserve_source {
+            items.push(Item::Impl(ImplDecl {
+                type_name,
+                trait_name: None,
+                span,
+                methods,
+                companion: self.preserve_source,
+                companion_statics: statics,
+                assoc_types: Vec::new(),
+            }));
+        }
+        Ok(items)
+    }
+
+    /// `record Name { fields }`: a data struct with
+    /// `@derive(Clone, Eq, Debug)` implied (merged with any
+    /// written derive). A generic record is a generic
+    /// struct; derive there follows the generic-struct rule.
+    fn parse_record(&mut self, mut anns: Vec<Annotation>) -> PResult<Vec<Item>> {
+        let span = self.span();
+        self.meta_expanded = true;
+        // Rewrite `record` to `struct` in the token stream
+        // and reuse the struct parser.
+        self.toks[self.pos].tok = Tok::Struct;
+        {
+            // Implied derives merge for generic records too:
+            // the checker synthesizes them per instance.
+            let mut names: Vec<String> = Vec::new();
+            for ann in &anns {
+                if ann.name == "derive" {
+                    for arg in &ann.args {
+                        if let AnnArg::Ident(n, _) = arg {
+                            names.push(n.clone());
+                        }
+                    }
+                }
+            }
+            for want in ["Clone", "Eq", "Debug"] {
+                if !names.iter().any(|n| n == want) {
+                    names.push(want.to_string());
+                }
+            }
+            anns.retain(|a| a.name != "derive");
+            anns.push(Annotation {
+                name: "derive".to_string(),
+                args: names.into_iter().map(|n| AnnArg::Ident(n, span)).collect(),
+                span,
+            });
+        }
+        self.parse_struct(anns)
+    }
+
+    /// `union Name { Variant(T), ... }`: a safe tagged
+    /// union — exactly an enum. (An untagged C-style union
+    /// would break memory safety, so YEV's union is tagged
+    /// and pattern matching is exhaustive.)
+    fn parse_union(&mut self, anns: Vec<Annotation>) -> PResult<Vec<Item>> {
+        self.meta_expanded = true;
+        self.toks[self.pos].tok = Tok::Enum;
+        self.parse_enum(anns)
+    }
+
+    fn parse_impl_body(
+        &mut self,
+        span: Span,
+        trait_name: Option<String>,
+        type_name: String,
+    ) -> PResult<Vec<Item>> {
         self.expect(&Tok::LBrace, "`{`")?;
         let mut methods = Vec::new();
         let mut inherent_extra: Vec<FnDecl> = Vec::new();
         let mut extra = Vec::new();
+        let mut assoc_types = Vec::new();
         while *self.peek() != Tok::RBrace {
             let anns = self.parse_annotations()?;
+            if *self.peek() == Tok::Type {
+                if trait_name.is_none() {
+                    return Err(Diagnostic::new(
+                        self.span(),
+                        "E002",
+                        "an associated type assignment belongs in a trait implementation (`impl Trait for Type { type Item = Int; }`)",
+                    ));
+                }
+                if !anns.is_empty() {
+                    return Err(Diagnostic::new(
+                        anns[0].span,
+                        "E205",
+                        "annotations on an associated type assignment are not supported",
+                    ));
+                }
+                let aspan = self.bump().span;
+                let (aname, _) = self.ident()?;
+                self.expect(&Tok::Eq, "`=` in associated type assignment")?;
+                let aty = self.parse_type()?;
+                self.expect(&Tok::Semi, "`;` after associated type assignment")?;
+                assoc_types.push((aname, aty, aspan));
+                continue;
+            }
             // Inheritance modifiers in an inherent impl block
             // (`override fn`, `final fn`, `private fn`, and the
             // same on properties) are recorded for the checker
@@ -2899,7 +4184,7 @@ impl Parser {
                     || matches!(self.peek2(), Tok::Ident(n)
                         if matches!(n.as_str(),
                             "pub" | "protected" | "private" | "final" | "override"
-                                | "abstract" | "get" | "set" | "generator" | "lazy"));
+                                | "abstract" | "get" | "set" | "generator" | "lazy" | "pure" | "inline" | "noinline" | "tailrec" | "static"));
                 if !follows {
                     break;
                 }
@@ -3018,6 +4303,9 @@ impl Parser {
             trait_name,
             span,
             methods,
+            companion: false,
+            companion_statics: Vec::new(),
+            assoc_types,
         })];
         if !inherent_extra.is_empty() {
             items.push(Item::Impl(ImplDecl {
@@ -3025,6 +4313,9 @@ impl Parser {
                 trait_name: None,
                 span,
                 methods: inherent_extra,
+                companion: false,
+                companion_statics: Vec::new(),
+                assoc_types: Vec::new(),
             }));
         }
         items.extend(extra);
@@ -3038,8 +4329,14 @@ impl Parser {
             self.expect(&Tok::Trait, "`trait`")?
         };
         let (name, _) = self.ident()?;
+        let type_params: Vec<String> = self
+            .parse_type_params()?
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
         self.expect(&Tok::LBrace, "`{`")?;
         let mut methods = Vec::new();
+        let mut assoc_types = Vec::new();
         while *self.peek() != Tok::RBrace {
             let manns = self.parse_annotations()?;
             if !manns.is_empty() {
@@ -3048,6 +4345,18 @@ impl Parser {
                     "E205",
                     "annotations on trait methods are not supported; annotate the implementation method",
                 ));
+            }
+            if *self.peek() == Tok::Type {
+                let aspan = self.bump().span;
+                let (aname, _) = self.ident()?;
+                let default = if self.eat(&Tok::Eq) {
+                    Some(self.parse_type()?)
+                } else {
+                    None
+                };
+                self.expect(&Tok::Semi, "`;` after associated type")?;
+                assoc_types.push((aname, default, aspan));
+                continue;
             }
             let async_prefix = self.eat(&Tok::Async);
             let mspan = self.expect(&Tok::Fn, "`fn`")?;
@@ -3087,13 +4396,6 @@ impl Parser {
             // implementation must honor (merged into each
             // `impl Trait for Type` later in this file).
             let (requires, ensures) = self.parse_contract_clauses()?;
-            if (!requires.is_empty() || !ensures.is_empty()) && (async_prefix || async_postfix) {
-                return Err(Diagnostic::new(
-                    mspan,
-                    "E002",
-                    "contract clauses (`requires`/`ensures`) are not supported on `async fn`; check inside the body or wrap the call",
-                ));
-            }
             if !ensures.is_empty() && params.iter().any(|(n, _, _)| n == "result") {
                 return Err(Diagnostic::new(
                     mspan,
@@ -3143,7 +4445,9 @@ impl Parser {
         Ok(TraitDecl {
             name,
             span,
+            type_params,
             methods,
+            assoc_types,
         })
     }
 
@@ -3199,6 +4503,11 @@ impl Parser {
             let ret = self.parse_type()?;
             return Ok(TypeExpr::Fn(params, Box::new(ret), span));
         }
+        if self.eat(&Tok::Question) {
+            // `?T` is `Option<T>`.
+            let inner = self.parse_type()?;
+            return Ok(TypeExpr::Option(Box::new(inner), span));
+        }
         if self.eat(&Tok::Amp) {
             let mutable = self.eat(&Tok::Mut);
             let inner = self.parse_type()?;
@@ -3220,8 +4529,43 @@ impl Parser {
             self.expect(&Tok::RParen, "`)`")?;
             return Ok(TypeExpr::Tuple(tys, span));
         }
+        if matches!(self.peek(), Tok::Ident(n) if n == "dyn")
+            && matches!(self.peek2(), Tok::Ident(_))
+        {
+            self.bump(); // `dyn`
+            let (trait_name, _) = self.parse_trait_use()?;
+            return Ok(TypeExpr::Generic(
+                "$dyn".to_string(),
+                vec![TypeExpr::Named(trait_name, span)],
+                span,
+            ));
+        }
         let (name, _) = self.ident()?;
         match name.as_str() {
+            "Array" => {
+                self.expect(&Tok::Lt, "`<`")?;
+                let inner = self.parse_type()?;
+                self.expect(&Tok::Comma, "`,`")?;
+                let n = match self.peek().clone() {
+                    Tok::Int(v) if v >= 0 => {
+                        self.bump();
+                        v as usize
+                    }
+                    _ => {
+                        return Err(Diagnostic::new(
+                            self.span(),
+                            "E002",
+                            "`Array<T, N>` needs a non-negative integer literal length, e.g. `Array<Int, 3>`",
+                        ))
+                    }
+                };
+                self.expect_gt()?;
+                Ok(TypeExpr::Generic(
+                    "Array".to_string(),
+                    vec![inner, TypeExpr::Named(format!("$const{n}"), span)],
+                    span,
+                ))
+            }
             "Option" => {
                 self.expect(&Tok::Lt, "`<`")?;
                 let inner = self.parse_type()?;
@@ -3243,6 +4587,14 @@ impl Parser {
                 Ok(TypeExpr::List(Box::new(inner), span))
             }
             _ => {
+                if self.eat(&Tok::ColonColon) {
+                    let (assoc, _) = self.ident()?;
+                    return Ok(TypeExpr::Generic(
+                        "$assoc".to_string(),
+                        vec![TypeExpr::Named(name, span), TypeExpr::Named(assoc, span)],
+                        span,
+                    ));
+                }
                 if self.eat(&Tok::Lt) {
                     let mut args = Vec::new();
                     loop {
@@ -3369,7 +4721,15 @@ impl Parser {
                 Tok::For => stmts.push(self.parse_for(None)?),
                 Tok::Defer => stmts.push(self.parse_defer()?),
                 Tok::Select => stmts.push(self.parse_select()?),
-                Tok::Guard => stmts.push(self.parse_guard()?),
+                Tok::Guard => {
+                    if *self.peek2() == Tok::Let {
+                        return self.finish_guard_let(stmts);
+                    }
+                    stmts.push(self.parse_guard()?);
+                }
+                Tok::Fn | Tok::Async => {
+                    return self.finish_local_fn(stmts);
+                }
                 _ => {
                     // `label: while/for/loop ...` names a loop for
                     // `break label;` / `continue label;`.
@@ -3615,6 +4975,118 @@ impl Parser {
     /// with a `var` copy at the top of REST. (A plain tuple of
     /// names never reaches here; it keeps the historical
     /// `LetTuple` node via `plain_tuple_let_ahead`.)
+    /// `guard let x = option else { ... }`: bind `x` for
+    /// the rest of the block when `option` is `Some`, else
+    /// run the diverging else block. Desugars to the same
+    /// continuation `match` as pattern `let ... else`.
+    fn finish_guard_let(
+        &mut self,
+        mut stmts: Vec<Stmt>,
+    ) -> PResult<(Vec<Stmt>, Option<Box<Expr>>)> {
+        let span = self.bump().span; // `guard`
+        self.bump(); // `let`
+        self.meta_expanded = true;
+        let (name, _) = self.ident()?;
+        self.expect(&Tok::Eq, "`=` after `guard let` name")?;
+        let scrutinee = self.parse_expr()?;
+        self.expect(&Tok::Else, "`else` after `guard let` value")?;
+        let els = self.parse_block()?;
+        self.eat(&Tok::Semi);
+        if !block_diverges_syntactic(&els) {
+            return Err(Diagnostic::new(
+                span,
+                "E002",
+                "the `else` block of `guard let` must exit the scope (`return`, `break` or `continue`)",
+            ));
+        }
+        if self.preserve_source {
+            stmts.push(Stmt::GuardLet {
+                name,
+                span,
+                value: scrutinee,
+                els,
+            });
+            let (rest_stmts, rest_tail) = self.parse_block_contents()?;
+            stmts.extend(rest_stmts);
+            return Ok((stmts, rest_tail));
+        }
+        if self.let_pattern_depth >= 64 {
+            return Err(Diagnostic::new(
+                span,
+                "E002",
+                "too many nested `guard let` bindings in one block (at most 64)",
+            ));
+        }
+        self.let_pattern_depth += 1;
+        let rest = self.parse_block_contents();
+        self.let_pattern_depth -= 1;
+        let (rest_stmts, rest_tail) = rest?;
+        let match_expr = Expr {
+            kind: ExprKind::Match(
+                Box::new(scrutinee),
+                vec![
+                    Arm {
+                        pattern: Pattern::Variant("Some".to_string(), vec![name]),
+                        guard: None,
+                        body: ArmBody::Block(Block {
+                            stmts: rest_stmts,
+                            tail: rest_tail,
+                            span,
+                        }),
+                        span,
+                    },
+                    Arm {
+                        pattern: Pattern::Wildcard,
+                        guard: None,
+                        body: ArmBody::Block(els),
+                        span,
+                    },
+                ],
+            ),
+            span,
+        };
+        stmts.push(Stmt::Expr(match_expr));
+        Ok((stmts, None))
+    }
+
+    /// Local function declaration inside a block: hoisted
+    /// to a mangled top-level function (recursion works;
+    /// it cannot capture locals — pass them as parameters).
+    /// Calls in the rest of the block are renamed.
+    fn finish_local_fn(&mut self, mut stmts: Vec<Stmt>) -> PResult<(Vec<Stmt>, Option<Box<Expr>>)> {
+        self.meta_expanded = true;
+        let (mut decl, meta, extra) = self.parse_fn(None, Vec::new(), false)?;
+        if self.preserve_source {
+            stmts.push(Stmt::LocalFn(Box::new(decl)));
+            let (rest_stmts, rest_tail) = self.parse_block_contents()?;
+            stmts.extend(rest_stmts);
+            return Ok((stmts, rest_tail));
+        }
+        let original = decl.name.clone();
+        self.local_fn_counter += 1;
+        let mangled = format!("$local${}${}", self.local_fn_counter, original);
+        decl.name = mangled.clone();
+        let rename: std::collections::HashMap<String, Expr> =
+            [(original.clone(), name_ex(&mangled, decl.span))]
+                .into_iter()
+                .collect();
+        rename_names_block(&mut decl.body, &rename);
+        self.local_fns.push(Item::Fn(decl));
+        for inner in extra {
+            self.local_fns.push(Item::Fn(inner));
+        }
+        self.local_fns.extend(meta);
+        let (mut rest_stmts, mut rest_tail) = self.parse_block_contents()?;
+        let mut rest_block = Block {
+            stmts: std::mem::take(&mut rest_stmts),
+            tail: rest_tail.take(),
+            span: self.span(),
+        };
+        rename_names_block(&mut rest_block, &rename);
+        stmts.extend(rest_block.stmts);
+        Ok((stmts, rest_block.tail))
+    }
+
     fn finish_let_pattern(&mut self, stmts: Vec<Stmt>) -> PResult<(Vec<Stmt>, Option<Box<Expr>>)> {
         let mutable = *self.peek() == Tok::Var;
         let span = self.bump().span; // `let` / `var`
@@ -4280,28 +5752,14 @@ impl Parser {
                 Tok::Ident(name) if *self.peek2() == Tok::Eq => {
                     self.bump();
                     self.bump();
-                    let channel = self.parse_select_recv()?;
-                    SelectArmKind::Recv {
-                        binding: Some(name),
-                        channel,
-                    }
+                    self.parse_select_arm(Some(name))?
                 }
                 Tok::Underscore if *self.peek2() == Tok::Eq => {
                     self.bump();
                     self.bump();
-                    let channel = self.parse_select_recv()?;
-                    SelectArmKind::Recv {
-                        binding: None,
-                        channel,
-                    }
+                    self.parse_select_arm(None)?
                 }
-                _ => {
-                    let channel = self.parse_select_recv()?;
-                    SelectArmKind::Recv {
-                        binding: None,
-                        channel,
-                    }
-                }
+                _ => self.parse_select_arm(None)?,
             };
             self.expect(&Tok::FatArrow, "`=>` after select arm")?;
             if *self.peek() != Tok::LBrace {
@@ -4330,30 +5788,39 @@ impl Parser {
         }))
     }
 
-    /// The receive side of a select arm: an expression of the form
-    /// `channel.recv()`. The shape is validated here so the error
-    /// points at the arm; the channel type is checked later.
-    fn parse_select_recv(&mut self) -> PResult<Expr> {
+    /// One select arm side: `channel.recv()` or
+    /// `channel.send(value)`. The shape is validated here so the
+    /// error points at the arm; the channel type is checked later.
+    fn parse_select_arm(&mut self, binding: Option<String>) -> PResult<SelectArmKind> {
         let expr = self.parse_expr()?;
-        let is_recv = match &expr.kind {
-            ExprKind::Call(callee, args) => {
-                args.is_empty() && matches!(&callee.kind, ExprKind::Field(_, m) if m == "recv")
-            }
-            _ => false,
-        };
-        if !is_recv {
-            return Err(Diagnostic::new(
-                expr.span,
-                "E002",
-                "select arm must receive from a channel: `name = channel.recv() => { ... }`",
-            ));
-        }
+        let span = expr.span;
         match expr.kind {
-            ExprKind::Call(callee, _) => match callee.kind {
-                ExprKind::Field(channel, _) => Ok(*channel),
-                _ => unreachable!(),
+            ExprKind::Call(callee, args) => match callee.kind {
+                ExprKind::Field(channel, method) if method == "recv" && args.is_empty() => {
+                    Ok(SelectArmKind::Recv {
+                        binding,
+                        channel: *channel,
+                    })
+                }
+                ExprKind::Field(channel, method) if method == "send" && args.len() == 1 => {
+                    let value = args.into_iter().next().unwrap();
+                    Ok(SelectArmKind::Send {
+                        binding,
+                        channel: *channel,
+                        value,
+                    })
+                }
+                _ => Err(Diagnostic::new(
+                    span,
+                    "E002",
+                    "select arm must receive from or send to a channel: `name = channel.recv() => { ... }` or `channel.send(value) => { ... }`",
+                )),
             },
-            _ => unreachable!(),
+            _ => Err(Diagnostic::new(
+                span,
+                "E002",
+                "select arm must receive from or send to a channel: `name = channel.recv() => { ... }` or `channel.send(value) => { ... }`",
+            )),
         }
     }
 
@@ -4376,13 +5843,37 @@ impl Parser {
     /// (`x |> greet(punct: "!")`); naming the first parameter too
     /// is the usual duplicate-argument error.
     fn parse_pipeline(&mut self) -> PResult<Expr> {
-        let mut lhs = self.parse_or()?;
+        let mut lhs = self.parse_coalesce()?;
         let mut chain = 0usize;
         while *self.peek() == Tok::PipeGt {
             self.chain_tick(&mut chain)?;
             let span = self.bump().span;
             let rhs = self.parse_unary()?;
             lhs = pipeline_insert(lhs, rhs, span)?;
+        }
+        Ok(lhs)
+    }
+
+    /// `a ?? b`: `a` if it is `Some`, else `b` (right
+    /// associative, binds looser than `||`).
+    fn parse_coalesce(&mut self) -> PResult<Expr> {
+        let lhs = self.parse_or()?;
+        if *self.peek() == Tok::QuestionQuestion {
+            let span = self.bump().span;
+            self.meta_expanded = true;
+            let rhs = self.parse_coalesce()?;
+            if self.preserve_source {
+                return Ok(Expr {
+                    kind: ExprKind::Coalesce(Box::new(lhs), Box::new(rhs)),
+                    span,
+                });
+            }
+            return Ok(option_match_expr(
+                lhs,
+                name_ex("$coalesce", span),
+                rhs,
+                span,
+            ));
         }
         Ok(lhs)
     }
@@ -4638,7 +6129,25 @@ impl Parser {
         let mut args = Vec::new();
         if *self.peek() != Tok::RParen {
             loop {
-                if matches!(self.peek(), Tok::Ident(_)) && *self.peek2() == Tok::Colon {
+                if *self.peek() == Tok::Ellipsis {
+                    self.meta_expanded = true;
+                    let aspan = self.bump().span;
+                    let value = self.parse_expr()?;
+                    if self.preserve_source {
+                        args.push(Expr {
+                            kind: ExprKind::Spread(Box::new(value)),
+                            span: aspan,
+                        });
+                    } else {
+                        args.push(Expr {
+                            kind: ExprKind::StructLit(
+                                "$spread".to_string(),
+                                vec![("value".to_string(), value, aspan)],
+                            ),
+                            span: aspan,
+                        });
+                    }
+                } else if matches!(self.peek(), Tok::Ident(_)) && *self.peek2() == Tok::Colon {
                     self.meta_expanded = true;
                     let (aname, aspan) = self.ident()?;
                     self.bump(); // `:`
@@ -4702,6 +6211,45 @@ impl Parser {
                         span,
                     };
                 }
+                Tok::QuestionDot => {
+                    // `a?.field` / `a?.method(args)`:
+                    // `Option` of the access, `None` when `a`
+                    // is `None` (the access is not evaluated).
+                    let span = self.bump().span;
+                    self.meta_expanded = true;
+                    let field = self.ident()?.0;
+                    if self.preserve_source {
+                        let args = if *self.peek() == Tok::LParen {
+                            Some(self.parse_call_args()?)
+                        } else {
+                            None
+                        };
+                        expr = Expr {
+                            kind: ExprKind::SafeNav(Box::new(expr), field, args),
+                            span,
+                        };
+                        continue;
+                    }
+                    let access = if *self.peek() == Tok::LParen {
+                        let args = self.parse_call_args()?;
+                        call_ex(field_ex(name_ex("$safe", span), &field, span), args, span)
+                    } else {
+                        field_ex(name_ex("$safe", span), &field, span)
+                    };
+                    let some = call_ex(
+                        ex(
+                            ExprKind::Qualified(vec!["Option".to_string(), "Some".to_string()]),
+                            span,
+                        ),
+                        vec![access],
+                        span,
+                    );
+                    let none = ex(
+                        ExprKind::Qualified(vec!["Option".to_string(), "None".to_string()]),
+                        span,
+                    );
+                    expr = option_match_expr(expr, some, none, span);
+                }
                 Tok::Dot => {
                     // field access, but not `..`
                     let span = self.bump().span;
@@ -4712,6 +6260,33 @@ impl Parser {
                         }
                         _ => self.ident()?.0,
                     };
+                    // Generic method explicit type arguments:
+                    // `s.get::<String>(x)` encodes as a
+                    // GenericCall named `$method$get` whose
+                    // first argument is the receiver.
+                    if *self.peek() == Tok::ColonColon && matches!(self.peek2(), Tok::Lt) {
+                        self.bump(); // ::
+                        self.bump(); // <
+                        let mut type_args = Vec::new();
+                        loop {
+                            type_args.push(self.parse_type()?);
+                            if !self.eat(&Tok::Comma) {
+                                break;
+                            }
+                        }
+                        self.expect_gt()?;
+                        let mut args = vec![expr];
+                        args.extend(self.parse_call_args()?);
+                        expr = Expr {
+                            kind: ExprKind::GenericCall(
+                                format!("$method${field}"),
+                                type_args,
+                                args,
+                            ),
+                            span,
+                        };
+                        continue;
+                    }
                     expr = Expr {
                         kind: ExprKind::Field(Box::new(expr), field),
                         span,
@@ -4919,10 +6494,14 @@ impl Parser {
             }
             Tok::LBracket => {
                 self.bump();
-                let mut elems = Vec::new();
+                let mut segments: Vec<(bool, Expr)> = Vec::new();
                 if *self.peek() != Tok::RBracket {
                     loop {
-                        elems.push(self.parse_expr()?);
+                        let spread = self.eat(&Tok::Ellipsis);
+                        if spread {
+                            self.meta_expanded = true;
+                        }
+                        segments.push((spread, self.parse_expr()?));
                         if !self.eat(&Tok::Comma) {
                             break;
                         }
@@ -4932,10 +6511,33 @@ impl Parser {
                     }
                 }
                 self.expect(&Tok::RBracket, "`]`")?;
-                Ok(Expr {
-                    kind: ExprKind::ListLit(elems),
-                    span,
-                })
+                if segments.iter().all(|(spread, _)| !spread) {
+                    return Ok(Expr {
+                        kind: ExprKind::ListLit(segments.into_iter().map(|(_, e)| e).collect()),
+                        span,
+                    });
+                }
+                if self.preserve_source {
+                    return Ok(Expr {
+                        kind: ExprKind::SpreadList(
+                            segments
+                                .into_iter()
+                                .map(|(spread, e)| {
+                                    if spread {
+                                        Expr {
+                                            kind: ExprKind::Spread(Box::new(e.clone())),
+                                            span: e.span,
+                                        }
+                                    } else {
+                                        e
+                                    }
+                                })
+                                .collect(),
+                        ),
+                        span,
+                    });
+                }
+                Ok(spread_list_expr(segments, span))
             }
             Tok::LBrace => {
                 let block = self.parse_block()?;
@@ -4959,6 +6561,34 @@ impl Parser {
                 })
             }
             Tok::Match => self.parse_match(),
+            Tok::Ident(kw)
+                if kw == "when"
+                    && !matches!(
+                        self.peek2(),
+                        Tok::Eq
+                            | Tok::Dot
+                            | Tok::Semi
+                            | Tok::Comma
+                            | Tok::RParen
+                            | Tok::RBracket
+                            | Tok::Question
+                            | Tok::Colon
+                    ) =>
+            {
+                // `when x { ... }` is `match x { ... }`.
+                self.meta_expanded = true;
+                self.toks[self.pos].tok = Tok::Match;
+                let m = self.parse_match()?;
+                if self.preserve_source {
+                    if let ExprKind::Match(scrutinee, arms) = m.kind {
+                        return Ok(Expr {
+                            kind: ExprKind::When(scrutinee, arms),
+                            span: m.span,
+                        });
+                    }
+                }
+                Ok(m)
+            }
             Tok::Ident(name) => {
                 // macro / reflection invocation: name!(args)
                 if *self.peek2() == Tok::Bang && *self.peek_at(2) == Tok::LParen {
@@ -5612,52 +7242,60 @@ fn rename_names(e: &mut Expr, map: &std::collections::HashMap<String, Expr>) {
 }
 
 fn rename_names_block(b: &mut Block, map: &std::collections::HashMap<String, Expr>) {
+    let mut map = map.clone();
     for stmt in &mut b.stmts {
+        let shadowed = match stmt {
+            Stmt::Let { name, .. } if map.contains_key(name) => Some(name.clone()),
+            _ => None,
+        };
         match stmt {
-            Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => rename_names(value, map),
+            Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => rename_names(value, &map),
             Stmt::Assign { place, value, .. } => {
-                rename_names(place, map);
-                rename_names(value, map);
+                rename_names(place, &map);
+                rename_names(value, &map);
             }
-            Stmt::Return(Some(e), _) | Stmt::Expr(e) => rename_names(e, map),
+            Stmt::Return(Some(e), _) | Stmt::Expr(e) => rename_names(e, &map),
             Stmt::If {
                 cond, then, els, ..
             } => {
-                rename_names(cond, map);
-                rename_names_block(then, map);
+                rename_names(cond, &map);
+                rename_names_block(then, &map);
                 if let Some(e) = els {
                     match &mut **e {
-                        StmtOrBlock::Block(b) => rename_names_block(b, map),
+                        StmtOrBlock::Block(b) => rename_names_block(b, &map),
                         StmtOrBlock::If(s) => {
                             let mut holder = Block {
                                 stmts: vec![(**s).clone()],
                                 tail: None,
                                 span: e_span(s),
                             };
-                            rename_names_block(&mut holder, map);
+                            rename_names_block(&mut holder, &map);
                             **s = holder.stmts.remove(0);
                         }
                     }
                 }
             }
             Stmt::While { cond, body, .. } => {
-                rename_names(cond, map);
-                rename_names_block(body, map);
+                rename_names(cond, &map);
+                rename_names_block(body, &map);
             }
             Stmt::For { from, to, body, .. } => {
-                rename_names(from, map);
-                rename_names(to, map);
-                rename_names_block(body, map);
+                rename_names(from, &map);
+                rename_names(to, &map);
+                rename_names_block(body, &map);
             }
             Stmt::ForEach { iter, body, .. } => {
-                rename_names(iter, map);
-                rename_names_block(body, map);
+                rename_names(iter, &map);
+                rename_names_block(body, &map);
             }
             _ => {}
         }
+        if let Some(name) = shadowed {
+            map.remove(&name);
+        }
     }
     if let Some(tail) = &mut b.tail {
-        rename_names(tail, map);
+        rename_names(tail, &map);
     }
 }
 
@@ -5775,6 +7413,14 @@ fn contract_wrap(
             span,
         ),
     };
+    // Async contracts (stage 7): the wrapper is async and
+    // awaits the inner async body, so requires run before
+    // the future starts and ensures after it completes.
+    let call = if decl.is_async {
+        ex(ExprKind::Await(Box::new(call)), span)
+    } else {
+        call
+    };
     stmts.push(Stmt::Let {
         name: "result".to_string(),
         span,
@@ -5795,6 +7441,12 @@ fn contract_wrap(
     let wrapper = FnDecl {
         annotations: Vec::new(),
         defaults: Vec::new(),
+        variadic: false,
+        is_pure: false,
+        is_inline: false,
+        is_noinline: false,
+        is_tailrec: false,
+        is_static: false,
         requires: Vec::new(),
         ensures: Vec::new(),
         generator: GeneratorKind::None,
@@ -5802,7 +7454,7 @@ fn contract_wrap(
         is_final: false,
         is_override: false,
         name: decl.name.clone(),
-        is_async: false,
+        is_async: decl.is_async,
         span: decl.span,
         type_params: decl.type_params.clone(),
         params: decl.params.clone(),
@@ -5816,6 +7468,12 @@ fn contract_wrap(
     let inner = FnDecl {
         annotations: Vec::new(),
         defaults: Vec::new(),
+        variadic: false,
+        is_pure: false,
+        is_inline: false,
+        is_noinline: false,
+        is_tailrec: false,
+        is_static: false,
         requires: Vec::new(),
         ensures: Vec::new(),
         generator: GeneratorKind::None,
@@ -5823,7 +7481,7 @@ fn contract_wrap(
         is_final: false,
         is_override: false,
         name: inner_name,
-        is_async: false,
+        is_async: decl.is_async,
         span: decl.span,
         type_params: decl.type_params,
         params: decl.params,
@@ -5885,6 +7543,12 @@ fn invariant_check_decl(
     FnDecl {
         annotations: Vec::new(),
         defaults: Vec::new(),
+        variadic: false,
+        is_pure: false,
+        is_inline: false,
+        is_noinline: false,
+        is_tailrec: false,
+        is_static: false,
         requires: Vec::new(),
         ensures: Vec::new(),
         generator: GeneratorKind::None,
@@ -5949,9 +7613,9 @@ fn invariant_mode(
     if vis == Some(Visibility::Private) {
         return InvariantMode::None;
     }
-    if decl.is_async {
-        return InvariantMode::EntryOnly;
-    }
+    // Async methods with a borrowed self get entry+exit
+    // checks too (stage 7): the wrapper awaits the inner
+    // body, then re-checks before returning.
     if matches!(&decl.ret, TypeExpr::Generic(n, _, _) if n == "Generator") {
         return InvariantMode::EntryOnly;
     }
@@ -6007,6 +7671,11 @@ fn invariant_wrap_decl(
             if matches!(mode, InvariantMode::EntryExit) {
                 stmts.push(invariant_check_stmt(class, "self", span));
             }
+            let call = if decl.is_async {
+                ex(ExprKind::Await(Box::new(call)), span)
+            } else {
+                call
+            };
             stmts.push(Stmt::Let {
                 name: "result".to_string(),
                 span,
@@ -6023,6 +7692,12 @@ fn invariant_wrap_decl(
             let inner = FnDecl {
                 annotations: Vec::new(),
                 defaults: Vec::new(),
+                variadic: false,
+                is_pure: false,
+                is_inline: false,
+                is_noinline: false,
+                is_tailrec: false,
+                is_static: false,
                 requires: Vec::new(),
                 ensures: Vec::new(),
                 generator: GeneratorKind::None,
@@ -6030,7 +7705,7 @@ fn invariant_wrap_decl(
                 is_final: false,
                 is_override: false,
                 name: inner_name,
-                is_async: false,
+                is_async: decl.is_async,
                 span: decl.span,
                 type_params: decl.type_params.clone(),
                 params: decl.params.clone(),
@@ -6987,6 +8662,11 @@ fn gen_transform_stmt(stmt: &mut Stmt, in_defer: bool, lazy: bool) -> PResult<()
         }
         Stmt::Expr(e) => gen_transform_expr(e, in_defer, lazy),
         Stmt::Break(_, _) | Stmt::Continue(_, _) => Ok(()),
+        Stmt::GuardLet { value, els, .. } => {
+            gen_transform_expr(value, in_defer, lazy)?;
+            gen_transform_block(els, in_defer, lazy)
+        }
+        Stmt::LocalFn(decl) => gen_transform_block(&mut decl.body, in_defer, lazy),
     }
 }
 
@@ -7005,7 +8685,9 @@ fn gen_transform_expr(e: &mut Expr, in_defer: bool, lazy: bool) -> PResult<()> {
             }
             Ok(())
         }
-        ExprKind::NamedArg(_, inner) => gen_transform_expr(inner, in_defer, lazy),
+        ExprKind::NamedArg(_, inner) | ExprKind::Spread(inner) => {
+            gen_transform_expr(inner, in_defer, lazy)
+        }
         // A closure is a new function: `yield` inside it is left
         // for the checker to reject as misplaced.
         ExprKind::Lambda { .. } | ExprKind::AsyncLambda { .. } => Ok(()),
@@ -7015,6 +8697,10 @@ fn gen_transform_expr(e: &mut Expr, in_defer: bool, lazy: bool) -> PResult<()> {
                 match &mut arm.kind {
                     SelectArmKind::Recv { channel, .. } => {
                         gen_transform_expr(channel, in_defer, lazy)?
+                    }
+                    SelectArmKind::Send { channel, value, .. } => {
+                        gen_transform_expr(channel, in_defer, lazy)?;
+                        gen_transform_expr(value, in_defer, lazy)?;
                     }
                     SelectArmKind::Timeout(ms) => gen_transform_expr(ms, in_defer, lazy)?,
                     SelectArmKind::Default => {}
@@ -7080,6 +8766,38 @@ fn gen_transform_expr(e: &mut Expr, in_defer: bool, lazy: bool) -> PResult<()> {
         | ExprKind::Bool(_)
         | ExprKind::Name(_)
         | ExprKind::Qualified(_) => Ok(()),
+        ExprKind::SafeNav(inner, _, args) => {
+            gen_transform_expr(inner, in_defer, lazy)?;
+            if let Some(args) = args {
+                for a in args {
+                    gen_transform_expr(a, in_defer, lazy)?;
+                }
+            }
+            Ok(())
+        }
+        ExprKind::Coalesce(a, b) => {
+            gen_transform_expr(a, in_defer, lazy)?;
+            gen_transform_expr(b, in_defer, lazy)
+        }
+        ExprKind::When(scrut, arms) => {
+            gen_transform_expr(scrut, in_defer, lazy)?;
+            for arm in arms {
+                if let Some(g) = &mut arm.guard {
+                    gen_transform_expr(g, in_defer, lazy)?;
+                }
+                match &mut arm.body {
+                    ArmBody::Expr(e) => gen_transform_expr(e, in_defer, lazy)?,
+                    ArmBody::Block(b) => gen_transform_block(b, in_defer, lazy)?,
+                }
+            }
+            Ok(())
+        }
+        ExprKind::SpreadList(items) => {
+            for i in items {
+                gen_transform_expr(i, in_defer, lazy)?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -7274,6 +8992,91 @@ fn call_ex(callee: Expr, args: Vec<Expr>, span: Span) -> Expr {
 fn method_ex(base: Expr, method: &str, args: Vec<Expr>, span: Span) -> Expr {
     call_ex(field_ex(base, method, span), args, span)
 }
+/// `match scrut { Some($v) => some, None => none }` where
+/// the `some` expression may read `$coalesce`/`$safe`
+/// (the bound value; the caller names it consistently).
+fn option_match_expr(scrut: Expr, some: Expr, none: Expr, span: Span) -> Expr {
+    // Binding name is whichever `$`-name the some-branch
+    // uses; coalesce binds `$coalesce`, safe-nav `$safe`.
+    let bind = if expr_mentions_name(&some, "$safe") {
+        "$safe"
+    } else {
+        "$coalesce"
+    };
+    ex(
+        ExprKind::Match(
+            Box::new(scrut),
+            vec![
+                Arm {
+                    pattern: Pattern::Variant("Some".to_string(), vec![bind.to_string()]),
+                    guard: None,
+                    body: ArmBody::Expr(some),
+                    span,
+                },
+                Arm {
+                    pattern: Pattern::Variant("None".to_string(), Vec::new()),
+                    guard: None,
+                    body: ArmBody::Expr(none),
+                    span,
+                },
+            ],
+        ),
+        span,
+    )
+}
+
+fn expr_mentions_name(e: &Expr, name: &str) -> bool {
+    match &e.kind {
+        ExprKind::Name(n) => n == name,
+        ExprKind::Field(base, _) => expr_mentions_name(base, name),
+        ExprKind::Call(callee, args) => {
+            expr_mentions_name(callee, name) || args.iter().any(|a| expr_mentions_name(a, name))
+        }
+        _ => false,
+    }
+}
+
+/// `[a, ...list, b]`: fold segments with the compiler's
+/// `$spread_concat` (checker/YIR), preserving order and
+/// ownership of non-Copy elements.
+fn spread_list_expr(segments: Vec<(bool, Expr)>, span: Span) -> Expr {
+    let mut acc: Option<Expr> = None;
+    let mut pending: Vec<Expr> = Vec::new();
+    let flush = |acc: &mut Option<Expr>, pending: &mut Vec<Expr>| {
+        if pending.is_empty() {
+            return;
+        }
+        let lit = ex(ExprKind::ListLit(std::mem::take(pending)), span);
+        *acc = Some(match acc.take() {
+            None => lit,
+            Some(prev) => ex(
+                ExprKind::GenericCall("$spread_concat".to_string(), Vec::new(), vec![prev, lit]),
+                span,
+            ),
+        });
+    };
+    for (spread, value) in segments {
+        if spread {
+            flush(&mut acc, &mut pending);
+            acc = Some(match acc.take() {
+                None => value,
+                Some(prev) => ex(
+                    ExprKind::GenericCall(
+                        "$spread_concat".to_string(),
+                        Vec::new(),
+                        vec![prev, value],
+                    ),
+                    span,
+                ),
+            });
+        } else {
+            pending.push(value);
+        }
+    }
+    flush(&mut acc, &mut pending);
+    acc.unwrap_or_else(|| ex(ExprKind::ListLit(Vec::new()), span))
+}
+
 fn concat_ex(parts: Vec<Expr>, span: Span) -> Expr {
     let mut iter = parts.into_iter();
     let first = iter.next().unwrap_or_else(|| str_ex("", span));
@@ -7988,6 +9791,12 @@ fn derive_method(
     FnDecl {
         annotations: Vec::new(),
         defaults: Vec::new(),
+        variadic: false,
+        is_pure: false,
+        is_inline: false,
+        is_noinline: false,
+        is_tailrec: false,
+        is_static: false,
         requires: Vec::new(),
         ensures: Vec::new(),
         generator: GeneratorKind::None,
@@ -8008,12 +9817,73 @@ fn derive_method(
     }
 }
 
+/// Getter for a `lazy name: T = init` field, backed by the
+/// hidden `$lazy$name: List<T>` cache field: the initializer
+/// runs on first access exactly once; every access returns
+/// an owned copy (indexing deep-clones), so a non-Copy lazy
+/// value is never aliased out of the cache.
+fn lazy_getter_decl(name: &str, ty: TypeExpr, init: Expr, span: Span) -> FnDecl {
+    let cache = format!("$lazy${name}");
+    let cache_field = || field_ex(name_ex("self", span), &cache, span);
+    let body = Block {
+        stmts: vec![
+            Stmt::If {
+                cond: ex(
+                    ExprKind::Binary(
+                        BinOp::Gt,
+                        Box::new(method_ex(cache_field(), "len", Vec::new(), span)),
+                        Box::new(ex(ExprKind::Int(0), span)),
+                    ),
+                    span,
+                ),
+                then: Block {
+                    stmts: vec![Stmt::Return(
+                        Some(ex(
+                            ExprKind::Index(
+                                Box::new(cache_field()),
+                                Box::new(ex(ExprKind::Int(0), span)),
+                            ),
+                            span,
+                        )),
+                        span,
+                    )],
+                    tail: None,
+                    span,
+                },
+                els: None,
+                span,
+            },
+            Stmt::Expr(method_ex(cache_field(), "push", vec![init], span)),
+        ],
+        tail: Some(Box::new(ex(
+            ExprKind::Index(
+                Box::new(cache_field()),
+                Box::new(ex(ExprKind::Int(0), span)),
+            ),
+            span,
+        ))),
+        span,
+    };
+    let mut decl = derive_method(
+        &format!("$get${name}"),
+        vec![("self".to_string(), self_ref_ty(span), span)],
+        ty,
+        ex(ExprKind::Int(0), span),
+        span,
+    );
+    decl.body = body;
+    decl
+}
+
 fn derive_impl(type_name: &str, methods: Vec<FnDecl>, span: Span) -> Item {
     Item::Impl(ImplDecl {
         type_name: type_name.to_string(),
         trait_name: None,
         span,
         methods,
+        companion: false,
+        companion_statics: Vec::new(),
+        assoc_types: Vec::new(),
     })
 }
 
@@ -8721,6 +10591,9 @@ fn data_trait_impl(type_name: &str, trait_name: &str, methods: Vec<FnDecl>, span
         trait_name: Some(trait_name.to_string()),
         span,
         methods,
+        companion: false,
+        companion_statics: Vec::new(),
+        assoc_types: Vec::new(),
     })
 }
 
@@ -9861,6 +11734,11 @@ fn map_stmt(stmt: &mut Stmt, f: &mut dyn FnMut(&mut Expr) -> PResult<()>) -> PRe
             map_block(body, f)
         }
         Stmt::Expr(e) => map_expr(e, f),
+        Stmt::GuardLet { value, els, .. } => {
+            map_expr(value, f)?;
+            map_block(els, f)
+        }
+        Stmt::LocalFn(decl) => map_block(&mut decl.body, f),
     }
 }
 
@@ -9872,6 +11750,7 @@ fn map_expr(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> PResult<()>) -> PResul
         | ExprKind::Yield(inner)
         | ExprKind::YieldFrom(inner)
         | ExprKind::NamedArg(_, inner)
+        | ExprKind::Spread(inner)
         | ExprKind::Field(inner, _) => map_expr(inner, f)?,
         ExprKind::MacroCall(_, args) => {
             for arg in args {
@@ -9926,6 +11805,10 @@ fn map_expr(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> PResult<()>) -> PResul
             for arm in arms {
                 match &mut arm.kind {
                     SelectArmKind::Recv { channel, .. } => map_expr(channel, f)?,
+                    SelectArmKind::Send { channel, value, .. } => {
+                        map_expr(channel, f)?;
+                        map_expr(value, f)?;
+                    }
                     SelectArmKind::Timeout(ms) => map_expr(ms, f)?,
                     SelectArmKind::Default => {}
                 }
@@ -9943,6 +11826,35 @@ fn map_expr(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> PResult<()>) -> PResul
         | ExprKind::Bool(_)
         | ExprKind::Name(_)
         | ExprKind::Qualified(_) => {}
+        ExprKind::SafeNav(inner, _, args) => {
+            map_expr(inner, f)?;
+            if let Some(args) = args {
+                for a in args {
+                    map_expr(a, f)?;
+                }
+            }
+        }
+        ExprKind::Coalesce(a, b) => {
+            map_expr(a, f)?;
+            map_expr(b, f)?;
+        }
+        ExprKind::When(scrut, arms) => {
+            map_expr(scrut, f)?;
+            for arm in arms {
+                if let Some(g) = &mut arm.guard {
+                    map_expr(g, f)?;
+                }
+                match &mut arm.body {
+                    ArmBody::Expr(e) => map_expr(e, f)?,
+                    ArmBody::Block(b) => map_block(b, f)?,
+                }
+            }
+        }
+        ExprKind::SpreadList(items) => {
+            for i in items {
+                map_expr(i, f)?;
+            }
+        }
     }
     f(e)
 }
@@ -10017,6 +11929,7 @@ impl Subst<'_> {
             | ExprKind::Yield(inner)
             | ExprKind::YieldFrom(inner)
             | ExprKind::NamedArg(_, inner)
+            | ExprKind::Spread(inner)
             | ExprKind::Field(inner, _) => self.expr(inner),
             ExprKind::MacroCall(_, args) => {
                 for arg in args {
@@ -10092,6 +12005,17 @@ impl Subst<'_> {
                                 *binding = self.bind(binding);
                             }
                         }
+                        SelectArmKind::Send {
+                            binding,
+                            channel,
+                            value,
+                        } => {
+                            self.expr(channel);
+                            self.expr(value);
+                            if let Some(binding) = binding {
+                                *binding = self.bind(binding);
+                            }
+                        }
                         SelectArmKind::Timeout(ms) => self.expr(ms),
                         SelectArmKind::Default => {}
                     }
@@ -10110,6 +12034,35 @@ impl Subst<'_> {
             | ExprKind::Bool(_)
             | ExprKind::Name(_)
             | ExprKind::Qualified(_) => {}
+            ExprKind::SafeNav(inner, _, args) => {
+                self.expr(inner);
+                if let Some(args) = args {
+                    for a in args {
+                        self.expr(a);
+                    }
+                }
+            }
+            ExprKind::Coalesce(a, b) => {
+                self.expr(a);
+                self.expr(b);
+            }
+            ExprKind::When(scrut, arms) => {
+                self.expr(scrut);
+                for arm in arms {
+                    if let Some(g) = &mut arm.guard {
+                        self.expr(g);
+                    }
+                    match &mut arm.body {
+                        ArmBody::Expr(e) => self.expr(e),
+                        ArmBody::Block(b) => self.block(b),
+                    }
+                }
+            }
+            ExprKind::SpreadList(items) => {
+                for i in items {
+                    self.expr(i);
+                }
+            }
         }
     }
 
@@ -10195,6 +12148,16 @@ impl Subst<'_> {
                 self.renames.truncate(mark);
             }
             Stmt::Expr(e) => self.expr(e),
+            Stmt::GuardLet {
+                name, value, els, ..
+            } => {
+                self.expr(value);
+                *name = self.bind(name);
+                self.block(els);
+            }
+            Stmt::LocalFn(decl) => {
+                self.block(&mut decl.body);
+            }
         }
     }
 }
@@ -10610,6 +12573,10 @@ fn set_expr_spans(e: &mut Expr, span: Span) {
                 arm.span = span;
                 match &mut arm.kind {
                     SelectArmKind::Recv { channel, .. } => set_expr_spans(channel, span),
+                    SelectArmKind::Send { channel, value, .. } => {
+                        set_expr_spans(channel, span);
+                        set_expr_spans(value, span);
+                    }
                     SelectArmKind::Timeout(ms) => set_expr_spans(ms, span),
                     SelectArmKind::Default => {}
                 }
@@ -10704,6 +12671,20 @@ fn set_stmt_spans(stmt: &mut Stmt, span: Span) {
             set_block_spans(body, span);
         }
         Stmt::Expr(e) => set_expr_spans(e, span),
+        Stmt::GuardLet {
+            span: s,
+            value,
+            els,
+            ..
+        } => {
+            *s = span;
+            set_expr_spans(value, span);
+            set_block_spans(els, span);
+        }
+        Stmt::LocalFn(decl) => {
+            decl.span = span;
+            set_block_spans(&mut decl.body, span);
+        }
     }
 }
 
@@ -10713,17 +12694,70 @@ fn is_named_arg(e: &Expr) -> bool {
     matches!(&e.kind, ExprKind::StructLit(name, _) if name == "$named")
 }
 
+fn is_spread_arg(e: &Expr) -> bool {
+    matches!(&e.kind, ExprKind::StructLit(name, _) if name == "$spread")
+}
+
 fn resolve_call_args(
     fname: &str,
     params: &[(String, Option<Expr>)],
+    variadic: bool,
     args: &mut Vec<Expr>,
     span: Span,
 ) -> PResult<()> {
+    let fixed = if variadic && !params.is_empty() {
+        params.len() - 1
+    } else {
+        params.len()
+    };
     let mut slots: Vec<Option<Expr>> = vec![None; params.len()];
+    let mut variadic_elems: Vec<Expr> = Vec::new();
+    let mut variadic_spread: Option<Expr> = None;
     let mut positional = 0usize;
     let mut seen_named = false;
     for arg in args.drain(..) {
-        if is_named_arg(&arg) {
+        if is_spread_arg(&arg) {
+            if !variadic {
+                return Err(Diagnostic::new(
+                    arg.span,
+                    "E205",
+                    format!(
+                        "spread argument `...` in call to `{fname}`, which has no variadic parameter"
+                    ),
+                ));
+            }
+            if seen_named {
+                return Err(Diagnostic::new(
+                    arg.span,
+                    "E205",
+                    "a spread argument cannot follow named arguments",
+                ));
+            }
+            if positional < fixed {
+                return Err(Diagnostic::new(
+                    arg.span,
+                    "E205",
+                    format!(
+                        "spread argument in call to `{fname}` must fill the variadic parameter (after the {fixed} fixed argument(s))"
+                    ),
+                ));
+            }
+            if variadic_spread.is_some() || !variadic_elems.is_empty() {
+                return Err(Diagnostic::new(
+                    arg.span,
+                    "E205",
+                    format!(
+                        "in call to `{fname}`, a spread argument must be the only variadic argument; pass either individual values or one `...list`"
+                    ),
+                ));
+            }
+            let value = match arg.kind {
+                ExprKind::StructLit(_, mut fields) => fields.remove(0).1,
+                _ => unreachable!(),
+            };
+            variadic_spread = Some(value);
+            positional += 1;
+        } else if is_named_arg(&arg) {
             seen_named = true;
             let (aname, value, aspan) = match arg.kind {
                 ExprKind::StructLit(_, mut fields) => {
@@ -10742,7 +12776,11 @@ fn resolve_call_args(
                     ))
                 }
             };
-            if slots[index].is_some() {
+            if slots[index].is_some()
+                || (variadic
+                    && index == fixed
+                    && (!variadic_elems.is_empty() || variadic_spread.is_some()))
+            {
                 return Err(Diagnostic::new(
                     aspan,
                     "E205",
@@ -10758,16 +12796,48 @@ fn resolve_call_args(
                     "positional arguments cannot follow named arguments",
                 ));
             }
-            if positional >= params.len() {
+            if variadic && positional >= fixed {
+                if variadic_spread.is_some() {
+                    return Err(Diagnostic::new(
+                        arg.span,
+                        "E205",
+                        format!(
+                            "in call to `{fname}`, a spread argument must be the only variadic argument"
+                        ),
+                    ));
+                }
+                variadic_elems.push(arg);
+            } else if positional >= params.len() {
                 return Err(Diagnostic::new(
                     span,
                     "E205",
                     format!("`{fname}` takes {} argument(s), found more", params.len()),
                 ));
+            } else {
+                slots[positional] = Some(arg);
             }
-            slots[positional] = Some(arg);
             positional += 1;
         }
+    }
+    if variadic && slots[fixed].is_none() {
+        // Wrapped in a `$variadic` marker so the merged
+        // imported-defaults pass does not collect an
+        // already-resolved call a second time; the checker
+        // and YIR unwrap it.
+        let value = match variadic_spread {
+            Some(list) => list,
+            None => Expr {
+                kind: ExprKind::ListLit(variadic_elems),
+                span,
+            },
+        };
+        slots[fixed] = Some(Expr {
+            kind: ExprKind::StructLit(
+                "$variadic".to_string(),
+                vec![("value".to_string(), value, span)],
+            ),
+            span,
+        });
     }
     let mut resolved = Vec::with_capacity(params.len());
     for ((pname, default), slot) in params.iter().zip(slots) {
@@ -10787,58 +12857,139 @@ fn resolve_call_args(
     Ok(())
 }
 
-/// Resolve omitted default arguments in calls to free
-/// functions defined in *another* file of the merged program
-/// (e.g. `assert(cond)` importing `std/core.yev`, whose
-/// message parameter defaults to ""). Per-file expansion
-/// (`expand_program`) cannot see the imported declaration, so
-/// the loader runs this once over the merged items before
-/// checking. Only calls with fewer positional arguments than
-/// parameters are touched; full calls, named-argument calls
-/// (already resolved or rejected per file) and calls to
-/// functions without defaults are left exactly as they are.
+/// Resolve named/default/variadic arguments in calls to
+/// functions and methods defined in *another* file of the
+/// merged program (e.g. `assert(cond)` importing
+/// `std/core.yev`, whose message parameter defaults to "").
+/// Per-file expansion (`expand_program`) cannot see the
+/// imported declaration, so the loader runs this once over
+/// the merged items before checking. A method name must be
+/// unique across the merged program for its signature to be
+/// used; already-resolved calls (full positional form, or a
+/// `$variadic` marker) are left exactly as they are.
 pub fn resolve_imported_defaults(items: &mut [Item]) -> PResult<()> {
-    let mut sigs: std::collections::HashMap<String, Vec<(String, Option<Expr>)>> =
-        std::collections::HashMap::new();
-    for item in items.iter() {
-        if let Item::Fn(decl) = item {
-            if decl.defaults.iter().any(|d| d.is_some()) {
-                let params: Vec<(String, Option<Expr>)> = decl
-                    .params
-                    .iter()
-                    .map(|(name, _, _)| name.clone())
-                    .zip(decl.defaults.iter().cloned())
-                    .collect();
-                sigs.entry(decl.name.clone()).or_insert(params);
+    type Sig = (Vec<(String, Option<Expr>)>, bool);
+    let mut free: std::collections::HashMap<String, Sig> = std::collections::HashMap::new();
+    let mut free_ambiguous: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut methods: std::collections::HashMap<String, Sig> = std::collections::HashMap::new();
+    let mut method_ambiguous: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let record = |map: &mut std::collections::HashMap<String, Sig>,
+                  ambiguous: &mut std::collections::HashSet<String>,
+                  name: &str,
+                  decl: &FnDecl,
+                  skip_self: bool| {
+        let params: Vec<(String, Option<Expr>)> = decl
+            .params
+            .iter()
+            .enumerate()
+            .filter(|(_, (n, _, _))| !(skip_self && n == "self"))
+            .map(|(i, (n, _, _))| (n.clone(), decl.defaults.get(i).cloned().unwrap_or(None)))
+            .collect();
+        if params.iter().all(|(_, d)| d.is_none()) && !decl.variadic {
+            return;
+        }
+        let sig = (params, decl.variadic);
+        match map.get(name) {
+            Some(existing)
+                if existing.1 != sig.1
+                    || existing.0.len() != sig.0.len()
+                    || existing
+                        .0
+                        .iter()
+                        .zip(sig.0.iter())
+                        .any(|((a, da), (b, db))| a != b || da.is_some() != db.is_some()) =>
+            {
+                map.remove(name);
+                ambiguous.insert(name.to_string());
+            }
+            Some(_) => {}
+            None => {
+                if !ambiguous.contains(name) {
+                    map.insert(name.to_string(), sig);
+                }
             }
         }
+    };
+    for item in items.iter() {
+        match item {
+            Item::Fn(decl) => record(&mut free, &mut free_ambiguous, &decl.name, decl, false),
+            Item::Impl(im) => {
+                for decl in &im.methods {
+                    record(&mut methods, &mut method_ambiguous, &decl.name, decl, true);
+                }
+            }
+            Item::Class(c) => {
+                for m in &c.methods {
+                    record(
+                        &mut methods,
+                        &mut method_ambiguous,
+                        &m.decl.name,
+                        &m.decl,
+                        true,
+                    );
+                }
+            }
+            _ => {}
+        }
     }
-    if sigs.is_empty() {
+    if free.is_empty() && methods.is_empty() {
         return Ok(());
     }
+    let needs = |args: &[Expr], params: &[(String, Option<Expr>)], variadic: bool| {
+        args.iter().any(is_named_arg)
+            || args.iter().any(is_spread_arg)
+            || (variadic
+                && !args
+                    .iter()
+                    .any(|a| matches!(&a.kind, ExprKind::StructLit(n, _) if n == "$variadic")))
+            || args.len() < params.len()
+    };
     map_items(items, &mut |node| {
         let span = node.span;
         match &mut node.kind {
             ExprKind::Call(callee, args) => {
-                if let ExprKind::Name(name) = &callee.kind {
-                    if let Some(params) = sigs.get(name) {
-                        if args.len() < params.len()
-                            && !args.iter().any(is_named_arg)
-                        {
-                            let name = name.clone();
-                            let params = params.clone();
-                            resolve_call_args(&name, &params, args, span)?;
+                match &callee.kind {
+                    ExprKind::Name(name) => {
+                        if let Some((params, variadic)) = free.get(name) {
+                            if needs(args, params, *variadic) {
+                                let name = name.clone();
+                                let params = params.clone();
+                                let variadic = *variadic;
+                                resolve_call_args(&name, &params, variadic, args, span)?;
+                            }
                         }
                     }
+                    ExprKind::Field(_, method) => {
+                        if let Some((params, variadic)) = methods.get(method) {
+                            if needs(args, params, *variadic) {
+                                let method = method.clone();
+                                let params = params.clone();
+                                let variadic = *variadic;
+                                resolve_call_args(&method, &params, variadic, args, span)?;
+                            }
+                        }
+                    }
+                    ExprKind::Qualified(parts) if parts.len() == 2 => {
+                        if let Some((params, variadic)) = methods.get(&parts[1]) {
+                            if needs(args, params, *variadic) {
+                                let method = parts[1].clone();
+                                let params = params.clone();
+                                let variadic = *variadic;
+                                resolve_call_args(&method, &params, variadic, args, span)?;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 Ok(())
             }
             ExprKind::GenericCall(name, _, args) => {
-                if let Some(params) = sigs.get(name) {
-                    if args.len() < params.len() && !args.iter().any(is_named_arg) {
+                if let Some((params, variadic)) = free.get(name) {
+                    if needs(args, params, *variadic) {
                         let name = name.clone();
                         let params = params.clone();
-                        resolve_call_args(&name, &params, args, span)?;
+                        let variadic = *variadic;
+                        resolve_call_args(&name, &params, variadic, args, span)?;
                     }
                 }
                 Ok(())
@@ -11046,48 +13197,90 @@ impl Parser {
                 }
             }
         }
-        // Named/default argument resolution.
+        // Named/default/variadic argument resolution for
+        // declarations in this file. Unknown callees are
+        // left for the merged-program pass
+        // (`resolve_imported_defaults`), which sees imports;
+        // anything still unresolved there is rejected by
+        // the checker with guidance.
+        for params in self.method_sigs.values_mut() {
+            for (_, default) in params.iter_mut() {
+                if let Some(default) = default {
+                    map_expr(default, &mut |node| expander.expand_node(node))?;
+                    check_default_const_form(default, &const_names)?;
+                }
+            }
+        }
         let sigs = self.fn_sigs.clone();
+        let fn_variadic = self.fn_variadic.clone();
+        let method_sigs = self.method_sigs.clone();
+        let method_variadic = self.method_variadic.clone();
+        let method_ambiguous = self.method_ambiguous.clone();
         map_items(&mut items, &mut |node| {
             let span = node.span;
             match &mut node.kind {
                 ExprKind::Call(callee, args) => {
                     let has_named = args.iter().any(is_named_arg);
+                    let has_spread = args.iter().any(is_spread_arg);
                     match &callee.kind {
                         ExprKind::Name(name) => {
                             if let Some(params) = sigs.get(name) {
-                                if has_named || params.iter().any(|(_, d)| d.is_some()) {
+                                let variadic = fn_variadic.contains(name);
+                                if has_named
+                                    || has_spread
+                                    || variadic
+                                    || params.iter().any(|(_, d)| d.is_some())
+                                {
                                     let name = name.clone();
                                     let params = params.clone();
-                                    resolve_call_args(&name, &params, args, span)?;
+                                    resolve_call_args(&name, &params, variadic, args, span)?;
                                 }
-                            } else if has_named {
-                                return Err(Diagnostic::new(
-                                    span,
-                                    "E205",
-                                    format!(
-                                        "named arguments are only supported for free functions defined in the same file; `{name}` is not one (builtins, closures and imported functions take positional arguments)"
-                                    ),
-                                ));
                             }
                         }
                         ExprKind::Field(_, method) => {
-                            if has_named {
+                            if let Some(params) = method_sigs.get(method) {
+                                let variadic = method_variadic.contains(method);
+                                if has_named
+                                    || has_spread
+                                    || variadic
+                                    || params.iter().any(|(_, d)| d.is_some())
+                                {
+                                    let method = method.clone();
+                                    let params = params.clone();
+                                    resolve_call_args(&method, &params, variadic, args, span)?;
+                                }
+                            } else if (has_named || has_spread) && method_ambiguous.contains(method)
+                            {
                                 return Err(Diagnostic::new(
                                     span,
                                     "E205",
                                     format!(
-                                        "named arguments are not supported for method calls (`{method}`); pass arguments positionally"
+                                        "named/spread arguments for method `{method}` cannot be resolved: several types in this file declare `{method}` with different parameters; pass arguments positionally"
                                     ),
                                 ));
                             }
                         }
+                        ExprKind::Qualified(parts) if parts.len() == 2 => {
+                            let method = &parts[1];
+                            if let Some(params) = method_sigs.get(method) {
+                                let variadic = method_variadic.contains(method);
+                                if has_named
+                                    || has_spread
+                                    || variadic
+                                    || params.iter().any(|(_, d)| d.is_some())
+                                {
+                                    let method = method.clone();
+                                    let params = params.clone();
+                                    resolve_call_args(&method, &params, variadic, args, span)?;
+                                }
+                            }
+                        }
                         _ => {
-                            if has_named {
+                            if has_named || has_spread {
                                 return Err(Diagnostic::new(
                                     span,
                                     "E205",
-                                    "named arguments are only supported for free functions defined in the same file",
+                                    "named/spread arguments are only supported in calls to a named function or method",
                                 ));
                             }
                         }
@@ -11096,20 +13289,18 @@ impl Parser {
                 }
                 ExprKind::GenericCall(name, _, args) => {
                     let has_named = args.iter().any(is_named_arg);
+                    let has_spread = args.iter().any(is_spread_arg);
                     if let Some(params) = sigs.get(name) {
-                        if has_named || params.iter().any(|(_, d)| d.is_some()) {
+                        let variadic = fn_variadic.contains(name);
+                        if has_named
+                            || has_spread
+                            || variadic
+                            || params.iter().any(|(_, d)| d.is_some())
+                        {
                             let name = name.clone();
                             let params = params.clone();
-                            resolve_call_args(&name, &params, args, span)?;
+                            resolve_call_args(&name, &params, variadic, args, span)?;
                         }
-                    } else if has_named {
-                        return Err(Diagnostic::new(
-                            span,
-                            "E205",
-                            format!(
-                                "named arguments are only supported for free functions defined in the same file; `{name}` is not one"
-                            ),
-                        ));
                     }
                     Ok(())
                 }
@@ -11120,18 +13311,19 @@ impl Parser {
         // argument ended up outside a call (e.g. through a macro).
         map_items(&mut items, &mut |node| {
             match &node.kind {
-            ExprKind::StructLit(name, _) if name == "$named" => Err(Diagnostic::new(
-                node.span,
-                "E205",
-                "misplaced named argument; `name: value` is only allowed in a call to a free function defined in the same file",
-            )),
-            ExprKind::Name(name) if name.starts_with("$macro$") => Err(Diagnostic::new(
-                node.span,
-                "E205",
-                "unexpanded macro invocation",
-            )),
-            _ => Ok(()),
-        }
+                ExprKind::StructLit(name, _) if name == "$named" || name == "$spread" => {
+                    // Left for the merged-program pass; the
+                    // checker rejects it if no declaration
+                    // resolves it.
+                    Ok(())
+                }
+                ExprKind::Name(name) if name.starts_with("$macro$") => Err(Diagnostic::new(
+                    node.span,
+                    "E205",
+                    "unexpanded macro invocation",
+                )),
+                _ => Ok(()),
+            }
         })?;
         Ok(items)
     }
@@ -11210,6 +13402,10 @@ fn shift_expr_spans(e: &mut Expr, base: Span) {
                 shift_span(&mut arm.span, base);
                 match &mut arm.kind {
                     SelectArmKind::Recv { channel, .. } => shift_expr_spans(channel, base),
+                    SelectArmKind::Send { channel, value, .. } => {
+                        shift_expr_spans(channel, base);
+                        shift_expr_spans(value, base);
+                    }
                     SelectArmKind::Timeout(ms) => shift_expr_spans(ms, base),
                     SelectArmKind::Default => {}
                 }
@@ -11297,6 +13493,17 @@ fn shift_stmt_spans(stmt: &mut Stmt, base: Span) {
             shift_block_spans(body, base);
         }
         Stmt::Expr(e) => shift_expr_spans(e, base),
+        Stmt::GuardLet {
+            span, value, els, ..
+        } => {
+            shift_span(span, base);
+            shift_expr_spans(value, base);
+            shift_block_spans(els, base);
+        }
+        Stmt::LocalFn(decl) => {
+            shift_span(&mut decl.span, base);
+            shift_block_spans(&mut decl.body, base);
+        }
     }
 }
 
@@ -11506,5 +13713,33 @@ mod tests {
             let err = Parser::new(lex(src).unwrap()).parse_program().unwrap_err();
             assert_eq!(err.code, "E002", "{src}");
         }
+    }
+}
+
+/// Syntactic encoding of a type expression for generic
+/// trait uses (`Converter<List<Int>>` -> `Converter$List$Int`).
+fn encode_type_expr(t: &TypeExpr) -> String {
+    match t {
+        TypeExpr::Named(name, _) => name.clone(),
+        TypeExpr::Generic(name, args, _) => {
+            let mut out = name.clone();
+            for a in args {
+                out.push('$');
+                out.push_str(&encode_type_expr(a));
+            }
+            out
+        }
+        TypeExpr::List(inner, _) => format!("List${}", encode_type_expr(inner)),
+        TypeExpr::Option(inner, _) => format!("Option${}", encode_type_expr(inner)),
+        TypeExpr::Ref(_, inner, _) => format!("Ref${}", encode_type_expr(inner)),
+        TypeExpr::Tuple(items, _) => {
+            let mut out = "Tuple".to_string();
+            for i in items {
+                out.push('$');
+                out.push_str(&encode_type_expr(i));
+            }
+            out
+        }
+        other => format!("{other:?}"),
     }
 }

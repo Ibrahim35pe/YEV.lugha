@@ -56,7 +56,7 @@ pub struct Instrumented {
     /// a line event (debug mode), for breakpoint validation.
     pub lines: Vec<(usize, String, usize)>,
     /// Mutable scalar locals `set` can assign, keyed by
-    /// (file index, function, line): (name, "int"|"bool"|"string").
+    /// (file index, function, line): (name, "int"|"float"|"bool"|"string").
     pub settable: HashMap<(usize, String, usize), Vec<(String, String)>>,
 }
 
@@ -222,6 +222,51 @@ fn {p}parse_int(s: &String) -> Int {{
     }}
     if neg {{ return 0 - v; }}
     return v;
+}}
+fn {p}parse_float(s: &String) -> Float {{
+    var v = 0.0;
+    var neg = false;
+    var i = 0;
+    if s.len() > 0 && s.slice(0, 1) == "-" {{ neg = true; i = 1; }}
+    else if s.len() > 0 && s.slice(0, 1) == "+" {{ i = 1; }}
+    var seen_dot = false;
+    var scale = 1.0;
+    var exp = 0;
+    var exp_neg = false;
+    var in_exp = false;
+    while i < s.len() {{
+        let d = s.slice(i, i + 1);
+        if d == "." && !seen_dot && !in_exp {{ seen_dot = true; i = i + 1; }}
+        else if (d == "e" || d == "E") && !in_exp {{
+            in_exp = true;
+            i = i + 1;
+            if i < s.len() && s.slice(i, i + 1) == "-" {{ exp_neg = true; i = i + 1; }}
+            else if i < s.len() && s.slice(i, i + 1) == "+" {{ i = i + 1; }}
+        }} else {{
+            var digit = 0 - 1;
+            if d == "0" {{ digit = 0; }} else if d == "1" {{ digit = 1; }}
+            else if d == "2" {{ digit = 2; }} else if d == "3" {{ digit = 3; }}
+            else if d == "4" {{ digit = 4; }} else if d == "5" {{ digit = 5; }}
+            else if d == "6" {{ digit = 6; }} else if d == "7" {{ digit = 7; }}
+            else if d == "8" {{ digit = 8; }} else if d == "9" {{ digit = 9; }}
+            if digit < 0 {{ i = s.len(); }}
+            else if in_exp {{ exp = exp * 10 + digit; i = i + 1; }}
+            else if seen_dot {{
+                scale = scale / 10.0;
+                v = v + toFloat(digit) * scale;
+                i = i + 1;
+            }} else {{ v = v * 10.0 + toFloat(digit); i = i + 1; }}
+        }}
+    }}
+    var factor = 1.0;
+    var e = 0;
+    while e < exp {{
+        if exp_neg {{ factor = factor / 10.0; }}
+        else {{ factor = factor * 10.0; }}
+        e = e + 1;
+    }}
+    if neg {{ return 0.0 - v * factor; }}
+    return v * factor;
 }}
 fn {p}is_set(reply: &String, name: &String) -> Bool {{
     var want = "set\t";
@@ -425,6 +470,7 @@ impl Ctx {
             );
             let value = match tname.as_str() {
                 "Int" => call(span, &format!("{p}parse_int"), vec![ref_expr(span, rest)]),
+                "Float" => call(span, &format!("{p}parse_float"), vec![ref_expr(span, rest)]),
                 "Bool" => expr(
                     span,
                     ExprKind::Binary(
@@ -708,7 +754,7 @@ fn settable_vars(scope: &[Vec<VarInfo>]) -> Vec<VarInfo> {
         .filter(|v| {
             v.mutable
                 && matches!(&v.ty, Some(TypeExpr::Named(n, _))
-                    if matches!(n.as_str(), "Int" | "Bool" | "String"))
+                    if matches!(n.as_str(), "Int" | "Float" | "Bool" | "String"))
         })
         .collect()
 }
@@ -726,6 +772,8 @@ fn stmt_span(stmt: &Stmt) -> Span {
         | Stmt::ForEach { span, .. }
         | Stmt::LetTuple { span, .. } => *span,
         Stmt::Expr(e) => e.span,
+        Stmt::GuardLet { span, .. } => *span,
+        Stmt::LocalFn(decl) => decl.span,
     }
 }
 
@@ -754,6 +802,7 @@ impl Ctx {
                     let kind = match &v.ty {
                         Some(TypeExpr::Named(n, _)) if n == "Int" => "int",
                         Some(TypeExpr::Named(n, _)) if n == "Bool" => "bool",
+                        Some(TypeExpr::Named(n, _)) if n == "Float" => "float",
                         _ => "string",
                     };
                     let pair = (v.name.clone(), kind.to_string());
@@ -1085,6 +1134,12 @@ pub fn instrument(
         items.push(Item::Fn(FnDecl {
             annotations: Vec::new(),
             defaults: Vec::new(),
+            variadic: false,
+            is_pure: false,
+            is_inline: false,
+            is_noinline: false,
+            is_tailrec: false,
+            is_static: false,
             requires: Vec::new(),
             ensures: Vec::new(),
             generator: GeneratorKind::None,
@@ -1296,6 +1351,458 @@ fn fmt_vars(vars: &[(String, String)]) -> String {
         .map(|(n, v)| format!("{n}={v}"))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+// ---- closure stage 8: print expressions ----
+// `print <expr>` evaluates over the frame's rendered variables:
+// arithmetic, comparison, logic, string concatenation, struct
+// field access (`p.x` on `Point{x=1, y=2}`), list/tuple indexing
+// (`xs[0]`), `.len` on lists/strings. This is host-side
+// evaluation of the snapshot the instrumentation already
+// rendered -- no code runs in the debuggee, and a value that
+// rendered as `<Type>`/`?` is an error here, never a guess.
+
+#[derive(Clone, Debug, PartialEq)]
+enum DbgValue {
+    Num(f64),
+    Str(String),
+    Bool(bool),
+    Raw(String),
+}
+
+impl DbgValue {
+    fn display(&self) -> String {
+        match self {
+            DbgValue::Num(n) => {
+                if n.fract() == 0.0 && n.abs() < 9.0e15 {
+                    format!("{}", *n as i64)
+                } else {
+                    format!("{n}")
+                }
+            }
+            DbgValue::Str(s) => format!("\"{s}\""),
+            DbgValue::Bool(b) => b.to_string(),
+            DbgValue::Raw(r) => r.clone(),
+        }
+    }
+    fn as_num(&self) -> Result<f64, String> {
+        match self {
+            DbgValue::Num(n) => Ok(*n),
+            other => Err(format!("`{}` is not a number", other.display())),
+        }
+    }
+    fn as_bool(&self) -> Result<bool, String> {
+        match self {
+            DbgValue::Bool(b) => Ok(*b),
+            other => Err(format!("`{}` is not a Bool", other.display())),
+        }
+    }
+}
+
+fn dbg_parse_rendered(text: &str) -> DbgValue {
+    let t = text.trim();
+    if t == "true" {
+        return DbgValue::Bool(true);
+    }
+    if t == "false" {
+        return DbgValue::Bool(false);
+    }
+    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        let inner = &t[1..t.len() - 1];
+        let mut out = String::new();
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('r') => out.push('\r'),
+                    Some(other) => out.push(other),
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return DbgValue::Str(out);
+    }
+    if let Ok(n) = t.parse::<f64>() {
+        return DbgValue::Num(n);
+    }
+    DbgValue::Raw(t.to_string())
+}
+
+/// Split a rendered compound's top-level comma-separated parts,
+/// respecting strings and nested brackets.
+fn dbg_split_top(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut start = 0usize;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => in_str = !in_str,
+            b'\\' if in_str => i += 1,
+            b'[' | b'(' | b'{' if !in_str => depth += 1,
+            b']' | b')' | b'}' if !in_str => depth -= 1,
+            b',' if !in_str && depth == 0 => {
+                parts.push(text[start..i].trim().to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let last = text[start..].trim().to_string();
+    if !last.is_empty() {
+        parts.push(last);
+    }
+    parts
+}
+
+struct DbgExprParser<'a> {
+    text: &'a str,
+    pos: usize,
+    vars: &'a [(String, String)],
+}
+
+impl<'a> DbgExprParser<'a> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.text.len() && self.text.as_bytes()[self.pos] == b' ' {
+            self.pos += 1;
+        }
+    }
+    fn eat(&mut self, tok: &str) -> bool {
+        self.skip_ws();
+        if self.text[self.pos..].starts_with(tok) {
+            self.pos += tok.len();
+            true
+        } else {
+            false
+        }
+    }
+    fn parse_expr(&mut self) -> Result<DbgValue, String> {
+        self.parse_or()
+    }
+    fn parse_or(&mut self) -> Result<DbgValue, String> {
+        let mut left = self.parse_and()?;
+        while self.eat("||") {
+            let right = self.parse_and()?;
+            left = DbgValue::Bool(left.as_bool()? || right.as_bool()?);
+        }
+        Ok(left)
+    }
+    fn parse_and(&mut self) -> Result<DbgValue, String> {
+        let mut left = self.parse_cmp()?;
+        while self.eat("&&") {
+            let right = self.parse_cmp()?;
+            left = DbgValue::Bool(left.as_bool()? && right.as_bool()?);
+        }
+        Ok(left)
+    }
+    fn parse_cmp(&mut self) -> Result<DbgValue, String> {
+        let left = self.parse_add()?;
+        for op in ["==", "!=", "<=", ">=", "<", ">"] {
+            if self.eat(op) {
+                let right = self.parse_add()?;
+                let result = match (&left, &right) {
+                    (DbgValue::Num(a), DbgValue::Num(b)) => match op {
+                        "==" => a == b,
+                        "!=" => a != b,
+                        "<" => a < b,
+                        "<=" => a <= b,
+                        ">" => a > b,
+                        _ => a >= b,
+                    },
+                    (DbgValue::Str(a), DbgValue::Str(b)) => match op {
+                        "==" => a == b,
+                        "!=" => a != b,
+                        "<" => a < b,
+                        "<=" => a <= b,
+                        ">" => a > b,
+                        _ => a >= b,
+                    },
+                    (DbgValue::Bool(a), DbgValue::Bool(b)) => match op {
+                        "==" => a == b,
+                        "!=" => a != b,
+                        _ => return Err(format!("cannot order Bool with {op}")),
+                    },
+                    _ => {
+                        return Err(format!(
+                            "cannot compare {} with {}",
+                            left.display(),
+                            right.display()
+                        ))
+                    }
+                };
+                return Ok(DbgValue::Bool(result));
+            }
+        }
+        Ok(left)
+    }
+    fn parse_add(&mut self) -> Result<DbgValue, String> {
+        let mut left = self.parse_mul()?;
+        loop {
+            if self.eat("+") {
+                let right = self.parse_mul()?;
+                left = match (&left, &right) {
+                    (DbgValue::Str(a), DbgValue::Str(b)) => DbgValue::Str(format!("{a}{b}")),
+                    _ => DbgValue::Num(left.as_num()? + right.as_num()?),
+                };
+            } else if self.eat("-") {
+                let right = self.parse_mul()?;
+                left = DbgValue::Num(left.as_num()? - right.as_num()?);
+            } else {
+                return Ok(left);
+            }
+        }
+    }
+    fn parse_mul(&mut self) -> Result<DbgValue, String> {
+        let mut left = self.parse_unary()?;
+        loop {
+            if self.eat("*") {
+                let right = self.parse_unary()?;
+                left = DbgValue::Num(left.as_num()? * right.as_num()?);
+            } else if self.eat("/") {
+                let right = self.parse_unary()?;
+                let divisor = right.as_num()?;
+                if divisor == 0.0 {
+                    return Err("division by zero".to_string());
+                }
+                left = DbgValue::Num(left.as_num()? / divisor);
+            } else if self.eat("%") {
+                let right = self.parse_unary()?;
+                let divisor = right.as_num()?;
+                if divisor == 0.0 {
+                    return Err("modulo by zero".to_string());
+                }
+                left = DbgValue::Num(left.as_num()? % divisor);
+            } else {
+                return Ok(left);
+            }
+        }
+    }
+    fn parse_unary(&mut self) -> Result<DbgValue, String> {
+        if self.eat("-") {
+            let value = self.parse_unary()?;
+            return Ok(DbgValue::Num(-value.as_num()?));
+        }
+        if self.eat("!") {
+            let value = self.parse_unary()?;
+            return Ok(DbgValue::Bool(!value.as_bool()?));
+        }
+        self.parse_postfix()
+    }
+    fn parse_postfix(&mut self) -> Result<DbgValue, String> {
+        let mut value = self.parse_atom()?;
+        loop {
+            if self.eat(".") {
+                self.skip_ws();
+                let name = self.parse_ident()?;
+                value = dbg_field(&value, &name)?;
+            } else if self.eat("[") {
+                let index = self.parse_expr()?;
+                if !self.eat("]") {
+                    return Err("expected `]`".to_string());
+                }
+                let n = index.as_num()?;
+                if n < 0.0 || n.fract() != 0.0 {
+                    return Err(format!("bad index {}", index.display()));
+                }
+                value = dbg_index(&value, n as usize)?;
+            } else {
+                return Ok(value);
+            }
+        }
+    }
+    fn parse_ident(&mut self) -> Result<String, String> {
+        self.skip_ws();
+        let start = self.pos;
+        while self.pos < self.text.len() {
+            let c = self.text[self.pos..].chars().next().unwrap();
+            if c.is_alphanumeric() || c == '_' {
+                self.pos += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            return Err("expected a name".to_string());
+        }
+        Ok(self.text[start..self.pos].to_string())
+    }
+    fn parse_atom(&mut self) -> Result<DbgValue, String> {
+        self.skip_ws();
+        if self.pos >= self.text.len() {
+            return Err("unexpected end of expression".to_string());
+        }
+        let rest = &self.text[self.pos..];
+        if rest.starts_with('(') {
+            self.pos += 1;
+            let value = self.parse_expr()?;
+            if !self.eat(")") {
+                return Err("expected `)`".to_string());
+            }
+            return Ok(value);
+        }
+        if rest.starts_with('"') {
+            // Find the closing quote, honouring backslash escapes.
+            let bytes = rest.as_bytes();
+            let mut i = 1usize;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            if i >= bytes.len() {
+                return Err("unterminated string".to_string());
+            }
+            let literal = &rest[..=i];
+            self.pos += i + 1;
+            return Ok(dbg_parse_rendered(literal));
+        }
+        let first = rest.chars().next().unwrap();
+        if first.is_ascii_digit()
+            || (first == '.' && rest.len() > 1 && rest.as_bytes()[1].is_ascii_digit())
+        {
+            let mut end = 0usize;
+            while end < rest.len()
+                && matches!(
+                    rest.as_bytes()[end],
+                    b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
+                )
+            {
+                // Stop a sign that is not part of an exponent.
+                if matches!(rest.as_bytes()[end], b'+' | b'-')
+                    && !matches!(rest.as_bytes()[end - 1], b'e' | b'E')
+                {
+                    break;
+                }
+                end += 1;
+            }
+            let number = &rest[..end];
+            self.pos += end;
+            return number
+                .parse::<f64>()
+                .map(DbgValue::Num)
+                .map_err(|_| format!("bad number `{number}`"));
+        }
+        let name = self.parse_ident()?;
+        if name == "true" {
+            return Ok(DbgValue::Bool(true));
+        }
+        if name == "false" {
+            return Ok(DbgValue::Bool(false));
+        }
+        match self.vars.iter().find(|(n, _)| n == &name) {
+            Some((_, rendered)) => {
+                if rendered == "?" || (rendered.starts_with('<') && rendered.ends_with('>')) {
+                    Err(format!(
+                        "`{name}` rendered as {rendered} (type not renderable)"
+                    ))
+                } else {
+                    Ok(dbg_parse_rendered(rendered))
+                }
+            }
+            None => Err(format!("no variable `{name}` in this frame")),
+        }
+    }
+}
+
+fn dbg_field(value: &DbgValue, field: &str) -> Result<DbgValue, String> {
+    match value {
+        DbgValue::Str(s) if field == "len" => Ok(DbgValue::Num(s.chars().count() as f64)),
+        DbgValue::Raw(raw) => {
+            if field == "len" && raw.starts_with('[') && raw.ends_with(']') {
+                let inner = raw[1..raw.len() - 1].trim();
+                if inner.is_empty() {
+                    return Ok(DbgValue::Num(0.0));
+                }
+                // Truncated rendering carries its true length.
+                if let Some(at) = inner.rfind("len=") {
+                    if let Ok(n) = inner[at + 4..].trim().parse::<f64>() {
+                        return Ok(DbgValue::Num(n));
+                    }
+                }
+                return Ok(DbgValue::Num(dbg_split_top(inner).len() as f64));
+            }
+            // Struct rendering: Name{field=value, ...}
+            if let Some(open) = raw.find('{') {
+                if raw.ends_with('}') {
+                    for part in dbg_split_top(&raw[open + 1..raw.len() - 1]) {
+                        if let Some(eq) = part.find('=') {
+                            if part[..eq].trim() == field {
+                                return Ok(dbg_parse_rendered(part[eq + 1..].trim()));
+                            }
+                        }
+                    }
+                    return Err(format!("no field `{field}` in {raw}"));
+                }
+            }
+            Err(format!("`{}` has no field `{field}`", value.display()))
+        }
+        other => Err(format!("`{}` has no field `{field}`", other.display())),
+    }
+}
+
+fn dbg_index(value: &DbgValue, index: usize) -> Result<DbgValue, String> {
+    match value {
+        DbgValue::Raw(raw) => {
+            let inner = if (raw.starts_with('[') && raw.ends_with(']'))
+                || (raw.starts_with('(') && raw.ends_with(')'))
+            {
+                &raw[1..raw.len() - 1]
+            } else {
+                return Err(format!("`{}` is not indexable", value.display()));
+            };
+            let parts = dbg_split_top(inner);
+            match parts.get(index) {
+                Some(part) if !part.starts_with("...") => Ok(dbg_parse_rendered(part)),
+                _ => Err(format!(
+                    "index {index} out of range for {}",
+                    value.display()
+                )),
+            }
+        }
+        other => Err(format!("`{}` is not indexable", other.display())),
+    }
+}
+
+/// Evaluate a `print` expression against a frame's variables
+/// (locals shadow args, as in the snapshot merge).
+pub fn eval_debug_expr(
+    expr: &str,
+    args: &[(String, String)],
+    locals: &[(String, String)],
+) -> Result<String, String> {
+    let mut vars: Vec<(String, String)> = args.to_vec();
+    for (name, value) in locals {
+        if let Some(slot) = vars.iter_mut().find(|(n, _)| n == name) {
+            slot.1 = value.clone();
+        } else {
+            vars.push((name.clone(), value.clone()));
+        }
+    }
+    let mut parser = DbgExprParser {
+        text: expr,
+        pos: 0,
+        vars: &vars,
+    };
+    let value = parser.parse_expr()?;
+    parser.skip_ws();
+    if parser.pos != expr.len() {
+        return Err(format!(
+            "unexpected `{}` after expression",
+            &expr[parser.pos..]
+        ));
+    }
+    Ok(value.display())
 }
 
 pub fn run_session(bin: &std::path::Path, prog_args: &[String], info: SessionInfo) -> ExitCode {
@@ -1714,6 +2221,10 @@ pub fn run_session(bin: &std::path::Path, prog_args: &[String], info: SessionInf
                                         let valid = match kind.as_str() {
                                             "int" => value.parse::<i64>().is_ok(),
                                             "bool" => matches!(value.as_str(), "true" | "false"),
+                                            "float" => value
+                                                .parse::<f64>()
+                                                .map(|v| v.is_finite())
+                                                .unwrap_or(false),
                                             _ => true,
                                         };
                                         if valid {
@@ -1725,7 +2236,7 @@ pub fn run_session(bin: &std::path::Path, prog_args: &[String], info: SessionInf
                                         }
                                     }
                                     None => println!(
-                                        "`{name}` is not a mutable Int/Bool/String local at this line"
+                                        "`{name}` is not a mutable Int/Float/Bool/String local at this line"
                                     ),
                                 }
                                 }
@@ -1734,22 +2245,28 @@ pub fn run_session(bin: &std::path::Path, prog_args: &[String], info: SessionInf
                         }
                     }
                     Some("p" | "print") => match (parts.get(1), frame) {
-                        (Some(name), Some(f)) => {
-                            let found = f
+                        (Some(_), Some(f)) => {
+                            let expr = command
+                                .trim()
+                                .split_once(char::is_whitespace)
+                                .map(|(_, rest)| rest.trim())
+                                .unwrap_or("");
+                            // A bare name keeps the historical
+                            // `name = value` shape.
+                            let bare = f
                                 .locals
                                 .iter()
                                 .chain(f.args.iter())
-                                .find(|(n, _)| n == name);
-                            match found {
+                                .find(|(n, _)| n == expr);
+                            match bare {
                                 Some((n, v)) => println!("{n} = {v}"),
-                                None => println!(
-                                    "no variable `{name}` in frame {} (locals: {})",
-                                    f.name,
-                                    fmt_vars(&f.locals)
-                                ),
+                                None => match eval_debug_expr(expr, &f.args, &f.locals) {
+                                    Ok(value) => println!("{expr} = {value}"),
+                                    Err(e) => println!("print: {e}"),
+                                },
                             }
                         }
-                        _ => println!("usage: print <var>"),
+                        _ => println!("usage: print <expr>"),
                     },
                     Some("locals" | "info")
                         if parts.first() == Some(&"locals") || parts.get(1) == Some(&"locals") =>
@@ -1912,6 +2429,882 @@ pub fn run_session(bin: &std::path::Path, prog_args: &[String], info: SessionInf
             eprintln!("yevc: cannot wait for program: {e}");
             ExitCode::from(2)
         }
+    }
+}
+
+// ---- closure stage 8: Debug Adapter Protocol host ----
+// `yevc dap <file.yev>` speaks DAP (the editor protocol VS Code
+// and friends use) over stdin/stdout, driving the same
+// instrumented child as `yevc debug`: initialize, launch,
+// setBreakpoints (line + condition + hitCondition count),
+// configurationDone, stopped/continued/exited/terminated events,
+// threads, stackTrace, scopes, variables, continue/next/stepIn/
+// stepOut, evaluate (the print-expression evaluator), disconnect.
+// The program is fixed by the command line (the instrumented
+// binary is built before the session, like `yevc debug`); a
+// launch request naming a different program is refused rather
+// than silently debugging something else.
+
+#[derive(Clone, Debug)]
+enum DapJson {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<DapJson>),
+    Obj(Vec<(String, DapJson)>),
+}
+
+impl DapJson {
+    fn get(&self, key: &str) -> Option<&DapJson> {
+        match self {
+            DapJson::Obj(fields) => fields.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            DapJson::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+    fn as_i64(&self) -> Option<i64> {
+        match self {
+            DapJson::Num(n) => Some(*n as i64),
+            _ => None,
+        }
+    }
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            DapJson::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+}
+
+struct DapParser<'a> {
+    chars: Vec<char>,
+    pos: usize,
+    _marker: std::marker::PhantomData<&'a ()>,
+}
+
+impl DapParser<'_> {
+    fn parse(text: &str) -> Option<DapJson> {
+        let mut parser = DapParser {
+            chars: text.chars().collect(),
+            pos: 0,
+            _marker: std::marker::PhantomData,
+        };
+        let value = parser.value()?;
+        parser.ws();
+        if parser.pos == parser.chars.len() {
+            Some(value)
+        } else {
+            None
+        }
+    }
+    fn ws(&mut self) {
+        while self.pos < self.chars.len() && self.chars[self.pos].is_whitespace() {
+            self.pos += 1;
+        }
+    }
+    fn value(&mut self) -> Option<DapJson> {
+        self.ws();
+        match *self.chars.get(self.pos)? {
+            '{' => {
+                self.pos += 1;
+                let mut fields = Vec::new();
+                loop {
+                    self.ws();
+                    if self.chars.get(self.pos) == Some(&'}') {
+                        self.pos += 1;
+                        return Some(DapJson::Obj(fields));
+                    }
+                    let key = match self.value()? {
+                        DapJson::Str(s) => s,
+                        _ => return None,
+                    };
+                    self.ws();
+                    if self.chars.get(self.pos) != Some(&':') {
+                        return None;
+                    }
+                    self.pos += 1;
+                    let value = self.value()?;
+                    fields.push((key, value));
+                    self.ws();
+                    match self.chars.get(self.pos) {
+                        Some(',') => self.pos += 1,
+                        Some('}') => {}
+                        _ => return None,
+                    }
+                }
+            }
+            '[' => {
+                self.pos += 1;
+                let mut items = Vec::new();
+                loop {
+                    self.ws();
+                    if self.chars.get(self.pos) == Some(&']') {
+                        self.pos += 1;
+                        return Some(DapJson::Arr(items));
+                    }
+                    items.push(self.value()?);
+                    self.ws();
+                    match self.chars.get(self.pos) {
+                        Some(',') => self.pos += 1,
+                        Some(']') => {}
+                        _ => return None,
+                    }
+                }
+            }
+            '"' => {
+                self.pos += 1;
+                let mut out = String::new();
+                loop {
+                    let c = *self.chars.get(self.pos)?;
+                    self.pos += 1;
+                    match c {
+                        '"' => return Some(DapJson::Str(out)),
+                        '\\' => {
+                            let e = *self.chars.get(self.pos)?;
+                            self.pos += 1;
+                            match e {
+                                'n' => out.push('\n'),
+                                't' => out.push('\t'),
+                                'r' => out.push('\r'),
+                                'b' => out.push('\u{8}'),
+                                'f' => out.push('\u{c}'),
+                                'u' => {
+                                    let hex: String =
+                                        self.chars[self.pos..self.pos + 4].iter().collect();
+                                    self.pos += 4;
+                                    let code = u32::from_str_radix(&hex, 16).ok()?;
+                                    // Surrogate pairs: combine when present.
+                                    if (0xD800..0xDC00).contains(&code)
+                                        && self.chars.get(self.pos) == Some(&'\\')
+                                        && self.chars.get(self.pos + 1) == Some(&'u')
+                                    {
+                                        let hex2: String =
+                                            self.chars[self.pos + 2..self.pos + 6].iter().collect();
+                                        if let Ok(low) = u32::from_str_radix(&hex2, 16) {
+                                            self.pos += 6;
+                                            let combined =
+                                                0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                                            out.push(char::from_u32(combined)?);
+                                            continue;
+                                        }
+                                    }
+                                    out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                                }
+                                other => out.push(other),
+                            }
+                        }
+                        other => out.push(other),
+                    }
+                }
+            }
+            't' => self.literal("true", DapJson::Bool(true)),
+            'f' => self.literal("false", DapJson::Bool(false)),
+            'n' => self.literal("null", DapJson::Null),
+            _ => {
+                let start = self.pos;
+                while self.pos < self.chars.len()
+                    && matches!(
+                        self.chars[self.pos],
+                        '0'..='9' | '-' | '+' | '.' | 'e' | 'E'
+                    )
+                {
+                    self.pos += 1;
+                }
+                let text: String = self.chars[start..self.pos].iter().collect();
+                text.parse::<f64>().ok().map(DapJson::Num)
+            }
+        }
+    }
+    fn literal(&mut self, word: &str, value: DapJson) -> Option<DapJson> {
+        let text: String = self.chars[self.pos..].iter().take(word.len()).collect();
+        if text == word {
+            self.pos += word.len();
+            Some(value)
+        } else {
+            None
+        }
+    }
+}
+
+fn dap_escape(s: &str) -> String {
+    crate::tools::json_escape(s)
+}
+
+struct DapWriter {
+    seq: i64,
+    out: std::io::Stdout,
+}
+
+impl DapWriter {
+    fn send(&mut self, body: String) {
+        let _ = write!(self.out, "Content-Length: {}\r\n\r\n{}", body.len(), body);
+        let _ = self.out.flush();
+    }
+    fn response(&mut self, request_seq: i64, command: &str, success: bool, body: &str) {
+        self.seq += 1;
+        let seq = self.seq;
+        self.send(format!(
+            "{{\"seq\":{seq},\"type\":\"response\",\"request_seq\":{request_seq},\"success\":{success},\"command\":\"{}\",\"body\":{body}}}",
+            dap_escape(command)
+        ));
+    }
+    fn event(&mut self, name: &str, body: &str) {
+        self.seq += 1;
+        let seq = self.seq;
+        self.send(format!(
+            "{{\"seq\":{seq},\"type\":\"event\",\"event\":\"{}\",\"body\":{body}}}",
+            dap_escape(name)
+        ));
+    }
+}
+
+/// Read one DAP message (Content-Length framed) from stdin.
+fn dap_read_message(reader: &mut impl BufRead) -> Option<String> {
+    let mut length: Option<usize> = None;
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return None,
+            Ok(_) => {}
+        }
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
+        }
+        if let Some(value) = line.strip_prefix("Content-Length:") {
+            length = value.trim().parse().ok();
+        }
+    }
+    let length = length?;
+    if length > 16 * 1024 * 1024 {
+        return None;
+    }
+    let mut buf = vec![0u8; length];
+    reader.read_exact(&mut buf).ok()?;
+    String::from_utf8(buf).ok()
+}
+
+pub fn run_dap_session(bin: &std::path::Path, prog_args: &[String], info: SessionInfo) -> ExitCode {
+    use std::sync::mpsc;
+    let (req_tx, req_rx) = mpsc::channel::<DapJson>();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut reader = std::io::BufReader::new(stdin);
+        while let Some(message) = dap_read_message(&mut reader) {
+            match DapParser::parse(&message) {
+                Some(json) => {
+                    if req_tx.send(json).is_err() {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+    });
+
+    let mut writer = DapWriter {
+        seq: 0,
+        out: std::io::stdout(),
+    };
+    let mut breakpoints: Vec<Breakpoint> = Vec::new();
+    let mut next_bp_id = 1usize;
+    let mut stop_on_entry = false;
+    let mut launched = false;
+    let mut configured = false;
+    let mut child: Option<std::process::Child> = None;
+    let mut child_in: Option<std::process::ChildStdin> = None;
+    let (ev_tx, ev_rx) = mpsc::channel::<String>();
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut next_frame_id = 1usize;
+    let mut mode = RunMode::Continue;
+    let mut paused = false;
+    let mut child_done = false;
+    let mut exit_code = 0i64;
+    let mut skip_first_line: Option<(String, usize)> = None;
+    let mut pending_release = false;
+    let mut paused_on_exit = false;
+
+    let file_label = |idx: usize| -> String {
+        info.files
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| info.label.clone())
+    };
+
+    loop {
+        // Child events first (non-blocking drain), then requests.
+        let mut progressed = false;
+        while let Ok(raw) = ev_rx.try_recv() {
+            progressed = true;
+            let Some(ev) = parse_event(&raw) else {
+                writer.event(
+                    "output",
+                    &format!(
+                        "{{\"category\":\"stdout\",\"output\":\"{}\\n\"}}",
+                        dap_escape(&raw)
+                    ),
+                );
+                continue;
+            };
+            let depth = match ev.kind {
+                EventKind::Enter => {
+                    stack.push(Frame {
+                        id: next_frame_id,
+                        name: ev.fn_name.clone(),
+                        file_idx: ev.file_idx,
+                        def_line: ev.line,
+                        cur_line: ev.line,
+                        args: ev.vars.clone(),
+                        locals: Vec::new(),
+                        return_value: None,
+                    });
+                    next_frame_id += 1;
+                    stack.len()
+                }
+                EventKind::Line => {
+                    if let Some(frame) = stack.last_mut() {
+                        frame.cur_line = ev.line;
+                        frame.locals = ev.vars.clone();
+                    }
+                    stack.len()
+                }
+                EventKind::Exit => {
+                    let ret = ev
+                        .vars
+                        .iter()
+                        .find(|(n, _)| n == "return")
+                        .map(|(_, v)| v.clone());
+                    if let Some(frame) = stack.last_mut() {
+                        frame.return_value = ret;
+                    }
+                    stack.len()
+                }
+            };
+            // Pause decision, same rules as the REPL host.
+            let mut reason: Option<&str> = None;
+            let frame_vars: Vec<(String, String)> = match stack.last() {
+                Some(f) => {
+                    let mut v = f.args.clone();
+                    for (n, val) in &f.locals {
+                        if let Some(slot) = v.iter_mut().find(|(an, _)| an == n) {
+                            slot.1 = val.clone();
+                        } else {
+                            v.push((n.clone(), val.clone()));
+                        }
+                    }
+                    v
+                }
+                None => Vec::new(),
+            };
+            for bp in breakpoints.iter_mut() {
+                if !bp.enabled {
+                    continue;
+                }
+                let hit = match ev.kind {
+                    EventKind::Enter => bp.fn_name.as_deref() == Some(ev.fn_name.as_str()),
+                    EventKind::Line => bp.line == Some((ev.file_idx, ev.line)),
+                    EventKind::Exit => false,
+                };
+                if !hit {
+                    continue;
+                }
+                if let Some(cond) = &bp.condition {
+                    if !eval_condition(cond, &frame_vars) {
+                        continue;
+                    }
+                }
+                bp.hits += 1;
+                if bp.ignore > 0 {
+                    bp.ignore -= 1;
+                    continue;
+                }
+                reason = Some("breakpoint");
+                break;
+            }
+            let skip_this = ev.kind == EventKind::Line
+                && skip_first_line
+                    .as_ref()
+                    .is_some_and(|(f, l)| f == &ev.fn_name && *l == ev.line);
+            if reason.is_none() && !skip_this {
+                reason = match (mode, &ev.kind) {
+                    (RunMode::Initial, EventKind::Enter) => Some("entry"),
+                    (RunMode::Step, _) => Some("step"),
+                    (RunMode::Next(d), EventKind::Line) if depth <= d => Some("step"),
+                    (RunMode::Next(d), EventKind::Exit) if depth == d => Some("step"),
+                    (RunMode::Finish(d), EventKind::Exit) if depth == d => Some("step"),
+                    _ => None,
+                };
+            }
+            if skip_first_line.is_some() && reason.is_none() {
+                skip_first_line = None;
+            }
+            if let Some(reason) = reason {
+                paused = true;
+                writer.event(
+                    "stopped",
+                    &format!(
+                        "{{\"reason\":\"{reason}\",\"threadId\":1,\"allThreadsStopped\":true}}"
+                    ),
+                );
+                // Do not release the child until the client
+                // continues/steps; further child events cannot
+                // arrive while it blocks on stdin.
+                pending_release = true;
+                paused_on_exit = ev.kind == EventKind::Exit;
+            } else {
+                if let Some(stdin) = child_in.as_mut() {
+                    let _ = stdin.write_all(b"go\n");
+                    let _ = stdin.flush();
+                }
+                if ev.kind == EventKind::Exit {
+                    stack.pop();
+                }
+            }
+            let _ = depth;
+        }
+        // Child termination.
+        if child.is_some() && !child_done {
+            if let Some(c) = child.as_mut() {
+                if let Ok(Some(status)) = c.try_wait() {
+                    child_done = true;
+                    exit_code = status.code().unwrap_or(1) as i64;
+                    writer.event("exited", &format!("{{\"exitCode\":{exit_code}}}"));
+                    writer.event("terminated", "{}");
+                }
+            }
+        }
+        match req_rx.recv_timeout(std::time::Duration::from_millis(20)) {
+            Ok(request) => {
+                progressed = true;
+                let request_seq = request.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
+                let command = request
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let args = request.get("arguments").cloned().unwrap_or(DapJson::Null);
+                match command.as_str() {
+                    "initialize" => {
+                        writer.response(
+                            request_seq,
+                            &command,
+                            true,
+                            "{\"supportsConfigurationDoneRequest\":true,\"supportsConditionalBreakpoints\":true,\"supportsHitConditionalBreakpoints\":true,\"supportsEvaluateForHovers\":true,\"supportsStepBack\":false,\"supportTerminateDebuggee\":true}",
+                        );
+                    }
+                    "launch" => {
+                        if let Some(program) = args.get("program").and_then(|v| v.as_str()) {
+                            let wanted = std::path::Path::new(program)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            let ours = std::path::Path::new(&info.label)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            if !wanted.is_empty() && wanted != ours {
+                                writer.response(
+                                    request_seq,
+                                    &command,
+                                    false,
+                                    &format!(
+                                        "{{\"error\":{{\"id\":1,\"format\":\"this adapter was started for {}; launch program {} does not match\"}}}}",
+                                        dap_escape(&info.label),
+                                        dap_escape(program)
+                                    ),
+                                );
+                                continue;
+                            }
+                        }
+                        stop_on_entry = args
+                            .get("stopOnEntry")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        launched = true;
+                        writer.response(request_seq, &command, true, "{}");
+                        writer.event("initialized", "{}");
+                    }
+                    "setBreakpoints" => {
+                        let source_path = args
+                            .get("source")
+                            .and_then(|s| s.get("path"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let file_idx = info
+                            .files
+                            .iter()
+                            .position(|f| {
+                                f == &source_path
+                                    || std::path::Path::new(f).file_name()
+                                        == std::path::Path::new(&source_path).file_name()
+                            })
+                            .unwrap_or(0);
+                        breakpoints.retain(|bp| bp.line.map(|(f, _)| f) != Some(file_idx));
+                        let mut verified: Vec<String> = Vec::new();
+                        if let Some(DapJson::Arr(items)) = args.get("breakpoints") {
+                            for item in items {
+                                let line = item.get("line").and_then(|v| v.as_i64()).unwrap_or(0);
+                                if line < 1 {
+                                    verified.push(
+                                        "{\"verified\":false,\"message\":\"bad line\"}".to_string(),
+                                    );
+                                    continue;
+                                }
+                                let line = line as usize;
+                                let condition = item
+                                    .get("condition")
+                                    .and_then(|v| v.as_str())
+                                    .and_then(|text| {
+                                        let parts: Vec<&str> = text.split_whitespace().collect();
+                                        match parts.as_slice() {
+                                            [var, op, value]
+                                                if matches!(
+                                                    *op,
+                                                    "==" | "!=" | "<" | "<=" | ">" | ">="
+                                                ) =>
+                                            {
+                                                Some((
+                                                    var.to_string(),
+                                                    op.to_string(),
+                                                    value.to_string(),
+                                                ))
+                                            }
+                                            _ => None,
+                                        }
+                                    });
+                                let ignore = item
+                                    .get("hitCondition")
+                                    .and_then(|v| v.as_str())
+                                    .and_then(|text| {
+                                        text.trim()
+                                            .trim_start_matches(">=")
+                                            .trim()
+                                            .parse::<usize>()
+                                            .ok()
+                                    })
+                                    .map(|n| n.saturating_sub(1))
+                                    .unwrap_or(0);
+                                let known = info
+                                    .lines
+                                    .iter()
+                                    .any(|(fi, _, l)| *fi == file_idx && *l == line);
+                                let id = next_bp_id;
+                                next_bp_id += 1;
+                                breakpoints.push(Breakpoint {
+                                    id,
+                                    fn_name: None,
+                                    line: Some((file_idx, line)),
+                                    condition,
+                                    enabled: true,
+                                    ignore,
+                                    hits: 0,
+                                });
+                                verified.push(format!(
+                                    "{{\"id\":{id},\"verified\":{},\"line\":{line}{}}}",
+                                    known,
+                                    if known {
+                                        String::new()
+                                    } else {
+                                        ",\"message\":\"no statement at this line (may never be hit)\""
+                                            .to_string()
+                                    }
+                                ));
+                            }
+                        }
+                        writer.response(
+                            request_seq,
+                            &command,
+                            true,
+                            &format!("{{\"breakpoints\":[{}]}}", verified.join(",")),
+                        );
+                    }
+                    "setFunctionBreakpoints" => {
+                        breakpoints.retain(|bp| bp.fn_name.is_none());
+                        let mut verified: Vec<String> = Vec::new();
+                        if let Some(DapJson::Arr(items)) = args.get("breakpoints") {
+                            for item in items {
+                                let name = item
+                                    .get("name")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let known = info.traced.contains(&name);
+                                let id = next_bp_id;
+                                next_bp_id += 1;
+                                breakpoints.push(Breakpoint {
+                                    id,
+                                    fn_name: Some(name),
+                                    line: None,
+                                    condition: None,
+                                    enabled: true,
+                                    ignore: 0,
+                                    hits: 0,
+                                });
+                                verified.push(format!("{{\"id\":{id},\"verified\":{known}}}"));
+                            }
+                        }
+                        writer.response(
+                            request_seq,
+                            &command,
+                            true,
+                            &format!("{{\"breakpoints\":[{}]}}", verified.join(",")),
+                        );
+                    }
+                    "setExceptionBreakpoints" => {
+                        writer.response(request_seq, &command, true, "{}");
+                    }
+                    "configurationDone" => {
+                        configured = true;
+                        writer.response(request_seq, &command, true, "{}");
+                        if launched && child.is_none() && !child_done {
+                            mode = if stop_on_entry {
+                                RunMode::Initial
+                            } else {
+                                RunMode::Continue
+                            };
+                            match std::process::Command::new(bin)
+                                .args(prog_args)
+                                .stdin(std::process::Stdio::piped())
+                                .stdout(std::process::Stdio::piped())
+                                .stderr(std::process::Stdio::inherit())
+                                .spawn()
+                            {
+                                Ok(mut c) => {
+                                    child_in = c.stdin.take();
+                                    if let Some(stdout) = c.stdout.take() {
+                                        let tx = ev_tx.clone();
+                                        std::thread::spawn(move || {
+                                            for line in std::io::BufReader::new(stdout).lines() {
+                                                match line {
+                                                    Ok(line) => {
+                                                        if tx.send(line).is_err() {
+                                                            break;
+                                                        }
+                                                    }
+                                                    Err(_) => break,
+                                                }
+                                            }
+                                        });
+                                    }
+                                    child = Some(c);
+                                }
+                                Err(e) => {
+                                    writer.event(
+                                        "output",
+                                        &format!(
+                                            "{{\"category\":\"stderr\",\"output\":\"cannot run instrumented program: {}\\n\"}}",
+                                            dap_escape(&e.to_string())
+                                        ),
+                                    );
+                                    child_done = true;
+                                    writer.event("terminated", "{}");
+                                }
+                            }
+                        }
+                    }
+                    "threads" => {
+                        writer.response(
+                            request_seq,
+                            &command,
+                            true,
+                            "{\"threads\":[{\"id\":1,\"name\":\"main\"}]}",
+                        );
+                    }
+                    "stackTrace" => {
+                        let frames: Vec<String> = stack
+                            .iter()
+                            .rev()
+                            .map(|f| {
+                                format!(
+                                    "{{\"id\":{},\"name\":\"{}\",\"source\":{{\"name\":\"{}\",\"path\":\"{}\"}},\"line\":{},\"column\":1}}",
+                                    f.id,
+                                    dap_escape(&f.name),
+                                    dap_escape(&file_label(f.file_idx)),
+                                    dap_escape(&file_label(f.file_idx)),
+                                    f.cur_line
+                                )
+                            })
+                            .collect();
+                        writer.response(
+                            request_seq,
+                            &command,
+                            true,
+                            &format!(
+                                "{{\"stackFrames\":[{}],\"totalFrames\":{}}}",
+                                frames.join(","),
+                                frames.len()
+                            ),
+                        );
+                    }
+                    "scopes" => {
+                        let frame_id = args.get("frameId").and_then(|v| v.as_i64()).unwrap_or(0);
+                        writer.response(
+                            request_seq,
+                            &command,
+                            true,
+                            &format!(
+                                "{{\"scopes\":[{{\"name\":\"Locals\",\"variablesReference\":{},\"expensive\":false}}]}}",
+                                frame_id.max(1)
+                            ),
+                        );
+                    }
+                    "variables" => {
+                        let reference = args
+                            .get("variablesReference")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        let vars: Vec<String> = stack
+                            .iter()
+                            .find(|f| f.id as i64 == reference)
+                            .map(|f| {
+                                let mut merged: Vec<(String, String)> = f.args.clone();
+                                for (n, v) in &f.locals {
+                                    if let Some(slot) =
+                                        merged.iter_mut().find(|(an, _)| an == n)
+                                    {
+                                        slot.1 = v.clone();
+                                    } else {
+                                        merged.push((n.clone(), v.clone()));
+                                    }
+                                }
+                                merged
+                                    .iter()
+                                    .map(|(n, v)| {
+                                        format!(
+                                            "{{\"name\":\"{}\",\"value\":\"{}\",\"variablesReference\":0}}",
+                                            dap_escape(n),
+                                            dap_escape(v)
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        writer.response(
+                            request_seq,
+                            &command,
+                            true,
+                            &format!("{{\"variables\":[{}]}}", vars.join(",")),
+                        );
+                    }
+                    "evaluate" => {
+                        let expr = args
+                            .get("expression")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let frame_id = args.get("frameId").and_then(|v| v.as_i64());
+                        let frame = frame_id
+                            .and_then(|id| stack.iter().find(|f| f.id as i64 == id))
+                            .or_else(|| stack.last());
+                        match frame {
+                            Some(f) => match eval_debug_expr(&expr, &f.args, &f.locals) {
+                                Ok(value) => writer.response(
+                                    request_seq,
+                                    &command,
+                                    true,
+                                    &format!(
+                                        "{{\"result\":\"{}\",\"variablesReference\":0}}",
+                                        dap_escape(&value)
+                                    ),
+                                ),
+                                Err(e) => writer.response(
+                                    request_seq,
+                                    &command,
+                                    false,
+                                    &format!(
+                                        "{{\"error\":{{\"id\":2,\"format\":\"{}\"}}}}",
+                                        dap_escape(&e)
+                                    ),
+                                ),
+                            },
+                            None => writer.response(
+                                request_seq,
+                                &command,
+                                false,
+                                "{\"error\":{\"id\":2,\"format\":\"no frame to evaluate in\"}}",
+                            ),
+                        }
+                    }
+                    "continue" | "next" | "stepIn" | "stepOut" | "pause" => {
+                        let depth = stack.len();
+                        mode = match command.as_str() {
+                            "continue" => RunMode::Continue,
+                            "next" => RunMode::Next(depth),
+                            "stepIn" => RunMode::Step,
+                            "stepOut" => RunMode::Finish(depth),
+                            _ => RunMode::Step,
+                        };
+                        if matches!(command.as_str(), "next" | "stepIn") {
+                            if let Some(f) = stack.last() {
+                                if f.locals.is_empty() {
+                                    skip_first_line = Some((f.name.clone(), f.cur_line));
+                                }
+                            }
+                        }
+                        writer.response(
+                            request_seq,
+                            &command,
+                            true,
+                            "{\"allThreadsContinued\":true}",
+                        );
+                        if paused && pending_release {
+                            paused = false;
+                            pending_release = false;
+                            writer.event(
+                                "continued",
+                                "{\"threadId\":1,\"allThreadsContinued\":true}",
+                            );
+                            if let Some(stdin) = child_in.as_mut() {
+                                let _ = stdin.write_all(b"go\n");
+                                let _ = stdin.flush();
+                            }
+                            if paused_on_exit {
+                                paused_on_exit = false;
+                                stack.pop();
+                            }
+                        }
+                    }
+                    "disconnect" | "terminate" => {
+                        writer.response(request_seq, &command, true, "{}");
+                        if let Some(c) = child.as_mut() {
+                            let _ = c.kill();
+                        }
+                        return ExitCode::SUCCESS;
+                    }
+                    other => {
+                        writer.response(
+                            request_seq,
+                            other,
+                            false,
+                            &format!(
+                                "{{\"error\":{{\"id\":3,\"format\":\"unsupported request: {}\"}}}}",
+                                dap_escape(other)
+                            ),
+                        );
+                    }
+                }
+                let _ = configured;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if let Some(c) = child.as_mut() {
+                    let _ = c.kill();
+                }
+                return ExitCode::SUCCESS;
+            }
+        }
+        if !progressed && child_done && child.is_some() {
+            // Stay alive for disconnect; the client drives exit.
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = exit_code;
     }
 }
 

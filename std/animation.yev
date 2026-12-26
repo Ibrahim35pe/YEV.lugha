@@ -18,6 +18,13 @@
 // start value).
 // Wave 5 (docs/WAVE5_ENGINES.md): complete Penner set, CSS
 // steps()/linear(), OKLab colour, WAAPI-style transport.
+// Closure pass (docs/closure-stateanim.md): CSS/WAAPI
+// direction + fill + end delay + fractional iterations +
+// negative playback rate, CSS-style transitions with
+// reversing shortening, a reduced-motion / power / thermal
+// policy (Mobile Extensions 5.4), a keyframe player and a
+// frame-paced scheduler. GPU/window presentation and the
+// device's own reduced-motion setting are device proof, last.
 
 const ANIM_EASE_LINEAR: Int = 0;
 const ANIM_EASE_IN_QUAD: Int = 1;
@@ -58,6 +65,21 @@ const ANIM_EASE_INOUT_ELASTIC: Int = 32;
 const ANIM_ONCE: Int = 0;
 const ANIM_LOOP: Int = 1;
 const ANIM_PINGPONG: Int = 2;
+// CSS/WAAPI direction: which way each iteration plays.
+// ANIM_PINGPONG above is the legacy spelling of ALTERNATE.
+const ANIM_DIR_NORMAL: Int = 0;
+const ANIM_DIR_REVERSE: Int = 1;
+const ANIM_DIR_ALTERNATE: Int = 2;
+const ANIM_DIR_ALTERNATE_REVERSE: Int = 3;
+// CSS/WAAPI fill: what shows before the delay elapses and
+// after the last iteration. The underlying value here is
+// from_value. Default is BOTH, which preserves the behaviour
+// tweens always had (hold the start during delay, hold the
+// end when finished).
+const ANIM_FILL_NONE: Int = 0;
+const ANIM_FILL_FORWARDS: Int = 1;
+const ANIM_FILL_BACKWARDS: Int = 2;
+const ANIM_FILL_BOTH: Int = 3;
 
 const ANIM_PI: Float = 3.141592653589793;
 
@@ -114,15 +136,23 @@ fn anim_sqrt(x: Float) -> Float {
 }
 // Sine by range reduction to [-pi, pi] plus a Taylor series.
 // Accurate to about 1e-7 over the reduced range.
+fn anim_trunc_float(v: Float) -> Float {
+    if v != v || v >= 4503599627370496.0
+        || v <= 0.0 - 4503599627370496.0 {
+        return v;
+    }
+    return toFloat(toInt(v));
+}
 fn anim_sin(x: Float) -> Float {
     let two_pi = 2.0 * ANIM_PI;
-    var r = x;
-    // Reduce by whole turns. The loop is bounded by |x| / 2pi,
-    // which is small for every easing/media use in std/.
-    while r > ANIM_PI {
+    // Reduce by whole turns arithmetically: the old subtractive
+    // loop needed |x| / 2pi iterations, so a large argument
+    // (anim_sin(1e9)) effectively hung.
+    var r = x - anim_trunc_float(x / two_pi) * two_pi;
+    if r > ANIM_PI {
         r = r - two_pi;
     }
-    while r < 0.0 - ANIM_PI {
+    if r < 0.0 - ANIM_PI {
         r = r + two_pi;
     }
     let r2 = r * r;
@@ -141,22 +171,49 @@ fn anim_sin(x: Float) -> Float {
 fn anim_cos(x: Float) -> Float {
     return anim_sin(x + ANIM_PI / 2.0);
 }
-// e^x for the expo easings: scale down by 16, Taylor, square back.
-// Accurate for |x| up to about 30, far beyond easing needs.
+// e^x by range reduction: e^x = 2^k * e^r with r in
+// [-ln2/2, ln2/2], Taylor for e^r, exact power-of-two scaling.
+// (The old scale-by-16 Taylor was only accurate to |x| ~ 20:
+// exp(50) was off by 0.04% and exp(100) by 18%, which broke
+// anim_damp for large lambda*dt.) Overflow gives inf,
+// underflow 0, NaN stays NaN, matching libm.
 fn anim_exp(x: Float) -> Float {
-    let y = x / 16.0;
+    if x != x {
+        return x;
+    }
+    if x > 709.782712893384 {
+        return 1.0 / 0.0;
+    }
+    if x < 0.0 - 745.1332191019411 {
+        return 0.0;
+    }
+    let ln2_hi: Float = 0.6931471803691238;
+    let ln2_lo: Float = 1.9082149292705877e-10;
+    var k = toInt(x / 0.6931471805599453);
+    if x < 0.0 && toFloat(k) * 0.6931471805599453 > x {
+        k = k - 1;
+    }
+    // Round to nearest so |r| <= ln2/2.
+    var r = x - toFloat(k) * ln2_hi - toFloat(k) * ln2_lo;
+    if r > 0.34657359027997265 {
+        k = k + 1;
+        r = x - toFloat(k) * ln2_hi - toFloat(k) * ln2_lo;
+    }
     var term: Float = 1.0;
     var sum: Float = 1.0;
     var n = 1;
-    while n <= 12 {
-        term = term * y / toFloat(n);
+    while n <= 14 {
+        term = term * r / toFloat(n);
         sum = sum + term;
         n = n + 1;
     }
-    var i = 0;
-    while i < 4 {
-        sum = sum * sum;
-        i = i + 1;
+    while k > 0 {
+        sum = sum * 2.0;
+        k = k - 1;
+    }
+    while k < 0 {
+        sum = sum / 2.0;
+        k = k + 1;
     }
     return sum;
 }
@@ -533,7 +590,13 @@ struct AnimTween {
     plays_done: Int,
     playing: Bool,
     finished: Bool,
-    speed_per_mille: Int
+    speed_per_mille: Int,
+    direction: Int,
+    fill_mode: Int,
+    end_delay_ms: Int,
+    playback_rate_per_mille: Int,
+    repeat_milli: Int,
+    finished_event_pending: Bool
 }
 
 // A tween from `from_value` to `to_value` over duration_ms (<= 0 is
@@ -557,7 +620,13 @@ fn anim_tween_new(from_value: Float, to_value: Float,
         plays_done: 0,
         playing: false,
         finished: false,
-        speed_per_mille: 1000
+        speed_per_mille: 1000,
+        direction: ANIM_DIR_NORMAL,
+        fill_mode: ANIM_FILL_BOTH,
+        end_delay_ms: 0,
+        playback_rate_per_mille: 1000,
+        repeat_milli: 0,
+        finished_event_pending: false
     };
 }
 fn anim_tween_set_delay(tw: &mut AnimTween, delay_ms: Int) -> Unit {
@@ -572,23 +641,120 @@ fn anim_tween_set_delay(tw: &mut AnimTween, delay_ms: Int) -> Unit {
 fn anim_tween_set_repeat(tw: &mut AnimTween, mode: Int,
                          total_plays: Int) -> Unit {
     tw.repeat_mode = mode;
+    tw.repeat_milli = 0;
     if mode == ANIM_ONCE {
         tw.repeats_total = 1;
     } else {
         tw.repeats_total = total_plays;
     }
 }
+// Fractional iteration count (CSS animation-iteration-count:
+// 2.5 plays two full iterations and half of the third).
+// milli <= 0 means repeat forever. Direction still applies
+// per iteration, including the partial last one.
+fn anim_tween_set_iterations_milli(tw: &mut AnimTween,
+                                   milli: Int) -> Unit {
+    if milli <= 0 {
+        tw.repeat_milli = 0 - 1;
+        tw.repeats_total = 0;
+        if tw.repeat_mode == ANIM_ONCE {
+            tw.repeat_mode = ANIM_LOOP;
+        }
+        return;
+    }
+    tw.repeat_milli = milli;
+    tw.repeats_total = (milli + 999) / 1000;
+    if tw.repeat_mode == ANIM_ONCE && milli > 1000 {
+        tw.repeat_mode = ANIM_LOOP;
+    }
+}
+fn anim_tween_iterations_milli(tw: &AnimTween) -> Int {
+    if tw.repeat_milli < 0 {
+        return 0 - 1;
+    }
+    if tw.repeat_milli > 0 {
+        return tw.repeat_milli;
+    }
+    if tw.repeats_total <= 0 {
+        return 0 - 1;
+    }
+    return tw.repeats_total * 1000;
+}
+// Active-interval length in ms (iterations only, no delays),
+// or -1 when repeating forever.
+fn anim_tween_active_ms(tw: &AnimTween) -> Float {
+    if tw.repeat_milli < 0 {
+        return 0.0 - 1.0;
+    }
+    if tw.repeat_milli > 0 {
+        return toFloat(tw.duration_ms)
+            * toFloat(tw.repeat_milli) / 1000.0;
+    }
+    if tw.repeats_total <= 0 {
+        return 0.0 - 1.0;
+    }
+    return toFloat(tw.repeats_total * tw.duration_ms);
+}
+fn anim_tween_set_direction(tw: &mut AnimTween,
+                            direction: Int) -> Unit {
+    if direction >= ANIM_DIR_NORMAL
+        && direction <= ANIM_DIR_ALTERNATE_REVERSE {
+        tw.direction = direction;
+    }
+}
+fn anim_tween_direction(tw: &AnimTween) -> Int {
+    return tw.direction;
+}
+fn anim_tween_set_fill(tw: &mut AnimTween, fill: Int) -> Unit {
+    if fill >= ANIM_FILL_NONE && fill <= ANIM_FILL_BOTH {
+        tw.fill_mode = fill;
+    }
+}
+fn anim_tween_fill(tw: &AnimTween) -> Int {
+    return tw.fill_mode;
+}
+// WAAPI endDelay: holds the end value this long after the
+// last iteration before the animation finishes (fill applies
+// after that).
+fn anim_tween_set_end_delay(tw: &mut AnimTween,
+                            end_delay_ms: Int) -> Unit {
+    if end_delay_ms > 0 {
+        tw.end_delay_ms = end_delay_ms;
+    } else {
+        tw.end_delay_ms = 0;
+    }
+}
+fn anim_tween_end_delay(tw: &AnimTween) -> Int {
+    return tw.end_delay_ms;
+}
 // Playback speed: 1000 = real time, 2000 = double, 500 = half.
-// Non-positive speeds are ignored (a tween never runs backwards
-// through speed; use ping-pong for direction changes).
+// Non-positive speeds are ignored here; use
+// anim_tween_set_playback_rate for WAAPI playbackRate, which
+// may be negative (play backwards from the current position)
+// or zero (frozen).
 fn anim_tween_set_speed(tw: &mut AnimTween,
                         speed_per_mille: Int) -> Unit {
     if speed_per_mille > 0 {
         tw.speed_per_mille = speed_per_mille;
+        tw.playback_rate_per_mille = speed_per_mille;
     }
 }
+fn anim_tween_set_playback_rate(tw: &mut AnimTween,
+                                rate_per_mille: Int) -> Unit {
+    tw.playback_rate_per_mille = rate_per_mille;
+    if rate_per_mille > 0 {
+        tw.speed_per_mille = rate_per_mille;
+    } else if rate_per_mille < 0 {
+        tw.speed_per_mille = 0 - rate_per_mille;
+    }
+}
+fn anim_tween_playback_rate(tw: &AnimTween) -> Int {
+    return tw.playback_rate_per_mille;
+}
 fn anim_tween_play(tw: &mut AnimTween) -> Unit {
-    if !tw.finished {
+    // A finished tween can still play backwards (negative
+    // playback rate), as in WAAPI.
+    if !tw.finished || tw.playback_rate_per_mille < 0 {
         tw.playing = true;
     }
 }
@@ -601,6 +767,15 @@ fn anim_tween_restart(tw: &mut AnimTween) -> Unit {
     tw.plays_done = 0;
     tw.finished = false;
     tw.playing = false;
+    tw.finished_event_pending = false;
+}
+// WAAPI onfinish equivalent: true exactly once after the
+// tween transitions into finished (by update, seek or
+// finish()), until consumed. Restart/cancel clear it.
+fn anim_tween_take_finished_event(tw: &mut AnimTween) -> Bool {
+    let pending = tw.finished_event_pending;
+    tw.finished_event_pending = false;
+    return pending;
 }
 // Jump to an absolute position in the current play (delay included
 // in the position). Seeking past the end of a finite tween finishes
@@ -611,12 +786,12 @@ fn anim_tween_seek(tw: &mut AnimTween, position_ms: Int) -> Unit {
         pos = 0;
     }
     tw.elapsed_ms = toFloat(pos);
-    tw.finished = false;
     anim_tween_sync(tw);
 }
 // Recompute plays_done / finished from elapsed_ms. Called after any
 // change to elapsed_ms so value() is a pure function of position.
 fn anim_tween_sync(tw: &mut AnimTween) -> Unit {
+    let was_finished = tw.finished;
     let local = tw.elapsed_ms - toFloat(tw.delay_ms);
     if local < 0.0 {
         tw.plays_done = 0;
@@ -626,33 +801,88 @@ fn anim_tween_sync(tw: &mut AnimTween) -> Unit {
     let dur = toFloat(tw.duration_ms);
     let plays = toInt(local / dur);
     tw.plays_done = plays;
-    if tw.repeats_total > 0 && plays >= tw.repeats_total {
-        tw.plays_done = tw.repeats_total;
+    let active = anim_tween_active_ms(tw);
+    if active >= 0.0
+        && local >= active + toFloat(tw.end_delay_ms) {
+        if tw.repeats_total > 0 {
+            tw.plays_done = tw.repeats_total;
+        }
         tw.finished = true;
-        tw.playing = false;
+        if tw.playback_rate_per_mille >= 0 {
+            tw.playing = false;
+        }
+        if !was_finished {
+            tw.finished_event_pending = true;
+        }
     } else {
         tw.finished = false;
     }
 }
-// Raw (uneased) progress of the current play, 0..1. During delay
-// this is 0; a finished tween reports the end of its last play
-// (1.0 forward, 0.0 for an even ping-pong count).
-fn anim_tween_progress(tw: &AnimTween) -> Float {
-    if tw.finished {
-        if tw.repeat_mode == ANIM_PINGPONG
-            && tw.repeats_total % 2 == 0 {
-            return 0.0;
-        }
+// Is iteration `play_index` (0-based) played in reverse?
+fn anim_tween_play_reversed(tw: &AnimTween,
+                            play_index: Int) -> Bool {
+    if tw.direction == ANIM_DIR_REVERSE {
+        return true;
+    }
+    if tw.direction == ANIM_DIR_ALTERNATE {
+        return play_index % 2 == 1;
+    }
+    if tw.direction == ANIM_DIR_ALTERNATE_REVERSE {
+        return play_index % 2 == 0;
+    }
+    return tw.repeat_mode == ANIM_PINGPONG
+        && play_index % 2 == 1;
+}
+// Progress at the very start of the first iteration and at
+// the end of the last (fractional counts end mid-iteration).
+fn anim_tween_start_progress(tw: &AnimTween) -> Float {
+    if anim_tween_play_reversed(tw, 0) {
         return 1.0;
     }
+    return 0.0;
+}
+fn anim_tween_end_progress(tw: &AnimTween) -> Float {
+    let milli = anim_tween_iterations_milli(tw);
+    if milli <= 0 {
+        return anim_tween_start_progress(tw);
+    }
+    let last_index = (milli - 1) / 1000;
+    var phase = toFloat(milli - last_index * 1000) / 1000.0;
+    if anim_tween_play_reversed(tw, last_index) {
+        phase = 1.0 - phase;
+    }
+    return anim_clamp01(phase);
+}
+// Raw (uneased) progress of the current iteration, 0..1,
+// honouring direction and fill. Before the delay: backwards/
+// both fill shows the first frame, otherwise the underlying
+// value (progress 0, i.e. from_value). In the end delay the
+// end value holds. After finishing: forwards/both holds the
+// end of the last iteration, otherwise back to from_value.
+fn anim_tween_progress(tw: &AnimTween) -> Float {
     let local = tw.elapsed_ms - toFloat(tw.delay_ms);
-    if local <= 0.0 {
+    if local < 0.0 {
+        if tw.fill_mode == ANIM_FILL_BACKWARDS
+            || tw.fill_mode == ANIM_FILL_BOTH {
+            return anim_tween_start_progress(tw);
+        }
         return 0.0;
+    }
+    if tw.finished {
+        if tw.fill_mode == ANIM_FILL_FORWARDS
+            || tw.fill_mode == ANIM_FILL_BOTH {
+            return anim_tween_end_progress(tw);
+        }
+        return 0.0;
+    }
+    let active = anim_tween_active_ms(tw);
+    if active >= 0.0 && local >= active {
+        return anim_tween_end_progress(tw);
     }
     let dur = toFloat(tw.duration_ms);
     let plays = toInt(local / dur);
     var phase = (local - toFloat(plays) * dur) / dur;
-    if tw.repeat_mode == ANIM_PINGPONG && plays % 2 == 1 {
+    if anim_tween_play_reversed(tw, plays) {
         phase = 1.0 - phase;
     }
     return anim_clamp01(phase);
@@ -665,15 +895,22 @@ fn anim_tween_value(tw: &AnimTween) -> Float {
 // current value. Paused/finished tweens and negative dt are no-ops
 // that still return the current value.
 fn anim_tween_update(tw: &mut AnimTween, dt_ms: Int) -> Float {
-    if tw.playing && !tw.finished && dt_ms > 0 {
+    if tw.playing && dt_ms > 0
+        && (!tw.finished || tw.playback_rate_per_mille < 0) {
         tw.elapsed_ms = tw.elapsed_ms
-            + toFloat(dt_ms) * toFloat(tw.speed_per_mille) / 1000.0;
+            + toFloat(dt_ms)
+            * toFloat(tw.playback_rate_per_mille) / 1000.0;
+        if tw.elapsed_ms < 0.0 {
+            tw.elapsed_ms = 0.0;
+            tw.playing = false;
+        }
         anim_tween_sync(tw);
     }
     return anim_tween_value(tw);
 }
 fn anim_tween_is_playing(tw: &AnimTween) -> Bool {
-    return tw.playing && !tw.finished;
+    return tw.playing
+        && (!tw.finished || tw.playback_rate_per_mille < 0);
 }
 fn anim_tween_is_finished(tw: &AnimTween) -> Bool {
     return tw.finished;
@@ -688,11 +925,12 @@ fn anim_tween_remaining_ms(tw: &AnimTween) -> Int {
     if tw.finished {
         return 0;
     }
-    if tw.repeats_total <= 0 {
+    let active = anim_tween_active_ms(tw);
+    if active < 0.0 {
         return 0 - 1;
     }
-    let total = toFloat(tw.delay_ms)
-        + toFloat(tw.repeats_total * tw.duration_ms);
+    let total = toFloat(tw.delay_ms) + active
+        + toFloat(tw.end_delay_ms);
     let left = total - tw.elapsed_ms;
     if left <= 0.0 {
         return 0;
@@ -989,11 +1227,23 @@ fn anim_spring_update(spring: &mut AnimSpring, dt_ms: Int) -> Float {
     if dt_ms <= 0 {
         return spring.value;
     }
-    // 1ms substeps, but a huge dt widens the substep instead of
-    // silently simulating only the first 10 seconds.
+    // 1ms substeps, widened for a huge dt instead of silently
+    // simulating only the first 10 seconds, and refined for
+    // stiff springs: semi-implicit Euler is stable only while
+    // h * rate stays small, and a fixed 1ms step diverged to
+    // NaN for stiffness 1e7. steps keeps h * rate <= 0.25.
     var steps = dt_ms;
     if steps > 10000 {
         steps = 10000;
+    }
+    let omega = anim_sqrt(spring.stiffness / spring.mass);
+    let rate = omega + spring.damping / (2.0 * spring.mass);
+    let needed = toInt(toFloat(dt_ms) / 1000.0 * rate * 4.0) + 1;
+    if needed > steps {
+        steps = needed;
+    }
+    if steps > 200000 {
+        steps = 200000;
     }
     let h: Float = toFloat(dt_ms) / toFloat(steps) / 1000.0;
     var i = 0;
@@ -1457,10 +1707,11 @@ fn anim_lerp_color_oklab(c1: Int, c2: Int, t_in: Float) -> Int {
 // Total timeline length including delay, or -1 when repeating
 // forever.
 fn anim_tween_total_ms(tw: &AnimTween) -> Int {
-    if tw.repeats_total <= 0 {
+    let active = anim_tween_active_ms(tw);
+    if active < 0.0 {
         return 0 - 1;
     }
-    return tw.delay_ms + tw.repeats_total * tw.duration_ms;
+    return tw.delay_ms + toInt(active + 0.5) + tw.end_delay_ms;
 }
 fn anim_tween_elapsed_ms(tw: &AnimTween) -> Int {
     if tw.elapsed_ms <= 0.0 {
@@ -1473,8 +1724,10 @@ fn anim_tween_elapsed_ms(tw: &AnimTween) -> Int {
 // tween instead ends after its current play -- repeats_total is
 // set to that play count, so a later restart replays finitely).
 fn anim_tween_finish(tw: &mut AnimTween) -> Float {
-    if tw.repeats_total > 0 {
-        tw.elapsed_ms = toFloat(anim_tween_total_ms(tw));
+    if anim_tween_active_ms(tw) >= 0.0 {
+        tw.elapsed_ms = toFloat(tw.delay_ms)
+            + anim_tween_active_ms(tw)
+            + toFloat(tw.end_delay_ms);
     } else {
         let local = tw.elapsed_ms - toFloat(tw.delay_ms);
         var plays = 0;
@@ -1482,8 +1735,9 @@ fn anim_tween_finish(tw: &mut AnimTween) -> Float {
             plays = toInt(local / toFloat(tw.duration_ms));
         }
         tw.elapsed_ms = toFloat(tw.delay_ms
-            + (plays + 1) * tw.duration_ms);
+            + (plays + 1) * tw.duration_ms + tw.end_delay_ms);
         tw.repeats_total = plays + 1;
+        tw.repeat_milli = 0;
     }
     tw.playing = false;
     anim_tween_sync(tw);
@@ -1500,7 +1754,7 @@ fn anim_tween_cancel(tw: &mut AnimTween) -> Float {
 fn anim_tween_seek_fraction(tw: &mut AnimTween,
                             fraction: Float) -> Float {
     let f = anim_clamp01(fraction);
-    if tw.repeats_total > 0 {
+    if anim_tween_active_ms(tw) >= 0.0 {
         anim_tween_seek(tw,
             toInt(f * toFloat(anim_tween_total_ms(tw)) + 0.5));
     } else {
@@ -1521,7 +1775,7 @@ fn anim_tween_fraction(tw: &AnimTween) -> Float {
     if tw.finished {
         return 1.0;
     }
-    if tw.repeats_total <= 0 {
+    if anim_tween_active_ms(tw) < 0.0 {
         return anim_tween_progress(tw);
     }
     let total = toFloat(anim_tween_total_ms(tw));
@@ -1646,4 +1900,611 @@ fn anim_spring_damping_ratio_milli(spring: &AnimSpring) -> Int {
     let ratio = spring.damping
         / (2.0 * anim_sqrt(spring.stiffness * spring.mass));
     return toInt(ratio * 1000.0 + 0.5);
+}
+
+// --- Closure pass: transitions, motion policy, player,
+// --- scheduler (docs/closure-stateanim.md) ---
+// Spec basis: main spec engine table (Animation: motion,
+// transitions, time scheduling), 24.3 (reduced-motion
+// settings); Mobile Extensions 5.4 (UI transitions, component
+// motion, respect reduced motion, power/thermal limits,
+// degrade quality under resource pressure; GPU when needed
+// and real device settings are device proof, last).
+
+// ---- CSS-style transition ----
+// A transition animates a value toward a target; retargeting
+// mid-flight starts from the currently displayed value, so
+// interruptible UI motion never jumps. Reversing back to the
+// value the interrupted transition started from shortens the
+// duration in proportion to the distance already covered
+// (the CSS Transitions reversing rule), so a hover-in/out
+// pair feels symmetric instead of restarting the full clock.
+struct AnimTransition {
+    current: Float,
+    from_value: Float,
+    to_value: Float,
+    reversing_start: Float,
+    duration_ms: Int,
+    base_duration_ms: Int,
+    delay_ms: Int,
+    elapsed_ms: Float,
+    easing: Int,
+    playing: Bool,
+    finished: Bool
+}
+fn anim_transition_new(value: Float, duration_ms: Int,
+                       easing: Int) -> AnimTransition {
+    var dur = duration_ms;
+    if dur < 0 {
+        dur = 0;
+    }
+    return AnimTransition {
+        current: value, from_value: value, to_value: value,
+        reversing_start: value, duration_ms: dur,
+        base_duration_ms: dur, delay_ms: 0, elapsed_ms: 0.0,
+        easing: easing, playing: false, finished: true
+    };
+}
+fn anim_transition_set_duration(tr: &mut AnimTransition,
+                                duration_ms: Int) -> Unit {
+    if duration_ms >= 0 {
+        tr.base_duration_ms = duration_ms;
+    }
+}
+fn anim_transition_set_delay(tr: &mut AnimTransition,
+                             delay_ms: Int) -> Unit {
+    if delay_ms > 0 {
+        tr.delay_ms = delay_ms;
+    } else {
+        tr.delay_ms = 0;
+    }
+}
+fn anim_transition_set_easing(tr: &mut AnimTransition,
+                              easing: Int) -> Unit {
+    tr.easing = easing;
+}
+fn anim_transition_value(tr: &AnimTransition) -> Float {
+    return tr.current;
+}
+fn anim_transition_target(tr: &AnimTransition) -> Float {
+    return tr.to_value;
+}
+fn anim_transition_is_finished(tr: &AnimTransition) -> Bool {
+    return tr.finished;
+}
+// Eased progress of the running transition, 0..1 (1 when
+// finished, 0 during delay).
+fn anim_transition_progress(tr: &AnimTransition) -> Float {
+    if tr.finished {
+        return 1.0;
+    }
+    let local = tr.elapsed_ms - toFloat(tr.delay_ms);
+    if local <= 0.0 {
+        return 0.0;
+    }
+    if tr.duration_ms <= 0 {
+        return 1.0;
+    }
+    return anim_ease(tr.easing,
+        anim_clamp01(local / toFloat(tr.duration_ms)));
+}
+// Retarget. Returns false when the target is unchanged (no
+// restart). A zero base duration lands instantly.
+fn anim_transition_set_target(tr: &mut AnimTransition,
+                              target: Float) -> Bool {
+    if target == tr.to_value && !tr.playing {
+        return false;
+    }
+    if target == tr.to_value && tr.playing {
+        return false;
+    }
+    var dur = tr.base_duration_ms;
+    var new_reversing_start = tr.current;
+    if tr.playing && target == tr.reversing_start
+        && tr.to_value != tr.from_value {
+        let covered = anim_abs_float(tr.current - tr.from_value)
+            / anim_abs_float(tr.to_value - tr.from_value);
+        dur = toInt(toFloat(tr.base_duration_ms)
+            * anim_clamp01(covered) + 0.5);
+        new_reversing_start = tr.to_value;
+    }
+    tr.from_value = tr.current;
+    tr.to_value = target;
+    tr.reversing_start = new_reversing_start;
+    tr.duration_ms = dur;
+    tr.elapsed_ms = 0.0;
+    if dur <= 0 && tr.delay_ms <= 0 {
+        tr.current = target;
+        tr.playing = false;
+        tr.finished = true;
+    } else {
+        tr.playing = true;
+        tr.finished = false;
+    }
+    return true;
+}
+fn anim_transition_update(tr: &mut AnimTransition,
+                          dt_ms: Int) -> Float {
+    if !tr.playing || dt_ms <= 0 {
+        return tr.current;
+    }
+    tr.elapsed_ms = tr.elapsed_ms + toFloat(dt_ms);
+    let local = tr.elapsed_ms - toFloat(tr.delay_ms);
+    if local < 0.0 {
+        return tr.current;
+    }
+    if tr.duration_ms <= 0 || local >= toFloat(tr.duration_ms) {
+        tr.current = tr.to_value;
+        tr.playing = false;
+        tr.finished = true;
+        return tr.current;
+    }
+    let eased = anim_ease(tr.easing,
+        local / toFloat(tr.duration_ms));
+    tr.current = tr.from_value
+        + (tr.to_value - tr.from_value) * eased;
+    return tr.current;
+}
+// Jump to the target now; cancel freezes at the displayed
+// value and makes it the target.
+fn anim_transition_finish(tr: &mut AnimTransition) -> Float {
+    tr.current = tr.to_value;
+    tr.playing = false;
+    tr.finished = true;
+    return tr.current;
+}
+fn anim_transition_cancel(tr: &mut AnimTransition) -> Float {
+    tr.to_value = tr.current;
+    tr.from_value = tr.current;
+    tr.reversing_start = tr.current;
+    tr.playing = false;
+    tr.finished = true;
+    return tr.current;
+}
+fn anim_transition_value_int(tr: &AnimTransition) -> Int {
+    if tr.current >= 0.0 {
+        return toInt(tr.current + 0.5);
+    }
+    return toInt(tr.current - 0.5);
+}
+
+// ---- Reduced-motion / power / thermal policy ----
+// The decision layer for Mobile 5.4: the device supplies the
+// settings (prefers-reduced-motion, battery saver, thermal
+// state -- device proof), this policy decides what every
+// animation does about them, deterministically:
+//  - REDUCED: motion is removed; the end state applies
+//    instantly (essential or not -- state still changes,
+//    it just does not travel).
+//  - REDUCED_FADE: essential motion becomes a short
+//    (<= 200ms) non-overshooting fade; non-essential motion
+//    is removed. Repeats and stagger are dropped either way.
+//  - Power saver / thermal pressure degrade quality: the
+//    frame interval widens (fewer, larger steps; total time
+//    is preserved by the scheduler) and at critical thermal
+//    non-essential animation does not run at all.
+const ANIM_MOTION_FULL: Int = 0;
+const ANIM_MOTION_REDUCED: Int = 1;
+const ANIM_MOTION_REDUCED_FADE: Int = 2;
+const ANIM_THERMAL_NONE: Int = 0;
+const ANIM_THERMAL_FAIR: Int = 1;
+const ANIM_THERMAL_SERIOUS: Int = 2;
+const ANIM_THERMAL_CRITICAL: Int = 3;
+struct AnimMotionPolicy {
+    mode: Int,
+    power_saver: Bool,
+    thermal_level: Int
+}
+fn anim_motion_policy_new(mode: Int) -> AnimMotionPolicy {
+    var m = mode;
+    if m < ANIM_MOTION_FULL || m > ANIM_MOTION_REDUCED_FADE {
+        m = ANIM_MOTION_FULL;
+    }
+    return AnimMotionPolicy {
+        mode: m, power_saver: false,
+        thermal_level: ANIM_THERMAL_NONE
+    };
+}
+fn anim_policy_set_mode(policy: &mut AnimMotionPolicy,
+                        mode: Int) -> Unit {
+    if mode >= ANIM_MOTION_FULL
+        && mode <= ANIM_MOTION_REDUCED_FADE {
+        policy.mode = mode;
+    }
+}
+fn anim_policy_set_power_saver(policy: &mut AnimMotionPolicy,
+                               enabled: Bool) -> Unit {
+    policy.power_saver = enabled;
+}
+fn anim_policy_set_thermal(policy: &mut AnimMotionPolicy,
+                           level: Int) -> Unit {
+    if level >= ANIM_THERMAL_NONE
+        && level <= ANIM_THERMAL_CRITICAL {
+        policy.thermal_level = level;
+    }
+}
+fn anim_policy_mode(policy: &AnimMotionPolicy) -> Int {
+    return policy.mode;
+}
+// 0 = high, 1 = medium, 2 = low quality under pressure.
+fn anim_policy_quality(policy: &AnimMotionPolicy) -> Int {
+    if policy.thermal_level >= ANIM_THERMAL_SERIOUS {
+        return 2;
+    }
+    if policy.thermal_level == ANIM_THERMAL_FAIR
+        || policy.power_saver {
+        return 1;
+    }
+    return 0;
+}
+fn anim_policy_frame_interval_ms(
+        policy: &AnimMotionPolicy) -> Int {
+    if policy.thermal_level >= ANIM_THERMAL_CRITICAL {
+        return 100;
+    }
+    if policy.thermal_level == ANIM_THERMAL_SERIOUS {
+        return 50;
+    }
+    if policy.thermal_level == ANIM_THERMAL_FAIR
+        || policy.power_saver {
+        return 33;
+    }
+    return 16;
+}
+// Does this animation get to move at all under the policy?
+fn anim_policy_animates(policy: &AnimMotionPolicy,
+                        essential: Bool) -> Bool {
+    if policy.mode == ANIM_MOTION_REDUCED {
+        return false;
+    }
+    if policy.mode == ANIM_MOTION_REDUCED_FADE && !essential {
+        return false;
+    }
+    if policy.thermal_level >= ANIM_THERMAL_CRITICAL
+        && !essential {
+        return false;
+    }
+    return true;
+}
+// Effective duration under the policy (0 = apply end state
+// instantly).
+fn anim_policy_duration_ms(policy: &AnimMotionPolicy,
+                           duration_ms: Int,
+                           essential: Bool) -> Int {
+    if !anim_policy_animates(policy, essential) {
+        return 0;
+    }
+    if policy.mode == ANIM_MOTION_REDUCED_FADE
+        && duration_ms > 200 {
+        return 200;
+    }
+    return duration_ms;
+}
+// Easings that overshoot or bounce are vestibular triggers;
+// under reduced motion they are replaced, not just shortened.
+fn anim_ease_is_reduced_unsafe(kind: Int) -> Bool {
+    return kind == ANIM_EASE_IN_BACK
+        || kind == ANIM_EASE_OUT_BACK
+        || kind == ANIM_EASE_INOUT_BACK
+        || kind == ANIM_EASE_IN_BOUNCE
+        || kind == ANIM_EASE_OUT_BOUNCE
+        || kind == ANIM_EASE_INOUT_BOUNCE
+        || kind == ANIM_EASE_OUT_ELASTIC
+        || kind == ANIM_EASE_IN_ELASTIC
+        || kind == ANIM_EASE_INOUT_ELASTIC;
+}
+fn anim_policy_easing(policy: &AnimMotionPolicy, kind: Int,
+                      essential: Bool) -> Int {
+    if policy.mode != ANIM_MOTION_FULL
+        && anim_ease_is_reduced_unsafe(kind) {
+        return ANIM_EASE_OUT_CUBIC;
+    }
+    return kind;
+}
+// Apply the policy to a tween in place. When the policy
+// removes the motion, the tween is finished at its end value
+// (fill both), so the UI lands in the correct final state.
+fn anim_policy_apply_tween(tw: &mut AnimTween,
+                           policy: &AnimMotionPolicy,
+                           essential: Bool) -> Unit {
+    if policy.mode == ANIM_MOTION_FULL
+        && anim_policy_animates(policy, essential) {
+        return;
+    }
+    tw.delay_ms = 0;
+    tw.end_delay_ms = 0;
+    tw.direction = ANIM_DIR_NORMAL;
+    tw.repeat_mode = ANIM_ONCE;
+    tw.repeat_milli = 0;
+    tw.repeats_total = 1;
+    tw.fill_mode = ANIM_FILL_BOTH;
+    tw.easing = anim_policy_easing(policy, tw.easing, essential);
+    let dur = anim_policy_duration_ms(
+        policy, tw.duration_ms, essential);
+    if dur <= 0 {
+        tw.duration_ms = 1;
+        anim_tween_finish(tw);
+        return;
+    }
+    tw.duration_ms = dur;
+    anim_tween_sync(tw);
+}
+fn anim_policy_apply_group(group: &mut AnimGroup,
+                           policy: &AnimMotionPolicy,
+                           essential: Bool) -> Unit {
+    var i = 0;
+    while i < group.tweens.len() {
+        anim_policy_apply_tween(
+            &mut group.tweens[i], policy, essential);
+        i = i + 1;
+    }
+}
+// Reduced spring: snap. Fade spring: critically damped, so
+// it settles without overshoot.
+fn anim_policy_apply_spring(spring: &mut AnimSpring,
+                            policy: &AnimMotionPolicy,
+                            essential: Bool) -> Unit {
+    if !anim_policy_animates(policy, essential) {
+        anim_spring_snap(spring);
+        return;
+    }
+    if policy.mode == ANIM_MOTION_REDUCED_FADE {
+        spring.damping = 2.0
+            * anim_sqrt(spring.stiffness * spring.mass);
+    }
+}
+fn anim_policy_apply_transition(tr: &mut AnimTransition,
+                                policy: &AnimMotionPolicy,
+                                essential: Bool) -> Unit {
+    if policy.mode == ANIM_MOTION_FULL
+        && anim_policy_animates(policy, essential) {
+        return;
+    }
+    tr.delay_ms = 0;
+    tr.easing = anim_policy_easing(policy, tr.easing, essential);
+    let dur = anim_policy_duration_ms(
+        policy, tr.base_duration_ms, essential);
+    tr.base_duration_ms = dur;
+    if dur <= 0 {
+        anim_transition_finish(tr);
+    } else if tr.playing && tr.duration_ms > dur {
+        tr.duration_ms = dur;
+    }
+}
+
+// ---- Keyframe player (time scheduling for timelines) ----
+// Plays an AnimTimeline through the tween transport, so
+// direction, fill, repeat, delay, speed and seek all behave
+// exactly as they do for tweens. The timeline is copied in;
+// build the player after adding keyframes (or rebuild it).
+struct AnimPlayer {
+    timeline: AnimTimeline,
+    tween: AnimTween
+}
+fn anim_player_new(timeline: AnimTimeline) -> AnimPlayer {
+    let dur = anim_timeline_duration(&timeline);
+    var tw = anim_tween_new(0.0, toFloat(dur), dur,
+                            ANIM_EASE_LINEAR);
+    if dur <= 0 {
+        tw.duration_ms = 1;
+    }
+    return AnimPlayer { timeline: timeline, tween: tw };
+}
+fn anim_player_play(player: &mut AnimPlayer) -> Unit {
+    anim_tween_play(&mut player.tween);
+}
+fn anim_player_pause(player: &mut AnimPlayer) -> Unit {
+    anim_tween_pause(&mut player.tween);
+}
+fn anim_player_restart(player: &mut AnimPlayer) -> Unit {
+    anim_tween_restart(&mut player.tween);
+}
+fn anim_player_set_repeat(player: &mut AnimPlayer, mode: Int,
+                          total_plays: Int) -> Unit {
+    anim_tween_set_repeat(&mut player.tween, mode, total_plays);
+}
+fn anim_player_set_direction(player: &mut AnimPlayer,
+                             direction: Int) -> Unit {
+    anim_tween_set_direction(&mut player.tween, direction);
+}
+fn anim_player_set_fill(player: &mut AnimPlayer,
+                        fill: Int) -> Unit {
+    anim_tween_set_fill(&mut player.tween, fill);
+}
+fn anim_player_set_delay(player: &mut AnimPlayer,
+                         delay_ms: Int) -> Unit {
+    anim_tween_set_delay(&mut player.tween, delay_ms);
+}
+fn anim_player_set_speed(player: &mut AnimPlayer,
+                         speed_per_mille: Int) -> Unit {
+    anim_tween_set_speed(&mut player.tween, speed_per_mille);
+}
+fn anim_player_seek(player: &mut AnimPlayer,
+                    position_ms: Int) -> Float {
+    anim_tween_seek(&mut player.tween, position_ms);
+    return anim_player_value(player);
+}
+fn anim_player_value(player: &AnimPlayer) -> Float {
+    let dur = anim_timeline_duration(&player.timeline);
+    if dur <= 0 {
+        return anim_timeline_value_at(&player.timeline, 0);
+    }
+    let pos = anim_tween_progress(&player.tween) * toFloat(dur);
+    return anim_timeline_value_at(&player.timeline,
+                                  toInt(pos + 0.5));
+}
+fn anim_player_update(player: &mut AnimPlayer,
+                      dt_ms: Int) -> Float {
+    anim_tween_update(&mut player.tween, dt_ms);
+    return anim_player_value(player);
+}
+fn anim_player_is_finished(player: &AnimPlayer) -> Bool {
+    return anim_tween_is_finished(&player.tween);
+}
+fn anim_player_is_playing(player: &AnimPlayer) -> Bool {
+    return anim_tween_is_playing(&player.tween);
+}
+
+// ---- Frame-paced scheduler ----
+// Owns a set of tweens and advances them in frame-interval
+// quanta from the motion policy: under power/thermal
+// pressure the interval widens, so updates happen less often
+// in larger steps while total elapsed time is preserved
+// (the remainder carries over). Finished tweens are reported
+// once, by index, through anim_scheduler_take_finished.
+struct AnimScheduler {
+    tweens: List<AnimTween>,
+    frame_interval_ms: Int,
+    accumulated_ms: Int,
+    last_steps: Int
+}
+fn anim_scheduler_new() -> AnimScheduler {
+    return AnimScheduler {
+        tweens: [], frame_interval_ms: 16,
+        accumulated_ms: 0, last_steps: 0
+    };
+}
+fn anim_scheduler_set_policy(scheduler: &mut AnimScheduler,
+                             policy: &AnimMotionPolicy) -> Unit {
+    scheduler.frame_interval_ms =
+        anim_policy_frame_interval_ms(policy);
+}
+fn anim_scheduler_frame_interval(
+        scheduler: &AnimScheduler) -> Int {
+    return scheduler.frame_interval_ms;
+}
+fn anim_scheduler_add(scheduler: &mut AnimScheduler,
+                      tw: AnimTween) -> Int {
+    let id = scheduler.tweens.len();
+    scheduler.tweens.push(tw);
+    return id;
+}
+fn anim_scheduler_count(scheduler: &AnimScheduler) -> Int {
+    return scheduler.tweens.len();
+}
+fn anim_scheduler_play_all(scheduler: &mut AnimScheduler) -> Unit {
+    var i = 0;
+    while i < scheduler.tweens.len() {
+        anim_tween_play(&mut scheduler.tweens[i]);
+        i = i + 1;
+    }
+}
+fn anim_scheduler_pause_all(
+        scheduler: &mut AnimScheduler) -> Unit {
+    var i = 0;
+    while i < scheduler.tweens.len() {
+        anim_tween_pause(&mut scheduler.tweens[i]);
+        i = i + 1;
+    }
+}
+fn anim_scheduler_value(scheduler: &AnimScheduler,
+                        index: Int) -> Float {
+    if index < 0 || index >= scheduler.tweens.len() {
+        return 0.0;
+    }
+    return anim_tween_value(&scheduler.tweens[index]);
+}
+// Advance by dt_ms of wall time; returns how many frame
+// steps were taken. Leftover time below one interval is
+// kept for the next call, never dropped.
+fn anim_scheduler_update(scheduler: &mut AnimScheduler,
+                         dt_ms: Int) -> Int {
+    if dt_ms <= 0 {
+        scheduler.last_steps = 0;
+        return 0;
+    }
+    scheduler.accumulated_ms = scheduler.accumulated_ms + dt_ms;
+    var steps = 0;
+    while scheduler.accumulated_ms
+        >= scheduler.frame_interval_ms {
+        scheduler.accumulated_ms = scheduler.accumulated_ms
+            - scheduler.frame_interval_ms;
+        var i = 0;
+        while i < scheduler.tweens.len() {
+            anim_tween_update(&mut scheduler.tweens[i],
+                              scheduler.frame_interval_ms);
+            i = i + 1;
+        }
+        steps = steps + 1;
+    }
+    scheduler.last_steps = steps;
+    return steps;
+}
+fn anim_scheduler_last_steps(scheduler: &AnimScheduler) -> Int {
+    return scheduler.last_steps;
+}
+fn anim_scheduler_pending_ms(scheduler: &AnimScheduler) -> Int {
+    return scheduler.accumulated_ms;
+}
+// Indices of tweens that finished since the last call.
+fn anim_scheduler_take_finished(
+        scheduler: &mut AnimScheduler) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < scheduler.tweens.len() {
+        if anim_tween_take_finished_event(
+                &mut scheduler.tweens[i]) {
+            out.push(i);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn anim_scheduler_all_finished(
+        scheduler: &AnimScheduler) -> Bool {
+    var i = 0;
+    while i < scheduler.tweens.len() {
+        if !anim_tween_is_finished(&scheduler.tweens[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// ---- Composite, motion path, FLIP ----
+// WAAPI composite modes for combining an animation's value
+// with the underlying value: replace (the animation wins),
+// add (underlying + animated delta from from_value),
+// accumulate (same delta applied per iteration count --
+// here, underlying + delta * plays completed+current, the
+// form used for accumulating rotations).
+const ANIM_COMPOSITE_REPLACE: Int = 0;
+const ANIM_COMPOSITE_ADD: Int = 1;
+const ANIM_COMPOSITE_ACCUMULATE: Int = 2;
+fn anim_tween_composite_value(tw: &AnimTween, underlying: Float,
+                              composite: Int) -> Float {
+    let value = anim_tween_value(tw);
+    if composite == ANIM_COMPOSITE_ADD {
+        return underlying + (value - tw.from_value);
+    }
+    if composite == ANIM_COMPOSITE_ACCUMULATE {
+        return underlying
+            + (value - tw.from_value)
+            + toFloat(tw.plays_done)
+                * (tw.to_value - tw.from_value);
+    }
+    return value;
+}
+// Point on a quadratic / cubic Bezier path at t (component
+// motion along a curve); component 0 = x, 1 = y. t clamps.
+fn anim_path_quadratic(p0: Float, p1: Float, p2: Float,
+                       t_in: Float) -> Float {
+    let t = anim_clamp01(t_in);
+    let u = 1.0 - t;
+    return u * u * p0 + 2.0 * u * t * p1 + t * t * p2;
+}
+fn anim_path_cubic(p0: Float, p1: Float, p2: Float, p3: Float,
+                   t_in: Float) -> Float {
+    let t = anim_clamp01(t_in);
+    let u = 1.0 - t;
+    return u * u * u * p0 + 3.0 * u * u * t * p1
+        + 3.0 * u * t * t * p2 + t * t * t * p3;
+}
+// FLIP layout animation offset: the element is laid out at
+// `last` but visually offset by (first - last) * (1 - t),
+// so it appears to travel from its old position.
+fn anim_flip_offset(first: Float, last: Float,
+                    t_in: Float) -> Float {
+    return (first - last) * (1.0 - anim_clamp01(t_in));
 }

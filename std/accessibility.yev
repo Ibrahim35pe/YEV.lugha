@@ -71,6 +71,42 @@ const A11Y_ROLE_TABLE: Int = 45;
 const A11Y_ROLE_COLUMNHEADER: Int = 46;
 const A11Y_ROLE_ROWHEADER: Int = 47;
 
+// Closure stage 5: remaining ARIA roles.
+const A11Y_ROLE_COMPLEMENTARY: Int = 48;
+const A11Y_ROLE_DOCUMENT: Int = 49;
+const A11Y_ROLE_FEED: Int = 50;
+const A11Y_ROLE_FIGURE: Int = 51;
+const A11Y_ROLE_LOG: Int = 52;
+const A11Y_ROLE_MARQUEE: Int = 53;
+const A11Y_ROLE_MATH: Int = 54;
+const A11Y_ROLE_NOTE: Int = 55;
+const A11Y_ROLE_SCROLLBAR: Int = 56;
+const A11Y_ROLE_TERM: Int = 57;
+const A11Y_ROLE_TIMER: Int = 58;
+const A11Y_ROLE_TOOLTIP: Int = 59;
+const A11Y_ROLE_APPLICATION: Int = 60;
+const A11Y_ROLE_BLOCKQUOTE: Int = 61;
+const A11Y_ROLE_CAPTION: Int = 62;
+const A11Y_ROLE_CODE: Int = 63;
+const A11Y_ROLE_DELETION: Int = 64;
+const A11Y_ROLE_EMPHASIS: Int = 65;
+const A11Y_ROLE_INSERTION: Int = 66;
+const A11Y_ROLE_PARAGRAPH: Int = 67;
+const A11Y_ROLE_STRONG: Int = 68;
+const A11Y_ROLE_SUBSCRIPT: Int = 69;
+const A11Y_ROLE_SUPERSCRIPT: Int = 70;
+const A11Y_ROLE_TIME: Int = 71;
+const A11Y_ROLE_GRIDCELL: Int = 72;
+const A11Y_ROLE_MENUITEMCHECKBOX: Int = 73;
+const A11Y_ROLE_MENUITEMRADIO: Int = 74;
+const A11Y_ROLE_ROWGROUP: Int = 75;
+const A11Y_ROLE_TABLIST: Int = 76;
+const A11Y_ROLE_TREEGRID: Int = 77;
+const A11Y_ROLE_GENERIC: Int = 78;
+const A11Y_ROLE_PRESENTATION: Int = 79;
+const A11Y_ROLE_DEFINITION: Int = 80;
+const A11Y_ROLE_DIRECTORY: Int = 81;
+
 const A11Y_LIVE_OFF: Int = 0;
 const A11Y_LIVE_POLITE: Int = 1;
 const A11Y_LIVE_ASSERTIVE: Int = 2;
@@ -140,7 +176,10 @@ fn a11y_role_is_interactive(role: Int) -> Bool {
         || role == A11Y_ROLE_MENUITEM || role == A11Y_ROLE_COMBOBOX
         || role == A11Y_ROLE_OPTION || role == A11Y_ROLE_SPINBUTTON
         || role == A11Y_ROLE_SEARCHBOX
-        || role == A11Y_ROLE_TREEITEM;
+        || role == A11Y_ROLE_TREEITEM
+        || role == A11Y_ROLE_MENUITEMCHECKBOX
+        || role == A11Y_ROLE_MENUITEMRADIO
+        || role == A11Y_ROLE_SCROLLBAR;
 }
 fn a11y_role_name(role: Int) -> String {
     if role == A11Y_ROLE_TEXT {
@@ -283,6 +322,108 @@ fn a11y_role_name(role: Int) -> String {
     }
     if role == A11Y_ROLE_ROWHEADER {
         return "row header";
+    }
+    if role == A11Y_ROLE_COMPLEMENTARY {
+        return "complementary";
+    }
+    if role == A11Y_ROLE_DOCUMENT {
+        return "document";
+    }
+    if role == A11Y_ROLE_FEED {
+        return "feed";
+    }
+    if role == A11Y_ROLE_FIGURE {
+        return "figure";
+    }
+    if role == A11Y_ROLE_LOG {
+        return "log";
+    }
+    if role == A11Y_ROLE_MARQUEE {
+        return "marquee";
+    }
+    if role == A11Y_ROLE_MATH {
+        return "math";
+    }
+    if role == A11Y_ROLE_NOTE {
+        return "note";
+    }
+    if role == A11Y_ROLE_SCROLLBAR {
+        return "scroll bar";
+    }
+    if role == A11Y_ROLE_TERM {
+        return "term";
+    }
+    if role == A11Y_ROLE_TIMER {
+        return "timer";
+    }
+    if role == A11Y_ROLE_TOOLTIP {
+        return "tooltip";
+    }
+    if role == A11Y_ROLE_APPLICATION {
+        return "application";
+    }
+    if role == A11Y_ROLE_BLOCKQUOTE {
+        return "block quote";
+    }
+    if role == A11Y_ROLE_CAPTION {
+        return "caption";
+    }
+    if role == A11Y_ROLE_CODE {
+        return "code";
+    }
+    if role == A11Y_ROLE_DELETION {
+        return "deletion";
+    }
+    if role == A11Y_ROLE_EMPHASIS {
+        return "emphasis";
+    }
+    if role == A11Y_ROLE_INSERTION {
+        return "insertion";
+    }
+    if role == A11Y_ROLE_PARAGRAPH {
+        return "paragraph";
+    }
+    if role == A11Y_ROLE_STRONG {
+        return "strong";
+    }
+    if role == A11Y_ROLE_SUBSCRIPT {
+        return "subscript";
+    }
+    if role == A11Y_ROLE_SUPERSCRIPT {
+        return "superscript";
+    }
+    if role == A11Y_ROLE_TIME {
+        return "time";
+    }
+    if role == A11Y_ROLE_GRIDCELL {
+        return "grid cell";
+    }
+    if role == A11Y_ROLE_MENUITEMCHECKBOX {
+        return "menu item checkbox";
+    }
+    if role == A11Y_ROLE_MENUITEMRADIO {
+        return "menu item radio";
+    }
+    if role == A11Y_ROLE_ROWGROUP {
+        return "row group";
+    }
+    if role == A11Y_ROLE_TABLIST {
+        return "tab list";
+    }
+    if role == A11Y_ROLE_TREEGRID {
+        return "tree grid";
+    }
+    if role == A11Y_ROLE_GENERIC {
+        return "generic";
+    }
+    if role == A11Y_ROLE_PRESENTATION {
+        return "presentation";
+    }
+    if role == A11Y_ROLE_DEFINITION {
+        return "definition";
+    }
+    if role == A11Y_ROLE_DIRECTORY {
+        return "directory";
     }
     return "";
 }
@@ -529,8 +670,7 @@ fn a11y_describe(tree: &A11yTree, id: Int) -> String {
         if out.len() > 0 {
             out += ", ";
         }
-        out += tree.nodes[id].value.slice(
-            0, tree.nodes[id].value.len());
+        out += a11y_safe_value(tree, id);
     }
     if !tree.nodes[id].enabled {
         out += ", disabled";
@@ -677,7 +817,7 @@ fn a11y_announce(tree: &mut A11yTree, message: &String,
     if assertive {
         level = A11Y_LIVE_ASSERTIVE;
     }
-    tree.announcements.push(message.slice(0, message.len()));
+    tree.announcements.push(a11y_scrub_text(message));
     tree.announcement_levels.push(level);
 }
 fn a11y_announcement_count(tree: &A11yTree) -> Int {
@@ -1695,6 +1835,40 @@ fn a11y_role_name_ar(role: Int) -> String {
     if role == A11Y_ROLE_TABLE { return "جدول"; }
     if role == A11Y_ROLE_COLUMNHEADER { return "عنوان عمود"; }
     if role == A11Y_ROLE_ROWHEADER { return "عنوان صف"; }
+    if role == A11Y_ROLE_COMPLEMENTARY { return "محتوى مكمّل"; }
+    if role == A11Y_ROLE_DOCUMENT { return "مستند"; }
+    if role == A11Y_ROLE_FEED { return "خلاصة"; }
+    if role == A11Y_ROLE_FIGURE { return "شكل"; }
+    if role == A11Y_ROLE_LOG { return "سجل"; }
+    if role == A11Y_ROLE_MARQUEE { return "شريط متحرك"; }
+    if role == A11Y_ROLE_MATH { return "رياضيات"; }
+    if role == A11Y_ROLE_NOTE { return "ملاحظة"; }
+    if role == A11Y_ROLE_SCROLLBAR { return "شريط تمرير"; }
+    if role == A11Y_ROLE_TERM { return "مصطلح"; }
+    if role == A11Y_ROLE_TIMER { return "مؤقّت"; }
+    if role == A11Y_ROLE_TOOLTIP { return "تلميح"; }
+    if role == A11Y_ROLE_APPLICATION { return "تطبيق"; }
+    if role == A11Y_ROLE_BLOCKQUOTE { return "اقتباس"; }
+    if role == A11Y_ROLE_CAPTION { return "تعليق توضيحي"; }
+    if role == A11Y_ROLE_CODE { return "شيفرة"; }
+    if role == A11Y_ROLE_DELETION { return "محذوف"; }
+    if role == A11Y_ROLE_EMPHASIS { return "تأكيد"; }
+    if role == A11Y_ROLE_INSERTION { return "مُدرج"; }
+    if role == A11Y_ROLE_PARAGRAPH { return "فقرة"; }
+    if role == A11Y_ROLE_STRONG { return "قوي"; }
+    if role == A11Y_ROLE_SUBSCRIPT { return "منخفض"; }
+    if role == A11Y_ROLE_SUPERSCRIPT { return "مرتفع"; }
+    if role == A11Y_ROLE_TIME { return "وقت"; }
+    if role == A11Y_ROLE_GRIDCELL { return "خلية شبكة"; }
+    if role == A11Y_ROLE_MENUITEMCHECKBOX { return "عنصر قائمة اختيار"; }
+    if role == A11Y_ROLE_MENUITEMRADIO { return "عنصر قائمة اختيار واحد"; }
+    if role == A11Y_ROLE_ROWGROUP { return "مجموعة صفوف"; }
+    if role == A11Y_ROLE_TABLIST { return "قائمة علامات تبويب"; }
+    if role == A11Y_ROLE_TREEGRID { return "شبكة شجرية"; }
+    if role == A11Y_ROLE_GENERIC { return "عام"; }
+    if role == A11Y_ROLE_PRESENTATION { return "عرضي"; }
+    if role == A11Y_ROLE_DEFINITION { return "تعريف"; }
+    if role == A11Y_ROLE_DIRECTORY { return "دليل"; }
     return "";
 }
 // Screen-reader description in the user's language: Arabic
@@ -1766,8 +1940,7 @@ fn a11y_describe_locale(tree: &A11yTree, id: Int,
         if out.len() > 0 {
             out += "، ";
         }
-        out += tree.nodes[id].value.slice(
-            0, tree.nodes[id].value.len());
+        out += a11y_safe_value(tree, id);
     }
     if !tree.nodes[id].enabled {
         out += "، غير متاح";
@@ -1824,4 +1997,1344 @@ fn a11y_animation_duration(settings: &A11ySettings,
 // 2.5.8 / platform guidance), in milli-points.
 fn a11y_min_touch_target_milli(settings: &A11ySettings) -> Int {
     return a11y_scaled_font_size(settings, 44000);
+}
+
+// ---- closure pass: Accessibility engine (spec ch.18,
+// ---- 19.4, 20.16, 24.3; Mobile 5.5) decision/state layer ----
+// Semantic tree, focus, contrast, audit and announcements
+// live above. This section adds: secret-safe values and
+// announcements, the full state set (expanded/pressed/
+// selected/invalid/required/busy/secure/range/error) as an
+// additive semantics store, voice-control label matching
+// with disambiguation, switch-control scanning, error
+// announcement, focus restoration, and the extended audit
+// (label-in-name, missing role, decorative images, target
+// spacing). Speaking, the OS screen reader and switch
+// hardware are device work; every decision they consume is
+// computed here.
+
+fn a11y_lower_text(s: &String) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b >= 65 && b <= 90 {
+            let bytes: List<Int> = [b + 32];
+            pieces.push(a11y_byte_text(&bytes));
+        } else {
+            pieces.push(s.slice(i, i + 1));
+        }
+        i = i + 1;
+    }
+    return a11y_join_text(pieces);
+}
+fn a11y_byte_text(bytes: &List<Int>) -> String {
+    var out = "";
+    var i = 0;
+    while i < bytes.len() {
+        out += byte_string(bytes[i]);
+        i = i + 1;
+    }
+    return out;
+}
+fn a11y_join_text(pieces: List<String>) -> String {
+    var cur: List<String> = pieces;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + &cur[i + 1]);
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
+fn a11y_contains_text(s: &String, needle: &String) -> Bool {
+    if needle.len() == 0 {
+        return true;
+    }
+    if needle.len() > s.len() {
+        return false;
+    }
+    var i = 0;
+    while i + needle.len() <= s.len() {
+        if s.slice(i, i + needle.len()) == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+// A field whose label says it holds a secret (English or
+// Arabic) must never have its value spoken or exported.
+fn a11y_label_is_secret(label: &String) -> Bool {
+    let k = a11y_lower_text(label);
+    let words: List<String> = [
+        "password", "passcode", "secret", "token",
+        "pin code", "otp", "credential"
+    ];
+    var i = 0;
+    while i < words.len() {
+        if a11y_contains_text(&k, &words[i]) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return a11y_contains_text(label, &"كلمة المرور")
+        || a11y_contains_text(label, &"الرقم السري")
+        || a11y_contains_text(label, &"رمز التحقق");
+}
+// Scrub key=value / key: value secrets and Bearer tokens
+// from free text before it is announced or stored.
+fn a11y_scrub_text(text: &String) -> String {
+    let keys: List<String> = [
+        "password", "passwd", "token", "secret",
+        "api_key", "apikey", "authorization", "otp"
+    ];
+    var out = text.slice(0, text.len());
+    var ki = 0;
+    while ki < keys.len() {
+        let lower = a11y_lower_text(&out);
+        var search_from = 0;
+        var rounds = 0;
+        while rounds < 16 {
+            rounds = rounds + 1;
+            var at = 0 - 1;
+            var i = search_from;
+            while i + keys[ki].len() <= lower.len()
+                && at < 0 {
+                if lower.slice(i, i + keys[ki].len())
+                    == keys[ki] {
+                    at = i;
+                }
+                i = i + 1;
+            }
+            if at < 0 {
+                rounds = 16;
+            } else {
+                var j = at + keys[ki].len();
+                while j < out.len()
+                    && (out.byte_at(j) == 32
+                        || out.byte_at(j) == 9) {
+                    j = j + 1;
+                }
+                if j < out.len()
+                    && (out.byte_at(j) == 61
+                        || out.byte_at(j) == 58) {
+                    j = j + 1;
+                    while j < out.len()
+                        && (out.byte_at(j) == 32
+                            || out.byte_at(j) == 9) {
+                        j = j + 1;
+                    }
+                    var end = j;
+                    while end < out.len()
+                        && out.byte_at(end) != 32
+                        && out.byte_at(end) != 9
+                        && out.byte_at(end) != 44
+                        && out.byte_at(end) != 59 {
+                        end = end + 1;
+                    }
+                    if end > j {
+                        var rebuilt = out.slice(0, j);
+                        rebuilt += "***";
+                        rebuilt += out.slice(end, out.len());
+                        out = rebuilt;
+                        search_from = j + 3;
+                    } else {
+                        search_from = at + keys[ki].len();
+                    }
+                } else {
+                    search_from = at + keys[ki].len();
+                }
+            }
+        }
+        ki = ki + 1;
+    }
+    return out;
+}
+// The value as it may be spoken: masked for secret fields,
+// scrubbed otherwise.
+fn a11y_safe_value(tree: &A11yTree, id: Int) -> String {
+    if !a11y_valid(tree, id) {
+        return "";
+    }
+    if a11y_label_is_secret(&tree.nodes[id].label) {
+        if tree.nodes[id].value.len() == 0 {
+            return "";
+        }
+        return "••••";
+    }
+    return a11y_scrub_text(&tree.nodes[id].value);
+}
+
+// ---- full semantics store (additive) ----
+struct A11ySemantics {
+    node_ids: List<Int>,
+    expanded: List<Int>,
+    pressed: List<Int>,
+    selected: List<Int>,
+    invalid: List<Bool>,
+    required: List<Bool>,
+    busy: List<Bool>,
+    secure: List<Bool>,
+    range_min: List<Int>,
+    range_max: List<Int>,
+    range_now: List<Int>,
+    has_range: List<Bool>,
+    errors: List<String>,
+    described_by: List<Int>
+}
+fn a11y_semantics_new() -> A11ySemantics {
+    return A11ySemantics {
+        node_ids: [], expanded: [], pressed: [],
+        selected: [], invalid: [], required: [],
+        busy: [], secure: [], range_min: [],
+        range_max: [], range_now: [], has_range: [],
+        errors: [], described_by: []
+    };
+}
+fn a11y_semantics_index(sem: &A11ySemantics,
+                        id: Int) -> Int {
+    var i = 0;
+    while i < sem.node_ids.len() {
+        if sem.node_ids[i] == id {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn a11y_semantics_ensure(sem: &mut A11ySemantics,
+                         id: Int) -> Int {
+    let at = a11y_semantics_index(sem, id);
+    if at >= 0 {
+        return at;
+    }
+    sem.node_ids.push(id);
+    sem.expanded.push(0 - 1);
+    sem.pressed.push(0 - 1);
+    sem.selected.push(0 - 1);
+    sem.invalid.push(false);
+    sem.required.push(false);
+    sem.busy.push(false);
+    sem.secure.push(false);
+    sem.range_min.push(0);
+    sem.range_max.push(0);
+    sem.range_now.push(0);
+    sem.has_range.push(false);
+    sem.errors.push("");
+    sem.described_by.push(0 - 1);
+    return sem.node_ids.len() - 1;
+}
+// Tri-state setters: -1 = state not applicable, 0/1 = off/on.
+fn a11y_set_expanded(sem: &mut A11ySemantics, id: Int,
+                     value: Int) -> Unit {
+    let at = a11y_semantics_ensure(sem, id);
+    sem.expanded[at] = value;
+}
+fn a11y_set_pressed(sem: &mut A11ySemantics, id: Int,
+                    value: Int) -> Unit {
+    let at = a11y_semantics_ensure(sem, id);
+    sem.pressed[at] = value;
+}
+fn a11y_set_selected(sem: &mut A11ySemantics, id: Int,
+                     value: Int) -> Unit {
+    let at = a11y_semantics_ensure(sem, id);
+    sem.selected[at] = value;
+}
+fn a11y_set_invalid(sem: &mut A11ySemantics, id: Int,
+                    invalid: Bool, error: &String) -> Unit {
+    let at = a11y_semantics_ensure(sem, id);
+    sem.invalid[at] = invalid;
+    if invalid {
+        sem.errors[at] = a11y_scrub_text(error);
+    } else {
+        sem.errors[at] = "";
+    }
+}
+fn a11y_set_required(sem: &mut A11ySemantics, id: Int,
+                     required: Bool) -> Unit {
+    let at = a11y_semantics_ensure(sem, id);
+    sem.required[at] = required;
+}
+fn a11y_set_busy(sem: &mut A11ySemantics, id: Int,
+                 busy: Bool) -> Unit {
+    let at = a11y_semantics_ensure(sem, id);
+    sem.busy[at] = busy;
+}
+fn a11y_set_secure(sem: &mut A11ySemantics, id: Int,
+                   secure: Bool) -> Unit {
+    let at = a11y_semantics_ensure(sem, id);
+    sem.secure[at] = secure;
+}
+fn a11y_set_range(sem: &mut A11ySemantics, id: Int,
+                  min_value: Int, max_value: Int,
+                  now: Int) -> Bool {
+    if max_value < min_value {
+        return false;
+    }
+    let at = a11y_semantics_ensure(sem, id);
+    sem.range_min[at] = min_value;
+    sem.range_max[at] = max_value;
+    var clamped = now;
+    if clamped < min_value {
+        clamped = min_value;
+    }
+    if clamped > max_value {
+        clamped = max_value;
+    }
+    sem.range_now[at] = clamped;
+    sem.has_range[at] = true;
+    return true;
+}
+fn a11y_set_described_by(sem: &mut A11ySemantics, id: Int,
+                         description_id: Int) -> Unit {
+    let at = a11y_semantics_ensure(sem, id);
+    sem.described_by[at] = description_id;
+}
+// Range position per-mille; -1 when no range / empty span.
+fn a11y_range_milli(sem: &A11ySemantics, id: Int) -> Int {
+    let at = a11y_semantics_index(sem, id);
+    if at < 0 || !sem.has_range[at]
+        || sem.range_max[at] <= sem.range_min[at] {
+        return 0 - 1;
+    }
+    return (sem.range_now[at] - sem.range_min[at]) * 1000
+        / (sem.range_max[at] - sem.range_min[at]);
+}
+// Full spoken description including the semantics store:
+// base description, then required/invalid+error, expanded,
+// pressed, selected, busy, range percent. A secure node's
+// value is masked even when its label does not say so.
+fn a11y_describe_semantic(tree: &A11yTree,
+                          sem: &A11ySemantics,
+                          id: Int) -> String {
+    if !a11y_valid(tree, id) {
+        return "";
+    }
+    let at = a11y_semantics_index(sem, id);
+    var out = "";
+    if at >= 0 && sem.secure[at]
+        && tree.nodes[id].value.len() > 0 {
+        // Rebuild without the value, then add the mask.
+        var label = tree.nodes[id].label.slice(
+            0, tree.nodes[id].label.len());
+        out = label;
+        let role_name = a11y_role_name(tree.nodes[id].role);
+        if role_name.len() > 0 {
+            if out.len() > 0 {
+                out += ", ";
+            }
+            out += role_name.slice(0, role_name.len());
+        }
+        out += ", ••••";
+        if !tree.nodes[id].enabled {
+            out += ", disabled";
+        }
+    } else {
+        out = a11y_describe(tree, id);
+    }
+    if at < 0 {
+        return out.slice(0, out.len());
+    }
+    if sem.required[at] {
+        out += ", required";
+    }
+    if sem.invalid[at] {
+        out += ", invalid";
+        if sem.errors[at].len() > 0 {
+            out += ": ";
+            out += sem.errors[at].slice(
+                0, sem.errors[at].len());
+        }
+    }
+    if sem.expanded[at] == 1 {
+        out += ", expanded";
+    } else if sem.expanded[at] == 0 {
+        out += ", collapsed";
+    }
+    if sem.pressed[at] == 1 {
+        out += ", pressed";
+    } else if sem.pressed[at] == 0 {
+        out += ", not pressed";
+    }
+    if sem.selected[at] == 1 {
+        out += ", selected";
+    } else if sem.selected[at] == 0 {
+        out += ", not selected";
+    }
+    if sem.busy[at] {
+        out += ", busy";
+    }
+    let milli = a11y_range_milli(sem, id);
+    if milli >= 0 {
+        out += ", ";
+        out += a11y_int_to_string(milli / 10);
+        out += " percent";
+    }
+    return out;
+}
+// Announce a field error assertively (Mobile 5.5: announced
+// error states) and mark the field invalid.
+fn a11y_announce_error(tree: &mut A11yTree,
+                       sem: &mut A11ySemantics, id: Int,
+                       error: &String) -> Bool {
+    if !a11y_valid(tree, id) || error.len() == 0 {
+        return false;
+    }
+    a11y_set_invalid(sem, id, true, error);
+    var message = tree.nodes[id].label.slice(
+        0, tree.nodes[id].label.len());
+    if message.len() > 0 {
+        message += ": ";
+    }
+    message += a11y_scrub_text(error);
+    a11y_announce(tree, &message, true);
+    return true;
+}
+
+// ---- voice control (Mobile 5.5) ----
+// Match a spoken command to visible, enabled, interactive
+// nodes by label: exact (case-insensitive) first, then
+// prefix, then substring. All matches come back so the
+// caller can number them for disambiguation.
+fn a11y_voice_matches(tree: &A11yTree,
+                      command: &String) -> List<Int> {
+    let wanted = a11y_lower_text(command);
+    var exact: List<Int> = [];
+    var prefix: List<Int> = [];
+    var substring: List<Int> = [];
+    var i = 0;
+    while i < tree.nodes.len() {
+        let node = &tree.nodes[i];
+        if a11y_role_is_interactive(node.role)
+            && node.enabled
+            && a11y_is_effectively_visible(tree, i)
+            && node.label.len() > 0 {
+            let label = a11y_lower_text(&node.label);
+            if label == wanted {
+                exact.push(i);
+            } else if label.len() > wanted.len()
+                && label.slice(0, wanted.len()) == wanted {
+                prefix.push(i);
+            } else if a11y_contains_text(&label, &wanted) {
+                substring.push(i);
+            }
+        }
+        i = i + 1;
+    }
+    if exact.len() > 0 {
+        return exact;
+    }
+    if prefix.len() > 0 {
+        return prefix;
+    }
+    return substring;
+}
+
+// ---- switch control scanning (Mobile 5.5) ----
+struct A11ySwitchScan {
+    order: List<Int>,
+    index: Int,
+    interval_ms: Int,
+    running: Bool
+}
+fn a11y_switch_scan_new(tree: &A11yTree,
+                        interval_ms: Int) -> A11ySwitchScan {
+    var clamped = interval_ms;
+    if clamped < 200 {
+        clamped = 200;
+    }
+    if clamped > 10000 {
+        clamped = 10000;
+    }
+    return A11ySwitchScan {
+        order: a11y_focus_order(tree),
+        index: 0 - 1,
+        interval_ms: clamped,
+        running: false
+    };
+}
+// Advance the highlight one step (wrapping); returns the
+// highlighted node id or -1 when there is nothing to scan.
+fn a11y_switch_scan_next(scan: &mut A11ySwitchScan) -> Int {
+    if scan.order.len() == 0 {
+        scan.running = false;
+        return 0 - 1;
+    }
+    scan.running = true;
+    scan.index = (scan.index + 1) % scan.order.len();
+    return scan.order[scan.index];
+}
+fn a11y_switch_scan_select(scan: &A11ySwitchScan) -> Int {
+    if scan.index < 0 || scan.index >= scan.order.len() {
+        return 0 - 1;
+    }
+    return scan.order[scan.index];
+}
+
+// ---- focus restoration ----
+// After a dialog/sheet closes, focus returns to the node
+// that opened it when it still exists and is focusable,
+// else to the first focusable node, else nowhere.
+fn a11y_focus_restore(tree: &mut A11yTree,
+                      opener_id: Int) -> Int {
+    if a11y_valid(tree, opener_id)
+        && tree.nodes[opener_id].focusable
+        && tree.nodes[opener_id].enabled
+        && a11y_is_effectively_visible(tree, opener_id) {
+        tree.focused_id = opener_id;
+        return opener_id;
+    }
+    let order = a11y_focus_order(tree);
+    if order.len() > 0 {
+        tree.focused_id = order[0];
+        return order[0];
+    }
+    tree.focused_id = 0 - 1;
+    return 0 - 1;
+}
+
+// ---- extended audit ----
+const A11Y_ISSUE_LABEL_NOT_IN_NAME: Int = 11;
+const A11Y_ISSUE_INTERACTIVE_NO_ROLE: Int = 12;
+const A11Y_ISSUE_IMAGE_NO_ALT: Int = 13;
+const A11Y_ISSUE_TARGET_TOO_CLOSE: Int = 14;
+const A11Y_ISSUE_INVALID_NO_ERROR: Int = 15;
+// Checks beyond a11y_audit: visible text must be contained
+// in the accessible name (WCAG label-in-name, voice control
+// depends on it), a focusable node needs an interactive
+// role, a non-decorative image needs alt text, adjacent
+// targets need spacing, an invalid field needs an error.
+fn a11y_audit_extended(tree: &A11yTree,
+                       sem: &A11ySemantics,
+                       visible_texts: &List<String>)
+    -> List<A11yIssue> {
+    var issues: List<A11yIssue> = [];
+    var i = 0;
+    while i < tree.nodes.len() {
+        let node = &tree.nodes[i];
+        if a11y_is_effectively_visible(tree, i) {
+            if i < visible_texts.len()
+                && visible_texts[i].len() > 0
+                && a11y_role_is_interactive(node.role)
+                && !a11y_contains_text(
+                    &a11y_lower_text(&node.label),
+                    &a11y_lower_text(&visible_texts[i])) {
+                issues.push(A11yIssue {
+                    node_id: i,
+                    code: A11Y_ISSUE_LABEL_NOT_IN_NAME
+                });
+            }
+            if node.focusable && node.enabled
+                && !a11y_role_is_interactive(node.role) {
+                issues.push(A11yIssue {
+                    node_id: i,
+                    code: A11Y_ISSUE_INTERACTIVE_NO_ROLE
+                });
+            }
+            if node.role == A11Y_ROLE_IMAGE
+                && a11y_label_is_blank(&node.label) {
+                issues.push(A11yIssue {
+                    node_id: i,
+                    code: A11Y_ISSUE_IMAGE_NO_ALT
+                });
+            }
+            let at = a11y_semantics_index(sem, i);
+            if at >= 0 && sem.invalid[at]
+                && sem.errors[at].len() == 0 {
+                issues.push(A11yIssue {
+                    node_id: i,
+                    code: A11Y_ISSUE_INVALID_NO_ERROR
+                });
+            }
+            if a11y_role_is_interactive(node.role)
+                && node.w > 0 && node.h > 0 {
+                var j = i + 1;
+                while j < tree.nodes.len() {
+                    let other = &tree.nodes[j];
+                    if a11y_role_is_interactive(other.role)
+                        && other.w > 0 && other.h > 0
+                        && a11y_is_effectively_visible(
+                            tree, j) {
+                        let dx = a11y_abs_int(
+                            node.x - other.x);
+                        let dy = a11y_abs_int(
+                            node.y - other.y);
+                        let overlap_x = dx * 2
+                            < node.w + other.w + 16;
+                        let overlap_y = dy * 2
+                            < node.h + other.h + 16;
+                        if overlap_x && overlap_y {
+                            issues.push(A11yIssue {
+                                node_id: j,
+                                code:
+                                    A11Y_ISSUE_TARGET_TOO_CLOSE
+                            });
+                        }
+                    }
+                    j = j + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return issues;
+}
+
+// ---- closure stage 5: APCA, semantics 2, APG keys ----
+
+// ln(x) for x > 0 by range reduction + atanh series.
+fn a11y_ln(x: Float) -> Float {
+    if x <= 0.0 { return 0.0 - 1.0 / 0.0; }
+    var m = x;
+    var k = 0;
+    while m > 1.4142135623730951 {
+        m = m / 2.0;
+        k = k + 1;
+    }
+    while m < 0.7071067811865476 {
+        m = m * 2.0;
+        k = k - 1;
+    }
+    let t = (m - 1.0) / (m + 1.0);
+    let t2 = t * t;
+    var sum = 0.0;
+    var term = t;
+    var n = 1;
+    while n < 40 {
+        sum = sum + term / toFloat(n);
+        term = term * t2;
+        n = n + 2;
+    }
+    return 2.0 * sum + toFloat(k) * 0.6931471805599453;
+}
+fn a11y_exp(x: Float) -> Float {
+    var k = 0;
+    var r = x;
+    while r > 0.5 {
+        r = r - 0.6931471805599453;
+        k = k + 1;
+    }
+    while r < 0.0 - 0.5 {
+        r = r + 0.6931471805599453;
+        k = k - 1;
+    }
+    var sum = 1.0;
+    var term = 1.0;
+    var n = 1;
+    while n < 30 {
+        term = term * r / toFloat(n);
+        sum = sum + term;
+        n = n + 1;
+    }
+    while k > 0 {
+        sum = sum * 2.0;
+        k = k - 1;
+    }
+    while k < 0 {
+        sum = sum / 2.0;
+        k = k + 1;
+    }
+    return sum;
+}
+fn a11y_powf(x: Float, y: Float) -> Float {
+    if x <= 0.0 { return 0.0; }
+    return a11y_exp(y * a11y_ln(x));
+}
+// APCA-W3 (0.1.9) lightness contrast Lc, per-mille,
+// signed: positive = dark text on light background,
+// negative = light text on dark. |Lc| 75+ is body-text
+// guidance, 60+ large/bold, 45+ large headlines, 30+
+// minimum for meaningful non-text (draft guidance, not
+// a WCAG 2.x requirement).
+fn a11y_apca_luminance(color: Int) -> Float {
+    let r = a11y_pow24(toFloat((color >> 16) & 255)
+        / 255.0);
+    let g = a11y_pow24(toFloat((color >> 8) & 255)
+        / 255.0);
+    let b = a11y_pow24(toFloat(color & 255) / 255.0);
+    return 0.2126729 * r + 0.7151522 * g
+        + 0.0721750 * b;
+}
+fn a11y_apca_clamp_black(y: Float) -> Float {
+    if y < 0.022 {
+        return y + a11y_powf(0.022 - y, 1.414);
+    }
+    return y;
+}
+fn a11y_apca_lc_milli(text_color: Int, bg_color: Int)
+    -> Int {
+    let txt = a11y_apca_clamp_black(
+        a11y_apca_luminance(text_color));
+    let bg = a11y_apca_clamp_black(
+        a11y_apca_luminance(bg_color));
+    let delta = if bg > txt { bg - txt }
+        else { txt - bg };
+    if delta < 0.0005 { return 0; }
+    var lc = 0.0;
+    if bg > txt {
+        // Dark text on light background (BoW).
+        let sapc = (a11y_powf(bg, 0.56)
+            - a11y_powf(txt, 0.57)) * 1.14;
+        if sapc < 0.1 { return 0; }
+        lc = (sapc - 0.027) * 100.0;
+    } else {
+        // Light text on dark background (WoB).
+        let sapc = (a11y_powf(bg, 0.65)
+            - a11y_powf(txt, 0.62)) * 1.14;
+        if sapc > 0.0 - 0.1 { return 0; }
+        lc = (sapc + 0.027) * 100.0;
+    }
+    if lc >= 0.0 {
+        return toInt(lc * 1000.0 + 0.5);
+    }
+    return 0 - toInt((0.0 - lc) * 1000.0 + 0.5);
+}
+// Guidance threshold (not normative): required |Lc|
+// per-mille for a font size / weight.
+fn a11y_apca_required_lc_milli(size_pt_milli: Int,
+        bold: Bool) -> Int {
+    if size_pt_milli >= 24000 { return 45000; }
+    if size_pt_milli >= 18000 { return 60000; }
+    if bold && size_pt_milli >= 14000 { return 60000; }
+    return 75000;
+}
+fn a11y_apca_meets(text_color: Int, bg_color: Int,
+        size_pt_milli: Int, bold: Bool) -> Bool {
+    var lc = a11y_apca_lc_milli(text_color, bg_color);
+    if lc < 0 { lc = 0 - lc; }
+    return lc >= a11y_apca_required_lc_milli(
+        size_pt_milli, bold);
+}
+
+// ---- semantics store 2 (additive; store 1 unchanged) --
+struct A11ySemantics2 {
+    node_ids: List<Int>,
+    current: List<String>,
+    readonly: List<Bool>,
+    modal: List<Bool>,
+    multiline: List<Bool>,
+    orientation: List<String>,
+    sort: List<String>,
+    value_text: List<String>,
+    keyshortcuts: List<String>,
+    roledescription: List<String>,
+    controls: List<Int>,
+    owns: List<Int>,
+    labelled_by: List<Int>,
+    flow_to: List<Int>,
+    aria_hidden: List<Bool>,
+    atomic: List<Bool>,
+    relevant: List<Int>,
+    autocomplete: List<String>,
+    tabindex: List<Int>
+}
+fn a11y_semantics2_new() -> A11ySemantics2 {
+    return A11ySemantics2 {
+        node_ids: [], current: [], readonly: [],
+        modal: [], multiline: [], orientation: [],
+        sort: [], value_text: [], keyshortcuts: [],
+        roledescription: [], controls: [], owns: [],
+        labelled_by: [], flow_to: [],
+        aria_hidden: [], atomic: [], relevant: [],
+        autocomplete: [], tabindex: []
+    };
+}
+fn a11y_semantics2_index(sem: &A11ySemantics2,
+        id: Int) -> Int {
+    var i = 0;
+    while i < sem.node_ids.len() {
+        if sem.node_ids[i] == id { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn a11y_semantics2_ensure(sem: &mut A11ySemantics2,
+        id: Int) -> Int {
+    let at = a11y_semantics2_index(sem, id);
+    if at >= 0 { return at; }
+    sem.node_ids.push(id);
+    sem.current.push("");
+    sem.readonly.push(false);
+    sem.modal.push(false);
+    sem.multiline.push(false);
+    sem.orientation.push("");
+    sem.sort.push("");
+    sem.value_text.push("");
+    sem.keyshortcuts.push("");
+    sem.roledescription.push("");
+    sem.controls.push(0 - 1);
+    sem.owns.push(0 - 1);
+    sem.labelled_by.push(0 - 1);
+    sem.flow_to.push(0 - 1);
+    sem.aria_hidden.push(false);
+    sem.atomic.push(false);
+    sem.relevant.push(7);
+    sem.autocomplete.push("");
+    sem.tabindex.push(0 - 2);
+    return sem.node_ids.len() - 1;
+}
+fn a11y_set_current(sem: &mut A11ySemantics2, id: Int,
+        current: &String) -> Bool {
+    // aria-current tokens; "" clears.
+    if current.len() > 0 && &current != &"page"
+        && &current != &"step"
+        && &current != &"location"
+        && &current != &"date"
+        && &current != &"time"
+        && &current != &"true" {
+        return false;
+    }
+    let at = a11y_semantics2_ensure(sem, id);
+    sem.current[at] = current.slice(0, current.len());
+    return true;
+}
+fn a11y_set_readonly(sem: &mut A11ySemantics2, id: Int,
+        value: Bool) -> Unit {
+    let at = a11y_semantics2_ensure(sem, id);
+    sem.readonly[at] = value;
+}
+fn a11y_set_modal(sem: &mut A11ySemantics2, id: Int,
+        value: Bool) -> Unit {
+    let at = a11y_semantics2_ensure(sem, id);
+    sem.modal[at] = value;
+}
+fn a11y_set_multiline(sem: &mut A11ySemantics2, id: Int,
+        value: Bool) -> Unit {
+    let at = a11y_semantics2_ensure(sem, id);
+    sem.multiline[at] = value;
+}
+fn a11y_set_orientation(sem: &mut A11ySemantics2,
+        id: Int, value: &String) -> Bool {
+    if value.len() > 0 && &value != &"horizontal"
+        && &value != &"vertical" {
+        return false;
+    }
+    let at = a11y_semantics2_ensure(sem, id);
+    sem.orientation[at] = value.slice(0, value.len());
+    return true;
+}
+fn a11y_set_sort(sem: &mut A11ySemantics2, id: Int,
+        value: &String) -> Bool {
+    if value.len() > 0 && &value != &"ascending"
+        && &value != &"descending"
+        && &value != &"other" {
+        return false;
+    }
+    let at = a11y_semantics2_ensure(sem, id);
+    sem.sort[at] = value.slice(0, value.len());
+    return true;
+}
+fn a11y_set_value_text(sem: &mut A11ySemantics2,
+        id: Int, value: &String) -> Unit {
+    let at = a11y_semantics2_ensure(sem, id);
+    sem.value_text[at] = a11y_scrub_text(value);
+}
+fn a11y_set_keyshortcuts(sem: &mut A11ySemantics2,
+        id: Int, value: &String) -> Unit {
+    let at = a11y_semantics2_ensure(sem, id);
+    sem.keyshortcuts[at] = value.slice(0, value.len());
+}
+fn a11y_set_roledescription(sem: &mut A11ySemantics2,
+        id: Int, value: &String) -> Unit {
+    let at = a11y_semantics2_ensure(sem, id);
+    sem.roledescription[at] = value.slice(0,
+        value.len());
+}
+fn a11y_set_controls(sem: &mut A11ySemantics2, id: Int,
+        target: Int) -> Unit {
+    let at = a11y_semantics2_ensure(sem, id);
+    sem.controls[at] = target;
+}
+fn a11y_set_owns(sem: &mut A11ySemantics2, id: Int,
+        target: Int) -> Unit {
+    let at = a11y_semantics2_ensure(sem, id);
+    sem.owns[at] = target;
+}
+fn a11y_set_labelled_by(sem: &mut A11ySemantics2,
+        id: Int, target: Int) -> Unit {
+    let at = a11y_semantics2_ensure(sem, id);
+    sem.labelled_by[at] = target;
+}
+fn a11y_set_flow_to(sem: &mut A11ySemantics2, id: Int,
+        target: Int) -> Unit {
+    let at = a11y_semantics2_ensure(sem, id);
+    sem.flow_to[at] = target;
+}
+fn a11y_set_aria_hidden(sem: &mut A11ySemantics2,
+        id: Int, value: Bool) -> Unit {
+    let at = a11y_semantics2_ensure(sem, id);
+    sem.aria_hidden[at] = value;
+}
+fn a11y_set_atomic(sem: &mut A11ySemantics2, id: Int,
+        value: Bool) -> Unit {
+    let at = a11y_semantics2_ensure(sem, id);
+    sem.atomic[at] = value;
+}
+// relevant mask: 1 additions, 2 removals, 4 text.
+fn a11y_set_relevant(sem: &mut A11ySemantics2, id: Int,
+        mask: Int) -> Unit {
+    let at = a11y_semantics2_ensure(sem, id);
+    sem.relevant[at] = mask & 7;
+}
+fn a11y_set_autocomplete(sem: &mut A11ySemantics2,
+        id: Int, value: &String) -> Unit {
+    let at = a11y_semantics2_ensure(sem, id);
+    sem.autocomplete[at] = value.slice(0, value.len());
+}
+// tabindex: -2 unset (natural), -1 programmatic, 0 in
+// tab order, >0 explicit (audit flags it).
+fn a11y_set_tabindex(sem: &mut A11ySemantics2, id: Int,
+        value: Int) -> Unit {
+    let at = a11y_semantics2_ensure(sem, id);
+    sem.tabindex[at] = value;
+}
+// Accessible-name precedence (simplified accName):
+// labelled-by target's label, then the node's label,
+// then its hint. Secret scrubbing applies.
+fn a11y_accessible_name(tree: &A11yTree,
+        sem: &A11ySemantics2, id: Int) -> String {
+    if !a11y_valid(tree, id) { return ""; }
+    let at = a11y_semantics2_index(sem, id);
+    if at >= 0 && sem.labelled_by[at] >= 0
+        && a11y_valid(tree, sem.labelled_by[at]) {
+        let label = tree.nodes[sem.labelled_by[at]]
+            .label.slice(0, tree.nodes[
+                sem.labelled_by[at]].label.len());
+        if label.len() > 0 {
+            return a11y_scrub_text(&label);
+        }
+    }
+    if tree.nodes[id].label.len() > 0 {
+        return a11y_scrub_text(&tree.nodes[id].label);
+    }
+    return a11y_scrub_text(&tree.nodes[id].hint);
+}
+// Full description with both semantics stores.
+fn a11y_describe_semantic2(tree: &A11yTree,
+        sem: &A11ySemantics, sem2: &A11ySemantics2,
+        id: Int) -> String {
+    var out = a11y_describe_semantic(tree, sem, id);
+    let at = a11y_semantics2_index(sem2, id);
+    if at < 0 { return out.slice(0, out.len()); }
+    if sem2.current[at].len() > 0 {
+        out += ", current ";
+        out += sem2.current[at].slice(0,
+            sem2.current[at].len());
+    }
+    if sem2.readonly[at] { out += ", read only"; }
+    if sem2.modal[at] { out += ", modal"; }
+    if sem2.multiline[at] { out += ", multiline"; }
+    if sem2.sort[at].len() > 0 {
+        out += ", sorted ";
+        out += sem2.sort[at].slice(0,
+            sem2.sort[at].len());
+    }
+    if sem2.value_text[at].len() > 0 {
+        out += ", ";
+        out += sem2.value_text[at].slice(0,
+            sem2.value_text[at].len());
+    }
+    if sem2.keyshortcuts[at].len() > 0 {
+        out += ", shortcut ";
+        out += sem2.keyshortcuts[at].slice(0,
+            sem2.keyshortcuts[at].len());
+    }
+    return out.slice(0, out.len());
+}
+
+// ---- APG keyboard patterns (decision layer) ----
+const A11Y_KEY_NONE: Int = 0;
+const A11Y_KEY_ACTIVATE: Int = 1;
+const A11Y_KEY_NEXT: Int = 2;
+const A11Y_KEY_PREV: Int = 3;
+const A11Y_KEY_FIRST: Int = 4;
+const A11Y_KEY_LAST: Int = 5;
+const A11Y_KEY_CLOSE: Int = 6;
+const A11Y_KEY_EXPAND: Int = 7;
+const A11Y_KEY_COLLAPSE: Int = 8;
+const A11Y_KEY_INCREMENT: Int = 9;
+const A11Y_KEY_DECREMENT: Int = 10;
+const A11Y_KEY_PAGE_UP: Int = 11;
+const A11Y_KEY_PAGE_DOWN: Int = 12;
+const A11Y_KEY_TOGGLE: Int = 13;
+const A11Y_KEY_OPEN: Int = 14;
+// What a key does on a role, per ARIA Authoring
+// Practices. Keys: enter/space/arrowup/arrowdown/
+// arrowleft/arrowright/home/end/pageup/pagedown/escape.
+// RTL flips horizontal arrows.
+fn a11y_key_action(role: Int, key: &String,
+        rtl: Bool) -> Int {
+    let k = a11y_lower_text(key);
+    var horizontal_next = &k == &"arrowright";
+    var horizontal_prev = &k == &"arrowleft";
+    if rtl {
+        horizontal_next = &k == &"arrowleft";
+        horizontal_prev = &k == &"arrowright";
+    }
+    if role == A11Y_ROLE_BUTTON
+        || role == A11Y_ROLE_MENUITEM
+        || role == A11Y_ROLE_MENUITEMCHECKBOX
+        || role == A11Y_ROLE_MENUITEMRADIO {
+        if &k == &"enter" || &k == &"space" {
+            return A11Y_KEY_ACTIVATE;
+        }
+    }
+    if role == A11Y_ROLE_LINK && &k == &"enter" {
+        return A11Y_KEY_ACTIVATE;
+    }
+    if role == A11Y_ROLE_CHECKBOX
+        || role == A11Y_ROLE_SWITCH {
+        if &k == &"space" { return A11Y_KEY_TOGGLE; }
+    }
+    if role == A11Y_ROLE_TAB
+        || role == A11Y_ROLE_RADIO
+        || role == A11Y_ROLE_TOOLBAR {
+        if horizontal_next { return A11Y_KEY_NEXT; }
+        if horizontal_prev { return A11Y_KEY_PREV; }
+        if &k == &"home" { return A11Y_KEY_FIRST; }
+        if &k == &"end" { return A11Y_KEY_LAST; }
+        if role == A11Y_ROLE_TAB
+            && (&k == &"enter" || &k == &"space") {
+            return A11Y_KEY_ACTIVATE;
+        }
+    }
+    if role == A11Y_ROLE_MENU
+        || role == A11Y_ROLE_LISTBOX
+        || role == A11Y_ROLE_OPTION {
+        if &k == &"arrowdown" { return A11Y_KEY_NEXT; }
+        if &k == &"arrowup" { return A11Y_KEY_PREV; }
+        if &k == &"home" { return A11Y_KEY_FIRST; }
+        if &k == &"end" { return A11Y_KEY_LAST; }
+        if &k == &"escape" { return A11Y_KEY_CLOSE; }
+        if role != A11Y_ROLE_MENU
+            && (&k == &"enter" || &k == &"space") {
+            return A11Y_KEY_ACTIVATE;
+        }
+    }
+    if role == A11Y_ROLE_TREEITEM
+        || role == A11Y_ROLE_TREEGRID {
+        if &k == &"arrowdown" { return A11Y_KEY_NEXT; }
+        if &k == &"arrowup" { return A11Y_KEY_PREV; }
+        if horizontal_next { return A11Y_KEY_EXPAND; }
+        if horizontal_prev { return A11Y_KEY_COLLAPSE; }
+        if &k == &"home" { return A11Y_KEY_FIRST; }
+        if &k == &"end" { return A11Y_KEY_LAST; }
+        if &k == &"enter" || &k == &"space" {
+            return A11Y_KEY_ACTIVATE;
+        }
+    }
+    if role == A11Y_ROLE_SLIDER
+        || role == A11Y_ROLE_SPINBUTTON
+        || role == A11Y_ROLE_SCROLLBAR {
+        if &k == &"arrowup" || horizontal_next {
+            return A11Y_KEY_INCREMENT;
+        }
+        if &k == &"arrowdown" || horizontal_prev {
+            return A11Y_KEY_DECREMENT;
+        }
+        if &k == &"pageup" { return A11Y_KEY_PAGE_UP; }
+        if &k == &"pagedown" {
+            return A11Y_KEY_PAGE_DOWN;
+        }
+        if &k == &"home" { return A11Y_KEY_FIRST; }
+        if &k == &"end" { return A11Y_KEY_LAST; }
+    }
+    if role == A11Y_ROLE_COMBOBOX {
+        if &k == &"arrowdown" { return A11Y_KEY_OPEN; }
+        if &k == &"escape" { return A11Y_KEY_CLOSE; }
+        if &k == &"enter" { return A11Y_KEY_ACTIVATE; }
+    }
+    if role == A11Y_ROLE_DIALOG
+        || role == A11Y_ROLE_ALERTDIALOG {
+        if &k == &"escape" { return A11Y_KEY_CLOSE; }
+    }
+    if role == A11Y_ROLE_GRID
+        || role == A11Y_ROLE_GRIDCELL {
+        if &k == &"arrowdown" || horizontal_next {
+            return A11Y_KEY_NEXT;
+        }
+        if &k == &"arrowup" || horizontal_prev {
+            return A11Y_KEY_PREV;
+        }
+        if &k == &"home" { return A11Y_KEY_FIRST; }
+        if &k == &"end" { return A11Y_KEY_LAST; }
+        if &k == &"pageup" { return A11Y_KEY_PAGE_UP; }
+        if &k == &"pagedown" {
+            return A11Y_KEY_PAGE_DOWN;
+        }
+    }
+    return A11Y_KEY_NONE;
+}
+// Roving tabindex for a composite's focusable children:
+// flattened [id, tabindex, id, tabindex, ...] with the
+// active child 0 and the rest -1.
+fn a11y_roving_tabindex(tree: &A11yTree, parent: Int,
+        active_id: Int) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    var active_seen = false;
+    while i < tree.nodes.len() {
+        if tree.nodes[i].parent == parent
+            && tree.nodes[i].focusable
+            && tree.nodes[i].enabled
+            && a11y_is_effectively_visible(tree, i) {
+            out.push(i);
+            if i == active_id {
+                out.push(0);
+                active_seen = true;
+            } else {
+                out.push(0 - 1);
+            }
+        }
+        i = i + 1;
+    }
+    if !active_seen && out.len() >= 2 {
+        out[1] = 0;
+    }
+    return out;
+}
+
+// ---- live-region queue policy ----
+struct A11yLiveQueue {
+    messages: List<String>,
+    levels: List<Int>
+}
+fn a11y_live_queue_new() -> A11yLiveQueue {
+    return A11yLiveQueue { messages: [], levels: [] };
+}
+// Assertive preempts pending polite messages;
+// consecutive duplicates collapse; the queue is capped
+// at 20, dropping the oldest polite first. Secrets are
+// scrubbed before storage.
+fn a11y_live_queue_push(queue: &mut A11yLiveQueue,
+        message: &String, assertive: Bool) -> Unit {
+    let clean = a11y_scrub_text(message);
+    if clean.len() == 0 { return; }
+    let level = if assertive {
+        A11Y_LIVE_ASSERTIVE
+    } else {
+        A11Y_LIVE_POLITE
+    };
+    if queue.messages.len() > 0
+        && &queue.messages[queue.messages.len() - 1]
+            == &clean
+        && queue.levels[queue.levels.len() - 1]
+            == level {
+        return;
+    }
+    if assertive {
+        var i = 0;
+        while i < queue.messages.len() {
+            if queue.levels[i] == A11Y_LIVE_POLITE {
+                queue.messages.remove(i);
+                queue.levels.remove(i);
+            } else {
+                i = i + 1;
+            }
+        }
+    }
+    queue.messages.push(clean);
+    queue.levels.push(level);
+    while queue.messages.len() > 20 {
+        var drop = 0;
+        var i = 0;
+        while i < queue.levels.len() {
+            if queue.levels[i] == A11Y_LIVE_POLITE {
+                drop = i;
+                i = queue.levels.len();
+            } else {
+                i = i + 1;
+            }
+        }
+        queue.messages.remove(drop);
+        queue.levels.remove(drop);
+    }
+}
+fn a11y_live_queue_next(queue: &mut A11yLiveQueue)
+    -> String {
+    if queue.messages.len() == 0 { return ""; }
+    queue.levels.remove(0);
+    return match queue.messages.remove(0) {
+        Some(value) => value,
+        None => ""
+    };
+}
+
+// ---- WCAG 2.2 / text-spacing / reflow decisions ----
+// 2.5.8 Target Size (Minimum) AA: 24x24 CSS px, or
+// spacing such that a 24px circle on the target does
+// not intersect another target (simplified to the
+// caller's spacing measurement).
+fn a11y_target_meets_22(w: Int, h: Int,
+        spacing: Int) -> Bool {
+    if w >= 24 && h >= 24 { return true; }
+    return spacing >= 24;
+}
+// 1.4.12 Text Spacing: line height 1.5x, paragraph
+// spacing 2x, letter spacing 0.12x, word spacing 0.16x
+// font size (all per-mille of font size).
+fn a11y_text_spacing_ok(line_height_milli: Int,
+        paragraph_milli: Int, letter_milli: Int,
+        word_milli: Int) -> Bool {
+    return line_height_milli >= 1500
+        && paragraph_milli >= 2000
+        && letter_milli >= 120
+        && word_milli >= 160;
+}
+// 1.4.10 Reflow: content fits 320 CSS px width at
+// 400% zoom (1280px viewport) without 2D scrolling.
+fn a11y_reflow_ok(content_width_px: Int,
+        viewport_px: Int, zoom_milli: Int) -> Bool {
+    if zoom_milli <= 0 { return false; }
+    let effective = viewport_px * 1000 / zoom_milli;
+    return content_width_px <= effective
+        || effective >= 320;
+}
+
+// ---- stage 5 audit additions ----
+const A11Y_ISSUE_GENERIC_LINK: Int = 16;
+const A11Y_ISSUE_ARIA_HIDDEN_FOCUSABLE: Int = 17;
+const A11Y_ISSUE_POSITIVE_TABINDEX: Int = 18;
+const A11Y_ISSUE_TARGET_22: Int = 19;
+const A11Y_ISSUE_REDUNDANT_ALT: Int = 20;
+const A11Y_ISSUE_EMPTY_HEADING: Int = 21;
+const A11Y_ISSUE_NO_AUTOCOMPLETE: Int = 22;
+fn a11y_label_is_generic_link(label: &String) -> Bool {
+    let lower = a11y_lower_text(
+        &a11y_trim_text(label));
+    return &lower == &"click here"
+        || &lower == &"here"
+        || &lower == &"link"
+        || &lower == &"more"
+        || &lower == &"read more"
+        || &lower == &"اضغط هنا"
+        || &lower == &"هنا"
+        || &lower == &"رابط"
+        || &lower == &"المزيد";
+}
+fn a11y_trim_text(s: &String) -> String {
+    var lo = 0;
+    var hi = s.len();
+    while lo < hi
+        && (s.byte_at(lo) == 32 || s.byte_at(lo) == 9) {
+        lo = lo + 1;
+    }
+    while hi > lo
+        && (s.byte_at(hi - 1) == 32
+            || s.byte_at(hi - 1) == 9) {
+        hi = hi - 1;
+    }
+    return s.slice(lo, hi);
+}
+fn a11y_label_needs_autocomplete(label: &String)
+    -> Bool {
+    let lower = a11y_lower_text(label);
+    return a11y_contains_text(&lower, &"email")
+        || a11y_contains_text(&lower, &"phone")
+        || a11y_contains_text(&lower, &"name")
+        || a11y_contains_text(&lower, &"address")
+        || a11y_contains_text(&lower, &"البريد")
+        || a11y_contains_text(&lower, &"الهاتف")
+        || a11y_contains_text(&lower, &"الاسم")
+        || a11y_contains_text(&lower, &"العنوان");
+}
+fn a11y_audit_stage5(tree: &A11yTree,
+        sem2: &A11ySemantics2) -> List<A11yIssue> {
+    var issues: List<A11yIssue> = [];
+    var i = 0;
+    while i < tree.nodes.len() {
+        let node = &tree.nodes[i];
+        if a11y_is_effectively_visible(tree, i) {
+            if node.role == A11Y_ROLE_LINK
+                && a11y_label_is_generic_link(
+                    &a11y_accessible_name(tree, sem2,
+                        i)) {
+                issues.push(A11yIssue {
+                    node_id: i,
+                    code: A11Y_ISSUE_GENERIC_LINK
+                });
+            }
+            if node.role == A11Y_ROLE_HEADING
+                && a11y_label_is_blank(&node.label) {
+                issues.push(A11yIssue {
+                    node_id: i,
+                    code: A11Y_ISSUE_EMPTY_HEADING
+                });
+            }
+            if node.role == A11Y_ROLE_IMAGE {
+                let lower = a11y_lower_text(&node.label);
+                if a11y_contains_text(&lower,
+                        &"image of")
+                    || a11y_contains_text(&lower,
+                        &"picture of")
+                    || a11y_contains_text(&lower,
+                        &"صورة لـ") {
+                    issues.push(A11yIssue {
+                        node_id: i,
+                        code: A11Y_ISSUE_REDUNDANT_ALT
+                    });
+                }
+            }
+            if a11y_role_is_interactive(node.role)
+                && node.w > 0 && node.h > 0
+                && !a11y_target_meets_22(node.w, node.h,
+                    0) {
+                issues.push(A11yIssue {
+                    node_id: i,
+                    code: A11Y_ISSUE_TARGET_22
+                });
+            }
+            let at = a11y_semantics2_index(sem2, i);
+            if at >= 0 {
+                if sem2.aria_hidden[at]
+                    && node.focusable && node.enabled {
+                    issues.push(A11yIssue {
+                        node_id: i,
+                        code:
+                            A11Y_ISSUE_ARIA_HIDDEN_FOCUSABLE
+                    });
+                }
+                if sem2.tabindex[at] > 0 {
+                    issues.push(A11yIssue {
+                        node_id: i,
+                        code: A11Y_ISSUE_POSITIVE_TABINDEX
+                    });
+                }
+                if (node.role == A11Y_ROLE_TEXTFIELD
+                        || node.role
+                            == A11Y_ROLE_SEARCHBOX)
+                    && a11y_label_needs_autocomplete(
+                        &a11y_accessible_name(tree,
+                            sem2, i))
+                    && sem2.autocomplete[at].len() == 0 {
+                    issues.push(A11yIssue {
+                        node_id: i,
+                        code: A11Y_ISSUE_NO_AUTOCOMPLETE
+                    });
+                }
+            } else if (node.role == A11Y_ROLE_TEXTFIELD
+                    || node.role == A11Y_ROLE_SEARCHBOX)
+                && a11y_label_needs_autocomplete(
+                    &a11y_accessible_name(tree, sem2,
+                        i)) {
+                issues.push(A11yIssue {
+                    node_id: i,
+                    code: A11Y_ISSUE_NO_AUTOCOMPLETE
+                });
+            }
+        }
+        i = i + 1;
+    }
+    return issues;
 }

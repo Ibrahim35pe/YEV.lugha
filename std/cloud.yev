@@ -33,7 +33,8 @@ struct CloudClient {
     max_retries: Int,
     backoff_ms: Int,
     requests: Int,
-    retries: Int
+    retries: Int,
+    timeout_ms: Int
 }
 struct CloudResponse {
     ok: Bool,
@@ -64,7 +65,7 @@ fn cloud_client_new(host: &String, port: Int) -> CloudClient {
         host: cloud_copy(host), port: port, base_path: "",
         api_key: "", secret: "",
         max_retries: 2, backoff_ms: 50,
-        requests: 0, retries: 0
+        requests: 0, retries: 0, timeout_ms: 30000
     };
 }
 // Configure credentials and retry policy. max_retries is clamped
@@ -616,6 +617,10 @@ fn cloud_attempt(client: &CloudClient, method: &String,
             error: "connect failed", attempts: 1
         };
     }
+    if client.timeout_ms > 0 {
+        tcp_set_timeout(fd, client.timeout_ms);
+    }
+    let started_ms = time_ms();
     let request = cloud_build_request(client, method, path, body,
                                       time_ms());
     if !tcp_send(fd, &request) {
@@ -644,9 +649,14 @@ fn cloud_attempt(client: &CloudClient, method: &String,
     }
     tcp_close(fd);
     if raw.len() == 0 {
+        var empty_error = "empty response";
+        if client.timeout_ms > 0
+            && time_ms() - started_ms >= client.timeout_ms - 50 {
+            empty_error = "timed out waiting for response";
+        }
         return CloudResponse {
             ok: false, status: 0, body: "",
-            error: "empty response", attempts: 1
+            error: empty_error, attempts: 1
         };
     }
     let status = cloud_response_status(&raw);
@@ -1022,6 +1032,10 @@ fn cloud_attempt_ex(client: &CloudClient, method: &String,
             header_names: [], header_values: []
         };
     }
+    if client.timeout_ms > 0 {
+        tcp_set_timeout(fd, client.timeout_ms);
+    }
+    let started_ms = time_ms();
     var request = cloud_build_request(client, method, path, body,
                                       time_ms());
     // Insert caller headers + content type before the blank
@@ -1082,8 +1096,13 @@ fn cloud_attempt_ex(client: &CloudClient, method: &String,
     }
     tcp_close(fd);
     if raw.len() == 0 {
+        var empty_error = "empty response";
+        if client.timeout_ms > 0
+            && time_ms() - started_ms >= client.timeout_ms - 50 {
+            empty_error = "timed out waiting for response";
+        }
         return CloudAttemptEx {
-            status: 0, body: "", error: "empty response",
+            status: 0, body: "", error: empty_error,
             header_names: [], header_values: []
         };
     }
@@ -1193,8 +1212,9 @@ fn cloud_request_full(client: &mut CloudClient, method: &String,
             while hi < hop.header_names.len() {
                 if http_ascii_ieq(&hop.header_names[hi],
                                   &"Retry-After") {
-                    let ra = cloud_retry_after_ms(
-                        &hop.header_values[hi]);
+                    let ra = cloud_retry_after_ms_at(
+                        &hop.header_values[hi],
+                        time_ms() / 1000);
                     if ra > wait { wait = ra; }
                 }
                 hi = hi + 1;
@@ -1539,4 +1559,459 @@ fn cloud_signature_fresh_valid(secret: &String,
     if skew > window_ms { return false; }
     return cloud_signature_valid(secret, method, path, timestamp,
                                  body, signature);
+}
+
+// ---- closure stage 8: timeout, Retry-After date, SigV4, JSON path ----
+// Socket timeout: tcp_set_timeout exists in the runtime now, so a
+// peer that accepts and never answers no longer blocks forever.
+// Default 30000 ms; 0 disables (explicit opt-out only).
+fn cloud_set_timeout(client: &mut CloudClient,
+                     timeout_ms: Int) -> Unit {
+    var value = timeout_ms;
+    if value < 0 { value = 0; }
+    if value > 600000 { value = 600000; }
+    client.timeout_ms = value;
+}
+// Days since 1970-01-01 for a civil date (Howard Hinnant's
+// algorithm); exact for the full HTTP-date year range.
+fn cloud_days_from_civil(year: Int, month: Int, day: Int) -> Int {
+    var y = year;
+    if month <= 2 { y = y - 1; }
+    var era = y;
+    if era >= 0 { era = era / 400; }
+    else { era = (era - 399) / 400; }
+    let yoe = y - era * 400;
+    var mp = month;
+    if mp > 2 { mp = mp - 3; } else { mp = mp + 9; }
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+fn cloud_month_number(name: &String) -> Int {
+    let months = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    var i = 0;
+    while i < 12 {
+        if months.slice(i * 3, i * 3 + 3) == name {
+            return i + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+fn cloud_parse_fixed_uint(text: &String, from: Int,
+                          count: Int) -> Int {
+    if from < 0 || from + count > text.len() { return 0 - 1; }
+    var value = 0;
+    var i = 0;
+    while i < count {
+        let b = text.byte_at(from + i);
+        if b < 48 || b > 57 { return 0 - 1; }
+        value = value * 10 + (b - 48);
+        i = i + 1;
+    }
+    return value;
+}
+// IMF-fixdate ("Wed, 21 Oct 2015 07:28:00 GMT", RFC 9110
+// 5.6.7) to epoch seconds; -1 when malformed. The weekday name
+// is checked for shape, not against the date (recipients must
+// not reject on weekday mismatch alone).
+fn cloud_parse_http_date(value: &String) -> Int {
+    // "Www, DD Mmm YYYY HH:MM:SS GMT" is exactly 29 bytes.
+    if value.len() != 29 { return 0 - 1; }
+    if value.slice(3, 5) != ", " || value.byte_at(7) != 32
+        || value.byte_at(11) != 32 || value.byte_at(16) != 32
+        || value.byte_at(19) != 58 || value.byte_at(22) != 58
+        || value.slice(25, 29) != " GMT" {
+        return 0 - 1;
+    }
+    let day = cloud_parse_fixed_uint(value, 5, 2);
+    let month = cloud_month_number(&value.slice(8, 11));
+    let year = cloud_parse_fixed_uint(value, 12, 4);
+    let hour = cloud_parse_fixed_uint(value, 17, 2);
+    let minute = cloud_parse_fixed_uint(value, 20, 2);
+    let second = cloud_parse_fixed_uint(value, 23, 2);
+    if day < 1 || day > 31 || month < 1 || year < 1970
+        || year > 9999 || hour < 0 || hour > 23
+        || minute < 0 || minute > 59
+        || second < 0 || second > 60 {
+        return 0 - 1;
+    }
+    var sec = second;
+    if sec > 59 { sec = 59; }
+    return cloud_days_from_civil(year, month, day) * 86400
+        + hour * 3600 + minute * 60 + sec;
+}
+// Retry-After in either form (delay-seconds or HTTP-date),
+// as ms from now_s, capped at 60000; -1 when invalid. A date
+// in the past means retry now (0), never a negative sleep.
+fn cloud_retry_after_ms_at(value: &String, now_s: Int) -> Int {
+    let seconds_form = cloud_retry_after_ms(value);
+    if seconds_form >= 0 { return seconds_form; }
+    let at = cloud_parse_http_date(value);
+    if at < 0 { return 0 - 1; }
+    var wait_s = at - now_s;
+    if wait_s < 0 { wait_s = 0; }
+    if wait_s > 60 { wait_s = 60; }
+    return wait_s * 1000;
+}
+
+// AWS Signature Version 4 (the deepen8 cloud remainder): real
+// canonical request + derived-key HMAC chain, verifiable
+// against AWS's published test vector. Signed headers are
+// host;x-amz-date (plus content-type when given); the
+// caller sends exactly those plus the
+// returned Authorization value.
+fn cloud_hmac_sha256_bytes(key: &List<Int>,
+                           message: &String) -> List<Int> {
+    var padded: List<Int> = [];
+    var i = 0;
+    if key.len() > 64 {
+        var key_text = "";
+        while i < key.len() {
+            key_text += byte_string(key[i]);
+            i = i + 1;
+        }
+        padded = sha256_digest(&key_text);
+    } else {
+        while i < key.len() {
+            padded.push(key[i]);
+            i = i + 1;
+        }
+    }
+    while padded.len() < 64 { padded.push(0); }
+    var inner = "";
+    var outer = "";
+    i = 0;
+    while i < 64 {
+        inner += byte_string(padded[i] ^ 54);
+        outer += byte_string(padded[i] ^ 92);
+        i = i + 1;
+    }
+    inner += message;
+    let inner_digest = sha256_digest(&inner);
+    i = 0;
+    while i < inner_digest.len() {
+        outer += byte_string(inner_digest[i]);
+        i = i + 1;
+    }
+    return sha256_digest(&outer);
+}
+fn cloud_string_bytes(s: &String) -> List<Int> {
+    var bytes: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        bytes.push(s.byte_at(i));
+        i = i + 1;
+    }
+    return bytes;
+}
+// SigV4 UriEncode: unreserved A-Za-z0-9-_.~ pass, '/' passes
+// only in the path form; everything else %XX uppercase.
+fn cloud_sigv4_uri_encode(s: &String, keep_slash: Bool) -> String {
+    let hex = "0123456789ABCDEF";
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        let unreserved = (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+            || b == 45 || b == 95 || b == 46 || b == 126
+            || (keep_slash && b == 47);
+        if unreserved {
+            out += byte_string(b);
+        } else {
+            out += "%";
+            out += hex.slice(b / 16, b / 16 + 1);
+            out += hex.slice(b % 16, b % 16 + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn cloud_sigv4_canonical_query(query: &String) -> String {
+    if query.len() == 0 { return ""; }
+    var pairs: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= query.len() {
+        if i == query.len() || query.byte_at(i) == 38 {
+            let pair = query.slice(start, i);
+            if pair.len() > 0 {
+                var eq = 0;
+                while eq < pair.len() && pair.byte_at(eq) != 61 {
+                    eq = eq + 1;
+                }
+                var name = cloud_copy(&pair);
+                var value = "";
+                if eq < pair.len() {
+                    name = pair.slice(0, eq);
+                    value = pair.slice(eq + 1, pair.len());
+                }
+                pairs.push(
+                    cloud_sigv4_uri_encode(&name, false) + "="
+                    + cloud_sigv4_uri_encode(&value, false));
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    // Sort encoded pairs bytewise (insertion sort; query strings
+    // are short and stability does not matter after encoding).
+    i = 1;
+    while i < pairs.len() {
+        var j = i;
+        while j > 0 && pairs[j] < pairs[j - 1] {
+            let tmp = cloud_copy(&pairs[j - 1]);
+            pairs[j - 1] = cloud_copy(&pairs[j]);
+            pairs[j] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    var out = "";
+    i = 0;
+    while i < pairs.len() {
+        if i > 0 { out += "&"; }
+        out += &pairs[i];
+        i = i + 1;
+    }
+    return out;
+}
+fn cloud_sigv4_authorization(secret: &String,
+                             access_key: &String,
+                             region: &String,
+                             service: &String,
+                             method: &String,
+                             host: &String,
+                             path: &String,
+                             query: &String,
+                             payload: &String,
+                             amz_date: &String,
+                             date_stamp: &String,
+                             content_type: &String) -> String {
+    var canonical_path = cloud_sigv4_uri_encode(path, true);
+    if canonical_path.len() == 0 { canonical_path = "/"; }
+    var canonical_headers = "";
+    var signed_headers = "host;x-amz-date";
+    if content_type.len() > 0 {
+        canonical_headers += "content-type:";
+        canonical_headers += content_type;
+        canonical_headers += "\n";
+        signed_headers = "content-type;host;x-amz-date";
+    }
+    canonical_headers += "host:";
+    canonical_headers += cloud_lower_ascii(host);
+    canonical_headers += "\nx-amz-date:";
+    canonical_headers += amz_date;
+    canonical_headers += "\n";
+    let canonical = cloud_copy(method) + "\n" + canonical_path
+        + "\n" + cloud_sigv4_canonical_query(query)
+        + "\n" + canonical_headers
+        + "\n" + signed_headers + "\n" + sha256_hex(payload);
+    let scope = cloud_copy(date_stamp) + "/" + region + "/"
+        + service + "/aws4_request";
+    let string_to_sign = "AWS4-HMAC-SHA256\n" + amz_date + "\n"
+        + scope + "\n" + sha256_hex(&canonical);
+    var k = cloud_hmac_sha256_bytes(
+        &cloud_string_bytes(&("AWS4" + secret)), date_stamp);
+    k = cloud_hmac_sha256_bytes(&k, region);
+    k = cloud_hmac_sha256_bytes(&k, service);
+    k = cloud_hmac_sha256_bytes(&k, &"aws4_request");
+    let signature = cloud_hex_bytes(
+        &cloud_hmac_sha256_bytes(&k, &string_to_sign));
+    return "AWS4-HMAC-SHA256 Credential=" + access_key + "/"
+        + scope + ", SignedHeaders=" + signed_headers
+        + ", Signature=" + signature;
+}
+
+// Nested JSON access (flat-field access was the deepen8 limit):
+// dotted path "a.b.0.c" over objects/arrays. String values come
+// back unescaped; other values as their raw JSON text. A missing
+// key, wrong container kind or malformed JSON is found=false,
+// never a guessed value.
+struct CloudJsonSpan {
+    found: Bool,
+    start: Int,
+    end: Int
+}
+fn cloud_json_skip_ws(s: &String, from: Int) -> Int {
+    var i = from;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            i = i + 1;
+        } else {
+            return i;
+        }
+    }
+    return i;
+}
+fn cloud_json_string_end(s: &String, from: Int) -> Int {
+    var i = from + 1;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 92 { i = i + 2; }
+        else if b == 34 { return i + 1; }
+        else { i = i + 1; }
+    }
+    return 0 - 1;
+}
+fn cloud_json_value_end(s: &String, from: Int) -> Int {
+    let start = cloud_json_skip_ws(s, from);
+    if start >= s.len() { return 0 - 1; }
+    let b = s.byte_at(start);
+    if b == 34 { return cloud_json_string_end(s, start); }
+    if b == 123 || b == 91 {
+        var depth = 0;
+        var i = start;
+        while i < s.len() {
+            let c = s.byte_at(i);
+            if c == 34 {
+                let end = cloud_json_string_end(s, i);
+                if end < 0 { return 0 - 1; }
+                i = end;
+            } else if c == 123 || c == 91 {
+                depth = depth + 1;
+                i = i + 1;
+            } else if c == 125 || c == 93 {
+                depth = depth - 1;
+                i = i + 1;
+                if depth == 0 { return i; }
+                if depth < 0 { return 0 - 1; }
+            } else {
+                i = i + 1;
+            }
+        }
+        return 0 - 1;
+    }
+    var i = start;
+    while i < s.len() {
+        let c = s.byte_at(i);
+        if c == 44 || c == 125 || c == 93 || c == 32
+            || c == 9 || c == 10 || c == 13 {
+            return i;
+        }
+        i = i + 1;
+    }
+    return i;
+}
+fn cloud_json_member_span(s: &String, obj_start: Int,
+                          key: &String) -> CloudJsonSpan {
+    let missing = CloudJsonSpan { found: false, start: 0, end: 0 };
+    var i = cloud_json_skip_ws(s, obj_start);
+    if i >= s.len() || s.byte_at(i) != 123 { return missing; }
+    i = i + 1;
+    loop {
+        i = cloud_json_skip_ws(s, i);
+        if i >= s.len() || s.byte_at(i) == 125 { return missing; }
+        if s.byte_at(i) != 34 { return missing; }
+        let key_end = cloud_json_string_end(s, i);
+        if key_end < 0 { return missing; }
+        let raw_key = s.slice(i, key_end);
+        let decoded = cloud_json_string_field(
+            &("{\"k\":" + raw_key + "}"), &"k");
+        i = cloud_json_skip_ws(s, key_end);
+        if i >= s.len() || s.byte_at(i) != 58 { return missing; }
+        let value_start = cloud_json_skip_ws(s, i + 1);
+        let value_end = cloud_json_value_end(s, value_start);
+        if value_end < 0 { return missing; }
+        if decoded.found && decoded.value == key {
+            return CloudJsonSpan {
+                found: true, start: value_start, end: value_end
+            };
+        }
+        i = cloud_json_skip_ws(s, value_end);
+        if i < s.len() && s.byte_at(i) == 44 {
+            i = i + 1;
+        } else {
+            return missing;
+        }
+    }
+    return missing;
+}
+fn cloud_json_element_span(s: &String, arr_start: Int,
+                           index: Int) -> CloudJsonSpan {
+    let missing = CloudJsonSpan { found: false, start: 0, end: 0 };
+    var i = cloud_json_skip_ws(s, arr_start);
+    if i >= s.len() || s.byte_at(i) != 91 || index < 0 {
+        return missing;
+    }
+    i = i + 1;
+    var at = 0;
+    loop {
+        i = cloud_json_skip_ws(s, i);
+        if i >= s.len() || s.byte_at(i) == 93 { return missing; }
+        let value_end = cloud_json_value_end(s, i);
+        if value_end < 0 { return missing; }
+        if at == index {
+            return CloudJsonSpan {
+                found: true, start: i, end: value_end
+            };
+        }
+        at = at + 1;
+        i = cloud_json_skip_ws(s, value_end);
+        if i < s.len() && s.byte_at(i) == 44 {
+            i = i + 1;
+        } else {
+            return missing;
+        }
+    }
+    return missing;
+}
+fn cloud_json_path_span(body: &String,
+                        path: &String) -> CloudJsonSpan {
+    let missing = CloudJsonSpan { found: false, start: 0, end: 0 };
+    if path.len() == 0 { return missing; }
+    var span = CloudJsonSpan {
+        found: true,
+        start: cloud_json_skip_ws(body, 0),
+        end: cloud_json_value_end(body, 0)
+    };
+    if span.end < 0 { return missing; }
+    var seg_start = 0;
+    var i = 0;
+    while i <= path.len() {
+        if i == path.len() || path.byte_at(i) == 46 {
+            let segment = path.slice(seg_start, i);
+            if segment.len() == 0 { return missing; }
+            let at = cloud_json_skip_ws(body, span.start);
+            if at < body.len() && body.byte_at(at) == 123 {
+                span = cloud_json_member_span(body, at, &segment);
+            } else if at < body.len() && body.byte_at(at) == 91 {
+                let index = cloud_parse_fixed_uint(
+                    &segment, 0, segment.len());
+                if index < 0 { return missing; }
+                span = cloud_json_element_span(body, at, index);
+            } else {
+                return missing;
+            }
+            if !span.found { return missing; }
+            seg_start = i + 1;
+        }
+        i = i + 1;
+    }
+    return span;
+}
+fn cloud_json_path_text(body: &String,
+                        path: &String) -> CloudJsonString {
+    let span = cloud_json_path_span(body, path);
+    if !span.found {
+        return CloudJsonString { found: false, value: "" };
+    }
+    let raw = body.slice(span.start, span.end);
+    if raw.len() > 0 && raw.byte_at(0) == 34 {
+        return cloud_json_string_field(
+            &("{\"k\":" + raw + "}"), &"k");
+    }
+    return CloudJsonString { found: true, value: raw };
+}
+fn cloud_json_path_int(body: &String,
+                       path: &String) -> CloudJsonInt {
+    let span = cloud_json_path_span(body, path);
+    if !span.found {
+        return CloudJsonInt { found: false, value: 0 };
+    }
+    return cloud_json_int_field(
+        &("{\"k\":" + body.slice(span.start, span.end) + "}"),
+        &"k");
 }

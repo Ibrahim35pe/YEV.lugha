@@ -1,6 +1,8 @@
 // YEV standard library: collections (written in YEV).
 // Simple linear-scan structures over List: correct and dependency-free,
-// O(n) lookup. No generics in Stage 0, so each element type is spelled out.
+// O(n) lookup. The spelled-out element-type maps below predate generics;
+// the generic Map<K, V> / Set<T> / Seq<T> catalogue surface (spec 20.3)
+// is further down this file (see docs/closure-collections.md).
 
 // ---------- StrIntMap: String -> Int ----------
 struct StrIntMap {
@@ -3081,5 +3083,282 @@ fn seq_for_each<T>(src: Seq<T>, f: fn(&T) -> Unit) -> Unit {
             Some(v) => { f(&v); },
             None => { done = true; }
         };
+    }
+}
+
+// ---- Closure stage 1: Set, Range, Slice, Vector,
+// StringView, Buffer, and Map/Set methods (spec ch. 7).
+// Slice/StringView are owned snapshots (a borrowed view
+// cannot be stored under YEV ownership); they carry the
+// window semantics without aliasing the source.
+
+struct Set<T> {
+    items: List<T>
+}
+
+impl Set {
+    fn new() -> Set<T> {
+        return Set { items: [] };
+    }
+    fn len(self: &Self) -> Int {
+        return self.items.len();
+    }
+    fn is_empty(self: &Self) -> Bool {
+        return self.items.len() == 0;
+    }
+    fn contains(self: &Self, value: &T) -> Bool {
+        var i = 0;
+        while i < self.items.len() {
+            if self.items[i] == value {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+    // Insert; true when newly added.
+    fn add(self: &mut Self, value: T) -> Bool {
+        if self.contains(&value) {
+            return false;
+        }
+        self.items.push(value);
+        return true;
+    }
+    fn remove(self: &mut Self, value: &T) -> Bool {
+        var out: List<T> = [];
+        var found = false;
+        var i = 0;
+        while i < self.items.len() {
+            if self.items[i] == value {
+                found = true;
+            } else {
+                out.push(self.items[i]);
+            }
+            i = i + 1;
+        }
+        self.items = out;
+        return found;
+    }
+    fn to_list(self: &Self) -> List<T> {
+        var out: List<T> = [];
+        var i = 0;
+        while i < self.items.len() {
+            out.push(self.items[i]);
+            i = i + 1;
+        }
+        return out;
+    }
+}
+
+impl Map {
+    fn new() -> Map<K, V> {
+        return Map { keys: [], values: [] };
+    }
+    fn len(self: &Self) -> Int {
+        return self.keys.len();
+    }
+    fn is_empty(self: &Self) -> Bool {
+        return self.keys.len() == 0;
+    }
+    fn get(self: &Self, key: &K) -> Option<V> {
+        return gmap_get(self, key);
+    }
+    fn put(self: &mut Self, key: K, value: V) -> Bool {
+        return gmap_put(self, key, value);
+    }
+    fn has(self: &Self, key: &K) -> Bool {
+        return gmap_has(self, key);
+    }
+    fn remove(self: &mut Self, key: &K) -> Bool {
+        return gmap_remove(self, key);
+    }
+}
+
+// Half-open integer range [start, end) as a value.
+struct Range {
+    start: Int,
+    end: Int
+}
+
+impl Range {
+    fn new(start: Int, end: Int) -> Range {
+        return Range { start: start, end: end };
+    }
+    fn len(self: &Self) -> Int {
+        if self.end > self.start {
+            return self.end - self.start;
+        }
+        return 0;
+    }
+    fn is_empty(self: &Self) -> Bool {
+        return self.len() == 0;
+    }
+    fn contains(self: &Self, value: Int) -> Bool {
+        return value >= self.start && value < self.end;
+    }
+    fn to_list(self: &Self) -> List<Int> {
+        var out: List<Int> = [];
+        var i = self.start;
+        while i < self.end {
+            out.push(i);
+            i = i + 1;
+        }
+        return out;
+    }
+}
+
+// Owned window over a list snapshot.
+struct Slice<T> {
+    items: List<T>,
+    start: Int,
+    length: Int
+}
+
+impl Slice {
+    fn of(items: List<T>, start: Int, length: Int) -> Slice<T> {
+        var s = start;
+        var n = length;
+        if s < 0 {
+            s = 0;
+        }
+        if s > items.len() {
+            s = items.len();
+        }
+        if n < 0 {
+            n = 0;
+        }
+        if s + n > items.len() {
+            n = items.len() - s;
+        }
+        return Slice { items: items, start: s, length: n };
+    }
+    fn len(self: &Self) -> Int {
+        return self.length;
+    }
+    fn is_empty(self: &Self) -> Bool {
+        return self.length == 0;
+    }
+    fn get(self: &Self, index: Int) -> Option<T> {
+        if index < 0 || index >= self.length {
+            return Option::None;
+        }
+        return Option::Some(self.items[self.start + index]);
+    }
+    fn to_list(self: &Self) -> List<T> {
+        var out: List<T> = [];
+        var i = 0;
+        while i < self.length {
+            out.push(self.items[self.start + i]);
+            i = i + 1;
+        }
+        return out;
+    }
+}
+
+// Growable vector wrapper (List is the primitive; Vector
+// is the spec-named container with capacity bookkeeping).
+struct Vector<T> {
+    items: List<T>,
+    capacity: Int
+}
+
+impl Vector {
+    fn new() -> Vector<T> {
+        return Vector { items: [], capacity: 0 };
+    }
+    fn len(self: &Self) -> Int {
+        return self.items.len();
+    }
+    fn is_empty(self: &Self) -> Bool {
+        return self.items.len() == 0;
+    }
+    fn push(self: &mut Self, value: T) -> Unit {
+        self.items.push(value);
+        if self.capacity < self.items.len() {
+            self.capacity = self.items.len() * 2;
+        }
+    }
+    fn pop(self: &mut Self) -> Option<T> {
+        return self.items.pop();
+    }
+    fn get(self: &Self, index: Int) -> Option<T> {
+        return self.items.get(index);
+    }
+    fn to_list(self: &Self) -> List<T> {
+        var out: List<T> = [];
+        var i = 0;
+        while i < self.items.len() {
+            out.push(self.items[i]);
+            i = i + 1;
+        }
+        return out;
+    }
+}
+
+// Owned string window snapshot.
+struct StringView {
+    text: String,
+    start: Int,
+    length: Int
+}
+
+impl StringView {
+    fn of(text: String, start: Int, length: Int) -> StringView {
+        var s = start;
+        var n = length;
+        if s < 0 {
+            s = 0;
+        }
+        if s > text.len() {
+            s = text.len();
+        }
+        if n < 0 {
+            n = 0;
+        }
+        if s + n > text.len() {
+            n = text.len() - s;
+        }
+        return StringView { text: text, start: s, length: n };
+    }
+    fn len(self: &Self) -> Int {
+        return self.length;
+    }
+    fn is_empty(self: &Self) -> Bool {
+        return self.length == 0;
+    }
+    fn to_string(self: &Self) -> String {
+        return self.text.slice(self.start, self.start + self.length);
+    }
+}
+
+// Byte buffer (bytes are Int values 0..=255).
+struct Buffer {
+    bytes: List<Int>
+}
+
+impl Buffer {
+    fn new() -> Buffer {
+        return Buffer { bytes: [] };
+    }
+    fn len(self: &Self) -> Int {
+        return self.bytes.len();
+    }
+    fn is_empty(self: &Self) -> Bool {
+        return self.bytes.len() == 0;
+    }
+    fn push(self: &mut Self, byte: Int) -> Unit {
+        self.bytes.push(byte & 255);
+    }
+    fn get(self: &Self, index: Int) -> Option<Int> {
+        return self.bytes.get(index);
+    }
+    fn to_list(self: &Self) -> List<Int> {
+        var out: List<Int> = [];
+        var i = 0;
+        while i < self.bytes.len() {
+            out.push(self.bytes[i]);
+            i = i + 1;
+        }
+        return out;
     }
 }

@@ -55,6 +55,10 @@ pub struct OptStats {
     pub unreachable: usize,
     pub dead_stores: usize,
     pub dead_insts: usize,
+    pub devirtualized: usize,
+    pub escape_stacked: usize,
+    pub unrolled: usize,
+    pub vectorized: usize,
 }
 
 impl OptStats {
@@ -69,6 +73,10 @@ impl OptStats {
             + self.unreachable
             + self.dead_stores
             + self.dead_insts
+            + self.devirtualized
+            + self.escape_stacked
+            + self.unrolled
+            + self.vectorized
     }
 }
 
@@ -78,7 +86,8 @@ impl std::fmt::Display for OptStats {
             f,
             "inlined={} dead_fns={} folded={} algebraic={} cse={} \
              local_prop={} branches={} unreachable={} dead_stores={} \
-             dead_insts={}",
+             dead_insts={} devirtualized={} escape_stacked={} \
+             unrolled={} vectorized={}",
             self.inlined,
             self.dead_fns,
             self.folded,
@@ -88,7 +97,11 @@ impl std::fmt::Display for OptStats {
             self.branches,
             self.unreachable,
             self.dead_stores,
-            self.dead_insts
+            self.dead_insts,
+            self.devirtualized,
+            self.escape_stacked,
+            self.unrolled,
+            self.vectorized
         )
     }
 }
@@ -97,18 +110,99 @@ const MAX_INLINE_INSTS: usize = 40;
 const MAX_CALLER_INSTS: usize = 3000;
 const MAX_INLINES: usize = 256;
 
+/// `tailrec` self tail calls become a loop (constant
+/// stack). Only for scalar parameters and bodies with no
+/// drops to run per iteration; other tailrec functions
+/// keep real calls (the checker still enforces tail
+/// position). Runs with or without `--opt`.
+pub fn eliminate_tail_calls(module: &mut YirModule) -> usize {
+    let mut done = 0;
+    for f in &mut module.fns {
+        if !f.tailrec
+            || f.params.iter().any(|(_, t)| !is_scalar(t))
+            || f.insts.iter().any(|i| matches!(i, Inst::DropLocal(..)))
+        {
+            continue;
+        }
+        let mut sites: Vec<usize> = Vec::new();
+        for i in 0..f.insts.len().saturating_sub(1) {
+            if let Inst::Call(t, name, args, _, _) = &f.insts[i] {
+                if *name == f.name
+                    && args.len() == f.params.len()
+                    && matches!(&f.insts[i + 1], Inst::Ret(Some(r), _) if r == t)
+                {
+                    sites.push(i);
+                }
+            }
+        }
+        if sites.is_empty() {
+            continue;
+        }
+        let entry = format!("tailrec_entry_{}", f.name.replace('$', "_"));
+        // Replace from the end so indices stay valid.
+        for i in sites.iter().rev() {
+            let Inst::Call(_, _, args, _, _) = f.insts[*i].clone() else {
+                continue;
+            };
+            let mut replacement: Vec<Inst> = args
+                .iter()
+                .zip(f.params.iter())
+                .map(|(arg, (local, _))| Inst::StoreLocal(*local, *arg))
+                .collect();
+            replacement.push(Inst::Br(entry.clone()));
+            f.insts.splice(*i..=*i + 1, replacement);
+            done += 1;
+        }
+        f.insts.insert(0, Inst::Label(entry));
+    }
+    done
+}
+
+/// Whole-program optimisation options (spec 16.3): LTO raises
+/// inlining limits and runs the whole-program passes
+/// (devirtualisation / escape analysis) to a fixed point; PGO
+/// data (call counts from `yevc profile --json`, locked by the
+/// caller) makes hot callees inline at a higher limit and
+/// never-called callees not inline at all. `size_first`
+/// (release size policy) disables unrolling/vectorisation and
+/// shrinks the inline limit.
+#[derive(Clone, Default)]
+pub struct OptOptions {
+    pub lto: bool,
+    pub size_first: bool,
+    pub pgo_calls: HashMap<String, u64>,
+}
+
 pub fn optimize(module: &mut YirModule) -> OptStats {
+    optimize_with(module, &OptOptions::default())
+}
+
+pub fn optimize_with(module: &mut YirModule, opts: &OptOptions) -> OptStats {
     let mut stats = OptStats::default();
+    eliminate_tail_calls(module);
     // Inline, simplify (which shrinks callees), inline again: a chain
-    // of small wrappers collapses over a few cycles.
+    // of small wrappers collapses over a few cycles. Devirtualisation
+    // runs each cycle: inlining a higher-order wrapper exposes the
+    // known function box at the indirect call site.
     for _ in 0..3 {
         let before = stats.inlined;
-        inline_module(module, &mut stats);
+        inline_module(module, &mut stats, opts);
         for f in &mut module.fns {
             optimize_fn(f, &mut stats);
+            stats.devirtualized += devirtualize(f);
+            stats.escape_stacked += escape_scalar_replace(f);
+            if !opts.size_first {
+                stats.vectorized += vectorize_pairs(f);
+            }
         }
         if stats.inlined == before {
             break;
+        }
+    }
+    if !opts.size_first {
+        for f in &mut module.fns {
+            stats.unrolled += unroll_loops(f);
+            optimize_fn(f, &mut stats);
         }
     }
     stats.dead_fns += eliminate_dead_fns(module);
@@ -164,7 +258,7 @@ fn inst_uses(inst: &Inst) -> Vec<Temp> {
         | Inst::ToInt(_, a)
         | Inst::Convert(_, a, _, _) => vec![*a],
         Inst::Call(_, _, args, _, _) => args.clone(),
-        Inst::CallIndirect(_, callee, args, _, _) => {
+        Inst::CallIndirect(_, callee, args, _, _) | Inst::CallPtr(_, callee, args, _, _) => {
             let mut v = vec![*callee];
             v.extend(args.iter().copied());
             v
@@ -200,6 +294,7 @@ fn inst_def(inst: &Inst) -> Option<Temp> {
         | Inst::Convert(t, _, _, _)
         | Inst::Call(t, _, _, _, _)
         | Inst::CallIndirect(t, _, _, _, _)
+        | Inst::CallPtr(t, _, _, _, _)
         | Inst::RtCall(t, _, _, _)
         | Inst::FieldLoad(t, _, _, _)
         | Inst::FieldAddr(t, _, _) => Some(*t),
@@ -229,7 +324,7 @@ fn rewrite_uses(inst: &mut Inst, map: &HashMap<Temp, Temp>) {
         | Inst::ToInt(_, a)
         | Inst::Convert(_, a, _, _) => r(a),
         Inst::Call(_, _, args, _, _) => args.iter_mut().for_each(r),
-        Inst::CallIndirect(_, callee, args, _, _) => {
+        Inst::CallIndirect(_, callee, args, _, _) | Inst::CallPtr(_, callee, args, _, _) => {
             r(callee);
             args.iter_mut().for_each(r);
         }
@@ -399,7 +494,7 @@ fn on_call_cycle(graph: &HashMap<String, HashSet<String>>, name: &str) -> bool {
     }
 }
 
-fn inline_module(module: &mut YirModule, stats: &mut OptStats) {
+fn inline_module(module: &mut YirModule, stats: &mut OptStats, opts: &OptOptions) {
     let mut counter = 0usize;
     loop {
         if stats.inlined >= MAX_INLINES {
@@ -429,7 +524,32 @@ fn inline_module(module: &mut YirModule, stats: &mut OptStats) {
                     continue;
                 };
                 let callee = &module.fns[ki];
-                if callee.insts.len() > MAX_INLINE_INSTS
+                // `noinline` is never inlined; `inline`
+                // raises the size threshold tenfold.
+                let mut limit = if callee.inline_hint > 0 {
+                    MAX_INLINE_INSTS * 10
+                } else if opts.size_first {
+                    MAX_INLINE_INSTS / 4
+                } else if opts.lto {
+                    MAX_INLINE_INSTS * 4
+                } else {
+                    MAX_INLINE_INSTS
+                };
+                // PGO: a callee the locked profile never called
+                // is cold — inlining it only bloats; a hot one
+                // earns a much larger budget.
+                if let Some(&calls) = opts.pgo_calls.get(name) {
+                    if calls == 0 {
+                        continue;
+                    }
+                    if calls >= 100 {
+                        limit *= 8;
+                    } else if calls >= 10 {
+                        limit *= 2;
+                    }
+                }
+                if callee.inline_hint < 0
+                    || callee.insts.len() > limit
                     || callee.params.len() != args.len()
                     || matches!(callee.ret, Type::Never)
                     || on_call_cycle(&graph, name)
@@ -624,6 +744,13 @@ fn shift_inst(
             tys.clone(),
             ret.clone(),
         ),
+        Inst::CallPtr(a, callee, args, tys, ret) => Inst::CallPtr(
+            t(*a),
+            t(*callee),
+            args.iter().map(|x| t(*x)).collect(),
+            tys.clone(),
+            ret.clone(),
+        ),
         Inst::RtCall(a, name, args, ret) => Inst::RtCall(
             t(*a),
             name,
@@ -635,6 +762,8 @@ fn shift_inst(
         Inst::FieldStore(base, idx, val) => Inst::FieldStore(t(*base), *idx, t(*val)),
         Inst::FieldAddr(a, base, idx) => Inst::FieldAddr(t(*a), t(*base), *idx),
         Inst::DropLocal(x, ty) => Inst::DropLocal(l(*x), ty.clone()),
+        Inst::GlobalLoad(a, name, ty) => Inst::GlobalLoad(t(*a), name.clone(), ty.clone()),
+        Inst::GlobalStore(name, a) => Inst::GlobalStore(name.clone(), t(*a)),
         Inst::Br(name) => Inst::Br(rename(name)),
         Inst::BrCond(c, a, b) => Inst::BrCond(t(*c), rename(a), rename(b)),
         Inst::Ret(a, ty) => Inst::Ret(a.map(t), ty.clone()),
@@ -1334,7 +1463,11 @@ fn cse(f: &mut YirFn) -> usize {
             Inst::StoreLocal(l, _) | Inst::DropLocal(l, _) => {
                 seen.remove(&format!("load:{l}"));
             }
-            Inst::Call(..) | Inst::CallIndirect(..) | Inst::RtCall(..) | Inst::FieldStore(..) => {
+            Inst::Call(..)
+            | Inst::CallIndirect(..)
+            | Inst::CallPtr(..)
+            | Inst::RtCall(..)
+            | Inst::FieldStore(..) => {
                 // Memory may change; temp expressions stay valid.
                 seen.retain(|k, _| !k.starts_with("load:"));
             }
@@ -1767,6 +1900,599 @@ fn remove_dead_pure(f: &mut YirFn) -> usize {
     before - f.insts.len()
 }
 
+// ---------------------------------------------------------------------
+// Devirtualisation, escape analysis, loop unrolling, vectorisation
+// (spec 16.3 whole-program passes; docs/closure-compiler.md)
+// ---------------------------------------------------------------------
+
+fn fresh_temp(f: &YirFn) -> Temp {
+    let mut m = 0;
+    for inst in &f.insts {
+        if let Some(d) = inst_def(inst) {
+            m = m.max(d);
+        }
+        for u in inst_uses(inst) {
+            m = m.max(u);
+        }
+    }
+    m + 1
+}
+
+/// Devirtualisation: an indirect call whose callee box provably
+/// holds one known function. YEV function values are boxes whose
+/// slot 0 is the code address (`fn.addr`); when the box temp at a
+/// `CallIndirect` was allocated in this function, slot 0 was
+/// stored exactly once from a `FnAddr`, and nothing else stores
+/// slot 0 of that box, the indirect call is exactly a direct
+/// call to that function with the same env box as first
+/// argument — the same call the indirect form makes after
+/// loading `[box]`. Single-target virtual-method dispatch is
+/// already devirtualised at lowering (`needs_dispatch`); this
+/// pass covers function values exposed by inlining.
+fn devirtualize(f: &mut YirFn) -> usize {
+    // temp -> known function name for FnAddr temps.
+    let mut fn_addr: HashMap<Temp, String> = HashMap::new();
+    for inst in &f.insts {
+        if let Inst::FnAddr(t, name) = inst {
+            fn_addr.insert(*t, name.clone());
+        }
+    }
+    // box temp -> known target, or None when slot 0 is written
+    // with anything unknown / more than once.
+    let mut known: HashMap<Temp, Option<String>> = HashMap::new();
+    for inst in &f.insts {
+        if let Inst::FieldStore(base, 0, val) = inst {
+            let target = fn_addr.get(val).cloned();
+            match known.get(base) {
+                None => {
+                    known.insert(*base, target);
+                }
+                Some(_) => {
+                    known.insert(*base, None);
+                }
+            }
+        }
+    }
+    let mut done = 0;
+    for inst in &mut f.insts {
+        if let Inst::CallIndirect(t, callee, args, arg_tys, ret) = inst {
+            if let Some(Some(name)) = known.get(callee) {
+                let mut all_args = vec![*callee];
+                all_args.extend(args.iter().copied());
+                *inst = Inst::Call(*t, name.clone(), all_args, arg_tys.clone(), ret.clone());
+                done += 1;
+            }
+        }
+    }
+    done
+}
+
+/// Escape analysis + scalar replacement (stack allocation): a
+/// heap box that never escapes this function — allocated here,
+/// stored once into one local (or never stored), every use of
+/// the box temp and of loads of that local is a field load or
+/// store, all field types are scalar (so dropping it frees
+/// memory and nothing else), and allocation-to-last-use stays
+/// inside one straight-line region — is replaced by one fresh
+/// stack local per slot. Field loads/stores become local
+/// loads/stores, the allocation, the box store/loads and the
+/// drop disappear. Anything that could observe the box
+/// identity or address (calls, returns, field addresses,
+/// storing it elsewhere, address-of the local) disqualifies it.
+fn escape_scalar_replace(f: &mut YirFn) -> usize {
+    let mut total = 0;
+    loop {
+        let mut replaced = false;
+        'scan: for ai in 0..f.insts.len() {
+            let Inst::AllocBox(box_t, slots) = f.insts[ai] else {
+                continue;
+            };
+            if slots == 0 || slots > 8 {
+                continue;
+            }
+            // The one local the box may be stored into.
+            let mut box_local: Option<Local> = None;
+            let mut ok = true;
+            for inst in &f.insts {
+                if let Inst::StoreLocal(l, t) = inst {
+                    if *t == box_t {
+                        if box_local.is_some() {
+                            ok = false;
+                        }
+                        box_local = Some(*l);
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            if let Some(l) = box_local {
+                // Stored exactly once overall, never addressed,
+                // not a parameter.
+                if f.params.iter().any(|(p, _)| *p == l)
+                    || f.insts
+                        .iter()
+                        .filter(|i| matches!(i, Inst::StoreLocal(x, _) if *x == l))
+                        .count()
+                        != 1
+                    || f.insts
+                        .iter()
+                        .any(|i| matches!(i, Inst::AddrLocal(_, x) if *x == l))
+                {
+                    continue;
+                }
+            }
+            // Alias temps: the box temp plus loads of its local.
+            let mut aliases: HashSet<Temp> = HashSet::from([box_t]);
+            if let Some(l) = box_local {
+                for inst in &f.insts {
+                    if let Inst::LoadLocal(t, x) = inst {
+                        if *x == l {
+                            aliases.insert(*t);
+                        }
+                    }
+                }
+            }
+            // Every use of an alias must be a field load/store
+            // base; collect slot types (must all be scalar).
+            let mut slot_tys: Vec<Option<Type>> = vec![None; slots];
+            let mut last_use = ai;
+            for (i, inst) in f.insts.iter().enumerate() {
+                match inst {
+                    Inst::FieldLoad(_, base, slot, ty) if aliases.contains(base) => {
+                        if *slot >= slots || !is_scalar(ty) {
+                            ok = false;
+                        } else {
+                            slot_tys[*slot] = Some(ty.clone());
+                        }
+                        last_use = last_use.max(i);
+                    }
+                    Inst::FieldStore(base, slot, val) if aliases.contains(base) => {
+                        if *slot >= slots {
+                            ok = false;
+                        } else if let Some(ty) = f.temp_types.get(val) {
+                            if !is_scalar(ty) {
+                                ok = false;
+                            } else if slot_tys[*slot].is_none() {
+                                slot_tys[*slot] = Some(ty.clone());
+                            }
+                        }
+                        last_use = last_use.max(i);
+                    }
+                    Inst::StoreLocal(l, t) if *t == box_t && Some(*l) == box_local => {
+                        last_use = last_use.max(i);
+                    }
+                    Inst::LoadLocal(t, l) if aliases.contains(t) && Some(*l) == box_local => {}
+                    _ => {
+                        if inst_uses(inst).iter().any(|u| aliases.contains(u)) {
+                            ok = false;
+                        }
+                    }
+                }
+            }
+            if !ok || last_use == ai {
+                continue;
+            }
+            // Straight-line region alloc..=last_use: no labels or
+            // branches, so the box cannot be used on a path that
+            // skipped its allocation or its field stores.
+            if f.insts[ai..=last_use].iter().any(|i| {
+                matches!(
+                    i,
+                    Inst::Label(_) | Inst::Br(_) | Inst::BrCond(..) | Inst::Ret(..)
+                )
+            }) {
+                continue;
+            }
+            // Fresh stack local per slot, zero-initialised like
+            // the heap box was.
+            let mut slot_locals: Vec<Local> = Vec::new();
+            for ty in &slot_tys {
+                slot_locals.push(f.locals.len() as Local);
+                f.locals.push(ty.clone().unwrap_or(Type::Int));
+            }
+            let zero_t = fresh_temp(f);
+            f.temp_types.insert(zero_t, Type::Int);
+            let mut out: Vec<Inst> = Vec::with_capacity(f.insts.len() + slots + 1);
+            for (i, inst) in f.insts.iter().enumerate() {
+                if i == ai {
+                    out.push(Inst::ConstInt(zero_t, 0));
+                    for l in &slot_locals {
+                        out.push(Inst::StoreLocal(*l, zero_t));
+                    }
+                    continue;
+                }
+                match inst {
+                    Inst::FieldLoad(t, base, slot, _) if aliases.contains(base) => {
+                        out.push(Inst::LoadLocal(*t, slot_locals[*slot]));
+                    }
+                    Inst::FieldStore(base, slot, val) if aliases.contains(base) => {
+                        out.push(Inst::StoreLocal(slot_locals[*slot], *val));
+                    }
+                    Inst::StoreLocal(l, t) if *t == box_t && Some(*l) == box_local => {}
+                    Inst::LoadLocal(t, l) if aliases.contains(t) && Some(*l) == box_local => {}
+                    Inst::DropLocal(l, _) if Some(*l) == box_local => {}
+                    other => out.push(other.clone()),
+                }
+            }
+            f.insts = out;
+            total += 1;
+            replaced = true;
+            break 'scan;
+        }
+        if !replaced {
+            return total;
+        }
+    }
+}
+
+/// Vectorisation (SLP pairs): two adjacent scalar lane
+/// operations on slots 0 and 1 of two boxes, stored to slots
+/// 0 and 1 of a third (possibly aliasing) box, become one
+/// SIMD runtime call (`movdqu`/`paddq`/`psubq` for wrapping
+/// i64 lanes, `movupd`/`addpd`/`subpd`/`mulpd` for f64
+/// lanes; NEON on AArch64). Wrapping integer lanes are exact;
+/// f64 lanes keep IEEE results (NaN payload selection is the
+/// one thing packed and scalar forms may differ on, as across
+/// architectures generally). Checked integer arithmetic is
+/// never vectorised: its overflow trap has no packed form.
+/// All four loads precede both operations and both stores, so
+/// aliasing between the boxes cannot change the result.
+fn vectorize_pairs(f: &mut YirFn) -> usize {
+    let mut total = 0;
+    'outer: loop {
+        // Find a lane-0 operation and its lane-1 partner.
+        for i in 0..f.insts.len() {
+            let (r0, op, a0, b0, is_float) = match &f.insts[i] {
+                Inst::BinWrap(r, op @ (BinOp::Add | BinOp::Sub), a, b, Type::Int) => {
+                    (*r, *op, *a, *b, false)
+                }
+                Inst::Bin(r, op @ (BinOp::Add | BinOp::Sub | BinOp::Mul), a, b, Type::Float) => {
+                    (*r, *op, *a, *b, true)
+                }
+                _ => continue,
+            };
+            // Lane sources must be field loads of slot 0.
+            let load_of = |t: Temp| -> Option<(usize, Temp, usize)> {
+                f.insts.iter().enumerate().find_map(|(j, inst)| match inst {
+                    Inst::FieldLoad(d, base, slot, _) if *d == t => Some((j, *base, *slot)),
+                    _ => None,
+                })
+            };
+            let (Some((la0, box_a, 0)), Some((lb0, box_b, 0))) = (load_of(a0), load_of(b0)) else {
+                continue;
+            };
+            // Partner operation on slot-1 loads of the same boxes.
+            let mut partner = None;
+            for (j, _) in f.insts.iter().enumerate() {
+                if j == i {
+                    continue;
+                }
+                let (r1, a1, b1) = match &f.insts[j] {
+                    Inst::BinWrap(r, o, a, b, Type::Int) if !is_float && *o == op => (*r, *a, *b),
+                    Inst::Bin(r, o, a, b, Type::Float) if is_float && *o == op => (*r, *a, *b),
+                    _ => continue,
+                };
+                if let (Some((la1, ba, 1)), Some((lb1, bb, 1))) = (load_of(a1), load_of(b1)) {
+                    if ba == box_a && bb == box_b {
+                        partner = Some((j, r1, a1, b1, la1, lb1));
+                        break;
+                    }
+                }
+            }
+            let Some((j, r1, a1, b1, la1, lb1)) = partner else {
+                continue;
+            };
+            // Stores of r0/r1 to slots 0/1 of one box, after all
+            // loads and operations; r0/r1/a*/b* used nowhere else.
+            let mut store0 = None;
+            let mut store1 = None;
+            for (k, inst) in f.insts.iter().enumerate() {
+                if let Inst::FieldStore(base, slot, val) = inst {
+                    if *val == r0 && *slot == 0 {
+                        store0 = Some((k, *base));
+                    }
+                    if *val == r1 && *slot == 1 {
+                        store1 = Some((k, *base));
+                    }
+                }
+            }
+            let (Some((s0, box_c)), Some((s1, bc1))) = (store0, store1) else {
+                continue;
+            };
+            if bc1 != box_c {
+                continue;
+            }
+            // Loads and operations may interleave (the natural
+            // lowering); what matters for aliasing is that both
+            // stores come after every load and operation.
+            let last_load = la0.max(lb0).max(la1).max(lb1);
+            if s0 < i.max(j).max(last_load) || s1 < i.max(j).max(last_load) {
+                continue;
+            }
+            // No other uses of the lane temps, and nothing with
+            // side effects between the first load and last store
+            // (the packed form reads/writes both lanes at once).
+            let lane_temps: HashSet<Temp> = [a0, b0, a1, b1, r0, r1].into_iter().collect();
+            let span_start = la0.min(lb0).min(la1).min(lb1);
+            let span_end = s0.max(s1);
+            let mut ok = true;
+            for (k, inst) in f.insts.iter().enumerate() {
+                let is_part = [la0, lb0, la1, lb1, i, j, s0, s1].contains(&k);
+                if !is_part && inst_uses(inst).iter().any(|u| lane_temps.contains(u)) {
+                    ok = false;
+                }
+                if k > span_start
+                    && k < span_end
+                    && !is_part
+                    && matches!(
+                        inst,
+                        Inst::Call(..)
+                            | Inst::CallIndirect(..)
+                            | Inst::RtCall(..)
+                            | Inst::FieldStore(..)
+                            | Inst::Label(_)
+                            | Inst::Br(_)
+                            | Inst::BrCond(..)
+                            | Inst::Ret(..)
+                            | Inst::DropLocal(..)
+                    )
+                {
+                    ok = false;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let rt = match (is_float, op) {
+                (false, BinOp::Add) => "yev_rt_simd_add_i64x2",
+                (false, _) => "yev_rt_simd_sub_i64x2",
+                (true, BinOp::Add) => "yev_rt_simd_add_f64x2",
+                (true, BinOp::Sub) => "yev_rt_simd_sub_f64x2",
+                (true, _) => "yev_rt_simd_mul_f64x2",
+            };
+            let fresh = fresh_temp(f);
+            f.temp_types.insert(fresh, Type::Unit);
+            let mut out = Vec::with_capacity(f.insts.len());
+            for (k, inst) in f.insts.iter().enumerate() {
+                // Insert at the first store: the destination box
+                // may be allocated between the operations and
+                // the stores, and the call must follow it.
+                if k == s0.min(s1) {
+                    out.push(Inst::RtCall(
+                        fresh,
+                        rt,
+                        vec![box_c, box_a, box_b],
+                        Type::Unit,
+                    ));
+                }
+                if [la0, lb0, la1, lb1, i, j, s0, s1].contains(&k) {
+                    continue;
+                }
+                out.push(inst.clone());
+            }
+            f.insts = out;
+            total += 1;
+            continue 'outer;
+        }
+        return total;
+    }
+}
+
+/// Loop unrolling: a counted `while` loop whose condition is
+/// `load ind; const bound; cmp.lt; br.cond body/end` and whose
+/// body is straight-line local computation (no calls, field
+/// access, allocation, drops, labels or branches except the
+/// back-edge) is unrolled by 4 with the condition re-checked
+/// before every copy — the guarded form, exact for any trip
+/// count, preserving trap order and every store. Temps defined
+/// in the condition/body are renamed per copy; locals are
+/// shared, which is the point. Returns copies added.
+fn unroll_loops(f: &mut YirFn) -> usize {
+    let mut total = 0;
+    'outer: loop {
+        let labels = label_index(f);
+        for ci in 0..f.insts.len() {
+            let Inst::Label(cond_label) = &f.insts[ci] else {
+                continue;
+            };
+            if cond_label.starts_with("unroll") {
+                continue;
+            }
+            // Condition block: exactly load/const/cmp/br.cond.
+            let Some(Inst::LoadLocal(ind_t, ind_local)) = f.insts.get(ci + 1) else {
+                continue;
+            };
+            let (ind_t, ind_local) = (*ind_t, *ind_local);
+            let Some(Inst::ConstInt(bound_t, _)) = f.insts.get(ci + 2) else {
+                continue;
+            };
+            let bound_t = *bound_t;
+            let Some(Inst::Bin(cmp_t, BinOp::Lt, x, y, Type::Int)) = f.insts.get(ci + 3) else {
+                continue;
+            };
+            if *x != ind_t || *y != bound_t {
+                continue;
+            }
+            let cmp_t = *cmp_t;
+            let Some(Inst::BrCond(c, body_label, end_label)) = f.insts.get(ci + 4) else {
+                continue;
+            };
+            if *c != cmp_t {
+                continue;
+            }
+            let (body_label, end_label) = (body_label.clone(), end_label.clone());
+            let Some(&bi) = labels.get(&body_label) else {
+                continue;
+            };
+            if bi != ci + 5 {
+                continue;
+            }
+            // Body: straight-line until `br cond_label`.
+            let mut ei = bi + 1;
+            let mut ok = true;
+            while ei < f.insts.len() {
+                match &f.insts[ei] {
+                    Inst::Br(l) if l == cond_label => break,
+                    Inst::Label(_)
+                    | Inst::Br(_)
+                    | Inst::BrCond(..)
+                    | Inst::Ret(..)
+                    | Inst::Call(..)
+                    | Inst::CallIndirect(..)
+                    | Inst::RtCall(..)
+                    | Inst::AllocBox(..)
+                    | Inst::FieldLoad(..)
+                    | Inst::FieldStore(..)
+                    | Inst::FieldAddr(..)
+                    | Inst::DropLocal(..)
+                    | Inst::AddrLocal(..) => {
+                        ok = false;
+                        break;
+                    }
+                    _ => ei += 1,
+                }
+            }
+            if !ok || ei >= f.insts.len() {
+                continue;
+            }
+            let body = &f.insts[bi + 1..ei];
+            if body.is_empty() || body.len() > 64 {
+                continue;
+            }
+            // Induction local must be stored in the body (else
+            // this is not a counted loop and unrolling only
+            // bloats an infinite loop).
+            if !body
+                .iter()
+                .any(|i| matches!(i, Inst::StoreLocal(l, _) if *l == ind_local))
+            {
+                continue;
+            }
+            // Build 3 extra guarded copies after the first body.
+            let cond_label = cond_label.clone();
+            let mut next = fresh_temp(f);
+            let mut extra: Vec<Inst> = Vec::new();
+            for copy in 1..4 {
+                let cl = format!("unroll{copy}_{cond_label}");
+                let bl = format!("unroll{copy}_{body_label}");
+                // Rename temps defined in cond/body.
+                let mut map: HashMap<Temp, Temp> = HashMap::new();
+                for inst in f.insts[ci + 1..ci + 5].iter().chain(body.iter()) {
+                    if let Some(d) = inst_def(inst) {
+                        map.insert(d, next);
+                        if let Some(ty) = f.temp_types.get(&d).cloned() {
+                            f.temp_types.insert(next, ty);
+                        }
+                        next += 1;
+                    }
+                }
+                extra.push(Inst::Label(cl));
+                for inst in &f.insts[ci + 1..ci + 4] {
+                    let mut c = inst.clone();
+                    if let Some(d) = inst_def(&c) {
+                        rename_def(&mut c, map[&d]);
+                    }
+                    rewrite_uses(&mut c, &map);
+                    extra.push(c);
+                }
+                extra.push(Inst::BrCond(map[&cmp_t], bl.clone(), end_label.clone()));
+                extra.push(Inst::Label(bl));
+                for inst in body {
+                    let mut c = inst.clone();
+                    if let Some(d) = inst_def(&c) {
+                        rename_def(&mut c, map[&d]);
+                    }
+                    rewrite_uses(&mut c, &map);
+                    extra.push(c);
+                }
+                if copy == 3 {
+                    extra.push(Inst::Br(cond_label.clone()));
+                } else {
+                    extra.push(Inst::Br(format!("unroll{}_{cond_label}", copy + 1)));
+                }
+            }
+            // Splice: replace the body's back-edge with the
+            // guarded copies (the last copy branches back).
+            let mut out: Vec<Inst> = f.insts[..ei].to_vec();
+            out.push(Inst::Br(format!("unroll1_{cond_label}")));
+            out.extend(extra);
+            out.extend(f.insts[ei + 1..].iter().cloned());
+            f.insts = out;
+            total += 3;
+            continue 'outer;
+        }
+        return total;
+    }
+}
+
+fn rename_def(inst: &mut Inst, new: Temp) {
+    match inst {
+        Inst::ConstInt(t, _)
+        | Inst::ConstFloat(t, _)
+        | Inst::ConstFloat32(t, _)
+        | Inst::ConstBool(t, _)
+        | Inst::ConstStr(t, _)
+        | Inst::LoadLocal(t, _)
+        | Inst::AddrLocal(t, _)
+        | Inst::FnAddr(t, _)
+        | Inst::AllocBox(t, _)
+        | Inst::Bin(t, ..)
+        | Inst::BinWrap(t, ..)
+        | Inst::BinOverflow(t, ..)
+        | Inst::Neg(t, ..)
+        | Inst::Not(t, _)
+        | Inst::ToFloat(t, _)
+        | Inst::ToInt(t, _)
+        | Inst::Convert(t, ..)
+        | Inst::Call(t, ..)
+        | Inst::CallIndirect(t, ..)
+        | Inst::RtCall(t, ..)
+        | Inst::FieldLoad(t, ..)
+        | Inst::FieldAddr(t, ..) => *t = new,
+        _ => {}
+    }
+}
+
+/// Sanitizer instrumentation (`--mode=sanitized`): before every
+/// field load/store and indirect call, check the box pointer
+/// is non-null and 8-byte aligned in the runtime
+/// (`yev_rt_sanitize_ptr`, exit 102 with a message on failure).
+/// YEV's checked arithmetic and bounds checks already trap;
+/// this catches the pointer-shape violations a memory bug in
+/// unsafe/FFI code could introduce. Inserted after
+/// optimisation so it covers exactly the accesses that remain.
+pub fn sanitize(module: &mut YirModule) -> usize {
+    let mut total = 0;
+    for f in &mut module.fns {
+        let mut next = fresh_temp(f);
+        let mut out: Vec<Inst> = Vec::with_capacity(f.insts.len());
+        for inst in f.insts.drain(..) {
+            let base = match &inst {
+                Inst::FieldLoad(_, b, _, _)
+                | Inst::FieldStore(b, _, _)
+                | Inst::FieldAddr(_, b, _)
+                | Inst::CallIndirect(_, b, _, _, _) => Some(*b),
+                _ => None,
+            };
+            if let Some(b) = base {
+                f.temp_types.insert(next, Type::Unit);
+                out.push(Inst::RtCall(
+                    next,
+                    "yev_rt_sanitize_ptr",
+                    vec![b],
+                    Type::Unit,
+                ));
+                next += 1;
+                total += 1;
+            }
+            out.push(inst);
+        }
+        f.insts = out;
+    }
+    total
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1792,6 +2518,8 @@ mod tests {
             locals,
             temp_types,
             insts,
+            inline_hint: 0,
+            tailrec: false,
         }
     }
 
@@ -1927,5 +2655,214 @@ mod tests {
             "x*1 must be simplified away: {insts:?}"
         );
         assert!(module.verify().is_ok());
+    }
+
+    #[test]
+    fn devirtualizes_known_fn_box() {
+        // box = alloc 1; box.0 = fn.addr inc; call.indirect box(41)
+        let main = func(
+            "main",
+            vec![],
+            Type::Int,
+            vec![],
+            vec![
+                Inst::Label("entry".into()),
+                Inst::AllocBox(1, 1),
+                Inst::FnAddr(2, "inc".into()),
+                Inst::FieldStore(1, 0, 2),
+                Inst::ConstInt(3, 41),
+                Inst::CallIndirect(4, 1, vec![3], vec![Type::Int, Type::Int], Type::Int),
+                Inst::Ret(Some(4), Type::Int),
+            ],
+        );
+        let mut f = main;
+        assert_eq!(devirtualize(&mut f), 1);
+        assert!(f.insts.iter().any(
+            |i| matches!(i, Inst::Call(_, n, args, _, _) if n == "inc" && args == &vec![1, 3])
+        ));
+        // A second, unknown store to slot 0 blocks it.
+        let mut g = func(
+            "main",
+            vec![(0, Type::Int)],
+            Type::Int,
+            vec![Type::Int],
+            vec![
+                Inst::Label("entry".into()),
+                Inst::AllocBox(1, 1),
+                Inst::FnAddr(2, "inc".into()),
+                Inst::FieldStore(1, 0, 2),
+                Inst::LoadLocal(5, 0),
+                Inst::FieldStore(1, 0, 5),
+                Inst::ConstInt(3, 41),
+                Inst::CallIndirect(4, 1, vec![3], vec![Type::Int, Type::Int], Type::Int),
+                Inst::Ret(Some(4), Type::Int),
+            ],
+        );
+        assert_eq!(devirtualize(&mut g), 0);
+    }
+
+    #[test]
+    fn escape_scalar_replaces_non_escaping_box() {
+        // p = alloc 2; p.0 = 3; p.1 = 4; return p.0 + p.1
+        let mut f = func(
+            "main",
+            vec![],
+            Type::Int,
+            vec![Type::Int],
+            vec![
+                Inst::Label("entry".into()),
+                Inst::ConstInt(1, 3),
+                Inst::ConstInt(2, 4),
+                Inst::AllocBox(3, 2),
+                Inst::FieldStore(3, 0, 1),
+                Inst::FieldStore(3, 1, 2),
+                Inst::StoreLocal(0, 3),
+                Inst::LoadLocal(4, 0),
+                Inst::FieldLoad(5, 4, 0, Type::Int),
+                Inst::LoadLocal(6, 0),
+                Inst::FieldLoad(7, 6, 1, Type::Int),
+                Inst::Bin(8, BinOp::Add, 5, 7, Type::Int),
+                Inst::DropLocal(0, Type::Named("Point".into())),
+                Inst::Ret(Some(8), Type::Int),
+            ],
+        );
+        assert_eq!(escape_scalar_replace(&mut f), 1);
+        assert!(!f.insts.iter().any(|i| matches!(
+            i,
+            Inst::AllocBox(..) | Inst::FieldLoad(..) | Inst::FieldStore(..) | Inst::DropLocal(..)
+        )));
+        // Escaping box (returned) is left alone.
+        let mut g = func(
+            "main",
+            vec![],
+            Type::Int,
+            vec![],
+            vec![
+                Inst::Label("entry".into()),
+                Inst::AllocBox(1, 1),
+                Inst::ConstInt(2, 7),
+                Inst::FieldStore(1, 0, 2),
+                Inst::Ret(Some(1), Type::Int),
+            ],
+        );
+        assert_eq!(escape_scalar_replace(&mut g), 0);
+    }
+
+    #[test]
+    fn unrolls_counted_loop_by_four() {
+        // while i < 100 { s += i; i += 1 }
+        let mut f = func(
+            "main",
+            vec![],
+            Type::Int,
+            vec![Type::Int, Type::Int],
+            vec![
+                Inst::Label("entry".into()),
+                Inst::ConstInt(1, 0),
+                Inst::StoreLocal(0, 1),
+                Inst::StoreLocal(1, 1),
+                Inst::Br("while_cond1".into()),
+                Inst::Label("while_cond1".into()),
+                Inst::LoadLocal(2, 1),
+                Inst::ConstInt(3, 100),
+                Inst::Bin(4, BinOp::Lt, 2, 3, Type::Int),
+                Inst::BrCond(4, "while_body2".into(), "while_end3".into()),
+                Inst::Label("while_body2".into()),
+                Inst::LoadLocal(5, 0),
+                Inst::LoadLocal(6, 1),
+                Inst::Bin(7, BinOp::Add, 5, 6, Type::Int),
+                Inst::StoreLocal(0, 7),
+                Inst::LoadLocal(8, 1),
+                Inst::ConstInt(9, 1),
+                Inst::Bin(10, BinOp::Add, 8, 9, Type::Int),
+                Inst::StoreLocal(1, 10),
+                Inst::Br("while_cond1".into()),
+                Inst::Label("while_end3".into()),
+                Inst::LoadLocal(11, 0),
+                Inst::Ret(Some(11), Type::Int),
+            ],
+        );
+        assert_eq!(unroll_loops(&mut f), 3);
+        let bodies = f
+            .insts
+            .iter()
+            .filter(|i| matches!(i, Inst::Label(l) if l.contains("body")))
+            .count();
+        assert_eq!(bodies, 4);
+        let module = YirModule { fns: vec![f] };
+        assert!(module.verify().is_ok(), "{:?}", module.verify());
+    }
+
+    #[test]
+    fn vectorizes_wrapping_lane_pair() {
+        // c.0 = a.0 +% b.0; c.1 = a.1 +% b.1  (boxes in locals)
+        let mut f = func(
+            "main",
+            vec![(0, Type::Int), (1, Type::Int), (2, Type::Int)],
+            Type::Int,
+            vec![Type::Int, Type::Int, Type::Int],
+            vec![
+                Inst::Label("entry".into()),
+                Inst::LoadLocal(1, 0),
+                Inst::LoadLocal(2, 1),
+                Inst::LoadLocal(3, 2),
+                Inst::FieldLoad(4, 1, 0, Type::Int),
+                Inst::FieldLoad(5, 2, 0, Type::Int),
+                Inst::BinWrap(6, BinOp::Add, 4, 5, Type::Int),
+                Inst::FieldLoad(7, 1, 1, Type::Int),
+                Inst::FieldLoad(8, 2, 1, Type::Int),
+                Inst::BinWrap(9, BinOp::Add, 7, 8, Type::Int),
+                Inst::FieldStore(3, 0, 6),
+                Inst::FieldStore(3, 1, 9),
+                Inst::ConstInt(10, 0),
+                Inst::Ret(Some(10), Type::Int),
+            ],
+        );
+        assert_eq!(vectorize_pairs(&mut f), 1);
+        assert!(f.insts.iter().any(|i| matches!(
+            i,
+            Inst::RtCall(_, "yev_rt_simd_add_i64x2", args, _) if args == &vec![3, 1, 2]
+        )));
+        // Checked arithmetic must not vectorise.
+        let mut g = f.clone();
+        g.insts = vec![
+            Inst::Label("entry".into()),
+            Inst::LoadLocal(1, 0),
+            Inst::LoadLocal(2, 1),
+            Inst::LoadLocal(3, 2),
+            Inst::FieldLoad(4, 1, 0, Type::Int),
+            Inst::FieldLoad(5, 2, 0, Type::Int),
+            Inst::Bin(6, BinOp::Add, 4, 5, Type::Int),
+            Inst::FieldLoad(7, 1, 1, Type::Int),
+            Inst::FieldLoad(8, 2, 1, Type::Int),
+            Inst::Bin(9, BinOp::Add, 7, 8, Type::Int),
+            Inst::FieldStore(3, 0, 6),
+            Inst::FieldStore(3, 1, 9),
+            Inst::ConstInt(10, 0),
+            Inst::Ret(Some(10), Type::Int),
+        ];
+        assert_eq!(vectorize_pairs(&mut g), 0);
+    }
+
+    #[test]
+    fn sanitize_inserts_pointer_checks() {
+        let main = func(
+            "main",
+            vec![(0, Type::Int)],
+            Type::Int,
+            vec![Type::Int],
+            vec![
+                Inst::Label("entry".into()),
+                Inst::LoadLocal(1, 0),
+                Inst::FieldLoad(2, 1, 0, Type::Int),
+                Inst::Ret(Some(2), Type::Int),
+            ],
+        );
+        let mut module = YirModule { fns: vec![main] };
+        assert_eq!(sanitize(&mut module), 1);
+        assert!(module.fns[0]
+            .insts
+            .iter()
+            .any(|i| matches!(i, Inst::RtCall(_, "yev_rt_sanitize_ptr", _, _))));
     }
 }

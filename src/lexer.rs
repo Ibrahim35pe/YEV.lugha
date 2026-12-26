@@ -61,7 +61,10 @@ pub enum Tok {
     Dot,
     DotDot,
     DotDotEq,
+    Ellipsis,
     Question,
+    QuestionQuestion,
+    QuestionDot,
     Pipe,
     PipeGt,
     Caret,
@@ -154,7 +157,10 @@ impl Tok {
             Tok::Dot => ".",
             Tok::DotDot => "..",
             Tok::DotDotEq => "..=",
+            Tok::Ellipsis => "...",
             Tok::Question => "?",
+            Tok::QuestionQuestion => "??",
+            Tok::QuestionDot => "?.",
             Tok::Pipe => "|",
             Tok::PipeGt => "|>",
             Tok::Caret => "^",
@@ -210,6 +216,9 @@ const RESERVED_LATER: &[&str] = &["module", "unsafe", "throws", "try"];
 /// Numeric literal suffixes, longest first so `i16` wins over a
 /// hypothetical shorter match.
 const SUFFIXES: &[(&str, NumSuffix)] = &[
+    ("i128", NumSuffix::I128),
+    ("u128", NumSuffix::U128),
+    ("f16", NumSuffix::F16),
     ("i16", NumSuffix::I16),
     ("i32", NumSuffix::I32),
     ("i64", NumSuffix::I64),
@@ -249,19 +258,24 @@ fn split_radix_suffix(s: &str) -> (&str, Option<NumSuffix>) {
 /// optional suffix, range-checking against the target type.
 /// The magnitude of a signed minimum becomes `Tok::IntMag` for
 /// the parser to fold after a unary minus.
-fn int_token(magnitude: i128, suffix: Option<NumSuffix>, text: &str) -> Result<Tok, String> {
+fn int_token(magnitude: u128, suffix: Option<NumSuffix>, text: &str) -> Result<Tok, String> {
     let sfx = suffix.unwrap_or(NumSuffix::I64);
     let (min, max) = sfx.int_range().expect("integer suffix");
-    if magnitude > max {
-        if min < 0 && magnitude == -min {
-            return Ok(Tok::IntMag(magnitude, sfx));
+    let max_u = if sfx == NumSuffix::U128 {
+        u128::MAX
+    } else {
+        max as u128
+    };
+    if magnitude > max_u {
+        if min < 0 && magnitude == (-min) as u128 {
+            return Ok(Tok::IntMag(magnitude as i128, sfx));
         }
         return Err(format!(
             "integer literal `{text}` is out of range for {}",
             sfx.type_name()
         ));
     }
-    let v = magnitude;
+    let v = magnitude as i128;
     Ok(match sfx {
         NumSuffix::I64 => Tok::Int(v as i64),
         NumSuffix::I8 => Tok::Num(NumValue::Int8(v as i8)),
@@ -271,7 +285,9 @@ fn int_token(magnitude: i128, suffix: Option<NumSuffix>, text: &str) -> Result<T
         NumSuffix::U16 => Tok::Num(NumValue::UInt16(v as u16)),
         NumSuffix::U32 => Tok::Num(NumValue::UInt32(v as u32)),
         NumSuffix::U64 => Tok::Num(NumValue::UInt64(v as u64)),
-        NumSuffix::F32 | NumSuffix::F64 => unreachable!(),
+        NumSuffix::I128 => Tok::Num(NumValue::Int128(v)),
+        NumSuffix::U128 => Tok::Num(NumValue::UInt128(magnitude)),
+        NumSuffix::F16 | NumSuffix::F32 | NumSuffix::F64 => unreachable!(),
     })
 }
 
@@ -720,7 +736,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                         format!("invalid digit `{bad}` in {kind} literal `{prefix}{s}`"),
                     ));
                 } else {
-                    match i128::from_str_radix(&cleaned, radix) {
+                    match u128::from_str_radix(&cleaned, radix) {
                         Ok(n) => match int_token(n, suffix, &format!("{prefix}{s}")) {
                             Ok(tok) => out.push(Token { tok, span }),
                             Err(msg) => errors.push(Diagnostic::new(span, "E001", msg)),
@@ -802,7 +818,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                             span,
                             "E001",
                             format!(
-                                "invalid suffix `{bad}` on numeric literal `{s}`; use i8/i16/i32/i64/u8/u16/u32/u64/f32/f64"
+                                "invalid suffix `{bad}` on numeric literal `{s}`; use i8/i16/i32/i64/i128/u8/u16/u32/u64/u128/f16/f32/f64"
                             ),
                         ));
                         continue;
@@ -818,7 +834,24 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                 Some(sfx) if sfx.is_float() => {
                     // `1f32` / `1e3f64`: an integer-form literal
                     // with a float suffix is a float literal.
-                    if sfx == NumSuffix::F32 {
+                    if sfx == NumSuffix::F16 {
+                        match cleaned.parse::<f64>() {
+                            Ok(n) if n.is_finite() && n.abs() < 65520.0 => out.push(Token {
+                                tok: Tok::Num(NumValue::Float16(crate::ast::f64_to_f16_bits(n))),
+                                span,
+                            }),
+                            Ok(_) => errors.push(Diagnostic::new(
+                                span,
+                                "E001",
+                                format!("float literal `{shown}` is out of range for Float16"),
+                            )),
+                            Err(_) => errors.push(Diagnostic::new(
+                                span,
+                                "E001",
+                                format!("invalid float literal `{shown}`"),
+                            )),
+                        }
+                    } else if sfx == NumSuffix::F32 {
                         match cleaned.parse::<f32>() {
                             Ok(n) if n.is_finite() => out.push(Token {
                                 tok: Tok::Num(NumValue::Float32(n)),
@@ -880,7 +913,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                         format!("invalid float literal `{shown}`"),
                     )),
                 },
-                _ => match cleaned.parse::<i128>() {
+                _ => match cleaned.parse::<u128>() {
                     Ok(n) => match int_token(n, suffix, &shown) {
                         Ok(tok) => out.push(Token { tok, span }),
                         Err(msg) => errors.push(Diagnostic::new(span, "E001", msg)),
@@ -958,6 +991,20 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
         if chars[i..usize::min(i + 3, chars.len())]
             .iter()
             .collect::<String>()
+            == "..."
+        {
+            adv!();
+            adv!();
+            adv!();
+            out.push(Token {
+                tok: Tok::Ellipsis,
+                span,
+            });
+            continue;
+        }
+        if chars[i..usize::min(i + 3, chars.len())]
+            .iter()
+            .collect::<String>()
             == "..="
         {
             adv!();
@@ -973,6 +1020,8 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
         let two_tok = match two.as_str() {
             "::" => Some(Tok::ColonColon),
             ".." => Some(Tok::DotDot),
+            "??" => Some(Tok::QuestionQuestion),
+            "?." => Some(Tok::QuestionDot),
             "->" => Some(Tok::Arrow),
             "=>" => Some(Tok::FatArrow),
             "==" => Some(Tok::EqEq),

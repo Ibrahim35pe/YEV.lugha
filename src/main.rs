@@ -12,9 +12,11 @@ mod fmt;
 mod lexer;
 mod lsp;
 mod mobile_tools;
+mod native_debug;
 mod opt;
 mod parser;
 mod tools;
+mod ucd;
 mod yir;
 
 use std::process::ExitCode;
@@ -130,7 +132,7 @@ fn offset_item(item: &mut ast::Item, delta: i64) {
         return;
     }
     match item {
-        ast::Item::Import(_, span) => offset_span(span, delta),
+        ast::Item::Import(_, span, _, _) => offset_span(span, delta),
         ast::Item::Fn(f) => offset_fn(f, delta),
         ast::Item::Struct(s) => {
             offset_span(&mut s.span, delta);
@@ -297,6 +299,17 @@ fn offset_stmt(s: &mut ast::Stmt, delta: i64) {
             offset_expr(value, delta);
         }
         ast::Stmt::Expr(e) => offset_expr(e, delta),
+        ast::Stmt::GuardLet {
+            span, value, els, ..
+        } => {
+            offset_span(span, delta);
+            offset_expr(value, delta);
+            offset_block(els, delta);
+        }
+        ast::Stmt::LocalFn(decl) => {
+            offset_span(&mut decl.span, delta);
+            offset_block(&mut decl.body, delta);
+        }
     }
 }
 
@@ -377,6 +390,10 @@ fn offset_expr(e: &mut ast::Expr, delta: i64) {
                 offset_span(&mut arm.span, delta);
                 match &mut arm.kind {
                     ast::SelectArmKind::Recv { channel, .. } => offset_expr(channel, delta),
+                    ast::SelectArmKind::Send { channel, value, .. } => {
+                        offset_expr(channel, delta);
+                        offset_expr(value, delta);
+                    }
                     ast::SelectArmKind::Timeout(e) => offset_expr(e, delta),
                     ast::SelectArmKind::Default => {}
                 }
@@ -385,6 +402,802 @@ fn offset_expr(e: &mut ast::Expr, delta: i64) {
         }
         _ => {}
     }
+}
+
+// ---- rich import renaming ----
+// An alias/grouped import renames the imported declarations
+// (selected names to their alias, everything else to a hidden
+// unique prefix) and rewrites references among the imported
+// items, so dependencies keep working without polluting the
+// importer's namespace. Local bindings shadow top-level names
+// and are never renamed.
+
+type RenameMap = std::collections::HashMap<String, String>;
+
+fn rename_bound_name(name: &str, map: &RenameMap) -> Option<String> {
+    // Trait uses may be encoded `Converter$Int`.
+    if let Some((base, rest)) = name.split_once('$') {
+        if let Some(new) = map.get(base) {
+            return Some(format!("{new}${rest}"));
+        }
+    }
+    map.get(name).cloned()
+}
+
+fn rename_type(t: &mut ast::TypeExpr, map: &RenameMap) {
+    match t {
+        ast::TypeExpr::Named(name, _) => {
+            if let Some(new) = map.get(name) {
+                *name = new.clone();
+            }
+        }
+        ast::TypeExpr::Option(inner, _) | ast::TypeExpr::List(inner, _) => rename_type(inner, map),
+        ast::TypeExpr::Result(a, b, _) => {
+            rename_type(a, map);
+            rename_type(b, map);
+        }
+        ast::TypeExpr::Tuple(ts, _) => {
+            for t in ts {
+                rename_type(t, map);
+            }
+        }
+        ast::TypeExpr::Generic(name, args, _) => {
+            if !name.starts_with('$') && name != "Array" {
+                if let Some(new) = rename_bound_name(name, map) {
+                    *name = new;
+                }
+            }
+            for a in args {
+                rename_type(a, map);
+            }
+        }
+        ast::TypeExpr::Fn(params, ret, _) => {
+            for p in params {
+                rename_type(p, map);
+            }
+            rename_type(ret, map);
+        }
+        ast::TypeExpr::Ref(_, inner, _) => rename_type(inner, map),
+    }
+}
+
+fn pattern_bindings(p: &ast::Pattern, out: &mut Vec<String>) {
+    match p {
+        ast::Pattern::Binding(n) => out.push(n.clone()),
+        ast::Pattern::Variant(_, binds) => out.extend(binds.iter().cloned()),
+        ast::Pattern::Tuple(ps) | ast::Pattern::Or(ps) => {
+            for p in ps {
+                pattern_bindings(p, out);
+            }
+        }
+        ast::Pattern::At(n, inner) => {
+            out.push(n.clone());
+            pattern_bindings(inner, out);
+        }
+        ast::Pattern::Struct { fields, .. } => {
+            for (_, p) in fields {
+                pattern_bindings(p, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rename_pattern(p: &mut ast::Pattern, map: &RenameMap) {
+    match p {
+        ast::Pattern::Variant(name, _) => {
+            if let Some((owner, variant)) = name.clone().split_once("::") {
+                if let Some(new) = map.get(owner) {
+                    *name = format!("{new}::{variant}");
+                }
+            }
+        }
+        ast::Pattern::Tuple(ps) | ast::Pattern::Or(ps) => {
+            for p in ps {
+                rename_pattern(p, map);
+            }
+        }
+        ast::Pattern::At(_, inner) => rename_pattern(inner, map),
+        ast::Pattern::Struct { name, fields, .. } => {
+            if let Some(new) = map.get(name) {
+                *name = new.clone();
+            }
+            for (_, p) in fields {
+                rename_pattern(p, map);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rename_block(b: &mut ast::Block, map: &RenameMap, bound: &mut Vec<String>) {
+    let saved = bound.len();
+    for s in &mut b.stmts {
+        rename_stmt(s, map, bound);
+    }
+    if let Some(tail) = &mut b.tail {
+        rename_expr(tail, map, bound);
+    }
+    bound.truncate(saved);
+}
+
+fn rename_stmt(s: &mut ast::Stmt, map: &RenameMap, bound: &mut Vec<String>) {
+    match s {
+        ast::Stmt::Let {
+            name, ty, value, ..
+        } => {
+            if let Some(t) = ty {
+                rename_type(t, map);
+            }
+            rename_expr(value, map, bound);
+            bound.push(name.clone());
+        }
+        ast::Stmt::Assign { place, value, .. } => {
+            rename_expr(place, map, bound);
+            rename_expr(value, map, bound);
+        }
+        ast::Stmt::Return(e, _) => {
+            if let Some(e) = e {
+                rename_expr(e, map, bound);
+            }
+        }
+        ast::Stmt::If {
+            cond, then, els, ..
+        } => {
+            rename_expr(cond, map, bound);
+            rename_block(then, map, bound);
+            if let Some(els) = els {
+                match &mut **els {
+                    ast::StmtOrBlock::Block(b) => rename_block(b, map, bound),
+                    ast::StmtOrBlock::If(inner) => rename_stmt(inner, map, bound),
+                }
+            }
+        }
+        ast::Stmt::While {
+            cond,
+            body,
+            invariants,
+            variant,
+            ..
+        } => {
+            rename_expr(cond, map, bound);
+            for e in invariants {
+                rename_expr(e, map, bound);
+            }
+            if let Some(e) = variant {
+                rename_expr(e, map, bound);
+            }
+            rename_block(body, map, bound);
+        }
+        ast::Stmt::For {
+            name,
+            from,
+            to,
+            body,
+            invariants,
+            variant,
+            ..
+        } => {
+            rename_expr(from, map, bound);
+            rename_expr(to, map, bound);
+            for e in invariants {
+                rename_expr(e, map, bound);
+            }
+            if let Some(e) = variant {
+                rename_expr(e, map, bound);
+            }
+            bound.push(name.clone());
+            rename_block(body, map, bound);
+            bound.pop();
+        }
+        ast::Stmt::ForEach {
+            name,
+            iter,
+            body,
+            invariants,
+            variant,
+            ..
+        } => {
+            rename_expr(iter, map, bound);
+            for e in invariants {
+                rename_expr(e, map, bound);
+            }
+            if let Some(e) = variant {
+                rename_expr(e, map, bound);
+            }
+            bound.push(name.clone());
+            rename_block(body, map, bound);
+            bound.pop();
+        }
+        ast::Stmt::LetTuple { names, value, .. } => {
+            rename_expr(value, map, bound);
+            bound.extend(names.iter().cloned());
+        }
+        ast::Stmt::Expr(e) => rename_expr(e, map, bound),
+        ast::Stmt::GuardLet {
+            name, value, els, ..
+        } => {
+            rename_expr(value, map, bound);
+            bound.push(name.clone());
+            rename_block(els, map, bound);
+            bound.pop();
+        }
+        ast::Stmt::LocalFn(decl) => rename_fn(decl, map),
+        ast::Stmt::Break(..) | ast::Stmt::Continue(..) => {}
+    }
+}
+
+fn rename_expr(e: &mut ast::Expr, map: &RenameMap, bound: &mut Vec<String>) {
+    match &mut e.kind {
+        ast::ExprKind::Name(name) => {
+            if !bound.iter().any(|b| b == name) {
+                if let Some(new) = map.get(name) {
+                    *name = new.clone();
+                }
+            }
+        }
+        ast::ExprKind::Qualified(parts) => {
+            if parts.len() >= 2 {
+                if let Some(new) = map.get(&parts[0]) {
+                    parts[0] = new.clone();
+                }
+            }
+        }
+        ast::ExprKind::Unary(_, inner)
+        | ast::ExprKind::Try(inner)
+        | ast::ExprKind::Await(inner)
+        | ast::ExprKind::Yield(inner)
+        | ast::ExprKind::YieldFrom(inner)
+        | ast::ExprKind::Spread(inner) => rename_expr(inner, map, bound),
+        ast::ExprKind::Binary(_, a, b)
+        | ast::ExprKind::Index(a, b)
+        | ast::ExprKind::Coalesce(a, b) => {
+            rename_expr(a, map, bound);
+            rename_expr(b, map, bound);
+        }
+        ast::ExprKind::Call(callee, args) => {
+            rename_expr(callee, map, bound);
+            for a in args {
+                rename_expr(a, map, bound);
+            }
+        }
+        ast::ExprKind::Field(recv, _) => rename_expr(recv, map, bound),
+        ast::ExprKind::StructLit(name, fields) => {
+            if let Some(new) = map.get(name) {
+                *name = new.clone();
+            }
+            for (_, v, _) in fields {
+                rename_expr(v, map, bound);
+            }
+        }
+        ast::ExprKind::ListLit(items)
+        | ast::ExprKind::TupleLit(items)
+        | ast::ExprKind::SpreadList(items) => {
+            for i in items {
+                rename_expr(i, map, bound);
+            }
+        }
+        ast::ExprKind::GenericCall(name, type_args, args) => {
+            if !bound.iter().any(|b| b == name) {
+                if let Some(new) = map.get(name) {
+                    *name = new.clone();
+                }
+            }
+            for t in type_args {
+                rename_type(t, map);
+            }
+            for a in args {
+                rename_expr(a, map, bound);
+            }
+        }
+        ast::ExprKind::Lambda { params, ret, body }
+        | ast::ExprKind::AsyncLambda { params, ret, body } => {
+            for (_, t, _) in params.iter_mut() {
+                if let Some(t) = t {
+                    rename_type(t, map);
+                }
+            }
+            if let Some(t) = ret {
+                rename_type(t, map);
+            }
+            let saved = bound.len();
+            bound.extend(params.iter().map(|(n, _, _)| n.clone()));
+            rename_expr(body, map, bound);
+            bound.truncate(saved);
+        }
+        ast::ExprKind::If(cond, then, els) => {
+            rename_expr(cond, map, bound);
+            rename_block(then, map, bound);
+            rename_block(els, map, bound);
+        }
+        ast::ExprKind::Match(scrut, arms) | ast::ExprKind::When(scrut, arms) => {
+            rename_expr(scrut, map, bound);
+            for arm in arms {
+                rename_pattern(&mut arm.pattern, map);
+                let saved = bound.len();
+                let mut binds = Vec::new();
+                pattern_bindings(&arm.pattern, &mut binds);
+                bound.extend(binds);
+                if let Some(g) = &mut arm.guard {
+                    rename_expr(g, map, bound);
+                }
+                match &mut arm.body {
+                    ast::ArmBody::Expr(e) => rename_expr(e, map, bound),
+                    ast::ArmBody::Block(b) => rename_block(b, map, bound),
+                }
+                bound.truncate(saved);
+            }
+        }
+        ast::ExprKind::Block(b) | ast::ExprKind::Defer(b) => rename_block(b, map, bound),
+        ast::ExprKind::Guard { cond, els } => {
+            rename_expr(cond, map, bound);
+            rename_block(els, map, bound);
+        }
+        ast::ExprKind::Select(arms) => {
+            for arm in arms {
+                match &mut arm.kind {
+                    ast::SelectArmKind::Recv { channel, .. } => rename_expr(channel, map, bound),
+                    ast::SelectArmKind::Send { channel, value, .. } => {
+                        rename_expr(channel, map, bound);
+                        rename_expr(value, map, bound);
+                    }
+                    ast::SelectArmKind::Timeout(e) => rename_expr(e, map, bound),
+                    ast::SelectArmKind::Default => {}
+                }
+                rename_block(&mut arm.body, map, bound);
+            }
+        }
+        ast::ExprKind::MacroCall(_, args) => {
+            for a in args {
+                rename_expr(a, map, bound);
+            }
+        }
+        ast::ExprKind::NamedArg(_, v) => rename_expr(v, map, bound),
+        ast::ExprKind::SafeNav(recv, _, args) => {
+            rename_expr(recv, map, bound);
+            if let Some(args) = args {
+                for a in args {
+                    rename_expr(a, map, bound);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rename_bounds(params: &mut [(String, Option<String>)], map: &RenameMap) {
+    for (_, bound) in params {
+        if let Some(b) = bound {
+            *b = b
+                .split('+')
+                .map(|one| rename_bound_name(one, map).unwrap_or_else(|| one.to_string()))
+                .collect::<Vec<_>>()
+                .join("+");
+        }
+    }
+}
+
+fn rename_fn(f: &mut ast::FnDecl, map: &RenameMap) {
+    rename_bounds(&mut f.type_params, map);
+    for (_, t, _) in &mut f.params {
+        rename_type(t, map);
+    }
+    rename_type(&mut f.ret, map);
+    for d in f.defaults.iter_mut().flatten() {
+        rename_expr(d, map, &mut Vec::new());
+    }
+    for e in &mut f.requires {
+        rename_expr(e, map, &mut Vec::new());
+    }
+    for e in &mut f.ensures {
+        rename_expr(e, map, &mut Vec::new());
+    }
+    let mut bound: Vec<String> = f.params.iter().map(|(n, _, _)| n.clone()).collect();
+    rename_block(&mut f.body, map, &mut bound);
+}
+
+fn decl_name(item: &ast::Item) -> Option<String> {
+    // Traits keep their names under rich imports: checker
+    // semantics for Clone/Default are keyed by trait name,
+    // and a trait name alone grants no values.
+    match item {
+        ast::Item::Fn(f) if !f.name.starts_with('$') => Some(f.name.clone()),
+        ast::Item::Struct(s) => Some(s.name.clone()),
+        ast::Item::Enum(e) => Some(e.name.clone()),
+        ast::Item::Const(c) if !c.name.starts_with('$') => Some(c.name.clone()),
+        ast::Item::TypeAlias(a) => Some(a.name.clone()),
+        ast::Item::Class(c) => Some(c.name.clone()),
+        ast::Item::Macro(m) => Some(m.name.clone()),
+        ast::Item::Actor(a) => Some(a.name.clone()),
+        _ => None,
+    }
+}
+
+fn rename_item(item: &mut ast::Item, map: &RenameMap) {
+    match item {
+        ast::Item::Import(..) => {}
+        ast::Item::Fn(f) => {
+            if let Some(new) = map.get(&f.name) {
+                f.name = new.clone();
+            }
+            rename_fn(f, map);
+        }
+        ast::Item::Struct(s) => {
+            if let Some(new) = map.get(&s.name) {
+                s.name = new.clone();
+            }
+            for (_, t, _) in &mut s.fields {
+                rename_type(t, map);
+            }
+            for (_, _, t, init, _) in &mut s.special_fields {
+                rename_type(t, map);
+                rename_expr(init, map, &mut Vec::new());
+            }
+        }
+        ast::Item::Enum(e) => {
+            if let Some(new) = map.get(&e.name) {
+                e.name = new.clone();
+            }
+            for (_, payload, _) in &mut e.variants {
+                for t in payload {
+                    rename_type(t, map);
+                }
+            }
+        }
+        ast::Item::Const(c) => {
+            if let Some(new) = map.get(&c.name) {
+                c.name = new.clone();
+            } else if let Some(rest) = c.name.clone().strip_prefix("$static$") {
+                if let Some((owner, field)) = rest.split_once('$') {
+                    if let Some(new) = map.get(owner) {
+                        c.name = format!("$static${new}${field}");
+                    }
+                }
+            } else if let Some(rest) = c.name.clone().strip_prefix("$class$") {
+                if let Some(new) = map.get(rest) {
+                    c.name = format!("$class${new}");
+                }
+            } else if c.name.starts_with("$meta$") {
+                // `$meta$<kind>$<key>`: key may start with a
+                // renamed declaration (`Type$method`, `fn`).
+                let parts: Vec<&str> = c.name.splitn(3, '$').collect();
+                if parts.len() == 3 {
+                    let key = parts[2];
+                    let (head, tail) = match key.split_once('$') {
+                        Some((h, t)) => (h, Some(t)),
+                        None => (key, None),
+                    };
+                    if let Some(new) = map.get(head) {
+                        c.name = match tail {
+                            Some(t) => format!("$meta${}${new}${t}", parts[1]),
+                            None => format!("$meta${}${new}", parts[1]),
+                        };
+                    }
+                }
+            }
+            rename_type(&mut c.ty, map);
+            rename_expr(&mut c.value, map, &mut Vec::new());
+        }
+        ast::Item::Impl(im) => {
+            if let Some(new) = map.get(&im.type_name) {
+                im.type_name = new.clone();
+            }
+            if let Some(t) = &mut im.trait_name {
+                if let Some(new) = rename_bound_name(t, map) {
+                    *t = new;
+                }
+            }
+            for (_, t, _) in &mut im.assoc_types {
+                rename_type(t, map);
+            }
+            for (_, t, init, _) in &mut im.companion_statics {
+                rename_type(t, map);
+                rename_expr(init, map, &mut Vec::new());
+            }
+            for m in &mut im.methods {
+                rename_fn(m, map);
+            }
+        }
+        ast::Item::Trait(t) => {
+            if let Some(new) = map.get(&t.name) {
+                t.name = new.clone();
+            }
+            for (_, default, _) in &mut t.assoc_types {
+                if let Some(d) = default {
+                    rename_type(d, map);
+                }
+            }
+            for m in &mut t.methods {
+                for (_, ty, _) in &mut m.params {
+                    rename_type(ty, map);
+                }
+                rename_type(&mut m.ret, map);
+            }
+        }
+        ast::Item::TypeAlias(a) => {
+            if let Some(new) = map.get(&a.name) {
+                a.name = new.clone();
+            }
+            rename_type(&mut a.ty, map);
+        }
+        ast::Item::Macro(m) => {
+            if let Some(new) = map.get(&m.name) {
+                m.name = new.clone();
+            }
+            rename_expr(&mut m.body, map, &mut Vec::new());
+        }
+        ast::Item::Actor(a) => {
+            if let Some(new) = map.get(&a.name) {
+                a.name = new.clone();
+            }
+            for (_, t, _) in &mut a.fields {
+                rename_type(t, map);
+            }
+            for m in &mut a.methods {
+                rename_fn(m, map);
+            }
+        }
+        ast::Item::Class(c) => {
+            if let Some(new) = map.get(&c.name) {
+                c.name = new.clone();
+            }
+            rename_bounds(&mut c.type_params, map);
+            if let Some((parent, _)) = &mut c.parent {
+                if let Some(new) = map.get(parent) {
+                    *parent = new.clone();
+                }
+            }
+            for t in &mut c.parent_args {
+                rename_type(t, map);
+            }
+            for (t, _) in &mut c.implements {
+                if let Some(new) = rename_bound_name(t, map) {
+                    *t = new;
+                }
+            }
+            for field in &mut c.fields {
+                rename_type(&mut field.ty, map);
+                if let Some(d) = &mut field.default {
+                    rename_expr(d, map, &mut Vec::new());
+                }
+            }
+            for method in &mut c.methods {
+                rename_fn(&mut method.decl, map);
+            }
+            for inv in &mut c.invariants {
+                rename_expr(inv, map, &mut Vec::new());
+            }
+        }
+    }
+}
+
+/// Rewrite `alias::name` references in the importer's own
+/// items to the renamed declaration `alias$name`, and
+/// `alias::Type` in type position likewise.
+fn rewrite_alias_refs(items: &mut [ast::Item], alias: &str) {
+    fn expr(e: &mut ast::Expr, alias: &str) {
+        if let ast::ExprKind::Qualified(parts) = &e.kind {
+            if parts.len() == 2 && parts[0] == alias {
+                e.kind = ast::ExprKind::Name(format!("{alias}${}", parts[1]));
+                return;
+            }
+        }
+        // Reuse the rename walker with an empty map for
+        // traversal by handling children through a marker:
+        // simpler to walk with rename_expr on a map that
+        // maps nothing but recurse here for Qualified.
+        match &mut e.kind {
+            ast::ExprKind::Call(callee, args) => {
+                expr(callee, alias);
+                for a in args {
+                    expr(a, alias);
+                }
+            }
+            ast::ExprKind::Field(recv, _) => expr(recv, alias),
+            ast::ExprKind::Binary(_, a, b) | ast::ExprKind::Index(a, b) => {
+                expr(a, alias);
+                expr(b, alias);
+            }
+            ast::ExprKind::Unary(_, inner)
+            | ast::ExprKind::Try(inner)
+            | ast::ExprKind::Await(inner) => expr(inner, alias),
+            ast::ExprKind::ListLit(items) | ast::ExprKind::TupleLit(items) => {
+                for i in items {
+                    expr(i, alias);
+                }
+            }
+            ast::ExprKind::StructLit(_, fields) => {
+                for (_, v, _) in fields {
+                    expr(v, alias);
+                }
+            }
+            ast::ExprKind::Block(b) => block(b, alias),
+            ast::ExprKind::If(cond, then, els) => {
+                expr(cond, alias);
+                block(then, alias);
+                block(els, alias);
+            }
+            ast::ExprKind::Match(scrut, arms) => {
+                expr(scrut, alias);
+                for arm in arms {
+                    if let Some(g) = &mut arm.guard {
+                        expr(g, alias);
+                    }
+                    match &mut arm.body {
+                        ast::ArmBody::Expr(e) => expr(e, alias),
+                        ast::ArmBody::Block(b) => block(b, alias),
+                    }
+                }
+            }
+            ast::ExprKind::Lambda { body, .. } | ast::ExprKind::AsyncLambda { body, .. } => {
+                expr(body, alias)
+            }
+            ast::ExprKind::GenericCall(_, _, args) => {
+                for a in args {
+                    expr(a, alias);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn block(b: &mut ast::Block, alias: &str) {
+        for s in &mut b.stmts {
+            stmt(s, alias);
+        }
+        if let Some(t) = &mut b.tail {
+            expr(t, alias);
+        }
+    }
+    fn stmt(s: &mut ast::Stmt, alias: &str) {
+        match s {
+            ast::Stmt::Let { ty: t, value, .. } => {
+                if let Some(t) = t {
+                    ty(t, alias);
+                }
+                expr(value, alias);
+            }
+            ast::Stmt::Assign { place, value, .. } => {
+                expr(place, alias);
+                expr(value, alias);
+            }
+            ast::Stmt::Return(Some(e), _) => {
+                expr(e, alias);
+            }
+            ast::Stmt::Return(None, _) => {}
+            ast::Stmt::Expr(e) => expr(e, alias),
+            ast::Stmt::If {
+                cond, then, els, ..
+            } => {
+                expr(cond, alias);
+                block(then, alias);
+                if let Some(els) = els {
+                    match &mut **els {
+                        ast::StmtOrBlock::Block(b) => block(b, alias),
+                        ast::StmtOrBlock::If(inner) => stmt(inner, alias),
+                    }
+                }
+            }
+            ast::Stmt::While { cond, body, .. } => {
+                expr(cond, alias);
+                block(body, alias);
+            }
+            ast::Stmt::For { from, to, body, .. } => {
+                expr(from, alias);
+                expr(to, alias);
+                block(body, alias);
+            }
+            ast::Stmt::ForEach { iter, body, .. } => {
+                expr(iter, alias);
+                block(body, alias);
+            }
+            ast::Stmt::LetTuple { value, .. } => expr(value, alias),
+            _ => {}
+        }
+    }
+    fn ty(t: &mut ast::TypeExpr, alias: &str) {
+        match t {
+            ast::TypeExpr::Generic(name, args, span) if name == "$assoc" => {
+                if let [ast::TypeExpr::Named(owner, _), ast::TypeExpr::Named(member, _)] =
+                    args.as_slice()
+                {
+                    if owner == alias {
+                        *t = ast::TypeExpr::Named(format!("{alias}${member}"), *span);
+                        return;
+                    }
+                }
+                for a in args {
+                    ty(a, alias);
+                }
+            }
+            ast::TypeExpr::Option(inner, _) | ast::TypeExpr::List(inner, _) => ty(inner, alias),
+            ast::TypeExpr::Result(a, b, _) => {
+                ty(a, alias);
+                ty(b, alias);
+            }
+            ast::TypeExpr::Tuple(ts, _) => {
+                for t in ts {
+                    ty(t, alias);
+                }
+            }
+            ast::TypeExpr::Generic(_, args, _) => {
+                for a in args {
+                    ty(a, alias);
+                }
+            }
+            ast::TypeExpr::Fn(params, ret, _) => {
+                for p in params {
+                    ty(p, alias);
+                }
+                ty(ret, alias);
+            }
+            ast::TypeExpr::Ref(_, inner, _) => ty(inner, alias),
+            ast::TypeExpr::Named(_, _) => {}
+        }
+    }
+    for item in items {
+        match item {
+            ast::Item::Fn(f) => {
+                for (_, t, _) in &mut f.params {
+                    ty(t, alias);
+                }
+                ty(&mut f.ret, alias);
+                block(&mut f.body, alias);
+            }
+            ast::Item::Impl(im) => {
+                for m in &mut im.methods {
+                    for (_, t, _) in &mut m.params {
+                        ty(t, alias);
+                    }
+                    ty(&mut m.ret, alias);
+                    block(&mut m.body, alias);
+                }
+            }
+            ast::Item::Class(c) => {
+                for field in &mut c.fields {
+                    ty(&mut field.ty, alias);
+                    if let Some(d) = &mut field.default {
+                        expr(d, alias);
+                    }
+                }
+                for method in &mut c.methods {
+                    for (_, t, _) in &mut method.decl.params {
+                        ty(t, alias);
+                    }
+                    ty(&mut method.decl.ret, alias);
+                    block(&mut method.decl.body, alias);
+                }
+            }
+            ast::Item::Struct(s) => {
+                for (_, t, _) in &mut s.fields {
+                    ty(t, alias);
+                }
+            }
+            ast::Item::Const(c) => {
+                ty(&mut c.ty, alias);
+                expr(&mut c.value, alias);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn cfg_matches(cfg: &str) -> bool {
+    let (neg, name) = match cfg.strip_prefix('!') {
+        Some(n) => (true, n),
+        None => (false, cfg),
+    };
+    let yes = match name {
+        "linux" => cfg!(target_os = "linux"),
+        "macos" => cfg!(target_os = "macos"),
+        "windows" => cfg!(target_os = "windows"),
+        "android" => cfg!(target_os = "android"),
+        "ios" => cfg!(target_os = "ios"),
+        "unix" => cfg!(unix),
+        "debug" => cfg!(debug_assertions),
+        "release" => !cfg!(debug_assertions),
+        _ => false,
+    };
+    yes != neg
 }
 
 // ---- module loader ----
@@ -413,6 +1226,7 @@ struct Loader {
     /// The loader must load exactly these, not re-resolve each
     /// import against only its importer's requirement.
     preferred: std::collections::HashMap<String, (String, Option<std::path::PathBuf>)>,
+    rich_import_counter: usize,
 }
 
 impl Loader {
@@ -427,6 +1241,7 @@ impl Loader {
             seen_extra: Vec::new(),
             seen_pins: Vec::new(),
             preferred: std::collections::HashMap::new(),
+            rich_import_counter: 0,
         }
     }
 
@@ -519,7 +1334,13 @@ impl Loader {
         let extra = self.seen_extra.clone();
         if let Some(pin) = self.seen_pins.iter().find(|p| p.name == pkg) {
             let pin_ok = match &req {
-                Some(req) => tools::requirement_matches(req, &pin.version),
+                // A dist-tag requirement honours the lock pin
+                // recorded from its channel resolution, like
+                // the graph resolver; `yevc update` re-resolves.
+                Some(req) => {
+                    tools::requirement_dist_tag(req).is_some()
+                        || tools::requirement_matches(req, &pin.version)
+                }
                 None => true,
             };
             if pin_ok {
@@ -580,12 +1401,25 @@ impl Loader {
             .unwrap_or_else(|| std::path::PathBuf::from("."));
         self.stack.push(canonical.to_path_buf());
         let mut items = Vec::new();
+        let mut own_start = 0usize;
+        let mut aliases: Vec<String> = Vec::new();
         let mut result: Result<(), Vec<FileDiag>> = Ok(());
         for item in prog.items {
             match item {
-                ast::Item::Import(rel, span) => {
-                    match self.load_import(&rel, span, display, &parent) {
-                        Ok(sub) => items.extend(sub),
+                ast::Item::Import(rel, span, kind, cfg) => {
+                    if let Some(cfg) = &cfg {
+                        if !cfg_matches(cfg) {
+                            continue;
+                        }
+                    }
+                    if let ast::ImportKind::Alias(a) = &kind {
+                        aliases.push(a.clone());
+                    }
+                    match self.load_import_kind(&rel, span, display, &parent, &kind) {
+                        Ok(sub) => {
+                            items.extend(sub);
+                            own_start = items.len();
+                        }
                         Err(e) => {
                             result = Err(e);
                             break;
@@ -600,16 +1434,21 @@ impl Loader {
         }
         self.stack.pop();
         result?;
+        for alias in &aliases {
+            let _ = own_start;
+            rewrite_alias_refs(&mut items, alias);
+        }
         self.done.insert(canonical.to_path_buf());
         Ok(items)
     }
 
-    fn load_import(
+    fn load_import_kind(
         &mut self,
         rel: &str,
         span: diag::Span,
         importer_display: &str,
         importer_dir: &std::path::Path,
+        kind: &ast::ImportKind,
     ) -> Result<Vec<ast::Item>, Vec<FileDiag>> {
         let err = |msg: String| {
             vec![FileDiag::new(
@@ -647,10 +1486,58 @@ impl Loader {
                 dep_path.display()
             )));
         }
-        if self.done.contains(&canonical) {
+        let rich = matches!(kind, ast::ImportKind::Alias(_) | ast::ImportKind::Names(_));
+        if self.done.contains(&canonical) && !rich {
             return Ok(Vec::new());
         }
-        self.load(&dep_path.display().to_string(), &canonical, None)
+        let was_done = self.done.contains(&canonical);
+        if rich {
+            // A rich import needs its own renamed copy even
+            // when the file was already loaded plainly, and
+            // must not mark the file plain-loaded.
+            self.done.remove(&canonical);
+        }
+        let mut items = self.load(&dep_path.display().to_string(), &canonical, None)?;
+        if rich {
+            if was_done {
+                self.done.insert(canonical.clone());
+            } else {
+                self.done.remove(&canonical);
+            }
+            self.rich_import_counter += 1;
+            let counter = self.rich_import_counter;
+            let decls: Vec<String> = items.iter().filter_map(decl_name).collect();
+            let mut map: RenameMap = RenameMap::new();
+            match kind {
+                ast::ImportKind::Alias(alias) => {
+                    for d in &decls {
+                        map.insert(d.clone(), format!("{alias}${d}"));
+                    }
+                }
+                ast::ImportKind::Names(names) => {
+                    for (name, alias) in names {
+                        let is_trait = items
+                            .iter()
+                            .any(|i| matches!(i, ast::Item::Trait(t) if &t.name == name));
+                        if !decls.contains(name) && !is_trait {
+                            return Err(err(format!("import `{rel}` has no declaration `{name}`")));
+                        }
+                        map.insert(name.clone(), alias.clone().unwrap_or_else(|| name.clone()));
+                    }
+                    for d in &decls {
+                        map.entry(d.clone())
+                            .or_insert_with(|| format!("$import{counter}${d}"));
+                    }
+                }
+                _ => unreachable!(),
+            }
+            // Identity entries need no rewriting.
+            map.retain(|k, v| k != v);
+            for item in &mut items {
+                rename_item(item, &map);
+            }
+        }
+        Ok(items)
     }
 }
 
@@ -792,7 +1679,7 @@ fn usage_text() -> String {
          \x20 yevc emit-yir <file.yev> [--opt]\n\
          \x20 yevc emit-asm <file.yev> [--opt]\n\
          \x20 yevc emit-asm-aarch64 <file.yev> [--opt]\n\
-         \x20 yevc build <file.yev> -o <output> [--opt] [--opt-stats] [--linker=cc] [--debug-map] [--contracts=<level>]\n\
+         \x20 yevc build <file.yev> -o <output> [--opt] [--opt-stats] [--mode=debug|release|profile|sanitized|reproducible] [--lto] [--pgo=<profile.json>] [--size] [--debug-info] [--strip] [--linker=cc] [--debug-map] [--contracts=<level>]\n\
          \x20 yevc disasm <executable> [--check]\n\
          \x20 yevc build <project-dir> [--locked] [--offline] [--frozen]\n\
          \x20 yevc new <name>\n\
@@ -822,6 +1709,14 @@ fn usage_text() -> String {
          \x20 yevc registry token list <registry-dir>\n\
          \x20 yevc registry token revoke <registry-dir> --owner <name> [--id <prefix>]\n\
          \x20 yevc registry audit <registry-dir>\n\
+         \x20 yevc registry owner add|remove|transfer <dir|https://…> <package> <owner>\n\
+         \x20 yevc registry rotate-signer <dir|https://…> <package> --old-key <f> --new-key <f>\n\
+         \x20 yevc registry channel <https://…> <package> <version> <stable|beta|nightly|none>\n\
+         \x20 yevc registry advisory <https://…> <package> <version> <id> <severity> <summary> [fixed_in]\n\
+         \x20 yevc registry search <dir|https://…> [query]\n\
+         \x20 yevc registry audit-head <registry-dir>\n\
+         \x20 yevc registry block|unblock <registry-dir> <package>\n\
+         \x20 yevc registry blocked <registry-dir>\n\
          \x20 yevc add <project-dir> <name> [<requirement>]\n\
          \x20 yevc keygen <key-file>\n\
          \x20 yevc verify <package-dir>\n\
@@ -831,6 +1726,9 @@ fn usage_text() -> String {
          \x20 yevc trace <file.yev> [--fn <name>] [--all] [--json] [-- args...]\n\
          \x20 yevc profile <file.yev> [--fn <name>] [--all] [--json] [-- args...]\n\
          \x20 yevc debug <file.yev> [--break <fn|line>]... [--all] [-- args...]\n\
+         \x20 yevc dap <file.yev> [--all] [-- args...]\n\
+         \x20 yevc debug-native <executable> [--break <symbol>]... [--attach <pid>] [-- args...]\n\
+         \x20 yevc debug-native --core <core-file> [<executable>]\n\
          \x20 yevc mobile init <dir> --name <app name> --id <com.example.app> [--platforms android,ios] [--permission camera=\"reason\"]\n\
          \x20 yevc mobile check <dir> [--json]\n\
          \x20 yevc mobile privacy <dir> [--json] [--out <dir>]\n\
@@ -976,6 +1874,8 @@ fn main() -> ExitCode {
         "trace" => return cmd_trace(rest, false),
         "profile" => return cmd_trace(rest, true),
         "debug" => return cmd_debug(rest),
+        "dap" => return cmd_dap(rest),
+        "debug-native" => return native_debug::cmd_debug_native(rest),
         "publish" => return cmd_publish_args(rest),
         "yank" => return cmd_yank_args(rest, true),
         "unyank" => return cmd_yank_args(rest, false),
@@ -1067,6 +1967,7 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             let mut module = yir::lower(&front.prog, &mut front.checker);
+            opt::eliminate_tail_calls(&mut module);
             if emit_opt {
                 opt::optimize(&mut module);
             }
@@ -1177,6 +2078,14 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let mut opt_stats = false;
     let mut use_cc = false;
     let mut debug_map = false;
+    // Build profiles (spec 16.4, std/compiler_runtime.yev):
+    // debug / release / profile / sanitized / reproducible.
+    let mut mode: Option<String> = None;
+    let mut lto = false;
+    let mut size_first = false;
+    let mut debug_info = false;
+    let mut strip = false;
+    let mut pgo_path: Option<String> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -1209,6 +2118,41 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 debug_map = true;
                 i += 1;
             }
+            "--lto" => {
+                lto = true;
+                opt = true;
+                i += 1;
+            }
+            "--size" => {
+                size_first = true;
+                opt = true;
+                i += 1;
+            }
+            "--debug-info" => {
+                debug_info = true;
+                i += 1;
+            }
+            "--strip" => {
+                strip = true;
+                i += 1;
+            }
+            other if other.starts_with("--mode=") => {
+                let m = other["--mode=".len()..].to_string();
+                if !["debug", "release", "profile", "sanitized", "reproducible"]
+                    .contains(&m.as_str())
+                {
+                    return usage_error(&format!(
+                        "unknown build mode `{m}` (debug|release|profile|sanitized|reproducible)"
+                    ));
+                }
+                mode = Some(m);
+                i += 1;
+            }
+            other if other.starts_with("--pgo=") => {
+                pgo_path = Some(other["--pgo=".len()..].to_string());
+                opt = true;
+                i += 1;
+            }
             other if other.starts_with('-') => {
                 return usage_error(&format!("unknown flag `{other}` for `build`"));
             }
@@ -1233,10 +2177,69 @@ fn cmd_build(args: &[String]) -> ExitCode {
         }
     };
     let mut module = yir::lower(&front.prog, &mut front.checker);
+    opt::eliminate_tail_calls(&mut module);
+    // Mode policy mirrors crt_profile in std/compiler_runtime.yev.
+    let mut sanitized = false;
+    match mode.as_deref() {
+        Some("debug") => {
+            opt = false;
+            debug_info = true;
+            debug_map = true;
+        }
+        Some("release") => {
+            opt = true;
+            lto = true;
+            strip = true;
+        }
+        Some("profile") => {
+            opt = true;
+            debug_info = true;
+        }
+        Some("sanitized") => {
+            opt = true;
+            debug_info = true;
+            sanitized = true;
+            if pgo_path.is_some() {
+                return usage_error("PGO data is not used in sanitized mode (profile policy)");
+            }
+        }
+        Some("reproducible") => {
+            opt = true;
+            lto = true;
+            strip = true;
+            if pgo_path.is_some() {
+                // Reproducible only with the profile data locked
+                // alongside; the caller locks it by passing the
+                // same file — its hash is printed below.
+                eprintln!("yevc: reproducible build with locked PGO data");
+            }
+        }
+        _ => {}
+    }
     if opt {
-        let stats = opt::optimize(&mut module);
+        let mut opts = opt::OptOptions {
+            lto,
+            size_first,
+            ..Default::default()
+        };
+        if let Some(pgo) = &pgo_path {
+            match load_pgo(pgo) {
+                Ok(calls) => opts.pgo_calls = calls,
+                Err(e) => {
+                    eprintln!("yevc: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        let stats = opt::optimize_with(&mut module, &opts);
         if opt_stats {
             eprintln!("opt: {stats}");
+        }
+    }
+    if sanitized {
+        let n = opt::sanitize(&mut module);
+        if opt_stats {
+            eprintln!("sanitize: {n} pointer checks");
         }
     }
     if let Err(e) = module.verify() {
@@ -1265,16 +2268,94 @@ fn cmd_build(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     }
-    build(&module, &output, use_cc, false)
+    let debug_fns: Vec<assembler::DebugFn> = if debug_info && !use_cc {
+        module
+            .fns
+            .iter()
+            .map(|f| {
+                let (file, line) = front.file_for_line(f.line);
+                // Relative paths only: no absolute path is ever
+                // embedded (reproducible-build policy).
+                let file = std::path::Path::new(&file)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or(file);
+                assembler::DebugFn {
+                    symbol: codegen::mangle(&f.name),
+                    name: f.name.clone(),
+                    file,
+                    line: line.max(1) as u32,
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let code = build_ex(&module, &output, use_cc, false, strip, &debug_fns);
+    if code == ExitCode::SUCCESS && mode.as_deref() == Some("reproducible") {
+        if let Ok(bytes) = std::fs::read(&output) {
+            println!("sha256: {}", tools::sha256_hex(&bytes));
+        }
+    }
+    code
+}
+
+/// Load PGO call counts from `yevc profile --json` output
+/// (`{"summary":[{"fn":...,"calls":N},...]}`).
+fn load_pgo(path: &str) -> Result<std::collections::HashMap<String, u64>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read PGO profile {path}: {e}"))?;
+    let mut out = std::collections::HashMap::new();
+    // Minimal scan of the summary entries; the format is ours.
+    let mut rest = match text.find("\"summary\"") {
+        Some(at) => &text[at..],
+        None => text.as_str(),
+    };
+    while let Some(at) = rest.find("\"fn\":\"") {
+        rest = &rest[at + 6..];
+        let Some(end) = rest.find('"') else { break };
+        let name = &rest[..end];
+        let Some(cat) = rest.find("\"calls\":") else {
+            break;
+        };
+        let digits: String = rest[cat + 8..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(n) = digits.parse::<u64>() {
+            out.insert(name.to_string(), n);
+        }
+        rest = &rest[end..];
+    }
+    if out.is_empty() {
+        return Err(format!(
+            "no call counts in PGO profile {path} (expected `yevc profile --json` output)"
+        ));
+    }
+    Ok(out)
 }
 
 fn build(module: &yir::YirModule, output: &str, use_cc: bool, quiet: bool) -> ExitCode {
+    build_ex(module, output, use_cc, quiet, false, &[])
+}
+
+fn build_ex(
+    module: &yir::YirModule,
+    output: &str,
+    use_cc: bool,
+    quiet: bool,
+    strip: bool,
+    debug: &[assembler::DebugFn],
+) -> ExitCode {
     if use_cc {
         return build_cc(module, output, quiet);
     }
     // YEV assembler + linker: static ELF, syscall runtime, no libc.
+    // exit_group (231), not exit (60): when main returns, detached
+    // spawned tasks do not outlive the process or clobber its exit
+    // code — matching the libc linker's return-from-main.
     let mut asm = String::from(
-        "    .text\n    .globl _start\n_start:\n    mov rax, [rsp]\n    mov [rip + yev_argc], rax\n    lea rax, [rsp + 8]\n    mov [rip + yev_argv], rax\n    call main\n    mov rdi, rax\n    mov rax, 60\n    syscall\n",
+        "    .text\n    .globl _start\n_start:\n    mov [rip + yev_stack_base], rsp\n    call yev_rt_ignore_sigpipe\n    mov rax, [rsp]\n    mov [rip + yev_argc], rax\n    lea rax, [rsp + 8]\n    mov [rip + yev_argv], rax\n    call main\n    mov rdi, rax\n    mov rax, 231\n    syscall\n",
     );
     asm.push_str(&codegen::emit_asm(module, codegen::Runtime::Syscall));
     let assembled = match assembler::assemble(&asm) {
@@ -1284,7 +2365,7 @@ fn build(module: &yir::YirModule, output: &str, use_cc: bool, quiet: bool) -> Ex
             return ExitCode::from(2);
         }
     };
-    let elf = match assembler::link_elf(&assembled, "_start") {
+    let elf = match assembler::link_elf_opts(&assembled, "_start", strip, debug) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("yevc: linker error: {e}");
@@ -1538,7 +2619,7 @@ fn cmd_doc(path: &str) -> ExitCode {
     // Libraries (no `main`) document fine.
     match frontend_opts(path, &src, false) {
         Ok(front) => {
-            print!("{}", tools::generate_doc(&front.prog, path));
+            print!("{}", tools::generate_doc(&front.prog, path, &src));
             ExitCode::SUCCESS
         }
         Err(errors) => {
@@ -2023,6 +3104,23 @@ fn cmd_publish(project: &str, registry: &str, sign_key: Option<&str>) -> ExitCod
         eprintln!("yevc: {e}");
         return ExitCode::from(2);
     }
+    // Operator blocklist applies to local publishing too: a
+    // blocked name never enters the registry directory.
+    match tools::registry_is_blocked(std::path::Path::new(registry), &manifest.name) {
+        Ok(true) => {
+            eprintln!(
+                "yevc: package `{}` is blocked by registry policy in {registry}; \
+                 not publishing (unblock with `yevc registry unblock {registry} {}`)",
+                manifest.name, manifest.name
+            );
+            return ExitCode::from(1);
+        }
+        Ok(false) => {}
+        Err(e) => {
+            eprintln!("yevc: {e}");
+            return ExitCode::from(2);
+        }
+    }
     // The registry must not live inside the project (publishing would
     // copy the registry into itself).
     let project_abs = dirp
@@ -2281,12 +3379,311 @@ fn cmd_registry_audit(args: &[String]) -> ExitCode {
 /// authenticated). Clients use YEV_REGISTRY=https://host:port
 /// with YEV_REGISTRY_CA_FILE set to the issuing CA (or a
 /// system-trusted certificate).
+/// Stage-7 registry operator/client commands:
+///   registry owner add|remove|transfer <dir|https://…> <package> <owner>
+///   registry rotate-signer <dir|https://…> <package> --old-key <f> --new-key <f>
+///   registry channel <https://…> <package> <version> <stable|beta|nightly|none>
+///   registry advisory <https://…> <package> <version> <id> <severity> <summary> [fixed_in]
+///   registry search <dir|https://…> [query]
+///   registry audit-head <dir>
+/// https mutations take the token from YEV_REGISTRY_TOKEN.
+fn cmd_registry_stage7(action: &str, args: &[String]) -> ExitCode {
+    let fail = |e: String| {
+        eprintln!("yevc: {e}");
+        ExitCode::from(1)
+    };
+    let token = || std::env::var("YEV_REGISTRY_TOKEN").unwrap_or_default();
+    match action {
+        "owner" => {
+            if args.len() != 4 {
+                return usage_error(
+                    "`registry owner` takes `add|remove|transfer <dir|https://…> <package> <owner>`",
+                );
+            }
+            let (op, registry, package, owner) = (&args[0], &args[1], &args[2], &args[3]);
+            if registry.starts_with("https://") || registry.starts_with("http://") {
+                let body = format!(
+                    "{{\"action\":\"{}\",\"owner\":\"{}\"}}",
+                    tools::json_escape(op),
+                    tools::json_escape(owner)
+                );
+                match tools::registry_post_https(
+                    registry,
+                    &format!("/packages/{package}/owners"),
+                    &body,
+                    &token(),
+                ) {
+                    Ok(out) => {
+                        println!("{out}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => fail(e),
+                }
+            } else {
+                match tools::registry_owner_local(
+                    std::path::Path::new(registry),
+                    package,
+                    op,
+                    owner,
+                ) {
+                    Ok(out) => {
+                        println!("{out}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => fail(e),
+                }
+            }
+        }
+        "rotate-signer" => {
+            let mut positional: Vec<&str> = Vec::new();
+            let mut old_key: Option<&str> = None;
+            let mut new_key: Option<&str> = None;
+            let mut i = 0;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--old-key" | "--new-key" => {
+                        let Some(value) = args.get(i + 1) else {
+                            return usage_error(&format!("`{}` takes a file", args[i]));
+                        };
+                        if args[i] == "--old-key" {
+                            old_key = Some(value);
+                        } else {
+                            new_key = Some(value);
+                        }
+                        i += 2;
+                    }
+                    other if other.starts_with('-') => {
+                        return usage_error(&format!(
+                            "unknown flag `{other}` for `registry rotate-signer`"
+                        ));
+                    }
+                    other => {
+                        positional.push(other);
+                        i += 1;
+                    }
+                }
+            }
+            let (Some(registry), Some(package), Some(old_key), Some(new_key)) =
+                (positional.first(), positional.get(1), old_key, new_key)
+            else {
+                return usage_error(
+                    "`registry rotate-signer` takes `<dir|https://…> <package> --old-key <f> --new-key <f>`",
+                );
+            };
+            let old_seed = match tools::load_signing_seed(std::path::Path::new(old_key)) {
+                Ok(seed) => seed,
+                Err(e) => return fail(e),
+            };
+            let new_seed = match tools::load_signing_seed(std::path::Path::new(new_key)) {
+                Ok(seed) => seed,
+                Err(e) => return fail(e),
+            };
+            if registry.starts_with("https://") || registry.starts_with("http://") {
+                // The old signer is read from the public owners
+                // route; both keys sign the rotation message.
+                let owners = match tools::registry_get_https(
+                    registry,
+                    &format!("/packages/{package}/owners"),
+                ) {
+                    Ok(out) => out,
+                    Err(e) => return fail(e),
+                };
+                let Some(old_signer) = owners
+                    .split("\"signer\":\"")
+                    .nth(1)
+                    .and_then(|rest| rest.split('"').next())
+                    .map(str::to_string)
+                else {
+                    return fail(format!("package `{package}` has no pinned signer"));
+                };
+                let new_signer = tools::hex_encode(&tools::ed25519_public_key(&new_seed));
+                let message = tools::registry_rotation_message(package, &old_signer, &new_signer);
+                let body = format!(
+                    "{{\"new_signer\":\"{}\",\"old_signature\":\"{}\",\
+                     \"new_signature\":\"{}\"}}",
+                    new_signer,
+                    tools::hex_encode(&tools::ed25519_sign(&old_seed, message.as_bytes())),
+                    tools::hex_encode(&tools::ed25519_sign(&new_seed, message.as_bytes()))
+                );
+                match tools::registry_post_https(
+                    registry,
+                    &format!("/packages/{package}/rotate-signer"),
+                    &body,
+                    &token(),
+                ) {
+                    Ok(out) => {
+                        println!("{out}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => fail(e),
+                }
+            } else {
+                match tools::registry_rotate_signer_local(
+                    std::path::Path::new(registry),
+                    package,
+                    &old_seed,
+                    &new_seed,
+                ) {
+                    Ok(out) => {
+                        println!("{out}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => fail(e),
+                }
+            }
+        }
+        "channel" => {
+            if args.len() != 4 {
+                return usage_error(
+                    "`registry channel` takes `<https://…> <package> <version> <stable|beta|nightly|none>`",
+                );
+            }
+            let body = format!("{{\"channel\":\"{}\"}}", tools::json_escape(&args[3]));
+            match tools::registry_post_https(
+                &args[0],
+                &format!("/packages/{}/{}/channel", args[1], args[2]),
+                &body,
+                &token(),
+            ) {
+                Ok(out) => {
+                    println!("{out}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "advisory" => {
+            if args.len() < 6 || args.len() > 7 {
+                return usage_error(
+                    "`registry advisory` takes `<https://…> <package> <version> <id> <severity> <summary> [fixed_in]`",
+                );
+            }
+            let body = format!(
+                "{{\"id\":\"{}\",\"severity\":\"{}\",\"summary\":\"{}\",\
+                 \"fixed_in\":\"{}\"}}",
+                tools::json_escape(&args[3]),
+                tools::json_escape(&args[4]),
+                tools::json_escape(&args[5]),
+                tools::json_escape(args.get(6).map(|s| s.as_str()).unwrap_or(""))
+            );
+            match tools::registry_post_https(
+                &args[0],
+                &format!("/packages/{}/{}/advisory", args[1], args[2]),
+                &body,
+                &token(),
+            ) {
+                Ok(out) => {
+                    println!("{out}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "search" => {
+            if args.is_empty() || args.len() > 2 {
+                return usage_error("`registry search` takes `<dir|https://…> [query]`");
+            }
+            let query = args.get(1).map(|s| s.as_str()).unwrap_or("");
+            if args[0].starts_with("https://") || args[0].starts_with("http://") {
+                let encoded: String = query
+                    .bytes()
+                    .map(|b| {
+                        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+                            (b as char).to_string()
+                        } else {
+                            format!("%{b:02X}")
+                        }
+                    })
+                    .collect();
+                match tools::registry_get_https(&args[0], &format!("/search?q={encoded}")) {
+                    Ok(out) => {
+                        println!("{out}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => fail(e),
+                }
+            } else {
+                match tools::registry_search_local(std::path::Path::new(&args[0]), query) {
+                    Ok(out) => {
+                        print!("{out}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => fail(e),
+                }
+            }
+        }
+        "block" | "unblock" => {
+            if args.len() != 2 {
+                return usage_error(
+                    "`registry block|unblock` takes <registry-dir> <package> \
+                     (operator-local; a hosted registry is blocked on its own host)",
+                );
+            }
+            if args[0].starts_with("https://") || args[0].starts_with("http://") {
+                return usage_error(
+                    "blocklist is operator-local: run `registry block|unblock` \
+                     on the registry host against its directory",
+                );
+            }
+            match tools::registry_block_local(
+                std::path::Path::new(&args[0]),
+                &args[1],
+                action == "block",
+            ) {
+                Ok(out) => {
+                    println!("{out}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "blocked" => {
+            if args.len() != 1 {
+                return usage_error("`registry blocked` takes <registry-dir>");
+            }
+            match tools::registry_blocked_names(std::path::Path::new(&args[0])) {
+                Ok(names) => {
+                    for name in &names {
+                        println!("{name}");
+                    }
+                    if names.is_empty() {
+                        println!("(no blocked packages)");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "audit-head" => {
+            if args.len() != 1 {
+                return usage_error("`registry audit-head` takes <registry-dir>");
+            }
+            match tools::registry_audit_head(std::path::Path::new(&args[0])) {
+                Ok(out) => {
+                    print!("{out}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        _ => usage_error("unknown registry action (see usage)"),
+    }
+}
+
 fn cmd_registry(rest: &[String]) -> ExitCode {
     match rest.first().map(|a| a.as_str()) {
         Some("serve") => {}
         Some("token") => return cmd_registry_token(&rest[1..]),
         Some("audit") => return cmd_registry_audit(&rest[1..]),
-        _ => return usage_error("`registry` takes `serve|token|audit ...` (see usage)"),
+        Some(
+            action @ ("owner" | "rotate-signer" | "channel" | "advisory" | "search"
+            | "audit-head" | "block" | "unblock" | "blocked"),
+        ) => return cmd_registry_stage7(action, &rest[1..]),
+        _ => {
+            return usage_error(
+                "`registry` takes `serve|token|audit|owner|rotate-signer|channel|advisory|search|audit-head|block|unblock|blocked ...` (see usage)",
+            )
+        }
     }
     let args = &rest[1..];
     let mut registry: Option<&str> = None;
@@ -2363,7 +3760,7 @@ fn cmd_add(project: &str, name: &str, requirement: Option<&str>) -> ExitCode {
         return ExitCode::from(2);
     }
     if let Some(req) = requirement {
-        if tools::requirement_exact(req).is_none() {
+        if tools::requirement_exact(req).is_none() && tools::requirement_dist_tag(req).is_none() {
             if let Err(e) = tools::parse_requirement(req) {
                 eprintln!("yevc: {e}");
                 return ExitCode::from(2);
@@ -2674,6 +4071,30 @@ mod tests {
                    fn main() -> Int { let name: String = \"x\"; var i: Int = 0; \
                    while i < 2 { consume(name); i = i + 1; } return 0; }";
         assert!(codes(src).contains(&"E201"), "{:?}", codes(src));
+    }
+
+    #[test]
+    fn concurrent_closure_capture_race_rejected() {
+        // A non-Copy capture moved into one spawn must not be
+        // capturable again (the moved-state snapshot is per
+        // scope; a loop inside the first closure used to restore
+        // the outer variable to unmoved).
+        let src = "fn main() -> Int { var xs: List<Int> = [0];                    let a = spawn(|| -> Int { var i: Int = 0;                    while i < 3 { xs[0] = xs[0] + 1; i += 1; } return xs[0]; });                    let b = spawn(|| -> Int { return xs[0]; });                    return a.join() + b.join(); }";
+        assert!(codes(src).contains(&"E201"), "{:?}", codes(src));
+    }
+
+    #[test]
+    fn concurrent_class_capture_rejected_e203() {
+        // A Copy class is a shared heap box; capturing it into a
+        // task would share mutable state without synchronization.
+        let src = "class Counter { value: Int }                    fn main() -> Int { let c = Counter { value: 0 };                    let a = spawn(|| -> Int { return c.value; });                    return a.join(); }";
+        assert!(codes(src).contains(&"E203"), "{:?}", codes(src));
+    }
+
+    #[test]
+    fn concurrent_select_send_and_rendezvous_channel_check() {
+        let src = "fn main() -> Int { let ch: Channel<Int> = channel();                    var sent: Int = 0;                    select { r = ch.send(1) => { sent = 1; },                    default => { sent = 2; } }                    return sent; }";
+        assert!(frontend("test.yev", src).is_ok(), "{:?}", codes(src));
     }
 
     #[test]
@@ -3800,6 +5221,7 @@ fn build_entry_timed(
         ExitCode::from(1)
     })?;
     let mut module = yir::lower(&front.prog, &mut front.checker);
+    opt::eliminate_tail_calls(&mut module);
     if opt {
         opt::optimize(&mut module);
     }
@@ -4416,6 +5838,39 @@ fn cmd_debug(args: &[String]) -> ExitCode {
         Err(code) => return code,
     };
     let code = debugger::run_session(
+        &built.bin,
+        &opts.prog_args,
+        debugger::SessionInfo {
+            label: opts.file.clone(),
+            files: built.files,
+            source: built.source,
+            traced: built.traced,
+            skipped: built.skipped,
+            initial_breaks: opts.breakpoints.clone(),
+            lines: built.lines,
+            settable: built.settable,
+        },
+    );
+    let _ = std::fs::remove_dir_all(&built.tmp_dir);
+    code
+}
+
+/// Debug Adapter Protocol host for editors: builds the same
+/// instrumented binary as `debug`, then speaks DAP on
+/// stdin/stdout (see debugger::run_dap_session).
+fn cmd_dap(args: &[String]) -> ExitCode {
+    let opts = match parse_trace_args("dap", args) {
+        Ok(o) => o,
+        Err(code) => return code,
+    };
+    if opts.json {
+        return usage_error("`dap` does not take --json");
+    }
+    let built = match build_instrumented(&opts, debugger::Mode::Debug) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    let code = debugger::run_dap_session(
         &built.bin,
         &opts.prog_args,
         debugger::SessionInfo {

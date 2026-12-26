@@ -24,6 +24,14 @@ pub enum Type {
     Option(Box<Type>),
     Result(Box<Type>, Box<Type>),
     List(Box<Type>),
+    /// Fixed-size array `Array<T, N>` (list representation,
+    /// length checked at construction).
+    Array(Box<Type>, usize),
+    /// Boxed trait object `dyn Trait`.
+    Dyn(String),
+    Int128,
+    UInt128,
+    Float16,
     Tuple(Vec<Type>),
     Param(String),
     /// Function/closure type; the bool is the async effect:
@@ -45,6 +53,9 @@ pub fn num_value_type(v: NumValue) -> Type {
         NumValue::UInt16(_) => Type::UInt16,
         NumValue::UInt32(_) => Type::UInt32,
         NumValue::UInt64(_) => Type::UInt64,
+        NumValue::Int128(_) => Type::Int128,
+        NumValue::UInt128(_) => Type::UInt128,
+        NumValue::Float16(_) => Type::Float16,
         NumValue::Float32(_) => Type::Float32,
         NumValue::Char(_) => Type::Char,
     }
@@ -337,6 +348,7 @@ pub const IO_BUILTINS: &[(&str, &str, &str, &str)] = &[
     ("io_watch_open", "S", "I", "yev_rt_io_watch_open"),
     ("io_watch_next", "II", "S", "yev_rt_io_watch_next"),
     ("io_watch_close", "I", "B", "yev_rt_io_watch_close"),
+    ("io_chmod", "SI", "I", "yev_rt_io_chmod"),
 ];
 pub fn io_builtin(name: &str) -> Option<(&'static str, &'static str, &'static str)> {
     IO_BUILTINS
@@ -369,6 +381,9 @@ pub fn conversion_target(name: &str) -> Option<Type> {
         "toUInt32" => Type::UInt32,
         "toUInt64" => Type::UInt64,
         "toFloat" => Type::Float,
+        "toInt128" => Type::Int128,
+        "toUInt128" => Type::UInt128,
+        "toFloat16" => Type::Float16,
         "toFloat32" => Type::Float32,
         "toChar" => Type::Char,
         _ => return None,
@@ -572,6 +587,11 @@ impl Type {
             Type::Option(t) => format!("Option<{}>", t.display()),
             Type::Result(a, b) => format!("Result<{}, {}>", a.display(), b.display()),
             Type::List(t) => format!("List<{}>", t.display()),
+            Type::Array(t, n) => format!("Array<{}, {}>", t.display(), n),
+            Type::Dyn(t) => format!("dyn {t}"),
+            Type::Int128 => "Int128".into(),
+            Type::UInt128 => "UInt128".into(),
+            Type::Float16 => "Float16".into(),
             Type::Tuple(ts) => format!(
                 "({})",
                 ts.iter()
@@ -630,6 +650,9 @@ impl Type {
             "Float" | "Float64" => Type::Float,
             "Float32" => Type::Float32,
             "Char" => Type::Char,
+            "Int128" => Type::Int128,
+            "UInt128" => Type::UInt128,
+            "Float16" => Type::Float16,
             "String" => Type::Str,
             "Unit" => Type::Unit,
             _ => return None,
@@ -647,13 +670,18 @@ impl Type {
                 | Type::UInt16
                 | Type::UInt32
                 | Type::UInt64
+                | Type::Int128
+                | Type::UInt128
         )
     }
     pub fn is_signed_int(&self) -> bool {
-        matches!(self, Type::Int | Type::Int8 | Type::Int16 | Type::Int32)
+        matches!(
+            self,
+            Type::Int | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int128
+        )
     }
     pub fn is_float(&self) -> bool {
-        matches!(self, Type::Float | Type::Float32)
+        matches!(self, Type::Float | Type::Float32 | Type::Float16)
     }
     /// Integer or float (not Char/Bool): arithmetic operands and
     /// conversion sources/targets.
@@ -667,12 +695,18 @@ impl Type {
             Type::Int16 | Type::UInt16 => 16,
             Type::Int32 | Type::UInt32 => 32,
             Type::Int | Type::UInt64 => 64,
+            Type::Int128 | Type::UInt128 => 128,
             _ => return None,
         })
     }
     /// Inclusive value range of an integer type, as i128.
     pub fn int_range(&self) -> Option<(i128, i128)> {
         let bits = self.int_bits()?;
+        if bits >= 128 {
+            // i128 cannot hold the UInt128 maximum; callers
+            // only range-check narrower literals.
+            return Some((i128::MIN, i128::MAX));
+        }
         if self.is_signed_int() {
             Some((-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1))
         } else {
@@ -709,6 +743,11 @@ pub fn type_code(ty: &Type) -> String {
         Type::Option(t) => format!("Option{}", enc(type_code(t))),
         Type::Result(a, b) => format!("Result{}{}", enc(type_code(a)), enc(type_code(b))),
         Type::List(t) => format!("List{}", enc(type_code(t))),
+        Type::Array(t, n) => format!("Array{}{}", n, enc(type_code(t))),
+        Type::Dyn(t) => format!("Dyn{}", enc(t.clone())),
+        Type::Int128 => "Int128".into(),
+        Type::UInt128 => "UInt128".into(),
+        Type::Float16 => "Float16".into(),
         Type::Tuple(ts) => format!(
             "Tuple{}{}",
             ts.len(),
@@ -728,9 +767,54 @@ pub fn type_code(ty: &Type) -> String {
     }
 }
 
+pub fn subst_type_expr(te: &TypeExpr, subst: &HashMap<String, TypeExpr>) -> TypeExpr {
+    match te {
+        TypeExpr::Named(name, _) => subst.get(name).cloned().unwrap_or_else(|| te.clone()),
+        TypeExpr::Option(inner, span) => {
+            TypeExpr::Option(Box::new(subst_type_expr(inner, subst)), *span)
+        }
+        TypeExpr::Result(a, b, span) => TypeExpr::Result(
+            Box::new(subst_type_expr(a, subst)),
+            Box::new(subst_type_expr(b, subst)),
+            *span,
+        ),
+        TypeExpr::List(inner, span) => {
+            TypeExpr::List(Box::new(subst_type_expr(inner, subst)), *span)
+        }
+        TypeExpr::Tuple(items, span) => TypeExpr::Tuple(
+            items.iter().map(|i| subst_type_expr(i, subst)).collect(),
+            *span,
+        ),
+        TypeExpr::Generic(name, args, span) => TypeExpr::Generic(
+            name.clone(),
+            args.iter().map(|a| subst_type_expr(a, subst)).collect(),
+            *span,
+        ),
+        TypeExpr::Fn(params, ret, span) => TypeExpr::Fn(
+            params.iter().map(|a| subst_type_expr(a, subst)).collect(),
+            Box::new(subst_type_expr(ret, subst)),
+            *span,
+        ),
+        TypeExpr::Ref(m, inner, span) => {
+            TypeExpr::Ref(*m, Box::new(subst_type_expr(inner, subst)), *span)
+        }
+    }
+}
+
 pub fn subst_type(ty: &Type, subst: &HashMap<String, Type>) -> Type {
     match ty {
-        Type::Param(n) => subst.get(n).cloned().unwrap_or_else(|| ty.clone()),
+        Type::Param(n) => {
+            if let Some(t) = subst.get(n) {
+                return t.clone();
+            }
+            // `Self::Item` with Self := T becomes `T::Item`.
+            if let Some((owner, assoc)) = n.split_once("::") {
+                if let Some(Type::Param(p)) = subst.get(owner) {
+                    return Type::Param(format!("{p}::{assoc}"));
+                }
+            }
+            ty.clone()
+        }
         Type::Option(t) => Type::Option(Box::new(subst_type(t, subst))),
         Type::Result(a, b) => Type::Result(
             Box::new(subst_type(a, subst)),
@@ -868,6 +952,18 @@ pub struct ClassInfo {
     pub in_hierarchy: bool,
     /// Runtime class id stored in `$vtable` (0 = standalone).
     pub id: i64,
+    /// For a monomorphized generic-class instance
+    /// (`Box$Int`): the template name (`Box`) and the type
+    /// arguments it was instantiated with. `None` for an
+    /// ordinary class. An instance whose arguments still
+    /// contain a type parameter (`Box$Param1_T`) is the
+    /// template-checking instance: it validates the template
+    /// body once and never exists at runtime.
+    pub template: Option<String>,
+    pub type_args: Vec<Type>,
+    /// `@derive(...)` names declared on this class (copied
+    /// from the template for an instance).
+    pub derives: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -894,8 +990,30 @@ pub struct Checker {
     pub generic_fns: HashMap<String, FnDecl>,
     pub struct_templates: HashMap<String, StructDecl>,
     pub enum_templates: HashMap<String, EnumDecl>,
+    /// Generic class templates by name (`class Box<T>`).
+    pub class_templates: HashMap<String, ClassDecl>,
+    /// Every `impl` block, kept so a generic-class instance
+    /// created after `resolve_classes` can still pick up the
+    /// methods declared in `impl Box` / `impl Trait for Box`.
+    impl_decls: Vec<ImplDecl>,
+    /// True once `resolve_classes` has run; a generic-class
+    /// instance created after that (inferred in a body) is
+    /// finalized on creation instead.
+    classes_resolved: bool,
+    next_class_id: i64,
+    validated_classes: HashSet<String>,
+    layout_reported: HashSet<String>,
+    /// Checker-synthesized methods (`@derive` on an extended
+    /// or generic class): (owner, declaration), lowered by
+    /// YIR like ordinary class methods.
+    pub synthesized_methods: Vec<(String, FnDecl)>,
     pub traits: HashMap<String, TraitDecl>,
+    /// Generic trait templates (`trait Converter<T>`);
+    /// uses instantiate into `traits` under encoded names.
+    pub trait_templates: HashMap<String, TraitDecl>,
     pub trait_impls: HashSet<(String, String)>, // (trait, type)
+    /// Associated type assignments: (trait, owner, name) -> type.
+    pub assoc_impls: HashMap<(String, String, String), Type>,
     /// All classes by name, in declaration order (`class_order`).
     pub classes: HashMap<String, ClassInfo>,
     pub class_order: Vec<String>,
@@ -911,12 +1029,33 @@ pub struct Checker {
     current_self_ty: Option<Type>,
     closure_depth: usize,
     pub instantiations: Vec<(FnDecl, String, HashMap<String, Type>)>,
-    pub call_instantiations: HashMap<(usize, usize), (String, Vec<Type>)>,
+    pub call_instantiations: HashMap<(usize, usize, String), (String, Vec<Type>)>,
     /// Concrete owner (`Store$String`) inferred for an associated
     /// function call on a generic type (`Store::spawn(...)`),
     /// keyed by call span, so YIR lowers the right monomorphized
     /// method even when no expected type drove the inference.
     pub assoc_instantiations: HashMap<(usize, usize), String>,
+    /// Overloaded free functions: name -> mangled keys
+    /// (`name$ov1`, ...; a generic overload keeps the plain
+    /// name), declaration span -> key, and call span ->
+    /// chosen key for YIR.
+    pub overloads: HashMap<String, Vec<String>>,
+    pub overload_decl_keys: HashMap<(usize, usize), String>,
+    pub overload_call_keys: HashMap<(usize, usize), String>,
+    /// Overloaded inherent methods: (owner, method) -> keys
+    /// (`owner$method$ov1`, ...; a generic overload keeps
+    /// the plain `owner$method` key as fallback), and
+    /// declaration span -> key. Chosen call keys share
+    /// `overload_call_keys` with free functions.
+    pub method_overloads: HashMap<(String, String), Vec<String>>,
+    /// Owners declaring a `drop` destructor (pre-scanned so
+    /// `is_copy` is exact before method registration).
+    pub destructor_owners: HashSet<String>,
+    /// Static fields in declaration order:
+    /// (owner, field, type, initializer). One shared cell
+    /// per owner, initialized once before `main` runs.
+    pub static_fields: Vec<(String, String, Type, Expr)>,
+    pub method_overload_decl_keys: HashMap<(usize, usize), String>,
     pub lambda_captures: HashMap<(usize, usize), Vec<(String, Type, bool)>>,
     current_type_params: Vec<(String, Option<String>)>,
     pub method_decls: HashMap<(String, String), FnDecl>,
@@ -955,6 +1094,12 @@ pub struct Checker {
     /// Checker key of the function/method body being checked
     /// (`name` or `Type$method`); `None` in const initializers.
     current_fn_key: Option<String>,
+    /// Span of a leading `super(...)` statement in the
+    /// function body being checked (the only place it may
+    /// appear), and the parent it resolved to once checked:
+    /// (parent class, parent has a `new` constructor).
+    super_pending: Option<Span>,
+    super_parent: Option<(String, bool)>,
     /// The next expression checked is a statement whose value is
     /// discarded (for `@must_use`). Taken by the first `check_expr`
     /// call, so only a call in exactly that position counts.
@@ -974,8 +1119,17 @@ impl Checker {
             generic_fns: HashMap::new(),
             struct_templates: HashMap::new(),
             enum_templates: HashMap::new(),
+            class_templates: HashMap::new(),
+            impl_decls: Vec::new(),
+            classes_resolved: false,
+            next_class_id: 1,
+            validated_classes: HashSet::new(),
+            layout_reported: HashSet::new(),
+            synthesized_methods: Vec::new(),
             traits: HashMap::new(),
+            trait_templates: HashMap::new(),
             trait_impls: HashSet::new(),
+            assoc_impls: HashMap::new(),
             classes: HashMap::new(),
             class_order: Vec::new(),
             override_marks: HashSet::new(),
@@ -986,6 +1140,13 @@ impl Checker {
             instantiations: Vec::new(),
             call_instantiations: HashMap::new(),
             assoc_instantiations: HashMap::new(),
+            overloads: HashMap::new(),
+            overload_decl_keys: HashMap::new(),
+            overload_call_keys: HashMap::new(),
+            method_overloads: HashMap::new(),
+            destructor_owners: HashSet::new(),
+            static_fields: Vec::new(),
+            method_overload_decl_keys: HashMap::new(),
             lambda_captures: HashMap::new(),
             current_type_params: Vec::new(),
             method_decls: HashMap::new(),
@@ -1005,6 +1166,8 @@ impl Checker {
             must_use: HashSet::new(),
             allow_deprecated: HashSet::new(),
             current_fn_key: None,
+            super_pending: None,
+            super_parent: None,
             discard_stmt: false,
         }
     }
@@ -1086,8 +1249,20 @@ impl Checker {
         self.class_order
             .iter()
             .filter(|c| self.is_subclass(c, root))
+            // Template-checking parameter instances are not
+            // runtime classes.
+            .filter(|c| !self.classes[*c].type_args.iter().any(type_contains_param))
             .cloned()
             .collect()
+    }
+
+    /// Is `name` a generic-class template-checking instance
+    /// (its type arguments still contain a parameter)?
+    pub fn is_param_instance(&self, name: &str) -> bool {
+        self.classes
+            .get(name)
+            .map(|i| i.type_args.iter().any(type_contains_param))
+            .unwrap_or(false)
     }
 
     /// Least upper bound of two class types, if they share an
@@ -1111,6 +1286,13 @@ impl Checker {
     pub fn is_subtype(&self, sub: &Type, sup: &Type) -> bool {
         match (sub, sup) {
             (Type::Named(a), Type::Named(b)) => a == b || self.is_subclass(a, b),
+            (Type::Named(a), Type::Dyn(t)) => {
+                self.trait_impls.contains(&(t.clone(), a.clone()))
+                    || self
+                        .trait_impls
+                        .contains(&(t.clone(), Self::base_owner_name(a)))
+                    || self.class_satisfies_trait(a, t)
+            }
             (Type::Ref(sub_mut, a), Type::Ref(sup_mut, b)) => {
                 // &mut Dog -> &mut Animal and &Animal; &Dog -> &Animal.
                 (!sup_mut || *sub_mut) && self.is_subtype(a, b)
@@ -1169,7 +1351,16 @@ impl Checker {
     pub fn lookup_method(&self, owner: &str, method: &str) -> Option<(String, String, bool)> {
         let mut candidates: Vec<String> = Vec::new();
         if self.classes.contains_key(owner) {
-            candidates.extend(self.class_chain(owner));
+            for class in self.class_chain(owner) {
+                candidates.push(class.clone());
+                // `impl Box` methods live under the template
+                // name; a concrete instance falls back to it.
+                if let Some(tpl) = self.classes[&class].template.clone() {
+                    if tpl != class {
+                        candidates.push(tpl);
+                    }
+                }
+            }
         } else {
             candidates.push(owner.to_string());
             let base = Self::base_owner_name(owner);
@@ -1211,11 +1402,34 @@ impl Checker {
     /// There is no module/file privacy in YEV, so a free
     /// function is "outside" every class.
     pub fn can_access(&self, vis: Visibility, declaring: &str) -> bool {
+        // Inside a generic class template body the current
+        // owner is the template name while the declaring
+        // class is its parameter instance (or a concrete
+        // instance); compare template bases as well as exact
+        // names so private/protected access works there.
+        let same_template =
+            |a: &str, b: &str| a == b || Self::base_owner_name(a) == Self::base_owner_name(b);
         match vis {
             Visibility::Public => true,
-            Visibility::Private => self.current_impl.as_deref() == Some(declaring),
+            Visibility::Private => match &self.current_impl {
+                Some(current) => same_template(current, declaring),
+                None => false,
+            },
             Visibility::Protected => match &self.current_impl {
-                Some(current) => self.is_subclass(current, declaring),
+                Some(current) => {
+                    same_template(current, declaring)
+                        || self.is_subclass(current, declaring)
+                        || self
+                            .class_chain(current)
+                            .iter()
+                            .any(|c| same_template(c, declaring))
+                        || self
+                            .class_templates
+                            .get(current)
+                            .and_then(|tpl| tpl.parent.as_ref())
+                            .map(|(p, _)| same_template(p, declaring))
+                            .unwrap_or(false)
+                }
                 None => false,
             },
         }
@@ -1258,6 +1472,11 @@ impl Checker {
         for class in self.class_subtree(static_owner) {
             let info = &self.classes[&class];
             if info.is_abstract || info.is_sealed {
+                continue;
+            }
+            // The template-checking parameter instance never
+            // exists at runtime.
+            if info.type_args.iter().any(type_contains_param) {
                 continue;
             }
             // Nearest concrete, non-private declaration at or
@@ -1324,6 +1543,7 @@ impl Checker {
                 | Type::UInt64
                 | Type::Float
                 | Type::Float32
+                | Type::Float16
                 | Type::Char
                 | Type::Unit
                 | Type::Never
@@ -1339,6 +1559,15 @@ impl Checker {
                 }
                 Type::Tuple(ts) => work.extend(ts),
                 Type::Named(name) => {
+                    // A destructor makes the type non-Copy:
+                    // copies would run `drop` twice.
+                    if self.destructor_owners.contains(&name)
+                        || self
+                            .destructor_owners
+                            .contains(&Self::base_owner_name(&name))
+                    {
+                        return false;
+                    }
                     if !seen.insert(name.clone()) {
                         continue;
                     }
@@ -1380,7 +1609,14 @@ impl Checker {
                         return false;
                     }
                 }
-                Type::Param(_) | Type::Fn(_, _, _) | Type::Str | Type::List(_) => return false,
+                Type::Param(_)
+                | Type::Fn(_, _, _)
+                | Type::Str
+                | Type::List(_)
+                | Type::Array(_, _)
+                | Type::Dyn(_)
+                | Type::Int128
+                | Type::UInt128 => return false,
             }
         }
         true
@@ -1396,7 +1632,9 @@ impl Checker {
         while let Some(t) = work.pop() {
             match t {
                 Type::Ref(_, _) => return true,
-                Type::Option(inner) | Type::List(inner) => work.push(*inner),
+                Type::Option(inner) | Type::List(inner) | Type::Array(inner, _) => {
+                    work.push(*inner)
+                }
                 Type::Result(a, b) => {
                     work.push(*a);
                     work.push(*b);
@@ -1540,6 +1778,42 @@ impl Checker {
                     _ => Type::Error,
                 }
             }
+            TypeExpr::Generic(name, args, span) if name == "Array" && args.len() == 2 => {
+                let elem = self.resolve_type(&args[0]);
+                let n = match &args[1] {
+                    TypeExpr::Named(c, _) => c
+                        .strip_prefix("$const")
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(0),
+                    _ => 0,
+                };
+                Type::Array(Box::new(elem), n)
+            }
+            TypeExpr::Generic(name, args, span) if name == "$dyn" => {
+                let trait_name = match args.first() {
+                    Some(TypeExpr::Named(n, _)) => n.clone(),
+                    _ => String::new(),
+                };
+                if !self.ensure_trait(&trait_name) {
+                    self.err(
+                        *span,
+                        "E101",
+                        format!("unknown trait `{trait_name}` in `dyn {trait_name}`"),
+                    );
+                }
+                Type::Dyn(trait_name)
+            }
+            TypeExpr::Generic(name, args, span) if name == "$assoc" => {
+                let owner = match args.first() {
+                    Some(TypeExpr::Named(n, _)) => n.clone(),
+                    _ => String::new(),
+                };
+                let assoc = match args.get(1) {
+                    Some(TypeExpr::Named(n, _)) => n.clone(),
+                    _ => String::new(),
+                };
+                self.resolve_assoc_type(&owner, &assoc, *span)
+            }
             TypeExpr::Generic(name, args, span) => {
                 let arg_tys: Vec<Type> = args.iter().map(|a| self.resolve_type(a)).collect();
                 self.instantiate_named(name, &arg_tys, *span)
@@ -1549,6 +1823,83 @@ impl Checker {
                 params.iter().map(|t| self.resolve_type(t)).collect(),
                 Box::new(self.resolve_type(ret)),
             ),
+        }
+    }
+
+    /// `Owner::Assoc` / `Self::Assoc` / `T::Assoc`.
+    fn resolve_assoc_type(&mut self, owner: &str, assoc: &str, span: Span) -> Type {
+        if owner == "Self" {
+            return match self.current_impl.clone() {
+                Some(o) if o == "Self" => Type::Param(format!("Self::{assoc}")),
+                Some(o) => self.lookup_assoc_type(&o, assoc, span),
+                None => {
+                    self.err(
+                        span,
+                        "E101",
+                        format!("`Self::{assoc}` outside a trait or impl"),
+                    );
+                    Type::Error
+                }
+            };
+        }
+        if self.current_type_params.iter().any(|(n, _)| n == owner) {
+            return Type::Param(format!("{owner}::{assoc}"));
+        }
+        self.lookup_assoc_type(owner, assoc, span)
+    }
+
+    fn lookup_assoc_type(&mut self, owner: &str, assoc: &str, span: Span) -> Type {
+        let mut found: Vec<Type> = Vec::new();
+        for ((_, o, a), ty) in &self.assoc_impls {
+            if a == assoc
+                && (o == owner || *o == Self::base_owner_name(owner))
+                && !found.contains(ty)
+            {
+                found.push(ty.clone());
+            }
+        }
+        match found.len() {
+            1 => found.into_iter().next().unwrap(),
+            0 => {
+                self.err(
+                    span,
+                    "E101",
+                    format!("no associated type `{assoc}` for `{owner}`; assign it in `impl Trait for {owner} {{ type {assoc} = ...; }}`"),
+                );
+                Type::Error
+            }
+            _ => {
+                self.err(
+                    span,
+                    "E102",
+                    format!("associated type `{owner}::{assoc}` is ambiguous across traits"),
+                );
+                Type::Error
+            }
+        }
+    }
+
+    /// Add `T::Assoc` entries for every associated type of
+    /// each concrete type in `subst`, so `subst_type`
+    /// resolves `Param("T::Item")`.
+    pub fn enrich_assoc_subst(&self, subst: &mut HashMap<String, Type>) {
+        let entries: Vec<(String, Type)> =
+            subst.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        for (param, concrete) in entries {
+            if param.contains("::") {
+                continue;
+            }
+            let owner = match &concrete {
+                Type::Named(n) => Self::base_owner_name(n).to_string(),
+                other => other.display(),
+            };
+            for ((_, o, a), ty) in &self.assoc_impls {
+                if *o == owner {
+                    subst
+                        .entry(format!("{param}::{a}"))
+                        .or_insert_with(|| ty.clone());
+                }
+            }
         }
     }
 
@@ -1583,8 +1934,10 @@ impl Checker {
     fn resolve_named(&mut self, name: &str, span: Span) -> Type {
         match name {
             "Bool" | "Int" | "Int64" | "Int8" | "Int16" | "Int32" | "Byte" | "UInt8" | "UInt16"
-            | "UInt32" | "UInt64" | "Float" | "Float64" | "Float32" | "Char" | "String"
-            | "Unit" => Type::from_name(name).expect("builtin scalar"),
+            | "UInt32" | "UInt64" | "Int128" | "UInt128" | "Float" | "Float64" | "Float32"
+            | "Float16" | "Char" | "String" | "Unit" => {
+                Type::from_name(name).expect("builtin scalar")
+            }
             "CancelToken" => self.cancel_token_type(),
             "Generator" => {
                 self.err(
@@ -1625,6 +1978,13 @@ impl Checker {
                             .map(|n| Type::Param(n.clone()))
                             .collect();
                         self.instantiate_named(&owner, &args, span)
+                    } else if let Some(tpl) = self.class_templates.get(&owner).cloned() {
+                        let args: Vec<Type> = tpl
+                            .type_params
+                            .iter()
+                            .map(|(n, _)| Type::Param(n.clone()))
+                            .collect();
+                        self.instantiate_named(&owner, &args, span)
                     } else {
                         self.resolve_named(&owner, span)
                     }
@@ -1648,6 +2008,7 @@ impl Checker {
                     Type::Named(name.to_string())
                 } else if self.struct_templates.contains_key(name)
                     || self.enum_templates.contains_key(name)
+                    || self.class_templates.contains_key(name)
                 {
                     self.err(
                         span,
@@ -1788,6 +2149,73 @@ impl Checker {
                     ),
                 );
             }
+            self.check_sendable(span, pty, &format!("`async {what}` parameter"));
+        }
+    }
+
+    /// The first class type reachable inside `ty` outside a
+    /// synchronized container (`Channel<T>`/`CancelToken` subtrees
+    /// are exempt: the value inside is only reachable under the
+    /// channel's lock, which is how `Mutex<T>` works). Classes are
+    /// reference types: a Copy class value aliases one heap box, so
+    /// letting it cross a thread boundary while the sender keeps an
+    /// alias is an unsynchronized data race (spec 13.2: no shared
+    /// mutable state without Actor/Lock/Atomic). Plain Copy
+    /// structs/enums/tuples are value types and are deep-copied at
+    /// the boundary instead (see YIR `copy_for_thread_boundary`).
+    fn contains_class(&self, ty: &Type) -> Option<String> {
+        let mut work: Vec<Type> = vec![ty.clone()];
+        let mut seen: HashSet<String> = HashSet::new();
+        while let Some(t) = work.pop() {
+            match t {
+                Type::Option(inner) | Type::List(inner) => work.push(*inner),
+                Type::Result(a, b) => {
+                    work.push(*a);
+                    work.push(*b);
+                }
+                Type::Tuple(ts) => work.extend(ts),
+                Type::Named(name) => {
+                    if name.starts_with("Channel$") || name == "CancelToken" {
+                        continue;
+                    }
+                    let base = Self::base_owner_name(&name);
+                    if self.classes.contains_key(&base) {
+                        return Some(base);
+                    }
+                    if !seen.insert(name.clone()) {
+                        continue;
+                    }
+                    if let Some(info) = self.structs.get(&name) {
+                        work.extend(info.fields.iter().map(|(_, t)| t.clone()));
+                    } else if let Some(info) = self.enums.get(&name) {
+                        for (_, ts) in &info.variants {
+                            work.extend(ts.iter().cloned());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Reject a Copy value containing a class at a thread boundary
+    /// (spawn capture, async parameter, channel element): the
+    /// sender keeps an alias to the same heap box, so concurrent
+    /// mutation races. Non-Copy values move exclusively and are
+    /// fine; wrap a class in `Mutex<T>`/an actor to share it.
+    fn check_sendable(&mut self, span: Span, ty: &Type, what: &str) {
+        if self.is_copy(ty) {
+            if let Some(class) = self.contains_class(ty) {
+                self.err(
+                    span,
+                    "E203",
+                    format!(
+                        "{what} of type {} contains class `{class}`, a reference type whose copies alias one heap box; sharing it across threads would race — wrap it in `Mutex<T>` or an actor, or pass a plain struct value",
+                        ty.display()
+                    ),
+                );
+            }
         }
     }
 
@@ -1817,6 +2245,7 @@ impl Checker {
                 "`Channel<Never>` is not a usable channel type",
             );
         }
+        self.check_sendable(span, elem, "channel element");
     }
 
     pub fn instantiate_named(&mut self, name: &str, arg_tys: &[Type], span: Span) -> Type {
@@ -1887,6 +2316,12 @@ impl Checker {
             arg_tys.iter().map(type_code).collect::<Vec<_>>().join("$")
         );
         register_generic_instance(&encoded, name, arg_tys);
+        if self.classes.contains_key(&encoded) {
+            return Type::Named(encoded);
+        }
+        if self.class_templates.contains_key(name) {
+            return self.instantiate_class(name, arg_tys, &encoded, span);
+        }
         if self.structs.contains_key(&encoded) || self.enums.contains_key(&encoded) {
             return Type::Named(encoded);
         }
@@ -1925,6 +2360,9 @@ impl Checker {
                 .collect();
             self.current_type_params = saved;
             self.structs.insert(encoded.clone(), StructInfo { fields });
+            if !arg_tys.iter().any(type_contains_param) {
+                self.synthesize_derives_named(&encoded, name, span);
+            }
             return Type::Named(encoded);
         }
         if let Some(tpl) = self.enum_templates.get(name).cloned() {
@@ -1970,6 +2408,9 @@ impl Checker {
                 .collect();
             self.current_type_params = saved;
             self.enums.insert(encoded.clone(), EnumInfo { variants });
+            if !arg_tys.iter().any(type_contains_param) {
+                self.synthesize_derives_named(&encoded, name, span);
+            }
             return Type::Named(encoded);
         }
         self.err(span, "E101", format!("unknown generic type `{name}`"));
@@ -2062,8 +2503,8 @@ impl Checker {
         match te {
             TypeExpr::Named(name, _) => match name.as_str() {
                 "Bool" | "Int" | "Int64" | "Int8" | "Int16" | "Int32" | "Byte" | "UInt8"
-                | "UInt16" | "UInt32" | "UInt64" | "Float" | "Float64" | "Float32" | "Char"
-                | "String" | "Unit" => Type::from_name(name),
+                | "UInt16" | "UInt32" | "UInt64" | "Int128" | "UInt128" | "Float" | "Float64"
+                | "Float32" | "Float16" | "Char" | "String" | "Unit" => Type::from_name(name),
                 "CancelToken" => Some(Type::Named("CancelToken".to_string())),
                 "Self" => self.current_impl.as_ref().and_then(|owner| {
                     if owner == "Self" {
@@ -2118,6 +2559,53 @@ impl Checker {
                     ps,
                     Box::new(self.resolve_type_clone_params(ret, extra_params)?),
                 ))
+            }
+            TypeExpr::Generic(name, args, _) if name == "Array" && args.len() == 2 => {
+                let elem = self.resolve_type_clone_params(&args[0], extra_params)?;
+                let n = match &args[1] {
+                    TypeExpr::Named(c, _) => c
+                        .strip_prefix("$const")
+                        .and_then(|v| v.parse::<usize>().ok())?,
+                    _ => return None,
+                };
+                Some(Type::Array(Box::new(elem), n))
+            }
+            TypeExpr::Generic(name, args, _) if name == "$dyn" => match args.first()? {
+                TypeExpr::Named(n, _) => Some(Type::Dyn(n.clone())),
+                _ => None,
+            },
+            TypeExpr::Generic(name, args, _) if name == "$assoc" => {
+                let owner = match args.first()? {
+                    TypeExpr::Named(n, _) => n.clone(),
+                    _ => return None,
+                };
+                let assoc = match args.get(1)? {
+                    TypeExpr::Named(n, _) => n.clone(),
+                    _ => return None,
+                };
+                if owner == "Self" {
+                    match self.current_impl.as_deref() {
+                        Some("Self") => Some(Type::Param(format!("Self::{assoc}"))),
+                        Some(o) => self
+                            .assoc_impls
+                            .iter()
+                            .find(|((_, oo, a), _)| oo == o && *a == assoc)
+                            .map(|(_, t)| t.clone()),
+                        None => None,
+                    }
+                } else if extra_params.iter().any(|n| n == &owner)
+                    || self.current_type_params.iter().any(|(n, _)| n == &owner)
+                {
+                    Some(Type::Param(format!("{owner}::{assoc}")))
+                } else {
+                    self.assoc_impls
+                        .iter()
+                        .find(|((_, oo, a), _)| {
+                            (oo == &owner || oo.as_str() == Self::base_owner_name(&owner))
+                                && *a == assoc
+                        })
+                        .map(|(_, t)| t.clone())
+                }
             }
             TypeExpr::Generic(name, args, _) if name == "$async_fn" => match args.first()? {
                 TypeExpr::Fn(params, ret, _) => {
@@ -2199,8 +2687,49 @@ impl Checker {
                 Some(Type::Tuple(ts))
             }
             ExprKind::StructLit(name, fields) => {
+                if name == "$variadic" {
+                    return fields.first().and_then(|(_, v, _)| self.guess_type(v));
+                }
                 if self.structs.contains_key(name) {
                     return Some(Type::Named(name.clone()));
+                }
+                if let Some(tpl) = self.class_templates.get(name) {
+                    // Generic class literal: infer from the
+                    // flattened field patterns.
+                    let param_args: Vec<Type> = tpl
+                        .type_params
+                        .iter()
+                        .map(|(n, _)| Type::Param(n.clone()))
+                        .collect();
+                    let encoded_param = format!(
+                        "{}${}",
+                        name,
+                        param_args
+                            .iter()
+                            .map(type_code)
+                            .collect::<Vec<_>>()
+                            .join("$")
+                    );
+                    let mut subst: HashMap<String, Type> = HashMap::new();
+                    for (fname, value, _) in fields {
+                        if let Some((_, finfo)) = self.lookup_field(&encoded_param, fname) {
+                            if let Some(actual) = self.guess_type(value) {
+                                Self::unify(&finfo.ty, &actual, &mut subst);
+                            }
+                        }
+                    }
+                    let arg_tys: Vec<Type> = tpl
+                        .type_params
+                        .iter()
+                        .map(|(n, _)| subst.get(n).cloned())
+                        .collect::<Option<Vec<_>>>()?;
+                    let encoded = format!(
+                        "{}${}",
+                        name,
+                        arg_tys.iter().map(type_code).collect::<Vec<_>>().join("$")
+                    );
+                    register_generic_instance(&encoded, name, &arg_tys);
+                    return Some(Type::Named(encoded));
                 }
                 let tpl = self.struct_templates.get(name)?;
                 // Infer type arguments from field guesses. Patterns are
@@ -2287,7 +2816,10 @@ impl Checker {
             ExprKind::Yield(_) => Some(Type::Unit),
             // Source-preserving-parse nodes; a normal parse
             // expands these away before checking.
-            ExprKind::YieldFrom(_) | ExprKind::MacroCall(..) | ExprKind::NamedArg(..) => None,
+            ExprKind::YieldFrom(_)
+            | ExprKind::MacroCall(..)
+            | ExprKind::NamedArg(..)
+            | ExprKind::Spread(..) => None,
             ExprKind::Field(base, field) => {
                 let bt = self.guess_type(base)?.deref();
                 match &bt {
@@ -2321,6 +2853,7 @@ impl Checker {
                 for ((pname, _), targ) in tpl.type_params.iter().zip(type_args.iter()) {
                     subst.insert(pname.clone(), self.resolve_type_clone(targ)?);
                 }
+                self.enrich_assoc_subst(&mut subst);
                 let ret = subst_type(&sig.ret, &subst);
                 Some(if sig.is_async {
                     task_type_of(&ret)
@@ -2365,6 +2898,7 @@ impl Checker {
                         if tpl.type_params.iter().any(|(n, _)| !subst.contains_key(n)) {
                             return None;
                         }
+                        self.enrich_assoc_subst(&mut subst);
                         let ret = subst_type(&sig.ret, &subst);
                         return Some(if sig.is_async {
                             task_type_of(&ret)
@@ -2374,12 +2908,12 @@ impl Checker {
                     }
                     match name.as_str() {
                         "to_string" | "input" | "arg" | "char_string" | "byte_string"
-                        | "tcp_recv" | "os_random" | "class_name" | "udp_recv"
-                        | "udp_recv_from" | "udp_peer_host" | "net_resolve" | "net_parse_ip"
-                        | "net_error_string" | "net_hostname" | "tcp_peer_host"
-                        | "tcp_local_host" | "tcp_recv_n" | "udp_local_host" | "udp_peek"
-                        | "net_idna_to_ascii" | "net_search_domains" | "udp_recv_trunc"
-                        | "udp_recv_batch" | "tcp_info" => Some(Type::Str),
+                        | "tcp_recv" | "os_random" | "class_name" | "class_parent_name"
+                        | "class_ancestors" | "udp_recv" | "udp_recv_from" | "udp_peer_host"
+                        | "net_resolve" | "net_parse_ip" | "net_error_string" | "net_hostname"
+                        | "tcp_peer_host" | "tcp_local_host" | "tcp_recv_n" | "udp_local_host"
+                        | "udp_peek" | "net_idna_to_ascii" | "net_search_domains"
+                        | "udp_recv_trunc" | "udp_recv_batch" | "tcp_info" => Some(Type::Str),
                         "print" | "println" | "eprint" | "eprintln" | "sleep_ms" => {
                             Some(Type::Unit)
                         }
@@ -2547,6 +3081,10 @@ impl Checker {
                     _ => None,
                 },
             },
+            ExprKind::SafeNav(..)
+            | ExprKind::Coalesce(..)
+            | ExprKind::When(..)
+            | ExprKind::SpreadList(_) => None,
         }
     }
 
@@ -2608,14 +3146,26 @@ impl Checker {
     }
 
     fn guess_method_type(&self, bt: &Type, method: &str, _args: &[Expr]) -> Option<Type> {
+        if let Type::Dyn(trait_name) = bt {
+            let tdecl = self.traits.get(trait_name)?;
+            let m = tdecl.methods.iter().find(|m| m.name == method)?;
+            let ret = self.resolve_type_clone_params(&m.ret, &["Self".to_string()])?;
+            let mut subst: HashMap<String, Type> = HashMap::new();
+            subst.insert("Self".to_string(), Type::Dyn(trait_name.clone()));
+            let ret = subst_type(&ret, &subst);
+            return Some(if m.is_async { task_type_of(&ret) } else { ret });
+        }
         if let Type::Param(pname) = bt {
             let bound = self
                 .current_type_params
                 .iter()
                 .find(|(n, _)| n == pname)
                 .and_then(|(_, b)| b.clone())?;
-            let tdecl = self.traits.get(&bound)?;
-            let m = tdecl.methods.iter().find(|m| m.name == method)?;
+            let (_tdecl, m) = Self::bound_traits(&bound).into_iter().find_map(|one| {
+                let tdecl = self.traits.get(one)?;
+                let m = tdecl.methods.iter().find(|m| m.name == method)?;
+                Some((tdecl, m))
+            })?;
             let mut subst: HashMap<String, Type> = HashMap::new();
             subst.insert("Self".to_string(), Type::Param(pname.clone()));
             let ret = self.resolve_type_clone_params(&m.ret, &["Self".to_string()])?;
@@ -2664,6 +3214,7 @@ impl Checker {
             (Type::Named(name), "join") if name.starts_with("Task$") => {
                 generic_instance(name).and_then(|(_, tys)| tys.into_iter().next())
             }
+            (Type::Named(name), "is_done") if name.starts_with("Task$") => Some(Type::Bool),
             (Type::Named(name), "send") | (Type::Named(name), "try_send")
                 if name.starts_with("Channel$") =>
             {
@@ -2722,7 +3273,10 @@ impl Checker {
             | (Type::Str, "starts_with")
             | (Type::Str, "ends_with")
             | (Type::Str, "is_empty") => Some(Type::Bool),
-            (Type::List(_), "len") | (Type::Str, "len") | (Type::Str, "byte_at") => Some(Type::Int),
+            (Type::List(_), "len")
+            | (Type::Array(_, _), "len")
+            | (Type::Str, "len")
+            | (Type::Str, "byte_at") => Some(Type::Int),
             (Type::Str, "slice")
             | (Type::Str, "trim")
             | (Type::Str, "upper")
@@ -2733,6 +3287,22 @@ impl Checker {
     }
 
     pub fn check_program(&mut self, prog: &Program) -> Vec<Diagnostic> {
+        // Pre-scan destructor owners so `is_copy` (a type
+        // with a destructor is never Copy) is exact from
+        // the first signature on.
+        for item in &prog.items {
+            match item {
+                Item::Impl(im) => {
+                    if im.methods.iter().any(|m| m.name == "drop") {
+                        self.destructor_owners.insert(im.type_name.clone());
+                    }
+                }
+                Item::Class(c) if c.methods.iter().any(|m| m.decl.name == "drop") => {
+                    self.destructor_owners.insert(c.name.clone());
+                }
+                _ => {}
+            }
+        }
         const RESERVED_TYPES: &[&str] = &[
             "Int",
             "Int64",
@@ -2890,6 +3460,7 @@ impl Checker {
             "io_watch_open",
             "io_watch_next",
             "io_watch_close",
+            "io_chmod",
             "fsync_file",
             "fsync_dir",
             "list_dir",
@@ -2929,6 +3500,8 @@ impl Checker {
             "downcast",
             "is_a",
             "class_name",
+            "class_parent_name",
+            "class_ancestors",
         ];
         // Chapter 14 annotation records (synthetic `$meta$…`
         // constants emitted by the parser; they travel with imports,
@@ -2965,10 +3538,84 @@ impl Checker {
         // kinds (a const and a function with the same name, a struct
         // and a trait, ... are all duplicates), and builtin/reserved
         // names cannot be redefined.
+        // Overloaded free functions share one name; assign
+        // each declaration its mangled key up front.
+        {
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            for item in &prog.items {
+                if let Item::Fn(f) = item {
+                    *counts.entry(f.name.clone()).or_default() += 1;
+                }
+            }
+            let mut indices: HashMap<String, usize> = HashMap::new();
+            for item in &prog.items {
+                if let Item::Fn(f) = item {
+                    if counts.get(&f.name).copied().unwrap_or(0) > 1 {
+                        let idx = indices.entry(f.name.clone()).or_default();
+                        *idx += 1;
+                        let key = if f.type_params.is_empty() {
+                            format!("{}$ov{}", f.name, idx)
+                        } else {
+                            f.name.clone()
+                        };
+                        self.overload_decl_keys
+                            .insert((f.span.line, f.span.col), key.clone());
+                        self.overloads.entry(f.name.clone()).or_default().push(key);
+                    }
+                }
+            }
+        }
+        // Overloaded inherent methods share one name per
+        // owner; assign each declaration its mangled key up
+        // front, exactly like overloaded free functions.
+        // Trait impls are excluded: a trait method has one
+        // signature, so a second declaration there stays a
+        // duplicate error.
+        {
+            let mut counts: HashMap<(String, String), usize> = HashMap::new();
+            for item in &prog.items {
+                if let Item::Impl(im) = item {
+                    if im.trait_name.is_none() {
+                        for m in &im.methods {
+                            if !m.name.starts_with('$') {
+                                *counts
+                                    .entry((im.type_name.clone(), m.name.clone()))
+                                    .or_default() += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut indices: HashMap<(String, String), usize> = HashMap::new();
+            for item in &prog.items {
+                if let Item::Impl(im) = item {
+                    if im.trait_name.is_none() {
+                        for m in &im.methods {
+                            let pair = (im.type_name.clone(), m.name.clone());
+                            if counts.get(&pair).copied().unwrap_or(0) > 1 {
+                                let idx = indices.entry(pair.clone()).or_default();
+                                *idx += 1;
+                                let key = if m.type_params.is_empty() {
+                                    format!("{}${}$ov{}", im.type_name, m.name, idx)
+                                } else {
+                                    format!("{}${}", im.type_name, m.name)
+                                };
+                                self.method_overload_decl_keys
+                                    .insert((m.span.line, m.span.col), key.clone());
+                                self.method_overloads.entry(pair).or_default().push(key);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut declared: HashMap<String, &'static str> = HashMap::new();
         for item in &prog.items {
             if let Item::Const(decl) = item {
-                if decl.name.starts_with(META_PREFIX) || decl.name.starts_with("$class$") {
+                if decl.name.starts_with(META_PREFIX)
+                    || decl.name.starts_with("$class$")
+                    || decl.name.starts_with("$static$")
+                {
                     continue;
                 }
             }
@@ -2996,11 +3643,13 @@ impl Checker {
                 );
             }
             if let Some(prev) = declared.get(name) {
-                self.err(
-                    span,
-                    "E101",
-                    format!("duplicate definition of `{name}` (already defined as a {prev})"),
-                );
+                if !(*prev == "function" && kind == "function") {
+                    self.err(
+                        span,
+                        "E101",
+                        format!("duplicate definition of `{name}` (already defined as a {prev})"),
+                    );
+                }
             } else {
                 declared.insert(name.to_string(), kind);
             }
@@ -3031,6 +3680,11 @@ impl Checker {
                             .or_insert_with(|| e.clone());
                     }
                 }
+                Item::Trait(t) if !t.type_params.is_empty() => {
+                    self.trait_templates
+                        .entry(t.name.clone())
+                        .or_insert_with(|| t.clone());
+                }
                 Item::Trait(t) => {
                     self.traits
                         .entry(t.name.clone())
@@ -3040,6 +3694,16 @@ impl Checker {
                     self.alias_decls
                         .entry(a.name.clone())
                         .or_insert_with(|| a.clone());
+                }
+                Item::Class(c) if !c.type_params.is_empty() => {
+                    // Generic class template: instances are
+                    // created on use by `instantiate_named`.
+                    self.class_templates
+                        .entry(c.name.clone())
+                        .or_insert_with(|| c.clone());
+                }
+                Item::Impl(im) => {
+                    self.impl_decls.push(im.clone());
                 }
                 Item::Class(c) => {
                     self.structs
@@ -3064,6 +3728,9 @@ impl Checker {
                                 declared_methods: Vec::new(),
                                 in_hierarchy: false,
                                 id: 0,
+                                template: None,
+                                type_args: Vec::new(),
+                                derives: c.derives.clone(),
                             },
                         );
                     }
@@ -3094,6 +3761,9 @@ impl Checker {
                                 declared_methods: Vec::new(),
                                 in_hierarchy: false,
                                 id: 0,
+                                template: None,
+                                type_args: Vec::new(),
+                                derives: Vec::new(),
                             },
                         );
                     }
@@ -3110,6 +3780,16 @@ impl Checker {
             self.check_type_refs(span, &ty, false, "a type alias");
         }
 
+        // Generic class templates first: a signature elsewhere
+        // may instantiate one (`fn f(b: Box<Int>)`) before the
+        // class declaration is reached in item order.
+        for item in &prog.items {
+            if let Item::Class(c) = item {
+                if !c.type_params.is_empty() {
+                    self.check_class_decl(c);
+                }
+            }
+        }
         // pass 1b: signatures and type bodies
         for item in &prog.items {
             match item {
@@ -3196,11 +3876,55 @@ impl Checker {
                         self.check_async_params(f.span, &format!("fn {}", f.name), &params);
                     }
                     if !f.type_params.is_empty() {
+                        if self.generic_fns.contains_key(&f.name) {
+                            self.err(
+                                f.span,
+                                "E101",
+                                format!(
+                                    "duplicate generic function `{}`; only one generic overload is supported",
+                                    f.name
+                                ),
+                            );
+                        }
                         self.generic_fns
                             .entry(f.name.clone())
                             .or_insert_with(|| f.clone());
                     }
-                    self.fns.entry(f.name.clone()).or_insert(FnSig {
+                    let key = self
+                        .overload_decl_keys
+                        .get(&(f.span.line, f.span.col))
+                        .cloned()
+                        .unwrap_or_else(|| f.name.clone());
+                    // Two overloads with identical parameter
+                    // types are a duplicate, whatever the
+                    // return type (calls could not choose).
+                    if self.overloads.contains_key(&f.name) && f.type_params.is_empty() {
+                        for other in self.overloads[&f.name].clone() {
+                            if other == key {
+                                continue;
+                            }
+                            if let Some(sig) = self.fns.get(&other) {
+                                if sig.params == params
+                                    && !sig.params.iter().any(type_contains_param)
+                                {
+                                    self.err(
+                                        f.span,
+                                        "E101",
+                                        format!(
+                                            "duplicate overload of `{}` with the same parameter types ({}); overloads must differ in parameter types",
+                                            f.name,
+                                            params
+                                                .iter()
+                                                .map(|t| t.display())
+                                                .collect::<Vec<_>>()
+                                                .join(", ")
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    self.fns.entry(key).or_insert(FnSig {
                         params,
                         ret,
                         is_async: f.is_async,
@@ -3210,11 +3934,38 @@ impl Checker {
                 Item::Const(c) => {
                     let ty = self.resolve_type(&c.ty);
                     self.check_type_refs(c.span, &ty, false, "a const type");
-                    self.consts.entry(c.name.clone()).or_insert(ty);
+                    if let Some(rest) = c.name.strip_prefix("$static$") {
+                        if let Some((owner, field)) = rest.split_once('$') {
+                            if self
+                                .static_fields
+                                .iter()
+                                .any(|(o, f, _, _)| o == owner && f == field)
+                            {
+                                self.err(
+                                    c.span,
+                                    "E101",
+                                    format!("duplicate static field `{owner}::{field}`"),
+                                );
+                            } else {
+                                self.static_fields.push((
+                                    owner.to_string(),
+                                    field.to_string(),
+                                    ty,
+                                    c.value.clone(),
+                                ));
+                            }
+                        }
+                    } else {
+                        self.consts.entry(c.name.clone()).or_insert(ty);
+                    }
                 }
-                Item::Import(_, _) | Item::TypeAlias(_) => {}
+                Item::Import(_, _, _, _) | Item::TypeAlias(_) => {}
                 Item::Impl(im) => self.check_impl_decl(im),
-                Item::Class(c) => self.check_class_decl(c),
+                Item::Class(c) => {
+                    if c.type_params.is_empty() {
+                        self.check_class_decl(c);
+                    }
+                }
                 // Source-preserving-parse items; a normal parse
                 // expands these away before checking.
                 Item::Macro(m) => {
@@ -3237,7 +3988,15 @@ impl Checker {
             Item::Fn(f) if f.name == "main" => Some(f),
             _ => None,
         });
-        match (main_decl, self.fns.get("main")) {
+        let main_sig = main_decl.and_then(|decl| {
+            let key = self
+                .overload_decl_keys
+                .get(&(decl.span.line, decl.span.col))
+                .cloned()
+                .unwrap_or_else(|| "main".to_string());
+            self.fns.get(&key)
+        });
+        match (main_decl, main_sig) {
             (None, _) | (_, None) => self.err(
                 Span::new(1, 1),
                 "E301",
@@ -3259,27 +4018,52 @@ impl Checker {
             match item {
                 Item::Fn(f) => {
                     self.current_type_params = f.type_params.clone();
-                    self.check_fn(f);
+                    let key = self
+                        .overload_decl_keys
+                        .get(&(f.span.line, f.span.col))
+                        .cloned()
+                        .unwrap_or_else(|| f.name.clone());
+                    self.check_fn_as(f, &key);
                     self.current_type_params = Vec::new();
                 }
                 Item::Impl(im) => {
                     for m in &im.methods {
                         self.current_impl = Some(im.type_name.clone());
                         self.current_type_params = self.impl_type_params_for(im);
-                        self.check_fn_as(m, &format!("{}${}", im.type_name, m.name));
+                        self.current_type_params.extend(m.type_params.clone());
+                        let key = self
+                            .method_overload_decl_keys
+                            .get(&(m.span.line, m.span.col))
+                            .cloned()
+                            .unwrap_or_else(|| format!("{}${}", im.type_name, m.name));
+                        self.check_fn_as(m, &key);
                         self.current_type_params = Vec::new();
                         self.current_impl = None;
                     }
                 }
                 Item::Class(c) => {
+                    self.current_type_params = c.type_params.clone();
                     // Field defaults are checked in the declaring
                     // class's context (they may use its private
                     // associated functions), with no `self`.
                     for field in &c.fields {
                         if let Some(default) = &field.default {
+                            let owner_name = if c.type_params.is_empty() {
+                                c.name.clone()
+                            } else {
+                                let args: Vec<Type> = c
+                                    .type_params
+                                    .iter()
+                                    .map(|(n, _)| Type::Param(n.clone()))
+                                    .collect();
+                                match self.instantiate_named(&c.name, &args, c.span) {
+                                    Type::Named(n) => n,
+                                    _ => c.name.clone(),
+                                }
+                            };
                             let fty = self
                                 .classes
-                                .get(&c.name)
+                                .get(&owner_name)
                                 .and_then(|info| {
                                     info.own_fields
                                         .iter()
@@ -3300,20 +4084,163 @@ impl Checker {
                             continue;
                         }
                         self.current_impl = Some(c.name.clone());
+                        let saved = std::mem::replace(
+                            &mut self.current_type_params,
+                            c.type_params
+                                .iter()
+                                .cloned()
+                                .chain(m.decl.type_params.clone())
+                                .collect(),
+                        );
                         self.check_fn_as(&m.decl, &format!("{}${}", c.name, m.decl.name));
+                        self.current_type_params = saved;
                         self.current_impl = None;
                     }
+                    self.current_type_params = Vec::new();
                 }
                 Item::Const(c) => {
-                    self.check_const_form(&c.value);
+                    // A static initializer is ordinary code
+                    // run once before `main`, not a const
+                    // expression.
+                    if !c.name.starts_with("$static$") {
+                        self.check_const_form(&c.value);
+                    }
                     self.scopes.push(HashMap::new());
                     self.ret_ty = Type::Unit;
-                    let expected = self.consts.get(&c.name).cloned().unwrap_or(Type::Error);
+                    let expected = if c.name.starts_with("$static$") {
+                        self.static_fields
+                            .iter()
+                            .find(|(o, f, _, _)| c.name == format!("$static${o}${f}"))
+                            .map(|(_, _, ty, _)| ty.clone())
+                            .unwrap_or(Type::Error)
+                    } else {
+                        self.consts.get(&c.name).cloned().unwrap_or(Type::Error)
+                    };
                     let got = self.check_expr(&c.value, Some(&expected));
                     self.expect_type(c.value.span, &expected, &got, "const initializer");
                     self.scopes.pop();
                 }
                 _ => {}
+            }
+        }
+        // `pure` / `tailrec` enforcement.
+        {
+            let mut pure_keys: HashSet<String> = HashSet::new();
+            for item in &prog.items {
+                match item {
+                    Item::Fn(f) if f.is_pure => {
+                        pure_keys.insert(
+                            self.overload_decl_keys
+                                .get(&(f.span.line, f.span.col))
+                                .cloned()
+                                .unwrap_or_else(|| f.name.clone()),
+                        );
+                        pure_keys.insert(f.name.clone());
+                    }
+                    Item::Impl(im) => {
+                        for m in &im.methods {
+                            if m.is_pure {
+                                pure_keys.insert(format!("{}${}", im.type_name, m.name));
+                            }
+                        }
+                    }
+                    Item::Class(c) => {
+                        for m in &c.methods {
+                            if m.decl.is_pure {
+                                pure_keys.insert(format!("{}${}", c.name, m.decl.name));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let validate = |checker: &mut Self, decl: &FnDecl| {
+                if decl.is_pure {
+                    for (pname, pty, pspan) in &decl.params {
+                        if matches!(pty, TypeExpr::Ref(true, _, _)) {
+                            checker.err(
+                                *pspan,
+                                "E102",
+                                format!(
+                                    "`pure fn {}` cannot take `&mut` parameter `{pname}`; purity means no observable mutation",
+                                    decl.name
+                                ),
+                            );
+                        }
+                    }
+                    checker.check_pure_block(&decl.body, &decl.name, &pure_keys);
+                }
+                if decl.is_tailrec {
+                    checker.check_tailrec_block(&decl.body, &decl.name, true);
+                }
+            };
+            for item in &prog.items {
+                match item {
+                    Item::Fn(f) => validate(self, f),
+                    Item::Impl(im) => {
+                        for m in &im.methods {
+                            validate(self, m);
+                        }
+                    }
+                    Item::Class(c) => {
+                        for m in &c.methods {
+                            validate(self, &m.decl);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Synthesized `@derive` bodies are checked like
+        // written methods, per concrete instance: deriving
+        // is conditional on the type arguments supporting
+        // it (`Pair<Int>` clones because `Int` does), the
+        // way derive adds bounds in other languages. The
+        // parameter instance is not checked (a single
+        // `T: Trait` bound cannot name Clone+Eq+Debug).
+        let synthesized = self.synthesized_methods.clone();
+        for (owner, decl) in &synthesized {
+            // Class derives, generic struct/enum derives and
+            // `$deep_clone` helpers all check the same way:
+            // `Self` is the concrete owner, template type
+            // parameters are in scope for the class form.
+            let (impl_owner, type_params, is_param_instance) =
+                if let Some(info) = self.classes.get(owner).cloned() {
+                    let params = match &info.template {
+                        Some(tpl) => self
+                            .class_templates
+                            .get(tpl)
+                            .map(|t| t.type_params.clone())
+                            .unwrap_or_default(),
+                        None => Vec::new(),
+                    };
+                    (
+                        info.template.clone().unwrap_or_else(|| owner.clone()),
+                        params,
+                        info.type_args.iter().any(type_contains_param),
+                    )
+                } else {
+                    let param_instance = generic_instance(owner)
+                        .map(|(_, args)| args.iter().any(type_contains_param))
+                        .unwrap_or(false);
+                    (owner.clone(), Vec::new(), param_instance)
+                };
+            if is_param_instance {
+                continue;
+            }
+            let before = self.errors.len();
+            self.current_impl = Some(impl_owner);
+            self.current_type_params = type_params;
+            self.check_fn_as(decl, &format!("{owner}${}", decl.name));
+            self.current_type_params = Vec::new();
+            self.current_impl = None;
+            for diag in &mut self.errors[before..] {
+                diag.message = format!(
+                    "in synthesized `@derive` method `{}::{}`: {}",
+                    Type::Named(owner.clone()).display(),
+                    decl.name,
+                    diag.message
+                );
             }
         }
         self.check_instantiation_limit();
@@ -3338,19 +4265,27 @@ impl Checker {
         }
     }
 
+    /// The trait names in a (possibly multiple) bound:
+    /// `A + B` is stored joined with `+`.
+    pub fn bound_traits(bound: &str) -> Vec<&str> {
+        bound.split('+').filter(|b| !b.is_empty()).collect()
+    }
+
     fn check_type_param_bounds(&mut self, f: &FnDecl) {
         let mut seen: HashSet<&str> = HashSet::new();
         for (name, bound) in &f.type_params {
             if !seen.insert(name.as_str()) {
                 self.err(f.span, "E101", format!("duplicate type parameter `{name}`"));
             }
-            if let Some(trait_name) = bound {
-                if !self.traits.contains_key(trait_name) {
-                    self.err(
-                        f.span,
-                        "E101",
-                        format!("unknown trait `{trait_name}` in bound on `{name}`"),
-                    );
+            if let Some(bound) = bound {
+                for trait_name in Self::bound_traits(bound) {
+                    if !self.ensure_trait(trait_name) {
+                        self.err(
+                            f.span,
+                            "E101",
+                            format!("unknown trait `{trait_name}` in bound on `{name}`"),
+                        );
+                    }
                 }
             }
         }
@@ -3398,6 +4333,8 @@ impl Checker {
             tpl.type_params.iter().map(|n| (n.clone(), None)).collect()
         } else if let Some(tpl) = self.enum_templates.get(type_name) {
             tpl.type_params.iter().map(|n| (n.clone(), None)).collect()
+        } else if let Some(tpl) = self.class_templates.get(type_name) {
+            tpl.type_params.clone()
         } else {
             Vec::new()
         }
@@ -3412,7 +4349,89 @@ impl Checker {
         ty
     }
 
+    /// Instantiate a generic trait use (`Converter$Int`)
+    /// into `traits` with substituted method signatures.
+    /// Returns true when the (possibly encoded) trait is
+    /// known afterwards.
+    pub fn ensure_trait(&mut self, name: &str) -> bool {
+        if self.traits.contains_key(name) {
+            return true;
+        }
+        let Some((base, _)) = name.split_once('$') else {
+            return false;
+        };
+        let Some(tpl) = self.trait_templates.get(base).cloned() else {
+            return false;
+        };
+        let segments: Vec<&str> = name.split('$').collect();
+        let mut pos = 1usize;
+        let mut subst: HashMap<String, TypeExpr> = HashMap::new();
+        for param in &tpl.type_params {
+            let Some(te) = self.decode_encoded_type(&segments, &mut pos) else {
+                return false;
+            };
+            subst.insert(param.clone(), te);
+        }
+        if pos != segments.len() {
+            return false;
+        }
+        let mut decl = tpl.clone();
+        decl.name = name.to_string();
+        decl.type_params = Vec::new();
+        for m in &mut decl.methods {
+            for (_, ty, _) in &mut m.params {
+                *ty = subst_type_expr(ty, &subst);
+            }
+            m.ret = subst_type_expr(&m.ret, &subst);
+        }
+        self.traits.insert(name.to_string(), decl);
+        true
+    }
+
+    fn decode_encoded_type(&self, segments: &[&str], pos: &mut usize) -> Option<TypeExpr> {
+        let name = segments.get(*pos)?;
+        *pos += 1;
+        let span = crate::diag::Span::default();
+        match *name {
+            "List" => Some(TypeExpr::List(
+                Box::new(self.decode_encoded_type(segments, pos)?),
+                span,
+            )),
+            "Option" => Some(TypeExpr::Option(
+                Box::new(self.decode_encoded_type(segments, pos)?),
+                span,
+            )),
+            "Ref" => Some(TypeExpr::Ref(
+                false,
+                Box::new(self.decode_encoded_type(segments, pos)?),
+                span,
+            )),
+            _ => {
+                let arity = self
+                    .struct_templates
+                    .get(*name)
+                    .map(|t| t.type_params.len())
+                    .or_else(|| self.class_templates.get(*name).map(|t| t.type_params.len()))
+                    .or_else(|| self.enum_templates.get(*name).map(|t| t.type_params.len()))
+                    .unwrap_or(0);
+                if arity == 0 {
+                    Some(TypeExpr::Named(name.to_string(), span))
+                } else {
+                    let mut args = Vec::new();
+                    for _ in 0..arity {
+                        args.push(self.decode_encoded_type(segments, pos)?);
+                    }
+                    Some(TypeExpr::Generic(name.to_string(), args, span))
+                }
+            }
+        }
+    }
+
     fn validate_trait(&mut self, t: &TraitDecl) {
+        self.check_dup_names(
+            t.assoc_types.iter().map(|(n, _, sp)| (n.as_str(), *sp)),
+            "associated type",
+        );
         self.check_dup_names(
             t.methods.iter().map(|m| (m.name.as_str(), m.span)),
             "trait method",
@@ -3441,9 +4460,12 @@ impl Checker {
     }
 
     /// Trait method signature with `Self` as `Param("Self")`.
-    fn trait_method_sig(&mut self, _t: &TraitDecl, m: &TraitMethod) -> FnSig {
+    fn trait_method_sig(&mut self, t: &TraitDecl, m: &TraitMethod) -> FnSig {
         let saved_impl = self.current_impl.replace("Self".to_string());
-        let saved_params = std::mem::take(&mut self.current_type_params);
+        let saved_params = std::mem::replace(
+            &mut self.current_type_params,
+            t.type_params.iter().map(|n| (n.clone(), None)).collect(),
+        );
         let params: Vec<Type> = m
             .params
             .iter()
@@ -3456,6 +4478,38 @@ impl Checker {
             params,
             ret,
             is_async: m.is_async,
+        }
+    }
+
+    /// Signature of a trait method as seen through
+    /// `dyn Trait`: `Self` becomes the trait object.
+    pub fn dyn_method_sig(&mut self, trait_name: &str, method: &str) -> Option<FnSig> {
+        let tdecl = self.traits.get(trait_name).cloned()?;
+        let m = tdecl.methods.iter().find(|m| m.name == method)?.clone();
+        let raw = self.trait_method_sig(&tdecl, &m);
+        let mut subst: HashMap<String, Type> = HashMap::new();
+        subst.insert("Self".to_string(), Type::Dyn(trait_name.to_string()));
+        Some(FnSig {
+            params: raw.params.iter().map(|t| subst_type(t, &subst)).collect(),
+            ret: subst_type(&raw.ret, &subst),
+            is_async: raw.is_async,
+        })
+    }
+
+    pub fn dyn_trait_methods(&self, trait_name: &str) -> Vec<String> {
+        match self.traits.get(trait_name) {
+            Some(t) => t
+                .methods
+                .iter()
+                .filter(|m| {
+                    m.params
+                        .first()
+                        .map(|(n, _, _)| n == "self")
+                        .unwrap_or(false)
+                })
+                .map(|m| m.name.clone())
+                .collect(),
+            None => Vec::new(),
         }
     }
 
@@ -3514,6 +4568,62 @@ impl Checker {
     /// (pass 1b). Hierarchy-wide rules live in `resolve_classes`,
     /// which runs after every declaration is known.
     fn check_class_decl(&mut self, c: &ClassDecl) {
+        // Generic class template: its type parameters are in
+        // scope for fields, method signatures and the parent
+        // type arguments. Bounds must name known traits.
+        let saved_params = std::mem::replace(&mut self.current_type_params, c.type_params.clone());
+        {
+            let mut seen: HashSet<&str> = HashSet::new();
+            for (pname, bound) in &c.type_params {
+                if !seen.insert(pname.as_str()) {
+                    self.err(
+                        c.span,
+                        "E101",
+                        format!("duplicate type parameter `{pname}`"),
+                    );
+                }
+                if let Some(bound) = bound {
+                    for bound in Self::bound_traits(bound) {
+                        if !self.ensure_trait(bound) {
+                            self.err(
+                                c.span,
+                                "E101",
+                                format!("unknown trait `{bound}` in bound on `{pname}`"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // A non-generic class extending a generic parent:
+        // instantiate the parent now so the hierarchy is
+        // concrete before `resolve_classes`.
+        if c.type_params.is_empty() {
+            if let Some((pname, pspan)) = &c.parent {
+                if !c.parent_args.is_empty() {
+                    if self.class_templates.contains_key(pname) {
+                        let saved_impl = self.current_impl.replace(c.name.clone());
+                        let pargs: Vec<Type> =
+                            c.parent_args.iter().map(|t| self.resolve_type(t)).collect();
+                        self.current_impl = saved_impl;
+                        if let Type::Named(encoded) = self.instantiate_named(pname, &pargs, *pspan)
+                        {
+                            if let Some(info) = self.classes.get_mut(&c.name) {
+                                info.parent = Some(encoded);
+                            }
+                        }
+                    } else {
+                        self.err(
+                            *pspan,
+                            "E102",
+                            format!(
+                                "parent class `{pname}` is not generic; write `extends {pname}` without type arguments"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
         self.check_dup_names(c.fields.iter().map(|f| (f.name.as_str(), f.span)), "field");
         let mut own_fields: Vec<ClassFieldInfo> = Vec::new();
         for f in &c.fields {
@@ -3544,16 +4654,29 @@ impl Checker {
         for m in &c.methods {
             let decl = &m.decl;
             if !decl.type_params.is_empty() {
-                self.err(
-                    decl.span,
-                    "E102",
-                    format!(
-                        "generic methods are not supported (`{}::{}`)",
-                        c.name, decl.name
-                    ),
-                );
+                if m.is_abstract || m.is_override {
+                    self.err(
+                        decl.span,
+                        "E102",
+                        format!(
+                            "generic method `{}::{}` cannot be abstract or override (no virtual dispatch for generic methods)",
+                            c.name, decl.name
+                        ),
+                    );
+                }
+                self.generic_fns
+                    .entry(format!("{}${}", c.name, decl.name))
+                    .or_insert_with(|| decl.clone());
             }
             self.current_impl = Some(c.name.clone());
+            let saved_params = std::mem::replace(
+                &mut self.current_type_params,
+                c.type_params
+                    .iter()
+                    .cloned()
+                    .chain(decl.type_params.clone())
+                    .collect(),
+            );
             let params: Vec<Type> = decl
                 .params
                 .iter()
@@ -3565,6 +4688,7 @@ impl Checker {
                 .collect();
             let ret = self.resolve_type(&decl.ret);
             self.current_impl = None;
+            self.current_type_params = saved_params;
             if self.contains_ref(&ret) {
                 self.err(
                     decl.span,
@@ -3576,6 +4700,17 @@ impl Checker {
                 );
             }
             self.check_self_param(decl.span, &decl.params, &params, false);
+            if !m.is_abstract {
+                self.check_drop_signature(
+                    &c.name,
+                    decl,
+                    &FnSig {
+                        params: params.clone(),
+                        ret: ret.clone(),
+                        is_async: decl.is_async,
+                    },
+                );
+            }
             if decl.is_async {
                 self.check_async_params(decl.span, &format!("fn {}", decl.name), &params);
             }
@@ -3624,6 +4759,18 @@ impl Checker {
         if let Some(info) = self.classes.get_mut(&c.name) {
             info.declared_methods = declared;
         }
+        self.current_type_params = saved_params;
+        // Create the parameter instance so the template body
+        // (checked in pass 2) has a concrete hierarchy to
+        // resolve `self`, `super` and field access against.
+        if !c.type_params.is_empty() {
+            let args: Vec<Type> = c
+                .type_params
+                .iter()
+                .map(|(n, _)| Type::Param(n.clone()))
+                .collect();
+            self.instantiate_named(&c.name, &args, c.span);
+        }
     }
 
     /// Hierarchy resolution and validation, after pass 1b:
@@ -3633,14 +4780,2375 @@ impl Checker {
     /// abstract-method obligations of concrete classes.
     /// Diagnostics reuse the frozen codes: E101 unknown/duplicate
     /// name, E102 inheritance/type rule, E104 visibility.
-    fn resolve_classes(&mut self, prog: &Program) {
-        if self.classes.is_empty() {
-            // Still validate stray impl modifiers.
-            self.check_stray_method_marks();
+    /// Monomorphize a generic class template for one set of
+    /// type arguments: a real class (`Box$Int`) with
+    /// substituted fields/methods and, for
+    /// `extends Parent<...>`, the corresponding parent
+    /// instance as its parent. The parameter instance
+    /// (`Box$Param1_T`) is created the same way and used to
+    /// check the template body once.
+    fn instantiate_class(
+        &mut self,
+        name: &str,
+        arg_tys: &[Type],
+        encoded: &str,
+        span: Span,
+    ) -> Type {
+        let tpl = self.class_templates[name].clone();
+        if tpl.type_params.len() != arg_tys.len() {
+            self.err(
+                span,
+                "E102",
+                format!(
+                    "`{name}` takes {} type argument(s), found {}",
+                    tpl.type_params.len(),
+                    arg_tys.len()
+                ),
+            );
+            return Type::Error;
+        }
+        if arg_tys.iter().any(|t| self.contains_ref(t)) {
+            self.err(
+                span,
+                "E203",
+                format!("type arguments of `{name}` cannot be borrowed values"),
+            );
+        }
+        // Bounds on the template's parameters.
+        for ((pname, bound), arg) in tpl.type_params.iter().zip(arg_tys.iter()) {
+            if let Some(bound) = bound {
+                for bound in Self::bound_traits(bound) {
+                    if !self.ensure_trait(bound) {
+                        self.err(
+                            tpl.span,
+                            "E101",
+                            format!("unknown trait `{bound}` in bound on `{pname}`"),
+                        );
+                    } else {
+                        let saved = std::mem::replace(
+                            &mut self.current_type_params,
+                            tpl.type_params.clone(),
+                        );
+                        self.check_trait_bound(span, arg, bound, pname);
+                        self.current_type_params = saved;
+                    }
+                }
+            }
+        }
+        let subst: HashMap<String, Type> = tpl
+            .type_params
+            .iter()
+            .map(|(n, _)| n.clone())
+            .zip(arg_tys.iter().cloned())
+            .collect();
+        // Placeholder first: recursive references
+        // (`class Node<T> { next: Option<Node<T>> }`, a parent
+        // cycle) terminate here and are diagnosed by the
+        // infinite-size / cycle checks.
+        self.class_order.push(encoded.to_string());
+        self.classes.insert(
+            encoded.to_string(),
+            ClassInfo {
+                name: encoded.to_string(),
+                span: tpl.span,
+                parent: None,
+                parent_span: tpl.parent.as_ref().map(|(_, sp)| *sp).unwrap_or(tpl.span),
+                implements: tpl.implements.clone(),
+                is_abstract: tpl.is_abstract,
+                is_final: tpl.is_final,
+                is_sealed: tpl.is_sealed,
+                extended: true,
+                file_id: tpl.file_id,
+                own_fields: Vec::new(),
+                declared_methods: Vec::new(),
+                in_hierarchy: false,
+                id: 0,
+                template: Some(name.to_string()),
+                type_args: arg_tys.to_vec(),
+                derives: tpl.derives.clone(),
+            },
+        );
+        self.structs
+            .insert(encoded.to_string(), StructInfo { fields: Vec::new() });
+        // Parent instance.
+        if let Some((pname, pspan)) = &tpl.parent {
+            let parent = if tpl.parent_args.is_empty() {
+                if self.class_templates.contains_key(pname) {
+                    self.err(
+                        *pspan,
+                        "E102",
+                        format!(
+                            "generic parent class `{pname}` needs type arguments, e.g. `extends {pname}<Int>`"
+                        ),
+                    );
+                    None
+                } else {
+                    Some(pname.clone())
+                }
+            } else {
+                let saved_params =
+                    std::mem::replace(&mut self.current_type_params, tpl.type_params.clone());
+                let saved_impl = self.current_impl.replace(name.to_string());
+                let pargs: Vec<Type> = tpl
+                    .parent_args
+                    .iter()
+                    .map(|t| subst_type(&self.resolve_type(t), &subst))
+                    .collect();
+                self.current_type_params = saved_params;
+                self.current_impl = saved_impl;
+                match self.instantiate_named(pname, &pargs, *pspan) {
+                    Type::Named(n) => Some(n),
+                    _ => None,
+                }
+            };
+            if let Some(info) = self.classes.get_mut(encoded) {
+                info.parent = parent;
+            }
+        }
+        // Own fields, substituted.
+        let mut own_fields = Vec::new();
+        for f in &tpl.fields {
+            let saved_params =
+                std::mem::replace(&mut self.current_type_params, tpl.type_params.clone());
+            let saved_impl = self.current_impl.replace(name.to_string());
+            let ty = subst_type(&self.resolve_type(&f.ty), &subst);
+            self.current_type_params = saved_params;
+            self.current_impl = saved_impl;
+            own_fields.push(ClassFieldInfo {
+                name: f.name.clone(),
+                ty,
+                vis: f.vis,
+                default: f.default.clone(),
+                span: f.span,
+                declaring: encoded.to_string(),
+            });
+        }
+        if let Some(info) = self.classes.get_mut(encoded) {
+            info.own_fields = own_fields;
+        }
+        // Class-body methods, substituted.
+        for m in &tpl.methods {
+            self.register_instance_method(
+                encoded,
+                name,
+                &tpl.type_params,
+                &subst,
+                &m.decl,
+                m.vis,
+                m.is_abstract,
+                m.is_final,
+                m.is_override,
+                false,
+                true,
+            );
+        }
+        // `impl Box` / `impl Trait for Box` methods.
+        self.register_impl_methods_for_instance(encoded, name, &tpl.type_params, &subst);
+        // Layout for this instance and everything whose
+        // hierarchy participation it may have changed.
+        self.layout_class_tree(encoded);
+        if self.classes_resolved {
+            self.finalize_class(encoded);
+        }
+        Type::Named(encoded.to_string())
+    }
+
+    /// Register one method on a generic-class instance with
+    /// the template substitution applied to its signature.
+    #[allow(clippy::too_many_arguments)]
+    fn register_instance_method(
+        &mut self,
+        encoded: &str,
+        template: &str,
+        type_params: &[(String, Option<String>)],
+        subst: &HashMap<String, Type>,
+        decl: &FnDecl,
+        vis: Visibility,
+        is_abstract: bool,
+        is_final: bool,
+        is_override: bool,
+        from_trait: bool,
+        in_class_body: bool,
+    ) {
+        let saved_params = std::mem::replace(&mut self.current_type_params, type_params.to_vec());
+        let saved_impl = self.current_impl.replace(template.to_string());
+        let params: Vec<Type> = decl
+            .params
+            .iter()
+            .map(|(_, t, _)| subst_type(&self.resolve_type(t), subst))
+            .collect();
+        let ret = subst_type(&self.resolve_type(&decl.ret), subst);
+        self.current_type_params = saved_params;
+        self.current_impl = saved_impl;
+        if let Some(info) = self.classes.get_mut(encoded) {
+            if !info
+                .declared_methods
+                .iter()
+                .any(|d| d.name == decl.name && d.span == decl.span)
+            {
+                info.declared_methods.push(ClassMethodInfo {
+                    name: decl.name.clone(),
+                    vis,
+                    is_abstract,
+                    is_final,
+                    is_override,
+                    from_trait,
+                    in_class_body,
+                    span: decl.span,
+                    declaring: encoded.to_string(),
+                });
+            }
+        }
+        let key = format!("{encoded}${}", decl.name);
+        let has_self = decl
+            .params
+            .first()
+            .map(|(n, _, _)| n == "self")
+            .unwrap_or(false);
+        self.methods
+            .entry((encoded.to_string(), decl.name.clone()))
+            .or_insert((key.clone(), has_self));
+        self.fns.entry(key.clone()).or_insert(FnSig {
+            params,
+            ret,
+            is_async: decl.is_async,
+        });
+        if !is_abstract {
+            self.method_decls
+                .entry((encoded.to_string(), decl.name.clone()))
+                .or_insert_with(|| decl.clone());
+        }
+    }
+
+    /// Pick up `impl Template` / `impl Trait for Template`
+    /// methods for one instance.
+    fn register_impl_methods_for_instance(
+        &mut self,
+        encoded: &str,
+        template: &str,
+        type_params: &[(String, Option<String>)],
+        subst: &HashMap<String, Type>,
+    ) {
+        for im in self.impl_decls.clone() {
+            if im.type_name != template {
+                continue;
+            }
+            for m in &im.methods {
+                if m.name.starts_with('$')
+                    && !m.name.starts_with("$get$")
+                    && !m.name.starts_with("$set$")
+                {
+                    continue;
+                }
+                let key = format!("{}${}", im.type_name, m.name);
+                let vis = self
+                    .vis_marks
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(Visibility::Public);
+                let is_final = self.final_marks.contains(&key);
+                let is_override = self.override_marks.contains(&key);
+                self.register_instance_method(
+                    encoded,
+                    template,
+                    type_params,
+                    subst,
+                    m,
+                    vis,
+                    false,
+                    is_final,
+                    is_override,
+                    im.trait_name.is_some(),
+                    false,
+                );
+            }
+        }
+    }
+
+    /// Flattened layout for one class: `[$vtable]` (when it
+    /// takes part in a hierarchy) + root-to-leaf fields.
+    /// Field shadowing is reported once per class.
+    fn layout_one_class(&mut self, name: &str) {
+        let Some(info) = self.classes.get(name).cloned() else {
+            return;
+        };
+        let has_parent = info.parent.is_some();
+        let has_child = self
+            .classes
+            .values()
+            .any(|i| i.parent.as_deref() == Some(name));
+        let in_hierarchy = has_parent || has_child;
+        if let Some(info) = self.classes.get_mut(name) {
+            info.in_hierarchy = in_hierarchy;
+            if in_hierarchy && info.id == 0 {
+                info.id = self.next_class_id;
+                self.next_class_id += 1;
+            }
+        }
+        if !in_hierarchy {
+            // Standalone class: historical layout, no
+            // `$vtable` slot. Actors carry a hidden
+            // `$mailbox`: keep that entry.
+            let has_hidden = self
+                .structs
+                .get(name)
+                .map(|s| s.fields.iter().any(|(n, _)| n.starts_with('$')))
+                .unwrap_or(false);
+            if !has_hidden {
+                let fields: Vec<(String, Type)> = info
+                    .own_fields
+                    .iter()
+                    .map(|f| (f.name.clone(), f.ty.clone()))
+                    .collect();
+                self.structs.insert(name.to_string(), StructInfo { fields });
+            }
             return;
         }
-        // Plain classes: own fields come from the struct
-        // desugaring (public, no defaults).
+        let chain: Vec<String> = self.class_chain(name).into_iter().rev().collect();
+        let mut fields: Vec<(String, Type)> = vec![("$vtable".to_string(), Type::Int)];
+        let mut seen: HashMap<String, String> = HashMap::new();
+        let report = self.layout_reported.insert(name.to_string());
+        for class in &chain {
+            for f in self.classes[class].own_fields.clone() {
+                if let Some(prev) = seen.get(&f.name) {
+                    if report {
+                        self.err(
+                            f.span,
+                            "E101",
+                            format!(
+                                "field `{}` of class `{class}` shadows the field of the same name inherited from `{prev}`; rename one of them",
+                                f.name
+                            ),
+                        );
+                    }
+                    continue;
+                }
+                seen.insert(f.name.clone(), class.clone());
+                fields.push((f.name.clone(), f.ty.clone()));
+            }
+        }
+        self.structs.insert(name.to_string(), StructInfo { fields });
+    }
+
+    /// Re-layout a class, its ancestors, and every descendant
+    /// of its root ancestor (a late generic instantiation can
+    /// pull a previously standalone ancestor into a
+    /// hierarchy, which changes every layout below it).
+    fn layout_class_tree(&mut self, name: &str) {
+        let chain = self.class_chain(name);
+        let root = chain.last().cloned().unwrap_or_else(|| name.to_string());
+        for class in self.class_order.clone() {
+            if self.is_subclass(&class, &root) || chain.contains(&class) {
+                self.layout_one_class(&class);
+            }
+        }
+        self.layout_one_class(name);
+    }
+
+    /// Parent-link validation for one class: the parent must
+    /// be a class, not `final`, `sealed` parents accept only
+    /// same-file subclasses, and cycles are broken.
+    fn validate_parent_link(&mut self, name: &str) {
+        let Some(info) = self.classes.get(name).cloned() else {
+            return;
+        };
+        if let Some(parent) = &info.parent {
+            if parent == name {
+                self.err(
+                    info.parent_span,
+                    "E102",
+                    format!("class `{name}` cannot extend itself"),
+                );
+                self.classes.get_mut(name).unwrap().parent = None;
+                return;
+            }
+            match self.classes.get(parent).cloned() {
+                None => {
+                    let what = if self.class_templates.contains_key(parent) {
+                        format!(
+                            "generic parent class `{parent}` needs type arguments, e.g. `extends {parent}<Int>`"
+                        )
+                    } else if self.structs.contains_key(parent) {
+                        format!("`{parent}` is a struct, not a class; only a class can be extended")
+                    } else if self.enums.contains_key(parent) {
+                        format!("`{parent}` is an enum, not a class; only a class can be extended")
+                    } else if self.traits.contains_key(parent) {
+                        format!(
+                            "`{parent}` is a trait/interface; use `implements {parent}` instead of `extends`"
+                        )
+                    } else {
+                        format!("unknown parent class `{parent}` in `extends`")
+                    };
+                    self.err(info.parent_span, "E101", what);
+                    self.classes.get_mut(name).unwrap().parent = None;
+                }
+                Some(pinfo) => {
+                    if pinfo.is_final {
+                        self.err(
+                            info.parent_span,
+                            "E102",
+                            format!(
+                                "class `{parent}` is `final` and cannot be extended by `{name}`"
+                            ),
+                        );
+                    }
+                    if pinfo.is_sealed && pinfo.file_id != info.file_id {
+                        self.err(
+                            info.parent_span,
+                            "E102",
+                            format!(
+                                "class `{parent}` is `sealed`: subclasses may only be declared in the same file as `{parent}`"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        // Cycle reachable from this class: report once and
+        // break the link that closes it.
+        let mut seen: Vec<String> = Vec::new();
+        let mut cur = Some(name.to_string());
+        while let Some(c) = cur {
+            if seen.contains(&c) {
+                let span = self.classes[name].parent_span;
+                self.err(
+                    span,
+                    "E102",
+                    format!(
+                        "inheritance cycle: {}",
+                        seen.iter()
+                            .chain(std::iter::once(&c))
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(" extends ")
+                    ),
+                );
+                if let Some(info) = self.classes.get_mut(name) {
+                    info.parent = None;
+                }
+                break;
+            }
+            seen.push(c.clone());
+            cur = self.classes.get(&c).and_then(|i| i.parent.clone());
+        }
+    }
+
+    /// Hierarchy-wide rules for one class: field/method
+    /// collisions, `implements` obligations, override rules,
+    /// abstract obligations. Runs once per class.
+    fn validate_class_rules(&mut self, name: &str) {
+        if !self.validated_classes.insert(name.to_string()) {
+            return;
+        }
+        let Some(info) = self.classes.get(name).cloned() else {
+            return;
+        };
+        // Field/method/property name collisions.
+        let chain = self.class_chain(name);
+        let mut field_names: HashSet<String> = HashSet::new();
+        for class in &chain {
+            for f in &self.classes[class].own_fields {
+                field_names.insert(f.name.clone());
+            }
+        }
+        for class in &chain {
+            for m in self.classes[class].declared_methods.clone() {
+                if field_names.contains(m.display_name()) {
+                    self.err(
+                        m.span,
+                        "E101",
+                        format!(
+                            "{} `{}` of class `{class}` conflicts with a field of the same name in the hierarchy of `{name}`; rename one of them",
+                            if m.is_property() { "property" } else { "method" },
+                            m.display_name()
+                        ),
+                    );
+                }
+            }
+        }
+        // `implements`: trait exists and is implemented for
+        // this class, an ancestor, or (generic instance) the
+        // template; abstract classes may defer by declaring
+        // each trait method abstract.
+        let mut seen_traits: HashSet<String> = HashSet::new();
+        for (trait_name, tspan) in info.implements.clone() {
+            if !seen_traits.insert(trait_name.clone()) {
+                self.err(
+                    tspan,
+                    "E101",
+                    format!("duplicate `implements {trait_name}` on class `{name}`"),
+                );
+                continue;
+            }
+            if !self.ensure_trait(&trait_name) {
+                self.err(
+                    tspan,
+                    "E101",
+                    format!("unknown trait/interface `{trait_name}` in `implements`"),
+                );
+                continue;
+            }
+            let mut satisfied = self.class_chain(name).iter().any(|c| {
+                self.trait_impls.contains(&(trait_name.clone(), c.clone()))
+                    || self
+                        .trait_impls
+                        .contains(&(trait_name.clone(), Self::base_owner_name(c)))
+            });
+            if !satisfied && (info.is_abstract || info.is_sealed) {
+                let tdecl = self.traits[&trait_name].clone();
+                satisfied = tdecl.methods.iter().all(|req| {
+                    let Some((declaring, decl)) = self.lookup_declared_method(name, &req.name)
+                    else {
+                        return false;
+                    };
+                    if !decl.is_abstract {
+                        return false;
+                    }
+                    let want = self.trait_method_sig(&tdecl, req);
+                    let Some(got) = self.fns.get(&format!("{declaring}${}", req.name)).cloned()
+                    else {
+                        return false;
+                    };
+                    let kind = |sig: &FnSig| match sig.params.first() {
+                        Some(Type::Ref(true, _)) => "&mut Self",
+                        Some(Type::Ref(false, _)) => "&Self",
+                        Some(_) => "Self",
+                        None => "none",
+                    };
+                    kind(&want) == kind(&got)
+                        && want.params.iter().skip(1).eq(got.params.iter().skip(1))
+                        && want.ret == got.ret
+                        && want.is_async == got.is_async
+                });
+            }
+            if !satisfied {
+                self.err(
+                    tspan,
+                    "E102",
+                    format!(
+                        "class `{name}` declares `implements {trait_name}` but there is no `impl {trait_name} for {name}` (or for an ancestor of `{name}`)"
+                    ),
+                );
+            }
+        }
+        // Override / abstract / final rules.
+        let class_abstract = info.is_abstract || info.is_sealed;
+        for m in &info.declared_methods {
+            self.check_class_method_rules(name, m, class_abstract);
+        }
+        // Abstract obligations of concrete classes.
+        if !class_abstract {
+            let mut abstract_names: Vec<(String, String)> = Vec::new();
+            for class in self.class_chain(name) {
+                for m in &self.classes[&class].declared_methods {
+                    if m.is_abstract && !abstract_names.iter().any(|(n, _)| n == &m.name) {
+                        abstract_names.push((m.name.clone(), class.clone()));
+                    }
+                }
+            }
+            for (mname, declaring) in abstract_names {
+                let nearest = self.lookup_declared_method(name, &mname);
+                let implemented = matches!(&nearest, Some((_, d)) if !d.is_abstract);
+                if !implemented {
+                    let display = mname
+                        .strip_prefix("$get$")
+                        .or_else(|| mname.strip_prefix("$set$"))
+                        .unwrap_or(&mname);
+                    self.err(
+                        info.span,
+                        "E102",
+                        format!(
+                            "class `{name}` does not implement abstract {} `{}` declared in `{declaring}`; add `override fn {}` or declare `{name}` abstract",
+                            if mname.starts_with("$get$") || mname.starts_with("$set$") {
+                                "property"
+                            } else {
+                                "method"
+                            },
+                            display,
+                            display
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Finalize a generic-class instance created after
+    /// `resolve_classes` (inferred inside a body): parent
+    /// link, layout, derives, hierarchy rules.
+    fn finalize_class(&mut self, name: &str) {
+        self.validate_parent_link(name);
+        self.layout_class_tree(name);
+        self.synthesize_derives(name);
+        self.validate_class_rules(name);
+    }
+
+    /// `@derive(...)` on an extended or generic class: the
+    /// checker synthesizes the methods once the flattened
+    /// inherited + own field set is known. Clone/Eq/Debug/
+    /// Default are inherent methods; Serialize/Deserialize
+    /// generate `data_encode`/`data_decode` (+ name/version/
+    /// schema) and register the `DataEncode`/`DataDecode`
+    /// trait impls from `std/data.yev`, exactly as the
+    /// parser's struct derive does. A derived method that
+    /// replaces an ancestor's derived method is an override
+    /// (dynamic dispatch reaches the subclass version).
+    /// Deep-clone helper for a concrete struct/enum type,
+    /// synthesized on demand (`$deep_clone`, a name user code
+    /// cannot write). Reading a non-Copy element out of a
+    /// `List<T>` by indexing, or a `T` field through a borrow,
+    /// clones the value: the list/owner keeps its copy and the
+    /// reader owns an independent one, so neither drop can
+    /// free the other's heap buffers. (Before this, the read
+    /// was a shallow copy and the third repeated
+    /// `gmap_get<String, Any>` corrupted the heap.) Classes
+    /// are reference types and alias instead; they never get
+    /// a helper. Returns the helper's function key.
+    pub fn ensure_deep_clone(&mut self, ty: &Type, span: Span) -> Option<String> {
+        let Type::Named(owner) = ty else { return None };
+        if self.classes.contains_key(owner)
+            || (!self.structs.contains_key(owner) && !self.enums.contains_key(owner))
+        {
+            return None;
+        }
+        let key = format!("{owner}$$deep_clone");
+        if self.fns.contains_key(&key) {
+            return Some(key);
+        }
+        // Register the signature first: a recursive type
+        // (`Any` holds `List<Any>`) clones through its own
+        // helper, so body generation must find it present.
+        self.fns.insert(
+            key.clone(),
+            FnSig {
+                params: vec![Type::Ref(false, Box::new(ty.clone()))],
+                ret: ty.clone(),
+                is_async: false,
+            },
+        );
+        self.methods.insert(
+            (owner.clone(), "$deep_clone".to_string()),
+            (key.clone(), true),
+        );
+        let body = if let Some(info) = self.structs.get(owner).cloned() {
+            let fields = info
+                .fields
+                .iter()
+                .map(|(fname, fty)| {
+                    let value = Expr {
+                        kind: ExprKind::Field(Box::new(derive_name("self", span)), fname.clone()),
+                        span,
+                    };
+                    (fname.clone(), self.deep_clone_expr(value, fty, span), span)
+                })
+                .collect();
+            Expr {
+                kind: ExprKind::StructLit(owner.clone(), fields),
+                span,
+            }
+        } else {
+            let info = self.enums.get(owner).cloned().unwrap();
+            let arms = info
+                .variants
+                .iter()
+                .map(|(vname, payload)| {
+                    let binds: Vec<String> =
+                        (0..payload.len()).map(|i| format!("$dc{i}")).collect();
+                    let args: Vec<Expr> = payload
+                        .iter()
+                        .enumerate()
+                        .map(|(i, pty)| {
+                            self.deep_clone_expr(derive_name(&binds[i], span), pty, span)
+                        })
+                        .collect();
+                    let body = if args.is_empty() {
+                        Expr {
+                            kind: ExprKind::Qualified(vec![owner.clone(), vname.clone()]),
+                            span,
+                        }
+                    } else {
+                        Expr {
+                            kind: ExprKind::Call(
+                                Box::new(Expr {
+                                    kind: ExprKind::Qualified(vec![owner.clone(), vname.clone()]),
+                                    span,
+                                }),
+                                args,
+                            ),
+                            span,
+                        }
+                    };
+                    Arm {
+                        pattern: Pattern::Variant(vname.clone(), binds),
+                        guard: None,
+                        body: ArmBody::Expr(body),
+                        span,
+                    }
+                })
+                .collect();
+            Expr {
+                kind: ExprKind::Match(Box::new(derive_name("self", span)), arms),
+                span,
+            }
+        };
+        let decl = FnDecl {
+            annotations: Vec::new(),
+            defaults: Vec::new(),
+            variadic: false,
+            is_pure: false,
+            is_inline: false,
+            is_noinline: false,
+            is_tailrec: false,
+            is_static: false,
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            generator: crate::ast::GeneratorKind::None,
+            vis: None,
+            is_final: false,
+            is_override: false,
+            name: "$deep_clone".to_string(),
+            is_async: false,
+            span,
+            type_params: Vec::new(),
+            params: vec![(
+                "self".to_string(),
+                TypeExpr::Ref(false, Box::new(TypeExpr::Named("Self".into(), span)), span),
+                span,
+            )],
+            ret: TypeExpr::Named("Self".into(), span),
+            body: Block {
+                stmts: Vec::new(),
+                tail: Some(Box::new(body)),
+                span,
+            },
+        };
+        self.method_decls
+            .insert((owner.clone(), "$deep_clone".to_string()), decl.clone());
+        self.synthesized_methods.push((owner.clone(), decl));
+        Some(key)
+    }
+
+    /// Expression producing an independent deep copy of
+    /// `value` (which is borrowed: a field, a match binding,
+    /// an index read). Mirrors `derive_clone_value`, except a
+    /// named struct/enum goes through its `$deep_clone`
+    /// helper instead of a user-written `clone` method, so
+    /// the copy is deep whether or not the type derives
+    /// Clone.
+    fn deep_clone_expr(&mut self, value: Expr, ty: &Type, span: Span) -> Expr {
+        match ty {
+            _ if derive_is_primitive(ty) => value,
+            Type::Str => {
+                let len = derive_method(value.clone(), "len", Vec::new(), span);
+                derive_method(
+                    value,
+                    "slice",
+                    vec![derive_ex(ExprKind::Int(0), span), len],
+                    span,
+                )
+            }
+            Type::List(inner) => {
+                // Indexing already deep-clones the element in
+                // YIR, so the loop body is the index read
+                // itself; cloning again would only leak.
+                let elem = derive_ex(
+                    ExprKind::Index(Box::new(value.clone()), Box::new(derive_name("$i", span))),
+                    span,
+                );
+                let _ = inner;
+                derive_ex(
+                    ExprKind::Block(Block {
+                        stmts: vec![
+                            Stmt::Let {
+                                name: "$out".into(),
+                                span,
+                                mutable: true,
+                                ty: Some(derive_type_expr(ty, span)),
+                                value: derive_ex(ExprKind::ListLit(Vec::new()), span),
+                            },
+                            Stmt::Let {
+                                name: "$i".into(),
+                                span,
+                                mutable: true,
+                                ty: None,
+                                value: derive_ex(ExprKind::Int(0), span),
+                            },
+                            Stmt::While {
+                                is_loop: false,
+                                invariants: Vec::new(),
+                                variant: None,
+                                label: None,
+                                span,
+                                cond: derive_ex(
+                                    ExprKind::Binary(
+                                        BinOp::Lt,
+                                        Box::new(derive_name("$i", span)),
+                                        Box::new(derive_method(value, "len", Vec::new(), span)),
+                                    ),
+                                    span,
+                                ),
+                                body: Block {
+                                    stmts: vec![
+                                        Stmt::Expr(derive_method(
+                                            derive_name("$out", span),
+                                            "push",
+                                            vec![elem],
+                                            span,
+                                        )),
+                                        Stmt::Assign {
+                                            place: derive_name("$i", span),
+                                            value: derive_ex(
+                                                ExprKind::Binary(
+                                                    BinOp::Add,
+                                                    Box::new(derive_name("$i", span)),
+                                                    Box::new(derive_ex(ExprKind::Int(1), span)),
+                                                ),
+                                                span,
+                                            ),
+                                            span,
+                                            compound: None,
+                                        },
+                                    ],
+                                    tail: None,
+                                    span,
+                                },
+                            },
+                        ],
+                        tail: Some(Box::new(derive_name("$out", span))),
+                        span,
+                    }),
+                    span,
+                )
+            }
+            Type::Option(inner) => {
+                let inner = (**inner).clone();
+                let cloned = self.deep_clone_expr(derive_name("$v", span), &inner, span);
+                derive_ex(
+                    ExprKind::Match(
+                        Box::new(value),
+                        vec![
+                            Arm {
+                                pattern: Pattern::Variant("Some".into(), vec!["$v".into()]),
+                                guard: None,
+                                body: ArmBody::Expr(derive_ex(
+                                    ExprKind::Call(
+                                        Box::new(derive_ex(
+                                            ExprKind::Qualified(vec![
+                                                "Option".into(),
+                                                "Some".into(),
+                                            ]),
+                                            span,
+                                        )),
+                                        vec![cloned],
+                                    ),
+                                    span,
+                                )),
+                                span,
+                            },
+                            Arm {
+                                pattern: Pattern::Variant("None".into(), Vec::new()),
+                                guard: None,
+                                body: ArmBody::Expr(derive_ex(
+                                    ExprKind::Qualified(vec!["Option".into(), "None".into()]),
+                                    span,
+                                )),
+                                span,
+                            },
+                        ],
+                    ),
+                    span,
+                )
+            }
+            Type::Result(ok, err) => {
+                let (ok, err) = ((**ok).clone(), (**err).clone());
+                let ok_cloned = self.deep_clone_expr(derive_name("$v", span), &ok, span);
+                let err_cloned = self.deep_clone_expr(derive_name("$e", span), &err, span);
+                derive_ex(
+                    ExprKind::Match(
+                        Box::new(value),
+                        vec![
+                            Arm {
+                                pattern: Pattern::Variant("Ok".into(), vec!["$v".into()]),
+                                guard: None,
+                                body: ArmBody::Expr(derive_ex(
+                                    ExprKind::Call(
+                                        Box::new(derive_ex(
+                                            ExprKind::Qualified(vec!["Result".into(), "Ok".into()]),
+                                            span,
+                                        )),
+                                        vec![ok_cloned],
+                                    ),
+                                    span,
+                                )),
+                                span,
+                            },
+                            Arm {
+                                pattern: Pattern::Variant("Err".into(), vec!["$e".into()]),
+                                guard: None,
+                                body: ArmBody::Expr(derive_ex(
+                                    ExprKind::Call(
+                                        Box::new(derive_ex(
+                                            ExprKind::Qualified(vec![
+                                                "Result".into(),
+                                                "Err".into(),
+                                            ]),
+                                            span,
+                                        )),
+                                        vec![err_cloned],
+                                    ),
+                                    span,
+                                )),
+                                span,
+                            },
+                        ],
+                    ),
+                    span,
+                )
+            }
+            Type::Tuple(elems) => {
+                let elems = elems.clone();
+                let items: Vec<Expr> = elems
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        let field = derive_ex(
+                            ExprKind::Field(Box::new(value.clone()), i.to_string()),
+                            span,
+                        );
+                        self.deep_clone_expr(field, t, span)
+                    })
+                    .collect();
+                derive_ex(ExprKind::TupleLit(items), span)
+            }
+            Type::Named(_) => match self.ensure_deep_clone(ty, span) {
+                Some(key) => derive_ex(
+                    ExprKind::Call(
+                        Box::new(derive_name(&key, span)),
+                        vec![derive_ref(value, span)],
+                    ),
+                    span,
+                ),
+                // Class / channel / task handle: reference
+                // semantics, the copy aliases.
+                None => value,
+            },
+            _ => value,
+        }
+    }
+
+    /// Register one checker-synthesized method on `owner`
+    /// (generic struct/enum instance derive, `$deep_clone`
+    /// is registered by its own path). The signature is
+    /// resolved with `Self` bound to the concrete owner, so
+    /// call sites see concrete types. A template alias lets
+    /// `Pair::default()` resolve like a written associated
+    /// function when no concrete instance is known yet.
+    fn register_synthesized(&mut self, owner: &str, decl: FnDecl, template: Option<&str>) {
+        if self
+            .method_decls
+            .contains_key(&(owner.to_string(), decl.name.clone()))
+        {
+            return;
+        }
+        let saved_impl = self.current_impl.replace(owner.to_string());
+        let saved_params = std::mem::take(&mut self.current_type_params);
+        let params: Vec<Type> = decl
+            .params
+            .iter()
+            .map(|(_, t, _)| self.resolve_type(t))
+            .collect();
+        let ret = self.resolve_type(&decl.ret);
+        self.current_type_params = saved_params;
+        self.current_impl = saved_impl;
+        let key = format!("{owner}${}", decl.name);
+        let has_self = decl
+            .params
+            .first()
+            .map(|(n, _, _)| n == "self")
+            .unwrap_or(false);
+        self.methods
+            .entry((owner.to_string(), decl.name.clone()))
+            .or_insert((key.clone(), has_self));
+        self.fns.entry(key.clone()).or_insert(FnSig {
+            params,
+            ret,
+            is_async: false,
+        });
+        self.method_decls
+            .entry((owner.to_string(), decl.name.clone()))
+            .or_insert_with(|| decl.clone());
+        if let Some(tpl) = template {
+            if tpl != owner {
+                let tkey = format!("{tpl}${}", decl.name);
+                self.methods
+                    .entry((tpl.to_string(), decl.name.clone()))
+                    .or_insert((tkey.clone(), has_self));
+                if let Some(sig) = self.fns.get(&key).cloned() {
+                    // The template alias signature names the
+                    // parameter instance (`Pair<T>`), so an
+                    // associated call infers the concrete
+                    // owner from the expected type instead of
+                    // pinning the first instance synthesized.
+                    let param_args: Vec<Type> = self
+                        .impl_type_params(tpl)
+                        .iter()
+                        .map(|(n, _)| Type::Param(n.clone()))
+                        .collect();
+                    let param_owner = match self.instantiate_named(tpl, &param_args, decl.span) {
+                        Type::Named(n) => n,
+                        _ => owner.to_string(),
+                    };
+                    fn paramize(ty: &Type, owner: &str, param_owner: &str) -> Type {
+                        match ty {
+                            Type::Named(n) if n == owner => Type::Named(param_owner.to_string()),
+                            Type::Option(t) => {
+                                Type::Option(Box::new(paramize(t, owner, param_owner)))
+                            }
+                            Type::Result(a, b) => Type::Result(
+                                Box::new(paramize(a, owner, param_owner)),
+                                Box::new(paramize(b, owner, param_owner)),
+                            ),
+                            Type::List(t) => Type::List(Box::new(paramize(t, owner, param_owner))),
+                            Type::Tuple(ts) => Type::Tuple(
+                                ts.iter().map(|t| paramize(t, owner, param_owner)).collect(),
+                            ),
+                            Type::Ref(m, t) => {
+                                Type::Ref(*m, Box::new(paramize(t, owner, param_owner)))
+                            }
+                            other => other.clone(),
+                        }
+                    }
+                    let sig = FnSig {
+                        params: sig
+                            .params
+                            .iter()
+                            .map(|t| paramize(t, owner, &param_owner))
+                            .collect(),
+                        ret: paramize(&sig.ret, owner, &param_owner),
+                        is_async: sig.is_async,
+                    };
+                    self.fns.entry(tkey).or_insert(sig);
+                }
+                self.method_decls
+                    .entry((tpl.to_string(), decl.name.clone()))
+                    .or_insert_with(|| decl.clone());
+            }
+        }
+        self.synthesized_methods.push((owner.to_string(), decl));
+    }
+
+    /// `@derive` on a generic struct/enum, synthesized per
+    /// concrete instance at instantiation: deriving is
+    /// conditional on the type arguments (`Pair<Int>`
+    /// clones because `Int` does; `Pair<NoClone>` fails in
+    /// the synthesized body with that context named).
+    fn synthesize_derives_named(&mut self, owner: &str, template: &str, span: Span) {
+        let display = Type::Named(owner.to_string()).display();
+        if let Some(tpl) = self.struct_templates.get(template).cloned() {
+            if tpl.derives.is_empty() {
+                return;
+            }
+            let Some(info) = self.structs.get(owner).cloned() else {
+                return;
+            };
+            let fields: Vec<ClassFieldInfo> = info
+                .fields
+                .iter()
+                .map(|(n, t)| ClassFieldInfo {
+                    name: n.clone(),
+                    ty: t.clone(),
+                    vis: Visibility::Public,
+                    default: None,
+                    span,
+                    declaring: owner.to_string(),
+                })
+                .collect();
+            for derive in &tpl.derives {
+                if fields.iter().any(|f| {
+                    matches!(f.ty, Type::Fn(..) | Type::Ref(..)) || self.contains_ref(&f.ty)
+                }) {
+                    self.err(
+                        span,
+                        "E205",
+                        format!(
+                            "`@derive({derive})` on struct `{display}` does not support function or borrowed fields; write the method manually"
+                        ),
+                    );
+                    continue;
+                }
+                let decls = self.derive_method_decls(owner, &display, derive, &fields, span);
+                for decl in decls {
+                    self.register_synthesized(owner, decl, Some(template));
+                }
+                self.register_derive_trait(owner, &display, derive, span);
+            }
+            return;
+        }
+        if let Some(tpl) = self.enum_templates.get(template).cloned() {
+            if tpl.derives.is_empty() {
+                return;
+            }
+            let Some(info) = self.enums.get(owner).cloned() else {
+                return;
+            };
+            for derive in &tpl.derives {
+                let decls = self.derive_enum_decls(owner, &display, derive, &info, span);
+                for decl in decls {
+                    self.register_synthesized(owner, decl, Some(template));
+                }
+                self.register_derive_trait(owner, &display, derive, span);
+            }
+        }
+    }
+
+    fn register_derive_trait(&mut self, owner: &str, display: &str, derive: &str, span: Span) {
+        if derive != "Serialize" && derive != "Deserialize" {
+            return;
+        }
+        let trait_name = if derive == "Serialize" {
+            "DataEncode"
+        } else {
+            "DataDecode"
+        };
+        if self.traits.contains_key(trait_name) {
+            self.trait_impls
+                .insert((trait_name.to_string(), owner.to_string()));
+        } else {
+            self.err(
+                span,
+                "E205",
+                format!(
+                    "`@derive({derive})` on `{display}` needs `import \"std/data.yev\"` (trait `{trait_name}`)"
+                ),
+            );
+        }
+    }
+
+    /// Derived methods for one concrete generic-enum
+    /// instance. Unlike the parser's plain-enum derive,
+    /// payloads may be any type: bindings come out of a
+    /// borrowed scrutinee and clone/eq/debug go through
+    /// the same value helpers as struct fields.
+    fn derive_enum_decls(
+        &mut self,
+        owner: &str,
+        display: &str,
+        derive: &str,
+        info: &EnumInfo,
+        span: Span,
+    ) -> Vec<FnDecl> {
+        let self_ref = TypeExpr::Ref(false, Box::new(TypeExpr::Named("Self".into(), span)), span);
+        let self_ty = TypeExpr::Named("Self".into(), span);
+        let mk = |name: &str,
+                  params: Vec<(String, TypeExpr, Span)>,
+                  ret: TypeExpr,
+                  body: Expr|
+         -> FnDecl {
+            FnDecl {
+                annotations: Vec::new(),
+                defaults: Vec::new(),
+                variadic: false,
+                is_pure: false,
+                is_inline: false,
+                is_noinline: false,
+                is_tailrec: false,
+                is_static: false,
+                requires: Vec::new(),
+                ensures: Vec::new(),
+                generator: crate::ast::GeneratorKind::None,
+                vis: None,
+                is_final: false,
+                is_override: false,
+                name: name.to_string(),
+                is_async: false,
+                span,
+                type_params: Vec::new(),
+                params,
+                ret,
+                body: Block {
+                    stmts: Vec::new(),
+                    tail: Some(Box::new(body)),
+                    span,
+                },
+            }
+        };
+        let variant_call = |vname: &str, args: Vec<Expr>| -> Expr {
+            if args.is_empty() {
+                derive_ex(
+                    ExprKind::Qualified(vec![owner.to_string(), vname.to_string()]),
+                    span,
+                )
+            } else {
+                derive_ex(
+                    ExprKind::Call(
+                        Box::new(derive_ex(
+                            ExprKind::Qualified(vec![owner.to_string(), vname.to_string()]),
+                            span,
+                        )),
+                        args,
+                    ),
+                    span,
+                )
+            }
+        };
+        match derive {
+            "Clone" => {
+                let arms = info
+                    .variants
+                    .iter()
+                    .map(|(vname, payload)| {
+                        let binds: Vec<String> =
+                            (0..payload.len()).map(|i| format!("$v{i}")).collect();
+                        let args: Vec<Expr> = payload
+                            .iter()
+                            .enumerate()
+                            .map(|(i, pty)| {
+                                derive_clone_value(derive_name(&binds[i], span), pty, span)
+                            })
+                            .collect();
+                        Arm {
+                            pattern: Pattern::Variant(vname.clone(), binds),
+                            guard: None,
+                            body: ArmBody::Expr(variant_call(vname, args)),
+                            span,
+                        }
+                    })
+                    .collect();
+                vec![mk(
+                    "clone",
+                    vec![("self".into(), self_ref, span)],
+                    self_ty,
+                    derive_ex(
+                        ExprKind::Match(Box::new(derive_name("self", span)), arms),
+                        span,
+                    ),
+                )]
+            }
+            "Eq" => {
+                let arms = info
+                    .variants
+                    .iter()
+                    .map(|(vname, payload)| {
+                        let abinds: Vec<String> =
+                            (0..payload.len()).map(|i| format!("$a{i}")).collect();
+                        let bbinds: Vec<String> =
+                            (0..payload.len()).map(|i| format!("$b{i}")).collect();
+                        let mut cmp = derive_ex(ExprKind::Bool(true), span);
+                        for (i, pty) in payload.iter().enumerate() {
+                            let c = derive_eq_value(
+                                derive_name(&abinds[i], span),
+                                derive_name(&bbinds[i], span),
+                                pty,
+                                span,
+                            );
+                            cmp = derive_ex(
+                                ExprKind::Binary(BinOp::And, Box::new(cmp), Box::new(c)),
+                                span,
+                            );
+                        }
+                        let inner = derive_ex(
+                            ExprKind::Match(
+                                Box::new(derive_name("other", span)),
+                                vec![
+                                    Arm {
+                                        pattern: Pattern::Variant(vname.clone(), bbinds),
+                                        guard: None,
+                                        body: ArmBody::Expr(cmp),
+                                        span,
+                                    },
+                                    Arm {
+                                        pattern: Pattern::Wildcard,
+                                        guard: None,
+                                        body: ArmBody::Expr(derive_ex(ExprKind::Bool(false), span)),
+                                        span,
+                                    },
+                                ],
+                            ),
+                            span,
+                        );
+                        Arm {
+                            pattern: Pattern::Variant(vname.clone(), abinds),
+                            guard: None,
+                            body: ArmBody::Expr(inner),
+                            span,
+                        }
+                    })
+                    .collect();
+                vec![mk(
+                    "eq",
+                    vec![
+                        ("self".into(), self_ref.clone(), span),
+                        ("other".into(), self_ref, span),
+                    ],
+                    TypeExpr::Named("Bool".into(), span),
+                    derive_ex(
+                        ExprKind::Match(Box::new(derive_name("self", span)), arms),
+                        span,
+                    ),
+                )]
+            }
+            "Debug" => {
+                let arms = info
+                    .variants
+                    .iter()
+                    .map(|(vname, payload)| {
+                        let binds: Vec<String> =
+                            (0..payload.len()).map(|i| format!("$v{i}")).collect();
+                        let body = if payload.is_empty() {
+                            derive_ex(ExprKind::Str(format!("{display}::{vname}")), span)
+                        } else {
+                            let mut parts =
+                                vec![derive_ex(ExprKind::Str(format!("{vname}(")), span)];
+                            for (i, pty) in payload.iter().enumerate() {
+                                if i > 0 {
+                                    parts.push(derive_ex(ExprKind::Str(", ".into()), span));
+                                }
+                                parts.push(derive_debug_value(
+                                    derive_name(&binds[i], span),
+                                    pty,
+                                    span,
+                                ));
+                            }
+                            parts.push(derive_ex(ExprKind::Str(")".into()), span));
+                            parts
+                                .into_iter()
+                                .reduce(|a, b| {
+                                    derive_ex(
+                                        ExprKind::Binary(BinOp::Add, Box::new(a), Box::new(b)),
+                                        span,
+                                    )
+                                })
+                                .unwrap()
+                        };
+                        Arm {
+                            pattern: Pattern::Variant(vname.clone(), binds),
+                            guard: None,
+                            body: ArmBody::Expr(body),
+                            span,
+                        }
+                    })
+                    .collect();
+                vec![mk(
+                    "debug",
+                    vec![("self".into(), self_ref, span)],
+                    TypeExpr::Named("String".into(), span),
+                    derive_ex(
+                        ExprKind::Match(Box::new(derive_name("self", span)), arms),
+                        span,
+                    ),
+                )]
+            }
+            "Default" => {
+                // The first variant, with zero payload values
+                // (the plain-enum rule).
+                let Some((vname, payload)) = info.variants.first() else {
+                    return Vec::new();
+                };
+                let args: Vec<Expr> = payload
+                    .iter()
+                    .map(|pty| derive_default_value(pty, span))
+                    .collect();
+                vec![mk(
+                    "default",
+                    Vec::new(),
+                    self_ty,
+                    variant_call(vname, args),
+                )]
+            }
+            "Serialize" | "Deserialize" => {
+                let prefix = if derive == "Serialize" {
+                    "encode"
+                } else {
+                    "decode"
+                };
+                // Schema methods mirroring the plain-enum derive.
+                let named = |n: &str| TypeExpr::Named(n.into(), span);
+                let mut schema = derive_call(
+                    "data_schema_enum",
+                    vec![
+                        derive_ref(derive_ex(ExprKind::Str(display.to_string()), span), span),
+                        derive_ex(ExprKind::Int(1), span),
+                    ],
+                    span,
+                );
+                for (vname, payload) in &info.variants {
+                    if payload.is_empty() {
+                        schema = derive_call(
+                            "data_schema_unit_variant",
+                            vec![
+                                derive_ref(schema, span),
+                                derive_ref(derive_ex(ExprKind::Str(vname.clone()), span), span),
+                            ],
+                            span,
+                        );
+                    } else {
+                        let payload_ty = if payload.len() == 1 {
+                            payload[0].clone()
+                        } else {
+                            Type::Tuple(payload.clone())
+                        };
+                        schema = derive_call(
+                            "data_schema_variant",
+                            vec![
+                                derive_ref(schema, span),
+                                derive_ref(derive_ex(ExprKind::Str(vname.clone()), span), span),
+                                derive_schema_expr(&payload_ty, prefix, span),
+                            ],
+                            span,
+                        );
+                    }
+                }
+                let schema_decls = vec![
+                    mk(
+                        &format!("data_{prefix}_name"),
+                        Vec::new(),
+                        named("String"),
+                        derive_ex(ExprKind::Str(display.to_string()), span),
+                    ),
+                    mk(
+                        &format!("data_{prefix}_version"),
+                        Vec::new(),
+                        named("Int"),
+                        derive_ex(ExprKind::Int(1), span),
+                    ),
+                    mk(
+                        &format!("data_{prefix}_schema"),
+                        Vec::new(),
+                        named("DataSchema"),
+                        schema,
+                    ),
+                ];
+                if derive == "Serialize" {
+                    let arms = info
+                        .variants
+                        .iter()
+                        .map(|(vname, payload)| {
+                            let binds: Vec<String> =
+                                (0..payload.len()).map(|i| format!("$v{i}")).collect();
+                            let body = if payload.is_empty() {
+                                derive_call(
+                                    "data_encode_string",
+                                    vec![derive_ex(ExprKind::Str(vname.clone()), span)],
+                                    span,
+                                )
+                            } else {
+                                let encoded = if payload.len() == 1 {
+                                    derive_encode_value(
+                                        derive_name(&binds[0], span),
+                                        &payload[0],
+                                        span,
+                                    )
+                                } else {
+                                    derive_encode_value(
+                                        derive_ex(
+                                            ExprKind::TupleLit(
+                                                binds
+                                                    .iter()
+                                                    .map(|b| derive_name(b, span))
+                                                    .collect(),
+                                            ),
+                                            span,
+                                        ),
+                                        &Type::Tuple(payload.clone()),
+                                        span,
+                                    )
+                                };
+                                derive_ex(
+                                    ExprKind::Block(Block {
+                                        stmts: vec![
+                                            Stmt::Let {
+                                                name: "$out".into(),
+                                                span,
+                                                mutable: true,
+                                                ty: None,
+                                                value: derive_call("json_object", Vec::new(), span),
+                                            },
+                                            Stmt::Expr(derive_call(
+                                                "json_object_put",
+                                                vec![
+                                                    derive_ex(
+                                                        ExprKind::Unary(
+                                                            UnOp::RefMut,
+                                                            Box::new(derive_name("$out", span)),
+                                                        ),
+                                                        span,
+                                                    ),
+                                                    derive_ref(
+                                                        derive_ex(
+                                                            ExprKind::Str(vname.clone()),
+                                                            span,
+                                                        ),
+                                                        span,
+                                                    ),
+                                                    derive_ex(
+                                                        ExprKind::Try(Box::new(encoded)),
+                                                        span,
+                                                    ),
+                                                ],
+                                                span,
+                                            )),
+                                        ],
+                                        tail: Some(Box::new(derive_ok(
+                                            derive_name("$out", span),
+                                            &Type::Named("Json".into()),
+                                            span,
+                                        ))),
+                                        span,
+                                    }),
+                                    span,
+                                )
+                            };
+                            Arm {
+                                pattern: Pattern::Variant(vname.clone(), binds),
+                                guard: None,
+                                body: ArmBody::Expr(body),
+                                span,
+                            }
+                        })
+                        .collect();
+                    let mut decls = vec![mk(
+                        "data_encode",
+                        vec![("self".into(), self_ty.clone(), span)],
+                        TypeExpr::Result(Box::new(named("Json")), Box::new(named("String")), span),
+                        derive_ex(
+                            ExprKind::Match(Box::new(derive_name("self", span)), arms),
+                            span,
+                        ),
+                    )];
+                    decls.extend(schema_decls);
+                    decls
+                } else {
+                    // Deserialize: string = unit variant,
+                    // single-key object = payload variant.
+                    let err_expr = |msg: String| -> Expr {
+                        derive_ex(
+                            ExprKind::GenericCall(
+                                "data_err".into(),
+                                vec![TypeExpr::Named(owner.to_string(), span)],
+                                vec![derive_ex(ExprKind::Str(msg), span)],
+                            ),
+                            span,
+                        )
+                    };
+                    let mut stmts: Vec<Stmt> = Vec::new();
+                    let mut unit_checks: Vec<Stmt> = Vec::new();
+                    for (vname, payload) in &info.variants {
+                        if payload.is_empty() {
+                            unit_checks.push(Stmt::If {
+                                cond: derive_ex(
+                                    ExprKind::Binary(
+                                        BinOp::Eq,
+                                        Box::new(derive_name("$name", span)),
+                                        Box::new(derive_ex(ExprKind::Str(vname.clone()), span)),
+                                    ),
+                                    span,
+                                ),
+                                then: Block {
+                                    stmts: vec![Stmt::Return(
+                                        Some(derive_ok(
+                                            variant_call(vname, Vec::new()),
+                                            &Type::Named(owner.to_string()),
+                                            span,
+                                        )),
+                                        span,
+                                    )],
+                                    tail: None,
+                                    span,
+                                },
+                                els: None,
+                                span,
+                            });
+                        }
+                    }
+                    unit_checks.push(Stmt::Return(
+                        Some(err_expr(format!("{display}: unknown variant"))),
+                        span,
+                    ));
+                    let mut inner = vec![Stmt::Let {
+                        name: "$name".into(),
+                        span,
+                        mutable: false,
+                        ty: None,
+                        value: derive_ex(
+                            ExprKind::Try(Box::new(derive_call(
+                                "data_decode_string",
+                                vec![derive_ref(derive_name("value", span), span)],
+                                span,
+                            ))),
+                            span,
+                        ),
+                    }];
+                    inner.extend(unit_checks);
+                    stmts.push(Stmt::If {
+                        cond: derive_ex(
+                            ExprKind::Binary(
+                                BinOp::Eq,
+                                Box::new(derive_ex(
+                                    ExprKind::Field(
+                                        Box::new(derive_name("value", span)),
+                                        "kind".into(),
+                                    ),
+                                    span,
+                                )),
+                                Box::new(derive_name("JSON_STRING", span)),
+                            ),
+                            span,
+                        ),
+                        then: Block {
+                            stmts: inner,
+                            tail: None,
+                            span,
+                        },
+                        els: None,
+                        span,
+                    });
+                    let payload_names: Vec<Expr> = info
+                        .variants
+                        .iter()
+                        .filter(|(_, payload)| !payload.is_empty())
+                        .map(|(vname, _)| derive_ex(ExprKind::Str(vname.clone()), span))
+                        .collect();
+                    stmts.push(Stmt::Expr(derive_ex(
+                        ExprKind::Try(Box::new(derive_call(
+                            "data_object_check",
+                            vec![
+                                derive_ref(derive_name("value", span), span),
+                                derive_ref(derive_ex(ExprKind::ListLit(payload_names), span), span),
+                                derive_ref(
+                                    derive_ex(ExprKind::Str(display.to_string()), span),
+                                    span,
+                                ),
+                            ],
+                            span,
+                        ))),
+                        span,
+                    )));
+                    for (vname, payload) in &info.variants {
+                        if payload.is_empty() {
+                            continue;
+                        }
+                        let decoded = if payload.len() == 1 {
+                            let one =
+                                derive_decode_value(derive_name("$raw", span), &payload[0], span);
+                            variant_call(vname, vec![derive_ex(ExprKind::Try(Box::new(one)), span)])
+                        } else {
+                            let tuple_ty = Type::Tuple(payload.clone());
+                            let decoded_tuple =
+                                derive_decode_value(derive_name("$raw", span), &tuple_ty, span);
+                            let args: Vec<Expr> = (0..payload.len())
+                                .map(|i| {
+                                    derive_ex(
+                                        ExprKind::Field(
+                                            Box::new(derive_name("$tuple", span)),
+                                            i.to_string(),
+                                        ),
+                                        span,
+                                    )
+                                })
+                                .collect();
+                            derive_ex(
+                                ExprKind::Block(Block {
+                                    stmts: vec![Stmt::Let {
+                                        name: "$tuple".into(),
+                                        span,
+                                        mutable: false,
+                                        ty: Some(derive_type_expr(&tuple_ty, span)),
+                                        value: derive_ex(
+                                            ExprKind::Try(Box::new(decoded_tuple)),
+                                            span,
+                                        ),
+                                    }],
+                                    tail: Some(Box::new(variant_call(vname, args))),
+                                    span,
+                                }),
+                                span,
+                            )
+                        };
+                        stmts.push(Stmt::If {
+                            cond: derive_call(
+                                "json_object_has",
+                                vec![
+                                    derive_ref(derive_name("value", span), span),
+                                    derive_ref(derive_ex(ExprKind::Str(vname.clone()), span), span),
+                                ],
+                                span,
+                            ),
+                            then: Block {
+                                stmts: vec![
+                                    Stmt::Let {
+                                        name: "$raw".into(),
+                                        span,
+                                        mutable: false,
+                                        ty: None,
+                                        value: derive_ex(
+                                            ExprKind::Try(Box::new(derive_call(
+                                                "data_required_field",
+                                                vec![
+                                                    derive_ref(derive_name("value", span), span),
+                                                    derive_ref(
+                                                        derive_ex(
+                                                            ExprKind::Str(vname.clone()),
+                                                            span,
+                                                        ),
+                                                        span,
+                                                    ),
+                                                    derive_ref(
+                                                        derive_ex(
+                                                            ExprKind::Str(display.to_string()),
+                                                            span,
+                                                        ),
+                                                        span,
+                                                    ),
+                                                ],
+                                                span,
+                                            ))),
+                                            span,
+                                        ),
+                                    },
+                                    Stmt::Return(
+                                        Some(derive_ok(
+                                            decoded,
+                                            &Type::Named(owner.to_string()),
+                                            span,
+                                        )),
+                                        span,
+                                    ),
+                                ],
+                                tail: None,
+                                span,
+                            },
+                            els: None,
+                            span,
+                        });
+                    }
+                    let body = derive_ex(
+                        ExprKind::Block(Block {
+                            stmts,
+                            tail: Some(Box::new(err_expr(format!("{display}: unknown variant")))),
+                            span,
+                        }),
+                        span,
+                    );
+                    let mut decls = vec![mk(
+                        "data_decode",
+                        vec![(
+                            "value".into(),
+                            TypeExpr::Ref(false, Box::new(named("Json")), span),
+                            span,
+                        )],
+                        TypeExpr::Result(
+                            Box::new(self_ty.clone()),
+                            Box::new(named("String")),
+                            span,
+                        ),
+                        body,
+                    )];
+                    decls.extend(schema_decls);
+                    decls
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn synthesize_derives(&mut self, name: &str) {
+        let Some(info) = self.classes.get(name).cloned() else {
+            return;
+        };
+        if info.derives.is_empty() {
+            return;
+        }
+        // Flattened fields root-to-leaf (no `$vtable`).
+        let chain: Vec<String> = self.class_chain(name).into_iter().rev().collect();
+        let mut fields: Vec<ClassFieldInfo> = Vec::new();
+        for class in &chain {
+            for f in &self.classes[class].own_fields {
+                if !fields.iter().any(|x| x.name == f.name) {
+                    fields.push(f.clone());
+                }
+            }
+        }
+        let span = info.span;
+        let display = Type::Named(name.to_string()).display();
+        for derive in info.derives.clone() {
+            let method_name = match derive.as_str() {
+                "Clone" => "clone",
+                "Eq" => "eq",
+                "Debug" => "debug",
+                "Default" => "default",
+                "Serialize" => "data_encode",
+                "Deserialize" => "data_decode",
+                _ => continue,
+            };
+            if info
+                .declared_methods
+                .iter()
+                .any(|d| d.name == method_name && d.declaring == name)
+            {
+                continue; // already synthesized (or written)
+            }
+            if (derive == "Clone" || derive == "Default" || derive == "Deserialize")
+                && (info.is_abstract || info.is_sealed)
+            {
+                self.err(
+                    span,
+                    "E205",
+                    format!(
+                        "`@derive({derive})` cannot construct abstract/sealed class `{display}`; derive it on each concrete subclass"
+                    ),
+                );
+                continue;
+            }
+            if fields
+                .iter()
+                .any(|f| matches!(f.ty, Type::Fn(..) | Type::Ref(..)) || self.contains_ref(&f.ty))
+            {
+                self.err(
+                    span,
+                    "E205",
+                    format!(
+                        "`@derive({derive})` on class `{display}` does not support function or borrowed fields; write the method manually"
+                    ),
+                );
+                continue;
+            }
+            let decls = self.derive_method_decls(name, &display, &derive, &fields, span);
+            for decl in decls {
+                let is_override = self
+                    .class_ancestors(name)
+                    .iter()
+                    .any(|a| self.declared_method(a, &decl.name).is_some());
+                if let Some(info) = self.classes.get_mut(name) {
+                    info.declared_methods.push(ClassMethodInfo {
+                        name: decl.name.clone(),
+                        vis: Visibility::Public,
+                        is_abstract: false,
+                        is_final: false,
+                        is_override,
+                        from_trait: derive == "Serialize" || derive == "Deserialize",
+                        in_class_body: false,
+                        span,
+                        declaring: name.to_string(),
+                    });
+                }
+                let saved_impl = self.current_impl.replace(name.to_string());
+                let saved_params = std::mem::replace(
+                    &mut self.current_type_params,
+                    match &info.template {
+                        Some(tpl) => self
+                            .class_templates
+                            .get(tpl)
+                            .map(|t| t.type_params.clone())
+                            .unwrap_or_default(),
+                        None => Vec::new(),
+                    },
+                );
+                let params: Vec<Type> = decl
+                    .params
+                    .iter()
+                    .map(|(_, t, _)| self.resolve_type(t))
+                    .collect();
+                let ret = self.resolve_type(&decl.ret);
+                self.current_type_params = saved_params;
+                self.current_impl = saved_impl;
+                let key = format!("{name}${}", decl.name);
+                let has_self = decl
+                    .params
+                    .first()
+                    .map(|(n, _, _)| n == "self")
+                    .unwrap_or(false);
+                self.methods
+                    .entry((name.to_string(), decl.name.clone()))
+                    .or_insert((key.clone(), has_self));
+                self.fns.entry(key.clone()).or_insert(FnSig {
+                    params,
+                    ret,
+                    is_async: false,
+                });
+                self.method_decls
+                    .entry((name.to_string(), decl.name.clone()))
+                    .or_insert_with(|| decl.clone());
+                // Template alias so `Pair::default()` /
+                // `Pair::data_decode(...)` resolve and infer
+                // the instance like a written associated fn.
+                if let Some(tpl) = &info.template {
+                    if info.type_args.iter().any(type_contains_param) {
+                        let tkey = format!("{tpl}${}", decl.name);
+                        self.methods
+                            .entry((tpl.clone(), decl.name.clone()))
+                            .or_insert((tkey.clone(), has_self));
+                        if let Some(sig) = self.fns.get(&key).cloned() {
+                            self.fns.entry(tkey).or_insert(sig);
+                        }
+                        self.method_decls
+                            .entry((tpl.clone(), decl.name.clone()))
+                            .or_insert_with(|| decl.clone());
+                    }
+                }
+                self.synthesized_methods.push((name.to_string(), decl));
+            }
+            if derive == "Serialize" || derive == "Deserialize" {
+                let trait_name = if derive == "Serialize" {
+                    "DataEncode"
+                } else {
+                    "DataDecode"
+                };
+                if self.traits.contains_key(trait_name) {
+                    self.trait_impls
+                        .insert((trait_name.to_string(), name.to_string()));
+                } else {
+                    self.err(
+                        span,
+                        "E205",
+                        format!(
+                            "`@derive({derive})` on class `{display}` needs `import \"std/data.yev\"` (trait `{trait_name}`)"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    fn derive_method_decls(
+        &mut self,
+        owner: &str,
+        display: &str,
+        derive: &str,
+        fields: &[ClassFieldInfo],
+        span: Span,
+    ) -> Vec<FnDecl> {
+        let self_ref = TypeExpr::Ref(false, Box::new(TypeExpr::Named("Self".into(), span)), span);
+        let self_ty = TypeExpr::Named("Self".into(), span);
+        let named = |n: &str| TypeExpr::Named(n.into(), span);
+        let mk = |name: &str,
+                  params: Vec<(String, TypeExpr, Span)>,
+                  ret: TypeExpr,
+                  body: Expr|
+         -> FnDecl {
+            FnDecl {
+                annotations: Vec::new(),
+                defaults: Vec::new(),
+                variadic: false,
+                is_pure: false,
+                is_inline: false,
+                is_noinline: false,
+                is_tailrec: false,
+                is_static: false,
+                requires: Vec::new(),
+                ensures: Vec::new(),
+                generator: crate::ast::GeneratorKind::None,
+                vis: None,
+                is_final: false,
+                is_override: false,
+                name: name.to_string(),
+                is_async: false,
+                span,
+                type_params: Vec::new(),
+                params,
+                ret,
+                body: Block {
+                    stmts: Vec::new(),
+                    tail: Some(Box::new(body)),
+                    span,
+                },
+            }
+        };
+        let field = |base: &str, fname: &str| Expr {
+            kind: ExprKind::Field(
+                Box::new(Expr {
+                    kind: ExprKind::Name(base.to_string()),
+                    span,
+                }),
+                fname.to_string(),
+            ),
+            span,
+        };
+        match derive {
+            "Clone" => {
+                let lit_fields: Vec<(String, Expr, Span)> = fields
+                    .iter()
+                    .map(|f| {
+                        (
+                            f.name.clone(),
+                            derive_clone_value(field("self", &f.name), &f.ty, span),
+                            span,
+                        )
+                    })
+                    .collect();
+                vec![mk(
+                    "clone",
+                    vec![("self".into(), self_ref, span)],
+                    self_ty,
+                    Expr {
+                        kind: ExprKind::StructLit(owner.to_string(), lit_fields),
+                        span,
+                    },
+                )]
+            }
+            "Eq" => {
+                let mut body = Expr {
+                    kind: ExprKind::Bool(true),
+                    span,
+                };
+                // Same dynamic class: a subclass instance is
+                // not equal to a base instance with equal
+                // inherited fields.
+                if self
+                    .classes
+                    .get(owner)
+                    .map(|c| c.in_hierarchy)
+                    .unwrap_or(false)
+                {
+                    body = Expr {
+                        kind: ExprKind::Binary(
+                            BinOp::And,
+                            Box::new(body),
+                            Box::new(Expr {
+                                kind: ExprKind::Binary(
+                                    BinOp::Eq,
+                                    Box::new(Expr {
+                                        kind: ExprKind::Call(
+                                            Box::new(Expr {
+                                                kind: ExprKind::Name("class_name".into()),
+                                                span,
+                                            }),
+                                            vec![Expr {
+                                                kind: ExprKind::Unary(
+                                                    UnOp::Ref,
+                                                    Box::new(Expr {
+                                                        kind: ExprKind::Name("self".into()),
+                                                        span,
+                                                    }),
+                                                ),
+                                                span,
+                                            }],
+                                        ),
+                                        span,
+                                    }),
+                                    Box::new(Expr {
+                                        kind: ExprKind::Call(
+                                            Box::new(Expr {
+                                                kind: ExprKind::Name("class_name".into()),
+                                                span,
+                                            }),
+                                            vec![Expr {
+                                                kind: ExprKind::Unary(
+                                                    UnOp::Ref,
+                                                    Box::new(Expr {
+                                                        kind: ExprKind::Name("other".into()),
+                                                        span,
+                                                    }),
+                                                ),
+                                                span,
+                                            }],
+                                        ),
+                                        span,
+                                    }),
+                                ),
+                                span,
+                            }),
+                        ),
+                        span,
+                    };
+                }
+                for f in fields {
+                    let cmp = derive_eq_value(
+                        field("self", &f.name),
+                        field("other", &f.name),
+                        &f.ty,
+                        span,
+                    );
+                    body = Expr {
+                        kind: ExprKind::Binary(BinOp::And, Box::new(body), Box::new(cmp)),
+                        span,
+                    };
+                }
+                vec![mk(
+                    "eq",
+                    vec![
+                        ("self".into(), self_ref.clone(), span),
+                        ("other".into(), self_ref, span),
+                    ],
+                    named("Bool"),
+                    body,
+                )]
+            }
+            "Debug" => {
+                let mut parts: Vec<Expr> = vec![Expr {
+                    kind: ExprKind::Str(format!("{display} {{ ")),
+                    span,
+                }];
+                for (i, f) in fields.iter().enumerate() {
+                    if i > 0 {
+                        parts.push(Expr {
+                            kind: ExprKind::Str(", ".into()),
+                            span,
+                        });
+                    }
+                    parts.push(Expr {
+                        kind: ExprKind::Str(format!("{}: ", f.name)),
+                        span,
+                    });
+                    parts.push(derive_debug_value(field("self", &f.name), &f.ty, span));
+                }
+                if fields.is_empty() {
+                    parts = vec![Expr {
+                        kind: ExprKind::Str(format!("{display} {{ }}")),
+                        span,
+                    }];
+                } else {
+                    parts.push(Expr {
+                        kind: ExprKind::Str(" }".into()),
+                        span,
+                    });
+                }
+                let body = parts
+                    .into_iter()
+                    .reduce(|a, b| Expr {
+                        kind: ExprKind::Binary(BinOp::Add, Box::new(a), Box::new(b)),
+                        span,
+                    })
+                    .unwrap();
+                vec![mk(
+                    "debug",
+                    vec![("self".into(), self_ref, span)],
+                    named("String"),
+                    body,
+                )]
+            }
+            "Default" => {
+                let lit_fields: Vec<(String, Expr, Span)> = fields
+                    .iter()
+                    .map(|f| {
+                        (
+                            f.name.clone(),
+                            f.default
+                                .clone()
+                                .unwrap_or_else(|| derive_default_value(&f.ty, span)),
+                            span,
+                        )
+                    })
+                    .collect();
+                vec![mk(
+                    "default",
+                    Vec::new(),
+                    self_ty,
+                    Expr {
+                        kind: ExprKind::StructLit(owner.to_string(), lit_fields),
+                        span,
+                    },
+                )]
+            }
+            "Serialize" => {
+                let mut stmts: Vec<Stmt> = vec![Stmt::Let {
+                    name: "$out".into(),
+                    span,
+                    mutable: true,
+                    ty: None,
+                    value: derive_call("json_object", Vec::new(), span),
+                }];
+                for f in fields {
+                    stmts.push(Stmt::Expr(derive_call(
+                        "json_object_put",
+                        vec![
+                            Expr {
+                                kind: ExprKind::Unary(
+                                    UnOp::RefMut,
+                                    Box::new(Expr {
+                                        kind: ExprKind::Name("$out".into()),
+                                        span,
+                                    }),
+                                ),
+                                span,
+                            },
+                            Expr {
+                                kind: ExprKind::Unary(
+                                    UnOp::Ref,
+                                    Box::new(Expr {
+                                        kind: ExprKind::Str(f.name.clone()),
+                                        span,
+                                    }),
+                                ),
+                                span,
+                            },
+                            Expr {
+                                kind: ExprKind::Try(Box::new(derive_encode_value(
+                                    field("self", &f.name),
+                                    &f.ty,
+                                    span,
+                                ))),
+                                span,
+                            },
+                        ],
+                        span,
+                    )));
+                }
+                let body = Expr {
+                    kind: ExprKind::Block(Block {
+                        stmts,
+                        tail: Some(Box::new(derive_ok(
+                            Expr {
+                                kind: ExprKind::Name("$out".into()),
+                                span,
+                            },
+                            &Type::Named("Json".into()),
+                            span,
+                        ))),
+                        span,
+                    }),
+                    span,
+                };
+                let mut decls = vec![mk(
+                    "data_encode",
+                    vec![("self".into(), named("Self"), span)],
+                    TypeExpr::Result(Box::new(named("Json")), Box::new(named("String")), span),
+                    body,
+                )];
+                decls.extend(derive_schema_methods(display, "encode", fields, span));
+                decls
+            }
+            "Deserialize" => {
+                let allowed: Vec<Expr> = fields
+                    .iter()
+                    .map(|f| Expr {
+                        kind: ExprKind::Str(f.name.clone()),
+                        span,
+                    })
+                    .collect();
+                let mut stmts: Vec<Stmt> = vec![Stmt::Expr(Expr {
+                    kind: ExprKind::Try(Box::new(derive_call(
+                        "data_object_check",
+                        vec![
+                            Expr {
+                                kind: ExprKind::Unary(
+                                    UnOp::Ref,
+                                    Box::new(Expr {
+                                        kind: ExprKind::Name("value".into()),
+                                        span,
+                                    }),
+                                ),
+                                span,
+                            },
+                            Expr {
+                                kind: ExprKind::Unary(
+                                    UnOp::Ref,
+                                    Box::new(Expr {
+                                        kind: ExprKind::ListLit(allowed),
+                                        span,
+                                    }),
+                                ),
+                                span,
+                            },
+                            Expr {
+                                kind: ExprKind::Unary(
+                                    UnOp::Ref,
+                                    Box::new(Expr {
+                                        kind: ExprKind::Str(display.to_string()),
+                                        span,
+                                    }),
+                                ),
+                                span,
+                            },
+                        ],
+                        span,
+                    ))),
+                    span,
+                })];
+                let mut lit_fields: Vec<(String, Expr, Span)> = Vec::new();
+                for f in fields {
+                    let required = derive_call(
+                        "data_required_field",
+                        vec![
+                            Expr {
+                                kind: ExprKind::Unary(
+                                    UnOp::Ref,
+                                    Box::new(Expr {
+                                        kind: ExprKind::Name("value".into()),
+                                        span,
+                                    }),
+                                ),
+                                span,
+                            },
+                            Expr {
+                                kind: ExprKind::Unary(
+                                    UnOp::Ref,
+                                    Box::new(Expr {
+                                        kind: ExprKind::Str(f.name.clone()),
+                                        span,
+                                    }),
+                                ),
+                                span,
+                            },
+                            Expr {
+                                kind: ExprKind::Unary(
+                                    UnOp::Ref,
+                                    Box::new(Expr {
+                                        kind: ExprKind::Str(display.to_string()),
+                                        span,
+                                    }),
+                                ),
+                                span,
+                            },
+                        ],
+                        span,
+                    );
+                    let decoded = derive_decode_value(
+                        Expr {
+                            kind: ExprKind::Try(Box::new(required)),
+                            span,
+                        },
+                        &f.ty,
+                        span,
+                    );
+                    lit_fields.push((
+                        f.name.clone(),
+                        Expr {
+                            kind: ExprKind::Try(Box::new(decoded)),
+                            span,
+                        },
+                        span,
+                    ));
+                }
+                let _ = &mut stmts;
+                let body = Expr {
+                    kind: ExprKind::Block(Block {
+                        stmts,
+                        tail: Some(Box::new(derive_ok(
+                            Expr {
+                                kind: ExprKind::StructLit(owner.to_string(), lit_fields),
+                                span,
+                            },
+                            &Type::Named(owner.to_string()),
+                            span,
+                        ))),
+                        span,
+                    }),
+                    span,
+                };
+                let mut decls = vec![mk(
+                    "data_decode",
+                    vec![(
+                        "value".into(),
+                        TypeExpr::Ref(false, Box::new(named("Json")), span),
+                        span,
+                    )],
+                    TypeExpr::Result(Box::new(named("Self")), Box::new(named("String")), span),
+                    body,
+                )];
+                decls.extend(derive_schema_methods(display, "decode", fields, span));
+                decls
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn resolve_classes(&mut self, prog: &Program) {
+        if self.classes.is_empty() && self.class_templates.is_empty() {
+            self.check_stray_method_marks();
+            self.classes_resolved = true;
+            return;
+        }
+        // Plain classes: own fields from the struct desugaring.
         for name in self.class_order.clone() {
             let (extended, has_fields) = {
                 let info = &self.classes[&name];
@@ -3667,366 +7175,81 @@ impl Checker {
                 self.classes.get_mut(&name).unwrap().own_fields = fields;
             }
         }
-        // Declared methods from impl blocks (inherent and trait)
-        // for every class. Class-body methods are already
-        // recorded; synthetic `$…` helpers are not declarations.
+        // Declared methods from impl blocks for every class
+        // (and every generic-class instance of the impl's
+        // template). Synthetic `$…` helpers are not
+        // declarations.
         for item in &prog.items {
             let Item::Impl(im) = item else { continue };
-            if !self.classes.contains_key(&im.type_name) {
-                continue;
-            }
-            for m in &im.methods {
-                if m.name.starts_with('$')
-                    && !m.name.starts_with("$get$")
-                    && !m.name.starts_with("$set$")
-                {
-                    continue;
-                }
-                let key = format!("{}${}", im.type_name, m.name);
-                let info = ClassMethodInfo {
-                    name: m.name.clone(),
-                    vis: self
-                        .vis_marks
-                        .get(&key)
-                        .copied()
-                        .unwrap_or(Visibility::Public),
-                    is_abstract: false,
-                    is_final: self.final_marks.contains(&key),
-                    is_override: self.override_marks.contains(&key),
-                    from_trait: im.trait_name.is_some(),
-                    in_class_body: false,
-                    span: m.span,
-                    declaring: im.type_name.clone(),
-                };
-                let class = self.classes.get_mut(&im.type_name).unwrap();
-                if !class
-                    .declared_methods
-                    .iter()
-                    .any(|d| d.name == info.name && d.span == info.span)
-                {
-                    class.declared_methods.push(info);
+            let owners: Vec<String> = self
+                .class_order
+                .iter()
+                .filter(|c| {
+                    *c == &im.type_name
+                        || self.classes[*c].template.as_deref() == Some(im.type_name.as_str())
+                })
+                .cloned()
+                .collect();
+            for owner in owners {
+                for m in &im.methods {
+                    if m.name.starts_with('$')
+                        && !m.name.starts_with("$get$")
+                        && !m.name.starts_with("$set$")
+                    {
+                        continue;
+                    }
+                    let key = format!("{}${}", im.type_name, m.name);
+                    let info = ClassMethodInfo {
+                        name: m.name.clone(),
+                        vis: self
+                            .vis_marks
+                            .get(&key)
+                            .copied()
+                            .unwrap_or(Visibility::Public),
+                        is_abstract: false,
+                        is_final: self.final_marks.contains(&key),
+                        is_override: self.override_marks.contains(&key),
+                        from_trait: im.trait_name.is_some(),
+                        in_class_body: false,
+                        span: m.span,
+                        declaring: owner.clone(),
+                    };
+                    let class = self.classes.get_mut(&owner).unwrap();
+                    if !class
+                        .declared_methods
+                        .iter()
+                        .any(|d| d.name == info.name && d.span == info.span)
+                    {
+                        class.declared_methods.push(info);
+                    }
                 }
             }
         }
         self.check_stray_method_marks();
-
-        // Parent links: must name a class; not final; sealed
-        // parents only accept same-file subclasses; no cycles.
         for name in self.class_order.clone() {
-            let (parent, parent_span, span, file_id) = {
-                let info = &self.classes[&name];
-                (
-                    info.parent.clone(),
-                    info.parent_span,
-                    info.span,
-                    info.file_id,
-                )
-            };
-            let Some(parent) = parent else { continue };
-            if parent == name {
-                self.err(
-                    parent_span,
-                    "E102",
-                    format!("class `{name}` cannot extend itself"),
-                );
-                self.classes.get_mut(&name).unwrap().parent = None;
-                continue;
-            }
-            match self.classes.get(&parent).cloned() {
-                None => {
-                    let what = if self.structs.contains_key(&parent) {
-                        format!("`{parent}` is a struct, not a class; only a class can be extended")
-                    } else if self.enums.contains_key(&parent) {
-                        format!("`{parent}` is an enum, not a class; only a class can be extended")
-                    } else if self.traits.contains_key(&parent) {
-                        format!(
-                            "`{parent}` is a trait/interface; use `implements {parent}` instead of `extends`"
-                        )
-                    } else {
-                        format!("unknown parent class `{parent}` in `extends`")
-                    };
-                    self.err(parent_span, "E101", what);
-                    self.classes.get_mut(&name).unwrap().parent = None;
-                }
-                Some(pinfo) => {
-                    if pinfo.is_final {
-                        self.err(
-                            parent_span,
-                            "E102",
-                            format!(
-                                "class `{parent}` is `final` and cannot be extended by `{name}`"
-                            ),
-                        );
-                    }
-                    if pinfo.is_sealed && pinfo.file_id != file_id {
-                        self.err(
-                            parent_span,
-                            "E102",
-                            format!(
-                                "class `{parent}` is `sealed`: subclasses may only be declared in the same file as `{parent}`"
-                            ),
-                        );
-                    }
-                    let _ = span;
-                }
+            self.validate_parent_link(&name);
+        }
+        // Layout in declaration order (class ids follow it
+        // for classes known by now; late instances take the
+        // next ids).
+        self.next_class_id = 1;
+        for name in self.class_order.clone() {
+            if let Some(info) = self.classes.get_mut(&name) {
+                info.id = 0;
             }
         }
-        // Cycles (a -> b -> a): report each cycle once and break
-        // the link that closes it so later passes terminate.
+        self.layout_reported.clear();
         for name in self.class_order.clone() {
-            let mut seen: Vec<String> = Vec::new();
-            let mut cur = Some(name.clone());
-            while let Some(c) = cur {
-                if seen.contains(&c) {
-                    let span = self.classes[&name].parent_span;
-                    self.err(
-                        span,
-                        "E102",
-                        format!(
-                            "inheritance cycle: {}",
-                            seen.iter()
-                                .chain(std::iter::once(&c))
-                                .cloned()
-                                .collect::<Vec<_>>()
-                                .join(" extends ")
-                        ),
-                    );
-                    if let Some(info) = self.classes.get_mut(&name) {
-                        info.parent = None;
-                    }
-                    break;
-                }
-                seen.push(c.clone());
-                cur = self.classes.get(&c).and_then(|i| i.parent.clone());
-            }
+            self.layout_one_class(&name);
         }
-
-        // Hierarchy participation and runtime class ids
-        // (declaration order, deterministic for a given program).
-        let mut next_id: i64 = 1;
+        // `@derive` synthesis needs the flattened field set.
         for name in self.class_order.clone() {
-            let has_parent = self.classes[&name].parent.is_some();
-            let has_child = self
-                .classes
-                .values()
-                .any(|i| i.parent.as_deref() == Some(name.as_str()));
-            let info = self.classes.get_mut(&name).unwrap();
-            info.in_hierarchy = has_parent || has_child;
-            if info.in_hierarchy {
-                info.id = next_id;
-                next_id += 1;
-            }
+            self.synthesize_derives(&name);
         }
-
-        // Flattened layout: [$vtable] + root-to-leaf fields.
-        // Field names may not shadow an inherited field.
         for name in self.class_order.clone() {
-            if !self.classes[&name].in_hierarchy {
-                // Standalone class: historical layout, no
-                // `$vtable` slot.
-                // Actors carry a hidden `$mailbox` in their
-                // desugared layout: keep that entry. Every other
-                // standalone class gets exactly its own fields
-                // (a plain class's desugared entry already
-                // matches; an extended class's reserved entry
-                // does not yet hold its fields).
-                let has_hidden = self
-                    .structs
-                    .get(&name)
-                    .map(|info| info.fields.iter().any(|(n, _)| n.starts_with('$')))
-                    .unwrap_or(false);
-                if !has_hidden {
-                    let fields: Vec<(String, Type)> = self.classes[&name]
-                        .own_fields
-                        .iter()
-                        .map(|f| (f.name.clone(), f.ty.clone()))
-                        .collect();
-                    self.structs.insert(name.clone(), StructInfo { fields });
-                }
-                continue;
-            }
-            let chain: Vec<String> = self.class_chain(&name).into_iter().rev().collect();
-            let mut fields: Vec<(String, Type)> = vec![("$vtable".to_string(), Type::Int)];
-            let mut seen: HashMap<String, String> = HashMap::new();
-            for class in &chain {
-                for f in self.classes[class].own_fields.clone() {
-                    if let Some(prev) = seen.get(&f.name) {
-                        self.err(
-                            f.span,
-                            "E101",
-                            format!(
-                                "field `{}` of class `{class}` shadows the field of the same name inherited from `{prev}`; rename one of them",
-                                f.name
-                            ),
-                        );
-                        continue;
-                    }
-                    seen.insert(f.name.clone(), class.clone());
-                    fields.push((f.name.clone(), f.ty.clone()));
-                }
-            }
-            self.structs.insert(name.clone(), StructInfo { fields });
+            self.validate_class_rules(&name);
         }
-
-        // Field/method/property name collisions across the chain.
-        for name in self.class_order.clone() {
-            let chain = self.class_chain(&name);
-            let mut field_names: HashSet<String> = HashSet::new();
-            for class in &chain {
-                for f in &self.classes[class].own_fields {
-                    field_names.insert(f.name.clone());
-                }
-            }
-            for class in &chain {
-                for m in self.classes[class].declared_methods.clone() {
-                    if field_names.contains(m.display_name()) {
-                        self.err(
-                            m.span,
-                            "E101",
-                            format!(
-                                "{} `{}` of class `{class}` conflicts with a field of the same name in the hierarchy of `{name}`; rename one of them",
-                                if m.is_property() { "property" } else { "method" },
-                                m.display_name()
-                            ),
-                        );
-                    }
-                }
-            }
-        }
-
-        // `implements`: the trait must exist and be implemented
-        // for this class or inherited from an ancestor.
-        for name in self.class_order.clone() {
-            let implements = self.classes[&name].implements.clone();
-            let mut seen: HashSet<String> = HashSet::new();
-            for (trait_name, tspan) in implements {
-                if !seen.insert(trait_name.clone()) {
-                    self.err(
-                        tspan,
-                        "E101",
-                        format!("duplicate `implements {trait_name}` on class `{name}`"),
-                    );
-                    continue;
-                }
-                if !self.traits.contains_key(&trait_name) {
-                    self.err(
-                        tspan,
-                        "E101",
-                        format!("unknown trait/interface `{trait_name}` in `implements`"),
-                    );
-                    continue;
-                }
-                let mut satisfied = self
-                    .class_chain(&name)
-                    .iter()
-                    .any(|c| self.trait_impls.contains(&(trait_name.clone(), c.clone())));
-                // An abstract (or sealed) class may defer a
-                // trait: it declares each trait method abstract
-                // with a matching signature, and every concrete
-                // subclass must then implement them (abstract
-                // obligation) before it satisfies the trait.
-                if !satisfied {
-                    let info = self.classes[&name].clone();
-                    if info.is_abstract || info.is_sealed {
-                        let tdecl = self.traits[&trait_name].clone();
-                        satisfied = tdecl.methods.iter().all(|req| {
-                            let Some((declaring, decl)) =
-                                self.lookup_declared_method(&name, &req.name)
-                            else {
-                                return false;
-                            };
-                            if !decl.is_abstract {
-                                return false;
-                            }
-                            let want = self.trait_method_sig(&tdecl, req);
-                            let Some(got) =
-                                self.fns.get(&format!("{declaring}${}", req.name)).cloned()
-                            else {
-                                return false;
-                            };
-                            // Receiver class differs by design;
-                            // compare receiver kind, the rest of
-                            // the parameters, return and async.
-                            let kind = |sig: &FnSig| match sig.params.first() {
-                                Some(Type::Ref(true, _)) => "&mut Self",
-                                Some(Type::Ref(false, _)) => "&Self",
-                                Some(_) => "Self",
-                                None => "none",
-                            };
-                            kind(&want) == kind(&got)
-                                && want.params.iter().skip(1).eq(got.params.iter().skip(1))
-                                && want.ret == got.ret
-                                && want.is_async == got.is_async
-                        });
-                    }
-                }
-                if !satisfied {
-                    self.err(
-                        tspan,
-                        "E102",
-                        format!(
-                            "class `{name}` declares `implements {trait_name}` but there is no `impl {trait_name} for {name}` (or for an ancestor of `{name}`)"
-                        ),
-                    );
-                }
-            }
-        }
-
-        // Override / abstract / final rules per declared method.
-        for name in self.class_order.clone() {
-            let declared = self.classes[&name].declared_methods.clone();
-            let class_abstract = {
-                let info = &self.classes[&name];
-                info.is_abstract || info.is_sealed
-            };
-            for m in &declared {
-                self.check_class_method_rules(&name, m, class_abstract);
-            }
-        }
-
-        // Abstract obligations of concrete classes.
-        for name in self.class_order.clone() {
-            let info = self.classes[&name].clone();
-            if info.is_abstract || info.is_sealed {
-                continue;
-            }
-            // Every abstract method declared in the chain must
-            // have a concrete nearest declaration.
-            let mut abstract_names: Vec<(String, String)> = Vec::new();
-            for class in self.class_chain(&name) {
-                for m in &self.classes[&class].declared_methods {
-                    if m.is_abstract && !abstract_names.iter().any(|(n, _)| n == &m.name) {
-                        abstract_names.push((m.name.clone(), class.clone()));
-                    }
-                }
-            }
-            for (mname, declaring) in abstract_names {
-                let nearest = self.lookup_declared_method(&name, &mname);
-                let implemented = matches!(&nearest, Some((_, d)) if !d.is_abstract);
-                if !implemented {
-                    self.err(
-                        info.span,
-                        "E102",
-                        format!(
-                            "class `{name}` does not implement abstract {} `{}` declared in `{declaring}`; add `override fn {}` or declare `{name}` abstract",
-                            if mname.starts_with("$get$") || mname.starts_with("$set$") {
-                                "property"
-                            } else {
-                                "method"
-                            },
-                            mname
-                                .strip_prefix("$get$")
-                                .or_else(|| mname.strip_prefix("$set$"))
-                                .unwrap_or(&mname),
-                            mname
-                                .strip_prefix("$get$")
-                                .or_else(|| mname.strip_prefix("$set$"))
-                                .unwrap_or(&mname)
-                        ),
-                    );
-                }
-            }
-        }
+        self.classes_resolved = true;
     }
 
     /// `override`/`final`/visibility marks in an `impl` block
@@ -4040,7 +7263,7 @@ impl Checker {
         keys.dedup();
         for key in keys {
             let owner = key.split('$').next().unwrap_or("").to_string();
-            if !self.classes.contains_key(&owner) {
+            if !self.classes.contains_key(&owner) && !self.class_templates.contains_key(&owner) {
                 self.err(
                     Span::new(1, 1),
                     "E102",
@@ -4065,9 +7288,15 @@ impl Checker {
         if self
             .trait_impls
             .contains(&(trait_name.to_string(), class.to_string()))
+            || self
+                .trait_impls
+                .contains(&(trait_name.to_string(), Self::base_owner_name(class)))
             || self.class_chain(class).iter().any(|c| {
                 self.trait_impls
                     .contains(&(trait_name.to_string(), c.clone()))
+                    || self
+                        .trait_impls
+                        .contains(&(trait_name.to_string(), Self::base_owner_name(c)))
             })
         {
             return true;
@@ -4192,7 +7421,18 @@ impl Checker {
                     .map(|(_, h)| *h)
                     .unwrap_or(false);
                 if !has_self || !anc_has_self {
-                    if m.is_override {
+                    // Synthesized `@derive` associated functions
+                    // (`default`, `data_decode`) shadow the
+                    // ancestor's like a written constructor.
+                    let synthesized_pair = self
+                        .synthesized_methods
+                        .iter()
+                        .any(|(o, d)| o == name && d.name == m.name)
+                        && self
+                            .synthesized_methods
+                            .iter()
+                            .any(|(o, d)| o == &anc && d.name == m.name);
+                    if m.is_override && !synthesized_pair {
                         self.err(
                             m.span,
                             "E102",
@@ -4265,9 +7505,39 @@ impl Checker {
                                 "`{display}` in class `{name}` cannot override `{anc}::{display}`: async methods take `self` by value and cannot dispatch dynamically"
                             ),
                         );
+                    } else if self
+                        .synthesized_methods
+                        .iter()
+                        .any(|(o, d)| o == name && d.name == m.name)
+                        && self
+                            .synthesized_methods
+                            .iter()
+                            .any(|(o, d)| o == &anc && d.name == m.name)
+                        && receiver_kind(sig, name) == receiver_kind(anc_sig, &anc)
+                        && (sig.ret == anc_sig.ret
+                            || (sig.ret == Type::Named(name.to_string())
+                                && anc_sig.ret == Type::Named(anc.clone())))
+                        && rest(sig).len() == rest(anc_sig).len()
+                        && rest(sig).iter().zip(rest(anc_sig).iter()).all(|(a, b)| {
+                            a == b
+                                || matches!(a, Type::Ref(false, inner) if **inner == Type::Named(name.to_string()))
+                                    && matches!(b, Type::Ref(false, inner) if **inner == Type::Named(anc.clone()))
+                        })
+                    {
+                        // Synthesized `@derive` override: `clone`
+                        // returns the subclass (covariant, layout
+                        // prefix) and `eq` takes `&Subclass`;
+                        // the generated body first compares
+                        // dynamic class names, so it never reads
+                        // subclass fields of a plain ancestor.
                     } else if receiver_kind(sig, name) != receiver_kind(anc_sig, &anc)
                         || rest(sig) != rest(anc_sig)
-                        || sig.ret != anc_sig.ret
+                        // Covariant return: an override may
+                        // return a subtype of the ancestor's
+                        // return type (class layout is a
+                        // prefix, so a caller expecting the
+                        // ancestor type reads it soundly).
+                        || !self.is_subtype(&sig.ret, &anc_sig.ret)
                     {
                         self.err(
                             m.span,
@@ -4301,6 +7571,37 @@ impl Checker {
                 }
             }
         }
+    }
+
+    /// RAII destructor signature: `fn drop(self: &mut Self)
+    /// -> Unit`, called automatically when an owned value
+    /// leaves scope (before its fields are destroyed, in
+    /// reverse declaration order). It is never called
+    /// explicitly.
+    fn check_drop_signature(&mut self, owner: &str, m: &FnDecl, sig: &FnSig) {
+        if m.name != "drop" {
+            return;
+        }
+        let ok = !m.is_async
+            && m.type_params.is_empty()
+            && sig.params.len() == 1
+            && matches!(sig.params.first(), Some(Type::Ref(true, inner)) if matches!(&**inner, Type::Named(n) if n == owner || Self::base_owner_name(n) == owner))
+            && sig.ret == Type::Unit;
+        if !ok {
+            self.err(
+                m.span,
+                "E102",
+                format!(
+                    "destructor `{owner}::drop` must be `fn drop(self: &mut Self) -> Unit` with no other parameters"
+                ),
+            );
+        }
+    }
+
+    /// Does this type (or anything inside it) declare a
+    /// destructor? Used to reject explicit `drop()` calls.
+    pub fn has_destructor(&self, owner: &str) -> bool {
+        self.lookup_method(owner, "drop").is_some()
     }
 
     fn check_impl_decl(&mut self, im: &ImplDecl) {
@@ -4352,21 +7653,80 @@ impl Checker {
                 );
             }
         }
+        // Associated type assignments register first, so
+        // `Self::Item` in this impl's signatures resolves.
+        if let Some(trait_name) = &im.trait_name {
+            self.ensure_trait(trait_name);
+            if let Some(tdecl) = self.traits.get(trait_name).cloned() {
+                for (aname, aty, aspan) in &im.assoc_types {
+                    if !tdecl.assoc_types.iter().any(|(n, _, _)| n == aname) {
+                        self.err(
+                            *aspan,
+                            "E101",
+                            format!("trait `{trait_name}` has no associated type `{aname}`"),
+                        );
+                        continue;
+                    }
+                    self.current_impl = Some(im.type_name.clone());
+                    self.current_type_params = self.impl_type_params_for(im);
+                    let ty = self.resolve_type(aty);
+                    self.current_type_params = Vec::new();
+                    self.current_impl = None;
+                    let key = (trait_name.clone(), im.type_name.clone(), aname.clone());
+                    if self.assoc_impls.insert(key, ty).is_some() {
+                        self.err(
+                            *aspan,
+                            "E101",
+                            format!(
+                                "duplicate associated type `{aname}` in `impl {trait_name} for {}`",
+                                im.type_name
+                            ),
+                        );
+                    }
+                }
+                for (aname, default, _) in &tdecl.assoc_types {
+                    let key = (trait_name.clone(), im.type_name.clone(), aname.clone());
+                    if !self.assoc_impls.contains_key(&key) {
+                        match default {
+                            Some(dty) => {
+                                self.current_impl = Some(im.type_name.clone());
+                                let ty = self.resolve_type(dty);
+                                self.current_impl = None;
+                                self.assoc_impls.insert(key, ty);
+                            }
+                            None => {
+                                self.err(
+                                    im.span,
+                                    "E102",
+                                    format!("impl {trait_name} for {} is missing associated type `{aname}`; add `type {aname} = ...;`", im.type_name),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Resolve method signatures first so trait comparison uses them.
         let mut sigs: HashMap<String, FnSig> = HashMap::new();
         for m in &im.methods {
-            if !m.type_params.is_empty() {
-                self.err(
-                    m.span,
-                    "E102",
-                    format!(
-                        "generic methods are not supported (`{}::{}`)",
-                        im.type_name, m.name
-                    ),
-                );
-            }
             self.current_impl = Some(im.type_name.clone());
             self.current_type_params = self.impl_type_params_for(im);
+            self.current_type_params.extend(m.type_params.clone());
+            if !m.type_params.is_empty() {
+                if im.trait_name.is_some() {
+                    self.err(
+                        m.span,
+                        "E102",
+                        format!(
+                            "generic method `{}` cannot implement a trait method; put it in an inherent `impl {}` block",
+                            m.name, im.type_name
+                        ),
+                    );
+                }
+                self.generic_fns
+                    .entry(format!("{}${}", im.type_name, m.name))
+                    .or_insert_with(|| m.clone());
+            }
             let params: Vec<Type> = m
                 .params
                 .iter()
@@ -4390,6 +7750,15 @@ impl Checker {
                 );
             }
             self.check_self_param(m.span, &m.params, &params, false);
+            self.check_drop_signature(
+                &im.type_name,
+                m,
+                &FnSig {
+                    params: params.clone(),
+                    ret: ret.clone(),
+                    is_async: m.is_async,
+                },
+            );
             // Builtin methods cannot be shadowed.
             let builtin_collision = match im.type_name.as_str() {
                 "List" => matches!(
@@ -4418,7 +7787,7 @@ impl Checker {
                         | "repeat"
                         | "is_empty"
                 ),
-                "Task" => m.name == "join",
+                "Task" => matches!(m.name.as_str(), "join" | "is_done"),
                 "Channel" => matches!(
                     m.name.as_str(),
                     "send"
@@ -4454,8 +7823,13 @@ impl Checker {
             if m.is_async {
                 self.check_async_params(m.span, &format!("fn {}", m.name), &params);
             }
+            let decl_key = self
+                .method_overload_decl_keys
+                .get(&(m.span.line, m.span.col))
+                .cloned()
+                .unwrap_or_else(|| format!("{}${}", im.type_name, m.name));
             sigs.insert(
-                m.name.clone(),
+                decl_key,
                 FnSig {
                     params,
                     ret,
@@ -4465,6 +7839,7 @@ impl Checker {
         }
 
         if let Some(trait_name) = &im.trait_name {
+            self.ensure_trait(trait_name);
             match self.traits.get(trait_name).cloned() {
                 None => {
                     self.err(im.span, "E101", format!("unknown trait `{trait_name}`"));
@@ -4483,6 +7858,7 @@ impl Checker {
                     let self_ty = self.impl_self_type(&im.type_name, im.span);
                     let mut subst: HashMap<String, Type> = HashMap::new();
                     subst.insert("Self".to_string(), self_ty);
+                    self.enrich_assoc_subst(&mut subst);
                     for req in &tdecl.methods {
                         match im.methods.iter().find(|m| m.name == req.name) {
                             None => {
@@ -4506,7 +7882,7 @@ impl Checker {
                                     ret: subst_type(&want_sig.ret, &subst),
                                     is_async: want_sig.is_async,
                                 };
-                                let got = &sigs[&m.name];
+                                let got = &sigs[&format!("{}${}", im.type_name, m.name)];
                                 let self_name_ok = m
                                     .params
                                     .first()
@@ -4559,13 +7935,66 @@ impl Checker {
         }
 
         for m in &im.methods {
-            let key = format!("{}${}", im.type_name, m.name);
+            let key = self
+                .method_overload_decl_keys
+                .get(&(m.span.line, m.span.col))
+                .cloned()
+                .unwrap_or_else(|| format!("{}${}", im.type_name, m.name));
+            let overloaded = self
+                .method_overloads
+                .contains_key(&(im.type_name.clone(), m.name.clone()));
             let has_self = m
                 .params
                 .first()
                 .map(|(n, _, _)| n == "self")
                 .unwrap_or(false);
-            if self
+            // Two overloads with identical parameter types
+            // are a duplicate, whatever the return type.
+            if overloaded && m.type_params.is_empty() {
+                if let Some(sig) = sigs.get(&key) {
+                    for other in
+                        self.method_overloads[&(im.type_name.clone(), m.name.clone())].clone()
+                    {
+                        if other == key {
+                            continue;
+                        }
+                        if let Some(other_sig) = self.fns.get(&other) {
+                            if other_sig.params == sig.params
+                                && !sig.params.iter().any(type_contains_param)
+                            {
+                                self.err(
+                                    m.span,
+                                    "E101",
+                                    format!(
+                                        "duplicate overload of `{}::{}` with the same parameter types ({}); overloads must differ in parameter types",
+                                        im.type_name,
+                                        m.name,
+                                        sig.params
+                                            .iter()
+                                            .map(|t| t.display())
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if overloaded {
+                // The plain (owner, method) entry points at
+                // the first overload; call resolution picks
+                // among all of them by argument types.
+                self.methods
+                    .entry((im.type_name.clone(), m.name.clone()))
+                    .or_insert((key.clone(), has_self));
+                self.method_decls
+                    .entry((im.type_name.clone(), m.name.clone()))
+                    .or_insert_with(|| m.clone());
+                if let Some(sig) = sigs.remove(&key) {
+                    self.fns.insert(key, sig);
+                }
+            } else if self
                 .methods
                 .insert(
                     (im.type_name.clone(), m.name.clone()),
@@ -4590,7 +8019,7 @@ impl Checker {
             } else {
                 self.method_decls
                     .insert((im.type_name.clone(), m.name.clone()), m.clone());
-                if let Some(sig) = sigs.remove(&m.name) {
+                if let Some(sig) = sigs.remove(&key) {
                     self.fns.insert(key, sig);
                 }
             }
@@ -4950,13 +8379,19 @@ impl Checker {
                     self.check_const_form(arg);
                 }
             }
-            ExprKind::NamedArg(_, inner) => {
+            ExprKind::NamedArg(_, inner) | ExprKind::Spread(inner) => {
                 self.err(e.span, "E102", "named argument was not expanded");
                 self.check_const_form(inner);
             }
             ExprKind::Try(inner) => {
                 self.err(e.span, "E102", "const initializer cannot use `?`");
                 self.check_const_form(inner);
+            }
+            ExprKind::SafeNav(..)
+            | ExprKind::Coalesce(..)
+            | ExprKind::When(..)
+            | ExprKind::SpreadList(_) => {
+                self.err(e.span, "E102", "not a constant expression");
             }
         }
     }
@@ -4996,7 +8431,7 @@ impl Checker {
         }
         let mut count = seen.len();
         while let Some((decl, subst)) = queue.pop() {
-            let mut calls: Vec<(usize, usize)> = Vec::new();
+            let mut calls: Vec<(usize, usize, String)> = Vec::new();
             collect_generic_call_spans_block(&decl.body, &mut calls);
             for span_key in calls {
                 let Some((template, arg_tys)) = self.call_instantiations.get(&span_key).cloned()
@@ -5038,6 +8473,469 @@ impl Checker {
         }
     }
 
+    /// `super(args);` as the first statement of a subclass
+    /// constructor (associated fn returning the subclass) or
+    /// a `&mut Self`/`Self` method: calls the parent class's
+    /// associated `new` constructor. Inherited fields not
+    /// given in the returned literal take the parent
+    /// constructor's values (private parent fields included);
+    /// in a method they are assigned into `self`. With no
+    /// parent `new`, `super()` means default inherited
+    /// initialization.
+    fn check_super_call(&mut self, span: Span, args: &[Expr]) -> Type {
+        if self.super_pending != Some(span) || self.closure_depth > 0 {
+            self.err(
+                span,
+                "E102",
+                "`super(...)` is only allowed as the first statement of a subclass constructor or `&mut Self` method",
+            );
+            for arg in args {
+                self.check_expr(arg, None);
+            }
+            return Type::Error;
+        }
+        let Some(current) = self.current_impl.clone() else {
+            self.err(
+                span,
+                "E102",
+                "`super(...)` is only allowed inside a subclass; this function is not in a class",
+            );
+            for arg in args {
+                self.check_expr(arg, None);
+            }
+            return Type::Error;
+        };
+        let instance = if let Some(tpl) = self.class_templates.get(&current).cloned() {
+            let param_args: Vec<Type> = tpl
+                .type_params
+                .iter()
+                .map(|(n, _)| Type::Param(n.clone()))
+                .collect();
+            match self.instantiate_named(&current, &param_args, span) {
+                Type::Named(n) => n,
+                _ => current.clone(),
+            }
+        } else {
+            current.clone()
+        };
+        let parent = self
+            .classes
+            .get(&instance)
+            .and_then(|info| info.parent.clone());
+        let Some(parent) = parent else {
+            self.err(
+                span,
+                "E102",
+                format!(
+                    "class `{}` has no parent class, so there is no `super(...)` constructor to call",
+                    Type::Named(instance.clone()).display()
+                ),
+            );
+            for arg in args {
+                self.check_expr(arg, None);
+            }
+            return Type::Error;
+        };
+        // Context: associated constructor returning this class
+        // (or a subclass), or a method that may mutate self.
+        let sig = self
+            .current_fn_key
+            .as_ref()
+            .and_then(|k| self.fns.get(k).cloned());
+        let has_self = self.current_self_ty.is_some();
+        if has_self {
+            match &self.current_self_ty {
+                Some(Type::Ref(true, _)) | Some(Type::Named(_)) => {}
+                _ => {
+                    self.err(
+                        span,
+                        "E102",
+                        "`super(...)` reinitializes the inherited fields, so the method must take `self: &mut Self` (or `self: Self`); a `&Self` method cannot",
+                    );
+                }
+            }
+        } else if let Some(sig) = &sig {
+            let ok_ret = match &sig.ret {
+                Type::Named(n) => n == &instance || self.is_subclass(n, &instance),
+                _ => false,
+            };
+            if !ok_ret {
+                self.err(
+                    span,
+                    "E102",
+                    format!(
+                        "`super(...)` belongs in a constructor returning {}, or a `&mut Self` method; this function returns {}",
+                        Type::Named(instance.clone()).display(),
+                        sig.ret.display()
+                    ),
+                );
+            }
+        }
+        // Parent constructor: associated `new` returning the
+        // parent (or a subclass of it).
+        let ctor = self
+            .lookup_method(&parent, "new")
+            .and_then(|(declaring, key, has_self)| {
+                if has_self {
+                    return None;
+                }
+                let sig = self.fns.get(&key).cloned()?;
+                match &sig.ret {
+                    Type::Named(n) if n == &parent || self.is_subclass(n, &parent) => {
+                        Some((declaring, key, sig))
+                    }
+                    _ => None,
+                }
+            });
+        match ctor {
+            Some((_, _, ctor_sig)) => {
+                if args.len() != ctor_sig.params.len() {
+                    self.err(
+                        span,
+                        "E102",
+                        format!(
+                            "`super(...)` calls `{}::new`, which takes {} argument(s), found {}",
+                            Type::Named(parent.clone()).display(),
+                            ctor_sig.params.len(),
+                            args.len()
+                        ),
+                    );
+                }
+                for (arg, pty) in args.iter().zip(ctor_sig.params.iter()) {
+                    let pty = pty.clone();
+                    self.check_arg(arg, &pty);
+                }
+                for arg in args.iter().skip(ctor_sig.params.len()) {
+                    self.check_expr(arg, None);
+                }
+                self.super_parent = Some((parent, true));
+            }
+            None => {
+                if !args.is_empty() {
+                    self.err(
+                        span,
+                        "E102",
+                        format!(
+                            "parent class `{}` has no associated `new` constructor for `super(...)` to call; define `fn new(...) -> {}` in it, or initialize the inherited fields in the literal",
+                            Type::Named(parent.clone()).display(),
+                            Type::Named(parent.clone()).display()
+                        ),
+                    );
+                }
+                for arg in args {
+                    self.check_expr(arg, None);
+                }
+                self.super_parent = Some((parent, false));
+            }
+        }
+        Type::Unit
+    }
+
+    fn check_pure_block(&mut self, block: &Block, fname: &str, pure_keys: &HashSet<String>) {
+        for stmt in &block.stmts {
+            self.check_pure_stmt(stmt, fname, pure_keys);
+        }
+        if let Some(tail) = &block.tail {
+            self.check_pure_expr(tail, fname, pure_keys);
+        }
+    }
+
+    fn check_pure_stmt(&mut self, stmt: &Stmt, fname: &str, pure_keys: &HashSet<String>) {
+        match stmt {
+            Stmt::Let { value, .. } => self.check_pure_expr(value, fname, pure_keys),
+            Stmt::Assign {
+                place, value, span, ..
+            } => {
+                if !matches!(place.kind, ExprKind::Name(_)) {
+                    self.err(
+                        *span,
+                        "E102",
+                        format!(
+                            "`pure fn {fname}` cannot assign to a field or element; purity means no observable mutation"
+                        ),
+                    );
+                }
+                self.check_pure_expr(place, fname, pure_keys);
+                self.check_pure_expr(value, fname, pure_keys);
+            }
+            Stmt::Return(Some(e), _) | Stmt::Expr(e) => self.check_pure_expr(e, fname, pure_keys),
+            Stmt::If {
+                cond, then, els, ..
+            } => {
+                self.check_pure_expr(cond, fname, pure_keys);
+                self.check_pure_block(then, fname, pure_keys);
+                if let Some(els) = els {
+                    match &**els {
+                        StmtOrBlock::Block(b) => self.check_pure_block(b, fname, pure_keys),
+                        StmtOrBlock::If(s) => self.check_pure_stmt(s, fname, pure_keys),
+                    }
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                self.check_pure_expr(cond, fname, pure_keys);
+                self.check_pure_block(body, fname, pure_keys);
+            }
+            Stmt::For { from, to, body, .. } => {
+                self.check_pure_expr(from, fname, pure_keys);
+                self.check_pure_expr(to, fname, pure_keys);
+                self.check_pure_block(body, fname, pure_keys);
+            }
+            Stmt::ForEach { iter, body, .. } => {
+                self.check_pure_expr(iter, fname, pure_keys);
+                self.check_pure_block(body, fname, pure_keys);
+            }
+            _ => {}
+        }
+    }
+
+    fn check_pure_expr(&mut self, e: &Expr, fname: &str, pure_keys: &HashSet<String>) {
+        match &e.kind {
+            ExprKind::Call(callee, args) => {
+                match &callee.kind {
+                    ExprKind::Name(name) => {
+                        let pure_builtin = matches!(
+                            name.as_str(),
+                            "to_string"
+                                | "class_name"
+                                | "class_parent_name"
+                                | "class_ancestors"
+                                | "is_a"
+                                | "downcast"
+                                | "panic"
+                                | "assert"
+                        ) || conversion_target(name).is_some();
+                        if !pure_builtin && !pure_keys.contains(name) {
+                            self.err(
+                                e.span,
+                                "E102",
+                                format!(
+                                    "`pure fn {fname}` cannot call `{name}`, which is not declared `pure`"
+                                ),
+                            );
+                        }
+                    }
+                    ExprKind::Field(_, method) => {
+                        let pure_method = pure_keys
+                            .iter()
+                            .any(|k| k.rsplit('$').next() == Some(method.as_str()))
+                            || matches!(
+                                method.as_str(),
+                                "len"
+                                    | "is_empty"
+                                    | "get"
+                                    | "contains"
+                                    | "clone"
+                                    | "eq"
+                                    | "debug"
+                                    | "to_string"
+                                    | "slice"
+                                    | "starts_with"
+                                    | "ends_with"
+                                    | "trim"
+                                    | "upper"
+                                    | "lower"
+                            );
+                        if !pure_method {
+                            self.err(
+                                e.span,
+                                "E102",
+                                format!(
+                                    "`pure fn {fname}` cannot call method `{method}`, which is not declared `pure`"
+                                ),
+                            );
+                        }
+                    }
+                    ExprKind::Qualified(parts) => {
+                        let key = parts.join("$");
+                        if !pure_keys.contains(&key)
+                            && !matches!(
+                                parts.last().map(|s| s.as_str()),
+                                Some("Some" | "None" | "Ok" | "Err" | "default")
+                            )
+                        {
+                            self.err(
+                                e.span,
+                                "E102",
+                                format!(
+                                    "`pure fn {fname}` cannot call `{}`, which is not declared `pure`",
+                                    parts.join("::")
+                                ),
+                            );
+                        }
+                    }
+                    _ => self.check_pure_expr(callee, fname, pure_keys),
+                }
+                for arg in args {
+                    self.check_pure_expr(arg, fname, pure_keys);
+                }
+            }
+            ExprKind::GenericCall(name, _, args) => {
+                if !pure_keys.contains(name) {
+                    self.err(
+                        e.span,
+                        "E102",
+                        format!(
+                            "`pure fn {fname}` cannot call `{name}`, which is not declared `pure`"
+                        ),
+                    );
+                }
+                for arg in args {
+                    self.check_pure_expr(arg, fname, pure_keys);
+                }
+            }
+            ExprKind::Unary(_, inner)
+            | ExprKind::Try(inner)
+            | ExprKind::Field(inner, _)
+            | ExprKind::Await(inner) => {
+                if matches!(e.kind, ExprKind::Await(_)) {
+                    self.err(e.span, "E102", format!("`pure fn {fname}` cannot `await`"));
+                }
+                self.check_pure_expr(inner, fname, pure_keys);
+            }
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+                self.check_pure_expr(a, fname, pure_keys);
+                self.check_pure_expr(b, fname, pure_keys);
+            }
+            ExprKind::If(cond, then, els) => {
+                self.check_pure_expr(cond, fname, pure_keys);
+                self.check_pure_block(then, fname, pure_keys);
+                self.check_pure_block(els, fname, pure_keys);
+            }
+            ExprKind::Match(scrut, arms) => {
+                self.check_pure_expr(scrut, fname, pure_keys);
+                for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        self.check_pure_expr(guard, fname, pure_keys);
+                    }
+                    match &arm.body {
+                        ArmBody::Expr(e) => self.check_pure_expr(e, fname, pure_keys),
+                        ArmBody::Block(b) => self.check_pure_block(b, fname, pure_keys),
+                    }
+                }
+            }
+            ExprKind::Block(b) => self.check_pure_block(b, fname, pure_keys),
+            ExprKind::ListLit(items) | ExprKind::TupleLit(items) => {
+                for item in items {
+                    self.check_pure_expr(item, fname, pure_keys);
+                }
+            }
+            ExprKind::StructLit(_, fields) => {
+                for (_, v, _) in fields {
+                    self.check_pure_expr(v, fname, pure_keys);
+                }
+            }
+            ExprKind::Lambda { body, .. } | ExprKind::AsyncLambda { body, .. } => {
+                self.check_pure_expr(body, fname, pure_keys);
+            }
+            _ => {}
+        }
+    }
+
+    fn check_tailrec_block(&mut self, block: &Block, fname: &str, tail: bool) {
+        for stmt in &block.stmts {
+            self.check_tailrec_stmt(stmt, fname);
+        }
+        if let Some(t) = &block.tail {
+            self.check_tailrec_expr(t, fname, tail);
+        }
+    }
+
+    fn check_tailrec_stmt(&mut self, stmt: &Stmt, fname: &str) {
+        match stmt {
+            Stmt::Return(Some(e), _) => self.check_tailrec_expr(e, fname, true),
+            Stmt::Expr(e) => self.check_tailrec_expr(e, fname, false),
+            Stmt::Let { value, .. } => self.check_tailrec_expr(value, fname, false),
+            Stmt::Assign { place, value, .. } => {
+                self.check_tailrec_expr(place, fname, false);
+                self.check_tailrec_expr(value, fname, false);
+            }
+            Stmt::If {
+                cond, then, els, ..
+            } => {
+                self.check_tailrec_expr(cond, fname, false);
+                self.check_tailrec_block(then, fname, false);
+                if let Some(els) = els {
+                    match &**els {
+                        StmtOrBlock::Block(b) => self.check_tailrec_block(b, fname, false),
+                        StmtOrBlock::If(s) => self.check_tailrec_stmt(s, fname),
+                    }
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                self.check_tailrec_expr(cond, fname, false);
+                self.check_tailrec_block(body, fname, false);
+            }
+            Stmt::For { from, to, body, .. } => {
+                self.check_tailrec_expr(from, fname, false);
+                self.check_tailrec_expr(to, fname, false);
+                self.check_tailrec_block(body, fname, false);
+            }
+            Stmt::ForEach { iter, body, .. } => {
+                self.check_tailrec_expr(iter, fname, false);
+                self.check_tailrec_block(body, fname, false);
+            }
+            _ => {}
+        }
+    }
+
+    fn check_tailrec_expr(&mut self, e: &Expr, fname: &str, tail: bool) {
+        match &e.kind {
+            ExprKind::Call(callee, args) => {
+                if matches!(&callee.kind, ExprKind::Name(n) if n == fname) && !tail {
+                    self.err(
+                        e.span,
+                        "E102",
+                        format!(
+                            "`tailrec fn {fname}` must call itself only in tail position (the returned value, or an `if`/`match` arm that is returned)"
+                        ),
+                    );
+                }
+                for arg in args {
+                    self.check_tailrec_expr(arg, fname, false);
+                }
+            }
+            ExprKind::GenericCall(_, _, args) => {
+                for arg in args {
+                    self.check_tailrec_expr(arg, fname, false);
+                }
+            }
+            ExprKind::Unary(_, inner)
+            | ExprKind::Try(inner)
+            | ExprKind::Field(inner, _)
+            | ExprKind::Await(inner) => self.check_tailrec_expr(inner, fname, false),
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+                self.check_tailrec_expr(a, fname, false);
+                self.check_tailrec_expr(b, fname, false);
+            }
+            ExprKind::If(cond, then, els) => {
+                self.check_tailrec_expr(cond, fname, false);
+                self.check_tailrec_block(then, fname, tail);
+                self.check_tailrec_block(els, fname, tail);
+            }
+            ExprKind::Match(scrut, arms) => {
+                self.check_tailrec_expr(scrut, fname, false);
+                for arm in arms {
+                    match &arm.body {
+                        ArmBody::Expr(e) => self.check_tailrec_expr(e, fname, tail),
+                        ArmBody::Block(b) => self.check_tailrec_block(b, fname, tail),
+                    }
+                }
+            }
+            ExprKind::Block(b) => self.check_tailrec_block(b, fname, tail),
+            ExprKind::ListLit(items) | ExprKind::TupleLit(items) => {
+                for item in items {
+                    self.check_tailrec_expr(item, fname, false);
+                }
+            }
+            ExprKind::StructLit(_, fields) => {
+                for (_, v, _) in fields {
+                    self.check_tailrec_expr(v, fname, false);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn check_fn(&mut self, f: &FnDecl) {
         self.check_fn_as(f, &f.name.clone());
     }
@@ -5049,6 +8947,20 @@ impl Checker {
             is_async: f.is_async,
         });
         let saved_key = self.current_fn_key.replace(key.to_string());
+        let saved_super_pending = std::mem::replace(
+            &mut self.super_pending,
+            match f.body.stmts.first() {
+                Some(Stmt::Expr(e)) => match &e.kind {
+                    ExprKind::Call(callee, _) => match &callee.kind {
+                        ExprKind::Name(n) if n == "super" => Some(e.span),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            },
+        );
+        let saved_super_parent = std::mem::take(&mut self.super_parent);
         let self_ty = if f
             .params
             .first()
@@ -5109,6 +9021,8 @@ impl Checker {
         self.in_async = saved_async;
         self.in_defer = saved_defer;
         self.current_fn_key = saved_key;
+        self.super_pending = saved_super_pending;
+        self.super_parent = saved_super_parent;
         self.current_self_ty = saved_self_ty;
         self.closure_depth = saved_closure_depth;
     }
@@ -5457,6 +9371,25 @@ impl Checker {
     /// variable or a `&mut`, never a shared borrow or immutable
     /// binding, and not while another borrow is live.
     fn check_mutable_base(&mut self, span: Span, base: &Expr, base_ty: &Type, what: &str) {
+        // A lazy cache field is interior-mutable by
+        // construction: the synthesized getter fills it
+        // through `&self` exactly once. User code cannot
+        // write a `$lazy$` name, so this cannot be forged.
+        {
+            let mut cur = base;
+            loop {
+                match &cur.kind {
+                    ExprKind::Field(inner, field) => {
+                        if field.starts_with("$lazy$") {
+                            return;
+                        }
+                        cur = inner;
+                    }
+                    ExprKind::Index(inner, _) => cur = inner,
+                    _ => break,
+                }
+            }
+        }
         if let Some(prop) = self.place_property(base) {
             self.err(
                 span,
@@ -5574,31 +9507,51 @@ impl Checker {
         map
     }
 
-    fn snapshot_moved(&self) -> HashMap<String, bool> {
-        let mut map = HashMap::new();
-        for scope in &self.scopes {
-            for (name, v) in scope {
-                map.insert(name.clone(), v.moved);
-            }
-        }
-        map
+    /// Moved-state snapshot, one map per scope (by scope index).
+    /// Keying by name alone was unsound: a closure capture (or any
+    /// shadowing binding) shares the outer variable's name, so a
+    /// loop/match/select snapshot taken inside the closure restored
+    /// the capture's `moved=false` over the outer variable's
+    /// `moved=true`. That let a non-Copy heap value be captured by
+    /// several spawned tasks and used afterwards — an unsynchronized
+    /// data race the ownership rules exist to prevent.
+    fn snapshot_moved(&self) -> Vec<HashMap<String, bool>> {
+        self.scopes
+            .iter()
+            .map(|scope| {
+                scope
+                    .iter()
+                    .map(|(name, v)| (name.clone(), v.moved))
+                    .collect()
+            })
+            .collect()
     }
 
-    fn restore_moved(&mut self, snap: &HashMap<String, bool>) {
-        for scope in &mut self.scopes {
-            for (name, v) in scope.iter_mut() {
-                if let Some(m) = snap.get(name) {
-                    v.moved = *m;
+    fn restore_moved(&mut self, snap: &[HashMap<String, bool>]) {
+        for (idx, scope) in self.scopes.iter_mut().enumerate() {
+            if let Some(map) = snap.get(idx) {
+                for (name, v) in scope.iter_mut() {
+                    if let Some(m) = map.get(name) {
+                        v.moved = *m;
+                    }
                 }
             }
         }
     }
 
-    fn merge_moved(&mut self, a: &HashMap<String, bool>, b: &HashMap<String, bool>) {
-        for scope in &mut self.scopes {
+    fn merge_moved(&mut self, a: &[HashMap<String, bool>], b: &[HashMap<String, bool>]) {
+        for (idx, scope) in self.scopes.iter_mut().enumerate() {
             for (name, v) in scope.iter_mut() {
-                let ma = a.get(name).copied().unwrap_or(v.moved);
-                let mb = b.get(name).copied().unwrap_or(v.moved);
+                let ma = a
+                    .get(idx)
+                    .and_then(|map| map.get(name))
+                    .copied()
+                    .unwrap_or(v.moved);
+                let mb = b
+                    .get(idx)
+                    .and_then(|map| map.get(name))
+                    .copied()
+                    .unwrap_or(v.moved);
                 v.moved = ma || mb;
             }
         }
@@ -5722,9 +9675,12 @@ impl Checker {
         self.restore_moved(&before);
     }
 
-    /// `select { v = ch.recv() => { ... } timeout(ms) => { ... }
-    /// default => { ... } }`: exactly one arm runs. The binding is
-    /// `Option<T>` (`None` = closed and drained).
+    /// `select { v = ch.recv() => { ... } ch.send(x) => { ... }
+    /// timeout(ms) => { ... } default => { ... } }`: exactly one
+    /// arm runs. A recv binding is `Option<T>` (`None` = closed
+    /// and drained); a send binding is `Result<Unit, T>`
+    /// (`Err(value)` = closed, value returned). Arms are polled
+    /// in written order (deterministic priority, not random).
     fn check_select(&mut self, span: Span, arms: &[SelectArm]) {
         let timeouts = arms
             .iter()
@@ -5787,6 +9743,42 @@ impl Checker {
                     };
                     binding_tys.push(Some(Type::Option(Box::new(elem))));
                 }
+                SelectArmKind::Send { channel, value, .. } => {
+                    let ct = self.check_expr_borrowed(channel);
+                    let elem = match ct.deref() {
+                        Type::Named(name) => match Self::channel_elem(&name) {
+                            Some(elem) => elem,
+                            None => {
+                                self.err(
+                                    channel.span,
+                                    "E102",
+                                    format!(
+                                        "select arm must send to a `Channel<T>`, found {}",
+                                        ct.display()
+                                    ),
+                                );
+                                Type::Error
+                            }
+                        },
+                        Type::Error => Type::Error,
+                        other => {
+                            self.err(
+                                channel.span,
+                                "E102",
+                                format!(
+                                    "select arm must send to a `Channel<T>`, found {}",
+                                    other.display()
+                                ),
+                            );
+                            Type::Error
+                        }
+                    };
+                    // The value is evaluated once on entry and
+                    // moves into the select, whichever arm wins.
+                    let vt = self.check_expr(value, Some(&elem));
+                    self.expect_type(value.span, &elem, &vt, "select send value");
+                    binding_tys.push(Some(Type::Result(Box::new(Type::Unit), Box::new(elem))));
+                }
                 SelectArmKind::Timeout(ms) => {
                     let mt = self.check_expr(ms, Some(&Type::Int));
                     self.expect_type(ms.span, &Type::Int, &mt, "select timeout (milliseconds)");
@@ -5796,18 +9788,17 @@ impl Checker {
             }
         }
         let before = self.snapshot_moved();
-        let mut merged: Option<HashMap<String, bool>> = None;
+        let mut merged: Option<Vec<HashMap<String, bool>>> = None;
         for (arm, binding_ty) in arms.iter().zip(binding_tys.iter()) {
             self.restore_moved(&before);
             self.scopes.push(HashMap::new());
-            if let (
-                SelectArmKind::Recv {
-                    binding: Some(name),
-                    ..
-                },
-                Some(ty),
-            ) = (&arm.kind, binding_ty)
-            {
+            let arm_binding = match &arm.kind {
+                SelectArmKind::Recv { binding, .. } | SelectArmKind::Send { binding, .. } => {
+                    binding
+                }
+                _ => &None,
+            };
+            if let (Some(name), Some(ty)) = (arm_binding, binding_ty) {
                 self.declare(
                     name,
                     VarInfo {
@@ -5826,9 +9817,14 @@ impl Checker {
             merged = Some(match merged {
                 None => after,
                 Some(mut m) => {
-                    for (name, moved) in after {
-                        let entry = m.entry(name).or_insert(false);
-                        *entry = *entry || moved;
+                    for (idx, scope) in after.into_iter().enumerate() {
+                        if idx >= m.len() {
+                            m.push(HashMap::new());
+                        }
+                        for (name, moved) in scope {
+                            let entry = m[idx].entry(name).or_insert(false);
+                            *entry = *entry || moved;
+                        }
                     }
                     m
                 }
@@ -6153,7 +10149,7 @@ impl Checker {
                     _ => None,
                 };
                 let elem = match it.deref() {
-                    Type::List(e) => *e,
+                    Type::List(e) | Type::Array(e, _) => *e,
                     Type::Str => Type::Int,
                     Type::Error => Type::Error,
                     _ if generator_elem.is_some() => generator_elem.clone().unwrap(),
@@ -6314,6 +10310,13 @@ impl Checker {
                     self.discard_stmt = false;
                 }
             },
+            Stmt::GuardLet { .. } | Stmt::LocalFn(_) => {
+                self.err(
+                    crate::diag::Span::default(),
+                    "E205",
+                    "formatter-only form reached the checker",
+                );
+            }
         }
     }
 
@@ -6373,6 +10376,22 @@ impl Checker {
 
     fn check_place(&mut self, place: &Expr, span: Span) -> Type {
         match &place.kind {
+            ExprKind::Qualified(parts) if parts.len() == 2 => {
+                if let Some((_, _, ty, _)) = self
+                    .static_fields
+                    .iter()
+                    .find(|(o, f, _, _)| o == &parts[0] && f == &parts[1])
+                    .cloned()
+                {
+                    return ty;
+                }
+                self.err(
+                    span,
+                    "E101",
+                    format!("unknown static field `{}::{}`", parts[0], parts[1]),
+                );
+                Type::Error
+            }
             ExprKind::Name(name) => match self.lookup(name) {
                 Some(v) => {
                     if !v.mutable {
@@ -6450,7 +10469,7 @@ impl Checker {
                 let it = self.check_expr(idx, Some(&Type::Int));
                 self.expect_type(idx.span, &Type::Int, &it, "index");
                 match bt.deref() {
-                    Type::List(elem) => *elem,
+                    Type::List(elem) | Type::Array(elem, _) => *elem,
                     Type::Error => Type::Error,
                     other => {
                         self.err(span, "E102", format!("cannot index {}", other.display()));
@@ -6787,11 +10806,22 @@ impl Checker {
                 self.field_type(e.span, &bt, field)
             }
             ExprKind::Index(base, idx) => {
+                if let Some(Type::Named(owner)) = self.guess_type(base).map(|t| t.deref()) {
+                    if self.lookup_method(&owner, "get").is_some() {
+                        return self.check_method(
+                            e.span,
+                            base,
+                            "get",
+                            std::slice::from_ref(idx.as_ref()),
+                            false,
+                        );
+                    }
+                }
                 let bt = self.check_expr_borrowed(base);
                 let it = self.check_expr(idx, Some(&Type::Int));
                 self.expect_type(idx.span, &Type::Int, &it, "index");
                 match bt.deref() {
-                    Type::List(elem) => *elem,
+                    Type::List(elem) | Type::Array(elem, _) => *elem,
                     Type::Error => Type::Error,
                     other => {
                         self.err(e.span, "E102", format!("cannot index {}", other.display()));
@@ -6825,6 +10855,39 @@ impl Checker {
                 }
                 if self.lookup(name).is_none() {
                     if let Some(Type::Fn(exp_async, params, ret)) = expected {
+                        // Overloaded name as a value: choose
+                        // the overload whose signature matches
+                        // the expected function type.
+                        if let Some(keys) = self.overloads.get(name).cloned() {
+                            let want = Type::Fn(*exp_async, params.clone(), ret.clone());
+                            let matches: Vec<String> = keys
+                                .into_iter()
+                                .filter(|k| {
+                                    self.fns
+                                        .get(k)
+                                        .map(|sig| {
+                                            sig.is_async == *exp_async
+                                                && sig.params == *params
+                                                && sig.ret == **ret
+                                        })
+                                        .unwrap_or(false)
+                                })
+                                .collect();
+                            if matches.len() == 1 {
+                                self.overload_call_keys
+                                    .insert((e.span.line, e.span.col), matches[0].clone());
+                                return want;
+                            }
+                            self.err(
+                                e.span,
+                                "E102",
+                                format!(
+                                    "no overload of `{name}` matches the expected function type {}; annotate with a matching fn type",
+                                    want.display()
+                                ),
+                            );
+                            return Type::Error;
+                        }
                         if let Some(sig) = self.fns.get(name).cloned() {
                             if self.generic_fns.contains_key(name) {
                                 self.err(
@@ -6923,7 +10986,7 @@ impl Checker {
                 }
                 Type::Unit
             }
-            ExprKind::NamedArg(_, inner) => {
+            ExprKind::NamedArg(_, inner) | ExprKind::Spread(inner) => {
                 self.err(e.span, "E102", "named argument was not expanded");
                 self.check_expr(inner, expected)
             }
@@ -6936,6 +10999,40 @@ impl Checker {
                 self.check_call(e.span, callee, args, expected, discarded)
             }
             ExprKind::GenericCall(name, type_args, args) => {
+                if name == "$spread_concat" {
+                    // `[a, ...list, b]` segment concatenation.
+                    let elem = match expected {
+                        Some(Type::List(elem)) => (**elem).clone(),
+                        _ => args
+                            .iter()
+                            .find_map(|a| match self.guess_type(a) {
+                                Some(Type::List(elem)) => Some(*elem),
+                                _ => None,
+                            })
+                            .unwrap_or(Type::Error),
+                    };
+                    let list_ty = Type::List(Box::new(elem.clone()));
+                    for arg in args {
+                        let got = self.check_expr(arg, Some(&list_ty));
+                        self.expect_type(arg.span, &list_ty, &got, "spread list");
+                    }
+                    return list_ty;
+                }
+                if let Some(method) = name.strip_prefix("$method$") {
+                    let tys: Vec<Type> = type_args.iter().map(|t| self.resolve_type(t)).collect();
+                    if args.is_empty() {
+                        return Type::Error;
+                    }
+                    return self.check_method_ex(
+                        e.span,
+                        &args[0],
+                        method,
+                        &args[1..],
+                        discarded,
+                        expected,
+                        Some(tys),
+                    );
+                }
                 self.check_deprecated(e.span, name, &format!("function `{name}`"));
                 self.check_must_use(e.span, name, &format!("`{name}`"), discarded);
                 let tys: Vec<Type> = type_args.iter().map(|t| self.resolve_type(t)).collect();
@@ -6959,7 +11056,12 @@ impl Checker {
                 } else {
                     self.place_move_blocker(base)
                 };
-                if !self.is_copy(&ft) {
+                // A type-parameter field read through a borrow
+                // clones (YIR deep-clones the concrete value),
+                // exactly like indexing a `List<T>` element:
+                // `fn get(self: &Self) -> T { return self.value; }`
+                // is sound for every instantiation.
+                if !self.is_copy(&ft) && !matches!(ft, Type::Param(_)) {
                     if let Some(kind) = blocker {
                         self.err(
                             e.span,
@@ -6976,7 +11078,7 @@ impl Checker {
                     }
                 }
                 // moving a non-copy field out of an owned value moves the root
-                if !self.is_copy(&ft) && blocker.is_none() {
+                if !self.is_copy(&ft) && !matches!(ft, Type::Param(_)) && blocker.is_none() {
                     if let Some(root) = root_name(base) {
                         let was_moved = self.lookup(&root).map(|v| v.moved).unwrap_or(false);
                         if was_moved {
@@ -6997,18 +11099,27 @@ impl Checker {
                 ft
             }
             ExprKind::Index(base, idx) => {
+                if let Some(Type::Named(owner)) = self.guess_type(base).map(|t| t.deref()) {
+                    if self.lookup_method(&owner, "get").is_some() {
+                        return self.check_method(
+                            e.span,
+                            base,
+                            "get",
+                            std::slice::from_ref(idx.as_ref()),
+                            false,
+                        );
+                    }
+                }
                 let bt = self.check_expr_borrowed(base);
                 let it = self.check_expr(idx, Some(&Type::Int));
                 self.expect_type(idx.span, &Type::Int, &it, "index");
                 match bt.deref() {
                     Type::List(elem) => {
-                        if !self.is_copy(&elem) && !matches!(*elem, Type::Param(_)) {
-                            self.err(
-                                e.span,
-                                "E201",
-                                "cannot move an element out of a list by indexing",
-                            );
-                        }
+                        // Indexing a non-Copy element yields
+                        // an independent deep copy; the list
+                        // keeps its own element (YIR clones
+                        // in value context, aliases only for
+                        // a borrowed receiver).
                         *elem
                     }
                     Type::Error => Type::Error,
@@ -7035,11 +11146,22 @@ impl Checker {
                     }
                     return Type::Error;
                 }
-                if name == "$named" {
+                if name == "$variadic" {
+                    // Resolved variadic argument list.
+                    return match fields.first() {
+                        Some((_, v, _)) => self.check_expr(v, expected),
+                        None => Type::Error,
+                    };
+                }
+                if name == "$named" || name == "$spread" {
                     self.err(
                         e.span,
                         "E205",
-                        "misplaced named argument; `name: value` is only allowed in a call to a free function defined in the same file",
+                        if name == "$named" {
+                            "named argument could not be resolved: the callee is not a function or uniquely-named method with that parameter (builtins and closures take positional arguments)"
+                        } else {
+                            "spread argument `...` could not be resolved: the callee has no variadic parameter"
+                        },
                     );
                     for (_, v, _) in fields {
                         self.check_expr(v, None);
@@ -7050,17 +11172,33 @@ impl Checker {
                     e.span,
                     &fields.iter().map(|(_, v, _)| v).collect::<Vec<_>>(),
                 );
-                // generic struct: instantiate from expected type, field
-                // guesses, or (fallback) the checked field types
+                // Generic struct/class: instantiate from the
+                // expected type, field guesses, or (fallback)
+                // the checked field types. For a generic class
+                // the field patterns are the flattened
+                // inherited + own fields of its parameter
+                // instance.
                 let mut prechecked: Option<Vec<Type>> = None;
-                let concrete_name = if self.struct_templates.contains_key(name) {
+                let generic_params: Option<Vec<String>> = self
+                    .struct_templates
+                    .get(name)
+                    .map(|tpl| tpl.type_params.clone())
+                    .or_else(|| {
+                        self.class_templates
+                            .get(name)
+                            .map(|tpl| tpl.type_params.iter().map(|(n, _)| n.clone()).collect())
+                    });
+                let concrete_name = if let Some(param_names) = generic_params {
                     match expected {
                         Some(Type::Named(n)) if n.starts_with(&format!("{name}$")) => n.clone(),
                         _ => {
-                            let tpl = self.struct_templates[name].clone();
-                            let patterns: Vec<Option<Type>> = {
-                                self.current_type_params =
-                                    tpl.type_params.iter().map(|n| (n.clone(), None)).collect();
+                            let patterns: Vec<Option<Type>> = if let Some(tpl) =
+                                self.struct_templates.get(name).cloned()
+                            {
+                                let saved = std::mem::replace(
+                                    &mut self.current_type_params,
+                                    tpl.type_params.iter().map(|n| (n.clone(), None)).collect(),
+                                );
                                 let pats = fields
                                     .iter()
                                     .map(|(fname, _, _)| {
@@ -7070,10 +11208,54 @@ impl Checker {
                                             .map(|(_, fty, _)| self.resolve_type(fty))
                                     })
                                     .collect();
-                                self.current_type_params = Vec::new();
+                                self.current_type_params = saved;
                                 pats
+                            } else {
+                                // Generic class: flattened
+                                // field patterns from the
+                                // parameter instance.
+                                let args: Vec<Type> =
+                                    param_names.iter().map(|n| Type::Param(n.clone())).collect();
+                                let param_instance =
+                                    match self.instantiate_named(name, &args, e.span) {
+                                        Type::Named(n) => n,
+                                        _ => name.clone(),
+                                    };
+                                fields
+                                    .iter()
+                                    .map(|(fname, _, _)| {
+                                        self.lookup_field(&param_instance, fname).map(|(_, f)| f.ty)
+                                    })
+                                    .collect()
                             };
                             let mut subst: HashMap<String, Type> = HashMap::new();
+                            // Expected ancestor instance pins
+                            // the parameters it mentions
+                            // (`let s: Shape<String> = Square { ... }`).
+                            if let Some(Type::Named(exp)) = expected {
+                                if let Some((exp_base, exp_args)) = generic_instance(exp) {
+                                    let args: Vec<Type> = param_names
+                                        .iter()
+                                        .map(|n| Type::Param(n.clone()))
+                                        .collect();
+                                    if let Type::Named(param_instance) =
+                                        self.instantiate_named(name, &args, e.span)
+                                    {
+                                        for anc in self.class_chain(&param_instance) {
+                                            if let Some(ai) = self.classes.get(&anc) {
+                                                if ai.template.as_deref() == Some(exp_base.as_str())
+                                                {
+                                                    for (pat, act) in
+                                                        ai.type_args.iter().zip(exp_args.iter())
+                                                    {
+                                                        Self::unify(pat, act, &mut subst);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             for ((_, value, _), pattern) in fields.iter().zip(patterns.iter()) {
                                 if let (Some(pattern), Some(actual)) =
                                     (pattern, self.guess_type(value))
@@ -7081,8 +11263,7 @@ impl Checker {
                                     Self::unify(pattern, &actual, &mut subst);
                                 }
                             }
-                            if tpl.type_params.iter().any(|n| !subst.contains_key(n)) {
-                                // Check fields once and unify their real types.
+                            if param_names.iter().any(|n| !subst.contains_key(n)) {
                                 let mut actuals = Vec::new();
                                 for ((_, value, _), pattern) in fields.iter().zip(patterns.iter()) {
                                     let exp = pattern.as_ref().filter(|p| !type_contains_param(p));
@@ -7097,8 +11278,7 @@ impl Checker {
                                 }
                                 prechecked = Some(actuals);
                             }
-                            let arg_tys: Vec<Type> = tpl
-                                .type_params
+                            let arg_tys: Vec<Type> = param_names
                                 .iter()
                                 .map(|n| subst.get(n).cloned().unwrap_or(Type::Error))
                                 .collect();
@@ -7219,11 +11399,28 @@ impl Checker {
                     if fname.starts_with('$') || seen.contains(fname) {
                         continue;
                     }
-                    let has_default = self
+                    let (declaring, has_default) = self
                         .lookup_field(&concrete_name, fname)
-                        .map(|(_, f)| f.default.is_some())
-                        .unwrap_or(false);
-                    if !has_default {
+                        .map(|(d, f)| (Some(d), f.default.is_some()))
+                        .unwrap_or((None, false));
+                    // `super(...)` supplies inherited fields
+                    // (through the parent constructor, or
+                    // defaults when the parent has no `new`).
+                    let from_super = match (&self.super_parent, &declaring) {
+                        (Some((parent, has_ctor)), Some(declaring)) => {
+                            declaring != &concrete_name
+                                && self
+                                    .class_ancestors(&concrete_name)
+                                    .iter()
+                                    .any(|a| a == declaring)
+                                && (*has_ctor || has_default)
+                                && (parent == declaring
+                                    || self.is_subclass(parent, declaring)
+                                    || self.is_subclass(declaring, parent))
+                        }
+                        _ => false,
+                    };
+                    if !has_default && !from_super {
                         self.err(
                             e.span,
                             "E102",
@@ -7235,13 +11432,34 @@ impl Checker {
             }
             ExprKind::ListLit(elems) => {
                 self.check_simultaneous_borrows(e.span, &elems.iter().collect::<Vec<_>>());
+                let expected_array = match expected {
+                    Some(Type::Array(t, n)) => Some(((**t).clone(), *n)),
+                    _ => None,
+                };
+                if let Some((_, n)) = &expected_array {
+                    if elems.len() != *n {
+                        self.err(
+                            e.span,
+                            "E102",
+                            format!(
+                                "array literal has {} element(s), expected Array<_, {}>",
+                                elems.len(),
+                                n
+                            ),
+                        );
+                    }
+                }
                 let expected_elem = match expected {
                     Some(Type::List(t)) => Some((**t).clone()),
+                    Some(Type::Array(t, _)) => Some((**t).clone()),
                     _ => None,
                 };
                 if elems.is_empty() {
                     return match expected_elem {
-                        Some(t) => Type::List(Box::new(t)),
+                        Some(t) => match expected_array {
+                            Some((_, n)) => Type::Array(Box::new(t), n),
+                            None => Type::List(Box::new(t)),
+                        },
                         None => {
                             self.err(
                                 e.span,
@@ -7278,7 +11496,10 @@ impl Checker {
                         },
                     }
                 }
-                Type::List(Box::new(elem_ty))
+                match expected_array {
+                    Some((_, n)) => Type::Array(Box::new(elem_ty), n),
+                    None => Type::List(Box::new(elem_ty)),
+                }
             }
             ExprKind::If(cond, then, els) => {
                 let ct = self.check_expr(cond, Some(&Type::Bool));
@@ -7357,6 +11578,13 @@ impl Checker {
             }
             ExprKind::Match(scrutinee, arms) => self.check_match(e.span, scrutinee, arms, expected),
             ExprKind::Block(block) => self.check_block(block, expected),
+            ExprKind::SafeNav(..)
+            | ExprKind::Coalesce(..)
+            | ExprKind::When(..)
+            | ExprKind::SpreadList(_) => {
+                self.err(e.span, "E205", "formatter-only form reached the checker");
+                Type::Error
+            }
         }
     }
 
@@ -7444,6 +11672,18 @@ impl Checker {
     }
 
     fn check_unary(&mut self, span: Span, op: UnOp, inner: &Expr) -> Type {
+        let op_method = match op {
+            UnOp::Neg => Some("neg"),
+            UnOp::Not => Some("not"),
+            _ => None,
+        };
+        if let Some(method) = op_method {
+            if let Some(Type::Named(owner)) = self.guess_type(inner).map(|t| t.deref()) {
+                if self.lookup_method(&owner, method).is_some() {
+                    return self.check_method(span, inner, method, &[], false);
+                }
+            }
+        }
         match op {
             UnOp::Neg => {
                 let t = self.check_expr_borrowed(inner).deref();
@@ -7528,7 +11768,83 @@ impl Checker {
         }
     }
 
+    /// Operator overloading: `a + b` is `a.add(&b)` when
+    /// the left type declares `add` (likewise sub/mul/div/
+    /// rem/eq/ne/lt/le/gt/ge, unary neg/not, index `get`).
+    fn operator_method(&self, lhs: &Expr, method: &str) -> bool {
+        match self.guess_type(lhs).map(|t| t.deref()) {
+            Some(Type::Named(owner)) => self
+                .lookup_method(&owner, method)
+                .map(|(_, key, has_self)| {
+                    has_self
+                        && self
+                            .fns
+                            .get(&key)
+                            .map(|sig| sig.params.len() == 2)
+                            .unwrap_or(false)
+                })
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
     fn check_binary(&mut self, span: Span, op: BinOp, lhs: &Expr, rhs: &Expr) -> Type {
+        let op_method = match op {
+            BinOp::Add => Some("add"),
+            BinOp::Sub => Some("sub"),
+            BinOp::Mul => Some("mul"),
+            BinOp::Div => Some("div"),
+            BinOp::Mod => Some("rem"),
+            BinOp::Eq => Some("eq"),
+            BinOp::NotEq => Some("ne"),
+            BinOp::Lt => Some("lt"),
+            BinOp::Le => Some("le"),
+            BinOp::Gt => Some("gt"),
+            BinOp::Ge => Some("ge"),
+            _ => None,
+        };
+        if let Some(method) = op_method {
+            if self.operator_method(lhs, method) {
+                // `a == b` passes `&b` when `eq` takes a
+                // reference (the derive convention); the
+                // method checker validates the exact type.
+                let rhs_ref;
+                let wants_ref = match self.guess_type(lhs).map(|t| t.deref()) {
+                    Some(Type::Named(owner)) => self
+                        .lookup_method(&owner, method)
+                        .and_then(|(_, key, _)| self.fns.get(&key).cloned())
+                        .map(|sig| matches!(sig.params.get(1), Some(Type::Ref(_, _))))
+                        .unwrap_or(false),
+                    _ => false,
+                };
+                let arg = if wants_ref && !matches!(rhs.kind, ExprKind::Unary(UnOp::Ref, _)) {
+                    rhs_ref = Expr {
+                        kind: ExprKind::Unary(UnOp::Ref, Box::new(rhs.clone())),
+                        span: rhs.span,
+                    };
+                    &rhs_ref
+                } else {
+                    rhs
+                };
+                return self.check_method(span, lhs, method, std::slice::from_ref(arg), false);
+            }
+            // `a != b` falls back to `!a.eq(&b)`.
+            if op == BinOp::NotEq && self.operator_method(lhs, "eq") {
+                let rhs_ref = Expr {
+                    kind: ExprKind::Unary(UnOp::Ref, Box::new(rhs.clone())),
+                    span: rhs.span,
+                };
+                let ty = self.check_method(span, lhs, "eq", &[rhs_ref], false);
+                if ty != Type::Bool && ty != Type::Error {
+                    self.err(
+                        span,
+                        "E102",
+                        format!("`eq` must return Bool for `!=`, found {}", ty.display()),
+                    );
+                }
+                return Type::Bool;
+            }
+        }
         match op {
             BinOp::And | BinOp::Or => {
                 let lt = self.check_expr(lhs, Some(&Type::Bool));
@@ -7716,7 +12032,15 @@ impl Checker {
             .find(|(n, _)| n == owner)
             .and_then(|(_, b)| b.clone())
         {
-            if let Some(tdecl) = self.traits.get(&bound).cloned() {
+            let found = Self::bound_traits(&bound).into_iter().find_map(|one| {
+                let tdecl = self.traits.get(one).cloned()?;
+                if tdecl.methods.iter().any(|m| m.name == *variant) {
+                    Some((one.to_string(), tdecl))
+                } else {
+                    None
+                }
+            });
+            if let Some((bound, tdecl)) = found {
                 if let Some(m) = tdecl.methods.iter().find(|m| m.name == *variant) {
                     let has_self = m
                         .params
@@ -7775,6 +12099,25 @@ impl Checker {
                 self.check_expr(a, None);
             }
             return Type::Error;
+        }
+        // Static field read: `Owner::field`.
+        if let Some((_, _, ty, _)) = self
+            .static_fields
+            .iter()
+            .find(|(o, f, _, _)| o == owner && f == variant)
+            .cloned()
+        {
+            if !args.is_empty() {
+                self.err(
+                    span,
+                    "E102",
+                    format!("`{owner}::{variant}` is a static field, not a function"),
+                );
+                for a in args {
+                    self.check_expr(a, None);
+                }
+            }
+            return ty;
         }
         // Builtin associated constants: `Int32::MAX`, `Float::NAN`.
         if let Some((ty, _)) = associated_const(owner, variant) {
@@ -7890,7 +12233,21 @@ impl Checker {
                 }
             }
             _ => {
-                if let Some((decl_owner, key, has_self)) = self.lookup_method(owner, variant) {
+                if let Some((decl_owner, mut key, has_self)) = self.lookup_method(owner, variant) {
+                    if self
+                        .method_overloads
+                        .contains_key(&(decl_owner.clone(), variant.to_string()))
+                    {
+                        match self.choose_method_overload(span, &decl_owner, variant, args, 0) {
+                            Some(chosen) => key = chosen,
+                            None => {
+                                for arg in args {
+                                    self.check_expr(arg, None);
+                                }
+                                return Type::Error;
+                            }
+                        }
+                    }
                     if let Some((_, decl)) = self.lookup_declared_method(&decl_owner, variant) {
                         self.check_visibility(
                             span,
@@ -8311,6 +12668,12 @@ impl Checker {
                         format!("cannot capture `{name}` while it is borrowed"),
                     );
                 }
+                if allow_move || is_async {
+                    // The closure body runs on another thread
+                    // (`spawn`/`spawn_cancellable`/async call).
+                    let ty = v.ty.clone();
+                    self.check_sendable(span, &ty, &format!("spawned-task capture `{name}`"));
+                }
                 captures.push((name.clone(), v.ty.clone(), v.mutable));
             }
         }
@@ -8443,13 +12806,22 @@ impl Checker {
     }
 
     fn check_trait_bound(&mut self, span: Span, ty: &Type, trait_name: &str, pname: &str) {
+        // Multiple bounds `T: A + B`: each must hold.
+        if trait_name.contains('+') {
+            for one in Self::bound_traits(trait_name) {
+                self.check_trait_bound(span, ty, one, pname);
+            }
+            return;
+        }
         match ty {
             Type::Error => {}
             Type::Param(p) => {
-                let ok = self
-                    .current_type_params
-                    .iter()
-                    .any(|(n, b)| n == p && b.as_deref() == Some(trait_name));
+                let ok = self.current_type_params.iter().any(|(n, b)| {
+                    n == p
+                        && b.as_deref()
+                            .map(|b| Self::bound_traits(b).contains(&trait_name))
+                            .unwrap_or(false)
+                });
                 if !ok {
                     self.err(
                         span,
@@ -8471,7 +12843,13 @@ impl Checker {
                 );
             }
             _ => {
-                let owner = Self::type_owner_name(ty).unwrap_or_default();
+                // Generic instances register trait impls
+                // under the encoded owner (`Pair$Int`), so
+                // keep the full name for named types.
+                let owner = match ty {
+                    Type::Named(n) => n.clone(),
+                    other => Self::type_owner_name(other).unwrap_or_default(),
+                };
                 // A trait implemented for an ancestor class is
                 // implemented for every subclass (the method is
                 // inherited and dispatches dynamically).
@@ -8503,11 +12881,9 @@ impl Checker {
                     ("Clone", Type::Result(a, b)) => {
                         vec![(**a).clone(), (**b).clone()]
                     }
-                    ("Clone", Type::Named(n)) | ("Default", Type::Named(n)) => {
-                        generic_instance(n)
-                            .map(|(_, args)| args)
-                            .unwrap_or_default()
-                    }
+                    ("Clone", Type::Named(n)) | ("Default", Type::Named(n)) => generic_instance(n)
+                        .map(|(_, args)| args)
+                        .unwrap_or_default(),
                     _ => Vec::new(),
                 };
                 for elem in &elems {
@@ -8528,11 +12904,11 @@ impl Checker {
         expected: Option<&Type>,
     ) -> Type {
         self.check_simultaneous_borrows(span, &args.iter().collect::<Vec<_>>());
-        if args.len() != 1 {
+        if args.len() > 1 {
             self.err(
                 span,
                 "E102",
-                "`channel` takes exactly one capacity argument, e.g. `channel::<Int>(16)`",
+                "`channel` takes at most one capacity argument, e.g. `channel::<Int>(16)`; no argument means capacity 0 (rendezvous, spec 13.3)",
             );
         }
         for arg in args {
@@ -8574,7 +12950,7 @@ impl Checker {
         };
         self.check_channel_elem(span, &elem);
         self.call_instantiations.insert(
-            (span.line, span.col),
+            (span.line, span.col, "channel".to_string()),
             ("channel".to_string(), vec![elem.clone()]),
         );
         self.channel_type(&elem)
@@ -8665,7 +13041,7 @@ impl Checker {
             return Type::Error;
         }
         self.call_instantiations.insert(
-            (span.line, span.col),
+            (span.line, span.col, name.to_string()),
             (name.to_string(), vec![target.clone()]),
         );
         if name == "is_a" {
@@ -8803,8 +13179,11 @@ impl Checker {
             name,
             arg_tys.iter().map(type_code).collect::<Vec<_>>().join("$")
         );
-        self.call_instantiations
-            .insert((span.line, span.col), (name.to_string(), arg_tys));
+        self.call_instantiations.insert(
+            (span.line, span.col, name.to_string()),
+            (name.to_string(), arg_tys),
+        );
+        self.enrich_assoc_subst(&mut subst);
         if !self.fns.contains_key(&mangled) {
             let concrete = FnSig {
                 params: sig.params.iter().map(|t| subst_type(t, &subst)).collect(),
@@ -8858,6 +13237,142 @@ impl Checker {
         self.call_result(&concrete)
     }
 
+    /// Resolve a call to an overloaded free function by
+    /// argument types (exact match beats subtype/upcast,
+    /// which beats an unknown guess; expected return type
+    /// breaks remaining ties). Returns None when no
+    /// concrete overload matches, so a generic overload can
+    /// still be tried; ambiguity is an error here.
+    fn check_overload_call(
+        &mut self,
+        span: Span,
+        name: &str,
+        args: &[Expr],
+        expected: Option<&Type>,
+    ) -> Option<Type> {
+        let keys = self.overloads.get(name).cloned().unwrap_or_default();
+        let guesses: Vec<Option<Type>> = args.iter().map(|a| self.guess_type(a)).collect();
+        let mut scored: Vec<(i64, String, FnSig)> = Vec::new();
+        for key in &keys {
+            if key == name {
+                continue; // generic overload
+            }
+            let Some(sig) = self.fns.get(key).cloned() else {
+                continue;
+            };
+            if sig.params.len() != args.len() {
+                continue;
+            }
+            let mut score: i64 = 0;
+            let mut ok = true;
+            for (guess, pty) in guesses.iter().zip(sig.params.iter()) {
+                match guess {
+                    None => {}
+                    Some(g) => {
+                        let g = g.deref();
+                        let p = pty.deref();
+                        if g == p {
+                            score += 4;
+                        } else if self.is_subtype(&g, &p) {
+                            score += 2;
+                        } else if matches!(g, Type::Error) {
+                            score += 1;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            if let Some(exp) = expected {
+                if sig.ret == *exp {
+                    score += 1;
+                }
+            }
+            scored.push((score, key.clone(), sig));
+        }
+        if scored.is_empty() {
+            if self.generic_fns.contains_key(name) {
+                return None;
+            }
+            let candidates = keys
+                .iter()
+                .filter_map(|k| self.fns.get(k))
+                .map(|sig| {
+                    format!(
+                        "`{name}({}) -> {}`",
+                        sig.params
+                            .iter()
+                            .map(|t| t.display())
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        sig.ret.display()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.err(
+                span,
+                "E102",
+                format!(
+                    "no overload of `{name}` matches {} argument(s) of type ({}); candidates are {candidates}",
+                    args.len(),
+                    guesses
+                        .iter()
+                        .map(|g| g
+                            .as_ref()
+                            .map(|t| t.display())
+                            .unwrap_or_else(|| "?".to_string()))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            );
+            for arg in args {
+                self.check_expr(arg, None);
+            }
+            return Some(Type::Error);
+        }
+        scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+        if scored.len() > 1 && scored[0].0 == scored[1].0 {
+            let tied = scored
+                .iter()
+                .filter(|(score, _, _)| *score == scored[0].0)
+                .map(|(_, _, sig)| {
+                    format!(
+                        "`{name}({}) -> {}`",
+                        sig.params
+                            .iter()
+                            .map(|t| t.display())
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        sig.ret.display()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.err(
+                span,
+                "E102",
+                format!(
+                    "ambiguous call to overloaded `{name}`; it matches {tied} equally well — annotate an argument or the result type to choose"
+                ),
+            );
+            for arg in args {
+                self.check_expr(arg, None);
+            }
+            return Some(Type::Error);
+        }
+        let (_, key, sig) = scored.into_iter().next().unwrap();
+        self.overload_call_keys.insert((span.line, span.col), key);
+        for (arg, pty) in args.iter().zip(sig.params.iter()) {
+            self.check_arg(arg, pty);
+        }
+        Some(self.call_result(&sig))
+    }
+
     fn check_call(
         &mut self,
         span: Span,
@@ -8868,7 +13383,7 @@ impl Checker {
     ) -> Type {
         // method call: base.method(args)
         if let ExprKind::Field(base, method) = &callee.kind {
-            return self.check_method(span, base, method, args, discarded);
+            return self.check_method_ex(span, base, method, args, discarded, expected, None);
         }
         if let ExprKind::Qualified(parts) = &callee.kind {
             return self.check_qualified(span, parts, args, expected, discarded);
@@ -8911,20 +13426,23 @@ impl Checker {
                     return self.fn_call_result(is_async, &ret);
                 }
             }
+            if self.overloads.contains_key(name) && self.lookup(name).is_none() {
+                if let Some(ty) = self.check_overload_call(span, name, args, expected) {
+                    return ty;
+                }
+                // No concrete overload matched: a generic
+                // overload may still apply.
+                if self.generic_fns.contains_key(name) {
+                    return self.check_generic_call(span, name, None, args, expected);
+                }
+                return Type::Error;
+            }
             if self.generic_fns.contains_key(name) {
                 return self.check_generic_call(span, name, None, args, expected);
             }
             match name.as_str() {
                 "super" => {
-                    self.err(
-                        span,
-                        "E102",
-                        "there is no `super(...)` constructor call in YEV; initialize inherited fields in the class literal (root-to-leaf) or call an associated function such as `super::make(...)`",
-                    );
-                    for arg in args {
-                        self.check_expr(arg, None);
-                    }
-                    return Type::Error;
+                    return self.check_super_call(span, args);
                 }
                 "downcast" | "is_a" => {
                     self.err(
@@ -8937,12 +13455,12 @@ impl Checker {
                     }
                     return Type::Error;
                 }
-                "class_name" => {
+                "class_name" | "class_parent_name" | "class_ancestors" => {
                     if args.len() != 1 {
                         self.err(
                             span,
                             "E102",
-                            "`class_name` takes exactly one class value: `class_name(&value)`",
+                            format!("`{name}` takes exactly one class value: `{name}(&value)`"),
                         );
                     }
                     for arg in args {
@@ -8955,7 +13473,7 @@ impl Checker {
                                     arg.span,
                                     "E102",
                                     format!(
-                                        "`class_name` needs a class value, found {}",
+                                        "`{name}` needs a class value, found {}",
                                         other.display()
                                     ),
                                 );
@@ -9608,6 +14126,118 @@ impl Checker {
         }
     }
 
+    /// Pick among overloaded inherent methods by argument
+    /// types: exact match beats subtype/upcast, a generic
+    /// overload is the fallback (returns its plain key).
+    /// `skip_self` is 1 for a receiver method, 0 for an
+    /// associated function. Errors name the candidates.
+    fn choose_method_overload(
+        &mut self,
+        span: Span,
+        owner: &str,
+        method: &str,
+        args: &[Expr],
+        skip_self: usize,
+    ) -> Option<String> {
+        let keys = self
+            .method_overloads
+            .get(&(owner.to_string(), method.to_string()))
+            .cloned()?;
+        let plain = format!("{owner}${method}");
+        let guesses: Vec<Option<Type>> = args.iter().map(|a| self.guess_type(a)).collect();
+        let mut scored: Vec<(i64, String)> = Vec::new();
+        for key in &keys {
+            if *key == plain {
+                continue; // generic overload
+            }
+            let Some(sig) = self.fns.get(key).cloned() else {
+                continue;
+            };
+            let params = &sig.params[skip_self.min(sig.params.len())..];
+            if params.len() != args.len() {
+                continue;
+            }
+            let mut score: i64 = 0;
+            let mut ok = true;
+            for (guess, pty) in guesses.iter().zip(params.iter()) {
+                match guess {
+                    None => {}
+                    Some(g) => {
+                        let g = g.deref();
+                        let p = pty.deref();
+                        if g == p {
+                            score += 4;
+                        } else if self.is_subtype(&g, &p) {
+                            score += 2;
+                        } else if matches!(g, Type::Error) {
+                            score += 1;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if ok {
+                scored.push((score, key.clone()));
+            }
+        }
+        if scored.is_empty() {
+            if keys.contains(&plain) {
+                return Some(plain);
+            }
+            let candidates = keys
+                .iter()
+                .filter_map(|k| self.fns.get(k))
+                .map(|sig| {
+                    format!(
+                        "`{owner}::{method}({}) -> {}`",
+                        sig.params
+                            .iter()
+                            .skip(skip_self)
+                            .map(|t| t.display())
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        sig.ret.display()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.err(
+                span,
+                "E102",
+                format!(
+                    "no overload of `{owner}::{method}` matches {} argument(s) of type ({}); candidates are {candidates}",
+                    args.len(),
+                    guesses
+                        .iter()
+                        .map(|g| g
+                            .as_ref()
+                            .map(|t| t.display())
+                            .unwrap_or_else(|| "?".to_string()))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            );
+            return None;
+        }
+        scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+        if scored.len() > 1 && scored[0].0 == scored[1].0 {
+            self.err(
+                span,
+                "E102",
+                format!(
+                    "ambiguous call to overloaded `{owner}::{method}`; annotate an argument to choose"
+                ),
+            );
+            return None;
+        }
+        let key = scored.into_iter().next().unwrap().1;
+        self.overload_call_keys
+            .insert((span.line, span.col), key.clone());
+        Some(key)
+    }
+
     fn check_method(
         &mut self,
         span: Span,
@@ -9615,6 +14245,20 @@ impl Checker {
         method: &str,
         args: &[Expr],
         discarded: bool,
+    ) -> Type {
+        self.check_method_ex(span, base, method, args, discarded, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_method_ex(
+        &mut self,
+        span: Span,
+        base: &Expr,
+        method: &str,
+        args: &[Expr],
+        discarded: bool,
+        expected: Option<&Type>,
+        explicit: Option<Vec<Type>>,
     ) -> Type {
         let is_super = self.is_super_base(base);
         let bt = if is_super {
@@ -9634,15 +14278,86 @@ impl Checker {
             self.check_must_use(span, &key, &format!("`{decl_owner}::{method}`"), discarded);
         }
         self.check_simultaneous_borrows(span, &args.iter().collect::<Vec<_>>());
+        if let Type::Dyn(trait_name) = &derefed {
+            let trait_name = trait_name.clone();
+            match self.dyn_method_sig(&trait_name, method) {
+                Some(sig) => {
+                    let has_self = !sig.params.is_empty()
+                        && self
+                            .traits
+                            .get(&trait_name)
+                            .and_then(|t| t.methods.iter().find(|m| m.name == method))
+                            .map(|m| {
+                                m.params
+                                    .first()
+                                    .map(|(n, _, _)| n == "self")
+                                    .unwrap_or(false)
+                            })
+                            .unwrap_or(false);
+                    if !has_self {
+                        self.err(span, "E102", format!("`{method}` is an associated function of trait `{trait_name}`; it cannot be called on `dyn {trait_name}`"));
+                        for a in args {
+                            self.check_expr(a, None);
+                        }
+                        return Type::Error;
+                    }
+                    if matches!(sig.params.first(), Some(Type::Dyn(_))) {
+                        self.err(span, "E205", format!("method `{method}` takes `self` by value; `dyn {trait_name}` dispatch needs `self: &Self` or `self: &mut Self`"));
+                    }
+                    if crate::checker::type_contains_param(&sig.ret) {
+                        self.err(span, "E205", format!("method `{method}` returns an associated type; that is not supported through `dyn {trait_name}` yet"));
+                    }
+                    if let Some(self_ty) = sig.params.first().cloned() {
+                        self.check_receiver(span, base, &bt, &self_ty, method, args);
+                    }
+                    let rest = &sig.params[1.min(sig.params.len())..];
+                    if args.len() != rest.len() {
+                        self.err(
+                            span,
+                            "E102",
+                            format!(
+                                "`{method}` takes {} argument(s), found {}",
+                                rest.len(),
+                                args.len()
+                            ),
+                        );
+                    }
+                    for (arg, pty) in args.iter().zip(rest.iter()) {
+                        self.check_arg(arg, pty);
+                    }
+                    for arg in args.iter().skip(rest.len()) {
+                        self.check_expr(arg, None);
+                    }
+                    return self.call_result(&sig);
+                }
+                None => {
+                    self.err(
+                        span,
+                        "E101",
+                        format!("`dyn {trait_name}` has no method `{method}`"),
+                    );
+                    for a in args {
+                        self.check_expr(a, None);
+                    }
+                    return Type::Error;
+                }
+            }
+        }
         if let Type::Param(pname) = &derefed {
             let bound = self
                 .current_type_params
                 .iter()
                 .find(|(n, _)| n == pname)
                 .and_then(|(_, b)| b.clone());
-            if let Some(trait_name) = bound {
-                if let Some(tdecl) = self.traits.get(&trait_name).cloned() {
-                    if let Some(m) = tdecl.methods.iter().find(|m| m.name == method) {
+            if let Some(bound) = bound {
+                let found = Self::bound_traits(&bound).into_iter().find_map(|one| {
+                    let tdecl = self.traits.get(one).cloned()?;
+                    let m = tdecl.methods.iter().find(|m| m.name == method).cloned()?;
+                    Some((one.to_string(), tdecl, m))
+                });
+                if let Some((trait_name, tdecl, m)) = found {
+                    {
+                        let m = &m;
                         let raw = self.trait_method_sig(&tdecl, m);
                         let mut subst: HashMap<String, Type> = HashMap::new();
                         subst.insert("Self".to_string(), Type::Param(pname.clone()));
@@ -9711,7 +14426,42 @@ impl Checker {
         let found: Option<(String, bool, String)> = self
             .lookup_method(&owner, method)
             .map(|(decl_owner, key, has_self)| (key, has_self, decl_owner));
-        if let Some((key, has_self, decl_owner)) = found {
+        if let Some((mut key, has_self, decl_owner)) = found {
+            // Overloaded inherent method: choose by argument
+            // types before anything else reads the signature.
+            if self
+                .method_overloads
+                .contains_key(&(decl_owner.clone(), method.to_string()))
+            {
+                match self.choose_method_overload(
+                    span,
+                    &decl_owner,
+                    method,
+                    args,
+                    if has_self { 1 } else { 0 },
+                ) {
+                    Some(chosen) => key = chosen,
+                    None => {
+                        for arg in args {
+                            self.check_expr(arg, None);
+                        }
+                        return Type::Error;
+                    }
+                }
+            }
+            if method == "drop" {
+                self.err(
+                    span,
+                    "E102",
+                    format!(
+                        "`{decl_owner}::drop` is a destructor and runs automatically when the value leaves scope; it cannot be called explicitly"
+                    ),
+                );
+                for arg in args {
+                    self.check_expr(arg, None);
+                }
+                return Type::Error;
+            }
             // Core `Clone` method call on a generic type
             // (`xs.clone()` for `List<P>`): the element bound
             // must hold, exactly as for `clone::<List<P>>(&xs)`,
@@ -9732,6 +14482,122 @@ impl Checker {
                 return Type::Error;
             }
             let raw = self.fns.get(&key).cloned().unwrap();
+            // Generic method (`fn wrap<T>(...)`): infer the
+            // method's type arguments from the call arguments,
+            // instantiate like a generic function, and record
+            // the instantiation for YIR. No virtual dispatch:
+            // the declaring class's implementation is called.
+            if let Some(tpl) = self.generic_fns.get(&key).cloned() {
+                let mut subst: HashMap<String, Type> = HashMap::new();
+                if let Some(explicit_tys) = &explicit {
+                    if explicit_tys.len() != tpl.type_params.len() {
+                        self.err(
+                            span,
+                            "E102",
+                            format!(
+                                "method `{method}` takes {} type argument(s), found {}",
+                                tpl.type_params.len(),
+                                explicit_tys.len()
+                            ),
+                        );
+                    }
+                    for ((pname, _), ty) in tpl.type_params.iter().zip(explicit_tys.iter()) {
+                        subst.insert(pname.clone(), ty.clone());
+                    }
+                }
+                for (arg, pty) in args.iter().zip(raw.params.iter().skip(1)) {
+                    if let Some(actual) = self.guess_type(arg) {
+                        Self::unify(pty, &actual, &mut subst);
+                    }
+                }
+                // Inference from the expected return type:
+                // `let n: Int = s.make();`
+                if let Some(exp) = expected {
+                    Self::unify(&raw.ret, exp, &mut subst);
+                }
+                let missing: Vec<&str> = tpl
+                    .type_params
+                    .iter()
+                    .filter(|(n, _)| !subst.contains_key(n))
+                    .map(|(n, _)| n.as_str())
+                    .collect();
+                if !missing.is_empty() {
+                    self.err(
+                        span,
+                        "E102",
+                        format!(
+                            "cannot infer type argument(s) {} of method `{method}` from its arguments",
+                            missing.join(", ")
+                        ),
+                    );
+                    for a in args {
+                        self.check_expr(a, None);
+                    }
+                    return Type::Error;
+                }
+                for (pname, bound) in &tpl.type_params {
+                    let ty = subst[pname].clone();
+                    if let Some(trait_name) = bound {
+                        self.check_trait_bound(span, &ty, trait_name, pname);
+                    }
+                }
+                let arg_tys: Vec<Type> = tpl
+                    .type_params
+                    .iter()
+                    .map(|(n, _)| subst[n].clone())
+                    .collect();
+                let mangled = format!(
+                    "{}${}",
+                    key,
+                    arg_tys.iter().map(type_code).collect::<Vec<_>>().join("$")
+                );
+                self.call_instantiations.insert(
+                    (span.line, span.col, key.clone()),
+                    (key.clone(), arg_tys.clone()),
+                );
+                // Explicit generic-method call sites reach
+                // YIR as `$method$<name>`; record that alias
+                // too so lowering finds the instantiation.
+                self.call_instantiations.insert(
+                    (span.line, span.col, format!("$method${method}")),
+                    (key.clone(), arg_tys),
+                );
+                if !self.fns.contains_key(&mangled) {
+                    let concrete = FnSig {
+                        params: raw.params.iter().map(|t| subst_type(t, &subst)).collect(),
+                        ret: subst_type(&raw.ret, &subst),
+                        is_async: raw.is_async,
+                    };
+                    self.fns.insert(mangled.clone(), concrete);
+                    if !subst.values().any(type_contains_param) {
+                        self.instantiations
+                            .push((tpl.clone(), mangled.clone(), subst.clone()));
+                    }
+                }
+                let sig = self.fns.get(&mangled).cloned().unwrap();
+                if let Some(self_ty) = sig.params.first().cloned() {
+                    self.check_receiver(span, base, &bt, &self_ty, method, args);
+                }
+                let rest = &sig.params[1.min(sig.params.len())..];
+                if args.len() != rest.len() {
+                    self.err(
+                        span,
+                        "E102",
+                        format!(
+                            "`{method}` takes {} argument(s), found {}",
+                            rest.len(),
+                            args.len()
+                        ),
+                    );
+                }
+                for (arg, pty) in args.iter().zip(rest.iter()) {
+                    self.check_arg(arg, pty);
+                }
+                for arg in args.iter().skip(rest.len()) {
+                    self.check_expr(arg, None);
+                }
+                return self.call_result(&sig);
+            }
             let sig = if type_contains_param(&raw.ret) || raw.params.iter().any(type_contains_param)
             {
                 match generic_instance(&owner) {
@@ -10056,6 +14922,15 @@ impl Checker {
                 }
                 Type::Bool
             }
+            (Type::Named(name), "is_done") if name.starts_with("Task$") => {
+                if !args.is_empty() {
+                    self.err(span, "E102", "`is_done` takes no arguments");
+                    for a in args {
+                        self.check_expr(a, None);
+                    }
+                }
+                Type::Bool
+            }
             (Type::Named(name), "join") if name.starts_with("Task$") => {
                 if !args.is_empty() {
                     self.err(span, "E102", "`join` takes no arguments");
@@ -10132,7 +15007,7 @@ impl Checker {
                 }
                 Type::Option(elem.clone())
             }
-            (Type::List(elem), "get") => {
+            (Type::List(elem), "get") | (Type::Array(elem, _), "get") => {
                 if args.len() != 1 {
                     self.err(span, "E102", "`get` takes exactly one argument");
                 }
@@ -10169,7 +15044,7 @@ impl Checker {
                 }
                 Type::Unit
             }
-            (Type::List(elem), "contains") => {
+            (Type::List(elem), "contains") | (Type::Array(elem, _), "contains") => {
                 if args.len() != 1 {
                     self.err(span, "E102", "`contains` takes exactly one argument");
                 }
@@ -10198,7 +15073,9 @@ impl Checker {
                 }
                 Type::Str
             }
-            (Type::List(_), "is_empty") | (Type::Str, "is_empty") => {
+            (Type::List(_), "is_empty")
+            | (Type::Array(_, _), "is_empty")
+            | (Type::Str, "is_empty") => {
                 if !args.is_empty() {
                     self.err(span, "E102", "`is_empty` takes no arguments");
                     for a in args {
@@ -10238,7 +15115,7 @@ impl Checker {
                 }
                 Type::Str
             }
-            (Type::List(_), "len") | (Type::Str, "len") => {
+            (Type::List(_), "len") | (Type::Array(_, _), "len") | (Type::Str, "len") => {
                 if !args.is_empty() {
                     self.err(span, "E102", "`len` takes no arguments");
                     for a in args {
@@ -10246,6 +15123,33 @@ impl Checker {
                     }
                 }
                 Type::Int
+            }
+            (Type::Char, m)
+                if matches!(
+                    m,
+                    "is_alphabetic"
+                        | "is_digit"
+                        | "is_numeric"
+                        | "is_alphanumeric"
+                        | "is_whitespace"
+                        | "is_uppercase"
+                        | "is_lowercase"
+                        | "to_uppercase"
+                        | "to_lowercase"
+                        | "code_point"
+                ) =>
+            {
+                if !args.is_empty() {
+                    self.err(span, "E102", format!("`{method}` takes no arguments"));
+                    for a in args {
+                        self.check_expr(a, None);
+                    }
+                }
+                match m {
+                    "to_uppercase" | "to_lowercase" => Type::Char,
+                    "code_point" => Type::Int,
+                    _ => Type::Bool,
+                }
             }
             (other, _) if num_method(method).is_some() => {
                 let m = num_method(method).expect("guarded");
@@ -10736,9 +15640,10 @@ impl Checker {
                 collect_int_intervals(&arm.pattern, min, max, &mut int_intervals);
             }
             guard_state = self.snapshot_moved();
+            let arm_expected = expected.cloned().or_else(|| result_ty.clone());
             let arm_ty = match &arm.body {
-                ArmBody::Expr(e) => self.check_expr(e, expected),
-                ArmBody::Block(b) => self.check_block(b, expected),
+                ArmBody::Expr(e) => self.check_expr(e, arm_expected.as_ref()),
+                ArmBody::Block(b) => self.check_block(b, arm_expected.as_ref()),
             };
             result_ty = Some(match result_ty {
                 None => arm_ty,
@@ -11056,6 +15961,20 @@ fn collect_free_expr(e: &Expr, bound: &mut HashSet<String>, free: &mut Vec<Strin
                         collect_free_block(&arm.body, bound, free);
                         *bound = saved;
                     }
+                    SelectArmKind::Send {
+                        binding,
+                        channel,
+                        value,
+                    } => {
+                        collect_free_expr(channel, bound, free);
+                        collect_free_expr(value, bound, free);
+                        let saved = bound.clone();
+                        if let Some(name) = binding {
+                            bound.insert(name.clone());
+                        }
+                        collect_free_block(&arm.body, bound, free);
+                        *bound = saved;
+                    }
                     SelectArmKind::Timeout(ms) => {
                         collect_free_expr(ms, bound, free);
                         collect_free_block(&arm.body, bound, free);
@@ -11195,6 +16114,19 @@ fn collect_const_refs(e: &Expr, bound: &mut HashSet<String>, out: &mut Vec<Strin
                         }
                         collect_const_refs_block(&arm.body, &mut inner, out);
                     }
+                    SelectArmKind::Send {
+                        binding,
+                        channel,
+                        value,
+                    } => {
+                        collect_const_refs(channel, bound, out);
+                        collect_const_refs(value, bound, out);
+                        let mut inner = bound.clone();
+                        if let Some(name) = binding {
+                            inner.insert(name.clone());
+                        }
+                        collect_const_refs_block(&arm.body, &mut inner, out);
+                    }
                     SelectArmKind::Timeout(ms) => {
                         collect_const_refs(ms, bound, out);
                         collect_const_refs_block(&arm.body, bound, out);
@@ -11285,7 +16217,7 @@ fn collect_const_refs_block(b: &Block, bound: &mut HashSet<String>, out: &mut Ve
 
 /// Span keys of every call expression in a block (generic calls are
 /// keyed by span in `call_instantiations`).
-fn collect_generic_call_spans_block(b: &Block, out: &mut Vec<(usize, usize)>) {
+fn collect_generic_call_spans_block(b: &Block, out: &mut Vec<(usize, usize, String)>) {
     for stmt in &b.stmts {
         match stmt {
             Stmt::Let { value, .. }
@@ -11334,17 +16266,26 @@ fn collect_generic_call_spans_block(b: &Block, out: &mut Vec<(usize, usize)>) {
     }
 }
 
-fn collect_generic_call_spans(e: &Expr, out: &mut Vec<(usize, usize)>) {
+fn collect_generic_call_spans(e: &Expr, out: &mut Vec<(usize, usize, String)>) {
     match &e.kind {
         ExprKind::Call(c, args) => {
-            out.push((e.span.line, e.span.col));
+            // Method calls record under `owner$method` and
+            // `$method$<name>`; push both spellings plus the
+            // plain callee name, lookup misses are ignored.
+            match &c.kind {
+                ExprKind::Name(n) => out.push((e.span.line, e.span.col, n.clone())),
+                ExprKind::Field(_, m) => {
+                    out.push((e.span.line, e.span.col, format!("$method${m}")));
+                }
+                _ => {}
+            }
             collect_generic_call_spans(c, out);
             for a in args {
                 collect_generic_call_spans(a, out);
             }
         }
-        ExprKind::GenericCall(_, _, args) => {
-            out.push((e.span.line, e.span.col));
+        ExprKind::GenericCall(name, _, args) => {
+            out.push((e.span.line, e.span.col, name.clone()));
             for a in args {
                 collect_generic_call_spans(a, out);
             }
@@ -11393,6 +16334,10 @@ fn collect_generic_call_spans(e: &Expr, out: &mut Vec<(usize, usize)>) {
             for arm in arms {
                 match &arm.kind {
                     SelectArmKind::Recv { channel, .. } => collect_generic_call_spans(channel, out),
+                    SelectArmKind::Send { channel, value, .. } => {
+                        collect_generic_call_spans(channel, out);
+                        collect_generic_call_spans(value, out);
+                    }
                     SelectArmKind::Timeout(ms) => collect_generic_call_spans(ms, out),
                     SelectArmKind::Default => {}
                 }
@@ -11405,6 +16350,1212 @@ fn collect_generic_call_spans(e: &Expr, out: &mut Vec<(usize, usize)>) {
         }
         _ => {}
     }
+}
+
+// ---- `@derive` synthesis helpers (extended/generic classes) ----
+// These build the same shapes the parser's struct derive
+// builds, but from checker `Type`s over the flattened field
+// set. Generated names use `$`, which user code cannot write.
+
+fn derive_ex(kind: ExprKind, span: Span) -> Expr {
+    Expr { kind, span }
+}
+fn derive_name(name: &str, span: Span) -> Expr {
+    derive_ex(ExprKind::Name(name.to_string()), span)
+}
+fn derive_call(name: &str, args: Vec<Expr>, span: Span) -> Expr {
+    derive_ex(
+        ExprKind::Call(Box::new(derive_name(name, span)), args),
+        span,
+    )
+}
+fn derive_method(base: Expr, method: &str, args: Vec<Expr>, span: Span) -> Expr {
+    derive_ex(
+        ExprKind::Call(
+            Box::new(derive_ex(
+                ExprKind::Field(Box::new(base), method.to_string()),
+                span,
+            )),
+            args,
+        ),
+        span,
+    )
+}
+fn derive_type_expr(ty: &Type, span: Span) -> TypeExpr {
+    match ty {
+        Type::Named(n) => TypeExpr::Named(n.clone(), span),
+        Type::Param(n) => TypeExpr::Named(n.clone(), span),
+        Type::List(inner) => TypeExpr::List(Box::new(derive_type_expr(inner, span)), span),
+        Type::Option(inner) => TypeExpr::Option(Box::new(derive_type_expr(inner, span)), span),
+        Type::Result(ok, err) => TypeExpr::Result(
+            Box::new(derive_type_expr(ok, span)),
+            Box::new(derive_type_expr(err, span)),
+            span,
+        ),
+        Type::Tuple(items) => TypeExpr::Tuple(
+            items.iter().map(|t| derive_type_expr(t, span)).collect(),
+            span,
+        ),
+        Type::Ref(mutable, inner) => {
+            TypeExpr::Ref(*mutable, Box::new(derive_type_expr(inner, span)), span)
+        }
+        other => TypeExpr::Named(other.display(), span),
+    }
+}
+
+fn derive_ok(value: Expr, ty: &Type, span: Span) -> Expr {
+    derive_ex(
+        ExprKind::GenericCall(
+            "data_ok".into(),
+            vec![derive_type_expr(ty, span)],
+            vec![value],
+        ),
+        span,
+    )
+}
+fn derive_ref(value: Expr, span: Span) -> Expr {
+    derive_ex(ExprKind::Unary(UnOp::Ref, Box::new(value)), span)
+}
+fn derive_is_primitive(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Bool
+            | Type::Int
+            | Type::Int8
+            | Type::Int16
+            | Type::Int32
+            | Type::Byte
+            | Type::UInt16
+            | Type::UInt32
+            | Type::UInt64
+            | Type::Float
+            | Type::Float32
+            | Type::Char
+            | Type::Unit
+    )
+}
+
+fn derive_clone_value(value: Expr, ty: &Type, span: Span) -> Expr {
+    match ty {
+        _ if derive_is_primitive(ty) => value,
+        Type::Str => {
+            let len = derive_method(value.clone(), "len", Vec::new(), span);
+            derive_method(
+                value,
+                "slice",
+                vec![derive_ex(ExprKind::Int(0), span), len],
+                span,
+            )
+        }
+        Type::List(inner) => {
+            // { var $out = []; var $i = 0;
+            //   while $i < value.len() {
+            //     $out.push(clone(value[$i])); $i += 1; }
+            //   $out }
+            let elem = derive_clone_value(
+                derive_ex(
+                    ExprKind::Index(Box::new(value.clone()), Box::new(derive_name("$i", span))),
+                    span,
+                ),
+                inner,
+                span,
+            );
+            derive_ex(
+                ExprKind::Block(Block {
+                    stmts: vec![
+                        Stmt::Let {
+                            name: "$out".into(),
+                            span,
+                            mutable: true,
+                            ty: Some(derive_type_expr(ty, span)),
+                            value: derive_ex(ExprKind::ListLit(Vec::new()), span),
+                        },
+                        Stmt::Let {
+                            name: "$i".into(),
+                            span,
+                            mutable: true,
+                            ty: None,
+                            value: derive_ex(ExprKind::Int(0), span),
+                        },
+                        Stmt::While {
+                            is_loop: false,
+                            invariants: Vec::new(),
+                            variant: None,
+                            label: None,
+                            span,
+                            cond: derive_ex(
+                                ExprKind::Binary(
+                                    BinOp::Lt,
+                                    Box::new(derive_name("$i", span)),
+                                    Box::new(derive_method(value, "len", Vec::new(), span)),
+                                ),
+                                span,
+                            ),
+                            body: Block {
+                                stmts: vec![
+                                    Stmt::Expr(derive_method(
+                                        derive_name("$out", span),
+                                        "push",
+                                        vec![elem],
+                                        span,
+                                    )),
+                                    Stmt::Assign {
+                                        place: derive_name("$i", span),
+                                        value: derive_ex(
+                                            ExprKind::Binary(
+                                                BinOp::Add,
+                                                Box::new(derive_name("$i", span)),
+                                                Box::new(derive_ex(ExprKind::Int(1), span)),
+                                            ),
+                                            span,
+                                        ),
+                                        span,
+                                        compound: None,
+                                    },
+                                ],
+                                tail: None,
+                                span,
+                            },
+                        },
+                    ],
+                    tail: Some(Box::new(derive_name("$out", span))),
+                    span,
+                }),
+                span,
+            )
+        }
+        Type::Option(inner) => {
+            let some = derive_ex(
+                ExprKind::Call(
+                    Box::new(derive_ex(
+                        ExprKind::Qualified(vec!["Option".into(), "Some".into()]),
+                        span,
+                    )),
+                    vec![derive_clone_value(derive_name("$v", span), inner, span)],
+                ),
+                span,
+            );
+            derive_ex(
+                ExprKind::Match(
+                    Box::new(value),
+                    vec![
+                        Arm {
+                            pattern: Pattern::Variant("Some".into(), vec!["$v".into()]),
+                            guard: None,
+                            body: ArmBody::Expr(some),
+                            span,
+                        },
+                        Arm {
+                            pattern: Pattern::Variant("None".into(), Vec::new()),
+                            guard: None,
+                            body: ArmBody::Expr(derive_ex(
+                                ExprKind::Qualified(vec!["Option".into(), "None".into()]),
+                                span,
+                            )),
+                            span,
+                        },
+                    ],
+                ),
+                span,
+            )
+        }
+        Type::Result(ok, err) => {
+            let ok_arm = derive_ex(
+                ExprKind::Call(
+                    Box::new(derive_ex(
+                        ExprKind::Qualified(vec!["Result".into(), "Ok".into()]),
+                        span,
+                    )),
+                    vec![derive_clone_value(derive_name("$v", span), ok, span)],
+                ),
+                span,
+            );
+            let err_arm = derive_ex(
+                ExprKind::Call(
+                    Box::new(derive_ex(
+                        ExprKind::Qualified(vec!["Result".into(), "Err".into()]),
+                        span,
+                    )),
+                    vec![derive_clone_value(derive_name("$e", span), err, span)],
+                ),
+                span,
+            );
+            derive_ex(
+                ExprKind::Match(
+                    Box::new(value),
+                    vec![
+                        Arm {
+                            pattern: Pattern::Variant("Ok".into(), vec!["$v".into()]),
+                            guard: None,
+                            body: ArmBody::Expr(ok_arm),
+                            span,
+                        },
+                        Arm {
+                            pattern: Pattern::Variant("Err".into(), vec!["$e".into()]),
+                            guard: None,
+                            body: ArmBody::Expr(err_arm),
+                            span,
+                        },
+                    ],
+                ),
+                span,
+            )
+        }
+        Type::Tuple(elems) => {
+            let items: Vec<Expr> = elems
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    derive_clone_value(
+                        derive_ex(
+                            ExprKind::Field(Box::new(value.clone()), i.to_string()),
+                            span,
+                        ),
+                        t,
+                        span,
+                    )
+                })
+                .collect();
+            derive_ex(ExprKind::TupleLit(items), span)
+        }
+        // Named class/struct/enum, generic instance, or a type
+        // parameter bounded by `Clone`: the `clone` method.
+        _ => derive_method(value, "clone", Vec::new(), span),
+    }
+}
+
+fn derive_eq_value(a: Expr, b: Expr, ty: &Type, span: Span) -> Expr {
+    match ty {
+        _ if derive_is_primitive(ty) || matches!(ty, Type::Str) => {
+            derive_ex(ExprKind::Binary(BinOp::Eq, Box::new(a), Box::new(b)), span)
+        }
+        Type::List(inner) => {
+            // a.len() == b.len() && every element eq (index
+            // loop; elements are compared, never moved out
+            // when Copy, cloned-by-eq otherwise via `eq`).
+            let elem_eq = derive_eq_value(
+                derive_ex(
+                    ExprKind::Index(Box::new(a.clone()), Box::new(derive_name("$i", span))),
+                    span,
+                ),
+                derive_ex(
+                    ExprKind::Index(Box::new(b.clone()), Box::new(derive_name("$i", span))),
+                    span,
+                ),
+                inner,
+                span,
+            );
+            derive_ex(
+                ExprKind::Block(Block {
+                    stmts: vec![
+                        Stmt::Let {
+                            name: "$eq".into(),
+                            span,
+                            mutable: true,
+                            ty: None,
+                            value: derive_ex(
+                                ExprKind::Binary(
+                                    BinOp::Eq,
+                                    Box::new(derive_method(a.clone(), "len", Vec::new(), span)),
+                                    Box::new(derive_method(b.clone(), "len", Vec::new(), span)),
+                                ),
+                                span,
+                            ),
+                        },
+                        Stmt::Let {
+                            name: "$i".into(),
+                            span,
+                            mutable: true,
+                            ty: None,
+                            value: derive_ex(ExprKind::Int(0), span),
+                        },
+                        Stmt::While {
+                            is_loop: false,
+                            invariants: Vec::new(),
+                            variant: None,
+                            label: None,
+                            span,
+                            cond: derive_ex(
+                                ExprKind::Binary(
+                                    BinOp::And,
+                                    Box::new(derive_name("$eq", span)),
+                                    Box::new(derive_ex(
+                                        ExprKind::Binary(
+                                            BinOp::Lt,
+                                            Box::new(derive_name("$i", span)),
+                                            Box::new(derive_method(a, "len", Vec::new(), span)),
+                                        ),
+                                        span,
+                                    )),
+                                ),
+                                span,
+                            ),
+                            body: Block {
+                                stmts: vec![
+                                    Stmt::Assign {
+                                        place: derive_name("$eq", span),
+                                        value: elem_eq,
+                                        span,
+                                        compound: None,
+                                    },
+                                    Stmt::Assign {
+                                        place: derive_name("$i", span),
+                                        value: derive_ex(
+                                            ExprKind::Binary(
+                                                BinOp::Add,
+                                                Box::new(derive_name("$i", span)),
+                                                Box::new(derive_ex(ExprKind::Int(1), span)),
+                                            ),
+                                            span,
+                                        ),
+                                        span,
+                                        compound: None,
+                                    },
+                                ],
+                                tail: None,
+                                span,
+                            },
+                        },
+                    ],
+                    tail: Some(Box::new(derive_name("$eq", span))),
+                    span,
+                }),
+                span,
+            )
+        }
+        Type::Option(inner) => {
+            let some_arm = derive_ex(
+                ExprKind::Match(
+                    Box::new(b.clone()),
+                    vec![
+                        Arm {
+                            pattern: Pattern::Variant("Some".into(), vec!["$b".into()]),
+                            guard: None,
+                            body: ArmBody::Expr(derive_eq_value(
+                                derive_name("$a", span),
+                                derive_name("$b", span),
+                                inner,
+                                span,
+                            )),
+                            span,
+                        },
+                        Arm {
+                            pattern: Pattern::Wildcard,
+                            guard: None,
+                            body: ArmBody::Expr(derive_ex(ExprKind::Bool(false), span)),
+                            span,
+                        },
+                    ],
+                ),
+                span,
+            );
+            let none_arm = derive_ex(
+                ExprKind::Match(
+                    Box::new(b),
+                    vec![
+                        Arm {
+                            pattern: Pattern::Variant("None".into(), Vec::new()),
+                            guard: None,
+                            body: ArmBody::Expr(derive_ex(ExprKind::Bool(true), span)),
+                            span,
+                        },
+                        Arm {
+                            pattern: Pattern::Wildcard,
+                            guard: None,
+                            body: ArmBody::Expr(derive_ex(ExprKind::Bool(false), span)),
+                            span,
+                        },
+                    ],
+                ),
+                span,
+            );
+            derive_ex(
+                ExprKind::Match(
+                    Box::new(a),
+                    vec![
+                        Arm {
+                            pattern: Pattern::Variant("Some".into(), vec!["$a".into()]),
+                            guard: None,
+                            body: ArmBody::Expr(some_arm),
+                            span,
+                        },
+                        Arm {
+                            pattern: Pattern::Variant("None".into(), Vec::new()),
+                            guard: None,
+                            body: ArmBody::Expr(none_arm),
+                            span,
+                        },
+                    ],
+                ),
+                span,
+            )
+        }
+        Type::Tuple(elems) => {
+            let mut body = derive_ex(ExprKind::Bool(true), span);
+            for (i, t) in elems.iter().enumerate() {
+                let cmp = derive_eq_value(
+                    derive_ex(ExprKind::Field(Box::new(a.clone()), i.to_string()), span),
+                    derive_ex(ExprKind::Field(Box::new(b.clone()), i.to_string()), span),
+                    t,
+                    span,
+                );
+                body = derive_ex(
+                    ExprKind::Binary(BinOp::And, Box::new(body), Box::new(cmp)),
+                    span,
+                );
+            }
+            body
+        }
+        _ => derive_method(a, "eq", vec![derive_ref(b, span)], span),
+    }
+}
+
+fn derive_debug_value(value: Expr, ty: &Type, span: Span) -> Expr {
+    match ty {
+        _ if derive_is_primitive(ty) || matches!(ty, Type::Str) => {
+            derive_call("to_string", vec![value], span)
+        }
+        Type::List(inner) => {
+            let elem = derive_debug_value(
+                derive_ex(
+                    ExprKind::Index(Box::new(value.clone()), Box::new(derive_name("$i", span))),
+                    span,
+                ),
+                inner,
+                span,
+            );
+            derive_ex(
+                ExprKind::Block(Block {
+                    stmts: vec![
+                        Stmt::Let {
+                            name: "$out".into(),
+                            span,
+                            mutable: true,
+                            ty: None,
+                            value: derive_ex(ExprKind::Str("[".into()), span),
+                        },
+                        Stmt::Let {
+                            name: "$i".into(),
+                            span,
+                            mutable: true,
+                            ty: None,
+                            value: derive_ex(ExprKind::Int(0), span),
+                        },
+                        Stmt::While {
+                            is_loop: false,
+                            invariants: Vec::new(),
+                            variant: None,
+                            label: None,
+                            span,
+                            cond: derive_ex(
+                                ExprKind::Binary(
+                                    BinOp::Lt,
+                                    Box::new(derive_name("$i", span)),
+                                    Box::new(derive_method(value, "len", Vec::new(), span)),
+                                ),
+                                span,
+                            ),
+                            body: Block {
+                                stmts: vec![
+                                    Stmt::If {
+                                        cond: derive_ex(
+                                            ExprKind::Binary(
+                                                BinOp::Gt,
+                                                Box::new(derive_name("$i", span)),
+                                                Box::new(derive_ex(ExprKind::Int(0), span)),
+                                            ),
+                                            span,
+                                        ),
+                                        then: Block {
+                                            stmts: vec![Stmt::Assign {
+                                                place: derive_name("$out", span),
+                                                value: derive_ex(
+                                                    ExprKind::Binary(
+                                                        BinOp::Add,
+                                                        Box::new(derive_name("$out", span)),
+                                                        Box::new(derive_ex(
+                                                            ExprKind::Str(", ".into()),
+                                                            span,
+                                                        )),
+                                                    ),
+                                                    span,
+                                                ),
+                                                span,
+                                                compound: None,
+                                            }],
+                                            tail: None,
+                                            span,
+                                        },
+                                        els: None,
+                                        span,
+                                    },
+                                    Stmt::Assign {
+                                        place: derive_name("$out", span),
+                                        value: derive_ex(
+                                            ExprKind::Binary(
+                                                BinOp::Add,
+                                                Box::new(derive_name("$out", span)),
+                                                Box::new(elem),
+                                            ),
+                                            span,
+                                        ),
+                                        span,
+                                        compound: None,
+                                    },
+                                    Stmt::Assign {
+                                        place: derive_name("$i", span),
+                                        value: derive_ex(
+                                            ExprKind::Binary(
+                                                BinOp::Add,
+                                                Box::new(derive_name("$i", span)),
+                                                Box::new(derive_ex(ExprKind::Int(1), span)),
+                                            ),
+                                            span,
+                                        ),
+                                        span,
+                                        compound: None,
+                                    },
+                                ],
+                                tail: None,
+                                span,
+                            },
+                        },
+                    ],
+                    tail: Some(Box::new(derive_ex(
+                        ExprKind::Binary(
+                            BinOp::Add,
+                            Box::new(derive_name("$out", span)),
+                            Box::new(derive_ex(ExprKind::Str("]".into()), span)),
+                        ),
+                        span,
+                    ))),
+                    span,
+                }),
+                span,
+            )
+        }
+        Type::Option(inner) => {
+            let some = derive_ex(
+                ExprKind::Binary(
+                    BinOp::Add,
+                    Box::new(derive_ex(
+                        ExprKind::Binary(
+                            BinOp::Add,
+                            Box::new(derive_ex(ExprKind::Str("Some(".into()), span)),
+                            Box::new(derive_debug_value(derive_name("$v", span), inner, span)),
+                        ),
+                        span,
+                    )),
+                    Box::new(derive_ex(ExprKind::Str(")".into()), span)),
+                ),
+                span,
+            );
+            derive_ex(
+                ExprKind::Match(
+                    Box::new(value),
+                    vec![
+                        Arm {
+                            pattern: Pattern::Variant("Some".into(), vec!["$v".into()]),
+                            guard: None,
+                            body: ArmBody::Expr(some),
+                            span,
+                        },
+                        Arm {
+                            pattern: Pattern::Variant("None".into(), Vec::new()),
+                            guard: None,
+                            body: ArmBody::Expr(derive_ex(ExprKind::Str("None".into()), span)),
+                            span,
+                        },
+                    ],
+                ),
+                span,
+            )
+        }
+        _ => derive_method(value, "debug", Vec::new(), span),
+    }
+}
+
+fn derive_default_value(ty: &Type, span: Span) -> Expr {
+    match ty {
+        Type::Bool => derive_ex(ExprKind::Bool(false), span),
+        Type::Int => derive_ex(ExprKind::Int(0), span),
+        Type::Int8 => derive_ex(ExprKind::Num(NumValue::Int8(0)), span),
+        Type::Int16 => derive_ex(ExprKind::Num(NumValue::Int16(0)), span),
+        Type::Int32 => derive_ex(ExprKind::Num(NumValue::Int32(0)), span),
+        Type::Byte => derive_ex(ExprKind::Num(NumValue::Byte(0)), span),
+        Type::UInt16 => derive_ex(ExprKind::Num(NumValue::UInt16(0)), span),
+        Type::UInt32 => derive_ex(ExprKind::Num(NumValue::UInt32(0)), span),
+        Type::UInt64 => derive_ex(ExprKind::Num(NumValue::UInt64(0)), span),
+        Type::Float => derive_ex(ExprKind::Float(0.0), span),
+        Type::Float32 => derive_ex(ExprKind::Num(NumValue::Float32(0.0)), span),
+        Type::Char => derive_ex(ExprKind::Num(NumValue::Char('\0')), span),
+        Type::Str => derive_ex(ExprKind::Str(String::new()), span),
+        Type::Unit => derive_ex(ExprKind::TupleLit(Vec::new()), span),
+        Type::List(_) => derive_ex(ExprKind::ListLit(Vec::new()), span),
+        Type::Option(_) => derive_ex(
+            ExprKind::Qualified(vec!["Option".into(), "None".into()]),
+            span,
+        ),
+        Type::Tuple(elems) => derive_ex(
+            ExprKind::TupleLit(
+                elems
+                    .iter()
+                    .map(|t| derive_default_value(t, span))
+                    .collect(),
+            ),
+            span,
+        ),
+        Type::Named(n) => {
+            let base = Checker::base_owner_name(n);
+            derive_ex(
+                ExprKind::Call(
+                    Box::new(derive_ex(
+                        ExprKind::Qualified(vec![base, "default".into()]),
+                        span,
+                    )),
+                    Vec::new(),
+                ),
+                span,
+            )
+        }
+        Type::Param(n) => derive_ex(
+            ExprKind::Call(
+                Box::new(derive_ex(
+                    ExprKind::Qualified(vec![n.clone(), "default".into()]),
+                    span,
+                )),
+                Vec::new(),
+            ),
+            span,
+        ),
+        _ => derive_ex(ExprKind::Int(0), span),
+    }
+}
+
+fn derive_encode_value(value: Expr, ty: &Type, span: Span) -> Expr {
+    match ty {
+        Type::Int => derive_call("data_encode_int", vec![value], span),
+        Type::UInt64 => derive_call("data_encode_uint64", vec![value], span),
+        Type::Int8 | Type::Int16 | Type::Int32 | Type::Byte | Type::UInt16 | Type::UInt32 => {
+            derive_call(
+                "data_encode_int",
+                vec![derive_call("toInt", vec![value], span)],
+                span,
+            )
+        }
+        Type::Float => derive_call("data_encode_float", vec![value], span),
+        Type::Float32 => derive_call(
+            "data_encode_float",
+            vec![derive_call("toFloat", vec![value], span)],
+            span,
+        ),
+        Type::Bool => derive_call("data_encode_bool", vec![value], span),
+        Type::Str => derive_call("data_encode_string", vec![value], span),
+        Type::Char => derive_call("data_encode_char", vec![value], span),
+        Type::Unit => derive_ok(
+            derive_call("json_null", Vec::new(), span),
+            &Type::Named("Json".into()),
+            span,
+        ),
+        Type::Option(inner) => {
+            let some = derive_encode_value(derive_name("$v", span), inner, span);
+            derive_ex(
+                ExprKind::Match(
+                    Box::new(value),
+                    vec![
+                        Arm {
+                            pattern: Pattern::Variant("Some".into(), vec!["$v".into()]),
+                            guard: None,
+                            body: ArmBody::Expr(some),
+                            span,
+                        },
+                        Arm {
+                            pattern: Pattern::Variant("None".into(), Vec::new()),
+                            guard: None,
+                            body: ArmBody::Expr(derive_ok(
+                                derive_call("json_null", Vec::new(), span),
+                                &Type::Named("Json".into()),
+                                span,
+                            )),
+                            span,
+                        },
+                    ],
+                ),
+                span,
+            )
+        }
+        Type::List(inner) => {
+            // Pop from the end (elements cannot be moved out
+            // by indexing), then reverse back into order —
+            // the parser struct derive's shape.
+            let elem = derive_encode_value(derive_name("$elem", span), inner, span);
+            derive_ex(
+                ExprKind::Block(Block {
+                    stmts: vec![
+                        Stmt::Let {
+                            name: "$list".into(),
+                            span,
+                            mutable: true,
+                            ty: None,
+                            value,
+                        },
+                        Stmt::Let {
+                            name: "$arr".into(),
+                            span,
+                            mutable: true,
+                            ty: None,
+                            value: derive_call("json_array", Vec::new(), span),
+                        },
+                        Stmt::While {
+                            is_loop: false,
+                            invariants: Vec::new(),
+                            variant: None,
+                            label: None,
+                            span,
+                            cond: derive_ex(
+                                ExprKind::Binary(
+                                    BinOp::Gt,
+                                    Box::new(derive_method(
+                                        derive_name("$list", span),
+                                        "len",
+                                        Vec::new(),
+                                        span,
+                                    )),
+                                    Box::new(derive_ex(ExprKind::Int(0), span)),
+                                ),
+                                span,
+                            ),
+                            body: Block {
+                                stmts: vec![Stmt::Expr(derive_ex(
+                                    ExprKind::Match(
+                                        Box::new(derive_method(
+                                            derive_name("$list", span),
+                                            "pop",
+                                            Vec::new(),
+                                            span,
+                                        )),
+                                        vec![
+                                            Arm {
+                                                pattern: Pattern::Variant(
+                                                    "Some".into(),
+                                                    vec!["$elem".into()],
+                                                ),
+                                                guard: None,
+                                                body: ArmBody::Block(Block {
+                                                    stmts: vec![Stmt::Expr(derive_call(
+                                                        "json_array_push",
+                                                        vec![
+                                                            derive_ex(
+                                                                ExprKind::Unary(
+                                                                    UnOp::RefMut,
+                                                                    Box::new(derive_name(
+                                                                        "$arr", span,
+                                                                    )),
+                                                                ),
+                                                                span,
+                                                            ),
+                                                            derive_ex(
+                                                                ExprKind::Try(Box::new(elem)),
+                                                                span,
+                                                            ),
+                                                        ],
+                                                        span,
+                                                    ))],
+                                                    tail: None,
+                                                    span,
+                                                }),
+                                                span,
+                                            },
+                                            Arm {
+                                                pattern: Pattern::Variant(
+                                                    "None".into(),
+                                                    Vec::new(),
+                                                ),
+                                                guard: None,
+                                                body: ArmBody::Block(Block {
+                                                    stmts: Vec::new(),
+                                                    tail: None,
+                                                    span,
+                                                }),
+                                                span,
+                                            },
+                                        ],
+                                    ),
+                                    span,
+                                ))],
+                                tail: None,
+                                span,
+                            },
+                        },
+                    ],
+                    tail: Some(Box::new(derive_ok(
+                        derive_call(
+                            "data_json_array_reversed",
+                            vec![derive_name("$arr", span)],
+                            span,
+                        ),
+                        &Type::Named("Json".into()),
+                        span,
+                    ))),
+                    span,
+                }),
+                span,
+            )
+        }
+        _ => derive_method(value, "data_encode", Vec::new(), span),
+    }
+}
+
+fn derive_decode_value(value: Expr, ty: &Type, span: Span) -> Expr {
+    // `value` is a `Json` (owned); helpers take `&Json`.
+    match ty {
+        Type::Int => derive_call("data_decode_int", vec![derive_ref(value, span)], span),
+        Type::UInt64 => derive_call("data_decode_uint64", vec![derive_ref(value, span)], span),
+        Type::Float => derive_call("data_decode_float", vec![derive_ref(value, span)], span),
+        Type::Float32 => derive_call("data_decode_float32", vec![derive_ref(value, span)], span),
+        Type::Bool => derive_call("data_decode_bool", vec![derive_ref(value, span)], span),
+        Type::Str => derive_call("data_decode_string", vec![derive_ref(value, span)], span),
+        Type::Char => derive_call("data_decode_char", vec![derive_ref(value, span)], span),
+        Type::Int8 | Type::Int16 | Type::Int32 | Type::Byte | Type::UInt16 | Type::UInt32 => {
+            let (lo, hi) = ty.int_range().unwrap_or((0, 0));
+            let conv = match ty {
+                Type::Int8 => "toInt8",
+                Type::Int16 => "toInt16",
+                Type::Int32 => "toInt32",
+                Type::Byte => "toByte",
+                Type::UInt16 => "toUInt16",
+                _ => "toUInt32",
+            };
+            derive_ok(
+                derive_call(
+                    conv,
+                    vec![derive_ex(
+                        ExprKind::Try(Box::new(derive_call(
+                            "data_decode_int_range",
+                            vec![
+                                derive_ref(value, span),
+                                derive_ex(ExprKind::Int(lo as i64), span),
+                                derive_ex(ExprKind::Int(hi as i64), span),
+                            ],
+                            span,
+                        ))),
+                        span,
+                    )],
+                    span,
+                ),
+                ty,
+                span,
+            )
+        }
+        Type::Unit => derive_ex(
+            ExprKind::Block(Block {
+                stmts: vec![Stmt::Expr(derive_ex(
+                    ExprKind::Try(Box::new(derive_call(
+                        "data_decode_unit",
+                        vec![derive_ref(value, span)],
+                        span,
+                    ))),
+                    span,
+                ))],
+                tail: Some(Box::new(derive_ok(
+                    derive_ex(ExprKind::TupleLit(Vec::new()), span),
+                    ty,
+                    span,
+                ))),
+                span,
+            }),
+            span,
+        ),
+        Type::Option(inner) => {
+            // null -> None, anything else decodes as inner.
+            derive_ex(
+                ExprKind::If(
+                    Box::new(derive_call(
+                        "json_is_null",
+                        vec![derive_ref(value.clone(), span)],
+                        span,
+                    )),
+                    Block {
+                        stmts: Vec::new(),
+                        tail: Some(Box::new(derive_ok(
+                            derive_ex(
+                                ExprKind::Qualified(vec!["Option".into(), "None".into()]),
+                                span,
+                            ),
+                            ty,
+                            span,
+                        ))),
+                        span,
+                    },
+                    Block {
+                        stmts: Vec::new(),
+                        tail: Some(Box::new(derive_ok(
+                            derive_ex(
+                                ExprKind::Call(
+                                    Box::new(derive_ex(
+                                        ExprKind::Qualified(vec!["Option".into(), "Some".into()]),
+                                        span,
+                                    )),
+                                    vec![derive_ex(
+                                        ExprKind::Try(Box::new(derive_decode_value(
+                                            value, inner, span,
+                                        ))),
+                                        span,
+                                    )],
+                                ),
+                                span,
+                            ),
+                            ty,
+                            span,
+                        ))),
+                        span,
+                    },
+                ),
+                span,
+            )
+        }
+        Type::List(inner) => {
+            let elem = derive_decode_value(derive_name("$elem", span), inner, span);
+            derive_ex(
+                ExprKind::Block(Block {
+                    stmts: vec![
+                        Stmt::Expr(derive_ex(
+                            ExprKind::Try(Box::new(derive_call(
+                                "data_array_check",
+                                vec![
+                                    derive_ref(value.clone(), span),
+                                    derive_ref(derive_ex(ExprKind::Str("List".into()), span), span),
+                                ],
+                                span,
+                            ))),
+                            span,
+                        )),
+                        Stmt::Let {
+                            name: "$out".into(),
+                            span,
+                            mutable: true,
+                            ty: Some(derive_type_expr(ty, span)),
+                            value: derive_ex(ExprKind::ListLit(Vec::new()), span),
+                        },
+                        Stmt::Let {
+                            name: "$i".into(),
+                            span,
+                            mutable: true,
+                            ty: None,
+                            value: derive_ex(ExprKind::Int(0), span),
+                        },
+                        Stmt::While {
+                            is_loop: false,
+                            invariants: Vec::new(),
+                            variant: None,
+                            label: None,
+                            span,
+                            cond: derive_ex(
+                                ExprKind::Binary(
+                                    BinOp::Lt,
+                                    Box::new(derive_name("$i", span)),
+                                    Box::new(derive_method(
+                                        derive_ex(
+                                            ExprKind::Field(
+                                                Box::new(value.clone()),
+                                                "items".into(),
+                                            ),
+                                            span,
+                                        ),
+                                        "len",
+                                        Vec::new(),
+                                        span,
+                                    )),
+                                ),
+                                span,
+                            ),
+                            body: Block {
+                                stmts: vec![
+                                    Stmt::Let {
+                                        name: "$elem".into(),
+                                        span,
+                                        mutable: false,
+                                        ty: None,
+                                        value: derive_call(
+                                            "json_clone",
+                                            vec![derive_ref(
+                                                derive_ex(
+                                                    ExprKind::Index(
+                                                        Box::new(derive_ex(
+                                                            ExprKind::Field(
+                                                                Box::new(value.clone()),
+                                                                "items".into(),
+                                                            ),
+                                                            span,
+                                                        )),
+                                                        Box::new(derive_name("$i", span)),
+                                                    ),
+                                                    span,
+                                                ),
+                                                span,
+                                            )],
+                                            span,
+                                        ),
+                                    },
+                                    Stmt::Expr(derive_method(
+                                        derive_name("$out", span),
+                                        "push",
+                                        vec![derive_ex(ExprKind::Try(Box::new(elem)), span)],
+                                        span,
+                                    )),
+                                    Stmt::Assign {
+                                        place: derive_name("$i", span),
+                                        value: derive_ex(
+                                            ExprKind::Binary(
+                                                BinOp::Add,
+                                                Box::new(derive_name("$i", span)),
+                                                Box::new(derive_ex(ExprKind::Int(1), span)),
+                                            ),
+                                            span,
+                                        ),
+                                        span,
+                                        compound: None,
+                                    },
+                                ],
+                                tail: None,
+                                span,
+                            },
+                        },
+                    ],
+                    tail: Some(Box::new(derive_ok(derive_name("$out", span), ty, span))),
+                    span,
+                }),
+                span,
+            )
+        }
+        Type::Named(n) => {
+            let base = Checker::base_owner_name(n);
+            derive_ex(
+                ExprKind::Call(
+                    Box::new(derive_ex(
+                        ExprKind::Qualified(vec![base, "data_decode".into()]),
+                        span,
+                    )),
+                    vec![derive_ref(value, span)],
+                ),
+                span,
+            )
+        }
+        Type::Param(n) => derive_ex(
+            ExprKind::Call(
+                Box::new(derive_ex(
+                    ExprKind::Qualified(vec![n.clone(), "data_decode".into()]),
+                    span,
+                )),
+                vec![derive_ref(value, span)],
+            ),
+            span,
+        ),
+        _ => derive_call("data_decode_int", vec![derive_ref(value, span)], span),
+    }
+}
+
+fn derive_schema_expr(ty: &Type, prefix: &str, span: Span) -> Expr {
+    match ty {
+        Type::Bool => derive_call("data_schema_bool", Vec::new(), span),
+        Type::Float | Type::Float32 => derive_call("data_schema_float", Vec::new(), span),
+        Type::Str | Type::Char => derive_call("data_schema_string", Vec::new(), span),
+        Type::Unit => derive_call("data_schema_null", Vec::new(), span),
+        _ if ty.is_integer() => derive_call("data_schema_int", Vec::new(), span),
+        Type::List(inner) => derive_call(
+            "data_schema_array",
+            vec![derive_schema_expr(inner, prefix, span)],
+            span,
+        ),
+        Type::Option(inner) => derive_call(
+            "data_schema_option",
+            vec![derive_schema_expr(inner, prefix, span)],
+            span,
+        ),
+        Type::Named(n) => {
+            let base = Checker::base_owner_name(n);
+            derive_ex(
+                ExprKind::Call(
+                    Box::new(derive_ex(
+                        ExprKind::Qualified(vec![base, format!("data_{prefix}_schema")]),
+                        span,
+                    )),
+                    Vec::new(),
+                ),
+                span,
+            )
+        }
+        _ => derive_call("data_schema_any", Vec::new(), span),
+    }
+}
+
+fn derive_schema_methods(
+    display: &str,
+    prefix: &str,
+    fields: &[ClassFieldInfo],
+    span: Span,
+) -> Vec<FnDecl> {
+    let named = |n: &str| TypeExpr::Named(n.into(), span);
+    let mk = |name: String, ret: TypeExpr, body: Expr| FnDecl {
+        annotations: Vec::new(),
+        defaults: Vec::new(),
+        variadic: false,
+        is_pure: false,
+        is_inline: false,
+        is_noinline: false,
+        is_tailrec: false,
+        is_static: false,
+        requires: Vec::new(),
+        ensures: Vec::new(),
+        generator: GeneratorKind::None,
+        vis: None,
+        is_final: false,
+        is_override: false,
+        name,
+        is_async: false,
+        span,
+        type_params: Vec::new(),
+        params: Vec::new(),
+        ret,
+        body: Block {
+            stmts: Vec::new(),
+            tail: Some(Box::new(body)),
+            span,
+        },
+    };
+    let mut schema = derive_call(
+        "data_schema_object",
+        vec![
+            derive_ref(derive_ex(ExprKind::Str(display.to_string()), span), span),
+            derive_ex(ExprKind::Int(1), span),
+        ],
+        span,
+    );
+    for f in fields {
+        schema = derive_call(
+            "data_schema_field",
+            vec![
+                derive_ref(schema, span),
+                derive_ref(derive_ex(ExprKind::Str(f.name.clone()), span), span),
+                derive_schema_expr(&f.ty, prefix, span),
+                derive_ex(ExprKind::Bool(!matches!(f.ty, Type::Option(_))), span),
+            ],
+            span,
+        );
+    }
+    vec![
+        mk(
+            format!("data_{prefix}_name"),
+            named("String"),
+            derive_ex(ExprKind::Str(display.to_string()), span),
+        ),
+        mk(
+            format!("data_{prefix}_version"),
+            named("Int"),
+            derive_ex(ExprKind::Int(1), span),
+        ),
+        mk(format!("data_{prefix}_schema"), named("DataSchema"), schema),
+    ]
 }
 
 #[cfg(test)]
