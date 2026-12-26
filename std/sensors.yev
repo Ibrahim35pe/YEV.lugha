@@ -3018,3 +3018,247 @@ fn sens_dominant_frequency_millihz(samples: &List<Float>,
     return best * sample_rate_hz * 1000
         / (samples.len());
 }
+
+// ---------- closure16: Android TYPE ids + fusion ----------
+// Real android.hardware.Sensor.TYPE_* values for the
+// SENS_TYPE_* vocabulary above (they differ: gyroscope is
+// 4, magnetometer 2, step counter 19, ...). -1 unknown.
+fn sens16_android_type_id(sens_type: Int) -> Int {
+    if sens_type == SENS_TYPE_ACCELEROMETER { return 1; }
+    if sens_type == SENS_TYPE_MAGNETOMETER { return 2; }
+    if sens_type == SENS_TYPE_GYROSCOPE { return 4; }
+    if sens_type == SENS_TYPE_LIGHT { return 5; }
+    if sens_type == SENS_TYPE_BAROMETER { return 6; }
+    if sens_type == SENS_TYPE_PROXIMITY { return 8; }
+    if sens_type == SENS_TYPE_GRAVITY { return 9; }
+    if sens_type == SENS_TYPE_LINEAR_ACCEL { return 10; }
+    if sens_type == SENS_TYPE_ROTATION { return 11; }
+    if sens_type == SENS_TYPE_HUMIDITY { return 12; }
+    if sens_type == SENS_TYPE_TEMPERATURE { return 13; }
+    if sens_type == SENS_TYPE_MAG_UNCALIBRATED {
+        return 14;
+    }
+    if sens_type == SENS_TYPE_GAME_ROTATION { return 15; }
+    if sens_type == SENS_TYPE_GYRO_UNCALIBRATED {
+        return 16;
+    }
+    if sens_type == SENS_TYPE_SIGNIFICANT_MOTION {
+        return 17;
+    }
+    if sens_type == SENS_TYPE_STEP_DETECTOR { return 18; }
+    if sens_type == SENS_TYPE_STEP_COUNTER { return 19; }
+    if sens_type == SENS_TYPE_GEOMAGNETIC_ROTATION {
+        return 20;
+    }
+    if sens_type == SENS_TYPE_HEART_RATE { return 21; }
+    if sens_type == SENS_TYPE_TILT_DETECTOR { return 22; }
+    if sens_type == SENS_TYPE_STATIONARY_DETECT {
+        return 29;
+    }
+    if sens_type == SENS_TYPE_MOTION_DETECT { return 30; }
+    if sens_type == SENS_TYPE_ACCEL_UNCALIBRATED {
+        return 35;
+    }
+    return 0 - 1;
+}
+// Complementary filter step for one tilt axis (degrees):
+// gyro integration trusted short-term, accelerometer
+// angle long-term. alpha in [0,1]; invalid inputs return
+// the previous angle unchanged rather than NaN.
+fn sens16_complementary_deg(prev_deg: Float,
+                            gyro_dps: Float, dt_ms: Int,
+                            accel_deg: Float,
+                            alpha_milli: Int) -> Float {
+    if dt_ms <= 0 || alpha_milli < 0 || alpha_milli > 1000 {
+        return prev_deg;
+    }
+    let alpha = toFloat(alpha_milli) / 1000.0;
+    let predicted = prev_deg
+        + gyro_dps * toFloat(dt_ms) / 1000.0;
+    return alpha * predicted
+        + (1.0 - alpha) * accel_deg;
+}
+
+// ---------- closure17: Android sampling delay +
+// FIFO batching decisions ----------
+// Batch 16 mapped the SENS_TYPE_* vocabulary to
+// Android Sensor.TYPE_* ids; the registration
+// parameters the adapter passes to
+// SensorManager.registerListener were the asymmetric
+// remainder: the SENSOR_DELAY_* presets as sampling
+// periods, clamping a requested period to what the
+// sensor can actually deliver (minDelay / maxDelay
+// from Sensor.getMinDelay/getMaxDelay), and the
+// maxReportLatency batching decision (how many
+// samples the hardware FIFO must hold, and whether
+// batching is possible at all for a sensor with no
+// FIFO -- maxReportLatency is then ignored by
+// Android and events arrive unbatched, which the
+// caller must know, not discover). Remainder stays
+// (2): hardware adapter + device proof only.
+
+const SENS17_DELAY_FASTEST: Int = 0;
+const SENS17_DELAY_GAME: Int = 1;
+const SENS17_DELAY_UI: Int = 2;
+const SENS17_DELAY_NORMAL: Int = 3;
+
+// SENSOR_DELAY_* preset -> sampling period in
+// microseconds (Android's nominal values: FASTEST
+// 0 = as fast as possible, GAME 20000, UI 60000,
+// NORMAL 200000). -1 for an unknown preset.
+fn sens17_android_delay_us(preset: Int) -> Int {
+    if preset == SENS17_DELAY_FASTEST { return 0; }
+    if preset == SENS17_DELAY_GAME { return 20000; }
+    if preset == SENS17_DELAY_UI { return 60000; }
+    if preset == SENS17_DELAY_NORMAL { return 200000; }
+    return 0 - 1;
+}
+// Effective period for a request against one sensor:
+// a request below min_delay_us is clamped up to it
+// (the sensor cannot go faster; 0 = FASTEST still
+// delivers at min delay), a request above
+// max_delay_us (when the sensor reports one, > 0)
+// is clamped down. Negative inputs are refused.
+fn sens17_effective_period_us(requested_us: Int,
+        min_delay_us: Int, max_delay_us: Int) -> Int {
+    if requested_us < 0 || min_delay_us < 0
+        || max_delay_us < 0 {
+        return 0 - 1;
+    }
+    var period = requested_us;
+    if period < min_delay_us {
+        period = min_delay_us;
+    }
+    if max_delay_us > 0 && period > max_delay_us {
+        period = max_delay_us;
+    }
+    return period;
+}
+// Samples the FIFO must hold for a report latency:
+// ceil(latency / period), at least 1. A period of 0
+// (FASTEST on a sensor reporting no min delay) cannot
+// be batched predictably: -1.
+fn sens17_fifo_samples_needed(period_us: Int,
+                              latency_us: Int) -> Int {
+    if period_us <= 0 || latency_us < 0 {
+        return 0 - 1;
+    }
+    if latency_us == 0 {
+        return 1;
+    }
+    return (latency_us + period_us - 1) / period_us;
+}
+// Batching decision: 2 = batched at the requested
+// latency, 1 = batched but latency clamped to what
+// the FIFO holds, 0 = unbatched (no FIFO: Android
+// ignores maxReportLatency), -1 = invalid input.
+fn sens17_batching_decision(period_us: Int,
+        latency_us: Int, fifo_capacity: Int) -> Int {
+    if period_us <= 0 || latency_us < 0
+        || fifo_capacity < 0 {
+        return 0 - 1;
+    }
+    if fifo_capacity == 0 {
+        return 0;
+    }
+    let needed = sens17_fifo_samples_needed(
+        period_us, latency_us);
+    if needed <= fifo_capacity {
+        return 2;
+    }
+    return 1;
+}
+// The latency actually achievable with this FIFO:
+// min(requested, capacity * period); 0 when there
+// is no FIFO (unbatched delivery).
+fn sens17_effective_latency_us(period_us: Int,
+        latency_us: Int, fifo_capacity: Int) -> Int {
+    if period_us <= 0 || latency_us < 0
+        || fifo_capacity < 0 {
+        return 0 - 1;
+    }
+    if fifo_capacity == 0 {
+        return 0;
+    }
+    let cap = fifo_capacity * period_us;
+    if latency_us > cap {
+        return cap;
+    }
+    return latency_us;
+}
+
+// ---------- closure18: reporting modes, wake-up
+// and flush decisions ----------
+// sensors stays (2): hardware adapter + device
+// proof only. Batch 17 closed delay presets and
+// FIFO batching arithmetic; the Android reporting
+// mode vocabulary (Sensor.REPORTING_MODE_*), when
+// a wake-up sensor is required, and when the
+// adapter must flush the FIFO close here.
+
+const SENS18_REPORTING_CONTINUOUS: Int = 0;
+const SENS18_REPORTING_ON_CHANGE: Int = 1;
+const SENS18_REPORTING_ONE_SHOT: Int = 2;
+const SENS18_REPORTING_SPECIAL_TRIGGER: Int = 3;
+
+// A registration is coherent when: mode is known;
+// one-shot/special-trigger never batch (latency
+// must be 0 -- Android delivers immediately and
+// unregisters); batched latency needs a FIFO;
+// wake-up is required for one-shot in background.
+fn sens18_registration_valid(mode: Int,
+        latency_us: Int, fifo_capacity: Int,
+        wake_up: Bool, background: Bool) -> Bool {
+    if mode < 0 || mode > 3 || latency_us < 0
+        || fifo_capacity < 0 {
+        return false;
+    }
+    if (mode == SENS18_REPORTING_ONE_SHOT
+            || mode == SENS18_REPORTING_SPECIAL_TRIGGER)
+        && latency_us != 0 {
+        return false;
+    }
+    if latency_us > 0 && fifo_capacity == 0 {
+        return false;
+    }
+    if background && mode == SENS18_REPORTING_ONE_SHOT
+        && !wake_up {
+        return false;
+    }
+    return true;
+}
+// Flush decision for a batched registration:
+// 2 = flush now (FIFO full or latency deadline
+// reached), 1 = keep batching, 0 = not batched
+// (nothing to flush), -1 invalid.
+fn sens18_flush_decision(pending: Int,
+        fifo_capacity: Int, elapsed_us: Int,
+        latency_us: Int) -> Int {
+    if pending < 0 || fifo_capacity < 0
+        || elapsed_us < 0 || latency_us < 0 {
+        return 0 - 1;
+    }
+    if fifo_capacity == 0 || latency_us == 0 {
+        return 0;
+    }
+    if pending >= fifo_capacity
+        || elapsed_us >= latency_us {
+        return 2;
+    }
+    return 1;
+}
+// Wake-up sensor required? Background delivery
+// with any batching, or a background one-shot,
+// needs the wake-up variant or events sit in the
+// FIFO while the AP sleeps. Foreground never does.
+fn sens18_wake_up_required(mode: Int,
+        latency_us: Int, background: Bool) -> Bool {
+    if !background {
+        return false;
+    }
+    if latency_us > 0 {
+        return true;
+    }
+    return mode == SENS18_REPORTING_ONE_SHOT
+        || mode == SENS18_REPORTING_SPECIAL_TRIGGER;
+}

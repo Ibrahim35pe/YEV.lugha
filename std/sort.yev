@@ -910,39 +910,42 @@ fn sort_binary_search_by<T>(xs: &List<T>, target: &T,
     };
 }
 
-// Float total order (Rust f64::total_cmp / IEEE 754 totalOrder,
-// with one language limit: YEV has no float bitcast, so the sign
-// of a NaN is not observable from YEV code and every NaN is
-// treated as +NaN): -inf < negative finite < -0.0 < +0.0 <
-// positive finite < +inf < NaN. Returns -1 / 0 / 1.
+// Float total order: IEEE 754 totalOrder (Rust
+// f64::total_cmp), including the NaN sign and payload,
+// observable since closure15 through the float_bits
+// builtin: -NaN < -inf < negative finite < -0.0 < +0.0 <
+// positive finite < +inf < +NaN, and NaNs of one sign order
+// by payload (reversed for negative NaNs, as totalOrder
+// specifies). Returns -1 / 0 / 1.
 fn sort_float_total_compare(a: Float, b: Float) -> Int {
-    let a_nan = a != a;
-    let b_nan = b != b;
-    if a_nan && b_nan {
+    let a_bits = float_bits(a);
+    let b_bits = float_bits(b);
+    if a_bits == b_bits {
         return 0;
     }
-    if a_nan {
-        return 1;
-    }
-    if b_nan {
+    let a_neg = a_bits < 0;
+    let b_neg = b_bits < 0;
+    if a_neg && !b_neg {
         return 0 - 1;
     }
-    if a < b {
-        return 0 - 1;
-    }
-    if a > b {
+    if b_neg && !a_neg {
         return 1;
     }
-    // Equal numerically: -0.0 sorts before +0.0.
-    let a_neg_zero = a == 0.0 && (1.0 / a) < 0.0;
-    let b_neg_zero = b == 0.0 && (1.0 / b) < 0.0;
-    if a_neg_zero && !b_neg_zero {
+    // Same sign: magnitude bits order the values, reversed
+    // for negatives.
+    let mask = 9223372036854775807;
+    let a_mag = a_bits & mask;
+    let b_mag = b_bits & mask;
+    if a_mag < b_mag {
+        if a_neg {
+            return 1;
+        }
         return 0 - 1;
     }
-    if b_neg_zero && !a_neg_zero {
-        return 1;
+    if a_neg {
+        return 0 - 1;
     }
-    return 0;
+    return 1;
 }
 // Stable O(n log n) float sort by total order (NaNs included,
 // unlike sort_floats which puts all NaNs last).
