@@ -466,7 +466,7 @@ struct Ctx {
     g_tp_off: List<Int>,
     g_tp_cnt: List<Int>,
     g_tp_name: List<String>,
-    g_tp_bound: List<Int>,
+    g_tp_bound: List<String>,
     g_poff: List<Int>,
     g_pcnt: List<Int>,
     g_ret: List<Int>,
@@ -2621,7 +2621,7 @@ fn meta_clear_pending(ctx: &mut Ctx) -> Unit {
 // "name:ARGS>RET;..." with I Int, S &String, B Bool,
 // L List<String>. Returns "ARGS>RET" or "".
 fn net_builtin_sig(name: &String) -> String {
-    let table: String = "tcp_connect:SI>I;tcp_listen:I>I;tcp_accept:I>I;tcp_send:IS>B;tcp_recv:I>S;tcp_close:I>B;udp_bind:I>I;udp_connect:ISI>B;udp_send:IS>B;udp_send_to:ISIS>B;udp_recv:I>S;udp_recv_from:I>S;udp_peer_host:I>S;udp_peer_port:I>I;udp_local_port:I>I;udp_close:I>B;tcp_set_timeout:II>B;udp_set_timeout:II>B;net_resolve:S>S;net_parse_ip:S>S;net_last_error:>I;net_error_string:I>S;net_hostname:>S;tcp_connect_timeout:SII>I;tcp_listen_addr:SI>I;tcp_listen6:I>I;tcp_accept_timeout:II>I;tcp_peer_host:I>S;tcp_peer_port:I>I;tcp_local_host:I>S;tcp_local_port:I>I;tcp_recv_n:II>S;tcp_shutdown:II>B;tcp_set_read_timeout:II>B;tcp_set_write_timeout:II>B;udp_set_read_timeout:II>B;udp_set_write_timeout:II>B;tcp_set_nodelay:IB>B;tcp_get_nodelay:I>I;tcp_set_keepalive:IB>B;tcp_get_keepalive:I>I;tcp_set_keepalive_params:IIII>B;udp_bind_addr:SI>I;udp_bind6:I>I;udp_bind_reuse_addr:SI>I;udp_local_host:I>S;udp_disconnect:I>B;udp_peek:I>S;udp_set_broadcast:IB>B;udp_get_broadcast:I>I;udp_set_ttl:II>B;udp_get_ttl:I>I;udp_set_multicast_ttl:II>B;udp_set_multicast_loop:IB>B;udp_join_multicast:IS>B;udp_leave_multicast:IS>B;sock_set_recv_buffer:II>B;sock_set_send_buffer:II>B;sock_get_recv_buffer:I>I;sock_get_send_buffer:I>I;sock_set_reuseaddr:IB>B;sock_get_reuseaddr:I>I;net_clear_error:>I;net_idna_to_ascii:S>S;net_search_domains:>S;tcp_connect_happy:SIII>I;tcp_connect_start:SI>I;sock_connect_result:I>I;tcp_connect_deadline:SII>I;tcp_accept_deadline:II>I;sock_poll:III>I;sock_poll_cancel:IIII>I;net_cancel_new:>I;net_cancel_signal:I>B;sock_set_nonblocking:IB>B;sock_get_nonblocking:I>I;sock_set_read_deadline:II>B;sock_set_write_deadline:II>B;udp_shutdown:II>B;udp_recv_trunc:II>S;udp_last_datagram_len:>I;tcp_send_parts:IL>I;udp_send_parts:IL>B;udp_send_batch:IL>I;udp_recv_batch:III>S;sock_set_reuseport:IB>B;sock_get_reuseport:I>I;sock_set_v6only:IB>B;sock_get_v6only:I>I;sock_set_linger:IBI>B;sock_get_linger:I>I;tcp_info:I>S;tcp_set_quickack:IB>B;tcp_get_quickack:I>I;tcp_set_cork:IB>B;udp_join_multicast_if:ISS>B;udp_leave_multicast_if:ISS>B;udp_join_source_multicast:ISSS>B;udp_leave_source_multicast:ISSS>B;udp_set_multicast_if:IS>B;udp_join_multicast6:ISI>B;udp_leave_multicast6:ISI>B;sock_family:I>I;io_read_file:S>R;io_write_file:SS>I;io_append_file:SS>I;io_copy_file:SS>I;io_rename:SS>I;io_remove:S>I;io_mkdir:S>I;io_rmdir:S>I;io_list_dir:S>D;io_stat:SB>N;io_watch_open:S>I;io_watch_next:II>S;io_watch_close:I>B;io_chmod:SI>I";
+    let table: String = "tcp_connect:SI>I;tcp_listen:I>I;tcp_accept:I>I;tcp_send:IS>B;tcp_recv:I>S;tcp_close:I>B;udp_bind:I>I;udp_connect:ISI>B;udp_send:IS>B;udp_send_to:ISIS>B;udp_recv:I>S;udp_recv_from:I>S;udp_peer_host:I>S;udp_peer_port:I>I;udp_local_port:I>I;udp_close:I>B;tcp_set_timeout:II>B;udp_set_timeout:II>B;net_resolve:S>S;net_parse_ip:S>S;net_last_error:>I;net_error_string:I>S;net_hostname:>S;tcp_connect_timeout:SII>I;tcp_listen_addr:SI>I;tcp_listen6:I>I;tcp_accept_timeout:II>I;tcp_peer_host:I>S;tcp_peer_port:I>I;tcp_local_host:I>S;tcp_local_port:I>I;tcp_recv_n:II>S;tcp_shutdown:II>B;tcp_set_read_timeout:II>B;tcp_set_write_timeout:II>B;udp_set_read_timeout:II>B;udp_set_write_timeout:II>B;tcp_set_nodelay:IB>B;tcp_get_nodelay:I>I;tcp_set_keepalive:IB>B;tcp_get_keepalive:I>I;tcp_set_keepalive_params:IIII>B;udp_bind_addr:SI>I;udp_bind6:I>I;udp_bind_reuse_addr:SI>I;udp_local_host:I>S;udp_disconnect:I>B;udp_peek:I>S;udp_set_broadcast:IB>B;udp_get_broadcast:I>I;udp_set_ttl:II>B;udp_get_ttl:I>I;udp_set_multicast_ttl:II>B;udp_set_multicast_loop:IB>B;udp_join_multicast:IS>B;udp_leave_multicast:IS>B;sock_set_recv_buffer:II>B;sock_set_send_buffer:II>B;sock_get_recv_buffer:I>I;sock_get_send_buffer:I>I;sock_set_reuseaddr:IB>B;sock_get_reuseaddr:I>I;net_clear_error:>I;net_idna_to_ascii:S>S;net_search_domains:>S;tcp_connect_happy:SIII>I;tcp_connect_start:SI>I;sock_connect_result:I>I;tcp_connect_deadline:SII>I;tcp_accept_deadline:II>I;sock_poll:III>I;sock_poll_cancel:IIII>I;net_cancel_new:>I;net_cancel_signal:I>B;sock_set_nonblocking:IB>B;sock_get_nonblocking:I>I;sock_set_read_deadline:II>B;sock_set_write_deadline:II>B;udp_shutdown:II>B;udp_recv_trunc:II>S;udp_last_datagram_len:>I;tcp_send_parts:IL>I;udp_send_parts:IL>B;udp_send_batch:IL>I;udp_recv_batch:III>S;sock_set_reuseport:IB>B;sock_get_reuseport:I>I;sock_set_v6only:IB>B;sock_get_v6only:I>I;sock_set_linger:IBI>B;sock_get_linger:I>I;tcp_info:I>S;tcp_set_quickack:IB>B;tcp_get_quickack:I>I;tcp_set_cork:IB>B;udp_join_multicast_if:ISS>B;udp_leave_multicast_if:ISS>B;udp_join_source_multicast:ISSS>B;udp_leave_source_multicast:ISSS>B;udp_set_multicast_if:IS>B;udp_join_multicast6:ISI>B;udp_leave_multicast6:ISI>B;sock_family:I>I;io_read_file:S>R;io_read_range:SII>R;io_write_file:SS>I;io_append_file:SS>I;io_copy_file:SS>I;io_rename:SS>I;io_remove:S>I;io_mkdir:S>I;io_rmdir:S>I;io_list_dir:S>D;io_stat:SB>N;io_watch_open:S>I;io_watch_next:II>S;io_watch_close:I>B;io_chmod:SI>I";
     var i: Int = 0;
     while i < table.len() {
         var end: Int = i;
@@ -4301,6 +4301,212 @@ fn field_offset(ctx: &mut Ctx, ty: Int, idx: Int) -> Int {
     return idx * 8;
 }
 
+// Deep-copy code for a value in rax (result in rax).
+// Static-cell reads and lazy getters return a fresh copy
+// in Stage 0, so the self compiler clones heap values
+// instead of aliasing the cell/cache. Scalars are copied
+// by the load itself; reference-like kinds (fn, actor,
+// channel, task, generator) keep reference semantics.
+// Depth-capped so recursive types terminate at compile
+// time (deeper levels are shallow).
+fn emit_clone(ctx: &mut Ctx, ty: Int, depth: Int) -> String {
+    if ty < 0 || depth > 8 {
+        return "";
+    }
+    if ty == TY_STRING {
+        let id: Int = new_label(ctx);
+        var out: String = "    push rax\n";
+        out = out + "    mov rdi, [rax]\n    add rdi, 16\n";
+        out = out + "    call yev_alloc\n    pop rcx\n";
+        out = out + "    mov rdx, [rcx]\n    mov [rax], rdx\n";
+        out = out + "    xor r8d, r8d\n";
+        out = out + label_text(id) + ":\n";
+        out = out + "    cmp r8, rdx\n    jae "
+            + label_text(id) + "d\n";
+        out = out + "    mov r9b, [rcx + r8 + 8]\n";
+        out = out + "    mov [rax + r8 + 8], r9b\n";
+        out = out + "    inc r8\n    jmp "
+            + label_text(id) + "\n";
+        out = out + label_text(id) + "d:\n";
+        return out;
+    }
+    let kind: Int = ctx.tys_kind[ty];
+    if kind == 1 {
+        // List: cell -> [len][cap][elems...]
+        let id: Int = new_label(ctx);
+        var out: String = "    push rax\n";
+        out = out + "    mov rax, [rax]\n";
+        out = out + "    mov rdi, [rax]\n";
+        out = out + "    lea rdi, [rdi * 8 + 16]\n";
+        out = out + "    call yev_alloc\n    pop rcx\n";
+        out = out + "    mov rcx, [rcx]\n";
+        out = out + "    mov rdx, [rcx]\n";
+        out = out + "    mov [rax], rdx\n";
+        out = out + "    mov [rax + 8], rdx\n";
+        out = out + "    xor r8d, r8d\n";
+        out = out + label_text(id) + ":\n";
+        out = out + "    cmp r8, rdx\n    jae "
+            + label_text(id) + "d\n";
+        out = out + "    mov r9, [rcx + r8 * 8 + 16]\n";
+        out = out + "    mov [rax + r8 * 8 + 16], r9\n";
+        out = out + "    inc r8\n    jmp "
+            + label_text(id) + "\n";
+        out = out + label_text(id) + "d:\n";
+        let elem_clone: String =
+            emit_clone(ctx, ctx.tys_aux1[ty], depth + 1);
+        if elem_clone.len() > 0 {
+            let id2: Int = new_label(ctx);
+            out = out + "    push rax\n    push 0\n";
+            out = out + label_text(id2) + ":\n";
+            out = out + "    mov r8, [rsp]\n";
+            out = out + "    mov rcx, [rsp + 8]\n";
+            out = out + "    cmp r8, [rcx]\n    jae "
+                + label_text(id2) + "d\n";
+            out = out + "    mov rax, [rcx + r8 * 8 + 16]\n";
+            out = out + elem_clone;
+            out = out + "    mov r8, [rsp]\n";
+            out = out + "    mov rcx, [rsp + 8]\n";
+            out = out + "    mov [rcx + r8 * 8 + 16], rax\n";
+            out = out + "    inc r8\n    mov [rsp], r8\n";
+            out = out + "    jmp " + label_text(id2) + "\n";
+            out = out + label_text(id2) + "d:\n";
+            out = out + "    pop rcx\n    pop rax\n";
+        }
+        out = out + "    push rax\n    mov rdi, 8\n";
+        out = out + "    call yev_alloc\n    pop rcx\n";
+        out = out + "    mov [rax], rcx\n";
+        return out;
+    }
+    if kind == 4 || kind == 10 || kind == 2 || kind == 3
+        || kind == 5 {
+        var words: Int = 2;
+        if kind == 4 {
+            words = ctx.tys_cnt[ty];
+            if in_hierarchy(ctx, ty) {
+                words = words + 1;
+            }
+        } else if kind == 10 {
+            words = ctx.tys_cnt[ty];
+        } else if kind == 5 {
+            var vi: Int = 0;
+            while vi < ctx.tys_cnt[ty] {
+                let pc: Int = ctx.varnt_cnt[
+                    ctx.tys_off[ty] + vi];
+                if pc + 1 > words {
+                    words = pc + 1;
+                }
+                vi = vi + 1;
+            }
+        }
+        if words < 1 {
+            words = 1;
+        }
+        var out: String = "    push rax\n";
+        out = out + "    mov rdi, "
+            + int_to_string(words * 8) + "\n";
+        out = out + "    call yev_alloc\n    pop rcx\n";
+        var wi: Int = 0;
+        while wi < words {
+            out = out + "    mov rdx, [rcx + "
+                + int_to_string(wi * 8) + "]\n";
+            out = out + "    mov [rax + "
+                + int_to_string(wi * 8) + "], rdx\n";
+            wi = wi + 1;
+        }
+        // Clone heap fields/elements/payloads in place.
+        if kind == 4 {
+            var fi: Int = 0;
+            while fi < ctx.tys_cnt[ty] {
+                let fty: Int = ctx.fld_ty[
+                    ctx.tys_off[ty] + fi];
+                let fc: String =
+                    emit_clone(ctx, fty, depth + 1);
+                if fc.len() > 0 {
+                    let off: Int =
+                        field_offset(ctx, ty, fi);
+                    out = out + "    push rax\n";
+                    out = out + "    mov rax, [rax + "
+                        + int_to_string(off) + "]\n";
+                    out = out + fc;
+                    out = out + "    pop rcx\n";
+                    out = out + "    mov [rcx + "
+                        + int_to_string(off) + "], rax\n";
+                    out = out + "    mov rax, rcx\n";
+                }
+                fi = fi + 1;
+            }
+        } else if kind == 10 {
+            var ei: Int = 0;
+            while ei < ctx.tys_cnt[ty] {
+                let ety: Int = ctx.ptys[
+                    ctx.tys_off[ty] + ei];
+                let ec: String =
+                    emit_clone(ctx, ety, depth + 1);
+                if ec.len() > 0 {
+                    out = out + "    push rax\n";
+                    out = out + "    mov rax, [rax + "
+                        + int_to_string(ei * 8) + "]\n";
+                    out = out + ec;
+                    out = out + "    pop rcx\n";
+                    out = out + "    mov [rcx + "
+                        + int_to_string(ei * 8) + "], rax\n";
+                    out = out + "    mov rax, rcx\n";
+                }
+                ei = ei + 1;
+            }
+        } else if kind == 2 {
+            let pc: String = emit_clone(
+                ctx, ctx.tys_aux1[ty], depth + 1);
+            if pc.len() > 0 {
+                let id: Int = new_label(ctx);
+                out = out + "    cmp qword ptr [rax], 0\n";
+                out = out + "    je " + label_text(id)
+                    + "d\n";
+                out = out + "    push rax\n";
+                out = out + "    mov rax, [rax + 8]\n";
+                out = out + pc;
+                out = out + "    pop rcx\n";
+                out = out + "    mov [rcx + 8], rax\n";
+                out = out + "    mov rax, rcx\n";
+                out = out + label_text(id) + "d:\n";
+            }
+        } else if kind == 3 {
+            let okc: String = emit_clone(
+                ctx, ctx.tys_aux1[ty], depth + 1);
+            let errc: String = emit_clone(
+                ctx, ctx.tys_aux2[ty], depth + 1);
+            if okc.len() > 0 || errc.len() > 0 {
+                let id: Int = new_label(ctx);
+                out = out + "    cmp qword ptr [rax], 0\n";
+                out = out + "    je " + label_text(id)
+                    + "e\n";
+                if okc.len() > 0 {
+                    out = out + "    push rax\n";
+                    out = out + "    mov rax, [rax + 8]\n";
+                    out = out + okc;
+                    out = out + "    pop rcx\n";
+                    out = out + "    mov [rcx + 8], rax\n";
+                    out = out + "    mov rax, rcx\n";
+                }
+                out = out + "    jmp " + label_text(id)
+                    + "d\n";
+                out = out + label_text(id) + "e:\n";
+                if errc.len() > 0 {
+                    out = out + "    push rax\n";
+                    out = out + "    mov rax, [rax + 8]\n";
+                    out = out + errc;
+                    out = out + "    pop rcx\n";
+                    out = out + "    mov [rcx + 8], rax\n";
+                    out = out + "    mov rax, rcx\n";
+                }
+                out = out + label_text(id) + "d:\n";
+            }
+        }
+        return out;
+    }
+    return "";
+}
+
 fn visibility_ok(ctx: &mut Ctx, decl: Int, vis: Int) -> Bool {
     if vis == 0 {
         return true;
@@ -4868,7 +5074,7 @@ fn runtime_asm() -> String {
     parts.push("    mov rdi, r12\n    lea rsi, [rip + .Lw13_ti_bytes_acked]\n    mov rdx, 11\n    mov rcx, [rsp + 120]\n    call yev_w13_append_field64\n    mov r12, rax\n    mov byte ptr [r12], 32\n    inc r12\n    mov rdi, r12\n    lea rsi, [rip + .Lw13_ti_bytes_received]\n    mov rdx, 14\n    mov rcx, [rsp + 128]\n    call yev_w13_append_field64\n    mov r12, rax\n    lea rdi, [rsp + 264]\n    mov rsi, r12\n    sub rsi, rdi\n    call yev_rt_string_from\n    jmp .Lw13_ti_ret\n.Lw13_ti_err:\n    call yev_w12_set_err\n    call yev_w11_empty_string\n.Lw13_ti_ret:\n    add rsp, 776\n    pop r12\n    pop rbx\n    ret\n.Lw13_ti_empty:\n    jmp yev_w11_empty_string\n\n    .section .rodata\n.Lw13_ti_state: .asciz \"state\"\n.Lw13_ti_rtt: .asciz \"rtt_us\"\n.Lw13_ti_rttvar: .asciz \"rttvar_us\"\n.Lw13_ti_snd_mss: .asciz \"snd_mss\"\n.Lw13_ti_rcv_mss: .asciz \"rcv_mss\"\n.Lw13_ti_cwnd: .asciz \"snd_cwnd\"\n.Lw13_ti_unacked: .asciz \"unacked\"\n.Lw13_ti_retrans: .asciz \"retrans\"\n.Lw13_ti_total_retrans: .asciz \"total_retrans\"\n.Lw13_ti_bytes_acked: .asciz \"bytes_acked\"\n.Lw13_ti_bytes_received: .asciz \"bytes_received\"\n    .text\n\n# append_dec64: rdi = cursor, rsi = u64 -> rax = cursor.\nyev_w13_append_dec64:\n    push rbx\n    push r12\n    sub rsp, 32\n    mov rbx, rdi\n    mov rax, rsi\n    lea r12, [rsp + 32]\n.Lw13_ad64_loop:\n    xor edx, edx\n    mov rcx, 10\n    div rcx\n    add dl, 48\n    dec r12\n    mov [r12], dl\n    test rax, rax\n    jnz .Lw13_ad64_loop\n    lea rcx, [rsp + 32]\n    sub rcx, r12\n    mov rdi, rbx\n    mov rsi, r12\n    mov rdx, rcx\n    push rcx\n    call yev_w12_memcpy\n    pop rcx\n    lea rax, [rbx + rcx]\n    add rsp, 32\n    pop r12\n    pop rbx\n    ret\n\n# append_field64: like append_field with a u64 value.\nyev_w13_append_field64:\n    push rbx\n    push r12\n    mov rbx, rcx\n    mov r12, rdx\n    call yev_w12_memcpy\n    lea rdi, [rdi + r12]\n    mov byte ptr [rdi], 61\n    inc rdi\n    mov rsi, rbx\n    call yev_w13_append_dec64\n    pop r12\n    pop rbx\n    ret\n\n# ---- multicast interface / source selection ----\n\n# iface_addr4: rdi = &String iface (\"\" = any, IPv4\n# literal, hostname, or interface name), rsi = out 4\n# bytes -> rax = 1 ok / 0 fail.\nyev_w13_iface_addr4:\n    push rbx\n    push r12\n    push r13\n    sub rsp, 584\n    mov rbx, rdi\n    mov r12, rsi\n    mov dword ptr [r12], 0\n    call yev_w13_str\n    test rdx, rdx\n    jz .Lw13_ia4_ok\n    mov r13, rax\n    mov [rsp + 560], rdx\n    mov rdi, rax\n    mov rsi, rdx\n    lea rdx, [rsp + 8]\n    call yev_w12_parse_ip\n    cmp rax, 2\n    je .Lw13_ia4_copy_entry\n    test rax, rax\n    jnz .Lw13_ia4_fail\n    mov rdi, rbx\n    lea rsi, [rsp + 48]\n    mov rdx, 2\n    call yev_w12_resolve\n    test rax, rax\n    jnz .Lw13_ia4_copy_list\n    # interface name via SIOCGIFADDR\n    cmp qword ptr [rsp + 560], 15\n    ja .Lw13_ia4_fail\n    mov rax, 41\n    mov rdi, 2\n    mov rsi, 2\n    xor edx, edx\n    syscall\n    test rax, rax\n    js .Lw13_ia4_fail\n    mov [rsp + 568], rax\n    lea rdi, [rsp + 48]\n    mov rsi, 40\n    call yev_w12_memzero\n    lea rdi, [rsp + 48]\n    mov rsi, r13\n    mov rdx, [rsp + 560]\n    call yev_w12_memcpy\n    mov rax, 16\n    mov rdi, [rsp + 568]\n    mov rsi, 35093\n    lea rdx, [rsp + 48]\n    syscall\n    mov r13, rax\n    mov rax, 3\n    mov rdi, [rsp + 568]\n    syscall\n    test r13, r13\n    jnz .Lw13_ia4_fail\n    mov eax, [rsp + 68]\n    mov [r12], eax\n    jmp .Lw13_ia4_ok\n.Lw13_ia4_copy_entry:\n    mov eax, [rsp + 16]\n    mov [r12], eax\n    jmp .Lw13_ia4_ok\n.Lw13_ia4_copy_list:\n    mov eax, [rsp + 56]\n    mov [r12], eax\n.Lw13_ia4_ok:\n    mov rax, 1\n    jmp .Lw13_ia4_ret\n.Lw13_ia4_fail:\n    xor eax, eax\n.Lw13_ia4_ret:\n    add rsp, 584\n    pop r13\n    pop r12\n    pop rbx\n    ret\n\n# mcast4: rdi = fd, rsi = &String group, rdx = &String\n# iface, rcx = &String source (0 = plain join/leave),\n# r8 = join (1) / leave (0) -> Bool.\nyev_w13_mcast4:\n    push rbx\n    push r12\n    push r13\n    push r14\n    push r15\n    sub rsp, 104\n    mov rbx, rdi\n    mov r12, rsi\n    mov r13, rdx\n    mov r14, rcx\n    mov r15, r8\n    cmp rbx, 0\n    jl .Lw13_m4_fail\n    mov rdi, r12\n    call yev_w13_str\n    mov rsi, rdx\n    mov rdi, rax\n    lea rdx, [rsp + 8]\n    call yev_w12_parse_ip\n    cmp rax, 2\n    jne .Lw13_m4_fail\n    movzx eax, byte ptr [rsp + 16]\n    cmp rax, 224\n    jb .Lw13_m4_fail\n    cmp rax, 239\n    ja .Lw13_m4_fail\n    mov eax, [rsp + 16]\n    mov [rsp + 48], eax\n    test r14, r14\n    jz .Lw13_m4_plain_iface\n    mov rdi, r14\n    lea rsi, [rsp + 52]\n    call yev_w13_iface_addr4\n    test rax, rax\n    jz .Lw13_m4_fail\n    mov rdi, r13\n    lea rsi, [rsp + 56]\n    call yev_w13_iface_addr4\n    test rax, rax\n    jz .Lw13_m4_fail\n    cmp dword ptr [rsp + 56], 0\n    je .Lw13_m4_fail\n    mov rdi, rbx\n    xor esi, esi\n    mov rdx, 39\n    test r15, r15\n    jnz .Lw13_m4_call12\n    mov rdx, 40\n.Lw13_m4_call12:\n    mov rax, 54\n    lea r10, [rsp + 48]\n    mov r8, 12\n    syscall\n    jmp .Lw13_m4_result\n.Lw13_m4_plain_iface:\n    mov rdi, r13\n    lea rsi, [rsp + 52]\n    call yev_w13_iface_addr4\n    test rax, rax\n    jz .Lw13_m4_fail\n.Lw13_m4_plain:\n    mov rdi, rbx\n    xor esi, esi\n    mov rdx, 35\n    test r15, r15\n    jnz .Lw13_m4_call8\n    mov rdx, 36\n.Lw13_m4_call8:\n    mov rax, 54\n    lea r10, [rsp + 48]\n    mov r8, 8\n    syscall\n.Lw13_m4_result:\n    test rax, rax\n    jnz .Lw13_m4_err\n    mov rax, 1\n    jmp .Lw13_m4_ret\n.Lw13_m4_err:\n    call yev_w12_set_err\n.Lw13_m4_fail:\n    xor eax, eax\n.Lw13_m4_ret:\n    add rsp, 104\n    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop rbx\n    ret\n\n    .globl yev_rt_udp_join_multicast_if\nyev_rt_udp_join_multicast_if:\n    xor ecx, ecx\n    mov r8, 1\n    jmp yev_w13_mcast4\n    .globl yev_rt_udp_leave_multicast_if\nyev_rt_udp_leave_multicast_if:\n    xor ecx, ecx\n    xor r8d, r8d\n    jmp yev_w13_mcast4\n    .globl yev_rt_udp_join_source_multicast\nyev_rt_udp_join_source_multicast:\n    mov r8, 1\n    jmp yev_w13_mcast4\n    .globl yev_rt_udp_leave_source_multicast\nyev_rt_udp_leave_source_multicast:\n    xor r8d, r8d\n    jmp yev_w13_mcast4\n\n# udp_set_multicast_if: IPv4 socket: iface address/name\n");
     parts.push("# (\"\" = kernel default). IPv6 socket: iface is a decimal\n# interface index (\"\" = 0, kernel default).\n    .globl yev_rt_udp_set_multicast_if\nyev_rt_udp_set_multicast_if:\n    push rbx\n    push r12\n    sub rsp, 40\n    mov rbx, rdi\n    mov r12, rsi\n    cmp rbx, 0\n    jl .Lw13_smi_fail\n    mov rdi, rbx\n    call yev_w12_sock_family\n    cmp rax, 10\n    je .Lw13_smi_v6\n    cmp rax, 2\n    jne .Lw13_smi_fail\n    mov rdi, r12\n    lea rsi, [rsp + 8]\n    call yev_w13_iface_addr4\n    test rax, rax\n    jz .Lw13_smi_fail\n    mov rax, 54\n    mov rdi, rbx\n    xor esi, esi\n    mov rdx, 32\n    lea r10, [rsp + 8]\n    mov r8, 4\n    syscall\n    jmp .Lw13_smi_result\n.Lw13_smi_v6:\n    mov rdi, r12\n    call yev_w13_str\n    xor ecx, ecx\n    xor r8d, r8d\n.Lw13_smi_digits:\n    cmp rcx, rdx\n    jae .Lw13_smi_v6_set\n    movzx r9, byte ptr [rax + rcx]\n    cmp r9, 48\n    jb .Lw13_smi_fail\n    cmp r9, 57\n    ja .Lw13_smi_fail\n    sub r9, 48\n    mov r10, 10\n    imul r8, r10\n    add r8, r9\n    inc rcx\n    jmp .Lw13_smi_digits\n.Lw13_smi_v6_set:\n    mov [rsp + 8], r8d\n    mov rax, 54\n    mov rdi, rbx\n    mov rsi, 41\n    mov rdx, 17\n    lea r10, [rsp + 8]\n    mov r8, 4\n    syscall\n.Lw13_smi_result:\n    test rax, rax\n    jnz .Lw13_smi_err\n    mov rax, 1\n    jmp .Lw13_smi_ret\n.Lw13_smi_err:\n    call yev_w12_set_err\n.Lw13_smi_fail:\n    xor eax, eax\n.Lw13_smi_ret:\n    add rsp, 40\n    pop r12\n    pop rbx\n    ret\n\n# mcast6: rdi = fd, rsi = &String group, rdx = ifindex,\n# rcx = join -> Bool.\nyev_w13_mcast6:\n    push rbx\n    push r12\n    push r13\n    sub rsp, 88\n    mov rbx, rdi\n    mov r12, rdx\n    mov r13, rcx\n    cmp rbx, 0\n    jl .Lw13_m6_fail\n    cmp r12, 0\n    jl .Lw13_m6_fail\n    mov rdi, rsi\n    call yev_w13_str\n    mov rsi, rdx\n    mov rdi, rax\n    lea rdx, [rsp + 8]\n    call yev_w12_parse_ip\n    cmp rax, 10\n    jne .Lw13_m6_fail\n    cmp byte ptr [rsp + 16], 255\n    jne .Lw13_m6_fail\n    lea rdi, [rsp + 48]\n    lea rsi, [rsp + 16]\n    mov rdx, 16\n    call yev_w12_memcpy\n    mov [rsp + 64], r12d\n    mov rdi, rbx\n    mov rsi, 41\n    mov rdx, 20\n    test r13, r13\n    jnz .Lw13_m6_call\n    mov rdx, 21\n.Lw13_m6_call:\n    mov rax, 54\n    lea r10, [rsp + 48]\n    mov r8, 20\n    syscall\n    test rax, rax\n    jnz .Lw13_m6_err\n    mov rax, 1\n    jmp .Lw13_m6_ret\n.Lw13_m6_err:\n    call yev_w12_set_err\n.Lw13_m6_fail:\n    xor eax, eax\n.Lw13_m6_ret:\n    add rsp, 88\n    pop r13\n    pop r12\n    pop rbx\n    ret\n\n    .globl yev_rt_udp_join_multicast6\nyev_rt_udp_join_multicast6:\n    mov rcx, 1\n    jmp yev_w13_mcast6\n    .globl yev_rt_udp_leave_multicast6\nyev_rt_udp_leave_multicast6:\n    xor ecx, ecx\n    jmp yev_w13_mcast6\n\n    .section .bss\nyev_w13_last_dgram: .zero 8\n    .text\n\nyev_rt_rename_file:\n    push rbx\n    push r12\n    mov r12, rsi\n    call yev_str_cstr\n    mov rbx, rax\n    mov rdi, r12\n    call yev_str_cstr\n    mov rsi, rax\n    mov rdi, rbx\n    mov rax, 82\n    syscall\n    test rax, rax\n    sete al\n    movzx eax, al\n    pop r12\n    pop rbx\n    ret\nyev_fsync_common:\n    push rbx\n    push r12\n    mov r12, rsi\n    call yev_str_cstr\n    mov rdi, rax\n    mov rsi, r12\n    xor edx, edx\n    mov rax, 2\n    syscall\n    test rax, rax\n    js .Lyev_fs_no\n    mov rbx, rax\n    mov rax, 74\n    mov rdi, rbx\n    syscall\n    mov r12, rax\n    mov rax, 3\n    mov rdi, rbx\n    syscall\n    test r12, r12\n    sete al\n    movzx eax, al\n    jmp .Lyev_fs_ret\n.Lyev_fs_no:\n    xor eax, eax\n.Lyev_fs_ret:\n    pop r12\n    pop rbx\n    ret\nyev_rt_fsync_file:\n    xor esi, esi\n    jmp yev_fsync_common\nyev_rt_fsync_dir:\n    mov rsi, 65536\n    jmp yev_fsync_common\nyev_rt_file_try_lock:\n    push rbx\n    call yev_str_cstr\n    mov rdi, rax\n    mov rsi, 66\n    mov rdx, 420\n    mov rax, 2\n    syscall\n    test rax, rax\n    js .Lyev_ftl_fail\n    mov rbx, rax\n    mov rax, 73\n    mov rdi, rbx\n    mov rsi, 6\n    syscall\n    test rax, rax\n    jnz .Lyev_ftl_close_fail\n    mov rax, rbx\n    pop rbx\n    ret\n.Lyev_ftl_close_fail:\n    mov rax, 3\n    mov rdi, rbx\n    syscall\n.Lyev_ftl_fail:\n    mov rax, -1\n    pop rbx\n    ret\nyev_rt_file_unlock:\n    push rbx\n    push r12\n    mov rbx, rdi\n    mov rax, 73\n    mov rsi, 8\n    syscall\n    mov r12, rax\n    mov rax, 3\n    mov rdi, rbx\n    syscall\n    test r12, r12\n    jnz .Lyev_fu_no\n    test rax, rax\n    jnz .Lyev_fu_no\n    mov rax, 1\n    pop r12\n    pop rbx\n    ret\n.Lyev_fu_no:\n    xor eax, eax\n    pop r12\n    pop rbx\n    ret\n    .section .rodata\n.Lyev_newline: .byte 10\n.Lyev_msg_overflow: .asciz \"yev: integer overflow\\n\"\n.Lyev_msg_div_zero: .asciz \"yev: division by zero\\n\"\n.Lyev_msg_bounds: .asciz \"yev: list index out of bounds\\n\"\n.Lyev_msg_conversion: .asciz \"yev: conversion overflow\\n\"\n.Lyev_msg_shift: .asciz \"yev: shift amount out of range\\n\"\n.Lyev_msg_match: .asciz \"yev: match: no arm matched\\n\"\n.Lyev_msg_oom: .asciz \"yev: out of memory\\n\"\n.Lyev_msg_mbox_cap: .asciz \"yev: channel capacity must be between 1 and 1048576\\n\"\n.Lyev_msg_no_value: .asciz \"yev: missing value\\n\"\n.Lyev_msg_panic: .asciz \"yev panic: \"\n.Lyev_true_str: .quad 4\n    .byte 116, 114, 117, 101\n.Lyev_false_str: .quad 5\n    .byte 102, 97, 108, 115, 101\n.Lyev_empty_str: .quad 0\n    .byte 0\n.Lyev_localhost: .ascii \"localhost\"\n.Lyev_read_err: .quad 16\n    .byte 99, 97, 110, 110, 111, 116, 32, 114, 101, 97, 100, 32, 102, 105, 108, 101\n    .section .bss\n# Allocator internals are excluded from the GC root scan.\nyev_gc_internal_start:\nyev_heap_cur: .zero 8\nyev_heap_end: .zero 8\nyev_heap_all: .zero 8\nyev_gc_cur_chunk: .zero 8\nyev_gc_nchunks: .zero 8\nyev_gc_since: .zero 8\nyev_gc_live: .zero 8\nyev_gc_disabled: .zero 8\nyev_stack_base: .zero 8\nyev_gc_heap_lo: .zero 8\nyev_gc_heap_hi: .zero 8\nyev_gc_mark_stack: .zero 8\nyev_gc_mark_cap: .zero 8\nyev_gc_mark_len: .zero 8\nyev_gc_overflow: .zero 8\nyev_alloc_lock: .zero 8\nyev_gc_mutex: .zero 8\nyev_gc_starting: .zero 8\nyev_gc_collecting: .zero 8\nyev_gc_collect_gen: .zero 8\nyev_gc_collector_tid: .zero 8\nyev_gc_pid: .zero 8\nyev_gc_handler_ok: .zero 8\nyev_gc_bins: .zero 1024\nyev_gc_chunks: .zero 2048\nyev_gc_threads: .zero 40960\nyev_gc_internal_end:\nyev_argc: .zero 8\nyev_argv: .zero 8\nyev_envp: .zero 8\nyev_udp_peer_ip: .skip 32768\nyev_udp_peer_port: .skip 32768\nyev_udp_peer_valid: .skip 32768\n    .text\nyev_rt_list_dir:\n    push rbx\n    push r12\n    push r13\n    sub rsp, 32\n    call yev_str_cstr\n    mov rdi, rax\n    mov rax, 2\n    mov rsi, 65536\n    xor edx, edx\n    syscall\n    test rax, rax\n    js .Lyev_ld_err\n    mov rbx, rax\n    mov rdi, 16\n    call yev_alloc\n    mov qword ptr [rax], 0\n    mov qword ptr [rax + 8], 0\n    mov r12, rax\n    mov rdi, 8\n    call yev_alloc\n    mov [rax], r12\n    mov r12, rax\n    mov rdi, 32768\n    call yev_alloc\n    mov r13, rax\n.Lyev_ld_read:\n");
     parts.push("    mov rax, 217\n    mov rdi, rbx\n    mov rsi, r13\n    mov rdx, 32768\n    syscall\n    cmp rax, -4\n    je .Lyev_ld_read\n    test rax, rax\n    js .Lyev_ld_close_err\n    jz .Lyev_ld_done\n    mov [rsp], rax\n    mov qword ptr [rsp + 8], 0\n.Lyev_ld_entry:\n    mov rax, [rsp + 8]\n    cmp rax, [rsp]\n    jae .Lyev_ld_read\n    lea rax, [r13 + rax]\n    movzx ecx, byte ptr [rax + 16]\n    movzx edx, byte ptr [rax + 17]\n    shl edx, 8\n    or ecx, edx\n    test ecx, ecx\n    jz .Lyev_ld_close_err\n    add [rsp + 8], rcx\n    lea rdi, [rax + 19]\n    cmp byte ptr [rdi], 46\n    jne .Lyev_ld_name\n    cmp byte ptr [rdi + 1], 0\n    je .Lyev_ld_entry\n    cmp byte ptr [rdi + 1], 46\n    jne .Lyev_ld_name\n    cmp byte ptr [rdi + 2], 0\n    je .Lyev_ld_entry\n.Lyev_ld_name:\n    call yev_cstr_to_string\n    mov rsi, rax\n    mov rdi, r12\n    call yev_list_push\n    jmp .Lyev_ld_entry\n.Lyev_ld_done:\n    mov rax, 3\n    mov rdi, rbx\n    syscall\n    xor edi, edi\n    mov rsi, r12\n    call yev_enum_make\n    jmp .Lyev_ld_ret\n.Lyev_ld_close_err:\n    mov rax, 3\n    mov rdi, rbx\n    syscall\n.Lyev_ld_err:\n    mov rdi, 1\n    lea rsi, [rip + .Lyev_list_dir_err]\n    call yev_enum_make\n.Lyev_ld_ret:\n    add rsp, 32\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_rt_is_dir:\n    mov rsi, 16384\n    mov rdx, 4\n    jmp yev_path_kind\nyev_rt_is_symlink:\n    mov rsi, 40960\n    mov rdx, 6\n    jmp yev_path_kind\nyev_path_kind:\n    push rbx\n    push r12\n    sub rsp, 144\n    mov rbx, rsi\n    mov r12, rdx\n    call yev_str_cstr\n    mov rdi, rax\n    mov rax, r12\n    mov rsi, rsp\n    syscall\n    test rax, rax\n    jnz .Lyev_pk_no\n    mov eax, [rsp + 24]\n    and eax, 61440\n    cmp rax, rbx\n    jne .Lyev_pk_no\n    mov rax, 1\n    jmp .Lyev_pk_ret\n.Lyev_pk_no:\n    xor eax, eax\n.Lyev_pk_ret:\n    add rsp, 144\n    pop r12\n    pop rbx\n    ret\n    .section .rodata\n.Lyev_list_dir_err: .quad 21\n    .byte 99, 97, 110, 110, 111, 116, 32, 114, 101, 97, 100, 32, 100, 105, 114, 101, 99, 116, 111, 114, 121\n    .text\nyev_rt_make_dir:\n    push rbx\n    mov rbx, rdi\n    call yev_str_cstr\n    mov rdi, rax\n    mov rax, 83\n    mov rsi, 511\n    syscall\n    test rax, rax\n    jz .Lyev_md_yes\n    cmp rax, -17\n    jne .Lyev_md_no\n    mov rdi, rbx\n    call yev_rt_is_dir\n    pop rbx\n    ret\n.Lyev_md_yes:\n    mov rax, 1\n    pop rbx\n    ret\n.Lyev_md_no:\n    xor eax, eax\n    pop rbx\n    ret\nyev_rt_remove_dir:\n    call yev_str_cstr\n    mov rdi, rax\n    mov rax, 84\n    syscall\n    test rax, rax\n    sete al\n    movzx eax, al\n    ret\n\n\n\n\n\n");
-    parts.push("# ---- yev.io (spec 20.6) errno-typed file operations ----\n# Same surface and semantics as the Stage 0 runtimes\n# (docs/closure-io.md), adapted to self-host String\n# ({len, inline bytes}) and List layouts.\nyev_rt_io_read_file:\n    push rbx\n    push r12\n    push r13\n    push r14\n    push r15\n    call yev_str_cstr\n    mov rdi, rax\n    mov rax, 2\n    mov rsi, 524288\n    xor edx, edx\n    syscall\n    test rax, rax\n    js .Lyev_io_rf_err\n    mov rbx, rax\n    mov r12, 65536\n    xor r13d, r13d\n    lea rdi, [r12 + 8]\n    call yev_alloc\n    mov r14, rax\n.Lyev_io_rf_loop:\n    cmp r13, r12\n    jb .Lyev_io_rf_read\n    add r12, r12\n    lea rdi, [r12 + 8]\n    call yev_alloc\n    mov r15, rax\n    lea rdi, [rax + 8]\n    lea rsi, [r14 + 8]\n    mov rcx, r13\n    rep movsb\n    mov r14, r15\n.Lyev_io_rf_read:\n    mov rax, 0\n    mov rdi, rbx\n    lea rsi, [r14 + r13 + 8]\n    mov rdx, r12\n    sub rdx, r13\n    syscall\n    cmp rax, -4\n    je .Lyev_io_rf_read\n    test rax, rax\n    js .Lyev_io_rf_close_err\n    jz .Lyev_io_rf_done\n    add r13, rax\n    jmp .Lyev_io_rf_loop\n.Lyev_io_rf_done:\n    mov rax, 3\n    mov rdi, rbx\n    syscall\n    mov [r14], r13\n    xor edi, edi\n    mov rsi, r14\n    call yev_enum_make\n    jmp .Lyev_io_rf_ret\n.Lyev_io_rf_close_err:\n    mov r15, rax\n    mov rax, 3\n    mov rdi, rbx\n    syscall\n    mov rax, r15\n.Lyev_io_rf_err:\n    neg rax\n    mov rsi, rax\n    mov rdi, 1\n    call yev_enum_make\n.Lyev_io_rf_ret:\n    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_rt_io_write_file:\n    mov edx, 577\n    jmp yev_io_write_common\nyev_rt_io_append_file:\n    mov edx, 1089\n    jmp yev_io_write_common\nyev_io_write_common:\n    push rbx\n    push r12\n    push r13\n    push r14\n    push r15\n    mov rbx, rsi\n    mov r15, rdx\n    call yev_str_cstr\n    mov rdi, rax\n    mov rax, 2\n    mov rsi, r15\n    or rsi, 524288\n    mov rdx, 420\n    syscall\n    test rax, rax\n    js .Lyev_io_wf_open_err\n    mov r12, rax\n    lea r14, [rbx + 8]\n    mov r15, [rbx]\n    xor r13d, r13d\n.Lyev_io_wf_loop:\n    test r15, r15\n    jz .Lyev_io_wf_close\n    mov rax, 1\n    mov rdi, r12\n    mov rsi, r14\n    mov rdx, r15\n    syscall\n    cmp rax, -4\n    je .Lyev_io_wf_loop\n    test rax, rax\n    jg .Lyev_io_wf_advance\n    test rax, rax\n    jz .Lyev_io_wf_eio\n    neg rax\n    mov r13, rax\n    jmp .Lyev_io_wf_close\n.Lyev_io_wf_eio:\n    mov r13, 5\n    jmp .Lyev_io_wf_close\n.Lyev_io_wf_advance:\n    add r14, rax\n    sub r15, rax\n    jmp .Lyev_io_wf_loop\n.Lyev_io_wf_close:\n    mov rax, 3\n    mov rdi, r12\n    syscall\n    test r13, r13\n    jnz .Lyev_io_wf_ret_errno\n    test rax, rax\n    jz .Lyev_io_wf_ret_errno\n    neg rax\n    mov r13, rax\n.Lyev_io_wf_ret_errno:\n    mov rax, r13\n    jmp .Lyev_io_wf_ret\n.Lyev_io_wf_open_err:\n    neg rax\n.Lyev_io_wf_ret:\n    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_rt_io_copy_file:\n    push rbx\n    push r12\n    push r13\n    push r14\n    push r15\n    sub rsp, 320\n    mov r12, rsi\n    xor r15d, r15d\n    call yev_str_cstr\n    mov rbx, rax\n    mov rdi, r12\n    call yev_str_cstr\n    mov r12, rax\n    mov rax, 4\n    mov rdi, rbx\n    mov rsi, rsp\n    syscall\n    test rax, rax\n    js .Lyev_io_cp_err_ret\n    mov eax, [rsp + 24]\n    and eax, 61440\n    cmp eax, 16384\n    je .Lyev_io_cp_eisdir\n    mov rax, 2\n    mov rdi, rbx\n    mov rsi, 524288\n    xor edx, edx\n    syscall\n    test rax, rax\n    js .Lyev_io_cp_err_ret\n    mov r13, rax\n    mov rax, 5\n    mov rdi, r13\n    mov rsi, rsp\n    syscall\n    test rax, rax\n    js .Lyev_io_cp_src_err\n    mov eax, [rsp + 24]\n    and eax, 4095\n    mov [rsp + 296], rax\n    mov rax, 2\n    mov rdi, r12\n    mov rsi, 524353\n    mov rdx, 438\n    syscall\n    test rax, rax\n    js .Lyev_io_cp_src_err\n    mov r14, rax\n    mov rax, 5\n    mov rdi, r14\n    lea rsi, [rsp + 144]\n    syscall\n    test rax, rax\n    js .Lyev_io_cp_both_err\n    mov rax, [rsp]\n    cmp rax, [rsp + 144]\n    jne .Lyev_io_cp_truncate\n    mov rax, [rsp + 8]\n    cmp rax, [rsp + 152]\n    je .Lyev_io_cp_same\n.Lyev_io_cp_truncate:\n    mov rax, 77\n    mov rdi, r14\n    xor esi, esi\n    syscall\n    test rax, rax\n    js .Lyev_io_cp_both_err\n    mov rdi, 32768\n    call yev_alloc\n    mov [rsp + 288], rax\n.Lyev_io_cp_loop:\n    mov rax, 0\n    mov rdi, r13\n    mov rsi, [rsp + 288]\n    mov rdx, 32768\n    syscall\n    cmp rax, -4\n    je .Lyev_io_cp_loop\n    test rax, rax\n    js .Lyev_io_cp_loop_err\n    jz .Lyev_io_cp_chmod\n    mov [rsp + 304], rax\n    mov qword ptr [rsp + 312], 0\n.Lyev_io_cp_write:\n    mov rax, [rsp + 312]\n    cmp rax, [rsp + 304]\n    jae .Lyev_io_cp_loop\n    mov rax, 1\n    mov rdi, r14\n    mov rsi, [rsp + 288]\n    add rsi, [rsp + 312]\n    mov rdx, [rsp + 304]\n    sub rdx, [rsp + 312]\n    syscall\n    cmp rax, -4\n    je .Lyev_io_cp_write\n    test rax, rax\n    jg .Lyev_io_cp_wrote\n    test rax, rax\n    jz .Lyev_io_cp_weio\n    neg rax\n    mov r15, rax\n    jmp .Lyev_io_cp_close\n.Lyev_io_cp_weio:\n    mov r15, 5\n    jmp .Lyev_io_cp_close\n.Lyev_io_cp_wrote:\n    add [rsp + 312], rax\n    jmp .Lyev_io_cp_write\n.Lyev_io_cp_loop_err:\n    neg rax\n    mov r15, rax\n    jmp .Lyev_io_cp_close\n.Lyev_io_cp_chmod:\n    mov rax, 91\n    mov rdi, r14\n    mov rsi, [rsp + 296]\n    syscall\n    test rax, rax\n    jz .Lyev_io_cp_close\n    neg rax\n    mov r15, rax\n.Lyev_io_cp_close:\n    mov rax, 3\n    mov rdi, r14\n    syscall\n    test r15, r15\n    jnz .Lyev_io_cp_close_src\n    test rax, rax\n    jz .Lyev_io_cp_close_src\n    neg rax\n    mov r15, rax\n.Lyev_io_cp_close_src:\n    mov rax, 3\n    mov rdi, r13\n    syscall\n    mov rax, r15\n    jmp .Lyev_io_cp_ret\n.Lyev_io_cp_same:\n    mov r15, 22\n    jmp .Lyev_io_cp_close\n.Lyev_io_cp_both_err:\n    neg rax\n    mov r15, rax\n    jmp .Lyev_io_cp_close\n.Lyev_io_cp_src_err:\n    neg rax\n    mov r15, rax\n    mov rax, 3\n    mov rdi, r13\n    syscall\n    mov rax, r15\n    jmp .Lyev_io_cp_ret\n.Lyev_io_cp_eisdir:\n    mov rax, 21\n    jmp .Lyev_io_cp_ret\n.Lyev_io_cp_err_ret:\n    neg rax\n.Lyev_io_cp_ret:\n    add rsp, 320\n    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_rt_io_rename:\n    push rbx\n    push r12\n    mov r12, rsi\n    call yev_str_cstr\n    mov rbx, rax\n    mov rdi, r12\n    call yev_str_cstr\n    mov rsi, rax\n    mov rdi, rbx\n    mov rax, 82\n    syscall\n    test rax, rax\n    jz .Lyev_io_zero2\n    neg rax\n    jmp .Lyev_io_rn_ret\n.Lyev_io_zero2:\n    xor eax, eax\n.Lyev_io_rn_ret:\n    pop r12\n    pop rbx\n    ret\nyev_rt_io_chmod:\n    push rbx\n    mov rbx, rsi\n    call yev_str_cstr\n    mov rdi, rax\n    mov rsi, rbx\n    mov rax, 90\n    syscall\n    test rax, rax\n    jz .Lyev_io_chmod_zero\n    neg rax\n    pop rbx\n    ret\n.Lyev_io_chmod_zero:\n    xor eax, eax\n    pop rbx\n    ret\nyev_rt_io_remove:\n    call yev_str_cstr\n    mov rdi, rax\n    mov rax, 87\n    syscall\n    test rax, rax\n    jz .Lyev_io_zero\n    neg rax\n    ret\nyev_rt_io_mkdir:\n    call yev_str_cstr\n    mov rdi, rax\n    mov rax, 83\n    mov rsi, 511\n    syscall\n    test rax, rax\n    jz .Lyev_io_zero\n    neg rax\n    ret\nyev_rt_io_rmdir:\n    call yev_str_cstr\n    mov rdi, rax\n    mov rax, 84\n    syscall\n    test rax, rax\n    jz .Lyev_io_zero\n    neg rax\n    ret\n.Lyev_io_zero:\n    xor eax, eax\n    ret\nyev_rt_io_list_dir:\n    push rbx\n    push r12\n    push r13\n    sub rsp, 32\n    call yev_str_cstr\n    mov rdi, rax\n    mov rax, 2\n    mov rsi, 589824\n    xor edx, edx\n    syscall\n    test rax, rax\n    js .Lyev_io_ld_err\n    mov rbx, rax\n    mov rdi, 16\n    call yev_alloc\n    mov qword ptr [rax], 0\n    mov qword ptr [rax + 8], 0\n    mov r12, rax\n    mov rdi, 8\n    call yev_alloc\n    mov [rax], r12\n    mov r12, rax\n    mov rdi, 32768\n    call yev_alloc\n    mov r13, rax\n.Lyev_io_ld_read:\n    mov rax, 217\n    mov rdi, rbx\n    mov rsi, r13\n    mov rdx, 32768\n    syscall\n    cmp rax, -4\n    je .Lyev_io_ld_read\n    test rax, rax\n    js .Lyev_io_ld_close_err\n    jz .Lyev_io_ld_done\n    mov [rsp], rax\n    mov qword ptr [rsp + 8], 0\n.Lyev_io_ld_entry:\n    mov rax, [rsp + 8]\n    cmp rax, [rsp]\n    jae .Lyev_io_ld_read\n    lea rax, [r13 + rax]\n    movzx ecx, byte ptr [rax + 16]\n    movzx edx, byte ptr [rax + 17]\n    shl edx, 8\n    or ecx, edx\n    test ecx, ecx\n    jz .Lyev_io_ld_close_eio\n    add [rsp + 8], rcx\n    lea rdi, [rax + 19]\n    cmp byte ptr [rdi], 46\n    jne .Lyev_io_ld_name\n    cmp byte ptr [rdi + 1], 0\n    je .Lyev_io_ld_entry\n    cmp byte ptr [rdi + 1], 46\n    jne .Lyev_io_ld_name\n    cmp byte ptr [rdi + 2], 0\n    je .Lyev_io_ld_entry\n.Lyev_io_ld_name:\n    call yev_cstr_to_string\n    mov rsi, rax\n    mov rdi, r12\n    call yev_list_push\n    jmp .Lyev_io_ld_entry\n.Lyev_io_ld_done:\n    mov rax, 3\n    mov rdi, rbx\n    syscall\n    xor edi, edi\n    mov rsi, r12\n    call yev_enum_make\n    jmp .Lyev_io_ld_ret\n.Lyev_io_ld_close_eio:\n    mov rax, -5\n.Lyev_io_ld_close_err:\n    mov r12, rax\n    mov rax, 3\n    mov rdi, rbx\n    syscall\n    mov rax, r12\n.Lyev_io_ld_err:\n    neg rax\n    mov rsi, rax\n    mov rdi, 1\n    call yev_enum_make\n.Lyev_io_ld_ret:\n    add rsp, 32\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_rt_io_stat:\n    push rbx\n    push r12\n    push r13\n    sub rsp, 160\n    mov r12, rsi\n    call yev_str_cstr\n    mov rbx, rax\n    mov rdi, 16\n    call yev_alloc\n    mov qword ptr [rax], 0\n    mov qword ptr [rax + 8], 0\n    mov r13, rax\n    mov rdi, 8\n    call yev_alloc\n    mov [rax], r13\n    mov [rsp + 144], rax\n    test r12, r12\n    jz .Lyev_io_st_lstat\n    mov rax, 4\n    mov rdi, rbx\n    mov rsi, rsp\n    syscall\n    jmp .Lyev_io_st_done\n.Lyev_io_st_lstat:\n    mov rax, 6\n    mov rdi, rbx\n    mov rsi, rsp\n    syscall\n.Lyev_io_st_done:\n    test rax, rax\n    js .Lyev_io_st_err\n    mov rdi, [rsp + 144]\n    xor esi, esi\n    call yev_list_push\n    mov eax, [rsp + 24]\n    and eax, 61440\n    cmp eax, 32768\n    je .Lyev_io_st_file\n    cmp eax, 16384\n    je .Lyev_io_st_dir\n    cmp eax, 40960\n    je .Lyev_io_st_link\n    mov r13, 3\n    jmp .Lyev_io_st_kind\n.Lyev_io_st_file:\n    xor r13d, r13d\n    jmp .Lyev_io_st_kind\n.Lyev_io_st_dir:\n    mov r13, 1\n    jmp .Lyev_io_st_kind\n.Lyev_io_st_link:\n    mov r13, 2\n.Lyev_io_st_kind:\n    mov rdi, [rsp + 144]\n    mov rsi, r13\n    call yev_list_push\n    mov rdi, [rsp + 144]\n    mov rsi, [rsp + 48]\n    call yev_list_push\n    mov rax, [rsp + 88]\n    mov rcx, 1000\n    imul rax, rcx\n    mov r13, rax\n    mov rax, [rsp + 96]\n    xor edx, edx\n    mov rcx, 1000000\n    div rcx\n    add r13, rax\n    mov rdi, [rsp + 144]\n    mov rsi, r13\n    call yev_list_push\n    mov eax, [rsp + 24]\n    and eax, 4095\n    mov r13, rax\n    mov rdi, [rsp + 144]\n    mov rsi, r13\n    call yev_list_push\n    mov rdi, [rsp + 144]\n    mov rsi, [rsp]\n    call yev_list_push\n    mov rdi, [rsp + 144]\n    mov rsi, [rsp + 8]\n    call yev_list_push\n    jmp .Lyev_io_st_ret\n.Lyev_io_st_err:\n    neg rax\n    mov r13, rax\n    mov rdi, [rsp + 144]\n    mov rsi, r13\n    call yev_list_push\n    mov r13, 6\n.Lyev_io_st_zeros:\n    mov rdi, [rsp + 144]\n    xor esi, esi\n    call yev_list_push\n    dec r13\n    jnz .Lyev_io_st_zeros\n.Lyev_io_st_ret:\n    mov rax, [rsp + 144]\n    add rsp, 160\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_rt_io_watch_open:\n    push rbx\n    push r12\n    call yev_str_cstr\n    mov rbx, rax\n    mov rax, 294\n    mov rdi, 526336\n    syscall\n    test rax, rax\n    js .Lyev_io_wo_ret\n    mov r12, rax\n    mov rax, 254\n    mov rdi, r12\n    mov rsi, rbx\n    mov rdx, 4046\n    syscall\n    test rax, rax\n    jns .Lyev_io_wo_ok\n    mov rbx, rax\n    mov rax, 3\n    mov rdi, r12\n    syscall\n    mov rax, rbx\n    jmp .Lyev_io_wo_ret\n.Lyev_io_wo_ok:\n    mov rax, r12\n.Lyev_io_wo_ret:\n    pop r12\n    pop rbx\n    ret\nyev_rt_io_watch_close:\n    cmp rdi, 0\n    jl .Lyev_io_wc_no\n    mov rax, 3\n    syscall\n    test rax, rax\n    jnz .Lyev_io_wc_no\n    mov rax, 1\n    ret\n.Lyev_io_wc_no:\n    xor eax, eax\n    ret\nyev_rt_io_watch_next:\n    push rbx\n    push r12\n    push r13\n    push r14\n    push r15\n    sub rsp, 64\n    mov rbx, rdi\n    mov r12, rsi\n    cmp rbx, 0\n    jl .Lyev_io_wn_einval\n    mov [rsp + 32], ebx\n    mov dword ptr [rsp + 36], 1\n    mov rax, 7\n    lea rdi, [rsp + 32]\n    mov rsi, 1\n    mov rdx, r12\n    syscall\n    cmp rax, -4\n    je .Lyev_io_wn_empty\n    test rax, rax\n    jz .Lyev_io_wn_empty\n    js .Lyev_io_wn_err\n    mov rdi, 65536\n    call yev_alloc\n    mov r13, rax\n.Lyev_io_wn_read:\n    mov rax, 0\n    mov rdi, rbx\n    mov rsi, r13\n    mov rdx, 65536\n    syscall\n    cmp rax, -4\n    je .Lyev_io_wn_read\n    cmp rax, -11\n    je .Lyev_io_wn_empty\n    test rax, rax\n    jz .Lyev_io_wn_empty\n    js .Lyev_io_wn_err\n    mov r14, rax\n    xor r15d, r15d\n    lea rax, [rip + .Lyev_empty_str]\n    mov [rsp], rax\n.Lyev_io_wn_event:\n    lea rax, [r15 + 16]\n    cmp rax, r14\n    ja .Lyev_io_wn_done\n    lea rax, [r13 + r15]\n    mov ecx, [rax + 4]\n    mov [rsp + 8], rcx\n    mov ecx, [rax + 12]\n    lea rdx, [rax + 16]\n    mov [rsp + 24], rdx\n    xor esi, esi\n.Lyev_io_wn_namelen:\n    cmp rsi, rcx\n    jae .Lyev_io_wn_have_len\n    cmp byte ptr [rdx + rsi], 0\n    je .Lyev_io_wn_have_len\n    inc rsi\n    jmp .Lyev_io_wn_namelen\n.Lyev_io_wn_have_len:\n    mov [rsp + 16], rsi\n    lea rax, [rcx + 16]\n    add r15, rax\n    mov rdi, [rsp + 8]\n    call yev_int_to_string\n    mov rsi, rax\n    mov rdi, [rsp]\n    call yev_str_concat\n    mov [rsp], rax\n    lea rdi, [rip + .Lyev_io_space]\n    mov rsi, 1\n    call yev_rt_string_from\n    mov rsi, rax\n    mov rdi, [rsp]\n    call yev_str_concat\n    mov [rsp], rax\n    mov rdi, [rsp + 16]\n    call yev_int_to_string\n    mov rsi, rax\n    mov rdi, [rsp]\n    call yev_str_concat\n    mov [rsp], rax\n    lea rdi, [rip + .Lyev_io_space]\n    mov rsi, 1\n    call yev_rt_string_from\n    mov rsi, rax\n    mov rdi, [rsp]\n    call yev_str_concat\n    mov [rsp], rax\n    mov rdi, [rsp + 24]\n    mov rsi, [rsp + 16]\n    call yev_rt_string_from\n    mov rsi, rax\n    mov rdi, [rsp]\n    call yev_str_concat\n    mov [rsp], rax\n    lea rdi, [rip + .Lyev_io_nl]\n    mov rsi, 1\n    call yev_rt_string_from\n    mov rsi, rax\n    mov rdi, [rsp]\n    call yev_str_concat\n    mov [rsp], rax\n    jmp .Lyev_io_wn_event\n.Lyev_io_wn_done:\n    mov rax, [rsp]\n    jmp .Lyev_io_wn_ret\n.Lyev_io_wn_empty:\n    lea rax, [rip + .Lyev_empty_str]\n    jmp .Lyev_io_wn_ret\n.Lyev_io_wn_einval:\n    mov rax, -22\n.Lyev_io_wn_err:\n    neg rax\n    mov rbx, rax\n    lea rdi, [rip + .Lyev_io_e]\n    mov rsi, 1\n    call yev_rt_string_from\n    mov r12, rax\n    mov rdi, rbx\n    call yev_int_to_string\n    mov rsi, rax\n    mov rdi, r12\n    call yev_str_concat\n.Lyev_io_wn_ret:\n    add rsp, 64\n    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop rbx\n    ret\n    .section .rodata\n.Lyev_io_space: .asciz \" \"\n.Lyev_io_nl: .asciz \"\\n\"\n.Lyev_io_e: .asciz \"E\"\n    .text\n");
+    parts.push("# ---- yev.io (spec 20.6) errno-typed file operations ----\n# Same surface and semantics as the Stage 0 runtimes\n# (docs/closure-io.md), adapted to self-host String\n# ({len, inline bytes}) and List layouts.\nyev_rt_io_read_file:\n    push rbx\n    push r12\n    push r13\n    push r14\n    push r15\n    call yev_str_cstr\n    mov rdi, rax\n    mov rax, 2\n    mov rsi, 524288\n    xor edx, edx\n    syscall\n    test rax, rax\n    js .Lyev_io_rf_err\n    mov rbx, rax\n    mov r12, 65536\n    xor r13d, r13d\n    lea rdi, [r12 + 8]\n    call yev_alloc\n    mov r14, rax\n.Lyev_io_rf_loop:\n    cmp r13, r12\n    jb .Lyev_io_rf_read\n    add r12, r12\n    lea rdi, [r12 + 8]\n    call yev_alloc\n    mov r15, rax\n    lea rdi, [rax + 8]\n    lea rsi, [r14 + 8]\n    mov rcx, r13\n    rep movsb\n    mov r14, r15\n.Lyev_io_rf_read:\n    mov rax, 0\n    mov rdi, rbx\n    lea rsi, [r14 + r13 + 8]\n    mov rdx, r12\n    sub rdx, r13\n    syscall\n    cmp rax, -4\n    je .Lyev_io_rf_read\n    test rax, rax\n    js .Lyev_io_rf_close_err\n    jz .Lyev_io_rf_done\n    add r13, rax\n    jmp .Lyev_io_rf_loop\n.Lyev_io_rf_done:\n    mov rax, 3\n    mov rdi, rbx\n    syscall\n    mov [r14], r13\n    xor edi, edi\n    mov rsi, r14\n    call yev_enum_make\n    jmp .Lyev_io_rf_ret\n.Lyev_io_rf_close_err:\n    mov r15, rax\n    mov rax, 3\n    mov rdi, rbx\n    syscall\n    mov rax, r15\n.Lyev_io_rf_err:\n    neg rax\n    mov rsi, rax\n    mov rdi, 1\n    call yev_enum_make\n.Lyev_io_rf_ret:\n    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_rt_io_read_range:\n    push rbx\n    push r12\n    push r13\n    push r14\n    push r15\n    test rsi, rsi\n    js .Lyev_io_rr_einval\n    test rdx, rdx\n    js .Lyev_io_rr_einval\n    mov r14, rsi\n    mov r15, rdx\n    call yev_str_cstr\n    mov rdi, rax\n    mov rax, 2\n    mov rsi, 524288\n    xor edx, edx\n    syscall\n    test rax, rax\n    js .Lyev_io_rr_err\n    mov rbx, rax\n    mov rax, 8\n    mov rdi, rbx\n    mov rsi, r14\n    xor edx, edx\n    syscall\n    test rax, rax\n    js .Lyev_io_rr_close_err\n    lea rdi, [r15 + 8]\n    call yev_alloc\n    mov r13, rax\n    xor r14d, r14d\n.Lyev_io_rr_loop:\n    cmp r14, r15\n    jae .Lyev_io_rr_done\n    mov rax, 0\n    mov rdi, rbx\n    lea rsi, [r13 + r14 + 8]\n    mov rdx, r15\n    sub rdx, r14\n    syscall\n    cmp rax, -4\n    je .Lyev_io_rr_loop\n    test rax, rax\n    js .Lyev_io_rr_close_err\n    jz .Lyev_io_rr_done\n    add r14, rax\n    jmp .Lyev_io_rr_loop\n.Lyev_io_rr_done:\n    mov rax, 3\n    mov rdi, rbx\n    syscall\n    mov [r13], r14\n    xor edi, edi\n    mov rsi, r13\n    call yev_enum_make\n    jmp .Lyev_io_rr_ret\n.Lyev_io_rr_close_err:\n    mov r15, rax\n    mov rax, 3\n    mov rdi, rbx\n    syscall\n    mov rax, r15\n    jmp .Lyev_io_rr_err\n.Lyev_io_rr_einval:\n    mov rax, -22\n.Lyev_io_rr_err:\n    neg rax\n    mov rsi, rax\n    mov rdi, 1\n    call yev_enum_make\n.Lyev_io_rr_ret:\n    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_rt_io_write_file:\n    mov edx, 577\n    jmp yev_io_write_common\nyev_rt_io_append_file:\n    mov edx, 1089\n    jmp yev_io_write_common\nyev_io_write_common:\n    push rbx\n    push r12\n    push r13\n    push r14\n    push r15\n    mov rbx, rsi\n    mov r15, rdx\n    call yev_str_cstr\n    mov rdi, rax\n    mov rax, 2\n    mov rsi, r15\n    or rsi, 524288\n    mov rdx, 420\n    syscall\n    test rax, rax\n    js .Lyev_io_wf_open_err\n    mov r12, rax\n    lea r14, [rbx + 8]\n    mov r15, [rbx]\n    xor r13d, r13d\n.Lyev_io_wf_loop:\n    test r15, r15\n    jz .Lyev_io_wf_close\n    mov rax, 1\n    mov rdi, r12\n    mov rsi, r14\n    mov rdx, r15\n    syscall\n    cmp rax, -4\n    je .Lyev_io_wf_loop\n    test rax, rax\n    jg .Lyev_io_wf_advance\n    test rax, rax\n    jz .Lyev_io_wf_eio\n    neg rax\n    mov r13, rax\n    jmp .Lyev_io_wf_close\n.Lyev_io_wf_eio:\n    mov r13, 5\n    jmp .Lyev_io_wf_close\n.Lyev_io_wf_advance:\n    add r14, rax\n    sub r15, rax\n    jmp .Lyev_io_wf_loop\n.Lyev_io_wf_close:\n    mov rax, 3\n    mov rdi, r12\n    syscall\n    test r13, r13\n    jnz .Lyev_io_wf_ret_errno\n    test rax, rax\n    jz .Lyev_io_wf_ret_errno\n    neg rax\n    mov r13, rax\n.Lyev_io_wf_ret_errno:\n    mov rax, r13\n    jmp .Lyev_io_wf_ret\n.Lyev_io_wf_open_err:\n    neg rax\n.Lyev_io_wf_ret:\n    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_rt_io_copy_file:\n    push rbx\n    push r12\n    push r13\n    push r14\n    push r15\n    sub rsp, 320\n    mov r12, rsi\n    xor r15d, r15d\n    call yev_str_cstr\n    mov rbx, rax\n    mov rdi, r12\n    call yev_str_cstr\n    mov r12, rax\n    mov rax, 4\n    mov rdi, rbx\n    mov rsi, rsp\n    syscall\n    test rax, rax\n    js .Lyev_io_cp_err_ret\n    mov eax, [rsp + 24]\n    and eax, 61440\n    cmp eax, 16384\n    je .Lyev_io_cp_eisdir\n    mov rax, 2\n    mov rdi, rbx\n    mov rsi, 524288\n    xor edx, edx\n    syscall\n    test rax, rax\n    js .Lyev_io_cp_err_ret\n    mov r13, rax\n    mov rax, 5\n    mov rdi, r13\n    mov rsi, rsp\n    syscall\n    test rax, rax\n    js .Lyev_io_cp_src_err\n    mov eax, [rsp + 24]\n    and eax, 4095\n    mov [rsp + 296], rax\n    mov rax, 2\n    mov rdi, r12\n    mov rsi, 524353\n    mov rdx, 438\n    syscall\n    test rax, rax\n    js .Lyev_io_cp_src_err\n    mov r14, rax\n    mov rax, 5\n    mov rdi, r14\n    lea rsi, [rsp + 144]\n    syscall\n    test rax, rax\n    js .Lyev_io_cp_both_err\n    mov rax, [rsp]\n    cmp rax, [rsp + 144]\n    jne .Lyev_io_cp_truncate\n    mov rax, [rsp + 8]\n    cmp rax, [rsp + 152]\n    je .Lyev_io_cp_same\n.Lyev_io_cp_truncate:\n    mov rax, 77\n    mov rdi, r14\n    xor esi, esi\n    syscall\n    test rax, rax\n    js .Lyev_io_cp_both_err\n    mov rdi, 32768\n    call yev_alloc\n    mov [rsp + 288], rax\n.Lyev_io_cp_loop:\n    mov rax, 0\n    mov rdi, r13\n    mov rsi, [rsp + 288]\n    mov rdx, 32768\n    syscall\n    cmp rax, -4\n    je .Lyev_io_cp_loop\n    test rax, rax\n    js .Lyev_io_cp_loop_err\n    jz .Lyev_io_cp_chmod\n    mov [rsp + 304], rax\n    mov qword ptr [rsp + 312], 0\n.Lyev_io_cp_write:\n    mov rax, [rsp + 312]\n    cmp rax, [rsp + 304]\n    jae .Lyev_io_cp_loop\n    mov rax, 1\n    mov rdi, r14\n    mov rsi, [rsp + 288]\n    add rsi, [rsp + 312]\n    mov rdx, [rsp + 304]\n    sub rdx, [rsp + 312]\n    syscall\n    cmp rax, -4\n    je .Lyev_io_cp_write\n    test rax, rax\n    jg .Lyev_io_cp_wrote\n    test rax, rax\n    jz .Lyev_io_cp_weio\n    neg rax\n    mov r15, rax\n    jmp .Lyev_io_cp_close\n.Lyev_io_cp_weio:\n    mov r15, 5\n    jmp .Lyev_io_cp_close\n.Lyev_io_cp_wrote:\n    add [rsp + 312], rax\n    jmp .Lyev_io_cp_write\n.Lyev_io_cp_loop_err:\n    neg rax\n    mov r15, rax\n    jmp .Lyev_io_cp_close\n.Lyev_io_cp_chmod:\n    mov rax, 91\n    mov rdi, r14\n    mov rsi, [rsp + 296]\n    syscall\n    test rax, rax\n    jz .Lyev_io_cp_close\n    neg rax\n    mov r15, rax\n.Lyev_io_cp_close:\n    mov rax, 3\n    mov rdi, r14\n    syscall\n    test r15, r15\n    jnz .Lyev_io_cp_close_src\n    test rax, rax\n    jz .Lyev_io_cp_close_src\n    neg rax\n    mov r15, rax\n.Lyev_io_cp_close_src:\n    mov rax, 3\n    mov rdi, r13\n    syscall\n    mov rax, r15\n    jmp .Lyev_io_cp_ret\n.Lyev_io_cp_same:\n    mov r15, 22\n    jmp .Lyev_io_cp_close\n.Lyev_io_cp_both_err:\n    neg rax\n    mov r15, rax\n    jmp .Lyev_io_cp_close\n.Lyev_io_cp_src_err:\n    neg rax\n    mov r15, rax\n    mov rax, 3\n    mov rdi, r13\n    syscall\n    mov rax, r15\n    jmp .Lyev_io_cp_ret\n.Lyev_io_cp_eisdir:\n    mov rax, 21\n    jmp .Lyev_io_cp_ret\n.Lyev_io_cp_err_ret:\n    neg rax\n.Lyev_io_cp_ret:\n    add rsp, 320\n    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_rt_io_rename:\n    push rbx\n    push r12\n    mov r12, rsi\n    call yev_str_cstr\n    mov rbx, rax\n    mov rdi, r12\n    call yev_str_cstr\n    mov rsi, rax\n    mov rdi, rbx\n    mov rax, 82\n    syscall\n    test rax, rax\n    jz .Lyev_io_zero2\n    neg rax\n    jmp .Lyev_io_rn_ret\n.Lyev_io_zero2:\n    xor eax, eax\n.Lyev_io_rn_ret:\n    pop r12\n    pop rbx\n    ret\nyev_rt_io_chmod:\n    push rbx\n    mov rbx, rsi\n    call yev_str_cstr\n    mov rdi, rax\n    mov rsi, rbx\n    mov rax, 90\n    syscall\n    test rax, rax\n    jz .Lyev_io_chmod_zero\n    neg rax\n    pop rbx\n    ret\n.Lyev_io_chmod_zero:\n    xor eax, eax\n    pop rbx\n    ret\nyev_rt_io_remove:\n    call yev_str_cstr\n    mov rdi, rax\n    mov rax, 87\n    syscall\n    test rax, rax\n    jz .Lyev_io_zero\n    neg rax\n    ret\nyev_rt_io_mkdir:\n    call yev_str_cstr\n    mov rdi, rax\n    mov rax, 83\n    mov rsi, 511\n    syscall\n    test rax, rax\n    jz .Lyev_io_zero\n    neg rax\n    ret\nyev_rt_io_rmdir:\n    call yev_str_cstr\n    mov rdi, rax\n    mov rax, 84\n    syscall\n    test rax, rax\n    jz .Lyev_io_zero\n    neg rax\n    ret\n.Lyev_io_zero:\n    xor eax, eax\n    ret\nyev_rt_io_list_dir:\n    push rbx\n    push r12\n    push r13\n    sub rsp, 32\n    call yev_str_cstr\n    mov rdi, rax\n    mov rax, 2\n    mov rsi, 589824\n    xor edx, edx\n    syscall\n    test rax, rax\n    js .Lyev_io_ld_err\n    mov rbx, rax\n    mov rdi, 16\n    call yev_alloc\n    mov qword ptr [rax], 0\n    mov qword ptr [rax + 8], 0\n    mov r12, rax\n    mov rdi, 8\n    call yev_alloc\n    mov [rax], r12\n    mov r12, rax\n    mov rdi, 32768\n    call yev_alloc\n    mov r13, rax\n.Lyev_io_ld_read:\n    mov rax, 217\n    mov rdi, rbx\n    mov rsi, r13\n    mov rdx, 32768\n    syscall\n    cmp rax, -4\n    je .Lyev_io_ld_read\n    test rax, rax\n    js .Lyev_io_ld_close_err\n    jz .Lyev_io_ld_done\n    mov [rsp], rax\n    mov qword ptr [rsp + 8], 0\n.Lyev_io_ld_entry:\n    mov rax, [rsp + 8]\n    cmp rax, [rsp]\n    jae .Lyev_io_ld_read\n    lea rax, [r13 + rax]\n    movzx ecx, byte ptr [rax + 16]\n    movzx edx, byte ptr [rax + 17]\n    shl edx, 8\n    or ecx, edx\n    test ecx, ecx\n    jz .Lyev_io_ld_close_eio\n    add [rsp + 8], rcx\n    lea rdi, [rax + 19]\n    cmp byte ptr [rdi], 46\n    jne .Lyev_io_ld_name\n    cmp byte ptr [rdi + 1], 0\n    je .Lyev_io_ld_entry\n    cmp byte ptr [rdi + 1], 46\n    jne .Lyev_io_ld_name\n    cmp byte ptr [rdi + 2], 0\n    je .Lyev_io_ld_entry\n.Lyev_io_ld_name:\n    call yev_cstr_to_string\n    mov rsi, rax\n    mov rdi, r12\n    call yev_list_push\n    jmp .Lyev_io_ld_entry\n.Lyev_io_ld_done:\n    mov rax, 3\n    mov rdi, rbx\n    syscall\n    xor edi, edi\n    mov rsi, r12\n    call yev_enum_make\n    jmp .Lyev_io_ld_ret\n.Lyev_io_ld_close_eio:\n    mov rax, -5\n.Lyev_io_ld_close_err:\n    mov r12, rax\n    mov rax, 3\n    mov rdi, rbx\n    syscall\n    mov rax, r12\n.Lyev_io_ld_err:\n    neg rax\n    mov rsi, rax\n    mov rdi, 1\n    call yev_enum_make\n.Lyev_io_ld_ret:\n    add rsp, 32\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_rt_io_stat:\n    push rbx\n    push r12\n    push r13\n    sub rsp, 160\n    mov r12, rsi\n    call yev_str_cstr\n    mov rbx, rax\n    mov rdi, 16\n    call yev_alloc\n    mov qword ptr [rax], 0\n    mov qword ptr [rax + 8], 0\n    mov r13, rax\n    mov rdi, 8\n    call yev_alloc\n    mov [rax], r13\n    mov [rsp + 144], rax\n    test r12, r12\n    jz .Lyev_io_st_lstat\n    mov rax, 4\n    mov rdi, rbx\n    mov rsi, rsp\n    syscall\n    jmp .Lyev_io_st_done\n.Lyev_io_st_lstat:\n    mov rax, 6\n    mov rdi, rbx\n    mov rsi, rsp\n    syscall\n.Lyev_io_st_done:\n    test rax, rax\n    js .Lyev_io_st_err\n    mov rdi, [rsp + 144]\n    xor esi, esi\n    call yev_list_push\n    mov eax, [rsp + 24]\n    and eax, 61440\n    cmp eax, 32768\n    je .Lyev_io_st_file\n    cmp eax, 16384\n    je .Lyev_io_st_dir\n    cmp eax, 40960\n    je .Lyev_io_st_link\n    mov r13, 3\n    jmp .Lyev_io_st_kind\n.Lyev_io_st_file:\n    xor r13d, r13d\n    jmp .Lyev_io_st_kind\n.Lyev_io_st_dir:\n    mov r13, 1\n    jmp .Lyev_io_st_kind\n.Lyev_io_st_link:\n    mov r13, 2\n.Lyev_io_st_kind:\n    mov rdi, [rsp + 144]\n    mov rsi, r13\n    call yev_list_push\n    mov rdi, [rsp + 144]\n    mov rsi, [rsp + 48]\n    call yev_list_push\n    mov rax, [rsp + 88]\n    mov rcx, 1000\n    imul rax, rcx\n    mov r13, rax\n    mov rax, [rsp + 96]\n    xor edx, edx\n    mov rcx, 1000000\n    div rcx\n    add r13, rax\n    mov rdi, [rsp + 144]\n    mov rsi, r13\n    call yev_list_push\n    mov eax, [rsp + 24]\n    and eax, 4095\n    mov r13, rax\n    mov rdi, [rsp + 144]\n    mov rsi, r13\n    call yev_list_push\n    mov rdi, [rsp + 144]\n    mov rsi, [rsp]\n    call yev_list_push\n    mov rdi, [rsp + 144]\n    mov rsi, [rsp + 8]\n    call yev_list_push\n    jmp .Lyev_io_st_ret\n.Lyev_io_st_err:\n    neg rax\n    mov r13, rax\n    mov rdi, [rsp + 144]\n    mov rsi, r13\n    call yev_list_push\n    mov r13, 6\n.Lyev_io_st_zeros:\n    mov rdi, [rsp + 144]\n    xor esi, esi\n    call yev_list_push\n    dec r13\n    jnz .Lyev_io_st_zeros\n.Lyev_io_st_ret:\n    mov rax, [rsp + 144]\n    add rsp, 160\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_rt_io_watch_open:\n    push rbx\n    push r12\n    call yev_str_cstr\n    mov rbx, rax\n    mov rax, 294\n    mov rdi, 526336\n    syscall\n    test rax, rax\n    js .Lyev_io_wo_ret\n    mov r12, rax\n    mov rax, 254\n    mov rdi, r12\n    mov rsi, rbx\n    mov rdx, 4046\n    syscall\n    test rax, rax\n    jns .Lyev_io_wo_ok\n    mov rbx, rax\n    mov rax, 3\n    mov rdi, r12\n    syscall\n    mov rax, rbx\n    jmp .Lyev_io_wo_ret\n.Lyev_io_wo_ok:\n    mov rax, r12\n.Lyev_io_wo_ret:\n    pop r12\n    pop rbx\n    ret\nyev_rt_io_watch_close:\n    cmp rdi, 0\n    jl .Lyev_io_wc_no\n    mov rax, 3\n    syscall\n    test rax, rax\n    jnz .Lyev_io_wc_no\n    mov rax, 1\n    ret\n.Lyev_io_wc_no:\n    xor eax, eax\n    ret\nyev_rt_io_watch_next:\n    push rbx\n    push r12\n    push r13\n    push r14\n    push r15\n    sub rsp, 64\n    mov rbx, rdi\n    mov r12, rsi\n    cmp rbx, 0\n    jl .Lyev_io_wn_einval\n    mov [rsp + 32], ebx\n    mov dword ptr [rsp + 36], 1\n    mov rax, 7\n    lea rdi, [rsp + 32]\n    mov rsi, 1\n    mov rdx, r12\n    syscall\n    cmp rax, -4\n    je .Lyev_io_wn_empty\n    test rax, rax\n    jz .Lyev_io_wn_empty\n    js .Lyev_io_wn_err\n    mov rdi, 65536\n    call yev_alloc\n    mov r13, rax\n.Lyev_io_wn_read:\n    mov rax, 0\n    mov rdi, rbx\n    mov rsi, r13\n    mov rdx, 65536\n    syscall\n    cmp rax, -4\n    je .Lyev_io_wn_read\n    cmp rax, -11\n    je .Lyev_io_wn_empty\n    test rax, rax\n    jz .Lyev_io_wn_empty\n    js .Lyev_io_wn_err\n    mov r14, rax\n    xor r15d, r15d\n    lea rax, [rip + .Lyev_empty_str]\n    mov [rsp], rax\n.Lyev_io_wn_event:\n    lea rax, [r15 + 16]\n    cmp rax, r14\n    ja .Lyev_io_wn_done\n    lea rax, [r13 + r15]\n    mov ecx, [rax + 4]\n    mov [rsp + 8], rcx\n    mov ecx, [rax + 12]\n    lea rdx, [rax + 16]\n    mov [rsp + 24], rdx\n    xor esi, esi\n.Lyev_io_wn_namelen:\n    cmp rsi, rcx\n    jae .Lyev_io_wn_have_len\n    cmp byte ptr [rdx + rsi], 0\n    je .Lyev_io_wn_have_len\n    inc rsi\n    jmp .Lyev_io_wn_namelen\n.Lyev_io_wn_have_len:\n    mov [rsp + 16], rsi\n    lea rax, [rcx + 16]\n    add r15, rax\n    mov rdi, [rsp + 8]\n    call yev_int_to_string\n    mov rsi, rax\n    mov rdi, [rsp]\n    call yev_str_concat\n    mov [rsp], rax\n    lea rdi, [rip + .Lyev_io_space]\n    mov rsi, 1\n    call yev_rt_string_from\n    mov rsi, rax\n    mov rdi, [rsp]\n    call yev_str_concat\n    mov [rsp], rax\n    mov rdi, [rsp + 16]\n    call yev_int_to_string\n    mov rsi, rax\n    mov rdi, [rsp]\n    call yev_str_concat\n    mov [rsp], rax\n    lea rdi, [rip + .Lyev_io_space]\n    mov rsi, 1\n    call yev_rt_string_from\n    mov rsi, rax\n    mov rdi, [rsp]\n    call yev_str_concat\n    mov [rsp], rax\n    mov rdi, [rsp + 24]\n    mov rsi, [rsp + 16]\n    call yev_rt_string_from\n    mov rsi, rax\n    mov rdi, [rsp]\n    call yev_str_concat\n    mov [rsp], rax\n    lea rdi, [rip + .Lyev_io_nl]\n    mov rsi, 1\n    call yev_rt_string_from\n    mov rsi, rax\n    mov rdi, [rsp]\n    call yev_str_concat\n    mov [rsp], rax\n    jmp .Lyev_io_wn_event\n.Lyev_io_wn_done:\n    mov rax, [rsp]\n    jmp .Lyev_io_wn_ret\n.Lyev_io_wn_empty:\n    lea rax, [rip + .Lyev_empty_str]\n    jmp .Lyev_io_wn_ret\n.Lyev_io_wn_einval:\n    mov rax, -22\n.Lyev_io_wn_err:\n    neg rax\n    mov rbx, rax\n    lea rdi, [rip + .Lyev_io_e]\n    mov rsi, 1\n    call yev_rt_string_from\n    mov r12, rax\n    mov rdi, rbx\n    call yev_int_to_string\n    mov rsi, rax\n    mov rdi, r12\n    call yev_str_concat\n.Lyev_io_wn_ret:\n    add rsp, 64\n    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop rbx\n    ret\n    .section .rodata\n.Lyev_io_space: .asciz \" \"\n.Lyev_io_nl: .asciz \"\\n\"\n.Lyev_io_e: .asciz \"E\"\n    .text\n");
     return join_texts(parts);
 }
 fn skip_balanced(ctx: &mut Ctx, src: &String, pos: Int, open: &String,
@@ -5753,7 +5959,7 @@ fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
     }
     var is_generic: Bool = false;
     var tp_names: List<String> = [];
-    var tp_bounds: List<Int> = [];
+    var tp_bounds: List<String> = [];
     if at_text(ctx, src, p, &"<") {
         if ctx.cur_owner >= 0 {
             if ctx.in_actor == 1 {
@@ -5786,21 +5992,41 @@ fn prescan_fn(ctx: &mut Ctx, src: &String, pos: Int, mode: Int) -> Int {
                     dup_msg = dup_msg + "`";
                     die_int(src, pos, &dup_msg);
                 }
-                var bound: Int = 0 - 1;
+                var bound: String = "";
                 let colon_end: Int = eat(ctx, src, p, &":");
                 if colon_end != p {
-                    var bound_r: Res = expect_ident(
-                        ctx, src, colon_end);
-                    p = bound_r.pos;
-                    bound = find_trait(ctx, &bound_r.text);
-                    if bound < 0 {
-                        var bound_msg: String = "unknown trait `";
-                        bound_msg = bound_msg + &bound_r.text;
-                        bound_msg = bound_msg
-                            + "` in bound on `";
-                        bound_msg = bound_msg + &tp_r.text;
-                        bound_msg = bound_msg + "`";
-                        die_int(src, pos, &bound_msg);
+                    var bound_pos: Int = colon_end;
+                    var more_bound: Bool = true;
+                    while more_bound {
+                        var bound_r: Res = expect_ident(
+                            ctx, src, bound_pos);
+                        p = bound_r.pos;
+                        let bound_idx: Int =
+                            find_trait(ctx, &bound_r.text);
+                        if bound_idx < 0 {
+                            var bound_msg: String =
+                                "unknown trait `";
+                            bound_msg = bound_msg
+                                + &bound_r.text;
+                            bound_msg = bound_msg
+                                + "` in bound on `";
+                            bound_msg = bound_msg
+                                + &tp_r.text;
+                            bound_msg = bound_msg + "`";
+                            die_int(src, pos, &bound_msg);
+                        }
+                        if bound.len() > 0 {
+                            bound = bound + ",";
+                        }
+                        bound = bound
+                            + &int_to_string(bound_idx);
+                        let plus_end: Int =
+                            eat(ctx, src, p, &"+");
+                        if plus_end == p {
+                            more_bound = false;
+                        } else {
+                            bound_pos = plus_end;
+                        }
                     }
                 }
                 tp_names.push(dup(&tp_r.text));
@@ -7347,6 +7573,22 @@ fn override_sig_matches(ctx: &mut Ctx, child_fn: Int,
 // override/abstract/implements rules. This is the self
 // compiler's counterpart of Stage 0's inheritance checker
 // for the subset it executes.
+fn demangle_ovm(name: &String) -> String {
+    if starts_with(name, &"__yev_lt_ovm_") {
+        let rest: String = name.slice(13, name.len());
+        var i: Int = 0;
+        while i + 1 < rest.len() {
+            if rest.byte_at(i) == 95
+                && rest.byte_at(i + 1) == 95 {
+                return rest.slice(0, i);
+            }
+            i = i + 1;
+        }
+        return rest;
+    }
+    return dup(name);
+}
+
 fn validate_inheritance(ctx: &mut Ctx, src: &String) -> Unit {
     var ty: Int = 0;
     while ty < ctx.tys_kind.len() {
@@ -7550,7 +7792,7 @@ fn validate_inheritance(ctx: &mut Ctx, src: &String) -> Unit {
             if (ctx.m_flags[m] & 1) != 0 {
                 if (ctx.tys_flags[owner] & 5) == 0 {
                     var msg: String = "`abstract` method `";
-                    msg = msg + &mname;
+                    msg = msg + &demangle_ovm(&mname);
                     msg = msg + "` in class `";
                     msg = msg + type_name(ctx, owner);
                     msg = msg + "`, which is not `abstract` or `sealed`";
@@ -7558,19 +7800,19 @@ fn validate_inheritance(ctx: &mut Ctx, src: &String) -> Unit {
                 }
                 if ctx.m_self[m] != 2 && ctx.m_self[m] != 3 {
                     var msg: String = "`abstract` method `";
-                    msg = msg + &mname;
+                    msg = msg + &demangle_ovm(&mname);
                     msg = msg + "` must take `self: &Self` or `self: &mut Self`";
                     die_int(src, ctx.m_pos[m], &msg);
                 }
                 if ctx.m_vis[m] == 2 {
                     var msg: String = "`abstract` method `";
-                    msg = msg + &mname;
+                    msg = msg + &demangle_ovm(&mname);
                     msg = msg + "` cannot be `private`";
                     die_int(src, ctx.m_pos[m], &msg);
                 }
                 if (ctx.m_flags[m] & 2) != 0 {
                     var msg: String = "method `";
-                    msg = msg + &mname;
+                    msg = msg + &demangle_ovm(&mname);
                     msg = msg + "` cannot be both `abstract` and `final`";
                     die_int(src, ctx.m_pos[m], &msg);
                 }
@@ -7585,14 +7827,14 @@ fn validate_inheritance(ctx: &mut Ctx, src: &String) -> Unit {
                     && ctx.m_self[m] == 0 {
                     if (ctx.m_flags[m] & 4) != 0 {
                         var msg: String = "associated function `";
-                        msg = msg + &mname;
+                        msg = msg + &demangle_ovm(&mname);
                         msg = msg + "` cannot be marked `override`; associated functions are shadowed, not overridden";
                         die_int(src, ctx.m_pos[m], &msg);
                     }
                 } else if ctx.m_self[ancestor] == 0
                     || ctx.m_self[m] == 0 {
                     var msg: String = "method `";
-                    msg = msg + &mname;
+                    msg = msg + &demangle_ovm(&mname);
                     msg = msg + "` in class `";
                     msg = msg + type_name(ctx, owner);
                     msg = msg + "` conflicts with the associated function/method of the same name in an ancestor";
@@ -7601,7 +7843,7 @@ fn validate_inheritance(ctx: &mut Ctx, src: &String) -> Unit {
                     if ctx.fn_async[ctx.m_fn[m]]
                         != ctx.fn_async[ctx.m_fn[ancestor]] {
                         var msg: String = "method `";
-                        msg = msg + &mname;
+                        msg = msg + &demangle_ovm(&mname);
                         msg = msg + "` in class `";
                         msg = msg + type_name(ctx, owner);
                         msg = msg
@@ -7611,7 +7853,7 @@ fn validate_inheritance(ctx: &mut Ctx, src: &String) -> Unit {
                     if ctx.m_trait[m] < 0
                         && (ctx.m_flags[m] & 4) == 0 {
                         var msg: String = "method `";
-                        msg = msg + &mname;
+                        msg = msg + &demangle_ovm(&mname);
                         msg = msg + "` in class `";
                         msg = msg + type_name(ctx, owner);
                         msg = msg + "` overrides an ancestor method; mark it `override`";
@@ -7619,7 +7861,7 @@ fn validate_inheritance(ctx: &mut Ctx, src: &String) -> Unit {
                     }
                     if (ctx.m_flags[ancestor] & 2) != 0 {
                         var msg: String = "method `";
-                        msg = msg + &mname;
+                        msg = msg + &demangle_ovm(&mname);
                         msg = msg + "` cannot override `final` method of class `";
                         msg = msg + type_name(ctx,
                                               ctx.m_owner[ancestor]);
@@ -7628,7 +7870,7 @@ fn validate_inheritance(ctx: &mut Ctx, src: &String) -> Unit {
                     }
                     if ctx.m_self[m] == 1 {
                         var msg: String = "method `";
-                        msg = msg + &mname;
+                        msg = msg + &demangle_ovm(&mname);
                         msg = msg + "` takes `self` by value and cannot override a virtual method";
                         die_int(src, ctx.m_pos[m], &msg);
                     }
@@ -7638,7 +7880,7 @@ fn validate_inheritance(ctx: &mut Ctx, src: &String) -> Unit {
                                ctx.m_fn[ancestor],
                                &mname) {
                         var msg: String = "override `";
-                        msg = msg + &mname;
+                        msg = msg + &demangle_ovm(&mname);
                         msg = msg + "` in class `";
                         msg = msg + type_name(ctx, owner);
                         msg = msg + "` does not match the ancestor signature";
@@ -7646,7 +7888,7 @@ fn validate_inheritance(ctx: &mut Ctx, src: &String) -> Unit {
                     }
                     if ctx.m_vis[m] > ctx.m_vis[ancestor] {
                         var msg: String = "override `";
-                        msg = msg + &mname;
+                        msg = msg + &demangle_ovm(&mname);
                         msg = msg + "` in class `";
                         msg = msg + type_name(ctx, owner);
                         msg = msg + "` narrows the visibility of the ancestor method";
@@ -7655,7 +7897,7 @@ fn validate_inheritance(ctx: &mut Ctx, src: &String) -> Unit {
                 }
             } else if (ctx.m_flags[m] & 4) != 0 {
                 var msg: String = "`override` method `";
-                msg = msg + &mname;
+                msg = msg + &demangle_ovm(&mname);
                 msg = msg + "` in class `";
                 msg = msg + type_name(ctx, owner);
                 msg = msg + "` overrides nothing: no ancestor declares it";
@@ -7663,7 +7905,7 @@ fn validate_inheritance(ctx: &mut Ctx, src: &String) -> Unit {
             }
         } else if ctx.m_flags[m] != 0 {
             var msg: String = "`abstract`/`final`/`override` method `";
-            msg = msg + &ctx.m_name[m];
+            msg = msg + &demangle_ovm(&ctx.m_name[m]);
             msg = msg + "` is only allowed in a class or an inherent `impl` of a class";
             die_int(src, ctx.m_pos[m], &msg);
         }
@@ -7687,7 +7929,7 @@ fn validate_inheritance(ctx: &mut Ctx, src: &String) -> Unit {
                         var msg: String = "class `";
                         msg = msg + type_name(ctx, ty);
                         msg = msg + "` does not implement `abstract` method `";
-                        msg = msg + &mm_name;
+                        msg = msg + &demangle_ovm(&mm_name);
                         msg = msg + "`; implement it with `override` or declare the class `abstract`";
                         die_int(src, ctx.tys_pos[ty], &msg);
                     }
@@ -8104,6 +8346,10 @@ fn validate_consts(ctx: &mut Ctx, src: &String) -> Unit {
     }
     i = 0;
     while i < ctx.const_names.len() {
+        if starts_with(&ctx.const_names[i],
+                       &"__yev_static_") {
+            i = i + 1;
+        } else {
         let text: String = dup(&ctx.const_vals[i]);
         ctx.cache_pos = 0 - 1;
     ctx.cache2_pos = 0 - 1;
@@ -8192,6 +8438,7 @@ fn validate_consts(ctx: &mut Ctx, src: &String) -> Unit {
         check_ty(ctx, src, 0, r.ty, ctx.const_tys[i],
                  &"const initializer");
         i = i + 1;
+        }
     }
 }
 
@@ -8261,12 +8508,33 @@ fn compile_program(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
     }
     var p: Int = pos;
     var parts: List<String> = [];
-    parts.push("    .intel_syntax noprefix\n"
-        + "    .section .bss\nyev_bss_start:\n"
-        + "    .text\n");
+    var bss_cells: String = "    .intel_syntax noprefix\n"
+        + "    .section .bss\nyev_bss_start:\n";
+    var sci: Int = 0;
+    while sci < ctx.const_names.len() {
+        if starts_with(&ctx.const_names[sci],
+                       &"__yev_static_") {
+            bss_cells = bss_cells + "yev_cell_"
+                + &ctx.const_names[sci] + ": .zero 8\n";
+        }
+        sci = sci + 1;
+    }
+    bss_cells = bss_cells + "    .text\n";
+    parts.push(bss_cells);
     parts.push("    .globl _start\n_start:\n");
     parts.push("    mov rdi, [rsp]\n    lea rsi, [rsp + 8]\n");
     parts.push("    call yev_init\n");
+    var sfi: Int = 0;
+    while sfi < ctx.fns.len() {
+        if starts_with(&ctx.fns[sfi],
+                       &"__yev_static_init_") {
+            var call_init: String = "    call ";
+            call_init = call_init
+                + &fn_label(&ctx.fns[sfi]) + "\n";
+            parts.push(call_init);
+        }
+        sfi = sfi + 1;
+    }
     parts.push("    call main\n    mov rdi, rax\n");
     parts.push("    mov rax, 231\n    syscall\n");
     while !at_kind(ctx, src, p, K_EOF) {
@@ -11353,7 +11621,12 @@ fn compile_place_assign(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
                 &"`super` is only available inside a method of a class that extends another class");
         }
     }
-    if var_idx < 0 {
+    var static_const: Int = 0 - 1;
+    if var_idx < 0 && starts_with(&name_r.text,
+                                  &"__yev_static_") {
+        static_const = find_const(ctx, &name_r.text);
+    }
+    if var_idx < 0 && static_const < 0 {
         var msg: String = "unknown name `";
         msg = msg + &name_r.text;
         msg = msg + "`";
@@ -11392,12 +11665,27 @@ fn compile_place_assign(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
     let op_tok: Tok = peek(ctx, src, p);
     let op: String = dup(&op_tok.text);
     p = op_tok.end;
-    let base_mut: Int = ctx.muts[var_idx];
-    var place_ty: Int = if super_place_ty >= 0 {
-        super_place_ty
+    let base_mut: Int = if static_const >= 0 {
+        1
     } else {
-        ctx.var_tys[var_idx]
+        ctx.muts[var_idx]
     };
+    var place_ty: Int = ctx.var_tys[0];
+    if super_place_ty >= 0 {
+        place_ty = super_place_ty;
+    } else if static_const >= 0 {
+        place_ty = ctx.const_tys[static_const];
+    } else {
+        place_ty = ctx.var_tys[var_idx];
+    }
+    var lazy_place: Bool = false;
+    var lzi: Int = 0;
+    while lzi < step_name.len() {
+        if starts_with(&step_name[lzi], &"__yev_lazy_") {
+            lazy_place = true;
+        }
+        lzi = lzi + 1;
+    }
     if step_kind.len() == 0 {
         if base_mut != 1 {
             var msg: String = "cannot assign to immutable `";
@@ -11405,7 +11693,8 @@ fn compile_place_assign(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
             msg = msg + "`";
             return die_res(src, pos, &msg);
         }
-    } else if base_mut == 0 || base_mut == 3 {
+    } else if (base_mut == 0 || base_mut == 3)
+        && !lazy_place {
         var msg: String = "cannot mutate through immutable `";
         msg = msg + &name_r.text;
         msg = msg + "`";
@@ -11418,7 +11707,12 @@ fn compile_place_assign(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
     var prop_name: String = "";
     var prop_setter: Int = 0 - 1;
     if step_kind.len() > 0 {
-        out = out + var_load(ctx, var_idx);
+        if static_const >= 0 {
+            out = out + "    mov rax, [rip + yev_cell_"
+                + &name_r.text + "]\n";
+        } else {
+            out = out + var_load(ctx, var_idx);
+        }
         var i: Int = 0;
         while i < step_kind.len() {
             let last: Bool = i == step_kind.len() - 1;
@@ -11579,6 +11873,19 @@ fn compile_place_assign(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         out = out + emit_property_dispatch(
             ctx, src, pos, prop_recv_ty, prop_setter,
             &prop_name, 2, if super_place_ty >= 0 { 1 } else { 0 });
+    } else if step_kind.len() == 0 && static_const >= 0 {
+        if str_eq(&op, &"=") {
+            out = out + "    mov [rip + yev_cell_"
+                + &name_r.text + "], rax\n";
+        } else {
+            out = out + "    mov rcx, rax\n";
+            out = out + "    mov rax, [rip + yev_cell_"
+                + &name_r.text + "]\n";
+            out = out + binary_tail(
+                ctx, &op.slice(0, op.len() - 1), place_ty);
+            out = out + "    mov [rip + yev_cell_"
+                + &name_r.text + "], rax\n";
+        }
     } else if step_kind.len() == 0 {
         if str_eq(&op, &"=") {
             if ctx.tys_kind[place_ty] == 13 {
@@ -14906,6 +15213,25 @@ fn compile_qualified(ctx: &mut Ctx, src: &String, pos: Int,
                                          paren_pos, end_pos);
     }
     if ty < 0 || ctx.tys_kind[ty] != 5 {
+        // Imported static field: the declaring file's
+        // desugar emitted the cell const; this file's
+        // desugar could not see the declaration.
+        if !has_paren {
+            var cell_name: String = "__yev_static_";
+            cell_name = cell_name + type_name_text;
+            cell_name = cell_name + "_";
+            cell_name = cell_name + &var_r.text;
+            let cell_idx: Int = find_const(ctx, &cell_name);
+            if cell_idx >= 0 {
+                var load: String =
+                    "    mov rax, [rip + yev_cell_";
+                load = load + &cell_name + "]\n";
+                load = load + emit_clone(
+                    ctx, ctx.const_tys[cell_idx], 0);
+                return Res { text: load, pos: var_r.pos,
+                             ty: ctx.const_tys[cell_idx] };
+            }
+        }
         var msg: String = "unknown name `";
         msg = msg + type_name_text;
         msg = msg + "::";
@@ -14984,7 +15310,10 @@ fn compile_class_literal(ctx: &mut Ctx, src: &String, pos: Int,
             }
             j = j + 1;
         }
-        if !found && ctx.fld_def[ctx.tys_off[ty] + i] < 0 {
+        if !found && ctx.fld_def[ctx.tys_off[ty] + i] < 0
+            && !starts_with(
+                   &ctx.fld_name[ctx.tys_off[ty] + i],
+                   &"__yev_lazy_") {
             var msg: String = "missing field `";
             msg = msg + &ctx.fld_name[ctx.tys_off[ty] + i];
             msg = msg + "` in struct literal";
@@ -15011,6 +15340,16 @@ fn compile_class_literal(ctx: &mut Ctx, src: &String, pos: Int,
             ctx.want_ret_infer = 1;
             value_r = compile_expr(ctx, src, value_pos);
             ctx.want_ret_infer = saved_infer;
+        } else if ctx.fld_def[ctx.tys_off[ty] + i] < 0 {
+            // Imported lazy field: hidden cache starts
+            // empty, as the declaring file's desugar
+            // would have written in the literal.
+            let empty_cache: String = "[[]]";
+            ctx.cache_pos = 0 - 1;
+            ctx.cache2_pos = 0 - 1;
+            value_r = compile_expr(ctx, &empty_cache, 0);
+            ctx.cache_pos = 0 - 1;
+            ctx.cache2_pos = 0 - 1;
         } else {
             let decl: Int = ctx.fld_decl[ctx.tys_off[ty] + i];
             let def_pos: Int = ctx.fld_def[ctx.tys_off[ty] + i];
@@ -15259,7 +15598,10 @@ fn compile_struct_literal(ctx: &mut Ctx, src: &String, pos: Int,
     p = expect(ctx, src, p, &"}");
     i = 0;
     while i < ctx.tys_cnt[ty] {
-        if seen[i] == 0 {
+        if seen[i] == 0
+            && !starts_with(
+                   &ctx.fld_name[ctx.tys_off[ty] + i],
+                   &"__yev_lazy_") {
             var msg: String = "missing field `";
             msg = msg + &ctx.fld_name[ctx.tys_off[ty] + i];
             msg = msg + "` in struct literal";
@@ -15276,6 +15618,27 @@ fn compile_struct_literal(ctx: &mut Ctx, src: &String, pos: Int,
         out = out + int_to_string(field_order[j] * 8);
         out = out + "], rcx\n";
         j = j - 1;
+    }
+    i = 0;
+    while i < ctx.tys_cnt[ty] {
+        if seen[i] == 0 {
+            // Imported lazy field: empty cache.
+            ctx.want = ctx.fld_ty[ctx.tys_off[ty] + i];
+            let empty_cache: String = "[[]]";
+            ctx.cache_pos = 0 - 1;
+            ctx.cache2_pos = 0 - 1;
+            var cache_r: Res =
+                compile_expr(ctx, &empty_cache, 0);
+            ctx.cache_pos = 0 - 1;
+            ctx.cache2_pos = 0 - 1;
+            ctx.want = 0 - 1;
+            out = out + "    push rax\n";
+            out = out + cache_r.text;
+            out = out + "    pop rcx\n    mov [rcx + ";
+            out = out + int_to_string(i * 8);
+            out = out + "], rax\n    mov rax, rcx\n";
+        }
+        i = i + 1;
     }
     return Res { text: out, pos: p, ty: ty };
 }
@@ -16149,6 +16512,16 @@ fn compile_primary(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
                          ty: ctx.var_tys[var_idx] };
         }
         let const_idx: Int = find_const(ctx, &name);
+        if const_idx >= 0
+            && starts_with(&name, &"__yev_static_") {
+            var load: String =
+                "    mov rax, [rip + yev_cell_";
+            load = load + &name + "]\n";
+            load = load + emit_clone(
+                ctx, ctx.const_tys[const_idx], 0);
+            return Res { text: load, pos: p,
+                         ty: ctx.const_tys[const_idx] };
+        }
         if const_idx >= 0 {
             meta_check_deprecated(ctx, src, pos, &"const",
                                   &"", &name, &"constant");
@@ -17071,7 +17444,10 @@ fn compile_struct_pattern(ctx: &mut Ctx, src: &String, pos: Int,
         var missing: String = "";
         i = 0;
         while i < ctx.tys_cnt[scrut_ty] {
-            if seen[i] == 0 {
+            if seen[i] == 0
+                && !starts_with(
+                       &ctx.fld_name[ctx.tys_off[scrut_ty] + i],
+                       &"__yev_lazy_") {
                 if missing.len() > 0 {
                     missing = missing + ", ";
                 }
@@ -18415,16 +18791,28 @@ fn check_bounds(ctx: &mut Ctx, src: &String, pos: Int,
                 g_idx: Int, subst: &List<Int>) -> Unit {
     var i: Int = 0;
     while i < ctx.g_tp_cnt[g_idx] {
-        let bound: Int = ctx.g_tp_bound[ctx.g_tp_off[g_idx] + i];
-        if bound >= 0 && !contains_placeholder(ctx, subst[i])
-            && !bound_satisfied(ctx, subst[i], bound) {
-            var msg: String = type_name(ctx, subst[i]);
-            msg = msg + " does not implement trait `";
-            msg = msg + &ctx.tr_name[bound];
-            msg = msg + "` (bound on `";
-            msg = msg + &ctx.g_tp_name[ctx.g_tp_off[g_idx] + i];
-            msg = msg + "`)";
-            die_int(src, pos, &msg);
+        let bounds: String =
+            dup(&ctx.g_tp_bound[ctx.g_tp_off[g_idx] + i]);
+        if bounds.len() > 0
+            && !contains_placeholder(ctx, subst[i]) {
+            let parts: List<String> = pkg_split_char(&bounds, 44);
+            var bi: Int = 0;
+            while bi < parts.len() {
+                let bound: Int = pat_parse_int_text(&parts[bi]);
+                if bound >= 0
+                    && !bound_satisfied(ctx, subst[i], bound) {
+                    var msg: String =
+                        type_name(ctx, subst[i]);
+                    msg = msg + " does not implement trait `";
+                    msg = msg + &ctx.tr_name[bound];
+                    msg = msg + "` (bound on `";
+                    msg = msg + &ctx.g_tp_name[
+                        ctx.g_tp_off[g_idx] + i];
+                    msg = msg + "`)";
+                    die_int(src, pos, &msg);
+                }
+                bi = bi + 1;
+            }
         }
         i = i + 1;
     }
@@ -33721,13 +34109,10 @@ fn lt_where_merge(toks: &List<MTok>, e: &mut LtEdits,
                 lt_die(toks, wi, &"E002", &msg);
             }
             if bnds[idx].len() > 0 {
-                var msg: String =
-                    "multiple bounds on type parameter `";
-                msg = msg + &pname;
-                msg = msg + "` are not supported";
-                lt_die(toks, wi, &"E102", &msg);
+                bnds[idx] = bnds[idx] + "+" + &bound;
+            } else {
+                bnds[idx] = bound;
             }
-            bnds[idx] = bound;
         }
         k = k + 1;
     }
@@ -37543,7 +37928,6 @@ fn lt_method_candidate(d: &LtDecls, fi: Int) -> Bool {
     return d.fn_owner[fi].len() > 0
         && !meta_starts(&d.fn_name[fi], &"$")
         && !meta_starts(&d.fn_name[fi], &"__yev_lt_")
-        && !lt_is_op_name(&d.fn_name[fi])
         && !lt_decl_in_trait(d, fi);
 }
 
@@ -38278,17 +38662,84 @@ fn lt_op_prec(op: &String) -> Int {
 }
 
 // Find an operator method on owner; returns fn index or -1.
+// Overloaded operator sets arrive mangled as
+// __yev_lt_ovm_<mname>__... from the method-overload pass.
+fn lt_op_name_matches(name: &String, mname: &String) -> Bool {
+    if str_eq(name, mname) {
+        return true;
+    }
+    var prefix: String = "__yev_lt_ovm_";
+    prefix = prefix + mname + "__";
+    return meta_starts(name, &prefix);
+}
+
 fn lt_find_op_method(d: &LtDecls, owner: &String,
                      mname: &String) -> Int {
     var fi: Int = 0;
     while fi < d.fn_name.len() {
         if str_eq(&d.fn_owner[fi], owner)
-            && str_eq(&d.fn_name[fi], mname) {
+            && lt_op_name_matches(&d.fn_name[fi], mname) {
             return fi;
         }
         fi = fi + 1;
     }
     return 0 - 1;
+}
+
+// Operator candidate whose non-self parameter type matches
+// the right-hand type (overload sets); falls back to the
+// first candidate when the type is unknown.
+fn lt_op_candidate_count(d: &LtDecls, owner: &String,
+                         mname: &String) -> Int {
+    var count: Int = 0;
+    var fi: Int = 0;
+    while fi < d.fn_name.len() {
+        if str_eq(&d.fn_owner[fi], owner)
+            && lt_op_name_matches(&d.fn_name[fi], mname) {
+            count = count + 1;
+        }
+        fi = fi + 1;
+    }
+    return count;
+}
+
+fn lt_find_op_method_typed(d: &LtDecls, owner: &String,
+                           mname: &String,
+                           rhs_ty: &String) -> Int {
+    var first: Int = 0 - 1;
+    var fi: Int = 0;
+    while fi < d.fn_name.len() {
+        if str_eq(&d.fn_owner[fi], owner)
+            && lt_op_name_matches(&d.fn_name[fi], mname) {
+            if first < 0 {
+                first = fi;
+            }
+            if rhs_ty.len() > 0 {
+                let params: List<Int> = lt_fn_params(d, fi);
+                var k: Int = 0;
+                while k < params.len() {
+                    if d.par_self[params[k]] == 0 {
+                        var pty: String =
+                            dup(&d.par_ty[params[k]]);
+                        if meta_starts(&pty, &"&mut") {
+                            pty = pty.slice(4, pty.len());
+                        } else if meta_starts(&pty, &"&") {
+                            pty = pty.slice(1, pty.len());
+                        }
+                        if str_eq(&pty, rhs_ty)
+                            || str_eq(
+                                   &lt_type_head(&pty),
+                                   &lt_type_head(rhs_ty)) {
+                            return fi;
+                        }
+                    }
+                    k = k + 1;
+                }
+            }
+        }
+        fi = fi + 1;
+    }
+    return first;
 }
 
 // End of an operator right-hand side: a unary primary,
@@ -38421,14 +38872,37 @@ fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
                 && lt_find_type(&d, &head) >= 0 {
                 var mname: String = lt_op_method(&t);
                 var negate: Bool = false;
-                var mi: Int = lt_find_op_method(&d, &head,
-                                                &mname);
+                // Infer the RHS type only for overload
+                // sets; single candidates need no typing
+                // (this pass runs on the self-host
+                // sources at fixed-point time).
+                var mi: Int = lt_find_op_method(
+                    &d, &head, &mname);
+                if lt_op_candidate_count(&d, &head, &mname)
+                    > 1 {
+                    let rhs_ty0: String = lt_infer_type(
+                        toks, &d, &vars, i + 1,
+                        lt_op_rhs_end(toks, i + 1, prec));
+                    mi = lt_find_op_method_typed(
+                        &d, &head, &mname, &rhs_ty0);
+                }
                 if mi < 0 && str_eq(&t, &"!=") {
                     mi = lt_find_op_method(&d, &head, &"eq");
+                    if lt_op_candidate_count(&d, &head, &"eq")
+                        > 1 {
+                        let rhs_ty1: String = lt_infer_type(
+                            toks, &d, &vars, i + 1,
+                            lt_op_rhs_end(toks, i + 1, prec));
+                        mi = lt_find_op_method_typed(
+                            &d, &head, &"eq", &rhs_ty1);
+                    }
                     if mi >= 0 {
                         mname = "eq";
                         negate = true;
                     }
+                }
+                if mi >= 0 {
+                    mname = dup(&d.fn_name[mi]);
                 }
                 if mi >= 0 {
                     if prec == 1 {
@@ -38525,12 +38999,16 @@ fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
             } else {
                 "not"
             };
-            if head.len() > 0
-                && lt_find_op_method(&d, &head, &mname) >= 0 {
+            let umi: Int = if head.len() > 0 {
+                lt_find_op_method(&d, &head, &mname)
+            } else {
+                0 - 1
+            };
+            if umi >= 0 {
                 var text: String = lt_join_sp(toks, i + 1,
                                               pe);
                 text = text + ".";
-                text = text + &mname;
+                text = text + &d.fn_name[umi];
                 text = text + "()";
                 lt_edit(&mut e, i, pe, &text,
                         lt_line(toks, i));
@@ -38545,11 +39023,19 @@ fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
             let recv_ty: String = lt_infer_type(
                 toks, &d, &vars, recv_a, i);
             let head: String = lt_type_head(&recv_ty);
-            let mi: Int = if head.len() > 0 {
-                lt_find_op_method(&d, &head, &"get")
-            } else {
-                0 - 1
-            };
+            var mi: Int = 0 - 1;
+            if head.len() > 0 {
+                mi = lt_find_op_method(&d, &head, &"get");
+                if lt_op_candidate_count(&d, &head, &"get")
+                    > 1 {
+                    let idx_close0: Int = lt_match(toks, i);
+                    let idx_ty: String = lt_infer_type(
+                        toks, &d, &vars, i + 1,
+                        idx_close0 - 1);
+                    mi = lt_find_op_method_typed(
+                        &d, &head, &"get", &idx_ty);
+                }
+            }
             if mi >= 0
                 && lt_find_type(&d, &head) >= 0 {
                 let close: Int = lt_match(toks, i);
@@ -38566,7 +39052,9 @@ fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
                 }
                 var text: String = lt_join_sp(toks, recv_a,
                                               i);
-                text = text + ".get(";
+                text = text + ".";
+                text = text + &d.fn_name[mi];
+                text = text + "(";
                 if borrow {
                     text = text + "&";
                 }
@@ -42169,6 +42657,807 @@ fn lt_pass_derive_super(toks: &List<MTok>) -> LtOut {
 // conservative: a missed trigger leaves the form for the
 // core parser/checker/compiler, which reject it with their
 // subset diagnostics rather than miscompiling it.
+// ---- closure10: langtools2 tail ----
+//
+// Rich imports (alias/grouped/re-export/conditional),
+// static fields, lazy fields, companion objects and
+// generic-method turbofish, rewritten into the subset:
+// - `import "x" as geo;` becomes a plain import and
+//   `geo::name` becomes `name` (a local declaration with
+//   the same name is a clear subset diagnostic, never a
+//   silent capture). Grouped imports become a plain
+//   import plus renames and a marker const the checker
+//   validates against the imported declarations.
+//   `pub import` becomes a plain import (transitive
+//   registration/summary already re-exports). Conditional
+//   imports keep/drop by host (linux/unix/debug here).
+// - `static count: Int = 7` in a struct/class/companion
+//   becomes a `__yev_static_<Owner>_count` const cell:
+//   the checker allows assignment to it, the self-host
+//   compiler emits a .bss cell, loads/stores it, and
+//   calls the generated `__yev_static_init_<hash>`
+//   before main (declaration order). `Owner::count`
+//   rewrites to the cell name.
+// - `lazy v: T = init` becomes a hidden
+//   `__yev_lazy_v: List<List<T>>` field (literals gain
+//   `[[]]`) plus a property getter that computes once
+//   and caches; assignment stays read-only, as Stage 0.
+// - `companion S { ... }` becomes `impl S { ... }` with
+//   its static/lazy members handled as above.
+// - `recv.method::<Args>(...)` rewrites to the hoisted
+//   generic free function with explicit type arguments
+//   when the declaration is visible; otherwise the
+//   turbofish is stripped for the later passes/core.
+
+struct LtSL {
+    owners: List<String>,
+    names: List<String>,
+    kinds: List<String>,
+    append: String,
+    init_text: String
+}
+
+fn lt_sl_new() -> LtSL {
+    return LtSL { owners: [], names: [], kinds: [],
+                  append: "", init_text: "" };
+}
+
+// Scan members in [a, b) of owner for static/lazy fields,
+// adding edits and appended declarations.
+fn lt_scan_static_lazy(toks: &List<MTok>, d: &LtDecls,
+                       owner: &String, a: Int, b: Int,
+                       e: &mut LtEdits,
+                       sl: &mut LtSL) -> Unit {
+    let ti: Int = lt_find_type(d, owner);
+    let generic_owner: Bool = ti >= 0
+        && d.ty_params[ti].len() > 0;
+    var i: Int = a;
+    while i < b {
+        let start: Int = i;
+        var is_static: Bool = false;
+        var is_lazy: Bool = false;
+        var vis: String = "";
+        var j: Int = i;
+        while j < b && mt_kind(toks, j) == 0
+            && lt_is_modifier(&lt_txt(toks, j)) {
+            let m: String = lt_txt(toks, j);
+            if str_eq(&m, &"static") {
+                is_static = true;
+            }
+            if str_eq(&m, &"lazy") {
+                is_lazy = true;
+            }
+            if str_eq(&m, &"pub")
+                || str_eq(&m, &"protected")
+                || str_eq(&m, &"private") {
+                vis = dup(&m);
+            }
+            j = j + 1;
+        }
+        if (is_static || is_lazy) && mt_kind(toks, j) == 0
+            && lt_is(toks, j + 1, &":") {
+            if generic_owner {
+                var msg: String =
+                    "static/lazy fields on generic owner `";
+                msg = msg + owner;
+                msg = msg
+                    + "` are not supported by the self-hosted tools yet";
+                lt_die(toks, start, &"E205", &msg);
+            }
+            let fname: String = lt_txt(toks, j);
+            let ta: Int = j + 2;
+            let te: Int = lt_type_end(toks, ta);
+            let fty: String = lt_join_sp(toks, ta, te);
+            var init_text: String = "";
+            var k: Int = te;
+            if lt_is(toks, k, &"=") {
+                let ia: Int = k + 1;
+                var depth: Int = 0;
+                k = ia;
+                var scanning: Bool = true;
+                while scanning && k < b {
+                    let t: String = lt_txt(toks, k);
+                    if str_eq(&t, &"(") || str_eq(&t, &"[")
+                        || str_eq(&t, &"{") {
+                        depth = depth + 1;
+                    } else if str_eq(&t, &")")
+                        || str_eq(&t, &"]")
+                        || str_eq(&t, &"}") {
+                        if depth == 0 {
+                            scanning = false;
+                        } else {
+                            depth = depth - 1;
+                        }
+                    } else if depth == 0
+                        && (str_eq(&t, &",")
+                            || str_eq(&t, &";")) {
+                        scanning = false;
+                    }
+                    if scanning {
+                        k = k + 1;
+                    }
+                }
+                init_text = lt_join_sp(toks, ia, k);
+            }
+            var member_end: Int = k;
+            if lt_is(toks, member_end, &",")
+                || lt_is(toks, member_end, &";") {
+                member_end = member_end + 1;
+            }
+            if is_static {
+                if init_text.len() == 0 {
+                    var msg: String = "static field `";
+                    msg = msg + &fname;
+                    msg = msg + "` needs an initializer";
+                    lt_die(toks, start, &"E002", &msg);
+                }
+                sl.owners.push(dup(owner));
+                sl.names.push(dup(&fname));
+                sl.kinds.push("static");
+                var cell: String = "__yev_static_";
+                cell = cell + owner + "_" + &fname;
+                var decl: String = "const ";
+                decl = decl + &cell + ": " + &fty + " = "
+                    + &init_text + ";\n";
+                sl.append = sl.append + &decl;
+                sl.init_text = sl.init_text + "    "
+                    + &cell + " = " + &init_text + ";\n";
+                lt_edit(e, start, member_end, &"",
+                        lt_line(toks, start));
+            } else {
+                if init_text.len() == 0 {
+                    var msg: String = "lazy field `";
+                    msg = msg + &fname;
+                    msg = msg + "` needs an initializer";
+                    lt_die(toks, start, &"E002", &msg);
+                }
+                sl.owners.push(dup(owner));
+                sl.names.push(dup(&fname));
+                sl.kinds.push("lazy");
+                var hidden: String = "";
+                if vis.len() > 0 {
+                    hidden = hidden + &vis + " ";
+                }
+                hidden = hidden + "__yev_lazy_" + &fname
+                    + ": List<List<" + &fty + ">>,";
+                lt_edit(e, start, member_end, &hidden,
+                        lt_line(toks, start));
+                var getter: String = "impl ";
+                getter = getter + owner + " { get "
+                    + &fname + " -> " + &fty
+                    + " { if self.__yev_lazy_" + &fname
+                    + "[0].len() == 0 { self.__yev_lazy_"
+                    + &fname + "[0] = [" + &init_text
+                    + "]; } return self.__yev_lazy_"
+                    + &fname + "[0][0]; } }\n";
+                sl.append = sl.append + &getter;
+            }
+            i = member_end;
+        } else if lt_is(toks, j, &"fn")
+            || lt_is(toks, j, &"get")
+            || lt_is(toks, j, &"set") {
+            // Skip a method/property whole.
+            var k: Int = j;
+            var scanning: Bool = true;
+            while scanning && k < b {
+                if lt_is(toks, k, &"{") {
+                    k = lt_match(toks, k);
+                    scanning = false;
+                } else if lt_is(toks, k, &";") {
+                    k = k + 1;
+                    scanning = false;
+                } else if lt_is(toks, k, &"(")
+                    || lt_is(toks, k, &"[") {
+                    k = lt_match(toks, k);
+                } else {
+                    k = k + 1;
+                }
+            }
+            i = k;
+        } else {
+            i = i + 1;
+        }
+    }
+}
+
+fn lt_pass_langtools2(toks: &List<MTok>) -> LtOut {
+    // Cheap trigger scan: this pass runs first in every
+    // desugar iteration, and the self-host sources (the
+    // fixed-point input) contain none of these forms, so
+    // it must not rescan declarations every iteration.
+    var triggered: Bool = false;
+    var ti0: Int = 0;
+    while ti0 < toks.len() && !triggered {
+        if mt_kind(toks, ti0) == 0 {
+            if lt_is(toks, ti0, &"companion")
+                && mt_kind(toks, ti0 + 1) == 0
+                && (lt_is(toks, ti0 + 2, &"{")
+                    || lt_is(toks, ti0 + 2, &"<")) {
+                triggered = true;
+            } else if lt_is(toks, ti0, &"import")
+                && mt_kind(toks, ti0 + 1) == 2
+                && (lt_is(toks, ti0 + 2, &"as")
+                    || lt_is(toks, ti0 + 2, &"{")
+                    || lt_is(toks, ti0 + 2, &"if")) {
+                triggered = true;
+            } else if lt_is(toks, ti0, &"pub")
+                && lt_is(toks, ti0 + 1, &"import")
+                && mt_kind(toks, ti0 + 2) == 2 {
+                triggered = true;
+            } else if (lt_is(toks, ti0, &"static")
+                    || lt_is(toks, ti0, &"lazy"))
+                && mt_kind(toks, ti0 + 1) == 0
+                && lt_is(toks, ti0 + 2, &":") {
+                triggered = true;
+            } else if lt_is(toks, ti0 + 1, &"::")
+                && mt_kind(toks, ti0 + 2) == 0
+                && (lt_is(toks, ti0 + 3, &"=")
+                    || lt_is(toks, ti0 + 3, &"+=")
+                    || lt_is(toks, ti0 + 3, &"-=")
+                    || lt_is(toks, ti0 + 3, &"*=")
+                    || lt_is(toks, ti0 + 3, &"/=")
+                    || lt_is(toks, ti0 + 3, &"%=")) {
+                triggered = true;
+            } else if lt_is(toks, ti0 + 1, &"::")
+                && lt_is(toks, ti0 + 2, &"<")
+                && (lt_is(toks, ti0 - 1, &".")
+                    || lt_is(toks, ti0 - 1, &"::")) {
+                triggered = true;
+            }
+        }
+        ti0 = ti0 + 1;
+    }
+    if !triggered {
+        // Empty token list: lt_desugar only adopts the
+        // result when changed == 1, and copying the whole
+        // token list every iteration is exactly the cost
+        // this guard exists to avoid.
+        return LtOut { toks: [], changed: 0 };
+    }
+    let d: LtDecls = lt_scan_decls(toks);
+    var e: LtEdits = lt_edits_new();
+    var sl: LtSL = lt_sl_new();
+    var append: String = "";
+    let suffix: String = lt_hash_suffix(toks);
+    // Static/lazy members of declared types.
+    var ti: Int = 0;
+    while ti < d.ty_name.len() {
+        if str_eq(&d.ty_kind[ti], &"struct")
+            || str_eq(&d.ty_kind[ti], &"class")
+            || str_eq(&d.ty_kind[ti], &"record") {
+            lt_scan_static_lazy(
+                toks, &d, &d.ty_name[ti],
+                d.ty_body_a[ti], d.ty_body_b[ti],
+                &mut e, &mut sl);
+        }
+        ti = ti + 1;
+    }
+    // Companion objects at top level.
+    var depth: Int = 0;
+    var i: Int = 0;
+    while i < toks.len() {
+        if lt_is(toks, i, &"{") {
+            depth = depth + 1;
+        } else if lt_is(toks, i, &"}") {
+            depth = depth - 1;
+        }
+        if depth == 0 && lt_is(toks, i, &"companion")
+            && mt_kind(toks, i + 1) == 0 {
+            let owner: String = lt_txt(toks, i + 1);
+            if lt_is(toks, i + 2, &"<") {
+                lt_die(toks, i, &"E205",
+                       &"generic companion objects are not supported by the self-hosted tools yet");
+            }
+            if lt_is(toks, i + 2, &"{") {
+                let close: Int = lt_match(toks, i + 2);
+                lt_edit(&mut e, i, i + 1, &"impl",
+                        lt_line(toks, i));
+                lt_scan_static_lazy(
+                    toks, &d, &owner, i + 3, close - 1,
+                    &mut e, &mut sl);
+                i = close - 1;
+            }
+        }
+        i = i + 1;
+    }
+    // Rich imports at top level.
+    var alias_names: List<String> = [];
+    var rename_from: List<String> = [];
+    var rename_to: List<String> = [];
+    depth = 0;
+    i = 0;
+    while i < toks.len() {
+        if lt_is(toks, i, &"{") {
+            depth = depth + 1;
+        } else if lt_is(toks, i, &"}") {
+            depth = depth - 1;
+        }
+        var imp_i: Int = 0 - 1;
+        var is_pub: Bool = false;
+        if depth == 0 && lt_is(toks, i, &"import")
+            && mt_kind(toks, i + 1) == 2 {
+            imp_i = i;
+        } else if depth == 0 && lt_is(toks, i, &"pub")
+            && lt_is(toks, i + 1, &"import")
+            && mt_kind(toks, i + 2) == 2 {
+            imp_i = i + 1;
+            is_pub = true;
+        }
+        if imp_i >= 0 {
+            let target: String = lt_txt(toks, imp_i + 1);
+            let after: Int = imp_i + 2;
+            var semi: Int = after;
+            while semi < toks.len()
+                && !lt_is(toks, semi, &";") {
+                if lt_is(toks, semi, &"{") {
+                    semi = lt_match(toks, semi);
+                } else {
+                    semi = semi + 1;
+                }
+            }
+            var plain: String = "import ";
+            plain = plain + &target + ";";
+            if lt_is(toks, after, &";") {
+                if is_pub {
+                    lt_edit(&mut e, i, semi + 1, &plain,
+                            lt_line(toks, i));
+                }
+            } else if lt_is(toks, after, &"as")
+                && mt_kind(toks, after + 1) == 0 {
+                alias_names.push(lt_txt(toks, after + 1));
+                lt_edit(&mut e, i, semi + 1, &plain,
+                        lt_line(toks, i));
+            } else if lt_is(toks, after, &"{") {
+                let close: Int = lt_match(toks, after);
+                let pieces: LtRanges = lt_split_top(
+                    toks, after + 1, close - 1, &",");
+                var k: Int = 0;
+                while k < pieces.starts.len() {
+                    let pa: Int = pieces.starts[k];
+                    let pb: Int = pieces.ends[k];
+                    if pa < pb && mt_kind(toks, pa) == 0 {
+                        let orig: String =
+                            lt_txt(toks, pa);
+                        if lt_is(toks, pa + 1, &"as")
+                            && mt_kind(toks, pa + 2) == 0 {
+                            let alias: String =
+                                lt_txt(toks, pa + 2);
+                            if !str_eq(&alias, &orig) {
+                                rename_from.push(alias);
+                                rename_to.push(dup(&orig));
+                            }
+                        }
+                        var marker: String =
+                            "const __yev_lt_rich_";
+                        marker = marker
+                            + &int_to_string(orig.len())
+                            + "_" + &orig + "_" + &suffix
+                            + ": String = \"yevrich\";\n";
+                        append = append + &marker;
+                    }
+                    k = k + 1;
+                }
+                lt_edit(&mut e, i, semi + 1, &plain,
+                        lt_line(toks, i));
+            } else if lt_is(toks, after, &"if") {
+                var j: Int = after + 1;
+                var negated: Bool = false;
+                if lt_is(toks, j, &"!") {
+                    negated = true;
+                    j = j + 1;
+                }
+                let cond: String = lt_txt(toks, j);
+                var known: Bool = true;
+                var holds: Bool = false;
+                if str_eq(&cond, &"linux")
+                    || str_eq(&cond, &"unix")
+                    || str_eq(&cond, &"debug") {
+                    holds = true;
+                } else if str_eq(&cond, &"macos")
+                    || str_eq(&cond, &"windows")
+                    || str_eq(&cond, &"android")
+                    || str_eq(&cond, &"ios")
+                    || str_eq(&cond, &"release") {
+                    holds = false;
+                } else {
+                    known = false;
+                }
+                if !known {
+                    var msg: String =
+                        "unknown import condition `";
+                    msg = msg + &cond;
+                    msg = msg
+                        + "`; use linux/macos/windows/android/ios/unix/debug/release";
+                    lt_die(toks, after, &"E002", &msg);
+                }
+                if negated {
+                    holds = !holds;
+                }
+                if holds {
+                    lt_edit(&mut e, i, semi + 1, &plain,
+                            lt_line(toks, i));
+                } else {
+                    lt_edit(&mut e, i, semi + 1, &"",
+                            lt_line(toks, i));
+                }
+            }
+            i = semi;
+        }
+        i = i + 1;
+    }
+    // Local declaration names, for capture checks.
+    var local_names: List<String> = [];
+    ti = 0;
+    while ti < d.ty_name.len() {
+        local_names.push(dup(&d.ty_name[ti]));
+        ti = ti + 1;
+    }
+    var fi: Int = 0;
+    while fi < d.fn_name.len() {
+        if d.fn_owner[fi].len() == 0 {
+            local_names.push(dup(&d.fn_name[fi]));
+        }
+        fi = fi + 1;
+    }
+    var ci: Int = 0;
+    while ci < d.cn_name.len() {
+        local_names.push(dup(&d.cn_name[ci]));
+        ci = ci + 1;
+    }
+    // Alias references, grouped renames, static cells.
+    i = 0;
+    while i < toks.len() {
+        if mt_kind(toks, i) == 0
+            && lt_is(toks, i + 1, &"::")
+            && mt_kind(toks, i + 2) == 0
+            && !lt_is(toks, i - 1, &".") {
+            let head: String = lt_txt(toks, i);
+            let member: String = lt_txt(toks, i + 2);
+            if lt_in_list(&alias_names, &head) {
+                if lt_in_list(&local_names, &member) {
+                    var msg: String =
+                        "rich import alias `";
+                    msg = msg + &head + "::" + &member
+                        + "` collides with a local declaration of `"
+                        + &member
+                        + "` in the self-hosted tools";
+                    lt_die(toks, i, &"E205", &msg);
+                }
+                lt_edit(&mut e, i, i + 3, &member,
+                        lt_line(toks, i));
+                i = i + 2;
+            } else {
+                var found_static: Bool = false;
+                var si: Int = 0;
+                while si < sl.names.len() {
+                    if str_eq(&sl.kinds[si], &"static")
+                        && str_eq(&sl.owners[si], &head)
+                        && str_eq(&sl.names[si], &member) {
+                        found_static = true;
+                        var cell: String =
+                            "__yev_static_";
+                        cell = cell + &head + "_"
+                            + &member;
+                        lt_edit(&mut e, i, i + 3, &cell,
+                                lt_line(toks, i));
+                    }
+                    si = si + 1;
+                }
+                if !found_static {
+                    // Imported static assignment target:
+                    // `Owner::name = ...` / `+= ...` /
+                    // `Owner::name.field = ...` can only
+                    // be a static cell (the declaring
+                    // file emitted it); reads resolve in
+                    // the checker/compiler cores.
+                    var j: Int = i + 3;
+                    var scanning_steps: Bool = true;
+                    while scanning_steps {
+                        if lt_is(toks, j, &".")
+                            && mt_kind(toks, j + 1) == 0 {
+                            j = j + 2;
+                        } else if lt_is(toks, j, &"[") {
+                            j = lt_match(toks, j);
+                        } else {
+                            scanning_steps = false;
+                        }
+                    }
+                    if lt_is(toks, j, &"=")
+                        || lt_is(toks, j, &"+=")
+                        || lt_is(toks, j, &"-=")
+                        || lt_is(toks, j, &"*=")
+                        || lt_is(toks, j, &"/=")
+                        || lt_is(toks, j, &"%=") {
+                        var cell2: String =
+                            "__yev_static_";
+                        cell2 = cell2 + &head + "_"
+                            + &member;
+                        lt_edit(&mut e, i, i + 3, &cell2,
+                                lt_line(toks, i));
+                    }
+                }
+            }
+        } else if mt_kind(toks, i) == 0
+            && lt_in_list(&rename_from, &lt_txt(toks, i))
+            && !lt_is(toks, i - 1, &".")
+            && !lt_is(toks, i - 1, &"::")
+            && !lt_is(toks, i + 1, &":")
+            && !lt_is(toks, i - 1, &"fn")
+            && !lt_is(toks, i - 1, &"struct")
+            && !lt_is(toks, i - 1, &"class")
+            && !lt_is(toks, i - 1, &"enum")
+            && !lt_is(toks, i - 1, &"trait")
+            && !lt_is(toks, i - 1, &"const")
+            && !lt_is(toks, i - 1, &"type")
+            && !lt_is(toks, i - 1, &"as")
+            && !lt_is(toks, i - 1, &"import") {
+            let alias: String = lt_txt(toks, i);
+            if lt_in_list(&local_names, &alias) {
+                var msg: String =
+                    "grouped import alias `";
+                msg = msg + &alias
+                    + "` collides with a local declaration in the self-hosted tools";
+                lt_die(toks, i, &"E205", &msg);
+            }
+            var ri: Int = 0;
+            while ri < rename_from.len() {
+                if str_eq(&rename_from[ri], &alias) {
+                    lt_edit(&mut e, i, i + 1,
+                            &rename_to[ri],
+                            lt_line(toks, i));
+                }
+                ri = ri + 1;
+            }
+        }
+        i = i + 1;
+    }
+    // Lazy hidden fields in struct/class literals.
+    var has_lazy: Bool = false;
+    var si2: Int = 0;
+    while si2 < sl.names.len() {
+        if str_eq(&sl.kinds[si2], &"lazy") {
+            has_lazy = true;
+        }
+        si2 = si2 + 1;
+    }
+    if has_lazy {
+        i = 0;
+        while i + 1 < toks.len() {
+            if mt_kind(toks, i) == 0
+                && lt_is(toks, i + 1, &"{")
+                && !lt_is(toks, i - 1, &"struct")
+                && !lt_is(toks, i - 1, &"class")
+                && !lt_is(toks, i - 1, &"record")
+                && !lt_is(toks, i - 1, &"enum")
+                && !lt_is(toks, i - 1, &"impl")
+                && !lt_is(toks, i - 1, &"trait")
+                && !lt_is(toks, i - 1, &"companion")
+                && !lt_is(toks, i - 1, &"fn")
+                && !lt_is(toks, i - 1, &".")
+                && !lt_is(toks, i - 1, &"::") {
+                let owner: String = lt_txt(toks, i);
+                // Lazy fields of owner and its ancestors.
+                var hidden_names: List<String> = [];
+                var cur: String = dup(&owner);
+                var steps: Int = 0;
+                while cur.len() > 0 && steps < 64 {
+                    var sj: Int = 0;
+                    while sj < sl.names.len() {
+                        if str_eq(&sl.kinds[sj], &"lazy")
+                            && str_eq(&sl.owners[sj],
+                                      &cur)
+                            && !lt_in_list(
+                                   &hidden_names,
+                                   &sl.names[sj]) {
+                            hidden_names.push(
+                                dup(&sl.names[sj]));
+                        }
+                        sj = sj + 1;
+                    }
+                    let cti: Int = lt_find_type(&d, &cur);
+                    if cti < 0
+                        || d.ty_parent[cti].len() == 0 {
+                        cur = "";
+                    } else {
+                        cur = lt_type_head(
+                            &d.ty_parent[cti]);
+                    }
+                    steps = steps + 1;
+                }
+                if hidden_names.len() > 0 {
+                    let close: Int = lt_match(toks, i + 1);
+                    // Literal shape: empty, or every
+                    // top-level piece is `name: expr`,
+                    // and no pattern introducer before it
+                    // in the statement.
+                    var literal: Bool = true;
+                    if close > i + 3 {
+                        let pieces: LtRanges =
+                            lt_split_top(toks, i + 2,
+                                         close - 1, &",");
+                        var k: Int = 0;
+                        while k < pieces.starts.len() {
+                            let pa: Int =
+                                pieces.starts[k];
+                            let pb: Int = pieces.ends[k];
+                            if pa < pb
+                                && !(mt_kind(toks, pa)
+                                         == 0
+                                     && lt_is(toks,
+                                              pa + 1,
+                                              &":")) {
+                                literal = false;
+                            }
+                            k = k + 1;
+                        }
+                    }
+                    if lt_is(toks, close, &"=>") {
+                        literal = false;
+                    }
+                    var back: Int = i - 1;
+                    var scanning_back: Bool = true;
+                    while scanning_back && back >= 0 {
+                        let bt: String =
+                            lt_txt(toks, back);
+                        if str_eq(&bt, &";")
+                            || str_eq(&bt, &"{")
+                            || str_eq(&bt, &"}") {
+                            scanning_back = false;
+                        } else if str_eq(&bt, &"=") {
+                            scanning_back = false;
+                        } else if str_eq(&bt, &"let")
+                            || str_eq(&bt, &"var")
+                            || str_eq(&bt, &"match")
+                            || str_eq(&bt, &"for")
+                            || str_eq(&bt, &"if")
+                            || str_eq(&bt, &"while") {
+                            literal = false;
+                            scanning_back = false;
+                        } else {
+                            back = back - 1;
+                        }
+                    }
+                    if literal {
+                        var insert: String = "";
+                        var hj: Int = 0;
+                        while hj < hidden_names.len() {
+                            if close > i + 3
+                                && !lt_is(toks, close - 2,
+                                          &",") {
+                                insert = insert + ", ";
+                            }
+                            insert = insert
+                                + "__yev_lazy_"
+                                + &hidden_names[hj]
+                                + ": [[]], ";
+                            hj = hj + 1;
+                        }
+                        lt_edit(&mut e, close - 1,
+                                close - 1, &insert,
+                                lt_line(toks, i));
+                    }
+                }
+            }
+            i = i + 1;
+        }
+    }
+    // Generic-method turbofish.
+    let vars: LtVars = lt_var_types(toks, &d);
+    i = 0;
+    while i + 3 < toks.len() {
+        if mt_kind(toks, i) == 0
+            && lt_is(toks, i + 1, &"::")
+            && lt_is(toks, i + 2, &"<")
+            && (lt_is(toks, i - 1, &".")
+                || lt_is(toks, i - 1, &"::")) {
+            let close: Int = lt_angle_close(toks, i + 2);
+            if close > 0 && lt_is(toks, close + 1, &"(") {
+                let mname: String = lt_txt(toks, i);
+                let targs: String = lt_join_sp(
+                    toks, i + 3, close);
+                let args_end: Int = lt_match(
+                    toks, close + 1);
+                let arg_text: String = lt_join_sp(
+                    toks, close + 2, args_end - 1);
+                var done: Bool = false;
+                if lt_is(toks, i - 1, &".") {
+                    let recv_a: Int =
+                        lt_primary_start(toks, i - 1);
+                    let recv_ty: String = lt_infer_type(
+                        toks, &d, &vars, recv_a, i - 1);
+                    let recv_head: String =
+                        lt_type_head(&recv_ty);
+                    fi = 0;
+                    while fi < d.fn_name.len() && !done {
+                        if d.fn_owner[fi].len() > 0
+                            && str_eq(&d.fn_name[fi],
+                                      &mname)
+                            && d.fn_params[fi].len() > 0
+                            && (recv_head.len() == 0
+                                || lt_owner_matches(
+                                       &d,
+                                       &d.fn_owner[fi],
+                                       &recv_head)) {
+                            let params: List<Int> =
+                                lt_fn_params(&d, fi);
+                            var self_kind: Int = 1;
+                            var k: Int = 0;
+                            while k < params.len() {
+                                if d.par_self[params[k]]
+                                    > 0 {
+                                    self_kind =
+                                        d.par_self[
+                                            params[k]];
+                                }
+                                k = k + 1;
+                            }
+                            var text: String =
+                                lt_gm_mangled(&d, fi);
+                            text = text + "::<" + &targs
+                                + ">(";
+                            if self_kind == 2 {
+                                text = text + "&";
+                            } else if self_kind == 3 {
+                                text = text + "&mut ";
+                            }
+                            text = text + &lt_join_sp(
+                                toks, recv_a, i - 1);
+                            if arg_text.len() > 0 {
+                                text = text + ", "
+                                    + &arg_text;
+                            }
+                            text = text + ")";
+                            lt_edit(&mut e, recv_a,
+                                    args_end, &text,
+                                    lt_line(toks, i));
+                            done = true;
+                        }
+                        fi = fi + 1;
+                    }
+                } else if mt_kind(toks, i - 2) == 0 {
+                    let owner: String =
+                        lt_txt(toks, i - 2);
+                    fi = 0;
+                    while fi < d.fn_name.len() && !done {
+                        if str_eq(&d.fn_owner[fi], &owner)
+                            && str_eq(&d.fn_name[fi],
+                                      &mname)
+                            && d.fn_params[fi].len() > 0 {
+                            var text: String =
+                                lt_gm_mangled(&d, fi);
+                            text = text + "::<" + &targs
+                                + ">(" + &arg_text + ")";
+                            lt_edit(&mut e, i - 2,
+                                    args_end, &text,
+                                    lt_line(toks, i));
+                            done = true;
+                        }
+                        fi = fi + 1;
+                    }
+                }
+                if !done {
+                    // Strip the turbofish; later passes
+                    // or the core resolve/reject the call.
+                    lt_edit(&mut e, i + 1, close + 1, &"",
+                            lt_line(toks, i));
+                }
+                i = args_end - 1;
+            }
+        }
+        i = i + 1;
+    }
+    append = append + &sl.append;
+    if sl.init_text.len() > 0 {
+        var init_fn: String = "fn __yev_static_init_";
+        init_fn = init_fn + &suffix + "() -> Unit {\n";
+        init_fn = init_fn + &sl.init_text + "}\n";
+        append = append + &init_fn;
+    }
+    return lt_apply_edits(
+        toks, &e, &append,
+        lt_line(toks, toks.len() - 1));
+}
+
 fn lt_needs_desugar(toks: &List<MTok>) -> Bool {
     var i: Int = 0;
     var depth: Int = 0;
@@ -42305,6 +43594,47 @@ fn lt_needs_desugar(toks: &List<MTok>) -> Bool {
         if mt_kind(toks, i) == 0 {
             if lt_is(toks, i, &"super")
                 && lt_is(toks, i + 1, &"(") {
+                return true;
+            }
+            if lt_is(toks, i, &"companion")
+                && mt_kind(toks, i + 1) == 0
+                && (lt_is(toks, i + 2, &"{")
+                    || lt_is(toks, i + 2, &"<")) {
+                return true;
+            }
+            if lt_is(toks, i, &"import")
+                && mt_kind(toks, i + 1) == 2
+                && (lt_is(toks, i + 2, &"as")
+                    || lt_is(toks, i + 2, &"{")
+                    || lt_is(toks, i + 2, &"if")) {
+                return true;
+            }
+            if lt_is(toks, i, &"pub")
+                && lt_is(toks, i + 1, &"import")
+                && mt_kind(toks, i + 2) == 2 {
+                return true;
+            }
+            if (lt_is(toks, i, &"static")
+                    || lt_is(toks, i, &"lazy"))
+                && mt_kind(toks, i + 1) == 0
+                && lt_is(toks, i + 2, &":") {
+                return true;
+            }
+            if lt_is(toks, i + 1, &"::")
+                && mt_kind(toks, i + 2) == 0
+                && (lt_is(toks, i + 3, &"=")
+                    || lt_is(toks, i + 3, &"+=")
+                    || lt_is(toks, i + 3, &"-=")
+                    || lt_is(toks, i + 3, &"*=")
+                    || lt_is(toks, i + 3, &"/=")
+                    || lt_is(toks, i + 3, &"%=")) {
+                // Imported static assignment target.
+                return true;
+            }
+            if lt_is(toks, i + 1, &"::")
+                && lt_is(toks, i + 2, &"<")
+                && (lt_is(toks, i - 1, &".")
+                    || lt_is(toks, i - 1, &"::")) {
                 return true;
             }
             if lt_is(toks, i, &"deserialize")
@@ -42472,8 +43802,24 @@ fn lt_desugar(src: &String) -> String {
     }
     var changed_any: Int = 0;
     var iter: Int = 0;
+    // Langtools2 source forms are rewritten by the first
+    // pass that sees them; once it reports no change it
+    // is not run again (later passes generate subset
+    // forms only). Re-running it every iteration made
+    // the fixed-point compile of compiler.yev segfault
+    // under token-list copying.
+    var langtools2_done: Bool = false;
     while iter < 40 {
         var changed: Int = 0;
+        if !langtools2_done {
+            var out0: LtOut = lt_pass_langtools2(&toks);
+            if out0.changed == 1 {
+                changed = 1;
+                toks = out0.toks;
+            } else {
+                langtools2_done = true;
+            }
+        }
         var out1: LtOut = lt_pass_simple(&toks);
         if out1.changed == 1 {
             changed = 1;
@@ -44071,6 +45417,7 @@ fn meta_expand_file(m: &mut Meta, src: &String,
     meta_prescan(m, &rest);
     meta_process_program(m, &rest, out);
 }
+
 
 fn main() -> Int {
     var aarch64: Int = 0;
