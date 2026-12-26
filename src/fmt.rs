@@ -6,10 +6,11 @@
 //! arguments, contract clauses, loop/class invariants, actor
 //! declarations), generators, plain classes and `impl`
 //! modifiers are recorded as written instead of expanded, so
-//! every file formats — there is no refusal. See
-//! `docs/deepen9-fmt.md` for the declared criteria, including
-//! the canonicalizations that remain (`if let` chains and
-//! interpolated strings print as their desugaring).
+//! every file formats — there is no refusal. Closure10
+//! stage 9 also preserves `if let`/`while let`/pattern
+//! `let ... else` chains, interpolated strings and the
+//! `interface` keyword as written. See
+//! `docs/deepen9-fmt.md` for the declared criteria.
 //!
 //! Comments keep their text and attachment: standalone
 //! comments stay before the following construct, trailing
@@ -286,6 +287,9 @@ fn stmt_span(stmt: &Stmt) -> Span {
         | Stmt::For { span, .. }
         | Stmt::ForEach { span, .. }
         | Stmt::LetTuple { span, .. }
+        | Stmt::IfLet { span, .. }
+        | Stmt::WhileLet { span, .. }
+        | Stmt::LetPattern { span, .. }
         | Stmt::GuardLet { span, .. } => *span,
         Stmt::LocalFn(decl) => decl.span,
         Stmt::Expr(e) => e.span,
@@ -936,9 +940,17 @@ impl Formatter {
                 self.take_leading(t.span.end_pos(), indent + 1, &mut members, prev_end);
                 let tp = type_params(&t.type_params);
                 if members.is_empty() {
-                    format!("trait {}{tp} {{}}", t.name)
+                    format!(
+                        "{} {}{tp} {{}}",
+                        if t.is_interface { "interface" } else { "trait" },
+                        t.name
+                    )
                 } else {
-                    format!("trait {}{tp} {{\n{members}{pad}}}", t.name)
+                    format!(
+                        "{} {}{tp} {{\n{members}{pad}}}",
+                        if t.is_interface { "interface" } else { "trait" },
+                        t.name
+                    )
                 }
             }
             Item::Impl(im) => {
@@ -1468,6 +1480,18 @@ impl Formatter {
         out
     }
 
+    fn let_chain(&mut self, segs: &[LetChainSeg], indent: usize) -> String {
+        segs.iter()
+            .map(|seg| match seg {
+                LetChainSeg::Pattern(pat, scrut) => {
+                    format!("let {} = {}", pattern(pat), self.expr(scrut, 0, indent))
+                }
+                LetChainSeg::Cond(cond) => self.expr(cond, 0, indent),
+            })
+            .collect::<Vec<_>>()
+            .join(" && ")
+    }
+
     fn stmt_str(&mut self, stmt: &Stmt, indent: usize) -> String {
         match stmt {
             Stmt::Let {
@@ -1596,6 +1620,58 @@ impl Formatter {
                 if names.len() == 1 { "," } else { "" },
                 self.expr_indent(value, indent)
             ),
+            Stmt::IfLet {
+                segs, then, els, ..
+            } => {
+                let mut s = format!(
+                    "if {} {}",
+                    self.let_chain(segs, indent),
+                    self.block(then, indent)
+                );
+                if let Some(b) = els {
+                    match &**b {
+                        StmtOrBlock::Block(b) => {
+                            s.push_str(&format!(" else {}", self.block(b, indent)))
+                        }
+                        StmtOrBlock::If(inner) => {
+                            s.push_str(&format!(" else {}", self.stmt_str(inner, indent)))
+                        }
+                    }
+                }
+                s
+            }
+            Stmt::WhileLet {
+                segs, body, label, ..
+            } => {
+                let prefix = label_prefix(label);
+                format!(
+                    "{prefix}while {} {}",
+                    self.let_chain(segs, indent),
+                    self.block(body, indent)
+                )
+            }
+            Stmt::LetPattern {
+                pattern: pat,
+                mutable,
+                value,
+                els,
+                ..
+            } => {
+                let kw = if *mutable { "var" } else { "let" };
+                match els {
+                    Some(els) => format!(
+                        "{kw} {} = {} else {}",
+                        pattern(pat),
+                        self.expr(value, 0, indent),
+                        self.block(els, indent)
+                    ),
+                    None => format!(
+                        "{kw} {} = {};",
+                        pattern(pat),
+                        self.expr_indent(value, indent)
+                    ),
+                }
+            }
             Stmt::If {
                 cond, then, els, ..
             } => {
@@ -1690,6 +1766,14 @@ impl Formatter {
                     self.block(els, indent)
                 )
             }
+            ExprKind::IfLet(segs, then, els) => {
+                format!(
+                    "if {} {} else {}",
+                    self.let_chain(segs, indent),
+                    self.block(then, indent),
+                    self.block(els, indent)
+                )
+            }
             ExprKind::Match(scrut, arms) | ExprKind::When(scrut, arms) => {
                 let kw = if matches!(e.kind, ExprKind::When(..)) {
                     "when"
@@ -1748,6 +1832,23 @@ impl Formatter {
             ExprKind::Float(n) => render_float64(*n),
             ExprKind::Bool(b) => b.to_string(),
             ExprKind::Str(s) => format!("\"{}\"", escape(s)),
+            ExprKind::Interp(segs) => {
+                let mut out = String::from("f\"");
+                for seg in segs {
+                    match seg {
+                        InterpSeg::Text(t) => {
+                            out.push_str(&escape(t).replace('{', "{{").replace('}', "}}"));
+                        }
+                        InterpSeg::Expr(inner) => {
+                            out.push('{');
+                            out.push_str(&self.expr(inner, 0, indent));
+                            out.push('}');
+                        }
+                    }
+                }
+                out.push('"');
+                out
+            }
             ExprKind::Name(n) => n.clone(),
             ExprKind::TupleLit(items) => {
                 if items.len() == 1 {
@@ -1779,6 +1880,14 @@ impl Formatter {
                 format!("{name}: {}", self.expr(value, 0, indent))
             }
             ExprKind::Spread(inner) => format!("...{}", self.expr(inner, 9, indent)),
+            ExprKind::IfLet(segs, then, els) => {
+                format!(
+                    "if {} {} else {}",
+                    self.let_chain(segs, indent),
+                    self.block(then, indent),
+                    self.block(els, indent)
+                )
+            }
             ExprKind::SafeNav(recv, field, args) => match args {
                 Some(args) => format!(
                     "{}?.{field}({})",
