@@ -92,9 +92,10 @@ pub struct Parser {
     /// parse time, by inlining the ancestor clauses into the
     /// override wrapper (precondition weakened with `||`,
     /// postcondition strengthened by conjunction, Eiffel-style).
-    /// An ancestor declared later in this file is not in the
-    /// registry; one in a plain-imported file is, via the
-    /// loader's harvested `ContractSeed` (closure10 stage 7).
+    /// The loader pre-parses imported files (and this file
+    /// itself, closure11) and seeds the registry via
+    /// `ContractSeed`, so an ancestor declared later in
+    /// this file or in an imported file is present.
     contract_registry:
         std::collections::HashMap<String, std::collections::HashMap<String, MethodContract>>,
     /// Classes declared earlier in this file that carry at
@@ -116,13 +117,16 @@ pub struct Parser {
 /// `old(...)` extraction), with the declaring parameter names
 /// so an override with renamed parameters can substitute.
 /// Contract state harvested from other files (closure10
-/// stage 7): the loader pre-parses plain-imported files and
+/// stage 7): the loader pre-parses imported files and
 /// seeds each file's parser with what they declared, so
 /// contract inheritance and class-invariant chaining work
-/// across files, not only within one. Rich (alias/names)
-/// imports are not harvested: their declarations are
-/// renamed, and inlined clauses would reference the
-/// unrenamed names.
+/// across files, not only within one. Closure11: rich
+/// (alias/names) imports are harvested with the seed
+/// renamed the same way the loader renames declarations
+/// (`ContractSeed::renamed`), cfg-gated imports harvest
+/// only when the cfg matches, and each file is also
+/// pre-parsed itself so a later-declared ancestor in the
+/// same file is inherited.
 #[derive(Clone, Default)]
 pub struct ContractSeed {
     registry: std::collections::HashMap<String, std::collections::HashMap<String, MethodContract>>,
@@ -142,6 +146,99 @@ impl ContractSeed {
             .extend(other.classes_with_invariant);
         for (name, parent) in other.class_parents {
             self.class_parents.insert(name, parent);
+        }
+    }
+
+    /// This seed with declaration names renamed through
+    /// `map` (closure11: rich alias/names imports). Owner
+    /// keys, invariant classes and parent links rename
+    /// when present in the map; clause expressions rename
+    /// free names through it, never parameter names. When
+    /// `drop_unmapped_free` is set (names imports, where
+    /// unlisted declarations get loader-generated names
+    /// the harvester cannot predict), a contract whose
+    /// clauses mention a lowercase free name that is
+    /// neither a parameter, `self`/`result`/`old`, nor in
+    /// the map is dropped instead of seeded with a clause
+    /// that would reference a name that does not exist.
+    /// Every class/trait name this seed knows contracts,
+    /// invariants or parents for.
+    pub fn owner_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.registry.keys().cloned().collect();
+        for name in &self.classes_with_invariant {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+        for (name, parent) in &self.class_parents {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+            if !names.contains(parent) {
+                names.push(parent.clone());
+            }
+        }
+        names
+    }
+
+    pub fn renamed(
+        &self,
+        map: &std::collections::HashMap<String, String>,
+        drop_unmapped_free: bool,
+    ) -> ContractSeed {
+        let rename_key = |name: &String| map.get(name).cloned().unwrap_or_else(|| name.clone());
+        let mut registry = std::collections::HashMap::new();
+        for (owner, methods) in &self.registry {
+            let mut renamed_methods = std::collections::HashMap::new();
+            for (name, contract) in methods {
+                if drop_unmapped_free
+                    && contract
+                        .requires
+                        .iter()
+                        .chain(contract.ensures.iter())
+                        .any(|clause| clause_has_unmapped_free(clause, &contract.param_names, map))
+                {
+                    continue;
+                }
+                let expr_map: std::collections::HashMap<String, Expr> = map
+                    .iter()
+                    .filter(|(k, _)| !contract.param_names.contains(k))
+                    .map(|(k, v)| {
+                        (
+                            k.clone(),
+                            Expr {
+                                kind: ExprKind::Name(v.clone()),
+                                span: Span::new(1, 1),
+                            },
+                        )
+                    })
+                    .collect();
+                let mut renamed_contract = contract.clone();
+                for clause in renamed_contract
+                    .requires
+                    .iter_mut()
+                    .chain(renamed_contract.ensures.iter_mut())
+                {
+                    rename_names(clause, &expr_map);
+                }
+                renamed_methods.insert(name.clone(), renamed_contract);
+            }
+            if !renamed_methods.is_empty() {
+                registry.insert(rename_key(owner), renamed_methods);
+            }
+        }
+        ContractSeed {
+            registry,
+            classes_with_invariant: self
+                .classes_with_invariant
+                .iter()
+                .map(&rename_key)
+                .collect(),
+            class_parents: self
+                .class_parents
+                .iter()
+                .map(|(name, parent)| (rename_key(name), rename_key(parent)))
+                .collect(),
         }
     }
 
@@ -769,7 +866,17 @@ impl Parser {
         let mut parent = None;
         let mut parent_args: Vec<TypeExpr> = Vec::new();
         if self.eat_ident("extends") {
-            let (pname, pspan) = self.ident()?;
+            let (mut pname, pspan) = self.ident()?;
+            // `extends alias::Parent` (closure11): subclass
+            // a class brought in by an alias import. The
+            // name is stored as written for the formatter;
+            // contract lookups normalize `alias::Parent`
+            // to the loader's `alias$Parent`, and the
+            // loader rewrites the stored parent likewise.
+            if self.eat(&Tok::ColonColon) {
+                let (member, _) = self.ident()?;
+                pname = format!("{pname}::{member}");
+            }
             if self.eat(&Tok::Lt) {
                 loop {
                     parent_args.push(self.parse_type()?);
@@ -982,7 +1089,7 @@ impl Parser {
                         ));
                     }
                     self.pending_contract_parent = if m_override {
-                        parent.as_ref().map(|(p, _)| p.clone())
+                        parent.as_ref().map(|(p, _)| p.replace("::", "$"))
                     } else {
                         None
                     };
@@ -998,7 +1105,7 @@ impl Parser {
                     });
                 } else {
                     self.pending_contract_parent = if m_override {
-                        parent.as_ref().map(|(p, _)| p.clone())
+                        parent.as_ref().map(|(p, _)| p.replace("::", "$"))
                     } else {
                         None
                     };
@@ -1161,7 +1268,8 @@ impl Parser {
         }
         self.expect(&Tok::RBrace, "`}`")?;
         if let Some((pname, _)) = &parent {
-            self.class_parents.insert(name.clone(), pname.clone());
+            self.class_parents
+                .insert(name.clone(), pname.replace("::", "$"));
         }
         // Class invariants accumulate down the hierarchy: a
         // subclass with no clause of its own still checks the
@@ -1169,8 +1277,8 @@ impl Parser {
         // the parent invariant is known from this file).
         let parent_with_invariant = parent
             .as_ref()
-            .filter(|(pname, _)| self.classes_with_invariant.contains(pname))
-            .map(|(pname, _)| pname.clone());
+            .map(|(pname, _)| pname.replace("::", "$"))
+            .filter(|pname| self.classes_with_invariant.contains(pname));
         let has_invariant = !invariants.is_empty() || parent_with_invariant.is_some();
         let decl_invariants = if self.preserve_source {
             invariants.clone()
@@ -1208,6 +1316,7 @@ impl Parser {
                         is_override: false,
                         name: String::new(),
                         is_async: false,
+                        async_postfix: false,
                         span,
                         type_params: Vec::new(),
                         params: Vec::new(),
@@ -1484,6 +1593,7 @@ impl Parser {
             is_override: false,
             name,
             is_async: async_prefix || async_postfix,
+            async_postfix,
             span,
             type_params,
             params,
@@ -1557,6 +1667,7 @@ impl Parser {
             is_override: false,
             name: format!("${kw}${name}"),
             is_async: false,
+            async_postfix: false,
             span,
             type_params: Vec::new(),
             params,
@@ -1931,6 +2042,7 @@ impl Parser {
                     is_override: false,
                     name: method.name.clone(),
                     is_async: false,
+                    async_postfix: false,
                     span: mspan,
                     type_params: Vec::new(),
                     params,
@@ -2069,6 +2181,7 @@ impl Parser {
                     is_override: false,
                     name: method.name.clone(),
                     is_async: false,
+                    async_postfix: false,
                     span: mspan,
                     type_params: Vec::new(),
                     params,
@@ -2131,6 +2244,7 @@ impl Parser {
                 is_override: false,
                 name,
                 is_async: false,
+                async_postfix: false,
                 span: mspan,
                 type_params: Vec::new(),
                 params,
@@ -2528,6 +2642,7 @@ impl Parser {
                 is_override: false,
                 name: lname.to_string(),
                 is_async: false,
+                async_postfix: false,
                 span,
                 type_params: Vec::new(),
                 params: vec![self_ref(span)],
@@ -2575,6 +2690,7 @@ impl Parser {
             is_override: false,
             name: "spawn".to_string(),
             is_async: false,
+            async_postfix: false,
             span,
             type_params: Vec::new(),
             params: spawn_params,
@@ -2729,6 +2845,7 @@ impl Parser {
             is_override: false,
             name: run_name,
             is_async: false,
+            async_postfix: false,
             span,
             type_params: type_params.iter().map(|n| (n.clone(), None)).collect(),
             params: vec![
@@ -3566,6 +3683,7 @@ impl Parser {
                 is_override: false,
                 name: producer_name.clone(),
                 is_async: false,
+                async_postfix: false,
                 span,
                 type_params: type_params.clone(),
                 params: producer_params,
@@ -3631,6 +3749,7 @@ impl Parser {
             is_override: false,
             name: name.clone(),
             is_async,
+            async_postfix,
             span,
             type_params: type_params.clone(),
             params: params.clone(),
@@ -3802,6 +3921,7 @@ impl Parser {
                 is_override: false,
                 name: method_name,
                 is_async: false,
+                async_postfix: false,
                 span,
                 type_params: Vec::new(),
                 params,
@@ -4498,6 +4618,7 @@ impl Parser {
                 ensures: written.1,
                 name: mname,
                 is_async: async_prefix || async_postfix,
+                async_postfix,
                 span: mspan.with_end(self.prev_span()),
                 params,
                 ret,
@@ -5794,6 +5915,15 @@ impl Parser {
     /// enclosing block scope, last-registered first (LIFO).
     fn parse_defer(&mut self) -> PResult<Stmt> {
         let span = self.expect(&Tok::Defer, "`defer`")?;
+        if self.preserve_source && *self.peek() != Tok::LBrace {
+            // `defer expr;` as written (formatter only).
+            let expr = self.parse_expr()?;
+            self.expect(&Tok::Semi, "`;` after `defer` expression")?;
+            return Ok(Stmt::Expr(Expr {
+                kind: ExprKind::DeferExpr(Box::new(expr)),
+                span,
+            }));
+        }
         let block = if *self.peek() == Tok::LBrace {
             let b = self.parse_block()?;
             self.eat(&Tok::Semi);
@@ -7286,6 +7416,96 @@ fn conjoin(clauses: Vec<Expr>, span: Span) -> Expr {
 /// name bound by an inner lambda is left alone inside it.
 /// Block `let` bindings are not tracked; clauses are expected
 /// to be plain expressions over parameters/`self`/`result`.
+/// True when a contract clause mentions a lowercase free
+/// name that is not a parameter, `self`/`result`/`old`,
+/// or a key of `map` (see `ContractSeed::renamed`).
+/// Capitalized names are types/variants, which rich
+/// imports either rename through the map or leave valid.
+fn clause_has_unmapped_free(
+    e: &Expr,
+    params: &[String],
+    map: &std::collections::HashMap<String, String>,
+) -> bool {
+    match &e.kind {
+        ExprKind::Name(n) => {
+            n.chars()
+                .next()
+                .is_some_and(|c| c.is_lowercase() || c == '_')
+                && !params.contains(n)
+                && !matches!(n.as_str(), "self" | "result" | "old")
+                && !map.contains_key(n)
+        }
+        ExprKind::Unary(_, i)
+        | ExprKind::Try(i)
+        | ExprKind::Await(i)
+        | ExprKind::Yield(i)
+        | ExprKind::Field(i, _) => clause_has_unmapped_free(i, params, map),
+        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+            clause_has_unmapped_free(a, params, map) || clause_has_unmapped_free(b, params, map)
+        }
+        ExprKind::Call(callee, args) => {
+            clause_has_unmapped_free(callee, params, map)
+                || args
+                    .iter()
+                    .any(|a| clause_has_unmapped_free(a, params, map))
+        }
+        ExprKind::GenericCall(_, _, args) | ExprKind::ListLit(args) | ExprKind::TupleLit(args) => {
+            args.iter()
+                .any(|a| clause_has_unmapped_free(a, params, map))
+        }
+        ExprKind::StructLit(_, fields) => fields
+            .iter()
+            .any(|(_, v, _)| clause_has_unmapped_free(v, params, map)),
+        ExprKind::If(c, t, el) => {
+            clause_has_unmapped_free(c, params, map)
+                || t.stmts
+                    .iter()
+                    .any(|stmt| clause_stmt_has_unmapped_free(stmt, params, map))
+                || el
+                    .stmts
+                    .iter()
+                    .any(|stmt| clause_stmt_has_unmapped_free(stmt, params, map))
+        }
+        ExprKind::Match(scrut, arms) => {
+            clause_has_unmapped_free(scrut, params, map)
+                || arms.iter().any(|arm| {
+                    arm.guard
+                        .as_ref()
+                        .is_some_and(|g| clause_has_unmapped_free(g, params, map))
+                        || match &arm.body {
+                            ArmBody::Expr(body) => clause_has_unmapped_free(body, params, map),
+                            ArmBody::Block(block) => block
+                                .stmts
+                                .iter()
+                                .any(|stmt| clause_stmt_has_unmapped_free(stmt, params, map)),
+                        }
+                })
+        }
+        // Anything else (closures, blocks, literals,
+        // qualified names) is treated as auditable: its
+        // free names are bound inside or are types.
+        _ => false,
+    }
+}
+
+fn clause_stmt_has_unmapped_free(
+    stmt: &Stmt,
+    params: &[String],
+    map: &std::collections::HashMap<String, String>,
+) -> bool {
+    match stmt {
+        Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => {
+            clause_has_unmapped_free(value, params, map)
+        }
+        Stmt::Assign { place, value, .. } => {
+            clause_has_unmapped_free(place, params, map)
+                || clause_has_unmapped_free(value, params, map)
+        }
+        Stmt::Return(Some(e), _) | Stmt::Expr(e) => clause_has_unmapped_free(e, params, map),
+        _ => false,
+    }
+}
+
 fn rename_names(e: &mut Expr, map: &std::collections::HashMap<String, Expr>) {
     match &mut e.kind {
         ExprKind::Name(n) => {
@@ -7573,6 +7793,7 @@ fn contract_wrap(
         is_override: false,
         name: decl.name.clone(),
         is_async: decl.is_async,
+        async_postfix: decl.async_postfix,
         span: decl.span,
         type_params: decl.type_params.clone(),
         params: decl.params.clone(),
@@ -7600,6 +7821,7 @@ fn contract_wrap(
         is_override: false,
         name: inner_name,
         is_async: decl.is_async,
+        async_postfix: decl.async_postfix,
         span: decl.span,
         type_params: decl.type_params,
         params: decl.params,
@@ -7675,6 +7897,7 @@ fn invariant_check_decl(
         is_override: false,
         name: invariant_check_name(class),
         is_async: false,
+        async_postfix: false,
         span,
         type_params: Vec::new(),
         params: vec![(
@@ -7824,6 +8047,7 @@ fn invariant_wrap_decl(
                 is_override: false,
                 name: inner_name,
                 is_async: decl.is_async,
+                async_postfix: false,
                 span: decl.span,
                 type_params: decl.type_params.clone(),
                 params: decl.params.clone(),
@@ -8824,11 +9048,13 @@ fn gen_transform_stmt(stmt: &mut Stmt, in_defer: bool, lazy: bool) -> PResult<()
 
 fn gen_transform_expr(e: &mut Expr, in_defer: bool, lazy: bool) -> PResult<()> {
     match &mut e.kind {
-        ExprKind::Yield(_) | ExprKind::YieldFrom(_) => Err(Diagnostic::new(
-            e.span,
-            "E002",
-            "`yield` is a statement, not a value; write `yield expr;`",
-        )),
+        ExprKind::Yield(_) | ExprKind::YieldFrom(_) | ExprKind::DeferExpr(_) => {
+            Err(Diagnostic::new(
+                e.span,
+                "E002",
+                "`yield` is a statement, not a value; write `yield expr;`",
+            ))
+        }
         // Source-preserving-parse nodes never reach here (a
         // generator body is rewritten only in a normal parse).
         ExprKind::MacroCall(_, args) => {
@@ -9975,6 +10201,7 @@ fn derive_method(
         is_override: false,
         name: name.to_string(),
         is_async: false,
+        async_postfix: false,
         span,
         type_params: Vec::new(),
         params,
@@ -11953,6 +12180,7 @@ fn map_expr(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> PResult<()>) -> PResul
         | ExprKind::Await(inner)
         | ExprKind::Yield(inner)
         | ExprKind::YieldFrom(inner)
+        | ExprKind::DeferExpr(inner)
         | ExprKind::NamedArg(_, inner)
         | ExprKind::Spread(inner)
         | ExprKind::Field(inner, _) => map_expr(inner, f)?,
@@ -12149,6 +12377,7 @@ impl Subst<'_> {
             | ExprKind::Await(inner)
             | ExprKind::Yield(inner)
             | ExprKind::YieldFrom(inner)
+            | ExprKind::DeferExpr(inner)
             | ExprKind::NamedArg(_, inner)
             | ExprKind::Spread(inner)
             | ExprKind::Field(inner, _) => self.expr(inner),
