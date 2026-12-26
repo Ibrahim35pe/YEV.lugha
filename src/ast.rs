@@ -109,6 +109,9 @@ pub struct MacroDecl {
     pub name: String,
     pub span: Span,
     pub params: Vec<String>,
+    /// Last parameter written `rest...`: it collects every
+    /// remaining argument into a list (closure16-e).
+    pub variadic: bool,
     pub body: Expr,
 }
 
@@ -307,6 +310,9 @@ pub struct StructDecl {
     /// synthesizes per concrete instance (a plain struct's
     /// derives are expanded by the parser instead).
     pub derives: Vec<String>,
+    /// Field annotations as written (formatter only;
+    /// `@deprecated` on a field, closure16-e).
+    pub member_annotations: Vec<(String, Vec<Annotation>)>,
     /// `lazy`/`static` fields as written (formatter only;
     /// empty in a normal parse, where they expand to a
     /// cache field + getter / a `$static$` cell).
@@ -325,6 +331,8 @@ pub struct EnumDecl {
     /// `@derive(...)` names on a generic enum (checker
     /// synthesis per instance, like a generic struct).
     pub derives: Vec<String>,
+    /// Variant annotations as written (formatter only).
+    pub member_annotations: Vec<(String, Vec<Annotation>)>,
 }
 
 #[derive(Clone, Debug)]
