@@ -388,6 +388,7 @@ impl Studio {
                 })
             }
             ("POST", Some("design")) => self.design(request),
+            ("POST", Some("designer")) => self.designer(request),
             ("POST", Some("debug")) => self.debug(request),
             ("POST", Some("profile")) => self.profile(request),
             ("POST", Some("project")) => self.project(request),
@@ -403,7 +404,7 @@ impl Studio {
                 404,
                 "unknown Studio API route (GET /api/health, POST /api/check, \
                  POST /api/format, POST /api/build, POST /api/test, POST /api/run, \
-                 POST /api/design, POST /api/packages, POST /api/preview, \
+                 POST /api/design, POST /api/designer, POST /api/packages, POST /api/preview, \
                  POST /api/debug, POST /api/profile, POST /api/project)",
             ),
         }
@@ -432,6 +433,65 @@ impl Studio {
             ),
             Err(e) => Response::error(400, &e),
         }
+    }
+
+    /// Designer session decision layer: one validated
+    /// operation (add/delete/set/move/reparent/resize/
+    /// load/clear/undo/redo) against the nested widget
+    /// tree the client carries, returning the canonical
+    /// session (design + undo/redo history, for save/load),
+    /// the live-preview flattening with absolute
+    /// coordinates, and the generated YEV source. Stateless
+    /// on the server; the same origin/token guard as every
+    /// other POST route applies before routing.
+    fn designer(&self, request: &Request) -> Response {
+        let body = match std::str::from_utf8(&request.body) {
+            Ok(b) => b,
+            Err(_) => return Response::error(400, "request body is not UTF-8 JSON"),
+        };
+        if body.len() > MAX_SOURCE {
+            return Response::error(413, "designer session is too large");
+        }
+        let parsed = match json::parse(body) {
+            Ok(p) => p,
+            Err(e) => return Response::error(400, &format!("invalid JSON: {e}")),
+        };
+        let mut session = match parsed.get("session") {
+            Some(saved) if !matches!(saved, json::Json::Null) => {
+                match crate::designer::Session::from_session_json(saved) {
+                    Ok(session) => session,
+                    Err(e) => return Response::error(400, &e),
+                }
+            }
+            _ => match parsed.get("design") {
+                Some(design) => match crate::designer::Session::from_design(design) {
+                    Ok(session) => session,
+                    Err(e) => return Response::error(400, &e),
+                },
+                None => crate::designer::Session::new(),
+            },
+        };
+        if let Some(op) = parsed.get("op") {
+            if let Err(e) = session.apply(op) {
+                return Response::error(400, &e);
+            }
+        }
+        let source = match session.source() {
+            Ok(code) => code,
+            Err(e) => return Response::error(400, &e),
+        };
+        Response::json(
+            200,
+            format!(
+                "{{\"ok\":true,\"phase\":\"designer\",\"session\":{},\"design\":{},\"preview\":{},\"source\":{},\"can_undo\":{},\"can_redo\":{}}}\n",
+                session.session_json(),
+                crate::designer::design_json(session.width, session.height, &session.widgets),
+                session.preview_json(),
+                json::quoted(&source),
+                session.can_undo(),
+                session.can_redo()
+            ),
+        )
     }
 
     fn health(&self) -> Response {
