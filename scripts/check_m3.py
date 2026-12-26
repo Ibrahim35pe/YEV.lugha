@@ -9,6 +9,21 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _check_tmp_parent():
+    """Scratch parent for this check: disk-backed
+    target/check-tmp (gitignored) unless TMPDIR is set.
+    The default temp dir can be a small shared tmpfs
+    (512 MB /tmp here) that fills with ENOSPC under
+    parallel check batches holding many YEV binaries."""
+    if os.environ.get("TMPDIR"):
+        return None
+    parent = os.path.join(ROOT, "target", "check-tmp")
+    os.makedirs(parent, exist_ok=True)
+    return parent
+
+
 YEVC = os.path.join(ROOT, "target", "debug", "yevc")
 
 FAILURE_CASES = {
@@ -42,7 +57,7 @@ def main():
         text = open(src.replace(".yev", ".expected")).read()
         want_exit = int(re.search(r"exit:\s*(\d+)", text).group(1))
         want_stdout = text.split("stdout:\n", 1)[1]
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(dir=_check_tmp_parent()) as td:
             exe = os.path.join(td, "prog")
             r = build(src, exe)
             if r.returncode != 0:
@@ -56,7 +71,7 @@ def main():
             failures.append((src, f"exit={r.returncode} stdout={r.stdout!r} stderr={r.stderr!r} want exit={want_exit} stdout={want_stdout!r}"))
 
     for name, (src_text, want_stderr) in FAILURE_CASES.items():
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(dir=_check_tmp_parent()) as td:
             src = os.path.join(td, "fail.yev")
             exe = os.path.join(td, "prog")
             open(src, "w").write(src_text + "\n")

@@ -32,6 +32,21 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _check_tmp_parent():
+    """Scratch parent for this check: disk-backed
+    target/check-tmp (gitignored) unless TMPDIR is set.
+    The default temp dir can be a small shared tmpfs
+    (512 MB /tmp here) that fills with ENOSPC under
+    parallel check batches holding many YEV binaries."""
+    if os.environ.get("TMPDIR"):
+        return None
+    parent = os.path.join(ROOT, "target", "check-tmp")
+    os.makedirs(parent, exist_ok=True)
+    return parent
+
+
 YEVC = os.path.join(ROOT, "target", "debug", "yevc")
 
 CHECKS = 0
@@ -503,8 +518,10 @@ INVALID = [
      "fn main() -> Int { println(f(b: 1)); return 0; }\n"),
     ("duplicate_macro",
      "macro m(x) => x;\nmacro m(x) => x;\nfn main() -> Int { return 0; }\n"),
-    ("derive_on_extended",
-     "class A { pub x: Int }\n@derive(Debug)\nclass B extends A { pub y: Int }\n"
+    # @derive on an extended class is supported since
+    # closure stage 1; an unknown derive there still rejects.
+    ("derive_unknown_on_extended",
+     "class A { pub x: Int }\n@derive(Nope)\nclass B extends A { pub y: Int }\n"
      "fn main() -> Int { return 0; }\n"),
 ]
 
@@ -527,7 +544,7 @@ def main():
     if not os.path.exists(YEVC):
         print(f"yevc not built at {YEVC}; run cargo build first")
         return 1
-    with tempfile.TemporaryDirectory(prefix="yev-deepen9-fmt-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="yev-deepen9-fmt-", dir=_check_tmp_parent()) as tmp:
         corpus(tmp)
         crafted(tmp)
         outside_trial(tmp)

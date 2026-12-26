@@ -28,6 +28,21 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def _check_tmp_parent():
+    """Scratch parent for this check: disk-backed
+    target/check-tmp (gitignored) unless TMPDIR is set.
+    The default temp dir can be a small shared tmpfs
+    (512 MB /tmp here) that fills with ENOSPC under
+    parallel check batches holding many YEV binaries."""
+    if os.environ.get("TMPDIR"):
+        return None
+    parent = os.path.join(ROOT, "target", "check-tmp")
+    os.makedirs(parent, exist_ok=True)
+    return parent
+
+
 YEVC = ROOT / "target" / "debug" / "yevc"
 STUDIO = ROOT / "studio" / "target" / "debug" / "yev-studio"
 
@@ -431,8 +446,12 @@ def lsp_tests(tmp):
           "rename ambiguous member refused with reason", str(r))
     lsp.open_doc(main_uri, MAIN)
     r = req("textDocument/rename", "triple(3)", extra={"newName": "treble"})
-    check("error" in r and "across files" in r["error"]["message"],
-          "rename imported name refused with reason", str(r))
+    changes = r.get("result", {}).get("changes", {})
+    check(len(changes) == 2
+          and all(e["newText"] == "treble"
+                  for edits in changes.values() for e in edits),
+          "rename imported name edits declaring + importing files",
+          str(r))
     r = req("textDocument/rename", "f(n", extra={"newName": "add"})
     check("error" in r, "rename to existing top-level refused", str(r))
     r = req("textDocument/documentHighlight", "total);")
@@ -740,7 +759,7 @@ def main():
         print("build first: cargo build && (cd studio && cargo build)")
         return 2
     started = time.time()
-    with tempfile.TemporaryDirectory(prefix="yev-deep8-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="yev-deep8-", dir=_check_tmp_parent()) as tmp:
         lsp_tests(tmp)
     studio_tests()
     print(f"\n{CHECKS} checks, {len(FAILURES)} failures "

@@ -17,6 +17,21 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def _check_tmp_parent():
+    """Scratch parent for this check: disk-backed
+    target/check-tmp (gitignored) unless TMPDIR is set.
+    The default temp dir can be a small shared tmpfs
+    (512 MB /tmp here) that fills with ENOSPC under
+    parallel check batches holding many YEV binaries."""
+    if os.environ.get("TMPDIR"):
+        return None
+    parent = os.path.join(ROOT, "target", "check-tmp")
+    os.makedirs(parent, exist_ok=True)
+    return parent
+
+
 YEVC = os.environ.get("YEVC", str(ROOT / "target" / "debug" / "yevc"))
 
 
@@ -26,7 +41,7 @@ def example_trial() -> int:
     except ImportError:
         print("FAIL: Pillow not installed")
         return 1
-    with tempfile.TemporaryDirectory() as tmp_name:
+    with tempfile.TemporaryDirectory(dir=_check_tmp_parent()) as tmp_name:
         tmp = Path(tmp_name)
         exe = tmp / "jpeg_decode"
         result = subprocess.run(

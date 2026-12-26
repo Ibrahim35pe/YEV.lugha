@@ -28,6 +28,21 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _check_tmp_parent():
+    """Scratch parent for this check: disk-backed
+    target/check-tmp (gitignored) unless TMPDIR is set.
+    The default temp dir can be a small shared tmpfs
+    (512 MB /tmp here) that fills with ENOSPC under
+    parallel check batches holding many YEV binaries."""
+    if os.environ.get("TMPDIR"):
+        return None
+    parent = os.path.join(ROOT, "target", "check-tmp")
+    os.makedirs(parent, exist_ok=True)
+    return parent
+
+
 YEVC = os.path.join(ROOT, "target", "debug", "yevc")
 
 CHECKS = 0
@@ -100,7 +115,7 @@ def main():
     if not os.path.exists(YEVC):
         print("target/debug/yevc missing; run cargo build first")
         return 2
-    td = tempfile.mkdtemp(prefix="yev-pkg9-")
+    td = tempfile.mkdtemp(prefix="yev-pkg9-", dir=_check_tmp_parent())
     try:
         registry = os.path.join(td, "registry")
         lib = os.path.join(td, "lib")
