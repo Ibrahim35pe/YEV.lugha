@@ -321,7 +321,10 @@ fn stmt_span(s: &Stmt) -> crate::diag::Span {
         | Stmt::ForEach { span, .. }
         | Stmt::LetTuple { span, .. } => *span,
         Stmt::Expr(e) => e.span,
-        Stmt::GuardLet { span, .. } => *span,
+        Stmt::GuardLet { span, .. }
+        | Stmt::IfLet { span, .. }
+        | Stmt::WhileLet { span, .. }
+        | Stmt::LetPattern { span, .. } => *span,
         Stmt::LocalFn(decl) => decl.span,
     }
 }
@@ -413,6 +416,20 @@ pub struct Manifest {
     /// `[features] name = ["dep", ...]`; `default` enables the
     /// optional dependencies it names.
     pub features: Vec<(String, Vec<String>)>,
+    /// `[target.<name>.dependencies]` (closure10 stage 9):
+    /// (target, name, requirement). A target dependency joins
+    /// resolution only when the target matches the build host
+    /// (same names as `cfg(...)`: linux, macos, windows,
+    /// android, ios, unix, debug, release).
+    pub target_dependencies: Vec<(String, String, String)>,
+    /// Per-dependency feature requests from inline tables:
+    /// (name, requested features, default-features allowed).
+    /// Feature unification across dependents happens in
+    /// `resolve_graph`.
+    pub dep_features: Vec<(String, Vec<String>, bool)>,
+    /// Every dependency declared `optional = true`, whether or
+    /// not the default feature set enabled it.
+    pub optional_names: Vec<String>,
     /// Whether each field was actually declared (vs. defaulted).
     pub has_name: bool,
     pub has_version: bool,
@@ -424,12 +441,134 @@ impl Manifest {
         !self.workspace_members.is_empty()
     }
 
+    /// Feature request declared for dependency `name`:
+    /// (requested features, default-features allowed).
+    pub fn dep_feature_request(&self, name: &str) -> (Vec<String>, bool) {
+        self.dep_features
+            .iter()
+            .find(|(n, _, _)| n == name)
+            .map(|(_, f, d)| (f.clone(), *d))
+            .unwrap_or_else(|| (Vec::new(), true))
+    }
+
     pub fn path_dependency(&self, name: &str) -> Option<&str> {
         self.path_dependencies
             .iter()
             .find(|(n, _)| n == name)
             .map(|(_, p)| p.as_str())
     }
+}
+
+/// Does a `[target.<name>.dependencies]` target match this
+/// build host? Same names as `cfg(...)` in source.
+pub fn host_target_matches(target: &str) -> bool {
+    match target {
+        "linux" => cfg!(target_os = "linux"),
+        "macos" => cfg!(target_os = "macos"),
+        "windows" => cfg!(target_os = "windows"),
+        "android" => cfg!(target_os = "android"),
+        "ios" => cfg!(target_os = "ios"),
+        "unix" => cfg!(unix),
+        "debug" => cfg!(debug_assertions),
+        "release" => !cfg!(debug_assertions),
+        _ => false,
+    }
+}
+
+pub const KNOWN_TARGETS: [&str; 8] = [
+    "linux", "macos", "windows", "android", "ios", "unix", "debug", "release",
+];
+
+/// Expand a feature request against a manifest: the set of
+/// optional dependency names it enables. `requested` features
+/// plus `default` (when allowed) expand recursively; a member
+/// is `dep:<name>`, an optional dependency name, or another
+/// feature name. An unknown requested feature or member is an
+/// error (a typo must not silently drop a dependency).
+pub fn expand_features(
+    manifest: &Manifest,
+    requested: &[String],
+    allow_default: bool,
+) -> Result<std::collections::HashSet<String>, String> {
+    let optional: std::collections::HashSet<&str> = manifest
+        .optional_names
+        .iter()
+        .map(|n| n.as_str())
+        .chain(
+            manifest
+                .optional_dependencies
+                .iter()
+                .map(|(n, _)| n.as_str()),
+        )
+        .collect();
+    let mut enabled: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut queue: Vec<String> = requested.to_vec();
+    if allow_default
+        && manifest.features.iter().any(|(n, _)| n == "default")
+        && !queue.iter().any(|f| f == "default")
+    {
+        queue.push("default".to_string());
+    }
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    while let Some(feature) = queue.pop() {
+        if !seen.insert(feature.clone()) {
+            continue;
+        }
+        let Some((_, members)) = manifest.features.iter().find(|(n, _)| n == &feature) else {
+            return Err(format!(
+                "package `{}` has no feature `{feature}`",
+                manifest.name
+            ));
+        };
+        for member in members {
+            if let Some(dep) = member.strip_prefix("dep:") {
+                if optional.contains(dep) {
+                    enabled.insert(dep.to_string());
+                } else {
+                    return Err(format!(
+                        "feature `{feature}` of package `{}` enables `dep:{dep}`, which is not an optional dependency",
+                        manifest.name
+                    ));
+                }
+            } else if optional.contains(member.as_str()) {
+                enabled.insert(member.clone());
+            } else if manifest.features.iter().any(|(n, _)| n == member) {
+                queue.push(member.clone());
+            } else {
+                return Err(format!(
+                    "feature `{feature}` of package `{}` names `{member}`, which is neither an optional dependency nor a feature",
+                    manifest.name
+                ));
+            }
+        }
+    }
+    Ok(enabled)
+}
+
+/// The dependencies of `manifest` that participate in
+/// resolution on this host: declared dependencies, optional
+/// dependencies enabled by `enabled_optionals` (feature
+/// unification; `None` = only the manifest's own default set,
+/// already folded into `dependencies` at parse time), and
+/// host-matching `[target.*.dependencies]`.
+pub fn effective_dependencies(
+    manifest: &Manifest,
+    enabled_optionals: Option<&std::collections::HashSet<String>>,
+) -> Vec<(String, String)> {
+    let mut deps = manifest.dependencies.clone();
+    if let Some(enabled) = enabled_optionals {
+        for dep in &manifest.optional_dependencies {
+            if enabled.contains(&dep.0) && !deps.iter().any(|(n, _)| n == &dep.0) {
+                deps.push(dep.clone());
+            }
+        }
+    }
+    for (target, name, req) in &manifest.target_dependencies {
+        if host_target_matches(target) {
+            deps.push((name.clone(), req.clone()));
+        }
+    }
+    deps
 }
 
 /// Strip a `#` comment that is outside any quoted string.
@@ -570,6 +709,9 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
         dev_dependencies: Vec::new(),
         optional_dependencies: Vec::new(),
         features: Vec::new(),
+        target_dependencies: Vec::new(),
+        dep_features: Vec::new(),
+        optional_names: Vec::new(),
         has_name: false,
         has_version: false,
         has_entry: false,
@@ -635,24 +777,22 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
             "yev.toml:{start_line}: unterminated array/table value for `{key}`"
         ));
     }
-    // Optional dependencies resolve only when the default
-    // feature set names them.
+    // Optional dependencies resolve only when an enabled
+    // feature names them. At parse time only this manifest's
+    // own `default` feature is known; dependents can enable
+    // more during graph resolution (feature unification),
+    // which reads `optional_dependencies` + `optional_names`.
     if !m.optional_dependencies.is_empty() {
-        let enabled: Vec<String> = m
-            .features
-            .iter()
-            .find(|(name, _)| name == "default")
-            .map(|(_, members)| members.clone())
-            .unwrap_or_default();
-        let optional_names: Vec<String> = m
+        m.optional_names = m
             .optional_dependencies
             .iter()
             .map(|(n, _)| n.clone())
             .collect();
+        let enabled = expand_features(&m, &[], true).map_err(|e| format!("yev.toml: {e}"))?;
         m.optional_dependencies.clear();
         let mut kept = Vec::new();
         for dep in m.dependencies.drain(..) {
-            if optional_names.contains(&dep.0) && !enabled.contains(&dep.0) {
+            if m.optional_names.contains(&dep.0) && !enabled.contains(&dep.0) {
                 m.optional_dependencies.push(dep);
             } else {
                 kept.push(dep);
@@ -677,16 +817,37 @@ fn apply_manifest_value(
         m.features.push((key.to_string(), members));
         return Ok(());
     }
+    let target_section: Option<String> = section
+        .strip_prefix("target.")
+        .and_then(|rest| rest.strip_suffix(".dependencies"))
+        .map(|t| t.to_string());
     if section == "dependencies"
         || section == "dev-dependencies"
         || section == "workspace.dependencies"
+        || target_section.is_some()
     {
+        if let Some(target) = &target_section {
+            if !KNOWN_TARGETS.contains(&target.as_str()) {
+                return Err(format!(
+                    "yev.toml:{lineno}: unknown target `{target}` in [target.{target}.dependencies] (known: {})",
+                    KNOWN_TARGETS.join(", ")
+                ));
+            }
+            if m.target_dependencies
+                .iter()
+                .any(|(t, n, _)| t == target && n == key)
+            {
+                return Err(format!(
+                    "yev.toml:{lineno}: duplicate dependency `{key}` for target `{target}`"
+                ));
+            }
+        }
         let existing = match section {
             "dev-dependencies" => &m.dev_dependencies,
             "workspace.dependencies" => &m.workspace_dependencies,
             _ => &m.dependencies,
         };
-        if existing.iter().any(|(n, _)| n == key) {
+        if target_section.is_none() && existing.iter().any(|(n, _)| n == key) {
             return Err(format!(
                 "yev.toml:{lineno}: duplicate dependency `{key}` (declare it once)"
             ));
@@ -704,6 +865,8 @@ fn apply_manifest_value(
             let mut path: Option<String> = None;
             let mut workspace = false;
             let mut optional = false;
+            let mut features: Vec<String> = Vec::new();
+            let mut default_features = true;
             for part in split_top_level(inner) {
                 let Some((k, v)) = part.split_once('=') else {
                     return Err(format!(
@@ -715,10 +878,18 @@ fn apply_manifest_value(
                     "path" => path = Some(toml_string(v)),
                     "workspace" => workspace = v.trim() == "true",
                     "optional" => optional = v.trim() == "true",
+                    "features" => {
+                        features = toml_string_array(v).ok_or_else(|| {
+                            format!(
+                                "yev.toml:{lineno}: `features` of dependency `{key}` must be an array of names"
+                            )
+                        })?;
+                    }
+                    "default-features" => default_features = v.trim() == "true",
                     other => {
                         return Err(format!(
                             "yev.toml:{lineno}: unknown key `{other}` in dependency `{key}` \
-                             (supported: version, path, workspace, optional)"
+                             (supported: version, path, workspace, optional, features, default-features)"
                         ));
                     }
                 }
@@ -734,6 +905,18 @@ fn apply_manifest_value(
                 ));
             }
             let req_text = req.unwrap_or_else(|| "*".to_string());
+            if !features.is_empty() || !default_features {
+                m.dep_features
+                    .push((key.to_string(), features, default_features));
+            }
+            if let Some(target) = &target_section {
+                m.target_dependencies
+                    .push((target.clone(), key.to_string(), req_text));
+                if let Some(path) = path {
+                    m.path_dependencies.push((key.to_string(), path));
+                }
+                return Ok(());
+            }
             match section {
                 "dev-dependencies" => {
                     m.dev_dependencies.push((key.to_string(), req_text));
@@ -760,6 +943,11 @@ fn apply_manifest_value(
             }
         } else {
             let req_text = toml_string(value);
+            if let Some(target) = &target_section {
+                m.target_dependencies
+                    .push((target.clone(), key.to_string(), req_text));
+                return Ok(());
+            }
             match section {
                 "dev-dependencies" => {
                     m.dev_dependencies.push((key.to_string(), req_text));
@@ -5901,6 +6089,15 @@ impl Lockfile {
     pub fn pin(&self, name: &str) -> Option<&LockedDep> {
         self.deps.iter().find(|d| d.name == name)
     }
+
+    /// The pin for one exact version (a name may be pinned at
+    /// several versions when the graph resolves multiple
+    /// incompatible majors).
+    pub fn pin_version(&self, name: &str, version: &str) -> Option<&LockedDep> {
+        self.deps
+            .iter()
+            .find(|d| d.name == name && d.version == version)
+    }
 }
 
 /// Parse yev.lock (v1 and v2). Malformed or duplicated pins are an
@@ -5956,11 +6153,16 @@ pub fn parse_lockfile(text: &str) -> Result<Lockfile, String> {
                 if parts.len() != 3 || !valid_package_name(parts[0]) || !valid_version(parts[1]) {
                     return Err(format!("yev.lock:{}: malformed dependency pin", lineno + 1));
                 }
-                if lock.deps.iter().any(|d| d.name == parts[0]) {
+                if lock
+                    .deps
+                    .iter()
+                    .any(|d| d.name == parts[0] && d.version == parts[1])
+                {
                     return Err(format!(
-                        "yev.lock:{}: duplicate dependency pin `{}`",
+                        "yev.lock:{}: duplicate dependency pin `{} {}`",
                         lineno + 1,
-                        parts[0]
+                        parts[0],
+                        parts[1]
                     ));
                 }
                 lock.deps.push(LockedDep {
@@ -5997,8 +6199,28 @@ pub fn parse_lockfile(text: &str) -> Result<Lockfile, String> {
             _ => {} // forward compatibility: ignore unknown keys
         }
     }
+    // `name@version` keys address one pin when a name is
+    // pinned at several versions; a bare name is accepted
+    // only when it is unambiguous.
+    fn find_pin<'a>(
+        deps: &'a mut [LockedDep],
+        key: &str,
+    ) -> Result<Option<&'a mut LockedDep>, String> {
+        if let Some((name, version)) = key.split_once('@') {
+            return Ok(deps
+                .iter_mut()
+                .find(|d| d.name == name && d.version == version));
+        }
+        let count = deps.iter().filter(|d| d.name == key).count();
+        if count > 1 {
+            return Err(format!(
+                "yev.lock: pin key `{key}` is ambiguous (pinned at {count} versions; write `{key}@<version>`)"
+            ));
+        }
+        Ok(deps.iter_mut().find(|d| d.name == key))
+    }
     for (name, sha) in sha256s {
-        match lock.deps.iter_mut().find(|d| d.name == name) {
+        match find_pin(&mut lock.deps, &name)? {
             Some(dep) => {
                 if dep.sha256.is_some() {
                     return Err(format!(
@@ -6015,7 +6237,7 @@ pub fn parse_lockfile(text: &str) -> Result<Lockfile, String> {
         }
     }
     for (name, signer) in signers {
-        match lock.deps.iter_mut().find(|d| d.name == name) {
+        match find_pin(&mut lock.deps, &name)? {
             Some(dep) => dep.signer = Some(signer),
             None => {
                 return Err(format!(
@@ -6046,12 +6268,9 @@ pub fn read_lockfile(dir: &std::path::Path) -> Result<Option<Lockfile>, String> 
 /// here (that is staleness, handled by `--locked` / `lock --check`).
 pub fn verify_lock_integrity(lock: &Lockfile, resolved: &[ResolvedPackage]) -> Result<(), String> {
     for pkg in resolved.iter().filter(|p| !p.local) {
-        let Some(pin) = lock.pin(&pkg.name) else {
+        let Some(pin) = lock.pin_version(&pkg.name, &pkg.version) else {
             continue;
         };
-        if pin.version != pkg.version {
-            continue;
-        }
         if let Some(expected) = &pin.entry_hash {
             if *expected != pkg.entry_hash {
                 return Err(format!(
@@ -6350,17 +6569,64 @@ struct Constraint {
     /// Local directory when this requirement is a path dependency
     /// or names a workspace member.
     local_dir: Option<std::path::PathBuf>,
+    /// Features the dependent requests on this package, and
+    /// whether the package's `default` feature is allowed
+    /// (feature unification unions these across dependents).
+    features: Vec<String>,
+    default_features: bool,
+}
+
+/// Semver compatibility class of a requirement, for multiple
+/// -version resolution: major when major > 0, (0, minor) when
+/// major is 0 (cargo's rule). `None` for `*`/dist-tags/legacy
+/// requirements, which join any class.
+fn requirement_compat_class(req: &str) -> Option<(u64, u64)> {
+    if requirement_dist_tag(req).is_some() {
+        return None;
+    }
+    // First version-looking token in the requirement.
+    let mut num = String::new();
+    let mut started = false;
+    for c in req.chars() {
+        if c.is_ascii_digit() || (started && c == '.') {
+            num.push(c);
+            started = true;
+        } else if started {
+            break;
+        }
+    }
+    let mut parts = num.split('.');
+    let major: u64 = parts.next()?.parse().ok()?;
+    let minor: u64 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    if major > 0 {
+        Some((major, 0))
+    } else {
+        Some((0, minor))
+    }
 }
 
 /// Resolve the dependency graph of `roots` (manifest + its
-/// directory), unifying one version per package: the chosen version
-/// satisfies every requirement in the graph, preferring the lock
-/// pin when it still satisfies them all, otherwise the highest
-/// satisfying published version. Workspace members (`locals`) and
-/// path dependencies resolve from the local tree. Transitive
-/// requirements come from each resolved package's own yev.toml;
-/// path dependencies of registry packages are ignored in favour of
-/// their version requirement (as cargo strips `path` on publish).
+/// directory). One version per package is preferred: the chosen
+/// version satisfies every requirement, preferring a lock pin
+/// that still satisfies them, otherwise the highest satisfying
+/// published version. When no single version satisfies every
+/// requirement but the requirements fall into distinct semver
+/// compatibility classes (different majors, or different
+/// minors under 0.x), one version per class resolves instead
+/// (closure10 stage 9, multiple versions); a conflict inside
+/// one class stays an error, as do conflicting local sources.
+/// Workspace members (`locals`) and path dependencies resolve
+/// from the local tree and stay single-version.
+///
+/// Features unify across dependents: the enabled feature set
+/// of a package is the union of every dependent's requested
+/// features, plus `default` when any dependent allows it;
+/// optional dependencies enabled by that set join the graph.
+/// `[target.<name>.dependencies]` join only when the target
+/// matches the build host. Transitive requirements come from
+/// each resolved package's own yev.toml; path dependencies of
+/// registry packages are ignored in favour of their version
+/// requirement (as cargo strips `path` on publish).
 pub fn resolve_graph(
     roots: &[(Manifest, std::path::PathBuf)],
     extra: &[std::path::PathBuf],
@@ -6368,13 +6634,14 @@ pub fn resolve_graph(
     pins: &[LockedDep],
 ) -> Result<Vec<ResolvedPackage>, String> {
     let root_names: Vec<&str> = roots.iter().map(|(m, _)| m.name.as_str()).collect();
-    // Fixpoint: collect constraints from roots + currently chosen
-    // packages, re-pick every version, repeat until stable. A
-    // version change can change the transitive constraint set, so
-    // constraints are rebuilt from scratch each round.
-    let mut chosen: Vec<ResolvedPackage> = Vec::new();
-    // Resolution cache across fixpoint rounds: re-picking the same
-    // version must not re-download/re-verify the package.
+    // Fixpoint: collect constraints from roots + currently
+    // chosen packages, re-pick every version and enabled
+    // feature set, repeat until stable. Constraints are
+    // rebuilt from scratch each round; a package's enabled
+    // optional dependencies (from the previous round's feature
+    // unification) decide which of its optional dependencies
+    // contribute constraints.
+    let mut chosen: Vec<(ResolvedPackage, std::collections::HashSet<String>)> = Vec::new();
     let mut resolve_cache: std::collections::HashMap<(String, String, bool), ResolvedPackage> =
         std::collections::HashMap::new();
     for _round in 0..64 {
@@ -6383,30 +6650,31 @@ pub fn resolve_graph(
             |manifest: &Manifest,
              manifest_dir: &std::path::Path,
              local_source: bool,
+             enabled_optionals: Option<&std::collections::HashSet<String>>,
              required_by: String,
              constraints: &mut Vec<(String, Constraint)>| {
-                for (name, req) in &manifest.dependencies {
+                for (name, req) in effective_dependencies(manifest, enabled_optionals) {
                     let local_dir = if local_source {
-                        if let Some(path) = manifest.path_dependency(name) {
+                        if let Some(path) = manifest.path_dependency(&name) {
                             Some(manifest_dir.join(path))
                         } else {
                             locals
                                 .iter()
-                                .find(|(n, _)| n == name)
+                                .find(|(n, _)| n == &name)
                                 .map(|(_, d)| d.clone())
                         }
                     } else {
-                        // A registry package's dependencies resolve from
-                        // the registry: workspace members and its own
-                        // (publish-stripped) path entries never shadow.
                         None
                     };
+                    let (features, default_features) = manifest.dep_feature_request(&name);
                     constraints.push((
-                        name.clone(),
+                        name,
                         Constraint {
-                            req: req.clone(),
+                            req,
                             required_by: required_by.clone(),
                             local_dir,
+                            features,
+                            default_features,
                         },
                     ));
                 }
@@ -6416,45 +6684,77 @@ pub fn resolve_graph(
                 manifest,
                 dir,
                 true,
+                None,
                 format!("`{}`", manifest.name),
                 &mut constraints,
             );
         }
-        for pkg in &chosen {
+        for (pkg, enabled) in &chosen {
             if pkg.dir.join("yev.toml").is_file() {
                 if let Ok(dep_manifest) = read_manifest(&pkg.dir) {
                     add_constraints(
                         &dep_manifest,
                         &pkg.dir,
                         pkg.local,
+                        Some(enabled),
                         format!("`{}` {}", pkg.name, pkg.version),
                         &mut constraints,
                     );
                 }
             }
         }
-        // Group by package name, preserving first-seen order.
         let mut names: Vec<String> = Vec::new();
         for (name, _) in &constraints {
             if !names.contains(name) {
                 names.push(name.clone());
             }
         }
-        let mut next: Vec<ResolvedPackage> = Vec::new();
+        let mut next: Vec<(ResolvedPackage, std::collections::HashSet<String>)> = Vec::new();
         for name in &names {
             let cons: Vec<&Constraint> = constraints
                 .iter()
                 .filter(|(n, _)| n == name)
                 .map(|(_, c)| c)
                 .collect();
-            let reqs: Vec<&str> = cons.iter().map(|c| c.req.as_str()).collect();
             let describe = |cons: &[&Constraint]| {
                 cons.iter()
                     .map(|c| format!("`{}` (required by {})", c.req, c.required_by))
                     .collect::<Vec<_>>()
                     .join(", ")
             };
-            // Local sources (path dependency / workspace member).
+            // Feature unification for this package: union of
+            // requested features; default allowed if any
+            // dependent allows it. Expanded per resolved
+            // version below (features are manifest data).
+            let mut requested: Vec<String> = Vec::new();
+            let mut allow_default = false;
+            for c in &cons {
+                for f in &c.features {
+                    if !requested.contains(f) {
+                        requested.push(f.clone());
+                    }
+                }
+                allow_default |= c.default_features;
+            }
+            let enabled_for =
+                |pkg: &ResolvedPackage| -> Result<std::collections::HashSet<String>, String> {
+                    if pkg.dir.join("yev.toml").is_file() {
+                        if let Ok(m) = read_manifest(&pkg.dir) {
+                            return expand_features(&m, &requested, allow_default)
+                                .map_err(|e| format!("dependency `{name}` {}: {e}", pkg.version));
+                        }
+                    }
+                    if requested.is_empty() {
+                        Ok(std::collections::HashSet::new())
+                    } else {
+                        Err(format!(
+                        "dependency `{name}` {} has no manifest, so feature(s) {} cannot be enabled",
+                        pkg.version,
+                        requested.join(", ")
+                    ))
+                    }
+                };
+            // Local sources stay single-version.
             let mut local_dirs: Vec<std::path::PathBuf> = Vec::new();
             for c in &cons {
                 if let Some(dir) = &c.local_dir {
@@ -6499,7 +6799,8 @@ pub fn resolve_graph(
                         ));
                     }
                 }
-                next.push(pkg);
+                let enabled = enabled_for(&pkg)?;
+                next.push((pkg, enabled));
                 continue;
             }
             if root_names.contains(&name.as_str()) {
@@ -6508,49 +6809,45 @@ pub fn resolve_graph(
                     describe(&cons)
                 ));
             }
-            // Registry/vendor resolution with unification.
-            // Dist-tag requirements (stable/beta/nightly/latest)
-            // name a registry channel, not a version range:
-            // they resolve through the registry (local
-            // channels.json or the https channels route), and
-            // every other requirement must match the channel's
-            // version. A lock pin recorded from an earlier
-            // channel resolution is honoured (reproducible
-            // builds; `yevc update` drops pins and re-resolves
-            // the channel).
-            let exacts: Vec<String> = reqs.iter().filter_map(|r| requirement_exact(r)).collect();
-            let mut tags: Vec<&str> = Vec::new();
-            for req in &reqs {
-                if let Some(tag) = requirement_dist_tag(req) {
-                    if !tags.contains(&tag) {
-                        tags.push(tag);
+            // Registry/vendor resolution. First try one version
+            // for every requirement; on conflict, partition by
+            // compatibility class and resolve one per class.
+            let resolve_group = |group: &[&Constraint],
+                                 cache: &mut std::collections::HashMap<
+                (String, String, bool),
+                ResolvedPackage,
+            >|
+             -> Result<String, String> {
+                let reqs: Vec<&str> = group.iter().map(|c| c.req.as_str()).collect();
+                let exacts: Vec<String> =
+                    reqs.iter().filter_map(|r| requirement_exact(r)).collect();
+                let mut tags: Vec<&str> = Vec::new();
+                for req in &reqs {
+                    if let Some(tag) = requirement_dist_tag(req) {
+                        if !tags.contains(&tag) {
+                            tags.push(tag);
+                        }
                     }
                 }
-            }
-            let version = if let Some(pin) = pins.iter().find(|p| &p.name == name) {
-                if reqs.iter().all(|r| {
-                    requirement_dist_tag(r).is_some() || requirement_matches(r, &pin.version)
-                }) {
-                    Some(pin.version.clone())
-                } else {
-                    None
+                // A lock pin satisfying this group wins.
+                for pin in pins.iter().filter(|p| &p.name == name) {
+                    if reqs.iter().all(|r| {
+                        requirement_dist_tag(r).is_some() || requirement_matches(r, &pin.version)
+                    }) {
+                        return Ok(pin.version.clone());
+                    }
                 }
-            } else {
-                None
-            };
-            let version = match version {
-                Some(v) => v,
-                None if !tags.is_empty() => {
+                if !tags.is_empty() {
                     let mut picked: Option<String> = None;
                     for tag in &tags {
                         let cache_key = (name.clone(), format!("@{tag}"), false);
-                        let pkg = match resolve_cache.get(&cache_key) {
+                        let pkg = match cache.get(&cache_key) {
                             Some(pkg) => pkg.clone(),
                             None => {
                                 let pkg = resolve_package(name, Some(tag), extra).map_err(|e| {
-                                    format!("dependency `{name}` {tag} ({}): {e}", describe(&cons))
+                                    format!("dependency `{name}` {tag} ({}): {e}", describe(group))
                                 })?;
-                                resolve_cache.insert(cache_key, pkg.clone());
+                                cache.insert(cache_key, pkg.clone());
                                 pkg
                             }
                         };
@@ -6560,7 +6857,7 @@ pub fn resolve_graph(
                                 return Err(format!(
                                     "conflicting requirements for `{name}`: {} — channels \
                                      resolve to different versions ({existing} vs {})",
-                                    describe(&cons),
+                                    describe(group),
                                     pkg.version
                                 ));
                             }
@@ -6574,61 +6871,104 @@ pub fn resolve_graph(
                         return Err(format!(
                             "conflicting requirements for `{name}`: {} — channel version \
                              {picked} does not satisfy all of them",
-                            describe(&cons)
+                            describe(group)
                         ));
                     }
-                    picked
+                    return Ok(picked);
                 }
-                None if !exacts.is_empty() => {
+                if !exacts.is_empty() {
                     let exact = exacts[0].clone();
                     if !reqs.iter().all(|r| requirement_matches(r, &exact)) {
                         return Err(format!(
                             "conflicting requirements for `{name}`: {} — no single \
                              version satisfies all of them",
-                            describe(&cons)
+                            describe(group)
                         ));
                     }
-                    exact
+                    return Ok(exact);
                 }
-                None => {
-                    let versions = available_versions(name, extra)
-                        .map_err(|e| format!("dependency `{name}` ({}): {e}", describe(&cons)))?;
-                    best_satisfying(&versions, &reqs).cloned().ok_or_else(|| {
-                        format!(
-                            "conflicting requirements for `{name}`: {} — no published \
-                             version satisfies all of them (available: {})",
-                            describe(&cons),
-                            if versions.is_empty() {
-                                "none".to_string()
-                            } else {
-                                versions.join(", ")
-                            }
-                        )
-                    })?
+                let versions = available_versions(name, extra)
+                    .map_err(|e| format!("dependency `{name}` ({}): {e}", describe(group)))?;
+                best_satisfying(&versions, &reqs).cloned().ok_or_else(|| {
+                    format!(
+                        "conflicting requirements for `{name}`: {} — no published \
+                         version satisfies all of them (available: {})",
+                        describe(group),
+                        if versions.is_empty() {
+                            "none".to_string()
+                        } else {
+                            versions.join(", ")
+                        }
+                    )
+                })
+            };
+            let versions: Vec<String> = match resolve_group(&cons, &mut resolve_cache) {
+                Ok(v) => vec![v],
+                Err(single_err) => {
+                    // Partition by compatibility class;
+                    // class-less requirements (`*`, dist-tags)
+                    // join the first class group, or form their
+                    // own when every requirement is class-less.
+                    let mut groups: Vec<(Option<(u64, u64)>, Vec<&Constraint>)> = Vec::new();
+                    for c in &cons {
+                        let class = requirement_compat_class(&c.req);
+                        match groups.iter_mut().find(|(k, _)| *k == class) {
+                            Some((_, g)) => g.push(c),
+                            None => groups.push((class, vec![c])),
+                        }
+                    }
+                    let classed = groups.iter().filter(|(k, _)| k.is_some()).count();
+                    if classed < 2 {
+                        return Err(single_err);
+                    }
+                    if let Some(pos) = groups.iter().position(|(k, _)| k.is_none()) {
+                        let (_, loose) = groups.remove(pos);
+                        // A dist-tag names one channel version;
+                        // it cannot join a class group blindly.
+                        if loose.iter().any(|c| requirement_dist_tag(&c.req).is_some()) {
+                            groups.push((None, loose));
+                        } else {
+                            groups[0].1.extend(loose);
+                        }
+                    }
+                    let mut picked: Vec<String> = Vec::new();
+                    for (_, group) in &groups {
+                        let v = resolve_group(group, &mut resolve_cache)
+                            .map_err(|_| single_err.clone())?;
+                        if !picked.contains(&v) {
+                            picked.push(v);
+                        }
+                    }
+                    picked
                 }
             };
-            let cache_key = (name.clone(), version.clone(), false);
-            let pkg = match resolve_cache.get(&cache_key) {
-                Some(pkg) => pkg.clone(),
-                None => {
-                    let pkg = resolve_package(name, Some(&version), extra).map_err(|e| {
-                        format!("dependency `{name}` {version} ({}): {e}", describe(&cons))
-                    })?;
-                    resolve_cache.insert(cache_key, pkg.clone());
-                    pkg
-                }
-            };
-            next.push(pkg);
+            for version in versions {
+                let cache_key = (name.clone(), version.clone(), false);
+                let pkg = match resolve_cache.get(&cache_key) {
+                    Some(pkg) => pkg.clone(),
+                    None => {
+                        let pkg = resolve_package(name, Some(&version), extra).map_err(|e| {
+                            format!("dependency `{name}` {version} ({}): {e}", describe(&cons))
+                        })?;
+                        resolve_cache.insert(cache_key, pkg.clone());
+                        pkg
+                    }
+                };
+                let enabled = enabled_for(&pkg)?;
+                next.push((pkg, enabled));
+            }
         }
-        next.sort_by(|a, b| a.name.cmp(&b.name));
+        next.sort_by(|a, b| a.0.name.cmp(&b.0.name).then(a.0.version.cmp(&b.0.version)));
         let stable = next.len() == chosen.len()
-            && next
-                .iter()
-                .zip(chosen.iter())
-                .all(|(a, b)| a.name == b.name && a.version == b.version && a.local == b.local);
+            && next.iter().zip(chosen.iter()).all(|(a, b)| {
+                a.0.name == b.0.name
+                    && a.0.version == b.0.version
+                    && a.0.local == b.0.local
+                    && a.1 == b.1
+            });
         chosen = next;
         if stable {
-            return Ok(chosen);
+            return Ok(chosen.into_iter().map(|(pkg, _)| pkg).collect());
         }
     }
     Err("dependency resolution did not converge (conflicting requirements?)".to_string())
@@ -7418,22 +7758,26 @@ pub fn remove_dependency_text(text: &str, name: &str) -> Option<String> {
 
 fn dependency_lock_lines(resolved: &[ResolvedPackage]) -> String {
     let mut sorted: Vec<&ResolvedPackage> = resolved.iter().filter(|p| !p.local).collect();
-    sorted.sort_by(|a, b| a.name.cmp(&b.name));
+    sorted.sort_by(|a, b| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
     let mut lock = String::new();
-    for pkg in sorted {
+    for pkg in &sorted {
+        // A name resolved at several versions keys its
+        // sha256/signer pins as `name@version`.
+        let key = if sorted.iter().filter(|p| p.name == pkg.name).count() > 1 {
+            format!("{}@{}", pkg.name, pkg.version)
+        } else {
+            pkg.name.clone()
+        };
         lock.push_str(&format!(
             "dependency = \"{} {} {}\"\ndependency-sha256 = \"{} {}\"\n",
             pkg.name,
             pkg.version,
             pkg.entry_hash,
-            pkg.name,
+            key,
             pkg.package_digest()
         ));
         if let Some(signer) = &pkg.signer {
-            lock.push_str(&format!(
-                "dependency-signer = \"{} {}\"\n",
-                pkg.name, signer
-            ));
+            lock.push_str(&format!("dependency-signer = \"{key} {signer}\"\n"));
         }
     }
     lock
@@ -7588,17 +7932,11 @@ pub fn lock_staleness(
     }
     let external: Vec<&ResolvedPackage> = resolved.iter().filter(|p| !p.local).collect();
     for pkg in &external {
-        match lock.pin(&pkg.name) {
+        match lock.pin_version(&pkg.name, &pkg.version) {
             None => {
                 return Some(format!(
                     "dependency `{} {}` is not pinned in yev.lock",
                     pkg.name, pkg.version
-                ));
-            }
-            Some(pin) if pin.version != pkg.version => {
-                return Some(format!(
-                    "dependency `{}` is pinned at {} in yev.lock but resolves to {}",
-                    pkg.name, pin.version, pkg.version
                 ));
             }
             Some(pin) if pin.sha256.is_none() => {
@@ -7611,7 +7949,10 @@ pub fn lock_staleness(
         }
     }
     for pin in &lock.deps {
-        if !external.iter().any(|p| p.name == pin.name) {
+        if !external
+            .iter()
+            .any(|p| p.name == pin.name && p.version == pin.version)
+        {
             return Some(format!(
                 "yev.lock pins `{}` {} which is no longer a dependency",
                 pin.name, pin.version
