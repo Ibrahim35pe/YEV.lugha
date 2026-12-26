@@ -4953,3 +4953,567 @@ fn audio_flac_decode_ogg(data: &String)
     let native = audio_join_pieces(pieces);
     return audio_flac_decode_verified(&native);
 }
+
+// ---- closure batch 13 stage 3: FLAC metadata blocks ----
+//
+// Batch 11 left "no seek table / cuesheet / picture
+// writing (metadata blocks are still skipped on decode)".
+// This closes that remainder additively, per the FLAC
+// format specification:
+// - audio_flac_seektable / audio_flac_pictures /
+//   audio_flac_cuesheet parse those metadata blocks
+//   (placeholder seek points, sample number all-ones,
+//   are reported with sample_number = -1).
+// - audio_flac_with_metadata returns a new native FLAC
+//   stream with the given seek table / cuesheet /
+//   pictures written as metadata blocks after
+//   STREAMINFO, replacing any existing blocks of those
+//   types and preserving every other metadata block and
+//   all frames byte for byte. Invalid input (not native
+//   FLAC, ID3-prefixed, oversized block, malformed
+//   cuesheet fields) returns "" rather than a corrupt
+//   stream. Seek-point offsets are byte offsets from
+//   the first frame, exactly as the spec defines; the
+//   caller supplies them (frame boundaries are the
+//   encoder's business), and parsing reports them back.
+
+struct AudioFlacSeekPoint {
+    // -1 for a placeholder point.
+    sample_number: Int,
+    offset: Int,
+    frame_samples: Int
+}
+
+struct AudioFlacPicture {
+    picture_type: Int,
+    mime: String,
+    description: String,
+    width: Int,
+    height: Int,
+    depth: Int,
+    colors: Int,
+    data: String
+}
+
+struct AudioFlacCueIndex {
+    offset: Int,
+    number: Int
+}
+
+struct AudioFlacCueTrack {
+    offset: Int,
+    number: Int,
+    isrc: String,
+    is_audio: Bool,
+    pre_emphasis: Bool,
+    indices: List<AudioFlacCueIndex>
+}
+
+struct AudioFlacCuesheet {
+    catalog: String,
+    lead_in: Int,
+    is_cd: Bool,
+    tracks: List<AudioFlacCueTrack>
+}
+
+// Locate metadata blocks: returns parallel lists via a
+// small struct; frames_at is where frame data begins.
+struct AudioFlacBlocks {
+    ok: Bool,
+    kinds: List<Int>,
+    starts: List<Int>,
+    lengths: List<Int>,
+    frames_at: Int
+}
+
+fn audio_flac_blocks(data: &String) -> AudioFlacBlocks {
+    var blocks = AudioFlacBlocks {
+        ok: false, kinds: [], starts: [], lengths: [],
+        frames_at: 0 };
+    if data.len() < 8
+        || !audio_tag_equals(data, 0, &"fLaC") {
+        return AudioFlacBlocks {
+            ok: false, kinds: [], starts: [],
+            lengths: [], frames_at: 0 };
+    }
+    var pos = 4;
+    var last = false;
+    while !last {
+        if pos + 4 > data.len() {
+            return AudioFlacBlocks {
+                ok: false, kinds: [], starts: [],
+                lengths: [], frames_at: 0 };
+        }
+        let head = data.byte_at(pos);
+        last = (head & 128) != 0;
+        let kind = head & 127;
+        let len = data.byte_at(pos + 1) * 65536
+            + data.byte_at(pos + 2) * 256
+            + data.byte_at(pos + 3);
+        if kind == 127 || pos + 4 + len > data.len() {
+            return AudioFlacBlocks {
+                ok: false, kinds: [], starts: [],
+                lengths: [], frames_at: 0 };
+        }
+        blocks.kinds.push(kind);
+        blocks.starts.push(pos + 4);
+        blocks.lengths.push(len);
+        pos = pos + 4 + len;
+    }
+    if blocks.kinds.len() == 0 || blocks.kinds[0] != 0
+        || blocks.lengths[0] != 34 {
+        return AudioFlacBlocks {
+            ok: false, kinds: [], starts: [],
+            lengths: [], frames_at: 0 };
+    }
+    blocks.frames_at = pos;
+    blocks.ok = true;
+    return blocks;
+}
+
+fn audio_flac_be32(data: &String, at: Int) -> Int {
+    return data.byte_at(at) * 16777216
+        + data.byte_at(at + 1) * 65536
+        + data.byte_at(at + 2) * 256
+        + data.byte_at(at + 3);
+}
+
+fn audio_flac_be64(data: &String, at: Int) -> Int {
+    var value = 0;
+    var i = 0;
+    while i < 8 {
+        value = value * 256 + data.byte_at(at + i);
+        i = i + 1;
+    }
+    return value;
+}
+
+fn audio_flac_seektable(data: &String)
+        -> List<AudioFlacSeekPoint> {
+    var points: List<AudioFlacSeekPoint> = [];
+    let blocks = audio_flac_blocks(data);
+    if !blocks.ok {
+        var empty: List<AudioFlacSeekPoint> = [];
+        return empty;
+    }
+    var b = 0;
+    while b < blocks.kinds.len() {
+        if blocks.kinds[b] == 3 {
+            let start = blocks.starts[b];
+            let count = blocks.lengths[b] / 18;
+            var i = 0;
+            while i < count {
+                let at = start + i * 18;
+                // All-ones sample number = placeholder
+                // (checked before the BE64 read, whose
+                // value would overflow Int).
+                var placeholder = true;
+                var k = 0;
+                while k < 8 {
+                    if data.byte_at(at + k) != 255 {
+                        placeholder = false;
+                    }
+                    k = k + 1;
+                }
+                var sample = 0 - 1;
+                if !placeholder {
+                    sample = audio_flac_be64(data, at);
+                }
+                points.push(AudioFlacSeekPoint {
+                    sample_number: sample,
+                    offset: audio_flac_be64(data, at + 8),
+                    frame_samples: data.byte_at(at + 16)
+                        * 256 + data.byte_at(at + 17) });
+                i = i + 1;
+            }
+        }
+        b = b + 1;
+    }
+    return points;
+}
+
+fn audio_flac_pictures(data: &String)
+        -> List<AudioFlacPicture> {
+    var pictures: List<AudioFlacPicture> = [];
+    let blocks = audio_flac_blocks(data);
+    if !blocks.ok {
+        var empty: List<AudioFlacPicture> = [];
+        return empty;
+    }
+    var b = 0;
+    while b < blocks.kinds.len() {
+        if blocks.kinds[b] == 6 {
+            let start = blocks.starts[b];
+            let end = start + blocks.lengths[b];
+            var pos = start;
+            var ok = pos + 8 <= end;
+            var picture = AudioFlacPicture {
+                picture_type: 0, mime: "",
+                description: "", width: 0, height: 0,
+                depth: 0, colors: 0, data: "" };
+            if ok {
+                picture.picture_type = audio_flac_be32(
+                    data, pos);
+                pos = pos + 4;
+                let mime_len = audio_flac_be32(data, pos);
+                pos = pos + 4;
+                if mime_len < 0 || pos + mime_len > end {
+                    ok = false;
+                } else {
+                    picture.mime = data.slice(
+                        pos, pos + mime_len);
+                    pos = pos + mime_len;
+                }
+            }
+            if ok && pos + 4 <= end {
+                let desc_len = audio_flac_be32(data, pos);
+                pos = pos + 4;
+                if desc_len < 0 || pos + desc_len > end {
+                    ok = false;
+                } else {
+                    picture.description = data.slice(
+                        pos, pos + desc_len);
+                    pos = pos + desc_len;
+                }
+            } else {
+                ok = false;
+            }
+            if ok && pos + 20 <= end {
+                picture.width = audio_flac_be32(data, pos);
+                picture.height = audio_flac_be32(
+                    data, pos + 4);
+                picture.depth = audio_flac_be32(
+                    data, pos + 8);
+                picture.colors = audio_flac_be32(
+                    data, pos + 12);
+                let data_len = audio_flac_be32(
+                    data, pos + 16);
+                pos = pos + 20;
+                if data_len < 0 || pos + data_len > end {
+                    ok = false;
+                } else {
+                    picture.data = data.slice(
+                        pos, pos + data_len);
+                }
+            } else {
+                ok = false;
+            }
+            if ok {
+                pictures.push(picture);
+            }
+        }
+        b = b + 1;
+    }
+    return pictures;
+}
+
+fn audio_flac_cuesheet(data: &String)
+        -> Option<AudioFlacCuesheet> {
+    let blocks = audio_flac_blocks(data);
+    if !blocks.ok {
+        return Option::None;
+    }
+    var b = 0;
+    while b < blocks.kinds.len() {
+        if blocks.kinds[b] == 5 {
+            let start = blocks.starts[b];
+            let end = start + blocks.lengths[b];
+            // 128 catalog + 8 lead-in + 1 flags + 258
+            // reserved + 1 track count.
+            if start + 396 > end {
+                return Option::None;
+            }
+            var catalog_end = start;
+            while catalog_end < start + 128
+                && data.byte_at(catalog_end) != 0 {
+                catalog_end = catalog_end + 1;
+            }
+            var sheet = AudioFlacCuesheet {
+                catalog: data.slice(start, catalog_end),
+                lead_in: audio_flac_be64(data, start + 128),
+                is_cd: (data.byte_at(start + 136)
+                    & 128) != 0,
+                tracks: [] };
+            let track_count = data.byte_at(start + 395);
+            var pos = start + 396;
+            var t = 0;
+            while t < track_count {
+                // 8 offset + 1 number + 12 ISRC + 1 flags
+                // + 13 reserved + 1 index count.
+                if pos + 36 > end {
+                    return Option::None;
+                }
+                var isrc_end = pos + 9;
+                while isrc_end < pos + 21
+                    && data.byte_at(isrc_end) != 0 {
+                    isrc_end = isrc_end + 1;
+                }
+                let flags = data.byte_at(pos + 21);
+                var track = AudioFlacCueTrack {
+                    offset: audio_flac_be64(data, pos),
+                    number: data.byte_at(pos + 8),
+                    isrc: data.slice(pos + 9, isrc_end),
+                    is_audio: (flags & 128) == 0,
+                    pre_emphasis: (flags & 64) != 0,
+                    indices: [] };
+                let index_count = data.byte_at(pos + 35);
+                pos = pos + 36;
+                var k = 0;
+                while k < index_count {
+                    if pos + 12 > end {
+                        return Option::None;
+                    }
+                    track.indices.push(AudioFlacCueIndex {
+                        offset: audio_flac_be64(data, pos),
+                        number: data.byte_at(pos + 8) });
+                    pos = pos + 12;
+                    k = k + 1;
+                }
+                sheet.tracks.push(track);
+                t = t + 1;
+            }
+            return Option::Some(sheet);
+        }
+        b = b + 1;
+    }
+    return Option::None;
+}
+
+fn audio_flac_put_be32(pieces: &mut List<String>,
+                       value: Int) -> Unit {
+    pieces.push(byte_string((value >> 24) & 255));
+    pieces.push(byte_string((value >> 16) & 255));
+    pieces.push(byte_string((value >> 8) & 255));
+    pieces.push(byte_string(value & 255));
+}
+
+fn audio_flac_put_be64(pieces: &mut List<String>,
+                       value: Int) -> Unit {
+    var shift = 56;
+    while shift >= 0 {
+        pieces.push(byte_string((value >> shift) & 255));
+        shift = shift - 8;
+    }
+}
+
+fn audio_flac_block_bytes(kind: Int, body: &String,
+                          last: Bool) -> String {
+    var head = kind;
+    if last {
+        head = head | 128;
+    }
+    var pieces: List<String> = [byte_string(head)];
+    pieces.push(byte_string((body.len() >> 16) & 255));
+    pieces.push(byte_string((body.len() >> 8) & 255));
+    pieces.push(byte_string(body.len() & 255));
+    pieces.push(body.slice(0, body.len()));
+    return audio_join_pieces(pieces);
+}
+
+fn audio_flac_with_metadata(
+        data: &String,
+        seekpoints: &List<AudioFlacSeekPoint>,
+        cuesheet: Option<AudioFlacCuesheet>,
+        pictures: &List<AudioFlacPicture>) -> String {
+    let blocks = audio_flac_blocks(data);
+    if !blocks.ok {
+        return "";
+    }
+    // Build the new block bodies first; any invalid field
+    // refuses the whole rewrite.
+    var new_kinds: List<Int> = [];
+    var new_bodies: List<String> = [];
+    if seekpoints.len() > 0 {
+        var pieces: List<String> = [];
+        var i = 0;
+        while i < seekpoints.len() {
+            let point = seekpoints[i];
+            if point.offset < 0
+                || point.frame_samples < 0
+                || point.frame_samples > 65535
+                || point.sample_number < 0 - 1 {
+                return "";
+            }
+            if point.sample_number < 0 {
+                var k = 0;
+                while k < 8 {
+                    pieces.push(byte_string(255));
+                    k = k + 1;
+                }
+            } else {
+                audio_flac_put_be64(
+                    &mut pieces, point.sample_number);
+            }
+            audio_flac_put_be64(&mut pieces, point.offset);
+            pieces.push(byte_string(
+                (point.frame_samples >> 8) & 255));
+            pieces.push(byte_string(
+                point.frame_samples & 255));
+            i = i + 1;
+        }
+        new_kinds.push(3);
+        new_bodies.push(audio_join_pieces(pieces));
+    }
+    match cuesheet {
+        Some(sheet) => {
+            if sheet.catalog.len() > 128
+                || sheet.lead_in < 0
+                || sheet.tracks.len() > 255 {
+                return "";
+            }
+            var pieces: List<String> = [
+                sheet.catalog.slice(
+                    0, sheet.catalog.len())];
+            var pad = sheet.catalog.len();
+            while pad < 128 {
+                pieces.push(byte_string(0));
+                pad = pad + 1;
+            }
+            audio_flac_put_be64(&mut pieces, sheet.lead_in);
+            var flags = 0;
+            if sheet.is_cd {
+                flags = 128;
+            }
+            pieces.push(byte_string(flags));
+            pad = 0;
+            while pad < 258 {
+                pieces.push(byte_string(0));
+                pad = pad + 1;
+            }
+            pieces.push(byte_string(sheet.tracks.len()));
+            var t = 0;
+            while t < sheet.tracks.len() {
+                let track = sheet.tracks[t];
+                if track.offset < 0 || track.number < 0
+                    || track.number > 255
+                    || track.isrc.len() > 12
+                    || track.indices.len() > 255 {
+                    return "";
+                }
+                audio_flac_put_be64(
+                    &mut pieces, track.offset);
+                pieces.push(byte_string(track.number));
+                pieces.push(track.isrc.slice(
+                    0, track.isrc.len()));
+                pad = track.isrc.len();
+                while pad < 12 {
+                    pieces.push(byte_string(0));
+                    pad = pad + 1;
+                }
+                var track_flags = 0;
+                if !track.is_audio {
+                    track_flags = track_flags | 128;
+                }
+                if track.pre_emphasis {
+                    track_flags = track_flags | 64;
+                }
+                pieces.push(byte_string(track_flags));
+                pad = 0;
+                while pad < 13 {
+                    pieces.push(byte_string(0));
+                    pad = pad + 1;
+                }
+                pieces.push(byte_string(
+                    track.indices.len()));
+                var k = 0;
+                while k < track.indices.len() {
+                    let index = track.indices[k];
+                    if index.offset < 0
+                        || index.number < 0
+                        || index.number > 255 {
+                        return "";
+                    }
+                    audio_flac_put_be64(
+                        &mut pieces, index.offset);
+                    pieces.push(byte_string(index.number));
+                    pieces.push(byte_string(0));
+                    pieces.push(byte_string(0));
+                    pieces.push(byte_string(0));
+                    k = k + 1;
+                }
+                t = t + 1;
+            }
+            new_kinds.push(5);
+            new_bodies.push(audio_join_pieces(pieces));
+        },
+        None => {}
+    };
+    var p = 0;
+    while p < pictures.len() {
+        let picture = pictures[p];
+        if picture.picture_type < 0
+            || picture.width < 0 || picture.height < 0
+            || picture.depth < 0 || picture.colors < 0 {
+            return "";
+        }
+        var pieces: List<String> = [];
+        audio_flac_put_be32(
+            &mut pieces, picture.picture_type);
+        audio_flac_put_be32(
+            &mut pieces, picture.mime.len());
+        pieces.push(picture.mime.slice(
+            0, picture.mime.len()));
+        audio_flac_put_be32(
+            &mut pieces, picture.description.len());
+        pieces.push(picture.description.slice(
+            0, picture.description.len()));
+        audio_flac_put_be32(&mut pieces, picture.width);
+        audio_flac_put_be32(&mut pieces, picture.height);
+        audio_flac_put_be32(&mut pieces, picture.depth);
+        audio_flac_put_be32(&mut pieces, picture.colors);
+        audio_flac_put_be32(
+            &mut pieces, picture.data.len());
+        pieces.push(picture.data.slice(
+            0, picture.data.len()));
+        new_kinds.push(6);
+        new_bodies.push(audio_join_pieces(pieces));
+        p = p + 1;
+    }
+    var i = 0;
+    while i < new_bodies.len() {
+        if new_bodies[i].len() >= 16777216 {
+            return "";
+        }
+        i = i + 1;
+    }
+    // Reassemble: STREAMINFO, new blocks, preserved
+    // blocks (old seek/cuesheet/picture dropped), frames.
+    var kept_kinds: List<Int> = [];
+    var kept_bodies: List<String> = [];
+    var b = 1;
+    while b < blocks.kinds.len() {
+        let kind = blocks.kinds[b];
+        if kind != 3 && kind != 5 && kind != 6 {
+            kept_kinds.push(kind);
+            kept_bodies.push(data.slice(
+                blocks.starts[b],
+                blocks.starts[b] + blocks.lengths[b]));
+        }
+        b = b + 1;
+    }
+    let total_blocks = 1 + new_kinds.len()
+        + kept_kinds.len();
+    var out: List<String> = ["fLaC"];
+    out.push(audio_flac_block_bytes(
+        0,
+        &data.slice(blocks.starts[0],
+                    blocks.starts[0] + 34),
+        total_blocks == 1));
+    i = 0;
+    while i < new_kinds.len() {
+        out.push(audio_flac_block_bytes(
+            new_kinds[i], &new_bodies[i],
+            1 + i == total_blocks - 1));
+        i = i + 1;
+    }
+    i = 0;
+    while i < kept_kinds.len() {
+        out.push(audio_flac_block_bytes(
+            kept_kinds[i], &kept_bodies[i],
+            1 + new_kinds.len() + i
+                == total_blocks - 1));
+        i = i + 1;
+    }
+    out.push(data.slice(blocks.frames_at, data.len()));
+    return audio_join_pieces(out);
+}

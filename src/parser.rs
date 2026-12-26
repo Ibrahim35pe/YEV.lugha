@@ -6506,9 +6506,13 @@ impl Parser {
                 Tok::LParen => {
                     let span = self.span();
                     let args = self.parse_call_args()?;
+                    // End span = closing bracket, so the
+                    // formatter can keep a comment after the
+                    // last argument inside the call
+                    // (closure13 stage 9).
                     expr = Expr {
                         kind: ExprKind::Call(Box::new(expr), args),
-                        span,
+                        span: span.with_end(self.prev_span()),
                     };
                 }
                 Tok::LBracket => {
@@ -6517,7 +6521,7 @@ impl Parser {
                     self.expect(&Tok::RBracket, "`]`")?;
                     expr = Expr {
                         kind: ExprKind::Index(Box::new(expr), Box::new(idx)),
-                        span,
+                        span: span.with_end(self.prev_span()),
                     };
                 }
                 Tok::Question => {
@@ -6542,7 +6546,7 @@ impl Parser {
                         };
                         expr = Expr {
                             kind: ExprKind::SafeNav(Box::new(expr), field, args),
-                            span,
+                            span: span.with_end(self.prev_span()),
                         };
                         continue;
                     }
@@ -6599,7 +6603,7 @@ impl Parser {
                                 type_args,
                                 args,
                             ),
-                            span,
+                            span: span.with_end(self.prev_span()),
                         };
                         continue;
                     }
@@ -6798,7 +6802,7 @@ impl Parser {
                 if self.eat(&Tok::RParen) {
                     return Ok(Expr {
                         kind: ExprKind::TupleLit(Vec::new()),
-                        span,
+                        span: span.with_end(self.prev_span()),
                     });
                 }
                 let first = self.parse_expr()?;
@@ -6813,7 +6817,7 @@ impl Parser {
                     self.expect(&Tok::RParen, "`)`")?;
                     return Ok(Expr {
                         kind: ExprKind::TupleLit(elems),
-                        span,
+                        span: span.with_end(self.prev_span()),
                     });
                 }
                 self.expect(&Tok::RParen, "`)`")?;
@@ -6841,7 +6845,7 @@ impl Parser {
                 if segments.iter().all(|(spread, _)| !spread) {
                     return Ok(Expr {
                         kind: ExprKind::ListLit(segments.into_iter().map(|(_, e)| e).collect()),
-                        span,
+                        span: span.with_end(self.prev_span()),
                     });
                 }
                 if self.preserve_source {
@@ -6861,7 +6865,7 @@ impl Parser {
                                 })
                                 .collect(),
                         ),
-                        span,
+                        span: span.with_end(self.prev_span()),
                     });
                 }
                 Ok(spread_list_expr(segments, span))
@@ -6926,7 +6930,7 @@ impl Parser {
                     if self.preserve_source {
                         return Ok(Expr {
                             kind: ExprKind::MacroCall(name, args),
-                            span,
+                            span: span.with_end(self.prev_span()),
                         });
                     }
                     return Ok(Expr {
@@ -6956,7 +6960,7 @@ impl Parser {
                         self.bump(); // }
                         return Ok(Expr {
                             kind: ExprKind::StructLit(name, Vec::new()),
-                            span,
+                            span: span.with_end(self.prev_span()),
                         });
                     }
                     if matches!(third, Some(Tok::Ident(_))) && fourth == Some(&Tok::Colon) {
@@ -6978,7 +6982,7 @@ impl Parser {
                         self.expect(&Tok::RBrace, "`}`")?;
                         return Ok(Expr {
                             kind: ExprKind::StructLit(name, fields),
-                            span,
+                            span: span.with_end(self.prev_span()),
                         });
                     }
                 }
@@ -6997,7 +7001,7 @@ impl Parser {
                     let args = self.parse_call_args()?;
                     return Ok(Expr {
                         kind: ExprKind::GenericCall(name, type_args, args),
-                        span,
+                        span: span.with_end(self.prev_span()),
                     });
                 }
                 if *self.peek() == Tok::ColonColon {
