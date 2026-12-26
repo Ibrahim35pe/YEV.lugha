@@ -1,0 +1,61 @@
+// Closure batch 13 (stages 4-7) outside-developer trial:
+// contracts static linear prover, HTTP/2 push resources
+// dispatched through the router from Link preload
+// headers, and the OCSP responder's error/parse surface.
+// Serving entry points (server_serve_websocket_tls_n,
+// server_serve_tls_push_n, x509_ocsp_serve_n) need
+// certificates, so they are exercised by
+// scripts/check_closure13_stage47.py against OpenSSL and
+// raw-socket peers instead of here.
+//   yevc build examples/closure13_stage47.yev -o /tmp/trial
+//   /tmp/trial
+import "../std/server.yev";
+import "../std/contracts.yev";
+
+fn main() -> Int {
+    // Stage 7: prove an ensures clause from requires.
+    let proof = contract_prove_linear(
+        &["result == old + by", "by > 0", "old >= 0"],
+        &"result > old");
+    println("proof status=" + to_string(proof.status)
+        + " (" + proof.reason + ")");
+    let unproven = contract_prove_linear(
+        &["x >= 0"], &"x <= 10");
+    println("unproven status="
+        + to_string(unproven.status));
+
+    // Stages 4-5: Link preload -> router-dispatched push.
+    var srv = server_new();
+    server_get(&mut srv, &"/",
+        |req: ServerRequest| -> ServerResponse {
+            var r = server_text(200, &"<html>home</html>");
+            r.extra_headers.push(
+                "Link: </style.css>; rel=preload; as=style");
+            return r;
+        });
+    server_get(&mut srv, &"/style.css",
+        |req: ServerRequest| -> ServerResponse {
+            var r = server_text(200, &"body { margin: 0 }");
+            r.content_type = "text/css";
+            return r;
+        });
+    let home = server_dispatch(&srv, ServerRequest {
+        method: "GET", path: "/", query: "", body: "",
+        headers_raw: "", param_names: [], param_values: []
+    });
+    let pushes = server_router_pushes(&srv, &"/", &home);
+    println("pushes=" + to_string(pushes.len())
+        + " first=" + pushes[0].path
+        + " type=" + pushes[0].content_type
+        + " body=" + pushes[0].body);
+
+    // Stage 6: OCSP error response + malformed request.
+    let malformed: List<Int> = [48, 3, 2, 1, 5];
+    let parsed = x509_ocsp_parse_request(&malformed);
+    println("ocsp parse ok=" + to_string(parsed.ok)
+        + " error=" + parsed.error);
+    let error_der = x509_ocsp_error_response(3);
+    println("ocsp tryLater bytes="
+        + to_string(error_der.len()));
+    return 0;
+}

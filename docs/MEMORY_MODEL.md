@@ -92,6 +92,21 @@ generic cells support swap/store.
   queued values still drain, and a blocked sender gets its
   value back as `Err(v)` unless a receiver already took it —
   exactly one outcome.
+- Channel wakeup is **fair FIFO** (closure batch 13): the
+  channel lock is a ticket lock, blocking send/recv take FIFO
+  tickets, and only the head ticket may proceed. `try_send` /
+  `try_recv` never barge ahead of a queued waiter (they fail
+  while the opposite queue is non-empty, even if a slot/value
+  is momentarily free), and queued waiters also leave in ticket
+  order on close. `Mutex<T>` is a capacity-1 channel and
+  inherits this: waiters acquire in blocking order, a holder
+  unlocking and immediately re-locking queues behind them, and
+  `mutex_try_lock` fails while waiters are queued. The std
+  `Semaphore` queues acquirers FIFO the same way. Poll-based
+  waiters (`select`, `recv_cancellable`/`send_cancellable`)
+  hold no ticket -- they may abandon the wait -- so they are
+  subordinate to queued blocking waiters and race only with
+  other pollers.
 - `select` polls its arms **in written order** (deterministic
   priority, not random fairness) every 1 ms; `timeout` uses the
   monotonic clock. A send arm's value is evaluated once on

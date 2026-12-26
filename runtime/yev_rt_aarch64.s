@@ -41,44 +41,54 @@ yev_rt_die:
 // +8 tid, +16 stack_top, +24 saved_sp, +32 root box,
 // +40 park generation, +48 saved x0-x30 and sp.
 
+// Ticket lock around the allocator core (closure batch 13:
+// strict FIFO, like the channel lock). yev_gc_mutex hands
+// out tickets, yev_gc_mutex_serving holds the lock.
 yev_gc_lock:
     adrp x9, yev_gc_mutex
     add x9, x9, :lo12:yev_gc_mutex
-    mov w10, 1
-.Lgc_lock_try:
-    ldaxr w11, [x9]
-    cbnz w11, .Lgc_lock_contended
-    stlxr w12, w10, [x9]
-    cbnz w12, .Lgc_lock_try
-    ret
-.Lgc_lock_contended:
-    mov w10, 2
-.Lgc_lock_loop:
-    ldaxr w11, [x9]
-    stlxr w12, w10, [x9]
-    cbnz w12, .Lgc_lock_loop
-    cbz w11, .Lgc_lock_done
-    mov x0, x9
+    adrp x13, yev_gc_mutex_serving
+    add x13, x13, :lo12:yev_gc_mutex_serving
+.Lgc_lock_fetch:
+    ldaxr x10, [x9]
+    add x11, x10, 1
+    stlxr w12, x11, [x9]
+    cbnz w12, .Lgc_lock_fetch
+    mov x11, 64
+.Lgc_lock_spin:
+    ldar x12, [x13]
+    cmp x12, x10
+    b.eq .Lgc_lock_done
+    yield
+    subs x11, x11, 1
+    b.ne .Lgc_lock_spin
+.Lgc_lock_wait:
+    ldar x12, [x13]
+    cmp x12, x10
+    b.eq .Lgc_lock_done
+    mov x0, x13
     mov x1, 0
-    mov x2, 2
+    mov w2, w12
     mov x3, 0
     mov x8, 98
     svc 0
-    b .Lgc_lock_loop
+    b .Lgc_lock_wait
 .Lgc_lock_done:
     ret
 yev_gc_unlock:
-    adrp x9, yev_gc_mutex
-    add x9, x9, :lo12:yev_gc_mutex
-.Lgc_unlock_loop:
-    ldaxr w11, [x9]
-    stlxr w12, wzr, [x9]
-    cbnz w12, .Lgc_unlock_loop
-    cmp w11, 2
-    b.ne .Lgc_unlock_done
+    adrp x9, yev_gc_mutex_serving
+    add x9, x9, :lo12:yev_gc_mutex_serving
+    ldr x10, [x9]
+    add x10, x10, 1
+    stlr x10, [x9]
+    adrp x11, yev_gc_mutex
+    add x11, x11, :lo12:yev_gc_mutex
+    ldr x11, [x11]
+    cmp x10, x11
+    b.eq .Lgc_unlock_done
     mov x0, x9
     mov x1, 1
-    mov x2, 1
+    mov x2, 2147483647
     mov x8, 98
     svc 0
 .Lgc_unlock_done:
@@ -1791,6 +1801,7 @@ yev_gc_mark_cap: .zero 8
 yev_gc_mark_len: .zero 8
 yev_gc_overflow: .zero 8
 yev_gc_mutex:  .zero 8
+yev_gc_mutex_serving: .zero 8
 yev_gc_starting: .zero 8
 yev_gc_collecting: .zero 8
 yev_gc_collect_gen: .zero 8

@@ -186,4 +186,15 @@ fn cloud_pool_connect(client: &mut CloudClient) -> String
 fn cloud_attempt_mut(client: &mut CloudClient, method: &String, path: &String, body: &String, headers: &List<CloudHeader>, content_type: &String) -> CloudAttemptEx
 fn cloud_sigv4_trim_value(value: &String) -> String
 fn cloud_sigv4_authorization_headers(secret: &String, access_key: &String, region: &String, service: &String, method: &String, path: &String, query: &String, payload: &String, amz_date: &String, date_stamp: &String, headers: &List<CloudHeader>) -> String
+fn cloud_sigv4_presigned_url(secret: &String, access_key: &String, region: &String, service: &String, method: &String, scheme: &String, host: &String, path: &String, query: &String, payload_hash: &String, amz_date: &String, date_stamp: &String, expires_s: Int, session_token: &String, headers: &List<CloudHeader>) -> String
+fn cloud_sigv4_presigned_url_simple(secret: &String, access_key: &String, region: &String, service: &String, method: &String, host: &String, path: &String, amz_date: &String, date_stamp: &String, expires_s: Int) -> String
+fn cloud_sigv4_presign_verify(secret: &String, access_key: &String, region: &String, service: &String, method: &String, host: &String, path: &String, url: &String, payload_hash: &String, now_epoch_s: Int, headers: &List<CloudHeader>) -> CloudPresignVerdict
 ```
+
+Closure13: SigV4 presigned URLs
+(`cloud_sigv4_presigned_url` / `_simple`, expiry
+1..604800 s, UNSIGNED-PAYLOAD unless a SHA-256 hex binds
+the body, optional session token and extra signed
+headers) with server-side verification
+(`cloud_sigv4_presign_verify`: credential scope, signed
+headers, host binding and expiry window).

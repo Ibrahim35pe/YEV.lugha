@@ -518,3 +518,22 @@ actor/lazy ‏(32/32)، مراحل 12–13 QUIC HyStart++/BBR
 110، لا مرحلة مغلقة بالكامل بعد. المحظور باقٍ:
 yev.net runtime (UTS #46/DNSSEC)، yev.device/media.
 إثبات الهاتف أخيرًا.
+
+### دفعة 13 مدمجة كاملة (2026-12-26)
+
+خمسة مسارات اتدمجت فوق `484543d` بلا دفع: عدالة
+قناة/Mutex FIFO بتذاكر في كل runtime والمترجم الذاتي
+وSemaphore بلا polling (47/47)، مراحل 1–3 LSP
+بنسبة نوع المستقبِل ورؤية kd-tree وFLAC metadata
+وONNX Resize (29/29)، مراحل 4–7 WebSocket-over-TLS
+وHTTP/2 push من الراوتر ومجيب OCSP حي ومبرهن عقود
+خطي (25/25)، مراحل 8–11 تعليقات منسّق في مكانها
+وSigV4 presigned وKEY/DH وHyStart++ (55/55)، مراحل
+12–13 DNS NOTIFY/refresh/TSIG ردود/تمرير UPDATE
+وترميز ECN (74/74، وحدتان جديدتان). التحقق على
+الشجرة المدمجة بعد بناء release: cargo test ‏108/108،
+fmt نظيف، clippy تحذيران سابقان، الفحوص الخمسة كلها
+ناجحة. العداد بلا تغيير: (1) 5، (2) 29+، فصول
+0/31، وحدات 112، لا مرحلة مغلقة بالكامل بعد.
+المحظور باقٍ: yev.net runtime (UTS #46/DNSSEC)،
+yev.device/media. إثبات الهاتف أخيرًا.

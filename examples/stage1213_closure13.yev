@@ -1,0 +1,83 @@
+// Outside-developer trial for closure batch 13 track E
+// (stages 12-13): a DNS secondary receiving NOTIFY and
+// scheduling refresh by SOA timers, TSIG-signed
+// authoritative answers, UPDATE forwarding decisions, and
+// QUIC ECN marking bytes -- the way an app developer
+// would call them.
+//
+// Build: yevc build examples/stage1213_closure13.yev \
+//          -o /tmp/stage1213_13
+import "../std/dns_secondary.yev";
+import "../std/quic_ecn13.yev";
+
+fn main() -> Int {
+    // 1. A secondary for example.com at serial 100, with
+    // SOA timers refresh 7200 / retry 3600 / expire
+    // 1209600, last refreshed at t=1000.
+    var sec = dns13_secondary_new(&"example.com",
+        &"192.0.2.53", 53, 100, 7200, 3600, 1209600,
+        1000);
+    println(sec.next_refresh_s);
+    println(dns13_secondary_may_answer(&sec, 2000));
+
+    // 2. The primary notifies serial 101; only the
+    // primary's address is allowed to trigger a refresh.
+    var allowed: List<String> = ["192.0.2.53"];
+    let notify = dns13_notify_build(7, &"example.com",
+                                    101);
+    let handled = dns13_notify_handle(&mut sec, &notify,
+        &"192.0.2.53", &allowed, 2000);
+    println(handled.action);
+    println(handled.reason);
+    println(sec.next_refresh_s);
+
+    // 3. A TSIG-signed query gets a TSIG-signed answer;
+    // an unsigned one is refused when TSIG is required.
+    var zone = dns12_zone_new(&"example.com",
+        &"ns1.example.com", &"hostmaster.example.com",
+        100, 3600);
+    dns12_zone_add(&mut zone, &dns_make_record(
+        &"www.example.com", DNS_TYPE_A, 300,
+        &dns_rdata_a(&"192.0.2.1")));
+    let key = dns13_tsig_key(&"transfer.key",
+        &"hmac-sha256",
+        &"0123456789abcdef0123456789abcdef", 300);
+    let query = dns_build_query_flags(42,
+        &"www.example.com", DNS_TYPE_A, false);
+    let signed_query = dns_tsig_sign(&query,
+        &"transfer.key", &"hmac-sha256",
+        &"0123456789abcdef0123456789abcdef", 1700000000,
+        300, &"");
+    let answer = dns13_zone_answer_signed(&zone,
+        &signed_query, 0, &key, 1700000000, true);
+    println(answer.ok);
+    println(answer.verified);
+    let refused = dns13_zone_answer_signed(&zone, &query,
+        0, &key, 1700000000, true);
+    println(refused.rcode);
+
+    // 4. This server is secondary, so an UPDATE for the
+    // zone is forwarded to the primary, never applied
+    // locally; a primary would apply it.
+    var ops: List<DnsUpdateOp> = [DnsUpdateOp {
+        kind: DNS_UPDATE_ADD, name: "mail.example.com",
+        rtype: DNS_TYPE_A, ttl: 300,
+        rdata: dns_rdata_a(&"192.0.2.2")
+    }];
+    var pre: List<DnsRawRecord> = [];
+    let update = dns_update_build(43, &"example.com",
+                                  &pre, &ops);
+    println(dns13_forward_decision(&"example.com",
+                                   false, &update));
+    println(dns13_forward_decision(&"example.com",
+                                   true, &update));
+
+    // 5. QUIC ECN: the send gate's ECT(0) mark becomes
+    // the exact TOS byte / sendmsg control buffer, and
+    // CE can never be originated by a sender.
+    println(quic13_ecn_tos_byte(0, QUIC13_ECN_ECT0));
+    println(quic13_ecn_cmsg_for_gate(QUIC13_ECN_ECT0, 0,
+                                     false).len());
+    println(quic13_ecn_tos_byte(0, QUIC13_ECN_CE));
+    return 0;
+}

@@ -1,0 +1,76 @@
+// Closure batch 13 track D example (stages 8-11): SigV4
+// presigned URL + verification, KEY RR / DH key pairing
+// with a TKEY request, and HyStart++ slow-start exit.
+// Build and run: yevc run examples/closure13_stage811.yev
+import "../std/cloud.yev";
+import "../std/dns_closure11.yev";
+import "../std/quic_cc.yev";
+
+fn main() -> Int {
+    // Stage 8: presign, then verify as the server would.
+    let url = cloud_sigv4_presigned_url_simple(
+        &"wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        &"AKIDEXAMPLE", &"us-east-1", &"s3", &"GET",
+        &"examplebucket.s3.amazonaws.com", &"/test.txt",
+        &"20130524T000000Z", &"20130524", 86400);
+    println("presigned=" + url);
+    let verdict = cloud_sigv4_presign_verify(
+        &"wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        &"AKIDEXAMPLE", &"us-east-1", &"s3", &"GET",
+        &"examplebucket.s3.amazonaws.com", &"/test.txt",
+        &url, &"", 1369353600,
+        &[cloud_header(
+            &"host",
+            &"examplebucket.s3.amazonaws.com")]);
+    println("verify ok=" + to_string(verdict.ok)
+        + " error=" + verdict.error);
+
+    // Stages 10-11: KEY RR carrying a DH public value,
+    // paired with a TKEY Diffie-Hellman request.
+    let prime = byte_string(23);
+    let generator = byte_string(5);
+    let public_value = byte_string(8);
+    let dh_field = dns11_dh_key_encode(
+        &prime, &generator, &public_value);
+    let message = dns11_key_build_message(
+        4660, &"key.example.", 0,
+        DNS11_KEY_PROTOCOL_DNSSEC,
+        DNS11_KEY_ALGORITHM_DH, &dh_field);
+    let key = dns11_key_parse_message(&message);
+    println("key ok=" + to_string(key.ok)
+        + " owner=" + key.owner
+        + " algorithm="
+        + dns11_key_algorithm_name(key.algorithm));
+    let tkey_message = dns11_tkey_build_query(
+        4660, &"key.example.", &"hmac-sha256.",
+        0, 0, DNS11_TKEY_MODE_DIFFIE_HELLMAN, 0,
+        &"", &"");
+    let tkey = dns11_tkey_parse(&tkey_message);
+    let decision = dns11_tkey_dh_decide(&tkey, &key);
+    println("dh decision action="
+        + to_string(decision.action)
+        + " reason=" + decision.reason);
+
+    // Stages 10-11: HyStart++ enters CSS when the round
+    // minimum RTT jumps, then exits slow start if the
+    // increase persists.
+    var hs = quic13_hystart_new(100);
+    var i = 0;
+    while i < 8 {
+        quic13_hystart_on_ack(&mut hs, 20, 50, 100);
+        i = i + 1;
+    }
+    quic13_hystart_on_ack(&mut hs, 0, 101, 200);
+    i = 0;
+    var action = 0;
+    while i < 8 {
+        action = quic13_hystart_on_ack(
+            &mut hs, 30, 150, 200);
+        i = i + 1;
+    }
+    println("hystart action=" + to_string(action)
+        + " in_css=" + to_string(hs.in_css)
+        + " divisor="
+        + to_string(quic13_hystart_growth_divisor(&hs)));
+    return 0;
+}

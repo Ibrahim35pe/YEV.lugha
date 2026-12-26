@@ -165,41 +165,66 @@ yev_rt_write_all:
 #   +8 tid, +16 stack_top, +24 saved_rsp, +32 root box,
 #   +40 park generation, +48 saved registers (23 words)
 
-# futex mutex around the allocator core. Collection runs
-# under it, so the thread registry is stable while other
-# threads are parked; a thread waiting for the mutex is
-# parked by the handshake like any other.
+# Ticket lock around the allocator core (closure batch 13:
+# strict FIFO, like the channel lock; the old 0/1/2 futex
+# mutex let a thread allocating in a tight loop barge ahead
+# of a queued waiter). yev_gc_mutex hands out tickets,
+# yev_gc_mutex_serving is the ticket holding the lock.
+# Collection runs under it, so the thread registry is stable
+# while other threads are parked; a thread waiting for the
+# lock is parked by the handshake like any other.
 yev_gc_lock:
     push rbx
     lea rbx, [rip + yev_gc_mutex]
-    xor eax, eax
-    mov ecx, 1
-    lock cmpxchg dword ptr [rbx], ecx
+    mov rax, [rbx]
+.Lgc_lock_ticket:
+    lea rcx, [rax + 1]
+    lock cmpxchg qword ptr [rbx], rcx
+    jne .Lgc_lock_ticket
+    lea rcx, [rip + yev_gc_mutex_serving]
+    cmp rax, [rcx]
     je .Lgc_lock_done
-.Lgc_lock_loop:
-    mov eax, 2
-    xchg eax, dword ptr [rbx]
-    test eax, eax
-    jz .Lgc_lock_done
-    mov rax, 202
+    push r12
+    push r13
+    mov rbx, rcx
+    mov r12, rax
+    mov r13, 64
+.Lgc_lock_spin:
+    mov rax, [rbx]
+    cmp rax, r12
+    je .Lgc_lock_acquired
+    pause
+    dec r13
+    jnz .Lgc_lock_spin
+.Lgc_lock_wait:
+    mov rax, [rbx]
+    cmp rax, r12
+    je .Lgc_lock_acquired
+    mov edx, eax
     mov rdi, rbx
     xor esi, esi
-    mov edx, 2
     xor r10d, r10d
+    mov rax, 202
     syscall
-    jmp .Lgc_lock_loop
+    jmp .Lgc_lock_wait
+.Lgc_lock_acquired:
+    pop r13
+    pop r12
 .Lgc_lock_done:
     pop rbx
     ret
 yev_gc_unlock:
+    lea rcx, [rip + yev_gc_mutex_serving]
+    mov rax, [rcx]
+    inc rax
+    mov [rcx], rax
     lea rdi, [rip + yev_gc_mutex]
-    xor eax, eax
-    xchg eax, dword ptr [rdi]
-    cmp eax, 2
-    jne .Lgc_unlock_done
-    mov rax, 202
+    cmp rax, [rdi]
+    je .Lgc_unlock_done
+    mov rdi, rcx
     mov esi, 1
-    mov edx, 1
+    mov edx, 2147483647
+    mov rax, 202
     syscall
 .Lgc_unlock_done:
     ret
@@ -1808,6 +1833,7 @@ yev_gc_mark_cap: .zero 8
 yev_gc_mark_len: .zero 8
 yev_gc_overflow: .zero 8
 yev_gc_mutex:  .zero 8
+yev_gc_mutex_serving: .zero 8
 yev_gc_starting: .zero 8
 yev_gc_collecting: .zero 8
 yev_gc_collect_gen: .zero 8
