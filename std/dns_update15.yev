@@ -1,0 +1,1003 @@
+// YEV standard library: TSIG/TKEY-authenticated DNS
+// UPDATE (written in YEV) -- closure batch 15 track D,
+// stages 12-13.
+//
+// The pieces existed separately: TSIG sign/verify and
+// the running-digest envelope (std/dns.yev,
+// std/dns_closure11.yev), TKEY build/parse/decision
+// and DH shared-secret derivation
+// (std/dns_closure11.yev), and an authoritative zone
+// applying UPDATEs behind a caller-supplied
+// `authorized` boolean (std/dns_authoritative.yev).
+// The named remainder was TSIG/TKEY *for UPDATE*:
+// nobody owned the key ring, the per-key authorization
+// scope, the signed error responses, or the TKEY key
+// lifecycle feeding the UPDATE gate. This unit owns
+// exactly that, additions only:
+//
+// 1. A key ring with scoped keys. Each key names its
+//    zone, the subtree it may touch ("" = whole zone),
+//    the record types it may write (empty = ordinary
+//    types; SOA/NS/DNSKEY/DS/RRSIG/NSEC/TKEY/TSIG/OPT
+//    always need an explicit listing), whether it may
+//    delete, its validity window and its source
+//    (static configuration or TKEY-negotiated). Weak
+//    TSIG algorithms (hmac-md5/sha1/sha224) are refused
+//    at install time unless the policy explicitly
+//    allows them; secrets shorter than 16 bytes are
+//    refused. A key never authorizes outside its
+//    subtree, and prerequisites are scoped too -- a
+//    key cannot even probe existence outside its
+//    subtree through a prerequisite.
+//
+// 2. dns15_apply_signed_update is the whole gate in
+//    one step: locate the TSIG, find the key (unknown
+//    or revoked key -> BADKEY, unsigned TSIG error
+//    response with empty MAC, as RFC 8945 5.2
+//    requires -- there is no key to sign with),
+//    verify MAC and time (BADSIG/BADALG/BADTRUNC and
+//    BADTIME answered with a signed TSIG error
+//    response chaining the request MAC; BADTIME
+//    carries the server time in Other Data), check
+//    the key window and the ACL scope (REFUSED,
+//    signed), then apply through
+//    dns12_zone_apply_update and sign the response
+//    chaining the request MAC. An unsigned UPDATE
+//    under a require-TSIG policy is REFUSED and
+//    changes nothing. The zone is mutated only after
+//    every check passes.
+//
+// 3. TKEY lifecycle into the same ring: server- and
+//    resolver-assignment install the negotiated secret
+//    (only over an authenticated channel, per the
+//    existing decision), Diffie-Hellman mode derives
+//    the shared secret from the accompanying KEY RR
+//    and the caller's private exponent and installs
+//    it (leading zero bytes stripped, fixed-width
+//    padding is a wire concern, not key material),
+//    key-deletion revokes the named key, and expired
+//    keys are pruned. An installed key immediately
+//    authorizes UPDATEs under its scope; a deleted or
+//    expired key answers BADKEY. GSS-API mode remains
+//    token ferrying only -- no GSS stack exists in
+//    std and none is faked here.
+//
+// The blocked track is untouched: no yev.net runtime
+// code and no yev.device/media.
+
+import "dns_authoritative.yev";
+import "dns_closure11.yev";
+
+const DNS15_KEY_STATIC: Int = 0;
+const DNS15_KEY_TKEY: Int = 1;
+
+struct Dns15UpdateKey {
+    key_name: String,
+    algorithm: String,
+    secret: String,
+    zone: String,
+    subtree: String,
+    allowed_types: List<Int>,
+    can_delete: Bool,
+    inception: Int,
+    expiration: Int,
+    source: Int,
+    revoked: Bool
+}
+
+struct Dns15UpdatePolicy {
+    keys: List<Dns15UpdateKey>,
+    require_tsig: Bool,
+    allow_weak_algorithms: Bool,
+    max_fudge: Int
+}
+
+fn dns15_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+
+fn dns15_policy_new(require_tsig: Bool,
+        allow_weak_algorithms: Bool) -> Dns15UpdatePolicy {
+    return Dns15UpdatePolicy {
+        keys: [],
+        require_tsig: require_tsig,
+        allow_weak_algorithms: allow_weak_algorithms,
+        max_fudge: 300
+    };
+}
+
+fn dns15_algorithm_weak(algorithm: &String) -> Bool {
+    let base = dns_tsig_algorithm_base(algorithm);
+    return &base == &"hmac-md5" || &base == &"hmac-sha1"
+        || &base == &"hmac-sha224";
+}
+
+// Name is the zone apex or below it (case-insensitive,
+// trailing dot optional). Root zone "." contains all.
+fn dns15_name_in_zone(name: &String, zone: &String)
+        -> Bool {
+    var n = dns_lower_bytes(name);
+    var z = dns_lower_bytes(zone);
+    if n.len() > 1 && n.byte_at(n.len() - 1) == 46 {
+        n = n.slice(0, n.len() - 1);
+    }
+    if z.len() > 1 && z.byte_at(z.len() - 1) == 46 {
+        z = z.slice(0, z.len() - 1);
+    }
+    if &z == &"." || z.len() == 0 {
+        return n.len() > 0;
+    }
+    if &n == &z {
+        return true;
+    }
+    if n.len() <= z.len() {
+        return false;
+    }
+    let suffix = n.slice(n.len() - z.len(), n.len());
+    return &suffix == &z
+        && n.byte_at(n.len() - z.len() - 1) == 46;
+}
+
+fn dns15_clone_key(key: &Dns15UpdateKey)
+        -> Dns15UpdateKey {
+    var types: List<Int> = [];
+    var i = 0;
+    while i < key.allowed_types.len() {
+        types.push(key.allowed_types[i]);
+        i = i + 1;
+    }
+    return Dns15UpdateKey {
+        key_name: dns15_copy(&key.key_name),
+        algorithm: dns15_copy(&key.algorithm),
+        secret: dns15_copy(&key.secret),
+        zone: dns15_copy(&key.zone),
+        subtree: dns15_copy(&key.subtree),
+        allowed_types: types,
+        can_delete: key.can_delete,
+        inception: key.inception,
+        expiration: key.expiration,
+        source: key.source,
+        revoked: key.revoked
+    };
+}
+
+// Install (or replace, by key name) a scoped key.
+// Returns "" on success, else the refusal reason; a
+// refused key changes nothing.
+fn dns15_policy_add_key(policy: &mut Dns15UpdatePolicy,
+        key: &Dns15UpdateKey) -> String {
+    if dns_canonical_wire(&key.key_name).len() == 0 {
+        return "key name is not a valid DNS name";
+    }
+    if !dns_tsig_algorithm_supported(&key.algorithm) {
+        return "unsupported TSIG algorithm";
+    }
+    if dns15_algorithm_weak(&key.algorithm)
+        && !policy.allow_weak_algorithms {
+        return "weak TSIG algorithm refused by policy";
+    }
+    if key.secret.len() < 16 {
+        return "TSIG secret shorter than 16 bytes";
+    }
+    if key.zone.len() == 0
+        || dns_canonical_wire(&key.zone).len() == 0 {
+        return "key zone is not a valid DNS name";
+    }
+    if key.subtree.len() > 0
+        && !dns15_name_in_zone(&key.subtree, &key.zone) {
+        return "key subtree outside its zone";
+    }
+    if key.inception > 0 && key.expiration > 0
+        && key.expiration <= key.inception {
+        return "key expiration not after inception";
+    }
+    var i = 0;
+    while i < policy.keys.len() {
+        if dns_names_equal(&policy.keys[i].key_name,
+                &key.key_name) {
+            policy.keys[i] = dns15_clone_key(key);
+            return "";
+        }
+        i = i + 1;
+    }
+    policy.keys.push(dns15_clone_key(key));
+    return "";
+}
+
+fn dns15_policy_find(policy: &Dns15UpdatePolicy,
+        key_name: &String) -> Int {
+    var i = 0;
+    while i < policy.keys.len() {
+        if dns_names_equal(&policy.keys[i].key_name,
+                key_name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// Revoke by name; true when a live key was revoked.
+fn dns15_policy_revoke(policy: &mut Dns15UpdatePolicy,
+        key_name: &String) -> Bool {
+    let at = dns15_policy_find(policy, key_name);
+    if at < 0 || policy.keys[at].revoked {
+        return false;
+    }
+    policy.keys[at].revoked = true;
+    return true;
+}
+
+// Drop revoked and expired keys; returns how many
+// were dropped. Static keys with no expiration stay.
+fn dns15_policy_prune(policy: &mut Dns15UpdatePolicy,
+        now: Int) -> Int {
+    var kept: List<Dns15UpdateKey> = [];
+    var dropped = 0;
+    var i = 0;
+    while i < policy.keys.len() {
+        let key = policy.keys[i];
+        if key.revoked
+            || (key.expiration > 0 && now > 0
+                && now > key.expiration) {
+            dropped = dropped + 1;
+        } else {
+            kept.push(dns15_clone_key(&key));
+        }
+        i = i + 1;
+    }
+    policy.keys = kept;
+    return dropped;
+}
+
+fn dns15_type_is_sensitive(rtype: Int) -> Bool {
+    return rtype == DNS_TYPE_SOA || rtype == DNS_TYPE_NS
+        || rtype == DNS_TYPE_DNSKEY
+        || rtype == DNS_TYPE_DS
+        || rtype == DNS_TYPE_RRSIG
+        || rtype == DNS_TYPE_NSEC
+        || rtype == DNS_TYPE_TKEY
+        || rtype == DNS_TYPE_TSIG
+        || rtype == DNS_TYPE_OPT
+        || rtype == DNS_TYPE_CDS
+        || rtype == DNS_TYPE_CDNSKEY;
+}
+
+// May this key write (or, with is_delete, delete) this
+// record? Scope, type list and delete permission.
+fn dns15_key_may_write(key: &Dns15UpdateKey,
+        zone_name: &String, record_name: &String,
+        rtype: Int, is_delete: Bool) -> Bool {
+    if key.revoked {
+        return false;
+    }
+    if !dns_names_equal(&key.zone, zone_name) {
+        return false;
+    }
+    let scope = if key.subtree.len() > 0 {
+        dns15_copy(&key.subtree)
+    } else {
+        dns15_copy(&key.zone)
+    };
+    if !dns15_name_in_zone(record_name, &scope) {
+        return false;
+    }
+    if is_delete && !key.can_delete {
+        return false;
+    }
+    if key.allowed_types.len() == 0 {
+        return !dns15_type_is_sensitive(rtype);
+    }
+    var i = 0;
+    while i < key.allowed_types.len() {
+        if key.allowed_types[i] == rtype {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Whole-message ACL: every prerequisite and update
+// record inside the key's scope. Returns "" when
+// authorized, else the refusal reason.
+fn dns15_key_authorizes_update(key: &Dns15UpdateKey,
+        update: &DnsUpdateMessage) -> String {
+    if !dns_names_equal(&key.zone, &update.zone) {
+        return "key is not scoped to this zone";
+    }
+    var i = 0;
+    while i < update.prerequisites.len() {
+        let record = update.prerequisites[i];
+        if !dns15_key_may_write(key, &update.zone,
+                &record.name, record.rtype, false)
+            && record.rtype != DNS_TYPE_ANY {
+            return "prerequisite outside key scope: "
+                + dns15_copy(&record.name);
+        }
+        if record.rtype == DNS_TYPE_ANY {
+            let scope = if key.subtree.len() > 0 {
+                dns15_copy(&key.subtree)
+            } else {
+                dns15_copy(&key.zone)
+            };
+            if !dns15_name_in_zone(&record.name, &scope) {
+                return "prerequisite outside key scope: "
+                    + dns15_copy(&record.name);
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < update.updates.len() {
+        let record = update.updates[i];
+        let is_delete = record.rclass == DNS_CLASS_ANY
+            || record.rclass == DNS_CLASS_NONE;
+        if record.rtype == DNS_TYPE_ANY {
+            // Delete-all at a name: needs delete
+            // permission and scope; sensitive types at
+            // the apex stay protected by the zone layer.
+            if !key.can_delete {
+                return "key may not delete";
+            }
+            let scope = if key.subtree.len() > 0 {
+                dns15_copy(&key.subtree)
+            } else {
+                dns15_copy(&key.zone)
+            };
+            if !dns15_name_in_zone(&record.name, &scope) {
+                return "update outside key scope: "
+                    + dns15_copy(&record.name);
+            }
+        } else if !dns15_key_may_write(key, &update.zone,
+                &record.name, record.rtype, is_delete) {
+            return "update outside key scope: "
+                + dns15_copy(&record.name);
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+// Append a TSIG RR with an explicit error field and
+// Other Data (dns11_append_tsig always writes error
+// 0). Used for the unsigned BADKEY response, whose
+// MAC is empty by definition.
+fn dns15_append_tsig_error(message: &String,
+        key_name: &String, algorithm: &String,
+        time_signed: Int, fudge: Int, mac: &String,
+        original_id: Int, tsig_error: Int,
+        other: &String) -> String {
+    var rdata = dns_canonical_wire(algorithm);
+    var shift = 40;
+    while shift >= 0 {
+        rdata += byte_string((time_signed >> shift)
+            & 255);
+        shift = shift - 8;
+    }
+    rdata += dns_u16be(fudge & 65535);
+    rdata += dns_u16be(mac.len());
+    rdata += dns15_copy(mac);
+    rdata += dns_u16be(original_id & 65535);
+    rdata += dns_u16be(tsig_error & 65535);
+    rdata += dns_u16be(other.len());
+    rdata += dns15_copy(other);
+    let record = dns_canonical_wire(key_name)
+        + dns_u16be(DNS_TYPE_TSIG)
+        + dns_u16be(DNS_CLASS_ANY)
+        + dns_u16be(0) + dns_u16be(0)
+        + dns_u16be(rdata.len()) + rdata;
+    let ar = dns_read_u16(message, 10) + 1;
+    return message.slice(0, 10) + dns_u16be(ar)
+        + message.slice(12, message.len()) + record;
+}
+
+fn dns15_time48(value: Int) -> String {
+    var out = "";
+    var shift = 40;
+    while shift >= 0 {
+        out += byte_string((value >> shift) & 255);
+        shift = shift - 8;
+    }
+    return out;
+}
+
+struct Dns15UpdateResult {
+    response: String,
+    rcode: Int,
+    tsig_error: Int,
+    applied: Bool,
+    changed: Bool,
+    new_serial: Int,
+    key_name: String,
+    reason: String
+}
+
+fn dns15_result(zone: &Dns12Zone, response: &String,
+        rcode: Int, tsig_error: Int, applied: Bool,
+        changed: Bool, key_name: &String,
+        reason: &String) -> Dns15UpdateResult {
+    return Dns15UpdateResult {
+        response: dns15_copy(response),
+        rcode: rcode,
+        tsig_error: tsig_error,
+        applied: applied,
+        changed: changed,
+        new_serial: zone.serial,
+        key_name: dns15_copy(key_name),
+        reason: dns15_copy(reason)
+    };
+}
+
+// Signed TSIG error response chaining the request
+// MAC (BADSIG/BADTIME/BADALG/BADTRUNC with a known
+// key). RCODE is REFUSED; the TSIG Error field
+// carries the precise code, BADTIME's Other Data the
+// server time (RFC 8945 5.2.3).
+fn dns15_signed_error(zone: &Dns12Zone,
+        unsigned_message: &String, key: &Dns15UpdateKey,
+        tsig_error: Int, other: &String, now: Int,
+        request_mac: &String, reason: &String)
+        -> Dns15UpdateResult {
+    var empty: List<DnsRawRecord> = [];
+    let base = dns_build_response(unsigned_message,
+        DNS12_RCODE_REFUSED, true, false,
+        &empty, &empty, &empty, 0);
+    var response = dns15_copy(&base);
+    if base.len() > 0 {
+        let signed = dns_tsig_sign_ex(&base,
+            &key.key_name, &key.algorithm, &key.secret,
+            now, 300, dns_read_u16(unsigned_message, 0),
+            tsig_error, other, request_mac);
+        if signed.len() > 0 {
+            response = signed;
+        }
+    }
+    return dns15_result(zone, &response,
+        DNS12_RCODE_REFUSED, tsig_error, false, false,
+        &key.key_name, reason);
+}
+
+// The whole TSIG-for-UPDATE gate. `now` is epoch
+// seconds; the caller owns the clock.
+fn dns15_apply_signed_update(zone: &mut Dns12Zone,
+        policy: &Dns15UpdatePolicy, message: &String,
+        now: Int) -> Dns15UpdateResult {
+    let info = dns_tsig_parse(message);
+    if !info.ok {
+        var empty: List<DnsRawRecord> = [];
+        let base = dns_build_response(message,
+            DNS12_RCODE_FORMERR, true, false,
+            &empty, &empty, &empty, 0);
+        return dns15_result(zone, &base,
+            DNS12_RCODE_FORMERR, DNS11_TSIG_ERROR_BADSIG,
+            false, false, &"", &info.error);
+    }
+    if !info.present {
+        if policy.require_tsig {
+            var empty: List<DnsRawRecord> = [];
+            let base = dns_build_response(message,
+                DNS12_RCODE_REFUSED, true, false,
+                &empty, &empty, &empty, 0);
+            return dns15_result(zone, &base,
+                DNS12_RCODE_REFUSED, 0, false, false,
+                &"", &"unsigned UPDATE refused by policy");
+        }
+        let applied = dns12_zone_apply_update(zone,
+            message, true);
+        return dns15_result(zone, &applied.response,
+            applied.rcode, 0, applied.applied,
+            applied.changed, &"", &applied.reason);
+    }
+    let at = dns15_policy_find(policy, &info.key_name);
+    if at < 0 || policy.keys[at].revoked {
+        // BADKEY: unsigned TSIG error response, empty
+        // MAC -- there is no shared key to sign with.
+        var empty: List<DnsRawRecord> = [];
+        let base = dns_build_response(
+            &info.unsigned_message,
+            DNS12_RCODE_REFUSED, true, false,
+            &empty, &empty, &empty, 0);
+        var response = dns15_copy(&base);
+        if base.len() > 0 {
+            response = dns15_append_tsig_error(&base,
+                &info.key_name, &info.algorithm, now,
+                info.fudge, &"", info.original_id,
+                DNS11_TSIG_ERROR_BADKEY, &"");
+        }
+        return dns15_result(zone, &response,
+            DNS12_RCODE_REFUSED, DNS11_TSIG_ERROR_BADKEY,
+            false, false, &info.key_name,
+            &"unknown or revoked TSIG key");
+    }
+    let key = dns15_clone_key(&policy.keys[at]);
+    if info.fudge > policy.max_fudge {
+        return dns15_signed_error(zone,
+            &info.unsigned_message, &key,
+            DNS11_TSIG_ERROR_BADTIME,
+            &dns15_time48(now), now, &info.mac,
+            &"TSIG fudge exceeds policy maximum");
+    }
+    if key.inception > 0 && now < key.inception {
+        return dns15_signed_error(zone,
+            &info.unsigned_message, &key,
+            DNS11_TSIG_ERROR_BADKEY, &"", now, &info.mac,
+            &"TSIG key not yet incepted");
+    }
+    if key.expiration > 0 && now > key.expiration {
+        return dns15_signed_error(zone,
+            &info.unsigned_message, &key,
+            DNS11_TSIG_ERROR_BADKEY, &"", now, &info.mac,
+            &"TSIG key expired");
+    }
+    if !dns_names_equal(
+            &dns_tsig_algorithm_base(&info.algorithm),
+            &dns_tsig_algorithm_base(&key.algorithm)) {
+        return dns15_signed_error(zone,
+            &info.unsigned_message, &key,
+            DNS11_TSIG_ERROR_BADALG, &"", now, &info.mac,
+            &"TSIG algorithm does not match key");
+    }
+    let verdict = dns_tsig_verify(message,
+        &key.key_name, &key.secret, now, &"");
+    if !verdict.ok {
+        var other = "";
+        if verdict.error_code
+            == DNS11_TSIG_ERROR_BADTIME {
+            other = dns15_time48(now);
+        }
+        return dns15_signed_error(zone,
+            &info.unsigned_message, &key,
+            verdict.error_code, &other, now, &info.mac,
+            &verdict.reason);
+    }
+    let update = dns_update_parse(&info.unsigned_message);
+    if !update.ok {
+        return dns15_signed_error(zone,
+            &info.unsigned_message, &key, 0, &"", now,
+            &info.mac, &update.error);
+    }
+    let acl = dns15_key_authorizes_update(&key, &update);
+    if acl.len() > 0 {
+        var empty: List<DnsRawRecord> = [];
+        let base = dns_build_response(
+            &info.unsigned_message,
+            DNS12_RCODE_REFUSED, true, false,
+            &empty, &empty, &empty, 0);
+        let signed = dns_tsig_sign(&base, &key.key_name,
+            &key.algorithm, &key.secret, now, 300,
+            &info.mac);
+        return dns15_result(zone,
+            &(if signed.len() > 0 { signed } else { base }),
+            DNS12_RCODE_REFUSED, 0, false, false,
+            &key.key_name, &acl);
+    }
+    let applied = dns12_zone_apply_update(zone,
+        &info.unsigned_message, true);
+    var response = dns15_copy(&applied.response);
+    if response.len() > 0 {
+        let signed = dns_tsig_sign(&applied.response,
+            &key.key_name, &key.algorithm, &key.secret,
+            now, 300, &info.mac);
+        if signed.len() > 0 {
+            response = signed;
+        }
+    }
+    return Dns15UpdateResult {
+        response: response,
+        rcode: applied.rcode,
+        tsig_error: 0,
+        applied: applied.applied,
+        changed: applied.changed,
+        new_serial: zone.serial,
+        key_name: dns15_copy(&key.key_name),
+        reason: dns15_copy(&applied.reason)
+    };
+}
+
+// ---------- TKEY into the UPDATE key ring ----------
+
+struct Dns15TkeyResult {
+    action: Int,
+    error_code: Int,
+    response: String,
+    key_name: String,
+    reason: String
+}
+
+fn dns15_tkey_response(request: &String,
+        tkey: &Dns11Tkey, error_code: Int,
+        key_data: &String) -> String {
+    let parsed = dns_parse_message_raw(request);
+    if !parsed.ok {
+        return "";
+    }
+    var rdata = dns_canonical_wire(&tkey.algorithm);
+    rdata += dns11_u32be(tkey.inception);
+    rdata += dns11_u32be(tkey.expiration);
+    rdata += dns_u16be(tkey.mode);
+    rdata += dns_u16be(error_code & 65535);
+    rdata += dns_u16be(key_data.len());
+    rdata += dns15_copy(key_data);
+    rdata += dns_u16be(0);
+    let record = DnsRawRecord {
+        name: dns15_copy(&tkey.key_name),
+        name_wire: dns_canonical_wire(&tkey.key_name),
+        rtype: DNS_TYPE_TKEY,
+        rclass: DNS_CLASS_ANY,
+        ttl: 0,
+        rdata: dns15_copy(&rdata),
+        rdata_canonical: rdata
+    };
+    var answers: List<DnsRawRecord> = [];
+    var authorities: List<DnsRawRecord> = [];
+    var additionals: List<DnsRawRecord> = [record];
+    let flags = 32768 | (if error_code == 0 {
+        0
+    } else {
+        DNS12_RCODE_REFUSED
+    });
+    return dns_build_message(parsed.id, flags,
+        &parsed.question_name, parsed.question_type,
+        parsed.question_class, &answers, &authorities,
+        &additionals);
+}
+
+fn dns15_install_tkey_key(policy: &mut Dns15UpdatePolicy,
+        tkey: &Dns11Tkey, secret: &String,
+        zone_name: &String, subtree: &String,
+        allowed_types: &List<Int>, can_delete: Bool)
+        -> String {
+    var types: List<Int> = [];
+    var i = 0;
+    while i < allowed_types.len() {
+        types.push(allowed_types[i]);
+        i = i + 1;
+    }
+    let algorithm = if dns_tsig_algorithm_supported(
+            &tkey.algorithm) {
+        dns15_copy(&tkey.algorithm)
+    } else {
+        "hmac-sha256"
+    };
+    let key = Dns15UpdateKey {
+        key_name: dns15_copy(&tkey.key_name),
+        algorithm: algorithm,
+        secret: dns15_copy(secret),
+        zone: dns15_copy(zone_name),
+        subtree: dns15_copy(subtree),
+        allowed_types: types,
+        can_delete: can_delete,
+        inception: tkey.inception,
+        expiration: tkey.expiration,
+        source: DNS15_KEY_TKEY,
+        revoked: false
+    };
+    return dns15_policy_add_key(policy, &key);
+}
+
+// Handle one TKEY message against the UPDATE policy:
+// assignment modes install, key-deletion revokes,
+// DH mode reports that the KEY RR is expected (use
+// dns15_tkey_dh_install with it), GSS-API ferries.
+// Scope (zone/subtree/types/delete) is the server's
+// local policy, supplied by the caller -- a TKEY
+// request never widens its own scope.
+fn dns15_tkey_handle(policy: &mut Dns15UpdatePolicy,
+        message: &String, now: Int,
+        supported_modes: Int, authenticated: Bool,
+        zone_name: &String, subtree: &String,
+        allowed_types: &List<Int>, can_delete: Bool)
+        -> Dns15TkeyResult {
+    let tkey = dns11_tkey_parse(message);
+    let exists = tkey.present
+        && dns15_policy_find(policy, &tkey.key_name) >= 0;
+    let decision = dns11_tkey_decide(&tkey, now,
+        supported_modes, exists, authenticated);
+    if decision.action == DNS11_TKEY_ACT_INSTALL_KEY {
+        let problem = dns15_install_tkey_key(policy,
+            &tkey, &tkey.key_data, zone_name, subtree,
+            allowed_types, can_delete);
+        if problem.len() > 0 {
+            return Dns15TkeyResult {
+                action: DNS11_TKEY_ACT_REJECT,
+                error_code: DNS11_TSIG_ERROR_BADKEY,
+                response: dns15_tkey_response(message,
+                    &tkey, DNS11_TSIG_ERROR_BADKEY, &""),
+                key_name: dns15_copy(&tkey.key_name),
+                reason: problem
+            };
+        }
+        return Dns15TkeyResult {
+            action: decision.action,
+            error_code: 0,
+            response: dns15_tkey_response(message, &tkey,
+                0, &""),
+            key_name: dns15_copy(&tkey.key_name),
+            reason: "TKEY key installed for UPDATE"
+        };
+    }
+    if decision.action == DNS11_TKEY_ACT_DELETE_KEY {
+        dns15_policy_revoke(policy, &tkey.key_name);
+        return Dns15TkeyResult {
+            action: decision.action,
+            error_code: 0,
+            response: dns15_tkey_response(message, &tkey,
+                0, &""),
+            key_name: dns15_copy(&tkey.key_name),
+            reason: "TKEY key revoked"
+        };
+    }
+    return Dns15TkeyResult {
+        action: decision.action,
+        error_code: decision.error_code,
+        response: dns15_tkey_response(message, &tkey,
+            decision.error_code, &""),
+        key_name: dns15_copy(&tkey.key_name),
+        reason: dns15_copy(&decision.reason)
+    };
+}
+
+// DH mode completion: derive the shared secret from
+// the accompanying KEY RR and the server's private
+// exponent, install it as the UPDATE key. The
+// private exponent never leaves this call.
+fn dns15_tkey_dh_install(policy: &mut Dns15UpdatePolicy,
+        message: &String, now: Int,
+        private_exponent: &String,
+        zone_name: &String, subtree: &String,
+        allowed_types: &List<Int>, can_delete: Bool)
+        -> Dns15TkeyResult {
+    let tkey = dns11_tkey_parse(message);
+    let key_rr = dns11_key_parse_message(message);
+    let decision = dns11_tkey_dh_decide(&tkey, &key_rr);
+    if decision.action != DNS11_TKEY_ACT_DH_KEY_READY {
+        return Dns15TkeyResult {
+            action: decision.action,
+            error_code: decision.error_code,
+            response: dns15_tkey_response(message, &tkey,
+                decision.error_code, &""),
+            key_name: dns15_copy(&tkey.key_name),
+            reason: dns15_copy(&decision.reason)
+        };
+    }
+    if now > 0 && tkey.expiration > 0
+        && now > tkey.expiration {
+        return Dns15TkeyResult {
+            action: DNS11_TKEY_ACT_REJECT,
+            error_code: DNS11_TSIG_ERROR_BADTIME,
+            response: dns15_tkey_response(message, &tkey,
+                DNS11_TSIG_ERROR_BADTIME, &""),
+            key_name: dns15_copy(&tkey.key_name),
+            reason: "TKEY key expired"
+        };
+    }
+    let dh = dns11_dh_key_decode(&key_rr.public_key);
+    let shared = dns11_dh_shared_from_key(&dh,
+        private_exponent);
+    if !shared.ok {
+        return Dns15TkeyResult {
+            action: DNS11_TKEY_ACT_REJECT,
+            error_code: DNS11_TSIG_ERROR_BADKEY,
+            response: dns15_tkey_response(message, &tkey,
+                DNS11_TSIG_ERROR_BADKEY, &""),
+            key_name: dns15_copy(&tkey.key_name),
+            reason: dns15_copy(&shared.error)
+        };
+    }
+    var secret = dns11_bigint_strip(&shared.secret);
+    // A short shared secret is padded by hashing is
+    // NOT done here: DH groups below the policy floor
+    // are refused by name instead of stretched.
+    if secret.len() < 16 {
+        return Dns15TkeyResult {
+            action: DNS11_TKEY_ACT_REJECT,
+            error_code: DNS11_TSIG_ERROR_BADKEY,
+            response: dns15_tkey_response(message, &tkey,
+                DNS11_TSIG_ERROR_BADKEY, &""),
+            key_name: dns15_copy(&tkey.key_name),
+            reason: "DH shared secret below 16-byte floor"
+        };
+    }
+    let problem = dns15_install_tkey_key(policy, &tkey,
+        &secret, zone_name, subtree, allowed_types,
+        can_delete);
+    if problem.len() > 0 {
+        return Dns15TkeyResult {
+            action: DNS11_TKEY_ACT_REJECT,
+            error_code: DNS11_TSIG_ERROR_BADKEY,
+            response: dns15_tkey_response(message, &tkey,
+                DNS11_TSIG_ERROR_BADKEY, &""),
+            key_name: dns15_copy(&tkey.key_name),
+            reason: problem
+        };
+    }
+    return Dns15TkeyResult {
+        action: DNS11_TKEY_ACT_INSTALL_KEY,
+        error_code: 0,
+        response: dns15_tkey_response(message, &tkey,
+            0, &""),
+        key_name: dns15_copy(&tkey.key_name),
+        reason: "TKEY DH key installed for UPDATE"
+    };
+}
+
+// ---------- closure17: GSS-API token framing -----
+// GSS-API mode was "token ferrying only". The
+// Kerberos stack itself still does not exist here
+// and is not claimed -- no KDC, no ticket decryption,
+// no MIC verification. What closes is the framing a
+// ferry must get right before any stack sees the
+// token (RFC 2743 3.1, RFC 4178): the
+// InitialContextToken [APPLICATION 0] wrapper, its
+// mechanism OID (Kerberos 5: 1.2.840.113554.1.2.2;
+// SPNEGO: 1.3.6.1.5.5.2), DER definite-length
+// encoding/decoding in short and long form with
+// indefinite form refused, and strict unwrapping
+// that rejects trailing bytes, truncated lengths and
+// unknown mechanisms by name instead of ferrying
+// them into the TKEY exchange.
+
+const DNS17_GSS_MECH_KERBEROS5: Int = 1;
+const DNS17_GSS_MECH_SPNEGO: Int = 2;
+
+// DER length encoding (definite form only).
+fn dns17_der_length(len: Int) -> String {
+    if len < 0 {
+        return "";
+    }
+    if len < 128 {
+        return byte_string(len);
+    }
+    var bytes = "";
+    var v = len;
+    var count = 0;
+    while v > 0 {
+        bytes = byte_string(v & 255) + bytes;
+        v = v >> 8;
+        count = count + 1;
+    }
+    if count > 4 {
+        return "";
+    }
+    return byte_string(128 + count) + bytes;
+}
+// Mechanism OID content bytes (without tag/length).
+fn dns17_gss_mech_oid(mech: Int) -> String {
+    if mech == DNS17_GSS_MECH_KERBEROS5 {
+        // 1.2.840.113554.1.2.2
+        return crypto_string_of(&[42, 134, 72, 134,
+            247, 18, 1, 2, 2]);
+    }
+    if mech == DNS17_GSS_MECH_SPNEGO {
+        // 1.3.6.1.5.5.2
+        return crypto_string_of(&[43, 6, 1, 5, 5, 2]);
+    }
+    return "";
+}
+// Wrap a mechanism token: 0x60 len OID-tlv token.
+fn dns17_gss_token_wrap(mech: Int,
+                        token: &String) -> String {
+    let oid = dns17_gss_mech_oid(mech);
+    if oid.len() == 0 || token.len() == 0 {
+        return "";
+    }
+    let oid_tlv = byte_string(6)
+        + dns17_der_length(oid.len()) + oid;
+    let body = oid_tlv + token;
+    let len = dns17_der_length(body.len());
+    if len.len() == 0 {
+        return "";
+    }
+    return byte_string(96) + len + body;
+}
+struct Dns17GssToken {
+    ok: Bool,
+    mech: Int,
+    token: String,
+    error: String
+}
+fn dns17_gss_bad(error: &String) -> Dns17GssToken {
+    return Dns17GssToken {
+        ok: false, mech: 0, token: "",
+        error: dns15_copy(error)
+    };
+}
+// Read a DER definite length at `at`; returns the
+// length, or -1 malformed (indefinite 0x80, long form
+// with leading zero, over-long form for a short
+// length, more than 4 length bytes). Header size is
+// reported through dns17_der_length_size.
+fn dns17_der_length_at(data: &String, at: Int) -> Int {
+    if at < 0 || at >= data.len() {
+        return 0 - 1;
+    }
+    let first = data.byte_at(at);
+    if first < 128 {
+        return first;
+    }
+    let count = first - 128;
+    if count == 0 || count > 4
+        || at + 1 + count > data.len() {
+        return 0 - 1;
+    }
+    if data.byte_at(at + 1) == 0 {
+        return 0 - 1;
+    }
+    var value = 0;
+    var i = 0;
+    while i < count {
+        value = value * 256 + data.byte_at(at + 1 + i);
+        i = i + 1;
+    }
+    if value < 128 {
+        return 0 - 1;
+    }
+    return value;
+}
+fn dns17_der_length_size(data: &String, at: Int)
+        -> Int {
+    if at < 0 || at >= data.len() {
+        return 0 - 1;
+    }
+    let first = data.byte_at(at);
+    if first < 128 {
+        return 1;
+    }
+    let count = first - 128;
+    if count == 0 || count > 4 {
+        return 0 - 1;
+    }
+    return 1 + count;
+}
+// Strictly unwrap an InitialContextToken. The inner
+// token is returned verbatim for the (external)
+// mechanism stack; this layer vouches only for the
+// framing and the mechanism identity.
+fn dns17_gss_token_unwrap(data: &String)
+        -> Dns17GssToken {
+    if data.len() < 2 || data.byte_at(0) != 96 {
+        return dns17_gss_bad(
+            &"not an InitialContextToken");
+    }
+    let total = dns17_der_length_at(data, 1);
+    let header = dns17_der_length_size(data, 1);
+    if total < 0 || header < 0
+        || 1 + header + total != data.len() {
+        return dns17_gss_bad(
+            &"GSS token length does not match");
+    }
+    var at = 1 + header;
+    if at + 2 > data.len() || data.byte_at(at) != 6 {
+        return dns17_gss_bad(&"missing mechanism OID");
+    }
+    let oid_len = dns17_der_length_at(data, at + 1);
+    let oid_header = dns17_der_length_size(data, at + 1);
+    if oid_len <= 0 || oid_header < 0
+        || at + 1 + oid_header + oid_len > data.len() {
+        return dns17_gss_bad(
+            &"mechanism OID truncated");
+    }
+    let oid = data.slice(at + 1 + oid_header,
+                         at + 1 + oid_header + oid_len);
+    var mech = 0;
+    if &oid == &dns17_gss_mech_oid(
+            DNS17_GSS_MECH_KERBEROS5) {
+        mech = DNS17_GSS_MECH_KERBEROS5;
+    } else if &oid == &dns17_gss_mech_oid(
+            DNS17_GSS_MECH_SPNEGO) {
+        mech = DNS17_GSS_MECH_SPNEGO;
+    } else {
+        return dns17_gss_bad(
+            &"unknown GSS mechanism OID");
+    }
+    let token_at = at + 1 + oid_header + oid_len;
+    if token_at >= data.len() {
+        return dns17_gss_bad(&"empty mechanism token");
+    }
+    return Dns17GssToken {
+        ok: true, mech: mech,
+        token: data.slice(token_at, data.len()),
+        error: ""
+    };
+}

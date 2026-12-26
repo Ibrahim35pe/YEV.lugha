@@ -5361,3 +5361,175 @@ fn game_replay_binary_merge(a: &String, b: &String)
     }
     return game_replay_encode_binary(&frames, first.seed);
 }
+
+// ---- closure batch 16: UDP transport for net play ----
+//
+// The lockstep decision layer above (packets,
+// sessions, prediction/rollback, desync checksums)
+// now has its transport: one UDP socket per peer,
+// game-net packets as datagrams. This is the plain
+// LAN/loopback/direct-IP transport; NAT traversal
+// (STUN/TURN, hole punching) and matchmaking remain
+// application work, stated as before. Loss is
+// expected and handled by the session layer's input
+// redundancy; a datagram that does not decode is
+// reported, never fed to the session.
+struct GameNetUdp {
+    fd: Int,
+    local_port: Int,
+    peer_host: String,
+    peer_port: Int,
+    connected: Bool
+}
+struct GameNetUdpReceived {
+    ok: Bool,
+    // "timeout" when nothing arrived in time;
+    // otherwise the decode error for a bad datagram.
+    error: String,
+    packet: GameNetPacket,
+    peer_host: String,
+    peer_port: Int
+}
+
+fn game_copy_net_udp_received(
+        r: &GameNetUdpReceived) -> GameNetUdpReceived {
+    return GameNetUdpReceived {
+        ok: r.ok,
+        error: r.error.slice(0, r.error.len()),
+        packet: game_copy_net_packet(&r.packet),
+        peer_host: r.peer_host.slice(
+            0, r.peer_host.len()),
+        peer_port: r.peer_port
+    };
+}
+fn game_net_udp_bind(port: Int) -> GameNetUdp {
+    let fd = udp_bind(port);
+    if fd < 0 {
+        return GameNetUdp {
+            fd: 0 - 1, local_port: 0,
+            peer_host: "", peer_port: 0,
+            connected: false
+        };
+    }
+    return GameNetUdp {
+        fd: fd, local_port: udp_local_port(fd),
+        peer_host: "", peer_port: 0,
+        connected: false
+    };
+}
+// Connect the socket to one peer: the kernel then
+// filters datagrams from anyone else, and send/recv
+// need no address. Returns false (socket unchanged
+// in intent, caller should close) when connect fails.
+fn game_net_udp_connect(transport: &mut GameNetUdp,
+                        host: &String,
+                        port: Int) -> Bool {
+    if transport.fd < 0
+            || !udp_connect(transport.fd, host, port) {
+        return false;
+    }
+    transport.peer_host = host.slice(0, host.len());
+    transport.peer_port = port;
+    transport.connected = true;
+    return true;
+}
+fn game_net_udp_send(transport: &GameNetUdp,
+                     packet: &GameNetPacket) -> Bool {
+    if transport.fd < 0 {
+        return false;
+    }
+    let data = game_net_packet_encode(packet);
+    if transport.connected {
+        return udp_send(transport.fd, &data);
+    }
+    if transport.peer_port <= 0 {
+        return false;
+    }
+    return udp_send_to(transport.fd,
+        &transport.peer_host, transport.peer_port,
+        &data);
+}
+// Send to an explicit address without connecting
+// (a host answering a hello, say); records the peer
+// for later unconnected sends.
+fn game_net_udp_send_to(transport: &mut GameNetUdp,
+                        host: &String, port: Int,
+                        packet: &GameNetPacket) -> Bool {
+    if transport.fd < 0 {
+        return false;
+    }
+    let data = game_net_packet_encode(packet);
+    if !udp_send_to(transport.fd, host, port, &data) {
+        return false;
+    }
+    transport.peer_host = host.slice(0, host.len());
+    transport.peer_port = port;
+    return true;
+}
+// Wait up to timeout_ms for one datagram and decode
+// it. On an unconnected socket the sender is
+// reported (and recorded as the peer when none is
+// set yet, the usual hello flow).
+fn game_net_udp_recv(transport: &mut GameNetUdp,
+                     timeout_ms: Int)
+        -> GameNetUdpReceived {
+    var out = GameNetUdpReceived {
+        ok: false, error: "timeout",
+        packet: GameNetPacket {
+            kind: 0, sender: 0, seq: 0, ack: 0,
+            ack_bits: 0, frame: 0, inputs: [],
+            checksum_frame: 0, state_checksum: 0
+        },
+        peer_host: "", peer_port: 0
+    };
+    if transport.fd < 0 {
+        out.error = "game net udp socket is closed";
+        return game_copy_net_udp_received(&out);
+    }
+    var wait = timeout_ms;
+    if wait < 1 {
+        wait = 1;
+    }
+    let _ = udp_set_timeout(transport.fd, wait);
+    let data = if transport.connected {
+        udp_recv(transport.fd)
+    } else {
+        udp_recv_from(transport.fd)
+    };
+    if data.len() == 0 {
+        return game_copy_net_udp_received(&out);
+    }
+    if transport.connected {
+        out.peer_host = transport.peer_host.slice(
+            0, transport.peer_host.len());
+        out.peer_port = transport.peer_port;
+    } else {
+        out.peer_host = udp_peer_host(transport.fd);
+        out.peer_port = udp_peer_port(transport.fd);
+        if transport.peer_port <= 0 {
+            transport.peer_host = out.peer_host.slice(
+                0, out.peer_host.len());
+            transport.peer_port = out.peer_port;
+        }
+    }
+    let decoded = game_net_packet_decode(&data);
+    if !decoded.ok {
+        out.error = decoded.error.slice(
+            0, decoded.error.len());
+        return game_copy_net_udp_received(&out);
+    }
+    out.ok = true;
+    out.error = "";
+    out.packet = game_copy_net_packet(&decoded.packet);
+    return out;
+}
+fn game_net_udp_close(transport: &mut GameNetUdp)
+        -> Bool {
+    if transport.fd < 0 {
+        return false;
+    }
+    let closed = udp_close(transport.fd);
+    transport.fd = 0 - 1;
+    transport.connected = false;
+    return closed;
+}

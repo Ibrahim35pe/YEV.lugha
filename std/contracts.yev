@@ -734,6 +734,13 @@ fn contract_require_one_of_strings(c: &mut Contract, name: &String,
 // definition the proof branches over, so the verdicts stay
 // sound. At most 8 such terms across hypotheses + goal,
 // and auxiliaries count toward the 12-variable cap.
+//
+// Closure batch 15: boolean formulas (&&, ||, !(...),
+// parentheses, =>) over clauses in hypotheses and goal,
+// and clamp(expr, lo, hi) terms; see the formula section
+// below. (The batch-13 note that 2*x == 1 stays
+// not-proven was wrong: gcd normalisation of the <=
+// clauses already refutes it, verified in batch 15.)
 
 const CONTRACT_PROOF_PROVEN: Int = 1;
 const CONTRACT_PROOF_NOT_PROVEN: Int = 0;
@@ -1003,6 +1010,40 @@ fn contract_lin_expect(p: &mut ContractLinParser,
 // term: allocate an auxiliary variable, record its
 // two-case definition, and add scale * aux (with an
 // optional trailing * constant) to the accumulator.
+// One min/max definition (closure batch 15, factored
+// out for clamp): allocate the auxiliary, push its
+// two-case definition, return the auxiliary index.
+fn contract_lin_minmax_def(p: &mut ContractLinParser,
+                           name: &String,
+                           a: &ContractLinExpr,
+                           b: &ContractLinExpr) -> Int {
+    let aux_at = contract_lin_aux_var(p, name);
+    var first: List<ContractLinClause> = [];
+    var second: List<ContractLinClause> = [];
+    if name == "min" {
+        first.push(contract_lin_diff_clause(p, a, b));
+        var eq = contract_lin_eq_clauses(p, aux_at, a, 1);
+        first.push(contract_lin_clone_clause(&eq[0]));
+        first.push(contract_lin_clone_clause(&eq[1]));
+        second.push(contract_lin_diff_clause(p, b, a));
+        eq = contract_lin_eq_clauses(p, aux_at, b, 1);
+        second.push(contract_lin_clone_clause(&eq[0]));
+        second.push(contract_lin_clone_clause(&eq[1]));
+    } else {
+        first.push(contract_lin_diff_clause(p, b, a));
+        var eq = contract_lin_eq_clauses(p, aux_at, a, 1);
+        first.push(contract_lin_clone_clause(&eq[0]));
+        first.push(contract_lin_clone_clause(&eq[1]));
+        second.push(contract_lin_diff_clause(p, a, b));
+        eq = contract_lin_eq_clauses(p, aux_at, b, 1);
+        second.push(contract_lin_clone_clause(&eq[0]));
+        second.push(contract_lin_clone_clause(&eq[1]));
+    }
+    p.defs.push(ContractLinDef {
+        first: first, second: second
+    });
+    return aux_at;
+}
 fn contract_lin_function_term(p: &mut ContractLinParser,
                               name: &String,
                               scale: Int) -> Unit {
@@ -1019,7 +1060,52 @@ fn contract_lin_function_term(p: &mut ContractLinParser,
     var first: List<ContractLinClause> = [];
     var second: List<ContractLinClause> = [];
     var aux_at = 0;
-    if name == "abs" {
+    var already_pushed = false;
+    if name == "clamp" {
+        // clamp(expr, lo, hi) = min(max(expr, lo), hi):
+        // two definitions, exactly the min/max semantics
+        // even when lo > hi.
+        if p.defs.len() > 6 {
+            contract_lin_fail(p,
+                &"too many abs/min/max/clamp terms (max 8 definitions)");
+            return;
+        }
+        if !contract_lin_expect(p, 44,
+                &"clamp takes three arguments") {
+            return;
+        }
+        let lo = contract_lin_subexpr(p);
+        if !p.ok {
+            return;
+        }
+        if !contract_lin_expect(p, 44,
+                &"clamp takes three arguments") {
+            return;
+        }
+        let hi = contract_lin_subexpr(p);
+        if !p.ok {
+            return;
+        }
+        if !contract_lin_expect(p, 41,
+                &"missing closing parenthesis after clamp") {
+            return;
+        }
+        let inner_at = contract_lin_minmax_def(
+            p, &"max", &a, &lo);
+        var inner_coeffs: List<Int> = [];
+        var ci = 0;
+        while ci < p.vars.len() {
+            inner_coeffs.push(
+                if ci == inner_at { 1 } else { 0 });
+            ci = ci + 1;
+        }
+        let inner = ContractLinExpr {
+            coeffs: inner_coeffs, constant: 0
+        };
+        aux_at = contract_lin_minmax_def(
+            p, &"min", &inner, &hi);
+        already_pushed = true;
+    } else if name == "abs" {
         if !contract_lin_expect(p, 41,
                 &"missing closing parenthesis after abs") {
             return;
@@ -1077,9 +1163,11 @@ fn contract_lin_function_term(p: &mut ContractLinParser,
     if !p.ok {
         return;
     }
-    p.defs.push(ContractLinDef {
-        first: first, second: second
-    });
+    if !already_pushed {
+        p.defs.push(ContractLinDef {
+            first: first, second: second
+        });
+    }
     contract_lin_skip(p);
     if p.at < p.text.len()
             && p.text.byte_at(p.at) == 42 {
@@ -1164,7 +1252,7 @@ fn contract_lin_term(p: &mut ContractLinParser,
         // abs/min/max followed by '(' are functions; the
         // bare names remain ordinary variables.
         if name == "abs" || name == "min"
-                || name == "max" {
+                || name == "max" || name == "clamp" {
             let saved_at = p.at;
             contract_lin_skip(p);
             if p.at < p.text.len()
@@ -1687,6 +1775,503 @@ fn contract_lin_refute_defs(
     }
     return 0 - 1;
 }
+// ---------- closure batch 15: boolean formulas ----------
+//
+// Hypotheses and the goal may be boolean formulas over
+// linear clauses: `&&`, `||`, `!(...)`, parentheses and
+// `=>` (implication), e.g. hypothesis
+// "x > 0 || x < 0" with goal "abs(x) >= 1", or goal
+// "x >= 0 && x <= 10". A formula is converted to
+// disjunctive normal form (a list of conjunctions of
+// literals, a literal being a clause or its negation);
+// proving branches over every hypothesis conjunction and
+// every conjunction of the negated goal, so the verdict
+// stays sound: "proven" still means every integer
+// assignment satisfying the hypotheses satisfies the
+// goal. Caps (invalid, never silently proven): at most
+// 32 DNF branches per formula, 32 literals per branch,
+// 64 hypothesis/goal branch combinations per proof.
+// clamp(expr, lo, hi) terms are also accepted wherever
+// abs/min/max are (defined as min(max(expr, lo), hi),
+// counting as two abs/min/max definitions).
+
+struct ContractLinLiteral {
+    text: String,
+    negated: Bool
+}
+struct ContractLinFormula {
+    ok: Bool,
+    error: String,
+    branches: List<List<ContractLinLiteral>>
+}
+struct ContractLinFormulaParser {
+    text: String,
+    at: Int,
+    ok: Bool,
+    error: String
+}
+fn contract_lin_formula_error(
+        message: &String) -> ContractLinFormula {
+    return ContractLinFormula {
+        ok: false, error: contract_copy(message),
+        branches: []
+    };
+}
+fn contract_lin_clone_literal(
+        lit: &ContractLinLiteral) -> ContractLinLiteral {
+    return ContractLinLiteral {
+        text: contract_copy(&lit.text),
+        negated: lit.negated
+    };
+}
+fn contract_lin_clone_branch(
+        branch: &List<ContractLinLiteral>)
+        -> List<ContractLinLiteral> {
+    var out: List<ContractLinLiteral> = [];
+    var i = 0;
+    while i < branch.len() {
+        out.push(contract_lin_clone_literal(&branch[i]));
+        i = i + 1;
+    }
+    return out;
+}
+fn contract_lin_clone_branches(
+        branches: &List<List<ContractLinLiteral>>)
+        -> List<List<ContractLinLiteral>> {
+    var out: List<List<ContractLinLiteral>> = [];
+    var i = 0;
+    while i < branches.len() {
+        out.push(contract_lin_clone_branch(&branches[i]));
+        i = i + 1;
+    }
+    return out;
+}
+// Check DNF caps; "" when within them.
+fn contract_lin_formula_caps(
+        branches: &List<List<ContractLinLiteral>>)
+        -> String {
+    if branches.len() > 32 {
+        return "formula too large (max 32 branches)";
+    }
+    var i = 0;
+    while i < branches.len() {
+        if branches[i].len() > 32 {
+            return "formula too large (max 32 literals"
+                + " per branch)";
+        }
+        i = i + 1;
+    }
+    return "";
+}
+fn contract_lin_formula_or(
+        a: &ContractLinFormula,
+        b: &ContractLinFormula) -> ContractLinFormula {
+    if !a.ok {
+        return ContractLinFormula {
+            ok: false, error: contract_copy(&a.error),
+            branches: []
+        };
+    }
+    if !b.ok {
+        return ContractLinFormula {
+            ok: false, error: contract_copy(&b.error),
+            branches: []
+        };
+    }
+    var branches = contract_lin_clone_branches(
+        &a.branches);
+    var i = 0;
+    while i < b.branches.len() {
+        branches.push(contract_lin_clone_branch(
+            &b.branches[i]));
+        i = i + 1;
+    }
+    let cap = contract_lin_formula_caps(&branches);
+    if cap.len() > 0 {
+        return contract_lin_formula_error(&cap);
+    }
+    return ContractLinFormula {
+        ok: true, error: "", branches: branches
+    };
+}
+fn contract_lin_formula_and(
+        a: &ContractLinFormula,
+        b: &ContractLinFormula) -> ContractLinFormula {
+    if !a.ok {
+        return ContractLinFormula {
+            ok: false, error: contract_copy(&a.error),
+            branches: []
+        };
+    }
+    if !b.ok {
+        return ContractLinFormula {
+            ok: false, error: contract_copy(&b.error),
+            branches: []
+        };
+    }
+    var branches: List<List<ContractLinLiteral>> = [];
+    var i = 0;
+    while i < a.branches.len() {
+        var j = 0;
+        while j < b.branches.len() {
+            var branch = contract_lin_clone_branch(
+                &a.branches[i]);
+            var k = 0;
+            while k < b.branches[j].len() {
+                branch.push(contract_lin_clone_literal(
+                    &b.branches[j][k]));
+                k = k + 1;
+            }
+            branches.push(branch);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let cap = contract_lin_formula_caps(&branches);
+    if cap.len() > 0 {
+        return contract_lin_formula_error(&cap);
+    }
+    return ContractLinFormula {
+        ok: true, error: "", branches: branches
+    };
+}
+// Negation of a DNF formula, again in DNF: choose one
+// literal from each conjunction and negate it.
+fn contract_lin_formula_not(
+        a: &ContractLinFormula) -> ContractLinFormula {
+    if !a.ok {
+        return ContractLinFormula {
+            ok: false, error: contract_copy(&a.error),
+            branches: []
+        };
+    }
+    var branches: List<List<ContractLinLiteral>> = [];
+    var empty: List<ContractLinLiteral> = [];
+    branches.push(empty);
+    var i = 0;
+    while i < a.branches.len() {
+        var next: List<List<ContractLinLiteral>> = [];
+        var j = 0;
+        while j < branches.len() {
+            var k = 0;
+            while k < a.branches[i].len() {
+                var branch = contract_lin_clone_branch(
+                    &branches[j]);
+                var lit = contract_lin_clone_literal(
+                    &a.branches[i][k]);
+                lit.negated = !lit.negated;
+                branch.push(lit);
+                next.push(branch);
+                k = k + 1;
+            }
+            j = j + 1;
+        }
+        branches = next;
+        let cap = contract_lin_formula_caps(&branches);
+        if cap.len() > 0 {
+            return contract_lin_formula_error(&cap);
+        }
+        i = i + 1;
+    }
+    return ContractLinFormula {
+        ok: true, error: "", branches: branches
+    };
+}
+fn contract_lin_formula_skip(
+        p: &mut ContractLinFormulaParser) -> Unit {
+    while p.at < p.text.len() {
+        let b = p.text.byte_at(p.at);
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            p.at = p.at + 1;
+        } else {
+            return;
+        }
+    }
+}
+fn contract_lin_formula_fail(
+        p: &mut ContractLinFormulaParser,
+        message: &String) -> Unit {
+    if p.ok {
+        p.ok = false;
+        p.error = contract_copy(message);
+    }
+}
+// Two-byte operator at the cursor (after whitespace)?
+fn contract_lin_formula_op(
+        p: &mut ContractLinFormulaParser,
+        first: Int, second: Int) -> Bool {
+    contract_lin_formula_skip(p);
+    return p.at + 1 < p.text.len()
+        && p.text.byte_at(p.at) == first
+        && p.text.byte_at(p.at + 1) == second;
+}
+// One clause literal: text up to a top-level &&, ||, =>
+// or an unmatched ')'. Parentheses inside the clause
+// (abs(...), grouped terms) are tracked by depth.
+fn contract_lin_formula_clause(
+        p: &mut ContractLinFormulaParser)
+        -> ContractLinFormula {
+    contract_lin_formula_skip(p);
+    let start = p.at;
+    var depth = 0;
+    while p.at < p.text.len() {
+        let b = p.text.byte_at(p.at);
+        if b == 40 {
+            depth = depth + 1;
+        } else if b == 41 {
+            if depth == 0 {
+                break;
+            }
+            depth = depth - 1;
+        } else if depth == 0 && p.at + 1 < p.text.len() {
+            let next = p.text.byte_at(p.at + 1);
+            if (b == 38 && next == 38)
+                    || (b == 124 && next == 124)
+                    || (b == 61 && next == 62) {
+                break;
+            }
+        }
+        p.at = p.at + 1;
+    }
+    if depth != 0 {
+        contract_lin_formula_fail(p,
+            &"unbalanced parenthesis in formula");
+        return contract_lin_formula_error(&p.error);
+    }
+    let text = p.text.slice(start, p.at);
+    if contract_is_blank(&text) {
+        contract_lin_formula_fail(p,
+            &"expected a clause in formula");
+        return contract_lin_formula_error(&p.error);
+    }
+    var branch: List<ContractLinLiteral> = [];
+    branch.push(ContractLinLiteral {
+        text: text, negated: false
+    });
+    var branches: List<List<ContractLinLiteral>> = [];
+    branches.push(branch);
+    return ContractLinFormula {
+        ok: true, error: "", branches: branches
+    };
+}
+// Is the '(' at the cursor a parenthesised formula (its
+// matching ')' is followed by &&, ||, =>, ')' or the
+// end) rather than a clause starting with a grouped
+// term such as "(x + 1) > 0"?
+fn contract_lin_formula_paren_is_formula(
+        p: &mut ContractLinFormulaParser) -> Bool {
+    var depth = 0;
+    var at = p.at;
+    while at < p.text.len() {
+        let b = p.text.byte_at(at);
+        if b == 40 {
+            depth = depth + 1;
+        } else if b == 41 {
+            depth = depth - 1;
+            if depth == 0 {
+                var after = at + 1;
+                while after < p.text.len() {
+                    let c = p.text.byte_at(after);
+                    if c == 32 || c == 9 || c == 10
+                            || c == 13 {
+                        after = after + 1;
+                    } else {
+                        break;
+                    }
+                }
+                if after >= p.text.len() {
+                    return true;
+                }
+                let c = p.text.byte_at(after);
+                if c == 41 {
+                    return true;
+                }
+                if after + 1 < p.text.len() {
+                    let d = p.text.byte_at(after + 1);
+                    return (c == 38 && d == 38)
+                        || (c == 124 && d == 124)
+                        || (c == 61 && d == 62);
+                }
+                return false;
+            }
+        }
+        at = at + 1;
+    }
+    return false;
+}
+fn contract_lin_formula_unary(
+        p: &mut ContractLinFormulaParser)
+        -> ContractLinFormula {
+    contract_lin_formula_skip(p);
+    if p.at < p.text.len()
+            && p.text.byte_at(p.at) == 33
+            && (p.at + 1 >= p.text.len()
+                || p.text.byte_at(p.at + 1) != 61) {
+        p.at = p.at + 1;
+        let inner = contract_lin_formula_unary(p);
+        if !p.ok {
+            return contract_lin_formula_error(&p.error);
+        }
+        return contract_lin_formula_not(&inner);
+    }
+    if p.at < p.text.len()
+            && p.text.byte_at(p.at) == 40
+            && contract_lin_formula_paren_is_formula(p) {
+        p.at = p.at + 1;
+        let inner = contract_lin_formula_impl(p);
+        if !p.ok {
+            return contract_lin_formula_error(&p.error);
+        }
+        contract_lin_formula_skip(p);
+        if p.at >= p.text.len()
+                || p.text.byte_at(p.at) != 41 {
+            contract_lin_formula_fail(p,
+                &"missing closing parenthesis in formula");
+            return contract_lin_formula_error(&p.error);
+        }
+        p.at = p.at + 1;
+        return inner;
+    }
+    return contract_lin_formula_clause(p);
+}
+fn contract_lin_formula_and_parse(
+        p: &mut ContractLinFormulaParser)
+        -> ContractLinFormula {
+    var left = contract_lin_formula_unary(p);
+    while p.ok && contract_lin_formula_op(p, 38, 38) {
+        p.at = p.at + 2;
+        let right = contract_lin_formula_unary(p);
+        if !p.ok {
+            return contract_lin_formula_error(&p.error);
+        }
+        let combined = contract_lin_formula_and(&left, &right);
+        left = combined;
+        if !left.ok {
+            contract_lin_formula_fail(p, &left.error);
+        }
+    }
+    return left;
+}
+fn contract_lin_formula_or_parse(
+        p: &mut ContractLinFormulaParser)
+        -> ContractLinFormula {
+    var left = contract_lin_formula_and_parse(p);
+    while p.ok && contract_lin_formula_op(p, 124, 124) {
+        p.at = p.at + 2;
+        let right = contract_lin_formula_and_parse(p);
+        if !p.ok {
+            return contract_lin_formula_error(&p.error);
+        }
+        let combined = contract_lin_formula_or(&left, &right);
+        left = combined;
+        if !left.ok {
+            contract_lin_formula_fail(p, &left.error);
+        }
+    }
+    return left;
+}
+// formula := or ("=>" formula)?   (right-associative)
+fn contract_lin_formula_impl(
+        p: &mut ContractLinFormulaParser)
+        -> ContractLinFormula {
+    let left = contract_lin_formula_or_parse(p);
+    if !p.ok {
+        return contract_lin_formula_error(&p.error);
+    }
+    if contract_lin_formula_op(p, 61, 62) {
+        p.at = p.at + 2;
+        let right = contract_lin_formula_impl(p);
+        if !p.ok {
+            return contract_lin_formula_error(&p.error);
+        }
+        return contract_lin_formula_or(
+            &contract_lin_formula_not(&left), &right);
+    }
+    return left;
+}
+fn contract_lin_parse_formula(
+        text: &String) -> ContractLinFormula {
+    var p = ContractLinFormulaParser {
+        text: contract_copy(text), at: 0,
+        ok: true, error: ""
+    };
+    let formula = contract_lin_formula_impl(&mut p);
+    if !p.ok {
+        return contract_lin_formula_error(&p.error);
+    }
+    contract_lin_formula_skip(&mut p);
+    if p.at != p.text.len() {
+        return contract_lin_formula_error(
+            &"trailing text after formula");
+    }
+    return formula;
+}
+// A parsed literal as a clause, applying its polarity:
+// negating <= gives the complementary <=, negating ==
+// gives != and negating != gives ==.
+fn contract_lin_literal_clause(
+        clause: &ContractLinClause, negated: Bool)
+        -> ContractLinClause {
+    if !negated {
+        return contract_lin_clone_clause(clause);
+    }
+    if clause.kind == 0 {
+        return contract_lin_negated(clause, 0 - 1);
+    }
+    var out = contract_lin_clone_clause(clause);
+    out.kind = if clause.kind == 1 { 2 } else { 1 };
+    return out;
+}
+
+// Shared variable/definition state while resolving the
+// literals of one proof, with a cache so a repeated
+// literal (e.g. in several DNF branches) parses once and
+// its abs/min/max/clamp definitions are shared.
+struct ContractLinProveState {
+    vars: List<String>,
+    defs: List<ContractLinDef>,
+    cache_texts: List<String>,
+    cache_negated: List<Bool>,
+    cache_clauses: List<ContractLinClause>,
+    error: String
+}
+fn contract_lin_resolve_literal(
+        state: &mut ContractLinProveState,
+        lit: &ContractLinLiteral) -> ContractLinClause {
+    var i = 0;
+    while i < state.cache_texts.len() {
+        if &state.cache_texts[i] == &lit.text
+                && state.cache_negated[i] == lit.negated {
+            return contract_lin_clone_clause(
+                &state.cache_clauses[i]);
+        }
+        i = i + 1;
+    }
+    let parsed = contract_lin_parse(&lit.text,
+        &state.vars);
+    if !parsed.ok {
+        if state.error.len() == 0 {
+            state.error = contract_copy(&parsed.error);
+        }
+        return ContractLinClause {
+            kind: 0, coeffs: [], rhs: 0
+        };
+    }
+    var d = 0;
+    while d < parsed.defs.len() {
+        state.defs.push(contract_lin_clone_defs(
+            &[parsed.defs[d]])[0]);
+        d = d + 1;
+    }
+    let clause = contract_lin_literal_clause(
+        &parsed.clause, lit.negated);
+    state.vars = parsed.vars;
+    state.cache_texts.push(contract_copy(&lit.text));
+    state.cache_negated.push(lit.negated);
+    state.cache_clauses.push(
+        contract_lin_clone_clause(&clause));
+    return clause;
+}
 fn contract_prove_linear(hypotheses: &List<String>,
                          goal: &String) -> ContractProof {
     if hypotheses.len() > 32 {
@@ -1697,104 +2282,229 @@ fn contract_prove_linear(hypotheses: &List<String>,
             hypotheses: hypotheses.len()
         };
     }
-    var vars: List<String> = [];
-    var clauses: List<ContractLinClause> = [];
-    var defs: List<ContractLinDef> = [];
+    var state = ContractLinProveState {
+        vars: [], defs: [], cache_texts: [],
+        cache_negated: [], cache_clauses: [], error: ""
+    };
+    // Hypothesis conjunctions: the cross product of the
+    // DNF branches of every hypothesis formula.
+    var hyp_branches: List<List<ContractLinClause>> = [];
+    var empty_branch: List<ContractLinClause> = [];
+    hyp_branches.push(empty_branch);
     var i = 0;
     while i < hypotheses.len() {
-        let parsed = contract_lin_parse(
-            &hypotheses[i], &vars);
-        if !parsed.ok {
+        let formula = contract_lin_parse_formula(
+            &hypotheses[i]);
+        if !formula.ok {
             return ContractProof {
                 status: CONTRACT_PROOF_INVALID,
                 reason: "hypothesis " + to_string(i + 1)
-                    + ": " + contract_copy(&parsed.error),
-                variables: parsed.vars.len(),
+                    + ": " + contract_copy(&formula.error),
+                variables: state.vars.len(),
                 hypotheses: hypotheses.len()
             };
         }
-        clauses.push(contract_lin_clone_clause(
-            &parsed.clause));
-        var d = 0;
-        while d < parsed.defs.len() {
-            defs.push(contract_lin_clone_defs(
-                &[parsed.defs[d]])[0]);
-            d = d + 1;
+        var next: List<List<ContractLinClause>> = [];
+        var a = 0;
+        while a < hyp_branches.len() {
+            var b = 0;
+            while b < formula.branches.len() {
+                var branch: List<ContractLinClause> = [];
+                var k = 0;
+                while k < hyp_branches[a].len() {
+                    branch.push(contract_lin_clone_clause(
+                        &hyp_branches[a][k]));
+                    k = k + 1;
+                }
+                k = 0;
+                while k < formula.branches[b].len() {
+                    branch.push(
+                        contract_lin_resolve_literal(
+                            &mut state,
+                            &formula.branches[b][k]));
+                    k = k + 1;
+                }
+                next.push(branch);
+                b = b + 1;
+            }
+            a = a + 1;
         }
-        vars = parsed.vars;
+        if state.error.len() > 0 {
+            return ContractProof {
+                status: CONTRACT_PROOF_INVALID,
+                reason: "hypothesis " + to_string(i + 1)
+                    + ": " + contract_copy(&state.error),
+                variables: state.vars.len(),
+                hypotheses: hypotheses.len()
+            };
+        }
+        if next.len() > 32 {
+            return ContractProof {
+                status: CONTRACT_PROOF_INVALID,
+                reason: "formula too large (max 32"
+                    + " hypothesis branches)",
+                variables: state.vars.len(),
+                hypotheses: hypotheses.len()
+            };
+        }
+        hyp_branches = next;
         i = i + 1;
     }
-    let parsed_goal = contract_lin_parse(goal, &vars);
-    if !parsed_goal.ok {
+    let goal_formula = contract_lin_parse_formula(goal);
+    if !goal_formula.ok {
         return ContractProof {
             status: CONTRACT_PROOF_INVALID,
             reason: "goal: "
-                + contract_copy(&parsed_goal.error),
-            variables: parsed_goal.vars.len(),
+                + contract_copy(&goal_formula.error),
+            variables: state.vars.len(),
             hypotheses: hypotheses.len()
         };
     }
-    let target = contract_lin_clone_clause(
-        &parsed_goal.clause);
-    var gd = 0;
-    while gd < parsed_goal.defs.len() {
-        defs.push(contract_lin_clone_defs(
-            &[parsed_goal.defs[gd]])[0]);
-        gd = gd + 1;
-    }
-    if defs.len() > 8 {
+    // Refutations to attempt: every conjunction of the
+    // negated goal, expanded to <= clauses (an == literal
+    // is two <= clauses; a != literal branches).
+    let negated_goal = contract_lin_formula_not(
+        &goal_formula);
+    if !negated_goal.ok {
         return ContractProof {
             status: CONTRACT_PROOF_INVALID,
-            reason: "too many abs/min/max terms (max 8)",
-            variables: parsed_goal.vars.len(),
+            reason: "goal: "
+                + contract_copy(&negated_goal.error),
+            variables: state.vars.len(),
             hypotheses: hypotheses.len()
         };
     }
-    vars = parsed_goal.vars;
-    let nvars = vars.len();
-    // Refutations to attempt: each is a list of <= clauses
-    // whose infeasibility with the hypotheses proves the
-    // goal (== needs both directions; != needs either).
     var attempts: List<List<ContractLinClause>> = [];
-    if target.kind == 0 {
-        var one: List<ContractLinClause> = [];
-        one.push(contract_lin_negated(&target, 0 - 1));
-        attempts.push(one);
-    } else if target.kind == 1 {
-        var first: List<ContractLinClause> = [];
-        first.push(contract_lin_negated(&target, 0 - 1));
-        attempts.push(first);
-        var second: List<ContractLinClause> = [];
-        var over = contract_lin_clone_clause(&target);
-        over.kind = 0;
-        over.rhs = target.rhs - 1;
-        second.push(over);
-        attempts.push(second);
-    } else {
-        var below: List<ContractLinClause> = [];
-        var equal: List<ContractLinClause> = [];
-        var as_le = contract_lin_clone_clause(&target);
-        as_le.kind = 0;
-        equal.push(as_le);
-        equal.push(contract_lin_negated(&target, 0));
-        below.push(contract_lin_clone_clause(&equal[0]));
-        below.push(contract_lin_clone_clause(&equal[1]));
-        attempts.push(below);
-    }
-    var proven_count = 0;
-    var undecided = false;
-    i = 0;
-    while i < attempts.len() {
-        let outcome = contract_lin_refute_defs(
-            &defs, 0, &clauses, &attempts[i], nvars);
-        if outcome == 1 {
-            proven_count = proven_count + 1;
-        } else if outcome < 0 {
-            undecided = true;
+    var g = 0;
+    while g < negated_goal.branches.len() {
+        var expanded: List<List<ContractLinClause>> = [];
+        var seed: List<ContractLinClause> = [];
+        expanded.push(seed);
+        var k = 0;
+        while k < negated_goal.branches[g].len() {
+            let clause = contract_lin_resolve_literal(
+                &mut state, &negated_goal.branches[g][k]);
+            var next: List<List<ContractLinClause>> = [];
+            var a = 0;
+            while a < expanded.len() {
+                if clause.kind == 2 {
+                    var below: List<ContractLinClause> = [];
+                    var above: List<ContractLinClause> = [];
+                    var m = 0;
+                    while m < expanded[a].len() {
+                        below.push(
+                            contract_lin_clone_clause(
+                                &expanded[a][m]));
+                        above.push(
+                            contract_lin_clone_clause(
+                                &expanded[a][m]));
+                        m = m + 1;
+                    }
+                    var under = contract_lin_clone_clause(
+                        &clause);
+                    under.kind = 0;
+                    under.rhs = clause.rhs - 1;
+                    below.push(under);
+                    above.push(contract_lin_negated(
+                        &clause, 0 - 1));
+                    next.push(below);
+                    next.push(above);
+                } else {
+                    var branch: List<ContractLinClause> = [];
+                    var m = 0;
+                    while m < expanded[a].len() {
+                        branch.push(
+                            contract_lin_clone_clause(
+                                &expanded[a][m]));
+                        m = m + 1;
+                    }
+                    var as_le = contract_lin_clone_clause(
+                        &clause);
+                    as_le.kind = 0;
+                    branch.push(as_le);
+                    if clause.kind == 1 {
+                        branch.push(
+                            contract_lin_negated(
+                                &clause, 0));
+                    }
+                    next.push(branch);
+                }
+                a = a + 1;
+            }
+            expanded = next;
+            if expanded.len() > 32 {
+                return ContractProof {
+                    status: CONTRACT_PROOF_INVALID,
+                    reason: "formula too large (max 32"
+                        + " goal branches)",
+                    variables: state.vars.len(),
+                    hypotheses: hypotheses.len()
+                };
+            }
+            k = k + 1;
         }
-        i = i + 1;
+        var a = 0;
+        while a < expanded.len() {
+            var branch: List<ContractLinClause> = [];
+            var m = 0;
+            while m < expanded[a].len() {
+                branch.push(contract_lin_clone_clause(
+                    &expanded[a][m]));
+                m = m + 1;
+            }
+            attempts.push(branch);
+            a = a + 1;
+        }
+        g = g + 1;
     }
-    if proven_count == attempts.len() {
+    if state.error.len() > 0 {
+        return ContractProof {
+            status: CONTRACT_PROOF_INVALID,
+            reason: "goal: " + contract_copy(&state.error),
+            variables: state.vars.len(),
+            hypotheses: hypotheses.len()
+        };
+    }
+    if state.defs.len() > 8 {
+        return ContractProof {
+            status: CONTRACT_PROOF_INVALID,
+            reason: "too many abs/min/max/clamp terms"
+                + " (max 8 definitions)",
+            variables: state.vars.len(),
+            hypotheses: hypotheses.len()
+        };
+    }
+    if hyp_branches.len() * attempts.len() > 64 {
+        return ContractProof {
+            status: CONTRACT_PROOF_INVALID,
+            reason: "formula too large (max 64 branch"
+                + " combinations)",
+            variables: state.vars.len(),
+            hypotheses: hypotheses.len()
+        };
+    }
+    let nvars = state.vars.len();
+    var proven_count = 0;
+    var total = 0;
+    var undecided = false;
+    var h = 0;
+    while h < hyp_branches.len() {
+        i = 0;
+        while i < attempts.len() {
+            total = total + 1;
+            let outcome = contract_lin_refute_defs(
+                &state.defs, 0, &hyp_branches[h],
+                &attempts[i], nvars);
+            if outcome == 1 {
+                proven_count = proven_count + 1;
+            } else if outcome < 0 {
+                undecided = true;
+            }
+            i = i + 1;
+        }
+        h = h + 1;
+    }
+    if proven_count == total {
         return ContractProof {
             status: CONTRACT_PROOF_PROVEN,
             reason: "hypotheses imply the goal for every integer assignment (Fourier-Motzkin)",

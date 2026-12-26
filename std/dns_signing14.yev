@@ -810,3 +810,665 @@ fn dns14_ksk_rollover(published_at: Int,
         remove_old_at: retire + dnskey_ttl
     };
 }
+
+// ---------- closure16: NSEC3 generation (RFC 5155) ----------
+// The header named NSEC3 signing as not claimed; the
+// validator already verified it. Generation now closes:
+// IH(0)=H(owner_wire || salt), IH(k)=H(IH(k-1) || salt),
+// H = SHA-1 (algorithm 1), owner in canonical wire form
+// (lowercase, RFC 4034 6.1). Iterations capped at 1000
+// (RFC 9276 guidance: 0 recommended, large values are a
+// DoS vector); salt at most 255 bytes (length field).
+fn dns16_nsec3_hash(owner_wire: &String, salt: &String,
+                    iterations: Int) -> String {
+    if owner_wire.len() == 0 || iterations < 0
+        || iterations > 1000 || salt.len() > 255 {
+        return "";
+    }
+    var canonical = "";
+    var i = 0;
+    while i < owner_wire.len() {
+        var b = owner_wire.byte_at(i);
+        if b >= 65 && b <= 90 {
+            b = b + 32;
+        }
+        var one: List<Int> = [];
+        one.push(b);
+        canonical = canonical + crypto_string_of(&one);
+        i = i + 1;
+    }
+    var hash = crypto_string_of(
+        &sha1_digest(&(canonical + salt)));
+    var k = 0;
+    while k < iterations {
+        hash = crypto_string_of(&sha1_digest(&(hash + salt)));
+        k = k + 1;
+    }
+    return hash;
+}
+// Base32hex (RFC 4648 7, alphabet 0-9A-V, no padding) --
+// the owner-name encoding of hashed NSEC3 owners.
+fn dns16_base32hex_encode(data: &String) -> String {
+    let alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUV";
+    var out = "";
+    var acc = 0;
+    var bits = 0;
+    var i = 0;
+    while i < data.len() {
+        acc = (acc << 8) | data.byte_at(i);
+        bits = bits + 8;
+        while bits >= 5 {
+            bits = bits - 5;
+            let idx = (acc >> bits) & 31;
+            out = out + alphabet.slice(idx, idx + 1);
+        }
+        acc = acc & ((1 << bits) - 1);
+        i = i + 1;
+    }
+    if bits > 0 {
+        let idx = (acc << (5 - bits)) & 31;
+        out = out + alphabet.slice(idx, idx + 1);
+    }
+    return out;
+}
+fn dns16_chr(b: Int) -> String {
+    var out: List<Int> = [];
+    out.push(b & 255);
+    return crypto_string_of(&out);
+}
+// NSEC3PARAM RDATA (RFC 5155 4.2): algorithm, flags
+// (bit 0 = Opt-Out), iterations u16, salt length, salt.
+fn dns16_nsec3param_rdata(salt: &String, iterations: Int,
+                          opt_out: Bool) -> String {
+    if iterations < 0 || iterations > 1000
+        || salt.len() > 255 {
+        return "";
+    }
+    var flags = 0;
+    if opt_out {
+        flags = 1;
+    }
+    return dns16_chr(1) + dns16_chr(flags)
+        + dns_u16be(iterations)
+        + dns16_chr(salt.len()) + salt;
+}
+// NSEC3 RDATA (RFC 5155 3.2): same head, then next hashed
+// owner (length + hash) and the type bitmap verbatim.
+fn dns16_nsec3_rdata(next_hash: &String,
+                     bitmap: &String, salt: &String,
+                     iterations: Int,
+                     opt_out: Bool) -> String {
+    if next_hash.len() == 0 || next_hash.len() > 255 {
+        return "";
+    }
+    let head = dns16_nsec3param_rdata(salt, iterations,
+                                      opt_out);
+    if head.len() == 0 {
+        return "";
+    }
+    return head + dns16_chr(next_hash.len())
+        + next_hash + bitmap;
+}
+
+// ---------- closure17: ECDSA / RSA private-key
+// zone signing (RFC 6605 alg 13, RFC 5702 alg 8) ----
+// The header named RSA/ECDSA private-key signing as
+// not claimed. Both primitives already existed in
+// std/crypto.yev (RFC 6979 ECDSA P-256 signing, RSA
+// PKCS#1 v1.5 CRT signing with verify-before-release);
+// this closes the DNSSEC binding, additions only:
+//   * alg 13 ECDSAP256SHA256: key from a caller
+//     32-byte private scalar (rejected outside
+//     [1, n-1], never reduced), DNSKEY public key is
+//     X||Y (64 bytes, RFC 6605 4), RRSIG signature is
+//     r||s fixed-width 32+32 (RFC 6605 5), low-s as
+//     the crypto layer normalises.
+//   * alg 8 RSASHA256: key from caller CRT components
+//     (modulus >= 2048 bits, the crypto floor), DNSKEY
+//     public key in RFC 3110 form (exponent-length
+//     byte -- or 0 + u16 for long exponents -- then
+//     exponent, then modulus), RRSIG signature is the
+//     PKCS#1 v1.5 block over SHA-256 of the signed
+//     data (RFC 5702).
+// Both sign through the same canonical signed-data
+// reconstruction the Ed25519 signer and the validator
+// share, with the same RRset discipline (one owner /
+// type / class / TTL, owner inside the zone, validity
+// window ordered). Private material is held only in
+// the key structs and never emitted in any record.
+// Still named: GSS-API stack for TKEY (token framing
+// in dns_update15 closure17; no Kerberos stack), a
+// live transport loop around root recursion (caller
+// owns sockets; retry schedule in dns_root15
+// closure17), alg 14/16 (P-384 / Ed448) signing --
+// no P-384/Ed448 primitive exists in std/crypto.yev.
+
+const DNS17_ALG_RSASHA256: Int = 8;
+const DNS17_ALG_ECDSAP256SHA256: Int = 13;
+
+// Shared signed-data builder for the closure17
+// signers: validates the RRset exactly as
+// dns14_rrsig_sign does and returns the RRSIG head,
+// the canonical signed data, and the pinned owner.
+// Empty strings on any refusal.
+struct Dns17SignedData {
+    ok: Bool,
+    head: String,
+    signed_data: String,
+    owner_wire: String
+}
+fn dns17_signed_bad() -> Dns17SignedData {
+    return Dns17SignedData {
+        ok: false, head: "", signed_data: "",
+        owner_wire: ""
+    };
+}
+fn dns17_signed_data(rrset: &List<DnsRawRecord>,
+        zone_wire: &String, algorithm: Int,
+        key_tag: Int, inception: Int,
+        expiration: Int, placeholder_len: Int)
+        -> Dns17SignedData {
+    if rrset.len() == 0 || placeholder_len <= 0
+        || dns_serial_diff(expiration, inception) <= 0 {
+        return dns17_signed_bad();
+    }
+    let owner_wire = dns_copy_str(&rrset[0].name_wire);
+    if owner_wire.len() == 0
+        || !dns_wire_is_subdomain(&owner_wire,
+                                  zone_wire) {
+        return dns17_signed_bad();
+    }
+    var i = 0;
+    while i < rrset.len() {
+        if &rrset[i].name_wire != &owner_wire
+            || rrset[i].rtype != rrset[0].rtype
+            || rrset[i].rclass != rrset[0].rclass
+            || rrset[i].ttl != rrset[0].ttl
+            || rrset[i].rdata_canonical.len() == 0 {
+            return dns17_signed_bad();
+        }
+        i = i + 1;
+    }
+    let head = dns_u16be(rrset[0].rtype)
+        + byte_string(algorithm)
+        + byte_string(dns14_rrsig_labels(&owner_wire))
+        + dns14_u32be(rrset[0].ttl)
+        + dns14_u32be(expiration)
+        + dns14_u32be(inception)
+        + dns_u16be(key_tag);
+    var placeholder_sig = "";
+    i = 0;
+    while i < placeholder_len {
+        placeholder_sig += byte_string(0);
+        i = i + 1;
+    }
+    let placeholder = dns_make_record(&rrset[0].name,
+        DNS_TYPE_RRSIG, rrset[0].ttl,
+        &(head + dns_copy_str(zone_wire)
+            + placeholder_sig));
+    if placeholder.rdata_canonical.len() == 0 {
+        return dns17_signed_bad();
+    }
+    var pinned = dns_clone_raw_record(&placeholder);
+    pinned.name_wire = dns_copy_str(&owner_wire);
+    let signed_data = dns_signed_data(rrset, &pinned);
+    if signed_data.len() == 0 {
+        return dns17_signed_bad();
+    }
+    return Dns17SignedData {
+        ok: true, head: head,
+        signed_data: signed_data,
+        owner_wire: owner_wire
+    };
+}
+fn dns17_rrsig_record(rrset: &List<DnsRawRecord>,
+        zone_wire: &String,
+        data: &Dns17SignedData,
+        signature: &String) -> DnsRawRecord {
+    var out = dns_make_record(&rrset[0].name,
+        DNS_TYPE_RRSIG, rrset[0].ttl,
+        &(dns_copy_str(&data.head)
+            + dns_copy_str(zone_wire) + signature));
+    out.name_wire = dns_copy_str(&data.owner_wire);
+    if out.rdata_canonical.len() == 0 {
+        return dns14_empty_record();
+    }
+    return out;
+}
+
+// ----- alg 13 ECDSAP256SHA256 -----
+
+struct Dns17EcdsaKey {
+    ok: Bool,
+    error: String,
+    zone: String,
+    zone_wire: String,
+    is_ksk: Bool,
+    flags: Int,
+    algorithm: Int,
+    key_tag: Int,
+    public_key: String,
+    // Private scalar bytes; never emitted.
+    private_key: String,
+    dnskey: DnsRawRecord
+}
+fn dns17_ecdsa_bad(error: &String) -> Dns17EcdsaKey {
+    return Dns17EcdsaKey {
+        ok: false, error: dns_copy_str(error), zone: "",
+        zone_wire: "", is_ksk: false, flags: 0,
+        algorithm: 0, key_tag: 0, public_key: "",
+        private_key: "", dnskey: dns14_empty_record()
+    };
+}
+fn dns17_ecdsa_key_from_private(zone: &String,
+        private_key: &String, is_ksk: Bool,
+        ttl: Int) -> Dns17EcdsaKey {
+    let zone_wire = dns_canonical_wire(zone);
+    if zone_wire.len() == 0 {
+        return dns17_ecdsa_bad(&"invalid zone name");
+    }
+    if ttl < 0 || ttl > 2147483647 {
+        return dns17_ecdsa_bad(&"invalid DNSKEY TTL");
+    }
+    let scalar = match p256_private_from_bytes(
+            &crypto_bytes_of(private_key)) {
+        Some(value) => value,
+        None => {
+            return dns17_ecdsa_bad(
+                &"P-256 private scalar outside [1, n-1]");
+        },
+    };
+    let uncompressed = match p256_public_key(&scalar) {
+        Some(bytes) => bytes,
+        None => {
+            return dns17_ecdsa_bad(
+                &"cannot derive P-256 public key");
+        },
+    };
+    if uncompressed.len() != 65
+        || uncompressed[0] != 4 {
+        return dns17_ecdsa_bad(
+            &"cannot derive P-256 public key");
+    }
+    // DNSKEY form is X||Y without the 0x04 prefix.
+    let public_key = crypto_string_of(
+        &crypto_slice(&uncompressed, 1, 64));
+    let flags = if is_ksk {
+        DNS14_FLAGS_KSK
+    } else {
+        DNS14_FLAGS_ZSK
+    };
+    let rdata = dns_u16be(flags) + byte_string(3)
+        + byte_string(DNS17_ALG_ECDSAP256SHA256)
+        + public_key;
+    let record = dns_make_record(zone, DNS_TYPE_DNSKEY,
+                                 ttl, &rdata);
+    if record.name_wire.len() == 0
+        || record.rdata_canonical.len() == 0 {
+        return dns17_ecdsa_bad(&"cannot build DNSKEY");
+    }
+    return Dns17EcdsaKey {
+        ok: true, error: "", zone: dns_copy_str(zone),
+        zone_wire: zone_wire, is_ksk: is_ksk,
+        flags: flags,
+        algorithm: DNS17_ALG_ECDSAP256SHA256,
+        key_tag: dns_key_tag(&rdata),
+        public_key: public_key,
+        private_key: dns_copy_str(private_key),
+        dnskey: record
+    };
+}
+fn dns17_ecdsa_rrsig_sign(rrset: &List<DnsRawRecord>,
+        key: &Dns17EcdsaKey, inception: Int,
+        expiration: Int) -> DnsRawRecord {
+    if !key.ok {
+        return dns14_empty_record();
+    }
+    let data = dns17_signed_data(rrset, &key.zone_wire,
+        key.algorithm, key.key_tag, inception,
+        expiration, 64);
+    if !data.ok {
+        return dns14_empty_record();
+    }
+    let scalar = match p256_private_from_bytes(
+            &crypto_bytes_of(&key.private_key)) {
+        Some(value) => value,
+        None => {
+            return dns14_empty_record();
+        },
+    };
+    let sig = match ecdsa_p256_sha256_sign(&scalar,
+            &crypto_bytes_of(&data.signed_data)) {
+        Some(value) => value,
+        None => {
+            return dns14_empty_record();
+        },
+    };
+    let r = match crypto_bn_to_bytes_be(&sig.r, 32) {
+        Some(bytes) => bytes,
+        None => {
+            return dns14_empty_record();
+        },
+    };
+    let s = match crypto_bn_to_bytes_be(&sig.s, 32) {
+        Some(bytes) => bytes,
+        None => {
+            return dns14_empty_record();
+        },
+    };
+    let signature = crypto_string_of(
+        &crypto_concat(&r, &s));
+    return dns17_rrsig_record(rrset, &key.zone_wire,
+                              &data, &signature);
+}
+
+// ----- alg 8 RSASHA256 -----
+
+struct Dns17RsaKey {
+    ok: Bool,
+    error: String,
+    zone: String,
+    zone_wire: String,
+    is_ksk: Bool,
+    flags: Int,
+    algorithm: Int,
+    key_tag: Int,
+    public_key: String,
+    // CRT components (byte strings); never emitted.
+    modulus: String,
+    public_exponent: String,
+    p: String,
+    q: String,
+    dp: String,
+    dq: String,
+    qinv: String,
+    dnskey: DnsRawRecord
+}
+fn dns17_rsa_bad(error: &String) -> Dns17RsaKey {
+    return Dns17RsaKey {
+        ok: false, error: dns_copy_str(error), zone: "",
+        zone_wire: "", is_ksk: false, flags: 0,
+        algorithm: 0, key_tag: 0, public_key: "",
+        modulus: "", public_exponent: "", p: "",
+        q: "", dp: "", dq: "", qinv: "",
+        dnskey: dns14_empty_record()
+    };
+}
+// RFC 3110 public-key encoding: exponent length in
+// one byte, or 0 followed by a u16 when the exponent
+// is 256+ bytes; then exponent, then modulus.
+fn dns17_rsa_public_key(exponent: &String,
+                        modulus: &String) -> String {
+    if exponent.len() == 0 || modulus.len() == 0
+        || exponent.len() > 65535 {
+        return "";
+    }
+    if exponent.len() < 256 {
+        return byte_string(exponent.len()) + exponent
+            + modulus;
+    }
+    return byte_string(0) + dns_u16be(exponent.len())
+        + exponent + modulus;
+}
+fn dns17_rsa_key_from_crt(zone: &String,
+        modulus: &String, public_exponent: &String,
+        p: &String, q: &String, dp: &String,
+        dq: &String, qinv: &String, is_ksk: Bool,
+        ttl: Int) -> Dns17RsaKey {
+    let zone_wire = dns_canonical_wire(zone);
+    if zone_wire.len() == 0 {
+        return dns17_rsa_bad(&"invalid zone name");
+    }
+    if ttl < 0 || ttl > 2147483647 {
+        return dns17_rsa_bad(&"invalid DNSKEY TTL");
+    }
+    let modulus_bn = crypto_bn_from_bytes_be(
+        &crypto_bytes_of(modulus));
+    if crypto_bn_bit_len(&modulus_bn) < 2048 {
+        return dns17_rsa_bad(
+            &"RSA modulus below 2048 bits");
+    }
+    if public_exponent.len() == 0 || p.len() == 0
+        || q.len() == 0 || dp.len() == 0
+        || dq.len() == 0 || qinv.len() == 0 {
+        return dns17_rsa_bad(&"missing CRT component");
+    }
+    // The modulus must actually be p*q; a mismatched
+    // key set is refused here, not at signing time.
+    let product = crypto_bn_mul(
+        &crypto_bn_from_bytes_be(&crypto_bytes_of(p)),
+        &crypto_bn_from_bytes_be(&crypto_bytes_of(q)));
+    if crypto_bn_cmp(&product, &modulus_bn) != 0 {
+        return dns17_rsa_bad(&"modulus is not p*q");
+    }
+    let public_key = dns17_rsa_public_key(
+        public_exponent, modulus);
+    if public_key.len() == 0 {
+        return dns17_rsa_bad(&"cannot encode RSA key");
+    }
+    let flags = if is_ksk {
+        DNS14_FLAGS_KSK
+    } else {
+        DNS14_FLAGS_ZSK
+    };
+    let rdata = dns_u16be(flags) + byte_string(3)
+        + byte_string(DNS17_ALG_RSASHA256)
+        + public_key;
+    let record = dns_make_record(zone, DNS_TYPE_DNSKEY,
+                                 ttl, &rdata);
+    if record.name_wire.len() == 0
+        || record.rdata_canonical.len() == 0 {
+        return dns17_rsa_bad(&"cannot build DNSKEY");
+    }
+    return Dns17RsaKey {
+        ok: true, error: "", zone: dns_copy_str(zone),
+        zone_wire: zone_wire, is_ksk: is_ksk,
+        flags: flags, algorithm: DNS17_ALG_RSASHA256,
+        key_tag: dns_key_tag(&rdata),
+        public_key: public_key,
+        modulus: dns_copy_str(modulus),
+        public_exponent: dns_copy_str(public_exponent),
+        p: dns_copy_str(p), q: dns_copy_str(q),
+        dp: dns_copy_str(dp), dq: dns_copy_str(dq),
+        qinv: dns_copy_str(qinv), dnskey: record
+    };
+}
+fn dns17_rsa_rrsig_sign(rrset: &List<DnsRawRecord>,
+        key: &Dns17RsaKey, inception: Int,
+        expiration: Int) -> DnsRawRecord {
+    if !key.ok {
+        return dns14_empty_record();
+    }
+    let data = dns17_signed_data(rrset, &key.zone_wire,
+        key.algorithm, key.key_tag, inception,
+        expiration, key.modulus.len());
+    if !data.ok {
+        return dns14_empty_record();
+    }
+    let signature = match rsa_pkcs1_sha256_sign_crt(
+            &crypto_bn_from_bytes_be(
+                &crypto_bytes_of(&key.modulus)),
+            &crypto_bn_from_bytes_be(
+                &crypto_bytes_of(&key.public_exponent)),
+            &crypto_bn_from_bytes_be(
+                &crypto_bytes_of(&key.p)),
+            &crypto_bn_from_bytes_be(
+                &crypto_bytes_of(&key.q)),
+            &crypto_bn_from_bytes_be(
+                &crypto_bytes_of(&key.dp)),
+            &crypto_bn_from_bytes_be(
+                &crypto_bytes_of(&key.dq)),
+            &crypto_bn_from_bytes_be(
+                &crypto_bytes_of(&key.qinv)),
+            &crypto_bytes_of(&data.signed_data)) {
+        Some(bytes) => crypto_string_of(&bytes),
+        None => {
+            return dns14_empty_record();
+        },
+    };
+    return dns17_rrsig_record(rrset, &key.zone_wire,
+                              &data, &signature);
+}
+
+// ---------- closure18: alg 14 ECDSAP384SHA384 ---
+// Batch 17 named alg 14/16 as remaining because it
+// believed no P-384 primitive existed; std/crypto
+// has had P-384 (key derivation + RFC 6979
+// ECDSA-SHA384 signing, closure stage 6) all
+// along, so alg 14 (RFC 6605) closes here exactly
+// as alg 13 did. Alg 16 (Ed448, RFC 8080) stays:
+// no Ed448 primitive exists in std/crypto (X448
+// is key agreement, not signing) and none is
+// claimed. Zone signing only -- the blocked
+// resolver-validation track is untouched.
+
+const DNS18_ALG_ECDSAP384SHA384: Int = 14;
+
+struct Dns18P384Key {
+    ok: Bool,
+    error: String,
+    zone: String,
+    zone_wire: String,
+    is_ksk: Bool,
+    flags: Int,
+    algorithm: Int,
+    key_tag: Int,
+    public_key: String,
+    private_key: String,
+    dnskey: DnsRawRecord
+}
+fn dns18_p384_bad(error: &String) -> Dns18P384Key {
+    return Dns18P384Key {
+        ok: false, error: dns_copy_str(error),
+        zone: "", zone_wire: "", is_ksk: false,
+        flags: 0, algorithm: 0, key_tag: 0,
+        public_key: "", private_key: "",
+        dnskey: dns14_empty_record()
+    };
+}
+fn dns18_p384_key_from_private(zone: &String,
+        private_key: &String, is_ksk: Bool,
+        ttl: Int) -> Dns18P384Key {
+    let zone_wire = dns_canonical_wire(zone);
+    if zone_wire.len() == 0 {
+        return dns18_p384_bad(&"invalid zone name");
+    }
+    if ttl < 0 || ttl > 2147483647 {
+        return dns18_p384_bad(&"invalid DNSKEY TTL");
+    }
+    let scalar = match p384_private_from_bytes(
+            &crypto_bytes_of(private_key)) {
+        Some(value) => value,
+        None => {
+            return dns18_p384_bad(
+                &"P-384 private scalar outside [1, n-1]");
+        },
+    };
+    let uncompressed = match p384_public_key(&scalar) {
+        Some(bytes) => bytes,
+        None => {
+            return dns18_p384_bad(
+                &"cannot derive P-384 public key");
+        },
+    };
+    if uncompressed.len() != 97
+        || uncompressed[0] != 4 {
+        return dns18_p384_bad(
+            &"cannot derive P-384 public key");
+    }
+    // DNSKEY form is X||Y (48+48) without 0x04.
+    let public_key = crypto_string_of(
+        &crypto_slice(&uncompressed, 1, 96));
+    let flags = if is_ksk {
+        DNS14_FLAGS_KSK
+    } else {
+        DNS14_FLAGS_ZSK
+    };
+    let rdata = dns_u16be(flags) + byte_string(3)
+        + byte_string(DNS18_ALG_ECDSAP384SHA384)
+        + public_key;
+    let record = dns_make_record(zone,
+        DNS_TYPE_DNSKEY, ttl, &rdata);
+    if record.name_wire.len() == 0
+        || record.rdata_canonical.len() == 0 {
+        return dns18_p384_bad(&"cannot build DNSKEY");
+    }
+    return Dns18P384Key {
+        ok: true, error: "", zone: dns_copy_str(zone),
+        zone_wire: zone_wire, is_ksk: is_ksk,
+        flags: flags,
+        algorithm: DNS18_ALG_ECDSAP384SHA384,
+        key_tag: dns_key_tag(&rdata),
+        public_key: public_key,
+        private_key: dns_copy_str(private_key),
+        dnskey: record
+    };
+}
+fn dns18_p384_rrsig_sign(rrset: &List<DnsRawRecord>,
+        key: &Dns18P384Key, inception: Int,
+        expiration: Int) -> DnsRawRecord {
+    if !key.ok {
+        return dns14_empty_record();
+    }
+    let data = dns17_signed_data(rrset,
+        &key.zone_wire, key.algorithm, key.key_tag,
+        inception, expiration, 96);
+    if !data.ok {
+        return dns14_empty_record();
+    }
+    let scalar = match p384_private_from_bytes(
+            &crypto_bytes_of(&key.private_key)) {
+        Some(value) => value,
+        None => {
+            return dns14_empty_record();
+        },
+    };
+    let sig = match ecdsa_p384_sign_hash(&scalar,
+            &crypto_bytes_of(&data.signed_data), 384) {
+        Some(value) => value,
+        None => {
+            return dns14_empty_record();
+        },
+    };
+    let r = match crypto_bn_to_bytes_be(&sig.r, 48) {
+        Some(bytes) => bytes,
+        None => {
+            return dns14_empty_record();
+        },
+    };
+    let s = match crypto_bn_to_bytes_be(&sig.s, 48) {
+        Some(bytes) => bytes,
+        None => {
+            return dns14_empty_record();
+        },
+    };
+    let signature = crypto_string_of(
+        &crypto_concat(&r, &s));
+    return dns17_rrsig_record(rrset, &key.zone_wire,
+                              &data, &signature);
+}
+// DS record for an alg-14 key (parent side);
+// digest type 2 (SHA-256) or 4 (SHA-384) only,
+// SHA-1 refused for new DS as in dns14_ds_record.
+fn dns18_p384_ds_record(key: &Dns18P384Key,
+        digest_type: Int, ttl: Int) -> DnsRawRecord {
+    if !key.ok || ttl < 0 {
+        return dns14_empty_record();
+    }
+    if digest_type != DNS14_DIGEST_SHA256
+        && digest_type != DNS14_DIGEST_SHA384 {
+        return dns14_empty_record();
+    }
+    let digest = dns_ds_digest(digest_type,
+        &(dns_copy_str(&key.zone_wire)
+            + dns_copy_str(
+                &key.dnskey.rdata_canonical)));
+    if digest.len() == 0 {
+        return dns14_empty_record();
+    }
+    let rdata = dns_u16be(key.key_tag)
+        + byte_string(key.algorithm)
+        + byte_string(digest_type) + digest;
+    return dns_make_record(&key.zone, DNS_TYPE_DS,
+                           ttl, &rdata);
+}

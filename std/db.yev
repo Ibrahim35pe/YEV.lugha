@@ -1601,6 +1601,187 @@ fn sqlite_encoding_name(encoding: Int) -> String {
     return "unknown";
 }
 
+
+// ---- closure batch 15: UTF-16 text encoding ----
+//
+// Header text_encoding 2 = UTF-16le, 3 = UTF-16be.
+// Record text values are stored in the database
+// encoding; the value model in YEV is UTF-8 byte
+// strings, so text is transcoded at the record
+// boundary (sqlite_parse_record_encoding here, the
+// writer's record encoder in std/sqlite_write.yev).
+// Lone surrogates and invalid UTF-8 bytes become
+// U+FFFD, as SQLite's own conversions do; embedded
+// NULs and supplementary-plane characters round-trip.
+fn sqlite_utf8_push(out: &mut List<String>,
+                    cp: Int) -> Unit {
+    if cp < 128 {
+        out.push(byte_string(cp));
+    } else if cp < 2048 {
+        out.push(byte_string(192 | (cp >> 6)));
+        out.push(byte_string(128 | (cp & 63)));
+    } else if cp < 65536 {
+        out.push(byte_string(224 | (cp >> 12)));
+        out.push(byte_string(128 | ((cp >> 6) & 63)));
+        out.push(byte_string(128 | (cp & 63)));
+    } else {
+        out.push(byte_string(240 | (cp >> 18)));
+        out.push(byte_string(128 | ((cp >> 12) & 63)));
+        out.push(byte_string(128 | ((cp >> 6) & 63)));
+        out.push(byte_string(128 | (cp & 63)));
+    }
+}
+fn sqlite_join_pieces(pieces: &List<String>) -> String {
+    var out = "";
+    var i = 0;
+    while i < pieces.len() {
+        out += pieces[i];
+        i = i + 1;
+    }
+    return out;
+}
+// UTF-16 (le when encoding == 2, be when 3) -> UTF-8.
+fn sqlite_utf16_to_utf8(data: &String,
+                        encoding: Int) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i + 1 < data.len() {
+        var unit = 0;
+        if encoding == 2 {
+            unit = data.byte_at(i)
+                | (data.byte_at(i + 1) << 8);
+        } else {
+            unit = (data.byte_at(i) << 8)
+                | data.byte_at(i + 1);
+        }
+        i = i + 2;
+        if unit >= 55296 && unit <= 56319 {
+            // High surrogate: needs a low surrogate next.
+            var paired = false;
+            if i + 1 < data.len() {
+                var low = 0;
+                if encoding == 2 {
+                    low = data.byte_at(i)
+                        | (data.byte_at(i + 1) << 8);
+                } else {
+                    low = (data.byte_at(i) << 8)
+                        | data.byte_at(i + 1);
+                }
+                if low >= 56320 && low <= 57343 {
+                    let cp = 65536
+                        + ((unit - 55296) << 10)
+                        + (low - 56320);
+                    sqlite_utf8_push(&mut pieces, cp);
+                    i = i + 2;
+                    paired = true;
+                }
+            }
+            if !paired {
+                sqlite_utf8_push(&mut pieces, 65533);
+            }
+        } else if unit >= 56320 && unit <= 57343 {
+            sqlite_utf8_push(&mut pieces, 65533);
+        } else {
+            sqlite_utf8_push(&mut pieces, unit);
+        }
+    }
+    if i < data.len() {
+        // Odd trailing byte: not a whole code unit.
+        sqlite_utf8_push(&mut pieces, 65533);
+    }
+    return sqlite_join_pieces(&pieces);
+}
+// UTF-8 -> UTF-16 (le when encoding == 2, be when 3).
+fn sqlite_utf8_to_utf16(data: &String,
+                        encoding: Int) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < data.len() {
+        let b = data.byte_at(i);
+        var cp = 65533;
+        var width = 1;
+        if b < 128 {
+            cp = b;
+        } else if b >= 194 && b <= 223
+                && i + 1 < data.len()
+                && (data.byte_at(i + 1) & 192) == 128 {
+            cp = ((b & 31) << 6)
+                | (data.byte_at(i + 1) & 63);
+            width = 2;
+            if cp < 128 {
+                cp = 65533;
+            }
+        } else if b >= 224 && b <= 239
+                && i + 2 < data.len()
+                && (data.byte_at(i + 1) & 192) == 128
+                && (data.byte_at(i + 2) & 192) == 128 {
+            cp = ((b & 15) << 12)
+                | ((data.byte_at(i + 1) & 63) << 6)
+                | (data.byte_at(i + 2) & 63);
+            width = 3;
+            if cp < 2048
+                    || (cp >= 55296 && cp <= 57343) {
+                cp = 65533;
+            }
+        } else if b >= 240 && b <= 244
+                && i + 3 < data.len()
+                && (data.byte_at(i + 1) & 192) == 128
+                && (data.byte_at(i + 2) & 192) == 128
+                && (data.byte_at(i + 3) & 192) == 128 {
+            cp = ((b & 7) << 18)
+                | ((data.byte_at(i + 1) & 63) << 12)
+                | ((data.byte_at(i + 2) & 63) << 6)
+                | (data.byte_at(i + 3) & 63);
+            width = 4;
+            if cp < 65536 || cp > 1114111 {
+                cp = 65533;
+            }
+        }
+        i = i + width;
+        if cp < 65536 {
+            if encoding == 2 {
+                pieces.push(byte_string(cp & 255));
+                pieces.push(byte_string(cp >> 8));
+            } else {
+                pieces.push(byte_string(cp >> 8));
+                pieces.push(byte_string(cp & 255));
+            }
+        } else {
+            let rest = cp - 65536;
+            let high = 55296 + (rest >> 10);
+            let low = 56320 + (rest & 1023);
+            if encoding == 2 {
+                pieces.push(byte_string(high & 255));
+                pieces.push(byte_string(high >> 8));
+                pieces.push(byte_string(low & 255));
+                pieces.push(byte_string(low >> 8));
+            } else {
+                pieces.push(byte_string(high >> 8));
+                pieces.push(byte_string(high & 255));
+                pieces.push(byte_string(low >> 8));
+                pieces.push(byte_string(low & 255));
+            }
+        }
+    }
+    return sqlite_join_pieces(&pieces);
+}
+// Text value bytes in the database encoding -> the
+// UTF-8 value model (identity for UTF-8 databases).
+fn sqlite_text_decode(data: &String,
+                      encoding: Int) -> String {
+    if encoding == 2 || encoding == 3 {
+        return sqlite_utf16_to_utf8(data, encoding);
+    }
+    return data.slice(0, data.len());
+}
+fn sqlite_text_encode(data: &String,
+                      encoding: Int) -> String {
+    if encoding == 2 || encoding == 3 {
+        return sqlite_utf8_to_utf16(data, encoding);
+    }
+    return data.slice(0, data.len());
+}
+
 // One b-tree page header. kind is "interior-index",
 // "interior-table", "leaf-index" or "leaf-table".
 struct SqlitePage {
@@ -1832,9 +2013,17 @@ fn sqlite_record_error(message: &String) -> SqliteRecord {
     };
 }
 // Parse a record (header of serial types, then values) of
-// exactly `length` bytes at `offset`.
+// exactly `length` bytes at `offset`, assuming UTF-8
+// text. sqlite_parse_record_encoding transcodes UTF-16
+// text values to the UTF-8 value model.
 fn sqlite_parse_record(data: &String, offset: Int,
                        length: Int) -> SqliteRecord {
+    return sqlite_parse_record_encoding(
+        data, offset, length, 1);
+}
+fn sqlite_parse_record_encoding(data: &String,
+                       offset: Int, length: Int,
+                       encoding: Int) -> SqliteRecord {
     if offset < 0 || length < 1
         || offset + length > data.len() {
         return sqlite_record_error(&"record out of range");
@@ -1919,7 +2108,10 @@ fn sqlite_parse_record(data: &String, offset: Int,
             }
         } else if &kind == &"float" {
             float_value = sqlite_float64be(data, at);
-        } else if &kind == &"text" || &kind == &"blob" {
+        } else if &kind == &"text" {
+            text_value = sqlite_text_decode(
+                &data.slice(at, at + width), encoding);
+        } else if &kind == &"blob" {
             text_value = data.slice(at, at + width);
         }
         values.push(SqliteValue {
@@ -2031,7 +2223,8 @@ fn sqlite_table_leaf_cell_at(data: &String,
             }
         }
     }
-    let record = sqlite_parse_record(&payload, 0, total);
+    let record = sqlite_parse_record_encoding(
+        &payload, 0, total, header.text_encoding);
     if !record.ok {
         return sqlite_cell_error(&record.error);
     }
@@ -2231,7 +2424,8 @@ fn sqlite_index_cell_at(data: &String,
             }
         }
     }
-    let record = sqlite_parse_record(&payload, 0, total);
+    let record = sqlite_parse_record_encoding(
+        &payload, 0, total, header.text_encoding);
     if !record.ok {
         return sqlite_cell_error(&record.error);
     }

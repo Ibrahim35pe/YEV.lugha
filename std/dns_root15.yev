@@ -1,0 +1,941 @@
+// YEV standard library: root recursion decision layer
+// (written in YEV) -- closure batch 15 track D,
+// stages 12-13.
+//
+// std/dns.yev had the stub resolver, QNAME
+// minimisation planning (RFC 9156) and the wire
+// codec; the named remainder was recursion from the
+// root. This unit is the decision layer such a
+// resolver loop consumes, additions only. The caller
+// owns transport (UDP/TCP sockets, timeouts, the
+// clock); this unit owns every decision that makes
+// iterative resolution safe:
+//
+// 1. Root hints (the thirteen root servers, name +
+//    IPv4 + IPv6) as replaceable data, plus priming:
+//    when a priming response is due, and applying one
+//    (root NS set + in-bailiwick glue replace the
+//    hints; a priming answer that is not the root NS
+//    set changes nothing).
+//
+// 2. The iterative state machine. Start at the root
+//    with RD=0, follow referrals only when they make
+//    progress (the referred zone is a strict suffix
+//    of the QNAME and strictly deeper than the
+//    current zone -- a referral loop or a sideways
+//    referral is refused, never chased), accept
+//    answers only in bailiwick (owner is the QNAME,
+//    its CNAME chain, or inside the current zone for
+//    SOA/NS proof), and treat out-of-bailiwick data
+//    as poison: the server is dropped for this query,
+//    its records are never used. Glue is used only
+//    when the glue owner exactly matches an NS target
+//    of the referral (the .com servers are
+//    a.gtld-servers.net: glue outside the referred
+//    zone is normal, glue for an unrelated name is
+//    poison and is ignored);
+//    a referral without usable glue yields a
+//    GLUE_LOOKUP decision naming the NS host the
+//    caller must resolve as a subquery, after which
+//    dns15_recursion_add_server resumes the walk.
+//
+// 3. Termination discipline: query budget, referral
+//    depth budget, CNAME chain budget with loop
+//    detection, per-server failure fallthrough
+//    (SERVFAIL/REFUSED/FORMERR from one server tries
+//    the next; all servers failing is SERVFAIL, not
+//    a guess), TC bit answered with a RETRY_TCP
+//    decision for the same server, NXDOMAIN/NODATA
+//    only on an authoritative SOA proof inside the
+//    current zone. QNAME minimisation is honoured
+//    when enabled: intermediate queries ask one more
+//    label as NS, a referral or answer jumps to the
+//    full name.
+//
+// DNSSEC validation of the chain (DS/DNSKEY from the
+// root trust anchor) is the validator in std/dns.yev
+// plus the signer's DS in std/dns_signing14.yev; this
+// layer decides where to ask next and what may be
+// believed about *placement*, it does not invent a
+// validation verdict. The blocked track is
+// untouched: no yev.net runtime resolver code.
+
+import "dns.yev";
+
+const DNS15_ACT_QUERY: Int = 1;
+const DNS15_ACT_ANSWER: Int = 2;
+const DNS15_ACT_NXDOMAIN: Int = 3;
+const DNS15_ACT_NODATA: Int = 4;
+const DNS15_ACT_CNAME_RESTART: Int = 5;
+const DNS15_ACT_GLUE_LOOKUP: Int = 6;
+const DNS15_ACT_RETRY_TCP: Int = 7;
+const DNS15_ACT_SERVFAIL: Int = 8;
+
+struct Dns15RootHint {
+    name: String,
+    ipv4: String,
+    ipv6: String
+}
+
+fn dns15r_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+
+// The thirteen root servers (IANA root hints). Data,
+// not code: priming replaces it, tests override it.
+fn dns15_root_hints() -> List<Dns15RootHint> {
+    var hints: List<Dns15RootHint> = [];
+    hints.push(Dns15RootHint { name: "a.root-servers.net",
+        ipv4: "198.41.0.4",
+        ipv6: "2001:503:ba3e::2:30" });
+    hints.push(Dns15RootHint { name: "b.root-servers.net",
+        ipv4: "170.247.170.2",
+        ipv6: "2801:1b8:10::b" });
+    hints.push(Dns15RootHint { name: "c.root-servers.net",
+        ipv4: "192.33.4.12",
+        ipv6: "2001:500:2::c" });
+    hints.push(Dns15RootHint { name: "d.root-servers.net",
+        ipv4: "199.7.91.13",
+        ipv6: "2001:500:2d::d" });
+    hints.push(Dns15RootHint { name: "e.root-servers.net",
+        ipv4: "192.203.230.10",
+        ipv6: "2001:500:a8::e" });
+    hints.push(Dns15RootHint { name: "f.root-servers.net",
+        ipv4: "192.5.5.241",
+        ipv6: "2001:500:2f::f" });
+    hints.push(Dns15RootHint { name: "g.root-servers.net",
+        ipv4: "192.112.36.4",
+        ipv6: "2001:500:12::d0d" });
+    hints.push(Dns15RootHint { name: "h.root-servers.net",
+        ipv4: "198.97.190.53",
+        ipv6: "2001:500:1::53" });
+    hints.push(Dns15RootHint { name: "i.root-servers.net",
+        ipv4: "192.36.148.17",
+        ipv6: "2001:7fe::53" });
+    hints.push(Dns15RootHint { name: "j.root-servers.net",
+        ipv4: "192.58.128.30",
+        ipv6: "2001:503:c27::2:30" });
+    hints.push(Dns15RootHint { name: "k.root-servers.net",
+        ipv4: "193.0.14.129",
+        ipv6: "2001:7fd::1" });
+    hints.push(Dns15RootHint { name: "l.root-servers.net",
+        ipv4: "199.7.83.42",
+        ipv6: "2001:500:9f::42" });
+    hints.push(Dns15RootHint { name: "m.root-servers.net",
+        ipv4: "202.12.27.33",
+        ipv6: "2001:dc3::35" });
+    return hints;
+}
+
+fn dns15_hint_addresses(hints: &List<Dns15RootHint>,
+        prefer_ipv6: Bool) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < hints.len() {
+        let first = if prefer_ipv6 {
+            dns15r_copy(&hints[i].ipv6)
+        } else {
+            dns15r_copy(&hints[i].ipv4)
+        };
+        let second = if prefer_ipv6 {
+            dns15r_copy(&hints[i].ipv4)
+        } else {
+            dns15r_copy(&hints[i].ipv6)
+        };
+        if first.len() > 0 {
+            out.push(first);
+        }
+        if second.len() > 0 {
+            out.push(second);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// Presentation name from canonical rdata holding one
+// uncompressed name (NS/CNAME target); "" otherwise.
+fn dns15_rdata_name(rdata: &String) -> String {
+    if rdata.len() == 0 {
+        return "";
+    }
+    let decoded = dns_decode_labels(rdata, 0, false);
+    if !decoded.ok
+        || decoded.next_offset != rdata.len() {
+        return "";
+    }
+    return dns_labels_presentation(&decoded.labels);
+}
+
+fn dns15_format_ipv4(rdata: &String) -> String {
+    if rdata.len() != 4 {
+        return "";
+    }
+    return to_string(rdata.byte_at(0)) + "."
+        + to_string(rdata.byte_at(1)) + "."
+        + to_string(rdata.byte_at(2)) + "."
+        + to_string(rdata.byte_at(3));
+}
+
+fn dns15_hex_group(value: Int) -> String {
+    if value == 0 {
+        return "0";
+    }
+    var digits = "0123456789abcdef";
+    var out = "";
+    var v = value;
+    while v > 0 {
+        out = digits.slice(v % 16, v % 16 + 1) + out;
+        v = v / 16;
+    }
+    return out;
+}
+
+// Full (uncompressed) IPv6 text; valid input to any
+// address parser, no :: ambiguity to get wrong.
+fn dns15_format_ipv6(rdata: &String) -> String {
+    if rdata.len() != 16 {
+        return "";
+    }
+    var out = "";
+    var i = 0;
+    while i < 8 {
+        if i > 0 {
+            out += ":";
+        }
+        out += dns15_hex_group(
+            (rdata.byte_at(i * 2) << 8)
+                | rdata.byte_at(i * 2 + 1));
+        i = i + 1;
+    }
+    return out;
+}
+
+// Priming is due when never primed or the root NS
+// TTL has run down to the refresh margin.
+fn dns15_priming_due(last_primed: Int, now: Int,
+        root_ns_ttl: Int) -> Bool {
+    if last_primed <= 0 {
+        return true;
+    }
+    if root_ns_ttl <= 0 {
+        return true;
+    }
+    var margin = root_ns_ttl / 10;
+    if margin < 60 {
+        margin = 60;
+    }
+    return now - last_primed >= root_ns_ttl - margin;
+}
+
+// Apply a priming response: answer must be the root
+// NS RRset; glue in additional fills addresses.
+// Returns the new hint list, or the old hints
+// unchanged when the response is not a priming
+// answer (never let a stray response rewrite roots).
+fn dns15_clone_hints(hints: &List<Dns15RootHint>)
+        -> List<Dns15RootHint> {
+    var out: List<Dns15RootHint> = [];
+    var i = 0;
+    while i < hints.len() {
+        out.push(Dns15RootHint {
+            name: dns15r_copy(&hints[i].name),
+            ipv4: dns15r_copy(&hints[i].ipv4),
+            ipv6: dns15r_copy(&hints[i].ipv6)
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn dns15_priming_apply(hints: &List<Dns15RootHint>,
+        message: &String) -> List<Dns15RootHint> {
+    let parsed = dns_parse_message_raw(message);
+    var i = 0;
+    if !parsed.ok || !parsed.is_response
+        || parsed.rcode != 0 {
+        return dns15_clone_hints(hints);
+    }
+    var names: List<String> = [];
+    i = 0;
+    while i < parsed.answers.len() {
+        let record = parsed.answers[i];
+        if record.rtype == DNS_TYPE_NS
+            && (dns_names_equal(&record.name, &".")
+                || record.name.len() == 0) {
+            let target = dns15_rdata_name(
+                &record.rdata_canonical);
+            if target.len() > 0 {
+                names.push(target);
+            }
+        }
+        i = i + 1;
+    }
+    if names.len() == 0 {
+        return dns15_clone_hints(hints);
+    }
+    var out: List<Dns15RootHint> = [];
+    i = 0;
+    while i < names.len() {
+        var ipv4 = "";
+        var ipv6 = "";
+        var j = 0;
+        while j < parsed.additionals.len() {
+            let glue = parsed.additionals[j];
+            if dns_names_equal(&glue.name, &names[i]) {
+                if glue.rtype == DNS_TYPE_A
+                    && glue.rdata_canonical.len() == 4 {
+                    ipv4 = dns15_format_ipv4(
+                        &glue.rdata_canonical);
+                }
+                if glue.rtype == DNS_TYPE_AAAA
+                    && glue.rdata_canonical.len() == 16 {
+                    ipv6 = dns15_format_ipv6(
+                        &glue.rdata_canonical);
+                }
+            }
+            j = j + 1;
+        }
+        // Keep the previous address for a root whose
+        // glue was omitted rather than dropping it.
+        if ipv4.len() == 0 && ipv6.len() == 0 {
+            var k = 0;
+            while k < hints.len() {
+                if dns_names_equal(&hints[k].name,
+                        &names[i]) {
+                    ipv4 = dns15r_copy(&hints[k].ipv4);
+                    ipv6 = dns15r_copy(&hints[k].ipv6);
+                }
+                k = k + 1;
+            }
+        }
+        out.push(Dns15RootHint {
+            name: dns15r_copy(&names[i]),
+            ipv4: ipv4, ipv6: ipv6
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+struct Dns15Recursion {
+    qname: String,
+    qtype: Int,
+    zone: String,
+    servers: List<String>,
+    tried: List<String>,
+    root_servers: List<String>,
+    depth: Int,
+    queries: Int,
+    max_queries: Int,
+    max_depth: Int,
+    cname_chain: List<String>,
+    max_cname: Int,
+    minimisation: Bool,
+    revealed: Int,
+    last_server: String,
+    last_asked_name: String,
+    last_asked_type: Int,
+    pending_ns_name: String,
+    done: Bool,
+    prefer_ipv6: Bool
+}
+
+struct Dns15Decision {
+    action: Int,
+    server: String,
+    ask_name: String,
+    ask_type: Int,
+    recursion_desired: Bool,
+    answers: List<DnsRawRecord>,
+    cname_target: String,
+    ns_name: String,
+    reason: String
+}
+
+fn dns15_decision(action: Int, reason: &String)
+        -> Dns15Decision {
+    return Dns15Decision {
+        action: action, server: "", ask_name: "",
+        ask_type: 0, recursion_desired: false,
+        answers: [], cname_target: "", ns_name: "",
+        reason: dns15r_copy(reason)
+    };
+}
+
+fn dns15_label_count(name: &String) -> Int {
+    var n = dns15r_copy(name);
+    if n.len() > 1 && n.byte_at(n.len() - 1) == 46 {
+        n = n.slice(0, n.len() - 1);
+    }
+    if n.len() == 0 || &n == &"." {
+        return 0;
+    }
+    var count = 1;
+    var i = 0;
+    while i < n.len() {
+        if n.byte_at(i) == 46 {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+// Name is zone or below it. Reuses the same suffix
+// rule as the UPDATE scope check, stated locally so
+// this unit stands alone on std/dns.yev.
+fn dns15_in_zone(name: &String, zone: &String) -> Bool {
+    var n = dns_lower_bytes(name);
+    var z = dns_lower_bytes(zone);
+    if n.len() > 1 && n.byte_at(n.len() - 1) == 46 {
+        n = n.slice(0, n.len() - 1);
+    }
+    if z.len() > 1 && z.byte_at(z.len() - 1) == 46 {
+        z = z.slice(0, z.len() - 1);
+    }
+    if &z == &"." || z.len() == 0 {
+        return true;
+    }
+    if &n == &z {
+        return true;
+    }
+    if n.len() <= z.len() {
+        return false;
+    }
+    return &n.slice(n.len() - z.len(), n.len()) == &z
+        && n.byte_at(n.len() - z.len() - 1) == 46;
+}
+
+fn dns15_recursion_new(qname: &String, qtype: Int,
+        hints: &List<Dns15RootHint>, prefer_ipv6: Bool,
+        minimisation: Bool) -> Dns15Recursion {
+    let roots = dns15_hint_addresses(hints,
+        prefer_ipv6);
+    var servers: List<String> = [];
+    var root_copy: List<String> = [];
+    var i = 0;
+    while i < roots.len() {
+        servers.push(dns15r_copy(&roots[i]));
+        root_copy.push(dns15r_copy(&roots[i]));
+        i = i + 1;
+    }
+    let invalid = dns_encode_name(qname).len() == 0
+        || qtype <= 0 || servers.len() == 0;
+    return Dns15Recursion {
+        qname: dns15r_copy(qname),
+        qtype: qtype,
+        zone: ".",
+        servers: servers,
+        tried: [],
+        root_servers: root_copy,
+        depth: 0,
+        queries: 0,
+        max_queries: 30,
+        max_depth: 16,
+        cname_chain: [dns15r_copy(qname)],
+        max_cname: 8,
+        minimisation: minimisation,
+        revealed: 0,
+        last_server: "",
+        last_asked_name: "",
+        last_asked_type: 0,
+        pending_ns_name: "",
+        done: invalid,
+        prefer_ipv6: prefer_ipv6
+    };
+}
+
+fn dns15_server_tried(state: &Dns15Recursion,
+        server: &String) -> Bool {
+    var i = 0;
+    while i < state.tried.len() {
+        if &state.tried[i] == server {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// The next query to send, or SERVFAIL when the budget
+// is spent / every server for this zone was tried.
+fn dns15_recursion_next(state: &mut Dns15Recursion)
+        -> Dns15Decision {
+    if state.done {
+        return dns15_decision(DNS15_ACT_SERVFAIL,
+            &"recursion finished or invalid start");
+    }
+    if state.queries >= state.max_queries {
+        state.done = true;
+        return dns15_decision(DNS15_ACT_SERVFAIL,
+            &"query budget exhausted");
+    }
+    var server = "";
+    var i = 0;
+    while i < state.servers.len() {
+        let candidate = dns15r_copy(&state.servers[i]);
+        if !dns15_server_tried(state, &candidate) {
+            server = candidate;
+            break;
+        }
+        i = i + 1;
+    }
+    if server.len() == 0 {
+        state.done = true;
+        return dns15_decision(DNS15_ACT_SERVFAIL,
+            &"all servers for zone failed");
+    }
+    var ask_name = dns15r_copy(&state.qname);
+    var ask_type = state.qtype;
+    if state.minimisation {
+        let plan = dns_qname_minimisation_plan(
+            &state.qname);
+        // Reveal only labels below the current zone:
+        // plan index of the zone depth is where the
+        // walk resumes; the final entry is the full
+        // name with the real qtype.
+        var at = dns15_label_count(&state.zone)
+            + state.revealed;
+        if at < plan.len() - 1 {
+            ask_name = dns15r_copy(&plan[at]);
+            ask_type = DNS_TYPE_NS;
+        }
+    }
+    state.tried.push(dns15r_copy(&server));
+    state.queries = state.queries + 1;
+    state.last_server = dns15r_copy(&server);
+    state.last_asked_name = dns15r_copy(&ask_name);
+    state.last_asked_type = ask_type;
+    var decision = dns15_decision(DNS15_ACT_QUERY,
+        &"iterative query");
+    decision.server = server;
+    decision.ask_name = ask_name;
+    decision.ask_type = ask_type;
+    decision.recursion_desired = false;
+    return decision;
+}
+
+// Caller resolved a GLUE_LOOKUP subquery (or learned
+// an address another way): add the server for the
+// pending zone and clear the pending lookup.
+fn dns15_recursion_add_server(
+        state: &mut Dns15Recursion,
+        address: &String) -> Bool {
+    if address.len() == 0 || state.done {
+        return false;
+    }
+    var i = 0;
+    while i < state.servers.len() {
+        if &state.servers[i] == address {
+            state.pending_ns_name = "";
+            return true;
+        }
+        i = i + 1;
+    }
+    state.servers.push(dns15r_copy(address));
+    state.pending_ns_name = "";
+    return true;
+}
+
+fn dns15_fail_server(state: &mut Dns15Recursion,
+        reason: &String) -> Dns15Decision {
+    // The server stays in `tried`; next() moves on or
+    // SERVFAILs when none remain.
+    var remaining = false;
+    var i = 0;
+    while i < state.servers.len() {
+        let candidate = dns15r_copy(&state.servers[i]);
+        if !dns15_server_tried(state, &candidate) {
+            remaining = true;
+        }
+        i = i + 1;
+    }
+    if remaining {
+        return dns15_recursion_next(state);
+    }
+    state.done = true;
+    return dns15_decision(DNS15_ACT_SERVFAIL, reason);
+}
+
+// Consume one response from state.last_server and
+// decide the next step. The caller matches the
+// response ID/question to the query it sent; this
+// layer additionally refuses a response whose
+// question is not the name/type last asked.
+fn dns15_recursion_on_response(
+        state: &mut Dns15Recursion,
+        message: &String) -> Dns15Decision {
+    if state.done {
+        return dns15_decision(DNS15_ACT_SERVFAIL,
+            &"recursion already finished");
+    }
+    let parsed = dns_parse_message_raw(message);
+    if !parsed.ok || !parsed.is_response {
+        return dns15_fail_server(state,
+            &"unparsable response");
+    }
+    if !dns_names_equal(&parsed.question_name,
+            &state.last_asked_name)
+        || parsed.question_type != state.last_asked_type {
+        return dns15_fail_server(state,
+            &"response question does not match query");
+    }
+    if parsed.truncated {
+        var decision = dns15_decision(
+            DNS15_ACT_RETRY_TCP,
+            &"truncated response; retry over TCP");
+        decision.server = dns15r_copy(
+            &state.last_server);
+        decision.ask_name = dns15r_copy(
+            &state.last_asked_name);
+        decision.ask_type = state.last_asked_type;
+        // Same server may be asked again over TCP.
+        var kept: List<String> = [];
+        var i = 0;
+        while i < state.tried.len() {
+            if &state.tried[i] != &state.last_server {
+                kept.push(dns15r_copy(&state.tried[i]));
+            }
+            i = i + 1;
+        }
+        state.tried = kept;
+        return decision;
+    }
+    if parsed.rcode == 2 || parsed.rcode == 5
+        || parsed.rcode == 1 || parsed.rcode == 4 {
+        return dns15_fail_server(state,
+            &"server returned an error rcode");
+    }
+    // Answer section: CNAME chain and final answer,
+    // strictly in bailiwick.
+    var answers: List<DnsRawRecord> = [];
+    var cname_target = "";
+    var i = 0;
+    while i < parsed.answers.len() {
+        let record = parsed.answers[i];
+        if dns_names_equal(&record.name, &state.qname) {
+            if record.rtype == DNS_TYPE_CNAME
+                && state.qtype != DNS_TYPE_CNAME {
+                cname_target = dns15_rdata_name(
+                    &record.rdata_canonical);
+            } else if record.rtype == state.qtype {
+                answers.push(dns_clone_raw_record(
+                    &record));
+            }
+        } else if !dns15_in_zone(&record.name,
+                &state.zone) {
+            return dns15_fail_server(state,
+                &"out-of-bailiwick answer record");
+        }
+        i = i + 1;
+    }
+    if answers.len() > 0 {
+        state.done = true;
+        var decision = dns15_decision(DNS15_ACT_ANSWER,
+            &"authoritative answer in bailiwick");
+        decision.answers = dns_clone_records(&answers);
+        return decision;
+    }
+    if cname_target.len() > 0 {
+        if state.cname_chain.len() > state.max_cname {
+            state.done = true;
+            return dns15_decision(DNS15_ACT_SERVFAIL,
+                &"CNAME chain too long");
+        }
+        i = 0;
+        while i < state.cname_chain.len() {
+            if dns_names_equal(&state.cname_chain[i],
+                    &cname_target) {
+                state.done = true;
+                return dns15_decision(
+                    DNS15_ACT_SERVFAIL,
+                    &"CNAME loop detected");
+            }
+            i = i + 1;
+        }
+        // The target may also be answered in the same
+        // message; only restart when it is not.
+        i = 0;
+        while i < parsed.answers.len() {
+            let record = parsed.answers[i];
+            if dns_names_equal(&record.name,
+                    &cname_target)
+                && record.rtype == state.qtype {
+                answers.push(dns_clone_raw_record(
+                    &record));
+            }
+            i = i + 1;
+        }
+        if answers.len() > 0 {
+            state.done = true;
+            var decision = dns15_decision(
+                DNS15_ACT_ANSWER,
+                &"CNAME target answered in same message");
+            decision.answers = dns_clone_records(&answers);
+            decision.cname_target = dns15r_copy(
+                &cname_target);
+            return decision;
+        }
+        state.cname_chain.push(dns15r_copy(
+            &cname_target));
+        state.qname = dns15r_copy(&cname_target);
+        state.zone = ".";
+        state.servers = [];
+        i = 0;
+        while i < state.root_servers.len() {
+            state.servers.push(dns15r_copy(
+                &state.root_servers[i]));
+            i = i + 1;
+        }
+        state.tried = [];
+        state.depth = 0;
+        state.revealed = 0;
+        var decision = dns15_decision(
+            DNS15_ACT_CNAME_RESTART,
+            &"restart from root for CNAME target");
+        decision.cname_target = cname_target;
+        return decision;
+    }
+    // NXDOMAIN / NODATA: authoritative, SOA proof in
+    // the current zone.
+    var soa_proof = false;
+    i = 0;
+    while i < parsed.authorities.len() {
+        let record = parsed.authorities[i];
+        if record.rtype == DNS_TYPE_SOA
+            && dns15_in_zone(&record.name, &state.zone)
+            && dns15_in_zone(&state.qname,
+                &record.name) {
+            soa_proof = true;
+        }
+        i = i + 1;
+    }
+    if parsed.authoritative && soa_proof {
+        state.done = true;
+        if parsed.rcode == 3 {
+            return dns15_decision(DNS15_ACT_NXDOMAIN,
+                &"NXDOMAIN with SOA proof");
+        }
+        if parsed.rcode == 0 {
+            return dns15_decision(DNS15_ACT_NODATA,
+                &"NODATA with SOA proof");
+        }
+    }
+    if parsed.rcode == 3 {
+        return dns15_fail_server(state,
+            &"NXDOMAIN without authoritative SOA proof");
+    }
+    // Referral: NS records in authority naming a zone
+    // strictly deeper than the current zone and a
+    // suffix of the QNAME.
+    var referral_zone = "";
+    var ns_names: List<String> = [];
+    i = 0;
+    while i < parsed.authorities.len() {
+        let record = parsed.authorities[i];
+        if record.rtype == DNS_TYPE_NS {
+            if dns15_in_zone(&state.qname, &record.name)
+                && dns15_label_count(&record.name)
+                    > dns15_label_count(&state.zone) {
+                if referral_zone.len() == 0 {
+                    referral_zone = dns15r_copy(
+                        &record.name);
+                }
+                if dns_names_equal(&record.name,
+                        &referral_zone) {
+                    let target = dns15_rdata_name(
+                        &record.rdata_canonical);
+                    if target.len() > 0 {
+                        ns_names.push(target);
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if referral_zone.len() == 0 || ns_names.len() == 0 {
+        // Minimised intermediate name with no referral
+        // and no answer: reveal the next label to the
+        // same zone's servers (RFC 9156 fallback), or
+        // fail this server when already at full name.
+        if state.minimisation
+            && !dns_names_equal(&state.last_asked_name,
+                &state.qname)
+            && parsed.rcode == 0 {
+            state.revealed = state.revealed + 1;
+            state.tried = [];
+            return dns15_recursion_next(state);
+        }
+        return dns15_fail_server(state,
+            &"response is neither answer nor referral");
+    }
+    if state.depth + 1 > state.max_depth {
+        state.done = true;
+        return dns15_decision(DNS15_ACT_SERVFAIL,
+            &"referral depth budget exhausted");
+    }
+    // Glue: owner exactly matches an NS target of
+    // this referral. Anything else is ignored.
+    var glue: List<String> = [];
+    i = 0;
+    while i < parsed.additionals.len() {
+        let record = parsed.additionals[i];
+        var matches_ns = false;
+        var j = 0;
+        while j < ns_names.len() {
+            if dns_names_equal(&record.name,
+                    &ns_names[j]) {
+                matches_ns = true;
+            }
+            j = j + 1;
+        }
+        if matches_ns {
+            if record.rtype == DNS_TYPE_A {
+                let address = dns15_format_ipv4(
+                    &record.rdata_canonical);
+                if address.len() > 0 {
+                    glue.push(address);
+                }
+            }
+            if record.rtype == DNS_TYPE_AAAA {
+                let address = dns15_format_ipv6(
+                    &record.rdata_canonical);
+                if address.len() > 0 {
+                    glue.push(address);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    state.zone = dns15r_copy(&referral_zone);
+    state.depth = state.depth + 1;
+    state.revealed = 0;
+    state.tried = [];
+    if glue.len() == 0 {
+        state.servers = [];
+        state.pending_ns_name = dns15r_copy(
+            &ns_names[0]);
+        var decision = dns15_decision(
+            DNS15_ACT_GLUE_LOOKUP,
+            &"referral without usable glue");
+        decision.ns_name = dns15r_copy(&ns_names[0]);
+        return decision;
+    }
+    state.servers = glue;
+    return dns15_recursion_next(state);
+}
+
+// ---------- closure17: transport-loop schedule ----
+// The named remainder was "a live transport loop
+// around the root-recursion decision layer (caller
+// owns sockets)". Sockets stay the caller's -- this
+// unit must not invent a runtime surface -- but every
+// timing decision the loop needs now closes here so
+// the loop itself is a dumb pump: per-query timeout
+// with capped exponential backoff across the servers
+// of one zone, a total deadline the recursion budget
+// cannot outlive, and the EDNS UDP payload size /
+// truncation fallback decision (512 without EDNS,
+// 1232 default with EDNS per RFC 9715, TC bit or a
+// response over the advertised size retries TCP on
+// the same server, matching DNS15_ACT_RETRY_TCP).
+// Jitter is caller-supplied (this unit owns no
+// entropy): dns17_retry_timeout_ms takes the jitter
+// the caller drew and clamps it into the schedule.
+
+const DNS17_RETRY_BASE_MS: Int = 1000;
+const DNS17_RETRY_CAP_MS: Int = 10000;
+const DNS17_UDP_NO_EDNS: Int = 512;
+const DNS17_UDP_EDNS_DEFAULT: Int = 1232;
+const DNS17_UDP_EDNS_MAX: Int = 4096;
+
+// Timeout for attempt `attempt` (0-based) against one
+// zone's server set: base * 2^attempt capped, plus
+// caller jitter clamped to [0, timeout/4] so jitter
+// can decorrelate but never dominate the schedule.
+// -1 on invalid input.
+fn dns17_retry_timeout_ms(attempt: Int,
+                          jitter_ms: Int) -> Int {
+    if attempt < 0 || attempt > 30 || jitter_ms < 0 {
+        return 0 - 1;
+    }
+    var timeout = DNS17_RETRY_BASE_MS;
+    var i = 0;
+    while i < attempt {
+        timeout = timeout * 2;
+        if timeout >= DNS17_RETRY_CAP_MS {
+            timeout = DNS17_RETRY_CAP_MS;
+            i = attempt;
+        } else {
+            i = i + 1;
+        }
+    }
+    var jitter = jitter_ms;
+    if jitter > timeout / 4 {
+        jitter = timeout / 4;
+    }
+    return timeout + jitter;
+}
+// Total wall-clock budget for a recursion that may
+// spend `max_queries` queries: the sum of the capped
+// schedule, so the caller's deadline and the state
+// machine's query budget agree by construction.
+fn dns17_recursion_deadline_ms(max_queries: Int)
+        -> Int {
+    if max_queries <= 0 || max_queries > 1000 {
+        return 0 - 1;
+    }
+    var total = 0;
+    var i = 0;
+    while i < max_queries {
+        total = total + dns17_retry_timeout_ms(i, 0);
+        i = i + 1;
+    }
+    return total;
+}
+// True when the loop must stop even though the state
+// machine would still query: elapsed time reached
+// the deadline for its query budget.
+fn dns17_recursion_timed_out(state: &Dns15Recursion,
+                             elapsed_ms: Int) -> Bool {
+    if elapsed_ms < 0 {
+        return true;
+    }
+    let deadline = dns17_recursion_deadline_ms(
+        state.max_queries);
+    if deadline < 0 {
+        return true;
+    }
+    return elapsed_ms >= deadline;
+}
+// EDNS UDP payload size to advertise: the caller's
+// path MTU budget clamped to [512, 4096], defaulting
+// to 1232 when the caller has no measurement (0).
+fn dns17_udp_payload_size(mtu_budget: Int) -> Int {
+    if mtu_budget == 0 {
+        return DNS17_UDP_EDNS_DEFAULT;
+    }
+    if mtu_budget < DNS17_UDP_NO_EDNS {
+        return DNS17_UDP_NO_EDNS;
+    }
+    if mtu_budget > DNS17_UDP_EDNS_MAX {
+        return DNS17_UDP_EDNS_MAX;
+    }
+    return mtu_budget;
+}
+// After a UDP response: 1 = accept size, 2 = retry
+// TCP on the same server (TC bit set, or the response
+// exceeded the size we advertised -- a peer ignoring
+// the advertised limit is not trusted with UDP
+// truncation games), -1 = malformed inputs.
+fn dns17_udp_response_action(response_bytes: Int,
+        tc_bit: Bool, advertised: Int) -> Int {
+    if response_bytes < 0 || advertised <= 0 {
+        return 0 - 1;
+    }
+    if tc_bit || response_bytes > advertised {
+        return 2;
+    }
+    return 1;
+}
