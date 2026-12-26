@@ -3157,6 +3157,16 @@ fn validate_type(c: &Checker, src: &String, pos: Int,
                 gmsg = gmsg + ">`";
                 return die_sem_int(src, pos, &"E102", &gmsg);
             }
+            // `@deprecated` type reference (closure17),
+            // enforced only inside a function/method/const
+            // being checked, as in Stage 0: declaration
+            // registration (field types, alias RHS, trait
+            // signatures, recursive fields) is exempt.
+            if c.cur_meta_key.len() > 0 {
+                meta_check_deprecated(c, src, pos,
+                                      &"type", &"", t,
+                                      &"type");
+            }
             return pos;
         }
         if c.unknown_import == 1 {
@@ -3212,6 +3222,10 @@ fn validate_type(c: &Checker, src: &String, pos: Int,
                 msg = msg + int_to_string(args.len() - 1);
                 return die_sem_int(src, pos, &"E102", &msg);
             }
+        }
+        if c.cur_meta_key.len() > 0 {
+            meta_check_deprecated(c, src, pos, &"type",
+                                  &"", &name, &"type");
         }
         var i: Int = 1;
         while i < args.len() {
@@ -3607,6 +3621,8 @@ fn is_builtin_name(name: &String) -> Bool {
         || num_conversion_target(name).len() > 0
         || str_eq(name, &"char_string") || str_eq(name, &"byte_string")
         || str_eq(name, &"os_random")
+        || str_eq(name, &"float_bits")
+        || str_eq(name, &"float_from_bits")
         || str_eq(name, &"tcp_connect") || str_eq(name, &"tcp_listen")
         || str_eq(name, &"tcp_accept") || str_eq(name, &"tcp_send")
         || str_eq(name, &"tcp_recv") || str_eq(name, &"tcp_close")
@@ -4085,9 +4101,13 @@ fn register_method(c: &mut Checker, src: &String, pos: Int,
         msg = msg + "` is a builtin of `Generator` and cannot be redefined";
         return die_sem_int(src, pos, &"E101", &msg);
     }
-    if str_eq(owner, &"Task") && str_eq(&name, &"join") {
-        return die_sem_int(src, pos, &"E101",
-            &"method `join` is a builtin of `Task` and cannot be redefined");
+    if str_eq(owner, &"Task")
+        && (str_eq(&name, &"join")
+            || str_eq(&name, &"is_done")) {
+        var msg: String = "method `";
+        msg = msg + &name;
+        msg = msg + "` is a builtin of `Task` and cannot be redefined";
+        return die_sem_int(src, pos, &"E101", &msg);
     }
     if str_eq(owner, &"CancelToken")
         && (str_eq(&name, &"cancel")
@@ -6449,12 +6469,41 @@ fn meta_check_deprecated(c: &Checker, src: &String, pos: Int,
         if allow_idx >= 0 {
             return pos;
         }
+        // Owner methods are exempt for a deprecated type,
+        // field or variant (closure17), as in Stage 0:
+        // the type's own implementation may name itself
+        // and use its deprecated members.
+        if str_eq(&cur[0], &"method") {
+            if str_eq(target, &"type")
+                && str_eq(&cur[1], name) {
+                return pos;
+            }
+            if (str_eq(target, &"field")
+                || str_eq(target, &"variant"))
+                && str_eq(&cur[1], owner) {
+                return pos;
+            }
+        }
     }
     var msg: String = "use of deprecated ";
-    msg = msg + display;
-    msg = msg + " `";
-    msg = msg + name;
-    msg = msg + "`";
+    if str_eq(target, &"field") {
+        msg = msg + "field `";
+        msg = msg + name;
+        msg = msg + "` of `";
+        msg = msg + owner;
+        msg = msg + "`";
+    } else if str_eq(target, &"variant") {
+        msg = msg + "variant `";
+        msg = msg + owner;
+        msg = msg + "::";
+        msg = msg + name;
+        msg = msg + "`";
+    } else {
+        msg = msg + display;
+        msg = msg + " `";
+        msg = msg + name;
+        msg = msg + "`";
+    }
     if c.meta_msg[idx].len() > 0 {
         msg = msg + ": ";
         msg = msg + &c.meta_msg[idx];
@@ -6554,6 +6603,22 @@ fn builtin_call_type(c: &mut Checker, src: &String, pos: Int,
                           &"sleep_ms argument");
         }
         return "Unit";
+    }
+    if str_eq(name, &"float_bits") || str_eq(name, &"float_from_bits") {
+        arity_check(c, src, pos, 1, &what);
+        if c.arg_types.len() == 1 {
+            if str_eq(name, &"float_bits") {
+                expect_compat(c, src, pos, &"Float", &arg_types[0],
+                              &what);
+            } else {
+                expect_compat(c, src, pos, &"Int", &arg_types[0],
+                              &what);
+            }
+        }
+        if str_eq(name, &"float_bits") {
+            return "Int";
+        }
+        return "Float";
     }
     if str_eq(name, &"arg") || str_eq(name, &"char_string")
         || str_eq(name, &"byte_string")
@@ -7128,6 +7193,11 @@ fn method_call_type(c: &mut Checker, src: &String, pos: Int,
         }
     }
     let owner: String = owner_of(&recv);
+    if str_eq(&owner, &"Task")
+        && str_eq(method, &"is_done") {
+        arity_check(c, src, pos, 0, &what);
+        return "Bool";
+    }
     if str_eq(&owner, &"Task") && str_eq(method, &"join") {
         arity_check(c, src, pos, 0, &what);
         if c.checking == 1 && is_ref_type(recv_type) {
@@ -7454,8 +7524,14 @@ fn constructor_type(c: &mut Checker, src: &String, pos: Int,
             return "(Result ? ?)";
         }
     }
+    // `@deprecated` type/variant construction (closure17);
+    // also covers associated functions `Old::make()`.
+    meta_check_deprecated(c, src, pos, &"type", &"", owner,
+                          &"type");
     let vidx: Int = find_variant(c, owner, variant);
     if vidx >= 0 {
+        meta_check_deprecated(c, src, pos, &"variant",
+                              owner, variant, &"variant");
         let payload: List<String> =
             split_char(&c.var_payloads[vidx], 59);
         let oidx: Int = find_in(&c.type_names, owner);
@@ -7652,7 +7728,8 @@ fn constructor_type(c: &mut Checker, src: &String, pos: Int,
 }
 
 fn field_type(c: &mut Checker, src: &String, pos: Int,
-              recv_type: &String, field: &String) -> String {
+              recv_type: &String, field: &String,
+              dep_check: Int) -> String {
     let recv: String = expand_alias(c, &strip_ref(recv_type), 0);
     if str_eq(&type_head(&recv), &"tuple-type") {
         let args: List<String> = type_args(&recv);
@@ -7744,6 +7821,13 @@ fn field_type(c: &mut Checker, src: &String, pos: Int,
     let decl: String = dup(&c.field_owners[fidx]);
     check_visibility(c, src, pos, &decl, c.field_vis[fidx],
                      &"field", field);
+    if dep_check == 1 {
+        // `@deprecated` field read/write (closure17);
+        // struct patterns pass dep_check 0, as Stage 0
+        // does not enforce there.
+        meta_check_deprecated(c, src, pos, &"field",
+                              &decl, field, &"field");
+    }
     var ty: String = dup(&c.field_types[fidx]);
     let oidx: Int = find_in(&c.type_names, &owner);
     if oidx >= 0 {
@@ -8468,7 +8552,7 @@ fn parse_postfix(c: &mut Checker, src: &String, pos: Int, ns: Bool,
             let recv_type: String = dup(&ty);
             let recv_place: Int = c.last_place;
             let recv_bare: String = dup(&c.last_bare);
-            let fty: String = field_type(c, src, dot_pos, &recv_type, &field);
+            let fty: String = field_type(c, src, dot_pos, &recv_type, &field, 1);
             let is_method: Bool =
                 find_method_chain(
                     c, &owner_of(&strip_ref(&recv_type)),
@@ -8996,6 +9080,11 @@ fn parse_primary(c: &mut Checker, src: &String, pos: Int, ns: Bool,
             }
             let vidx: Int = find_variant(c, &name, &part);
             if vidx >= 0 {
+                meta_check_deprecated(c, src, pos, &"type",
+                                      &"", &name, &"type");
+                meta_check_deprecated(c, src, pos,
+                                      &"variant", &name,
+                                      &part, &"variant");
                 let payload: List<String> =
                     split_char(&c.var_payloads[vidx], 59);
                 if payload.len() == 0 {
@@ -9242,6 +9331,9 @@ fn parse_struct_lit(c: &mut Checker, src: &String, pos: Int,
         msg = msg + "`";
         die_sem_int(src, pos, &"E102", &msg);
     }
+    // `@deprecated` type construction (closure17).
+    meta_check_deprecated(c, src, pos, &"type", &"", &name,
+                          &"type");
     var seen: List<String> = [];
     var lit_fields: List<String> = [];
     var lit_ftys: List<String> = [];
@@ -9278,6 +9370,9 @@ fn parse_struct_lit(c: &mut Checker, src: &String, pos: Int,
                 check_visibility(c, src, pos, &decl,
                                  c.field_vis[fidx], &"field",
                                  &field);
+                meta_check_deprecated(c, src, pos,
+                                      &"field", &decl,
+                                      &field, &"field");
                 lit_fields.push(dup(&field));
                 lit_ftys.push(dup(&c.field_types[fidx]));
                 lit_vtys.push(dup(&value_r.text));
@@ -10313,7 +10408,7 @@ fn parse_pattern_atom_check(c: &mut Checker, src: &String, pos: Int,
                         die_sem_int(src, field_pos, &"E101", &msg);
                     }
                     let fty: String = field_type(c, src, pos, &scrut,
-                                                 &field_r.text);
+                                                 &field_r.text, 0);
                     let colon_end: Int = eat(src, p, &":");
                     if colon_end != p {
                         var sub_r: Res = parse_pattern_check(
@@ -10401,6 +10496,9 @@ fn parse_pattern_atom_check(c: &mut Checker, src: &String, pos: Int,
                 let owner: String = owner_of(&scrut);
                 let vidx: Int = find_variant(c, &owner, &name);
                 if vidx >= 0 {
+                    meta_check_deprecated(
+                        c, src, pos, &"variant", &owner,
+                        &name, &"variant");
                     known_variant = true;
                     payload = split_char(&c.var_payloads[vidx], 59);
                     let oidx: Int = find_in(&c.type_names, &owner);
@@ -10509,6 +10607,11 @@ fn parse_pattern_atom_check(c: &mut Checker, src: &String, pos: Int,
                     msg = msg + "` does not belong to ";
                     msg = msg + display_type(&scrut);
                     die_sem_int(src, pos, &"E102", &msg);
+                }
+                if find_variant(c, &owner, &name) >= 0 {
+                    meta_check_deprecated(
+                        c, src, pos, &"variant", &owner,
+                        &name, &"variant");
                 }
             }
             return Res { text: "variant:" + name, pos: p };
@@ -13210,6 +13313,11 @@ fn check_program(c: &mut Checker, src: &String) -> Int {
             p = expect(src, p, &":");
             var type_r: Res = parse_type(src, p, 1);
             p = type_r.pos;
+            // A const's type and initializer are checked
+            // contexts for `@deprecated` (closure17).
+            let saved_cur_key: String = dup(&c.cur_meta_key);
+            c.cur_meta_key = meta_key(&"const", &"",
+                                      &name_r.text);
             validate_type(c, src, item_pos, &type_r.text);
             p = expect(src, p, &"=");
             let expr_start: Int = p;
@@ -13218,6 +13326,7 @@ fn check_program(c: &mut Checker, src: &String) -> Int {
                 &src.slice(expr_start,
                            skip_pipe_lhs(src, p, false)));
             var value_r: Res = parse_expr(c, src, p, false, 1);
+            c.cur_meta_key = saved_cur_key;
             p = value_r.pos;
             p = expect(src, p, &";");
             if c.checking == 1
@@ -13306,6 +13415,14 @@ fn check_program(c: &mut Checker, src: &String) -> Int {
                     msg = msg + &trait_name;
                     msg = msg + "`";
                     die_sem_int(src, item_pos, &"E101", &msg);
+                }
+                if trait_name.len() > 0 {
+                    // Implementing a `@deprecated` trait
+                    // (closure17); implementing a trait for
+                    // a deprecated type stays allowed.
+                    meta_check_deprecated(
+                        c, src, item_pos, &"type", &"",
+                        &trait_name, &"type");
                 }
             }
             p = expect(src, p, &"{");
@@ -13586,9 +13703,13 @@ fn check_program(c: &mut Checker, src: &String) -> Int {
 // literals, and (compiler only) imports are inlined once per
 // file with cycle detection. Files with no meta constructs
 // pass through byte-identical, so positions and the self-host
-// fixed point are unaffected. Reflection and macros are
-// same-file, as Stage 0; derive/annotation data crosses files
-// through the generated impl/meta constants.
+// fixed point are unaffected. Reflection is same-file, as
+// Stage 0; macros are exported across imports (closure17:
+// plain/pub re-export, names selection/renaming, alias
+// `lib::m!(...)`, variadic `rest...` parameters), and
+// derive/annotation data crosses files through the
+// generated impl/meta constants (`@deprecated` on types,
+// struct fields and enum variants included).
 
 struct MTok {
     kind: Int,
@@ -13616,6 +13737,19 @@ struct Meta {
     macro_body_cnt: List<Int>,
     macro_toks: List<MTok>,
     macro_pos: List<Int>,
+    macro_origin: List<String>,
+    macro_seed_orig: List<String>,
+    macro_seed_disp: List<String>,
+    hc_paths: List<String>,
+    hc_off: List<Int>,
+    hc_cnt: List<Int>,
+    hc_names: List<String>,
+    hc_params: List<String>,
+    hc_origins: List<String>,
+    hc_body_off: List<Int>,
+    hc_body_cnt: List<Int>,
+    hc_toks: List<MTok>,
+    hc_stack: List<String>,
     decl_names: List<String>,
     type_names: List<String>,
     type_kinds: List<String>,
@@ -13906,11 +14040,19 @@ fn meta_needs_expand(src: &String, inline_imports: Int) -> Bool {
                 && (prev == 0 || prev == 2 || prev == 3) {
                 return true;
             }
-            if k + 1 < n && src.byte_at(k) == 33
-                && src.byte_at(k + 1) == 40
+            if k < n && src.byte_at(k) == 33
                 && prev != 5
                 && !meta_word_is_keyword(src, i, j) {
-                return true;
+                // `name ! (` with spaces is still a macro
+                // invocation (the desugar renders the
+                // mangled alias/renamed names that way).
+                var q2: Int = k + 1;
+                while q2 < n && is_space(src.byte_at(q2)) {
+                    q2 = q2 + 1;
+                }
+                if q2 < n && src.byte_at(q2) == 40 {
+                    return true;
+                }
             }
             prev = 6;
             i = j;
@@ -16546,6 +16688,31 @@ fn mt_primary(m: &mut Meta, toks: &List<MTok>, i: Int,
             return mt_expand_invocation(
                 m, toks, pos, out, env);
         }
+        // Alias macro invocation `lib::m!(` (closure17),
+        // reached as written inside f-string holes where
+        // the desugar cannot rewrite it to the mangled
+        // seeded name.
+        if mt_is(toks, pos + 1, &"::")
+            && mt_kind(toks, pos + 2) == 0
+            && mt_is(toks, pos + 3, &"!")
+            && mt_is(toks, pos + 4, &"(") {
+            var disp: String = dup(&text);
+            disp = disp + "::" + &mt_text(toks, pos + 2);
+            if meta_macro_index(m, &disp) >= 0 {
+                var synth: List<MTok> = [];
+                var name_tok: MTok = mt_at(toks, pos);
+                name_tok.text = disp;
+                synth.push(name_tok);
+                var si: Int = pos + 3;
+                while si < toks.len() {
+                    synth.push(mt_at(toks, si));
+                    si = si + 1;
+                }
+                let r: Int = mt_expand_invocation(
+                    m, &synth, 0, out, env);
+                return pos + r + 2;
+            }
+        }
         // Qualified path A::B::C (segments never renamed).
         if mt_is(toks, pos + 1, &"::") {
             mt_emit_ident(m, toks, pos, out, env);
@@ -17108,6 +17275,19 @@ fn meta_macro_index(m: &Meta, name: &String) -> Int {
         }
         i = i + 1;
     }
+    // Written-name fallback (closure17): inside an
+    // f-string hole the langtools desugar cannot rewrite
+    // a renamed (`thrice!(`) or alias (`lib::triple!(`)
+    // invocation to its mangled seeded name, so resolve
+    // it by the seeded display name.
+    i = 0;
+    while i < m.macro_names.len() {
+        if m.macro_origin[i].len() > 0
+            && str_eq(&m.macro_seed_disp[i], name) {
+            return i;
+        }
+        i = i + 1;
+    }
     return 0 - 1;
 }
 
@@ -17355,7 +17535,9 @@ fn mt_expand_invocation(m: &mut Meta, toks: &List<MTok>,
     if mi < 0 {
         var msg: String = "unknown macro `";
         msg = msg + &name;
-        msg = msg + "!`";
+        msg = msg + "!`; define it in this file with `macro ";
+        msg = msg + &name;
+        msg = msg + "(...) => ...;` or import a file that defines it";
         meta_die(toks, i, &msg);
     }
     if env.depth >= 64 {
@@ -17405,7 +17587,20 @@ fn mt_expand_invocation(m: &mut Meta, toks: &List<MTok>,
     } else {
         params.len()
     };
-    if arg_starts.len() != want {
+    let variadic: Bool = want > 0
+        && ends_with(&params[want - 1], &"...");
+    let fixed: Int = if variadic { want - 1 } else { want };
+    if variadic && arg_starts.len() < fixed {
+        var msg: String = "macro `";
+        msg = msg + &name;
+        msg = msg + "!` takes at least ";
+        msg = msg + int_to_string(fixed);
+        msg = msg
+            + " argument(s) (last parameter is variadic), found ";
+        msg = msg + int_to_string(arg_starts.len());
+        meta_die(toks, i, &msg);
+    }
+    if !variadic && arg_starts.len() != want {
         var msg: String = "macro `";
         msg = msg + &name;
         msg = msg + "!` expects ";
@@ -17434,10 +17629,13 @@ fn mt_expand_invocation(m: &mut Meta, toks: &List<MTok>,
         a = a + 1;
     }
     // Transform each argument in the caller environment.
+    // A variadic tail parameter substitutes as a list
+    // literal of the remaining arguments (possibly empty),
+    // so `f(...rest)` spreads them into a variadic call.
     var child: MEnv = menv_empty();
     child.depth = env.depth + 1;
     a = 0;
-    while a < arg_starts.len() {
+    while a < fixed {
         child.names.push(dup(&params[a]));
         child.arg_off.push(child.arg_toks.len());
         var arg_out: List<MTok> = [];
@@ -17462,6 +17660,41 @@ fn mt_expand_invocation(m: &mut Meta, toks: &List<MTok>,
             q = q + 1;
         }
         a = a + 1;
+    }
+    if variadic {
+        let vname: String = params[fixed].slice(
+            0, params[fixed].len() - 3);
+        child.names.push(vname);
+        child.arg_off.push(child.arg_toks.len());
+        var list_out: List<MTok> = [];
+        meta_push_text(&mut list_out, &"[", toks[i].line);
+        a = fixed;
+        while a < arg_starts.len() {
+            if a > fixed {
+                meta_push_text(&mut list_out, &",",
+                               toks[i].line);
+            }
+            var p: Int = mt_expr(m, toks, arg_starts[a],
+                                 &mut list_out, env, 0, false);
+            while p < arg_ends[a] {
+                if mt_is_assign_op(&mt_text(toks, p)) {
+                    list_out.push(mt_at(toks, p));
+                    p = mt_expr(m, toks, p + 1,
+                                &mut list_out, env, 0, false);
+                } else {
+                    list_out.push(mt_at(toks, p));
+                    p = p + 1;
+                }
+            }
+            a = a + 1;
+        }
+        meta_push_text(&mut list_out, &"]", toks[i].line);
+        child.arg_cnt.push(list_out.len());
+        var q: Int = 0;
+        while q < list_out.len() {
+            child.arg_toks.push(mt_at(&list_out, q));
+            q = q + 1;
+        }
     }
     // Transform the template in the child environment.
     let body_off: Int = m.macro_body_off[mi];
@@ -17978,9 +18211,28 @@ fn meta_prescan(m: &mut Meta, toks: &List<MTok>) -> Unit {
                 msg = msg + "`";
                 meta_die(toks, pos, &msg);
             }
+            // A names-imported macro renamed to this name
+            // is seeded under a mangled name; a local macro
+            // of the written name still duplicates it.
+            var sd: Int = 0;
+            while sd < m.macro_seed_disp.len() {
+                if str_eq(&m.macro_seed_disp[sd], &name)
+                    && !str_eq(&m.macro_names[sd], &name) {
+                    var msg: String = "duplicate macro `";
+                    msg = msg + &name;
+                    msg = msg + "`";
+                    meta_die(toks, pos, &msg);
+                }
+                sd = sd + 1;
+            }
             var params: List<String> = [];
             var p: Int = pos + 3;
             while p < toks.len() && !mt_is(toks, p, &")") {
+                if mt_is(toks, p, &"..")
+                    && mt_is(toks, p + 1, &".") {
+                    meta_die(toks, p,
+                             &"a variadic macro parameter is written `name...`");
+                }
                 if mt_kind(toks, p) == 0 {
                     let pname: String = mt_text(toks, p);
                     var q: Int = 0;
@@ -17996,7 +18248,21 @@ fn meta_prescan(m: &mut Meta, toks: &List<MTok>) -> Unit {
                         }
                         q = q + 1;
                     }
-                    params.push(pname);
+                    if mt_is(toks, p + 1, &"..")
+                        && mt_is(toks, p + 2, &".") {
+                        // Variadic tail (closure17): stored
+                        // as `name...` in the parameter list;
+                        // it must be the last parameter. (The
+                        // tokenizer lexes `...` as `..` `.`.)
+                        if !mt_is(toks, p + 3, &")") {
+                            meta_die(toks, p,
+                                     &"a variadic macro parameter `name...` must be the last parameter");
+                        }
+                        params.push(pname + "...");
+                        p = p + 2;
+                    } else {
+                        params.push(pname);
+                    }
                 }
                 p = p + 1;
             }
@@ -18033,7 +18299,7 @@ fn meta_prescan(m: &mut Meta, toks: &List<MTok>) -> Unit {
                     p = p + 1;
                 }
             }
-            m.macro_names.push(name);
+            m.macro_names.push(dup(&name));
             var joined: String = "";
             var q: Int = 0;
             while q < params.len() {
@@ -18047,6 +18313,9 @@ fn meta_prescan(m: &mut Meta, toks: &List<MTok>) -> Unit {
             m.macro_body_off.push(m.macro_toks.len());
             m.macro_body_cnt.push(p - body_start);
             m.macro_pos.push(pos);
+            m.macro_origin.push("");
+            m.macro_seed_orig.push(dup(&name));
+            m.macro_seed_disp.push(dup(&name));
             var k: Int = body_start;
             while k < p {
                 m.macro_toks.push(mt_at(toks, k));
@@ -18091,30 +18360,540 @@ fn meta_prescan(m: &mut Meta, toks: &List<MTok>) -> Unit {
             pos = pos + 1;
         }
     }
-    // Macro/declaration collisions.
+    // Macro/declaration collisions. An alias-imported
+    // macro (`lib::m!`) lives in the alias namespace and
+    // cannot collide with a local declaration; plain and
+    // names-imported macros collide under their written
+    // (display) name, as in Stage 0.
     var i: Int = 0;
     while i < m.macro_names.len() {
-        var j: Int = 0;
-        while j < m.decl_names.len() {
-            if str_eq(&m.macro_names[i], &m.decl_names[j]) {
-                var msg: String = "macro `";
-                msg = msg + &m.macro_names[i];
-                msg = msg + "` conflicts with the declaration of the same name";
-                meta_die(toks, m.macro_pos[i], &msg);
+        if !starts_with(&m.macro_origin[i], &"alias\t") {
+            var j: Int = 0;
+            while j < m.decl_names.len() {
+                if str_eq(&m.macro_seed_disp[i],
+                          &m.decl_names[j]) {
+                    var msg: String = if m.macro_origin[i].len() > 0 {
+                        "imported macro `"
+                    } else {
+                        "macro `"
+                    };
+                    msg = msg + &m.macro_seed_disp[i];
+                    msg = msg + if m.macro_origin[i].len() > 0 {
+                        "` collides with the top-level declaration of the same name in this file; import it by name or alias"
+                    } else {
+                        "` conflicts with the declaration of the same name"
+                    };
+                    meta_die(toks, m.macro_pos[i], &msg);
+                }
+                j = j + 1;
             }
-            j = j + 1;
-        }
-        j = 0;
-        while j < m.type_names.len() {
-            if str_eq(&m.macro_names[i], &m.type_names[j]) {
-                var msg: String = "macro `";
-                msg = msg + &m.macro_names[i];
-                msg = msg + "` conflicts with the declaration of the same name";
-                meta_die(toks, m.macro_pos[i], &msg);
+            j = 0;
+            while j < m.type_names.len() {
+                if str_eq(&m.macro_seed_disp[i],
+                          &m.type_names[j]) {
+                    var msg: String = if m.macro_origin[i].len() > 0 {
+                        "imported macro `"
+                    } else {
+                        "macro `"
+                    };
+                    msg = msg + &m.macro_seed_disp[i];
+                    msg = msg + if m.macro_origin[i].len() > 0 {
+                        "` collides with the top-level declaration of the same name in this file; import it by name or alias"
+                    } else {
+                        "` conflicts with the declaration of the same name"
+                    };
+                    meta_die(toks, m.macro_pos[i], &msg);
+                }
+                j = j + 1;
             }
-            j = j + 1;
         }
         i = i + 1;
+    }
+}
+
+// ---------- closure17: macro export across imports ----------
+// Mirrors Stage 0's loader harvest (src/main.rs
+// harvest_macros/harvest_macro_file): a file exports its own
+// macros plus those it plain/`pub`-imports (transitively);
+// alias and names imports do not re-export. The importing
+// file is seeded before its prescan: plain imports under
+// the macro's own name, names imports only for the listed
+// macros (renamed ones under a mangled name the langtools
+// desugar rewrites `alias!(` invocations to), and alias
+// imports under a mangled name the desugar rewrites
+// `lib::m!(` invocations to, so the plain name stays
+// unknown under an alias/names import exactly as Stage 0.
+// Diamond imports of one definition (same origin file)
+// dedupe; two origins for one seeded name are E205.
+// A macro body invoking a sibling macro works under plain
+// import (both are seeded); under alias/names the sibling
+// is not seeded under the name the body uses, matching
+// Stage 0's named remainder there.
+
+struct MetaImports {
+    targets: List<String>,
+    kinds: List<Int>,
+    aliases: List<String>,
+    names: List<String>,
+    poss: List<Int>
+}
+
+fn meta_alias_macro_name(alias: &String,
+                         name: &String) -> String {
+    var out: String = "__yev_amacro_";
+    out = out + int_to_string(alias.len());
+    out = out + "_";
+    out = out + alias;
+    out = out + "_";
+    out = out + name;
+    return out;
+}
+
+fn meta_renamed_macro_name(orig: &String,
+                           alias: &String) -> String {
+    var out: String = "__yev_rmacro_";
+    out = out + int_to_string(orig.len());
+    out = out + "_";
+    out = out + orig;
+    out = out + "_";
+    out = out + alias;
+    return out;
+}
+
+// Top-level imports of a token stream, in written form
+// (before the langtools desugar rewrites rich imports to
+// plain ones). kind: 0 plain/pub, 1 alias, 2 names,
+// 3 cfg-dropped or unknown condition (skipped here; the
+// desugar reports an unknown condition). names holds the
+// selected entries joined by ';', each `orig` or
+// `orig=renamed`.
+fn meta_scan_imports(toks: &List<MTok>) -> MetaImports {
+    var out: MetaImports = MetaImports {
+        targets: [], kinds: [], aliases: [], names: [],
+        poss: []
+    };
+    var depth: Int = 0;
+    var i: Int = 0;
+    while i < toks.len() {
+        if mt_is(toks, i, &"{") {
+            depth = depth + 1;
+        } else if mt_is(toks, i, &"}") {
+            depth = depth - 1;
+        }
+        var at: Int = 0 - 1;
+        if depth == 0 && mt_is(toks, i, &"import")
+            && mt_kind(toks, i + 1) == 2 {
+            at = i;
+        } else if depth == 0 && mt_is(toks, i, &"pub")
+            && mt_is(toks, i + 1, &"import")
+            && mt_kind(toks, i + 2) == 2 {
+            at = i + 1;
+        }
+        if at >= 0 {
+            let target: String = meta_unescape_string(
+                &mt_text(toks, at + 1));
+            var j: Int = at + 2;
+            var kind: Int = 0;
+            var alias: String = "";
+            var names: String = "";
+            if mt_is(toks, j, &"as")
+                && mt_kind(toks, j + 1) == 0 {
+                kind = 1;
+                alias = mt_text(toks, j + 1);
+                j = j + 2;
+            } else if mt_is(toks, j, &"{") {
+                kind = 2;
+                j = j + 1;
+                while j < toks.len()
+                    && !mt_is(toks, j, &"}") {
+                    if mt_kind(toks, j) == 0 {
+                        var entry: String =
+                            mt_text(toks, j);
+                        j = j + 1;
+                        if mt_is(toks, j, &"as")
+                            && mt_kind(toks, j + 1) == 0 {
+                            entry = entry + "=";
+                            entry = entry
+                                + &mt_text(toks, j + 1);
+                            j = j + 2;
+                        }
+                        if names.len() > 0 {
+                            names = names + ";";
+                        }
+                        names = names + &entry;
+                    } else {
+                        j = j + 1;
+                    }
+                }
+                if mt_is(toks, j, &"}") {
+                    j = j + 1;
+                }
+            }
+            if mt_is(toks, j, &"if") {
+                j = j + 1;
+                var negated: Bool = false;
+                if mt_is(toks, j, &"!") {
+                    negated = true;
+                    j = j + 1;
+                }
+                let cond: String = mt_text(toks, j);
+                j = j + 1;
+                var holds: Int = 0 - 1;
+                if str_eq(&cond, &"linux")
+                    || str_eq(&cond, &"unix")
+                    || str_eq(&cond, &"debug") {
+                    holds = 1;
+                } else if str_eq(&cond, &"macos")
+                    || str_eq(&cond, &"windows")
+                    || str_eq(&cond, &"android")
+                    || str_eq(&cond, &"ios")
+                    || str_eq(&cond, &"release") {
+                    holds = 0;
+                }
+                if holds < 0 {
+                    kind = 3;
+                } else if (holds == 1) == negated {
+                    kind = 3;
+                }
+            }
+            out.targets.push(target);
+            out.kinds.push(kind);
+            out.aliases.push(alias);
+            out.names.push(names);
+            out.poss.push(at);
+            i = j;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn meta_resolve_import_target(m: &mut Meta,
+                              target: &String,
+                              path: &String,
+                              toks: &List<MTok>,
+                              pos: Int) -> String {
+    if meta_starts(target, &"pkg:") {
+        m.pkg_line = toks[pos].line;
+        m.pkg_col = toks[pos].col;
+        let resolved: String = pkg_resolve_import(
+            m, &target.slice(4, target.len()), path);
+        return meta_normalize_path(&resolved);
+    }
+    var resolved: String = dup(target);
+    if !meta_starts(target, &"/") {
+        resolved = meta_dir_of(path) + target;
+    }
+    return meta_normalize_path(&resolved);
+}
+
+// Macros one file exports to its importers (own plus
+// plain/pub transitive), cached in the Meta harvest
+// tables. Returns the cache index, or -1 on an import
+// cycle (the real load reports the cycle). An unreadable
+// file exports nothing here; the real load reports it.
+fn meta_harvest_file(m: &mut Meta, path: &String) -> Int {
+    var ci: Int = 0;
+    while ci < m.hc_paths.len() {
+        if str_eq(&m.hc_paths[ci], path) {
+            return ci;
+        }
+        ci = ci + 1;
+    }
+    var si: Int = 0;
+    while si < m.hc_stack.len() {
+        if str_eq(&m.hc_stack[si], path) {
+            return 0 - 1;
+        }
+        si = si + 1;
+    }
+    let src: String = match read_file(path) {
+        Ok(text) => text,
+        Err(message) => ""
+    };
+    var names: List<String> = [];
+    var params: List<String> = [];
+    var origins: List<String> = [];
+    var body_off: List<Int> = [];
+    var body_cnt: List<Int> = [];
+    var body_toks: List<MTok> = [];
+    if src.len() > 0
+        && (meta_contains(&src, &"macro")
+            || meta_contains(&src, &"import")) {
+        m.hc_stack.push(dup(path));
+        // Plain/pub re-exports first, as Stage 0.
+        let toks0: List<MTok> = meta_tokenize(&src);
+        let imports: MetaImports =
+            meta_scan_imports(&toks0);
+        var ii: Int = 0;
+        while ii < imports.targets.len() {
+            if imports.kinds[ii] == 0 {
+                let resolved: String =
+                    meta_resolve_import_target(
+                        m, &imports.targets[ii], path,
+                        &toks0, imports.poss[ii]);
+                if !str_eq(&resolved, path) {
+                    let hidx: Int =
+                        meta_harvest_file(m, &resolved);
+                    if hidx >= 0 {
+                        let off: Int = m.hc_off[hidx];
+                        let cnt: Int = m.hc_cnt[hidx];
+                        var e: Int = 0;
+                        while e < cnt {
+                            let ename: String =
+                                dup(&m.hc_names[off + e]);
+                            let eorigin: String =
+                                dup(&m.hc_origins[off + e]);
+                            var seen: Bool = false;
+                            var q: Int = 0;
+                            while q < names.len() {
+                                if str_eq(&names[q],
+                                          &ename)
+                                    && str_eq(
+                                        &origins[q],
+                                        &eorigin) {
+                                    seen = true;
+                                }
+                                q = q + 1;
+                            }
+                            if !seen {
+                                names.push(ename);
+                                params.push(dup(
+                                    &m.hc_params[off + e]));
+                                origins.push(eorigin);
+                                body_off.push(
+                                    body_toks.len());
+                                body_cnt.push(
+                                    m.hc_body_cnt[off + e]);
+                                var k: Int = 0;
+                                while k
+                                    < m.hc_body_cnt[off + e] {
+                                    body_toks.push(mt_at(
+                                        &m.hc_toks,
+                                        m.hc_body_off[off + e]
+                                            + k));
+                                    k = k + 1;
+                                }
+                            }
+                            e = e + 1;
+                        }
+                    }
+                }
+            }
+            ii = ii + 1;
+        }
+        // Own macros, from the desugared source so body
+        // forms match what this file's own expansion sees.
+        if meta_contains(&src, &"macro") {
+            let dsrc: String = lt_desugar(&src);
+            let toks: List<MTok> = meta_tokenize(&dsrc);
+            var tmp: Meta = meta_new(&dsrc, 0, 0, 0);
+            meta_prescan(&mut tmp, &toks);
+            var mi: Int = 0;
+            while mi < tmp.macro_names.len() {
+                names.push(dup(&tmp.macro_names[mi]));
+                params.push(dup(&tmp.macro_params[mi]));
+                origins.push(dup(path));
+                body_off.push(body_toks.len());
+                body_cnt.push(tmp.macro_body_cnt[mi]);
+                var k: Int = 0;
+                while k < tmp.macro_body_cnt[mi] {
+                    body_toks.push(mt_at(
+                        &tmp.macro_toks,
+                        tmp.macro_body_off[mi] + k));
+                    k = k + 1;
+                }
+                mi = mi + 1;
+            }
+        }
+        m.hc_stack.pop();
+    }
+    let idx: Int = m.hc_paths.len();
+    m.hc_paths.push(dup(path));
+    m.hc_off.push(m.hc_names.len());
+    m.hc_cnt.push(names.len());
+    var e: Int = 0;
+    while e < names.len() {
+        m.hc_names.push(dup(&names[e]));
+        m.hc_params.push(dup(&params[e]));
+        m.hc_origins.push(dup(&origins[e]));
+        m.hc_body_off.push(m.hc_toks.len() + body_off[e]);
+        m.hc_body_cnt.push(body_cnt[e]);
+        e = e + 1;
+    }
+    var k: Int = 0;
+    while k < body_toks.len() {
+        m.hc_toks.push(mt_at(&body_toks, k));
+        k = k + 1;
+    }
+    return idx;
+}
+
+// Seed one exported macro (cache entry `entry`) into the
+// importing file's macro table under `seed_name`.
+fn meta_seed_one(m: &mut Meta, toks: &List<MTok>,
+                 pos: Int, seed_pos: Int,
+                 seed_name: &String, disp: &String,
+                 orig: &String, origin: &String,
+                 entry: Int) -> Unit {
+    var i: Int = 0;
+    while i < m.macro_names.len() {
+        if str_eq(&m.macro_names[i], seed_name) {
+            if str_eq(&m.macro_origin[i], origin)
+                && str_eq(&m.macro_seed_orig[i], orig) {
+                return;
+            }
+            var msg: String = "macro `";
+            msg = msg + disp;
+            msg = msg
+                + "` is exported by more than one import; import one of them by name (`import \"...\" { ";
+            msg = msg + disp;
+            msg = msg + " as other };`) or by alias";
+            meta_die(toks, pos, &msg);
+        }
+        i = i + 1;
+    }
+    m.macro_names.push(dup(seed_name));
+    m.macro_params.push(dup(&m.hc_params[entry]));
+    m.macro_body_off.push(m.macro_toks.len());
+    m.macro_body_cnt.push(m.hc_body_cnt[entry]);
+    m.macro_pos.push(seed_pos);
+    m.macro_origin.push(dup(origin));
+    m.macro_seed_orig.push(dup(orig));
+    m.macro_seed_disp.push(dup(disp));
+    var k: Int = 0;
+    while k < m.hc_body_cnt[entry] {
+        m.macro_toks.push(mt_at(
+            &m.hc_toks, m.hc_body_off[entry] + k));
+        k = k + 1;
+    }
+}
+
+// Seed the macros visible to the file at `path` through
+// the imports written in `src` (original, pre-desugar
+// source, so alias/names kinds are still visible).
+// `seed_pos` is the token index recorded for seeded
+// macros in the importing file's token stream (the
+// import position, or an override when that stream has
+// the imports stripped, as in the compiler).
+fn meta_seed_imported_macros(m: &mut Meta, src: &String,
+                             path: &String,
+                             seed_pos_override: Int) -> Unit {
+    if path.len() == 0
+        || !meta_contains(src, &"import") {
+        return;
+    }
+    let toks: List<MTok> = meta_tokenize(src);
+    let imports: MetaImports = meta_scan_imports(&toks);
+    let self_path: String = meta_normalize_path(path);
+    var ii: Int = 0;
+    while ii < imports.targets.len() {
+        if imports.kinds[ii] != 3 {
+            let resolved: String =
+                meta_resolve_import_target(
+                    m, &imports.targets[ii], path, &toks,
+                    imports.poss[ii]);
+            if !str_eq(&resolved, &self_path) {
+                let hidx: Int =
+                    meta_harvest_file(m, &resolved);
+                if hidx >= 0 {
+                    let off: Int = m.hc_off[hidx];
+                    let cnt: Int = m.hc_cnt[hidx];
+                    let seed_pos: Int =
+                        if seed_pos_override >= 0 {
+                            seed_pos_override
+                        } else {
+                            imports.poss[ii]
+                        };
+                    var e: Int = 0;
+                    while e < cnt {
+                        let entry: Int = off + e;
+                        let ename: String =
+                            dup(&m.hc_names[entry]);
+                        let eorigin: String =
+                            dup(&m.hc_origins[entry]);
+                        if imports.kinds[ii] == 0 {
+                            meta_seed_one(
+                                m, &toks,
+                                imports.poss[ii], seed_pos,
+                                &ename, &ename, &ename,
+                                &eorigin, entry);
+                        } else if imports.kinds[ii] == 1 {
+                            let alias: String =
+                                dup(&imports.aliases[ii]);
+                            let seed_name: String =
+                                meta_alias_macro_name(
+                                    &alias, &ename);
+                            var disp: String = dup(&alias);
+                            disp = disp + "::" + &ename;
+                            var origin: String = "alias\t";
+                            origin = origin + &eorigin;
+                            meta_seed_one(
+                                m, &toks,
+                                imports.poss[ii], seed_pos,
+                                &seed_name, &disp, &ename,
+                                &origin, entry);
+                        } else {
+                            let entries: List<String> =
+                                meta_split_semi(
+                                    &imports.names[ii]);
+                            var q: Int = 0;
+                            while q < entries.len() {
+                                var orig: String =
+                                    dup(&entries[q]);
+                                var renamed: String = "";
+                                var bi: Int = 0;
+                                while bi < orig.len() {
+                                    if orig.byte_at(bi)
+                                        == 61 {
+                                        renamed = orig.slice(
+                                            bi + 1,
+                                            orig.len());
+                                        orig = orig.slice(
+                                            0, bi);
+                                        bi = orig.len();
+                                    } else {
+                                        bi = bi + 1;
+                                    }
+                                }
+                                if str_eq(&orig, &ename) {
+                                    if renamed.len() > 0
+                                        && !str_eq(
+                                            &renamed,
+                                            &ename) {
+                                        let seed_name: String =
+                                            meta_renamed_macro_name(
+                                                &ename,
+                                                &renamed);
+                                        meta_seed_one(
+                                            m, &toks,
+                                            imports.poss[ii],
+                                            seed_pos,
+                                            &seed_name,
+                                            &renamed,
+                                            &ename,
+                                            &eorigin,
+                                            entry);
+                                    } else {
+                                        meta_seed_one(
+                                            m, &toks,
+                                            imports.poss[ii],
+                                            seed_pos,
+                                            &ename, &ename,
+                                            &ename,
+                                            &eorigin,
+                                            entry);
+                                    }
+                                }
+                                q = q + 1;
+                            }
+                        }
+                        e = e + 1;
+                    }
+                }
+            }
+        }
+        ii = ii + 1;
     }
 }
 
@@ -18365,9 +19144,14 @@ fn meta_process_members(m: &mut Meta, toks: &List<MTok>,
         if str_eq(&text, &"fn") || str_eq(&text, &"async") {
             if str_eq(kind, &"trait")
                 || str_eq(kind, &"actor") {
+                let mtarget: String =
+                    if str_eq(kind, &"trait") {
+                        "trait methods"
+                    } else {
+                        "actor methods"
+                    };
                 meta_reject_annotations(
-                    toks, &names, &poss,
-                    &"trait/actor methods", &"");
+                    toks, &names, &poss, &mtarget, &"");
             } else {
                 meta_reject_annotations(
                     toks, &names, &poss, &"methods",
@@ -18399,9 +19183,12 @@ fn meta_process_members(m: &mut Meta, toks: &List<MTok>,
             pos = meta_copy_item_rest(m, toks, pos, out, env);
         } else if mt_kind(toks, pos) == 0
             && mt_is(toks, pos + 1, &":") {
-            // Class field.
+            // Class field. Annotations on class fields
+            // stay rejected, as in Stage 0 (annotate the
+            // class or a method); struct fields take
+            // `@deprecated` in meta_process_type.
             meta_reject_annotations(toks, &names, &poss,
-                                    &"fields", &"");
+                                    &"class fields", &"");
             out.push(mt_at(toks, pos));
             out.push(mt_at(toks, pos + 1));
             pos = mt_copy_type(m, toks, pos + 2, out, env);
@@ -18570,6 +19357,35 @@ fn meta_process_property(m: &mut Meta, toks: &List<MTok>,
         }
     }
     return pos;
+}
+
+// Is this grouped-import marker const
+// (`__yev_lt_rich_<len>_<orig>_<suffix>`) selecting a
+// macro the harvest seeded into this file?
+fn meta_rich_marker_is_macro(m: &Meta,
+                             cname: &String) -> Bool {
+    let rest: String = cname.slice(14, cname.len());
+    var ulen: Int = 0;
+    var ui: Int = 0;
+    while ui < rest.len()
+        && rest.byte_at(ui) >= 48
+        && rest.byte_at(ui) <= 57 {
+        ulen = ulen * 10 + (rest.byte_at(ui) - 48);
+        ui = ui + 1;
+    }
+    if ui + 1 + ulen > rest.len() {
+        return false;
+    }
+    let orig: String = rest.slice(ui + 1, ui + 1 + ulen);
+    var i: Int = 0;
+    while i < m.macro_seed_orig.len() {
+        if m.macro_origin[i].len() > 0
+            && str_eq(&m.macro_seed_orig[i], &orig) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
 }
 
 // Main per-file expansion. Imports are handled by the caller
@@ -18749,9 +19565,17 @@ fn meta_process_program(m: &mut Meta, toks: &List<MTok>,
         } else if str_eq(&text, &"trait")
             || str_eq(&text, &"interface")
             || str_eq(&text, &"actor") {
-            meta_reject_annotations(toks, &names, &poss,
-                                    &"traits/interfaces/actors",
-                                    &"");
+            if str_eq(&text, &"actor") {
+                meta_reject_annotations(
+                    toks, &names, &poss,
+                    &"traits/interfaces/actors", &"");
+            } else {
+                // `@deprecated` on a trait (closure17).
+                meta_reject_annotations(
+                    toks, &names, &poss,
+                    &"traits/interfaces/actors",
+                    &"deprecated");
+            }
             out.push(mt_at(toks, pos));
             pos = pos + 1;
             var owner: String = "";
@@ -18759,6 +19583,11 @@ fn meta_process_program(m: &mut Meta, toks: &List<MTok>,
                 owner = mt_text(toks, pos);
                 out.push(mt_at(toks, pos));
                 pos = pos + 1;
+            }
+            if names.len() > 0 && owner.len() > 0 {
+                meta_record_annotations(
+                    m, out, line, &names, &args, &"type",
+                    &"", &owner);
             }
             while pos < toks.len()
                 && !mt_is(toks, pos, &"{")
@@ -18780,6 +19609,20 @@ fn meta_process_program(m: &mut Meta, toks: &List<MTok>,
                 out.push(mt_at(toks, pos));
                 pos = pos + 1;
             }
+        } else if str_eq(&text, &"const")
+            && mt_kind(toks, pos + 1) == 0
+            && meta_starts(&mt_text(toks, pos + 1),
+                           &"__yev_lt_rich_")
+            && meta_rich_marker_is_macro(
+                m, &mt_text(toks, pos + 1)) {
+            // Grouped-import marker for a selected macro
+            // (closure17): macros are not declarations the
+            // checker can validate the selection against,
+            // and the harvest already seeded it, so the
+            // marker is dropped.
+            var dummy: List<MTok> = [];
+            pos = meta_copy_item_rest(m, toks, pos,
+                                      &mut dummy, &mut env);
         } else if str_eq(&text, &"const") {
             meta_reject_annotations(toks, &names, &poss,
                                     &"constants",
@@ -18801,7 +19644,14 @@ fn meta_process_program(m: &mut Meta, toks: &List<MTok>,
             }
         } else if str_eq(&text, &"type") {
             meta_reject_annotations(toks, &names, &poss,
-                                    &"type aliases", &"");
+                                    &"type aliases",
+                                    &"deprecated");
+            if names.len() > 0
+                && mt_kind(toks, pos + 1) == 0 {
+                meta_record_annotations(
+                    m, out, line, &names, &args, &"type",
+                    &"", &mt_text(toks, pos + 1));
+            }
             pos = meta_copy_item_rest(m, toks, pos, out,
                                       &mut env);
         } else {
@@ -18869,7 +19719,16 @@ fn meta_process_type(m: &mut Meta, toks: &List<MTok>,
         }
     }
     meta_reject_annotations(toks, names, poss,
-                            &"types", &"derive");
+                            &"types",
+                            &"derive deprecated");
+    if names.len() > 0 {
+        // `@deprecated` on a type (closure17): recorded
+        // for the checker/compiler cores, which enforce
+        // it at type references, struct literals and
+        // variant construction.
+        meta_record_annotations(m, out, line, names, args,
+                                &"type", &"", &name);
+    }
     if !mt_is(toks, pos, &"{") {
         if mt_is(toks, pos, &";") {
             out.push(mt_at(toks, pos));
@@ -18894,10 +19753,16 @@ fn meta_process_type(m: &mut Meta, toks: &List<MTok>,
                 if vd.len() > 0 || vnames.len() > 0 {
                     meta_reject_annotations(
                         toks, &vnames, &vposs,
-                        &"enum variants", &"");
+                        &"enum variants", &"deprecated");
                 }
             }
             if mt_kind(toks, pos) == 0 {
+                let vname: String = mt_text(toks, pos);
+                if vnames.len() > 0 {
+                    meta_record_annotations(
+                        m, out, toks[pos].line, &vnames,
+                        &vargs, &"variant", &name, &vname);
+                }
                 out.push(mt_at(toks, pos));
                 pos = pos + 1;
                 if mt_is(toks, pos, &"(") {
@@ -18941,7 +19806,7 @@ fn meta_process_type(m: &mut Meta, toks: &List<MTok>,
                 if fd.len() > 0 || fnames.len() > 0 {
                     meta_reject_annotations(
                         toks, &fnames, &fposs,
-                        &"struct fields", &"");
+                        &"struct fields", &"deprecated");
                 }
             }
             if mt_is(toks, pos, &"pub") {
@@ -18951,6 +19816,12 @@ fn meta_process_type(m: &mut Meta, toks: &List<MTok>,
             }
             if mt_kind(toks, pos) == 0
                 && mt_is(toks, pos + 1, &":") {
+                if fnames.len() > 0 {
+                    meta_record_annotations(
+                        m, out, toks[pos].line, &fnames,
+                        &fargs, &"field", &name,
+                        &mt_text(toks, pos));
+                }
                 out.push(mt_at(toks, pos));
                 out.push(mt_at(toks, pos + 1));
                 pos = mt_copy_type(m, toks, pos + 2, out, env);
@@ -19083,6 +19954,11 @@ fn meta_new(src: &String, emit_meta: Int,
         path: "", visited: [], stack: [], file_counter: 0,
         macro_names: [], macro_params: [], macro_body_off: [],
         macro_body_cnt: [], macro_toks: [], macro_pos: [],
+        macro_origin: [], macro_seed_orig: [],
+        macro_seed_disp: [], hc_paths: [], hc_off: [],
+        hc_cnt: [], hc_names: [], hc_params: [],
+        hc_origins: [], hc_body_off: [], hc_body_cnt: [],
+        hc_toks: [], hc_stack: [],
         decl_names: [], type_names: [], type_kinds: [],
         type_parent: [], fld_owner: [], fld_name: [],
         fld_ty: [], var_owner: [], var_name: [],
@@ -19100,6 +19976,9 @@ fn meta_reset_file(m: &mut Meta) -> Unit {
     m.macro_body_cnt = [];
     m.macro_toks = [];
     m.macro_pos = [];
+    m.macro_origin = [];
+    m.macro_seed_orig = [];
+    m.macro_seed_disp = [];
     m.decl_names = [];
     m.type_names = [];
     m.type_kinds = [];
@@ -19120,14 +19999,27 @@ fn meta_reset_file(m: &mut Meta) -> Unit {
 // meta_expand_program), which also covers calls into
 // an overload set declared in another file.
 fn meta_expand_source(src: &String, emit_meta: Int,
-                      tag: Int) -> String {
+                      tag: Int, path: &String) -> String {
     let dsrc: String = lt_desugar(src);
-    if !meta_needs_expand(&dsrc, 0) {
+    let needs: Bool = meta_needs_expand(&dsrc, 0);
+    if !needs && !meta_contains(src, &"import") {
         return lt_resolve_overloads(&dsrc);
     }
     var m: Meta = meta_new(&dsrc, emit_meta, 0, tag);
+    m.path = meta_normalize_path(path);
+    // Exported macros (closure17): seed from the imports
+    // as written, before the prescan records local macros
+    // and declarations for the collision checks.
+    meta_seed_imported_macros(&mut m, src, path, 0 - 1);
     let toks: List<MTok> = meta_tokenize(&dsrc);
     meta_prescan(&mut m, &toks);
+    if !needs {
+        // No meta construct of its own: the seed/prescan
+        // above only enforced the imported-macro
+        // collision rules; the source passes through
+        // unchanged, as before.
+        return lt_resolve_overloads(&dsrc);
+    }
     var out: List<MTok> = [];
     meta_process_program(&mut m, &toks, &mut out);
     let expanded: String = meta_render(&out);
@@ -20593,9 +21485,16 @@ fn lt_apply_edits(toks: &List<MTok>, e: &LtEdits,
                   append_text: &String,
                   append_line: Int) -> LtOut {
     if e.a.len() == 0 && append_text.len() == 0 {
-        var same: List<MTok> = [];
-        lt_push_range(&mut same, toks, 0, toks.len());
-        return LtOut { toks: same, changed: 0 };
+        // No edits: return an empty list with
+        // changed == 0 (every caller only adopts the
+        // result when changed == 1, as the other
+        // no-change passes already do). Copying the
+        // whole token list here made every pass over
+        // the merged self-host program allocate a
+        // fresh ~500k-token list even when it changed
+        // nothing, churning the arena until the
+        // fixed-point compile segfaulted under load.
+        return LtOut { toks: [], changed: 0 };
     }
     // Insertion sort edit indices by start.
     var order: List<Int> = [];
@@ -21052,7 +21951,7 @@ fn lt_is_builtin_name(name: &String) -> Bool {
         "json_array_push", "panic", "exit", "print",
         "println", "eprint", "eprintln", "input",
         "read_file", "env", "arg", "arg_count",
-        "time_ms", "sleep_ms", "monotonic_ms",
+        "time_ms", "sleep_ms", "monotonic_ms", "float_bits", "float_from_bits",
         "file_exists", "is_dir", "is_symlink",
     ];
     return lt_in_list(&names, name);
@@ -22636,6 +23535,10 @@ fn lt_infer_type(toks: &List<MTok>, d: &LtDecls,
                     if args.len() == 1 {
                         return dup(&args[0]);
                     }
+                }
+                if str_eq(&head, &"Task")
+                    && str_eq(&mname, &"is_done") {
+                    return "Bool";
                 }
                 if str_eq(&head, &"Generator")
                     && str_eq(&mname, &"next") {
@@ -27448,12 +28351,19 @@ fn lt_pass_generic_once(toks: &List<MTok>) -> LtOut {
 }
 
 fn lt_pass_generic(toks: &List<MTok>) -> LtOut {
+    // No upfront copy of the token list: the first
+    // iteration reads the caller's list directly and
+    // only a changed result is adopted (see
+    // lt_apply_edits).
     var cur: List<MTok> = [];
-    lt_push_range(&mut cur, toks, 0, toks.len());
     var changed_any: Int = 0;
     var iter: Int = 0;
     while iter < 24 {
-        var out: LtOut = lt_pass_generic_once(&cur);
+        var out: LtOut = if changed_any == 0 {
+            lt_pass_generic_once(toks)
+        } else {
+            lt_pass_generic_once(&cur)
+        };
         if out.changed == 0 {
             iter = 24;
         } else {
@@ -30414,17 +31324,32 @@ fn lt_pass_langtools2(toks: &List<MTok>) -> LtOut {
             let head: String = lt_txt(toks, i);
             let member: String = lt_txt(toks, i + 2);
             if lt_in_list(&alias_names, &head) {
-                if lt_in_list(&local_names, &member) {
-                    var msg: String =
-                        "rich import alias `";
-                    msg = msg + &head + "::" + &member
-                        + "` collides with a local declaration of `"
-                        + &member
-                        + "` in the self-hosted tools";
-                    lt_die(toks, i, &"E205", &msg);
+                if lt_is(toks, i + 3, &"!")
+                    && lt_is(toks, i + 4, &"(") {
+                    // Macro invocation through an alias
+                    // (closure17): rewrite to the mangled
+                    // name the meta harvest seeds, so the
+                    // plain name stays unknown and a local
+                    // declaration of the member name does
+                    // not collide, as in Stage 0.
+                    let mangled: String =
+                        meta_alias_macro_name(&head,
+                                              &member);
+                    lt_edit(&mut e, i, i + 3, &mangled,
+                            lt_line(toks, i));
+                } else {
+                    if lt_in_list(&local_names, &member) {
+                        var msg: String =
+                            "rich import alias `";
+                        msg = msg + &head + "::" + &member
+                            + "` collides with a local declaration of `"
+                            + &member
+                            + "` in the self-hosted tools";
+                        lt_die(toks, i, &"E205", &msg);
+                    }
+                    lt_edit(&mut e, i, i + 3, &member,
+                            lt_line(toks, i));
                 }
-                lt_edit(&mut e, i, i + 3, &member,
-                        lt_line(toks, i));
                 i = i + 2;
             } else {
                 var found_static: Bool = false;
@@ -30489,6 +31414,7 @@ fn lt_pass_langtools2(toks: &List<MTok>) -> LtOut {
             && !lt_is(toks, i - 1, &"trait")
             && !lt_is(toks, i - 1, &"const")
             && !lt_is(toks, i - 1, &"type")
+            && !lt_is(toks, i - 1, &"macro")
             && !lt_is(toks, i - 1, &"as")
             && !lt_is(toks, i - 1, &"import") {
             let alias: String = lt_txt(toks, i);
@@ -30502,9 +31428,22 @@ fn lt_pass_langtools2(toks: &List<MTok>) -> LtOut {
             var ri: Int = 0;
             while ri < rename_from.len() {
                 if str_eq(&rename_from[ri], &alias) {
-                    lt_edit(&mut e, i, i + 1,
-                            &rename_to[ri],
-                            lt_line(toks, i));
+                    if lt_is(toks, i + 1, &"!")
+                        && lt_is(toks, i + 2, &"(") {
+                        // Renamed macro invocation
+                        // (closure17): the mangled name
+                        // the meta harvest seeds.
+                        let mangled: String =
+                            meta_renamed_macro_name(
+                                &rename_to[ri], &alias);
+                        lt_edit(&mut e, i, i + 1,
+                                &mangled,
+                                lt_line(toks, i));
+                    } else {
+                        lt_edit(&mut e, i, i + 1,
+                                &rename_to[ri],
+                                lt_line(toks, i));
+                    }
                 }
                 ri = ri + 1;
             }
@@ -31375,11 +32314,16 @@ fn lt_resolve_whole(src: &String) -> String {
         eprintln(src);
     }
     var has_super: Bool = false;
-    let scan_toks: List<MTok> = meta_tokenize(src);
+    // Tokenize once: the scan below and the passes
+    // further down work on the same token list.
+    // Tokenizing the merged program twice (the old
+    // form) doubled the arena churn of the whole-
+    // program resolve on self-host-sized inputs.
+    var toks: List<MTok> = meta_tokenize(src);
     var si: Int = 0;
-    while si + 1 < scan_toks.len() {
-        if lt_is(&scan_toks, si, &"super")
-            && lt_is(&scan_toks, si + 1, &"(") {
+    while si + 1 < toks.len() {
+        if lt_is(&toks, si, &"super")
+            && lt_is(&toks, si + 1, &"(") {
             has_super = true;
         }
         si = si + 1;
@@ -31393,8 +32337,7 @@ fn lt_resolve_whole(src: &String) -> String {
         || lt_contains(src, &"YevLt")
         || lt_contains(src, &"__yev_lt_extern_begin")
         || lt_contains(src, &"__yev_lt_ovm_")
-        || lt_has_method_overload(&scan_toks);
-    var toks: List<MTok> = meta_tokenize(src);
+        || lt_has_method_overload(&toks);
     var changed_any: Int = 0;
     var iter: Int = 0;
     while iter < 3 {
@@ -32318,7 +33261,8 @@ fn lt_expand_file_with_extern(src: &String, path: &String,
                               tag: Int) -> String {
     let summary: String = lt_collect_extern(src, path);
     if summary.len() == 0 {
-        return meta_expand_source(src, emit_meta, tag);
+        return meta_expand_source(src, emit_meta, tag,
+                                  path);
     }
     var combined: String =
         "const __yev_lt_extern_begin: Int = 0;\n";
@@ -32327,7 +33271,7 @@ fn lt_expand_file_with_extern(src: &String, path: &String,
         + "const __yev_lt_extern_end: Int = 0;\n";
     combined = combined + src;
     let expanded: String = meta_expand_source(
-        &combined, emit_meta, tag);
+        &combined, emit_meta, tag, path);
     return lt_strip_extern(&expanded);
 }
 
@@ -32488,13 +33432,11 @@ fn lt_named_arg_names(toks: &List<MTok>) -> List<String> {
             || lt_is(toks, i, &"}")
             || lt_is(toks, i, &"]") {
             if stack.len() > 0 {
-                var smaller: List<Int> = [];
-                var si: Int = 0;
-                while si + 1 < stack.len() {
-                    smaller.push(stack[si]);
-                    si = si + 1;
-                }
-                stack = smaller;
+                // Pop in place: copying the whole stack
+                // on every closing bracket allocated a
+                // fresh list per closer in the merged
+                // program scan.
+                stack.pop();
             }
         } else if stack.len() > 0
             && stack[stack.len() - 1] == 1
@@ -32520,7 +33462,7 @@ fn meta_expand_program(src: &String, path: &String) -> String {
     m.visited.push(dup(&m.path));
     m.stack.push(dup(&m.path));
     var out: List<MTok> = [];
-    meta_expand_file(&mut m, &dsrc, &dup(&m.path), &mut out);
+    meta_expand_file(&mut m, src, &dup(&m.path), &mut out);
     let merged: String = meta_render(&out);
     // Generic templates declared in imported files were
     // removed by their per-file desugar when nothing in
@@ -32539,6 +33481,17 @@ fn meta_expand_program(src: &String, path: &String) -> String {
                        &mut visited, &mut paths, &mut srcs);
     var stubs: String = "";
     var seen: List<String> = [];
+    // Named-argument names in the merged program, computed
+    // once: re-tokenizing the whole merged program for
+    // every import (the old in-loop form) made the
+    // fixed-point compile of the self-host sources
+    // allocate a fresh token list per import and churn
+    // the arena until it segfaulted under memory
+    // pressure (closure18-a). The result is identical
+    // for every import; only the import's own template
+    // names are merged in per file below.
+    let merged_named: List<String> =
+        lt_named_arg_names(&meta_tokenize(&merged));
     var si: Int = 0;
     while si < srcs.len() {
         let toks: List<MTok> = meta_tokenize(&srcs[si]);
@@ -32586,10 +33539,15 @@ fn meta_expand_program(src: &String, path: &String) -> String {
         // declaration alone. Recover their original-form
         // stubs the same way; whole-program passes resolve
         // the calls against the stubs, then strip them.
-        // Named-argument names in the merged program and
-        // in this import's own templates.
-        var named_names: List<String> =
-            lt_named_arg_names(&meta_tokenize(&merged));
+        // Named-argument names in the merged program
+        // (hoisted above) and in this import's own
+        // templates.
+        var named_names: List<String> = [];
+        var mni: Int = 0;
+        while mni < merged_named.len() {
+            named_names.push(dup(&merged_named[mni]));
+            mni = mni + 1;
+        }
         let import_named: List<String> =
             lt_named_arg_names(&toks);
         var nti: Int = 0;
@@ -32708,6 +33666,10 @@ fn meta_expand_file(m: &mut Meta, src: &String,
     }
     meta_reset_file(m);
     m.tag = m.file_counter;
+    // Exported macros (closure17): seed from this file's
+    // imports as written (the rest stream has them
+    // stripped, so seeded positions record index 0).
+    meta_seed_imported_macros(m, src, path, 0);
     meta_prescan(m, &rest);
     meta_process_program(m, &rest, out);
 }
