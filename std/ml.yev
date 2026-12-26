@@ -4701,6 +4701,12 @@ fn ml_onnx_exec_node(store: &mut MlOnnxStore,
     let a_data = ml_onnx_copy_data(&store.datas[in_idx[0]]);
     var out_shape: List<Int> = [];
     var out_data: List<Float> = [];
+    // Closure batch 14: extra node outputs beyond the
+    // first (training-mode BatchNormalization writes
+    // running_mean / running_var / saved_mean /
+    // saved_inv_std here, in node-output order).
+    var extra_shapes: List<List<Int>> = [];
+    var extra_datas: List<List<Float>> = [];
 
     if op == "Identity" || op == "Relu" || op == "Sigmoid"
         || op == "Tanh" || op == "Exp" || op == "Log"
@@ -5773,6 +5779,16 @@ fn ml_onnx_exec_node(store: &mut MlOnnxStore,
         }
     } else if op == "BatchNormalization" {
         // Inference form: scale/bias/mean/var inputs.
+        // Closure batch 14: training_mode=1 normalises
+        // with the batch statistics (biased variance),
+        // updates the running statistics with momentum
+        // (running_var uses the unbiased variance, per
+        // the ONNX specification), and writes the extra
+        // outputs running_mean, running_var, saved_mean
+        // and saved_inv_std when the node declares them.
+        // A per-channel count of 1 has no unbiased
+        // variance, so training mode refuses it by name
+        // (code 5) instead of inventing a value.
         if in_idx.len() < 5 || in_idx[1] < 0
             || in_idx[2] < 0 || in_idx[3] < 0
             || in_idx[4] < 0 || a_shape.len() < 2 {
@@ -5804,13 +5820,94 @@ fn ml_onnx_exec_node(store: &mut MlOnnxStore,
             per_channel = per_channel * a_shape[i];
             i = i + 1;
         }
+        var use_mean = ml_onnx_copy_data(&mean);
+        var use_var = ml_onnx_copy_data(&variance);
+        if ml_onnx_attr_int(node, &"training_mode", 0)
+            != 0 {
+            let momentum = ml_onnx_attr_float(
+                node, &"momentum", 0.9);
+            let count = a_shape[0] * per_channel;
+            if count < 2 || momentum < 0.0
+                || momentum > 1.0 {
+                detail[0] = op.slice(0, op.len());
+                return 5;
+            }
+            var batch_mean: List<Float> = [];
+            var batch_var: List<Float> = [];
+            var ch = 0;
+            while ch < channels {
+                var sum = 0.0;
+                i = 0;
+                while i < a_data.len() {
+                    if (i / per_channel) % channels
+                        == ch {
+                        sum = sum + a_data[i];
+                    }
+                    i = i + 1;
+                }
+                batch_mean.push(
+                    sum / toFloat(count));
+                ch = ch + 1;
+            }
+            ch = 0;
+            while ch < channels {
+                var sum = 0.0;
+                i = 0;
+                while i < a_data.len() {
+                    if (i / per_channel) % channels
+                        == ch {
+                        let d = a_data[i]
+                            - batch_mean[ch];
+                        sum = sum + d * d;
+                    }
+                    i = i + 1;
+                }
+                batch_var.push(sum / toFloat(count));
+                ch = ch + 1;
+            }
+            var running_mean: List<Float> = [];
+            var running_var: List<Float> = [];
+            var saved_inv_std: List<Float> = [];
+            ch = 0;
+            while ch < channels {
+                let unbiased = batch_var[ch]
+                    * toFloat(count)
+                    / toFloat(count - 1);
+                running_mean.push(
+                    momentum * mean[ch]
+                        + (1.0 - momentum)
+                            * batch_mean[ch]);
+                running_var.push(
+                    momentum * variance[ch]
+                        + (1.0 - momentum) * unbiased);
+                saved_inv_std.push(1.0 / ml_sqrt(
+                    batch_var[ch] + epsilon));
+                ch = ch + 1;
+            }
+            let chan_shape: List<Int> = [channels];
+            extra_shapes.push(
+                ml_onnx_copy_shape(&chan_shape));
+            extra_datas.push(running_mean);
+            extra_shapes.push(
+                ml_onnx_copy_shape(&chan_shape));
+            extra_datas.push(running_var);
+            extra_shapes.push(
+                ml_onnx_copy_shape(&chan_shape));
+            extra_datas.push(
+                ml_onnx_copy_data(&batch_mean));
+            extra_shapes.push(
+                ml_onnx_copy_shape(&chan_shape));
+            extra_datas.push(saved_inv_std);
+            use_mean = batch_mean;
+            use_var = batch_var;
+        }
         i = 0;
         while i < a_data.len() {
             let ch = (i / per_channel) % channels;
             let denom = ml_sqrt(
-                variance[ch] + epsilon);
+                use_var[ch] + epsilon);
             out_data.push(
-                (a_data[i] - mean[ch]) / denom
+                (a_data[i] - use_mean[ch]) / denom
                     * scale[ch] + bias[ch]);
             i = i + 1;
         }
@@ -6148,7 +6245,10 @@ fn ml_onnx_exec_node(store: &mut MlOnnxStore,
         // (default), asymmetric, align_corners,
         // tf_half_pixel_for_nn. nearest_mode:
         // round_prefer_floor (default), floor, ceil,
-        // round_prefer_ceil. Cubic, antialias,
+        // round_prefer_ceil. Closure batch 14 adds
+        // cubic (Keys kernel, cubic_coeff_a, default
+        // -0.75, 4 taps per axis, exclude_outside
+        // renormalisation as for linear). Antialias,
         // tf_crop_and_resize and non-stretch
         // keep_aspect_ratio_policy are refused by name
         // (code 5), never approximated silently.
@@ -6159,7 +6259,8 @@ fn ml_onnx_exec_node(store: &mut MlOnnxStore,
             &"half_pixel");
         let nearest_mode = ml_onnx_attr_string(
             node, &"nearest_mode", &"round_prefer_floor");
-        if (mode != "nearest" && mode != "linear")
+        if (mode != "nearest" && mode != "linear"
+                && mode != "cubic")
             || (ctm != "half_pixel" && ctm != "asymmetric"
                 && ctm != "align_corners"
                 && ctm != "tf_half_pixel_for_nn")
@@ -6172,6 +6273,8 @@ fn ml_onnx_exec_node(store: &mut MlOnnxStore,
         }
         let exclude_outside = ml_onnx_attr_int(
             node, &"exclude_outside", 0);
+        let cubic_a = ml_onnx_attr_float(
+            node, &"cubic_coeff_a", 0.0 - 0.75);
         var axes = ml_onnx_attr_ints(node, &"axes");
         if axes.len() == 0 {
             i = 0;
@@ -6315,26 +6418,60 @@ fn ml_onnx_exec_node(store: &mut MlOnnxStore,
                 }
                 out_data.push(a_data[offset]);
             } else {
-                // Multilinear over the 2^rank corners.
+                // Separable kernel over taps^rank samples:
+                // linear is the 2-tap triangle, cubic the
+                // 4-tap Keys kernel (batch 14).
                 var acc = 0.0;
                 var weight_sum = 0.0;
-                let corners = 1 << rank;
+                var taps = 2;
+                if mode == "cubic" {
+                    taps = 4;
+                }
+                var corners = 1;
+                d = 0;
+                while d < rank {
+                    corners = corners * taps;
+                    d = d + 1;
+                }
                 var mask = 0;
                 while mask < corners {
                     var weight = 1.0;
                     var offset = 0;
                     var stride = 1;
                     var usable = true;
+                    var tap_rest = mask;
                     d = rank - 1;
                     while d >= 0 {
+                        let tap = tap_rest % taps;
+                        tap_rest = tap_rest / taps;
                         let x = src_coords[d][
                             out_coords[d]];
                         let base = ml_onnx_floor_int(x);
                         let frac = x - toFloat(base);
                         var index = base;
                         var w = 1.0 - frac;
-                        if ((mask >> (rank - 1 - d))
-                            & 1) == 1 {
+                        if mode == "cubic" {
+                            index = base - 1 + tap;
+                            var t = x - toFloat(index);
+                            if t < 0.0 {
+                                t = 0.0 - t;
+                            }
+                            if t <= 1.0 {
+                                w = (cubic_a + 2.0)
+                                        * t * t * t
+                                    - (cubic_a + 3.0)
+                                        * t * t
+                                    + 1.0;
+                            } else if t < 2.0 {
+                                w = cubic_a * t * t * t
+                                    - 5.0 * cubic_a
+                                        * t * t
+                                    + 8.0 * cubic_a * t
+                                    - 4.0 * cubic_a;
+                            } else {
+                                w = 0.0;
+                            }
+                        } else if tap == 1 {
                             index = base + 1;
                             w = frac;
                         }
@@ -6377,6 +6514,17 @@ fn ml_onnx_exec_node(store: &mut MlOnnxStore,
     }
     ml_onnx_store_put(store, &node.outputs[0],
         &out_shape, &out_data);
+    var extra_i = 0;
+    while extra_i < extra_datas.len()
+        && extra_i + 1 < node.outputs.len() {
+        if node.outputs[extra_i + 1].len() > 0 {
+            ml_onnx_store_put(store,
+                &node.outputs[extra_i + 1],
+                &extra_shapes[extra_i],
+                &extra_datas[extra_i]);
+        }
+        extra_i = extra_i + 1;
+    }
     return 0;
 }
 
@@ -6508,13 +6656,22 @@ fn ml_onnx_import_run(bytes: &String,
 //   subgraphs, string/sequence tensors, external data,
 //   training-mode BatchNorm, and ops outside the named
 //   subset -- all fail closed with the op named.
+// (Batch 13 later closed pool ceil_mode, Pad
+// reflect/edge and Resize nearest/linear; batch 14
+// closes convolution + max-pooling in the tape,
+// Resize cubic, and training-mode BatchNormalization.
+// The batch-11 limits above are the historical record
+// of that batch, superseded where named here.)
 
 struct MlTensorTape {
     // Op codes: 0 leaf, 1 add, 2 sub, 3 mul, 4 div,
     // 5 neg, 6 exp, 7 log, 8 sigmoid, 9 tanh, 10 relu,
     // 11 sqrt, 12 sin, 13 cos, 14 matmul, 15 transpose,
     // 16 sum-all, 17 mean-all, 18 reshape, 19 sum-axis,
-    // 20 softmax-axis, 21 pow-const.
+    // 20 softmax-axis, 21 pow-const, 22 conv2d (batch
+    // 14), 23 maxpool2d (batch 14). Conv/pool geometry
+    // (strides, pads, dilations, group / kernel) lives
+    // in aux_list, one entry per node.
     op: List<Int>,
     a: List<Int>,
     b: List<Int>,
@@ -6522,7 +6679,8 @@ struct MlTensorTape {
     datas: List<List<Float>>,
     grads: List<List<Float>>,
     aux: List<Float>,
-    aux_int: List<Int>
+    aux_int: List<Int>,
+    aux_list: List<List<Int>>
 }
 
 fn ml_tt_new() -> MlTensorTape {
@@ -6534,9 +6692,11 @@ fn ml_tt_new() -> MlTensorTape {
     var grads: List<List<Float>> = [];
     var aux: List<Float> = [];
     var aux_int: List<Int> = [];
+    var aux_list: List<List<Int>> = [];
     return MlTensorTape {
         op: op, a: a, b: b, shapes: shapes, datas: datas,
-        grads: grads, aux: aux, aux_int: aux_int };
+        grads: grads, aux: aux, aux_int: aux_int,
+        aux_list: aux_list };
 }
 
 fn ml_tt_push(tape: &mut MlTensorTape, op: Int, a: Int,
@@ -6557,6 +6717,8 @@ fn ml_tt_push(tape: &mut MlTensorTape, op: Int, a: Int,
     tape.grads.push(grad);
     tape.aux.push(aux);
     tape.aux_int.push(aux_int);
+    var no_aux: List<Int> = [];
+    tape.aux_list.push(no_aux);
     return tape.op.len() - 1;
 }
 
@@ -6969,6 +7131,200 @@ fn ml_tt_mse(tape: &mut MlTensorTape, pred: Int,
     return ml_tt_mean(tape, squared);
 }
 
+// ---- closure batch 14 stage 3: convolution and
+// max-pooling inside the tensor autograd tape ----
+//
+// Batch 11 named "convolution inside the autograd tape
+// (ONNX Conv exists)" as a remainder. ml_tt_conv2d is
+// NCHW cross-correlation exactly as ONNX Conv (group,
+// strides, pads, dilations; bias is a broadcast add of
+// shape [1, M, 1, 1] through the existing tape ops),
+// with exact reverse-mode gradients for both the input
+// and the kernel. ml_tt_maxpool2d routes each output
+// gradient to the first maximal input in its window
+// (ties go to the earliest position, matching the
+// forward scan). Invalid geometry returns -1 and
+// records nothing.
+
+fn ml_tt_conv2d(tape: &mut MlTensorTape, x: Int,
+                w: Int, stride_h: Int, stride_w: Int,
+                pad_h: Int, pad_w: Int, dil_h: Int,
+                dil_w: Int, group: Int) -> Int {
+    if !ml_tt_valid(tape, x) || !ml_tt_valid(tape, w)
+        || tape.shapes[x].len() != 4
+        || tape.shapes[w].len() != 4 {
+        return 0 - 1;
+    }
+    let xs = ml_onnx_copy_shape(&tape.shapes[x]);
+    let ws = ml_onnx_copy_shape(&tape.shapes[w]);
+    if group < 1 || stride_h < 1 || stride_w < 1
+        || pad_h < 0 || pad_w < 0 || dil_h < 1
+        || dil_w < 1 || xs[1] % group != 0
+        || ws[0] % group != 0
+        || ws[1] != xs[1] / group {
+        return 0 - 1;
+    }
+    let out_h = (xs[2] + 2 * pad_h
+        - dil_h * (ws[2] - 1) - 1) / stride_h + 1;
+    let out_w = (xs[3] + 2 * pad_w
+        - dil_w * (ws[3] - 1) - 1) / stride_w + 1;
+    if out_h <= 0 || out_w <= 0 {
+        return 0 - 1;
+    }
+    let xd = ml_onnx_copy_data(&tape.datas[x]);
+    let wd = ml_onnx_copy_data(&tape.datas[w]);
+    let per_group_in = xs[1] / group;
+    let per_group_out = ws[0] / group;
+    var out: List<Float> = [];
+    var n = 0;
+    while n < xs[0] {
+        var m = 0;
+        while m < ws[0] {
+            let g = m / per_group_out;
+            var oy = 0;
+            while oy < out_h {
+                var ox = 0;
+                while ox < out_w {
+                    var acc = 0.0;
+                    var c = 0;
+                    while c < per_group_in {
+                        var ky = 0;
+                        while ky < ws[2] {
+                            let iy = oy * stride_h
+                                - pad_h + ky * dil_h;
+                            if iy >= 0 && iy < xs[2] {
+                                var kx = 0;
+                                while kx < ws[3] {
+                                    let ix = ox
+                                        * stride_w
+                                        - pad_w
+                                        + kx * dil_w;
+                                    if ix >= 0
+                                        && ix < xs[3] {
+                                        acc = acc
+                                            + xd[((n
+                                                * xs[1]
+                                                + g
+                                                    * per_group_in
+                                                + c)
+                                                * xs[2]
+                                                + iy)
+                                                * xs[3]
+                                                + ix]
+                                            * wd[((m
+                                                * ws[1]
+                                                + c)
+                                                * ws[2]
+                                                + ky)
+                                                * ws[3]
+                                                + kx];
+                                    }
+                                    kx = kx + 1;
+                                }
+                            }
+                            ky = ky + 1;
+                        }
+                        c = c + 1;
+                    }
+                    out.push(acc);
+                    ox = ox + 1;
+                }
+                oy = oy + 1;
+            }
+            m = m + 1;
+        }
+        n = n + 1;
+    }
+    let out_shape: List<Int> = [xs[0], ws[0], out_h,
+        out_w];
+    let id = ml_tt_push(tape, 22, x, w, &out_shape,
+        &out, 0.0, 0);
+    let geom: List<Int> = [stride_h, stride_w, pad_h,
+        pad_w, dil_h, dil_w, group];
+    tape.aux_list[id] = geom;
+    return id;
+}
+
+// Stride 1, no padding, dilation 1, one group.
+fn ml_tt_conv2d_simple(tape: &mut MlTensorTape, x: Int,
+                       w: Int) -> Int {
+    return ml_tt_conv2d(tape, x, w, 1, 1, 0, 0, 1, 1,
+        1);
+}
+
+fn ml_tt_maxpool2d(tape: &mut MlTensorTape, x: Int,
+                   kernel_h: Int, kernel_w: Int,
+                   stride_h: Int, stride_w: Int,
+                   pad_h: Int, pad_w: Int) -> Int {
+    if !ml_tt_valid(tape, x)
+        || tape.shapes[x].len() != 4
+        || kernel_h < 1 || kernel_w < 1
+        || stride_h < 1 || stride_w < 1
+        || pad_h < 0 || pad_w < 0
+        || pad_h >= kernel_h || pad_w >= kernel_w {
+        return 0 - 1;
+    }
+    let xs = ml_onnx_copy_shape(&tape.shapes[x]);
+    let out_h = (xs[2] + 2 * pad_h - kernel_h)
+        / stride_h + 1;
+    let out_w = (xs[3] + 2 * pad_w - kernel_w)
+        / stride_w + 1;
+    if out_h <= 0 || out_w <= 0 {
+        return 0 - 1;
+    }
+    let xd = ml_onnx_copy_data(&tape.datas[x]);
+    var out: List<Float> = [];
+    var n = 0;
+    while n < xs[0] {
+        var c = 0;
+        while c < xs[1] {
+            var oy = 0;
+            while oy < out_h {
+                var ox = 0;
+                while ox < out_w {
+                    var best = 0.0 - 1.0e30;
+                    var ky = 0;
+                    while ky < kernel_h {
+                        let iy = oy * stride_h - pad_h
+                            + ky;
+                        if iy >= 0 && iy < xs[2] {
+                            var kx = 0;
+                            while kx < kernel_w {
+                                let ix = ox * stride_w
+                                    - pad_w + kx;
+                                if ix >= 0 && ix < xs[3] {
+                                    let v = xd[((n
+                                        * xs[1] + c)
+                                        * xs[2] + iy)
+                                        * xs[3] + ix];
+                                    if v > best {
+                                        best = v;
+                                    }
+                                }
+                                kx = kx + 1;
+                            }
+                        }
+                        ky = ky + 1;
+                    }
+                    out.push(best);
+                    ox = ox + 1;
+                }
+                oy = oy + 1;
+            }
+            c = c + 1;
+        }
+        n = n + 1;
+    }
+    let out_shape: List<Int> = [xs[0], xs[1], out_h,
+        out_w];
+    let id = ml_tt_push(tape, 23, x, 0 - 1, &out_shape,
+        &out, 0.0, 0);
+    let geom: List<Int> = [kernel_h, kernel_w, stride_h,
+        stride_w, pad_h, pad_w];
+    tape.aux_list[id] = geom;
+    return id;
+}
+
 fn ml_tt_zero_grad(tape: &mut MlTensorTape) -> Unit {
     var i = 0;
     while i < tape.grads.len() {
@@ -7227,6 +7583,164 @@ fn ml_tt_backward_seed(tape: &mut MlTensorTape,
                     inn = inn + 1;
                 }
                 o = o + 1;
+            }
+        } else if op == 22 {
+            // Conv2d (batch 14): scatter each output
+            // gradient to the input positions and kernel
+            // weights that produced it.
+            let xs = ml_onnx_copy_shape(&tape.shapes[a]);
+            let ws = ml_onnx_copy_shape(&tape.shapes[b]);
+            let os = ml_onnx_copy_shape(
+                &tape.shapes[node]);
+            let geom = ml_onnx_copy_shape(
+                &tape.aux_list[node]);
+            let xd = ml_onnx_copy_data(&tape.datas[a]);
+            let wd = ml_onnx_copy_data(&tape.datas[b]);
+            let grad = ml_onnx_copy_data(
+                &tape.grads[node]);
+            let per_group_in = xs[1] / geom[6];
+            let per_group_out = ws[0] / geom[6];
+            var n = 0;
+            while n < xs[0] {
+                var m = 0;
+                while m < ws[0] {
+                    let g = m / per_group_out;
+                    var oy = 0;
+                    while oy < os[2] {
+                        var ox = 0;
+                        while ox < os[3] {
+                            let gv = grad[((n * os[1]
+                                + m) * os[2] + oy)
+                                * os[3] + ox];
+                            if gv != 0.0 {
+                                var c = 0;
+                                while c < per_group_in {
+                                    var ky = 0;
+                                    while ky < ws[2] {
+                                        let iy = oy
+                                            * geom[0]
+                                            - geom[2]
+                                            + ky
+                                                * geom[4];
+                                        if iy >= 0
+                                            && iy < xs[2] {
+                                            var kx = 0;
+                                            while kx
+                                                < ws[3] {
+                                                let ix = ox
+                                                    * geom[1]
+                                                    - geom[3]
+                                                    + kx
+                                                        * geom[5];
+                                                if ix >= 0
+                                                    && ix
+                                                        < xs[3] {
+                                                    let x_at = ((n
+                                                        * xs[1]
+                                                        + g
+                                                            * per_group_in
+                                                        + c)
+                                                        * xs[2]
+                                                        + iy)
+                                                        * xs[3]
+                                                        + ix;
+                                                    let w_at = ((m
+                                                        * ws[1]
+                                                        + c)
+                                                        * ws[2]
+                                                        + ky)
+                                                        * ws[3]
+                                                        + kx;
+                                                    tape.grads[a][x_at]
+                                                        = tape.grads[a][x_at]
+                                                            + gv
+                                                                * wd[w_at];
+                                                    tape.grads[b][w_at]
+                                                        = tape.grads[b][w_at]
+                                                            + gv
+                                                                * xd[x_at];
+                                                }
+                                                kx = kx + 1;
+                                            }
+                                        }
+                                        ky = ky + 1;
+                                    }
+                                    c = c + 1;
+                                }
+                            }
+                            ox = ox + 1;
+                        }
+                        oy = oy + 1;
+                    }
+                    m = m + 1;
+                }
+                n = n + 1;
+            }
+        } else if op == 23 {
+            // Maxpool2d (batch 14): gradient to the
+            // first maximal input of each window.
+            let xs = ml_onnx_copy_shape(&tape.shapes[a]);
+            let os = ml_onnx_copy_shape(
+                &tape.shapes[node]);
+            let geom = ml_onnx_copy_shape(
+                &tape.aux_list[node]);
+            let xd = ml_onnx_copy_data(&tape.datas[a]);
+            let grad = ml_onnx_copy_data(
+                &tape.grads[node]);
+            var n = 0;
+            while n < xs[0] {
+                var c = 0;
+                while c < xs[1] {
+                    var oy = 0;
+                    while oy < os[2] {
+                        var ox = 0;
+                        while ox < os[3] {
+                            let gv = grad[((n * os[1]
+                                + c) * os[2] + oy)
+                                * os[3] + ox];
+                            var best = 0.0 - 1.0e30;
+                            var best_at = 0 - 1;
+                            var ky = 0;
+                            while ky < geom[0] {
+                                let iy = oy * geom[2]
+                                    - geom[4] + ky;
+                                if iy >= 0 && iy < xs[2] {
+                                    var kx = 0;
+                                    while kx < geom[1] {
+                                        let ix = ox
+                                            * geom[3]
+                                            - geom[5] + kx;
+                                        if ix >= 0
+                                            && ix < xs[3] {
+                                            let at = ((n
+                                                * xs[1]
+                                                + c)
+                                                * xs[2]
+                                                + iy)
+                                                * xs[3]
+                                                + ix;
+                                            if xd[at] > best {
+                                                best = xd[at];
+                                                best_at = at;
+                                            }
+                                        }
+                                        kx = kx + 1;
+                                    }
+                                }
+                                ky = ky + 1;
+                            }
+                            if best_at >= 0 {
+                                tape.grads[a][best_at]
+                                    = tape.grads[a][best_at]
+                                        + gv;
+                            }
+                            ox = ox + 1;
+                        }
+                        oy = oy + 1;
+                    }
+                    c = c + 1;
+                }
+                n = n + 1;
             }
         }
         node = node - 1;

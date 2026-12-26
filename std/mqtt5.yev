@@ -2352,6 +2352,16 @@ struct Mqtt5CompletedAck {
 }
 struct Mqtt5Conn {
     fd: Int,
+    // Closure batch 14: TLS transport for the full client.
+    // Empty = plain TCP on `fd`; one entry = mqtts://, with
+    // `fd` still the underlying socket (so sock_poll works
+    // for readiness; buffered TLS plaintext is in `buffer`
+    // and in the TlsClient's raw_buffer). Verification is
+    // the TLS layer's and is never optional. Cloning a
+    // connection transfers the transport: the clone and the
+    // original share the socket/TLS state, so use only one
+    // of them afterwards (as with the plain fd before).
+    tls: List<TlsClient>,
     buffer: String,
     closed: Bool,
     next_packet_id: Int,
@@ -2392,7 +2402,7 @@ struct Mqtt5ConnectResult {
 }
 fn mqtt5_dead_conn() -> Mqtt5Conn {
     return Mqtt5Conn {
-        fd: 0 - 1, buffer: "", closed: true,
+        fd: 0 - 1, tls: [], buffer: "", closed: true,
         next_packet_id: 1, client_id: "",
         session_present: false, session_expiry: 0,
         connect_session_expiry: 0, keep_alive: 0,
@@ -2460,8 +2470,14 @@ fn mqtt5_clone_conn(conn: &Mqtt5Conn) -> Mqtt5Conn {
         });
         i = i + 1;
     }
+    var tls_copy: List<TlsClient> = [];
+    i = 0;
+    while i < conn.tls.len() {
+        tls_copy.push(conn.tls[i]);
+        i = i + 1;
+    }
     return Mqtt5Conn {
-        fd: conn.fd,
+        fd: conn.fd, tls: tls_copy,
         buffer: conn.buffer.slice(0, conn.buffer.len()),
         closed: conn.closed,
         next_packet_id: conn.next_packet_id,
@@ -2526,6 +2542,34 @@ fn mqtt5_conn_allocate_id(conn: &mut Mqtt5Conn) -> Int {
     }
     return 0 - 1;
 }
+// True when this connection runs over TLS (mqtts://).
+fn mqtt5_conn_is_tls(conn: &Mqtt5Conn) -> Bool {
+    return conn.tls.len() > 0;
+}
+// Negotiated ALPN ("mqtt" for mqtts), "" on plain TCP or
+// when the server selected none.
+fn mqtt5_conn_alpn(conn: &Mqtt5Conn) -> String {
+    if conn.tls.len() == 0 {
+        return "";
+    }
+    return conn.tls[0].negotiated_alpn.slice(
+        0, conn.tls[0].negotiated_alpn.len());
+}
+// Plaintext already decrypted but not yet consumed as a
+// packet: callers polling `fd` must also check this, or a
+// packet sitting in the TLS buffer would wait for the next
+// socket event.
+fn mqtt5_conn_buffered(conn: &Mqtt5Conn) -> Bool {
+    if conn.buffer.len() > 0 || conn.inbox.len() > 0 {
+        return true;
+    }
+    if conn.tls.len() > 0
+            && (conn.tls[0].raw_buffer.len() > 0
+                || conn.tls[0].pending_handshake.len() > 0) {
+        return true;
+    }
+    return false;
+}
 fn mqtt5_conn_send_raw(conn: &mut Mqtt5Conn,
                        bytes: &String) -> Bool {
     if conn.closed || conn.fd < 0 || bytes.len() == 0 {
@@ -2541,6 +2585,16 @@ fn mqtt5_conn_send_raw(conn: &mut Mqtt5Conn,
             "packet exceeds server maximum packet size";
         return false;
     }
+    if conn.tls.len() > 0 {
+        if !tls_send(&mut conn.tls[0], bytes) {
+            conn.closed = true;
+            conn.last_error = "TLS send failed: "
+                + conn.tls[0].error.slice(
+                    0, conn.tls[0].error.len());
+            return false;
+        }
+        return true;
+    }
     if !tcp_send(conn.fd, bytes) {
         conn.closed = true;
         conn.last_error = "send failed";
@@ -2549,7 +2603,10 @@ fn mqtt5_conn_send_raw(conn: &mut Mqtt5Conn,
     return true;
 }
 fn mqtt5_conn_close_socket(conn: &mut Mqtt5Conn) -> Unit {
-    if conn.fd >= 0 {
+    if conn.tls.len() > 0 {
+        // Sends close_notify and closes the socket.
+        tls_close(&mut conn.tls[0]);
+    } else if conn.fd >= 0 {
         tcp_close(conn.fd);
     }
     conn.fd = 0 - 1;
@@ -2560,8 +2617,13 @@ fn mqtt5_conn_close_socket(conn: &mut Mqtt5Conn) -> Unit {
 fn mqtt5_conn_fail(conn: &mut Mqtt5Conn, reason: Int,
                    message: &String) -> Bool {
     if !conn.closed && conn.fd >= 0 {
-        tcp_send(conn.fd, &mqtt5_disconnect_packet(
-            reason, &mqtt5_properties()));
+        let packet = mqtt5_disconnect_packet(
+            reason, &mqtt5_properties());
+        if conn.tls.len() > 0 {
+            tls_send(&mut conn.tls[0], &packet);
+        } else {
+            tcp_send(conn.fd, &packet);
+        }
     }
     conn.last_error = message.slice(0, message.len());
     mqtt5_conn_close_socket(conn);
@@ -2599,9 +2661,22 @@ fn mqtt5_conn_recv_packet(conn: &mut Mqtt5Conn) -> MqttPacket {
             }
             return packet;
         }
-        let chunk: String = tcp_recv(conn.fd);
+        var chunk = "";
+        if conn.tls.len() > 0 {
+            chunk = tls_recv(&mut conn.tls[0]);
+        } else {
+            chunk = tcp_recv(conn.fd);
+        }
         if chunk.len() == 0 {
-            conn.last_error = "server closed the connection";
+            if conn.tls.len() > 0
+                    && conn.tls[0].error.len() > 0 {
+                conn.last_error = "TLS receive failed: "
+                    + conn.tls[0].error.slice(
+                        0, conn.tls[0].error.len());
+            } else {
+                conn.last_error =
+                    "server closed the connection";
+            }
             mqtt5_conn_close_socket(conn);
             return mqtt_packet_error(&conn.last_error);
         }
@@ -2838,27 +2913,23 @@ fn mqtt5_wait_ack(conn: &mut Mqtt5Conn,
     return false;
 }
 
-fn mqtt5_connect_impl(host: &String, port: Int,
+// CONNECT/CONNACK handshake (with enhanced-auth rounds)
+// over an already-open transport: plain TCP, or TLS when
+// conn.tls holds the verified client. Sends CONNECT first.
+fn mqtt5_connect_handshake(conn_in: Mqtt5Conn,
                       options: &Mqtt5ConnectOptions,
                       has_callback: Bool,
                       callback: fn(String, String) -> String)
     -> Mqtt5ConnectResult {
     let packet = mqtt5_connect_packet(options);
+    var conn = mqtt5_clone_conn(&conn_in);
     if packet.len() == 0 {
+        mqtt5_conn_close_socket(&mut conn);
         return Mqtt5ConnectResult {
             ok: false, error: "invalid connect options",
             reason: 0 - 1, conn: mqtt5_dead_conn()
         };
     }
-    let fd: Int = tcp_connect(host, port);
-    if fd < 0 {
-        return Mqtt5ConnectResult {
-            ok: false, error: "connect failed",
-            reason: 0 - 1, conn: mqtt5_dead_conn()
-        };
-    }
-    var conn = mqtt5_dead_conn();
-    conn.fd = fd;
     conn.closed = false;
     conn.client_id = options.client_id.slice(
         0, options.client_id.len());
@@ -2878,10 +2949,17 @@ fn mqtt5_connect_impl(host: &String, port: Int,
         } else {
             0
         };
-    if !tcp_send(fd, &packet) {
-        tcp_close(fd);
+    if !mqtt5_conn_send_raw(&mut conn, &packet) {
+        let message = conn.last_error.slice(
+            0, conn.last_error.len());
+        mqtt5_conn_close_socket(&mut conn);
         return Mqtt5ConnectResult {
-            ok: false, error: "send failed",
+            ok: false,
+            error: if message.len() > 0 {
+                message
+            } else {
+                "send failed"
+            },
             reason: 0 - 1, conn: mqtt5_dead_conn()
         };
     }
@@ -3056,6 +3134,136 @@ fn mqtt5_connect_impl(host: &String, port: Int,
         ok: false, error: "connection closed",
         reason: 0 - 1, conn: mqtt5_dead_conn()
     };
+}
+fn mqtt5_connect_impl(host: &String, port: Int,
+                      options: &Mqtt5ConnectOptions,
+                      has_callback: Bool,
+                      callback: fn(String, String) -> String)
+    -> Mqtt5ConnectResult {
+    if mqtt5_connect_packet(options).len() == 0 {
+        return Mqtt5ConnectResult {
+            ok: false, error: "invalid connect options",
+            reason: 0 - 1, conn: mqtt5_dead_conn()
+        };
+    }
+    let fd: Int = tcp_connect(host, port);
+    if fd < 0 {
+        return Mqtt5ConnectResult {
+            ok: false, error: "connect failed",
+            reason: 0 - 1, conn: mqtt5_dead_conn()
+        };
+    }
+    var conn = mqtt5_dead_conn();
+    conn.fd = fd;
+    return mqtt5_connect_handshake(
+        conn, options, has_callback, callback);
+}
+// Closure batch 14: the full MQTT 5 client over TLS.
+// `host` is dialled, `server_name` is verified against
+// the certificate (SNI + hostname, mandatory; there is
+// no skip-verify), and `config` carries the trust anchor
+// plus optional client certificate (mTLS), version range
+// and session. ALPN defaults to "mqtt" unless the config
+// names another protocol. The returned Mqtt5Conn is the
+// ordinary full client (QoS flows, aliases, properties,
+// enhanced authentication, re-authentication, will,
+// disconnect reasons); the older thin Mqtt5TlsConn API at
+// the end of this unit is unchanged.
+fn mqtt5_connect_tls_config_impl(
+        host: &String, port: Int, server_name: &String,
+        config: &TlsClientConfig,
+        options: &Mqtt5ConnectOptions, has_callback: Bool,
+        callback: fn(String, String) -> String)
+    -> Mqtt5ConnectResult {
+    if mqtt5_connect_packet(options).len() == 0 {
+        return Mqtt5ConnectResult {
+            ok: false, error: "invalid connect options",
+            reason: 0 - 1, conn: mqtt5_dead_conn()
+        };
+    }
+    var effective = tls_client_config(
+        &config.ca_pem, &config.alpn);
+    effective.alpn_list = tls_clone_strings(
+        &config.alpn_list);
+    effective.client_cert_pem = config.client_cert_pem
+        .slice(0, config.client_cert_pem.len());
+    effective.client_key_pem = config.client_key_pem
+        .slice(0, config.client_key_pem.len());
+    effective.min_version = config.min_version;
+    effective.max_version = config.max_version;
+    effective.session = config.session.slice(
+        0, config.session.len());
+    effective.psk_identity = config.psk_identity.slice(
+        0, config.psk_identity.len());
+    effective.psk_key_hex = config.psk_key_hex.slice(
+        0, config.psk_key_hex.len());
+    effective.cipher_suites = tls_clone_ints(
+        &config.cipher_suites);
+    effective.crl_pem = config.crl_pem.slice(
+        0, config.crl_pem.len());
+    effective.require_crl = config.require_crl;
+    effective.key_passphrase = config.key_passphrase
+        .slice(0, config.key_passphrase.len());
+    effective.groups = tls_clone_ints(&config.groups);
+    effective.request_ocsp_staple =
+        config.request_ocsp_staple;
+    effective.fetch_aia = config.fetch_aia;
+    effective.request_ocsp = config.request_ocsp;
+    effective.require_ocsp = config.require_ocsp;
+    if effective.alpn.len() == 0
+            && effective.alpn_list.len() == 0 {
+        effective.alpn = "mqtt";
+    }
+    match tls_connect_config(host, port, server_name,
+            &effective) {
+        Ok(client) => {
+            var conn = mqtt5_dead_conn();
+            conn.fd = client.fd;
+            conn.tls.push(client);
+            return mqtt5_connect_handshake(
+                conn, options, has_callback, callback);
+        },
+        Err(message) => {
+            return Mqtt5ConnectResult {
+                ok: false, error: "TLS: " + message,
+                reason: 0 - 1, conn: mqtt5_dead_conn()
+            };
+        },
+    };
+    return Mqtt5ConnectResult {
+        ok: false, error: "TLS connect failed",
+        reason: 0 - 1, conn: mqtt5_dead_conn()
+    };
+}
+fn mqtt5_connect_tls_config(host: &String, port: Int,
+        server_name: &String, config: &TlsClientConfig,
+        options: &Mqtt5ConnectOptions)
+    -> Mqtt5ConnectResult {
+    return mqtt5_connect_tls_config_impl(
+        host, port, server_name, config, options, false,
+        |method: String, challenge: String| -> String {
+            return "";
+        });
+}
+// Full client over TLS with a trust-anchor bundle.
+fn mqtt5_connect_tls_full(host: &String, port: Int,
+        server_name: &String, ca_pem: &String,
+        options: &Mqtt5ConnectOptions)
+    -> Mqtt5ConnectResult {
+    let config = tls_client_config(ca_pem, &"mqtt");
+    return mqtt5_connect_tls_config(
+        host, port, server_name, &config, options);
+}
+// Full client over TLS with an enhanced-authentication
+// callback (AUTH challenge during CONNECT over mqtts).
+fn mqtt5_connect_tls_with_auth(host: &String, port: Int,
+        server_name: &String, config: &TlsClientConfig,
+        options: &Mqtt5ConnectOptions,
+        callback: fn(String, String) -> String)
+    -> Mqtt5ConnectResult {
+    return mqtt5_connect_tls_config_impl(
+        host, port, server_name, config, options, true,
+        callback);
 }
 // Connect and run the CONNECT/CONNACK handshake (with
 // enhanced-authentication challenge handling when the
@@ -3505,7 +3713,11 @@ fn mqtt5_disconnect_reason(conn: &mut Mqtt5Conn, reason: Int,
     }
     var sent = true;
     if !conn.closed && conn.fd >= 0 {
-        sent = tcp_send(conn.fd, &packet);
+        if conn.tls.len() > 0 {
+            sent = tls_send(&mut conn.tls[0], &packet);
+        } else {
+            sent = tcp_send(conn.fd, &packet);
+        }
     }
     mqtt5_conn_close_socket(conn);
     return sent;

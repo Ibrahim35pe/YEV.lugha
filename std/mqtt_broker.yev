@@ -58,16 +58,52 @@
 // than stalling the core). Optional mTLS is the passed
 // config's client_ca_pem / require_client_cert.
 //
-// Honest limits: no bridging/clustering, authentication
-// is a single configured method with a static
-// challenge/expected response (the AUTH packet flow is
-// real; plugging in a SCRAM verifier is application
-// code), the TLS 1.2 session cache is per-connection
-// (resumption tickets still work with a ticket_key), and
-// a partial TLS record blocks that connection's actor
-// (outbound drain waits for the record to complete).
+// Honest limits: clustering is a named remainder
+// (bridging is below); enhanced authentication methods
+// each carry a static challenge/expected response (the
+// AUTH packet flow is real; plugging in a SCRAM verifier
+// is application code), the TLS 1.2 session cache is
+// per-connection (resumption tickets still work with a
+// ticket_key), and a partial TLS record blocks that
+// connection's actor (outbound drain waits for the
+// record to complete).
 
 import "mqtt5.yev";
+
+// One enhanced-authentication method (closure batch 14):
+// the broker may offer several at once; the client picks
+// one in CONNECT, receives that method's challenge, and
+// must answer with its expected data. Re-authentication
+// must use the method the connection authenticated with.
+struct MqttBrokerAuthMethod {
+    method: String,
+    challenge: String,
+    expected_data: String
+}
+fn mqtt_broker_auth_method(method: &String,
+                           challenge: &String,
+                           expected_data: &String)
+        -> MqttBrokerAuthMethod {
+    return MqttBrokerAuthMethod {
+        method: method.slice(0, method.len()),
+        challenge: challenge.slice(0, challenge.len()),
+        expected_data: expected_data.slice(
+            0, expected_data.len())
+    };
+}
+fn mqtt_broker_clone_auth_methods(
+        methods: &List<MqttBrokerAuthMethod>)
+        -> List<MqttBrokerAuthMethod> {
+    var out: List<MqttBrokerAuthMethod> = [];
+    var i = 0;
+    while i < methods.len() {
+        out.push(mqtt_broker_auth_method(
+            &methods[i].method, &methods[i].challenge,
+            &methods[i].expected_data));
+        i = i + 1;
+    }
+    return out;
+}
 
 struct MqttBrokerConfig {
     receive_maximum: Int,
@@ -101,7 +137,17 @@ struct MqttBrokerConfig {
     // the oldest queued message is dropped for the new
     // one (named policy; QoS flow to connected clients is
     // unaffected).
-    offline_queue_max: Int
+    offline_queue_max: Int,
+    // Closure batch 14: additional enhanced-authentication
+    // methods offered beside the legacy single
+    // auth_method/auth_challenge/auth_expected_data triple
+    // (which keeps working exactly as before and counts as
+    // one more offered method when set). When any method
+    // is configured, an MQTT 5 client must select one of
+    // them in CONNECT; an unknown or missing method is
+    // refused with Bad authentication method (0x8C).
+    // Duplicate method names: the first entry wins.
+    auth_methods: List<MqttBrokerAuthMethod>
 }
 fn mqtt_broker_config() -> MqttBrokerConfig {
     return MqttBrokerConfig {
@@ -121,7 +167,8 @@ fn mqtt_broker_config() -> MqttBrokerConfig {
         username: "", password: "",
         acl_rules: [], persistence_path: "",
         sys_interval_ms: 10000,
-        offline_queue_max: 0
+        offline_queue_max: 0,
+        auth_methods: []
     };
 }
 fn mqtt_broker_clone_config(
@@ -155,8 +202,68 @@ fn mqtt_broker_clone_config(
         persistence_path: config.persistence_path.slice(
             0, config.persistence_path.len()),
         sys_interval_ms: config.sys_interval_ms,
-        offline_queue_max: config.offline_queue_max
+        offline_queue_max: config.offline_queue_max,
+        auth_methods: mqtt_broker_clone_auth_methods(
+            &config.auth_methods)
     };
+}
+// Every enhanced-authentication method on offer: the
+// configured list, plus the legacy single triple when set
+// and not already named in the list.
+fn mqtt_broker_effective_auth_methods(
+        config: &MqttBrokerConfig)
+        -> List<MqttBrokerAuthMethod> {
+    var out: List<MqttBrokerAuthMethod> = [];
+    var di = 0;
+    while di < config.auth_methods.len() {
+        var seen = false;
+        var dj = 0;
+        while dj < out.len() {
+            if &out[dj].method
+                    == &config.auth_methods[di].method {
+                seen = true;
+            }
+            dj = dj + 1;
+        }
+        if !seen {
+            out.push(mqtt_broker_auth_method(
+                &config.auth_methods[di].method,
+                &config.auth_methods[di].challenge,
+                &config.auth_methods[di].expected_data));
+        }
+        di = di + 1;
+    }
+    if config.auth_method.len() > 0 {
+        var present = false;
+        var i = 0;
+        while i < out.len() {
+            if &out[i].method == &config.auth_method {
+                present = true;
+            }
+            i = i + 1;
+        }
+        if !present {
+            out.push(mqtt_broker_auth_method(
+                &config.auth_method, &config.auth_challenge,
+                &config.auth_expected_data));
+        }
+    }
+    return out;
+}
+// Index of `method` in the effective list, or -1.
+fn mqtt_broker_auth_method_index(
+        config: &MqttBrokerConfig, method: &String)
+        -> Int {
+    let methods = mqtt_broker_effective_auth_methods(
+        config);
+    var i = 0;
+    while i < methods.len() {
+        if &methods[i].method == method {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
 }
 
 struct MqttBrokerSubscription {
@@ -204,6 +311,8 @@ struct MqttBrokerClient {
     tls_out: Channel<MqttBrokerOutbound>,
     established: Bool,
     auth_pending: Bool,
+    // Enhanced-auth method selected in CONNECT ("" = none).
+    auth_method: String,
     version: Int,
     client_id: String,
     clean_start: Bool,
@@ -269,7 +378,8 @@ fn mqtt_broker_new_client(gen: Int, fd: Int, is_tls: Bool,
     return MqttBrokerClient {
         gen: gen, fd: fd, is_tls: is_tls, tls_out: tls_out,
         established: false,
-        auth_pending: false, version: 0, client_id: "",
+        auth_pending: false, auth_method: "",
+        version: 0, client_id: "",
         clean_start: true, session_expiry: 0, keep_alive: 0,
         last_seen_ms: time_ms(), buffer: "", username: "",
         has_will: false, will_topic: "", will_payload: "",
@@ -1386,19 +1496,27 @@ fn mqtt_broker_handle_connect(state: &mut MqttBrokerState,
             return;
         }
     }
-    // Enhanced authentication.
-    if level == 5 && state.config.auth_method.len() > 0 {
-        if &options.auth_method != &state.config.auth_method {
+    // Enhanced authentication: the client selects one of
+    // the offered methods; it gets that method's challenge.
+    let offered = mqtt_broker_effective_auth_methods(
+        &state.config);
+    if level == 5 && offered.len() > 0 {
+        let selected = mqtt_broker_auth_method_index(
+            &state.config, &options.auth_method);
+        if selected < 0 {
             mqtt_broker_refuse_connect(state, idx, 5,
                 MQTT5_REASON_BAD_AUTH_METHOD);
             return;
         }
         state.clients[idx].auth_pending = true;
+        state.clients[idx].auth_method =
+            offered[selected].method.slice(
+                0, offered[selected].method.len());
         var props = mqtt5_properties();
-        props.auth_method = state.config.auth_method.slice(
-            0, state.config.auth_method.len());
-        props.auth_data = state.config.auth_challenge.slice(
-            0, state.config.auth_challenge.len());
+        props.auth_method = offered[selected].method.slice(
+            0, offered[selected].method.len());
+        props.auth_data = offered[selected].challenge
+            .slice(0, offered[selected].challenge.len());
         props.has_auth_data = true;
         mqtt_broker_send(state, idx,
             &mqtt5_auth_packet(24, &props));
@@ -2007,16 +2125,23 @@ fn mqtt_broker_handle_auth(state: &mut MqttBrokerState,
         return;
     }
     if state.clients[idx].auth_pending {
-        if auth.reason != 24
+        // The answer must name the method selected in
+        // CONNECT and carry that method's expected data.
+        let offered = mqtt_broker_effective_auth_methods(
+            &state.config);
+        let selected = mqtt_broker_auth_method_index(
+            &state.config,
+            &state.clients[idx].auth_method);
+        if auth.reason != 24 || selected < 0
             || &auth.properties.auth_method
-                != &state.config.auth_method {
+                != &state.clients[idx].auth_method {
             mqtt_broker_refuse_connect(state, idx, 5,
                 MQTT5_REASON_BAD_AUTH_METHOD);
             return;
         }
         if !auth.properties.has_auth_data
             || &auth.properties.auth_data
-                != &state.config.auth_expected_data {
+                != &offered[selected].expected_data {
             mqtt_broker_refuse_connect(state, idx, 5,
                 MQTT5_REASON_NOT_AUTHORIZED);
             return;
@@ -2034,23 +2159,36 @@ fn mqtt_broker_handle_auth(state: &mut MqttBrokerState,
             MQTT5_REASON_PROTOCOL_ERROR, 1);
         return;
     }
-    if state.config.auth_method.len() == 0
-        || &auth.properties.auth_method
-            != &state.config.auth_method {
+    // Re-authentication uses the method this connection
+    // authenticated with; a connection that never did
+    // enhanced authentication (e.g. MQTT 3.1.1, or none
+    // configured then) may use any offered method, which
+    // then becomes its method.
+    let offered = mqtt_broker_effective_auth_methods(
+        &state.config);
+    let selected = mqtt_broker_auth_method_index(
+        &state.config, &auth.properties.auth_method);
+    if selected < 0
+        || (state.clients[idx].auth_method.len() > 0
+            && &auth.properties.auth_method
+                != &state.clients[idx].auth_method) {
         mqtt_broker_disconnect_client(state, idx,
             MQTT5_REASON_BAD_AUTH_METHOD, 1);
         return;
     }
     if !auth.properties.has_auth_data
         || &auth.properties.auth_data
-            != &state.config.auth_expected_data {
+            != &offered[selected].expected_data {
         mqtt_broker_disconnect_client(state, idx,
             MQTT5_REASON_NOT_AUTHORIZED, 1);
         return;
     }
+    state.clients[idx].auth_method =
+        offered[selected].method.slice(
+            0, offered[selected].method.len());
     var props = mqtt5_properties();
-    props.auth_method = state.config.auth_method.slice(
-        0, state.config.auth_method.len());
+    props.auth_method = offered[selected].method.slice(
+        0, offered[selected].method.len());
     mqtt_broker_send(state, idx, &mqtt5_auth_packet(0, &props));
 }
 
@@ -3222,7 +3360,30 @@ struct MqttBridgeConfig {
     notify: Bool,
     reconnect_attempts: Int,
     base_delay_ms: Int,
-    max_delay_ms: Int
+    max_delay_ms: Int,
+    // Closure batch 14: per-side credentials and TLS.
+    // has_local_credentials / has_remote_credentials make
+    // that side use its own username/password (possibly
+    // empty = anonymous) instead of the shared pair above.
+    has_local_credentials: Bool,
+    local_username: String,
+    local_password: String,
+    has_remote_credentials: Bool,
+    remote_username: String,
+    remote_password: String,
+    // Per-side TLS: a non-empty CA bundle makes that side
+    // mqtts:// with mandatory certificate + hostname
+    // verification (server name defaults to the side's
+    // host; ALPN "mqtt"). Client cert+key enable mTLS on
+    // that side. Empty CA = plain TCP, as before.
+    local_tls_ca_pem: String,
+    local_tls_server_name: String,
+    local_tls_client_cert_pem: String,
+    local_tls_client_key_pem: String,
+    remote_tls_ca_pem: String,
+    remote_tls_server_name: String,
+    remote_tls_client_cert_pem: String,
+    remote_tls_client_key_pem: String
 }
 fn mqtt_bridge_config(id: &String,
                       local_host: &String, local_port: Int,
@@ -3240,7 +3401,17 @@ fn mqtt_bridge_config(id: &String,
         keep_alive: 60, clean_start: false,
         rules: [], max_hops: 8, queue_max: 1024,
         notify: true, reconnect_attempts: 5,
-        base_delay_ms: 100, max_delay_ms: 5000
+        base_delay_ms: 100, max_delay_ms: 5000,
+        has_local_credentials: false,
+        local_username: "", local_password: "",
+        has_remote_credentials: false,
+        remote_username: "", remote_password: "",
+        local_tls_ca_pem: "", local_tls_server_name: "",
+        local_tls_client_cert_pem: "",
+        local_tls_client_key_pem: "",
+        remote_tls_ca_pem: "", remote_tls_server_name: "",
+        remote_tls_client_cert_pem: "",
+        remote_tls_client_key_pem: ""
     };
 }
 fn mqtt_bridge_clone_config(config: &MqttBridgeConfig)
@@ -3271,8 +3442,80 @@ fn mqtt_bridge_clone_config(config: &MqttBridgeConfig)
         queue_max: config.queue_max, notify: config.notify,
         reconnect_attempts: config.reconnect_attempts,
         base_delay_ms: config.base_delay_ms,
-        max_delay_ms: config.max_delay_ms
+        max_delay_ms: config.max_delay_ms,
+        has_local_credentials:
+            config.has_local_credentials,
+        local_username: config.local_username.slice(
+            0, config.local_username.len()),
+        local_password: config.local_password.slice(
+            0, config.local_password.len()),
+        has_remote_credentials:
+            config.has_remote_credentials,
+        remote_username: config.remote_username.slice(
+            0, config.remote_username.len()),
+        remote_password: config.remote_password.slice(
+            0, config.remote_password.len()),
+        local_tls_ca_pem: config.local_tls_ca_pem.slice(
+            0, config.local_tls_ca_pem.len()),
+        local_tls_server_name: config
+            .local_tls_server_name.slice(
+                0, config.local_tls_server_name.len()),
+        local_tls_client_cert_pem: config
+            .local_tls_client_cert_pem.slice(
+                0, config.local_tls_client_cert_pem.len()),
+        local_tls_client_key_pem: config
+            .local_tls_client_key_pem.slice(
+                0, config.local_tls_client_key_pem.len()),
+        remote_tls_ca_pem: config.remote_tls_ca_pem.slice(
+            0, config.remote_tls_ca_pem.len()),
+        remote_tls_server_name: config
+            .remote_tls_server_name.slice(
+                0, config.remote_tls_server_name.len()),
+        remote_tls_client_cert_pem: config
+            .remote_tls_client_cert_pem.slice(
+                0, config.remote_tls_client_cert_pem.len()),
+        remote_tls_client_key_pem: config
+            .remote_tls_client_key_pem.slice(
+                0, config.remote_tls_client_key_pem.len())
     };
+}
+// Credentials one bridge side will present: its own pair
+// when configured, else the shared pair.
+fn mqtt_bridge_side_username(config: &MqttBridgeConfig,
+                             direction: Int) -> String {
+    if direction == MQTT_BRIDGE_IN
+            && config.has_remote_credentials {
+        return config.remote_username.slice(
+            0, config.remote_username.len());
+    }
+    if direction != MQTT_BRIDGE_IN
+            && config.has_local_credentials {
+        return config.local_username.slice(
+            0, config.local_username.len());
+    }
+    return config.username.slice(0, config.username.len());
+}
+fn mqtt_bridge_side_password(config: &MqttBridgeConfig,
+                             direction: Int) -> String {
+    if direction == MQTT_BRIDGE_IN
+            && config.has_remote_credentials {
+        return config.remote_password.slice(
+            0, config.remote_password.len());
+    }
+    if direction != MQTT_BRIDGE_IN
+            && config.has_local_credentials {
+        return config.local_password.slice(
+            0, config.local_password.len());
+    }
+    return config.password.slice(0, config.password.len());
+}
+// True when that side connects over TLS (mqtts://).
+fn mqtt_bridge_side_is_tls(config: &MqttBridgeConfig,
+                           direction: Int) -> Bool {
+    if direction == MQTT_BRIDGE_IN {
+        return config.remote_tls_ca_pem.len() > 0;
+    }
+    return config.local_tls_ca_pem.len() > 0;
 }
 fn mqtt_bridge_normalize_prefix(prefix: &String) -> String {
     var end = prefix.len();
@@ -3305,6 +3548,27 @@ fn mqtt_bridge_validate(config: &MqttBridgeConfig)
             || config.remote_port < 1
             || config.remote_port > 65535 {
         return "bridge port out of range";
+    }
+    // Half-configured TLS must fail closed, never fall
+    // back to plain TCP silently.
+    if (config.local_tls_client_cert_pem.len() > 0)
+            != (config.local_tls_client_key_pem.len() > 0)
+        || (config.remote_tls_client_cert_pem.len() > 0)
+            != (config.remote_tls_client_key_pem.len() > 0) {
+        return "bridge TLS client certificate and key "
+            + "must be set together";
+    }
+    if config.local_tls_ca_pem.len() == 0
+            && (config.local_tls_server_name.len() > 0
+                || config.local_tls_client_cert_pem
+                    .len() > 0) {
+        return "bridge local TLS settings need a CA bundle";
+    }
+    if config.remote_tls_ca_pem.len() == 0
+            && (config.remote_tls_server_name.len() > 0
+                || config.remote_tls_client_cert_pem
+                    .len() > 0) {
+        return "bridge remote TLS settings need a CA bundle";
     }
     if config.rules.len() == 0 {
         return "bridge has no rules";
@@ -3647,6 +3911,65 @@ struct MqttBridgeConn {
 // Connect one side, subscribe its rules (No Local,
 // retain-as-published, at each rule's QoS cap), and
 // publish the retained online notification.
+// One connect attempt for a bridge side: plain TCP, or
+// TLS (mqtts, ALPN "mqtt", optional mTLS) when that side
+// has a CA bundle configured.
+fn mqtt_bridge_connect_once(config: &MqttBridgeConfig,
+                            direction: Int,
+                            host: &String, port: Int,
+                            options: &Mqtt5ConnectOptions)
+        -> Mqtt5ConnectResult {
+    if mqtt_bridge_side_is_tls(config, direction) {
+        var tls_config = tls_client_config(
+            &(if direction == MQTT_BRIDGE_IN {
+                config.remote_tls_ca_pem.slice(
+                    0, config.remote_tls_ca_pem.len())
+            } else {
+                config.local_tls_ca_pem.slice(
+                    0, config.local_tls_ca_pem.len())
+            }), &"mqtt");
+        if direction == MQTT_BRIDGE_IN {
+            tls_config.client_cert_pem = config
+                .remote_tls_client_cert_pem.slice(0,
+                    config.remote_tls_client_cert_pem
+                        .len());
+            tls_config.client_key_pem = config
+                .remote_tls_client_key_pem.slice(0,
+                    config.remote_tls_client_key_pem
+                        .len());
+        } else {
+            tls_config.client_cert_pem = config
+                .local_tls_client_cert_pem.slice(0,
+                    config.local_tls_client_cert_pem
+                        .len());
+            tls_config.client_key_pem = config
+                .local_tls_client_key_pem.slice(0,
+                    config.local_tls_client_key_pem
+                        .len());
+        }
+        var server_name = host.slice(0, host.len());
+        if direction == MQTT_BRIDGE_IN
+                && config.remote_tls_server_name
+                    .len() > 0 {
+            server_name = config
+                .remote_tls_server_name.slice(0,
+                    config.remote_tls_server_name
+                        .len());
+        }
+        if direction != MQTT_BRIDGE_IN
+                && config.local_tls_server_name
+                    .len() > 0 {
+            server_name = config
+                .local_tls_server_name.slice(0,
+                    config.local_tls_server_name
+                        .len());
+        }
+        return mqtt5_connect_tls_config(
+            host, port, &server_name, &tls_config,
+            options);
+    }
+    return mqtt5_connect(host, port, options);
+}
 fn mqtt_bridge_connect_side(config: &MqttBridgeConfig,
                             direction: Int)
         -> MqttBridgeConn {
@@ -3661,13 +3984,15 @@ fn mqtt_bridge_connect_side(config: &MqttBridgeConfig,
             }));
     options.clean_start = config.clean_start;
     options.keep_alive = config.keep_alive;
-    if config.username.len() > 0 {
-        options.username = config.username.slice(
-            0, config.username.len());
+    let side_username = mqtt_bridge_side_username(
+        config, direction);
+    let side_password = mqtt_bridge_side_password(
+        config, direction);
+    if side_username.len() > 0 {
+        options.username = side_username;
     }
-    if config.password.len() > 0 {
-        options.password = config.password.slice(
-            0, config.password.len());
+    if side_password.len() > 0 {
+        options.password = side_password;
         options.has_password = true;
     }
     if config.notify {
@@ -3697,7 +4022,8 @@ fn mqtt_bridge_connect_side(config: &MqttBridgeConfig,
             sleep_ms(mqtt5_backoff_ms(config.base_delay_ms,
                 config.max_delay_ms, attempt - 1));
         }
-        let result = mqtt5_connect(&host, port, &options);
+        let result = mqtt_bridge_connect_once(
+            config, direction, &host, port, &options);
         if result.ok {
             var conn = mqtt5_clone_conn(&result.conn);
             var subs: List<Mqtt5Subscription> = [];
@@ -3890,12 +4216,10 @@ fn mqtt_bridge_run_n(config_in: &MqttBridgeConfig,
                 var ready = false;
                 if up {
                     if side == 0 {
-                        ready = local.inbox.len() > 0
-                            || local.buffer.len() > 0
+                        ready = mqtt5_conn_buffered(&local)
                             || sock_poll(local.fd, 1, 2) != 0;
                     } else {
-                        ready = remote.inbox.len() > 0
-                            || remote.buffer.len() > 0
+                        ready = mqtt5_conn_buffered(&remote)
                             || sock_poll(remote.fd, 1, 2) != 0;
                     }
                 }
