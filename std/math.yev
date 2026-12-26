@@ -766,16 +766,11 @@ fn math_is_finite(x: Float) -> Bool {
     return !math_is_nan(x) && !math_is_inf(x);
 }
 // Magnitude of x with the sign of y, like Python math.copysign
-// (signed zeros included: copysign(1, -0.0) == -1).
+// (signed zeros and NaN sign included: copysign(1, -0.0) == -1
+// and copysign(1, -NaN) == -1, via float_bits since closure15).
 fn copysign_float(x: Float, y: Float) -> Float {
     let mag = abs_float(x);
-    var negative = y < 0.0;
-    if y == 0.0 && (1.0 / y) < 0.0 {
-        negative = true;
-    }
-    if math_is_nan(y) {
-        negative = false;
-    }
+    var negative = float_bits(y) < 0;
     if negative {
         if mag == 0.0 {
             return (0.0 - 1.0) * 0.0;
