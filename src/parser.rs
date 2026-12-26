@@ -92,9 +92,9 @@ pub struct Parser {
     /// parse time, by inlining the ancestor clauses into the
     /// override wrapper (precondition weakened with `||`,
     /// postcondition strengthened by conjunction, Eiffel-style).
-    /// An ancestor declared in another file, or later in this
-    /// file, is not in the registry: the override then carries
-    /// only its own clauses (documented in docs/CONTRACTS.md).
+    /// An ancestor declared later in this file is not in the
+    /// registry; one in a plain-imported file is, via the
+    /// loader's harvested `ContractSeed` (closure10 stage 7).
     contract_registry:
         std::collections::HashMap<String, std::collections::HashMap<String, MethodContract>>,
     /// Classes declared earlier in this file that carry at
@@ -115,6 +115,43 @@ pub struct Parser {
 /// One method's effective contract clauses as written (before
 /// `old(...)` extraction), with the declaring parameter names
 /// so an override with renamed parameters can substitute.
+/// Contract state harvested from other files (closure10
+/// stage 7): the loader pre-parses plain-imported files and
+/// seeds each file's parser with what they declared, so
+/// contract inheritance and class-invariant chaining work
+/// across files, not only within one. Rich (alias/names)
+/// imports are not harvested: their declarations are
+/// renamed, and inlined clauses would reference the
+/// unrenamed names.
+#[derive(Clone, Default)]
+pub struct ContractSeed {
+    registry: std::collections::HashMap<String, std::collections::HashMap<String, MethodContract>>,
+    classes_with_invariant: std::collections::HashSet<String>,
+    class_parents: std::collections::HashMap<String, String>,
+}
+
+impl ContractSeed {
+    pub fn merge(&mut self, other: ContractSeed) {
+        for (owner, methods) in other.registry {
+            let entry = self.registry.entry(owner).or_default();
+            for (name, contract) in methods {
+                entry.insert(name, contract);
+            }
+        }
+        self.classes_with_invariant
+            .extend(other.classes_with_invariant);
+        for (name, parent) in other.class_parents {
+            self.class_parents.insert(name, parent);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.registry.is_empty()
+            && self.classes_with_invariant.is_empty()
+            && self.class_parents.is_empty()
+    }
+}
+
 #[derive(Clone)]
 struct MethodContract {
     param_names: Vec<String>,
@@ -179,15 +216,9 @@ struct MacroDecl {
     span: Span,
 }
 
-/// One segment of an `if let` / `while let` chain:
-/// `if let Some(a) = x && a > 0 && let Some(b) = y { ... }`.
-/// Chains desugar to nested `match`/`if` expressions, so a
-/// later segment sees the bindings of every earlier pattern
-/// segment, and the `else` block sees none of them.
-enum LetChainSeg {
-    Pattern(Pattern, Expr),
-    Cond(Expr),
-}
+// LetChainSeg lives in ast.rs (formatter preserves chains
+// as written; a normal parse desugars them to nested
+// match/if, later segments seeing earlier bindings).
 
 /// Compile-time reflection forms invoked like macros:
 /// `field_names!(T)`, `field_count!(T)`, `has_field!(T, "f")`,
@@ -251,7 +282,10 @@ fn set_stmt_end(stmt: &mut Stmt, end: Span) {
         | Stmt::ForEach { span, .. }
         | Stmt::LetTuple { span, .. } => span,
         Stmt::Expr(e) => &mut e.span,
-        Stmt::GuardLet { span, .. } => span,
+        Stmt::GuardLet { span, .. }
+        | Stmt::IfLet { span, .. }
+        | Stmt::WhileLet { span, .. }
+        | Stmt::LetPattern { span, .. } => span,
         Stmt::LocalFn(decl) => &mut decl.span,
     };
     *span = span.with_end(end);
@@ -292,6 +326,39 @@ impl Parser {
 
     pub fn set_source_name(&mut self, name: &str) {
         self.source_name = name.to_string();
+    }
+
+    /// Seed contract inheritance from declarations harvested
+    /// in other files (see `ContractSeed`). Declarations in
+    /// this file overwrite seeded ones of the same name as
+    /// they are parsed, matching same-file order.
+    pub fn seed_contracts(&mut self, seed: &ContractSeed) {
+        for (owner, methods) in &seed.registry {
+            let entry = self.contract_registry.entry(owner.clone()).or_default();
+            for (name, contract) in methods {
+                entry
+                    .entry(name.clone())
+                    .or_insert_with(|| contract.clone());
+            }
+        }
+        for name in &seed.classes_with_invariant {
+            self.classes_with_invariant.insert(name.clone());
+        }
+        for (name, parent) in &seed.class_parents {
+            self.class_parents
+                .entry(name.clone())
+                .or_insert_with(|| parent.clone());
+        }
+    }
+
+    /// The contract state this parse accumulated (seeded plus
+    /// declared here), for the loader to pass to importers.
+    pub fn contract_seed(&self) -> ContractSeed {
+        ContractSeed {
+            registry: self.contract_registry.clone(),
+            classes_with_invariant: self.classes_with_invariant.clone(),
+            class_parents: self.class_parents.clone(),
+        }
     }
 
     fn peek(&self) -> &Tok {
@@ -4317,7 +4384,8 @@ impl Parser {
     }
 
     fn parse_trait(&mut self) -> PResult<TraitDecl> {
-        let span = if *self.peek() == Tok::Interface {
+        let is_interface = *self.peek() == Tok::Interface;
+        let span = if is_interface {
             self.expect(&Tok::Interface, "`interface`")?
         } else {
             self.expect(&Tok::Trait, "`trait`")?
@@ -4442,6 +4510,7 @@ impl Parser {
             type_params,
             methods,
             assoc_types,
+            is_interface,
         })
     }
 
@@ -5120,6 +5189,19 @@ impl Parser {
             }
             _ => {}
         }
+        if self.preserve_source {
+            let mut stmts = stmts;
+            stmts.push(Stmt::LetPattern {
+                pattern,
+                mutable,
+                value: scrutinee,
+                els,
+                span,
+            });
+            let (rest_stmts, rest_tail) = self.parse_block_contents()?;
+            stmts.extend(rest_stmts);
+            return Ok((stmts, rest_tail));
+        }
         // The rest of the block is the matching arm's body. The
         // depth cap keeps a long run of pattern `let`s a
         // diagnostic instead of a stack overflow in the
@@ -5369,6 +5451,23 @@ impl Parser {
         if *self.peek() == Tok::Let {
             let segs = self.parse_let_chain("if")?;
             let then = self.parse_block()?;
+            if self.preserve_source {
+                let els = if self.eat(&Tok::Else) {
+                    if *self.peek() == Tok::If {
+                        Some(Box::new(StmtOrBlock::If(Box::new(self.parse_if_stmt()?))))
+                    } else {
+                        Some(Box::new(StmtOrBlock::Block(self.parse_block()?)))
+                    }
+                } else {
+                    None
+                };
+                return Ok(Stmt::IfLet {
+                    segs,
+                    then,
+                    els,
+                    span,
+                });
+            }
             let els = if self.eat(&Tok::Else) {
                 if *self.peek() == Tok::If {
                     Block {
@@ -5437,6 +5536,12 @@ impl Parser {
         } else {
             self.parse_block()?
         };
+        if self.preserve_source {
+            return Ok(Expr {
+                kind: ExprKind::IfLet(segs, then, els),
+                span,
+            });
+        }
         Ok(Self::build_let_chain(segs, then, els, span))
     }
 
@@ -5500,6 +5605,14 @@ impl Parser {
             // and `break`/`continue`/labels keep their meaning.
             let segs = self.parse_let_chain("while")?;
             let body = self.parse_block()?;
+            if self.preserve_source {
+                return Ok(Stmt::WhileLet {
+                    segs,
+                    body,
+                    label,
+                    span,
+                });
+            }
             let els = Block {
                 stmts: vec![Stmt::Break(None, span)],
                 tail: None,
@@ -6396,12 +6509,16 @@ impl Parser {
             Tok::Interp(parts) => {
                 self.bump();
                 let mut acc: Option<Expr> = None;
+                let mut segs: Vec<InterpSeg> = Vec::new();
                 for part in parts {
                     let piece = match part {
-                        InterpPart::Text(t) => Expr {
-                            kind: ExprKind::Str(t),
-                            span,
-                        },
+                        InterpPart::Text(t) => {
+                            segs.push(InterpSeg::Text(t.clone()));
+                            Expr {
+                                kind: ExprKind::Str(t),
+                                span,
+                            }
+                        }
                         InterpPart::Expr(src, expr_span) => {
                             let toks = lex(&src).map_err(|mut e| {
                                 let mut d = e.remove(0);
@@ -6421,6 +6538,7 @@ impl Parser {
                                 return Err(d);
                             }
                             shift_expr_spans(&mut inner, expr_span);
+                            segs.push(InterpSeg::Expr(Box::new(inner.clone())));
                             Expr {
                                 kind: ExprKind::Call(
                                     Box::new(Expr {
@@ -6439,6 +6557,12 @@ impl Parser {
                             kind: ExprKind::Binary(BinOp::Add, Box::new(prev), Box::new(piece)),
                             span,
                         },
+                    });
+                }
+                if self.preserve_source {
+                    return Ok(Expr {
+                        kind: ExprKind::Interp(segs),
+                        span,
                     });
                 }
                 Ok(acc.unwrap_or(Expr {
@@ -8660,6 +8784,40 @@ fn gen_transform_stmt(stmt: &mut Stmt, in_defer: bool, lazy: bool) -> PResult<()
             gen_transform_expr(value, in_defer, lazy)?;
             gen_transform_block(els, in_defer, lazy)
         }
+        Stmt::IfLet {
+            segs, then, els, ..
+        } => {
+            for seg in segs {
+                match seg {
+                    LetChainSeg::Pattern(_, scrut) => gen_transform_expr(scrut, in_defer, lazy)?,
+                    LetChainSeg::Cond(cond) => gen_transform_expr(cond, in_defer, lazy)?,
+                }
+            }
+            gen_transform_block(then, in_defer, lazy)?;
+            match els {
+                Some(e) => match &mut **e {
+                    StmtOrBlock::Block(b) => gen_transform_block(b, in_defer, lazy),
+                    StmtOrBlock::If(st) => gen_transform_stmt(st, in_defer, lazy),
+                },
+                None => Ok(()),
+            }
+        }
+        Stmt::WhileLet { segs, body, .. } => {
+            for seg in segs {
+                match seg {
+                    LetChainSeg::Pattern(_, scrut) => gen_transform_expr(scrut, in_defer, lazy)?,
+                    LetChainSeg::Cond(cond) => gen_transform_expr(cond, in_defer, lazy)?,
+                }
+            }
+            gen_transform_block(body, in_defer, lazy)
+        }
+        Stmt::LetPattern { value, els, .. } => {
+            gen_transform_expr(value, in_defer, lazy)?;
+            match els {
+                Some(b) => gen_transform_block(b, in_defer, lazy),
+                None => Ok(()),
+            }
+        }
         Stmt::LocalFn(decl) => gen_transform_block(&mut decl.body, in_defer, lazy),
     }
 }
@@ -8676,6 +8834,24 @@ fn gen_transform_expr(e: &mut Expr, in_defer: bool, lazy: bool) -> PResult<()> {
         ExprKind::MacroCall(_, args) => {
             for arg in args {
                 gen_transform_expr(arg, in_defer, lazy)?;
+            }
+            Ok(())
+        }
+        ExprKind::IfLet(segs, then, els) => {
+            for seg in segs {
+                match seg {
+                    LetChainSeg::Pattern(_, scrut) => gen_transform_expr(scrut, in_defer, lazy)?,
+                    LetChainSeg::Cond(cond) => gen_transform_expr(cond, in_defer, lazy)?,
+                }
+            }
+            gen_transform_block(then, in_defer, lazy)?;
+            gen_transform_block(els, in_defer, lazy)
+        }
+        ExprKind::Interp(segs) => {
+            for seg in segs {
+                if let InterpSeg::Expr(inner) = seg {
+                    gen_transform_expr(inner, in_defer, lazy)?;
+                }
             }
             Ok(())
         }
@@ -11732,6 +11908,40 @@ fn map_stmt(stmt: &mut Stmt, f: &mut dyn FnMut(&mut Expr) -> PResult<()>) -> PRe
             map_expr(value, f)?;
             map_block(els, f)
         }
+        Stmt::IfLet {
+            segs, then, els, ..
+        } => {
+            for seg in segs {
+                match seg {
+                    LetChainSeg::Pattern(_, scrut) => map_expr(scrut, f)?,
+                    LetChainSeg::Cond(cond) => map_expr(cond, f)?,
+                }
+            }
+            map_block(then, f)?;
+            match els {
+                Some(e) => match &mut **e {
+                    StmtOrBlock::Block(b) => map_block(b, f),
+                    StmtOrBlock::If(st) => map_stmt(st, f),
+                },
+                None => Ok(()),
+            }
+        }
+        Stmt::WhileLet { segs, body, .. } => {
+            for seg in segs {
+                match seg {
+                    LetChainSeg::Pattern(_, scrut) => map_expr(scrut, f)?,
+                    LetChainSeg::Cond(cond) => map_expr(cond, f)?,
+                }
+            }
+            map_block(body, f)
+        }
+        Stmt::LetPattern { value, els, .. } => {
+            map_expr(value, f)?;
+            match els {
+                Some(b) => map_block(b, f),
+                None => Ok(()),
+            }
+        }
         Stmt::LocalFn(decl) => map_block(&mut decl.body, f),
     }
 }
@@ -11847,6 +12057,23 @@ fn map_expr(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> PResult<()>) -> PResul
         ExprKind::SpreadList(items) => {
             for i in items {
                 map_expr(i, f)?;
+            }
+        }
+        ExprKind::IfLet(segs, then, els) => {
+            for seg in segs {
+                match seg {
+                    LetChainSeg::Pattern(_, scrut) => map_expr(scrut, f)?,
+                    LetChainSeg::Cond(cond) => map_expr(cond, f)?,
+                }
+            }
+            map_block(then, f)?;
+            map_block(els, f)?;
+        }
+        ExprKind::Interp(segs) => {
+            for seg in segs {
+                if let InterpSeg::Expr(inner) = seg {
+                    map_expr(inner, f)?;
+                }
             }
         }
     }
@@ -12057,6 +12284,23 @@ impl Subst<'_> {
                     self.expr(i);
                 }
             }
+            ExprKind::IfLet(segs, then, els) => {
+                for seg in segs {
+                    match seg {
+                        LetChainSeg::Pattern(_, scrut) => self.expr(scrut),
+                        LetChainSeg::Cond(cond) => self.expr(cond),
+                    }
+                }
+                self.block(then);
+                self.block(els);
+            }
+            ExprKind::Interp(segs) => {
+                for seg in segs {
+                    if let InterpSeg::Expr(inner) = seg {
+                        self.expr(inner);
+                    }
+                }
+            }
         }
     }
 
@@ -12148,6 +12392,43 @@ impl Subst<'_> {
                 self.expr(value);
                 *name = self.bind(name);
                 self.block(els);
+            }
+            Stmt::IfLet {
+                segs, then, els, ..
+            } => {
+                for seg in segs {
+                    match seg {
+                        LetChainSeg::Pattern(_, scrut) => self.expr(scrut),
+                        LetChainSeg::Cond(cond) => self.expr(cond),
+                    }
+                }
+                self.block(then);
+                if let Some(els) = els {
+                    match &mut **els {
+                        StmtOrBlock::Block(b) => self.block(b),
+                        StmtOrBlock::If(st) => self.stmt(st),
+                    }
+                }
+            }
+            Stmt::WhileLet {
+                segs, body, label, ..
+            } => {
+                let mark = self.renames.len();
+                self.bind_label(label);
+                for seg in segs {
+                    match seg {
+                        LetChainSeg::Pattern(_, scrut) => self.expr(scrut),
+                        LetChainSeg::Cond(cond) => self.expr(cond),
+                    }
+                }
+                self.block(body);
+                self.renames.truncate(mark);
+            }
+            Stmt::LetPattern { value, els, .. } => {
+                self.expr(value);
+                if let Some(els) = els {
+                    self.block(els);
+                }
             }
             Stmt::LocalFn(decl) => {
                 self.block(&mut decl.body);
@@ -12674,6 +12955,54 @@ fn set_stmt_spans(stmt: &mut Stmt, span: Span) {
             *s = span;
             set_expr_spans(value, span);
             set_block_spans(els, span);
+        }
+        Stmt::IfLet {
+            span: s,
+            segs,
+            then,
+            els,
+        } => {
+            *s = span;
+            for seg in segs {
+                match seg {
+                    LetChainSeg::Pattern(_, scrut) => set_expr_spans(scrut, span),
+                    LetChainSeg::Cond(cond) => set_expr_spans(cond, span),
+                }
+            }
+            set_block_spans(then, span);
+            if let Some(els) = els {
+                match &mut **els {
+                    StmtOrBlock::Block(b) => set_block_spans(b, span),
+                    StmtOrBlock::If(st) => set_stmt_spans(st, span),
+                }
+            }
+        }
+        Stmt::WhileLet {
+            span: s,
+            segs,
+            body,
+            ..
+        } => {
+            *s = span;
+            for seg in segs {
+                match seg {
+                    LetChainSeg::Pattern(_, scrut) => set_expr_spans(scrut, span),
+                    LetChainSeg::Cond(cond) => set_expr_spans(cond, span),
+                }
+            }
+            set_block_spans(body, span);
+        }
+        Stmt::LetPattern {
+            span: s,
+            value,
+            els,
+            ..
+        } => {
+            *s = span;
+            set_expr_spans(value, span);
+            if let Some(els) = els {
+                set_block_spans(els, span);
+            }
         }
         Stmt::LocalFn(decl) => {
             decl.span = span;
@@ -13675,6 +14004,48 @@ fn shift_stmt_spans(stmt: &mut Stmt, base: Span) {
             shift_span(span, base);
             shift_expr_spans(value, base);
             shift_block_spans(els, base);
+        }
+        Stmt::IfLet {
+            span,
+            segs,
+            then,
+            els,
+        } => {
+            shift_span(span, base);
+            for seg in segs {
+                match seg {
+                    LetChainSeg::Pattern(_, scrut) => shift_expr_spans(scrut, base),
+                    LetChainSeg::Cond(cond) => shift_expr_spans(cond, base),
+                }
+            }
+            shift_block_spans(then, base);
+            if let Some(els) = els {
+                match &mut **els {
+                    StmtOrBlock::Block(b) => shift_block_spans(b, base),
+                    StmtOrBlock::If(st) => shift_stmt_spans(st, base),
+                }
+            }
+        }
+        Stmt::WhileLet {
+            span, segs, body, ..
+        } => {
+            shift_span(span, base);
+            for seg in segs {
+                match seg {
+                    LetChainSeg::Pattern(_, scrut) => shift_expr_spans(scrut, base),
+                    LetChainSeg::Cond(cond) => shift_expr_spans(cond, base),
+                }
+            }
+            shift_block_spans(body, base);
+        }
+        Stmt::LetPattern {
+            span, value, els, ..
+        } => {
+            shift_span(span, base);
+            shift_expr_spans(value, base);
+            if let Some(els) = els {
+                shift_block_spans(els, base);
+            }
         }
         Stmt::LocalFn(decl) => {
             shift_span(&mut decl.span, base);
