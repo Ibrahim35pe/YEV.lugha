@@ -1958,8 +1958,11 @@ def corrupt_checks(tool, quant90, huff):
     for marker, label, needle in [
             (0xC3, "SOF3 lossless huffman", "lossless"),
             (0xCB, "SOF11 lossless arith", "lossless"),
-            (0xC5, "SOF5 differential", "unsupported"),
-            (0xCD, "SOF13 differential arith", "unsupported")]:
+            # Differential frames are supported inside a
+            # hierarchical stream (closure batches 10/11);
+            # a bare differential frame is refused by name.
+            (0xC5, "SOF5 differential", "without DHP"),
+            (0xCD, "SOF13 differential arith", "without DHP")]:
         mutated = bytearray(good)
         mutated[sof + 1] = marker
         cases.append((label, bytes(mutated), needle))
