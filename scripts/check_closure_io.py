@@ -29,6 +29,21 @@ import tempfile
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def _check_tmp_parent():
+    """Scratch parent for this check: disk-backed
+    target/check-tmp (gitignored) unless TMPDIR is set.
+    The default temp dir can be a small shared tmpfs
+    (512 MB /tmp here) that fills with ENOSPC under
+    parallel check batches holding many YEV binaries."""
+    if os.environ.get("TMPDIR"):
+        return None
+    parent = os.path.join(ROOT, "target", "check-tmp")
+    os.makedirs(parent, exist_ok=True)
+    return parent
+
+
 YEVC = ROOT / "target" / "debug" / "yevc"
 REF_COUNT = [0]
 
@@ -730,7 +745,7 @@ def parse_kv(text):
 
 def main():
     io_path = str(ROOT / "std" / "io.yev")
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(dir=_check_tmp_parent()) as td:
         td = Path(td)
         yev_root, py_root = td / "yev", td / "py"
         seed(yev_root)

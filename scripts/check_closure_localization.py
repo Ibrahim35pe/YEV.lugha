@@ -39,6 +39,21 @@ import unicodedata
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def _check_tmp_parent():
+    """Scratch parent for this check: disk-backed
+    target/check-tmp (gitignored) unless TMPDIR is set.
+    The default temp dir can be a small shared tmpfs
+    (512 MB /tmp here) that fills with ENOSPC under
+    parallel check batches holding many YEV binaries."""
+    if os.environ.get("TMPDIR"):
+        return None
+    parent = os.path.join(ROOT, "target", "check-tmp")
+    os.makedirs(parent, exist_ok=True)
+    return parent
+
+
 YEVC = ROOT / "target" / "debug" / "yevc"
 COUNT = [0]
 
@@ -72,7 +87,7 @@ def yev_str(s):
 
 
 def run_yev(source, env=None):
-    with tempfile.TemporaryDirectory() as d:
+    with tempfile.TemporaryDirectory(dir=_check_tmp_parent()) as d:
         path = os.path.join(d, "probe.yev")
         Path(path).write_text(source)
         full_env = dict(os.environ)

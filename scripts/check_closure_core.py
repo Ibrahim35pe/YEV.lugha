@@ -20,6 +20,21 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def _check_tmp_parent():
+    """Scratch parent for this check: disk-backed
+    target/check-tmp (gitignored) unless TMPDIR is set.
+    The default temp dir can be a small shared tmpfs
+    (512 MB /tmp here) that fills with ENOSPC under
+    parallel check batches holding many YEV binaries."""
+    if os.environ.get("TMPDIR"):
+        return None
+    parent = os.path.join(ROOT, "target", "check-tmp")
+    os.makedirs(parent, exist_ok=True)
+    return parent
+
+
 YEVC = ROOT / "target" / "debug" / "yevc"
 CORE = ROOT / "std" / "core.yev"
 CHECKS = [0]
@@ -61,7 +76,7 @@ def ensure_yevc():
 
 
 def build_and_run(src, name="prog"):
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(dir=_check_tmp_parent()) as td:
         p = Path(td) / f"{name}.yev"
         exe = Path(td) / name
         p.write_text(src.replace("{core}", str(CORE)), encoding="utf-8")

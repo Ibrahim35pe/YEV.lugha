@@ -25,6 +25,21 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def _check_tmp_parent():
+    """Scratch parent for this check: disk-backed
+    target/check-tmp (gitignored) unless TMPDIR is set.
+    The default temp dir can be a small shared tmpfs
+    (512 MB /tmp here) that fills with ENOSPC under
+    parallel check batches holding many YEV binaries."""
+    if os.environ.get("TMPDIR"):
+        return None
+    parent = os.path.join(ROOT, "target", "check-tmp")
+    os.makedirs(parent, exist_ok=True)
+    return parent
+
+
 YEVC = ROOT / "target" / "debug" / "yevc"
 REF_COUNT = [0]
 INT_MIN = -9223372036854775808
@@ -36,7 +51,7 @@ CATALOGUE = [
     ("min", ["min", "min_float"]),
     ("max", ["max", "max_float"]),
     ("clamp", ["clamp", "clamp_float"]),
-    ("sign", ["sign", "sign_float"]),
+    ("sign", ["sign_int", "sign_float"]),
     ("floor", ["floor_float"]),
     ("ceil", ["ceil_float"]),
     ("round", ["round_float"]),
@@ -192,7 +207,7 @@ fn main() -> Int {
     for x in [0, 1, -1, 42, -42, INT_MAX, INT_MIN, INT_MIN + 1]:
         int_cases.append((f"abs({x})", f"abs({yev_int(x)})",
                           saturate(abs(x))))
-        int_cases.append((f"sign({x})", f"sign({yev_int(x)})",
+        int_cases.append((f"sign({x})", f"sign_int({yev_int(x)})",
                           (x > 0) - (x < 0)))
     for a, b in [(1, 2), (2, 1), (-5, -9), (0, 0), (INT_MIN, INT_MAX),
                  (INT_MAX, INT_MIN)]:
@@ -539,7 +554,7 @@ fn main() -> Int {
     let spread = max_float(3.0, 9.0) - min_float(3.0, 9.0)
         + abs_float(0.0 - 4.0) + sign_float(0.0 - 8.0);
     let int_part = abs(0 - 5) + min(3, 9) + max(3, 9)
-        + clamp(99, 0, 10) + sign(0 - 2) + pow(2, 5);
+        + clamp(99, 0, 10) + sign_int(0 - 2) + pow(2, 5);
     print("range="); println(range_m);
     print("height="); println(height);
     print("angle_back="); println(back);
@@ -595,7 +610,7 @@ def main():
     env = dict(os.environ)
     env["PATH"] = str(Path.home() / ".cargo" / "bin") + ":" + env["PATH"]
     run(["cargo", "build"], cwd=ROOT, env=env)
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(dir=_check_tmp_parent()) as td:
         src_path = Path(td) / "probe.yev"
         exe = Path(td) / "probe"
         src_path.write_text(program, encoding="utf-8")
@@ -616,7 +631,7 @@ def main():
         exact(f"bool {name}", int(refs[f"b_{i}"]), 1 if want else 0)
 
     # Outside-developer trial, catalogued API only.
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(dir=_check_tmp_parent()) as td:
         src_path = Path(td) / "trial.yev"
         exe = Path(td) / "trial"
         src_path.write_text(TRIAL.replace("{root}", str(ROOT)), encoding="utf-8")
