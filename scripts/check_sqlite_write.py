@@ -547,8 +547,8 @@ def main() -> int:
                 "inserted_rowid 202",
                 "fk_error FOREIGN KEY constraint failed",
                 "check_error CHECK constraint failed: x>0",
-                "wor_error WITHOUT ROWID table is not supported",
-                "expr_error table has an expression index"]:
+                "wor_inserted true",
+                "expr_inserted true"]:
             check(f"modify marker {marker[:28]!r}",
                   marker in out, out)
         conn = sqlite3.connect(modify)
@@ -594,10 +594,12 @@ def main() -> int:
               and conn.execute("SELECT id FROM parent")
               .fetchall() == [(1,)])
         check("modify preserved data + view works",
-              conn.execute("SELECT k,v FROM without_rowid_t")
-              .fetchall() == [("keep", 7)]
-              and conn.execute("SELECT v FROM with_expr_index")
-              .fetchall() == [("ABC",)]
+              conn.execute(
+                  "SELECT k,v FROM without_rowid_t ORDER BY k")
+              .fetchall() == [("a", 1), ("keep", 7)]
+              and conn.execute(
+                  "SELECT v FROM with_expr_index ORDER BY v")
+              .fetchall() == [("ABC",), ("abc",)]
               and conn.execute("SELECT count(*) FROM user_names")
               .fetchone() == (201,))
         conn.close()
