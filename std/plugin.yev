@@ -64,7 +64,8 @@ struct PluginRegistry {
     plugins: List<Plugin>,
     handlers: List<PluginHandler>,
     allowed_permissions: List<String>,
-    default_call_limit: Int
+    default_call_limit: Int,
+    sandbox: Bool
 }
 struct PluginResult {
     ok: Bool,
@@ -411,7 +412,8 @@ fn plugin_registry_new(allowed_permissions: &List<String>,
     return PluginRegistry {
         plugins: [], handlers: [],
         allowed_permissions: allowed,
-        default_call_limit: limit
+        default_call_limit: limit,
+        sandbox: false
     };
 }
 fn plugin_index_of(reg: &PluginRegistry, name: &String) -> Int {
@@ -481,6 +483,12 @@ fn plugin_load_with_limit(reg: &mut PluginRegistry, source: &String,
     while i < manifest.permissions.len() {
         granted.push(plugin_copy(&manifest.permissions[i]));
         i = i + 1;
+    }
+    if reg.sandbox {
+        let report = plugin_sandbox_audit(source, &granted);
+        if !report.ok {
+            return plugin_result_error(&report.violations[0]);
+        }
     }
     var limit = call_limit;
     if limit < 0 {
@@ -2053,4 +2061,230 @@ fn plugin_fetch_plan(reg: &PluginRegistry) -> List<String> {
         i = i + 1;
     }
     return plan;
+}
+
+// ---------- closure10 stage 7: plugin source sandbox ----------
+//
+// The header boundary stands: plugin source is not executed
+// by this engine, so there is no runtime isolation to claim.
+// What the sandbox adds is load-time source enforcement for
+// hosts that compile/run plugin source themselves (or hand
+// it to a worker): the source is lexically audited --
+// comments and string contents stripped first, so a mention
+// in a comment or string is not a use -- and every
+// capability-bearing identifier must be covered by a
+// granted permission. Imports are refused outright (a
+// sandboxed plugin is self-contained; the host provides
+// capabilities), as are `extern`/`unsafe`, `spawn` family
+// (escapes call quotas), `exit`/`panic` (kills the host),
+// stdin `input`, and interpolated f-strings (their embedded
+// expressions are not lexically auditable here, so they
+// fail closed rather than slip through). Unknown `io_*`
+// names fail closed as storage-write. Enforcement is opt-in
+// per registry (plugin_registry_new_sandboxed /
+// plugin_registry_set_sandbox) so existing hosts keep their
+// load behavior; plugin_load_sandboxed enforces for one
+// load. This is a lexical audit, not a proof: a plugin that
+// reaches a capability through a name this table does not
+// know is the host compiler's checker problem, named here.
+
+struct PluginSandboxReport {
+    ok: Bool,
+    violations: List<String>,
+    used: List<String>,
+    imports: List<String>,
+}
+
+fn plugin_sandbox_strip(source: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < source.len() {
+        let b = source.byte_at(i);
+        if b == 47 && i + 1 < source.len() && source.byte_at(i + 1) == 47 {
+            while i < source.len() && source.byte_at(i) != 10 {
+                out += " ";
+                i = i + 1;
+            }
+        } else if b == 47 && i + 1 < source.len() && source.byte_at(i + 1) == 42 {
+            out += "  ";
+            i = i + 2;
+            while i < source.len() {
+                if source.byte_at(i) == 42 && i + 1 < source.len() && source.byte_at(i + 1) == 47 {
+                    out += "  ";
+                    i = i + 2;
+                    break;
+                }
+                if source.byte_at(i) == 10 {
+                    out += "\n";
+                } else {
+                    out += " ";
+                }
+                i = i + 1;
+            }
+        } else if b == 34 {
+            out += " ";
+            i = i + 1;
+            while i < source.len() && source.byte_at(i) != 34 {
+                if source.byte_at(i) == 92 && i + 1 < source.len() {
+                    out += "  ";
+                    i = i + 2;
+                } else {
+                    if source.byte_at(i) == 10 {
+                        out += "\n";
+                    } else {
+                        out += " ";
+                    }
+                    i = i + 1;
+                }
+            }
+            if i < source.len() {
+                out += " ";
+                i = i + 1;
+            }
+        } else {
+            out += source.slice(i, i + 1);
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+fn plugin_sandbox_starts_with(name: &String, prefix: &String) -> Bool {
+    return name.len() >= prefix.len() && name.slice(0, prefix.len()) == prefix.slice(0, prefix.len());
+}
+
+// Permission an identifier needs: "" = none, "!" = always
+// refused in the sandbox, otherwise a known permission.
+fn plugin_sandbox_permission_for(name: &String) -> String {
+    if name == "extern" || name == "unsafe" || name == "spawn" || name == "spawn_cancellable" || name == "exit" || name == "panic" || name == "input" {
+        return "!";
+    }
+    if name == "print" || name == "println" || name == "eprint" || name == "eprintln" {
+        return "log";
+    }
+    if name == "env" || name == "arg" || name == "arg_count" {
+        return "env";
+    }
+    if name == "time_ms" || name == "monotonic_ms" || name == "sleep_ms" || name == "sleep_cancellable" {
+        return "clock";
+    }
+    if plugin_sandbox_starts_with(name, &"tcp_") || plugin_sandbox_starts_with(name, &"udp_") || plugin_sandbox_starts_with(name, &"net_") || plugin_sandbox_starts_with(name, &"sock_") {
+        return "network";
+    }
+    if plugin_sandbox_starts_with(name, &"device_") {
+        return "device";
+    }
+    if name == "read_file" || name == "io_read_file" || name == "io_read_range" || name == "io_list_dir" || name == "io_stat" || name == "list_dir" || name == "is_dir" || name == "is_symlink" || name == "file_exists" {
+        return "storage-read";
+    }
+    if plugin_sandbox_starts_with(name, &"io_") || name == "write_file" || name == "append_file" || name == "remove_file" || name == "rename_file" || name == "make_dir" || name == "remove_dir" || name == "fsync_file" || name == "fsync_dir" {
+        return "storage-write";
+    }
+    return "";
+}
+
+fn plugin_sandbox_audit(source: &String, granted: &List<String>) -> PluginSandboxReport {
+    var violations: List<String> = [];
+    var used: List<String> = [];
+    var imports: List<String> = [];
+    // Imports from the original lines (paths live in strings,
+    // which the stripper blanks).
+    let lines = plugin_lines(source);
+    var li = 0;
+    while li < lines.len() {
+        var line = lines[li].slice(0, lines[li].len());
+        var start = 0;
+        while start < line.len() && (line.byte_at(start) == 32 || line.byte_at(start) == 9) {
+            start = start + 1;
+        }
+        line = line.slice(start, line.len());
+        if plugin_sandbox_starts_with(&line, &"import ") || plugin_sandbox_starts_with(&line, &"import\"") {
+            imports.push(plugin_copy(&line));
+            var msg = "sandbox: import refused (sandboxed plugins are self-contained): ";
+            msg += &line;
+            violations.push(msg);
+        }
+        li = li + 1;
+    }
+    // Interpolated strings fail closed (see header).
+    var fi = 0;
+    while fi + 1 < source.len() {
+        if source.byte_at(fi) == 102 && source.byte_at(fi + 1) == 34 {
+            if !plugin_contains(&violations, &"sandbox: interpolated f-string refused (not lexically auditable)") {
+                violations.push("sandbox: interpolated f-string refused (not lexically auditable)");
+            }
+        }
+        fi = fi + 1;
+    }
+    let stripped = plugin_sandbox_strip(source);
+    var i = 0;
+    while i < stripped.len() {
+        let b = stripped.byte_at(i);
+        let ident_start = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b >= 128;
+        if !ident_start {
+            i = i + 1;
+            continue;
+        }
+        var j = i;
+        while j < stripped.len() {
+            let c = stripped.byte_at(j);
+            if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c >= 128 {
+                j = j + 1;
+            } else {
+                break;
+            }
+        }
+        let name = stripped.slice(i, j);
+        i = j;
+        if name == "import" {
+            continue;
+        }
+        let permission = plugin_sandbox_permission_for(&name);
+        if permission.len() == 0 {
+            continue;
+        }
+        if permission == "!" {
+            var msg = "sandbox: `";
+            msg += &name;
+            msg += "` is refused in sandboxed plugin source";
+            if !plugin_contains(&violations, &msg) {
+                violations.push(msg);
+            }
+            continue;
+        }
+        if !plugin_contains(&used, &permission) {
+            used.push(plugin_copy(&permission));
+        }
+        if !plugin_contains(granted, &permission) {
+            var msg = "sandbox: `";
+            msg += &name;
+            msg += "` needs permission `";
+            msg += &permission;
+            msg += "` which was not granted";
+            if !plugin_contains(&violations, &msg) {
+                violations.push(msg);
+            }
+        }
+    }
+    return PluginSandboxReport { ok: violations.len() == 0, violations: violations, used: used, imports: imports };
+}
+
+fn plugin_registry_new_sandboxed(allowed_permissions: &List<String>, default_call_limit: Int) -> PluginRegistry {
+    var reg = plugin_registry_new(allowed_permissions, default_call_limit);
+    reg.sandbox = true;
+    return reg;
+}
+
+fn plugin_registry_set_sandbox(reg: &mut PluginRegistry, enabled: Bool) -> Unit {
+    reg.sandbox = enabled;
+}
+
+// One load with sandbox enforcement regardless of the
+// registry flag.
+fn plugin_load_sandboxed(reg: &mut PluginRegistry, source: &String) -> PluginResult {
+    let was = reg.sandbox;
+    reg.sandbox = true;
+    let result = plugin_load(reg, source);
+    reg.sandbox = was;
+    return result;
 }
