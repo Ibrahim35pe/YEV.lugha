@@ -431,22 +431,23 @@ yev_chan_field:
     ret
 "#;
 
-/// The syscall runtime's bump/free-list allocator is not thread-safe;
-/// when a program spawns threads or uses channels, wrap it (the base
-/// definitions are renamed to `*_unlocked` in `emit_asm`) in the same
-/// futex mutex so concurrent allocation/free cannot corrupt the heap.
-/// The libc runtime's calloc/free are already thread-safe.
 /// pthread-based spawn/join for the libc runtime, replacing its
 /// clone+futex version in `emit_asm`. A raw `clone` child shares the
-/// parent's TLS, so concurrent `calloc`/`free` from a spawned thread
-/// and the main thread races glibc's per-thread cache and corrupts
-/// the heap once channels make allocation genuinely concurrent.
+/// parent's TLS, so concurrent libc calls from a spawned thread
+/// and the main thread race glibc's per-thread state once channels
+/// make allocation genuinely concurrent. Both runtimes share the
+/// same arena allocator with its own futex lock and stop-the-world
+/// collection (closure batches 8/9); spawned threads register
+/// their stack with it so collection keeps working after spawn.
 /// Handle box: { done, result, closure, pthread_t, is_float }.
 const SPAWN_PTHREAD_ASM_X86: &str = r#"
 # ---- spawn/join over pthreads (libc runtime) ----
 yev_rt_thread_main:
     push rbx
     mov rbx, rdi
+    lea rdi, [rsp + 16]
+    mov rsi, rbx
+    call yev_gc_thread_register
     mov rdi, [rbx + 16]
     mov rax, [rdi]
     call rax
@@ -455,6 +456,7 @@ yev_rt_thread_main:
     movq rax, xmm0
 .Lw6p_child_int:
     mov [rbx + 8], rax
+    call yev_gc_thread_exit
     mov qword ptr [rbx], 1
     xor eax, eax
     pop rbx
@@ -470,6 +472,7 @@ yev_rt_spawn_float:
     push rbx
     push r12
     push r13
+    call yev_gc_spawn_begin
     mov rbx, rdi
     mov edi, 40
     call yev_rt_alloc_zero
@@ -486,6 +489,7 @@ yev_rt_spawn_float:
     mov rax, r12
     jmp .Lw6p_spawn_ret
 .Lw6p_spawn_fail:
+    call yev_gc_spawn_abort
     xor eax, eax
 .Lw6p_spawn_ret:
     pop r13
@@ -509,6 +513,10 @@ yev_rt_join:
     xor esi, esi
     call pthread_join@PLT
     mov rax, [rbx + 8]
+    push rax
+    mov rdi, rbx
+    call yev_gc_thread_clear
+    pop rax
     pop rbx
     ret
 .Lw6p_join_zero:
@@ -526,59 +534,6 @@ yev_rt_task_done:
     mov eax, 1
     ret
 
-"#;
-
-const ALLOC_LOCK_ASM_X86: &str = r#"
-    .section .bss
-    .align 8
-yev_alloc_mutex: .zero 8
-    .text
-    .globl yev_rt_alloc_zero
-yev_rt_alloc_zero:
-    # Save every register: the allocator's GC root scan
-    # reads the stack, so a pointer held only in a
-    # caller-saved register must be visible there.
-    push rbx
-    push rax
-    push rcx
-    push rdx
-    push rsi
-    push rdi
-    push r8
-    push r9
-    push r10
-    push r11
-    mov rbx, rdi
-    lea rdi, [rip + yev_alloc_mutex]
-    call yev_chan_lock
-    mov rdi, rbx
-    call yev_rt_alloc_zero_unlocked
-    mov rbx, rax
-    lea rdi, [rip + yev_alloc_mutex]
-    call yev_chan_unlock
-    mov rax, rbx
-    pop r11
-    pop r10
-    pop r9
-    pop r8
-    pop rdi
-    pop rsi
-    pop rdx
-    pop rcx
-    add rsp, 8
-    pop rbx
-    ret
-yev_rt_free:
-    push rbx
-    mov rbx, rdi
-    lea rdi, [rip + yev_alloc_mutex]
-    call yev_chan_lock
-    mov rdi, rbx
-    call yev_rt_free_unlocked
-    lea rdi, [rip + yev_alloc_mutex]
-    call yev_chan_unlock
-    pop rbx
-    ret
 "#;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -679,6 +634,21 @@ pub fn emit_asm(module: &YirModule, runtime: Runtime) -> String {
                 |i| matches!(i, Inst::RtCall(_, name, _, _) if name.starts_with("yev_rt_spawn")),
             )
         });
+    let has_main = module.fns.iter().any(|f| f.name == "main");
+    if runtime == Runtime::Libc && has_main {
+        // The arena allocator's root scan needs the entry
+        // stack bound; rename the user entry and wrap it.
+        let renamed = out.replacen(
+            "    .globl main\nmain:\n",
+            "    .globl yev_user_main\nyev_user_main:\n",
+            1,
+        );
+        assert!(
+            renamed.contains("yev_user_main:"),
+            "libc user main not found for entry wrapper"
+        );
+        out = renamed;
+    }
     match runtime {
         Runtime::Libc => {
             // The libc runtime declares its writable globals with
@@ -719,28 +689,23 @@ pub fn emit_asm(module: &YirModule, runtime: Runtime) -> String {
             if uses_channels {
                 out.push_str(CHANNEL_ASM_X86);
             }
+            if has_main {
+                out.push_str(
+                    "\n    .text\n    .globl main\nmain:\n\
+                     \x20   push rbx\n\
+                     \x20   lea rax, [rsp + 16]\n\
+                     \x20   mov [rip + yev_stack_base], rax\n\
+                     \x20   call yev_gc_init_main\n\
+                     \x20   call yev_user_main\n\
+                     \x20   pop rbx\n\
+                     \x20   ret\n",
+                );
+            }
         }
         Runtime::Syscall => {
+            out.push_str(RUNTIME_ASM_SYSCALL);
             if uses_threads {
-                let renamed = RUNTIME_ASM_SYSCALL
-                    .replacen(
-                        "\nyev_rt_alloc_zero:\n",
-                        "\nyev_rt_alloc_zero_unlocked:\n",
-                        1,
-                    )
-                    .replacen("\nyev_rt_free:\n", "\nyev_rt_free_unlocked:\n", 1);
-                assert!(
-                    renamed.contains("yev_rt_alloc_zero_unlocked:")
-                        && renamed.contains("yev_rt_free_unlocked:"),
-                    "syscall runtime allocator definitions not found for thread-safe wrapping"
-                );
-                out.push_str(&renamed);
-                // The mutex helpers live in the channel runtime;
-                // include it whenever threads may allocate.
                 out.push_str(CHANNEL_ASM_X86);
-                out.push_str(ALLOC_LOCK_ASM_X86);
-            } else {
-                out.push_str(RUNTIME_ASM_SYSCALL);
             }
         }
     }
