@@ -60,11 +60,17 @@
 //   * Booleans render as true/false, none renders as empty.
 //   * Printing a list or mapping directly is an error (use join
 //     or iterate it); there is no repr().
-//   * No custom filters/tests or host functions (by design), no
-//     cycler/joiner/lipsum globals, and no {% do %} statement.
+//   * No host functions (by design): custom filters/tests are
+//     supplied as expressions over `value`/`args`/`kwargs` via
+//     tpl_render_custom, never as host code. cycler/joiner/lipsum
+//     globals and {% do %} (incl. list append/extend and mapping
+//     update write-back) are supported.
 //   * In a child template, top-level {% set %} runs before the
 //     parent renders; other top-level output is ignored.
-//   * Case filters are ASCII-only; string iteration in for loops
+//   * Case filters use full Unicode 15.0 case mapping
+//     (every script, ß -> SS, final sigma, digraph
+//     titlecase), matching Jinja2/Python; string iteration
+//     in for loops
 //     is by Unicode code point. Include/extends nesting is
 //     capped at depth 32, expression nesting at 128.
 //     tpl_render_opts adds trim_blocks/lstrip_blocks whitespace
@@ -90,6 +96,10 @@ const TPL_MACRO: Int = 8;
 const TPL_NAMESPACE: Int = 9;
 
 const TPL_BUILTIN: Int = 10;
+
+const TPL_CYCLER: Int = 11;
+
+const TPL_JOINER: Int = 12;
 
 struct TplValue {
     kind: Int,
@@ -234,8 +244,14 @@ fn tpl_kind_name(kind: Int) -> String {
     if kind == TPL_LIST {
         return "list";
     }
-    if kind == TPL_MAP {
+    if kind == TPL_MAP || kind == TPL_NAMESPACE {
         return "mapping";
+    }
+    if kind == TPL_CYCLER {
+        return "cycler";
+    }
+    if kind == TPL_JOINER {
+        return "joiner";
     }
     return "undefined";
 }
@@ -546,6 +562,8 @@ const TPL_NODE_CONTINUE: Int = 13;
 const TPL_NODE_IMPORT: Int = 14;
 
 const TPL_NODE_FROM: Int = 15;
+
+const TPL_NODE_DO: Int = 16;
 
 struct TplToken {
     kind: Int,
@@ -1170,6 +1188,12 @@ fn tpl_parse_nodes(p: &mut TplNodeParser, stop_words: &List<String>) -> List<Tpl
                     return tpl_clone_nodes(&nodes);
                 }
                 nodes.push(node);
+            } else if word == "do" {
+                if rest.len() == 0 {
+                    p.error = "template: line " + tpl_int_to_string(token.line) + ": do needs an expression";
+                    return tpl_clone_nodes(&nodes);
+                }
+                nodes.push(TplNode { kind: TPL_NODE_DO, text: "", expr: rest.slice(0, rest.len()), line: token.line, children: [], else_children: [], extra: "" });
             } else if word == "break" || word == "continue" {
                 var kind = TPL_NODE_BREAK;
                 if word == "continue" {
@@ -1311,6 +1335,106 @@ struct TplRenderCtx {
     changed_vals: List<String>,
     trim_blocks: Bool,
     lstrip_blocks: Bool,
+    object_counter: Int,
+    state_ids: List<Int>,
+    state_ints: List<Int>,
+    state_values: List<TplValue>,
+    custom_filters: List<TplFile>,
+    custom_tests: List<TplFile>,
+    custom_depth: Int,
+}
+
+// Identity state for cycler/joiner/namespace values: values are
+// cloned on every lookup, so mutable state lives here keyed by
+// the id in the value's `i` field. This is what lets a namespace
+// mutated inside a macro write back to the caller, and a cycler
+// advance across loop iterations and macro calls.
+fn tpl_state_slot(ctx: &mut TplRenderCtx, id: Int) -> Int {
+    var i = 0;
+    while i < ctx.state_ids.len() {
+        if ctx.state_ids[i] == id {
+            return i;
+        }
+        i = i + 1;
+    }
+    ctx.state_ids.push(id);
+    ctx.state_ints.push(0);
+    ctx.state_values.push(tpl_null());
+    return ctx.state_ids.len() - 1;
+}
+
+fn tpl_state_int(ctx: &mut TplRenderCtx, id: Int) -> Int {
+    let slot = tpl_state_slot(ctx, id);
+    return ctx.state_ints[slot];
+}
+
+fn tpl_state_set_int(ctx: &mut TplRenderCtx, id: Int, value: Int) -> Unit {
+    let slot = tpl_state_slot(ctx, id);
+    ctx.state_ints[slot] = value;
+}
+
+fn tpl_state_value(ctx: &mut TplRenderCtx, id: Int) -> TplValue {
+    let slot = tpl_state_slot(ctx, id);
+    return tpl_clone(&ctx.state_values[slot]);
+}
+
+fn tpl_state_set_value(ctx: &mut TplRenderCtx, id: Int, value: &TplValue) -> Unit {
+    let slot = tpl_state_slot(ctx, id);
+    ctx.state_values[slot] = tpl_clone(value);
+}
+
+fn tpl_next_object_id(ctx: &mut TplRenderCtx) -> Int {
+    ctx.object_counter = ctx.object_counter + 1;
+    return ctx.object_counter;
+}
+
+// Evaluates a custom filter/test definition: an expression over
+// `value`, positional `args` (list) and keyword `kwargs`
+// (mapping). No host code runs; the definition is data supplied
+// by the embedding program, like a named template.
+fn tpl_clone_defs(defs: &List<TplFile>) -> List<TplFile> {
+    var out: List<TplFile> = [];
+    var i = 0;
+    while i < defs.len() {
+        out.push(TplFile { name: defs[i].name.slice(0, defs[i].name.len()), source: defs[i].source.slice(0, defs[i].source.len()) });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tpl_eval_custom(ctx: &mut TplRenderCtx, p: &TplExprParser, defs: &List<TplFile>, name: &String, value: &TplValue, args: &List<TplValue>, arg_names: &List<String>) -> Option<TplValue> {
+    var i = 0;
+    while i < defs.len() {
+        if defs[i].name == name {
+            if ctx.custom_depth >= 32 {
+                tpl_expr_error(ctx, p, "custom filter/test recursion too deep");
+                return Option::Some(tpl_null());
+            }
+            var frame = tpl_map();
+            tpl_map_put(&mut frame, &"value", tpl_clone(value));
+            var positional = tpl_list();
+            var kwargs = tpl_map();
+            var j = 0;
+            while j < args.len() {
+                if j < arg_names.len() && arg_names[j].len() > 0 {
+                    tpl_map_put(&mut kwargs, &arg_names[j], tpl_clone(&args[j]));
+                } else {
+                    positional.items.push(tpl_clone(&args[j]));
+                }
+                j = j + 1;
+            }
+            tpl_map_put(&mut frame, &"args", positional);
+            tpl_map_put(&mut frame, &"kwargs", kwargs);
+            var frames: List<TplValue> = [];
+            frames.push(frame);
+            ctx.custom_depth = ctx.custom_depth + 1;
+            let out = tpl_eval(ctx, &mut frames, &defs[i].source, p.line);
+            ctx.custom_depth = ctx.custom_depth - 1;
+            return Option::Some(out);
+        }
+        i = i + 1;
+    }
+    return Option::None;
 }
 
 struct TplExprParser {
@@ -1447,39 +1571,731 @@ fn tpl_consume_word(p: &mut TplExprParser, word: &String) -> Bool {
     return false;
 }
 
+fn tpl_decode_cp(s: &String, at: Int, len: Int) -> Int {
+    if len == 1 {
+        return s.byte_at(at);
+    }
+    if len == 2 {
+        return (s.byte_at(at) % 32) * 64 + (s.byte_at(at + 1) % 64);
+    }
+    if len == 3 {
+        return (s.byte_at(at) % 16) * 4096 + (s.byte_at(at + 1) % 64) * 64 + (s.byte_at(at + 2) % 64);
+    }
+    return (s.byte_at(at) % 8) * 262144 + (s.byte_at(at + 1) % 64) * 4096 + (s.byte_at(at + 2) % 64) * 64 + (s.byte_at(at + 3) % 64);
+}
+
+fn tpl_encode_cp(cp: Int) -> String {
+    if cp < 128 {
+        return byte_string(cp);
+    }
+    if cp < 2048 {
+        return byte_string(192 + cp / 64) + byte_string(128 + cp % 64);
+    }
+    if cp < 65536 {
+        return byte_string(224 + cp / 4096) + byte_string(128 + (cp / 64) % 64) + byte_string(128 + cp % 64);
+    }
+    return byte_string(240 + cp / 262144) + byte_string(128 + (cp / 4096) % 64) + byte_string(128 + (cp / 64) % 64) + byte_string(128 + cp % 64);
+}
+
+// Full Unicode case mapping (Unicode 15.0 tables, the same
+// data Python/Jinja2 use): simple 1:1 mappings for every
+// script as range tables, plus the full mappings that
+// expand to several code points (ß -> SS, ﬀ -> FF,
+// İ -> i + combining dot, և -> ԵՒ, ...). Titlecase differs
+// from uppercase for the digraphs (ǳ -> ǲ) and Georgian
+// Mtavruli (titlecase is the Mkhit' Qaṭali form).
+fn tpl_upper_cp(cp: Int) -> Int {
+    if cp >= 97 && cp <= 122 { return cp - 32; }
+    if cp == 181 { return cp + 743; }
+    if cp >= 224 && cp <= 246 { return cp - 32; }
+    if cp >= 248 && cp <= 254 { return cp - 32; }
+    if cp == 255 { return cp + 121; }
+    if cp >= 257 && cp <= 303 && cp % 2 == 1 { return cp - 1; }
+    if cp == 305 { return cp - 232; }
+    if cp >= 307 && cp <= 311 && cp % 2 == 1 { return cp - 1; }
+    if cp >= 314 && cp <= 328 && cp % 2 == 0 { return cp - 1; }
+    if cp >= 331 && cp <= 375 && cp % 2 == 1 { return cp - 1; }
+    if cp >= 378 && cp <= 382 && cp % 2 == 0 { return cp - 1; }
+    if cp == 383 { return cp - 300; }
+    if cp == 384 { return cp + 195; }
+    if cp == 387 { return cp - 1; }
+    if cp == 389 { return cp - 1; }
+    if cp == 392 { return cp - 1; }
+    if cp == 396 { return cp - 1; }
+    if cp == 402 { return cp - 1; }
+    if cp == 405 { return cp + 97; }
+    if cp == 409 { return cp - 1; }
+    if cp == 410 { return cp + 163; }
+    if cp == 414 { return cp + 130; }
+    if cp >= 417 && cp <= 421 && cp % 2 == 1 { return cp - 1; }
+    if cp == 424 { return cp - 1; }
+    if cp == 429 { return cp - 1; }
+    if cp == 432 { return cp - 1; }
+    if cp == 436 { return cp - 1; }
+    if cp == 438 { return cp - 1; }
+    if cp == 441 { return cp - 1; }
+    if cp == 445 { return cp - 1; }
+    if cp == 447 { return cp + 56; }
+    if cp == 453 { return cp - 1; }
+    if cp == 454 { return cp - 2; }
+    if cp == 456 { return cp - 1; }
+    if cp == 457 { return cp - 2; }
+    if cp == 459 { return cp - 1; }
+    if cp == 460 { return cp - 2; }
+    if cp >= 462 && cp <= 476 && cp % 2 == 0 { return cp - 1; }
+    if cp == 477 { return cp - 79; }
+    if cp >= 479 && cp <= 495 && cp % 2 == 1 { return cp - 1; }
+    if cp == 498 { return cp - 1; }
+    if cp == 499 { return cp - 2; }
+    if cp == 501 { return cp - 1; }
+    if cp >= 505 && cp <= 543 && cp % 2 == 1 { return cp - 1; }
+    if cp >= 547 && cp <= 563 && cp % 2 == 1 { return cp - 1; }
+    if cp == 572 { return cp - 1; }
+    if cp >= 575 && cp <= 576 { return cp + 10815; }
+    if cp == 578 { return cp - 1; }
+    if cp >= 583 && cp <= 591 && cp % 2 == 1 { return cp - 1; }
+    if cp == 592 { return cp + 10783; }
+    if cp == 593 { return cp + 10780; }
+    if cp == 594 { return cp + 10782; }
+    if cp == 595 { return cp - 210; }
+    if cp == 596 { return cp - 206; }
+    if cp >= 598 && cp <= 599 { return cp - 205; }
+    if cp == 601 { return cp - 202; }
+    if cp == 603 { return cp - 203; }
+    if cp == 604 { return cp + 42319; }
+    if cp == 608 { return cp - 205; }
+    if cp == 609 { return cp + 42315; }
+    if cp == 611 { return cp - 207; }
+    if cp == 613 { return cp + 42280; }
+    if cp == 614 { return cp + 42308; }
+    if cp == 616 { return cp - 209; }
+    if cp == 617 { return cp - 211; }
+    if cp == 618 { return cp + 42308; }
+    if cp == 619 { return cp + 10743; }
+    if cp == 620 { return cp + 42305; }
+    if cp == 623 { return cp - 211; }
+    if cp == 625 { return cp + 10749; }
+    if cp == 626 { return cp - 213; }
+    if cp == 629 { return cp - 214; }
+    if cp == 637 { return cp + 10727; }
+    if cp == 640 { return cp - 218; }
+    if cp == 642 { return cp + 42307; }
+    if cp == 643 { return cp - 218; }
+    if cp == 647 { return cp + 42282; }
+    if cp == 648 { return cp - 218; }
+    if cp == 649 { return cp - 69; }
+    if cp >= 650 && cp <= 651 { return cp - 217; }
+    if cp == 652 { return cp - 71; }
+    if cp == 658 { return cp - 219; }
+    if cp == 669 { return cp + 42261; }
+    if cp == 670 { return cp + 42258; }
+    if cp == 837 { return cp + 84; }
+    if cp == 881 { return cp - 1; }
+    if cp == 883 { return cp - 1; }
+    if cp == 887 { return cp - 1; }
+    if cp >= 891 && cp <= 893 { return cp + 130; }
+    if cp == 940 { return cp - 38; }
+    if cp >= 941 && cp <= 943 { return cp - 37; }
+    if cp >= 945 && cp <= 961 { return cp - 32; }
+    if cp == 962 { return cp - 31; }
+    if cp >= 963 && cp <= 971 { return cp - 32; }
+    if cp == 972 { return cp - 64; }
+    if cp >= 973 && cp <= 974 { return cp - 63; }
+    if cp == 976 { return cp - 62; }
+    if cp == 977 { return cp - 57; }
+    if cp == 981 { return cp - 47; }
+    if cp == 982 { return cp - 54; }
+    if cp == 983 { return cp - 8; }
+    if cp >= 985 && cp <= 1007 && cp % 2 == 1 { return cp - 1; }
+    if cp == 1008 { return cp - 86; }
+    if cp == 1009 { return cp - 80; }
+    if cp == 1010 { return cp + 7; }
+    if cp == 1011 { return cp - 116; }
+    if cp == 1013 { return cp - 96; }
+    if cp == 1016 { return cp - 1; }
+    if cp == 1019 { return cp - 1; }
+    if cp >= 1072 && cp <= 1103 { return cp - 32; }
+    if cp >= 1104 && cp <= 1119 { return cp - 80; }
+    if cp >= 1121 && cp <= 1153 && cp % 2 == 1 { return cp - 1; }
+    if cp >= 1163 && cp <= 1215 && cp % 2 == 1 { return cp - 1; }
+    if cp >= 1218 && cp <= 1230 && cp % 2 == 0 { return cp - 1; }
+    if cp == 1231 { return cp - 15; }
+    if cp >= 1233 && cp <= 1327 && cp % 2 == 1 { return cp - 1; }
+    if cp >= 1377 && cp <= 1414 { return cp - 48; }
+    if cp >= 4304 && cp <= 4346 { return cp + 3008; }
+    if cp >= 4349 && cp <= 4351 { return cp + 3008; }
+    if cp >= 5112 && cp <= 5117 { return cp - 8; }
+    if cp == 7296 { return cp - 6254; }
+    if cp == 7297 { return cp - 6253; }
+    if cp == 7298 { return cp - 6244; }
+    if cp >= 7299 && cp <= 7300 { return cp - 6242; }
+    if cp == 7301 { return cp - 6243; }
+    if cp == 7302 { return cp - 6236; }
+    if cp == 7303 { return cp - 6181; }
+    if cp == 7304 { return cp + 35266; }
+    if cp == 7545 { return cp + 35332; }
+    if cp == 7549 { return cp + 3814; }
+    if cp == 7566 { return cp + 35384; }
+    if cp >= 7681 && cp <= 7829 && cp % 2 == 1 { return cp - 1; }
+    if cp == 7835 { return cp - 59; }
+    if cp >= 7841 && cp <= 7935 && cp % 2 == 1 { return cp - 1; }
+    if cp >= 7936 && cp <= 7943 { return cp + 8; }
+    if cp >= 7952 && cp <= 7957 { return cp + 8; }
+    if cp >= 7968 && cp <= 7975 { return cp + 8; }
+    if cp >= 7984 && cp <= 7991 { return cp + 8; }
+    if cp >= 8000 && cp <= 8005 { return cp + 8; }
+    if cp >= 8017 && cp <= 8023 && cp % 2 == 1 { return cp + 8; }
+    if cp >= 8032 && cp <= 8039 { return cp + 8; }
+    if cp >= 8048 && cp <= 8049 { return cp + 74; }
+    if cp >= 8050 && cp <= 8053 { return cp + 86; }
+    if cp >= 8054 && cp <= 8055 { return cp + 100; }
+    if cp >= 8056 && cp <= 8057 { return cp + 128; }
+    if cp >= 8058 && cp <= 8059 { return cp + 112; }
+    if cp >= 8060 && cp <= 8061 { return cp + 126; }
+    if cp >= 8112 && cp <= 8113 { return cp + 8; }
+    if cp == 8126 { return cp - 7205; }
+    if cp >= 8144 && cp <= 8145 { return cp + 8; }
+    if cp >= 8160 && cp <= 8161 { return cp + 8; }
+    if cp == 8165 { return cp + 7; }
+    if cp == 8526 { return cp - 28; }
+    if cp >= 8560 && cp <= 8575 { return cp - 16; }
+    if cp == 8580 { return cp - 1; }
+    if cp >= 9424 && cp <= 9449 { return cp - 26; }
+    if cp >= 11312 && cp <= 11359 { return cp - 48; }
+    if cp == 11361 { return cp - 1; }
+    if cp == 11365 { return cp - 10795; }
+    if cp == 11366 { return cp - 10792; }
+    if cp >= 11368 && cp <= 11372 && cp % 2 == 0 { return cp - 1; }
+    if cp == 11379 { return cp - 1; }
+    if cp == 11382 { return cp - 1; }
+    if cp >= 11393 && cp <= 11491 && cp % 2 == 1 { return cp - 1; }
+    if cp == 11500 { return cp - 1; }
+    if cp == 11502 { return cp - 1; }
+    if cp == 11507 { return cp - 1; }
+    if cp >= 11520 && cp <= 11557 { return cp - 7264; }
+    if cp == 11559 { return cp - 7264; }
+    if cp == 11565 { return cp - 7264; }
+    if cp >= 42561 && cp <= 42605 && cp % 2 == 1 { return cp - 1; }
+    if cp >= 42625 && cp <= 42651 && cp % 2 == 1 { return cp - 1; }
+    if cp >= 42787 && cp <= 42799 && cp % 2 == 1 { return cp - 1; }
+    if cp >= 42803 && cp <= 42863 && cp % 2 == 1 { return cp - 1; }
+    if cp == 42874 { return cp - 1; }
+    if cp == 42876 { return cp - 1; }
+    if cp >= 42879 && cp <= 42887 && cp % 2 == 1 { return cp - 1; }
+    if cp == 42892 { return cp - 1; }
+    if cp == 42897 { return cp - 1; }
+    if cp == 42899 { return cp - 1; }
+    if cp == 42900 { return cp + 48; }
+    if cp >= 42903 && cp <= 42921 && cp % 2 == 1 { return cp - 1; }
+    if cp >= 42933 && cp <= 42947 && cp % 2 == 1 { return cp - 1; }
+    if cp == 42952 { return cp - 1; }
+    if cp == 42954 { return cp - 1; }
+    if cp == 42961 { return cp - 1; }
+    if cp == 42967 { return cp - 1; }
+    if cp == 42969 { return cp - 1; }
+    if cp == 42998 { return cp - 1; }
+    if cp == 43859 { return cp - 928; }
+    if cp >= 43888 && cp <= 43967 { return cp - 38864; }
+    if cp >= 65345 && cp <= 65370 { return cp - 32; }
+    if cp >= 66600 && cp <= 66639 { return cp - 40; }
+    if cp >= 66776 && cp <= 66811 { return cp - 40; }
+    if cp >= 66967 && cp <= 66977 { return cp - 39; }
+    if cp >= 66979 && cp <= 66993 { return cp - 39; }
+    if cp >= 66995 && cp <= 67001 { return cp - 39; }
+    if cp >= 67003 && cp <= 67004 { return cp - 39; }
+    if cp >= 68800 && cp <= 68850 { return cp - 64; }
+    if cp >= 71872 && cp <= 71903 { return cp - 32; }
+    if cp >= 93792 && cp <= 93823 { return cp - 32; }
+    if cp >= 125218 && cp <= 125251 { return cp - 34; }
+    return cp;
+}
+
+fn tpl_lower_cp(cp: Int) -> Int {
+    if cp >= 65 && cp <= 90 { return cp + 32; }
+    if cp >= 192 && cp <= 214 { return cp + 32; }
+    if cp >= 216 && cp <= 222 { return cp + 32; }
+    if cp >= 256 && cp <= 302 && cp % 2 == 0 { return cp + 1; }
+    if cp >= 306 && cp <= 310 && cp % 2 == 0 { return cp + 1; }
+    if cp >= 313 && cp <= 327 && cp % 2 == 1 { return cp + 1; }
+    if cp >= 330 && cp <= 374 && cp % 2 == 0 { return cp + 1; }
+    if cp == 376 { return cp - 121; }
+    if cp >= 377 && cp <= 381 && cp % 2 == 1 { return cp + 1; }
+    if cp == 385 { return cp + 210; }
+    if cp == 386 { return cp + 1; }
+    if cp == 388 { return cp + 1; }
+    if cp == 390 { return cp + 206; }
+    if cp == 391 { return cp + 1; }
+    if cp >= 393 && cp <= 394 { return cp + 205; }
+    if cp == 395 { return cp + 1; }
+    if cp == 398 { return cp + 79; }
+    if cp == 399 { return cp + 202; }
+    if cp == 400 { return cp + 203; }
+    if cp == 401 { return cp + 1; }
+    if cp == 403 { return cp + 205; }
+    if cp == 404 { return cp + 207; }
+    if cp == 406 { return cp + 211; }
+    if cp == 407 { return cp + 209; }
+    if cp == 408 { return cp + 1; }
+    if cp == 412 { return cp + 211; }
+    if cp == 413 { return cp + 213; }
+    if cp == 415 { return cp + 214; }
+    if cp >= 416 && cp <= 420 && cp % 2 == 0 { return cp + 1; }
+    if cp == 422 { return cp + 218; }
+    if cp == 423 { return cp + 1; }
+    if cp == 425 { return cp + 218; }
+    if cp == 428 { return cp + 1; }
+    if cp == 430 { return cp + 218; }
+    if cp == 431 { return cp + 1; }
+    if cp >= 433 && cp <= 434 { return cp + 217; }
+    if cp == 435 { return cp + 1; }
+    if cp == 437 { return cp + 1; }
+    if cp == 439 { return cp + 219; }
+    if cp == 440 { return cp + 1; }
+    if cp == 444 { return cp + 1; }
+    if cp == 452 { return cp + 2; }
+    if cp == 453 { return cp + 1; }
+    if cp == 455 { return cp + 2; }
+    if cp == 456 { return cp + 1; }
+    if cp == 458 { return cp + 2; }
+    if cp >= 459 && cp <= 475 && cp % 2 == 1 { return cp + 1; }
+    if cp >= 478 && cp <= 494 && cp % 2 == 0 { return cp + 1; }
+    if cp == 497 { return cp + 2; }
+    if cp == 498 { return cp + 1; }
+    if cp == 500 { return cp + 1; }
+    if cp == 502 { return cp - 97; }
+    if cp == 503 { return cp - 56; }
+    if cp >= 504 && cp <= 542 && cp % 2 == 0 { return cp + 1; }
+    if cp == 544 { return cp - 130; }
+    if cp >= 546 && cp <= 562 && cp % 2 == 0 { return cp + 1; }
+    if cp == 570 { return cp + 10795; }
+    if cp == 571 { return cp + 1; }
+    if cp == 573 { return cp - 163; }
+    if cp == 574 { return cp + 10792; }
+    if cp == 577 { return cp + 1; }
+    if cp == 579 { return cp - 195; }
+    if cp == 580 { return cp + 69; }
+    if cp == 581 { return cp + 71; }
+    if cp >= 582 && cp <= 590 && cp % 2 == 0 { return cp + 1; }
+    if cp == 880 { return cp + 1; }
+    if cp == 882 { return cp + 1; }
+    if cp == 886 { return cp + 1; }
+    if cp == 895 { return cp + 116; }
+    if cp == 902 { return cp + 38; }
+    if cp >= 904 && cp <= 906 { return cp + 37; }
+    if cp == 908 { return cp + 64; }
+    if cp >= 910 && cp <= 911 { return cp + 63; }
+    if cp >= 913 && cp <= 929 { return cp + 32; }
+    if cp >= 931 && cp <= 939 { return cp + 32; }
+    if cp == 975 { return cp + 8; }
+    if cp >= 984 && cp <= 1006 && cp % 2 == 0 { return cp + 1; }
+    if cp == 1012 { return cp - 60; }
+    if cp == 1015 { return cp + 1; }
+    if cp == 1017 { return cp - 7; }
+    if cp == 1018 { return cp + 1; }
+    if cp >= 1021 && cp <= 1023 { return cp - 130; }
+    if cp >= 1024 && cp <= 1039 { return cp + 80; }
+    if cp >= 1040 && cp <= 1071 { return cp + 32; }
+    if cp >= 1120 && cp <= 1152 && cp % 2 == 0 { return cp + 1; }
+    if cp >= 1162 && cp <= 1214 && cp % 2 == 0 { return cp + 1; }
+    if cp == 1216 { return cp + 15; }
+    if cp >= 1217 && cp <= 1229 && cp % 2 == 1 { return cp + 1; }
+    if cp >= 1232 && cp <= 1326 && cp % 2 == 0 { return cp + 1; }
+    if cp >= 1329 && cp <= 1366 { return cp + 48; }
+    if cp >= 4256 && cp <= 4293 { return cp + 7264; }
+    if cp == 4295 { return cp + 7264; }
+    if cp == 4301 { return cp + 7264; }
+    if cp >= 5024 && cp <= 5103 { return cp + 38864; }
+    if cp >= 5104 && cp <= 5109 { return cp + 8; }
+    if cp >= 7312 && cp <= 7354 { return cp - 3008; }
+    if cp >= 7357 && cp <= 7359 { return cp - 3008; }
+    if cp >= 7680 && cp <= 7828 && cp % 2 == 0 { return cp + 1; }
+    if cp == 7838 { return cp - 7615; }
+    if cp >= 7840 && cp <= 7934 && cp % 2 == 0 { return cp + 1; }
+    if cp >= 7944 && cp <= 7951 { return cp - 8; }
+    if cp >= 7960 && cp <= 7965 { return cp - 8; }
+    if cp >= 7976 && cp <= 7983 { return cp - 8; }
+    if cp >= 7992 && cp <= 7999 { return cp - 8; }
+    if cp >= 8008 && cp <= 8013 { return cp - 8; }
+    if cp >= 8025 && cp <= 8031 && cp % 2 == 1 { return cp - 8; }
+    if cp >= 8040 && cp <= 8047 { return cp - 8; }
+    if cp >= 8072 && cp <= 8079 { return cp - 8; }
+    if cp >= 8088 && cp <= 8095 { return cp - 8; }
+    if cp >= 8104 && cp <= 8111 { return cp - 8; }
+    if cp >= 8120 && cp <= 8121 { return cp - 8; }
+    if cp >= 8122 && cp <= 8123 { return cp - 74; }
+    if cp == 8124 { return cp - 9; }
+    if cp >= 8136 && cp <= 8139 { return cp - 86; }
+    if cp == 8140 { return cp - 9; }
+    if cp >= 8152 && cp <= 8153 { return cp - 8; }
+    if cp >= 8154 && cp <= 8155 { return cp - 100; }
+    if cp >= 8168 && cp <= 8169 { return cp - 8; }
+    if cp >= 8170 && cp <= 8171 { return cp - 112; }
+    if cp == 8172 { return cp - 7; }
+    if cp >= 8184 && cp <= 8185 { return cp - 128; }
+    if cp >= 8186 && cp <= 8187 { return cp - 126; }
+    if cp == 8188 { return cp - 9; }
+    if cp == 8486 { return cp - 7517; }
+    if cp == 8490 { return cp - 8383; }
+    if cp == 8491 { return cp - 8262; }
+    if cp == 8498 { return cp + 28; }
+    if cp >= 8544 && cp <= 8559 { return cp + 16; }
+    if cp == 8579 { return cp + 1; }
+    if cp >= 9398 && cp <= 9423 { return cp + 26; }
+    if cp >= 11264 && cp <= 11311 { return cp + 48; }
+    if cp == 11360 { return cp + 1; }
+    if cp == 11362 { return cp - 10743; }
+    if cp == 11363 { return cp - 3814; }
+    if cp == 11364 { return cp - 10727; }
+    if cp >= 11367 && cp <= 11371 && cp % 2 == 1 { return cp + 1; }
+    if cp == 11373 { return cp - 10780; }
+    if cp == 11374 { return cp - 10749; }
+    if cp == 11375 { return cp - 10783; }
+    if cp == 11376 { return cp - 10782; }
+    if cp == 11378 { return cp + 1; }
+    if cp == 11381 { return cp + 1; }
+    if cp >= 11390 && cp <= 11391 { return cp - 10815; }
+    if cp >= 11392 && cp <= 11490 && cp % 2 == 0 { return cp + 1; }
+    if cp == 11499 { return cp + 1; }
+    if cp == 11501 { return cp + 1; }
+    if cp == 11506 { return cp + 1; }
+    if cp >= 42560 && cp <= 42604 && cp % 2 == 0 { return cp + 1; }
+    if cp >= 42624 && cp <= 42650 && cp % 2 == 0 { return cp + 1; }
+    if cp >= 42786 && cp <= 42798 && cp % 2 == 0 { return cp + 1; }
+    if cp >= 42802 && cp <= 42862 && cp % 2 == 0 { return cp + 1; }
+    if cp == 42873 { return cp + 1; }
+    if cp == 42875 { return cp + 1; }
+    if cp == 42877 { return cp - 35332; }
+    if cp >= 42878 && cp <= 42886 && cp % 2 == 0 { return cp + 1; }
+    if cp == 42891 { return cp + 1; }
+    if cp == 42893 { return cp - 42280; }
+    if cp == 42896 { return cp + 1; }
+    if cp == 42898 { return cp + 1; }
+    if cp >= 42902 && cp <= 42920 && cp % 2 == 0 { return cp + 1; }
+    if cp == 42922 { return cp - 42308; }
+    if cp == 42923 { return cp - 42319; }
+    if cp == 42924 { return cp - 42315; }
+    if cp == 42925 { return cp - 42305; }
+    if cp == 42926 { return cp - 42308; }
+    if cp == 42928 { return cp - 42258; }
+    if cp == 42929 { return cp - 42282; }
+    if cp == 42930 { return cp - 42261; }
+    if cp == 42931 { return cp + 928; }
+    if cp >= 42932 && cp <= 42946 && cp % 2 == 0 { return cp + 1; }
+    if cp == 42948 { return cp - 48; }
+    if cp == 42949 { return cp - 42307; }
+    if cp == 42950 { return cp - 35384; }
+    if cp == 42951 { return cp + 1; }
+    if cp == 42953 { return cp + 1; }
+    if cp == 42960 { return cp + 1; }
+    if cp == 42966 { return cp + 1; }
+    if cp == 42968 { return cp + 1; }
+    if cp == 42997 { return cp + 1; }
+    if cp >= 65313 && cp <= 65338 { return cp + 32; }
+    if cp >= 66560 && cp <= 66599 { return cp + 40; }
+    if cp >= 66736 && cp <= 66771 { return cp + 40; }
+    if cp >= 66928 && cp <= 66938 { return cp + 39; }
+    if cp >= 66940 && cp <= 66954 { return cp + 39; }
+    if cp >= 66956 && cp <= 66962 { return cp + 39; }
+    if cp >= 66964 && cp <= 66965 { return cp + 39; }
+    if cp >= 68736 && cp <= 68786 { return cp + 64; }
+    if cp >= 71840 && cp <= 71871 { return cp + 32; }
+    if cp >= 93760 && cp <= 93791 { return cp + 32; }
+    if cp >= 125184 && cp <= 125217 { return cp + 34; }
+    return cp;
+}
+
+fn tpl_upper_full(cp: Int) -> String {
+    if cp == 223 { return tpl_encode_cp(83) + tpl_encode_cp(83); }
+    if cp == 329 { return tpl_encode_cp(700) + tpl_encode_cp(78); }
+    if cp == 496 { return tpl_encode_cp(74) + tpl_encode_cp(780); }
+    if cp == 912 { return tpl_encode_cp(921) + tpl_encode_cp(776) + tpl_encode_cp(769); }
+    if cp == 944 { return tpl_encode_cp(933) + tpl_encode_cp(776) + tpl_encode_cp(769); }
+    if cp == 1415 { return tpl_encode_cp(1333) + tpl_encode_cp(1362); }
+    if cp == 7830 { return tpl_encode_cp(72) + tpl_encode_cp(817); }
+    if cp == 7831 { return tpl_encode_cp(84) + tpl_encode_cp(776); }
+    if cp == 7832 { return tpl_encode_cp(87) + tpl_encode_cp(778); }
+    if cp == 7833 { return tpl_encode_cp(89) + tpl_encode_cp(778); }
+    if cp == 7834 { return tpl_encode_cp(65) + tpl_encode_cp(702); }
+    if cp == 8016 { return tpl_encode_cp(933) + tpl_encode_cp(787); }
+    if cp == 8018 { return tpl_encode_cp(933) + tpl_encode_cp(787) + tpl_encode_cp(768); }
+    if cp == 8020 { return tpl_encode_cp(933) + tpl_encode_cp(787) + tpl_encode_cp(769); }
+    if cp == 8022 { return tpl_encode_cp(933) + tpl_encode_cp(787) + tpl_encode_cp(834); }
+    if cp == 8064 { return tpl_encode_cp(7944) + tpl_encode_cp(921); }
+    if cp == 8065 { return tpl_encode_cp(7945) + tpl_encode_cp(921); }
+    if cp == 8066 { return tpl_encode_cp(7946) + tpl_encode_cp(921); }
+    if cp == 8067 { return tpl_encode_cp(7947) + tpl_encode_cp(921); }
+    if cp == 8068 { return tpl_encode_cp(7948) + tpl_encode_cp(921); }
+    if cp == 8069 { return tpl_encode_cp(7949) + tpl_encode_cp(921); }
+    if cp == 8070 { return tpl_encode_cp(7950) + tpl_encode_cp(921); }
+    if cp == 8071 { return tpl_encode_cp(7951) + tpl_encode_cp(921); }
+    if cp == 8072 { return tpl_encode_cp(7944) + tpl_encode_cp(921); }
+    if cp == 8073 { return tpl_encode_cp(7945) + tpl_encode_cp(921); }
+    if cp == 8074 { return tpl_encode_cp(7946) + tpl_encode_cp(921); }
+    if cp == 8075 { return tpl_encode_cp(7947) + tpl_encode_cp(921); }
+    if cp == 8076 { return tpl_encode_cp(7948) + tpl_encode_cp(921); }
+    if cp == 8077 { return tpl_encode_cp(7949) + tpl_encode_cp(921); }
+    if cp == 8078 { return tpl_encode_cp(7950) + tpl_encode_cp(921); }
+    if cp == 8079 { return tpl_encode_cp(7951) + tpl_encode_cp(921); }
+    if cp == 8080 { return tpl_encode_cp(7976) + tpl_encode_cp(921); }
+    if cp == 8081 { return tpl_encode_cp(7977) + tpl_encode_cp(921); }
+    if cp == 8082 { return tpl_encode_cp(7978) + tpl_encode_cp(921); }
+    if cp == 8083 { return tpl_encode_cp(7979) + tpl_encode_cp(921); }
+    if cp == 8084 { return tpl_encode_cp(7980) + tpl_encode_cp(921); }
+    if cp == 8085 { return tpl_encode_cp(7981) + tpl_encode_cp(921); }
+    if cp == 8086 { return tpl_encode_cp(7982) + tpl_encode_cp(921); }
+    if cp == 8087 { return tpl_encode_cp(7983) + tpl_encode_cp(921); }
+    if cp == 8088 { return tpl_encode_cp(7976) + tpl_encode_cp(921); }
+    if cp == 8089 { return tpl_encode_cp(7977) + tpl_encode_cp(921); }
+    if cp == 8090 { return tpl_encode_cp(7978) + tpl_encode_cp(921); }
+    if cp == 8091 { return tpl_encode_cp(7979) + tpl_encode_cp(921); }
+    if cp == 8092 { return tpl_encode_cp(7980) + tpl_encode_cp(921); }
+    if cp == 8093 { return tpl_encode_cp(7981) + tpl_encode_cp(921); }
+    if cp == 8094 { return tpl_encode_cp(7982) + tpl_encode_cp(921); }
+    if cp == 8095 { return tpl_encode_cp(7983) + tpl_encode_cp(921); }
+    if cp == 8096 { return tpl_encode_cp(8040) + tpl_encode_cp(921); }
+    if cp == 8097 { return tpl_encode_cp(8041) + tpl_encode_cp(921); }
+    if cp == 8098 { return tpl_encode_cp(8042) + tpl_encode_cp(921); }
+    if cp == 8099 { return tpl_encode_cp(8043) + tpl_encode_cp(921); }
+    if cp == 8100 { return tpl_encode_cp(8044) + tpl_encode_cp(921); }
+    if cp == 8101 { return tpl_encode_cp(8045) + tpl_encode_cp(921); }
+    if cp == 8102 { return tpl_encode_cp(8046) + tpl_encode_cp(921); }
+    if cp == 8103 { return tpl_encode_cp(8047) + tpl_encode_cp(921); }
+    if cp == 8104 { return tpl_encode_cp(8040) + tpl_encode_cp(921); }
+    if cp == 8105 { return tpl_encode_cp(8041) + tpl_encode_cp(921); }
+    if cp == 8106 { return tpl_encode_cp(8042) + tpl_encode_cp(921); }
+    if cp == 8107 { return tpl_encode_cp(8043) + tpl_encode_cp(921); }
+    if cp == 8108 { return tpl_encode_cp(8044) + tpl_encode_cp(921); }
+    if cp == 8109 { return tpl_encode_cp(8045) + tpl_encode_cp(921); }
+    if cp == 8110 { return tpl_encode_cp(8046) + tpl_encode_cp(921); }
+    if cp == 8111 { return tpl_encode_cp(8047) + tpl_encode_cp(921); }
+    if cp == 8114 { return tpl_encode_cp(8122) + tpl_encode_cp(921); }
+    if cp == 8115 { return tpl_encode_cp(913) + tpl_encode_cp(921); }
+    if cp == 8116 { return tpl_encode_cp(902) + tpl_encode_cp(921); }
+    if cp == 8118 { return tpl_encode_cp(913) + tpl_encode_cp(834); }
+    if cp == 8119 { return tpl_encode_cp(913) + tpl_encode_cp(834) + tpl_encode_cp(921); }
+    if cp == 8124 { return tpl_encode_cp(913) + tpl_encode_cp(921); }
+    if cp == 8130 { return tpl_encode_cp(8138) + tpl_encode_cp(921); }
+    if cp == 8131 { return tpl_encode_cp(919) + tpl_encode_cp(921); }
+    if cp == 8132 { return tpl_encode_cp(905) + tpl_encode_cp(921); }
+    if cp == 8134 { return tpl_encode_cp(919) + tpl_encode_cp(834); }
+    if cp == 8135 { return tpl_encode_cp(919) + tpl_encode_cp(834) + tpl_encode_cp(921); }
+    if cp == 8140 { return tpl_encode_cp(919) + tpl_encode_cp(921); }
+    if cp == 8146 { return tpl_encode_cp(921) + tpl_encode_cp(776) + tpl_encode_cp(768); }
+    if cp == 8147 { return tpl_encode_cp(921) + tpl_encode_cp(776) + tpl_encode_cp(769); }
+    if cp == 8150 { return tpl_encode_cp(921) + tpl_encode_cp(834); }
+    if cp == 8151 { return tpl_encode_cp(921) + tpl_encode_cp(776) + tpl_encode_cp(834); }
+    if cp == 8162 { return tpl_encode_cp(933) + tpl_encode_cp(776) + tpl_encode_cp(768); }
+    if cp == 8163 { return tpl_encode_cp(933) + tpl_encode_cp(776) + tpl_encode_cp(769); }
+    if cp == 8164 { return tpl_encode_cp(929) + tpl_encode_cp(787); }
+    if cp == 8166 { return tpl_encode_cp(933) + tpl_encode_cp(834); }
+    if cp == 8167 { return tpl_encode_cp(933) + tpl_encode_cp(776) + tpl_encode_cp(834); }
+    if cp == 8178 { return tpl_encode_cp(8186) + tpl_encode_cp(921); }
+    if cp == 8179 { return tpl_encode_cp(937) + tpl_encode_cp(921); }
+    if cp == 8180 { return tpl_encode_cp(911) + tpl_encode_cp(921); }
+    if cp == 8182 { return tpl_encode_cp(937) + tpl_encode_cp(834); }
+    if cp == 8183 { return tpl_encode_cp(937) + tpl_encode_cp(834) + tpl_encode_cp(921); }
+    if cp == 8188 { return tpl_encode_cp(937) + tpl_encode_cp(921); }
+    if cp == 64256 { return tpl_encode_cp(70) + tpl_encode_cp(70); }
+    if cp == 64257 { return tpl_encode_cp(70) + tpl_encode_cp(73); }
+    if cp == 64258 { return tpl_encode_cp(70) + tpl_encode_cp(76); }
+    if cp == 64259 { return tpl_encode_cp(70) + tpl_encode_cp(70) + tpl_encode_cp(73); }
+    if cp == 64260 { return tpl_encode_cp(70) + tpl_encode_cp(70) + tpl_encode_cp(76); }
+    if cp == 64261 { return tpl_encode_cp(83) + tpl_encode_cp(84); }
+    if cp == 64262 { return tpl_encode_cp(83) + tpl_encode_cp(84); }
+    if cp == 64275 { return tpl_encode_cp(1348) + tpl_encode_cp(1350); }
+    if cp == 64276 { return tpl_encode_cp(1348) + tpl_encode_cp(1333); }
+    if cp == 64277 { return tpl_encode_cp(1348) + tpl_encode_cp(1339); }
+    if cp == 64278 { return tpl_encode_cp(1358) + tpl_encode_cp(1350); }
+    if cp == 64279 { return tpl_encode_cp(1348) + tpl_encode_cp(1341); }
+    return "";
+}
+
+fn tpl_title_full(cp: Int) -> String {
+    if cp == 223 { return tpl_encode_cp(83) + tpl_encode_cp(115); }
+    if cp == 329 { return tpl_encode_cp(700) + tpl_encode_cp(78); }
+    if cp == 496 { return tpl_encode_cp(74) + tpl_encode_cp(780); }
+    if cp == 912 { return tpl_encode_cp(921) + tpl_encode_cp(776) + tpl_encode_cp(769); }
+    if cp == 944 { return tpl_encode_cp(933) + tpl_encode_cp(776) + tpl_encode_cp(769); }
+    if cp == 1415 { return tpl_encode_cp(1333) + tpl_encode_cp(1410); }
+    if cp == 7830 { return tpl_encode_cp(72) + tpl_encode_cp(817); }
+    if cp == 7831 { return tpl_encode_cp(84) + tpl_encode_cp(776); }
+    if cp == 7832 { return tpl_encode_cp(87) + tpl_encode_cp(778); }
+    if cp == 7833 { return tpl_encode_cp(89) + tpl_encode_cp(778); }
+    if cp == 7834 { return tpl_encode_cp(65) + tpl_encode_cp(702); }
+    if cp == 8016 { return tpl_encode_cp(933) + tpl_encode_cp(787); }
+    if cp == 8018 { return tpl_encode_cp(933) + tpl_encode_cp(787) + tpl_encode_cp(768); }
+    if cp == 8020 { return tpl_encode_cp(933) + tpl_encode_cp(787) + tpl_encode_cp(769); }
+    if cp == 8022 { return tpl_encode_cp(933) + tpl_encode_cp(787) + tpl_encode_cp(834); }
+    if cp == 8114 { return tpl_encode_cp(8122) + tpl_encode_cp(837); }
+    if cp == 8116 { return tpl_encode_cp(902) + tpl_encode_cp(837); }
+    if cp == 8118 { return tpl_encode_cp(913) + tpl_encode_cp(834); }
+    if cp == 8119 { return tpl_encode_cp(913) + tpl_encode_cp(834) + tpl_encode_cp(837); }
+    if cp == 8130 { return tpl_encode_cp(8138) + tpl_encode_cp(837); }
+    if cp == 8132 { return tpl_encode_cp(905) + tpl_encode_cp(837); }
+    if cp == 8134 { return tpl_encode_cp(919) + tpl_encode_cp(834); }
+    if cp == 8135 { return tpl_encode_cp(919) + tpl_encode_cp(834) + tpl_encode_cp(837); }
+    if cp == 8146 { return tpl_encode_cp(921) + tpl_encode_cp(776) + tpl_encode_cp(768); }
+    if cp == 8147 { return tpl_encode_cp(921) + tpl_encode_cp(776) + tpl_encode_cp(769); }
+    if cp == 8150 { return tpl_encode_cp(921) + tpl_encode_cp(834); }
+    if cp == 8151 { return tpl_encode_cp(921) + tpl_encode_cp(776) + tpl_encode_cp(834); }
+    if cp == 8162 { return tpl_encode_cp(933) + tpl_encode_cp(776) + tpl_encode_cp(768); }
+    if cp == 8163 { return tpl_encode_cp(933) + tpl_encode_cp(776) + tpl_encode_cp(769); }
+    if cp == 8164 { return tpl_encode_cp(929) + tpl_encode_cp(787); }
+    if cp == 8166 { return tpl_encode_cp(933) + tpl_encode_cp(834); }
+    if cp == 8167 { return tpl_encode_cp(933) + tpl_encode_cp(776) + tpl_encode_cp(834); }
+    if cp == 8178 { return tpl_encode_cp(8186) + tpl_encode_cp(837); }
+    if cp == 8180 { return tpl_encode_cp(911) + tpl_encode_cp(837); }
+    if cp == 8182 { return tpl_encode_cp(937) + tpl_encode_cp(834); }
+    if cp == 8183 { return tpl_encode_cp(937) + tpl_encode_cp(834) + tpl_encode_cp(837); }
+    if cp == 64256 { return tpl_encode_cp(70) + tpl_encode_cp(102); }
+    if cp == 64257 { return tpl_encode_cp(70) + tpl_encode_cp(105); }
+    if cp == 64258 { return tpl_encode_cp(70) + tpl_encode_cp(108); }
+    if cp == 64259 { return tpl_encode_cp(70) + tpl_encode_cp(102) + tpl_encode_cp(105); }
+    if cp == 64260 { return tpl_encode_cp(70) + tpl_encode_cp(102) + tpl_encode_cp(108); }
+    if cp == 64261 { return tpl_encode_cp(83) + tpl_encode_cp(116); }
+    if cp == 64262 { return tpl_encode_cp(83) + tpl_encode_cp(116); }
+    if cp == 64275 { return tpl_encode_cp(1348) + tpl_encode_cp(1398); }
+    if cp == 64276 { return tpl_encode_cp(1348) + tpl_encode_cp(1381); }
+    if cp == 64277 { return tpl_encode_cp(1348) + tpl_encode_cp(1387); }
+    if cp == 64278 { return tpl_encode_cp(1358) + tpl_encode_cp(1398); }
+    if cp == 64279 { return tpl_encode_cp(1348) + tpl_encode_cp(1389); }
+    return "";
+}
+
+fn tpl_title_cp(cp: Int) -> Int {
+    // Digraph titlecase forms.
+    if cp == 452 || cp == 453 || cp == 454 { return 453; }
+    if cp == 455 || cp == 456 || cp == 457 { return 456; }
+    if cp == 458 || cp == 459 || cp == 460 { return 459; }
+    if cp == 497 || cp == 498 || cp == 499 { return 498; }
+    // Georgian Mtavruli capitals titlecase to Mkhit' Qaṭali.
+    if cp >= 4304 && cp <= 4346 { return cp - 3008; }
+    return tpl_upper_cp(cp);
+}
+
+fn tpl_is_cased(cp: Int) -> Bool {
+    return tpl_upper_cp(cp) != cp || tpl_lower_cp(cp) != cp;
+}
+
+fn tpl_is_case_ignorable(cp: Int) -> Bool {
+    return cp == 39 || cp == 183 || cp == 903
+        || cp >= 768 && cp <= 879
+        || cp >= 1155 && cp <= 1161
+        || cp >= 1425 && cp <= 1469
+        || cp >= 1611 && cp <= 1631 || cp == 1648
+        || cp >= 1750 && cp <= 1773
+        || cp >= 3633 && cp <= 3642
+        || cp >= 6832 && cp <= 6911
+        || cp >= 7616 && cp <= 7679
+        || cp >= 8400 && cp <= 8447
+        || cp >= 65024 && cp <= 65039
+        || cp >= 65056 && cp <= 65071;
+}
+
+// Lowercase one code point; Sigma (931) takes the final
+// form ς when preceded by a cased letter and not followed
+// by one (case-ignorable characters are skipped), with the
+// context bounded to cps[lo..hi] as in Python's slicing.
+fn tpl_lower_at(cps: &List<Int>, at: Int, lo: Int, hi: Int) -> String {
+    let cp = cps[at];
+    if cp == 304 {
+        return tpl_encode_cp(105) + tpl_encode_cp(775);
+    }
+    if cp == 931 {
+        var prev_cased = false;
+        var i = at - 1;
+        while i >= lo && !prev_cased {
+            if tpl_is_cased(cps[i]) {
+                prev_cased = true;
+            } else if !tpl_is_case_ignorable(cps[i]) {
+                i = lo - 1;
+            }
+            i = i - 1;
+        }
+        var next_cased = false;
+        var j = at + 1;
+        while j < hi && !next_cased {
+            if tpl_is_cased(cps[j]) {
+                next_cased = true;
+            } else if !tpl_is_case_ignorable(cps[j]) {
+                j = hi;
+            }
+            j = j + 1;
+        }
+        if prev_cased && !next_cased {
+            return tpl_encode_cp(962);
+        }
+        return tpl_encode_cp(963);
+    }
+    return tpl_encode_cp(tpl_lower_cp(cp));
+}
+
 fn tpl_case_map(s: &String, mode: Int) -> String {
-    // mode 0 upper, 1 lower, 2 title, 3 capitalize (ASCII).
-    var pieces: List<String> = [];
+    // mode 0 upper, 1 lower, 2 title, 3 capitalize, with
+    // Jinja2/Python semantics: title uppercases the first
+    // character of each segment separated by [-\s({[<]+ and
+    // lowercases the rest of the segment; capitalize
+    // titlecases the first character and lowercases the rest.
+    var cps: List<Int> = [];
     var i = 0;
-    var word_start = true;
     while i < s.len() {
-        var b = s.byte_at(i);
-        let is_lower = b >= 97 && b <= 122;
-        let is_upper = b >= 65 && b <= 90;
-        if mode == 0 && is_lower {
-            b = b - 32;
-        } else if mode == 1 && is_upper {
-            b = b + 32;
-        } else if mode == 2 {
-            if word_start && is_lower {
-                b = b - 32;
-            } else if !word_start && is_upper {
-                b = b + 32;
+        let len = tpl_codepoint_len(s, i);
+        cps.push(tpl_decode_cp(s, i, len));
+        i = i + len;
+    }
+    var pieces: List<String> = [];
+    var n = cps.len();
+    var at = 0;
+    var segment_start = 0;
+    var in_separator = false;
+    while at < n {
+        let cp = cps[at];
+        if mode == 0 {
+            let full = tpl_upper_full(cp);
+            if full.len() > 0 {
+                pieces.push(full);
+            } else {
+                pieces.push(tpl_encode_cp(tpl_upper_cp(cp)));
             }
+        } else if mode == 1 {
+            pieces.push(tpl_lower_at(&cps, at, 0, n));
         } else if mode == 3 {
-            if i == 0 && is_lower {
-                b = b - 32;
-            } else if i > 0 && is_upper {
-                b = b + 32;
+            if at == 0 {
+                let full = tpl_title_full(cp);
+                if full.len() > 0 {
+                    pieces.push(full);
+                } else {
+                    pieces.push(tpl_encode_cp(tpl_title_cp(cp)));
+                }
+            } else {
+                // Python capitalize lowercases the rest
+                // with the first character as sigma context.
+                pieces.push(tpl_lower_at(&cps, at, 0, n));
+            }
+        } else {
+            let is_sep = cp == 45 || cp == 40 || cp == 123 || cp == 91 || cp == 60
+                || cp == 32 || cp >= 9 && cp <= 13 || cp == 133 || cp == 160
+                || cp >= 8192 && cp <= 8202 || cp == 8232 || cp == 8233
+                || cp == 8239 || cp == 8287 || cp == 12288;
+            if is_sep {
+                pieces.push(tpl_encode_cp(cp));
+                in_separator = true;
+            } else if in_separator || at == 0 {
+                segment_start = at;
+                in_separator = false;
+                // Jinja2 title uppercases (not titlecases)
+                // the first character of each segment.
+                let full = tpl_upper_full(cp);
+                if full.len() > 0 {
+                    pieces.push(full);
+                } else {
+                    pieces.push(tpl_encode_cp(tpl_upper_cp(cp)));
+                }
+            } else {
+                pieces.push(tpl_lower_at(&cps, at, segment_start + 1, n));
             }
         }
-        pieces.push(byte_string(b));
-        if b >= 65 && b <= 90 || b >= 97 && b <= 122 || b >= 48 && b <= 57 {
-            word_start = false;
-        } else {
-            word_start = true;
-        }
-        i = i + 1;
+        at = at + 1;
     }
     return tpl_join_pieces(&pieces);
 }
@@ -1929,6 +2745,19 @@ fn tpl_apply_test(ctx: &mut TplRenderCtx, p: &TplExprParser, value: &TplValue, t
     if test == "escaped" {
         return value.safe;
     }
+    var no_names: List<String> = [];
+    var ni = 0;
+    while ni < args.len() {
+        no_names.push("");
+        ni = ni + 1;
+    }
+    var defs = tpl_clone_defs(&ctx.custom_tests);
+    match tpl_eval_custom(ctx, p, &defs, test, value, args, &no_names) {
+        Some(out) => {
+            return tpl_truthy(&out);
+        },
+        None => {},
+    };
     tpl_expr_error(ctx, p, "unknown test '" + test + "'");
     return false;
 }
@@ -2973,6 +3802,13 @@ fn tpl_apply_filter(ctx: &mut TplRenderCtx, p: &TplExprParser, value: &TplValue,
         out.safe = true;
         return tpl_clone(&out);
     }
+    var defs = tpl_clone_defs(&ctx.custom_filters);
+    match tpl_eval_custom(ctx, p, &defs, name, value, args, arg_names) {
+        Some(out) => {
+            return out;
+        },
+        None => {},
+    };
     tpl_expr_error(ctx, p, "unknown filter '" + name + "'");
     return tpl_null();
 }
@@ -3191,7 +4027,7 @@ fn tpl_parse_primary(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, p: &mu
                 return tpl_clone(&out);
             }
         }
-        if word == "namespace" || word == "range" || word == "dict" {
+        if word == "namespace" || word == "range" || word == "dict" || word == "cycler" || word == "joiner" || word == "lipsum" {
             var builtin = tpl_make(TPL_BUILTIN);
             builtin.s = word.slice(0, word.len());
             return builtin;
@@ -3209,7 +4045,33 @@ fn tpl_get_attr(ctx: &mut TplRenderCtx, p: &TplExprParser, value: &TplValue, att
     if value.kind == TPL_UNDEFINED {
         return tpl_undefined(attr);
     }
+    if value.kind == TPL_CYCLER {
+        if attr == "current" {
+            if value.items.len() == 0 {
+                return tpl_null();
+            }
+            let at = tpl_state_int(ctx, value.i) % value.items.len();
+            return tpl_clone(&value.items[at]);
+        }
+        if attr == "next" || attr == "reset" {
+            var method = tpl_make(TPL_BUILTIN);
+            method.s = "cycler:" + attr;
+            method.items.push(tpl_clone(value));
+            return method;
+        }
+        tpl_expr_error(ctx, p, "cycler has no attribute '" + attr + "'");
+        return tpl_null();
+    }
     if value.kind == TPL_MAP || value.kind == TPL_NAMESPACE {
+        if value.kind == TPL_NAMESPACE && value.i > 0 {
+            let live = tpl_state_value(ctx, value.i);
+            if live.kind == TPL_NAMESPACE {
+                let live_at = tpl_map_index(&live, attr);
+                if live_at >= 0 {
+                    return tpl_clone(&live.items[live_at]);
+                }
+            }
+        }
         let at = tpl_map_index(value, attr);
         if at >= 0 {
             return tpl_clone(&value.items[at]);
@@ -3247,6 +4109,104 @@ fn tpl_call_builtin(ctx: &mut TplRenderCtx, p: &TplExprParser, value: &TplValue,
                 tpl_map_put(&mut out, &arg_names[i], tpl_clone(&args[i]));
             }
             i = i + 1;
+        }
+        out.i = tpl_next_object_id(ctx);
+        tpl_state_set_value(ctx, out.i, &out);
+        return tpl_clone(&out);
+    }
+    if value.s == "cycler" {
+        if args.len() == 0 {
+            tpl_expr_error(ctx, p, "cycler needs at least one item");
+            return tpl_null();
+        }
+        var out = tpl_make(TPL_CYCLER);
+        out.i = tpl_next_object_id(ctx);
+        var i = 0;
+        while i < args.len() {
+            out.items.push(tpl_clone(&args[i]));
+            i = i + 1;
+        }
+        tpl_state_set_int(ctx, out.i, 0);
+        return tpl_clone(&out);
+    }
+    if value.s == "joiner" {
+        var out = tpl_make(TPL_JOINER);
+        out.i = tpl_next_object_id(ctx);
+        out.s = ", ";
+        if args.len() > 0 {
+            out.s = tpl_stringify(ctx, p, &args[0]);
+        }
+        tpl_state_set_int(ctx, out.i, 0);
+        return tpl_clone(&out);
+    }
+    if value.s == "lipsum" {
+        // Deterministic lorem ipsum (Jinja's is random): n
+        // paragraphs (default 5), html wraps in <p> and marks
+        // safe, min/max bound words per paragraph.
+        var count = 5;
+        var html = true;
+        var min_words = 20;
+        var max_words = 100;
+        var i = 0;
+        while i < args.len() {
+            var slot = i;
+            if arg_names[i] == "n" {
+                slot = 0;
+            } else if arg_names[i] == "html" {
+                slot = 1;
+            } else if arg_names[i] == "min" {
+                slot = 2;
+            } else if arg_names[i] == "max" {
+                slot = 3;
+            }
+            if slot == 0 {
+                count = toInt(tpl_as_float(&args[i]));
+            } else if slot == 1 {
+                html = tpl_truthy(&args[i]);
+            } else if slot == 2 {
+                min_words = toInt(tpl_as_float(&args[i]));
+            } else if slot == 3 {
+                max_words = toInt(tpl_as_float(&args[i]));
+            }
+            i = i + 1;
+        }
+        if count < 0 || min_words < 1 || max_words < min_words {
+            tpl_expr_error(ctx, p, "lipsum needs n >= 0 and 1 <= min <= max");
+            return tpl_null();
+        }
+        let words = tpl_split_words(&"lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor incididunt ut labore et dolore magna aliqua enim ad minim veniam quis nostrud exercitation ullamco laboris nisi aliquip ex ea commodo consequat");
+        var pieces: List<String> = [];
+        var para = 0;
+        while para < count {
+            var span = max_words - min_words + 1;
+            var take = min_words + (para * 37 + 11) % span;
+            var text = "";
+            var w = 0;
+            while w < take {
+                if w > 0 {
+                    text = text + " ";
+                }
+                var word = words[(para * 13 + w) % words.len()].slice(0, words[(para * 13 + w) % words.len()].len());
+                if w == 0 {
+                    word = tpl_case_map(&word, 3);
+                }
+                text = text + word;
+                w = w + 1;
+            }
+            text = text + ".";
+            if html {
+                pieces.push("<p>" + text + "</p>");
+            } else {
+                pieces.push(text);
+            }
+            if para + 1 < count {
+                pieces.push("\n");
+            }
+            para = para + 1;
+        }
+        var out = tpl_string(&tpl_join_pieces(&pieces));
+        if html {
+            out.safe = true;
         }
         return tpl_clone(&out);
     }
@@ -3287,6 +4247,23 @@ fn tpl_call_builtin(ctx: &mut TplRenderCtx, p: &TplExprParser, value: &TplValue,
             i = i + 1;
         }
         return tpl_clone(&out);
+    }
+    if value.s == "cycler:next" || value.s == "cycler:reset" {
+        if value.items.len() == 0 || value.items[0].items.len() == 0 {
+            tpl_expr_error(ctx, p, "cycler has no items");
+            return tpl_null();
+        }
+        let owner = tpl_clone(&value.items[0]);
+        if value.s == "cycler:reset" {
+            tpl_state_set_int(ctx, owner.i, 0);
+            return tpl_clone(&owner.items[0]);
+        }
+        // Jinja semantics: next() returns the current item
+        // and then advances (current is unchanged until the
+        // following next()).
+        let at = tpl_state_int(ctx, owner.i) % owner.items.len();
+        tpl_state_set_int(ctx, owner.i, (at + 1) % owner.items.len());
+        return tpl_clone(&owner.items[at]);
     }
     if value.s == "cycle" {
         if args.len() == 0 {
@@ -3595,6 +4572,14 @@ fn tpl_parse_postfix(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, p: &mu
             if p.eval {
                 if value.kind == TPL_MACRO {
                     value = tpl_call_macro(ctx, frames, p, &value, &args, &arg_names);
+                } else if value.kind == TPL_JOINER {
+                    let calls = tpl_state_int(ctx, value.i);
+                    tpl_state_set_int(ctx, value.i, calls + 1);
+                    if calls == 0 {
+                        value = tpl_string(&"");
+                    } else {
+                        value = tpl_string(&value.s);
+                    }
                 } else if value.kind == TPL_BUILTIN {
                     value = tpl_call_builtin(ctx, p, &value, &args, &arg_names);
                 } else {
@@ -4629,10 +5614,19 @@ fn tpl_render_nodes(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, nodes: 
                                 let at = tpl_map_index(&frames[fi], &ns_name);
                                 if at >= 0 {
                                     var ns_value = tpl_clone(&frames[fi].items[at]);
+                                    if ns_value.kind == TPL_NAMESPACE && ns_value.i > 0 {
+                                        let live = tpl_state_value(ctx, ns_value.i);
+                                        if live.kind == TPL_NAMESPACE {
+                                            ns_value = live;
+                                        }
+                                    }
                                     if ns_value.kind != TPL_NAMESPACE && ns_value.kind != TPL_MAP {
                                         ctx.error = "template: line " + tpl_int_to_string(node.line) + ": '" + ns_name + "' is not a namespace";
                                     } else {
                                         tpl_map_put(&mut ns_value, &attr, tpl_clone(&value));
+                                        if ns_value.i > 0 {
+                                            tpl_state_set_value(ctx, ns_value.i, &ns_value);
+                                        }
                                         var frame_copy = tpl_clone(&frames[fi]);
                                         tpl_map_put(&mut frame_copy, &ns_name, tpl_clone(&ns_value));
                                         frames[fi] = frame_copy;
@@ -4742,6 +5736,77 @@ fn tpl_render_nodes(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, nodes: 
                 frames.push(with_frame);
                 pieces.push(tpl_render_nodes(ctx, frames, &node.children));
                 frames.pop();
+            }
+        } else if node.kind == TPL_NODE_DO {
+            // {% do expr %}: evaluate and discard. The Jinja idiom
+            // {% do xs.append(x) %} / extend / mapping update
+            // writes back into the binding, since values clone.
+            let expr_text = tpl_trim(&node.expr);
+            var handled = false;
+            let methods = ["append", "extend", "update"];
+            var mi = 0;
+            while mi < methods.len() && !handled {
+                let marker = "." + methods[mi] + "(";
+                var at = 0 - 1;
+                var scan = 0;
+                while scan + marker.len() <= expr_text.len() && at < 0 {
+                    if expr_text.slice(scan, scan + marker.len()) == marker {
+                        at = scan;
+                    }
+                    scan = scan + 1;
+                }
+                if at > 0 && expr_text.byte_at(expr_text.len() - 1) == 41 {
+                    let target = tpl_trim(&expr_text.slice(0, at));
+                    if tpl_is_ident(&target) {
+                        let arg_text = expr_text.slice(at + marker.len(), expr_text.len() - 1);
+                        let arg = tpl_eval(ctx, frames, &arg_text, node.line);
+                        if ctx.error.len() == 0 {
+                            var placed = false;
+                            var fi = frames.len() - 1;
+                            while fi >= 0 && !placed {
+                                let bind_at = tpl_map_index(&frames[fi], &target);
+                                if bind_at >= 0 {
+                                    var bound = tpl_clone(&frames[fi].items[bind_at]);
+                                    if methods[mi] == "append" && bound.kind == TPL_LIST {
+                                        bound.items.push(tpl_clone(&arg));
+                                    } else if methods[mi] == "extend" && bound.kind == TPL_LIST && arg.kind == TPL_LIST {
+                                        var ei = 0;
+                                        while ei < arg.items.len() {
+                                            bound.items.push(tpl_clone(&arg.items[ei]));
+                                            ei = ei + 1;
+                                        }
+                                    } else if methods[mi] == "update" && (bound.kind == TPL_MAP || bound.kind == TPL_NAMESPACE) && (arg.kind == TPL_MAP || arg.kind == TPL_NAMESPACE) {
+                                        var ui = 0;
+                                        while ui < arg.keys.len() {
+                                            tpl_map_put(&mut bound, &arg.keys[ui], tpl_clone(&arg.items[ui]));
+                                            ui = ui + 1;
+                                        }
+                                        if bound.kind == TPL_NAMESPACE && bound.i > 0 {
+                                            tpl_state_set_value(ctx, bound.i, &bound);
+                                        }
+                                    } else {
+                                        ctx.error = "template: line " + tpl_int_to_string(node.line) + ": do " + target + "." + methods[mi] + " needs a matching list/mapping";
+                                    }
+                                    if ctx.error.len() == 0 {
+                                        var frame_copy = tpl_clone(&frames[fi]);
+                                        tpl_map_put(&mut frame_copy, &target, tpl_clone(&bound));
+                                        frames[fi] = frame_copy;
+                                    }
+                                    placed = true;
+                                }
+                                fi = fi - 1;
+                            }
+                            if !placed {
+                                ctx.error = "template: line " + tpl_int_to_string(node.line) + ": do target '" + target + "' is not defined";
+                            }
+                        }
+                        handled = true;
+                    }
+                }
+                mi = mi + 1;
+            }
+            if !handled {
+                tpl_eval(ctx, frames, &node.expr, node.line);
             }
         } else if node.kind == TPL_NODE_BREAK || node.kind == TPL_NODE_CONTINUE {
             if ctx.loop_depth == 0 {
@@ -5009,11 +6074,21 @@ fn tpl_render_include(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, name:
     return rendered;
 }
 
-fn tpl_render_internal(source: &String, context: &TplValue, templates: &List<TplFile>, autoescape: Bool, strict: Bool, trim_blocks: Bool, lstrip_blocks: Bool) -> Result<String, String> {
+fn tpl_render_internal(source: &String, context: &TplValue, templates: &List<TplFile>, autoescape: Bool, strict: Bool, trim_blocks: Bool, lstrip_blocks: Bool, custom_filters: &List<TplFile>, custom_tests: &List<TplFile>) -> Result<String, String> {
     if context.kind != TPL_MAP {
         return Result::Err("template: context must be a mapping");
     }
-    var ctx = TplRenderCtx { templates: [], autoescape: autoescape, strict: strict, error: "", depth: 0, block_chains: [], current_block: "", current_level: 0, macros: [], macro_counter: 0, loop_signal: 0, loop_depth: 0, changed_keys: [], changed_vals: [], trim_blocks: trim_blocks, lstrip_blocks: lstrip_blocks };
+    var ctx = TplRenderCtx { templates: [], autoescape: autoescape, strict: strict, error: "", depth: 0, block_chains: [], current_block: "", current_level: 0, macros: [], macro_counter: 0, loop_signal: 0, loop_depth: 0, changed_keys: [], changed_vals: [], trim_blocks: trim_blocks, lstrip_blocks: lstrip_blocks, object_counter: 0, state_ids: [], state_ints: [], state_values: [], custom_filters: [], custom_tests: [], custom_depth: 0 };
+    var ci = 0;
+    while ci < custom_filters.len() {
+        ctx.custom_filters.push(TplFile { name: custom_filters[ci].name.slice(0, custom_filters[ci].name.len()), source: custom_filters[ci].source.slice(0, custom_filters[ci].source.len()) });
+        ci = ci + 1;
+    }
+    ci = 0;
+    while ci < custom_tests.len() {
+        ctx.custom_tests.push(TplFile { name: custom_tests[ci].name.slice(0, custom_tests[ci].name.len()), source: custom_tests[ci].source.slice(0, custom_tests[ci].source.len()) });
+        ci = ci + 1;
+    }
     var i = 0;
     while i < templates.len() {
         ctx.templates.push(TplFile { name: templates[i].name.slice(0, templates[i].name.len()), source: templates[i].source.slice(0, templates[i].source.len()) });
@@ -5032,24 +6107,28 @@ fn tpl_render_internal(source: &String, context: &TplValue, templates: &List<Tpl
 // Renders with HTML autoescaping and lenient undefined values.
 fn tpl_render(source: &String, context: &TplValue) -> Result<String, String> {
     var no_templates: List<TplFile> = [];
-    return tpl_render_internal(source, context, &no_templates, true, false, false, false);
+    var no_defs: List<TplFile> = [];
+    return tpl_render_internal(source, context, &no_templates, true, false, false, false, &no_defs, &no_defs);
 }
 
 // Renders without HTML autoescaping (for plain-text templates).
 fn tpl_render_unescaped(source: &String, context: &TplValue) -> Result<String, String> {
     var no_templates: List<TplFile> = [];
-    return tpl_render_internal(source, context, &no_templates, false, false, false, false);
+    var no_defs: List<TplFile> = [];
+    return tpl_render_internal(source, context, &no_templates, false, false, false, false, &no_defs, &no_defs);
 }
 
 // Renders with autoescaping; using an undefined value is an error.
 fn tpl_render_strict(source: &String, context: &TplValue) -> Result<String, String> {
     var no_templates: List<TplFile> = [];
-    return tpl_render_internal(source, context, &no_templates, true, true, false, false);
+    var no_defs: List<TplFile> = [];
+    return tpl_render_internal(source, context, &no_templates, true, true, false, false, &no_defs, &no_defs);
 }
 
 // Renders with named templates available to include/extends.
 fn tpl_render_with(source: &String, context: &TplValue, templates: &List<TplFile>) -> Result<String, String> {
-    return tpl_render_internal(source, context, templates, true, false, false, false);
+    var no_defs: List<TplFile> = [];
+    return tpl_render_internal(source, context, templates, true, false, false, false, &no_defs, &no_defs);
 }
 
 // Renders one of the named templates by name.
@@ -5057,7 +6136,8 @@ fn tpl_render_named(name: &String, context: &TplValue, templates: &List<TplFile>
     var i = 0;
     while i < templates.len() {
         if templates[i].name == name {
-            return tpl_render_internal(&templates[i].source, context, templates, true, false, false, false);
+            var no_defs: List<TplFile> = [];
+            return tpl_render_internal(&templates[i].source, context, templates, true, false, false, false, &no_defs, &no_defs);
         }
         i = i + 1;
     }
@@ -5076,5 +6156,20 @@ fn tpl_is_valid(source: &String) -> Bool {
 // undefined, and Jinja trim_blocks/lstrip_blocks whitespace
 // options.
 fn tpl_render_opts(source: &String, context: &TplValue, templates: &List<TplFile>, autoescape: Bool, strict: Bool, trim_blocks: Bool, lstrip_blocks: Bool) -> Result<String, String> {
-    return tpl_render_internal(source, context, templates, autoescape, strict, trim_blocks, lstrip_blocks);
+    var no_defs: List<TplFile> = [];
+    return tpl_render_internal(source, context, templates, autoescape, strict, trim_blocks, lstrip_blocks, &no_defs, &no_defs);
+}
+
+// One custom filter/test definition: `name` used in the
+// template, `expr` an expression over value/args/kwargs.
+fn tpl_custom_def(name: &String, expr: &String) -> TplFile {
+    return TplFile { name: name.slice(0, name.len()), source: expr.slice(0, expr.len()) };
+}
+
+// Renders with custom filters/tests supplied as expressions
+// (see tpl_custom_def). Built-in names win; a definition only
+// fills a name the engine does not already provide. No host
+// code runs: definitions see only value/args/kwargs.
+fn tpl_render_custom(source: &String, context: &TplValue, templates: &List<TplFile>, custom_filters: &List<TplFile>, custom_tests: &List<TplFile>) -> Result<String, String> {
+    return tpl_render_internal(source, context, templates, true, false, false, false, custom_filters, custom_tests);
 }
