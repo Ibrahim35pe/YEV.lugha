@@ -417,6 +417,15 @@ pub struct Manifest {
     /// dropped at parse time, so a test importing
     /// `pkg:<dev-dep>` fell through to the registry.
     pub dev_path_dependencies: Vec<(String, String)>,
+    /// Closure19: dev-dependency names declared
+    /// `{ workspace = true }` (plain or host-matching
+    /// target dev-dependencies), resolved against the
+    /// workspace root in `load_workspace` exactly like
+    /// `inherited_dependencies` -- the batch-18 named
+    /// remainder. Before this the declaration was
+    /// recorded with requirement `*` and no path, so a
+    /// test importing it fell through to the registry.
+    pub inherited_dev_dependencies: Vec<String>,
     /// Optional dependencies (`optional = true`) not enabled by
     /// the default feature set; excluded from resolution.
     pub optional_dependencies: Vec<(String, String)>,
@@ -1132,6 +1141,7 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
         inherited_dependencies: Vec::new(),
         dev_dependencies: Vec::new(),
         dev_path_dependencies: Vec::new(),
+        inherited_dev_dependencies: Vec::new(),
         optional_dependencies: Vec::new(),
         features: Vec::new(),
         target_dependencies: Vec::new(),
@@ -1408,6 +1418,9 @@ fn apply_manifest_value(
                     if let Some(path) = path {
                         m.dev_path_dependencies.push((key.to_string(), path));
                     }
+                    if workspace {
+                        m.inherited_dev_dependencies.push(key.to_string());
+                    }
                 }
                 return Ok(());
             }
@@ -1416,6 +1429,9 @@ fn apply_manifest_value(
                     m.dev_dependencies.push((key.to_string(), req_text));
                     if let Some(path) = path {
                         m.dev_path_dependencies.push((key.to_string(), path));
+                    }
+                    if workspace {
+                        m.inherited_dev_dependencies.push(key.to_string());
                     }
                 }
                 "workspace.dependencies" => {
@@ -6961,6 +6977,62 @@ pub fn load_workspace(root: &std::path::Path) -> Result<Workspace, String> {
             let _ = dir;
         }
         manifest.inherited_dependencies.clear();
+        // Closure19: workspace-inherited dev-dependencies
+        // resolve the same way, into the dev lists, so
+        // `yevc test` builds see the root requirement /
+        // root-relative path / root rename and normal
+        // builds and the lockfile still never see them.
+        for name in manifest.inherited_dev_dependencies.clone() {
+            let Some((_, req)) = root_manifest
+                .workspace_dependencies
+                .iter()
+                .find(|(n, _)| n == &name)
+            else {
+                return Err(format!(
+                    "workspace member `{}` inherits dev-dependency `{name}` but the root [workspace.dependencies] does not declare it",
+                    manifest.name
+                ));
+            };
+            let req = req.clone();
+            for dep in manifest.dev_dependencies.iter_mut() {
+                if dep.0 == name {
+                    dep.1 = req.clone();
+                }
+            }
+            if let Some((_, real)) = root_manifest
+                .renamed_dependencies
+                .iter()
+                .find(|(a, _)| a == &name)
+            {
+                match manifest
+                    .renamed_dependencies
+                    .iter()
+                    .find(|(a, _)| a == &name)
+                {
+                    Some((_, member_real)) if member_real != real => {
+                        return Err(format!(
+                            "workspace member `{}` renames dev-dependency `{name}` to `{member_real}` but the root renames it to `{real}`",
+                            manifest.name
+                        ));
+                    }
+                    Some(_) => {}
+                    None => manifest
+                        .renamed_dependencies
+                        .push((name.clone(), real.clone())),
+                }
+            }
+            if let Some((_, path)) = root_manifest
+                .workspace_path_dependencies
+                .iter()
+                .find(|(n, _)| n == &name)
+            {
+                let absolute = root.join(path);
+                manifest
+                    .dev_path_dependencies
+                    .push((name.clone(), absolute.to_string_lossy().to_string()));
+            }
+        }
+        manifest.inherited_dev_dependencies.clear();
     }
     Ok(Workspace {
         root: root.to_path_buf(),
@@ -18482,6 +18554,27 @@ mod closure12_stage9_tests {
         assert_eq!(weak.dep_features.len(), 1);
         assert!(expand_features(&manifest, &["nope/extra".into()], true).is_err());
         assert!(expand_features(&manifest, &["optlib/".into()], true).is_err());
+        // Closure19: workspace-inherited dev-dependencies
+        // are recorded (plain and host-matching target),
+        // never as normal dependencies.
+        let manifest = parse_manifest(
+            "[package]\nname = \"app\"\nversion = \"1.0.0\"\n\
+             [dev-dependencies]\nhelper = { workspace = true }\n\
+             [target.unix.dev-dependencies]\nunixdev = { workspace = true }\n",
+        )
+        .unwrap();
+        assert!(manifest
+            .inherited_dev_dependencies
+            .contains(&"helper".to_string()));
+        assert_eq!(
+            manifest
+                .inherited_dev_dependencies
+                .contains(&"unixdev".to_string()),
+            cfg!(unix)
+        );
+        assert!(manifest.inherited_dependencies.is_empty());
+        assert!(manifest.dependencies.is_empty());
+        assert!(manifest.dev_path_dependency("helper").is_none());
     }
 
     #[test]

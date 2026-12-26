@@ -127,6 +127,16 @@ pub struct Parser {
     /// file, so an `override` method in a later inherent
     /// `impl` block can find the contract it inherits.
     class_parents: std::collections::HashMap<String, String>,
+    /// Reflection types seeded from imports (closure
+    /// batch 19; see `ContractSeed`), plus this file's
+    /// own, captured by `expand_program` for the loader
+    /// harvest.
+    seeded_reflection_structs: std::collections::HashMap<String, Vec<String>>,
+    seeded_reflection_enums: std::collections::HashMap<String, Vec<String>>,
+    seeded_reflection_class_fields: std::collections::HashMap<String, Vec<String>>,
+    own_reflection_structs: std::collections::HashMap<String, Vec<String>>,
+    own_reflection_enums: std::collections::HashMap<String, Vec<String>>,
+    own_reflection_class_fields: std::collections::HashMap<String, Vec<String>>,
 }
 
 /// One method's effective contract clauses as written (before
@@ -148,6 +158,14 @@ pub struct ContractSeed {
     registry: std::collections::HashMap<String, std::collections::HashMap<String, MethodContract>>,
     classes_with_invariant: std::collections::HashSet<String>,
     class_parents: std::collections::HashMap<String, String>,
+    /// Compile-time reflection types harvested from other
+    /// files (closure batch 19): struct/class field lists
+    /// (classes flattened root-to-leaf), enum variants,
+    /// and each class's own fields for flattening a local
+    /// subclass of an imported parent.
+    reflection_structs: std::collections::HashMap<String, Vec<String>>,
+    reflection_enums: std::collections::HashMap<String, Vec<String>>,
+    reflection_class_fields: std::collections::HashMap<String, Vec<String>>,
 }
 
 impl ContractSeed {
@@ -162,6 +180,15 @@ impl ContractSeed {
             .extend(other.classes_with_invariant);
         for (name, parent) in other.class_parents {
             self.class_parents.insert(name, parent);
+        }
+        for (name, fields) in other.reflection_structs {
+            self.reflection_structs.entry(name).or_insert(fields);
+        }
+        for (name, variants) in other.reflection_enums {
+            self.reflection_enums.entry(name).or_insert(variants);
+        }
+        for (name, fields) in other.reflection_class_fields {
+            self.reflection_class_fields.entry(name).or_insert(fields);
         }
     }
 
@@ -192,6 +219,16 @@ impl ContractSeed {
             }
             if !names.contains(parent) {
                 names.push(parent.clone());
+            }
+        }
+        for name in self
+            .reflection_structs
+            .keys()
+            .chain(self.reflection_enums.keys())
+            .chain(self.reflection_class_fields.keys())
+        {
+            if !names.contains(name) {
+                names.push(name.clone());
             }
         }
         names
@@ -255,6 +292,21 @@ impl ContractSeed {
                 .iter()
                 .map(|(name, parent)| (rename_key(name), rename_key(parent)))
                 .collect(),
+            reflection_structs: self
+                .reflection_structs
+                .iter()
+                .map(|(name, fields)| (rename_key(name), fields.clone()))
+                .collect(),
+            reflection_enums: self
+                .reflection_enums
+                .iter()
+                .map(|(name, variants)| (rename_key(name), variants.clone()))
+                .collect(),
+            reflection_class_fields: self
+                .reflection_class_fields
+                .iter()
+                .map(|(name, fields)| (rename_key(name), fields.clone()))
+                .collect(),
         }
     }
 
@@ -262,6 +314,9 @@ impl ContractSeed {
         self.registry.is_empty()
             && self.classes_with_invariant.is_empty()
             && self.class_parents.is_empty()
+            && self.reflection_structs.is_empty()
+            && self.reflection_enums.is_empty()
+            && self.reflection_class_fields.is_empty()
     }
 }
 
@@ -439,6 +494,12 @@ impl Parser {
             pending_contract_parent: None,
             pending_lazy_method: false,
             class_parents: std::collections::HashMap::new(),
+            seeded_reflection_structs: std::collections::HashMap::new(),
+            seeded_reflection_enums: std::collections::HashMap::new(),
+            seeded_reflection_class_fields: std::collections::HashMap::new(),
+            own_reflection_structs: std::collections::HashMap::new(),
+            own_reflection_enums: std::collections::HashMap::new(),
+            own_reflection_class_fields: std::collections::HashMap::new(),
         }
     }
 
@@ -485,15 +546,45 @@ impl Parser {
                 .entry(name.clone())
                 .or_insert_with(|| parent.clone());
         }
+        for (name, fields) in &seed.reflection_structs {
+            self.seeded_reflection_structs
+                .entry(name.clone())
+                .or_insert_with(|| fields.clone());
+        }
+        for (name, variants) in &seed.reflection_enums {
+            self.seeded_reflection_enums
+                .entry(name.clone())
+                .or_insert_with(|| variants.clone());
+        }
+        for (name, fields) in &seed.reflection_class_fields {
+            self.seeded_reflection_class_fields
+                .entry(name.clone())
+                .or_insert_with(|| fields.clone());
+        }
     }
 
     /// The contract state this parse accumulated (seeded plus
     /// declared here), for the loader to pass to importers.
     pub fn contract_seed(&self) -> ContractSeed {
+        let mut reflection_structs = self.seeded_reflection_structs.clone();
+        for (name, fields) in &self.own_reflection_structs {
+            reflection_structs.insert(name.clone(), fields.clone());
+        }
+        let mut reflection_enums = self.seeded_reflection_enums.clone();
+        for (name, variants) in &self.own_reflection_enums {
+            reflection_enums.insert(name.clone(), variants.clone());
+        }
+        let mut reflection_class_fields = self.seeded_reflection_class_fields.clone();
+        for (name, fields) in &self.own_reflection_class_fields {
+            reflection_class_fields.insert(name.clone(), fields.clone());
+        }
         ContractSeed {
             registry: self.contract_registry.clone(),
             classes_with_invariant: self.classes_with_invariant.clone(),
             class_parents: self.class_parents.clone(),
+            reflection_structs,
+            reflection_enums,
+            reflection_class_fields,
         }
     }
 
@@ -13453,7 +13544,7 @@ impl Expander {
                 span,
                 "E205",
                 format!(
-                    "reflection cannot see type `{type_name}`; it must be a struct, enum or class defined in the same file"
+                    "reflection cannot see type `{type_name}`; it must be a struct, enum or class defined in this file or imported into it"
                 ),
             )
         };
@@ -14391,10 +14482,15 @@ impl Parser {
                 }
             }
         }
-        // Reflection over a class sees its inherited fields too
-        // (root-to-leaf), when the whole chain is in this file;
-        // a parent from an import is not visible to reflection,
-        // as documented for same-file reflection generally.
+        // Reflection over a class sees its inherited fields
+        // too (root-to-leaf). Closure batch 19: the chain
+        // may cross files -- imported struct/enum/class
+        // types are seeded by the loader harvest, and a
+        // local subclass of an imported parent flattens
+        // through the seeded own-field lists. Local
+        // declarations win over seeded ones of the same
+        // name (a duplicate across files is the checker's
+        // error to report).
         {
             let mut class_fields: std::collections::HashMap<String, Vec<String>> =
                 std::collections::HashMap::new();
@@ -14442,12 +14538,49 @@ impl Parser {
                 }
                 out
             }
+            // Seeded (imported) class fields/parents join
+            // the flattening; local declarations win.
+            for (name, fields) in &self.seeded_reflection_class_fields {
+                class_fields
+                    .entry(name.clone())
+                    .or_insert_with(|| fields.clone());
+            }
+            for (name, parent) in &self.class_parents {
+                class_parent
+                    .entry(name.clone())
+                    .or_insert_with(|| Some(parent.clone()));
+            }
+            self.own_reflection_class_fields = class_fields
+                .iter()
+                .filter(|(name, _)| !self.seeded_reflection_class_fields.contains_key(*name))
+                .map(|(name, fields)| (name.clone(), fields.clone()))
+                .collect();
             for name in class_fields.keys().cloned().collect::<Vec<_>>() {
                 let mut seen = std::collections::HashSet::new();
                 let all = flattened(&name, &class_fields, &class_parent, &mut seen);
                 structs.insert(name, all);
             }
         }
+        for (name, fields) in &self.seeded_reflection_structs {
+            structs
+                .entry(name.clone())
+                .or_insert_with(|| fields.clone());
+        }
+        for (name, variants) in &self.seeded_reflection_enums {
+            enums
+                .entry(name.clone())
+                .or_insert_with(|| variants.clone());
+        }
+        self.own_reflection_structs = structs
+            .iter()
+            .filter(|(name, _)| !self.seeded_reflection_structs.contains_key(*name))
+            .map(|(name, fields)| (name.clone(), fields.clone()))
+            .collect();
+        self.own_reflection_enums = enums
+            .iter()
+            .filter(|(name, _)| !self.seeded_reflection_enums.contains_key(*name))
+            .map(|(name, variants)| (name.clone(), variants.clone()))
+            .collect();
         let mut macros: std::collections::HashMap<String, MacroDecl> =
             std::collections::HashMap::new();
         // Imported macros first (loader-seeded); a local
