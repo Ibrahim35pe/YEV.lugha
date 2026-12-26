@@ -1,0 +1,670 @@
+// YEV standard library: IDNA / UTS #46 domain processing
+// (written in YEV) -- closure stage 11.
+//
+// The wave-12/13 network remainder list named: full
+// UTS #46 IDNA (mapping table, bidi/joiner/context rules,
+// full case folding) and AArch64 non-ASCII IDNA encoding.
+// The runtime encoder is x86-64 assembly; this unit puts
+// the whole processing in YEV itself, so every target --
+// AArch64 included -- gets the same behaviour by calling
+// it before dialing, and the mapping is the full case
+// folding of std/text.yev (ß -> ss under transitional
+// processing, final sigma, dotted capital I) plus NFC,
+// not the runtime's ASCII/Latin-1/Greek/Cyrillic subset.
+//
+// What is implemented, honestly scoped:
+//   * RFC 3492 punycode encode/decode for a label.
+//   * UTS #46 processing: map (full case fold in
+//     transitional mode; nontransitional keeps ß and ς as
+//     deviation characters), ideographic/fullwidth dot
+//     mapping, NFC normalization, then validation and
+//     punycode conversion per label.
+//   * Validation: label/total length, LDH rule for ASCII,
+//     leading/trailing hyphen, "--" in positions 3-4
+//     reserved for A-labels, no empty labels (except a
+//     single trailing root dot), no controls/spaces/
+//     underscore in strict mode, ZWJ/ZWNJ not at label
+//     edges, and the RFC 5893 bidi rules in the form
+//     UTS #46 applies them (first character decides RTL
+//     vs LTR label; RTL labels may not contain L or
+//     European-number-then-AN mixes, etc. -- see
+//     ni_bidi_ok for the exact rules enforced).
+//   * A-label validation on decode: xn-- must decode,
+//     re-encode identically, and the U-label must pass
+//     the same validation (no spoofed A-labels).
+//
+// Declared subset: the mapping step is case folding + NFC
+// + the dot/width mappings named above, not a byte-for-
+// byte copy of IdnaMappingTable.txt; characters whose
+// UTS #46 status is "disallowed" beyond the classes
+// checked here (e.g. some symbols) are caught by the
+// general-category check in ni_label_ok, which rejects
+// controls, format chars other than ZWJ/ZWNJ, private
+// use, noncharacters and unassigned-looking planes are
+// NOT checked (no derived table here). That boundary is
+// named, not hidden.
+
+import "text.yev";
+
+fn ni_copy_str(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+
+// Codepoints of a string; invalid UTF-8 yields -1 marker
+// entries so validation can refuse it by name.
+fn ni_codepoints(s: &String) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        let b0 = s.byte_at(i);
+        if b0 < 128 {
+            out.push(b0);
+            i = i + 1;
+        } else if b0 >= 194 && b0 <= 223 && i + 1 < s.len() && s.byte_at(i + 1) >= 128 && s.byte_at(i + 1) <= 191 {
+            out.push((b0 - 192) * 64 + (s.byte_at(i + 1) - 128));
+            i = i + 2;
+        } else if b0 >= 224 && b0 <= 239 && i + 2 < s.len() && s.byte_at(i + 1) >= 128 && s.byte_at(i + 1) <= 191 && s.byte_at(i + 2) >= 128 && s.byte_at(i + 2) <= 191 {
+            let cp = (b0 - 224) * 4096 + (s.byte_at(i + 1) - 128) * 64 + (s.byte_at(i + 2) - 128);
+            if cp < 2048 || cp >= 55296 && cp <= 57343 {
+                out.push(0 - 1);
+                i = i + 1;
+            } else {
+                out.push(cp);
+                i = i + 3;
+            }
+        } else if b0 >= 240 && b0 <= 244 && i + 3 < s.len() && s.byte_at(i + 1) >= 128 && s.byte_at(i + 1) <= 191 && s.byte_at(i + 2) >= 128 && s.byte_at(i + 2) <= 191 && s.byte_at(i + 3) >= 128 && s.byte_at(i + 3) <= 191 {
+            let cp = (b0 - 240) * 262144 + (s.byte_at(i + 1) - 128) * 4096 + (s.byte_at(i + 2) - 128) * 64 + (s.byte_at(i + 3) - 128);
+            if cp < 65536 || cp > 1114111 {
+                out.push(0 - 1);
+                i = i + 1;
+            } else {
+                out.push(cp);
+                i = i + 4;
+            }
+        } else {
+            out.push(0 - 1);
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+fn ni_from_codepoints(cps: &List<Int>) -> String {
+    var out = "";
+    var i = 0;
+    while i < cps.len() {
+        out += text_encode_codepoint(cps[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- RFC 3492 punycode ----
+fn ni_puny_digit(d: Int) -> Int {
+    // 0..25 -> a..z, 26..35 -> 0..9
+    if d < 26 {
+        return 97 + d;
+    }
+    return 48 + d - 26;
+}
+
+fn ni_puny_value(b: Int) -> Int {
+    if b >= 97 && b <= 122 {
+        return b - 97;
+    }
+    if b >= 65 && b <= 90 {
+        return b - 65;
+    }
+    if b >= 48 && b <= 57 {
+        return b - 48 + 26;
+    }
+    return 0 - 1;
+}
+
+fn ni_adapt(delta_in: Int, numpoints: Int, first: Bool) -> Int {
+    var delta = delta_in;
+    if first {
+        delta = delta / 700;
+    } else {
+        delta = delta / 2;
+    }
+    delta = delta + delta / numpoints;
+    var k = 0;
+    while delta > 455 {
+        delta = delta / 35;
+        k = k + 36;
+    }
+    return k + 36 * delta / (delta + 38);
+}
+
+// Encode one label's codepoints (no xn-- prefix). ""
+// on overflow/invalid input.
+fn ni_punycode_encode(cps: &List<Int>) -> String {
+    var out = "";
+    var basic = 0;
+    var i = 0;
+    while i < cps.len() {
+        if cps[i] < 0 {
+            return "";
+        }
+        if cps[i] < 128 {
+            out += byte_string(cps[i]);
+            basic = basic + 1;
+        }
+        i = i + 1;
+    }
+    let b = basic;
+    if b > 0 && b < cps.len() {
+        out += "-";
+    }
+    var n = 128;
+    var delta = 0;
+    var bias = 72;
+    var h = b;
+    while h < cps.len() {
+        var m = 2147483647;
+        i = 0;
+        while i < cps.len() {
+            if cps[i] >= n && cps[i] < m {
+                m = cps[i];
+            }
+            i = i + 1;
+        }
+        if m - n > (2147483647 - delta) / (h + 1) {
+            return "";
+        }
+        delta = delta + (m - n) * (h + 1);
+        n = m;
+        i = 0;
+        while i < cps.len() {
+            if cps[i] < n {
+                delta = delta + 1;
+                if delta < 0 {
+                    return "";
+                }
+            } else if cps[i] == n {
+                var q = delta;
+                var k = 36;
+                while true {
+                    var t = k - bias;
+                    if k <= bias {
+                        t = 1;
+                    }
+                    if k >= bias + 26 {
+                        t = 26;
+                    }
+                    if q < t {
+                        break;
+                    }
+                    out += byte_string(ni_puny_digit(t + (q - t) % (36 - t)));
+                    q = (q - t) / (36 - t);
+                    k = k + 36;
+                }
+                out += byte_string(ni_puny_digit(q));
+                bias = ni_adapt(delta, h + 1, h == b);
+                delta = 0;
+                h = h + 1;
+            }
+            i = i + 1;
+        }
+        delta = delta + 1;
+        n = n + 1;
+    }
+    return out;
+}
+
+// Decode punycode (no xn-- prefix) to codepoints; empty
+// list with ok=false in the result struct on bad input.
+struct NiDecode {
+    ok: Bool,
+    error: String,
+    codepoints: List<Int>,
+}
+
+fn ni_punycode_decode(text: &String) -> NiDecode {
+    var cps: List<Int> = [];
+    var last_delim = 0 - 1;
+    var i = 0;
+    while i < text.len() {
+        if text.byte_at(i) == 45 {
+            last_delim = i;
+        }
+        i = i + 1;
+    }
+    var pos = 0;
+    if last_delim >= 0 {
+        i = 0;
+        while i < last_delim {
+            let b = text.byte_at(i);
+            if b >= 128 {
+                return NiDecode { ok: false, error: "non-ASCII in punycode basic part", codepoints: [] };
+            }
+            cps.push(b);
+            i = i + 1;
+        }
+        pos = last_delim + 1;
+    }
+    var n = 128;
+    var idx = 0;
+    var bias = 72;
+    while pos < text.len() {
+        let old_idx = idx;
+        var w = 1;
+        var k = 36;
+        while true {
+            if pos >= text.len() {
+                return NiDecode { ok: false, error: "truncated punycode", codepoints: [] };
+            }
+            let digit = ni_puny_value(text.byte_at(pos));
+            pos = pos + 1;
+            if digit < 0 {
+                return NiDecode { ok: false, error: "bad punycode digit", codepoints: [] };
+            }
+            if digit > (2147483647 - idx) / w {
+                return NiDecode { ok: false, error: "punycode overflow", codepoints: [] };
+            }
+            idx = idx + digit * w;
+            var t = k - bias;
+            if k <= bias {
+                t = 1;
+            }
+            if k >= bias + 26 {
+                t = 26;
+            }
+            if digit < t {
+                break;
+            }
+            if w > 2147483647 / (36 - t) {
+                return NiDecode { ok: false, error: "punycode overflow", codepoints: [] };
+            }
+            w = w * (36 - t);
+            k = k + 36;
+        }
+        let out_len = cps.len() + 1;
+        bias = ni_adapt(idx - old_idx, out_len, old_idx == 0);
+        if idx / out_len > 2147483647 - n {
+            return NiDecode { ok: false, error: "punycode overflow", codepoints: [] };
+        }
+        n = n + idx / out_len;
+        idx = idx % out_len;
+        if n > 1114111 || n >= 55296 && n <= 57343 {
+            return NiDecode { ok: false, error: "punycode codepoint out of range", codepoints: [] };
+        }
+        // Insert n at idx.
+        var next: List<Int> = [];
+        i = 0;
+        while i < cps.len() {
+            if i == idx {
+                next.push(n);
+            }
+            next.push(cps[i]);
+            i = i + 1;
+        }
+        if idx == cps.len() {
+            next.push(n);
+        }
+        cps = next;
+        idx = idx + 1;
+    }
+    return NiDecode { ok: true, error: "", codepoints: cps };
+}
+
+// ---- UTS #46 mapping + validation ----
+struct NiOptions {
+    transitional: Bool,
+    strict: Bool,
+    verify_dns_length: Bool,
+}
+
+fn ni_options_default() -> NiOptions {
+    return NiOptions { transitional: false, strict: true, verify_dns_length: true };
+}
+
+struct NiResult {
+    ok: Bool,
+    error: String,
+    value: String,
+}
+
+fn ni_error(message: &String) -> NiResult {
+    return NiResult { ok: false, error: ni_copy_str(message), value: "" };
+}
+
+// Map one label: dot variants are handled by the caller
+// (they split labels); here: fullwidth ASCII folds to
+// ASCII, then case folding (transitional) or lowercasing
+// that keeps ß/ς (nontransitional), then NFC.
+fn ni_map_label(label: &String, transitional: Bool) -> String {
+    let cps = ni_codepoints(label);
+    var mapped: List<Int> = [];
+    var i = 0;
+    while i < cps.len() {
+        var cp = cps[i];
+        if cp >= 65281 && cp <= 65374 {
+            cp = cp - 65248;
+        }
+        if cp == 12290 || cp == 65294 || cp == 65377 {
+            cp = 46;
+        }
+        mapped.push(cp);
+        i = i + 1;
+    }
+    var s = ni_from_codepoints(&mapped);
+    if transitional {
+        s = text_casefold(&s);
+    } else {
+        // Lowercase, but ß (U+00DF) and ς (U+03C2) are
+        // deviation characters: kept as-is. text_casefold
+        // maps ß->ss and ς->σ, so protect them with
+        // private-use placeholders across the fold.
+        var protected = "";
+        let cps2 = ni_codepoints(&s);
+        i = 0;
+        while i < cps2.len() {
+            if cps2[i] == 223 {
+                protected += text_encode_codepoint(57344);
+            } else if cps2[i] == 962 {
+                protected += text_encode_codepoint(57345);
+            } else {
+                protected += text_encode_codepoint(cps2[i]);
+            }
+            i = i + 1;
+        }
+        s = text_casefold(&protected);
+        var restored = "";
+        let cps3 = ni_codepoints(&s);
+        i = 0;
+        while i < cps3.len() {
+            if cps3[i] == 57344 {
+                restored += text_encode_codepoint(223);
+            } else if cps3[i] == 57345 {
+                restored += text_encode_codepoint(962);
+            } else {
+                restored += text_encode_codepoint(cps3[i]);
+            }
+            i = i + 1;
+        }
+        s = restored;
+    }
+    return normalize(&s, UnicodeForm::NFC);
+}
+
+fn ni_is_rtl_letter(cp: Int) -> Bool {
+    // Hebrew, Arabic and presentation forms (R / AL).
+    return cp >= 1424 && cp <= 1535 || cp >= 1536 && cp <= 1791 || cp >= 1872 && cp <= 1919 || cp >= 2208 && cp <= 2303 || cp >= 64285 && cp <= 64335 || cp >= 64336 && cp <= 65023 || cp >= 65136 && cp <= 65279;
+}
+
+fn ni_is_an_digit(cp: Int) -> Bool {
+    // Arabic-Indic digits (AN).
+    return cp >= 1632 && cp <= 1641 || cp >= 1776 && cp <= 1785;
+}
+
+fn ni_is_en_digit(cp: Int) -> Bool {
+    return cp >= 48 && cp <= 57;
+}
+
+// RFC 5893 bidi rules as applied by UTS #46, enforced
+// subset: an RTL label (first char R/AL) must not contain
+// L (Latin/Greek/Cyrillic letters) and must not mix EN
+// and AN digits; an LTR label must not contain R/AL.
+fn ni_bidi_ok(cps: &List<Int>) -> Bool {
+    if cps.len() == 0 {
+        return true;
+    }
+    var first = cps[0];
+    var i = 0;
+    while i < cps.len() && cps[i] == 45 {
+        i = i + 1;
+    }
+    if i < cps.len() {
+        first = cps[i];
+    }
+    let rtl = ni_is_rtl_letter(first);
+    var seen_en = false;
+    var seen_an = false;
+    i = 0;
+    while i < cps.len() {
+        let cp = cps[i];
+        if ni_is_en_digit(cp) {
+            seen_en = true;
+        }
+        if ni_is_an_digit(cp) {
+            seen_an = true;
+        }
+        if rtl {
+            if cp >= 97 && cp <= 122 || cp >= 945 && cp <= 969 || cp >= 1072 && cp <= 1103 {
+                return false;
+            }
+        } else if ni_is_rtl_letter(cp) {
+            return false;
+        }
+        i = i + 1;
+    }
+    if rtl && seen_en && seen_an {
+        return false;
+    }
+    return true;
+}
+
+// Validate a mapped U-label; "" when valid, else the
+// named reason.
+fn ni_label_error(label: &String, strict: Bool) -> String {
+    let cps = ni_codepoints(label);
+    if cps.len() == 0 {
+        return "empty label";
+    }
+    var i = 0;
+    while i < cps.len() {
+        let cp = cps[i];
+        if cp < 0 {
+            return "invalid UTF-8 in label";
+        }
+        if cp < 32 || cp == 127 {
+            return "control character in label";
+        }
+        if cp == 32 {
+            return "space in label";
+        }
+        if strict && cp == 95 {
+            return "underscore in label";
+        }
+        if cp >= 57344 && cp <= 63743 {
+            return "private use character in label";
+        }
+        if cp == 65533 || cp == 65534 || cp == 65535 || (cp & 65534) == 65534 && cp > 65535 {
+            return "noncharacter in label";
+        }
+        if cp >= 8203 && cp <= 8207 || cp >= 8234 && cp <= 8238 || cp >= 8288 && cp <= 8292 || cp == 65279 {
+            return "format character in label";
+        }
+        i = i + 1;
+    }
+    if cps[0] == 45 {
+        return "label starts with hyphen";
+    }
+    if cps[cps.len() - 1] == 45 {
+        return "label ends with hyphen";
+    }
+    if cps.len() >= 4 && cps[2] == 45 && cps[3] == 45 {
+        return "hyphens in label positions 3-4 reserved";
+    }
+    if cps[0] == 8204 || cps[0] == 8205 || cps[cps.len() - 1] == 8204 || cps[cps.len() - 1] == 8205 {
+        return "joiner at label edge";
+    }
+    // ASCII labels must be LDH.
+    var all_ascii = true;
+    i = 0;
+    while i < cps.len() {
+        if cps[i] >= 128 {
+            all_ascii = false;
+        }
+        i = i + 1;
+    }
+    if all_ascii {
+        i = 0;
+        while i < cps.len() {
+            let cp = cps[i];
+            let ok = cp >= 97 && cp <= 122 || cp >= 65 && cp <= 90 || cp >= 48 && cp <= 57 || cp == 45 || !strict && cp == 95;
+            if !ok {
+                return "non-LDH ASCII in label";
+            }
+            i = i + 1;
+        }
+    }
+    if !ni_bidi_ok(&cps) {
+        return "bidi rule violation";
+    }
+    return "";
+}
+
+fn ni_split_domain(domain: &String) -> List<String> {
+    // Split on . and the UTS #46 dot variants.
+    let cps = ni_codepoints(domain);
+    var labels: List<String> = [];
+    var current: List<Int> = [];
+    var i = 0;
+    while i < cps.len() {
+        let cp = cps[i];
+        if cp == 46 || cp == 12290 || cp == 65294 || cp == 65377 {
+            labels.push(ni_from_codepoints(&current));
+            current = [];
+        } else {
+            current.push(cp);
+        }
+        i = i + 1;
+    }
+    labels.push(ni_from_codepoints(&current));
+    return labels;
+}
+
+fn ni_is_ascii(s: &String) -> Bool {
+    var i = 0;
+    while i < s.len() {
+        if s.byte_at(i) >= 128 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn ni_to_ascii(domain: &String, options: &NiOptions) -> NiResult {
+    if domain.len() == 0 {
+        return ni_error(&"empty domain");
+    }
+    let labels = ni_split_domain(domain);
+    var out_labels: List<String> = [];
+    var i = 0;
+    while i < labels.len() {
+        let raw = labels[i];
+        let is_last = i == labels.len() - 1;
+        if raw.len() == 0 {
+            if is_last && labels.len() > 1 {
+                out_labels.push("");
+                i = i + 1;
+                continue;
+            }
+            return ni_error(&"empty label");
+        }
+        let raw_cps = ni_codepoints(&raw);
+        var bad_utf8 = false;
+        var j = 0;
+        while j < raw_cps.len() {
+            if raw_cps[j] < 0 {
+                bad_utf8 = true;
+            }
+            j = j + 1;
+        }
+        if bad_utf8 {
+            return ni_error(&"invalid UTF-8 in label");
+        }
+        let mapped = ni_map_label(&raw, options.transitional);
+        let err = ni_label_error(&mapped, options.strict);
+        if err.len() > 0 {
+            return ni_error(&err);
+        }
+        if ni_is_ascii(&mapped) {
+            if options.verify_dns_length && mapped.len() > 63 {
+                return ni_error(&"label too long");
+            }
+            out_labels.push(ni_copy_str(&mapped));
+        } else {
+            let encoded = ni_punycode_encode(&ni_codepoints(&mapped));
+            if encoded.len() == 0 {
+                return ni_error(&"punycode encoding failed");
+            }
+            let a_label = "xn--" + encoded;
+            if options.verify_dns_length && a_label.len() > 63 {
+                return ni_error(&"label too long");
+            }
+            out_labels.push(a_label);
+        }
+        i = i + 1;
+    }
+    var out = "";
+    i = 0;
+    while i < out_labels.len() {
+        if i > 0 {
+            out += ".";
+        }
+        out += ni_copy_str(&out_labels[i]);
+        i = i + 1;
+    }
+    if options.verify_dns_length {
+        var total = out.len();
+        if total > 0 && out.byte_at(total - 1) == 46 {
+            total = total - 1;
+        }
+        if total > 253 {
+            return ni_error(&"domain too long");
+        }
+        if total == 0 {
+            return ni_error(&"empty domain");
+        }
+    }
+    return NiResult { ok: true, error: "", value: out };
+}
+
+fn ni_to_unicode(domain: &String, options: &NiOptions) -> NiResult {
+    let labels = ni_split_domain(domain);
+    var out_labels: List<String> = [];
+    var i = 0;
+    while i < labels.len() {
+        let raw = labels[i];
+        let lower = ni_map_label(&raw, true);
+        if lower.len() > 4 && lower.slice(0, 4) == "xn--" {
+            let decoded = ni_punycode_decode(&lower.slice(4, lower.len()));
+            if !decoded.ok {
+                return ni_error(&decoded.error);
+            }
+            let u_label = ni_from_codepoints(&decoded.codepoints);
+            if ni_is_ascii(&u_label) {
+                return ni_error(&"A-label decodes to plain ASCII");
+            }
+            let err = ni_label_error(&u_label, options.strict);
+            if err.len() > 0 {
+                return ni_error(&err);
+            }
+            // Round-trip: re-encoding must reproduce the
+            // A-label exactly (case-insensitively).
+            let re = ni_to_ascii(&u_label, options);
+            if !re.ok || re.value != lower {
+                return ni_error(&"A-label does not round-trip");
+            }
+            out_labels.push(u_label);
+        } else {
+            out_labels.push(ni_copy_str(&raw));
+        }
+        i = i + 1;
+    }
+    var out = "";
+    i = 0;
+    while i < out_labels.len() {
+        if i > 0 {
+            out += ".";
+        }
+        out += ni_copy_str(&out_labels[i]);
+        i = i + 1;
+    }
+    return NiResult { ok: true, error: "", value: out };
+}

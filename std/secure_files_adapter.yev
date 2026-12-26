@@ -1,0 +1,418 @@
+// YEV standard library: secure-storage / files-share
+// platform adapter plans (written in YEV) -- closure
+// stage 11.
+//
+// std/secure_storage.yev and std/files_share.yev are the
+// decision layer (classified (2): complete except device
+// proof). Their named remainder is the platform adapter:
+// Android Keystore / SAF / ShareSheet with FileProvider
+// binary sharing and persistable URI grants, and the iOS
+// Keychain / document picker mapping. This unit is the
+// adapter contract as pure plans the embedder executes --
+// every value the platform call needs, computed and
+// validated here, so the Java/C shim stays mechanical:
+//
+//   * Keystore key generation plan (alias, purposes,
+//     auth binding, validity window, biometric-enrollment
+//     invalidation, StrongBox request with honest fallback
+//     when the device lacks it, unlocked-device-required).
+//   * Key invalidation recovery: wipe + re-enroll, never
+//     a plaintext fallback.
+//   * SAF persistable grants: intent flag masks, take /
+//     release decisions, and the Android persisted-grant
+//     limit (128 per app) LRU eviction plan.
+//   * FileProvider sharing: authority validation, share
+//     path validation (no traversal out of the share
+//     root), content:// URI building with percent
+//     encoding, and share-intent grant flags (read-only
+//     unless the payload is explicitly editable).
+//   * iOS Keychain accessibility mapping from the
+//     SEC_ACCESS_* policy, with iCloud sync refused for
+//     the secrets compartment.
+//
+// The Android side of the FileProvider plan is
+// android/java/com/yev/tasks/YevShareProvider.java.
+// Device proof of all of it remains (2), phone last.
+
+import "secure_storage.yev";
+
+import "files_share.yev";
+
+fn sfa_copy_str(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+
+// ---- Android Keystore key plan ----
+// Auth types mirror KeyProperties.AUTH_BIOMETRIC_STRONG /
+// AUTH_DEVICE_CREDENTIAL bit values.
+const SFA_AUTH_BIOMETRIC_STRONG: Int = 2;
+
+const SFA_AUTH_DEVICE_CREDENTIAL: Int = 1;
+
+struct SfaKeyPlan {
+    ok: Bool,
+    error: String,
+    alias: String,
+    purposes_encrypt_decrypt: Bool,
+    block_mode_gcm: Bool,
+    padding_none: Bool,
+    key_size_bits: Int,
+    user_authentication_required: Bool,
+    auth_validity_seconds: Int,
+    auth_types: Int,
+    invalidated_by_biometric_enrollment: Bool,
+    unlocked_device_required: Bool,
+    strongbox_requested: Bool,
+    strongbox_fallback: Bool,
+}
+
+fn sfa_key_plan_value(p: &SfaKeyPlan) -> SfaKeyPlan {
+    return SfaKeyPlan { ok: p.ok, error: sfa_copy_str(&p.error), alias: sfa_copy_str(&p.alias), purposes_encrypt_decrypt: p.purposes_encrypt_decrypt, block_mode_gcm: p.block_mode_gcm, padding_none: p.padding_none, key_size_bits: p.key_size_bits, user_authentication_required: p.user_authentication_required, auth_validity_seconds: p.auth_validity_seconds, auth_types: p.auth_types, invalidated_by_biometric_enrollment: p.invalidated_by_biometric_enrollment, unlocked_device_required: p.unlocked_device_required, strongbox_requested: p.strongbox_requested, strongbox_fallback: p.strongbox_fallback };
+}
+
+fn sfa_alias_ok(alias: &String) -> Bool {
+    if alias.len() == 0 || alias.len() > 128 {
+        return false;
+    }
+    var i = 0;
+    while i < alias.len() {
+        let b = alias.byte_at(i);
+        let ok = b >= 97 && b <= 122 || b >= 65 && b <= 90 || b >= 48 && b <= 57 || b == 95 || b == 45 || b == 46;
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// access: SEC_ACCESS_*; compartment: SEC_COMPARTMENT_*;
+// api_level / strongbox_available are device facts the
+// embedder probes. Secrets are always auth-bound and
+// invalidated by new biometric enrollment; settings are
+// not (they must survive for the lock screen widget
+// class of uses, and hold no secrets by policy).
+fn sfa_keystore_plan(alias: &String, compartment: Int, access: Int, api_level: Int, strongbox_available: Bool, want_strongbox: Bool) -> SfaKeyPlan {
+    var plan = SfaKeyPlan { ok: false, error: "", alias: sfa_copy_str(alias), purposes_encrypt_decrypt: true, block_mode_gcm: true, padding_none: true, key_size_bits: 256, user_authentication_required: false, auth_validity_seconds: 0, auth_types: 0, invalidated_by_biometric_enrollment: false, unlocked_device_required: false, strongbox_requested: false, strongbox_fallback: false };
+    if !sfa_alias_ok(alias) {
+        plan.error = "bad keystore alias";
+        return sfa_key_plan_value(&plan);
+    }
+    if api_level < 23 {
+        plan.error = "Android Keystore AES needs API 23+";
+        return sfa_key_plan_value(&plan);
+    }
+    if compartment == SEC_COMPARTMENT_SECRETS {
+        plan.user_authentication_required = true;
+        // Per-use auth for secrets: validity 0 means every
+        // use needs a fresh biometric/credential prompt
+        // (CryptoObject-bound), the MOB 7.2 requirement.
+        plan.auth_validity_seconds = 0;
+        plan.auth_types = SFA_AUTH_BIOMETRIC_STRONG | SFA_AUTH_DEVICE_CREDENTIAL;
+        plan.invalidated_by_biometric_enrollment = true;
+    } else if compartment == SEC_COMPARTMENT_FILES {
+        plan.user_authentication_required = true;
+        plan.auth_validity_seconds = 300;
+        plan.auth_types = SFA_AUTH_BIOMETRIC_STRONG | SFA_AUTH_DEVICE_CREDENTIAL;
+        plan.invalidated_by_biometric_enrollment = true;
+    }
+    if access == SEC_ACCESS_WHEN_UNLOCKED {
+        plan.unlocked_device_required = true;
+    }
+    if want_strongbox {
+        if strongbox_available && api_level >= 28 {
+            plan.strongbox_requested = true;
+        } else {
+            // Honest fallback: TEE key, and the caller is
+            // told StrongBox was not used.
+            plan.strongbox_fallback = true;
+        }
+    }
+    plan.ok = true;
+    return sfa_key_plan_value(&plan);
+}
+
+// Recovery when the platform reports the key permanently
+// invalidated (new biometric enrolled, lock screen
+// removed): the compartment is wiped and re-enrolled.
+// There is deliberately no plan that falls back to
+// plaintext or to a non-auth-bound key.
+struct SfaRecovery {
+    wipe_compartment: Bool,
+    reenroll: Bool,
+    plaintext_fallback: Bool,
+    user_message_key: String,
+}
+
+fn sfa_key_invalidated_recovery(compartment: Int) -> SfaRecovery {
+    return SfaRecovery { wipe_compartment: true, reenroll: true, plaintext_fallback: false, user_message_key: if compartment == SEC_COMPARTMENT_SECRETS {
+        "secure_storage.invalidated.secrets"
+    } else {
+        "secure_storage.invalidated.files"
+    } };
+}
+
+// ---- iOS Keychain mapping ----
+// Returns the kSecAttrAccessible value name, or "" with
+// the refusal in `error` via sfa_keychain_error. Sync
+// (iCloud Keychain) is refused for secrets.
+fn sfa_keychain_accessible(access: Int, compartment: Int, synchronizable: Bool) -> String {
+    if synchronizable && compartment == SEC_COMPARTMENT_SECRETS {
+        return "";
+    }
+    if access == SEC_ACCESS_WHEN_UNLOCKED {
+        if synchronizable {
+            return "kSecAttrAccessibleWhenUnlocked";
+        }
+        return "kSecAttrAccessibleWhenUnlockedThisDeviceOnly";
+    }
+    if access == SEC_ACCESS_AFTER_FIRST_UNLOCK {
+        if synchronizable {
+            return "kSecAttrAccessibleAfterFirstUnlock";
+        }
+        return "kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly";
+    }
+    if access == SEC_ACCESS_WHEN_PASSCODE_SET {
+        // Passcode-set implies ThisDeviceOnly on iOS.
+        if synchronizable {
+            return "";
+        }
+        return "kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly";
+    }
+    return "";
+}
+
+// ---- SAF persistable URI grants ----
+// Intent flag values (android.content.Intent).
+const SFA_FLAG_GRANT_READ: Int = 1;
+
+const SFA_FLAG_GRANT_WRITE: Int = 2;
+
+const SFA_FLAG_GRANT_PERSISTABLE: Int = 64;
+
+const SFA_FLAG_GRANT_PREFIX: Int = 128;
+
+const SFA_MAX_PERSISTED_GRANTS: Int = 128;
+
+struct SfaGrantPlan {
+    ok: Bool,
+    error: String,
+    take_flags: Int,
+    release_first: List<String>,
+}
+
+// Decide taking a persistable grant: only the modes the
+// picker actually offered may be taken (taking write
+// when only read was offered throws SecurityException on
+// device -- refused here by name), and when the app is at
+// the 128-grant platform limit the least-recently-used
+// grants are released first.
+fn sfa_grant_plan_value(p: &SfaGrantPlan) -> SfaGrantPlan {
+    var release: List<String> = [];
+    var i = 0;
+    while i < p.release_first.len() {
+        release.push(sfa_copy_str(&p.release_first[i]));
+        i = i + 1;
+    }
+    return SfaGrantPlan { ok: p.ok, error: sfa_copy_str(&p.error), take_flags: p.take_flags, release_first: release };
+}
+
+fn sfa_persistable_grant_plan(want_read: Bool, want_write: Bool, offered_flags: Int, existing_uris: &List<String>, existing_last_used: &List<Int>) -> SfaGrantPlan {
+    var plan = SfaGrantPlan { ok: false, error: "", take_flags: 0, release_first: [] };
+    if (offered_flags & SFA_FLAG_GRANT_PERSISTABLE) == 0 {
+        plan.error = "grant is not persistable";
+        return sfa_grant_plan_value(&plan);
+    }
+    var flags = 0;
+    if want_read {
+        if (offered_flags & SFA_FLAG_GRANT_READ) == 0 {
+            plan.error = "read grant not offered";
+            return sfa_grant_plan_value(&plan);
+        }
+        flags = flags | SFA_FLAG_GRANT_READ;
+    }
+    if want_write {
+        if (offered_flags & SFA_FLAG_GRANT_WRITE) == 0 {
+            plan.error = "write grant not offered";
+            return sfa_grant_plan_value(&plan);
+        }
+        flags = flags | SFA_FLAG_GRANT_WRITE;
+    }
+    if flags == 0 {
+        plan.error = "no grant mode requested";
+        return sfa_grant_plan_value(&plan);
+    }
+    plan.take_flags = flags;
+    var excess = existing_uris.len() - (SFA_MAX_PERSISTED_GRANTS - 1);
+    if excess > 0 {
+        // Release the `excess` least recently used.
+        var order: List<Int> = [];
+        var i = 0;
+        while i < existing_uris.len() {
+            order.push(i);
+            i = i + 1;
+        }
+        var a = 0;
+        while a < order.len() {
+            var b = a + 1;
+            while b < order.len() {
+                if existing_last_used[order[b]] < existing_last_used[order[a]] {
+                    let t = order[a];
+                    order[a] = order[b];
+                    order[b] = t;
+                }
+                b = b + 1;
+            }
+            a = a + 1;
+        }
+        i = 0;
+        while i < excess {
+            plan.release_first.push(sfa_copy_str(&existing_uris[order[i]]));
+            i = i + 1;
+        }
+    }
+    plan.ok = true;
+    return sfa_grant_plan_value(&plan);
+}
+
+// ---- FileProvider binary sharing ----
+fn sfa_authority_ok(authority: &String) -> Bool {
+    // Reverse-DNS style, at least one dot, LDH labels.
+    if authority.len() == 0 || authority.len() > 255 {
+        return false;
+    }
+    var dots = 0;
+    var label_len = 0;
+    var i = 0;
+    while i < authority.len() {
+        let b = authority.byte_at(i);
+        if b == 46 {
+            if label_len == 0 {
+                return false;
+            }
+            dots = dots + 1;
+            label_len = 0;
+        } else if b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 95 {
+            label_len = label_len + 1;
+        } else {
+            return false;
+        }
+        i = i + 1;
+    }
+    return dots >= 1 && label_len > 0;
+}
+
+// A share-relative path must stay inside the share root:
+// relative, no ".." or "." segments, no backslash, no
+// NUL/control, no empty segments, bounded length. This
+// is the same rule YevShareProvider.java enforces again
+// on device (defense in depth at the trust boundary).
+fn sfa_share_path_error(path: &String) -> String {
+    if path.len() == 0 {
+        return "empty share path";
+    }
+    if path.len() > 512 {
+        return "share path too long";
+    }
+    if path.byte_at(0) == 47 {
+        return "share path must be relative";
+    }
+    var seg_start = 0;
+    var i = 0;
+    while i <= path.len() {
+        if i == path.len() || path.byte_at(i) == 47 {
+            let seg = path.slice(seg_start, i);
+            if seg.len() == 0 {
+                return "empty segment in share path";
+            }
+            if seg == ".." || seg == "." {
+                return "traversal segment in share path";
+            }
+            seg_start = i + 1;
+        } else {
+            let b = path.byte_at(i);
+            if b == 92 {
+                return "backslash in share path";
+            }
+            if b < 32 || b == 127 {
+                return "control character in share path";
+            }
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn sfa_percent_encode_segment(segment: &String) -> String {
+    var out = "";
+    let hex = "0123456789ABCDEF";
+    var i = 0;
+    while i < segment.len() {
+        let b = segment.byte_at(i);
+        let unreserved = b >= 97 && b <= 122 || b >= 65 && b <= 90 || b >= 48 && b <= 57 || b == 45 || b == 46 || b == 95 || b == 126;
+        if unreserved {
+            out += segment.slice(i, i + 1);
+        } else {
+            out += "%";
+            out += hex.slice(b / 16, b / 16 + 1);
+            out += hex.slice(b % 16, b % 16 + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+struct SfaSharePlan {
+    ok: Bool,
+    error: String,
+    content_uri: String,
+    grant_flags: Int,
+    needs_clipdata: Bool,
+}
+
+fn sfa_share_plan_value(p: &SfaSharePlan) -> SfaSharePlan {
+    return SfaSharePlan { ok: p.ok, error: sfa_copy_str(&p.error), content_uri: sfa_copy_str(&p.content_uri), grant_flags: p.grant_flags, needs_clipdata: p.needs_clipdata };
+}
+
+// Build the share plan for one file (attachment_count is
+// the whole payload's count: >1 needs ClipData for the
+// grants to reach every URI, an Android platform rule).
+// Write grant is refused unless editable is explicit.
+fn sfa_share_plan(authority: &String, share_path: &String, editable: Bool, attachment_count: Int) -> SfaSharePlan {
+    var plan = SfaSharePlan { ok: false, error: "", content_uri: "", grant_flags: 0, needs_clipdata: false };
+    if !sfa_authority_ok(authority) {
+        plan.error = "bad FileProvider authority";
+        return sfa_share_plan_value(&plan);
+    }
+    let path_error = sfa_share_path_error(share_path);
+    if path_error.len() > 0 {
+        plan.error = path_error;
+        return sfa_share_plan_value(&plan);
+    }
+    var uri = "content://" + sfa_copy_str(authority);
+    var seg_start = 0;
+    var i = 0;
+    while i <= share_path.len() {
+        if i == share_path.len() || share_path.byte_at(i) == 47 {
+            uri += "/";
+            uri += sfa_percent_encode_segment(&share_path.slice(seg_start, i));
+            seg_start = i + 1;
+        }
+        i = i + 1;
+    }
+    plan.content_uri = uri;
+    plan.grant_flags = SFA_FLAG_GRANT_READ;
+    if editable {
+        plan.grant_flags = plan.grant_flags | SFA_FLAG_GRANT_WRITE;
+    }
+    plan.needs_clipdata = attachment_count > 1;
+    plan.ok = true;
+    return sfa_share_plan_value(&plan);
+}
+
+// MIME for a share path by extension, via the files_share
+// table; unknown extensions are octet-stream, never a
+// guessed executable type.
+fn sfa_share_mime(share_path: &String) -> String {
+    return fsh_mime_for_name(share_path);
+}

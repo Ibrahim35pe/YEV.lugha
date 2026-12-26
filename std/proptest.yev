@@ -17,8 +17,10 @@
 // boundary bugs fail fast and deterministically. The same
 // seed always generates the same sequence; a failure report
 // carries seed + case index, and prop_replay_* regenerates
-// the exact original failing input. There is no stateful/
-// model-based testing, no coverage guidance and no test
+// the exact original failing input. Stage 7 adds
+// stateful/model-based testing, a failure database and
+// bucket-coverage-guided corpus feedback (value buckets,
+// not instrumented code coverage). There is still no test
 // discovery: a property is code that calls a runner and
 // records the result (prop_assert into a testkit suite).
 import "testkit.yev";
@@ -802,4 +804,316 @@ fn prop_replay_string(seed: Int, case_index: Int, alphabet: &String, max_len: In
         i = i + 1;
     }
     return value;
+}
+
+// ---- Stage-7 proptest remainders ----
+//
+// Stateful/model-based testing, a failure database,
+// bucket-coverage-guided corpus feedback, structured
+// record shrinking, and replay helpers for pair/float/
+// bool. Coverage here is value-bucket feedback (which
+// input buckets were hit), not instrumented code
+// coverage; test discovery in `yevc test` remains a
+// named gap (docs/closure-stage7.md).
+
+// Stateful: commands are Ints in [0, command_kinds); the
+// model step maps (state, command) -> new state and the
+// invariant must hold after every step. Shrinking removes
+// command chunks, then simplifies each command toward 0.
+struct PropStateful {
+    step: fn(Int, Int) -> Int,
+    invariant: fn(Int) -> Bool,
+}
+
+fn prop_stateful_fails(model: &PropStateful, initial: Int, commands: &List<Int>) -> Bool {
+    var state = initial;
+    if !model.invariant(state) {
+        return true;
+    }
+    var i = 0;
+    while i < commands.len() {
+        state = model.step(state, commands[i]);
+        if !model.invariant(state) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn prop_commands_text(commands: &List<Int>) -> String {
+    var out = "[";
+    var i = 0;
+    while i < commands.len() {
+        if i > 0 {
+            out = out + ", ";
+        }
+        out = out + to_string(commands[i]);
+        i = i + 1;
+    }
+    return out + "]";
+}
+
+fn prop_shrink_commands(model: &PropStateful, initial: Int, commands: &List<Int>, max_steps: Int) -> List<Int> {
+    var current = prop_copy_list(commands);
+    var steps = 0;
+    var chunk = current.len() / 2;
+    while chunk >= 1 && steps < max_steps {
+        var i = 0;
+        var removed = false;
+        while i + chunk <= current.len() && steps < max_steps {
+            var candidate: List<Int> = [];
+            var j = 0;
+            while j < current.len() {
+                if j < i || j >= i + chunk {
+                    candidate.push(current[j]);
+                }
+                j = j + 1;
+            }
+            steps = steps + 1;
+            if prop_stateful_fails(model, initial, &candidate) {
+                current = candidate;
+                removed = true;
+            } else {
+                i = i + chunk;
+            }
+        }
+        if !removed {
+            chunk = chunk / 2;
+        }
+    }
+    var i = 0;
+    while i < current.len() && steps < max_steps {
+        var value = current[i];
+        while value > 0 && steps < max_steps {
+            var candidate = prop_copy_list(&current);
+            candidate[i] = value / 2;
+            steps = steps + 1;
+            if prop_stateful_fails(model, initial, &candidate) {
+                current = candidate;
+                value = value / 2;
+            } else {
+                value = 0;
+            }
+        }
+        i = i + 1;
+    }
+    return current;
+}
+
+fn prop_run_stateful(name: &String, cfg: &PropConfig, initial: Int, command_kinds: Int, max_commands: Int, model: &PropStateful) -> PropResult {
+    var rng = testkit_rng_new(cfg.seed);
+    var case_index = 0;
+    while case_index < cfg.cases {
+        let length = testkit_rng_range(&mut rng, 0, max_commands + 1);
+        var commands: List<Int> = [];
+        var i = 0;
+        while i < length {
+            commands.push(testkit_rng_range(&mut rng, 0, command_kinds));
+            i = i + 1;
+        }
+        if prop_stateful_fails(model, initial, &commands) {
+            let shrunk = prop_shrink_commands(model, initial, &commands, cfg.max_shrink_steps);
+            return prop_fail_result(name, cfg, case_index + 1, 0, case_index, prop_commands_text(&commands), prop_commands_text(&shrunk), 0, "seed=" + to_string(cfg.seed) + " case=" + to_string(case_index));
+        }
+        case_index = case_index + 1;
+    }
+    return prop_pass_result(name, cfg, cfg.cases, 0);
+}
+
+// Failure database: one line per failure,
+// name|seed|case|counterexample (counterexample text must
+// not contain '|' or newline; runners here never emit
+// them). Saved failures replay first on the next run.
+struct PropFailure {
+    name: String,
+    seed: Int,
+    failure_case: Int,
+    counterexample: String,
+}
+
+fn prop_failure_db_save(path: &String, result: &PropResult) -> Bool {
+    if result.passed || result.gave_up {
+        return false;
+    }
+    var existing = "";
+    match read_file(path) {
+        Ok(text) => {
+            existing = text;
+        },
+        Err(e) => {
+            existing = "";
+        },
+    };
+    let line = result.name + "|" + to_string(result.seed) + "|" + to_string(result.failure_case) + "|" + result.counterexample + "\n";
+    return write_file(path, &(existing + line));
+}
+
+fn prop_parse_int_text(s: &String) -> Int {
+    var value = 0;
+    var sign = 1;
+    var i = 0;
+    if s.len() > 0 && s.byte_at(0) == 45 {
+        sign = 0 - 1;
+        i = 1;
+    }
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b < 48 || b > 57 {
+            return 0;
+        }
+        value = value * 10 + b - 48;
+        i = i + 1;
+    }
+    return sign * value;
+}
+
+fn prop_failure_db_load(path: &String) -> List<PropFailure> {
+    var out: List<PropFailure> = [];
+    var text = "";
+    match read_file(path) {
+        Ok(content) => {
+            text = content;
+        },
+        Err(e) => {
+            return [];
+        },
+    };
+    var start = 0;
+    var i = 0;
+    while i <= text.len() {
+        if i == text.len() || text.byte_at(i) == 10 {
+            if i > start {
+                let line = text.slice(start, i);
+                var fields: List<String> = [];
+                var fstart = 0;
+                var j = 0;
+                while j <= line.len() {
+                    if j == line.len() || line.byte_at(j) == 124 {
+                        fields.push(line.slice(fstart, j));
+                        fstart = j + 1;
+                    }
+                    j = j + 1;
+                }
+                if fields.len() == 4 {
+                    out.push(PropFailure { name: fields[0].slice(0, fields[0].len()), seed: prop_parse_int_text(&fields[1]), failure_case: prop_parse_int_text(&fields[2]), counterexample: fields[3].slice(0, fields[3].len()) });
+                }
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// Bucket-coverage-guided run: inputs hitting a new value
+// bucket join the corpus; later cases mutate corpus
+// entries. Returns the result; corpus size/buckets are
+// reported through the replay field on pass.
+fn prop_run_int_guided(name: &String, cfg: &PropConfig, lo: Int, hi: Int, buckets: Int, pred: &PropPredInt) -> PropResult {
+    var rng = testkit_rng_new(cfg.seed);
+    var seen: List<Bool> = [];
+    var b = 0;
+    while b < buckets {
+        seen.push(false);
+        b = b + 1;
+    }
+    var corpus: List<Int> = [];
+    var covered = 0;
+    var case_index = 0;
+    while case_index < cfg.cases {
+        var value = 0;
+        if corpus.len() > 0 && case_index % 2 == 1 {
+            let base = corpus[testkit_rng_range(&mut rng, 0, corpus.len())];
+            value = base + testkit_rng_range(&mut rng, 0 - 8, 9);
+            if value < lo {
+                value = lo;
+            }
+            if value >= hi {
+                value = hi - 1;
+            }
+        } else {
+            value = testkit_rng_range(&mut rng, lo, hi);
+        }
+        let span = hi - lo;
+        var bucket = 0;
+        if span > 0 {
+            bucket = (value - lo) * buckets / span;
+            if bucket >= buckets {
+                bucket = buckets - 1;
+            }
+        }
+        if !seen[bucket] {
+            seen[bucket] = true;
+            covered = covered + 1;
+            corpus.push(value);
+        }
+        if !pred.p(value) {
+            var shrunk = value;
+            var steps = 0;
+            while steps < cfg.max_shrink_steps {
+                var candidate = lo + (shrunk - lo) / 2;
+                if candidate == shrunk {
+                    candidate = shrunk - 1;
+                }
+                if candidate < lo {
+                    break;
+                }
+                steps = steps + 1;
+                if !pred.p(candidate) {
+                    shrunk = candidate;
+                } else {
+                    break;
+                }
+            }
+            return prop_fail_result(name, cfg, case_index + 1, 0, case_index, to_string(value), to_string(shrunk), steps, "seed=" + to_string(cfg.seed) + " case=" + to_string(case_index) + " buckets=" + to_string(covered) + "/" + to_string(buckets));
+        }
+        case_index = case_index + 1;
+    }
+    var result = prop_pass_result(name, cfg, cfg.cases, 0);
+    result.replay = "buckets=" + to_string(covered) + "/" + to_string(buckets) + " corpus=" + to_string(corpus.len());
+    return result;
+}
+
+// Structured record: fixed field ranges, shrink each
+// field toward its low bound while the predicate fails.
+struct PropPredRecord {
+    p: fn(&List<Int>) -> Bool,
+}
+
+fn prop_run_record(name: &String, cfg: &PropConfig, lows: &List<Int>, highs: &List<Int>, pred: &PropPredRecord) -> PropResult {
+    var rng = testkit_rng_new(cfg.seed);
+    var case_index = 0;
+    while case_index < cfg.cases {
+        var fields: List<Int> = [];
+        var i = 0;
+        while i < lows.len() {
+            fields.push(testkit_rng_range(&mut rng, lows[i], highs[i]));
+            i = i + 1;
+        }
+        if !pred.p(&fields) {
+            var current = prop_copy_list(&fields);
+            var steps = 0;
+            var f = 0;
+            while f < current.len() && steps < cfg.max_shrink_steps {
+                while current[f] > lows[f] && steps < cfg.max_shrink_steps {
+                    var candidate = prop_copy_list(&current);
+                    candidate[f] = lows[f] + (current[f] - lows[f]) / 2;
+                    if candidate[f] == current[f] {
+                        candidate[f] = current[f] - 1;
+                    }
+                    steps = steps + 1;
+                    if !pred.p(&candidate) {
+                        current = candidate;
+                    } else {
+                        break;
+                    }
+                }
+                f = f + 1;
+            }
+            return prop_fail_result(name, cfg, case_index + 1, 0, case_index, prop_commands_text(&fields), prop_commands_text(&current), steps, "seed=" + to_string(cfg.seed) + " case=" + to_string(case_index));
+        }
+        case_index = case_index + 1;
+    }
+    return prop_pass_result(name, cfg, cfg.cases, 0);
 }

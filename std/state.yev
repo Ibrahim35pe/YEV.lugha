@@ -22,10 +22,16 @@
 // effect reads b and c) the effect runs once per change and always
 // sees b and c from the same generation: no glitches.
 //
-// Values are Int (Bool rides as 0/1 via state_get_bool /
-// state_set_bool). A heterogeneous graph cannot be typed with one
-// generic parameter, so Int is the cell type; richer state is
-// modelled as several signals, exactly like fields of a struct.
+// Values are typed per node: Int (Bool rides as 0/1 via
+// state_get_bool / state_set_bool), Float and String cells live
+// in the same graph (closure pass, docs/closure-stateanim.md),
+// so a String computed can read an Int signal -- the spec's
+// `computed title: String = "Count: {count}"` -- and one effect
+// can observe all three. Reading a node through the wrong typed
+// accessor gives that type's zero and records no dependency;
+// writing through the wrong accessor returns false. Float
+// equality for the cutoff is `a == b` or both NaN (so NaN -> NaN
+// is a no-op and -0.0 == 0.0); String equality is by content.
 // There is no global graph: each StateGraph is an explicit value,
 // so independent graphs never interfere. Single-threaded: a graph
 // must not be mutated from two threads at once (channels in the
@@ -48,6 +54,15 @@ const STATE_SIGNAL: Int = 0;
 const STATE_COMPUTED: Int = 1;
 const STATE_EFFECT: Int = 2;
 const STATE_DISPOSED: Int = 3;
+const STATE_VALUE_INT: Int = 0;
+const STATE_VALUE_FLOAT: Int = 1;
+const STATE_VALUE_STRING: Int = 2;
+
+// Float values ride in a struct cell, not a bare List<Float>
+// (the same convention as AnimKeyframe in std/animation.yev).
+struct StateFloatCell {
+    value: Float
+}
 
 struct StateGraph {
     kinds: List<Int>,
@@ -72,7 +87,12 @@ struct StateGraph {
     runs: List<Int>,
     cleanups: List<List<fn(&mut StateGraph) -> Int>>,
     flush_limit: Int,
-    flush_errors: Int
+    flush_errors: Int,
+    value_kinds: List<Int>,
+    float_values: List<StateFloatCell>,
+    string_values: List<String>,
+    float_fns: List<fn(&mut StateGraph) -> Float>,
+    string_fns: List<fn(&mut StateGraph) -> String>
 }
 
 fn state_new() -> StateGraph {
@@ -99,11 +119,25 @@ fn state_new() -> StateGraph {
         runs: [],
         cleanups: [],
         flush_limit: 10000,
-        flush_errors: 0
+        flush_errors: 0,
+        value_kinds: [],
+        float_values: [],
+        string_values: [],
+        float_fns: [],
+        string_fns: []
     };
 }
 fn state_dummy_fn(g: &mut StateGraph) -> Int {
     return 0;
+}
+fn state_dummy_float_fn(g: &mut StateGraph) -> Float {
+    return 0.0;
+}
+fn state_dummy_string_fn(g: &mut StateGraph) -> String {
+    return "";
+}
+fn state_float_equal(a: Float, b: Float) -> Bool {
+    return a == b || (a != a && b != b);
 }
 fn state_add_node(g: &mut StateGraph, kind: Int, initial: Int,
                   f: fn(&mut StateGraph) -> Int) -> Int {
@@ -127,6 +161,11 @@ fn state_add_node(g: &mut StateGraph, kind: Int, initial: Int,
     g.runs.push(0);
     var no_cleanups: List<fn(&mut StateGraph) -> Int> = [];
     g.cleanups.push(no_cleanups);
+    g.value_kinds.push(STATE_VALUE_INT);
+    g.float_values.push(StateFloatCell { value: 0.0 });
+    g.string_values.push("");
+    g.float_fns.push(state_dummy_float_fn);
+    g.string_fns.push(state_dummy_string_fn);
     return id;
 }
 // A writable cell holding `initial`.
@@ -249,8 +288,16 @@ fn state_run_observer(g: &mut StateGraph, id: Int) -> Int {
             ci = ci + 1;
         }
     }
+    let kind_at_start = g.kinds[id];
+    let value_kind = g.value_kinds[id];
     let had_value = g.has_value[id];
     let old_value = g.values[id];
+    let old_float = g.float_values[id].value;
+    var old_string = "";
+    if value_kind == STATE_VALUE_STRING {
+        old_string = g.string_values[id].slice(
+            0, g.string_values[id].len());
+    }
     // Detach old edges first; the run re-adds the ones still read.
     var i = 0;
     while i < g.deps[id].len() {
@@ -270,7 +317,16 @@ fn state_run_observer(g: &mut StateGraph, id: Int) -> Int {
     g.collecting.push(fresh);
     var fresh_versions: List<Int> = [];
     g.collecting_versions.push(fresh_versions);
-    let result = g.fns[id](g);
+    var result = 0;
+    var result_float = 0.0;
+    var result_string = "";
+    if value_kind == STATE_VALUE_FLOAT {
+        result_float = g.float_fns[id](g);
+    } else if value_kind == STATE_VALUE_STRING {
+        result_string = g.string_fns[id](g);
+    } else {
+        result = g.fns[id](g);
+    }
     g.observer_stack.pop();
     var empty_collected: List<Int> = [];
     let collected = match g.collecting.pop() {
@@ -283,6 +339,37 @@ fn state_run_observer(g: &mut StateGraph, id: Int) -> Int {
         None => empty_versions,
     };
     g.evaluating[id] = false;
+    if g.kinds[id] == STATE_DISPOSED {
+        // The observer disposed itself (or was disposed) during
+        // its run: do not resurrect dependency edges or retain
+        // cleanups registered after the disposal point -- run
+        // those cleanups now and leave the node detached. The
+        // run still counts.
+        if g.cleanups[id].len() > 0 {
+            var late_cleanups: List<fn(&mut StateGraph) -> Int> = [];
+            while g.cleanups[id].len() > 0 {
+                match g.cleanups[id].remove(0) {
+                    Some(f) => {
+                        late_cleanups.push(f);
+                    },
+                    None => {
+                    },
+                };
+            }
+            var lci = 0;
+            while lci < late_cleanups.len() {
+                late_cleanups[lci](g);
+                lci = lci + 1;
+            }
+        }
+        g.deps[id].clear();
+        g.dep_versions[id].clear();
+        g.runs[id] = g.runs[id] + 1;
+        if kind_at_start == STATE_EFFECT {
+            g.effect_runs[id] = g.effect_runs[id] + 1;
+        }
+        return result;
+    }
     // Install the collected edges (skip self-edges from cycles).
     var j = 0;
     while j < collected.len() {
@@ -296,6 +383,12 @@ fn state_run_observer(g: &mut StateGraph, id: Int) -> Int {
         j = j + 1;
     }
     g.values[id] = result;
+    if value_kind == STATE_VALUE_FLOAT {
+        g.float_values[id].value = result_float;
+    } else if value_kind == STATE_VALUE_STRING {
+        g.string_values[id] = result_string.slice(
+            0, result_string.len());
+    }
     g.has_value[id] = true;
     // Snapshot the versions as read, for the check-state cutoff.
     // A dependency whose version moved after it was read (the
@@ -325,7 +418,15 @@ fn state_run_observer(g: &mut StateGraph, id: Int) -> Int {
     }
     // The version (what downstream observers compare) only moves
     // when the value actually changed: the equality cutoff.
-    if !had_value || result != old_value {
+    var value_changed = !had_value || result != old_value;
+    if value_kind == STATE_VALUE_FLOAT {
+        value_changed = !had_value
+            || !state_float_equal(result_float, old_float);
+    } else if value_kind == STATE_VALUE_STRING {
+        value_changed = !had_value
+            || result_string != &old_string;
+    }
+    if value_changed {
         g.versions[id] = g.versions[id] + 1;
     }
     g.runs[id] = g.runs[id] + 1;
@@ -1086,4 +1187,1534 @@ fn state_history_redo_n(g: &mut StateGraph, h: &mut StateHistory,
         };
     }
     return done;
+}
+
+// --- Closure pass: typed Float/String cells, binding, store,
+// --- snapshot, data sources, events (docs/closure-stateanim.md) ---
+// Spec basis: main spec ch. 19.3 (state / computed / binding /
+// event handlers, update only the affected part, lifecycle
+// tracking), 19.5 (fine-grained updates, no full rebuild), the
+// engine table (reactive state, computed dependencies, selective
+// update); Mobile Extensions 5.2 (screen + app state, local /
+// shared / derived state, data sources, unidirectional data
+// flow, bind state to UI preventing unnecessary updates) and
+// App.saveState (small non-secret restorable state). Device
+// proof (real input components, process-death restore on a
+// phone) is the last stage, as ordered.
+
+fn state_value_kind(g: &StateGraph, id: Int) -> Int {
+    if id < 0 || id >= g.kinds.len() {
+        return 0 - 1;
+    }
+    return g.value_kinds[id];
+}
+// Writing a signal from inside a computed is refused (see
+// state_set); the typed setters share that rule.
+fn state_write_blocked(g: &mut StateGraph) -> Bool {
+    if g.observer_stack.len() > 0 {
+        let top = g.observer_stack[g.observer_stack.len() - 1];
+        if g.kinds[top] == STATE_COMPUTED {
+            g.cycle_errors = g.cycle_errors + 1;
+            return true;
+        }
+    }
+    return false;
+}
+
+fn state_signal_float(g: &mut StateGraph, initial: Float) -> Int {
+    let id = state_add_node(g, STATE_SIGNAL, 0, state_dummy_fn);
+    g.value_kinds[id] = STATE_VALUE_FLOAT;
+    g.float_values[id].value = initial;
+    return id;
+}
+fn state_computed_float(g: &mut StateGraph,
+                        f: fn(&mut StateGraph) -> Float) -> Int {
+    let id = state_add_node(g, STATE_COMPUTED, 0, state_dummy_fn);
+    g.value_kinds[id] = STATE_VALUE_FLOAT;
+    g.float_fns[id] = f;
+    return id;
+}
+// Effect whose kept last-observed value is Float; an ordinary
+// state_effect can also read Float/String nodes.
+fn state_effect_float(g: &mut StateGraph,
+                      f: fn(&mut StateGraph) -> Float) -> Int {
+    let id = state_add_node(g, STATE_EFFECT, 0, state_dummy_fn);
+    g.value_kinds[id] = STATE_VALUE_FLOAT;
+    g.float_fns[id] = f;
+    state_run_observer(g, id);
+    if g.batch_depth == 0 && g.pending_effects.len() > 0 {
+        state_flush(g);
+    }
+    return id;
+}
+fn state_get_float(g: &mut StateGraph, id: Int) -> Float {
+    if !state_valid(g, id)
+        || g.value_kinds[id] != STATE_VALUE_FLOAT {
+        return 0.0;
+    }
+    if g.kinds[id] == STATE_COMPUTED && g.evaluating[id] {
+        g.cycle_errors = g.cycle_errors + 1;
+        state_track(g, id);
+        if g.has_value[id] {
+            return g.float_values[id].value;
+        }
+        return 0.0;
+    }
+    if g.kinds[id] == STATE_COMPUTED && g.stale[id] > 0 {
+        state_refresh(g, id);
+    }
+    state_track(g, id);
+    if g.has_value[id] {
+        return g.float_values[id].value;
+    }
+    return 0.0;
+}
+fn state_peek_float(g: &mut StateGraph, id: Int) -> Float {
+    if !state_valid(g, id)
+        || g.value_kinds[id] != STATE_VALUE_FLOAT {
+        return 0.0;
+    }
+    if g.kinds[id] == STATE_COMPUTED && g.stale[id] > 0
+        && !g.evaluating[id] {
+        state_refresh(g, id);
+    }
+    if g.has_value[id] {
+        return g.float_values[id].value;
+    }
+    return 0.0;
+}
+fn state_set_float(g: &mut StateGraph, id: Int,
+                   value: Float) -> Bool {
+    if !state_valid(g, id) || g.kinds[id] != STATE_SIGNAL
+        || g.value_kinds[id] != STATE_VALUE_FLOAT {
+        return false;
+    }
+    if g.has_value[id]
+        && state_float_equal(g.float_values[id].value, value) {
+        return true;
+    }
+    if state_write_blocked(g) {
+        return false;
+    }
+    g.float_values[id].value = value;
+    g.has_value[id] = true;
+    g.versions[id] = g.versions[id] + 1;
+    state_propagate(g, id);
+    if g.batch_depth == 0 {
+        state_flush(g);
+    }
+    return true;
+}
+fn state_update_float(g: &mut StateGraph, id: Int,
+                      f: fn(Float) -> Float) -> Bool {
+    if !state_valid(g, id) || g.kinds[id] != STATE_SIGNAL
+        || g.value_kinds[id] != STATE_VALUE_FLOAT {
+        return false;
+    }
+    return state_set_float(g, id, f(g.float_values[id].value));
+}
+
+fn state_signal_string(g: &mut StateGraph,
+                       initial: &String) -> Int {
+    let id = state_add_node(g, STATE_SIGNAL, 0, state_dummy_fn);
+    g.value_kinds[id] = STATE_VALUE_STRING;
+    g.string_values[id] = initial.slice(0, initial.len());
+    return id;
+}
+fn state_computed_string(g: &mut StateGraph,
+                         f: fn(&mut StateGraph) -> String) -> Int {
+    let id = state_add_node(g, STATE_COMPUTED, 0, state_dummy_fn);
+    g.value_kinds[id] = STATE_VALUE_STRING;
+    g.string_fns[id] = f;
+    return id;
+}
+fn state_effect_string(g: &mut StateGraph,
+                       f: fn(&mut StateGraph) -> String) -> Int {
+    let id = state_add_node(g, STATE_EFFECT, 0, state_dummy_fn);
+    g.value_kinds[id] = STATE_VALUE_STRING;
+    g.string_fns[id] = f;
+    state_run_observer(g, id);
+    if g.batch_depth == 0 && g.pending_effects.len() > 0 {
+        state_flush(g);
+    }
+    return id;
+}
+fn state_get_string(g: &mut StateGraph, id: Int) -> String {
+    if !state_valid(g, id)
+        || g.value_kinds[id] != STATE_VALUE_STRING {
+        return "";
+    }
+    if g.kinds[id] == STATE_COMPUTED && g.evaluating[id] {
+        g.cycle_errors = g.cycle_errors + 1;
+        state_track(g, id);
+        if g.has_value[id] {
+            return g.string_values[id].slice(
+                0, g.string_values[id].len());
+        }
+        return "";
+    }
+    if g.kinds[id] == STATE_COMPUTED && g.stale[id] > 0 {
+        state_refresh(g, id);
+    }
+    state_track(g, id);
+    if g.has_value[id] {
+        return g.string_values[id].slice(
+            0, g.string_values[id].len());
+    }
+    return "";
+}
+fn state_peek_string(g: &mut StateGraph, id: Int) -> String {
+    if !state_valid(g, id)
+        || g.value_kinds[id] != STATE_VALUE_STRING {
+        return "";
+    }
+    if g.kinds[id] == STATE_COMPUTED && g.stale[id] > 0
+        && !g.evaluating[id] {
+        state_refresh(g, id);
+    }
+    if g.has_value[id] {
+        return g.string_values[id].slice(
+            0, g.string_values[id].len());
+    }
+    return "";
+}
+fn state_set_string(g: &mut StateGraph, id: Int,
+                    value: &String) -> Bool {
+    if !state_valid(g, id) || g.kinds[id] != STATE_SIGNAL
+        || g.value_kinds[id] != STATE_VALUE_STRING {
+        return false;
+    }
+    if g.has_value[id] && g.string_values[id] == value {
+        return true;
+    }
+    if state_write_blocked(g) {
+        return false;
+    }
+    g.string_values[id] = value.slice(0, value.len());
+    g.has_value[id] = true;
+    g.versions[id] = g.versions[id] + 1;
+    state_propagate(g, id);
+    if g.batch_depth == 0 {
+        state_flush(g);
+    }
+    return true;
+}
+fn state_update_string(g: &mut StateGraph, id: Int,
+                       f: fn(&String) -> String) -> Bool {
+    if !state_valid(g, id) || g.kinds[id] != STATE_SIGNAL
+        || g.value_kinds[id] != STATE_VALUE_STRING {
+        return false;
+    }
+    let next = f(&g.string_values[id]);
+    return state_set_string(g, id, &next);
+}
+
+// Typed watch: f(g, old, new) on actual change only, as
+// state_watch. Returns the backing effect id.
+fn state_watch_float(g: &mut StateGraph, source: Int,
+        f: fn(&mut StateGraph, Float, Float) -> Int) -> Int {
+    var last = state_peek_float(g, source);
+    var first = true;
+    return state_effect(g,
+        |gg: &mut StateGraph| -> Int {
+            let v = state_get_float(gg, source);
+            if first {
+                first = false;
+                last = v;
+                return 0;
+            }
+            if !state_float_equal(v, last) {
+                let old = last;
+                last = v;
+                f(gg, old, v);
+            }
+            return 0;
+        });
+}
+fn state_watch_string(g: &mut StateGraph, source: Int,
+        f: fn(&mut StateGraph, &String, &String) -> Int) -> Int {
+    var last = state_peek_string(g, source);
+    var first = true;
+    return state_effect(g,
+        |gg: &mut StateGraph| -> Int {
+            let v = state_get_string(gg, source);
+            if first {
+                first = false;
+                last = v.slice(0, v.len());
+                return 0;
+            }
+            if v != &last {
+                let old = last.slice(0, last.len());
+                last = v.slice(0, v.len());
+                f(gg, &old, &v);
+            }
+            return 0;
+        });
+}
+// Selectors and one-source maps for the typed cells; the
+// equality cutoff keeps downstream effects from re-running
+// when the derived value does not change.
+fn state_selector_float(g: &mut StateGraph, source: Int,
+                        key: Float) -> Int {
+    return state_computed(g,
+        |gg: &mut StateGraph| -> Int {
+            if state_float_equal(state_get_float(gg, source), key) {
+                return 1;
+            }
+            return 0;
+        });
+}
+fn state_selector_string(g: &mut StateGraph, source: Int,
+                         key: &String) -> Int {
+    var key_copy = key.slice(0, key.len());
+    return state_computed(g,
+        |gg: &mut StateGraph| -> Int {
+            if state_get_string(gg, source) == &key_copy {
+                return 1;
+            }
+            return 0;
+        });
+}
+fn state_map(g: &mut StateGraph, source: Int,
+             f: fn(Int) -> Int) -> Int {
+    return state_computed(g,
+        |gg: &mut StateGraph| -> Int {
+            return f(state_get(gg, source));
+        });
+}
+fn state_map_float(g: &mut StateGraph, source: Int,
+                   f: fn(Float) -> Float) -> Int {
+    return state_computed_float(g,
+        |gg: &mut StateGraph| -> Float {
+            return f(state_get_float(gg, source));
+        });
+}
+fn state_map_string(g: &mut StateGraph, source: Int,
+                    f: fn(&String) -> String) -> Int {
+    return state_computed_string(g,
+        |gg: &mut StateGraph| -> String {
+            let v = state_get_string(gg, source);
+            return f(&v);
+        });
+}
+
+// --- Binding (spec 19.3: binding for input components) ---
+// A binding is one or two backing effects; disposing it
+// detaches the link and leaves both cells with their values.
+// One-way binding copies source -> target (initial sync on
+// creation, then on every actual change). Two-way binding
+// keeps two signals equal; the source wins at creation, then
+// either side may be written -- the equality no-op in the
+// setters is the loop guard, so a write settles in one round.
+struct StateBinding {
+    first: Int,
+    second: Int,
+    active: Bool
+}
+fn state_bind(g: &mut StateGraph, source: Int,
+              target: Int) -> StateBinding {
+    let fx = state_effect(g,
+        |gg: &mut StateGraph| -> Int {
+            let v = state_get(gg, source);
+            state_set(gg, target, v);
+            return v;
+        });
+    return StateBinding { first: fx, second: 0 - 1, active: true };
+}
+fn state_bind_float(g: &mut StateGraph, source: Int,
+                    target: Int) -> StateBinding {
+    let fx = state_effect(g,
+        |gg: &mut StateGraph| -> Int {
+            let v = state_get_float(gg, source);
+            state_set_float(gg, target, v);
+            return 0;
+        });
+    return StateBinding { first: fx, second: 0 - 1, active: true };
+}
+fn state_bind_string(g: &mut StateGraph, source: Int,
+                     target: Int) -> StateBinding {
+    let fx = state_effect(g,
+        |gg: &mut StateGraph| -> Int {
+            let v = state_get_string(gg, source);
+            state_set_string(gg, target, &v);
+            return 0;
+        });
+    return StateBinding { first: fx, second: 0 - 1, active: true };
+}
+fn state_bind_two_way(g: &mut StateGraph, a: Int,
+                      b: Int) -> StateBinding {
+    let forward = state_bind(g, a, b);
+    let backward = state_bind(g, b, a);
+    return StateBinding {
+        first: forward.first, second: backward.first, active: true
+    };
+}
+fn state_bind_two_way_float(g: &mut StateGraph, a: Int,
+                            b: Int) -> StateBinding {
+    let forward = state_bind_float(g, a, b);
+    let backward = state_bind_float(g, b, a);
+    return StateBinding {
+        first: forward.first, second: backward.first, active: true
+    };
+}
+fn state_bind_two_way_string(g: &mut StateGraph, a: Int,
+                             b: Int) -> StateBinding {
+    let forward = state_bind_string(g, a, b);
+    let backward = state_bind_string(g, b, a);
+    return StateBinding {
+        first: forward.first, second: backward.first, active: true
+    };
+}
+fn state_binding_dispose(g: &mut StateGraph,
+                         binding: &mut StateBinding) -> Int {
+    if !binding.active {
+        return 0;
+    }
+    binding.active = false;
+    var disposed = 0;
+    if binding.first >= 0 && state_dispose(g, binding.first) {
+        disposed = disposed + 1;
+    }
+    if binding.second >= 0 && state_dispose(g, binding.second) {
+        disposed = disposed + 1;
+    }
+    return disposed;
+}
+fn state_binding_is_active(binding: &StateBinding) -> Bool {
+    return binding.active;
+}
+
+// Strict text <-> number parsing for input binding. ASCII
+// spaces around the value are trimmed; anything else that is
+// not a plain decimal number is rejected (no "nan"/"inf", no
+// thousands separators, no trailing junk).
+fn state_trim_ascii(s: &String) -> String {
+    var lo = 0;
+    var hi = s.len();
+    while lo < hi && s.byte_at(lo) == 32 {
+        lo = lo + 1;
+    }
+    while hi > lo && s.byte_at(hi - 1) == 32 {
+        hi = hi - 1;
+    }
+    return s.slice(lo, hi);
+}
+fn state_parse_int_text(s_in: &String) -> Option<Int> {
+    let s = state_trim_ascii(s_in);
+    if s.len() == 0 {
+        return Option::None;
+    }
+    var i = 0;
+    var negative = false;
+    if s.byte_at(0) == 45 {
+        negative = true;
+        i = 1;
+    } else if s.byte_at(0) == 43 {
+        i = 1;
+    }
+    if i >= s.len() {
+        return Option::None;
+    }
+    // Accumulate negatively so -9223372036854775808 parses.
+    var acc = 0;
+    while i < s.len() {
+        let c = s.byte_at(i);
+        if c < 48 || c > 57 {
+            return Option::None;
+        }
+        let digit = c - 48;
+        if acc < 0 - 922337203685477580
+            || (acc == 0 - 922337203685477580 && digit > 8) {
+            return Option::None;
+        }
+        acc = acc * 10 - digit;
+        i = i + 1;
+    }
+    if negative {
+        return Option::Some(acc);
+    }
+    if acc == 0 - 9223372036854775807 - 1 {
+        return Option::None;
+    }
+    return Option::Some(0 - acc);
+}
+fn state_parse_float_text(s_in: &String) -> Option<Float> {
+    let s = state_trim_ascii(s_in);
+    if s.len() == 0 {
+        return Option::None;
+    }
+    var i = 0;
+    var negative = false;
+    if s.byte_at(0) == 45 {
+        negative = true;
+        i = 1;
+    } else if s.byte_at(0) == 43 {
+        i = 1;
+    }
+    var mantissa = 0.0;
+    var digits = 0;
+    var frac_digits = 0;
+    var seen_dot = false;
+    while i < s.len() {
+        let c = s.byte_at(i);
+        if c >= 48 && c <= 57 {
+            mantissa = mantissa * 10.0 + toFloat(c - 48);
+            digits = digits + 1;
+            if seen_dot {
+                frac_digits = frac_digits + 1;
+            }
+            i = i + 1;
+        } else if c == 46 && !seen_dot {
+            seen_dot = true;
+            i = i + 1;
+        } else {
+            break;
+        }
+    }
+    if digits == 0 {
+        return Option::None;
+    }
+    var exponent = 0;
+    if i < s.len() && (s.byte_at(i) == 101 || s.byte_at(i) == 69) {
+        i = i + 1;
+        var exp_negative = false;
+        if i < s.len() && s.byte_at(i) == 45 {
+            exp_negative = true;
+            i = i + 1;
+        } else if i < s.len() && s.byte_at(i) == 43 {
+            i = i + 1;
+        }
+        var exp_digits = 0;
+        while i < s.len() {
+            let c = s.byte_at(i);
+            if c < 48 || c > 57 {
+                break;
+            }
+            exponent = exponent * 10 + (c - 48);
+            if exponent > 400 {
+                return Option::None;
+            }
+            exp_digits = exp_digits + 1;
+            i = i + 1;
+        }
+        if exp_digits == 0 {
+            return Option::None;
+        }
+        if exp_negative {
+            exponent = 0 - exponent;
+        }
+    }
+    if i != s.len() {
+        return Option::None;
+    }
+    var scale_exp = exponent - frac_digits;
+    var value = mantissa;
+    while scale_exp > 0 {
+        value = value * 10.0;
+        scale_exp = scale_exp - 1;
+    }
+    while scale_exp < 0 {
+        value = value / 10.0;
+        scale_exp = scale_exp + 1;
+    }
+    if negative {
+        value = 0.0 - value;
+    }
+    return Option::Some(value);
+}
+
+// Text-field binding: a String signal (what the field shows)
+// bound two-way to a numeric signal, with an Int error signal
+// (0 = valid, 1 = invalid text). Typing valid text updates the
+// value; invalid text sets the error and leaves the value
+// untouched. Writing the value rewrites the text canonically,
+// unless the text already parses to that value (so "007" is
+// not clobbered while typing). The value wins at creation.
+struct StateTextBinding {
+    text_id: Int,
+    value_id: Int,
+    error_id: Int,
+    fx_text: Int,
+    fx_value: Int,
+    active: Bool
+}
+fn state_bind_text_int(g: &mut StateGraph, text_id: Int,
+                       value_id: Int,
+                       error_id: Int) -> StateTextBinding {
+    let fx_value = state_effect(g,
+        |gg: &mut StateGraph| -> Int {
+            let v = state_get(gg, value_id);
+            let current = state_peek_string(gg, text_id);
+            var rewrite = true;
+            match state_parse_int_text(&current) {
+                Some(parsed) => {
+                    if parsed == v {
+                        rewrite = false;
+                    }
+                },
+                None => {
+                },
+            };
+            if rewrite {
+                state_set_string(gg, text_id, &to_string(v));
+            }
+            return v;
+        });
+    let fx_text = state_effect(g,
+        |gg: &mut StateGraph| -> Int {
+            let text = state_get_string(gg, text_id);
+            match state_parse_int_text(&text) {
+                Some(parsed) => {
+                    state_set(gg, error_id, 0);
+                    state_set(gg, value_id, parsed);
+                },
+                None => {
+                    state_set(gg, error_id, 1);
+                },
+            };
+            return 0;
+        });
+    return StateTextBinding {
+        text_id: text_id, value_id: value_id, error_id: error_id,
+        fx_text: fx_text, fx_value: fx_value, active: true
+    };
+}
+fn state_bind_text_float(g: &mut StateGraph, text_id: Int,
+                         value_id: Int,
+                         error_id: Int) -> StateTextBinding {
+    let fx_value = state_effect(g,
+        |gg: &mut StateGraph| -> Int {
+            let v = state_get_float(gg, value_id);
+            let current = state_peek_string(gg, text_id);
+            var rewrite = true;
+            match state_parse_float_text(&current) {
+                Some(parsed) => {
+                    if state_float_equal(parsed, v) {
+                        rewrite = false;
+                    }
+                },
+                None => {
+                },
+            };
+            if rewrite {
+                state_set_string(gg, text_id, &to_string(v));
+            }
+            return 0;
+        });
+    let fx_text = state_effect(g,
+        |gg: &mut StateGraph| -> Int {
+            let text = state_get_string(gg, text_id);
+            match state_parse_float_text(&text) {
+                Some(parsed) => {
+                    state_set(gg, error_id, 0);
+                    state_set_float(gg, value_id, parsed);
+                },
+                None => {
+                    state_set(gg, error_id, 1);
+                },
+            };
+            return 0;
+        });
+    return StateTextBinding {
+        text_id: text_id, value_id: value_id, error_id: error_id,
+        fx_text: fx_text, fx_value: fx_value, active: true
+    };
+}
+fn state_text_binding_dispose(g: &mut StateGraph,
+        binding: &mut StateTextBinding) -> Int {
+    if !binding.active {
+        return 0;
+    }
+    binding.active = false;
+    var disposed = 0;
+    if state_dispose(g, binding.fx_text) {
+        disposed = disposed + 1;
+    }
+    if state_dispose(g, binding.fx_value) {
+        disposed = disposed + 1;
+    }
+    return disposed;
+}
+fn state_text_binding_is_valid(g: &mut StateGraph,
+        binding: &StateTextBinding) -> Bool {
+    return state_peek(g, binding.error_id) == 0;
+}
+
+// --- Store: shared app state with unidirectional data flow ---
+// (Mobile 5.2.) A store owns named signals in a graph. The
+// only way to change them is state_store_dispatch: an action
+// goes in, the reducer writes through the store setters, and
+// subscribers (effects/selectors on the named cells) observe
+// the result -- one flush per dispatch, however many cells
+// the reducer touched. Direct store setters outside a
+// dispatch are refused and counted, which is what makes the
+// flow unidirectional rather than a convention. Nested
+// dispatch from inside a reducer is refused the same way.
+// Accepted actions are logged (bounded) for diagnostics and
+// replay; a reducer returning false rejects the action (its
+// writes, if any, still stand -- reducers should validate
+// before writing) and nothing is logged.
+struct StateStore {
+    keys: List<String>,
+    ids: List<Int>,
+    dispatching: Bool,
+    action_log: List<Int>,
+    payload_log: List<Int>,
+    log_limit: Int,
+    dispatch_count: Int,
+    rejected_count: Int
+}
+fn state_store_new(log_limit: Int) -> StateStore {
+    var limit = log_limit;
+    if limit <= 0 {
+        limit = 100;
+    }
+    return StateStore {
+        keys: [], ids: [], dispatching: false,
+        action_log: [], payload_log: [], log_limit: limit,
+        dispatch_count: 0, rejected_count: 0
+    };
+}
+fn state_store_id(store: &StateStore, key: &String) -> Int {
+    var i = 0;
+    while i < store.keys.len() {
+        if store.keys[i] == key {
+            return store.ids[i];
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn state_store_has(store: &StateStore, key: &String) -> Bool {
+    return state_store_id(store, key) >= 0;
+}
+fn state_store_count(store: &StateStore) -> Int {
+    return store.keys.len();
+}
+fn state_store_keys(store: &StateStore) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < store.keys.len() {
+        out.push(store.keys[i].slice(0, store.keys[i].len()));
+        i = i + 1;
+    }
+    return out;
+}
+fn state_store_add_int(g: &mut StateGraph,
+                       store: &mut StateStore, key: &String,
+                       initial: Int) -> Int {
+    if key.len() == 0 || state_store_has(store, key) {
+        return 0 - 1;
+    }
+    let id = state_signal(g, initial);
+    store.keys.push(key.slice(0, key.len()));
+    store.ids.push(id);
+    return id;
+}
+fn state_store_add_float(g: &mut StateGraph,
+                         store: &mut StateStore, key: &String,
+                         initial: Float) -> Int {
+    if key.len() == 0 || state_store_has(store, key) {
+        return 0 - 1;
+    }
+    let id = state_signal_float(g, initial);
+    store.keys.push(key.slice(0, key.len()));
+    store.ids.push(id);
+    return id;
+}
+fn state_store_add_string(g: &mut StateGraph,
+                          store: &mut StateStore, key: &String,
+                          initial: &String) -> Int {
+    if key.len() == 0 || state_store_has(store, key) {
+        return 0 - 1;
+    }
+    let id = state_signal_string(g, initial);
+    store.keys.push(key.slice(0, key.len()));
+    store.ids.push(id);
+    return id;
+}
+fn state_store_get_int(g: &mut StateGraph, store: &StateStore,
+                       key: &String) -> Int {
+    let id = state_store_id(store, key);
+    if id < 0 {
+        return 0;
+    }
+    return state_peek(g, id);
+}
+fn state_store_get_float(g: &mut StateGraph, store: &StateStore,
+                         key: &String) -> Float {
+    let id = state_store_id(store, key);
+    if id < 0 {
+        return 0.0;
+    }
+    return state_peek_float(g, id);
+}
+fn state_store_get_string(g: &mut StateGraph, store: &StateStore,
+                          key: &String) -> String {
+    let id = state_store_id(store, key);
+    if id < 0 {
+        return "";
+    }
+    return state_peek_string(g, id);
+}
+// Reducer-only setters: refused (and counted) outside dispatch.
+fn state_store_set_int(g: &mut StateGraph,
+                       store: &mut StateStore, key: &String,
+                       value: Int) -> Bool {
+    if !store.dispatching {
+        store.rejected_count = store.rejected_count + 1;
+        return false;
+    }
+    let id = state_store_id(store, key);
+    if id < 0 {
+        return false;
+    }
+    return state_set(g, id, value);
+}
+fn state_store_set_float(g: &mut StateGraph,
+                         store: &mut StateStore, key: &String,
+                         value: Float) -> Bool {
+    if !store.dispatching {
+        store.rejected_count = store.rejected_count + 1;
+        return false;
+    }
+    let id = state_store_id(store, key);
+    if id < 0 {
+        return false;
+    }
+    return state_set_float(g, id, value);
+}
+fn state_store_set_string(g: &mut StateGraph,
+                          store: &mut StateStore, key: &String,
+                          value: &String) -> Bool {
+    if !store.dispatching {
+        store.rejected_count = store.rejected_count + 1;
+        return false;
+    }
+    let id = state_store_id(store, key);
+    if id < 0 {
+        return false;
+    }
+    return state_set_string(g, id, value);
+}
+fn state_store_dispatch(g: &mut StateGraph,
+                        store: &mut StateStore, action: Int,
+                        payload: Int,
+                        reducer: fn(&mut StateGraph,
+                                    &mut StateStore,
+                                    Int, Int) -> Bool) -> Bool {
+    if store.dispatching {
+        store.rejected_count = store.rejected_count + 1;
+        return false;
+    }
+    store.dispatching = true;
+    state_batch_begin(g);
+    let accepted = reducer(g, store, action, payload);
+    state_batch_end(g);
+    store.dispatching = false;
+    if !accepted {
+        store.rejected_count = store.rejected_count + 1;
+        return false;
+    }
+    store.dispatch_count = store.dispatch_count + 1;
+    store.action_log.push(action);
+    store.payload_log.push(payload);
+    while store.action_log.len() > store.log_limit {
+        store.action_log.remove(0);
+        store.payload_log.remove(0);
+    }
+    return true;
+}
+fn state_store_dispatch_count(store: &StateStore) -> Int {
+    return store.dispatch_count;
+}
+fn state_store_rejected_count(store: &StateStore) -> Int {
+    return store.rejected_count;
+}
+fn state_store_log_count(store: &StateStore) -> Int {
+    return store.action_log.len();
+}
+fn state_store_log_action(store: &StateStore, index: Int) -> Int {
+    if index < 0 || index >= store.action_log.len() {
+        return 0;
+    }
+    return store.action_log[index];
+}
+fn state_store_log_payload(store: &StateStore, index: Int) -> Int {
+    if index < 0 || index >= store.payload_log.len() {
+        return 0;
+    }
+    return store.payload_log[index];
+}
+fn state_store_clear_log(store: &mut StateStore) -> Unit {
+    store.action_log.clear();
+    store.payload_log.clear();
+}
+// Selector over a named cell: 1 exactly when it equals `key`.
+fn state_store_select_int(g: &mut StateGraph, store: &StateStore,
+                          name: &String, key: Int) -> Int {
+    let id = state_store_id(store, name);
+    if id < 0 {
+        return state_computed(g,
+            |gg: &mut StateGraph| -> Int { return 0; });
+    }
+    return state_selector(g, id, key);
+}
+
+// --- Snapshot: save / restore restorable state ---
+// (Mobile App.saveState + lifecycle restore.) A snapshot
+// captures the live signals of a graph -- computeds and
+// effects are derived and are rebuilt by re-evaluation, not
+// stored. Restore validates everything first (ids still live
+// signals of the same value kind) and applies in one batch,
+// so subscribers see one consistent transition and unchanged
+// values cause no updates. The serialized form is a versioned
+// text format the app persists wherever it likes (yev.io,
+// kv, secure storage for anything sensitive -- saveState is
+// for small non-secret state): Floats are encoded exactly as
+// mantissa * 2^exponent (no decimal rounding), Strings are
+// length-prefixed raw bytes (any content, including newlines
+// and NUL, round-trips).
+struct StateSnapshot {
+    ids: List<Int>,
+    value_kinds: List<Int>,
+    int_values: List<Int>,
+    float_values: List<StateFloatCell>,
+    string_values: List<String>
+}
+fn state_snapshot_new() -> StateSnapshot {
+    return StateSnapshot {
+        ids: [], value_kinds: [], int_values: [],
+        float_values: [], string_values: []
+    };
+}
+fn state_snapshot(g: &mut StateGraph) -> StateSnapshot {
+    var snap = state_snapshot_new();
+    var i = 0;
+    while i < g.kinds.len() {
+        if g.kinds[i] == STATE_SIGNAL {
+            snap.ids.push(i);
+            snap.value_kinds.push(g.value_kinds[i]);
+            snap.int_values.push(g.values[i]);
+            snap.float_values.push(StateFloatCell {
+                value: g.float_values[i].value
+            });
+            snap.string_values.push(g.string_values[i].slice(
+                0, g.string_values[i].len()));
+        }
+        i = i + 1;
+    }
+    return snap;
+}
+fn state_snapshot_count(snap: &StateSnapshot) -> Int {
+    return snap.ids.len();
+}
+fn state_snapshot_restore(g: &mut StateGraph,
+                          snap: &StateSnapshot) -> Bool {
+    var i = 0;
+    while i < snap.ids.len() {
+        let id = snap.ids[i];
+        if !state_valid(g, id) || g.kinds[id] != STATE_SIGNAL
+            || g.value_kinds[id] != snap.value_kinds[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    state_batch_begin(g);
+    var j = 0;
+    while j < snap.ids.len() {
+        let id = snap.ids[j];
+        if snap.value_kinds[j] == STATE_VALUE_FLOAT {
+            state_set_float(g, id, snap.float_values[j].value);
+        } else if snap.value_kinds[j] == STATE_VALUE_STRING {
+            state_set_string(g, id, &snap.string_values[j]);
+        } else {
+            state_set(g, id, snap.int_values[j]);
+        }
+        j = j + 1;
+    }
+    state_batch_end(g);
+    return true;
+}
+// Exact Float <-> (mantissa, exponent): value = mantissa *
+// 2^exponent with |mantissa| in [2^52, 2^53) for nonzero
+// finite values (scaling by powers of two is exact, including
+// subnormals). Zero keeps its sign as mantissa 0 / exponent
+// -1 for -0.0. NaN and infinities are named tokens.
+fn state_float_encode(value: Float) -> String {
+    if value != value {
+        return "nan";
+    }
+    if value > 1.7976931348623157e308 {
+        return "inf";
+    }
+    if value < 0.0 - 1.7976931348623157e308 {
+        return "-inf";
+    }
+    if value == 0.0 {
+        if 1.0 / value < 0.0 {
+            return "0 -1";
+        }
+        return "0 0";
+    }
+    var scaled = value;
+    var exponent = 0;
+    while scaled >= 9007199254740992.0
+        || scaled <= 0.0 - 9007199254740992.0 {
+        scaled = scaled / 2.0;
+        exponent = exponent + 1;
+    }
+    while scaled < 4503599627370496.0
+        && scaled > 0.0 - 4503599627370496.0 {
+        scaled = scaled * 2.0;
+        exponent = exponent - 1;
+    }
+    let mantissa = toInt(scaled);
+    return to_string(mantissa) + " " + to_string(exponent);
+}
+fn state_float_decode(mantissa: Int, exponent: Int) -> Float {
+    if mantissa == 0 {
+        if exponent == 0 - 1 {
+            return (0.0 - 1.0) * 0.0;
+        }
+        return 0.0;
+    }
+    var value = toFloat(mantissa);
+    var e = exponent;
+    while e > 0 {
+        value = value * 2.0;
+        e = e - 1;
+    }
+    while e < 0 {
+        value = value / 2.0;
+        e = e + 1;
+    }
+    return value;
+}
+fn state_snapshot_serialize(snap: &StateSnapshot) -> String {
+    var out = "YEVSTATE1\n";
+    out += &to_string(snap.ids.len());
+    out += "\n";
+    var i = 0;
+    while i < snap.ids.len() {
+        out += &to_string(snap.ids[i]);
+        out += " ";
+        out += &to_string(snap.value_kinds[i]);
+        out += " ";
+        if snap.value_kinds[i] == STATE_VALUE_FLOAT {
+            out += &state_float_encode(snap.float_values[i].value);
+        } else if snap.value_kinds[i] == STATE_VALUE_STRING {
+            out += &to_string(snap.string_values[i].len());
+            out += ":";
+            out += &snap.string_values[i];
+        } else {
+            out += &to_string(snap.int_values[i]);
+        }
+        out += "\n";
+        i = i + 1;
+    }
+    return out;
+}
+struct StateParseCursor {
+    text: String,
+    pos: Int,
+    ok: Bool
+}
+// Note: a failed expect does not poison cursor.ok -- the
+// float parser tries "nan" / "-inf" / "inf" alternatives and
+// only the caller decides whether a mismatch is an error.
+fn state_cursor_expect(cursor: &mut StateParseCursor,
+                       literal: &String) -> Bool {
+    if cursor.pos + literal.len() > cursor.text.len() {
+        return false;
+    }
+    if cursor.text.slice(cursor.pos,
+            cursor.pos + literal.len()) != literal {
+        return false;
+    }
+    cursor.pos = cursor.pos + literal.len();
+    return true;
+}
+fn state_cursor_int(cursor: &mut StateParseCursor) -> Int {
+    var i = cursor.pos;
+    var negative = false;
+    if i < cursor.text.len() && cursor.text.byte_at(i) == 45 {
+        negative = true;
+        i = i + 1;
+    }
+    var digits = 0;
+    var acc = 0;
+    while i < cursor.text.len() {
+        let c = cursor.text.byte_at(i);
+        if c < 48 || c > 57 {
+            break;
+        }
+        let digit = c - 48;
+        if acc < 0 - 922337203685477580
+            || (acc == 0 - 922337203685477580 && digit > 8) {
+            cursor.ok = false;
+            return 0;
+        }
+        acc = acc * 10 - digit;
+        digits = digits + 1;
+        i = i + 1;
+    }
+    if digits == 0 {
+        cursor.ok = false;
+        return 0;
+    }
+    cursor.pos = i;
+    if negative {
+        return acc;
+    }
+    if acc == 0 - 9223372036854775807 - 1 {
+        cursor.ok = false;
+        return 0;
+    }
+    return 0 - acc;
+}
+// Strict parse: wrong magic, truncated or trailing data,
+// duplicate ids and unknown value kinds are all rejected.
+fn state_snapshot_parse(text: &String) -> Option<StateSnapshot> {
+    var cursor = StateParseCursor {
+        text: text.slice(0, text.len()), pos: 0, ok: true
+    };
+    if !state_cursor_expect(&mut cursor, &"YEVSTATE1\n") {
+        return Option::None;
+    }
+    let count = state_cursor_int(&mut cursor);
+    if !cursor.ok || count < 0
+        || !state_cursor_expect(&mut cursor, &"\n") {
+        return Option::None;
+    }
+    var snap = state_snapshot_new();
+    var i = 0;
+    while i < count {
+        let id = state_cursor_int(&mut cursor);
+        if !cursor.ok || id < 0
+            || !state_cursor_expect(&mut cursor, &" ") {
+            return Option::None;
+        }
+        var dup = 0;
+        while dup < snap.ids.len() {
+            if snap.ids[dup] == id {
+                return Option::None;
+            }
+            dup = dup + 1;
+        }
+        let vkind = state_cursor_int(&mut cursor);
+        if !cursor.ok
+            || !state_cursor_expect(&mut cursor, &" ") {
+            return Option::None;
+        }
+        var int_value = 0;
+        var float_value = 0.0;
+        var string_value = "";
+        if vkind == STATE_VALUE_FLOAT {
+            if state_cursor_expect(&mut cursor, &"nan") {
+                float_value = 0.0 / 0.0;
+            } else if state_cursor_expect(&mut cursor, &"-inf") {
+                float_value = 0.0 - 1.0 / 0.0;
+            } else if state_cursor_expect(&mut cursor, &"inf") {
+                float_value = 1.0 / 0.0;
+            } else {
+                let mantissa = state_cursor_int(&mut cursor);
+                if !cursor.ok
+                    || !state_cursor_expect(&mut cursor, &" ") {
+                    return Option::None;
+                }
+                let exponent = state_cursor_int(&mut cursor);
+                if !cursor.ok || exponent < 0 - 1200
+                    || exponent > 1200 {
+                    return Option::None;
+                }
+                float_value = state_float_decode(mantissa, exponent);
+            }
+        } else if vkind == STATE_VALUE_STRING {
+            let len = state_cursor_int(&mut cursor);
+            if !cursor.ok || len < 0
+                || !state_cursor_expect(&mut cursor, &":") {
+                return Option::None;
+            }
+            if cursor.pos + len > cursor.text.len() {
+                return Option::None;
+            }
+            string_value = cursor.text.slice(
+                cursor.pos, cursor.pos + len);
+            cursor.pos = cursor.pos + len;
+        } else if vkind == STATE_VALUE_INT {
+            int_value = state_cursor_int(&mut cursor);
+            if !cursor.ok {
+                return Option::None;
+            }
+        } else {
+            return Option::None;
+        }
+        if !state_cursor_expect(&mut cursor, &"\n") {
+            return Option::None;
+        }
+        snap.ids.push(id);
+        snap.value_kinds.push(vkind);
+        snap.int_values.push(int_value);
+        snap.float_values.push(StateFloatCell { value: float_value });
+        snap.string_values.push(string_value);
+        i = i + 1;
+    }
+    if cursor.pos != cursor.text.len() {
+        return Option::None;
+    }
+    return Option::Some(snap);
+}
+// Named store snapshot: keys instead of node ids, so it
+// survives process death and graph rebuild (the App.saveState
+// shape). Restore is atomic and batched like the graph form,
+// and counts as a dispatch in the store counters.
+fn state_store_snapshot(g: &mut StateGraph,
+                        store: &StateStore) -> String {
+    var out = "YEVSTORE1\n";
+    out += &to_string(store.keys.len());
+    out += "\n";
+    var i = 0;
+    while i < store.keys.len() {
+        let id = store.ids[i];
+        out += &to_string(store.keys[i].len());
+        out += ":";
+        out += &store.keys[i];
+        out += " ";
+        out += &to_string(state_value_kind(g, id));
+        out += " ";
+        if state_value_kind(g, id) == STATE_VALUE_FLOAT {
+            out += &state_float_encode(state_peek_float(g, id));
+        } else if state_value_kind(g, id) == STATE_VALUE_STRING {
+            let v = state_peek_string(g, id);
+            out += &to_string(v.len());
+            out += ":";
+            out += &v;
+        } else {
+            out += &to_string(state_peek(g, id));
+        }
+        out += "\n";
+        i = i + 1;
+    }
+    return out;
+}
+fn state_store_restore(g: &mut StateGraph,
+                       store: &mut StateStore,
+                       text: &String) -> Bool {
+    if store.dispatching {
+        store.rejected_count = store.rejected_count + 1;
+        return false;
+    }
+    var cursor = StateParseCursor {
+        text: text.slice(0, text.len()), pos: 0, ok: true
+    };
+    if !state_cursor_expect(&mut cursor, &"YEVSTORE1\n") {
+        return false;
+    }
+    let count = state_cursor_int(&mut cursor);
+    if !cursor.ok || count < 0
+        || !state_cursor_expect(&mut cursor, &"\n") {
+        return false;
+    }
+    // Parse and validate everything before applying anything.
+    var ids: List<Int> = [];
+    var kinds: List<Int> = [];
+    var int_values: List<Int> = [];
+    var float_values: List<StateFloatCell> = [];
+    var string_values: List<String> = [];
+    var i = 0;
+    while i < count {
+        let key_len = state_cursor_int(&mut cursor);
+        if !cursor.ok || key_len <= 0
+            || !state_cursor_expect(&mut cursor, &":")
+            || cursor.pos + key_len > cursor.text.len() {
+            return false;
+        }
+        let key = cursor.text.slice(
+            cursor.pos, cursor.pos + key_len);
+        cursor.pos = cursor.pos + key_len;
+        if !state_cursor_expect(&mut cursor, &" ") {
+            return false;
+        }
+        let id = state_store_id(store, &key);
+        if id < 0 || state_list_contains(&ids, id) {
+            return false;
+        }
+        let vkind = state_cursor_int(&mut cursor);
+        if !cursor.ok || vkind != state_value_kind(g, id)
+            || !state_cursor_expect(&mut cursor, &" ") {
+            return false;
+        }
+        var int_value = 0;
+        var float_value = 0.0;
+        var string_value = "";
+        if vkind == STATE_VALUE_FLOAT {
+            if state_cursor_expect(&mut cursor, &"nan") {
+                float_value = 0.0 / 0.0;
+            } else if state_cursor_expect(&mut cursor, &"-inf") {
+                float_value = 0.0 - 1.0 / 0.0;
+            } else if state_cursor_expect(&mut cursor, &"inf") {
+                float_value = 1.0 / 0.0;
+            } else {
+                let mantissa = state_cursor_int(&mut cursor);
+                if !cursor.ok
+                    || !state_cursor_expect(&mut cursor, &" ") {
+                    return false;
+                }
+                let exponent = state_cursor_int(&mut cursor);
+                if !cursor.ok || exponent < 0 - 1200
+                    || exponent > 1200 {
+                    return false;
+                }
+                float_value = state_float_decode(mantissa, exponent);
+            }
+        } else if vkind == STATE_VALUE_STRING {
+            let len = state_cursor_int(&mut cursor);
+            if !cursor.ok || len < 0
+                || !state_cursor_expect(&mut cursor, &":")
+                || cursor.pos + len > cursor.text.len() {
+                return false;
+            }
+            string_value = cursor.text.slice(
+                cursor.pos, cursor.pos + len);
+            cursor.pos = cursor.pos + len;
+        } else {
+            int_value = state_cursor_int(&mut cursor);
+            if !cursor.ok {
+                return false;
+            }
+        }
+        if !state_cursor_expect(&mut cursor, &"\n") {
+            return false;
+        }
+        ids.push(id);
+        kinds.push(vkind);
+        int_values.push(int_value);
+        float_values.push(StateFloatCell { value: float_value });
+        string_values.push(string_value);
+        i = i + 1;
+    }
+    if cursor.pos != cursor.text.len() {
+        return false;
+    }
+    store.dispatching = true;
+    state_batch_begin(g);
+    var j = 0;
+    while j < ids.len() {
+        if kinds[j] == STATE_VALUE_FLOAT {
+            state_set_float(g, ids[j], float_values[j].value);
+        } else if kinds[j] == STATE_VALUE_STRING {
+            state_set_string(g, ids[j], &string_values[j]);
+        } else {
+            state_set(g, ids[j], int_values[j]);
+        }
+        j = j + 1;
+    }
+    state_batch_end(g);
+    store.dispatching = false;
+    store.dispatch_count = store.dispatch_count + 1;
+    return true;
+}
+
+// --- Data sources (Mobile 5.2) ---
+// A data source wraps a value signal (any typed cell) with a
+// status signal (idle/loading/ready/error -- the Empty /
+// Loading states of Mobile 5.1) and a String error signal.
+// Each load gets a generation token; a completion carrying a
+// stale token (a newer load started, or the source was reset)
+// is rejected, so out-of-order responses cannot overwrite
+// fresher data.
+const STATE_DATA_IDLE: Int = 0;
+const STATE_DATA_LOADING: Int = 1;
+const STATE_DATA_READY: Int = 2;
+const STATE_DATA_ERROR: Int = 3;
+struct StateDataSource {
+    status_id: Int,
+    value_id: Int,
+    error_id: Int,
+    generation: Int
+}
+fn state_data_source_new(g: &mut StateGraph,
+                         value_id: Int) -> StateDataSource {
+    let status_id = state_signal(g, STATE_DATA_IDLE);
+    let error_id = state_signal_string(g, &"");
+    return StateDataSource {
+        status_id: status_id, value_id: value_id,
+        error_id: error_id, generation: 0
+    };
+}
+fn state_data_begin(g: &mut StateGraph,
+                    ds: &mut StateDataSource) -> Int {
+    ds.generation = ds.generation + 1;
+    state_batch_begin(g);
+    state_set_string(g, ds.error_id, &"");
+    state_set(g, ds.status_id, STATE_DATA_LOADING);
+    state_batch_end(g);
+    return ds.generation;
+}
+fn state_data_token_valid(ds: &StateDataSource,
+                          token: Int) -> Bool {
+    return token == ds.generation && token > 0;
+}
+fn state_data_complete(g: &mut StateGraph,
+                       ds: &mut StateDataSource, token: Int,
+                       value: Int) -> Bool {
+    if !state_data_token_valid(ds, token)
+        || state_value_kind(g, ds.value_id) != STATE_VALUE_INT {
+        return false;
+    }
+    state_batch_begin(g);
+    state_set(g, ds.value_id, value);
+    state_set(g, ds.status_id, STATE_DATA_READY);
+    state_batch_end(g);
+    return true;
+}
+fn state_data_complete_float(g: &mut StateGraph,
+                             ds: &mut StateDataSource,
+                             token: Int, value: Float) -> Bool {
+    if !state_data_token_valid(ds, token)
+        || state_value_kind(g, ds.value_id) != STATE_VALUE_FLOAT {
+        return false;
+    }
+    state_batch_begin(g);
+    state_set_float(g, ds.value_id, value);
+    state_set(g, ds.status_id, STATE_DATA_READY);
+    state_batch_end(g);
+    return true;
+}
+fn state_data_complete_string(g: &mut StateGraph,
+                              ds: &mut StateDataSource,
+                              token: Int,
+                              value: &String) -> Bool {
+    if !state_data_token_valid(ds, token)
+        || state_value_kind(g, ds.value_id) != STATE_VALUE_STRING {
+        return false;
+    }
+    state_batch_begin(g);
+    state_set_string(g, ds.value_id, value);
+    state_set(g, ds.status_id, STATE_DATA_READY);
+    state_batch_end(g);
+    return true;
+}
+fn state_data_fail(g: &mut StateGraph, ds: &mut StateDataSource,
+                   token: Int, message: &String) -> Bool {
+    if !state_data_token_valid(ds, token) {
+        return false;
+    }
+    state_batch_begin(g);
+    state_set_string(g, ds.error_id, message);
+    state_set(g, ds.status_id, STATE_DATA_ERROR);
+    state_batch_end(g);
+    return true;
+}
+// Back to idle; any in-flight completion becomes stale.
+fn state_data_reset(g: &mut StateGraph,
+                    ds: &mut StateDataSource) -> Unit {
+    ds.generation = ds.generation + 1;
+    state_batch_begin(g);
+    state_set_string(g, ds.error_id, &"");
+    state_set(g, ds.status_id, STATE_DATA_IDLE);
+    state_batch_end(g);
+}
+fn state_data_status(g: &mut StateGraph,
+                     ds: &StateDataSource) -> Int {
+    return state_peek(g, ds.status_id);
+}
+fn state_data_error(g: &mut StateGraph,
+                    ds: &StateDataSource) -> String {
+    return state_peek_string(g, ds.error_id);
+}
+fn state_data_generation(ds: &StateDataSource) -> Int {
+    return ds.generation;
+}
+
+// --- Event handlers (spec 19.3) ---
+// A minimal typed event bus over a graph: handlers receive
+// the graph and an Int event code and may read/write state.
+// Emit runs a snapshot of the handlers registered at emit
+// start, in registration order; a handler unsubscribing
+// itself or another handler mid-emit takes effect for the
+// handlers not yet run, and handlers registered mid-emit wait
+// for the next emit.
+struct StateEventBus {
+    handlers: List<fn(&mut StateGraph, Int) -> Int>,
+    active: List<Bool>,
+    emit_count: Int
+}
+fn state_event_bus_new() -> StateEventBus {
+    return StateEventBus {
+        handlers: [], active: [], emit_count: 0
+    };
+}
+fn state_event_on(bus: &mut StateEventBus,
+                  handler: fn(&mut StateGraph, Int) -> Int) -> Int {
+    let id = bus.handlers.len();
+    bus.handlers.push(handler);
+    bus.active.push(true);
+    return id;
+}
+fn state_event_off(bus: &mut StateEventBus, id: Int) -> Bool {
+    if id < 0 || id >= bus.handlers.len() || !bus.active[id] {
+        return false;
+    }
+    bus.active[id] = false;
+    return true;
+}
+fn state_event_handler_count(bus: &StateEventBus) -> Int {
+    var count = 0;
+    var i = 0;
+    while i < bus.active.len() {
+        if bus.active[i] {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+fn state_event_emit(g: &mut StateGraph, bus: &mut StateEventBus,
+                    event: Int) -> Int {
+    bus.emit_count = bus.emit_count + 1;
+    let snapshot_count = bus.handlers.len();
+    var handled = 0;
+    var i = 0;
+    while i < snapshot_count {
+        if bus.active[i] {
+            bus.handlers[i](g, event);
+            handled = handled + 1;
+        }
+        i = i + 1;
+    }
+    return handled;
+}
+fn state_event_emit_count(bus: &StateEventBus) -> Int {
+    return bus.emit_count;
+}
+
+// --- Lifecycle accounting (spec 19.3: no retained resources) ---
+fn state_live_count(g: &StateGraph) -> Int {
+    var count = 0;
+    var i = 0;
+    while i < g.kinds.len() {
+        if g.kinds[i] != STATE_DISPOSED {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+// Dispose every live node, newest first (whole-screen /
+// whole-graph teardown). Returns how many were disposed.
+fn state_dispose_all(g: &mut StateGraph) -> Int {
+    var disposed = 0;
+    var i = g.kinds.len() - 1;
+    state_batch_begin(g);
+    while i >= 0 {
+        if g.kinds[i] != STATE_DISPOSED
+            && state_dispose(g, i) {
+            disposed = disposed + 1;
+        }
+        i = i - 1;
+    }
+    state_batch_end(g);
+    return disposed;
 }

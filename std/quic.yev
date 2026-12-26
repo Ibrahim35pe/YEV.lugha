@@ -4007,7 +4007,7 @@ fn quic_client_tls_advance(conn: &mut QuicConn) -> Unit {
             ];
             let hello = tls_parse_server_hello(&message,
                 &crypto_zeros(0), &offered, TLS_VERSION_13,
-                TLS_VERSION_13);
+                TLS_VERSION_13, &[29]);
             if hello.error.len() > 0 {
                 quic_fail(conn, &hello.error);
                 return;
@@ -4263,7 +4263,11 @@ fn quic_client_tls_advance(conn: &mut QuicConn) -> Unit {
                         tls_sign_certificate_verify(
                             &conn.hs_credentials.key,
                             &tls_transcript_hash(conn.suite,
-                                &flight_transcript), true) {
+                                &flight_transcript), true,
+                            tls_pick_sig_scheme(
+                                conn.hs_credentials.key.kind,
+                                &conn.hs_cert_request.sig_schemes,
+                                true)) {
                         Some(msg) => msg,
                         None => {
                             quic_fail(conn,
@@ -4416,7 +4420,7 @@ fn quic_server_tls_advance(conn: &mut QuicConn) -> Unit {
                 let retry = tls_build_server_hello(
                     &crypto_zeros(32), &crypto_zeros(0),
                     suite, &crypto_zeros(0), true,
-                    &conn.hs_cookie, 0 - 1);
+                    &conn.hs_cookie, 0 - 1, 29);
                 var synthetic: List<Int> = [254, 0, 0,
                     tls_hash_len(suite)];
                 synthetic = crypto_concat(&synthetic,
@@ -4471,7 +4475,7 @@ fn quic_server_tls_advance(conn: &mut QuicConn) -> Unit {
             let server_hello = tls_build_server_hello(
                 &random, &crypto_zeros(0), suite,
                 &public_key, false, &crypto_zeros(0),
-                0 - 1);
+                0 - 1, 29);
             conn.hs_transcript = crypto_concat(
                 &conn.hs_transcript, &server_hello);
             quic_queue_crypto(conn, QUIC_LEVEL_INITIAL,
@@ -4528,7 +4532,7 @@ fn quic_server_tls_advance(conn: &mut QuicConn) -> Unit {
                 tls_sign_certificate_verify(
                     &conn.hs_credentials.key,
                     &tls_transcript_hash(suite,
-                        &conn.hs_transcript), false) {
+                        &conn.hs_transcript), false, 0) {
                 Some(msg) => msg,
                 None => {
                     quic_fail(conn,
@@ -5943,4 +5947,394 @@ fn quic_close(conn: &mut QuicConn, error_code: Int,
     }
     conn.state = QUIC_STATE_CLOSED;
     udp_close(conn.fd);
+}
+
+// ---------- closure stage 12-13: QUIC v2 + 0-RTT ----------
+//
+// RFC 9369 (QUIC version 2) differs from v1 only in the
+// version field, the long-header packet-type values, the
+// Initial salt, the HKDF labels ("quicv2 key/iv/hp/ku") and
+// the Retry integrity key/nonce. The functions below are
+// version-parameterised twins of the v1 helpers above; the
+// v1 entry points keep their exact behaviour (additions
+// only). Verified against RFC 9369 Appendix A sample packet
+// protection in scripts/check_closure_stage1213.py.
+//
+// 0-RTT (RFC 9001 4.6, RFC 8446 2.3): early keys derive
+// from the resumption PSK through the TLS early secret and
+// client_early_traffic_secret, then the QUIC labels of the
+// negotiated version. Acceptance is a decision, never a
+// default: the server accepts only when the ticket was
+// issued for the same QUIC version (RFC 9369 5), the ALPN
+// matches, the remembered transport parameters are not
+// reduced below what the client used, the ticket age is
+// inside the anti-replay window, and this exact
+// (ticket, ClientHello random) pair was not seen before.
+// Rejection always falls back to a full handshake; early
+// data is never silently treated as 1-RTT data.
+
+const QUIC_EARLY_REJECT: Int = 0;
+const QUIC_EARLY_ACCEPT: Int = 1;
+
+// Wire packet-type value for a logical packet type
+// (QUIC_PACKET_*) in the given version; -1 for a version
+// this stack does not speak.
+fn quic_wire_packet_type(version: Int, packet_type: Int)
+        -> Int {
+    if packet_type < 0 || packet_type > 3 {
+        return 0 - 1;
+    }
+    if version == QUIC_VERSION_1 {
+        return packet_type;
+    }
+    if version == QUIC_VERSION_2 {
+        // RFC 9369 3.2: Initial 01, 0-RTT 10, Handshake 11,
+        // Retry 00 -- a rotation of the v1 values.
+        return (packet_type + 1) % 4;
+    }
+    return 0 - 1;
+}
+// Inverse of quic_wire_packet_type.
+fn quic_logical_packet_type(version: Int, wire_type: Int)
+        -> Int {
+    if wire_type < 0 || wire_type > 3 {
+        return 0 - 1;
+    }
+    if version == QUIC_VERSION_1 {
+        return wire_type;
+    }
+    if version == QUIC_VERSION_2 {
+        return (wire_type + 3) % 4;
+    }
+    return 0 - 1;
+}
+fn quic_version_supported(version: Int) -> Bool {
+    return version == QUIC_VERSION_1
+        || version == QUIC_VERSION_2;
+}
+// Versions this endpoint offers in Version Negotiation and
+// in the version_information transport parameter, most
+// preferred first.
+fn quic_supported_versions() -> List<Int> {
+    return [QUIC_VERSION_2, QUIC_VERSION_1];
+}
+// Compatible version negotiation choice (RFC 9368): pick
+// the first of our preferences the peer also listed; 0 when
+// there is no common version (the caller then sends or
+// honours a Version Negotiation packet instead). A peer
+// list containing only reserved/grease versions yields 0.
+fn quic_choose_version(peer_versions: &List<Int>) -> Int {
+    let ours = quic_supported_versions();
+    var i = 0;
+    while i < ours.len() {
+        var j = 0;
+        while j < peer_versions.len() {
+            if peer_versions[j] == ours[i] {
+                return ours[i];
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+// Downgrade check (RFC 9368 3): the chosen version must be
+// one the peer advertised, and if we offered a more
+// preferred version that the peer also advertised, choosing
+// the lesser one is a downgrade and is refused.
+fn quic_version_choice_ok(chosen: Int,
+        peer_versions: &List<Int>) -> Bool {
+    if !quic_version_supported(chosen) {
+        return false;
+    }
+    return quic_choose_version(peer_versions) == chosen;
+}
+fn quic_keys_from_secret_version(secret: &List<Int>,
+        suite: Int, version: Int) -> QuicKeys {
+    if version == QUIC_VERSION_2 {
+        return QuicKeys {
+            key: tls_expand_label(secret, &"quicv2 key",
+                &crypto_zeros(0), tls_suite_key_len(suite),
+                suite),
+            iv: tls_expand_label(secret, &"quicv2 iv",
+                &crypto_zeros(0), 12, suite),
+            hp: tls_expand_label(secret, &"quicv2 hp",
+                &crypto_zeros(0), tls_suite_key_len(suite),
+                suite),
+            suite: suite
+        };
+    }
+    return quic_keys_from_secret(secret, suite);
+}
+fn quic_next_secret_version(secret: &List<Int>, suite: Int,
+        version: Int) -> List<Int> {
+    if version == QUIC_VERSION_2 {
+        return tls_expand_label(secret, &"quicv2 ku",
+            &crypto_zeros(0), tls_hash_len(suite), suite);
+    }
+    return quic_next_secret(secret, suite);
+}
+// Initial keys for either version (RFC 9001 5.2 with the
+// RFC 9369 3.3.1 salt for v2). An unsupported version
+// returns empty keys rather than v1 keys under a wrong
+// label.
+fn quic_initial_keys_version(dcid: &List<Int>, version: Int)
+        -> QuicInitialKeys {
+    if !quic_version_supported(version) {
+        return QuicInitialKeys {
+            client: quic_empty_keys(),
+            server: quic_empty_keys()
+        };
+    }
+    var salt_hex = "38762cf7f55934b34d179ae6a4c80cadccbb7f0a";
+    if version == QUIC_VERSION_2 {
+        salt_hex = "0dede3def700a6db819381be6e269dcbf9bd2ed9";
+    }
+    let salt = crypto_const_hex(&salt_hex);
+    let suite = TLS_SUITE_AES128_GCM;
+    let initial_secret = tls_hkdf_extract(suite, &salt, dcid);
+    let client_secret = tls_expand_label(&initial_secret,
+        &"client in", &crypto_zeros(0), 32, suite);
+    let server_secret = tls_expand_label(&initial_secret,
+        &"server in", &crypto_zeros(0), 32, suite);
+    return QuicInitialKeys {
+        client: quic_keys_from_secret_version(
+            &client_secret, suite, version),
+        server: quic_keys_from_secret_version(
+            &server_secret, suite, version)
+    };
+}
+fn quic_retry_tag_version(original_dcid: &List<Int>,
+        retry_without_tag: &List<Int>, version: Int)
+        -> List<Int> {
+    if version != QUIC_VERSION_2 {
+        return quic_retry_tag(original_dcid,
+            retry_without_tag);
+    }
+    // RFC 9369 3.3.3 key/nonce.
+    let key = crypto_const_hex(
+        &"8fb4b01b56ac48e260fbcbcead7ccc92");
+    let nonce = crypto_const_hex(
+        &"d86969bc2d7c6d9990efb04a");
+    var pseudo: List<Int> = [original_dcid.len()];
+    pseudo = crypto_concat(&pseudo, original_dcid);
+    pseudo = crypto_concat(&pseudo, retry_without_tag);
+    let sealed = match aes128_gcm_encrypt(&key, &nonce,
+            &crypto_zeros(0), &pseudo) {
+        Some(bytes) => bytes,
+        None => crypto_zeros(16)
+    };
+    return sealed;
+}
+fn quic_build_retry_version(original_dcid: &List<Int>,
+        dcid: &List<Int>, scid: &List<Int>,
+        token: &List<Int>, version: Int) -> List<Int> {
+    if !quic_version_supported(version) {
+        return [];
+    }
+    let wire = quic_wire_packet_type(version,
+        QUIC_PACKET_RETRY);
+    var packet: List<Int> = [192 | (wire << 4)];
+    tls_push_u32(&mut packet, version);
+    packet.push(dcid.len());
+    tls_push_bytes(&mut packet, dcid);
+    packet.push(scid.len());
+    tls_push_bytes(&mut packet, scid);
+    tls_push_bytes(&mut packet, token);
+    let tag = quic_retry_tag_version(original_dcid,
+        &packet, version);
+    return crypto_concat(&packet, &tag);
+}
+fn quic_verify_retry_version(original_dcid: &List<Int>,
+        packet: &List<Int>, version: Int) -> Bool {
+    if packet.len() < 16
+        || !quic_version_supported(version) {
+        return false;
+    }
+    let without_tag = crypto_slice(packet, 0,
+        packet.len() - 16);
+    let tag = crypto_slice(packet, packet.len() - 16, 16);
+    let expected = quic_retry_tag_version(original_dcid,
+        &without_tag, version);
+    return crypto_ct_equal(&expected, &tag);
+}
+
+// ----- 0-RTT key schedule and acceptance decision -----
+
+// TLS early secret from a resumption PSK (RFC 8446 7.1):
+// HKDF-Extract(0, PSK).
+fn quic_early_secret(psk: &List<Int>, suite: Int)
+        -> List<Int> {
+    return tls_hkdf_extract(suite,
+        &crypto_zeros(tls_hash_len(suite)), psk);
+}
+// client_early_traffic_secret: Derive-Secret(early,
+// "c e traffic", ClientHello). The caller passes the
+// transcript hash of the ClientHello exactly as sent.
+fn quic_early_traffic_secret(psk: &List<Int>, suite: Int,
+        client_hello_hash: &List<Int>) -> List<Int> {
+    let early = quic_early_secret(psk, suite);
+    return tls_derive_secret(&early, &"c e traffic",
+        client_hello_hash, suite);
+}
+// 0-RTT packet-protection keys for the negotiated version.
+fn quic_zero_rtt_keys(psk: &List<Int>, suite: Int,
+        client_hello_hash: &List<Int>, version: Int)
+        -> QuicKeys {
+    if !quic_version_supported(version) || psk.len() == 0 {
+        return quic_empty_keys();
+    }
+    let secret = quic_early_traffic_secret(psk, suite,
+        client_hello_hash);
+    return quic_keys_from_secret_version(&secret, suite,
+        version);
+}
+struct QuicEarlyDataOffer {
+    ticket_version: Int,
+    connection_version: Int,
+    ticket_alpn: String,
+    connection_alpn: String,
+    max_early_data_size: Int,
+    ticket_age_ms: Int,
+    replay_window_ms: Int,
+    seen_before: Bool,
+    remembered_max_data: Int,
+    offered_max_data: Int,
+    remembered_max_streams_bidi: Int,
+    offered_max_streams_bidi: Int
+}
+struct QuicEarlyDataDecision {
+    decision: Int,
+    reason: String
+}
+// The acceptance decision, with the reason named either
+// way. Any doubt rejects: 0-RTT is replayable by design,
+// so every check here is fail-closed.
+fn quic_early_data_decide(offer: &QuicEarlyDataOffer)
+        -> QuicEarlyDataDecision {
+    if offer.max_early_data_size <= 0 {
+        return QuicEarlyDataDecision {
+            decision: QUIC_EARLY_REJECT,
+            reason: "ticket carries no early-data allowance"
+        };
+    }
+    if offer.ticket_version != offer.connection_version
+        || !quic_version_supported(offer.connection_version) {
+        return QuicEarlyDataDecision {
+            decision: QUIC_EARLY_REJECT,
+            reason: "ticket issued for a different QUIC version"
+        };
+    }
+    if offer.ticket_alpn != offer.connection_alpn {
+        return QuicEarlyDataDecision {
+            decision: QUIC_EARLY_REJECT,
+            reason: "ALPN mismatch with ticket"
+        };
+    }
+    if offer.seen_before {
+        return QuicEarlyDataDecision {
+            decision: QUIC_EARLY_REJECT,
+            reason: "replay: ticket and ClientHello already seen"
+        };
+    }
+    if offer.ticket_age_ms < 0
+        || offer.replay_window_ms <= 0
+        || offer.ticket_age_ms > offer.replay_window_ms {
+        return QuicEarlyDataDecision {
+            decision: QUIC_EARLY_REJECT,
+            reason: "ticket age outside anti-replay window"
+        };
+    }
+    if offer.offered_max_data < offer.remembered_max_data
+        || offer.offered_max_streams_bidi
+            < offer.remembered_max_streams_bidi {
+        return QuicEarlyDataDecision {
+            decision: QUIC_EARLY_REJECT,
+            reason: "transport parameters reduced below remembered values"
+        };
+    }
+    return QuicEarlyDataDecision {
+        decision: QUIC_EARLY_ACCEPT,
+        reason: "accepted within replay window"
+    };
+}
+// Anti-replay cache: fingerprints of (ticket identity,
+// ClientHello random) accepted for 0-RTT, each expiring
+// after the replay window. Bounded: the oldest entry is
+// evicted past capacity, and an evicted fingerprint can
+// never be re-accepted inside its window because the
+// caller must treat a full cache as reject (see
+// quic_replay_cache_full).
+struct QuicReplayCache {
+    fingerprints: List<String>,
+    expiry_ms: List<Int>,
+    capacity: Int
+}
+fn quic_replay_cache_new(capacity: Int) -> QuicReplayCache {
+    var cap = capacity;
+    if cap < 1 {
+        cap = 1;
+    }
+    return QuicReplayCache {
+        fingerprints: [], expiry_ms: [], capacity: cap
+    };
+}
+fn quic_replay_fingerprint(ticket: &List<Int>,
+        client_random: &List<Int>) -> String {
+    var material: List<Int> = [];
+    tls_push_u32(&mut material, ticket.len());
+    material = crypto_concat(&material, ticket);
+    material = crypto_concat(&material, client_random);
+    return crypto_hex(&sha256_digest(
+        &crypto_string_of(&material)));
+}
+fn quic_replay_cache_seen(cache: &QuicReplayCache,
+        fingerprint: &String, now_ms: Int) -> Bool {
+    var i = 0;
+    while i < cache.fingerprints.len() {
+        if cache.fingerprints[i] == fingerprint
+            && cache.expiry_ms[i] > now_ms {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+fn quic_replay_cache_full(cache: &QuicReplayCache,
+        now_ms: Int) -> Bool {
+    var live = 0;
+    var i = 0;
+    while i < cache.expiry_ms.len() {
+        if cache.expiry_ms[i] > now_ms {
+            live = live + 1;
+        }
+        i = i + 1;
+    }
+    return live >= cache.capacity;
+}
+// Record an accepted fingerprint; expired entries are
+// pruned first. Returns false (record nothing) when the
+// cache is full of live entries -- the caller must then
+// reject the early data rather than accept unrecorded.
+fn quic_replay_cache_record(cache: &mut QuicReplayCache,
+        fingerprint: &String, now_ms: Int,
+        window_ms: Int) -> Bool {
+    var kept_fp: List<String> = [];
+    var kept_expiry: List<Int> = [];
+    var i = 0;
+    while i < cache.fingerprints.len() {
+        if cache.expiry_ms[i] > now_ms {
+            kept_fp.push(cache.fingerprints[i]);
+            kept_expiry.push(cache.expiry_ms[i]);
+        }
+        i = i + 1;
+    }
+    cache.fingerprints = kept_fp;
+    cache.expiry_ms = kept_expiry;
+    if cache.fingerprints.len() >= cache.capacity {
+        return false;
+    }
+    cache.fingerprints.push(quic_clone_string(fingerprint));
+    cache.expiry_ms.push(now_ms + window_ms);
+    return true;
 }

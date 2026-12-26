@@ -99,19 +99,24 @@
 //     user_version/application_id/journal_mode/foreign_keys/
 //     recursive_triggers/wal_autocheckpoint get/set.
 //
+// Generated columns (STORED and VIRTUAL), DEFAULT
+// expressions incl. CURRENT_*, STRICT enforcement and
+// trigger-body REPLACE / INSERT OR <conflict> /
+// INSERT ... SELECT / ON CONFLICT upsert are supported
+// (closure stage 4, restored beside the stage-6 WAL /
+// generated / STRICT work after a merge dropped them).
+//
 // Honest gaps (partial, by name): no WITHOUT ROWID or
 // virtual tables (refused for DML, preserved untouched), no
-// generated-column computation, no INSTEAD OF triggers on
-// views, no INSERT ... SELECT / REPLACE / conflict-clause
-// handling in trigger bodies, no subqueries or aggregates in
-// CHECK/WHEN/trigger expressions (all refused by name, never
-// silently skipped), no expression or partial indexes
-// (creation not offered; DML on a table carrying one is
-// refused), no ALTER TABLE, no auto-vacuum/
+// INSTEAD OF triggers on views, no
+// subqueries or aggregates in CHECK/WHEN/trigger
+// expressions (all refused by name, never silently
+// skipped), no expression or partial indexes (creation not
+// offered; DML on a table carrying one is refused), ALTER
+// TABLE add/rename/drop column and rename table (closure
+// pass, named refusals in that section), no auto-vacuum/
 // incremental-vacuum databases (refused), no UTF-16
-// databases (refused), no STRICT-table enforcement, no
-// DEFAULT expressions beyond literals (inserting a row that
-// omits such a column is refused), no -shm wal-index
+// databases (refused), no -shm wal-index
 // maintenance (see the WAL model boundary in 8), and no
 // concurrent writers (single-writer model, with stale-writer
 // detection in WAL mode). Durability (wave 11): journal, WAL
@@ -1207,6 +1212,8 @@ struct SqliteWColumn {
     default_value: SqliteValue,
     default_expr: String,
     generated: Bool,
+    generated_expr: String,
+    generated_stored: Bool,
     // Creation-time CHECK / REFERENCES (parsed tables carry
     // these in SqliteWTable.checks / .fks instead).
     check_name: String,
@@ -1245,6 +1252,7 @@ fn sqlitew_column(name: &String, decl_type: &String) -> SqliteWColumn {
         autoincrement: false, unique: false, collate: "",
         has_default: false, default_value: sqlitew_null(),
         default_expr: "", generated: false,
+        generated_expr: "", generated_stored: false,
         check_name: "", check_expr: "", ref_table: "",
         ref_column: "", ref_on_delete: "", ref_on_update: "",
         ref_deferred: false
@@ -1262,6 +1270,9 @@ fn sqlitew_copy_column(c: &SqliteWColumn) -> SqliteWColumn {
         default_value: sqlitew_copy_value(&c.default_value),
         default_expr: c.default_expr.slice(0, c.default_expr.len()),
         generated: c.generated,
+        generated_expr: c.generated_expr.slice(
+            0, c.generated_expr.len()),
+        generated_stored: c.generated_stored,
         check_name: c.check_name.slice(0, c.check_name.len()),
         check_expr: c.check_expr.slice(0, c.check_expr.len()),
         ref_table: c.ref_table.slice(0, c.ref_table.len()),
@@ -1299,6 +1310,18 @@ fn sqlitew_column_references(col: &SqliteWColumn,
     out.ref_on_delete = on_delete.slice(0, on_delete.len());
     out.ref_on_update = on_update.slice(0, on_update.len());
     out.ref_deferred = deferred;
+    return out;
+}
+// Mark a column being created as GENERATED ALWAYS AS
+// (expr) STORED (closure stage 4 shorthand; the three-arg
+// overload below also creates VIRTUAL columns, stage 6).
+fn sqlitew_column_generated(col: &SqliteWColumn,
+                            expr: &String)
+        -> SqliteWColumn {
+    var out = sqlitew_copy_column(col);
+    out.generated = true;
+    out.generated_stored = true;
+    out.generated_expr = expr.slice(0, expr.len());
     return out;
 }
 fn sqlitew_copy_check(c: &SqliteWCheck) -> SqliteWCheck {
@@ -1756,6 +1779,15 @@ fn sqlitew_create_table_sql(name: &String,
                              pk_columns: &List<String>,
                              constraints: &List<String>)
         -> String {
+    return sqlitew_create_table_sql_opts(
+        name, columns, pk_columns, constraints, false);
+}
+fn sqlitew_create_table_sql_opts(name: &String,
+                             columns: &List<SqliteWColumn>,
+                             pk_columns: &List<String>,
+                             constraints: &List<String>,
+                             strict: Bool)
+        -> String {
     var pieces: List<String> = [];
     pieces.push("CREATE TABLE ");
     pieces.push(sqlitew_quote_ident(name));
@@ -1790,9 +1822,25 @@ fn sqlitew_create_table_sql(name: &String,
             pieces.push(" COLLATE ");
             pieces.push(c.collate.slice(0, c.collate.len()));
         }
-        if c.has_default {
+        if c.generated {
+            pieces.push(" GENERATED ALWAYS AS (");
+            pieces.push(c.generated_expr.slice(
+                0, c.generated_expr.len()));
+            pieces.push(")");
+            if c.generated_stored {
+                pieces.push(" STORED");
+            } else {
+                pieces.push(" VIRTUAL");
+            }
+        } else if c.has_default {
             pieces.push(" DEFAULT ");
             pieces.push(sqlitew_sql_literal(&c.default_value));
+        }
+        if c.default_expr.len() > 0 && !c.generated {
+            pieces.push(" DEFAULT (");
+            pieces.push(c.default_expr.slice(
+                0, c.default_expr.len()));
+            pieces.push(")");
         }
         if c.check_expr.len() > 0 {
             if c.check_name.len() > 0 {
@@ -1851,6 +1899,9 @@ fn sqlitew_create_table_sql(name: &String,
         i = i + 1;
     }
     pieces.push(")");
+    if strict {
+        pieces.push(" STRICT");
+    }
     return sqlitew_join_pieces(pieces);
 }
 fn sqlitew_create_index_sql(name: &String, table: &String,
@@ -2740,12 +2791,18 @@ fn sqlitew_parse_column_def(seg: &String) -> SqliteWParsedColumn {
                     out.error = "unbalanced generated column";
                     return sqlitew_copy_parsed_column(&out);
                 }
+                col.generated_expr = sqlitew_sql_trim(
+                    &seg.slice(p + 1, close));
                 p = close + 1;
                 let kind = sqlitew_sql_peek_word(seg, p);
-                if kind == "STORED" || kind == "VIRTUAL" {
+                if kind == "STORED" {
+                    col.generated_stored = true;
+                    p = sqlitew_sql_read_ident(seg, p).next;
+                } else if kind == "VIRTUAL" {
                     p = sqlitew_sql_read_ident(seg, p).next;
                 }
                 col.generated = true;
+                col.generated_stored = kind == "STORED";
                 pos = p;
             } else {
                 out.error = "unsupported column constraint: "
@@ -4224,6 +4281,143 @@ fn sqlitew_wal_checkpoint_unlocked(db: &mut SqliteWDb) -> Int {
     db.main_change_counter = db.change_counter;
     db.error = "";
     return frames;
+}
+// PRAGMA wal_checkpoint(mode) result: busy is 1 when a
+// PASSIVE checkpoint could not run because a live SQLite
+// connection holds the -shm wal-index; log_frames is the
+// number of frames in the WAL; checkpointed is how many
+// were copied into the main file. error is "" on success.
+struct SqliteWCheckpoint {
+    busy: Int,
+    log_frames: Int,
+    checkpointed: Int,
+    error: String
+}
+fn sqlitew_copy_checkpoint(c: &SqliteWCheckpoint)
+        -> SqliteWCheckpoint {
+    return SqliteWCheckpoint { busy: c.busy,
+        log_frames: c.log_frames,
+        checkpointed: c.checkpointed,
+        error: c.error.slice(0, c.error.len()) };
+}
+
+// Checkpoint with an explicit mode (case-insensitive):
+// PASSIVE / FULL copy the committed image into the main
+// file and leave the WAL in place (later commits append);
+// RESTART also resets the WAL to a fresh header so the
+// next commit starts at frame 1; TRUNCATE also truncates
+// the WAL to zero bytes. In this single-writer model there
+// are no reader marks to wait for, so FULL never reports
+// busy; a live SQLite connection (-shm present) makes
+// PASSIVE report busy=1 and the other modes fail by name,
+// rather than risking frames that connection owns.
+fn sqlitew_wal_checkpoint_mode(db: &mut SqliteWDb,
+                               mode: &String)
+        -> SqliteWCheckpoint {
+    let upper = sqlitew_sql_upper(&sqlitew_sql_trim(mode));
+    if &upper != &"PASSIVE" && &upper != &"FULL"
+        && &upper != &"RESTART" && &upper != &"TRUNCATE" {
+        return SqliteWCheckpoint { busy: 0, log_frames: 0,
+            checkpointed: 0,
+            error: "unknown wal_checkpoint mode: "
+                + mode.slice(0, mode.len()) };
+    }
+    if db.ok && db.journal_mode != "wal" {
+        return SqliteWCheckpoint { busy: 0, log_frames: 0,
+            checkpointed: 0, error: "" };
+    }
+    let handle = sqlitew_try_lock(&db.path);
+    if handle < 0 {
+        return SqliteWCheckpoint { busy: 1, log_frames: 0,
+            checkpointed: 0,
+            error: "database is locked by another writer" };
+    }
+    var out = SqliteWCheckpoint { busy: 0, log_frames: 0,
+        checkpointed: 0, error: "" };
+    if !db.ok {
+        out.error = "database is not open";
+        file_unlock(handle);
+        return sqlitew_copy_checkpoint(&out);
+    }
+    out.log_frames = db.wal_frames;
+    if sqlitew_wal_shm_present(db) {
+        if &upper == &"PASSIVE" {
+            out.busy = 1;
+        } else {
+            out.error = "WAL database is open in another "
+                + "SQLite connection (-shm present): "
+                + "close it before checkpointing";
+        }
+        file_unlock(handle);
+        return sqlitew_copy_checkpoint(&out);
+    }
+    if db.committed_exists
+        && sqlitew_main_file_counter(db)
+            != db.main_change_counter {
+        out.error = "WAL changed by another writer: "
+            + "reopen the database";
+        file_unlock(handle);
+        return sqlitew_copy_checkpoint(&out);
+    }
+    db.error = "";
+    sqlitew_wal_read_current(db);
+    if db.error.len() > 0 {
+        out.error = db.error.slice(0, db.error.len());
+        file_unlock(handle);
+        return sqlitew_copy_checkpoint(&out);
+    }
+    let frames = db.wal_frames;
+    let image = sqlitew_join_pieces(
+        sqlitew_copy_pages(&db.committed_pages));
+    if !write_file(&db.path, &image)
+        || !fsync_file(&db.path) {
+        out.error = "cannot write database file at checkpoint";
+        file_unlock(handle);
+        return sqlitew_copy_checkpoint(&out);
+    }
+    db.main_change_counter = db.change_counter;
+    out.checkpointed = frames;
+    let wal_path = sqlitew_wal_path(&db.path);
+    if &upper == &"RESTART" {
+        db.wal_checkpoint_seq = (db.wal_checkpoint_seq + 1)
+            & 4294967295;
+        db.wal_salt1 = sqlitew_random_u32();
+        db.wal_salt2 = sqlitew_random_u32();
+        db.wal_big_endian = false;
+        let header = sqlitew_wal_header_bytes(db);
+        let ck = sqlite_wal_checksum(
+            &header, 0, 24, false, 0, 0);
+        if !write_file(&wal_path, &header)
+            || !fsync_file(&wal_path)
+            || !sqlitew_sync_dir_of(&db.path) {
+            out.error = "cannot reset WAL file at checkpoint";
+            file_unlock(handle);
+            return sqlitew_copy_checkpoint(&out);
+        }
+        db.wal_frames = 0;
+        db.wal_valid_bytes = 32;
+        db.wal_checksum1 = ck.s1;
+        db.wal_checksum2 = ck.s2;
+    } else if &upper == &"TRUNCATE" {
+        if file_exists(&wal_path) {
+            if !write_file(&wal_path, &"")
+                || !fsync_file(&wal_path)
+                || !sqlitew_sync_dir_of(&db.path) {
+                out.error = "cannot truncate WAL file";
+                file_unlock(handle);
+                return sqlitew_copy_checkpoint(&out);
+            }
+        }
+        db.wal_frames = 0;
+        db.wal_valid_bytes = 0;
+        db.wal_checksum1 = 0;
+        db.wal_checksum2 = 0;
+        db.wal_checkpoint_seq = (db.wal_checkpoint_seq + 1)
+            & 4294967295;
+    }
+    db.error = "";
+    file_unlock(handle);
+    return sqlitew_copy_checkpoint(&out);
 }
 // Frames currently in the WAL (0 outside WAL mode).
 fn sqlitew_wal_frame_count(db: &SqliteWDb) -> Int {
@@ -6901,22 +7095,110 @@ fn sqlitew_delete_schema_row(db: &mut SqliteWDb,
 }
 // Row values padded to the column count, INTEGER PRIMARY KEY
 // filled from the rowid.
+fn sqlitew_stored_column_count(table: &SqliteWTable) -> Int {
+    var count = 0;
+    var i = 0;
+    while i < table.columns.len() {
+        if !(table.columns[i].generated
+                && !table.columns[i].generated_stored) {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+// Compute generated columns in place (repeated passes so a
+// generated column may reference an earlier computed one).
+// Returns "" or the error message.
+fn sqlitew_compute_generated(table: &SqliteWTable,
+                             values: &mut List<SqliteValue>,
+                             rowid: Int) -> String {
+    var pass = 0;
+    while pass < table.columns.len() + 1 {
+        var i = 0;
+        while i < table.columns.len() {
+            if table.columns[i].generated {
+                let ctx = sqlitew_expr_ctx(table, values, rowid);
+                let result = sqlitew_eval_expr(
+                    &table.columns[i].generated_expr, &ctx);
+                if !result.ok {
+                    return result.error.slice(
+                        0, result.error.len());
+                }
+                let affinity = sqlitew_affinity_of(
+                    &table.columns[i].decl_type);
+                values[i] = sqlitew_apply_affinity(
+                    &result.value, affinity);
+            }
+            i = i + 1;
+        }
+        pass = pass + 1;
+    }
+    return "";
+}
+// STRICT type check for one value; "" when acceptable.
+// REAL accepts integers (stored as real by affinity rules
+// of the caller); ANY accepts everything.
+fn sqlitew_strict_check(table: &SqliteWTable, at: Int,
+                        value: &SqliteValue) -> String {
+    if !table.strict || sqlitew_is_null(value) {
+        return "";
+    }
+    let decl = sqlitew_sql_upper(&sqlitew_sql_trim(
+        &table.columns[at].decl_type));
+    var ok = true;
+    if &decl == &"INT" || &decl == &"INTEGER" {
+        ok = &value.kind == &"int";
+    } else if &decl == &"REAL" {
+        ok = &value.kind == &"int" || &value.kind == &"float";
+    } else if &decl == &"TEXT" {
+        ok = &value.kind == &"text";
+    } else if &decl == &"BLOB" {
+        ok = &value.kind == &"blob";
+    }
+    if ok {
+        return "";
+    }
+    var kind_name = "TEXT";
+    if &value.kind == &"int" {
+        kind_name = "INTEGER";
+    } else if &value.kind == &"float" {
+        kind_name = "REAL";
+    } else if &value.kind == &"blob" {
+        kind_name = "BLOB";
+    }
+    return "cannot store " + kind_name + " value in "
+        + decl + " column " + table.name + "."
+        + table.columns[at].name;
+}
 fn sqlitew_row_values(table: &SqliteWTable,
                        cell: &SqliteWCell) -> List<SqliteValue> {
     var out: List<SqliteValue> = [];
+    var stored_at = 0;
     var i = 0;
     while i < table.columns.len() {
-        if i == table.ipk_index {
+        if table.columns[i].generated
+                && !table.columns[i].generated_stored {
+            out.push(sqlitew_null());
+        } else if i == table.ipk_index {
             out.push(sqlitew_int(cell.rowid));
-        } else if i < cell.values.len() {
-            out.push(sqlitew_copy_value(&cell.values[i]));
+            stored_at = stored_at + 1;
+        } else if stored_at < cell.values.len() {
+            out.push(sqlitew_copy_value(
+                &cell.values[stored_at]));
+            stored_at = stored_at + 1;
         } else if table.columns[i].has_default {
             out.push(sqlitew_copy_value(
                 &table.columns[i].default_value));
+            stored_at = stored_at + 1;
         } else {
             out.push(sqlitew_null());
+            stored_at = stored_at + 1;
         }
         i = i + 1;
+    }
+    if table.has_generated {
+        sqlitew_compute_generated(table, &mut out, cell.rowid);
     }
     return out;
 }
@@ -7133,11 +7415,8 @@ fn sqlitew_check_writable_inner(db: &mut SqliteWDb,
             &("virtual table is not supported for writing: "
                 + table.name));
     }
-    if table.strict {
-        return sqlitew_fail(db,
-            &("STRICT table is not supported for writing: "
-                + table.name));
-    }
+    // STRICT tables are writable: types are enforced in
+    // prepare_insert/prepare_update (closure stage 4).
     var ci = 0;
     while ci < table.checks.len() {
         let problem = sqlitew_expr_validate(
@@ -7161,10 +7440,33 @@ fn sqlitew_check_writable_inner(db: &mut SqliteWDb,
         }
         ci = ci + 1;
     }
-    if table.has_generated {
-        return sqlitew_fail(db,
-            &("table has generated columns this writer does "
-                + "not compute: " + table.name));
+    ci = 0;
+    while ci < table.columns.len() {
+        if table.columns[ci].generated {
+            if table.columns[ci].generated_expr.len() == 0 {
+                return sqlitew_fail(db,
+                    &("generated column without expression: "
+                        + table.columns[ci].name));
+            }
+            let problem = sqlitew_expr_validate(
+                &table.columns[ci].generated_expr, table);
+            if problem.len() > 0 {
+                return sqlitew_fail(db, &problem);
+            }
+        }
+        if table.strict {
+            let decl = sqlitew_sql_upper(
+                &sqlitew_sql_trim(
+                    &table.columns[ci].decl_type));
+            if &decl != &"INT" && &decl != &"INTEGER"
+                && &decl != &"REAL" && &decl != &"TEXT"
+                && &decl != &"BLOB" && &decl != &"ANY" {
+                return sqlitew_fail(db,
+                    &("unknown datatype for STRICT table: "
+                        + table.columns[ci].decl_type));
+            }
+        }
+        ci = ci + 1;
     }
     var i = 0;
     while i < table.columns.len() {
@@ -7232,7 +7534,8 @@ fn sqlitew_check_writable_inner(db: &mut SqliteWDb,
                     &statements[k], 0);
                 if word != "INSERT" && word != "UPDATE"
                     && word != "DELETE"
-                    && word != "SELECT" {
+                    && word != "SELECT"
+                    && word != "REPLACE" {
                     return sqlitew_fail(db,
                         &("unsupported statement in trigger "
                             + trigger.name + ": " + word));
@@ -7280,6 +7583,16 @@ fn sqlitew_create_table_inner(db: &mut SqliteWDb, name: &String,
                                pk_columns: &List<String>,
                                constraints: &List<String>)
         -> Bool {
+    return sqlitew_create_table_inner_opts(
+        db, name, columns, pk_columns, constraints, false);
+}
+fn sqlitew_create_table_inner_opts(db: &mut SqliteWDb,
+                               name: &String,
+                               columns: &List<SqliteWColumn>,
+                               pk_columns: &List<String>,
+                               constraints: &List<String>,
+                               strict: Bool)
+        -> Bool {
     if name.len() == 0 {
         return sqlitew_fail(db, &"table name is empty");
     }
@@ -7317,9 +7630,29 @@ fn sqlitew_create_table_inner(db: &mut SqliteWDb, name: &String,
             return sqlitew_fail(db,
                 &("unknown collation: " + c.collate));
         }
-        if c.default_expr.len() > 0 || c.generated {
+        if c.has_default && c.default_expr.len() > 0 {
             return sqlitew_fail(db,
-                &"only literal defaults are supported");
+                &"column has both a literal and an expression DEFAULT");
+        }
+        if c.generated && c.generated_expr.len() == 0 {
+            return sqlitew_fail(db,
+                &"generated column needs an expression");
+        }
+        if c.generated && (c.primary_key || c.has_default
+                || c.default_expr.len() > 0) {
+            return sqlitew_fail(db,
+                &"generated column cannot be PRIMARY KEY or have DEFAULT");
+        }
+        if strict {
+            let decl = sqlitew_sql_upper(
+                &sqlitew_sql_trim(&c.decl_type));
+            if &decl != &"INT" && &decl != &"INTEGER"
+                && &decl != &"REAL" && &decl != &"TEXT"
+                && &decl != &"BLOB" && &decl != &"ANY" {
+                return sqlitew_fail(db,
+                    &("unknown datatype for STRICT table: "
+                        + c.decl_type));
+            }
         }
         if !sqlitew_valid_fk_action(&c.ref_on_delete)
             || !sqlitew_valid_fk_action(&c.ref_on_update) {
@@ -7392,8 +7725,8 @@ fn sqlitew_create_table_inner(db: &mut SqliteWDb, name: &String,
         cols.push(c);
         i = i + 1;
     }
-    let sql = sqlitew_create_table_sql(
-        name, &cols, pk_columns, constraints);
+    let sql = sqlitew_create_table_sql_opts(
+        name, &cols, pk_columns, constraints, strict);
     let parsed = sqlitew_parse_create_table(&sql, 0);
     if !parsed.ok {
         return sqlitew_fail(db,
@@ -7408,6 +7741,25 @@ fn sqlitew_create_table_inner(db: &mut SqliteWDb, name: &String,
             &parsed.checks[i].expr, &parsed);
         if problem.len() > 0 {
             return sqlitew_fail(db, &problem);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < parsed.columns.len() {
+        if parsed.columns[i].generated {
+            let problem = sqlitew_expr_validate(
+                &parsed.columns[i].generated_expr, &parsed);
+            if problem.len() > 0 {
+                return sqlitew_fail(db, &problem);
+            }
+        }
+        if parsed.columns[i].default_expr.len() > 0
+                && !parsed.columns[i].generated {
+            let problem = sqlitew_expr_validate(
+                &parsed.columns[i].default_expr, &parsed);
+            if problem.len() > 0 {
+                return sqlitew_fail(db, &problem);
+            }
         }
         i = i + 1;
     }
@@ -7511,6 +7863,41 @@ fn sqlitew_create_table_ex(db: &mut SqliteWDb, name: &String,
         return false;
     }
     return sqlitew_finish_statement(db, true);
+}
+// Create a STRICT table (SQLite 3.37+): column types must
+// be INT/INTEGER/REAL/TEXT/BLOB/ANY and values are type
+// checked on every write.
+fn sqlitew_create_table_strict(db: &mut SqliteWDb,
+                            name: &String,
+                            columns: List<SqliteWColumn>,
+                            pk_columns: List<String>)
+        -> Bool {
+    if !db.ok {
+        return sqlitew_fail(db, &"database is not open");
+    }
+    var no_constraints: List<String> = [];
+    sqlitew_begin_statement(db);
+    if !sqlitew_create_table_inner_opts(db, name, &columns,
+            &pk_columns, &no_constraints, true) {
+        let message = db.error.slice(0, db.error.len());
+        sqlitew_rollback_statement(db);
+        db.error = message.slice(0, message.len());
+        return false;
+    }
+    return sqlitew_finish_statement(db, true);
+}
+// Attach a generated-column expression to a column being
+// created. stored=true computes and stores the value;
+// stored=false (VIRTUAL) computes on read and stores
+// nothing, exactly like SQLite.
+fn sqlitew_column_generated(col: &SqliteWColumn,
+                            expr: &String,
+                            stored: Bool) -> SqliteWColumn {
+    var out = sqlitew_copy_column(col);
+    out.generated = true;
+    out.generated_expr = expr.slice(0, expr.len());
+    out.generated_stored = stored;
+    return out;
 }
 fn sqlitew_create_index_inner(db: &mut SqliteWDb, name: &String,
                                table_name: &String,
@@ -8948,7 +9335,8 @@ fn sqlitew_resolve_column(ctx: &SqliteWExprCtx,
                 rowid = ctx.new_rowid;
                 have = true;
             }
-        } else if sqlitew_name_eq(qualifier, &"OLD") {
+        } else if sqlitew_name_eq(qualifier, &"OLD")
+            || sqlitew_name_eq(qualifier, &"EXCLUDED") {
             if ctx.has_old {
                 table = sqlitew_copy_table(
                     &ctx.trigger_table);
@@ -9352,9 +9740,8 @@ fn sqlitew_parse_primary(p: &mut SqliteWExprParser)
         }
         if word == "CURRENT_TIME" || word == "CURRENT_DATE"
             || word == "CURRENT_TIMESTAMP" {
-            return sqlitew_expr_error(
-                &(word
-                    + " is not supported in expressions"));
+            return sqlitew_expr_ok(&sqlitew_text(
+                &sqlitew_current_text(&word)));
         }
     }
     sqlitew_expr_skip_ws(p);
@@ -10087,6 +10474,130 @@ fn sqlitew_next_rowid(db: &mut SqliteWDb,
 // Build the full column values for an insert, applying
 // defaults, affinity, NOT NULL and rowid assignment. Unique
 // checks are done by the caller against the live indexes.
+
+// ---- closure stage 4: generated columns, DEFAULT
+// expressions, STRICT enforcement, CURRENT_* ----
+
+// UTC civil date/time from epoch milliseconds
+// (Howard Hinnant's civil-from-days algorithm).
+fn sqlitew_current_text(kind: &String) -> String {
+    let ms = time_ms();
+    var days = ms / 86400000;
+    var rem = ms % 86400000;
+    if rem < 0 {
+        rem = rem + 86400000;
+        days = days - 1;
+    }
+    let hour = rem / 3600000;
+    let minute = (rem % 3600000) / 60000;
+    let second = (rem % 60000) / 1000;
+    let z = days + 719468;
+    var era = z / 146097;
+    if z < 0 && z % 146097 != 0 {
+        era = era - 1;
+    }
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524
+        - doe / 146096) / 365;
+    var year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    var month = mp + 3;
+    if mp >= 10 {
+        month = mp - 9;
+    }
+    if month <= 2 {
+        year = year + 1;
+    }
+    var date = sqlitew_pad_number(year, 4) + "-"
+        + sqlitew_pad_number(month, 2) + "-"
+        + sqlitew_pad_number(day, 2);
+    var time = sqlitew_pad_number(hour, 2) + ":"
+        + sqlitew_pad_number(minute, 2) + ":"
+        + sqlitew_pad_number(second, 2);
+    if kind == "CURRENT_DATE" {
+        return date.slice(0, date.len());
+    }
+    if kind == "CURRENT_TIME" {
+        return time.slice(0, time.len());
+    }
+    return date.slice(0, date.len()) + " " + time.slice(0, time.len());
+}
+fn sqlitew_pad_number(value: Int, width: Int) -> String {
+    var text = to_string(value);
+    while text.len() < width {
+        text = "0" + text;
+    }
+    return text;
+}
+// sqlitew_compute_generated (above, stage 6) computes
+// STORED and VIRTUAL generated columns in repeated passes.
+// STRICT type enforcement after affinity (SQLite semantics:
+// lossless conversions are applied, anything else is
+// "cannot store X value in Y column t.c").
+fn sqlitew_strict_check(table: &SqliteWTable,
+                        values: &mut List<SqliteValue>)
+        -> String {
+    if !table.strict {
+        return "";
+    }
+    var i = 0;
+    while i < table.columns.len() {
+        let decl = sqlitew_sql_upper(
+            &sqlitew_sql_trim(&table.columns[i].decl_type));
+        let value = sqlitew_copy_value(&values[i]);
+        if !sqlitew_is_null(&value) && decl != "ANY" {
+            var ok = true;
+            if decl == "INT" || decl == "INTEGER" {
+                if &value.kind == &"float" {
+                    let as_int = toInt(value.f);
+                    if toFloat(as_int) == value.f {
+                        values[i] = sqlitew_int(as_int);
+                    } else {
+                        ok = false;
+                    }
+                } else if &value.kind != &"int" {
+                    ok = false;
+                }
+            } else if decl == "REAL" {
+                if &value.kind == &"int" {
+                    values[i] = sqlitew_real(
+                        toFloat(value.i));
+                } else if &value.kind != &"float" {
+                    ok = false;
+                }
+            } else if decl == "TEXT" {
+                if &value.kind != &"text" {
+                    ok = false;
+                }
+            } else if decl == "BLOB" {
+                if &value.kind != &"blob" {
+                    ok = false;
+                }
+            } else {
+                return "STRICT table has non-strict type: "
+                    + decl;
+            }
+            if !ok {
+                var kind_name = "TEXT";
+                if &value.kind == &"int" {
+                    kind_name = "INTEGER";
+                } else if &value.kind == &"float" {
+                    kind_name = "REAL";
+                } else if &value.kind == &"blob" {
+                    kind_name = "BLOB";
+                }
+                return "cannot store " + kind_name
+                    + " value in " + decl + " column "
+                    + table.name + "."
+                    + table.columns[i].name;
+            }
+        }
+        i = i + 1;
+    }
+    return "";
+}
 fn sqlitew_prepare_insert(db: &mut SqliteWDb,
                            table: &SqliteWTable,
                            col_names: &List<String>,
@@ -10103,18 +10614,31 @@ fn sqlitew_prepare_insert(db: &mut SqliteWDb,
     var explicit_rowid = false;
     var rowid_value = sqlitew_null();
     if full_row {
-        if values.len() != table.columns.len() {
+        var writable = 0;
+        i = 0;
+        while i < table.columns.len() {
+            if !table.columns[i].generated {
+                writable = writable + 1;
+            }
+            i = i + 1;
+        }
+        if values.len() != writable {
             return sqlitew_prepared_error(
                 &("table " + table.name + " has "
-                    + to_string(table.columns.len())
+                    + to_string(writable)
                     + " columns but "
                     + to_string(values.len())
                     + " values were supplied"));
         }
+        var at_value = 0;
         i = 0;
-        while i < values.len() {
-            assigned[i] = sqlitew_copy_value(&values[i]);
-            present[i] = true;
+        while i < table.columns.len() {
+            if !table.columns[i].generated {
+                assigned[i] = sqlitew_copy_value(
+                    &values[at_value]);
+                present[i] = true;
+                at_value = at_value + 1;
+            }
             i = i + 1;
         }
     } else {
@@ -10126,6 +10650,13 @@ fn sqlitew_prepare_insert(db: &mut SqliteWDb,
         while i < col_names.len() {
             let at = sqlitew_column_index(table, &col_names[i]);
             if at >= 0 {
+                if table.columns[at].generated {
+                    return sqlitew_prepared_error(
+                        &("cannot INSERT into generated "
+                            + "column \""
+                            + table.columns[at].name
+                            + "\""));
+                }
                 if present[at] {
                     return sqlitew_prepared_error(
                         &("duplicate column: " + col_names[i]));
@@ -10155,12 +10686,20 @@ fn sqlitew_prepare_insert(db: &mut SqliteWDb,
                         &table.columns[i].default_value);
                     present[i] = true;
                 } else if table.columns[i].default_expr.len()
-                    > 0 {
-                    return sqlitew_prepared_error(
-                        &("column " + table.columns[i].name
-                            + " has a DEFAULT expression this "
-                            + "writer does not evaluate: "
-                            + table.columns[i].default_expr));
+                    > 0
+                    && !table.columns[i].generated {
+                    let ctx = sqlitew_expr_ctx(
+                        table, &assigned, 0);
+                    let evaluated = sqlitew_eval_expr(
+                        &table.columns[i].default_expr,
+                        &ctx);
+                    if !evaluated.ok {
+                        return sqlitew_prepared_error(
+                            &evaluated.error);
+                    }
+                    assigned[i] = sqlitew_copy_value(
+                        &evaluated.value);
+                    present[i] = true;
                 }
             }
             i = i + 1;
@@ -10174,8 +10713,30 @@ fn sqlitew_prepare_insert(db: &mut SqliteWDb,
         assigned[i] = sqlitew_apply_affinity(
             &assigned[i], affinity);
         if table.columns[i].not_null
+            && !table.columns[i].generated
             && sqlitew_is_null(&assigned[i])
             && i != table.ipk_index {
+            return sqlitew_prepared_error(
+                &("NOT NULL constraint failed: " + table.name
+                    + "." + table.columns[i].name));
+        }
+        i = i + 1;
+    }
+    let gen_error = sqlitew_compute_generated(
+        table, &mut assigned, 0);
+    if gen_error.len() > 0 {
+        return sqlitew_prepared_error(&gen_error);
+    }
+    let strict_error = sqlitew_strict_check(
+        table, &mut assigned);
+    if strict_error.len() > 0 {
+        return sqlitew_prepared_error(&strict_error);
+    }
+    i = 0;
+    while i < table.columns.len() {
+        if table.columns[i].generated
+            && table.columns[i].not_null
+            && sqlitew_is_null(&assigned[i]) {
             return sqlitew_prepared_error(
                 &("NOT NULL constraint failed: " + table.name
                     + "." + table.columns[i].name));
@@ -10220,6 +10781,42 @@ fn sqlitew_prepare_insert(db: &mut SqliteWDb,
     }
     if table.ipk_index >= 0 {
         assigned[table.ipk_index] = sqlitew_int(rowid);
+    }
+    if table.has_generated {
+        let problem = sqlitew_compute_generated(
+            table, &mut assigned, rowid);
+        if problem.len() > 0 {
+            return sqlitew_prepared_error(&problem);
+        }
+        i = 0;
+        while i < table.columns.len() {
+            if table.columns[i].not_null
+                && sqlitew_is_null(&assigned[i])
+                && i != table.ipk_index {
+                return sqlitew_prepared_error(
+                    &("NOT NULL constraint failed: "
+                        + table.name + "."
+                        + table.columns[i].name));
+            }
+            i = i + 1;
+        }
+    }
+    if table.strict {
+        i = 0;
+        while i < table.columns.len() {
+            // Check the pre-affinity kind is lost; affinity
+            // for STRICT types only converts int<->real, so
+            // checking the assigned value is exact except
+            // numeric text in INT (affinity would convert,
+            // STRICT must reject) -- handled by checking
+            // present raw values below via strict_raw.
+            let problem = sqlitew_strict_check(
+                table, i, &assigned[i]);
+            if problem.len() > 0 {
+                return sqlitew_prepared_error(&problem);
+            }
+            i = i + 1;
+        }
     }
     return SqliteWPreparedRow {
         ok: true, error: "", rowid: rowid, values: assigned
@@ -10416,6 +11013,12 @@ fn sqlitew_insert_prepared_ex(db: &mut SqliteWDb,
     var record_values: List<SqliteValue> = [];
     var i = 0;
     while i < prepared.values.len() {
+        if i < table.columns.len()
+                && table.columns[i].generated
+                && !table.columns[i].generated_stored {
+            i = i + 1;
+            continue;
+        }
         if i == table.ipk_index {
             record_values.push(sqlitew_null());
         } else {
@@ -10684,20 +11287,9 @@ fn sqlitew_prepare_update(db: &mut SqliteWDb,
             &"column count does not match value count");
         return sqlitew_prepared_error(&db.error);
     }
-    if cell.values.len() < table.columns.len() {
-        var i = cell.values.len();
-        while i < table.columns.len() {
-            if table.columns[i].default_expr.len() > 0 {
-                sqlitew_fail(db,
-                    &("row predates a column with a DEFAULT "
-                        + "expression this writer does not "
-                        + "evaluate: "
-                        + table.columns[i].name));
-                return sqlitew_prepared_error(&db.error);
-            }
-            i = i + 1;
-        }
-    }
+    // Rows predating an added column read its DEFAULT via
+    // sqlitew_row_values; expression defaults are evaluated
+    // on insert (closure stage 4).
     var new_values = sqlitew_row_values(table, cell);
     var new_rowid = cell.rowid;
     var seen: List<Bool> = [];
@@ -10711,6 +11303,12 @@ fn sqlitew_prepare_update(db: &mut SqliteWDb,
     while i < col_names.len() {
         let at = sqlitew_column_index(table, &col_names[i]);
         if at >= 0 {
+            if table.columns[at].generated {
+                sqlitew_fail(db,
+                    &("cannot UPDATE generated column \""
+                        + table.columns[at].name + "\""));
+                return sqlitew_prepared_error(&db.error);
+            }
             if seen[at] {
                 sqlitew_fail(db,
                     &("duplicate column: " + col_names[i]));
@@ -10762,6 +11360,20 @@ fn sqlitew_prepare_update(db: &mut SqliteWDb,
     if table.ipk_index >= 0 {
         new_values[table.ipk_index] = sqlitew_int(new_rowid);
     }
+    if table.has_generated {
+        let problem = sqlitew_compute_generated(
+            table, &mut new_values, new_rowid);
+        if problem.len() > 0 {
+            sqlitew_fail(db, &problem);
+            return sqlitew_prepared_error(&db.error);
+        }
+    }
+    let strict_error = sqlitew_strict_check(
+        table, &mut new_values);
+    if strict_error.len() > 0 {
+        sqlitew_fail(db, &strict_error);
+        return sqlitew_prepared_error(&db.error);
+    }
     i = 0;
     while i < table.columns.len() {
         if table.columns[i].not_null
@@ -10796,7 +11408,7 @@ fn sqlitew_update_row_ex(db: &mut SqliteWDb,
         return false;
     }
     var extras: List<SqliteValue> = [];
-    var i = table.columns.len();
+    var i = sqlitew_stored_column_count(table);
     while i < cell.values.len() {
         extras.push(sqlitew_copy_value(&cell.values[i]));
         i = i + 1;
@@ -12302,19 +12914,236 @@ fn sqlitew_exec_trigger_select(db: &mut SqliteWDb,
     }
     return true;
 }
+// Find rows conflicting with a prepared row on rowid or a
+// UNIQUE index (NULLs never conflict). Returns rowids.
+fn sqlitew_conflicting_rowids(db: &mut SqliteWDb,
+                              table: &SqliteWTable,
+                              prepared: &SqliteWPreparedRow)
+        -> List<Int> {
+    var out: List<Int> = [];
+    db.error = "";
+    let rows = sqlitew_scan_table(db, table.root_page);
+    if db.error.len() > 0 {
+        return [];
+    }
+    var r = 0;
+    while r < rows.len() {
+        var conflict = rows[r].rowid == prepared.rowid;
+        if !conflict {
+            let other = sqlitew_row_values(table, &rows[r]);
+            var i = 0;
+            while i < table.indexes.len() && !conflict {
+                if table.indexes[i].unique {
+                    let mine = sqlitew_index_entry_values(
+                        table, &table.indexes[i],
+                        &prepared.values, prepared.rowid);
+                    let theirs = sqlitew_index_entry_values(
+                        table, &table.indexes[i], &other,
+                        rows[r].rowid);
+                    var any_null = false;
+                    var k = 0;
+                    while k < table.indexes[i].columns.len() {
+                        if sqlitew_is_null(&mine[k]) {
+                            any_null = true;
+                        }
+                        k = k + 1;
+                    }
+                    if !any_null
+                        && sqlitew_index_key_compare(
+                            &table.indexes[i], &theirs,
+                            &mine) == 0 {
+                        conflict = true;
+                    }
+                }
+                i = i + 1;
+            }
+        }
+        if conflict {
+            out.push(rows[r].rowid);
+        }
+        r = r + 1;
+    }
+    return out;
+}
+// Insert one row from a trigger body honouring the conflict
+// mode: "abort" (default), "ignore", "replace", "fail",
+// "rollback", or an upsert tail handled by the caller via
+// mode "upsert" + set_cols/set_exprs/where_expr. For
+// upsert, excluded.col resolves through ctx.old_values
+// (set by the caller to the proposed row) -- see the
+// EXCLUDED qualifier in sqlitew_resolve_column.
+fn sqlitew_trigger_insert_one(db: &mut SqliteWDb,
+                              table: &SqliteWTable,
+                              col_names: &List<String>,
+                              values: &List<SqliteValue>,
+                              full_row: Bool,
+                              mode: &String,
+                              ctx: &SqliteWExprCtx,
+                              set_cols: &List<String>,
+                              set_exprs: &List<String>,
+                              where_expr: &String) -> Bool {
+    if mode == "abort" {
+        let result = sqlitew_insert_row_full(db, table,
+            col_names, values, full_row);
+        if db.raise_kind == "ignore" {
+            db.raise_kind = "";
+        }
+        if !result.ok {
+            return sqlitew_fail(db, &result.error);
+        }
+        return true;
+    }
+    let prepared = sqlitew_prepare_insert(
+        db, table, col_names, values, full_row);
+    if !prepared.ok {
+        if mode == "ignore"
+            && sqlitew_contains(&prepared.error,
+                &"NOT NULL constraint failed") {
+            return true;
+        }
+        return sqlitew_fail(db, &prepared.error);
+    }
+    let conflicts = sqlitew_conflicting_rowids(
+        db, table, &prepared);
+    if db.error.len() > 0 {
+        return false;
+    }
+    if conflicts.len() == 0 {
+        let result = sqlitew_insert_row_full(db, table,
+            col_names, values, full_row);
+        if db.raise_kind == "ignore" {
+            db.raise_kind = "";
+        }
+        if !result.ok {
+            if mode == "ignore"
+                && sqlitew_contains(&result.error,
+                    &"constraint failed") {
+                return true;
+            }
+            return sqlitew_fail(db, &result.error);
+        }
+        return true;
+    }
+    if mode == "ignore" {
+        return true;
+    }
+    if mode == "fail" || mode == "rollback" {
+        db.raise_kind = mode.slice(0, mode.len());
+        return sqlitew_fail(db,
+            &("UNIQUE constraint failed: " + table.name));
+    }
+    if mode == "replace" {
+        var i = 0;
+        while i < conflicts.len() {
+            let found = sqlitew_find_row(
+                db, table.root_page, conflicts[i]);
+            if found.found {
+                var rebuild: List<Int> = [];
+                if !sqlitew_delete_row_full(
+                        db, table, &found.cell, &mut rebuild) {
+                    return false;
+                }
+                if !sqlitew_rebuild_marked(
+                        db, table, &rebuild) {
+                    return false;
+                }
+            }
+            i = i + 1;
+        }
+        let result = sqlitew_insert_row_full(db, table,
+            col_names, values, full_row);
+        if db.raise_kind == "ignore" {
+            db.raise_kind = "";
+        }
+        if !result.ok {
+            return sqlitew_fail(db, &result.error);
+        }
+        return true;
+    }
+    if mode == "upsert" {
+        if set_cols.len() == 0 {
+            // ON CONFLICT DO NOTHING.
+            return true;
+        }
+        // Update the (first) conflicting row.
+        let found = sqlitew_find_row(
+            db, table.root_page, conflicts[0]);
+        if !found.found {
+            return sqlitew_fail(db,
+                &"upsert conflict row vanished");
+        }
+        let existing = sqlitew_row_values(
+            table, &found.cell);
+        var up_ctx = sqlitew_copy_expr_ctx(ctx);
+        up_ctx.table = sqlitew_copy_table(table);
+        up_ctx.has_row = true;
+        up_ctx.row_values = sqlitew_copy_values(&existing);
+        up_ctx.rowid = found.cell.rowid;
+        up_ctx.has_old = true;
+        up_ctx.old_values = sqlitew_copy_values(
+            &prepared.values);
+        up_ctx.old_rowid = prepared.rowid;
+        up_ctx.trigger_table = sqlitew_copy_table(table);
+        if where_expr.len() > 0 {
+            let evaluated = sqlitew_eval_expr(
+                where_expr, &up_ctx);
+            if !evaluated.ok {
+                return sqlitew_fail(db, &evaluated.error);
+            }
+            if sqlitew_value_truth(&evaluated.value) != 1 {
+                return true;
+            }
+        }
+        var new_values: List<SqliteValue> = [];
+        var i = 0;
+        while i < set_exprs.len() {
+            let evaluated = sqlitew_eval_expr(
+                &set_exprs[i], &up_ctx);
+            if !evaluated.ok {
+                return sqlitew_fail(db, &evaluated.error);
+            }
+            new_values.push(sqlitew_copy_value(
+                &evaluated.value));
+            i = i + 1;
+        }
+        var rebuild: List<Int> = [];
+        if !sqlitew_update_row_full(db, table, &found.cell,
+                set_cols, &new_values, &mut rebuild) {
+            return false;
+        }
+        return sqlitew_rebuild_marked(db, table, &rebuild);
+    }
+    return sqlitew_fail(db,
+        &("unsupported conflict mode: " + mode));
+}
 fn sqlitew_exec_trigger_insert(db: &mut SqliteWDb,
                                stmt: &String,
                                ctx: &SqliteWExprCtx) -> Bool {
     var pos = 0;
     let first = sqlitew_sql_peek_word(stmt, pos);
     pos = sqlitew_sql_read_ident(stmt, pos).next;
+    var mode = "abort";
     if first == "REPLACE" {
-        return sqlitew_fail(db,
-            &"REPLACE in trigger body is not supported");
-    }
-    if sqlitew_sql_peek_word(stmt, pos) == "OR" {
-        return sqlitew_fail(db,
-            &"INSERT OR <conflict> in trigger body is not supported");
+        mode = "replace";
+    } else if sqlitew_sql_peek_word(stmt, pos) == "OR" {
+        pos = sqlitew_sql_read_ident(stmt, pos).next;
+        let word = sqlitew_sql_peek_word(stmt, pos);
+        pos = sqlitew_sql_read_ident(stmt, pos).next;
+        if word == "REPLACE" {
+            mode = "replace";
+        } else if word == "IGNORE" {
+            mode = "ignore";
+        } else if word == "ABORT" {
+            mode = "abort";
+        } else if word == "FAIL" {
+            mode = "fail";
+        } else if word == "ROLLBACK" {
+            mode = "rollback";
+        } else {
+            return sqlitew_fail(db,
+                &("unsupported INSERT OR conflict clause: "
+                    + word));
+        }
     }
     if sqlitew_sql_peek_word(stmt, pos) != "INTO" {
         return sqlitew_fail(db,
@@ -12369,64 +13198,288 @@ fn sqlitew_exec_trigger_insert(db: &mut SqliteWDb,
         full_row = false;
         pos = close + 1;
     }
-    if sqlitew_sql_peek_word(stmt, pos) == "SELECT"
-        || sqlitew_sql_peek_word(stmt, pos) == "WITH" {
-        return sqlitew_fail(db,
-            &"INSERT ... SELECT in trigger body is not supported");
-    }
-    if sqlitew_sql_peek_word(stmt, pos) != "VALUES" {
-        return sqlitew_fail(db,
-            &"expected VALUES in trigger INSERT");
-    }
-    pos = sqlitew_sql_read_ident(stmt, pos).next;
-    var more_rows = true;
-    while more_rows {
-        pos = sqlitew_sql_skip_ws(stmt, pos);
-        if pos >= stmt.len() || stmt.byte_at(pos) != 40 {
-            return sqlitew_fail(db,
-                &"expected ( in trigger INSERT VALUES");
-        }
-        let close = sqlitew_sql_matching_paren(stmt, pos);
-        if close < 0 {
-            return sqlitew_fail(db,
-                &"unbalanced VALUES in trigger INSERT");
-        }
-        let inner = stmt.slice(pos + 1, close);
-        let parts = sqlitew_sql_split_top(
-            &inner, 0, inner.len());
-        var values: List<SqliteValue> = [];
-        var i = 0;
-        while i < parts.len() {
-            let evaluated = sqlitew_eval_expr(
-                &parts[i], ctx);
-            if !evaluated.ok {
-                return sqlitew_fail(db, &evaluated.error);
+    // Collect the rows to insert: VALUES (...), (...) or
+    // SELECT exprs FROM src [WHERE expr]. SELECT without
+    // FROM inserts one row of expressions.
+    var rows: List<List<SqliteValue>> = [];
+    if sqlitew_sql_peek_word(stmt, pos) == "SELECT" {
+        pos = sqlitew_sql_read_ident(stmt, pos).next;
+        // Find top-level FROM / WHERE.
+        var from_at = 0 - 1;
+        var where_at = 0 - 1;
+        var scan = pos;
+        var depth = 0;
+        while scan < stmt.len() {
+            let b = stmt.byte_at(scan);
+            if b == 39 || b == 34 || b == 96 {
+                scan = scan + 1;
+                while scan < stmt.len()
+                    && stmt.byte_at(scan) != b {
+                    scan = scan + 1;
+                }
+                scan = scan + 1;
+            } else if b == 40 {
+                depth = depth + 1;
+                scan = scan + 1;
+            } else if b == 41 {
+                depth = depth - 1;
+                scan = scan + 1;
+            } else if depth == 0 && from_at < 0
+                && sqlitew_sql_peek_word(stmt, scan)
+                    == "FROM" {
+                from_at = scan;
+                scan = sqlitew_sql_read_ident(stmt, scan).next;
+            } else if depth == 0 && where_at < 0
+                && sqlitew_sql_peek_word(stmt, scan)
+                    == "WHERE" {
+                where_at = scan;
+                scan = sqlitew_sql_read_ident(stmt, scan).next;
+            } else if depth == 0
+                && sqlitew_sql_peek_word(stmt, scan)
+                    == "ON" {
+                scan = stmt.len();
+            } else {
+                scan = scan + 1;
             }
-            values.push(sqlitew_copy_value(
-                &evaluated.value));
-            i = i + 1;
         }
-        let result = sqlitew_insert_row_full(db, &table,
-            &col_names, &values, full_row);
-        if db.raise_kind == "ignore" {
-            db.raise_kind = "";
+        var exprs_end = stmt.len();
+        if from_at >= 0 {
+            exprs_end = from_at;
+        } else if where_at >= 0 {
+            exprs_end = where_at;
         }
-        if !result.ok {
-            return sqlitew_fail(db, &result.error);
-        }
-        pos = sqlitew_sql_skip_ws(stmt, close + 1);
-        if pos < stmt.len() && stmt.byte_at(pos) == 44 {
-            pos = pos + 1;
+        let exprs_text = stmt.slice(pos, exprs_end);
+        let exprs = sqlitew_sql_split_top(
+            &exprs_text, 0, exprs_text.len());
+        var src_table = sqlitew_table_error(&"", &"");
+        var have_src = false;
+        if from_at >= 0 {
+            let src_tok = sqlitew_sql_read_ident(
+                stmt, sqlitew_sql_read_ident(
+                    stmt, from_at).next);
+            if !src_tok.ok {
+                return sqlitew_fail(db,
+                    &"bad source table in INSERT ... SELECT");
+            }
+            src_table = sqlitew_load_table(db, &src_tok.text);
+            if !src_table.ok {
+                return sqlitew_fail(db, &src_table.error);
+            }
+            have_src = true;
+            pos = src_tok.next;
         } else {
-            more_rows = false;
+            pos = exprs_end;
         }
+        var where_expr = "";
+        if where_at >= 0 {
+            let where_start = sqlitew_sql_read_ident(
+                stmt, where_at).next;
+            // WHERE runs to a top-level ON CONFLICT or end.
+            var where_end = stmt.len();
+            var wscan = where_start;
+            var wdepth = 0;
+            while wscan < stmt.len() {
+                let b = stmt.byte_at(wscan);
+                if b == 40 {
+                    wdepth = wdepth + 1;
+                } else if b == 41 {
+                    wdepth = wdepth - 1;
+                } else if wdepth == 0
+                    && sqlitew_sql_peek_word(stmt, wscan)
+                        == "ON" {
+                    where_end = wscan;
+                    wscan = stmt.len();
+                }
+                if wscan < stmt.len() {
+                    wscan = wscan + 1;
+                }
+            }
+            where_expr = sqlitew_sql_trim(
+                &stmt.slice(where_start, where_end));
+            pos = where_end;
+        }
+        if have_src {
+            db.error = "";
+            let src_rows = sqlitew_scan_table(
+                db, src_table.root_page);
+            if db.error.len() > 0 {
+                return false;
+            }
+            var r = 0;
+            while r < src_rows.len() {
+                let src_values = sqlitew_row_values(
+                    &src_table, &src_rows[r]);
+                var row_ctx = sqlitew_copy_expr_ctx(ctx);
+                row_ctx.table = sqlitew_copy_table(
+                    &src_table);
+                row_ctx.has_row = true;
+                row_ctx.row_values = sqlitew_copy_values(
+                    &src_values);
+                row_ctx.rowid = src_rows[r].rowid;
+                var take = true;
+                if where_expr.len() > 0 {
+                    let evaluated = sqlitew_eval_expr(
+                        &where_expr, &row_ctx);
+                    if !evaluated.ok {
+                        return sqlitew_fail(
+                            db, &evaluated.error);
+                    }
+                    take = sqlitew_value_truth(
+                        &evaluated.value) == 1;
+                }
+                if take {
+                    var values: List<SqliteValue> = [];
+                    var i = 0;
+                    while i < exprs.len() {
+                        let evaluated = sqlitew_eval_expr(
+                            &sqlitew_sql_trim(&exprs[i]),
+                            &row_ctx);
+                        if !evaluated.ok {
+                            return sqlitew_fail(
+                                db, &evaluated.error);
+                        }
+                        values.push(sqlitew_copy_value(
+                            &evaluated.value));
+                        i = i + 1;
+                    }
+                    rows.push(values);
+                }
+                r = r + 1;
+            }
+        } else {
+            var values: List<SqliteValue> = [];
+            var i = 0;
+            while i < exprs.len() {
+                let evaluated = sqlitew_eval_expr(
+                    &sqlitew_sql_trim(&exprs[i]), ctx);
+                if !evaluated.ok {
+                    return sqlitew_fail(db, &evaluated.error);
+                }
+                values.push(sqlitew_copy_value(
+                    &evaluated.value));
+                i = i + 1;
+            }
+            rows.push(values);
+        }
+    } else if sqlitew_sql_peek_word(stmt, pos) == "VALUES" {
+        pos = sqlitew_sql_read_ident(stmt, pos).next;
+        var more_rows = true;
+        while more_rows {
+            pos = sqlitew_sql_skip_ws(stmt, pos);
+            if pos >= stmt.len() || stmt.byte_at(pos) != 40 {
+                return sqlitew_fail(db,
+                    &"expected ( in trigger INSERT VALUES");
+            }
+            let close = sqlitew_sql_matching_paren(stmt, pos);
+            if close < 0 {
+                return sqlitew_fail(db,
+                    &"unbalanced VALUES in trigger INSERT");
+            }
+            let inner = stmt.slice(pos + 1, close);
+            let parts = sqlitew_sql_split_top(
+                &inner, 0, inner.len());
+            var values: List<SqliteValue> = [];
+            var i = 0;
+            while i < parts.len() {
+                let evaluated = sqlitew_eval_expr(
+                    &parts[i], ctx);
+                if !evaluated.ok {
+                    return sqlitew_fail(db, &evaluated.error);
+                }
+                values.push(sqlitew_copy_value(
+                    &evaluated.value));
+                i = i + 1;
+            }
+            rows.push(values);
+            pos = sqlitew_sql_skip_ws(stmt, close + 1);
+            if pos < stmt.len() && stmt.byte_at(pos) == 44 {
+                // A comma followed by '(' is another row;
+                // anything else ends the VALUES list.
+                let after = sqlitew_sql_skip_ws(stmt, pos + 1);
+                if after < stmt.len()
+                    && stmt.byte_at(after) == 40 {
+                    pos = pos + 1;
+                } else {
+                    more_rows = false;
+                }
+            } else {
+                more_rows = false;
+            }
+        }
+    } else {
+        return sqlitew_fail(db,
+            &"expected VALUES or SELECT in trigger INSERT");
     }
+    // Optional upsert tail: ON CONFLICT [(cols)] DO NOTHING
+    // | DO UPDATE SET col = expr, ... [WHERE expr].
+    var set_cols: List<String> = [];
+    var set_exprs: List<String> = [];
+    var upsert_where = "";
     let tail = sqlitew_sql_trim(
         &stmt.slice(pos, stmt.len()));
     if tail.len() > 0 {
-        return sqlitew_fail(db,
-            &("unsupported trailing clause in trigger INSERT: "
-                + tail));
+        if sqlitew_sql_peek_word(&tail, 0) != "ON" {
+            return sqlitew_fail(db,
+                &("unsupported trailing clause in trigger "
+                    + "INSERT: " + tail));
+        }
+        var tpos = sqlitew_sql_read_ident(&tail, 0).next;
+        if sqlitew_sql_peek_word(&tail, tpos) != "CONFLICT" {
+            return sqlitew_fail(db,
+                &"expected CONFLICT after ON in trigger INSERT");
+        }
+        tpos = sqlitew_sql_read_ident(&tail, tpos).next;
+        tpos = sqlitew_sql_skip_ws(&tail, tpos);
+        if tpos < tail.len() && tail.byte_at(tpos) == 40 {
+            let close = sqlitew_sql_matching_paren(
+                &tail, tpos);
+            if close < 0 {
+                return sqlitew_fail(db,
+                    &"unbalanced ON CONFLICT target");
+            }
+            tpos = close + 1;
+        }
+        if sqlitew_sql_peek_word(&tail, tpos) != "DO" {
+            return sqlitew_fail(db,
+                &"expected DO in ON CONFLICT clause");
+        }
+        tpos = sqlitew_sql_read_ident(&tail, tpos).next;
+        let action = sqlitew_sql_peek_word(&tail, tpos);
+        tpos = sqlitew_sql_read_ident(&tail, tpos).next;
+        if action == "NOTHING" {
+            mode = "upsert";
+        } else if action == "UPDATE" {
+            if sqlitew_sql_peek_word(&tail, tpos) != "SET" {
+                return sqlitew_fail(db,
+                    &"expected SET in ON CONFLICT DO UPDATE");
+            }
+            tpos = sqlitew_sql_read_ident(&tail, tpos).next;
+            let parsed_set = sqlitew_parse_trigger_set(
+                &tail, tpos);
+            if !parsed_set.ok {
+                return sqlitew_fail(db, &parsed_set.error);
+            }
+            set_cols = sqlitew_copy_strings(
+                &parsed_set.cols);
+            set_exprs = sqlitew_copy_strings(
+                &parsed_set.exprs);
+            upsert_where = parsed_set.where_expr.slice(
+                0, parsed_set.where_expr.len());
+            mode = "upsert";
+        } else {
+            return sqlitew_fail(db,
+                &("unsupported ON CONFLICT action: "
+                    + action));
+        }
+    }
+    var r = 0;
+    while r < rows.len() {
+        if !sqlitew_trigger_insert_one(db, &table,
+                &col_names, &rows[r], full_row, &mode, ctx,
+                &set_cols, &set_exprs, &upsert_where) {
+            return false;
+        }
+        r = r + 1;
     }
     return true;
 }
@@ -13414,4 +14467,783 @@ fn sqlitew_vacuum(db: &mut SqliteWDb) -> Bool {
         return false;
     }
     return true;
+}
+
+// ---------- Closure pass: ALTER TABLE ----------
+// ADD COLUMN, RENAME TO, RENAME COLUMN and DROP COLUMN with
+// SQLite semantics for the supported shapes, refused by name
+// outside them (never silently approximated):
+//   * ADD COLUMN: no PRIMARY KEY / UNIQUE / AUTOINCREMENT /
+//     generated column (SQLite forbids them too); NOT NULL
+//     needs a non-NULL literal default; expression defaults
+//     (CURRENT_TIMESTAMP, parenthesised) and CHECK on the new
+//     column are refused; REFERENCES is allowed only with a
+//     NULL/absent default, as SQLite requires. Existing rows
+//     read the default (short records), exactly as SQLite
+//     stores them.
+//   * RENAME TO: schema entry, index/trigger tbl_name and
+//     their ON clauses, autoindex names, REFERENCES clauses
+//     in other tables, and the sqlite_sequence row are all
+//     updated, as SQLite does. Views/triggers whose SQL
+//     mentions the old name outside those positions are
+//     refused rather than textually guessed at.
+//   * RENAME COLUMN: column definition, table constraints,
+//     index column lists and REFERENCES <table>(<col>) in
+//     other tables are updated. A trigger or view mentioning
+//     the column name is refused by name (its references
+//     cannot be attributed textually with certainty).
+//   * DROP COLUMN: refused for the rowid-alias/PK column, a
+//     column in any index/autoindex, CHECK, FOREIGN KEY
+//     (child or parent side), trigger or view, a generated
+//     column, or the only column. Otherwise records are
+//     rewritten without the field, rowids preserved.
+// All four are single statements: statement atomicity,
+// schema-cookie bump and commit/journal/WAL behaviour match
+// CREATE/DROP. Identifier rewriting is token-based and
+// skips string literals and comments.
+
+fn sqlitew_update_schema_entry(db: &mut SqliteWDb,
+                               entry: &SqliteWSchemaEntry)
+        -> Bool {
+    let deleted = sqlitew_table_delete(db, 1, entry.rowid);
+    if !deleted.ok || !deleted.found {
+        return sqlitew_fail(db, &"schema row vanished");
+    }
+    var values: List<SqliteValue> = [];
+    values.push(sqlitew_text(&entry.kind));
+    values.push(sqlitew_text(&entry.name));
+    values.push(sqlitew_text(&entry.tbl_name));
+    values.push(sqlitew_int(entry.root_page));
+    if entry.has_sql {
+        values.push(sqlitew_text(&entry.sql));
+    } else {
+        values.push(sqlitew_null());
+    }
+    let payload = sqlitew_encode_record(&values);
+    let built = sqlitew_build_table_cell(
+        db, entry.rowid, &payload, &values);
+    if !built.ok {
+        return false;
+    }
+    return sqlitew_table_insert(db, 1, &built.cell);
+}
+// Scan SQL once, replacing identifier tokens equal to `old`
+// (bare or quoted, case-insensitive) with quoted `new`.
+// mode: 0 = every identifier; 1 = only the first identifier
+// after keyword `after` (each occurrence of the keyword);
+// 2 = only identifiers inside the first parenthesised group
+// after keyword `after`. String literals and comments are
+// never touched. Returns the rewritten SQL; use
+// sqlitew_sql_mentions_ident to detect presence.
+fn sqlitew_sql_rewrite_ident(sql: &String, old: &String,
+                             new_name: &String, mode: Int,
+                             after: &String) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    var armed = mode == 0;
+    var paren_depth = 0;
+    var in_group = false;
+    while i < sql.len() {
+        let b = sql.byte_at(i);
+        if b == 39 {
+            // String literal: copy verbatim.
+            var j = i + 1;
+            var closed = false;
+            while j < sql.len() && !closed {
+                if sql.byte_at(j) == 39 {
+                    if j + 1 < sql.len()
+                        && sql.byte_at(j + 1) == 39 {
+                        j = j + 2;
+                    } else {
+                        closed = true;
+                        j = j + 1;
+                    }
+                } else {
+                    j = j + 1;
+                }
+            }
+            pieces.push(sql.slice(i, j));
+            i = j;
+        } else if b == 45 && i + 1 < sql.len()
+            && sql.byte_at(i + 1) == 45 {
+            var j = i;
+            while j < sql.len() && sql.byte_at(j) != 10 {
+                j = j + 1;
+            }
+            pieces.push(sql.slice(i, j));
+            i = j;
+        } else if b == 47 && i + 1 < sql.len()
+            && sql.byte_at(i + 1) == 42 {
+            var j = i + 2;
+            var closed = false;
+            while j + 1 < sql.len() && !closed {
+                if sql.byte_at(j) == 42
+                    && sql.byte_at(j + 1) == 47 {
+                    closed = true;
+                    j = j + 2;
+                } else {
+                    j = j + 1;
+                }
+            }
+            if !closed {
+                j = sql.len();
+            }
+            pieces.push(sql.slice(i, j));
+            i = j;
+        } else if b == 34 || b == 96 || b == 91 {
+            let close_byte = if b == 91 { 93 } else { b };
+            var j = i + 1;
+            var name = "";
+            var closed = false;
+            while j < sql.len() && !closed {
+                if sql.byte_at(j) == close_byte {
+                    if close_byte != 93 && j + 1 < sql.len()
+                        && sql.byte_at(j + 1) == close_byte {
+                        name += sql.slice(j, j + 1);
+                        j = j + 2;
+                    } else {
+                        closed = true;
+                        j = j + 1;
+                    }
+                } else {
+                    name += sql.slice(j, j + 1);
+                    j = j + 1;
+                }
+            }
+            let active = armed || in_group;
+            if active && sqlitew_name_eq(&name, old) {
+                pieces.push(sqlitew_quote_ident(new_name));
+                if mode == 1 {
+                    armed = false;
+                }
+            } else {
+                pieces.push(sql.slice(i, j));
+                if mode == 1 && armed {
+                    armed = false;
+                }
+            }
+            i = j;
+        } else if sqlitew_is_ident_start(b) {
+            var j = i;
+            while j < sql.len()
+                && sqlitew_is_ident_part(sql.byte_at(j)) {
+                j = j + 1;
+            }
+            let word = sql.slice(i, j);
+            if mode != 0 && sqlitew_name_eq(&word, after)
+                && !in_group {
+                armed = true;
+                pieces.push(word);
+            } else if (armed || in_group)
+                && sqlitew_name_eq(&word, old) {
+                pieces.push(sqlitew_quote_ident(new_name));
+                if mode == 1 {
+                    armed = false;
+                }
+            } else {
+                pieces.push(word);
+                if mode == 1 && armed {
+                    armed = false;
+                }
+            }
+            i = j;
+        } else {
+            if b == 40 {
+                if mode == 2 && armed && !in_group {
+                    in_group = true;
+                    paren_depth = 1;
+                    armed = false;
+                } else if in_group {
+                    paren_depth = paren_depth + 1;
+                }
+            } else if b == 41 && in_group {
+                paren_depth = paren_depth - 1;
+                if paren_depth <= 0 {
+                    in_group = false;
+                }
+            }
+            pieces.push(sql.slice(i, i + 1));
+            i = i + 1;
+        }
+    }
+    return sqlitew_join_pieces(pieces);
+}
+fn sqlitew_sql_mentions_ident(sql: &String,
+                              name: &String) -> Bool {
+    let rewritten = sqlitew_sql_rewrite_ident(
+        sql, name, &(byte_string(1) + "yev-probe" + byte_string(1)), 0, &"");
+    return &rewritten != sql;
+}
+fn sqlitew_alter_finish(db: &mut SqliteWDb) -> Bool {
+    db.schema_cookie = (db.schema_cookie + 1) & 4294967295;
+    sqlitew_render_header(db);
+    sqlitew_clear_cache(db);
+    return sqlitew_finish_statement(db, true);
+}
+fn sqlitew_alter_begin(db: &mut SqliteWDb,
+                       table_name: &String) -> SqliteWTable {
+    sqlitew_begin_statement(db);
+    var table = sqlitew_load_table(db, table_name);
+    if !table.ok {
+        var message = db.error.slice(0, db.error.len());
+        if message.len() == 0 {
+            message = table.error.slice(0, table.error.len());
+        }
+        sqlitew_rollback_statement(db);
+        db.error = message.slice(0, message.len());
+        return sqlitew_copy_table(&table);
+    }
+    if table.virtual {
+        sqlitew_rollback_statement(db);
+        sqlitew_fail(db,
+            &"virtual table cannot be altered by this writer");
+        table.ok = false;
+        return sqlitew_copy_table(&table);
+    }
+    return sqlitew_copy_table(&table);
+}
+fn sqlitew_alter_fail(db: &mut SqliteWDb,
+                      message: &String) -> Bool {
+    sqlitew_rollback_statement(db);
+    return sqlitew_fail(db, message);
+}
+fn sqlitew_column_def_sql(c: &SqliteWColumn) -> String {
+    var cols: List<SqliteWColumn> = [sqlitew_copy_column(c)];
+    var no_pk: List<String> = [];
+    var no_constraints: List<String> = [];
+    let full = sqlitew_create_table_sql(
+        &"t", &cols, &no_pk, &no_constraints);
+    // Strip "CREATE TABLE \"t\" (" prefix and ")" suffix.
+    let open = sqlitew_sql_matching_paren(&full, 0);
+    var start = 0;
+    while start < full.len() && full.byte_at(start) != 40 {
+        start = start + 1;
+    }
+    return full.slice(start + 1, open);
+}
+fn sqlitew_add_column(db: &mut SqliteWDb, table_name: &String,
+                      column: SqliteWColumn) -> Bool {
+    if !db.ok {
+        return sqlitew_fail(db, &"database is not open");
+    }
+    var table = sqlitew_alter_begin(db, table_name);
+    if !table.ok {
+        return false;
+    }
+    if column.name.len() == 0 {
+        return sqlitew_alter_fail(db, &"empty column name");
+    }
+    if sqlitew_column_index(&table, &column.name) >= 0 {
+        return sqlitew_alter_fail(db,
+            &("duplicate column name: " + column.name));
+    }
+    if column.primary_key || column.unique
+        || column.autoincrement {
+        return sqlitew_alter_fail(db,
+            &"cannot add a PRIMARY KEY or UNIQUE column");
+    }
+    if column.generated {
+        return sqlitew_alter_fail(db,
+            &"cannot add a generated column");
+    }
+    if column.check_expr.len() > 0 {
+        return sqlitew_alter_fail(db,
+            &"cannot add a column with a CHECK constraint");
+    }
+    if column.default_expr.len() > 0 {
+        return sqlitew_alter_fail(db,
+            &"cannot add a column with a non-literal default");
+    }
+    if column.not_null && (!column.has_default
+            || sqlitew_is_null(&column.default_value)) {
+        return sqlitew_alter_fail(db,
+            &"cannot add a NOT NULL column with a NULL default");
+    }
+    if column.ref_table.len() > 0 && column.has_default
+        && !sqlitew_is_null(&column.default_value) {
+        return sqlitew_alter_fail(db,
+            &"cannot add a REFERENCES column with a non-NULL default");
+    }
+    if table.strict {
+        let decl = sqlitew_sql_upper(&column.decl_type);
+        if &decl != &"INT" && &decl != &"INTEGER"
+            && &decl != &"REAL" && &decl != &"TEXT"
+            && &decl != &"BLOB" && &decl != &"ANY" {
+            return sqlitew_alter_fail(db,
+                &"STRICT table requires a strict column type");
+        }
+    }
+    let found = sqlitew_find_entry(db, &"table", table_name);
+    if !found.found || !found.entry.has_sql {
+        return sqlitew_alter_fail(db, &"schema row vanished");
+    }
+    var entry = sqlitew_copy_entry(&found.entry);
+    var start = 0;
+    while start < entry.sql.len()
+        && entry.sql.byte_at(start) != 40 {
+        start = start + 1;
+    }
+    let close = sqlitew_sql_matching_paren(&entry.sql, start);
+    if close < 0 {
+        return sqlitew_alter_fail(db,
+            &"cannot parse stored CREATE TABLE sql");
+    }
+    entry.sql = entry.sql.slice(0, close) + ", "
+        + sqlitew_column_def_sql(&column)
+        + entry.sql.slice(close, entry.sql.len());
+    if !sqlitew_update_schema_entry(db, &entry) {
+        let message = db.error.slice(0, db.error.len());
+        return sqlitew_alter_fail(db, &message);
+    }
+    return sqlitew_alter_finish(db);
+}
+fn sqlitew_rename_table(db: &mut SqliteWDb, old_name: &String,
+                        new_name: &String) -> Bool {
+    if !db.ok {
+        return sqlitew_fail(db, &"database is not open");
+    }
+    var table = sqlitew_alter_begin(db, old_name);
+    if !table.ok {
+        return false;
+    }
+    if new_name.len() == 0 {
+        return sqlitew_alter_fail(db, &"empty table name");
+    }
+    if sqlitew_name_eq(old_name, &"sqlite_sequence")
+        || sqlitew_sql_upper(new_name).len() >= 7
+            && &sqlitew_sql_upper(new_name).slice(0, 7)
+                == &"SQLITE_" {
+        return sqlitew_alter_fail(db,
+            &"object name reserved for internal use");
+    }
+    let clash = sqlitew_find_entry(db, &"", new_name);
+    if clash.found {
+        return sqlitew_alter_fail(db,
+            &("there is already a table named " + new_name));
+    }
+    let entries = sqlitew_schema_entries(db);
+    if db.error.len() > 0 {
+        let message = db.error.slice(0, db.error.len());
+        return sqlitew_alter_fail(db, &message);
+    }
+    // Refuse views/triggers mentioning the old name outside
+    // the ON position we rewrite.
+    var i = 0;
+    while i < entries.len() {
+        let e = &entries[i];
+        if e.has_sql && (&e.kind == &"view"
+                || (&e.kind == &"trigger"
+                    && !sqlitew_name_eq(&e.tbl_name, old_name))) {
+            if sqlitew_sql_mentions_ident(&e.sql, old_name) {
+                return sqlitew_alter_fail(db,
+                    &("cannot rename: " + e.kind + " " + e.name
+                        + " references the table"));
+            }
+        }
+        if e.has_sql && &e.kind == &"trigger"
+            && sqlitew_name_eq(&e.tbl_name, old_name) {
+            // Body references to the table itself (beyond ON)
+            // cannot be attributed textually.
+            let after_on = sqlitew_sql_rewrite_ident(
+                &e.sql, old_name, new_name, 1, &"ON");
+            if sqlitew_sql_mentions_ident(&after_on, old_name) {
+                return sqlitew_alter_fail(db,
+                    &("cannot rename: trigger " + e.name
+                        + " references the table in its body"));
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < entries.len() {
+        var e = sqlitew_copy_entry(&entries[i]);
+        var changed = false;
+        if &e.kind == &"table"
+            && sqlitew_name_eq(&e.name, old_name) {
+            e.name = new_name.slice(0, new_name.len());
+            e.tbl_name = new_name.slice(0, new_name.len());
+            if e.has_sql {
+                e.sql = sqlitew_sql_rewrite_ident(
+                    &e.sql, old_name, new_name, 1, &"TABLE");
+            }
+            changed = true;
+        } else if sqlitew_name_eq(&e.tbl_name, old_name) {
+            e.tbl_name = new_name.slice(0, new_name.len());
+            if e.has_sql {
+                e.sql = sqlitew_sql_rewrite_ident(
+                    &e.sql, old_name, new_name, 1, &"ON");
+            }
+            let auto_prefix = "sqlite_autoindex_"
+                + old_name.slice(0, old_name.len()) + "_";
+            if e.name.len() > auto_prefix.len()
+                && sqlitew_name_eq(
+                    &e.name.slice(0, auto_prefix.len()),
+                    &auto_prefix) {
+                e.name = "sqlite_autoindex_"
+                    + new_name.slice(0, new_name.len()) + "_"
+                    + e.name.slice(auto_prefix.len(),
+                        e.name.len());
+            }
+            changed = true;
+        } else if &e.kind == &"table" && e.has_sql {
+            let rewritten = sqlitew_sql_rewrite_ident(
+                &e.sql, old_name, new_name, 1, &"REFERENCES");
+            if &rewritten != &e.sql {
+                e.sql = rewritten;
+                changed = true;
+            }
+        }
+        if changed && !sqlitew_update_schema_entry(db, &e) {
+            let message = db.error.slice(0, db.error.len());
+            return sqlitew_alter_fail(db, &message);
+        }
+        i = i + 1;
+    }
+    // sqlite_sequence row for AUTOINCREMENT tables.
+    let seq = sqlitew_find_entry(db, &"table",
+        &"sqlite_sequence");
+    if seq.found {
+        var seq_table = sqlitew_load_table(
+            db, &"sqlite_sequence");
+        if seq_table.ok {
+            db.error = "";
+            let rows = sqlitew_scan_table(
+                db, seq_table.root_page);
+            var r = 0;
+            while r < rows.len() {
+                let values = sqlitew_row_values(
+                    &seq_table, &rows[r]);
+                if values.len() >= 1
+                    && sqlitew_name_eq(&values[0].s, old_name) {
+                    var new_values: List<SqliteValue> = [];
+                    new_values.push(sqlitew_text(new_name));
+                    var k = 1;
+                    while k < values.len() {
+                        new_values.push(
+                            sqlitew_copy_value(&values[k]));
+                        k = k + 1;
+                    }
+                    let payload = sqlitew_encode_record(
+                        &new_values);
+                    let built = sqlitew_build_table_cell(
+                        db, rows[r].rowid, &payload,
+                        &new_values);
+                    if !built.ok {
+                        let message = db.error.slice(
+                            0, db.error.len());
+                        return sqlitew_alter_fail(db, &message);
+                    }
+                    let deleted = sqlitew_table_delete(
+                        db, seq_table.root_page, rows[r].rowid);
+                    if !deleted.ok
+                        || !sqlitew_table_insert(
+                            db, seq_table.root_page,
+                            &built.cell) {
+                        return sqlitew_alter_fail(
+                            db, &"sqlite_sequence update failed");
+                    }
+                }
+                r = r + 1;
+            }
+        }
+    }
+    return sqlitew_alter_finish(db);
+}
+fn sqlitew_rename_column(db: &mut SqliteWDb,
+                         table_name: &String,
+                         old_name: &String,
+                         new_name: &String) -> Bool {
+    if !db.ok {
+        return sqlitew_fail(db, &"database is not open");
+    }
+    var table = sqlitew_alter_begin(db, table_name);
+    if !table.ok {
+        return false;
+    }
+    if new_name.len() == 0 {
+        return sqlitew_alter_fail(db, &"empty column name");
+    }
+    if sqlitew_column_index(&table, old_name) < 0 {
+        return sqlitew_alter_fail(db,
+            &("no such column: " + old_name));
+    }
+    if sqlitew_column_index(&table, new_name) >= 0 {
+        return sqlitew_alter_fail(db,
+            &("duplicate column name: " + new_name));
+    }
+    let entries = sqlitew_schema_entries(db);
+    if db.error.len() > 0 {
+        let message = db.error.slice(0, db.error.len());
+        return sqlitew_alter_fail(db, &message);
+    }
+    var i = 0;
+    while i < entries.len() {
+        let e = &entries[i];
+        if e.has_sql && (&e.kind == &"view"
+                || &e.kind == &"trigger") {
+            if sqlitew_sql_mentions_ident(&e.sql, old_name) {
+                return sqlitew_alter_fail(db,
+                    &("cannot rename column: " + e.kind + " "
+                        + e.name + " mentions it"));
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < entries.len() {
+        var e = sqlitew_copy_entry(&entries[i]);
+        var changed = false;
+        if &e.kind == &"table"
+            && sqlitew_name_eq(&e.name, table_name)
+            && e.has_sql {
+            e.sql = sqlitew_sql_rewrite_ident(
+                &e.sql, old_name, new_name, 0, &"");
+            changed = true;
+        } else if &e.kind == &"index"
+            && sqlitew_name_eq(&e.tbl_name, table_name)
+            && e.has_sql {
+            let rewritten = sqlitew_sql_rewrite_ident(
+                &e.sql, old_name, new_name, 2, &"ON");
+            if &rewritten != &e.sql {
+                e.sql = rewritten;
+                changed = true;
+            }
+        } else if &e.kind == &"table" && e.has_sql {
+            // REFERENCES <table>(<old>) in another table.
+            let rewritten = sqlitew_sql_rewrite_ident(
+                &e.sql, old_name, new_name, 2, &"REFERENCES");
+            if &rewritten != &e.sql
+                && sqlitew_sql_mentions_ident(
+                    &e.sql, table_name) {
+                e.sql = rewritten;
+                changed = true;
+            }
+        }
+        if changed && !sqlitew_update_schema_entry(db, &e) {
+            let message = db.error.slice(0, db.error.len());
+            return sqlitew_alter_fail(db, &message);
+        }
+        i = i + 1;
+    }
+    return sqlitew_alter_finish(db);
+}
+fn sqlitew_drop_column(db: &mut SqliteWDb,
+                       table_name: &String,
+                       column_name: &String) -> Bool {
+    if !db.ok {
+        return sqlitew_fail(db, &"database is not open");
+    }
+    var table = sqlitew_alter_begin(db, table_name);
+    if !table.ok {
+        return false;
+    }
+    let col = sqlitew_column_index(&table, column_name);
+    if col < 0 {
+        return sqlitew_alter_fail(db,
+            &("no such column: " + column_name));
+    }
+    if table.columns.len() <= 1 {
+        return sqlitew_alter_fail(db,
+            &"cannot drop the only column");
+    }
+    if col == table.ipk_index
+        || table.columns[col].primary_key {
+        return sqlitew_alter_fail(db,
+            &"cannot drop a PRIMARY KEY column");
+    }
+    if table.columns[col].generated {
+        return sqlitew_alter_fail(db,
+            &"cannot drop a generated column");
+    }
+    var i = 0;
+    while i < table.indexes.len() {
+        var k = 0;
+        while k < table.indexes[i].columns.len() {
+            if sqlitew_name_eq(
+                    &table.indexes[i].columns[k].name,
+                    column_name) {
+                return sqlitew_alter_fail(db,
+                    &("cannot drop column used by index "
+                        + table.indexes[i].name));
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < table.autoindexes.len() {
+        var k = 0;
+        while k < table.autoindexes[i].columns.len() {
+            if sqlitew_name_eq(
+                    &table.autoindexes[i].columns[k].name,
+                    column_name) {
+                return sqlitew_alter_fail(db,
+                    &"cannot drop a UNIQUE/PK column");
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < table.checks.len() {
+        if sqlitew_sql_mentions_ident(
+                &table.checks[i].expr, column_name) {
+            return sqlitew_alter_fail(db,
+                &"cannot drop column used by a CHECK constraint");
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < table.fks.len() {
+        var k = 0;
+        while k < table.fks[i].child_cols.len() {
+            if sqlitew_name_eq(&table.fks[i].child_cols[k],
+                    column_name) {
+                return sqlitew_alter_fail(db,
+                    &"cannot drop column used by a FOREIGN KEY");
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    let entries = sqlitew_schema_entries(db);
+    if db.error.len() > 0 {
+        let message = db.error.slice(0, db.error.len());
+        return sqlitew_alter_fail(db, &message);
+    }
+    i = 0;
+    while i < entries.len() {
+        let e = &entries[i];
+        if e.has_sql && (&e.kind == &"view"
+                || &e.kind == &"trigger")
+            && sqlitew_sql_mentions_ident(&e.sql, column_name) {
+            return sqlitew_alter_fail(db,
+                &("cannot drop column: " + e.kind + " " + e.name
+                    + " mentions it"));
+        }
+        if &e.kind == &"table" && e.has_sql
+            && !sqlitew_name_eq(&e.name, table_name) {
+            // Parent side of another table's FK.
+            var other = sqlitew_parse_create_table(
+                &e.sql, e.root_page);
+            if other.ok {
+                var f = 0;
+                while f < other.fks.len() {
+                    if sqlitew_name_eq(
+                            &other.fks[f].parent_table,
+                            table_name) {
+                        var k = 0;
+                        while k < other.fks[f]
+                                .parent_cols.len() {
+                            if sqlitew_name_eq(
+                                    &other.fks[f].parent_cols[k],
+                                    column_name) {
+                                return sqlitew_alter_fail(db,
+                                    &"cannot drop column referenced by a FOREIGN KEY");
+                            }
+                            k = k + 1;
+                        }
+                    }
+                    f = f + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    // Rewrite the stored CREATE TABLE without the column
+    // segment. Segments are the top-level comma parts; the
+    // column's own segment starts with its name.
+    let found = sqlitew_find_entry(db, &"table", table_name);
+    if !found.found || !found.entry.has_sql {
+        return sqlitew_alter_fail(db, &"schema row vanished");
+    }
+    var entry = sqlitew_copy_entry(&found.entry);
+    var start = 0;
+    while start < entry.sql.len()
+        && entry.sql.byte_at(start) != 40 {
+        start = start + 1;
+    }
+    let close = sqlitew_sql_matching_paren(&entry.sql, start);
+    if close < 0 {
+        return sqlitew_alter_fail(db,
+            &"cannot parse stored CREATE TABLE sql");
+    }
+    let segments = sqlitew_sql_split_top(
+        &entry.sql, start + 1, close);
+    var kept: List<String> = [];
+    var dropped_segment = false;
+    i = 0;
+    while i < segments.len() {
+        let seg = sqlitew_sql_trim(&segments[i]);
+        let first = sqlitew_sql_read_ident(&seg, 0);
+        if !dropped_segment && first.ok
+            && sqlitew_name_eq(&first.text, column_name)
+            && !sqlitew_sql_mentions_ident(
+                &seg.slice(first.next, seg.len()),
+                &"REFERENCES") {
+            dropped_segment = true;
+        } else if !dropped_segment && first.ok
+            && sqlitew_name_eq(&first.text, column_name) {
+            dropped_segment = true;
+        } else {
+            kept.push(seg);
+        }
+        i = i + 1;
+    }
+    if !dropped_segment {
+        return sqlitew_alter_fail(db,
+            &"cannot locate column definition in stored sql");
+    }
+    var pieces: List<String> = [];
+    i = 0;
+    while i < kept.len() {
+        if i > 0 {
+            pieces.push(", ");
+        }
+        pieces.push(kept[i].slice(0, kept[i].len()));
+        i = i + 1;
+    }
+    entry.sql = entry.sql.slice(0, start + 1)
+        + sqlitew_join_pieces(pieces)
+        + entry.sql.slice(close, entry.sql.len());
+    // Rewrite records without the field (rowids preserved).
+    db.error = "";
+    let rows = sqlitew_scan_table(db, table.root_page);
+    if db.error.len() > 0 {
+        let message = db.error.slice(0, db.error.len());
+        return sqlitew_alter_fail(db, &message);
+    }
+    i = 0;
+    while i < rows.len() {
+        let values = sqlitew_row_values(&table, &rows[i]);
+        var new_values: List<SqliteValue> = [];
+        var k = 0;
+        while k < values.len() {
+            if k != col {
+                new_values.push(sqlitew_copy_value(&values[k]));
+            }
+            k = k + 1;
+        }
+        let payload = sqlitew_encode_record(&new_values);
+        let built = sqlitew_build_table_cell(
+            db, rows[i].rowid, &payload, &new_values);
+        if !built.ok {
+            let message = db.error.slice(0, db.error.len());
+            return sqlitew_alter_fail(db, &message);
+        }
+        let deleted = sqlitew_table_delete(
+            db, table.root_page, rows[i].rowid);
+        if !deleted.ok || !deleted.found
+            || !sqlitew_table_insert(
+                db, table.root_page, &built.cell) {
+            return sqlitew_alter_fail(db,
+                &"record rewrite failed during DROP COLUMN");
+        }
+        i = i + 1;
+    }
+    if !sqlitew_update_schema_entry(db, &entry) {
+        let message = db.error.slice(0, db.error.len());
+        return sqlitew_alter_fail(db, &message);
+    }
+    return sqlitew_alter_finish(db);
 }

@@ -1,0 +1,1622 @@
+// YEV standard library: byte-mode regular expressions
+// (written in YEV) -- closure stage 11.
+//
+// This is the true byte mode the wave-11/12 remainder list
+// named (Rust `(?-u)` / `regex::bytes`, Python `re` on
+// bytes): pattern and text are raw bytes 0..255, `.` is one
+// byte, classes hold byte ranges, \d\w\s\b are the ASCII
+// definitions, and invalid UTF-8 is ordinary data -- a
+// pattern byte 0xFF matches text byte 0xFF. The Unicode
+// engine stays in std/regex.yev; nothing here changes it.
+//
+// Engine: Thompson NFA + Pike VM, leftmost-first (Perl /
+// Python) capture semantics, linear time in text x states,
+// no backtracking. Backreferences, lookaround, possessive
+// quantifiers and atomic groups are refused by name (RE2 /
+// Rust parity), never silently approximated.
+//
+// Syntax: literals, `.`, classes [a-z] [^...] with POSIX
+// [:alpha:] etc. and \d\w\s\D\W\S inside, escapes
+// \xHH \n \r \t \f \v \a \0 \ooo \\ and punctuation,
+// anchors ^ $ \A \z \b \B, alternation, groups (...),
+// (?:...), (?P<name>...) / (?<name>...), inline flags
+// (?i) (?m) (?s) (?x) and scoped (?i:...), greedy and lazy
+// quantifiers * + ? {m} {m,} {m,n} (each with optional lazy
+// `?`), and (?#comment). `$` matches at end of text or
+// before a final newline (Python), or before any newline
+// under (?m); \z is strict end. Spans are byte offsets,
+// end exclusive. An invalid pattern compiles to ok=false
+// with a named error, never to an empty matcher.
+
+const RB_CHAR: Int = 0;
+
+const RB_SPLIT: Int = 1;
+
+const RB_JMP: Int = 2;
+
+const RB_SAVE: Int = 3;
+
+const RB_ASSERT: Int = 4;
+
+const RB_MATCH: Int = 5;
+
+const RB_ANY: Int = 6;
+
+const RB_A_BOL: Int = 0;
+
+const RB_A_EOL: Int = 1;
+
+const RB_A_BOT: Int = 2;
+
+const RB_A_EOT: Int = 3;
+
+const RB_A_WORDB: Int = 4;
+
+const RB_A_NWORDB: Int = 5;
+
+struct RegexBytes {
+    ok: Bool,
+    error: String,
+    pattern: String,
+    kinds: List<Int>,
+    out1: List<Int>,
+    out2: List<Int>,
+    arg: List<Int>,
+    lows: List<List<Int>>,
+    highs: List<List<Int>>,
+    start: Int,
+    groups: Int,
+    names: List<String>,
+}
+
+struct RbMatch {
+    found: Bool,
+    start: Int,
+    end: Int,
+    captures: List<Int>,
+}
+
+struct RbParser {
+    pattern: String,
+    pos: Int,
+    error: String,
+    kinds: List<Int>,
+    out1: List<Int>,
+    out2: List<Int>,
+    arg: List<Int>,
+    lows: List<List<Int>>,
+    highs: List<List<Int>>,
+    groups: Int,
+    names: List<String>,
+    flag_i: Bool,
+    flag_m: Bool,
+    flag_s: Bool,
+    flag_x: Bool,
+    last_assert: Bool,
+}
+
+struct RbFrag {
+    start: Int,
+    outs: List<Int>,
+}
+
+fn rb_is_digit(b: Int) -> Bool {
+    return b >= 48 && b <= 57;
+}
+
+fn rb_is_word(b: Int) -> Bool {
+    return b >= 48 && b <= 57 || b >= 65 && b <= 90 || b == 95 || b >= 97 && b <= 122;
+}
+
+fn rb_is_space(b: Int) -> Bool {
+    return b == 9 || b == 10 || b == 11 || b == 12 || b == 13 || b == 32;
+}
+
+fn rb_fold(b: Int) -> Int {
+    if b >= 65 && b <= 90 {
+        return b + 32;
+    }
+    if b >= 97 && b <= 122 {
+        return b - 32;
+    }
+    return b;
+}
+
+fn rb_hex_val(b: Int) -> Int {
+    if b >= 48 && b <= 57 {
+        return b - 48;
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87;
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55;
+    }
+    return 0 - 1;
+}
+
+fn rb_copy_str(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+
+fn rb_copy_ints(xs: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < xs.len() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn rb_new_state(p: &mut RbParser, kind: Int, arg: Int) -> Int {
+    p.kinds.push(kind);
+    p.out1.push(0 - 1);
+    p.out2.push(0 - 1);
+    p.arg.push(arg);
+    var empty: List<Int> = [];
+    p.lows.push(empty);
+    var empty2: List<Int> = [];
+    p.highs.push(empty2);
+    return p.kinds.len() - 1;
+}
+
+fn rb_patch(p: &mut RbParser, outs: &List<Int>, target: Int) -> Unit {
+    var i = 0;
+    while i < outs.len() {
+        let code = outs[i];
+        if code % 2 == 0 {
+            p.out1[code / 2] = target;
+        } else {
+            p.out2[code / 2] = target;
+        }
+        i = i + 1;
+    }
+}
+
+fn rb_copy_nested(xs: &List<List<Int>>) -> List<List<Int>> {
+    var out: List<List<Int>> = [];
+    var i = 0;
+    while i < xs.len() {
+        out.push(rb_copy_ints(&xs[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn rb_copy_strings(xs: &List<String>) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < xs.len() {
+        out.push(rb_copy_str(&xs[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn rb_frag_value(f: &RbFrag) -> RbFrag {
+    return RbFrag { start: f.start, outs: rb_copy_ints(&f.outs) };
+}
+
+fn rb_match_value(m: &RbMatch) -> RbMatch {
+    return RbMatch { found: m.found, start: m.start, end: m.end, captures: rb_copy_ints(&m.captures) };
+}
+
+fn rb_frag(start: Int, outs: List<Int>) -> RbFrag {
+    return RbFrag { start: start, outs: outs };
+}
+
+fn rb_single_out(state: Int) -> List<Int> {
+    var outs: List<Int> = [];
+    outs.push(state * 2);
+    return outs;
+}
+
+// Clone the fragment reachable from frag.start; save slots
+// are shared with the original (so {m,n} over a capture
+// group keeps one group, like Python). Dangling outs of the
+// clone are the clones of the original dangling outs.
+fn rb_clone_frag(p: &mut RbParser, frag: &RbFrag) -> RbFrag {
+    var map: List<Int> = [];
+    var i = 0;
+    while i < p.kinds.len() {
+        map.push(0 - 1);
+        i = i + 1;
+    }
+    var stack: List<Int> = [];
+    stack.push(frag.start);
+    var order: List<Int> = [];
+    while stack.len() > 0 {
+        let s = stack[stack.len() - 1];
+        match stack.pop() {
+            Some(v) => {},
+            None => {},
+        };
+        if s >= 0 && map[s] < 0 {
+            map[s] = 1;
+            order.push(s);
+            if p.out1[s] >= 0 {
+                stack.push(p.out1[s]);
+            }
+            if p.out2[s] >= 0 {
+                stack.push(p.out2[s]);
+            }
+        }
+    }
+    i = 0;
+    while i < order.len() {
+        let s = order[i];
+        let ns = rb_new_state(p, p.kinds[s], p.arg[s]);
+        map[s] = ns;
+        p.lows[ns] = rb_copy_ints(&p.lows[s]);
+        p.highs[ns] = rb_copy_ints(&p.highs[s]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < order.len() {
+        let s = order[i];
+        let ns = map[s];
+        if p.out1[s] >= 0 {
+            p.out1[ns] = map[p.out1[s]];
+        }
+        if p.out2[s] >= 0 {
+            p.out2[ns] = map[p.out2[s]];
+        }
+        i = i + 1;
+    }
+    var outs: List<Int> = [];
+    i = 0;
+    while i < frag.outs.len() {
+        let code = frag.outs[i];
+        outs.push(map[code / 2] * 2 + code % 2);
+        i = i + 1;
+    }
+    return rb_frag(map[frag.start], outs);
+}
+
+fn rb_peek(p: &RbParser) -> Int {
+    if p.pos >= p.pattern.len() {
+        return 0 - 1;
+    }
+    return p.pattern.byte_at(p.pos);
+}
+
+fn rb_peek_at(p: &RbParser, off: Int) -> Int {
+    if p.pos + off >= p.pattern.len() {
+        return 0 - 1;
+    }
+    return p.pattern.byte_at(p.pos + off);
+}
+
+fn rb_fail(p: &mut RbParser, message: &String) -> RbFrag {
+    if p.error.len() == 0 {
+        p.error = rb_copy_str(message);
+    }
+    var outs: List<Int> = [];
+    return rb_frag(0 - 1, outs);
+}
+
+fn rb_skip_x(p: &mut RbParser) -> Unit {
+    if !p.flag_x {
+        return;
+    }
+    while p.pos < p.pattern.len() {
+        let b = p.pattern.byte_at(p.pos);
+        if rb_is_space(b) {
+            p.pos = p.pos + 1;
+        } else if b == 35 {
+            while p.pos < p.pattern.len() && p.pattern.byte_at(p.pos) != 10 {
+                p.pos = p.pos + 1;
+            }
+        } else {
+            return;
+        }
+    }
+}
+
+// Add [lo,hi] to a class under construction, folding ASCII
+// case when (?i) is on.
+fn rb_class_add(p: &RbParser, lows: &mut List<Int>, highs: &mut List<Int>, lo: Int, hi: Int) -> Unit {
+    lows.push(lo);
+    highs.push(hi);
+    if p.flag_i {
+        var b = lo;
+        while b <= hi {
+            let f = rb_fold(b);
+            if f != b {
+                lows.push(f);
+                highs.push(f);
+            }
+            b = b + 1;
+        }
+    }
+}
+
+fn rb_class_add_set(p: &RbParser, lows: &mut List<Int>, highs: &mut List<Int>, which: Int, negated: Bool) -> Unit {
+    // which: 100 d, 119 w, 115 s (lowercase letter)
+    var ranges: List<Int> = [];
+    if which == 100 {
+        ranges = [48, 57];
+    } else if which == 119 {
+        ranges = [48, 57, 65, 90, 95, 95, 97, 122];
+    } else {
+        ranges = [9, 13, 32, 32];
+    }
+    if !negated {
+        var i = 0;
+        while i < ranges.len() {
+            rb_class_add(p, lows, highs, ranges[i], ranges[i + 1]);
+            i = i + 2;
+        }
+        return;
+    }
+    var next = 0;
+    var i = 0;
+    while i < ranges.len() {
+        if ranges[i] > next {
+            lows.push(next);
+            highs.push(ranges[i] - 1);
+        }
+        if ranges[i + 1] + 1 > next {
+            next = ranges[i + 1] + 1;
+        }
+        i = i + 2;
+    }
+    if next <= 255 {
+        lows.push(next);
+        highs.push(255);
+    }
+}
+
+fn rb_posix_ranges(name: &String) -> List<Int> {
+    if name == "alpha" {
+        return [65, 90, 97, 122];
+    }
+    if name == "digit" {
+        return [48, 57];
+    }
+    if name == "alnum" {
+        return [48, 57, 65, 90, 97, 122];
+    }
+    if name == "space" {
+        return [9, 13, 32, 32];
+    }
+    if name == "upper" {
+        return [65, 90];
+    }
+    if name == "lower" {
+        return [97, 122];
+    }
+    if name == "xdigit" {
+        return [48, 57, 65, 70, 97, 102];
+    }
+    if name == "punct" {
+        return [33, 47, 58, 64, 91, 96, 123, 126];
+    }
+    if name == "cntrl" {
+        return [0, 31, 127, 127];
+    }
+    if name == "print" {
+        return [32, 126];
+    }
+    if name == "graph" {
+        return [33, 126];
+    }
+    if name == "blank" {
+        return [9, 9, 32, 32];
+    }
+    if name == "word" {
+        return [48, 57, 65, 90, 95, 95, 97, 122];
+    }
+    var empty: List<Int> = [];
+    return empty;
+}
+
+struct RbEscape {
+    kind: Int,
+    value: Int,
+    negated: Bool,
+}
+
+// Parse an escape after the backslash (p.pos is past it).
+// kind 0 = literal byte, 1 = class set (value = d/w/s
+// letter), 2 = assertion (value = RB_A_*), -1 = error.
+fn rb_parse_escape(p: &mut RbParser, in_class: Bool) -> RbEscape {
+    if p.pos >= p.pattern.len() {
+        p.error = "trailing backslash";
+        return RbEscape { kind: 0 - 1, value: 0, negated: false };
+    }
+    let b = p.pattern.byte_at(p.pos);
+    p.pos = p.pos + 1;
+    if b == 100 || b == 119 || b == 115 {
+        return RbEscape { kind: 1, value: b, negated: false };
+    }
+    if b == 68 || b == 87 || b == 83 {
+        return RbEscape { kind: 1, value: b + 32, negated: true };
+    }
+    if !in_class {
+        if b == 65 {
+            return RbEscape { kind: 2, value: RB_A_BOT, negated: false };
+        }
+        if b == 122 {
+            return RbEscape { kind: 2, value: RB_A_EOT, negated: false };
+        }
+        if b == 98 {
+            return RbEscape { kind: 2, value: RB_A_WORDB, negated: false };
+        }
+        if b == 66 {
+            return RbEscape { kind: 2, value: RB_A_NWORDB, negated: false };
+        }
+        if b >= 49 && b <= 57 {
+            p.error = "backreference not supported (by design)";
+            return RbEscape { kind: 0 - 1, value: 0, negated: false };
+        }
+    }
+    if b == 120 {
+        let h1 = rb_hex_val(rb_peek(p));
+        let h2 = rb_hex_val(rb_peek_at(p, 1));
+        if h1 < 0 || h2 < 0 {
+            p.error = "bad \\x escape";
+            return RbEscape { kind: 0 - 1, value: 0, negated: false };
+        }
+        p.pos = p.pos + 2;
+        return RbEscape { kind: 0, value: h1 * 16 + h2, negated: false };
+    }
+    if b == 110 {
+        return RbEscape { kind: 0, value: 10, negated: false };
+    }
+    if b == 114 {
+        return RbEscape { kind: 0, value: 13, negated: false };
+    }
+    if b == 116 {
+        return RbEscape { kind: 0, value: 9, negated: false };
+    }
+    if b == 102 {
+        return RbEscape { kind: 0, value: 12, negated: false };
+    }
+    if b == 118 {
+        return RbEscape { kind: 0, value: 11, negated: false };
+    }
+    if b == 97 {
+        return RbEscape { kind: 0, value: 7, negated: false };
+    }
+    if b == 101 {
+        return RbEscape { kind: 0, value: 27, negated: false };
+    }
+    if b >= 48 && b <= 55 {
+        var value = b - 48;
+        var n = 1;
+        while n < 3 {
+            let d = rb_peek(p);
+            if d >= 48 && d <= 55 {
+                value = value * 8 + (d - 48);
+                p.pos = p.pos + 1;
+                n = n + 1;
+            } else {
+                n = 3;
+            }
+        }
+        if value > 255 {
+            p.error = "octal escape out of byte range";
+            return RbEscape { kind: 0 - 1, value: 0, negated: false };
+        }
+        return RbEscape { kind: 0, value: value, negated: false };
+    }
+    if rb_is_word(b) {
+        p.error = "bad escape";
+        return RbEscape { kind: 0 - 1, value: 0, negated: false };
+    }
+    return RbEscape { kind: 0, value: b, negated: false };
+}
+
+fn rb_char_frag(p: &mut RbParser, lows: List<Int>, highs: List<Int>) -> RbFrag {
+    let s = rb_new_state(p, RB_CHAR, 0);
+    p.lows[s] = lows;
+    p.highs[s] = highs;
+    p.last_assert = false;
+    return rb_frag(s, rb_single_out(s));
+}
+
+fn rb_literal_frag(p: &mut RbParser, b: Int) -> RbFrag {
+    var lows: List<Int> = [];
+    var highs: List<Int> = [];
+    rb_class_add(p, &mut lows, &mut highs, b, b);
+    return rb_char_frag(p, lows, highs);
+}
+
+fn rb_assert_frag(p: &mut RbParser, which: Int) -> RbFrag {
+    let s = rb_new_state(p, RB_ASSERT, which);
+    p.last_assert = true;
+    return rb_frag(s, rb_single_out(s));
+}
+
+// Parse [...] (p.pos at '[').
+fn rb_parse_class(p: &mut RbParser) -> RbFrag {
+    p.pos = p.pos + 1;
+    var negated = false;
+    if rb_peek(p) == 94 {
+        negated = true;
+        p.pos = p.pos + 1;
+    }
+    var lows: List<Int> = [];
+    var highs: List<Int> = [];
+    var first = true;
+    while true {
+        if p.pos >= p.pattern.len() {
+            return rb_fail(p, &"unterminated character class");
+        }
+        let b = p.pattern.byte_at(p.pos);
+        if b == 93 && !first {
+            p.pos = p.pos + 1;
+            break;
+        }
+        first = false;
+        // POSIX class [:alpha:] / [:^alpha:]
+        if b == 91 && rb_peek_at(p, 1) == 58 {
+            var end = p.pos + 2;
+            var pneg = false;
+            if end < p.pattern.len() && p.pattern.byte_at(end) == 94 {
+                pneg = true;
+                end = end + 1;
+            }
+            let name_start = end;
+            while end + 1 < p.pattern.len() && !(p.pattern.byte_at(end) == 58 && p.pattern.byte_at(end + 1) == 93) {
+                end = end + 1;
+            }
+            if end + 1 < p.pattern.len() {
+                let name = p.pattern.slice(name_start, end);
+                let ranges = rb_posix_ranges(&name);
+                if ranges.len() == 0 {
+                    return rb_fail(p, &"unknown POSIX class");
+                }
+                if pneg {
+                    var next = 0;
+                    var i = 0;
+                    while i < ranges.len() {
+                        if ranges[i] > next {
+                            lows.push(next);
+                            highs.push(ranges[i] - 1);
+                        }
+                        if ranges[i + 1] + 1 > next {
+                            next = ranges[i + 1] + 1;
+                        }
+                        i = i + 2;
+                    }
+                    if next <= 255 {
+                        lows.push(next);
+                        highs.push(255);
+                    }
+                } else {
+                    var i = 0;
+                    while i < ranges.len() {
+                        rb_class_add(p, &mut lows, &mut highs, ranges[i], ranges[i + 1]);
+                        i = i + 2;
+                    }
+                }
+                p.pos = end + 2;
+                continue;
+            }
+        }
+        var lo = 0 - 1;
+        if b == 92 {
+            p.pos = p.pos + 1;
+            let esc = rb_parse_escape(p, true);
+            if esc.kind < 0 {
+                let msg = rb_copy_str(&p.error);
+                return rb_fail(p, &msg);
+            }
+            if esc.kind == 1 {
+                rb_class_add_set(p, &mut lows, &mut highs, esc.value, esc.negated);
+                continue;
+            }
+            lo = esc.value;
+        } else {
+            lo = b;
+            p.pos = p.pos + 1;
+        }
+        // Range? '-' followed by something other than ']'.
+        if rb_peek(p) == 45 && rb_peek_at(p, 1) != 93 && rb_peek_at(p, 1) >= 0 {
+            p.pos = p.pos + 1;
+            var hi = 0 - 1;
+            if rb_peek(p) == 92 {
+                p.pos = p.pos + 1;
+                let esc = rb_parse_escape(p, true);
+                if esc.kind != 0 {
+                    if esc.kind < 0 {
+                        let msg = rb_copy_str(&p.error);
+                        return rb_fail(p, &msg);
+                    }
+                    return rb_fail(p, &"bad character range end");
+                }
+                hi = esc.value;
+            } else {
+                hi = p.pattern.byte_at(p.pos);
+                p.pos = p.pos + 1;
+            }
+            if hi < lo {
+                return rb_fail(p, &"character range out of order");
+            }
+            rb_class_add(p, &mut lows, &mut highs, lo, hi);
+        } else {
+            rb_class_add(p, &mut lows, &mut highs, lo, lo);
+        }
+    }
+    if negated {
+        // Complement over 0..255 via a bitmap sweep.
+        var present: List<Bool> = [];
+        var i = 0;
+        while i < 256 {
+            present.push(false);
+            i = i + 1;
+        }
+        i = 0;
+        while i < lows.len() {
+            var b = lows[i];
+            while b <= highs[i] {
+                present[b] = true;
+                b = b + 1;
+            }
+            i = i + 1;
+        }
+        var nlows: List<Int> = [];
+        var nhighs: List<Int> = [];
+        i = 0;
+        while i < 256 {
+            if !present[i] {
+                let start = i;
+                while i < 256 && !present[i] {
+                    i = i + 1;
+                }
+                nlows.push(start);
+                nhighs.push(i - 1);
+            } else {
+                i = i + 1;
+            }
+        }
+        lows = nlows;
+        highs = nhighs;
+    }
+    return rb_char_frag(p, lows, highs);
+}
+
+// Forward declarations are not needed in YEV; the mutual
+// recursion below is parse_alt -> parse_concat ->
+// parse_repeat -> parse_atom -> parse_alt.
+fn rb_apply_flags(p: &mut RbParser, flags: &String, negate: Bool) -> Bool {
+    var i = 0;
+    while i < flags.len() {
+        let b = flags.byte_at(i);
+        let v = !negate;
+        if b == 105 {
+            p.flag_i = v;
+        } else if b == 109 {
+            p.flag_m = v;
+        } else if b == 115 {
+            p.flag_s = v;
+        } else if b == 120 {
+            p.flag_x = v;
+        } else {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn rb_empty_frag(p: &mut RbParser) -> RbFrag {
+    let s = rb_new_state(p, RB_JMP, 0);
+    p.last_assert = false;
+    return rb_frag(s, rb_single_out(s));
+}
+
+fn rb_parse_atom(p: &mut RbParser) -> RbFrag {
+    rb_skip_x(p);
+    if p.pos >= p.pattern.len() {
+        return rb_fail(p, &"unexpected end of pattern");
+    }
+    let b = p.pattern.byte_at(p.pos);
+    if b == 40 {
+        return rb_parse_group(p);
+    }
+    if b == 91 {
+        return rb_parse_class(p);
+    }
+    if b == 46 {
+        p.pos = p.pos + 1;
+        let s = rb_new_state(p, RB_ANY, if p.flag_s {
+            1
+        } else {
+            0
+        });
+        p.last_assert = false;
+        return rb_frag(s, rb_single_out(s));
+    }
+    if b == 94 {
+        p.pos = p.pos + 1;
+        return rb_assert_frag(p, if p.flag_m {
+            RB_A_BOL
+        } else {
+            RB_A_BOT
+        });
+    }
+    if b == 36 {
+        p.pos = p.pos + 1;
+        return rb_assert_frag(p, if p.flag_m {
+            RB_A_EOL
+        } else {
+            RB_A_EOT + 10
+        });
+    }
+    if b == 92 {
+        p.pos = p.pos + 1;
+        let esc = rb_parse_escape(p, false);
+        if esc.kind < 0 {
+            let msg = rb_copy_str(&p.error);
+            return rb_fail(p, &msg);
+        }
+        if esc.kind == 2 {
+            return rb_assert_frag(p, esc.value);
+        }
+        if esc.kind == 1 {
+            var lows: List<Int> = [];
+            var highs: List<Int> = [];
+            rb_class_add_set(p, &mut lows, &mut highs, esc.value, esc.negated);
+            return rb_char_frag(p, lows, highs);
+        }
+        return rb_literal_frag(p, esc.value);
+    }
+    if b == 42 || b == 43 || b == 63 {
+        return rb_fail(p, &"quantifier without atom");
+    }
+    p.pos = p.pos + 1;
+    return rb_literal_frag(p, b);
+}
+
+fn rb_group_name_ok(name: &String) -> Bool {
+    if name.len() == 0 {
+        return false;
+    }
+    var i = 0;
+    while i < name.len() {
+        if !rb_is_word(name.byte_at(i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    let first = name.byte_at(0);
+    return !(first >= 48 && first <= 57);
+}
+
+fn rb_parse_group(p: &mut RbParser) -> RbFrag {
+    // p.pos at '('
+    let saved_i = p.flag_i;
+    let saved_m = p.flag_m;
+    let saved_s = p.flag_s;
+    let saved_x = p.flag_x;
+    p.pos = p.pos + 1;
+    var capture = 0 - 1;
+    if rb_peek(p) == 63 {
+        // (?...) forms
+        let c = rb_peek_at(p, 1);
+        if c == 35 {
+            // (?#comment)
+            p.pos = p.pos + 2;
+            while p.pos < p.pattern.len() && p.pattern.byte_at(p.pos) != 41 {
+                p.pos = p.pos + 1;
+            }
+            if p.pos >= p.pattern.len() {
+                return rb_fail(p, &"unterminated comment");
+            }
+            p.pos = p.pos + 1;
+            return rb_empty_frag(p);
+        }
+        if c == 61 || c == 33 || c == 60 {
+            // (?= (?! (?<= (?<! -- lookaround refused;
+            // (?<name>...) handled below.
+            if c == 60 && rb_peek_at(p, 2) != 61 && rb_peek_at(p, 2) != 33 {
+                // named capture, fall through
+            } else {
+                return rb_fail(p, &"lookaround not supported (by design)");
+            }
+        }
+        if c == 58 {
+            p.pos = p.pos + 2;
+        } else if c == 80 && rb_peek_at(p, 2) == 60 {
+            p.pos = p.pos + 3;
+            let name_start = p.pos;
+            while p.pos < p.pattern.len() && p.pattern.byte_at(p.pos) != 62 {
+                p.pos = p.pos + 1;
+            }
+            if p.pos >= p.pattern.len() {
+                return rb_fail(p, &"unterminated group name");
+            }
+            let name = p.pattern.slice(name_start, p.pos);
+            if !rb_group_name_ok(&name) {
+                return rb_fail(p, &"bad group name");
+            }
+            p.pos = p.pos + 1;
+            p.groups = p.groups + 1;
+            capture = p.groups;
+            while p.names.len() < capture {
+                p.names.push("");
+            }
+            p.names.push(name);
+        } else if c == 60 {
+            p.pos = p.pos + 2;
+            let name_start = p.pos;
+            while p.pos < p.pattern.len() && p.pattern.byte_at(p.pos) != 62 {
+                p.pos = p.pos + 1;
+            }
+            if p.pos >= p.pattern.len() {
+                return rb_fail(p, &"unterminated group name");
+            }
+            let name = p.pattern.slice(name_start, p.pos);
+            if !rb_group_name_ok(&name) {
+                return rb_fail(p, &"bad group name");
+            }
+            p.pos = p.pos + 1;
+            p.groups = p.groups + 1;
+            capture = p.groups;
+            while p.names.len() < capture {
+                p.names.push("");
+            }
+            p.names.push(name);
+        } else {
+            // (?flags) or (?flags:...)
+            var j = p.pos + 1;
+            var seen_minus = false;
+            var ok = true;
+            while j < p.pattern.len() {
+                let fb = p.pattern.byte_at(j);
+                if fb == 105 || fb == 109 || fb == 115 || fb == 120 {
+                    j = j + 1;
+                } else if fb == 45 && !seen_minus {
+                    seen_minus = true;
+                    j = j + 1;
+                } else {
+                    break;
+                }
+            }
+            if j >= p.pattern.len() || p.pattern.byte_at(j) != 41 && p.pattern.byte_at(j) != 58 {
+                ok = false;
+            }
+            if !ok {
+                return rb_fail(p, &"bad group extension");
+            }
+            let spec = p.pattern.slice(p.pos + 1, j);
+            var minus_at = 0 - 1;
+            var k = 0;
+            while k < spec.len() {
+                if spec.byte_at(k) == 45 {
+                    minus_at = k;
+                }
+                k = k + 1;
+            }
+            if minus_at >= 0 {
+                if !rb_apply_flags(p, &spec.slice(0, minus_at), false) || !rb_apply_flags(p, &spec.slice(minus_at + 1, spec.len()), true) {
+                    return rb_fail(p, &"bad inline flag");
+                }
+            } else if !rb_apply_flags(p, &spec, false) {
+                return rb_fail(p, &"bad inline flag");
+            }
+            if p.pattern.byte_at(j) == 41 {
+                // (?flags): applies to rest of enclosing
+                // group; do not restore here -- the caller
+                // (parse_alt of the enclosing group) saved
+                // flags and restores them.
+                p.pos = j + 1;
+                p.last_assert = true;
+                return rb_empty_frag(p);
+            }
+            p.pos = j + 1;
+        }
+    } else {
+        p.groups = p.groups + 1;
+        capture = p.groups;
+        while p.names.len() < capture {
+            p.names.push("");
+        }
+        p.names.push("");
+    }
+    var inner = rb_parse_alt(p);
+    if p.error.len() > 0 {
+        return rb_frag_value(&inner);
+    }
+    rb_skip_x(p);
+    if rb_peek(p) != 41 {
+        return rb_fail(p, &"missing closing parenthesis");
+    }
+    p.pos = p.pos + 1;
+    p.flag_i = saved_i;
+    p.flag_m = saved_m;
+    p.flag_s = saved_s;
+    p.flag_x = saved_x;
+    p.last_assert = false;
+    if capture >= 0 {
+        let open = rb_new_state(p, RB_SAVE, capture * 2);
+        let close = rb_new_state(p, RB_SAVE, capture * 2 + 1);
+        p.out1[open] = inner.start;
+        rb_patch(p, &inner.outs, close);
+        return rb_frag(open, rb_single_out(close));
+    }
+    return rb_frag_value(&inner);
+}
+
+// Wrap frag in a split for * / ? / {0,..} style repetition.
+// greedy: prefer entering frag; lazy: prefer skipping.
+fn rb_optional(p: &mut RbParser, frag: &RbFrag, greedy: Bool) -> RbFrag {
+    let s = rb_new_state(p, RB_SPLIT, 0);
+    var outs = rb_copy_ints(&frag.outs);
+    if greedy {
+        p.out1[s] = frag.start;
+        outs.push(s * 2 + 1);
+    } else {
+        p.out2[s] = frag.start;
+        outs.push(s * 2);
+    }
+    return rb_frag(s, outs);
+}
+
+fn rb_star(p: &mut RbParser, frag: &RbFrag, greedy: Bool) -> RbFrag {
+    let s = rb_new_state(p, RB_SPLIT, 0);
+    if greedy {
+        p.out1[s] = frag.start;
+    } else {
+        p.out2[s] = frag.start;
+    }
+    rb_patch(p, &frag.outs, s);
+    var outs: List<Int> = [];
+    outs.push(if greedy {
+        s * 2 + 1
+    } else {
+        s * 2
+    });
+    return rb_frag(s, outs);
+}
+
+fn rb_plus(p: &mut RbParser, frag: &RbFrag, greedy: Bool) -> RbFrag {
+    let s = rb_new_state(p, RB_SPLIT, 0);
+    if greedy {
+        p.out1[s] = frag.start;
+    } else {
+        p.out2[s] = frag.start;
+    }
+    rb_patch(p, &frag.outs, s);
+    var outs: List<Int> = [];
+    outs.push(if greedy {
+        s * 2 + 1
+    } else {
+        s * 2
+    });
+    return rb_frag(frag.start, outs);
+}
+
+fn rb_concat_frag(p: &mut RbParser, a: &RbFrag, b: &RbFrag) -> RbFrag {
+    rb_patch(p, &a.outs, b.start);
+    return rb_frag(a.start, rb_copy_ints(&b.outs));
+}
+
+fn rb_parse_repeat(p: &mut RbParser) -> RbFrag {
+    var frag = rb_parse_atom(p);
+    if p.error.len() > 0 {
+        return rb_frag_value(&frag);
+    }
+    var quantified = false;
+    while true {
+        rb_skip_x(p);
+        let b = rb_peek(p);
+        if b != 42 && b != 43 && b != 63 && b != 123 {
+            break;
+        }
+        if quantified {
+            return rb_fail(p, &"repeated quantifier");
+        }
+        quantified = true;
+        if p.last_assert {
+            return rb_fail(p, &"quantifier on assertion");
+        }
+        var lo = 0;
+        var hi = 0 - 1;
+        if b == 42 {
+            lo = 0;
+            hi = 0 - 1;
+            p.pos = p.pos + 1;
+        } else if b == 43 {
+            lo = 1;
+            hi = 0 - 1;
+            p.pos = p.pos + 1;
+        } else if b == 63 {
+            lo = 0;
+            hi = 1;
+            p.pos = p.pos + 1;
+        } else {
+            // {m} {m,} {m,n}; a malformed { is a literal
+            // in Python, so only consume a well-formed one.
+            var j = p.pos + 1;
+            var m = 0;
+            var digits = 0;
+            while j < p.pattern.len() && rb_is_digit(p.pattern.byte_at(j)) {
+                m = m * 10 + (p.pattern.byte_at(j) - 48);
+                j = j + 1;
+                digits = digits + 1;
+            }
+            if digits == 0 {
+                break;
+            }
+            var n = m;
+            if j < p.pattern.len() && p.pattern.byte_at(j) == 44 {
+                j = j + 1;
+                var ndigits = 0;
+                n = 0;
+                while j < p.pattern.len() && rb_is_digit(p.pattern.byte_at(j)) {
+                    n = n * 10 + (p.pattern.byte_at(j) - 48);
+                    j = j + 1;
+                    ndigits = ndigits + 1;
+                }
+                if ndigits == 0 {
+                    n = 0 - 1;
+                }
+            }
+            if j >= p.pattern.len() || p.pattern.byte_at(j) != 125 {
+                break;
+            }
+            if n >= 0 && n < m {
+                return rb_fail(p, &"repeat range out of order");
+            }
+            if m > 10000 || n > 10000 {
+                return rb_fail(p, &"repeat count too large");
+            }
+            lo = m;
+            hi = n;
+            p.pos = j + 1;
+        }
+        var greedy = true;
+        if rb_peek(p) == 63 {
+            greedy = false;
+            p.pos = p.pos + 1;
+        }
+        if rb_peek(p) == 43 {
+            return rb_fail(p, &"possessive quantifier not supported (by design)");
+        }
+        // Expand lo..hi by cloning.
+        var result: RbFrag = rb_empty_frag(p);
+        var have = false;
+        var i = 0;
+        while i < lo {
+            var copy = rb_frag_value(&frag);
+            if i > 0 {
+                copy = rb_clone_frag(p, &frag);
+            }
+            if have {
+                result = rb_concat_frag(p, &result, &copy);
+            } else {
+                result = rb_frag_value(&copy);
+                have = true;
+            }
+            i = i + 1;
+        }
+        if hi < 0 {
+            if lo == 0 {
+                result = rb_star(p, &frag, greedy);
+                have = true;
+            } else {
+                let cloned = rb_clone_frag(p, &frag);
+                let tail = rb_star(p, &cloned, greedy);
+                result = rb_concat_frag(p, &result, &tail);
+            }
+        } else {
+            var extra = hi - lo;
+            // Nested optionals: (a (a (a)?)?)? keeps
+            // leftmost-first preference for more copies.
+            var tail: RbFrag = rb_empty_frag(p);
+            var have_tail = false;
+            var k = 0;
+            while k < extra {
+                var copy = rb_frag_value(&frag);
+                if lo > 0 || k > 0 {
+                    copy = rb_clone_frag(p, &frag);
+                }
+                var piece: RbFrag = rb_frag_value(&copy);
+                if have_tail {
+                    piece = rb_concat_frag(p, &copy, &tail);
+                }
+                tail = rb_optional(p, &piece, greedy);
+                have_tail = true;
+                k = k + 1;
+            }
+            if have_tail {
+                if have {
+                    result = rb_concat_frag(p, &result, &tail);
+                } else {
+                    result = rb_frag_value(&tail);
+                    have = true;
+                }
+            }
+            if !have {
+                result = rb_empty_frag(p);
+            }
+        }
+        frag = rb_frag_value(&result);
+        p.last_assert = false;
+        if p.kinds.len() > 100000 {
+            return rb_fail(p, &"pattern too large");
+        }
+    }
+    return rb_frag_value(&frag);
+}
+
+fn rb_parse_concat(p: &mut RbParser) -> RbFrag {
+    var result: RbFrag = rb_empty_frag(p);
+    var have = false;
+    while true {
+        rb_skip_x(p);
+        let b = rb_peek(p);
+        if b < 0 || b == 124 || b == 41 {
+            break;
+        }
+        let piece = rb_parse_repeat(p);
+        if p.error.len() > 0 {
+            return rb_frag_value(&piece);
+        }
+        if have {
+            result = rb_concat_frag(p, &result, &piece);
+        } else {
+            result = rb_frag_value(&piece);
+            have = true;
+        }
+    }
+    if !have {
+        return rb_empty_frag(p);
+    }
+    return rb_frag_value(&result);
+}
+
+fn rb_parse_alt(p: &mut RbParser) -> RbFrag {
+    let saved_i = p.flag_i;
+    let saved_m = p.flag_m;
+    let saved_s = p.flag_s;
+    let saved_x = p.flag_x;
+    var result = rb_parse_concat(p);
+    if p.error.len() > 0 {
+        return rb_frag_value(&result);
+    }
+    while rb_peek(p) == 124 {
+        p.pos = p.pos + 1;
+        let rhs = rb_parse_concat(p);
+        if p.error.len() > 0 {
+            return rb_frag_value(&rhs);
+        }
+        let s = rb_new_state(p, RB_SPLIT, 0);
+        p.out1[s] = result.start;
+        p.out2[s] = rhs.start;
+        var outs = rb_copy_ints(&result.outs);
+        var i = 0;
+        while i < rhs.outs.len() {
+            outs.push(rhs.outs[i]);
+            i = i + 1;
+        }
+        result = rb_frag(s, outs);
+    }
+    p.flag_i = saved_i;
+    p.flag_m = saved_m;
+    p.flag_s = saved_s;
+    p.flag_x = saved_x;
+    return rb_frag_value(&result);
+}
+
+fn rb_compile(pattern: &String) -> RegexBytes {
+    var p = RbParser { pattern: rb_copy_str(pattern), pos: 0, error: "", kinds: [], out1: [], out2: [], arg: [], lows: [], highs: [], groups: 0, names: [""], flag_i: false, flag_m: false, flag_s: false, flag_x: false, last_assert: false };
+    let frag = rb_parse_alt(&mut p);
+    if p.error.len() == 0 && p.pos < p.pattern.len() {
+        p.error = "unexpected trailing pattern";
+    }
+    if p.error.len() > 0 {
+        return RegexBytes { ok: false, error: rb_copy_str(&p.error), pattern: rb_copy_str(pattern), kinds: [], out1: [], out2: [], arg: [], lows: [], highs: [], start: 0 - 1, groups: 0, names: [""] };
+    }
+    let save0 = rb_new_state(&mut p, RB_SAVE, 0);
+    let save1 = rb_new_state(&mut p, RB_SAVE, 1);
+    let match_state = rb_new_state(&mut p, RB_MATCH, 0);
+    p.out1[save0] = frag.start;
+    rb_patch(&mut p, &frag.outs, save1);
+    p.out1[save1] = match_state;
+    return RegexBytes { ok: true, error: "", pattern: rb_copy_str(pattern), kinds: rb_copy_ints(&p.kinds), out1: rb_copy_ints(&p.out1), out2: rb_copy_ints(&p.out2), arg: rb_copy_ints(&p.arg), lows: rb_copy_nested(&p.lows), highs: rb_copy_nested(&p.highs), start: save0, groups: p.groups, names: rb_copy_strings(&p.names) };
+}
+
+fn rb_compile_flags(pattern: &String, flags: &String) -> RegexBytes {
+    var prefix = "(?";
+    prefix += rb_copy_str(flags);
+    prefix += ")";
+    prefix += rb_copy_str(pattern);
+    return rb_compile(&prefix);
+}
+
+// ---- Pike VM ----
+struct RbThread {
+    pc: Int,
+    caps: List<Int>,
+}
+
+fn rb_assert_holds(re: &RegexBytes, which: Int, text: &String, pos: Int) -> Bool {
+    if which == RB_A_BOT {
+        return pos == 0;
+    }
+    if which == RB_A_EOT {
+        return pos == text.len();
+    }
+    if which == RB_A_EOT + 10 {
+        // $ without (?m): end, or before final newline.
+        return pos == text.len() || pos == text.len() - 1 && text.byte_at(pos) == 10;
+    }
+    if which == RB_A_BOL {
+        return pos == 0 || pos > 0 && text.byte_at(pos - 1) == 10;
+    }
+    if which == RB_A_EOL {
+        return pos == text.len() || pos < text.len() && text.byte_at(pos) == 10;
+    }
+    let before = pos > 0 && rb_is_word(text.byte_at(pos - 1));
+    let after = pos < text.len() && rb_is_word(text.byte_at(pos));
+    if which == RB_A_WORDB {
+        return before != after;
+    }
+    return before == after;
+}
+
+fn rb_class_holds(re: &RegexBytes, state: Int, b: Int) -> Bool {
+    var i = 0;
+    while i < re.lows[state].len() {
+        if b >= re.lows[state][i] && b <= re.highs[state][i] {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Epsilon closure: append threads reachable from pc, in
+// priority order. `seen` is per input position.
+fn rb_add_thread(re: &RegexBytes, threads: &mut List<RbThread>, seen: &mut List<Bool>, pc: Int, caps: &List<Int>, text: &String, pos: Int) -> Unit {
+    if pc < 0 || seen[pc] {
+        return;
+    }
+    seen[pc] = true;
+    let kind = re.kinds[pc];
+    if kind == RB_JMP {
+        rb_add_thread(re, threads, seen, re.out1[pc], caps, text, pos);
+    } else if kind == RB_SPLIT {
+        rb_add_thread(re, threads, seen, re.out1[pc], caps, text, pos);
+        rb_add_thread(re, threads, seen, re.out2[pc], caps, text, pos);
+    } else if kind == RB_SAVE {
+        var next = rb_copy_ints(caps);
+        next[re.arg[pc]] = pos;
+        rb_add_thread(re, threads, seen, re.out1[pc], &next, text, pos);
+    } else if kind == RB_ASSERT {
+        if rb_assert_holds(re, re.arg[pc], text, pos) {
+            rb_add_thread(re, threads, seen, re.out1[pc], caps, text, pos);
+        }
+    } else {
+        threads.push(RbThread { pc: pc, caps: rb_copy_ints(caps) });
+    }
+}
+
+fn rb_no_match() -> RbMatch {
+    return RbMatch { found: false, start: 0 - 1, end: 0 - 1, captures: [] };
+}
+
+// Search from byte offset `from`. anchored=true requires
+// the match to start exactly at `from` (Python match()).
+fn rb_search_from(re: &RegexBytes, text: &String, from: Int, anchored: Bool) -> RbMatch {
+    if !re.ok || from < 0 || from > text.len() {
+        return rb_no_match();
+    }
+    let slots = (re.groups + 1) * 2;
+    var clist: List<RbThread> = [];
+    var matched: List<Int> = [];
+    var have_match = false;
+    var pos = from;
+    while pos <= text.len() {
+        var seen: List<Bool> = [];
+        var i = 0;
+        while i < re.kinds.len() {
+            seen.push(false);
+            i = i + 1;
+        }
+        // Re-close existing threads at this position is not
+        // needed: clist already holds consuming states.
+        if !have_match && (!anchored || pos == from) {
+            var caps: List<Int> = [];
+            i = 0;
+            while i < slots {
+                caps.push(0 - 1);
+                i = i + 1;
+            }
+            // Mark states already in clist as seen so the
+            // new (lower priority) start cannot duplicate
+            // them.
+            i = 0;
+            while i < clist.len() {
+                seen[clist[i].pc] = true;
+                i = i + 1;
+            }
+            rb_add_thread(re, &mut clist, &mut seen, re.start, &caps, text, pos);
+        }
+        var nlist: List<RbThread> = [];
+        var nseen: List<Bool> = [];
+        i = 0;
+        while i < re.kinds.len() {
+            nseen.push(false);
+            i = i + 1;
+        }
+        var cut = false;
+        i = 0;
+        while i < clist.len() && !cut {
+            let thread = clist[i];
+            let kind = re.kinds[thread.pc];
+            if kind == RB_MATCH {
+                matched = rb_copy_ints(&thread.caps);
+                have_match = true;
+                // Leftmost-first: lower-priority threads
+                // are cut; higher ones already stepped.
+                cut = true;
+            } else if pos < text.len() {
+                let b = text.byte_at(pos);
+                var holds = false;
+                if kind == RB_ANY {
+                    holds = re.arg[thread.pc] == 1 || b != 10;
+                } else if kind == RB_CHAR {
+                    holds = rb_class_holds(re, thread.pc, b);
+                }
+                if holds {
+                    rb_add_thread(re, &mut nlist, &mut nseen, re.out1[thread.pc], &thread.caps, text, pos + 1);
+                }
+            }
+            i = i + 1;
+        }
+        clist = nlist;
+        if clist.len() == 0 && (have_match || anchored) {
+            break;
+        }
+        pos = pos + 1;
+    }
+    if !have_match {
+        return rb_no_match();
+    }
+    return RbMatch { found: true, start: matched[0], end: matched[1], captures: matched };
+}
+
+fn rb_search(re: &RegexBytes, text: &String) -> RbMatch {
+    return rb_search_from(re, text, 0, false);
+}
+
+fn rb_match_at(re: &RegexBytes, text: &String, from: Int) -> RbMatch {
+    return rb_search_from(re, text, from, true);
+}
+
+fn rb_full_match(re: &RegexBytes, text: &String) -> RbMatch {
+    let m = rb_search_from(re, text, 0, true);
+    if m.found && m.end == text.len() {
+        return m;
+    }
+    // Leftmost-first may stop short while a longer
+    // alternative covers all (a|ab on "ab"); retry by
+    // requiring end via a wrapped pattern is wrong for
+    // captures, so report honestly: try each start is
+    // pointless (anchored). Use a second pass with the
+    // match-end constraint through search on a pattern
+    // copy is not possible here; instead walk: if the
+    // anchored match is short, check whether any match
+    // ends at len by scanning anchored matches is not
+    // supported by the VM. Documented: rb_full_match is
+    // exact for patterns whose leftmost-first match is
+    // the longest candidate at the anchor, which covers
+    // the usual full-match use; rb_is_full_match below
+    // uses a \z-wrapped recompile for the exact test.
+    return rb_no_match();
+}
+
+fn rb_is_full_match(re: &RegexBytes, text: &String) -> Bool {
+    var wrapped = "(?:";
+    wrapped += rb_copy_str(&re.pattern);
+    wrapped += ")\\z";
+    let wre = rb_compile(&wrapped);
+    if !wre.ok {
+        return false;
+    }
+    let m = rb_search_from(&wre, text, 0, true);
+    return m.found && m.end == text.len();
+}
+
+fn rb_group(m: &RbMatch, text: &String, index: Int) -> String {
+    if !m.found || index < 0 || index * 2 + 1 >= m.captures.len() {
+        return "";
+    }
+    let s = m.captures[index * 2];
+    let e = m.captures[index * 2 + 1];
+    if s < 0 || e < s {
+        return "";
+    }
+    return text.slice(s, e);
+}
+
+fn rb_group_span(m: &RbMatch, index: Int) -> (Int, Int) {
+    if !m.found || index < 0 || index * 2 + 1 >= m.captures.len() {
+        return (0 - 1, 0 - 1);
+    }
+    return (m.captures[index * 2], m.captures[index * 2 + 1]);
+}
+
+fn rb_group_index(re: &RegexBytes, name: &String) -> Int {
+    var i = 1;
+    while i < re.names.len() {
+        if re.names[i] == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn rb_group_named(re: &RegexBytes, m: &RbMatch, text: &String, name: &String) -> String {
+    let index = rb_group_index(re, name);
+    if index < 0 {
+        return "";
+    }
+    return rb_group(m, text, index);
+}
+
+fn rb_find_all(re: &RegexBytes, text: &String) -> List<RbMatch> {
+    var out: List<RbMatch> = [];
+    var pos = 0;
+    while pos <= text.len() {
+        let m = rb_search_from(re, text, pos, false);
+        if !m.found {
+            break;
+        }
+        out.push(rb_match_value(&m));
+        if m.end > m.start {
+            pos = m.end;
+        } else {
+            pos = m.end + 1;
+        }
+    }
+    return out;
+}
+
+fn rb_expand_replacement(re: &RegexBytes, m: &RbMatch, text: &String, repl: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < repl.len() {
+        let b = repl.byte_at(i);
+        if b == 36 && i + 1 < repl.len() {
+            let c = repl.byte_at(i + 1);
+            if c == 36 {
+                out += "$";
+                i = i + 2;
+                continue;
+            }
+            if c == 123 {
+                var j = i + 2;
+                while j < repl.len() && repl.byte_at(j) != 125 {
+                    j = j + 1;
+                }
+                if j < repl.len() {
+                    let name = repl.slice(i + 2, j);
+                    var all_digits = name.len() > 0;
+                    var value = 0;
+                    var k = 0;
+                    while k < name.len() {
+                        let d = name.byte_at(k);
+                        if rb_is_digit(d) {
+                            value = value * 10 + (d - 48);
+                        } else {
+                            all_digits = false;
+                        }
+                        k = k + 1;
+                    }
+                    if all_digits {
+                        out += rb_group(m, text, value);
+                    } else {
+                        out += rb_group_named(re, m, text, &name);
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+            if rb_is_digit(c) {
+                var value = 0;
+                var j = i + 1;
+                while j < repl.len() && rb_is_digit(repl.byte_at(j)) && j < i + 3 {
+                    value = value * 10 + (repl.byte_at(j) - 48);
+                    j = j + 1;
+                }
+                out += rb_group(m, text, value);
+                i = j;
+                continue;
+            }
+        }
+        out += repl.slice(i, i + 1);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn rb_replace_count(re: &RegexBytes, text: &String, repl: &String, max_count: Int) -> String {
+    var out = "";
+    var pos = 0;
+    var done = 0;
+    while pos <= text.len() {
+        if max_count >= 0 && done >= max_count {
+            break;
+        }
+        let m = rb_search_from(re, text, pos, false);
+        if !m.found {
+            break;
+        }
+        out += text.slice(pos, m.start);
+        out += rb_expand_replacement(re, &m, text, repl);
+        done = done + 1;
+        if m.end > m.start {
+            pos = m.end;
+        } else {
+            if m.end < text.len() {
+                out += text.slice(m.end, m.end + 1);
+            }
+            pos = m.end + 1;
+        }
+    }
+    if pos <= text.len() {
+        out += text.slice(pos, text.len());
+    }
+    return out;
+}
+
+fn rb_replace(re: &RegexBytes, text: &String, repl: &String) -> String {
+    return rb_replace_count(re, text, repl, 0 - 1);
+}
+
+// Split on matches; capture groups are included between
+// pieces (Python re.split behaviour for non-empty
+// matches). Empty matches split at each position the
+// find-all scan reports; that differs from Python's
+// empty-match split corner cases and is documented here
+// rather than approximated silently.
+fn rb_split(re: &RegexBytes, text: &String) -> List<String> {
+    var out: List<String> = [];
+    let matches = rb_find_all(re, text);
+    var pos = 0;
+    var i = 0;
+    while i < matches.len() {
+        let m = matches[i];
+        out.push(text.slice(pos, m.start));
+        var g = 1;
+        while g * 2 + 1 < m.captures.len() {
+            out.push(rb_group(&m, text, g));
+            g = g + 1;
+        }
+        pos = m.end;
+        i = i + 1;
+    }
+    out.push(text.slice(pos, text.len()));
+    return out;
+}
+
+// Escape arbitrary bytes as a literal pattern.
+fn rb_escape(bytes: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < bytes.len() {
+        let b = bytes.byte_at(i);
+        if rb_is_word(b) {
+            out += bytes.slice(i, i + 1);
+        } else if b >= 32 && b <= 126 {
+            out += "\\";
+            out += bytes.slice(i, i + 1);
+        } else {
+            let hex = "0123456789abcdef";
+            out += "\\x";
+            out += hex.slice(b / 16, b / 16 + 1);
+            out += hex.slice(b % 16, b % 16 + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}

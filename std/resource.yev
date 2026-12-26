@@ -21,6 +21,8 @@
 
 import "hash.yev";
 import "encoding.yev";
+import "zip.yev";
+import "crypto.yev";
 
 const RESOURCE_MAX_ENTRIES: Int = 4096;
 const RESOURCE_MAX_ENTRY_BYTES: Int = 16777216;
@@ -926,9 +928,13 @@ fn resource_get_variant(bundle: &ResourceBundle,
 // ---- traversal-safe extraction ----
 // A name is safe to extract under a directory when it is a
 // relative path with no ".." or "." or empty component, no
-// backslash, no NUL, and no leading/trailing slash. (Entry
-// names in a bundle are attacker-controlled when the bundle
-// came from elsewhere; extract_all is the trust boundary.)
+// backslash, no NUL, and no leading/trailing slash. Windows
+// forms are refused too: drive letters and ':' (alternate
+// data streams), reserved device names (CON/PRN/AUX/NUL/
+// COM1-9/LPT1-9, with any extension), components ending in a
+// dot or space, and control bytes. (Entry names in a bundle
+// are attacker-controlled when the bundle came from
+// elsewhere; extract_all is the trust boundary.)
 fn resource_name_safe_path(name: &String) -> Bool {
     if name.len() == 0 {
         return false;
@@ -945,9 +951,49 @@ fn resource_name_safe_path(name: &String) -> Bool {
             if part.len() == 0 || part == "." || part == ".." {
                 return false;
             }
+            let last = part.byte_at(part.len() - 1);
+            if last == 46 || last == 32 {
+                return false;
+            }
+            var stem_end = part.len();
+            var di = 0;
+            while di < part.len() {
+                if part.byte_at(di) == 46 {
+                    stem_end = di;
+                    di = part.len();
+                } else {
+                    di = di + 1;
+                }
+            }
+            var stem = "";
+            var si = 0;
+            while si < stem_end {
+                var b = part.byte_at(si);
+                if b >= 97 && b <= 122 {
+                    b = b - 32;
+                }
+                stem += resource_byte_string(b);
+                si = si + 1;
+            }
+            let reserved: List<String> = [
+                "CON", "PRN", "AUX", "NUL",
+                "COM1", "COM2", "COM3", "COM4", "COM5",
+                "COM6", "COM7", "COM8", "COM9",
+                "LPT1", "LPT2", "LPT3", "LPT4", "LPT5",
+                "LPT6", "LPT7", "LPT8", "LPT9"
+            ];
+            var ri = 0;
+            while ri < reserved.len() {
+                if stem == reserved[ri] {
+                    return false;
+                }
+                ri = ri + 1;
+            }
             start = i + 1;
         } else if name.byte_at(i) == 92
-            || name.byte_at(i) == 0 {
+            || name.byte_at(i) == 58
+            || name.byte_at(i) < 32
+            || name.byte_at(i) == 127 {
             return false;
         }
         i = i + 1;
@@ -964,6 +1010,14 @@ struct ResourceExtractResult {
 // unsafe bundle writes nothing at all.
 fn resource_extract_all(bundle: &ResourceBundle,
                         dir: &String) -> ResourceExtractResult {
+    // A hand-mutated bundle with stale fingerprints must not
+    // extract silently (Mobile 15.1: never hide load failure).
+    if !resource_verify(bundle) {
+        return ResourceExtractResult {
+            written: 0,
+            error: "bundle integrity check failed"
+        };
+    }
     var i = 0;
     while i < bundle.entries.len() {
         if !resource_name_safe_path(&bundle.entries[i].name) {
@@ -995,4 +1049,901 @@ fn resource_extract_all(bundle: &ResourceBundle,
         i = i + 1;
     }
     return ResourceExtractResult { written: written, error: "" };
+}
+
+// ---- closure pass: Resource engine (spec ch.5 .yres,
+// ---- ch.18 images/fonts/audio/multi-density, 19.5 image
+// ---- cache + lazy load, Mobile 15/15.1 resource budget)
+// ---- decision/state layer ----
+// The .yres bundle above is the defined-resource format.
+// This section adds media-kind detection, density/theme/
+// locale variant selection, a byte-budget LRU cache with
+// memory-pressure trimming, a lazy-load state machine whose
+// failures are never hidden, budget evaluation with the
+// remedies Mobile 15.1 names, and a preload plan. Decoding
+// images/fonts/audio is the media/graphics engines' work;
+// selecting and budgeting the right bytes is this layer's.
+
+fn resource_starts_bytes(data: &String,
+                         magic: &List<Int>) -> Bool {
+    if data.len() < magic.len() {
+        return false;
+    }
+    var i = 0;
+    while i < magic.len() {
+        if data.byte_at(i) != magic[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Detect the real media kind from magic bytes, so a bundle
+// entry labelled "image" that is not one is caught before a
+// decoder sees it. Returns a stable kind name.
+fn resource_detect_kind(data: &String) -> String {
+    if resource_starts_bytes(data,
+            &[137, 80, 78, 71, 13, 10, 26, 10]) {
+        return "image/png";
+    }
+    if resource_starts_bytes(data, &[255, 216, 255]) {
+        return "image/jpeg";
+    }
+    if resource_starts_bytes(data,
+            &[71, 73, 70, 56]) {
+        return "image/gif";
+    }
+    if data.len() >= 12
+        && resource_starts_bytes(data, &[82, 73, 70, 70])
+        && data.slice(8, 12) == "WEBP" {
+        return "image/webp";
+    }
+    if data.len() >= 12
+        && resource_starts_bytes(data, &[82, 73, 70, 70])
+        && data.slice(8, 12) == "WAVE" {
+        return "audio/wav";
+    }
+    if resource_starts_bytes(data, &[73, 68, 51])
+        || resource_starts_bytes(data, &[255, 251]) {
+        return "audio/mp3";
+    }
+    if resource_starts_bytes(data, &[79, 103, 103, 83]) {
+        return "audio/ogg";
+    }
+    if resource_starts_bytes(data, &[0, 1, 0, 0])
+        || resource_starts_bytes(data,
+            &[116, 114, 117, 101]) {
+        return "font/ttf";
+    }
+    if resource_starts_bytes(data,
+            &[79, 84, 84, 79]) {
+        return "font/otf";
+    }
+    if resource_starts_bytes(data,
+            &[119, 79, 70, 70]) {
+        return "font/woff";
+    }
+    if resource_starts_bytes(data,
+            &[119, 79, 70, 50]) {
+        return "font/woff2";
+    }
+    if resource_starts_bytes(data,
+            &[37, 80, 68, 70]) {
+        return "document/pdf";
+    }
+    var i = 0;
+    var printable = data.len() > 0;
+    while i < data.len() && i < 512 {
+        let b = data.byte_at(i);
+        if b == 0 || (b < 9) || (b > 13 && b < 32) {
+            printable = false;
+        }
+        i = i + 1;
+    }
+    if printable {
+        var j = 0;
+        while j < data.len()
+            && (data.byte_at(j) == 32
+                || data.byte_at(j) == 9
+                || data.byte_at(j) == 10
+                || data.byte_at(j) == 13) {
+            j = j + 1;
+        }
+        if j < data.len()
+            && (data.byte_at(j) == 123
+                || data.byte_at(j) == 91) {
+            return "data/json";
+        }
+        return "text";
+    }
+    return "binary";
+}
+// Does an entry's declared kind agree with its bytes?
+// Declared "text" must detect as text/json; "binary" accepts
+// anything; a media family name ("image", "font", "audio")
+// must detect inside that family.
+fn resource_kind_agrees(declared: &String,
+                        data: &String) -> Bool {
+    let detected = resource_detect_kind(data);
+    if declared == "binary" {
+        return true;
+    }
+    if declared == "text" {
+        return detected == "text"
+            || detected == "data/json";
+    }
+    if declared == "image" || declared == "font"
+        || declared == "audio" {
+        var prefix = declared.slice(0, declared.len());
+        prefix += "/";
+        return detected.len() > prefix.len()
+            && detected.slice(0, prefix.len()) == prefix;
+    }
+    return detected == declared;
+}
+
+// ---- variant selection: density x theme x locale ----
+// Variant names extend the base name before its extension:
+// "logo@2x.png", "logo.dark.png", "logo.ar.png" and
+// combinations "logo.dark@3x.png" / "logo.ar@2x.png".
+// Selection order: locale (exact, then language, then none)
+// is the outer key, then theme, then the smallest density
+// that is >= the requested density, else the largest below.
+fn resource_variant_candidate(base: &String,
+                              locale_tag: &String,
+                              dark: Bool,
+                              density_milli: Int) -> String {
+    var stem = base.slice(0, base.len());
+    var ext = "";
+    var dot = 0 - 1;
+    var i = 0;
+    while i < base.len() {
+        if base.byte_at(i) == 46 {
+            dot = i;
+        }
+        i = i + 1;
+    }
+    if dot > 0 {
+        stem = base.slice(0, dot);
+        ext = base.slice(dot, base.len());
+    }
+    var out = stem;
+    if locale_tag.len() > 0 {
+        out += ".";
+        out += locale_tag.slice(0, locale_tag.len());
+    }
+    if dark {
+        out += ".dark";
+    }
+    if density_milli != 1000 {
+        out += "@";
+        out += resource_int_text(density_milli / 1000);
+        if density_milli % 1000 != 0 {
+            out += ".";
+            out += resource_int_text(
+                (density_milli % 1000) / 100);
+        }
+        out += "x";
+    }
+    out += ext;
+    return out;
+}
+fn resource_int_text(n: Int) -> String {
+    if n == 0 {
+        return "0";
+    }
+    var digits: List<String> = [];
+    var v = n;
+    if v < 0 {
+        v = 0 - v;
+    }
+    while v > 0 {
+        digits.push(resource_byte_string(48 + v % 10));
+        v = v / 10;
+    }
+    var out = "";
+    if n < 0 {
+        out += "-";
+    }
+    var i = digits.len() - 1;
+    while i >= 0 {
+        out += digits[i].slice(0, digits[i].len());
+        i = i - 1;
+    }
+    return out;
+}
+fn resource_select_variant(bundle: &ResourceBundle,
+                           base: &String,
+                           density_milli: Int,
+                           dark: Bool,
+                           locale: &String) -> String {
+    let densities: List<Int> = [
+        1000, 1500, 2000, 3000, 4000
+    ];
+    var locale_tags: List<String> = [];
+    let norm = resource_locale_normalised(locale);
+    if norm.len() > 0 {
+        locale_tags.push(norm.slice(0, norm.len()));
+        var dash = 0 - 1;
+        var i = 0;
+        while i < norm.len() {
+            if norm.byte_at(i) == 45 && dash < 0 {
+                dash = i;
+            }
+            i = i + 1;
+        }
+        if dash > 0 {
+            locale_tags.push(norm.slice(0, dash));
+        }
+    }
+    locale_tags.push("");
+    var li = 0;
+    while li < locale_tags.len() {
+        var theme_try = 0;
+        while theme_try < 2 {
+            let use_dark = dark && theme_try == 0;
+            if dark || theme_try == 0 {
+                // Smallest density >= requested first.
+                var di = 0;
+                while di < densities.len() {
+                    if densities[di] >= density_milli {
+                        let candidate =
+                            resource_variant_candidate(
+                                base, &locale_tags[li],
+                                use_dark, densities[di]);
+                        if resource_has(bundle, &candidate) {
+                            return candidate;
+                        }
+                    }
+                    di = di + 1;
+                }
+                // Then largest density below requested.
+                di = densities.len() - 1;
+                while di >= 0 {
+                    if densities[di] < density_milli {
+                        let candidate =
+                            resource_variant_candidate(
+                                base, &locale_tags[li],
+                                use_dark, densities[di]);
+                        if resource_has(bundle, &candidate) {
+                            return candidate;
+                        }
+                    }
+                    di = di - 1;
+                }
+            }
+            theme_try = theme_try + 1;
+        }
+        li = li + 1;
+    }
+    return "";
+}
+
+// ---- byte-budget LRU cache (19.5 computed image cache) ----
+struct ResourceCache {
+    names: List<String>,
+    sizes: List<Int>,
+    pinned: List<Bool>,
+    budget_bytes: Int,
+    used_bytes: Int,
+    hits: Int,
+    misses: Int,
+    evictions: Int
+}
+fn resource_cache_new(budget_bytes: Int) -> ResourceCache {
+    return ResourceCache {
+        names: [], sizes: [], pinned: [],
+        budget_bytes: if budget_bytes > 0 {
+            budget_bytes
+        } else {
+            0
+        },
+        used_bytes: 0, hits: 0, misses: 0, evictions: 0
+    };
+}
+fn resource_cache_index(cache: &ResourceCache,
+                        name: &String) -> Int {
+    var i = 0;
+    while i < cache.names.len() {
+        if cache.names[i] == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Look up; a hit becomes most-recently-used.
+fn resource_cache_get(cache: &mut ResourceCache,
+                      name: &String) -> Bool {
+    let at = resource_cache_index(cache, name);
+    if at < 0 {
+        cache.misses = cache.misses + 1;
+        return false;
+    }
+    cache.hits = cache.hits + 1;
+    let size = cache.sizes[at];
+    let pinned = cache.pinned[at];
+    cache.names.remove(at);
+    cache.sizes.remove(at);
+    cache.pinned.remove(at);
+    cache.names.push(name.slice(0, name.len()));
+    cache.sizes.push(size);
+    cache.pinned.push(pinned);
+    return true;
+}
+// Insert, evicting least-recently-used unpinned entries
+// until it fits. An entry larger than the whole budget is
+// refused (never truncated, Mobile 15.1); pinned entries
+// are never evicted, so a put that cannot fit beside them
+// is refused and changes nothing.
+fn resource_cache_put(cache: &mut ResourceCache,
+                      name: &String, size: Int,
+                      pinned: Bool) -> Bool {
+    if size < 0 || size > cache.budget_bytes {
+        return false;
+    }
+    let existing = resource_cache_index(cache, name);
+    var pinned_bytes = 0;
+    var i = 0;
+    while i < cache.names.len() {
+        if cache.pinned[i] && i != existing {
+            pinned_bytes = pinned_bytes + cache.sizes[i];
+        }
+        i = i + 1;
+    }
+    if pinned_bytes + size > cache.budget_bytes {
+        return false;
+    }
+    if existing >= 0 {
+        cache.used_bytes = cache.used_bytes
+            - cache.sizes[existing];
+        cache.names.remove(existing);
+        cache.sizes.remove(existing);
+        cache.pinned.remove(existing);
+    }
+    while cache.used_bytes + size > cache.budget_bytes {
+        var victim = 0 - 1;
+        var j = 0;
+        while j < cache.names.len() && victim < 0 {
+            if !cache.pinned[j] {
+                victim = j;
+            }
+            j = j + 1;
+        }
+        if victim < 0 {
+            return false;
+        }
+        cache.used_bytes = cache.used_bytes
+            - cache.sizes[victim];
+        cache.names.remove(victim);
+        cache.sizes.remove(victim);
+        cache.pinned.remove(victim);
+        cache.evictions = cache.evictions + 1;
+    }
+    cache.names.push(name.slice(0, name.len()));
+    cache.sizes.push(size);
+    cache.pinned.push(pinned);
+    cache.used_bytes = cache.used_bytes + size;
+    return true;
+}
+const RESOURCE_PRESSURE_NONE: Int = 0;
+const RESOURCE_PRESSURE_MODERATE: Int = 1;
+const RESOURCE_PRESSURE_CRITICAL: Int = 2;
+// Memory-pressure trim: moderate keeps half the budget,
+// critical keeps only pinned entries. Returns bytes freed.
+fn resource_cache_trim(cache: &mut ResourceCache,
+                       pressure: Int) -> Int {
+    var target = cache.budget_bytes;
+    if pressure == RESOURCE_PRESSURE_MODERATE {
+        target = cache.budget_bytes / 2;
+    } else if pressure == RESOURCE_PRESSURE_CRITICAL {
+        target = 0;
+    } else {
+        return 0;
+    }
+    var freed = 0;
+    while cache.used_bytes > target {
+        var victim = 0 - 1;
+        var j = 0;
+        while j < cache.names.len() && victim < 0 {
+            if !cache.pinned[j] {
+                victim = j;
+            }
+            j = j + 1;
+        }
+        if victim < 0 {
+            return freed;
+        }
+        freed = freed + cache.sizes[victim];
+        cache.used_bytes = cache.used_bytes
+            - cache.sizes[victim];
+        cache.names.remove(victim);
+        cache.sizes.remove(victim);
+        cache.pinned.remove(victim);
+        cache.evictions = cache.evictions + 1;
+    }
+    return freed;
+}
+
+// ---- lazy-load state machine (19.5, Mobile 15) ----
+const RESOURCE_LOAD_IDLE: Int = 0;
+const RESOURCE_LOAD_LOADING: Int = 1;
+const RESOURCE_LOAD_READY: Int = 2;
+const RESOURCE_LOAD_FAILED: Int = 3;
+const RESOURCE_LOAD_CANCELLED: Int = 4;
+struct ResourceLoader {
+    state: Int,
+    attempts: Int,
+    error: String,
+    retryable: Bool,
+    loaded_bytes: Int
+}
+fn resource_loader_new() -> ResourceLoader {
+    return ResourceLoader {
+        state: RESOURCE_LOAD_IDLE, attempts: 0,
+        error: "", retryable: false, loaded_bytes: 0
+    };
+}
+fn resource_loader_begin(loader: &mut ResourceLoader) -> Bool {
+    if loader.state == RESOURCE_LOAD_LOADING
+        || loader.state == RESOURCE_LOAD_READY {
+        return false;
+    }
+    if loader.state == RESOURCE_LOAD_FAILED
+        && !loader.retryable {
+        return false;
+    }
+    loader.state = RESOURCE_LOAD_LOADING;
+    loader.attempts = loader.attempts + 1;
+    loader.error = "";
+    return true;
+}
+fn resource_loader_complete(loader: &mut ResourceLoader,
+                            bytes: Int) -> Bool {
+    if loader.state != RESOURCE_LOAD_LOADING || bytes < 0 {
+        return false;
+    }
+    loader.state = RESOURCE_LOAD_READY;
+    loader.loaded_bytes = bytes;
+    return true;
+}
+// Failure is surfaced with its error, never hidden or
+// turned into empty data (Mobile 15.1).
+fn resource_loader_fail(loader: &mut ResourceLoader,
+                        error: &String,
+                        retryable: Bool) -> Bool {
+    if loader.state != RESOURCE_LOAD_LOADING {
+        return false;
+    }
+    loader.state = RESOURCE_LOAD_FAILED;
+    loader.error = error.slice(0, error.len());
+    loader.retryable = retryable;
+    loader.loaded_bytes = 0;
+    return true;
+}
+fn resource_loader_cancel(loader: &mut ResourceLoader) -> Bool {
+    if loader.state != RESOURCE_LOAD_LOADING {
+        return false;
+    }
+    loader.state = RESOURCE_LOAD_CANCELLED;
+    return true;
+}
+// Exponential backoff before the next retry, capped.
+fn resource_loader_backoff_ms(loader: &ResourceLoader) -> Int {
+    if loader.state != RESOURCE_LOAD_FAILED
+        || !loader.retryable {
+        return 0 - 1;
+    }
+    var delay = 250;
+    var i = 1;
+    while i < loader.attempts && delay < 30000 {
+        delay = delay * 2;
+        i = i + 1;
+    }
+    if delay > 30000 {
+        delay = 30000;
+    }
+    return delay;
+}
+
+// ---- budget evaluation (Mobile 15.1) ----
+const RESOURCE_BUDGET_OK: Int = 0;
+const RESOURCE_BUDGET_WARN: Int = 1;
+const RESOURCE_BUDGET_EXCEED: Int = 2;
+const RESOURCE_REMEDY_NONE: Int = 0;
+const RESOURCE_REMEDY_DOWNSCALE: Int = 1;
+const RESOURCE_REMEDY_TRIM_CACHE: Int = 2;
+const RESOURCE_REMEDY_SCHEDULE: Int = 3;
+const RESOURCE_REMEDY_LAZY: Int = 4;
+struct ResourceBudgetVerdict {
+    level: Int,
+    used_milli: Int,
+    remedy: Int
+}
+// Warn at 80% of budget, exceed above 100%. The remedy
+// follows what dominates: one huge entry -> downscale it;
+// many entries -> trim cache / lazy-load; a single load
+// that is merely large -> schedule it off the critical path.
+fn resource_budget_evaluate(total_bytes: Int,
+                            budget_bytes: Int,
+                            largest_bytes: Int,
+                            entry_count: Int)
+    -> ResourceBudgetVerdict {
+    if budget_bytes <= 0 || total_bytes < 0 {
+        return ResourceBudgetVerdict {
+            level: RESOURCE_BUDGET_EXCEED,
+            used_milli: 0 - 1,
+            remedy: RESOURCE_REMEDY_LAZY
+        };
+    }
+    let used_milli = total_bytes * 1000 / budget_bytes;
+    var level = RESOURCE_BUDGET_OK;
+    if used_milli > 1000 {
+        level = RESOURCE_BUDGET_EXCEED;
+    } else if used_milli >= 800 {
+        level = RESOURCE_BUDGET_WARN;
+    }
+    var remedy = RESOURCE_REMEDY_NONE;
+    if level != RESOURCE_BUDGET_OK {
+        if largest_bytes * 2 > total_bytes
+            && entry_count > 1 {
+            remedy = RESOURCE_REMEDY_DOWNSCALE;
+        } else if entry_count > 8 {
+            remedy = RESOURCE_REMEDY_TRIM_CACHE;
+        } else if entry_count <= 1 {
+            remedy = RESOURCE_REMEDY_SCHEDULE;
+        } else {
+            remedy = RESOURCE_REMEDY_LAZY;
+        }
+    }
+    return ResourceBudgetVerdict {
+        level: level, used_milli: used_milli,
+        remedy: remedy
+    };
+}
+// Preload plan: highest priority first, ties by smaller
+// size, skipping what the cache already holds, stopping at
+// the byte budget. Returns names in load order.
+fn resource_preload_plan(names: &List<String>,
+                         sizes: &List<Int>,
+                         priorities: &List<Int>,
+                         cached: &ResourceCache,
+                         budget_bytes: Int) -> List<String> {
+    var order: List<Int> = [];
+    var i = 0;
+    while i < names.len() && i < sizes.len()
+        && i < priorities.len() {
+        order.push(i);
+        i = i + 1;
+    }
+    var a = 1;
+    while a < order.len() {
+        var b = a;
+        while b > 0 {
+            let prev = order[b - 1];
+            let cur = order[b];
+            let swap = priorities[cur] > priorities[prev]
+                || (priorities[cur] == priorities[prev]
+                    && sizes[cur] < sizes[prev]);
+            if !swap {
+                b = 0;
+            } else {
+                order[b - 1] = cur;
+                order[b] = prev;
+                b = b - 1;
+            }
+        }
+        a = a + 1;
+    }
+    var plan: List<String> = [];
+    var spent = 0;
+    var k = 0;
+    while k < order.len() {
+        let at = order[k];
+        if resource_cache_index(cached, &names[at]) < 0
+            && spent + sizes[at] <= budget_bytes {
+            plan.push(names[at].slice(0, names[at].len()));
+            spent = spent + sizes[at];
+        }
+        k = k + 1;
+    }
+    return plan;
+}
+
+// ---- Stage-7 resource remainders ----
+//
+// Compressed bundle container (deflated ZIP with the .yres
+// manifest as a verified entry), lazy index over serialized
+// .yres text (names/sizes/fingerprints without decoding
+// payloads; one entry decoded on demand), extraction that
+// creates subdirectories (io_mkdir), and Ed25519 bundle
+// signing/verification over the bundle fingerprint.
+
+fn resource_bundle_to_zip(bundle: &ResourceBundle) -> String {
+    if !resource_verify(bundle) {
+        return "";
+    }
+    var entries: List<ZipEntry> = [];
+    entries.push(ZipEntry { name: ".yevres-manifest", data: resource_manifest(bundle) });
+    var kinds = "";
+    var ki = 0;
+    while ki < bundle.entries.len() {
+        kinds = kinds + base64_encode(&bundle.entries[ki].name) + " " + bundle.entries[ki].kind + "\n";
+        ki = ki + 1;
+    }
+    entries.push(ZipEntry { name: ".yevres-kinds", data: kinds });
+    var i = 0;
+    while i < bundle.entries.len() {
+        if !resource_name_safe_path(&bundle.entries[i].name) {
+            return "";
+        }
+        entries.push(ZipEntry { name: bundle.entries[i].name.slice(0, bundle.entries[i].name.len()), data: bundle.entries[i].data.slice(0, bundle.entries[i].data.len()) });
+        i = i + 1;
+    }
+    return zip_build_deflated_epoch(&entries);
+}
+
+fn resource_bundle_from_zip(data: &String) -> ResourceResult {
+    let archive = zip_parse_full(data);
+    if !archive.ok {
+        return resource_empty_result(&archive.error);
+    }
+    var bundle = resource_new();
+    var manifest = "";
+    var kinds_text = "";
+    var i = 0;
+    while i < archive.entries.len() {
+        let entry = &archive.entries[i];
+        if &entry.name == &".yevres-manifest" {
+            manifest = entry.data.slice(0, entry.data.len());
+        } else if &entry.name == &".yevres-kinds" {
+            kinds_text = entry.data.slice(0, entry.data.len());
+        } else if !entry.is_directory {
+            // Kind is restored after the walk from
+            // .yevres-kinds; detect is only a placeholder.
+            let kind = resource_detect_kind(&entry.data);
+            if !resource_add(&mut bundle, &entry.name, &kind, &entry.data) {
+                return resource_empty_result(&"zip entry rejected by bundle limits");
+            }
+        }
+        i = i + 1;
+    }
+    // Restore declared kinds (detect can differ, e.g.
+    // text vs data/json); manifest check below pins them.
+    let kind_lines = resource_lines(&kinds_text);
+    var kli = 0;
+    while kli < kind_lines.len() {
+        let parts = resource_split_spaces(&kind_lines[kli]);
+        if parts.len() == 2 {
+            match base64_decode(&parts[0]) {
+                Some(name) => {
+                    let at = resource_index_of(&bundle, &name);
+                    if at >= 0 {
+                        bundle.entries[at].kind = parts[1].slice(0, parts[1].len());
+                    }
+                },
+                None => {},
+            };
+        }
+        kli = kli + 1;
+    }
+    if manifest.len() == 0 {
+        return resource_empty_result(&"zip has no .yevres-manifest entry");
+    }
+    if resource_manifest(&bundle) != manifest {
+        return resource_empty_result(&"zip manifest does not match entries (tampered)");
+    }
+    return ResourceResult { ok: true, bundle: bundle, error: "" };
+}
+
+struct ResourceIndexEntry {
+    name: String,
+    kind: String,
+    size: Int,
+    sha256: String,
+    line_start: Int,
+    line_end: Int,
+}
+
+struct ResourceIndex {
+    ok: Bool,
+    error: String,
+    entries: List<ResourceIndexEntry>,
+}
+
+// Lazy index: walk serialized .yres lines recording entry
+// metadata and byte ranges WITHOUT base64-decoding payloads.
+// The whole-bundle END checksum is still verified.
+fn resource_index_parse(content: &String) -> ResourceIndex {
+    var entries: List<ResourceIndexEntry> = [];
+    let lines = resource_lines(content);
+    if lines.len() < 3 || &lines[0] != &"YEVRES1" {
+        return ResourceIndex { ok: false, error: "not a YEVRES1 bundle", entries: [] };
+    }
+    let count = resource_parse_count(&lines[1]);
+    if count < 0 || lines.len() != count + 3 {
+        return ResourceIndex { ok: false, error: "bundle count does not match lines", entries: [] };
+    }
+    var offset = lines[0].len() + 1 + lines[1].len() + 1;
+    var i = 0;
+    while i < count {
+        let line = &lines[2 + i];
+        let parts = resource_split_spaces(line);
+        if parts.len() != 5 {
+            return ResourceIndex { ok: false, error: "malformed bundle entry line", entries: [] };
+        }
+        var name = "";
+        match base64_decode(&parts[0]) {
+            Some(decoded) => {
+                name = decoded;
+            },
+            None => {
+                return ResourceIndex { ok: false, error: "bad entry name encoding", entries: [] };
+            },
+        };
+        entries.push(ResourceIndexEntry { name: name, kind: parts[1].slice(0, parts[1].len()), size: resource_parse_count(&parts[2]), sha256: parts[3].slice(0, parts[3].len()), line_start: offset, line_end: offset + line.len() });
+        offset = offset + line.len() + 1;
+        i = i + 1;
+    }
+    let end_parts = resource_split_spaces(&lines[2 + count]);
+    if end_parts.len() != 3 || &end_parts[0] != &"END" {
+        return ResourceIndex { ok: false, error: "missing END line", entries: [] };
+    }
+    let body = content.slice(0, offset);
+    if sha256_hex(&body) != end_parts[2] {
+        return ResourceIndex { ok: false, error: "bundle checksum mismatch (tampered)", entries: [] };
+    }
+    return ResourceIndex { ok: true, error: "", entries: entries };
+}
+
+// Decode exactly one entry from serialized text via the
+// index; verifies that entry's SHA-256.
+fn resource_index_get(content: &String, index: &ResourceIndex, name: &String) -> Option<String> {
+    if !index.ok {
+        return Option::None;
+    }
+    var i = 0;
+    while i < index.entries.len() {
+        if &index.entries[i].name == name {
+            let line = content.slice(index.entries[i].line_start, index.entries[i].line_end);
+            let parts = resource_split_spaces(&line);
+            if parts.len() != 5 {
+                return Option::None;
+            }
+            if &parts[4] == &"-" {
+                if index.entries[i].size == 0 {
+                    return Option::Some("");
+                }
+                return Option::None;
+            }
+            match base64_decode(&parts[4]) {
+                Some(data) => {
+                    if data.len() != index.entries[i].size {
+                        return Option::None;
+                    }
+                    if sha256_hex(&data) != index.entries[i].sha256 {
+                        return Option::None;
+                    }
+                    return Option::Some(data);
+                },
+                None => {
+                    return Option::None;
+                },
+            };
+        }
+        i = i + 1;
+    }
+    return Option::None;
+}
+
+fn resource_mkdir_p(path: &String) -> Bool {
+    var i = 1;
+    while i <= path.len() {
+        if i == path.len() || path.byte_at(i) == 47 {
+            let part = path.slice(0, i);
+            if part.len() > 0 {
+                let errno = io_mkdir(&part);
+                if errno != 0 && errno != 17 {
+                    // 17 = EEXIST on Linux; other errnos fail
+                    // only if the directory still is not there
+                    // (write_file will surface it precisely).
+                    if io_mkdir(&part) != 17 {
+                        return false;
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Extract creating subdirectories as needed. Same
+// validate-everything-first rule as resource_extract_all.
+fn resource_extract_all_mkdir(bundle: &ResourceBundle, dir: &String) -> ResourceExtractResult {
+    if !resource_verify(bundle) {
+        return ResourceExtractResult { written: 0, error: "bundle integrity check failed" };
+    }
+    var i = 0;
+    while i < bundle.entries.len() {
+        if !resource_name_safe_path(&bundle.entries[i].name) {
+            var msg = "unsafe entry name: ";
+            msg += &bundle.entries[i].name;
+            return ResourceExtractResult { written: 0, error: msg };
+        }
+        i = i + 1;
+    }
+    if !resource_mkdir_p(dir) {
+        return ResourceExtractResult { written: 0, error: "cannot create target directory" };
+    }
+    var written = 0;
+    i = 0;
+    while i < bundle.entries.len() {
+        var path = resource_copy(dir);
+        if path.len() > 0 && path.byte_at(path.len() - 1) != 47 {
+            path += "/";
+        }
+        path += &bundle.entries[i].name;
+        var slash = 0 - 1;
+        var j = 0;
+        while j < path.len() {
+            if path.byte_at(j) == 47 {
+                slash = j;
+            }
+            j = j + 1;
+        }
+        if slash > 0 {
+            resource_mkdir_p(&path.slice(0, slash));
+        }
+        if !write_file(&path, &bundle.entries[i].data) {
+            var msg = "cannot write: ";
+            msg += &path;
+            return ResourceExtractResult { written: written, error: msg };
+        }
+        written = written + 1;
+        i = i + 1;
+    }
+    return ResourceExtractResult { written: written, error: "" };
+}
+
+// Ed25519 signing over the bundle fingerprint. Seed/public
+// key/signature are byte lists (std/crypto.yev convention).
+fn resource_sign_bundle(bundle: &ResourceBundle, seed: &List<Int>) -> Option<List<Int>> {
+    if !resource_verify(bundle) {
+        return Option::None;
+    }
+    let fingerprint = resource_fingerprint_bundle(bundle);
+    var message: List<Int> = [];
+    let prefix = "yev-resource-bundle\n";
+    var i = 0;
+    while i < prefix.len() {
+        message.push(prefix.byte_at(i));
+        i = i + 1;
+    }
+    i = 0;
+    while i < fingerprint.len() {
+        message.push(fingerprint.byte_at(i));
+        i = i + 1;
+    }
+    return ed25519_sign(seed, &message);
+}
+
+fn resource_verify_bundle_signature(bundle: &ResourceBundle, public_key: &List<Int>, signature: &List<Int>) -> Bool {
+    if !resource_verify(bundle) {
+        return false;
+    }
+    let fingerprint = resource_fingerprint_bundle(bundle);
+    var message: List<Int> = [];
+    let prefix = "yev-resource-bundle\n";
+    var i = 0;
+    while i < prefix.len() {
+        message.push(prefix.byte_at(i));
+        i = i + 1;
+    }
+    i = 0;
+    while i < fingerprint.len() {
+        message.push(fingerprint.byte_at(i));
+        i = i + 1;
+    }
+    return ed25519_verify(public_key, &message, signature);
 }

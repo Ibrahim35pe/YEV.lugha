@@ -561,8 +561,90 @@ fn nav_constraint_valid(pat: &String) -> Bool {
     if pat.len() == 0 {
         return false;
     }
+    let alternatives = nav_constraint_alternatives(pat);
+    if alternatives.len() > 1 {
+        var i = 0;
+        while i < alternatives.len() {
+            if !nav_constraint_valid(&alternatives[i]) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    if pat.len() >= 2 && pat.byte_at(0) == 40
+        && pat.byte_at(pat.len() - 1) == 41
+        && nav_constraint_group_wraps(pat) {
+        let inner = pat.slice(1, pat.len() - 1);
+        return nav_constraint_valid(&inner);
+    }
     let c = nav_constraint_parse(pat);
     return c.kinds.len() > 0;
+}
+
+// Split a constraint on top-level '|' (outside [...] classes,
+// (...) groups and escapes). One element when there is no
+// top-level alternation.
+fn nav_constraint_alternatives(pat: &String) -> List<String> {
+    var out: List<String> = [];
+    var depth = 0;
+    var in_class = false;
+    var start = 0;
+    var i = 0;
+    while i < pat.len() {
+        let b = pat.byte_at(i);
+        if b == 92 {
+            i = i + 2;
+            continue;
+        }
+        if in_class {
+            if b == 93 {
+                in_class = false;
+            }
+        } else if b == 91 {
+            in_class = true;
+        } else if b == 40 {
+            depth = depth + 1;
+        } else if b == 41 {
+            depth = depth - 1;
+        } else if b == 124 && depth == 0 {
+            out.push(pat.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    out.push(pat.slice(start, pat.len()));
+    return out;
+}
+
+// True when the outer parentheses wrap the whole pattern.
+fn nav_constraint_group_wraps(pat: &String) -> Bool {
+    var depth = 0;
+    var in_class = false;
+    var i = 0;
+    while i < pat.len() {
+        let b = pat.byte_at(i);
+        if b == 92 {
+            i = i + 2;
+            continue;
+        }
+        if in_class {
+            if b == 93 {
+                in_class = false;
+            }
+        } else if b == 91 {
+            in_class = true;
+        } else if b == 40 {
+            depth = depth + 1;
+        } else if b == 41 {
+            depth = depth - 1;
+            if depth == 0 && i != pat.len() - 1 {
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+    return depth == 0;
 }
 fn nav_escape_class_match(spec: &String, b: Int) -> Bool {
     let e = spec.byte_at(0);
@@ -666,7 +748,28 @@ fn nav_constraint_match_from(c: &NavConstraint, ti: Int,
     return false;
 }
 // Anchored full-segment constraint match. Invalid pattern: false.
+// Alternation and groups are supported: "en|ar",
+// "([0-9]+|[a-z]+)", "pre(fix|view)" is NOT (a group must wrap
+// the whole constraint or an alternative; use alternation of
+// full forms instead).
 fn nav_constraint_match(pat: &String, text: &String) -> Bool {
+    let alternatives = nav_constraint_alternatives(pat);
+    if alternatives.len() > 1 {
+        var i = 0;
+        while i < alternatives.len() {
+            if nav_constraint_match(&alternatives[i], text) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+    if pat.len() >= 2 && pat.byte_at(0) == 40
+        && pat.byte_at(pat.len() - 1) == 41
+        && nav_constraint_group_wraps(pat) {
+        let inner = pat.slice(1, pat.len() - 1);
+        return nav_constraint_match(&inner, text);
+    }
     let c = nav_constraint_parse(pat);
     if c.kinds.len() == 0 {
         return false;
@@ -1789,7 +1892,18 @@ fn nav_parse_deep_link(url: &String) -> NavDeepLink {
                 ai = ai + 1;
             }
             if at >= 0 {
-                link.userinfo = authority.slice(0, at);
+                // Never retain a password from userinfo
+                // (spec 24.2 / Mobile 8.3): keep the user name,
+                // mask anything after the first ':'.
+                let raw_userinfo = authority.slice(0, at);
+                let colon_at = nav_index_of(&raw_userinfo, &":");
+                if colon_at >= 0 {
+                    var masked = raw_userinfo.slice(0, colon_at);
+                    masked += ":***";
+                    link.userinfo = masked;
+                } else {
+                    link.userinfo = raw_userinfo;
+                }
                 hostport = authority.slice(at + 1,
                                            authority.len());
             }
@@ -1888,8 +2002,7 @@ fn nav_deep_link_url(link: &NavDeepLink) -> String {
         pieces.push(link.scheme.slice(0, link.scheme.len()));
         pieces.push("://");
         if link.userinfo.len() > 0 {
-            pieces.push(link.userinfo.slice(
-                0, link.userinfo.len()));
+            pieces.push(nav_mask_userinfo(&link.userinfo));
             pieces.push("@");
         }
         pieces.push(link.host.slice(0, link.host.len()));
@@ -1902,11 +2015,11 @@ fn nav_deep_link_url(link: &NavDeepLink) -> String {
     pieces.push(link.path.slice(0, link.path.len()));
     if link.query.len() > 0 {
         pieces.push("?");
-        pieces.push(link.query.slice(0, link.query.len()));
+        pieces.push(nav_redact_query(&link.query));
     }
     if link.fragment.len() > 0 {
         pieces.push("#");
-        pieces.push(link.fragment.slice(0, link.fragment.len()));
+        pieces.push(nav_redact_query(&link.fragment));
     }
     return nav_join_pieces(pieces);
 }
@@ -2163,7 +2276,7 @@ fn nav_stack_snapshot(nav: &Navigator) -> String {
     while i < nav.stack_paths.len() {
         nav_snapshot_entry(&mut pieces, &nav.stack_paths[i],
                            &nav.stack_names[i],
-                           &nav.stack_urls[i]);
+                           &nav_redact_url(&nav.stack_urls[i]));
         i = i + 1;
     }
     pieces.push("|");
@@ -2171,7 +2284,7 @@ fn nav_stack_snapshot(nav: &Navigator) -> String {
     while j < nav.forward_paths.len() {
         nav_snapshot_entry(&mut pieces, &nav.forward_paths[j],
                            &nav.forward_names[j],
-                           &nav.forward_urls[j]);
+                           &nav_redact_url(&nav.forward_urls[j]));
         j = j + 1;
     }
     return nav_join_pieces(pieces);
@@ -2195,10 +2308,13 @@ fn nav_read_length(s: &String, at: Int) -> (Int, Int) {
 }
 // Restore a snapshot into nav (replacing its stack and forward
 // history, emitting NAV_EVENT_RESET). Malformed input returns
-// false and leaves the stack untouched; entries are trusted as
-// stored (they were validated when first pushed), so no route
-// re-matching happens. NAV1 snapshots restore with url = path and
-// empty forward history.
+// false and leaves the stack untouched. A snapshot is untrusted
+// input (it survives process death on disk, Mobile 5.3/8.3), so
+// every entry is revalidated here: the path must still match a
+// route under the stored name, must not hit a blocked prefix,
+// the URL's path must agree with the stored path, sensitive
+// query values are redacted, and the depth cap applies. NAV1
+// snapshots restore with url = path and empty forward history.
 fn nav_stack_restore(nav: &mut Navigator,
                      snapshot: &String) -> Bool {
     if snapshot.len() < 4 {
@@ -2264,6 +2380,48 @@ fn nav_stack_restore(nav: &mut Navigator,
             urls.push(url);
         }
         at = next_at;
+    }
+    if nav.max_depth > 0 && paths.len() > nav.max_depth {
+        return false;
+    }
+    var vi = 0;
+    while vi < paths.len() + fwd_paths.len() {
+        let entry_path = if vi < paths.len() {
+            paths[vi].slice(0, paths[vi].len())
+        } else {
+            fwd_paths[vi - paths.len()].slice(
+                0, fwd_paths[vi - paths.len()].len())
+        };
+        let entry_name = if vi < paths.len() {
+            names[vi].slice(0, names[vi].len())
+        } else {
+            fwd_names[vi - paths.len()].slice(
+                0, fwd_names[vi - paths.len()].len())
+        };
+        let entry_url = if vi < paths.len() {
+            urls[vi].slice(0, urls[vi].len())
+        } else {
+            fwd_urls[vi - paths.len()].slice(
+                0, fwd_urls[vi - paths.len()].len())
+        };
+        let m = nav_match(nav, &entry_path);
+        if !m.found || m.name != entry_name
+            || m.path != entry_path
+            || nav_is_blocked(nav, &entry_path) {
+            return false;
+        }
+        let url_link = nav_parse_deep_link(&entry_url);
+        if !url_link.valid || url_link.path != entry_path
+            || url_link.scheme.len() > 0 {
+            return false;
+        }
+        let safe_url = nav_redact_url(&entry_url);
+        if vi < paths.len() {
+            urls[vi] = safe_url;
+        } else {
+            fwd_urls[vi - paths.len()] = safe_url;
+        }
+        vi = vi + 1;
     }
     let top = if paths.len() > 0 {
         paths[paths.len() - 1].slice(0, paths[paths.len() - 1].len())
@@ -2773,4 +2931,970 @@ fn nav_resolve_url(base: &String, ref: &String) -> String {
         pieces.push(t.fragment.slice(0, t.fragment.len()));
     }
     return nav_join_pieces(pieces);
+}
+
+// ---- closure pass: Navigation engine (spec ch.18/19.2,
+// ---- Mobile 5.3/8.3) decision/state layer ----
+// Hierarchical/tab/stack navigation, guards, redirects, deep
+// links and snapshot/restore live above. This section adds the
+// remaining decision layer: secret-safe URLs, multi-step flows,
+// typed parameters/results, back-gesture and presentation
+// (sheet/dialog/drawer) decisions, verified-link trust,
+// open-redirect-safe return targets, and a route-table audit.
+// Platform verification of Universal/App Links and the actual
+// gesture recogniser are device work; the decisions they feed
+// are computed here.
+
+// A query/fragment key whose value must never be persisted or
+// logged (spec 24.2, Mobile 8.3: no sensitive data in visible
+// or stored link text). Segment-aware on '_'/'-' and camelCase
+// is approximated by lowercasing first.
+fn nav_key_sensitive(key: &String) -> Bool {
+    let k = nav_lowercase(&nav_url_decode(key, true));
+    let words: List<String> = [
+        "token", "password", "passwd", "secret", "api_key",
+        "apikey", "auth", "authorization", "session", "otp",
+        "pin", "credential", "private_key", "access_token",
+        "refresh_token", "id_token", "code_verifier"
+    ];
+    var i = 0;
+    while i < words.len() {
+        if k == words[i] {
+            return true;
+        }
+        var suffix = "_";
+        suffix += words[i].slice(0, words[i].len());
+        if k.len() > suffix.len()
+            && k.slice(k.len() - suffix.len(), k.len()) == suffix {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+// Mask sensitive values in a query or fragment string, keeping
+// keys and order so the shape stays debuggable.
+fn nav_redact_query(query: &String) -> String {
+    var pieces: List<String> = [];
+    var start = 0;
+    var i = 0;
+    var first = true;
+    while i <= query.len() {
+        if i == query.len() || query.byte_at(i) == 38 {
+            if i > start || query.len() > 0 {
+                if !first {
+                    pieces.push("&");
+                }
+                first = false;
+                let pair = query.slice(start, i);
+                let eq = nav_index_of(&pair, &"=");
+                if eq >= 0
+                    && nav_key_sensitive(&pair.slice(0, eq)) {
+                    pieces.push(pair.slice(0, eq));
+                    pieces.push("=***");
+                } else {
+                    pieces.push(pair);
+                }
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return nav_join_pieces(pieces);
+}
+fn nav_mask_userinfo(userinfo: &String) -> String {
+    let colon = nav_index_of(userinfo, &":");
+    if colon < 0 {
+        return userinfo.slice(0, userinfo.len());
+    }
+    var out = userinfo.slice(0, colon);
+    out += ":***";
+    return out;
+}
+// Secret-safe form of any URL/path for storage, events and
+// logs: userinfo password and sensitive query/fragment values
+// are masked; everything else is byte-preserved.
+fn nav_redact_url(url: &String) -> String {
+    var rest = url.slice(0, url.len());
+    var fragment = "";
+    let hash_at = nav_index_of(&rest, &"#");
+    if hash_at >= 0 {
+        fragment = rest.slice(hash_at + 1, rest.len());
+        rest = rest.slice(0, hash_at);
+    }
+    var query = "";
+    let q_at = nav_index_of(&rest, &"?");
+    if q_at >= 0 {
+        query = rest.slice(q_at + 1, rest.len());
+        rest = rest.slice(0, q_at);
+    }
+    let scheme_at = nav_index_of(&rest, &"://");
+    if scheme_at > 0 {
+        let after = rest.slice(scheme_at + 3, rest.len());
+        let slash_at = nav_index_of(&after, &"/");
+        let authority = if slash_at >= 0 {
+            after.slice(0, slash_at)
+        } else {
+            after.slice(0, after.len())
+        };
+        var at = 0 - 1;
+        var ai = 0;
+        while ai < authority.len() {
+            if authority.byte_at(ai) == 64 {
+                at = ai;
+            }
+            ai = ai + 1;
+        }
+        if at >= 0 {
+            var rebuilt = rest.slice(0, scheme_at + 3);
+            rebuilt += nav_mask_userinfo(
+                &authority.slice(0, at));
+            rebuilt += after.slice(at, after.len());
+            rest = rebuilt;
+        }
+    }
+    var out = rest;
+    if q_at >= 0 {
+        out += "?";
+        out += nav_redact_query(&query);
+    }
+    if hash_at >= 0 {
+        out += "#";
+        out += nav_redact_query(&fragment);
+    }
+    return out;
+}
+
+// ---- multi-step flow (Mobile 5.3: تدفق متعدد الخطوات) ----
+const NAV_FLOW_ACTIVE: Int = 0;
+const NAV_FLOW_FINISHED: Int = 1;
+const NAV_FLOW_CANCELLED: Int = 2;
+struct NavFlow {
+    steps: List<String>,
+    optional: List<Bool>,
+    valid: List<Bool>,
+    values: List<String>,
+    current: Int,
+    state: Int
+}
+fn nav_flow_new(steps: &List<String>,
+                optional: &List<Bool>) -> NavFlow {
+    var flow = NavFlow {
+        steps: [], optional: [], valid: [], values: [],
+        current: 0, state: NAV_FLOW_ACTIVE
+    };
+    var i = 0;
+    while i < steps.len() {
+        flow.steps.push(steps[i].slice(0, steps[i].len()));
+        flow.optional.push(
+            i < optional.len() && optional[i]);
+        flow.valid.push(false);
+        flow.values.push("");
+        i = i + 1;
+    }
+    if flow.steps.len() == 0 {
+        flow.state = NAV_FLOW_FINISHED;
+    }
+    return flow;
+}
+fn nav_flow_set_valid(flow: &mut NavFlow, step: Int,
+                      valid: Bool, value: &String) -> Bool {
+    if flow.state != NAV_FLOW_ACTIVE || step < 0
+        || step >= flow.steps.len() {
+        return false;
+    }
+    flow.valid[step] = valid;
+    flow.values[step] = value.slice(0, value.len());
+    return true;
+}
+fn nav_flow_can_advance(flow: &NavFlow) -> Bool {
+    if flow.state != NAV_FLOW_ACTIVE
+        || flow.current >= flow.steps.len() {
+        return false;
+    }
+    return flow.valid[flow.current]
+        || flow.optional[flow.current];
+}
+// Advance one step; on the last step this finishes the flow
+// only when every required step is valid.
+fn nav_flow_next(flow: &mut NavFlow) -> Bool {
+    if !nav_flow_can_advance(flow) {
+        return false;
+    }
+    if flow.current + 1 >= flow.steps.len() {
+        var i = 0;
+        while i < flow.steps.len() {
+            if !flow.optional[i] && !flow.valid[i] {
+                return false;
+            }
+            i = i + 1;
+        }
+        flow.state = NAV_FLOW_FINISHED;
+        return true;
+    }
+    flow.current = flow.current + 1;
+    return true;
+}
+fn nav_flow_back(flow: &mut NavFlow) -> Bool {
+    if flow.state != NAV_FLOW_ACTIVE || flow.current <= 0 {
+        return false;
+    }
+    flow.current = flow.current - 1;
+    return true;
+}
+fn nav_flow_skip(flow: &mut NavFlow) -> Bool {
+    if flow.state != NAV_FLOW_ACTIVE
+        || flow.current >= flow.steps.len()
+        || !flow.optional[flow.current] {
+        return false;
+    }
+    flow.valid[flow.current] = false;
+    flow.values[flow.current] = "";
+    return nav_flow_next(flow);
+}
+fn nav_flow_cancel(flow: &mut NavFlow) -> Bool {
+    if flow.state != NAV_FLOW_ACTIVE {
+        return false;
+    }
+    flow.state = NAV_FLOW_CANCELLED;
+    return true;
+}
+// Jump to a step only backwards, or forwards over steps that
+// are all valid/optional (no skipping required work).
+fn nav_flow_go_to(flow: &mut NavFlow, step: Int) -> Bool {
+    if flow.state != NAV_FLOW_ACTIVE || step < 0
+        || step >= flow.steps.len() {
+        return false;
+    }
+    if step > flow.current {
+        var i = flow.current;
+        while i < step {
+            if !flow.valid[i] && !flow.optional[i] {
+                return false;
+            }
+            i = i + 1;
+        }
+    }
+    flow.current = step;
+    return true;
+}
+fn nav_flow_progress_milli(flow: &NavFlow) -> Int {
+    if flow.steps.len() == 0
+        || flow.state == NAV_FLOW_FINISHED {
+        return 1000;
+    }
+    return flow.current * 1000 / flow.steps.len();
+}
+
+// ---- typed parameters and results (Mobile 5.3) ----
+const NAV_TYPE_STRING: Int = 0;
+const NAV_TYPE_INT: Int = 1;
+const NAV_TYPE_BOOL: Int = 2;
+const NAV_TYPE_FLOAT: Int = 3;
+const NAV_TYPE_ENUM: Int = 4;
+// Validate a raw parameter/result value against a declared
+// type. Int is strict decimal (no leading zeros except "0"
+// itself, optional '-'), Bool is true/false, Float is a plain
+// decimal with optional exponent and no NaN/inf spellings,
+// Enum membership is checked by nav_value_is_enum.
+fn nav_value_typed(value: &String, kind: Int) -> Bool {
+    if kind == NAV_TYPE_STRING {
+        return true;
+    }
+    if kind == NAV_TYPE_BOOL {
+        return value == "true" || value == "false";
+    }
+    if kind == NAV_TYPE_INT {
+        var i = 0;
+        if value.len() > 0 && value.byte_at(0) == 45 {
+            i = 1;
+        }
+        if i >= value.len() {
+            return false;
+        }
+        if value.len() - i > 1 && value.byte_at(i) == 48 {
+            return false;
+        }
+        if value.len() - i > 18 {
+            return false;
+        }
+        while i < value.len() {
+            let b = value.byte_at(i);
+            if b < 48 || b > 57 {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    if kind == NAV_TYPE_FLOAT {
+        var i = 0;
+        if value.len() > 0
+            && (value.byte_at(0) == 45
+                || value.byte_at(0) == 43) {
+            i = 1;
+        }
+        var digits = 0;
+        var dots = 0;
+        while i < value.len() {
+            let b = value.byte_at(i);
+            if b >= 48 && b <= 57 {
+                digits = digits + 1;
+            } else if b == 46 {
+                dots = dots + 1;
+                if dots > 1 {
+                    return false;
+                }
+            } else if b == 101 || b == 69 {
+                if digits == 0 {
+                    return false;
+                }
+                i = i + 1;
+                if i < value.len()
+                    && (value.byte_at(i) == 45
+                        || value.byte_at(i) == 43) {
+                    i = i + 1;
+                }
+                var exp_digits = 0;
+                while i < value.len() {
+                    let eb = value.byte_at(i);
+                    if eb < 48 || eb > 57 {
+                        return false;
+                    }
+                    exp_digits = exp_digits + 1;
+                    i = i + 1;
+                }
+                return exp_digits > 0;
+            } else {
+                return false;
+            }
+            i = i + 1;
+        }
+        return digits > 0;
+    }
+    return false;
+}
+fn nav_value_is_enum(value: &String,
+                     allowed: &List<String>) -> Bool {
+    var i = 0;
+    while i < allowed.len() {
+        if allowed[i] == value {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+fn nav_param_typed(m: &NavMatch, name: &String,
+                   kind: Int) -> Bool {
+    match nav_match_param(m, name) {
+        Some(v) => {
+            return nav_value_typed(&v, kind);
+        },
+        None => {
+            return false;
+        }
+    };
+}
+// Result delivery: a pushed screen returns a typed result to
+// its caller exactly once.
+struct NavResultBox {
+    pending: Bool,
+    caller: String,
+    value: String,
+    kind: Int,
+    delivered: Bool
+}
+fn nav_result_new(caller: &String, kind: Int) -> NavResultBox {
+    return NavResultBox {
+        pending: true,
+        caller: caller.slice(0, caller.len()),
+        value: "", kind: kind, delivered: false
+    };
+}
+fn nav_result_deliver(box: &mut NavResultBox,
+                      value: &String) -> Bool {
+    if !box.pending || box.delivered
+        || !nav_value_typed(value, box.kind) {
+        return false;
+    }
+    box.value = value.slice(0, value.len());
+    box.pending = false;
+    box.delivered = true;
+    return true;
+}
+fn nav_result_cancel(box: &mut NavResultBox) -> Bool {
+    if !box.pending {
+        return false;
+    }
+    box.pending = false;
+    box.value = "";
+    return true;
+}
+
+// ---- back gesture / predictive back decision ----
+const NAV_GESTURE_IGNORE: Int = 0;
+const NAV_GESTURE_CANCEL: Int = 1;
+const NAV_GESTURE_COMMIT: Int = 2;
+// progress/velocity in milli-units (1000 = full swipe /
+// 1 screen per second). A fast fling commits early; a slow
+// drag must pass half way; with nowhere to go back, or a
+// modal that owns the gesture, the navigation layer ignores.
+fn nav_back_gesture_decision(progress_milli: Int,
+                             velocity_milli: Int,
+                             can_go_back: Bool,
+                             modal_open: Bool) -> Int {
+    if !can_go_back || modal_open {
+        return NAV_GESTURE_IGNORE;
+    }
+    if progress_milli >= 500 || velocity_milli >= 800 {
+        return NAV_GESTURE_COMMIT;
+    }
+    return NAV_GESTURE_CANCEL;
+}
+
+// ---- presentation stack: sheet/dialog/drawer (19.2) ----
+const NAV_PRESENT_SHEET: Int = 0;
+const NAV_PRESENT_DIALOG: Int = 1;
+const NAV_PRESENT_DRAWER: Int = 2;
+struct NavPresentation {
+    kinds: List<Int>,
+    names: List<String>,
+    dismissible: List<Bool>,
+    focus_return: List<Int>
+}
+fn nav_presentation_new() -> NavPresentation {
+    return NavPresentation {
+        kinds: [], names: [], dismissible: [],
+        focus_return: []
+    };
+}
+fn nav_present(stack: &mut NavPresentation, kind: Int,
+               name: &String, dismissible: Bool,
+               focus_return_id: Int) -> Bool {
+    if kind < 0 || kind > 2 || name.len() == 0
+        || stack.kinds.len() >= 16 {
+        return false;
+    }
+    stack.kinds.push(kind);
+    stack.names.push(name.slice(0, name.len()));
+    stack.dismissible.push(dismissible);
+    stack.focus_return.push(focus_return_id);
+    return true;
+}
+// Dismiss the top layer. Back/backdrop/escape may only close
+// a dismissible layer; a programmatic close always may. The
+// focus-return id of the closed layer comes back via
+// nav_presentation_last_focus after a successful dismiss.
+fn nav_dismiss(stack: &mut NavPresentation,
+               user_gesture: Bool) -> Bool {
+    if stack.kinds.len() == 0 {
+        return false;
+    }
+    let top = stack.kinds.len() - 1;
+    if user_gesture && !stack.dismissible[top] {
+        return false;
+    }
+    stack.kinds.remove(top);
+    stack.names.remove(top);
+    stack.dismissible.remove(top);
+    stack.focus_return.remove(top);
+    return true;
+}
+fn nav_presentation_depth(stack: &NavPresentation) -> Int {
+    return stack.kinds.len();
+}
+fn nav_presentation_top(stack: &NavPresentation) -> String {
+    if stack.names.len() == 0 {
+        return "";
+    }
+    return stack.names[stack.names.len() - 1].slice(
+        0, stack.names[stack.names.len() - 1].len());
+}
+
+// ---- verified-link trust (Mobile 5.3) ----
+const NAV_LINK_REJECT: Int = 0;
+const NAV_LINK_CUSTOM_SCHEME: Int = 1;
+const NAV_LINK_VERIFIED_HTTPS: Int = 2;
+const NAV_LINK_UNVERIFIED_HTTPS: Int = 3;
+// Decide how much to trust an incoming link. Universal/App
+// Links are https on an allow-listed host (exact host or a
+// true subdomain -- "evil-example.com" never matches
+// "example.com"); the OS association check itself is device
+// work and arrives as `os_verified`. A custom scheme is
+// usable but unverified: any app can claim it, so parameters
+// must be treated as untrusted (Mobile 8.3).
+fn nav_link_trust(url: &String,
+                  allowed_hosts: &List<String>,
+                  os_verified: Bool) -> Int {
+    let link = nav_parse_deep_link(url);
+    if !link.valid || link.scheme.len() == 0 {
+        return NAV_LINK_REJECT;
+    }
+    if link.scheme != "https" && link.scheme != "http" {
+        return NAV_LINK_CUSTOM_SCHEME;
+    }
+    if link.scheme == "http" {
+        return NAV_LINK_UNVERIFIED_HTTPS;
+    }
+    var i = 0;
+    while i < allowed_hosts.len() {
+        let host = nav_lowercase(&allowed_hosts[i]);
+        if link.host == host {
+            return if os_verified {
+                NAV_LINK_VERIFIED_HTTPS
+            } else {
+                NAV_LINK_UNVERIFIED_HTTPS
+            };
+        }
+        var suffix = ".";
+        suffix += host.slice(0, host.len());
+        if link.host.len() > suffix.len()
+            && link.host.slice(link.host.len() - suffix.len(),
+                               link.host.len()) == suffix {
+            return if os_verified {
+                NAV_LINK_VERIFIED_HTTPS
+            } else {
+                NAV_LINK_UNVERIFIED_HTTPS
+            };
+        }
+        i = i + 1;
+    }
+    return NAV_LINK_REJECT;
+}
+// Open-redirect-safe return target (auth flows): only an
+// internal absolute path survives; scheme-relative "//host",
+// backslashes, control bytes and absolute URLs fall back.
+fn nav_safe_return_to(target: &String,
+                      fallback: &String) -> String {
+    if target.len() == 0 || target.byte_at(0) != 47 {
+        return fallback.slice(0, fallback.len());
+    }
+    if target.len() > 1
+        && (target.byte_at(1) == 47
+            || target.byte_at(1) == 92) {
+        return fallback.slice(0, fallback.len());
+    }
+    var i = 0;
+    while i < target.len() {
+        let b = target.byte_at(i);
+        if b < 32 || b == 92 {
+            return fallback.slice(0, fallback.len());
+        }
+        i = i + 1;
+    }
+    return nav_redact_url(target);
+}
+
+// ---- route-table audit ----
+const NAV_AUDIT_DUP_PATTERN: Int = 1;
+const NAV_AUDIT_DUP_NAME: Int = 2;
+const NAV_AUDIT_SHADOWED: Int = 3;
+struct NavAuditIssue {
+    route_index: Int,
+    code: Int
+}
+// Duplicate patterns/names, and a static route shadowed by an
+// earlier wildcard that would capture it (precedence makes
+// static win in matching, so shadowing is reported only when
+// an earlier pattern is identical in shape with params where
+// this route is static AND registered first with same arity --
+// kept conservative: exact-shape duplicates only).
+fn nav_route_audit(nav: &Navigator) -> List<NavAuditIssue> {
+    var issues: List<NavAuditIssue> = [];
+    var i = 0;
+    while i < nav.routes.len() {
+        var j = 0;
+        while j < i {
+            if nav.routes[j].pattern == nav.routes[i].pattern {
+                issues.push(NavAuditIssue {
+                    route_index: i,
+                    code: NAV_AUDIT_DUP_PATTERN
+                });
+            }
+            if nav.routes[j].name.len() > 0
+                && nav.routes[j].name == nav.routes[i].name {
+                issues.push(NavAuditIssue {
+                    route_index: i,
+                    code: NAV_AUDIT_DUP_NAME
+                });
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return issues;
+}
+// Current URL in secret-safe form for analytics/logging;
+// nav_current_url keeps the full URL for the app itself.
+fn nav_current_url_safe(nav: &Navigator) -> String {
+    return nav_redact_url(&nav_current_url(nav));
+}
+
+// ---------- stage-6 additions ----------
+// Nested/layout routes, tab-stack snapshot, scroll
+// restoration, route data loaders, async-guard and
+// transition decisions (decision layer; rendering and real
+// async I/O belong to the platform engines).
+
+// Register a child route under a parent (layout) pattern:
+// nav_add_nested_route(nav, "/settings", "profile", name)
+// registers "/settings/profile". A child of "" or "/" is the
+// layout's index route (the parent pattern itself). The
+// parent need not be registered separately; register it too
+// when the layout itself is navigable. Returns the combined
+// pattern, or "" when registration was refused.
+fn nav_add_nested_route(nav: &mut Navigator,
+                        parent_pattern: &String,
+                        child_pattern: &String,
+                        name: &String) -> String {
+    var combined = parent_pattern.slice(0, parent_pattern.len());
+    if combined.len() > 1
+        && combined.byte_at(combined.len() - 1) == 47 {
+        combined = combined.slice(0, combined.len() - 1);
+    }
+    var child = child_pattern.slice(0, child_pattern.len());
+    while child.len() > 0 && child.byte_at(0) == 47 {
+        child = child.slice(1, child.len());
+    }
+    if child.len() > 0 {
+        if combined == "/" {
+            combined = "/" + child;
+        } else {
+            combined = combined + "/" + child;
+        }
+    }
+    if nav_add_route(nav, &combined, name) {
+        return combined;
+    }
+    return "";
+}
+
+// Parent chain of a matched nested route name registered
+// with dotted names ("settings.profile" -> ["settings",
+// "settings.profile"]): layout ancestors outermost first.
+fn nav_route_ancestors(name: &String) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < name.len() {
+        if name.byte_at(i) == 46 && i > 0 {
+            out.push(name.slice(0, i));
+        }
+        i = i + 1;
+    }
+    if name.len() > 0 {
+        out.push(name.slice(0, name.len()));
+    }
+    return out;
+}
+
+// Tab-stack snapshot/restore (process-death survival for the
+// tab shell): "TAB1" <selected> ";" then per tab
+// <name_len>:<name><depth>; and per entry <len>:<path>.
+// Restore validates structure and normalizes paths; names
+// must match the existing tab shell exactly.
+fn nav_tabs_snapshot(tabs: &NavTabs) -> String {
+    var pieces: List<String> = ["TAB1"];
+    pieces.push(nav_int_to_string(tabs.selected));
+    pieces.push(";");
+    var i = 0;
+    while i < tabs.names.len() {
+        pieces.push(nav_int_to_string(tabs.names[i].len()));
+        pieces.push(":");
+        pieces.push(tabs.names[i].slice(0, tabs.names[i].len()));
+        pieces.push(nav_int_to_string(tabs.stacks[i].len()));
+        pieces.push(";");
+        var j = 0;
+        while j < tabs.stacks[i].len() {
+            pieces.push(nav_int_to_string(tabs.stacks[i][j].len()));
+            pieces.push(":");
+            pieces.push(tabs.stacks[i][j].slice(
+                0, tabs.stacks[i][j].len()));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return nav_join_pieces(pieces);
+}
+
+fn nav_tabs_restore(tabs: &mut NavTabs,
+                    snapshot: &String) -> Bool {
+    if snapshot.len() < 6 || snapshot.slice(0, 4) != "TAB1" {
+        return false;
+    }
+    var at = 4;
+    var selected = 0;
+    var digits = 0;
+    while at < snapshot.len()
+        && snapshot.byte_at(at) >= 48
+        && snapshot.byte_at(at) <= 57 {
+        selected = selected * 10 + (snapshot.byte_at(at) - 48);
+        at = at + 1;
+        digits = digits + 1;
+    }
+    if digits == 0 || at >= snapshot.len()
+        || snapshot.byte_at(at) != 59 {
+        return false;
+    }
+    at = at + 1;
+    var stacks: List<List<String>> = [];
+    var ti = 0;
+    while ti < tabs.names.len() {
+        let (name_len, after_name_len) =
+            nav_read_length(snapshot, at);
+        if name_len < 0
+            || after_name_len + name_len > snapshot.len() {
+            return false;
+        }
+        let name = snapshot.slice(after_name_len,
+                                  after_name_len + name_len);
+        if name != tabs.names[ti] {
+            return false;
+        }
+        at = after_name_len + name_len;
+        var depth = 0;
+        var depth_digits = 0;
+        while at < snapshot.len()
+            && snapshot.byte_at(at) >= 48
+            && snapshot.byte_at(at) <= 57 {
+            depth = depth * 10 + (snapshot.byte_at(at) - 48);
+            at = at + 1;
+            depth_digits = depth_digits + 1;
+            if depth > 10000 {
+                return false;
+            }
+        }
+        if depth_digits == 0 || at >= snapshot.len()
+            || snapshot.byte_at(at) != 59 {
+            return false;
+        }
+        at = at + 1;
+        var stack: List<String> = [];
+        var ei = 0;
+        while ei < depth {
+            let (path_len, after_path_len) =
+                nav_read_length(snapshot, at);
+            if path_len < 0
+                || after_path_len + path_len > snapshot.len() {
+                return false;
+            }
+            let path = snapshot.slice(
+                after_path_len, after_path_len + path_len);
+            stack.push(nav_normalize_path(&path));
+            at = after_path_len + path_len;
+            ei = ei + 1;
+        }
+        stacks.push(stack);
+        ti = ti + 1;
+    }
+    if at != snapshot.len() || selected >= tabs.names.len() {
+        return false;
+    }
+    tabs.stacks = stacks;
+    tabs.selected = selected;
+    return true;
+}
+
+// Scroll restoration store: per-route scroll offsets kept
+// across back/forward and snapshot/restore. Offsets are
+// milli-units (Int) so the decision layer stays exact.
+struct NavScrollStore {
+    keys: List<String>,
+    offsets: List<Int>,
+    capacity: Int,
+}
+
+fn nav_scroll_new(capacity: Int) -> NavScrollStore {
+    var cap = capacity;
+    if cap < 1 {
+        cap = 1;
+    }
+    return NavScrollStore { keys: [], offsets: [], capacity: cap };
+}
+
+fn nav_scroll_save(store: &mut NavScrollStore, key: &String,
+                   offset_milli: Int) -> Unit {
+    var i = 0;
+    while i < store.keys.len() {
+        if store.keys[i] == key {
+            store.offsets[i] = offset_milli;
+            return;
+        }
+        i = i + 1;
+    }
+    if store.keys.len() >= store.capacity {
+        store.keys.remove(0);
+        store.offsets.remove(0);
+    }
+    store.keys.push(key.slice(0, key.len()));
+    store.offsets.push(offset_milli);
+}
+
+fn nav_scroll_restore(store: &NavScrollStore,
+                      key: &String) -> Int {
+    var i = 0;
+    while i < store.keys.len() {
+        if store.keys[i] == key {
+            return store.offsets[i];
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn nav_scroll_forget(store: &mut NavScrollStore,
+                     key: &String) -> Bool {
+    var i = 0;
+    while i < store.keys.len() {
+        if store.keys[i] == key {
+            store.keys.remove(i);
+            store.offsets.remove(i);
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Route data loader state machine: idle -> loading ->
+// ready | error, with stale-while-revalidate (ready data
+// stays visible while reloading) and a generation counter
+// so a slow earlier load cannot overwrite a newer one.
+const NAV_LOADER_IDLE: Int = 0;
+
+const NAV_LOADER_LOADING: Int = 1;
+
+const NAV_LOADER_READY: Int = 2;
+
+const NAV_LOADER_ERROR: Int = 3;
+
+struct NavLoader {
+    state: Int,
+    generation: Int,
+    data: String,
+    error: String,
+    stale: Bool,
+}
+
+fn nav_loader_new() -> NavLoader {
+    return NavLoader { state: NAV_LOADER_IDLE, generation: 0,
+                       data: "", error: "", stale: false };
+}
+
+// Begin a load; returns the generation the caller must
+// present when completing. Existing data is kept (stale).
+fn nav_loader_begin(loader: &mut NavLoader) -> Int {
+    loader.generation = loader.generation + 1;
+    loader.state = NAV_LOADER_LOADING;
+    loader.stale = loader.data.len() > 0;
+    loader.error = "";
+    return loader.generation;
+}
+
+fn nav_loader_complete(loader: &mut NavLoader, generation: Int,
+                       data: &String) -> Bool {
+    if generation != loader.generation
+        || loader.state != NAV_LOADER_LOADING {
+        return false;
+    }
+    loader.state = NAV_LOADER_READY;
+    loader.data = data.slice(0, data.len());
+    loader.stale = false;
+    return true;
+}
+
+fn nav_loader_fail(loader: &mut NavLoader, generation: Int,
+                   error: &String) -> Bool {
+    if generation != loader.generation
+        || loader.state != NAV_LOADER_LOADING {
+        return false;
+    }
+    loader.state = NAV_LOADER_ERROR;
+    loader.error = error.slice(0, error.len());
+    loader.stale = loader.data.len() > 0;
+    return true;
+}
+
+fn nav_loader_cancel(loader: &mut NavLoader) -> Unit {
+    loader.generation = loader.generation + 1;
+    if loader.data.len() > 0 {
+        loader.state = NAV_LOADER_READY;
+        loader.stale = true;
+    } else {
+        loader.state = NAV_LOADER_IDLE;
+    }
+}
+
+// Async guard decision: a guard that must await (auth
+// refresh, confirmation) parks the navigation in pending;
+// only the matching generation may resolve it, and a newer
+// navigation supersedes the parked one.
+const NAV_GUARD_ALLOW: Int = 0;
+
+const NAV_GUARD_DENY: Int = 1;
+
+const NAV_GUARD_PENDING: Int = 2;
+
+struct NavAsyncGuard {
+    generation: Int,
+    pending_from: String,
+    pending_to: String,
+    pending: Bool,
+}
+
+fn nav_async_guard_new() -> NavAsyncGuard {
+    return NavAsyncGuard { generation: 0, pending_from: "",
+                           pending_to: "", pending: false };
+}
+
+fn nav_async_guard_begin(gate: &mut NavAsyncGuard,
+                         from_path: &String,
+                         to_path: &String) -> Int {
+    gate.generation = gate.generation + 1;
+    gate.pending_from = from_path.slice(0, from_path.len());
+    gate.pending_to = to_path.slice(0, to_path.len());
+    gate.pending = true;
+    return gate.generation;
+}
+
+// Resolve with NAV_GUARD_ALLOW/DENY; returns the decision,
+// or NAV_GUARD_PENDING when the generation is stale.
+fn nav_async_guard_resolve(gate: &mut NavAsyncGuard,
+                           generation: Int,
+                           decision: Int) -> Int {
+    if !gate.pending || generation != gate.generation {
+        return NAV_GUARD_PENDING;
+    }
+    gate.pending = false;
+    if decision == NAV_GUARD_ALLOW {
+        return NAV_GUARD_ALLOW;
+    }
+    return NAV_GUARD_DENY;
+}
+
+// Transition decision: direction and kind for a navigation
+// (push/pop/replace/tab), honoring reduced-motion.
+const NAV_TRANSITION_NONE: Int = 0;
+
+const NAV_TRANSITION_SLIDE_FORWARD: Int = 1;
+
+const NAV_TRANSITION_SLIDE_BACK: Int = 2;
+
+const NAV_TRANSITION_FADE: Int = 3;
+
+fn nav_transition_decide(kind: Int, reduced_motion: Bool) -> Int {
+    // kind: 0 push, 1 pop/back, 2 replace, 3 tab switch.
+    if reduced_motion {
+        return NAV_TRANSITION_NONE;
+    }
+    if kind == 0 {
+        return NAV_TRANSITION_SLIDE_FORWARD;
+    }
+    if kind == 1 {
+        return NAV_TRANSITION_SLIDE_BACK;
+    }
+    if kind == 2 || kind == 3 {
+        return NAV_TRANSITION_FADE;
+    }
+    return NAV_TRANSITION_NONE;
 }

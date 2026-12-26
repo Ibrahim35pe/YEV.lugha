@@ -1312,3 +1312,362 @@ fn sort_prev_permutation_ints(xs: &mut List<Int>) -> Bool {
     }
     return true;
 }
+
+// ---------- Closure stage 10: sort remainders ----------
+// Wave-10 unmet (a) for this unit: generic sort_by was stable
+// insertion sort O(n^2), no key-extraction sort, string length
+// counted bytes, no radix sort, argsort and the NaN-last float
+// sort were O(n^2). All additions below are additions only;
+// the original functions keep their contracts. Locale/UCA
+// collation lives in std/text.yev (text_collate_compare) and
+// composes with sort_by_fast as a comparator; parallel sort
+// needs a thread-pool surface this unit does not own and is
+// named in docs/closure-stage10.md, not faked here.
+
+// Stable merge sort of an index permutation: order[] starts as
+// 0..n-1 and is merge-sorted by cmp on the indexed elements.
+// O(n log n) comparisons, stable for equal elements.
+fn sort_index_merge_by<T>(xs: &List<T>, order: &mut List<Int>,
+                          cmp: fn(&T, &T) -> Int) -> Unit {
+    let n = order.len();
+    var width = 1;
+    while width < n {
+        var start = 0;
+        while start < n {
+            var mid = start + width;
+            if mid > n {
+                mid = n;
+            }
+            var end = start + 2 * width;
+            if end > n {
+                end = n;
+            }
+            var merged: List<Int> = [];
+            var a = start;
+            var b = mid;
+            while a < mid && b < end {
+                if cmp(&xs[order[b]], &xs[order[a]]) < 0 {
+                    merged.push(order[b]);
+                    b = b + 1;
+                } else {
+                    merged.push(order[a]);
+                    a = a + 1;
+                }
+            }
+            while a < mid {
+                merged.push(order[a]);
+                a = a + 1;
+            }
+            while b < end {
+                merged.push(order[b]);
+                b = b + 1;
+            }
+            var j = 0;
+            while j < merged.len() {
+                order[start + j] = merged[j];
+                j = j + 1;
+            }
+            start = start + 2 * width;
+        }
+        width = width * 2;
+    }
+}
+fn sort_identity_order(n: Int) -> List<Int> {
+    var order: List<Int> = [];
+    var i = 0;
+    while i < n {
+        order.push(i);
+        i = i + 1;
+    }
+    return order;
+}
+// Generic comparator sort, stable, O(n log n): the fast path
+// sort_by (insertion, kept for compatibility) lacked.
+fn sort_by_fast<T>(xs: &mut List<T>,
+                   cmp: fn(&T, &T) -> Int) -> Unit {
+    var order = sort_identity_order(xs.len());
+    sort_index_merge_by(xs, &mut order, cmp);
+    var out: List<T> = [];
+    var i = 0;
+    while i < order.len() {
+        out.push(xs[order[i]]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < out.len() {
+        xs[i] = out[i];
+        i = i + 1;
+    }
+}
+fn sorted_by_fast<T>(xs: &List<T>,
+                     cmp: fn(&T, &T) -> Int) -> List<T> {
+    var out: List<T> = [];
+    var i = 0;
+    while i < xs.len() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    sort_by_fast(&mut out, cmp);
+    return out;
+}
+// Argsort by comparator, stable, O(n log n).
+fn sort_argsort_by<T>(xs: &List<T>,
+                      cmp: fn(&T, &T) -> Int) -> List<Int> {
+    var order = sort_identity_order(xs.len());
+    sort_index_merge_by(xs, &mut order, cmp);
+    return order;
+}
+// Key-extraction sorts (Python sorted(key=...) parity): the key
+// function runs once per element, the sort is stable, and
+// equal keys keep their original relative order.
+fn sort_by_key_int<T>(xs: &mut List<T>,
+                      key: fn(&T) -> Int) -> Unit {
+    var keys: List<Int> = [];
+    var i = 0;
+    while i < xs.len() {
+        keys.push(key(&xs[i]));
+        i = i + 1;
+    }
+    var order = sort_identity_order(xs.len());
+    sort_index_merge_by(&keys, &mut order, sort_cmp_ints_asc);
+    var out: List<T> = [];
+    i = 0;
+    while i < order.len() {
+        out.push(xs[order[i]]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < out.len() {
+        xs[i] = out[i];
+        i = i + 1;
+    }
+}
+fn sort_cmp_ints_asc(a: &Int, b: &Int) -> Int {
+    if a < b {
+        return 0 - 1;
+    }
+    if a > b {
+        return 1;
+    }
+    return 0;
+}
+fn sort_cmp_strings_asc(a: &String, b: &String) -> Int {
+    return string_compare(a, b);
+}
+fn sort_cmp_floats_asc(a: &Float, b: &Float) -> Int {
+    // NaN sorts last, matching sort_floats' declared policy.
+    let a_nan = a != a;
+    let b_nan = b != b;
+    if a_nan && b_nan {
+        return 0;
+    }
+    if a_nan {
+        return 1;
+    }
+    if b_nan {
+        return 0 - 1;
+    }
+    if a < b {
+        return 0 - 1;
+    }
+    if a > b {
+        return 1;
+    }
+    return 0;
+}
+fn sort_by_key_string<T>(xs: &mut List<T>,
+                         key: fn(&T) -> String) -> Unit {
+    var keys: List<String> = [];
+    var i = 0;
+    while i < xs.len() {
+        keys.push(key(&xs[i]));
+        i = i + 1;
+    }
+    var order = sort_identity_order(xs.len());
+    sort_index_merge_by(&keys, &mut order,
+                        sort_cmp_strings_asc);
+    var out: List<T> = [];
+    i = 0;
+    while i < order.len() {
+        out.push(xs[order[i]]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < out.len() {
+        xs[i] = out[i];
+        i = i + 1;
+    }
+}
+fn sort_by_key_float<T>(xs: &mut List<T>,
+                        key: fn(&T) -> Float) -> Unit {
+    var keys: List<Float> = [];
+    var i = 0;
+    while i < xs.len() {
+        keys.push(key(&xs[i]));
+        i = i + 1;
+    }
+    var order = sort_identity_order(xs.len());
+    sort_index_merge_by(&keys, &mut order,
+                        sort_cmp_floats_asc);
+    var out: List<T> = [];
+    i = 0;
+    while i < order.len() {
+        out.push(xs[order[i]]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < out.len() {
+        xs[i] = out[i];
+        i = i + 1;
+    }
+}
+// LSD radix sort for Int: 8 passes of 8 bits over the
+// sign-flipped two's-complement value, O(n) per pass, stable.
+// Handles the full Int range including the minimum value.
+fn sort_ints_radix(xs: &mut List<Int>) -> Unit {
+    let n = xs.len();
+    if n < 2 {
+        return;
+    }
+    var buffer: List<Int> = [];
+    var i = 0;
+    while i < n {
+        buffer.push(0);
+        i = i + 1;
+    }
+    var pass = 0;
+    while pass < 8 {
+        var counts: List<Int> = [];
+        var c = 0;
+        while c < 256 {
+            counts.push(0);
+            c = c + 1;
+        }
+        i = 0;
+        while i < n {
+            let flipped = xs[i] ^ (0 - 9223372036854775807 - 1);
+            let digit = (flipped >> (pass * 8)) & 255;
+            counts[digit] = counts[digit] + 1;
+            i = i + 1;
+        }
+        var sum = 0;
+        c = 0;
+        while c < 256 {
+            let count = counts[c];
+            counts[c] = sum;
+            sum = sum + count;
+            c = c + 1;
+        }
+        i = 0;
+        while i < n {
+            let flipped = xs[i] ^ (0 - 9223372036854775807 - 1);
+            let digit = (flipped >> (pass * 8)) & 255;
+            buffer[counts[digit]] = xs[i];
+            counts[digit] = counts[digit] + 1;
+            i = i + 1;
+        }
+        i = 0;
+        while i < n {
+            xs[i] = buffer[i];
+            i = i + 1;
+        }
+        pass = pass + 1;
+    }
+}
+// NaN-last float sort in O(n log n) (sort_floats is the
+// O(n^2) original, kept). Stable; -0.0/+0.0 keep input order.
+fn sort_floats_fast(xs: &mut List<Float>) -> Unit {
+    var order = sort_identity_order(xs.len());
+    sort_index_merge_by(xs, &mut order, sort_cmp_floats_asc);
+    var out: List<Float> = [];
+    var i = 0;
+    while i < order.len() {
+        out.push(xs[order[i]]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < out.len() {
+        xs[i] = out[i];
+        i = i + 1;
+    }
+}
+// O(n log n) argsorts (the originals are insertion-based).
+fn sort_argsort_ints_fast(xs: &List<Int>) -> List<Int> {
+    return sort_argsort_by(xs, sort_cmp_ints_asc);
+}
+fn sort_argsort_strings_fast(xs: &List<String>) -> List<Int> {
+    return sort_argsort_by(xs, sort_cmp_strings_asc);
+}
+fn sort_argsort_floats_fast(xs: &List<Float>) -> List<Int> {
+    return sort_argsort_by(xs, sort_cmp_floats_asc);
+}
+// Codepoint count of a UTF-8 string (invalid bytes count one
+// each, matching the regex unit's pseudo-codepoint rule).
+fn sort_codepoint_len(s: &String) -> Int {
+    var count = 0;
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b < 128 {
+            i = i + 1;
+        } else if b >= 194 && b <= 223 && i + 1 < s.len()
+            && s.byte_at(i + 1) >= 128
+            && s.byte_at(i + 1) <= 191 {
+            i = i + 2;
+        } else if b >= 224 && b <= 239 && i + 2 < s.len()
+            && s.byte_at(i + 1) >= 128
+            && s.byte_at(i + 1) <= 191
+            && s.byte_at(i + 2) >= 128
+            && s.byte_at(i + 2) <= 191 {
+            i = i + 3;
+        } else if b >= 240 && b <= 244 && i + 3 < s.len()
+            && s.byte_at(i + 1) >= 128
+            && s.byte_at(i + 1) <= 191
+            && s.byte_at(i + 2) >= 128
+            && s.byte_at(i + 2) <= 191
+            && s.byte_at(i + 3) >= 128
+            && s.byte_at(i + 3) <= 191 {
+            i = i + 4;
+        } else {
+            i = i + 1;
+        }
+        count = count + 1;
+    }
+    return count;
+}
+// Stable sort by codepoint length (sort_strings_by_length
+// counts bytes and keeps its contract).
+fn sort_strings_by_codepoint_length(xs: &mut List<String>)
+        -> Unit {
+    sort_by_key_int(xs, sort_codepoint_len);
+}
+// Group consecutive equal elements of an already-sorted list
+// (Python itertools.groupby parity): returns (value, count)
+// runs in order.
+fn sort_group_runs_ints(xs: &List<Int>) -> List<(Int, Int)> {
+    var out: List<(Int, Int)> = [];
+    var i = 0;
+    while i < xs.len() {
+        var j = i + 1;
+        while j < xs.len() && xs[j] == xs[i] {
+            j = j + 1;
+        }
+        out.push((xs[i], j - i));
+        i = j;
+    }
+    return out;
+}
+fn sort_group_runs_strings(xs: &List<String>)
+        -> List<(String, Int)> {
+    var out: List<(String, Int)> = [];
+    var i = 0;
+    while i < xs.len() {
+        var j = i + 1;
+        while j < xs.len() && &xs[j] == &xs[i] {
+            j = j + 1;
+        }
+        out.push((xs[i].slice(0, xs[i].len()), j - i));
+        i = j;
+    }
+    return out;
+}

@@ -864,3 +864,267 @@ fn photo_orient_inverse_point(orientation: Int, w: Int, h: Int,
     out.push(y);
     return out;
 }
+
+// ---------- closure stage 9: albums, favourites, EXIF/GPS ----------
+// Albums are named, ordered id collections validated against
+// the library (an id the library does not hold is refused, so
+// an album can never point at a photo the user revoked).
+// Favourites are the conventional album named "favourites".
+// PhotoExif carries the EXIF fields beyond orientation: GPS
+// position in microdegrees, altitude, camera and exposure.
+struct PhotoAlbum {
+    name: String,
+    ids: List<String>
+}
+fn photo_album_new(name: &String) -> Option<PhotoAlbum> {
+    if photo_is_blank(name) {
+        return Option::None;
+    }
+    return Option::Some(PhotoAlbum {
+        name: photo_copy(name), ids: []
+    });
+}
+fn photo_album_contains(album: &PhotoAlbum, id: &String) -> Bool {
+    var i = 0;
+    while i < album.ids.len() {
+        if album.ids[i] == id {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+fn photo_album_add(album: &mut PhotoAlbum, lib: &PhotoLibrary,
+        id: &String) -> Int {
+    if photo_find(lib, id) < 0 {
+        return PHOTO_NOT_FOUND;
+    }
+    if photo_album_contains(album, id) {
+        return PHOTO_DUPLICATE;
+    }
+    album.ids.push(photo_copy(id));
+    return PHOTO_OK;
+}
+fn photo_album_remove(album: &mut PhotoAlbum, id: &String) -> Int {
+    var kept: List<String> = [];
+    var removed = false;
+    var i = 0;
+    while i < album.ids.len() {
+        if album.ids[i] == id {
+            removed = true;
+        } else {
+            kept.push(photo_copy(&album.ids[i]));
+        }
+        i = i + 1;
+    }
+    album.ids = kept;
+    if removed {
+        return PHOTO_OK;
+    }
+    return PHOTO_NOT_FOUND;
+}
+// Drop ids the library no longer holds (access revoked or
+// photo deleted); returns how many were pruned.
+fn photo_album_prune(album: &mut PhotoAlbum,
+        lib: &PhotoLibrary) -> Int {
+    var kept: List<String> = [];
+    var pruned = 0;
+    var i = 0;
+    while i < album.ids.len() {
+        if photo_find(lib, &album.ids[i]) >= 0 {
+            kept.push(photo_copy(&album.ids[i]));
+        } else {
+            pruned = pruned + 1;
+        }
+        i = i + 1;
+    }
+    album.ids = kept;
+    return pruned;
+}
+fn photo_favourites_new() -> PhotoAlbum {
+    return PhotoAlbum { name: "favourites", ids: [] };
+}
+fn photo_toggle_favourite(album: &mut PhotoAlbum,
+        lib: &PhotoLibrary, id: &String) -> Bool {
+    if photo_album_contains(album, id) {
+        photo_album_remove(album, id);
+        return false;
+    }
+    return photo_album_add(album, lib, id) == PHOTO_OK;
+}
+struct PhotoExif {
+    has_gps: Bool,
+    gps_lat_microdeg: Int,
+    gps_lon_microdeg: Int,
+    altitude_m: Int,
+    camera_make: String,
+    camera_model: String,
+    iso: Int,
+    focal_mm_milli: Int,
+    aperture_milli: Int,
+    exposure_us: Int
+}
+fn photo_exif_valid(e: &PhotoExif) -> Bool {
+    if e.has_gps {
+        if e.gps_lat_microdeg < 0 - 90000000
+            || e.gps_lat_microdeg > 90000000
+            || e.gps_lon_microdeg < 0 - 180000000
+            || e.gps_lon_microdeg > 180000000 {
+            return false;
+        }
+    }
+    if e.iso < 0 || e.iso > 10000000
+        || e.focal_mm_milli < 0 || e.aperture_milli < 0
+        || e.exposure_us < 0 {
+        return false;
+    }
+    return true;
+}
+// Degrees/minutes/seconds to microdegrees (EXIF GPS rationals
+// arrive as DMS); hemisphere sign applied by the caller via
+// negative degrees or the ref helpers below.
+fn photo_dms_to_microdeg(degrees: Int, minutes_milli: Int,
+        seconds_milli: Int) -> Int {
+    var sign = 1;
+    var d = degrees;
+    if d < 0 {
+        sign = 0 - 1;
+        d = 0 - d;
+    }
+    let total = d * 3600000 + minutes_milli * 60
+        + seconds_milli;
+    // total is milli-arcseconds; microdegrees = total / 3.6
+    return sign * (total * 10 / 36);
+}
+fn photo_microdeg_to_dms(microdeg: Int) -> List<Int> {
+    var sign = 1;
+    var value = microdeg;
+    if value < 0 {
+        sign = 0 - 1;
+        value = 0 - value;
+    }
+    let degrees = value / 1000000;
+    let rem = value % 1000000;
+    let minutes = rem * 60 / 1000000;
+    let seconds_milli = (rem * 60 % 1000000) * 60 / 1000;
+    return [sign * degrees, minutes, seconds_milli];
+}
+fn photo_gps_ref_lat(microdeg: Int) -> String {
+    if microdeg < 0 {
+        return "S";
+    }
+    return "N";
+}
+fn photo_gps_ref_lon(microdeg: Int) -> String {
+    if microdeg < 0 {
+        return "W";
+    }
+    return "E";
+}
+// Great-circle distance in metres (haversine, mean Earth
+// radius), for "photos near here" planning.
+fn photo_gps_distance_m(lat1: Int, lon1: Int, lat2: Int,
+        lon2: Int) -> Int {
+    let to_rad = 3.141592653589793 / 180000000.0;
+    let phi1 = toFloat(lat1) * to_rad;
+    let phi2 = toFloat(lat2) * to_rad;
+    let dphi = toFloat(lat2 - lat1) * to_rad;
+    let dlmb = toFloat(lon2 - lon1) * to_rad;
+    let s1 = photo_sin(dphi / 2.0);
+    let s2 = photo_sin(dlmb / 2.0);
+    var a = s1 * s1 + photo_cos(phi1) * photo_cos(phi2) * s2 * s2;
+    if a < 0.0 { a = 0.0; }
+    if a > 1.0 { a = 1.0; }
+    let c = 2.0 * photo_atan2(photo_sqrt(a), photo_sqrt(1.0 - a));
+    return toInt(6371000.0 * c + 0.5);
+}
+fn photo_sin(x: Float) -> Float {
+    var v = x;
+    while v > 3.141592653589793 {
+        v = v - 6.283185307179586;
+    }
+    while v < 0.0 - 3.141592653589793 {
+        v = v + 6.283185307179586;
+    }
+    var term = v;
+    var sum = 0.0;
+    var n = 1;
+    while n <= 15 {
+        if (n / 2) % 2 == 0 {
+            sum = sum + term;
+        } else {
+            sum = sum - term;
+        }
+        term = term * v * v / toFloat((n + 1) * (n + 2));
+        n = n + 2;
+    }
+    return sum;
+}
+fn photo_cos(x: Float) -> Float {
+    return photo_sin(1.5707963267948966 - x);
+}
+fn photo_sqrt(x: Float) -> Float {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    var guess = x;
+    if guess < 1.0 {
+        guess = 1.0;
+    }
+    var i = 0;
+    while i < 60 {
+        guess = (guess + x / guess) / 2.0;
+        i = i + 1;
+    }
+    return guess;
+}
+fn photo_atan2(y: Float, x: Float) -> Float {
+    if x > 0.0 {
+        return photo_atan(y / x);
+    }
+    if x < 0.0 && y >= 0.0 {
+        return photo_atan(y / x) + 3.141592653589793;
+    }
+    if x < 0.0 {
+        return photo_atan(y / x) - 3.141592653589793;
+    }
+    if y > 0.0 {
+        return 1.5707963267948966;
+    }
+    if y < 0.0 {
+        return 0.0 - 1.5707963267948966;
+    }
+    return 0.0;
+}
+fn photo_atan(x: Float) -> Float {
+    var v = x;
+    var sign = 1.0;
+    if v < 0.0 {
+        sign = 0.0 - 1.0;
+        v = 0.0 - v;
+    }
+    var halvings = 0;
+    while v > 0.25 && halvings < 20 {
+        v = v / (1.0 + photo_sqrt(1.0 + v * v));
+        halvings = halvings + 1;
+    }
+    var term = v;
+    var sum = 0.0;
+    var n = 1;
+    while n <= 25 {
+        if (n / 2) % 2 == 0 {
+            sum = sum + term / toFloat(n);
+        } else {
+            sum = sum - term / toFloat(n);
+        }
+        term = term * v * v;
+        n = n + 2;
+    }
+    var scale = 1.0;
+    var i = 0;
+    while i < halvings {
+        scale = scale * 2.0;
+        i = i + 1;
+    }
+    return sign * scale * sum;
+}

@@ -814,3 +814,91 @@ fn rng_weighted_choice_float(rng: &mut Rng, xs: &List<Int>,
     }
     return Option::Some(xs[xs.len() - 1]);
 }
+
+
+// Wrapping 64-bit multiply via 16-bit limbs (plain * aborts on
+// overflow in YEV, and the hash finaliser needs wrap semantics).
+fn rng_wrap_mul(a: Int, b: Int) -> Int {
+    var result = 0;
+    var i = 0;
+    while i < 4 {
+        let limb = (b >> (i * 16)) & 65535;
+        var carry = 0;
+        var j = 0;
+        while j + i < 4 {
+            let cur = ((result >> ((i + j) * 16)) & 65535)
+                + ((a >> (j * 16)) & 65535) * limb + carry;
+            let placed = cur & 65535;
+            let shift = (i + j) * 16;
+            result = (result & ~(65535 << shift)) | (placed << shift);
+            carry = cur >> 16;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return result;
+}
+
+// ---------- closure stage 9: seed from string, state save/restore ----------
+// FNV-1a 64 over the seed bytes with a splitmix64 finaliser, so
+// nearby strings ("seed1", "seed2") diverge immediately. The
+// state format is "yev-rng1:" plus 16 lowercase hex digits of
+// the raw 64-bit state; restoring it continues the exact
+// sequence. Still NOT cryptographically secure.
+fn rng_seed_from_string(s: &String) -> Rng {
+    var h = 0 - 3750763034362895579;
+    var i = 0;
+    while i < s.len() {
+        h = h ^ s.byte_at(i);
+        h = rng_wrap_mul(h, 1099511628211);
+        i = i + 1;
+    }
+    h = h ^ ((h >> 30) & 17179869183);
+    h = rng_wrap_mul(h, 0 - 4658895280553007687);
+    h = h ^ ((h >> 27) & 137438953471);
+    h = rng_wrap_mul(h, 0 - 7723592293110705685);
+    h = h ^ ((h >> 31) & 8589934591);
+    return rng_new(h);
+}
+fn rng_clone(rng: &Rng) -> Rng {
+    return Rng { state: rng.state };
+}
+fn rng_state_export(rng: &Rng) -> String {
+    let hex = "0123456789abcdef";
+    var out = "yev-rng1:";
+    var shift = 60;
+    while shift >= 0 {
+        let nibble = (rng.state >> shift) & 15;
+        out = &out + &byte_string(hex.byte_at(nibble));
+        shift = shift - 4;
+    }
+    return out;
+}
+fn rng_state_import(text: &String) -> Option<Rng> {
+    let prefix = "yev-rng1:";
+    if text.len() != prefix.len() + 16 {
+        return Option::None;
+    }
+    var i = 0;
+    while i < prefix.len() {
+        if text.byte_at(i) != prefix.byte_at(i) {
+            return Option::None;
+        }
+        i = i + 1;
+    }
+    var state = 0;
+    i = 0;
+    while i < 16 {
+        let b = text.byte_at(prefix.len() + i);
+        var v = 0 - 1;
+        if b >= 48 && b <= 57 { v = b - 48; }
+        if b >= 97 && b <= 102 { v = b - 87; }
+        if v < 0 { return Option::None; }
+        state = (state << 4) | v;
+        i = i + 1;
+    }
+    if state == 0 {
+        return Option::None;
+    }
+    return Option::Some(Rng { state: state });
+}

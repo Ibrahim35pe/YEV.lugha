@@ -2566,3 +2566,675 @@ fn server_sse_event(event: &String, data: &String) -> String {
     pieces.push("\n");
     return server_join_pieces(pieces);
 }
+
+// ---- closure stage 4: concurrency, timeouts, gzip, WebSocket ----
+//
+// Named gaps from docs/WAVE4_ENGINES.md: sequential serving,
+// no read timeout, no gzip/content-encoding, no WebSocket
+// upgrade handling. TLS stays in std/https.yev and HTTP/2 in
+// std/http2.yev (separate units by design).
+
+fn server_clone(srv: &Server) -> Server {
+    var out = server_new();
+    var i = 0;
+    while i < srv.route_patterns.len() {
+        out.route_methods.push(
+            server_copy_string(&srv.route_methods[i]));
+        out.route_patterns.push(
+            server_copy_string(&srv.route_patterns[i]));
+        out.route_handlers.push(srv.route_handlers[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < srv.middlewares.len() {
+        out.middlewares.push(srv.middlewares[i]);
+        i = i + 1;
+    }
+    return out;
+}
+struct ServerOptions {
+    read_timeout_ms: Int,
+    max_requests_per_conn: Int,
+    max_connections: Int
+}
+fn server_options() -> ServerOptions {
+    return ServerOptions {
+        read_timeout_ms: 30000,
+        max_requests_per_conn: 100,
+        max_connections: 64
+    };
+}
+// Handle one client with a socket read/write timeout: an idle
+// keep-alive or silent client is dropped after the timeout
+// instead of blocking the server forever.
+fn server_handle_client_opts(srv: &Server, client: Int,
+                             options: &ServerOptions) -> Int {
+    if options.read_timeout_ms > 0 {
+        tcp_set_timeout(client, options.read_timeout_ms);
+    }
+    var cap = options.max_requests_per_conn;
+    if cap <= 0 {
+        cap = 100;
+    }
+    return server_handle_client_n(srv, client, cap);
+}
+// Concurrent serving: one thread per connection, at most
+// max_connections in flight (further connections wait in the
+// listen backlog). Serves until `total_requests` responses
+// have been sent across all connections, then returns true.
+// Handlers must be safe to run concurrently (they receive the
+// request by value; shared state is the application's).
+fn server_serve_concurrent_n(srv: &Server, port: Int,
+                             total_requests: Int,
+                             options: &ServerOptions) -> Bool {
+    if total_requests <= 0 {
+        return true;
+    }
+    let listener: Int = tcp_listen(port);
+    if listener < 0 {
+        return false;
+    }
+    var max_conn = options.max_connections;
+    if max_conn <= 0 {
+        max_conn = 64;
+    }
+    let done: Channel<Int> = channel(1024);
+    var accepted = 0;
+    var finished = 0;
+    var served = 0;
+    var in_flight = 0;
+    while served < total_requests {
+        if in_flight >= max_conn {
+            match done.recv() {
+                Some(count) => {
+                    served = served + count;
+                    finished = finished + 1;
+                    in_flight = in_flight - 1;
+                },
+                None => {
+                    in_flight = 0;
+                },
+            };
+        } else {
+            // Poll accept so finished connections are reaped
+            // even while no new client arrives.
+            let client: Int = tcp_accept_timeout(listener, 50);
+            if client >= 0 {
+                accepted = accepted + 1;
+                in_flight = in_flight + 1;
+                let conn_srv = server_clone(srv);
+                let conn_options = ServerOptions {
+                    read_timeout_ms: options.read_timeout_ms,
+                    max_requests_per_conn:
+                        options.max_requests_per_conn,
+                    max_connections: options.max_connections
+                };
+                let conn_done: Channel<Int> = done;
+                spawn(|| -> Int {
+                    let count = server_handle_client_opts(
+                        &conn_srv, client, &conn_options);
+                    conn_done.send(count);
+                    return count;
+                });
+            } else {
+                // Reap any finished connection without blocking.
+                select {
+                    v = done.recv() => {
+                        match v {
+                            Some(count) => {
+                                served = served + count;
+                                finished = finished + 1;
+                                in_flight = in_flight - 1;
+                            },
+                            None => {},
+                        };
+                    },
+                    timeout(1) => {},
+                }
+            }
+        }
+    }
+    tcp_close(listener);
+    return true;
+}
+
+// ---- gzip content-encoding (RFC 1952 + DEFLATE RFC 1951) ----
+
+fn server_crc32(data: &String) -> Int {
+    var crc = 4294967295;
+    var i = 0;
+    while i < data.len() {
+        crc = crc ^ data.byte_at(i);
+        var k = 0;
+        while k < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 3988292384;
+            } else {
+                crc = crc >> 1;
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return crc ^ 4294967295;
+}
+struct ServerBitWriter {
+    bytes: List<Int>,
+    bit_buffer: Int,
+    bit_count: Int
+}
+fn server_bits_push(w: &mut ServerBitWriter, value: Int,
+                    count: Int) -> Unit {
+    w.bit_buffer = w.bit_buffer | (value << w.bit_count);
+    w.bit_count = w.bit_count + count;
+    while w.bit_count >= 8 {
+        w.bytes.push(w.bit_buffer & 255);
+        w.bit_buffer = w.bit_buffer >> 8;
+        w.bit_count = w.bit_count - 8;
+    }
+}
+// Huffman codes are written most-significant bit first.
+fn server_bits_push_code(w: &mut ServerBitWriter, code: Int,
+                         count: Int) -> Unit {
+    var reversed = 0;
+    var i = 0;
+    while i < count {
+        reversed = (reversed << 1) | ((code >> i) & 1);
+        i = i + 1;
+    }
+    server_bits_push(w, reversed, count);
+}
+fn server_deflate_fixed_literal(w: &mut ServerBitWriter,
+                                symbol: Int) -> Unit {
+    if symbol < 144 {
+        server_bits_push_code(w, 48 + symbol, 8);
+    } else if symbol < 256 {
+        server_bits_push_code(w, 400 + (symbol - 144), 9);
+    } else if symbol < 280 {
+        server_bits_push_code(w, symbol - 256, 7);
+    } else {
+        server_bits_push_code(w, 192 + (symbol - 280), 8);
+    }
+}
+fn server_deflate_length_code(length: Int) -> Int {
+    // Returns symbol 257..285; extra bits via the table below.
+    let bases: List<Int> = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23,
+        27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163,
+        195, 227, 258
+    ];
+    var i = 28;
+    while i > 0 && bases[i] > length {
+        i = i - 1;
+    }
+    return 257 + i;
+}
+fn server_deflate_length_extra(symbol: Int) -> Int {
+    let extras: List<Int> = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+    ];
+    return extras[symbol - 257];
+}
+fn server_deflate_length_base(symbol: Int) -> Int {
+    let bases: List<Int> = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23,
+        27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163,
+        195, 227, 258
+    ];
+    return bases[symbol - 257];
+}
+fn server_deflate_distance_code(distance: Int) -> Int {
+    let bases: List<Int> = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97,
+        129, 193, 257, 385, 513, 769, 1025, 1537, 2049,
+        3073, 4097, 6145, 8193, 12289, 16385, 24577
+    ];
+    var i = 29;
+    while i > 0 && bases[i] > distance {
+        i = i - 1;
+    }
+    return i;
+}
+fn server_deflate_distance_extra(code: Int) -> Int {
+    let extras: List<Int> = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+    ];
+    return extras[code];
+}
+fn server_deflate_distance_base(code: Int) -> Int {
+    let bases: List<Int> = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97,
+        129, 193, 257, 385, 513, 769, 1025, 1537, 2049,
+        3073, 4097, 6145, 8193, 12289, 16385, 24577
+    ];
+    return bases[code];
+}
+// DEFLATE with fixed Huffman codes and greedy LZ77 matches
+// (search window 8192 bytes back, max match 258). One final
+// block; suitable for response bodies.
+fn server_deflate(data: &String) -> String {
+    var w = ServerBitWriter {
+        bytes: [], bit_buffer: 0, bit_count: 0
+    };
+    server_bits_push(&mut w, 1, 1);
+    server_bits_push(&mut w, 1, 2);
+    var pos = 0;
+    while pos < data.len() {
+        var best_len = 0;
+        var best_dist = 0;
+        var start = pos - 8192;
+        if start < 0 {
+            start = 0;
+        }
+        var cand = pos - 1;
+        while cand >= start {
+            if data.byte_at(cand) == data.byte_at(pos) {
+                var len = 0;
+                while pos + len < data.len() && len < 258
+                    && data.byte_at(cand + len)
+                        == data.byte_at(pos + len) {
+                    len = len + 1;
+                }
+                if len > best_len {
+                    best_len = len;
+                    best_dist = pos - cand;
+                    if len >= 258 {
+                        cand = start - 1;
+                    }
+                }
+            }
+            cand = cand - 1;
+        }
+        if best_len >= 3 {
+            let symbol = server_deflate_length_code(best_len);
+            server_deflate_fixed_literal(&mut w, symbol);
+            let extra = server_deflate_length_extra(symbol);
+            if extra > 0 {
+                server_bits_push(&mut w,
+                    best_len
+                        - server_deflate_length_base(symbol),
+                    extra);
+            }
+            let dcode = server_deflate_distance_code(best_dist);
+            server_bits_push_code(&mut w, dcode, 5);
+            let dextra = server_deflate_distance_extra(dcode);
+            if dextra > 0 {
+                server_bits_push(&mut w,
+                    best_dist
+                        - server_deflate_distance_base(dcode),
+                    dextra);
+            }
+            pos = pos + best_len;
+        } else {
+            server_deflate_fixed_literal(
+                &mut w, data.byte_at(pos));
+            pos = pos + 1;
+        }
+    }
+    server_deflate_fixed_literal(&mut w, 256);
+    if w.bit_count > 0 {
+        w.bytes.push(w.bit_buffer & 255);
+    }
+    var out = "";
+    var i = 0;
+    while i < w.bytes.len() {
+        out += byte_string(w.bytes[i]);
+        i = i + 1;
+    }
+    return out;
+}
+fn server_gzip(data: &String) -> String {
+    var out = byte_string(31) + byte_string(139) + byte_string(8) + byte_string(0)
+        + byte_string(0) + byte_string(0) + byte_string(0) + byte_string(0) + byte_string(0)
+        + byte_string(255);
+    out += server_deflate(data);
+    let crc = server_crc32(data);
+    var i = 0;
+    while i < 4 {
+        out += byte_string((crc >> (8 * i)) & 255);
+        i = i + 1;
+    }
+    let size = data.len() % 4294967296;
+    i = 0;
+    while i < 4 {
+        out += byte_string((size >> (8 * i)) & 255);
+        i = i + 1;
+    }
+    return out;
+}
+// Wrap a response with gzip when the client accepts it and
+// the body is worth compressing; sets Content-Encoding and
+// Vary. Identity otherwise (never compresses twice).
+fn server_gzip_response(request: &ServerRequest,
+                        response: &ServerResponse)
+        -> ServerResponse {
+    let accept = server_header(request, &"Accept-Encoding");
+    var accepts = false;
+    var i = 0;
+    while i + 4 <= accept.len() {
+        if server_ascii_ieq(
+                &accept.slice(i, i + 4), &"gzip") {
+            accepts = true;
+        }
+        i = i + 1;
+    }
+    if !accepts || response.body.len() < 64 {
+        return ServerResponse {
+            status: response.status,
+            content_type: server_copy_string(
+                &response.content_type),
+            body: server_copy_string(&response.body),
+            extra_headers: server_copy_chunks(
+                &response.extra_headers)
+        };
+    }
+    var headers = server_copy_chunks(&response.extra_headers);
+    headers.push("Content-Encoding: gzip");
+    headers.push("Vary: Accept-Encoding");
+    return ServerResponse {
+        status: response.status,
+        content_type: server_copy_string(
+            &response.content_type),
+        body: server_gzip(&response.body),
+        extra_headers: headers
+    };
+}
+
+// ---- WebSocket upgrade (RFC 6455) ----
+
+fn server_sha1_hex(data: &String) -> String {
+    let digest = server_sha1(data);
+    let hex = "0123456789abcdef";
+    var out = "";
+    var i = 0;
+    while i < digest.len() {
+        let b = digest.byte_at(i);
+        out += hex.slice(b / 16, b / 16 + 1);
+        out += hex.slice(b % 16, b % 16 + 1);
+        i = i + 1;
+    }
+    return out;
+}
+fn server_rotl32(x: Int, n: Int) -> Int {
+    return ((x << n) | (x >> (32 - n))) & 4294967295;
+}
+fn server_sha1(data: &String) -> String {
+    var msg: List<Int> = [];
+    var i = 0;
+    while i < data.len() {
+        msg.push(data.byte_at(i));
+        i = i + 1;
+    }
+    let bit_len = data.len() * 8;
+    msg.push(128);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    i = 7;
+    while i >= 0 {
+        msg.push((bit_len >> (8 * i)) & 255);
+        i = i - 1;
+    }
+    var h0 = 1732584193;
+    var h1 = 4023233417;
+    var h2 = 2562383102;
+    var h3 = 271733878;
+    var h4 = 3285377520;
+    var chunk = 0;
+    while chunk < msg.len() {
+        var w: List<Int> = [];
+        i = 0;
+        while i < 80 {
+            if i < 16 {
+                let at = chunk + i * 4;
+                w.push((msg[at] << 24) | (msg[at + 1] << 16)
+                    | (msg[at + 2] << 8) | msg[at + 3]);
+            } else {
+                w.push(server_rotl32(
+                    w[i - 3] ^ w[i - 8] ^ w[i - 14]
+                        ^ w[i - 16], 1));
+            }
+            i = i + 1;
+        }
+        var a = h0;
+        var b = h1;
+        var c = h2;
+        var d = h3;
+        var e = h4;
+        i = 0;
+        while i < 80 {
+            var f = 0;
+            var k = 0;
+            if i < 20 {
+                f = (b & c) | ((~b & 4294967295) & d);
+                k = 1518500249;
+            } else if i < 40 {
+                f = b ^ c ^ d;
+                k = 1859775393;
+            } else if i < 60 {
+                f = (b & c) | (b & d) | (c & d);
+                k = 2400959708;
+            } else {
+                f = b ^ c ^ d;
+                k = 3395469782;
+            }
+            let temp = (server_rotl32(a, 5) + f + e + k
+                + w[i]) & 4294967295;
+            e = d;
+            d = c;
+            c = server_rotl32(b, 30);
+            b = a;
+            a = temp;
+            i = i + 1;
+        }
+        h0 = (h0 + a) & 4294967295;
+        h1 = (h1 + b) & 4294967295;
+        h2 = (h2 + c) & 4294967295;
+        h3 = (h3 + d) & 4294967295;
+        h4 = (h4 + e) & 4294967295;
+        chunk = chunk + 64;
+    }
+    var out = "";
+    let hs: List<Int> = [h0, h1, h2, h3, h4];
+    i = 0;
+    while i < 5 {
+        var j = 3;
+        while j >= 0 {
+            out += byte_string((hs[i] >> (8 * j)) & 255);
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn server_base64(data: &String) -> String {
+    let alphabet =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    var out = "";
+    var i = 0;
+    while i < data.len() {
+        let b0 = data.byte_at(i);
+        var b1 = 0;
+        var b2 = 0;
+        var have1 = false;
+        var have2 = false;
+        if i + 1 < data.len() {
+            b1 = data.byte_at(i + 1);
+            have1 = true;
+        }
+        if i + 2 < data.len() {
+            b2 = data.byte_at(i + 2);
+            have2 = true;
+        }
+        out += alphabet.slice(b0 >> 2, (b0 >> 2) + 1);
+        let second = ((b0 & 3) << 4) | (b1 >> 4);
+        out += alphabet.slice(second, second + 1);
+        if have1 {
+            let third = ((b1 & 15) << 2) | (b2 >> 6);
+            out += alphabet.slice(third, third + 1);
+        } else {
+            out += "=";
+        }
+        if have2 {
+            out += alphabet.slice(b2 & 63, (b2 & 63) + 1);
+        } else {
+            out += "=";
+        }
+        i = i + 3;
+    }
+    return out;
+}
+fn server_websocket_accept(key: &String) -> String {
+    return server_base64(&server_sha1(
+        &(server_copy_string(key)
+            + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
+}
+fn server_is_websocket_upgrade(request: &ServerRequest) -> Bool {
+    let upgrade = server_header(request, &"Upgrade");
+    let connection = server_header(request, &"Connection");
+    let key = server_header(request, &"Sec-WebSocket-Key");
+    var connection_ok = false;
+    var i = 0;
+    while i + 7 <= connection.len() {
+        if server_ascii_ieq(
+                &connection.slice(i, i + 7), &"upgrade") {
+            connection_ok = true;
+        }
+        i = i + 1;
+    }
+    return server_ascii_ieq(&upgrade, &"websocket")
+        && connection_ok && key.len() > 0;
+}
+// The 101 response for a validated upgrade request, or ""
+// when the request is not a WebSocket upgrade.
+fn server_websocket_handshake(request: &ServerRequest) -> String {
+    if !server_is_websocket_upgrade(request) {
+        return "";
+    }
+    let key = server_header(request, &"Sec-WebSocket-Key");
+    return "HTTP/1.1 101 Switching Protocols\r\n"
+        + "Upgrade: websocket\r\n"
+        + "Connection: Upgrade\r\n"
+        + "Sec-WebSocket-Accept: "
+        + server_websocket_accept(&key) + "\r\n\r\n";
+}
+const SERVER_WS_TEXT: Int = 1;
+const SERVER_WS_BINARY: Int = 2;
+const SERVER_WS_CLOSE: Int = 8;
+const SERVER_WS_PING: Int = 9;
+const SERVER_WS_PONG: Int = 10;
+// One server-to-client frame (never masked, FIN set).
+fn server_websocket_frame(opcode: Int,
+                          payload: &String) -> String {
+    var out = byte_string(128 | (opcode & 15));
+    let len = payload.len();
+    if len < 126 {
+        out += byte_string(len);
+    } else if len <= 65535 {
+        out += byte_string(126);
+        out += byte_string((len >> 8) & 255);
+        out += byte_string(len & 255);
+    } else {
+        out += byte_string(127);
+        var i = 7;
+        while i >= 0 {
+            out += byte_string((len >> (8 * i)) & 255);
+            i = i - 1;
+        }
+    }
+    out += server_copy_string(payload);
+    return out;
+}
+struct ServerWsFrame {
+    ok: Bool,
+    complete: Bool,
+    error: String,
+    fin: Bool,
+    opcode: Int,
+    payload: String,
+    consumed: Int
+}
+// Decode one client-to-server frame from the front of
+// `data`. Client frames must be masked (RFC 6455 section
+// 5.3); unmasked frames and reserved opcodes are errors.
+// complete=false means more bytes are needed.
+fn server_ws_incomplete() -> ServerWsFrame {
+    return ServerWsFrame {
+        ok: false, complete: false, error: "",
+        fin: false, opcode: 0, payload: "", consumed: 0
+    };
+}
+fn server_ws_error(message: &String) -> ServerWsFrame {
+    return ServerWsFrame {
+        ok: false, complete: true,
+        error: message.slice(0, message.len()),
+        fin: false, opcode: 0, payload: "", consumed: 0
+    };
+}
+fn server_websocket_decode(data: &String) -> ServerWsFrame {
+    var out = server_ws_incomplete();
+    if data.len() < 2 {
+        return server_ws_incomplete();
+    }
+    let b0 = data.byte_at(0);
+    let b1 = data.byte_at(1);
+    out.fin = (b0 & 128) != 0;
+    out.opcode = b0 & 15;
+    if (b0 & 112) != 0 {
+        return server_ws_error(&"reserved WebSocket bits set");
+    }
+    if out.opcode != 0 && out.opcode != 1 && out.opcode != 2
+        && out.opcode != 8 && out.opcode != 9
+        && out.opcode != 10 {
+        return server_ws_error(&"reserved WebSocket opcode");
+    }
+    if (b1 & 128) == 0 {
+        return server_ws_error(&"client WebSocket frame is not masked");
+    }
+    var len = b1 & 127;
+    var pos = 2;
+    if len == 126 {
+        if data.len() < pos + 2 {
+            return server_ws_incomplete();
+        }
+        len = (data.byte_at(pos) << 8)
+            | data.byte_at(pos + 1);
+        pos = pos + 2;
+    } else if len == 127 {
+        if data.len() < pos + 8 {
+            return server_ws_incomplete();
+        }
+        if data.byte_at(pos) != 0
+            || data.byte_at(pos + 1) != 0
+            || data.byte_at(pos + 2) != 0
+            || data.byte_at(pos + 3) != 0 {
+            return server_ws_error(
+                &"WebSocket frame too large");
+        }
+        len = (data.byte_at(pos + 4) << 24)
+            | (data.byte_at(pos + 5) << 16)
+            | (data.byte_at(pos + 6) << 8)
+            | data.byte_at(pos + 7);
+        pos = pos + 8;
+    }
+    if out.opcode >= 8 && (!out.fin || len > 125) {
+        return server_ws_error(&"fragmented or oversized control frame");
+    }
+    if data.len() < pos + 4 + len {
+        return server_ws_incomplete();
+    }
+    var payload = "";
+    var i = 0;
+    while i < len {
+        payload += byte_string(data.byte_at(pos + 4 + i)
+            ^ data.byte_at(pos + (i % 4)));
+        i = i + 1;
+    }
+    out.payload = payload;
+    out.consumed = pos + 4 + len;
+    out.ok = true;
+    out.complete = true;
+    return out;
+}

@@ -17,6 +17,15 @@
 // rate with reset correction, rolling-window stats and EWMA;
 // structured log fields with context, per-tag levels, redaction,
 // logfmt/JSON-lines export and ISO-8601 timestamps; W3C
+//
+// Closure pass (yev.log, spec 20.15 + Mobile 11.2): redaction is
+// automatic, not opt-in only. Sensitive-named fields/attributes/
+// label values are stored as "***" and free text (messages, span
+// names/status, health details, crash errors, HELP text) passes
+// through obs_redact_text before storage, so a secret does not sit
+// in the ring buffer or any export. obs_tracer_new seeds from the
+// OS CSPRNG (the seeded form stays for deterministic tests), and
+// metric arithmetic saturates instead of overflowing.
 // traceparent propagation, span kinds/events/status, baggage and
 // OTLP/JSON export; health-check staleness with liveness vs
 // readiness; threshold alerts with hysteresis and for-duration.
@@ -125,19 +134,58 @@ fn obs_parse_level(name: &String) -> Int {
     }
     return 0 - 1;
 }
+// Saturating addition: metric sums/counts clamp at the Int
+// bounds instead of aborting the process on overflow.
+fn obs_sat_add(a: Int, b: Int) -> Int {
+    if b > 0 && a > 9223372036854775807 - b {
+        return 9223372036854775807;
+    }
+    if b < 0 && a < (0 - 9223372036854775807 - 1) - b {
+        return 0 - 9223372036854775807 - 1;
+    }
+    return a + b;
+}
+fn obs_sat_mul1000(a: Int) -> Int {
+    if a > 9223372036854775 {
+        return 9223372036854775807;
+    }
+    if a < 0 - 9223372036854775 {
+        return 0 - 9223372036854775807 - 1;
+    }
+    return a * 1000;
+}
+// diff * frac where frac is per-mille (0..999), saturating
+// instead of overflowing; exact below the bound.
+fn obs_sat_mul_frac(diff: Int, frac: Int) -> Int {
+    if frac == 0 || diff == 0 {
+        return 0;
+    }
+    if diff > 9223372036854775807 / frac {
+        return 9223372036854775807;
+    }
+    if diff < (0 - 9223372036854775807 - 1) / frac {
+        return 0 - 9223372036854775807 - 1;
+    }
+    return diff * frac;
+}
 fn obs_int_to_string(n: Int) -> String {
     if n == 0 {
         return "0";
     }
+    // Digits are taken from the negative value directly, so
+    // INT_MIN formats correctly (0 - INT_MIN would overflow).
     var negative = false;
     var v = n;
     if v < 0 {
         negative = true;
-        v = 0 - v;
     }
     var digits: List<Int> = [];
-    while v > 0 {
-        digits.push(48 + v % 10);
+    while v != 0 {
+        var digit = v % 10;
+        if digit < 0 {
+            digit = 0 - digit;
+        }
+        digits.push(48 + digit);
         v = v / 10;
     }
     var out = "";
@@ -200,6 +248,544 @@ fn obs_json_escape(s: &String) -> String {
         i = i + 1;
     }
     return obs_join_pieces(pieces);
+}
+
+// ---- automatic redaction (spec 20.15, Mobile 11.2) ----
+//
+// Hiding secrets is a property of the store, not a caller
+// chore: every value that enters a logger, tracer, metric
+// label set, health record or crash report is scrubbed first.
+// Two layers:
+//   * obs_key_sensitive: a field/attribute/label whose name
+//     looks sensitive (segment-wise, camelCase aware, so
+//     "author" is safe but "authToken" and "x-api-key" are
+//     not) has its whole value stored as "***".
+//   * obs_redact_text: free text has secret assignments
+//     (key=value, key: value, "key": "value"), Bearer/Basic
+//     credentials, URL passwords, JWTs, PEM private keys,
+//     emails and Luhn-valid card numbers replaced with
+//     "[redacted]" / "[email]" / "[card]".
+// This is a safety net, not a parser: a secret written as
+// prose ("the password is hunter2") or split across fields
+// is not recognised. Callers who know a secret value should
+// also register it (Logger.redact_value in std/log.yev),
+// which replaces every exact occurrence.
+
+fn obs_lower_byte(b: Int) -> Int {
+    if b >= 65 && b <= 90 {
+        return b + 32;
+    }
+    return b;
+}
+fn obs_is_alpha(b: Int) -> Bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
+}
+fn obs_is_digit(b: Int) -> Bool {
+    return b >= 48 && b <= 57;
+}
+fn obs_is_word_byte(b: Int) -> Bool {
+    return obs_is_alpha(b) || obs_is_digit(b) || b == 95;
+}
+// Lowercased copy (ASCII only; other bytes pass through).
+fn obs_lower(s: &String) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        pieces.push(byte_string(obs_lower_byte(s.byte_at(i))));
+        i = i + 1;
+    }
+    return obs_join_pieces(pieces);
+}
+fn obs_segment_sensitive(seg: &String) -> Bool {
+    return seg == "password" || seg == "passwd" || seg == "pwd"
+        || seg == "passphrase" || seg == "secret"
+        || seg == "token" || seg == "authorization"
+        || seg == "auth" || seg == "cookie" || seg == "session"
+        || seg == "credential" || seg == "credentials"
+        || seg == "otp" || seg == "pin" || seg == "cvv"
+        || seg == "ssn" || seg == "iban" || seg == "passport"
+        || seg == "apikey" || seg == "privatekey"
+        || seg == "accesstoken" || seg == "refreshtoken"
+        || seg == "idtoken" || seg == "clientsecret"
+        || seg == "signingkey" || seg == "encryptionkey"
+        || seg == "masterkey" || seg == "sessionid"
+        || seg == "bearer" || seg == "biometric";
+}
+// True when a field/attribute/label name looks sensitive.
+// The name is split into segments at separators and camelCase
+// boundaries ("authToken" -> auth, token; "APIKey" -> api,
+// key); a sensitive segment, or the compounds api/private/
+// access/secret/signing/encryption/master + key, marks it.
+fn obs_key_sensitive(key: &String) -> Bool {
+    var segments: List<String> = [];
+    var cur = "";
+    var i = 0;
+    while i < key.len() {
+        let b = key.byte_at(i);
+        if obs_is_alpha(b) || obs_is_digit(b) {
+            var boundary = false;
+            if cur.len() > 0 && b >= 65 && b <= 90 {
+                let prev = key.byte_at(i - 1);
+                if (prev >= 97 && prev <= 122)
+                    || obs_is_digit(prev) {
+                    boundary = true;
+                }
+                if prev >= 65 && prev <= 90 && i + 1 < key.len() {
+                    let next = key.byte_at(i + 1);
+                    if next >= 97 && next <= 122 {
+                        boundary = true;
+                    }
+                }
+            }
+            if boundary {
+                segments.push(cur);
+                cur = "";
+            }
+            cur += byte_string(obs_lower_byte(b));
+        } else if cur.len() > 0 {
+            segments.push(cur);
+            cur = "";
+        }
+        i = i + 1;
+    }
+    if cur.len() > 0 {
+        segments.push(cur);
+    }
+    var j = 0;
+    while j < segments.len() {
+        if obs_segment_sensitive(&segments[j]) {
+            return true;
+        }
+        if segments[j] == "key" && j > 0 {
+            let prev = &segments[j - 1];
+            if prev == "api" || prev == "private"
+                || prev == "access" || prev == "secret"
+                || prev == "signing" || prev == "encryption"
+                || prev == "master" {
+                return true;
+            }
+        }
+        j = j + 1;
+    }
+    return false;
+}
+// The stored form of one named value.
+fn obs_redact_value(key: &String, value: &String) -> String {
+    if obs_key_sensitive(key) {
+        return "***";
+    }
+    return obs_redact_text(value);
+}
+// Case-insensitive prefix test at byte offset `at`.
+fn obs_starts_ci(s: &String, at: Int, word: &String) -> Bool {
+    if at + word.len() > s.len() {
+        return false;
+    }
+    var i = 0;
+    while i < word.len() {
+        if obs_lower_byte(s.byte_at(at + i))
+            != obs_lower_byte(word.byte_at(i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Index of `needle` (case-insensitive) at or after `from`, -1.
+fn obs_find_ci(s: &String, from: Int, needle: &String) -> Int {
+    var i = from;
+    while i + needle.len() <= s.len() {
+        if obs_starts_ci(s, i, needle) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn obs_is_space(b: Int) -> Bool {
+    return b == 32 || b == 9 || b == 10 || b == 13;
+}
+// End (exclusive) of a bare value starting at `at`: stops at
+// whitespace or a structural delimiter.
+fn obs_bare_value_end(s: &String, at: Int) -> Int {
+    var i = at;
+    var depth = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 91 {
+            depth = depth + 1;
+        } else if b == 93 && depth > 0 {
+            depth = depth - 1;
+            i = i + 1;
+            if depth == 0 {
+                return i;
+            }
+            continue;
+        }
+        if depth == 0 && (obs_is_space(b) || b == 44
+            || b == 59 || b == 41 || b == 93 || b == 125
+            || b == 62 || b == 34 || b == 39 || b == 124) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return i;
+}
+// End (exclusive) of a quoted value whose opening quote is at
+// `at`; backslash escapes the next byte. Unterminated quotes
+// run to the end of the text.
+fn obs_quoted_value_end(s: &String, at: Int) -> Int {
+    let quote = s.byte_at(at);
+    var i = at + 1;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 92 {
+            i = i + 2;
+        } else if b == quote {
+            return i + 1;
+        } else {
+            i = i + 1;
+        }
+    }
+    return s.len();
+}
+// Luhn check over a digit string.
+fn obs_luhn_ok(digits: &String) -> Bool {
+    var sum = 0;
+    var double = false;
+    var i = digits.len() - 1;
+    while i >= 0 {
+        var d = digits.byte_at(i) - 48;
+        if double {
+            d = d * 2;
+            if d > 9 {
+                d = d - 9;
+            }
+        }
+        sum = sum + d;
+        double = !double;
+        i = i - 1;
+    }
+    return digits.len() > 0 && sum % 10 == 0;
+}
+// Scrub free text. With strict=true, phone-looking numbers
+// (+<country> grouped digits) are also replaced, for
+// diagnostics export; the plain form leaves numbers alone so
+// timestamps and ids survive in ordinary logs.
+fn obs_redact_text_mode(s: &String, strict: Bool) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        var consumed = false;
+        // PEM private key block.
+        if !consumed && obs_starts_ci(s, i, &"-----begin ") {
+            let key_at = obs_find_ci(s, i, &"private key-----");
+            let end_at = obs_find_ci(s, i, &"-----end ");
+            if key_at >= 0 && key_at - i < 64 && end_at > key_at {
+                let close = obs_find_ci(s, end_at, &"-----");
+                var stop = s.len();
+                if close >= 0 {
+                    // The closing dashes after the label.
+                    let tail = obs_find_ci(s, close + 5, &"-----");
+                    if tail >= 0 {
+                        stop = tail + 5;
+                    }
+                }
+                pieces.push("[redacted]");
+                i = stop;
+                consumed = true;
+            }
+        }
+        // URL password: scheme://user:pass@host
+        if !consumed && b == 58 && i + 2 < s.len()
+            && s.byte_at(i + 1) == 47 && s.byte_at(i + 2) == 47 {
+            var j = i + 3;
+            var colon = 0 - 1;
+            var at_sign = 0 - 1;
+            while j < s.len() && !obs_is_space(s.byte_at(j))
+                && s.byte_at(j) != 47 && s.byte_at(j) != 63
+                && s.byte_at(j) != 35 {
+                if s.byte_at(j) == 58 && colon < 0 {
+                    colon = j;
+                }
+                if s.byte_at(j) == 64 {
+                    at_sign = j;
+                }
+                j = j + 1;
+            }
+            if colon > i + 3 && at_sign > colon {
+                pieces.push(s.slice(i, colon + 1));
+                pieces.push("[redacted]");
+                i = at_sign;
+                consumed = true;
+            }
+        }
+        // Bearer / Basic credentials (word-boundary checked).
+        if !consumed && obs_is_alpha(b)
+            && (i == 0 || !obs_is_word_byte(s.byte_at(i - 1))) {
+            var word_len = 0;
+            if obs_starts_ci(s, i, &"bearer") {
+                word_len = 6;
+            } else if obs_starts_ci(s, i, &"basic") {
+                word_len = 5;
+            }
+            if word_len > 0 {
+                var j = i + word_len;
+                var spaces = 0;
+                while j < s.len() && s.byte_at(j) == 32 {
+                    j = j + 1;
+                    spaces = spaces + 1;
+                }
+                let after_ok = i + word_len >= s.len()
+                    || !obs_is_word_byte(s.byte_at(i + word_len));
+                if after_ok && spaces > 0 && j < s.len()
+                    && !obs_is_space(s.byte_at(j)) {
+                    let vend = obs_bare_value_end(s, j);
+                    // "basic" is an ordinary word: only treat
+                    // it as a credential when the value looks
+                    // like base64 material, not prose.
+                    var looks = word_len == 6;
+                    if !looks && vend - j >= 8 {
+                        var k = j;
+                        while k < vend && !looks {
+                            let c = s.byte_at(k);
+                            if obs_is_digit(c) || c == 61
+                                || c == 43 || c == 47 {
+                                looks = true;
+                            }
+                            k = k + 1;
+                        }
+                    }
+                    if looks && vend > j {
+                        pieces.push(s.slice(i, j));
+                        pieces.push("[redacted]");
+                        i = vend;
+                        consumed = true;
+                    }
+                }
+            }
+        }
+        // JWT: eyJ<base64url>.<base64url>.<base64url>
+        if !consumed && obs_starts_ci(s, i, &"eyj")
+            && (i == 0 || !obs_is_word_byte(s.byte_at(i - 1))) {
+            var j = i;
+            var dots = 0;
+            var seg = 0;
+            var ok = true;
+            while j < s.len() && ok {
+                let c = s.byte_at(j);
+                if obs_is_alpha(c) || obs_is_digit(c)
+                    || c == 95 || c == 45 {
+                    seg = seg + 1;
+                    j = j + 1;
+                } else if c == 46 && seg >= 8 {
+                    dots = dots + 1;
+                    seg = 0;
+                    j = j + 1;
+                } else {
+                    ok = false;
+                }
+            }
+            if dots == 2 && seg >= 8 {
+                pieces.push("[redacted]");
+                i = j;
+                consumed = true;
+            }
+        }
+        // Assignment: key=value / key: value / "key": "value".
+        if !consumed && (obs_is_alpha(b) || b == 95
+            || b == 34 || b == 39)
+            && (i == 0 || !obs_is_word_byte(s.byte_at(i - 1))) {
+            var key_start = i;
+            var key_end = i;
+            var quoted_key = false;
+            if b == 34 || b == 39 {
+                let qend = obs_quoted_value_end(s, i);
+                if qend - i >= 2 {
+                    key_start = i + 1;
+                    key_end = qend - 1;
+                    quoted_key = true;
+                }
+            } else {
+                key_end = i;
+                while key_end < s.len() {
+                    let c = s.byte_at(key_end);
+                    if obs_is_word_byte(c) || c == 45 || c == 46 {
+                        key_end = key_end + 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if key_end > key_start {
+                let key = s.slice(key_start, key_end);
+                var j = key_end;
+                if quoted_key {
+                    j = key_end + 1;
+                }
+                while j < s.len() && s.byte_at(j) == 32 {
+                    j = j + 1;
+                }
+                if j < s.len()
+                    && (s.byte_at(j) == 61 || s.byte_at(j) == 58)
+                    && obs_key_sensitive(&key) {
+                    var v = j + 1;
+                    while v < s.len() && s.byte_at(v) == 32 {
+                        v = v + 1;
+                    }
+                    if v < s.len() {
+                        var vend = v;
+                        let vb = s.byte_at(v);
+                        if vb == 34 || vb == 39 {
+                            vend = obs_quoted_value_end(s, v);
+                            pieces.push(s.slice(i, v + 1));
+                            pieces.push("[redacted]");
+                            if vend > v + 1
+                                && vend <= s.len()
+                                && s.byte_at(vend - 1) == vb {
+                                pieces.push(
+                                    s.slice(vend - 1, vend));
+                            }
+                            i = vend;
+                            consumed = true;
+                        } else {
+                            vend = obs_bare_value_end(s, v);
+                            // "Authorization: Bearer <token>":
+                            // the scheme word is not the secret;
+                            // consume the credential after it too.
+                            if obs_starts_ci(s, v, &"bearer")
+                                || obs_starts_ci(s, v, &"basic") {
+                                var w = vend;
+                                while w < s.len()
+                                    && s.byte_at(w) == 32 {
+                                    w = w + 1;
+                                }
+                                if w > vend && w < s.len() {
+                                    vend = obs_bare_value_end(s, w);
+                                }
+                            }
+                            if vend > v {
+                                pieces.push(s.slice(i, v));
+                                pieces.push("[redacted]");
+                                i = vend;
+                                consumed = true;
+                            }
+                        }
+                    }
+                }
+                // Email: local@domain.tld (the local part
+                // may carry . % + - beyond the key token).
+                var mail_at = key_end;
+                if !quoted_key {
+                    var scan = i;
+                    while scan < s.len() {
+                        let c = s.byte_at(scan);
+                        if obs_is_word_byte(c) || c == 46
+                            || c == 37 || c == 43 || c == 45 {
+                            scan = scan + 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    mail_at = scan;
+                }
+                if !consumed && mail_at < s.len()
+                    && s.byte_at(mail_at) == 64
+                    && !quoted_key {
+                    var j = mail_at + 1;
+                    var dot = false;
+                    var last = j;
+                    while j < s.len() {
+                        let c = s.byte_at(j);
+                        if obs_is_alpha(c) || obs_is_digit(c)
+                            || c == 45 {
+                            j = j + 1;
+                            last = j;
+                        } else if c == 46 && j + 1 < s.len()
+                            && obs_is_alpha(s.byte_at(j + 1)) {
+                            dot = true;
+                            j = j + 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if dot && last > mail_at + 1 {
+                        pieces.push("[email]");
+                        i = last;
+                        consumed = true;
+                    }
+                }
+            }
+        }
+        // Card number: grouped or 15-19 contiguous digits,
+        // Luhn-valid. Shorter digit runs (timestamps, ids)
+        // are left alone.
+        if !consumed && obs_is_digit(b)
+            && (i == 0 || (!obs_is_digit(s.byte_at(i - 1))
+                && s.byte_at(i - 1) != 43)) {
+            var j = i;
+            var digits = "";
+            var grouped = false;
+            var scanning = true;
+            while scanning && j < s.len() {
+                let c = s.byte_at(j);
+                if obs_is_digit(c) {
+                    digits += s.slice(j, j + 1);
+                    j = j + 1;
+                } else if (c == 32 || c == 45) && j + 1 < s.len()
+                    && obs_is_digit(s.byte_at(j + 1))
+                    && digits.len() > 0 {
+                    grouped = true;
+                    j = j + 1;
+                } else {
+                    scanning = false;
+                }
+            }
+            if digits.len() >= 13 && digits.len() <= 19
+                && (grouped || digits.len() >= 15)
+                && obs_luhn_ok(&digits) {
+                pieces.push("[card]");
+                i = j;
+                consumed = true;
+            }
+        }
+        // Strict mode: international phone (+<digits/groups>).
+        if !consumed && strict && b == 43 && i + 1 < s.len()
+            && obs_is_digit(s.byte_at(i + 1)) {
+            var j = i + 1;
+            var digits = 0;
+            var scanning = true;
+            while scanning && j < s.len() {
+                let c = s.byte_at(j);
+                if obs_is_digit(c) {
+                    digits = digits + 1;
+                    j = j + 1;
+                } else if (c == 32 || c == 45) && j + 1 < s.len()
+                    && obs_is_digit(s.byte_at(j + 1)) {
+                    j = j + 1;
+                } else {
+                    scanning = false;
+                }
+            }
+            if digits >= 9 && digits <= 15 {
+                pieces.push("[phone]");
+                i = j;
+                consumed = true;
+            }
+        }
+        if !consumed {
+            pieces.push(s.slice(i, i + 1));
+            i = i + 1;
+        }
+    }
+    return obs_join_pieces(pieces);
+}
+fn obs_redact_text(s: &String) -> String {
+    return obs_redact_text_mode(s, false);
+}
+fn obs_redact_text_strict(s: &String) -> String {
+    return obs_redact_text_mode(s, true);
 }
 
 // ---- logger ----
@@ -295,8 +881,8 @@ fn obs_logger_set_context(logger: &mut ObsLogger,
     while i < names.len() && i < values.len() {
         logger.context_names.push(names[i].slice(
             0, names[i].len()));
-        logger.context_values.push(values[i].slice(
-            0, values[i].len()));
+        logger.context_values.push(
+            obs_redact_value(&names[i], &values[i]));
         i = i + 1;
     }
 }
@@ -306,14 +892,14 @@ fn obs_logger_add_context(logger: &mut ObsLogger,
     var i = 0;
     while i < logger.context_names.len() {
         if logger.context_names[i] == key {
-            logger.context_values[i] = value.slice(
-                0, value.len());
+            logger.context_values[i] =
+                obs_redact_value(key, value);
             return;
         }
         i = i + 1;
     }
     logger.context_names.push(key.slice(0, key.len()));
-    logger.context_values.push(value.slice(0, value.len()));
+    logger.context_values.push(obs_redact_value(key, value));
 }
 // Keys whose values are replaced with "***" at log time, so the
 // secret never sits in the ring buffer or any export.
@@ -364,7 +950,7 @@ fn obs_field_put(logger: &ObsLogger, key: &String,
     let stored = if obs_is_redacted(logger, key) {
         "***"
     } else {
-        value.slice(0, value.len())
+        obs_redact_value(key, value)
     };
     var i = 0;
     while i < out_names.len() {
@@ -395,8 +981,8 @@ fn obs_log_fields_at(logger: &mut ObsLogger, ts_ms: Int,
     logger.entries.push(ObsLogEntry {
         ts_ms: ts_ms,
         level: level,
-        tag: tag.slice(0, tag.len()),
-        message: message.slice(0, message.len()),
+        tag: obs_redact_text(tag),
+        message: obs_redact_text(message),
         field_names: names,
         field_values: values
     });
@@ -643,14 +1229,15 @@ fn obs_sort_labels(names: &List<String>, values: &List<String>,
             }
             j = j + 1;
         }
+        let stored_value = obs_redact_value(&names[i],
+                                            &values[i]);
         if pos == out_names.len() {
             out_names.push(names[i].slice(0, names[i].len()));
-            out_values.push(values[i].slice(0, values[i].len()));
+            out_values.push(stored_value);
         } else {
             out_names.insert(pos,
                              names[i].slice(0, names[i].len()));
-            out_values.insert(pos,
-                              values[i].slice(0, values[i].len()));
+            out_values.insert(pos, stored_value);
         }
         i = i + 1;
     }
@@ -778,7 +1365,7 @@ fn obs_counter_add_labels(m: &mut ObsMetrics, name: &String,
         return 0 - 1;
     }
     if delta > 0 {
-        m.values[at] = m.values[at] + delta;
+        m.values[at] = obs_sat_add(m.values[at], delta);
     }
     return m.values[at];
 }
@@ -820,7 +1407,7 @@ fn obs_gauge_add_labels(m: &mut ObsMetrics, name: &String,
     if at < 0 {
         return 0 - 1;
     }
-    m.values[at] = m.values[at] + delta;
+    m.values[at] = obs_sat_add(m.values[at], delta);
     return m.values[at];
 }
 fn obs_gauge_add(m: &mut ObsMetrics, name: &String,
@@ -924,8 +1511,8 @@ fn obs_histogram_observe_labels(m: &mut ObsMetrics,
     if m.counts[at] == 0 || value > m.maxs[at] {
         m.maxs[at] = value;
     }
-    m.counts[at] = m.counts[at] + 1;
-    m.sums[at] = m.sums[at] + value;
+    m.counts[at] = obs_sat_add(m.counts[at], 1);
+    m.sums[at] = obs_sat_add(m.sums[at], value);
     var bucket = m.bucket_bounds[at].len();
     var i = 0;
     while i < m.bucket_bounds[at].len() {
@@ -936,7 +1523,8 @@ fn obs_histogram_observe_labels(m: &mut ObsMetrics,
             i = i + 1;
         }
     }
-    m.bucket_counts[at][bucket] = m.bucket_counts[at][bucket] + 1;
+    m.bucket_counts[at][bucket] =
+        obs_sat_add(m.bucket_counts[at][bucket], 1);
     return true;
 }
 fn obs_histogram_observe(m: &mut ObsMetrics, name: &String,
@@ -1017,8 +1605,8 @@ fn obs_summary_observe_labels(m: &mut ObsMetrics,
     if m.counts[at] == 0 || value > m.maxs[at] {
         m.maxs[at] = value;
     }
-    m.counts[at] = m.counts[at] + 1;
-    m.sums[at] = m.sums[at] + value;
+    m.counts[at] = obs_sat_add(m.counts[at], 1);
+    m.sums[at] = obs_sat_add(m.sums[at], value);
     if m.observations[at].len() < 10000 {
         m.observations[at].push(value);
     }
@@ -1074,10 +1662,15 @@ fn obs_summary_quantile_milli(m: &ObsMetrics, name: &String,
     let lo = pos_milli / 1000;
     let frac = pos_milli % 1000;
     if lo + 1 >= sorted.len() {
-        return sorted[sorted.len() - 1] * 1000;
+        return obs_sat_mul1000(sorted[sorted.len() - 1]);
+    }
+    if sorted[lo] < 0 && sorted[lo + 1] > 0
+        && sorted[lo + 1] > 9223372036854775807 + sorted[lo] {
+        return obs_sat_mul1000(sorted[lo + 1]);
     }
     let diff = sorted[lo + 1] - sorted[lo];
-    return sorted[lo] * 1000 + diff * frac;
+    return obs_sat_add(obs_sat_mul1000(sorted[lo]),
+                       obs_sat_mul_frac(diff, frac));
 }
 // Prometheus histogram_quantile: linear interpolation inside the
 // bucket containing the rank; the +Inf bucket reports the
@@ -1111,17 +1704,18 @@ fn obs_histogram_quantile_milli(m: &ObsMetrics, name: &String,
             }
             let in_bucket = cumulative - prev_cumulative;
             if in_bucket == 0 {
-                return bucket_end * 1000;
+                return obs_sat_mul1000(bucket_end);
             }
             let rank_in = rank_milli - prev_cumulative * 1000;
-            return bucket_start * 1000
-                + (bucket_end - bucket_start) * rank_in
-                    / in_bucket;
+            return obs_sat_add(
+                obs_sat_mul1000(bucket_start),
+                (bucket_end - bucket_start) * rank_in
+                    / in_bucket);
         }
         b = b + 1;
     }
-    return m.bucket_bounds[at][m.bucket_bounds[at].len() - 1]
-        * 1000;
+    return obs_sat_mul1000(
+        m.bucket_bounds[at][m.bucket_bounds[at].len() - 1]);
 }
 fn obs_metric_value(m: &ObsMetrics, name: &String) -> Int {
     let at = obs_metric_index(m, name);
@@ -1168,7 +1762,7 @@ fn obs_metric_help(m: &mut ObsMetrics, name: &String,
     var i = 0;
     while i < m.names.len() {
         if m.names[i] == name {
-            m.helps[i] = help.slice(0, help.len());
+            m.helps[i] = obs_redact_text(help);
             found = true;
         }
         i = i + 1;
@@ -1180,7 +1774,7 @@ fn obs_metric_help(m: &mut ObsMetrics, name: &String,
         if at < 0 {
             return false;
         }
-        m.helps[at] = help.slice(0, help.len());
+        m.helps[at] = obs_redact_text(help);
     }
     return true;
 }
@@ -1218,7 +1812,10 @@ fn obs_histogram_avg_milli(m: &ObsMetrics, name: &String) -> Int {
     if at < 0 || m.counts[at] == 0 {
         return 0;
     }
-    return m.sums[at] * 1000 / m.counts[at];
+    let whole = m.sums[at] / m.counts[at];
+    let rem = m.sums[at] % m.counts[at];
+    return obs_sat_add(obs_sat_mul1000(whole),
+                       rem * 1000 / m.counts[at]);
 }
 // Bucket-estimated percentile: the upper bound of the bucket
 // containing the p-th percentile observation (p clamped 0..100).
@@ -1335,10 +1932,15 @@ fn obs_format_milli_decimal(milli: Int) -> String {
     var sign = "";
     if v < 0 {
         sign = "-";
-        v = 0 - v;
     }
-    let whole = v / 1000;
+    var whole = v / 1000;
     var frac = v % 1000;
+    if whole < 0 {
+        whole = 0 - whole;
+    }
+    if frac < 0 {
+        frac = 0 - frac;
+    }
     if frac == 0 {
         return sign + obs_int_to_string(whole);
     }
@@ -1503,10 +2105,14 @@ fn obs_summary_quantile_at(m: &ObsMetrics, at: Int,
     let lo = pos_milli / 1000;
     let frac = pos_milli % 1000;
     if lo + 1 >= sorted.len() {
-        return sorted[sorted.len() - 1] * 1000;
+        return obs_sat_mul1000(sorted[sorted.len() - 1]);
     }
-    return sorted[lo] * 1000
-        + (sorted[lo + 1] - sorted[lo]) * frac;
+    if sorted[lo] < 0 && sorted[lo + 1] > 0
+        && sorted[lo + 1] > 9223372036854775807 + sorted[lo] {
+        return obs_sat_mul1000(sorted[lo + 1]);
+    }
+    return obs_sat_add(obs_sat_mul1000(sorted[lo]),
+        obs_sat_mul_frac(sorted[lo + 1] - sorted[lo], frac));
 }
 
 // ---- tracing ----
@@ -1586,8 +2192,23 @@ fn obs_tracer_new_seeded(seed: Int) -> ObsTracer {
     tracer.trace_id = obs_new_trace_id(&mut tracer);
     return tracer;
 }
+// Default tracer: seeded from the OS CSPRNG so trace ids are
+// unique per process (a fixed seed made every process emit
+// the same trace id). Falls back to wall+monotonic time only
+// when the OS source is unavailable. Tests that need exact
+// ids use obs_tracer_new_seeded.
 fn obs_tracer_new() -> ObsTracer {
-    return obs_tracer_new_seeded(2246822519);
+    let raw = os_random(4);
+    var seed = 0;
+    if raw.len() == 4 {
+        seed = raw.byte_at(0) * 16777216
+            + raw.byte_at(1) * 65536
+            + raw.byte_at(2) * 256 + raw.byte_at(3);
+    }
+    if seed == 0 {
+        seed = time_ms() % 4294967296 + monotonic_ms();
+    }
+    return obs_tracer_new_seeded(seed);
 }
 fn obs_tracer_trace_id(tracer: &ObsTracer) -> String {
     return tracer.trace_id.slice(0, tracer.trace_id.len());
@@ -1608,7 +2229,7 @@ fn obs_span_start_at(tracer: &mut ObsTracer, name: &String,
     tracer.spans.push(ObsSpan {
         id: id,
         parent: parent,
-        name: name.slice(0, name.len()),
+        name: obs_redact_text(name),
         start_ms: ts_ms,
         end_ms: 0 - 1,
         status: OBS_SPAN_UNSET,
@@ -1645,7 +2266,7 @@ fn obs_span_start_remote_at(tracer: &mut ObsTracer,
     tracer.spans.push(ObsSpan {
         id: id,
         parent: 0 - 1,
-        name: name.slice(0, name.len()),
+        name: obs_redact_text(name),
         start_ms: ts_ms,
         end_ms: 0 - 1,
         status: OBS_SPAN_UNSET,
@@ -1677,14 +2298,14 @@ fn obs_span_set_attr(tracer: &mut ObsTracer, id: Int,
     while i < tracer.spans[id].attr_names.len() {
         if tracer.spans[id].attr_names[i] == key {
             tracer.spans[id].attr_values[i] =
-                value.slice(0, value.len());
+                obs_redact_value(key, value);
             return true;
         }
         i = i + 1;
     }
     tracer.spans[id].attr_names.push(key.slice(0, key.len()));
     tracer.spans[id].attr_values.push(
-        value.slice(0, value.len()));
+        obs_redact_value(key, value));
     return true;
 }
 fn obs_span_attr(tracer: &ObsTracer, id: Int,
@@ -1829,7 +2450,7 @@ fn obs_health_set_at(health: &mut ObsHealth, name: &String,
     while i < health.names.len() {
         if health.names[i] == name {
             health.oks[i] = ok;
-            health.details[i] = detail.slice(0, detail.len());
+            health.details[i] = obs_redact_text(detail);
             health.kinds[i] = kind;
             health.checked_ms[i] = ts_ms;
             health.ttl_ms[i] = ttl_ms;
@@ -1839,7 +2460,7 @@ fn obs_health_set_at(health: &mut ObsHealth, name: &String,
     }
     health.names.push(name.slice(0, name.len()));
     health.oks.push(ok);
-    health.details.push(detail.slice(0, detail.len()));
+    health.details.push(obs_redact_text(detail));
     health.kinds.push(kind);
     health.checked_ms.push(ts_ms);
     health.ttl_ms.push(ttl_ms);
@@ -1909,7 +2530,7 @@ fn obs_crash_report(logger: &ObsLogger, tracer: &ObsTracer,
     pieces.push("time: ");
     pieces.push(obs_int_to_string(ts_ms));
     pieces.push("\nerror: ");
-    pieces.push(error_message.slice(0, error_message.len()));
+    pieces.push(obs_redact_text(error_message));
     pieces.push("\nopen spans: ");
     pieces.push(obs_int_to_string(obs_open_span_count(tracer)));
     pieces.push("\n");
@@ -2343,8 +2964,7 @@ fn obs_span_set_status(tracer: &mut ObsTracer, id: Int,
         return false;
     }
     tracer.spans[id].status = status;
-    tracer.spans[id].status_desc = description.slice(
-        0, description.len());
+    tracer.spans[id].status_desc = obs_redact_text(description);
     return true;
 }
 // Span event (exception, cache miss, ...) with one attribute.
@@ -2355,12 +2975,12 @@ fn obs_span_add_event_at(tracer: &mut ObsTracer, id: Int,
     if id < 0 || id >= tracer.spans.len() {
         return false;
     }
-    tracer.spans[id].event_names.push(name.slice(0, name.len()));
+    tracer.spans[id].event_names.push(obs_redact_text(name));
     tracer.spans[id].event_ts.push(ts_ms);
     if attr_key.len() > 0 {
         tracer.spans[id].event_attrs.push(
             attr_key.slice(0, attr_key.len()) + "="
-            + attr_value.slice(0, attr_value.len()));
+            + obs_redact_value(attr_key, attr_value));
     } else {
         tracer.spans[id].event_attrs.push("");
     }
@@ -2423,9 +3043,12 @@ fn obs_baggage_parse(header: &String) -> ObsBaggage {
                 }
             }
             if eq > 0 {
-                out.names.push(member.slice(0, eq));
-                out.values.push(obs_percent_decode(
-                    &member.slice(eq + 1, member.len())));
+                let member_name = member.slice(0, eq);
+                let member_value = obs_percent_decode(
+                    &member.slice(eq + 1, member.len()));
+                out.values.push(obs_redact_value(
+                    &member_name, &member_value));
+                out.names.push(member_name);
             }
         }
         i = i + 1;
@@ -2478,7 +3101,8 @@ fn obs_baggage_format(names: &List<String>,
         }
         pieces.push(names[i].slice(0, names[i].len()));
         pieces.push("=");
-        pieces.push(obs_percent_encode_baggage(&values[i]));
+        pieces.push(obs_percent_encode_baggage(
+            &obs_redact_value(&names[i], &values[i])));
         i = i + 1;
     }
     return obs_join_pieces(pieces);
@@ -2493,7 +3117,7 @@ fn obs_trace_otlp_json(tracer: &ObsTracer,
     pieces.push("{\"resourceSpans\":[{\"resource\":"
         + "{\"attributes\":[{\"key\":\"service.name\","
         + "\"value\":{\"stringValue\":\"");
-    pieces.push(obs_json_escape(service_name));
+    pieces.push(obs_json_escape(&obs_redact_text(service_name)));
     pieces.push("\"}}]},\"scopeSpans\":[{\"scope\":"
         + "{\"name\":\"yev.observability\"},\"spans\":[");
     var i = 0;
@@ -2996,4 +3620,800 @@ fn obs_alert_state_name(state: Int) -> String {
         return "firing";
     }
     return "inactive";
+}
+
+// ---- closure pass: Observability engine (spec ch.18,
+// ---- 20.15, 24.2; Mobile 11.2) decision/state layer ----
+// Logging/metrics/tracing/health/alerts live above and in
+// std/log.yev (closed under 20.15). This section adds the
+// crash-diagnostics remainder: stable crash fingerprinting
+// and grouping, a redacted breadcrumb ring, the remote-send
+// decision (opt-in, declared, rate-limited, backoff --
+// Mobile 11.2), anonymous session ids, retention, and the
+// frame-budget profiler decision (Mobile 11 Profiler).
+// Actually sending anything is the caller's/platform's work;
+// no function here opens a socket or writes a file.
+
+// Normalise a crash message/frame for grouping: redact
+// secrets first, then collapse digit runs and hex addresses
+// to '#', and drop anything after a ':' line-number suffix
+// is kept symbolic. Two crashes that differ only in ids,
+// addresses or counts group together.
+fn obs_crash_normalise(text: &String) -> String {
+    let clean = obs_redact_text(text);
+    var pieces: List<String> = [];
+    var i = 0;
+    var in_digits = false;
+    while i < clean.len() {
+        let b = clean.byte_at(i);
+        if b >= 48 && b <= 57 {
+            if !in_digits {
+                pieces.push("#");
+                in_digits = true;
+            }
+        } else {
+            in_digits = false;
+            if b >= 65 && b <= 90 {
+                pieces.push(byte_string(b + 32));
+            } else {
+                pieces.push(clean.slice(i, i + 1));
+            }
+        }
+        i = i + 1;
+    }
+    return obs_join_pieces(pieces);
+}
+// Stable 64-bit FNV-1a fingerprint (hex) of the normalised
+// error plus the top frames (in-app frames only, as given).
+fn obs_crash_fingerprint(error: &String,
+                         frames: &List<String>) -> String {
+    var material = obs_crash_normalise(error);
+    var i = 0;
+    while i < frames.len() && i < 8 {
+        material += "|";
+        material += obs_crash_normalise(&frames[i]);
+        i = i + 1;
+    }
+    // Two independent 32-bit hashes (FNV-1a + djb2) keep
+    // every intermediate inside checked Int64 arithmetic.
+    var h1 = 2166136261;
+    var h2 = 5381;
+    var j = 0;
+    while j < material.len() {
+        let b = material.byte_at(j);
+        h1 = ((h1 ^ b) * 16777619) % 4294967296;
+        h2 = (h2 * 33 + b) % 4294967296;
+        j = j + 1;
+    }
+    var out = obs_hex32(h1);
+    out += obs_hex32(h2);
+    return out;
+}
+fn obs_pow2(n: Int) -> Int {
+    var out = 1;
+    var i = 0;
+    while i < n {
+        out = out * 2;
+        i = i + 1;
+    }
+    return out;
+}
+// Crash grouping store: count per fingerprint, first/last
+// seen, so a crash loop is one group with a count, not a
+// flood of identical reports.
+struct ObsCrashGroups {
+    fingerprints: List<String>,
+    counts: List<Int>,
+    first_ms: List<Int>,
+    last_ms: List<Int>
+}
+fn obs_crash_groups_new() -> ObsCrashGroups {
+    return ObsCrashGroups {
+        fingerprints: [], counts: [],
+        first_ms: [], last_ms: []
+    };
+}
+// Record one crash; returns the group's new count.
+fn obs_crash_record(groups: &mut ObsCrashGroups,
+                    fingerprint: &String,
+                    ts_ms: Int) -> Int {
+    var i = 0;
+    while i < groups.fingerprints.len() {
+        if groups.fingerprints[i] == fingerprint {
+            groups.counts[i] = groups.counts[i] + 1;
+            groups.last_ms[i] = ts_ms;
+            return groups.counts[i];
+        }
+        i = i + 1;
+    }
+    groups.fingerprints.push(
+        fingerprint.slice(0, fingerprint.len()));
+    groups.counts.push(1);
+    groups.first_ms.push(ts_ms);
+    groups.last_ms.push(ts_ms);
+    return 1;
+}
+fn obs_crash_group_count(groups: &ObsCrashGroups) -> Int {
+    return groups.fingerprints.len();
+}
+
+// ---- breadcrumbs ----
+struct ObsBreadcrumbs {
+    entries: List<String>,
+    capacity: Int,
+    dropped: Int
+}
+fn obs_breadcrumbs_new(capacity: Int) -> ObsBreadcrumbs {
+    return ObsBreadcrumbs {
+        entries: [],
+        capacity: if capacity > 0 { capacity } else { 32 },
+        dropped: 0
+    };
+}
+// Breadcrumbs are redacted before storage, like log lines.
+fn obs_breadcrumb_add(crumbs: &mut ObsBreadcrumbs,
+                      category: &String,
+                      message: &String) -> Unit {
+    var entry = obs_redact_text(category);
+    entry += ": ";
+    entry += obs_redact_text(message);
+    if crumbs.entries.len() >= crumbs.capacity {
+        crumbs.entries.remove(0);
+        crumbs.dropped = crumbs.dropped + 1;
+    }
+    crumbs.entries.push(entry);
+}
+fn obs_breadcrumbs_render(crumbs: &ObsBreadcrumbs) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < crumbs.entries.len() {
+        pieces.push(crumbs.entries[i].slice(
+            0, crumbs.entries[i].len()));
+        pieces.push("\n");
+        i = i + 1;
+    }
+    return obs_join_pieces(pieces);
+}
+
+// ---- remote-send decision (Mobile 11.2) ----
+const OBS_SEND_ALLOW: Int = 0;
+const OBS_SEND_NO_CONSENT: Int = 1;
+const OBS_SEND_NOT_DECLARED: Int = 2;
+const OBS_SEND_RATE_LIMITED: Int = 3;
+const OBS_SEND_BACKOFF: Int = 4;
+struct ObsSendPolicy {
+    consent: Bool,
+    declared: Bool,
+    max_per_hour: Int,
+    sent_this_hour: Int,
+    failures: Int,
+    next_allowed_ms: Int
+}
+fn obs_send_policy_new(consent: Bool, declared: Bool,
+                       max_per_hour: Int) -> ObsSendPolicy {
+    return ObsSendPolicy {
+        consent: consent, declared: declared,
+        max_per_hour: if max_per_hour > 0 {
+            max_per_hour
+        } else {
+            0
+        },
+        sent_this_hour: 0, failures: 0,
+        next_allowed_ms: 0
+    };
+}
+// Remote crash/usage sending is opt-in AND declared, never
+// a default; then rate limit and failure backoff apply.
+fn obs_send_decision(policy: &ObsSendPolicy,
+                      now_ms: Int) -> Int {
+    if !policy.consent {
+        return OBS_SEND_NO_CONSENT;
+    }
+    if !policy.declared {
+        return OBS_SEND_NOT_DECLARED;
+    }
+    if now_ms < policy.next_allowed_ms {
+        return OBS_SEND_BACKOFF;
+    }
+    if policy.sent_this_hour >= policy.max_per_hour {
+        return OBS_SEND_RATE_LIMITED;
+    }
+    return OBS_SEND_ALLOW;
+}
+fn obs_send_record(policy: &mut ObsSendPolicy,
+                    success: Bool, now_ms: Int) -> Unit {
+    if success {
+        policy.sent_this_hour = policy.sent_this_hour + 1;
+        policy.failures = 0;
+        policy.next_allowed_ms = now_ms;
+    } else {
+        policy.failures = policy.failures + 1;
+        var delay = 1000;
+        var i = 1;
+        while i < policy.failures && delay < 3600000 {
+            delay = delay * 2;
+            i = i + 1;
+        }
+        if delay > 3600000 {
+            delay = 3600000;
+        }
+        policy.next_allowed_ms = now_ms + delay;
+    }
+}
+// Anonymous, rotating session id: a one-way hash of a
+// caller-held random seed and the day bucket. It carries no
+// user identity and rotates daily (Mobile 11.2 anonymity).
+fn obs_anonymous_session(seed: &String,
+                         day_bucket: Int) -> String {
+    var material = seed.slice(0, seed.len());
+    material += "|";
+    material += obs_int_to_string(day_bucket);
+    var frames: List<String> = [];
+    return obs_crash_fingerprint(&material, &frames);
+}
+// Retention decision: keep at most max_age, and always keep
+// the newest min_keep reports even when old.
+fn obs_retention_keep(report_ms: Int, now_ms: Int,
+                       max_age_ms: Int,
+                       rank_newest: Int,
+                       min_keep: Int) -> Bool {
+    if rank_newest < min_keep {
+        return true;
+    }
+    if max_age_ms < 0 {
+        return false;
+    }
+    return now_ms - report_ms <= max_age_ms;
+}
+
+// ---- frame-budget profiler decision (Mobile 11/15) ----
+const OBS_FRAME_OK: Int = 0;
+const OBS_FRAME_LATE: Int = 1;
+const OBS_FRAME_JANK: Int = 2;
+const OBS_FRAME_FROZEN: Int = 3;
+// Classify one frame against the display budget (e.g.
+// 16666us at 60Hz, passed in milli-ms as 16666): on time,
+// late (<2 budgets), jank (<4), frozen (>=4 or >=700ms).
+fn obs_frame_class(frame_us: Int, budget_us: Int) -> Int {
+    if budget_us <= 0 || frame_us < 0 {
+        return OBS_FRAME_FROZEN;
+    }
+    if frame_us <= budget_us {
+        return OBS_FRAME_OK;
+    }
+    if frame_us < budget_us * 2 {
+        return OBS_FRAME_LATE;
+    }
+    if frame_us < budget_us * 4 && frame_us < 700000 {
+        return OBS_FRAME_JANK;
+    }
+    return OBS_FRAME_FROZEN;
+}
+// Jank rate per-mille over a frame-time sample; -1 empty.
+fn obs_jank_rate_milli(frames_us: &List<Int>,
+                       budget_us: Int) -> Int {
+    if frames_us.len() == 0 {
+        return 0 - 1;
+    }
+    var bad = 0;
+    var i = 0;
+    while i < frames_us.len() {
+        if obs_frame_class(frames_us[i], budget_us)
+            >= OBS_FRAME_JANK {
+            bad = bad + 1;
+        }
+        i = i + 1;
+    }
+    return bad * 1000 / frames_us.len();
+}
+
+// ---------- stage-6 additions ----------
+// Float metrics, exemplars, native-histogram bucketing,
+// typed span attributes, OTLP protobuf encoding, log
+// sampling/rotation decisions, multi-window burn-rate
+// alerts. Encoding/decision layer; collector transport is
+// the caller's (HTTP/gRPC) work.
+
+// Float counter/gauge registry (parallel to the exact-Int
+// registry above; values are Float, NaN/inf rejected).
+struct ObsFloatMetrics {
+    names: List<String>,
+    kinds: List<Int>,
+    values: List<Float>,
+    exemplar_trace_ids: List<String>,
+    exemplar_values: List<Float>,
+    exemplar_ts_ms: List<Int>,
+}
+
+fn obs_float_metrics_new() -> ObsFloatMetrics {
+    return ObsFloatMetrics { names: [], kinds: [], values: [],
+        exemplar_trace_ids: [], exemplar_values: [],
+        exemplar_ts_ms: [] };
+}
+
+fn obs_float_finite(x: Float) -> Bool {
+    return x == x && x < 1.0e308 && x > 0.0 - 1.0e308;
+}
+
+fn obs_float_index(m: &ObsFloatMetrics, name: &String) -> Int {
+    var i = 0;
+    while i < m.names.len() {
+        if m.names[i] == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn obs_float_ensure(m: &mut ObsFloatMetrics, name: &String,
+                    kind: Int) -> Int {
+    let at = obs_float_index(m, name);
+    if at >= 0 {
+        return at;
+    }
+    if !obs_metric_name_valid(name) {
+        return 0 - 1;
+    }
+    m.names.push(name.slice(0, name.len()));
+    m.kinds.push(kind);
+    m.values.push(0.0);
+    m.exemplar_trace_ids.push("");
+    m.exemplar_values.push(0.0);
+    m.exemplar_ts_ms.push(0);
+    return m.names.len() - 1;
+}
+
+// Counter add (delta must be >= 0, Prometheus semantics).
+fn obs_float_counter_add(m: &mut ObsFloatMetrics,
+                         name: &String, delta: Float) -> Bool {
+    if !obs_float_finite(delta) || delta < 0.0 {
+        return false;
+    }
+    let at = obs_float_ensure(m, name, OBS_METRIC_COUNTER);
+    if at < 0 || m.kinds[at] != OBS_METRIC_COUNTER {
+        return false;
+    }
+    m.values[at] = m.values[at] + delta;
+    return true;
+}
+
+fn obs_float_gauge_set(m: &mut ObsFloatMetrics,
+                       name: &String, value: Float) -> Bool {
+    if !obs_float_finite(value) {
+        return false;
+    }
+    let at = obs_float_ensure(m, name, OBS_METRIC_GAUGE);
+    if at < 0 || m.kinds[at] != OBS_METRIC_GAUGE {
+        return false;
+    }
+    m.values[at] = value;
+    return true;
+}
+
+fn obs_float_value(m: &ObsFloatMetrics, name: &String) -> Float {
+    let at = obs_float_index(m, name);
+    if at < 0 {
+        return 0.0;
+    }
+    return m.values[at];
+}
+
+// Attach an exemplar (trace id + value + timestamp) to a
+// series; exported in OpenMetrics form below.
+fn obs_float_exemplar(m: &mut ObsFloatMetrics, name: &String,
+                      trace_id: &String, value: Float,
+                      ts_ms: Int) -> Bool {
+    let at = obs_float_index(m, name);
+    if at < 0 || !obs_float_finite(value) {
+        return false;
+    }
+    m.exemplar_trace_ids[at] = trace_id.slice(0, trace_id.len());
+    m.exemplar_values[at] = value;
+    m.exemplar_ts_ms[at] = ts_ms;
+    return true;
+}
+
+// Float formatting for exposition: integral values print
+// without a fraction; others with up to 6 decimal places,
+// trailing zeros trimmed (exact for the values tests use;
+// full shortest-round-trip formatting is a runtime concern).
+fn obs_format_float(x: Float) -> String {
+    if x != x {
+        return "NaN";
+    }
+    if x >= 1.0e308 {
+        return "+Inf";
+    }
+    if x <= 0.0 - 1.0e308 {
+        return "-Inf";
+    }
+    var sign = "";
+    var v = x;
+    if v < 0.0 {
+        sign = "-";
+        v = 0.0 - v;
+    }
+    var whole = 0;
+    var rest = v;
+    while rest >= 1.0 && whole < 9007199254740991 {
+        // Chunked subtraction keeps this O(log) for big values.
+        var chunk = 1.0;
+        var chunk_int = 1;
+        while rest - chunk * 10.0 >= 0.0
+            && chunk_int < 1000000000000000 {
+            chunk = chunk * 10.0;
+            chunk_int = chunk_int * 10;
+        }
+        rest = rest - chunk;
+        whole = whole + chunk_int;
+    }
+    var frac = rest * 1000000.0;
+    var frac_int = 0;
+    var frac_rest = frac;
+    while frac_rest >= 1.0 {
+        frac_rest = frac_rest - 1.0;
+        frac_int = frac_int + 1;
+    }
+    if frac_rest >= 0.5 {
+        frac_int = frac_int + 1;
+    }
+    if frac_int >= 1000000 {
+        whole = whole + 1;
+        frac_int = frac_int - 1000000;
+    }
+    if frac_int == 0 {
+        return sign + obs_int_to_string(whole);
+    }
+    var digits = obs_int_to_string(frac_int);
+    while digits.len() < 6 {
+        digits = "0" + digits;
+    }
+    while digits.len() > 0
+        && digits.byte_at(digits.len() - 1) == 48 {
+        digits = digits.slice(0, digits.len() - 1);
+    }
+    return sign + obs_int_to_string(whole) + "." + digits;
+}
+
+// OpenMetrics exposition for the float registry, with
+// exemplars: name value # {trace_id="..."} value ts_seconds
+fn obs_float_prometheus(m: &ObsFloatMetrics) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < m.names.len() {
+        pieces.push("# TYPE ");
+        pieces.push(m.names[i].slice(0, m.names[i].len()));
+        pieces.push(" ");
+        pieces.push(obs_metric_kind_name(m.kinds[i]));
+        pieces.push("\n");
+        pieces.push(m.names[i].slice(0, m.names[i].len()));
+        pieces.push(" ");
+        pieces.push(obs_format_float(m.values[i]));
+        if m.exemplar_trace_ids[i].len() > 0 {
+            pieces.push(" # {trace_id=\"");
+            pieces.push(obs_prom_escape(&m.exemplar_trace_ids[i]));
+            pieces.push("\"} ");
+            pieces.push(obs_format_float(m.exemplar_values[i]));
+            pieces.push(" ");
+            pieces.push(obs_format_milli_decimal(
+                m.exemplar_ts_ms[i]));
+        }
+        pieces.push("\n");
+        i = i + 1;
+    }
+    pieces.push("# EOF\n");
+    return obs_join_pieces(pieces);
+}
+
+// Native (exponential) histogram bucketing, Prometheus
+// schema 0..8: bucket index for a positive value at a
+// schema, computed by repeated squaring comparisons
+// (no libm dependency). Returns OBS_NATIVE_NEGATIVE for
+// negative, OBS_NATIVE_ZERO for zero.
+const OBS_NATIVE_NEGATIVE: Int = 0 - 1000000;
+
+const OBS_NATIVE_ZERO: Int = 0 - 999999;
+
+fn obs_native_bucket(schema: Int, value: Float) -> Int {
+    if value != value || schema < 0 || schema > 8 {
+        return OBS_NATIVE_NEGATIVE;
+    }
+    if value == 0.0 {
+        return OBS_NATIVE_ZERO;
+    }
+    if value < 0.0 {
+        return OBS_NATIVE_NEGATIVE;
+    }
+    // base = 2^(2^-schema); bucket = floor(log_base(value)).
+    // Compare value against base^k by binary exponent search
+    // over k in [-4096, 4096] scaled by 2^schema.
+    var scale = 1;
+    var s = 0;
+    while s < schema {
+        scale = scale * 2;
+        s = s + 1;
+    }
+    // Find e = floor(log2(value)) first.
+    var e = 0;
+    var v = value;
+    while v >= 2.0 {
+        v = v / 2.0;
+        e = e + 1;
+    }
+    while v < 1.0 {
+        v = v * 2.0;
+        e = e - 1;
+    }
+    // Within [2^e, 2^(e+1)) there are `scale` buckets;
+    // boundaries are 2^(e + j/scale). Binary-search j by
+    // raising v to the scale-th power comparison:
+    // v >= 2^(j/scale) iff v^scale >= 2^j.
+    var powered = v;
+    var p = 1;
+    while p < scale {
+        powered = powered * powered;
+        p = p * 2;
+    }
+    var j = 0;
+    var bound = 1.0;
+    while j < scale && powered >= bound * 2.0 {
+        bound = bound * 2.0;
+        j = j + 1;
+    }
+    return e * scale + j;
+}
+
+// Typed span attributes (string/int/bool/double), exported
+// as an OTLP-JSON attributes fragment with correct types
+// (intValue as string, per OTLP JSON mapping).
+struct ObsTypedAttrs {
+    names: List<String>,
+    kinds: List<Int>,
+    strings: List<String>,
+    ints: List<Int>,
+    bools: List<Bool>,
+    doubles: List<Float>,
+}
+
+fn obs_typed_attrs_new() -> ObsTypedAttrs {
+    return ObsTypedAttrs { names: [], kinds: [], strings: [],
+        ints: [], bools: [], doubles: [] };
+}
+
+fn obs_attr_put(attrs: &mut ObsTypedAttrs, name: &String,
+                kind: Int, text: &String, int_value: Int,
+                bool_value: Bool, double_value: Float) -> Unit {
+    var i = 0;
+    while i < attrs.names.len() {
+        if attrs.names[i] == name {
+            attrs.kinds[i] = kind;
+            attrs.strings[i] = text.slice(0, text.len());
+            attrs.ints[i] = int_value;
+            attrs.bools[i] = bool_value;
+            attrs.doubles[i] = double_value;
+            return;
+        }
+        i = i + 1;
+    }
+    attrs.names.push(name.slice(0, name.len()));
+    attrs.kinds.push(kind);
+    attrs.strings.push(text.slice(0, text.len()));
+    attrs.ints.push(int_value);
+    attrs.bools.push(bool_value);
+    attrs.doubles.push(double_value);
+}
+
+fn obs_attr_string(attrs: &mut ObsTypedAttrs, name: &String,
+                   value: &String) -> Unit {
+    obs_attr_put(attrs, name, 0, value, 0, false, 0.0);
+}
+
+fn obs_attr_int(attrs: &mut ObsTypedAttrs, name: &String,
+                value: Int) -> Unit {
+    obs_attr_put(attrs, name, 1, &"", value, false, 0.0);
+}
+
+fn obs_attr_bool(attrs: &mut ObsTypedAttrs, name: &String,
+                 value: Bool) -> Unit {
+    obs_attr_put(attrs, name, 2, &"", 0, value, 0.0);
+}
+
+fn obs_attr_double(attrs: &mut ObsTypedAttrs, name: &String,
+                   value: Float) -> Unit {
+    obs_attr_put(attrs, name, 3, &"", 0, false, value);
+}
+
+fn obs_typed_attrs_otlp_json(attrs: &ObsTypedAttrs) -> String {
+    var pieces: List<String> = ["["];
+    var i = 0;
+    while i < attrs.names.len() {
+        if i > 0 {
+            pieces.push(",");
+        }
+        pieces.push("{\"key\":\"");
+        pieces.push(obs_json_escape(&attrs.names[i]));
+        pieces.push("\",\"value\":{");
+        if attrs.kinds[i] == 0 {
+            pieces.push("\"stringValue\":\"");
+            pieces.push(obs_json_escape(
+                &obs_redact_value(&attrs.names[i],
+                                  &attrs.strings[i])));
+            pieces.push("\"");
+        } else if attrs.kinds[i] == 1 {
+            pieces.push("\"intValue\":\"");
+            pieces.push(obs_int_to_string(attrs.ints[i]));
+            pieces.push("\"");
+        } else if attrs.kinds[i] == 2 {
+            pieces.push("\"boolValue\":");
+            if attrs.bools[i] {
+                pieces.push("true");
+            } else {
+                pieces.push("false");
+            }
+        } else {
+            pieces.push("\"doubleValue\":");
+            pieces.push(obs_format_float(attrs.doubles[i]));
+        }
+        pieces.push("}}");
+        i = i + 1;
+    }
+    pieces.push("]");
+    return obs_join_pieces(pieces);
+}
+
+// ---- OTLP protobuf encoding (wire format) ----
+// Minimal, exact encoder for ExportMetricsServiceRequest
+// pieces: varint/length-delimited fields. The caller wraps
+// in HTTP (application/x-protobuf) or gRPC framing.
+
+fn obs_pb_varint(out: &mut List<Int>, value: Int) -> Unit {
+    var v = value;
+    var done = false;
+    while !done {
+        var b = v % 128;
+        v = v / 128;
+        if v > 0 {
+            b = b + 128;
+        } else {
+            done = true;
+        }
+        out.push(b);
+    }
+}
+
+fn obs_pb_tag(out: &mut List<Int>, field: Int,
+              wire: Int) -> Unit {
+    obs_pb_varint(out, field * 8 + wire);
+}
+
+fn obs_pb_bytes_field(out: &mut List<Int>, field: Int,
+                      data: &List<Int>) -> Unit {
+    obs_pb_tag(out, field, 2);
+    obs_pb_varint(out, data.len());
+    var i = 0;
+    while i < data.len() {
+        out.push(data[i]);
+        i = i + 1;
+    }
+}
+
+fn obs_pb_string_field(out: &mut List<Int>, field: Int,
+                       text: &String) -> Unit {
+    obs_pb_tag(out, field, 2);
+    obs_pb_varint(out, text.len());
+    var i = 0;
+    while i < text.len() {
+        out.push(text.byte_at(i));
+        i = i + 1;
+    }
+}
+
+fn obs_pb_varint_field(out: &mut List<Int>, field: Int,
+                       value: Int) -> Unit {
+    obs_pb_tag(out, field, 0);
+    obs_pb_varint(out, value);
+}
+
+// One OTLP Metric (gauge, single int data point) as
+// protobuf bytes: Metric{name=1, gauge=5{data_points=1{
+// as_int=6, time_unix_nano=3}}}. Field numbers per
+// opentelemetry-proto metrics.proto.
+fn obs_otlp_metric_gauge_int(name: &String, value: Int,
+                             ts_ms: Int) -> List<Int> {
+    var point: List<Int> = [];
+    obs_pb_varint_field(&mut point, 3, ts_ms * 1000000);
+    obs_pb_varint_field(&mut point, 6, value);
+    var gauge: List<Int> = [];
+    obs_pb_bytes_field(&mut gauge, 1, &point);
+    var metric: List<Int> = [];
+    obs_pb_string_field(&mut metric, 1, name);
+    obs_pb_bytes_field(&mut metric, 5, &gauge);
+    return metric;
+}
+
+// Deterministic log sampling: keep 1-in-N by a stable hash
+// of (tag, sequence), so the same stream samples the same
+// records on replay. Errors and above are never sampled out.
+fn obs_log_sample_keep(level: Int, tag: &String, sequence: Int,
+                       one_in_n: Int) -> Bool {
+    if level >= OBS_ERROR || one_in_n <= 1 {
+        return true;
+    }
+    var h = 2166136261;
+    var i = 0;
+    while i < tag.len() {
+        h = ((h ^ tag.byte_at(i)) * 16777619) % 4294967296;
+        i = i + 1;
+    }
+    var seq = sequence % 4294967296;
+    var k = 0;
+    while k < 4 {
+        h = ((h ^ (seq % 256)) * 16777619) % 4294967296;
+        seq = seq / 256;
+        k = k + 1;
+    }
+    return h % one_in_n == 0;
+}
+
+// Log rotation decision: rotate when the next record would
+// exceed max_bytes; retained files are named base.1 ..
+// base.N (oldest dropped). Pure decision; the sink performs
+// the renames.
+struct ObsRotation {
+    max_bytes: Int,
+    keep: Int,
+    current_bytes: Int,
+    rotations: Int,
+}
+
+fn obs_rotation_new(max_bytes: Int, keep: Int) -> ObsRotation {
+    var mb = max_bytes;
+    if mb < 1 {
+        mb = 1;
+    }
+    var kp = keep;
+    if kp < 0 {
+        kp = 0;
+    }
+    return ObsRotation { max_bytes: mb, keep: kp,
+                         current_bytes: 0, rotations: 0 };
+}
+
+// Record a write; true when rotation must happen first.
+fn obs_rotation_write(rot: &mut ObsRotation,
+                      record_bytes: Int) -> Bool {
+    if rot.current_bytes > 0
+        && rot.current_bytes + record_bytes > rot.max_bytes {
+        rot.rotations = rot.rotations + 1;
+        rot.current_bytes = record_bytes;
+        return true;
+    }
+    rot.current_bytes = rot.current_bytes + record_bytes;
+    return false;
+}
+
+fn obs_rotation_file_name(base: &String, index: Int) -> String {
+    if index <= 0 {
+        return base.slice(0, base.len());
+    }
+    return base.slice(0, base.len()) + "."
+        + obs_int_to_string(index);
+}
+
+// Multi-window burn-rate alert (Google SRE workbook):
+// fires only when BOTH the fast and slow window error
+// ratios exceed burn_threshold * budget_ratio. Ratios are
+// milli-units (1000 = 100%).
+fn obs_burn_rate_firing(fast_errors: Int, fast_total: Int,
+                        slow_errors: Int, slow_total: Int,
+                        budget_milli: Int,
+                        burn_threshold_milli: Int) -> Bool {
+    if fast_total <= 0 || slow_total <= 0 || budget_milli <= 0 {
+        return false;
+    }
+    let limit = budget_milli * burn_threshold_milli / 1000;
+    let fast_ratio = fast_errors * 1000 / fast_total;
+    let slow_ratio = slow_errors * 1000 / slow_total;
+    return fast_ratio > limit && slow_ratio > limit;
 }

@@ -1,0 +1,2145 @@
+// YEV standard library: yev.security / yev.crypto (spec
+// chapter 20.9, written in YEV). Closure-security pass; the
+// requirement table and evidence are in
+// docs/closure-security.md.
+//
+// The catalog surface, pinned the way yev.io pinned 20.6
+// (spec ch.20: signatures are preliminary; fallible
+// operations return Result<_, SecurityError>, never a Bool
+// or a fixed message; byte strings are the Bytes type from
+// std/io.yev):
+//
+//   hash(data, algorithm)            -> Result<Bytes, SecurityError>
+//   hmac(data, key, algorithm)       -> Result<Bytes, SecurityError>
+//   randomBytes(count)               -> Result<Bytes, SecurityError>
+//   encrypt(data, key, nonce)        -> Result<Bytes, SecurityError>
+//   decrypt(ciphertext, key, nonce)  -> Result<Bytes, SecurityError>
+//   sign(data, privateKey)           -> Result<Bytes, SecurityError>
+//   verify(data, signature, publicKey)
+//                                    -> Result<Bool, SecurityError>
+//   secureCompare(a, b)              -> Bool
+//   secureStore_put(store, key, value)
+//                                    -> Result<(), SecurityError>
+//   secureStore_get(store, key)      -> Result<Option<Bytes>, SecurityError>
+//
+// Pinned choices, each deliberate and safe-by-default (the
+// Mobile Extensions document, section 10.1: standard
+// algorithms, high-level safe interfaces, no home-grown
+// cryptography):
+//   * encrypt/decrypt are AEAD only -- ChaCha20-Poly1305
+//     (RFC 8439), key 32 bytes, nonce 12 bytes, output is
+//     ciphertext || 16-byte tag. There is no unauthenticated
+//     mode in this surface, and decrypt verifies the tag
+//     before producing any plaintext; a tampered ciphertext,
+//     tag, nonce, key or AAD is AuthenticationFailed, never
+//     partially-decrypted output. encrypt_aead/decrypt_aead
+//     add XChaCha20-Poly1305 (24-byte nonce) and
+//     AES-128/192/256-GCM with explicit AAD. seal/open are
+//     the nonce-managed form (random 24-byte nonce prepended)
+//     for callers who should not handle nonces at all.
+//   * sign/verify are Ed25519 (RFC 8032): privateKey is the
+//     32-byte seed, publicKey 32 bytes, signature 64 bytes,
+//     deterministic. verify returns Ok(false) for a
+//     well-formed signature that does not match and Err for
+//     malformed keys/signatures, so "forged" and "garbage"
+//     are never confused. ECDSA P-256 (RFC 6979 deterministic
+//     signing) is available as sign_ecdsa_p256 /
+//     verify_ecdsa_p256 with raw r || s signatures.
+//   * hash algorithms: sha224, sha256, sha384, sha512,
+//     sha3-224, sha3-256, sha3-384, sha3-512, blake2b
+//     (FIPS 180-4 / RFC 7693 /
+//     FIPS 202). Weak digests (md5, sha1) are refused with
+//     UnsupportedAlgorithm in this surface; the SHA-1
+//     primitive remains in std/hash.yev for protocol interop
+//     (DNSSEC/TLS legacy) only. shake128/shake256 are the
+//     XOF forms with an explicit output length.
+//   * hmac algorithms: the hash set above (RFC 2104 over
+//     each digest's own block size).
+//   * randomBytes is the OS CSPRNG (getrandom(2) via the
+//     os_random builtin) with NO fallback: if the OS cannot
+//     supply the bytes the result is RandomUnavailable, never
+//     statistical-PRNG output. Count 0 is the empty Bytes;
+//     negative or over 1 MiB is InvalidInput.
+//   * secureCompare is constant-time in the source-level
+//     sense: it scans the longer input and folds the length
+//     difference in, so the position of the first difference
+//     does not change the work. The compiler/runtime are not
+//     audited for constant-time code generation (see
+//     std/crypto.yev header); do not treat this as a formal
+//     side-channel guarantee.
+//   * secureStore is a password-encrypted file store for
+//     this platform: PBKDF2-HMAC-SHA256 key derivation
+//     (600000 iterations by default, the OWASP 2023 figure;
+//     the count is stored in the file and can be raised),
+//     ChaCha20-Poly1305 over the serialized entries with the
+//     header as AAD, atomic replace (write temp, fsync,
+//     rename, fsync directory) and mode 0600 forced on every
+//     save regardless of umask. A wrong password and a
+//     tampered file are indistinguishable by design and both
+//     are AuthenticationFailed; a structurally invalid file
+//     is StoreCorrupted. On Android/iOS the same put/get
+//     surface is backed by Keystore/Keychain through the
+//     platform adapter (policy model in
+//     std/secure_storage.yev); that adapter is device work
+//     and is not claimed here.
+//   * Password hashing for login verification is
+//     password_hash/password_verify (PBKDF2-HMAC-SHA256 or
+//     scrypt, self-describing encoded form, constant-time
+//     comparison, strict parsing -- a malformed or
+//     parameter-inflated stored string is Err, never a
+//     silent false and never an unbounded computation).
+//
+// Effect / errors / cost / permissions (spec ch.20 general
+// rule): hash/hmac/encrypt/decrypt/sign/verify/secureCompare
+// and the KDFs are pure computation, linear in the input
+// (sign/verify and key agreement are fixed-cost curve
+// operations; PBKDF2/scrypt cost is their parameters, which
+// is the point). randomBytes and key generation read the OS
+// CSPRNG. secureStore reads/writes one file under the
+// process's own permissions. No function here logs, and
+// error messages never contain key, password or plaintext
+// material. Key material passed in is the caller's to
+// protect; secure_store_lock zeroes the store's derived key
+// and entry values in memory (best-effort: the runtime may
+// have copied them, so this is not a zeroization guarantee).
+//
+// The algorithms are the published standard ones, each
+// verified against independent references in
+// scripts/check_closure_security.py (Python hashlib/hmac,
+// OpenSSL, libsodium). YEV designs no algorithm of its own,
+// per spec 20.9; the implementations are YEV's own code, not
+// an audited provider, and that limit is stated in
+// docs/closure-security.md rather than hidden.
+
+import "crypto.yev";
+
+import "encoding.yev";
+
+import "io.yev";
+
+// ---------- SecurityError ----------
+enum SecurityError {
+    UnsupportedAlgorithm(String),
+    InvalidKey(String),
+    InvalidNonce(String),
+    InvalidInput(String),
+    AuthenticationFailed,
+    RandomUnavailable,
+    NotFound(String),
+    StoreCorrupted(String),
+    Locked,
+    Io(String),
+}
+
+fn security_error_kind(error: &SecurityError) -> String {
+    match error {
+        UnsupportedAlgorithm(_) => {
+            return "UnsupportedAlgorithm";
+        },
+        InvalidKey(_) => {
+            return "InvalidKey";
+        },
+        InvalidNonce(_) => {
+            return "InvalidNonce";
+        },
+        InvalidInput(_) => {
+            return "InvalidInput";
+        },
+        AuthenticationFailed => {
+            return "AuthenticationFailed";
+        },
+        RandomUnavailable => {
+            return "RandomUnavailable";
+        },
+        NotFound(_) => {
+            return "NotFound";
+        },
+        StoreCorrupted(_) => {
+            return "StoreCorrupted";
+        },
+        Locked => {
+            return "Locked";
+        },
+        Io(_) => {
+            return "Io";
+        },
+    };
+    return "Io";
+}
+
+fn security_error_message(error: &SecurityError) -> String {
+    match error {
+        UnsupportedAlgorithm(m) => {
+            return m.slice(0, m.len());
+        },
+        InvalidKey(m) => {
+            return m.slice(0, m.len());
+        },
+        InvalidNonce(m) => {
+            return m.slice(0, m.len());
+        },
+        InvalidInput(m) => {
+            return m.slice(0, m.len());
+        },
+        AuthenticationFailed => {
+            return "authentication failed";
+        },
+        RandomUnavailable => {
+            return "operating system random source unavailable";
+        },
+        NotFound(m) => {
+            return m.slice(0, m.len());
+        },
+        StoreCorrupted(m) => {
+            return m.slice(0, m.len());
+        },
+        Locked => {
+            return "secure store is locked";
+        },
+        Io(m) => {
+            return m.slice(0, m.len());
+        },
+    };
+    return "";
+}
+
+// ---------- byte helpers ----------
+fn sec_list(data: &Bytes) -> List<Int> {
+    return bytes_to_list(data);
+}
+
+fn sec_bytes(list: &List<Int>) -> Bytes {
+    return Bytes { data: crypto_slice(list, 0, list.len()) };
+}
+
+fn sec_text(list: &List<Int>) -> String {
+    return hash_bytes_to_string(list);
+}
+
+fn sec_algo_name(algorithm: &String) -> String {
+    // Case-insensitive, separators ignored: "SHA-256",
+    // "sha256" and "Sha_256" are the same algorithm name.
+    var out = "";
+    var i = 0;
+    while i < algorithm.len() {
+        var b = algorithm.byte_at(i);
+        if b >= 65 && b <= 90 {
+            b = b + 32;
+        }
+        if b >= 97 && b <= 122 || b >= 48 && b <= 57 {
+            out += byte_string(b);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- hash / hmac ----------
+fn sec_hash_list(data: &List<Int>, algorithm: &String) -> Result<List<Int>, SecurityError> {
+    let name = sec_algo_name(algorithm);
+    let text = sec_text(data);
+    if name == "sha224" {
+        return Result::Ok(sha224_digest(&text));
+    }
+    if name == "sha256" {
+        return Result::Ok(sha256_digest(&text));
+    }
+    if name == "sha384" {
+        return Result::Ok(sha384_digest(&text));
+    }
+    if name == "sha512" {
+        return Result::Ok(sha512_digest(&text));
+    }
+    if name == "sha3224" {
+        return Result::Ok(sha3_224_digest(&text));
+    }
+    if name == "sha3256" {
+        return Result::Ok(sha3_256_digest(&text));
+    }
+    if name == "sha3384" {
+        return Result::Ok(sha3_384_digest(&text));
+    }
+    if name == "sha3512" {
+        return Result::Ok(sha3_512_digest(&text));
+    }
+    if name == "blake2b" {
+        let no_key: List<Int> = [];
+        match blake2b_digest_bytes(data, &no_key, 64) {
+            Some(digest) => {
+                return Result::Ok(digest);
+            },
+            None => {
+                return Result::Err(SecurityError::InvalidInput("blake2b failed"));
+            },
+        };
+    }
+    return Result::Err(SecurityError::UnsupportedAlgorithm("unsupported hash algorithm: " + algorithm.slice(0, algorithm.len())));
+}
+
+fn hash(data: &Bytes, algorithm: &String) -> Result<Bytes, SecurityError> {
+    match sec_hash_list(&sec_list(data), algorithm) {
+        Ok(digest) => {
+            return Result::Ok(sec_bytes(&digest));
+        },
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    return Result::Err(SecurityError::InvalidInput("unreachable"));
+}
+
+// Digest block size for HMAC key padding (RFC 2104); 0 when
+// the algorithm is not in the supported set.
+fn sec_block_size(name: &String) -> Int {
+    if name == "sha224" || name == "sha256" {
+        return 64;
+    }
+    if name == "sha384" || name == "sha512" {
+        return 128;
+    }
+    if name == "sha3224" {
+        return 144;
+    }
+    if name == "sha3256" {
+        return 136;
+    }
+    if name == "sha3384" {
+        return 104;
+    }
+    if name == "sha3512" {
+        return 72;
+    }
+    if name == "blake2b" {
+        return 128;
+    }
+    return 0;
+}
+
+fn sec_hmac_list(data: &List<Int>, key: &List<Int>, algorithm: &String) -> Result<List<Int>, SecurityError> {
+    let name = sec_algo_name(algorithm);
+    let block = sec_block_size(&name);
+    if block == 0 {
+        return Result::Err(SecurityError::UnsupportedAlgorithm("unsupported hmac algorithm: " + algorithm.slice(0, algorithm.len())));
+    }
+    var key_block = crypto_slice(key, 0, key.len());
+    if key_block.len() > block {
+        match sec_hash_list(&key_block, algorithm) {
+            Ok(digest) => {
+                key_block = digest;
+            },
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+    }
+    while key_block.len() < block {
+        key_block.push(0);
+    }
+    var inner: List<Int> = [];
+    var outer: List<Int> = [];
+    var i = 0;
+    while i < block {
+        inner.push(key_block[i] ^ 54);
+        outer.push(key_block[i] ^ 92);
+        i = i + 1;
+    }
+    let inner_hash = match sec_hash_list(&crypto_concat(&inner, data), algorithm) {
+        Ok(digest) => digest,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    return sec_hash_list(&crypto_concat(&outer, &inner_hash), algorithm);
+}
+
+fn hmac(data: &Bytes, key: &Bytes, algorithm: &String) -> Result<Bytes, SecurityError> {
+    match sec_hmac_list(&sec_list(data), &sec_list(key), algorithm) {
+        Ok(digest) => {
+            return Result::Ok(sec_bytes(&digest));
+        },
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    return Result::Err(SecurityError::InvalidInput("unreachable"));
+}
+
+// SHAKE128 / SHAKE256 XOFs with explicit output length
+// 1..1048576.
+fn shake128(data: &Bytes, out_len: Int) -> Result<Bytes, SecurityError> {
+    match shake128_digest(&sec_text(&sec_list(data)), out_len) {
+        Some(digest) => {
+            return Result::Ok(sec_bytes(&digest));
+        },
+        None => {
+            return Result::Err(SecurityError::InvalidInput("shake output length out of range"));
+        },
+    };
+    return Result::Err(SecurityError::InvalidInput("unreachable"));
+}
+
+fn shake256(data: &Bytes, out_len: Int) -> Result<Bytes, SecurityError> {
+    match shake256_digest(&sec_text(&sec_list(data)), out_len) {
+        Some(digest) => {
+            return Result::Ok(sec_bytes(&digest));
+        },
+        None => {
+            return Result::Err(SecurityError::InvalidInput("shake output length out of range"));
+        },
+    };
+    return Result::Err(SecurityError::InvalidInput("unreachable"));
+}
+
+// ---------- randomBytes / secureCompare ----------
+fn randomBytes(count: Int) -> Result<Bytes, SecurityError> {
+    if count < 0 || count > 1048576 {
+        return Result::Err(SecurityError::InvalidInput("random byte count out of range"));
+    }
+    if count == 0 {
+        return Result::Ok(bytes_empty());
+    }
+    match crypto_os_random(count) {
+        Some(bytes) => {
+            return Result::Ok(sec_bytes(&bytes));
+        },
+        None => {
+            return Result::Err(SecurityError::RandomUnavailable);
+        },
+    };
+    return Result::Err(SecurityError::RandomUnavailable);
+}
+
+fn secureCompare(a: &Bytes, b: &Bytes) -> Bool {
+    var diff = a.data.len() ^ b.data.len();
+    var limit = a.data.len();
+    if b.data.len() > limit {
+        limit = b.data.len();
+    }
+    var i = 0;
+    while i < limit {
+        var x = 0;
+        var y = 0;
+        if i < a.data.len() {
+            x = a.data[i];
+        }
+        if i < b.data.len() {
+            y = b.data[i];
+        }
+        diff = diff | x ^ y;
+        i = i + 1;
+    }
+    return diff == 0;
+}
+
+// ---------- encrypt / decrypt (AEAD only) ----------
+fn sec_aead_key_nonce(algorithm: &String, key_len: Int, nonce_len: Int) -> Result<(), SecurityError> {
+    let name = sec_algo_name(algorithm);
+    var want_key = 0;
+    var want_nonce = 0;
+    if name == "chacha20poly1305" {
+        want_key = 32;
+        want_nonce = 12;
+    } else if name == "xchacha20poly1305" {
+        want_key = 32;
+        want_nonce = 24;
+    } else if name == "aes128gcm" {
+        want_key = 16;
+        want_nonce = 12;
+    } else if name == "aes192gcm" {
+        want_key = 24;
+        want_nonce = 12;
+    } else if name == "aes256gcm" {
+        want_key = 32;
+        want_nonce = 12;
+    } else {
+        return Result::Err(SecurityError::UnsupportedAlgorithm("unsupported cipher algorithm: " + algorithm.slice(0, algorithm.len())));
+    }
+    if key_len != want_key {
+        return Result::Err(SecurityError::InvalidKey("key must be " + to_string(want_key) + " bytes"));
+    }
+    if nonce_len != want_nonce {
+        return Result::Err(SecurityError::InvalidNonce("nonce must be " + to_string(want_nonce) + " bytes"));
+    }
+    return Result::Ok(());
+}
+
+fn encrypt_aead(algorithm: &String, data: &Bytes, key: &Bytes, nonce: &Bytes, aad: &Bytes) -> Result<Bytes, SecurityError> {
+    match sec_aead_key_nonce(algorithm, key.data.len(), nonce.data.len()) {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    let name = sec_algo_name(algorithm);
+    var sealed: Option<List<Int>> = Option::None;
+    if name == "chacha20poly1305" {
+        sealed = chacha20_poly1305_encrypt(&sec_list(key), &sec_list(nonce), &sec_list(data), &sec_list(aad));
+    } else if name == "xchacha20poly1305" {
+        sealed = xchacha20_poly1305_encrypt(&sec_list(key), &sec_list(nonce), &sec_list(data), &sec_list(aad));
+    } else {
+        sealed = aes_gcm_encrypt(&sec_list(key), &sec_list(nonce), &sec_list(data), &sec_list(aad));
+    }
+    match sealed {
+        Some(bytes) => {
+            return Result::Ok(sec_bytes(&bytes));
+        },
+        None => {
+            return Result::Err(SecurityError::InvalidInput("encryption failed"));
+        },
+    };
+    return Result::Err(SecurityError::InvalidInput("unreachable"));
+}
+
+fn decrypt_aead(algorithm: &String, ciphertext: &Bytes, key: &Bytes, nonce: &Bytes, aad: &Bytes) -> Result<Bytes, SecurityError> {
+    match sec_aead_key_nonce(algorithm, key.data.len(), nonce.data.len()) {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    if ciphertext.data.len() < 16 {
+        return Result::Err(SecurityError::AuthenticationFailed);
+    }
+    let name = sec_algo_name(algorithm);
+    var opened: Option<List<Int>> = Option::None;
+    if name == "chacha20poly1305" {
+        opened = chacha20_poly1305_decrypt(&sec_list(key), &sec_list(nonce), &sec_list(ciphertext), &sec_list(aad));
+    } else if name == "xchacha20poly1305" {
+        opened = xchacha20_poly1305_decrypt(&sec_list(key), &sec_list(nonce), &sec_list(ciphertext), &sec_list(aad));
+    } else {
+        opened = aes_gcm_decrypt(&sec_list(key), &sec_list(nonce), &sec_list(ciphertext), &sec_list(aad));
+    }
+    match opened {
+        Some(bytes) => {
+            return Result::Ok(sec_bytes(&bytes));
+        },
+        None => {
+            return Result::Err(SecurityError::AuthenticationFailed);
+        },
+    };
+    return Result::Err(SecurityError::AuthenticationFailed);
+}
+
+// Catalog form: ChaCha20-Poly1305, no AAD.
+fn encrypt(data: &Bytes, key: &Bytes, nonce: &Bytes) -> Result<Bytes, SecurityError> {
+    return encrypt_aead(&"chacha20-poly1305", data, key, nonce, &bytes_empty());
+}
+
+fn decrypt(ciphertext: &Bytes, key: &Bytes, nonce: &Bytes) -> Result<Bytes, SecurityError> {
+    return decrypt_aead(&"chacha20-poly1305", ciphertext, key, nonce, &bytes_empty());
+}
+
+// Nonce-managed form: XChaCha20-Poly1305 with a fresh random
+// 24-byte nonce prepended to the output. The extended nonce
+// makes random nonces safe without a counter (collision
+// probability negligible at any realistic message count).
+fn seal(data: &Bytes, key: &Bytes, aad: &Bytes) -> Result<Bytes, SecurityError> {
+    let nonce = match randomBytes(24) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    match encrypt_aead(&"xchacha20-poly1305", data, key, &nonce, aad) {
+        Ok(sealed) => {
+            return Result::Ok(bytes_concat(&nonce, &sealed));
+        },
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    return Result::Err(SecurityError::InvalidInput("unreachable"));
+}
+
+fn open_sealed(sealed: &Bytes, key: &Bytes, aad: &Bytes) -> Result<Bytes, SecurityError> {
+    if sealed.data.len() < 24 + 16 {
+        return Result::Err(SecurityError::AuthenticationFailed);
+    }
+    let nonce = match bytes_slice(sealed, 0, 24) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            return Result::Err(SecurityError::InvalidInput("sealed input too short"));
+        },
+    };
+    let body = match bytes_slice(sealed, 24, sealed.data.len()) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            return Result::Err(SecurityError::InvalidInput("sealed input too short"));
+        },
+    };
+    return decrypt_aead(&"xchacha20-poly1305", &body, key, &nonce, aad);
+}
+
+// ---------- sign / verify (Ed25519 catalog form) ----------
+struct KeyPair {
+    private_key: Bytes,
+    public_key: Bytes,
+}
+
+fn ed25519_generate_keypair() -> Result<KeyPair, SecurityError> {
+    let seed = match randomBytes(32) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    match ed25519_public_key(&sec_list(&seed)) {
+        Some(public) => {
+            return Result::Ok(KeyPair { private_key: seed, public_key: sec_bytes(&public) });
+        },
+        None => {
+            return Result::Err(SecurityError::InvalidKey("key generation failed"));
+        },
+    };
+    return Result::Err(SecurityError::InvalidKey("unreachable"));
+}
+
+fn ed25519_public_from_seed(seed: &Bytes) -> Result<Bytes, SecurityError> {
+    if seed.data.len() != 32 {
+        return Result::Err(SecurityError::InvalidKey("ed25519 seed must be 32 bytes"));
+    }
+    match ed25519_public_key(&sec_list(seed)) {
+        Some(public) => {
+            return Result::Ok(sec_bytes(&public));
+        },
+        None => {
+            return Result::Err(SecurityError::InvalidKey("invalid ed25519 seed"));
+        },
+    };
+    return Result::Err(SecurityError::InvalidKey("unreachable"));
+}
+
+fn sign(data: &Bytes, private_key: &Bytes) -> Result<Bytes, SecurityError> {
+    if private_key.data.len() != 32 {
+        return Result::Err(SecurityError::InvalidKey("ed25519 private key (seed) must be 32 bytes"));
+    }
+    match ed25519_sign(&sec_list(private_key), &sec_list(data)) {
+        Some(signature) => {
+            return Result::Ok(sec_bytes(&signature));
+        },
+        None => {
+            return Result::Err(SecurityError::InvalidKey("invalid ed25519 private key"));
+        },
+    };
+    return Result::Err(SecurityError::InvalidKey("unreachable"));
+}
+
+fn verify(data: &Bytes, signature: &Bytes, public_key: &Bytes) -> Result<Bool, SecurityError> {
+    if public_key.data.len() != 32 {
+        return Result::Err(SecurityError::InvalidKey("ed25519 public key must be 32 bytes"));
+    }
+    if signature.data.len() != 64 {
+        return Result::Err(SecurityError::InvalidInput("ed25519 signature must be 64 bytes"));
+    }
+    return Result::Ok(ed25519_verify(&sec_list(public_key), &sec_list(data), &sec_list(signature)));
+}
+
+// ECDSA P-256 with SHA-256 and RFC 6979 deterministic
+// nonces. Private key 32 bytes (scalar), public key the
+// 65-byte uncompressed point, signature raw r || s (64
+// bytes). Low-s is enforced on signing (BIP-62 style) so
+// signatures are non-malleable; verification accepts both
+// s and n - s, as standard verifiers do.
+fn sign_ecdsa_p256(data: &Bytes, private_key: &Bytes) -> Result<Bytes, SecurityError> {
+    let scalar = match p256_private_from_bytes(&sec_list(private_key)) {
+        Some(value) => value,
+        None => {
+            return Result::Err(SecurityError::InvalidKey("p256 private key must be a scalar in 1..n-1"));
+        },
+    };
+    match ecdsa_p256_sha256_sign(&scalar, &sec_list(data)) {
+        Some(signature) => {
+            let order = crypto_p256_n();
+            var s_value = crypto_slice(&signature.s, 0, signature.s.len());
+            let half = crypto_bn_shr_bits(&order, 1);
+            if crypto_bn_cmp(&s_value, &half) > 0 {
+                s_value = crypto_bn_sub(&order, &s_value);
+            }
+            let r_bytes = match crypto_bn_to_bytes_be(&signature.r, 32) {
+                Some(bytes) => bytes,
+                None => {
+                    return Result::Err(SecurityError::InvalidKey("signature encoding failed"));
+                },
+            };
+            let s_bytes = match crypto_bn_to_bytes_be(&s_value, 32) {
+                Some(bytes) => bytes,
+                None => {
+                    return Result::Err(SecurityError::InvalidKey("signature encoding failed"));
+                },
+            };
+            return Result::Ok(sec_bytes(&crypto_concat(&r_bytes, &s_bytes)));
+        },
+        None => {
+            return Result::Err(SecurityError::InvalidKey("ecdsa signing failed"));
+        },
+    };
+    return Result::Err(SecurityError::InvalidKey("unreachable"));
+}
+
+fn verify_ecdsa_p256(data: &Bytes, signature: &Bytes, public_key: &Bytes) -> Result<Bool, SecurityError> {
+    if public_key.data.len() != 65 || public_key.data[0] != 4 {
+        return Result::Err(SecurityError::InvalidKey("p256 public key must be 65-byte uncompressed point"));
+    }
+    if signature.data.len() != 64 {
+        return Result::Err(SecurityError::InvalidInput("ecdsa signature must be 64 bytes (r || s)"));
+    }
+    let qx = crypto_bn_from_bytes_be(&crypto_slice(&sec_list(public_key), 1, 32));
+    let qy = crypto_bn_from_bytes_be(&crypto_slice(&sec_list(public_key), 33, 32));
+    if !p256_point_on_curve(&qx, &qy) {
+        return Result::Err(SecurityError::InvalidKey("p256 public key is not on the curve"));
+    }
+    let r = crypto_bn_from_bytes_be(&crypto_slice(&sec_list(signature), 0, 32));
+    let s = crypto_bn_from_bytes_be(&crypto_slice(&sec_list(signature), 32, 32));
+    return Result::Ok(ecdsa_p256_sha256_verify(&qx, &qy, &sec_list(data), &r, &s));
+}
+
+fn p256_generate_keypair() -> Result<KeyPair, SecurityError> {
+    var attempt = 0;
+    while attempt < 64 {
+        let candidate = match randomBytes(32) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        match p256_private_from_bytes(&sec_list(&candidate)) {
+            Some(scalar) => {
+                match p256_public_key(&scalar) {
+                    Some(public) => {
+                        return Result::Ok(KeyPair { private_key: candidate, public_key: sec_bytes(&public) });
+                    },
+                    None => {},
+                };
+            },
+            None => {},
+        };
+        attempt = attempt + 1;
+    }
+    return Result::Err(SecurityError::RandomUnavailable);
+}
+
+fn x25519_generate_keypair() -> Result<KeyPair, SecurityError> {
+    let private_key = match randomBytes(32) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    match x25519_public_key(&sec_list(&private_key)) {
+        Some(public) => {
+            return Result::Ok(KeyPair { private_key: private_key, public_key: sec_bytes(&public) });
+        },
+        None => {
+            return Result::Err(SecurityError::InvalidKey("key generation failed"));
+        },
+    };
+    return Result::Err(SecurityError::InvalidKey("unreachable"));
+}
+
+// Key agreement. The raw shared secret must be run through
+// a KDF (hkdf below) before use as a key; these return the
+// secret itself so the caller controls context binding.
+fn x25519_agree(private_key: &Bytes, peer_public: &Bytes) -> Result<Bytes, SecurityError> {
+    if private_key.data.len() != 32 || peer_public.data.len() != 32 {
+        return Result::Err(SecurityError::InvalidKey("x25519 keys must be 32 bytes"));
+    }
+    match x25519_shared(&sec_list(private_key), &sec_list(peer_public)) {
+        Some(secret) => {
+            return Result::Ok(sec_bytes(&secret));
+        },
+        None => {
+            return Result::Err(SecurityError::InvalidKey("peer public key is a small-order point"));
+        },
+    };
+    return Result::Err(SecurityError::InvalidKey("unreachable"));
+}
+
+fn p256_agree(private_key: &Bytes, peer_public: &Bytes) -> Result<Bytes, SecurityError> {
+    let scalar = match p256_private_from_bytes(&sec_list(private_key)) {
+        Some(value) => value,
+        None => {
+            return Result::Err(SecurityError::InvalidKey("p256 private key must be a scalar in 1..n-1"));
+        },
+    };
+    match p256_shared(&scalar, &sec_list(peer_public)) {
+        Some(secret) => {
+            return Result::Ok(sec_bytes(&secret));
+        },
+        None => {
+            return Result::Err(SecurityError::InvalidKey("peer public key is not a valid p256 point"));
+        },
+    };
+    return Result::Err(SecurityError::InvalidKey("unreachable"));
+}
+
+// ---------- key derivation ----------
+fn hkdf(ikm: &Bytes, salt: &Bytes, info: &Bytes, length: Int, algorithm: &String) -> Result<Bytes, SecurityError> {
+    let name = sec_algo_name(algorithm);
+    var hash_len = 0;
+    if name == "sha256" {
+        hash_len = 32;
+    } else if name == "sha384" {
+        hash_len = 48;
+    } else if name == "sha512" {
+        hash_len = 64;
+    } else {
+        return Result::Err(SecurityError::UnsupportedAlgorithm("hkdf algorithm must be sha256, sha384 or sha512"));
+    }
+    if length < 1 || length > 255 * hash_len {
+        return Result::Err(SecurityError::InvalidInput("hkdf length out of range"));
+    }
+    var effective_salt = sec_list(salt);
+    if effective_salt.len() == 0 {
+        effective_salt = crypto_zeros(hash_len);
+    }
+    let prk = match sec_hmac_list(&sec_list(ikm), &effective_salt, algorithm) {
+        Ok(digest) => digest,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    var out: List<Int> = [];
+    var previous: List<Int> = [];
+    var counter = 1;
+    while out.len() < length {
+        var input = crypto_concat(&previous, &sec_list(info));
+        input.push(counter);
+        previous = match sec_hmac_list(&input, &prk, algorithm) {
+            Ok(digest) => digest,
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        var k = 0;
+        while k < hash_len && out.len() < length {
+            out.push(previous[k]);
+            k = k + 1;
+        }
+        counter = counter + 1;
+    }
+    return Result::Ok(sec_bytes(&out));
+}
+
+fn pbkdf2(password: &Bytes, salt: &Bytes, iterations: Int, length: Int, algorithm: &String) -> Result<Bytes, SecurityError> {
+    let name = sec_algo_name(algorithm);
+    var hash_len = 0;
+    if name == "sha256" {
+        hash_len = 32;
+    } else if name == "sha512" {
+        hash_len = 64;
+    } else {
+        return Result::Err(SecurityError::UnsupportedAlgorithm("pbkdf2 algorithm must be sha256 or sha512"));
+    }
+    if iterations < 1 || iterations > 10000000 || length < 1 || length > 1048576 {
+        return Result::Err(SecurityError::InvalidInput("pbkdf2 parameters out of range"));
+    }
+    var out: List<Int> = [];
+    var block = 1;
+    while out.len() < length {
+        var first = sec_list(salt);
+        first.push(block >> 24 & 255);
+        first.push(block >> 16 & 255);
+        first.push(block >> 8 & 255);
+        first.push(block & 255);
+        var u = match sec_hmac_list(&first, &sec_list(password), algorithm) {
+            Ok(digest) => digest,
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        var t = crypto_slice(&u, 0, hash_len);
+        var round = 1;
+        while round < iterations {
+            u = match sec_hmac_list(&u, &sec_list(password), algorithm) {
+                Ok(digest) => digest,
+                Err(e) => {
+                    return Result::Err(e);
+                },
+            };
+            var k = 0;
+            while k < hash_len {
+                t[k] = t[k] ^ u[k];
+                k = k + 1;
+            }
+            round = round + 1;
+        }
+        var m = 0;
+        while m < hash_len && out.len() < length {
+            out.push(t[m]);
+            m = m + 1;
+        }
+        block = block + 1;
+    }
+    return Result::Ok(sec_bytes(&out));
+}
+
+// scrypt (RFC 7914): PBKDF2-HMAC-SHA256 around ROMix with
+// the Salsa20/8 core. Bounds keep a hostile parameter set
+// from exhausting memory: n a power of two in 2..1048576,
+// r and p in 1..32, and 128 * r * n (the ROMix table) at
+// most 256 MiB.
+fn sec_salsa_qr(x: &mut List<Int>, a: Int, b: Int, c: Int, d: Int) -> Unit {
+    // Salsa20 quarter round (RFC 7914 section 3); NOT the
+    // ChaCha quarter round -- the rotation amounts and the
+    // operand order differ.
+    x[b] = x[b] ^ crypto_rotl32(x[a] + x[d] & 4294967295, 7);
+    x[c] = x[c] ^ crypto_rotl32(x[b] + x[a] & 4294967295, 9);
+    x[d] = x[d] ^ crypto_rotl32(x[c] + x[b] & 4294967295, 13);
+    x[a] = x[a] ^ crypto_rotl32(x[d] + x[c] & 4294967295, 18);
+}
+
+fn sec_salsa208(block: &List<Int>) -> List<Int> {
+    var x: List<Int> = [];
+    var i = 0;
+    while i < 16 {
+        x.push(crypto_load32le(block, i * 4));
+        i = i + 1;
+    }
+    let original = crypto_slice(&x, 0, 16);
+    var round = 0;
+    while round < 4 {
+        // Column rounds then row rounds (Salsa20 quarter
+        // round indices, RFC 7914 section 3).
+        sec_salsa_qr(&mut x, 0, 4, 8, 12);
+        sec_salsa_qr(&mut x, 5, 9, 13, 1);
+        sec_salsa_qr(&mut x, 10, 14, 2, 6);
+        sec_salsa_qr(&mut x, 15, 3, 7, 11);
+        sec_salsa_qr(&mut x, 0, 1, 2, 3);
+        sec_salsa_qr(&mut x, 5, 6, 7, 4);
+        sec_salsa_qr(&mut x, 10, 11, 8, 9);
+        sec_salsa_qr(&mut x, 15, 12, 13, 14);
+        round = round + 1;
+    }
+    var out: List<Int> = [];
+    i = 0;
+    while i < 16 {
+        let word = x[i] + original[i] & 4294967295;
+        out.push(word & 255);
+        out.push(word >> 8 & 255);
+        out.push(word >> 16 & 255);
+        out.push(word >> 24 & 255);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sec_scrypt_block_mix(block: &List<Int>, r: Int) -> List<Int> {
+    var x = crypto_slice(block, (2 * r - 1) * 64, 64);
+    var y: List<Int> = [];
+    var i = 0;
+    while i < 2 * r {
+        var mixed: List<Int> = [];
+        var j = 0;
+        while j < 64 {
+            mixed.push(x[j] ^ block[i * 64 + j]);
+            j = j + 1;
+        }
+        x = sec_salsa208(&mixed);
+        var k = 0;
+        while k < 64 {
+            y.push(x[k]);
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    var out: List<Int> = [];
+    i = 0;
+    while i < r {
+        var k = 0;
+        while k < 64 {
+            out.push(y[2 * i * 64 + k]);
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < r {
+        var k = 0;
+        while k < 64 {
+            out.push(y[(2 * i + 1) * 64 + k]);
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn scrypt(password: &Bytes, salt: &Bytes, n: Int, r: Int, p: Int, length: Int) -> Result<Bytes, SecurityError> {
+    var power = 2;
+    var is_power = false;
+    while power <= 1048576 {
+        if power == n {
+            is_power = true;
+        }
+        power = power * 2;
+    }
+    if !is_power || r < 1 || r > 32 || p < 1 || p > 32 || length < 1 || length > 4096 || 128 * r * n > 268435456 || p > 1073741824 / (128 * r) {
+        return Result::Err(SecurityError::InvalidInput("scrypt parameters out of range"));
+    }
+    let initial = match pbkdf2(password, salt, 1, p * 128 * r, &"sha256") {
+        Ok(bytes) => sec_list(&bytes),
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    var mixed_all: List<Int> = [];
+    var chunk = 0;
+    while chunk < p {
+        var x = crypto_slice(&initial, chunk * 128 * r, 128 * r);
+        var table: List<Int> = [];
+        var i = 0;
+        while i < n {
+            var t = 0;
+            while t < x.len() {
+                table.push(x[t]);
+                t = t + 1;
+            }
+            x = sec_scrypt_block_mix(&x, r);
+            i = i + 1;
+        }
+        i = 0;
+        while i < n {
+            // Integerify: first 64 bits of the last 64-byte
+            // block, little-endian, modulo n (a power of
+            // two, so the low bits decide).
+            let at = (2 * r - 1) * 64;
+            var index = 0;
+            var byte = 7;
+            while byte >= 0 {
+                index = (index << 8 | x[at + byte]) % n;
+                byte = byte - 1;
+            }
+            var xored: List<Int> = [];
+            var j = 0;
+            while j < 128 * r {
+                xored.push(x[j] ^ table[index * 128 * r + j]);
+                j = j + 1;
+            }
+            x = sec_scrypt_block_mix(&xored, r);
+            i = i + 1;
+        }
+        var k = 0;
+        while k < x.len() {
+            mixed_all.push(x[k]);
+            k = k + 1;
+        }
+        chunk = chunk + 1;
+    }
+    return pbkdf2(password, &sec_bytes(&mixed_all), 1, length, &"sha256");
+}
+
+// Password hashing for login verification. Encoded forms:
+//   pbkdf2-sha256$<iterations>$<salt b64>$<hash b64>
+//   scrypt$<n>$<r>$<p>$<salt b64>$<hash b64>
+// Salt 16 random bytes, hash 32 bytes. Defaults follow
+// OWASP 2023: PBKDF2-HMAC-SHA256 600000 iterations, scrypt
+// n=131072 r=8 p=1 (128 MiB ROMix table; in YEV this takes
+// noticeably longer than in a native library -- measure on
+// the target before choosing). password_verify parses
+// strictly and caps parameters (iterations <= 10000000,
+// scrypt table <= 256 MiB via scrypt's own bounds) so a
+// hostile stored string cannot force unbounded work.
+fn sec_b64(bytes: &List<Int>) -> String {
+    return match base64_encode_bytes(bytes) {
+        Some(text) => text,
+        None => "",
+    };
+}
+
+fn password_hash(password: &Bytes) -> Result<String, SecurityError> {
+    return password_hash_pbkdf2(password, 600000);
+}
+
+fn password_hash_pbkdf2(password: &Bytes, iterations: Int) -> Result<String, SecurityError> {
+    if iterations < 1 || iterations > 10000000 {
+        return Result::Err(SecurityError::InvalidInput("iterations out of range"));
+    }
+    let salt = match randomBytes(16) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    match pbkdf2(password, &salt, iterations, 32, &"sha256") {
+        Ok(digest) => {
+            return Result::Ok("pbkdf2-sha256$" + to_string(iterations) + "$" + sec_b64(&sec_list(&salt)) + "$" + sec_b64(&sec_list(&digest)));
+        },
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    return Result::Err(SecurityError::InvalidInput("unreachable"));
+}
+
+fn password_hash_scrypt(password: &Bytes, n: Int, r: Int, p: Int) -> Result<String, SecurityError> {
+    let salt = match randomBytes(16) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    match scrypt(password, &salt, n, r, p, 32) {
+        Ok(digest) => {
+            return Result::Ok("scrypt$" + to_string(n) + "$" + to_string(r) + "$" + to_string(p) + "$" + sec_b64(&sec_list(&salt)) + "$" + sec_b64(&sec_list(&digest)));
+        },
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    return Result::Err(SecurityError::InvalidInput("unreachable"));
+}
+
+fn sec_split(text: &String, separator: Int) -> List<String> {
+    var parts: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= text.len() {
+        if i == text.len() || text.byte_at(i) == separator {
+            parts.push(text.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return parts;
+}
+
+fn sec_parse_uint(text: &String) -> Option<Int> {
+    if text.len() == 0 || text.len() > 10 {
+        return Option::None;
+    }
+    var value = 0;
+    var i = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b < 48 || b > 57 {
+            return Option::None;
+        }
+        value = value * 10 + (b - 48);
+        i = i + 1;
+    }
+    return Option::Some(value);
+}
+
+fn password_verify(password: &Bytes, encoded: &String) -> Result<Bool, SecurityError> {
+    if encoded.len() > 10 && encoded.slice(0, 10) == "$argon2id$" {
+        return sec_password_verify_argon2id(password, encoded);
+    }
+    let parts = sec_split(encoded, 36);
+    if parts.len() == 4 && parts[0] == "pbkdf2-sha256" {
+        let iterations = match sec_parse_uint(&parts[1]) {
+            Some(value) => value,
+            None => {
+                return Result::Err(SecurityError::InvalidInput("malformed password hash"));
+            },
+        };
+        if iterations < 1 || iterations > 10000000 {
+            return Result::Err(SecurityError::InvalidInput("password hash parameters out of range"));
+        }
+        let salt = match base64_decode_bytes(&parts[2]) {
+            Some(bytes) => bytes,
+            None => {
+                return Result::Err(SecurityError::InvalidInput("malformed password hash"));
+            },
+        };
+        let expected = match base64_decode_bytes(&parts[3]) {
+            Some(bytes) => bytes,
+            None => {
+                return Result::Err(SecurityError::InvalidInput("malformed password hash"));
+            },
+        };
+        if salt.len() < 8 || salt.len() > 64 || expected.len() < 16 || expected.len() > 64 {
+            return Result::Err(SecurityError::InvalidInput("malformed password hash"));
+        }
+        match pbkdf2(password, &sec_bytes(&salt), iterations, expected.len(), &"sha256") {
+            Ok(digest) => {
+                return Result::Ok(secureCompare(&digest, &sec_bytes(&expected)));
+            },
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+    }
+    if parts.len() == 6 && parts[0] == "scrypt" {
+        let n = match sec_parse_uint(&parts[1]) {
+            Some(value) => value,
+            None => {
+                return Result::Err(SecurityError::InvalidInput("malformed password hash"));
+            },
+        };
+        let r = match sec_parse_uint(&parts[2]) {
+            Some(value) => value,
+            None => {
+                return Result::Err(SecurityError::InvalidInput("malformed password hash"));
+            },
+        };
+        let p = match sec_parse_uint(&parts[3]) {
+            Some(value) => value,
+            None => {
+                return Result::Err(SecurityError::InvalidInput("malformed password hash"));
+            },
+        };
+        let salt = match base64_decode_bytes(&parts[4]) {
+            Some(bytes) => bytes,
+            None => {
+                return Result::Err(SecurityError::InvalidInput("malformed password hash"));
+            },
+        };
+        let expected = match base64_decode_bytes(&parts[5]) {
+            Some(bytes) => bytes,
+            None => {
+                return Result::Err(SecurityError::InvalidInput("malformed password hash"));
+            },
+        };
+        if salt.len() < 8 || salt.len() > 64 || expected.len() < 16 || expected.len() > 64 {
+            return Result::Err(SecurityError::InvalidInput("malformed password hash"));
+        }
+        match scrypt(password, &sec_bytes(&salt), n, r, p, expected.len()) {
+            Ok(digest) => {
+                return Result::Ok(secureCompare(&digest, &sec_bytes(&expected)));
+            },
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+    }
+    return Result::Err(SecurityError::InvalidInput("unrecognized password hash format"));
+}
+
+// ---------- secureStore (encrypted file store) ----------
+// Format v1: "YEVSEC1\n" || salt(16) || iterations(u32be) ||
+// nonce(12) || ChaCha20-Poly1305(serialized entries) with
+// the 40-byte header as AAD. Serialized entries: count(u32be)
+// then per entry key_len(u32be) || key || value_len(u32be)
+// || value. Every mutation re-encrypts with a fresh nonce
+// and atomically replaces the file at mode 0600.
+struct SecureStore {
+    path: String,
+    key: List<Int>,
+    salt: List<Int>,
+    iterations: Int,
+    keys: List<String>,
+    values: List<Bytes>,
+    locked: Bool,
+}
+
+fn sec_store_magic() -> List<Int> {
+    return [89, 69, 86, 83, 69, 67, 49, 10];
+}
+
+fn sec_u32be(value: Int) -> List<Int> {
+    return [value >> 24 & 255, value >> 16 & 255, value >> 8 & 255, value & 255];
+}
+
+fn sec_read_u32be(bytes: &List<Int>, at: Int) -> Int {
+    return bytes[at] << 24 | bytes[at + 1] << 16 | bytes[at + 2] << 8 | bytes[at + 3];
+}
+
+fn sec_io_error(error: &IoError) -> SecurityError {
+    return SecurityError::Io(io_error_kind(error) + ": " + io_error_message(error));
+}
+
+fn sec_store_serialize(store: &SecureStore) -> List<Int> {
+    var out = sec_u32be(store.keys.len());
+    var i = 0;
+    while i < store.keys.len() {
+        var key_bytes: List<Int> = [];
+        var j = 0;
+        while j < store.keys[i].len() {
+            key_bytes.push(store.keys[i].byte_at(j));
+            j = j + 1;
+        }
+        out = crypto_concat(&out, &sec_u32be(key_bytes.len()));
+        out = crypto_concat(&out, &key_bytes);
+        let value = sec_list(&store.values[i]);
+        out = crypto_concat(&out, &sec_u32be(value.len()));
+        out = crypto_concat(&out, &value);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sec_store_parent(path: &String) -> String {
+    var last = -1;
+    var i = 0;
+    while i < path.len() {
+        if path.byte_at(i) == 47 {
+            last = i;
+        }
+        i = i + 1;
+    }
+    if last < 0 {
+        return ".";
+    }
+    if last == 0 {
+        return "/";
+    }
+    return path.slice(0, last);
+}
+
+fn sec_store_save(store: &SecureStore) -> Result<(), SecurityError> {
+    let nonce = match randomBytes(12) {
+        Ok(bytes) => sec_list(&bytes),
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    var header = sec_store_magic();
+    header = crypto_concat(&header, &store.salt);
+    header = crypto_concat(&header, &sec_u32be(store.iterations));
+    header = crypto_concat(&header, &nonce);
+    let plaintext = sec_store_serialize(store);
+    let sealed = match chacha20_poly1305_encrypt(&store.key, &nonce, &plaintext, &header) {
+        Some(bytes) => bytes,
+        None => {
+            return Result::Err(SecurityError::InvalidInput("store encryption failed"));
+        },
+    };
+    let contents = sec_bytes(&crypto_concat(&header, &sealed));
+    let suffix = match randomBytes(8) {
+        Ok(bytes) => crypto_hex(&sec_list(&bytes)),
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    let tmp_path = store.path.slice(0, store.path.len()) + ".tmp-" + suffix;
+    let tmp = path_new(&tmp_path);
+    match writeBytes(&tmp, &contents) {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(sec_io_error(&e));
+        },
+    };
+    match set_permissions(&tmp, 384) {
+        Ok(u) => {},
+        Err(e) => {
+            let ignored = delete(&tmp);
+            return Result::Err(sec_io_error(&e));
+        },
+    };
+    if !fsync_file(&tmp_path) {
+        let ignored = delete(&tmp);
+        return Result::Err(SecurityError::Io("fsync of store temp file failed"));
+    }
+    let target = path_new(&store.path);
+    match move(&tmp, &target) {
+        Ok(u) => {},
+        Err(e) => {
+            let ignored = delete(&tmp);
+            return Result::Err(sec_io_error(&e));
+        },
+    };
+    match set_permissions(&target, 384) {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(sec_io_error(&e));
+        },
+    };
+    if !fsync_dir(&sec_store_parent(&store.path)) {
+        return Result::Err(SecurityError::Io("fsync of store directory failed"));
+    }
+    return Result::Ok(());
+}
+
+fn sec_store_derive(password: &Bytes, salt: &List<Int>, iterations: Int) -> Result<List<Int>, SecurityError> {
+    match pbkdf2(password, &sec_bytes(salt), iterations, 32, &"sha256") {
+        Ok(digest) => {
+            return Result::Ok(sec_list(&digest));
+        },
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    return Result::Err(SecurityError::InvalidInput("unreachable"));
+}
+
+fn secure_store_create_with_iterations(path: &String, password: &Bytes, iterations: Int) -> Result<SecureStore, SecurityError> {
+    if iterations < 1 || iterations > 10000000 {
+        return Result::Err(SecurityError::InvalidInput("iterations out of range"));
+    }
+    if password.data.len() == 0 {
+        return Result::Err(SecurityError::InvalidInput("password must not be empty"));
+    }
+    if exists(&path_new(path)) {
+        return Result::Err(SecurityError::Io("AlreadyExists: " + path.slice(0, path.len())));
+    }
+    let salt = match randomBytes(16) {
+        Ok(bytes) => sec_list(&bytes),
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    let key = match sec_store_derive(password, &salt, iterations) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    let store = SecureStore { path: path.slice(0, path.len()), key: key, salt: salt, iterations: iterations, keys: [], values: [], locked: false };
+    match sec_store_save(&store) {
+        Ok(u) => {
+            return Result::Ok(store);
+        },
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    return Result::Err(SecurityError::Io("unreachable"));
+}
+
+fn secure_store_create(path: &String, password: &Bytes) -> Result<SecureStore, SecurityError> {
+    return secure_store_create_with_iterations(path, password, 600000);
+}
+
+fn secure_store_open(path: &String, password: &Bytes) -> Result<SecureStore, SecurityError> {
+    let raw = match readBytes(&path_new(path)) {
+        Ok(bytes) => sec_list(&bytes),
+        Err(e) => {
+            return Result::Err(sec_io_error(&e));
+        },
+    };
+    if raw.len() < 40 + 16 || raw.len() > 67108864 {
+        return Result::Err(SecurityError::StoreCorrupted("store file has an invalid size"));
+    }
+    if !crypto_ct_equal(&crypto_slice(&raw, 0, 8), &sec_store_magic()) {
+        return Result::Err(SecurityError::StoreCorrupted("store file has an unrecognized format"));
+    }
+    let salt = crypto_slice(&raw, 8, 16);
+    let iterations = sec_read_u32be(&raw, 24);
+    if iterations < 1 || iterations > 10000000 {
+        return Result::Err(SecurityError::StoreCorrupted("store file has invalid kdf parameters"));
+    }
+    let nonce = crypto_slice(&raw, 28, 12);
+    let header = crypto_slice(&raw, 0, 40);
+    let body = crypto_slice(&raw, 40, raw.len() - 40);
+    let key = match sec_store_derive(password, &salt, iterations) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    let plaintext = match chacha20_poly1305_decrypt(&key, &nonce, &body, &header) {
+        Some(bytes) => bytes,
+        None => {
+            return Result::Err(SecurityError::AuthenticationFailed);
+        },
+    };
+    if plaintext.len() < 4 {
+        return Result::Err(SecurityError::StoreCorrupted("store contents are malformed"));
+    }
+    let count = sec_read_u32be(&plaintext, 0);
+    if count > 10000 {
+        return Result::Err(SecurityError::StoreCorrupted("store contents are malformed"));
+    }
+    var keys: List<String> = [];
+    var values: List<Bytes> = [];
+    var pos = 4;
+    var i = 0;
+    while i < count {
+        if pos + 4 > plaintext.len() {
+            return Result::Err(SecurityError::StoreCorrupted("store contents are malformed"));
+        }
+        let key_len = sec_read_u32be(&plaintext, pos);
+        pos = pos + 4;
+        if key_len < 1 || key_len > 1024 || pos + key_len + 4 > plaintext.len() {
+            return Result::Err(SecurityError::StoreCorrupted("store contents are malformed"));
+        }
+        let key_text = sec_text(&crypto_slice(&plaintext, pos, key_len));
+        pos = pos + key_len;
+        let value_len = sec_read_u32be(&plaintext, pos);
+        pos = pos + 4;
+        if value_len > 1048576 || pos + value_len > plaintext.len() {
+            return Result::Err(SecurityError::StoreCorrupted("store contents are malformed"));
+        }
+        let value = sec_bytes(&crypto_slice(&plaintext, pos, value_len));
+        pos = pos + value_len;
+        var duplicate = false;
+        var j = 0;
+        while j < keys.len() {
+            if keys[j] == key_text {
+                duplicate = true;
+            }
+            j = j + 1;
+        }
+        if duplicate {
+            return Result::Err(SecurityError::StoreCorrupted("store contents contain a duplicate key"));
+        }
+        keys.push(key_text);
+        values.push(value);
+        i = i + 1;
+    }
+    if pos != plaintext.len() {
+        return Result::Err(SecurityError::StoreCorrupted("store contents are malformed"));
+    }
+    return Result::Ok(SecureStore { path: path.slice(0, path.len()), key: key, salt: salt, iterations: iterations, keys: keys, values: values, locked: false });
+}
+
+fn sec_clone_keys(store: &SecureStore) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < store.keys.len() {
+        out.push(store.keys[i].slice(0, store.keys[i].len()));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sec_clone_values(store: &SecureStore) -> List<Bytes> {
+    var out: List<Bytes> = [];
+    var i = 0;
+    while i < store.values.len() {
+        out.push(sec_bytes(&sec_list(&store.values[i])));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sec_store_index(store: &SecureStore, key: &String) -> Int {
+    var i = 0;
+    while i < store.keys.len() {
+        if store.keys[i] == key.slice(0, key.len()) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn secureStore_put(store: &mut SecureStore, key: &String, value: &Bytes) -> Result<(), SecurityError> {
+    if store.locked {
+        return Result::Err(SecurityError::Locked);
+    }
+    if key.len() < 1 || key.len() > 1024 {
+        return Result::Err(SecurityError::InvalidInput("store key length out of range"));
+    }
+    if value.data.len() > 1048576 {
+        return Result::Err(SecurityError::InvalidInput("store value too large"));
+    }
+    let index = sec_store_index(store, key);
+    if index < 0 && store.keys.len() >= 10000 {
+        return Result::Err(SecurityError::InvalidInput("store entry limit reached"));
+    }
+    let old_keys = sec_clone_keys(store);
+    let old_values = sec_clone_values(store);
+    if index >= 0 {
+        store.values[index] = sec_bytes(&sec_list(value));
+    } else {
+        store.keys.push(key.slice(0, key.len()));
+        store.values.push(sec_bytes(&sec_list(value)));
+    }
+    match sec_store_save(store) {
+        Ok(u) => {
+            return Result::Ok(());
+        },
+        Err(e) => {
+            store.keys = old_keys;
+            store.values = old_values;
+            return Result::Err(e);
+        },
+    };
+    return Result::Err(SecurityError::Io("unreachable"));
+}
+
+fn secureStore_get(store: &SecureStore, key: &String) -> Result<Option<Bytes>, SecurityError> {
+    if store.locked {
+        return Result::Err(SecurityError::Locked);
+    }
+    let index = sec_store_index(store, key);
+    if index < 0 {
+        return Result::Ok(Option::None);
+    }
+    return Result::Ok(Option::Some(sec_bytes(&sec_list(&store.values[index]))));
+}
+
+fn secureStore_delete(store: &mut SecureStore, key: &String) -> Result<Bool, SecurityError> {
+    if store.locked {
+        return Result::Err(SecurityError::Locked);
+    }
+    let index = sec_store_index(store, key);
+    if index < 0 {
+        return Result::Ok(false);
+    }
+    let old_keys = sec_clone_keys(store);
+    let old_values = sec_clone_values(store);
+    var keys: List<String> = [];
+    var values: List<Bytes> = [];
+    var i = 0;
+    while i < store.keys.len() {
+        if i != index {
+            keys.push(store.keys[i].slice(0, store.keys[i].len()));
+            values.push(sec_bytes(&sec_list(&store.values[i])));
+        }
+        i = i + 1;
+    }
+    store.keys = keys;
+    store.values = values;
+    match sec_store_save(store) {
+        Ok(u) => {
+            return Result::Ok(true);
+        },
+        Err(e) => {
+            store.keys = old_keys;
+            store.values = old_values;
+            return Result::Err(e);
+        },
+    };
+    return Result::Err(SecurityError::Io("unreachable"));
+}
+
+fn secureStore_keys(store: &SecureStore) -> Result<List<String>, SecurityError> {
+    if store.locked {
+        return Result::Err(SecurityError::Locked);
+    }
+    var out: List<String> = [];
+    var i = 0;
+    while i < store.keys.len() {
+        out.push(store.keys[i].slice(0, store.keys[i].len()));
+        i = i + 1;
+    }
+    return Result::Ok(out);
+}
+
+fn secure_store_change_password(store: &mut SecureStore, new_password: &Bytes, iterations: Int) -> Result<(), SecurityError> {
+    if store.locked {
+        return Result::Err(SecurityError::Locked);
+    }
+    if iterations < 1 || iterations > 10000000 {
+        return Result::Err(SecurityError::InvalidInput("iterations out of range"));
+    }
+    if new_password.data.len() == 0 {
+        return Result::Err(SecurityError::InvalidInput("password must not be empty"));
+    }
+    let salt = match randomBytes(16) {
+        Ok(bytes) => sec_list(&bytes),
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    let key = match sec_store_derive(new_password, &salt, iterations) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    let old_key = crypto_slice(&store.key, 0, store.key.len());
+    let old_salt = crypto_slice(&store.salt, 0, store.salt.len());
+    let old_iterations = store.iterations;
+    store.key = key;
+    store.salt = salt;
+    store.iterations = iterations;
+    match sec_store_save(store) {
+        Ok(u) => {
+            return Result::Ok(());
+        },
+        Err(e) => {
+            store.key = old_key;
+            store.salt = old_salt;
+            store.iterations = old_iterations;
+            return Result::Err(e);
+        },
+    };
+    return Result::Err(SecurityError::Io("unreachable"));
+}
+
+// Lock: drop access and overwrite the derived key, salt and
+// entry values held by this handle. Best-effort only (the
+// runtime may hold copies); the file stays encrypted.
+fn secure_store_lock(store: &mut SecureStore) -> Unit {
+    var i = 0;
+    while i < store.key.len() {
+        store.key[i] = 0;
+        i = i + 1;
+    }
+    i = 0;
+    while i < store.salt.len() {
+        store.salt[i] = 0;
+        i = i + 1;
+    }
+    i = 0;
+    while i < store.values.len() {
+        var j = 0;
+        while j < store.values[i].data.len() {
+            store.values[i].data[j] = 0;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    store.keys = [];
+    store.values = [];
+    store.locked = true;
+}
+
+// ---------- Argon2id (RFC 9106) ----------
+// Memory-hard password KDF, the libsodium/OWASP first
+// choice. Version 0x13, type 2 (id): data-independent
+// addressing for the first half of the first pass,
+// data-dependent afterwards. Bounds: lanes 1..16, passes
+// 1..10, memory 8..262144 KiB and at least 8 KiB per lane,
+// salt 8..64 bytes, output 16..64 bytes. Memory is held as
+// 128-word blocks in one flat list; at the OWASP parameters
+// (m=19456 KiB, t=2, p=1) this is noticeably slower than a
+// native library -- measure on the target.
+fn sec_le32(value: Int) -> List<Int> {
+    return [value & 255, value >> 8 & 255, value >> 16 & 255, value >> 24 & 255];
+}
+
+fn sec_blake2b(data: &List<Int>, out_len: Int) -> List<Int> {
+    let no_key: List<Int> = [];
+    return match blake2b_digest_bytes(data, &no_key, out_len) {
+        Some(digest) => digest,
+        None => [],
+    };
+}
+
+// Variable-length hash H' (RFC 9106 section 3.2.2).
+fn sec_argon2_hprime(data: &List<Int>, out_len: Int) -> List<Int> {
+    let input = crypto_concat(&sec_le32(out_len), data);
+    if out_len <= 64 {
+        return sec_blake2b(&input, out_len);
+    }
+    var out: List<Int> = [];
+    var v = sec_blake2b(&input, 64);
+    var i = 0;
+    while i < 32 {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    while out.len() + 64 < out_len {
+        v = sec_blake2b(&v, 64);
+        i = 0;
+        while i < 32 {
+            out.push(v[i]);
+            i = i + 1;
+        }
+    }
+    let last = sec_blake2b(&v, out_len - out.len());
+    i = 0;
+    while i < last.len() {
+        out.push(last[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sec_argon2_f(a: Int, b: Int) -> Int {
+    // a + b + 2 * trunc32(a) * trunc32(b), wrapping.
+    let product = hash_mul64_low(a & 4294967295, b & 4294967295);
+    return hash_add64(hash_add64(a, b), hash_add64(product, product));
+}
+
+fn sec_argon2_g(v: &mut List<Int>, a: Int, b: Int, c: Int, d: Int) -> Unit {
+    v[a] = sec_argon2_f(v[a], v[b]);
+    v[d] = hash_rotr64(v[d] ^ v[a], 32);
+    v[c] = sec_argon2_f(v[c], v[d]);
+    v[b] = hash_rotr64(v[b] ^ v[c], 24);
+    v[a] = sec_argon2_f(v[a], v[b]);
+    v[d] = hash_rotr64(v[d] ^ v[a], 16);
+    v[c] = sec_argon2_f(v[c], v[d]);
+    v[b] = hash_rotr64(v[b] ^ v[c], 63);
+}
+
+fn sec_argon2_round(v: &mut List<Int>) -> Unit {
+    // Blake2 round P on 16 words, without message words.
+    sec_argon2_g(v, 0, 4, 8, 12);
+    sec_argon2_g(v, 1, 5, 9, 13);
+    sec_argon2_g(v, 2, 6, 10, 14);
+    sec_argon2_g(v, 3, 7, 11, 15);
+    sec_argon2_g(v, 0, 5, 10, 15);
+    sec_argon2_g(v, 1, 6, 11, 12);
+    sec_argon2_g(v, 2, 7, 8, 13);
+    sec_argon2_g(v, 3, 4, 9, 14);
+}
+
+// Compression G over 128-word blocks held in the flat memory
+// at word offsets x_at and y_at; result written to out
+// (128 words), optionally XORed with the block at xor_at
+// (later passes, version 0x13).
+fn sec_argon2_compress(memory: &List<Int>, x_at: Int, y_at: Int, xor_at: Int) -> List<Int> {
+    var r: List<Int> = [];
+    var i = 0;
+    while i < 128 {
+        r.push(memory[x_at + i] ^ memory[y_at + i]);
+        i = i + 1;
+    }
+    var z = crypto_slice(&r, 0, 128);
+    // Rows of the 8x8 register matrix.
+    var row = 0;
+    while row < 8 {
+        var v: List<Int> = [];
+        i = 0;
+        while i < 16 {
+            v.push(z[row * 16 + i]);
+            i = i + 1;
+        }
+        sec_argon2_round(&mut v);
+        i = 0;
+        while i < 16 {
+            z[row * 16 + i] = v[i];
+            i = i + 1;
+        }
+        row = row + 1;
+    }
+    // Columns.
+    var col = 0;
+    while col < 8 {
+        var v: List<Int> = [];
+        i = 0;
+        while i < 8 {
+            v.push(z[i * 16 + col * 2]);
+            v.push(z[i * 16 + col * 2 + 1]);
+            i = i + 1;
+        }
+        sec_argon2_round(&mut v);
+        i = 0;
+        while i < 8 {
+            z[i * 16 + col * 2] = v[i * 2];
+            z[i * 16 + col * 2 + 1] = v[i * 2 + 1];
+            i = i + 1;
+        }
+        col = col + 1;
+    }
+    var out: List<Int> = [];
+    i = 0;
+    while i < 128 {
+        var word = z[i] ^ r[i];
+        if xor_at >= 0 {
+            word = word ^ memory[xor_at + i];
+        }
+        out.push(word);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sec_bytes_to_words(bytes: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < bytes.len() / 8 {
+        var word = 0;
+        var k = 7;
+        while k >= 0 {
+            word = word << 8 | bytes[i * 8 + k];
+            k = k - 1;
+        }
+        out.push(word);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sec_words_to_bytes(words: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < words.len() {
+        var k = 0;
+        while k < 8 {
+            out.push(words[i] >> k * 8 & 255);
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn argon2id(password: &Bytes, salt: &Bytes, memory_kib: Int, passes: Int, lanes: Int, length: Int) -> Result<Bytes, SecurityError> {
+    if lanes < 1 || lanes > 16 || passes < 1 || passes > 10 || memory_kib < 8 * lanes || memory_kib > 262144 || salt.data.len() < 8 || salt.data.len() > 64 || length < 16 || length > 64 {
+        return Result::Err(SecurityError::InvalidInput("argon2id parameters out of range"));
+    }
+    let segment_length = memory_kib / (lanes * 4);
+    let lane_length = segment_length * 4;
+    let block_count = lane_length * lanes;
+    // H0 (64 bytes).
+    var h0_input: List<Int> = [];
+    h0_input = crypto_concat(&h0_input, &sec_le32(lanes));
+    h0_input = crypto_concat(&h0_input, &sec_le32(length));
+    h0_input = crypto_concat(&h0_input, &sec_le32(memory_kib));
+    h0_input = crypto_concat(&h0_input, &sec_le32(passes));
+    h0_input = crypto_concat(&h0_input, &sec_le32(19));
+    h0_input = crypto_concat(&h0_input, &sec_le32(2));
+    h0_input = crypto_concat(&h0_input, &sec_le32(password.data.len()));
+    h0_input = crypto_concat(&h0_input, &sec_list(password));
+    h0_input = crypto_concat(&h0_input, &sec_le32(salt.data.len()));
+    h0_input = crypto_concat(&h0_input, &sec_list(salt));
+    h0_input = crypto_concat(&h0_input, &sec_le32(0));
+    h0_input = crypto_concat(&h0_input, &sec_le32(0));
+    let h0 = sec_blake2b(&h0_input, 64);
+    var memory = crypto_zeros(block_count * 128);
+    // First two blocks of each lane.
+    var lane = 0;
+    while lane < lanes {
+        var block_index = 0;
+        while block_index < 2 {
+            var input = crypto_concat(&h0, &sec_le32(block_index));
+            input = crypto_concat(&input, &sec_le32(lane));
+            let words = sec_bytes_to_words(&sec_argon2_hprime(&input, 1024));
+            let at = (lane * lane_length + block_index) * 128;
+            var i = 0;
+            while i < 128 {
+                memory[at + i] = words[i];
+                i = i + 1;
+            }
+            block_index = block_index + 1;
+        }
+        lane = lane + 1;
+    }
+    var pass = 0;
+    while pass < passes {
+        var slice = 0;
+        while slice < 4 {
+            lane = 0;
+            while lane < lanes {
+                let data_independent = pass == 0 && slice < 2;
+                var input_block = crypto_zeros(128);
+                var address_block = crypto_zeros(128);
+                var zero_block = crypto_zeros(128);
+                if data_independent {
+                    input_block[0] = pass;
+                    input_block[1] = lane;
+                    input_block[2] = slice;
+                    input_block[3] = block_count;
+                    input_block[4] = passes;
+                    input_block[5] = 2;
+                }
+                var starting_index = 0;
+                if pass == 0 && slice == 0 {
+                    starting_index = 2;
+                    if data_independent {
+                        input_block[6] = input_block[6] + 1;
+                        let tmp = sec_argon2_compress_words(&zero_block, &input_block);
+                        address_block = sec_argon2_compress_words(&zero_block, &tmp);
+                    }
+                }
+                var index = starting_index;
+                while index < segment_length {
+                    let curr = slice * segment_length + index;
+                    var prev = curr - 1;
+                    if prev < 0 {
+                        prev = lane_length - 1;
+                    }
+                    var pseudo = 0;
+                    if data_independent {
+                        if index % 128 == 0 {
+                            input_block[6] = input_block[6] + 1;
+                            let tmp = sec_argon2_compress_words(&zero_block, &input_block);
+                            address_block = sec_argon2_compress_words(&zero_block, &tmp);
+                        }
+                        pseudo = address_block[index % 128];
+                    } else {
+                        pseudo = memory[(lane * lane_length + prev) * 128];
+                    }
+                    let j1 = pseudo & 4294967295;
+                    let j2 = pseudo >> 32 & 4294967295;
+                    var ref_lane = j2 % lanes;
+                    if pass == 0 && slice == 0 {
+                        ref_lane = lane;
+                    }
+                    var reference_area = 0;
+                    if pass == 0 {
+                        if slice == 0 {
+                            reference_area = index - 1;
+                        } else if ref_lane == lane {
+                            reference_area = slice * segment_length + index - 1;
+                        } else {
+                            reference_area = slice * segment_length;
+                            if index == 0 {
+                                reference_area = reference_area - 1;
+                            }
+                        }
+                    } else if ref_lane == lane {
+                        reference_area = lane_length - segment_length + index - 1;
+                    } else {
+                        reference_area = lane_length - segment_length;
+                        if index == 0 {
+                            reference_area = reference_area - 1;
+                        }
+                    }
+                    var relative = hash_mul64_low(j1, j1) >> 32 & 4294967295;
+                    relative = reference_area - 1 - (reference_area * relative >> 32);
+                    var start_position = 0;
+                    if pass != 0 {
+                        if slice == 3 {
+                            start_position = 0;
+                        } else {
+                            start_position = (slice + 1) * segment_length;
+                        }
+                    }
+                    let ref_index = (start_position + relative) % lane_length;
+                    let prev_at = (lane * lane_length + prev) * 128;
+                    let ref_at = (ref_lane * lane_length + ref_index) * 128;
+                    let curr_at = (lane * lane_length + curr) * 128;
+                    var xor_at = -1;
+                    if pass != 0 {
+                        xor_at = curr_at;
+                    }
+                    let new_block = sec_argon2_compress(&memory, prev_at, ref_at, xor_at);
+                    var i = 0;
+                    while i < 128 {
+                        memory[curr_at + i] = new_block[i];
+                        i = i + 1;
+                    }
+                    index = index + 1;
+                }
+                lane = lane + 1;
+            }
+            slice = slice + 1;
+        }
+        pass = pass + 1;
+    }
+    var final_words: List<Int> = [];
+    var i = 0;
+    while i < 128 {
+        final_words.push(memory[(lane_length - 1) * 128 + i]);
+        i = i + 1;
+    }
+    lane = 1;
+    while lane < lanes {
+        let at = (lane * lane_length + lane_length - 1) * 128;
+        i = 0;
+        while i < 128 {
+            final_words[i] = final_words[i] ^ memory[at + i];
+            i = i + 1;
+        }
+        lane = lane + 1;
+    }
+    return Result::Ok(sec_bytes(&sec_argon2_hprime(&sec_words_to_bytes(&final_words), length)));
+}
+
+// Compression G on two standalone 128-word blocks (address
+// block generation), via a two-block scratch memory.
+fn sec_argon2_compress_words(x: &List<Int>, y: &List<Int>) -> List<Int> {
+    var scratch: List<Int> = [];
+    var i = 0;
+    while i < 128 {
+        scratch.push(x[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 128 {
+        scratch.push(y[i]);
+        i = i + 1;
+    }
+    return sec_argon2_compress(&scratch, 0, 128, -1);
+}
+
+// Argon2id password hashing in PHC string format:
+//   $argon2id$v=19$m=<KiB>,t=<passes>,p=<lanes>$<salt>$<hash>
+// with unpadded base64, interoperable with libsodium's
+// crypto_pwhash_str and the reference implementation.
+// OWASP 2023 parameters are m=19456, t=2, p=1 (measured
+// about 10 s and 64 MiB RSS on the closure VM; PBKDF2 at
+// 600000 iterations is slower still in YEV, so choose per
+// deployment and measure).
+fn sec_b64_nopad(bytes: &List<Int>) -> String {
+    let text = sec_b64(bytes);
+    var end = text.len();
+    while end > 0 && text.byte_at(end - 1) == 61 {
+        end = end - 1;
+    }
+    return text.slice(0, end);
+}
+
+fn sec_b64_nopad_decode(text: &String) -> Option<List<Int>> {
+    if text.len() == 0 || text.len() % 4 == 1 {
+        return Option::None;
+    }
+    var i = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        let ok = b >= 65 && b <= 90 || b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 43 || b == 47;
+        if !ok {
+            return Option::None;
+        }
+        i = i + 1;
+    }
+    var padded = text.slice(0, text.len());
+    while padded.len() % 4 != 0 {
+        padded += "=";
+    }
+    return base64_decode_bytes(&padded);
+}
+
+fn password_hash_argon2id(password: &Bytes, memory_kib: Int, passes: Int, lanes: Int) -> Result<String, SecurityError> {
+    let salt = match randomBytes(16) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    match argon2id(password, &salt, memory_kib, passes, lanes, 32) {
+        Ok(digest) => {
+            return Result::Ok("$argon2id$v=19$m=" + to_string(memory_kib) + ",t=" + to_string(passes) + ",p=" + to_string(lanes) + "$" + sec_b64_nopad(&sec_list(&salt)) + "$" + sec_b64_nopad(&sec_list(&digest)));
+        },
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    return Result::Err(SecurityError::InvalidInput("unreachable"));
+}
+
+fn sec_parse_phc_params(text: &String) -> Option<List<Int>> {
+    // "m=<n>,t=<n>,p=<n>" in exactly that order.
+    let parts = sec_split(text, 44);
+    if parts.len() != 3 {
+        return Option::None;
+    }
+    var out: List<Int> = [];
+    let prefixes: List<String> = ["m=", "t=", "p="];
+    var i = 0;
+    while i < 3 {
+        let part = parts[i].slice(0, parts[i].len());
+        if part.len() < 3 || part.slice(0, 2) != prefixes[i].slice(0, 2) {
+            return Option::None;
+        }
+        match sec_parse_uint(&part.slice(2, part.len())) {
+            Some(value) => {
+                out.push(value);
+            },
+            None => {
+                return Option::None;
+            },
+        };
+        i = i + 1;
+    }
+    return Option::Some(out);
+}
+
+fn sec_password_verify_argon2id(password: &Bytes, encoded: &String) -> Result<Bool, SecurityError> {
+    let parts = sec_split(encoded, 36);
+    if parts.len() != 6 || parts[0].len() != 0 || parts[1] != "argon2id" || parts[2] != "v=19" {
+        return Result::Err(SecurityError::InvalidInput("unrecognized password hash format"));
+    }
+    let params = match sec_parse_phc_params(&parts[3]) {
+        Some(values) => values,
+        None => {
+            return Result::Err(SecurityError::InvalidInput("malformed password hash"));
+        },
+    };
+    // Work cap: a hostile stored string must not force
+    // unbounded computation (memory x passes).
+    if params[0] > 262144 || params[1] > 10 || params[2] > 16 || params[0] * params[1] > 524288 {
+        return Result::Err(SecurityError::InvalidInput("password hash parameters out of range"));
+    }
+    let salt = match sec_b64_nopad_decode(&parts[4]) {
+        Some(bytes) => bytes,
+        None => {
+            return Result::Err(SecurityError::InvalidInput("malformed password hash"));
+        },
+    };
+    let expected = match sec_b64_nopad_decode(&parts[5]) {
+        Some(bytes) => bytes,
+        None => {
+            return Result::Err(SecurityError::InvalidInput("malformed password hash"));
+        },
+    };
+    if salt.len() < 8 || salt.len() > 64 || expected.len() < 16 || expected.len() > 64 {
+        return Result::Err(SecurityError::InvalidInput("malformed password hash"));
+    }
+    match argon2id(password, &sec_bytes(&salt), params[0], params[1], params[2], expected.len()) {
+        Ok(digest) => {
+            return Result::Ok(secureCompare(&digest, &sec_bytes(&expected)));
+        },
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    return Result::Err(SecurityError::InvalidInput("unreachable"));
+}

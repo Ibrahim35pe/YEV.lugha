@@ -41,6 +41,9 @@ struct PluginManifest {
     capabilities: List<String>,
     permissions: List<String>,
     depends: List<String>,
+    abi: Int,
+    init_hook: String,
+    shutdown_hook: String,
     source_sha256: String,
     valid: Bool,
     error: String
@@ -175,6 +178,7 @@ fn plugin_invalid_manifest(source: &String, error: &String) -> PluginManifest {
     return PluginManifest {
         name: "", version: "", entry: "",
         capabilities: [], permissions: [], depends: [],
+        abi: 0, init_hook: "", shutdown_hook: "",
         source_sha256: sha256_hex(source),
         valid: false, error: plugin_copy(error)
     };
@@ -191,6 +195,9 @@ fn plugin_parse_manifest(source: &String) -> PluginManifest {
     var capabilities: List<String> = [];
     var permissions: List<String> = [];
     var depends: List<String> = [];
+    var abi = 0;
+    var init_hook = "";
+    var shutdown_hook = "";
     var seen_plugin = false;
     var seen_name = false;
     var seen_version = false;
@@ -262,16 +269,62 @@ fn plugin_parse_manifest(source: &String) -> PluginManifest {
                 }
                 permissions.push(plugin_copy(&words[1]));
             } else if directive == &"@depends" {
-                if words.len() != 2
-                    || !plugin_depends_valid(&words[1]) {
+                // Range may contain spaces (comparator sets
+                // like ">=1.0.0 <2.0.0"): join the rest.
+                var req = "";
+                var w = 1;
+                while w < words.len() {
+                    if req.len() > 0 {
+                        req += " ";
+                    }
+                    req += &words[w];
+                    w = w + 1;
+                }
+                if words.len() < 2 || !plugin_depends_valid(&req) {
                     return plugin_invalid_manifest(source,
                         &"malformed @depends (want capability@range)");
                 }
-                if plugin_depends_cap_seen(&depends, &words[1]) {
+                if plugin_depends_cap_seen(&depends, &req) {
                     return plugin_invalid_manifest(source,
                         &"duplicate @depends capability");
                 }
-                depends.push(plugin_copy(&words[1]));
+                depends.push(req);
+            } else if directive == &"@abi" {
+                if words.len() != 2 || abi != 0 {
+                    return plugin_invalid_manifest(source,
+                        &"malformed or duplicate @abi");
+                }
+                var parsed_abi = 0;
+                var digits = true;
+                var di = 0;
+                while di < words[1].len() {
+                    let b = words[1].byte_at(di);
+                    if b < 48 || b > 57 {
+                        digits = false;
+                    } else {
+                        parsed_abi = parsed_abi * 10 + b - 48;
+                    }
+                    di = di + 1;
+                }
+                if !digits || parsed_abi < 1 {
+                    return plugin_invalid_manifest(source,
+                        &"@abi takes a positive integer");
+                }
+                abi = parsed_abi;
+            } else if directive == &"@hook" {
+                if words.len() != 3 {
+                    return plugin_invalid_manifest(source,
+                        &"malformed @hook (want @hook init|shutdown <fn>)");
+                }
+                if &words[1] == &"init" && init_hook.len() == 0 {
+                    init_hook = plugin_copy(&words[2]);
+                } else if &words[1] == &"shutdown"
+                    && shutdown_hook.len() == 0 {
+                    shutdown_hook = plugin_copy(&words[2]);
+                } else {
+                    return plugin_invalid_manifest(source,
+                        &"malformed or duplicate @hook");
+                }
             } else if directive == &"@entry" {
                 if words.len() != 2 || entry.len() > 0 {
                     return plugin_invalid_manifest(source,
@@ -310,6 +363,18 @@ fn plugin_parse_manifest(source: &String) -> PluginManifest {
     // The entry must be declared on a code line. The old
     // substring search accepted "fn entry(" inside a comment
     // (or as part of a longer identifier).
+    if init_hook.len() > 0
+        && !plugin_entry_declared(source, &init_hook) {
+        var msg = "init hook not declared in source: ";
+        msg += &init_hook;
+        return plugin_invalid_manifest(source, &msg);
+    }
+    if shutdown_hook.len() > 0
+        && !plugin_entry_declared(source, &shutdown_hook) {
+        var msg = "shutdown hook not declared in source: ";
+        msg += &shutdown_hook;
+        return plugin_invalid_manifest(source, &msg);
+    }
     if !plugin_entry_declared(source, &entry) {
         var msg = "entry function not declared in source: ";
         msg += &entry;
@@ -318,7 +383,8 @@ fn plugin_parse_manifest(source: &String) -> PluginManifest {
     return PluginManifest {
         name: name, version: version, entry: entry,
         capabilities: capabilities, permissions: permissions,
-        depends: depends,
+        depends: depends, abi: abi,
+        init_hook: init_hook, shutdown_hook: shutdown_hook,
         source_sha256: sha256_hex(source),
         valid: true, error: ""
     };
@@ -1821,4 +1887,170 @@ fn plugin_snapshot(reg: &PluginRegistry) -> String {
         i = i + 1;
     }
     return out;
+}
+
+// ---- Stage-7 plugin remainders ----
+//
+// @depends ranges with spaces (comparator sets), @abi
+// version declaration + host check, @hook init/shutdown
+// lifecycle dispatch, and hot reload: re-read a plugin file,
+// and when its hash changed replace it in place preserving
+// calls/quota/enabled/grants (same version allowed; this is
+// a reload, not an upgrade). Plugin source execution in a
+// sandbox remains a named gap (docs/closure-stage7.md):
+// handlers are host functions, capability/permission/quota
+// checks gate every dispatch.
+
+fn plugin_abi_of(reg: &PluginRegistry, name: &String) -> Int {
+    let at = plugin_index_of(reg, name);
+    if at < 0 {
+        return 0 - 1;
+    }
+    return reg.plugins[at].manifest.abi;
+}
+
+fn plugin_abi_compatible(reg: &PluginRegistry, name: &String, host_abi: Int) -> Bool {
+    let abi = plugin_abi_of(reg, name);
+    return abi >= 0 && abi <= host_abi;
+}
+
+// Load and run the init hook (handler receives the hook
+// name; its return value is ignored). Hook failure cannot
+// be signalled by the handler type, so hosts that need it
+// validate before loading.
+fn plugin_load_lifecycle(reg: &mut PluginRegistry, source: &String, handler: fn(String) -> String) -> PluginResult {
+    let result = plugin_load(reg, source);
+    if result.ok {
+        let at = plugin_index_of(reg, &result.name);
+        if at >= 0 && reg.plugins[at].manifest.init_hook.len() > 0 {
+            let hook = reg.plugins[at].manifest.init_hook.slice(0, reg.plugins[at].manifest.init_hook.len());
+            let ignored = handler(hook);
+        }
+    }
+    return result;
+}
+
+fn plugin_unload_lifecycle(reg: &mut PluginRegistry, name: &String, handler: fn(String) -> String) -> Bool {
+    let at = plugin_index_of(reg, name);
+    if at < 0 {
+        return false;
+    }
+    if reg.plugins[at].manifest.shutdown_hook.len() > 0 {
+        let hook = reg.plugins[at].manifest.shutdown_hook.slice(0, reg.plugins[at].manifest.shutdown_hook.len());
+        let ignored = handler(hook);
+    }
+    return plugin_unload(reg, name);
+}
+
+struct PluginReloadResult {
+    ok: Bool,
+    changed: Bool,
+    name: String,
+    error: String,
+}
+
+// Hot reload from a file: unchanged hash = no-op; changed
+// source replaces the manifest in place (name must match an
+// already-loaded plugin), preserving calls, per-capability
+// counts for retained capabilities, quota, enabled state,
+// and handlers for retained capabilities. New permissions
+// must be host-allowed, exactly like load/upgrade.
+fn plugin_reload_file(reg: &mut PluginRegistry, path: &String) -> PluginReloadResult {
+    var source = "";
+    match read_file(path) {
+        Ok(text) => {
+            source = text;
+        },
+        Err(e) => {
+            return PluginReloadResult { ok: false, changed: false, name: "", error: "cannot read plugin file" };
+        },
+    };
+    let manifest = plugin_parse_manifest(&source);
+    if !manifest.valid {
+        return PluginReloadResult { ok: false, changed: false, name: "", error: manifest.error.slice(0, manifest.error.len()) };
+    }
+    let at = plugin_index_of(reg, &manifest.name);
+    if at < 0 {
+        return PluginReloadResult { ok: false, changed: false, name: manifest.name.slice(0, manifest.name.len()), error: "plugin not loaded (reload only)" };
+    }
+    if reg.plugins[at].manifest.source_sha256 == manifest.source_sha256 {
+        return PluginReloadResult { ok: true, changed: false, name: manifest.name.slice(0, manifest.name.len()), error: "" };
+    }
+    var i = 0;
+    while i < manifest.capabilities.len() {
+        let owner = plugin_capability_owner(reg, &manifest.capabilities[i]);
+        if owner >= 0 && owner != at {
+            return PluginReloadResult { ok: false, changed: false, name: manifest.name.slice(0, manifest.name.len()), error: "capability already registered by another plugin" };
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < manifest.permissions.len() {
+        if !plugin_contains(&reg.allowed_permissions, &manifest.permissions[i]) {
+            return PluginReloadResult { ok: false, changed: false, name: manifest.name.slice(0, manifest.name.len()), error: "permission not granted by host" };
+        }
+        i = i + 1;
+    }
+    var cap_calls: List<Int> = [];
+    i = 0;
+    while i < manifest.capabilities.len() {
+        var count = 0;
+        var j = 0;
+        while j < reg.plugins[at].manifest.capabilities.len() {
+            if &reg.plugins[at].manifest.capabilities[j] == &manifest.capabilities[i] {
+                count = reg.plugins[at].cap_calls[j];
+            }
+            j = j + 1;
+        }
+        cap_calls.push(count);
+        i = i + 1;
+    }
+    var granted: List<String> = [];
+    i = 0;
+    while i < manifest.permissions.len() {
+        granted.push(plugin_copy(&manifest.permissions[i]));
+        i = i + 1;
+    }
+    let name = plugin_copy(&manifest.name);
+    reg.plugins[at].manifest = manifest;
+    reg.plugins[at].granted = granted;
+    reg.plugins[at].cap_calls = cap_calls;
+    i = 0;
+    while i < reg.handlers.len() {
+        if &reg.handlers[i].plugin_name == &name && !plugin_contains(&reg.plugins[at].manifest.capabilities, &reg.handlers[i].capability) {
+            reg.handlers.remove(i);
+        } else {
+            i = i + 1;
+        }
+    }
+    return PluginReloadResult { ok: true, changed: true, name: name, error: "" };
+}
+
+// Dependency fetch plan: unmet @depends requirements as
+// "capability@range" lines a host can resolve against a
+// package registry (fetching itself is the package
+// manager's job; this names exactly what is missing).
+fn plugin_fetch_plan(reg: &PluginRegistry) -> List<String> {
+    var plan: List<String> = [];
+    var i = 0;
+    while i < reg.plugins.len() {
+        var j = 0;
+        while j < reg.plugins[i].manifest.depends.len() {
+            let req = &reg.plugins[i].manifest.depends[j];
+            let cap = plugin_depends_cap(req);
+            let at = plugin_index_of_byte(req, 64);
+            let range = req.slice(at + 1, req.len());
+            let owner = plugin_capability_owner(reg, &cap);
+            var met = false;
+            if owner >= 0 && reg.plugins[owner].enabled {
+                met = plugin_version_satisfies(&reg.plugins[owner].manifest.version, &range);
+            }
+            if !met && !plugin_contains(&plan, req) {
+                plan.push(plugin_copy(req));
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return plan;
 }
