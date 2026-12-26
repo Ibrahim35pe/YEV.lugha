@@ -1196,3 +1196,167 @@ fn and18_scan_match(ad: &String, service_uuid16: Int,
     }
     return true;
 }
+
+// ---------- closure19: BLE UUID list + params -----
+// AD types 0x02/0x03 (incomplete/complete 16-bit
+// service UUID list) and the connection/scan
+// parameter validity the BluetoothGatt adapter
+// must check before asking the stack (Bluetooth
+// Core spec ranges; adapter + device proof stay
+// deferred).
+
+const AND19_AD_UUID16_INCOMPLETE: Int = 2;
+const AND19_AD_UUID16_COMPLETE: Int = 3;
+
+// [len][0x02|0x03][uuid LE]... "" when empty, a
+// UUID is out of range or duplicated, or the
+// structure alone exceeds the 31-byte legacy
+// packet (at most 14 UUIDs).
+fn and19_ble_ad_uuid16_list(uuids: &List<Int>,
+        complete: Bool) -> String {
+    if uuids.len() == 0 || uuids.len() > 14 {
+        return "";
+    }
+    var i = 0;
+    while i < uuids.len() {
+        if uuids[i] < 0 || uuids[i] > 65535 {
+            return "";
+        }
+        var j = i + 1;
+        while j < uuids.len() {
+            if uuids[j] == uuids[i] {
+                return "";
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    var out = and16_chr(1 + uuids.len() * 2)
+        + and16_chr(if complete {
+            AND19_AD_UUID16_COMPLETE
+        } else {
+            AND19_AD_UUID16_INCOMPLETE
+        });
+    i = 0;
+    while i < uuids.len() {
+        out = out + and16_chr(uuids[i] & 255)
+            + and16_chr((uuids[i] >> 8) & 255);
+        i = i + 1;
+    }
+    return out;
+}
+// Connection parameters: interval 6..3200 units
+// of 1.25 ms (7.5 ms..4 s), slave latency
+// 0..499, supervision timeout 10..3200 units of
+// 10 ms (100 ms..32 s), and the timeout must
+// exceed twice the effective interval
+// (1+latency)*interval -- in integers,
+// 4*timeout > (1+latency)*interval.
+fn and19_ble_conn_params_valid(interval_units: Int,
+        latency: Int, timeout_units: Int) -> Bool {
+    if interval_units < 6 || interval_units > 3200
+        || latency < 0 || latency > 499
+        || timeout_units < 10 || timeout_units > 3200 {
+        return false;
+    }
+    return timeout_units * 4
+        > (1 + latency) * interval_units;
+}
+// Scan parameters: window and interval each
+// 4..16384 units of 0.625 ms, window never above
+// interval (duty cycle at most 100%).
+fn and19_scan_params_valid(window_units: Int,
+        interval_units: Int) -> Bool {
+    return window_units >= 4
+        && window_units <= 16384
+        && interval_units >= 4
+        && interval_units <= 16384
+        && window_units <= interval_units;
+}
+
+// ---------- closure20: BLE UUID32 AD list -------
+// Completes the advertising UUID family beside
+// the batch-19 16-bit list and the existing
+// 128-bit form: AD type 0x04 (incomplete list of
+// 32-bit service UUIDs) / 0x05 (complete), each
+// UUID little-endian. Real BluetoothGatt adapter
+// + device proof stay deferred (phone last).
+
+const AND20_AD_UUID32_INCOMPLETE: Int = 4;
+const AND20_AD_UUID32_COMPLETE: Int = 5;
+
+// [len][0x04|0x05][uuid LE]... "" when empty, a
+// UUID is out of the 32-bit range or duplicated,
+// or the structure alone exceeds the 31-byte
+// legacy packet (at most 7 UUIDs: 2 + 7*4 = 30).
+fn and20_ble_ad_uuid32_list(uuids: &List<Int>,
+        complete: Bool) -> String {
+    if uuids.len() == 0 || uuids.len() > 7 {
+        return "";
+    }
+    var i = 0;
+    while i < uuids.len() {
+        if uuids[i] < 0 || uuids[i] > 4294967295 {
+            return "";
+        }
+        var j = i + 1;
+        while j < uuids.len() {
+            if uuids[j] == uuids[i] {
+                return "";
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    var out = and16_chr(1 + uuids.len() * 4)
+        + and16_chr(if complete {
+            AND20_AD_UUID32_COMPLETE
+        } else {
+            AND20_AD_UUID32_INCOMPLETE
+        });
+    i = 0;
+    while i < uuids.len() {
+        out = out + and16_chr(uuids[i] & 255)
+            + and16_chr((uuids[i] >> 8) & 255)
+            + and16_chr((uuids[i] >> 16) & 255)
+            + and16_chr((uuids[i] >> 24) & 255);
+        i = i + 1;
+    }
+    return out;
+}
+// UUID count in one whole AD structure of type
+// 0x04/0x05; -1 when the length byte disagrees
+// with the structure, the type is not a UUID32
+// list, the payload is not a whole number of
+// UUIDs, or a UUID is duplicated.
+fn and20_ble_ad_uuid32_count(ad: &String) -> Int {
+    if ad.len() < 6 || ad.byte_at(0) != ad.len() - 1
+        || (ad.byte_at(1) != AND20_AD_UUID32_INCOMPLETE
+            && ad.byte_at(1)
+                != AND20_AD_UUID32_COMPLETE)
+        || (ad.len() - 2) % 4 != 0 {
+        return 0 - 1;
+    }
+    let count = (ad.len() - 2) / 4;
+    var i = 0;
+    while i < count {
+        var j = i + 1;
+        while j < count {
+            var same = true;
+            var k = 0;
+            while k < 4 {
+                if ad.byte_at(2 + i * 4 + k)
+                    != ad.byte_at(2 + j * 4 + k) {
+                    same = false;
+                }
+                k = k + 1;
+            }
+            if same {
+                return 0 - 1;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}

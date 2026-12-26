@@ -2035,7 +2035,7 @@ impl<'a> Lower<'a> {
                 place,
                 value,
                 compound,
-                ..
+                span,
             } => {
                 // The place (base and index) is evaluated exactly
                 // once, before the right-hand side.
@@ -2043,10 +2043,44 @@ impl<'a> Lower<'a> {
                 let place_ty = prepared.ty();
                 match compound {
                     None => {
-                        let (temp, _) = self.expr(value, Some(&place_ty));
+                        let (temp, temp_ty) = self.expr(value, Some(&place_ty));
+                        // Closure20-e: a dyn `set` value
+                        // unwraps by its recorded type.
+                        self.temp_types.insert(temp, temp_ty);
                         self.store_prepared(&prepared, temp);
                     }
                     Some(op) => {
+                        // Closure19-e: compound through a
+                        // user index calls `get` then
+                        // `set` with the same index temp;
+                        // `get` owns and drops a non-Copy
+                        // index (a String key), so the
+                        // store needs its own clone made
+                        // before the load.
+                        let store_place = match &prepared {
+                            PreparedPlace::UserIndex {
+                                base_t,
+                                base_ty,
+                                idx_t,
+                                ty,
+                            } => {
+                                let idx_ty =
+                                    self.temp_types.get(idx_t).cloned().unwrap_or(Type::Int);
+                                if self.checker.is_copy(&idx_ty) {
+                                    None
+                                } else {
+                                    let idx2 = self.clone_owned(*idx_t, &idx_ty, *span);
+                                    Some(PreparedPlace::UserIndex {
+                                        base_t: *base_t,
+                                        base_ty: base_ty.clone(),
+                                        idx_t: idx2,
+                                        ty: ty.clone(),
+                                    })
+                                }
+                            }
+                            _ => None,
+                        };
+                        let store_ref = store_place.as_ref().unwrap_or(&prepared);
                         let old = self.load_prepared(&prepared);
                         let operand_ty = place_ty.deref_ty();
                         // Closure17-e: user type with an
@@ -2062,16 +2096,26 @@ impl<'a> Lower<'a> {
                                         .filter(|(_, sig)| sig.params.len() == 2)
                                         .map(|(_, sig)| (method, sig))
                                 }),
+                            // Closure20-e: compound
+                            // assignment through `dyn Trait`.
+                            Type::Dyn(trait_name) => crate::checker::operator_method_name(*op)
+                                .and_then(|method| {
+                                    self.checker
+                                        .dyn_operator_sig(trait_name, method)
+                                        .filter(|sig| sig.params.len() == 2 && !sig.is_async)
+                                        .map(|sig| (method, sig))
+                                }),
                             _ => None,
                         };
                         if let Some((method, sig)) = op_method {
-                            let (rhs, _) = self.expr(value, Some(&sig.params[1]));
+                            let (rhs, rhs_ty) = self.expr(value, Some(&sig.params[1]));
+                            self.temp_types.insert(rhs, rhs_ty);
                             let result =
                                 match self.method_call_temp(old, &operand_ty, method, vec![rhs]) {
                                     Some((t, _)) => t,
                                     None => old,
                                 };
-                            self.store_prepared(&prepared, result);
+                            self.store_prepared(store_ref, result);
                         } else {
                             let (rhs, _) = self.expr(value, Some(&operand_ty));
                             let result =
@@ -2093,7 +2137,7 @@ impl<'a> Lower<'a> {
                                     self.emit(Inst::Bin(t, *op, old, rhs, operand_ty));
                                     t
                                 };
-                            self.store_prepared(&prepared, result);
+                            self.store_prepared(store_ref, result);
                         }
                     }
                 }
@@ -2934,6 +2978,24 @@ impl<'a> Lower<'a> {
                         }
                     }
                 }
+                // Closure20-e: index place through
+                // `dyn Trait` (`g[i] = v` / `g[i] op= v`
+                // call the trait object's `set`/`get`).
+                if let Type::Dyn(trait_name) = base_ty.deref_ty() {
+                    if let Some(sig) = self.checker.dyn_operator_sig(&trait_name, "set") {
+                        if sig.params.len() == 3 && !sig.is_async {
+                            let idx_ty = sig.params[1].deref_ty();
+                            let (idx_t, idx_actual) = self.expr(idx, Some(&idx_ty));
+                            self.temp_types.insert(idx_t, idx_actual);
+                            return PreparedPlace::UserIndex {
+                                base_t,
+                                base_ty,
+                                idx_t,
+                                ty: sig.params[2].deref_ty(),
+                            };
+                        }
+                    }
+                }
                 let (idx_t, _) = self.expr(idx, Some(&Type::Int));
                 let elem = match base_ty.deref_ty() {
                     Type::List(elem) | Type::Array(elem, _) => *elem,
@@ -3172,6 +3234,71 @@ impl<'a> Lower<'a> {
     /// implementation, direct call otherwise, generic owners
     /// instantiated per concrete type. Argument temps are
     /// already lowered against the signature.
+    /// Closure20-e: call through a `dyn Trait` box
+    /// `[value, method fn ptrs...]`. Arguments whose
+    /// declared type mentions the trait object at the top
+    /// level (`Self`, `&Self`, `&mut Self` in the trait)
+    /// unwrap to the concrete value inside the argument's
+    /// box — before this, `a.eq(&b)` compared against the
+    /// box itself (wrong answer) and a `Self` return was
+    /// handed back as if it were a trait object
+    /// (segfault on the next dispatch). A `Self` return
+    /// rewraps the concrete result with the receiver's
+    /// own vtable slots, so the result is a genuine
+    /// `dyn Trait` of the same concrete type.
+    fn dyn_call_temp(
+        &mut self,
+        base_t: Temp,
+        trait_name: &str,
+        method: &str,
+        args: Vec<(Temp, Type)>,
+    ) -> Option<(Temp, Type)> {
+        let methods = self.checker.dyn_trait_methods(trait_name);
+        let idx = methods.iter().position(|m| m == method)?;
+        let sig = self.checker.dyn_operator_sig(trait_name, method)?;
+        let fn_t = self.temp(Type::Int);
+        self.emit(Inst::FieldLoad(fn_t, base_t, idx + 1, Type::Int));
+        let recv_t = self.temp(Type::Int);
+        self.emit(Inst::FieldLoad(recv_t, base_t, 0, Type::Int));
+        let mut arg_temps = vec![recv_t];
+        let mut arg_tys = vec![Type::Int];
+        for ((at, aty), pty) in args.into_iter().zip(sig.params.iter().skip(1)) {
+            let pty_deref = pty.deref_ty();
+            let mut at = at;
+            // `dyn`/`&dyn` argument: references to heap
+            // values are the value pointer itself, so
+            // the temp is the trait object box either
+            // way; load the concrete value out of slot
+            // 0. (A concrete value already wrapped by
+            // `expr` arrives as `dyn` too.) A borrowed
+            // concrete value (`&V` for `&Self`) already
+            // points at the concrete value and passes
+            // unchanged.
+            if matches!(pty_deref, Type::Dyn(_)) && matches!(aty.deref_ty(), Type::Dyn(_)) {
+                let val_t = self.temp(Type::Int);
+                self.emit(Inst::FieldLoad(val_t, at, 0, Type::Int));
+                at = val_t;
+            }
+            arg_temps.push(at);
+            arg_tys.push(aty);
+        }
+        let ret = sig.ret.clone();
+        let t = self.temp(ret.clone());
+        self.emit(Inst::CallPtr(t, fn_t, arg_temps, arg_tys, ret.clone()));
+        if matches!(&ret, Type::Dyn(n) if n == trait_name) {
+            let box_t = self.temp(ret.clone());
+            self.emit(Inst::AllocBox(box_t, methods.len() + 1));
+            self.emit(Inst::FieldStore(box_t, 0, t));
+            for i in 0..methods.len() {
+                let slot = self.temp(Type::Int);
+                self.emit(Inst::FieldLoad(slot, base_t, i + 1, Type::Int));
+                self.emit(Inst::FieldStore(box_t, i + 1, slot));
+            }
+            return Some((box_t, ret));
+        }
+        Some((t, ret))
+    }
+
     fn method_call_temp(
         &mut self,
         base_t: Temp,
@@ -3179,6 +3306,16 @@ impl<'a> Lower<'a> {
         method: &str,
         arg_temps: Vec<Temp>,
     ) -> Option<(Temp, Type)> {
+        if let Type::Dyn(trait_name) = base_ty.deref_ty() {
+            let args: Vec<(Temp, Type)> = arg_temps
+                .into_iter()
+                .map(|t| {
+                    let ty = self.temp_types.get(&t).cloned().unwrap_or(Type::Int);
+                    (t, ty)
+                })
+                .collect();
+            return self.dyn_call_temp(base_t, &trait_name, method, args);
+        }
         let owner = match base_ty.deref_ty() {
             Type::Named(owner) => owner,
             _ => return None,
@@ -3655,6 +3792,27 @@ impl<'a> Lower<'a> {
                         );
                     }
                 }
+                // Closure20-e: index read through
+                // `dyn Trait` in borrowed position.
+                if let Some(Type::Dyn(trait_name)) = self.guess_ty(base).map(|t| t.deref_ty()) {
+                    if self
+                        .checker
+                        .dyn_operator_sig(&trait_name, "get")
+                        .map(|sig| sig.params.len() == 2 && !sig.is_async)
+                        .unwrap_or(false)
+                    {
+                        let callee = Expr {
+                            kind: ExprKind::Field(Box::new((**base).clone()), "get".to_string()),
+                            span: e.span,
+                        };
+                        return self.call(
+                            e.span,
+                            &callee,
+                            std::slice::from_ref(idx.as_ref()),
+                            None,
+                        );
+                    }
+                }
                 let (base_t, base_ty) = self.expr_borrowed(base);
                 let (idx_t, _) = self.expr(idx, Some(&Type::Int));
                 let elem = match base_ty.deref_ty() {
@@ -3795,7 +3953,9 @@ impl<'a> Lower<'a> {
             }
             ExprKind::Qualified(parts) => self.qualified(e.span, parts, &[], expected),
             ExprKind::Unary(op, inner) => match op {
-                UnOp::Neg | UnOp::Not | UnOp::BitNot if matches!(self.guess_ty(inner).map(|t| t.deref_ty()), Some(Type::Named(owner)) if self.checker.lookup_method(&owner, match *op { UnOp::Neg => "neg", UnOp::Not => "not", _ => "bitnot" }).is_some()) =>
+                UnOp::Neg | UnOp::Not | UnOp::BitNot
+                    if matches!(self.guess_ty(inner).map(|t| t.deref_ty()), Some(Type::Named(owner)) if self.checker.lookup_method(&owner, match *op { UnOp::Neg => "neg", UnOp::Not => "not", _ => "bitnot" }).is_some())
+                        || matches!(self.guess_ty(inner).map(|t| t.deref_ty()), Some(Type::Dyn(trait_name)) if self.checker.dyn_operator_sig(&trait_name, match *op { UnOp::Neg => "neg", UnOp::Not => "not", _ => "bitnot" }).map(|sig| sig.params.len() == 1 && !sig.is_async).unwrap_or(false)) =>
                 {
                     let method = match *op {
                         UnOp::Neg => "neg",
@@ -3871,6 +4031,61 @@ impl<'a> Lower<'a> {
             ExprKind::Binary(op, lhs, rhs) => {
                 let op_method = crate::checker::operator_method_name(*op);
                 if let Some(method) = op_method {
+                    // Closure20-e: binary operator
+                    // through `dyn Trait`, including the
+                    // `!=` fallback to `!eq(...)`.
+                    if let Some(Type::Dyn(trait_name)) = self.guess_ty(lhs).map(|t| t.deref_ty()) {
+                        let has = self
+                            .checker
+                            .dyn_operator_sig(&trait_name, method)
+                            .map(|sig| sig.params.len() == 2 && !sig.is_async)
+                            .unwrap_or(false);
+                        if has {
+                            let wants_ref = self
+                                .checker
+                                .dyn_operator_sig(&trait_name, method)
+                                .map(|sig| matches!(sig.params.get(1), Some(Type::Ref(_, _))))
+                                .unwrap_or(false);
+                            let arg = if wants_ref
+                                && !matches!(rhs.kind, ExprKind::Unary(UnOp::Ref, _))
+                            {
+                                Expr {
+                                    kind: ExprKind::Unary(UnOp::Ref, Box::new((**rhs).clone())),
+                                    span: rhs.span,
+                                }
+                            } else {
+                                (**rhs).clone()
+                            };
+                            let callee = Expr {
+                                kind: ExprKind::Field(
+                                    Box::new((**lhs).clone()),
+                                    method.to_string(),
+                                ),
+                                span: e.span,
+                            };
+                            return self.call(e.span, &callee, &[arg], expected);
+                        }
+                        if *op == BinOp::NotEq
+                            && self
+                                .checker
+                                .dyn_operator_sig(&trait_name, "eq")
+                                .map(|sig| sig.params.len() == 2 && !sig.is_async)
+                                .unwrap_or(false)
+                        {
+                            let arg = Expr {
+                                kind: ExprKind::Unary(UnOp::Ref, Box::new((**rhs).clone())),
+                                span: rhs.span,
+                            };
+                            let callee = Expr {
+                                kind: ExprKind::Field(Box::new((**lhs).clone()), "eq".to_string()),
+                                span: e.span,
+                            };
+                            let (t, _) = self.call(e.span, &callee, &[arg], expected);
+                            let out = self.temp(Type::Bool);
+                            self.emit(Inst::Not(out, t));
+                            return (out, Type::Bool);
+                        }
+                    }
                     if let Some(Type::Named(owner)) = self.guess_ty(lhs).map(|t| t.deref_ty()) {
                         let has = self
                             .checker
@@ -4064,6 +4279,48 @@ impl<'a> Lower<'a> {
                 (t, Type::Error)
             }
             ExprKind::Index(base, idx) => {
+                // Closure19-e: index read on a user type is
+                // a `get` call in value position too (the
+                // borrowed path already dispatched; this
+                // path fell through to the list runtime and
+                // segfaulted). Inside a monomorphised
+                // generic body the receiver type is concrete,
+                // so bound `get` resolves here as well.
+                if let Some(Type::Named(owner)) = self.guess_ty(base).map(|t| t.deref_ty()) {
+                    if self.checker.lookup_method(&owner, "get").is_some() {
+                        let callee = Expr {
+                            kind: ExprKind::Field(Box::new((**base).clone()), "get".to_string()),
+                            span: e.span,
+                        };
+                        return self.call(
+                            e.span,
+                            &callee,
+                            std::slice::from_ref(idx.as_ref()),
+                            expected,
+                        );
+                    }
+                }
+                // Closure20-e: index read through
+                // `dyn Trait` in value position.
+                if let Some(Type::Dyn(trait_name)) = self.guess_ty(base).map(|t| t.deref_ty()) {
+                    if self
+                        .checker
+                        .dyn_operator_sig(&trait_name, "get")
+                        .map(|sig| sig.params.len() == 2 && !sig.is_async)
+                        .unwrap_or(false)
+                    {
+                        let callee = Expr {
+                            kind: ExprKind::Field(Box::new((**base).clone()), "get".to_string()),
+                            span: e.span,
+                        };
+                        return self.call(
+                            e.span,
+                            &callee,
+                            std::slice::from_ref(idx.as_ref()),
+                            expected,
+                        );
+                    }
+                }
                 let (base_t, base_ty) = self.expr_borrowed(base);
                 let (idx_t, _) = self.expr(idx, Some(&Type::Int));
                 let elem = match base_ty.deref_ty() {
@@ -4561,6 +4818,20 @@ impl<'a> Lower<'a> {
             }
             ExprKind::Index(base, _) => match self.guess_ty(base)?.deref_ty() {
                 Type::List(elem) | Type::Array(elem, _) => Some(*elem),
+                // Closure19-e: user-type index read guesses
+                // the `get` return type.
+                Type::Named(owner) => self
+                    .checker
+                    .method_sig_for(&owner, "get")
+                    .filter(|(_, sig)| sig.params.len() == 2 && !sig.is_async)
+                    .map(|(_, sig)| sig.ret),
+                // Closure20-e: dyn index read guesses
+                // the trait `get` return type.
+                Type::Dyn(trait_name) => self
+                    .checker
+                    .dyn_operator_sig(&trait_name, "get")
+                    .filter(|sig| sig.params.len() == 2 && !sig.is_async)
+                    .map(|sig| sig.ret),
                 _ => None,
             },
             ExprKind::Call(callee, args) => match &callee.kind {
@@ -4592,6 +4863,14 @@ impl<'a> Lower<'a> {
                 }
                 ExprKind::Field(base, method) => {
                     let bt = self.guess_ty(base)?.deref_ty();
+                    // Closure20-e: dyn method call
+                    // guesses the trait return type.
+                    if let Type::Dyn(trait_name) = &bt {
+                        return self
+                            .checker
+                            .dyn_operator_sig(trait_name, method)
+                            .map(|sig| sig.ret);
+                    }
                     let owner = match &bt {
                         Type::Named(n) => n.clone(),
                         Type::Str => "String".to_string(),
@@ -7931,27 +8210,15 @@ impl<'a> Lower<'a> {
             // its actual type.
             let (base_t, base_ty) = self.expr_borrowed(base);
             if let Type::Dyn(trait_name) = base_ty.deref_ty() {
-                let methods = self.checker.dyn_trait_methods(&trait_name);
-                if let Some(idx) = methods.iter().position(|m| m == method) {
-                    let sig = self.checker.dyn_method_sig(&trait_name, method);
-                    let (params, ret) = match sig {
-                        Some(sig) => (sig.params, sig.ret),
-                        None => (Vec::new(), Type::Error),
-                    };
-                    let fn_t = self.temp(Type::Int);
-                    self.emit(Inst::FieldLoad(fn_t, base_t, idx + 1, Type::Int));
-                    let recv_t = self.temp(Type::Int);
-                    self.emit(Inst::FieldLoad(recv_t, base_t, 0, Type::Int));
-                    let mut arg_temps = vec![recv_t];
-                    let mut arg_tys = vec![Type::Int];
-                    for (arg, pty) in args.iter().zip(params.iter().skip(1)) {
-                        let (at, aty) = self.expr(arg, Some(pty));
-                        arg_temps.push(at);
-                        arg_tys.push(aty);
+                if let Some(sig) = self.checker.dyn_operator_sig(&trait_name, method) {
+                    let mut dyn_args: Vec<(Temp, Type)> = Vec::new();
+                    for (arg, pty) in args.iter().zip(sig.params.iter().skip(1)) {
+                        dyn_args.push(self.expr(arg, Some(pty)));
                     }
-                    let t = self.temp(ret.clone());
-                    self.emit(Inst::CallPtr(t, fn_t, arg_temps, arg_tys, ret.clone()));
-                    return (t, ret);
+                    if let Some(result) = self.dyn_call_temp(base_t, &trait_name, method, dyn_args)
+                    {
+                        return result;
+                    }
                 }
             }
             let owner = match base_ty.deref_ty() {

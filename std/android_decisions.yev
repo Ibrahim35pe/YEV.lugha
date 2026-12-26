@@ -1436,3 +1436,251 @@ fn and11_special_access_decide(sdk: Int,
             + and11_special_access_settings_action(
                 capability)));
 }
+
+// ---------- closure19: background restriction /
+// app standby buckets ----------
+// Whether deferred background work may run now is
+// decided by three independent system facts the
+// bridge supplies: the app standby bucket
+// (UsageStatsManager, SDK 28+; RESTRICTED added in
+// 31), the user's per-app background restriction
+// (ActivityManager.isBackgroundRestricted, SDK 28+),
+// and the battery-optimization exemption. This is
+// the decision layer only; JobScheduler /
+// WorkManager themselves stay on the device, and
+// device proof is the last stage. Constants mirror
+// android.app.usage.UsageStatsManager exactly.
+const AND11_BUCKET_ACTIVE: Int = 10;
+const AND11_BUCKET_WORKING_SET: Int = 20;
+const AND11_BUCKET_FREQUENT: Int = 30;
+const AND11_BUCKET_RARE: Int = 40;
+const AND11_BUCKET_RESTRICTED: Int = 45;
+const AND11_BUCKET_NEVER: Int = 50;
+// Work outcomes.
+const AND11_BG_RUN_NOW: Int = 0;
+const AND11_BG_DEFER: Int = 1;
+const AND11_BG_USER_INITIATED_ONLY: Int = 2;
+const AND11_BG_BLOCKED: Int = 3;
+struct And11BgDecision {
+    action: Int,
+    // JobScheduler minimum interval the bucket
+    // allows for periodic jobs, minutes; -1 when
+    // the bucket allows no periodic job at all
+    // (rare/restricted/never, or blocked).
+    min_periodic_minutes: Int,
+    // Expedited jobs may run (quota still applies
+    // on the device; the bridge reports quota
+    // exhaustion separately).
+    expedited_allowed: Bool,
+    reason: String
+}
+fn and11_bg_decision(action: Int, minutes: Int,
+                     expedited: Bool,
+                     reason: &String)
+        -> And11BgDecision {
+    return And11BgDecision {
+        action: action,
+        min_periodic_minutes: minutes,
+        expedited_allowed: expedited,
+        reason: and11_copy(reason)
+    };
+}
+// sdk: device SDK level. bucket: current standby
+// bucket (ignored before 28, when buckets did not
+// exist). user_restricted: the user turned off
+// background activity for this app.
+// battery_exempt: ignoring battery optimizations.
+// user_initiated: the work was started by a user
+// action just now (a tap), not by a schedule.
+// Rules, in order: a user restriction blocks
+// scheduled background work at every bucket (an
+// exemption does not override the user's switch);
+// before 28 only Doze applies, so work runs and
+// the exemption is reported in the reason; the
+// restricted bucket allows only user-initiated
+// work; rare defers to a maintenance window;
+// frequent/working-set/active run now with the
+// bucket's periodic-job floor (frequent 8h,
+// working set 4h, active 15min -- the platform's
+// published JobScheduler quotas). A battery
+// exemption lifts the rare deferral but never the
+// restricted bucket or a user restriction.
+fn and11_background_decide(sdk: Int, bucket: Int,
+        user_restricted: Bool,
+        battery_exempt: Bool,
+        user_initiated: Bool) -> And11BgDecision {
+    if sdk >= 28 && user_restricted
+        && !user_initiated {
+        return and11_bg_decision(AND11_BG_BLOCKED,
+            0 - 1, false,
+            &"user restricted background activity for this app");
+    }
+    if sdk < 28 {
+        if battery_exempt {
+            return and11_bg_decision(AND11_BG_RUN_NOW,
+                15, true,
+                &"no standby buckets before SDK 28; battery-optimization exempt");
+        }
+        return and11_bg_decision(AND11_BG_RUN_NOW,
+            15, true,
+            &"no standby buckets before SDK 28; Doze may still defer");
+    }
+    if bucket == AND11_BUCKET_NEVER {
+        return and11_bg_decision(AND11_BG_BLOCKED,
+            0 - 1, false,
+            &"app has never been used (standby bucket NEVER)");
+    }
+    if bucket == AND11_BUCKET_RESTRICTED
+        || (sdk < 31 && bucket > AND11_BUCKET_RARE
+            && bucket != AND11_BUCKET_NEVER) {
+        // RESTRICTED exists from SDK 31; an unknown
+        // deeper bucket on an older device is read
+        // as the most restrictive known state.
+        if user_initiated {
+            return and11_bg_decision(
+                AND11_BG_USER_INITIATED_ONLY, 0 - 1,
+                false,
+                &"restricted bucket: user-initiated work only");
+        }
+        return and11_bg_decision(AND11_BG_BLOCKED,
+            0 - 1, false,
+            &"restricted bucket: scheduled background work is blocked");
+    }
+    if bucket == AND11_BUCKET_RARE {
+        if battery_exempt {
+            return and11_bg_decision(AND11_BG_RUN_NOW,
+                0 - 1, false,
+                &"rare bucket, but battery-optimization exempt");
+        }
+        if user_initiated {
+            return and11_bg_decision(
+                AND11_BG_USER_INITIATED_ONLY, 0 - 1,
+                false,
+                &"rare bucket: run user-initiated work, defer the rest");
+        }
+        return and11_bg_decision(AND11_BG_DEFER,
+            0 - 1, false,
+            &"rare bucket: defer to a maintenance window");
+    }
+    if bucket == AND11_BUCKET_FREQUENT {
+        return and11_bg_decision(AND11_BG_RUN_NOW,
+            480, true,
+            &"frequent bucket: periodic jobs at most every 8 hours");
+    }
+    if bucket == AND11_BUCKET_WORKING_SET {
+        return and11_bg_decision(AND11_BG_RUN_NOW,
+            240, true,
+            &"working-set bucket: periodic jobs at most every 4 hours");
+    }
+    if bucket == AND11_BUCKET_ACTIVE {
+        return and11_bg_decision(AND11_BG_RUN_NOW,
+            15, true,
+            &"active bucket: no bucket restriction");
+    }
+    // An unrecognised bucket value: decide as the
+    // most restrictive documented state rather
+    // than guessing the app may run.
+    return and11_bg_decision(AND11_BG_DEFER, 0 - 1,
+        false,
+        &"unknown standby bucket: defer");
+}
+
+// ---------- closure20: FGS background-start decision ----------
+// and11_fgs_decide decides type/permission; this decides
+// whether the service may be STARTED from the app's
+// current state at all. Before SDK 26 a background app
+// could start a service freely; SDK 26..30 requires
+// startForegroundService from the background and
+// startForeground within about five seconds; SDK 31+
+// (Android 12) forbids starting a foreground service
+// from the background outright
+// (ForegroundServiceStartNotAllowedException) unless an
+// exemption applies: the app has a visible window / is
+// transitioning from a visible state, the user just
+// interacted (notification, widget, activity), an exact
+// alarm fired, a high-priority FCM message arrived, the
+// app is a companion-device app, or it is device/profile
+// owner. BOOT_COMPLETED was a start path until SDK 35
+// (Android 15), which forbids it for the dataSync,
+// camera, mediaPlayback, phoneCall, mediaProjection
+// and microphone types. Decision layer only; the
+// bridge supplies the facts, no device is touched.
+const AND11_FGS_START_OK: Int = 0;
+const AND11_FGS_START_BLOCKED_BACKGROUND: Int = 1;
+const AND11_FGS_START_UNKNOWN_EXEMPTION: Int = 2;
+struct And11FgsStartDecision {
+    action: Int,
+    // Milliseconds within which startForeground must
+    // be called after startForegroundService; -1 when
+    // no such deadline applies (pre-26 start, or the
+    // start is blocked).
+    start_foreground_within_ms: Int,
+    reason: String
+}
+fn and11_fgs_start_decision(action: Int, within: Int,
+        reason: &String) -> And11FgsStartDecision {
+    return And11FgsStartDecision {
+        action: action,
+        start_foreground_within_ms: within,
+        reason: and11_copy(reason)
+    };
+}
+// exemption is "" (none) or one of "user_interaction",
+// "exact_alarm", "high_priority_fcm",
+// "companion_device", "device_owner",
+// "boot_completed". An unrecognised exemption string
+// is refused by name rather than guessed at, so a
+// bridge typo cannot silently become a start the
+// platform will throw on. fgs_type is the manifest
+// type name (only consulted for the SDK 35
+// BOOT_COMPLETED restriction).
+fn and11_fgs_start_decide(sdk: Int, app_visible: Bool,
+        exemption: &String, fgs_type: &String)
+        -> And11FgsStartDecision {
+    var known = exemption == &""
+        || exemption == &"user_interaction"
+        || exemption == &"exact_alarm"
+        || exemption == &"high_priority_fcm"
+        || exemption == &"companion_device"
+        || exemption == &"device_owner"
+        || exemption == &"boot_completed";
+    if !known {
+        return and11_fgs_start_decision(
+            AND11_FGS_START_UNKNOWN_EXEMPTION, 0 - 1,
+            &"unknown foreground-service start exemption");
+    }
+    if sdk < 26 {
+        return and11_fgs_start_decision(
+            AND11_FGS_START_OK, 0 - 1,
+            &"no background service start restriction before SDK 26");
+    }
+    if app_visible {
+        return and11_fgs_start_decision(
+            AND11_FGS_START_OK, 5000,
+            &"app has a visible window; call startForeground within about five seconds");
+    }
+    if sdk < 31 {
+        return and11_fgs_start_decision(
+            AND11_FGS_START_OK, 5000,
+            &"background start via startForegroundService; call startForeground within about five seconds");
+    }
+    if exemption == &"" {
+        return and11_fgs_start_decision(
+            AND11_FGS_START_BLOCKED_BACKGROUND, 0 - 1,
+            &"SDK 31+ forbids starting a foreground service from the background without an exemption; use WorkManager or a user-visible entry point");
+    }
+    if exemption == &"boot_completed" && sdk >= 35
+        && (fgs_type == &"dataSync"
+            || fgs_type == &"camera"
+            || fgs_type == &"mediaPlayback"
+            || fgs_type == &"phoneCall"
+            || fgs_type == &"mediaProjection"
+            || fgs_type == &"microphone") {
+        return and11_fgs_start_decision(
+            AND11_FGS_START_BLOCKED_BACKGROUND, 0 - 1,
+            &"SDK 35 forbids BOOT_COMPLETED receivers starting this foreground service type");
+    }
+    return and11_fgs_start_decision(
+        AND11_FGS_START_OK, 5000,
+        &"background start exemption applies; call startForeground within about five seconds");
+}
