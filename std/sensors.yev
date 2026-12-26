@@ -3262,3 +3262,106 @@ fn sens18_wake_up_required(mode: Int,
     return mode == SENS18_REPORTING_ONE_SHOT
         || mode == SENS18_REPORTING_SPECIAL_TRIGGER;
 }
+
+// ---------- closure19: step delta + event gate ----
+// Step counter values are cumulative since boot
+// (Android TYPE_STEP_COUNTER): a decrease means
+// the device rebooted and the new value is itself
+// the steps since boot, not a negative delta.
+// Event gate: accuracy and freshness decisions the
+// adapter applies before a reading reaches logic.
+
+// [delta, rebooted 0/1]; [] on negative inputs.
+fn sens19_step_delta(previous: Int, current: Int)
+        -> List<Int> {
+    if previous < 0 || current < 0 {
+        var bad: List<Int> = [];
+        return bad;
+    }
+    if current >= previous {
+        var out: List<Int> = [current - previous, 0];
+        return out;
+    }
+    var rebooted: List<Int> = [current, 1];
+    return rebooted;
+}
+// 1 accept, 0 drop (stale, or timestamped in the
+// future -- clock skew the caller must not trust),
+// 2 drop (accuracy below the required floor;
+// Android accuracy -1 = no contact), -1 invalid.
+fn sens19_event_decision(timestamp_ms: Int,
+        now_ms: Int, max_age_ms: Int, accuracy: Int,
+        min_accuracy: Int) -> Int {
+    if timestamp_ms < 0 || now_ms < 0
+        || max_age_ms < 0 || accuracy < 0 - 1
+        || accuracy > 3 || min_accuracy < 0
+        || min_accuracy > 3 {
+        return 0 - 1;
+    }
+    if accuracy < min_accuracy {
+        return 2;
+    }
+    if timestamp_ms > now_ms
+        || now_ms - timestamp_ms > max_age_ms {
+        return 0;
+    }
+    return 1;
+}
+
+// ---------- closure20: delta rotation vector ----
+// The rotation taking orientation a to b as one
+// axis-times-angle vector (radians, shortest arc,
+// angle in [0, pi]) -- what a motion adapter
+// reports between samples, and the exact inverse
+// construction. Distinct from Android's
+// rotation-vector reading (axis*sin(theta/2)),
+// which sens_quat_from_rotation_vector already
+// handles. Hardware adapter stays deferred.
+
+// NaN vector on invalid orientations.
+fn sens20_quat_delta_rotation_vector(
+        a: &SensQuat, b: &SensQuat) -> SensVec {
+    let qa = sens_quat_normalize(a);
+    let qb = sens_quat_normalize(b);
+    if !sens_quat_is_valid(&qa)
+        || !sens_quat_is_valid(&qb) {
+        return SensVec { x: 0.0 / 0.0, y: 0.0 / 0.0,
+                         z: 0.0 / 0.0 };
+    }
+    var delta = sens_quat_multiply(&qb,
+        &sens_quat_conjugate(&qa));
+    if delta.w < 0.0 {
+        delta = SensQuat { w: 0.0 - delta.w,
+            x: 0.0 - delta.x, y: 0.0 - delta.y,
+            z: 0.0 - delta.z };
+    }
+    let w = sens_clamp_float(delta.w, 0.0, 1.0);
+    let sin_half = sens_sqrt(1.0 - w * w);
+    if sin_half < 0.000000001 {
+        // Angle ~0: axis*angle is 2*xyz to first
+        // order, with no division by ~0.
+        return SensVec { x: 2.0 * delta.x,
+            y: 2.0 * delta.y, z: 2.0 * delta.z };
+    }
+    let angle = 2.0 * sens_acos(w);
+    let scale = angle / sin_half;
+    return SensVec { x: delta.x * scale,
+        y: delta.y * scale, z: delta.z * scale };
+}
+// Inverse: orientation quaternion from an
+// axis-times-angle vector (radians). Zero vector
+// is identity; NaN quaternion on invalid input.
+fn sens20_quat_from_delta_rotation_vector(
+        v: &SensVec) -> SensQuat {
+    if !sens_vec_is_valid(v) {
+        return SensQuat { w: 0.0 / 0.0, x: 0.0 / 0.0,
+                          y: 0.0 / 0.0, z: 0.0 / 0.0 };
+    }
+    let angle = sens_vec_norm(v);
+    if angle == 0.0 {
+        return sens_quat_identity();
+    }
+    let s = sens_sin(angle / 2.0) / angle;
+    return SensQuat { w: sens_cos(angle / 2.0),
+        x: v.x * s, y: v.y * s, z: v.z * s };
+}

@@ -3876,7 +3876,19 @@ struct SqliteWDb {
     fk_depth: Int,
     // RAISE() outcome of the innermost trigger program:
     // "", "ignore", "fail", "abort" or "rollback".
-    raise_kind: String
+    raise_kind: String,
+    // Explicit conflict algorithm of the outermost
+    // INSERT/UPDATE statement currently executing
+    // ("ignore"/"replace"/"abort"/"fail"/"rollback"), or
+    // "" when none was written. Closure batch 19: as in
+    // SQLite, an explicit OR clause governs every
+    // INSERT/UPDATE in its trigger subprogram, overriding
+    // clauses written in trigger bodies; a plain
+    // statement leaves an enclosing clause in force and
+    // otherwise lets trigger-body clauses apply. An
+    // upsert tail is not a conflict algorithm and always
+    // applies to its own statement.
+    conflict_mode: String
 }
 fn sqlitew_empty_snapshot() -> SqliteWSnapshot {
     return SqliteWSnapshot {
@@ -3926,7 +3938,8 @@ fn sqlitew_db_error(path: &String,
         main_change_counter: 0,
         foreign_keys: false, recursive_triggers: false,
         trigger_depth: 0, trigger_stack: [], fk_depth: 0,
-        raise_kind: ""
+        raise_kind: "",
+        conflict_mode: ""
     };
 }
 fn sqlitew_fail(db: &mut SqliteWDb, message: &String) -> Bool {
@@ -5070,7 +5083,8 @@ fn sqlitew_new_db(path: &String, page_size: Int,
         main_change_counter: 0,
         foreign_keys: false, recursive_triggers: false,
         trigger_depth: 0, trigger_stack: [], fk_depth: 0,
-        raise_kind: ""
+        raise_kind: "",
+        conflict_mode: ""
     };
     let page1 = sqlitew_empty_leaf_page(&db, 1);
     db.pages.push(page1);
@@ -15610,6 +15624,50 @@ fn sqlitew_eval_select_core(text: &String,
             ri = ri + 1;
         }
     }
+    // Closure batch 19: GROUP BY output rows come out
+    // sorted by the group keys, as SQLite's grouping
+    // sorter emits them (stable for equal keys, which
+    // grouping already merged).
+    if group_exprs.len() > 0 && groups.len() > 1 {
+        var gorder: List<Int> = [];
+        var goi = 0;
+        while goi < groups.len() {
+            gorder.push(goi);
+            goi = goi + 1;
+        }
+        var no_descs: List<Bool> = [];
+        var nulls_first: List<Bool> = [];
+        var nki = 0;
+        while nki < group_exprs.len() {
+            no_descs.push(false);
+            nulls_first.push(true);
+            nki = nki + 1;
+        }
+        goi = 1;
+        while goi < gorder.len() {
+            var gj = goi;
+            while gj > 0
+                && sqlitew_compare_key_rows(
+                    &groups[gorder[gj - 1]].keys,
+                    &groups[gorder[gj]].keys,
+                    &no_descs, &nulls_first,
+                    ctx.encoding) > 0 {
+                let gtmp = gorder[gj - 1];
+                gorder[gj - 1] = gorder[gj];
+                gorder[gj] = gtmp;
+                gj = gj - 1;
+            }
+            goi = goi + 1;
+        }
+        var sorted_groups: List<SqliteWGroup> = [];
+        goi = 0;
+        while goi < gorder.len() {
+            sorted_groups.push(sqlitew_copy_group(
+                &groups[gorder[goi]]));
+            goi = goi + 1;
+        }
+        groups = sorted_groups;
+    }
     // Evaluate items per group. Window functions
     // (closure batch 18) are computed over the kept
     // groups after HAVING, before DISTINCT.
@@ -15687,6 +15745,124 @@ fn sqlitew_eval_select_core(text: &String,
         if !computed_ok {
             return sqlitew_core_error(
                 &computed_error, ctx);
+        }
+    }
+    // Closure batch 19: with a window PARTITION/ORDER
+    // and no outer ORDER BY yet, SQLite emits rows in
+    // the first window's partition/order sort. Reorder
+    // the kept groups (and their window values) to
+    // match; an outer ORDER BY still sorts afterwards.
+    if window_calls.len() > 0 && out_groups.len() > 1
+        && (window_calls[0].partition_exprs.len() > 0
+            || window_calls[0].order_text.len() > 0) {
+        var key_exprs = sqlitew_copy_strings(
+            &window_calls[0].partition_exprs);
+        var key_descs: List<Bool> = [];
+        var key_nulls: List<Bool> = [];
+        var kpi = 0;
+        while kpi < key_exprs.len() {
+            key_descs.push(false);
+            key_nulls.push(true);
+            kpi = kpi + 1;
+        }
+        if window_calls[0].order_text.len() > 0 {
+            let order_items = sqlitew_parse_order_items(
+                &window_calls[0].order_text);
+            var oii = 0;
+            while oii < order_items.len() {
+                key_exprs.push(order_items[oii].expr
+                    .slice(0, order_items[oii].expr.len()));
+                key_descs.push(order_items[oii].desc);
+                key_nulls.push(
+                    order_items[oii].nulls_first);
+                oii = oii + 1;
+            }
+        }
+        var win_keys: List<List<SqliteValue>> = [];
+        var wgi = 0;
+        var win_order_ok = true;
+        while wgi < out_groups.len() && win_order_ok {
+            if wgi < win_rows.len() {
+                template.win_values =
+                    sqlitew_copy_values(&win_rows[wgi]);
+            }
+            var key_row: List<SqliteValue> = [];
+            var kei = 0;
+            while kei < key_exprs.len() && win_order_ok {
+                let evaluated = sqlitew_eval_group_expr(
+                    &key_exprs[kei], &out_groups[wgi],
+                    &representatives[wgi],
+                    sqlitew_copy_expr_ctx(&template),
+                    &ctx.outer_rows);
+                let evaluated_result =
+                    sqlitew_copy_expr_result(
+                        &evaluated.result);
+                template = evaluated.ctx;
+                template.table = sqlitew_copy_table(
+                    &source.table);
+                if wgi < win_rows.len() {
+                    template.win_values =
+                        sqlitew_copy_values(
+                            &win_rows[wgi]);
+                }
+                if !evaluated_result.ok {
+                    win_order_ok = false;
+                } else {
+                    key_row.push(sqlitew_copy_value(
+                        &evaluated_result.value));
+                }
+                kei = kei + 1;
+            }
+            win_keys.push(key_row);
+            wgi = wgi + 1;
+        }
+        template.win_values = [];
+        if win_order_ok {
+            var worder: List<Int> = [];
+            wgi = 0;
+            while wgi < out_groups.len() {
+                worder.push(wgi);
+                wgi = wgi + 1;
+            }
+            wgi = 1;
+            while wgi < worder.len() {
+                var wj = wgi;
+                while wj > 0
+                    && sqlitew_compare_key_rows(
+                        &win_keys[worder[wj - 1]],
+                        &win_keys[worder[wj]],
+                        &key_descs, &key_nulls,
+                        ctx.encoding) > 0 {
+                    let wtmp = worder[wj - 1];
+                    worder[wj - 1] = worder[wj];
+                    worder[wj] = wtmp;
+                    wj = wj - 1;
+                }
+                wgi = wgi + 1;
+            }
+            var sorted_out_groups: List<SqliteWGroup> = [];
+            var sorted_reps: List<SqliteWSourceRow> = [];
+            var sorted_win: List<List<SqliteValue>> = [];
+            wgi = 0;
+            while wgi < worder.len() {
+                sorted_out_groups.push(
+                    sqlitew_copy_group(
+                        &out_groups[worder[wgi]]));
+                sorted_reps.push(
+                    sqlitew_copy_source_row(
+                        &representatives[worder[wgi]]));
+                if worder[wgi] < win_rows.len() {
+                    sorted_win.push(
+                        sqlitew_copy_values(
+                            &win_rows[worder[wgi]]));
+                }
+                wgi = wgi + 1;
+            }
+            out_groups = sorted_out_groups;
+            representatives = sorted_reps;
+            if sorted_win.len() == win_rows.len() {
+                win_rows = sorted_win;
+            }
         }
     }
     gi = 0;
@@ -19558,6 +19734,17 @@ fn sqlitew_prepared_error(message: &String) -> SqliteWPreparedRow {
         rowid: 0, values: []
     };
 }
+// A NOT NULL failure carrying the would-be row image, so
+// BEFORE triggers still fire for the row (as in SQLite)
+// before the constraint error is reported or ignored.
+fn sqlitew_prepared_error_values(
+        message: &String, rowid: Int,
+        values: &List<SqliteValue>) -> SqliteWPreparedRow {
+    return SqliteWPreparedRow {
+        ok: false, error: message.slice(0, message.len()),
+        rowid: rowid, values: sqlitew_copy_values(values)
+    };
+}
 fn sqlitew_sequence_value(db: &mut SqliteWDb,
                            table_name: &String) -> Int {
     let seq = sqlitew_find_entry(db, &"table",
@@ -19861,9 +20048,10 @@ fn sqlitew_prepare_insert(db: &mut SqliteWDb,
             && !table.columns[i].generated
             && sqlitew_is_null(&assigned[i])
             && i != table.ipk_index {
-            return sqlitew_prepared_error(
+            return sqlitew_prepared_error_values(
                 &("NOT NULL constraint failed: " + table.name
-                    + "." + table.columns[i].name));
+                    + "." + table.columns[i].name),
+                0, &assigned);
         }
         i = i + 1;
     }
@@ -19882,9 +20070,10 @@ fn sqlitew_prepare_insert(db: &mut SqliteWDb,
         if table.columns[i].generated
             && table.columns[i].not_null
             && sqlitew_is_null(&assigned[i]) {
-            return sqlitew_prepared_error(
+            return sqlitew_prepared_error_values(
                 &("NOT NULL constraint failed: " + table.name
-                    + "." + table.columns[i].name));
+                    + "." + table.columns[i].name),
+                0, &assigned);
         }
         i = i + 1;
     }
@@ -19938,10 +20127,11 @@ fn sqlitew_prepare_insert(db: &mut SqliteWDb,
             if table.columns[i].not_null
                 && sqlitew_is_null(&assigned[i])
                 && i != table.ipk_index {
-                return sqlitew_prepared_error(
+                return sqlitew_prepared_error_values(
                     &("NOT NULL constraint failed: "
                         + table.name + "."
-                        + table.columns[i].name));
+                        + table.columns[i].name),
+                    rowid, &assigned);
             }
             i = i + 1;
         }
@@ -20757,7 +20947,9 @@ fn sqlitew_prepare_update(db: &mut SqliteWDb,
                         &("NOT NULL constraint failed: "
                             + table.name + "."
                             + table.columns[at].name));
-                    return sqlitew_prepared_error(&db.error);
+                    return sqlitew_prepared_error_values(
+                        &db.error, cell.rowid,
+                        &new_values);
                 }
                 if &new_values[at].kind != &"int" {
                     sqlitew_fail(db,
@@ -20816,7 +21008,8 @@ fn sqlitew_prepare_update(db: &mut SqliteWDb,
             sqlitew_fail(db,
                 &("NOT NULL constraint failed: " + table.name
                     + "." + table.columns[i].name));
-            return sqlitew_prepared_error(&db.error);
+            return sqlitew_prepared_error_values(
+                &db.error, new_rowid, &new_values);
         }
         i = i + 1;
     }
@@ -22361,6 +22554,32 @@ fn sqlitew_exec_trigger_body(db: &mut SqliteWDb,
     }
     return true;
 }
+// The explicit conflict algorithm written on an
+// INSERT/REPLACE/UPDATE statement ("replace" for the
+// REPLACE verb, the OR-clause word lowercased), or ""
+// when the statement writes none. An upsert tail is
+// not a conflict algorithm and yields "" here.
+fn sqlitew_explicit_conflict_mode(stmt: &String) -> String {
+    let first = sqlitew_sql_peek_word(stmt, 0);
+    if first == "REPLACE" {
+        return "replace";
+    }
+    if first != "INSERT" && first != "UPDATE" {
+        return "";
+    }
+    var pos = sqlitew_sql_read_ident(stmt, 0).next;
+    if sqlitew_sql_peek_word(stmt, pos) != "OR" {
+        return "";
+    }
+    pos = sqlitew_sql_read_ident(stmt, pos).next;
+    let word = sqlitew_sql_peek_word(stmt, pos);
+    if word == "REPLACE" { return "replace"; }
+    if word == "IGNORE" { return "ignore"; }
+    if word == "ABORT" { return "abort"; }
+    if word == "FAIL" { return "fail"; }
+    if word == "ROLLBACK" { return "rollback"; }
+    return "";
+}
 fn sqlitew_exec_trigger_statement(
         db: &mut SqliteWDb, stmt: &String,
         trigger_table: &SqliteWTable,
@@ -22374,11 +22593,34 @@ fn sqlitew_exec_trigger_statement(
     if word == "SELECT" {
         return sqlitew_exec_trigger_select(db, stmt, &ctx);
     }
-    if word == "INSERT" || word == "REPLACE" {
+    if word == "INSERT" || word == "REPLACE"
+        || word == "UPDATE" {
+        // Closure batch 19: an explicit conflict clause
+        // on this statement governs its whole trigger
+        // subprogram (SQLite semantics), unless an
+        // enclosing statement already set one -- then
+        // the enclosing clause wins over this one too.
+        let explicit = sqlitew_explicit_conflict_mode(stmt);
+        if explicit.len() > 0
+            && db.conflict_mode.len() == 0 {
+            db.conflict_mode = explicit.slice(
+                0, explicit.len());
+            var ok = false;
+            if word == "UPDATE" {
+                ok = sqlitew_exec_trigger_update(
+                    db, stmt, &ctx);
+            } else {
+                ok = sqlitew_exec_trigger_insert(
+                    db, stmt, &ctx);
+            }
+            db.conflict_mode = "";
+            return ok;
+        }
+        if word == "UPDATE" {
+            return sqlitew_exec_trigger_update(
+                db, stmt, &ctx);
+        }
         return sqlitew_exec_trigger_insert(db, stmt, &ctx);
-    }
-    if word == "UPDATE" {
-        return sqlitew_exec_trigger_update(db, stmt, &ctx);
     }
     if word == "DELETE" {
         return sqlitew_exec_trigger_delete(db, stmt, &ctx);
@@ -22599,13 +22841,47 @@ fn sqlitew_trigger_insert_one(db: &mut SqliteWDb,
         }
         return true;
     }
+    if mode == "ignore" {
+        // Closure batch 19: go through the full row
+        // path so BEFORE triggers fire for a row a
+        // constraint then rejects, as in SQLite. A
+        // foreign-key violation is never ignored.
+        let result = sqlitew_insert_row_full(db, table,
+            col_names, values, full_row);
+        if db.raise_kind == "ignore" {
+            db.raise_kind = "";
+        }
+        if result.ok {
+            return true;
+        }
+        if sqlitew_contains(&result.error,
+                &"constraint failed")
+            && !sqlitew_contains(&result.error,
+                &"FOREIGN KEY") {
+            db.error = "";
+            return true;
+        }
+        return sqlitew_fail(db, &result.error);
+    }
     let prepared = sqlitew_prepare_insert(
         db, table, col_names, values, full_row);
     if !prepared.ok {
-        if mode == "ignore"
-            && sqlitew_contains(&prepared.error,
-                &"NOT NULL constraint failed") {
-            return true;
+        if sqlitew_contains(&prepared.error,
+                &"NOT NULL constraint failed")
+            && (mode == "fail" || mode == "rollback"
+                || mode == "replace") {
+            // Fire BEFORE triggers, then report with
+            // FAIL/ROLLBACK statement semantics.
+            let result = sqlitew_insert_row_full(db,
+                table, col_names, values, full_row);
+            if db.raise_kind == "ignore" {
+                db.raise_kind = "";
+                return true;
+            }
+            if mode == "fail" || mode == "rollback" {
+                db.raise_kind = mode.slice(0, mode.len());
+            }
+            return sqlitew_fail(db, &result.error);
         }
         return sqlitew_fail(db, &prepared.error);
     }
@@ -22621,22 +22897,52 @@ fn sqlitew_trigger_insert_one(db: &mut SqliteWDb,
             db.raise_kind = "";
         }
         if !result.ok {
-            if mode == "ignore"
+            if (mode == "fail" || mode == "rollback")
                 && sqlitew_contains(&result.error,
                     &"constraint failed") {
-                return true;
+                db.raise_kind = mode.slice(0, mode.len());
             }
             return sqlitew_fail(db, &result.error);
         }
         return true;
     }
-    if mode == "ignore" {
-        return true;
-    }
     if mode == "fail" || mode == "rollback" {
+        // SQLite's UNIQUE message naming the column(s):
+        // the rowid/IPK conflict directly, a unique
+        // index through the unique checker.
+        var message = "UNIQUE constraint failed: "
+            + table.name;
+        var rowid_conflict = false;
+        var ci = 0;
+        while ci < conflicts.len() {
+            if !table.without_rowid
+                && conflicts[ci].rowid == prepared.rowid {
+                rowid_conflict = true;
+            }
+            ci = ci + 1;
+        }
+        if rowid_conflict {
+            var col_name = "rowid";
+            if table.ipk_index >= 0 {
+                col_name = table
+                    .columns[table.ipk_index].name.slice(
+                        0, table
+                            .columns[table.ipk_index]
+                            .name.len());
+            }
+            message = "UNIQUE constraint failed: "
+                + table.name + "." + col_name;
+        } else {
+            let _ = sqlitew_check_unique(db, table,
+                &prepared.values, prepared.rowid,
+                prepared.rowid);
+            if db.error.len() > 0 {
+                message = db.error.slice(
+                    0, db.error.len());
+            }
+        }
         db.raise_kind = mode.slice(0, mode.len());
-        return sqlitew_fail(db,
-            &("UNIQUE constraint failed: " + table.name));
+        return sqlitew_fail(db, &message);
     }
     if mode == "replace" {
         var i = 0;
@@ -23258,12 +23564,28 @@ fn sqlitew_exec_trigger_insert(db: &mut SqliteWDb,
                     + action));
         }
     }
+    if mode != "upsert" && db.conflict_mode.len() > 0 {
+        mode = db.conflict_mode.slice(
+            0, db.conflict_mode.len());
+    }
     if have_view {
-        if mode != "abort" {
+        // Closure batch 19: INSERT OR <conflict> /
+        // REPLACE into a view fires its INSTEAD OF
+        // triggers with that conflict algorithm governing
+        // the trigger program (db.conflict_mode, set by
+        // the statement wrapper); ON CONFLICT is refused
+        // with SQLite's own message. A view without an
+        // INSTEAD OF INSERT trigger reports that first,
+        // even for zero rows, as SQLite does.
+        if !sqlitew_view_has_instead(
+                db, &target_view, &"insert") {
             return sqlitew_fail(db,
-                &("INSERT OR <conflict> / ON CONFLICT into "
-                    + "a view is not supported: "
-                    + target_view.name));
+                &("cannot modify " + target_view.name
+                    + " because it is a view"));
+        }
+        if mode == "upsert" {
+            return sqlitew_fail(db,
+                &"cannot UPSERT a view");
         }
         var vr = 0;
         while vr < rows.len() {
@@ -23398,9 +23720,33 @@ fn sqlitew_exec_trigger_update(db: &mut SqliteWDb,
                                stmt: &String,
                                ctx: &SqliteWExprCtx) -> Bool {
     var pos = sqlitew_sql_read_ident(stmt, 0).next;
+    // Closure batch 19: UPDATE OR <conflict> -- the
+    // written clause, overridden by an enclosing
+    // statement's explicit clause when one is in force.
+    var mode = "abort";
     if sqlitew_sql_peek_word(stmt, pos) == "OR" {
-        return sqlitew_fail(db,
-            &"UPDATE OR <conflict> in trigger body is not supported");
+        pos = sqlitew_sql_read_ident(stmt, pos).next;
+        let word = sqlitew_sql_peek_word(stmt, pos);
+        pos = sqlitew_sql_read_ident(stmt, pos).next;
+        if word == "REPLACE" {
+            mode = "replace";
+        } else if word == "IGNORE" {
+            mode = "ignore";
+        } else if word == "ABORT" {
+            mode = "abort";
+        } else if word == "FAIL" {
+            mode = "fail";
+        } else if word == "ROLLBACK" {
+            mode = "rollback";
+        } else {
+            return sqlitew_fail(db,
+                &("unsupported UPDATE OR conflict clause: "
+                    + word));
+        }
+    }
+    if db.conflict_mode.len() > 0 {
+        mode = db.conflict_mode.slice(
+            0, db.conflict_mode.len());
     }
     var table_tok = sqlitew_sql_read_ident(stmt, pos);
     if !table_tok.ok {
@@ -23432,6 +23778,12 @@ fn sqlitew_exec_trigger_update(db: &mut SqliteWDb,
                 db, &table_tok.text);
             if !view.ok {
                 return sqlitew_fail(db, &view.error);
+            }
+            if !sqlitew_view_has_instead(
+                    db, &view, &"update") {
+                return sqlitew_fail(db,
+                    &("cannot modify " + view.name
+                        + " because it is a view"));
             }
             let view_table = sqlitew_view_table(&view);
             var set_at: List<Int> = [];
@@ -23548,9 +23900,9 @@ fn sqlitew_exec_trigger_update(db: &mut SqliteWDb,
                     &evaluated.value));
                 i = i + 1;
             }
-            if !sqlitew_update_row_full(db, &table,
+            if !sqlitew_update_row_mode(db, &table,
                     &rows[r], &parsed.cols, &values,
-                    &mut rebuild) {
+                    &mut rebuild, &mode) {
                 return false;
             }
             if db.raise_kind == "ignore" {
@@ -23599,6 +23951,12 @@ fn sqlitew_exec_trigger_delete(db: &mut SqliteWDb,
                 db, &table_tok.text);
             if !view.ok {
                 return sqlitew_fail(db, &view.error);
+            }
+            if !sqlitew_view_has_instead(
+                    db, &view, &"delete") {
+                return sqlitew_fail(db,
+                    &("cannot modify " + view.name
+                        + " because it is a view"));
             }
             let view_table = sqlitew_view_table(&view);
             let view_rows = sqlitew_view_rows(db, &view);
@@ -23796,11 +24154,29 @@ fn sqlitew_insert_row_full(db: &mut SqliteWDb,
                            full_row: Bool) -> SqliteWResult {
     let prepared = sqlitew_prepare_insert(
         db, table, col_names, values, full_row);
-    if !prepared.ok {
-        return sqlitew_result_error(&prepared.error);
-    }
     var empty_values: List<SqliteValue> = [];
     var no_cols: List<String> = [];
+    if !prepared.ok {
+        // A NOT NULL row still fires BEFORE INSERT
+        // triggers in SQLite (closure batch 19); a
+        // RAISE(IGNORE) there skips the row silently.
+        if prepared.values.len() == table.columns.len()
+            && sqlitew_contains(&prepared.error,
+                &"NOT NULL constraint failed") {
+            if !sqlitew_fire_triggers(db, table,
+                    &"before", &"insert", &no_cols,
+                    &empty_values, 0, false,
+                    &prepared.values, prepared.rowid,
+                    true) {
+                return sqlitew_result_error(&db.error);
+            }
+            if db.raise_kind == "ignore" {
+                db.raise_kind = "";
+                return sqlitew_result_ok(0, 0);
+            }
+        }
+        return sqlitew_result_error(&prepared.error);
+    }
     if !sqlitew_fire_triggers(db, table, &"before",
             &"insert", &no_cols, &empty_values, 0, false,
             &prepared.values, prepared.rowid, true) {
@@ -23863,12 +24239,54 @@ fn sqlitew_update_row_full(db: &mut SqliteWDb,
                            values: &List<SqliteValue>,
                            rebuild: &mut List<Int>)
         -> Bool {
+    return sqlitew_update_row_mode(db, table, cell,
+        col_names, values, rebuild, &"abort");
+}
+// Update one row honouring a conflict algorithm
+// (closure batch 19: UPDATE OR IGNORE / REPLACE /
+// ABORT / FAIL / ROLLBACK, on tables directly and
+// inherited through INSTEAD OF triggers on views).
+// BEFORE triggers fire for a row a constraint then
+// rejects, as in SQLite; AFTER triggers do not. A
+// skipped (ignored) row returns true with
+// db.raise_kind == "ignore" so callers do not count it.
+// Foreign-key violations are never ignored or replaced.
+fn sqlitew_update_row_mode(db: &mut SqliteWDb,
+                           table: &SqliteWTable,
+                           cell: &SqliteWCell,
+                           col_names: &List<String>,
+                           values: &List<SqliteValue>,
+                           rebuild: &mut List<Int>,
+                           mode: &String)
+        -> Bool {
     let prepared = sqlitew_prepare_update(
         db, table, cell, col_names, values);
+    let old_values = sqlitew_row_values(table, cell);
     if !prepared.ok {
+        if prepared.values.len() == table.columns.len()
+            && sqlitew_contains(&prepared.error,
+                &"NOT NULL constraint failed") {
+            if !sqlitew_fire_triggers(db, table,
+                    &"before", &"update", col_names,
+                    &old_values, cell.rowid, true,
+                    &prepared.values, prepared.rowid,
+                    true) {
+                return false;
+            }
+            if db.raise_kind == "ignore" {
+                return true;
+            }
+            if mode == "ignore" {
+                db.raise_kind = "ignore";
+                db.error = "";
+                return true;
+            }
+            if mode == "fail" || mode == "rollback" {
+                db.raise_kind = mode.slice(0, mode.len());
+            }
+        }
         return sqlitew_fail(db, &prepared.error);
     }
-    let old_values = sqlitew_row_values(table, cell);
     if !sqlitew_fire_triggers(db, table, &"before",
             &"update", col_names, &old_values, cell.rowid,
             true, &prepared.values, prepared.rowid, true) {
@@ -23880,15 +24298,112 @@ fn sqlitew_update_row_full(db: &mut SqliteWDb,
     }
     if !sqlitew_check_constraints(db, table,
             &prepared.values, prepared.rowid) {
+        if mode == "ignore"
+            && sqlitew_contains(&db.error,
+                &"CHECK constraint failed") {
+            db.raise_kind = "ignore";
+            db.error = "";
+            return true;
+        }
+        if (mode == "fail" || mode == "rollback")
+            && sqlitew_contains(&db.error,
+                &"constraint failed") {
+            db.raise_kind = mode.slice(0, mode.len());
+        }
         return false;
     }
     if !sqlitew_fk_child_check(db, table, &prepared.values,
             prepared.rowid, false) {
+        if mode == "fail" || mode == "rollback" {
+            db.raise_kind = mode.slice(0, mode.len());
+        }
         return false;
+    }
+    if mode == "ignore" || mode == "replace"
+        || mode == "fail" || mode == "rollback" {
+        // Rows (other than this one) the new image
+        // conflicts with on rowid / a unique index.
+        let conflicts = sqlitew_conflicting_rows(
+            db, table, &prepared);
+        if db.error.len() > 0 {
+            return false;
+        }
+        var others: List<SqliteWConflict> = [];
+        var ci = 0;
+        while ci < conflicts.len() {
+            var is_self = false;
+            if table.without_rowid {
+                is_self = true;
+                var k = 0;
+                while k < table.pk_columns.len() {
+                    let at = table.pk_columns[k].col_index;
+                    if sqlitew_value_compare(
+                            &conflicts[ci].values[at],
+                            &old_values[at],
+                            &table.pk_columns[k]
+                                .collate) != 0 {
+                        is_self = false;
+                    }
+                    k = k + 1;
+                }
+            } else {
+                is_self = conflicts[ci].rowid
+                    == cell.rowid;
+            }
+            if !is_self {
+                others.push(SqliteWConflict {
+                    rowid: conflicts[ci].rowid,
+                    values: sqlitew_copy_values(
+                        &conflicts[ci].values)
+                });
+            }
+            ci = ci + 1;
+        }
+        if others.len() > 0 {
+            if mode == "ignore" {
+                db.raise_kind = "ignore";
+                db.error = "";
+                return true;
+            }
+            if mode == "fail" || mode == "rollback" {
+                // Generate SQLite's UNIQUE message.
+                let _ = sqlitew_check_unique_ex2(db,
+                    table, &prepared.values,
+                    prepared.rowid, cell.rowid,
+                    &old_values, rebuild.len() > 0);
+                db.raise_kind = mode.slice(0, mode.len());
+                return false;
+            }
+            // REPLACE: delete the conflicting rows
+            // (foreign-key parent actions included),
+            // then fall through to the update itself.
+            ci = 0;
+            while ci < others.len() {
+                let found = sqlitew_find_cell_for_values(
+                    db, table, &others[ci].values,
+                    others[ci].rowid);
+                if found.found {
+                    var del_rebuild: List<Int> = [];
+                    if !sqlitew_delete_row_full(
+                            db, table, &found.cell,
+                            &mut del_rebuild) {
+                        return false;
+                    }
+                    if !sqlitew_rebuild_marked(
+                            db, table, &del_rebuild) {
+                        return false;
+                    }
+                }
+                ci = ci + 1;
+            }
+        }
     }
     if !sqlitew_check_unique_ex2(db, table,
             &prepared.values, prepared.rowid, cell.rowid,
             &old_values, rebuild.len() > 0) {
+        if mode == "fail" || mode == "rollback" {
+            db.raise_kind = mode.slice(0, mode.len());
+        }
         return false;
     }
     var extras: List<SqliteValue> = [];
@@ -23995,11 +24510,17 @@ fn sqlitew_statement_failed(db: &mut SqliteWDb,
 // expanded from the base table, other expressions named by
 // their text, as SQLite names them). INSERT through a view
 // needs only the columns. UPDATE/DELETE through a view
-// enumerate OLD rows, which this writer does for the simple
-// shape SELECT <exprs> FROM <one table> [WHERE <expr>];
+// enumerate OLD rows: directly for the simple shape
+// SELECT <exprs> FROM <one table> [WHERE <expr>], and
+// (closure batch 19) through the statement snapshot for
 // richer SELECTs (joins, grouping, ordering, limits,
-// subqueries) are refused by name for UPDATE/DELETE rather
-// than approximated. INSTEAD OF triggers fire through the
+// subqueries, compound, WITH, VALUES, a view or virtual
+// table as base), collected before any trigger fires.
+// INSERT OR <conflict> / REPLACE / UPDATE OR <conflict>
+// into a view govern the INSTEAD OF trigger program, as
+// in SQLite; ON CONFLICT into a view is refused with
+// SQLite's "cannot UPSERT a view". INSTEAD OF triggers
+// fire through the
 // same machinery as BEFORE/AFTER triggers (WHEN, UPDATE OF
 // columns, recursion rules, RAISE). Like SQLite, a view
 // modification reports changes = 0: the trigger program's
@@ -24521,6 +25042,20 @@ fn sqlitew_parse_view(sql: &String) -> SqliteWView {
         out.simple = false;
         out.where_expr = "";
     }
+    // Closure batch 19: aggregate or window select
+    // items cannot be evaluated per base row; OLD-row
+    // enumeration goes through the snapshot instead.
+    i = 0;
+    while i < out.select_exprs.len() {
+        if sqlitew_expr_has_aggregate(
+                &out.select_exprs[i])
+            || sqlitew_find_top_keyword(
+                &out.select_exprs[i], 0, &"OVER") >= 0 {
+            out.simple = false;
+            out.where_expr = "";
+        }
+        i = i + 1;
+    }
     if explicit_cols.len() > 0 {
         // Star expansion may change the count; checked in
         // sqlitew_load_view when a star is present.
@@ -24843,22 +25378,68 @@ fn sqlitew_copy_view_rows(v: &SqliteWViewRows)
         rows: rows
     };
 }
+// OLD rows of a complex view (join, grouping, ordering,
+// limit, subquery, compound, WITH, VALUES): the view is
+// materialised against the statement snapshot -- the
+// same snapshot model subqueries over views use -- and
+// its rows are enumerated from there, in view order.
+// Rows are collected before any INSTEAD OF trigger
+// fires, exactly as for a simple view, so trigger writes
+// cannot change the enumeration mid-statement.
+fn sqlitew_view_rows_snapshot(db: &mut SqliteWDb,
+                              view: &SqliteWView)
+        -> SqliteWViewRows {
+    var out = SqliteWViewRows {
+        ok: false, error: "", rows: []
+    };
+    let snapshot = sqlitew_snapshot_build(db);
+    var i = 0;
+    while i < snapshot.len() {
+        if sqlitew_name_eq(&snapshot[i].table.name,
+                &view.name) {
+            if !snapshot[i].table.ok {
+                out.error = snapshot[i].table.error.slice(
+                    0, snapshot[i].table.error.len());
+                return sqlitew_copy_view_rows(&out);
+            }
+            var r = 0;
+            while r < snapshot[i].rows.len() {
+                var row: List<SqliteValue> = [];
+                var k = 0;
+                while k < view.columns.len() {
+                    if k < snapshot[i].rows[r].len() {
+                        row.push(sqlitew_copy_value(
+                            &snapshot[i].rows[r][k]));
+                    } else {
+                        row.push(sqlitew_null());
+                    }
+                    k = k + 1;
+                }
+                out.rows.push(row);
+                r = r + 1;
+            }
+            out.ok = true;
+            return sqlitew_copy_view_rows(&out);
+        }
+        i = i + 1;
+    }
+    out.error = "no such view: "
+        + view.name.slice(0, view.name.len());
+    return sqlitew_copy_view_rows(&out);
+}
 fn sqlitew_view_rows(db: &mut SqliteWDb,
                      view: &SqliteWView) -> SqliteWViewRows {
     var out = SqliteWViewRows {
         ok: false, error: "", rows: []
     };
     if !view.simple || view.from_table.len() == 0 {
-        out.error = "INSTEAD OF trigger on view "
-            + view.name + ": view SELECT is not a simple "
-            + "single-table SELECT this writer can "
-            + "enumerate OLD rows for";
-        return sqlitew_copy_view_rows(&out);
+        return sqlitew_view_rows_snapshot(db, view);
     }
     var base = sqlitew_load_table(db, &view.from_table);
-    if !base.ok {
-        out.error = base.error.slice(0, base.error.len());
-        return sqlitew_copy_view_rows(&out);
+    if !base.ok || base.virtual {
+        // The base is itself a view or a virtual table:
+        // enumerate through the snapshot instead.
+        return sqlitew_view_rows_snapshot(db, view);
     }
     if view.from_alias.len() > 0 {
         base.name = view.from_alias.slice(
@@ -25282,26 +25863,13 @@ fn sqlitew_create_trigger(db: &mut SqliteWDb,
     i = 0;
     while i < statements.len() {
         let word = sqlitew_sql_peek_word(&statements[i], 0);
-        if word != "INSERT" && word != "UPDATE"
+        if word != "INSERT" && word != "REPLACE"
+            && word != "UPDATE"
             && word != "DELETE" && word != "SELECT" {
             sqlitew_rollback_statement(db);
             return sqlitew_fail(db,
                 &("unsupported statement in trigger body: "
                     + word));
-        }
-        if word == "INSERT"
-            && sqlitew_contains(
-                &sqlitew_sql_upper(&statements[i]),
-                &"SELECT") {
-            // Cheap guard; precise check at fire time.
-            var pos = sqlitew_sql_read_ident(
-                &statements[i], 0).next;
-            if sqlitew_sql_peek_word(&statements[i], pos)
-                == "OR" {
-                sqlitew_rollback_statement(db);
-                return sqlitew_fail(db,
-                    &"INSERT OR <conflict> in trigger body is not supported");
-            }
         }
         i = i + 1;
     }
