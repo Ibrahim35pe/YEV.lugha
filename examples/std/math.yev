@@ -1,0 +1,16 @@
+// Runnable example for std/math.yev (see docs/std/math.md).
+// Build and run: yevc run examples/std/math.yev
+// Expected stdout:
+// abs=7
+// clamp=100
+// pow=1024
+// gcd=12
+import "../../std/math.yev";
+
+fn main() -> Int {
+    println("abs=" + to_string(abs(0 - 7)));
+    println("clamp=" + to_string(clamp(150, 0, 100)));
+    println("pow=" + to_string(pow(2, 10)));
+    println("gcd=" + to_string(gcd(48, 36)));
+    return 0;
+}

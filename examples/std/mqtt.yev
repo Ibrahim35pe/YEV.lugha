@@ -1,0 +1,14 @@
+// Runnable example for std/mqtt.yev (see docs/std/mqtt.md).
+// Build and run: yevc run examples/std/mqtt.yev
+// Expected stdout:
+// topic_ok=true
+// filter_ok=true
+// wildcard_publish=false
+import "../../std/mqtt.yev";
+
+fn main() -> Int {
+    println("topic_ok=" + to_string(mqtt_validate_publish_topic(&"sensors/temperature")));
+    println("filter_ok=" + to_string(mqtt_validate_topic_filter(&"sensors/+")));
+    println("wildcard_publish=" + to_string(mqtt_validate_publish_topic(&"sensors/+")));
+    return 0;
+}

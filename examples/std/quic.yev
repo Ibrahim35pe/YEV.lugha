@@ -1,0 +1,16 @@
+// Runnable example for std/quic.yev (see docs/std/quic.md).
+// Build and run: yevc run examples/std/quic.yev
+// Expected stdout:
+// varint_len=4
+// roundtrip=16384
+// error=NO_ERROR
+import "../../std/quic.yev";
+
+fn main() -> Int {
+    let encoded = quic_encode_varint(16384);
+    let decoded = quic_read_varint(&encoded, 0);
+    println("varint_len=" + to_string(quic_varint_len(16384)));
+    println("roundtrip=" + to_string(decoded.value));
+    println("error=" + quic_error_name(0));
+    return 0;
+}

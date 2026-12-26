@@ -1,0 +1,14 @@
+// Runnable example for std/proptest.yev (see docs/std/proptest.md).
+// Build and run: yevc run examples/std/proptest.yev
+// Expected stdout:
+// property addition commutes: PASS cases=100 discarded=0 seed=42
+// edges=5
+import "../../std/proptest.yev";
+
+fn main() -> Int {
+    let config = prop_config_cases(42, 100);
+    let result = prop_pass_result(&"addition commutes", &config, 100, 0);
+    println(prop_result_report(&result));
+    println("edges=" + to_string(prop_int_edges(0, 10).len()));
+    return 0;
+}

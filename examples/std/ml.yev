@@ -1,0 +1,15 @@
+// Runnable example for std/ml.yev (see docs/std/ml.md).
+// Build and run: yevc run examples/std/ml.yev
+// Expected stdout:
+// mean=2.5
+// dot=30
+// sigmoid0=0.5
+import "../../std/ml.yev";
+
+fn main() -> Int {
+    let xs = [1.0, 2.0, 3.0, 4.0];
+    println("mean=" + to_string(ml_mean(&xs)));
+    println("dot=" + to_string(ml_dot(&xs, &xs)));
+    println("sigmoid0=" + to_string(ml_sigmoid(0.0)));
+    return 0;
+}

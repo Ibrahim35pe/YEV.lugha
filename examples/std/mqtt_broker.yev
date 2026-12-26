@@ -1,0 +1,14 @@
+// Runnable example for std/mqtt_broker.yev (see docs/std/mqtt_broker.md).
+// Build and run: yevc run examples/std/mqtt_broker.yev
+// Expected stdout:
+// config_copied=true
+// client_gen=1
+import "../../std/mqtt_broker.yev";
+
+fn main() -> Int {
+    var config = mqtt_broker_config();
+    var client = mqtt_broker_new_client(1, 0 - 1);
+    println("config_copied=" + to_string(mqtt_broker_clone_config(&config).maximum_packet_size == config.maximum_packet_size));
+    println("client_gen=" + to_string(client.gen));
+    return 0;
+}

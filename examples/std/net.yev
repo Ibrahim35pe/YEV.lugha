@@ -1,0 +1,16 @@
+// Runnable example for std/net.yev (see docs/std/net.md).
+// Build and run: yevc run examples/std/net.yev
+// Expected stdout:
+// ipv4=true
+// ipv6=true
+// joined=127.0.0.1:8080
+// backoff=800
+import "../../std/net.yev";
+
+fn main() -> Int {
+    println("ipv4=" + to_string(net_is_ipv4(&"127.0.0.1")));
+    println("ipv6=" + to_string(net_is_ipv6(&"::1")));
+    println("joined=" + net_join_host_port(&"127.0.0.1", 8080));
+    println("backoff=" + to_string(net_backoff_ms(3, 100, 10000)));
+    return 0;
+}

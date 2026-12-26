@@ -1,0 +1,14 @@
+// Runnable example for std/observability.yev (see docs/std/observability.md).
+// Build and run: yevc run examples/std/observability.yev
+// Expected stdout:
+// level=INFO
+// parsed=3
+// escaped=a\"b
+import "../../std/observability.yev";
+
+fn main() -> Int {
+    println("level=" + obs_level_name(2));
+    println("parsed=" + to_string(obs_parse_level(&"warn")));
+    println("escaped=" + obs_json_escape(&"a\"b"));
+    return 0;
+}

@@ -1,0 +1,15 @@
+// Runnable example for std/media_session.yev (see docs/std/media_session.md).
+// Build and run: yevc run examples/std/media_session.yev
+// Expected stdout:
+// state=idle
+// playing=false
+// has_current=false
+import "../../std/media_session.yev";
+
+fn main() -> Int {
+    var session = msess_new();
+    println("state=" + msess_state_name(MSESS_IDLE));
+    println("playing=" + to_string(msess_is_playing(&session)));
+    println("has_current=" + to_string(msess_has_current(&session)));
+    return 0;
+}

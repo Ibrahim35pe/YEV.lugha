@@ -1,0 +1,11 @@
+// Runnable example for std/net_idna.yev (see docs/std/net_idna.md).
+// Build and run: yevc run examples/std/net_idna.yev
+// Expected stdout:
+// ascii=xn--bcher-kva.de
+import "../../std/net_idna.yev";
+
+fn main() -> Int {
+    let options = ni_options_default();
+    println("ascii=" + ni_to_ascii(&"bücher.de", &options).value);
+    return 0;
+}

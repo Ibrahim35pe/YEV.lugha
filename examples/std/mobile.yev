@@ -1,0 +1,15 @@
+// Runnable example for std/mobile.yev (see docs/std/mobile.md).
+// Build and run: yevc run examples/std/mobile.yev
+// Expected stdout:
+// screens=1
+// route=/home
+import "../../std/mobile.yev";
+
+fn main() -> Int {
+    var app = mob_app_new(&"com.example.yev", &"YEV Demo", 1);
+    mob_app_add_screen(&mut app, &"home", &"/home", &"");
+    mob_app_set_entry(&mut app, &"home");
+    println("screens=" + to_string(mob_app_screen_count(&app)));
+    println("route=" + mob_app_screen_route(&app, &"home"));
+    return 0;
+}

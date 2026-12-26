@@ -1,0 +1,14 @@
+// Runnable example for std/plugin.yev (see docs/std/plugin.md).
+// Build and run: yevc run examples/std/plugin.yev
+// Expected stdout:
+// name_ok=true
+// version_ok=true
+// permissions=true
+import "../../std/plugin.yev";
+
+fn main() -> Int {
+    println("name_ok=" + to_string(plugin_name_valid(&"yev-tools")));
+    println("version_ok=" + to_string(plugin_version_valid(&"1.2.3")));
+    println("permissions=" + to_string(plugin_known_permissions().len() > 0));
+    return 0;
+}

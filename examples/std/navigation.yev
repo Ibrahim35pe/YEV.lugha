@@ -1,0 +1,18 @@
+// Runnable example for std/navigation.yev (see docs/std/navigation.md).
+// Build and run: yevc run examples/std/navigation.yev
+// Expected stdout:
+// routes=1
+// id=42
+import "../../std/navigation.yev";
+
+fn main() -> Int {
+    var nav = nav_new();
+    nav_add_route(&mut nav, &"/users/:id", &"user");
+    let matched = nav_match(&nav, &"/users/42");
+    println("routes=" + to_string(nav_route_count(&nav)));
+    match nav_match_param(&matched, &"id") {
+        Some(id) => println("id=" + id),
+        None => println("no match"),
+    };
+    return 0;
+}

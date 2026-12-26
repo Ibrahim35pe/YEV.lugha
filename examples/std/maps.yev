@@ -1,0 +1,14 @@
+// Runnable example for std/maps.yev (see docs/std/maps.md).
+// Build and run: yevc run examples/std/maps.yev
+// Expected stdout:
+// outcome=ok
+// clamp=1
+// blank=true
+import "../../std/maps.yev";
+
+fn main() -> Int {
+    println("outcome=" + maps_outcome_name(MAPS_OK));
+    println("clamp=" + to_string(maps_clamp(2.5, 0.0, 1.0)));
+    println("blank=" + to_string(maps_is_blank(&"")));
+    return 0;
+}

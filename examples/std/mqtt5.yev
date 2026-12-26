@@ -1,0 +1,15 @@
+// Runnable example for std/mqtt5.yev (see docs/std/mqtt5.md).
+// Build and run: yevc run examples/std/mqtt5.yev
+// Expected stdout:
+// reason=success
+// empty=true
+// u32=70000
+import "../../std/mqtt5.yev";
+
+fn main() -> Int {
+    println("reason=" + mqtt5_reason_name(0));
+    var props = mqtt5_properties();
+    println("empty=" + to_string(mqtt5_properties_is_empty(&props)));
+    println("u32=" + to_string(mqtt5_read_u32(&mqtt5_u32be(70000), 0)));
+    return 0;
+}

@@ -1,0 +1,14 @@
+// Runnable example for std/mobile_ui.yev (see docs/std/mobile_ui.md).
+// Build and run: yevc run examples/std/mobile_ui.yev
+// Expected stdout:
+// clamp=100
+// max=9
+// text=42
+import "../../std/mobile_ui.yev";
+
+fn main() -> Int {
+    println("clamp=" + to_string(mui_clamp(150, 0, 100)));
+    println("max=" + to_string(mui_max(3, 9)));
+    println("text=" + mui_int_to_string(42));
+    return 0;
+}

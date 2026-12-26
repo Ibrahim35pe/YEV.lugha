@@ -1,0 +1,16 @@
+// Runnable example for std/log.yev (see docs/std/log.md).
+// Build and run: yevc run examples/std/log.yev
+// Expected stdout:
+// level=INFO
+// parsed=2
+// sensitive=true
+// scrubbed=token=[redacted] done
+import "../../std/log.yev";
+
+fn main() -> Int {
+    println("level=" + log_level_name(2));
+    println("parsed=" + to_string(log_parse_level(&"info")));
+    println("sensitive=" + to_string(log_key_sensitive(&"password")));
+    println("scrubbed=" + log_scrub(&"token=abc123 done"));
+    return 0;
+}

@@ -1,0 +1,15 @@
+// Runnable example for std/media.yev (see docs/std/media.md).
+// Build and run: yevc run examples/std/media.yev
+// Expected stdout:
+// samples=80
+// silence=80
+// clamp=-32768
+import "../../std/media.yev";
+
+fn main() -> Int {
+    let tone = media_tone(440, 10, 8000, 500, 0);
+    println("samples=" + to_string(tone.len()));
+    println("silence=" + to_string(media_silence(10, 8000).len()));
+    println("clamp=" + to_string(media_clamp_sample(0 - 99999)));
+    return 0;
+}

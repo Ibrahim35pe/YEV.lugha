@@ -1,0 +1,14 @@
+// Runnable example for std/markdown.yev (see docs/std/markdown.md).
+// Build and run: yevc run examples/std/markdown.yev
+// Expected stdout:
+// <h1 id="hello-yev">Hello YEV</h1>
+// <p>Some <strong>bold</strong> text.</p>
+//
+// slug=hello-yev-world
+import "../../std/markdown.yev";
+
+fn main() -> Int {
+    println(md_to_html(&"# Hello YEV\n\nSome **bold** text.\n"));
+    println("slug=" + md_slug(&"Hello, YEV World!"));
+    return 0;
+}
