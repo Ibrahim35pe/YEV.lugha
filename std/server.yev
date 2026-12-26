@@ -3238,3 +3238,149 @@ fn server_websocket_decode(data: &String) -> ServerWsFrame {
     out.complete = true;
     return out;
 }
+
+// ---- closure batch 9 (stage 4 remainder): long-lived
+// WebSocket serving loop integrated with HTTP dispatch.
+// One connection: reads the HTTP request, answers the
+// RFC 6455 handshake when it is an upgrade (otherwise a
+// plain 400 and close), then serves frames until close,
+// error, EOF, or `max_messages` data messages handled.
+// Text/binary messages (fragmentation reassembled) go to
+// `handler`; Some(reply) is sent back with the same
+// opcode, None sends nothing. Ping is answered with pong
+// carrying the same payload; close is echoed. Returns the
+// number of data messages handled, or -1 when the listener
+// or handshake failed. ----
+fn server_ws_protocol_close(client: Int) -> Unit {
+    let payload = byte_string(3) + byte_string(234);
+    let frame = server_websocket_frame(
+        SERVER_WS_CLOSE, &payload);
+    tcp_send(client, &frame);
+}
+fn server_serve_websocket_n(
+    port: Int, max_messages: Int, read_timeout_ms: Int,
+    handler: fn(&String) -> Option<String>) -> Int {
+    let listener: Int = tcp_listen(port);
+    if listener < 0 {
+        return 0 - 1;
+    }
+    let client: Int = tcp_accept(listener);
+    tcp_close(listener);
+    if client < 0 {
+        return 0 - 1;
+    }
+    if read_timeout_ms > 0 {
+        tcp_set_timeout(client, read_timeout_ms);
+    }
+    var buffer = "";
+    var header_end = 0 - 1;
+    while header_end < 0 {
+        let chunk: String = tcp_recv(client);
+        if chunk.len() == 0 {
+            tcp_close(client);
+            return 0 - 1;
+        }
+        buffer = buffer + chunk;
+        header_end = server_header_end(&buffer);
+        if header_end < 0 && buffer.len() > SERVER_MAX_HEADER {
+            tcp_send(client,
+                &"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            tcp_close(client);
+            return 0 - 1;
+        }
+    }
+    let head = buffer.slice(0, header_end);
+    var rest = buffer.slice(header_end, buffer.len());
+    var request_ok = false;
+    var handshake = "";
+    match server_parse_request(&head) {
+        Some(request) => {
+            if server_is_websocket_upgrade(&request) {
+                handshake = server_websocket_handshake(
+                    &request);
+                request_ok = handshake.len() > 0;
+            }
+        },
+        None => {},
+    };
+    if !request_ok {
+        tcp_send(client,
+            &"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        tcp_close(client);
+        return 0 - 1;
+    }
+    tcp_send(client, &handshake);
+    var handled = 0;
+    var fragment = "";
+    var fragment_opcode = 0;
+    var open = true;
+    while open && (max_messages <= 0
+        || handled < max_messages) {
+        let frame = server_websocket_decode(&rest);
+        if !frame.complete {
+            let chunk: String = tcp_recv(client);
+            if chunk.len() == 0 {
+                open = false;
+            } else {
+                rest = rest + chunk;
+            }
+        } else if !frame.ok {
+            server_ws_protocol_close(client);
+            open = false;
+        } else {
+            rest = rest.slice(frame.consumed, rest.len());
+            if frame.opcode == SERVER_WS_PING {
+                tcp_send(client, &server_websocket_frame(
+                    SERVER_WS_PONG, &frame.payload));
+            } else if frame.opcode == SERVER_WS_PONG {
+                // Unsolicited pong: ignore (RFC 6455 5.5.3).
+            } else if frame.opcode == SERVER_WS_CLOSE {
+                tcp_send(client, &server_websocket_frame(
+                    SERVER_WS_CLOSE, &frame.payload));
+                open = false;
+            } else if frame.opcode == 1 || frame.opcode == 2 {
+                if fragment_opcode != 0 {
+                    server_ws_protocol_close(client);
+                    open = false;
+                } else if frame.fin {
+                    match handler(&frame.payload) {
+                        Some(reply) => {
+                            tcp_send(client,
+                                &server_websocket_frame(
+                                    frame.opcode, &reply));
+                        },
+                        None => {},
+                    };
+                    handled = handled + 1;
+                } else {
+                    fragment = frame.payload.slice(
+                        0, frame.payload.len());
+                    fragment_opcode = frame.opcode;
+                }
+            } else if frame.opcode == 0 {
+                if fragment_opcode == 0 {
+                    server_ws_protocol_close(client);
+                    open = false;
+                } else {
+                    fragment = fragment + frame.payload;
+                    if frame.fin {
+                        match handler(&fragment) {
+                            Some(reply) => {
+                                tcp_send(client,
+                                    &server_websocket_frame(
+                                        fragment_opcode,
+                                        &reply));
+                            },
+                            None => {},
+                        };
+                        handled = handled + 1;
+                        fragment = "";
+                        fragment_opcode = 0;
+                    }
+                }
+            }
+        }
+    }
+    tcp_close(client);
+    return handled;
+}
