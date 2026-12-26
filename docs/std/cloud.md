@@ -1,0 +1,176 @@
+# `std/cloud.yev`
+
+YEV cloud engine (written in YEV): an HTTP/1.1 client for
+simple cloud-style services, over the TCP syscalls, with
+bounded retries (exponential backoff) and HMAC-SHA256 request
+signing. Responses may be Content-Length or chunked; both are
+decoded. One request per connection (Connection: close).
+
+Signing: when a secret is configured, every request carries
+X-Yev-Timestamp: <unix ms>
+X-Yev-Signature: sha256=<HMAC-SHA256 hex>
+over the canonical string "METHOD\nPATH\nTIMESTAMP\nBODY"
+(cloud_canonical), so a server holding the same secret can
+verify method, path, freshness and body. An API key, when set,
+is sent as X-Api-Key.
+
+Honest limits: plain HTTP only -- this client does not
+speak TLS (std/tls.yev does, separately), so https:// URLs
+are rejected explicitly rather than
+silently downgraded; do not send secrets over untrusted
+networks. There is also no socket timeout builtin, so a peer
+that accepts and then never answers can block a request; the
+retry policy covers connect failures, empty replies, 429 and
+5xx, which are the failures a client can actually observe here.
+
+## Use
+
+Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+
+```text
+import "../../std/cloud.yev";
+```
+
+Adjust the path to where your file lives.
+
+## Example
+
+Runnable as `yevc run examples/std/cloud.yev` (verified by `scripts/check_closure_docs.py`, which extracts this block, compiles it and compares stdout):
+
+```yev
+// Runnable example for std/cloud.yev (see docs/std/cloud.md).
+// Build and run: yevc run examples/std/cloud.yev
+// Expected stdout:
+// canonical=GET
+// /items
+// 1000
+//
+// method_ok=true
+// header_safe=true
+// url_error=
+import "../../std/cloud.yev";
+
+fn main() -> Int {
+    let url = cloud_parse_url(&"http://example.com:8080/items");
+    println("canonical=" + cloud_canonical(&"GET", &"/items", 1000, &""));
+    println("method_ok=" + to_string(cloud_method_valid(&"GET")));
+    println("header_safe=" + to_string(cloud_header_safe(&"text/plain")));
+    println("url_error=" + url.error);
+    return 0;
+}
+```
+
+Output:
+
+```output
+canonical=GET
+/items
+1000
+
+method_ok=true
+header_safe=true
+url_error=
+```
+
+## Types
+
+- `struct CloudClient`
+- `struct CloudResponse`
+- `struct CloudUrl`
+- `struct CloudClientResult`
+- `struct CloudChunked`
+- `struct CloudHeader`
+- `struct CloudFullResponse`
+- `struct CloudAttemptEx`
+- `struct CloudQuery`
+- `struct CloudJsonString`
+- `struct CloudJsonInt`
+- `struct CloudJsonSpan`
+
+## Functions
+
+81 top-level functions. Methods on the types above are documented by their declarations in `std/cloud.yev` and by `yevc doc std/cloud.yev`.
+
+```text
+fn cloud_copy(s: &String) -> String
+fn cloud_client_new(host: &String, port: Int) -> CloudClient
+fn cloud_configure(client: &mut CloudClient, api_key: &String, secret: &String, max_retries: Int, backoff_ms: Int) -> Unit
+fn cloud_lower_ascii(s: &String) -> String
+fn cloud_url_error(tls: Bool, message: &String) -> CloudUrl
+fn cloud_parse_url(url: &String) -> CloudUrl
+fn cloud_client_from_url(url: &String) -> CloudClientResult
+fn cloud_hex_bytes(bytes: &List<Int>) -> String
+fn cloud_hmac_sha256_hex(secret: &String, message: &String) -> String
+fn cloud_canonical(method: &String, path: &String, timestamp: Int, body: &String) -> String
+fn cloud_sign(secret: &String, method: &String, path: &String, timestamp: Int, body: &String) -> String
+fn cloud_signature_valid(secret: &String, method: &String, path: &String, timestamp: Int, body: &String, signature: &String) -> Bool
+fn cloud_header_safe(value: &String) -> Bool
+fn cloud_method_valid(method: &String) -> Bool
+fn cloud_should_retry(status: Int) -> Bool
+fn cloud_full_path(client: &CloudClient, path: &String) -> String
+fn cloud_build_request(client: &CloudClient, method: &String, path: &String, body: &String, timestamp: Int) -> String
+fn cloud_response_status(raw: &String) -> Int
+fn cloud_hex_value(b: Int) -> Int
+fn cloud_decode_chunked(raw: &String) -> CloudChunked
+fn cloud_response_body(raw: &String) -> String
+fn cloud_response_complete(raw: &String) -> Bool
+fn cloud_attempt(client: &CloudClient, method: &String, path: &String, body: &String) -> CloudResponse
+fn cloud_request(client: &mut CloudClient, method: &String, path: &String, body: &String) -> CloudResponse
+fn cloud_get(client: &mut CloudClient, path: &String) -> CloudResponse
+fn cloud_post(client: &mut CloudClient, path: &String, body: &String) -> CloudResponse
+fn cloud_put(client: &mut CloudClient, path: &String, body: &String) -> CloudResponse
+fn cloud_delete(client: &mut CloudClient, path: &String) -> CloudResponse
+fn cloud_health(client: &mut CloudClient, path: &String) -> Bool
+fn cloud_backoff_ms(base_ms: Int, cap_ms: Int, attempt: Int) -> Int
+fn cloud_part_count(total_bytes: Int, part_bytes: Int) -> Int
+fn cloud_part_size(total_bytes: Int, part_bytes: Int, index: Int) -> Int
+fn cloud_content_type_for(name: &String) -> String
+fn cloud_presign_valid(expires_at_s: Int, now_s: Int, margin_s: Int) -> Bool
+fn cloud_index_of_from(haystack: &String, needle: &String, from: Int) -> Int
+fn cloud_header(name: &String, value: &String) -> CloudHeader
+fn cloud_full_header(response: &CloudFullResponse, name: &String) -> String
+fn cloud_header_name_valid(name: &String) -> Bool
+fn cloud_header_reserved(name: &String) -> Bool
+fn cloud_headers_valid(headers: &List<CloudHeader>) -> Bool
+fn cloud_parse_headers(raw: &String, names: &mut List<String>, values: &mut List<String>) -> Unit
+fn cloud_retry_after_ms(value: &String) -> Int
+fn cloud_status_is_success(status: Int) -> Bool
+fn cloud_status_is_redirect(status: Int) -> Bool
+fn cloud_status_is_client_error(status: Int) -> Bool
+fn cloud_status_is_server_error(status: Int) -> Bool
+fn cloud_copy_strings(list: &List<String>) -> List<String>
+fn cloud_full_make(ok: Bool, status: Int, body: &String, error: &String, attempts: Int, redirects: Int, final_path: &String, names: &List<String>, values: &List<String>) -> CloudFullResponse
+fn cloud_attempt_ex(client: &CloudClient, method: &String, path: &String, body: &String, headers: &List<CloudHeader>, content_type: &String) -> CloudAttemptEx
+fn cloud_redirect_path(client: &CloudClient, location: &String) -> String
+fn cloud_request_full(client: &mut CloudClient, method: &String, path: &String, body: &String, headers: &List<CloudHeader>, content_type: &String, max_redirects: Int) -> CloudFullResponse
+fn cloud_post_json(client: &mut CloudClient, path: &String, body: &String) -> CloudFullResponse
+fn cloud_url_encode(s: &String) -> String
+fn cloud_with_query(path: &String, names: &List<String>, values: &List<String>) -> String
+fn cloud_parse_query(query: &String) -> CloudQuery
+fn cloud_query_get(query: &CloudQuery, name: &String) -> String
+fn cloud_link_next(link_header: &String) -> String
+fn cloud_json_escape(s: &String) -> String
+fn cloud_json_value_at(body: &String, key: &String) -> Int
+fn cloud_json_string_field(body: &String, key: &String) -> CloudJsonString
+fn cloud_json_int_field(body: &String, key: &String) -> CloudJsonInt
+fn cloud_signature_fresh_valid(secret: &String, method: &String, path: &String, timestamp: Int, body: &String, signature: &String, now_ms: Int, window_ms: Int) -> Bool
+fn cloud_set_timeout(client: &mut CloudClient, timeout_ms: Int) -> Unit
+fn cloud_days_from_civil(year: Int, month: Int, day: Int) -> Int
+fn cloud_month_number(name: &String) -> Int
+fn cloud_parse_fixed_uint(text: &String, from: Int, count: Int) -> Int
+fn cloud_parse_http_date(value: &String) -> Int
+fn cloud_retry_after_ms_at(value: &String, now_s: Int) -> Int
+fn cloud_hmac_sha256_bytes(key: &List<Int>, message: &String) -> List<Int>
+fn cloud_string_bytes(s: &String) -> List<Int>
+fn cloud_sigv4_uri_encode(s: &String, keep_slash: Bool) -> String
+fn cloud_sigv4_canonical_query(query: &String) -> String
+fn cloud_sigv4_authorization(secret: &String, access_key: &String, region: &String, service: &String, method: &String, host: &String, path: &String, query: &String, payload: &String, amz_date: &String, date_stamp: &String, content_type: &String) -> String
+fn cloud_json_skip_ws(s: &String, from: Int) -> Int
+fn cloud_json_string_end(s: &String, from: Int) -> Int
+fn cloud_json_value_end(s: &String, from: Int) -> Int
+fn cloud_json_member_span(s: &String, obj_start: Int, key: &String) -> CloudJsonSpan
+fn cloud_json_element_span(s: &String, arr_start: Int, index: Int) -> CloudJsonSpan
+fn cloud_json_path_span(body: &String, path: &String) -> CloudJsonSpan
+fn cloud_json_path_text(body: &String, path: &String) -> CloudJsonString
+fn cloud_json_path_int(body: &String, path: &String) -> CloudJsonInt
+```
