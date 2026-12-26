@@ -28,9 +28,12 @@
 // SIFT-style scale-space keypoints with 128-d descriptors
 // and Lowe-ratio descriptor matching, FFT cross-correlation
 // template matching with exact NCC scoring, and phase
-// correlation. Honest limits: no PNG/JPEG codec here
-// (JPEG decode is in std/media.yev), SIFT extrema are not
-// sub-pixel refined, no camera capture (device backend).
+// correlation. Closure batch 11 adds sub-pixel/sub-scale
+// Taylor-refined SIFT with optional initial doubling,
+// float-centre descriptors, and multi-scale + sub-pixel
+// FFT template matching. Honest limits: no PNG/JPEG
+// codec here (JPEG decode is in std/media.yev), no
+// camera capture (device backend).
 // Empty/invalid images never crash: every operation tolerates
 // 0x0 and documents its fallback.
 
@@ -3542,4 +3545,811 @@ fn vision_phase_correlation(a: &VisionImage,
     return VisionShift {
         found: true, dx: dx, dy: dy,
         score_milli: toInt(best * 1000.0) };
+}
+
+// ---- closure batch 11 stage 3: sub-pixel/sub-scale SIFT
+// refinement, initial image doubling, float-centre
+// descriptors, multi-scale + sub-pixel FFT matching ----
+//
+// Batch 10 left named remainders here: SIFT extrema were
+// integer pixels with no initial doubling. This section
+// closes both, additively (vision_sift_keypoints above is
+// unchanged): vision_sift_keypoints_refined runs the same
+// Lowe pipeline plus the standard quadratic (Taylor)
+// refinement of each DoG extremum in (x, y, scale) --
+// gradient/Hessian from central differences, solve
+// H*offset = -g, move to the nearest integer sample and
+// repeat (max 5 moves, reject if the offset still exceeds
+// half a sample), contrast tested at the refined value
+// D + 0.5*g.offset -- and optional initial 2x bilinear
+// doubling of the base octave (Lowe's recommendation, so
+// sigma 1.6 structure in the doubled image covers finer
+// detail in the original). Orientation histograms and
+// descriptors are sampled at the refined float centre with
+// bilinearly interpolated gradients. Positions/scales are
+// reported in original-image milli-units. Honest limits:
+// descriptor sample spacing is still one octave sigma,
+// at most 4 octaves (plus the doubled base), matching is
+// still brute force (no kd-tree/FLANN), and this is not a
+// bit-exact clone of any reference SIFT (OpenCV was not
+// available on this machine to compare against; the checks
+// compare against known scene geometry instead).
+//
+// FFT matching gains: vision_template_match_fft_multiscale
+// searches caller-supplied template scales (bilinear
+// resize + the batch-10 FFT/NCC match at each scale) and
+// vision_template_match_fft_subpixel parabolically
+// interpolates the exact NCC score surface around the FFT
+// peak for a fractional location. Neither claims rotation
+// invariance (that is what the SIFT descriptors are for);
+// a log-polar Fourier-Mellin estimator is not claimed.
+
+struct VisionKeypointF {
+    // Refined position in original-image pixels, x1000.
+    x_milli: Int,
+    y_milli: Int,
+    // Refined absolute sigma in original pixels, x1000.
+    scale_milli: Int,
+    orientation_milli: Int,
+    // |DoG| at the refined extremum, x1000.
+    response_milli: Int,
+    descriptor: List<Float>
+}
+
+struct VisionMatchF {
+    found: Bool,
+    // Fractional top-left location, pixels x1000.
+    x_milli: Int,
+    y_milli: Int,
+    score_milli: Int,
+    // Template scale that won, x1000 (1000 = original).
+    scale_milli: Int
+}
+
+// Bilinear gradient (magnitude, orientation) at a float
+// position of a float image.
+fn vision_gradient_f(img: &List<Float>, w: Int, h: Int,
+                     x: Float, y: Float) -> List<Float> {
+    let gx = vision_sample_float(img, w, h, x + 1.0, y)
+        - vision_sample_float(img, w, h, x - 1.0, y);
+    let gy = vision_sample_float(img, w, h, x, y + 1.0)
+        - vision_sample_float(img, w, h, x, y - 1.0);
+    var out: List<Float> = [];
+    out.push(vision_sqrt_float(gx * gx + gy * gy));
+    out.push(vision_atan2(gy, gx));
+    return out;
+}
+
+// Quadratic refinement of a DoG extremum. Returns
+// [ok, x, y, level, value] with float coordinates in
+// octave pixels / DoG level units; ok=0 when the extremum
+// does not settle within half a sample in 5 moves or the
+// Hessian is singular.
+fn vision_sift_refine(dogs: &List<List<Float>>, w: Int,
+                      h: Int, level0: Int, x0: Int,
+                      y0: Int) -> List<Float> {
+    var level = level0;
+    var x = x0;
+    var y = y0;
+    var step = 0;
+    while step < 6 {
+        if level < 1 || level > dogs.len() - 2
+            || x < 1 || x >= w - 1 || y < 1 || y >= h - 1 {
+            return [0.0, toFloat(x0), toFloat(y0),
+                toFloat(level0), 0.0];
+        }
+        let c = dogs[level][y * w + x];
+        let gx = (dogs[level][y * w + x + 1]
+            - dogs[level][y * w + x - 1]) / 2.0;
+        let gy = (dogs[level][(y + 1) * w + x]
+            - dogs[level][(y - 1) * w + x]) / 2.0;
+        let gs = (dogs[level + 1][y * w + x]
+            - dogs[level - 1][y * w + x]) / 2.0;
+        let dxx = dogs[level][y * w + x + 1]
+            + dogs[level][y * w + x - 1] - 2.0 * c;
+        let dyy = dogs[level][(y + 1) * w + x]
+            + dogs[level][(y - 1) * w + x] - 2.0 * c;
+        let dss = dogs[level + 1][y * w + x]
+            + dogs[level - 1][y * w + x] - 2.0 * c;
+        let dxy = (dogs[level][(y + 1) * w + x + 1]
+            - dogs[level][(y + 1) * w + x - 1]
+            - dogs[level][(y - 1) * w + x + 1]
+            + dogs[level][(y - 1) * w + x - 1]) / 4.0;
+        let dxs = (dogs[level + 1][y * w + x + 1]
+            - dogs[level + 1][y * w + x - 1]
+            - dogs[level - 1][y * w + x + 1]
+            + dogs[level - 1][y * w + x - 1]) / 4.0;
+        let dys = (dogs[level + 1][(y + 1) * w + x]
+            - dogs[level + 1][(y - 1) * w + x]
+            - dogs[level - 1][(y + 1) * w + x]
+            + dogs[level - 1][(y - 1) * w + x]) / 4.0;
+        // Solve H * offset = -g by Cramer's rule.
+        let det = dxx * (dyy * dss - dys * dys)
+            - dxy * (dxy * dss - dys * dxs)
+            + dxs * (dxy * dys - dyy * dxs);
+        if vision_abs_float(det) < 1.0e-12 {
+            return [0.0, toFloat(x0), toFloat(y0),
+                toFloat(level0), 0.0];
+        }
+        let ox = (0.0 - gx * (dyy * dss - dys * dys)
+            + gy * (dxy * dss - dys * dxs)
+            - gs * (dxy * dys - dyy * dxs)) / det;
+        let oy = (gx * (dxy * dss - dys * dxs)
+            - gy * (dxx * dss - dxs * dxs)
+            + gs * (dxx * dys - dxy * dxs)) / det;
+        let os = (0.0 - gx * (dxy * dys - dyy * dxs)
+            + gy * (dxx * dys - dxy * dxs)
+            - gs * (dxx * dyy - dxy * dxy)) / det;
+        if vision_abs_float(ox) <= 0.5
+            && vision_abs_float(oy) <= 0.5
+            && vision_abs_float(os) <= 0.5 {
+            return [1.0, toFloat(x) + ox,
+                toFloat(y) + oy, toFloat(level) + os,
+                c + 0.5 * (gx * ox + gy * oy + gs * os)];
+        }
+        // Move to the nearest integer sample and retry.
+        var mx = 0;
+        var my = 0;
+        var ms = 0;
+        if ox > 0.5 { mx = 1; }
+        if ox < 0.0 - 0.5 { mx = 0 - 1; }
+        if oy > 0.5 { my = 1; }
+        if oy < 0.0 - 0.5 { my = 0 - 1; }
+        if os > 0.5 { ms = 1; }
+        if os < 0.0 - 0.5 { ms = 0 - 1; }
+        x = x + mx;
+        y = y + my;
+        level = level + ms;
+        step = step + 1;
+    }
+    return [0.0, toFloat(x0), toFloat(y0),
+        toFloat(level0), 0.0];
+}
+
+// Dominant orientations at a float centre (36-bin
+// histogram, Gaussian-weighted, parabolic peak
+// interpolation, secondary peaks >= 80%).
+fn vision_sift_orientations_f(img: &List<Float>, w: Int,
+                              h: Int, cx: Float,
+                              cy: Float,
+                              sigma: Float) -> List<Float> {
+    var hist: List<Float> = [];
+    var i = 0;
+    while i < 36 {
+        hist.push(0.0);
+        i = i + 1;
+    }
+    var radius = toInt(4.5 * sigma + 0.5);
+    if radius < 1 { radius = 1; }
+    var dy = 0 - radius;
+    while dy <= radius {
+        var dx = 0 - radius;
+        while dx <= radius {
+            let px = cx + toFloat(dx);
+            let py = cy + toFloat(dy);
+            if px >= 1.0 && py >= 1.0
+                && px < toFloat(w - 1)
+                && py < toFloat(h - 1) {
+                let grad = vision_gradient_f(
+                    img, w, h, px, py);
+                var ang = grad[1];
+                let two_pi = 6.283185307179586;
+                while ang < 0.0 { ang = ang + two_pi; }
+                while ang >= two_pi { ang = ang - two_pi; }
+                var bin = toInt(ang / two_pi * 36.0);
+                if bin >= 36 { bin = 35; }
+                let weight = vision_exp(
+                    0.0 - toFloat(dx * dx + dy * dy)
+                        / (2.0 * 2.25 * sigma * sigma));
+                hist[bin] = hist[bin] + grad[0] * weight;
+            }
+            dx = dx + 1;
+        }
+        dy = dy + 1;
+    }
+    var peak = 0.0;
+    i = 0;
+    while i < 36 {
+        if hist[i] > peak { peak = hist[i]; }
+        i = i + 1;
+    }
+    var out: List<Float> = [];
+    i = 0;
+    while peak > 0.0 && i < 36 {
+        if hist[i] >= 0.8 * peak
+            && hist[i] >= hist[(i + 35) % 36]
+            && hist[i] >= hist[(i + 1) % 36] {
+            let left = hist[(i + 35) % 36];
+            let centre = hist[i];
+            let right = hist[(i + 1) % 36];
+            let denom = left - 2.0 * centre + right;
+            var offset = 0.0;
+            if denom != 0.0 {
+                offset = 0.5 * (left - right) / denom;
+            }
+            if offset > 1.0 { offset = 1.0; }
+            if offset < 0.0 - 1.0 { offset = 0.0 - 1.0; }
+            var ang = (toFloat(i) + offset) / 36.0
+                * 6.283185307179586;
+            while ang < 0.0 { ang = ang + 6.283185307179586; }
+            while ang >= 6.283185307179586 {
+                ang = ang - 6.283185307179586;
+            }
+            out.push(ang);
+        }
+        i = i + 1;
+    }
+    if out.len() == 0 {
+        out.push(0.0);
+    }
+    return out;
+}
+
+// 128-d descriptor at a float centre; same layout,
+// weighting and normalisation as vision_sift_descriptor,
+// with bilinearly interpolated gradients.
+fn vision_sift_descriptor_f(img: &List<Float>, w: Int,
+                            h: Int, cx: Float, cy: Float,
+                            spacing: Float,
+                            orientation: Float)
+        -> List<Float> {
+    var desc: List<Float> = [];
+    var i = 0;
+    while i < 128 {
+        desc.push(0.0);
+        i = i + 1;
+    }
+    let cos_o = vision_cos(orientation);
+    let sin_o = vision_sin(orientation);
+    var sy = 0 - 8;
+    while sy < 8 {
+        var sx = 0 - 8;
+        while sx < 8 {
+            let rx = (toFloat(sx) * cos_o
+                - toFloat(sy) * sin_o) * spacing;
+            let ry = (toFloat(sx) * sin_o
+                + toFloat(sy) * cos_o) * spacing;
+            let px = cx + rx;
+            let py = cy + ry;
+            if px >= 1.0 && py >= 1.0
+                && px < toFloat(w - 1)
+                && py < toFloat(h - 1) {
+                let grad = vision_gradient_f(
+                    img, w, h, px, py);
+                var rel = grad[1] - orientation;
+                let two_pi = 6.283185307179586;
+                while rel < 0.0 { rel = rel + two_pi; }
+                while rel >= two_pi { rel = rel - two_pi; }
+                let weight = vision_exp(
+                    0.0 - toFloat(sx * sx + sy * sy)
+                        / (2.0 * 64.0));
+                let mag = grad[0] * weight;
+                let cell_x = (toFloat(sx) + 8.0) / 4.0 - 0.5;
+                let cell_y = (toFloat(sy) + 8.0) / 4.0 - 0.5;
+                let bin_f = rel / two_pi * 8.0;
+                var dyi = 0;
+                while dyi < 2 {
+                    let cyy = toInt(cell_y) + dyi
+                        - (if cell_y < 0.0 { 1 } else { 0 });
+                    let wy = 1.0 - vision_abs_float(
+                        cell_y - toFloat(cyy));
+                    var dxi = 0;
+                    while dxi < 2 {
+                        let cxx = toInt(cell_x) + dxi
+                            - (if cell_x < 0.0 { 1 } else { 0 });
+                        let wx = 1.0 - vision_abs_float(
+                            cell_x - toFloat(cxx));
+                        var dbi = 0;
+                        while dbi < 2 {
+                            var bin = toInt(bin_f) + dbi;
+                            let wb = 1.0 - vision_abs_float(
+                                bin_f - toFloat(bin));
+                            bin = ((bin % 8) + 8) % 8;
+                            if cxx >= 0 && cxx < 4 && cyy >= 0
+                                && cyy < 4 && wx > 0.0
+                                && wy > 0.0 && wb > 0.0 {
+                                let at = (cyy * 4 + cxx) * 8
+                                    + bin;
+                                desc[at] = desc[at]
+                                    + mag * wx * wy * wb;
+                            }
+                            dbi = dbi + 1;
+                        }
+                        dxi = dxi + 1;
+                    }
+                    dyi = dyi + 1;
+                }
+            }
+            sx = sx + 1;
+        }
+        sy = sy + 1;
+    }
+    var round = 0;
+    while round < 2 {
+        var norm = 0.0;
+        i = 0;
+        while i < 128 {
+            norm = norm + desc[i] * desc[i];
+            i = i + 1;
+        }
+        norm = vision_sqrt_float(norm);
+        if norm <= 0.0 {
+            norm = 1.0;
+            round = 1;
+        }
+        i = 0;
+        while i < 128 {
+            var v = desc[i] / norm;
+            if round == 0 && v > 0.2 {
+                v = 0.2;
+            }
+            desc[i] = v;
+            i = i + 1;
+        }
+        round = round + 1;
+    }
+    return desc;
+}
+
+// Refined SIFT keypoints, strongest |DoG| first, capped
+// at max_points (<= 0 means 500). With double_initial the
+// base octave is the 2x bilinear upsample of the input
+// (positions/scales are still reported in original
+// coordinates). Images smaller than 16x16 yield none.
+fn vision_sift_keypoints_refined(
+        img: &VisionImage, max_points: Int,
+        double_initial: Bool) -> List<VisionKeypointF> {
+    var points: List<VisionKeypointF> = [];
+    if !vision_is_valid(img) || img.width < 16
+        || img.height < 16 {
+        var empty: List<VisionKeypointF> = [];
+        return empty;
+    }
+    var cap = max_points;
+    if cap <= 0 { cap = 500; }
+    var base: List<Float> = [];
+    var bw = img.width;
+    var bh = img.height;
+    // Original-image pixels per base-octave pixel.
+    var factor = 1.0;
+    if double_initial {
+        factor = 0.5;
+        bw = img.width * 2;
+        bh = img.height * 2;
+        var src: List<Float> = [];
+        var i = 0;
+        while i < img.width * img.height {
+            src.push(toFloat(vision_clamp_pixel(
+                img.pixels[i])) / 255.0);
+            i = i + 1;
+        }
+        var y = 0;
+        while y < bh {
+            var x = 0;
+            while x < bw {
+                base.push(vision_sample_float(
+                    &src, img.width, img.height,
+                    (toFloat(x) + 0.5) / 2.0 - 0.5,
+                    (toFloat(y) + 0.5) / 2.0 - 0.5));
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+    } else {
+        var i = 0;
+        while i < bw * bh {
+            base.push(toFloat(vision_clamp_pixel(
+                img.pixels[i])) / 255.0);
+            i = i + 1;
+        }
+    }
+    let scales = 3;
+    var octave = 0;
+    while octave < 5 && bw >= 16 && bh >= 16 {
+        var levels: List<List<Float>> = [];
+        var sigmas: List<Float> = [];
+        var level = 0;
+        var prev_sigma = 0.0;
+        var current = base;
+        while level < scales + 3 {
+            let sigma = 1.6 * vision_pow(2.0,
+                toFloat(level) / toFloat(scales));
+            sigmas.push(sigma);
+            let inc = vision_sqrt_float(
+                sigma * sigma - prev_sigma * prev_sigma);
+            current = vision_gaussian_blur_float(
+                &current, bw, bh, inc);
+            var copy: List<Float> = [];
+            var ci = 0;
+            while ci < current.len() {
+                copy.push(current[ci]);
+                ci = ci + 1;
+            }
+            levels.push(copy);
+            prev_sigma = sigma;
+            level = level + 1;
+        }
+        var dogs: List<List<Float>> = [];
+        level = 0;
+        while level < scales + 2 {
+            var dog: List<Float> = [];
+            var i = 0;
+            while i < bw * bh {
+                dog.push(levels[level + 1][i]
+                    - levels[level][i]);
+                i = i + 1;
+            }
+            dogs.push(dog);
+            level = level + 1;
+        }
+        level = 1;
+        while level <= scales {
+            var y = 1;
+            while y < bh - 1 {
+                var x = 1;
+                while x < bw - 1 {
+                    let v = dogs[level][y * bw + x];
+                    if vision_abs_float(v) > 0.015 {
+                        var is_max = true;
+                        var is_min = true;
+                        var dl = 0 - 1;
+                        while dl <= 1 {
+                            var dy = 0 - 1;
+                            while dy <= 1 {
+                                var dx = 0 - 1;
+                                while dx <= 1 {
+                                    if dl != 0 || dy != 0
+                                        || dx != 0 {
+                                        let nv = dogs[level + dl]
+                                            [(y + dy) * bw
+                                                + x + dx];
+                                        if nv >= v {
+                                            is_max = false;
+                                        }
+                                        if nv <= v {
+                                            is_min = false;
+                                        }
+                                    }
+                                    dx = dx + 1;
+                                }
+                                dy = dy + 1;
+                            }
+                            dl = dl + 1;
+                        }
+                        if is_max || is_min {
+                            let refined = vision_sift_refine(
+                                &dogs, bw, bh, level, x, y);
+                            if refined[0] > 0.5
+                                && vision_abs_float(
+                                    refined[4]) > 0.03 {
+                                // Edge rejection at the
+                                // integer extremum.
+                                let dxx = dogs[level]
+                                        [y * bw + x + 1]
+                                    + dogs[level]
+                                        [y * bw + x - 1]
+                                    - 2.0 * v;
+                                let dyy = dogs[level]
+                                        [(y + 1) * bw + x]
+                                    + dogs[level]
+                                        [(y - 1) * bw + x]
+                                    - 2.0 * v;
+                                let dxy = (dogs[level]
+                                            [(y + 1) * bw
+                                                + x + 1]
+                                        - dogs[level]
+                                            [(y + 1) * bw
+                                                + x - 1]
+                                        - dogs[level]
+                                            [(y - 1) * bw
+                                                + x + 1]
+                                        + dogs[level]
+                                            [(y - 1) * bw
+                                                + x - 1])
+                                    / 4.0;
+                                let trace = dxx + dyy;
+                                let det = dxx * dyy
+                                    - dxy * dxy;
+                                if det > 0.0
+                                    && trace * trace / det
+                                        < 12.1 {
+                                    let sigma = 1.6
+                                        * vision_pow(2.0,
+                                            refined[3]
+                                            / toFloat(
+                                                scales));
+                                    let orientations =
+                                        vision_sift_orientations_f(
+                                            &levels[level],
+                                            bw, bh,
+                                            refined[1],
+                                            refined[2],
+                                            sigma);
+                                    var oi = 0;
+                                    while oi
+                                        < orientations.len() {
+                                        let desc =
+                                            vision_sift_descriptor_f(
+                                                &levels[level],
+                                                bw, bh,
+                                                refined[1],
+                                                refined[2],
+                                                sigma,
+                                                orientations[oi]);
+                                        var deg =
+                                            orientations[oi]
+                                            * 180.0
+                                            / 3.141592653589793;
+                                        while deg >= 360.0 {
+                                            deg = deg - 360.0;
+                                        }
+                                        points.push(
+                                            VisionKeypointF {
+                                            x_milli: toInt(
+                                                refined[1]
+                                                * factor
+                                                * 1000.0),
+                                            y_milli: toInt(
+                                                refined[2]
+                                                * factor
+                                                * 1000.0),
+                                            scale_milli: toInt(
+                                                sigma * factor
+                                                * 1000.0),
+                                            orientation_milli:
+                                                toInt(deg
+                                                    * 1000.0),
+                                            response_milli:
+                                                toInt(
+                                                vision_abs_float(
+                                                    refined[4])
+                                                * 1000.0),
+                                            descriptor: desc });
+                                        oi = oi + 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    x = x + 1;
+                }
+                y = y + 1;
+            }
+            level = level + 1;
+        }
+        let nw = bw / 2;
+        let nh = bh / 2;
+        var next: List<Float> = [];
+        var y = 0;
+        while y < nh {
+            var x = 0;
+            while x < nw {
+                next.push(levels[scales][(2 * y) * bw + 2 * x]);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        base = next;
+        bw = nw;
+        bh = nh;
+        octave = octave + 1;
+        factor = factor * 2.0;
+    }
+    var a = 1;
+    while a < points.len() {
+        var b = a;
+        while b > 0 && points[b].response_milli
+            > points[b - 1].response_milli {
+            let tmp = points[b];
+            points[b] = points[b - 1];
+            points[b - 1] = tmp;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    while points.len() > cap {
+        match points.pop() { Some(v) => {}, None => {} };
+    }
+    return points;
+}
+
+// Lowe-ratio matching over refined keypoints (same
+// contract as vision_match_keypoints).
+fn vision_match_keypoints_f(
+        query: &List<VisionKeypointF>,
+        train: &List<VisionKeypointF>, ratio_milli: Int,
+        cross_check: Bool) -> List<VisionDescriptorMatch> {
+    var q: List<List<Float>> = [];
+    var i = 0;
+    while i < query.len() {
+        var copy: List<Float> = [];
+        var j = 0;
+        while j < query[i].descriptor.len() {
+            copy.push(query[i].descriptor[j]);
+            j = j + 1;
+        }
+        q.push(copy);
+        i = i + 1;
+    }
+    var t: List<List<Float>> = [];
+    i = 0;
+    while i < train.len() {
+        var copy: List<Float> = [];
+        var j = 0;
+        while j < train[i].descriptor.len() {
+            copy.push(train[i].descriptor[j]);
+            j = j + 1;
+        }
+        t.push(copy);
+        i = i + 1;
+    }
+    return vision_match_descriptor_vectors(
+        &q, &t, ratio_milli, cross_check);
+}
+
+// Exact NCC score of `template` placed at (x, y) in
+// `img`, x1000; -1001 when the placement is invalid or
+// either side is flat. Brute force over the template.
+fn vision_ncc_score_at(img: &VisionImage,
+                       template: &VisionImage,
+                       x: Int, y: Int) -> Int {
+    if !vision_is_valid(img) || !vision_is_valid(template)
+        || x < 0 || y < 0
+        || x + template.width > img.width
+        || y + template.height > img.height {
+        return 0 - 1001;
+    }
+    let area = template.width * template.height;
+    var t_sum = 0.0;
+    var p_sum = 0.0;
+    var ty = 0;
+    while ty < template.height {
+        var tx = 0;
+        while tx < template.width {
+            t_sum = t_sum + toFloat(vision_clamp_pixel(
+                template.pixels[ty * template.width + tx]));
+            p_sum = p_sum + toFloat(vision_clamp_pixel(
+                img.pixels[(y + ty) * img.width + x + tx]));
+            tx = tx + 1;
+        }
+        ty = ty + 1;
+    }
+    let t_mean = t_sum / toFloat(area);
+    let p_mean = p_sum / toFloat(area);
+    var num = 0.0;
+    var t_var = 0.0;
+    var p_var = 0.0;
+    ty = 0;
+    while ty < template.height {
+        var tx = 0;
+        while tx < template.width {
+            let tv = toFloat(vision_clamp_pixel(
+                template.pixels[ty * template.width + tx]))
+                - t_mean;
+            let pv = toFloat(vision_clamp_pixel(
+                img.pixels[(y + ty) * img.width + x + tx]))
+                - p_mean;
+            num = num + tv * pv;
+            t_var = t_var + tv * tv;
+            p_var = p_var + pv * pv;
+            tx = tx + 1;
+        }
+        ty = ty + 1;
+    }
+    if t_var <= 0.0 || p_var <= 0.0 {
+        return 0 - 1001;
+    }
+    return toInt(num / vision_sqrt_float(t_var * p_var)
+        * 1000.0);
+}
+
+// Parabolic peak offset from three samples (-1, 0, +1);
+// 0 when the samples do not form a peak.
+fn vision_parabolic_offset(left: Float, centre: Float,
+                           right: Float) -> Float {
+    let denom = left - 2.0 * centre + right;
+    if denom >= 0.0 {
+        return 0.0;
+    }
+    var offset = 0.5 * (left - right) / denom;
+    if offset > 1.0 { offset = 1.0; }
+    if offset < 0.0 - 1.0 { offset = 0.0 - 1.0; }
+    return offset;
+}
+
+// FFT template matching with a sub-pixel peak: the FFT
+// finds the integer peak, then the exact NCC surface
+// around it is parabolically interpolated in x and y.
+fn vision_template_match_fft_subpixel(
+        img: &VisionImage, template: &VisionImage)
+        -> VisionMatchF {
+    let none = VisionMatchF {
+        found: false, x_milli: 0, y_milli: 0,
+        score_milli: 0 - 1001, scale_milli: 1000 };
+    let peak = vision_template_match_fft(img, template);
+    if !peak.found {
+        return none;
+    }
+    var ox = 0.0;
+    var oy = 0.0;
+    if peak.x > 0
+        && peak.x + template.width < img.width {
+        ox = vision_parabolic_offset(
+            toFloat(vision_ncc_score_at(
+                img, template, peak.x - 1, peak.y)),
+            toFloat(peak.score_milli),
+            toFloat(vision_ncc_score_at(
+                img, template, peak.x + 1, peak.y)));
+    }
+    if peak.y > 0
+        && peak.y + template.height < img.height {
+        oy = vision_parabolic_offset(
+            toFloat(vision_ncc_score_at(
+                img, template, peak.x, peak.y - 1)),
+            toFloat(peak.score_milli),
+            toFloat(vision_ncc_score_at(
+                img, template, peak.x, peak.y + 1)));
+    }
+    return VisionMatchF {
+        found: true,
+        x_milli: toInt((toFloat(peak.x) + ox) * 1000.0),
+        y_milli: toInt((toFloat(peak.y) + oy) * 1000.0),
+        score_milli: peak.score_milli,
+        scale_milli: 1000 };
+}
+
+// Multi-scale FFT template matching: the template is
+// bilinearly resized to each scale in scales_milli
+// (1000 = original size; empty means just 1000) and
+// matched with vision_template_match_fft; the best NCC
+// score wins and its scale is reported. Scales that make
+// the template smaller than 4x4 or larger than the image
+// are skipped.
+fn vision_template_match_fft_multiscale(
+        img: &VisionImage, template: &VisionImage,
+        scales_milli: &List<Int>) -> VisionMatchF {
+    var best = VisionMatchF {
+        found: false, x_milli: 0, y_milli: 0,
+        score_milli: 0 - 1001, scale_milli: 0 };
+    if !vision_is_valid(img) || !vision_is_valid(template) {
+        return best;
+    }
+    var scales: List<Int> = [];
+    var i = 0;
+    while i < scales_milli.len() {
+        scales.push(scales_milli[i]);
+        i = i + 1;
+    }
+    if scales.len() == 0 {
+        scales.push(1000);
+    }
+    i = 0;
+    while i < scales.len() {
+        let scale = scales[i];
+        if scale > 0 {
+            let nw = template.width * scale / 1000;
+            let nh = template.height * scale / 1000;
+            if nw >= 4 && nh >= 4 && nw <= img.width
+                && nh <= img.height {
+                var resized = vision_resize_bilinear(
+                    template, nw, nh);
+                if scale == 1000 {
+                    resized = vision_clone(template);
+                }
+                let m = vision_template_match_fft(
+                    img, &resized);
+                if m.found
+                    && m.score_milli > best.score_milli {
+                    best = VisionMatchF {
+                        found: true,
+                        x_milli: m.x * 1000,
+                        y_milli: m.y * 1000,
+                        score_milli: m.score_milli,
+                        scale_milli: scale };
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return best;
 }
