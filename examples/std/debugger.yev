@@ -1,0 +1,14 @@
+// Runnable example for std/debugger.yev (see docs/std/debugger.md).
+// Build and run: yevc run examples/std/debugger.yev
+// Expected stdout:
+// hit=true
+// hits=1
+import "../../std/debugger.yev";
+
+fn main() -> Int {
+    var dbg = debugger_new(100);
+    dbg_breakpoint(&mut dbg, &"loop-top");
+    println("hit=" + to_string(dbg_hit(&mut dbg, &"loop-top")));
+    println("hits=" + to_string(dbg_hits(&dbg, &"loop-top")));
+    return 0;
+}

@@ -1,0 +1,14 @@
+// Runnable example for std/device.yev (see docs/std/device.md).
+// Build and run: yevc run examples/std/device.yev
+// Expected stdout:
+// trim=yev
+// space=true
+// mem_known=true
+import "../../std/device.yev";
+
+fn main() -> Int {
+    println("trim=" + device_trim(&"  yev  "));
+    println("space=" + to_string(device_is_space(32)));
+    println("mem_known=" + to_string(device_mem_total_kb() > 0));
+    return 0;
+}

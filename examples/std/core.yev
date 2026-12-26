@@ -1,0 +1,19 @@
+// Runnable example for std/core.yev (see docs/std/core.md).
+// Build and run: yevc run examples/std/core.yev
+// Expected stdout:
+// identity=42
+// type=Int
+// swapped=2/1
+import "../../std/core.yev";
+
+fn main() -> Int {
+    println("identity=" + to_string(identity(42)));
+    let boxed = any_int(7);
+    println("type=" + typeOf(clone(&boxed)).name);
+    var a: Ref<Int> = ref_new(1);
+    var b: Ref<Int> = ref_new(2);
+    swap(&mut a, &mut b);
+    println("swapped=" + to_string(a.value) + "/" + to_string(b.value));
+    assert(a.value == 2, "swap worked");
+    return 0;
+}

@@ -1,0 +1,20 @@
+// Runnable example for std/decimal.yev (see docs/std/decimal.md).
+// Build and run: yevc run examples/std/decimal.yev
+// Expected stdout:
+// sum=0.3
+// zero=0
+import "../../std/decimal.yev";
+
+fn main() -> Int {
+    match decimal_parse(&"0.1") {
+        Some(a) => {
+            match decimal_parse(&"0.2") {
+                Some(b) => println("sum=" + decimal_to_string(&decimal_add(&a, &b))),
+                None => println("parse failed"),
+            };
+        },
+        None => println("parse failed"),
+    };
+    println("zero=" + decimal_to_string(&decimal_zero()));
+    return 0;
+}

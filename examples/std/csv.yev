@@ -1,0 +1,22 @@
+// Runnable example for std/csv.yev (see docs/std/csv.md).
+// Build and run: yevc run examples/std/csv.yev
+// Expected stdout:
+// rows=3
+// first=ali=90
+// formatted="a,b",c
+import "../../std/csv.yev";
+
+fn main() -> Int {
+    match csv_parse(&"name,score\nali,90\nsara,95\n") {
+        Ok(rows) => {
+            println("rows=" + to_string(rows.len()));
+            println("first=" + rows[1][0] + "=" + rows[1][1]);
+        },
+        Err(e) => println("error=" + e),
+    };
+    match csv_format_row(&["a,b", "c"]) {
+        Ok(line) => println("formatted=" + line),
+        Err(e) => println("error=" + e),
+    };
+    return 0;
+}

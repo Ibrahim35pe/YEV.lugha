@@ -1,0 +1,13 @@
+// Runnable example for std/dns_policy.yev (see docs/std/dns_policy.md).
+// Build and run: yevc run examples/std/dns_policy.yev
+// Expected stdout:
+// next=shop.example.com
+// ede=DNSSEC Bogus
+import "../../std/dns_policy.yev";
+
+fn main() -> Int {
+    let step = dp_minimise_next(&"www.shop.example.com", 1, 2);
+    println("next=" + step.query_name);
+    println("ede=" + dp_ede_name(6));
+    return 0;
+}

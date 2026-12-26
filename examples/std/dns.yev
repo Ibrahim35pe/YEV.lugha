@@ -1,0 +1,14 @@
+// Runnable example for std/dns.yev (see docs/std/dns.md).
+// Build and run: yevc run examples/std/dns.yev
+// Expected stdout:
+// valid=true
+// invalid=false
+// query_len=29
+import "../../std/dns.yev";
+
+fn main() -> Int {
+    println("valid=" + to_string(dns_validate_name(&"example.com")));
+    println("invalid=" + to_string(dns_validate_name(&"-bad-.com")));
+    println("query_len=" + to_string(dns_build_query(4660, &"example.com", 1).len()));
+    return 0;
+}

@@ -1,0 +1,15 @@
+// Runnable example for std/contracts.yev (see docs/std/contracts.md).
+// Build and run: yevc run examples/std/contracts.yev
+// Expected stdout:
+// kind=pre
+// blank=true
+import "../../std/contracts.yev";
+
+fn main() -> Int {
+    var c = contract_new(&"withdraw");
+    contract_require(&mut c, &"amount_positive", 50 > 0);
+    contract_ensure(&mut c, &"balance_not_negative", 100 - 50 >= 0);
+    println("kind=" + contract_kind_name(CONTRACT_PRE));
+    println("blank=" + to_string(contract_is_blank(&" ")));
+    return 0;
+}

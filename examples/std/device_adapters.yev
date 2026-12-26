@@ -1,0 +1,14 @@
+// Runnable example for std/device_adapters.yev (see docs/std/device_adapters.md).
+// Build and run: yevc run examples/std/device_adapters.yev
+// Expected stdout:
+// min_sdk=21
+// permission=android.permission.CAMERA
+// feature=android.hardware.camera.any
+import "../../std/device_adapters.yev";
+
+fn main() -> Int {
+    println("min_sdk=" + to_string(adp_min_sdk(ADP_CAMERA)));
+    println("permission=" + adp_permission(ADP_CAMERA, 0));
+    println("feature=" + adp_feature(ADP_CAMERA, 0));
+    return 0;
+}

@@ -1,0 +1,17 @@
+// Runnable example for std/datetime.yev (see docs/std/datetime.md).
+// Build and run: yevc run examples/std/datetime.yev
+// Expected stdout:
+// leap_2024=true
+// feb_2024=29
+// epoch_year=1970
+// roundtrip=0
+import "../../std/datetime.yev";
+
+fn main() -> Int {
+    println("leap_2024=" + to_string(dt_is_leap(2024)));
+    println("feb_2024=" + to_string(dt_days_in_month(2024, 2)));
+    let epoch = dt_from_unix_ms(0);
+    println("epoch_year=" + to_string(epoch.year));
+    println("roundtrip=" + to_string(dt_to_unix_ms(&epoch)));
+    return 0;
+}

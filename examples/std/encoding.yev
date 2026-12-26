@@ -1,0 +1,16 @@
+// Runnable example for std/encoding.yev (see docs/std/encoding.md).
+// Build and run: yevc run examples/std/encoding.yev
+// Expected stdout:
+// base64=WUVW
+// decoded=YEV
+import "../../std/encoding.yev";
+
+fn main() -> Int {
+    let encoded = base64_encode(&"YEV");
+    println("base64=" + encoded);
+    match base64_decode(&encoded) {
+        Some(text) => println("decoded=" + text),
+        None => println("decode failed"),
+    };
+    return 0;
+}

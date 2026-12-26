@@ -1,0 +1,16 @@
+// Runnable example for std/contacts_calendar.yev (see docs/std/contacts_calendar.md).
+// Build and run: yevc run examples/std/contacts_calendar.yev
+// Expected stdout:
+// phone=+201001234567
+// email_ok=true
+// email=ibrahim@example.com
+// contains=true
+import "../../std/contacts_calendar.yev";
+
+fn main() -> Int {
+    println("phone=" + cc_normalize_phone(&"+20 100-123-4567"));
+    println("email_ok=" + to_string(cc_email_valid(&"ibrahim@example.com")));
+    println("email=" + cc_normalize_email(&"  Ibrahim@Example.COM "));
+    println("contains=" + to_string(cc_contains_ci(&"Hello YEV", &"yev")));
+    return 0;
+}

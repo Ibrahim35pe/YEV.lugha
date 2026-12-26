@@ -1,0 +1,17 @@
+// Runnable example for std/compiler_runtime.yev (see docs/std/compiler_runtime.md).
+// Build and run: yevc run examples/std/compiler_runtime.yev
+// Expected stdout:
+// stages=9
+// valid=true
+// reproducible=true
+// profile=debug
+import "../../std/compiler_runtime.yev";
+
+fn main() -> Int {
+    let stages = crt_pipeline_stages();
+    println("stages=" + to_string(stages.len()));
+    println("valid=" + to_string(crt_pipeline_valid(&stages)));
+    println("reproducible=" + to_string(crt_reproducible_ready(true, true, false, false)));
+    println("profile=" + crt_profile_name(0));
+    return 0;
+}

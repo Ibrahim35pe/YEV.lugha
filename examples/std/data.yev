@@ -1,0 +1,18 @@
+// Runnable example for std/data.yev (see docs/std/data.md).
+// Build and run: yevc run examples/std/data.yev
+// Expected stdout:
+// json={"name":"yev","version":1}
+import "../../std/data.yev";
+
+fn main() -> Int {
+    match parseJson(&"{\"name\": \"yev\", \"version\": 1}") {
+        Ok(value) => {
+            match stringifyJson(&value) {
+                Ok(text) => println("json=" + text),
+                Err(e) => println("error=" + e),
+            };
+        },
+        Err(e) => println("error=" + e),
+    };
+    return 0;
+}

@@ -1,0 +1,15 @@
+// Runnable example for std/game.yev (see docs/std/game.md).
+// Build and run: yevc run examples/std/game.yev
+// Expected stdout:
+// alive=true
+// roll=2
+import "../../std/game.yev";
+
+fn main() -> Int {
+    var world = game_world_new(800.0, 600.0);
+    game_world_seed(&mut world, 42);
+    let id = game_spawn(&mut world, 1, 10.0, 20.0, 1.0, 0.0, 16.0, 16.0, 3);
+    println("alive=" + to_string(game_is_alive(&world, id)));
+    println("roll=" + to_string(game_rand_range(&mut world, 1, 6)));
+    return 0;
+}

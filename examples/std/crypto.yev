@@ -1,0 +1,17 @@
+// Runnable example for std/crypto.yev (see docs/std/crypto.md).
+// Build and run: yevc run examples/std/crypto.yev
+// Expected stdout:
+// hex=594556
+// roundtrip=YEV
+// valid=true
+// equal=true
+import "../../std/crypto.yev";
+
+fn main() -> Int {
+    let bytes = crypto_bytes_of(&"YEV");
+    println("hex=" + crypto_hex(&bytes));
+    println("roundtrip=" + crypto_string_of(&bytes));
+    println("valid=" + to_string(crypto_bytes_valid(&bytes)));
+    println("equal=" + to_string(crypto_ct_equal(&bytes, &bytes)));
+    return 0;
+}

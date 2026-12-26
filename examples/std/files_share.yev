@@ -1,0 +1,16 @@
+// Runnable example for std/files_share.yev (see docs/std/files_share.md).
+// Build and run: yevc run examples/std/files_share.yev
+// Expected stdout:
+// normalized=a/c.txt
+// basename=intro.md
+// extension=jpg
+// safe=my file_.txt
+import "../../std/files_share.yev";
+
+fn main() -> Int {
+    println("normalized=" + fsh_normalize_path(&"a/./b/../c.txt"));
+    println("basename=" + fsh_basename(&"docs/guide/intro.md"));
+    println("extension=" + fsh_extension(&"photo.JPG"));
+    println("safe=" + fsh_sanitize_filename(&"my file?.txt"));
+    return 0;
+}

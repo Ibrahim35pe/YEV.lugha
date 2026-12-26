@@ -1,0 +1,15 @@
+// Runnable example for std/concurrent.yev (see docs/std/concurrent.md).
+// Build and run: yevc run examples/std/concurrent.yev
+// Expected stdout:
+// counter=42
+// mutex=7
+import "../../std/concurrent.yev";
+
+fn main() -> Int {
+    var counter = atomic_int_new(41);
+    atomic_int_store(counter, atomic_int_load(counter) + 1);
+    println("counter=" + to_string(atomic_int_load(counter)));
+    var cell = mutex_new(7);
+    println("mutex=" + to_string(mutex_peek_int(cell)));
+    return 0;
+}

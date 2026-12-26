@@ -1,0 +1,18 @@
+// Runnable example for std/diff.yev (see docs/std/diff.md).
+// Build and run: yevc run examples/std/diff.yev
+// Expected stdout:
+// lcs=2
+// similarity_milli=666
+// joined=one
+// 2
+// three
+import "../../std/diff.yev";
+
+fn main() -> Int {
+    let a = ["one", "two", "three"];
+    let b = ["one", "2", "three"];
+    println("lcs=" + to_string(diff_lcs_length(&a, &b)));
+    println("similarity_milli=" + to_string(diff_similarity_milli(&a, &b)));
+    println("joined=" + diff_join_lines(&b));
+    return 0;
+}

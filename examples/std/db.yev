@@ -1,0 +1,17 @@
+// Runnable example for std/db.yev (see docs/std/db.md).
+// Build and run: yevc run examples/std/db.yev
+// Expected stdout:
+// tables=1
+// rows=2
+import "../../std/db.yev";
+
+fn main() -> Int {
+    var db = db_new();
+    db_create_table(&mut db, &"items", ["name", "price"]);
+    db_insert(&mut db, &"items", [db_text(&"pen"), db_int(5)]);
+    db_insert(&mut db, &"items", [db_text(&"book"), db_int(20)]);
+    let result = db_run(&db, &db_query(&"items"));
+    println("tables=" + to_string(db_table_names(&db).len()));
+    println("rows=" + to_string(result.rows.len()));
+    return 0;
+}
