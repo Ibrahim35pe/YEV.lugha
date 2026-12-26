@@ -18,7 +18,11 @@
 // mu-law/A-law, Standard MIDI File read/write and MFCCs. There
 // is no audio device here: playback/recording/sessions/routing
 // are a platform backend's job (session policy model:
-// std/media_session.yev); no MP3/AAC/FLAC codec. This layer
+// std/media_session.yev). Closure batch 10 stage 3 adds a
+// native FLAC encoder/decoder (fixed-predictor encode;
+// LPC/decorrelation decode, CRC-verified) and an MP3/AAC
+// decision layer that validates frame headers and reports
+// stream facts without claiming PCM decoding. This layer
 // makes and inspects the samples. (std/media.yev has a broader
 // media toolkit; this package is the focused audio one.)
 //
@@ -2288,4 +2292,1342 @@ fn audio_mfcc(buf: &AudioBuffer, fft_size: Int, filters: Int,
         c = c + 1;
     }
     return out;
+}
+
+// ---- closure batch 10 stage 3: FLAC codec + MP3/AAC
+// decision layer ----
+//
+// FLAC is a real native-stream codec, not a container
+// trick: the encoder writes STREAMINFO + frames with
+// constant/verbatim/fixed-predictor (orders 0..4)
+// subframes and Rice-coded residuals (partition order 0,
+// escape to raw when Rice would expand), choosing the
+// smallest subframe per channel; the decoder additionally
+// handles LPC subframes, Rice partitions of any order,
+// wasted bits, left/side, right/side and mid/side stereo,
+// 8/12/16/20/24-bit samples (scaled to this package's
+// 16-bit buffers), and verifies the header CRC-8 and frame
+// CRC-16, failing closed (None) on any inconsistency.
+// That covers what reference encoders (ffmpeg/libFLAC)
+// emit for ordinary files, which the checks prove in both
+// directions. Honest limits: no Ogg-FLAC, no embedded
+// cuesheet/picture decoding (metadata blocks are skipped),
+// the STREAMINFO MD5 is written as zero ("unset", allowed
+// by the spec) and not verified on decode, seek tables are
+// ignored, and encoding is fixed-predictor only (no LPC
+// analysis or stereo decorrelation search), so files are
+// larger than libFLAC's but losslessly identical.
+//
+// MP3/AAC are a decision layer only, by design: full
+// MPEG-audio / AAC PCM decoding is a large codec of its
+// own and is NOT claimed here. audio_mp3_inspect /
+// audio_aac_adts_inspect parse and validate every frame
+// header in the stream (ID3v2 skipped, ID3v1 tolerated),
+// reporting format, sample rate, channels, bitrate, frame
+// count and duration, with supported_decode=false so a
+// caller routes the bytes to a platform decoder instead
+// of mistaking inspection for decoding. Reason codes:
+// 0 ok, 1 unknown signature, 2 truncated/invalid frame,
+// 3 unsupported variant (non-Layer-III, free-format,
+// PCE channel config, reserved indices), 4 inconsistent
+// stream (sample rate/channel change mid-stream).
+// Durations are frame-count durations: MP3 encoder
+// delay/padding (Xing/LAME gapless trimming) is not
+// subtracted, so they can exceed the trimmed length by
+// a frame or two.
+
+struct AudioFlacInfo {
+    ok: Bool,
+    sample_rate: Int,
+    channels: Int,
+    bits_per_sample: Int,
+    total_samples: Int,
+    metadata_blocks: Int
+}
+
+struct AudioCodecDecision {
+    // 0 unknown, 1 MP3, 2 AAC (ADTS), 3 FLAC.
+    format: Int,
+    // True only when this package can decode PCM itself.
+    supported_decode: Bool,
+    ok: Bool,
+    sample_rate: Int,
+    channels: Int,
+    bitrate_kbps: Int,
+    frames: Int,
+    duration_ms: Int,
+    reason: Int
+}
+
+struct AudioBitWriter {
+    bytes: List<Int>,
+    acc: Int,
+    nbits: Int
+}
+
+fn audio_bw_new() -> AudioBitWriter {
+    var bytes: List<Int> = [];
+    return AudioBitWriter { bytes: bytes, acc: 0, nbits: 0 };
+}
+
+fn audio_bw_write(bw: &mut AudioBitWriter, value: Int,
+                  bits: Int) -> Unit {
+    var i = bits - 1;
+    while i >= 0 {
+        let bit = (value >> i) & 1;
+        bw.acc = (bw.acc << 1) | bit;
+        bw.nbits = bw.nbits + 1;
+        if bw.nbits == 8 {
+            bw.bytes.push(bw.acc & 255);
+            bw.acc = 0;
+            bw.nbits = 0;
+        }
+        i = i - 1;
+    }
+}
+
+fn audio_bw_write_signed(bw: &mut AudioBitWriter,
+                         value: Int, bits: Int) -> Unit {
+    let mask = (1 << bits) - 1;
+    audio_bw_write(bw, value & mask, bits);
+}
+
+fn audio_bw_unary(bw: &mut AudioBitWriter,
+                  quotient: Int) -> Unit {
+    var i = 0;
+    while i < quotient {
+        audio_bw_write(bw, 0, 1);
+        i = i + 1;
+    }
+    audio_bw_write(bw, 1, 1);
+}
+
+fn audio_bw_align(bw: &mut AudioBitWriter) -> Unit {
+    while bw.nbits != 0 {
+        audio_bw_write(bw, 0, 1);
+    }
+}
+
+fn audio_bytes_to_string(bytes: &List<Int>) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < bytes.len() {
+        pieces.push(byte_string(bytes[i] & 255));
+        i = i + 1;
+    }
+    return audio_join_pieces(pieces);
+}
+
+struct AudioBitReader {
+    data: String,
+    pos: Int,
+    bit: Int,
+    ok: Bool
+}
+
+fn audio_br_read(br: &mut AudioBitReader, bits: Int) -> Int {
+    var value = 0;
+    var i = 0;
+    while i < bits {
+        if br.pos >= br.data.len() {
+            br.ok = false;
+            return 0;
+        }
+        let byte = br.data.byte_at(br.pos);
+        let b = (byte >> (7 - br.bit)) & 1;
+        value = (value << 1) | b;
+        br.bit = br.bit + 1;
+        if br.bit == 8 {
+            br.bit = 0;
+            br.pos = br.pos + 1;
+        }
+        i = i + 1;
+    }
+    return value;
+}
+
+fn audio_br_read_signed(br: &mut AudioBitReader,
+                        bits: Int) -> Int {
+    let raw = audio_br_read(br, bits);
+    if bits > 0 && ((raw >> (bits - 1)) & 1) == 1 {
+        return raw - (1 << bits);
+    }
+    return raw;
+}
+
+fn audio_br_unary(br: &mut AudioBitReader) -> Int {
+    var count = 0;
+    while true {
+        if br.pos >= br.data.len() || count > 1048576 {
+            br.ok = false;
+            return 0;
+        }
+        let b = audio_br_read(br, 1);
+        if b == 1 {
+            return count;
+        }
+        count = count + 1;
+    }
+    return count;
+}
+
+fn audio_br_align(br: &mut AudioBitReader) -> Unit {
+    if br.bit != 0 {
+        br.bit = 0;
+        br.pos = br.pos + 1;
+    }
+}
+
+fn audio_crc8(data: &String, start: Int, len: Int) -> Int {
+    var crc = 0;
+    var i = 0;
+    while i < len {
+        crc = crc ^ data.byte_at(start + i);
+        var b = 0;
+        while b < 8 {
+            if (crc & 128) != 0 {
+                crc = ((crc << 1) ^ 7) & 255;
+            } else {
+                crc = (crc << 1) & 255;
+            }
+            b = b + 1;
+        }
+        i = i + 1;
+    }
+    return crc;
+}
+
+fn audio_crc8_bytes(bytes: &List<Int>) -> Int {
+    var crc = 0;
+    var i = 0;
+    while i < bytes.len() {
+        crc = crc ^ (bytes[i] & 255);
+        var b = 0;
+        while b < 8 {
+            if (crc & 128) != 0 {
+                crc = ((crc << 1) ^ 7) & 255;
+            } else {
+                crc = (crc << 1) & 255;
+            }
+            b = b + 1;
+        }
+        i = i + 1;
+    }
+    return crc;
+}
+
+fn audio_crc16(data: &String, start: Int, len: Int) -> Int {
+    var crc = 0;
+    var i = 0;
+    while i < len {
+        crc = crc ^ (data.byte_at(start + i) << 8);
+        var b = 0;
+        while b < 8 {
+            if (crc & 32768) != 0 {
+                crc = ((crc << 1) ^ 32773) & 65535;
+            } else {
+                crc = (crc << 1) & 65535;
+            }
+            b = b + 1;
+        }
+        i = i + 1;
+    }
+    return crc;
+}
+
+fn audio_crc16_bytes(bytes: &List<Int>) -> Int {
+    var crc = 0;
+    var i = 0;
+    while i < bytes.len() {
+        crc = crc ^ ((bytes[i] & 255) << 8);
+        var b = 0;
+        while b < 8 {
+            if (crc & 32768) != 0 {
+                crc = ((crc << 1) ^ 32773) & 65535;
+            } else {
+                crc = (crc << 1) & 65535;
+            }
+            b = b + 1;
+        }
+        i = i + 1;
+    }
+    return crc;
+}
+
+// FLAC UTF-8 coded number (up to 36 bits in 7 bytes).
+fn audio_flac_write_coded_number(bw: &mut AudioBitWriter,
+                                 value: Int) -> Unit {
+    var extra = 0;
+    if value < 128 {
+        extra = 0;
+    } else if value < 2048 {
+        extra = 1;
+    } else if value < 65536 {
+        extra = 2;
+    } else if value < 2097152 {
+        extra = 3;
+    } else if value < 67108864 {
+        extra = 4;
+    } else if value < 2147483648 {
+        extra = 5;
+    } else {
+        extra = 6;
+    }
+    if extra == 0 {
+        audio_bw_write(bw, value, 8);
+        return;
+    }
+    let first_bits = 7 - extra;
+    var prefix = 0;
+    var i = 0;
+    while i < extra + 1 {
+        prefix = (prefix << 1) | 1;
+        i = i + 1;
+    }
+    if extra == 6 {
+        // 11111110: no value bits in the first byte.
+        audio_bw_write(bw, 254, 8);
+    } else {
+        let high = value >> (6 * extra);
+        audio_bw_write(bw,
+            (prefix << first_bits) | (high
+                & ((1 << first_bits) - 1)), 8);
+    }
+    i = extra - 1;
+    while i >= 0 {
+        let chunk = (value >> (6 * i)) & 63;
+        audio_bw_write(bw, 128 | chunk, 8);
+        i = i - 1;
+    }
+}
+
+// Skip a FLAC UTF-8 coded number at the reader (byte
+// aligned); false on a malformed sequence.
+fn audio_flac_skip_coded_number(
+        br: &mut AudioBitReader) -> Bool {
+    if br.pos >= br.data.len() {
+        br.ok = false;
+        return false;
+    }
+    let first = br.data.byte_at(br.pos);
+    var extra = 0;
+    if (first & 128) == 0 {
+        extra = 0;
+    } else if (first & 224) == 192 {
+        extra = 1;
+    } else if (first & 240) == 224 {
+        extra = 2;
+    } else if (first & 248) == 240 {
+        extra = 3;
+    } else if (first & 252) == 248 {
+        extra = 4;
+    } else if (first & 254) == 252 {
+        extra = 5;
+    } else if first == 254 {
+        extra = 6;
+    } else {
+        br.ok = false;
+        return false;
+    }
+    if br.pos + extra >= br.data.len() {
+        br.ok = false;
+        return false;
+    }
+    var i = 1;
+    while i <= extra {
+        if (br.data.byte_at(br.pos + i) & 192) != 128 {
+            br.ok = false;
+            return false;
+        }
+        i = i + 1;
+    }
+    br.pos = br.pos + extra + 1;
+    return true;
+}
+
+fn audio_flac_fixed_residual(samples: &List<Int>,
+                             order: Int) -> List<Int> {
+    var out: List<Int> = [];
+    var i = order;
+    while i < samples.len() {
+        var pred = 0;
+        if order == 1 {
+            pred = samples[i - 1];
+        } else if order == 2 {
+            pred = 2 * samples[i - 1] - samples[i - 2];
+        } else if order == 3 {
+            pred = 3 * samples[i - 1]
+                - 3 * samples[i - 2] + samples[i - 3];
+        } else if order == 4 {
+            pred = 4 * samples[i - 1]
+                - 6 * samples[i - 2]
+                + 4 * samples[i - 3] - samples[i - 4];
+        }
+        out.push(samples[i] - pred);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn audio_flac_zigzag(v: Int) -> Int {
+    if v >= 0 {
+        return 2 * v;
+    }
+    return 0 - 2 * v - 1;
+}
+
+// Best Rice parameter for a residual list, and its bit
+// cost; parameter 15 means "escape to raw" won.
+fn audio_flac_best_rice(residual: &List<Int>,
+                        raw_bps: Int) -> List<Int> {
+    var best_param = 15;
+    var best_bits = residual.len() * raw_bps + 5;
+    var p = 0;
+    while p <= 14 {
+        var bits = 0;
+        var i = 0;
+        while i < residual.len() {
+            let u = audio_flac_zigzag(residual[i]);
+            bits = bits + (u >> p) + 1 + p;
+            i = i + 1;
+        }
+        if bits < best_bits {
+            best_bits = bits;
+            best_param = p;
+        }
+        p = p + 1;
+    }
+    var out: List<Int> = [];
+    out.push(best_param);
+    out.push(best_bits);
+    return out;
+}
+
+fn audio_flac_write_residual(bw: &mut AudioBitWriter,
+                             residual: &List<Int>,
+                             param: Int) -> Unit {
+    // Coding method 00 (4-bit Rice parameter), partition
+    // order 0.
+    audio_bw_write(bw, 0, 2);
+    audio_bw_write(bw, 0, 4);
+    if param >= 15 {
+        audio_bw_write(bw, 15, 4);
+        // Raw bits per sample: residuals of fixed order 4
+        // need up to 20 bits signed.
+        var raw_bps = 1;
+        var i = 0;
+        while i < residual.len() {
+            var v = residual[i];
+            var need = 1;
+            while v >= (1 << (need - 1))
+                || v < 0 - (1 << (need - 1)) {
+                need = need + 1;
+            }
+            if need > raw_bps {
+                raw_bps = need;
+            }
+            i = i + 1;
+        }
+        audio_bw_write(bw, raw_bps, 5);
+        i = 0;
+        while i < residual.len() {
+            audio_bw_write_signed(bw, residual[i], raw_bps);
+            i = i + 1;
+        }
+        return;
+    }
+    audio_bw_write(bw, param, 4);
+    var i = 0;
+    while i < residual.len() {
+        let u = audio_flac_zigzag(residual[i]);
+        audio_bw_unary(bw, u >> param);
+        if param > 0 {
+            audio_bw_write(bw, u & ((1 << param) - 1),
+                param);
+        }
+        i = i + 1;
+    }
+}
+
+// Write one channel subframe, choosing constant /
+// verbatim / best fixed order by estimated bit cost.
+fn audio_flac_write_subframe(bw: &mut AudioBitWriter,
+                             samples: &List<Int>) -> Unit {
+    let n = samples.len();
+    var constant = n > 0;
+    var i = 1;
+    while i < n {
+        if samples[i] != samples[0] {
+            constant = false;
+        }
+        i = i + 1;
+    }
+    if constant {
+        audio_bw_write(bw, 0, 1);
+        audio_bw_write(bw, 0, 6);
+        audio_bw_write(bw, 0, 1);
+        audio_bw_write_signed(bw, samples[0], 16);
+        return;
+    }
+    var best_order = 0 - 1;
+    var best_bits = n * 16;
+    var best_param = 0;
+    var best_residual: List<Int> = [];
+    var order = 0;
+    while order <= 4 && order < n {
+        let residual = audio_flac_fixed_residual(
+            samples, order);
+        let rice = audio_flac_best_rice(&residual, 20);
+        let bits = order * 16 + rice[1] + 10;
+        if bits < best_bits {
+            best_bits = bits;
+            best_order = order;
+            best_param = rice[0];
+            best_residual = residual;
+        }
+        order = order + 1;
+    }
+    if best_order < 0 {
+        // Verbatim.
+        audio_bw_write(bw, 0, 1);
+        audio_bw_write(bw, 1, 6);
+        audio_bw_write(bw, 0, 1);
+        i = 0;
+        while i < n {
+            audio_bw_write_signed(bw, samples[i], 16);
+            i = i + 1;
+        }
+        return;
+    }
+    audio_bw_write(bw, 0, 1);
+    audio_bw_write(bw, 8 | best_order, 6);
+    audio_bw_write(bw, 0, 1);
+    i = 0;
+    while i < best_order {
+        audio_bw_write_signed(bw, samples[i], 16);
+        i = i + 1;
+    }
+    audio_flac_write_residual(bw, &best_residual,
+        best_param);
+}
+
+// Encode a 16-bit buffer as a native FLAC stream.
+// Invalid buffers (bad rate, >8 channels) encode as "".
+fn audio_flac_encode(buf: &AudioBuffer) -> String {
+    if !audio_is_valid(buf) || buf.channels > 8
+        || buf.sample_rate > 1048575 {
+        return "";
+    }
+    let frames = audio_frames(buf);
+    let blocksize = 4096;
+    var min_block = frames;
+    if frames > blocksize {
+        let rem = frames % blocksize;
+        if rem == 0 {
+            min_block = blocksize;
+        } else {
+            min_block = rem;
+        }
+    }
+    if min_block < 16 {
+        min_block = 16;
+    }
+    var max_block = frames;
+    if max_block > blocksize {
+        max_block = blocksize;
+    }
+    if max_block < 16 {
+        max_block = 16;
+    }
+    var pieces: List<String> = [];
+    pieces.push("fLaC");
+    // STREAMINFO metadata block (last, type 0, 34 bytes).
+    var meta = audio_bw_new();
+    audio_bw_write(&mut meta, 1, 1);
+    audio_bw_write(&mut meta, 0, 7);
+    audio_bw_write(&mut meta, 34, 24);
+    audio_bw_write(&mut meta, min_block, 16);
+    audio_bw_write(&mut meta, max_block, 16);
+    audio_bw_write(&mut meta, 0, 24);
+    audio_bw_write(&mut meta, 0, 24);
+    audio_bw_write(&mut meta, buf.sample_rate, 20);
+    audio_bw_write(&mut meta, buf.channels - 1, 3);
+    audio_bw_write(&mut meta, 15, 5);
+    audio_bw_write(&mut meta, frames >> 32, 4);
+    audio_bw_write(&mut meta, frames & 4294967295, 32);
+    var i = 0;
+    while i < 16 {
+        audio_bw_write(&mut meta, 0, 8);
+        i = i + 1;
+    }
+    pieces.push(audio_bytes_to_string(&meta.bytes));
+    var first = 0;
+    while first < frames {
+        var count = blocksize;
+        if first + count > frames {
+            count = frames - first;
+        }
+        var frame = audio_bw_new();
+        audio_bw_write(&mut frame, 16382, 14);
+        audio_bw_write(&mut frame, 0, 1);
+        audio_bw_write(&mut frame, 1, 1);
+        audio_bw_write(&mut frame, 7, 4);
+        audio_bw_write(&mut frame, 0, 4);
+        audio_bw_write(&mut frame, buf.channels - 1, 4);
+        audio_bw_write(&mut frame, 4, 3);
+        audio_bw_write(&mut frame, 0, 1);
+        audio_flac_write_coded_number(&mut frame, first);
+        audio_bw_write(&mut frame, count - 1, 16);
+        let crc = audio_crc8_bytes(&frame.bytes);
+        audio_bw_write(&mut frame, crc, 8);
+        var ch = 0;
+        while ch < buf.channels {
+            var channel: List<Int> = [];
+            i = 0;
+            while i < count {
+                channel.push(audio_clamp_sample(
+                    buf.samples[(first + i) * buf.channels
+                        + ch]));
+                i = i + 1;
+            }
+            audio_flac_write_subframe(&mut frame, &channel);
+            ch = ch + 1;
+        }
+        audio_bw_align(&mut frame);
+        let crc16 = audio_crc16_bytes(&frame.bytes);
+        audio_bw_write(&mut frame, crc16, 16);
+        pieces.push(audio_bytes_to_string(&frame.bytes));
+        first = first + count;
+    }
+    return audio_join_pieces(pieces);
+}
+
+// Parse STREAMINFO (skipping other metadata blocks).
+fn audio_flac_info(data: &String) -> AudioFlacInfo {
+    var info = AudioFlacInfo {
+        ok: false, sample_rate: 0, channels: 0,
+        bits_per_sample: 0, total_samples: 0,
+        metadata_blocks: 0 };
+    var pos = 0;
+    // Tolerate an ID3v2 tag in front of the stream.
+    if data.len() >= 10 && data.byte_at(0) == 73
+        && data.byte_at(1) == 68 && data.byte_at(2) == 51 {
+        let size = (data.byte_at(6) & 127) * 2097152
+            + (data.byte_at(7) & 127) * 16384
+            + (data.byte_at(8) & 127) * 128
+            + (data.byte_at(9) & 127);
+        pos = 10 + size;
+        if (data.byte_at(5) & 16) != 0 {
+            pos = pos + 10;
+        }
+    }
+    if pos + 4 > data.len()
+        || !audio_tag_equals(data, pos, &"fLaC") {
+        return info;
+    }
+    pos = pos + 4;
+    var last = false;
+    var seen_streaminfo = false;
+    while !last {
+        if pos + 4 > data.len() {
+            return info;
+        }
+        let head = data.byte_at(pos);
+        last = (head & 128) != 0;
+        let kind = head & 127;
+        let len = data.byte_at(pos + 1) * 65536
+            + data.byte_at(pos + 2) * 256
+            + data.byte_at(pos + 3);
+        if kind == 127 || pos + 4 + len > data.len() {
+            return info;
+        }
+        info.metadata_blocks = info.metadata_blocks + 1;
+        if kind == 0 {
+            if len != 34 || seen_streaminfo {
+                return info;
+            }
+            seen_streaminfo = true;
+            let at = pos + 4;
+            // Bytes 10..17 pack rate/channels/bps/total.
+            let b10 = data.byte_at(at + 10);
+            let b11 = data.byte_at(at + 11);
+            let b12 = data.byte_at(at + 12);
+            let b13 = data.byte_at(at + 13);
+            info.sample_rate = b10 * 4096 + b11 * 16
+                + (b12 >> 4);
+            info.channels = ((b12 >> 1) & 7) + 1;
+            info.bits_per_sample
+                = (((b12 & 1) << 4) | (b13 >> 4)) + 1;
+            var total = b13 & 15;
+            var i = 0;
+            while i < 4 {
+                total = total * 256
+                    + data.byte_at(at + 14 + i);
+                i = i + 1;
+            }
+            info.total_samples = total;
+        }
+        pos = pos + 4 + len;
+    }
+    if !seen_streaminfo || info.sample_rate <= 0
+        || info.channels < 1 || info.channels > 8
+        || info.bits_per_sample < 4
+        || info.bits_per_sample > 32 {
+        return info;
+    }
+    info.ok = true;
+    return info;
+}
+
+fn audio_flac_read_residual(br: &mut AudioBitReader,
+                            blocksize: Int, order: Int,
+                            out: &mut List<Int>) -> Bool {
+    let method = audio_br_read(br, 2);
+    if method > 1 {
+        br.ok = false;
+        return false;
+    }
+    let partition_order = audio_br_read(br, 4);
+    let partitions = 1 << partition_order;
+    if blocksize % partitions != 0 {
+        br.ok = false;
+        return false;
+    }
+    var p = 0;
+    while p < partitions {
+        var count = blocksize / partitions;
+        if p == 0 {
+            count = count - order;
+        }
+        if count < 0 {
+            br.ok = false;
+            return false;
+        }
+        var param = 0;
+        var escape = false;
+        if method == 0 {
+            param = audio_br_read(br, 4);
+            escape = param == 15;
+        } else {
+            param = audio_br_read(br, 5);
+            escape = param == 31;
+        }
+        if escape {
+            let raw_bps = audio_br_read(br, 5);
+            var i = 0;
+            while i < count {
+                if raw_bps == 0 {
+                    out.push(0);
+                } else {
+                    out.push(audio_br_read_signed(
+                        br, raw_bps));
+                }
+                i = i + 1;
+            }
+        } else {
+            var i = 0;
+            while i < count {
+                let quotient = audio_br_unary(br);
+                var u = quotient << param;
+                if param > 0 {
+                    u = u | audio_br_read(br, param);
+                }
+                if u % 2 == 0 {
+                    out.push(u / 2);
+                } else {
+                    out.push(0 - (u + 1) / 2);
+                }
+                i = i + 1;
+            }
+        }
+        if !br.ok {
+            return false;
+        }
+        p = p + 1;
+    }
+    return br.ok;
+}
+
+// Decode one subframe into `out` (blocksize samples at
+// the channel's full bps, wasted bits already applied).
+fn audio_flac_read_subframe(br: &mut AudioBitReader,
+                            blocksize: Int, bps: Int,
+                            out: &mut List<Int>) -> Bool {
+    let pad = audio_br_read(br, 1);
+    let kind = audio_br_read(br, 6);
+    let wasted_flag = audio_br_read(br, 1);
+    if pad != 0 || !br.ok {
+        br.ok = false;
+        return false;
+    }
+    var wasted = 0;
+    if wasted_flag == 1 {
+        wasted = audio_br_unary(br) + 1;
+    }
+    let eff_bps = bps - wasted;
+    if eff_bps <= 0 {
+        br.ok = false;
+        return false;
+    }
+    if kind == 0 {
+        // Constant.
+        let v = audio_br_read_signed(br, eff_bps)
+            << wasted;
+        var i = 0;
+        while i < blocksize {
+            out.push(v);
+            i = i + 1;
+        }
+        return br.ok;
+    }
+    if kind == 1 {
+        var i = 0;
+        while i < blocksize {
+            out.push(audio_br_read_signed(br, eff_bps)
+                << wasted);
+            i = i + 1;
+        }
+        return br.ok;
+    }
+    var order = 0;
+    var is_lpc = false;
+    if kind >= 8 && kind <= 12 {
+        order = kind - 8;
+    } else if kind >= 32 {
+        order = kind - 32 + 1;
+        is_lpc = true;
+    } else {
+        br.ok = false;
+        return false;
+    }
+    if order > blocksize {
+        br.ok = false;
+        return false;
+    }
+    var warmup: List<Int> = [];
+    var i = 0;
+    while i < order {
+        warmup.push(audio_br_read_signed(br, eff_bps));
+        i = i + 1;
+    }
+    var coeffs: List<Int> = [];
+    var shift = 0;
+    if is_lpc {
+        let precision = audio_br_read(br, 4);
+        if precision == 15 {
+            br.ok = false;
+            return false;
+        }
+        shift = audio_br_read_signed(br, 5);
+        i = 0;
+        while i < order {
+            coeffs.push(audio_br_read_signed(
+                br, precision + 1));
+            i = i + 1;
+        }
+    }
+    var residual: List<Int> = [];
+    if !audio_flac_read_residual(br, blocksize, order,
+                                  &mut residual) {
+        return false;
+    }
+    i = 0;
+    while i < order {
+        out.push(warmup[i] << wasted);
+        i = i + 1;
+    }
+    i = order;
+    while i < blocksize {
+        var pred = 0;
+        if is_lpc {
+            var sum = 0;
+            var k = 0;
+            while k < order {
+                sum = sum + coeffs[k]
+                    * (out[i - 1 - k] >> wasted);
+                k = k + 1;
+            }
+            if shift >= 0 {
+                pred = sum >> shift;
+            } else {
+                pred = sum << (0 - shift);
+            }
+        } else if order == 1 {
+            pred = out[i - 1] >> wasted;
+        } else if order == 2 {
+            pred = 2 * (out[i - 1] >> wasted)
+                - (out[i - 2] >> wasted);
+        } else if order == 3 {
+            pred = 3 * (out[i - 1] >> wasted)
+                - 3 * (out[i - 2] >> wasted)
+                + (out[i - 3] >> wasted);
+        } else if order == 4 {
+            pred = 4 * (out[i - 1] >> wasted)
+                - 6 * (out[i - 2] >> wasted)
+                + 4 * (out[i - 3] >> wasted)
+                - (out[i - 4] >> wasted);
+        }
+        out.push((pred + residual[i - order]) << wasted);
+        i = i + 1;
+    }
+    return br.ok;
+}
+
+fn audio_flac_to_16(v: Int, bps: Int) -> Int {
+    var out = v;
+    if bps < 16 {
+        out = v << (16 - bps);
+    } else if bps > 16 {
+        out = v >> (bps - 16);
+    }
+    return audio_clamp_sample(out);
+}
+
+// Decode a native FLAC stream to 16-bit PCM. Any
+// structural or CRC failure returns None.
+fn audio_flac_decode(data: &String) -> Option<AudioBuffer> {
+    let info = audio_flac_info(data);
+    if !info.ok {
+        return Option::None;
+    }
+    // Re-walk metadata to find the first frame.
+    var pos = 0;
+    if data.len() >= 10 && data.byte_at(0) == 73
+        && data.byte_at(1) == 68 && data.byte_at(2) == 51 {
+        let size = (data.byte_at(6) & 127) * 2097152
+            + (data.byte_at(7) & 127) * 16384
+            + (data.byte_at(8) & 127) * 128
+            + (data.byte_at(9) & 127);
+        pos = 10 + size;
+        if (data.byte_at(5) & 16) != 0 {
+            pos = pos + 10;
+        }
+    }
+    pos = pos + 4;
+    var last = false;
+    while !last {
+        let head = data.byte_at(pos);
+        last = (head & 128) != 0;
+        let len = data.byte_at(pos + 1) * 65536
+            + data.byte_at(pos + 2) * 256
+            + data.byte_at(pos + 3);
+        pos = pos + 4 + len;
+    }
+    var out = audio_buffer_new(info.sample_rate,
+        info.channels);
+    var br = AudioBitReader {
+        data: data.slice(0, data.len()), pos: pos,
+        bit: 0, ok: true };
+    var frames_done = 0;
+    while br.pos < data.len() {
+        let frame_start = br.pos;
+        if br.pos + 4 > data.len() {
+            return Option::None;
+        }
+        let sync = audio_br_read(&mut br, 14);
+        let reserved = audio_br_read(&mut br, 1);
+        let blocking = audio_br_read(&mut br, 1);
+        let block_code = audio_br_read(&mut br, 4);
+        let rate_code = audio_br_read(&mut br, 4);
+        let assignment = audio_br_read(&mut br, 4);
+        let size_code = audio_br_read(&mut br, 3);
+        let reserved2 = audio_br_read(&mut br, 1);
+        if sync != 16382 || reserved != 0
+            || reserved2 != 0 || block_code == 0
+            || rate_code == 15 || assignment > 10
+            || size_code == 3 || size_code == 7 {
+            return Option::None;
+        }
+        if !audio_flac_skip_coded_number(&mut br) {
+            return Option::None;
+        }
+        var blocksize = 0;
+        if block_code == 1 {
+            blocksize = 192;
+        } else if block_code >= 2 && block_code <= 5 {
+            blocksize = 576 << (block_code - 2);
+        } else if block_code == 6 {
+            blocksize = audio_br_read(&mut br, 8) + 1;
+        } else if block_code == 7 {
+            blocksize = audio_br_read(&mut br, 16) + 1;
+        } else {
+            blocksize = 256 << (block_code - 8);
+        }
+        var rate = info.sample_rate;
+        if rate_code == 1 { rate = 88200; }
+        if rate_code == 2 { rate = 176400; }
+        if rate_code == 3 { rate = 192000; }
+        if rate_code == 4 { rate = 8000; }
+        if rate_code == 5 { rate = 16000; }
+        if rate_code == 6 { rate = 22050; }
+        if rate_code == 7 { rate = 24000; }
+        if rate_code == 8 { rate = 32000; }
+        if rate_code == 9 { rate = 44100; }
+        if rate_code == 10 { rate = 48000; }
+        if rate_code == 11 { rate = 96000; }
+        if rate_code == 12 {
+            rate = audio_br_read(&mut br, 8) * 1000;
+        }
+        if rate_code == 13 {
+            rate = audio_br_read(&mut br, 16);
+        }
+        if rate_code == 14 {
+            rate = audio_br_read(&mut br, 16) * 10;
+        }
+        if rate != info.sample_rate || blocksize <= 0
+            || blocksize > 65535 {
+            return Option::None;
+        }
+        let header_crc = audio_br_read(&mut br, 8);
+        if !br.ok || header_crc != audio_crc8(
+                data, frame_start, br.pos - 1 - frame_start) {
+            return Option::None;
+        }
+        var channels = assignment + 1;
+        if assignment >= 8 {
+            channels = 2;
+        }
+        if channels != info.channels {
+            return Option::None;
+        }
+        var bps = info.bits_per_sample;
+        if size_code == 1 { bps = 8; }
+        if size_code == 2 { bps = 12; }
+        if size_code == 4 { bps = 16; }
+        if size_code == 5 { bps = 20; }
+        if size_code == 6 { bps = 24; }
+        var channel_data: List<List<Int>> = [];
+        var ch = 0;
+        while ch < channels {
+            var ch_bps = bps;
+            if assignment == 8 && ch == 1 {
+                ch_bps = bps + 1;
+            }
+            if assignment == 9 && ch == 0 {
+                ch_bps = bps + 1;
+            }
+            if assignment == 10 && ch == 1 {
+                ch_bps = bps + 1;
+            }
+            var samples: List<Int> = [];
+            if !audio_flac_read_subframe(
+                    &mut br, blocksize, ch_bps,
+                    &mut samples) {
+                return Option::None;
+            }
+            channel_data.push(samples);
+            ch = ch + 1;
+        }
+        audio_br_align(&mut br);
+        if br.pos + 2 > data.len() {
+            return Option::None;
+        }
+        let frame_crc = audio_br_read(&mut br, 16);
+        if !br.ok || frame_crc != audio_crc16(
+                data, frame_start, br.pos - 2 - frame_start) {
+            return Option::None;
+        }
+        var i = 0;
+        while i < blocksize {
+            if assignment == 8 {
+                let left = channel_data[0][i];
+                let side = channel_data[1][i];
+                out.samples.push(audio_flac_to_16(left, bps));
+                out.samples.push(audio_flac_to_16(
+                    left - side, bps));
+            } else if assignment == 9 {
+                let side = channel_data[0][i];
+                let right = channel_data[1][i];
+                out.samples.push(audio_flac_to_16(
+                    side + right, bps));
+                out.samples.push(
+                    audio_flac_to_16(right, bps));
+            } else if assignment == 10 {
+                var mid = channel_data[0][i];
+                let side = channel_data[1][i];
+                mid = (mid << 1) | (side & 1);
+                out.samples.push(audio_flac_to_16(
+                    (mid + side) / 2, bps));
+                out.samples.push(audio_flac_to_16(
+                    (mid - side) / 2, bps));
+            } else {
+                ch = 0;
+                while ch < channels {
+                    out.samples.push(audio_flac_to_16(
+                        channel_data[ch][i], bps));
+                    ch = ch + 1;
+                }
+            }
+            i = i + 1;
+        }
+        frames_done = frames_done + blocksize;
+    }
+    if info.total_samples > 0
+        && frames_done != info.total_samples {
+        return Option::None;
+    }
+    return Option::Some(out);
+}
+
+// ---- MP3 / AAC decision layer (inspection only) ----
+
+fn audio_decision_unknown(reason: Int)
+        -> AudioCodecDecision {
+    return AudioCodecDecision {
+        format: 0, supported_decode: false, ok: false,
+        sample_rate: 0, channels: 0, bitrate_kbps: 0,
+        frames: 0, duration_ms: 0, reason: reason };
+}
+
+fn audio_mp3_bitrate(version: Int, index: Int) -> Int {
+    // Layer III tables; version 3 = MPEG1, else MPEG2/2.5.
+    if version == 3 {
+        let table: List<Int> = [0, 32, 40, 48, 56, 64, 80,
+            96, 112, 128, 160, 192, 224, 256, 320, 0];
+        return table[index];
+    }
+    let table: List<Int> = [0, 8, 16, 24, 32, 40, 48, 56,
+        64, 80, 96, 112, 128, 144, 160, 0];
+    return table[index];
+}
+
+fn audio_mp3_inspect(data: &String) -> AudioCodecDecision {
+    var decision = audio_decision_unknown(1);
+    decision.format = 1;
+    var pos = 0;
+    if data.len() >= 10 && data.byte_at(0) == 73
+        && data.byte_at(1) == 68 && data.byte_at(2) == 51 {
+        if (data.byte_at(6) & 128) != 0
+            || (data.byte_at(7) & 128) != 0
+            || (data.byte_at(8) & 128) != 0
+            || (data.byte_at(9) & 128) != 0 {
+            decision.reason = 2;
+            return decision;
+        }
+        let size = data.byte_at(6) * 2097152
+            + data.byte_at(7) * 16384
+            + data.byte_at(8) * 128 + data.byte_at(9);
+        pos = 10 + size;
+        if (data.byte_at(5) & 16) != 0 {
+            pos = pos + 10;
+        }
+    }
+    var total_samples = 0;
+    var total_bytes = 0;
+    while pos + 4 <= data.len() {
+        // Trailing ID3v1 tag.
+        if data.len() - pos == 128
+            && data.byte_at(pos) == 84
+            && data.byte_at(pos + 1) == 65
+            && data.byte_at(pos + 2) == 71 {
+            pos = data.len();
+            break;
+        }
+        let head = data.byte_at(pos) * 16777216
+            + data.byte_at(pos + 1) * 65536
+            + data.byte_at(pos + 2) * 256
+            + data.byte_at(pos + 3);
+        if head >> 21 != 2047 {
+            decision.reason = 2;
+            return decision;
+        }
+        let version = (head >> 19) & 3;
+        let layer = (head >> 17) & 3;
+        if version == 1 || layer == 0 {
+            decision.reason = 2;
+            return decision;
+        }
+        if layer != 1 {
+            decision.reason = 3;
+            return decision;
+        }
+        let bitrate_index = (head >> 12) & 15;
+        let rate_index = (head >> 10) & 3;
+        let padding = (head >> 9) & 1;
+        let channel_mode = (head >> 6) & 3;
+        if bitrate_index == 0 || bitrate_index == 15
+            || rate_index == 3 {
+            // Free-format (0) is a real variant this layer
+            // declines to size; 15/3 are reserved.
+            decision.reason = 3;
+            return decision;
+        }
+        let bitrate = audio_mp3_bitrate(
+            version, bitrate_index);
+        var rate = 44100;
+        if rate_index == 1 { rate = 48000; }
+        if rate_index == 2 { rate = 32000; }
+        if version == 2 { rate = rate / 2; }
+        if version == 0 { rate = rate / 4; }
+        var channels = 2;
+        if channel_mode == 3 {
+            channels = 1;
+        }
+        var frame_len = 0;
+        var samples = 1152;
+        if version == 3 {
+            frame_len = 144 * bitrate * 1000 / rate
+                + padding;
+        } else {
+            frame_len = 72 * bitrate * 1000 / rate
+                + padding;
+            samples = 576;
+        }
+        if frame_len < 4 || pos + frame_len > data.len() {
+            decision.reason = 2;
+            return decision;
+        }
+        if decision.frames == 0 {
+            decision.sample_rate = rate;
+            decision.channels = channels;
+            decision.bitrate_kbps = bitrate;
+        } else if rate != decision.sample_rate
+            || channels != decision.channels {
+            decision.reason = 4;
+            return decision;
+        }
+        decision.frames = decision.frames + 1;
+        total_samples = total_samples + samples;
+        total_bytes = total_bytes + frame_len;
+        pos = pos + frame_len;
+    }
+    if decision.frames == 0 || pos != data.len() {
+        decision.reason = 2;
+        return decision;
+    }
+    decision.duration_ms = total_samples * 1000
+        / decision.sample_rate;
+    if decision.duration_ms > 0 {
+        decision.bitrate_kbps = total_bytes * 8
+            / decision.duration_ms;
+    }
+    decision.ok = true;
+    decision.reason = 0;
+    return decision;
+}
+
+fn audio_aac_adts_inspect(data: &String)
+        -> AudioCodecDecision {
+    var decision = audio_decision_unknown(1);
+    decision.format = 2;
+    let rates: List<Int> = [96000, 88200, 64000, 48000,
+        44100, 32000, 24000, 22050, 16000, 12000, 11025,
+        8000, 7350];
+    var pos = 0;
+    var total_samples = 0;
+    var total_bytes = 0;
+    while pos + 7 <= data.len() {
+        let b0 = data.byte_at(pos);
+        let b1 = data.byte_at(pos + 1);
+        let b2 = data.byte_at(pos + 2);
+        let b3 = data.byte_at(pos + 3);
+        let b4 = data.byte_at(pos + 4);
+        let b5 = data.byte_at(pos + 5);
+        let b6 = data.byte_at(pos + 6);
+        if b0 != 255 || (b1 & 240) != 240 || (b1 & 6) != 0 {
+            decision.reason = 2;
+            return decision;
+        }
+        let protection_absent = b1 & 1;
+        let rate_index = (b2 >> 2) & 15;
+        let channels = ((b2 & 1) << 2) | (b3 >> 6);
+        let frame_len = ((b3 & 3) << 11) | (b4 << 3)
+            | (b5 >> 5);
+        let raw_blocks = b6 & 3;
+        if rate_index >= rates.len() {
+            decision.reason = 3;
+            return decision;
+        }
+        if channels == 0 {
+            // Program config element: real AAC, but the
+            // channel count is not in the header.
+            decision.reason = 3;
+            return decision;
+        }
+        var header_len = 7;
+        if protection_absent == 0 {
+            header_len = 9;
+        }
+        if frame_len < header_len
+            || pos + frame_len > data.len() {
+            decision.reason = 2;
+            return decision;
+        }
+        let rate = rates[rate_index];
+        if decision.frames == 0 {
+            decision.sample_rate = rate;
+            decision.channels = channels;
+        } else if rate != decision.sample_rate
+            || channels != decision.channels {
+            decision.reason = 4;
+            return decision;
+        }
+        decision.frames = decision.frames + 1;
+        total_samples = total_samples
+            + 1024 * (raw_blocks + 1);
+        total_bytes = total_bytes + frame_len;
+        pos = pos + frame_len;
+    }
+    if decision.frames == 0 || pos != data.len() {
+        decision.reason = 2;
+        return decision;
+    }
+    decision.duration_ms = total_samples * 1000
+        / decision.sample_rate;
+    if decision.duration_ms > 0 {
+        decision.bitrate_kbps = total_bytes * 8
+            / decision.duration_ms;
+    }
+    decision.ok = true;
+    decision.reason = 0;
+    return decision;
+}
+
+// Route bytes to the right inspector by signature.
+// FLAC reports supported_decode=true (this package
+// decodes it); MP3/AAC report false (decision only).
+fn audio_codec_decide(data: &String) -> AudioCodecDecision {
+    var pos = 0;
+    if data.len() >= 10 && data.byte_at(0) == 73
+        && data.byte_at(1) == 68 && data.byte_at(2) == 51 {
+        let size = (data.byte_at(6) & 127) * 2097152
+            + (data.byte_at(7) & 127) * 16384
+            + (data.byte_at(8) & 127) * 128
+            + (data.byte_at(9) & 127);
+        pos = 10 + size;
+        if (data.byte_at(5) & 16) != 0 {
+            pos = pos + 10;
+        }
+    }
+    if pos + 4 <= data.len()
+        && audio_tag_equals(data, pos, &"fLaC") {
+        let info = audio_flac_info(data);
+        var decision = audio_decision_unknown(2);
+        decision.format = 3;
+        decision.supported_decode = info.ok;
+        decision.ok = info.ok;
+        decision.sample_rate = info.sample_rate;
+        decision.channels = info.channels;
+        if info.ok && info.sample_rate > 0 {
+            decision.duration_ms = info.total_samples
+                * 1000 / info.sample_rate;
+            decision.reason = 0;
+        }
+        return decision;
+    }
+    if pos + 2 <= data.len()
+        && data.byte_at(pos) == 255
+        && (data.byte_at(pos + 1) & 224) == 224 {
+        // ADTS has layer bits 00; MPEG audio does not.
+        if (data.byte_at(pos + 1) & 6) == 0 {
+            return audio_aac_adts_inspect(data);
+        }
+        return audio_mp3_inspect(data);
+    }
+    if pos != 0 {
+        // ID3 tag with no recognisable frame after it:
+        // let the MP3 inspector name the failure.
+        return audio_mp3_inspect(data);
+    }
+    return audio_decision_unknown(1);
 }
