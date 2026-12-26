@@ -63,7 +63,10 @@ def check(cond, label, detail=""):
 
 def run(cmd, timeout=60):
     try:
+        # errors="replace": a corpus program may print binary
+        # bytes; that must not crash the whole check.
         p = subprocess.run(cmd, capture_output=True, text=True,
+                           errors="replace",
                            timeout=timeout, stdin=subprocess.DEVNULL)
         return p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired:
@@ -385,7 +388,10 @@ CRAFTED = [
      "    return 0;\n}\n",
      "// not /* comment */\nv=4 // tail\na\x01b\n4.940656e-324\n1.5\n/\n",
      ["println(5e-324);", 'println("a\\u{1}b");']),
-    ("if_let_canonical",
+    # Closure10 stage 9: if let / while let are preserved as
+    # written instead of canonicalized to match (this case
+    # previously expected the desugaring).
+    ("if_let_preserved",
      "fn main() -> Int {\n"
      "    let v: Option<Int> = Option::Some(3);\n"
      "    if let Some(n) = v { println(n); } else { println(0); }\n"
@@ -393,7 +399,7 @@ CRAFTED = [
      "    while let Some(n) = w { println(n); w = Option::None; }\n"
      "    return 0;\n}\n",
      "3\n4\n",
-     ["match v {"]),
+     ["if let Some(n) = v {", "while let Some(n) = w {"]),
     ("match_select_comments",
      "fn main() -> Int {\n"
      "    let v: Option<Int> = Option::Some(3);\n"
