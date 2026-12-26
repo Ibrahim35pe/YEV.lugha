@@ -691,6 +691,24 @@ fn symlink_metadata(path: &Path) -> Result<FileInfo, IoError> {
 
 // ---------- Catalog: read / write ----------
 
+// Read at most `length` bytes starting at `offset` without
+// materialising the whole file (closure10 stage 7 ranged
+// read; short at EOF, empty past EOF).
+fn readRange(path: &Path, offset: Int, length: Int) -> Result<Bytes, IoError> {
+    if !path_is_valid(path) || offset < 0 || length < 0 {
+        return Result::Err(IoError::InvalidInput(path_text(path)));
+    }
+    match io_read_range(&path.text, offset, length) {
+        Ok(raw) => {
+            return Result::Ok(bytes_from_string(&raw));
+        },
+        Err(errno) => {
+            return Result::Err(io_err_from_errno(errno, &path.text));
+        },
+    };
+    return Result::Err(IoError::InvalidData("unreachable"));
+}
+
 fn readBytes(path: &Path) -> Result<Bytes, IoError> {
     if !path_is_valid(path) {
         return Result::Err(IoError::InvalidInput(path_text(path)));
