@@ -3787,6 +3787,10 @@ fn server_dispatch_h2(srv: &Server,
 }
 fn server_handle_tls_h2(srv: &Server, conn: TlsClient)
         -> Int {
+    return server_handle_tls_h2_push(srv, conn, false);
+}
+fn server_handle_tls_h2_push(srv: &Server, conn: TlsClient,
+                             enable_push: Bool) -> Int {
     var config = http2_config();
     config.max_header_list_size = SERVER_MAX_HEADER;
     config.max_body_size = SERVER_MAX_BODY;
@@ -3808,7 +3812,19 @@ fn server_handle_tls_h2(srv: &Server, conn: TlsClient)
             -> Http2ServerResponse {
         return server_dispatch_h2(&conn_srv, &request);
     };
-    http2_serve_connection(&mut h2, handler);
+    if enable_push {
+        let push_srv = server_clone(srv);
+        let provider = |request: &Http2Request,
+                response: &Http2ServerResponse|
+                -> List<Http2PushResource> {
+            return server_router_pushes_h2(
+                &push_srv, request, response);
+        };
+        http2_serve_connection_with_push_provider(
+            &mut h2, handler, provider);
+    } else {
+        http2_serve_connection(&mut h2, handler);
+    }
     http2_conn_close(&mut h2);
     served = 1;
     return served;
@@ -3819,6 +3835,13 @@ fn server_handle_tls_h2(srv: &Server, conn: TlsClient)
 fn server_handle_tls_conn(srv: &Server, fd: Int,
                           config: &TlsServerConfig,
                           options: &ServerOptions) -> Int {
+    return server_handle_tls_conn_push(
+        srv, fd, config, options, false);
+}
+fn server_handle_tls_conn_push(srv: &Server, fd: Int,
+                          config: &TlsServerConfig,
+                          options: &ServerOptions,
+                          enable_push: Bool) -> Int {
     if options.read_timeout_ms > 0 {
         tcp_set_timeout(fd, options.read_timeout_ms);
     }
@@ -3829,7 +3852,8 @@ fn server_handle_tls_conn(srv: &Server, fd: Int,
             var accepted = conn;
             let negotiated = tls_negotiated_alpn(&accepted);
             if &negotiated == &"h2" {
-                server_handle_tls_h2(srv, accepted);
+                server_handle_tls_h2_push(srv, accepted,
+                    enable_push);
             } else if negotiated.len() == 0
                     || &negotiated == &"http/1.1" {
                 var cap = options.max_requests_per_conn;
@@ -3897,6 +3921,24 @@ fn server_serve_tls_concurrent_n(srv: &Server, port: Int,
                                  n: Int,
                                  options: &ServerOptions)
         -> Bool {
+    return server_serve_tls_concurrent_push_inner(
+        srv, port, config, n, options, false);
+}
+// Concurrent TLS serving with router push on h2
+// (closure batch 13); otherwise identical to
+// server_serve_tls_concurrent_n.
+fn server_serve_tls_concurrent_push_n(
+        srv: &Server, port: Int,
+        config: &TlsServerConfig, n: Int,
+        options: &ServerOptions) -> Bool {
+    return server_serve_tls_concurrent_push_inner(
+        srv, port, config, n, options, true);
+}
+fn server_serve_tls_concurrent_push_inner(
+        srv: &Server, port: Int,
+        config: &TlsServerConfig, n: Int,
+        options: &ServerOptions,
+        enable_push: Bool) -> Bool {
     if n <= 0 {
         return true;
     }
@@ -3936,9 +3978,10 @@ fn server_serve_tls_concurrent_n(srv: &Server, port: Int,
                 };
                 let conn_done: Channel<Int> = done;
                 spawn(|| -> Int {
-                    let count = server_handle_tls_conn(
-                        &conn_srv, fd, &conn_config,
-                        &conn_options);
+                    let count =
+                        server_handle_tls_conn_push(
+                            &conn_srv, fd, &conn_config,
+                            &conn_options, enable_push);
                     conn_done.send(count);
                     return count;
                 });
@@ -3968,6 +4011,594 @@ fn server_serve_tls_concurrent_n(srv: &Server, port: Int,
         if accepted >= n && in_flight == 0 {
             finished = true;
         }
+    }
+    tcp_close(listener);
+    return true;
+}
+
+// ---- closure batch 13 (stages 4-5): HTTP/2 server push
+// from the router, and WebSocket-over-TLS ----
+//
+// Push: a handler that answers with
+//   Link: </style.css>; rel=preload; as=style
+// (in extra_headers, as for HTTP/1.1 preload hints) gets
+// that resource promised on the same HTTP/2 connection
+// when serving through server_serve_tls_push_n /
+// server_serve_tls_concurrent_push_n. The pushed body is
+// dispatched through the same router/middleware as a GET
+// of the path, so auth and content negotiation apply
+// exactly as for a real request; only 200 responses are
+// pushed, only for a 200 parent, only same-origin
+// absolute paths, at most 8 per response, and a client
+// that disabled push (SETTINGS_ENABLE_PUSH=0) is silently
+// skipped by the http2 layer. The Link header itself is
+// still sent, so HTTP/1.1 and push-disabled clients keep
+// the preload hint. Plain server_serve_tls_n does not
+// push: opting in is explicit, because push spends the
+// client's bandwidth before it asks.
+
+// Split a Link header value on commas that are outside
+// <...> and outside quotes.
+fn server_link_entries(value: &String) -> List<String> {
+    var entries: List<String> = [];
+    var start = 0;
+    var in_angle = false;
+    var in_quote = false;
+    var i = 0;
+    while i < value.len() {
+        let b = value.byte_at(i);
+        if in_quote {
+            if b == 34 {
+                in_quote = false;
+            }
+        } else if b == 34 {
+            in_quote = true;
+        } else if b == 60 {
+            in_angle = true;
+        } else if b == 62 {
+            in_angle = false;
+        } else if b == 44 && !in_angle {
+            entries.push(server_trim(
+                &value.slice(start, i)));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    entries.push(server_trim(
+        &value.slice(start, value.len())));
+    return entries;
+}
+// Same-origin absolute preload paths named by Link
+// headers in `extra_headers` (raw "Name: value" lines),
+// in order, deduplicated, at most 8. Cross-origin and
+// protocol-relative targets are not pushable here and
+// are dropped; a rel list must contain preload.
+fn server_link_preload_paths(
+        extra_headers: &List<String>) -> List<String> {
+    var paths: List<String> = [];
+    var h = 0;
+    while h < extra_headers.len() && paths.len() < 8 {
+        let raw = &extra_headers[h];
+        var colon = 0 - 1;
+        var k = 0;
+        while k < raw.len() && colon < 0 {
+            if raw.byte_at(k) == 58 {
+                colon = k;
+            }
+            k = k + 1;
+        }
+        if colon > 0 && server_ascii_ieq(
+                &server_trim(&raw.slice(0, colon)),
+                &"link") {
+            let entries = server_link_entries(
+                &raw.slice(colon + 1, raw.len()));
+            var e = 0;
+            while e < entries.len() && paths.len() < 8 {
+                let entry = &entries[e];
+                if entry.len() > 2
+                        && entry.byte_at(0) == 60 {
+                    var close = 0 - 1;
+                    k = 1;
+                    while k < entry.len() && close < 0 {
+                        if entry.byte_at(k) == 62 {
+                            close = k;
+                        }
+                        k = k + 1;
+                    }
+                    if close > 1 {
+                        let path = server_trim(
+                            &entry.slice(1, close));
+                        let params = server_lower_string(
+                            &entry.slice(close + 1,
+                                entry.len()));
+                        var preload = false;
+                        var at = 0;
+                        while at + 7 <= params.len() {
+                            if &params.slice(at, at + 7)
+                                    == &"preload" {
+                                preload = true;
+                            }
+                            at = at + 1;
+                        }
+                        if preload
+                                && path.len() > 0
+                                && path.byte_at(0) == 47
+                                && !(path.len() > 1
+                                    && path.byte_at(1)
+                                        == 47) {
+                            var duplicate = false;
+                            var d = 0;
+                            while d < paths.len() {
+                                if &paths[d] == &path {
+                                    duplicate = true;
+                                }
+                                d = d + 1;
+                            }
+                            if !duplicate {
+                                paths.push(
+                                    server_copy_string(
+                                        &path));
+                            }
+                        }
+                    }
+                }
+                e = e + 1;
+            }
+        }
+        h = h + 1;
+    }
+    return paths;
+}
+// Resources to push for one routed response: Link preload
+// paths dispatched as GETs through the same router.
+// `parent_path` is the request path (query excluded);
+// pushing the parent itself is skipped.
+fn server_router_pushes(srv: &Server,
+                        parent_path: &String,
+                        response: &ServerResponse)
+        -> List<Http2PushResource> {
+    var pushes: List<Http2PushResource> = [];
+    if response.status != 200 {
+        return [];
+    }
+    let paths = server_link_preload_paths(
+        &response.extra_headers);
+    var i = 0;
+    while i < paths.len() {
+        let target = server_copy_string(&paths[i]);
+        var path = server_copy_string(&target);
+        var query = "";
+        var k = 0;
+        while k < path.len() {
+            if path.byte_at(k) == 63 {
+                query = path.slice(k + 1, path.len());
+                path = path.slice(0, k);
+                k = path.len();
+            } else {
+                k = k + 1;
+            }
+        }
+        if &path != parent_path {
+            let routed = ServerRequest {
+                method: "GET", path: path, query: query,
+                body: "", headers_raw: "",
+                param_names: [], param_values: []
+            };
+            let pushed = server_dispatch(srv, routed);
+            if pushed.status == 200 {
+                pushes.push(Http2PushResource {
+                    parent_path: server_copy_string(
+                        parent_path),
+                    path: target,
+                    content_type: server_copy_string(
+                        &pushed.content_type),
+                    body: server_copy_string(&pushed.body)
+                });
+            }
+        }
+        i = i + 1;
+    }
+    return pushes;
+}
+// The http2 provider form: recover the router response's
+// Link headers from the translated h2 response (names
+// lowercased there) and dispatch through the router.
+fn server_router_pushes_h2(srv: &Server,
+                           request: &Http2Request,
+                           response: &Http2ServerResponse)
+        -> List<Http2PushResource> {
+    var extra: List<String> = [];
+    var i = 0;
+    while i < response.headers.len() {
+        if server_ascii_ieq(&response.headers[i].name,
+                &"link") {
+            extra.push("Link: "
+                + response.headers[i].value);
+        }
+        i = i + 1;
+    }
+    var parent_path = server_copy_string(&request.path);
+    i = 0;
+    while i < parent_path.len() {
+        if parent_path.byte_at(i) == 63 {
+            parent_path = parent_path.slice(0, i);
+            i = parent_path.len();
+        } else {
+            i = i + 1;
+        }
+    }
+    let routed = ServerResponse {
+        status: response.status,
+        content_type: "", body: "", extra_headers: extra
+    };
+    return server_router_pushes(srv, &parent_path, &routed);
+}
+// Serve exactly n TLS connections with router push
+// enabled on h2 (sequential). HTTP/1.1 connections are
+// served exactly as server_serve_tls_n.
+fn server_serve_tls_push_n(srv: &Server, port: Int,
+                           config: &TlsServerConfig,
+                           n: Int) -> Bool {
+    if n <= 0 {
+        return true;
+    }
+    if !server_tls_credentials_ok(config) {
+        return false;
+    }
+    let listener: Int = tcp_listen(port);
+    if listener < 0 {
+        return false;
+    }
+    let options = server_options();
+    var served = 0;
+    while served < n {
+        let fd: Int = tcp_accept(listener);
+        if fd >= 0 {
+            served = served
+                + server_handle_tls_conn_push(
+                    srv, fd, config, &options, true);
+        }
+    }
+    tcp_close(listener);
+    return true;
+}
+
+// ---- WebSocket over TLS (wss://) ----
+//
+// The same RFC 6455 loop as server_serve_websocket_n,
+// over a TLS connection (mTLS/SNI/tickets are the
+// config's). The upgrade is an HTTP/1.1 exchange, so ALPN
+// is pinned to "http/1.1" for these entry points whatever
+// the config names; WebSocket over h2 is the extended
+// CONNECT tunnel in std/http2.yev, a different protocol.
+// Subprotocol negotiation: when `supported` is non-empty,
+// the first client-offered Sec-WebSocket-Protocol that is
+// also supported is echoed in the 101; no overlap means
+// no subprotocol header (the client may then close, per
+// RFC 6455 section 4.1).
+
+fn server_websocket_handshake_subprotocol(
+        request: &ServerRequest,
+        supported: &List<String>) -> String {
+    let base = server_websocket_handshake(request);
+    if base.len() == 0 || supported.len() == 0 {
+        return server_copy_string(&base);
+    }
+    let offered = server_header(
+        request, &"Sec-WebSocket-Protocol");
+    var start = 0;
+    var i = 0;
+    while i <= offered.len() {
+        if i == offered.len()
+                || offered.byte_at(i) == 44 {
+            let candidate = server_trim(
+                &offered.slice(start, i));
+            var k = 0;
+            while k < supported.len() {
+                if &supported[k] == &candidate
+                        && candidate.len() > 0 {
+                    // Insert before the final blank line.
+                    let prefix = base.slice(
+                        0, base.len() - 2);
+                    return prefix
+                        + "Sec-WebSocket-Protocol: "
+                        + candidate + "\r\n\r\n";
+                }
+                k = k + 1;
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return server_copy_string(&base);
+}
+fn server_ws_tls_protocol_close(
+        conn: &mut TlsClient) -> Unit {
+    let payload = byte_string(3) + byte_string(234);
+    tls_send(conn, &server_websocket_frame(
+        SERVER_WS_CLOSE, &payload));
+}
+// Frame loop on an established TLS WebSocket. `rest` is
+// bytes already read past the handshake head. Returns
+// data messages handled.
+fn server_ws_tls_loop(conn: &mut TlsClient,
+                      rest_in: &String,
+                      max_messages: Int,
+                      handler: fn(&String)
+                          -> Option<String>) -> Int {
+    var rest = server_copy_string(rest_in);
+    var handled = 0;
+    var fragment = "";
+    var fragment_opcode = 0;
+    var open = true;
+    while open && (max_messages <= 0
+            || handled < max_messages) {
+        let frame = server_websocket_decode(&rest);
+        if !frame.complete {
+            let chunk = tls_recv(conn);
+            if chunk.len() == 0 {
+                open = false;
+            } else {
+                rest = rest + chunk;
+            }
+        } else if !frame.ok {
+            server_ws_tls_protocol_close(conn);
+            open = false;
+        } else {
+            rest = rest.slice(frame.consumed, rest.len());
+            if frame.opcode == SERVER_WS_PING {
+                tls_send(conn, &server_websocket_frame(
+                    SERVER_WS_PONG, &frame.payload));
+            } else if frame.opcode == SERVER_WS_PONG {
+                // Unsolicited pong: ignore.
+            } else if frame.opcode == SERVER_WS_CLOSE {
+                tls_send(conn, &server_websocket_frame(
+                    SERVER_WS_CLOSE, &frame.payload));
+                open = false;
+            } else if frame.opcode == 1
+                    || frame.opcode == 2 {
+                if fragment_opcode != 0 {
+                    server_ws_tls_protocol_close(conn);
+                    open = false;
+                } else if frame.fin {
+                    match handler(&frame.payload) {
+                        Some(reply) => {
+                            tls_send(conn,
+                                &server_websocket_frame(
+                                    frame.opcode, &reply));
+                        },
+                        None => {},
+                    };
+                    handled = handled + 1;
+                } else {
+                    fragment = frame.payload.slice(
+                        0, frame.payload.len());
+                    fragment_opcode = frame.opcode;
+                }
+            } else if frame.opcode == 0 {
+                if fragment_opcode == 0 {
+                    server_ws_tls_protocol_close(conn);
+                    open = false;
+                } else {
+                    fragment = fragment + frame.payload;
+                    if frame.fin {
+                        match handler(&fragment) {
+                            Some(reply) => {
+                                tls_send(conn,
+                                    &server_websocket_frame(
+                                        fragment_opcode,
+                                        &reply));
+                            },
+                            None => {},
+                        };
+                        handled = handled + 1;
+                        fragment = "";
+                        fragment_opcode = 0;
+                    }
+                }
+            }
+        }
+    }
+    return handled;
+}
+fn server_ws_tls_config(config: &TlsServerConfig)
+        -> TlsServerConfig {
+    var ready = server_copy_tls_config(config);
+    ready.alpn = "";
+    ready.alpn_list = ["http/1.1"];
+    return ready;
+}
+// Serve one wss connection: TLS handshake, HTTP upgrade,
+// then frames until close/error/EOF or max_messages data
+// messages. Returns messages handled, or -1 when
+// credentials, listen, TLS or the upgrade failed (a
+// non-upgrade request gets a plain 400 over TLS).
+fn server_serve_websocket_tls_n(
+        port: Int, config: &TlsServerConfig,
+        max_messages: Int, read_timeout_ms: Int,
+        handler: fn(&String) -> Option<String>) -> Int {
+    var none: List<String> = [];
+    return server_serve_websocket_tls_subprotocol_n(
+        port, config, max_messages, read_timeout_ms,
+        &none, handler);
+}
+fn server_serve_websocket_tls_subprotocol_n(
+        port: Int, config: &TlsServerConfig,
+        max_messages: Int, read_timeout_ms: Int,
+        supported: &List<String>,
+        handler: fn(&String) -> Option<String>) -> Int {
+    if !server_tls_credentials_ok(config) {
+        return 0 - 1;
+    }
+    let listener: Int = tcp_listen(port);
+    if listener < 0 {
+        return 0 - 1;
+    }
+    let fd: Int = tcp_accept(listener);
+    tcp_close(listener);
+    if fd < 0 {
+        return 0 - 1;
+    }
+    if read_timeout_ms > 0 {
+        tcp_set_timeout(fd, read_timeout_ms);
+    }
+    let ready = server_ws_tls_config(config);
+    var accepted = match tls_accept_config(fd, &ready) {
+        Ok(conn) => conn,
+        Err(reason) => {
+            return 0 - 1;
+        },
+    };
+    var buffer = "";
+    var header_end = 0 - 1;
+    while header_end < 0 {
+        let chunk = tls_recv(&mut accepted);
+        if chunk.len() == 0 {
+            tls_close(&mut accepted);
+            return 0 - 1;
+        }
+        buffer = buffer + chunk;
+        header_end = server_header_end(&buffer);
+        if header_end < 0
+                && buffer.len() > SERVER_MAX_HEADER {
+            tls_send(&mut accepted,
+                &"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            tls_close(&mut accepted);
+            return 0 - 1;
+        }
+    }
+    let head = buffer.slice(0, header_end);
+    let rest = buffer.slice(header_end, buffer.len());
+    var handshake = "";
+    match server_parse_request(&head) {
+        Some(request) => {
+            handshake =
+                server_websocket_handshake_subprotocol(
+                    &request, supported);
+        },
+        None => {},
+    };
+    if handshake.len() == 0 {
+        tls_send(&mut accepted,
+            &"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        tls_close(&mut accepted);
+        return 0 - 1;
+    }
+    tls_send(&mut accepted, &handshake);
+    let handled = server_ws_tls_loop(
+        &mut accepted, &rest, max_messages, handler);
+    tls_close(&mut accepted);
+    return handled;
+}
+// Router-integrated wss: serve n TLS connections
+// (sequential, ALPN pinned to http/1.1); a WebSocket
+// upgrade on a connection goes to `handler` (at most
+// max_messages data messages), every other request is
+// dispatched through the router with keep-alive, exactly
+// as the HTTP/1.1 side of server_serve_tls_n. One
+// upgrade ends its connection. False when credentials
+// are invalid or listen fails.
+fn server_serve_tls_websocket_n(
+        srv: &Server, port: Int,
+        config: &TlsServerConfig, n: Int,
+        max_messages: Int, read_timeout_ms: Int,
+        supported: &List<String>,
+        handler: fn(&String) -> Option<String>) -> Bool {
+    if n <= 0 {
+        return true;
+    }
+    if !server_tls_credentials_ok(config) {
+        return false;
+    }
+    let listener: Int = tcp_listen(port);
+    if listener < 0 {
+        return false;
+    }
+    let ready = server_ws_tls_config(config);
+    var handlers: List<fn(&String)
+        -> Option<String>> = [];
+    handlers.push(handler);
+    var served = 0;
+    while served < n {
+        let fd: Int = tcp_accept(listener);
+        if fd < 0 {
+            break;
+        }
+        served = served + 1;
+        if read_timeout_ms > 0 {
+            tcp_set_timeout(fd, read_timeout_ms);
+        }
+        match tls_accept_config(fd, &ready) {
+            Ok(conn) => {
+                var accepted = conn;
+                var buffer = ServerBuffer { text: "" };
+                var open = true;
+                while open {
+                    let read = server_read_tls_conn(
+                        &mut accepted, &mut buffer);
+                    if !read.has_request {
+                        open = false;
+                    } else if read.is_error {
+                        tls_send(&mut accepted, &read.text);
+                        open = false;
+                    } else {
+                        match server_parse_request(
+                                &read.text) {
+                            Some(request) => {
+                                let handshake =
+                                    server_websocket_handshake_subprotocol(
+                                        &request,
+                                        supported);
+                                if handshake.len() > 0 {
+                                    tls_send(
+                                        &mut accepted,
+                                        &handshake);
+                                    let rest =
+                                        server_copy_string(
+                                            &buffer.text);
+                                    server_ws_tls_loop(
+                                        &mut accepted,
+                                        &rest,
+                                        max_messages,
+                                        handlers[0]);
+                                    open = false;
+                                } else {
+                                    let head_only =
+                                        &request.method
+                                            == &"HEAD";
+                                    let response =
+                                        server_dispatch(
+                                            srv, request);
+                                    let keep =
+                                        read.keep_alive;
+                                    let wire =
+                                        server_format_response_conn(
+                                            &response, keep,
+                                            head_only);
+                                    tls_send(
+                                        &mut accepted,
+                                        &wire);
+                                    if !keep {
+                                        open = false;
+                                    }
+                                }
+                            },
+                            None => {
+                                tls_send(&mut accepted,
+                                    &server_format_response(
+                                        &server_text(400,
+                                            &"malformed request line")));
+                                open = false;
+                            }
+                        };
+                    }
+                }
+                tls_close(&mut accepted);
+            },
+            Err(reason) => {
+                // Handshake failure already closed fd.
+            }
+        };
     }
     tcp_close(listener);
     return true;

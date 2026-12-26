@@ -1067,3 +1067,177 @@ fn quic11_multi_stream_send(
     quic_flush_all(&mut server.conns[slot]);
     return true;
 }
+
+// ---------- HyStart++ (RFC 9406) ----------
+// Closure13: the HyStart remainder named in the header.
+// Delay-based slow-start exit for the CUBIC controller
+// above (and any NewReno-shaped sender): per round, the
+// minimum RTT of the first N_RTT_SAMPLE samples is
+// compared with the previous round's minimum; an increase
+// of at least clamp(last_min / 8, 4ms, 16ms) enters
+// Conservative Slow Start (growth divided by 4) for up to
+// CSS_ROUNDS rounds. If the delay increase persists
+// against the CSS baseline, slow start exits with
+// ssthresh = cwnd; if delay falls back, normal slow start
+// resumes. Rounds are delimited by packet numbers: the
+// caller reports the largest acked packet number and the
+// next packet number it will send; a round ends when an
+// ACK covers the previous window end. This is the
+// decision layer plus the CUBIC integration below; the
+// live connection loop adopting it as its default remains
+// a named remainder (std/quic.yev still defaults to
+// NewReno without HyStart).
+
+const QUIC13_HYSTART_N_RTT_SAMPLE: Int = 8;
+const QUIC13_HYSTART_MIN_THRESH_MS: Int = 4;
+const QUIC13_HYSTART_MAX_THRESH_MS: Int = 16;
+const QUIC13_HYSTART_CSS_GROWTH_DIVISOR: Int = 4;
+const QUIC13_HYSTART_CSS_ROUNDS: Int = 5;
+const QUIC13_HYSTART_INF_MS: Int = 2147483647;
+
+const QUIC13_HYSTART_ACT_NONE: Int = 0;
+const QUIC13_HYSTART_ACT_ENTER_CSS: Int = 1;
+const QUIC13_HYSTART_ACT_EXIT_CSS: Int = 2;
+const QUIC13_HYSTART_ACT_EXIT_SLOW_START: Int = 3;
+
+struct Quic13HyStart {
+    in_css: Bool,
+    exited: Bool,
+    window_end: Int,
+    last_round_min_ms: Int,
+    current_round_min_ms: Int,
+    rtt_sample_count: Int,
+    css_baseline_min_ms: Int,
+    css_rounds: Int,
+    last_action: Int
+}
+fn quic13_hystart_new(window_end: Int) -> Quic13HyStart {
+    return Quic13HyStart {
+        in_css: false, exited: false,
+        window_end: window_end,
+        last_round_min_ms: QUIC13_HYSTART_INF_MS,
+        current_round_min_ms: QUIC13_HYSTART_INF_MS,
+        rtt_sample_count: 0,
+        css_baseline_min_ms: QUIC13_HYSTART_INF_MS,
+        css_rounds: 0,
+        last_action: QUIC13_HYSTART_ACT_NONE
+    };
+}
+// clamp(last_min / 8, MIN_RTT_THRESH, MAX_RTT_THRESH).
+fn quic13_hystart_thresh_ms(last_round_min_ms: Int)
+        -> Int {
+    var thresh = last_round_min_ms / 8;
+    if thresh < QUIC13_HYSTART_MIN_THRESH_MS {
+        thresh = QUIC13_HYSTART_MIN_THRESH_MS;
+    }
+    if thresh > QUIC13_HYSTART_MAX_THRESH_MS {
+        thresh = QUIC13_HYSTART_MAX_THRESH_MS;
+    }
+    return thresh;
+}
+// Growth divisor for slow-start ACKs right now: 1 in
+// normal slow start, CSS_GROWTH_DIVISOR in CSS.
+fn quic13_hystart_growth_divisor(hs: &Quic13HyStart)
+        -> Int {
+    if hs.in_css {
+        return QUIC13_HYSTART_CSS_GROWTH_DIVISOR;
+    }
+    return 1;
+}
+// Feed one ACK: its RTT sample (ms, <= 0 = no sample),
+// the largest acked packet number, and the next packet
+// number the sender will use (the new window end when a
+// round closes). Returns the action taken; EXIT_SLOW_START
+// is terminal (hs.exited) and the caller sets
+// ssthresh = cwnd.
+fn quic13_hystart_on_ack(hs: &mut Quic13HyStart,
+        rtt_sample_ms: Int, largest_acked: Int,
+        last_sent_packet: Int) -> Int {
+    hs.last_action = QUIC13_HYSTART_ACT_NONE;
+    if hs.exited {
+        return hs.last_action;
+    }
+    if rtt_sample_ms > 0
+        && hs.rtt_sample_count
+            < QUIC13_HYSTART_N_RTT_SAMPLE {
+        if rtt_sample_ms < hs.current_round_min_ms {
+            hs.current_round_min_ms = rtt_sample_ms;
+        }
+        hs.rtt_sample_count = hs.rtt_sample_count + 1;
+        if hs.rtt_sample_count
+                == QUIC13_HYSTART_N_RTT_SAMPLE
+            && hs.last_round_min_ms
+                != QUIC13_HYSTART_INF_MS {
+            let thresh = quic13_hystart_thresh_ms(
+                hs.last_round_min_ms);
+            if hs.current_round_min_ms
+                    >= hs.last_round_min_ms + thresh {
+                if !hs.in_css {
+                    hs.in_css = true;
+                    hs.css_baseline_min_ms =
+                        hs.current_round_min_ms;
+                    hs.css_rounds = 0;
+                    hs.last_action =
+                        QUIC13_HYSTART_ACT_ENTER_CSS;
+                } else if hs.current_round_min_ms
+                        >= hs.css_baseline_min_ms
+                            + thresh {
+                    hs.in_css = false;
+                    hs.exited = true;
+                    hs.last_action =
+                        QUIC13_HYSTART_ACT_EXIT_SLOW_START;
+                }
+            } else if hs.in_css {
+                hs.in_css = false;
+                hs.css_rounds = 0;
+                hs.last_action =
+                    QUIC13_HYSTART_ACT_EXIT_CSS;
+            }
+        }
+    }
+    if largest_acked > hs.window_end && !hs.exited {
+        hs.window_end = last_sent_packet;
+        hs.last_round_min_ms = hs.current_round_min_ms;
+        hs.current_round_min_ms = QUIC13_HYSTART_INF_MS;
+        hs.rtt_sample_count = 0;
+        if hs.in_css {
+            hs.css_rounds = hs.css_rounds + 1;
+            if hs.css_rounds
+                    >= QUIC13_HYSTART_CSS_ROUNDS {
+                hs.in_css = false;
+                hs.exited = true;
+                hs.last_action =
+                    QUIC13_HYSTART_ACT_EXIT_SLOW_START;
+            }
+        }
+    }
+    return hs.last_action;
+}
+// CUBIC slow start with HyStart++: like
+// quic11_cubic_on_ack while cwnd < ssthresh, except CSS
+// divides the growth and a HyStart exit pins
+// ssthresh = cwnd (entering congestion avoidance). Past
+// slow start this is exactly quic11_cubic_on_ack.
+fn quic13_cubic_on_ack_hystart(cc: &mut Quic11Cubic,
+        hs: &mut Quic13HyStart, acked_bytes: Int,
+        now_ms: Int, rtt_sample_ms: Int,
+        largest_acked: Int,
+        last_sent_packet: Int) -> Int {
+    // A zero-byte ACK still carries an RTT sample and a
+    // round boundary for HyStart; only its growth is zero.
+    if cc.cwnd >= cc.ssthresh {
+        quic11_cubic_on_ack(cc, acked_bytes, now_ms);
+        return QUIC13_HYSTART_ACT_NONE;
+    }
+    let action = quic13_hystart_on_ack(
+        hs, rtt_sample_ms, largest_acked,
+        last_sent_packet);
+    let divisor = quic13_hystart_growth_divisor(hs);
+    cc.cwnd = cc.cwnd + acked_bytes / divisor;
+    if action == QUIC13_HYSTART_ACT_EXIT_SLOW_START {
+        cc.ssthresh = cc.cwnd;
+        cc.epoch_start_ms = 0 - 1;
+        cc.acked_in_epoch = 0;
+    }
+    return action;
+}

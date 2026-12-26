@@ -4353,3 +4353,303 @@ fn vision_template_match_fft_multiscale(
     }
     return best;
 }
+
+// ---- closure batch 13 stage 3: exact kd-tree matching ----
+//
+// Batch 11 left descriptor matching brute-force (no
+// kd-tree). This closes that remainder additively:
+// vision_match_descriptor_vectors_kdtree returns exactly
+// the matches vision_match_descriptor_vectors returns
+// (same best/second-best, same Lowe ratio test, same
+// cross-check, same tie-breaking by lowest train index),
+// but finds each query's two nearest train descriptors
+// with an exact branch-and-bound kd-tree search instead
+// of scanning every train descriptor. The tree splits on
+// the widest-spread axis at the median; the far subtree
+// is pruned only when the splitting-plane distance
+// already exceeds the current second-best distance, so
+// no candidate that could change best or second-best is
+// ever skipped (exact, not approximate NN). Descriptors
+// must share one dimension; mixed dimensions fall back
+// to the brute-force matcher, whose per-pair dimension
+// rule then applies unchanged.
+
+struct VisionKdNode {
+    index: Int,
+    axis: Int,
+    left: Int,
+    right: Int
+}
+
+struct VisionKdBest {
+    best: Float,
+    second: Float,
+    best_index: Int
+}
+
+// Insertion-sort indices by descriptor[axis] (stable, so
+// equal values keep index order for median choice).
+fn vision_kd_sort(train: &List<List<Float>>,
+                  indices: &mut List<Int>,
+                  axis: Int) -> Unit {
+    var i = 1;
+    while i < indices.len() {
+        let key = indices[i];
+        let key_value = train[key][axis];
+        var j = i - 1;
+        while j >= 0
+            && train[indices[j]][axis] > key_value {
+            indices[j + 1] = indices[j];
+            j = j - 1;
+        }
+        indices[j + 1] = key;
+        i = i + 1;
+    }
+}
+
+fn vision_kd_build(train: &List<List<Float>>,
+                   indices: &List<Int>, dim: Int,
+                   nodes: &mut List<VisionKdNode>) -> Int {
+    if indices.len() == 0 {
+        return 0 - 1;
+    }
+    // Widest-spread axis.
+    var axis = 0;
+    var widest = 0.0 - 1.0;
+    var d = 0;
+    while d < dim {
+        var lo = train[indices[0]][d];
+        var hi = lo;
+        var i = 1;
+        while i < indices.len() {
+            let v = train[indices[i]][d];
+            if v < lo {
+                lo = v;
+            }
+            if v > hi {
+                hi = v;
+            }
+            i = i + 1;
+        }
+        if hi - lo > widest {
+            widest = hi - lo;
+            axis = d;
+        }
+        d = d + 1;
+    }
+    var sorted: List<Int> = [];
+    var i = 0;
+    while i < indices.len() {
+        sorted.push(indices[i]);
+        i = i + 1;
+    }
+    vision_kd_sort(train, &mut sorted, axis);
+    let mid = sorted.len() / 2;
+    var left_indices: List<Int> = [];
+    var right_indices: List<Int> = [];
+    i = 0;
+    while i < sorted.len() {
+        if i < mid {
+            left_indices.push(sorted[i]);
+        } else if i > mid {
+            right_indices.push(sorted[i]);
+        }
+        i = i + 1;
+    }
+    let node_id = nodes.len();
+    nodes.push(VisionKdNode {
+        index: sorted[mid], axis: axis,
+        left: 0 - 1, right: 0 - 1 });
+    let left = vision_kd_build(
+        train, &left_indices, dim, nodes);
+    let right = vision_kd_build(
+        train, &right_indices, dim, nodes);
+    nodes[node_id].left = left;
+    nodes[node_id].right = right;
+    return node_id;
+}
+
+fn vision_kd_consider(best: &mut VisionKdBest,
+                      index: Int, dist_sq: Float) -> Unit {
+    if index == best.best_index {
+        return;
+    }
+    if dist_sq < best.best
+        || (dist_sq == best.best
+            && (best.best_index < 0
+                || index < best.best_index)) {
+        if best.best < best.second {
+            best.second = best.best;
+        }
+        best.best = dist_sq;
+        best.best_index = index;
+    } else if dist_sq < best.second {
+        best.second = dist_sq;
+    }
+}
+
+fn vision_kd_search(train: &List<List<Float>>,
+                    nodes: &List<VisionKdNode>,
+                    node_id: Int,
+                    query: &List<Float>,
+                    best: &mut VisionKdBest) -> Unit {
+    if node_id < 0 {
+        return;
+    }
+    let node = nodes[node_id];
+    var dist_sq = 0.0;
+    var d = 0;
+    while d < query.len() {
+        let diff = query[d] - train[node.index][d];
+        dist_sq = dist_sq + diff * diff;
+        d = d + 1;
+    }
+    vision_kd_consider(best, node.index, dist_sq);
+    let plane = query[node.axis]
+        - train[node.index][node.axis];
+    var near = node.right;
+    var far = node.left;
+    if plane < 0.0 {
+        near = node.left;
+        far = node.right;
+    }
+    vision_kd_search(train, nodes, near, query, best);
+    // Exact pruning: every far point is at least |plane|
+    // away, so it cannot beat second-best (ties included)
+    // once plane^2 exceeds it.
+    if plane * plane <= best.second {
+        vision_kd_search(train, nodes, far, query, best);
+    }
+}
+
+fn vision_match_descriptor_vectors_kdtree(
+        query: &List<List<Float>>,
+        train: &List<List<Float>>, ratio_milli: Int,
+        cross_check: Bool) -> List<VisionDescriptorMatch> {
+    var matches: List<VisionDescriptorMatch> = [];
+    if query.len() == 0 || train.len() < 2 {
+        var empty: List<VisionDescriptorMatch> = [];
+        return empty;
+    }
+    let dim = train[0].len();
+    var uniform = dim > 0;
+    var i = 0;
+    while i < train.len() {
+        if train[i].len() != dim {
+            uniform = false;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < query.len() {
+        if query[i].len() != dim {
+            uniform = false;
+        }
+        i = i + 1;
+    }
+    if !uniform {
+        return vision_match_descriptor_vectors(
+            query, train, ratio_milli, cross_check);
+    }
+    var train_indices: List<Int> = [];
+    i = 0;
+    while i < train.len() {
+        train_indices.push(i);
+        i = i + 1;
+    }
+    var train_nodes: List<VisionKdNode> = [];
+    let train_root = vision_kd_build(
+        train, &train_indices, dim, &mut train_nodes);
+    // Best query for each train descriptor (cross-check),
+    // via a kd-tree over the queries.
+    var train_best: List<Int> = [];
+    i = 0;
+    while i < train.len() {
+        train_best.push(0 - 1);
+        i = i + 1;
+    }
+    if cross_check {
+        var query_indices: List<Int> = [];
+        i = 0;
+        while i < query.len() {
+            query_indices.push(i);
+            i = i + 1;
+        }
+        var query_nodes: List<VisionKdNode> = [];
+        let query_root = vision_kd_build(
+            query, &query_indices, dim, &mut query_nodes);
+        var t = 0;
+        while t < train.len() {
+            var best = VisionKdBest {
+                best: 1.0e30, second: 1.0e30,
+                best_index: 0 - 1 };
+            vision_kd_search(query, &query_nodes,
+                             query_root, &train[t],
+                             &mut best);
+            train_best[t] = best.best_index;
+            t = t + 1;
+        }
+    }
+    var q = 0;
+    while q < query.len() {
+        var best = VisionKdBest {
+            best: 1.0e30, second: 1.0e30,
+            best_index: 0 - 1 };
+        vision_kd_search(train, &train_nodes, train_root,
+                         &query[q], &mut best);
+        if best.best_index >= 0 {
+            let best_dist = vision_sqrt_float(best.best);
+            let second_dist = vision_sqrt_float(
+                best.second);
+            if second_dist > 0.0
+                && best_dist / second_dist
+                    < toFloat(ratio_milli) / 1000.0 {
+                if !cross_check
+                    || train_best[best.best_index] == q {
+                    matches.push(VisionDescriptorMatch {
+                        query: q,
+                        train: best.best_index,
+                        distance_milli: toInt(
+                            best_dist * 1000.0),
+                        ratio_milli: toInt(
+                            best_dist / second_dist
+                                * 1000.0) });
+                }
+            }
+        }
+        q = q + 1;
+    }
+    return matches;
+}
+
+fn vision_match_keypoints_kdtree(
+        query: &List<VisionKeypoint>,
+        train: &List<VisionKeypoint>, ratio_milli: Int,
+        cross_check: Bool) -> List<VisionDescriptorMatch> {
+    var qv: List<List<Float>> = [];
+    var tv: List<List<Float>> = [];
+    var i = 0;
+    while i < query.len() {
+        var copy: List<Float> = [];
+        var j = 0;
+        while j < query[i].descriptor.len() {
+            copy.push(query[i].descriptor[j]);
+            j = j + 1;
+        }
+        qv.push(copy);
+        i = i + 1;
+    }
+    i = 0;
+    while i < train.len() {
+        var copy: List<Float> = [];
+        var j = 0;
+        while j < train[i].descriptor.len() {
+            copy.push(train[i].descriptor[j]);
+            j = j + 1;
+        }
+        tv.push(copy);
+        i = i + 1;
+    }
+    return vision_match_descriptor_vectors_kdtree(
+        &qv, &tv, ratio_milli, cross_check);
+}

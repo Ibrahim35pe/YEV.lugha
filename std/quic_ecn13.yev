@@ -1,0 +1,276 @@
+// YEV standard library: QUIC ECN marking encoding
+// (written in YEV) -- closure batch 13, stages 12-13.
+//
+// Batch 11 built the ECN validation decision layer and
+// batch 12 bound it into the send gate, which returns the
+// exact codepoint to mark per datagram. The named
+// remainder was "ECN marking in the runtime
+// (IP_TOS/IPV6_TCLASS)": the runtime exposes no
+// setsockopt/sendmsg surface for it, and additions-only
+// forbids rewiring the runtime/checker/selfhost in a
+// closure track. This unit closes everything about
+// marking that is closable in YEV itself, exactly, so the
+// only remaining step is the runtime call:
+//
+// 1. The TOS / Traffic Class byte: DSCP in the high six
+//    bits, ECN codepoint in the low two (RFC 3168 5).
+//    Marking preserves DSCP; reading splits them back.
+//    A sender must never originate CE (RFC 9000 13.4:
+//    endpoints MUST NOT set CE on packets they send), so
+//    asking to mark CE is an error here, not a byte.
+//
+// 2. Marking a raw IP header in place: IPv4 header with
+//    the TOS byte replaced and the header checksum
+//    recomputed (RFC 791), IPv6 header with the Traffic
+//    Class ECN bits replaced (RFC 8200; no checksum).
+//    This is the real marking for raw/TUN-style paths
+//    that hand the stack a finished header.
+//
+// 3. The sendmsg/recvmsg control-message encoding a
+//    runtime surface would consume: cmsghdr for
+//    IPPROTO_IP/IP_TOS and IPPROTO_IPV6/IPV6_TCLASS on
+//    Linux (cmsg_len, level, type, int payload, 8-byte
+//    alignment), and parsing a received control buffer
+//    back to the ECN codepoint the peer's packet carried
+//    (the IP_RECVTOS / IPV6_RECVTCLASS side). When the
+//    runtime gains udp_sendmsg_ecn / udp_recvmsg_ecn,
+//    these are the exact bytes it passes and returns;
+//    until then that runtime surface is the named
+//    remainder, stated plainly rather than faked with a
+//    setsockopt this tree does not have.
+
+import "quic_closure12.yev";
+
+// ECN codepoints (same values as batch 11).
+const QUIC13_ECN_NOT_ECT: Int = 0;
+const QUIC13_ECN_ECT1: Int = 1;
+const QUIC13_ECN_ECT0: Int = 2;
+const QUIC13_ECN_CE: Int = 3;
+
+// Linux socket constants for the cmsg encoding.
+const QUIC13_IPPROTO_IP: Int = 0;
+const QUIC13_IP_TOS: Int = 1;
+const QUIC13_IP_RECVTOS: Int = 13;
+const QUIC13_IPPROTO_IPV6: Int = 41;
+const QUIC13_IPV6_TCLASS: Int = 67;
+const QUIC13_IPV6_RECVTCLASS: Int = 66;
+
+fn quic13_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+// A mark a sender may originate: Not-ECT, ECT(1), ECT(0).
+// CE is a router's congestion signal, never originated.
+fn quic13_ecn_mark_sendable(mark: Int) -> Bool {
+    return mark == QUIC13_ECN_NOT_ECT
+        || mark == QUIC13_ECN_ECT1
+        || mark == QUIC13_ECN_ECT0;
+}
+// TOS/Traffic-Class byte for a DSCP + ECN mark; -1 when
+// either is out of range or the mark is CE.
+fn quic13_ecn_tos_byte(dscp: Int, mark: Int) -> Int {
+    if dscp < 0 || dscp > 63
+        || !quic13_ecn_mark_sendable(mark) {
+        return 0 - 1;
+    }
+    return (dscp << 2) | mark;
+}
+fn quic13_ecn_of_tos_byte(tos: Int) -> Int {
+    if tos < 0 || tos > 255 {
+        return 0 - 1;
+    }
+    return tos & 3;
+}
+fn quic13_dscp_of_tos_byte(tos: Int) -> Int {
+    if tos < 0 || tos > 255 {
+        return 0 - 1;
+    }
+    return (tos >> 2) & 63;
+}
+// Re-mark an existing TOS byte, preserving DSCP; -1 on a
+// non-sendable mark.
+fn quic13_ecn_remark_tos(tos: Int, mark: Int) -> Int {
+    if tos < 0 || tos > 255
+        || !quic13_ecn_mark_sendable(mark) {
+        return 0 - 1;
+    }
+    return (tos & 252) | mark;
+}
+
+// ---- raw IP header marking ----
+
+fn quic13_ipv4_checksum(header: &String) -> Int {
+    var sum = 0;
+    var i = 0;
+    while i + 1 < header.len() {
+        if i != 10 {
+            sum = sum + ((header.byte_at(i) << 8)
+                | header.byte_at(i + 1));
+        }
+        i = i + 2;
+    }
+    while (sum >> 16) > 0 {
+        sum = (sum & 65535) + (sum >> 16);
+    }
+    return (~sum) & 65535;
+}
+// Mark an IPv4 header (IHL honoured, options preserved):
+// TOS byte re-marked, checksum recomputed. "" when the
+// header is malformed or the mark is not sendable.
+fn quic13_ecn_mark_ipv4_header(header: &String,
+                               mark: Int) -> String {
+    if header.len() < 20
+        || !quic13_ecn_mark_sendable(mark) {
+        return "";
+    }
+    if (header.byte_at(0) >> 4) != 4 {
+        return "";
+    }
+    let ihl = (header.byte_at(0) & 15) * 4;
+    if ihl < 20 || ihl > header.len() {
+        return "";
+    }
+    var out = header.slice(0, 1)
+        + byte_string(quic13_ecn_remark_tos(
+            header.byte_at(1), mark))
+        + header.slice(2, header.len());
+    let checksum = quic13_ipv4_checksum(
+        &out.slice(0, ihl));
+    out = out.slice(0, 10)
+        + byte_string((checksum >> 8) & 255)
+        + byte_string(checksum & 255)
+        + out.slice(12, out.len());
+    return out;
+}
+// Mark an IPv6 header: Traffic Class is bits 4..11 of
+// the first word; only its low two ECN bits change.
+// "" when malformed or the mark is not sendable.
+fn quic13_ecn_mark_ipv6_header(header: &String,
+                               mark: Int) -> String {
+    if header.len() < 40
+        || !quic13_ecn_mark_sendable(mark) {
+        return "";
+    }
+    if (header.byte_at(0) >> 4) != 6 {
+        return "";
+    }
+    // Byte 0 low nibble + byte 1 high nibble = TC.
+    let tc = ((header.byte_at(0) & 15) << 4)
+        | (header.byte_at(1) >> 4);
+    let marked = quic13_ecn_remark_tos(tc, mark);
+    let b0 = (6 << 4) | ((marked >> 4) & 15);
+    let b1 = ((marked & 15) << 4)
+        | (header.byte_at(1) & 15);
+    return byte_string(b0) + byte_string(b1)
+        + header.slice(2, header.len());
+}
+fn quic13_ecn_of_ipv4_header(header: &String) -> Int {
+    if header.len() < 20
+        || (header.byte_at(0) >> 4) != 4 {
+        return 0 - 1;
+    }
+    return header.byte_at(1) & 3;
+}
+fn quic13_ecn_of_ipv6_header(header: &String) -> Int {
+    if header.len() < 40
+        || (header.byte_at(0) >> 4) != 6 {
+        return 0 - 1;
+    }
+    let tc = ((header.byte_at(0) & 15) << 4)
+        | (header.byte_at(1) >> 4);
+    return tc & 3;
+}
+
+// ---- sendmsg / recvmsg cmsg encoding (Linux) ----
+
+fn quic13_u32le(value: Int) -> String {
+    return byte_string(value & 255)
+        + byte_string((value >> 8) & 255)
+        + byte_string((value >> 16) & 255)
+        + byte_string((value >> 24) & 255);
+}
+fn quic13_u64le(value: Int) -> String {
+    return quic13_u32le(value)
+        + quic13_u32le((value >> 32) & 4294967295);
+}
+fn quic13_read_u32le(data: &String, at: Int) -> Int {
+    return data.byte_at(at)
+        | (data.byte_at(at + 1) << 8)
+        | (data.byte_at(at + 2) << 16)
+        | (data.byte_at(at + 3) << 24);
+}
+// One cmsghdr + int payload, padded to 8-byte alignment:
+// cmsg_len = 16 + 4 = 20, padded length 24.
+fn quic13_cmsg_int(level: Int, ctype: Int,
+                   value: Int) -> String {
+    return quic13_u64le(20) + quic13_u32le(level)
+        + quic13_u32le(ctype) + quic13_u32le(value)
+        + byte_string(0) + byte_string(0)
+        + byte_string(0) + byte_string(0);
+}
+// Control buffer marking one outgoing datagram ECT etc.
+// dscp is carried in the same byte, as the kernel expects
+// the full TOS/TCLASS value. "" on a non-sendable mark.
+fn quic13_ecn_cmsg_ipv4(dscp: Int, mark: Int) -> String {
+    let tos = quic13_ecn_tos_byte(dscp, mark);
+    if tos < 0 {
+        return "";
+    }
+    return quic13_cmsg_int(QUIC13_IPPROTO_IP,
+                           QUIC13_IP_TOS, tos);
+}
+fn quic13_ecn_cmsg_ipv6(dscp: Int, mark: Int) -> String {
+    let tclass = quic13_ecn_tos_byte(dscp, mark);
+    if tclass < 0 {
+        return "";
+    }
+    return quic13_cmsg_int(QUIC13_IPPROTO_IPV6,
+                           QUIC13_IPV6_TCLASS, tclass);
+}
+// Parse a received control buffer for the TOS/TCLASS
+// cmsg and return the ECN codepoint it carried (CE
+// included: that is the point of receiving it), or -1
+// when no such cmsg is present / the buffer is malformed.
+// is_ipv6 selects IPV6_TCLASS vs IP_TOS.
+fn quic13_ecn_parse_cmsg(control: &String,
+                         is_ipv6: Bool) -> Int {
+    var want_level = QUIC13_IPPROTO_IP;
+    var want_type = QUIC13_IP_TOS;
+    if is_ipv6 {
+        want_level = QUIC13_IPPROTO_IPV6;
+        want_type = QUIC13_IPV6_TCLASS;
+    }
+    var at = 0;
+    while at + 16 <= control.len() {
+        let cmsg_len = quic13_read_u32le(control, at);
+        if cmsg_len < 16
+            || at + cmsg_len > control.len() {
+            return 0 - 1;
+        }
+        let level = quic13_read_u32le(control, at + 8);
+        let ctype = quic13_read_u32le(control, at + 12);
+        if level == want_level && ctype == want_type {
+            if cmsg_len < 20 {
+                return 0 - 1;
+            }
+            let value = quic13_read_u32le(control,
+                                          at + 16);
+            return value & 3;
+        }
+        // Advance by CMSG_ALIGN(cmsg_len).
+        at = at + ((cmsg_len + 7) & (0 - 8));
+    }
+    return 0 - 1;
+}
+// The gate-to-wire step batch 12 left open, as one call:
+// take the send gate's mark for the next datagram and
+// produce the control buffer that marks it. A gate mark
+// of Not-ECT (ECN failed validation) still produces a
+// buffer clearing ECN, so a previously-marked socket
+// cannot leak ECT onto later datagrams.
+fn quic13_ecn_cmsg_for_gate(gate_mark: Int, dscp: Int,
+                            is_ipv6: Bool) -> String {
+    if is_ipv6 {
+        return quic13_ecn_cmsg_ipv6(dscp, gate_mark);
+    }
+    return quic13_ecn_cmsg_ipv4(dscp, gate_mark);
+}
