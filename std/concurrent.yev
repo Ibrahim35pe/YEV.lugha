@@ -50,8 +50,8 @@
 //
 // Honest limits: AtomicInt/AtomicBool/Semaphore are mutex/channel
 // (Semaphore acquire queues FIFO on per-waiter channels; see its
-// section. RwLock below is reader-preference by design and can
-// starve a writer under a steady reader stream -- stated there.)
+// section. RwLock is phase-fair FIFO since closure batch 14: a
+// queued writer blocks later readers, so neither side starves.)
 // backed, not lock-free hardware atomics — they give the same
 // observable semantics (each operation is indivisible and
 // sequentially consistent) at blocking cost. Cancellation is
@@ -533,8 +533,8 @@ fn stream_filter<T>(s: Stream<T>, keep: fn(&T) -> Bool, capacity: Int) -> Stream
 // ---------- Deepened concurrent (added wave) ----------
 // Same building blocks and honesty as the header: channel/mutex
 // backed, sequentially consistent, no cancellation. Latch and
-// barrier waiters poll with sleep_ms(1) because Channel has no
-// broadcast wake-up; that costs latency, never correctness.
+// barrier waiters block on per-waiter channels and are woken
+// directly (closure batch 14; they used to poll every 1 ms).
 // --- Atomic extras ---
 fn atomic_int_swap(a: AtomicInt, value: Int) -> Int {
     return mutex_with(a.cell, |old: Int| -> (Int, Int) {
@@ -599,65 +599,269 @@ fn once_is_done(once: Once) -> Bool {
     return atomic_int_load(once.state) == 2;
 }
 
-// --- RwLock: many readers or one writer ---
-// Classic readers/writer lock over two semaphores and a reader
-// count. Writer-preference is NOT provided: a steady stream of
-// readers can starve a writer (stated, not hidden). Releasing a
-// read lock that was never acquired returns false; write release
-// cannot be validated the same way and returns the semaphore's
-// verdict (false when released more often than acquired).
+// --- RwLock: many readers or one writer, phase-fair FIFO ---
+// Closure batch 14 replaced the reader-preference lock (a
+// steady reader stream could starve a writer forever -- the
+// batch-13 remainder) with a single FIFO waiter queue, the
+// fair mode of Java's ReentrantReadWriteLock / the rule Go's
+// sync.RWMutex uses (a pending writer blocks new readers):
+//
+//   * Readers and writers queue in arrival order. Consecutive
+//     readers at the head of the queue are admitted together
+//     (a reader phase); a writer is admitted only at the head
+//     with no active readers and no active writer.
+//   * A new reader arriving while a writer is queued waits
+//     behind that writer even if readers are currently
+//     active, and a new writer waits behind queued readers.
+//     Neither side can be barged past, so neither starves:
+//     every waiter is admitted after at most the waiters
+//     ahead of it finish.
+//   * rwlock_try_read / rwlock_try_write never barge: they
+//     fail while anyone is queued, even if the lock looks
+//     momentarily admissible.
+//   * Granted waiters are counted (readers incremented /
+//     writer flag set) before they are woken, so a fresh
+//     arrival cannot slip in during the wakeup window.
+//   * Not reentrant and no upgrade/downgrade: a writer that
+//     tries to read (or a reader that tries to write) queues
+//     behind itself and deadlocks, exactly as with the old
+//     lock. Same-thread multiple read acquires are fine (no
+//     writer queued, each is admitted immediately).
+//   * Over-release is reported: read release with no active
+//     readers and write release with no active writer both
+//     return false and change nothing.
+struct RwWaiter {
+    write: Bool,
+    ch: Channel<Int>,
+}
+
 struct RwLock {
-    room: Semaphore,
-    count_lock: Semaphore,
-    readers: AtomicInt,
+    // (active readers, writer active, FIFO waiter queue)
+    state: Mutex<(Int, Bool, List<RwWaiter>)>,
 }
 
 fn rwlock_new() -> RwLock {
-    return RwLock { room: semaphore_new(1), count_lock: semaphore_new(1), readers: atomic_int_new(0) };
+    return RwLock { state: mutex_new((0, false, [])) };
+}
+
+// Admit from the head of the queue while admissible; returns
+// the new state plus the waiter channels to wake (already
+// counted as active). Called with the state lock held (inside
+// mutex_with); waking happens after it is released.
+fn rw_admit(readers_in: Int, writer_in: Bool, queue_in: List<RwWaiter>)
+    -> (Int, Bool, List<RwWaiter>, List<Channel<Int>>) {
+    var readers: Int = readers_in;
+    var writer: Bool = writer_in;
+    var queue: List<RwWaiter> = queue_in;
+    var wake: List<Channel<Int>> = [];
+    var go: Bool = true;
+    while go && queue.len() > 0 {
+        if queue[0].write {
+            if readers == 0 && !writer {
+                writer = true;
+                match queue.remove(0) {
+                    Some(w) => wake.push(w.ch),
+                    None => {},
+                };
+            }
+            // A writer phase is exclusive: stop either way.
+            go = false;
+        } else if writer {
+            go = false;
+        } else {
+            readers += 1;
+            match queue.remove(0) {
+                Some(w) => wake.push(w.ch),
+                None => {},
+            };
+        }
+    }
+    return (readers, writer, queue, wake);
+}
+
+fn rw_wake_all(wake: List<Channel<Int>>) -> Unit {
+    var rest: List<Channel<Int>> = wake;
+    while rest.len() > 0 {
+        match rest.remove(0) {
+            Some(ch) => {
+                match ch.try_send(1) {
+                    Ok(u) => {},
+                    Err(v) => {},
+                };
+            },
+            None => {},
+        };
+    }
 }
 
 fn rwlock_read_acquire(lock: RwLock) -> Unit {
-    semaphore_acquire(lock.count_lock);
-    let count = atomic_int_fetch_add(lock.readers, 1) + 1;
-    if count == 1 {
-        semaphore_acquire(lock.room);
+    let mine: Channel<Int> = channel(1);
+    let queued = mutex_with(lock.state, |st: (Int, Bool, List<RwWaiter>)| -> ((Int, Bool, List<RwWaiter>), Bool) {
+        var (readers, writer, queue) = st;
+        var queued: Bool = false;
+        if !writer && queue.len() == 0 {
+            readers += 1;
+        } else {
+            queue.push(RwWaiter { write: false, ch: mine });
+            queued = true;
+        }
+        return ((readers, writer, queue), queued);
+    });
+    if queued {
+        match mine.recv() {
+            Some(v) => {},
+            None => {},
+        };
     }
-    semaphore_release(lock.count_lock);
-}
-
-fn rwlock_read_release(lock: RwLock) -> Bool {
-    semaphore_acquire(lock.count_lock);
-    if atomic_int_load(lock.readers) <= 0 {
-        semaphore_release(lock.count_lock);
-        return false;
-    }
-    let count = atomic_int_fetch_sub(lock.readers, 1) - 1;
-    if count == 0 {
-        semaphore_release(lock.room);
-    }
-    semaphore_release(lock.count_lock);
-    return true;
 }
 
 fn rwlock_write_acquire(lock: RwLock) -> Unit {
-    semaphore_acquire(lock.room);
+    let mine: Channel<Int> = channel(1);
+    let queued = mutex_with(lock.state, |st: (Int, Bool, List<RwWaiter>)| -> ((Int, Bool, List<RwWaiter>), Bool) {
+        var (readers, writer, queue) = st;
+        var queued: Bool = false;
+        if !writer && readers == 0 && queue.len() == 0 {
+            writer = true;
+        } else {
+            queue.push(RwWaiter { write: true, ch: mine });
+            queued = true;
+        }
+        return ((readers, writer, queue), queued);
+    });
+    if queued {
+        match mine.recv() {
+            Some(v) => {},
+            None => {},
+        };
+    }
+}
+
+fn rwlock_read_release(lock: RwLock) -> Bool {
+    let outcome = mutex_with(lock.state, |st: (Int, Bool, List<RwWaiter>)| -> ((Int, Bool, List<RwWaiter>), (Bool, List<Channel<Int>>)) {
+        var (readers, writer, queue) = st;
+        var ok: Bool = false;
+        var wake: List<Channel<Int>> = [];
+        if readers > 0 {
+            ok = true;
+            let (r2, w2, q2, wake2) = rw_admit(readers - 1, writer, queue);
+            readers = r2;
+            writer = w2;
+            queue = q2;
+            wake = wake2;
+        }
+        return ((readers, writer, queue), (ok, wake));
+    });
+    let (ok, wake) = outcome;
+    rw_wake_all(wake);
+    return ok;
 }
 
 fn rwlock_write_release(lock: RwLock) -> Bool {
-    return semaphore_release(lock.room);
+    let outcome = mutex_with(lock.state, |st: (Int, Bool, List<RwWaiter>)| -> ((Int, Bool, List<RwWaiter>), (Bool, List<Channel<Int>>)) {
+        var (readers, writer, queue) = st;
+        var ok: Bool = false;
+        var wake: List<Channel<Int>> = [];
+        if writer {
+            ok = true;
+            let (r2, w2, q2, wake2) = rw_admit(readers, false, queue);
+            readers = r2;
+            writer = w2;
+            queue = q2;
+            wake = wake2;
+        }
+        return ((readers, writer, queue), (ok, wake));
+    });
+    let (ok, wake) = outcome;
+    rw_wake_all(wake);
+    return ok;
+}
+
+// Non-blocking, never barging (see the section header).
+fn rwlock_try_read(lock: RwLock) -> Bool {
+    return mutex_with(lock.state, |st: (Int, Bool, List<RwWaiter>)| -> ((Int, Bool, List<RwWaiter>), Bool) {
+        var (readers, writer, queue) = st;
+        var ok: Bool = false;
+        if !writer && queue.len() == 0 {
+            readers += 1;
+            ok = true;
+        }
+        return ((readers, writer, queue), ok);
+    });
+}
+
+fn rwlock_try_write(lock: RwLock) -> Bool {
+    return mutex_with(lock.state, |st: (Int, Bool, List<RwWaiter>)| -> ((Int, Bool, List<RwWaiter>), Bool) {
+        var (readers, writer, queue) = st;
+        var ok: Bool = false;
+        if !writer && readers == 0 && queue.len() == 0 {
+            writer = true;
+            ok = true;
+        }
+        return ((readers, writer, queue), ok);
+    });
 }
 
 fn rwlock_reader_count(lock: RwLock) -> Int {
-    return atomic_int_load(lock.readers);
+    return mutex_with(lock.state, |st: (Int, Bool, List<RwWaiter>)| -> ((Int, Bool, List<RwWaiter>), Int) {
+        let (readers, writer, queue) = st;
+        return ((readers, writer, queue), readers);
+    });
+}
+
+fn rwlock_is_write_locked(lock: RwLock) -> Bool {
+    return mutex_with(lock.state, |st: (Int, Bool, List<RwWaiter>)| -> ((Int, Bool, List<RwWaiter>), Bool) {
+        let (readers, writer, queue) = st;
+        return ((readers, writer, queue), writer);
+    });
+}
+
+// Queued writers / readers waiting for admission, in queue
+// order counts (diagnostics and tests; a snapshot, racy by
+// nature like every such count).
+fn rwlock_writers_waiting(lock: RwLock) -> Int {
+    return mutex_with(lock.state, |st: (Int, Bool, List<RwWaiter>)| -> ((Int, Bool, List<RwWaiter>), Int) {
+        let (readers, writer, queue) = st;
+        var n: Int = 0;
+        var i: Int = 0;
+        while i < queue.len() {
+            if queue[i].write {
+                n += 1;
+            }
+            i += 1;
+        }
+        return ((readers, writer, queue), n);
+    });
+}
+
+fn rwlock_readers_waiting(lock: RwLock) -> Int {
+    return mutex_with(lock.state, |st: (Int, Bool, List<RwWaiter>)| -> ((Int, Bool, List<RwWaiter>), Int) {
+        let (readers, writer, queue) = st;
+        var n: Int = 0;
+        var i: Int = 0;
+        while i < queue.len() {
+            if !queue[i].write {
+                n += 1;
+            }
+            i += 1;
+        }
+        return ((readers, writer, queue), n);
+    });
 }
 
 // --- CountdownLatch ---
 // Starts at `count` (clamped to >= 0); each count_down moves
 // toward zero and the call that reaches zero returns true.
-// latch_wait blocks (polling) until zero; a latch created at
-// zero is already open. Count-downs past zero return false.
+// latch_wait blocks until zero; a latch created at zero is
+// already open. Count-downs past zero return false. Waiters
+// block on their own channels and are all woken by the final
+// count_down (closure batch 14; previously latch_wait polled
+// every 1 ms). latch_wait_timeout abandons its waiter slot on
+// timeout: the slot stays queued until the latch opens and
+// then absorbs its wakeup harmlessly (one small channel), so
+// a timed-out wait never disturbs other waiters.
 struct CountdownLatch {
-    remaining: AtomicInt,
+    // (remaining, waiter channels)
+    state: Mutex<(Int, List<Channel<Int>>)>,
 }
 
 fn latch_new(count: Int) -> CountdownLatch {
@@ -665,21 +869,34 @@ fn latch_new(count: Int) -> CountdownLatch {
     if n < 0 {
         n = 0;
     }
-    return CountdownLatch { remaining: atomic_int_new(n) };
+    return CountdownLatch { state: mutex_new((n, [])) };
 }
 
 fn latch_count_down(latch: CountdownLatch) -> Bool {
-    // Decrement only when positive, atomically.
-    return mutex_with(latch.remaining.cell, |old: Int| -> (Int, Bool) {
-    if old <= 0 {
-        return (old, false);
-    }
-    return (old - 1, old - 1 == 0);
-});
+    let outcome = mutex_with(latch.state, |st: (Int, List<Channel<Int>>)| -> ((Int, List<Channel<Int>>), (Bool, List<Channel<Int>>)) {
+        var (remaining, waiters) = st;
+        var opened: Bool = false;
+        var wake: List<Channel<Int>> = [];
+        if remaining > 0 {
+            remaining -= 1;
+            if remaining == 0 {
+                opened = true;
+                wake = waiters;
+                waiters = [];
+            }
+        }
+        return ((remaining, waiters), (opened, wake));
+    });
+    let (opened, wake) = outcome;
+    rw_wake_all(wake);
+    return opened;
 }
 
 fn latch_remaining(latch: CountdownLatch) -> Int {
-    return atomic_int_load(latch.remaining);
+    return mutex_with(latch.state, |st: (Int, List<Channel<Int>>)| -> ((Int, List<Channel<Int>>), Int) {
+        let (remaining, waiters) = st;
+        return ((remaining, waiters), remaining);
+    });
 }
 
 fn latch_is_open(latch: CountdownLatch) -> Bool {
@@ -687,21 +904,77 @@ fn latch_is_open(latch: CountdownLatch) -> Bool {
 }
 
 fn latch_wait(latch: CountdownLatch) -> Unit {
-    while !latch_is_open(latch) {
-        sleep_ms(1);
+    let mine: Channel<Int> = channel(1);
+    let queued = mutex_with(latch.state, |st: (Int, List<Channel<Int>>)| -> ((Int, List<Channel<Int>>), Bool) {
+        var (remaining, waiters) = st;
+        var queued: Bool = false;
+        if remaining > 0 {
+            waiters.push(mine);
+            queued = true;
+        }
+        return ((remaining, waiters), queued);
+    });
+    if queued {
+        match mine.recv() {
+            Some(v) => {},
+            None => {},
+        };
     }
 }
 
+// True when the latch opened within timeout_ms, false on
+// timeout (timeout_ms < 0 waits forever, like latch_wait).
+fn latch_wait_timeout(latch: CountdownLatch, timeout_ms: Int) -> Bool {
+    if timeout_ms < 0 {
+        latch_wait(latch);
+        return true;
+    }
+    let mine: Channel<Int> = channel(1);
+    let queued = mutex_with(latch.state, |st: (Int, List<Channel<Int>>)| -> ((Int, List<Channel<Int>>), Bool) {
+        var (remaining, waiters) = st;
+        var queued: Bool = false;
+        if remaining > 0 {
+            waiters.push(mine);
+            queued = true;
+        }
+        return ((remaining, waiters), queued);
+    });
+    if !queued {
+        return true;
+    }
+    var opened: Bool = false;
+    select {
+        v = mine.recv() => {
+            opened = true;
+        },
+        timeout(timeout_ms) => {
+            opened = false;
+        },
+    }
+    return opened;
+}
+
 // --- Barrier: reusable rendezvous for `parties` tasks ---
-// Each generation, the first parties-1 arrivals block until the
-// last arrives; then all proceed and the barrier re-arms for the
-// next generation. parties <= 1 makes barrier_wait a no-op.
-// A party that never arrives blocks the rest forever (no
-// timeout, no cancellation -- the header's limits apply).
+// Each generation, the first parties-1 arrivals block until
+// the last arrives; then all proceed and the barrier re-arms
+// for the next generation. parties <= 1 makes barrier_wait a
+// no-op. A party that never arrives blocks the rest forever
+// (no timeout, no cancellation -- the header's limits apply;
+// a timed-out party would strand its generation, so no
+// timeout variant is offered). Waiters block on their own
+// channels and the last arrival wakes them all (closure
+// batch 14; previously 1 ms polling). The generation is
+// reset and the waiter list drained atomically before anyone
+// is woken, so a fast party looping into the next generation
+// can never be counted into the one it just left, and wakeups
+// carry the completed generation index. Each party must be a
+// distinct task waiting once per generation: one task waiting
+// twice counts as two arrivals (no party identity exists to
+// refuse it with, as in the polling version).
 struct Barrier {
     parties: Int,
-    arrived: AtomicInt,
-    generation: AtomicInt,
+    // (arrived this generation, waiter channels, generation)
+    state: Mutex<(Int, List<Channel<Int>>, Int)>,
 }
 
 fn barrier_new(parties: Int) -> Barrier {
@@ -709,23 +982,76 @@ fn barrier_new(parties: Int) -> Barrier {
     if n < 1 {
         n = 1;
     }
-    return Barrier { parties: n, arrived: atomic_int_new(0), generation: atomic_int_new(0) };
+    return Barrier { parties: n, state: mutex_new((0, [], 0)) };
+}
+
+// Wait for the rendezvous; returns the index (0-based) of the
+// generation that just completed.
+fn barrier_wait_generation(barrier: Barrier) -> Int {
+    if barrier.parties <= 1 {
+        return barrier_generation(barrier);
+    }
+    let mine: Channel<Int> = channel(1);
+    // (waiters to wake, generation completed, queued?)
+    let outcome = mutex_with(barrier.state, |st: (Int, List<Channel<Int>>, Int)| -> ((Int, List<Channel<Int>>, Int), (List<Channel<Int>>, Int, Bool)) {
+        var (arrived, waiters, generation) = st;
+        arrived += 1;
+        var wake: List<Channel<Int>> = [];
+        var queued: Bool = false;
+        var completed: Int = generation;
+        if arrived >= barrier.parties {
+            wake = waiters;
+            waiters = [];
+            arrived = 0;
+            generation += 1;
+        } else {
+            waiters.push(mine);
+            queued = true;
+        }
+        return ((arrived, waiters, generation), (wake, completed, queued));
+    });
+    let (wake, completed, queued) = outcome;
+    if queued {
+        match mine.recv() {
+            Some(g) => {
+                return g;
+            },
+            None => {
+                return completed;
+            },
+        };
+    }
+    var rest: List<Channel<Int>> = wake;
+    while rest.len() > 0 {
+        match rest.remove(0) {
+            Some(ch) => {
+                match ch.try_send(completed) {
+                    Ok(u) => {},
+                    Err(v) => {},
+                };
+            },
+            None => {},
+        };
+    }
+    return completed;
 }
 
 fn barrier_wait(barrier: Barrier) -> Unit {
-    if barrier.parties <= 1 {
-        return;
-    }
-    let generation = atomic_int_load(barrier.generation);
-    let ticket = atomic_int_fetch_add(barrier.arrived, 1) + 1;
-    if ticket >= barrier.parties {
-        atomic_int_store(barrier.arrived, 0);
-        atomic_int_fetch_add(barrier.generation, 1);
-        return;
-    }
-    while atomic_int_load(barrier.generation) == generation {
-        sleep_ms(1);
-    }
+    barrier_wait_generation(barrier);
+}
+
+fn barrier_generation(barrier: Barrier) -> Int {
+    return mutex_with(barrier.state, |st: (Int, List<Channel<Int>>, Int)| -> ((Int, List<Channel<Int>>, Int), Int) {
+        let (arrived, waiters, generation) = st;
+        return ((arrived, waiters, generation), generation);
+    });
+}
+
+fn barrier_arrived(barrier: Barrier) -> Int {
+    return mutex_with(barrier.state, |st: (Int, List<Channel<Int>>, Int)| -> ((Int, List<Channel<Int>>, Int), Int) {
+        let (arrived, waiters, generation) = st;
+        return ((arrived, waiters, generation), arrived);
+    });
 }
 
 // --- Stream extras ---
@@ -843,6 +1169,171 @@ fn stream_skip<T>(s: Stream<T>, n: Int) -> Int {
         };
     }
     return skipped;
+}
+
+// ---------- Executor: bounded FIFO worker pool ----------
+// Closure batch 14 (task-scheduler fairness). `spawn` is one
+// OS thread per task -- the OS scheduler arbitrates those and
+// YEV adds no queue of its own, so there was no bounded,
+// order-preserving way to run many small jobs: unbounded
+// threads, or hand-rolled channels. Executor is that queue:
+//
+//   * Jobs are taken from a bounded channel in strict FIFO
+//     (enqueue) order. With one worker, execution order is
+//     exactly submission order; with several, jobs *start*
+//     in submission order (a free worker takes the head job;
+//     completion order still depends on job length). No job
+//     can be overtaken by a later submission, so none starves
+//     behind a stream of newer work.
+//   * Submitters blocked on a full queue hold FIFO send
+//     tickets (batch 13), and executor_try_submit never
+//     barges ahead of them. Backpressure is the bounded
+//     queue, never unbounded memory.
+//   * executor_shutdown closes the queue: already-queued
+//     jobs still run to completion, workers exit once it is
+//     drained, later submits return None (the job is dropped
+//     unrun). executor_join consumes the pool and returns
+//     how many jobs the workers ran in total.
+//   * Jobs are fn() -> Int (the reply is that Int). A job
+//     that panics exits the process, as everywhere in YEV;
+//     a job that blocks forever occupies its worker forever
+//     (cooperative limits from the header apply).
+struct ExecJob {
+    work: fn() -> Int,
+    reply: Channel<Int>,
+}
+
+struct Executor {
+    jobs: Channel<ExecJob>,
+    // Behind a mutex so Executor itself is a copyable handle
+    // (like RwLock/Supervisor): any thread may submit through
+    // its own copy. executor_join takes the worker list out;
+    // joining is terminal for every copy (the queue closes).
+    workers: Mutex<List<Task<Int>>>,
+    submitted: Mutex<Int>,
+}
+
+fn executor_new(worker_count: Int, queue_capacity: Int) -> Executor {
+    var workers_n: Int = worker_count;
+    if workers_n < 1 {
+        workers_n = 1;
+    }
+    var cap: Int = queue_capacity;
+    if cap < 1 {
+        cap = 1;
+    }
+    let jobs: Channel<ExecJob> = channel(cap);
+    var workers: List<Task<Int>> = [];
+    var i: Int = 0;
+    while i < workers_n {
+        let queue = jobs;
+        workers.push(spawn(|| -> Int {
+            var ran: Int = 0;
+            var running: Bool = true;
+            while running {
+                match queue.recv() {
+                    Some(job) => {
+                        let value = job.work();
+                        match job.reply.try_send(value) {
+                            Ok(u) => {},
+                            Err(v) => {},
+                        };
+                        ran += 1;
+                    },
+                    None => {
+                        running = false;
+                    },
+                };
+            }
+            return ran;
+        }));
+        i += 1;
+    }
+    return Executor { jobs: jobs, workers: mutex_new(workers), submitted: mutex_new(0) };
+}
+
+// Enqueue a job, blocking while the queue is full (FIFO among
+// blocked submitters). Some(reply channel) once enqueued --
+// recv on it for the job's Int -- or None after shutdown.
+fn executor_submit(ex: Executor, work: fn() -> Int) -> Option<Channel<Int>> {
+    let reply: Channel<Int> = channel(1);
+    let job = ExecJob { work: work, reply: reply };
+    match ex.jobs.send(job) {
+        Ok(u) => {
+            mutex_with(ex.submitted, |v: Int| -> (Int, Int) {
+                return (v + 1, v + 1);
+            });
+            return Option::Some(reply);
+        },
+        Err(job) => {
+            return Option::None;
+        },
+    };
+}
+
+// Non-blocking submit: None when the queue is full (or shut
+// down, or blocked submitters are queued ahead -- no barging).
+fn executor_try_submit(ex: Executor, work: fn() -> Int) -> Option<Channel<Int>> {
+    let reply: Channel<Int> = channel(1);
+    let job = ExecJob { work: work, reply: reply };
+    match ex.jobs.try_send(job) {
+        Ok(u) => {
+            mutex_with(ex.submitted, |v: Int| -> (Int, Int) {
+                return (v + 1, v + 1);
+            });
+            return Option::Some(reply);
+        },
+        Err(job) => {
+            return Option::None;
+        },
+    };
+}
+
+// Submit and wait for the result; None after shutdown.
+fn executor_submit_wait(ex: Executor, work: fn() -> Int) -> Option<Int> {
+    match executor_submit(ex, work) {
+        Some(reply) => {
+            return reply.recv();
+        },
+        None => {
+            return Option::None;
+        },
+    };
+}
+
+fn executor_queued(ex: Executor) -> Int {
+    return ex.jobs.len();
+}
+
+fn executor_submitted(ex: Executor) -> Int {
+    return mutex_peek_int(ex.submitted);
+}
+
+// Close the queue: queued jobs still run, workers exit after
+// draining. False when already shut down.
+fn executor_shutdown(ex: Executor) -> Bool {
+    return ex.jobs.close();
+}
+
+// Shut down and wait for every worker; returns the total
+// number of jobs run. Consumes the pool.
+fn executor_join(ex: Executor) -> Int {
+    executor_shutdown(ex);
+    var workers: List<Task<Int>> = mutex_with(ex.workers,
+        |ws: List<Task<Int>>| -> (List<Task<Int>>, List<Task<Int>>) {
+            let empty: List<Task<Int>> = [];
+            return (empty, ws);
+        });
+    var total: Int = 0;
+    while workers.len() > 0 {
+        match workers.remove(0) {
+            Some(task) => {
+                total += task.join();
+            },
+            None => {},
+        };
+    }
+    return total;
 }
 
 // ---------- Structured concurrency: TaskScope<T> ----------
@@ -978,10 +1469,23 @@ fn scope_join<T>(scope: TaskScope<T>) -> ScopeOutcome<T> {
     var results: List<(Int, T)> = [];
     var errors: List<(Int, String)> = [];
     var cancelled: Int = 0;
-    var done: Bool = false;
-    while !done {
-        match scope.results.try_recv() {
+    // Closure batch 14: block on the results channel instead
+    // of try_recv + sleep_ms(1) polling. Termination is by
+    // counting, not by observing pending == 0 (which races
+    // with a finishing task's send/decrement order): every
+    // spawned task sends exactly one result, and scope_spawn
+    // bumps next_id before the spawner can send its own
+    // result, so while received < next_id at least one result
+    // is still owed and the blocking recv cannot hang; once
+    // received == next_id no running task remains that could
+    // spawn more (spawning from outside during join is the
+    // documented misuse). Results are consumed in channel
+    // (completion) order, then sorted by spawn id below.
+    var received: Int = 0;
+    while received < mutex_peek_int(scope.next_id) {
+        match scope.results.recv() {
             Some(pair) => {
+                received += 1;
                 let (id, exit) = pair;
                 match exit {
                     Done(value) => {
@@ -999,12 +1503,10 @@ fn scope_join<T>(scope: TaskScope<T>) -> ScopeOutcome<T> {
                 };
             },
             None => {
-                if mutex_peek_int(scope.pending) == 0
-                    && scope.results.len() == 0 {
-                    done = true;
-                } else {
-                    sleep_ms(1);
-                }
+                // The results channel is never closed; None
+                // would mean it was closed by hand. Stop
+                // rather than spin on a drained channel.
+                received = mutex_peek_int(scope.next_id);
             },
         };
     }
@@ -1105,24 +1607,61 @@ fn scope_timed_cancelled<T>(timed: &ScopeTimedOutcome<T>) -> Int {
     return timed.outcome.cancelled;
 }
 
+// Result/error counts of a timed outcome (field access
+// through the generic outcome is not expressible at call
+// sites, hence accessors like scope_timed_cancelled).
+fn scope_timed_results<T>(timed: &ScopeTimedOutcome<T>) -> Int {
+    return timed.outcome.results.len();
+}
+
+fn scope_timed_errors<T>(timed: &ScopeTimedOutcome<T>) -> Int {
+    return timed.outcome.errors.len();
+}
+
 fn scope_join_timeout<T>(scope: TaskScope<T>, timeout_ms: Int) -> ScopeTimedOutcome<T> {
-    var timed_out: Bool = false;
-    if timeout_ms >= 0 {
-        let deadline = monotonic_ms() + timeout_ms;
-        var waiting: Bool = true;
-        while waiting {
-            if mutex_peek_int(scope.pending) == 0 {
-                waiting = false;
-            } else if monotonic_ms() >= deadline {
-                timed_out = true;
-                scope.token.cancel();
-                waiting = false;
-            } else {
-                sleep_ms(1);
-            }
-        }
+    if timeout_ms < 0 {
+        let outcome = scope_join(scope);
+        return ScopeTimedOutcome { outcome: outcome, timed_out: false };
     }
+    // Closure batch 14: a deadline watcher task replaces the
+    // 1 ms pending poll. It wakes at the deadline (or when
+    // the join finishes first, via the done channel) and
+    // cancels the scope token only if the join is still
+    // running; timed_out is set under the same mutex the
+    // joiner uses to mark completion, so exactly one side
+    // wins. A join completing within the same instant as the
+    // deadline may report either way -- the deadline race is
+    // inherent, as it was with polling.
+    let state: Mutex<(Bool, Bool)> = mutex_new((false, false));
+    let done_ch: Channel<Int> = channel(1);
+    let watcher_state = state;
+    let watcher_done = done_ch;
+    let token = scope.token;
+    spawn(|| -> Int {
+        select {
+            v = watcher_done.recv() => {},
+            timeout(timeout_ms) => {
+                mutex_with(watcher_state, |st: (Bool, Bool)| -> ((Bool, Bool), Int) {
+                    let (finished, timed_out) = st;
+                    if finished {
+                        return ((finished, timed_out), 0);
+                    }
+                    token.cancel();
+                    return ((finished, true), 1);
+                });
+            },
+        }
+        return 0;
+    });
     let outcome = scope_join(scope);
+    let timed_out = mutex_with(state, |st: (Bool, Bool)| -> ((Bool, Bool), Bool) {
+        let (finished, timed_out) = st;
+        return ((true, timed_out), timed_out);
+    });
+    match done_ch.try_send(1) {
+        Ok(u) => {},
+        Err(v) => {},
+    };
     return ScopeTimedOutcome { outcome: outcome, timed_out: timed_out };
 }
 

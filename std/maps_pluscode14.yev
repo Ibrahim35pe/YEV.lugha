@@ -1,0 +1,382 @@
+// YEV standard library: Plus Code short codes --
+// shortening and nearest recovery (written in YEV) --
+// closure batch 14, stages 12-13.
+//
+// std/maps.yev already had full Open Location Codes
+// (encode / decode / validate) and named the remainder:
+// "short-code recovery needs a reference locality".
+// This unit closes it, additions only, following the
+// published Open Location Code algorithm exactly:
+//
+//   * Validity, short and full classification with the
+//     reference rules: exactly one separator at an even
+//     position <= 8, padding only in full codes starting
+//     at position 2/4/6 with nothing after the
+//     separator, no single character after the
+//     separator, and the first-pair range limits (first
+//     latitude digit value <= 8, first longitude digit
+//     value <= 17) that keep a full code on the Earth.
+//     Lowercase input is accepted and normalised, as in
+//     the reference implementations.
+//   * Code-area bounds (south/west/north/east + digit
+//     count) for a full code, and point containment.
+//   * shorten: remove 8, 6, 4 or 2 leading digits --
+//     as many as the reference locality allows, with
+//     the reference safety factor: the Chebyshev range
+//     from the code centre to the reference must be
+//     under 0.3 * the precision of the digits removed.
+//     A padded code, a short code, or a reference too
+//     far away is refused ("") rather than guessed.
+//   * recover_nearest: rebuild the missing prefix from
+//     the reference locality, then shift by one prefix
+//     precision step when the recovered centre is more
+//     than half a step from the reference (never past
+//     the poles; longitude wraps through re-encoding).
+//     A full code recovers to itself.
+//
+// Honest scope: this is the offline code mathematics
+// only, same as std/maps.yev -- no tiles, no rendering,
+// no locality database. The caller supplies the
+// reference locality (a town centre, the device's
+// coarse position); naming that locality in words is a
+// platform / data concern, not code mathematics.
+
+import "maps.yev";
+
+fn maps14_upper(code: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < code.len() {
+        var b = code.byte_at(i);
+        if b >= 97 && b <= 122 {
+            b = b - 32;
+        }
+        out += byte_string(b);
+        i = i + 1;
+    }
+    return out;
+}
+fn maps14_separator_at(code: &String) -> Int {
+    var i = 0;
+    var at = 0 - 1;
+    while i < code.len() {
+        if code.byte_at(i) == 43 {
+            if at >= 0 {
+                return 0 - 2;
+            }
+            at = i;
+        }
+        i = i + 1;
+    }
+    return at;
+}
+// Reference validity for full and short codes alike.
+fn maps14_plus_code_is_valid(code_in: &String) -> Bool {
+    let code = maps14_upper(code_in);
+    if code.len() < 2 {
+        return false;
+    }
+    let sep = maps14_separator_at(&code);
+    if sep < 0 || sep > 8 || sep % 2 != 0 {
+        return false;
+    }
+    if sep == 8 {
+        // First pair must stay on the Earth.
+        if maps_plus_code_value(code.byte_at(0)) > 8 {
+            return false;
+        }
+        if maps_plus_code_value(code.byte_at(1)) > 17 {
+            return false;
+        }
+    }
+    var padding_started = false;
+    var i = 0;
+    while i < sep {
+        let b = code.byte_at(i);
+        if maps_plus_code_value(b) < 0 && b != 48 {
+            return false;
+        }
+        if padding_started {
+            if b != 48 {
+                return false;
+            }
+        } else if b == 48 {
+            padding_started = true;
+            // Short codes cannot have padding, and
+            // padding starts at 2, 4 or 6 only.
+            if sep < 8 {
+                return false;
+            }
+            if i != 2 && i != 4 && i != 6 {
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+    if code.len() > sep + 1 {
+        if padding_started {
+            return false;
+        }
+        // One character after the separator is forbidden.
+        if code.len() == sep + 2 {
+            return false;
+        }
+        i = sep + 1;
+        while i < code.len() {
+            if maps_plus_code_value(code.byte_at(i)) < 0 {
+                return false;
+            }
+            i = i + 1;
+        }
+    }
+    return true;
+}
+fn maps14_plus_code_is_short(code: &String) -> Bool {
+    if !maps14_plus_code_is_valid(code) {
+        return false;
+    }
+    return maps14_separator_at(&maps14_upper(code)) < 8;
+}
+fn maps14_plus_code_is_full(code: &String) -> Bool {
+    if !maps14_plus_code_is_valid(code) {
+        return false;
+    }
+    return maps14_separator_at(&maps14_upper(code)) == 8;
+}
+fn maps14_plus_code_is_padded(code: &String) -> Bool {
+    if !maps14_plus_code_is_valid(code) {
+        return false;
+    }
+    let upper = maps14_upper(code);
+    var i = 0;
+    while i < upper.len() {
+        if upper.byte_at(i) == 48 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+// Significant digit count (separator and padding
+// excluded); -1 for an invalid code.
+fn maps14_plus_code_length(code_in: &String) -> Int {
+    if !maps14_plus_code_is_valid(code_in) {
+        return 0 - 1;
+    }
+    let code = maps14_upper(code_in);
+    var digits = 0;
+    var i = 0;
+    while i < code.len() {
+        let b = code.byte_at(i);
+        if b != 43 && b != 48 {
+            digits = digits + 1;
+        }
+        i = i + 1;
+    }
+    return digits;
+}
+
+// ---------- code area ----------
+
+struct Maps14CodeArea {
+    ok: Bool,
+    south_lat: Float,
+    west_lon: Float,
+    north_lat: Float,
+    east_lon: Float,
+    length: Int
+}
+fn maps14_bad_area() -> Maps14CodeArea {
+    return Maps14CodeArea {
+        ok: false, south_lat: 999.0, west_lon: 999.0,
+        north_lat: 999.0, east_lon: 999.0, length: 0
+    };
+}
+// Bounds of a full code's cell. The centre decode in
+// std/maps.yev plus the cell resolution at the code's
+// digit count: pair resolutions for lengths <= 10,
+// grid refinement (rows of 5, columns of 4) beyond.
+fn maps14_plus_code_area(code_in: &String)
+        -> Maps14CodeArea {
+    if !maps14_plus_code_is_full(code_in) {
+        return maps14_bad_area();
+    }
+    let code = maps14_upper(code_in);
+    let centre = maps_plus_code_decode(&code);
+    if centre.lat > 90.0 {
+        return maps14_bad_area();
+    }
+    let length = maps14_plus_code_length(&code);
+    var pair_resolutions: List<Float> = [
+        20.0, 1.0, 0.05, 0.0025, 0.000125
+    ];
+    var lat_res = 20.0;
+    var lon_res = 20.0;
+    if length <= 10 {
+        let pair = length / 2;
+        lat_res = pair_resolutions[pair - 1];
+        lon_res = pair_resolutions[pair - 1];
+    } else {
+        lat_res = 0.000125;
+        lon_res = 0.000125;
+        var extra = length - 10;
+        while extra > 0 {
+            lat_res = lat_res / 5.0;
+            lon_res = lon_res / 4.0;
+            extra = extra - 1;
+        }
+    }
+    return Maps14CodeArea {
+        ok: true,
+        south_lat: centre.lat - lat_res / 2.0,
+        west_lon: centre.lon - lon_res / 2.0,
+        north_lat: centre.lat + lat_res / 2.0,
+        east_lon: centre.lon + lon_res / 2.0,
+        length: length
+    };
+}
+fn maps14_plus_code_contains(code: &String,
+                             point: &MapsPoint) -> Bool {
+    let area = maps14_plus_code_area(code);
+    if !area.ok || !maps_point_is_valid(point) {
+        return false;
+    }
+    return point.lat >= area.south_lat
+        && point.lat < area.north_lat
+        && point.lon >= area.west_lon
+        && point.lon < area.east_lon;
+}
+
+// ---------- shorten / recover ----------
+
+fn maps14_abs(x: Float) -> Float {
+    return maps_abs(x);
+}
+// Latitude precision of a code of `length` digits
+// (pair section; lengths here are 2..8).
+fn maps14_latitude_precision(length: Int) -> Float {
+    var pair_resolutions: List<Float> = [
+        20.0, 1.0, 0.05, 0.0025, 0.000125
+    ];
+    if length < 2 || length > 10 || length % 2 != 0 {
+        return 0.0;
+    }
+    return pair_resolutions[length / 2 - 1];
+}
+// Shorten a full code against a reference locality.
+// Returns "" when the code is not full, is padded, or
+// the reference is too far for even two digits to go.
+fn maps14_plus_code_shorten(code_in: &String,
+                            reference: &MapsPoint)
+        -> String {
+    if !maps14_plus_code_is_full(code_in)
+        || maps14_plus_code_is_padded(code_in)
+        || !maps_point_is_valid(reference) {
+        return "";
+    }
+    let code = maps14_upper(code_in);
+    let centre = maps_plus_code_decode(&code);
+    var range = maps14_abs(reference.lat - centre.lat);
+    let lon_range = maps14_abs(reference.lon
+                               - centre.lon);
+    if lon_range > range {
+        range = lon_range;
+    }
+    // Remove three pairs, two pairs, one pair -- or
+    // four pairs when the reference is essentially the
+    // code centre (the reference algorithm checks
+    // i = 4 down to 1). Safety factor 0.3, not 0.5.
+    var i = 4;
+    while i >= 1 {
+        if range < maps14_latitude_precision(i * 2)
+                * 0.3 {
+            return code.slice(i * 2, code.len());
+        }
+        i = i - 1;
+    }
+    return "";
+}
+fn maps14_clip_lat(lat: Float) -> Float {
+    if lat < 0.0 - 90.0 {
+        return 0.0 - 90.0;
+    }
+    if lat > 90.0 {
+        return 90.0;
+    }
+    return lat;
+}
+fn maps14_normalize_lon(lon: Float) -> Float {
+    var out = lon;
+    while out < 0.0 - 180.0 {
+        out = out + 360.0;
+    }
+    while out >= 180.0 {
+        out = out - 360.0;
+    }
+    return out;
+}
+// Recover the full code nearest the reference locality
+// from a short code. A full code returns itself
+// (normalised); an invalid code returns "".
+fn maps14_plus_code_recover_nearest(code_in: &String,
+                                    reference: &MapsPoint)
+        -> String {
+    if !maps14_plus_code_is_valid(code_in)
+        || !maps_point_is_valid(reference) {
+        return "";
+    }
+    let code = maps14_upper(code_in);
+    if maps14_plus_code_is_full(&code) {
+        return code.slice(0, code.len());
+    }
+    let ref_lat = maps14_clip_lat(reference.lat);
+    let ref_lon = maps14_normalize_lon(reference.lon);
+    let sep = maps14_separator_at(&code);
+    let digits_to_recover = 8 - sep;
+    // Prefix precision: 20^(2 - digits/2) degrees.
+    var prefix_precision = 1.0;
+    var exponent = 2 - digits_to_recover / 2;
+    while exponent > 0 {
+        prefix_precision = prefix_precision * 20.0;
+        exponent = exponent - 1;
+    }
+    while exponent < 0 {
+        prefix_precision = prefix_precision / 20.0;
+        exponent = exponent + 1;
+    }
+    let ref_point = MapsPoint {
+        lat: ref_lat, lon: ref_lon
+    };
+    let ref_code = maps_plus_code_encode(&ref_point, 10);
+    if ref_code.len() < digits_to_recover {
+        return "";
+    }
+    let recovered = ref_code.slice(0, digits_to_recover)
+        + code;
+    let centre = maps_plus_code_decode(&recovered);
+    if centre.lat > 90.0 {
+        return "";
+    }
+    var lat = centre.lat;
+    var lon = centre.lon;
+    let lat_diff = lat - ref_lat;
+    if lat_diff > prefix_precision / 2.0
+        && lat - prefix_precision > 0.0 - 90.0 {
+        lat = lat - prefix_precision;
+    } else if lat_diff < 0.0 - prefix_precision / 2.0
+        && lat + prefix_precision < 90.0 {
+        lat = lat + prefix_precision;
+    }
+    let lon_diff = lon - ref_lon;
+    if lon_diff > prefix_precision / 2.0 {
+        lon = lon - prefix_precision;
+    } else if lon_diff < 0.0 - prefix_precision / 2.0 {
+        lon = lon + prefix_precision;
+    }
+    let length = maps14_plus_code_length(&recovered);
+    if length < 2 {
+        return "";
+    }
+    let adjusted = MapsPoint { lat: lat, lon: lon };
+    return maps_plus_code_encode(&adjusted, length);
+}

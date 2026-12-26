@@ -32,12 +32,13 @@
 //    channel (their key data is a secret in cleartext
 //    otherwise), Diffie-Hellman mode expecting the
 //    accompanying KEY RR, GSS-API mode ferrying opaque
-//    tokens. The DH shared-secret derivation and the
-//    GSS-API context itself are not claimed: no KEY RR
-//    codec or GSS stack exists in std, and inventing
-//    either here would be a fake. They are the named
-//    remainder; everything on the wire around them is
-//    implemented and tested.
+//    tokens. Closure13 added the KEY RR codec and the
+//    RFC 2539 DH triple; closure14 the shared-secret
+//    derivation (Montgomery modpow, capped at 2048-bit
+//    primes, not constant-time). The GSS-API context
+//    itself remains the named remainder: no GSS stack
+//    exists in std, and inventing one here would be a
+//    fake.
 //
 // 3. DoH over HTTP/2 (RFC 8484 over RFC 9113). The
 //    existing dns_resolve_doh speaks HTTP/1.1 because
@@ -970,10 +971,9 @@ fn dns11_doh2_resolve_h2c_loopback(
 // is the RFC 2539 triple of length-prefixed prime,
 // generator and public value. This section encodes and
 // parses that wire form and validates the pairing with a
-// TKEY request. Deriving the shared secret itself needs
-// modular exponentiation over the prime, which std does
-// not expose as a bignum surface; that remains the named
-// remainder, as does the GSS-API context.
+// TKEY request. Closure14 adds the shared-secret
+// derivation at the end of this file; the GSS-API
+// context remains the named remainder.
 
 const DNS11_TYPE_KEY: Int = 25;
 const DNS11_KEY_PROTOCOL_RESERVED: Int = 0;
@@ -1304,8 +1304,8 @@ fn dns11_dh_key_decode(public_key: &String)
 // owner must match the TKEY key name (case-insensitively),
 // algorithm must be DH, and the public-key field must be
 // a valid RFC 2539 triple. Ready means the caller can run
-// the DH exchange; the shared-secret derivation itself is
-// not claimed here.
+// the DH exchange (dns11_dh_shared_from_key derives the
+// secret from it).
 fn dns11_tkey_dh_decide(request: &Dns11Tkey,
         key: &Dns11KeyRr) -> Dns11TkeyDecision {
     if !request.ok || !request.present
@@ -1353,4 +1353,350 @@ fn dns11_tkey_dh_decide(request: &Dns11Tkey,
         error_code: 0,
         reason: "DH KEY RR ready"
     };
+}
+
+// ---------- DH shared-secret derivation (closure14) ----------
+// The remainder named above: modular exponentiation over
+// the RFC 2539 prime, so a TKEY DH exchange can actually
+// derive its secret. Montgomery multiplication over
+// 15-bit limbs (products fit easily in Int), square-and-
+// multiply over the private exponent bits. This is not
+// constant-time: exponent bits branch, so do not use it
+// where a timing side channel on the private exponent
+// matters. Prime and exponent are capped at 256 bytes
+// (2048 bits); larger inputs are refused by name rather
+// than run unbounded. The result is padded to the
+// prime's byte length, leading zeros kept, as DH shared
+// secrets are fixed-width. Choosing a strong group
+// (2048-bit or more, safe prime) remains the caller's
+// duty; small primes are accepted so test vectors run.
+struct Dns11DhSecret {
+    ok: Bool,
+    error: String,
+    secret: String
+}
+fn dns11_dh_secret_error(message: &String)
+        -> Dns11DhSecret {
+    return Dns11DhSecret {
+        ok: false, error: dns11_copy(message), secret: ""
+    };
+}
+// Strip leading zero bytes, keeping at least one byte.
+fn dns11_bigint_strip(s: &String) -> String {
+    var i = 0;
+    while i + 1 < s.len() && s.byte_at(i) == 0 {
+        i = i + 1;
+    }
+    return s.slice(i, s.len());
+}
+// Prime minus one, same byte length (prime >= 3 here).
+fn dns11_bigint_minus_one(s: &String) -> String {
+    var bytes: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        bytes.push(s.byte_at(i));
+        i = i + 1;
+    }
+    var j = bytes.len() - 1;
+    var borrowing = true;
+    while borrowing && j >= 0 {
+        if bytes[j] > 0 {
+            bytes[j] = bytes[j] - 1;
+            borrowing = false;
+        } else {
+            bytes[j] = 255;
+            j = j - 1;
+        }
+    }
+    var out = "";
+    i = 0;
+    while i < bytes.len() {
+        out += byte_string(bytes[i]);
+        i = i + 1;
+    }
+    return out;
+}
+// Big-endian bytes to little-endian 15-bit limbs, exactly
+// n limbs (value must fit).
+fn dns11_mont_limbs(s: &String, n: Int) -> List<Int> {
+    var limbs: List<Int> = [];
+    var i = 0;
+    while i < n {
+        limbs.push(0);
+        i = i + 1;
+    }
+    var bit = 0;
+    var byte_index = s.len() - 1;
+    while byte_index >= 0 {
+        let value = s.byte_at(byte_index);
+        let limb = bit / 15;
+        let shift = bit % 15;
+        if limb < n {
+            limbs[limb] = limbs[limb]
+                | ((value << shift) & 32767);
+            if shift > 7 && limb + 1 < n {
+                limbs[limb + 1] = limbs[limb + 1]
+                    | (value >> (15 - shift));
+            }
+        }
+        bit = bit + 8;
+        byte_index = byte_index - 1;
+    }
+    return limbs;
+}
+// Little-endian 15-bit limbs to big-endian bytes, exactly
+// byte_len bytes.
+fn dns11_mont_bytes(limbs: &List<Int>, byte_len: Int)
+        -> String {
+    var out = "";
+    var byte_index = 0;
+    while byte_index < byte_len {
+        // byte_index counts from the most significant
+        // byte; its bit offset counts from the least.
+        let bit = (byte_len - 1 - byte_index) * 8;
+        let limb = bit / 15;
+        let shift = bit % 15;
+        var value = 0;
+        if limb < limbs.len() {
+            value = limbs[limb] >> shift;
+            if shift > 7 && limb + 1 < limbs.len() {
+                value = value
+                    | (limbs[limb + 1] << (15 - shift));
+            }
+        }
+        out += byte_string(value & 255);
+        byte_index = byte_index + 1;
+    }
+    return out;
+}
+fn dns11_mont_cmp(a: &List<Int>, b: &List<Int>) -> Int {
+    var i = a.len() - 1;
+    while i >= 0 {
+        if a[i] != b[i] {
+            if a[i] < b[i] { return 0 - 1; }
+            return 1;
+        }
+        i = i - 1;
+    }
+    return 0;
+}
+// a - b in place; caller guarantees a >= b.
+fn dns11_mont_sub(a: &mut List<Int>, b: &List<Int>)
+        -> Unit {
+    var borrow = 0;
+    var i = 0;
+    while i < a.len() {
+        var diff = a[i] - borrow;
+        if i < b.len() { diff = diff - b[i]; }
+        if diff < 0 {
+            diff = diff + 32768;
+            borrow = 1;
+        } else {
+            borrow = 0;
+        }
+        a[i] = diff;
+        i = i + 1;
+    }
+}
+// (2 * a) mod p in place; a < p on entry and exit.
+fn dns11_mont_double(a: &mut List<Int>, p: &List<Int>)
+        -> Unit {
+    var carry = 0;
+    var i = 0;
+    while i < a.len() {
+        let doubled = a[i] * 2 + carry;
+        a[i] = doubled & 32767;
+        carry = doubled >> 15;
+        i = i + 1;
+    }
+    if carry > 0 || dns11_mont_cmp(a, p) >= 0 {
+        // a + carry * 2^(15n) - p, still n limbs because
+        // the true value is below 2p.
+        dns11_mont_sub(a, p);
+    }
+}
+// Montgomery product a * b * R^-1 mod p, R = 2^(15n),
+// CIOS form. a, b < p.
+fn dns11_mont_mul(a: &List<Int>, b: &List<Int>,
+                  p: &List<Int>, p_prime: Int)
+        -> List<Int> {
+    let n = p.len();
+    var t: List<Int> = [];
+    var i = 0;
+    while i < n + 2 {
+        t.push(0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < n {
+        var carry = 0;
+        var j = 0;
+        while j < n {
+            let sum = t[j] + a[j] * b[i] + carry;
+            t[j] = sum & 32767;
+            carry = sum >> 15;
+            j = j + 1;
+        }
+        var sum = t[n] + carry;
+        t[n] = sum & 32767;
+        t[n + 1] = sum >> 15;
+        let m = (t[0] * p_prime) & 32767;
+        carry = 0;
+        j = 0;
+        while j < n {
+            sum = t[j] + m * p[j] + carry;
+            t[j] = sum & 32767;
+            carry = sum >> 15;
+            j = j + 1;
+        }
+        sum = t[n] + carry;
+        t[n] = sum & 32767;
+        t[n + 1] = t[n + 1] + (sum >> 15);
+        // Shift right one limb; t[0] is zero by the choice
+        // of m.
+        j = 0;
+        while j < n + 1 {
+            t[j] = t[j + 1];
+            j = j + 1;
+        }
+        t[n + 1] = 0;
+        i = i + 1;
+    }
+    var result: List<Int> = [];
+    i = 0;
+    while i < n {
+        result.push(t[i]);
+        i = i + 1;
+    }
+    if t[n] > 0 || dns11_mont_cmp(&result, p) >= 0 {
+        dns11_mont_sub(&mut result, p);
+    }
+    return result;
+}
+// base^exponent mod prime, all big-endian byte strings.
+// Validation shared by the two public entry points:
+// prime odd and >= 3, base in [2, prime - 2] (prime - 1
+// has order 2 and is refused), exponent >= 2, sizes
+// capped at 256 bytes.
+fn dns11_dh_modpow(prime_in: &String, base_in: &String,
+                   exponent_in: &String)
+        -> Dns11DhSecret {
+    if prime_in.len() == 0 || base_in.len() == 0
+        || exponent_in.len() == 0 {
+        return dns11_dh_secret_error(
+            &"DH prime/base/exponent empty");
+    }
+    let prime = dns11_bigint_strip(prime_in);
+    if prime.len() > 256 || exponent_in.len() > 256 {
+        return dns11_dh_secret_error(
+            &"DH prime/exponent longer than 256 bytes");
+    }
+    if prime.byte_at(prime.len() - 1) % 2 == 0 {
+        return dns11_dh_secret_error(&"DH prime is even");
+    }
+    if dns11_bigint_compare(&prime, &byte_string(3)) < 0 {
+        return dns11_dh_secret_error(
+            &"DH prime smaller than 3");
+    }
+    let prime_minus_one = dns11_bigint_minus_one(&prime);
+    if dns11_bigint_compare(base_in, &byte_string(2)) < 0
+        || dns11_bigint_compare(
+            base_in, &prime_minus_one) >= 0 {
+        return dns11_dh_secret_error(
+            &"DH base outside [2, prime - 2]");
+    }
+    if dns11_bigint_compare(
+            exponent_in, &byte_string(2)) < 0 {
+        return dns11_dh_secret_error(
+            &"DH private exponent smaller than 2");
+    }
+    let n = (prime.len() * 8 + 14) / 15;
+    let p = dns11_mont_limbs(&prime, n);
+    // p' = -p^-1 mod 2^15 by Newton iteration.
+    var inv = 1;
+    var round = 0;
+    while round < 4 {
+        inv = (inv * (2 - p[0] * inv)) & 32767;
+        round = round + 1;
+    }
+    let p_prime = (32768 - inv) & 32767;
+    // R^2 mod p by repeated doubling from 1.
+    var r2: List<Int> = [];
+    var i = 0;
+    while i < n {
+        r2.push(0);
+        i = i + 1;
+    }
+    r2[0] = 1;
+    i = 0;
+    while i < 30 * n {
+        dns11_mont_double(&mut r2, &p);
+        i = i + 1;
+    }
+    var one: List<Int> = [];
+    i = 0;
+    while i < n {
+        one.push(0);
+        i = i + 1;
+    }
+    one[0] = 1;
+    let base = dns11_mont_mul(
+        &dns11_mont_limbs(base_in, n), &r2, &p, p_prime);
+    var result = dns11_mont_mul(&one, &r2, &p, p_prime);
+    // Square-and-multiply, exponent bits MSB first.
+    var byte_index = 0;
+    var started = false;
+    while byte_index < exponent_in.len() {
+        var bit = 7;
+        while bit >= 0 {
+            let set = (exponent_in.byte_at(byte_index)
+                >> bit) & 1;
+            if started || set == 1 {
+                if started {
+                    result = dns11_mont_mul(
+                        &result, &result, &p, p_prime);
+                }
+                started = true;
+                if set == 1 {
+                    result = dns11_mont_mul(
+                        &result, &base, &p, p_prime);
+                }
+            }
+            bit = bit - 1;
+        }
+        byte_index = byte_index + 1;
+    }
+    let plain = dns11_mont_mul(&result, &one, &p, p_prime);
+    return Dns11DhSecret {
+        ok: true, error: "",
+        secret: dns11_mont_bytes(&plain, prime.len())
+    };
+}
+// Own public value: generator^private mod prime, padded
+// to the prime length, ready for the RFC 2539 triple.
+fn dns11_dh_public_value(prime: &String,
+                         generator: &String,
+                         private_exponent: &String)
+        -> Dns11DhSecret {
+    return dns11_dh_modpow(
+        prime, generator, private_exponent);
+}
+// Shared secret: peer_public^private mod prime, padded
+// to the prime length.
+fn dns11_dh_shared_secret(prime: &String,
+                          peer_public: &String,
+                          private_exponent: &String)
+        -> Dns11DhSecret {
+    return dns11_dh_modpow(
+        prime, peer_public, private_exponent);
+}
+// Shared secret from a decoded RFC 2539 KEY triple.
+fn dns11_dh_shared_from_key(key: &Dns11DhKey,
+                            private_exponent: &String)
+        -> Dns11DhSecret {
+    if !key.ok {
+        return dns11_dh_secret_error(&key.error);
+    }
+    return dns11_dh_shared_secret(
+        &key.prime, &key.public_value, private_exponent);
 }

@@ -20,6 +20,11 @@
 // one plain or TLS connection across requests, with a single
 // stale-connection retry for idempotent methods. The retry
 // policy covers connect failures, empty replies, 429 and 5xx.
+// Closure14: mTLS client certificates (cloud_set_mtls /
+// cloud_set_client_cert / cloud_client_from_url_mtls) on
+// both the one-shot and pooled paths; an incomplete
+// cert/key pair is refused by name. HTTP/2 in this client
+// remains the named remainder (https.yev owns h2).
 
 import "hash.yev";
 import "http.yev";
@@ -44,6 +49,11 @@ struct CloudClient {
     use_tls: Bool,
     ca_pem: String,
     server_name: String,
+    // Closure14 mTLS identity: both empty = no client
+    // certificate; exactly one set is refused by name at
+    // connect time, never silently sent without identity.
+    client_cert_pem: String,
+    client_key_pem: String,
     keep_alive: Bool,
     pooled_fd: Int,
     pooled_tls: TlsClient,
@@ -101,6 +111,7 @@ fn cloud_client_new(host: &String, port: Int) -> CloudClient {
         max_retries: 2, backoff_ms: 50,
         requests: 0, retries: 0, timeout_ms: 30000,
         use_tls: false, ca_pem: "", server_name: "",
+        client_cert_pem: "", client_key_pem: "",
         keep_alive: false, pooled_fd: 0 - 1,
         pooled_tls: cloud_empty_tls(), pooled_has_tls: false,
         pooled_buffer: "", pool_opened: 0, pool_reused: 0
@@ -1034,10 +1045,17 @@ fn cloud_attempt_ex(client: &CloudClient, method: &String,
                 header_names: [], header_values: []
             };
         }
+        let cert_problem = cloud_client_cert_problem(client);
+        if cert_problem.len() > 0 {
+            return CloudAttemptEx {
+                status: 0, body: "",
+                error: cert_problem,
+                header_names: [], header_values: []
+            };
+        }
         var name = cloud_copy(&client.server_name);
         if name.len() == 0 { name = cloud_copy(&client.host); }
-        var config = tls_client_config(&client.ca_pem,
-                                       &"http/1.1");
+        var config = cloud_tls_config(client);
         var result = tls_connect_config(&client.host,
             client.port, &name, &config);
         tls_conn = match result {
@@ -2075,6 +2093,91 @@ fn cloud_json_path_int(body: &String,
         &"k");
 }
 
+// ---- closure14 stage 8: mTLS client certificates ----
+// "" when the identity configuration is usable (both PEMs
+// set, or both empty for no client certificate); a named
+// refusal when exactly one is set.
+fn cloud_client_cert_problem(client: &CloudClient) -> String {
+    let has_cert = client.client_cert_pem.len() > 0;
+    let has_key = client.client_key_pem.len() > 0;
+    if has_cert != has_key {
+        return "client certificate and key must be configured together";
+    }
+    return "";
+}
+// The TLS config every cloud connect path uses: mandatory
+// CA verification, ALPN http/1.1, and the mTLS identity
+// when configured. Callers check
+// cloud_client_cert_problem first.
+fn cloud_tls_config(client: &CloudClient) -> TlsClientConfig {
+    var config = tls_client_config(&client.ca_pem,
+                                   &"http/1.1");
+    config.client_cert_pem =
+        cloud_copy(&client.client_cert_pem);
+    config.client_key_pem =
+        cloud_copy(&client.client_key_pem);
+    return config;
+}
+// Set (or, with both empty, clear) the mTLS identity.
+// Returns false and changes nothing when exactly one PEM
+// is empty. Changing identity drops any pooled connection,
+// so a pooled session never carries the old identity.
+fn cloud_set_client_cert(client: &mut CloudClient,
+                         cert_pem: &String,
+                         key_pem: &String) -> Bool {
+    if (cert_pem.len() == 0) != (key_pem.len() == 0) {
+        return false;
+    }
+    cloud_close_pool(client);
+    client.client_cert_pem = cloud_copy(cert_pem);
+    client.client_key_pem = cloud_copy(key_pem);
+    return true;
+}
+fn cloud_clear_client_cert(client: &mut CloudClient)
+    -> Unit {
+    cloud_close_pool(client);
+    client.client_cert_pem = "";
+    client.client_key_pem = "";
+}
+// TLS + mTLS in one step. False (nothing changed beyond a
+// dropped pool) when the identity pair is incomplete.
+fn cloud_set_mtls(client: &mut CloudClient,
+                  ca_pem: &String,
+                  server_name: &String,
+                  cert_pem: &String,
+                  key_pem: &String) -> Bool {
+    if (cert_pem.len() == 0) != (key_pem.len() == 0) {
+        return false;
+    }
+    cloud_set_tls(client, ca_pem, server_name);
+    return cloud_set_client_cert(client, cert_pem, key_pem);
+}
+// https client for a base URL with CA + mTLS identity.
+fn cloud_client_from_url_mtls(url: &String,
+                              ca_pem: &String,
+                              cert_pem: &String,
+                              key_pem: &String)
+    -> CloudClientResult {
+    if (cert_pem.len() == 0) != (key_pem.len() == 0) {
+        return CloudClientResult {
+            ok: false, client: cloud_client_new(&"", 0),
+            error: "client certificate and key must be configured together"
+        };
+    }
+    var made = cloud_client_from_url_tls(url, ca_pem);
+    if !made.ok {
+        return CloudClientResult {
+            ok: false, client: cloud_client_new(&"", 0),
+            error: cloud_copy(&made.error)
+        };
+    }
+    var client = made.client;
+    cloud_set_client_cert(&mut client, cert_pem, key_pem);
+    return CloudClientResult {
+        ok: true, client: client, error: ""
+    };
+}
+
 // ---- closure12 stage 8: TLS, keep-alive pooling, SigV4 headers ----
 // Configure TLS: ca_pem is the trust-anchor bundle (mandatory;
 // empty refuses requests by name), server_name overrides the
@@ -2183,10 +2286,13 @@ fn cloud_pool_connect(client: &mut CloudClient) -> String {
         if client.ca_pem.len() == 0 {
             return "tls ca_pem not configured (verification is mandatory)";
         }
+        let cert_problem = cloud_client_cert_problem(client);
+        if cert_problem.len() > 0 {
+            return cert_problem;
+        }
         var name = cloud_copy(&client.server_name);
         if name.len() == 0 { name = cloud_copy(&client.host); }
-        var config = tls_client_config(&client.ca_pem,
-                                       &"http/1.1");
+        var config = cloud_tls_config(client);
         var result = tls_connect_config(&client.host,
             client.port, &name, &config);
         var conn = match result {

@@ -4851,18 +4851,57 @@ fn game_body_resolve_contact(bodies: &mut List<GameBody>,
     game_body_apply_impulse(&mut bodies[i],
         0.0 - jt * tx, 0.0 - jt * ty, rax, ray);
 }
+// Outcome of a continuous step (closure batch 14).
+struct GameCcdResult {
+    // Contacts resolved (CCD events + discrete fallback).
+    contacts: Int,
+    // Contact events resolved by the TOI loop itself.
+    events: Int,
+    // True when the event cap stopped the TOI loop and
+    // the rest of dt fell back to the discrete solver.
+    capped: Bool,
+    // Seconds of dt handed to the discrete fallback
+    // (0 when the TOI loop consumed the whole step).
+    fallback_dt: Float
+}
 // Continuous step: advance to the earliest pairwise TOI,
-// resolve that contact, repeat for the rest of dt (at
-// most 8 contact events; beyond that the remainder is
-// integrated with the discrete solver, which resolves
-// penetration positionally). Returns contacts resolved.
+// resolve that contact, repeat for the rest of dt.
 // Gravity is applied to velocities once, up front, as in
 // game_body_step; within the step motion is constant
 // velocity, which is what the TOI solver assumes.
+//
+// game_bodies_step_ccd keeps the historical cap of 8
+// contact events. game_bodies_step_ccd_max takes the cap
+// from the caller: max_events > 0 caps the TOI loop
+// (beyond it the remainder is integrated with the
+// discrete solver, which resolves penetration
+// positionally); max_events <= 0 removes the artificial
+// cap entirely -- the loop still terminates because
+// every iteration strictly consumes remaining time (a
+// resolved contact at t=0 nudges past itself, and a
+// touching/separating pair is stepped over). The report
+// form makes a capped fallback observable instead of
+// silent.
 fn game_bodies_step_ccd(bodies: &mut List<GameBody>,
                         dt: Float, gravity: Float) -> Int {
+    return game_bodies_step_ccd_max(
+        bodies, dt, gravity, 8);
+}
+fn game_bodies_step_ccd_max(bodies: &mut List<GameBody>,
+                            dt: Float, gravity: Float,
+                            max_events: Int) -> Int {
+    return game_bodies_step_ccd_report(
+        bodies, dt, gravity, max_events).contacts;
+}
+fn game_bodies_step_ccd_report(
+        bodies: &mut List<GameBody>, dt: Float,
+        gravity: Float, max_events: Int)
+        -> GameCcdResult {
     if dt <= 0.0 || game_is_nan(dt) {
-        return 0;
+        return GameCcdResult {
+            contacts: 0, events: 0, capped: false,
+            fallback_dt: 0.0
+        };
     }
     var i = 0;
     while i < bodies.len() {
@@ -4874,7 +4913,8 @@ fn game_bodies_step_ccd(bodies: &mut List<GameBody>,
     var remaining = dt;
     var contacts = 0;
     var events = 0;
-    while remaining > 0.000000000001 && events < 8 {
+    while remaining > 0.000000000001
+            && (max_events <= 0 || events < max_events) {
         var best_i = 0 - 1;
         var best_j = 0 - 1;
         var best = GameToi {
@@ -4937,10 +4977,16 @@ fn game_bodies_step_ccd(bodies: &mut List<GameBody>,
             }
         }
     }
+    var fallback_dt = 0.0;
     if remaining > 0.000000000001 {
+        fallback_dt = remaining;
         contacts += game_body_step(bodies, remaining, 0.0);
     }
-    return contacts;
+    return GameCcdResult {
+        contacts: contacts, events: events,
+        capped: fallback_dt > 0.0,
+        fallback_dt: fallback_dt
+    };
 }
 
 // Multi-track binary replay `YEVREPLAY3`: like v2 (magic

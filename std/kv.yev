@@ -2259,3 +2259,106 @@ fn kv_change_token(path: &String) -> Int {
 fn kv_changed_since(path: &String, token: Int) -> Bool {
     return kv_change_token(path) != token;
 }
+
+// ---------- closure14: atomic compare-and-swap ----------
+// Competitor parity (Redis WATCH/MULTI, bbolt update
+// transactions, LevelDB read-modify-write under one lock):
+// the read, comparison and write happen under the store
+// lock, so no other process can interleave. Like the
+// other mutators, a contended lock fails fast.
+// expected None means "key absent"; new_value None means
+// delete. A successful put clears any persistent TTL for
+// the key (kv_put semantics); a successful delete removes
+// the TTL record too. Returns true only when the swap
+// was applied and written; false means the current value
+// did not match expected, the lock was contended, or the
+// write failed -- re-read to tell which.
+fn kv_compare_and_swap(path: &String, key: &String,
+                       expected: Option<String>,
+                       new_value: Option<String>)
+        -> Bool {
+    if kv_is_ttl_key(key) {
+        return false;
+    }
+    let handle = kv_lock(path);
+    if handle < 0 {
+        return false;
+    }
+    var matches = false;
+    match kv_get_opt(path, key) {
+        Some(current) => {
+            match expected {
+                Some(want) => {
+                    matches = &current == &want;
+                },
+                None => {
+                }
+            };
+        },
+        None => {
+            match expected {
+                Some(want) => {
+                },
+                None => {
+                    matches = true;
+                }
+            };
+        }
+    };
+    var ok = false;
+    if matches {
+        match new_value {
+            Some(value) => {
+                if kv_has(path, &kv_ttl_key(key)) {
+                    kv_delete_unlocked(
+                        path, &kv_ttl_key(key));
+                }
+                ok = kv_put_unlocked(path, key, &value);
+            },
+            None => {
+                // Absent -> absent is a successful no-op;
+                // present -> absent must remove entries.
+                if kv_has(path, key) {
+                    ok = kv_delete_unlocked(path, key);
+                    if ok && kv_has(
+                            path, &kv_ttl_key(key)) {
+                        kv_delete_unlocked(
+                            path, &kv_ttl_key(key));
+                    }
+                } else {
+                    ok = true;
+                }
+            }
+        };
+    }
+    kv_unlock(handle);
+    return ok;
+}
+// Atomic setdefault returning the value now stored: the
+// existing value when present, otherwise value (written
+// under the lock). "" when the lock is contended or the
+// write fails and the key is still absent -- check
+// kv_has to distinguish from a stored "".
+fn kv_get_or_put(path: &String, key: &String,
+                 value: &String) -> String {
+    if kv_is_ttl_key(key) {
+        return "";
+    }
+    let handle = kv_lock(path);
+    if handle < 0 {
+        return "";
+    }
+    var result = "";
+    match kv_get_opt(path, key) {
+        Some(current) => {
+            result = current.slice(0, current.len());
+        },
+        None => {
+            if kv_put_unlocked(path, key, value) {
+                result = value.slice(0, value.len());
+            }
+        }
+    };
+    kv_unlock(handle);
+    return result;
+}

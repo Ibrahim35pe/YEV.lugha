@@ -1,0 +1,812 @@
+// YEV standard library: DNSSEC zone signing (written in
+// YEV) -- closure batch 14, stages 12-13.
+//
+// Batch 13 (std/dns_secondary.yev) closed NOTIFY,
+// refresh timers, TSIG-signed answers and UPDATE
+// forwarding, and named one DNS remainder: DNSSEC
+// signing of zone data (signing-key management plus
+// RRSIG/NSEC generation). The validator half already
+// existed in std/dns.yev; this unit is the signer half,
+// additions only. The blocked track is untouched: no
+// yev.net runtime code (UTS #46 / DNSSEC in the system
+// resolver) and no yev.device/media.
+//
+// Scope, stated plainly:
+//   * Algorithm 15 (Ed25519, RFC 8080) keys only for
+//     signing. That is a current RFC 8624 MUST-implement
+//     signing algorithm; RSA/ECDSA private-key signing
+//     is not claimed (validation of those algorithms
+//     already exists in std/dns.yev). A key is built
+//     from a 32-byte seed the caller supplies from its
+//     own entropy source -- this unit never invents
+//     randomness and never serializes the seed: the
+//     public view of a key contains no seed bytes.
+//   * KSK (flags 257, SEP bit) signs the DNSKEY RRset;
+//     ZSK (flags 256) signs every other authoritative
+//     RRset. One key may serve as both.
+//   * DS (digest types 2 SHA-256 and 4 SHA-384; SHA-1
+//     type 1 is refused for new DS records per RFC 8624
+//     deprecation), CDS/CDNSKEY (RFC 8078) including
+//     the algorithm-0 delete signalling form.
+//   * RRSIG generation over the exact canonical signed
+//     data the validator reconstructs (RFC 4034 5.3.2),
+//     including wildcard label counts.
+//   * Whole-zone signing of a Dns12Zone: apex SOA,
+//     DNSKEY, every authoritative RRset, and a complete
+//     NSEC chain in canonical order (RFC 4034 6.1)
+//     covering empty non-terminals and wildcard owners.
+//     Delegations are handled as DNSSEC requires: the
+//     delegation NS RRset is not signed, DS at the
+//     delegation is signed, glue below a delegation is
+//     excluded from the signed zone, and the delegation
+//     NSEC bitmap carries NS (+DS when present) so the
+//     absence of DS is provable. Pre-existing DNSKEY /
+//     RRSIG / NSEC / NSEC3 / NSEC3PARAM records in the
+//     zone are dropped and regenerated, never signed
+//     over. NSEC TTL is the SOA MINIMUM (RFC 4034 4.1).
+//   * Signature validity windows and re-sign decisions,
+//     key revocation flagging (RFC 5011 bit), and
+//     pre-publish ZSK / double-DS KSK rollover timers
+//     (RFC 7583) as explicit-timestamp decisions: the
+//     caller owns the clock and the parent-zone DS
+//     submission, this unit owns the arithmetic.
+// NSEC3 signing is not claimed: NSEC is the denial
+// mechanism generated here (the validator already
+// verifies both).
+
+import "dns_authoritative.yev";
+
+const DNS14_ALG_ED25519: Int = 15;
+const DNS14_FLAGS_ZSK: Int = 256;
+const DNS14_FLAGS_KSK: Int = 257;
+const DNS14_FLAG_REVOKED: Int = 128;
+const DNS14_DIGEST_SHA256: Int = 2;
+const DNS14_DIGEST_SHA384: Int = 4;
+
+// ---------- keys ----------
+
+struct Dns14Key {
+    ok: Bool,
+    error: String,
+    zone: String,
+    zone_wire: String,
+    is_ksk: Bool,
+    flags: Int,
+    algorithm: Int,
+    key_tag: Int,
+    public_key: String,
+    // Private seed. Held only so this unit can sign;
+    // never emitted by dns14_key_public_view and never
+    // part of any record this unit builds.
+    seed: String,
+    dnskey: DnsRawRecord
+}
+fn dns14_empty_record() -> DnsRawRecord {
+    return DnsRawRecord {
+        name: "", name_wire: "", rtype: 0,
+        rclass: DNS_CLASS_IN, ttl: 0, rdata: "",
+        rdata_canonical: ""
+    };
+}
+fn dns14_bad_key(error: &String) -> Dns14Key {
+    return Dns14Key {
+        ok: false, error: dns_copy_str(error), zone: "",
+        zone_wire: "", is_ksk: false, flags: 0,
+        algorithm: 0, key_tag: 0, public_key: "",
+        seed: "", dnskey: dns14_empty_record()
+    };
+}
+fn dns14_dnskey_rdata(flags: Int,
+                      public_key: &String) -> String {
+    return dns_u16be(flags & 65535) + byte_string(3)
+        + byte_string(DNS14_ALG_ED25519)
+        + dns_copy_str(public_key);
+}
+// Build a signing key from a caller-supplied 32-byte
+// Ed25519 seed. ttl is the DNSKEY RRset TTL.
+fn dns14_key_from_seed(zone: &String, seed: &String,
+                       is_ksk: Bool,
+                       ttl: Int) -> Dns14Key {
+    let zone_wire = dns_canonical_wire(zone);
+    if zone_wire.len() == 0 {
+        return dns14_bad_key(&"invalid zone name");
+    }
+    if seed.len() != 32 {
+        return dns14_bad_key(
+            &"Ed25519 seed must be 32 bytes");
+    }
+    if ttl < 0 || ttl > 2147483647 {
+        return dns14_bad_key(&"invalid DNSKEY TTL");
+    }
+    var public_key = "";
+    match ed25519_public_key(&crypto_bytes_of(seed)) {
+        Some(bytes) => {
+            public_key = crypto_string_of(&bytes);
+        },
+        None => {
+            return dns14_bad_key(&"invalid Ed25519 seed");
+        }
+    };
+    if public_key.len() != 32 {
+        return dns14_bad_key(&"invalid Ed25519 seed");
+    }
+    let flags = if is_ksk {
+        DNS14_FLAGS_KSK
+    } else {
+        DNS14_FLAGS_ZSK
+    };
+    let rdata = dns14_dnskey_rdata(flags, &public_key);
+    let record = dns_make_record(zone, DNS_TYPE_DNSKEY,
+                                 ttl, &rdata);
+    if record.name_wire.len() == 0
+        || record.rdata_canonical.len() == 0 {
+        return dns14_bad_key(&"cannot build DNSKEY");
+    }
+    return Dns14Key {
+        ok: true, error: "", zone: dns_copy_str(zone),
+        zone_wire: zone_wire, is_ksk: is_ksk,
+        flags: flags, algorithm: DNS14_ALG_ED25519,
+        key_tag: dns_key_tag(&rdata),
+        public_key: public_key,
+        seed: dns_copy_str(seed), dnskey: record
+    };
+}
+// Same key with the RFC 5011 revoke bit set. The
+// revoked DNSKEY is what a rollover publishes (signed
+// by the key itself) to tell trust-anchor holders to
+// drop it; validators must not use it for zone data.
+fn dns14_key_revoked(key: &Dns14Key) -> Dns14Key {
+    if !key.ok {
+        return dns14_bad_key(&key.error);
+    }
+    let flags = key.flags | DNS14_FLAG_REVOKED;
+    let rdata = dns14_dnskey_rdata(flags,
+                                   &key.public_key);
+    let record = dns_make_record(&key.zone,
+        DNS_TYPE_DNSKEY, key.dnskey.ttl, &rdata);
+    return Dns14Key {
+        ok: true, error: "", zone: dns_copy_str(&key.zone),
+        zone_wire: dns_copy_str(&key.zone_wire),
+        is_ksk: key.is_ksk, flags: flags,
+        algorithm: key.algorithm,
+        key_tag: dns_key_tag(&rdata),
+        public_key: dns_copy_str(&key.public_key),
+        seed: dns_copy_str(&key.seed), dnskey: record
+    };
+}
+fn dns14_key_is_revoked(key: &Dns14Key) -> Bool {
+    return key.ok && (key.flags & DNS14_FLAG_REVOKED) != 0;
+}
+// Public description of a key: zone, role, flags, key
+// tag and the public key in hex. Contains no seed.
+fn dns14_key_public_view(key: &Dns14Key) -> String {
+    if !key.ok {
+        return "invalid key: " + dns_copy_str(&key.error);
+    }
+    let role = if key.is_ksk { "KSK" } else { "ZSK" };
+    return dns_copy_str(&key.zone) + " " + role
+        + " alg " + to_string(key.algorithm)
+        + " flags " + to_string(key.flags)
+        + " keytag " + to_string(key.key_tag)
+        + " pubkey " + dns_hex(&key.public_key);
+}
+
+// ---------- DS / CDS / CDNSKEY ----------
+
+// DS record for the parent zone. Digest type 2 or 4
+// only: type 1 (SHA-1) is refused for new DS records.
+fn dns14_ds_record(key: &Dns14Key, digest_type: Int,
+                   ttl: Int) -> DnsRawRecord {
+    if !key.ok || ttl < 0 {
+        return dns14_empty_record();
+    }
+    if digest_type != DNS14_DIGEST_SHA256
+        && digest_type != DNS14_DIGEST_SHA384 {
+        return dns14_empty_record();
+    }
+    let digest = dns_ds_digest(digest_type,
+        &(dns_copy_str(&key.zone_wire)
+            + dns_copy_str(&key.dnskey.rdata_canonical)));
+    if digest.len() == 0 {
+        return dns14_empty_record();
+    }
+    let rdata = dns_u16be(key.key_tag)
+        + byte_string(key.algorithm)
+        + byte_string(digest_type) + digest;
+    return dns_make_record(&key.zone, DNS_TYPE_DS, ttl,
+                           &rdata);
+}
+// CDS: the child-side copy of the DS the parent should
+// publish (RFC 8078). Same RDATA as DS, type 59.
+fn dns14_cds_record(key: &Dns14Key, digest_type: Int,
+                    ttl: Int) -> DnsRawRecord {
+    let ds = dns14_ds_record(key, digest_type, ttl);
+    if ds.name_wire.len() == 0 {
+        return dns14_empty_record();
+    }
+    let rdata = dns_copy_str(&ds.rdata_canonical);
+    return dns_make_record(&key.zone, DNS_TYPE_CDS, ttl,
+                           &rdata);
+}
+// CDNSKEY: child-side copy of the DNSKEY, type 60.
+fn dns14_cdnskey_record(key: &Dns14Key) -> DnsRawRecord {
+    if !key.ok {
+        return dns14_empty_record();
+    }
+    return dns_make_record(&key.zone, DNS_TYPE_CDNSKEY,
+        key.dnskey.ttl, &key.dnskey.rdata_canonical);
+}
+// RFC 8078 delete signalling: CDS/CDNSKEY with
+// algorithm 0 tells the parent to remove the DS /
+// go insecure. Digest is a single zero byte for CDS.
+fn dns14_cds_delete_record(zone: &String,
+                           ttl: Int) -> DnsRawRecord {
+    if dns_canonical_wire(zone).len() == 0 || ttl < 0 {
+        return dns14_empty_record();
+    }
+    let rdata = dns_u16be(0) + byte_string(0)
+        + byte_string(0) + byte_string(0);
+    return dns_make_record(zone, DNS_TYPE_CDS, ttl,
+                           &rdata);
+}
+fn dns14_cdnskey_delete_record(zone: &String,
+                               ttl: Int) -> DnsRawRecord {
+    if dns_canonical_wire(zone).len() == 0 || ttl < 0 {
+        return dns14_empty_record();
+    }
+    let rdata = dns_u16be(0) + byte_string(3)
+        + byte_string(0) + byte_string(0);
+    return dns_make_record(zone, DNS_TYPE_CDNSKEY, ttl,
+                           &rdata);
+}
+
+// ---------- RRSIG generation ----------
+
+fn dns14_u32be(value: Int) -> String {
+    let v = value & 4294967295;
+    return dns_u16be((v >> 16) & 65535)
+        + dns_u16be(v & 65535);
+}
+// Labels field of an RRSIG (RFC 4034 3.1.3): label
+// count of the owner, not counting a wildcard label.
+fn dns14_rrsig_labels(owner_wire: &String) -> Int {
+    let labels = dns_wire_labels(owner_wire);
+    if labels.len() > 0 && &labels[0] == &"*" {
+        return labels.len() - 1;
+    }
+    return labels.len();
+}
+// Sign one RRset. Every record must share owner, type,
+// class and TTL (an RRset with mixed TTLs is refused,
+// not silently normalised). inception/expiration are
+// epoch seconds in the RFC 4034 serial-number space;
+// expiration must be after inception. Returns an empty
+// record (name_wire "") on any refusal.
+fn dns14_rrsig_sign(rrset: &List<DnsRawRecord>,
+                    key: &Dns14Key, inception: Int,
+                    expiration: Int) -> DnsRawRecord {
+    if !key.ok || rrset.len() == 0 {
+        return dns14_empty_record();
+    }
+    if dns_serial_diff(expiration, inception) <= 0 {
+        return dns14_empty_record();
+    }
+    let owner_wire = dns_copy_str(&rrset[0].name_wire);
+    if owner_wire.len() == 0
+        || !dns_wire_is_subdomain(&owner_wire,
+                                  &key.zone_wire) {
+        return dns14_empty_record();
+    }
+    var i = 0;
+    while i < rrset.len() {
+        if &rrset[i].name_wire != &owner_wire
+            || rrset[i].rtype != rrset[0].rtype
+            || rrset[i].rclass != rrset[0].rclass
+            || rrset[i].ttl != rrset[0].ttl
+            || rrset[i].rdata_canonical.len() == 0 {
+            return dns14_empty_record();
+        }
+        i = i + 1;
+    }
+    let head = dns_u16be(rrset[0].rtype)
+        + byte_string(key.algorithm)
+        + byte_string(dns14_rrsig_labels(&owner_wire))
+        + dns14_u32be(rrset[0].ttl)
+        + dns14_u32be(expiration)
+        + dns14_u32be(inception)
+        + dns_u16be(key.key_tag);
+    // Placeholder signature so the validator's own
+    // canonicalisation builds the exact signed data.
+    var placeholder_sig = "";
+    i = 0;
+    while i < 64 {
+        placeholder_sig += byte_string(0);
+        i = i + 1;
+    }
+    let placeholder = dns_make_record(&rrset[0].name,
+        DNS_TYPE_RRSIG, rrset[0].ttl,
+        &(head + dns_copy_str(&key.zone_wire)
+            + placeholder_sig));
+    if placeholder.rdata_canonical.len() == 0 {
+        return dns14_empty_record();
+    }
+    // dns_make_record derives name_wire from the
+    // presentation name; for a wildcard owner that is
+    // the escaped form, so pin the wire owner exactly.
+    var pinned = dns_clone_raw_record(&placeholder);
+    pinned.name_wire = dns_copy_str(&owner_wire);
+    let signed_data = dns_signed_data(rrset, &pinned);
+    if signed_data.len() == 0 {
+        return dns14_empty_record();
+    }
+    var signature = "";
+    match ed25519_sign(&crypto_bytes_of(&key.seed),
+                       &crypto_bytes_of(&signed_data)) {
+        Some(bytes) => {
+            signature = crypto_string_of(&bytes);
+        },
+        None => {
+            return dns14_empty_record();
+        }
+    };
+    if signature.len() != 64 {
+        return dns14_empty_record();
+    }
+    var out = dns_make_record(&rrset[0].name,
+        DNS_TYPE_RRSIG, rrset[0].ttl,
+        &(head + dns_copy_str(&key.zone_wire)
+            + signature));
+    out.name_wire = dns_copy_str(&owner_wire);
+    if out.rdata_canonical.len() == 0 {
+        return dns14_empty_record();
+    }
+    return out;
+}
+
+// ---------- whole-zone signing ----------
+
+struct Dns14SignedZone {
+    ok: Bool,
+    error: String,
+    // Every record of the signed zone: data, DNSKEY,
+    // NSEC and RRSIG records, ready to serve / transfer.
+    records: List<DnsRawRecord>,
+    dnskeys: List<DnsRawRecord>,
+    // DS records for the parent (SHA-256 and SHA-384).
+    ds_records: List<DnsRawRecord>,
+    nsec_count: Int,
+    rrsig_count: Int,
+    inception: Int,
+    expiration: Int
+}
+fn dns14_bad_signed(error: &String) -> Dns14SignedZone {
+    return Dns14SignedZone {
+        ok: false, error: dns_copy_str(error),
+        records: [], dnskeys: [], ds_records: [],
+        nsec_count: 0, rrsig_count: 0,
+        inception: 0, expiration: 0
+    };
+}
+fn dns14_is_dnssec_type(rtype: Int) -> Bool {
+    return rtype == DNS_TYPE_DNSKEY
+        || rtype == DNS_TYPE_RRSIG
+        || rtype == DNS_TYPE_NSEC
+        || rtype == DNS_TYPE_NSEC3
+        || rtype == DNS_TYPE_NSEC3PARAM
+        || rtype == DNS_TYPE_CDS
+        || rtype == DNS_TYPE_CDNSKEY;
+}
+fn dns14_contains_wire(wires: &List<String>,
+                       wire: &String) -> Bool {
+    var i = 0;
+    while i < wires.len() {
+        if &wires[i] == wire {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+fn dns14_contains_int(values: &List<Int>,
+                      value: Int) -> Bool {
+    var i = 0;
+    while i < values.len() {
+        if values[i] == value {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+// Strictly below `parent` (subdomain but not equal).
+fn dns14_strictly_below(child: &String,
+                        parent: &String) -> Bool {
+    return &child != parent
+        && dns_wire_is_subdomain(child, parent);
+}
+fn dns14_soa_minimum(soa: &DnsRawRecord) -> Int {
+    let data = dns_copy_str(&soa.rdata_canonical);
+    if data.len() < 20 {
+        return 3600;
+    }
+    return dns_read_u32(&data, data.len() - 4);
+}
+
+// Sign a whole zone. ksk and zsk must belong to the
+// zone; they may be the same key. inception /
+// expiration bound every RRSIG in the zone.
+fn dns14_sign_zone(zone: &Dns12Zone, ksk: &Dns14Key,
+                   zsk: &Dns14Key, inception: Int,
+                   expiration: Int) -> Dns14SignedZone {
+    if !ksk.ok || !zsk.ok {
+        return dns14_bad_signed(&"invalid signing key");
+    }
+    if &ksk.zone_wire != &zone.name_wire
+        || &zsk.zone_wire != &zone.name_wire {
+        return dns14_bad_signed(
+            &"signing key is for another zone");
+    }
+    if dns14_key_is_revoked(ksk)
+        || dns14_key_is_revoked(zsk) {
+        return dns14_bad_signed(
+            &"revoked key must not sign zone data");
+    }
+    if dns_serial_diff(expiration, inception) <= 0 {
+        return dns14_bad_signed(
+            &"expiration must be after inception");
+    }
+    let soa = dns12_soa_record(zone);
+    let nsec_ttl = dns14_soa_minimum(&soa);
+
+    // Delegation points: non-apex owners holding NS.
+    var delegations: List<String> = [];
+    var i = 0;
+    while i < zone.records.len() {
+        let rec = &zone.records[i];
+        if rec.rtype == DNS_TYPE_NS
+            && &rec.name_wire != &zone.name_wire
+            && !dns14_contains_wire(&delegations,
+                                    &rec.name_wire) {
+            delegations.push(dns_copy_str(&rec.name_wire));
+        }
+        i = i + 1;
+    }
+
+    // Authoritative data: SOA plus zone records minus
+    // regenerated DNSSEC types, minus glue below a
+    // delegation, minus everything at a delegation
+    // except NS and DS. Exact duplicates collapse.
+    var data: List<DnsRawRecord> = [];
+    data.push(dns_clone_raw_record(&soa));
+    i = 0;
+    while i < zone.records.len() {
+        let rec = &zone.records[i];
+        var keep = !dns14_is_dnssec_type(rec.rtype)
+            && rec.name_wire.len() > 0
+            && rec.rdata_canonical.len() > 0
+            && dns_wire_is_subdomain(&rec.name_wire,
+                                     &zone.name_wire);
+        if keep {
+            var d = 0;
+            while d < delegations.len() {
+                if dns14_strictly_below(&rec.name_wire,
+                                        &delegations[d]) {
+                    keep = false;
+                }
+                if &rec.name_wire == &delegations[d]
+                    && rec.rtype != DNS_TYPE_NS
+                    && rec.rtype != DNS_TYPE_DS {
+                    keep = false;
+                }
+                d = d + 1;
+            }
+        }
+        if keep
+            && dns12_find_record(&data, rec) < 0 {
+            data.push(dns_clone_raw_record(rec));
+        }
+        i = i + 1;
+    }
+
+    // DNSKEY RRset (one record when KSK and ZSK are the
+    // same key material).
+    var dnskeys: List<DnsRawRecord> = [];
+    dnskeys.push(dns_clone_raw_record(&ksk.dnskey));
+    if &zsk.public_key != &ksk.public_key
+        || zsk.flags != ksk.flags {
+        dnskeys.push(dns_clone_raw_record(&zsk.dnskey));
+    }
+
+    // Owners for the NSEC chain: every authoritative
+    // owner plus empty non-terminals up to the apex
+    // (never below a delegation: those names are not
+    // this zone's to prove).
+    var owners: List<String> = [];
+    i = 0;
+    while i < data.len() {
+        if !dns14_contains_wire(&owners,
+                                &data[i].name_wire) {
+            owners.push(dns_copy_str(&data[i].name_wire));
+        }
+        i = i + 1;
+    }
+    if !dns14_contains_wire(&owners, &zone.name_wire) {
+        owners.push(dns_copy_str(&zone.name_wire));
+    }
+    var snapshot = owners.len();
+    i = 0;
+    while i < snapshot {
+        var parent = dns_wire_parent(&owners[i]);
+        while parent.len() > 0
+            && dns_wire_is_subdomain(&parent,
+                                     &zone.name_wire) {
+            var below_delegation = false;
+            var d = 0;
+            while d < delegations.len() {
+                if dns14_strictly_below(&parent,
+                                        &delegations[d]) {
+                    below_delegation = true;
+                }
+                d = d + 1;
+            }
+            if !below_delegation
+                && !dns14_contains_wire(&owners, &parent) {
+                owners.push(dns_copy_str(&parent));
+            }
+            if &parent == &zone.name_wire {
+                break;
+            }
+            parent = dns_wire_parent(&parent);
+        }
+        i = i + 1;
+    }
+    // Canonical ordering (RFC 4034 6.1), insertion sort.
+    i = 1;
+    while i < owners.len() {
+        var j = i;
+        while j > 0
+            && dns_wire_compare(&owners[j],
+                                &owners[j - 1]) < 0 {
+            let tmp = dns_copy_str(&owners[j]);
+            owners[j] = dns_copy_str(&owners[j - 1]);
+            owners[j - 1] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+
+    // NSEC records: next owner in canonical order
+    // (wrapping to the apex), bitmap of the types at
+    // the owner plus NSEC and RRSIG.
+    var nsecs: List<DnsRawRecord> = [];
+    i = 0;
+    while i < owners.len() {
+        let next = if i + 1 < owners.len() {
+            dns_copy_str(&owners[i + 1])
+        } else {
+            dns_copy_str(&owners[0])
+        };
+        var types: List<Int> = [];
+        var k = 0;
+        while k < data.len() {
+            if &data[k].name_wire == &owners[i]
+                && !dns14_contains_int(&types,
+                                       data[k].rtype) {
+                types.push(data[k].rtype);
+            }
+            k = k + 1;
+        }
+        if &owners[i] == &zone.name_wire
+            && !dns14_contains_int(&types,
+                                   DNS_TYPE_DNSKEY) {
+            types.push(DNS_TYPE_DNSKEY);
+        }
+        if !dns14_contains_int(&types, DNS_TYPE_NSEC) {
+            types.push(DNS_TYPE_NSEC);
+        }
+        if !dns14_contains_int(&types, DNS_TYPE_RRSIG) {
+            types.push(DNS_TYPE_RRSIG);
+        }
+        let bitmap = dns_build_type_bitmap(&types);
+        if bitmap.len() == 0 {
+            return dns14_bad_signed(
+                &"cannot build NSEC bitmap");
+        }
+        var nsec = dns_make_record(
+            &dns_wire_presentation(&owners[i]),
+            DNS_TYPE_NSEC, nsec_ttl,
+            &(next + bitmap));
+        nsec.name_wire = dns_copy_str(&owners[i]);
+        if nsec.rdata_canonical.len() == 0 {
+            return dns14_bad_signed(
+                &"cannot build NSEC record");
+        }
+        nsecs.push(nsec);
+        i = i + 1;
+    }
+
+    // Assemble: data + DNSKEY + NSEC, then one RRSIG
+    // per RRset (delegation NS excepted), DNSKEY
+    // signed by the KSK, everything else by the ZSK.
+    var records: List<DnsRawRecord> = [];
+    i = 0;
+    while i < data.len() {
+        records.push(dns_clone_raw_record(&data[i]));
+        i = i + 1;
+    }
+    i = 0;
+    while i < dnskeys.len() {
+        records.push(dns_clone_raw_record(&dnskeys[i]));
+        i = i + 1;
+    }
+    i = 0;
+    while i < nsecs.len() {
+        records.push(dns_clone_raw_record(&nsecs[i]));
+        i = i + 1;
+    }
+    let unsigned_count = records.len();
+    var rrsig_count = 0;
+    i = 0;
+    while i < unsigned_count {
+        // First record of each (owner, type) RRset only.
+        var first = true;
+        var k = 0;
+        while k < i {
+            if &records[k].name_wire
+                    == &records[i].name_wire
+                && records[k].rtype == records[i].rtype {
+                first = false;
+            }
+            k = k + 1;
+        }
+        if first {
+            let is_delegation_ns =
+                records[i].rtype == DNS_TYPE_NS
+                && dns14_contains_wire(&delegations,
+                                       &records[i].name_wire);
+            if !is_delegation_ns {
+                var rrset: List<DnsRawRecord> = [];
+                k = 0;
+                while k < unsigned_count {
+                    if &records[k].name_wire
+                            == &records[i].name_wire
+                        && records[k].rtype
+                            == records[i].rtype {
+                        rrset.push(dns_clone_raw_record(
+                            &records[k]));
+                    }
+                    k = k + 1;
+                }
+                let signer = if records[i].rtype
+                        == DNS_TYPE_DNSKEY {
+                    ksk
+                } else {
+                    zsk
+                };
+                let sig = dns14_rrsig_sign(&rrset, signer,
+                                           inception,
+                                           expiration);
+                if sig.name_wire.len() == 0 {
+                    return dns14_bad_signed(
+                        &("cannot sign RRset "
+                            + dns_wire_presentation(
+                                &records[i].name_wire)
+                            + " "
+                            + dns_type_name(
+                                records[i].rtype)));
+                }
+                records.push(sig);
+                rrsig_count = rrsig_count + 1;
+            }
+        }
+        i = i + 1;
+    }
+
+    var ds_records: List<DnsRawRecord> = [];
+    let ds256 = dns14_ds_record(ksk,
+                                DNS14_DIGEST_SHA256,
+                                ksk.dnskey.ttl);
+    let ds384 = dns14_ds_record(ksk,
+                                DNS14_DIGEST_SHA384,
+                                ksk.dnskey.ttl);
+    if ds256.name_wire.len() > 0 {
+        ds_records.push(ds256);
+    }
+    if ds384.name_wire.len() > 0 {
+        ds_records.push(ds384);
+    }
+    return Dns14SignedZone {
+        ok: true, error: "", records: records,
+        dnskeys: dnskeys, ds_records: ds_records,
+        nsec_count: nsecs.len(),
+        rrsig_count: rrsig_count,
+        inception: inception, expiration: expiration
+    };
+}
+
+// ---------- validity windows / re-signing ----------
+
+// Seconds of signature life left at `now` (negative
+// once expired), in RFC 4034 serial arithmetic.
+fn dns14_signature_seconds_left(expiration: Int,
+                                now: Int) -> Int {
+    return dns_serial_diff(expiration, now);
+}
+// True when a zone signed until `expiration` should be
+// re-signed at `now`: inside the safety margin, or
+// already expired. A margin covering the whole
+// remaining life always re-signs -- that is the point
+// of a margin.
+fn dns14_resign_due(expiration: Int, now: Int,
+                    margin_s: Int) -> Bool {
+    if margin_s < 0 {
+        return true;
+    }
+    return dns14_signature_seconds_left(expiration, now)
+        <= margin_s;
+}
+// Suggested inception for a signing run at `now`:
+// backdated by the clock-skew allowance so validators
+// whose clocks run behind still accept the signatures.
+fn dns14_inception_for(now: Int, skew_s: Int) -> Int {
+    let back = if skew_s < 0 { 0 } else { skew_s };
+    return (now - back) & 4294967295;
+}
+
+// ---------- rollover timers (RFC 7583) ----------
+
+struct Dns14Rollover {
+    ok: Bool,
+    error: String,
+    // Earliest time the next step may start.
+    activate_at: Int,
+    // Earliest time the old key / old DS may go away.
+    retire_old_at: Int,
+    remove_old_at: Int
+}
+fn dns14_bad_rollover(error: &String) -> Dns14Rollover {
+    return Dns14Rollover {
+        ok: false, error: dns_copy_str(error),
+        activate_at: 0, retire_old_at: 0,
+        remove_old_at: 0
+    };
+}
+// Pre-publish ZSK rollover: publish the new ZSK in the
+// DNSKEY RRset at published_at, wait one DNSKEY TTL so
+// every cache holds it, then sign with it; the old ZSK
+// may be removed once every RRset signature made with
+// it has aged out of caches (max signed RRset TTL)
+// after the switch.
+fn dns14_zsk_rollover(published_at: Int,
+                      dnskey_ttl: Int,
+                      max_signed_ttl: Int) -> Dns14Rollover {
+    if dnskey_ttl < 0 || max_signed_ttl < 0 {
+        return dns14_bad_rollover(&"negative TTL");
+    }
+    let activate = published_at + dnskey_ttl;
+    return Dns14Rollover {
+        ok: true, error: "", activate_at: activate,
+        retire_old_at: activate + max_signed_ttl,
+        remove_old_at: activate + max_signed_ttl
+            + dnskey_ttl
+    };
+}
+// Double-DS KSK rollover: publish the new KSK, wait
+// one DNSKEY TTL, submit its DS to the parent; the old
+// DS may be removed after the new DS has been visible
+// for one parent DS TTL, and the old KSK leaves the
+// DNSKEY RRset one DNSKEY TTL after that.
+fn dns14_ksk_rollover(published_at: Int,
+                      dnskey_ttl: Int,
+                      parent_ds_ttl: Int) -> Dns14Rollover {
+    if dnskey_ttl < 0 || parent_ds_ttl < 0 {
+        return dns14_bad_rollover(&"negative TTL");
+    }
+    let submit_ds = published_at + dnskey_ttl;
+    let retire = submit_ds + parent_ds_ttl;
+    return Dns14Rollover {
+        ok: true, error: "", activate_at: submit_ds,
+        retire_old_at: retire,
+        remove_old_at: retire + dnskey_ttl
+    };
+}
