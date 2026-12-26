@@ -923,13 +923,17 @@ impl Formatter {
                         .map(|(n, t, _)| format!("{n}: {}", ty(t)))
                         .collect::<Vec<_>>()
                         .join(", ");
-                    let mut line = format!(
-                        "{pad}    {}fn {}({}) -> {}",
-                        if m.is_async { "async " } else { "" },
-                        m.name,
-                        params,
-                        ty(&m.ret)
-                    );
+                    let mut line = if m.async_postfix {
+                        format!("{pad}    fn {}({params}) async -> {}", m.name, ty(&m.ret))
+                    } else {
+                        format!(
+                            "{pad}    {}fn {}({}) -> {}",
+                            if m.is_async { "async " } else { "" },
+                            m.name,
+                            params,
+                            ty(&m.ret)
+                        )
+                    };
                     line.push_str(&self.clauses(&m.requires, &m.ensures, indent + 1));
                     line.push(';');
                     self.take_trailing(m.span.line, m.span.end_pos().0, indent + 1, &mut line);
@@ -1355,12 +1359,20 @@ impl Formatter {
             if f.is_tailrec { "tailrec " } else { "" },
             if f.is_static { "static " } else { "" }
         );
-        let mut sig = format!(
-            "{modifiers}{generator}{}fn {}{tp}({params}) -> {}",
-            if f.is_async { "async " } else { "" },
-            f.name,
-            ty(&f.ret)
-        );
+        let mut sig = if f.async_postfix {
+            format!(
+                "{modifiers}{generator}fn {}{tp}({params}) async -> {}",
+                f.name,
+                ty(&f.ret)
+            )
+        } else {
+            format!(
+                "{modifiers}{generator}{}fn {}{tp}({params}) -> {}",
+                if f.is_async { "async " } else { "" },
+                f.name,
+                ty(&f.ret)
+            )
+        };
         sig.push_str(&self.clauses(&f.requires, &f.ensures, indent));
         if is_abstract {
             sig.push(';');
@@ -1537,6 +1549,9 @@ impl Formatter {
             ),
             Stmt::LocalFn(decl) => self.fn_decl(decl, indent, false),
             Stmt::Expr(e) => match &e.kind {
+                ExprKind::DeferExpr(_) => {
+                    format!("{};", self.expr_indent(e, indent))
+                }
                 ExprKind::Defer(_) | ExprKind::Select(_) | ExprKind::Guard { .. } => {
                     self.expr_indent(e, indent)
                 }
@@ -1699,6 +1714,9 @@ impl Formatter {
         match &e.kind {
             ExprKind::Block(b) => self.block(b, indent),
             ExprKind::Defer(b) => format!("defer {}", self.block(b, indent)),
+            ExprKind::DeferExpr(inner) => {
+                format!("defer {}", self.expr(inner, 0, indent))
+            }
             ExprKind::Guard { cond, els } => format!(
                 "guard {} else {}",
                 self.expr(cond, 0, indent),
@@ -2045,6 +2063,7 @@ impl Formatter {
             | ExprKind::Match(..)
             | ExprKind::When(..)
             | ExprKind::Defer(_)
+            | ExprKind::DeferExpr(_)
             | ExprKind::Select(_)
             | ExprKind::Guard { .. } => self.expr_indent(e, indent),
         }
