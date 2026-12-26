@@ -36,7 +36,9 @@
 //     collections) are preserved as YamlValue keys.
 //   * yaml_dump emits canonical block style; strings that would
 //     re-parse as another type are quoted, so dump/parse
-//     round-trips. Anchors are expanded, not preserved.
+//     round-trips. Collection keys use the explicit
+//     "? key" / ": value" form. Anchors are expanded, not
+//     preserved.
 //
 // Documented limits/differences:
 //   * YAML 1.2 core schema, not YAML 1.1: yes/no/on/off are plain
@@ -44,8 +46,12 @@
 //     sexagesimal numbers (12:34:56) and timestamps (2026-12-25)
 //     are strings. PyYAML (1.1) resolves those differently.
 //   * Duplicate mapping keys are an error (PyYAML keeps the last).
-//   * Recursive anchor structures are not supported and are
-//     errors, never silent misreads. !!timestamp values are
+//   * Recursive anchor structures are errors in the tree API
+//     (yaml_parse), never silent misreads; yaml_parse_graph
+//     returns a node graph where aliases are references, so
+//     recursive and shared structures are represented exactly
+//     (yaml_graph_dump re-emits them with anchors).
+//     !!timestamp values are
 //     validated as ISO dates/times but stay strings (there is
 //     no timestamp kind); plain timestamps stay strings too.
 //   * Integers must fit in Int; nesting depth is capped at 128.
@@ -63,6 +69,9 @@ const YAML_STRING: Int = 4;
 const YAML_SEQ: Int = 5;
 
 const YAML_MAP: Int = 6;
+
+// Internal to graph-mode parsing: an alias reference node.
+const YAML_ALIAS: Int = 7;
 
 struct YamlValue {
     kind: Int,
@@ -859,6 +868,7 @@ fn yaml_plain_resolves_non_string(text: &String) -> Bool {
 
 // --- Parser ---
 struct YamlParser {
+    graph: Bool,
     raw: List<String>,
     pos: Int,
     anchor_names: List<String>,
@@ -1007,6 +1017,22 @@ fn yaml_anchor_get(p: &YamlParser, name: &String) -> Option<YamlValue> {
         i = i + 1;
     }
     return Option::None;
+}
+
+fn yaml_anchor_marker(name: &String) -> String {
+    return byte_string(1) + "anchor:" + name + byte_string(1);
+}
+
+fn yaml_mark_anchor(value: &YamlValue, name: &String) -> YamlValue {
+    var out = yaml_clone(value);
+    out.tag = yaml_anchor_marker(name) + out.tag;
+    return out;
+}
+
+fn yaml_alias_node(name: &String) -> YamlValue {
+    var v = yaml_make(YAML_ALIAS);
+    v.s = name.slice(0, name.len());
+    return v;
 }
 
 fn yaml_name_char(b: Int) -> Bool {
@@ -1254,6 +1280,14 @@ fn yaml_is_merge_key(key: &YamlValue) -> Bool {
 // and collecting merge sources for later application.
 fn yaml_map_insert(p: &mut YamlParser, map: &mut YamlValue, merges: &mut List<YamlValue>, key: YamlValue, value: YamlValue) -> Unit {
     if yaml_is_merge_key(&key) {
+        if p.graph {
+            // Kept as an entry; graph conversion expands it
+            // after the whole graph exists (merge sources may
+            // be recursive).
+            map.keys.push(yaml_clone(&key));
+            map.items.push(yaml_clone(&value));
+            return;
+        }
         merges.push(yaml_clone(&value));
         return;
     }
@@ -1448,6 +1482,22 @@ fn yaml_is_timestamp_text(text: &String) -> Bool {
 // !!timestamp, !!set, !!omap, !!pairs and non-core tags are
 // retained in expanded form on the value.
 fn yaml_apply_tag(p: &mut YamlParser, raw: &String, value: &YamlValue) -> YamlValue {
+    let out = yaml_apply_tag_inner(p, raw, value);
+    if p.graph && value.tag.len() > 0 && value.tag.byte_at(0) == 1 {
+        var end = 1;
+        while end < value.tag.len() && value.tag.byte_at(end) != 1 {
+            end = end + 1;
+        }
+        if end < value.tag.len() {
+            var marked = yaml_clone(&out);
+            marked.tag = value.tag.slice(0, end + 1) + marked.tag;
+            return marked;
+        }
+    }
+    return out;
+}
+
+fn yaml_apply_tag_inner(p: &mut YamlParser, raw: &String, value: &YamlValue) -> YamlValue {
     let tag = yaml_expand_tag(p, raw);
     if p.error.len() > 0 {
         return yaml_null();
@@ -1637,9 +1687,18 @@ fn yaml_parse_flow_value(p: &mut YamlParser, f: &mut YamlFlow, in_flow: Bool, de
             return yaml_null();
         }
         let name = f.text.slice(name_start, f.pos);
+        if p.graph {
+            // Pre-register so a recursive alias inside the
+            // anchored value resolves to this node.
+            let placeholder = yaml_alias_node(&name);
+            yaml_anchor_set(p, &name, &placeholder);
+        }
         let value = yaml_parse_flow_value(p, f, in_flow, depth + 1);
         if p.error.len() == 0 {
             yaml_anchor_set(p, &name, &value);
+            if p.graph {
+                return yaml_mark_anchor(&value, &name);
+            }
         }
         return value;
     }
@@ -1692,6 +1751,17 @@ fn yaml_parse_flow_value(p: &mut YamlParser, f: &mut YamlFlow, in_flow: Bool, de
             return yaml_null();
         }
         let name = f.text.slice(name_start, f.pos);
+        if p.graph {
+            match yaml_anchor_get(p, &name) {
+                Some(v) => {
+                    return yaml_alias_node(&name);
+                },
+                None => {
+                    p.error = "yaml: unknown alias '*" + name + "'";
+                    return yaml_null();
+                },
+            };
+        }
         match yaml_anchor_get(p, &name) {
             Some(v) => {
                 return v;
@@ -2199,6 +2269,10 @@ fn yaml_parse_value_rest(p: &mut YamlParser, rest: &String, parent_indent: Int, 
     }
     if body.len() == 0 {
         // Anchor/tag alone: the value is the nested block, or null.
+        if p.graph && anchor[0].len() > 0 {
+            let placeholder = yaml_alias_node(&anchor[0]);
+            yaml_anchor_set(p, &anchor[0], &placeholder);
+        }
         var value = yaml_null();
         let at = yaml_peek(p);
         if p.error.len() > 0 {
@@ -2226,11 +2300,18 @@ fn yaml_parse_value_rest(p: &mut YamlParser, rest: &String, parent_indent: Int, 
         }
         if anchor[0].len() > 0 {
             yaml_anchor_set(p, &anchor[0], &value);
+            if p.graph {
+                return yaml_mark_anchor(&value, &anchor[0]);
+            }
         }
         return value;
     }
     let header = yaml_block_header(&body);
     if header > 0 {
+        if p.graph && anchor[0].len() > 0 {
+            let placeholder = yaml_alias_node(&anchor[0]);
+            yaml_anchor_set(p, &anchor[0], &placeholder);
+        }
         var value = yaml_parse_block_scalar(p, parent_indent, header);
         if tag[0].len() > 0 {
             value = yaml_apply_tag(p, &tag[0], &value);
@@ -2240,6 +2321,9 @@ fn yaml_parse_value_rest(p: &mut YamlParser, rest: &String, parent_indent: Int, 
         }
         if anchor[0].len() > 0 {
             yaml_anchor_set(p, &anchor[0], &value);
+            if p.graph {
+                return yaml_mark_anchor(&value, &anchor[0]);
+            }
         }
         return value;
     }
@@ -2335,8 +2419,55 @@ fn yaml_parse_mapping(p: &mut YamlParser, indent: Int, depth: Int) -> YamlValue 
                         return yaml_null();
                     }
                     key = yaml_parse_node(p, yaml_line_indent(&p.raw[key_at]), depth + 1);
+                } else if yaml_block_header(&key_text) > 0 {
+                    key = yaml_parse_block_scalar(p, indent, yaml_block_header(&key_text));
                 } else {
-                    key = yaml_parse_inline(p, &key_text, depth + 1);
+                    // Multiline explicit key: a flow/quoted key
+                    // continues until complete; a plain key folds
+                    // deeper-indented continuation lines (the
+                    // ": value" line sits at the mapping indent,
+                    // so it never folds into the key).
+                    var text = key_text.slice(0, key_text.len());
+                    let first = text.byte_at(0);
+                    if first == 91 || first == 123 || first == 39 || first == 34 {
+                        while yaml_text_incomplete(&text) {
+                            let cont_at = yaml_peek(p);
+                            if cont_at < 0 {
+                                p.error = "yaml: unterminated flow or quoted key";
+                                return yaml_null();
+                            }
+                            text = text + " " + yaml_line_content(&p.raw[cont_at]);
+                            p.pos = cont_at + 1;
+                        }
+                    } else if first != 38 && first != 33 && first != 42 {
+                        var pending_blanks = 0;
+                        var j = p.pos;
+                        var scanning = true;
+                        while scanning && j < p.raw.len() {
+                            let cont = yaml_line_content(&p.raw[j]);
+                            if cont.len() == 0 {
+                                pending_blanks = pending_blanks + 1;
+                                j = j + 1;
+                            } else if yaml_line_indent(&p.raw[j]) > indent && !yaml_is_doc_marker(&cont) {
+                                var separator = " ";
+                                if pending_blanks > 0 {
+                                    separator = "";
+                                    var k = 0;
+                                    while k < pending_blanks {
+                                        separator = separator + "\n";
+                                        k = k + 1;
+                                    }
+                                }
+                                text = text + separator + cont;
+                                pending_blanks = 0;
+                                j = j + 1;
+                                p.pos = j;
+                            } else {
+                                scanning = false;
+                            }
+                        }
+                    }
+                    key = yaml_parse_inline(p, &text, depth + 1);
                 }
                 if p.error.len() > 0 {
                     return yaml_null();
@@ -2476,7 +2607,11 @@ fn yaml_parse_node(p: &mut YamlParser, indent: Int, depth: Int) -> YamlValue {
 // Parses a whole stream into its documents. An empty or
 // comment-only stream is one null document, as in PyYAML.
 fn yaml_parse_all(s: &String) -> Result<List<YamlValue>, String> {
-    var p = YamlParser { raw: yaml_split_lines(s), pos: 0, anchor_names: [], anchor_values: [], tag_handles: [], tag_prefixes: [], error: "" };
+    return yaml_parse_all_mode(s, false);
+}
+
+fn yaml_parse_all_mode(s: &String, graph: Bool) -> Result<List<YamlValue>, String> {
+    var p = YamlParser { graph: graph, raw: yaml_split_lines(s), pos: 0, anchor_names: [], anchor_values: [], tag_handles: [], tag_prefixes: [], error: "" };
     var docs: List<YamlValue> = [];
     var done = false;
     while !done {
@@ -2880,7 +3015,39 @@ fn yaml_dump_lines(v: &YamlValue, indent: Int) -> List<String> {
         var i = 0;
         while i < v.keys.len() {
             let key_text = yaml_flow_text(&v.keys[i]);
-            if yaml_is_block_collection(&v.items[i]) {
+            // Collection keys (and keys over the 1024-char
+            // implicit-key limit) use the explicit form
+            // "? key" / ": value", as PyYAML dumps them;
+            // the implicit "[a, b]: 1" is not portable.
+            let explicit_key = v.keys[i].kind == YAML_SEQ
+                || v.keys[i].kind == YAML_MAP
+                || key_text.len() > 1024;
+            if explicit_key {
+                lines.push(pad + "? " + key_text);
+                if yaml_is_block_collection(&v.items[i]) {
+                    if v.items[i].tag.len() > 0 && v.items[i].tag != "tag:yaml.org,2002:set" && v.items[i].tag != "tag:yaml.org,2002:omap" {
+                        var untagged = yaml_clone(&v.items[i]);
+                        untagged.tag = "";
+                        lines.push(pad + ": " + yaml_tag_text(&v.items[i].tag));
+                        let sub = yaml_dump_lines(&untagged, indent + 2);
+                        var j = 0;
+                        while j < sub.len() {
+                            lines.push(sub[j].slice(0, sub[j].len()));
+                            j = j + 1;
+                        }
+                    } else {
+                        lines.push(pad + ":");
+                        let sub = yaml_dump_lines(&v.items[i], indent + 2);
+                        var j = 0;
+                        while j < sub.len() {
+                            lines.push(sub[j].slice(0, sub[j].len()));
+                            j = j + 1;
+                        }
+                    }
+                } else {
+                    lines.push(pad + ": " + yaml_flow_text(&v.items[i]));
+                }
+            } else if yaml_is_block_collection(&v.items[i]) {
                 if v.items[i].tag.len() > 0 && v.items[i].tag != "tag:yaml.org,2002:set" && v.items[i].tag != "tag:yaml.org,2002:omap" {
                     var untagged = yaml_clone(&v.items[i]);
                     untagged.tag = "";
@@ -2969,4 +3136,403 @@ fn yaml_dump_all(docs: &List<YamlValue>) -> String {
 // Flow-style YAML text on one line, ending with a newline.
 fn yaml_dump_flow(v: &YamlValue) -> String {
     return yaml_flow_text(v) + "\n";
+}
+
+// --- Node graph API: shared and recursive anchors ---
+// yaml_parse expands aliases into copies, so a recursive
+// structure (&a {self: *a}) cannot be a tree and is an error
+// there. The graph API keeps identity: every node has an id,
+// sequence items and mapping keys/values are node ids, and an
+// alias is simply the anchored node's id again. Merge keys are
+// expanded during conversion (explicit keys win).
+struct YamlGraphNode {
+    kind: Int,
+    b: Bool,
+    i: Int,
+    f: Float,
+    s: String,
+    tag: String,
+    anchor: String,
+    item_ids: List<Int>,
+    key_ids: List<Int>,
+}
+
+struct YamlGraph {
+    nodes: List<YamlGraphNode>,
+    root: Int,
+}
+
+struct YamlGraphBuilder {
+    nodes: List<YamlGraphNode>,
+    anchor_names: List<String>,
+    anchor_ids: List<Int>,
+    merge_maps: List<Int>,
+    merge_sources: List<Int>,
+    error: String,
+}
+
+fn yaml_graph_clone_node(n: &YamlGraphNode) -> YamlGraphNode {
+    var item_ids: List<Int> = [];
+    var i = 0;
+    while i < n.item_ids.len() {
+        item_ids.push(n.item_ids[i]);
+        i = i + 1;
+    }
+    var key_ids: List<Int> = [];
+    i = 0;
+    while i < n.key_ids.len() {
+        key_ids.push(n.key_ids[i]);
+        i = i + 1;
+    }
+    return YamlGraphNode { kind: n.kind, b: n.b, i: n.i, f: n.f, s: n.s.slice(0, n.s.len()), tag: n.tag.slice(0, n.tag.len()), anchor: n.anchor.slice(0, n.anchor.len()), item_ids: item_ids, key_ids: key_ids };
+}
+
+fn yaml_graph_anchor_id(b: &YamlGraphBuilder, name: &String) -> Int {
+    var i = b.anchor_names.len() - 1;
+    while i >= 0 {
+        if b.anchor_names[i] == name {
+            return b.anchor_ids[i];
+        }
+        i = i - 1;
+    }
+    return 0 - 1;
+}
+
+fn yaml_graph_convert(b: &mut YamlGraphBuilder, v: &YamlValue) -> Int {
+    if b.error.len() > 0 {
+        return 0 - 1;
+    }
+    if v.kind == YAML_ALIAS {
+        let id = yaml_graph_anchor_id(b, &v.s);
+        if id < 0 {
+            b.error = "yaml: unknown alias '*" + v.s + "'";
+        }
+        return id;
+    }
+    var anchor = "";
+    var tag = v.tag.slice(0, v.tag.len());
+    if tag.len() > 0 && tag.byte_at(0) == 1 {
+        var end = 1;
+        while end < tag.len() && tag.byte_at(end) != 1 {
+            end = end + 1;
+        }
+        if end < tag.len() && end > 8 && tag.slice(1, 8) == "anchor:" {
+            anchor = tag.slice(8, end);
+            tag = tag.slice(end + 1, tag.len());
+        }
+    }
+    let id = b.nodes.len();
+    b.nodes.push(YamlGraphNode { kind: v.kind, b: v.b, i: v.i, f: v.f, s: v.s.slice(0, v.s.len()), tag: tag, anchor: anchor.slice(0, anchor.len()), item_ids: [], key_ids: [] });
+    if anchor.len() > 0 {
+        // Registered before children convert, so a recursive
+        // alias below resolves to this very node. A later
+        // anchor with the same name shadows it (YAML rule).
+        b.anchor_names.push(anchor);
+        b.anchor_ids.push(id);
+    }
+    if v.kind == YAML_SEQ {
+        var i = 0;
+        while i < v.items.len() && b.error.len() == 0 {
+            let child = yaml_graph_convert(b, &v.items[i]);
+            if child >= 0 {
+                var node = yaml_graph_clone_node(&b.nodes[id]);
+                node.item_ids.push(child);
+                b.nodes[id] = node;
+            }
+            i = i + 1;
+        }
+    } else if v.kind == YAML_MAP {
+        var i = 0;
+        while i < v.keys.len() && b.error.len() == 0 {
+            if yaml_is_merge_key(&v.keys[i]) {
+                // Record for post-expansion; the source may be
+                // this map itself or not yet fully converted.
+                let source = yaml_graph_convert(b, &v.items[i]);
+                if source >= 0 {
+                    if b.nodes[source].kind == YAML_SEQ {
+                        var j = 0;
+                        while j < b.nodes[source].item_ids.len() {
+                            b.merge_maps.push(id);
+                            b.merge_sources.push(b.nodes[source].item_ids[j]);
+                            j = j + 1;
+                        }
+                    } else {
+                        b.merge_maps.push(id);
+                        b.merge_sources.push(source);
+                    }
+                }
+            } else {
+                let key_id = yaml_graph_convert(b, &v.keys[i]);
+                let value_id = yaml_graph_convert(b, &v.items[i]);
+                if key_id >= 0 && value_id >= 0 {
+                    var node = yaml_graph_clone_node(&b.nodes[id]);
+                    node.key_ids.push(key_id);
+                    node.item_ids.push(value_id);
+                    b.nodes[id] = node;
+                }
+            }
+            i = i + 1;
+        }
+    }
+    return id;
+}
+
+fn yaml_graph_key_equals(g: &YamlGraph, a: Int, b: Int, depth: Int) -> Bool {
+    if a == b {
+        return true;
+    }
+    if depth > 32 {
+        return false;
+    }
+    let na = yaml_graph_clone_node(&g.nodes[a]);
+    let nb = yaml_graph_clone_node(&g.nodes[b]);
+    if na.kind != nb.kind {
+        return false;
+    }
+    if na.kind == YAML_SEQ || na.kind == YAML_MAP {
+        if na.item_ids.len() != nb.item_ids.len() || na.key_ids.len() != nb.key_ids.len() {
+            return false;
+        }
+        var i = 0;
+        while i < na.item_ids.len() {
+            if !yaml_graph_key_equals(g, na.item_ids[i], nb.item_ids[i], depth + 1) {
+                return false;
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while i < na.key_ids.len() {
+            if !yaml_graph_key_equals(g, na.key_ids[i], nb.key_ids[i], depth + 1) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    return na.b == nb.b && na.i == nb.i && na.s == nb.s && na.f == nb.f;
+}
+
+// Parses one document into a node graph. Recursive and shared
+// anchors keep identity; unknown aliases are errors, as in the
+// tree API. Multi-document streams are an error here.
+fn yaml_parse_graph(s: &String) -> Result<YamlGraph, String> {
+    match yaml_parse_all_mode(s, true) {
+        Ok(docs) => {
+            if docs.len() != 1 {
+                return Result::Err("yaml: expected one document, found " + yaml_int_to_string(docs.len()));
+            }
+            var b = YamlGraphBuilder { nodes: [], anchor_names: [], anchor_ids: [], merge_maps: [], merge_sources: [], error: "" };
+            let root = yaml_graph_convert(&mut b, &docs[0]);
+            if b.error.len() > 0 {
+                return Result::Err(b.error.slice(0, b.error.len()));
+            }
+            var merge_maps: List<Int> = [];
+            var merge_sources: List<Int> = [];
+            var ci = 0;
+            while ci < b.merge_maps.len() {
+                merge_maps.push(b.merge_maps[ci]);
+                merge_sources.push(b.merge_sources[ci]);
+                ci = ci + 1;
+            }
+            var graph = YamlGraph { nodes: b.nodes, root: root };
+            // Expand merge keys now that every node exists.
+            // Earlier sources win over later ones; explicit
+            // keys win over all merged keys.
+            var mi = merge_maps.len() - 1;
+            while mi >= 0 {
+                let map_id = merge_maps[mi];
+                let source_id = merge_sources[mi];
+                if graph.nodes[source_id].kind != YAML_MAP {
+                    return Result::Err("yaml: merge key value must be a mapping or sequence");
+                }
+                if source_id != map_id {
+                    let source = yaml_graph_clone_node(&graph.nodes[source_id]);
+                    var i = 0;
+                    while i < source.key_ids.len() {
+                        var present = false;
+                        var j = 0;
+                        while j < graph.nodes[map_id].key_ids.len() {
+                            if yaml_graph_key_equals(&graph, graph.nodes[map_id].key_ids[j], source.key_ids[i], 0) {
+                                present = true;
+                            }
+                            j = j + 1;
+                        }
+                        if !present {
+                            var node = yaml_graph_clone_node(&graph.nodes[map_id]);
+                            node.key_ids.push(source.key_ids[i]);
+                            node.item_ids.push(source.item_ids[i]);
+                            graph.nodes[map_id] = node;
+                        }
+                        i = i + 1;
+                    }
+                }
+                mi = mi - 1;
+            }
+            return Result::Ok(graph);
+        },
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+}
+
+fn yaml_graph_node(g: &YamlGraph, id: Int) -> Option<YamlGraphNode> {
+    if id < 0 || id >= g.nodes.len() {
+        return Option::None;
+    }
+    return Option::Some(yaml_graph_clone_node(&g.nodes[id]));
+}
+
+fn yaml_graph_has_cycle_from(g: &YamlGraph, id: Int, path: &mut List<Int>) -> Bool {
+    var i = 0;
+    while i < path.len() {
+        if path[i] == id {
+            return true;
+        }
+        i = i + 1;
+    }
+    path.push(id);
+    let node = yaml_graph_clone_node(&g.nodes[id]);
+    var cyclic = false;
+    i = 0;
+    while i < node.item_ids.len() && !cyclic {
+        cyclic = yaml_graph_has_cycle_from(g, node.item_ids[i], path);
+        i = i + 1;
+    }
+    i = 0;
+    while i < node.key_ids.len() && !cyclic {
+        cyclic = yaml_graph_has_cycle_from(g, node.key_ids[i], path);
+        i = i + 1;
+    }
+    path.pop();
+    return cyclic;
+}
+
+fn yaml_graph_is_recursive(g: &YamlGraph) -> Bool {
+    var path: List<Int> = [];
+    return yaml_graph_has_cycle_from(g, g.root, &mut path);
+}
+
+fn yaml_graph_expand(g: &YamlGraph, id: Int, path: &mut List<Int>, error: &mut List<String>) -> YamlValue {
+    var i = 0;
+    while i < path.len() {
+        if path[i] == id {
+            error[0] = "yaml: recursive anchor structure cannot expand to a tree; use the graph API";
+            return yaml_null();
+        }
+        i = i + 1;
+    }
+    let node = yaml_graph_clone_node(&g.nodes[id]);
+    var out = yaml_make(node.kind);
+    out.b = node.b;
+    out.i = node.i;
+    out.f = node.f;
+    out.s = node.s.slice(0, node.s.len());
+    out.tag = node.tag.slice(0, node.tag.len());
+    path.push(id);
+    i = 0;
+    while i < node.key_ids.len() && error[0].len() == 0 {
+        out.keys.push(yaml_graph_expand(g, node.key_ids[i], path, error));
+        i = i + 1;
+    }
+    i = 0;
+    while i < node.item_ids.len() && error[0].len() == 0 {
+        out.items.push(yaml_graph_expand(g, node.item_ids[i], path, error));
+        i = i + 1;
+    }
+    path.pop();
+    return out;
+}
+
+// Expands a graph to the tree API value. Shared (non-recursive)
+// anchors become copies, exactly like yaml_parse; a recursive
+// structure is a named error, never an infinite loop.
+fn yaml_graph_to_value(g: &YamlGraph) -> Result<YamlValue, String> {
+    var path: List<Int> = [];
+    var error: List<String> = [""];
+    let value = yaml_graph_expand(g, g.root, &mut path, &mut error);
+    if error[0].len() > 0 {
+        return Result::Err(error[0].slice(0, error[0].len()));
+    }
+    return Result::Ok(value);
+}
+
+fn yaml_graph_flow(g: &YamlGraph, id: Int, counts: &List<Int>, emitted: &mut List<Bool>) -> String {
+    let node = yaml_graph_clone_node(&g.nodes[id]);
+    var prefix = "";
+    if counts[id] > 1 && (node.kind == YAML_SEQ || node.kind == YAML_MAP) {
+        if emitted[id] {
+            return "*a" + yaml_int_to_string(id);
+        }
+        emitted[id] = true;
+        prefix = "&a" + yaml_int_to_string(id) + " ";
+    }
+    if node.tag.len() > 0 {
+        prefix = prefix + yaml_tag_text(&node.tag) + " ";
+    }
+    if node.kind == YAML_SEQ {
+        var pieces: List<String> = [prefix + "["];
+        var i = 0;
+        while i < node.item_ids.len() {
+            if i > 0 {
+                pieces.push(", ");
+            }
+            pieces.push(yaml_graph_flow(g, node.item_ids[i], counts, emitted));
+            i = i + 1;
+        }
+        pieces.push("]");
+        return yaml_join_pieces(&pieces);
+    }
+    if node.kind == YAML_MAP {
+        var pieces: List<String> = [prefix + "{"];
+        var i = 0;
+        while i < node.key_ids.len() {
+            if i > 0 {
+                pieces.push(", ");
+            }
+            pieces.push(yaml_graph_flow(g, node.key_ids[i], counts, emitted));
+            pieces.push(": ");
+            pieces.push(yaml_graph_flow(g, node.item_ids[i], counts, emitted));
+            i = i + 1;
+        }
+        pieces.push("}");
+        return yaml_join_pieces(&pieces);
+    }
+    var scalar = yaml_make(node.kind);
+    scalar.b = node.b;
+    scalar.i = node.i;
+    scalar.f = node.f;
+    scalar.s = node.s.slice(0, node.s.len());
+    return prefix + yaml_flow_text(&scalar);
+}
+
+// Flow-style YAML for a graph: nodes referenced more than once
+// (shared or recursive) are emitted once with an anchor and as
+// aliases afterwards, so the output re-parses to the same graph
+// shape with yaml_parse_graph.
+fn yaml_graph_dump(g: &YamlGraph) -> String {
+    var counts: List<Int> = [];
+    var emitted: List<Bool> = [];
+    var i = 0;
+    while i < g.nodes.len() {
+        counts.push(0);
+        emitted.push(false);
+        i = i + 1;
+    }
+    counts[g.root] = 1;
+    i = 0;
+    while i < g.nodes.len() {
+        var j = 0;
+        while j < g.nodes[i].item_ids.len() {
+            counts[g.nodes[i].item_ids[j]] = counts[g.nodes[i].item_ids[j]] + 1;
+            j = j + 1;
+        }
+        j = 0;
+        while j < g.nodes[i].key_ids.len() {
+            counts[g.nodes[i].key_ids[j]] = counts[g.nodes[i].key_ids[j]] + 1;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return yaml_graph_flow(g, g.root, &counts, &mut emitted) + "\n";
 }

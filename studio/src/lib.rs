@@ -8,6 +8,7 @@
 //!   `YEV_REGISTRY=http://...` and by `yev-studio publish`.
 
 pub mod base64;
+pub mod build_plan;
 pub mod designer;
 pub mod hash;
 pub mod http;
@@ -43,6 +44,7 @@ impl App {
     pub fn new(config: Config) -> App {
         App {
             studio: Studio {
+                jobs: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
                 yevc: config.yevc,
                 token: config.token.clone(),
             },

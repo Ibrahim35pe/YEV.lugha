@@ -3582,3 +3582,350 @@ fn vid_hls_program_date_time_ms(line: &String) -> Int {
         - offset_min;
     return epoch_min * 60000 + second * 1000 + millis;
 }
+
+// ---------- closure16: DASH SegmentTemplate expansion ----------
+// ISO 23009-1 5.3.9.4.4: $RepresentationID$, $Number$,
+// $Bandwidth$, $Time$, $$ escape, and width tags such as
+// $Number%04d$. Unknown identifiers are left verbatim so a
+// bad template is visible, never silently dropped.
+fn vid16_pad(value: Int, width: Int) -> String {
+    var v = value;
+    var sign = "";
+    if v < 0 {
+        sign = "-";
+        v = 0 - v;
+    }
+    var s = "0";
+    if v > 0 {
+        s = "";
+        while v > 0 {
+            let d = v % 10;
+            s = "0123456789".slice(d, d + 1) + s;
+            v = v / 10;
+        }
+    }
+    s = sign + s;
+    while s.len() < width {
+        s = "0" + s;
+    }
+    return s;
+}
+fn vid16_dash_template_expand(template: &String,
+                              representation: &String,
+                              number: Int, bandwidth: Int,
+                              time: Int) -> String {
+    var out = "";
+    var i = 0;
+    while i < template.len() {
+        if template.byte_at(i) != 36 {
+            out = out + template.slice(i, i + 1);
+            i = i + 1;
+        } else if i + 1 < template.len()
+            && template.byte_at(i + 1) == 36 {
+            out = out + "$";
+            i = i + 2;
+        } else {
+            var j = i + 1;
+            while j < template.len()
+                && template.byte_at(j) != 36 {
+                j = j + 1;
+            }
+            if j >= template.len() {
+                out = out + template.slice(i, template.len());
+                i = template.len();
+            } else {
+                let tag = template.slice(i + 1, j);
+                var width = 0;
+                var name = tag.slice(0, tag.len());
+                var k = 0;
+                while k < tag.len() {
+                    if tag.byte_at(k) == 37 {
+                        name = tag.slice(0, k);
+                        var m = k + 1;
+                        while m < tag.len() {
+                            let d = tag.byte_at(m);
+                            if d >= 48 && d <= 57 {
+                                width = width * 10 + d - 48;
+                            }
+                            m = m + 1;
+                        }
+                        k = tag.len();
+                    } else {
+                        k = k + 1;
+                    }
+                }
+                if &name == &"RepresentationID" {
+                    out = out + representation;
+                } else if &name == &"Number" {
+                    out = out + vid16_pad(number, width);
+                } else if &name == &"Bandwidth" {
+                    out = out + vid16_pad(bandwidth, width);
+                } else if &name == &"Time" {
+                    out = out + vid16_pad(time, width);
+                } else {
+                    out = out + "$" + tag + "$";
+                }
+                i = j + 1;
+            }
+        }
+    }
+    return out;
+}
+
+// ---------- closure17: DASH SegmentTimeline ----
+// Batch 16 closed SegmentTemplate expansion; the
+// SegmentTimeline form (ISO 23009-1 5.3.9.6) was the
+// asymmetric remainder: <S t=".." d=".." r=".."/>
+// entries where t is optional (continuing where the
+// previous entry ended), d is the segment duration
+// in timescale units, and r is the repeat count
+// (-1 = repeat until the period end / next entry).
+// This closes the timeline arithmetic the adapter
+// consumes: entry segment counts, the start time
+// (timescale units) of segment N across entries, and
+// the total segment count for a period duration.
+// All integer timescale units -- no float rounding
+// is hidden. Malformed timelines (non-positive d,
+// r < -1, t going backwards, an r=-1 entry that is
+// not last and has no following t to bound it, or
+// r=-1 with no period end) are refused whole.
+// Remainder stays (2): codec/player adapter +
+// device proof only.
+struct Vid17TimelineEntry {
+    // Start time in timescale units; -1 = continue.
+    t: Int,
+    d: Int,
+    // Additional repeats; -1 = until period end.
+    r: Int
+}
+fn vid17_timeline_valid(
+        entries: &List<Vid17TimelineEntry>,
+        period_duration: Int) -> Bool {
+    if entries.len() == 0 {
+        return false;
+    }
+    var cursor = 0;
+    var i = 0;
+    while i < entries.len() {
+        let e = entries[i];
+        if e.d <= 0 || e.r < 0 - 1 {
+            return false;
+        }
+        if e.t >= 0 {
+            if e.t < cursor {
+                return false;
+            }
+            cursor = e.t;
+        }
+        if e.r == 0 - 1 {
+            if i + 1 < entries.len() {
+                if entries[i + 1].t < 0 {
+                    return false;
+                }
+                // Bounded by the next entry's t; the
+                // span must hold whole segments.
+                if (entries[i + 1].t - cursor) % e.d
+                        != 0
+                    || entries[i + 1].t <= cursor {
+                    return false;
+                }
+                cursor = entries[i + 1].t;
+            } else {
+                if period_duration <= cursor
+                    || (period_duration - cursor) % e.d
+                        != 0 {
+                    return false;
+                }
+                cursor = period_duration;
+            }
+        } else {
+            cursor = cursor + e.d * (e.r + 1);
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Segments contributed by entry i, or -1 malformed.
+fn vid17_timeline_entry_count(
+        entries: &List<Vid17TimelineEntry>,
+        period_duration: Int, index: Int) -> Int {
+    if index < 0 || index >= entries.len()
+        || !vid17_timeline_valid(entries,
+                                 period_duration) {
+        return 0 - 1;
+    }
+    let e = entries[index];
+    if e.r >= 0 {
+        return e.r + 1;
+    }
+    var start = 0;
+    var cursor = 0;
+    var i = 0;
+    while i <= index {
+        if entries[i].t >= 0 {
+            cursor = entries[i].t;
+        }
+        if i == index {
+            start = cursor;
+        } else if entries[i].r >= 0 {
+            cursor = cursor
+                + entries[i].d * (entries[i].r + 1);
+        } else {
+            cursor = entries[i + 1].t;
+        }
+        i = i + 1;
+    }
+    var end = period_duration;
+    if index + 1 < entries.len() {
+        end = entries[index + 1].t;
+    }
+    return (end - start) / e.d;
+}
+fn vid17_timeline_segment_count(
+        entries: &List<Vid17TimelineEntry>,
+        period_duration: Int) -> Int {
+    if !vid17_timeline_valid(entries,
+                             period_duration) {
+        return 0 - 1;
+    }
+    var total = 0;
+    var i = 0;
+    while i < entries.len() {
+        total = total + vid17_timeline_entry_count(
+            entries, period_duration, i);
+        i = i + 1;
+    }
+    return total;
+}
+// Start time (timescale units) of segment `number`
+// (0-based across the whole timeline), -1 when out
+// of range or malformed. Pair with
+// vid16_dash_template_expand's $Time$/$Number$.
+fn vid17_timeline_segment_start(
+        entries: &List<Vid17TimelineEntry>,
+        period_duration: Int, number: Int) -> Int {
+    if number < 0
+        || !vid17_timeline_valid(entries,
+                                 period_duration) {
+        return 0 - 1;
+    }
+    var remaining = number;
+    var cursor = 0;
+    var i = 0;
+    while i < entries.len() {
+        let e = entries[i];
+        if e.t >= 0 {
+            cursor = e.t;
+        }
+        let count = vid17_timeline_entry_count(
+            entries, period_duration, i);
+        if remaining < count {
+            return cursor + remaining * e.d;
+        }
+        remaining = remaining - count;
+        cursor = cursor + count * e.d;
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// ---------- closure18: ISO-BMFF box headers,
+// timeline index-at-time ----------
+// video stays (2): codec/player adapter + device
+// proof only. Segment addressing closed in batch
+// 16/17 (template + timeline); the container walk
+// an adapter does before handing bytes to a codec
+// (ISO/IEC 14496-12 box headers: 32-bit size,
+// size==1 largesize, size==0 to end of file, uuid
+// extended type) and the inverse timeline lookup
+// (which segment contains time t) close here.
+
+struct Vid18Box {
+    ok: Bool,
+    // Total box size including header; for size==0
+    // boxes, the bytes remaining in the buffer.
+    size: Int,
+    header_len: Int,
+    box_type: String
+}
+fn vid18_box_bad() -> Vid18Box {
+    return Vid18Box { ok: false, size: 0,
+        header_len: 0, box_type: "" };
+}
+fn vid18_u32be(data: &String, at: Int) -> Int {
+    return data.byte_at(at) * 16777216
+        + data.byte_at(at + 1) * 65536
+        + data.byte_at(at + 2) * 256
+        + data.byte_at(at + 3);
+}
+// Parse one box header at offset. Refused whole
+// (ok=false) when truncated, when size is smaller
+// than its own header, when a largesize exceeds
+// 2^53 (not exactly representable / not a real
+// file), or when the box runs past the buffer --
+// except size==0, which by definition ends at the
+// buffer end.
+fn vid18_box_header(data: &String, offset: Int)
+        -> Vid18Box {
+    if offset < 0 || offset + 8 > data.len() {
+        return vid18_box_bad();
+    }
+    let size32 = vid18_u32be(data, offset);
+    let box_type = data.slice(offset + 4, offset + 8);
+    var header_len = 8;
+    var size = size32;
+    if size32 == 1 {
+        if offset + 16 > data.len() {
+            return vid18_box_bad();
+        }
+        let hi = vid18_u32be(data, offset + 8);
+        let lo = vid18_u32be(data, offset + 12);
+        if hi > 2097151 {
+            return vid18_box_bad();
+        }
+        size = hi * 4294967296 + lo;
+        header_len = 16;
+    } else if size32 == 0 {
+        size = data.len() - offset;
+    }
+    if box_type == "uuid" {
+        header_len = header_len + 16;
+    }
+    if size < header_len
+        || offset + size > data.len() {
+        return vid18_box_bad();
+    }
+    return Vid18Box { ok: true, size: size,
+        header_len: header_len, box_type: box_type };
+}
+// Index of the segment containing time t (timescale
+// units), -1 when t is before the first segment,
+// past the period, or the timeline is malformed.
+// Inverse of vid17_timeline_segment_start.
+fn vid18_timeline_index_at_time(
+        entries: &List<Vid17TimelineEntry>,
+        period_duration: Int, t: Int) -> Int {
+    if t < 0
+        || !vid17_timeline_valid(entries,
+                                 period_duration) {
+        return 0 - 1;
+    }
+    var index = 0;
+    var cursor = 0;
+    var i = 0;
+    while i < entries.len() {
+        let e = entries[i];
+        if e.t >= 0 {
+            cursor = e.t;
+        }
+        let count = vid17_timeline_entry_count(
+            entries, period_duration, i);
+        if t >= cursor && t < cursor + count * e.d {
+            return index + (t - cursor) / e.d;
+        }
+        index = index + count;
+        cursor = cursor + count * e.d;
+        i = i + 1;
+    }
+    return 0 - 1;
+}

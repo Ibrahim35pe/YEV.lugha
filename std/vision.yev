@@ -2868,6 +2868,27 @@ fn vision_sift_orientations(img: &List<Float>, w: Int,
 // yield none.
 fn vision_sift_keypoints(img: &VisionImage,
                          max_points: Int) -> List<VisionKeypoint> {
+    return vision_sift_keypoints_spacing(
+        img, max_points, 1000);
+}
+
+// Lowe descriptor geometry (batch 15): descriptor
+// sample spacing 0.75 sigma, so each of the 4x4 cells
+// is 3 sigma wide (Lowe's magnification factor 3)
+// instead of the original one-sigma spacing (4-sigma
+// cells). Keypoint detection is identical; only the
+// descriptor sampling window changes, so descriptors
+// from the two variants must not be mixed in matching.
+fn vision_sift_keypoints_lowe(img: &VisionImage,
+                              max_points: Int)
+        -> List<VisionKeypoint> {
+    return vision_sift_keypoints_spacing(
+        img, max_points, 750);
+}
+
+fn vision_sift_keypoints_spacing(
+        img: &VisionImage, max_points: Int,
+        spacing_milli: Int) -> List<VisionKeypoint> {
     var points: List<VisionKeypoint> = [];
     if !vision_is_valid(img) || img.width < 16
         || img.height < 16 {
@@ -3000,7 +3021,10 @@ fn vision_sift_keypoints(img: &VisionImage,
                                         vision_sift_descriptor(
                                             &levels[level],
                                             bw, bh, x, y,
-                                            sigma,
+                                            sigma
+                                                * toFloat(
+                                                    spacing_milli)
+                                                / 1000.0,
                                             orientations[oi]);
                                     var deg = orientations[oi]
                                         * 180.0
@@ -3899,6 +3923,23 @@ fn vision_sift_descriptor_f(img: &List<Float>, w: Int,
 fn vision_sift_keypoints_refined(
         img: &VisionImage, max_points: Int,
         double_initial: Bool) -> List<VisionKeypointF> {
+    return vision_sift_keypoints_refined_spacing(
+        img, max_points, double_initial, 1000);
+}
+
+// Refined keypoints with Lowe descriptor geometry
+// (batch 15, see vision_sift_keypoints_lowe).
+fn vision_sift_keypoints_refined_lowe(
+        img: &VisionImage, max_points: Int,
+        double_initial: Bool) -> List<VisionKeypointF> {
+    return vision_sift_keypoints_refined_spacing(
+        img, max_points, double_initial, 750);
+}
+
+fn vision_sift_keypoints_refined_spacing(
+        img: &VisionImage, max_points: Int,
+        double_initial: Bool,
+        spacing_milli: Int) -> List<VisionKeypointF> {
     var points: List<VisionKeypointF> = [];
     if !vision_is_valid(img) || img.width < 16
         || img.height < 16 {
@@ -4074,7 +4115,10 @@ fn vision_sift_keypoints_refined(
                                                 bw, bh,
                                                 refined[1],
                                                 refined[2],
-                                                sigma,
+                                                sigma
+                                                    * toFloat(
+                                                        spacing_milli)
+                                                    / 1000.0,
                                                 orientations[oi]);
                                         var deg =
                                             orientations[oi]

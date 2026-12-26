@@ -57,9 +57,7 @@ pub fn parse_widget(v: &Json, depth: usize) -> Result<Widget, String> {
         .unwrap_or("widget")
         .to_string();
     if name.is_empty()
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         || name.chars().next().is_some_and(|c| c.is_ascii_digit())
     {
         return Err(format!("invalid widget name `{name}`"));
@@ -119,10 +117,7 @@ fn emit_widget(out: &mut String, w: &Widget, parent: Option<&str>, seen: &mut Ve
     seen.push(var.clone());
     let text = yev_string(&w.text);
     let call = match w.kind.as_str() {
-        "panel" => format!(
-            "ui_add_panel(&mut app, {}, {}, {}, {})",
-            w.x, w.y, w.w, w.h
-        ),
+        "panel" => format!("ui_add_panel(&mut app, {}, {}, {}, {})", w.x, w.y, w.w, w.h),
         "label" => format!(
             "ui_add_label(&mut app, {}, {}, {}, {}, &{text})",
             w.x, w.y, w.w, w.h
@@ -186,9 +181,7 @@ pub fn generate(design: &Json) -> Result<String, String> {
          import \"std/ui.yev\";\n\n\
          fn build_ui() -> UiApp {\n",
     );
-    out.push_str(&format!(
-        "    var app = ui_app_new({width}, {height});\n"
-    ));
+    out.push_str(&format!("    var app = ui_app_new({width}, {height});\n"));
     let mut seen = Vec::new();
     for w in &widgets {
         emit_widget(&mut out, w, None, &mut seen);
@@ -289,6 +282,32 @@ fn subtree_names(w: &Widget, out: &mut Vec<String>) {
     for child in &w.children {
         subtree_names(child, out);
     }
+}
+
+/// Parent name of `name` ("" at the root), None when absent.
+fn parent_of(widgets: &[Widget], name: &str, parent: &str) -> Option<String> {
+    for w in widgets {
+        if w.name == name {
+            return Some(parent.to_string());
+        }
+        if let Some(found) = parent_of(&w.children, name, &w.name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// The sibling list containing `name`, mutably.
+fn siblings_mut<'a>(widgets: &'a mut Vec<Widget>, name: &str) -> Option<&'a mut Vec<Widget>> {
+    if widgets.iter().any(|w| w.name == name) {
+        return Some(widgets);
+    }
+    for w in widgets.iter_mut() {
+        if let Some(found) = siblings_mut(&mut w.children, name) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 fn tree_depth(widgets: &[Widget]) -> usize {
@@ -665,6 +684,291 @@ impl Session {
                 }
                 Ok(())
             }
+            // Closure17 stage 11: duplicate the selected
+            // subtree beside the original (same parent,
+            // offset by 16,16), every copied widget under
+            // a fresh unique name (`name_copy`, then
+            // `name_copy2`, ...). Undo/redo cover it like
+            // every mutating op.
+            "duplicate" => {
+                let name = op
+                    .get("name")
+                    .and_then(Json::as_str)
+                    .ok_or("duplicate has no \"name\"")?
+                    .to_string();
+                let mut taken: Vec<String> = Vec::new();
+                fn collect(widgets: &[Widget], out: &mut Vec<String>) {
+                    for w in widgets {
+                        out.push(w.name.clone());
+                        collect(&w.children, out);
+                    }
+                }
+                collect(&self.widgets, &mut taken);
+                fn fresh(base: &str, taken: &mut Vec<String>) -> String {
+                    let mut candidate = format!("{base}_copy");
+                    let mut n = 2;
+                    while taken.contains(&candidate) {
+                        candidate = format!("{base}_copy{n}");
+                        n += 1;
+                    }
+                    taken.push(candidate.clone());
+                    candidate
+                }
+                fn rename(widget: &mut Widget, taken: &mut Vec<String>) {
+                    widget.name = fresh(&widget.name.clone(), taken);
+                    for child in widget.children.iter_mut() {
+                        rename(child, taken);
+                    }
+                }
+                let siblings = siblings_mut(&mut self.widgets, &name)
+                    .ok_or_else(|| format!("no widget named `{name}`"))?;
+                let at = siblings
+                    .iter()
+                    .position(|w| w.name == name)
+                    .expect("siblings contain the widget");
+                let mut copy = siblings[at].clone();
+                copy.x = (copy.x + 16).clamp(0, 100_000);
+                copy.y = (copy.y + 16).clamp(0, 100_000);
+                rename(&mut copy, &mut taken);
+                siblings.insert(at + 1, copy);
+                Ok(())
+            }
+            // Closure17: align same-parent widgets to the
+            // group's edge/centre (left/right/top/bottom/
+            // center_x/center_y). Mixed parents are
+            // refused: coordinates are parent-relative,
+            // so aligning across parents would lie.
+            "align" => {
+                let names: Vec<String> = match op.get("names") {
+                    Some(Json::Arr(items)) => items
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect(),
+                    _ => return Err("align has no \"names\" array".into()),
+                };
+                let edge = op
+                    .get("edge")
+                    .and_then(Json::as_str)
+                    .ok_or("align has no \"edge\"")?;
+                if names.len() < 2 {
+                    return Err("align needs at least two widgets".into());
+                }
+                let mut parent: Option<String> = None;
+                for name in &names {
+                    let found = parent_of(&self.widgets, name, "")
+                        .ok_or_else(|| format!("no widget named `{name}`"))?;
+                    match &parent {
+                        None => parent = Some(found),
+                        Some(p) if *p != found => {
+                            return Err("align needs widgets with the same parent".into());
+                        }
+                        _ => {}
+                    }
+                }
+                let mut rects: Vec<(i64, i64, i64, i64)> = Vec::new();
+                for name in &names {
+                    let w = find_widget(&mut self.widgets, name).expect("checked above");
+                    rects.push((w.x, w.y, w.w, w.h));
+                }
+                let min_x = rects.iter().map(|r| r.0).min().unwrap();
+                let max_x = rects.iter().map(|r| r.0 + r.2).max().unwrap();
+                let min_y = rects.iter().map(|r| r.1).min().unwrap();
+                let max_y = rects.iter().map(|r| r.1 + r.3).max().unwrap();
+                for (name, rect) in names.iter().zip(rects.iter()) {
+                    let w = find_widget(&mut self.widgets, name).expect("checked above");
+                    match edge {
+                        "left" => w.x = min_x,
+                        "right" => w.x = (max_x - rect.2).clamp(0, 100_000),
+                        "center_x" => w.x = ((min_x + max_x) / 2 - rect.2 / 2).clamp(0, 100_000),
+                        "top" => w.y = min_y,
+                        "bottom" => w.y = (max_y - rect.3).clamp(0, 100_000),
+                        "center_y" => w.y = ((min_y + max_y) / 2 - rect.3 / 2).clamp(0, 100_000),
+                        other => {
+                            return Err(format!("unknown align edge `{other}`"));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            // Closure17: distribute same-parent widgets
+            // (at least three) with equal gaps along an
+            // axis, first and last staying put.
+            "distribute" => {
+                let names: Vec<String> = match op.get("names") {
+                    Some(Json::Arr(items)) => items
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect(),
+                    _ => return Err("distribute has no \"names\" array".into()),
+                };
+                let axis = op
+                    .get("axis")
+                    .and_then(Json::as_str)
+                    .ok_or("distribute has no \"axis\"")?;
+                if axis != "x" && axis != "y" {
+                    return Err(format!("unknown distribute axis `{axis}`"));
+                }
+                if names.len() < 3 {
+                    return Err("distribute needs at least three widgets".into());
+                }
+                let mut parent: Option<String> = None;
+                let mut items: Vec<(String, i64, i64)> = Vec::new();
+                for name in &names {
+                    let found = parent_of(&self.widgets, name, "")
+                        .ok_or_else(|| format!("no widget named `{name}`"))?;
+                    match &parent {
+                        None => parent = Some(found),
+                        Some(p) if *p != found => {
+                            return Err("distribute needs widgets with the same parent".into());
+                        }
+                        _ => {}
+                    }
+                    let w = find_widget(&mut self.widgets, name).expect("checked above");
+                    items.push((
+                        name.clone(),
+                        if axis == "x" { w.x } else { w.y },
+                        if axis == "x" { w.w } else { w.h },
+                    ));
+                }
+                items.sort_by_key(|(_, start, _)| *start);
+                let first = items.first().unwrap().1;
+                let last_end = items.last().unwrap().1 + items.last().unwrap().2;
+                let total_size: i64 = items.iter().map(|(_, _, size)| size).sum();
+                let gaps = items.len() as i64 - 1;
+                let gap = (last_end - first - total_size) / gaps;
+                let mut cursor = first;
+                for (name, _, size) in &items {
+                    let w = find_widget(&mut self.widgets, name).expect("checked above");
+                    if axis == "x" {
+                        w.x = cursor.clamp(0, 100_000);
+                    } else {
+                        w.y = cursor.clamp(0, 100_000);
+                    }
+                    cursor += size + gap;
+                }
+                Ok(())
+            }
+            // Closure18: group same-parent widgets into a
+            // new panel at their bounding box, children
+            // rebased to the panel frame, sibling order
+            // and the first widget's slot preserved.
+            // Mixed parents are refused (coordinates are
+            // parent-relative), as align/distribute do.
+            "group" => {
+                let names: Vec<String> = match op.get("names") {
+                    Some(Json::Arr(items)) => items
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect(),
+                    _ => return Err("group has no \"names\" array".into()),
+                };
+                if names.len() < 2 {
+                    return Err("group needs at least two widgets".into());
+                }
+                let mut parent: Option<String> = None;
+                for name in &names {
+                    let found = parent_of(&self.widgets, name, "")
+                        .ok_or_else(|| format!("no widget named `{name}`"))?;
+                    match &parent {
+                        None => parent = Some(found),
+                        Some(p) if *p != found => {
+                            return Err("group needs widgets with the same parent".into());
+                        }
+                        _ => {}
+                    }
+                }
+                let group_name = match op.get("name").and_then(Json::as_str) {
+                    Some(name) => {
+                        if widget_exists(&self.widgets, name) {
+                            return Err(format!("widget name `{name}` already exists"));
+                        }
+                        name.to_string()
+                    }
+                    None => {
+                        let mut candidate = "group".to_string();
+                        let mut n = 2;
+                        while widget_exists(&self.widgets, &candidate) {
+                            candidate = format!("group{n}");
+                            n += 1;
+                        }
+                        candidate
+                    }
+                };
+                let siblings = siblings_mut(&mut self.widgets, &names[0]).expect("checked above");
+                let first_at = siblings
+                    .iter()
+                    .position(|w| names.contains(&w.name))
+                    .expect("checked above");
+                let mut children: Vec<Widget> = Vec::new();
+                let mut rest: Vec<Widget> = Vec::new();
+                for w in siblings.drain(..) {
+                    if names.contains(&w.name) {
+                        children.push(w);
+                    } else {
+                        rest.push(w);
+                    }
+                }
+                let min_x = children.iter().map(|w| w.x).min().unwrap();
+                let min_y = children.iter().map(|w| w.y).min().unwrap();
+                let max_x = children.iter().map(|w| w.x + w.w).max().unwrap();
+                let max_y = children.iter().map(|w| w.y + w.h).max().unwrap();
+                for child in children.iter_mut() {
+                    child.x -= min_x;
+                    child.y -= min_y;
+                }
+                let panel = Widget {
+                    kind: "panel".to_string(),
+                    name: group_name,
+                    text: String::new(),
+                    x: min_x,
+                    y: min_y,
+                    w: (max_x - min_x).clamp(1, 100_000),
+                    h: (max_y - min_y).clamp(1, 100_000),
+                    checked: false,
+                    value: 0,
+                    children,
+                };
+                let at = first_at.min(rest.len());
+                rest.insert(at, panel);
+                *siblings = rest;
+                if tree_depth(&self.widgets) > 16 {
+                    return Err("designer tree is nested too deep".into());
+                }
+                Ok(())
+            }
+            // Closure18: ungroup a panel -- its children
+            // take its slot in the parent, rebased by the
+            // panel offset. A non-panel or an empty panel
+            // is refused (delete is the empty case).
+            "ungroup" => {
+                let name = op
+                    .get("name")
+                    .and_then(Json::as_str)
+                    .ok_or("ungroup has no \"name\"")?
+                    .to_string();
+                let siblings = siblings_mut(&mut self.widgets, &name)
+                    .ok_or_else(|| format!("no widget named `{name}`"))?;
+                let at = siblings
+                    .iter()
+                    .position(|w| w.name == name)
+                    .expect("siblings contain the widget");
+                if siblings[at].kind != "panel" {
+                    return Err(format!("only a panel can be ungrouped (`{name}`)"));
+                }
+                if siblings[at].children.is_empty() {
+                    return Err(format!("panel `{name}` has no children to ungroup"));
+                }
+                let panel = siblings.remove(at);
+                let mut children = panel.children;
+                for child in children.iter_mut() {
+                    child.x = (child.x + panel.x).clamp(0, 100_000);
+                    child.y = (child.y + panel.y).clamp(0, 100_000);
+                }
+                for (offset, child) in children.into_iter().enumerate() {
+                    siblings.insert(at + offset, child);
+                }
+                Ok(())
+            }
             "resize" => {
                 self.width = num(op.get("width"), self.width).clamp(16, 100_000);
                 self.height = num(op.get("height"), self.height).clamp(16, 100_000);
@@ -797,7 +1101,10 @@ mod tests {
         let rows = session.preview();
         assert_eq!(rows.len(), 3);
         let buy = rows.iter().find(|r| r.name == "buy").unwrap();
-        assert_eq!((buy.x, buy.y, buy.depth, buy.parent.as_str()), (22, 34, 2, "inner"));
+        assert_eq!(
+            (buy.x, buy.y, buy.depth, buy.parent.as_str()),
+            (22, 34, 2, "inner")
+        );
         // Refused operations leave the tree untouched.
         assert!(session
             .apply(&op(
@@ -815,18 +1122,32 @@ mod tests {
             ))
             .unwrap();
         session
-            .apply(&op(r#"{"op":"reparent","name":"buy","parent":"root","index":0}"#))
+            .apply(&op(
+                r#"{"op":"reparent","name":"buy","parent":"root","index":0}"#,
+            ))
             .unwrap();
-        let buy = session.preview().into_iter().find(|r| r.name == "buy").unwrap();
+        let buy = session
+            .preview()
+            .into_iter()
+            .find(|r| r.name == "buy")
+            .unwrap();
         assert_eq!((buy.x, buy.parent.as_str()), (19, "root"));
         // Undo twice (reparent, set), redo once (set).
         session.apply(&op(r#"{"op":"undo"}"#)).unwrap();
         session.apply(&op(r#"{"op":"undo"}"#)).unwrap();
-        let buy = session.preview().into_iter().find(|r| r.name == "buy").unwrap();
+        let buy = session
+            .preview()
+            .into_iter()
+            .find(|r| r.name == "buy")
+            .unwrap();
         assert_eq!((buy.x, buy.text.as_str()), (22, "Buy"));
         assert!(session.can_redo());
         session.apply(&op(r#"{"op":"redo"}"#)).unwrap();
-        let buy = session.preview().into_iter().find(|r| r.name == "buy").unwrap();
+        let buy = session
+            .preview()
+            .into_iter()
+            .find(|r| r.name == "buy")
+            .unwrap();
         assert_eq!(buy.text, "اشترِ");
         // Save/load round-trips design and history.
         let saved = session.session_json();
@@ -835,7 +1156,10 @@ mod tests {
         assert!(restored.can_undo() && restored.can_redo());
         // Generated source keeps the nesting.
         let code = session.source().unwrap();
-        assert!(code.contains("ui_set_parent(&mut app, buy, inner)"), "{code}");
+        assert!(
+            code.contains("ui_set_parent(&mut app, buy, inner)"),
+            "{code}"
+        );
         // Load replaces the design as one undoable step.
         session
             .apply(&op(
@@ -845,5 +1169,120 @@ mod tests {
         assert_eq!(session.preview().len(), 1);
         session.apply(&op(r#"{"op":"undo"}"#)).unwrap();
         assert_eq!(session.preview().len(), 3);
+    }
+
+    #[test]
+    fn duplicate_align_distribute() {
+        // Closure17 stage 11.
+        let op = |text: &str| json::parse(text).unwrap();
+        let mut session = Session::new();
+        for (name, x, y) in [("a", 0, 10), ("b", 100, 40), ("c", 300, 25)] {
+            session
+                .apply(&op(&format!(
+                    r#"{{"op":"add","widget":{{"kind":"label","name":"{name}","x":{x},"y":{y},"w":50,"h":20}}}}"#
+                )))
+                .unwrap();
+        }
+        // Duplicate beside the original, fresh name, offset.
+        session
+            .apply(&op(r#"{"op":"duplicate","name":"a"}"#))
+            .unwrap();
+        let rows = session.preview();
+        let copy = rows.iter().find(|r| r.name == "a_copy").unwrap();
+        assert_eq!((copy.x, copy.y), (16, 26));
+        session
+            .apply(&op(r#"{"op":"duplicate","name":"a"}"#))
+            .unwrap();
+        assert!(session.preview().iter().any(|r| r.name == "a_copy2"));
+        // Align left/top across siblings.
+        session
+            .apply(&op(r#"{"op":"align","names":["a","b","c"],"edge":"left"}"#))
+            .unwrap();
+        assert!(session
+            .preview()
+            .iter()
+            .filter(|r| ["a", "b", "c"].contains(&r.name.as_str()))
+            .all(|r| r.x == 0));
+        // Distribute x with equal gaps, ends fixed.
+        session
+            .apply(&op(r#"{"op":"set","name":"b","props":{"x":100}}"#))
+            .unwrap();
+        session
+            .apply(&op(r#"{"op":"set","name":"c","props":{"x":300}}"#))
+            .unwrap();
+        session
+            .apply(&op(
+                r#"{"op":"distribute","names":["a","b","c"],"axis":"x"}"#,
+            ))
+            .unwrap();
+        let rows = session.preview();
+        let bx = rows.iter().find(|r| r.name == "b").unwrap().x;
+        assert_eq!(bx, 150);
+        // Mixed parents and unknown names are refused.
+        session
+            .apply(&op(
+                r#"{"op":"add","widget":{"kind":"panel","name":"p","x":0,"y":0,"w":100,"h":100}}"#,
+            ))
+            .unwrap();
+        session
+            .apply(&op(
+                r#"{"op":"add","parent":"p","widget":{"kind":"label","name":"inner","x":1,"y":1}}"#,
+            ))
+            .unwrap();
+        assert!(session
+            .apply(&op(r#"{"op":"align","names":["a","inner"],"edge":"left"}"#))
+            .is_err());
+        assert!(session
+            .apply(&op(r#"{"op":"duplicate","name":"nope"}"#))
+            .is_err());
+        // Undo covers duplicate.
+        let before = session.preview().len();
+        session
+            .apply(&op(r#"{"op":"duplicate","name":"b"}"#))
+            .unwrap();
+        assert_eq!(session.preview().len(), before + 1);
+        session.apply(&op(r#"{"op":"undo"}"#)).unwrap();
+        assert_eq!(session.preview().len(), before);
+    }
+    #[test]
+    fn group_ungroup() {
+        // Closure18 stage 11.
+        let op = |text: &str| json::parse(text).unwrap();
+        let mut session = Session::new();
+        for (name, x, y) in [("a", 10, 10), ("b", 100, 40), ("c", 300, 25)] {
+            session
+                .apply(&op(&format!(
+                    "{{\"op\":\"add\",\"widget\":{{\"kind\":\"label\",\"name\":\"{name}\",\"x\":{x},\"y\":{y},\"w\":50,\"h\":20}}}}"
+                )))
+                .unwrap();
+        }
+        session
+            .apply(&op(r#"{"op":"group","names":["a","b"]}"#))
+            .unwrap();
+        let rows = session.preview();
+        let group = rows.iter().find(|r| r.name == "group").unwrap();
+        assert_eq!((group.x, group.y, group.w, group.h), (10, 10, 140, 50));
+        let b = rows.iter().find(|r| r.name == "b").unwrap();
+        assert_eq!((b.x, b.y, b.parent.as_str()), (100, 40, "group"));
+        // Refusals: single, mixed parents, non-panel ungroup.
+        assert!(session
+            .apply(&op(r#"{"op":"group","names":["a"]}"#))
+            .is_err());
+        assert!(session
+            .apply(&op(r#"{"op":"group","names":["a","c"]}"#))
+            .is_err());
+        assert!(session
+            .apply(&op(r#"{"op":"ungroup","name":"a"}"#))
+            .is_err());
+        session
+            .apply(&op(r#"{"op":"ungroup","name":"group"}"#))
+            .unwrap();
+        let rows = session.preview();
+        assert!(rows.iter().all(|r| r.name != "group"));
+        let b = rows.iter().find(|r| r.name == "b").unwrap();
+        assert_eq!((b.x, b.y, b.parent.as_str()), (100, 40, ""));
+        // Undo covers ungroup.
+        session.apply(&op(r#"{"op":"undo"}"#)).unwrap();
+        assert!(session.preview().iter().any(|r| r.name == "group"));
     }
 }

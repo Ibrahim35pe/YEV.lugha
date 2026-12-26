@@ -16,10 +16,12 @@
 
 use crate::http::{Request, Response};
 use crate::json::{self, Json};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_SOURCE: usize = 256 * 1024;
@@ -30,6 +32,13 @@ const RUN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Studio {
     pub yevc: PathBuf,
+    /// Running jobs by client-supplied id (`X-Yev-Job`
+    /// header), for the stop button (batch 15): the flag
+    /// is set by POST /api/stop and polled by the process
+    /// runner, which kills the child. One thread serves
+    /// each connection, so a stop request lands while the
+    /// run request is still in flight.
+    pub jobs: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     /// When set, every /api call must present this token
     /// (`Authorization: Bearer <token>` or `X-Yev-Token`).
     pub token: Option<String>,
@@ -41,6 +50,14 @@ struct ProcResult {
     stderr: String,
     timed_out: bool,
     truncated: bool,
+    stopped: bool,
+}
+
+thread_local! {
+    /// Cancel flag of the job this connection thread is
+    /// serving, if the client sent `X-Yev-Job`.
+    static CURRENT_CANCEL: std::cell::RefCell<Option<Arc<AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 fn read_capped(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
@@ -100,11 +117,21 @@ fn run_process(
     let stdout_thread = child.stdout.take().map(read_capped);
     let stderr_thread = child.stderr.take().map(read_capped);
     let deadline = Instant::now() + timeout;
+    let cancel = CURRENT_CANCEL.with(|flag| flag.borrow().clone());
     let mut timed_out = false;
+    let mut stopped = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
+                if cancel
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::SeqCst))
+                {
+                    stopped = true;
+                    let _ = child.kill();
+                    break child.wait().ok();
+                }
                 if Instant::now() >= deadline {
                     timed_out = true;
                     let _ = child.kill();
@@ -130,6 +157,7 @@ fn run_process(
         stderr: String::from_utf8_lossy(&stderr).to_string(),
         timed_out,
         truncated: out_trunc || err_trunc,
+        stopped,
     })
 }
 
@@ -233,9 +261,9 @@ fn result_json_extra(phase: &str, result: &ProcResult, file: &Path, extra: &str)
     let stdout = clean_output(&result.stdout, file);
     let stderr = clean_output(&result.stderr, file);
     format!(
-        "{{\"ok\":{},\"phase\":{},\"exit\":{},\"timed_out\":{},\"truncated\":{},\
+        "{{\"ok\":{},\"phase\":{},\"exit\":{},\"timed_out\":{},\"truncated\":{},\"stopped\":{},\
          \"stdout\":{},\"stderr\":{},\"diagnostics\":{}{}}}\n",
-        result.exit == Some(0) && !result.timed_out,
+        result.exit == Some(0) && !result.timed_out && !result.stopped,
         json::quoted(phase),
         result
             .exit
@@ -243,6 +271,7 @@ fn result_json_extra(phase: &str, result: &ProcResult, file: &Path, extra: &str)
             .unwrap_or_else(|| "null".into()),
         result.timed_out,
         result.truncated,
+        result.stopped,
         json::quoted(&stdout),
         json::quoted(&stderr),
         diagnostics_json(&stdout, &stderr),
@@ -312,6 +341,45 @@ impl Studio {
         if let Some(refusal) = self.guard(request) {
             return refusal;
         }
+        // Stop-button job registration (batch 15): a
+        // client that sends X-Yev-Job can stop the work
+        // with POST /api/stop {"job": "<id>"} from another
+        // connection while this request runs.
+        let job_id = request
+            .header("x-yev-job")
+            .filter(|id| {
+                !id.is_empty()
+                    && id.len() <= 64
+                    && id
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            })
+            .map(|id| id.to_string());
+        let cancel = job_id.as_ref().map(|id| {
+            let flag = Arc::new(AtomicBool::new(false));
+            if let Ok(mut jobs) = self.jobs.lock() {
+                jobs.entry(id.clone()).or_insert_with(|| flag.clone());
+            }
+            // A duplicate id shares the first flag, so a
+            // stop hits the original job.
+            self.jobs
+                .lock()
+                .ok()
+                .and_then(|jobs| jobs.get(id).cloned())
+                .unwrap_or(flag)
+        });
+        CURRENT_CANCEL.with(|slot| *slot.borrow_mut() = cancel);
+        let response = self.handle_api_inner(request, segments);
+        CURRENT_CANCEL.with(|slot| *slot.borrow_mut() = None);
+        if let Some(id) = &job_id {
+            if let Ok(mut jobs) = self.jobs.lock() {
+                jobs.remove(id);
+            }
+        }
+        response
+    }
+
+    fn handle_api_inner(&self, request: &Request, segments: &[String]) -> Response {
         match (request.method.as_str(), segments.get(1).map(|s| s.as_str())) {
             ("GET" | "HEAD", Some("health")) => self.health(),
             ("POST", Some("check")) => {
@@ -387,6 +455,9 @@ impl Studio {
                     Ok(result_json("run", &run, file))
                 })
             }
+            ("POST", Some("stop")) => self.stop(request),
+            ("GET" | "HEAD", Some("jobs")) => self.jobs_list(),
+            ("POST", Some("build-plan")) => self.build_plan(request),
             ("POST", Some("design")) => self.design(request),
             ("POST", Some("designer")) => self.designer(request),
             ("POST", Some("debug")) => self.debug(request),
@@ -402,11 +473,85 @@ impl Studio {
             }
             _ => Response::error(
                 404,
-                "unknown Studio API route (GET /api/health, POST /api/check, \
+                "unknown Studio API route (GET /api/health, GET /api/jobs, POST /api/check, \
                  POST /api/format, POST /api/build, POST /api/test, POST /api/run, \
-                 POST /api/design, POST /api/designer, POST /api/packages, POST /api/preview, \
-                 POST /api/debug, POST /api/profile, POST /api/project)",
+                 POST /api/stop, POST /api/build-plan, POST /api/design, POST /api/designer, \
+                 POST /api/packages, POST /api/preview, POST /api/debug, \
+                 POST /api/profile, POST /api/project)",
             ),
+        }
+    }
+
+    /// Stop a running job by id (batch 15 stop button).
+    /// Unknown or finished ids report stopped=false
+    /// rather than an error: the program may have just
+    /// finished on its own.
+    fn stop(&self, request: &Request) -> Response {
+        let body = match std::str::from_utf8(&request.body) {
+            Ok(b) => b,
+            Err(_) => return Response::error(400, "request body is not UTF-8 JSON"),
+        };
+        let parsed = match json::parse(body) {
+            Ok(p) => p,
+            Err(e) => return Response::error(400, &format!("invalid JSON: {e}")),
+        };
+        let Some(job) = parsed.get("job").and_then(Json::as_str) else {
+            return Response::error(400, "stop needs {\"job\": \"<id>\"}");
+        };
+        let stopped = self
+            .jobs
+            .lock()
+            .ok()
+            .and_then(|jobs| jobs.get(job).cloned())
+            .map(|flag| {
+                flag.store(true, Ordering::SeqCst);
+                true
+            })
+            .unwrap_or(false);
+        Response::json(
+            200,
+            format!(
+                "{{\"ok\":true,\"stopped\":{},\"job\":{}}}\n",
+                stopped,
+                json::quoted(job)
+            ),
+        )
+    }
+
+    fn jobs_list(&self) -> Response {
+        let mut ids: Vec<String> = self
+            .jobs
+            .lock()
+            .map(|jobs| jobs.keys().cloned().collect())
+            .unwrap_or_default();
+        ids.sort();
+        let items = ids
+            .iter()
+            .map(|id| json::quoted(id))
+            .collect::<Vec<_>>()
+            .join(",");
+        Response::json(200, format!("{{\"ok\":true,\"jobs\":[{}]}}\n", items))
+    }
+
+    /// Signing/build decision layer (batch 15): decide
+    /// artifact, signing mode, steps and blockers from
+    /// what signing material is present. Runs nothing
+    /// and refuses secret fields (see build_plan.rs).
+    fn build_plan(&self, request: &Request) -> Response {
+        let body = match std::str::from_utf8(&request.body) {
+            Ok(b) => b,
+            Err(_) => return Response::error(400, "request body is not UTF-8 JSON"),
+        };
+        if body.len() > MAX_SOURCE {
+            return Response::error(413, "build plan request is too large");
+        }
+        let parsed = match json::parse(body) {
+            Ok(p) => p,
+            Err(e) => return Response::error(400, &format!("invalid JSON: {e}")),
+        };
+        match crate::build_plan::decide(&parsed) {
+            Ok(plan) => Response::json(200, plan),
+            Err(e) => Response::error(400, &e),
         }
     }
 
@@ -827,7 +972,11 @@ struct PackageRow {
     source: String,
     license: String,
     checksum: String,
+    signer: String,
+    /// direct | dev | target | transitive | member
+    kind: String,
     direct: bool,
+    locked: bool,
 }
 
 fn toml_string_value(raw: &str) -> String {
@@ -854,18 +1003,43 @@ fn toml_field(text: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Package table for the Studio viewer (closure15 decision):
+/// the lockfile side parses the real `yev.lock` v2 format
+/// `yevc` writes (`dependency = "name version hash"`,
+/// `dependency-sha256` / `dependency-signer` pins keyed by
+/// name or `name@version` when a name resolves at several
+/// versions, workspace `member = "name version"` lines) —
+/// before this it only understood `[[package]]` blocks, a
+/// format yevc never writes, so a real lockfile showed zero
+/// packages. `[[package]]` blocks are still accepted.
+/// Manifest rows are requirements ([dependencies],
+/// [dev-dependencies], [target.*.dependencies]); when a
+/// lockfile is supplied the resolved lock rows are the
+/// table (one row per name+version, so multi-version graphs
+/// stay visible), annotated with the manifest kind, plus
+/// any manifest requirement the lock does not cover
+/// (`locked:false`). Nothing is fetched or verified here;
+/// integrity checking stays with `yevc build`/`doctor`.
 fn packages_json(manifest: &str, lock: &str) -> String {
-    let mut rows: Vec<PackageRow> = Vec::new();
-    // Manifest [dependencies]: name = "version" or
-    // name = { version = "...", license = "..." }.
-    let mut in_deps = false;
+    let mut manifest_rows: Vec<PackageRow> = Vec::new();
+    let mut section_kind = "";
     for line in manifest.lines() {
         let line = line.trim();
         if line.starts_with('[') {
-            in_deps = line == "[dependencies]";
+            section_kind = if line == "[dependencies]" {
+                "direct"
+            } else if line == "[dev-dependencies]" {
+                "dev"
+            } else if line.starts_with("[target.") && line.ends_with(".dependencies]") {
+                "target"
+            } else if line.starts_with("[target.") && line.ends_with(".dev-dependencies]") {
+                "target"
+            } else {
+                ""
+            };
             continue;
         }
-        if !in_deps || line.is_empty() || line.starts_with('#') {
+        if section_kind.is_empty() || line.is_empty() || line.starts_with('#') {
             continue;
         }
         if let Some((name, value)) = line.split_once('=') {
@@ -874,32 +1048,27 @@ fn packages_json(manifest: &str, lock: &str) -> String {
                 continue;
             }
             let version = toml_field(value, "version").unwrap_or_else(|| toml_string_value(value));
-            rows.push(PackageRow {
+            manifest_rows.push(PackageRow {
                 name,
                 version,
-                source: toml_field(value, "source").unwrap_or_default(),
+                source: toml_field(value, "source")
+                    .or_else(|| toml_field(value, "path"))
+                    .unwrap_or_default(),
                 license: toml_field(value, "license").unwrap_or_default(),
-                checksum: String::new(),
-                direct: true,
+                kind: section_kind.to_string(),
+                direct: section_kind == "direct",
+                ..Default::default()
             });
         }
     }
-    // Lockfile [[package]] blocks merge over manifest rows.
+
+    // Lockfile rows: real v2 lines plus [[package]] compat.
+    let mut lock_rows: Vec<PackageRow> = Vec::new();
+    let mut diagnostics: Vec<String> = Vec::new();
     let mut current: Option<PackageRow> = None;
     let flush = |current: &mut Option<PackageRow>, rows: &mut Vec<PackageRow>| {
         if let Some(row) = current.take() {
-            if let Some(existing) = rows.iter_mut().find(|r| r.name == row.name) {
-                if !row.version.is_empty() {
-                    existing.version = row.version;
-                }
-                if !row.source.is_empty() {
-                    existing.source = row.source;
-                }
-                if !row.license.is_empty() {
-                    existing.license = row.license;
-                }
-                existing.checksum = row.checksum;
-            } else {
+            if !row.name.is_empty() {
                 rows.push(row);
             }
         }
@@ -907,46 +1076,144 @@ fn packages_json(manifest: &str, lock: &str) -> String {
     for line in lock.lines() {
         let line = line.trim();
         if line == "[[package]]" {
-            flush(&mut current, &mut rows);
-            current = Some(PackageRow::default());
+            flush(&mut current, &mut lock_rows);
+            current = Some(PackageRow {
+                kind: "transitive".to_string(),
+                locked: true,
+                ..Default::default()
+            });
             continue;
         }
         if line.starts_with('[') {
-            flush(&mut current, &mut rows);
+            flush(&mut current, &mut lock_rows);
             continue;
         }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = toml_string_value(value);
         if let Some(row) = current.as_mut() {
-            if let Some((key, value)) = line.split_once('=') {
-                match key.trim() {
-                    "name" => row.name = toml_string_value(value),
-                    "version" => row.version = toml_string_value(value),
-                    "source" => row.source = toml_string_value(value),
-                    "license" => row.license = toml_string_value(value),
-                    "checksum" | "sha256" => row.checksum = toml_string_value(value),
-                    _ => {}
+            match key {
+                "name" => row.name = value,
+                "version" => row.version = value,
+                "source" => row.source = value,
+                "license" => row.license = value,
+                "checksum" | "sha256" => row.checksum = value,
+                "signer" => row.signer = value,
+                _ => {}
+            }
+            continue;
+        }
+        match key {
+            "lock-version" if value != "2" && value != "1" => {
+                diagnostics.push(format!("unsupported lock-version {value}"));
+            }
+            "member" => {
+                let mut parts = value.split_whitespace();
+                if let (Some(name), Some(version)) = (parts.next(), parts.next()) {
+                    lock_rows.push(PackageRow {
+                        name: name.to_string(),
+                        version: version.to_string(),
+                        kind: "member".to_string(),
+                        locked: true,
+                        ..Default::default()
+                    });
                 }
+            }
+            "dependency" => {
+                let mut parts = value.split_whitespace();
+                if let (Some(name), Some(version)) = (parts.next(), parts.next()) {
+                    lock_rows.push(PackageRow {
+                        name: name.to_string(),
+                        version: version.to_string(),
+                        kind: "transitive".to_string(),
+                        locked: true,
+                        ..Default::default()
+                    });
+                } else {
+                    diagnostics.push(format!("malformed dependency pin: {value}"));
+                }
+            }
+            "dependency-sha256" | "dependency-signer" => {
+                let mut parts = value.splitn(2, char::is_whitespace);
+                if let (Some(pin_key), Some(pin_value)) = (parts.next(), parts.next()) {
+                    let pin_value = pin_value.trim().to_string();
+                    // Pin key is `name`, or `name@version`
+                    // when the name resolves at several
+                    // versions; a bare name pin applies to
+                    // the (single) row of that name.
+                    let (pin_name, pin_version) = match pin_key.rsplit_once('@') {
+                        Some((n, v)) if !v.is_empty() => (n, Some(v)),
+                        _ => (pin_key, None),
+                    };
+                    for row in lock_rows.iter_mut().filter(|r| {
+                        r.name == pin_name && pin_version.is_none_or(|v| v == r.version)
+                    }) {
+                        if key == "dependency-sha256" {
+                            row.checksum = pin_value.clone();
+                        } else {
+                            row.signer = pin_value.clone();
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    flush(&mut current, &mut lock_rows);
+    if !lock.trim().is_empty() && lock_rows.is_empty() {
+        diagnostics.push("no packages parsed from lockfile text".to_string());
+    }
+
+    let mut rows: Vec<PackageRow> = Vec::new();
+    if lock_rows.is_empty() {
+        rows = manifest_rows;
+    } else {
+        for mut row in lock_rows {
+            if let Some(req) = manifest_rows.iter().find(|r| r.name == row.name) {
+                row.kind = req.kind.clone();
+                row.direct = req.direct;
+                if row.license.is_empty() {
+                    row.license = req.license.clone();
+                }
+                if row.source.is_empty() {
+                    row.source = req.source.clone();
+                }
+            }
+            rows.push(row);
+        }
+        // Requirements the lock does not cover stay visible,
+        // marked unlocked, instead of silently vanishing.
+        for req in manifest_rows {
+            if !rows.iter().any(|r| r.name == req.name) {
+                rows.push(req);
             }
         }
     }
-    flush(&mut current, &mut rows);
-    rows.sort_by(|a, b| a.name.cmp(&b.name));
+    rows.sort_by(|a, b| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
     let items: Vec<String> = rows
         .iter()
         .map(|r| {
             format!(
-                "{{\"name\":{},\"version\":{},\"source\":{},\"license\":{},\"checksum\":{},\"direct\":{}}}",
+                "{{\"name\":{},\"version\":{},\"source\":{},\"license\":{},\"checksum\":{},\"signer\":{},\"kind\":{},\"direct\":{},\"locked\":{}}}",
                 json::quoted(&r.name),
                 json::quoted(&r.version),
                 json::quoted(&r.source),
                 json::quoted(&r.license),
                 json::quoted(&r.checksum),
-                r.direct
+                json::quoted(&r.signer),
+                json::quoted(&r.kind),
+                r.direct,
+                r.locked
             )
         })
         .collect();
+    let diags: Vec<String> = diagnostics.iter().map(|d| json::quoted(d)).collect();
     format!(
-        "{{\"ok\":true,\"phase\":\"packages\",\"packages\":[{}],\"diagnostics\":[]}}\n",
-        items.join(",")
+        "{{\"ok\":true,\"phase\":\"packages\",\"packages\":[{}],\"diagnostics\":[{}]}}\n",
+        items.join(","),
+        diags.join(",")
     )
 }
 
@@ -1084,6 +1351,45 @@ mod tests {
         assert!(json.contains("\"code\":\"E102\""), "{json}");
         assert!(json.contains("\"severity\":\"warning\""), "{json}");
         assert_eq!(json.matches("\"file\"").count(), 2, "{json}");
+    }
+
+    #[test]
+    fn packages_parse_real_lockfile_v2() {
+        // Closure15: a real yev.lock (multi-version name,
+        // sha256/signer pins keyed name@version, workspace
+        // member) plus manifest kinds. Before this the
+        // viewer only understood [[package]] blocks and a
+        // real lockfile showed zero packages.
+        let manifest = "[package]\nname = \"app\"\n\n[dependencies]\n\
+                        core = \"^1.0.0\"\n\n[dev-dependencies]\n\
+                        testkit = \"^2.0.0\"\n";
+        let lock = "# yev.lock - generated by yevc\nlock-version = \"2\"\n\
+                    name = \"app\"\nversion = \"0.1.0\"\n\
+                    member = \"app 0.1.0\"\n\
+                    dependency = \"core 1.2.0 aaaa\"\n\
+                    dependency-sha256 = \"core@1.2.0 deadbeefcafe\"\n\
+                    dependency-signer = \"core@1.2.0 signerkey\"\n\
+                    dependency = \"core 2.0.0 bbbb\"\n\
+                    dependency-sha256 = \"core@2.0.0 feedface\"\n\
+                    dependency = \"util 0.3.0 cccc\"\n\
+                    dependency-sha256 = \"util 0123456789\"\n";
+        let json = packages_json(manifest, lock);
+        assert_eq!(json.matches("\"name\":").count(), 5, "{json}");
+        assert!(json.contains("\"version\":\"1.2.0\""), "{json}");
+        assert!(json.contains("\"version\":\"2.0.0\""), "{json}");
+        assert!(json.contains("\"checksum\":\"deadbeefcafe\""), "{json}");
+        assert!(json.contains("\"checksum\":\"feedface\""), "{json}");
+        assert!(json.contains("\"signer\":\"signerkey\""), "{json}");
+        assert!(json.contains("\"kind\":\"direct\""), "{json}");
+        assert!(json.contains("\"kind\":\"transitive\""), "{json}");
+        assert!(json.contains("\"kind\":\"member\""), "{json}");
+        // testkit is required but not locked: visible, unlocked.
+        assert!(json.contains("\"name\":\"testkit\""), "{json}");
+        assert!(json.contains("\"kind\":\"dev\""), "{json}");
+        assert!(json.contains("\"locked\":false"), "{json}");
+        // Garbage lock text is a diagnostic, not silent zero.
+        let bad = packages_json("", "hello\n");
+        assert!(bad.contains("no packages parsed"), "{bad}");
     }
 
     #[test]

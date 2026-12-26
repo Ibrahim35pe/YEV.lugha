@@ -90,7 +90,43 @@
   <button id="btn-debug" title="المصحح: نقاط توقف وأوامر تصحيح (yevc debug)">مصحح</button>
   <button id="btn-profile" title="الأداء: عدّادات استدعاء وأزمنة (yevc profile)">أداء</button>
   <button id="btn-run" class="primary" title="بناء وتشغيل (Ctrl+Enter)">▶ تشغيل</button>
+  <button id="btn-stop" title="إيقاف البرنامج الجاري" disabled>■ إيقاف</button>
+  <button id="btn-build-plan" title="خطة البناء والتوقيع لأندرويد/iOS/سطح المكتب">خطة بناء/توقيع</button>
 </header>
+<section id="build-plan" hidden aria-label="خطة البناء والتوقيع">
+  <strong>خطة بناء/توقيع</strong>
+  <label>المنصة
+    <select id="bp-platform">
+      <option value="android">Android</option>
+      <option value="ios">iOS</option>
+      <option value="desktop">سطح مكتب</option>
+    </select></label>
+  <label>الملف
+    <select id="bp-profile">
+      <option value="debug">debug</option>
+      <option value="release">release</option>
+    </select></label>
+  <label>الناتج
+    <select id="bp-artifact">
+      <option value="">تلقائي</option>
+      <option value="apk">APK</option>
+      <option value="aab">AAB</option>
+      <option value="ipa">IPA</option>
+      <option value="app">APP</option>
+      <option value="binary">binary</option>
+    </select></label>
+  <label><input type="checkbox" id="bp-sdk"> SDK موجود</label>
+  <label><input type="checkbox" id="bp-ndk"> NDK موجود</label>
+  <label><input type="checkbox" id="bp-bundletool"> bundletool موجود</label>
+  <label><input type="checkbox" id="bp-xcode"> Xcode موجود</label>
+  <label><input type="checkbox" id="bp-keystore"> keystore إصدار موجود</label>
+  <label><input type="checkbox" id="bp-alias"> alias موجود</label>
+  <label><input type="checkbox" id="bp-team"> فريق Apple موجود</label>
+  <label><input type="checkbox" id="bp-cert"> شهادة توقيع موجودة</label>
+  <label><input type="checkbox" id="bp-prov"> provisioning موجود</label>
+  <button id="bp-decide" class="primary">قرّر الخطة</button>
+  <span>لا تُدخل أي كلمة سر أو مفتاح — فقط هل المادة موجودة أم لا.</span>
+</section>
 <section id="designer" hidden aria-label="المصمم المرئي">
   <div id="designer-bar">
     <strong>المصمم المرئي</strong>
@@ -103,6 +139,11 @@
     <button data-add="progress">تقدم</button>
     <button data-add="textfield">حقل نص</button>
     <button id="designer-delete">حذف المحدد</button>
+    <button id="designer-duplicate" title="نسخ المحدد">نسخ</button>
+    <button id="designer-align-left" title="محاذاة الإخوة لليسار">محاذاة يسار</button>
+    <button id="designer-align-top" title="محاذاة الإخوة للأعلى">محاذاة أعلى</button>
+    <button id="designer-group" title="تجميع الإخوة في لوحة">تجميع</button>
+    <button id="designer-ungroup" title="فك تجميع اللوحة المحددة">فك تجميع</button>
     <button id="designer-undo" title="تراجع">تراجع</button>
     <button id="designer-redo" title="إعادة">إعادة</button>
     <button id="designer-save" title="حفظ التصميم JSON">حفظ التصميم</button>
@@ -445,18 +486,26 @@ function authHeaders() {
   } catch (err) { /* ignore */ }
   return headers;
 }
+let currentJob = null;
 async function callApi(path, payload) {
   buttons.forEach(b => b.disabled = true);
+  currentJob = "job-" + Date.now() + "-" +
+    Math.floor(Math.random() * 1000000);
+  document.getElementById("btn-stop").disabled = false;
   try {
+    const headers = authHeaders();
+    headers["X-Yev-Job"] = currentJob;
     let response = await fetch(path, {
-      method: "POST", headers: authHeaders(), body: JSON.stringify(payload)
+      method: "POST", headers: headers, body: JSON.stringify(payload)
     });
     if (response.status === 401) {
       const token = prompt("الخادم يطلب رمز الوصول (token):");
       if (token) {
         try { localStorage.setItem("yev-studio-token", token); } catch (err) { /* ignore */ }
+        const retryHeaders = authHeaders();
+        retryHeaders["X-Yev-Job"] = currentJob;
         response = await fetch(path, {
-          method: "POST", headers: authHeaders(), body: JSON.stringify(payload)
+          method: "POST", headers: retryHeaders, body: JSON.stringify(payload)
         });
       }
     }
@@ -465,10 +514,25 @@ async function callApi(path, payload) {
     return data;
   } finally {
     buttons.forEach(b => b.disabled = false);
+    document.getElementById("btn-stop").disabled = true;
+    currentJob = null;
   }
 }
+async function stopCurrent() {
+  if (!currentJob) return;
+  try {
+    await fetch("/api/stop", {
+      method: "POST", headers: authHeaders(),
+      body: JSON.stringify({ job: currentJob })
+    });
+    setStatus("جارٍ الإيقاف…", "");
+  } catch (err) { /* the run request reports the outcome */ }
+}
+document.getElementById("btn-stop")
+  .addEventListener("click", stopCurrent);
 
 function describe(data, verb) {
+  if (data.stopped) return verb + ": تم إيقافه بزر الإيقاف";
   if (data.timed_out) return verb + ": تجاوز المهلة وتم إيقافه";
   if (data.ok) return verb + ": نجح (exit 0)" + (data.truncated ? " — الخرج مقصوص" : "");
   return verb + ": فشل في مرحلة " + data.phase + " (exit " + data.exit + ")";
@@ -543,6 +607,49 @@ async function format() {
 }
 
 document.getElementById("btn-run").addEventListener("click", run);
+document.getElementById("btn-build-plan")
+  .addEventListener("click", () => {
+    const panel = document.getElementById("build-plan");
+    panel.hidden = !panel.hidden;
+  });
+document.getElementById("bp-decide")
+  .addEventListener("click", async () => {
+    const artifact = document.getElementById("bp-artifact").value;
+    const payload = {
+      platform: document.getElementById("bp-platform").value,
+      profile: document.getElementById("bp-profile").value,
+      host_os: navigator.platform.toLowerCase().includes("mac")
+        ? "macos" : "linux",
+      sdk_present: document.getElementById("bp-sdk").checked,
+      ndk_present: document.getElementById("bp-ndk").checked,
+      bundletool_present:
+        document.getElementById("bp-bundletool").checked,
+      xcode_present: document.getElementById("bp-xcode").checked,
+      signing: {
+        mode: "auto",
+        keystore_present:
+          document.getElementById("bp-keystore").checked,
+        alias_present: document.getElementById("bp-alias").checked,
+        team_present: document.getElementById("bp-team").checked,
+        certificate_present:
+          document.getElementById("bp-cert").checked,
+        provisioning_present:
+          document.getElementById("bp-prov").checked
+      }
+    };
+    if (artifact) payload.artifact = artifact;
+    try {
+      const data = await callApi("/api/build-plan", payload);
+      showOutput(JSON.stringify(data, null, 2), "");
+      showDiagnostics([]);
+      setStatus(data.ready ? "الخطة جاهزة للبناء"
+        : "الخطة فيها عوائق — انظر blockers",
+        data.ready ? "ok" : "err");
+    } catch (err) {
+      showOutput("", String(err));
+      setStatus("خطأ في طلب الخطة", "err");
+    }
+  });
 document.getElementById("btn-check").addEventListener("click", check);
 document.getElementById("btn-build").addEventListener("click", build);
 document.getElementById("btn-test").addEventListener("click", test);
@@ -580,14 +687,21 @@ async function packages() {
   setStatus("جارٍ قراءة الحزم…", "");
   try {
     const text = editor.value;
-    const payload = text.includes("[[package]]")
-      ? { lock: text } : { manifest: text };
+    // Real yev.lock v2 (lock-version / dependency pins), or
+    // [[package]] blocks; anything else is a yev.toml manifest.
+    const isLock = /lock-version\s*=/.test(text) ||
+      /^\s*dependency\s*=/m.test(text) || text.includes("[[package]]");
+    const payload = isLock ? { lock: text } : { manifest: text };
     const data = await callApi("/api/packages", payload);
     const lines = data.packages.map(p =>
       p.name + " " + p.version +
       (p.license ? " [" + p.license + "]" : "") +
       (p.source ? " @ " + p.source : "") +
-      (p.direct ? "" : " (transitive)"));
+      (p.checksum ? " sha256:" + p.checksum.slice(0, 12) + "…" : "") +
+      (p.signer ? " signed" : "") +
+      (p.kind && p.kind !== "direct" ? " (" + p.kind + ")" : "") +
+      (p.locked ? "" : " (unlocked)"));
+    for (const d of data.diagnostics || []) lines.push("! " + d);
     showOutput(lines.join("\n") || "(no packages)", "");
     setStatus("الحزم: " + data.packages.length, "ok");
   } catch (err) {
@@ -720,7 +834,9 @@ fetch("/api/health", { headers: authHeaders() }).then(r => r.json()).then(data =
 // owns the tree, undo/redo history, save/load shape, and
 // the live-preview flattening (absolute coordinates
 // through panel parents). Adding a widget while a panel
-// is selected nests it inside that panel.
+// is selected nests it inside that panel; dragging a
+// widget onto a panel reparents it there (closure16),
+// and dragging it off every panel unparents it.
 let designSession = null;
 let designWidgets = [];
 let designPreview = [];
@@ -774,12 +890,51 @@ function renderDesign() {
         ev.stopPropagation();
         designSelected = w.name; syncDesignProps(); renderDesign();
         const dx = ev.clientX - w.x, dy = ev.clientY - w.y;
+        const startClientX = ev.clientX, startClientY = ev.clientY;
+        const startPreview = designPreview.find(r => r.name === w.name);
         let moved = false;
         const move = e2 => { moved = true;
           w.x = Math.max(0, e2.clientX - dx); w.y = Math.max(0, e2.clientY - dy);
           syncDesignProps(); renderDesign(); };
-        const up = () => { removeEventListener("pointermove", move); removeEventListener("pointerup", up);
-          if (moved) designOp({ op: "set", name: w.name, props: { x: w.x, y: w.y } }); };
+        const up = async e2 => { removeEventListener("pointermove", move); removeEventListener("pointerup", up);
+          if (!moved) return;
+          // Closure16 drag reparenting: hit-test the drop
+          // point against the preview's absolute panel
+          // rects (deepest panel wins; the dragged widget
+          // and its descendants are excluded, so a panel
+          // can never be dropped into itself). Dropping
+          // off every panel unparents to the root.
+          const rect = designCanvas.getBoundingClientRect();
+          const dropX = e2.clientX - rect.left;
+          const dropY = e2.clientY - rect.top;
+          const excluded = new Set([w.name]);
+          let grew = true;
+          while (grew) { grew = false;
+            for (const r of designPreview) {
+              if (r.parent && excluded.has(r.parent) && !excluded.has(r.name)) {
+                excluded.add(r.name); grew = true; } } }
+          let target = null;
+          for (const r of designPreview) {
+            if (r.kind !== "panel" || excluded.has(r.name)) continue;
+            if (dropX >= r.x && dropX < r.x + r.w
+                && dropY >= r.y && dropY < r.y + r.h
+                && (!target || r.depth >= target.depth)) target = r;
+          }
+          const currentParent = parentOfDesignWidget(designWidgets, w.name, "") || "";
+          const newParent = target ? target.name : "";
+          if (newParent !== currentParent && startPreview) {
+            const absX = Math.max(0, startPreview.x + (e2.clientX - startClientX));
+            const absY = Math.max(0, startPreview.y + (e2.clientY - startClientY));
+            const relX = Math.max(0, absX - (target ? target.x : 0));
+            const relY = Math.max(0, absY - (target ? target.y : 0));
+            const data = await designOp({ op: "reparent", name: w.name,
+              parent: newParent || null });
+            if (data) await designOp({ op: "set", name: w.name,
+              props: { x: relX, y: relY } });
+            syncDesignProps(); renderDesign();
+          } else {
+            designOp({ op: "set", name: w.name, props: { x: w.x, y: w.y } });
+          } };
         addEventListener("pointermove", move); addEventListener("pointerup", up);
       });
       host.appendChild(el);
@@ -850,6 +1005,39 @@ document.getElementById("designer-delete").addEventListener("click", async () =>
   if (designSelected) {
     const data = await designOp({ op: "delete", name: designSelected });
     if (data) { designSelected = ""; renderDesign(); }
+  }
+});
+document.getElementById("designer-duplicate").addEventListener("click", async () => {
+  if (designSelected) {
+    const data = await designOp({ op: "duplicate", name: designSelected });
+    if (data) { syncDesignProps(); renderDesign(); }
+  }
+});
+// Align the selected widget with its siblings (same
+// parent; the server refuses mixed parents).
+async function alignSiblings(edge) {
+  if (!designSelected) return;
+  const parent = parentOfDesignWidget(designWidgets, designSelected, "") || "";
+  const names = designPreview.filter(r => r.parent === parent).map(r => r.name);
+  if (names.length < 2) return;
+  const data = await designOp({ op: "align", names, edge });
+  if (data) { syncDesignProps(); renderDesign(); }
+}
+document.getElementById("designer-align-left").addEventListener("click", () => alignSiblings("left"));
+document.getElementById("designer-align-top").addEventListener("click", () => alignSiblings("top"));
+// Group the selected widget with its siblings into a
+// panel; ungroup the selected panel back into its
+// parent (the server refuses mixed parents / non-panels).
+document.getElementById("designer-group").addEventListener("click", async () => {
+  if (!designSelected) return;
+  const parent = parentOfDesignWidget(designWidgets, designSelected, "") || "";
+  const names = designPreview.filter(r => r.parent === parent).map(r => r.name);
+  if (names.length < 2) return;
+  if (await designOp({ op: "group", names })) { syncDesignProps(); renderDesign(); }
+});
+document.getElementById("designer-ungroup").addEventListener("click", async () => {
+  if (designSelected) {
+    if (await designOp({ op: "ungroup", name: designSelected })) { syncDesignProps(); renderDesign(); }
   }
 });
 document.getElementById("designer-undo").addEventListener("click", async () => {
