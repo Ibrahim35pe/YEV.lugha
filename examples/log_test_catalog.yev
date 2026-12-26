@@ -1,0 +1,123 @@
+// yev.log + yev.test (spec 20.15) as an outside developer
+// would use them: a small Arabic store order service that
+// logs with automatic secret redaction, counts metrics,
+// traces a request, and then tests itself with the catalog
+// test surface (suite/test/assertions/property/fuzz/mock/
+// fake/fixture/snapshot/benchmark).
+//
+// Run: yevc run examples/log_test_catalog.yev
+// The snapshot lives in examples/snapshots/; refresh it
+// deliberately with YEV_UPDATE_SNAPSHOTS=1.
+
+import "../std/log.yev";
+
+import "../std/test.yev";
+
+struct Order {
+    id: Int,
+    item: String,
+    quantity: Int,
+    unit_price: Int,
+}
+
+fn order_total(order: &Order) -> Int {
+    return order.quantity * order.unit_price;
+}
+
+fn order_summary(order: &Order) -> String {
+    return "طلب #" + to_string(order.id) + ": " + order.item + " x" + to_string(order.quantity) + " = " + to_string(order_total(order)) + " جنيه";
+}
+
+// A fallible operation for assertThrows: quantity must be
+// positive, price must not be negative.
+fn validate_order(order: &Order) -> Result<Int, String> {
+    if order.quantity <= 0 {
+        return Result::Err("quantity must be positive");
+    }
+    if order.unit_price < 0 {
+        return Result::Err("price must not be negative");
+    }
+    return Result::Ok(order_total(order));
+}
+
+fn main() -> Int {
+    // ---- yev.log in the service ----
+    var logger = Logger::buffered(&"store", LOG_DEBUG, 256);
+    logger.add_context(&"service", &"متجر فازي");
+    var metrics = Metrics::new();
+    var trace = Trace::new();
+    let root = trace.start(&"checkout");
+    let order = Order { id: 1, item: "تمر سكري", quantity: 3, unit_price: 120 };
+    // The token in the message and the password field are
+    // redacted automatically; neither reaches the buffer.
+    logger.info_fields(&"checkout started token=live-token-123", &["order_id", "password"], &[to_string(order.id), "hunter2"]);
+    metrics.counter_inc(&"orders_total");
+    metrics.gauge(&"queue_depth", 1);
+    metrics.histogram(&"checkout_ms", 42);
+    let db_span = trace.span(&"db.insert");
+    trace.set_attr(db_span, &"table", &"orders");
+    trace.end(db_span);
+    logger.info(&order_summary(&order));
+    trace.end(root);
+    println(logger.dump());
+    print(metrics.prometheus());
+    print(trace.render());
+    println("trace_id=" + trace.trace_id());
+
+    // ---- yev.test over the same code ----
+    let report = suite_seeded(&"store-orders", 42, |ctx: &mut TestContext| -> Unit {
+        ctx.snapshot_dir = "examples/snapshots";
+        test(ctx, &"total", |c: &mut TestContext| -> Unit {
+            let o = Order { id: 2, item: "عسل", quantity: 2, unit_price: 250 };
+            assertEqualInt(c, order_total(&o), 500);
+            assertTrue(c, order_total(&o) > 0);
+            assertContains(c, &order_summary(&o), &"عسل");
+        });
+        test(ctx, &"validation", |c: &mut TestContext| -> Unit {
+            let bad = Order { id: 3, item: "x", quantity: 0, unit_price: 10 };
+            assertThrows(c, || -> Result<Int, String> {
+                return validate_order(&bad);
+            });
+            let good = Order { id: 4, item: "x", quantity: 1, unit_price: 10 };
+            match assertOk(c, || -> Result<Int, String> {
+                return validate_order(&good);
+            }) {
+                Some(total) => {
+                    assertEqualInt(c, total, 10);
+                },
+                None => {
+                    assertTrue(c, false);
+                },
+            };
+        });
+        test(ctx, &"snapshot", |c: &mut TestContext| -> Unit {
+            let o = Order { id: 1, item: "تمر سكري", quantity: 3, unit_price: 120 };
+            assertSnapshot(c, &"order-summary", &(order_summary(&o) + "\n"));
+        });
+        test(ctx, &"doubles", |c: &mut TestContext| -> Unit {
+            var clock = mock_named::<Int>(&"clock");
+            mock_expect(&mut clock, 1000);
+            assertEqualInt(c, mock_call(&mut clock, &"now"), 1000);
+            mock_verify(c, &clock, 1);
+            var store = fake_named::<String>(&"orders");
+            fake_put(&mut store, &"1", "تمر سكري");
+            assertTrue(c, fake_contains(&store, &"1"));
+            assertEqualInt(c, fake_len(&store), 1);
+        });
+        propertyTestInt(ctx, &"total-nonnegative", 0, 1000, |q: Int| -> Bool {
+            let o = Order { id: 9, item: "x", quantity: q, unit_price: 7 };
+            return order_total(&o) >= 0;
+        });
+        var corpus: List<String> = ["طلب", "{\"id\":1}"];
+        fuzz(ctx, &"summary-input", &corpus, 200, |s: &String| -> Bool {
+            return s.len() < 100000;
+        });
+    });
+    println(report.text);
+    let bench = benchmark(&"order_total", || -> Int {
+        let o = Order { id: 1, item: "x", quantity: 3, unit_price: 120 };
+        return order_total(&o);
+    });
+    println(benchmark_report(&bench));
+    return report.exit_code();
+}

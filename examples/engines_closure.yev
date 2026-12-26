@@ -1,0 +1,75 @@
+// Outside-developer trial: an Arabic store app using the
+// Navigation, Resource, Accessibility, Observability and
+// Compiler/Runtime decision layers together.
+import "../std/navigation.yev";
+
+import "../std/resource.yev";
+
+import "../std/accessibility.yev";
+
+import "../std/observability.yev";
+
+import "../std/compiler_runtime.yev";
+
+fn main() -> Int {
+    // Navigation: routes, a verified deep link, checkout flow.
+    var nav = nav_new();
+    nav_add_route(&mut nav, &"/home", &"home");
+    nav_add_route(&mut nav, &"/product/:id", &"product");
+    nav_add_route(&mut nav, &"/checkout", &"checkout");
+    let trust = nav_link_trust(&"https://shop.example.com/product/42?token=abc", &["example.com"], true);
+    println(trust);
+    nav_push(&mut nav, &"/home");
+    nav_push(&mut nav, &"/product/42?token=abc");
+    println(nav_current_name(&nav));
+    println(nav_current_url_safe(&nav));
+    var flow = nav_flow_new(&["cart", "address", "payment", "confirm"], &[false, false, false, true]);
+    nav_flow_set_valid(&mut flow, 0, true, &"2 items");
+    nav_flow_next(&mut flow);
+    nav_flow_set_valid(&mut flow, 1, true, &"Cairo");
+    nav_flow_next(&mut flow);
+    println(nav_flow_progress_milli(&flow));
+    println(nav_flow_next(&mut flow));
+
+    // Resource: density/locale variant, cache, budget.
+    var bundle = resource_new();
+    resource_add_binary(&mut bundle, &"logo.png", &"base");
+    resource_add_binary(&mut bundle, &"logo@2x.png", &"retina");
+    resource_add_binary(&mut bundle, &"logo.ar@2x.png", &"arabic");
+    println(resource_select_variant(&bundle, &"logo.png", 2000, false, &"ar-EG"));
+    var cache = resource_cache_new(1024);
+    resource_cache_put(&mut cache, &"logo.ar@2x.png", 300, false);
+    println(resource_cache_get(&mut cache, &"logo.ar@2x.png"));
+    let verdict = resource_budget_evaluate(900, 1000, 600, 3);
+    println(verdict.level);
+    println(verdict.remedy);
+
+    // Accessibility: secure field, error, voice control.
+    var tree = a11y_new();
+    let pw = a11y_add(&mut tree, 0 - 1, A11Y_ROLE_TEXTFIELD, &"كلمة المرور");
+    a11y_set_value(&mut tree, pw, &"hunter2");
+    let buy = a11y_add(&mut tree, 0 - 1, A11Y_ROLE_BUTTON, &"اشتري الآن");
+    var sem = a11y_semantics_new();
+    a11y_set_secure(&mut sem, pw, true);
+    a11y_set_required(&mut sem, pw, true);
+    println(a11y_describe_semantic(&tree, &sem, pw));
+    println(a11y_voice_matches(&tree, &"اشتري").len());
+    println(buy);
+
+    // Observability: crash grouping + consent-gated sending.
+    var groups = obs_crash_groups_new();
+    let fp1 = obs_crash_fingerprint(&"index 42 out of range", &["store.checkout:10"]);
+    let fp2 = obs_crash_fingerprint(&"index 7 out of range", &["store.checkout:99"]);
+    println(fp1 == fp2);
+    obs_crash_record(&mut groups, &fp1, 1000);
+    println(obs_crash_record(&mut groups, &fp2, 2000));
+    var policy = obs_send_policy_new(false, true, 10);
+    println(obs_send_decision(&policy, 3000));
+
+    // Compiler/Runtime policy: profile, opt plan, schedule.
+    println(crt_profile_name(CRT_PROFILE_RELEASE));
+    println(crt_opt_plan(CRT_PROFILE_RELEASE, true, true, true, false, false).len());
+    println(crt_env_for_target(&"android", false));
+    println(crt_macro_decision(true, false, 10, 100, 0));
+    return 0;
+}

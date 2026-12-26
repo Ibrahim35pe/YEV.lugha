@@ -1,0 +1,130 @@
+// Outside-developer trial for yev.concurrent (spec 20.10):
+// an order pipeline built only from the catalogued surface.
+//
+//   yevc run examples/concurrent.yev
+//
+// Orders flow through a rendezvous channel to a pricing actor;
+// a task group prices a batch in parallel; a mutex-guarded
+// ledger and an atomic counter track the totals; a stream
+// summarises the day; a timeout guards a slow lookup.
+
+import "../std/concurrent.yev";
+
+actor Pricer {
+    priced: Int,
+    fn price(self: &mut Self, amount: Int) -> Int {
+        self.priced += 1;
+        return amount * 2;
+    }
+    fn count(self: &Self) -> Int {
+        return self.priced;
+    }
+}
+
+fn main() -> Int {
+    // Rendezvous channel: each send waits for the receiver.
+    let orders: Channel<Int> = channel();
+    let (pricer, pricer_task) = Pricer::spawn(8, 0);
+    let producer = spawn(|| -> Int {
+        var i: Int = 1;
+        while i <= 4 {
+            orders.send(i * 10);
+            i += 1;
+        }
+        orders.close();
+        return 0;
+    });
+    var total: Int = 0;
+    var done: Bool = false;
+    while !done {
+        select {
+            received = orders.recv() => {
+                match received {
+                    Some(amount) => {
+                        total += pricer.price(amount);
+                    },
+                    None => {
+                        done = true;
+                    },
+                };
+            },
+            timeout(5000) => {
+                done = true;
+            },
+        }
+    }
+    producer.join();
+    println(total);
+    match pricer.count_timeout(1000) {
+        Some(n) => println(n),
+        None => println("timeout"),
+    };
+
+    // Task group: parallel batch, one failure cancels the rest.
+    let outcome = withTaskGroup(|scope: TaskScope<Int>| -> TaskExit<Int> {
+        var i: Int = 0;
+        while i < 5 {
+            let n = i;
+            scope_spawn(scope, |token: CancelToken| -> TaskExit<Int> {
+                if n == 3 {
+                    return TaskExit::Failed("bad order");
+                }
+                if sleep_cancellable(token, 200) {
+                    return TaskExit::Done(n);
+                }
+                return TaskExit::Cancelled;
+            });
+            i += 1;
+        }
+        return TaskExit::Done(0);
+    });
+    println(outcome.errors.len());
+    println(outcome.cancelled);
+
+    // Mutex ledger + atomic counter under contention.
+    let ledger = mutex(0);
+    let counter = atomic_int_new(0);
+    var workers: TaskGroup<Int> = task_group_new();
+    var w: Int = 0;
+    while w < 4 {
+        task_group_add(&mut workers, spawn(|| -> Int {
+            var i: Int = 0;
+            while i < 1000 {
+                mutex_with(ledger, |v: Int| -> (Int, Int) {
+                    return (v + 1, v);
+                });
+                atomic_int_fetch_add(counter, 1);
+                i += 1;
+            }
+            return 0;
+        }));
+        w += 1;
+    }
+    task_group_join(workers);
+    println(mutex_peek_int(ledger));
+    println(atomicLoad(counter));
+
+    // Stream of the day's orders, summed.
+    let day = stream(|out: Stream<Int>| -> Unit {
+        var i: Int = 1;
+        while i <= 10 {
+            stream_send(out, i);
+            i += 1;
+        }
+    }, 3);
+    println(stream_sum_ints(day));
+
+    // A slow lookup guarded by a timeout.
+    match withTimeout(50, |token: CancelToken| -> Int {
+        sleep_cancellable(token, 5000);
+        return 1;
+    }) {
+        Some(v) => println(v),
+        None => println("lookup-timeout"),
+    };
+
+    pricer.stop();
+    let final_state = pricer_task.join();
+    println(final_state.priced);
+    return 0;
+}

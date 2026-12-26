@@ -1,0 +1,45 @@
+// Outside-developer trial for the compiler closure track:
+// the same program built in every mode must print the same
+// output. Exercises a non-escaping struct (escape analysis),
+// a higher-order call (devirtualisation), a counted loop
+// (unrolling) and wrapping lane arithmetic (vectorisation).
+//
+//   yevc build examples/compiler_modes.yev -o /tmp/cm --mode=debug
+//   yevc build examples/compiler_modes.yev -o /tmp/cm --mode=release
+//   yevc build examples/compiler_modes.yev -o /tmp/cm --mode=profile
+//   yevc build examples/compiler_modes.yev -o /tmp/cm --mode=sanitized
+//   yevc build examples/compiler_modes.yev -o /tmp/cm --mode=reproducible
+
+struct Vec2 {
+    x: Int,
+    y: Int,
+}
+
+noinline fn add_lanes(a: Vec2, b: Vec2) -> Vec2 {
+    return Vec2 { x: a.x.wrapping_add(b.x), y: a.y.wrapping_add(b.y) };
+}
+
+fn apply(f: fn(Int) -> Int, v: Int) -> Int {
+    return f(v);
+}
+
+fn triple(v: Int) -> Int {
+    return v * 3;
+}
+
+fn main() -> Int {
+    let p = Vec2 { x: 3, y: 4 };
+    println(p.x * p.x + p.y * p.y);
+    let s = add_lanes(Vec2 { x: 10, y: 20 }, Vec2 { x: 1, y: 2 });
+    println(s.x);
+    println(s.y);
+    println(apply(triple, 14));
+    var total = 0;
+    var i = 0;
+    while i < 1000 {
+        total = total + i;
+        i = i + 1;
+    }
+    println(total);
+    return 0;
+}
