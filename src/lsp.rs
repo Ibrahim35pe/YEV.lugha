@@ -23,7 +23,9 @@
 //! Honest scope: hover/definition resolve top-level
 //! declarations, locals/parameters (scope-aware, so a shadowing
 //! local wins), fields/methods/variants when the receiver type
-//! is known from an annotation or `self` (or the member name is
+//! is known from an annotation, `self`, or inference beyond
+//! annotations (initializer, field/method/index/call chains,
+//! for-each element, match payload; or the member name is
 //! unique in the file), and top-level declarations in directly
 //! imported files. References/rename cover top-level
 //! declarations, locals, and members whose name is unique in
@@ -779,6 +781,7 @@ const BUILTINS: &[&str] = &[
     "sock_family",
     "rename_file",
     "io_read_file",
+    "io_read_range",
     "io_write_file",
     "io_append_file",
     "io_copy_file",
@@ -1156,7 +1159,7 @@ pub fn run() -> std::process::ExitCode {
                             if matches!(r.kind, 23 | 10 | 11 | 5) && r.is_top {
                                 Some(r.name.clone())
                             } else {
-                                r.ty_name.clone()
+                                r.ty_name.as_deref().map(base_type_name)
                             }
                         });
                         let result = match type_name {
@@ -1795,12 +1798,29 @@ pub fn run() -> std::process::ExitCode {
                             .unwrap_or(true);
                         let formatted = crate::fmt::format_program_with_source(&prog, &source);
                         let formatted = reindent(&formatted, tab_size, insert_spaces);
-                        if formatted != source {
-                            result = format!(
-                                "[{{\"range\":{},\"newText\":\"{}\"}}]",
-                                range_json((0, 0), doc_end_pos(&source)),
-                                json_escape(&formatted)
-                            );
+                        // On-type formatting is local: only
+                        // edit hunks around the trigger line
+                        // are returned, never a whole-document
+                        // replacement that fights the cursor.
+                        let (line, _) = param_position(&params);
+                        let edits = range_format_edits(
+                            &source,
+                            &formatted,
+                            line.saturating_sub(2),
+                            line + 2,
+                        );
+                        if !edits.is_empty() {
+                            let items: Vec<String> = edits
+                                .iter()
+                                .map(|(start, end, text)| {
+                                    format!(
+                                        "{{\"range\":{},\"newText\":\"{}\"}}",
+                                        range_json(*start, *end),
+                                        json_escape(text)
+                                    )
+                                })
+                                .collect();
+                            result = format!("[{}]", items.join(","));
                         }
                     }
                 }
@@ -3142,7 +3162,8 @@ fn scan_literal(source: &str, span: Span) -> String {
 // other instead of each scanning lines its own way.
 
 use crate::ast::{
-    ArmBody, Block, Expr, ExprKind, Pattern, SelectArmKind, Stmt, StmtOrBlock, TypeExpr,
+    ArmBody, Block, Expr, ExprKind, InterpSeg, LetChainSeg, Pattern, SelectArmKind, Stmt,
+    StmtOrBlock, TypeExpr,
 };
 
 #[derive(Clone, Debug)]
@@ -3175,15 +3196,69 @@ fn span_le(a: Span, b: Span) -> bool {
     (a.line, a.col) <= (b.line, b.col)
 }
 
+/// Full type name (`List<Point>`, `Option<Int>`), references
+/// stripped: receiver inference needs the type arguments to
+/// type index / for-each / unwrap receivers, not just the
+/// base name.
 fn type_base_name(ty: &TypeExpr) -> Option<String> {
     match ty {
-        TypeExpr::Named(name, _) => Some(name.clone()),
-        TypeExpr::Generic(name, _, _) => Some(name.clone()),
-        TypeExpr::List(_, _) => Some("List".into()),
-        TypeExpr::Option(_, _) => Some("Option".into()),
-        TypeExpr::Result(_, _, _) => Some("Result".into()),
         TypeExpr::Ref(_, inner, _) => type_base_name(inner),
         TypeExpr::Tuple(_, _) | TypeExpr::Fn(_, _, _) => None,
+        _ => Some(crate::fmt::ty(ty)),
+    }
+}
+
+/// Base name of a full type (`List<Point>` -> `List`).
+fn base_type_name(full: &str) -> String {
+    let full = full
+        .trim()
+        .trim_start_matches('&')
+        .trim_start_matches("mut ");
+    match full.find('<') {
+        Some(at) => full[..at].trim().to_string(),
+        None => full.to_string(),
+    }
+}
+
+/// The `index`-th type argument of a full generic type.
+fn generic_arg(full: &str, index: usize) -> Option<String> {
+    let start = full.find('<')? + 1;
+    let end = full.rfind('>')?;
+    if end <= start {
+        return None;
+    }
+    let inner = &full[start..end];
+    let mut depth = 0i32;
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ch in inner.chars() {
+        match ch {
+            '<' | '(' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            '>' | ')' => {
+                depth -= 1;
+                cur.push(ch);
+            }
+            ',' if depth == 0 => {
+                parts.push(cur.trim().to_string());
+                cur = String::new();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    parts.push(cur.trim().to_string());
+    parts.get(index).cloned()
+}
+
+/// Element type of an indexable / iterable full type.
+fn element_type(full: &str) -> Option<String> {
+    match base_type_name(full).as_str() {
+        "List" | "Array" | "Generator" | "Channel" | "Task" | "Option" => generic_arg(full, 0),
+        "Result" => generic_arg(full, 0),
+        "String" => Some("Char".into()),
+        _ => None,
     }
 }
 
@@ -3706,22 +3781,316 @@ fn ident_span_between(source: &str, name: &str, from: Span, to: Span) -> Option<
     })
 }
 
+/// Element `index` of a tuple full type `(A, B)`.
+fn tuple_element(full: &str, index: usize) -> Option<String> {
+    let inner = full.trim().strip_prefix('(')?.strip_suffix(')')?;
+    let mut depth = 0i32;
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ch in inner.chars() {
+        match ch {
+            '<' | '(' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            '>' | ')' => {
+                depth -= 1;
+                cur.push(ch);
+            }
+            ',' if depth == 0 => {
+                parts.push(cur.trim().to_string());
+                cur = String::new();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty() {
+        parts.push(cur.trim().to_string());
+    }
+    parts.get(index).cloned()
+}
+
+/// Inferred full type of an expression, for receiver
+/// inference beyond annotations: literals, struct
+/// literals, another local, field and method chains,
+/// index element, call return (top-level, method, and
+/// `Type::Variant` / `Option::Some` constructors), list
+/// and tuple literals, `await`/`?` unwrapping, and
+/// if/match arms that agree. Unknown stays unknown --
+/// never guessed.
+fn infer_expr_type(
+    expr: &Expr,
+    decls: &[DeclInfo],
+    locals: &[LocalInfo],
+    pos: Span,
+) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Int(_) => Some("Int".into()),
+        ExprKind::Float(_) => Some("Float".into()),
+        ExprKind::Str(_) => Some("String".into()),
+        ExprKind::Bool(_) => Some("Bool".into()),
+        ExprKind::Num(value) => Some(value.type_name().into()),
+        ExprKind::StructLit(name, _) => Some(name.clone()),
+        ExprKind::Name(name) => local_at(locals, name, pos)
+            .and_then(|l| l.ty_name)
+            .or_else(|| {
+                decls
+                    .iter()
+                    .find(|d| d.is_top && &d.name == name)
+                    .and_then(|d| d.ty_name.clone())
+            }),
+        ExprKind::Field(inner, field) => {
+            let recv = infer_expr_type(inner, decls, locals, pos)?;
+            member_decl(decls, &base_type_name(&recv), field).and_then(|d| d.ty_name)
+        }
+        ExprKind::Index(inner, _) => {
+            let recv = infer_expr_type(inner, decls, locals, pos)?;
+            element_type(&recv)
+        }
+        ExprKind::ListLit(items) => {
+            let elem = items
+                .first()
+                .and_then(|item| infer_expr_type(item, decls, locals, pos))?;
+            Some(format!("List<{elem}>"))
+        }
+        ExprKind::TupleLit(items) => {
+            let mut parts: Vec<String> = Vec::new();
+            for item in items {
+                parts.push(infer_expr_type(item, decls, locals, pos)?);
+            }
+            Some(format!("({})", parts.join(", ")))
+        }
+        ExprKind::Call(callee, args) => match &callee.kind {
+            ExprKind::Name(name) => decls
+                .iter()
+                .find(|d| d.is_top && &d.name == name)
+                .and_then(|d| d.ty_name.clone())
+                .or_else(|| {
+                    // A struct/class name called as a
+                    // constructor constructs that type.
+                    decls
+                        .iter()
+                        .find(|d| d.is_top && &d.name == name && matches!(d.kind, 23 | 5))
+                        .map(|d| d.name.clone())
+                }),
+            ExprKind::Qualified(parts) if parts.len() == 2 => {
+                if parts[0] == "Option" && parts[1] == "Some" {
+                    let elem = args
+                        .first()
+                        .and_then(|a| infer_expr_type(a, decls, locals, pos))?;
+                    Some(format!("Option<{elem}>"))
+                } else if parts[0] == "Result" && (parts[1] == "Ok" || parts[1] == "Err") {
+                    let elem = args
+                        .first()
+                        .and_then(|a| infer_expr_type(a, decls, locals, pos))?;
+                    if parts[1] == "Ok" {
+                        Some(format!("Result<{elem}, String>"))
+                    } else {
+                        Some(format!("Result<Int, {elem}>"))
+                    }
+                } else {
+                    // Type::Variant(...) / Type::assoc(...)
+                    // constructs or returns the type when the
+                    // member has no recorded return type.
+                    member_decl(decls, &parts[0], &parts[1])
+                        .and_then(|d| d.ty_name)
+                        .or_else(|| Some(parts[0].clone()))
+                }
+            }
+            ExprKind::Field(inner, method) => {
+                let recv = infer_expr_type(inner, decls, locals, pos)?;
+                let base = base_type_name(&recv);
+                if let Some(decl) = member_decl(decls, &base, method) {
+                    return decl.ty_name;
+                }
+                // Builtin methods with a known result type.
+                match (base.as_str(), method.as_str()) {
+                    ("String", "len" | "byte_at") => Some("Int".into()),
+                    ("String", "slice" | "trim" | "upper" | "lower" | "repeat") => {
+                        Some("String".into())
+                    }
+                    ("String", "contains" | "starts_with" | "ends_with" | "is_empty") => {
+                        Some("Bool".into())
+                    }
+                    ("List", "len") => Some("Int".into()),
+                    ("List", "is_empty" | "contains") => Some("Bool".into()),
+                    ("List", "pop" | "get") => {
+                        generic_arg(&recv, 0).map(|e| format!("Option<{e}>"))
+                    }
+                    ("Channel", "recv" | "try_recv") => generic_arg(&recv, 0),
+                    ("Generator", "next") => generic_arg(&recv, 0).map(|e| format!("Option<{e}>")),
+                    ("Generator", "collect") => generic_arg(&recv, 0).map(|e| format!("List<{e}>")),
+                    ("Task", "join") => generic_arg(&recv, 0),
+                    _ => None,
+                }
+            }
+            _ => None,
+        },
+        ExprKind::GenericCall(name, type_args, _) => {
+            let ret = decls
+                .iter()
+                .find(|d| d.is_top && &d.name == name)
+                .and_then(|d| d.ty_name.clone())?;
+            // Substitute a bare type parameter return with
+            // the first explicit type argument.
+            if ret.chars().count() == 1 && ret.chars().all(|c| c.is_ascii_uppercase()) {
+                if let Some(arg) = type_args.first() {
+                    return type_base_name(arg);
+                }
+            }
+            Some(ret)
+        }
+        ExprKind::Await(inner) => {
+            let inner_ty = infer_expr_type(inner, decls, locals, pos)?;
+            if base_type_name(&inner_ty) == "Task" {
+                generic_arg(&inner_ty, 0)
+            } else {
+                Some(inner_ty)
+            }
+        }
+        ExprKind::Try(inner) => {
+            let inner_ty = infer_expr_type(inner, decls, locals, pos)?;
+            element_type(&inner_ty).or(Some(inner_ty))
+        }
+        ExprKind::Unary(_, inner) => infer_expr_type(inner, decls, locals, pos),
+        ExprKind::Binary(op, a, b) => {
+            use crate::ast::BinOp;
+            match op {
+                BinOp::Eq
+                | BinOp::NotEq
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge
+                | BinOp::And
+                | BinOp::Or => Some("Bool".into()),
+                BinOp::Add => {
+                    let ta = infer_expr_type(a, decls, locals, pos);
+                    if ta.as_deref() == Some("String") {
+                        Some("String".into())
+                    } else {
+                        ta.or_else(|| infer_expr_type(b, decls, locals, pos))
+                    }
+                }
+                _ => infer_expr_type(a, decls, locals, pos)
+                    .or_else(|| infer_expr_type(b, decls, locals, pos)),
+            }
+        }
+        ExprKind::If(_, then, els) => {
+            let then_ty = then
+                .tail
+                .as_ref()
+                .and_then(|t| infer_expr_type(t, decls, locals, pos))?;
+            let else_ty = els
+                .tail
+                .as_ref()
+                .and_then(|t| infer_expr_type(t, decls, locals, pos))?;
+            if then_ty == else_ty {
+                Some(then_ty)
+            } else {
+                None
+            }
+        }
+        ExprKind::Coalesce(a, b) => {
+            let ta = infer_expr_type(a, decls, locals, pos)?;
+            element_type(&ta).or_else(|| infer_expr_type(b, decls, locals, pos))
+        }
+        ExprKind::SafeNav(inner, field, args) => {
+            let recv = infer_expr_type(inner, decls, locals, pos)?;
+            let base = base_type_name(&recv);
+            let elem = element_type(&recv).unwrap_or(recv);
+            let member_ty =
+                member_decl(decls, &base_type_name(&elem), field).and_then(|d| d.ty_name)?;
+            let _ = (base, args);
+            Some(format!("Option<{member_ty}>"))
+        }
+        _ => None,
+    }
+}
+
+/// Types for match-pattern bindings from the scrutinee
+/// type: a plain binding takes it whole, `Some(x)` /
+/// `Ok(x)` / `Err(x)` unwrap it, an enum variant binding
+/// takes the variant payload type, a struct pattern field
+/// takes the field type, tuple parts take element types.
+fn pattern_binding_types(
+    pattern: &crate::ast::Pattern,
+    scrut_ty: Option<&str>,
+    decls: &[DeclInfo],
+    out: &mut Vec<(String, String)>,
+) {
+    use crate::ast::Pattern;
+    match pattern {
+        Pattern::Binding(name) => {
+            if let Some(ty) = scrut_ty {
+                out.push((name.clone(), ty.to_string()));
+            }
+        }
+        Pattern::At(name, inner) => {
+            if let Some(ty) = scrut_ty {
+                out.push((name.clone(), ty.to_string()));
+            }
+            pattern_binding_types(inner, scrut_ty, decls, out);
+        }
+        Pattern::Variant(variant, names) => {
+            let Some(ty) = scrut_ty else { return };
+            let payload: Vec<Option<String>> = match variant.as_str() {
+                "Some" => vec![generic_arg(ty, 0)],
+                "Ok" => vec![generic_arg(ty, 0)],
+                "Err" => vec![generic_arg(ty, 1)],
+                _ => {
+                    let detail = member_decl(decls, &base_type_name(ty), variant)
+                        .map(|d| d.detail)
+                        .unwrap_or_default();
+                    (0..names.len())
+                        .map(|i| tuple_element(&detail, i))
+                        .collect()
+                }
+            };
+            for (name, payload_ty) in names.iter().zip(payload) {
+                if let Some(payload_ty) = payload_ty {
+                    out.push((name.clone(), payload_ty));
+                }
+            }
+        }
+        Pattern::Struct { name, fields, .. } => {
+            for (field, sub) in fields {
+                let field_ty = member_decl(decls, name, field).and_then(|d| d.ty_name);
+                pattern_binding_types(sub, field_ty.as_deref(), decls, out);
+            }
+        }
+        Pattern::Tuple(parts) => {
+            for (index, sub) in parts.iter().enumerate() {
+                let elem = scrut_ty.and_then(|ty| tuple_element(ty, index));
+                pattern_binding_types(sub, elem.as_deref(), decls, out);
+            }
+        }
+        Pattern::Or(parts) => {
+            if let Some(first) = parts.first() {
+                pattern_binding_types(first, scrut_ty, decls, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn collect_locals(source: &str) -> Vec<LocalInfo> {
     let Some(prog) = parse_doc(source) else {
         return fallback_locals(source);
     };
+    let decls = all_decls(source);
     let mut out = Vec::new();
     for item in &prog.items {
         match item {
-            Item::Fn(f) => fn_locals(source, f, &mut out),
+            Item::Fn(f) => fn_locals(source, f, &decls, &mut out),
             Item::Impl(im) => {
                 for m in &im.methods {
-                    fn_locals(source, m, &mut out);
+                    fn_locals(source, m, &decls, &mut out);
                 }
             }
             Item::Class(c) => {
                 for method in &c.methods {
-                    fn_locals(source, &method.decl, &mut out);
+                    fn_locals(source, &method.decl, &decls, &mut out);
                 }
             }
             _ => {}
@@ -3730,7 +4099,7 @@ fn collect_locals(source: &str) -> Vec<LocalInfo> {
     out
 }
 
-fn fn_locals(source: &str, f: &crate::ast::FnDecl, out: &mut Vec<LocalInfo>) {
+fn fn_locals(source: &str, f: &crate::ast::FnDecl, decls: &[DeclInfo], out: &mut Vec<LocalInfo>) {
     let body_end = brace_end_span(source, f.body.span);
     for (name, _) in &f.type_params {
         if let Some(name_span) = name_token_span(source, name, f.span) {
@@ -3757,20 +4126,26 @@ fn fn_locals(source: &str, f: &crate::ast::FnDecl, out: &mut Vec<LocalInfo>) {
             scope_end: body_end,
         });
     }
-    block_locals(source, &f.body, out);
+    block_locals(source, &f.body, decls, out);
 }
 
-fn block_locals(source: &str, block: &Block, out: &mut Vec<LocalInfo>) {
+fn block_locals(source: &str, block: &Block, decls: &[DeclInfo], out: &mut Vec<LocalInfo>) {
     let end = brace_end_span(source, block.span);
     for stmt in &block.stmts {
-        stmt_locals(source, stmt, end, out);
+        stmt_locals(source, stmt, end, decls, out);
     }
     if let Some(tail) = &block.tail {
-        expr_locals(source, tail, out);
+        expr_locals(source, tail, decls, out);
     }
 }
 
-fn stmt_locals(source: &str, stmt: &Stmt, block_end: Span, out: &mut Vec<LocalInfo>) {
+fn stmt_locals(
+    source: &str,
+    stmt: &Stmt,
+    block_end: Span,
+    decls: &[DeclInfo],
+    out: &mut Vec<LocalInfo>,
+) {
     match stmt {
         Stmt::Let {
             name,
@@ -3779,18 +4154,28 @@ fn stmt_locals(source: &str, stmt: &Stmt, block_end: Span, out: &mut Vec<LocalIn
             ty,
             value,
         } => {
-            expr_locals(source, value, out);
+            expr_locals(source, value, decls, out);
             if let Some(name_span) = name_token_span(source, name, *span) {
                 let kw = if *mutable { "var" } else { "let" };
-                let detail = match ty {
-                    Some(t) => format!("{kw} {name}: {}", crate::fmt::ty(t)),
-                    None => format!("{kw} {name}"),
+                // Receiver inference beyond annotations: an
+                // unannotated binding takes the inferred type
+                // of its initializer (struct literal, call
+                // return, field/method/index chain, another
+                // local, list literal, ...).
+                let inferred = ty
+                    .as_ref()
+                    .and_then(type_base_name)
+                    .or_else(|| infer_expr_type(value, decls, out, *span));
+                let detail = match (&ty, &inferred) {
+                    (Some(t), _) => format!("{kw} {name}: {}", crate::fmt::ty(t)),
+                    (None, Some(t)) => format!("{kw} {name}: {t}"),
+                    (None, None) => format!("{kw} {name}"),
                 };
                 out.push(LocalInfo {
                     name: name.clone(),
                     name_span,
                     detail,
-                    ty_name: ty.as_ref().and_then(type_base_name),
+                    ty_name: inferred,
                     scope_start: after_semi_span(source, *span),
                     scope_end: block_end,
                 });
@@ -3802,15 +4187,16 @@ fn stmt_locals(source: &str, stmt: &Stmt, block_end: Span, out: &mut Vec<LocalIn
             mutable,
             value,
         } => {
-            expr_locals(source, value, out);
+            expr_locals(source, value, decls, out);
+            let tuple_ty = infer_expr_type(value, decls, out, *span);
             let mut from = *span;
-            for name in names {
+            for (index, name) in names.iter().enumerate() {
                 if let Some(name_span) = name_token_span(source, name, from) {
                     out.push(LocalInfo {
                         name: name.clone(),
                         name_span,
                         detail: format!("{} {name}", if *mutable { "var" } else { "let" }),
-                        ty_name: None,
+                        ty_name: tuple_ty.as_deref().and_then(|t| tuple_element(t, index)),
                         scope_start: after_semi_span(source, *span),
                         scope_end: block_end,
                     });
@@ -3826,8 +4212,8 @@ fn stmt_locals(source: &str, stmt: &Stmt, block_end: Span, out: &mut Vec<LocalIn
             body,
             ..
         } => {
-            expr_locals(source, from, out);
-            expr_locals(source, to, out);
+            expr_locals(source, from, decls, out);
+            expr_locals(source, to, decls, out);
             if let Some(name_span) = name_token_span(source, name, *span) {
                 out.push(LocalInfo {
                     name: name.clone(),
@@ -3838,7 +4224,7 @@ fn stmt_locals(source: &str, stmt: &Stmt, block_end: Span, out: &mut Vec<LocalIn
                     scope_end: brace_end_span(source, body.span),
                 });
             }
-            block_locals(source, body, out);
+            block_locals(source, body, decls, out);
         }
         Stmt::ForEach {
             name,
@@ -3847,89 +4233,125 @@ fn stmt_locals(source: &str, stmt: &Stmt, block_end: Span, out: &mut Vec<LocalIn
             body,
             ..
         } => {
-            expr_locals(source, iter, out);
+            expr_locals(source, iter, decls, out);
             if let Some(name_span) = name_token_span(source, name, *span) {
+                let elem = infer_expr_type(iter, decls, out, *span).and_then(|t| element_type(&t));
                 out.push(LocalInfo {
                     name: name.clone(),
                     name_span,
-                    detail: format!("for {name}"),
-                    ty_name: None,
+                    detail: match &elem {
+                        Some(t) => format!("for {name}: {t}"),
+                        None => format!("for {name}"),
+                    },
+                    ty_name: elem,
                     scope_start: body.span,
                     scope_end: brace_end_span(source, body.span),
                 });
             }
-            block_locals(source, body, out);
+            block_locals(source, body, decls, out);
         }
         Stmt::If {
             cond, then, els, ..
         } => {
-            expr_locals(source, cond, out);
-            block_locals(source, then, out);
+            expr_locals(source, cond, decls, out);
+            block_locals(source, then, decls, out);
             if let Some(boxed) = els {
                 match &**boxed {
-                    StmtOrBlock::Block(b) => block_locals(source, b, out),
-                    StmtOrBlock::If(inner) => stmt_locals(source, inner, block_end, out),
+                    StmtOrBlock::Block(b) => block_locals(source, b, decls, out),
+                    StmtOrBlock::If(inner) => stmt_locals(source, inner, block_end, decls, out),
                 }
             }
         }
         Stmt::While { cond, body, .. } => {
-            expr_locals(source, cond, out);
-            block_locals(source, body, out);
+            expr_locals(source, cond, decls, out);
+            block_locals(source, body, decls, out);
         }
         Stmt::Assign { place, value, .. } => {
-            expr_locals(source, place, out);
-            expr_locals(source, value, out);
+            expr_locals(source, place, decls, out);
+            expr_locals(source, value, decls, out);
         }
         Stmt::Return(value, _) => {
             if let Some(value) = value {
-                expr_locals(source, value, out);
+                expr_locals(source, value, decls, out);
             }
         }
-        Stmt::Expr(expr) => expr_locals(source, expr, out),
+        Stmt::Expr(expr) => expr_locals(source, expr, decls, out),
         Stmt::Break(_, _) | Stmt::Continue(_, _) => {}
         Stmt::GuardLet { value, els, .. } => {
-            expr_locals(source, value, out);
+            expr_locals(source, value, decls, out);
             for s in &els.stmts {
-                stmt_locals(source, s, block_end, out);
+                stmt_locals(source, s, block_end, decls, out);
+            }
+        }
+        Stmt::IfLet {
+            segs, then, els, ..
+        } => {
+            for seg in segs {
+                match seg {
+                    LetChainSeg::Pattern(_, scrut) => expr_locals(source, scrut, decls, out),
+                    LetChainSeg::Cond(cond) => expr_locals(source, cond, decls, out),
+                }
+            }
+            block_locals(source, then, decls, out);
+            if let Some(boxed) = els {
+                match &**boxed {
+                    StmtOrBlock::Block(b) => block_locals(source, b, decls, out),
+                    StmtOrBlock::If(inner) => stmt_locals(source, inner, block_end, decls, out),
+                }
+            }
+        }
+        Stmt::WhileLet { segs, body, .. } => {
+            for seg in segs {
+                match seg {
+                    LetChainSeg::Pattern(_, scrut) => expr_locals(source, scrut, decls, out),
+                    LetChainSeg::Cond(cond) => expr_locals(source, cond, decls, out),
+                }
+            }
+            block_locals(source, body, decls, out);
+        }
+        Stmt::LetPattern { value, els, .. } => {
+            expr_locals(source, value, decls, out);
+            if let Some(els) = els {
+                block_locals(source, els, decls, out);
             }
         }
         Stmt::LocalFn(decl) => {
             for s in &decl.body.stmts {
-                stmt_locals(source, s, block_end, out);
+                stmt_locals(source, s, block_end, decls, out);
             }
         }
     }
 }
 
-fn expr_locals(source: &str, expr: &Expr, out: &mut Vec<LocalInfo>) {
+fn expr_locals(source: &str, expr: &Expr, decls: &[DeclInfo], out: &mut Vec<LocalInfo>) {
     match &expr.kind {
         ExprKind::Unary(_, inner)
         | ExprKind::Field(inner, _)
         | ExprKind::Try(inner)
-        | ExprKind::Await(inner) => expr_locals(source, inner, out),
+        | ExprKind::Await(inner) => expr_locals(source, inner, decls, out),
         ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
-            expr_locals(source, a, out);
-            expr_locals(source, b, out);
+            expr_locals(source, a, decls, out);
+            expr_locals(source, b, decls, out);
         }
         ExprKind::Call(callee, args) => {
-            expr_locals(source, callee, out);
+            expr_locals(source, callee, decls, out);
             for arg in args {
-                expr_locals(source, arg, out);
+                expr_locals(source, arg, decls, out);
             }
         }
         ExprKind::GenericCall(_, _, args) => {
             for arg in args {
-                expr_locals(source, arg, out);
+                expr_locals(source, arg, decls, out);
             }
         }
         ExprKind::StructLit(_, fields) => {
             for (_, value, _) in fields {
-                expr_locals(source, value, out);
+                expr_locals(source, value, decls, out);
             }
         }
         ExprKind::ListLit(items) | ExprKind::TupleLit(items) => {
             for item in items {
-                expr_locals(source, item, out);
+                expr_locals(source, item, decls, out);
             }
         }
         ExprKind::Lambda { params, body, .. } | ExprKind::AsyncLambda { params, body, .. } => {
@@ -3950,16 +4372,36 @@ fn expr_locals(source: &str, expr: &Expr, out: &mut Vec<LocalInfo>) {
                     scope_end: end,
                 });
             }
-            expr_locals(source, body, out);
+            expr_locals(source, body, decls, out);
         }
         ExprKind::If(cond, then, els) => {
-            expr_locals(source, cond, out);
-            block_locals(source, then, out);
-            block_locals(source, els, out);
+            expr_locals(source, cond, decls, out);
+            block_locals(source, then, decls, out);
+            block_locals(source, els, decls, out);
+        }
+        ExprKind::IfLet(segs, then, els) => {
+            for seg in segs {
+                match seg {
+                    LetChainSeg::Pattern(_, scrut) => expr_locals(source, scrut, decls, out),
+                    LetChainSeg::Cond(cond) => expr_locals(source, cond, decls, out),
+                }
+            }
+            block_locals(source, then, decls, out);
+            block_locals(source, els, decls, out);
+        }
+        ExprKind::Interp(segs) => {
+            for seg in segs {
+                if let InterpSeg::Expr(inner) = seg {
+                    expr_locals(source, inner, decls, out);
+                }
+            }
         }
         ExprKind::Match(scrutinee, arms) => {
-            expr_locals(source, scrutinee, out);
+            expr_locals(source, scrutinee, decls, out);
+            let scrut_ty = infer_expr_type(scrutinee, decls, out, scrutinee.span);
             for arm in arms {
+                let mut binding_types: Vec<(String, String)> = Vec::new();
+                pattern_binding_types(&arm.pattern, scrut_ty.as_deref(), decls, &mut binding_types);
                 let mut names = Vec::new();
                 pattern_bindings(&arm.pattern, &mut names);
                 names.sort();
@@ -3974,30 +4416,37 @@ fn expr_locals(source: &str, expr: &Expr, out: &mut Vec<LocalInfo>) {
                     }
                     let name_span =
                         ident_span_between(source, &name, arm.span, body_start).unwrap_or(arm.span);
+                    let binding_ty = binding_types
+                        .iter()
+                        .find(|(n, _)| n == &name)
+                        .map(|(_, t)| t.clone());
                     out.push(LocalInfo {
                         name: name.clone(),
                         name_span,
-                        detail: format!("match binding {name}"),
-                        ty_name: None,
+                        detail: match &binding_ty {
+                            Some(t) => format!("match binding {name}: {t}"),
+                            None => format!("match binding {name}"),
+                        },
+                        ty_name: binding_ty,
                         scope_start: body_start,
                         scope_end: body_end,
                     });
                 }
                 if let Some(guard) = &arm.guard {
-                    expr_locals(source, guard, out);
+                    expr_locals(source, guard, decls, out);
                 }
                 match &arm.body {
-                    ArmBody::Block(block) => block_locals(source, block, out),
-                    ArmBody::Expr(e) => expr_locals(source, e, out),
+                    ArmBody::Block(block) => block_locals(source, block, decls, out),
+                    ArmBody::Expr(e) => expr_locals(source, e, decls, out),
                 }
             }
         }
-        ExprKind::Block(block) | ExprKind::Defer(block) => block_locals(source, block, out),
+        ExprKind::Block(block) | ExprKind::Defer(block) => block_locals(source, block, decls, out),
         ExprKind::Select(arms) => {
             for arm in arms {
                 let arm_binding = match &arm.kind {
                     SelectArmKind::Recv { binding, channel } => {
-                        expr_locals(source, channel, out);
+                        expr_locals(source, channel, decls, out);
                         binding
                     }
                     SelectArmKind::Send {
@@ -4005,8 +4454,8 @@ fn expr_locals(source: &str, expr: &Expr, out: &mut Vec<LocalInfo>) {
                         channel,
                         value,
                     } => {
-                        expr_locals(source, channel, out);
-                        expr_locals(source, value, out);
+                        expr_locals(source, channel, decls, out);
+                        expr_locals(source, value, decls, out);
                         binding
                     }
                     _ => &None,
@@ -4028,22 +4477,22 @@ fn expr_locals(source: &str, expr: &Expr, out: &mut Vec<LocalInfo>) {
                     }
                 }
                 if let SelectArmKind::Timeout(e) = &arm.kind {
-                    expr_locals(source, e, out);
+                    expr_locals(source, e, decls, out);
                 }
-                block_locals(source, &arm.body, out);
+                block_locals(source, &arm.body, decls, out);
             }
         }
         ExprKind::Guard { cond, els } => {
-            expr_locals(source, cond, out);
-            block_locals(source, els, out);
+            expr_locals(source, cond, decls, out);
+            block_locals(source, els, decls, out);
         }
         ExprKind::Yield(inner)
         | ExprKind::YieldFrom(inner)
         | ExprKind::NamedArg(_, inner)
-        | ExprKind::Spread(inner) => expr_locals(source, inner, out),
+        | ExprKind::Spread(inner) => expr_locals(source, inner, decls, out),
         ExprKind::MacroCall(_, args) => {
             for arg in args {
-                expr_locals(source, arg, out);
+                expr_locals(source, arg, decls, out);
             }
         }
         ExprKind::Int(_)
@@ -4054,28 +4503,28 @@ fn expr_locals(source: &str, expr: &Expr, out: &mut Vec<LocalInfo>) {
         | ExprKind::Name(_)
         | ExprKind::Qualified(_) => {}
         ExprKind::SafeNav(inner, _, args) => {
-            expr_locals(source, inner, out);
+            expr_locals(source, inner, decls, out);
             if let Some(args) = args {
                 for a in args {
-                    expr_locals(source, a, out);
+                    expr_locals(source, a, decls, out);
                 }
             }
         }
         ExprKind::Coalesce(a, b) => {
-            expr_locals(source, a, out);
-            expr_locals(source, b, out);
+            expr_locals(source, a, decls, out);
+            expr_locals(source, b, decls, out);
         }
         ExprKind::When(scrut, arms) => {
-            expr_locals(source, scrut, out);
+            expr_locals(source, scrut, decls, out);
             for arm in arms {
                 if let ArmBody::Expr(e) = &arm.body {
-                    expr_locals(source, e, out);
+                    expr_locals(source, e, decls, out);
                 }
             }
         }
         ExprKind::SpreadList(items) => {
             for i in items {
-                expr_locals(source, i, out);
+                expr_locals(source, i, decls, out);
             }
         }
     }
@@ -4165,6 +4614,10 @@ const BUILTIN_SIGS: &[(&str, &str)] = &[
     (
         "io_read_file",
         "fn io_read_file(path: String) -> Result<String, Int>",
+    ),
+    (
+        "io_read_range",
+        "fn io_read_range(path: String, offset: Int, length: Int) -> Result<String, Int>",
     ),
     (
         "io_write_file",
@@ -4515,8 +4968,146 @@ impl Resolved {
     }
 }
 
-/// Type name of a receiver identifier chain ending just before
-/// token index `dot_idx` (the `.`): `p`, `p.inner`, `self`.
+/// Full type of the receiver expression ending just before
+/// the dot token at `dot_idx`: identifier chains (`p`,
+/// `p.inner`, `self`), call receivers (`make_point().x`,
+/// `p.shift().x`), and index receivers (`points[0].x`).
+/// Locals carry inferred initializer types, so
+/// `let p = make_point(); p.x` resolves too.
+fn receiver_type_full(
+    source: &str,
+    toks: &[crate::lexer::Token],
+    dot_idx: usize,
+    pos: Span,
+    decls: &[DeclInfo],
+    locals: &[LocalInfo],
+) -> Option<String> {
+    if dot_idx == 0 {
+        return None;
+    }
+    match &toks[dot_idx - 1].tok {
+        Tok::Ident(_) => {
+            let mut chain: Vec<String> = Vec::new();
+            let mut i = dot_idx;
+            loop {
+                match &toks[i - 1].tok {
+                    Tok::Ident(name) => chain.push(name.clone()),
+                    _ => break,
+                }
+                if i >= 3 && toks[i - 2].tok == Tok::Dot {
+                    i -= 2;
+                } else {
+                    break;
+                }
+            }
+            chain.reverse();
+            let head = chain.first()?;
+            let mut ty = if head == "self" {
+                enclosing_type(source, pos)
+            } else {
+                local_at(locals, head, pos)
+                    .and_then(|l| l.ty_name)
+                    .or_else(|| {
+                        decls
+                            .iter()
+                            .find(|d| d.is_top && &d.name == head)
+                            .and_then(|d| d.ty_name.clone())
+                    })
+            }?;
+            for field in &chain[1..] {
+                ty = member_decl_in(source, decls, &base_type_name(&ty), field)
+                    .and_then(|d| d.ty_name)?;
+            }
+            Some(ty)
+        }
+        Tok::RParen => {
+            let mut depth = 0i32;
+            let mut open = None;
+            let mut i = dot_idx - 1;
+            loop {
+                match toks[i].tok {
+                    Tok::RParen => depth += 1,
+                    Tok::LParen => {
+                        depth -= 1;
+                        if depth == 0 {
+                            open = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                if i == 0 {
+                    break;
+                }
+                i -= 1;
+            }
+            let open = open?;
+            if open == 0 {
+                return None;
+            }
+            let callee = match &toks[open - 1].tok {
+                Tok::Ident(name) => name.clone(),
+                _ => return None,
+            };
+            if open >= 3 && toks[open - 2].tok == Tok::Dot {
+                let recv = receiver_type_full(source, toks, open - 2, pos, decls, locals)?;
+                return member_decl_in(source, decls, &base_type_name(&recv), &callee)
+                    .and_then(|d| d.ty_name);
+            }
+            if open >= 3 && toks[open - 2].tok == Tok::ColonColon {
+                if let Tok::Ident(owner) = &toks[open - 3].tok {
+                    if owner == "Option" && callee == "Some" {
+                        return None;
+                    }
+                    return member_decl_in(source, decls, owner, &callee)
+                        .and_then(|d| d.ty_name)
+                        .or_else(|| Some(owner.clone()));
+                }
+                return None;
+            }
+            decls
+                .iter()
+                .find(|d| d.is_top && d.name == callee)
+                .and_then(|d| d.ty_name.clone())
+                .or_else(|| {
+                    decls
+                        .iter()
+                        .find(|d| d.is_top && d.name == callee && matches!(d.kind, 23 | 5))
+                        .map(|d| d.name.clone())
+                })
+        }
+        Tok::RBracket => {
+            let mut depth = 0i32;
+            let mut open = None;
+            let mut i = dot_idx - 1;
+            loop {
+                match toks[i].tok {
+                    Tok::RBracket => depth += 1,
+                    Tok::LBracket => {
+                        depth -= 1;
+                        if depth == 0 {
+                            open = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                if i == 0 {
+                    break;
+                }
+                i -= 1;
+            }
+            let open = open?;
+            if open == 0 {
+                return None;
+            }
+            let recv = receiver_type_full(source, toks, open, pos, decls, locals)?;
+            element_type(&recv)
+        }
+        _ => None,
+    }
+}
+
 fn receiver_type(
     source: &str,
     toks: &[crate::lexer::Token],
@@ -4525,41 +5116,7 @@ fn receiver_type(
     decls: &[DeclInfo],
     locals: &[LocalInfo],
 ) -> Option<String> {
-    // Collect the ident chain backwards: a . b . c .
-    let mut chain: Vec<String> = Vec::new();
-    let mut i = dot_idx;
-    loop {
-        if i == 0 {
-            break;
-        }
-        match &toks[i - 1].tok {
-            Tok::Ident(name) => {
-                chain.push(name.clone());
-                if i >= 3 && toks[i - 2].tok == Tok::Dot {
-                    i -= 2;
-                    continue;
-                }
-                break;
-            }
-            _ => break,
-        }
-    }
-    chain.reverse();
-    let first = chain.first()?;
-    let mut ty = if first == "self" {
-        enclosing_type(source, pos)
-    } else if let Some(local) = local_at(locals, first, pos) {
-        local.ty_name
-    } else if let Some(decl) = decls.iter().find(|d| d.is_top && &d.name == first) {
-        decl.ty_name.clone()
-    } else {
-        None
-    }?;
-    for field in &chain[1..] {
-        let decl = member_decl(decls, &ty, field)?;
-        ty = decl.ty_name.clone()?;
-    }
-    Some(ty)
+    receiver_type_full(source, toks, dot_idx, pos, decls, locals).map(|ty| base_type_name(&ty))
 }
 
 /// Member of `type_name` (following class `extends` chains),
@@ -5476,7 +6033,9 @@ fn inlay_hints(source: &str, range: Option<(usize, usize)>) -> Vec<String> {
                 ..
             } = stmt
             {
-                if let Some(inferred) = infer_expr_type(value, decls) {
+                if let Some(inferred) =
+                    infer_expr_type(value, decls, &collect_locals(source), *span)
+                {
                     if let Some(name_span) = name_token_span(source, name, *span) {
                         let line0 = name_span.line - 1;
                         if in_range(line0) {
@@ -5547,6 +6106,42 @@ fn inlay_hints(source: &str, range: Option<(usize, usize)>) -> Vec<String> {
                 walk_expr(source, value, decls, in_range, out);
                 for s in &els.stmts {
                     walk_stmt(source, s, decls, in_range, out);
+                }
+            }
+            Stmt::IfLet {
+                segs, then, els, ..
+            } => {
+                for seg in segs {
+                    match seg {
+                        LetChainSeg::Pattern(_, scrut) => {
+                            walk_expr(source, scrut, decls, in_range, out)
+                        }
+                        LetChainSeg::Cond(cond) => walk_expr(source, cond, decls, in_range, out),
+                    }
+                }
+                walk_block(source, then, decls, in_range, out);
+                if let Some(boxed) = els {
+                    match &**boxed {
+                        StmtOrBlock::Block(b) => walk_block(source, b, decls, in_range, out),
+                        StmtOrBlock::If(inner) => walk_stmt(source, inner, decls, in_range, out),
+                    }
+                }
+            }
+            Stmt::WhileLet { segs, body, .. } => {
+                for seg in segs {
+                    match seg {
+                        LetChainSeg::Pattern(_, scrut) => {
+                            walk_expr(source, scrut, decls, in_range, out)
+                        }
+                        LetChainSeg::Cond(cond) => walk_expr(source, cond, decls, in_range, out),
+                    }
+                }
+                walk_block(source, body, decls, in_range, out);
+            }
+            Stmt::LetPattern { value, els, .. } => {
+                walk_expr(source, value, decls, in_range, out);
+                if let Some(els) = els {
+                    walk_block(source, els, decls, in_range, out);
                 }
             }
             Stmt::LocalFn(decl) => {
@@ -5647,28 +6242,6 @@ fn inlay_hints(source: &str, range: Option<(usize, usize)>) -> Vec<String> {
                 walk_block(source, els, decls, in_range, out);
             }
             _ => {}
-        }
-    }
-    fn infer_expr_type(expr: &Expr, decls: &[DeclInfo]) -> Option<String> {
-        match &expr.kind {
-            ExprKind::Int(_) => Some("Int".into()),
-            ExprKind::Float(_) => Some("Float".into()),
-            ExprKind::Str(_) => Some("String".into()),
-            ExprKind::Bool(_) => Some("Bool".into()),
-            ExprKind::Num(value) => Some(value.type_name().into()),
-            ExprKind::StructLit(name, _) => Some(name.clone()),
-            ExprKind::Call(callee, _) => match &callee.kind {
-                ExprKind::Name(name) => decls
-                    .iter()
-                    .find(|d| d.is_top && &d.name == name)
-                    .and_then(|d| d.ty_name.clone()),
-                ExprKind::Qualified(parts) if parts.len() == 2 => {
-                    // Type::Variant(...) constructs the type.
-                    Some(parts[0].clone())
-                }
-                _ => None,
-            },
-            _ => None,
         }
     }
     for item in &prog.items {
@@ -6680,8 +7253,53 @@ fn type_hierarchy_related(source: &str, uri: &str, name: &str, supertypes: bool)
 /// same occurrence model as references/rename.
 fn code_lenses(source: &str, uri: &str) -> String {
     let mut lenses: Vec<String> = Vec::new();
-    for decl in all_decls(source).iter().filter(|d| d.is_top) {
+    let decls = all_decls(source);
+    for decl in decls.iter().filter(|d| d.is_top) {
         let refs = occurrences(source, &decl.name, decl.name_span, false).len();
+        let title = if refs == 1 {
+            "1 reference".to_string()
+        } else {
+            format!("{refs} references")
+        };
+        let pos = span_pos(source, decl.name_span);
+        lenses.push(format!(
+            "{{\"range\":{},\"command\":{{\"title\":\"{}\",\"command\":\"yev.showReferences\",\"arguments\":[\"{}\",{},{}]}}}}",
+            range_json(pos, span_end_pos(source, decl.name_span, &decl.name)),
+            title,
+            json_escape(uri),
+            pos.0,
+            pos.1
+        ));
+        // Run lens for the entry point and test functions.
+        if decl.kind == 12 && (decl.name == "main" || decl.name.starts_with("test_")) {
+            let (title, command) = if decl.name == "main" {
+                ("\u{25b6} run", "yev.run")
+            } else {
+                ("\u{25b6} run test", "yev.runTest")
+            };
+            lenses.push(format!(
+                "{{\"range\":{},\"command\":{{\"title\":\"{}\",\"command\":\"{}\",\"arguments\":[\"{}\",\"{}\"]}}}}",
+                range_json(pos, span_end_pos(source, decl.name_span, &decl.name)),
+                title,
+                command,
+                json_escape(uri),
+                json_escape(&decl.name)
+            ));
+        }
+    }
+    // Member reference lenses, only when the member name is
+    // unique in the file (otherwise `.name` occurrences
+    // cannot be attributed to one declaration honestly).
+    for decl in decls.iter().filter(|d| !d.is_top) {
+        if decls
+            .iter()
+            .filter(|d| !d.is_top && d.name == decl.name)
+            .count()
+            != 1
+        {
+            continue;
+        }
+        let refs = member_occurrences(source, &decl.name, decl.name_span, false).len();
         let title = if refs == 1 {
             "1 reference".to_string()
         } else {
