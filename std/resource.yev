@@ -1743,6 +1743,8 @@ struct ResourceIndexEntry {
     sha256: String,
     line_start: Int,
     line_end: Int,
+    data_offset: Int,
+    data_len: Int,
 }
 
 struct ResourceIndex {
@@ -1781,7 +1783,7 @@ fn resource_index_parse(content: &String) -> ResourceIndex {
                 return ResourceIndex { ok: false, error: "bad entry name encoding", entries: [] };
             },
         };
-        entries.push(ResourceIndexEntry { name: name, kind: parts[1].slice(0, parts[1].len()), size: resource_parse_count(&parts[2]), sha256: parts[3].slice(0, parts[3].len()), line_start: offset, line_end: offset + line.len() });
+        entries.push(ResourceIndexEntry { name: name, kind: parts[1].slice(0, parts[1].len()), size: resource_parse_count(&parts[2]), sha256: parts[3].slice(0, parts[3].len()), line_start: offset, line_end: offset + line.len(), data_offset: offset + line.len() - parts[4].len(), data_len: parts[4].len() });
         offset = offset + line.len() + 1;
         i = i + 1;
     }
@@ -1946,4 +1948,392 @@ fn resource_verify_bundle_signature(bundle: &ResourceBundle, public_key: &List<I
         i = i + 1;
     }
     return ed25519_verify(public_key, &message, signature);
+}
+
+// ---------- closure10 stage 7: true disk streaming ----------
+//
+// resource_index_parse above still takes the whole bundle as
+// one String. The stream API below never does: it scans the
+// .yres file on disk in bounded chunks (io_read_range),
+// hashing incrementally for the END checksum and recording
+// only entry metadata + byte ranges. An entry's payload
+// field is counted, never buffered, so peak memory is the
+// chunk plus one entry header regardless of bundle size
+// (peak_buffer_bytes reports the measured bound). Entry
+// bytes are then read by range: resource_stream_get decodes
+// one entry and verifies its fingerprint;
+// resource_stream_verify_entry checks a large entry's
+// fingerprint by streaming its base64 in aligned chunks;
+// resource_stream_get_range returns an arbitrary byte slice
+// decoding only the base64 groups that cover it (a slice
+// cannot carry the whole-entry fingerprint, so it is
+// explicitly the unverified-slice operation -- verify the
+// entry first when that matters). Canonical LF bundles
+// only: a CRLF-converted bundle fails the END checksum
+// here (resource_parse remains the tolerant whole-file
+// path).
+
+struct ResourceStream {
+    ok: Bool,
+    error: String,
+    path: String,
+    entries: List<ResourceIndexEntry>,
+    file_size: Int,
+    chunk_bytes: Int,
+    peak_buffer_bytes: Int,
+}
+
+fn resource_stream_bad(path: &String, error: &String) -> ResourceStream {
+    return ResourceStream { ok: false, error: resource_copy(error), path: resource_copy(path), entries: [], file_size: 0, chunk_bytes: 0, peak_buffer_bytes: 0 };
+}
+
+fn resource_stream_open(path: &String) -> ResourceStream {
+    return resource_stream_open_chunked(path, 65536);
+}
+
+fn resource_stream_open_chunked(path: &String, chunk_bytes: Int) -> ResourceStream {
+    var chunk = chunk_bytes;
+    if chunk < 64 {
+        chunk = 64;
+    }
+    if chunk > 1048576 {
+        chunk = 1048576;
+    }
+    let stat = io_stat(path, true);
+    if stat[0] != 0 {
+        return resource_stream_bad(path, &"cannot stat bundle file");
+    }
+    if stat[1] != 0 {
+        return resource_stream_bad(path, &"bundle path is not a regular file");
+    }
+    let file_size = stat[2];
+    var entries: List<ResourceIndexEntry> = [];
+    var hasher = sha256_new();
+    var hasher_at_line_start = sha256_new();
+    var line_index = 0;
+    var expected_count = 0 - 1;
+    var total_declared = 0;
+    var header = "";
+    var spaces = 0;
+    var payload_len = 0;
+    var data_offset = 0;
+    var line_start = 0;
+    var peak = chunk;
+    var saw_end = false;
+    var offset = 0;
+    while offset < file_size {
+        var want = chunk;
+        if offset + want > file_size {
+            want = file_size - offset;
+        }
+        let piece = match io_read_range(path, offset, want) {
+            Ok(text) => text,
+            Err(errno) => {
+                return resource_stream_bad(path, &"cannot read bundle file");
+            },
+        };
+        if piece.len() != want {
+            return resource_stream_bad(path, &"bundle file changed size while streaming");
+        }
+        var segment = "";
+        var segment_start = 0;
+        var i = 0;
+        while i < piece.len() {
+            let b = piece.byte_at(i);
+            let at = offset + i;
+            if b == 10 {
+                segment = piece.slice(segment_start, i);
+                // Finalize one line. The hasher includes the
+                // newline; hasher_at_line_start does not
+                // include this line at all.
+                sha256_update(&mut hasher, &segment);
+                sha256_update(&mut hasher, &"\n");
+                if line_index == 0 {
+                    if header != "YEVRES1" {
+                        return resource_stream_bad(path, &"bad magic (not a YEVRES1 bundle)");
+                    }
+                } else if line_index == 1 {
+                    expected_count = resource_parse_count(&header);
+                    if expected_count < 0 || expected_count > RESOURCE_MAX_ENTRIES {
+                        return resource_stream_bad(path, &"bad entry count");
+                    }
+                } else if line_index - 2 < expected_count {
+                    let fields = resource_split_spaces(&header);
+                    if fields.len() != 4 {
+                        return resource_stream_bad(path, &"malformed entry line");
+                    }
+                    var name = "";
+                    match base64_decode(&fields[0]) {
+                        Some(decoded) => {
+                            name = decoded;
+                        },
+                        None => {
+                            return resource_stream_bad(path, &"entry name is not valid base64");
+                        },
+                    };
+                    if name.len() == 0 || resource_name_has_nul(&name) {
+                        return resource_stream_bad(path, &"bad entry name");
+                    }
+                    if !resource_kind_valid(&fields[1]) {
+                        return resource_stream_bad(path, &"unknown entry kind");
+                    }
+                    let declared = resource_parse_count(&fields[2]);
+                    if declared < 0 || declared > RESOURCE_MAX_ENTRY_BYTES {
+                        return resource_stream_bad(path, &"bad entry length");
+                    }
+                    if fields[3].len() != 64 {
+                        return resource_stream_bad(path, &"bad entry fingerprint");
+                    }
+                    var want_payload = 1;
+                    if declared > 0 {
+                        want_payload = 4 * ((declared + 2) / 3);
+                    }
+                    if payload_len != want_payload {
+                        return resource_stream_bad(path, &"entry payload length mismatch");
+                    }
+                    total_declared = total_declared + declared;
+                    if total_declared > RESOURCE_MAX_TOTAL_BYTES {
+                        return resource_stream_bad(path, &"bundle exceeds total size limit");
+                    }
+                    var dup = 0;
+                    while dup < entries.len() {
+                        if &entries[dup].name == &name {
+                            return resource_stream_bad(path, &"duplicate entry name");
+                        }
+                        dup = dup + 1;
+                    }
+                    entries.push(ResourceIndexEntry { name: name, kind: resource_copy(&fields[1]), size: declared, sha256: resource_copy(&fields[3]), line_start: line_start, line_end: at, data_offset: data_offset, data_len: payload_len });
+                } else if line_index - 2 == expected_count {
+                    let fields = resource_split_spaces(&header);
+                    if fields.len() != 3 || fields[0] != "END" {
+                        return resource_stream_bad(path, &"missing END trailer");
+                    }
+                    if resource_parse_count(&fields[1]) != expected_count {
+                        return resource_stream_bad(path, &"trailer count mismatch");
+                    }
+                    if sha256_final_hex(&hasher_at_line_start) != fields[2] {
+                        return resource_stream_bad(path, &"bundle checksum mismatch (tampered or truncated)");
+                    }
+                    saw_end = true;
+                } else {
+                    return resource_stream_bad(path, &"trailing data after END trailer");
+                }
+                line_index = line_index + 1;
+                line_start = at + 1;
+                header = "";
+                spaces = 0;
+                payload_len = 0;
+                data_offset = 0;
+                hasher_at_line_start = sha256_clone(&hasher);
+                segment_start = i + 1;
+            } else {
+                if line_index >= 2 && expected_count >= 0 && line_index - 2 < expected_count && spaces >= 4 {
+                    // Payload field: count only, never buffer.
+                    if payload_len == 0 {
+                        data_offset = at;
+                    }
+                    payload_len = payload_len + 1;
+                } else {
+                    if b == 32 {
+                        spaces = spaces + 1;
+                        if spaces == 4 && line_index >= 2 {
+                            // Header complete; the payload
+                            // starts at the next byte.
+                            i = i + 1;
+                            continue;
+                        }
+                    }
+                    header += piece.slice(i, i + 1);
+                    if header.len() > 65536 {
+                        return resource_stream_bad(path, &"bundle header line too long");
+                    }
+                    if chunk + header.len() > peak {
+                        peak = chunk + header.len();
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        if segment_start < piece.len() {
+            sha256_update(&mut hasher, &piece.slice(segment_start, piece.len()));
+        }
+        offset = offset + want;
+    }
+    if !saw_end {
+        return resource_stream_bad(path, &"missing END trailer");
+    }
+    if line_start != file_size {
+        return resource_stream_bad(path, &"trailing data after END trailer");
+    }
+    return ResourceStream { ok: true, error: "", path: resource_copy(path), entries: entries, file_size: file_size, chunk_bytes: chunk, peak_buffer_bytes: peak };
+}
+
+fn resource_stream_index_of(stream: &ResourceStream, name: &String) -> Int {
+    var i = 0;
+    while i < stream.entries.len() {
+        if &stream.entries[i].name == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn resource_stream_names(stream: &ResourceStream) -> List<String> {
+    var names: List<String> = [];
+    var i = 0;
+    while i < stream.entries.len() {
+        names.push(resource_copy(&stream.entries[i].name));
+        i = i + 1;
+    }
+    return names;
+}
+
+// Decode one entry from disk by range and verify its
+// fingerprint. Only this entry's payload is materialised.
+fn resource_stream_get(stream: &ResourceStream, name: &String) -> Option<String> {
+    if !stream.ok {
+        return Option::None;
+    }
+    let at = resource_stream_index_of(stream, name);
+    if at < 0 {
+        return Option::None;
+    }
+    let entry = &stream.entries[at];
+    if entry.size == 0 {
+        if sha256_hex(&"") == entry.sha256 {
+            return Option::Some("");
+        }
+        return Option::None;
+    }
+    let encoded = match io_read_range(&stream.path, entry.data_offset, entry.data_len) {
+        Ok(text) => text,
+        Err(errno) => {
+            return Option::None;
+        },
+    };
+    if encoded.len() != entry.data_len {
+        return Option::None;
+    }
+    match base64_decode(&encoded) {
+        Some(data) => {
+            if data.len() != entry.size {
+                return Option::None;
+            }
+            if sha256_hex(&data) != entry.sha256 {
+                return Option::None;
+            }
+            return Option::Some(data);
+        },
+        None => {
+            return Option::None;
+        },
+    };
+    return Option::None;
+}
+
+// Verify one entry's fingerprint streaming its base64 from
+// disk in aligned chunks; the decoded entry is never held
+// whole. chunk_bytes is rounded down to a multiple of 4
+// base64 characters (minimum 4).
+fn resource_stream_verify_entry(stream: &ResourceStream, name: &String, chunk_bytes: Int) -> Bool {
+    if !stream.ok {
+        return false;
+    }
+    let at = resource_stream_index_of(stream, name);
+    if at < 0 {
+        return false;
+    }
+    let entry = &stream.entries[at];
+    var chunk = chunk_bytes / 4 * 4;
+    if chunk < 4 {
+        chunk = 4;
+    }
+    if chunk > 1048576 {
+        chunk = 1048576;
+    }
+    var hasher = sha256_new();
+    var decoded_total = 0;
+    var done = 0;
+    while done < entry.data_len {
+        var want = chunk;
+        if done + want > entry.data_len {
+            want = entry.data_len - done;
+        }
+        let piece = match io_read_range(&stream.path, entry.data_offset + done, want) {
+            Ok(text) => text,
+            Err(errno) => {
+                return false;
+            },
+        };
+        if piece.len() != want {
+            return false;
+        }
+        if entry.size == 0 {
+            if piece != "-" {
+                return false;
+            }
+        } else {
+            match base64_decode(&piece) {
+                Some(data) => {
+                    sha256_update(&mut hasher, &data);
+                    decoded_total = decoded_total + data.len();
+                },
+                None => {
+                    return false;
+                },
+            };
+        }
+        done = done + want;
+    }
+    return decoded_total == entry.size && sha256_final_hex(&hasher) == entry.sha256;
+}
+
+// Arbitrary byte slice of one entry, decoding only the
+// base64 groups covering [offset, offset+length). Short at
+// the entry end, empty past it; None for unknown entry or
+// negative offset/length. Unverified slice: see header.
+fn resource_stream_get_range(stream: &ResourceStream, name: &String, offset: Int, length: Int) -> Option<String> {
+    if !stream.ok || offset < 0 || length < 0 {
+        return Option::None;
+    }
+    let at = resource_stream_index_of(stream, name);
+    if at < 0 {
+        return Option::None;
+    }
+    let entry = &stream.entries[at];
+    if offset >= entry.size || length == 0 {
+        return Option::Some("");
+    }
+    var want = length;
+    if offset + want > entry.size {
+        want = entry.size - offset;
+    }
+    let first_group = offset / 3;
+    let last_byte = offset + want - 1;
+    let last_group = last_byte / 3;
+    let b64_start = entry.data_offset + first_group * 4;
+    let b64_len = (last_group - first_group + 1) * 4;
+    let encoded = match io_read_range(&stream.path, b64_start, b64_len) {
+        Ok(text) => text,
+        Err(errno) => {
+            return Option::None;
+        },
+    };
+    if encoded.len() != b64_len {
+        return Option::None;
+    }
+    match base64_decode(&encoded) {
+        Some(data) => {
+            let skip = offset - first_group * 3;
+            if skip + want > data.len() {
+                return Option::None;
+            }
+            return Option::Some(data.slice(skip, skip + want));
+        },
+        None => {
+            return Option::None;
+        },
+    };
+    return Option::None;
 }
