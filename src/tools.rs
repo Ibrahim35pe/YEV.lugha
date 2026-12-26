@@ -557,6 +557,12 @@ pub fn effective_dependencies(
 ) -> Vec<(String, String)> {
     let mut deps = manifest.dependencies.clone();
     if let Some(enabled) = enabled_optionals {
+        // Optional dependencies the enabled set does not
+        // name do not participate -- including ones the
+        // manifest's own `default` feature enabled at parse
+        // time when the dependent asked for
+        // default-features = false (closure11).
+        deps.retain(|(name, _)| !manifest.optional_names.contains(name) || enabled.contains(name));
         for dep in &manifest.optional_dependencies {
             if enabled.contains(&dep.0) && !deps.iter().any(|(n, _)| n == &dep.0) {
                 deps.push(dep.clone());
@@ -6555,8 +6561,31 @@ pub fn project_context(dir: &std::path::Path) -> Result<ProjectContext, String> 
 pub fn resolve_project_graph(
     dir: &std::path::Path,
 ) -> Result<(ProjectContext, Vec<ResolvedPackage>), String> {
+    resolve_project_graph_with_features(dir, &[], true)
+}
+
+/// As `resolve_project_graph`, with root features requested
+/// from the command line (`yevc build --features a,b
+/// [--no-default-features]`, closure11). Requested features
+/// enable the root manifest's optional dependencies (for a
+/// workspace, each root that declares the feature; an
+/// unknown feature on every root is an error). With
+/// `allow_default` false, the root's `default` feature does
+/// not enable its optional dependencies.
+pub fn resolve_project_graph_with_features(
+    dir: &std::path::Path,
+    root_features: &[String],
+    allow_default: bool,
+) -> Result<(ProjectContext, Vec<ResolvedPackage>), String> {
     let ctx = project_context(dir)?;
-    let resolved = resolve_graph(&ctx.roots(), &ctx.extra, &ctx.locals(), &ctx.pins())?;
+    let resolved = resolve_graph_with_root_features(
+        &ctx.roots(),
+        &ctx.extra,
+        &ctx.locals(),
+        &ctx.pins(),
+        root_features,
+        allow_default,
+    )?;
     if let Some(lock) = &ctx.lock {
         verify_lock_integrity(lock, &resolved)?;
     }
@@ -6633,6 +6662,58 @@ pub fn resolve_graph(
     locals: &[(String, std::path::PathBuf)],
     pins: &[LockedDep],
 ) -> Result<Vec<ResolvedPackage>, String> {
+    resolve_graph_with_root_features(roots, extra, locals, pins, &[], true)
+}
+
+/// `resolve_graph` with command-line root features (see
+/// `resolve_project_graph_with_features`).
+pub fn resolve_graph_with_root_features(
+    roots: &[(Manifest, std::path::PathBuf)],
+    extra: &[std::path::PathBuf],
+    locals: &[(String, std::path::PathBuf)],
+    pins: &[LockedDep],
+    root_features: &[String],
+    allow_default: bool,
+) -> Result<Vec<ResolvedPackage>, String> {
+    // Enabled optional dependencies per root, from the
+    // requested features. A feature no root declares is an
+    // error; a root that does not declare a feature another
+    // root declares simply does not enable it.
+    let mut root_enabled: Vec<Option<std::collections::HashSet<String>>> = Vec::new();
+    if root_features.is_empty() && allow_default {
+        root_enabled = roots.iter().map(|_| None).collect();
+    } else {
+        let mut any_declared = vec![false; root_features.len()];
+        for (manifest, _) in roots {
+            let declared: Vec<String> = root_features
+                .iter()
+                .enumerate()
+                .filter(|(i, feature)| {
+                    let has = manifest.features.iter().any(|(n, _)| n == *feature);
+                    if has {
+                        any_declared[*i] = true;
+                    }
+                    has
+                })
+                .map(|(_, feature)| feature.clone())
+                .collect();
+            let enabled = expand_features(manifest, &declared, allow_default)
+                .map_err(|e| format!("yev.toml: {e}"))?;
+            root_enabled.push(Some(enabled));
+        }
+        for (i, feature) in root_features.iter().enumerate() {
+            if !any_declared[i] {
+                let names = roots
+                    .iter()
+                    .map(|(m, _)| format!("`{}`", m.name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!(
+                    "no root package ({names}) has a feature `{feature}`"
+                ));
+            }
+        }
+    }
     let root_names: Vec<&str> = roots.iter().map(|(m, _)| m.name.as_str()).collect();
     // Fixpoint: collect constraints from roots + currently
     // chosen packages, re-pick every version and enabled
@@ -6679,12 +6760,12 @@ pub fn resolve_graph(
                     ));
                 }
             };
-        for (manifest, dir) in roots {
+        for (index, (manifest, dir)) in roots.iter().enumerate() {
             add_constraints(
                 manifest,
                 dir,
                 true,
-                None,
+                root_enabled[index].as_ref(),
                 format!("`{}`", manifest.name),
                 &mut constraints,
             );
