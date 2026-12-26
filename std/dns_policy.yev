@@ -1,0 +1,724 @@
+// YEV standard library: DNS resolver/server policy layer
+// (written in YEV) -- closure stage 11.
+//
+// The wave-11/12 DNS remainder list named, among others:
+// iterative recursion with QNAME minimisation, EDE
+// generation, ECS policy, cookie secret management and
+// response rate limiting. std/dns.yev already carries the
+// wire codec, DNSSEC, DoT/DoH/DoQ, TSIG, IXFR/UPDATE and
+// mDNS; this unit adds the policy decisions on top of it,
+// as pure functions a resolver or authoritative server
+// calls -- no sockets, no hidden state:
+//
+//   * Extended DNS Errors (RFC 8914): option encode/decode
+//     and the info-code registry names.
+//   * ECS privacy policy (RFC 7871 + RFC 7871bis practice):
+//     cap the source prefix a client reveals (default
+//     /24 IPv4, /56 IPv6), validate scope answers.
+//   * DNS cookies (RFC 7873) with the RFC 9018 server
+//     cookie construction (SipHash-2-4 over client IP,
+//     client cookie and timestamp) and secret rotation:
+//     validate against current and previous secrets inside
+//     a timestamp window, constant-time comparison.
+//   * Response rate limiting (draft-ietf-dnsop-rrl /
+//     BIND RRL shape): token bucket per (client prefix,
+//     response class) with deterministic slip.
+//   * QNAME minimisation (RFC 9156) planner + iterative
+//     response classifier: given the target and how much
+//     of it is already delegated, the next query to send;
+//     given a response, whether it is an answer, a
+//     delegation, a CNAME/DNAME step, NXDOMAIN/NODATA, or
+//     lame -- including the RFC 9156 fallback rules.
+//   * DNAME synthesis (RFC 6672): owner-name rewriting
+//     under a DNAME, with the apex itself excluded.
+//
+// Everything returns explicit ok/error or a named verdict;
+// nothing fails silently.
+
+import "dns.yev";
+
+fn dp_copy_str(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+
+fn dp_lower(s: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        var b = s.byte_at(i);
+        if b >= 65 && b <= 90 {
+            b = b + 32;
+        }
+        out += byte_string(b);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Constant-time equality for cookie/MAC comparison.
+fn dp_ct_equal(a: &String, b: &String) -> Bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    var diff = 0;
+    var i = 0;
+    while i < a.len() {
+        diff = diff | a.byte_at(i) ^ b.byte_at(i);
+        i = i + 1;
+    }
+    return diff == 0;
+}
+
+// ---- u64 as two 32-bit limbs (Int overflow is checked) ----
+struct DpU64 {
+    hi: Int,
+    lo: Int,
+}
+
+fn dp_u64(hi: Int, lo: Int) -> DpU64 {
+    return DpU64 { hi: hi & 4294967295, lo: lo & 4294967295 };
+}
+
+fn dp_u64_add(a: &DpU64, b: &DpU64) -> DpU64 {
+    let lo = a.lo + b.lo;
+    let carry = if lo > 4294967295 {
+        1
+    } else {
+        0
+    };
+    return dp_u64(a.hi + b.hi + carry, lo);
+}
+
+fn dp_u64_xor(a: &DpU64, b: &DpU64) -> DpU64 {
+    return DpU64 { hi: a.hi ^ b.hi, lo: a.lo ^ b.lo };
+}
+
+fn dp_u64_rotl(a: &DpU64, n: Int) -> DpU64 {
+    var hi = a.hi;
+    var lo = a.lo;
+    var r = n & 63;
+    if r >= 32 {
+        let t = hi;
+        hi = lo;
+        lo = t;
+        r = r - 32;
+    }
+    if r == 0 {
+        return DpU64 { hi: hi, lo: lo };
+    }
+    let nhi = (hi << r | lo >> 32 - r) & 4294967295;
+    let nlo = (lo << r | hi >> 32 - r) & 4294967295;
+    return DpU64 { hi: nhi, lo: nlo };
+}
+
+fn dp_u64_from_le(bytes: &String, at: Int) -> DpU64 {
+    var lo = 0;
+    var hi = 0;
+    var i = 0;
+    while i < 4 {
+        lo = lo | bytes.byte_at(at + i) << 8 * i;
+        hi = hi | bytes.byte_at(at + 4 + i) << 8 * i;
+        i = i + 1;
+    }
+    return DpU64 { hi: hi, lo: lo };
+}
+
+fn dp_u64_to_le(a: &DpU64) -> String {
+    var out = "";
+    var i = 0;
+    while i < 4 {
+        out += byte_string(a.lo >> 8 * i & 255);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 4 {
+        out += byte_string(a.hi >> 8 * i & 255);
+        i = i + 1;
+    }
+    return out;
+}
+
+// SipHash-2-4 (Aumasson/Bernstein), key 16 bytes.
+struct DpSip {
+    v0: DpU64,
+    v1: DpU64,
+    v2: DpU64,
+    v3: DpU64,
+}
+
+fn dp_sip_round(s: &mut DpSip) -> Unit {
+    s.v0 = dp_u64_add(&s.v0, &s.v1);
+    s.v1 = dp_u64_rotl(&s.v1, 13);
+    s.v1 = dp_u64_xor(&s.v1, &s.v0);
+    s.v0 = dp_u64_rotl(&s.v0, 32);
+    s.v2 = dp_u64_add(&s.v2, &s.v3);
+    s.v3 = dp_u64_rotl(&s.v3, 16);
+    s.v3 = dp_u64_xor(&s.v3, &s.v2);
+    s.v0 = dp_u64_add(&s.v0, &s.v3);
+    s.v3 = dp_u64_rotl(&s.v3, 21);
+    s.v3 = dp_u64_xor(&s.v3, &s.v0);
+    s.v2 = dp_u64_add(&s.v2, &s.v1);
+    s.v1 = dp_u64_rotl(&s.v1, 17);
+    s.v1 = dp_u64_xor(&s.v1, &s.v2);
+    s.v2 = dp_u64_rotl(&s.v2, 32);
+}
+
+fn dp_siphash24(key: &String, data: &String) -> String {
+    if key.len() != 16 {
+        return "";
+    }
+    let k0 = dp_u64_from_le(key, 0);
+    let k1 = dp_u64_from_le(key, 8);
+    var s = DpSip { v0: dp_u64_xor(&dp_u64(1936682341, 1886610805), &k0), v1: dp_u64_xor(&dp_u64(1685025377, 1852075885), &k1), v2: dp_u64_xor(&dp_u64(1819895653, 1852142177), &k0), v3: dp_u64_xor(&dp_u64(1952801890, 2037671283), &k1) };
+    var pos = 0;
+    while pos + 8 <= data.len() {
+        let m = dp_u64_from_le(data, pos);
+        s.v3 = dp_u64_xor(&s.v3, &m);
+        dp_sip_round(&mut s);
+        dp_sip_round(&mut s);
+        s.v0 = dp_u64_xor(&s.v0, &m);
+        pos = pos + 8;
+    }
+    var last = dp_u64((data.len() & 255) << 24, 0);
+    var i = data.len() - 1;
+    while i >= pos {
+        let shift = 8 * (i - pos);
+        if shift < 32 {
+            last = dp_u64(last.hi, last.lo | data.byte_at(i) << shift);
+        } else {
+            last = dp_u64(last.hi | data.byte_at(i) << shift - 32, last.lo);
+        }
+        i = i - 1;
+    }
+    s.v3 = dp_u64_xor(&s.v3, &last);
+    dp_sip_round(&mut s);
+    dp_sip_round(&mut s);
+    s.v0 = dp_u64_xor(&s.v0, &last);
+    s.v2 = dp_u64_xor(&s.v2, &dp_u64(0, 255));
+    dp_sip_round(&mut s);
+    dp_sip_round(&mut s);
+    dp_sip_round(&mut s);
+    dp_sip_round(&mut s);
+    let out = dp_u64_xor(&dp_u64_xor(&s.v0, &s.v1), &dp_u64_xor(&s.v2, &s.v3));
+    return dp_u64_to_le(&out);
+}
+
+// ---- Extended DNS Errors (RFC 8914) ----
+struct DpEde {
+    ok: Bool,
+    error: String,
+    info_code: Int,
+    extra_text: String,
+}
+
+fn dp_ede_name(code: Int) -> String {
+    if code == 0 {
+        return "Other Error";
+    }
+    if code == 1 {
+        return "Unsupported DNSKEY Algorithm";
+    }
+    if code == 2 {
+        return "Unsupported DS Digest Type";
+    }
+    if code == 3 {
+        return "Stale Answer";
+    }
+    if code == 4 {
+        return "Forged Answer";
+    }
+    if code == 5 {
+        return "DNSSEC Indeterminate";
+    }
+    if code == 6 {
+        return "DNSSEC Bogus";
+    }
+    if code == 7 {
+        return "Signature Expired";
+    }
+    if code == 8 {
+        return "Signature Not Yet Valid";
+    }
+    if code == 9 {
+        return "DNSKEY Missing";
+    }
+    if code == 10 {
+        return "RRSIGs Missing";
+    }
+    if code == 11 {
+        return "No Zone Key Bit Set";
+    }
+    if code == 12 {
+        return "NSEC Missing";
+    }
+    if code == 13 {
+        return "Cached Error";
+    }
+    if code == 14 {
+        return "Not Ready";
+    }
+    if code == 15 {
+        return "Blocked";
+    }
+    if code == 16 {
+        return "Censored";
+    }
+    if code == 17 {
+        return "Filtered";
+    }
+    if code == 18 {
+        return "Prohibited";
+    }
+    if code == 19 {
+        return "Stale NXDOMAIN Answer";
+    }
+    if code == 20 {
+        return "Not Authoritative";
+    }
+    if code == 21 {
+        return "Not Supported";
+    }
+    if code == 22 {
+        return "No Reachable Authority";
+    }
+    if code == 23 {
+        return "Network Error";
+    }
+    if code == 24 {
+        return "Invalid Data";
+    }
+    if code == 25 {
+        return "Signature Expired before Valid";
+    }
+    if code == 26 {
+        return "Too Early";
+    }
+    if code == 27 {
+        return "Unsupported NSEC3 Iterations Value";
+    }
+    if code == 28 {
+        return "Unable to conform to policy";
+    }
+    if code == 29 {
+        return "Synthesized";
+    }
+    if code == 30 {
+        return "Invalid Query Type";
+    }
+    if code == 31 {
+        return "No Zone Key Bit Set (2)";
+    }
+    return "Unassigned";
+}
+
+fn dp_ede_option(info_code: Int, extra_text: &String) -> DnsEdnsOption {
+    if info_code < 0 || info_code > 65535 {
+        return DnsEdnsOption { code: 0 - 1, data: "" };
+    }
+    return DnsEdnsOption { code: 15, data: dns_u16be(info_code) + dp_copy_str(extra_text) };
+}
+
+fn dp_ede_parse(option: &DnsEdnsOption) -> DpEde {
+    if option.code != 15 || option.data.len() < 2 {
+        return DpEde { ok: false, error: "not an EDE option", info_code: 0 - 1, extra_text: "" };
+    }
+    return DpEde { ok: true, error: "", info_code: dns_read_u16(&option.data, 0), extra_text: option.data.slice(2, option.data.len()) };
+}
+
+// All EDE options in a message (a response may carry
+// several); malformed ones are reported, not dropped.
+fn dp_ede_from_message(message: &DnsRawMessage) -> List<DpEde> {
+    var out: List<DpEde> = [];
+    var i = 0;
+    while i < message.edns_options.len() {
+        if message.edns_options[i].code == 15 {
+            out.push(dp_ede_parse(&message.edns_options[i]));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- ECS privacy policy (RFC 7871) ----
+struct DpEcsPolicy {
+    max_source_v4: Int,
+    max_source_v6: Int,
+    enabled: Bool,
+}
+
+fn dp_ecs_policy_default() -> DpEcsPolicy {
+    return DpEcsPolicy { max_source_v4: 24, max_source_v6: 56, enabled: true };
+}
+
+// Build the ECS option a privacy-respecting client sends:
+// the revealed prefix is capped by policy, whatever the
+// caller asked for. Disabled policy or bad input yields
+// code -1 (send no ECS), never a fuller address.
+fn dp_ecs_client_option(policy: &DpEcsPolicy, family: Int, wanted_prefix: Int, address: &String) -> DnsEdnsOption {
+    if !policy.enabled {
+        return DnsEdnsOption { code: 0 - 1, data: "" };
+    }
+    let cap = if family == 1 {
+        policy.max_source_v4
+    } else {
+        policy.max_source_v6
+    };
+    var prefix = wanted_prefix;
+    if prefix > cap {
+        prefix = cap;
+    }
+    if prefix < 0 {
+        prefix = 0;
+    }
+    return dns_edns_option_ecs(family, prefix, 0, address);
+}
+
+// Validate an ECS answer against the query that produced
+// it: family must match, scope must not exceed source
+// (RFC 7871 7.1.2), and a scope broader than the revealed
+// prefix is a privacy-relevant fact the caller sees.
+struct DpEcsVerdict {
+    ok: Bool,
+    error: String,
+    cache_prefix: Int,
+    broader_than_query: Bool,
+}
+
+fn dp_ecs_check_answer(query: &DnsEdnsOption, answer: &DnsEdnsOption) -> DpEcsVerdict {
+    let q = dns_parse_ecs(query);
+    let a = dns_parse_ecs(answer);
+    if !q.ok || !a.ok {
+        return DpEcsVerdict { ok: false, error: "malformed ECS", cache_prefix: 0 - 1, broader_than_query: false };
+    }
+    if q.family != a.family {
+        return DpEcsVerdict { ok: false, error: "ECS family mismatch", cache_prefix: 0 - 1, broader_than_query: false };
+    }
+    if a.scope_prefix > a.source_prefix {
+        return DpEcsVerdict { ok: false, error: "ECS scope exceeds source prefix", cache_prefix: 0 - 1, broader_than_query: false };
+    }
+    return DpEcsVerdict { ok: true, error: "", cache_prefix: a.scope_prefix, broader_than_query: a.scope_prefix < q.source_prefix };
+}
+
+// ---- DNS cookies (RFC 7873 + RFC 9018) ----
+// Server cookie: Version(1) | Reserved(3) | Timestamp(4) |
+// Hash(8) = SipHash-2-4(secret, client_ip | client_cookie |
+// version+reserved+timestamp) truncated to 8 bytes -- the
+// RFC 9018 construction. Timestamps are seconds since the
+// epoch supplied by the caller (no hidden clock).
+fn dp_cookie_server(secret: &String, client_ip: &String, client_cookie: &String, timestamp: Int) -> String {
+    if secret.len() != 16 || client_cookie.len() != 8 || client_ip.len() != 4 && client_ip.len() != 16 {
+        return "";
+    }
+    var header = byte_string(1) + byte_string(0) + byte_string(0) + byte_string(0) + byte_string(timestamp >> 24 & 255) + byte_string(timestamp >> 16 & 255) + byte_string(timestamp >> 8 & 255) + byte_string(timestamp & 255);
+    var input = dp_copy_str(client_ip) + dp_copy_str(client_cookie) + header;
+    let hash = dp_siphash24(secret, &input);
+    if hash.len() != 8 {
+        return "";
+    }
+    return header + hash;
+}
+
+struct DpCookieVerdict {
+    ok: Bool,
+    error: String,
+    timestamp: Int,
+    used_previous_secret: Bool,
+}
+
+// Validate a presented server cookie. `previous_secret`
+// may be "" (no rotation in progress). A cookie is fresh
+// when its timestamp is within [now-max_age, now+skew].
+fn dp_cookie_validate(secret: &String, previous_secret: &String, client_ip: &String, client_cookie: &String, server_cookie: &String, now: Int, max_age: Int, skew: Int) -> DpCookieVerdict {
+    if server_cookie.len() != 16 {
+        return DpCookieVerdict { ok: false, error: "bad server cookie length", timestamp: 0 - 1, used_previous_secret: false };
+    }
+    if server_cookie.byte_at(0) != 1 {
+        return DpCookieVerdict { ok: false, error: "unsupported cookie version", timestamp: 0 - 1, used_previous_secret: false };
+    }
+    let ts = server_cookie.byte_at(4) << 24 | server_cookie.byte_at(5) << 16 | server_cookie.byte_at(6) << 8 | server_cookie.byte_at(7);
+    if ts < now - max_age || ts > now + skew {
+        return DpCookieVerdict { ok: false, error: "server cookie stale", timestamp: ts, used_previous_secret: false };
+    }
+    let expected = dp_cookie_server(secret, client_ip, client_cookie, ts);
+    if expected.len() == 16 && dp_ct_equal(&expected, server_cookie) {
+        return DpCookieVerdict { ok: true, error: "", timestamp: ts, used_previous_secret: false };
+    }
+    if previous_secret.len() == 16 {
+        let old = dp_cookie_server(previous_secret, client_ip, client_cookie, ts);
+        if old.len() == 16 && dp_ct_equal(&old, server_cookie) {
+            return DpCookieVerdict { ok: true, error: "", timestamp: ts, used_previous_secret: true };
+        }
+    }
+    return DpCookieVerdict { ok: false, error: "server cookie mismatch", timestamp: ts, used_previous_secret: false };
+}
+
+// ---- Response rate limiting ----
+// Token bucket per key; the caller keys by client prefix +
+// response class (e.g. "203.0.113.0/24|nxdomain"). Time is
+// caller-supplied milliseconds. Verdicts: 0 respond,
+// 1 slip (send truncated TC=1 response), 2 drop. Slip is
+// deterministic: every slip_every-th limited response is
+// slipped instead of dropped (0 = never slip).
+struct DpRrlBucket {
+    key: String,
+    tokens_milli: Int,
+    last_ms: Int,
+    limited_count: Int,
+}
+
+struct DpRrl {
+    rate_per_sec: Int,
+    burst: Int,
+    slip_every: Int,
+    buckets: List<DpRrlBucket>,
+}
+
+fn dp_rrl_new(rate_per_sec: Int, burst: Int, slip_every: Int) -> DpRrl {
+    return DpRrl { rate_per_sec: rate_per_sec, burst: burst, slip_every: slip_every, buckets: [] };
+}
+
+fn dp_rrl_bucket_value(b: &DpRrlBucket) -> DpRrlBucket {
+    return DpRrlBucket { key: dp_copy_str(&b.key), tokens_milli: b.tokens_milli, last_ms: b.last_ms, limited_count: b.limited_count };
+}
+
+fn dp_rrl_decide(rrl: &mut DpRrl, key: &String, now_ms: Int) -> Int {
+    var at = 0 - 1;
+    var i = 0;
+    while i < rrl.buckets.len() {
+        if rrl.buckets[i].key == key {
+            at = i;
+        }
+        i = i + 1;
+    }
+    if at < 0 {
+        rrl.buckets.push(DpRrlBucket { key: dp_copy_str(key), tokens_milli: rrl.burst * 1000, last_ms: now_ms, limited_count: 0 });
+        at = rrl.buckets.len() - 1;
+    }
+    var bucket = dp_rrl_bucket_value(&rrl.buckets[at]);
+    if now_ms > bucket.last_ms {
+        let refill = (now_ms - bucket.last_ms) * rrl.rate_per_sec;
+        bucket.tokens_milli = bucket.tokens_milli + refill;
+        let cap = rrl.burst * 1000;
+        if bucket.tokens_milli > cap {
+            bucket.tokens_milli = cap;
+        }
+        bucket.last_ms = now_ms;
+    }
+    var verdict = 0;
+    if bucket.tokens_milli >= 1000 {
+        bucket.tokens_milli = bucket.tokens_milli - 1000;
+    } else {
+        bucket.limited_count = bucket.limited_count + 1;
+        if rrl.slip_every > 0 && bucket.limited_count % rrl.slip_every == 0 {
+            verdict = 1;
+        } else {
+            verdict = 2;
+        }
+    }
+    rrl.buckets[at] = bucket;
+    return verdict;
+}
+
+fn dp_rrl_verdict_name(verdict: Int) -> String {
+    if verdict == 0 {
+        return "respond";
+    }
+    if verdict == 1 {
+        return "slip";
+    }
+    return "drop";
+}
+
+// RRL key for a client address: IPv4 /24, IPv6 /56 by
+// default (the usual aggregation), plus response class.
+fn dp_rrl_key(client_ip: &String, response_class: &String) -> String {
+    var prefix = "";
+    if client_ip.len() == 4 {
+        prefix = to_string(client_ip.byte_at(0)) + "." + to_string(client_ip.byte_at(1)) + "." + to_string(client_ip.byte_at(2)) + ".0/24";
+    } else if client_ip.len() == 16 {
+        var i = 0;
+        while i < 7 {
+            let hex = "0123456789abcdef";
+            prefix += hex.slice(client_ip.byte_at(i) / 16, client_ip.byte_at(i) / 16 + 1);
+            prefix += hex.slice(client_ip.byte_at(i) % 16, client_ip.byte_at(i) % 16 + 1);
+            i = i + 1;
+        }
+        prefix += "/56";
+    } else {
+        return "";
+    }
+    return prefix + "|" + dp_copy_str(response_class);
+}
+
+// ---- QNAME minimisation (RFC 9156) + iteration ----
+// Labels of a presentation name, left to right, without
+// the root. "www.example.com" -> ["www","example","com"].
+fn dp_labels(name: &String) -> List<String> {
+    var out: List<String> = [];
+    var start = 0;
+    var i = 0;
+    var n = dp_copy_str(name);
+    if n.len() > 0 && n.byte_at(n.len() - 1) == 46 {
+        n = n.slice(0, n.len() - 1);
+    }
+    while i <= n.len() {
+        if i == n.len() || n.byte_at(i) == 46 {
+            if i > start {
+                out.push(dp_lower(&n.slice(start, i)));
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn dp_join_labels(labels: &List<String>, from: Int) -> String {
+    var out = "";
+    var i = from;
+    while i < labels.len() {
+        if out.len() > 0 {
+            out += ".";
+        }
+        out += dp_copy_str(&labels[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+struct DpMinStep {
+    query_name: String,
+    query_type: Int,
+    is_final: Bool,
+    revealed_labels: Int,
+}
+
+// Next minimised query: `known_depth` labels from the
+// right are already known to be delegated (0 = only the
+// root is known). Intermediate steps ask NS for one more
+// label; the final step asks the real qtype for the full
+// name. Strict mode reveals exactly one label per step.
+fn dp_minimise_next(target: &String, qtype: Int, known_depth: Int) -> DpMinStep {
+    let labels = dp_labels(target);
+    let total = labels.len();
+    if total == 0 || known_depth >= total {
+        return DpMinStep { query_name: dp_join_labels(&labels, 0), query_type: qtype, is_final: true, revealed_labels: total };
+    }
+    let reveal = known_depth + 1;
+    if reveal >= total {
+        return DpMinStep { query_name: dp_join_labels(&labels, 0), query_type: qtype, is_final: true, revealed_labels: total };
+    }
+    return DpMinStep { query_name: dp_join_labels(&labels, total - reveal), query_type: 2, is_final: false, revealed_labels: reveal };
+}
+
+// Classify an iterative response. Verdicts:
+// "answer" "delegation" "cname" "dname" "nxdomain"
+// "nodata" "lame" "error". `zone` is the zone the server
+// was authoritative for ("" = root); a delegation must
+// name a zone at or below the query name and strictly
+// below `zone`, otherwise the response is lame.
+struct DpIterVerdict {
+    verdict: String,
+    next_zone: String,
+    target: String,
+    detail: String,
+}
+
+fn dp_name_below(name: &String, zone: &String) -> Bool {
+    let n = dp_labels(name);
+    let z = dp_labels(zone);
+    if n.len() <= z.len() {
+        return false;
+    }
+    var i = 0;
+    while i < z.len() {
+        if n[n.len() - z.len() + i] != z[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn dp_name_at_or_below(name: &String, zone: &String) -> Bool {
+    if dp_lower(name) == dp_lower(zone) {
+        return true;
+    }
+    return dp_name_below(name, zone);
+}
+
+fn dp_classify_response(message: &DnsRawMessage, query_name: &String, qtype: Int, zone: &String) -> DpIterVerdict {
+    if !message.ok {
+        return DpIterVerdict { verdict: "error", next_zone: "", target: "", detail: dp_copy_str(&message.error) };
+    }
+    if message.rcode == 3 {
+        return DpIterVerdict { verdict: "nxdomain", next_zone: "", target: "", detail: "NXDOMAIN" };
+    }
+    if message.rcode != 0 {
+        return DpIterVerdict { verdict: "error", next_zone: "", target: "", detail: "rcode " + to_string(message.rcode) };
+    }
+    var i = 0;
+    while i < message.answers.len() {
+        let r = message.answers[i];
+        if r.rtype == qtype && dp_lower(&r.name) == dp_lower(query_name) {
+            return DpIterVerdict { verdict: "answer", next_zone: "", target: "", detail: "" };
+        }
+        if r.rtype == 5 {
+            return DpIterVerdict { verdict: "cname", next_zone: "", target: dp_copy_str(&r.name), detail: "CNAME in answer" };
+        }
+        if r.rtype == 39 {
+            return DpIterVerdict { verdict: "dname", next_zone: "", target: dp_copy_str(&r.name), detail: "DNAME in answer" };
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < message.authorities.len() {
+        let r = message.authorities[i];
+        if r.rtype == 2 {
+            if dp_name_below(&r.name, zone) && dp_name_at_or_below(query_name, &r.name) {
+                return DpIterVerdict { verdict: "delegation", next_zone: dp_lower(&r.name), target: "", detail: "" };
+            }
+            return DpIterVerdict { verdict: "lame", next_zone: "", target: "", detail: "delegation outside query path" };
+        }
+        if r.rtype == 6 {
+            return DpIterVerdict { verdict: "nodata", next_zone: "", target: "", detail: "SOA in authority" };
+        }
+        i = i + 1;
+    }
+    if message.authoritative {
+        return DpIterVerdict { verdict: "nodata", next_zone: "", target: "", detail: "authoritative empty answer" };
+    }
+    return DpIterVerdict { verdict: "lame", next_zone: "", target: "", detail: "no answer and no delegation" };
+}
+
+// RFC 9156 fallback: when a minimised NS query gets
+// NXDOMAIN or an error, retry with the full QNAME (the
+// intermediate name may not exist as a zone cut). Returns
+// the step to send next, or is_final with query_type -1
+// when no fallback applies.
+fn dp_minimise_fallback(target: &String, qtype: Int, verdict: &String) -> DpMinStep {
+    if verdict == "nxdomain" || verdict == "error" || verdict == "lame" {
+        return DpMinStep { query_name: dp_lower(target), query_type: qtype, is_final: true, revealed_labels: dp_labels(target).len() };
+    }
+    return DpMinStep { query_name: "", query_type: 0 - 1, is_final: true, revealed_labels: 0 };
+}
+
+// ---- DNAME synthesis (RFC 6672) ----
+// Rewrite `name` under DNAME owner `owner` -> `target`.
+// The owner itself is NOT rewritten (its own records stay);
+// strict descendants are. "" when not applicable.
+fn dp_dname_synthesize(name: &String, owner: &String, target: &String) -> String {
+    if !dp_name_below(name, owner) {
+        return "";
+    }
+    let n = dp_labels(name);
+    let o = dp_labels(owner);
+    let prefix_len = n.len() - o.len();
+    var prefix: List<String> = [];
+    var i = 0;
+    while i < prefix_len {
+        prefix.push(dp_copy_str(&n[i]));
+        i = i + 1;
+    }
+    return dp_join_labels(&prefix, 0) + "." + dp_lower(target);
+}

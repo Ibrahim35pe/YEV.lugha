@@ -29,6 +29,7 @@ const DB_BOOL: Int = 1;
 const DB_INT: Int = 2;
 const DB_FLOAT: Int = 3;
 const DB_TEXT: Int = 4;
+const DB_BLOB: Int = 5;
 
 const DB_OP_EQ: Int = 0;
 const DB_OP_NE: Int = 1;
@@ -88,6 +89,11 @@ fn db_int(v: Int) -> DbValue {
 fn db_float(v: Float) -> DbValue {
     return DbValue { kind: DB_FLOAT, i: 0, f: v, s: "", b: false };
 }
+fn db_blob(v: &String) -> DbValue {
+    return DbValue {
+        kind: DB_BLOB, i: 0, f: 0.0, s: v.slice(0, v.len()), b: false
+    };
+}
 fn db_text(v: &String) -> DbValue {
     return DbValue {
         kind: DB_TEXT, i: 0, f: 0.0, s: v.slice(0, v.len()), b: false
@@ -120,6 +126,7 @@ fn db_kind_name(kind: Int) -> String {
     if kind == DB_INT { return "int"; }
     if kind == DB_FLOAT { return "float"; }
     if kind == DB_TEXT { return "text"; }
+    if kind == DB_BLOB { return "blob"; }
     return "unknown";
 }
 fn db_is_nan(x: Float) -> Bool {
@@ -223,6 +230,21 @@ fn db_value_to_string(v: &DbValue) -> String {
 // (so 2 == 2.0); NaN sorts after every other number and equals
 // only NaN here (a query order must be total, unlike IEEE).
 // Returns -1, 0 or 1.
+fn db_compare_int_float(i: Int, f: Float) -> Int {
+    if f >= 9223372036854775808.0 {
+        return 0 - 1;
+    }
+    if f < 0.0 - 9223372036854775808.0 {
+        return 1;
+    }
+    let fi = toInt(f);
+    if i < fi { return 0 - 1; }
+    if i > fi { return 1; }
+    let ff = toFloat(fi);
+    if f > ff { return 0 - 1; }
+    if f < ff { return 1; }
+    return 0;
+}
 fn db_value_compare(a: &DbValue, b: &DbValue) -> Int {
     if db_is_number(a) && db_is_number(b) {
         let fa = db_as_float(a);
@@ -244,8 +266,10 @@ fn db_value_compare(a: &DbValue, b: &DbValue) -> Int {
         if fa > fb {
             return 1;
         }
-        // Equal as floats: an int above 2^53 can still differ from
-        // the float it rounded to; keep ints exact among themselves.
+        // Equal as floats: an int above 2^53 can still differ
+        // from the float it rounded to (closure-pass defect:
+        // 9007199254740993 compared equal to 9007199254740992.0).
+        // Compare int/float exactly, SQLite-style.
         if a.kind == DB_INT && b.kind == DB_INT {
             if a.i < b.i {
                 return 0 - 1;
@@ -253,8 +277,12 @@ fn db_value_compare(a: &DbValue, b: &DbValue) -> Int {
             if a.i > b.i {
                 return 1;
             }
+            return 0;
         }
-        return 0;
+        if a.kind == DB_INT {
+            return db_compare_int_float(a.i, b.f);
+        }
+        return 0 - db_compare_int_float(b.i, a.f);
     }
     let rank_a = db_kind_rank(a.kind);
     let rank_b = db_kind_rank(b.kind);
@@ -273,7 +301,7 @@ fn db_value_compare(a: &DbValue, b: &DbValue) -> Int {
         }
         return 1;
     }
-    if a.kind == DB_TEXT {
+    if a.kind == DB_TEXT || a.kind == DB_BLOB {
         return db_string_compare(&a.s, &b.s);
     }
     return 0;
@@ -691,7 +719,9 @@ fn db_run(db: &Db, q: &DbQuery) -> DbResult {
         start = 0;
     }
     var end = picked.len();
-    if q.limit >= 0 && start + q.limit < end {
+    // Overflow-safe window: start + limit can wrap/abort for
+    // limit near Int max (closure-pass defect).
+    if q.limit >= 0 && q.limit < end - start {
         end = start + q.limit;
     }
     var rows: List<List<DbValue> > = [];
@@ -1001,6 +1031,9 @@ fn db_encode_cell(v: &DbValue) -> String {
     if v.kind == DB_TEXT {
         return "T" + db_escape(&v.s);
     }
+    if v.kind == DB_BLOB {
+        return "L" + db_escape(&v.s);
+    }
     return "N";
 }
 fn db_decode_cell(s: &String) -> Option<DbValue> {
@@ -1041,6 +1074,13 @@ fn db_decode_cell(s: &String) -> Option<DbValue> {
         }
         return Option::Some(db_text(&unescaped.text));
     }
+    if tag == 76 {
+        let unescaped = db_unescape(&payload);
+        if !unescaped.ok {
+            return Option::None;
+        }
+        return Option::Some(db_blob(&unescaped.text));
+    }
     return Option::None;
 }
 // Serialise the whole database (format in the header comment).
@@ -1074,9 +1114,55 @@ fn db_serialize(db: &Db) -> String {
     }
     return db_join_pieces(pieces);
 }
+fn db_dir_of(path: &String) -> String {
+    var last = 0 - 1;
+    var i = 0;
+    while i < path.len() {
+        if path.byte_at(i) == 47 {
+            last = i;
+        }
+        i = i + 1;
+    }
+    if last < 0 {
+        return ".";
+    }
+    if last == 0 {
+        return "/";
+    }
+    return path.slice(0, last);
+}
+// Crash-atomic snapshot save: write "<path>.tmp", fsync it,
+// rename over the database, fsync the directory, all under
+// an exclusive non-blocking writer lock on "<path>.lock"
+// (contended save fails fast with false). A crash or a
+// concurrent reader sees the old snapshot or the new one,
+// never a torn file. The .tmp/.lock sidecars are part of
+// the store; the rename replaces the inode, so permissions
+// of a pre-existing file are not preserved.
 fn db_save(db: &Db, path: &String) -> Bool {
+    let lock_path = path.slice(0, path.len()) + ".lock";
+    let handle = file_try_lock(&lock_path);
+    if handle < 0 {
+        return false;
+    }
     let text = db_serialize(db);
-    return write_file(path, &text);
+    let tmp = path.slice(0, path.len()) + ".tmp";
+    var ok = write_file(&tmp, &text);
+    if ok {
+        ok = fsync_file(&tmp);
+    }
+    if ok {
+        ok = rename_file(&tmp, path);
+    }
+    if ok {
+        let dir = db_dir_of(path);
+        ok = fsync_dir(&dir);
+    }
+    if !ok {
+        remove_file(&tmp);
+    }
+    file_unlock(handle);
+    return ok;
 }
 fn db_split_tabs(line: &String) -> List<String> {
     var out: List<String> = [];
@@ -1318,6 +1404,62 @@ fn db_rename_table(db: &mut Db, old_name: &String,
     if db_has_table(db, new_name) { return false; }
     db.tables[at].name = new_name.slice(0, new_name.len());
     return true;
+}
+
+// Drop a column and its cells. False (no change) for unknown
+// table/column or when it is the only column.
+fn db_drop_column(db: &mut Db, table: &String,
+                  column: &String) -> Bool {
+    let at = db_table_index(db, table);
+    if at < 0 {
+        return false;
+    }
+    let col = db_column_index_in(&db.tables[at].columns, column);
+    if col < 0 || db.tables[at].columns.len() <= 1 {
+        return false;
+    }
+    db.tables[at].columns.remove(col);
+    var i = 0;
+    while i < db.tables[at].rows.len() {
+        db.tables[at].rows[i].remove(col);
+        i = i + 1;
+    }
+    return true;
+}
+// Rename a column in place; refuses empty/colliding names.
+fn db_rename_column(db: &mut Db, table: &String,
+                    old_name: &String,
+                    new_name: &String) -> Bool {
+    if new_name.len() == 0 {
+        return false;
+    }
+    let at = db_table_index(db, table);
+    if at < 0 {
+        return false;
+    }
+    let col = db_column_index_in(&db.tables[at].columns, old_name);
+    if col < 0 {
+        return false;
+    }
+    if db_column_index_in(&db.tables[at].columns, new_name) >= 0 {
+        return false;
+    }
+    db.tables[at].columns[col] = new_name.slice(0, new_name.len());
+    return true;
+}
+// Serialized snapshot size in bytes (size monitoring without
+// touching disk).
+fn db_serialized_bytes(db: &Db) -> Int {
+    return db_serialize(db).len();
+}
+fn db_total_rows(db: &Db) -> Int {
+    var total = 0;
+    var i = 0;
+    while i < db.tables.len() {
+        total = total + db.tables[i].rows.len();
+        i = i + 1;
+    }
+    return total;
 }
 
 // ---- auto_pkg: SQLite file reader (real on-disk format) ----

@@ -1015,7 +1015,9 @@ fn hap_ahap_parameter_known(id: &String) -> Bool {
         || id == "AttackTime" || id == "DecayTime"
         || id == "ReleaseTime" || id == "Sustained"
         || id == "AudioVolume" || id == "AudioPitch"
-        || id == "AudioPan" || id == "AudioBrightness";
+        || id == "AudioPan" || id == "AudioBrightness"
+        || id == "HapticIntensityControl"
+        || id == "HapticSharpnessControl";
 }
 fn hap_ahap_parameter_range_ok(id: &String,
                                value: Float) -> Bool {
@@ -1023,7 +1025,8 @@ fn hap_ahap_parameter_range_ok(id: &String,
         return false;
     }
     if id == "HapticIntensity" || id == "HapticSharpness"
-        || id == "AudioVolume" || id == "AudioBrightness" {
+        || id == "AudioVolume" || id == "AudioBrightness"
+        || id == "HapticIntensityControl" {
         return value >= 0.0 && value <= 1.0;
     }
     if id == "AttackTime" || id == "DecayTime"
@@ -1033,7 +1036,8 @@ fn hap_ahap_parameter_range_ok(id: &String,
     if id == "Sustained" {
         return value == 0.0 || value == 1.0;
     }
-    if id == "AudioPitch" || id == "AudioPan" {
+    if id == "AudioPitch" || id == "AudioPan"
+        || id == "HapticSharpnessControl" {
         return value >= 0.0 - 1.0 && value <= 1.0;
     }
     return false;
@@ -1376,4 +1380,229 @@ fn hap_ahap_to_pattern(text: &String) -> HapPattern {
 // enough to the segment model (no audio, no curves, in bounds).
 fn hap_ahap_representable(text: &String) -> Bool {
     return hap_pattern_valid(&hap_ahap_to_pattern(text));
+}
+
+// ---------- Closure stage 10: AHAP parameter curves ----------
+// hap_ahap_to_pattern refuses parameter curves whole (exact
+// conversion is impossible in the segment model). This is
+// the explicit sampled conversion the caller opts into:
+// events give the base intensity/sharpness, an
+// HapticIntensityControl curve multiplies intensity and an
+// HapticSharpnessControl curve offsets sharpness (Apple
+// semantics), sampled every step_ms at segment midpoints
+// with linear interpolation between control points. Audio
+// events and overlapping haptic events are still refused
+// whole. Also fixed here: the validator now knows the real
+// curve parameter IDs (HapticIntensityControl /
+// HapticSharpnessControl), which it previously rejected.
+fn hap_ahap_curve_value_at(curve: &Json, at_seconds: Float,
+                           fallback: Float) -> Float {
+    let start = hap_ahap_get_number(curve, &"Time");
+    let points = hap_ahap_get(curve,
+        &"ParameterCurveControlPoints");
+    if !start.found || !points.found
+        || points.value.items.len() == 0 {
+        return fallback;
+    }
+    let local = at_seconds - start.value;
+    if local < 0.0 {
+        return fallback;
+    }
+    var previous_time = 0.0;
+    var previous_value = fallback;
+    var i = 0;
+    while i < points.value.items.len() {
+        let point = &points.value.items[i];
+        let at = hap_ahap_get_number(point, &"Time");
+        let value = hap_ahap_get_number(point,
+                                        &"ParameterValue");
+        if !at.found || !value.found {
+            return fallback;
+        }
+        if local <= at.value {
+            if i == 0 {
+                return value.value;
+            }
+            let span = at.value - previous_time;
+            if span <= 0.0 {
+                return value.value;
+            }
+            let fraction = (local - previous_time) / span;
+            return previous_value
+                + (value.value - previous_value) * fraction;
+        }
+        previous_time = at.value;
+        previous_value = value.value;
+        i = i + 1;
+    }
+    return previous_value;
+}
+fn hap_ahap_to_pattern_sampled(text: &String, step_ms: Int)
+        -> HapPattern {
+    if step_ms < 5 || step_ms > 1000
+        || !hap_ahap_valid(text) {
+        return hap_pattern_new(&"");
+    }
+    let parsed: Result<Json, String> = json_parse(text);
+    var root = json_null();
+    match parsed {
+        Ok(value) => {
+            root = value;
+        },
+        Err(message) => {
+            return hap_pattern_new(&"");
+        }
+    };
+    var name = "ahap-sampled";
+    let metadata = hap_ahap_get(&root, &"Metadata");
+    if metadata.found {
+        let project = hap_ahap_get_text(&metadata.value,
+                                        &"Project");
+        if project.found && project.value.len() > 0 {
+            name = project.value;
+        }
+    }
+    let pattern = hap_ahap_get(&root, &"Pattern");
+    var starts: List<Int> = [];
+    var durations: List<Int> = [];
+    var intensities: List<Float> = [];
+    var sharpnesses: List<Float> = [];
+    var intensity_curve = json_null();
+    var sharpness_curve = json_null();
+    var has_intensity_curve = false;
+    var has_sharpness_curve = false;
+    var end_ms = 0;
+    var i = 0;
+    while i < pattern.value.items.len() {
+        let entry = &pattern.value.items[i];
+        let event = hap_ahap_get(entry, &"Event");
+        if event.found {
+            let kind = hap_ahap_get_text(&event.value,
+                                         &"EventType");
+            if kind.value != "HapticTransient"
+                && kind.value != "HapticContinuous" {
+                return hap_pattern_new(&"");
+            }
+            let time = hap_ahap_get_number(&event.value,
+                                           &"Time");
+            let start_ms = toInt(time.value * 1000.0 + 0.5);
+            let duration = hap_ahap_get_number(
+                &event.value, &"EventDuration");
+            var duration_ms = 30;
+            if duration.found {
+                duration_ms = toInt(
+                    duration.value * 1000.0 + 0.5);
+            }
+            if duration_ms <= 0 {
+                return hap_pattern_new(&"");
+            }
+            starts.push(start_ms);
+            durations.push(duration_ms);
+            intensities.push(hap_ahap_parameter_value(
+                &event.value, &"HapticIntensity", 1.0));
+            sharpnesses.push(hap_ahap_parameter_value(
+                &event.value, &"HapticSharpness", 0.5));
+            if start_ms + duration_ms > end_ms {
+                end_ms = start_ms + duration_ms;
+            }
+        } else {
+            let curve = hap_ahap_get(entry,
+                                     &"ParameterCurve");
+            let id = hap_ahap_get_text(&curve.value,
+                                       &"ParameterID");
+            if id.value == "HapticIntensityControl" {
+                if has_intensity_curve {
+                    return hap_pattern_new(&"");
+                }
+                intensity_curve = curve.value;
+                has_intensity_curve = true;
+            } else if id.value
+                == "HapticSharpnessControl" {
+                if has_sharpness_curve {
+                    return hap_pattern_new(&"");
+                }
+                sharpness_curve = curve.value;
+                has_sharpness_curve = true;
+            } else {
+                // Audio/other curves cannot be sampled into
+                // the haptic segment model honestly.
+                return hap_pattern_new(&"");
+            }
+        }
+        i = i + 1;
+    }
+    if end_ms <= 0 {
+        return hap_pattern_new(&"");
+    }
+    var out = hap_pattern_new(&name);
+    var cursor = 0;
+    while cursor < end_ms {
+        var segment_ms = step_ms;
+        if cursor + segment_ms > end_ms {
+            segment_ms = end_ms - cursor;
+        }
+        let mid_seconds = (toFloat(cursor)
+            + toFloat(segment_ms) / 2.0) / 1000.0;
+        var base_intensity = 0.0;
+        var base_sharpness = 0.0;
+        var covering = 0;
+        var j = 0;
+        while j < starts.len() {
+            if cursor >= starts[j]
+                && cursor < starts[j] + durations[j] {
+                covering = covering + 1;
+                base_intensity = intensities[j];
+                base_sharpness = sharpnesses[j];
+            }
+            j = j + 1;
+        }
+        if covering > 1 {
+            return hap_pattern_new(&"");
+        }
+        var intensity_value = base_intensity;
+        var sharpness_value = base_sharpness;
+        if covering > 0 && has_intensity_curve {
+            intensity_value = intensity_value
+                * hap_ahap_curve_value_at(
+                    &intensity_curve, mid_seconds, 1.0);
+        }
+        if covering > 0 && has_sharpness_curve {
+            sharpness_value = sharpness_value
+                + hap_ahap_curve_value_at(
+                    &sharpness_curve, mid_seconds, 0.0);
+        }
+        if sharpness_value < 0.0 {
+            sharpness_value = 0.0;
+        }
+        if sharpness_value > 1.0 {
+            sharpness_value = 1.0;
+        }
+        var intensity = toInt(intensity_value * 100.0 + 0.5);
+        if intensity_value > 0.0 && intensity == 0 {
+            intensity = 1;
+        }
+        let sharpness = toInt(sharpness_value * 100.0 + 0.5);
+        // Merge with the previous segment when identical.
+        var merged = false;
+        if out.segments.len() > 0 {
+            let last = out.segments.len() - 1;
+            if out.segments[last].intensity == intensity
+                && out.segments[last].sharpness
+                    == sharpness {
+                out.segments[last].duration_ms =
+                    out.segments[last].duration_ms
+                    + segment_ms;
+                merged = true;
+            }
+        }
+        if !merged && !hap_pattern_add(&mut out, segment_ms,
+                                       intensity, sharpness) {
+            return hap_pattern_new(&"");
+        }
+        cursor = cursor + segment_ms;
+    }
+    if !hap_pattern_valid(&out) {
+        return hap_pattern_new(&"");
+    }
+    return out;
 }

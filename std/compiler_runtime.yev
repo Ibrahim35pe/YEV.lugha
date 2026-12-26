@@ -1,0 +1,518 @@
+// YEV Compiler + Runtime engines (written in YEV):
+// decision/state/computation layer.
+//
+// Spec: main ch.16 (pipeline, YIR, optimisations, build
+// profiles), ch.17 (Core, Runtime, runtime environments),
+// ch.18 (Compiler/Runtime/Memory/Task engine rows), ch.31
+// (native toolchain policy); Mobile ch.3 (Frontend, Mobile
+// IR, Optimizer, Native Target Backend, Platform Adapter,
+// Mobile Runtime, Packaging), 4.2 (macro limits: bounded,
+// no network, no user secrets at compile time), 4.3
+// (static analyser rules), 15 (resource budgets per device
+// class).
+//
+// The Stage 0 compiler and the syscall runtime themselves
+// are Rust/assembly (src/, runtime/); this unit is the
+// platform-neutral policy layer they and the tools consult:
+// which profile means what, which optimisation passes a
+// build may run and in which order, which runtime
+// environment a target gets and what it may do, how tasks
+// are scheduled and cancelled, what a compile-time macro
+// may never do, how analyser findings are classified, and
+// when a dynamic module may load. Every function is pure
+// decision logic with explicit inputs, so it is testable
+// here; executing the passes/environments on a device is
+// the phone stage, named in docs/closure-engines1.md.
+
+fn crt_join(pieces: List<String>) -> String {
+    var cur: List<String> = pieces;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + (&cur[i + 1]));
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
+
+fn crt_contains(list: &List<String>, value: &String) -> Bool {
+    var i = 0;
+    while i < list.len() {
+        if list[i] == value {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// ---- build profiles (spec 16.4) ----
+const CRT_PROFILE_DEBUG: Int = 0;
+
+const CRT_PROFILE_RELEASE: Int = 1;
+
+const CRT_PROFILE_PROFILE: Int = 2;
+
+const CRT_PROFILE_SANITIZED: Int = 3;
+
+const CRT_PROFILE_REPRODUCIBLE: Int = 4;
+
+struct CrtProfile {
+    opt_level: Int,
+    debug_symbols: Bool,
+    safety_checks: Bool,
+    strip_symbols: Bool,
+    deterministic: Bool,
+    sanitizers: Bool,
+}
+
+// The five spec profiles as data. Debug: full symbols,
+// extended checks, fast build. Release: optimisation and
+// size, unnecessary debug info hidden. Profile: realistic
+// measurement with symbols. Sanitized: runtime memory/
+// concurrency checks. Reproducible: locked inputs, no
+// timestamps or absolute paths in output.
+fn crt_profile(profile: Int) -> CrtProfile {
+    if profile == CRT_PROFILE_RELEASE {
+        return CrtProfile { opt_level: 2, debug_symbols: false, safety_checks: true, strip_symbols: true, deterministic: false, sanitizers: false };
+    }
+    if profile == CRT_PROFILE_PROFILE {
+        return CrtProfile { opt_level: 2, debug_symbols: true, safety_checks: true, strip_symbols: false, deterministic: false, sanitizers: false };
+    }
+    if profile == CRT_PROFILE_SANITIZED {
+        return CrtProfile { opt_level: 1, debug_symbols: true, safety_checks: true, strip_symbols: false, deterministic: false, sanitizers: true };
+    }
+    if profile == CRT_PROFILE_REPRODUCIBLE {
+        return CrtProfile { opt_level: 2, debug_symbols: false, safety_checks: true, strip_symbols: true, deterministic: true, sanitizers: false };
+    }
+    return CrtProfile { opt_level: 0, debug_symbols: true, safety_checks: true, strip_symbols: false, deterministic: false, sanitizers: false };
+}
+
+fn crt_profile_name(profile: Int) -> String {
+    if profile == CRT_PROFILE_RELEASE {
+        return "release";
+    }
+    if profile == CRT_PROFILE_PROFILE {
+        return "profile";
+    }
+    if profile == CRT_PROFILE_SANITIZED {
+        return "sanitized";
+    }
+    if profile == CRT_PROFILE_REPRODUCIBLE {
+        return "reproducible";
+    }
+    return "debug";
+}
+
+// A reproducible build is only honest with locked
+// dependencies, a locked toolchain and no embedded
+// timestamps/absolute paths (spec 16.4).
+fn crt_reproducible_ready(deps_locked: Bool, toolchain_locked: Bool, embeds_timestamp: Bool, embeds_abs_paths: Bool) -> Bool {
+    return deps_locked && toolchain_locked && !embeds_timestamp && !embeds_abs_paths;
+}
+
+// ---- compiler pipeline (spec 16.1, Mobile ch.3) ----
+// Canonical stage order; a build plan is valid when its
+// stages are a subsequence in this order and include the
+// mandatory front half plus a backend.
+fn crt_pipeline_stages() -> List<String> {
+    return ["lexer", "parser", "name-resolution", "type-checking", "ownership-effect", "yir", "optimization", "backend", "link-package"];
+}
+
+fn crt_pipeline_valid(stages: &List<String>) -> Bool {
+    let canonical = crt_pipeline_stages();
+    var at = 0;
+    var i = 0;
+    while i < stages.len() {
+        var found = false;
+        while at < canonical.len() && !found {
+            if canonical[at] == stages[i] {
+                found = true;
+            }
+            at = at + 1;
+        }
+        if !found {
+            return false;
+        }
+        i = i + 1;
+    }
+    let mandatory: List<String> = ["lexer", "parser", "type-checking", "yir", "backend"];
+    var m = 0;
+    while m < mandatory.len() {
+        if !crt_contains(stages, &mandatory[m]) {
+            return false;
+        }
+        m = m + 1;
+    }
+    return true;
+}
+
+// ---- optimisation plan (spec 16.3) ----
+// Ordered pass list for a profile/target. Constant folding/
+// propagation, dead code/store elimination and inlining
+// within size limits are the base; devirtualisation and
+// escape analysis need whole-program knowledge; loop
+// unrolling/vectorisation only where the target suits;
+// LTO is optional; PGO only with profile data and never in
+// a reproducible build without that data locked too.
+fn crt_opt_plan(profile: Int, whole_program: Bool, target_vector: Bool, lto: Bool, pgo_data_locked: Bool, size_first: Bool) -> List<String> {
+    var plan: List<String> = [];
+    let spec = crt_profile(profile);
+    if spec.opt_level == 0 {
+        var empty: List<String> = [];
+        return empty;
+    }
+    plan.push("constant-folding");
+    plan.push("constant-propagation");
+    plan.push("dead-code-elimination");
+    plan.push("dead-store-elimination");
+    if whole_program {
+        plan.push("devirtualization");
+        plan.push("escape-analysis");
+        plan.push("stack-allocation");
+    }
+    if !size_first {
+        plan.push("inlining");
+    } else {
+        plan.push("inlining-size-limited");
+    }
+    if target_vector && !size_first {
+        plan.push("loop-unrolling");
+        plan.push("vectorization");
+    }
+    if size_first {
+        plan.push("size-optimization");
+    }
+    if lto {
+        plan.push("link-time-optimization");
+    }
+    if pgo_data_locked && profile != CRT_PROFILE_SANITIZED {
+        plan.push("profile-guided-optimization");
+    }
+    return plan;
+}
+
+// Inlining decision within the spec's size limits: never
+// inline recursive or huge callees; a hot small callee is
+// the win, a cold large one only bloats.
+fn crt_inline_decision(callee_instructions: Int, call_sites: Int, recursive: Bool, size_first: Bool) -> Bool {
+    if recursive || callee_instructions < 0 || call_sites <= 0 {
+        return false;
+    }
+    let limit = if size_first {
+        16
+    } else {
+        64
+    };
+    if callee_instructions <= limit {
+        return true;
+    }
+    return call_sites == 1 && callee_instructions <= limit * 4;
+}
+
+// ---- runtime environments (spec 17.3) ----
+const CRT_ENV_NATIVE_APP: Int = 0;
+
+const CRT_ENV_SERVER: Int = 1;
+
+const CRT_ENV_EMBEDDED: Int = 2;
+
+const CRT_ENV_WASM: Int = 3;
+
+const CRT_ENV_PLUGIN: Int = 4;
+
+struct CrtEnvCaps {
+    scheduler: Bool,
+    dynamic_modules: Bool,
+    observability: Bool,
+    process_apis: Bool,
+    sandbox: Bool,
+    capabilities_required: Bool,
+    bounded_allocation: Bool,
+    host_interfaces_limited: Bool,
+}
+
+// Capability matrix per environment. Plugin/WASM are
+// sandboxed with declared capabilities and ABI versions;
+// embedded is a trimmed Core with bounded allocation;
+// server carries networking/async/observability/process.
+fn crt_env_caps(env: Int) -> CrtEnvCaps {
+    if env == CRT_ENV_SERVER {
+        return CrtEnvCaps { scheduler: true, dynamic_modules: true, observability: true, process_apis: true, sandbox: false, capabilities_required: false, bounded_allocation: false, host_interfaces_limited: false };
+    }
+    if env == CRT_ENV_EMBEDDED {
+        return CrtEnvCaps { scheduler: false, dynamic_modules: false, observability: false, process_apis: false, sandbox: false, capabilities_required: false, bounded_allocation: true, host_interfaces_limited: true };
+    }
+    if env == CRT_ENV_WASM {
+        return CrtEnvCaps { scheduler: false, dynamic_modules: false, observability: false, process_apis: false, sandbox: true, capabilities_required: true, bounded_allocation: true, host_interfaces_limited: true };
+    }
+    if env == CRT_ENV_PLUGIN {
+        return CrtEnvCaps { scheduler: false, dynamic_modules: true, observability: false, process_apis: false, sandbox: true, capabilities_required: true, bounded_allocation: true, host_interfaces_limited: true };
+    }
+    return CrtEnvCaps { scheduler: true, dynamic_modules: false, observability: true, process_apis: false, sandbox: false, capabilities_required: false, bounded_allocation: false, host_interfaces_limited: false };
+}
+
+// Which environment a target gets; freestanding trims the
+// runtime (spec 17.2) to the embedded shape.
+fn crt_env_for_target(target: &String, freestanding: Bool) -> Int {
+    if freestanding || target == "embedded" {
+        return CRT_ENV_EMBEDDED;
+    }
+    if target == "server" || target == "linux-server" {
+        return CRT_ENV_SERVER;
+    }
+    if target == "wasm" || target == "web" {
+        return CRT_ENV_WASM;
+    }
+    if target == "plugin" {
+        return CRT_ENV_PLUGIN;
+    }
+    return CRT_ENV_NATIVE_APP;
+}
+
+// ---- task scheduling + structured cancellation ----
+struct CrtTask {
+    id: Int,
+    priority: Int,
+    deadline_ms: Int,
+    waited_ms: Int,
+    parent: Int,
+    cancelled: Bool,
+    done: Bool,
+}
+
+// Effective priority with aging: waiting raises priority
+// so no task starves (Mobile ch.2 responsiveness).
+fn crt_effective_priority(task: &CrtTask) -> Int {
+    var aging = task.waited_ms / 100;
+    if aging > 10 {
+        aging = 10;
+    }
+    if aging < 0 {
+        aging = 0;
+    }
+    return task.priority + aging;
+}
+
+// Pick the next runnable task: earliest deadline first
+// among overdue/at-risk, else highest effective priority;
+// ties by id. -1 when nothing is runnable.
+fn crt_schedule_next(tasks: &List<CrtTask>, now_ms: Int) -> Int {
+    var best = 0 - 1;
+    var i = 0;
+    while i < tasks.len() {
+        let t = &tasks[i];
+        if !t.cancelled && !t.done {
+            if best < 0 {
+                best = i;
+            } else {
+                let b = &tasks[best];
+                let t_urgent = t.deadline_ms > 0 && t.deadline_ms - now_ms <= 50;
+                let b_urgent = b.deadline_ms > 0 && b.deadline_ms - now_ms <= 50;
+                var take = false;
+                if t_urgent && !b_urgent {
+                    take = true;
+                } else if t_urgent == b_urgent {
+                    let tp = crt_effective_priority(t);
+                    let bp = crt_effective_priority(b);
+                    if tp > bp || tp == bp && t.id < b.id {
+                        take = true;
+                    }
+                }
+                if take {
+                    best = i;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if best < 0 {
+        return 0 - 1;
+    }
+    return tasks[best].id;
+}
+
+// Structured cancellation: cancelling a parent cancels its
+// whole subtree; a scope may only complete when every
+// child is done or cancelled (no orphan tasks).
+fn crt_cancel_subtree(tasks: &mut List<CrtTask>, root_id: Int) -> Int {
+    var changed = 0;
+    var rounds = 0;
+    var progress = true;
+    while progress && rounds < 64 {
+        progress = false;
+        rounds = rounds + 1;
+        var i = 0;
+        while i < tasks.len() {
+            if !tasks[i].cancelled && !tasks[i].done {
+                var hit = tasks[i].id == root_id;
+                if !hit && tasks[i].parent >= 0 {
+                    var j = 0;
+                    while j < tasks.len() {
+                        if tasks[j].id == tasks[i].parent && tasks[j].cancelled {
+                            hit = true;
+                        }
+                        j = j + 1;
+                    }
+                }
+                if hit {
+                    tasks[i].cancelled = true;
+                    changed = changed + 1;
+                    progress = true;
+                }
+            }
+            i = i + 1;
+        }
+    }
+    return changed;
+}
+
+fn crt_scope_complete(tasks: &List<CrtTask>, parent_id: Int) -> Bool {
+    var i = 0;
+    while i < tasks.len() {
+        if tasks[i].parent == parent_id && !tasks[i].done && !tasks[i].cancelled {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Cleanup (defer/RAII) runs in reverse acquisition order.
+fn crt_cleanup_order(acquired: &List<String>) -> List<String> {
+    var out: List<String> = [];
+    var i = acquired.len() - 1;
+    while i >= 0 {
+        out.push(acquired[i].slice(0, acquired[i].len()));
+        i = i - 1;
+    }
+    return out;
+}
+
+// Stack/heap budget check per device class (Mobile 15):
+// declared limits, exceed is a plain refusal.
+fn crt_budget_ok(used_bytes: Int, limit_bytes: Int) -> Bool {
+    return limit_bytes > 0 && used_bytes >= 0 && used_bytes <= limit_bytes;
+}
+
+// ---- compile-time macro policy (Mobile 4.2) ----
+const CRT_MACRO_ALLOW: Int = 0;
+
+const CRT_MACRO_DENY_NETWORK: Int = 1;
+
+const CRT_MACRO_DENY_SECRET: Int = 2;
+
+const CRT_MACRO_DENY_UNBOUNDED: Int = 3;
+
+const CRT_MACRO_DENY_HIDDEN_DEP: Int = 4;
+
+// A macro is bounded in time/memory/expansion, may not do
+// network I/O, may not read user secrets, and may not
+// introduce hidden dependencies.
+fn crt_macro_decision(wants_network: Bool, wants_secrets: Bool, expansion_nodes: Int, expansion_limit: Int, hidden_deps: Int) -> Int {
+    if wants_network {
+        return CRT_MACRO_DENY_NETWORK;
+    }
+    if wants_secrets {
+        return CRT_MACRO_DENY_SECRET;
+    }
+    if expansion_limit <= 0 || expansion_nodes > expansion_limit {
+        return CRT_MACRO_DENY_UNBOUNDED;
+    }
+    if hidden_deps > 0 {
+        return CRT_MACRO_DENY_HIDDEN_DEP;
+    }
+    return CRT_MACRO_ALLOW;
+}
+
+// ---- static analyser classification (Mobile 4.3) ----
+const CRT_FINDING_PERMISSION_UNCHECKED: Int = 1;
+
+const CRT_FINDING_UI_WRONG_CONTEXT: Int = 2;
+
+const CRT_FINDING_RESOURCE_LEAK: Int = 3;
+
+const CRT_FINDING_IGNORED_RESULT: Int = 4;
+
+const CRT_FINDING_CLEARTEXT_NETWORK: Int = 5;
+
+const CRT_FINDING_API_UNAVAILABLE: Int = 6;
+
+const CRT_SEVERITY_WARN: Int = 0;
+
+const CRT_SEVERITY_ERROR: Int = 1;
+
+// Permission/API-availability and cleartext findings block
+// the build; leaks and ignored results warn by default and
+// block in release. Unknown codes warn, never vanish.
+fn crt_finding_severity(code: Int, profile: Int) -> Int {
+    if code == CRT_FINDING_PERMISSION_UNCHECKED || code == CRT_FINDING_API_UNAVAILABLE || code == CRT_FINDING_CLEARTEXT_NETWORK {
+        return CRT_SEVERITY_ERROR;
+    }
+    if (code == CRT_FINDING_RESOURCE_LEAK || code == CRT_FINDING_IGNORED_RESULT || code == CRT_FINDING_UI_WRONG_CONTEXT) && profile == CRT_PROFILE_RELEASE {
+        return CRT_SEVERITY_ERROR;
+    }
+    return CRT_SEVERITY_WARN;
+}
+
+// ---- dynamic module load decision (17.1/17.2, 24.1) ----
+// A dynamic module/plugin loads only with a compatible ABI
+// major, a valid signature, and capabilities that are a
+// subset of what the host granted (least privilege; merely
+// importing grants nothing).
+fn crt_module_load_ok(module_abi_major: Int, host_abi_major: Int, signature_valid: Bool, requested: &List<String>, granted: &List<String>) -> Bool {
+    if module_abi_major != host_abi_major || !signature_valid {
+        return false;
+    }
+    var i = 0;
+    while i < requested.len() {
+        if !crt_contains(granted, &requested[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Canonical fingerprint material for a build: sorted input
+// names with their hashes, no timestamps or paths, so two
+// reproducible builds of the same inputs agree.
+fn crt_build_fingerprint_material(names: &List<String>, hashes: &List<String>) -> String {
+    var order: List<Int> = [];
+    var i = 0;
+    while i < names.len() && i < hashes.len() {
+        order.push(i);
+        i = i + 1;
+    }
+    var a = 1;
+    while a < order.len() {
+        var b = a;
+        while b > 0 && names[order[b]] < names[order[b - 1]] {
+            let tmp = order[b];
+            order[b] = order[b - 1];
+            order[b - 1] = tmp;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    var pieces: List<String> = [];
+    var k = 0;
+    while k < order.len() {
+        pieces.push(names[order[k]].slice(0, names[order[k]].len()));
+        pieces.push("=");
+        pieces.push(hashes[order[k]].slice(0, hashes[order[k]].len()));
+        pieces.push("\n");
+        k = k + 1;
+    }
+    return crt_join(pieces);
+}

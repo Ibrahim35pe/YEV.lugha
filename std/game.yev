@@ -2782,3 +2782,548 @@ fn game_colliding_pairs_grid(world: &GameWorld,
     }
     return out;
 }
+
+// ---- closure stage 4: rotation, joints, input replay ----
+//
+// Named gaps from docs/WAVE4_ENGINES.md: physics was AABB-only
+// (no rotation, joints, or continuous solver). This section
+// adds oriented boxes (SAT), rigid bodies with angular
+// velocity/torque/inertia and friction impulses, distance
+// joints solved by position iterations, and a deterministic
+// input state + replay log. Window/input hardware and
+// networking remain device/external (classification (2));
+// a full continuous (TOI) solver for rotating bodies remains
+// a named gap -- substep game_body_step for fast bodies.
+
+struct GameObb {
+    cx: Float,
+    cy: Float,
+    hw: Float,
+    hh: Float,
+    angle_deg: Float
+}
+struct GameSat {
+    hit: Bool,
+    depth: Float,
+    nx: Float,
+    ny: Float
+}
+fn game_obb(cx: Float, cy: Float, hw: Float, hh: Float,
+            angle_deg: Float) -> GameObb {
+    return GameObb {
+        cx: cx, cy: cy, hw: hw, hh: hh,
+        angle_deg: angle_deg
+    };
+}
+fn game_obb_corners(o: &GameObb) -> List<GameVec> {
+    let rad = o.angle_deg * GAME_PI / 180.0;
+    let c = game_cos(rad);
+    let s = game_sin(rad);
+    var out: List<GameVec> = [];
+    var i = 0;
+    while i < 4 {
+        var lx = o.hw;
+        var ly = o.hh;
+        if i == 1 {
+            lx = 0.0 - o.hw;
+        } else if i == 2 {
+            lx = 0.0 - o.hw;
+            ly = 0.0 - o.hh;
+        } else if i == 3 {
+            ly = 0.0 - o.hh;
+        }
+        out.push(GameVec {
+            x: o.cx + lx * c - ly * s,
+            y: o.cy + lx * s + ly * c
+        });
+        i = i + 1;
+    }
+    return out;
+}
+fn game_obb_axis(o: &GameObb, which: Int) -> GameVec {
+    let rad = o.angle_deg * GAME_PI / 180.0;
+    if which == 0 {
+        return GameVec { x: game_cos(rad), y: game_sin(rad) };
+    }
+    return GameVec {
+        x: 0.0 - game_sin(rad), y: game_cos(rad)
+    };
+}
+fn game_project_radius(o: &GameObb, axis: &GameVec) -> Float {
+    let ax = game_obb_axis(o, 0);
+    let ay = game_obb_axis(o, 1);
+    return o.hw * game_abs(axis.x * ax.x + axis.y * ax.y)
+        + o.hh * game_abs(axis.x * ay.x + axis.y * ay.y);
+}
+// Separating-axis test for two oriented boxes. On a hit,
+// (nx, ny) is the minimum-translation direction pointing
+// from a toward b and depth is the penetration along it.
+fn game_obb_sat(a: &GameObb, b: &GameObb) -> GameSat {
+    var best_depth = 1.0 / 0.0;
+    var best_nx = 1.0;
+    var best_ny = 0.0;
+    var i = 0;
+    while i < 4 {
+        var axis = game_obb_axis(a, i % 2);
+        if i >= 2 {
+            axis = game_obb_axis(b, i % 2);
+        }
+        let dx = b.cx - a.cx;
+        let dy = b.cy - a.cy;
+        let dist = dx * axis.x + dy * axis.y;
+        let overlap = game_project_radius(a, &axis)
+            + game_project_radius(b, &axis)
+            - game_abs(dist);
+        if overlap < 0.0 || game_is_nan(overlap) {
+            return GameSat {
+                hit: false, depth: 0.0, nx: 0.0, ny: 0.0
+            };
+        }
+        if overlap < best_depth {
+            best_depth = overlap;
+            var sign = 1.0;
+            if dist < 0.0 {
+                sign = 0.0 - 1.0;
+            }
+            best_nx = axis.x * sign;
+            best_ny = axis.y * sign;
+        }
+        i = i + 1;
+    }
+    return GameSat {
+        hit: true, depth: best_depth,
+        nx: best_nx, ny: best_ny
+    };
+}
+fn game_obb_contains_point(o: &GameObb, px: Float,
+                           py: Float) -> Bool {
+    let rad = o.angle_deg * GAME_PI / 180.0;
+    let c = game_cos(rad);
+    let s = game_sin(rad);
+    let dx = px - o.cx;
+    let dy = py - o.cy;
+    let lx = dx * c + dy * s;
+    let ly = 0.0 - dx * s + dy * c;
+    return game_abs(lx) <= o.hw && game_abs(ly) <= o.hh;
+}
+
+struct GameBody {
+    x: Float,
+    y: Float,
+    vx: Float,
+    vy: Float,
+    angle_deg: Float,
+    ang_vel_deg: Float,
+    hw: Float,
+    hh: Float,
+    mass: Float,
+    restitution: Float,
+    friction: Float,
+    immovable: Bool
+}
+fn game_body_new(x: Float, y: Float, hw: Float, hh: Float,
+                 mass: Float) -> GameBody {
+    var m = mass;
+    if m <= 0.0 || game_is_nan(m) {
+        m = 1.0;
+    }
+    return GameBody {
+        x: x, y: y, vx: 0.0, vy: 0.0,
+        angle_deg: 0.0, ang_vel_deg: 0.0,
+        hw: hw, hh: hh, mass: m,
+        restitution: 0.0, friction: 0.5,
+        immovable: false
+    };
+}
+// Moment of inertia of a solid rectangle about its centre.
+fn game_body_inertia(b: &GameBody) -> Float {
+    let w = b.hw * 2.0;
+    let h = b.hh * 2.0;
+    return b.mass * (w * w + h * h) / 12.0;
+}
+fn game_body_obb(b: &GameBody) -> GameObb {
+    return game_obb(b.x, b.y, b.hw, b.hh, b.angle_deg);
+}
+fn game_body_apply_impulse(body: &mut GameBody,
+                           jx: Float, jy: Float,
+                           rx: Float, ry: Float) -> Unit {
+    if body.immovable {
+        return;
+    }
+    body.vx += jx / body.mass;
+    body.vy += jy / body.mass;
+    let inertia = game_body_inertia(body);
+    if inertia > 0.0 {
+        // Angular impulse in degrees/second.
+        body.ang_vel_deg += (rx * jy - ry * jx) / inertia
+            * 180.0 / GAME_PI;
+    }
+}
+// One fixed step: gravity, integration, then pairwise OBB
+// resolution (positional split by inverse mass + normal
+// impulse with restitution + Coulomb friction clamped by the
+// normal impulse). Contact point is the deepest corner of
+// either box inside the other, else the midpoint of centres.
+// Returns the number of contacts resolved.
+fn game_body_step(bodies: &mut List<GameBody>, dt: Float,
+                  gravity: Float) -> Int {
+    if dt <= 0.0 || game_is_nan(dt) {
+        return 0;
+    }
+    var i = 0;
+    while i < bodies.len() {
+        if !bodies[i].immovable {
+            bodies[i].vy += gravity * dt;
+            bodies[i].x += bodies[i].vx * dt;
+            bodies[i].y += bodies[i].vy * dt;
+            bodies[i].angle_deg += bodies[i].ang_vel_deg * dt;
+        }
+        i = i + 1;
+    }
+    var contacts = 0;
+    i = 0;
+    while i < bodies.len() {
+        var j = i + 1;
+        while j < bodies.len() {
+            let obb_a = game_body_obb(&bodies[i]);
+            let obb_b = game_body_obb(&bodies[j]);
+            let sat = game_obb_sat(&obb_a, &obb_b);
+            if sat.hit && sat.depth > 0.0
+                && !(bodies[i].immovable
+                    && bodies[j].immovable) {
+                contacts = contacts + 1;
+                var inv_a = 0.0;
+                var inv_b = 0.0;
+                if !bodies[i].immovable {
+                    inv_a = 1.0 / bodies[i].mass;
+                }
+                if !bodies[j].immovable {
+                    inv_b = 1.0 / bodies[j].mass;
+                }
+                let inv_sum = inv_a + inv_b;
+                // Positional correction.
+                bodies[i].x -= sat.nx * sat.depth
+                    * (inv_a / inv_sum);
+                bodies[i].y -= sat.ny * sat.depth
+                    * (inv_a / inv_sum);
+                bodies[j].x += sat.nx * sat.depth
+                    * (inv_b / inv_sum);
+                bodies[j].y += sat.ny * sat.depth
+                    * (inv_b / inv_sum);
+                // Contact point: deepest corner inside other.
+                var px = (bodies[i].x + bodies[j].x) / 2.0;
+                var py = (bodies[i].y + bodies[j].y) / 2.0;
+                let corners_a = game_obb_corners(&obb_a);
+                let corners_b = game_obb_corners(&obb_b);
+                var found = false;
+                var k = 0;
+                while k < 4 && !found {
+                    if game_obb_contains_point(&obb_b,
+                            corners_a[k].x, corners_a[k].y) {
+                        px = corners_a[k].x;
+                        py = corners_a[k].y;
+                        found = true;
+                    } else if game_obb_contains_point(&obb_a,
+                            corners_b[k].x, corners_b[k].y) {
+                        px = corners_b[k].x;
+                        py = corners_b[k].y;
+                        found = true;
+                    }
+                    k = k + 1;
+                }
+                let rax = px - bodies[i].x;
+                let ray = py - bodies[i].y;
+                let rbx = px - bodies[j].x;
+                let rby = py - bodies[j].y;
+                let wa = bodies[i].ang_vel_deg
+                    * GAME_PI / 180.0;
+                let wb = bodies[j].ang_vel_deg
+                    * GAME_PI / 180.0;
+                let rvx = (bodies[j].vx - wb * rby)
+                    - (bodies[i].vx - wa * ray);
+                let rvy = (bodies[j].vy + wb * rbx)
+                    - (bodies[i].vy + wa * rax);
+                let vn = rvx * sat.nx + rvy * sat.ny;
+                if vn < 0.0 {
+                    var rest = bodies[i].restitution;
+                    if bodies[j].restitution < rest {
+                        rest = bodies[j].restitution;
+                    }
+                    rest = game_clamp(rest, 0.0, 1.0);
+                    let ra_cross_n = rax * sat.ny
+                        - ray * sat.nx;
+                    let rb_cross_n = rbx * sat.ny
+                        - rby * sat.nx;
+                    var denom = inv_sum;
+                    if !bodies[i].immovable {
+                        denom += ra_cross_n * ra_cross_n
+                            / game_body_inertia(&bodies[i]);
+                    }
+                    if !bodies[j].immovable {
+                        denom += rb_cross_n * rb_cross_n
+                            / game_body_inertia(&bodies[j]);
+                    }
+                    let jn = 0.0 - (1.0 + rest) * vn / denom;
+                    game_body_apply_impulse(&mut bodies[j],
+                        jn * sat.nx, jn * sat.ny, rbx, rby);
+                    game_body_apply_impulse(&mut bodies[i],
+                        0.0 - jn * sat.nx,
+                        0.0 - jn * sat.ny, rax, ray);
+                    // Friction along the tangent.
+                    let tx = 0.0 - sat.ny;
+                    let ty = sat.nx;
+                    let wa2 = bodies[i].ang_vel_deg
+                        * GAME_PI / 180.0;
+                    let wb2 = bodies[j].ang_vel_deg
+                        * GAME_PI / 180.0;
+                    let rvx2 = (bodies[j].vx - wb2 * rby)
+                        - (bodies[i].vx - wa2 * ray);
+                    let rvy2 = (bodies[j].vy + wb2 * rbx)
+                        - (bodies[i].vy + wa2 * rax);
+                    let vt = rvx2 * tx + rvy2 * ty;
+                    let ra_cross_t = rax * ty - ray * tx;
+                    let rb_cross_t = rbx * ty - rby * tx;
+                    var denom_t = inv_sum;
+                    if !bodies[i].immovable {
+                        denom_t += ra_cross_t * ra_cross_t
+                            / game_body_inertia(&bodies[i]);
+                    }
+                    if !bodies[j].immovable {
+                        denom_t += rb_cross_t * rb_cross_t
+                            / game_body_inertia(&bodies[j]);
+                    }
+                    var jt = 0.0 - vt / denom_t;
+                    var mu = bodies[i].friction;
+                    if bodies[j].friction < mu {
+                        mu = bodies[j].friction;
+                    }
+                    let max_friction = mu * jn;
+                    if jt > max_friction {
+                        jt = max_friction;
+                    }
+                    if jt < 0.0 - max_friction {
+                        jt = 0.0 - max_friction;
+                    }
+                    game_body_apply_impulse(&mut bodies[j],
+                        jt * tx, jt * ty, rbx, rby);
+                    game_body_apply_impulse(&mut bodies[i],
+                        0.0 - jt * tx, 0.0 - jt * ty,
+                        rax, ray);
+                }
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return contacts;
+}
+
+struct GameJoint {
+    a: Int,
+    b: Int,
+    rest_length: Float,
+    stiffness: Float
+}
+// Distance joints by position projection (stiffness in
+// (0, 1], split by inverse mass), iterated. Returns the
+// largest remaining length error after solving.
+fn game_solve_distance_joints(bodies: &mut List<GameBody>,
+                              joints: &List<GameJoint>,
+                              iterations: Int) -> Float {
+    var iter = 0;
+    var max_error = 0.0;
+    while iter < iterations {
+        max_error = 0.0;
+        var i = 0;
+        while i < joints.len() {
+            let a = joints[i].a;
+            let b = joints[i].b;
+            if a >= 0 && a < bodies.len() && b >= 0
+                && b < bodies.len() && a != b {
+                let dx = bodies[b].x - bodies[a].x;
+                let dy = bodies[b].y - bodies[a].y;
+                let dist = game_sqrt(dx * dx + dy * dy);
+                if dist > 0.000000001 {
+                    let error = dist - joints[i].rest_length;
+                    if game_abs(error) > max_error {
+                        max_error = game_abs(error);
+                    }
+                    var inv_a = 0.0;
+                    var inv_b = 0.0;
+                    if !bodies[a].immovable {
+                        inv_a = 1.0 / bodies[a].mass;
+                    }
+                    if !bodies[b].immovable {
+                        inv_b = 1.0 / bodies[b].mass;
+                    }
+                    let inv_sum = inv_a + inv_b;
+                    if inv_sum > 0.0 {
+                        let stiff = game_clamp(
+                            joints[i].stiffness, 0.0, 1.0);
+                        let corr = error * stiff / dist;
+                        bodies[a].x += dx * corr
+                            * (inv_a / inv_sum);
+                        bodies[a].y += dy * corr
+                            * (inv_a / inv_sum);
+                        bodies[b].x -= dx * corr
+                            * (inv_b / inv_sum);
+                        bodies[b].y -= dy * corr
+                            * (inv_b / inv_sum);
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        iter = iter + 1;
+    }
+    return max_error;
+}
+
+// Deterministic input state: a button bitmask plus two axes
+// in [-1, 1]. Hardware fills this in; the replay log makes a
+// run reproducible frame for frame.
+const GAME_BUTTON_LEFT: Int = 1;
+const GAME_BUTTON_RIGHT: Int = 2;
+const GAME_BUTTON_UP: Int = 4;
+const GAME_BUTTON_DOWN: Int = 8;
+const GAME_BUTTON_JUMP: Int = 16;
+const GAME_BUTTON_ACTION: Int = 32;
+const GAME_BUTTON_PAUSE: Int = 64;
+struct GameInput {
+    buttons: Int,
+    axis_x: Float,
+    axis_y: Float
+}
+fn game_input_new() -> GameInput {
+    return GameInput {
+        buttons: 0, axis_x: 0.0, axis_y: 0.0
+    };
+}
+fn game_input_pressed(input: &GameInput, button: Int) -> Bool {
+    return (input.buttons & button) != 0;
+}
+fn game_input_just_pressed(now: &GameInput,
+                           before: &GameInput,
+                           button: Int) -> Bool {
+    return game_input_pressed(now, button)
+        && !game_input_pressed(before, button);
+}
+fn game_input_from_buttons(buttons: Int) -> GameInput {
+    var axis_x = 0.0;
+    var axis_y = 0.0;
+    if (buttons & GAME_BUTTON_LEFT) != 0 {
+        axis_x -= 1.0;
+    }
+    if (buttons & GAME_BUTTON_RIGHT) != 0 {
+        axis_x += 1.0;
+    }
+    if (buttons & GAME_BUTTON_UP) != 0 {
+        axis_y -= 1.0;
+    }
+    if (buttons & GAME_BUTTON_DOWN) != 0 {
+        axis_y += 1.0;
+    }
+    return GameInput {
+        buttons: buttons, axis_x: axis_x, axis_y: axis_y
+    };
+}
+// Replay log: one line per frame "buttons axis_x_milli
+// axis_y_milli". Axes are milli-units so the log is exact.
+fn game_replay_encode(frames: &List<GameInput>) -> String {
+    var out = "YEVREPLAY1\n";
+    var i = 0;
+    while i < frames.len() {
+        out += to_string(frames[i].buttons) + " "
+            + to_string(toInt(frames[i].axis_x * 1000.0
+                + if frames[i].axis_x >= 0.0 {
+                    0.5
+                } else {
+                    0.0 - 0.5
+                }))
+            + " "
+            + to_string(toInt(frames[i].axis_y * 1000.0
+                + if frames[i].axis_y >= 0.0 {
+                    0.5
+                } else {
+                    0.0 - 0.5
+                }))
+            + "\n";
+        i = i + 1;
+    }
+    return out;
+}
+struct GameReplay {
+    ok: Bool,
+    error: String,
+    frames: List<GameInput>
+}
+fn game_replay_decode(text: &String) -> GameReplay {
+    var out = GameReplay {
+        ok: false, error: "", frames: []
+    };
+    let header = "YEVREPLAY1\n";
+    if text.len() < header.len()
+        || text.slice(0, header.len()) != header {
+        return GameReplay {
+            ok: false,
+            error: "not a YEVREPLAY1 log",
+            frames: []
+        };
+    }
+    var i = header.len();
+    while i < text.len() {
+        var values: List<Int> = [];
+        var field = 0;
+        while field < 3 {
+            while i < text.len()
+                && (text.byte_at(i) == 32
+                    || text.byte_at(i) == 9) {
+                i = i + 1;
+            }
+            var sign = 1;
+            if i < text.len() && text.byte_at(i) == 45 {
+                sign = 0 - 1;
+                i = i + 1;
+            }
+            var value = 0;
+            var digits = 0;
+            while i < text.len()
+                && text.byte_at(i) >= 48
+                && text.byte_at(i) <= 57 {
+                value = value * 10 + (text.byte_at(i) - 48);
+                digits = digits + 1;
+                i = i + 1;
+            }
+            if digits == 0 {
+                return GameReplay {
+                    ok: false,
+                    error: "bad number in replay log",
+                    frames: []
+                };
+            }
+            values.push(sign * value);
+            field = field + 1;
+        }
+        while i < text.len() && text.byte_at(i) != 10 {
+            if text.byte_at(i) != 13
+                && text.byte_at(i) != 32 {
+                return GameReplay {
+                    ok: false,
+                    error: "trailing junk in replay log",
+                    frames: []
+                };
+            }
+            i = i + 1;
+        }
+        if i < text.len() {
+            i = i + 1;
+        }
+        out.frames.push(GameInput {
+            buttons: values[0],
+            axis_x: toFloat(values[1]) / 1000.0,
+            axis_y: toFloat(values[2]) / 1000.0
+        });
+    }
+    out.ok = true;
+    return out;
+}

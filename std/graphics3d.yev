@@ -2352,3 +2352,857 @@ fn g3_rasterize_triangle(canvas: &mut GfxCanvas,
     }
     return 1;
 }
+
+// --- Material / Scene (catalog types, spec 20.13) ---
+// The spec treats 3D as a later separate stage; these complete the
+// catalog type list at the logic layer. A material is the surface
+// description a renderer shades with; a scene is meshes + their
+// materials + a camera + a light, rendered in insertion order with
+// the existing painter's-algorithm renderer (per-mesh depth sort;
+// cross-mesh occlusion is by draw order, stated honestly).
+struct G3Material {
+    color: Int,
+    roughness_mille: Int,
+    metalness_mille: Int,
+    emissive: Int,
+    opacity: Int
+}
+fn g3_material_new(color: Int) -> G3Material {
+    return G3Material {
+        color: color & 16777215, roughness_mille: 500,
+        metalness_mille: 0, emissive: GFX_BLACK, opacity: 255
+    };
+}
+// Apply a material to a mesh: every face takes the material colour
+// (emissive added, clamped). Returns a new mesh; input untouched.
+fn g3_mesh_with_material(mesh: &G3Mesh,
+                         material: &G3Material) -> G3Mesh {
+    var out = g3_mesh_new();
+    var i = 0;
+    while i < mesh.vertices.len() {
+        let _ = g3_mesh_add_vertex(&mut out, mesh.vertices[i]);
+        i = i + 1;
+    }
+    let face = gfx_blend_mode_color(material.color, material.emissive,
+                                    GFX_BLEND_ADD);
+    var t = 0;
+    while t < mesh.colors.len() {
+        g3_mesh_add_triangle(&mut out, mesh.indices[t * 3],
+                             mesh.indices[t * 3 + 1],
+                             mesh.indices[t * 3 + 2], face);
+        t = t + 1;
+    }
+    return out;
+}
+struct G3Scene {
+    meshes: List<G3Mesh>,
+    materials: List<G3Material>,
+    camera: G3Camera,
+    light_dir: Vec3,
+    background: Int
+}
+fn g3_scene_new(camera: G3Camera, light_dir: Vec3,
+                background: Int) -> G3Scene {
+    return G3Scene {
+        meshes: [], materials: [], camera: camera,
+        light_dir: light_dir, background: background & 16777215
+    };
+}
+fn g3_scene_add(scene: &mut G3Scene, mesh: G3Mesh,
+                material: G3Material) -> Int {
+    scene.meshes.push(mesh);
+    scene.materials.push(material);
+    return scene.meshes.len() - 1;
+}
+fn g3_scene_mesh_count(scene: &G3Scene) -> Int {
+    return scene.meshes.len();
+}
+fn g3_scene_triangle_count(scene: &G3Scene) -> Int {
+    var total = 0;
+    var i = 0;
+    while i < scene.meshes.len() {
+        total = total + g3_mesh_triangle_count(&scene.meshes[i]);
+        i = i + 1;
+    }
+    return total;
+}
+// Render the scene: clear to background, then each mesh shaded by
+// its material. Returns total triangles drawn.
+fn g3_scene_render(canvas: &mut GfxCanvas, scene: &G3Scene,
+                   wireframe: Bool) -> Int {
+    canvas.clear(scene.background);
+    var drawn = 0;
+    var i = 0;
+    while i < scene.meshes.len() {
+        let shaded_mesh = g3_mesh_with_material(&scene.meshes[i],
+                                                &scene.materials[i]);
+        drawn = drawn + g3_render(canvas, &shaded_mesh, &scene.camera,
+                                  &scene.light_dir, wireframe);
+        i = i + 1;
+    }
+    return drawn;
+}
+
+// ---- Stage-7 graphics3d remainders ----
+//
+// OBJ load/export, textured rendering (perspective-correct
+// UV, nearest/bilinear, clamp/wrap), a scene graph with
+// parent transforms, keyframe animation sampling, linear-
+// blend skinning, Blinn-Phong specular shading, an ortho
+// shadow map with PCF query, and 2x2 supersampled scene
+// rendering. GPU/window presentation remains the device
+// stage (docs/closure-stage7.md).
+
+fn g3_parse_float(text: &String) -> Float {
+    var i = 0;
+    var sign = 1.0;
+    if i < text.len() && text.byte_at(i) == 45 {
+        sign = 0.0 - 1.0;
+        i = i + 1;
+    } else if i < text.len() && text.byte_at(i) == 43 {
+        i = i + 1;
+    }
+    var value = 0.0;
+    var digits = false;
+    while i < text.len() && text.byte_at(i) >= 48 && text.byte_at(i) <= 57 {
+        value = value * 10.0 + toFloat(text.byte_at(i) - 48);
+        digits = true;
+        i = i + 1;
+    }
+    if i < text.len() && text.byte_at(i) == 46 {
+        i = i + 1;
+        var place = 0.1;
+        while i < text.len() && text.byte_at(i) >= 48 && text.byte_at(i) <= 57 {
+            value = value + toFloat(text.byte_at(i) - 48) * place;
+            place = place / 10.0;
+            digits = true;
+            i = i + 1;
+        }
+    }
+    if !digits {
+        return 0.0;
+    }
+    if i < text.len() && (text.byte_at(i) == 101 || text.byte_at(i) == 69) {
+        i = i + 1;
+        var exp_sign = 1;
+        if i < text.len() && text.byte_at(i) == 45 {
+            exp_sign = 0 - 1;
+            i = i + 1;
+        } else if i < text.len() && text.byte_at(i) == 43 {
+            i = i + 1;
+        }
+        var exp = 0;
+        while i < text.len() && text.byte_at(i) >= 48 && text.byte_at(i) <= 57 {
+            exp = exp * 10 + text.byte_at(i) - 48;
+            i = i + 1;
+        }
+        var factor = 1.0;
+        var e = 0;
+        while e < exp {
+            factor = factor * 10.0;
+            e = e + 1;
+        }
+        if exp_sign > 0 {
+            value = value * factor;
+        } else {
+            value = value / factor;
+        }
+    }
+    return sign * value;
+}
+
+fn g3_parse_int(text: &String) -> Int {
+    var i = 0;
+    var sign = 1;
+    if i < text.len() && text.byte_at(i) == 45 {
+        sign = 0 - 1;
+        i = i + 1;
+    }
+    var value = 0;
+    while i < text.len() && text.byte_at(i) >= 48 && text.byte_at(i) <= 57 {
+        value = value * 10 + text.byte_at(i) - 48;
+        i = i + 1;
+    }
+    return sign * value;
+}
+
+fn g3_words(line: &String) -> List<String> {
+    var words: List<String> = [];
+    var start = 0 - 1;
+    var i = 0;
+    while i <= line.len() {
+        var sep = i == line.len();
+        if !sep {
+            let b = line.byte_at(i);
+            sep = b == 32 || b == 9 || b == 13;
+        }
+        if sep {
+            if start >= 0 {
+                words.push(line.slice(start, i));
+                start = 0 - 1;
+            }
+        } else if start < 0 {
+            start = i;
+        }
+        i = i + 1;
+    }
+    return words;
+}
+
+struct G3ObjResult {
+    ok: Bool,
+    error: String,
+    mesh: G3Mesh,
+    uvs: List<Float>,
+    normals: List<Vec3>,
+}
+
+// Wavefront OBJ: v/vt/vn/f (polygon fan triangulation,
+// negative relative indices, v/vt/vn face forms). Other
+// statements (o/g/s/usemtl/mtllib) are accepted and ignored.
+fn g3_obj_parse(text: &String, color: Int) -> G3ObjResult {
+    var mesh = g3_mesh_new();
+    var uvs: List<Float> = [];
+    var normals: List<Vec3> = [];
+    var lines: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= text.len() {
+        if i == text.len() || text.byte_at(i) == 10 {
+            lines.push(text.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    var li = 0;
+    while li < lines.len() {
+        let words = g3_words(&lines[li]);
+        if words.len() > 0 {
+            if &words[0] == &"v" && words.len() >= 4 {
+                g3_mesh_add_vertex(&mut mesh, g3_vec(g3_parse_float(&words[1]), g3_parse_float(&words[2]), g3_parse_float(&words[3])));
+            } else if &words[0] == &"vt" && words.len() >= 3 {
+                uvs.push(g3_parse_float(&words[1]));
+                uvs.push(g3_parse_float(&words[2]));
+            } else if &words[0] == &"vn" && words.len() >= 4 {
+                normals.push(g3_vec(g3_parse_float(&words[1]), g3_parse_float(&words[2]), g3_parse_float(&words[3])));
+            } else if &words[0] == &"f" && words.len() >= 4 {
+                var face: List<Int> = [];
+                var w = 1;
+                var bad = false;
+                while w < words.len() {
+                    let token = &words[w];
+                    var slash = token.len();
+                    var j = 0;
+                    while j < token.len() {
+                        if token.byte_at(j) == 47 && slash == token.len() {
+                            slash = j;
+                        }
+                        j = j + 1;
+                    }
+                    var index = g3_parse_int(&token.slice(0, slash));
+                    if index < 0 {
+                        index = mesh.vertices.len() + index + 1;
+                    }
+                    if index < 1 || index > mesh.vertices.len() {
+                        bad = true;
+                    }
+                    face.push(index - 1);
+                    w = w + 1;
+                }
+                if bad {
+                    return G3ObjResult { ok: false, error: "OBJ face index out of range", mesh: g3_mesh_new(), uvs: [], normals: [] };
+                }
+                var t = 1;
+                while t + 1 < face.len() {
+                    g3_mesh_add_triangle(&mut mesh, face[0], face[t], face[t + 1], color);
+                    t = t + 1;
+                }
+            }
+        }
+        li = li + 1;
+    }
+    if mesh.vertices.len() == 0 || mesh.colors.len() == 0 {
+        return G3ObjResult { ok: false, error: "OBJ has no faces", mesh: g3_mesh_new(), uvs: [], normals: [] };
+    }
+    return G3ObjResult { ok: true, error: "", mesh: mesh, uvs: uvs, normals: normals };
+}
+
+fn g3_float_text(value: Float) -> String {
+    var sign = "";
+    var v = value;
+    if v < 0.0 {
+        sign = "-";
+        v = 0.0 - v;
+    }
+    let whole = toInt(v);
+    var frac = toInt((v - toFloat(whole)) * 1000000.0 + 0.5);
+    var whole_out = whole;
+    if frac >= 1000000 {
+        frac = frac - 1000000;
+        whole_out = whole_out + 1;
+    }
+    var frac_text = to_string(frac);
+    while frac_text.len() < 6 {
+        frac_text = "0" + frac_text;
+    }
+    return sign + to_string(whole_out) + "." + frac_text;
+}
+
+fn g3_obj_export(mesh: &G3Mesh) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < mesh.vertices.len() {
+        let v = &mesh.vertices[i];
+        pieces.push("v " + g3_float_text(v.x) + " " + g3_float_text(v.y) + " " + g3_float_text(v.z) + "\n");
+        i = i + 1;
+    }
+    var t = 0;
+    while t < mesh.colors.len() {
+        pieces.push("f " + to_string(mesh.indices[t * 3] + 1) + " " + to_string(mesh.indices[t * 3 + 1] + 1) + " " + to_string(mesh.indices[t * 3 + 2] + 1) + "\n");
+        t = t + 1;
+    }
+    var joined = "";
+    i = 0;
+    while i < pieces.len() {
+        joined = joined + pieces[i];
+        i = i + 1;
+    }
+    return joined;
+}
+
+// Textured mesh: per-vertex UV (u,v pairs), texture canvas.
+struct G3TexturedMesh {
+    mesh: G3Mesh,
+    uvs: List<Float>,
+    texture: GfxCanvas,
+}
+
+fn g3_texture_sample(texture: &GfxCanvas, u: Float, v: Float, bilinear: Bool, wrap: Bool) -> Int {
+    if texture.w < 1 || texture.h < 1 {
+        return 0;
+    }
+    var uu = u;
+    var vv = v;
+    if wrap {
+        uu = uu - toFloat(g3_floor_int(uu));
+        vv = vv - toFloat(g3_floor_int(vv));
+    } else {
+        if uu < 0.0 { uu = 0.0; }
+        if uu > 1.0 { uu = 1.0; }
+        if vv < 0.0 { vv = 0.0; }
+        if vv > 1.0 { vv = 1.0; }
+    }
+    // OBJ UV origin is bottom-left.
+    let fx = uu * toFloat(texture.w - 1);
+    let fy = (1.0 - vv) * toFloat(texture.h - 1);
+    if !bilinear {
+        let x = g3_floor_int(fx + 0.5);
+        let y = g3_floor_int(fy + 0.5);
+        return texture.pixels[y * texture.w + x] & 16777215;
+    }
+    var x0 = g3_floor_int(fx);
+    var y0 = g3_floor_int(fy);
+    if x0 >= texture.w - 1 { x0 = texture.w - 2; }
+    if y0 >= texture.h - 1 { y0 = texture.h - 2; }
+    if x0 < 0 { x0 = 0; }
+    if y0 < 0 { y0 = 0; }
+    // Degenerate 1-pixel dimension: blend along the other
+    // axis only (x1/y1 clamp to the same texel).
+    var x1 = x0 + 1;
+    if x1 >= texture.w { x1 = texture.w - 1; }
+    var y1 = y0 + 1;
+    if y1 >= texture.h { y1 = texture.h - 1; }
+    var tx = fx - toFloat(x0);
+    var ty = fy - toFloat(y0);
+    if texture.w < 2 { tx = 0.0; }
+    if texture.h < 2 { ty = 0.0; }
+    let c00 = texture.pixels[y0 * texture.w + x0];
+    let c10 = texture.pixels[y0 * texture.w + x1];
+    let c01 = texture.pixels[y1 * texture.w + x0];
+    let c11 = texture.pixels[y1 * texture.w + x1];
+    var channels: List<Int> = [];
+    var shift = 16;
+    while shift >= 0 {
+        let top = toFloat(c00 >> shift & 255) * (1.0 - tx) + toFloat(c10 >> shift & 255) * tx;
+        let bottom = toFloat(c01 >> shift & 255) * (1.0 - tx) + toFloat(c11 >> shift & 255) * tx;
+        channels.push(toInt(top * (1.0 - ty) + bottom * ty + 0.5));
+        shift = shift - 8;
+    }
+    return gfx_rgb(channels[0], channels[1], channels[2]);
+}
+
+// Perspective-correct textured rasterizer with z-buffer.
+// Triangles crossing the near plane are skipped whole
+// (named limit; g3_render_depth clips untextured geometry).
+fn g3_render_textured(canvas: &mut GfxCanvas, textured: &G3TexturedMesh, camera: &G3Camera, bilinear: Bool, wrap: Bool) -> Int {
+    let mesh = &textured.mesh;
+    if canvas.w < 1 || canvas.h < 1 || !g3_mesh_valid(mesh) {
+        return 0;
+    }
+    if textured.uvs.len() != mesh.vertices.len() * 2 {
+        return 0;
+    }
+    let view = g3_mat_look_at(&camera.eye, &camera.target, &camera.up);
+    let proj = g3_mat_perspective(camera.fov_y_deg, toFloat(canvas.w) / toFloat(canvas.h), camera.near, camera.far);
+    var depth: List<Float> = [];
+    var i = 0;
+    while i < canvas.w * canvas.h {
+        depth.push(2.0);
+        i = i + 1;
+    }
+    var drawn = 0;
+    var t = 0;
+    while t < mesh.colors.len() {
+        var sx: List<Float> = [];
+        var sy: List<Float> = [];
+        var sz: List<Float> = [];
+        var iw: List<Float> = [];
+        var ok = true;
+        var k = 0;
+        while k < 3 {
+            let world = &mesh.vertices[mesh.indices[t * 3 + k]];
+            let view_p = g3_mat_transform_point(&view, world);
+            if 0.0 - view_p.z < camera.near {
+                ok = false;
+            }
+            let clip_x = proj.m00 * view_p.x + proj.m01 * view_p.y + proj.m02 * view_p.z + proj.m03;
+            let clip_y = proj.m10 * view_p.x + proj.m11 * view_p.y + proj.m12 * view_p.z + proj.m13;
+            let clip_z = proj.m20 * view_p.x + proj.m21 * view_p.y + proj.m22 * view_p.z + proj.m23;
+            let clip_w = proj.m30 * view_p.x + proj.m31 * view_p.y + proj.m32 * view_p.z + proj.m33;
+            if clip_w <= 0.0 {
+                ok = false;
+                sx.push(0.0); sy.push(0.0); sz.push(0.0); iw.push(0.0);
+            } else {
+                sx.push((clip_x / clip_w + 1.0) / 2.0 * toFloat(canvas.w - 1));
+                sy.push((1.0 - clip_y / clip_w) / 2.0 * toFloat(canvas.h - 1));
+                sz.push(clip_z / clip_w);
+                iw.push(1.0 / clip_w);
+            }
+            k = k + 1;
+        }
+        if ok {
+            let area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]);
+            if area != 0.0 {
+                var min_x = g3_floor_int(sx[0]);
+                var max_x = g3_floor_int(sx[0]);
+                var min_y = g3_floor_int(sy[0]);
+                var max_y = g3_floor_int(sy[0]);
+                k = 1;
+                while k < 3 {
+                    if g3_floor_int(sx[k]) < min_x { min_x = g3_floor_int(sx[k]); }
+                    if g3_floor_int(sx[k]) > max_x { max_x = g3_floor_int(sx[k]); }
+                    if g3_floor_int(sy[k]) < min_y { min_y = g3_floor_int(sy[k]); }
+                    if g3_floor_int(sy[k]) > max_y { max_y = g3_floor_int(sy[k]); }
+                    k = k + 1;
+                }
+                if min_x < 0 { min_x = 0; }
+                if min_y < 0 { min_y = 0; }
+                if max_x >= canvas.w { max_x = canvas.w - 1; }
+                if max_y >= canvas.h { max_y = canvas.h - 1; }
+                var y = min_y;
+                while y <= max_y {
+                    var x = min_x;
+                    while x <= max_x {
+                        let px = toFloat(x);
+                        let py = toFloat(y);
+                        let w0 = ((sx[1] - px) * (sy[2] - py) - (sx[2] - px) * (sy[1] - py)) / area;
+                        let w1 = ((sx[2] - px) * (sy[0] - py) - (sx[0] - px) * (sy[2] - py)) / area;
+                        let w2 = 1.0 - w0 - w1;
+                        if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                            let z = w0 * sz[0] + w1 * sz[1] + w2 * sz[2];
+                            let at = y * canvas.w + x;
+                            if z < depth[at] {
+                                let denom = w0 * iw[0] + w1 * iw[1] + w2 * iw[2];
+                                var u = 0.0;
+                                var v = 0.0;
+                                k = 0;
+                                while k < 3 {
+                                    var weight = w2;
+                                    if k == 0 {
+                                        weight = w0;
+                                    }
+                                    if k == 1 {
+                                        weight = w1;
+                                    }
+                                    let vertex = mesh.indices[t * 3 + k];
+                                    u = u + weight * iw[k] * textured.uvs[vertex * 2];
+                                    v = v + weight * iw[k] * textured.uvs[vertex * 2 + 1];
+                                    k = k + 1;
+                                }
+                                if denom != 0.0 {
+                                    u = u / denom;
+                                    v = v / denom;
+                                }
+                                depth[at] = z;
+                                canvas.pixels[at] = g3_texture_sample(&textured.texture, u, v, bilinear, wrap);
+                            }
+                        }
+                        x = x + 1;
+                    }
+                    y = y + 1;
+                }
+                drawn = drawn + 1;
+            }
+        }
+        t = t + 1;
+    }
+    return drawn;
+}
+
+// Scene graph: nodes with parent indices (-1 = root) and
+// local TRS; world matrices compose down the tree.
+struct G3Node {
+    name: String,
+    parent: Int,
+    translation: Vec3,
+    euler_deg: Vec3,
+    scale: Vec3,
+    mesh_index: Int,
+}
+
+struct G3Graph {
+    nodes: List<G3Node>,
+    meshes: List<G3Mesh>,
+    materials: List<G3Material>,
+}
+
+fn g3_graph_new() -> G3Graph {
+    return G3Graph { nodes: [], meshes: [], materials: [] };
+}
+
+fn g3_graph_add_node(graph: &mut G3Graph, name: &String, parent: Int, translation: Vec3, euler_deg: Vec3, scale: Vec3) -> Int {
+    if parent < 0 - 1 || parent >= graph.nodes.len() {
+        return 0 - 1;
+    }
+    graph.nodes.push(G3Node { name: name.slice(0, name.len()), parent: parent, translation: translation, euler_deg: euler_deg, scale: scale, mesh_index: 0 - 1 });
+    return graph.nodes.len() - 1;
+}
+
+fn g3_graph_attach(graph: &mut G3Graph, node: Int, mesh: G3Mesh, material: G3Material) -> Bool {
+    if node < 0 || node >= graph.nodes.len() {
+        return false;
+    }
+    graph.meshes.push(mesh);
+    graph.materials.push(material);
+    graph.nodes[node].mesh_index = graph.meshes.len() - 1;
+    return true;
+}
+
+fn g3_graph_world_matrix(graph: &G3Graph, node: Int) -> Mat4 {
+    if node < 0 || node >= graph.nodes.len() {
+        return g3_mat_identity();
+    }
+    let n = &graph.nodes[node];
+    let local = g3_mat_compose(&n.translation, &n.euler_deg, &n.scale);
+    if n.parent < 0 {
+        return local;
+    }
+    return g3_mat_multiply(&g3_graph_world_matrix(graph, n.parent), &local);
+}
+
+fn g3_graph_render(canvas: &mut GfxCanvas, graph: &G3Graph, camera: &G3Camera, light_dir: &Vec3, background: Int) -> Int {
+    canvas.clear(background);
+    var drawn = 0;
+    var i = 0;
+    while i < graph.nodes.len() {
+        let mesh_index = graph.nodes[i].mesh_index;
+        if mesh_index >= 0 {
+            let world = g3_graph_world_matrix(graph, i);
+            let moved = g3_mesh_transform(&graph.meshes[mesh_index], &world);
+            let shaded = g3_mesh_with_material(&moved, &graph.materials[mesh_index]);
+            drawn = drawn + g3_render_depth(canvas, &shaded, camera, light_dir, true);
+        }
+        i = i + 1;
+    }
+    return drawn;
+}
+
+// Keyframe animation: sorted times with position + euler +
+// scale; sampling lerps (euler angles lerp, named limit).
+struct G3Keyframe {
+    time: Float,
+    translation: Vec3,
+    euler_deg: Vec3,
+    scale: Vec3,
+}
+
+struct G3Animation {
+    keys: List<G3Keyframe>,
+    duration: Float,
+}
+
+fn g3_animation_sample(anim: &G3Animation, time: Float, repeat: Bool) -> G3Keyframe {
+    if anim.keys.len() == 0 {
+        return G3Keyframe { time: 0.0, translation: g3_vec_zero(), euler_deg: g3_vec_zero(), scale: g3_vec(1.0, 1.0, 1.0) };
+    }
+    var t = time;
+    if repeat && anim.duration > 0.0 {
+        t = t - toFloat(g3_floor_int(t / anim.duration)) * anim.duration;
+    }
+    if t <= anim.keys[0].time {
+        return anim.keys[0];
+    }
+    var i = 1;
+    while i < anim.keys.len() {
+        if t <= anim.keys[i].time {
+            let a = &anim.keys[i - 1];
+            let b = &anim.keys[i];
+            let span = b.time - a.time;
+            var f = 0.0;
+            if span > 0.0 {
+                f = (t - a.time) / span;
+            }
+            return G3Keyframe { time: t, translation: g3_vec_lerp(&a.translation, &b.translation, f), euler_deg: g3_vec_lerp(&a.euler_deg, &b.euler_deg, f), scale: g3_vec_lerp(&a.scale, &b.scale, f) };
+        }
+        i = i + 1;
+    }
+    return anim.keys[anim.keys.len() - 1];
+}
+
+// Linear-blend skinning: per-vertex bone indices/weights
+// (flattened, stride = influences), bone matrices.
+fn g3_skin_mesh(mesh: &G3Mesh, bone_indices: &List<Int>, bone_weights: &List<Float>, influences: Int, bones: &List<Mat4>) -> G3Mesh {
+    var out = g3_mesh_new();
+    var i = 0;
+    while i < mesh.vertices.len() {
+        var blended = g3_vec_zero();
+        var total = 0.0;
+        var j = 0;
+        while j < influences {
+            let at = i * influences + j;
+            if at < bone_indices.len() && at < bone_weights.len() {
+                let bone = bone_indices[at];
+                let weight = bone_weights[at];
+                if bone >= 0 && bone < bones.len() && weight > 0.0 {
+                    let moved = g3_mat_transform_point(&bones[bone], &mesh.vertices[i]);
+                    blended = g3_vec_add(&blended, &g3_vec_scale(&moved, weight));
+                    total = total + weight;
+                }
+            }
+            j = j + 1;
+        }
+        if total > 0.0 {
+            blended = g3_vec_scale(&blended, 1.0 / total);
+        } else {
+            blended = mesh.vertices[i];
+        }
+        out.vertices.push(blended);
+        i = i + 1;
+    }
+    i = 0;
+    while i < mesh.indices.len() {
+        out.indices.push(mesh.indices[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < mesh.colors.len() {
+        out.colors.push(mesh.colors[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Blinn-Phong: ambient + diffuse + specular from material
+// roughness (shininess = 4..128) and metalness (specular
+// tinted by base colour).
+fn g3_shade_blinn_phong(material: &G3Material, normal: &Vec3, light_dir: &Vec3, view_dir: &Vec3) -> Int {
+    let n = g3_vec_normalize(normal);
+    let l = g3_vec_normalize(light_dir);
+    let v = g3_vec_normalize(view_dir);
+    let diffuse = g3_vec_dot(&n, &l);
+    var diff = diffuse;
+    if diff < 0.0 { diff = 0.0; }
+    let half = g3_vec_normalize(&g3_vec_add(&l, &v));
+    var ndh = g3_vec_dot(&n, &half);
+    if ndh < 0.0 { ndh = 0.0; }
+    let roughness = toFloat(material.roughness_mille) / 1000.0;
+    let shininess = 4.0 + (1.0 - roughness) * 124.0;
+    var spec = 1.0;
+    var power = toInt(shininess);
+    var base = ndh;
+    while power > 0 {
+        if power % 2 == 1 {
+            spec = spec * base;
+        }
+        base = base * base;
+        power = power / 2;
+    }
+    if diff == 0.0 {
+        spec = 0.0;
+    }
+    let metal = toFloat(material.metalness_mille) / 1000.0;
+    var channels: List<Int> = [];
+    var shift = 16;
+    while shift >= 0 {
+        let base_c = toFloat(material.color >> shift & 255) / 255.0;
+        let spec_tint = (1.0 - metal) * 0.04 + metal * base_c;
+        var value = base_c * (0.15 + 0.85 * diff) + spec * spec_tint;
+        value = value + toFloat(material.emissive >> shift & 255) / 255.0;
+        if value > 1.0 { value = 1.0; }
+        channels.push(toInt(value * 255.0 + 0.5));
+        shift = shift - 8;
+    }
+    return gfx_rgb(channels[0], channels[1], channels[2]);
+}
+
+// Ortho shadow map from a directional light.
+struct G3ShadowMap {
+    size: Int,
+    depth: List<Float>,
+    view_proj: Mat4,
+    light_dir: Vec3,
+}
+
+fn g3_shadow_map_build(mesh: &G3Mesh, light_dir: &Vec3, center: &Vec3, radius: Float, size: Int) -> G3ShadowMap {
+    var depth: List<Float> = [];
+    var i = 0;
+    while i < size * size {
+        depth.push(2.0);
+        i = i + 1;
+    }
+    // light_dir points toward the light (as in shading):
+    // the shadow camera sits on the light side.
+    let dir = g3_vec_normalize(light_dir);
+    let eye = g3_vec_add(center, &g3_vec_scale(&dir, radius * 2.0));
+    let view = g3_mat_look_at(&eye, center, &g3_vec(0.0, 1.0, 0.0));
+    let proj = g3_mat_ortho(0.0 - radius, radius, 0.0 - radius, radius, 0.1, radius * 4.0);
+    let vp = g3_mat_multiply(&proj, &view);
+    var t = 0;
+    while t < mesh.colors.len() {
+        var sx: List<Float> = [];
+        var sy: List<Float> = [];
+        var sz: List<Float> = [];
+        var k = 0;
+        while k < 3 {
+            let p = &mesh.vertices[mesh.indices[t * 3 + k]];
+            let cx = vp.m00 * p.x + vp.m01 * p.y + vp.m02 * p.z + vp.m03;
+            let cy = vp.m10 * p.x + vp.m11 * p.y + vp.m12 * p.z + vp.m13;
+            let cz = vp.m20 * p.x + vp.m21 * p.y + vp.m22 * p.z + vp.m23;
+            let cw = vp.m30 * p.x + vp.m31 * p.y + vp.m32 * p.z + vp.m33;
+            if cw == 0.0 {
+                sx.push(0.0); sy.push(0.0); sz.push(2.0);
+            } else {
+                sx.push((cx / cw + 1.0) / 2.0 * toFloat(size - 1));
+                sy.push((1.0 - cy / cw) / 2.0 * toFloat(size - 1));
+                sz.push(cz / cw);
+            }
+            k = k + 1;
+        }
+        let area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]);
+        if area != 0.0 {
+            var min_x = g3_floor_int(sx[0]);
+            var max_x = min_x;
+            var min_y = g3_floor_int(sy[0]);
+            var max_y = min_y;
+            k = 1;
+            while k < 3 {
+                if g3_floor_int(sx[k]) < min_x { min_x = g3_floor_int(sx[k]); }
+                if g3_floor_int(sx[k]) > max_x { max_x = g3_floor_int(sx[k]); }
+                if g3_floor_int(sy[k]) < min_y { min_y = g3_floor_int(sy[k]); }
+                if g3_floor_int(sy[k]) > max_y { max_y = g3_floor_int(sy[k]); }
+                k = k + 1;
+            }
+            if min_x < 0 { min_x = 0; }
+            if min_y < 0 { min_y = 0; }
+            if max_x >= size { max_x = size - 1; }
+            if max_y >= size { max_y = size - 1; }
+            var y = min_y;
+            while y <= max_y {
+                var x = min_x;
+                while x <= max_x {
+                    let px = toFloat(x);
+                    let py = toFloat(y);
+                    let w0 = ((sx[1] - px) * (sy[2] - py) - (sx[2] - px) * (sy[1] - py)) / area;
+                    let w1 = ((sx[2] - px) * (sy[0] - py) - (sx[0] - px) * (sy[2] - py)) / area;
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                        let z = w0 * sz[0] + w1 * sz[1] + w2 * sz[2];
+                        let at = y * size + x;
+                        if z < depth[at] {
+                            depth[at] = z;
+                        }
+                    }
+                    x = x + 1;
+                }
+                y = y + 1;
+            }
+        }
+        t = t + 1;
+    }
+    return G3ShadowMap { size: size, depth: depth, view_proj: vp, light_dir: dir };
+}
+
+// 1.0 = fully lit, 0.0 = fully shadowed (3x3 PCF, bias).
+fn g3_shadow_factor(map: &G3ShadowMap, point: &Vec3, bias: Float) -> Float {
+    let vp = &map.view_proj;
+    let cx = vp.m00 * point.x + vp.m01 * point.y + vp.m02 * point.z + vp.m03;
+    let cy = vp.m10 * point.x + vp.m11 * point.y + vp.m12 * point.z + vp.m13;
+    let cz = vp.m20 * point.x + vp.m21 * point.y + vp.m22 * point.z + vp.m23;
+    let cw = vp.m30 * point.x + vp.m31 * point.y + vp.m32 * point.z + vp.m33;
+    if cw == 0.0 {
+        return 1.0;
+    }
+    let nx = cx / cw;
+    let ny = cy / cw;
+    let nz = cz / cw;
+    if nx < 0.0 - 1.0 || nx > 1.0 || ny < 0.0 - 1.0 || ny > 1.0 || nz > 1.0 {
+        return 1.0;
+    }
+    let center_x = g3_floor_int((nx + 1.0) / 2.0 * toFloat(map.size - 1) + 0.5);
+    let center_y = g3_floor_int((1.0 - ny) / 2.0 * toFloat(map.size - 1) + 0.5);
+    var lit = 0.0;
+    var samples = 0;
+    var dy = 0 - 1;
+    while dy <= 1 {
+        var dx = 0 - 1;
+        while dx <= 1 {
+            let x = center_x + dx;
+            let y = center_y + dy;
+            if x >= 0 && x < map.size && y >= 0 && y < map.size {
+                samples = samples + 1;
+                if nz - bias <= map.depth[y * map.size + x] {
+                    lit = lit + 1.0;
+                }
+            }
+            dx = dx + 1;
+        }
+        dy = dy + 1;
+    }
+    if samples == 0 {
+        return 1.0;
+    }
+    return lit / toFloat(samples);
+}
+
+// 2x2 supersampled scene render (anti-aliasing by box
+// downsample of a double-size render).
+fn g3_scene_render_aa(canvas: &mut GfxCanvas, scene: &G3Scene, wireframe: Bool) -> Int {
+    if canvas.w < 1 || canvas.h < 1 {
+        return 0;
+    }
+    var big = gfx_canvas_new(canvas.w * 2, canvas.h * 2, scene.background);
+    let drawn = g3_scene_render(&mut big, scene, wireframe);
+    var y = 0;
+    while y < canvas.h {
+        var x = 0;
+        while x < canvas.w {
+            var channels: List<Int> = [0, 0, 0];
+            var dy = 0;
+            while dy < 2 {
+                var dx = 0;
+                while dx < 2 {
+                    let pixel = big.pixels[(y * 2 + dy) * big.w + x * 2 + dx];
+                    channels[0] = channels[0] + (pixel >> 16 & 255);
+                    channels[1] = channels[1] + (pixel >> 8 & 255);
+                    channels[2] = channels[2] + (pixel & 255);
+                    dx = dx + 1;
+                }
+                dy = dy + 1;
+            }
+            canvas.pixels[y * canvas.w + x] = gfx_rgb((channels[0] + 2) / 4, (channels[1] + 2) / 4, (channels[2] + 2) / 4);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return drawn;
+}

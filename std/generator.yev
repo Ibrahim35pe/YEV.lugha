@@ -1,0 +1,329 @@
+// YEV standard library: lazy generator combinators
+// (spec 8.2 Generator Functions, 10.2 lazy sequences /
+// generators, 13 Stream). Every combinator is itself a
+// `lazy generator fn`, so composition stays pull-based:
+// nothing is produced until the consumer pulls, infinite
+// sources work with gen_take, and closing/breaking out of
+// the composed generator closes the whole chain (producer
+// defers run, innermost first as each `for` unwinds).
+//
+// Function arguments are plain fn values (named functions
+// or closures). There is no async generator: a lazy
+// generator already runs its producer on its own thread
+// (see docs/LANG_WAVE.md); bridging to Stream is
+// gen_to_stream below, which forwards values over a
+// channel from the producer thread.
+
+import "concurrent.yev";
+
+import "core.yev";
+
+struct GenPair<A, B> {
+    first: A,
+    second: B,
+}
+
+// ---------- sources ----------
+
+lazy generator fn gen_range(start: Int, end: Int, step: Int) -> Int {
+    if step == 0 {
+        return;
+    }
+    var i = start;
+    if step > 0 {
+        while i < end {
+            yield i;
+            i = i + step;
+        }
+    } else {
+        while i > end {
+            yield i;
+            i = i + step;
+        }
+    }
+}
+
+lazy generator fn gen_from_list<T>(items: List<T>) -> T {
+    var rest = items;
+    while rest.len() > 0 {
+        match rest.remove(0) {
+            Some(v) => {
+                yield v;
+            },
+            None => {
+                return;
+            },
+        };
+    }
+}
+
+lazy generator fn gen_repeat<T: Clone>(value: T) -> T {
+    loop {
+        yield clone(&value);
+    }
+}
+
+lazy generator fn gen_iterate<T: Clone>(seed: T, next_fn: fn(T) -> T) -> T {
+    var current = seed;
+    loop {
+        yield clone(&current);
+        current = next_fn(current);
+    }
+}
+
+lazy generator fn gen_cycle<T: Clone>(items: List<T>) -> T {
+    if items.len() == 0 {
+        return;
+    }
+    loop {
+        var i = 0;
+        while i < items.len() {
+            yield clone(&items[i]);
+            i = i + 1;
+        }
+    }
+}
+
+// ---------- transforms ----------
+
+lazy generator fn gen_map<T, U>(src: Generator<T>, f: fn(T) -> U) -> U {
+    for v in src {
+        yield f(v);
+    }
+}
+
+lazy generator fn gen_filter<T>(src: Generator<T>, keep: fn(&T) -> Bool) -> T {
+    for v in src {
+        if keep(&v) {
+            yield v;
+        }
+    }
+}
+
+lazy generator fn gen_filter_map<T, U>(src: Generator<T>, f: fn(T) -> Option<U>) -> U {
+    for v in src {
+        match f(v) {
+            Some(u) => {
+                yield u;
+            },
+            None => {},
+        };
+    }
+}
+
+lazy generator fn gen_flat_map<T, U>(src: Generator<T>, f: fn(T) -> Generator<U>) -> U {
+    for v in src {
+        yield from f(v);
+    }
+}
+
+lazy generator fn gen_scan<T, S: Clone>(src: Generator<T>, seed: S, step: fn(S, T) -> S) -> S {
+    var acc = seed;
+    yield clone(&acc);
+    for v in src {
+        acc = step(acc, v);
+        yield clone(&acc);
+    }
+}
+
+lazy generator fn gen_enumerate<T>(src: Generator<T>) -> GenPair<Int, T> {
+    var i = 0;
+    for v in src {
+        yield GenPair { first: i, second: v };
+        i = i + 1;
+    }
+}
+
+lazy generator fn gen_zip<A, B>(left: Generator<A>, right: Generator<B>) -> GenPair<A, B> {
+    var l = left;
+    var r = right;
+    loop {
+        match l.next() {
+            Some(a) => {
+                match r.next() {
+                    Some(b) => {
+                        yield GenPair { first: a, second: b };
+                    },
+                    None => {
+                        return;
+                    },
+                };
+            },
+            None => {
+                return;
+            },
+        };
+    }
+}
+
+lazy generator fn gen_chain<T>(first: Generator<T>, second: Generator<T>) -> T {
+    yield from first;
+    yield from second;
+}
+
+lazy generator fn gen_chunk<T>(src: Generator<T>, size: Int) -> List<T> {
+    if size <= 0 {
+        return;
+    }
+    var buf: List<T> = [];
+    for v in src {
+        buf.push(v);
+        if buf.len() >= size {
+            yield buf;
+            buf = [];
+        }
+    }
+    if buf.len() > 0 {
+        yield buf;
+    }
+}
+
+// ---------- slicing ----------
+
+lazy generator fn gen_take<T>(src: Generator<T>, count: Int) -> T {
+    var src = src;
+    if count <= 0 {
+        src.close();
+        return;
+    }
+    var taken = 0;
+    for v in src {
+        yield v;
+        taken = taken + 1;
+        if taken >= count {
+            return;
+        }
+    }
+}
+
+lazy generator fn gen_drop<T>(src: Generator<T>, count: Int) -> T {
+    var dropped = 0;
+    for v in src {
+        if dropped < count {
+            dropped = dropped + 1;
+        } else {
+            yield v;
+        }
+    }
+}
+
+lazy generator fn gen_take_while<T>(src: Generator<T>, keep: fn(&T) -> Bool) -> T {
+    for v in src {
+        if !keep(&v) {
+            return;
+        }
+        yield v;
+    }
+}
+
+lazy generator fn gen_drop_while<T>(src: Generator<T>, drop: fn(&T) -> Bool) -> T {
+    var dropping = true;
+    for v in src {
+        if dropping && drop(&v) {
+            // still dropping
+        } else {
+            dropping = false;
+            yield v;
+        }
+    }
+}
+
+lazy generator fn gen_step_by<T>(src: Generator<T>, step: Int) -> T {
+    var src = src;
+    if step <= 0 {
+        src.close();
+        return;
+    }
+    var i = 0;
+    for v in src {
+        if i % step == 0 {
+            yield v;
+        }
+        i = i + 1;
+    }
+}
+
+// ---------- terminals / bridges ----------
+
+fn gen_fold<T, S>(src: Generator<T>, seed: S, step: fn(S, T) -> S) -> S {
+    var acc = seed;
+    for v in src {
+        acc = step(acc, v);
+    }
+    return acc;
+}
+
+fn gen_count<T>(src: Generator<T>) -> Int {
+    var n = 0;
+    for v in src {
+        n = n + 1;
+    }
+    return n;
+}
+
+fn gen_any<T>(src: Generator<T>, pred: fn(&T) -> Bool) -> Bool {
+    for v in src {
+        if pred(&v) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn gen_all<T>(src: Generator<T>, pred: fn(&T) -> Bool) -> Bool {
+    for v in src {
+        if !pred(&v) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn gen_find<T>(src: Generator<T>, pred: fn(&T) -> Bool) -> Option<T> {
+    for v in src {
+        if pred(&v) {
+            return Option::Some(v);
+        }
+    }
+    return Option::None;
+}
+
+// Forward a generator into a Stream (spec 13: Stream with
+// backpressure + error handling; here the channel capacity
+// is the backpressure bound and exhaustion closes it).
+// The producer thread owns the generator; cancelling the
+// token closes it early (producer defers run).
+fn gen_to_stream<T>(src: Generator<T>, capacity: Int, token: CancelToken) -> Stream<T> {
+    let cap = if capacity < 1 {
+        1
+    } else {
+        capacity
+    };
+    let ch: Channel<T> = channel(cap);
+    spawn_cancellable(token, || -> Int {
+        var g = src;
+        loop {
+            if token.is_cancelled() {
+                g.close();
+                break;
+            }
+            match g.next() {
+                Some(v) => {
+                    match ch.send_cancellable(token, v) {
+                        Ok(u) => {},
+                        Err(back) => {
+                            g.close();
+                            break;
+                        },
+                    };
+                },
+                None => {
+                    break;
+                },
+            };
+        }
+        ch.close();
+        return 0;
+    });
+    return Stream { inner: ch };
+}

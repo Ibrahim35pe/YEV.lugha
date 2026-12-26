@@ -1,6 +1,9 @@
 // YEV standard library: hashing (written in YEV).
-// Stage 0 has no bitwise operators, so AND/OR/XOR/rotate on 32-bit words
-// are done arithmetically (values stay in 0..2^32-1 inside Int).
+// 32-bit words are carried in Int masked to 0..2^32-1; the
+// AND/OR/XOR helpers mask to 32 bits (closure-security pass:
+// native bitwise ops replaced the original 32-step arithmetic
+// emulation, same results, ~an order of magnitude faster --
+// PBKDF2/HMAC at production iteration counts depend on it).
 
 fn hash_pow2(n: Int) -> Int {
     var result = 1;
@@ -12,41 +15,13 @@ fn hash_pow2(n: Int) -> Int {
     return result;
 }
 fn hash_and32(a: Int, b: Int) -> Int {
-    var result = 0;
-    var place = 1;
-    var x = a & 4294967295;
-    var y = b & 4294967295;
-    var i = 0;
-    while i < 32 {
-        if x % 2 == 1 && y % 2 == 1 {
-            result = result + place;
-        }
-        x = x / 2;
-        y = y / 2;
-        place = place * 2;
-        i = i + 1;
-    }
-    return result;
+    return (a & b) & 4294967295;
 }
 fn hash_xor32(a: Int, b: Int) -> Int {
-    var result = 0;
-    var place = 1;
-    var x = a & 4294967295;
-    var y = b & 4294967295;
-    var i = 0;
-    while i < 32 {
-        if x % 2 != y % 2 {
-            result = result + place;
-        }
-        x = x / 2;
-        y = y / 2;
-        place = place * 2;
-        i = i + 1;
-    }
-    return result;
+    return (a ^ b) & 4294967295;
 }
 fn hash_or32(a: Int, b: Int) -> Int {
-    return hash_xor32(a, b) + hash_and32(a, b);
+    return (a | b) & 4294967295;
 }
 fn hash_not32(a: Int) -> Int {
     return 4294967295 - (a & 4294967295);
@@ -61,7 +36,7 @@ fn hash_shr32(a: Int, n: Int) -> Int {
     if n >= 32 {
         return 0;
     }
-    return (a & 4294967295) / hash_pow2(n);
+    return (a & 4294967295) >> n;
 }
 fn hash_rotr32(a: Int, n: Int) -> Int {
     var count = n % 32;
@@ -72,11 +47,10 @@ fn hash_rotr32(a: Int, n: Int) -> Int {
     if count == 0 {
         return v;
     }
-    let low = v % hash_pow2(count);
-    return v / hash_pow2(count) + low * hash_pow2(32 - count);
+    return ((v >> count) | (v << (32 - count))) & 4294967295;
 }
 fn hash_add32(a: Int, b: Int) -> Int {
-    return ((a & 4294967295) + (b & 4294967295)) % 4294967296;
+    return ((a & 4294967295) + (b & 4294967295)) & 4294967295;
 }
 
 // SHA-256 family core (FIPS 180-4): message bytes, initial
@@ -1453,5 +1427,591 @@ fn sha3_256_hex(s: &String) -> String {
     return match hash_digest_hex(&sha3_256_digest(s)) {
         Some(text) => text,
         None => ""
+    };
+}
+
+// ---------- SHA3 family and SHAKE (closure-security) ----------
+// Generalized Keccak sponge over hash_keccak_f1600 (FIPS 202).
+// rate is in bytes (a multiple of 8 for every SHA3/SHAKE
+// parameter set), suffix is the domain-separation byte before
+// the final pad10*1 bit (0x06 for SHA3, 0x1f for SHAKE).
+// Squeezing beyond one rate block permutes between blocks, as
+// SHAKE with a long output requires.
+fn hash_keccak_sponge(s: &String, rate: Int, suffix: Int,
+        out_len: Int) -> List<Int> {
+    var state: List<Int> = [];
+    var i = 0;
+    while i < 25 {
+        state.push(0);
+        i = i + 1;
+    }
+    var pos = 0;
+    var done = false;
+    while !done {
+        var block: List<Int> = [];
+        var j = 0;
+        while j < rate {
+            block.push(0);
+            j = j + 1;
+        }
+        var take = s.len() - pos;
+        if take >= rate {
+            take = rate;
+        } else {
+            block[take] = suffix;
+            block[rate - 1] = block[rate - 1] | 128;
+            done = true;
+        }
+        j = 0;
+        while j < take {
+            block[j] = s.byte_at(pos + j);
+            j = j + 1;
+        }
+        var lane = 0;
+        while lane < rate / 8 {
+            var v = 0;
+            var k = 7;
+            while k >= 0 {
+                v = (v << 8) | block[lane * 8 + k];
+                k = k - 1;
+            }
+            state[lane] = state[lane] ^ v;
+            lane = lane + 1;
+        }
+        hash_keccak_f1600(&mut state);
+        pos = pos + take;
+    }
+    var out: List<Int> = [];
+    while out.len() < out_len {
+        var take = rate;
+        if out_len - out.len() < take {
+            take = out_len - out.len();
+        }
+        i = 0;
+        while i < take {
+            out.push((state[i / 8] >> ((i % 8) * 8)) & 255);
+            i = i + 1;
+        }
+        if out.len() < out_len {
+            hash_keccak_f1600(&mut state);
+        }
+    }
+    return out;
+}
+fn sha3_224_digest(s: &String) -> List<Int> {
+    return hash_keccak_sponge(s, 144, 6, 28);
+}
+fn sha3_224_hex(s: &String) -> String {
+    return match hash_digest_hex(&sha3_224_digest(s)) {
+        Some(text) => text,
+        None => ""
+    };
+}
+fn sha3_384_digest(s: &String) -> List<Int> {
+    return hash_keccak_sponge(s, 104, 6, 48);
+}
+fn sha3_384_hex(s: &String) -> String {
+    return match hash_digest_hex(&sha3_384_digest(s)) {
+        Some(text) => text,
+        None => ""
+    };
+}
+fn sha3_512_digest(s: &String) -> List<Int> {
+    return hash_keccak_sponge(s, 72, 6, 64);
+}
+fn sha3_512_hex(s: &String) -> String {
+    return match hash_digest_hex(&sha3_512_digest(s)) {
+        Some(text) => text,
+        None => ""
+    };
+}
+fn sha3_224_digest_bytes(bytes: &List<Int>) -> Option<List<Int> > {
+    return match hash_checked_string(bytes) {
+        Some(text) => Option::Some(sha3_224_digest(&text)),
+        None => Option::None
+    };
+}
+fn sha3_256_digest_bytes(bytes: &List<Int>) -> Option<List<Int> > {
+    return match hash_checked_string(bytes) {
+        Some(text) => Option::Some(sha3_256_digest(&text)),
+        None => Option::None
+    };
+}
+fn sha3_384_digest_bytes(bytes: &List<Int>) -> Option<List<Int> > {
+    return match hash_checked_string(bytes) {
+        Some(text) => Option::Some(sha3_384_digest(&text)),
+        None => Option::None
+    };
+}
+fn sha3_512_digest_bytes(bytes: &List<Int>) -> Option<List<Int> > {
+    return match hash_checked_string(bytes) {
+        Some(text) => Option::Some(sha3_512_digest(&text)),
+        None => Option::None
+    };
+}
+// SHAKE128 / SHAKE256 (FIPS 202 XOFs); None for an output
+// length outside 1..1048576.
+fn shake128_digest(s: &String, out_len: Int) -> Option<List<Int>> {
+    if out_len < 1 || out_len > 1048576 {
+        return Option::None;
+    }
+    return Option::Some(hash_keccak_sponge(s, 168, 31, out_len));
+}
+fn shake256_digest(s: &String, out_len: Int) -> Option<List<Int>> {
+    if out_len < 1 || out_len > 1048576 {
+        return Option::None;
+    }
+    return Option::Some(hash_keccak_sponge(s, 136, 31, out_len));
+}
+
+// ---------- BLAKE2b (RFC 7693) ----------
+// Closure-security addition (also the compression base of
+// Argon2). 64-bit words are signed Int bit patterns; addition
+// wraps via hash_add64, rotations mask the arithmetic shift.
+// Output length 1..64, optional key up to 64 bytes (keyed
+// hashing / MAC form). None on out-of-range parameters.
+fn hash_blake2b_iv() -> List<Int> {
+    // Fractional parts of sqrt of the first 8 primes, as
+    // signed bit patterns.
+    return [7640891576956012808, -4942790177534073029,
+        4354685564936845355, -6534734903238641935,
+        5840696475078001361, -7276294671716946913,
+        2270897969802886507, 6620516959819538809];
+}
+fn hash_blake2b_sigma() -> List<Int> {
+    return [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3,
+        11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4,
+        7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8,
+        9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13,
+        2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9,
+        12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11,
+        13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10,
+        6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5,
+        10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0,
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3
+    ];
+}
+fn hash_rotr64(x: Int, n: Int) -> Int {
+    // Logical shift right by n keeps 64 - n bits; the mask
+    // clears the sign extension of the arithmetic shift.
+    let mask = ((1 << (63 - n)) - 1) * 2 + 1;
+    return (x << (64 - n)) | ((x >> n) & mask);
+}
+fn hash_blake2b_g(v: &mut List<Int>, a: Int, b: Int, c: Int,
+        d: Int, x: Int, y: Int) -> Unit {
+    v[a] = hash_add64(hash_add64(v[a], v[b]), x);
+    v[d] = hash_rotr64(v[d] ^ v[a], 32);
+    v[c] = hash_add64(v[c], v[d]);
+    v[b] = hash_rotr64(v[b] ^ v[c], 24);
+    v[a] = hash_add64(hash_add64(v[a], v[b]), y);
+    v[d] = hash_rotr64(v[d] ^ v[a], 16);
+    v[c] = hash_add64(v[c], v[d]);
+    v[b] = hash_rotr64(v[b] ^ v[c], 63);
+}
+fn hash_blake2b_compress(h: &mut List<Int>,
+        block: &List<Int>, counter: Int, last: Bool) -> Unit {
+    var m: List<Int> = [];
+    var i = 0;
+    while i < 16 {
+        var word = 0;
+        var k = 7;
+        while k >= 0 {
+            word = (word << 8) | block[i * 8 + k];
+            k = k - 1;
+        }
+        m.push(word);
+        i = i + 1;
+    }
+    let iv = hash_blake2b_iv();
+    var v: List<Int> = [];
+    i = 0;
+    while i < 8 {
+        v.push(h[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 8 {
+        v.push(iv[i]);
+        i = i + 1;
+    }
+    v[12] = v[12] ^ counter;
+    if last {
+        v[14] = 0 - 1 ^ v[14];
+    }
+    let sigma = hash_blake2b_sigma();
+    var round = 0;
+    while round < 12 {
+        let s = round * 16;
+        hash_blake2b_g(&mut v, 0, 4, 8, 12,
+            m[sigma[s]], m[sigma[s + 1]]);
+        hash_blake2b_g(&mut v, 1, 5, 9, 13,
+            m[sigma[s + 2]], m[sigma[s + 3]]);
+        hash_blake2b_g(&mut v, 2, 6, 10, 14,
+            m[sigma[s + 4]], m[sigma[s + 5]]);
+        hash_blake2b_g(&mut v, 3, 7, 11, 15,
+            m[sigma[s + 6]], m[sigma[s + 7]]);
+        hash_blake2b_g(&mut v, 0, 5, 10, 15,
+            m[sigma[s + 8]], m[sigma[s + 9]]);
+        hash_blake2b_g(&mut v, 1, 6, 11, 12,
+            m[sigma[s + 10]], m[sigma[s + 11]]);
+        hash_blake2b_g(&mut v, 2, 7, 8, 13,
+            m[sigma[s + 12]], m[sigma[s + 13]]);
+        hash_blake2b_g(&mut v, 3, 4, 9, 14,
+            m[sigma[s + 14]], m[sigma[s + 15]]);
+        round = round + 1;
+    }
+    i = 0;
+    while i < 8 {
+        h[i] = h[i] ^ v[i] ^ v[i + 8];
+        i = i + 1;
+    }
+}
+fn blake2b_digest_bytes(data: &List<Int>, key: &List<Int>,
+        out_len: Int) -> Option<List<Int>> {
+    if out_len < 1 || out_len > 64 || key.len() > 64 {
+        return Option::None;
+    }
+    var i = 0;
+    while i < data.len() {
+        if data[i] < 0 || data[i] > 255 {
+            return Option::None;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < key.len() {
+        if key[i] < 0 || key[i] > 255 {
+            return Option::None;
+        }
+        i = i + 1;
+    }
+    var h = hash_blake2b_iv();
+    // Parameter block: digest length, key length, fanout 1,
+    // depth 1 in the low 32 bits of h[0].
+    h[0] = h[0] ^ (out_len | (key.len() << 8) | (1 << 16)
+        | (1 << 24));
+    var input: List<Int> = [];
+    if key.len() > 0 {
+        i = 0;
+        while i < 128 {
+            if i < key.len() {
+                input.push(key[i]);
+            } else {
+                input.push(0);
+            }
+            i = i + 1;
+        }
+    }
+    i = 0;
+    while i < data.len() {
+        input.push(data[i]);
+        i = i + 1;
+    }
+    if input.len() == 0 {
+        var zeros: List<Int> = [];
+        i = 0;
+        while i < 128 {
+            zeros.push(0);
+            i = i + 1;
+        }
+        hash_blake2b_compress(&mut h, &zeros, 0, true);
+    } else {
+        var pos = 0;
+        while pos < input.len() {
+            var take = input.len() - pos;
+            var last = false;
+            if take <= 128 {
+                last = true;
+            } else {
+                take = 128;
+            }
+            var block: List<Int> = [];
+            i = 0;
+            while i < 128 {
+                if i < take {
+                    block.push(input[pos + i]);
+                } else {
+                    block.push(0);
+                }
+                i = i + 1;
+            }
+            // Counter counts real input bytes, key block
+            // included at its full 128.
+            var counter = pos + take;
+            if key.len() > 0 && pos == 0 && input.len() == 128 {
+                counter = 128;
+            }
+            hash_blake2b_compress(&mut h, &block, counter,
+                last);
+            pos = pos + take;
+        }
+    }
+    var out: List<Int> = [];
+    i = 0;
+    while out.len() < out_len {
+        let word = h[i / 8];
+        out.push((word >> ((i % 8) * 8)) & 255);
+        i = i + 1;
+    }
+    return Option::Some(out);
+}
+fn blake2b_hex(s: &String) -> String {
+    var bytes: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        bytes.push(s.byte_at(i));
+        i = i + 1;
+    }
+    let no_key: List<Int> = [];
+    return match blake2b_digest_bytes(&bytes, &no_key, 64) {
+        Some(digest) => match hash_digest_hex(&digest) {
+            Some(text) => text,
+            None => ""
+        },
+        None => ""
+    };
+}
+
+// ---------- closure stage 9: SHA-512/224, SHA-512/256, MD5, BLAKE2s ----------
+// FIPS 180-4 truncated SHA-512 variants (own IVs, not a plain
+// truncation of SHA-512), RFC 1321 MD5 (interoperability only,
+// collision-broken like SHA-1), RFC 7693 BLAKE2s. Verified
+// against Python hashlib in scripts/check_closure_stage9.py.
+fn sha512_224_digest(s: &String) -> List<Int> {
+    return hash_sha512_core(&hash_bytes_of_string(s),
+        &[2352822216, 1944164710, 502970286, 1738396948, 258812777, 2011393907, 1067287976, 286451373],
+        &[424955298, 2312950998, 855612546, 1479516111, 2077511080, 79989058, 1780299464, 2446758561], 28);
+}
+fn sha512_256_digest(s: &String) -> List<Int> {
+    return hash_sha512_core(&hash_bytes_of_string(s),
+        &[573645204, 2673172387, 596883563, 2520282905, 2519219938, 3193839141, 721525244, 246885852],
+        &[4230739756, 3360449730, 1867755857, 1497426621, 2827943907, 1401305490, 746961066, 2177182882], 32);
+}
+fn sha512_224_hex(s: &String) -> String {
+    return match hash_digest_hex(&sha512_224_digest(s)) {
+        Some(text) => text,
+        None => ""
+    };
+}
+fn sha512_256_hex(s: &String) -> String {
+    return match hash_digest_hex(&sha512_256_digest(s)) {
+        Some(text) => text,
+        None => ""
+    };
+}
+fn hash_md5_k() -> List<Int> {
+    return [3614090360, 3905402710, 606105819, 3250441966, 4118548399, 1200080426, 2821735955, 4249261313, 1770035416, 2336552879, 4294925233, 2304563134, 1804603682, 4254626195, 2792965006, 1236535329, 4129170786, 3225465664, 643717713, 3921069994, 3593408605, 38016083, 3634488961, 3889429448, 568446438, 3275163606, 4107603335, 1163531501, 2850285829, 4243563512, 1735328473, 2368359562, 4294588738, 2272392833, 1839030562, 4259657740, 2763975236, 1272893353, 4139469664, 3200236656, 681279174, 3936430074, 3572445317, 76029189, 3654602809, 3873151461, 530742520, 3299628645, 4096336452, 1126891415, 2878612391, 4237533241, 1700485571, 2399980690, 4293915773, 2240044497, 1873313359, 4264355552, 2734768916, 1309151649, 4149444226, 3174756917, 718787259, 3951481745];
+}
+fn hash_md5_shifts() -> List<Int> {
+    return [7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21];
+}
+fn md5_digest(s: &String) -> List<Int> {
+    var msg = hash_bytes_of_string(s);
+    let bit_len = msg.len() * 8;
+    msg.push(128);
+    while msg.len() % 64 != 56 { msg.push(0); }
+    var i = 0;
+    while i < 8 {
+        msg.push((bit_len >> (i * 8)) & 255);
+        i = i + 1;
+    }
+    var a0 = 1732584193;
+    var b0 = 4023233417;
+    var c0 = 2562383102;
+    var d0 = 271733878;
+    let k_table = hash_md5_k();
+    let shifts = hash_md5_shifts();
+    var block = 0;
+    while block < msg.len() {
+        var m: List<Int> = [];
+        i = 0;
+        while i < 16 {
+            let at = block + i * 4;
+            m.push(msg[at] | (msg[at + 1] << 8)
+                | (msg[at + 2] << 16) | (msg[at + 3] << 24));
+            i = i + 1;
+        }
+        var a = a0;
+        var b = b0;
+        var c = c0;
+        var d = d0;
+        i = 0;
+        while i < 64 {
+            var f = 0;
+            var g = 0;
+            if i < 16 {
+                f = hash_or32(hash_and32(b, c),
+                    hash_and32(hash_not32(b), d));
+                g = i;
+            } else if i < 32 {
+                f = hash_or32(hash_and32(d, b),
+                    hash_and32(hash_not32(d), c));
+                g = (5 * i + 1) % 16;
+            } else if i < 48 {
+                f = hash_xor32(hash_xor32(b, c), d);
+                g = (3 * i + 5) % 16;
+            } else {
+                f = hash_xor32(c, hash_or32(b, hash_not32(d)));
+                g = (7 * i) % 16;
+            }
+            let tmp = d;
+            d = c;
+            c = b;
+            let sum = hash_add32(hash_add32(hash_add32(a, f),
+                k_table[i]), m[g]);
+            b = hash_add32(b, hash_rotl32(sum, shifts[i]));
+            a = tmp;
+            i = i + 1;
+        }
+        a0 = hash_add32(a0, a);
+        b0 = hash_add32(b0, b);
+        c0 = hash_add32(c0, c);
+        d0 = hash_add32(d0, d);
+        block = block + 64;
+    }
+    var out: List<Int> = [];
+    let words = [a0, b0, c0, d0];
+    i = 0;
+    while i < 4 {
+        var j = 0;
+        while j < 4 {
+            out.push((words[i] >> (j * 8)) & 255);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn md5_hex(s: &String) -> String {
+    return match hash_digest_hex(&md5_digest(s)) {
+        Some(text) => text,
+        None => ""
+    };
+}
+fn hash_blake2s_g(v: &mut List<Int>, a: Int, b: Int, c: Int,
+        d: Int, x: Int, y: Int) -> Unit {
+    v[a] = hash_add32(hash_add32(v[a], v[b]), x);
+    v[d] = hash_rotr32(hash_xor32(v[d], v[a]), 16);
+    v[c] = hash_add32(v[c], v[d]);
+    v[b] = hash_rotr32(hash_xor32(v[b], v[c]), 12);
+    v[a] = hash_add32(hash_add32(v[a], v[b]), y);
+    v[d] = hash_rotr32(hash_xor32(v[d], v[a]), 8);
+    v[c] = hash_add32(v[c], v[d]);
+    v[b] = hash_rotr32(hash_xor32(v[b], v[c]), 7);
+}
+fn blake2s_digest_bytes(data: &List<Int>, key: &List<Int>,
+        out_len: Int) -> Option<List<Int>> {
+    if out_len < 1 || out_len > 32 || key.len() > 32 {
+        return Option::None;
+    }
+    var i = 0;
+    while i < data.len() {
+        if data[i] < 0 || data[i] > 255 { return Option::None; }
+        i = i + 1;
+    }
+    i = 0;
+    while i < key.len() {
+        if key[i] < 0 || key[i] > 255 { return Option::None; }
+        i = i + 1;
+    }
+    var h: List<Int> = [1779033703, 3144134277, 1013904242,
+        2773480762, 1359893119, 2600822924, 528734635, 1541459225];
+    h[0] = hash_xor32(h[0],
+        16842752 ^ (key.len() << 8) ^ out_len);
+    var buf: List<Int> = [];
+    if key.len() > 0 {
+        i = 0;
+        while i < 64 {
+            if i < key.len() { buf.push(key[i]); } else { buf.push(0); }
+            i = i + 1;
+        }
+    }
+    i = 0;
+    while i < data.len() {
+        buf.push(data[i]);
+        i = i + 1;
+    }
+    if buf.len() == 0 {
+        i = 0;
+        while i < 64 { buf.push(0); i = i + 1; }
+    }
+    while buf.len() % 64 != 0 { buf.push(0); }
+    let sigma = hash_blake2b_sigma();
+    var counter = 0;
+    var block = 0;
+    while block < buf.len() {
+        let last = block + 64 >= buf.len();
+        if last {
+            counter = data.len();
+            if key.len() > 0 { counter = counter + 64; }
+            if data.len() == 0 && key.len() == 0 { counter = 0; }
+        } else {
+            counter = counter + 64;
+        }
+        var m: List<Int> = [];
+        i = 0;
+        while i < 16 {
+            let at = block + i * 4;
+            m.push(buf[at] | (buf[at + 1] << 8)
+                | (buf[at + 2] << 16) | (buf[at + 3] << 24));
+            i = i + 1;
+        }
+        var v: List<Int> = [];
+        i = 0;
+        while i < 8 { v.push(h[i]); i = i + 1; }
+        let iv = [1779033703, 3144134277, 1013904242, 2773480762,
+            1359893119, 2600822924, 528734635, 1541459225];
+        i = 0;
+        while i < 8 { v.push(iv[i]); i = i + 1; }
+        v[12] = hash_xor32(v[12], counter & 4294967295);
+        if last { v[14] = hash_not32(v[14]); }
+        var round = 0;
+        while round < 10 {
+            let s = round * 16;
+            hash_blake2s_g(&mut v, 0, 4, 8, 12, m[sigma[s]], m[sigma[s + 1]]);
+            hash_blake2s_g(&mut v, 1, 5, 9, 13, m[sigma[s + 2]], m[sigma[s + 3]]);
+            hash_blake2s_g(&mut v, 2, 6, 10, 14, m[sigma[s + 4]], m[sigma[s + 5]]);
+            hash_blake2s_g(&mut v, 3, 7, 11, 15, m[sigma[s + 6]], m[sigma[s + 7]]);
+            hash_blake2s_g(&mut v, 0, 5, 10, 15, m[sigma[s + 8]], m[sigma[s + 9]]);
+            hash_blake2s_g(&mut v, 1, 6, 11, 12, m[sigma[s + 10]], m[sigma[s + 11]]);
+            hash_blake2s_g(&mut v, 2, 7, 8, 13, m[sigma[s + 12]], m[sigma[s + 13]]);
+            hash_blake2s_g(&mut v, 3, 4, 9, 14, m[sigma[s + 14]], m[sigma[s + 15]]);
+            round = round + 1;
+        }
+        i = 0;
+        while i < 8 {
+            h[i] = hash_xor32(hash_xor32(h[i], v[i]), v[i + 8]);
+            i = i + 1;
+        }
+        block = block + 64;
+    }
+    var out: List<Int> = [];
+    i = 0;
+    while out.len() < out_len {
+        var j = 0;
+        while j < 4 && out.len() < out_len {
+            out.push((h[i] >> (j * 8)) & 255);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return Option::Some(out);
+}
+fn blake2s_hex(s: &String) -> String {
+    let empty: List<Int> = [];
+    match blake2s_digest_bytes(&hash_bytes_of_string(s), &empty, 32) {
+        Some(digest) => {
+            return match hash_digest_hex(&digest) {
+                Some(text) => text,
+                None => ""
+            };
+        },
+        None => { return ""; }
     };
 }

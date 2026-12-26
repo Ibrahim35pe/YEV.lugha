@@ -1489,3 +1489,671 @@ fn geo_rhumb_destination(from: &GeoPoint, bearing_deg: Float,
     return geo_point(geo_rad_to_deg(lat2),
         from.lon + geo_rad_to_deg(dlon));
 }
+
+// ---- closure stage 4: UTM, GeoJSON, WKT ----
+//
+// Named gaps from docs/WAVE4_ENGINES.md: no UTM/transverse
+// Mercator, no GeoJSON/WKT serialisation. Karney antipodal
+// geodesics, timezone and geocoding remain named gaps (data /
+// series beyond this pass); Vincenty non-convergence is still
+// reported, never faked.
+
+struct GeoUtm {
+    ok: Bool,
+    error: String,
+    zone: Int,
+    north: Bool,
+    easting_m: Float,
+    northing_m: Float
+}
+// WGS84 UTM forward projection (standard USGS series, accurate
+// to well under a metre inside a zone). Latitude outside
+// [-80, 84] is refused (polar regions use UPS, not UTM).
+// Norway/Svalbard zone exceptions are applied.
+fn geo_utm_zone(lat: Float, lon: Float) -> Int {
+    var zone = toInt((geo_normalize_lon(lon) + 180.0) / 6.0) + 1;
+    if zone > 60 {
+        zone = 60;
+    }
+    if lat >= 56.0 && lat < 64.0 && lon >= 3.0 && lon < 12.0 {
+        zone = 32;
+    }
+    if lat >= 72.0 && lat < 84.0 {
+        if lon >= 0.0 && lon < 9.0 {
+            zone = 31;
+        } else if lon >= 9.0 && lon < 21.0 {
+            zone = 33;
+        } else if lon >= 21.0 && lon < 33.0 {
+            zone = 35;
+        } else if lon >= 33.0 && lon < 42.0 {
+            zone = 37;
+        }
+    }
+    return zone;
+}
+fn geo_utm_from_point(p: &GeoPoint) -> GeoUtm {
+    var out = GeoUtm {
+        ok: false, error: "", zone: 0, north: true,
+        easting_m: 0.0, northing_m: 0.0
+    };
+    if geo_is_nan(p.lat) || geo_is_nan(p.lon) {
+        return GeoUtm {
+            ok: false,
+            error: "NaN coordinate has no UTM projection",
+            zone: 0, north: true,
+            easting_m: 0.0, northing_m: 0.0
+        };
+    }
+    if p.lat < 0.0 - 80.0 || p.lat > 84.0 {
+        return GeoUtm {
+            ok: false,
+            error: "latitude outside UTM range [-80, 84]; use UPS",
+            zone: 0, north: p.lat >= 0.0,
+            easting_m: 0.0, northing_m: 0.0
+        };
+    }
+    let a = 6378137.0;
+    let f = 1.0 / 298.257223563;
+    let k0 = 0.9996;
+    let e2 = f * (2.0 - f);
+    let ep2 = e2 / (1.0 - e2);
+    let zone = geo_utm_zone(p.lat, p.lon);
+    let lon0 = geo_deg_to_rad(toFloat((zone - 1) * 6 - 180 + 3));
+    let lat = geo_deg_to_rad(p.lat);
+    let lon = geo_deg_to_rad(geo_normalize_lon(p.lon));
+    let sin_lat = geo_sin(lat);
+    let cos_lat = geo_cos(lat);
+    let tan_lat = geo_tan(lat);
+    let n = a / geo_sqrt(1.0 - e2 * sin_lat * sin_lat);
+    let t = tan_lat * tan_lat;
+    let c = ep2 * cos_lat * cos_lat;
+    let aa = cos_lat * (lon - lon0);
+    let m = a * ((1.0 - e2 / 4.0 - 3.0 * e2 * e2 / 64.0
+            - 5.0 * e2 * e2 * e2 / 256.0) * lat
+        - (3.0 * e2 / 8.0 + 3.0 * e2 * e2 / 32.0
+            + 45.0 * e2 * e2 * e2 / 1024.0)
+            * geo_sin(2.0 * lat)
+        + (15.0 * e2 * e2 / 256.0
+            + 45.0 * e2 * e2 * e2 / 1024.0)
+            * geo_sin(4.0 * lat)
+        - (35.0 * e2 * e2 * e2 / 3072.0)
+            * geo_sin(6.0 * lat));
+    out.easting_m = k0 * n * (aa + (1.0 - t + c) * aa * aa * aa / 6.0
+        + (5.0 - 18.0 * t + t * t + 72.0 * c - 58.0 * ep2)
+            * aa * aa * aa * aa * aa / 120.0) + 500000.0;
+    out.northing_m = k0 * (m + n * tan_lat * (aa * aa / 2.0
+        + (5.0 - t + 9.0 * c + 4.0 * c * c)
+            * aa * aa * aa * aa / 24.0
+        + (61.0 - 58.0 * t + t * t + 600.0 * c
+            - 330.0 * ep2)
+            * aa * aa * aa * aa * aa * aa / 720.0));
+    out.north = p.lat >= 0.0;
+    if !out.north {
+        out.northing_m += 10000000.0;
+    }
+    out.zone = zone;
+    out.ok = true;
+    return out;
+}
+// Inverse UTM: zone 1..60, hemisphere, easting/northing metres.
+fn geo_point_from_utm(zone: Int, north: Bool,
+                      easting_m: Float,
+                      northing_m: Float) -> GeoPoint {
+    let nan = 0.0 / 0.0;
+    if zone < 1 || zone > 60 || geo_is_nan(easting_m)
+        || geo_is_nan(northing_m) {
+        return GeoPoint { lat: nan, lon: nan };
+    }
+    let a = 6378137.0;
+    let f = 1.0 / 298.257223563;
+    let k0 = 0.9996;
+    let e2 = f * (2.0 - f);
+    let ep2 = e2 / (1.0 - e2);
+    let x = easting_m - 500000.0;
+    var y = northing_m;
+    if !north {
+        y -= 10000000.0;
+    }
+    let m = y / k0;
+    let mu = m / (a * (1.0 - e2 / 4.0 - 3.0 * e2 * e2 / 64.0
+        - 5.0 * e2 * e2 * e2 / 256.0));
+    let e1 = (1.0 - geo_sqrt(1.0 - e2))
+        / (1.0 + geo_sqrt(1.0 - e2));
+    let j1 = 3.0 * e1 / 2.0 - 27.0 * e1 * e1 * e1 / 32.0;
+    let j2 = 21.0 * e1 * e1 / 16.0
+        - 55.0 * e1 * e1 * e1 * e1 / 32.0;
+    let j3 = 151.0 * e1 * e1 * e1 / 96.0;
+    let j4 = 1097.0 * e1 * e1 * e1 * e1 / 512.0;
+    let fp = mu + j1 * geo_sin(2.0 * mu)
+        + j2 * geo_sin(4.0 * mu) + j3 * geo_sin(6.0 * mu)
+        + j4 * geo_sin(8.0 * mu);
+    let sin_fp = geo_sin(fp);
+    let cos_fp = geo_cos(fp);
+    let tan_fp = geo_tan(fp);
+    let c1 = ep2 * cos_fp * cos_fp;
+    let t1 = tan_fp * tan_fp;
+    let n1 = a / geo_sqrt(1.0 - e2 * sin_fp * sin_fp);
+    let r1b = a * (1.0 - e2)
+        / ((1.0 - e2 * sin_fp * sin_fp)
+            * geo_sqrt(1.0 - e2 * sin_fp * sin_fp));
+    let d = x / (n1 * k0);
+    let lat = fp - (n1 * tan_fp / r1b) * (d * d / 2.0
+        - (5.0 + 3.0 * t1 + 10.0 * c1 - 4.0 * c1 * c1
+            - 9.0 * ep2) * d * d * d * d / 24.0
+        + (61.0 + 90.0 * t1 + 298.0 * c1 + 45.0 * t1 * t1
+            - 252.0 * ep2 - 3.0 * c1 * c1)
+            * d * d * d * d * d * d / 720.0);
+    let lon0 = geo_deg_to_rad(toFloat((zone - 1) * 6 - 180 + 3));
+    let lon = lon0 + (d - (1.0 + 2.0 * t1 + c1)
+            * d * d * d / 6.0
+        + (5.0 - 2.0 * c1 + 28.0 * t1 - 8.0 * c1 * c1
+            + 8.0 * ep2 + 24.0 * t1 * t1)
+            * d * d * d * d * d / 120.0) / cos_fp;
+    return geo_point(geo_rad_to_deg(lat), geo_rad_to_deg(lon));
+}
+
+// Geometry container shared by GeoJSON and WKT: kind is
+// "Point" / "LineString" / "Polygon"; points is every vertex
+// in order; ring_starts[i] is the index in points where ring
+// i begins (Polygon only; LineString/Point have one ring).
+struct GeoGeometry {
+    ok: Bool,
+    error: String,
+    kind: String,
+    points: List<GeoPoint>,
+    ring_starts: List<Int>
+}
+fn geo_geometry_error(message: &String) -> GeoGeometry {
+    return GeoGeometry {
+        ok: false,
+        error: message.slice(0, message.len()),
+        kind: "", points: [], ring_starts: []
+    };
+}
+fn geo_json_escape(s: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 34 {
+            out += "\\\"";
+        } else if b == 92 {
+            out += "\\\\";
+        } else if b == 10 {
+            out += "\\n";
+        } else if b == 13 {
+            out += "\\r";
+        } else if b == 9 {
+            out += "\\t";
+        } else if b < 32 {
+            out += "\\u00";
+            let hex = "0123456789abcdef";
+            out += hex.slice(b / 16, b / 16 + 1);
+            out += hex.slice(b % 16, b % 16 + 1);
+        } else {
+            out += s.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// RFC 7946 GeoJSON. Coordinates are [lon, lat] at 6 decimal
+// places (~0.1 m), matching geo_format_coord.
+fn geo_geojson_point(p: &GeoPoint) -> String {
+    return "{\"type\":\"Point\",\"coordinates\":["
+        + geo_format_coord(p.lon) + ","
+        + geo_format_coord(p.lat) + "]}";
+}
+fn geo_geojson_line(points: &List<GeoPoint>) -> String {
+    var out = "{\"type\":\"LineString\",\"coordinates\":[";
+    var i = 0;
+    while i < points.len() {
+        if i > 0 {
+            out += ",";
+        }
+        out += "[" + geo_format_coord(points[i].lon) + ","
+            + geo_format_coord(points[i].lat) + "]";
+        i = i + 1;
+    }
+    out += "]}";
+    return out;
+}
+// rings[0] is the exterior ring, the rest are holes. Rings
+// are closed on output if the caller left them open.
+fn geo_geojson_polygon(rings: &List<List<GeoPoint> >) -> String {
+    var out = "{\"type\":\"Polygon\",\"coordinates\":[";
+    var r = 0;
+    while r < rings.len() {
+        if r > 0 {
+            out += ",";
+        }
+        out += "[";
+        let ring = &rings[r];
+        var i = 0;
+        while i < ring.len() {
+            if i > 0 {
+                out += ",";
+            }
+            out += "[" + geo_format_coord(ring[i].lon) + ","
+                + geo_format_coord(ring[i].lat) + "]";
+            i = i + 1;
+        }
+        if ring.len() > 0 {
+            let first = &ring[0];
+            let last = &ring[ring.len() - 1];
+            if first.lat != last.lat || first.lon != last.lon {
+                out += ",[" + geo_format_coord(first.lon)
+                    + "," + geo_format_coord(first.lat) + "]";
+            }
+        }
+        out += "]";
+        r = r + 1;
+    }
+    out += "]}";
+    return out;
+}
+fn geo_geojson_feature(geometry_json: &String,
+                       name: &String) -> String {
+    return "{\"type\":\"Feature\",\"geometry\":"
+        + geometry_json
+        + ",\"properties\":{\"name\":\""
+        + geo_json_escape(name) + "\"}}";
+}
+// Scan every JSON number in `text` from `from`, in order.
+// Returns values and stops at the first non-number structure;
+// callers validate counts. Numbers inside strings are skipped
+// by the caller's slicing to the coordinates array.
+fn geo_scan_numbers(text: &String, from: Int)
+        -> List<Float> {
+    var out: List<Float> = [];
+    var i = from;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        let starts = (b >= 48 && b <= 57) || b == 45;
+        if starts {
+            var j = i;
+            if text.byte_at(j) == 45 {
+                j = j + 1;
+            }
+            var digits = 0;
+            var value = 0.0;
+            while j < text.len() && text.byte_at(j) >= 48
+                && text.byte_at(j) <= 57 {
+                value = value * 10.0
+                    + toFloat(text.byte_at(j) - 48);
+                digits = digits + 1;
+                j = j + 1;
+            }
+            var scale = 0.1;
+            if j < text.len() && text.byte_at(j) == 46 {
+                j = j + 1;
+                while j < text.len()
+                    && text.byte_at(j) >= 48
+                    && text.byte_at(j) <= 57 {
+                    value += toFloat(text.byte_at(j) - 48)
+                        * scale;
+                    scale /= 10.0;
+                    digits = digits + 1;
+                    j = j + 1;
+                }
+            }
+            if digits > 0 && j < text.len()
+                && (text.byte_at(j) == 101
+                    || text.byte_at(j) == 69) {
+                var k = j + 1;
+                var exp_sign = 1;
+                if k < text.len()
+                    && (text.byte_at(k) == 43
+                        || text.byte_at(k) == 45) {
+                    if text.byte_at(k) == 45 {
+                        exp_sign = 0 - 1;
+                    }
+                    k = k + 1;
+                }
+                var exp = 0;
+                var exp_digits = 0;
+                while k < text.len()
+                    && text.byte_at(k) >= 48
+                    && text.byte_at(k) <= 57 {
+                    exp = exp * 10 + (text.byte_at(k) - 48);
+                    exp_digits = exp_digits + 1;
+                    k = k + 1;
+                }
+                if exp_digits > 0 {
+                    var factor = 1.0;
+                    var e = 0;
+                    while e < exp {
+                        factor *= 10.0;
+                        e = e + 1;
+                    }
+                    if exp_sign > 0 {
+                        value *= factor;
+                    } else {
+                        value /= factor;
+                    }
+                    j = k;
+                }
+            }
+            if digits > 0 {
+                if b == 45 {
+                    value = 0.0 - value;
+                }
+                out.push(value);
+                i = j;
+            } else {
+                i = i + 1;
+            }
+        } else {
+            i = i + 1;
+        }
+    }
+    return out;
+}
+fn geo_find_substring(text: &String, needle: &String) -> Int {
+    if needle.len() == 0 || needle.len() > text.len() {
+        return 0 - 1;
+    }
+    var i = 0;
+    while i + needle.len() <= text.len() {
+        if text.slice(i, i + needle.len()) == needle {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Parse a GeoJSON Point/LineString/Polygon geometry object
+// (or a Feature wrapping one). Altitude elements are refused
+// by name rather than silently dropped: coordinate arrays
+// must be exactly [lon, lat] pairs, checked by bracket depth
+// counting against the number count.
+fn geo_geojson_parse(text: &String) -> GeoGeometry {
+    var kind = "";
+    if geo_find_substring(text, &"\"Polygon\"") >= 0 {
+        kind = "Polygon";
+    } else if geo_find_substring(text, &"\"LineString\"") >= 0 {
+        kind = "LineString";
+    } else if geo_find_substring(text, &"\"Point\"") >= 0 {
+        kind = "Point";
+    } else {
+        return geo_geometry_error(
+            &"GeoJSON type is not Point/LineString/Polygon");
+    }
+    let coords_at = geo_find_substring(text, &"\"coordinates\"");
+    if coords_at < 0 {
+        return geo_geometry_error(
+            &"GeoJSON geometry has no coordinates");
+    }
+    // The coordinates value ends at the matching bracket.
+    var i = coords_at + 13;
+    while i < text.len() && text.byte_at(i) != 91 {
+        i = i + 1;
+    }
+    if i >= text.len() {
+        return geo_geometry_error(
+            &"GeoJSON coordinates is not an array");
+    }
+    let start = i;
+    var depth = 0;
+    var end = 0 - 1;
+    var max_depth = 0;
+    // Ring boundaries: a '[' at depth 2 (Polygon) opens a ring.
+    var ring_number_starts: List<Int> = [];
+    var numbers_seen = 0;
+    while i < text.len() && end < 0 {
+        let b = text.byte_at(i);
+        if b == 91 {
+            depth = depth + 1;
+            if depth > max_depth {
+                max_depth = depth;
+            }
+            if kind == "Polygon" && depth == 2 {
+                ring_number_starts.push(numbers_seen);
+            }
+        } else if b == 93 {
+            depth = depth - 1;
+            if depth == 0 {
+                end = i;
+            }
+        } else if (b >= 48 && b <= 57)
+            && (i == start || !(text.byte_at(i - 1) >= 48
+                && text.byte_at(i - 1) <= 57)
+                && text.byte_at(i - 1) != 46
+                && text.byte_at(i - 1) != 101
+                && text.byte_at(i - 1) != 69) {
+            numbers_seen = numbers_seen + 1;
+        }
+        i = i + 1;
+    }
+    if end < 0 {
+        return geo_geometry_error(
+            &"GeoJSON coordinates array is unbalanced");
+    }
+    let coords = text.slice(start, end + 1);
+    let numbers = geo_scan_numbers(&coords, 0);
+    if numbers.len() == 0 || numbers.len() % 2 != 0 {
+        return geo_geometry_error(
+            &"GeoJSON coordinates must be [lon, lat] pairs");
+    }
+    var want_depth = 3;
+    if kind == "Point" {
+        want_depth = 1;
+    } else if kind == "LineString" {
+        want_depth = 2;
+    }
+    if max_depth != want_depth {
+        return geo_geometry_error(
+            &"GeoJSON coordinates nesting does not match type");
+    }
+    var out = GeoGeometry {
+        ok: true, error: "", kind: kind.slice(0, kind.len()),
+        points: [], ring_starts: [0]
+    };
+    var k = 0;
+    while k < numbers.len() {
+        let lon = numbers[k];
+        let lat = numbers[k + 1];
+        if lat < 0.0 - 90.0 || lat > 90.0
+            || lon < 0.0 - 180.0 || lon > 180.0 {
+            return geo_geometry_error(
+                &"GeoJSON coordinate out of range");
+        }
+        out.points.push(geo_point(lat, lon));
+        k = k + 2;
+    }
+    if kind == "Point" && out.points.len() != 1 {
+        return geo_geometry_error(
+            &"GeoJSON Point must have one position");
+    }
+    if kind == "LineString" && out.points.len() < 2 {
+        return geo_geometry_error(
+            &"GeoJSON LineString needs two or more positions");
+    }
+    if kind == "Polygon" {
+        out.ring_starts = [];
+        var r = 0;
+        while r < ring_number_starts.len() {
+            out.ring_starts.push(ring_number_starts[r] / 2);
+            r = r + 1;
+        }
+        if out.ring_starts.len() == 0 {
+            return geo_geometry_error(
+                &"GeoJSON Polygon has no rings");
+        }
+        r = 0;
+        while r < out.ring_starts.len() {
+            var ring_end = out.points.len();
+            if r + 1 < out.ring_starts.len() {
+                ring_end = out.ring_starts[r + 1];
+            }
+            if ring_end - out.ring_starts[r] < 4 {
+                return geo_geometry_error(
+                    &"GeoJSON Polygon ring needs four or more positions");
+            }
+            r = r + 1;
+        }
+    }
+    return out;
+}
+// WKT (ISO 19125): POINT(lon lat), LINESTRING(...),
+// POLYGON((...),(...)). Same geometry container.
+fn geo_wkt_point(p: &GeoPoint) -> String {
+    return "POINT(" + geo_format_coord(p.lon) + " "
+        + geo_format_coord(p.lat) + ")";
+}
+fn geo_wkt_line(points: &List<GeoPoint>) -> String {
+    var out = "LINESTRING(";
+    var i = 0;
+    while i < points.len() {
+        if i > 0 {
+            out += ", ";
+        }
+        out += geo_format_coord(points[i].lon) + " "
+            + geo_format_coord(points[i].lat);
+        i = i + 1;
+    }
+    out += ")";
+    return out;
+}
+fn geo_wkt_polygon(rings: &List<List<GeoPoint> >) -> String {
+    var out = "POLYGON(";
+    var r = 0;
+    while r < rings.len() {
+        if r > 0 {
+            out += ", ";
+        }
+        out += "(";
+        let ring = &rings[r];
+        var i = 0;
+        while i < ring.len() {
+            if i > 0 {
+                out += ", ";
+            }
+            out += geo_format_coord(ring[i].lon) + " "
+                + geo_format_coord(ring[i].lat);
+            i = i + 1;
+        }
+        if ring.len() > 0 {
+            let first = &ring[0];
+            let last = &ring[ring.len() - 1];
+            if first.lat != last.lat || first.lon != last.lon {
+                out += ", " + geo_format_coord(first.lon)
+                    + " " + geo_format_coord(first.lat);
+            }
+        }
+        out += ")";
+        r = r + 1;
+    }
+    out += ")";
+    return out;
+}
+fn geo_wkt_parse(text: &String) -> GeoGeometry {
+    var upper = "";
+    var i = 0;
+    while i < text.len() {
+        var b = text.byte_at(i);
+        if b >= 97 && b <= 122 {
+            b = b - 32;
+        }
+        upper += text.slice(i, i + 1);
+        if b != text.byte_at(i) {
+            // Rebuild with the uppercased byte.
+            upper = upper.slice(0, upper.len() - 1);
+            let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+            upper += letters.slice(b - 65, b - 64);
+        }
+        i = i + 1;
+    }
+    var kind = "";
+    var prefix_len = 0;
+    if geo_find_substring(&upper, &"POLYGON") == 0 {
+        kind = "Polygon";
+        prefix_len = 7;
+    } else if geo_find_substring(&upper, &"LINESTRING") == 0 {
+        kind = "LineString";
+        prefix_len = 10;
+    } else if geo_find_substring(&upper, &"POINT") == 0 {
+        kind = "Point";
+        prefix_len = 5;
+    } else {
+        return geo_geometry_error(
+            &"WKT type is not POINT/LINESTRING/POLYGON");
+    }
+    if geo_find_substring(&upper, &"EMPTY") >= 0 {
+        return geo_geometry_error(&"WKT EMPTY is not supported");
+    }
+    // Ring boundaries for POLYGON: '(' at depth 2.
+    var ring_number_starts: List<Int> = [];
+    var depth = 0;
+    var numbers_seen = 0;
+    i = prefix_len;
+    var max_depth = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b == 40 {
+            depth = depth + 1;
+            if depth > max_depth {
+                max_depth = depth;
+            }
+            if kind == "Polygon" && depth == 2 {
+                ring_number_starts.push(numbers_seen);
+            }
+        } else if b == 41 {
+            depth = depth - 1;
+            if depth < 0 {
+                return geo_geometry_error(
+                    &"WKT parentheses are unbalanced");
+            }
+        } else if (b >= 48 && b <= 57)
+            && !(text.byte_at(i - 1) >= 48
+                && text.byte_at(i - 1) <= 57)
+            && text.byte_at(i - 1) != 46
+            && text.byte_at(i - 1) != 101
+            && text.byte_at(i - 1) != 69 {
+            numbers_seen = numbers_seen + 1;
+        }
+        i = i + 1;
+    }
+    if depth != 0 {
+        return geo_geometry_error(
+            &"WKT parentheses are unbalanced");
+    }
+    let numbers = geo_scan_numbers(text, prefix_len);
+    if numbers.len() == 0 || numbers.len() % 2 != 0 {
+        return geo_geometry_error(
+            &"WKT coordinates must be lon lat pairs");
+    }
+    var want_depth = 1;
+    if kind == "Polygon" {
+        want_depth = 2;
+    }
+    if max_depth != want_depth {
+        return geo_geometry_error(
+            &"WKT nesting does not match type");
+    }
+    var out = GeoGeometry {
+        ok: true, error: "", kind: kind.slice(0, kind.len()),
+        points: [], ring_starts: [0]
+    };
+    var k = 0;
+    while k < numbers.len() {
+        let lon = numbers[k];
+        let lat = numbers[k + 1];
+        if lat < 0.0 - 90.0 || lat > 90.0
+            || lon < 0.0 - 180.0 || lon > 180.0 {
+            return geo_geometry_error(
+                &"WKT coordinate out of range");
+        }
+        out.points.push(geo_point(lat, lon));
+        k = k + 2;
+    }
+    if kind == "Polygon" {
+        out.ring_starts = [];
+        var r = 0;
+        while r < ring_number_starts.len() {
+            out.ring_starts.push(ring_number_starts[r] / 2);
+            r = r + 1;
+        }
+    }
+    return out;
+}

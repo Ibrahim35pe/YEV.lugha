@@ -827,3 +827,296 @@ fn device_self_threads() -> Int {
     return device_parse_self_threads(
         &device_read(&"/proc/self/status"));
 }
+
+// ---- closure stage 8: mounts, processes, power supplies ----
+// Remaining deepen8 device gaps closable here: battery probing
+// was limited to BAT0..BAT2 because no directory listing was
+// assumed -- io_list_dir exists now, so every power supply is
+// enumerated; mounts and per-process readings parse /proc
+// content (fixture-testable) with live wrappers. Disk *usage*
+// still needs a statvfs builtin and is named, not faked.
+
+struct DeviceMount {
+    source: String,
+    target: String,
+    fstype: String,
+    options: String,
+    readonly: Bool
+}
+// /proc/mounts escapes space/tab/newline/backslash in fields as
+// octal \040 \011 \012 \134; decode exactly those.
+fn device_unescape_mount(field: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < field.len() {
+        if field.byte_at(i) == 92 && i + 3 < field.len() {
+            let a = field.byte_at(i + 1);
+            let b = field.byte_at(i + 2);
+            let c = field.byte_at(i + 3);
+            if a >= 48 && a <= 55 && b >= 48 && b <= 55
+                && c >= 48 && c <= 55 {
+                out += byte_string(
+                    (a - 48) * 64 + (b - 48) * 8 + (c - 48));
+                i = i + 4;
+            } else {
+                out += byte_string(field.byte_at(i));
+                i = i + 1;
+            }
+        } else {
+            out += byte_string(field.byte_at(i));
+            i = i + 1;
+        }
+    }
+    return out;
+}
+fn device_split_fields(line: &String) -> List<String> {
+    var fields: List<String> = [];
+    var i = 0;
+    while i < line.len() {
+        while i < line.len() && device_is_space(line.byte_at(i)) {
+            i = i + 1;
+        }
+        if i >= line.len() { break; }
+        var j = i;
+        while j < line.len() && !device_is_space(line.byte_at(j)) {
+            j = j + 1;
+        }
+        fields.push(line.slice(i, j));
+        i = j;
+    }
+    return fields;
+}
+fn device_parse_mounts(content: &String) -> List<DeviceMount> {
+    var mounts: List<DeviceMount> = [];
+    var line_start = 0;
+    while line_start < content.len() {
+        var line_end = line_start;
+        while line_end < content.len()
+            && content.byte_at(line_end) != 10 {
+            line_end = line_end + 1;
+        }
+        let fields = device_split_fields(
+            &content.slice(line_start, line_end));
+        if fields.len() >= 4 {
+            let options = device_copy(&fields[3]);
+            var readonly = false;
+            var opt_start = 0;
+            var k = 0;
+            while k <= options.len() {
+                if k == options.len() || options.byte_at(k) == 44 {
+                    if options.slice(opt_start, k) == "ro" {
+                        readonly = true;
+                    }
+                    opt_start = k + 1;
+                }
+                k = k + 1;
+            }
+            mounts.push(DeviceMount {
+                source: device_unescape_mount(&fields[0]),
+                target: device_unescape_mount(&fields[1]),
+                fstype: device_copy(&fields[2]),
+                options: options,
+                readonly: readonly
+            });
+        }
+        line_start = line_end + 1;
+    }
+    return mounts;
+}
+fn device_mounts() -> List<DeviceMount> {
+    return device_parse_mounts(&device_read(&"/proc/mounts"));
+}
+// Longest-prefix mount for a path (the filesystem that actually
+// holds it); "" fstype when no mount matches.
+fn device_mount_for_path(mounts: &List<DeviceMount>,
+                         path: &String) -> DeviceMount {
+    var best = DeviceMount {
+        source: "", target: "", fstype: "",
+        options: "", readonly: false
+    };
+    var i = 0;
+    while i < mounts.len() {
+        let target = &mounts[i].target;
+        var matches = false;
+        if target == "/" {
+            matches = path.starts_with(&"/");
+        } else if path == target {
+            matches = true;
+        } else if path.starts_with(target)
+            && path.len() > target.len()
+            && path.byte_at(target.len()) == 47 {
+            matches = true;
+        }
+        if matches && target.len() >= best.target.len() {
+            best = DeviceMount {
+                source: device_copy(&mounts[i].source),
+                target: device_copy(target),
+                fstype: device_copy(&mounts[i].fstype),
+                options: device_copy(&mounts[i].options),
+                readonly: mounts[i].readonly
+            };
+        }
+        i = i + 1;
+    }
+    return best;
+}
+
+struct DeviceProcess {
+    valid: Bool,
+    pid: Int,
+    name: String,
+    state: String,
+    ppid: Int,
+    threads: Int,
+    rss_kb: Int
+}
+// /proc/<pid>/stat: comm is parenthesised and may itself contain
+// spaces and parentheses, so fields resume after the LAST ')'.
+// Field numbers (proc_pid_stat(5)): state 3, ppid 4,
+// num_threads 20, rss 24 (pages; converted with page_kb).
+fn device_process_invalid() -> DeviceProcess {
+    return DeviceProcess {
+        valid: false, pid: 0 - 1, name: "", state: "",
+        ppid: 0 - 1, threads: 0 - 1, rss_kb: 0 - 1
+    };
+}
+fn device_parse_process_stat(content: &String,
+                             page_kb: Int) -> DeviceProcess {
+    // (fresh invalid value per return: ownership)
+    var open = 0 - 1;
+    var close = 0 - 1;
+    var i = 0;
+    while i < content.len() {
+        if content.byte_at(i) == 40 && open < 0 { open = i; }
+        if content.byte_at(i) == 41 { close = i; }
+        i = i + 1;
+    }
+    if open < 1 || close <= open { return device_process_invalid(); }
+    let pid = device_parse_uint_from(
+        &device_trim(&content.slice(0, open)), 0);
+    if pid < 0 { return device_process_invalid(); }
+    let rest = device_split_fields(
+        &content.slice(close + 1, content.len()));
+    // rest[0] is field 3 (state); need through field 24 (rss).
+    if rest.len() < 22 { return device_process_invalid(); }
+    let ppid = device_parse_uint_from(&rest[1], 0);
+    let threads = device_parse_uint_from(&rest[17], 0);
+    var rss_pages = device_parse_uint_from(&rest[21], 0);
+    if rest[21].starts_with(&"-") { rss_pages = 0; }
+    if ppid < 0 || threads < 0 || rss_pages < 0 {
+        return device_process_invalid();
+    }
+    var page = page_kb;
+    if page <= 0 { page = 4; }
+    return DeviceProcess {
+        valid: true,
+        pid: pid,
+        name: content.slice(open + 1, close),
+        state: device_copy(&rest[0]),
+        ppid: ppid,
+        threads: threads,
+        rss_kb: rss_pages * page
+    };
+}
+fn device_process(pid: Int) -> DeviceProcess {
+    if pid < 1 {
+        return device_parse_process_stat(&"", 4);
+    }
+    return device_parse_process_stat(
+        &device_read(&("/proc/" + to_string(pid) + "/stat")), 4);
+}
+// Numeric /proc entries are pids; anything else is not a process.
+fn device_parse_pid_names(names: &List<String>) -> List<Int> {
+    var pids: List<Int> = [];
+    var i = 0;
+    while i < names.len() {
+        let name = &names[i];
+        var numeric = name.len() > 0;
+        var j = 0;
+        while j < name.len() {
+            let b = name.byte_at(j);
+            if b < 48 || b > 57 { numeric = false; }
+            j = j + 1;
+        }
+        if numeric {
+            let pid = device_parse_uint_from(name, 0);
+            if pid > 0 { pids.push(pid); }
+        }
+        i = i + 1;
+    }
+    // Insertion sort: pid lists are small and order must be stable
+    // for callers diffing two snapshots.
+    i = 1;
+    while i < pids.len() {
+        var j = i;
+        while j > 0 && pids[j - 1] > pids[j] {
+            let tmp = pids[j - 1];
+            pids[j - 1] = pids[j];
+            pids[j] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    return pids;
+}
+fn device_process_ids() -> List<Int> {
+    match io_list_dir(&"/proc") {
+        Ok(names) => {
+            return device_parse_pid_names(&names);
+        },
+        Err(e) => {
+            var empty: List<Int> = [];
+            return empty;
+        }
+    };
+}
+// Every power supply under /sys/class/power_supply (batteries,
+// AC adapters, USB), not just BAT0..BAT2. Only entries whose
+// type file reads as Battery become present batteries.
+fn device_power_supply_names() -> List<String> {
+    match io_list_dir(&"/sys/class/power_supply") {
+        Ok(names) => {
+            return names;
+        },
+        Err(e) => {
+            var empty: List<String> = [];
+            return empty;
+        }
+    };
+}
+fn device_batteries() -> List<DeviceBattery> {
+    var found: List<DeviceBattery> = [];
+    let names = device_power_supply_names();
+    var i = 0;
+    while i < names.len() {
+        let base = "/sys/class/power_supply/" + &names[i];
+        let parsed = device_parse_battery(
+            &device_read(&(base + "/type")),
+            &device_read(&(base + "/capacity")),
+            &device_read(&(base + "/status")));
+        if parsed.present { found.push(parsed); }
+        i = i + 1;
+    }
+    return found;
+}
+// All thermal zones (zone0 was the only one probed before);
+// -1 entries are dropped, an empty list means no sensor.
+fn device_thermal_zones_milli_c() -> List<Int> {
+    var zones: List<Int> = [];
+    match io_list_dir(&"/sys/class/thermal") {
+        Ok(names) => {
+            var i = 0;
+            while i < names.len() {
+                if names[i].starts_with(&"thermal_zone") {
+                    let value = device_parse_thermal_milli_c(
+                        &device_read(&("/sys/class/thermal/"
+                            + &names[i] + "/temp")));
+                    if value != 0 - 1 { zones.push(value); }
+                }
+                i = i + 1;
+            }
+        },
+        Err(e) => {}
+    };
+    return zones;
+}

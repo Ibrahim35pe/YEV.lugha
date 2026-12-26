@@ -40,6 +40,7 @@
 // hardened one.
 
 import "hash.yev";
+
 import "encoding.yev";
 
 // ---------- byte helpers ----------
@@ -53,11 +54,13 @@ fn crypto_bytes_of(s: &String) -> List<Int> {
     }
     return out;
 }
+
 // Caller guarantees every element is in 0..255 (all producers in
 // this file and std/tls.yev maintain that).
 fn crypto_string_of(bytes: &List<Int>) -> String {
     return hash_bytes_to_string(bytes);
 }
+
 fn crypto_bytes_valid(bytes: &List<Int>) -> Bool {
     var i = 0;
     while i < bytes.len() {
@@ -68,23 +71,27 @@ fn crypto_bytes_valid(bytes: &List<Int>) -> Bool {
     }
     return true;
 }
+
 fn crypto_hex(bytes: &List<Int>) -> String {
     return match hex_encode_bytes(bytes) {
         Some(text) => text,
-        None => ""
+        None => "",
     };
 }
+
 fn crypto_unhex(text: &String) -> Option<List<Int>> {
     return hex_decode_bytes(text);
 }
+
 // Hex constant known at authoring time; a malformed constant is a
 // programming error in this file, caught by the vector tests.
 fn crypto_const_hex(text: &String) -> List<Int> {
     return match hex_decode_bytes(text) {
         Some(bytes) => bytes,
-        None => []
+        None => [],
     };
 }
+
 fn crypto_concat(a: &List<Int>, b: &List<Int>) -> List<Int> {
     var out: List<Int> = [];
     var i = 0;
@@ -99,6 +106,7 @@ fn crypto_concat(a: &List<Int>, b: &List<Int>) -> List<Int> {
     }
     return out;
 }
+
 fn crypto_slice(bytes: &List<Int>, start: Int, length: Int) -> List<Int> {
     var out: List<Int> = [];
     var i = 0;
@@ -108,6 +116,7 @@ fn crypto_slice(bytes: &List<Int>, start: Int, length: Int) -> List<Int> {
     }
     return out;
 }
+
 fn crypto_zeros(n: Int) -> List<Int> {
     var out: List<Int> = [];
     var i = 0;
@@ -117,6 +126,7 @@ fn crypto_zeros(n: Int) -> List<Int> {
     }
     return out;
 }
+
 // Constant-time equality for equal-length inputs (the length
 // itself is not secret). Different lengths are simply unequal.
 fn crypto_ct_equal(a: &List<Int>, b: &List<Int>) -> Bool {
@@ -126,11 +136,12 @@ fn crypto_ct_equal(a: &List<Int>, b: &List<Int>) -> Bool {
     var diff = 0;
     var i = 0;
     while i < a.len() {
-        diff = diff | (a[i] ^ b[i]);
+        diff = diff | a[i] ^ b[i];
         i = i + 1;
     }
     return diff == 0;
 }
+
 fn crypto_is_all_zero(bytes: &List<Int>) -> Bool {
     var acc = 0;
     var i = 0;
@@ -140,6 +151,7 @@ fn crypto_is_all_zero(bytes: &List<Int>) -> Bool {
     }
     return acc == 0;
 }
+
 // n bytes from the OS CSPRNG, or None when unavailable or n is
 // outside 1..1048576. Never falls back to a weaker source.
 fn crypto_os_random(n: Int) -> Option<List<Int>> {
@@ -166,9 +178,9 @@ fn crypto_hkdf_extract(salt: &List<Int>, ikm: &List<Int>) -> List<Int> {
     let ikm_text = crypto_string_of(ikm);
     return hmac_sha256_digest(&salt_text, &ikm_text);
 }
+
 // HKDF-Expand(PRK, info, L), L in 1..8160 (255 * HashLen).
-fn crypto_hkdf_expand(prk: &List<Int>, info: &List<Int>,
-        length: Int) -> Option<List<Int>> {
+fn crypto_hkdf_expand(prk: &List<Int>, info: &List<Int>, length: Int) -> Option<List<Int>> {
     if prk.len() != 32 || length < 1 || length > 8160 {
         return Option::None;
     }
@@ -194,41 +206,38 @@ fn crypto_hkdf_expand(prk: &List<Int>, info: &List<Int>,
 // ---------- ChaCha20 (RFC 8439 section 2.4) ----------
 
 fn crypto_load32le(bytes: &List<Int>, at: Int) -> Int {
-    return bytes[at] | (bytes[at + 1] << 8) | (bytes[at + 2] << 16)
-        | (bytes[at + 3] << 24);
+    return bytes[at] | bytes[at + 1] << 8 | bytes[at + 2] << 16 | bytes[at + 3] << 24;
 }
+
 fn crypto_store32le(out: &mut List<Int>, at: Int, word: Int) -> Unit {
     out[at] = word & 255;
-    out[at + 1] = (word >> 8) & 255;
-    out[at + 2] = (word >> 16) & 255;
-    out[at + 3] = (word >> 24) & 255;
+    out[at + 1] = word >> 8 & 255;
+    out[at + 2] = word >> 16 & 255;
+    out[at + 3] = word >> 24 & 255;
 }
+
 fn crypto_rotl32(word: Int, bits: Int) -> Int {
-    return ((word << bits) & 4294967295) | (word >> (32 - bits));
+    return word << bits & 4294967295 | word >> 32 - bits;
 }
-fn crypto_quarter_round(state: &mut List<Int>, a: Int, b: Int,
-        c: Int, d: Int) -> Unit {
-    state[a] = (state[a] + state[b]) & 4294967295;
+
+fn crypto_quarter_round(state: &mut List<Int>, a: Int, b: Int, c: Int, d: Int) -> Unit {
+    state[a] = state[a] + state[b] & 4294967295;
     state[d] = crypto_rotl32(state[d] ^ state[a], 16);
-    state[c] = (state[c] + state[d]) & 4294967295;
+    state[c] = state[c] + state[d] & 4294967295;
     state[b] = crypto_rotl32(state[b] ^ state[c], 12);
-    state[a] = (state[a] + state[b]) & 4294967295;
+    state[a] = state[a] + state[b] & 4294967295;
     state[d] = crypto_rotl32(state[d] ^ state[a], 8);
-    state[c] = (state[c] + state[d]) & 4294967295;
+    state[c] = state[c] + state[d] & 4294967295;
     state[b] = crypto_rotl32(state[b] ^ state[c], 7);
 }
+
 // One 64-byte ChaCha20 block. Key 32 bytes, nonce 12 bytes,
 // counter is the 32-bit block counter (taken modulo 2^32).
-fn chacha20_block(key: &List<Int>, nonce: &List<Int>,
-        counter: Int) -> Option<List<Int>> {
-    if key.len() != 32 || nonce.len() != 12
-        || !crypto_bytes_valid(key) || !crypto_bytes_valid(nonce) {
+fn chacha20_block(key: &List<Int>, nonce: &List<Int>, counter: Int) -> Option<List<Int>> {
+    if key.len() != 32 || nonce.len() != 12 || !crypto_bytes_valid(key) || !crypto_bytes_valid(nonce) {
         return Option::None;
     }
-    var state: List<Int> = [
-        1634760805, 857760878, 2036477234, 1797285236,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-    ];
+    var state: List<Int> = [1634760805, 857760878, 2036477234, 1797285236, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     var i = 0;
     while i < 8 {
         state[4 + i] = crypto_load32le(key, i * 4);
@@ -261,17 +270,17 @@ fn chacha20_block(key: &List<Int>, nonce: &List<Int>,
     var out = crypto_zeros(64);
     i = 0;
     while i < 16 {
-        let word = (work[i] + state[i]) & 4294967295;
+        let word = work[i] + state[i] & 4294967295;
         crypto_store32le(&mut out, i * 4, word);
         i = i + 1;
     }
     return Option::Some(out);
 }
+
 // ChaCha20 encryption/decryption (the same XOR) starting at the
 // given block counter. The counter must not wrap past 2^32-1
 // inside one call; inputs that would wrap are rejected.
-fn chacha20_xor(key: &List<Int>, nonce: &List<Int>, counter: Int,
-        data: &List<Int>) -> Option<List<Int>> {
+fn chacha20_xor(key: &List<Int>, nonce: &List<Int>, counter: Int, data: &List<Int>) -> Option<List<Int>> {
     if counter < 0 || counter > 4294967295 || !crypto_bytes_valid(data) {
         return Option::None;
     }
@@ -285,7 +294,9 @@ fn chacha20_xor(key: &List<Int>, nonce: &List<Int>, counter: Int,
     while at < data.len() {
         let keystream = match chacha20_block(key, nonce, block_counter) {
             Some(bytes) => bytes,
-            None => { return Option::None; }
+            None => {
+                return Option::None;
+            },
         };
         var i = 0;
         while i < 64 && at + i < data.len() {
@@ -314,16 +325,15 @@ fn crypto_poly1305_clamp_r(key: &List<Int>) -> List<Int> {
     let t3 = crypto_load32le(key, 12);
     var r: List<Int> = [0, 0, 0, 0, 0];
     r[0] = t0 & 67108863;
-    r[1] = ((t0 >> 26) | (t1 << 6)) & 67108611;
-    r[2] = ((t1 >> 20) | (t2 << 12)) & 67092735;
-    r[3] = ((t2 >> 14) | (t3 << 18)) & 66076671;
-    r[4] = (t3 >> 8) & 1048575;
+    r[1] = (t0 >> 26 | t1 << 6) & 67108611;
+    r[2] = (t1 >> 20 | t2 << 12) & 67092735;
+    r[3] = (t2 >> 14 | t3 << 18) & 66076671;
+    r[4] = t3 >> 8 & 1048575;
     return r;
 }
-fn poly1305_mac(message: &List<Int>,
-        key: &List<Int>) -> Option<List<Int>> {
-    if key.len() != 32 || !crypto_bytes_valid(message)
-        || !crypto_bytes_valid(key) {
+
+fn poly1305_mac(message: &List<Int>, key: &List<Int>) -> Option<List<Int>> {
+    if key.len() != 32 || !crypto_bytes_valid(message) || !crypto_bytes_valid(key) {
         return Option::None;
     }
     let r = crypto_poly1305_clamp_r(key);
@@ -353,21 +363,16 @@ fn poly1305_mac(message: &List<Int>,
         let t2 = crypto_load32le(&block, 8);
         let t3 = crypto_load32le(&block, 12);
         h[0] = h[0] + (t0 & 67108863);
-        h[1] = h[1] + (((t0 >> 26) | (t1 << 6)) & 67108863);
-        h[2] = h[2] + (((t1 >> 20) | (t2 << 12)) & 67108863);
-        h[3] = h[3] + (((t2 >> 14) | (t3 << 18)) & 67108863);
-        h[4] = h[4] + ((t3 >> 8) | hibit);
+        h[1] = h[1] + ((t0 >> 26 | t1 << 6) & 67108863);
+        h[2] = h[2] + ((t1 >> 20 | t2 << 12) & 67108863);
+        h[3] = h[3] + ((t2 >> 14 | t3 << 18) & 67108863);
+        h[4] = h[4] + (t3 >> 8 | hibit);
         // h = h * r mod 2^130 - 5
-        var d0 = h[0] * r[0] + h[1] * s4 + h[2] * s3 + h[3] * s2
-            + h[4] * s1;
-        var d1 = h[0] * r[1] + h[1] * r[0] + h[2] * s4 + h[3] * s3
-            + h[4] * s2;
-        var d2 = h[0] * r[2] + h[1] * r[1] + h[2] * r[0] + h[3] * s4
-            + h[4] * s3;
-        var d3 = h[0] * r[3] + h[1] * r[2] + h[2] * r[1] + h[3] * r[0]
-            + h[4] * s4;
-        var d4 = h[0] * r[4] + h[1] * r[3] + h[2] * r[2] + h[3] * r[1]
-            + h[4] * r[0];
+        var d0 = h[0] * r[0] + h[1] * s4 + h[2] * s3 + h[3] * s2 + h[4] * s1;
+        var d1 = h[0] * r[1] + h[1] * r[0] + h[2] * s4 + h[3] * s3 + h[4] * s2;
+        var d2 = h[0] * r[2] + h[1] * r[1] + h[2] * r[0] + h[3] * s4 + h[4] * s3;
+        var d3 = h[0] * r[3] + h[1] * r[2] + h[2] * r[1] + h[3] * r[0] + h[4] * s4;
+        var d4 = h[0] * r[4] + h[1] * r[3] + h[2] * r[2] + h[3] * r[1] + h[4] * r[0];
         // Partial carry propagation; h limbs return below 2^27.
         var carry = d0 >> 26;
         h[0] = d0 & 67108863;
@@ -426,15 +431,15 @@ fn poly1305_mac(message: &List<Int>,
     let not_mask = 0 - 1 - mask;
     i = 0;
     while i < 5 {
-        h[i] = (h[i] & not_mask) | (g[i] & mask);
+        h[i] = h[i] & not_mask | g[i] & mask;
         i = i + 1;
     }
     // Serialize h mod 2^128 and add s = key[16..32] mod 2^128.
     var words: List<Int> = [0, 0, 0, 0];
-    words[0] = (h[0] | (h[1] << 26)) & 4294967295;
-    words[1] = ((h[1] >> 6) | (h[2] << 20)) & 4294967295;
-    words[2] = ((h[2] >> 12) | (h[3] << 14)) & 4294967295;
-    words[3] = ((h[3] >> 18) | (h[4] << 8)) & 4294967295;
+    words[0] = (h[0] | h[1] << 26) & 4294967295;
+    words[1] = (h[1] >> 6 | h[2] << 20) & 4294967295;
+    words[2] = (h[2] >> 12 | h[3] << 14) & 4294967295;
+    words[3] = (h[3] >> 18 | h[4] << 8) & 4294967295;
     var out = crypto_zeros(16);
     var add_carry = 0;
     i = 0;
@@ -450,54 +455,56 @@ fn poly1305_mac(message: &List<Int>,
 
 // ---------- ChaCha20-Poly1305 AEAD (RFC 8439 section 2.8) ----------
 
-fn crypto_aead_mac_data(aad: &List<Int>,
-        ciphertext: &List<Int>) -> List<Int> {
+fn crypto_aead_mac_data(aad: &List<Int>, ciphertext: &List<Int>) -> List<Int> {
     var data = crypto_concat(aad, &crypto_zeros((16 - aad.len() % 16) % 16));
     data = crypto_concat(&data, ciphertext);
-    data = crypto_concat(&data,
-        &crypto_zeros((16 - ciphertext.len() % 16) % 16));
+    data = crypto_concat(&data, &crypto_zeros((16 - ciphertext.len() % 16) % 16));
     var i = 0;
     while i < 8 {
-        data.push((aad.len() >> (i * 8)) & 255);
+        data.push(aad.len() >> i * 8 & 255);
         i = i + 1;
     }
     i = 0;
     while i < 8 {
-        data.push((ciphertext.len() >> (i * 8)) & 255);
+        data.push(ciphertext.len() >> i * 8 & 255);
         i = i + 1;
     }
     return data;
 }
+
 // Returns ciphertext || 16-byte tag.
-fn chacha20_poly1305_encrypt(key: &List<Int>, nonce: &List<Int>,
-        plaintext: &List<Int>, aad: &List<Int>) -> Option<List<Int>> {
+fn chacha20_poly1305_encrypt(key: &List<Int>, nonce: &List<Int>, plaintext: &List<Int>, aad: &List<Int>) -> Option<List<Int>> {
     if !crypto_bytes_valid(aad) {
         return Option::None;
     }
     let block0 = match chacha20_block(key, nonce, 0) {
         Some(bytes) => bytes,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
     let poly_key = crypto_slice(&block0, 0, 32);
     let ciphertext = match chacha20_xor(key, nonce, 1, plaintext) {
         Some(bytes) => bytes,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
     let mac_data = crypto_aead_mac_data(aad, &ciphertext);
     let tag = match poly1305_mac(&mac_data, &poly_key) {
         Some(bytes) => bytes,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
     return Option::Some(crypto_concat(&ciphertext, &tag));
 }
+
 // Input is ciphertext || 16-byte tag. The tag is verified
 // (constant-time compare) before any plaintext is produced;
 // None on any mismatch or malformed input.
-fn chacha20_poly1305_decrypt(key: &List<Int>, nonce: &List<Int>,
-        ciphertext_and_tag: &List<Int>,
-        aad: &List<Int>) -> Option<List<Int>> {
-    if ciphertext_and_tag.len() < 16 || !crypto_bytes_valid(aad)
-        || !crypto_bytes_valid(ciphertext_and_tag) {
+fn chacha20_poly1305_decrypt(key: &List<Int>, nonce: &List<Int>, ciphertext_and_tag: &List<Int>, aad: &List<Int>) -> Option<List<Int>> {
+    if ciphertext_and_tag.len() < 16 || !crypto_bytes_valid(aad) || !crypto_bytes_valid(ciphertext_and_tag) {
         return Option::None;
     }
     let ct_len = ciphertext_and_tag.len() - 16;
@@ -505,13 +512,17 @@ fn chacha20_poly1305_decrypt(key: &List<Int>, nonce: &List<Int>,
     let tag = crypto_slice(ciphertext_and_tag, ct_len, 16);
     let block0 = match chacha20_block(key, nonce, 0) {
         Some(bytes) => bytes,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
     let poly_key = crypto_slice(&block0, 0, 32);
     let mac_data = crypto_aead_mac_data(aad, &ciphertext);
     let expected = match poly1305_mac(&mac_data, &poly_key) {
         Some(bytes) => bytes,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
     if !crypto_ct_equal(&expected, &tag) {
         return Option::None;
@@ -531,17 +542,19 @@ fn chacha20_poly1305_decrypt(key: &List<Int>, nonce: &List<Int>,
 
 fn crypto_fe_p() -> List<Int> {
     // 2^255 - 19 in 16-bit limbs.
-    return [65517, 65535, 65535, 65535, 65535, 65535, 65535, 65535,
-        65535, 65535, 65535, 65535, 65535, 65535, 65535, 32767];
+    return [65517, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 32767];
 }
+
 fn crypto_fe_zero() -> List<Int> {
     return crypto_zeros(16);
 }
+
 fn crypto_fe_one() -> List<Int> {
     var out = crypto_zeros(16);
     out[0] = 1;
     return out;
 }
+
 // Carry-normalize sixteen limbs whose values may be negative or
 // far above 2^16 (bounds per caller), folding any carry out of
 // the top limb back in as carry * 38, then conditionally
@@ -565,7 +578,7 @@ fn crypto_fe_freeze(limbs: &List<Int>) -> List<Int> {
             if total >= 0 {
                 q = total / 65536;
             } else {
-                q = 0 - ((0 - total + 65535) / 65536);
+                q = 0 - (0 - total + 65535) / 65536;
             }
             x[i] = total - q * 65536;
             carry = q;
@@ -601,13 +614,14 @@ fn crypto_fe_freeze(limbs: &List<Int>) -> List<Int> {
         let not_mask = 0 - 1 - mask;
         i = 0;
         while i < 16 {
-            x[i] = (x[i] & not_mask) | (diff[i] & mask);
+            x[i] = x[i] & not_mask | diff[i] & mask;
             i = i + 1;
         }
         attempt = attempt + 1;
     }
     return x;
 }
+
 fn crypto_fe_add(a: &List<Int>, b: &List<Int>) -> List<Int> {
     var sum: List<Int> = [];
     var i = 0;
@@ -617,6 +631,7 @@ fn crypto_fe_add(a: &List<Int>, b: &List<Int>) -> List<Int> {
     }
     return crypto_fe_freeze(&sum);
 }
+
 fn crypto_fe_sub(a: &List<Int>, b: &List<Int>) -> List<Int> {
     // a + 2p - b, where 2p = 2^256 - 38 has limbs
     // [65498, 65535 x14, 65535]; the value lands in (p, 3p).
@@ -632,6 +647,7 @@ fn crypto_fe_sub(a: &List<Int>, b: &List<Int>) -> List<Int> {
     }
     return crypto_fe_freeze(&diff);
 }
+
 fn crypto_fe_mul(a: &List<Int>, b: &List<Int>) -> List<Int> {
     var wide = crypto_zeros(32);
     var i = 0;
@@ -651,6 +667,7 @@ fn crypto_fe_mul(a: &List<Int>, b: &List<Int>) -> List<Int> {
     }
     return crypto_fe_freeze(&folded);
 }
+
 fn crypto_fe_mul_small(a: &List<Int>, m: Int) -> List<Int> {
     var scaled: List<Int> = [];
     var i = 0;
@@ -660,8 +677,8 @@ fn crypto_fe_mul_small(a: &List<Int>, m: Int) -> List<Int> {
     }
     return crypto_fe_freeze(&scaled);
 }
-fn crypto_fe_cswap(a: &mut List<Int>, b: &mut List<Int>,
-        swap: Int) -> Unit {
+
+fn crypto_fe_cswap(a: &mut List<Int>, b: &mut List<Int>, swap: Int) -> Unit {
     let mask = 0 - swap;
     var i = 0;
     while i < 16 {
@@ -671,11 +688,12 @@ fn crypto_fe_cswap(a: &mut List<Int>, b: &mut List<Int>,
         i = i + 1;
     }
 }
+
 fn crypto_fe_from_bytes(bytes: &List<Int>) -> List<Int> {
     var limbs: List<Int> = [];
     var i = 0;
     while i < 16 {
-        limbs.push(bytes[i * 2] | (bytes[i * 2 + 1] << 8));
+        limbs.push(bytes[i * 2] | bytes[i * 2 + 1] << 8);
         i = i + 1;
     }
     // Mask bit 255 as RFC 7748 requires for received u values;
@@ -683,16 +701,18 @@ fn crypto_fe_from_bytes(bytes: &List<Int>) -> List<Int> {
     limbs[15] = limbs[15] & 32767;
     return crypto_fe_freeze(&limbs);
 }
+
 fn crypto_fe_to_bytes(x: &List<Int>) -> List<Int> {
     var out: List<Int> = [];
     var i = 0;
     while i < 16 {
         out.push(x[i] & 255);
-        out.push((x[i] >> 8) & 255);
+        out.push(x[i] >> 8 & 255);
         i = i + 1;
     }
     return out;
 }
+
 fn crypto_fe_invert(x: &List<Int>) -> List<Int> {
     // x^(p-2); p - 2 = 2^255 - 21, bits 254..8 all set, low
     // byte 0xEB.
@@ -702,7 +722,7 @@ fn crypto_fe_invert(x: &List<Int>) -> List<Int> {
         result = crypto_fe_mul(&result, &result);
         var set = 1;
         if bit < 8 {
-            set = (235 >> bit) & 1;
+            set = 235 >> bit & 1;
         }
         if set == 1 {
             result = crypto_fe_mul(&result, x);
@@ -711,19 +731,19 @@ fn crypto_fe_invert(x: &List<Int>) -> List<Int> {
     }
     return result;
 }
+
 // The RFC 7748 X25519 function: scalar is clamped inside, the
 // u-coordinate's top bit is masked. Both inputs 32 bytes.
 // This raw form returns the all-zero output for small-order
 // inputs exactly as the RFC specifies; callers doing key
 // agreement must use x25519_shared, which rejects it.
 fn x25519_raw(scalar: &List<Int>, u: &List<Int>) -> Option<List<Int>> {
-    if scalar.len() != 32 || u.len() != 32
-        || !crypto_bytes_valid(scalar) || !crypto_bytes_valid(u) {
+    if scalar.len() != 32 || u.len() != 32 || !crypto_bytes_valid(scalar) || !crypto_bytes_valid(u) {
         return Option::None;
     }
     var k = crypto_slice(scalar, 0, 32);
     k[0] = k[0] & 248;
-    k[31] = (k[31] & 127) | 64;
+    k[31] = k[31] & 127 | 64;
     let x1 = crypto_fe_from_bytes(u);
     var x2 = crypto_fe_one();
     var z2 = crypto_fe_zero();
@@ -732,7 +752,7 @@ fn x25519_raw(scalar: &List<Int>, u: &List<Int>) -> Option<List<Int>> {
     var swap = 0;
     var t = 254;
     while t >= 0 {
-        let bit = (k[t / 8] >> (t % 8)) & 1;
+        let bit = k[t / 8] >> t % 8 & 1;
         swap = swap ^ bit;
         crypto_fe_cswap(&mut x2, &mut x3, swap);
         crypto_fe_cswap(&mut z2, &mut z3, swap);
@@ -763,19 +783,22 @@ fn x25519_raw(scalar: &List<Int>, u: &List<Int>) -> Option<List<Int>> {
     let result = crypto_fe_mul(&x2, &z2_inv);
     return Option::Some(crypto_fe_to_bytes(&result));
 }
+
 fn x25519_public_key(private_key: &List<Int>) -> Option<List<Int>> {
     var basepoint = crypto_zeros(32);
     basepoint[0] = 9;
     return x25519_raw(private_key, &basepoint);
 }
+
 // Key agreement with the contributory-behaviour check: an
 // all-zero shared secret (small-order peer public key) is
 // rejected, as RFC 8446 section 7.4.2 requires for TLS.
-fn x25519_shared(private_key: &List<Int>,
-        peer_public: &List<Int>) -> Option<List<Int>> {
+fn x25519_shared(private_key: &List<Int>, peer_public: &List<Int>) -> Option<List<Int>> {
     let shared = match x25519_raw(private_key, peer_public) {
         Some(bytes) => bytes,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
     if crypto_is_all_zero(&shared) {
         return Option::None;
@@ -801,20 +824,24 @@ fn crypto_bn_trim(x: &List<Int>) -> List<Int> {
     }
     return crypto_slice(x, 0, n);
 }
+
 fn crypto_bn_zero() -> List<Int> {
     return [0];
 }
+
 fn crypto_bn_one() -> List<Int> {
     return [1];
 }
+
 fn crypto_bn_is_zero(x: &List<Int>) -> Bool {
     return x.len() == 1 && x[0] == 0;
 }
+
 fn crypto_bn_from_bytes_be(bytes: &List<Int>) -> List<Int> {
     var limbs: List<Int> = [];
     var i = bytes.len();
     while i >= 2 {
-        limbs.push((bytes[i - 2] << 8) | bytes[i - 1]);
+        limbs.push(bytes[i - 2] << 8 | bytes[i - 1]);
         i = i - 2;
     }
     if i == 1 {
@@ -825,13 +852,14 @@ fn crypto_bn_from_bytes_be(bytes: &List<Int>) -> List<Int> {
     }
     return crypto_bn_trim(&limbs);
 }
+
 // Exactly length bytes, big-endian; None when x does not fit.
 fn crypto_bn_to_bytes_be(x: &List<Int>, length: Int) -> Option<List<Int>> {
     var out = crypto_zeros(length);
     var i = 0;
     while i < x.len() {
         let lo = x[i] & 255;
-        let hi = (x[i] >> 8) & 255;
+        let hi = x[i] >> 8 & 255;
         if length - 1 - i * 2 < 0 {
             if lo != 0 || hi != 0 {
                 return Option::None;
@@ -848,6 +876,7 @@ fn crypto_bn_to_bytes_be(x: &List<Int>, length: Int) -> Option<List<Int>> {
     }
     return Option::Some(out);
 }
+
 fn crypto_bn_cmp(a: &List<Int>, b: &List<Int>) -> Int {
     if a.len() != b.len() {
         if a.len() > b.len() {
@@ -867,6 +896,7 @@ fn crypto_bn_cmp(a: &List<Int>, b: &List<Int>) -> Int {
     }
     return 0;
 }
+
 fn crypto_bn_add(a: &List<Int>, b: &List<Int>) -> List<Int> {
     var out: List<Int> = [];
     var carry = 0;
@@ -888,6 +918,7 @@ fn crypto_bn_add(a: &List<Int>, b: &List<Int>) -> List<Int> {
     }
     return crypto_bn_trim(&out);
 }
+
 // a - b; caller guarantees a >= b.
 fn crypto_bn_sub(a: &List<Int>, b: &List<Int>) -> List<Int> {
     var out: List<Int> = [];
@@ -909,6 +940,7 @@ fn crypto_bn_sub(a: &List<Int>, b: &List<Int>) -> List<Int> {
     }
     return crypto_bn_trim(&out);
 }
+
 fn crypto_bn_mul(a: &List<Int>, b: &List<Int>) -> List<Int> {
     if crypto_bn_is_zero(a) || crypto_bn_is_zero(b) {
         return [0];
@@ -927,8 +959,24 @@ fn crypto_bn_mul(a: &List<Int>, b: &List<Int>) -> List<Int> {
         wide[i + b.len()] = wide[i + b.len()] + carry;
         i = i + 1;
     }
+    // The deferred top-limb carry can leave a limb >= 65536;
+    // normalize so every limb is a true 16-bit limb (the
+    // invariant cmp/divmod rely on). Without this, large
+    // products (e.g. X448's 448-bit field) silently corrupt.
+    var carry2 = 0;
+    var k = 0;
+    while k < wide.len() {
+        let total = wide[k] + carry2;
+        wide[k] = total & 65535;
+        carry2 = total >> 16;
+        k = k + 1;
+    }
+    if carry2 != 0 {
+        wide.push(carry2);
+    }
     return crypto_bn_trim(&wide);
 }
+
 fn crypto_bn_shl_bits(x: &List<Int>, bits: Int) -> List<Int> {
     if bits == 0 {
         return crypto_bn_trim(x);
@@ -937,7 +985,7 @@ fn crypto_bn_shl_bits(x: &List<Int>, bits: Int) -> List<Int> {
     var carry = 0;
     var i = 0;
     while i < x.len() {
-        let total = (x[i] << bits) | carry;
+        let total = x[i] << bits | carry;
         out.push(total & 65535);
         carry = total >> 16;
         i = i + 1;
@@ -947,6 +995,7 @@ fn crypto_bn_shl_bits(x: &List<Int>, bits: Int) -> List<Int> {
     }
     return crypto_bn_trim(&out);
 }
+
 fn crypto_bn_shr_bits(x: &List<Int>, bits: Int) -> List<Int> {
     if bits == 0 {
         return crypto_bn_trim(x);
@@ -955,43 +1004,38 @@ fn crypto_bn_shr_bits(x: &List<Int>, bits: Int) -> List<Int> {
     var i = x.len() - 1;
     var carry = 0;
     while i >= 0 {
-        let total = (carry << 16) | x[i];
+        let total = carry << 16 | x[i];
         out[i] = total >> bits;
-        carry = total & ((1 << bits) - 1);
+        carry = total & (1 << bits) - 1;
         i = i - 1;
     }
     return crypto_bn_trim(&out);
 }
+
 struct CryptoDivMod {
     quotient: List<Int>,
-    remainder: List<Int>
+    remainder: List<Int>,
 }
+
 // Knuth Algorithm D. None when the divisor is zero.
-fn crypto_bn_divmod(a: &List<Int>,
-        b: &List<Int>) -> Option<CryptoDivMod> {
+fn crypto_bn_divmod(a: &List<Int>, b: &List<Int>) -> Option<CryptoDivMod> {
     if crypto_bn_is_zero(b) {
         return Option::None;
     }
     if crypto_bn_cmp(a, b) < 0 {
-        return Option::Some(CryptoDivMod {
-            quotient: [0],
-            remainder: crypto_bn_trim(a)
-        });
+        return Option::Some(CryptoDivMod { quotient: [0], remainder: crypto_bn_trim(a) });
     }
     if b.len() == 1 {
         var quotient = crypto_zeros(a.len());
         var remainder = 0;
         var i = a.len() - 1;
         while i >= 0 {
-            let total = (remainder << 16) | a[i];
+            let total = remainder << 16 | a[i];
             quotient[i] = total / b[0];
             remainder = total % b[0];
             i = i - 1;
         }
-        return Option::Some(CryptoDivMod {
-            quotient: crypto_bn_trim(&quotient),
-            remainder: [remainder]
-        });
+        return Option::Some(CryptoDivMod { quotient: crypto_bn_trim(&quotient), remainder: [remainder] });
     }
     // Normalize so the divisor's top limb has its high bit set.
     var shift = 0;
@@ -1011,13 +1055,12 @@ fn crypto_bn_divmod(a: &List<Int>,
     var quotient = crypto_zeros(m + 1);
     var j = m;
     while j >= 0 {
-        let numerator = (u[j + n] << 16) | u[j + n - 1];
+        let numerator = u[j + n] << 16 | u[j + n - 1];
         var qhat = numerator / v[n - 1];
         var rhat = numerator % v[n - 1];
         var done = false;
         while !done {
-            if qhat >= 65536
-                || qhat * v[n - 2] > ((rhat << 16) | u[j + n - 2]) {
+            if qhat >= 65536 || qhat * v[n - 2] > (rhat << 16 | u[j + n - 2]) {
                 qhat = qhat - 1;
                 rhat = rhat + v[n - 1];
                 if rhat < 65536 {
@@ -1059,7 +1102,7 @@ fn crypto_bn_divmod(a: &List<Int>,
                 add_carry = total >> 16;
                 i = i + 1;
             }
-            u[j + n] = (u[j + n] + add_carry) & 65535;
+            u[j + n] = u[j + n] + add_carry & 65535;
         } else {
             u[j + n] = top_limb;
         }
@@ -1068,36 +1111,35 @@ fn crypto_bn_divmod(a: &List<Int>,
     }
     let remainder_wide = crypto_slice(&u, 0, n);
     let remainder = crypto_bn_shr_bits(&remainder_wide, shift);
-    return Option::Some(CryptoDivMod {
-        quotient: crypto_bn_trim(&quotient),
-        remainder: remainder
-    });
+    return Option::Some(CryptoDivMod { quotient: crypto_bn_trim(&quotient), remainder: remainder });
 }
+
 fn crypto_bn_mod(a: &List<Int>, modulus: &List<Int>) -> List<Int> {
     return match crypto_bn_divmod(a, modulus) {
         Some(parts) => parts.remainder,
-        None => [0]
+        None => [0],
     };
 }
-fn crypto_bn_modmul(a: &List<Int>, b: &List<Int>,
-        modulus: &List<Int>) -> List<Int> {
+
+fn crypto_bn_modmul(a: &List<Int>, b: &List<Int>, modulus: &List<Int>) -> List<Int> {
     return crypto_bn_mod(&crypto_bn_mul(a, b), modulus);
 }
-fn crypto_bn_modadd(a: &List<Int>, b: &List<Int>,
-        modulus: &List<Int>) -> List<Int> {
+
+fn crypto_bn_modadd(a: &List<Int>, b: &List<Int>, modulus: &List<Int>) -> List<Int> {
     let sum = crypto_bn_add(a, b);
     if crypto_bn_cmp(&sum, modulus) >= 0 {
         return crypto_bn_sub(&sum, modulus);
     }
     return sum;
 }
-fn crypto_bn_modsub(a: &List<Int>, b: &List<Int>,
-        modulus: &List<Int>) -> List<Int> {
+
+fn crypto_bn_modsub(a: &List<Int>, b: &List<Int>, modulus: &List<Int>) -> List<Int> {
     if crypto_bn_cmp(a, b) >= 0 {
         return crypto_bn_sub(a, b);
     }
     return crypto_bn_sub(&crypto_bn_add(a, modulus), b);
 }
+
 fn crypto_bn_bit_len(x: &List<Int>) -> Int {
     if crypto_bn_is_zero(x) {
         return 0;
@@ -1110,16 +1152,17 @@ fn crypto_bn_bit_len(x: &List<Int>) -> Int {
     }
     return bits;
 }
+
 fn crypto_bn_bit(x: &List<Int>, bit: Int) -> Int {
     let limb = bit / 16;
     if limb >= x.len() {
         return 0;
     }
-    return (x[limb] >> (bit % 16)) & 1;
+    return x[limb] >> bit % 16 & 1;
 }
+
 // base^exponent mod modulus (square-and-multiply, MSB first).
-fn crypto_bn_modexp(base: &List<Int>, exponent: &List<Int>,
-        modulus: &List<Int>) -> List<Int> {
+fn crypto_bn_modexp(base: &List<Int>, exponent: &List<Int>, modulus: &List<Int>) -> List<Int> {
     var result = crypto_bn_mod(&crypto_bn_one(), modulus);
     let reduced = crypto_bn_mod(base, modulus);
     var bit = crypto_bn_bit_len(exponent) - 1;
@@ -1132,10 +1175,10 @@ fn crypto_bn_modexp(base: &List<Int>, exponent: &List<Int>,
     }
     return result;
 }
+
 // Inverse modulo a prime (Fermat). Caller guarantees modulus
 // is prime and a is not a multiple of it.
-fn crypto_bn_modinv_prime(a: &List<Int>,
-        prime: &List<Int>) -> List<Int> {
+fn crypto_bn_modinv_prime(a: &List<Int>, prime: &List<Int>) -> List<Int> {
     let exponent = crypto_bn_sub(prime, &[2]);
     return crypto_bn_modexp(a, &exponent, prime);
 }
@@ -1146,14 +1189,15 @@ fn crypto_sha256_bytes(data: &List<Int>) -> List<Int> {
     let text = crypto_string_of(data);
     return sha256_digest(&text);
 }
+
 fn crypto_mgf1_sha256(seed: &List<Int>, length: Int) -> List<Int> {
     var out: List<Int> = [];
     var counter = 0;
     while out.len() < length {
         var input = crypto_slice(seed, 0, seed.len());
-        input.push((counter >> 24) & 255);
-        input.push((counter >> 16) & 255);
-        input.push((counter >> 8) & 255);
+        input.push(counter >> 24 & 255);
+        input.push(counter >> 16 & 255);
+        input.push(counter >> 8 & 255);
         input.push(counter & 255);
         let digest = crypto_sha256_bytes(&input);
         var i = 0;
@@ -1165,14 +1209,13 @@ fn crypto_mgf1_sha256(seed: &List<Int>, length: Int) -> List<Int> {
     }
     return out;
 }
+
 // RSASSA-PSS-VERIFY with SHA-256 / MGF1-SHA256. When
 // required_salt_len >= 0 the recovered salt must have exactly
 // that length (TLS 1.3 requires salt length == hash length);
 // pass -1 to accept the salt length encoded in the padding
 // (certificate signatures). modulus/exponent are bignums.
-fn rsa_pss_sha256_verify(modulus: &List<Int>, exponent: &List<Int>,
-        message: &List<Int>, signature: &List<Int>,
-        required_salt_len: Int) -> Bool {
+fn rsa_pss_sha256_verify(modulus: &List<Int>, exponent: &List<Int>, message: &List<Int>, signature: &List<Int>, required_salt_len: Int) -> Bool {
     let mod_bits = crypto_bn_bit_len(modulus);
     if mod_bits < 2048 {
         return false;
@@ -1188,7 +1231,9 @@ fn rsa_pss_sha256_verify(modulus: &List<Int>, exponent: &List<Int>,
     let em_int = crypto_bn_modexp(&sig_int, exponent, modulus);
     let em = match crypto_bn_to_bytes_be(&em_int, em_len) {
         Some(bytes) => bytes,
-        None => { return false; }
+        None => {
+            return false;
+        },
     };
     if em[em_len - 1] != 188 {
         return false;
@@ -1201,7 +1246,7 @@ fn rsa_pss_sha256_verify(modulus: &List<Int>, exponent: &List<Int>,
     let hash = crypto_slice(&em, db_len, 32);
     // Top bits of maskedDB beyond emBits must be zero.
     let unused_bits = 8 * em_len - (mod_bits - 1);
-    if unused_bits > 0 && (masked_db[0] >> (8 - unused_bits)) != 0 {
+    if unused_bits > 0 && masked_db[0] >> 8 - unused_bits != 0 {
         return false;
     }
     let mask = crypto_mgf1_sha256(&hash, db_len);
@@ -1212,7 +1257,7 @@ fn rsa_pss_sha256_verify(modulus: &List<Int>, exponent: &List<Int>,
         i = i + 1;
     }
     if unused_bits > 0 {
-        db[0] = db[0] & (255 >> unused_bits);
+        db[0] = db[0] & 255 >> unused_bits;
     }
     // DB = PS (zeros) || 0x01 || salt
     var at = 0;
@@ -1232,10 +1277,10 @@ fn rsa_pss_sha256_verify(modulus: &List<Int>, exponent: &List<Int>,
     let expected = crypto_sha256_bytes(&m_prime);
     return crypto_ct_equal(&expected, &hash);
 }
+
 // RSASSA-PKCS1-v1_5-VERIFY with SHA-256 (certificate chain
 // signatures; TLS 1.3 itself does not use this scheme).
-fn rsa_pkcs1_sha256_verify(modulus: &List<Int>, exponent: &List<Int>,
-        message: &List<Int>, signature: &List<Int>) -> Bool {
+fn rsa_pkcs1_sha256_verify(modulus: &List<Int>, exponent: &List<Int>, message: &List<Int>, signature: &List<Int>) -> Bool {
     let mod_bits = crypto_bn_bit_len(modulus);
     if mod_bits < 2048 {
         return false;
@@ -1251,7 +1296,9 @@ fn rsa_pkcs1_sha256_verify(modulus: &List<Int>, exponent: &List<Int>,
     let em_int = crypto_bn_modexp(&sig_int, exponent, modulus);
     let em = match crypto_bn_to_bytes_be(&em_int, k) {
         Some(bytes) => bytes,
-        None => { return false; }
+        None => {
+            return false;
+        },
     };
     // EM = 0x00 || 0x01 || PS (0xFF..) || 0x00 || DigestInfo
     let prefix_hex = "3031300d060960864801650304020105000420";
@@ -1286,38 +1333,37 @@ fn crypto_p256_p() -> List<Int> {
     let hex = "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff";
     return crypto_bn_from_bytes_be(&crypto_const_hex(&hex));
 }
+
 fn crypto_p256_n() -> List<Int> {
     let hex = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551";
     return crypto_bn_from_bytes_be(&crypto_const_hex(&hex));
 }
+
 fn crypto_p256_b() -> List<Int> {
     let hex = "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b";
     return crypto_bn_from_bytes_be(&crypto_const_hex(&hex));
 }
+
 struct P256Point {
     x: List<Int>,
     y: List<Int>,
-    z: List<Int>
+    z: List<Int>,
 }
+
 fn crypto_p256_generator() -> P256Point {
     let gx_hex = "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296";
     let gy_hex = "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5";
-    return P256Point {
-        x: crypto_bn_from_bytes_be(&crypto_const_hex(&gx_hex)),
-        y: crypto_bn_from_bytes_be(&crypto_const_hex(&gy_hex)),
-        z: crypto_bn_one()
-    };
+    return P256Point { x: crypto_bn_from_bytes_be(&crypto_const_hex(&gx_hex)), y: crypto_bn_from_bytes_be(&crypto_const_hex(&gy_hex)), z: crypto_bn_one() };
 }
+
 fn crypto_p256_infinity() -> P256Point {
-    return P256Point {
-        x: crypto_bn_zero(),
-        y: crypto_bn_one(),
-        z: crypto_bn_zero()
-    };
+    return P256Point { x: crypto_bn_zero(), y: crypto_bn_one(), z: crypto_bn_zero() };
 }
+
 fn crypto_p256_is_infinity(point: &P256Point) -> Bool {
     return crypto_bn_is_zero(&point.z);
 }
+
 // Is (x, y) on the curve y^2 = x^3 - 3x + b (mod p), with both
 // coordinates in [0, p)? Required before trusting a public key
 // from a certificate.
@@ -1329,15 +1375,13 @@ fn p256_point_on_curve(x: &List<Int>, y: &List<Int>) -> Bool {
     let left = crypto_bn_modmul(y, y, &p);
     let x_cubed = crypto_bn_modmul(&crypto_bn_modmul(x, x, &p), x, &p);
     let three_x = crypto_bn_modmul(&[3], x, &p);
-    let right = crypto_bn_modadd(
-        &crypto_bn_modsub(&x_cubed, &three_x, &p),
-        &crypto_p256_b(), &p);
+    let right = crypto_bn_modadd(&crypto_bn_modsub(&x_cubed, &three_x, &p), &crypto_p256_b(), &p);
     return crypto_bn_cmp(&left, &right) == 0;
 }
+
 fn crypto_p256_double(point: &P256Point) -> P256Point {
     let p = crypto_p256_p();
-    if crypto_p256_is_infinity(point)
-        || crypto_bn_is_zero(&point.y) {
+    if crypto_p256_is_infinity(point) || crypto_bn_is_zero(&point.y) {
         return crypto_p256_infinity();
     }
     // Jacobian doubling for a = -3 (explicit formulas database,
@@ -1347,49 +1391,35 @@ fn crypto_p256_double(point: &P256Point) -> P256Point {
     let beta = crypto_bn_modmul(&point.x, &gamma, &p);
     let x_minus = crypto_bn_modsub(&point.x, &delta, &p);
     let x_plus = crypto_bn_modadd(&point.x, &delta, &p);
-    let alpha = crypto_bn_modmul(&[3],
-        &crypto_bn_modmul(&x_minus, &x_plus, &p), &p);
+    let alpha = crypto_bn_modmul(&[3], &crypto_bn_modmul(&x_minus, &x_plus, &p), &p);
     let alpha_sq = crypto_bn_modmul(&alpha, &alpha, &p);
     let eight_beta = crypto_bn_modmul(&[8], &beta, &p);
     let x3 = crypto_bn_modsub(&alpha_sq, &eight_beta, &p);
     let y_plus_z = crypto_bn_modadd(&point.y, &point.z, &p);
     let y_plus_z_sq = crypto_bn_modmul(&y_plus_z, &y_plus_z, &p);
-    let z3 = crypto_bn_modsub(
-        &crypto_bn_modsub(&y_plus_z_sq, &gamma, &p), &delta, &p);
+    let z3 = crypto_bn_modsub(&crypto_bn_modsub(&y_plus_z_sq, &gamma, &p), &delta, &p);
     let four_beta = crypto_bn_modmul(&[4], &beta, &p);
     let gamma_sq = crypto_bn_modmul(&gamma, &gamma, &p);
     let eight_gamma_sq = crypto_bn_modmul(&[8], &gamma_sq, &p);
-    let y3 = crypto_bn_modsub(
-        &crypto_bn_modmul(&alpha,
-            &crypto_bn_modsub(&four_beta, &x3, &p), &p),
-        &eight_gamma_sq, &p);
+    let y3 = crypto_bn_modsub(&crypto_bn_modmul(&alpha, &crypto_bn_modsub(&four_beta, &x3, &p), &p), &eight_gamma_sq, &p);
     return P256Point { x: x3, y: y3, z: z3 };
 }
+
 fn crypto_p256_add(a: &P256Point, b: &P256Point) -> P256Point {
     let p = crypto_p256_p();
     if crypto_p256_is_infinity(a) {
-        return P256Point {
-            x: crypto_slice(&b.x, 0, b.x.len()),
-            y: crypto_slice(&b.y, 0, b.y.len()),
-            z: crypto_slice(&b.z, 0, b.z.len())
-        };
+        return P256Point { x: crypto_slice(&b.x, 0, b.x.len()), y: crypto_slice(&b.y, 0, b.y.len()), z: crypto_slice(&b.z, 0, b.z.len()) };
     }
     if crypto_p256_is_infinity(b) {
-        return P256Point {
-            x: crypto_slice(&a.x, 0, a.x.len()),
-            y: crypto_slice(&a.y, 0, a.y.len()),
-            z: crypto_slice(&a.z, 0, a.z.len())
-        };
+        return P256Point { x: crypto_slice(&a.x, 0, a.x.len()), y: crypto_slice(&a.y, 0, a.y.len()), z: crypto_slice(&a.z, 0, a.z.len()) };
     }
     // Jacobian + Jacobian ("add-2007-bl").
     let z1z1 = crypto_bn_modmul(&a.z, &a.z, &p);
     let z2z2 = crypto_bn_modmul(&b.z, &b.z, &p);
     let u1 = crypto_bn_modmul(&a.x, &z2z2, &p);
     let u2 = crypto_bn_modmul(&b.x, &z1z1, &p);
-    let s1 = crypto_bn_modmul(&a.y,
-        &crypto_bn_modmul(&b.z, &z2z2, &p), &p);
-    let s2 = crypto_bn_modmul(&b.y,
-        &crypto_bn_modmul(&a.z, &z1z1, &p), &p);
+    let s1 = crypto_bn_modmul(&a.y, &crypto_bn_modmul(&b.z, &z2z2, &p), &p);
+    let s2 = crypto_bn_modmul(&b.y, &crypto_bn_modmul(&a.z, &z1z1, &p), &p);
     if crypto_bn_cmp(&u1, &u2) == 0 {
         if crypto_bn_cmp(&s1, &s2) != 0 {
             return crypto_p256_infinity();
@@ -1400,28 +1430,18 @@ fn crypto_p256_add(a: &P256Point, b: &P256Point) -> P256Point {
     let two_h = crypto_bn_modadd(&h, &h, &p);
     let i = crypto_bn_modmul(&two_h, &two_h, &p);
     let j = crypto_bn_modmul(&h, &i, &p);
-    let r = crypto_bn_modmul(&[2],
-        &crypto_bn_modsub(&s2, &s1, &p), &p);
+    let r = crypto_bn_modmul(&[2], &crypto_bn_modsub(&s2, &s1, &p), &p);
     let v = crypto_bn_modmul(&u1, &i, &p);
     let r_sq = crypto_bn_modmul(&r, &r, &p);
     let two_v = crypto_bn_modadd(&v, &v, &p);
-    let x3 = crypto_bn_modsub(
-        &crypto_bn_modsub(&r_sq, &j, &p), &two_v, &p);
-    let y3 = crypto_bn_modsub(
-        &crypto_bn_modmul(&r, &crypto_bn_modsub(&v, &x3, &p), &p),
-        &crypto_bn_modmul(&[2],
-            &crypto_bn_modmul(&s1, &j, &p), &p), &p);
+    let x3 = crypto_bn_modsub(&crypto_bn_modsub(&r_sq, &j, &p), &two_v, &p);
+    let y3 = crypto_bn_modsub(&crypto_bn_modmul(&r, &crypto_bn_modsub(&v, &x3, &p), &p), &crypto_bn_modmul(&[2], &crypto_bn_modmul(&s1, &j, &p), &p), &p);
     let z_sum = crypto_bn_modadd(&a.z, &b.z, &p);
-    let z3 = crypto_bn_modmul(
-        &crypto_bn_modsub(
-            &crypto_bn_modsub(
-                &crypto_bn_modmul(&z_sum, &z_sum, &p), &z1z1, &p),
-            &z2z2, &p),
-        &h, &p);
+    let z3 = crypto_bn_modmul(&crypto_bn_modsub(&crypto_bn_modsub(&crypto_bn_modmul(&z_sum, &z_sum, &p), &z1z1, &p), &z2z2, &p), &h, &p);
     return P256Point { x: x3, y: y3, z: z3 };
 }
-fn crypto_p256_scalar_mul(scalar: &List<Int>,
-        point: &P256Point) -> P256Point {
+
+fn crypto_p256_scalar_mul(scalar: &List<Int>, point: &P256Point) -> P256Point {
     var result = crypto_p256_infinity();
     var bit = crypto_bn_bit_len(scalar) - 1;
     while bit >= 0 {
@@ -1433,14 +1453,13 @@ fn crypto_p256_scalar_mul(scalar: &List<Int>,
     }
     return result;
 }
+
 // ECDSA verification with SHA-256: signature is the DER pair
 // (r, s) already decoded into bignums by the caller (std/x509
 // parses the DER). Public key (qx, qy) must be on the curve.
-fn ecdsa_p256_sha256_verify(qx: &List<Int>, qy: &List<Int>,
-        message: &List<Int>, r: &List<Int>, s: &List<Int>) -> Bool {
+fn ecdsa_p256_sha256_verify(qx: &List<Int>, qy: &List<Int>, message: &List<Int>, r: &List<Int>, s: &List<Int>) -> Bool {
     let n = crypto_p256_n();
-    if crypto_bn_is_zero(r) || crypto_bn_cmp(r, &n) >= 0
-        || crypto_bn_is_zero(s) || crypto_bn_cmp(s, &n) >= 0 {
+    if crypto_bn_is_zero(r) || crypto_bn_cmp(r, &n) >= 0 || crypto_bn_is_zero(s) || crypto_bn_cmp(s, &n) >= 0 {
         return false;
     }
     if !p256_point_on_curve(qx, qy) {
@@ -1452,14 +1471,8 @@ fn ecdsa_p256_sha256_verify(qx: &List<Int>, qy: &List<Int>,
     let u1 = crypto_bn_modmul(&e, &w, &n);
     let u2 = crypto_bn_modmul(r, &w, &n);
     let generator = crypto_p256_generator();
-    let public_point = P256Point {
-        x: crypto_slice(qx, 0, qx.len()),
-        y: crypto_slice(qy, 0, qy.len()),
-        z: crypto_bn_one()
-    };
-    let sum = crypto_p256_add(
-        &crypto_p256_scalar_mul(&u1, &generator),
-        &crypto_p256_scalar_mul(&u2, &public_point));
+    let public_point = P256Point { x: crypto_slice(qx, 0, qx.len()), y: crypto_slice(qy, 0, qy.len()), z: crypto_bn_one() };
+    let sum = crypto_p256_add(&crypto_p256_scalar_mul(&u1, &generator), &crypto_p256_scalar_mul(&u2, &public_point));
     if crypto_p256_is_infinity(&sum) {
         return false;
     }
@@ -1489,12 +1502,13 @@ fn ecdsa_p256_sha256_verify(qx: &List<Int>, qy: &List<Int>,
 // auditable, not constant-time (see the header note).
 
 fn crypto_gf_xtime(a: Int) -> Int {
-    var shifted = (a << 1) & 255;
+    var shifted = a << 1 & 255;
     if (a & 128) != 0 {
         shifted = shifted ^ 27;
     }
     return shifted;
 }
+
 fn crypto_gf_mul(a: Int, b: Int) -> Int {
     var result = 0;
     var factor = a;
@@ -1510,6 +1524,7 @@ fn crypto_gf_mul(a: Int, b: Int) -> Int {
     }
     return result;
 }
+
 fn crypto_aes_sbox() -> List<Int> {
     var sbox: List<Int> = [];
     var value = 0;
@@ -1533,9 +1548,7 @@ fn crypto_aes_sbox() -> List<Int> {
         var substituted = inverse ^ 99;
         var rotation = 1;
         while rotation < 5 {
-            substituted = substituted
-                ^ (((inverse << rotation)
-                    | (inverse >> (8 - rotation))) & 255);
+            substituted = substituted ^ (inverse << rotation | inverse >> 8 - rotation) & 255;
             rotation = rotation + 1;
         }
         sbox.push(substituted & 255);
@@ -1543,27 +1556,22 @@ fn crypto_aes_sbox() -> List<Int> {
     }
     return sbox;
 }
+
 // Expanded round keys: (Nr + 1) * 16 bytes in the same
 // column-major order as the state.
-fn crypto_aes_expand_key(key: &List<Int>,
-        sbox: &List<Int>) -> List<Int> {
+fn crypto_aes_expand_key(key: &List<Int>, sbox: &List<Int>) -> List<Int> {
     let nk = key.len() / 4;
     let rounds = nk + 6;
     var expanded = crypto_slice(key, 0, key.len());
     var rcon = 1;
     var word = nk;
     while word < 4 * (rounds + 1) {
-        var temp: List<Int> = [
-            expanded[(word - 1) * 4], expanded[(word - 1) * 4 + 1],
-            expanded[(word - 1) * 4 + 2], expanded[(word - 1) * 4 + 3]
-        ];
+        var temp: List<Int> = [expanded[(word - 1) * 4], expanded[(word - 1) * 4 + 1], expanded[(word - 1) * 4 + 2], expanded[(word - 1) * 4 + 3]];
         if word % nk == 0 {
-            temp = [sbox[temp[1]] ^ rcon, sbox[temp[2]],
-                sbox[temp[3]], sbox[temp[0]]];
+            temp = [sbox[temp[1]] ^ rcon, sbox[temp[2]], sbox[temp[3]], sbox[temp[0]]];
             rcon = crypto_gf_xtime(rcon);
         } else if nk > 6 && word % nk == 4 {
-            temp = [sbox[temp[0]], sbox[temp[1]], sbox[temp[2]],
-                sbox[temp[3]]];
+            temp = [sbox[temp[0]], sbox[temp[1]], sbox[temp[2]], sbox[temp[3]]];
         }
         var i = 0;
         while i < 4 {
@@ -1574,19 +1582,19 @@ fn crypto_aes_expand_key(key: &List<Int>,
     }
     return expanded;
 }
-fn crypto_aes_add_round_key(state: &mut List<Int>,
-        expanded: &List<Int>, round: Int) -> Unit {
+
+fn crypto_aes_add_round_key(state: &mut List<Int>, expanded: &List<Int>, round: Int) -> Unit {
     var i = 0;
     while i < 16 {
         state[i] = state[i] ^ expanded[round * 16 + i];
         i = i + 1;
     }
 }
+
 // One AES block encryption under an already-expanded key, so
 // GCM pays the S-box derivation and key schedule once per
 // operation, not once per block.
-fn crypto_aes_encrypt_expanded(expanded: &List<Int>, rounds: Int,
-        sbox: &List<Int>, block: &List<Int>) -> List<Int> {
+fn crypto_aes_encrypt_expanded(expanded: &List<Int>, rounds: Int, sbox: &List<Int>, block: &List<Int>) -> List<Int> {
     var state = crypto_slice(block, 0, 16);
     crypto_aes_add_round_key(&mut state, expanded, 0);
     var round = 1;
@@ -1604,8 +1612,7 @@ fn crypto_aes_encrypt_expanded(expanded: &List<Int>, rounds: Int,
         while row < 4 {
             var col = 0;
             while col < 4 {
-                shifted[row + 4 * col]
-                    = state[row + 4 * ((col + row) % 4)];
+                shifted[row + 4 * col] = state[row + 4 * ((col + row) % 4)];
                 col = col + 1;
             }
             row = row + 1;
@@ -1620,14 +1627,10 @@ fn crypto_aes_encrypt_expanded(expanded: &List<Int>, rounds: Int,
                 let a1 = state[4 * col + 1];
                 let a2 = state[4 * col + 2];
                 let a3 = state[4 * col + 3];
-                mixed[4 * col] = crypto_gf_mul(a0, 2)
-                    ^ crypto_gf_mul(a1, 3) ^ a2 ^ a3;
-                mixed[4 * col + 1] = a0 ^ crypto_gf_mul(a1, 2)
-                    ^ crypto_gf_mul(a2, 3) ^ a3;
-                mixed[4 * col + 2] = a0 ^ a1
-                    ^ crypto_gf_mul(a2, 2) ^ crypto_gf_mul(a3, 3);
-                mixed[4 * col + 3] = crypto_gf_mul(a0, 3) ^ a1
-                    ^ a2 ^ crypto_gf_mul(a3, 2);
+                mixed[4 * col] = crypto_gf_mul(a0, 2) ^ crypto_gf_mul(a1, 3) ^ a2 ^ a3;
+                mixed[4 * col + 1] = a0 ^ crypto_gf_mul(a1, 2) ^ crypto_gf_mul(a2, 3) ^ a3;
+                mixed[4 * col + 2] = a0 ^ a1 ^ crypto_gf_mul(a2, 2) ^ crypto_gf_mul(a3, 3);
+                mixed[4 * col + 3] = crypto_gf_mul(a0, 3) ^ a1 ^ a2 ^ crypto_gf_mul(a3, 2);
                 col = col + 1;
             }
             state = mixed;
@@ -1637,19 +1640,17 @@ fn crypto_aes_encrypt_expanded(expanded: &List<Int>, rounds: Int,
     }
     return state;
 }
+
 // One AES block encryption. Key 16/24/32 bytes, block 16.
-fn aes_encrypt_block(key: &List<Int>,
-        block: &List<Int>) -> Option<List<Int>> {
-    if (key.len() != 16 && key.len() != 24 && key.len() != 32)
-        || block.len() != 16 || !crypto_bytes_valid(key)
-        || !crypto_bytes_valid(block) {
+fn aes_encrypt_block(key: &List<Int>, block: &List<Int>) -> Option<List<Int>> {
+    if key.len() != 16 && key.len() != 24 && key.len() != 32 || block.len() != 16 || !crypto_bytes_valid(key) || !crypto_bytes_valid(block) {
         return Option::None;
     }
     let sbox = crypto_aes_sbox();
     let expanded = crypto_aes_expand_key(key, &sbox);
-    return Option::Some(crypto_aes_encrypt_expanded(&expanded,
-        key.len() / 4 + 6, &sbox, block));
+    return Option::Some(crypto_aes_encrypt_expanded(&expanded, key.len() / 4 + 6, &sbox, block));
 }
+
 // GHASH multiplication X * H in GF(2^128) with the GCM
 // polynomial (SP 800-38D section 6.3, Algorithm 1).
 fn crypto_ghash_mul(x: &List<Int>, h: &List<Int>) -> List<Int> {
@@ -1657,7 +1658,7 @@ fn crypto_ghash_mul(x: &List<Int>, h: &List<Int>) -> List<Int> {
     var v = crypto_slice(h, 0, 16);
     var i = 0;
     while i < 128 {
-        if ((x[i / 8] >> (7 - i % 8)) & 1) != 0 {
+        if (x[i / 8] >> 7 - i % 8 & 1) != 0 {
             var j = 0;
             while j < 16 {
                 z[j] = z[j] ^ v[j];
@@ -1669,7 +1670,7 @@ fn crypto_ghash_mul(x: &List<Int>, h: &List<Int>) -> List<Int> {
         var j = 0;
         while j < 16 {
             let next_carry = (v[j] & 1) << 7;
-            v[j] = (v[j] >> 1) | carry;
+            v[j] = v[j] >> 1 | carry;
             carry = next_carry;
             j = j + 1;
         }
@@ -1680,8 +1681,8 @@ fn crypto_ghash_mul(x: &List<Int>, h: &List<Int>) -> List<Int> {
     }
     return z;
 }
-fn crypto_ghash(h: &List<Int>, aad: &List<Int>,
-        ciphertext: &List<Int>) -> List<Int> {
+
+fn crypto_ghash(h: &List<Int>, aad: &List<Int>, ciphertext: &List<Int>) -> List<Int> {
     var y = crypto_zeros(16);
     var at = 0;
     while at < aad.len() {
@@ -1722,8 +1723,8 @@ fn crypto_ghash(h: &List<Int>, aad: &List<Int>,
     let ct_bits = ciphertext.len() * 8;
     var i = 0;
     while i < 8 {
-        lengths[7 - i] = (aad_bits >> (i * 8)) & 255;
-        lengths[15 - i] = (ct_bits >> (i * 8)) & 255;
+        lengths[7 - i] = aad_bits >> i * 8 & 255;
+        lengths[15 - i] = ct_bits >> i * 8 & 255;
         i = i + 1;
     }
     var j = 0;
@@ -1733,13 +1734,12 @@ fn crypto_ghash(h: &List<Int>, aad: &List<Int>,
     }
     return crypto_ghash_mul(&y, h);
 }
+
 // GCM counter-mode encryption starting at inc32(J0); the same
 // operation decrypts. The 32-bit counter must not wrap inside
 // one call (SP 800-38D limits plaintext to 2^39 - 256 bits;
 // this rejects far earlier, at counter wrap).
-fn crypto_gcm_ctr(expanded: &List<Int>, rounds: Int,
-        sbox: &List<Int>, j0: &List<Int>,
-        data: &List<Int>) -> Option<List<Int>> {
+fn crypto_gcm_ctr(expanded: &List<Int>, rounds: Int, sbox: &List<Int>, j0: &List<Int>, data: &List<Int>) -> Option<List<Int>> {
     let blocks = (data.len() + 15) / 16;
     if blocks > 4294967294 {
         return Option::None;
@@ -1757,8 +1757,7 @@ fn crypto_gcm_ctr(expanded: &List<Int>, rounds: Int,
             carry = total >> 8;
             i = i - 1;
         }
-        let keystream = crypto_aes_encrypt_expanded(expanded,
-            rounds, sbox, &counter);
+        let keystream = crypto_aes_encrypt_expanded(expanded, rounds, sbox, &counter);
         var k = 0;
         while k < 16 && at + k < data.len() {
             out.push(data[at + k] ^ keystream[k]);
@@ -1768,19 +1767,16 @@ fn crypto_gcm_ctr(expanded: &List<Int>, rounds: Int,
     }
     return Option::Some(out);
 }
-fn crypto_gcm_tag(expanded: &List<Int>, rounds: Int,
-        sbox: &List<Int>, nonce: &List<Int>, aad: &List<Int>,
-        ciphertext: &List<Int>) -> List<Int> {
-    let h = crypto_aes_encrypt_expanded(expanded, rounds, sbox,
-        &crypto_zeros(16));
+
+fn crypto_gcm_tag(expanded: &List<Int>, rounds: Int, sbox: &List<Int>, nonce: &List<Int>, aad: &List<Int>, ciphertext: &List<Int>) -> List<Int> {
+    let h = crypto_aes_encrypt_expanded(expanded, rounds, sbox, &crypto_zeros(16));
     var j0 = crypto_slice(nonce, 0, 12);
     j0.push(0);
     j0.push(0);
     j0.push(0);
     j0.push(1);
     let s = crypto_ghash(&h, aad, ciphertext);
-    let mask = crypto_aes_encrypt_expanded(expanded, rounds,
-        sbox, &j0);
+    let mask = crypto_aes_encrypt_expanded(expanded, rounds, sbox, &j0);
     var tag: List<Int> = [];
     var i = 0;
     while i < 16 {
@@ -1789,23 +1785,20 @@ fn crypto_gcm_tag(expanded: &List<Int>, rounds: Int,
     }
     return tag;
 }
+
 // Shared GCM setup: validates the key and expands it once.
 // Returns the expanded key, or an empty list on a bad key.
-fn crypto_gcm_setup(key: &List<Int>,
-        sbox: &List<Int>) -> List<Int> {
-    if (key.len() != 16 && key.len() != 24 && key.len() != 32)
-        || !crypto_bytes_valid(key) {
+fn crypto_gcm_setup(key: &List<Int>, sbox: &List<Int>) -> List<Int> {
+    if key.len() != 16 && key.len() != 24 && key.len() != 32 || !crypto_bytes_valid(key) {
         return crypto_zeros(0);
     }
     return crypto_aes_expand_key(key, sbox);
 }
+
 // AES-GCM seal: returns ciphertext || 16-byte tag. Key 16, 24
 // or 32 bytes; nonce exactly 12 bytes.
-fn aes_gcm_encrypt(key: &List<Int>, nonce: &List<Int>,
-        plaintext: &List<Int>, aad: &List<Int>) -> Option<List<Int>> {
-    if nonce.len() != 12 || !crypto_bytes_valid(nonce)
-        || !crypto_bytes_valid(plaintext)
-        || !crypto_bytes_valid(aad) {
+fn aes_gcm_encrypt(key: &List<Int>, nonce: &List<Int>, plaintext: &List<Int>, aad: &List<Int>) -> Option<List<Int>> {
+    if nonce.len() != 12 || !crypto_bytes_valid(nonce) || !crypto_bytes_valid(plaintext) || !crypto_bytes_valid(aad) {
         return Option::None;
     }
     let sbox = crypto_aes_sbox();
@@ -1819,25 +1812,21 @@ fn aes_gcm_encrypt(key: &List<Int>, nonce: &List<Int>,
     j0.push(0);
     j0.push(0);
     j0.push(1);
-    let ciphertext = match crypto_gcm_ctr(&expanded, rounds,
-            &sbox, &j0, plaintext) {
+    let ciphertext = match crypto_gcm_ctr(&expanded, rounds, &sbox, &j0, plaintext) {
         Some(bytes) => bytes,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
-    let tag = crypto_gcm_tag(&expanded, rounds, &sbox, nonce,
-        aad, &ciphertext);
+    let tag = crypto_gcm_tag(&expanded, rounds, &sbox, nonce, aad, &ciphertext);
     return Option::Some(crypto_concat(&ciphertext, &tag));
 }
+
 // AES-GCM open: input is ciphertext || 16-byte tag. The tag is
 // verified (constant-time compare) before any plaintext is
 // produced; None on any mismatch or malformed input.
-fn aes_gcm_decrypt(key: &List<Int>, nonce: &List<Int>,
-        ciphertext_and_tag: &List<Int>,
-        aad: &List<Int>) -> Option<List<Int>> {
-    if nonce.len() != 12 || ciphertext_and_tag.len() < 16
-        || !crypto_bytes_valid(nonce)
-        || !crypto_bytes_valid(ciphertext_and_tag)
-        || !crypto_bytes_valid(aad) {
+fn aes_gcm_decrypt(key: &List<Int>, nonce: &List<Int>, ciphertext_and_tag: &List<Int>, aad: &List<Int>) -> Option<List<Int>> {
+    if nonce.len() != 12 || ciphertext_and_tag.len() < 16 || !crypto_bytes_valid(nonce) || !crypto_bytes_valid(ciphertext_and_tag) || !crypto_bytes_valid(aad) {
         return Option::None;
     }
     let sbox = crypto_aes_sbox();
@@ -1849,8 +1838,7 @@ fn aes_gcm_decrypt(key: &List<Int>, nonce: &List<Int>,
     let ct_len = ciphertext_and_tag.len() - 16;
     let ciphertext = crypto_slice(ciphertext_and_tag, 0, ct_len);
     let tag = crypto_slice(ciphertext_and_tag, ct_len, 16);
-    let expected = crypto_gcm_tag(&expanded, rounds, &sbox,
-        nonce, aad, &ciphertext);
+    let expected = crypto_gcm_tag(&expanded, rounds, &sbox, nonce, aad, &ciphertext);
     if !crypto_ct_equal(&expected, &tag) {
         return Option::None;
     }
@@ -1859,37 +1847,34 @@ fn aes_gcm_decrypt(key: &List<Int>, nonce: &List<Int>,
     j0.push(0);
     j0.push(0);
     j0.push(1);
-    return crypto_gcm_ctr(&expanded, rounds, &sbox, &j0,
-        &ciphertext);
+    return crypto_gcm_ctr(&expanded, rounds, &sbox, &j0, &ciphertext);
 }
+
 // AES-128-GCM and AES-256-GCM with the key length pinned, as
 // TLS 1.3 suites TLS_AES_128_GCM_SHA256 (0x1301) and
 // TLS_AES_256_GCM_SHA256 (0x1302) require.
-fn aes128_gcm_encrypt(key: &List<Int>, nonce: &List<Int>,
-        plaintext: &List<Int>, aad: &List<Int>) -> Option<List<Int>> {
+fn aes128_gcm_encrypt(key: &List<Int>, nonce: &List<Int>, plaintext: &List<Int>, aad: &List<Int>) -> Option<List<Int>> {
     if key.len() != 16 {
         return Option::None;
     }
     return aes_gcm_encrypt(key, nonce, plaintext, aad);
 }
-fn aes128_gcm_decrypt(key: &List<Int>, nonce: &List<Int>,
-        ciphertext_and_tag: &List<Int>,
-        aad: &List<Int>) -> Option<List<Int>> {
+
+fn aes128_gcm_decrypt(key: &List<Int>, nonce: &List<Int>, ciphertext_and_tag: &List<Int>, aad: &List<Int>) -> Option<List<Int>> {
     if key.len() != 16 {
         return Option::None;
     }
     return aes_gcm_decrypt(key, nonce, ciphertext_and_tag, aad);
 }
-fn aes256_gcm_encrypt(key: &List<Int>, nonce: &List<Int>,
-        plaintext: &List<Int>, aad: &List<Int>) -> Option<List<Int>> {
+
+fn aes256_gcm_encrypt(key: &List<Int>, nonce: &List<Int>, plaintext: &List<Int>, aad: &List<Int>) -> Option<List<Int>> {
     if key.len() != 32 {
         return Option::None;
     }
     return aes_gcm_encrypt(key, nonce, plaintext, aad);
 }
-fn aes256_gcm_decrypt(key: &List<Int>, nonce: &List<Int>,
-        ciphertext_and_tag: &List<Int>,
-        aad: &List<Int>) -> Option<List<Int>> {
+
+fn aes256_gcm_decrypt(key: &List<Int>, nonce: &List<Int>, ciphertext_and_tag: &List<Int>, aad: &List<Int>) -> Option<List<Int>> {
     if key.len() != 32 {
         return Option::None;
     }
@@ -1912,8 +1897,7 @@ fn aes256_gcm_decrypt(key: &List<Int>, nonce: &List<Int>,
 // so a TLS server built on this must not be exposed to
 // timing-attack adversaries without that stated limit.
 
-fn crypto_rsa_pss_encode(modulus: &List<Int>,
-        message: &List<Int>, salt: &List<Int>) -> Option<List<Int>> {
+fn crypto_rsa_pss_encode(modulus: &List<Int>, message: &List<Int>, salt: &List<Int>) -> Option<List<Int>> {
     let mod_bits = crypto_bn_bit_len(modulus);
     if mod_bits < 2048 {
         return Option::None;
@@ -1943,21 +1927,22 @@ fn crypto_rsa_pss_encode(modulus: &List<Int>,
     }
     let unused_bits = 8 * em_len - (mod_bits - 1);
     if unused_bits > 0 {
-        masked_db[0] = masked_db[0] & (255 >> unused_bits);
+        masked_db[0] = masked_db[0] & 255 >> unused_bits;
     }
     var em = crypto_concat(&masked_db, &hash);
     em.push(188);
     return Option::Some(em);
 }
+
 // RSASSA-PSS-SIGN with SHA-256 / MGF1-SHA256 and the given
 // salt, using the private exponent directly. modulus and
 // private_exponent are bignums (little-endian 16-bit limbs).
-fn rsa_pss_sha256_sign(modulus: &List<Int>,
-        private_exponent: &List<Int>, message: &List<Int>,
-        salt: &List<Int>) -> Option<List<Int>> {
+fn rsa_pss_sha256_sign(modulus: &List<Int>, private_exponent: &List<Int>, message: &List<Int>, salt: &List<Int>) -> Option<List<Int>> {
     let em = match crypto_rsa_pss_encode(modulus, message, salt) {
         Some(bytes) => bytes,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
     let m = crypto_bn_from_bytes_be(&em);
     if crypto_bn_cmp(&m, modulus) >= 0 {
@@ -1967,6 +1952,7 @@ fn rsa_pss_sha256_sign(modulus: &List<Int>,
     let k = (crypto_bn_bit_len(modulus) + 7) / 8;
     return crypto_bn_to_bytes_be(&s, k);
 }
+
 // The same signature via the CRT parameters (p, q, dP, dQ,
 // qInv as in a PKCS#1 private key): two half-size
 // exponentiations and Garner recombination, roughly four
@@ -1976,14 +1962,12 @@ fn rsa_pss_sha256_sign(modulus: &List<Int>,
 // wrong-but-plausible signature (the classic Bellcore fault
 // would also leak the factorization; verification here is
 // the standard countermeasure).
-fn rsa_pss_sha256_sign_crt(modulus: &List<Int>,
-        public_exponent: &List<Int>, p: &List<Int>,
-        q: &List<Int>, dp: &List<Int>, dq: &List<Int>,
-        qinv: &List<Int>, message: &List<Int>,
-        salt: &List<Int>) -> Option<List<Int>> {
+fn rsa_pss_sha256_sign_crt(modulus: &List<Int>, public_exponent: &List<Int>, p: &List<Int>, q: &List<Int>, dp: &List<Int>, dq: &List<Int>, qinv: &List<Int>, message: &List<Int>, salt: &List<Int>) -> Option<List<Int>> {
     let em = match crypto_rsa_pss_encode(modulus, message, salt) {
         Some(bytes) => bytes,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
     let m = crypto_bn_from_bytes_be(&em);
     if crypto_bn_cmp(&m, modulus) >= 0 {
@@ -2006,25 +1990,24 @@ fn rsa_pss_sha256_sign_crt(modulus: &List<Int>,
 
 struct EcdsaSignature {
     r: List<Int>,
-    s: List<Int>
+    s: List<Int>,
 }
+
 // RFC 6979 section 3.2 nonce generation with HMAC-SHA256 for
 // P-256: qlen = 256, rolen = 32. `attempt` re-keys the DRBG
 // the way step h.3 prescribes when a candidate is rejected,
 // so the caller can retry deterministically.
-fn crypto_rfc6979_k(private_key: &List<Int>,
-        digest: &List<Int>, attempt: Int) -> List<Int> {
+fn crypto_rfc6979_k(private_key: &List<Int>, digest: &List<Int>, attempt: Int) -> List<Int> {
     let n = crypto_p256_n();
     let x = match crypto_bn_to_bytes_be(private_key, 32) {
         Some(bytes) => bytes,
-        None => crypto_zeros(32)
+        None => crypto_zeros(32),
     };
     // bits2octets(h1): reduce the digest modulo n.
-    let reduced = crypto_bn_mod(
-        &crypto_bn_from_bytes_be(digest), &n);
+    let reduced = crypto_bn_mod(&crypto_bn_from_bytes_be(digest), &n);
     let h1 = match crypto_bn_to_bytes_be(&reduced, 32) {
         Some(bytes) => bytes,
-        None => crypto_zeros(32)
+        None => crypto_zeros(32),
     };
     var v = crypto_zeros(32);
     var i = 0;
@@ -2055,8 +2038,7 @@ fn crypto_rfc6979_k(private_key: &List<Int>,
         let k_text = crypto_string_of(&k_state);
         v = hmac_sha256_digest(&k_text, &v_text);
         candidate = crypto_bn_from_bytes_be(&v);
-        if !crypto_bn_is_zero(&candidate)
-            && crypto_bn_cmp(&candidate, &n) < 0 {
+        if !crypto_bn_is_zero(&candidate) && crypto_bn_cmp(&candidate, &n) < 0 {
             if skipped >= attempt {
                 searching = false;
             } else {
@@ -2081,14 +2063,13 @@ fn crypto_rfc6979_k(private_key: &List<Int>,
     }
     return candidate;
 }
+
 // ECDSA signing over P-256 with SHA-256 and an RFC 6979
 // deterministic nonce. The signature is normalized to low-s.
 // None when the private key is outside [1, n - 1].
-fn ecdsa_p256_sha256_sign(private_key: &List<Int>,
-        message: &List<Int>) -> Option<EcdsaSignature> {
+fn ecdsa_p256_sha256_sign(private_key: &List<Int>, message: &List<Int>) -> Option<EcdsaSignature> {
     let n = crypto_p256_n();
-    if crypto_bn_is_zero(private_key)
-        || crypto_bn_cmp(private_key, &n) >= 0 {
+    if crypto_bn_is_zero(private_key) || crypto_bn_cmp(private_key, &n) >= 0 {
         return Option::None;
     }
     let digest = crypto_sha256_bytes(message);
@@ -2102,8 +2083,7 @@ fn ecdsa_p256_sha256_sign(private_key: &List<Int>,
         if !crypto_p256_is_infinity(&point) {
             let z_inv = crypto_bn_modinv_prime(&point.z, &p);
             let z_inv_sq = crypto_bn_modmul(&z_inv, &z_inv, &p);
-            let affine_x = crypto_bn_modmul(&point.x, &z_inv_sq,
-                &p);
+            let affine_x = crypto_bn_modmul(&point.x, &z_inv_sq, &p);
             let r = crypto_bn_mod(&affine_x, &n);
             if !crypto_bn_is_zero(&r) {
                 let k_inv = crypto_bn_modinv_prime(&k, &n);
@@ -2116,10 +2096,7 @@ fn ecdsa_p256_sha256_sign(private_key: &List<Int>,
                     if crypto_bn_cmp(&s, &half) > 0 {
                         s = crypto_bn_sub(&n, &s);
                     }
-                    return Option::Some(EcdsaSignature {
-                        r: r,
-                        s: s
-                    });
+                    return Option::Some(EcdsaSignature { r: r, s: s });
                 }
             }
         }
@@ -2138,8 +2115,8 @@ fn crypto_sha384_bytes(data: &List<Int>) -> List<Int> {
     let text = crypto_string_of(data);
     return sha384_digest(&text);
 }
-fn crypto_hkdf_extract384(salt: &List<Int>,
-        ikm: &List<Int>) -> List<Int> {
+
+fn crypto_hkdf_extract384(salt: &List<Int>, ikm: &List<Int>) -> List<Int> {
     var effective = crypto_slice(salt, 0, salt.len());
     if effective.len() == 0 {
         effective = crypto_zeros(48);
@@ -2148,8 +2125,8 @@ fn crypto_hkdf_extract384(salt: &List<Int>,
     let ikm_text = crypto_string_of(ikm);
     return hmac_sha384_digest(&salt_text, &ikm_text);
 }
-fn crypto_hkdf_expand384(prk: &List<Int>, info: &List<Int>,
-        length: Int) -> Option<List<Int>> {
+
+fn crypto_hkdf_expand384(prk: &List<Int>, info: &List<Int>, length: Int) -> Option<List<Int>> {
     if prk.len() != 48 || length < 1 || length > 12240 {
         return Option::None;
     }
@@ -2182,16 +2159,14 @@ fn crypto_hkdf_expand384(prk: &List<Int>, info: &List<Int>,
 // only: the PSS and ECDSA paths above are untouched.
 
 // EM = 0x00 || 0x01 || PS(0xFF..) || 0x00 || DigestInfo(SHA-256)
-fn crypto_rsa_pkcs1_sha256_encode(modulus: &List<Int>,
-        message: &List<Int>) -> Option<List<Int>> {
+fn crypto_rsa_pkcs1_sha256_encode(modulus: &List<Int>, message: &List<Int>) -> Option<List<Int>> {
     let mod_bits = crypto_bn_bit_len(modulus);
     if mod_bits < 2048 {
         return Option::None;
     }
     let k = (mod_bits + 7) / 8;
     let prefix_hex = "3031300d060960864801650304020105000420";
-    let tail = crypto_concat(&crypto_const_hex(&prefix_hex),
-        &crypto_sha256_bytes(message));
+    let tail = crypto_concat(&crypto_const_hex(&prefix_hex), &crypto_sha256_bytes(message));
     if k < tail.len() + 11 {
         return Option::None;
     }
@@ -2205,14 +2180,13 @@ fn crypto_rsa_pkcs1_sha256_encode(modulus: &List<Int>,
     em = crypto_concat(&em, &tail);
     return Option::Some(em);
 }
-fn rsa_pkcs1_sha256_sign_crt(modulus: &List<Int>,
-        public_exponent: &List<Int>, p: &List<Int>,
-        q: &List<Int>, dp: &List<Int>, dq: &List<Int>,
-        qinv: &List<Int>, message: &List<Int>) -> Option<List<Int>> {
-    let em = match crypto_rsa_pkcs1_sha256_encode(modulus,
-            message) {
+
+fn rsa_pkcs1_sha256_sign_crt(modulus: &List<Int>, public_exponent: &List<Int>, p: &List<Int>, q: &List<Int>, dp: &List<Int>, dq: &List<Int>, qinv: &List<Int>, message: &List<Int>) -> Option<List<Int>> {
+    let em = match crypto_rsa_pkcs1_sha256_encode(modulus, message) {
         Some(bytes) => bytes,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
     let m = crypto_bn_from_bytes_be(&em);
     if crypto_bn_cmp(&m, modulus) >= 0 {
@@ -2231,6 +2205,7 @@ fn rsa_pkcs1_sha256_sign_crt(modulus: &List<Int>,
     let k = (crypto_bn_bit_len(modulus) + 7) / 8;
     return crypto_bn_to_bytes_be(&s, k);
 }
+
 // Affine form (z = 1), or the point at infinity unchanged.
 fn crypto_p256_affine(point: &P256Point) -> P256Point {
     if crypto_p256_is_infinity(point) {
@@ -2240,12 +2215,9 @@ fn crypto_p256_affine(point: &P256Point) -> P256Point {
     let z_inv = crypto_bn_modinv_prime(&point.z, &p);
     let z_inv_sq = crypto_bn_modmul(&z_inv, &z_inv, &p);
     let z_inv_cu = crypto_bn_modmul(&z_inv_sq, &z_inv, &p);
-    return P256Point {
-        x: crypto_bn_modmul(&point.x, &z_inv_sq, &p),
-        y: crypto_bn_modmul(&point.y, &z_inv_cu, &p),
-        z: crypto_bn_one()
-    };
+    return P256Point { x: crypto_bn_modmul(&point.x, &z_inv_sq, &p), y: crypto_bn_modmul(&point.y, &z_inv_cu, &p), z: crypto_bn_one() };
 }
+
 // Private scalar from 32 random bytes; None outside [1, n-1]
 // so the caller resamples instead of reducing (no modulo bias
 // discussion needed: rejection is exact).
@@ -2254,62 +2226,1430 @@ fn p256_private_from_bytes(bytes: &List<Int>) -> Option<List<Int>> {
         return Option::None;
     }
     let scalar = crypto_bn_from_bytes_be(bytes);
-    if crypto_bn_is_zero(&scalar)
-        || crypto_bn_cmp(&scalar, &crypto_p256_n()) >= 0 {
+    if crypto_bn_is_zero(&scalar) || crypto_bn_cmp(&scalar, &crypto_p256_n()) >= 0 {
         return Option::None;
     }
     return Option::Some(scalar);
 }
+
 // Uncompressed point 0x04 || X || Y (65 bytes), the form TLS
 // ECDHE secp256r1 key exchange carries.
 fn p256_public_key(private_key: &List<Int>) -> Option<List<Int>> {
-    if crypto_bn_is_zero(private_key)
-        || crypto_bn_cmp(private_key, &crypto_p256_n()) >= 0 {
+    if crypto_bn_is_zero(private_key) || crypto_bn_cmp(private_key, &crypto_p256_n()) >= 0 {
         return Option::None;
     }
     let generator = crypto_p256_generator();
-    let point = crypto_p256_affine(
-        &crypto_p256_scalar_mul(private_key, &generator));
+    let point = crypto_p256_affine(&crypto_p256_scalar_mul(private_key, &generator));
     if crypto_p256_is_infinity(&point) {
         return Option::None;
     }
     let x = match crypto_bn_to_bytes_be(&point.x, 32) {
         Some(bytes) => bytes,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
     let y = match crypto_bn_to_bytes_be(&point.y, 32) {
         Some(bytes) => bytes,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
     var out: List<Int> = [4];
     out = crypto_concat(&out, &x);
     out = crypto_concat(&out, &y);
     return Option::Some(out);
 }
+
 // ECDH shared secret: the 32-byte big-endian x coordinate.
 // The peer point must be uncompressed, on the curve, and not
 // produce infinity (invalid-curve defence; cofactor is 1).
-fn p256_shared(private_key: &List<Int>,
-        peer_public: &List<Int>) -> Option<List<Int>> {
+fn p256_shared(private_key: &List<Int>, peer_public: &List<Int>) -> Option<List<Int>> {
     if peer_public.len() != 65 || peer_public[0] != 4 {
         return Option::None;
     }
-    if crypto_bn_is_zero(private_key)
-        || crypto_bn_cmp(private_key, &crypto_p256_n()) >= 0 {
+    if crypto_bn_is_zero(private_key) || crypto_bn_cmp(private_key, &crypto_p256_n()) >= 0 {
         return Option::None;
     }
-    let qx = crypto_bn_from_bytes_be(
-        &crypto_slice(peer_public, 1, 32));
-    let qy = crypto_bn_from_bytes_be(
-        &crypto_slice(peer_public, 33, 32));
+    let qx = crypto_bn_from_bytes_be(&crypto_slice(peer_public, 1, 32));
+    let qy = crypto_bn_from_bytes_be(&crypto_slice(peer_public, 33, 32));
     if !p256_point_on_curve(&qx, &qy) {
         return Option::None;
     }
     let peer = P256Point { x: qx, y: qy, z: crypto_bn_one() };
-    let point = crypto_p256_affine(
-        &crypto_p256_scalar_mul(private_key, &peer));
+    let point = crypto_p256_affine(&crypto_p256_scalar_mul(private_key, &peer));
     if crypto_p256_is_infinity(&point) {
         return Option::None;
     }
     return crypto_bn_to_bytes_be(&point.x, 32);
+}
+
+// ---------- Ed25519 (RFC 8032) ----------
+// Closure-security addition. Twisted Edwards curve
+// -x^2 + y^2 = 1 + d x^2 y^2 over the same field as X25519
+// (p = 2^255 - 19), extended coordinates (Hisil et al.) so a
+// point addition needs no inversion. Verification is the
+// cofactorless RFC 8032 equation [S]B = R + [k]A with three
+// strictness rules on top: S must be below the group order L,
+// both encoded points must decode canonically (y < p, x
+// recovered and on-curve), and small-order A or R (order
+// dividing 8, which includes the identity) is rejected --
+// the same acceptance set libsodium's default verifier uses
+// for the cases that matter here; ZIP-215's more permissive
+// encodings (non-canonical y, cofactored equation) are NOT
+// accepted, deliberately. Scalar multiplication is
+// double-and-add and variable-time, like the ECDSA path
+// above; see the side-channel note in the file header.
+
+struct EdPoint {
+    x: List<Int>,
+    y: List<Int>,
+    z: List<Int>,
+    t: List<Int>,
+}
+
+fn crypto_ed_d() -> List<Int> {
+    // d = -121665 / 121666 mod p
+    //   = 0x52036cee2b6ffe738cc740797779e89800700a4d4141d8ab
+    //     75eb4dca135978a3 (RFC 8032 section 5.1), 16-bit limbs.
+    // Hardcoded: deriving it needs a field inversion, and this
+    // is read on every point addition.
+    return [30883, 4953, 19914, 30187, 55467, 16705, 2637, 112, 59544, 30585, 16505, 36039, 65139, 11119, 27886, 20995];
+}
+
+fn crypto_ed_sqrt_m1() -> List<Int> {
+    // 2^((p-1)/4) mod p, the square root of -1
+    //   = 0x2b8324804fc1df0b2b4d00993dfbd7a72f431806ad2fe478
+    //     c4ee1b274a0ea0b0 (RFC 8032 section 5.1).
+    return [41136, 18958, 6951, 50414, 58488, 44335, 6150, 12099, 55207, 15867, 153, 11085, 57099, 20417, 9344, 11139];
+}
+
+fn crypto_fe_pow_p58(x: &List<Int>) -> List<Int> {
+    // x^((p-5)/8); (p-5)/8 = 2^252 - 3: bits 251..2 set,
+    // low bits 01.
+    var result = crypto_fe_one();
+    var bit = 251;
+    while bit >= 0 {
+        result = crypto_fe_mul(&result, &result);
+        var set = 1;
+        if bit < 2 {
+            set = 1 >> bit & 1;
+        }
+        if set == 1 {
+            result = crypto_fe_mul(&result, x);
+        }
+        bit = bit - 1;
+    }
+    return result;
+}
+
+fn crypto_ed_identity() -> EdPoint {
+    return EdPoint { x: crypto_fe_zero(), y: crypto_fe_one(), z: crypto_fe_one(), t: crypto_fe_zero() };
+}
+
+fn crypto_ed_add(p: &EdPoint, q: &EdPoint) -> EdPoint {
+    let d = crypto_ed_d();
+    let a = crypto_fe_mul(&crypto_fe_sub(&p.y, &p.x), &crypto_fe_sub(&q.y, &q.x));
+    let b = crypto_fe_mul(&crypto_fe_add(&p.y, &p.x), &crypto_fe_add(&q.y, &q.x));
+    let c = crypto_fe_mul_small(&crypto_fe_mul(&crypto_fe_mul(&d, &p.t), &q.t), 2);
+    let dd = crypto_fe_mul_small(&crypto_fe_mul(&p.z, &q.z), 2);
+    let e = crypto_fe_sub(&b, &a);
+    let f = crypto_fe_sub(&dd, &c);
+    let g = crypto_fe_add(&dd, &c);
+    let h = crypto_fe_add(&b, &a);
+    return EdPoint { x: crypto_fe_mul(&e, &f), y: crypto_fe_mul(&g, &h), t: crypto_fe_mul(&e, &h), z: crypto_fe_mul(&f, &g) };
+}
+
+fn crypto_ed_scalar_mul(scalar: &List<Int>, point: &EdPoint) -> EdPoint {
+    // Scalar is 32 little-endian bytes.
+    var result = crypto_ed_identity();
+    var addend = EdPoint { x: crypto_slice(&point.x, 0, 16), y: crypto_slice(&point.y, 0, 16), z: crypto_slice(&point.z, 0, 16), t: crypto_slice(&point.t, 0, 16) };
+    var bit = 0;
+    while bit < 256 {
+        if (scalar[bit / 8] >> bit % 8 & 1) == 1 {
+            result = crypto_ed_add(&result, &addend);
+        }
+        addend = crypto_ed_add(&addend, &addend);
+        bit = bit + 1;
+    }
+    return result;
+}
+
+fn crypto_ed_encode(point: &EdPoint) -> List<Int> {
+    let z_inv = crypto_fe_invert(&point.z);
+    let x = crypto_fe_mul(&point.x, &z_inv);
+    let y = crypto_fe_mul(&point.y, &z_inv);
+    var out = crypto_fe_to_bytes(&y);
+    if (x[0] & 1) == 1 {
+        out[31] = out[31] | 128;
+    }
+    return out;
+}
+
+fn crypto_ed_decode(bytes: &List<Int>) -> Option<EdPoint> {
+    if bytes.len() != 32 || !crypto_bytes_valid(bytes) {
+        return Option::None;
+    }
+    let sign = bytes[31] >> 7 & 1;
+    var y_bytes = crypto_slice(bytes, 0, 32);
+    y_bytes[31] = y_bytes[31] & 127;
+    let y = crypto_fe_from_bytes(&y_bytes);
+    // Canonical encoding only: the masked y must be below p,
+    // i.e. re-encoding the reduced value reproduces the input.
+    if !crypto_ct_equal(&crypto_fe_to_bytes(&y), &y_bytes) {
+        return Option::None;
+    }
+    let d = crypto_ed_d();
+    let y2 = crypto_fe_mul(&y, &y);
+    let u = crypto_fe_sub(&y2, &crypto_fe_one());
+    let v = crypto_fe_add(&crypto_fe_mul(&d, &y2), &crypto_fe_one());
+    // x = sqrt(u/v) via the p = 5 (mod 8) formula:
+    // x = u v^3 (u v^7)^((p-5)/8).
+    let v2 = crypto_fe_mul(&v, &v);
+    let v3 = crypto_fe_mul(&v2, &v);
+    let v7 = crypto_fe_mul(&crypto_fe_mul(&v3, &v3), &v);
+    var x = crypto_fe_mul(&crypto_fe_mul(&u, &v3), &crypto_fe_pow_p58(&crypto_fe_mul(&u, &v7)));
+    let vx2 = crypto_fe_mul(&v, &crypto_fe_mul(&x, &x));
+    if crypto_ct_equal(&crypto_fe_to_bytes(&vx2), &crypto_fe_to_bytes(&u)) {
+        // Square root found directly.
+    } else {
+        let neg_u = crypto_fe_sub(&crypto_fe_zero(), &u);
+        if crypto_ct_equal(&crypto_fe_to_bytes(&vx2), &crypto_fe_to_bytes(&neg_u)) {
+            x = crypto_fe_mul(&x, &crypto_ed_sqrt_m1());
+        } else {
+            return Option::None;
+        }
+    }
+    if crypto_is_all_zero(&crypto_fe_to_bytes(&x)) && sign == 1 {
+        // RFC 8032: x = 0 with the sign bit set is invalid.
+        return Option::None;
+    }
+    if (x[0] & 1) != sign {
+        x = crypto_fe_sub(&crypto_fe_zero(), &x);
+    }
+    let t = crypto_fe_mul(&x, &y);
+    return Option::Some(EdPoint { x: x, y: y, z: crypto_fe_one(), t: t });
+}
+
+fn crypto_ed_base() -> EdPoint {
+    // Encoded base point: 0x58 followed by 31 bytes of 0x66.
+    var encoded = crypto_zeros(32);
+    encoded[0] = 88;
+    var i = 1;
+    while i < 32 {
+        encoded[i] = 102;
+        i = i + 1;
+    }
+    return match crypto_ed_decode(&encoded) {
+        Some(point) => point,
+        None => crypto_ed_identity(),
+    };
+}
+
+fn crypto_ed_is_small_order(point: &EdPoint) -> Bool {
+    var p = EdPoint { x: crypto_slice(&point.x, 0, 16), y: crypto_slice(&point.y, 0, 16), z: crypto_slice(&point.z, 0, 16), t: crypto_slice(&point.t, 0, 16) };
+    var i = 0;
+    while i < 3 {
+        p = crypto_ed_add(&p, &p);
+        i = i + 1;
+    }
+    let identity = crypto_ed_encode(&crypto_ed_identity());
+    return crypto_ct_equal(&crypto_ed_encode(&p), &identity);
+}
+
+fn crypto_ed_order() -> List<Int> {
+    // L = 2^252 + 27742317777372353535851937790883648493,
+    // as a bignum from its big-endian bytes.
+    return crypto_bn_from_bytes_be(&crypto_const_hex(&"1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed"));
+}
+
+fn crypto_ed_scalar_reduce(bytes64: &List<Int>) -> List<Int> {
+    // 64 little-endian bytes mod L, returned as 32
+    // little-endian bytes.
+    var be: List<Int> = [];
+    var i = 63;
+    while i >= 0 {
+        be.push(bytes64[i]);
+        i = i - 1;
+    }
+    let reduced = crypto_bn_mod(&crypto_bn_from_bytes_be(&be), &crypto_ed_order());
+    let out_be = match crypto_bn_to_bytes_be(&reduced, 32) {
+        Some(bytes) => bytes,
+        None => crypto_zeros(32),
+    };
+    var out: List<Int> = [];
+    i = 31;
+    while i >= 0 {
+        out.push(out_be[i]);
+        i = i - 1;
+    }
+    return out;
+}
+
+fn crypto_ed_hash512(parts: &List<Int>) -> List<Int> {
+    return sha512_digest(&crypto_string_of(parts));
+}
+
+// Public key (32 bytes) for a 32-byte Ed25519 seed.
+fn ed25519_public_key(seed: &List<Int>) -> Option<List<Int>> {
+    if seed.len() != 32 || !crypto_bytes_valid(seed) {
+        return Option::None;
+    }
+    let hashed = crypto_ed_hash512(seed);
+    var a = crypto_slice(&hashed, 0, 32);
+    a[0] = a[0] & 248;
+    a[31] = a[31] & 127 | 64;
+    return Option::Some(crypto_ed_encode(&crypto_ed_scalar_mul(&a, &crypto_ed_base())));
+}
+
+// RFC 8032 signature (64 bytes: R || S) of message under the
+// 32-byte seed. Deterministic: the same seed and message
+// always produce the same signature.
+fn ed25519_sign(seed: &List<Int>, message: &List<Int>) -> Option<List<Int>> {
+    if seed.len() != 32 || !crypto_bytes_valid(seed) || !crypto_bytes_valid(message) {
+        return Option::None;
+    }
+    let hashed = crypto_ed_hash512(seed);
+    var a = crypto_slice(&hashed, 0, 32);
+    a[0] = a[0] & 248;
+    a[31] = a[31] & 127 | 64;
+    let prefix = crypto_slice(&hashed, 32, 32);
+    let public_key = crypto_ed_encode(&crypto_ed_scalar_mul(&a, &crypto_ed_base()));
+    let r = crypto_ed_scalar_reduce(&crypto_ed_hash512(&crypto_concat(&prefix, message)));
+    let r_point = crypto_ed_encode(&crypto_ed_scalar_mul(&r, &crypto_ed_base()));
+    let k = crypto_ed_scalar_reduce(&crypto_ed_hash512(&crypto_concat(&crypto_concat(&r_point, &public_key), message)));
+    // S = (r + k * a) mod L, in bignum arithmetic.
+    var a_be: List<Int> = [];
+    var i = 31;
+    while i >= 0 {
+        a_be.push(a[i]);
+        i = i - 1;
+    }
+    var r_be: List<Int> = [];
+    i = 31;
+    while i >= 0 {
+        r_be.push(r[i]);
+        i = i - 1;
+    }
+    var k_be: List<Int> = [];
+    i = 31;
+    while i >= 0 {
+        k_be.push(k[i]);
+        i = i - 1;
+    }
+    let order = crypto_ed_order();
+    let s_bn = crypto_bn_modadd(&crypto_bn_from_bytes_be(&r_be), &crypto_bn_modmul(&crypto_bn_from_bytes_be(&k_be), &crypto_bn_from_bytes_be(&a_be), &order), &order);
+    let s_be = match crypto_bn_to_bytes_be(&s_bn, 32) {
+        Some(bytes) => bytes,
+        None => {
+            return Option::None;
+        },
+    };
+    var out = crypto_slice(&r_point, 0, 32);
+    i = 31;
+    while i >= 0 {
+        out.push(s_be[i]);
+        i = i - 1;
+    }
+    return Option::Some(out);
+}
+
+// Strict RFC 8032 verification (see the section header for
+// the acceptance rules). False on any malformed input or
+// mismatch; there is no partial-credit path.
+fn ed25519_verify(public_key: &List<Int>, message: &List<Int>, signature: &List<Int>) -> Bool {
+    if public_key.len() != 32 || signature.len() != 64 || !crypto_bytes_valid(public_key) || !crypto_bytes_valid(message) || !crypto_bytes_valid(signature) {
+        return false;
+    }
+    let a_point = match crypto_ed_decode(public_key) {
+        Some(point) => point,
+        None => {
+            return false;
+        },
+    };
+    let r_bytes = crypto_slice(signature, 0, 32);
+    let r_point = match crypto_ed_decode(&r_bytes) {
+        Some(point) => point,
+        None => {
+            return false;
+        },
+    };
+    if crypto_ed_is_small_order(&a_point) || crypto_ed_is_small_order(&r_point) {
+        return false;
+    }
+    let s_bytes = crypto_slice(signature, 32, 32);
+    var s_be: List<Int> = [];
+    var i = 31;
+    while i >= 0 {
+        s_be.push(s_bytes[i]);
+        i = i - 1;
+    }
+    if crypto_bn_cmp(&crypto_bn_from_bytes_be(&s_be), &crypto_ed_order()) >= 0 {
+        return false;
+    }
+    let k = crypto_ed_scalar_reduce(&crypto_ed_hash512(&crypto_concat(&crypto_concat(&r_bytes, public_key), message)));
+    let left = crypto_ed_encode(&crypto_ed_scalar_mul(&s_bytes, &crypto_ed_base()));
+    let right = crypto_ed_encode(&crypto_ed_add(&r_point, &crypto_ed_scalar_mul(&k, &a_point)));
+    return crypto_ct_equal(&left, &right);
+}
+
+// ---------- XChaCha20-Poly1305 (draft-arciszewski-xchacha) ----------
+// 24-byte nonce form: HChaCha20 derives the subkey from the
+// key and the first 16 nonce bytes; the remaining 8 bytes
+// become the ChaCha20-Poly1305 nonce behind four zero bytes.
+// The extended nonce is what makes random-nonce sealing safe
+// without a counter, so the sealed-box helpers in
+// std/security.yev use this form.
+fn crypto_hchacha20(key: &List<Int>, nonce16: &List<Int>) -> Option<List<Int>> {
+    if key.len() != 32 || nonce16.len() != 16 || !crypto_bytes_valid(key) || !crypto_bytes_valid(nonce16) {
+        return Option::None;
+    }
+    var state: List<Int> = [];
+    let constants = crypto_bytes_of(&"expand 32-byte k");
+    var i = 0;
+    while i < 4 {
+        state.push(crypto_load32le(&constants, i * 4));
+        i = i + 1;
+    }
+    i = 0;
+    while i < 8 {
+        state.push(crypto_load32le(key, i * 4));
+        i = i + 1;
+    }
+    i = 0;
+    while i < 4 {
+        state.push(crypto_load32le(nonce16, i * 4));
+        i = i + 1;
+    }
+    var round = 0;
+    while round < 10 {
+        crypto_quarter_round(&mut state, 0, 4, 8, 12);
+        crypto_quarter_round(&mut state, 1, 5, 9, 13);
+        crypto_quarter_round(&mut state, 2, 6, 10, 14);
+        crypto_quarter_round(&mut state, 3, 7, 11, 15);
+        crypto_quarter_round(&mut state, 0, 5, 10, 15);
+        crypto_quarter_round(&mut state, 1, 6, 11, 12);
+        crypto_quarter_round(&mut state, 2, 7, 8, 13);
+        crypto_quarter_round(&mut state, 3, 4, 9, 14);
+        round = round + 1;
+    }
+    var out: List<Int> = [];
+    let words: List<Int> = [0, 1, 2, 3, 12, 13, 14, 15];
+    i = 0;
+    while i < 8 {
+        let word = state[words[i]];
+        out.push(word & 255);
+        out.push(word >> 8 & 255);
+        out.push(word >> 16 & 255);
+        out.push(word >> 24 & 255);
+        i = i + 1;
+    }
+    return Option::Some(out);
+}
+
+fn xchacha20_poly1305_encrypt(key: &List<Int>, nonce: &List<Int>, plaintext: &List<Int>, aad: &List<Int>) -> Option<List<Int>> {
+    if nonce.len() != 24 || !crypto_bytes_valid(nonce) {
+        return Option::None;
+    }
+    let subkey = match crypto_hchacha20(key, &crypto_slice(nonce, 0, 16)) {
+        Some(bytes) => bytes,
+        None => {
+            return Option::None;
+        },
+    };
+    var inner_nonce = crypto_zeros(4);
+    var i = 16;
+    while i < 24 {
+        inner_nonce.push(nonce[i]);
+        i = i + 1;
+    }
+    return chacha20_poly1305_encrypt(&subkey, &inner_nonce, plaintext, aad);
+}
+
+fn xchacha20_poly1305_decrypt(key: &List<Int>, nonce: &List<Int>, ciphertext_and_tag: &List<Int>, aad: &List<Int>) -> Option<List<Int>> {
+    if nonce.len() != 24 || !crypto_bytes_valid(nonce) {
+        return Option::None;
+    }
+    let subkey = match crypto_hchacha20(key, &crypto_slice(nonce, 0, 16)) {
+        Some(bytes) => bytes,
+        None => {
+            return Option::None;
+        },
+    };
+    var inner_nonce = crypto_zeros(4);
+    var i = 16;
+    while i < 24 {
+        inner_nonce.push(nonce[i]);
+        i = i + 1;
+    }
+    return chacha20_poly1305_decrypt(&subkey, &inner_nonce, ciphertext_and_tag, aad);
+}
+
+// ---------- SHA-384/512 signature schemes (stage 2) ----------
+//
+// Generic-hash mirrors of the SHA-256 paths above, for
+// certificate chains and TLS signature schemes signed with
+// SHA-384 or SHA-512 (hash_id is 256, 384 or 512; anything
+// else is refused). RSA PKCS#1 v1.5 and RSA-PSS verify and
+// CRT sign, ECDSA P-256 verify (digest truncated to the
+// leftmost 256 bits per FIPS 186-4). Additions only: the
+// SHA-256 entry points above are untouched.
+
+fn crypto_sha512_bytes(data: &List<Int>) -> List<Int> {
+    let text = crypto_string_of(data);
+    return sha512_digest(&text);
+}
+
+fn crypto_hash_bytes(hash_id: Int, data: &List<Int>) -> List<Int> {
+    if hash_id == 256 {
+        return crypto_sha256_bytes(data);
+    }
+    if hash_id == 384 {
+        return crypto_sha384_bytes(data);
+    }
+    if hash_id == 512 {
+        return crypto_sha512_bytes(data);
+    }
+    return [];
+}
+
+fn crypto_hash_len(hash_id: Int) -> Int {
+    if hash_id == 256 {
+        return 32;
+    }
+    if hash_id == 384 {
+        return 48;
+    }
+    if hash_id == 512 {
+        return 64;
+    }
+    return 0;
+}
+
+fn crypto_mgf1_hash(hash_id: Int, seed: &List<Int>, length: Int) -> List<Int> {
+    var out: List<Int> = [];
+    var counter = 0;
+    while out.len() < length {
+        var input = crypto_slice(seed, 0, seed.len());
+        input.push(counter >> 24 & 255);
+        input.push(counter >> 16 & 255);
+        input.push(counter >> 8 & 255);
+        input.push(counter & 255);
+        let digest = crypto_hash_bytes(hash_id, &input);
+        var i = 0;
+        while i < digest.len() && out.len() < length {
+            out.push(digest[i]);
+            i = i + 1;
+        }
+        counter = counter + 1;
+    }
+    return out;
+}
+
+fn rsa_pkcs1_verify_hash(modulus: &List<Int>, exponent: &List<Int>, message: &List<Int>, signature: &List<Int>, hash_id: Int) -> Bool {
+    let hash_len = crypto_hash_len(hash_id);
+    if hash_len == 0 {
+        return false;
+    }
+    let mod_bits = crypto_bn_bit_len(modulus);
+    if mod_bits < 2048 {
+        return false;
+    }
+    let k = (mod_bits + 7) / 8;
+    if signature.len() != k {
+        return false;
+    }
+    let sig_int = crypto_bn_from_bytes_be(signature);
+    if crypto_bn_cmp(&sig_int, modulus) >= 0 {
+        return false;
+    }
+    let em = match crypto_bn_to_bytes_be(&crypto_bn_modexp(&sig_int, exponent, modulus), k) {
+        Some(bytes) => bytes,
+        None => {
+            return false;
+        },
+    };
+    var prefix_hex = "3031300d060960864801650304020105000420";
+    if hash_id == 384 {
+        prefix_hex = "3041300d060960864801650304020205000430";
+    } else if hash_id == 512 {
+        prefix_hex = "3051300d060960864801650304020305000440";
+    }
+    let prefix = crypto_const_hex(&prefix_hex);
+    let tail = crypto_concat(&prefix, &crypto_hash_bytes(hash_id, message));
+    if k < tail.len() + 11 {
+        return false;
+    }
+    if em[0] != 0 || em[1] != 1 {
+        return false;
+    }
+    let ps_len = k - tail.len() - 3;
+    var i = 0;
+    while i < ps_len {
+        if em[2 + i] != 255 {
+            return false;
+        }
+        i = i + 1;
+    }
+    if em[2 + ps_len] != 0 {
+        return false;
+    }
+    return crypto_ct_equal(&crypto_slice(&em, 3 + ps_len, tail.len()), &tail);
+}
+
+fn rsa_pss_verify_hash(modulus: &List<Int>, exponent: &List<Int>, message: &List<Int>, signature: &List<Int>, required_salt_len: Int, hash_id: Int) -> Bool {
+    let hash_len = crypto_hash_len(hash_id);
+    if hash_len == 0 {
+        return false;
+    }
+    let mod_bits = crypto_bn_bit_len(modulus);
+    if mod_bits < 2048 {
+        return false;
+    }
+    let em_len = (mod_bits - 2) / 8 + 1;
+    if signature.len() != (mod_bits + 7) / 8 {
+        return false;
+    }
+    let sig_int = crypto_bn_from_bytes_be(signature);
+    if crypto_bn_cmp(&sig_int, modulus) >= 0 {
+        return false;
+    }
+    let em = match crypto_bn_to_bytes_be(&crypto_bn_modexp(&sig_int, exponent, modulus), em_len) {
+        Some(bytes) => bytes,
+        None => {
+            return false;
+        },
+    };
+    if em[em_len - 1] != 188 {
+        return false;
+    }
+    let db_len = em_len - hash_len - 1;
+    if db_len < hash_len + 2 {
+        return false;
+    }
+    let masked_db = crypto_slice(&em, 0, db_len);
+    let hash = crypto_slice(&em, db_len, hash_len);
+    let unused_bits = 8 * em_len - (mod_bits - 1);
+    if unused_bits > 0 && masked_db[0] >> 8 - unused_bits != 0 {
+        return false;
+    }
+    let mask = crypto_mgf1_hash(hash_id, &hash, db_len);
+    var db: List<Int> = [];
+    var i = 0;
+    while i < db_len {
+        db.push(masked_db[i] ^ mask[i]);
+        i = i + 1;
+    }
+    if unused_bits > 0 {
+        db[0] = db[0] & 255 >> unused_bits;
+    }
+    var at = 0;
+    while at < db_len && db[at] == 0 {
+        at = at + 1;
+    }
+    if at >= db_len || db[at] != 1 {
+        return false;
+    }
+    let salt = crypto_slice(&db, at + 1, db_len - at - 1);
+    if required_salt_len >= 0 && salt.len() != required_salt_len {
+        return false;
+    }
+    var m_prime = crypto_zeros(8);
+    m_prime = crypto_concat(&m_prime, &crypto_hash_bytes(hash_id, message));
+    m_prime = crypto_concat(&m_prime, &salt);
+    return crypto_ct_equal(&crypto_hash_bytes(hash_id, &m_prime), &hash);
+}
+
+// CRT private operation with the same verify-before-release
+// countermeasure as rsa_pss_sha256_sign_crt.
+fn crypto_rsa_crt_private(modulus: &List<Int>, public_exponent: &List<Int>, p: &List<Int>, q: &List<Int>, dp: &List<Int>, dq: &List<Int>, qinv: &List<Int>, em: &List<Int>) -> Option<List<Int>> {
+    let m = crypto_bn_from_bytes_be(em);
+    if crypto_bn_cmp(&m, modulus) >= 0 {
+        return Option::None;
+    }
+    let m1 = crypto_bn_modexp(&crypto_bn_mod(&m, p), dp, p);
+    let m2 = crypto_bn_modexp(&crypto_bn_mod(&m, q), dq, q);
+    let diff = crypto_bn_modsub(&m1, &crypto_bn_mod(&m2, p), p);
+    let h = crypto_bn_modmul(qinv, &diff, p);
+    let s = crypto_bn_add(&m2, &crypto_bn_mul(&h, q));
+    let check = crypto_bn_modexp(&s, public_exponent, modulus);
+    if crypto_bn_cmp(&check, &m) != 0 {
+        return Option::None;
+    }
+    let k = (crypto_bn_bit_len(modulus) + 7) / 8;
+    return crypto_bn_to_bytes_be(&s, k);
+}
+
+fn rsa_pkcs1_sign_crt_hash(modulus: &List<Int>, public_exponent: &List<Int>, p: &List<Int>, q: &List<Int>, dp: &List<Int>, dq: &List<Int>, qinv: &List<Int>, message: &List<Int>, hash_id: Int) -> Option<List<Int>> {
+    let hash_len = crypto_hash_len(hash_id);
+    let mod_bits = crypto_bn_bit_len(modulus);
+    if hash_len == 0 || mod_bits < 2048 {
+        return Option::None;
+    }
+    let k = (mod_bits + 7) / 8;
+    var prefix_hex = "3031300d060960864801650304020105000420";
+    if hash_id == 384 {
+        prefix_hex = "3041300d060960864801650304020205000430";
+    } else if hash_id == 512 {
+        prefix_hex = "3051300d060960864801650304020305000440";
+    }
+    let tail = crypto_concat(&crypto_const_hex(&prefix_hex), &crypto_hash_bytes(hash_id, message));
+    if k < tail.len() + 11 {
+        return Option::None;
+    }
+    var em: List<Int> = [0, 1];
+    var i = 0;
+    while i < k - tail.len() - 3 {
+        em.push(255);
+        i = i + 1;
+    }
+    em.push(0);
+    em = crypto_concat(&em, &tail);
+    return crypto_rsa_crt_private(modulus, public_exponent, p, q, dp, dq, qinv, &em);
+}
+
+fn rsa_pss_sign_crt_hash(modulus: &List<Int>, public_exponent: &List<Int>, p: &List<Int>, q: &List<Int>, dp: &List<Int>, dq: &List<Int>, qinv: &List<Int>, message: &List<Int>, salt: &List<Int>, hash_id: Int) -> Option<List<Int>> {
+    let hash_len = crypto_hash_len(hash_id);
+    let mod_bits = crypto_bn_bit_len(modulus);
+    if hash_len == 0 || mod_bits < 2048 {
+        return Option::None;
+    }
+    let em_len = (mod_bits - 2) / 8 + 1;
+    if em_len < salt.len() + hash_len + 2 {
+        return Option::None;
+    }
+    var m_prime = crypto_zeros(8);
+    m_prime = crypto_concat(&m_prime, &crypto_hash_bytes(hash_id, message));
+    m_prime = crypto_concat(&m_prime, salt);
+    let hash = crypto_hash_bytes(hash_id, &m_prime);
+    let db_len = em_len - hash_len - 1;
+    var db = crypto_zeros(db_len);
+    db[db_len - salt.len() - 1] = 1;
+    var i = 0;
+    while i < salt.len() {
+        db[db_len - salt.len() + i] = salt[i];
+        i = i + 1;
+    }
+    let mask = crypto_mgf1_hash(hash_id, &hash, db_len);
+    var masked_db: List<Int> = [];
+    i = 0;
+    while i < db_len {
+        masked_db.push(db[i] ^ mask[i]);
+        i = i + 1;
+    }
+    let unused_bits = 8 * em_len - (mod_bits - 1);
+    if unused_bits > 0 {
+        masked_db[0] = masked_db[0] & 255 >> unused_bits;
+    }
+    var em = crypto_concat(&masked_db, &hash);
+    em.push(188);
+    return crypto_rsa_crt_private(modulus, public_exponent, p, q, dp, dq, qinv, &em);
+}
+
+fn ecdsa_p256_verify_hash(qx: &List<Int>, qy: &List<Int>, message: &List<Int>, r: &List<Int>, s: &List<Int>, hash_id: Int) -> Bool {
+    if crypto_hash_len(hash_id) == 0 {
+        return false;
+    }
+    let n = crypto_p256_n();
+    if crypto_bn_is_zero(r) || crypto_bn_cmp(r, &n) >= 0 || crypto_bn_is_zero(s) || crypto_bn_cmp(s, &n) >= 0 {
+        return false;
+    }
+    if !p256_point_on_curve(qx, qy) {
+        return false;
+    }
+    var digest = crypto_hash_bytes(hash_id, message);
+    if digest.len() > 32 {
+        digest = crypto_slice(&digest, 0, 32);
+    }
+    let e = crypto_bn_mod(&crypto_bn_from_bytes_be(&digest), &n);
+    let w = crypto_bn_modinv_prime(s, &n);
+    let u1 = crypto_bn_modmul(&e, &w, &n);
+    let u2 = crypto_bn_modmul(r, &w, &n);
+    let generator = crypto_p256_generator();
+    let public_point = P256Point { x: crypto_slice(qx, 0, qx.len()), y: crypto_slice(qy, 0, qy.len()), z: crypto_bn_one() };
+    let sum = crypto_p256_add(&crypto_p256_scalar_mul(&u1, &generator), &crypto_p256_scalar_mul(&u2, &public_point));
+    if crypto_p256_is_infinity(&sum) {
+        return false;
+    }
+    let p = crypto_p256_p();
+    let z_inv = crypto_bn_modinv_prime(&sum.z, &p);
+    let z_inv_sq = crypto_bn_modmul(&z_inv, &z_inv, &p);
+    let affine_x = crypto_bn_modmul(&sum.x, &z_inv_sq, &p);
+    let v = crypto_bn_mod(&affine_x, &n);
+    return crypto_bn_cmp(&v, r) == 0;
+}
+
+// ECDSA P-256 signing with SHA-256/384/512 (hash_id).
+// The digest is truncated to the leftmost 256 bits for
+// both the message representative and RFC 6979 k
+// generation, matching ecdsa_p256_verify_hash.
+fn ecdsa_p256_sign_hash(private_key: &List<Int>, message: &List<Int>, hash_id: Int) -> Option<EcdsaSignature> {
+    if crypto_hash_len(hash_id) == 0 {
+        return Option::None;
+    }
+    let n = crypto_p256_n();
+    if crypto_bn_is_zero(private_key) || crypto_bn_cmp(private_key, &n) >= 0 {
+        return Option::None;
+    }
+    var digest = crypto_hash_bytes(hash_id, message);
+    if digest.len() > 32 {
+        digest = crypto_slice(&digest, 0, 32);
+    }
+    let e = crypto_bn_mod(&crypto_bn_from_bytes_be(&digest), &n);
+    let generator = crypto_p256_generator();
+    let p = crypto_p256_p();
+    var attempt = 0;
+    while attempt < 16 {
+        let k = crypto_rfc6979_k(private_key, &digest, attempt);
+        let point = crypto_p256_scalar_mul(&k, &generator);
+        if !crypto_p256_is_infinity(&point) {
+            let z_inv = crypto_bn_modinv_prime(&point.z, &p);
+            let z_inv_sq = crypto_bn_modmul(&z_inv, &z_inv, &p);
+            let affine_x = crypto_bn_modmul(&point.x, &z_inv_sq, &p);
+            let r = crypto_bn_mod(&affine_x, &n);
+            if !crypto_bn_is_zero(&r) {
+                let k_inv = crypto_bn_modinv_prime(&k, &n);
+                let rd = crypto_bn_modmul(&r, private_key, &n);
+                let sum = crypto_bn_modadd(&e, &rd, &n);
+                var s = crypto_bn_modmul(&k_inv, &sum, &n);
+                if !crypto_bn_is_zero(&s) {
+                    let half = crypto_bn_shr_bits(&n, 1);
+                    if crypto_bn_cmp(&s, &half) > 0 {
+                        s = crypto_bn_sub(&n, &s);
+                    }
+                    return Option::Some(EcdsaSignature { r: r, s: s });
+                }
+            }
+        }
+        attempt = attempt + 1;
+    }
+    return Option::None;
+}
+
+// ---------- closure stage 6: P-384, X448, AES-CBC, PBKDF2 ----------
+//
+// P-384 (secp384r1, FIPS 186-4 / SEC 2) reuses the Jacobian
+// formulas above (a = -3 for both NIST curves) with its own
+// field/order/generator constants. X448 is RFC 7748 with
+// a24 = 39081 over p = 2^448 - 2^224 - 1, Montgomery ladder
+// on the bignum. AES-CBC decryption adds the inverse cipher
+// (FIPS 197 section 5.3) derived from the same S-box; it
+// exists for PBES2 encrypted private keys (RFC 8018), with
+// PBKDF2 over HMAC-SHA-256/384/512. Variable-time like the
+// rest of this file; see the header side-channel note.
+
+fn crypto_p384_p() -> List<Int> {
+    let hex = "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff";
+    return crypto_bn_from_bytes_be(&crypto_const_hex(&hex));
+}
+
+fn crypto_p384_n() -> List<Int> {
+    let hex = "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973";
+    return crypto_bn_from_bytes_be(&crypto_const_hex(&hex));
+}
+
+fn crypto_p384_b() -> List<Int> {
+    let hex = "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef";
+    return crypto_bn_from_bytes_be(&crypto_const_hex(&hex));
+}
+
+fn crypto_p384_generator() -> P256Point {
+    let gx_hex = "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7";
+    let gy_hex = "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f";
+    return P256Point { x: crypto_bn_from_bytes_be(&crypto_const_hex(&gx_hex)), y: crypto_bn_from_bytes_be(&crypto_const_hex(&gy_hex)), z: crypto_bn_one() };
+}
+
+fn p384_point_on_curve(x: &List<Int>, y: &List<Int>) -> Bool {
+    let p = crypto_p384_p();
+    if crypto_bn_cmp(x, &p) >= 0 || crypto_bn_cmp(y, &p) >= 0 {
+        return false;
+    }
+    let left = crypto_bn_modmul(y, y, &p);
+    let x_cubed = crypto_bn_modmul(&crypto_bn_modmul(x, x, &p), x, &p);
+    let three_x = crypto_bn_modmul(&[3], x, &p);
+    let right = crypto_bn_modadd(&crypto_bn_modsub(&x_cubed, &three_x, &p), &crypto_p384_b(), &p);
+    return crypto_bn_cmp(&left, &right) == 0;
+}
+
+// Generic Jacobian double/add for a = -3 curves, field p given.
+fn crypto_ec_double(point: &P256Point, p: &List<Int>) -> P256Point {
+    if crypto_bn_is_zero(&point.z) || crypto_bn_is_zero(&point.y) {
+        return P256Point { x: crypto_bn_zero(), y: crypto_bn_one(), z: crypto_bn_zero() };
+    }
+    let delta = crypto_bn_modmul(&point.z, &point.z, p);
+    let gamma = crypto_bn_modmul(&point.y, &point.y, p);
+    let beta = crypto_bn_modmul(&point.x, &gamma, p);
+    let x_minus = crypto_bn_modsub(&point.x, &delta, p);
+    let x_plus = crypto_bn_modadd(&point.x, &delta, p);
+    let alpha = crypto_bn_modmul(&[3], &crypto_bn_modmul(&x_minus, &x_plus, p), p);
+    let alpha_sq = crypto_bn_modmul(&alpha, &alpha, p);
+    let eight_beta = crypto_bn_modmul(&[8], &beta, p);
+    let x3 = crypto_bn_modsub(&alpha_sq, &eight_beta, p);
+    let y_plus_z = crypto_bn_modadd(&point.y, &point.z, p);
+    let y_plus_z_sq = crypto_bn_modmul(&y_plus_z, &y_plus_z, p);
+    let z3 = crypto_bn_modsub(&crypto_bn_modsub(&y_plus_z_sq, &gamma, p), &delta, p);
+    let four_beta = crypto_bn_modmul(&[4], &beta, p);
+    let gamma_sq = crypto_bn_modmul(&gamma, &gamma, p);
+    let eight_gamma_sq = crypto_bn_modmul(&[8], &gamma_sq, p);
+    let y3 = crypto_bn_modsub(&crypto_bn_modmul(&alpha, &crypto_bn_modsub(&four_beta, &x3, p), p), &eight_gamma_sq, p);
+    return P256Point { x: x3, y: y3, z: z3 };
+}
+
+fn crypto_ec_add(a: &P256Point, b: &P256Point, p: &List<Int>) -> P256Point {
+    if crypto_bn_is_zero(&a.z) {
+        return P256Point { x: crypto_slice(&b.x, 0, b.x.len()), y: crypto_slice(&b.y, 0, b.y.len()), z: crypto_slice(&b.z, 0, b.z.len()) };
+    }
+    if crypto_bn_is_zero(&b.z) {
+        return P256Point { x: crypto_slice(&a.x, 0, a.x.len()), y: crypto_slice(&a.y, 0, a.y.len()), z: crypto_slice(&a.z, 0, a.z.len()) };
+    }
+    let z1z1 = crypto_bn_modmul(&a.z, &a.z, p);
+    let z2z2 = crypto_bn_modmul(&b.z, &b.z, p);
+    let u1 = crypto_bn_modmul(&a.x, &z2z2, p);
+    let u2 = crypto_bn_modmul(&b.x, &z1z1, p);
+    let s1 = crypto_bn_modmul(&a.y, &crypto_bn_modmul(&b.z, &z2z2, p), p);
+    let s2 = crypto_bn_modmul(&b.y, &crypto_bn_modmul(&a.z, &z1z1, p), p);
+    if crypto_bn_cmp(&u1, &u2) == 0 {
+        if crypto_bn_cmp(&s1, &s2) != 0 {
+            return P256Point { x: crypto_bn_zero(), y: crypto_bn_one(), z: crypto_bn_zero() };
+        }
+        return crypto_ec_double(a, p);
+    }
+    let h = crypto_bn_modsub(&u2, &u1, p);
+    let two_h = crypto_bn_modadd(&h, &h, p);
+    let i = crypto_bn_modmul(&two_h, &two_h, p);
+    let j = crypto_bn_modmul(&h, &i, p);
+    let r = crypto_bn_modmul(&[2], &crypto_bn_modsub(&s2, &s1, p), p);
+    let v = crypto_bn_modmul(&u1, &i, p);
+    let r_sq = crypto_bn_modmul(&r, &r, p);
+    let two_v = crypto_bn_modadd(&v, &v, p);
+    let x3 = crypto_bn_modsub(&crypto_bn_modsub(&r_sq, &j, p), &two_v, p);
+    let y3 = crypto_bn_modsub(&crypto_bn_modmul(&r, &crypto_bn_modsub(&v, &x3, p), p), &crypto_bn_modmul(&[2], &crypto_bn_modmul(&s1, &j, p), p), p);
+    let z_sum = crypto_bn_modadd(&a.z, &b.z, p);
+    let z3 = crypto_bn_modmul(&crypto_bn_modsub(&crypto_bn_modsub(&crypto_bn_modmul(&z_sum, &z_sum, p), &z1z1, p), &z2z2, p), &h, p);
+    return P256Point { x: x3, y: y3, z: z3 };
+}
+
+fn crypto_ec_scalar_mul(scalar: &List<Int>, point: &P256Point, p: &List<Int>) -> P256Point {
+    var result = P256Point { x: crypto_bn_zero(), y: crypto_bn_one(), z: crypto_bn_zero() };
+    var bit = crypto_bn_bit_len(scalar) - 1;
+    while bit >= 0 {
+        result = crypto_ec_double(&result, p);
+        if crypto_bn_bit(scalar, bit) == 1 {
+            result = crypto_ec_add(&result, point, p);
+        }
+        bit = bit - 1;
+    }
+    return result;
+}
+
+fn crypto_ec_affine(point: &P256Point, p: &List<Int>) -> P256Point {
+    if crypto_bn_is_zero(&point.z) {
+        return P256Point { x: crypto_bn_zero(), y: crypto_bn_one(), z: crypto_bn_zero() };
+    }
+    let z_inv = crypto_bn_modinv_prime(&point.z, p);
+    let z_inv_sq = crypto_bn_modmul(&z_inv, &z_inv, p);
+    let z_inv_cu = crypto_bn_modmul(&z_inv_sq, &z_inv, p);
+    return P256Point { x: crypto_bn_modmul(&point.x, &z_inv_sq, p), y: crypto_bn_modmul(&point.y, &z_inv_cu, p), z: crypto_bn_one() };
+}
+
+fn p384_private_from_bytes(bytes: &List<Int>) -> Option<List<Int>> {
+    if bytes.len() != 48 {
+        return Option::None;
+    }
+    let scalar = crypto_bn_from_bytes_be(bytes);
+    if crypto_bn_is_zero(&scalar) || crypto_bn_cmp(&scalar, &crypto_p384_n()) >= 0 {
+        return Option::None;
+    }
+    return Option::Some(scalar);
+}
+
+// Uncompressed point 0x04 || X || Y (97 bytes).
+fn p384_public_key(private_key: &List<Int>) -> Option<List<Int>> {
+    if crypto_bn_is_zero(private_key) || crypto_bn_cmp(private_key, &crypto_p384_n()) >= 0 {
+        return Option::None;
+    }
+    let p = crypto_p384_p();
+    let generator = crypto_p384_generator();
+    let point = crypto_ec_affine(&crypto_ec_scalar_mul(private_key, &generator, &p), &p);
+    if crypto_bn_is_zero(&point.z) {
+        return Option::None;
+    }
+    let x = match crypto_bn_to_bytes_be(&point.x, 48) {
+        Some(bytes) => bytes,
+        None => {
+            return Option::None;
+        },
+    };
+    let y = match crypto_bn_to_bytes_be(&point.y, 48) {
+        Some(bytes) => bytes,
+        None => {
+            return Option::None;
+        },
+    };
+    var out: List<Int> = [4];
+    out = crypto_concat(&out, &x);
+    out = crypto_concat(&out, &y);
+    return Option::Some(out);
+}
+
+// ECDH shared secret: 48-byte big-endian x coordinate. Peer
+// point must be uncompressed and on the curve.
+fn p384_shared(private_key: &List<Int>, peer_public: &List<Int>) -> Option<List<Int>> {
+    if peer_public.len() != 97 || peer_public[0] != 4 {
+        return Option::None;
+    }
+    if crypto_bn_is_zero(private_key) || crypto_bn_cmp(private_key, &crypto_p384_n()) >= 0 {
+        return Option::None;
+    }
+    let qx = crypto_bn_from_bytes_be(&crypto_slice(peer_public, 1, 48));
+    let qy = crypto_bn_from_bytes_be(&crypto_slice(peer_public, 49, 48));
+    if !p384_point_on_curve(&qx, &qy) {
+        return Option::None;
+    }
+    let p = crypto_p384_p();
+    let peer = P256Point { x: qx, y: qy, z: crypto_bn_one() };
+    let point = crypto_ec_affine(&crypto_ec_scalar_mul(private_key, &peer, &p), &p);
+    if crypto_bn_is_zero(&point.z) {
+        return Option::None;
+    }
+    return crypto_bn_to_bytes_be(&point.x, 48);
+}
+
+fn ecdsa_p384_verify_hash(qx: &List<Int>, qy: &List<Int>, message: &List<Int>, r: &List<Int>, s: &List<Int>, hash_id: Int) -> Bool {
+    if crypto_hash_len(hash_id) == 0 {
+        return false;
+    }
+    let n = crypto_p384_n();
+    if crypto_bn_is_zero(r) || crypto_bn_cmp(r, &n) >= 0 || crypto_bn_is_zero(s) || crypto_bn_cmp(s, &n) >= 0 {
+        return false;
+    }
+    if !p384_point_on_curve(qx, qy) {
+        return false;
+    }
+    var digest = crypto_hash_bytes(hash_id, message);
+    if digest.len() > 48 {
+        digest = crypto_slice(&digest, 0, 48);
+    }
+    let e = crypto_bn_mod(&crypto_bn_from_bytes_be(&digest), &n);
+    let w = crypto_bn_modinv_prime(s, &n);
+    let u1 = crypto_bn_modmul(&e, &w, &n);
+    let u2 = crypto_bn_modmul(r, &w, &n);
+    let p = crypto_p384_p();
+    let generator = crypto_p384_generator();
+    let public_point = P256Point { x: crypto_slice(qx, 0, qx.len()), y: crypto_slice(qy, 0, qy.len()), z: crypto_bn_one() };
+    let sum = crypto_ec_add(&crypto_ec_scalar_mul(&u1, &generator, &p), &crypto_ec_scalar_mul(&u2, &public_point, &p), &p);
+    if crypto_bn_is_zero(&sum.z) {
+        return false;
+    }
+    let affine = crypto_ec_affine(&sum, &p);
+    let v = crypto_bn_mod(&affine.x, &n);
+    return crypto_bn_cmp(&v, r) == 0;
+}
+
+// RFC 6979 nonce for P-384 with HMAC-SHA-384 (qlen 384).
+fn crypto_rfc6979_k384(private_key: &List<Int>, digest: &List<Int>, attempt: Int) -> List<Int> {
+    let n = crypto_p384_n();
+    let x = match crypto_bn_to_bytes_be(private_key, 48) {
+        Some(bytes) => bytes,
+        None => crypto_zeros(48),
+    };
+    let reduced = crypto_bn_mod(&crypto_bn_from_bytes_be(digest), &n);
+    let h1 = match crypto_bn_to_bytes_be(&reduced, 48) {
+        Some(bytes) => bytes,
+        None => crypto_zeros(48),
+    };
+    var v = crypto_zeros(48);
+    var i = 0;
+    while i < 48 {
+        v[i] = 1;
+        i = i + 1;
+    }
+    var k_state = crypto_zeros(48);
+    var round = 0;
+    while round < 2 {
+        var input = crypto_slice(&v, 0, 48);
+        input.push(round);
+        input = crypto_concat(&input, &x);
+        input = crypto_concat(&input, &h1);
+        let k_text = crypto_string_of(&k_state);
+        let input_text = crypto_string_of(&input);
+        k_state = hmac_sha384_digest(&k_text, &input_text);
+        let v_text = crypto_string_of(&v);
+        let k_text2 = crypto_string_of(&k_state);
+        v = hmac_sha384_digest(&k_text2, &v_text);
+        round = round + 1;
+    }
+    var skipped = 0;
+    var candidate = crypto_bn_zero();
+    var searching = true;
+    while searching {
+        let v_text = crypto_string_of(&v);
+        let k_text = crypto_string_of(&k_state);
+        v = hmac_sha384_digest(&k_text, &v_text);
+        candidate = crypto_bn_from_bytes_be(&v);
+        if !crypto_bn_is_zero(&candidate) && crypto_bn_cmp(&candidate, &n) < 0 && skipped >= attempt {
+            searching = false;
+        } else {
+            if !crypto_bn_is_zero(&candidate) && crypto_bn_cmp(&candidate, &n) < 0 {
+                skipped = skipped + 1;
+            }
+            var input = crypto_slice(&v, 0, 48);
+            input.push(0);
+            let input_text = crypto_string_of(&input);
+            k_state = hmac_sha384_digest(&k_text, &input_text);
+            let v_text2 = crypto_string_of(&v);
+            let k_text2 = crypto_string_of(&k_state);
+            v = hmac_sha384_digest(&k_text2, &v_text2);
+        }
+    }
+    return candidate;
+}
+
+fn ecdsa_p384_sign_hash(private_key: &List<Int>, message: &List<Int>, hash_id: Int) -> Option<EcdsaSignature> {
+    if crypto_hash_len(hash_id) == 0 {
+        return Option::None;
+    }
+    let n = crypto_p384_n();
+    if crypto_bn_is_zero(private_key) || crypto_bn_cmp(private_key, &n) >= 0 {
+        return Option::None;
+    }
+    var digest = crypto_hash_bytes(hash_id, message);
+    if digest.len() > 48 {
+        digest = crypto_slice(&digest, 0, 48);
+    }
+    let e = crypto_bn_mod(&crypto_bn_from_bytes_be(&digest), &n);
+    let p = crypto_p384_p();
+    let generator = crypto_p384_generator();
+    var attempt = 0;
+    while attempt < 16 {
+        let k = crypto_rfc6979_k384(private_key, &digest, attempt);
+        let point = crypto_ec_scalar_mul(&k, &generator, &p);
+        if !crypto_bn_is_zero(&point.z) {
+            let affine = crypto_ec_affine(&point, &p);
+            let r = crypto_bn_mod(&affine.x, &n);
+            if !crypto_bn_is_zero(&r) {
+                let k_inv = crypto_bn_modinv_prime(&k, &n);
+                let rd = crypto_bn_modmul(&r, private_key, &n);
+                let sum = crypto_bn_modadd(&e, &rd, &n);
+                var s = crypto_bn_modmul(&k_inv, &sum, &n);
+                if !crypto_bn_is_zero(&s) {
+                    let half = crypto_bn_shr_bits(&n, 1);
+                    if crypto_bn_cmp(&s, &half) > 0 {
+                        s = crypto_bn_sub(&n, &s);
+                    }
+                    return Option::Some(EcdsaSignature { r: r, s: s });
+                }
+            }
+        }
+        attempt = attempt + 1;
+    }
+    return Option::None;
+}
+
+// ---------- X448 (RFC 7748) ----------
+
+fn crypto_x448_p() -> List<Int> {
+    // 2^448 - 2^224 - 1
+    var bytes = crypto_zeros(56);
+    var i = 0;
+    while i < 56 {
+        bytes[i] = 255;
+        i = i + 1;
+    }
+    // Top 224 bits are 2^224 - 2, low 224 bits all ones.
+    bytes[27] = 254;
+    return crypto_bn_from_bytes_be(&bytes);
+}
+
+fn crypto_bn_from_bytes_le(bytes: &List<Int>) -> List<Int> {
+    var be: List<Int> = [];
+    var i = bytes.len() - 1;
+    while i >= 0 {
+        be.push(bytes[i]);
+        i = i - 1;
+    }
+    return crypto_bn_from_bytes_be(&be);
+}
+
+fn crypto_bn_to_bytes_le(x: &List<Int>, length: Int) -> Option<List<Int>> {
+    let be = match crypto_bn_to_bytes_be(x, length) {
+        Some(bytes) => bytes,
+        None => {
+            return Option::None;
+        },
+    };
+    var out: List<Int> = [];
+    var i = be.len() - 1;
+    while i >= 0 {
+        out.push(be[i]);
+        i = i - 1;
+    }
+    return Option::Some(out);
+}
+
+// RFC 7748 X448: scalar and u are 56-byte little-endian.
+fn x448_raw(scalar: &List<Int>, u_bytes: &List<Int>) -> Option<List<Int>> {
+    if scalar.len() != 56 || u_bytes.len() != 56 || !crypto_bytes_valid(scalar) || !crypto_bytes_valid(u_bytes) {
+        return Option::None;
+    }
+    let p = crypto_x448_p();
+    var k_bytes = crypto_slice(scalar, 0, 56);
+    k_bytes[0] = k_bytes[0] & 252;
+    k_bytes[55] = k_bytes[55] | 128;
+    let k = crypto_bn_from_bytes_le(&k_bytes);
+    // X448 u-coordinates use all 448 bits: unlike X25519
+    // there is no top-bit masking (RFC 7748 section 5).
+    let x1 = crypto_bn_mod(&crypto_bn_from_bytes_le(u_bytes), &p);
+    var x2 = crypto_bn_one();
+    var z2 = crypto_bn_zero();
+    var x3 = crypto_slice(&x1, 0, x1.len());
+    var z3 = crypto_bn_one();
+    var swap = 0;
+    let a24 = crypto_bn_from_bytes_be(&[152, 169]);
+    var t = 447;
+    while t >= 0 {
+        let bit = crypto_bn_bit(&k, t);
+        swap = swap ^ bit;
+        if swap == 1 {
+            let tx = crypto_slice(&x2, 0, x2.len());
+            x2 = crypto_slice(&x3, 0, x3.len());
+            x3 = tx;
+            let tz = crypto_slice(&z2, 0, z2.len());
+            z2 = crypto_slice(&z3, 0, z3.len());
+            z3 = tz;
+        }
+        swap = bit;
+        let a = crypto_bn_modadd(&x2, &z2, &p);
+        let aa = crypto_bn_modmul(&a, &a, &p);
+        let b = crypto_bn_modsub(&x2, &z2, &p);
+        let bb = crypto_bn_modmul(&b, &b, &p);
+        let e = crypto_bn_modsub(&aa, &bb, &p);
+        let c = crypto_bn_modadd(&x3, &z3, &p);
+        let d = crypto_bn_modsub(&x3, &z3, &p);
+        let da = crypto_bn_modmul(&d, &a, &p);
+        let cb = crypto_bn_modmul(&c, &b, &p);
+        let da_plus = crypto_bn_modadd(&da, &cb, &p);
+        let da_minus = crypto_bn_modsub(&da, &cb, &p);
+        x3 = crypto_bn_modmul(&da_plus, &da_plus, &p);
+        z3 = crypto_bn_modmul(&x1, &crypto_bn_modmul(&da_minus, &da_minus, &p), &p);
+        x2 = crypto_bn_modmul(&aa, &bb, &p);
+        z2 = crypto_bn_modmul(&e, &crypto_bn_modadd(&aa, &crypto_bn_modmul(&a24, &e, &p), &p), &p);
+        t = t - 1;
+    }
+    if swap == 1 {
+        let tx = crypto_slice(&x2, 0, x2.len());
+        x2 = crypto_slice(&x3, 0, x3.len());
+        x3 = tx;
+        let tz = crypto_slice(&z2, 0, z2.len());
+        z2 = crypto_slice(&z3, 0, z3.len());
+        z3 = tz;
+    }
+    let result = crypto_bn_modmul(&x2, &crypto_bn_modinv_prime(&z2, &p), &p);
+    return crypto_bn_to_bytes_le(&result, 56);
+}
+
+fn x448_public_key(private_key: &List<Int>) -> Option<List<Int>> {
+    var base = crypto_zeros(56);
+    base[0] = 5;
+    return x448_raw(private_key, &base);
+}
+
+// Shared secret; all-zero output rejected (RFC 8446 7.4.2).
+fn x448_shared(private_key: &List<Int>, peer_public: &List<Int>) -> Option<List<Int>> {
+    let shared = match x448_raw(private_key, peer_public) {
+        Some(bytes) => bytes,
+        None => {
+            return Option::None;
+        },
+    };
+    var any = 0;
+    var i = 0;
+    while i < shared.len() {
+        any = any | shared[i];
+        i = i + 1;
+    }
+    if any == 0 {
+        return Option::None;
+    }
+    return Option::Some(shared);
+}
+
+// ---------- AES inverse cipher + CBC (FIPS 197 5.3, SP 800-38A) ----------
+
+fn crypto_aes_inv_sbox(sbox: &List<Int>) -> List<Int> {
+    var inv = crypto_zeros(256);
+    var i = 0;
+    while i < 256 {
+        inv[sbox[i]] = i;
+        i = i + 1;
+    }
+    return inv;
+}
+
+fn aes_decrypt_block(key: &List<Int>, block: &List<Int>) -> Option<List<Int>> {
+    if key.len() != 16 && key.len() != 24 && key.len() != 32 || block.len() != 16 || !crypto_bytes_valid(key) || !crypto_bytes_valid(block) {
+        return Option::None;
+    }
+    let sbox = crypto_aes_sbox();
+    let inv_sbox = crypto_aes_inv_sbox(&sbox);
+    let expanded = crypto_aes_expand_key(key, &sbox);
+    let rounds = key.len() / 4 + 6;
+    var state = crypto_slice(block, 0, 16);
+    crypto_aes_add_round_key(&mut state, &expanded, rounds);
+    var round = rounds - 1;
+    while round >= 1 {
+        // InvShiftRows: row r rotates right by r.
+        var shifted = crypto_zeros(16);
+        var row = 0;
+        while row < 4 {
+            var col = 0;
+            while col < 4 {
+                shifted[row + 4 * col] = state[row + 4 * ((col + 4 - row) % 4)];
+                col = col + 1;
+            }
+            row = row + 1;
+        }
+        state = shifted;
+        var i = 0;
+        while i < 16 {
+            state[i] = inv_sbox[state[i]];
+            i = i + 1;
+        }
+        crypto_aes_add_round_key(&mut state, &expanded, round);
+        // InvMixColumns
+        var mixed = crypto_zeros(16);
+        var col = 0;
+        while col < 4 {
+            let a0 = state[4 * col];
+            let a1 = state[4 * col + 1];
+            let a2 = state[4 * col + 2];
+            let a3 = state[4 * col + 3];
+            mixed[4 * col] = crypto_gf_mul(a0, 14) ^ crypto_gf_mul(a1, 11) ^ crypto_gf_mul(a2, 13) ^ crypto_gf_mul(a3, 9);
+            mixed[4 * col + 1] = crypto_gf_mul(a0, 9) ^ crypto_gf_mul(a1, 14) ^ crypto_gf_mul(a2, 11) ^ crypto_gf_mul(a3, 13);
+            mixed[4 * col + 2] = crypto_gf_mul(a0, 13) ^ crypto_gf_mul(a1, 9) ^ crypto_gf_mul(a2, 14) ^ crypto_gf_mul(a3, 11);
+            mixed[4 * col + 3] = crypto_gf_mul(a0, 11) ^ crypto_gf_mul(a1, 13) ^ crypto_gf_mul(a2, 9) ^ crypto_gf_mul(a3, 14);
+            col = col + 1;
+        }
+        state = mixed;
+        round = round - 1;
+    }
+    var shifted = crypto_zeros(16);
+    var row = 0;
+    while row < 4 {
+        var col = 0;
+        while col < 4 {
+            shifted[row + 4 * col] = state[row + 4 * ((col + 4 - row) % 4)];
+            col = col + 1;
+        }
+        row = row + 1;
+    }
+    state = shifted;
+    var i = 0;
+    while i < 16 {
+        state[i] = inv_sbox[state[i]];
+        i = i + 1;
+    }
+    crypto_aes_add_round_key(&mut state, &expanded, 0);
+    return Option::Some(state);
+}
+
+// AES-CBC decryption, raw (ciphertext a multiple of 16).
+fn aes_cbc_decrypt(key: &List<Int>, iv: &List<Int>, ciphertext: &List<Int>) -> Option<List<Int>> {
+    if iv.len() != 16 || ciphertext.len() == 0 || ciphertext.len() % 16 != 0 || !crypto_bytes_valid(iv) || !crypto_bytes_valid(ciphertext) {
+        return Option::None;
+    }
+    var out: List<Int> = [];
+    var previous = crypto_slice(iv, 0, 16);
+    var at = 0;
+    while at < ciphertext.len() {
+        let block = crypto_slice(ciphertext, at, 16);
+        let plain = match aes_decrypt_block(key, &block) {
+            Some(bytes) => bytes,
+            None => {
+                return Option::None;
+            },
+        };
+        var i = 0;
+        while i < 16 {
+            out.push(plain[i] ^ previous[i]);
+            i = i + 1;
+        }
+        previous = block;
+        at = at + 16;
+    }
+    return Option::Some(out);
+}
+
+// AES-CBC decryption with PKCS#7 padding removal; None on
+// bad padding (wrong passphrase surfaces here, never as data).
+fn aes_cbc_decrypt_pkcs7(key: &List<Int>, iv: &List<Int>, ciphertext: &List<Int>) -> Option<List<Int>> {
+    let plain = match aes_cbc_decrypt(key, iv, ciphertext) {
+        Some(bytes) => bytes,
+        None => {
+            return Option::None;
+        },
+    };
+    if plain.len() == 0 {
+        return Option::None;
+    }
+    let pad = plain[plain.len() - 1];
+    if pad < 1 || pad > 16 || pad > plain.len() {
+        return Option::None;
+    }
+    var i = 0;
+    while i < pad {
+        if plain[plain.len() - 1 - i] != pad {
+            return Option::None;
+        }
+        i = i + 1;
+    }
+    return Option::Some(crypto_slice(&plain, 0, plain.len() - pad));
+}
+
+// ---------- PBKDF2 (RFC 8018) over HMAC-SHA-256/384/512 ----------
+
+fn crypto_hmac_hash(hash_id: Int, key: &List<Int>, message: &List<Int>) -> List<Int> {
+    let key_text = crypto_string_of(key);
+    let message_text = crypto_string_of(message);
+    if hash_id == 384 {
+        return hmac_sha384_digest(&key_text, &message_text);
+    }
+    if hash_id == 512 {
+        return hmac_sha512_digest(&key_text, &message_text);
+    }
+    return hmac_sha256_digest(&key_text, &message_text);
+}
+
+fn crypto_pbkdf2(hash_id: Int, password: &List<Int>, salt: &List<Int>, iterations: Int, dklen: Int) -> Option<List<Int>> {
+    if crypto_hash_len(hash_id) == 0 || iterations < 1 || iterations > 10000000 || dklen < 1 || dklen > 1024 {
+        return Option::None;
+    }
+    var out: List<Int> = [];
+    var block_index = 1;
+    while out.len() < dklen {
+        var input = crypto_slice(salt, 0, salt.len());
+        input.push(block_index >> 24 & 255);
+        input.push(block_index >> 16 & 255);
+        input.push(block_index >> 8 & 255);
+        input.push(block_index & 255);
+        var u = crypto_hmac_hash(hash_id, password, &input);
+        var t = crypto_slice(&u, 0, u.len());
+        var round = 1;
+        while round < iterations {
+            u = crypto_hmac_hash(hash_id, password, &u);
+            var i = 0;
+            while i < t.len() {
+                t[i] = t[i] ^ u[i];
+                i = i + 1;
+            }
+            round = round + 1;
+        }
+        var i = 0;
+        while i < t.len() && out.len() < dklen {
+            out.push(t[i]);
+            i = i + 1;
+        }
+        block_index = block_index + 1;
+    }
+    return Option::Some(out);
 }

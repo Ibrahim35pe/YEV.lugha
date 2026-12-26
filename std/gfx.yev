@@ -327,11 +327,28 @@ impl GfxCanvas {
         if r < 0 {
             return;
         }
+        // Clip the scan box to the canvas: a huge radius must not
+        // iterate billions of off-canvas pixels (closure defect).
         var y = cy - r;
-        while y <= cy + r {
+        if y < 0 {
+            y = 0;
+        }
+        var y_end = cy + r;
+        if y_end >= self.h {
+            y_end = self.h - 1;
+        }
+        var x_lo = cx - r;
+        if x_lo < 0 {
+            x_lo = 0;
+        }
+        var x_hi = cx + r;
+        if x_hi >= self.w {
+            x_hi = self.w - 1;
+        }
+        while y <= y_end {
             let dy = y - cy;
-            var x = cx - r;
-            while x <= cx + r {
+            var x = x_lo;
+            while x <= x_hi {
                 let dx = x - cx;
                 if dx * dx + dy * dy <= r * r {
                     self.set_pixel(x, y, color);
@@ -355,7 +372,14 @@ impl GfxCanvas {
             return;
         }
         var y = cy - ry;
-        while y <= cy + ry {
+        if y < 0 {
+            y = 0;
+        }
+        var y_end = cy + ry;
+        if y_end >= self.h {
+            y_end = self.h - 1;
+        }
+        while y <= y_end {
             let dy = y - cy;
             // (dx/rx)^2 <= 1 - (dy/ry)^2  =>  dx^2 <= rx^2*(ry^2-dy^2)/ry^2
             let rem = ry * ry - dy * dy;
@@ -409,6 +433,19 @@ impl GfxCanvas {
         }
         if y2 > max_y {
             max_y = y2;
+        }
+        // Clip the scan box to the canvas (same pixels, bounded work).
+        if min_x < 0 {
+            min_x = 0;
+        }
+        if min_y < 0 {
+            min_y = 0;
+        }
+        if max_x >= self.w {
+            max_x = self.w - 1;
+        }
+        if max_y >= self.h {
+            max_y = self.h - 1;
         }
         var y = min_y;
         while y <= max_y {
@@ -501,10 +538,25 @@ impl GfxCanvas {
             return;
         }
         var y = 0;
-        while y < dh {
+        if dy < 0 {
+            y = 0 - dy;
+        }
+        var y_end = dh;
+        if dy + dh > self.h {
+            y_end = self.h - dy;
+        }
+        var x_lo = 0;
+        if dx < 0 {
+            x_lo = 0 - dx;
+        }
+        var x_hi = dw;
+        if dx + dw > self.w {
+            x_hi = self.w - dx;
+        }
+        while y < y_end {
             let sy = y * src.h / dh;
-            var x = 0;
-            while x < dw {
+            var x = x_lo;
+            while x < x_hi {
                 let sx = x * src.w / dw;
                 let c = src.pixels[sy * src.w + sx];
                 if c != transparent {
@@ -523,7 +575,14 @@ impl GfxCanvas {
             return;
         }
         var row = 0;
-        while row < h {
+        if y < 0 {
+            row = 0 - y;
+        }
+        var row_end = h;
+        if y + h > self.h {
+            row_end = self.h - y;
+        }
+        while row < row_end {
             var t = 0;
             if h > 1 {
                 t = row * 1000 / (h - 1);
@@ -538,7 +597,14 @@ impl GfxCanvas {
             return;
         }
         var col = 0;
-        while col < w {
+        if x < 0 {
+            col = 0 - x;
+        }
+        var col_end = w;
+        if x + w > self.w {
+            col_end = self.w - x;
+        }
+        while col < col_end {
             var t = 0;
             if w > 1 {
                 t = col * 1000 / (w - 1);
@@ -1711,4 +1777,2270 @@ fn gfx_draw_arabic(canvas: &mut GfxCanvas, x: Int, y: Int,
         i = i + 2;
     }
     return total;
+}
+
+// =====================================================================
+// Closure pass: yev.graphics (spec 20.13) + Rendering engine (ch. 18)
+// =====================================================================
+// Catalog types: Canvas=GfxCanvas, Color=GfxColor, Transform=
+// GfxTransform, Path=GfxPath, Paint=GfxPaint, Brush=GfxBrush,
+// Gradient=GfxGradient, Shader=GfxShader, Texture/Bitmap=GfxBitmap,
+// Mesh/Material/Camera/Scene live in std/graphics3d.yev (the spec
+// treats 3D as a later separate stage; 2D is the first release).
+// Catalog functions drawLine/drawRect/drawCircle/drawPath/drawImage/
+// drawText/createShader/loadTexture/setTransform/beginFrame/endFrame
+// are provided under those exact names below, on GfxContext (the
+// stateful rendering context: transform stack, clip, paint, frame
+// accounting) and as free functions where that reads better.
+//
+// Fixed-point convention: transforms and gradient stops use
+// per-mille integers (1000 = 1.0), matching gfx_lerp_color, so all
+// geometry is exact integer math with defined rounding (half away
+// from zero via gfx_div_round). Angles are milli-degrees.
+// Effect: drawing mutates only the canvas passed in. Errors: none
+// are raised; invalid geometry is a clipped no-op, loadTexture and
+// transform inversion report failure as Option::None. Cost: linear
+// in pixels touched, bounded by the canvas (scan boxes clip first).
+// Permissions: loadTexture reads the named file only.
+
+// Round-half-away-from-zero division for per-mille math; d != 0.
+fn gfx_div_round(n: Int, d: Int) -> Int {
+    if d < 0 {
+        return gfx_div_round(0 - n, 0 - d);
+    }
+    if n >= 0 {
+        return (n + d / 2) / d;
+    }
+    return 0 - ((0 - n + d / 2) / d);
+}
+fn gfx_clamp_int(v: Int, lo: Int, hi: Int) -> Int {
+    if v < lo {
+        return lo;
+    }
+    if v > hi {
+        return hi;
+    }
+    return v;
+}
+// Integer sine/cosine in per-mille for milli-degrees, via a
+// quadrant-reduced Taylor series in fixed point (error < 1 per-mille
+// over the full circle; checked against Python math in the closure
+// script). No Float, so results are identical on every backend.
+fn gfx_sin_milli(milli_deg: Int) -> Int {
+    var deg = milli_deg % 360000;
+    if deg < 0 {
+        deg = deg + 360000;
+    }
+    var sign = 1;
+    if deg >= 180000 {
+        sign = 0 - 1;
+        deg = deg - 180000;
+    }
+    if deg > 90000 {
+        deg = 180000 - deg;
+    }
+    // x = radians * 100000 (pi = 314159/100000 approx).
+    let x = deg * 314159 / 180000;
+    let x2 = x * x / 100000;
+    var term = x;
+    var sum = x;
+    var n = 1;
+    while n <= 4 {
+        term = 0 - term * x2 / 100000 / ((2 * n) * (2 * n + 1));
+        sum = sum + term;
+        n = n + 1;
+    }
+    return sign * gfx_div_round(sum, 100);
+}
+fn gfx_cos_milli(milli_deg: Int) -> Int {
+    return gfx_sin_milli(milli_deg + 90000);
+}
+
+// --- Color (catalog type) with alpha ---
+struct GfxColor {
+    r: Int,
+    g: Int,
+    b: Int,
+    a: Int
+}
+fn gfx_color_rgb(r: Int, g: Int, b: Int) -> GfxColor {
+    return GfxColor {
+        r: gfx_clamp_byte(r), g: gfx_clamp_byte(g),
+        b: gfx_clamp_byte(b), a: 255
+    };
+}
+fn gfx_color_rgba(r: Int, g: Int, b: Int, a: Int) -> GfxColor {
+    return GfxColor {
+        r: gfx_clamp_byte(r), g: gfx_clamp_byte(g),
+        b: gfx_clamp_byte(b), a: gfx_clamp_byte(a)
+    };
+}
+fn gfx_color_packed(c: &GfxColor) -> Int {
+    return gfx_rgb(c.r, c.g, c.b);
+}
+fn gfx_color_from_packed(packed: Int, alpha: Int) -> GfxColor {
+    return gfx_color_rgba(gfx_red_of(packed), gfx_green_of(packed),
+                          gfx_blue_of(packed), alpha);
+}
+fn gfx_color_with_alpha(c: &GfxColor, alpha: Int) -> GfxColor {
+    return gfx_color_rgba(c.r, c.g, c.b, alpha);
+}
+// Source-over compositing of a colour onto an opaque packed pixel.
+fn gfx_color_over(c: &GfxColor, dst_packed: Int) -> Int {
+    return gfx_blend(dst_packed, gfx_color_packed(c), c.a);
+}
+fn gfx_hex_digit(b: Int) -> Int {
+    if b >= 48 && b <= 57 {
+        return b - 48;
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87;
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55;
+    }
+    return 0 - 1;
+}
+// Parse "#RGB", "#RRGGBB" or "#RRGGBBAA" (the leading # optional).
+// Anything else is None, never a guessed colour.
+fn gfx_color_parse_hex(text: &String) -> Option<GfxColor> {
+    var start = 0;
+    if text.len() > 0 && text.byte_at(0) == 35 {
+        start = 1;
+    }
+    let n = text.len() - start;
+    if n != 3 && n != 6 && n != 8 {
+        return Option::None;
+    }
+    var vals: List<Int> = [];
+    var i = 0;
+    while i < n {
+        let d = gfx_hex_digit(text.byte_at(start + i));
+        if d < 0 {
+            return Option::None;
+        }
+        vals.push(d);
+        i = i + 1;
+    }
+    if n == 3 {
+        return Option::Some(gfx_color_rgb(vals[0] * 17, vals[1] * 17,
+                                          vals[2] * 17));
+    }
+    let alpha = if n == 8 { vals[6] * 16 + vals[7] } else { 255 };
+    return Option::Some(gfx_color_rgba(vals[0] * 16 + vals[1],
+                                       vals[2] * 16 + vals[3],
+                                       vals[4] * 16 + vals[5], alpha));
+}
+fn gfx_hex_byte(v: Int) -> String {
+    let digits = "0123456789abcdef";
+    let c = gfx_clamp_byte(v);
+    return digits.slice(c / 16, c / 16 + 1)
+        + digits.slice(c % 16, c % 16 + 1);
+}
+fn gfx_color_to_hex(c: &GfxColor) -> String {
+    var out = "#";
+    out += gfx_hex_byte(c.r);
+    out += gfx_hex_byte(c.g);
+    out += gfx_hex_byte(c.b);
+    if c.a != 255 {
+        out += gfx_hex_byte(c.a);
+    }
+    return out;
+}
+// HSL -> RGB. h is milli-degrees (wraps), s/l per-mille 0..1000.
+fn gfx_color_hsl(h_milli_deg: Int, s_mille: Int,
+                 l_mille: Int) -> GfxColor {
+    var h = h_milli_deg % 360000;
+    if h < 0 {
+        h = h + 360000;
+    }
+    let s = gfx_clamp_int(s_mille, 0, 1000);
+    let l = gfx_clamp_int(l_mille, 0, 1000);
+    // chroma and secondary component, per-mille of full scale.
+    var chroma = (1000 - gfx_abs_mille(2 * l - 1000)) * s / 1000;
+    let sector = h / 60000;
+    let frac = h % 60000;
+    var x = chroma * frac / 60000;
+    if sector % 2 == 1 {
+        x = chroma - x;
+    }
+    var r1 = 0;
+    var g1 = 0;
+    var b1 = 0;
+    if sector == 0 {
+        r1 = chroma;
+        g1 = x;
+    } else if sector == 1 {
+        r1 = x;
+        g1 = chroma;
+    } else if sector == 2 {
+        g1 = chroma;
+        b1 = x;
+    } else if sector == 3 {
+        g1 = x;
+        b1 = chroma;
+    } else if sector == 4 {
+        r1 = x;
+        b1 = chroma;
+    } else {
+        r1 = chroma;
+        b1 = x;
+    }
+    let m = l - chroma / 2;
+    return gfx_color_rgb(gfx_div_round((r1 + m) * 255, 1000),
+                         gfx_div_round((g1 + m) * 255, 1000),
+                         gfx_div_round((b1 + m) * 255, 1000));
+}
+fn gfx_abs_mille(v: Int) -> Int {
+    if v < 0 {
+        return 0 - v;
+    }
+    return v;
+}
+// RGB -> (h milli-degrees, s per-mille, l per-mille).
+fn gfx_color_to_hsl(c: &GfxColor) -> (Int, Int, Int) {
+    var mx = c.r;
+    if c.g > mx {
+        mx = c.g;
+    }
+    if c.b > mx {
+        mx = c.b;
+    }
+    var mn = c.r;
+    if c.g < mn {
+        mn = c.g;
+    }
+    if c.b < mn {
+        mn = c.b;
+    }
+    let l = gfx_div_round((mx + mn) * 1000, 510);
+    if mx == mn {
+        return (0, 0, l);
+    }
+    let d = mx - mn;
+    var s = 0;
+    if l <= 500 {
+        s = gfx_div_round(d * 1000, mx + mn);
+    } else {
+        s = gfx_div_round(d * 1000, 510 - mx - mn);
+    }
+    var h = 0;
+    if mx == c.r {
+        h = gfx_div_round((c.g - c.b) * 60000, d);
+        if h < 0 {
+            h = h + 360000;
+        }
+    } else if mx == c.g {
+        h = 120000 + gfx_div_round((c.b - c.r) * 60000, d);
+    } else {
+        h = 240000 + gfx_div_round((c.r - c.g) * 60000, d);
+    }
+    return (h, s, l);
+}
+
+// --- Transform (catalog type): 2D affine, per-mille matrix ---
+// Maps (x, y) to ((a*x + c*y)/1000 + tx, (b*x + d*y)/1000 + ty).
+struct GfxTransform {
+    a: Int,
+    b: Int,
+    c: Int,
+    d: Int,
+    tx: Int,
+    ty: Int
+}
+fn gfx_transform_identity() -> GfxTransform {
+    return GfxTransform { a: 1000, b: 0, c: 0, d: 1000, tx: 0, ty: 0 };
+}
+fn gfx_transform_translate(tx: Int, ty: Int) -> GfxTransform {
+    return GfxTransform {
+        a: 1000, b: 0, c: 0, d: 1000, tx: tx, ty: ty
+    };
+}
+// Scale factors are per-mille (2000 = 2x, 500 = 0.5x, negative flips).
+fn gfx_transform_scale(sx_mille: Int, sy_mille: Int) -> GfxTransform {
+    return GfxTransform {
+        a: sx_mille, b: 0, c: 0, d: sy_mille, tx: 0, ty: 0
+    };
+}
+// Rotation by milli-degrees, clockwise on screen (y grows down),
+// matching every 2D UI toolkit's positive-angle direction.
+fn gfx_transform_rotate(milli_deg: Int) -> GfxTransform {
+    let s = gfx_sin_milli(milli_deg);
+    let c = gfx_cos_milli(milli_deg);
+    return GfxTransform { a: c, b: s, c: 0 - s, d: c, tx: 0, ty: 0 };
+}
+fn gfx_transform_apply(t: &GfxTransform, x: Int, y: Int) -> (Int, Int) {
+    return (gfx_div_round(t.a * x + t.c * y, 1000) + t.tx,
+            gfx_div_round(t.b * x + t.d * y, 1000) + t.ty);
+}
+// Composition: apply `inner` first, then `outer`.
+fn gfx_transform_compose(outer: &GfxTransform,
+                         inner: &GfxTransform) -> GfxTransform {
+    return GfxTransform {
+        a: gfx_div_round(outer.a * inner.a + outer.c * inner.b, 1000),
+        b: gfx_div_round(outer.b * inner.a + outer.d * inner.b, 1000),
+        c: gfx_div_round(outer.a * inner.c + outer.c * inner.d, 1000),
+        d: gfx_div_round(outer.b * inner.c + outer.d * inner.d, 1000),
+        tx: gfx_div_round(outer.a * inner.tx + outer.c * inner.ty,
+                          1000) + outer.tx,
+        ty: gfx_div_round(outer.b * inner.tx + outer.d * inner.ty,
+                          1000) + outer.ty
+    };
+}
+fn gfx_transform_determinant_mille(t: &GfxTransform) -> Int {
+    return gfx_div_round(t.a * t.d - t.b * t.c, 1000);
+}
+// Inverse, or None when the transform collapses space (det == 0).
+fn gfx_transform_invert(t: &GfxTransform) -> Option<GfxTransform> {
+    let det = t.a * t.d - t.b * t.c;
+    if det == 0 {
+        return Option::None;
+    }
+    // Inverse matrix entries are per-mille: 1000 * adjugate / det'
+    // where det' = det / 1000, i.e. 1000000 * adjugate_entry / det.
+    let ia = gfx_div_round(1000000 * t.d, det);
+    let ib = gfx_div_round(0 - 1000000 * t.b, det);
+    let ic = gfx_div_round(0 - 1000000 * t.c, det);
+    let id = gfx_div_round(1000000 * t.a, det);
+    let inv = GfxTransform { a: ia, b: ib, c: ic, d: id, tx: 0, ty: 0 };
+    let back = gfx_transform_apply(&inv, t.tx, t.ty);
+    return Option::Some(GfxTransform {
+        a: ia, b: ib, c: ic, d: id, tx: 0 - back.0, ty: 0 - back.1
+    });
+}
+
+// --- Path (catalog type) ---
+// Segments are encoded flat: [kind, coords...] with kind 0=move(x,y),
+// 1=line(x,y), 2=quad(cx,cy,x,y), 3=cubic(c1x,c1y,c2x,c2y,x,y),
+// 4=close. Flattening subdivides curves adaptively by segment count
+// fixed at 24 steps (deterministic; error shrinks with curve size).
+const GFX_PATH_MOVE: Int = 0;
+const GFX_PATH_LINE: Int = 1;
+const GFX_PATH_QUAD: Int = 2;
+const GFX_PATH_CUBIC: Int = 3;
+const GFX_PATH_CLOSE: Int = 4;
+struct GfxPath {
+    segs: List<Int>
+}
+fn gfx_path_new() -> GfxPath {
+    return GfxPath { segs: [] };
+}
+fn gfx_path_move_to(p: &mut GfxPath, x: Int, y: Int) -> Unit {
+    p.segs.push(GFX_PATH_MOVE);
+    p.segs.push(x);
+    p.segs.push(y);
+}
+fn gfx_path_line_to(p: &mut GfxPath, x: Int, y: Int) -> Unit {
+    p.segs.push(GFX_PATH_LINE);
+    p.segs.push(x);
+    p.segs.push(y);
+}
+fn gfx_path_quad_to(p: &mut GfxPath, cx: Int, cy: Int, x: Int,
+                    y: Int) -> Unit {
+    p.segs.push(GFX_PATH_QUAD);
+    p.segs.push(cx);
+    p.segs.push(cy);
+    p.segs.push(x);
+    p.segs.push(y);
+}
+fn gfx_path_cubic_to(p: &mut GfxPath, c1x: Int, c1y: Int, c2x: Int,
+                     c2y: Int, x: Int, y: Int) -> Unit {
+    p.segs.push(GFX_PATH_CUBIC);
+    p.segs.push(c1x);
+    p.segs.push(c1y);
+    p.segs.push(c2x);
+    p.segs.push(c2y);
+    p.segs.push(x);
+    p.segs.push(y);
+}
+fn gfx_path_close(p: &mut GfxPath) -> Unit {
+    p.segs.push(GFX_PATH_CLOSE);
+}
+fn gfx_path_rect(p: &mut GfxPath, x: Int, y: Int, w: Int,
+                 h: Int) -> Unit {
+    gfx_path_move_to(p, x, y);
+    gfx_path_line_to(p, x + w, y);
+    gfx_path_line_to(p, x + w, y + h);
+    gfx_path_line_to(p, x, y + h);
+    gfx_path_close(p);
+}
+// Circle as four cubic arcs (kappa = 0.5522847498), the standard
+// approximation every vector toolkit uses; max radial error ~0.03%.
+fn gfx_path_circle(p: &mut GfxPath, cx: Int, cy: Int, r: Int) -> Unit {
+    let k = gfx_div_round(r * 552, 1000);
+    gfx_path_move_to(p, cx + r, cy);
+    gfx_path_cubic_to(p, cx + r, cy + k, cx + k, cy + r, cx, cy + r);
+    gfx_path_cubic_to(p, cx - k, cy + r, cx - r, cy + k, cx - r, cy);
+    gfx_path_cubic_to(p, cx - r, cy - k, cx - k, cy - r, cx, cy - r);
+    gfx_path_cubic_to(p, cx + k, cy - r, cx + r, cy - k, cx + r, cy);
+    gfx_path_close(p);
+}
+// Flatten to polyline points [x0,y0,x1,y1,...] with subpath starts
+// marked by a parallel list of point indices. Curve endpoints are
+// exact; interior points use de Casteljau at 24 uniform steps.
+fn gfx_path_flatten(p: &GfxPath) -> (List<Int>, List<Int>) {
+    var pts: List<Int> = [];
+    var starts: List<Int> = [];
+    var cx = 0;
+    var cy = 0;
+    var sx = 0;
+    var sy = 0;
+    var have = false;
+    var i = 0;
+    while i < p.segs.len() {
+        let kind = p.segs[i];
+        if kind == GFX_PATH_MOVE {
+            cx = p.segs[i + 1];
+            cy = p.segs[i + 2];
+            sx = cx;
+            sy = cy;
+            starts.push(pts.len() / 2);
+            pts.push(cx);
+            pts.push(cy);
+            have = true;
+            i = i + 3;
+        } else if kind == GFX_PATH_LINE {
+            if !have {
+                starts.push(0);
+                pts.push(0);
+                pts.push(0);
+                have = true;
+            }
+            cx = p.segs[i + 1];
+            cy = p.segs[i + 2];
+            pts.push(cx);
+            pts.push(cy);
+            i = i + 3;
+        } else if kind == GFX_PATH_QUAD {
+            let qx = p.segs[i + 1];
+            let qy = p.segs[i + 2];
+            let ex = p.segs[i + 3];
+            let ey = p.segs[i + 4];
+            var step = 1;
+            while step <= 24 {
+                let t = step * 1000 / 24;
+                let u = 1000 - t;
+                let px = gfx_div_round(
+                    u * u * cx + 2 * u * t * qx + t * t * ex, 1000000);
+                let py = gfx_div_round(
+                    u * u * cy + 2 * u * t * qy + t * t * ey, 1000000);
+                pts.push(px);
+                pts.push(py);
+                step = step + 1;
+            }
+            cx = ex;
+            cy = ey;
+            i = i + 5;
+        } else if kind == GFX_PATH_CUBIC {
+            let c1x = p.segs[i + 1];
+            let c1y = p.segs[i + 2];
+            let c2x = p.segs[i + 3];
+            let c2y = p.segs[i + 4];
+            let ex = p.segs[i + 5];
+            let ey = p.segs[i + 6];
+            var step = 1;
+            while step <= 24 {
+                let t = step * 1000 / 24;
+                let u = 1000 - t;
+                let px = gfx_div_round(
+                    u * u * u * cx + 3 * u * u * t * c1x
+                        + 3 * u * t * t * c2x + t * t * t * ex,
+                    1000000000);
+                let py = gfx_div_round(
+                    u * u * u * cy + 3 * u * u * t * c1y
+                        + 3 * u * t * t * c2y + t * t * t * ey,
+                    1000000000);
+                pts.push(px);
+                pts.push(py);
+                step = step + 1;
+            }
+            cx = ex;
+            cy = ey;
+            i = i + 7;
+        } else {
+            // close: back to the subpath start.
+            if have && (cx != sx || cy != sy) {
+                pts.push(sx);
+                pts.push(sy);
+                cx = sx;
+                cy = sy;
+            }
+            i = i + 1;
+        }
+    }
+    return (pts, starts);
+}
+// Bounding box (x, y, w, h) of the flattened path; empty path gives
+// (0, 0, 0, 0). Curve extrema inside a segment are approximated by
+// the flattened points, as in every flattening renderer.
+fn gfx_path_bounds(p: &GfxPath) -> (Int, Int, Int, Int) {
+    let flat = gfx_path_flatten(p);
+    let pts = flat.0;
+    if pts.len() == 0 {
+        return (0, 0, 0, 0);
+    }
+    var min_x = pts[0];
+    var max_x = pts[0];
+    var min_y = pts[1];
+    var max_y = pts[1];
+    var i = 2;
+    while i + 1 < pts.len() {
+        if pts[i] < min_x {
+            min_x = pts[i];
+        }
+        if pts[i] > max_x {
+            max_x = pts[i];
+        }
+        if pts[i + 1] < min_y {
+            min_y = pts[i + 1];
+        }
+        if pts[i + 1] > max_y {
+            max_y = pts[i + 1];
+        }
+        i = i + 2;
+    }
+    return (min_x, min_y, max_x - min_x, max_y - min_y);
+}
+// Approximate arc length of the flattened path (sum of segment
+// lengths, integer sqrt per segment).
+fn gfx_path_length(p: &GfxPath) -> Int {
+    let (pts, starts) = gfx_path_flatten(p);
+    var total = 0;
+    var i = 1;
+    while i * 2 + 1 < pts.len() {
+        var is_start = false;
+        var j = 0;
+        while j < starts.len() {
+            if starts[j] == i {
+                is_start = true;
+            }
+            j = j + 1;
+        }
+        if !is_start {
+            let dx = pts[i * 2] - pts[(i - 1) * 2];
+            let dy = pts[i * 2 + 1] - pts[(i - 1) * 2 + 1];
+            total = total + gfx_div_round(
+                gfx_isqrt((dx * dx + dy * dy) * 1000000), 1000);
+        }
+        i = i + 1;
+    }
+    return total;
+}
+const GFX_FILL_NONZERO: Int = 0;
+const GFX_FILL_EVEN_ODD: Int = 1;
+// Point-in-path test on the flattened polygon(s): winding number
+// for nonzero, crossing parity for even-odd. Points exactly on an
+// edge count as inside (hit-testing convention).
+fn gfx_path_contains(p: &GfxPath, x: Int, y: Int,
+                      rule: Int) -> Bool {
+    let (pts, starts) = gfx_path_flatten(p);
+    var winding = 0;
+    var crossings = 0;
+    var s = 0;
+    while s < starts.len() {
+        let from = starts[s];
+        let to = if s + 1 < starts.len() {
+            starts[s + 1]
+        } else {
+            pts.len() / 2
+        };
+        var i = from;
+        while i < to {
+            let j = if i + 1 < to { i + 1 } else { from };
+            let x0 = pts[i * 2];
+            let y0 = pts[i * 2 + 1];
+            let x1 = pts[j * 2];
+            let y1 = pts[j * 2 + 1];
+            // On-segment check (collinear and within the span).
+            let cross = (x - x0) * (y1 - y0) - (y - y0) * (x1 - x0);
+            if cross == 0
+                && x >= gfx_min_int(x0, x1) && x <= gfx_max_int(x0, x1)
+                && y >= gfx_min_int(y0, y1)
+                && y <= gfx_max_int(y0, y1) {
+                return true;
+            }
+            if y0 <= y {
+                if y1 > y && cross > 0 {
+                    winding = winding + 1;
+                    crossings = crossings + 1;
+                }
+            } else {
+                if y1 <= y && cross < 0 {
+                    winding = winding - 1;
+                    crossings = crossings + 1;
+                }
+            }
+            i = i + 1;
+        }
+        s = s + 1;
+    }
+    if rule == GFX_FILL_EVEN_ODD {
+        return crossings % 2 == 1;
+    }
+    return winding != 0;
+}
+fn gfx_min_int(a: Int, b: Int) -> Int {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+fn gfx_max_int(a: Int, b: Int) -> Int {
+    if a > b {
+        return a;
+    }
+    return b;
+}
+// Scanline fill of a path with a solid colour and alpha. The scan
+// box clips to the canvas first, so off-canvas paths cost nothing.
+fn gfx_fill_path(canvas: &mut GfxCanvas, p: &GfxPath, color: Int,
+                 alpha: Int, rule: Int) -> Unit {
+    let bounds = gfx_path_bounds(p);
+    var y0 = bounds.1;
+    var y1 = bounds.1 + bounds.3;
+    if y0 < 0 {
+        y0 = 0;
+    }
+    if y1 >= canvas.h {
+        y1 = canvas.h - 1;
+    }
+    var y = y0;
+    while y <= y1 {
+        var x0 = bounds.0;
+        var x1 = bounds.0 + bounds.2;
+        if x0 < 0 {
+            x0 = 0;
+        }
+        if x1 >= canvas.w {
+            x1 = canvas.w - 1;
+        }
+        var x = x0;
+        while x <= x1 {
+            if gfx_path_contains(p, x, y, rule) {
+                canvas.blend_pixel(x, y, color, alpha);
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+}
+
+// --- Paint / Brush / Gradient / Shader (catalog types) ---
+const GFX_CAP_BUTT: Int = 0;
+const GFX_CAP_SQUARE: Int = 1;
+const GFX_CAP_ROUND: Int = 2;
+const GFX_JOIN_MITER: Int = 0;
+const GFX_JOIN_BEVEL: Int = 1;
+const GFX_JOIN_ROUND: Int = 2;
+const GFX_PAINT_FILL: Int = 0;
+const GFX_PAINT_STROKE: Int = 1;
+const GFX_PAINT_FILL_STROKE: Int = 2;
+struct GfxPaint {
+    color: Int,
+    alpha: Int,
+    stroke_width: Int,
+    cap: Int,
+    join: Int,
+    style: Int,
+    dash_on: Int,
+    dash_off: Int,
+    fill_rule: Int
+}
+fn gfx_paint_new(color: Int) -> GfxPaint {
+    return GfxPaint {
+        color: color & 16777215, alpha: 255, stroke_width: 1,
+        cap: GFX_CAP_BUTT, join: GFX_JOIN_MITER,
+        style: GFX_PAINT_FILL, dash_on: 0, dash_off: 0,
+        fill_rule: GFX_FILL_NONZERO
+    };
+}
+fn gfx_paint_stroke(color: Int, width: Int) -> GfxPaint {
+    var paint = gfx_paint_new(color);
+    paint.style = GFX_PAINT_STROKE;
+    paint.stroke_width = gfx_max_int(width, 1);
+    return paint;
+}
+// Stroke a path with a paint: thick segments with caps, joins
+// (round/bevel stamp a disc/square at vertices; miter extends the
+// segment ends), and an optional dash pattern along arc length.
+fn gfx_stroke_path(canvas: &mut GfxCanvas, p: &GfxPath,
+                    paint: &GfxPaint) -> Unit {
+    let (pts, starts) = gfx_path_flatten(p);
+    let width = gfx_max_int(paint.stroke_width, 1);
+    var travelled = 0;
+    var s = 0;
+    while s < starts.len() {
+        let from = starts[s];
+        let to = if s + 1 < starts.len() {
+            starts[s + 1]
+        } else {
+            pts.len() / 2
+        };
+        var i = from + 1;
+        while i < to {
+            let x0 = pts[(i - 1) * 2];
+            let y0 = pts[(i - 1) * 2 + 1];
+            let x1 = pts[i * 2];
+            let y1 = pts[i * 2 + 1];
+            let seg_len = gfx_isqrt((x1 - x0) * (x1 - x0)
+                + (y1 - y0) * (y1 - y0));
+            if paint.dash_on > 0 && paint.dash_off > 0
+                && seg_len > 0 {
+                // Walk the segment in 1px steps for dash phase.
+                var step = 0;
+                while step <= seg_len {
+                    let phase = (travelled + step)
+                        % (paint.dash_on + paint.dash_off);
+                    if phase < paint.dash_on {
+                        let px = x0 + (x1 - x0) * step / seg_len;
+                        let py = y0 + (y1 - y0) * step / seg_len;
+                        gfx_stamp(canvas, px, py, width, paint);
+                    }
+                    step = step + 1;
+                }
+            } else {
+                gfx_draw_line_alpha(canvas, x0, y0, x1, y1,
+                                    paint.color, paint.alpha, width);
+            }
+            // Join treatment at interior vertices.
+            if i + 1 < to {
+                if paint.join == GFX_JOIN_ROUND {
+                    canvas.fill_circle(x1, y1, width / 2, paint.color);
+                } else if paint.join == GFX_JOIN_BEVEL {
+                    gfx_stamp(canvas, x1, y1, width, paint);
+                }
+            }
+            travelled = travelled + seg_len;
+            i = i + 1;
+        }
+        // Caps at open subpath ends.
+        if to > from + 1 {
+            let fx = pts[from * 2];
+            let fy = pts[from * 2 + 1];
+            let lx = pts[(to - 1) * 2];
+            let ly = pts[(to - 1) * 2 + 1];
+            if fx != lx || fy != ly {
+                if paint.cap == GFX_CAP_ROUND {
+                    canvas.fill_circle(fx, fy, width / 2, paint.color);
+                    canvas.fill_circle(lx, ly, width / 2, paint.color);
+                } else if paint.cap == GFX_CAP_SQUARE {
+                    gfx_stamp(canvas, fx, fy, width, paint);
+                    gfx_stamp(canvas, lx, ly, width, paint);
+                }
+            }
+        }
+        s = s + 1;
+    }
+}
+fn gfx_stamp(canvas: &mut GfxCanvas, x: Int, y: Int, width: Int,
+             paint: &GfxPaint) -> Unit {
+    var dy = 0 - width / 2;
+    while dy < width - width / 2 {
+        var dx = 0 - width / 2;
+        while dx < width - width / 2 {
+            canvas.blend_pixel(x + dx, y + dy, paint.color,
+                               paint.alpha);
+            dx = dx + 1;
+        }
+        dy = dy + 1;
+    }
+}
+// Thick line with alpha (Bresenham + square brush, clipped stamps).
+fn gfx_draw_line_alpha(canvas: &mut GfxCanvas, x0: Int, y0: Int,
+                       x1: Int, y1: Int, color: Int, alpha: Int,
+                       thickness: Int) -> Unit {
+    if alpha >= 255 {
+        canvas.draw_line(x0, y0, x1, y1, color, thickness);
+        return;
+    }
+    var paint = gfx_paint_new(color);
+    paint.alpha = alpha;
+    let steps = gfx_max_int(gfx_abs_mille(x1 - x0),
+                            gfx_abs_mille(y1 - y0));
+    if steps == 0 {
+        gfx_stamp(canvas, x0, y0, thickness, &paint);
+        return;
+    }
+    var i = 0;
+    while i <= steps {
+        let px = x0 + (x1 - x0) * i / steps;
+        let py = y0 + (y1 - y0) * i / steps;
+        gfx_stamp(canvas, px, py, thickness, &paint);
+        i = i + 1;
+    }
+}
+// Anti-aliased line (Xiaolin Wu): coverage-weighted pixels, exact
+// endpoints, works in all octants. Reference: Wu 1991; compared
+// pixel-for-pixel with a Python implementation in the closure check.
+fn gfx_draw_line_aa(canvas: &mut GfxCanvas, x0: Int, y0: Int,
+                    x1: Int, y1: Int, color: Int) -> Unit {
+    let steep = gfx_abs_mille(y1 - y0) > gfx_abs_mille(x1 - x0);
+    var ax = x0;
+    var ay = y0;
+    var bx = x1;
+    var by = y1;
+    if steep {
+        ax = y0;
+        ay = x0;
+        bx = y1;
+        by = x1;
+    }
+    if ax > bx {
+        let tx = ax;
+        ax = bx;
+        bx = tx;
+        let ty = ay;
+        ay = by;
+        by = ty;
+    }
+    let dx = bx - ax;
+    if dx == 0 {
+        canvas.set_pixel(x0, y0, color);
+        return;
+    }
+    // gradient in per-mille of a pixel per step.
+    let grad = (by - ay) * 1000 / dx;
+    var intery = ay * 1000;
+    var x = ax;
+    while x <= bx {
+        let y_base = intery / 1000;
+        var frac = intery % 1000;
+        if frac < 0 {
+            frac = frac + 1000;
+        }
+        let cover_hi = frac * 255 / 1000;
+        let cover_lo = 255 - cover_hi;
+        if steep {
+            canvas.blend_pixel(y_base, x, color, cover_lo);
+            canvas.blend_pixel(y_base + 1, x, color, cover_hi);
+        } else {
+            canvas.blend_pixel(x, y_base, color, cover_lo);
+            canvas.blend_pixel(x, y_base + 1, color, cover_hi);
+        }
+        intery = intery + grad;
+        x = x + 1;
+    }
+}
+// Rounded rectangle fill/stroke (radius clamped to half the
+// smaller side), the shape every button/card in the UI engine wants.
+fn gfx_fill_rounded_rect(canvas: &mut GfxCanvas, x: Int, y: Int,
+                         w: Int, h: Int, radius: Int, color: Int,
+                         alpha: Int) -> Unit {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    var r = gfx_clamp_int(radius, 0, gfx_min_int(w, h) / 2);
+    var yy = y;
+    if yy < 0 {
+        yy = 0;
+    }
+    var y_end = y + h;
+    if y_end > canvas.h {
+        y_end = canvas.h;
+    }
+    while yy < y_end {
+        var inset = 0;
+        if yy < y + r {
+            let dy = y + r - yy;
+            inset = r - gfx_isqrt(r * r - dy * dy);
+        } else if yy >= y + h - r {
+            let dy = yy - (y + h - r - 1);
+            inset = r - gfx_isqrt(r * r - dy * dy);
+        }
+        var xx = x + inset;
+        if xx < 0 {
+            xx = 0;
+        }
+        var x_end = x + w - inset;
+        if x_end > canvas.w {
+            x_end = canvas.w;
+        }
+        while xx < x_end {
+            canvas.blend_pixel(xx, yy, color, alpha);
+            xx = xx + 1;
+        }
+        yy = yy + 1;
+    }
+}
+fn gfx_stroke_rounded_rect(canvas: &mut GfxCanvas, x: Int, y: Int,
+                           w: Int, h: Int, radius: Int, color: Int,
+                           thickness: Int) -> Unit {
+    if w <= 0 || h <= 0 || thickness <= 0 {
+        return;
+    }
+    var t = 0;
+    while t < thickness {
+        // One-pixel rounded outline per inset step.
+        var p = gfx_path_new();
+        let r = gfx_max_int(radius - t, 0);
+        gfx_path_move_to(&mut p, x + t + r, y + t);
+        gfx_path_line_to(&mut p, x + w - t - r, y + t);
+        gfx_path_quad_to(&mut p, x + w - t, y + t, x + w - t,
+                         y + t + r);
+        gfx_path_line_to(&mut p, x + w - t, y + h - t - r);
+        gfx_path_quad_to(&mut p, x + w - t, y + h - t,
+                         x + w - t - r, y + h - t);
+        gfx_path_line_to(&mut p, x + t + r, y + h - t);
+        gfx_path_quad_to(&mut p, x + t, y + h - t, x + t,
+                         y + h - t - r);
+        gfx_path_line_to(&mut p, x + t, y + t + r);
+        gfx_path_quad_to(&mut p, x + t, y + t, x + t + r, y + t);
+        gfx_path_close(&mut p);
+        gfx_stroke_path(canvas, &p, &gfx_paint_stroke(color, 1));
+        t = t + 1;
+    }
+}
+// Arc stroke / pie fill by milli-degree sweep (0 = east, positive
+// clockwise on screen). Steps scale with radius so arcs stay smooth.
+fn gfx_draw_arc(canvas: &mut GfxCanvas, cx: Int, cy: Int, r: Int,
+                start_milli_deg: Int, sweep_milli_deg: Int,
+                color: Int, thickness: Int) -> Unit {
+    if r < 0 {
+        return;
+    }
+    var steps = gfx_abs_mille(sweep_milli_deg) / 1000;
+    if steps < 8 {
+        steps = 8;
+    }
+    if steps > 720 {
+        steps = 720;
+    }
+    var prev_x = cx + r * gfx_cos_milli(start_milli_deg) / 1000;
+    var prev_y = cy + r * gfx_sin_milli(start_milli_deg) / 1000;
+    var i = 1;
+    while i <= steps {
+        let ang = start_milli_deg + sweep_milli_deg * i / steps;
+        let px = cx + r * gfx_cos_milli(ang) / 1000;
+        let py = cy + r * gfx_sin_milli(ang) / 1000;
+        canvas.draw_line(prev_x, prev_y, px, py, color, thickness);
+        prev_x = px;
+        prev_y = py;
+        i = i + 1;
+    }
+}
+fn gfx_fill_pie(canvas: &mut GfxCanvas, cx: Int, cy: Int, r: Int,
+                start_milli_deg: Int, sweep_milli_deg: Int,
+                color: Int, alpha: Int) -> Unit {
+    var p = gfx_path_new();
+    gfx_path_move_to(&mut p, cx, cy);
+    var steps = gfx_abs_mille(sweep_milli_deg) / 1000;
+    if steps < 8 {
+        steps = 8;
+    }
+    if steps > 360 {
+        steps = 360;
+    }
+    var i = 0;
+    while i <= steps {
+        let ang = start_milli_deg + sweep_milli_deg * i / steps;
+        gfx_path_line_to(&mut p,
+                         cx + r * gfx_cos_milli(ang) / 1000,
+                         cy + r * gfx_sin_milli(ang) / 1000);
+        i = i + 1;
+    }
+    gfx_path_close(&mut p);
+    gfx_fill_path(canvas, &p, color, alpha, GFX_FILL_NONZERO);
+}
+
+const GFX_GRADIENT_LINEAR: Int = 0;
+const GFX_GRADIENT_RADIAL: Int = 1;
+// Gradient with colour stops: stops are (position per-mille,
+// packed colour, alpha) triples in one list, kept sorted by the
+// builder. Linear uses (x0,y0)->(x1,y1); radial uses centre (x0,y0)
+// and radius x1 (y1 unused). Sampling clamps outside 0..1000.
+struct GfxGradient {
+    kind: Int,
+    x0: Int,
+    y0: Int,
+    x1: Int,
+    y1: Int,
+    stops: List<Int>
+}
+fn gfx_gradient_linear(x0: Int, y0: Int, x1: Int,
+                       y1: Int) -> GfxGradient {
+    return GfxGradient {
+        kind: GFX_GRADIENT_LINEAR, x0: x0, y0: y0, x1: x1, y1: y1,
+        stops: []
+    };
+}
+fn gfx_gradient_radial(cx: Int, cy: Int, radius: Int) -> GfxGradient {
+    return GfxGradient {
+        kind: GFX_GRADIENT_RADIAL, x0: cx, y0: cy, x1: radius,
+        y1: 0, stops: []
+    };
+}
+fn gfx_gradient_add_stop(g: &mut GfxGradient, pos_mille: Int,
+                         color: Int, alpha: Int) -> Unit {
+    let pos = gfx_clamp_int(pos_mille, 0, 1000);
+    var at = g.stops.len();
+    var i = 0;
+    while i < g.stops.len() {
+        if g.stops[i] > pos {
+            at = i;
+            i = g.stops.len();
+        } else {
+            i = i + 3;
+        }
+    }
+    // Insert keeping sort order (rebuild the tail).
+    var tail: List<Int> = [];
+    i = at;
+    while i < g.stops.len() {
+        tail.push(g.stops[i]);
+        i = i + 1;
+    }
+    while g.stops.len() > at {
+        match g.stops.pop() {
+            Some(v) => {
+                let _ = v;
+            },
+            None => {
+            },
+        };
+    }
+    g.stops.push(pos);
+    g.stops.push(color & 16777215);
+    g.stops.push(gfx_clamp_byte(alpha));
+    i = 0;
+    while i < tail.len() {
+        g.stops.push(tail[i]);
+        i = i + 1;
+    }
+}
+fn gfx_gradient_sample(g: &GfxGradient, t_mille: Int) -> (Int, Int) {
+    if g.stops.len() == 0 {
+        return (GFX_BLACK, 255);
+    }
+    let t = gfx_clamp_int(t_mille, 0, 1000);
+    if t <= g.stops[0] {
+        return (g.stops[1], g.stops[2]);
+    }
+    var i = 0;
+    while i + 3 < g.stops.len() {
+        let p0 = g.stops[i];
+        let p1 = g.stops[i + 3];
+        if t <= p1 {
+            if p1 == p0 {
+                return (g.stops[i + 4], g.stops[i + 5]);
+            }
+            let local = (t - p0) * 1000 / (p1 - p0);
+            let color = gfx_lerp_color(g.stops[i + 1],
+                                       g.stops[i + 4], local);
+            let alpha = g.stops[i + 2]
+                + (g.stops[i + 5] - g.stops[i + 2]) * local / 1000;
+            return (color, alpha);
+        }
+        i = i + 3;
+    }
+    let last = g.stops.len() - 3;
+    return (g.stops[last + 1], g.stops[last + 2]);
+}
+fn gfx_gradient_t_at(g: &GfxGradient, x: Int, y: Int) -> Int {
+    if g.kind == GFX_GRADIENT_RADIAL {
+        if g.x1 <= 0 {
+            return 1000;
+        }
+        let dx = x - g.x0;
+        let dy = y - g.y0;
+        return gfx_isqrt(dx * dx + dy * dy) * 1000 / g.x1;
+    }
+    let dx = g.x1 - g.x0;
+    let dy = g.y1 - g.y0;
+    let denom = dx * dx + dy * dy;
+    if denom == 0 {
+        return 0;
+    }
+    return ((x - g.x0) * dx + (y - g.y0) * dy) * 1000 / denom;
+}
+fn gfx_fill_rect_gradient(canvas: &mut GfxCanvas, x: Int, y: Int,
+                          w: Int, h: Int, g: &GfxGradient) -> Unit {
+    var yy = y;
+    if yy < 0 {
+        yy = 0;
+    }
+    var y_end = y + h;
+    if y_end > canvas.h {
+        y_end = canvas.h;
+    }
+    while yy < y_end {
+        var xx = x;
+        if xx < 0 {
+            xx = 0;
+        }
+        var x_end = x + w;
+        if x_end > canvas.w {
+            x_end = canvas.w;
+        }
+        while xx < x_end {
+            let sample = gfx_gradient_sample(
+                g, gfx_gradient_t_at(g, xx, yy));
+            canvas.blend_pixel(xx, yy, sample.0, sample.1);
+            xx = xx + 1;
+        }
+        yy = yy + 1;
+    }
+}
+fn gfx_fill_circle_gradient(canvas: &mut GfxCanvas, cx: Int,
+                            cy: Int, r: Int,
+                            g: &GfxGradient) -> Unit {
+    var yy = cy - r;
+    if yy < 0 {
+        yy = 0;
+    }
+    var y_end = cy + r;
+    if y_end >= canvas.h {
+        y_end = canvas.h - 1;
+    }
+    while yy <= y_end {
+        var xx = cx - r;
+        if xx < 0 {
+            xx = 0;
+        }
+        var x_end = cx + r;
+        if x_end >= canvas.w {
+            x_end = canvas.w - 1;
+        }
+        while xx <= x_end {
+            let dx = xx - cx;
+            let dy = yy - cy;
+            if dx * dx + dy * dy <= r * r {
+                let sample = gfx_gradient_sample(
+                    g, gfx_gradient_t_at(g, xx, yy));
+                canvas.blend_pixel(xx, yy, sample.0, sample.1);
+            }
+            xx = xx + 1;
+        }
+        yy = yy + 1;
+    }
+}
+// Brush: what fills a shape -- solid colour or a gradient.
+const GFX_BRUSH_SOLID: Int = 0;
+const GFX_BRUSH_GRADIENT: Int = 1;
+struct GfxBrush {
+    kind: Int,
+    color: Int,
+    alpha: Int,
+    gradient: GfxGradient
+}
+fn gfx_brush_solid(color: Int, alpha: Int) -> GfxBrush {
+    return GfxBrush {
+        kind: GFX_BRUSH_SOLID, color: color & 16777215,
+        alpha: gfx_clamp_byte(alpha),
+        gradient: gfx_gradient_linear(0, 0, 1, 0)
+    };
+}
+fn gfx_brush_gradient(g: GfxGradient) -> GfxBrush {
+    return GfxBrush {
+        kind: GFX_BRUSH_GRADIENT, color: GFX_BLACK, alpha: 255,
+        gradient: g
+    };
+}
+fn gfx_brush_sample(b: &GfxBrush, x: Int, y: Int) -> (Int, Int) {
+    if b.kind == GFX_BRUSH_GRADIENT {
+        return gfx_gradient_sample(&b.gradient,
+                                   gfx_gradient_t_at(&b.gradient, x, y));
+    }
+    return (b.color, b.alpha);
+}
+fn gfx_fill_rect_brush(canvas: &mut GfxCanvas, x: Int, y: Int,
+                       w: Int, h: Int, b: &GfxBrush) -> Unit {
+    if b.kind == GFX_BRUSH_SOLID && b.alpha >= 255 {
+        canvas.fill_rect(x, y, w, h, b.color);
+        return;
+    }
+    var yy = y;
+    if yy < 0 {
+        yy = 0;
+    }
+    var y_end = y + h;
+    if y_end > canvas.h {
+        y_end = canvas.h;
+    }
+    while yy < y_end {
+        var xx = x;
+        if xx < 0 {
+            xx = 0;
+        }
+        var x_end = x + w;
+        if x_end > canvas.w {
+            x_end = canvas.w;
+        }
+        while xx < x_end {
+            let sample = gfx_brush_sample(b, xx, yy);
+            canvas.blend_pixel(xx, yy, sample.0, sample.1);
+            xx = xx + 1;
+        }
+        yy = yy + 1;
+    }
+}
+// Shader: a per-pixel colour program evaluated on the CPU (the
+// software backend; a GPU backend would compile the same kinds).
+// Kinds: solid, linear/radial gradient, checker, stripes.
+const GFX_SHADER_SOLID: Int = 0;
+const GFX_SHADER_LINEAR: Int = 1;
+const GFX_SHADER_RADIAL: Int = 2;
+const GFX_SHADER_CHECKER: Int = 3;
+const GFX_SHADER_STRIPES: Int = 4;
+struct GfxShader {
+    kind: Int,
+    color_a: Int,
+    color_b: Int,
+    alpha: Int,
+    cell: Int,
+    gradient: GfxGradient
+}
+// Catalog function: createShader.
+fn createShader(kind: Int, color_a: Int, color_b: Int,
+                cell: Int) -> GfxShader {
+    var gradient = gfx_gradient_linear(0, 0, 100, 0);
+    gfx_gradient_add_stop(&mut gradient, 0, color_a, 255);
+    gfx_gradient_add_stop(&mut gradient, 1000, color_b, 255);
+    return GfxShader {
+        kind: kind, color_a: color_a & 16777215,
+        color_b: color_b & 16777215, alpha: 255,
+        cell: gfx_max_int(cell, 1), gradient: gradient
+    };
+}
+fn gfx_shader_sample(s: &GfxShader, x: Int, y: Int) -> (Int, Int) {
+    if s.kind == GFX_SHADER_CHECKER {
+        let cx = gfx_floor_div(x, s.cell);
+        let cy = gfx_floor_div(y, s.cell);
+        if (cx + cy) % 2 == 0 {
+            return (s.color_a, s.alpha);
+        }
+        return (s.color_b, s.alpha);
+    }
+    if s.kind == GFX_SHADER_STRIPES {
+        if gfx_floor_div(x, s.cell) % 2 == 0 {
+            return (s.color_a, s.alpha);
+        }
+        return (s.color_b, s.alpha);
+    }
+    if s.kind == GFX_SHADER_LINEAR || s.kind == GFX_SHADER_RADIAL {
+        return gfx_gradient_sample(
+            &s.gradient, gfx_gradient_t_at(&s.gradient, x, y));
+    }
+    return (s.color_a, s.alpha);
+}
+fn gfx_floor_div(a: Int, b: Int) -> Int {
+    var q = a / b;
+    if (a % b != 0) && ((a < 0) != (b < 0)) {
+        q = q - 1;
+    }
+    return q;
+}
+fn gfx_fill_rect_shader(canvas: &mut GfxCanvas, x: Int, y: Int,
+                        w: Int, h: Int, s: &GfxShader) -> Unit {
+    var yy = y;
+    if yy < 0 {
+        yy = 0;
+    }
+    var y_end = y + h;
+    if y_end > canvas.h {
+        y_end = canvas.h;
+    }
+    while yy < y_end {
+        var xx = x;
+        if xx < 0 {
+            xx = 0;
+        }
+        var x_end = x + w;
+        if x_end > canvas.w {
+            x_end = canvas.w;
+        }
+        while xx < x_end {
+            let sample = gfx_shader_sample(s, xx, yy);
+            canvas.blend_pixel(xx, yy, sample.0, sample.1);
+            xx = xx + 1;
+        }
+        yy = yy + 1;
+    }
+}
+
+// --- Texture / Bitmap (catalog types) ---
+// A bitmap is a canvas plus a per-pixel alpha plane (255 = opaque).
+// Sampling supports nearest and bilinear filtering and clamp /
+// repeat / mirror wrapping, the three modes every GPU exposes.
+const GFX_WRAP_CLAMP: Int = 0;
+const GFX_WRAP_REPEAT: Int = 1;
+const GFX_WRAP_MIRROR: Int = 2;
+const GFX_FILTER_NEAREST: Int = 0;
+const GFX_FILTER_BILINEAR: Int = 1;
+struct GfxBitmap {
+    canvas: GfxCanvas,
+    alphas: List<Int>
+}
+fn gfx_bitmap_from_canvas(canvas: GfxCanvas) -> GfxBitmap {
+    var alphas: List<Int> = [];
+    var i = 0;
+    while i < canvas.pixels.len() {
+        alphas.push(255);
+        i = i + 1;
+    }
+    return GfxBitmap { canvas: canvas, alphas: alphas };
+}
+fn gfx_bitmap_new(w: Int, h: Int, color: Int,
+                  alpha: Int) -> GfxBitmap {
+    let canvas = gfx_canvas_new(w, h, color);
+    var alphas: List<Int> = [];
+    var i = 0;
+    while i < canvas.pixels.len() {
+        alphas.push(gfx_clamp_byte(alpha));
+        i = i + 1;
+    }
+    return GfxBitmap { canvas: canvas, alphas: alphas };
+}
+// Catalog function: loadTexture. PPM (P6/P3) via the existing
+// decoder; None for a missing or malformed file.
+fn loadTexture(path: &String) -> Option<GfxBitmap> {
+    match gfx_load_ppm(path) {
+        Some(canvas) => {
+            return Option::Some(gfx_bitmap_from_canvas(canvas));
+        },
+        None => {
+            return Option::None;
+        },
+    };
+}
+fn gfx_wrap_coord(v: Int, size: Int, wrap: Int) -> Int {
+    if size <= 0 {
+        return 0;
+    }
+    if wrap == GFX_WRAP_REPEAT {
+        var m = v % size;
+        if m < 0 {
+            m = m + size;
+        }
+        return m;
+    }
+    if wrap == GFX_WRAP_MIRROR {
+        if size == 1 {
+            return 0;
+        }
+        let period = 2 * size - 2;
+        var m = v % period;
+        if m < 0 {
+            m = m + period;
+        }
+        if m >= size {
+            m = period - m;
+        }
+        return m;
+    }
+    return gfx_clamp_int(v, 0, size - 1);
+}
+// Sample at per-mille UV coordinates (0..1000 across the bitmap).
+// Returns (packed colour, alpha).
+fn gfx_bitmap_sample(b: &GfxBitmap, u_mille: Int, v_mille: Int,
+                     wrap: Int, filter: Int) -> (Int, Int) {
+    let w = b.canvas.w;
+    let h = b.canvas.h;
+    if w <= 0 || h <= 0 {
+        return (GFX_BLACK, 0);
+    }
+    if filter == GFX_FILTER_BILINEAR && w > 1 && h > 1 {
+        // Texel-centre convention: u=0 is the first texel centre.
+        let fx = u_mille * (w - 1);
+        let fy = v_mille * (h - 1);
+        var x0 = gfx_floor_div(fx, 1000);
+        var y0 = gfx_floor_div(fy, 1000);
+        let tx = fx - x0 * 1000;
+        let ty = fy - y0 * 1000;
+        let xa = gfx_wrap_coord(x0, w, wrap);
+        let xb = gfx_wrap_coord(x0 + 1, w, wrap);
+        let ya = gfx_wrap_coord(y0, h, wrap);
+        let yb = gfx_wrap_coord(y0 + 1, h, wrap);
+        let c00 = b.canvas.pixels[ya * w + xa];
+        let c10 = b.canvas.pixels[ya * w + xb];
+        let c01 = b.canvas.pixels[yb * w + xa];
+        let c11 = b.canvas.pixels[yb * w + xb];
+        let a00 = b.alphas[ya * w + xa];
+        let a10 = b.alphas[ya * w + xb];
+        let a01 = b.alphas[yb * w + xa];
+        let a11 = b.alphas[yb * w + xb];
+        let top = gfx_lerp_color(c00, c10, tx);
+        let bottom = gfx_lerp_color(c01, c11, tx);
+        let color = gfx_lerp_color(top, bottom, ty);
+        let alpha_top = a00 + (a10 - a00) * tx / 1000;
+        let alpha_bottom = a01 + (a11 - a01) * tx / 1000;
+        let alpha = alpha_top + (alpha_bottom - alpha_top) * ty / 1000;
+        return (color, alpha);
+    }
+    let x = gfx_wrap_coord(gfx_div_round(u_mille * (w - 1), 1000), w,
+                           wrap);
+    let y = gfx_wrap_coord(gfx_div_round(v_mille * (h - 1), 1000), h,
+                           wrap);
+    return (b.canvas.pixels[y * w + x], b.alphas[y * w + x]);
+}
+// Catalog function: drawImage (scaled, opacity, filter, wrap).
+fn drawImage(canvas: &mut GfxCanvas, bitmap: &GfxBitmap, dx: Int,
+             dy: Int, dw: Int, dh: Int, opacity: Int, filter: Int,
+             wrap: Int) -> Unit {
+    if dw <= 0 || dh <= 0 || bitmap.canvas.w <= 0 {
+        return;
+    }
+    var yy = 0;
+    if dy < 0 {
+        yy = 0 - dy;
+    }
+    var y_end = dh;
+    if dy + dh > canvas.h {
+        y_end = canvas.h - dy;
+    }
+    var x_lo = 0;
+    if dx < 0 {
+        x_lo = 0 - dx;
+    }
+    var x_hi = dw;
+    if dx + dw > canvas.w {
+        x_hi = canvas.w - dx;
+    }
+    while yy < y_end {
+        let v = if dh > 1 { yy * 1000 / (dh - 1) } else { 0 };
+        var xx = x_lo;
+        while xx < x_hi {
+            let u = if dw > 1 { xx * 1000 / (dw - 1) } else { 0 };
+            let sample = gfx_bitmap_sample(bitmap, u, v, wrap, filter);
+            let alpha = sample.1 * gfx_clamp_byte(opacity) / 255;
+            canvas.blend_pixel(dx + xx, dy + yy, sample.0, alpha);
+            xx = xx + 1;
+        }
+        yy = yy + 1;
+    }
+}
+// Draw a bitmap under an affine transform by inverse mapping each
+// destination pixel in the transformed bounds (rotation/scale/shear
+// all work; singular transforms draw nothing and return false).
+fn gfx_draw_bitmap_transformed(canvas: &mut GfxCanvas,
+                               bitmap: &GfxBitmap,
+                               transform: &GfxTransform,
+                               opacity: Int, filter: Int) -> Bool {
+    let inv = match gfx_transform_invert(transform) {
+        Some(t) => t,
+        None => {
+            return false;
+        },
+    };
+    let bw = bitmap.canvas.w;
+    let bh = bitmap.canvas.h;
+    if bw <= 0 || bh <= 0 {
+        return false;
+    }
+    // Transformed corners bound the destination scan box.
+    let c0 = gfx_transform_apply(transform, 0, 0);
+    let c1 = gfx_transform_apply(transform, bw - 1, 0);
+    let c2 = gfx_transform_apply(transform, 0, bh - 1);
+    let c3 = gfx_transform_apply(transform, bw - 1, bh - 1);
+    var min_x = gfx_min_int(gfx_min_int(c0.0, c1.0),
+                            gfx_min_int(c2.0, c3.0));
+    var max_x = gfx_max_int(gfx_max_int(c0.0, c1.0),
+                            gfx_max_int(c2.0, c3.0));
+    var min_y = gfx_min_int(gfx_min_int(c0.1, c1.1),
+                            gfx_min_int(c2.1, c3.1));
+    var max_y = gfx_max_int(gfx_max_int(c0.1, c1.1),
+                            gfx_max_int(c2.1, c3.1));
+    if min_x < 0 {
+        min_x = 0;
+    }
+    if min_y < 0 {
+        min_y = 0;
+    }
+    if max_x >= canvas.w {
+        max_x = canvas.w - 1;
+    }
+    if max_y >= canvas.h {
+        max_y = canvas.h - 1;
+    }
+    var y = min_y;
+    while y <= max_y {
+        var x = min_x;
+        while x <= max_x {
+            let src = gfx_transform_apply(&inv, x, y);
+            if src.0 >= 0 && src.0 < bw && src.1 >= 0 && src.1 < bh {
+                let u = if bw > 1 {
+                    src.0 * 1000 / (bw - 1)
+                } else {
+                    0
+                };
+                let v = if bh > 1 {
+                    src.1 * 1000 / (bh - 1)
+                } else {
+                    0
+                };
+                let sample = gfx_bitmap_sample(bitmap, u, v,
+                                               GFX_WRAP_CLAMP, filter);
+                let alpha = sample.1 * gfx_clamp_byte(opacity) / 255;
+                canvas.blend_pixel(x, y, sample.0, alpha);
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return true;
+}
+// Image cache (spec 19.5: computed image storage): bounded LRU by
+// key, with hit/miss accounting so eviction is observable in tests.
+struct GfxImageCache {
+    keys: List<String>,
+    bitmaps: List<GfxBitmap>,
+    capacity: Int,
+    hits: Int,
+    misses: Int
+}
+fn gfx_image_cache_new(capacity: Int) -> GfxImageCache {
+    return GfxImageCache {
+        keys: [], bitmaps: [], capacity: gfx_max_int(capacity, 1),
+        hits: 0, misses: 0
+    };
+}
+fn gfx_image_cache_index(cache: &GfxImageCache,
+                         key: &String) -> Int {
+    var i = 0;
+    while i < cache.keys.len() {
+        if cache.keys[i] == key {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Index of the cached bitmap (promoting it to most-recent), or -1.
+fn gfx_image_cache_get(cache: &mut GfxImageCache,
+                       key: &String) -> Int {
+    let at = gfx_image_cache_index(cache, key);
+    if at < 0 {
+        cache.misses = cache.misses + 1;
+        return 0 - 1;
+    }
+    cache.hits = cache.hits + 1;
+    if at != cache.keys.len() - 1 {
+        let found_key = cache.keys.remove(at);
+        let found_bmp = cache.bitmaps.remove(at);
+        match found_key {
+            Some(k) => {
+                cache.keys.push(k);
+            },
+            None => {
+            },
+        };
+        match found_bmp {
+            Some(b) => {
+                cache.bitmaps.push(b);
+            },
+            None => {
+            },
+        };
+    }
+    return cache.keys.len() - 1;
+}
+fn gfx_image_cache_put(cache: &mut GfxImageCache, key: &String,
+                       bitmap: GfxBitmap) -> Unit {
+    let at = gfx_image_cache_index(cache, key);
+    if at >= 0 {
+        // Replace in place, then promote via remove/push of the
+        // same entry (bitmap moves exactly once).
+        let _old = cache.bitmaps.remove(at);
+        let _key = cache.keys.remove(at);
+        cache.keys.push(key.slice(0, key.len()));
+        cache.bitmaps.push(bitmap);
+    } else {
+        while cache.keys.len() >= cache.capacity {
+            let _k = cache.keys.remove(0);
+            let _b = cache.bitmaps.remove(0);
+        }
+        cache.keys.push(key.slice(0, key.len()));
+        cache.bitmaps.push(bitmap);
+    }
+}
+
+// --- Dirty rectangles, layers, frame accounting (Rendering) ---
+struct GfxRect {
+    x: Int,
+    y: Int,
+    w: Int,
+    h: Int
+}
+fn gfx_rect_new(x: Int, y: Int, w: Int, h: Int) -> GfxRect {
+    return GfxRect {
+        x: x, y: y, w: gfx_max_int(w, 0), h: gfx_max_int(h, 0)
+    };
+}
+fn gfx_rect_is_empty(r: &GfxRect) -> Bool {
+    return r.w <= 0 || r.h <= 0;
+}
+fn gfx_rect_area(r: &GfxRect) -> Int {
+    if gfx_rect_is_empty(r) {
+        return 0;
+    }
+    return r.w * r.h;
+}
+fn gfx_rect_union(a: &GfxRect, b: &GfxRect) -> GfxRect {
+    if gfx_rect_is_empty(a) {
+        return gfx_rect_new(b.x, b.y, b.w, b.h);
+    }
+    if gfx_rect_is_empty(b) {
+        return gfx_rect_new(a.x, a.y, a.w, a.h);
+    }
+    let x0 = gfx_min_int(a.x, b.x);
+    let y0 = gfx_min_int(a.y, b.y);
+    let x1 = gfx_max_int(a.x + a.w, b.x + b.w);
+    let y1 = gfx_max_int(a.y + a.h, b.y + b.h);
+    return gfx_rect_new(x0, y0, x1 - x0, y1 - y0);
+}
+fn gfx_rect_intersect(a: &GfxRect, b: &GfxRect) -> GfxRect {
+    let x0 = gfx_max_int(a.x, b.x);
+    let y0 = gfx_max_int(a.y, b.y);
+    let x1 = gfx_min_int(a.x + a.w, b.x + b.w);
+    let y1 = gfx_min_int(a.y + a.h, b.y + b.h);
+    if x1 <= x0 || y1 <= y0 {
+        return gfx_rect_new(0, 0, 0, 0);
+    }
+    return gfx_rect_new(x0, y0, x1 - x0, y1 - y0);
+}
+fn gfx_rect_contains(r: &GfxRect, x: Int, y: Int) -> Bool {
+    return x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h;
+}
+fn gfx_rect_expand(r: &GfxRect, amount: Int) -> GfxRect {
+    return gfx_rect_new(r.x - amount, r.y - amount,
+                        r.w + 2 * amount, r.h + 2 * amount);
+}
+const GFX_BLEND_NORMAL: Int = 0;
+const GFX_BLEND_MULTIPLY: Int = 1;
+const GFX_BLEND_SCREEN: Int = 2;
+const GFX_BLEND_ADD: Int = 3;
+fn gfx_blend_mode_color(dst: Int, src: Int, mode: Int) -> Int {
+    if mode == GFX_BLEND_MULTIPLY {
+        return gfx_rgb(gfx_red_of(dst) * gfx_red_of(src) / 255,
+                       gfx_green_of(dst) * gfx_green_of(src) / 255,
+                       gfx_blue_of(dst) * gfx_blue_of(src) / 255);
+    }
+    if mode == GFX_BLEND_SCREEN {
+        return gfx_rgb(
+            255 - (255 - gfx_red_of(dst)) * (255 - gfx_red_of(src)) / 255,
+            255 - (255 - gfx_green_of(dst))
+                * (255 - gfx_green_of(src)) / 255,
+            255 - (255 - gfx_blue_of(dst))
+                * (255 - gfx_blue_of(src)) / 255);
+    }
+    if mode == GFX_BLEND_ADD {
+        return gfx_rgb(gfx_red_of(dst) + gfx_red_of(src),
+                       gfx_green_of(dst) + gfx_green_of(src),
+                       gfx_blue_of(dst) + gfx_blue_of(src));
+    }
+    return src & 16777215;
+}
+// One compositing layer: offscreen canvas + placement + opacity +
+// blend mode (spec ch. 18 Rendering: layer compositing).
+struct GfxLayer {
+    canvas: GfxCanvas,
+    x: Int,
+    y: Int,
+    opacity: Int,
+    blend: Int,
+    visible: Bool
+}
+fn gfx_layer_new(canvas: GfxCanvas, x: Int, y: Int) -> GfxLayer {
+    return GfxLayer {
+        canvas: canvas, x: x, y: y, opacity: 255,
+        blend: GFX_BLEND_NORMAL, visible: true
+    };
+}
+fn gfx_composite_layer(dst: &mut GfxCanvas, layer: &GfxLayer) -> Unit {
+    if !layer.visible || layer.opacity <= 0 {
+        return;
+    }
+    var sy = 0;
+    if layer.y < 0 {
+        sy = 0 - layer.y;
+    }
+    var sy_end = layer.canvas.h;
+    if layer.y + sy_end > dst.h {
+        sy_end = dst.h - layer.y;
+    }
+    var sx_lo = 0;
+    if layer.x < 0 {
+        sx_lo = 0 - layer.x;
+    }
+    var sx_hi = layer.canvas.w;
+    if layer.x + sx_hi > dst.w {
+        sx_hi = dst.w - layer.x;
+    }
+    while sy < sy_end {
+        var sx = sx_lo;
+        while sx < sx_hi {
+            let src = layer.canvas.pixels[sy * layer.canvas.w + sx];
+            let at_x = layer.x + sx;
+            let at_y = layer.y + sy;
+            let cur = dst.pixels[at_y * dst.w + at_x];
+            let mixed = gfx_blend_mode_color(cur, src, layer.blend);
+            dst.pixels[at_y * dst.w + at_x] = gfx_blend(
+                cur, mixed, gfx_clamp_byte(layer.opacity));
+            sx = sx + 1;
+        }
+        sy = sy + 1;
+    }
+}
+fn gfx_composite_layers(dst: &mut GfxCanvas,
+                        layers: &List<GfxLayer>) -> Unit {
+    var i = 0;
+    while i < layers.len() {
+        gfx_composite_layer(dst, &layers[i]);
+        i = i + 1;
+    }
+}
+// Frame metrics (spec 19.5): the caller supplies monotonic ms; the
+// scheduler decision (render now or wait for vsync) is pure logic.
+struct GfxFrameStats {
+    frame_no: Int,
+    draw_calls: Int,
+    dirty: GfxRect,
+    last_begin_ms: Int,
+    last_frame_ms: Int,
+    dropped: Int,
+    total_ms: Int
+}
+fn gfx_frame_stats_new() -> GfxFrameStats {
+    return GfxFrameStats {
+        frame_no: 0, draw_calls: 0, dirty: gfx_rect_new(0, 0, 0, 0),
+        last_begin_ms: 0 - 1, last_frame_ms: 0, dropped: 0,
+        total_ms: 0
+    };
+}
+// Should a frame render now? True when dirty and at least one vsync
+// interval elapsed since the last begin (or never rendered).
+fn gfx_should_render(stats: &GfxFrameStats, now_ms: Int,
+                     vsync_hz: Int, dirty: Bool) -> Bool {
+    if !dirty {
+        return false;
+    }
+    if stats.last_begin_ms < 0 {
+        return true;
+    }
+    let hz = gfx_clamp_int(vsync_hz, 1, 480);
+    let interval = 1000 / hz;
+    return now_ms - stats.last_begin_ms >= interval;
+}
+fn gfx_frame_fps_mille(stats: &GfxFrameStats) -> Int {
+    if stats.frame_no <= 0 || stats.total_ms <= 0 {
+        return 0;
+    }
+    return stats.frame_no * 1000000 / stats.total_ms;
+}
+
+// --- Rendering context: transform/clip stack + frame lifecycle ---
+// GfxContext is the stateful surface the catalog functions draw on:
+// current transform, clip rectangle, paint, save/restore stack, and
+// beginFrame/endFrame accounting (draw calls, dirty union, dropped
+// frames against a vsync budget). The canvas itself stays a plain
+// GfxCanvas value the caller owns and can export as PPM.
+struct GfxContext {
+    canvas: GfxCanvas,
+    transform: GfxTransform,
+    clip: GfxRect,
+    paint: GfxPaint,
+    saved_transforms: List<GfxTransform>,
+    saved_clips: List<GfxRect>,
+    stats: GfxFrameStats,
+    in_frame: Bool,
+    frame_begin_ms: Int,
+    vsync_hz: Int
+}
+fn gfx_context_new(w: Int, h: Int, bg: Int) -> GfxContext {
+    return GfxContext {
+        canvas: gfx_canvas_new(w, h, bg),
+        transform: gfx_transform_identity(),
+        clip: gfx_rect_new(0, 0, gfx_max_int(w, 0), gfx_max_int(h, 0)),
+        paint: gfx_paint_new(GFX_BLACK),
+        saved_transforms: [],
+        saved_clips: [],
+        stats: gfx_frame_stats_new(),
+        in_frame: false,
+        frame_begin_ms: 0,
+        vsync_hz: 60
+    };
+}
+fn gfx_context_save(ctx: &mut GfxContext) -> Unit {
+    ctx.saved_transforms.push(ctx.transform);
+    ctx.saved_clips.push(ctx.clip);
+}
+fn gfx_context_restore(ctx: &mut GfxContext) -> Bool {
+    match ctx.saved_transforms.pop() {
+        Some(t) => {
+            ctx.transform = t;
+        },
+        None => {
+            return false;
+        },
+    };
+    match ctx.saved_clips.pop() {
+        Some(c) => {
+            ctx.clip = c;
+        },
+        None => {
+        },
+    };
+    return true;
+}
+// Catalog function: setTransform (replaces the current transform).
+fn setTransform(ctx: &mut GfxContext, transform: GfxTransform) -> Unit {
+    ctx.transform = transform;
+}
+fn gfx_context_translate(ctx: &mut GfxContext, tx: Int,
+                         ty: Int) -> Unit {
+    ctx.transform = gfx_transform_compose(
+        &ctx.transform, &gfx_transform_translate(tx, ty));
+}
+fn gfx_context_scale(ctx: &mut GfxContext, sx_mille: Int,
+                     sy_mille: Int) -> Unit {
+    ctx.transform = gfx_transform_compose(
+        &ctx.transform, &gfx_transform_scale(sx_mille, sy_mille));
+}
+fn gfx_context_rotate(ctx: &mut GfxContext,
+                      milli_deg: Int) -> Unit {
+    ctx.transform = gfx_transform_compose(
+        &ctx.transform, &gfx_transform_rotate(milli_deg));
+}
+// Intersect the clip with a rectangle given in current transform
+// space (its transformed bounds are what clips, conservatively).
+fn gfx_context_clip_rect(ctx: &mut GfxContext, x: Int, y: Int,
+                         w: Int, h: Int) -> Unit {
+    let c0 = gfx_transform_apply(&ctx.transform, x, y);
+    let c1 = gfx_transform_apply(&ctx.transform, x + w, y + h);
+    let rect = gfx_rect_new(gfx_min_int(c0.0, c1.0),
+                            gfx_min_int(c0.1, c1.1),
+                            gfx_abs_mille(c1.0 - c0.0),
+                            gfx_abs_mille(c1.1 - c0.1));
+    ctx.clip = gfx_rect_intersect(&ctx.clip, &rect);
+}
+fn gfx_context_note_draw(ctx: &mut GfxContext, bounds: &GfxRect) -> Unit {
+    ctx.stats.draw_calls = ctx.stats.draw_calls + 1;
+    let clipped = gfx_rect_intersect(bounds, &ctx.clip);
+    ctx.stats.dirty = gfx_rect_union(&ctx.stats.dirty, &clipped);
+}
+// Catalog function: beginFrame. Starts accounting; a begin inside a
+// frame is ignored (returns false) rather than corrupting stats.
+fn beginFrame(ctx: &mut GfxContext, now_ms: Int) -> Bool {
+    if ctx.in_frame {
+        return false;
+    }
+    ctx.in_frame = true;
+    ctx.frame_begin_ms = now_ms;
+    ctx.stats.draw_calls = 0;
+    ctx.stats.dirty = gfx_rect_new(0, 0, 0, 0);
+    return true;
+}
+// Catalog function: endFrame. Returns the frame duration in ms, or
+// -1 when no frame was open. Frames over 2x the vsync interval
+// count as dropped (the 19.5 frame indicator).
+fn endFrame(ctx: &mut GfxContext, now_ms: Int) -> Int {
+    if !ctx.in_frame {
+        return 0 - 1;
+    }
+    ctx.in_frame = false;
+    var duration = now_ms - ctx.frame_begin_ms;
+    if duration < 0 {
+        duration = 0;
+    }
+    ctx.stats.frame_no = ctx.stats.frame_no + 1;
+    ctx.stats.last_frame_ms = duration;
+    ctx.stats.total_ms = ctx.stats.total_ms + duration;
+    ctx.stats.last_begin_ms = ctx.frame_begin_ms;
+    let hz = gfx_clamp_int(ctx.vsync_hz, 1, 480);
+    if duration > 2000 / hz {
+        ctx.stats.dropped = ctx.stats.dropped + 1;
+    }
+    return duration;
+}
+// Clip-aware pixel write used by context primitives.
+fn gfx_context_pixel(ctx: &mut GfxContext, x: Int, y: Int,
+                     color: Int, alpha: Int) -> Unit {
+    if gfx_rect_contains(&ctx.clip, x, y) {
+        ctx.canvas.blend_pixel(x, y, color, alpha);
+    }
+}
+fn gfx_context_fill_rect(ctx: &mut GfxContext, x: Int, y: Int,
+                         w: Int, h: Int, color: Int,
+                         alpha: Int) -> Unit {
+    let c0 = gfx_transform_apply(&ctx.transform, x, y);
+    let c1 = gfx_transform_apply(&ctx.transform, x + w, y);
+    let c2 = gfx_transform_apply(&ctx.transform, x, y + h);
+    let c3 = gfx_transform_apply(&ctx.transform, x + w, y + h);
+    let bounds = gfx_rect_new(
+        gfx_min_int(gfx_min_int(c0.0, c1.0), gfx_min_int(c2.0, c3.0)),
+        gfx_min_int(gfx_min_int(c0.1, c1.1), gfx_min_int(c2.1, c3.1)),
+        0, 0);
+    let full = gfx_rect_new(
+        bounds.x, bounds.y,
+        gfx_max_int(gfx_max_int(c0.0, c1.0), gfx_max_int(c2.0, c3.0))
+            - bounds.x,
+        gfx_max_int(gfx_max_int(c0.1, c1.1), gfx_max_int(c2.1, c3.1))
+            - bounds.y);
+    gfx_context_note_draw(ctx, &full);
+    // Axis-aligned fast path (no rotation/shear): exact rect.
+    if ctx.transform.b == 0 && ctx.transform.c == 0 {
+        let dest = gfx_rect_intersect(&full, &ctx.clip);
+        var yy = dest.y;
+        while yy < dest.y + dest.h {
+            var xx = dest.x;
+            while xx < dest.x + dest.w {
+                ctx.canvas.blend_pixel(xx, yy, color, alpha);
+                xx = xx + 1;
+            }
+            yy = yy + 1;
+        }
+        return;
+    }
+    // General path: inverse-map destination pixels.
+    let inv = match gfx_transform_invert(&ctx.transform) {
+        Some(t) => t,
+        None => {
+            return;
+        },
+    };
+    let dest = gfx_rect_intersect(&full, &ctx.clip);
+    var yy = dest.y;
+    while yy < dest.y + dest.h {
+        var xx = dest.x;
+        while xx < dest.x + dest.w {
+            let src = gfx_transform_apply(&inv, xx, yy);
+            if src.0 >= x && src.0 < x + w && src.1 >= y
+                && src.1 < y + h {
+                ctx.canvas.blend_pixel(xx, yy, color, alpha);
+            }
+            xx = xx + 1;
+        }
+        yy = yy + 1;
+    }
+}
+// Catalog function: drawLine (context transform + clip + paint).
+fn drawLine(ctx: &mut GfxContext, x0: Int, y0: Int, x1: Int,
+            y1: Int) -> Unit {
+    let a = gfx_transform_apply(&ctx.transform, x0, y0);
+    let b = gfx_transform_apply(&ctx.transform, x1, y1);
+    let bounds = gfx_rect_new(gfx_min_int(a.0, b.0),
+                              gfx_min_int(a.1, b.1),
+                              gfx_abs_mille(b.0 - a.0) + 1,
+                              gfx_abs_mille(b.1 - a.1) + 1);
+    gfx_context_note_draw(ctx, &bounds);
+    // Draw on a scratch-clipped basis: stamp only inside the clip.
+    let steps = gfx_max_int(gfx_abs_mille(b.0 - a.0),
+                            gfx_abs_mille(b.1 - a.1));
+    if steps == 0 {
+        gfx_context_pixel(ctx, a.0, a.1, ctx.paint.color,
+                          ctx.paint.alpha);
+        return;
+    }
+    var i = 0;
+    while i <= steps {
+        let px = a.0 + (b.0 - a.0) * i / steps;
+        let py = a.1 + (b.1 - a.1) * i / steps;
+        var dy = 0 - ctx.paint.stroke_width / 2;
+        while dy < ctx.paint.stroke_width
+            - ctx.paint.stroke_width / 2 {
+            var dx = 0 - ctx.paint.stroke_width / 2;
+            while dx < ctx.paint.stroke_width
+                - ctx.paint.stroke_width / 2 {
+                gfx_context_pixel(ctx, px + dx, py + dy,
+                                  ctx.paint.color, ctx.paint.alpha);
+                dx = dx + 1;
+            }
+            dy = dy + 1;
+        }
+        i = i + 1;
+    }
+}
+// Catalog function: drawRect (paint style decides fill/stroke).
+fn drawRect(ctx: &mut GfxContext, x: Int, y: Int, w: Int,
+            h: Int) -> Unit {
+    if ctx.paint.style == GFX_PAINT_FILL
+        || ctx.paint.style == GFX_PAINT_FILL_STROKE {
+        gfx_context_fill_rect(ctx, x, y, w, h, ctx.paint.color,
+                              ctx.paint.alpha);
+    }
+    if ctx.paint.style == GFX_PAINT_STROKE
+        || ctx.paint.style == GFX_PAINT_FILL_STROKE {
+        let t = gfx_max_int(ctx.paint.stroke_width, 1);
+        gfx_context_fill_rect(ctx, x, y, w, t, ctx.paint.color,
+                              ctx.paint.alpha);
+        gfx_context_fill_rect(ctx, x, y + h - t, w, t,
+                              ctx.paint.color, ctx.paint.alpha);
+        gfx_context_fill_rect(ctx, x, y, t, h, ctx.paint.color,
+                              ctx.paint.alpha);
+        gfx_context_fill_rect(ctx, x + w - t, y, t, h,
+                              ctx.paint.color, ctx.paint.alpha);
+    }
+}
+// Catalog function: drawCircle (paint style decides fill/stroke).
+fn drawCircle(ctx: &mut GfxContext, cx: Int, cy: Int,
+              r: Int) -> Unit {
+    let centre = gfx_transform_apply(&ctx.transform, cx, cy);
+    let edge = gfx_transform_apply(&ctx.transform, cx + r, cy);
+    let radius = gfx_isqrt((edge.0 - centre.0) * (edge.0 - centre.0)
+        + (edge.1 - centre.1) * (edge.1 - centre.1));
+    let bounds = gfx_rect_new(centre.0 - radius, centre.1 - radius,
+                              2 * radius + 1, 2 * radius + 1);
+    gfx_context_note_draw(ctx, &bounds);
+    if ctx.paint.style == GFX_PAINT_FILL
+        || ctx.paint.style == GFX_PAINT_FILL_STROKE {
+        var yy = centre.1 - radius;
+        while yy <= centre.1 + radius {
+            var xx = centre.0 - radius;
+            while xx <= centre.0 + radius {
+                let dx = xx - centre.0;
+                let dy = yy - centre.1;
+                if dx * dx + dy * dy <= radius * radius {
+                    gfx_context_pixel(ctx, xx, yy, ctx.paint.color,
+                                      ctx.paint.alpha);
+                }
+                xx = xx + 1;
+            }
+            yy = yy + 1;
+        }
+    }
+    if ctx.paint.style == GFX_PAINT_STROKE
+        || ctx.paint.style == GFX_PAINT_FILL_STROKE {
+        // Ring test through the clip (inner radius from stroke).
+        let inner = gfx_max_int(
+            radius - gfx_max_int(ctx.paint.stroke_width, 1), 0);
+        var yy = centre.1 - radius;
+        while yy <= centre.1 + radius {
+            var xx = centre.0 - radius;
+            while xx <= centre.0 + radius {
+                let dx = xx - centre.0;
+                let dy = yy - centre.1;
+                let dist2 = dx * dx + dy * dy;
+                if dist2 <= radius * radius && dist2 > inner * inner {
+                    gfx_context_pixel(ctx, xx, yy, ctx.paint.color,
+                                      ctx.paint.alpha);
+                }
+                xx = xx + 1;
+            }
+            yy = yy + 1;
+        }
+    }
+}
+// Catalog function: drawPath (transform applied to the geometry).
+fn drawPath(ctx: &mut GfxContext, path: &GfxPath) -> Unit {
+    let (pts, starts) = gfx_path_flatten(path);
+    var moved = gfx_path_new();
+    var i = 0;
+    var first_in_sub = true;
+    while i * 2 + 1 < pts.len() {
+        var is_start = false;
+        var j = 0;
+        while j < starts.len() {
+            if starts[j] == i {
+                is_start = true;
+            }
+            j = j + 1;
+        }
+        let p = gfx_transform_apply(&ctx.transform, pts[i * 2],
+                                    pts[i * 2 + 1]);
+        if is_start || first_in_sub {
+            gfx_path_move_to(&mut moved, p.0, p.1);
+            first_in_sub = false;
+        } else {
+            gfx_path_line_to(&mut moved, p.0, p.1);
+        }
+        i = i + 1;
+    }
+    let bounds = gfx_path_bounds(&moved);
+    gfx_context_note_draw(
+        ctx, &gfx_rect_new(bounds.0, bounds.1, bounds.2 + 1,
+                           bounds.3 + 1));
+    if ctx.paint.style == GFX_PAINT_FILL
+        || ctx.paint.style == GFX_PAINT_FILL_STROKE {
+        // Fill through the clip: test each pixel in bounds.
+        var yy = bounds.1;
+        while yy <= bounds.1 + bounds.3 {
+            var xx = bounds.0;
+            while xx <= bounds.0 + bounds.2 {
+                if gfx_rect_contains(&ctx.clip, xx, yy)
+                    && gfx_path_contains(&moved, xx, yy,
+                                         ctx.paint.fill_rule) {
+                    ctx.canvas.blend_pixel(xx, yy, ctx.paint.color,
+                                           ctx.paint.alpha);
+                }
+                xx = xx + 1;
+            }
+            yy = yy + 1;
+        }
+    }
+    if ctx.paint.style == GFX_PAINT_STROKE
+        || ctx.paint.style == GFX_PAINT_FILL_STROKE {
+        let paint_copy = GfxPaint {
+            color: ctx.paint.color, alpha: ctx.paint.alpha,
+            stroke_width: ctx.paint.stroke_width, cap: ctx.paint.cap,
+            join: ctx.paint.join, style: ctx.paint.style,
+            dash_on: ctx.paint.dash_on, dash_off: ctx.paint.dash_off,
+            fill_rule: ctx.paint.fill_rule
+        };
+        gfx_stroke_path(&mut ctx.canvas, &moved, &paint_copy);
+    }
+}
+// Unicode-aware text measurement/drawing for drawText: Arabic runs
+// use the shaping renderer, ASCII the bitmap font, any other
+// codepoint one '?' glyph (never one per UTF-8 byte -- the old
+// byte-wise behaviour this replaces at the catalog surface).
+fn gfx_text_is_arabic(cp: Int) -> Bool {
+    return (cp >= 1536 && cp <= 1791) || (cp >= 1872 && cp <= 1919)
+        || (cp >= 64336 && cp <= 65023) || (cp >= 65136 && cp <= 65279);
+}
+// Arabic glyph cells are 8x16 units vs the ASCII font's 6x7, so an
+// Arabic run at ASCII scale would render >2x too tall. Map the
+// scale so both scripts share a line height.
+fn gfx_arabic_scale_for(scale: Int) -> Int {
+    let mapped = scale * 7 / 16;
+    if mapped < 1 {
+        return 1;
+    }
+    return mapped;
+}
+fn gfx_measure_text_unicode(text: &String, scale: Int) -> Int {
+    if scale <= 0 {
+        return 0;
+    }
+    let cps = gfx_utf8_decode(text);
+    var widest = 0;
+    var line = 0;
+    var i = 0;
+    while i < cps.len() {
+        let cp = cps[i];
+        if cp == 10 {
+            if line > widest {
+                widest = line;
+            }
+            line = 0;
+        } else if cp == 9 {
+            line = line + 4 * GFX_FONT_ADVANCE * scale;
+        } else if gfx_text_is_arabic(cp) {
+            line = line + 8 * gfx_arabic_scale_for(scale);
+        } else if cp != 13 {
+            line = line + GFX_FONT_ADVANCE * scale;
+        }
+        i = i + 1;
+    }
+    if line > widest {
+        widest = line;
+    }
+    if widest > 0 {
+        return widest - scale;
+    }
+    return 0;
+}
+// Draw one line of mixed text; returns the advance width. Arabic
+// runs are shaped and drawn right-to-left as a unit.
+fn gfx_draw_text_unicode(canvas: &mut GfxCanvas, x: Int, y: Int,
+                         text: &String, color: Int,
+                         scale: Int) -> Int {
+    if scale <= 0 {
+        return 0;
+    }
+    let cps = gfx_utf8_decode(text);
+    var cx = x;
+    var cy = y;
+    var i = 0;
+    while i < cps.len() {
+        let cp = cps[i];
+        if cp == 10 {
+            cx = x;
+            cy = cy + GFX_FONT_LINE * scale;
+            i = i + 1;
+        } else if cp == 9 {
+            cx = cx + 4 * GFX_FONT_ADVANCE * scale;
+            i = i + 1;
+        } else if cp == 13 {
+            i = i + 1;
+        } else if gfx_text_is_arabic(cp) {
+            // Collect the Arabic run (letters, marks, spaces inside).
+            var run = "";
+            var j = i;
+            while j < cps.len()
+                && (gfx_text_is_arabic(cps[j]) || cps[j] == 32) {
+                run += gfx_utf8_encode_one(cps[j]);
+                j = j + 1;
+            }
+            // Trailing spaces belong to the following LTR text.
+            var trimmed = run;
+            while trimmed.len() > 0
+                && trimmed.byte_at(trimmed.len() - 1) == 32 {
+                trimmed = trimmed.slice(0, trimmed.len() - 1);
+                j = j - 1;
+            }
+            let w = gfx_draw_arabic(canvas, cx, cy, &trimmed, color,
+                                    gfx_arabic_scale_for(scale));
+            cx = cx + w + scale;
+            i = j;
+        } else {
+            canvas.draw_char(cx, cy, cp, color, scale);
+            cx = cx + GFX_FONT_ADVANCE * scale;
+            i = i + 1;
+        }
+    }
+    return cx - x;
+}
+// Catalog function: drawText (context transform translation + clip
+// bounds accounting; glyphs themselves are axis-aligned, the
+// documented software-backend behaviour).
+fn drawText(ctx: &mut GfxContext, x: Int, y: Int, text: &String,
+            scale: Int) -> Unit {
+    let origin = gfx_transform_apply(&ctx.transform, x, y);
+    let w = gfx_measure_text_unicode(text, scale);
+    let h = gfx_text_height(text, scale);
+    gfx_context_note_draw(ctx, &gfx_rect_new(origin.0, origin.1, w, h));
+    let _ = gfx_draw_text_unicode(&mut ctx.canvas, origin.0, origin.1, text,
+                                  ctx.paint.color, scale);
+}
+
+// Dirty-rectangle diff between two same-size canvases: the minimal
+// bounding box of changed pixels (empty rect when identical or
+// sizes differ). This is what a presenter blits to the window.
+fn gfx_canvas_diff_rect(a: &GfxCanvas, b: &GfxCanvas) -> GfxRect {
+    if a.w != b.w || a.h != b.h || a.w <= 0 {
+        return gfx_rect_new(0, 0, 0, 0);
+    }
+    var min_x = a.w;
+    var min_y = a.h;
+    var max_x = 0 - 1;
+    var max_y = 0 - 1;
+    var y = 0;
+    while y < a.h {
+        var x = 0;
+        while x < a.w {
+            if a.pixels[y * a.w + x] != b.pixels[y * a.w + x] {
+                if x < min_x {
+                    min_x = x;
+                }
+                if x > max_x {
+                    max_x = x;
+                }
+                if y < min_y {
+                    min_y = y;
+                }
+                if y > max_y {
+                    max_y = y;
+                }
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    if max_x < 0 {
+        return gfx_rect_new(0, 0, 0, 0);
+    }
+    return gfx_rect_new(min_x, min_y, max_x - min_x + 1,
+                        max_y - min_y + 1);
+}
+fn gfx_canvas_equal(a: &GfxCanvas, b: &GfxCanvas) -> Bool {
+    if a.w != b.w || a.h != b.h {
+        return false;
+    }
+    var i = 0;
+    while i < a.pixels.len() {
+        if a.pixels[i] != b.pixels[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
 }

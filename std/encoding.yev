@@ -1298,3 +1298,263 @@ fn utf16be_decode(s: &String) -> Option<String> {
     }
     return utf16_decode_units(&units);
 }
+
+// ---------- closure stage 9: base85 / ascii85 / quoted-printable ----------
+// Alphabets and padding follow Python base64.b85encode /
+// a85encode and RFC 2045 quoted-printable (quopri), verified
+// against them in scripts/check_closure_stage9.py.
+fn encoding_b85_alphabet() -> String {
+    return "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~";
+}
+fn base85_encode_bytes(bytes: &List<Int>) -> Option<String> {
+    if !encoding_bytes_valid(bytes) {
+        return Option::None;
+    }
+    let alpha = encoding_b85_alphabet();
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < bytes.len() {
+        var take = bytes.len() - i;
+        if take > 4 { take = 4; }
+        var value = 0;
+        var j = 0;
+        while j < 4 {
+            value = value * 256;
+            if j < take { value = value + bytes[i + j]; }
+            j = j + 1;
+        }
+        var chars: List<Int> = [0, 0, 0, 0, 0];
+        var k = 4;
+        while k >= 0 {
+            chars[k] = value % 85;
+            value = value / 85;
+            k = k - 1;
+        }
+        var out_len = 5;
+        if take < 4 { out_len = take + 1; }
+        var piece = "";
+        var m = 0;
+        while m < out_len {
+            piece = &piece + &byte_string(alpha.byte_at(chars[m]));
+            m = m + 1;
+        }
+        pieces.push(piece);
+        i = i + take;
+    }
+    return Option::Some(encoding_join_pieces(pieces));
+}
+fn base85_encode(s: &String) -> String {
+    var bytes: List<Int> = [];
+    var i = 0;
+    while i < s.len() { bytes.push(s.byte_at(i)); i = i + 1; }
+    match base85_encode_bytes(&bytes) {
+        Some(v) => { return v; },
+        None => { return ""; }
+    };
+}
+fn encoding_b85_value(b: Int) -> Int {
+    let alpha = encoding_b85_alphabet();
+    var i = 0;
+    while i < alpha.len() {
+        if alpha.byte_at(i) == b { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn base85_decode_bytes(s: &String) -> Option<List<Int> > {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        var take = s.len() - i;
+        if take > 5 { take = 5; }
+        if take == 1 { return Option::None; }
+        var value = 0;
+        var j = 0;
+        while j < 5 {
+            value = value * 85;
+            if j < take {
+                let v = encoding_b85_value(s.byte_at(i + j));
+                if v < 0 { return Option::None; }
+                value = value + v;
+            } else {
+                value = value + 84;
+            }
+            j = j + 1;
+        }
+        if value > 4294967295 { return Option::None; }
+        var nbytes = 4;
+        if take < 5 { nbytes = take - 1; }
+        var shift = 24;
+        var m = 0;
+        while m < nbytes {
+            out.push((value >> shift) & 255);
+            shift = shift - 8;
+            m = m + 1;
+        }
+        i = i + take;
+    }
+    return Option::Some(out);
+}
+fn base85_decode(s: &String) -> Option<String> {
+    match base85_decode_bytes(s) {
+        Some(bytes) => { return encoding_bytes_to_string(&bytes); },
+        None => { return Option::None; }
+    };
+}
+// Ascii85: digits are bytes 33..117; a full zero group is "z".
+fn ascii85_encode_bytes(bytes: &List<Int>) -> Option<String> {
+    if !encoding_bytes_valid(bytes) {
+        return Option::None;
+    }
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < bytes.len() {
+        var take = bytes.len() - i;
+        if take > 4 { take = 4; }
+        var value = 0;
+        var j = 0;
+        while j < 4 {
+            value = value * 256;
+            if j < take { value = value + bytes[i + j]; }
+            j = j + 1;
+        }
+        if take == 4 && value == 0 {
+            pieces.push("z");
+        } else {
+            var chars: List<Int> = [0, 0, 0, 0, 0];
+            var k = 4;
+            while k >= 0 {
+                chars[k] = value % 85 + 33;
+                value = value / 85;
+                k = k - 1;
+            }
+            var out_len = 5;
+            if take < 4 { out_len = take + 1; }
+            var piece = "";
+            var m = 0;
+            while m < out_len {
+                piece = &piece + &byte_string(chars[m]);
+                m = m + 1;
+            }
+            pieces.push(piece);
+        }
+        i = i + take;
+    }
+    return Option::Some(encoding_join_pieces(pieces));
+}
+fn ascii85_encode(s: &String) -> String {
+    var bytes: List<Int> = [];
+    var i = 0;
+    while i < s.len() { bytes.push(s.byte_at(i)); i = i + 1; }
+    match ascii85_encode_bytes(&bytes) {
+        Some(v) => { return v; },
+        None => { return ""; }
+    };
+}
+fn ascii85_decode_bytes(s: &String) -> Option<List<Int> > {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        if s.byte_at(i) == 122 {
+            out.push(0); out.push(0); out.push(0); out.push(0);
+            i = i + 1;
+        } else {
+            var take = s.len() - i;
+            if take > 5 { take = 5; }
+            if take == 1 { return Option::None; }
+            var value = 0;
+            var j = 0;
+            while j < 5 {
+                value = value * 85;
+                if j < take {
+                    let b = s.byte_at(i + j);
+                    if b < 33 || b > 117 { return Option::None; }
+                    value = value + (b - 33);
+                } else {
+                    value = value + 84;
+                }
+                j = j + 1;
+            }
+            if value > 4294967295 { return Option::None; }
+            var nbytes = 4;
+            if take < 5 { nbytes = take - 1; }
+            var shift = 24;
+            var m = 0;
+            while m < nbytes {
+                out.push((value >> shift) & 255);
+                shift = shift - 8;
+                m = m + 1;
+            }
+            i = i + take;
+        }
+    }
+    return Option::Some(out);
+}
+fn ascii85_decode(s: &String) -> Option<String> {
+    match ascii85_decode_bytes(s) {
+        Some(bytes) => { return encoding_bytes_to_string(&bytes); },
+        None => { return Option::None; }
+    };
+}
+// Quoted-printable (RFC 2045): printable ASCII except "=" stays
+// literal, space/tab stay literal except at line end, everything
+// else is =XX; lines soft-wrap with "=\n" before 76 columns.
+fn quoted_printable_encode(s: &String) -> String {
+    let hex = "0123456789ABCDEF";
+    var pieces: List<String> = [];
+    var col = 0;
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        var token = "";
+        if b == 10 {
+            pieces.push("\n");
+            col = 0;
+            i = i + 1;
+        } else {
+            if (b >= 33 && b <= 126 && b != 61)
+                || ((b == 32 || b == 9)
+                    && i + 1 < s.len() && s.byte_at(i + 1) != 10) {
+                token = byte_string(b);
+            } else {
+                token = &"=" + &byte_string(hex.byte_at(b / 16));
+                token = &token + &byte_string(hex.byte_at(b % 16));
+            }
+            if col + token.len() > 75 {
+                pieces.push("=\n");
+                col = 0;
+            }
+            col = col + token.len();
+            pieces.push(token);
+            i = i + 1;
+        }
+    }
+    return encoding_join_pieces(pieces);
+}
+fn quoted_printable_decode(s: &String) -> Option<String> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 61 {
+            if i + 1 < s.len() && s.byte_at(i + 1) == 10 {
+                i = i + 2;
+            } else if i + 2 < s.len() && s.byte_at(i + 1) == 13
+                && s.byte_at(i + 2) == 10 {
+                i = i + 3;
+            } else if i + 2 < s.len() {
+                let hi = encoding_hex_value(s.byte_at(i + 1));
+                let lo = encoding_hex_value(s.byte_at(i + 2));
+                if hi < 0 || lo < 0 { return Option::None; }
+                out.push(hi * 16 + lo);
+                i = i + 3;
+            } else {
+                return Option::None;
+            }
+        } else {
+            out.push(b);
+            i = i + 1;
+        }
+    }
+    return encoding_bytes_to_string(&out);
+}

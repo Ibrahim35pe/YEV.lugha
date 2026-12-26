@@ -842,7 +842,7 @@ fn decimal_sqrt(d: &Decimal, precision: Int, mode: Int) -> Option<Decimal> {
             sign: 0, digits: "0", exp: zero_exp
         });
     }
-    // Work at guard precision, then round once at the end.
+    // Work at steps precision, then round once at the end.
     let work = precision + 10;
     let adj = decimal_adjusted_exp(d);
     var seed_exp = adj / 2;
@@ -1054,4 +1054,170 @@ fn decimal_copy_sign(d: &Decimal, other: &Decimal) -> Decimal {
         out.sign = 0 - 1;
     }
     return out;
+}
+
+// ---------- closure stage 9: exp / ln / log10 / fma ----------
+// Transcendentals computed in decimal arithmetic (argument
+// reduction + series) at steps precision, rounded once to the
+// requested significant digits -- not via Float, so precision
+// beyond Float64 is real. Domain: ln/log10 need d > 0;
+// exp caps |x| at 10000 (result would exceed ~4343 digits).
+// fma is exact: a*b + c with no intermediate rounding.
+fn decimal_const(s: &String) -> Decimal {
+    match decimal_parse(s) {
+        Some(v) => { return v; },
+        None => { return decimal_zero(); }
+    };
+}
+fn decimal_round_sig(d: &Decimal, precision: Int,
+        mode: Int) -> Option<Decimal> {
+    if precision < 1 || precision > 10000 || !decimal_mode_valid(mode) {
+        return Option::None;
+    }
+    if decimal_is_zero(d) {
+        return Option::Some(decimal_clone(d));
+    }
+    let target_exp = decimal_adjusted_exp(d) - precision + 1;
+    return decimal_quantize(d, target_exp, mode);
+}
+fn decimal_fma(a: &Decimal, b: &Decimal, c: &Decimal) -> Decimal {
+    let product = decimal_mul(a, b);
+    return decimal_add(&product, c);
+}
+fn decimal_ln(d: &Decimal, precision: Int,
+        mode: Int) -> Option<Decimal> {
+    if precision < 1 || precision > 1000 || !decimal_mode_valid(mode)
+        || d.sign <= 0 {
+        return Option::None;
+    }
+    let work = precision + 15;
+    // d = m * 10^k with m in [1, 10).
+    let k = decimal_adjusted_exp(d);
+    var m = decimal_scaleb(d, 0 - k);
+    // Four square roots: m^(1/16) is close to 1, so the atanh
+    // series converges in a few dozen terms at most.
+    var i = 0;
+    while i < 4 {
+        match decimal_sqrt(&m, work, DECIMAL_ROUND_HALF_EVEN) {
+            Some(v) => { m = v; },
+            None => { return Option::None; }
+        };
+        i = i + 1;
+    }
+    let one = decimal_from_int(1);
+    let num = decimal_sub(&m, &one);
+    let den = decimal_add(&m, &one);
+    var t = decimal_zero();
+    match decimal_div(&num, &den, work, DECIMAL_ROUND_HALF_EVEN) {
+        Some(v) => { t = v; },
+        None => { return Option::None; }
+    };
+    let t2 = decimal_mul(&t, &t);
+    var term = decimal_clone(&t);
+    var sum = decimal_clone(&t);
+    var n = 3;
+    var steps = 0;
+    while steps < work * 2 + 50 {
+        term = decimal_mul(&term, &t2);
+        var add = decimal_zero();
+        match decimal_div(&term, &decimal_from_int(n), work,
+                DECIMAL_ROUND_HALF_EVEN) {
+            Some(v) => { add = v; },
+            None => { return Option::None; }
+        };
+        sum = decimal_add(&sum, &add);
+        if decimal_is_zero(&add)
+            || decimal_adjusted_exp(&add) < 0 - work - 5 {
+            steps = work * 2 + 50;
+        }
+        n = n + 2;
+        steps = steps + 1;
+    }
+    // ln(d) = 32 * atanh(t) + k * ln(10)
+    var total = decimal_mul_int(&sum, 32);
+    if k != 0 {
+        let ln10 = decimal_const(
+            &"2.3025850929940456840179914546843642076011014886287729760333279009675726096773524802359972050895982983419677840422862486334095254650828067566662873690987816894829072083255546808437998948262331985283935053089653777326288462167026015");
+        let k_term = decimal_mul_int(&ln10, k);
+        total = decimal_add(&total, &k_term);
+    }
+    return decimal_round_sig(&total, precision, mode);
+}
+fn decimal_log10(d: &Decimal, precision: Int,
+        mode: Int) -> Option<Decimal> {
+    if precision < 1 || precision > 1000 || !decimal_mode_valid(mode)
+        || d.sign <= 0 {
+        return Option::None;
+    }
+    // Exact for powers of ten (Python agrees exactly).
+    let norm = decimal_normalize(d);
+    if norm.digits == "1" {
+        return decimal_round_sig(
+            &decimal_from_int(decimal_adjusted_exp(d)),
+            precision, mode);
+    }
+    match decimal_ln(d, precision + 15, DECIMAL_ROUND_HALF_EVEN) {
+        Some(ln_d) => {
+            let ln10 = decimal_const(
+                &"2.3025850929940456840179914546843642076011014886287729760333279009675726096773524802359972050895982983419677840422862486334095254650828067566662873690987816894829072083255546808437998948262331985283935053089653777326288462167026015");
+            match decimal_div(&ln_d, &ln10, precision + 10,
+                    DECIMAL_ROUND_HALF_EVEN) {
+                Some(q) => {
+                    return decimal_round_sig(&q, precision, mode);
+                },
+                None => { return Option::None; }
+            };
+        },
+        None => { return Option::None; }
+    };
+}
+fn decimal_exp(d: &Decimal, precision: Int,
+        mode: Int) -> Option<Decimal> {
+    if precision < 1 || precision > 1000 || !decimal_mode_valid(mode) {
+        return Option::None;
+    }
+    let limit = decimal_from_int(10000);
+    if decimal_compare(&decimal_abs(d), &limit) > 0 {
+        return Option::None;
+    }
+    let work = precision + 20;
+    // exp(d) = (exp(d/64))^64; Taylor at |d/64| <= 156 still
+    // needs many terms for huge d, so also cap work by size.
+    var x = decimal_zero();
+    match decimal_div(d, &decimal_from_int(64), work + 30,
+            DECIMAL_ROUND_HALF_EVEN) {
+        Some(v) => { x = v; },
+        None => { return Option::None; }
+    };
+    var sum = decimal_from_int(1);
+    var term = decimal_from_int(1);
+    var n = 1;
+    var steps = 0;
+    while steps < 4000 {
+        term = decimal_mul(&term, &x);
+        match decimal_div(&term, &decimal_from_int(n), work + 30,
+                DECIMAL_ROUND_HALF_EVEN) {
+            Some(v) => { term = v; },
+            None => { return Option::None; }
+        };
+        sum = decimal_add(&sum, &term);
+        if decimal_is_zero(&term)
+            || decimal_adjusted_exp(&term)
+                < decimal_adjusted_exp(&sum) - work - 10 {
+            steps = 4000;
+        }
+        n = n + 1;
+        steps = steps + 1;
+    }
+    var i = 0;
+    while i < 6 {
+        sum = decimal_mul(&sum, &sum);
+        match decimal_round_sig(&sum, work + 30,
+                DECIMAL_ROUND_HALF_EVEN) {
+            Some(v) => { sum = v; },
+            None => { return Option::None; }
+        };
+        i = i + 1;
+    }
+    return decimal_round_sig(&sum, precision, mode);
 }

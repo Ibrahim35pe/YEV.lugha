@@ -1,7 +1,23 @@
 // YEV standard library: concurrency (written in YEV, spec 20.10).
 //
-// Built only on the language primitives `spawn`/`Task<T>.join()` and
-// bounded MPMC `Channel<T>` — no runtime support beyond those.
+// Built on the language primitives `spawn`/`Task<T>.join()` /
+// `is_done`, bounded MPMC `Channel<T>` (capacity 0 = rendezvous),
+// `select` recv/send arms, actors and `CancelToken`.
+//
+// Catalog surface (spec 20.10, signatures pinned here because the
+// document's are preliminary; bottom of this file):
+//   spawn(operation)          language builtin -> Task<T>
+//   join(task)                -> T
+//   cancel(task)              CancellableTask<T> -> Bool
+//   withTaskGroup(body)       fail-fast TaskScope -> ScopeOutcome<T>
+//   channel<T>(capacity = 0)  language builtin (0 = rendezvous)
+//   select { ... }            language statement, recv/send arms
+//   withTimeout(ms, operation) -> Option<T> (cooperative)
+//   mutex<T>(value), lock(m), unlock(m, value)
+//   atomicLoad(ref), atomicStore(ref, value)  Atomic<T> cell
+//   stream<T>(producer, capacity) -> Stream<T>
+// Memory model / atomic ordering: docs/MEMORY_MODEL.md (the
+// separate reference spec 20.10 requires).
 //
 //   let counter = mutex_new(0);
 //   mutex_with(counter, |v: Int| -> (Int, Int) { return (v + 1, v + 1); });
@@ -185,56 +201,57 @@ fn atomic_bool_swap(a: AtomicBool, value: Bool) -> Bool {
 }
 
 // ---------- Semaphore ----------
-// `permits` tokens in a channel: acquire takes one (blocking),
-// release returns one. Releasing more than the initial count is
-// reported (false) instead of silently growing the semaphore.
+// Counting semaphore over a mutex-guarded (available, max) pair;
+// acquire polls at 1 ms when no permit is available (like the
+// latch/barrier below). `semaphore_new(0)` starts with no permits
+// — acquire blocks until a release (the signal pattern); it is
+// NOT silently clamped to 1. Releasing beyond the maximum
+// (max(permits, 1)) is reported (false) instead of silently
+// growing the semaphore.
 struct Semaphore {
-    tokens: Channel<Int>,
-    permits: Int,
+    state: Mutex<(Int, Int)>,
 }
 
 fn semaphore_new(permits: Int) -> Semaphore {
-    var n: Int = permits;
-    if n < 1 {
-        n = 1;
+    var initial: Int = permits;
+    if initial < 0 {
+        initial = 0;
     }
-    let ch: Channel<Int> = channel(n);
-    var i: Int = 0;
-    while i < n {
-        ch.send(1);
-        i += 1;
+    var max_permits: Int = permits;
+    if max_permits < 1 {
+        max_permits = 1;
     }
-    return Semaphore { tokens: ch, permits: n };
-}
-
-fn semaphore_acquire(s: Semaphore) -> Unit {
-    s.tokens.recv();
+    return Semaphore { state: mutex_new((initial, max_permits)) };
 }
 
 fn semaphore_try_acquire(s: Semaphore) -> Bool {
-    match s.tokens.try_recv() {
-        Some(v) => {
-            return true;
-        },
-        None => {
-            return false;
-        },
-    };
+    return mutex_with(s.state, |pair: (Int, Int)| -> ((Int, Int), Bool) {
+        if pair.0 > 0 {
+            return ((pair.0 - 1, pair.1), true);
+        }
+        return (pair, false);
+    });
+}
+
+fn semaphore_acquire(s: Semaphore) -> Unit {
+    while !semaphore_try_acquire(s) {
+        sleep_ms(1);
+    }
 }
 
 fn semaphore_release(s: Semaphore) -> Bool {
-    match s.tokens.try_send(1) {
-        Ok(u) => {
-            return true;
-        },
-        Err(v) => {
-            return false;
-        },
-    };
+    return mutex_with(s.state, |pair: (Int, Int)| -> ((Int, Int), Bool) {
+        if pair.0 >= pair.1 {
+            return (pair, false);
+        }
+        return ((pair.0 + 1, pair.1), true);
+    });
 }
 
 fn semaphore_available(s: Semaphore) -> Int {
-    return s.tokens.len();
+    return mutex_with(s.state, |pair: (Int, Int)| -> ((Int, Int), Int) {
+        return (pair, pair.0);
+    });
 }
 
 // ---------- TaskGroup<T> ----------
@@ -288,10 +305,12 @@ struct Stream<T> {
     inner: Channel<T>,
 }
 
+// Capacity 0 is a rendezvous stream: each send waits for a
+// receiver. A negative capacity is treated as 0.
 fn stream_new<T>(capacity: Int) -> Stream<T> {
     var cap: Int = capacity;
-    if cap < 1 {
-        cap = 1;
+    if cap < 0 {
+        cap = 0;
     }
     return Stream { inner: channel(cap) };
 }
@@ -643,11 +662,11 @@ fn barrier_wait(barrier: Barrier) -> Unit {
 }
 
 // --- Stream extras ---
-// Take up to n items (fewer when the stream closes first). The
-// producer may be left blocked on a full bounded channel when
-// the consumer stops early, and a blocked producer task can
-// keep the process alive after main returns (observed); drain
-// the stream or size the buffer so the producer can finish.
+// Take up to n items (fewer when the stream closes first).
+// Stopping early closes the stream, which wakes a producer
+// blocked on a full bounded channel with Err — cancellation
+// propagates instead of leaving a blocked producer behind.
+// The stream is not usable after stream_take.
 fn stream_take<T>(s: Stream<T>, n: Int) -> List<T> {
     var out: List<T> = [];
     var taken: Int = 0;
@@ -663,12 +682,13 @@ fn stream_take<T>(s: Stream<T>, n: Int) -> List<T> {
             },
         };
     }
+    stream_close(s);
     return out;
 }
 
 // True when any item satisfies the predicate; stops at the
-// first match without draining the rest (same blocked-producer
-// caveat as stream_take).
+// first match and closes the stream (cancelling the producer,
+// as stream_take does).
 fn stream_any<T>(s: Stream<T>, pred: fn(&T) -> Bool) -> Bool {
     var done: Bool = false;
     var found: Bool = false;
@@ -685,6 +705,7 @@ fn stream_any<T>(s: Stream<T>, pred: fn(&T) -> Bool) -> Bool {
             },
         };
     }
+    stream_close(s);
     return found;
 }
 
@@ -725,6 +746,8 @@ fn stream_zip_ints(a: Stream<Int>, b: Stream<Int>) -> List<(Int, Int)> {
             },
         };
     }
+    stream_close(a);
+    stream_close(b);
     return out;
 }
 
@@ -857,8 +880,20 @@ fn scope_spawn<T>(scope: TaskScope<T>,
     let token = scope.token;
     let results = scope.results;
     let pending = scope.pending;
+    let fail_fast = scope.fail_fast;
     spawn(|| -> Int {
         let exit = f(token);
+        // FailFast cancels siblings as soon as a failure is
+        // known, not only when scope_join observes it.
+        match &exit {
+            Failed(reason) => {
+                if fail_fast {
+                    token.cancel();
+                }
+            },
+            Done(v) => {},
+            Cancelled => {},
+        };
         results.send((id, exit));
         mutex_with(pending, |v: Int| -> (Int, Int) {
             return (v - 1, v);
@@ -986,4 +1021,408 @@ fn scope_run<T>(mode: ScopeMode,
     outcome.cancelled += body_cancelled;
     outcome.was_cancelled = scope.token.is_cancelled();
     return outcome;
+}
+
+
+// Join with a deadline: when timeout_ms elapses with tasks
+// still pending, the scope token is cancelled
+// (cooperatively -- tasks must observe it) and the join
+// completes once they report. timed_out records that the
+// deadline fired. timeout_ms < 0 joins without a deadline.
+struct ScopeTimedOutcome<T> {
+    outcome: ScopeOutcome<T>,
+    timed_out: Bool,
+}
+
+fn scope_timed_cancelled<T>(timed: &ScopeTimedOutcome<T>) -> Int {
+    return timed.outcome.cancelled;
+}
+
+fn scope_join_timeout<T>(scope: TaskScope<T>, timeout_ms: Int) -> ScopeTimedOutcome<T> {
+    var timed_out: Bool = false;
+    if timeout_ms >= 0 {
+        let deadline = monotonic_ms() + timeout_ms;
+        var waiting: Bool = true;
+        while waiting {
+            if mutex_peek_int(scope.pending) == 0 {
+                waiting = false;
+            } else if monotonic_ms() >= deadline {
+                timed_out = true;
+                scope.token.cancel();
+                waiting = false;
+            } else {
+                sleep_ms(1);
+            }
+        }
+    }
+    let outcome = scope_join(scope);
+    return ScopeTimedOutcome { outcome: outcome, timed_out: timed_out };
+}
+
+// scope_run with a deadline over the spawned tasks (the
+// body itself runs on the caller's thread, as in scope_run).
+fn scope_run_timeout<T>(mode: ScopeMode, timeout_ms: Int,
+                        body: fn(TaskScope<T>) -> TaskExit<Int>) -> ScopeTimedOutcome<T> {
+    let scope: TaskScope<T> = scope_new(mode);
+    let body_exit = body(scope);
+    var body_error: Option<String> = Option::None;
+    var body_cancelled: Int = 0;
+    match body_exit {
+        Done(v) => {},
+        Failed(reason) => {
+            body_error = Option::Some(reason);
+            scope.token.cancel();
+        },
+        Cancelled => {
+            body_cancelled = 1;
+            scope.token.cancel();
+        },
+    };
+    var timed = scope_join_timeout(scope, timeout_ms);
+    match body_error {
+        Some(reason) => {
+            timed.outcome.errors.insert(0, (0 - 1, reason));
+        },
+        None => {},
+    };
+    timed.outcome.cancelled += body_cancelled;
+    return timed;
+}
+
+// ---------- Catalog surface (spec 20.10) ----------
+// The document lists spawn/join/cancel/withTaskGroup/channel/
+// select/withTimeout/mutex/lock/unlock/atomicLoad/atomicStore/
+// stream with preliminary signatures; they are pinned here.
+// `spawn`, `channel` and `select` are language forms (see
+// docs/GRAMMAR.ebnf); the rest are below.
+
+// join(task): wait for a task and take its result. Consumes the
+// task, like `task.join()`.
+fn join<T>(task: Task<T>) -> T {
+    return task.join();
+}
+
+// A task with a cancellation token the body receives: `cancel`
+// asks it to stop cooperatively (checkpoints: token.is_cancelled(),
+// sleep_cancellable, recv_cancellable/send_cancellable). Joining
+// yields None when the task was cancelled before/during its body.
+struct CancellableTask<T> {
+    results: Channel<Option<T>>,
+    token: CancelToken,
+}
+
+fn spawn_cancellable_task<T>(f: fn(CancelToken) -> T) -> CancellableTask<T> {
+    let token = cancel_token();
+    let results: Channel<Option<T>> = channel(1);
+    let out = results;
+    let inner = spawn_cancellable(token, || -> Int {
+        let value = f(token);
+        if !token.is_cancelled() {
+            out.send(Option::Some(value));
+        }
+        return 0;
+    });
+    // A watcher closes the result channel when the wrapper ends
+    // without sending (cancelled before the body started), so
+    // join_cancellable reports None instead of blocking forever.
+    // A body whose token was cancelled reports None even if it
+    // returns a value: cancellation won the race.
+    let watcher_out = results;
+    spawn(|| -> Int {
+        match inner.join() {
+            Some(v) => {},
+            None => {
+                watcher_out.close();
+            },
+        };
+        return 0;
+    });
+    return CancellableTask { results: results, token: token };
+}
+
+fn cancel<T>(task: &CancellableTask<T>) -> Bool {
+    return task.token.cancel();
+}
+
+fn cancellable_task_is_cancelled<T>(task: &CancellableTask<T>) -> Bool {
+    return task.token.is_cancelled();
+}
+
+fn cancellable_task_token<T>(task: &CancellableTask<T>) -> CancelToken {
+    return task.token;
+}
+
+// True once the result is ready to join without blocking.
+fn cancellable_task_is_done<T>(task: &CancellableTask<T>) -> Bool {
+    return task.results.len() > 0 || task.results.is_closed();
+}
+
+// Wait for the result: Some(value), or None when cancelled.
+// Consumes the handle.
+fn join_cancellable<T>(task: CancellableTask<T>) -> Option<T> {
+    match task.results.recv() {
+        Some(value) => {
+            return value;
+        },
+        None => {
+            return Option::None;
+        },
+    };
+}
+
+// Wait up to timeout_ms: Some(Some(value)) finished,
+// Some(None) cancelled, None still running (handle stays
+// usable; the caller may cancel and join later).
+fn cancellable_task_join_timeout<T>(task: &CancellableTask<T>,
+                                    timeout_ms: Int) -> Option<Option<T>> {
+    var outcome: Option<Option<T>> = Option::None;
+    let results = task.results;
+    select {
+        received = results.recv() => {
+            match received {
+                Some(value) => {
+                    outcome = Option::Some(value);
+                },
+                None => {
+                    // Closed without a result: cancelled.
+                    outcome = Option::Some(Option::None);
+                },
+            };
+        },
+        timeout(timeout_ms) => {
+            outcome = Option::None;
+        },
+    }
+    return outcome;
+}
+
+// withTaskGroup(body): structured concurrency with the
+// document's TaskGroup policy — the parent waits for every
+// child and the first failure cancels the rest (cooperatively).
+// No child outlives the call.
+fn withTaskGroup<T>(body: fn(TaskScope<T>) -> TaskExit<Int>)
+    -> ScopeOutcome<T> {
+    return scope_run(ScopeMode::FailFast, body);
+}
+
+fn with_task_group<T>(body: fn(TaskScope<T>) -> TaskExit<Int>)
+    -> ScopeOutcome<T> {
+    return withTaskGroup(body);
+}
+
+// Supervisor-scope variant: a child failure does not cancel
+// its siblings; all results/errors are aggregated.
+fn withTaskGroupCollectAll<T>(body: fn(TaskScope<T>) -> TaskExit<Int>)
+    -> ScopeOutcome<T> {
+    return scope_run(ScopeMode::CollectAll, body);
+}
+
+// withTimeout(duration_ms, operation): run the operation with a
+// cancellation token; Some(result) when it finishes in time,
+// None on timeout (the token is cancelled first, so a
+// cooperative operation stops promptly; one that ignores its
+// token keeps running detached and its result is discarded).
+fn withTimeout<T>(duration_ms: Int,
+                  operation: fn(CancelToken) -> T) -> Option<T> {
+    let task = spawn_cancellable_task(operation);
+    match cancellable_task_join_timeout(&task, duration_ms) {
+        Some(outcome) => {
+            return outcome;
+        },
+        None => {
+            cancel(&task);
+            return Option::None;
+        },
+    };
+}
+
+fn with_timeout<T>(duration_ms: Int,
+                   operation: fn(CancelToken) -> T) -> Option<T> {
+    return withTimeout(duration_ms, operation);
+}
+
+// mutex<T>(value) / lock / unlock: the catalog spellings of
+// mutex_new / mutex_lock / mutex_unlock. Holding the lock is
+// holding the value; unlock returns it (false on double unlock).
+fn mutex<T>(value: T) -> Mutex<T> {
+    return mutex_new(value);
+}
+
+fn lock<T>(m: Mutex<T>) -> T {
+    return mutex_lock(m);
+}
+
+fn unlock<T>(m: Mutex<T>, value: T) -> Bool {
+    return mutex_unlock(m, value);
+}
+
+fn tryLock<T>(m: Mutex<T>) -> Option<T> {
+    return mutex_try_lock(m);
+}
+
+fn withLock<T, R>(m: Mutex<T>, f: fn(T) -> (T, R)) -> R {
+    return mutex_with(m, f);
+}
+
+// Atomic<T>: a sequentially-consistent cell over a Mutex (see
+// docs/MEMORY_MODEL.md). Swap/store work for any T. A generic
+// load would need to duplicate T, and the language has no Copy
+// bound (yev.core), so the catalog load/store are pinned to
+// AtomicInt below, with Bool variants beside them.
+struct Atomic<T> {
+    cell: Mutex<T>,
+}
+
+fn atomic_new<T>(value: T) -> Atomic<T> {
+    return Atomic { cell: mutex_new(value) };
+}
+
+fn atomicStoreGeneric<T>(a: Atomic<T>, value: T) -> Unit {
+    let old = mutex_lock(a.cell);
+    mutex_unlock(a.cell, value);
+}
+
+fn atomicSwap<T>(a: Atomic<T>, value: T) -> T {
+    let old = mutex_lock(a.cell);
+    mutex_unlock(a.cell, value);
+    return old;
+}
+
+// atomicLoad(ref) / atomicStore(ref, value): the catalog
+// spellings, pinned to AtomicInt.
+fn atomicLoad(a: AtomicInt) -> Int {
+    return atomic_int_load(a);
+}
+
+fn atomicStore(a: AtomicInt, value: Int) -> Unit {
+    atomic_int_store(a, value);
+}
+
+fn atomicLoadBool(a: AtomicBool) -> Bool {
+    return atomic_bool_load(a);
+}
+
+fn atomicStoreBool(a: AtomicBool, value: Bool) -> Unit {
+    atomic_bool_store(a, value);
+}
+
+// stream<T>(producer, capacity): run the producer on a spawned
+// task; it sends into the stream and the stream closes when it
+// returns. Closing the stream from the consumer side cancels a
+// producer blocked on send (its stream_send returns false).
+fn stream<T>(producer: fn(Stream<T>) -> Unit, capacity: Int) -> Stream<T> {
+    let s: Stream<T> = stream_new(capacity);
+    let out = s;
+    spawn(|| -> Int {
+        producer(out);
+        stream_close(out);
+        return 0;
+    });
+    return s;
+}
+
+fn stream_producer<T>(producer: fn(Stream<T>) -> Unit,
+                      capacity: Int) -> Stream<T> {
+    return stream(producer, capacity);
+}
+
+// A stream whose items can fail (spec 13.1: Stream supports
+// cancellation, backpressure and error handling). Items are
+// Result<T, String>; collect stops at the first error and
+// closes the stream, cancelling the producer.
+struct ResultStream<T> {
+    inner: Channel<Result<T, String>>,
+}
+
+fn result_stream_new<T>(capacity: Int) -> ResultStream<T> {
+    var cap: Int = capacity;
+    if cap < 0 {
+        cap = 0;
+    }
+    return ResultStream { inner: channel(cap) };
+}
+
+fn result_stream_send_ok<T>(s: ResultStream<T>, value: T) -> Bool {
+    match s.inner.send(Result::Ok(value)) {
+        Ok(u) => {
+            return true;
+        },
+        Err(v) => {
+            return false;
+        },
+    };
+}
+
+fn result_stream_send_err<T>(s: ResultStream<T>, reason: String) -> Bool {
+    match s.inner.send(Result::Err(reason)) {
+        Ok(u) => {
+            return true;
+        },
+        Err(v) => {
+            return false;
+        },
+    };
+}
+
+fn result_stream_close<T>(s: ResultStream<T>) -> Bool {
+    return s.inner.close();
+}
+
+// Next item: Some(Ok(v)) / Some(Err(reason)), None when closed
+// and drained.
+fn result_stream_next<T>(s: ResultStream<T>) -> Option<Result<T, String>> {
+    return s.inner.recv();
+}
+
+fn result_stream_collect<T>(s: ResultStream<T>) -> Result<List<T>, String> {
+    var out: List<T> = [];
+    var done: Bool = false;
+    var failure: Option<String> = Option::None;
+    while !done {
+        match s.inner.recv() {
+            Some(item) => {
+                match item {
+                    Ok(v) => {
+                        out.push(v);
+                    },
+                    Err(reason) => {
+                        failure = Option::Some(reason);
+                        done = true;
+                    },
+                };
+            },
+            None => {
+                done = true;
+            },
+        };
+    }
+    result_stream_close(s);
+    match failure {
+        Some(reason) => {
+            return Result::Err(reason);
+        },
+        None => {
+            return Result::Ok(out);
+        },
+    };
+}
+
+fn result_stream_producer<T>(producer: fn(ResultStream<T>) -> Unit,
+                             capacity: Int) -> ResultStream<T> {
+    let s: ResultStream<T> = result_stream_new(capacity);
+    let out = s;
+    spawn(|| -> Int {
+        producer(out);
+        result_stream_close(out);
+        return 0;
+    });
+    return s;
+}
+
+// Async sleep (spec 13.3 `sleep(for duration)`): calling it
+// spawns the wait and returns a Task; await/join waits.
+// sleep_cancellable(token, ms) is the cancellable form.
+async fn sleepAsync(duration_ms: Int) -> Unit {
+    sleep_ms(duration_ms);
+    return;
 }

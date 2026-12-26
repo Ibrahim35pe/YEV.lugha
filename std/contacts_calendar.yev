@@ -3071,3 +3071,173 @@ fn cc_ical_parse(text: &String) -> CcIcalResult {
     result.ok = true;
     return result;
 }
+
+// ---------- closure stage 12-13: VFREEBUSY ----------
+//
+// RFC 5545 3.6.4 free/busy interchange: export merged busy
+// periods for a window (overlapping/touching events merge,
+// events clipped to the window, titles never included --
+// free/busy is privacy-preserving by design), and parse a
+// VFREEBUSY component back into busy periods.
+
+struct CcBusyPeriod {
+    start_min: Int,
+    end_min: Int
+}
+fn cc_busy_periods(events: &List<CcEvent>,
+        window_start_min: Int, window_end_min: Int)
+        -> List<CcBusyPeriod> {
+    var periods: List<CcBusyPeriod> = [];
+    if window_end_min <= window_start_min {
+        return [];
+    }
+    var i = 0;
+    while i < events.len() {
+        var start = events[i].start_min;
+        var end = events[i].end_min;
+        if end > start && end > window_start_min
+            && start < window_end_min {
+            if start < window_start_min {
+                start = window_start_min;
+            }
+            if end > window_end_min {
+                end = window_end_min;
+            }
+            periods.push(CcBusyPeriod {
+                start_min: start, end_min: end
+            });
+        }
+        i = i + 1;
+    }
+    // Insertion sort by start (period counts are small).
+    i = 1;
+    while i < periods.len() {
+        var j = i;
+        while j > 0
+            && periods[j - 1].start_min
+                > periods[j].start_min {
+            let tmp_start = periods[j - 1].start_min;
+            let tmp_end = periods[j - 1].end_min;
+            periods[j - 1] = CcBusyPeriod {
+                start_min: periods[j].start_min,
+                end_min: periods[j].end_min
+            };
+            periods[j] = CcBusyPeriod {
+                start_min: tmp_start, end_min: tmp_end
+            };
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    var merged: List<CcBusyPeriod> = [];
+    i = 0;
+    while i < periods.len() {
+        if merged.len() > 0
+            && periods[i].start_min
+                <= merged[merged.len() - 1].end_min {
+            if periods[i].end_min
+                > merged[merged.len() - 1].end_min {
+                merged[merged.len() - 1] = CcBusyPeriod {
+                    start_min:
+                        merged[merged.len() - 1].start_min,
+                    end_min: periods[i].end_min
+                };
+            }
+        } else {
+            merged.push(CcBusyPeriod {
+                start_min: periods[i].start_min,
+                end_min: periods[i].end_min
+            });
+        }
+        i = i + 1;
+    }
+    return merged;
+}
+fn cc_vfreebusy_export(events: &List<CcEvent>,
+        window_start_min: Int, window_end_min: Int,
+        stamp_min: Int) -> String {
+    var out = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
+        + "PRODID:-//YEV//contacts_calendar//EN\r\n"
+        + "BEGIN:VFREEBUSY\r\n";
+    out += "DTSTAMP:" + cc_ical_stamp(stamp_min) + "\r\n";
+    out += "DTSTART:" + cc_ical_stamp(window_start_min)
+        + "\r\n";
+    out += "DTEND:" + cc_ical_stamp(window_end_min)
+        + "\r\n";
+    let periods = cc_busy_periods(events, window_start_min,
+        window_end_min);
+    var i = 0;
+    while i < periods.len() {
+        out += "FREEBUSY;FBTYPE=BUSY:"
+            + cc_ical_stamp(periods[i].start_min) + "/"
+            + cc_ical_stamp(periods[i].end_min) + "\r\n";
+        i = i + 1;
+    }
+    out += "END:VFREEBUSY\r\nEND:VCALENDAR\r\n";
+    return out;
+}
+// Parse FREEBUSY periods (start/end form; duration form
+// start/PT... is refused by returning no period for that
+// line rather than guessing). Only FBTYPE=BUSY or absent
+// FBTYPE count as busy.
+fn cc_vfreebusy_parse(text: &String) -> List<CcBusyPeriod> {
+    var periods: List<CcBusyPeriod> = [];
+    var pos = 0;
+    while pos < text.len() {
+        var end = pos;
+        while end < text.len() && text.byte_at(end) != 10 {
+            end = end + 1;
+        }
+        var line = text.slice(pos, end);
+        if line.len() > 0
+            && line.byte_at(line.len() - 1) == 13 {
+            line = line.slice(0, line.len() - 1);
+        }
+        pos = end + 1;
+        if !line.starts_with(&"FREEBUSY") {
+            continue;
+        }
+        var colon = 0 - 1;
+        var i = 0;
+        while i < line.len() {
+            if line.byte_at(i) == 58 {
+                colon = i;
+                break;
+            }
+            i = i + 1;
+        }
+        if colon < 0 {
+            continue;
+        }
+        let params = cc_upper(&line.slice(0, colon));
+        if params.contains(&"FBTYPE=")
+            && !params.contains(&"FBTYPE=BUSY") {
+            continue;
+        }
+        let value = line.slice(colon + 1, line.len());
+        var slash = 0 - 1;
+        i = 0;
+        while i < value.len() {
+            if value.byte_at(i) == 47 {
+                slash = i;
+                break;
+            }
+            i = i + 1;
+        }
+        if slash < 0 {
+            continue;
+        }
+        let start = cc_parse_ical_stamp(
+            &value.slice(0, slash));
+        let finish = cc_parse_ical_stamp(
+            &value.slice(slash + 1, value.len()));
+        if start.ok && finish.ok
+            && finish.epoch_min > start.epoch_min {
+            periods.push(CcBusyPeriod {
+                start_min: start.epoch_min,
+                end_min: finish.epoch_min
+            });
+        }
+    }
+    return periods;
+}
