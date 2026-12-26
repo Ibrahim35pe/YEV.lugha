@@ -336,6 +336,7 @@ pub fn net12_builtin(name: &str) -> Option<(&'static str, &'static str, &'static
 /// inotify IN_* bits). Semantics: docs/closure-io.md.
 pub const IO_BUILTINS: &[(&str, &str, &str, &str)] = &[
     ("io_read_file", "S", "R", "yev_rt_io_read_file"),
+    ("io_read_range", "SII", "R", "yev_rt_io_read_range"),
     ("io_write_file", "SS", "I", "yev_rt_io_write_file"),
     ("io_append_file", "SS", "I", "yev_rt_io_append_file"),
     ("io_copy_file", "SS", "I", "yev_rt_io_copy_file"),
@@ -3317,7 +3318,9 @@ impl Checker {
             ExprKind::SafeNav(..)
             | ExprKind::Coalesce(..)
             | ExprKind::When(..)
+            | ExprKind::IfLet(..)
             | ExprKind::SpreadList(_) => None,
+            ExprKind::Interp(_) => Some(Type::Str),
         }
     }
 
@@ -3681,6 +3684,7 @@ impl Checker {
             "sock_family",
             "rename_file",
             "io_read_file",
+            "io_read_range",
             "io_write_file",
             "io_append_file",
             "io_copy_file",
@@ -8782,6 +8786,8 @@ impl Checker {
             ExprKind::SafeNav(..)
             | ExprKind::Coalesce(..)
             | ExprKind::When(..)
+            | ExprKind::IfLet(..)
+            | ExprKind::Interp(_)
             | ExprKind::SpreadList(_) => {
                 self.err(e.span, "E102", "not a constant expression");
             }
@@ -10702,7 +10708,11 @@ impl Checker {
                     self.discard_stmt = false;
                 }
             },
-            Stmt::GuardLet { .. } | Stmt::LocalFn(_) => {
+            Stmt::GuardLet { .. }
+            | Stmt::IfLet { .. }
+            | Stmt::WhileLet { .. }
+            | Stmt::LetPattern { .. }
+            | Stmt::LocalFn(_) => {
                 self.err(
                     crate::diag::Span::default(),
                     "E205",
@@ -11973,6 +11983,8 @@ impl Checker {
             ExprKind::SafeNav(..)
             | ExprKind::Coalesce(..)
             | ExprKind::When(..)
+            | ExprKind::IfLet(..)
+            | ExprKind::Interp(_)
             | ExprKind::SpreadList(_) => {
                 self.err(e.span, "E205", "formatter-only form reached the checker");
                 Type::Error
