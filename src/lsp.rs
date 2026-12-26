@@ -401,13 +401,10 @@ fn diag_width(line_text: &str, char_col_1based: usize) -> usize {
     }
 }
 
-fn publish_diagnostics(
-    out: &mut impl Write,
-    uri: &str,
-    source: &str,
-    version: Option<i64>,
-    lint: bool,
-) -> Vec<String> {
+/// Diagnostics grouped by document URI (root first),
+/// shared by push (publishDiagnostics) and pull
+/// (textDocument/diagnostic, closure11) diagnostics.
+fn diagnostic_groups(uri: &str, source: &str, lint: bool) -> Vec<(String, Vec<String>)> {
     let path = uri_to_path(uri);
     // Diagnostics come from the editor buffer, never the disk copy.
     let errors = crate::check_source_files(&path, source);
@@ -469,12 +466,26 @@ fn publish_diagnostics(
             }
         }
     }
+    groups
+        .into_iter()
+        .map(|(_, group_uri, diags)| (group_uri, diags))
+        .collect()
+}
+
+fn publish_diagnostics(
+    out: &mut impl Write,
+    uri: &str,
+    source: &str,
+    version: Option<i64>,
+    lint: bool,
+) -> Vec<String> {
+    let groups = diagnostic_groups(uri, source, lint);
     let version_json = match version {
         Some(v) => format!(",\"version\":{v}"),
         None => String::new(),
     };
     let mut published = Vec::new();
-    for (_, group_uri, diags) in groups {
+    for (group_uri, diags) in groups {
         published.push(group_uri.clone());
         // The version belongs to the root document only.
         let empty = String::new();
@@ -982,7 +993,7 @@ pub fn run() -> std::process::ExitCode {
                     &mut out,
                     &id,
                     &format!(
-                        "{{\"capabilities\":{{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{{\"openClose\":true,\"change\":2,\"save\":{{\"includeText\":true}}}},\"hoverProvider\":true,\"definitionProvider\":true,\"declarationProvider\":true,\"typeDefinitionProvider\":true,\"implementationProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\",\":\",\"\\\"\"]}},\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"],\"retriggerCharacters\":[\",\"]}},\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"referencesProvider\":true,\"renameProvider\":{{\"prepareProvider\":true}},\"documentHighlightProvider\":true,\"documentFormattingProvider\":true,\"documentRangeFormattingProvider\":true,\"selectionRangeProvider\":true,\"callHierarchyProvider\":true,\"typeHierarchyProvider\":true,\"codeLensProvider\":{{\"resolveProvider\":false}},\"documentOnTypeFormattingProvider\":{{\"firstTriggerCharacter\":\"\\n\",\"moreTriggerCharacter\":[\"}}\",\";\"]}},\"foldingRangeProvider\":true,\"documentLinkProvider\":{{\"resolveProvider\":false}},\"inlayHintProvider\":true,\"codeActionProvider\":{{\"codeActionKinds\":[\"quickfix\",\"source.formatAll\"]}},\"semanticTokensProvider\":{{\"legend\":{{\"tokenTypes\":[\"keyword\",\"function\",\"type\",\"variable\",\"property\",\"enumMember\",\"string\",\"number\",\"comment\",\"parameter\"],\"tokenModifiers\":[\"declaration\",\"readonly\"]}},\"full\":true,\"range\":true}}}},\"serverInfo\":{{\"name\":\"yev-lsp\",\"version\":\"{}\"}}}}",
+                        "{{\"capabilities\":{{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{{\"openClose\":true,\"change\":2,\"save\":{{\"includeText\":true}}}},\"hoverProvider\":true,\"definitionProvider\":true,\"declarationProvider\":true,\"typeDefinitionProvider\":true,\"implementationProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\",\":\",\"\\\"\"]}},\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"],\"retriggerCharacters\":[\",\"]}},\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"referencesProvider\":true,\"renameProvider\":{{\"prepareProvider\":true}},\"documentHighlightProvider\":true,\"documentFormattingProvider\":true,\"diagnosticProvider\":{{\"interFileDependencies\":true,\"workspaceDiagnostics\":false}},\"documentRangeFormattingProvider\":true,\"selectionRangeProvider\":true,\"callHierarchyProvider\":true,\"typeHierarchyProvider\":true,\"codeLensProvider\":{{\"resolveProvider\":false}},\"documentOnTypeFormattingProvider\":{{\"firstTriggerCharacter\":\"\\n\",\"moreTriggerCharacter\":[\"}}\",\";\",\"{{\"]}},\"foldingRangeProvider\":true,\"documentLinkProvider\":{{\"resolveProvider\":false}},\"inlayHintProvider\":true,\"codeActionProvider\":{{\"codeActionKinds\":[\"quickfix\",\"source.formatAll\"]}},\"semanticTokensProvider\":{{\"legend\":{{\"tokenTypes\":[\"keyword\",\"function\",\"type\",\"variable\",\"property\",\"enumMember\",\"string\",\"number\",\"comment\",\"parameter\"],\"tokenModifiers\":[\"declaration\",\"readonly\"]}},\"full\":true,\"range\":true}}}},\"serverInfo\":{{\"name\":\"yev-lsp\",\"version\":\"{}\"}}}}",
                         crate::VERSION
                     ),
                 );
@@ -1182,6 +1193,7 @@ pub fn run() -> std::process::ExitCode {
                                                     params: Vec::new(),
                                                     ty_name: None,
                                                     is_top: true,
+                                                    type_params: Vec::new(),
                                                 },
                                             )
                                         })
@@ -1253,6 +1265,40 @@ pub fn run() -> std::process::ExitCode {
                         send_result(&mut out, &id, &format!("[{}]", locations.join(",")));
                     }
                 }
+            }
+            "textDocument/diagnostic" => {
+                // Pull diagnostics (LSP 3.17, closure11):
+                // full report for the document plus
+                // relatedDocuments for imported files with
+                // errors, from the same computation as
+                // publishDiagnostics.
+                let id = id.unwrap_or(Json::Num("1".into()));
+                let uri = param_uri(&params);
+                let source = docs.get(&uri).map(|d| d.text.clone()).unwrap_or_default();
+                let groups = diagnostic_groups(&uri, &source, lint_diagnostics);
+                let mut items = String::new();
+                let mut related: Vec<String> = Vec::new();
+                for (group_uri, diags) in groups {
+                    if group_uri == uri {
+                        items = diags.join(",");
+                    } else if !diags.is_empty() {
+                        related.push(format!(
+                            "\"{}\":{{\"kind\":\"full\",\"items\":[{}]}}",
+                            json_escape(&group_uri),
+                            diags.join(",")
+                        ));
+                    }
+                }
+                let related_json = if related.is_empty() {
+                    String::new()
+                } else {
+                    format!(",\"relatedDocuments\":{{{}}}", related.join(","))
+                };
+                send_result(
+                    &mut out,
+                    &id,
+                    &format!("{{\"kind\":\"full\",\"items\":[{items}]{related_json}}}"),
+                );
             }
             "textDocument/completion" => {
                 let id = id.unwrap_or(Json::Num("1".into()));
@@ -1780,22 +1826,24 @@ pub fn run() -> std::process::ExitCode {
                     .and_then(|c| c.as_str())
                     .unwrap_or_default();
                 // Only structural triggers reformat; other
-                // characters are a no-op edit list. Unparseable
-                // mid-typing code is also a no-op, never an
-                // error the editor surfaces while typing.
+                // characters are a no-op edit list. Parseable
+                // code reformats locally around the trigger;
+                // unparseable mid-typing code (an unclosed
+                // block) still gets its indent fixed, never
+                // an error the editor surfaces while typing.
                 let mut result = "[]".to_string();
-                if matches!(ch, "\n" | "}" | ";") {
+                if matches!(ch, "\n" | "}" | ";" | "{") {
+                    let options = params.get("options");
+                    let tab_size = options
+                        .and_then(|o| o.get("tabSize"))
+                        .and_then(|v| v.as_usize())
+                        .unwrap_or(4)
+                        .clamp(1, 16);
+                    let insert_spaces = options
+                        .and_then(|o| o.get("insertSpaces"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
                     if let Some(prog) = parse_doc_fmt(&source) {
-                        let options = params.get("options");
-                        let tab_size = options
-                            .and_then(|o| o.get("tabSize"))
-                            .and_then(|v| v.as_usize())
-                            .unwrap_or(4)
-                            .clamp(1, 16);
-                        let insert_spaces = options
-                            .and_then(|o| o.get("insertSpaces"))
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(true);
                         let formatted = crate::fmt::format_program_with_source(&prog, &source);
                         let formatted = reindent(&formatted, tab_size, insert_spaces);
                         // On-type formatting is local: only
@@ -1822,6 +1870,16 @@ pub fn run() -> std::process::ExitCode {
                                 .collect();
                             result = format!("[{}]", items.join(","));
                         }
+                    } else {
+                        let (line, character) = param_position(&params);
+                        result = on_type_indent_edits(
+                            &source,
+                            line,
+                            character,
+                            ch,
+                            tab_size,
+                            insert_spaces,
+                        );
                     }
                 }
                 send_result(&mut out, &id, &result);
@@ -2728,6 +2786,97 @@ fn member_occurrences(
     out
 }
 
+/// Occurrences of a member attributed by receiver type
+/// (closure batch 11): `.name` counts only when the
+/// receiver's inferred type resolves to this declaration
+/// (including through a subclass), `Type::name` only for
+/// the owning type, and a `name:` field position only
+/// inside a struct literal / pattern of the owning type.
+/// When the member name is unique in the file, an
+/// unknown-receiver `.name` also counts (the old rule);
+/// otherwise unknown receivers are not guessed.
+fn attributed_member_occurrences(
+    source: &str,
+    decl: &DeclInfo,
+    decls: &[DeclInfo],
+    locals: &[LocalInfo],
+    include_declaration: bool,
+) -> Vec<(Pos, Pos)> {
+    let toks = tokens_of(source);
+    let unique = decls
+        .iter()
+        .filter(|d| !d.is_top && d.name == decl.name)
+        .count()
+        == 1;
+    let mut out = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        if !matches!(&t.tok, Tok::Ident(n) if n == &decl.name) {
+            continue;
+        }
+        if t.span == decl.name_span {
+            if include_declaration {
+                out.push((
+                    span_pos(source, t.span),
+                    span_end_pos(source, t.span, &decl.name),
+                ));
+            }
+            continue;
+        }
+        let prev = if i > 0 { Some(&toks[i - 1].tok) } else { None };
+        let next = toks.get(i + 1).map(|t| &t.tok);
+        let attributed = match prev {
+            Some(Tok::Dot) => {
+                match receiver_type_full(source, &toks, i - 1, t.span, decls, locals) {
+                    Some(full_ty) => {
+                        member_decl_in(source, decls, &base_type_name(&full_ty), &decl.name)
+                            .is_some_and(|found| found.name_span == decl.name_span)
+                    }
+                    None => unique,
+                }
+            }
+            Some(Tok::ColonColon) => {
+                i >= 2
+                    && matches!(&toks[i - 2].tok, Tok::Ident(owner)
+                        if Some(owner) == decl.container.as_ref())
+            }
+            _ if next == Some(&Tok::Colon) => {
+                // Field position: find the enclosing `{`
+                // and the type name written before it.
+                let mut depth = 0i32;
+                let mut owner = None;
+                let mut j = i;
+                while j > 0 {
+                    j -= 1;
+                    match toks[j].tok {
+                        Tok::RBrace => depth += 1,
+                        Tok::LBrace => {
+                            if depth == 0 {
+                                if j > 0 {
+                                    if let Tok::Ident(name) = &toks[j - 1].tok {
+                                        owner = Some(name.clone());
+                                    }
+                                }
+                                break;
+                            }
+                            depth -= 1;
+                        }
+                        _ => {}
+                    }
+                }
+                owner.as_ref() == decl.container.as_ref() || unique && owner.is_none()
+            }
+            _ => false,
+        };
+        if attributed {
+            out.push((
+                span_pos(source, t.span),
+                span_end_pos(source, t.span, &decl.name),
+            ));
+        }
+    }
+    out
+}
+
 /// True when `name` names exactly one member in the file, so
 /// member references/rename cannot touch another type.
 fn unique_member(source: &str, name: &str) -> bool {
@@ -3180,6 +3329,12 @@ struct DeclInfo {
     /// Base type name: field/const type or function return type.
     ty_name: Option<String>,
     is_top: bool,
+    /// Generic type parameter names of this declaration
+    /// (closure batch 11): a struct/class/enum/trait/fn
+    /// `Box<T>` / `fn id<T>(...)`. Receiver inference
+    /// substitutes them from the receiver's type arguments
+    /// or a generic call's arguments.
+    type_params: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -3262,6 +3417,203 @@ fn element_type(full: &str) -> Option<String> {
     }
 }
 
+// ---- closure batch 11: generic type substitution ----
+// Receiver inference used to stop at a bare type parameter
+// (`Box<Point>.value` typed `T`). These helpers substitute
+// a container's type parameters from the receiver's type
+// arguments, and a generic function's parameters from its
+// explicit type arguments or by unifying parameter types
+// against the inferred argument types. Anything that does
+// not unify stays unknown, never guessed.
+
+/// Replace whole-identifier occurrences of type parameters
+/// in a full type (`List<T>` with T=Point -> `List<Point>`).
+fn substitute_type(full: &str, map: &[(String, String)]) -> String {
+    if map.is_empty() {
+        return full.to_string();
+    }
+    let mut out = String::new();
+    let mut ident = String::new();
+    let flush = |ident: &mut String, out: &mut String| {
+        if !ident.is_empty() {
+            match map.iter().find(|(name, _)| name == ident) {
+                Some((_, value)) => out.push_str(value),
+                None => out.push_str(ident),
+            }
+            ident.clear();
+        }
+    };
+    for ch in full.chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            ident.push(ch);
+        } else {
+            flush(&mut ident, &mut out);
+            out.push(ch);
+        }
+    }
+    flush(&mut ident, &mut out);
+    out
+}
+
+/// Type-parameter map for a receiver of full type
+/// `Box<Point>` against its container declaration.
+fn receiver_type_map(decls: &[DeclInfo], receiver_full: &str) -> Vec<(String, String)> {
+    let base = base_type_name(receiver_full);
+    let Some(container) = decls.iter().find(|d| d.is_top && d.name == base) else {
+        return Vec::new();
+    };
+    let mut map = Vec::new();
+    for (index, param) in container.type_params.iter().enumerate() {
+        if let Some(arg) = generic_arg(receiver_full, index) {
+            map.push((param.clone(), arg));
+        }
+    }
+    map
+}
+
+/// A member's type with the receiver's type arguments
+/// substituted (`Box<Point>.value: T` -> `Point`).
+fn member_type_substituted(
+    decls: &[DeclInfo],
+    receiver_full: &str,
+    member: &DeclInfo,
+) -> Option<String> {
+    let mut map = receiver_type_map(decls, receiver_full);
+    if map.is_empty() {
+        // Inherited member: zip the declaring container's
+        // parameters with the receiver's type arguments.
+        if let Some(container_name) = &member.container {
+            if let Some(container) = decls.iter().find(|d| d.is_top && &d.name == container_name) {
+                for (index, param) in container.type_params.iter().enumerate() {
+                    if let Some(arg) = generic_arg(receiver_full, index) {
+                        map.push((param.clone(), arg));
+                    }
+                }
+            }
+        }
+    }
+    member.ty_name.as_ref().map(|ty| substitute_type(ty, &map))
+}
+
+/// Unify a parameter type pattern against an actual type,
+/// recording type-parameter bindings (`List<T>` against
+/// `List<Point>` binds T=Point; `Pair<T, U>` binds both).
+/// Conflicting bindings keep the first and fail the match
+/// for that parameter, so the caller can stay unknown.
+fn unify_type_param(
+    pattern: &str,
+    actual: &str,
+    params: &[String],
+    map: &mut Vec<(String, String)>,
+) {
+    let pattern = pattern
+        .trim()
+        .trim_start_matches('&')
+        .trim_start_matches("mut ");
+    let actual = actual
+        .trim()
+        .trim_start_matches('&')
+        .trim_start_matches("mut ");
+    if params.iter().any(|p| p == pattern) {
+        if let Some((_, existing)) = map.iter().find(|(name, _)| name == pattern) {
+            if existing != actual {
+                // Mark the conflict so substitution of the
+                // return type can be refused by the caller.
+                map.push((format!("${pattern}"), actual.to_string()));
+            }
+        } else {
+            map.push((pattern.to_string(), actual.to_string()));
+        }
+        return;
+    }
+    if base_type_name(pattern) != base_type_name(actual) {
+        return;
+    }
+    let mut index = 0;
+    while let (Some(p_arg), Some(a_arg)) = (generic_arg(pattern, index), generic_arg(actual, index))
+    {
+        unify_type_param(&p_arg, &a_arg, params, map);
+        index += 1;
+    }
+    if pattern.starts_with('(') && actual.starts_with('(') {
+        let mut index = 0;
+        while let (Some(p_elem), Some(a_elem)) =
+            (tuple_element(pattern, index), tuple_element(actual, index))
+        {
+            unify_type_param(&p_elem, &a_elem, params, map);
+            index += 1;
+        }
+    }
+}
+
+/// Return type of a generic function call: explicit type
+/// arguments bind the parameters in order; otherwise the
+/// parameters are inferred by unifying each parameter
+/// type against the inferred type of its argument. A
+/// parameter that stays unbound (or conflicts) leaves the
+/// return type unknown when it mentions that parameter.
+fn generic_call_return(
+    decl: &DeclInfo,
+    explicit: Option<&[String]>,
+    arg_types: &[Option<String>],
+) -> Option<String> {
+    let ret = decl.ty_name.clone()?;
+    if decl.type_params.is_empty() {
+        return Some(ret);
+    }
+    let mut map: Vec<(String, String)> = Vec::new();
+    match explicit {
+        Some(args) => {
+            for (param, arg) in decl.type_params.iter().zip(args.iter()) {
+                map.push((param.clone(), arg.clone()));
+            }
+        }
+        None => {
+            for ((_, param_ty), arg_ty) in decl.params.iter().zip(arg_types.iter()) {
+                if let Some(actual) = arg_ty {
+                    unify_type_param(param_ty, actual, &decl.type_params, &mut map);
+                }
+            }
+        }
+    }
+    // Refuse when a parameter used in the return type is
+    // unbound or was bound inconsistently.
+    for param in &decl.type_params {
+        let used = substitute_type(&ret, &[(param.clone(), "\u{1}".to_string())]).contains('\u{1}');
+        if !used {
+            continue;
+        }
+        if map.iter().any(|(name, _)| name == &format!("${param}")) {
+            return None;
+        }
+        if !map.iter().any(|(name, _)| name == param) {
+            return None;
+        }
+    }
+    Some(substitute_type(&ret, &map))
+}
+
+/// Type parameters written after a name in a declaration
+/// line (`struct Box<T, U> {`), for the token fallback
+/// model used while code does not parse.
+fn fallback_type_params(detail: &str, name: &str) -> Vec<String> {
+    let Some(at) = detail.find(name) else {
+        return Vec::new();
+    };
+    let rest = detail[at + name.len()..].trim_start();
+    let Some(inner) = rest.strip_prefix('<') else {
+        return Vec::new();
+    };
+    let Some(end) = inner.find('>') else {
+        return Vec::new();
+    };
+    inner[..end]
+        .split(',')
+        .map(|part| part.split(':').next().unwrap_or("").trim().to_string())
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
 fn fn_params(f: &crate::ast::FnDecl) -> Vec<(String, String)> {
     f.params
         .iter()
@@ -3323,6 +3675,7 @@ fn decl_info(
         params,
         ty_name,
         is_top,
+        type_params: Vec::new(),
     })
 }
 
@@ -3669,6 +4022,79 @@ fn all_decls(source: &str) -> Vec<DeclInfo> {
             }
         }
     }
+    // Closure batch 11: record generic type parameters on
+    // the declarations that carry them, matched by name
+    // token span so overloads do not share parameters.
+    let mut generic_decls: Vec<(String, Span, Vec<String>)> = Vec::new();
+    for item in &prog.items {
+        match item {
+            Item::Fn(f) => generic_decls.push((
+                f.name.clone(),
+                f.span,
+                f.type_params.iter().map(|(n, _)| n.clone()).collect(),
+            )),
+            Item::Struct(s) => generic_decls.push((s.name.clone(), s.span, s.type_params.clone())),
+            Item::Enum(e) => generic_decls.push((e.name.clone(), e.span, e.type_params.clone())),
+            Item::Trait(tr) => {
+                generic_decls.push((tr.name.clone(), tr.span, tr.type_params.clone()));
+                for m in &tr.methods {
+                    generic_decls.push((m.name.clone(), m.span, Vec::new()));
+                }
+            }
+            Item::Actor(a) => {
+                generic_decls.push((a.name.clone(), a.span, a.type_params.clone()));
+                for m in &a.methods {
+                    generic_decls.push((
+                        m.name.clone(),
+                        m.span,
+                        m.type_params.iter().map(|(n, _)| n.clone()).collect(),
+                    ));
+                }
+            }
+            Item::Class(c) => {
+                generic_decls.push((
+                    c.name.clone(),
+                    c.span,
+                    c.type_params.iter().map(|(n, _)| n.clone()).collect(),
+                ));
+                for method in &c.methods {
+                    generic_decls.push((
+                        method.decl.name.clone(),
+                        method.decl.span,
+                        method
+                            .decl
+                            .type_params
+                            .iter()
+                            .map(|(n, _)| n.clone())
+                            .collect(),
+                    ));
+                }
+            }
+            Item::Impl(im) => {
+                for m in &im.methods {
+                    generic_decls.push((
+                        m.name.clone(),
+                        m.span,
+                        m.type_params.iter().map(|(n, _)| n.clone()).collect(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    for (name, span, params) in generic_decls {
+        if params.is_empty() {
+            continue;
+        }
+        if let Some(name_span) = name_token_span(source, &name, span) {
+            if let Some(decl) = out
+                .iter_mut()
+                .find(|d| d.name == name && d.name_span == name_span)
+            {
+                decl.type_params = params;
+            }
+        }
+    }
     out
 }
 
@@ -3830,7 +4256,45 @@ fn infer_expr_type(
         ExprKind::Str(_) => Some("String".into()),
         ExprKind::Bool(_) => Some("Bool".into()),
         ExprKind::Num(value) => Some(value.type_name().into()),
-        ExprKind::StructLit(name, _) => Some(name.clone()),
+        ExprKind::StructLit(name, fields) => {
+            // A generic struct literal takes its type
+            // arguments from the field values
+            // (`Box { value: p }` -> `Box<Point>`).
+            let container = decls.iter().find(|d| d.is_top && &d.name == name);
+            match container {
+                Some(container) if !container.type_params.is_empty() => {
+                    let mut map: Vec<(String, String)> = Vec::new();
+                    for (field, value, _) in fields {
+                        if let Some(member) = member_decl(decls, name, field) {
+                            if let (Some(pattern), Some(actual)) = (
+                                member.ty_name.as_ref(),
+                                infer_expr_type(value, decls, locals, pos),
+                            ) {
+                                unify_type_param(
+                                    pattern,
+                                    &actual,
+                                    &container.type_params,
+                                    &mut map,
+                                );
+                            }
+                        }
+                    }
+                    let mut args: Vec<String> = Vec::new();
+                    for param in &container.type_params {
+                        match map.iter().find(|(n, _)| n == param) {
+                            Some((_, value))
+                                if !map.iter().any(|(n, _)| n == &format!("${param}")) =>
+                            {
+                                args.push(value.clone())
+                            }
+                            _ => return Some(name.clone()),
+                        }
+                    }
+                    Some(format!("{name}<{}>", args.join(", ")))
+                }
+                _ => Some(name.clone()),
+            }
+        }
         ExprKind::Name(name) => local_at(locals, name, pos)
             .and_then(|l| l.ty_name)
             .or_else(|| {
@@ -3841,7 +4305,8 @@ fn infer_expr_type(
             }),
         ExprKind::Field(inner, field) => {
             let recv = infer_expr_type(inner, decls, locals, pos)?;
-            member_decl(decls, &base_type_name(&recv), field).and_then(|d| d.ty_name)
+            let member = member_decl(decls, &base_type_name(&recv), field)?;
+            member_type_substituted(decls, &recv, &member)
         }
         ExprKind::Index(inner, _) => {
             let recv = infer_expr_type(inner, decls, locals, pos)?;
@@ -3864,7 +4329,15 @@ fn infer_expr_type(
             ExprKind::Name(name) => decls
                 .iter()
                 .find(|d| d.is_top && &d.name == name)
-                .and_then(|d| d.ty_name.clone())
+                .and_then(|d| {
+                    // Generic function: infer its type
+                    // parameters from the argument types.
+                    let arg_types: Vec<Option<String>> = args
+                        .iter()
+                        .map(|a| infer_expr_type(a, decls, locals, pos))
+                        .collect();
+                    generic_call_return(d, None, &arg_types)
+                })
                 .or_else(|| {
                     // A struct/class name called as a
                     // constructor constructs that type.
@@ -3891,17 +4364,71 @@ fn infer_expr_type(
                 } else {
                     // Type::Variant(...) / Type::assoc(...)
                     // constructs or returns the type when the
-                    // member has no recorded return type.
-                    member_decl(decls, &parts[0], &parts[1])
-                        .and_then(|d| d.ty_name)
-                        .or_else(|| Some(parts[0].clone()))
+                    // member has no recorded return type. A
+                    // generic enum variant takes its type
+                    // arguments from the payload values.
+                    match member_decl(decls, &parts[0], &parts[1]) {
+                        Some(member) => {
+                            let container = decls.iter().find(|d| d.is_top && d.name == parts[0]);
+                            if let Some(container) = container {
+                                if !container.type_params.is_empty() && member.kind == 22 {
+                                    let mut map: Vec<(String, String)> = Vec::new();
+                                    for ((_, pattern), arg) in member.params.iter().zip(args.iter())
+                                    {
+                                        if let Some(actual) =
+                                            infer_expr_type(arg, decls, locals, pos)
+                                        {
+                                            unify_type_param(
+                                                pattern,
+                                                &actual,
+                                                &container.type_params,
+                                                &mut map,
+                                            );
+                                        }
+                                    }
+                                    let mut type_args: Vec<String> = Vec::new();
+                                    let mut complete = true;
+                                    for param in &container.type_params {
+                                        match map.iter().find(|(n, _)| n == param) {
+                                            Some((_, value)) => type_args.push(value.clone()),
+                                            None => complete = false,
+                                        }
+                                    }
+                                    if complete {
+                                        return Some(format!(
+                                            "{}<{}>",
+                                            parts[0],
+                                            type_args.join(", ")
+                                        ));
+                                    }
+                                }
+                            }
+                            member.ty_name.or_else(|| Some(parts[0].clone()))
+                        }
+                        None => Some(parts[0].clone()),
+                    }
                 }
             }
             ExprKind::Field(inner, method) => {
                 let recv = infer_expr_type(inner, decls, locals, pos)?;
                 let base = base_type_name(&recv);
                 if let Some(decl) = member_decl(decls, &base, method) {
-                    return decl.ty_name;
+                    // Substitute the receiver's type
+                    // arguments, then infer any generic
+                    // method parameters from the arguments.
+                    let map = receiver_type_map(decls, &recv);
+                    let mut method_decl = decl.clone();
+                    method_decl.ty_name = decl.ty_name.as_ref().map(|ty| substitute_type(ty, &map));
+                    method_decl.params = decl
+                        .params
+                        .iter()
+                        .map(|(n, ty)| (n.clone(), substitute_type(ty, &map)))
+                        .collect();
+                    let arg_types: Vec<Option<String>> = args
+                        .iter()
+                        .map(|a| infer_expr_type(a, decls, locals, pos))
+                        .collect();
+                    return generic_call_return(&method_decl, None, &arg_types);
                 }
                 // Builtin methods with a known result type.
                 match (base.as_str(), method.as_str()) {
@@ -3927,18 +4454,16 @@ fn infer_expr_type(
             _ => None,
         },
         ExprKind::GenericCall(name, type_args, _) => {
-            let ret = decls
-                .iter()
-                .find(|d| d.is_top && &d.name == name)
-                .and_then(|d| d.ty_name.clone())?;
-            // Substitute a bare type parameter return with
-            // the first explicit type argument.
-            if ret.chars().count() == 1 && ret.chars().all(|c| c.is_ascii_uppercase()) {
-                if let Some(arg) = type_args.first() {
-                    return type_base_name(arg);
-                }
+            // Explicit type arguments substitute through
+            // the whole return type (`wrap<Point>(p)` ->
+            // `List<Point>`, `pair<Point, Int>(..)` ->
+            // `Pair<Point, Int>`), not only a bare `T`.
+            let decl = decls.iter().find(|d| d.is_top && &d.name == name)?;
+            let explicit: Vec<String> = type_args.iter().filter_map(type_base_name).collect();
+            if explicit.len() != type_args.len() {
+                return decl.ty_name.clone();
             }
-            Some(ret)
+            generic_call_return(decl, Some(&explicit), &[])
         }
         ExprKind::Await(inner) => {
             let inner_ty = infer_expr_type(inner, decls, locals, pos)?;
@@ -3999,8 +4524,8 @@ fn infer_expr_type(
             let recv = infer_expr_type(inner, decls, locals, pos)?;
             let base = base_type_name(&recv);
             let elem = element_type(&recv).unwrap_or(recv);
-            let member_ty =
-                member_decl(decls, &base_type_name(&elem), field).and_then(|d| d.ty_name)?;
+            let member = member_decl(decls, &base_type_name(&elem), field)?;
+            let member_ty = member_type_substituted(decls, &elem, &member)?;
             let _ = (base, args);
             Some(format!("Option<{member_ty}>"))
         }
@@ -4488,6 +5013,7 @@ fn expr_locals(source: &str, expr: &Expr, decls: &[DeclInfo], out: &mut Vec<Loca
         }
         ExprKind::Yield(inner)
         | ExprKind::YieldFrom(inner)
+        | ExprKind::DeferExpr(inner)
         | ExprKind::NamedArg(_, inner)
         | ExprKind::Spread(inner) => expr_locals(source, inner, decls, out),
         ExprKind::MacroCall(_, args) => {
@@ -4968,6 +5494,65 @@ impl Resolved {
     }
 }
 
+/// Inferred types of call arguments between the parens at
+/// token indices `open`..`close`, for generic inference
+/// from a call receiver. Only single-token arguments (a
+/// local/top-level name or a literal) are typed; anything
+/// richer stays unknown here -- the AST path
+/// (`infer_expr_type`) covers let-bound receivers.
+fn token_arg_types(
+    toks: &[crate::lexer::Token],
+    open: usize,
+    close: usize,
+    pos: Span,
+    decls: &[DeclInfo],
+    locals: &[LocalInfo],
+) -> Vec<Option<String>> {
+    if close <= open + 1 {
+        return Vec::new();
+    }
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    let mut start = open + 1;
+    let mut depth = 0i32;
+    for (i, tok) in toks.iter().enumerate().take(close).skip(open + 1) {
+        match tok.tok {
+            Tok::LParen | Tok::LBracket | Tok::LBrace | Tok::Lt => depth += 1,
+            Tok::RParen | Tok::RBracket | Tok::RBrace | Tok::Gt => depth -= 1,
+            Tok::Comma if depth == 0 => {
+                groups.push((start, i));
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    groups.push((start, close));
+    groups
+        .iter()
+        .map(|(from, to)| {
+            if to - from != 1 {
+                return None;
+            }
+            match &toks[*from].tok {
+                Tok::Ident(name) => {
+                    local_at(locals, name, pos)
+                        .and_then(|l| l.ty_name)
+                        .or_else(|| {
+                            decls
+                                .iter()
+                                .find(|d| d.is_top && &d.name == name)
+                                .and_then(|d| d.ty_name.clone())
+                        })
+                }
+                Tok::Int(_) => Some("Int".to_string()),
+                Tok::Float(_) => Some("Float".to_string()),
+                Tok::Str(_) => Some("String".to_string()),
+                Tok::True | Tok::False => Some("Bool".to_string()),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 /// Full type of the receiver expression ending just before
 /// the dot token at `dot_idx`: identifier chains (`p`,
 /// `p.inner`, `self`), call receivers (`make_point().x`,
@@ -4989,11 +5574,8 @@ fn receiver_type_full(
         Tok::Ident(_) => {
             let mut chain: Vec<String> = Vec::new();
             let mut i = dot_idx;
-            loop {
-                match &toks[i - 1].tok {
-                    Tok::Ident(name) => chain.push(name.clone()),
-                    _ => break,
-                }
+            while let Tok::Ident(name) = &toks[i - 1].tok {
+                chain.push(name.clone());
                 if i >= 3 && toks[i - 2].tok == Tok::Dot {
                     i -= 2;
                 } else {
@@ -5015,8 +5597,8 @@ fn receiver_type_full(
                     })
             }?;
             for field in &chain[1..] {
-                ty = member_decl_in(source, decls, &base_type_name(&ty), field)
-                    .and_then(|d| d.ty_name)?;
+                let member = member_decl_in(source, decls, &base_type_name(&ty), field)?;
+                ty = member_type_substituted(decls, &ty, &member)?;
             }
             Some(ty)
         }
@@ -5045,17 +5627,85 @@ fn receiver_type_full(
             if open == 0 {
                 return None;
             }
-            let callee = match &toks[open - 1].tok {
+            // Generic call receiver: `wrap<Point>(p).x` --
+            // the callee sits before `<...>(...)`.
+            let mut callee_at = open - 1;
+            let mut explicit: Option<Vec<String>> = None;
+            if toks[callee_at].tok == Tok::Gt {
+                let mut depth = 0i32;
+                let mut lt = None;
+                let mut j = callee_at;
+                loop {
+                    match toks[j].tok {
+                        Tok::Gt => depth += 1,
+                        Tok::Lt => {
+                            depth -= 1;
+                            if depth == 0 {
+                                lt = Some(j);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    if j == 0 {
+                        break;
+                    }
+                    j -= 1;
+                }
+                let lt = lt?;
+                if lt == 0 {
+                    return None;
+                }
+                let mut args: Vec<String> = Vec::new();
+                let mut cur = String::new();
+                let mut inner_depth = 0i32;
+                for tok in &toks[lt + 1..callee_at] {
+                    match &tok.tok {
+                        Tok::Ident(name) => cur.push_str(name),
+                        Tok::Lt => {
+                            inner_depth += 1;
+                            cur.push('<');
+                        }
+                        Tok::Gt => {
+                            inner_depth -= 1;
+                            cur.push('>');
+                        }
+                        Tok::Comma if inner_depth == 0 => {
+                            args.push(cur.trim().to_string());
+                            cur = String::new();
+                        }
+                        Tok::Comma => cur.push_str(", "),
+                        _ => {}
+                    }
+                }
+                if !cur.trim().is_empty() {
+                    args.push(cur.trim().to_string());
+                }
+                explicit = Some(args);
+                callee_at = lt - 1;
+            }
+            let callee = match &toks[callee_at].tok {
                 Tok::Ident(name) => name.clone(),
                 _ => return None,
             };
-            if open >= 3 && toks[open - 2].tok == Tok::Dot {
-                let recv = receiver_type_full(source, toks, open - 2, pos, decls, locals)?;
-                return member_decl_in(source, decls, &base_type_name(&recv), &callee)
-                    .and_then(|d| d.ty_name);
+            // Argument types for generic inference, from
+            // single-token arguments (a local, a literal).
+            let arg_types = token_arg_types(toks, open, dot_idx - 1, pos, decls, locals);
+            if callee_at >= 2 && toks[callee_at - 1].tok == Tok::Dot {
+                let recv = receiver_type_full(source, toks, callee_at - 1, pos, decls, locals)?;
+                let member = member_decl_in(source, decls, &base_type_name(&recv), &callee)?;
+                let map = receiver_type_map(decls, &recv);
+                let mut method_decl = member.clone();
+                method_decl.ty_name = member.ty_name.as_ref().map(|ty| substitute_type(ty, &map));
+                method_decl.params = member
+                    .params
+                    .iter()
+                    .map(|(n, ty)| (n.clone(), substitute_type(ty, &map)))
+                    .collect();
+                return generic_call_return(&method_decl, explicit.as_deref(), &arg_types);
             }
-            if open >= 3 && toks[open - 2].tok == Tok::ColonColon {
-                if let Tok::Ident(owner) = &toks[open - 3].tok {
+            if callee_at >= 2 && toks[callee_at - 1].tok == Tok::ColonColon {
+                if let Tok::Ident(owner) = &toks[callee_at - 2].tok {
                     if owner == "Option" && callee == "Some" {
                         return None;
                     }
@@ -5068,7 +5718,7 @@ fn receiver_type_full(
             decls
                 .iter()
                 .find(|d| d.is_top && d.name == callee)
-                .and_then(|d| d.ty_name.clone())
+                .and_then(|d| generic_call_return(d, explicit.as_deref(), &arg_types))
                 .or_else(|| {
                     decls
                         .iter()
@@ -5245,24 +5895,44 @@ fn resolve_at(
         Some(Resolved::from_decl(decl.clone()))
     } else if prev == Some(&Tok::Dot) {
         let dot_idx = tok_idx.unwrap() - 1;
-        match receiver_type(source, &toks, dot_idx, pos, &decls, &locals) {
-            Some(ty) => match member_decl_in(source, &decls, &ty, &word) {
-                Some(decl) => Some(Resolved::from_decl(decl)),
-                None if builtin_methods(&ty).contains(&word.as_str()) => Some(Resolved {
-                    name: word.clone(),
-                    detail: format!("fn {ty}::{word}(...)  (builtin method)"),
-                    kind: 6,
-                    name_span: pos,
-                    uri: None,
-                    target_source: None,
-                    params: Vec::new(),
-                    container: Some(ty),
-                    ty_name: None,
-                    is_top: false,
-                    is_local: false,
-                    is_builtin: true,
-                    local: None,
-                }),
+        match receiver_type_full(source, &toks, dot_idx, pos, &decls, &locals) {
+            Some(full_ty) => match member_decl_in(source, &decls, &base_type_name(&full_ty), &word)
+            {
+                Some(decl) => {
+                    // Hover shows the substituted type:
+                    // `Box<Point>.value` is `value: Point`,
+                    // not `value: T` (closure batch 11).
+                    let mut resolved = Resolved::from_decl(decl.clone());
+                    let map = receiver_type_map(&decls, &full_ty);
+                    if !map.is_empty() {
+                        resolved.detail = substitute_type(&resolved.detail, &map);
+                        resolved.ty_name = member_type_substituted(&decls, &full_ty, &decl);
+                        resolved.params = resolved
+                            .params
+                            .iter()
+                            .map(|(n, ty)| (n.clone(), substitute_type(ty, &map)))
+                            .collect();
+                    }
+                    Some(resolved)
+                }
+                None if builtin_methods(&base_type_name(&full_ty)).contains(&word.as_str()) => {
+                    let ty = base_type_name(&full_ty);
+                    Some(Resolved {
+                        name: word.clone(),
+                        detail: format!("fn {ty}::{word}(...)  (builtin method)"),
+                        kind: 6,
+                        name_span: pos,
+                        uri: None,
+                        target_source: None,
+                        params: Vec::new(),
+                        container: Some(ty),
+                        ty_name: None,
+                        is_top: false,
+                        is_local: false,
+                        is_builtin: true,
+                        local: None,
+                    })
+                }
                 None => None,
             },
             None => {
@@ -5638,11 +6308,12 @@ fn completion_items(source: &str, uri: &str, line: usize, character: usize) -> V
             let dot_idx = toks
                 .iter()
                 .rposition(|t| t.tok == Tok::Dot && span_le(t.span, pos));
-            dot_idx.and_then(|i| receiver_type(source, &toks, i, pos, &decls, &locals))
+            dot_idx.and_then(|i| receiver_type_full(source, &toks, i, pos, &decls, &locals))
         };
         let _ = receiver;
         match ty {
-            Some(ty) => {
+            Some(full_ty) => {
+                let ty = base_type_name(&full_ty);
                 // Members of the type and its ancestors.
                 let mut types = vec![ty.clone()];
                 if let Some(prog) = parse_doc(source) {
@@ -5668,10 +6339,14 @@ fn completion_items(source: &str, uri: &str, line: usize, character: usize) -> V
                 }) {
                     if !seen.contains(&decl.name) {
                         seen.push(decl.name.clone());
+                        // Detail with the receiver's type
+                        // arguments substituted.
+                        let detail =
+                            substitute_type(&decl.detail, &receiver_type_map(&decls, &full_ty));
                         items.push(completion_item(
                             &decl.name,
                             completion_kind(decl.kind),
-                            &decl.detail,
+                            &detail,
                             "0",
                         ));
                     }
@@ -6719,6 +7394,7 @@ fn fallback_decls(source: &str) -> Vec<DeclInfo> {
                             name: name.clone(),
                             kind,
                             name_span,
+                            type_params: fallback_type_params(&detail, &name),
                             detail,
                             container,
                             params,
@@ -6771,20 +7447,58 @@ fn fallback_decls(source: &str) -> Vec<DeclInfo> {
                                 .iter()
                                 .any(|d: &DeclInfo| d.name == *name && d.name_span == toks[i].span)
                         {
+                            // Reconstruct the written field
+                            // type (`List<T>`, `Box<Point>`)
+                            // from tokens so generic
+                            // substitution works mid-typing.
+                            let field_ty = if is_field {
+                                let mut ty = String::new();
+                                let mut depth = 0i32;
+                                let mut j = i + 2;
+                                while j < toks.len() {
+                                    match &toks[j].tok {
+                                        Tok::Ident(n) => ty.push_str(n),
+                                        Tok::Lt => {
+                                            depth += 1;
+                                            ty.push('<');
+                                        }
+                                        Tok::Gt => {
+                                            depth -= 1;
+                                            ty.push('>');
+                                        }
+                                        Tok::Comma if depth > 0 => ty.push_str(", "),
+                                        Tok::Amp => ty.push('&'),
+                                        _ => break,
+                                    }
+                                    j += 1;
+                                }
+                                if ty.is_empty() {
+                                    None
+                                } else {
+                                    Some(ty)
+                                }
+                            } else {
+                                None
+                            };
                             let ty_name = if is_field {
-                                ident_at(i + 2).map(|(n, _)| n)
+                                field_ty.clone()
                             } else {
                                 Some(container.clone())
+                            };
+                            let detail = match &field_ty {
+                                Some(ty) => format!("{name}: {ty}"),
+                                None => name.to_string(),
                             };
                             out.push(DeclInfo {
                                 name: name.clone(),
                                 kind: if is_field { 8 } else { 22 },
                                 name_span: toks[i].span,
-                                detail: name.to_string(),
+                                detail,
                                 container: Some(container.clone()),
                                 params: Vec::new(),
                                 ty_name,
                                 is_top: false,
+                                type_params: Vec::new(),
                             });
                         }
                     }
@@ -6802,8 +7516,179 @@ fn fallback_decls(source: &str) -> Vec<DeclInfo> {
 /// and `for` variables, scoped to the rest of the file (the
 /// exact scope is unknowable without a parse; completion only
 /// needs the names and types).
+/// Reconstruct a written type from tokens at `start`
+/// (`Box<Point>`, `&List<Int>`, `(Int, String)`).
+fn token_type_at(toks: &[crate::lexer::Token], start: usize) -> Option<String> {
+    let mut ty = String::new();
+    let mut depth = 0i32;
+    let mut j = start;
+    while j < toks.len() {
+        match &toks[j].tok {
+            Tok::Ident(name) => ty.push_str(name),
+            Tok::Lt | Tok::LParen => {
+                depth += 1;
+                ty.push(if toks[j].tok == Tok::Lt { '<' } else { '(' });
+            }
+            Tok::Gt | Tok::RParen => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+                ty.push(if toks[j].tok == Tok::Gt { '>' } else { ')' });
+                if depth == 0 && ty.contains('<') {
+                    break;
+                }
+            }
+            Tok::Comma if depth > 0 => ty.push_str(", "),
+            Tok::Amp => ty.push('&'),
+            _ => break,
+        }
+        j += 1;
+    }
+    if ty.is_empty() {
+        None
+    } else {
+        Some(ty)
+    }
+}
+
+/// Initializer type for a fallback (unparseable) binding:
+/// a struct literal `Box { value: p }` takes `Box<Point>`
+/// from the field value's local type, a plain name copies
+/// its type, and a literal takes its literal type. This
+/// keeps member completion working while typing `b.`
+/// after `let b = Box { value: p };`.
+fn fallback_initializer_type(
+    toks: &[crate::lexer::Token],
+    start: usize,
+    decls: &[DeclInfo],
+    locals: &[LocalInfo],
+) -> Option<String> {
+    match toks.get(start).map(|t| &t.tok) {
+        Some(Tok::Int(_)) => Some("Int".to_string()),
+        Some(Tok::Float(_)) => Some("Float".to_string()),
+        Some(Tok::Str(_)) => Some("String".to_string()),
+        Some(Tok::True) | Some(Tok::False) => Some("Bool".to_string()),
+        Some(Tok::Ident(name)) => {
+            if toks.get(start + 1).map(|t| &t.tok) == Some(&Tok::LBrace) {
+                // Struct literal.
+                let container = decls.iter().find(|d| d.is_top && &d.name == name);
+                let Some(container) = container else {
+                    return Some(name.clone());
+                };
+                if container.type_params.is_empty() {
+                    return Some(name.clone());
+                }
+                let mut map: Vec<(String, String)> = Vec::new();
+                let mut depth = 0i32;
+                let mut j = start + 1;
+                while j < toks.len() {
+                    match &toks[j].tok {
+                        Tok::LBrace => depth += 1,
+                        Tok::RBrace => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        Tok::Ident(field)
+                            if depth == 1
+                                && toks.get(j + 1).map(|t| &t.tok) == Some(&Tok::Colon) =>
+                        {
+                            let value_ty = match toks.get(j + 2).map(|t| &t.tok) {
+                                Some(Tok::Ident(value)) => locals
+                                    .iter()
+                                    .rev()
+                                    .find(|l| &l.name == value)
+                                    .and_then(|l| l.ty_name.clone()),
+                                Some(Tok::Int(_)) => Some("Int".to_string()),
+                                Some(Tok::Str(_)) => Some("String".to_string()),
+                                _ => None,
+                            };
+                            if let (Some(member), Some(actual)) =
+                                (member_decl(decls, name, field), value_ty)
+                            {
+                                if let Some(pattern) = &member.ty_name {
+                                    unify_type_param(
+                                        pattern,
+                                        &actual,
+                                        &container.type_params,
+                                        &mut map,
+                                    );
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                let mut args: Vec<String> = Vec::new();
+                for param in &container.type_params {
+                    match map.iter().find(|(n, _)| n == param) {
+                        Some((_, value)) => args.push(value.clone()),
+                        None => return Some(name.clone()),
+                    }
+                }
+                Some(format!("{name}<{}>", args.join(", ")))
+            } else if toks.get(start + 1).map(|t| &t.tok) == Some(&Tok::LParen) {
+                // Call: return type from the declaration
+                // detail line (`fn f(...) -> Ret {`), with
+                // generic parameters inferred from
+                // single-token arguments.
+                let decl = decls
+                    .iter()
+                    .find(|d| d.is_top && &d.name == name && d.kind == 12)?;
+                let ret = decl.detail.rsplit("->").next()?.trim();
+                let ret = ret.trim_end_matches('{').trim().to_string();
+                if ret.is_empty() {
+                    return None;
+                }
+                let mut call_decl = decl.clone();
+                call_decl.ty_name = Some(ret);
+                // Parameter types from the detail line are
+                // not in fallback params reliably; infer
+                // only when params carry types.
+                let arg_types = token_arg_types(
+                    toks,
+                    start + 1,
+                    {
+                        let mut depth = 0i32;
+                        let mut close = toks.len().saturating_sub(1);
+                        for (k, tok) in toks.iter().enumerate().skip(start + 1) {
+                            match tok.tok {
+                                Tok::LParen => depth += 1,
+                                Tok::RParen => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        close = k;
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        close
+                    },
+                    toks[start].span,
+                    decls,
+                    locals,
+                );
+                generic_call_return(&call_decl, None, &arg_types).or(call_decl.ty_name)
+            } else {
+                locals
+                    .iter()
+                    .rev()
+                    .find(|l| &l.name == name)
+                    .and_then(|l| l.ty_name.clone())
+            }
+        }
+        _ => None,
+    }
+}
+
 fn fallback_locals(source: &str) -> Vec<LocalInfo> {
     let toks = tokens_of(source);
+    let decls = fallback_decls(source);
     let mut out: Vec<LocalInfo> = Vec::new();
     let eof = Span::new(usize::MAX / 2, 1);
     let mut i = 0usize;
@@ -6818,15 +7703,23 @@ fn fallback_locals(source: &str) -> Vec<LocalInfo> {
                 if let Some(t) = toks.get(i + 1) {
                     if let Tok::Ident(name) = &t.tok {
                         let ty_name = if toks.get(i + 2).map(|t| &t.tok) == Some(&Tok::Colon) {
-                            match toks.get(i + 3) {
-                                Some(t) => match &t.tok {
-                                    Tok::Ident(ty) => Some(ty.clone()),
-                                    _ => None,
-                                },
-                                None => None,
-                            }
+                            token_type_at(&toks, i + 3)
                         } else {
-                            None
+                            // `let b = Box { value: p };`
+                            // while typing `b.` below.
+                            let mut eq = None;
+                            let mut j = i + 2;
+                            while j < toks.len()
+                                && toks[j].tok != Tok::Semi
+                                && toks[j].span.line == toks[i].span.line
+                            {
+                                if toks[j].tok == Tok::Eq {
+                                    eq = Some(j);
+                                    break;
+                                }
+                                j += 1;
+                            }
+                            eq.and_then(|at| fallback_initializer_type(&toks, at + 1, &decls, &out))
                         };
                         out.push(LocalInfo {
                             name: name.clone(),
@@ -7249,6 +8142,82 @@ fn type_hierarchy_related(source: &str, uri: &str, name: &str, supertypes: bool)
     format!("[{}]", entries.join(","))
 }
 
+/// On-type indent edit for mid-typing code that does not
+/// parse yet (closure batch 11): after a newline inside an
+/// unclosed block, indent the new line to the brace depth;
+/// a `}` typed at line start dedents to the depth it
+/// closes to; a `{` reindents its own line to the depth
+/// before it. Brace depth comes from lexer tokens, so
+/// braces in strings/comments do not count. Returns the
+/// JSON edit list, `[]` when nothing should change.
+fn on_type_indent_edits(
+    source: &str,
+    line: usize,
+    character: usize,
+    ch: &str,
+    tab_size: usize,
+    insert_spaces: bool,
+) -> String {
+    let lines: Vec<&str> = source.lines().collect();
+    let Some(line_text) = lines.get(line) else {
+        return "[]".to_string();
+    };
+    let toks = tokens_of(source);
+    // Depth of braces strictly before the cursor
+    // (position is 0-based line / UTF-16 character).
+    let cursor = Span::new(line + 1, char_index_at_utf16(line_text, character) + 1);
+    let mut depth: i64 = 0;
+    let mut depth_before_line: i64 = 0;
+    for tok in &toks {
+        if tok.span.line <= line {
+            match tok.tok {
+                Tok::LBrace => depth_before_line += 1,
+                Tok::RBrace => depth_before_line -= 1,
+                _ => {}
+            }
+        }
+        if span_le(tok.span, cursor) && tok.span != cursor {
+            match tok.tok {
+                Tok::LBrace => depth += 1,
+                Tok::RBrace => depth -= 1,
+                _ => {}
+            }
+        }
+    }
+    let want_depth = match ch {
+        "\n" => depth,
+        // The typed `}` is before the cursor, so `depth`
+        // is already the depth it closes to.
+        "}" => {
+            if !line_text.trim_start().starts_with('}') {
+                return "[]".to_string();
+            }
+            depth
+        }
+        "{" => depth_before_line,
+        _ => return "[]".to_string(),
+    };
+    if want_depth < 0 {
+        return "[]".to_string();
+    }
+    let unit = if insert_spaces {
+        " ".repeat(tab_size)
+    } else {
+        "\t".to_string()
+    };
+    let indent = unit.repeat(want_depth as usize);
+    let leading_len = line_text.len() - line_text.trim_start().len();
+    if line_text[..leading_len] == indent {
+        return "[]".to_string();
+    }
+    let leading_utf16 = line_text[..leading_len].encode_utf16().count();
+    format!(
+        "[{{\"range\":{},\"newText\":\"{}\"}}]",
+        range_json((line, 0), (line, leading_utf16)),
+        json_escape(&indent)
+    )
+}
+
 /// One lens per top-level declaration: reference count from the
 /// same occurrence model as references/rename.
 fn code_lenses(source: &str, uri: &str) -> String {
@@ -7287,19 +8256,13 @@ fn code_lenses(source: &str, uri: &str) -> String {
             ));
         }
     }
-    // Member reference lenses, only when the member name is
-    // unique in the file (otherwise `.name` occurrences
-    // cannot be attributed to one declaration honestly).
+    // Member reference lenses for every member: occurrences
+    // are attributed by receiver type, so two types with a
+    // same-named member each get their own count and
+    // unknown receivers are not guessed (closure batch 11).
+    let locals = collect_locals(source);
     for decl in decls.iter().filter(|d| !d.is_top) {
-        if decls
-            .iter()
-            .filter(|d| !d.is_top && d.name == decl.name)
-            .count()
-            != 1
-        {
-            continue;
-        }
-        let refs = member_occurrences(source, &decl.name, decl.name_span, false).len();
+        let refs = attributed_member_occurrences(source, decl, &decls, &locals, false).len();
         let title = if refs == 1 {
             "1 reference".to_string()
         } else {
@@ -7429,6 +8392,80 @@ mod tests {
         assert!(uri.starts_with("file:///tmp/my%20dir/"), "{uri}");
         assert_eq!(uri_to_path(&uri), path);
         assert_eq!(uri_to_path("file://localhost/tmp/x.yev"), "/tmp/x.yev");
+    }
+
+    #[test]
+    fn generic_receiver_substitution() {
+        // Closure batch 11: Box<Point>.value is Point,
+        // generic calls infer from arguments, and a
+        // generic struct literal takes Box<Point>.
+        let src = "struct Point { x: Int }\n\
+            struct Box<T> { value: T }\n\
+            fn identity<T>(v: T) -> T { return v; }\n\
+            fn wrap<T>(v: T) -> List<T> { return [v]; }\n\
+            fn main() -> Int {\n\
+            \x20   let p = Point { x: 1 };\n\
+            \x20   let b = Box { value: p };\n\
+            \x20   let q = b.value;\n\
+            \x20   let r = identity(p);\n\
+            \x20   let xs = wrap(p);\n\
+            \x20   return q.x + r.x + xs[0].x;\n\
+            }\n";
+        let decls = all_decls(src);
+        let box_decl = decls.iter().find(|d| d.name == "Box").unwrap();
+        assert_eq!(box_decl.type_params, ["T"]);
+        let locals = collect_locals(src);
+        let ty_of = |name: &str| {
+            locals
+                .iter()
+                .find(|l| l.name == name)
+                .and_then(|l| l.ty_name.clone())
+        };
+        assert_eq!(ty_of("b").as_deref(), Some("Box<Point>"));
+        assert_eq!(ty_of("q").as_deref(), Some("Point"));
+        assert_eq!(ty_of("r").as_deref(), Some("Point"));
+        assert_eq!(ty_of("xs").as_deref(), Some("List<Point>"));
+        // Hover on b.value shows the substituted type.
+        let line = src.lines().position(|l| l.contains("b.value")).unwrap();
+        let col = src.lines().nth(line).unwrap().find("value").unwrap();
+        let mut docs = std::collections::HashMap::new();
+        docs.insert("file:///tmp/x.yev".to_string(), src.to_string());
+        let resolved =
+            resolve_at(src, "file:///tmp/x.yev", &docs, line, col + 1).expect("b.value resolves");
+        assert!(resolved.3.detail.contains("Point"), "{}", resolved.3.detail);
+        assert_eq!(resolved.3.ty_name.as_deref(), Some("Point"));
+    }
+
+    #[test]
+    fn member_lens_attributed_by_receiver() {
+        // Two types share the member name `x`; each lens
+        // counts only its own receiver's uses.
+        let src = "struct A { x: Int }\n\
+            struct B { x: Int }\n\
+            fn main() -> Int {\n\
+            \x20   let a = A { x: 1 };\n\
+            \x20   let b = B { x: 2 };\n\
+            \x20   return a.x + a.x + b.x;\n\
+            }\n";
+        let lenses = code_lenses(src, "file:///tmp/x.yev");
+        // A.x: literal field + two a.x = 3; B.x: literal + b.x = 2.
+        assert!(lenses.contains("\"3 references\""), "{lenses}");
+        assert!(lenses.contains("\"2 references\""), "{lenses}");
+    }
+
+    #[test]
+    fn on_type_indent_unclosed_block() {
+        // Mid-typing: the block is unclosed, so the full
+        // formatter cannot run; the new line still indents.
+        let src = "fn main() -> Int {\nreturn 0;\n";
+        let edits = on_type_indent_edits(src, 1, 0, "\n", 4, true);
+        assert!(edits.contains("\"    \""), "{edits}");
+        // A closing brace at line start dedents to depth 0.
+        let src2 = "fn main() -> Int {\n    return 0;\n        }\n";
+        let edits2 = on_type_indent_edits(src2, 2, 9, "}", 4, true);
+        assert!(edits2.contains("\"newText\":\"\""), "{edits2}");
+        // Non-structural trigger: no-op.
+        assert_eq!(on_type_indent_edits(src, 1, 0, "x", 4, true), "[]");
     }
 
     #[test]
