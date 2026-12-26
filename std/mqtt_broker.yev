@@ -46,12 +46,26 @@
 // core ticks every 50 ms for keep-alive, will delay, session
 // and message expiry.
 //
-// Honest limits: no TLS listener (client TLS is in
-// std/mqtt5.yev), no bridging/clustering, offline queue
-// unbounded, authentication is a single
-// configured method with a static challenge/expected
-// response (the AUTH packet flow is real; plugging in a
-// SCRAM verifier is application code).
+// TLS listener (closure batch 10): plain and TLS
+// listeners share one broker core/state (retained
+// messages, sessions, ACLs, persistence, $SYS), as in
+// Mosquitto dual listeners. ALPN defaults to "mqtt"
+// unless the caller's TlsServerConfig names another.
+// Each TLS connection is owned by an actor thread (the
+// only thread touching its TlsClient); the core sends
+// plaintext through a bounded per-client outbound channel
+// (1024 packets; overflow disconnects that client rather
+// than stalling the core). Optional mTLS is the passed
+// config's client_ca_pem / require_client_cert.
+//
+// Honest limits: no bridging/clustering, authentication
+// is a single configured method with a static
+// challenge/expected response (the AUTH packet flow is
+// real; plugging in a SCRAM verifier is application
+// code), the TLS 1.2 session cache is per-connection
+// (resumption tickets still work with a ticket_key), and
+// a partial TLS record blocks that connection's actor
+// (outbound drain waits for the record to complete).
 
 import "mqtt5.yev";
 
@@ -179,9 +193,15 @@ struct MqttBrokerInflight {
     state: Int,
     message: MqttBrokerQueued
 }
+struct MqttBrokerOutbound {
+    kind: Int,
+    data: String
+}
 struct MqttBrokerClient {
     gen: Int,
     fd: Int,
+    is_tls: Bool,
+    tls_out: Channel<MqttBrokerOutbound>,
     established: Bool,
     auth_pending: Bool,
     version: Int,
@@ -237,13 +257,18 @@ struct MqttBrokerEvent {
     gen: Int,
     fd: Int,
     kind: Int,
-    data: String
+    data: String,
+    is_tls: Bool,
+    tls_out: Channel<MqttBrokerOutbound>
 }
 
-fn mqtt_broker_new_client(gen: Int,
-                          fd: Int) -> MqttBrokerClient {
+fn mqtt_broker_new_client(gen: Int, fd: Int, is_tls: Bool,
+                          tls_out: Channel<
+                              MqttBrokerOutbound>)
+        -> MqttBrokerClient {
     return MqttBrokerClient {
-        gen: gen, fd: fd, established: false,
+        gen: gen, fd: fd, is_tls: is_tls, tls_out: tls_out,
+        established: false,
         auth_pending: false, version: 0, client_id: "",
         clean_start: true, session_expiry: 0, keep_alive: 0,
         last_seen_ms: time_ms(), buffer: "", username: "",
@@ -327,6 +352,21 @@ fn mqtt_broker_send(state: &mut MqttBrokerState, idx: Int,
         && bytes.len()
             > state.clients[idx].maximum_packet_size {
         return false;
+    }
+    if state.clients[idx].is_tls {
+        let queued = state.clients[idx].tls_out.try_send(
+            MqttBrokerOutbound {
+                kind: 0,
+                data: bytes.slice(0, bytes.len())
+            });
+        match queued {
+            Ok(v) => { return true; },
+            Err(e) => {
+                state.broken_gens.push(
+                    state.clients[idx].gen);
+                return false;
+            }
+        };
     }
     if !tcp_send(state.clients[idx].fd, bytes) {
         state.broken_gens.push(state.clients[idx].gen);
@@ -794,9 +834,18 @@ fn mqtt_broker_teardown(state: &mut MqttBrokerState,
         0, state.clients[idx].client_id.len());
     let session_expiry = state.clients[idx].session_expiry;
     if state.clients[idx].fd >= 0 {
-        tcp_close(state.clients[idx].fd);
+        if state.clients[idx].is_tls {
+            // The actor flushes queued plaintext (e.g. a
+            // DISCONNECT) before closing the TLS session.
+            state.clients[idx].tls_out.try_send(
+                MqttBrokerOutbound { kind: 1, data: "" });
+        } else {
+            tcp_close(state.clients[idx].fd);
+        }
     }
     state.clients[idx].fd = 0 - 1;
+    state.clients[idx].is_tls = false;
+    state.clients[idx].tls_out = channel(1);
     state.clients[idx].buffer = "";
     state.clients[idx].alias_in = [];
     state.clients[idx].alias_out = [];
@@ -2252,7 +2301,8 @@ fn mqtt_broker_handle_event(state: &mut MqttBrokerState,
                             event: &MqttBrokerEvent) -> Unit {
     if event.kind == 0 {
         state.clients.push(mqtt_broker_new_client(
-            event.gen, event.fd));
+            event.gen, event.fd, event.is_tls,
+            event.tls_out));
         return;
     }
     let idx = mqtt_broker_client_index(state, event.gen);
@@ -2337,15 +2387,131 @@ fn mqtt_broker_core(events: Channel<MqttBrokerEvent>,
     }
     return 0;
 }
-// Serve forever on `port`. Prints a ready line once
-// listening. Returns non-zero only when listen fails.
-fn mqtt_broker_serve(port: Int,
-                     config: &MqttBrokerConfig) -> Int {
-    let listener: Int = tcp_listen(port);
-    if listener < 0 {
-        eprintln("mqtt broker: listen failed on port "
-            + to_string(port));
-        return 1;
+// One TLS connection actor: sole owner of its TlsClient.
+// Handshake failure closes the socket and reports EOF to
+// the core (which tears down the unestablished record);
+// the broker keeps serving. Outbound plaintext from the
+// core is drained between socket polls; a core close
+// message flushes queued data first (channel order).
+fn mqtt_broker_tls_actor(gen: Int, fd: Int,
+                         events: Channel<MqttBrokerEvent>,
+                         outbound: Channel<
+                             MqttBrokerOutbound>,
+                         tls_config: TlsServerConfig) -> Int {
+    var server = tls_server_new(&tls_config);
+    var tls = match tls_server_accept(&mut server, fd) {
+        Ok(client) => client,
+        Err(e) => {
+            tcp_close(fd);
+            let dummy: Channel<MqttBrokerOutbound> =
+                channel(1);
+            events.send(MqttBrokerEvent {
+                gen: gen, fd: fd, kind: 2, data: "",
+                is_tls: true, tls_out: dummy
+            });
+            return 0;
+        }
+    };
+    loop {
+        var draining = true;
+        while draining {
+            match outbound.try_recv() {
+                Some(message) => {
+                    if message.kind == 1 {
+                        tls_close(&mut tls);
+                        return 0;
+                    }
+                    if !tls_send(&mut tls, &message.data) {
+                        let dummy: Channel<
+                            MqttBrokerOutbound> = channel(1);
+                        events.send(MqttBrokerEvent {
+                            gen: gen, fd: fd, kind: 2,
+                            data: "", is_tls: true,
+                            tls_out: dummy
+                        });
+                        tls_close(&mut tls);
+                        return 0;
+                    }
+                },
+                None => {
+                    draining = false;
+                }
+            };
+        }
+        var readable = tls.raw_buffer.len() > 0
+            || tls.pending_handshake.len() > 0;
+        if !readable {
+            let mask = sock_poll(fd, 1, 5);
+            if mask < 0 {
+                let dummy: Channel<MqttBrokerOutbound> =
+                    channel(1);
+                events.send(MqttBrokerEvent {
+                    gen: gen, fd: fd, kind: 2, data: "",
+                    is_tls: true, tls_out: dummy
+                });
+                tls_close(&mut tls);
+                return 0;
+            }
+            readable = mask != 0;
+        }
+        if readable {
+            let chunk = tls_recv(&mut tls);
+            if chunk.len() > 0 {
+                let dummy: Channel<MqttBrokerOutbound> =
+                    channel(1);
+                events.send(MqttBrokerEvent {
+                    gen: gen, fd: fd, kind: 1, data: chunk,
+                    is_tls: true, tls_out: dummy
+                });
+            }
+            if tls.closed {
+                let dummy: Channel<MqttBrokerOutbound> =
+                    channel(1);
+                events.send(MqttBrokerEvent {
+                    gen: gen, fd: fd, kind: 2, data: "",
+                    is_tls: true, tls_out: dummy
+                });
+                tls_close(&mut tls);
+                return 0;
+            }
+        }
+    }
+    return 0;
+}
+// Serve forever on the enabled listeners (plain_port <= 0
+// disables plain; has_tls enables the TLS listener).
+// Both share one core. Prints ready lines once listening.
+// Returns non-zero only when a listen fails.
+fn mqtt_broker_serve_listeners(plain_port: Int,
+                               tls_port: Int,
+                               config: &MqttBrokerConfig,
+                               tls_config: &TlsServerConfig,
+                               has_tls: Bool) -> Int {
+    var plain_listener = 0 - 1;
+    var tls_listener = 0 - 1;
+    if plain_port > 0 {
+        plain_listener = tcp_listen(plain_port);
+        if plain_listener < 0 {
+            eprintln("mqtt broker: listen failed on port "
+                + to_string(plain_port));
+            return 1;
+        }
+    }
+    if has_tls {
+        tls_listener = tcp_listen(tls_port);
+        if tls_listener < 0 {
+            eprintln("mqtt broker: TLS listen failed on "
+                + "port " + to_string(tls_port));
+            if plain_listener >= 0 {
+                tcp_close(plain_listener);
+            }
+            return 1;
+        }
+    }
+    var effective_tls = tls_server_new(tls_config).config;
+    if effective_tls.alpn.len() == 0
+        && effective_tls.alpn_list.len() == 0 {
+        effective_tls.alpn = "mqtt";
     }
     let events: Channel<MqttBrokerEvent> = channel(1024);
     let core_events: Channel<MqttBrokerEvent> = events;
@@ -2353,42 +2519,117 @@ fn mqtt_broker_serve(port: Int,
     spawn(|| -> Int {
         return mqtt_broker_core(core_events, core_config);
     });
-    println("MQTT BROKER READY " + to_string(port));
+    if plain_port > 0 {
+        println("MQTT BROKER READY "
+            + to_string(plain_port));
+    }
+    if has_tls {
+        println("MQTT BROKER TLS READY "
+            + to_string(tls_port));
+    }
     var gen = 0;
     loop {
-        let fd: Int = tcp_accept(listener);
-        if fd < 0 {
-            sleep_ms(10);
-        } else {
-            gen = gen + 1;
-            let client_gen = gen;
-            let client_fd = fd;
-            events.send(MqttBrokerEvent {
-                gen: client_gen, fd: client_fd, kind: 0,
-                data: ""
-            });
-            let reader_events: Channel<MqttBrokerEvent> =
-                events;
-            spawn(|| -> Int {
-                loop {
-                    let chunk: String = tcp_recv(client_fd);
-                    if chunk.len() == 0 {
+        var accepted = false;
+        if plain_listener >= 0
+            && sock_poll(plain_listener, 1, 5) != 0 {
+            let fd: Int = tcp_accept(plain_listener);
+            if fd >= 0 {
+                accepted = true;
+                gen = gen + 1;
+                let client_gen = gen;
+                let client_fd = fd;
+                let dummy: Channel<MqttBrokerOutbound> =
+                    channel(1);
+                events.send(MqttBrokerEvent {
+                    gen: client_gen, fd: client_fd, kind: 0,
+                    data: "", is_tls: false, tls_out: dummy
+                });
+                let reader_events: Channel<
+                    MqttBrokerEvent> = events;
+                spawn(|| -> Int {
+                    loop {
+                        let chunk: String =
+                            tcp_recv(client_fd);
+                        let dummy2: Channel<
+                            MqttBrokerOutbound> = channel(1);
+                        if chunk.len() == 0 {
+                            reader_events.send(
+                                MqttBrokerEvent {
+                                    gen: client_gen,
+                                    fd: client_fd, kind: 2,
+                                    data: "",
+                                    is_tls: false,
+                                    tls_out: dummy2
+                                });
+                            return 0;
+                        }
                         reader_events.send(MqttBrokerEvent {
                             gen: client_gen, fd: client_fd,
-                            kind: 2, data: ""
+                            kind: 1, data: chunk,
+                            is_tls: false, tls_out: dummy2
                         });
-                        return 0;
                     }
-                    reader_events.send(MqttBrokerEvent {
-                        gen: client_gen, fd: client_fd,
-                        kind: 1, data: chunk
-                    });
-                }
-                return 0;
-            });
+                    return 0;
+                });
+            }
+        }
+        if tls_listener >= 0
+            && sock_poll(tls_listener, 1, 5) != 0 {
+            let fd: Int = tcp_accept(tls_listener);
+            if fd >= 0 {
+                accepted = true;
+                gen = gen + 1;
+                let client_gen = gen;
+                let client_fd = fd;
+                let outbound: Channel<MqttBrokerOutbound> =
+                    channel(1024);
+                let event_outbound: Channel<
+                    MqttBrokerOutbound> = outbound;
+                events.send(MqttBrokerEvent {
+                    gen: client_gen, fd: client_fd, kind: 0,
+                    data: "", is_tls: true,
+                    tls_out: event_outbound
+                });
+                let actor_events: Channel<MqttBrokerEvent> =
+                    events;
+                let actor_outbound: Channel<
+                    MqttBrokerOutbound> = outbound;
+                let actor_config = tls_server_new(
+                    &effective_tls).config;
+                spawn(|| -> Int {
+                    return mqtt_broker_tls_actor(
+                        client_gen, client_fd, actor_events,
+                        actor_outbound, actor_config);
+                });
+            }
+        }
+        if !accepted {
+            sleep_ms(2);
         }
     }
     return 0;
+}
+// Serve forever on `port` (plain TCP).
+fn mqtt_broker_serve(port: Int,
+                     config: &MqttBrokerConfig) -> Int {
+    let no_tls = tls_server_config(&"", &"", &"mqtt");
+    return mqtt_broker_serve_listeners(
+        port, 0, config, &no_tls, false);
+}
+// Serve forever on `port` (TLS only, mqtts://).
+fn mqtt_broker_serve_tls(port: Int,
+                         config: &MqttBrokerConfig,
+                         tls_config: &TlsServerConfig) -> Int {
+    return mqtt_broker_serve_listeners(
+        0, port, config, tls_config, true);
+}
+// Serve plain and TLS listeners sharing one broker core.
+fn mqtt_broker_serve_dual(plain_port: Int, tls_port: Int,
+                          config: &MqttBrokerConfig,
+                          tls_config: &TlsServerConfig)
+        -> Int {
+    return mqtt_broker_serve_listeners(
+        plain_port, tls_port, config, tls_config, true);
 }
 
 // ---- closure stage 4: ACLs, persistence, $SYS ----
@@ -2790,7 +3031,10 @@ fn mqtt_broker_load_persistence(
         let session_expiry = mqtt_broker_persist_u32(
             &mut cursor);
         let remaining = mqtt_broker_persist_u32(&mut cursor);
-        var client = mqtt_broker_new_client(0 - 1, 0 - 1);
+        let dummy_out: Channel<MqttBrokerOutbound> =
+            channel(1);
+        var client = mqtt_broker_new_client(
+            0 - 1, 0 - 1, false, dummy_out);
         client.client_id = client_id;
         client.username = username;
         client.session_expiry = session_expiry;
