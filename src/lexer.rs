@@ -76,6 +76,11 @@ pub enum Tok {
     StarEq,
     SlashEq,
     PercentEq,
+    AmpEq,
+    PipeEq,
+    CaretEq,
+    ShlEq,
+    ShrEq,
     Arrow,
     FatArrow,
     Eq,
@@ -172,6 +177,11 @@ impl Tok {
             Tok::StarEq => "*=",
             Tok::SlashEq => "/=",
             Tok::PercentEq => "%=",
+            Tok::AmpEq => "&=",
+            Tok::PipeEq => "|=",
+            Tok::CaretEq => "^=",
+            Tok::ShlEq => "<<=",
+            Tok::ShrEq => ">>=",
             Tok::Arrow => "->",
             Tok::FatArrow => "=>",
             Tok::Eq => "=",
@@ -988,11 +998,23 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
             continue;
         }
         // punctuation (three-char, then two-char)
-        if chars[i..usize::min(i + 3, chars.len())]
-            .iter()
-            .collect::<String>()
-            == "..."
-        {
+        // Closure17-e: `<<=`/`>>=` compound assignment.
+        let three: String = chars[i..usize::min(i + 3, chars.len())].iter().collect();
+        if three == "<<=" || three == ">>=" {
+            adv!();
+            adv!();
+            adv!();
+            out.push(Token {
+                tok: if three == "<<=" {
+                    Tok::ShlEq
+                } else {
+                    Tok::ShrEq
+                },
+                span,
+            });
+            continue;
+        }
+        if three == "..." {
             adv!();
             adv!();
             adv!();
@@ -1038,6 +1060,9 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
             "*=" => Some(Tok::StarEq),
             "/=" => Some(Tok::SlashEq),
             "%=" => Some(Tok::PercentEq),
+            "&=" => Some(Tok::AmpEq),
+            "|=" => Some(Tok::PipeEq),
+            "^=" => Some(Tok::CaretEq),
             _ => None,
         };
         if let Some(tok) = two_tok {

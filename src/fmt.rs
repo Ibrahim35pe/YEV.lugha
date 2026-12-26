@@ -146,7 +146,126 @@ fn wrap_one_line(line: &str) -> String {
         }
         i += 1;
     }
-    line.to_string()
+    // Closure16 stage 9: a long line with no breakable
+    // bracket (a binary-operator chain) wraps at its
+    // top-level operators instead of staying over width.
+    wrap_at_operators(line).unwrap_or_else(|| line.to_string())
+}
+
+/// Wrap a long line at top-level (depth-0) binary
+/// operators: `let x = a + b + c + ...;` breaks before an
+/// operator, continuation lines indented one extra level,
+/// segments packed greedily to the width. Only spaced
+/// operators at bracket depth 0 outside strings, char
+/// literals and block comments count, so generics
+/// (`List<Int>`), ranges inside brackets and operator
+/// text inside literals never break. The token stream is
+/// unchanged, so semantics and idempotence hold exactly
+/// as for bracket wrapping. `None` when there is no
+/// top-level operator to break at.
+fn wrap_at_operators(line: &str) -> Option<String> {
+    const OPS: [&str; 16] = [
+        " && ", " || ", " == ", " != ", " <= ", " >= ", " ?? ", " + ", " - ", " * ", " / ", " % ",
+        " < ", " > ", " & ", " | ",
+    ];
+    let chars: Vec<char> = line.chars().collect();
+    let mut breaks: Vec<usize> = Vec::new(); // char index of the space before the operator
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '"' => {
+                // Skip a string literal (f-string holes are
+                // inside the quotes; breaking there would
+                // need hole awareness, so the whole literal
+                // is opaque here).
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == '\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if chars[i] == '"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            '\'' => {
+                // Char literal `'x'` / `'\n'`: skip it so an
+                // operator char inside is not a break point.
+                if i + 2 < chars.len() && chars[i + 2] == '\'' {
+                    i += 3;
+                    continue;
+                }
+                if i + 3 < chars.len() && chars[i + 1] == '\\' && chars[i + 3] == '\'' {
+                    i += 4;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            '/' if i + 1 < chars.len() && chars[i + 1] == '*' => {
+                i += 2;
+                while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                    i += 1;
+                }
+                i = (i + 2).min(chars.len());
+                continue;
+            }
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ' ' if depth == 0 => {
+                let rest: String = chars[i..].iter().take(4).collect();
+                if OPS.iter().any(|op| rest.starts_with(op)) {
+                    breaks.push(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if breaks.is_empty() {
+        return None;
+    }
+    let indent_len = line.len() - line.trim_start().len();
+    let indent = &line[..indent_len];
+    let cont = format!("{indent}    ");
+    let char_to_byte = |idx: usize| -> usize {
+        line.char_indices()
+            .nth(idx)
+            .map(|(b, _)| b)
+            .unwrap_or(line.len())
+    };
+    // Segments: head up to the first operator, then one
+    // segment per operator (operator included, leading
+    // space dropped; the join re-adds exactly one space
+    // or the continuation indent).
+    let mut segments: Vec<String> = Vec::new();
+    segments.push(line[..char_to_byte(breaks[0])].to_string());
+    for (n, at) in breaks.iter().enumerate() {
+        let end = breaks.get(n + 1).copied().unwrap_or(chars.len());
+        segments.push(line[char_to_byte(at + 1)..char_to_byte(end)].to_string());
+    }
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut current = segments[0].clone();
+    for segment in &segments[1..] {
+        if current.chars().count() + 1 + segment.chars().count() <= FMT_MAX_WIDTH {
+            current.push(' ');
+            current.push_str(segment);
+        } else {
+            out_lines.push(current);
+            current = format!("{cont}{segment}");
+        }
+    }
+    out_lines.push(current);
+    if out_lines.len() < 2 {
+        return None;
+    }
+    Some(out_lines.join("\n"))
 }
 
 fn try_wrap_at(line: &str, bytes: &[char], open: usize) -> Option<String> {
@@ -767,6 +886,13 @@ impl Formatter {
                         || code == format!("{close}async->")
                         || code == format!("{close}{{")
                         || code == format!("{close};")
+                        // Closure15: untyped lambda with an
+                        // expression body (`|y /* c */| y + 2`):
+                        // the code up to the body starts with
+                        // the closing pipe. A comment after the
+                        // pipe has empty code before the body
+                        // and is not claimed here.
+                        || (close == '|' && code.starts_with('|'))
                 }
                 None => false,
             };
@@ -789,13 +915,155 @@ impl Formatter {
         out
     }
 
+    /// A comment before the comma that follows the element
+    /// just printed (`f(a: Int /* c */, b: Int)`,
+    /// `compute(10 /* c */, 20)`, `[1 /* c */, 2]`) stays
+    /// with that element, before its comma (closure16
+    /// stage 9; it used to relocate before the next
+    /// element). `next_pos` is where the next element
+    /// starts: the comment is claimed only when the code
+    /// between it and the next element starts with the
+    /// comma, so a comment after the comma is not claimed
+    /// here and keeps attaching to the next element.
+    /// Returns "" or a leading-space fragment printed
+    /// before the comma; a line comment continues on the
+    /// next line, comma first.
+    fn take_before_comma_comment(&mut self, next_pos: (usize, usize), indent: usize) -> String {
+        let mut out = String::new();
+        while let Some(comment) = self.peek_comment() {
+            if (comment.line, comment.col) >= next_pos {
+                break;
+            }
+            let before_comma = match self.code_between(comment, next_pos) {
+                Some(code) => code.starts_with(','),
+                None => false,
+            };
+            if !before_comma {
+                break;
+            }
+            let comment = comment.clone();
+            self.next_comment += 1;
+            if comment.text.starts_with("//") {
+                out.push(' ');
+                out.push_str(&comment.text);
+                out.push('\n');
+                out.push_str(&"    ".repeat(indent + 1));
+            } else {
+                let pad = "    ".repeat(indent + 1);
+                out.push(' ');
+                out.push_str(&render_comment(&comment.text, &pad));
+            }
+        }
+        out
+    }
+
+    /// A comment inside a pattern (`Some(/* c */ v) =>`,
+    /// `let Some(/* c */ v) = o`) stays with the pattern
+    /// (closure16 stage 9; patterns carry no spans, so it
+    /// used to relocate before the value/body that
+    /// followed). `boundary` is where the construct after
+    /// the pattern starts (guard, arm body, or scrutinee)
+    /// and `marker` is the code that must appear between
+    /// the comment and that boundary for the comment to
+    /// belong to the pattern: `=>` for a match arm, `if`
+    /// at the end for a guarded arm, `=` at the end for a
+    /// let-pattern. A comment after the marker (inside
+    /// the guard/scrutinee) has none of it between itself
+    /// and the boundary and is not claimed here. Returns
+    /// "" or a leading-space fragment printed after the
+    /// rendered pattern.
+    fn take_pattern_comment(
+        &mut self,
+        boundary: (usize, usize),
+        marker: &str,
+        indent: usize,
+    ) -> String {
+        let mut out = String::new();
+        while let Some(comment) = self.peek_comment() {
+            if (comment.line, comment.col) >= boundary {
+                break;
+            }
+            let in_pattern = match self.code_between(comment, boundary) {
+                Some(code) => {
+                    if marker == "=>" {
+                        code.contains("=>")
+                    } else {
+                        code.ends_with(marker)
+                    }
+                }
+                None => false,
+            };
+            if !in_pattern {
+                break;
+            }
+            let comment = comment.clone();
+            self.next_comment += 1;
+            if comment.text.starts_with("//") {
+                out.push(' ');
+                out.push_str(&comment.text);
+                out.push('\n');
+                out.push_str(&"    ".repeat(indent + 1));
+            } else {
+                let pad = "    ".repeat(indent + 1);
+                out.push(' ');
+                out.push_str(&render_comment(&comment.text, &pad));
+            }
+        }
+        out
+    }
+
+    /// A comment inside a type-parameter list
+    /// (`fn f<T /* c */>(v: T)`, closure17 stage 9)
+    /// stays inside the angle brackets; it used to
+    /// relocate before the first parameter. `boundary`
+    /// is where the parameter list (or return type, for
+    /// a parameterless declaration) starts: the comment
+    /// is claimed only when a `>` appears in the code
+    /// between it and the boundary, so a comment before
+    /// the first parameter itself is not claimed here.
+    /// Returns "" or a leading-space fragment printed
+    /// before the closing `>`.
+    fn take_type_param_comment(&mut self, boundary: (usize, usize), indent: usize) -> String {
+        let mut out = String::new();
+        while let Some(comment) = self.peek_comment() {
+            if (comment.line, comment.col) >= boundary {
+                break;
+            }
+            let inside = match self.code_between(comment, boundary) {
+                Some(code) => code.contains('>'),
+                None => false,
+            };
+            if !inside {
+                break;
+            }
+            let comment = comment.clone();
+            self.next_comment += 1;
+            if comment.text.starts_with("//") {
+                out.push(' ');
+                out.push_str(&comment.text);
+                out.push('\n');
+                out.push_str(&"    ".repeat(indent + 1));
+            } else {
+                let pad = "    ".repeat(indent + 1);
+                out.push(' ');
+                out.push_str(&render_comment(&comment.text, &pad));
+            }
+        }
+        out
+    }
+
     /// Comma-joined sub-expressions, in source order (so
     /// intra-expression comments attach to the element that
-    /// followed them).
+    /// followed them; a comment before an element's comma
+    /// stays with that element, closure16).
     fn expr_list(&mut self, items: &[Expr], indent: usize) -> String {
         let mut parts: Vec<String> = Vec::new();
-        for item in items {
-            parts.push(self.expr(item, 0, indent));
+        for (index, item) in items.iter().enumerate() {
+            let mut part = self.expr(item, 0, indent);
+            if let Some(next) = items.get(index + 1) {
+                part.push_str(&self.take_before_comma_comment(expr_start(next), indent));
+            }
+            parts.push(part);
         }
         parts.join(", ")
     }
@@ -1236,7 +1504,19 @@ impl Formatter {
             }
             Item::Macro(m) => {
                 let body = self.expr_indent(&m.body, indent);
-                format!("macro {}({}) => {};", m.name, m.params.join(", "), body)
+                let params: Vec<String> = m
+                    .params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        if m.variadic && i + 1 == m.params.len() {
+                            format!("{p}...")
+                        } else {
+                            p.clone()
+                        }
+                    })
+                    .collect();
+                format!("macro {}({}) => {};", m.name, params.join(", "), body)
             }
             Item::Struct(s) => {
                 let mut out = String::new();
@@ -1275,7 +1555,26 @@ impl Formatter {
                         &mut members,
                         prev_end,
                     );
-                    Self::blank_before(&mut members, prev_end, last, span.line);
+                    // An annotated field's effective start is
+                    // its annotation, or a blank line would
+                    // grow before it on every format pass.
+                    let anns = match &member {
+                        SMember::Field((fname, _, _)) => s
+                            .member_annotations
+                            .iter()
+                            .find(|(n, _)| n == fname)
+                            .map(|(_, anns)| anns.clone()),
+                        SMember::Special(_) => None,
+                    };
+                    let start_line = anns
+                        .as_ref()
+                        .and_then(|a| a.first())
+                        .map(|a| a.span.line)
+                        .unwrap_or(span.line);
+                    Self::blank_before(&mut members, prev_end, last, start_line);
+                    if let Some(anns) = &anns {
+                        self.annotations(anns, indent + 1, &mut members);
+                    }
                     let mut line = match member {
                         SMember::Field((name, t, _)) => {
                             format!("{}    {name}: {},", pad, self.ty_c(t, indent + 1))
@@ -1330,7 +1629,20 @@ impl Formatter {
                         &mut members,
                         prev_end,
                     );
-                    Self::blank_before(&mut members, prev_end, last, span.line);
+                    let anns = e
+                        .member_annotations
+                        .iter()
+                        .find(|(n, _)| n == name)
+                        .map(|(_, anns)| anns.clone());
+                    let start_line = anns
+                        .as_ref()
+                        .and_then(|a| a.first())
+                        .map(|a| a.span.line)
+                        .unwrap_or(span.line);
+                    Self::blank_before(&mut members, prev_end, last, start_line);
+                    if let Some(anns) = &anns {
+                        self.annotations(anns, indent + 1, &mut members);
+                    }
                     let mut line = if payload.is_empty() {
                         format!("{pad}    {name},")
                     } else {
@@ -1402,10 +1714,16 @@ impl Formatter {
                     );
                     Self::blank_before(&mut members, prev_end, last, m.span.line);
                     let mut param_parts: Vec<String> = Vec::new();
-                    for (n, t, span) in &m.params {
+                    for (index, (n, t, span)) in m.params.iter().enumerate() {
                         let mut part = self.take_inline_before((span.line, span.col), indent + 1);
                         let t = self.ty_c(t, indent + 1);
                         part.push_str(&format!("{n}: {}", t));
+                        if let Some((_, _, next_span)) = m.params.get(index + 1) {
+                            part.push_str(&self.take_before_comma_comment(
+                                (next_span.line, next_span.col),
+                                indent + 1,
+                            ));
+                        }
                         param_parts.push(part);
                     }
                     let close = self.take_param_close_comment(
@@ -1895,6 +2213,18 @@ impl Formatter {
             }
             return self.sig_and_body(sig, f, indent);
         }
+        // Closure17: claim a type-parameter-list comment
+        // before the parameter list claims it.
+        let tp_comment = if f.type_params.is_empty() {
+            String::new()
+        } else {
+            let boundary = f
+                .params
+                .first()
+                .map(|(_, _, span)| (span.line, span.col))
+                .unwrap_or((ty_span(&f.ret).line, ty_span(&f.ret).col));
+            self.take_type_param_comment(boundary, indent)
+        };
         let mut param_parts: Vec<String> = Vec::new();
         for (i, (n, t, span)) in f.params.iter().enumerate() {
             // A comment inside the parameter list stays there,
@@ -1918,6 +2248,11 @@ impl Formatter {
             if let Some(Some(default)) = f.defaults.get(i) {
                 param.push_str(&format!(" = {}", self.expr(default, 0, indent)));
             }
+            if let Some((_, _, next_span)) = f.params.get(i + 1) {
+                param.push_str(
+                    &self.take_before_comma_comment((next_span.line, next_span.col), indent),
+                );
+            }
             param_parts.push(param);
         }
         // A comment after the last parameter, before `)`,
@@ -1933,7 +2268,7 @@ impl Formatter {
             String::new()
         } else {
             format!(
-                "<{}>",
+                "<{}{}>",
                 f.type_params
                     .iter()
                     .map(|(n, b)| match b {
@@ -1941,7 +2276,8 @@ impl Formatter {
                         None => n.clone(),
                     })
                     .collect::<Vec<_>>()
-                    .join(", ")
+                    .join(", "),
+                tp_comment
             )
         };
         let generator = match f.generator {
@@ -2106,15 +2442,21 @@ impl Formatter {
     }
 
     fn let_chain(&mut self, segs: &[LetChainSeg], indent: usize) -> String {
-        segs.iter()
-            .map(|seg| match seg {
+        let mut parts: Vec<String> = Vec::new();
+        for seg in segs {
+            match seg {
                 LetChainSeg::Pattern(pat, scrut) => {
-                    format!("let {} = {}", pattern(pat), self.expr(scrut, 0, indent))
+                    let pat = pattern(pat);
+                    let comment = self.take_pattern_comment(expr_start(scrut), "=", indent);
+                    parts.push(format!(
+                        "let {pat}{comment} = {}",
+                        self.expr(scrut, 0, indent)
+                    ));
                 }
-                LetChainSeg::Cond(cond) => self.expr(cond, 0, indent),
-            })
-            .collect::<Vec<_>>()
-            .join(" && ")
+                LetChainSeg::Cond(cond) => parts.push(self.expr(cond, 0, indent)),
+            }
+        }
+        parts.join(" && ")
     }
 
     fn stmt_str(&mut self, stmt: &Stmt, indent: usize) -> String {
@@ -2127,13 +2469,26 @@ impl Formatter {
                 ..
             } => {
                 let kw = if *mutable { "var" } else { "let" };
+                // Closure18: a comment between the name
+                // and its `:`/`=` stays there (`let x
+                // /* c */ = 1`); it used to relocate
+                // after the colon/equals, before the
+                // type/value that followed.
                 match t {
                     Some(t) => {
+                        let span = ty_span(t);
+                        let comment = self.take_pattern_comment((span.line, span.col), ":", indent);
                         let t = self.ty_c(t, indent);
                         let value = self.expr_indent(value, indent);
-                        format!("{kw} {name}: {} = {};", t, value)
+                        format!("{kw} {name}{comment}: {} = {};", t, value)
                     }
-                    None => format!("{kw} {name} = {};", self.expr_indent(value, indent)),
+                    None => {
+                        let comment = self.take_pattern_comment(expr_start(value), "=", indent);
+                        format!(
+                            "{kw} {name}{comment} = {};",
+                            self.expr_indent(value, indent)
+                        )
+                    }
                 }
             }
             Stmt::Assign {
@@ -2155,11 +2510,14 @@ impl Formatter {
             }
             Stmt::GuardLet {
                 name, value, els, ..
-            } => format!(
-                "guard let {name} = {} else {}",
-                self.expr(value, 0, indent),
-                self.block(els, indent)
-            ),
+            } => {
+                let comment = self.take_pattern_comment(expr_start(value), "=", indent);
+                format!(
+                    "guard let {name}{comment} = {} else {}",
+                    self.expr(value, 0, indent),
+                    self.block(els, indent)
+                )
+            }
             Stmt::LocalFn(decl) => self.fn_decl(decl, indent, false),
             Stmt::Expr(e) => match &e.kind {
                 ExprKind::DeferExpr(_) => {
@@ -2209,8 +2567,12 @@ impl Formatter {
                 variant,
                 ..
             } => {
+                // Closure18: `for i /* c */ in 0..3`
+                // keeps the comment with the binding;
+                // it used to relocate after `in`.
+                let comment = self.take_pattern_comment(expr_start(start), "in", indent);
                 let header = format!(
-                    "{}for {var} in {}{}{}",
+                    "{}for {var}{comment} in {}{}{}",
                     label_prefix(label),
                     self.expr(start, 0, indent),
                     if *inclusive { "..=" } else { ".." },
@@ -2228,8 +2590,9 @@ impl Formatter {
                 variant,
                 ..
             } => {
+                let comment = self.take_pattern_comment(expr_start(iter), "in", indent);
                 let header = format!(
-                    "{}for {name} in {}",
+                    "{}for {name}{comment} in {}",
                     label_prefix(label),
                     self.expr(iter, 0, indent)
                 );
@@ -2241,13 +2604,21 @@ impl Formatter {
                 mutable,
                 value,
                 ..
-            } => format!(
-                "{} ({}{}) = {};",
-                if *mutable { "var" } else { "let" },
-                names.join(", "),
-                if names.len() == 1 { "," } else { "" },
-                self.expr_indent(value, indent)
-            ),
+            } => {
+                // Closure17: a comment inside the tuple
+                // pattern stays with the pattern, like
+                // the other pattern forms (closure16);
+                // it used to relocate before the value.
+                let comment = self.take_pattern_comment(expr_start(value), "=", indent);
+                format!(
+                    "{} ({}{}){} = {};",
+                    if *mutable { "var" } else { "let" },
+                    names.join(", "),
+                    if names.len() == 1 { "," } else { "" },
+                    comment,
+                    self.expr_indent(value, indent)
+                )
+            }
             Stmt::IfLet {
                 segs, then, els, ..
             } => {
@@ -2286,18 +2657,18 @@ impl Formatter {
                 ..
             } => {
                 let kw = if *mutable { "var" } else { "let" };
+                let pat = pattern(pat);
+                let comment = self.take_pattern_comment(expr_start(value), "=", indent);
                 match els {
-                    Some(els) => format!(
-                        "{kw} {} = {} else {}",
-                        pattern(pat),
-                        self.expr(value, 0, indent),
-                        self.block(els, indent)
-                    ),
-                    None => format!(
-                        "{kw} {} = {};",
-                        pattern(pat),
-                        self.expr_indent(value, indent)
-                    ),
+                    Some(els) => {
+                        let value = self.expr(value, 0, indent);
+                        let els = self.block(els, indent);
+                        format!("{kw} {pat}{comment} = {value} else {els}")
+                    }
+                    None => {
+                        let value = self.expr_indent(value, indent);
+                        format!("{kw} {pat}{comment} = {value};")
+                    }
                 }
             }
             Stmt::If {
@@ -2440,6 +2811,20 @@ impl Formatter {
                     );
                     Self::blank_before(&mut s, prev_end, last, arm.span.line);
                     let mut line = format!("{pad}{}", pattern(&arm.pattern));
+                    // A comment inside the pattern stays with
+                    // the pattern (closure16), before the
+                    // guard/body it used to relocate into.
+                    let (boundary, marker) = match &arm.guard {
+                        Some(guard) => (expr_start(guard), "if"),
+                        None => (
+                            match &arm.body {
+                                ArmBody::Expr(body) => expr_start(body),
+                                ArmBody::Block(block) => (block.span.line, block.span.col),
+                            },
+                            "=>",
+                        ),
+                    };
+                    line.push_str(&self.take_pattern_comment(boundary, marker, indent + 1));
                     if let Some(guard) = &arm.guard {
                         line.push_str(&format!(" if {}", self.expr(guard, 0, indent + 1)));
                     }
@@ -2586,7 +2971,7 @@ impl Formatter {
                     ""
                 };
                 let mut ps_parts: Vec<String> = Vec::new();
-                for (n, t, span) in params {
+                for (index, (n, t, span)) in params.iter().enumerate() {
                     let mut part = self.take_inline_before((span.line, span.col), indent);
                     match t {
                         Some(t) => {
@@ -2595,11 +2980,26 @@ impl Formatter {
                         }
                         None => part.push_str(n),
                     }
+                    if let Some((_, _, next_span)) = params.get(index + 1) {
+                        part.push_str(
+                            &self
+                                .take_before_comma_comment((next_span.line, next_span.col), indent),
+                        );
+                    }
                     ps_parts.push(part);
                 }
                 let end_pos = match ret {
                     Some(t) => (ty_span(t).line, ty_span(t).col),
-                    None => (body.span.line, body.span.col),
+                    // Closure15: a block body's span is the
+                    // lambda's own opening `|` (synthetic), so
+                    // an untyped lambda's last-parameter
+                    // comment (`|x /* c */| { ... }`) was
+                    // never claimed and relocated into the
+                    // body. The block span is its `{`.
+                    None => match &body.kind {
+                        ExprKind::Block(b) => (b.span.line, b.span.col),
+                        _ => (body.span.line, body.span.col),
+                    },
                 };
                 let close = self.take_param_close_comment(end_pos, '|', indent);
                 let ps = format!("{}{}", ps_parts.join(", "), close);
@@ -2654,9 +3054,15 @@ impl Formatter {
                     }
                 } else {
                     let mut parts: Vec<String> = Vec::new();
-                    for (n, v, _) in fields {
+                    for (index, (n, v, _)) in fields.iter().enumerate() {
                         let v = self.expr(v, 0, indent);
-                        parts.push(format!("{n}: {v}"));
+                        let mut part = format!("{n}: {v}");
+                        if let Some((_, next_v, _)) = fields.get(index + 1) {
+                            part.push_str(
+                                &self.take_before_comma_comment(expr_start(next_v), indent),
+                            );
+                        }
+                        parts.push(part);
                     }
                     let close = self.take_close_comment(e, indent);
                     format!("{name} {{ {}{close} }}", parts.join(", "))
@@ -2812,6 +3218,18 @@ mod tests {
     }
 
     #[test]
+    fn binding_comments_stay_with_the_binding() {
+        // Closure18 stage 9: let/for binding comments.
+        let src = "fn main() -> Int {\n    let x /* one */ = 1;\n    var y /* two */: Int = 2;\n    for i /* idx */ in 0..3 { y = y + i; }\n    for v in /* iter */ [1] { y = y + v; }\n    println(x + y);\n    return 0;\n}\n";
+        let once = fmt(src);
+        assert!(once.contains("let x /* one */ = 1;"), "{once}");
+        assert!(once.contains("var y /* two */: Int = 2;"), "{once}");
+        assert!(once.contains("for i /* idx */ in 0..3"), "{once}");
+        assert!(once.contains("for v in /* iter */ [1]"), "{once}");
+        assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
     fn intra_expression_comments_stay_in_place() {
         let src = "fn add(a: Int, /* second */ b: Int) -> Int { return a /* lhs */ + b; }\n\
                    fn main() -> Int { let xs = [1, /* two */ 2]; \
@@ -2874,6 +3292,63 @@ mod tests {
         assert!(once.contains("fn after(a: Int) -> /* ret */ Int"), "{once}");
         assert!(once.contains("fn(Int /* arg */) -> Int"), "{once}");
         assert!(once.contains("|x: Int /* ex */|"), "{once}");
+        assert_eq!(fmt(&once), once);
+        // Closure15: untyped lambda, block and expression
+        // bodies; the comment stays inside the pipes.
+        let src = "fn main() -> Int { let f = |x /* ex */| { return x + 1; }; \
+                   let g = |y /* why */| y + 2; println(f(1) + g(2)); return 0; }\n";
+        let once = fmt(src);
+        assert!(once.contains("|x /* ex */|"), "{once}");
+        assert!(once.contains("|y /* why */|"), "{once}");
+        assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
+    fn before_comma_and_pattern_comments_stay_in_place() {
+        // Closure16 stage 9: a comment before a comma stays
+        // with the element before it (params, arguments,
+        // list elements); a comment inside a pattern stays
+        // with the pattern (match arm, if-let, let-else);
+        // a long operator chain wraps at its operators.
+        let src = "fn add(a: Int /* first */, b: Int) -> Int { return a + b; }\n\
+                   fn main() -> Int { let xs = [1 /* one */, 2]; \
+                   let o: Option<Int> = Option::Some(4); var total = add(10 /* ten */, xs[0]); \
+                   match o { Some(/* inner */ v) => { total = total + v; }, None => {} }; \
+                   if let Some(/* w */ w) = o { total = total + w; } \
+                   var Some(/* z */ z) = o else { return 1; }; \
+                   let long_value = 111111111 + 222222222 + 333333333 + 444444444 \
+                   + 555555555 + 666666666 + 777777777 + 888888888; \
+                   println(total + z + long_value); return 0; }\n";
+        let once = fmt(src);
+        assert!(
+            once.contains("fn add(a: Int /* first */, b: Int)"),
+            "{once}"
+        );
+        assert!(once.contains("[1 /* one */, 2]"), "{once}");
+        assert!(once.contains("add(10 /* ten */, xs[0])"), "{once}");
+        assert!(once.contains("Some(v) /* inner */ =>"), "{once}");
+        assert!(once.contains("if let Some(w) /* w */ = o"), "{once}");
+        assert!(once.contains("var Some(z) /* z */ = o else"), "{once}");
+        assert!(
+            once.lines().all(|line| line.chars().count() <= 100),
+            "{once}"
+        );
+        assert!(once.contains("\n        + "), "{once}");
+        assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
+    fn tuple_pattern_and_type_param_comments_stay_in_place() {
+        // Closure17 stage 9: a comment inside a tuple
+        // let-pattern stays with the pattern; a comment
+        // inside a type-parameter list stays inside the
+        // angle brackets.
+        let src = "fn generic<T /* type */>(v: T) -> T { return v; }\n\
+                   fn pair(p: (Int, Int)) -> Int { let (a /* first */, b) = p; return a + b; }\n\
+                   fn main() -> Int { println(generic(pair((1, 2)))); return 0; }\n";
+        let once = fmt(src);
+        assert!(once.contains("fn generic<T /* type */>(v: T)"), "{once}");
+        assert!(once.contains("let (a, b) /* first */ = p;"), "{once}");
         assert_eq!(fmt(&once), once);
     }
 

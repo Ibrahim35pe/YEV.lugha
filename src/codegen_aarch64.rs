@@ -711,6 +711,7 @@ pub fn emit_asm_aarch64(module: &YirModule) -> String {
              \x20   add x9, x9, :lo12:yev_stack_base\n\
              \x20   add x10, sp, 16\n\
              \x20   str x10, [x9]\n\
+             \x20   bl yev_rt_ignore_sigpipe\n\
              \x20   bl yev_gc_init_main\n\
              \x20   bl yev_user_main\n\
              \x20   ldp x29, x30, [sp], 16\n\
@@ -844,6 +845,11 @@ impl<'a> Gen<'a> {
                 stack_idx += 1;
             }
         }
+        // Call-depth guard (closure17-e parity with x86-64):
+        // after params are stored; the runtime helper
+        // clobbers only x9-x12 and x30 is already saved in
+        // the frame, so the bl is safe here.
+        self.line("bl yev_rt_depth_enter");
         for inst in self.f.insts.clone() {
             self.gen_inst(&inst);
         }
@@ -1113,6 +1119,9 @@ impl<'a> Gen<'a> {
                 } else {
                     self.line("mov x0, 0");
                 }
+                // Depth guard exit: preserves x0/d0, and the
+                // saved x30 is restored right after.
+                self.line("bl yev_rt_depth_exit");
                 let frame = self.frame();
                 self.line("ldp x29, x30, [sp]");
                 if frame <= 4095 {
