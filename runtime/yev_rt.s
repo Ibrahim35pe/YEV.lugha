@@ -11923,6 +11923,100 @@ yev_rt_io_read_file:
     pop rbx
     ret
 
+# io_read_range: rdi=&String path, rsi=offset, rdx=length
+# -> Result<String, Int errno>. Reads at most `length` bytes
+# starting at `offset` (short at EOF, empty past EOF);
+# negative offset/length is EINVAL. This is the ranged-read
+# primitive true disk streaming is built on: the caller
+# never has to materialise a whole file to reach a slice.
+    .globl yev_rt_io_read_range
+yev_rt_io_read_range:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    test rsi, rsi
+    js .Lio_rr_einval
+    test rdx, rdx
+    js .Lio_rr_einval
+    mov r14, rsi
+    mov r15, rdx
+    mov rax, 2
+    mov rdi, [rdi]
+    mov rsi, 524288
+    xor edx, edx
+    syscall
+    test rax, rax
+    js .Lio_rr_err
+    mov r12, rax
+    mov rax, 8
+    mov rdi, r12
+    mov rsi, r14
+    xor edx, edx
+    syscall
+    test rax, rax
+    js .Lio_rr_close_err
+    lea rdi, [r15 + 16]
+    call yev_rt_alloc_zero
+    mov r13, rax
+    xor r14d, r14d
+.Lio_rr_loop:
+    cmp r14, r15
+    jae .Lio_rr_eof
+    mov rax, 0
+    mov rdi, r12
+    lea rsi, [r13 + r14]
+    mov rdx, r15
+    sub rdx, r14
+    syscall
+    cmp rax, -4
+    je .Lio_rr_loop
+    test rax, rax
+    js .Lio_rr_close_err
+    jz .Lio_rr_eof
+    add r14, rax
+    jmp .Lio_rr_loop
+.Lio_rr_eof:
+    mov rax, 3
+    mov rdi, r12
+    syscall
+    mov edi, 24
+    call yev_rt_alloc_zero
+    mov [rax], r13
+    mov [rax + 8], r14
+    lea rcx, [r15 + 16]
+    mov [rax + 16], rcx
+    mov rbx, rax
+    mov edi, 16
+    call yev_rt_alloc_zero
+    mov qword ptr [rax], 0
+    mov [rax + 8], rbx
+    jmp .Lio_rr_ret
+.Lio_rr_close_err:
+    mov rbx, rax
+    mov rax, 3
+    mov rdi, r12
+    syscall
+    mov rax, rbx
+    jmp .Lio_rr_err
+.Lio_rr_einval:
+    mov rax, -22
+.Lio_rr_err:
+    neg rax
+    mov rbx, rax
+    mov edi, 16
+    call yev_rt_alloc_zero
+    mov qword ptr [rax], 1
+    mov [rax + 8], rbx
+.Lio_rr_ret:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
 # io_write_file / io_append_file: rdi=&String path,
 # rsi=&String contents -> Int errno (0 on success). Create mode
 # 0644 & umask; write and close errors are reported, never a

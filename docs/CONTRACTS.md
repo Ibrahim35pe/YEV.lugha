@@ -104,17 +104,17 @@ while i < n
   read the loop variable. `continue` is covered by the
   next iteration-start check. The variant is an Int
   expression; a Float variant is a type error.
-- Contract inheritance is resolved at parse time within
-  one file: the ancestor (parent class or trait) must be
-  declared earlier in the same file for its clauses to be
-  inlined into the override/implementation wrapper, with
-  parameter renaming by position. An ancestor in another
-  file, or declared later in the file, contributes no
-  clauses — the override carries only its own contract,
-  and the parent invariant is then checked only through
-  inherited parent methods, not subclass methods. This is
-  the main named gap; closing it needs clause records in
-  the AST/checker rather than parser desugaring.
+- Contract inheritance is resolved at parse time, with
+  parameter renaming by position. Since closure batch 10
+  track E the ancestor may live in a plain-imported file:
+  its clauses, class invariant and parent link are
+  harvested before the importing file is parsed, so the
+  override inherits across files and the parent invariant
+  chains through subclass methods. Not harvested: `pkg:`
+  imports, rich alias/names imports and cfg-gated imports
+  (renamed declarations would reference unrenamed names),
+  and an ancestor declared later in the same file still
+  contributes no clauses.
 - Contracts are not supported on `async fn`, actor
   handlers or `lazy generator fn` (E002 with guidance);
   wrap the call or check inside the body. There is no

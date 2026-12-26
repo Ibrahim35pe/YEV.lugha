@@ -1,0 +1,81 @@
+// Outside-developer trial for closure batch 10 track B
+// (stage 2): JPEG SOF11 lossless arithmetic, hierarchical
+// / differential frames, and the progressive arithmetic
+// (SOF10) encoder. LSP receiver inference / on-type /
+// code lens and the Studio nested designer session are
+// exercised over JSON-RPC and HTTP in
+// scripts/check_closure10_stage2.py.
+import "../std/media.yev";
+
+fn main() -> Int {
+    var samples: List<Int> = [];
+    var y = 0;
+    while y < 13 {
+        var x = 0;
+        while x < 17 {
+            samples.push((x * 37 + y * 91 + x * y * 7) % 256);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    // SOF11: lossless arithmetic, predictor 4.
+    let sof11 = media_jpeg_encode_lossless_arith_planes(
+        17, 13, 1, 8, 4, 0, 0, &samples);
+    match media_jpeg_decode_result(&sof11) {
+        Ok(img) => {
+            var bad = 0;
+            var i = 0;
+            while i < samples.len() {
+                if img.plane_samples[i] != samples[i] {
+                    bad = bad + 1;
+                }
+                i = i + 1;
+            }
+            println("sof11 bytes " + to_string(sof11.len())
+                + " mismatches " + to_string(bad));
+        },
+        Err(e) => { println("sof11 error " + e); },
+    };
+    // Hierarchical: DHP + half-resolution frame + EXP +
+    // differential frame, exact reconstruction.
+    let hier = media_jpeg_encode_hierarchical_lossless_planes(
+        17, 13, 1, 8, true, &samples);
+    match media_jpeg_decode_result(&hier) {
+        Ok(img) => {
+            var bad = 0;
+            var i = 0;
+            while i < samples.len() {
+                if img.plane_samples[i] != samples[i] {
+                    bad = bad + 1;
+                }
+                i = i + 1;
+            }
+            println("hierarchical bytes " + to_string(hier.len())
+                + " mismatches " + to_string(bad));
+        },
+        Err(e) => { println("hierarchical error " + e); },
+    };
+    // Progressive arithmetic (SOF10) encode + decode.
+    let prog = media_jpeg_encode_progressive_arithmetic_planes(
+        17, 13, 1, 8, 90, &samples);
+    match media_jpeg_decode_result(&prog) {
+        Ok(img) => {
+            var max_diff = 0;
+            var i = 0;
+            while i < samples.len() {
+                var d = img.plane_samples[i] - samples[i];
+                if d < 0 {
+                    d = 0 - d;
+                }
+                if d > max_diff {
+                    max_diff = d;
+                }
+                i = i + 1;
+            }
+            println("sof10 bytes " + to_string(prog.len())
+                + " maxdiff " + to_string(max_diff));
+        },
+        Err(e) => { println("sof10 error " + e); },
+    };
+    return 0;
+}

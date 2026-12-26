@@ -1,0 +1,92 @@
+// Outside-developer trial for closure batch 10 stage 4:
+// SQLite WITHOUT ROWID + expression/partial index +
+// INSTEAD OF view triggers + auto-vacuum, MQTT broker TLS
+// listener surface, and Karney geodesic (antipodal-safe).
+// Run: ./target/release/yevc build examples/closure10_stage4.yev
+//        -o /tmp/closure10_stage4 && /tmp/closure10_stage4 [db-path]
+import "../std/geo.yev";
+import "../std/mqtt_broker.yev";
+import "../std/sqlite_write.yev";
+
+fn main() -> Int {
+    var path = "/tmp/closure10_stage4.db";
+    if arg_count() > 1 {
+        path = arg(1);
+    }
+    // WITHOUT ROWID table with a composite primary key and a
+    // unique expression/partial index.
+    var db = sqlitew_create_auto_vacuum(&path, 512, 2);
+    println("auto_vacuum mode "
+        + to_string(sqlitew_auto_vacuum(&db)));
+    println("create wr " + to_string(
+        sqlitew_create_table_without_rowid(
+            &mut db, &"kv",
+            [sqlitew_column(&"k", &"TEXT"),
+             sqlitew_column(&"n", &"INTEGER"),
+             sqlitew_column(&"v", &"TEXT")],
+            ["n", "k"], false)));
+    var r = sqlitew_insert(&mut db, &"kv",
+        [sqlitew_text(&"Alpha"), sqlitew_int(1),
+         sqlitew_text(&"one")]);
+    println("insert " + to_string(r.ok));
+    println("expr index " + to_string(
+        sqlitew_create_index_expr(
+            &mut db, &"kv_lower", &"kv",
+            [sqlitew_index_expr(&"lower(k)")], true,
+            &"n > 0")));
+    r = sqlitew_insert(&mut db, &"kv",
+        [sqlitew_text(&"alpha"), sqlitew_int(2),
+         sqlitew_text(&"dup")]);
+    println("duplicate lower(k) rejected "
+        + to_string(!r.ok) + ": " + r.error);
+    // A view made writable by INSTEAD OF triggers.
+    println("create base " + to_string(sqlitew_create_table(
+        &mut db, &"base",
+        [sqlitew_column(&"id", &"INTEGER"),
+         sqlitew_column(&"val", &"INTEGER")], ["id"])));
+    println("create view " + to_string(sqlitew_create_view(
+        &mut db,
+        &"CREATE VIEW v AS SELECT id, val * 2 AS doubled FROM base")));
+    println("instead trigger " + to_string(
+        sqlitew_create_trigger(&mut db,
+            &"CREATE TRIGGER v_ins INSTEAD OF INSERT ON v BEGIN INSERT INTO base(id, val) VALUES (NEW.id, NEW.doubled / 2); END")));
+    r = sqlitew_insert(&mut db, &"v",
+        [sqlitew_int(1), sqlitew_int(42)]);
+    println("view insert " + to_string(r.ok)
+        + " changes=" + to_string(r.changes));
+    println("base rows "
+        + to_string(sqlitew_count(&mut db, &"base")));
+    println("incremental vacuum removed "
+        + to_string(sqlitew_incremental_vacuum(&mut db, 0)));
+    println("close " + to_string(sqlitew_close(&mut db)));
+
+    // MQTT broker TLS listener surface (not started here):
+    // plain and TLS listeners share one broker core, ALPN
+    // defaults to "mqtt", mTLS comes from the TLS config.
+    var broker = mqtt_broker_config();
+    var tls_config = tls_server_config(&"", &"", &"");
+    println("broker sys interval "
+        + to_string(broker.sys_interval_ms)
+        + " tls alpn defaulted at serve time");
+
+    // Karney geodesic: antipodal points Vincenty cannot do.
+    let antipode = geo_karney_inverse(
+        &geo_point(0.0, 0.0), &geo_point(0.0, 180.0));
+    println("equator antipode m "
+        + to_string(antipode.distance_m)
+        + " converged " + to_string(antipode.converged));
+    let cairo_london = geo_karney_inverse(
+        &geo_point(30.0444, 31.2357),
+        &geo_point(51.5074, 0.0 - 0.1278));
+    println("cairo-london m "
+        + to_string(cairo_london.distance_m)
+        + " bearing "
+        + to_string(cairo_london.initial_bearing_deg));
+    let dest = geo_karney_direct(
+        &geo_point(30.0444, 31.2357),
+        cairo_london.initial_bearing_deg,
+        cairo_london.distance_m);
+    println("direct back lat " + to_string(dest.lat)
+        + " lon " + to_string(dest.lon));
+    return 0;
+}

@@ -267,3 +267,14 @@ registry API divergence (search/channels/downloads/
 owners/rotation/advisories routes), not TLS. Still
 missing: constant-time audit, AIA over https, live OCSP
 requests, P-521/Ed448. 0-RTT is never sent, deliberately.
+
+## Update — closure batch 10 track E (2026-12-26)
+
+P-521 and Ed448 certificates are implemented: X.509 chain
+verification and SEC1/PKCS#8 keys for both, TLS 1.3 schemes
+`ecdsa_secp521r1_sha512` and `ed448` offered/selected both
+directions, P-521 also in TLS 1.2 (Ed448 stays 1.3-only).
+Verified against OpenSSL-generated chains and live
+handshakes both ways in `scripts/check_closure10_stage69.py`.
+Still missing: constant-time audit, AIA over https, live
+OCSP requests. 0-RTT is never sent, deliberately.

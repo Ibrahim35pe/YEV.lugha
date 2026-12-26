@@ -8777,6 +8777,103 @@ yev_rt_io_read_file:
     add x0, x0, :lo12:.Lmsg_oom
     bl yev_rt_die
 
+# io_read_range: x0=&String path, x1=offset, x2=length
+# -> Result<String, Int errno>. At most `length` bytes from
+# `offset` (short at EOF); negative offset/length is EINVAL.
+    .globl yev_rt_io_read_range
+yev_rt_io_read_range:
+    stp x29, x30, [sp, -64]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    str x22, [sp, 40]
+    cmp x1, 0
+    b.lt .La64_io_rr_einval
+    cmp x2, 0
+    b.lt .La64_io_rr_einval
+    mov x20, x1
+    mov x21, x2
+    ldr x0, [x0]
+    mov x1, 524288
+    bl open
+    cmp x0, 0
+    b.lt .La64_io_rr_err
+    mov x22, x0
+    mov x1, x20
+    mov x2, 0
+    bl lseek
+    cmp x0, 0
+    b.lt .La64_io_rr_close_err
+    add x0, x21, 16
+    bl yev_rt_alloc_zero
+    cbz x0, .La64_io_oom
+    mov x19, x0
+    mov x20, 0
+.La64_io_rr_loop:
+    cmp x20, x21
+    b.hs .La64_io_rr_eof
+    mov x0, x22
+    add x1, x19, x20
+    sub x2, x21, x20
+    bl read
+    cmp x0, 0
+    b.gt .La64_io_rr_got
+    b.eq .La64_io_rr_eof
+    bl yev_io_errno
+    cmp x0, 4
+    b.eq .La64_io_rr_loop
+    str x0, [sp, 48]
+    mov x0, x22
+    bl close
+    ldr x19, [sp, 48]
+    b .La64_io_rr_err_box
+.La64_io_rr_got:
+    add x20, x20, x0
+    b .La64_io_rr_loop
+.La64_io_rr_eof:
+    mov x0, x22
+    bl close
+    mov x0, 24
+    bl yev_rt_alloc_zero
+    str x19, [x0]
+    str x20, [x0, 8]
+    add x9, x21, 16
+    str x9, [x0, 16]
+    strb wzr, [x19, x20]
+    mov x19, x0
+    mov x0, 16
+    bl yev_rt_alloc_zero
+    str xzr, [x0]
+    str x19, [x0, 8]
+    b .La64_io_rr_ret
+.La64_io_rr_close_err:
+    bl yev_io_errno
+    str x0, [sp, 48]
+    mov x0, x22
+    bl close
+    ldr x19, [sp, 48]
+    b .La64_io_rr_err_box
+.La64_io_rr_einval:
+    mov x19, 22
+    b .La64_io_rr_err_box
+.La64_io_rr_err:
+    bl yev_io_errno
+    mov x19, x0
+.La64_io_rr_err_box:
+    mov x0, 16
+    bl yev_rt_alloc_zero
+    mov x9, 1
+    str x9, [x0]
+    str x19, [x0, 8]
+.La64_io_rr_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldr x22, [sp, 40]
+    ldp x29, x30, [sp], 64
+    ret
+
 # io_write_file / io_append_file: x0=&String path,
 # x1=&String contents -> Int errno.
     .globl yev_rt_io_write_file

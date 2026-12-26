@@ -1,0 +1,133 @@
+// Outside-developer example for closure batch 10 stage 3:
+// SIFT keypoint matching + FFT template matching, FLAC
+// encode/decode + codec decision, autograd training --
+// public API only.
+// Run: ./target/release/yevc build examples/closure10_stage3.yev
+//        -o /tmp/closure10_stage3 && /tmp/closure10_stage3
+import "../std/vision.yev";
+import "../std/audio.yev";
+import "../std/ml.yev";
+
+fn scene(ox: Int, oy: Int) -> VisionImage {
+    var img = vision_new(96, 96, 30);
+    var blobs: List<List<Int>> = [
+        [20, 22, 6, 220], [58, 18, 4, 180],
+        [36, 55, 8, 240], [72, 62, 5, 200],
+        [18, 78, 4, 160]];
+    var b = 0;
+    while b < blobs.len() {
+        let cx = ox + blobs[b][0];
+        let cy = oy + blobs[b][1];
+        let r = blobs[b][2];
+        var y = cy - r - 2;
+        while y <= cy + r + 2 {
+            var x = cx - r - 2;
+            while x <= cx + r + 2 {
+                if (x - cx) * (x - cx)
+                    + (y - cy) * (y - cy) <= r * r
+                    && x >= 0 && y >= 0 && x < 96 && y < 96 {
+                    img.pixels[y * 96 + x] = blobs[b][3];
+                }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        b = b + 1;
+    }
+    return img;
+}
+
+fn main() -> Int {
+    // Vision: same scene shifted by (7, -5); SIFT
+    // descriptors should match across the shift.
+    let a = scene(0, 0);
+    let b = scene(7, 0 - 5);
+    let ka = vision_sift_keypoints(&a, 100);
+    let kb = vision_sift_keypoints(&b, 100);
+    let matches = vision_match_keypoints(&ka, &kb, 750, true);
+    print("vision: keypoints = ");
+    print(ka.len());
+    print(" / ");
+    println(kb.len());
+    print("vision: sift matches = ");
+    println(matches.len());
+    if matches.len() > 0 {
+        print("vision: first match shift = ");
+        print(kb[matches[0].train].x
+            - ka[matches[0].query].x);
+        print(", ");
+        println(kb[matches[0].train].y
+            - ka[matches[0].query].y);
+    }
+    let tmpl = vision_crop(&a, 30, 40, 16, 12);
+    let found = vision_template_match_fft(&a, &tmpl);
+    print("vision: fft template at = ");
+    print(found.x);
+    print(", ");
+    print(found.y);
+    print(" score = ");
+    println(found.score_milli);
+
+    // Audio: FLAC round-trip is lossless; the decision
+    // layer says this package can decode it itself.
+    let tone = audio_tone(440.0, 500, 44100, 800,
+                          AUDIO_WAVE_SINE);
+    let flac = audio_flac_encode(&tone);
+    print("audio: flac bytes = ");
+    print(flac.len());
+    print(" (raw pcm ");
+    print(tone.samples.len() * 2);
+    println(")");
+    let decision = audio_codec_decide(&flac);
+    print("audio: decision format = ");
+    print(decision.format);
+    print(", decodable here = ");
+    println(decision.supported_decode);
+    match audio_flac_decode(&flac) {
+        Some(back) => {
+            var diff = 0;
+            var i = 0;
+            while i < tone.samples.len() {
+                if back.samples[i] != tone.samples[i] {
+                    diff = diff + 1;
+                }
+                i = i + 1;
+            }
+            print("audio: flac roundtrip diff = ");
+            println(diff);
+        },
+        None => { println("audio: flac decode failed"); }
+    };
+
+    // ML: fit y = 2.5x - 1 by gradient descent through
+    // the autograd tape (the graph is rebuilt each step).
+    var w = 0.0;
+    var bias = 0.0;
+    var iter = 0;
+    while iter < 300 {
+        var tape = ml_tape_new();
+        let wv = ml_tape_var(&mut tape, w);
+        let bv = ml_tape_var(&mut tape, bias);
+        var pred: List<Int> = [];
+        var target: List<Float> = [];
+        var i = 0;
+        while i < 8 {
+            let xv = toFloat(i) / 2.0 - 1.5;
+            pred.push(ml_tape_add(&mut tape,
+                ml_tape_mul(&mut tape, wv,
+                    ml_tape_const(&mut tape, xv)), bv));
+            target.push(2.5 * xv - 1.0);
+            i = i + 1;
+        }
+        let loss = ml_tape_mse(&mut tape, &pred, &target);
+        let done = ml_tape_backward(&mut tape, loss);
+        w = w - 0.1 * ml_tape_grad(&tape, wv);
+        bias = bias - 0.1 * ml_tape_grad(&tape, bv);
+        iter = iter + 1;
+    }
+    print("ml: autograd fit w = ");
+    print(w);
+    print(", b = ");
+    println(bias);
+    return 0;
+}
