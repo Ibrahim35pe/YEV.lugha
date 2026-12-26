@@ -327,3 +327,164 @@ fn gen_to_stream<T>(src: Generator<T>, capacity: Int, token: CancelToken) -> Str
     });
     return Stream { inner: ch };
 }
+
+// ---------- async generators (closure batch 9, stage 2) ----------
+// An async generator produces values over time: the producer
+// may wait between yields and the consumer pulls from a
+// Stream with backpressure and cancellation. Like every
+// generator here it is thread-backed (docs/LANG_WAVE.md),
+// not a coroutine; the async surface is the Stream, whose
+// next() blocks until a value, exhaustion, or cancellation
+// closes it. Combinators compose Streams the same way the
+// lazy combinators compose Generators.
+
+fn gen_async_cap(capacity: Int) -> Int {
+    if capacity < 1 {
+        return 1;
+    }
+    return capacity;
+}
+
+// Range produced with a delay before each value (delay_ms
+// <= 0 means no delay). Cancelling the token stops the
+// producer and closes the stream; values already buffered
+// remain readable.
+fn gen_async_range(start: Int, end: Int, step: Int,
+                   delay_ms: Int, capacity: Int,
+                   token: CancelToken) -> Stream<Int> {
+    let ch: Channel<Int> = channel(gen_async_cap(capacity));
+    spawn_cancellable(token, || -> Int {
+        var i = start;
+        var going = step != 0;
+        while going && !token.is_cancelled() {
+            if step > 0 && i >= end {
+                going = false;
+            } else if step < 0 && i <= end {
+                going = false;
+            } else {
+                if delay_ms > 0 {
+                    sleep_ms(delay_ms);
+                }
+                if token.is_cancelled() {
+                    going = false;
+                } else {
+                    match ch.send_cancellable(token, i) {
+                        Ok(u) => {
+                            i = i + step;
+                        },
+                        Err(back) => {
+                            going = false;
+                        },
+                    };
+                }
+            }
+        }
+        ch.close();
+        return 0;
+    });
+    return Stream { inner: ch };
+}
+
+// Map each value as it arrives; the transform may itself
+// block (it runs on the producer thread).
+fn gen_async_map<T, U>(src: Stream<T>, f: fn(T) -> U,
+                       capacity: Int,
+                       token: CancelToken) -> Stream<U> {
+    let ch: Channel<U> = channel(gen_async_cap(capacity));
+    let input: Channel<T> = src.inner;
+    spawn_cancellable(token, || -> Int {
+        var going = true;
+        while going && !token.is_cancelled() {
+            match input.recv() {
+                Some(v) => {
+                    match ch.send_cancellable(token, f(v)) {
+                        Ok(u) => {},
+                        Err(back) => {
+                            going = false;
+                        },
+                    };
+                },
+                None => {
+                    going = false;
+                },
+            };
+        }
+        ch.close();
+        return 0;
+    });
+    return Stream { inner: ch };
+}
+
+fn gen_async_filter<T>(src: Stream<T>,
+                       keep: fn(&T) -> Bool,
+                       capacity: Int,
+                       token: CancelToken) -> Stream<T> {
+    let ch: Channel<T> = channel(gen_async_cap(capacity));
+    let input: Channel<T> = src.inner;
+    spawn_cancellable(token, || -> Int {
+        var going = true;
+        while going && !token.is_cancelled() {
+            match input.recv() {
+                Some(v) => {
+                    if keep(&v) {
+                        match ch.send_cancellable(token, v) {
+                            Ok(u) => {},
+                            Err(back) => {
+                                going = false;
+                            },
+                        };
+                    }
+                },
+                None => {
+                    going = false;
+                },
+            };
+        }
+        ch.close();
+        return 0;
+    });
+    return Stream { inner: ch };
+}
+
+// At most `count` values, then the stream closes even if
+// the source is infinite; the source producer is left to
+// its own cancellation token (pass the same token to stop
+// it, as gen_to_stream documents).
+fn gen_async_take<T>(src: Stream<T>, count: Int,
+                     capacity: Int,
+                     token: CancelToken) -> Stream<T> {
+    let ch: Channel<T> = channel(gen_async_cap(capacity));
+    let input: Channel<T> = src.inner;
+    spawn_cancellable(token, || -> Int {
+        var taken = 0;
+        var going = count > 0;
+        while going && taken < count
+            && !token.is_cancelled() {
+            match input.recv() {
+                Some(v) => {
+                    match ch.send_cancellable(token, v) {
+                        Ok(u) => {
+                            taken = taken + 1;
+                        },
+                        Err(back) => {
+                            going = false;
+                        },
+                    };
+                },
+                None => {
+                    going = false;
+                },
+            };
+        }
+        ch.close();
+        return taken;
+    });
+    return Stream { inner: ch };
+}
+
+// Collect an async generator to a list (blocks until it
+// closes). The terminal counterpart of gen_fold for the
+// async surface.
+fn gen_async_collect<T>(src: Stream<T>) -> List<T> {
+    return stream_collect(src);
+}
