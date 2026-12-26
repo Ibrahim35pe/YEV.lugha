@@ -1379,7 +1379,8 @@ fn main() -> Int {
     check(run(generic).stdout.strip() == "42",
           "inheritance generic class init")
 
-    # Formatter: init desugars to fn new, idempotently.
+    # Formatter: init is preserved as written
+    # (closure batch 12), idempotently.
     path = tmp / "fmt_init.yev"
     path.write_text(source)
     first = subprocess.run(
@@ -1390,8 +1391,8 @@ fn main() -> Int {
         [str(YEVC), "fmt", str(path)],
         capture_output=True, text=True, timeout=120)
     check(first.returncode == 0
-          and "pub fn new(name: String) -> Self"
-          in first.stdout
+          and "pub init(name: String)" in first.stdout
+          and "fn new" not in first.stdout
           and first.stdout == second.stdout,
           "inheritance init formatter idempotent",
           first.stderr[:200])

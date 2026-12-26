@@ -351,7 +351,7 @@ CRAFTED = [
      "    println('ع');\n"
      "    return 0;\n}\n",
      "سلام // ليس تعليق\n42\n42\nع\n",
-     ["macro ضعف(x) => x + x;", "/// توثيق الجمع", "return أ + ب; // جمع عددين"]),
+     ["macro ضعف(x) => x + x;", "/// توثيق الجمع", "} // جمع عددين"]),
     ("comments_positions",
      "/// Doc for f.\n/// Second line.\n"
      "fn f() -> Int { return 1; } // after f\n"
@@ -371,9 +371,9 @@ CRAFTED = [
      "}\n",
      "1\n3\n",
      ["/// Doc for f.\n/// Second line.\nfn f()",
-      "return 1; // after f",
+      "} // after f",
       "    println(f()); // trailing\n\n    /* block\n    indented\n      more */",
-      "    let x = 1 + 2; /* mid */",
+      "    let x = 1 + /* mid */ 2;",
       "    // last in block\n    return 0;",
       "fn empty() -> Unit {\n    // inside empty\n}"]),
     ("strings_floats",
@@ -423,7 +423,7 @@ CRAFTED = [
      "    println(bad.len());\n"
      "    return 0;\n}\n",
      "3\n",
-     ["// index 0\n\n    // index 127\n    // truncated\n    println(bad.len());"]),
+     ["let bad = [\"80\", // index 0\n        \"ff\", // index 127\n        \"40\"]; // truncated"]),
     ("generic_default_named",
      "fn pick<T>(value: T, fallback: Int = 7) -> Int { return fallback; }\n"
      "fn main() -> Int {\n"
