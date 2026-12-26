@@ -1,0 +1,60 @@
+# Control flow and pattern matching
+
+`if`/`else`, `while`, `loop`, `for` over ranges, lists and
+strings, `break`/`continue`, `defer` (run at scope exit) and
+`guard` are statements; `if` and `match` are also expressions.
+
+```yev
+fn classify(n: Int) -> String {
+    if n < 0 {
+        return "negative";
+    } else if n == 0 {
+        return "zero";
+    }
+    return "positive";
+}
+fn main() -> Int {
+    var total = 0;
+    for i in 1..5 {
+        total += i;
+    }
+    println("total=" + to_string(total));
+    println(classify(0 - 3) + "/" + classify(0) + "/" + classify(9));
+    return 0;
+}
+```
+
+```output
+total=10
+negative/zero/positive
+```
+
+`match` is exhaustive and checked: patterns cover variants,
+literals, ranges, or-patterns, guards and destructuring.
+`when` is accepted as a synonym. Safe navigation `a?.field` and
+null coalescing `a ?? b` work on `Option` values, and
+`guard let` unwraps or diverges.
+
+```yev
+enum Shape { Circle(Int), Square(Int), Dot }
+fn area(shape: &Shape) -> Int {
+    return match shape {
+        Circle(r) => 3 * r * r,
+        Square(side) => side * side,
+        Dot => 0
+    };
+}
+fn main() -> Int {
+    println("circle=" + to_string(area(&Shape::Circle(2))));
+    println("square=" + to_string(area(&Shape::Square(5))));
+    let maybe: Option<Int> = Option::None;
+    println("fallback=" + to_string(maybe ?? 7));
+    return 0;
+}
+```
+
+```output
+circle=12
+square=25
+fallback=7
+```
