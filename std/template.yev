@@ -14,22 +14,42 @@
 //   {% if expr %}...{% elif expr %}...{% else %}...{% endif %}
 //   {% for item in expr %}...{% else %}...{% endfor %}
 //        loop.index / index0 / first / last / length are defined
-//   {% set name = expr %}
+//   {% set name = expr %}  {% set ns.attr = expr %} (namespace)
+//   {% set name %}...{% endset %}  block capture
 //   {% include "name" %}  render a named template in this scope
 //   {% extends "name" %} {% block title %}...{% endblock %}
 //        {{ super() }} inside a block renders the parent block
 //   {% raw %}...{% endraw %}
+//   {% macro name(a, b=1) %}...{% endmacro %}  {{ name(1) }}
+//   {% call(x) name() %}...{% endcall %}  caller(x) in the macro
+//   {% import "name" as ns %}  {% from "name" import m as n %}
+//   {% filter upper %}...{% endfilter %}
+//   {% with a = 1 %}...{% endwith %}
+//   {% break %} / {% continue %} inside for (loopcontrols)
+//   {% for k, v in pairs if cond %} tuple unpacking + filter
+//        loop.revindex/revindex0/previtem/nextitem/depth and
+//        loop.cycle(...)/loop.changed(...) are defined
 //
 // Expressions: string/int/float/true/false/none literals, names,
-// dotted and indexed access (a.b, a[0], a["k"]), arithmetic
-// (+ - * / // % **), comparisons, and/or/not, `in`, tests
-// (is defined / is not defined / is none / is string / is number
-// / is boolean / is list / is mapping), parentheses, and filters:
-// safe, escape (e), upper, lower, title, capitalize, trim,
-// length (count), default(value), join(sep), first, last,
-// reverse, replace(old, new), truncate(n), urlencode, int,
-// float, string, list. String + string concatenates, list + list
-// concatenates, / is float division and // is floor division.
+// dotted and indexed access (a.b, a[0], a["k"], a.0), list and
+// mapping literals, arithmetic (+ - * / // % **), ~ string
+// concatenation, comparisons, and/or/not, `in`, inline if
+// (a if cond else b), macro/namespace/range/dict calls and a
+// fixed set of string/list/mapping methods (upper, split, join,
+// keys, values, items, get, ...), tests (defined, undefined,
+// none, string, number, boolean, list, mapping, iterable,
+// sequence, odd, even, divisibleby, eq/ne/lt/le/gt/ge, in,
+// lower, upper), parentheses, and filters: safe, escape (e),
+// forceescape, upper, lower, title, capitalize, trim, length
+// (count), default(value, boolean), join(sep, attribute), first,
+// last, reverse, replace(old, new, count), truncate(n, killwords,
+// end, leeway), wordwrap, wordcount, center, indent, striptags,
+// urlencode, urlize, int(base), float, string, list, abs, round,
+// sort, unique, groupby, map, select, reject, selectattr,
+// rejectattr, sum, min, max, batch, slice, dictsort, items, attr,
+// tojson, filesizeformat, format, xmlattr. Keyword arguments are
+// supported in calls and filters. String + string concatenates,
+// list + list concatenates, / is float division, // floor.
 //
 // Undefined names render as empty, are falsy, and iterate as
 // empty (Jinja's default Undefined); arithmetic or attribute
@@ -40,13 +60,15 @@
 //   * Booleans render as true/false, none renders as empty.
 //   * Printing a list or mapping directly is an error (use join
 //     or iterate it); there is no repr().
-//   * No macros, imports, namespace objects, loop controls
-//     (break/continue), or custom filters/tests.
+//   * No custom filters/tests or host functions (by design), no
+//     cycler/joiner/lipsum globals, and no {% do %} statement.
 //   * In a child template, top-level {% set %} runs before the
 //     parent renders; other top-level output is ignored.
 //   * Case filters are ASCII-only; string iteration in for loops
 //     is by Unicode code point. Include/extends nesting is
 //     capped at depth 32, expression nesting at 128.
+//     tpl_render_opts adds trim_blocks/lstrip_blocks whitespace
+//     options ({%+ ... %} opts out per tag).
 const TPL_NULL: Int = 0;
 
 const TPL_BOOL: Int = 1;
@@ -62,6 +84,12 @@ const TPL_LIST: Int = 5;
 const TPL_MAP: Int = 6;
 
 const TPL_UNDEFINED: Int = 7;
+
+const TPL_MACRO: Int = 8;
+
+const TPL_NAMESPACE: Int = 9;
+
+const TPL_BUILTIN: Int = 10;
 
 struct TplValue {
     kind: Int,
@@ -135,7 +163,7 @@ fn tpl_clone(v: &TplValue) -> TplValue {
 }
 
 fn tpl_map_index(v: &TplValue, key: &String) -> Int {
-    if v.kind != TPL_MAP {
+    if v.kind != TPL_MAP && v.kind != TPL_NAMESPACE {
         return 0 - 1;
     }
     var i = 0;
@@ -149,7 +177,7 @@ fn tpl_map_index(v: &TplValue, key: &String) -> Int {
 }
 
 fn tpl_map_put(v: &mut TplValue, key: &String, value: TplValue) -> Bool {
-    if v.kind != TPL_MAP {
+    if v.kind != TPL_MAP && v.kind != TPL_NAMESPACE {
         return false;
     }
     let at = tpl_map_index(v, key);
@@ -177,7 +205,7 @@ fn tpl_from_strings(values: &List<String>) -> TplValue {
         out.items.push(tpl_string(&values[i]));
         i = i + 1;
     }
-    return out;
+    return tpl_clone(&out);
 }
 
 fn tpl_from_ints(values: &List<Int>) -> TplValue {
@@ -187,7 +215,7 @@ fn tpl_from_ints(values: &List<Int>) -> TplValue {
         out.items.push(tpl_int(values[i]));
         i = i + 1;
     }
-    return out;
+    return tpl_clone(&out);
 }
 
 fn tpl_kind_name(kind: Int) -> String {
@@ -503,6 +531,22 @@ const TPL_NODE_EXTENDS: Int = 6;
 
 const TPL_NODE_BLOCK: Int = 7;
 
+const TPL_NODE_MACRO: Int = 8;
+
+const TPL_NODE_CALL: Int = 9;
+
+const TPL_NODE_FILTER: Int = 10;
+
+const TPL_NODE_WITH: Int = 11;
+
+const TPL_NODE_BREAK: Int = 12;
+
+const TPL_NODE_CONTINUE: Int = 13;
+
+const TPL_NODE_IMPORT: Int = 14;
+
+const TPL_NODE_FROM: Int = 15;
+
 struct TplToken {
     kind: Int,
     text: String,
@@ -516,6 +560,7 @@ struct TplNode {
     line: Int,
     children: List<TplNode>,
     else_children: List<TplNode>,
+    extra: String,
 }
 
 struct TplNodeParser {
@@ -528,7 +573,7 @@ struct TplNodeParser {
 }
 
 fn tpl_clone_node(node: &TplNode) -> TplNode {
-    var out = TplNode { kind: node.kind, text: node.text.slice(0, node.text.len()), expr: node.expr.slice(0, node.expr.len()), line: node.line, children: [], else_children: [] };
+    var out = TplNode { kind: node.kind, text: node.text.slice(0, node.text.len()), expr: node.expr.slice(0, node.expr.len()), line: node.line, children: [], else_children: [], extra: node.extra.slice(0, node.extra.len()) };
     var i = 0;
     while i < node.children.len() {
         out.children.push(tpl_clone_node(&node.children[i]));
@@ -813,14 +858,14 @@ fn tpl_parse_nodes(p: &mut TplNodeParser, stop_words: &List<String>) -> List<Tpl
     while p.pos < p.tokens.len() {
         let token = TplToken { kind: p.tokens[p.pos].kind, text: p.tokens[p.pos].text.slice(0, p.tokens[p.pos].text.len()), line: p.tokens[p.pos].line };
         if token.kind == 0 {
-            nodes.push(TplNode { kind: TPL_NODE_TEXT, text: token.text.slice(0, token.text.len()), expr: "", line: token.line, children: [], else_children: [] });
+            nodes.push(TplNode { kind: TPL_NODE_TEXT, text: token.text.slice(0, token.text.len()), expr: "", line: token.line, children: [], else_children: [], extra: "" });
             p.pos = p.pos + 1;
         } else if token.kind == 1 {
             if token.text.len() == 0 {
                 p.error = "template: line " + tpl_int_to_string(token.line) + ": empty output expression";
                 return tpl_clone_nodes(&nodes);
             }
-            nodes.push(TplNode { kind: TPL_NODE_OUTPUT, text: "", expr: token.text.slice(0, token.text.len()), line: token.line, children: [], else_children: [] });
+            nodes.push(TplNode { kind: TPL_NODE_OUTPUT, text: "", expr: token.text.slice(0, token.text.len()), line: token.line, children: [], else_children: [], extra: "" });
             p.pos = p.pos + 1;
         } else {
             let word = tpl_tag_word(&token.text);
@@ -846,7 +891,7 @@ fn tpl_parse_nodes(p: &mut TplNodeParser, stop_words: &List<String>) -> List<Tpl
                     p.error = "template: line " + tpl_int_to_string(token.line) + ": if without a condition";
                     return tpl_clone_nodes(&nodes);
                 }
-                var node = TplNode { kind: TPL_NODE_IF, text: "", expr: rest.slice(0, rest.len()), line: token.line, children: [], else_children: [] };
+                var node = TplNode { kind: TPL_NODE_IF, text: "", expr: rest.slice(0, rest.len()), line: token.line, children: [], else_children: [], extra: "" };
                 var stops: List<String> = ["elif", "else", "endif"];
                 node.children = tpl_parse_nodes(p, &stops);
                 if p.error.len() > 0 {
@@ -856,7 +901,7 @@ fn tpl_parse_nodes(p: &mut TplNodeParser, stop_words: &List<String>) -> List<Tpl
                 var building = true;
                 while building {
                     if p.stop_word == "elif" {
-                        var elif_node = TplNode { kind: TPL_NODE_IF, text: "", expr: p.stop_rest.slice(0, p.stop_rest.len()), line: p.stop_line, children: [], else_children: [] };
+                        var elif_node = TplNode { kind: TPL_NODE_IF, text: "", expr: p.stop_rest.slice(0, p.stop_rest.len()), line: p.stop_line, children: [], else_children: [], extra: "" };
                         elif_node.children = tpl_parse_nodes(p, &stops);
                         if p.error.len() > 0 {
                             return tpl_clone_nodes(&nodes);
@@ -887,19 +932,55 @@ fn tpl_parse_nodes(p: &mut TplNodeParser, stop_words: &List<String>) -> List<Tpl
                 }
                 nodes.push(node);
             } else if word == "for" {
-                // for NAME in EXPR
-                let name = tpl_tag_word(&rest);
-                let after_name = tpl_tag_rest(&rest);
-                if !tpl_is_ident(&name) || tpl_tag_word(&after_name) != "in" {
+                // for NAME[, NAME...] in EXPR [if COND]
+                var in_at = 0 - 1;
+                var scan = 0;
+                var depth = 0;
+                while scan + 4 <= rest.len() && in_at < 0 {
+                    let c = rest.byte_at(scan);
+                    if c == 40 || c == 91 || c == 123 {
+                        depth = depth + 1;
+                    }
+                    if c == 41 || c == 93 || c == 125 {
+                        depth = depth - 1;
+                    }
+                    if depth == 0 && rest.slice(scan, scan + 4) == " in " {
+                        in_at = scan;
+                    }
+                    scan = scan + 1;
+                }
+                if in_at < 0 {
                     p.error = "template: line " + tpl_int_to_string(token.line) + ": malformed for tag";
                     return tpl_clone_nodes(&nodes);
                 }
-                let iterable = tpl_tag_rest(&after_name);
-                if iterable.len() == 0 {
-                    p.error = "template: line " + tpl_int_to_string(token.line) + ": for without an iterable";
+                let name = tpl_trim(&rest.slice(0, in_at));
+                var iterable = tpl_trim(&rest.slice(in_at + 4, rest.len()));
+                var cond = "";
+                var if_at = 0 - 1;
+                scan = 0;
+                depth = 0;
+                while scan + 4 <= iterable.len() && if_at < 0 {
+                    let c = iterable.byte_at(scan);
+                    if c == 40 || c == 91 || c == 123 {
+                        depth = depth + 1;
+                    }
+                    if c == 41 || c == 93 || c == 125 {
+                        depth = depth - 1;
+                    }
+                    if depth == 0 && iterable.slice(scan, scan + 4) == " if " {
+                        if_at = scan;
+                    }
+                    scan = scan + 1;
+                }
+                if if_at >= 0 {
+                    cond = tpl_trim(&iterable.slice(if_at + 4, iterable.len()));
+                    iterable = tpl_trim(&iterable.slice(0, if_at));
+                }
+                if name.len() == 0 || iterable.len() == 0 {
+                    p.error = "template: line " + tpl_int_to_string(token.line) + ": malformed for tag";
                     return tpl_clone_nodes(&nodes);
                 }
-                var node = TplNode { kind: TPL_NODE_FOR, text: name.slice(0, name.len()), expr: iterable.slice(0, iterable.len()), line: token.line, children: [], else_children: [] };
+                var node = TplNode { kind: TPL_NODE_FOR, text: name.slice(0, name.len()), expr: iterable.slice(0, iterable.len()), line: token.line, children: [], else_children: [], extra: cond };
                 var stops: List<String> = ["else", "endfor"];
                 node.children = tpl_parse_nodes(p, &stops);
                 if p.error.len() > 0 {
@@ -918,18 +999,50 @@ fn tpl_parse_nodes(p: &mut TplNodeParser, stop_words: &List<String>) -> List<Tpl
                 }
                 nodes.push(node);
             } else if word == "set" {
-                let name = tpl_tag_word(&rest);
+                var name_end = 0;
+                while name_end < rest.len() && (rest.byte_at(name_end) >= 65 && rest.byte_at(name_end) <= 90 || rest.byte_at(name_end) >= 97 && rest.byte_at(name_end) <= 122 || rest.byte_at(name_end) >= 48 && rest.byte_at(name_end) <= 57 || rest.byte_at(name_end) == 95) {
+                    name_end = name_end + 1;
+                }
+                let name = rest.slice(0, name_end);
                 let after_name = tpl_trim(&rest.slice(name.len(), rest.len()));
-                if !tpl_is_ident(&name) || after_name.len() < 2 || after_name.byte_at(0) != 61 || after_name.byte_at(1) == 61 {
+                if tpl_is_ident(&rest) {
+                    // Block capture: {% set name %}...{% endset %}
+                    var node = TplNode { kind: TPL_NODE_SET, text: rest.slice(0, rest.len()), expr: "", line: token.line, children: [], else_children: [], extra: "capture" };
+                    var stops: List<String> = ["endset"];
+                    node.children = tpl_parse_nodes(p, &stops);
+                    if p.error.len() > 0 {
+                        return tpl_clone_nodes(&nodes);
+                    }
+                    if p.stop_word != "endset" {
+                        p.error = "template: line " + tpl_int_to_string(token.line) + ": set without endset";
+                        return tpl_clone_nodes(&nodes);
+                    }
+                    nodes.push(node);
+                } else if !tpl_is_ident(&name) || after_name.len() < 2 || !(after_name.byte_at(0) == 61 && after_name.byte_at(1) != 61 || after_name.byte_at(0) == 46) {
                     p.error = "template: line " + tpl_int_to_string(token.line) + ": malformed set tag";
                     return tpl_clone_nodes(&nodes);
+                } else {
+                    var target = name.slice(0, name.len());
+                    var expr_text = "";
+                    if after_name.byte_at(0) == 46 {
+                        // {% set ns.attr = expr %}
+                        let attr = tpl_tag_word(&after_name.slice(1, after_name.len()));
+                        let after_attr = tpl_trim(&after_name.slice(1 + attr.len(), after_name.len()));
+                        if !tpl_is_ident(&attr) || after_attr.len() < 2 || after_attr.byte_at(0) != 61 || after_attr.byte_at(1) == 61 {
+                            p.error = "template: line " + tpl_int_to_string(token.line) + ": malformed set tag";
+                            return tpl_clone_nodes(&nodes);
+                        }
+                        target = name + "." + attr;
+                        expr_text = tpl_trim(&after_attr.slice(1, after_attr.len()));
+                    } else {
+                        expr_text = tpl_trim(&after_name.slice(1, after_name.len()));
+                    }
+                    if expr_text.len() == 0 {
+                        p.error = "template: line " + tpl_int_to_string(token.line) + ": set without a value";
+                        return tpl_clone_nodes(&nodes);
+                    }
+                    nodes.push(TplNode { kind: TPL_NODE_SET, text: target, expr: expr_text, line: token.line, children: [], else_children: [], extra: "" });
                 }
-                let expr = tpl_trim(&after_name.slice(1, after_name.len()));
-                if expr.len() == 0 {
-                    p.error = "template: line " + tpl_int_to_string(token.line) + ": set without a value";
-                    return tpl_clone_nodes(&nodes);
-                }
-                nodes.push(TplNode { kind: TPL_NODE_SET, text: name.slice(0, name.len()), expr: expr.slice(0, expr.len()), line: token.line, children: [], else_children: [] });
             } else if word == "include" || word == "extends" {
                 var name = "";
                 match tpl_parse_string_literal(&rest) {
@@ -945,13 +1058,13 @@ fn tpl_parse_nodes(p: &mut TplNodeParser, stop_words: &List<String>) -> List<Tpl
                 if word == "extends" {
                     kind = TPL_NODE_EXTENDS;
                 }
-                nodes.push(TplNode { kind: kind, text: name.slice(0, name.len()), expr: "", line: token.line, children: [], else_children: [] });
+                nodes.push(TplNode { kind: kind, text: name.slice(0, name.len()), expr: "", line: token.line, children: [], else_children: [], extra: "" });
             } else if word == "block" {
                 if !tpl_is_ident(&rest) {
                     p.error = "template: line " + tpl_int_to_string(token.line) + ": block needs a name";
                     return tpl_clone_nodes(&nodes);
                 }
-                var node = TplNode { kind: TPL_NODE_BLOCK, text: rest.slice(0, rest.len()), expr: "", line: token.line, children: [], else_children: [] };
+                var node = TplNode { kind: TPL_NODE_BLOCK, text: rest.slice(0, rest.len()), expr: "", line: token.line, children: [], else_children: [], extra: "" };
                 var stops: List<String> = ["endblock"];
                 node.children = tpl_parse_nodes(p, &stops);
                 if p.error.len() > 0 {
@@ -966,6 +1079,145 @@ fn tpl_parse_nodes(p: &mut TplNodeParser, stop_words: &List<String>) -> List<Tpl
                     return tpl_clone_nodes(&nodes);
                 }
                 nodes.push(node);
+            } else if word == "macro" {
+                var name_end = 0;
+                while name_end < rest.len() && (rest.byte_at(name_end) >= 65 && rest.byte_at(name_end) <= 90 || rest.byte_at(name_end) >= 97 && rest.byte_at(name_end) <= 122 || rest.byte_at(name_end) >= 48 && rest.byte_at(name_end) <= 57 || rest.byte_at(name_end) == 95) {
+                    name_end = name_end + 1;
+                }
+                let name = rest.slice(0, name_end);
+                let after_name = tpl_trim(&rest.slice(name.len(), rest.len()));
+                if !tpl_is_ident(&name) || after_name.len() < 2 || after_name.byte_at(0) != 40 || after_name.byte_at(after_name.len() - 1) != 41 {
+                    p.error = "template: line " + tpl_int_to_string(token.line) + ": malformed macro tag";
+                    return tpl_clone_nodes(&nodes);
+                }
+                var node = TplNode { kind: TPL_NODE_MACRO, text: name.slice(0, name.len()), expr: tpl_trim(&after_name.slice(1, after_name.len() - 1)), line: token.line, children: [], else_children: [], extra: "" };
+                var stops: List<String> = ["endmacro"];
+                node.children = tpl_parse_nodes(p, &stops);
+                if p.error.len() > 0 {
+                    return tpl_clone_nodes(&nodes);
+                }
+                if p.stop_word != "endmacro" {
+                    p.error = "template: line " + tpl_int_to_string(token.line) + ": macro without endmacro";
+                    return tpl_clone_nodes(&nodes);
+                }
+                nodes.push(node);
+            } else if word == "call" {
+                var caller_params = "";
+                var call_expr = rest.slice(0, rest.len());
+                if rest.len() > 0 && rest.byte_at(0) == 40 {
+                    var depth = 0;
+                    var scan = 0;
+                    var close_at = 0 - 1;
+                    while scan < rest.len() && close_at < 0 {
+                        if rest.byte_at(scan) == 40 {
+                            depth = depth + 1;
+                        }
+                        if rest.byte_at(scan) == 41 {
+                            depth = depth - 1;
+                            if depth == 0 {
+                                close_at = scan;
+                            }
+                        }
+                        scan = scan + 1;
+                    }
+                    if close_at < 0 {
+                        p.error = "template: line " + tpl_int_to_string(token.line) + ": malformed call tag";
+                        return tpl_clone_nodes(&nodes);
+                    }
+                    caller_params = tpl_trim(&rest.slice(1, close_at));
+                    call_expr = tpl_trim(&rest.slice(close_at + 1, rest.len()));
+                }
+                if call_expr.len() == 0 {
+                    p.error = "template: line " + tpl_int_to_string(token.line) + ": call without a macro";
+                    return tpl_clone_nodes(&nodes);
+                }
+                var node = TplNode { kind: TPL_NODE_CALL, text: caller_params, expr: call_expr, line: token.line, children: [], else_children: [], extra: "" };
+                var stops: List<String> = ["endcall"];
+                node.children = tpl_parse_nodes(p, &stops);
+                if p.error.len() > 0 {
+                    return tpl_clone_nodes(&nodes);
+                }
+                if p.stop_word != "endcall" {
+                    p.error = "template: line " + tpl_int_to_string(token.line) + ": call without endcall";
+                    return tpl_clone_nodes(&nodes);
+                }
+                nodes.push(node);
+            } else if word == "filter" {
+                if rest.len() == 0 {
+                    p.error = "template: line " + tpl_int_to_string(token.line) + ": filter without a name";
+                    return tpl_clone_nodes(&nodes);
+                }
+                var node = TplNode { kind: TPL_NODE_FILTER, text: "", expr: rest.slice(0, rest.len()), line: token.line, children: [], else_children: [], extra: "" };
+                var stops: List<String> = ["endfilter"];
+                node.children = tpl_parse_nodes(p, &stops);
+                if p.error.len() > 0 {
+                    return tpl_clone_nodes(&nodes);
+                }
+                if p.stop_word != "endfilter" {
+                    p.error = "template: line " + tpl_int_to_string(token.line) + ": filter without endfilter";
+                    return tpl_clone_nodes(&nodes);
+                }
+                nodes.push(node);
+            } else if word == "with" {
+                var node = TplNode { kind: TPL_NODE_WITH, text: "", expr: rest.slice(0, rest.len()), line: token.line, children: [], else_children: [], extra: "" };
+                var stops: List<String> = ["endwith"];
+                node.children = tpl_parse_nodes(p, &stops);
+                if p.error.len() > 0 {
+                    return tpl_clone_nodes(&nodes);
+                }
+                if p.stop_word != "endwith" {
+                    p.error = "template: line " + tpl_int_to_string(token.line) + ": with without endwith";
+                    return tpl_clone_nodes(&nodes);
+                }
+                nodes.push(node);
+            } else if word == "break" || word == "continue" {
+                var kind = TPL_NODE_BREAK;
+                if word == "continue" {
+                    kind = TPL_NODE_CONTINUE;
+                }
+                nodes.push(TplNode { kind: kind, text: "", expr: "", line: token.line, children: [], else_children: [], extra: "" });
+            } else if word == "import" || word == "from" {
+                var name = "";
+                var tail = "";
+                if rest.len() >= 2 && (rest.byte_at(0) == 34 || rest.byte_at(0) == 39) {
+                    var scan = 1;
+                    while scan < rest.len() && rest.byte_at(scan) != rest.byte_at(0) {
+                        scan = scan + 1;
+                    }
+                    if scan < rest.len() {
+                        match tpl_parse_string_literal(&rest.slice(0, scan + 1)) {
+                            Some(v) => {
+                                name = v;
+                            },
+                            None => {},
+                        };
+                        tail = tpl_trim(&rest.slice(scan + 1, rest.len()));
+                    }
+                }
+                if name.len() == 0 {
+                    p.error = "template: line " + tpl_int_to_string(token.line) + ": " + word + " needs a quoted template name";
+                    return tpl_clone_nodes(&nodes);
+                }
+                var with_context = "";
+                if tail.len() > 13 && tail.slice(tail.len() - 13, tail.len()) == " with context" {
+                    with_context = "with";
+                    tail = tpl_trim(&tail.slice(0, tail.len() - 13));
+                } else if tail.len() > 16 && tail.slice(tail.len() - 16, tail.len()) == " without context" {
+                    tail = tpl_trim(&tail.slice(0, tail.len() - 16));
+                }
+                if word == "import" {
+                    if tpl_tag_word(&tail) != "as" || !tpl_is_ident(&tpl_tag_rest(&tail)) {
+                        p.error = "template: line " + tpl_int_to_string(token.line) + ": malformed import tag";
+                        return tpl_clone_nodes(&nodes);
+                    }
+                    nodes.push(TplNode { kind: TPL_NODE_IMPORT, text: name.slice(0, name.len()), expr: tpl_tag_rest(&tail), line: token.line, children: [], else_children: [], extra: with_context });
+                } else {
+                    if tpl_tag_word(&tail) != "import" || tpl_tag_rest(&tail).len() == 0 {
+                        p.error = "template: line " + tpl_int_to_string(token.line) + ": malformed from tag";
+                        return tpl_clone_nodes(&nodes);
+                    }
+                    nodes.push(TplNode { kind: TPL_NODE_FROM, text: name.slice(0, name.len()), expr: tpl_tag_rest(&tail), line: token.line, children: [], else_children: [], extra: with_context });
+                }
             } else {
                 p.error = "template: line " + tpl_int_to_string(token.line) + ": unknown tag '" + word + "'";
                 return tpl_clone_nodes(&nodes);
@@ -1033,6 +1285,15 @@ struct TplBlockChain {
     levels: List<TplBlockLevel>,
 }
 
+struct TplMacro {
+    id: String,
+    name: String,
+    params: List<String>,
+    defaults: List<String>,
+    body: List<TplNode>,
+    frames: List<TplValue>,
+}
+
 struct TplRenderCtx {
     templates: List<TplFile>,
     autoescape: Bool,
@@ -1042,6 +1303,14 @@ struct TplRenderCtx {
     block_chains: List<TplBlockChain>,
     current_block: String,
     current_level: Int,
+    macros: List<TplMacro>,
+    macro_counter: Int,
+    loop_signal: Int,
+    loop_depth: Int,
+    changed_keys: List<String>,
+    changed_vals: List<String>,
+    trim_blocks: Bool,
+    lstrip_blocks: Bool,
 }
 
 struct TplExprParser {
@@ -1050,6 +1319,7 @@ struct TplExprParser {
     line: Int,
     eval: Bool,
     depth: Int,
+    suppress_filter: Bool,
 }
 
 fn tpl_expr_error(ctx: &mut TplRenderCtx, p: &TplExprParser, message: String) -> Unit {
@@ -1301,7 +1571,369 @@ fn tpl_urlencode(s: &String) -> String {
     return tpl_join_pieces(&pieces);
 }
 
-fn tpl_apply_filter(ctx: &mut TplRenderCtx, p: &TplExprParser, value: &TplValue, name: &String, args: &List<TplValue>) -> TplValue {
+fn tpl_filter_arg(args: &List<TplValue>, arg_names: &List<String>, pos: Int, name: &String) -> Int {
+    var i = 0;
+    while i < arg_names.len() {
+        if arg_names[i] == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    if pos < args.len() && arg_names[pos].len() == 0 {
+        return pos;
+    }
+    return 0 - 1;
+}
+
+// Dotted attribute path ("a.b.0") on a value; undefined when absent.
+fn tpl_attr_path(value: &TplValue, path: &String) -> TplValue {
+    var current = tpl_clone(value);
+    var start = 0;
+    var i = 0;
+    while i <= path.len() {
+        if i == path.len() || path.byte_at(i) == 46 {
+            let part = path.slice(start, i);
+            if current.kind == TPL_MAP || current.kind == TPL_NAMESPACE {
+                let at = tpl_map_index(&current, &part);
+                if at < 0 {
+                    return tpl_undefined(&part);
+                }
+                current = tpl_clone(&current.items[at]);
+            } else if current.kind == TPL_LIST {
+                var index = 0;
+                var numeric = part.len() > 0;
+                var j = 0;
+                while j < part.len() {
+                    let b = part.byte_at(j);
+                    if b < 48 || b > 57 {
+                        numeric = false;
+                    } else {
+                        index = index * 10 + (b - 48);
+                    }
+                    j = j + 1;
+                }
+                if !numeric || index >= current.items.len() {
+                    return tpl_undefined(&part);
+                }
+                current = tpl_clone(&current.items[index]);
+            } else {
+                return tpl_undefined(&part);
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return current;
+}
+
+fn tpl_compare_values(a: &TplValue, b: &TplValue, case_sensitive: Bool) -> Int {
+    if tpl_is_number(a) && tpl_is_number(b) {
+        let af = tpl_as_float(a);
+        let bf = tpl_as_float(b);
+        if af < bf {
+            return 0 - 1;
+        }
+        if af > bf {
+            return 1;
+        }
+        return 0;
+    }
+    var a_text = "";
+    var b_text = "";
+    if a.kind == TPL_STRING {
+        a_text = a.s.slice(0, a.s.len());
+    } else if a.kind == TPL_BOOL {
+        if a.b {
+            a_text = "true";
+        } else {
+            a_text = "false";
+        }
+    } else if a.kind == TPL_NULL || a.kind == TPL_UNDEFINED {
+        a_text = "";
+    } else {
+        a_text = tpl_kind_name(a.kind);
+    }
+    if b.kind == TPL_STRING {
+        b_text = b.s.slice(0, b.s.len());
+    } else if b.kind == TPL_BOOL {
+        if b.b {
+            b_text = "true";
+        } else {
+            b_text = "false";
+        }
+    } else if b.kind == TPL_NULL || b.kind == TPL_UNDEFINED {
+        b_text = "";
+    } else {
+        b_text = tpl_kind_name(b.kind);
+    }
+    if !case_sensitive {
+        a_text = tpl_case_map(&a_text, 1);
+        b_text = tpl_case_map(&b_text, 1);
+    }
+    if a_text < b_text {
+        return 0 - 1;
+    }
+    if a_text > b_text {
+        return 1;
+    }
+    return 0;
+}
+
+fn tpl_sorted_items(items: &List<TplValue>, attribute: &String, reverse: Bool, case_sensitive: Bool) -> List<TplValue> {
+    var out: List<TplValue> = [];
+    var i = 0;
+    while i < items.len() {
+        out.push(tpl_clone(&items[i]));
+        i = i + 1;
+    }
+    var a = 1;
+    while a < out.len() {
+        var b = a;
+        var moving = true;
+        while b > 0 && moving {
+            var left = tpl_clone(&out[b - 1]);
+            var right = tpl_clone(&out[b]);
+            if attribute.len() > 0 {
+                left = tpl_attr_path(&left, attribute);
+                right = tpl_attr_path(&right, attribute);
+            }
+            var cmp = tpl_compare_values(&left, &right, case_sensitive);
+            if reverse {
+                cmp = 0 - cmp;
+            }
+            if cmp > 0 {
+                let tmp = tpl_clone(&out[b - 1]);
+                out[b - 1] = tpl_clone(&out[b]);
+                out[b] = tmp;
+                b = b - 1;
+            } else {
+                moving = false;
+            }
+        }
+        a = a + 1;
+    }
+    return out;
+}
+
+fn tpl_json_escape(s: &String) -> String {
+    var pieces: List<String> = [];
+    pieces.push("\"");
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 34 {
+            pieces.push("\\\"");
+        } else if b == 92 {
+            pieces.push("\\\\");
+        } else if b == 10 {
+            pieces.push("\\n");
+        } else if b == 13 {
+            pieces.push("\\r");
+        } else if b == 9 {
+            pieces.push("\\t");
+        } else if b < 32 {
+            let hex = "0123456789abcdef";
+            pieces.push("\\u00" + hex.slice(b / 16, b / 16 + 1) + hex.slice(b % 16, b % 16 + 1));
+        } else {
+            pieces.push(s.slice(i, i + 1));
+        }
+        i = i + 1;
+    }
+    pieces.push("\"");
+    return tpl_join_pieces(&pieces);
+}
+
+fn tpl_to_json(value: &TplValue, indent: Int, level: Int) -> String {
+    if value.kind == TPL_NULL || value.kind == TPL_UNDEFINED {
+        return "null";
+    }
+    if value.kind == TPL_BOOL {
+        if value.b {
+            return "true";
+        }
+        return "false";
+    }
+    if value.kind == TPL_INT {
+        return tpl_int_to_string(value.i);
+    }
+    if value.kind == TPL_FLOAT {
+        return tpl_float_to_string(value.f);
+    }
+    if value.kind == TPL_STRING {
+        return tpl_json_escape(&value.s);
+    }
+    var pad = "";
+    var inner_pad = "";
+    var newline = "";
+    var colon = ": ";
+    if indent > 0 {
+        newline = "\n";
+        colon = ": ";
+        var i = 0;
+        while i < indent * level {
+            pad = pad + " ";
+            i = i + 1;
+        }
+        i = 0;
+        while i < indent * (level + 1) {
+            inner_pad = inner_pad + " ";
+            i = i + 1;
+        }
+    }
+    if value.kind == TPL_LIST {
+        if value.items.len() == 0 {
+            return "[]";
+        }
+        var pieces: List<String> = [];
+        pieces.push("[" + newline);
+        var i = 0;
+        while i < value.items.len() {
+            if i > 0 {
+                if indent > 0 {
+                    pieces.push("," + newline);
+                } else {
+                    pieces.push(", ");
+                }
+            }
+            pieces.push(inner_pad + tpl_to_json(&value.items[i], indent, level + 1));
+            i = i + 1;
+        }
+        pieces.push(newline + pad + "]");
+        return tpl_join_pieces(&pieces);
+    }
+    if value.kind == TPL_MAP || value.kind == TPL_NAMESPACE {
+        if value.keys.len() == 0 {
+            return "{}";
+        }
+        var pieces: List<String> = [];
+        pieces.push("{" + newline);
+        var i = 0;
+        while i < value.keys.len() {
+            if i > 0 {
+                if indent > 0 {
+                    pieces.push("," + newline);
+                } else {
+                    pieces.push(", ");
+                }
+            }
+            pieces.push(inner_pad + tpl_json_escape(&value.keys[i]) + colon + tpl_to_json(&value.items[i], indent, level + 1));
+            i = i + 1;
+        }
+        pieces.push(newline + pad + "}");
+        return tpl_join_pieces(&pieces);
+    }
+    return "null";
+}
+
+fn tpl_split_words(text: &String) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < text.len() {
+        while i < text.len() && (text.byte_at(i) == 32 || text.byte_at(i) == 9 || text.byte_at(i) == 10 || text.byte_at(i) == 13) {
+            i = i + 1;
+        }
+        let start = i;
+        while i < text.len() && text.byte_at(i) != 32 && text.byte_at(i) != 9 && text.byte_at(i) != 10 && text.byte_at(i) != 13 {
+            i = i + 1;
+        }
+        if i > start {
+            out.push(text.slice(start, i));
+        }
+    }
+    return out;
+}
+
+fn tpl_apply_test(ctx: &mut TplRenderCtx, p: &TplExprParser, value: &TplValue, test: &String, args: &List<TplValue>) -> Bool {
+    if test == "defined" {
+        return value.kind != TPL_UNDEFINED;
+    }
+    if test == "undefined" {
+        return value.kind == TPL_UNDEFINED;
+    }
+    if test == "none" {
+        return value.kind == TPL_NULL;
+    }
+    if test == "string" {
+        return value.kind == TPL_STRING;
+    }
+    if test == "number" {
+        return tpl_is_number(value);
+    }
+    if test == "boolean" {
+        return value.kind == TPL_BOOL;
+    }
+    if test == "list" || test == "sequence" {
+        return value.kind == TPL_LIST || test == "sequence" && value.kind == TPL_STRING;
+    }
+    if test == "mapping" {
+        return value.kind == TPL_MAP || value.kind == TPL_NAMESPACE;
+    }
+    if test == "iterable" {
+        return value.kind == TPL_LIST || value.kind == TPL_MAP || value.kind == TPL_NAMESPACE || value.kind == TPL_STRING;
+    }
+    if test == "odd" || test == "even" {
+        if !tpl_is_number(value) {
+            tpl_expr_error(ctx, p, test + " needs a number");
+            return false;
+        }
+        let n = toInt(tpl_as_float(value));
+        if test == "odd" {
+            return n % 2 != 0;
+        }
+        return n % 2 == 0;
+    }
+    if test == "divisibleby" {
+        if args.len() < 1 || !tpl_is_number(value) || !tpl_is_number(&args[0]) || tpl_as_float(&args[0]) == 0.0 {
+            tpl_expr_error(ctx, p, "divisibleby needs a non-zero number");
+            return false;
+        }
+        return toInt(tpl_as_float(value)) % toInt(tpl_as_float(&args[0])) == 0;
+    }
+    if test == "eq" || test == "equalto" || test == "==" {
+        return args.len() > 0 && tpl_equals(value, &args[0]);
+    }
+    if test == "ne" || test == "!=" {
+        return args.len() > 0 && !tpl_equals(value, &args[0]);
+    }
+    if test == "lt" || test == "lessthan" || test == "<" {
+        return args.len() > 0 && tpl_compare_values(value, &args[0], true) < 0;
+    }
+    if test == "le" || test == "<=" {
+        return args.len() > 0 && tpl_compare_values(value, &args[0], true) <= 0;
+    }
+    if test == "gt" || test == "greaterthan" || test == ">" {
+        return args.len() > 0 && tpl_compare_values(value, &args[0], true) > 0;
+    }
+    if test == "ge" || test == ">=" {
+        return args.len() > 0 && tpl_compare_values(value, &args[0], true) >= 0;
+    }
+    if test == "in" {
+        if args.len() == 0 {
+            return false;
+        }
+        let result = tpl_compare(ctx, p, &"in", value, &args[0]);
+        return tpl_truthy(&result);
+    }
+    if test == "lower" || test == "upper" {
+        if value.kind != TPL_STRING {
+            return false;
+        }
+        if test == "lower" {
+            return value.s == tpl_case_map(&value.s, 1) && value.s != tpl_case_map(&value.s, 0);
+        }
+        return value.s == tpl_case_map(&value.s, 0) && value.s != tpl_case_map(&value.s, 1);
+    }
+    if test == "sameas" {
+        return args.len() > 0 && value.kind == args[0].kind && tpl_equals(value, &args[0]);
+    }
+    if test == "escaped" {
+        return value.safe;
+    }
+    tpl_expr_error(ctx, p, "unknown test '" + test + "'");
+    return false;
+}
+
+fn tpl_apply_filter(ctx: &mut TplRenderCtx, p: &TplExprParser, value: &TplValue, name: &String, args: &List<TplValue>, arg_names: &List<String>) -> TplValue {
     if name == "safe" {
         var out = tpl_string(&tpl_stringify(ctx, p, value));
         out.safe = true;
@@ -1370,7 +2002,12 @@ fn tpl_apply_filter(ctx: &mut TplRenderCtx, p: &TplExprParser, value: &TplValue,
             if i > 0 && sep.len() > 0 {
                 pieces.push(sep.slice(0, sep.len()));
             }
-            pieces.push(tpl_stringify(ctx, p, &value.items[i]));
+            var item = tpl_clone(&value.items[i]);
+            let attr_at = tpl_filter_arg(args, arg_names, 1, &"attribute");
+            if attr_at >= 0 && args[attr_at].kind == TPL_STRING {
+                item = tpl_attr_path(&item, &args[attr_at].s);
+            }
+            pieces.push(tpl_stringify(ctx, p, &item));
             i = i + 1;
         }
         return tpl_string(&tpl_join_pieces(&pieces));
@@ -1406,7 +2043,7 @@ fn tpl_apply_filter(ctx: &mut TplRenderCtx, p: &TplExprParser, value: &TplValue,
                 out.items.push(tpl_clone(&value.items[i]));
                 i = i - 1;
             }
-            return out;
+            return tpl_clone(&out);
         }
         if value.kind == TPL_STRING {
             let chars = tpl_string_chars(&value.s);
@@ -1432,11 +2069,17 @@ fn tpl_apply_filter(ctx: &mut TplRenderCtx, p: &TplExprParser, value: &TplValue,
         if from.len() == 0 {
             return tpl_string(&text);
         }
+        var max_count = 0 - 1;
+        if args.len() > 2 && tpl_is_number(&args[2]) {
+            max_count = toInt(tpl_as_float(&args[2]));
+        }
+        var replaced = 0;
         var pieces: List<String> = [];
         var i = 0;
         var run_start = 0;
         while i + from.len() <= text.len() {
-            if text.slice(i, i + from.len()) == from {
+            if text.slice(i, i + from.len()) == from && (max_count < 0 || replaced < max_count) {
+                replaced = replaced + 1;
                 if i > run_start {
                     pieces.push(text.slice(run_start, i));
                 }
@@ -1464,20 +2107,46 @@ fn tpl_apply_filter(ctx: &mut TplRenderCtx, p: &TplExprParser, value: &TplValue,
             limit = toInt(args[0].f);
         }
         var ending = "...";
-        if args.len() > 1 {
+        var killwords = false;
+        var leeway = 5;
+        if args.len() > 1 && args[1].kind == TPL_STRING {
             ending = tpl_stringify(ctx, p, &args[1]);
+        }
+        if args.len() > 1 && args[1].kind == TPL_BOOL {
+            killwords = args[1].b;
+        }
+        if args.len() > 2 {
+            ending = tpl_stringify(ctx, p, &args[2]);
+        }
+        if args.len() > 3 && tpl_is_number(&args[3]) {
+            leeway = toInt(tpl_as_float(&args[3]));
         }
         let text = tpl_stringify(ctx, p, value);
         let chars = tpl_string_chars(&text);
-        if limit < ending.len() {
-            limit = ending.len();
+        let ending_chars = tpl_string_chars(&ending).len();
+        if limit < ending_chars {
+            limit = ending_chars;
         }
-        if chars.len() <= limit {
+        if chars.len() <= limit + leeway {
             return tpl_string(&text);
+        }
+        var cut = limit - ending_chars;
+        if !killwords {
+            var last_space = 0 - 1;
+            var si = 0;
+            while si < cut && si < chars.len() {
+                if chars[si] == " " {
+                    last_space = si;
+                }
+                si = si + 1;
+            }
+            if last_space > 0 {
+                cut = last_space;
+            }
         }
         var pieces: List<String> = [];
         var i = 0;
-        while i < limit - ending.len() && i < chars.len() {
+        while i < cut && i < chars.len() {
             pieces.push(chars[i].slice(0, chars[i].len()));
             i = i + 1;
         }
@@ -1555,6 +2224,755 @@ fn tpl_apply_filter(ctx: &mut TplRenderCtx, p: &TplExprParser, value: &TplValue,
         tpl_expr_error(ctx, p, "list of a " + tpl_kind_name(value.kind));
         return tpl_null();
     }
+    if name == "forceescape" {
+        var out = tpl_string(&tpl_escape_html(&tpl_stringify(ctx, p, value)));
+        out.safe = true;
+        return tpl_clone(&out);
+    }
+    if name == "abs" {
+        if value.kind == TPL_INT {
+            if value.i < 0 {
+                return tpl_int(0 - value.i);
+            }
+            return tpl_clone(value);
+        }
+        if value.kind == TPL_FLOAT {
+            if value.f < 0.0 {
+                return tpl_float(0.0 - value.f);
+            }
+            return tpl_clone(value);
+        }
+        tpl_expr_error(ctx, p, "abs needs a number");
+        return tpl_null();
+    }
+    if name == "round" {
+        if !tpl_is_number(value) {
+            tpl_expr_error(ctx, p, "round needs a number");
+            return tpl_null();
+        }
+        var precision = 0;
+        let precision_at = tpl_filter_arg(args, arg_names, 0, &"precision");
+        if precision_at >= 0 && tpl_is_number(&args[precision_at]) {
+            precision = toInt(tpl_as_float(&args[precision_at]));
+        }
+        var method = "common";
+        let method_at = tpl_filter_arg(args, arg_names, 1, &"method");
+        if method_at >= 0 {
+            method = tpl_stringify(ctx, p, &args[method_at]);
+        }
+        var factor: Float = 1.0;
+        var fi = 0;
+        while fi < precision {
+            factor = factor * 10.0;
+            fi = fi + 1;
+        }
+        while fi > precision {
+            factor = factor / 10.0;
+            fi = fi - 1;
+        }
+        let scaled = tpl_as_float(value) * factor;
+        var rounded = toInt(scaled);
+        if method == "floor" {
+            if toFloat(rounded) > scaled {
+                rounded = rounded - 1;
+            }
+        } else if method == "ceil" {
+            if toFloat(rounded) < scaled {
+                rounded = rounded + 1;
+            }
+        } else {
+            var frac = scaled - toFloat(rounded);
+            if scaled < 0.0 {
+                frac = toFloat(rounded) - scaled;
+                if frac > 0.5 {
+                    rounded = rounded - 1;
+                }
+            } else if frac >= 0.5 {
+                rounded = rounded + 1;
+            }
+        }
+        return tpl_float(toFloat(rounded) / factor);
+    }
+    if name == "wordcount" {
+        return tpl_int(tpl_split_words(&tpl_stringify(ctx, p, value)).len());
+    }
+    if name == "center" {
+        var width = 80;
+        let width_at = tpl_filter_arg(args, arg_names, 0, &"width");
+        if width_at >= 0 && tpl_is_number(&args[width_at]) {
+            width = toInt(tpl_as_float(&args[width_at]));
+        }
+        let text = tpl_stringify(ctx, p, value);
+        let chars = tpl_string_chars(&text).len();
+        if chars >= width {
+            return tpl_string(&text);
+        }
+        let left = (width - chars) / 2;
+        var pad = "";
+        var i = 0;
+        while i < left {
+            pad = pad + " ";
+            i = i + 1;
+        }
+        var right_pad = "";
+        i = 0;
+        while i < width - chars - left {
+            right_pad = right_pad + " ";
+            i = i + 1;
+        }
+        return tpl_string(&(pad + text + right_pad));
+    }
+    if name == "indent" {
+        var width_text = "    ";
+        let width_at = tpl_filter_arg(args, arg_names, 0, &"width");
+        if width_at >= 0 {
+            if tpl_is_number(&args[width_at]) {
+                width_text = "";
+                var i = 0;
+                while i < toInt(tpl_as_float(&args[width_at])) {
+                    width_text = width_text + " ";
+                    i = i + 1;
+                }
+            } else {
+                width_text = tpl_stringify(ctx, p, &args[width_at]);
+            }
+        }
+        var first = false;
+        let first_at = tpl_filter_arg(args, arg_names, 1, &"first");
+        if first_at >= 0 {
+            first = tpl_truthy(&args[first_at]);
+        }
+        var blank = false;
+        let blank_at = tpl_filter_arg(args, arg_names, 2, &"blank");
+        if blank_at >= 0 {
+            blank = tpl_truthy(&args[blank_at]);
+        }
+        let text = tpl_stringify(ctx, p, value);
+        var pieces: List<String> = [];
+        var start = 0;
+        var line_no = 0;
+        var i = 0;
+        while i <= text.len() {
+            if i == text.len() || text.byte_at(i) == 10 {
+                let line = text.slice(start, i);
+                if line_no > 0 {
+                    pieces.push("\n");
+                }
+                if (line_no > 0 || first) && (line.len() > 0 || blank) {
+                    pieces.push(width_text.slice(0, width_text.len()));
+                }
+                pieces.push(line);
+                start = i + 1;
+                line_no = line_no + 1;
+            }
+            i = i + 1;
+        }
+        return tpl_string(&tpl_join_pieces(&pieces));
+    }
+    if name == "wordwrap" {
+        var width = 79;
+        let width_at = tpl_filter_arg(args, arg_names, 0, &"width");
+        if width_at >= 0 && tpl_is_number(&args[width_at]) {
+            width = toInt(tpl_as_float(&args[width_at]));
+        }
+        if width < 1 {
+            width = 1;
+        }
+        var wrap_string = "\n";
+        let wrap_at = tpl_filter_arg(args, arg_names, 2, &"wrapstring");
+        if wrap_at >= 0 {
+            wrap_string = tpl_stringify(ctx, p, &args[wrap_at]);
+        }
+        let words = tpl_split_words(&tpl_stringify(ctx, p, value));
+        var pieces: List<String> = [];
+        var line_len = 0;
+        var i = 0;
+        while i < words.len() {
+            let word_len = tpl_string_chars(&words[i]).len();
+            if line_len > 0 && line_len + 1 + word_len > width {
+                pieces.push(wrap_string.slice(0, wrap_string.len()));
+                line_len = 0;
+            }
+            if line_len > 0 {
+                pieces.push(" ");
+                line_len = line_len + 1;
+            }
+            pieces.push(words[i].slice(0, words[i].len()));
+            line_len = line_len + word_len;
+            i = i + 1;
+        }
+        return tpl_string(&tpl_join_pieces(&pieces));
+    }
+    if name == "striptags" {
+        let text = tpl_stringify(ctx, p, value);
+        var pieces: List<String> = [];
+        var i = 0;
+        var run_start = 0;
+        while i < text.len() {
+            if text.byte_at(i) == 60 {
+                var j = i + 1;
+                while j < text.len() && text.byte_at(j) != 62 {
+                    j = j + 1;
+                }
+                if j < text.len() {
+                    if i > run_start {
+                        pieces.push(text.slice(run_start, i));
+                    }
+                    pieces.push(" ");
+                    i = j + 1;
+                    run_start = i;
+                } else {
+                    i = i + 1;
+                }
+            } else {
+                i = i + 1;
+            }
+        }
+        if text.len() > run_start {
+            pieces.push(text.slice(run_start, text.len()));
+        }
+        let joined = tpl_join_pieces(&pieces);
+        let words = tpl_split_words(&joined);
+        var out = "";
+        var wi = 0;
+        while wi < words.len() {
+            if wi > 0 {
+                out = out + " ";
+            }
+            out = out + words[wi];
+            wi = wi + 1;
+        }
+        return tpl_string(&out);
+    }
+    if name == "tojson" {
+        var indent = 0;
+        let indent_at = tpl_filter_arg(args, arg_names, 0, &"indent");
+        if indent_at >= 0 && tpl_is_number(&args[indent_at]) {
+            indent = toInt(tpl_as_float(&args[indent_at]));
+        }
+        var out = tpl_string(&tpl_to_json(value, indent, 0));
+        out.safe = true;
+        return tpl_clone(&out);
+    }
+    if name == "filesizeformat" {
+        if !tpl_is_number(value) {
+            tpl_expr_error(ctx, p, "filesizeformat needs a number");
+            return tpl_null();
+        }
+        var binary = false;
+        let binary_at = tpl_filter_arg(args, arg_names, 0, &"binary");
+        if binary_at >= 0 {
+            binary = tpl_truthy(&args[binary_at]);
+        }
+        var size = tpl_as_float(value);
+        var base: Float = 1000.0;
+        var units: List<String> = ["Bytes", "kB", "MB", "GB", "TB", "PB", "EB", "ZB", "YB"];
+        if binary {
+            base = 1024.0;
+            units = ["Bytes", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB", "ZiB", "YiB"];
+        }
+        if size == 1.0 {
+            return tpl_string(&"1 Byte");
+        }
+        if size < base {
+            return tpl_string(&(tpl_int_to_string(toInt(size)) + " Bytes"));
+        }
+        var unit = 0;
+        while size >= base && unit < units.len() - 1 {
+            size = size / base;
+            unit = unit + 1;
+        }
+        var scaled = toInt(size * 10.0 + 0.5);
+        let text = tpl_int_to_string(scaled / 10) + "." + tpl_int_to_string(scaled % 10) + " " + units[unit];
+        return tpl_string(&text);
+    }
+    if name == "format" {
+        let text = tpl_stringify(ctx, p, value);
+        var pieces: List<String> = [];
+        var arg_at = 0;
+        var i = 0;
+        var run_start = 0;
+        while i < text.len() {
+            if text.byte_at(i) == 37 && i + 1 < text.len() {
+                let spec = text.byte_at(i + 1);
+                if spec == 37 {
+                    if i > run_start {
+                        pieces.push(text.slice(run_start, i));
+                    }
+                    pieces.push("%");
+                    i = i + 2;
+                    run_start = i;
+                } else if spec == 115 || spec == 100 || spec == 102 {
+                    if i > run_start {
+                        pieces.push(text.slice(run_start, i));
+                    }
+                    if arg_at < args.len() {
+                        if spec == 100 && tpl_is_number(&args[arg_at]) {
+                            pieces.push(tpl_int_to_string(toInt(tpl_as_float(&args[arg_at]))));
+                        } else {
+                            pieces.push(tpl_stringify(ctx, p, &args[arg_at]));
+                        }
+                        arg_at = arg_at + 1;
+                    }
+                    i = i + 2;
+                    run_start = i;
+                } else {
+                    i = i + 1;
+                }
+            } else {
+                i = i + 1;
+            }
+        }
+        if text.len() > run_start {
+            pieces.push(text.slice(run_start, text.len()));
+        }
+        return tpl_string(&tpl_join_pieces(&pieces));
+    }
+    if name == "xmlattr" {
+        if value.kind != TPL_MAP && value.kind != TPL_NAMESPACE {
+            tpl_expr_error(ctx, p, "xmlattr needs a mapping");
+            return tpl_null();
+        }
+        var autospace = true;
+        let autospace_at = tpl_filter_arg(args, arg_names, 0, &"autospace");
+        if autospace_at >= 0 {
+            autospace = tpl_truthy(&args[autospace_at]);
+        }
+        var pieces: List<String> = [];
+        var i = 0;
+        while i < value.keys.len() {
+            let item = tpl_clone(&value.items[i]);
+            if item.kind != TPL_NULL && item.kind != TPL_UNDEFINED && !(item.kind == TPL_BOOL && !item.b) {
+                if autospace || pieces.len() > 0 {
+                    pieces.push(" ");
+                }
+                if item.kind == TPL_BOOL && item.b {
+                    pieces.push(value.keys[i].slice(0, value.keys[i].len()));
+                } else {
+                    pieces.push(value.keys[i].slice(0, value.keys[i].len()) + "=\"" + tpl_escape_html(&tpl_stringify(ctx, p, &item)) + "\"");
+                }
+            }
+            i = i + 1;
+        }
+        var out = tpl_string(&tpl_join_pieces(&pieces));
+        out.safe = true;
+        return tpl_clone(&out);
+    }
+    if name == "attr" {
+        let name_at = tpl_filter_arg(args, arg_names, 0, &"name");
+        if name_at < 0 {
+            tpl_expr_error(ctx, p, "attr needs a name");
+            return tpl_null();
+        }
+        return tpl_attr_path(value, &tpl_stringify(ctx, p, &args[name_at]));
+    }
+    if name == "items" {
+        if value.kind != TPL_MAP && value.kind != TPL_NAMESPACE {
+            tpl_expr_error(ctx, p, "items needs a mapping");
+            return tpl_null();
+        }
+        var out = tpl_list();
+        var i = 0;
+        while i < value.keys.len() {
+            var pair = tpl_list();
+            pair.items.push(tpl_string(&value.keys[i]));
+            pair.items.push(tpl_clone(&value.items[i]));
+            out.items.push(pair);
+            i = i + 1;
+        }
+        return tpl_clone(&out);
+    }
+    if name == "dictsort" {
+        if value.kind != TPL_MAP && value.kind != TPL_NAMESPACE {
+            tpl_expr_error(ctx, p, "dictsort needs a mapping");
+            return tpl_null();
+        }
+        var case_sensitive = false;
+        let cs_at = tpl_filter_arg(args, arg_names, 0, &"case_sensitive");
+        if cs_at >= 0 {
+            case_sensitive = tpl_truthy(&args[cs_at]);
+        }
+        var by = "key";
+        let by_at = tpl_filter_arg(args, arg_names, 1, &"by");
+        if by_at >= 0 {
+            by = tpl_stringify(ctx, p, &args[by_at]);
+        }
+        var reverse = false;
+        let reverse_at = tpl_filter_arg(args, arg_names, 2, &"reverse");
+        if reverse_at >= 0 {
+            reverse = tpl_truthy(&args[reverse_at]);
+        }
+        var pairs = tpl_list();
+        var i = 0;
+        while i < value.keys.len() {
+            var pair = tpl_list();
+            pair.items.push(tpl_string(&value.keys[i]));
+            pair.items.push(tpl_clone(&value.items[i]));
+            pairs.items.push(pair);
+            i = i + 1;
+        }
+        var attribute = "0";
+        if by == "value" {
+            attribute = "1";
+        }
+        var out = tpl_list();
+        let sorted = tpl_sorted_items(&pairs.items, &attribute, reverse, case_sensitive);
+        var j = 0;
+        while j < sorted.len() {
+            out.items.push(tpl_clone(&sorted[j]));
+            j = j + 1;
+        }
+        return tpl_clone(&out);
+    }
+    if name == "sort" || name == "unique" {
+        if value.kind != TPL_LIST {
+            tpl_expr_error(ctx, p, name + " needs a list");
+            return tpl_null();
+        }
+        var attribute = "";
+        var case_sensitive = false;
+        var reverse = false;
+        if name == "sort" {
+            let reverse_at = tpl_filter_arg(args, arg_names, 0, &"reverse");
+            if reverse_at >= 0 {
+                reverse = tpl_truthy(&args[reverse_at]);
+            }
+            let cs_at = tpl_filter_arg(args, arg_names, 1, &"case_sensitive");
+            if cs_at >= 0 {
+                case_sensitive = tpl_truthy(&args[cs_at]);
+            }
+            let attr_at = tpl_filter_arg(args, arg_names, 2, &"attribute");
+            if attr_at >= 0 && args[attr_at].kind == TPL_STRING {
+                attribute = args[attr_at].s.slice(0, args[attr_at].s.len());
+            }
+            var out = tpl_list();
+            let sorted = tpl_sorted_items(&value.items, &attribute, reverse, case_sensitive);
+            var i = 0;
+            while i < sorted.len() {
+                out.items.push(tpl_clone(&sorted[i]));
+                i = i + 1;
+            }
+            return tpl_clone(&out);
+        }
+        let cs_at = tpl_filter_arg(args, arg_names, 0, &"case_sensitive");
+        if cs_at >= 0 {
+            case_sensitive = tpl_truthy(&args[cs_at]);
+        }
+        let attr_at = tpl_filter_arg(args, arg_names, 1, &"attribute");
+        if attr_at >= 0 && args[attr_at].kind == TPL_STRING {
+            attribute = args[attr_at].s.slice(0, args[attr_at].s.len());
+        }
+        var out = tpl_list();
+        var seen: List<TplValue> = [];
+        var i = 0;
+        while i < value.items.len() {
+            var key = tpl_clone(&value.items[i]);
+            if attribute.len() > 0 {
+                key = tpl_attr_path(&key, &attribute);
+            }
+            var duplicate = false;
+            var j = 0;
+            while j < seen.len() {
+                if tpl_compare_values(&seen[j], &key, case_sensitive) == 0 && tpl_equals(&seen[j], &key) || tpl_compare_values(&seen[j], &key, case_sensitive) == 0 && seen[j].kind == TPL_STRING && key.kind == TPL_STRING {
+                    duplicate = true;
+                }
+                j = j + 1;
+            }
+            if !duplicate {
+                seen.push(key);
+                out.items.push(tpl_clone(&value.items[i]));
+            }
+            i = i + 1;
+        }
+        return tpl_clone(&out);
+    }
+    if name == "groupby" {
+        if value.kind != TPL_LIST {
+            tpl_expr_error(ctx, p, "groupby needs a list");
+            return tpl_null();
+        }
+        let attr_at = tpl_filter_arg(args, arg_names, 0, &"attribute");
+        if attr_at < 0 || args[attr_at].kind != TPL_STRING {
+            tpl_expr_error(ctx, p, "groupby needs an attribute");
+            return tpl_null();
+        }
+        let attribute = args[attr_at].s.slice(0, args[attr_at].s.len());
+        var case_sensitive = false;
+        let cs_at = tpl_filter_arg(args, arg_names, 2, &"case_sensitive");
+        if cs_at >= 0 {
+            case_sensitive = tpl_truthy(&args[cs_at]);
+        }
+        let sorted = tpl_sorted_items(&value.items, &attribute, false, case_sensitive);
+        var out = tpl_list();
+        var i = 0;
+        while i < sorted.len() {
+            let grouper = tpl_attr_path(&sorted[i], &attribute);
+            var group = tpl_map();
+            tpl_map_put(&mut group, &"grouper", tpl_clone(&grouper));
+            var members = tpl_list();
+            while i < sorted.len() && tpl_equals(&tpl_attr_path(&sorted[i], &attribute), &grouper) {
+                members.items.push(tpl_clone(&sorted[i]));
+                i = i + 1;
+            }
+            tpl_map_put(&mut group, &"list", members);
+            out.items.push(group);
+        }
+        return tpl_clone(&out);
+    }
+    if name == "map" || name == "select" || name == "reject" || name == "selectattr" || name == "rejectattr" {
+        if value.kind != TPL_LIST {
+            tpl_expr_error(ctx, p, name + " needs a list");
+            return tpl_null();
+        }
+        var out = tpl_list();
+        if name == "map" {
+            var attr_at = 0 - 1;
+            var name_i = 0;
+            while name_i < arg_names.len() {
+                if arg_names[name_i] == "attribute" {
+                    attr_at = name_i;
+                }
+                name_i = name_i + 1;
+            }
+            if attr_at >= 0 && args[attr_at].kind == TPL_STRING {
+                var default_value = tpl_undefined(&"");
+                let default_at = tpl_filter_arg(args, arg_names, 1, &"default");
+                if default_at >= 0 {
+                    default_value = tpl_clone(&args[default_at]);
+                }
+                var i = 0;
+                while i < value.items.len() {
+                    let item = tpl_attr_path(&value.items[i], &args[attr_at].s);
+                    if item.kind == TPL_UNDEFINED {
+                        out.items.push(tpl_clone(&default_value));
+                    } else {
+                        out.items.push(item);
+                    }
+                    i = i + 1;
+                }
+                return tpl_clone(&out);
+            }
+            if args.len() > 0 && args[0].kind == TPL_STRING {
+                var filter_args: List<TplValue> = [];
+                var filter_names: List<String> = [];
+                var ai = 1;
+                while ai < args.len() {
+                    filter_args.push(tpl_clone(&args[ai]));
+                    filter_names.push(arg_names[ai].slice(0, arg_names[ai].len()));
+                    ai = ai + 1;
+                }
+                var i = 0;
+                while i < value.items.len() && ctx.error.len() == 0 {
+                    out.items.push(tpl_apply_filter(ctx, p, &value.items[i], &args[0].s, &filter_args, &filter_names));
+                    i = i + 1;
+                }
+                return tpl_clone(&out);
+            }
+            tpl_expr_error(ctx, p, "map needs an attribute or filter name");
+            return tpl_null();
+        }
+        var attribute = "";
+        var test_name = "";
+        var test_args: List<TplValue> = [];
+        var test_names: List<String> = [];
+        var arg_start = 0;
+        if name == "selectattr" || name == "rejectattr" {
+            if args.len() == 0 || args[0].kind != TPL_STRING {
+                tpl_expr_error(ctx, p, name + " needs an attribute");
+                return tpl_null();
+            }
+            attribute = args[0].s.slice(0, args[0].s.len());
+            arg_start = 1;
+        }
+        if arg_start < args.len() && args[arg_start].kind == TPL_STRING {
+            test_name = args[arg_start].s.slice(0, args[arg_start].s.len());
+            var ai = arg_start + 1;
+            while ai < args.len() {
+                test_args.push(tpl_clone(&args[ai]));
+                test_names.push(arg_names[ai].slice(0, arg_names[ai].len()));
+                ai = ai + 1;
+            }
+        }
+        var i = 0;
+        while i < value.items.len() && ctx.error.len() == 0 {
+            var subject = tpl_clone(&value.items[i]);
+            if attribute.len() > 0 {
+                subject = tpl_attr_path(&subject, &attribute);
+            }
+            var keep = tpl_truthy(&subject);
+            if test_name.len() > 0 {
+                keep = tpl_apply_test(ctx, p, &subject, &test_name, &test_args);
+            }
+            if name == "reject" || name == "rejectattr" {
+                keep = !keep;
+            }
+            if keep {
+                out.items.push(tpl_clone(&value.items[i]));
+            }
+            i = i + 1;
+        }
+        return tpl_clone(&out);
+    }
+    if name == "sum" || name == "min" || name == "max" {
+        if value.kind != TPL_LIST {
+            tpl_expr_error(ctx, p, name + " needs a list");
+            return tpl_null();
+        }
+        var attribute = "";
+        let attr_at = tpl_filter_arg(args, arg_names, 0, &"attribute");
+        if attr_at >= 0 && args[attr_at].kind == TPL_STRING {
+            attribute = args[attr_at].s.slice(0, args[attr_at].s.len());
+        }
+        if name == "sum" {
+            var total: Float = 0.0;
+            var all_int = true;
+            let start_at = tpl_filter_arg(args, arg_names, 1, &"start");
+            if start_at >= 0 && tpl_is_number(&args[start_at]) {
+                total = tpl_as_float(&args[start_at]);
+                if args[start_at].kind == TPL_FLOAT {
+                    all_int = false;
+                }
+            }
+            var i = 0;
+            while i < value.items.len() {
+                var item = tpl_clone(&value.items[i]);
+                if attribute.len() > 0 {
+                    item = tpl_attr_path(&item, &attribute);
+                }
+                if !tpl_is_number(&item) {
+                    tpl_expr_error(ctx, p, "sum needs numbers");
+                    return tpl_null();
+                }
+                if item.kind == TPL_FLOAT {
+                    all_int = false;
+                }
+                total = total + tpl_as_float(&item);
+                i = i + 1;
+            }
+            if all_int {
+                return tpl_int(toInt(total));
+            }
+            return tpl_float(total);
+        }
+        var case_sensitive = false;
+        let cs_at = tpl_filter_arg(args, arg_names, 1, &"case_sensitive");
+        if cs_at >= 0 {
+            case_sensitive = tpl_truthy(&args[cs_at]);
+        }
+        if value.items.len() == 0 {
+            return tpl_undefined(&"");
+        }
+        var best = tpl_clone(&value.items[0]);
+        var best_key = tpl_clone(&best);
+        if attribute.len() > 0 {
+            best_key = tpl_attr_path(&best, &attribute);
+        }
+        var i = 1;
+        while i < value.items.len() {
+            var key = tpl_clone(&value.items[i]);
+            if attribute.len() > 0 {
+                key = tpl_attr_path(&key, &attribute);
+            }
+            let cmp = tpl_compare_values(&key, &best_key, case_sensitive);
+            if name == "min" && cmp < 0 || name == "max" && cmp > 0 {
+                best = tpl_clone(&value.items[i]);
+                best_key = key;
+            }
+            i = i + 1;
+        }
+        return best;
+    }
+    if name == "batch" || name == "slice" {
+        if value.kind != TPL_LIST {
+            tpl_expr_error(ctx, p, name + " needs a list");
+            return tpl_null();
+        }
+        let count_at = tpl_filter_arg(args, arg_names, 0, &"n");
+        var count = 0;
+        if count_at >= 0 && tpl_is_number(&args[count_at]) {
+            count = toInt(tpl_as_float(&args[count_at]));
+        }
+        if count < 1 {
+            tpl_expr_error(ctx, p, name + " needs a positive count");
+            return tpl_null();
+        }
+        var has_fill = false;
+        var fill = tpl_null();
+        let fill_at = tpl_filter_arg(args, arg_names, 1, &"fill_with");
+        if fill_at >= 0 {
+            has_fill = true;
+            fill = tpl_clone(&args[fill_at]);
+        }
+        var out = tpl_list();
+        if name == "batch" {
+            var i = 0;
+            while i < value.items.len() {
+                var group = tpl_list();
+                var j = 0;
+                while j < count && i + j < value.items.len() {
+                    group.items.push(tpl_clone(&value.items[i + j]));
+                    j = j + 1;
+                }
+                if has_fill {
+                    while group.items.len() < count {
+                        group.items.push(tpl_clone(&fill));
+                    }
+                }
+                out.items.push(group);
+                i = i + count;
+            }
+            return tpl_clone(&out);
+        }
+        let total = value.items.len();
+        var per = total / count;
+        var extra = total % count;
+        var offset = 0;
+        var g = 0;
+        while g < count {
+            var size = per;
+            if g < extra {
+                size = size + 1;
+            }
+            var group = tpl_list();
+            var j = 0;
+            while j < size {
+                group.items.push(tpl_clone(&value.items[offset + j]));
+                j = j + 1;
+            }
+            if has_fill && size < per + 1 && extra > 0 {
+                group.items.push(tpl_clone(&fill));
+            }
+            out.items.push(group);
+            offset = offset + size;
+            g = g + 1;
+        }
+        return tpl_clone(&out);
+    }
+    if name == "urlize" {
+        let text = tpl_stringify(ctx, p, value);
+        var pieces: List<String> = [];
+        var words = tpl_split_words(&text);
+        var i = 0;
+        while i < words.len() {
+            if i > 0 {
+                pieces.push(" ");
+            }
+            let word = words[i].slice(0, words[i].len());
+            if word.len() > 7 && word.slice(0, 7) == "http://" || word.len() > 8 && word.slice(0, 8) == "https://" || word.len() > 4 && word.slice(0, 4) == "www." {
+                var href = word.slice(0, word.len());
+                if word.slice(0, 4) == "www." {
+                    href = "http://" + href;
+                }
+                pieces.push("<a href=\"" + tpl_escape_html(&href) + "\">" + tpl_escape_html(&word) + "</a>");
+            } else {
+                pieces.push(tpl_escape_html(&word));
+            }
+            i = i + 1;
+        }
+        var out = tpl_string(&tpl_join_pieces(&pieces));
+        out.safe = true;
+        return tpl_clone(&out);
+    }
     tpl_expr_error(ctx, p, "unknown filter '" + name + "'");
     return tpl_null();
 }
@@ -1607,7 +3025,7 @@ fn tpl_parse_primary(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, p: &mu
                 return tpl_null();
             }
         }
-        return out;
+        return tpl_clone(&out);
     }
     if b == 123 {
         p.pos = p.pos + 1;
@@ -1645,7 +3063,7 @@ fn tpl_parse_primary(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, p: &mu
                 return tpl_null();
             }
         }
-        return out;
+        return tpl_clone(&out);
     }
     if b == 34 || b == 39 {
         var i = p.pos + 1;
@@ -1770,8 +3188,13 @@ fn tpl_parse_primary(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, p: &mu
                 let rendered = tpl_render_block_level(ctx, frames, chain_at, ctx.current_level + 1);
                 var out = tpl_string(&rendered);
                 out.safe = true;
-                return out;
+                return tpl_clone(&out);
             }
+        }
+        if word == "namespace" || word == "range" || word == "dict" {
+            var builtin = tpl_make(TPL_BUILTIN);
+            builtin.s = word.slice(0, word.len());
+            return builtin;
         }
         if !p.eval {
             return tpl_null();
@@ -1786,14 +3209,281 @@ fn tpl_get_attr(ctx: &mut TplRenderCtx, p: &TplExprParser, value: &TplValue, att
     if value.kind == TPL_UNDEFINED {
         return tpl_undefined(attr);
     }
-    if value.kind == TPL_MAP {
+    if value.kind == TPL_MAP || value.kind == TPL_NAMESPACE {
         let at = tpl_map_index(value, attr);
-        if at < 0 {
-            return tpl_undefined(attr);
+        if at >= 0 {
+            return tpl_clone(&value.items[at]);
         }
-        return tpl_clone(&value.items[at]);
+        if value.kind == TPL_MAP && (attr == "keys" || attr == "values" || attr == "items" || attr == "get") {
+            var method = tpl_make(TPL_BUILTIN);
+            method.s = "method:" + attr;
+            method.items.push(tpl_clone(value));
+            return method;
+        }
+        return tpl_undefined(attr);
+    }
+    if value.kind == TPL_STRING && (attr == "upper" || attr == "lower" || attr == "title" || attr == "capitalize" || attr == "strip" || attr == "lstrip" || attr == "rstrip" || attr == "split" || attr == "rsplit" || attr == "join" || attr == "replace" || attr == "startswith" || attr == "endswith" || attr == "format" || attr == "find") {
+        var method = tpl_make(TPL_BUILTIN);
+        method.s = "method:" + attr;
+        method.items.push(tpl_clone(value));
+        return method;
+    }
+    if value.kind == TPL_LIST && (attr == "index" || attr == "count") {
+        var method = tpl_make(TPL_BUILTIN);
+        method.s = "method:" + attr;
+        method.items.push(tpl_clone(value));
+        return method;
     }
     tpl_expr_error(ctx, p, "cannot read attribute '" + attr + "' of a " + tpl_kind_name(value.kind));
+    return tpl_null();
+}
+
+fn tpl_call_builtin(ctx: &mut TplRenderCtx, p: &TplExprParser, value: &TplValue, args: &List<TplValue>, arg_names: &List<String>) -> TplValue {
+    if value.s == "namespace" {
+        var out = tpl_make(TPL_NAMESPACE);
+        var i = 0;
+        while i < args.len() {
+            if arg_names[i].len() > 0 {
+                tpl_map_put(&mut out, &arg_names[i], tpl_clone(&args[i]));
+            }
+            i = i + 1;
+        }
+        return tpl_clone(&out);
+    }
+    if value.s == "range" {
+        var start = 0;
+        var stop = 0;
+        var step = 1;
+        if args.len() == 1 {
+            stop = toInt(tpl_as_float(&args[0]));
+        } else if args.len() >= 2 {
+            start = toInt(tpl_as_float(&args[0]));
+            stop = toInt(tpl_as_float(&args[1]));
+            if args.len() > 2 {
+                step = toInt(tpl_as_float(&args[2]));
+            }
+        }
+        if step == 0 {
+            tpl_expr_error(ctx, p, "range step must not be zero");
+            return tpl_null();
+        }
+        var out = tpl_list();
+        var current = start;
+        var guard_count = 0;
+        while (step > 0 && current < stop || step < 0 && current > stop) && guard_count < 1000000 {
+            out.items.push(tpl_int(current));
+            current = current + step;
+            guard_count = guard_count + 1;
+        }
+        return tpl_clone(&out);
+    }
+    if value.s == "dict" {
+        var out = tpl_map();
+        var i = 0;
+        while i < args.len() {
+            if arg_names[i].len() > 0 {
+                tpl_map_put(&mut out, &arg_names[i], tpl_clone(&args[i]));
+            }
+            i = i + 1;
+        }
+        return tpl_clone(&out);
+    }
+    if value.s == "cycle" {
+        if args.len() == 0 {
+            tpl_expr_error(ctx, p, "loop.cycle needs arguments");
+            return tpl_null();
+        }
+        var at = value.i % args.len();
+        if at < 0 {
+            at = at + args.len();
+        }
+        return tpl_clone(&args[at]);
+    }
+    if value.s.len() > 8 && value.s.slice(0, 8) == "changed-" {
+        var pieces: List<String> = [];
+        var i = 0;
+        while i < args.len() {
+            pieces.push(tpl_to_json(&args[i], 0, 0));
+            pieces.push("|");
+            i = i + 1;
+        }
+        let key = tpl_join_pieces(&pieces);
+        var at = 0 - 1;
+        var j = 0;
+        while j < ctx.changed_keys.len() {
+            if ctx.changed_keys[j] == value.s {
+                at = j;
+            }
+            j = j + 1;
+        }
+        if at < 0 {
+            ctx.changed_keys.push(value.s.slice(0, value.s.len()));
+            ctx.changed_vals.push(key.slice(0, key.len()));
+            return tpl_bool(true);
+        }
+        if ctx.changed_vals[at] == key {
+            return tpl_bool(false);
+        }
+        ctx.changed_vals[at] = key.slice(0, key.len());
+        return tpl_bool(true);
+    }
+    if value.s.len() > 7 && value.s.slice(0, 7) == "method:" && value.items.len() > 0 {
+        let method = value.s.slice(7, value.s.len());
+        let receiver = tpl_clone(&value.items[0]);
+        var no_names: List<String> = [];
+        var ni = 0;
+        while ni < args.len() {
+            no_names.push("");
+            ni = ni + 1;
+        }
+        if receiver.kind == TPL_STRING {
+            if method == "upper" || method == "lower" || method == "title" || method == "capitalize" || method == "strip" || method == "replace" || method == "format" {
+                var filter_name = method.slice(0, method.len());
+                if method == "strip" {
+                    filter_name = "trim";
+                }
+                return tpl_apply_filter(ctx, p, &receiver, &filter_name, args, &no_names);
+            }
+            if method == "lstrip" || method == "rstrip" {
+                var text = receiver.s.slice(0, receiver.s.len());
+                if method == "lstrip" {
+                    var i = 0;
+                    while i < text.len() && (text.byte_at(i) == 32 || text.byte_at(i) == 9 || text.byte_at(i) == 10) {
+                        i = i + 1;
+                    }
+                    text = text.slice(i, text.len());
+                } else {
+                    var i = text.len();
+                    while i > 0 && (text.byte_at(i - 1) == 32 || text.byte_at(i - 1) == 9 || text.byte_at(i - 1) == 10) {
+                        i = i - 1;
+                    }
+                    text = text.slice(0, i);
+                }
+                return tpl_string(&text);
+            }
+            if method == "split" || method == "rsplit" {
+                var sep = "";
+                if args.len() > 0 {
+                    sep = tpl_stringify(ctx, p, &args[0]);
+                }
+                var out = tpl_list();
+                if sep.len() == 0 {
+                    let words = tpl_split_words(&receiver.s);
+                    var i = 0;
+                    while i < words.len() {
+                        out.items.push(tpl_string(&words[i]));
+                        i = i + 1;
+                    }
+                    return tpl_clone(&out);
+                }
+                var start = 0;
+                var i = 0;
+                while i + sep.len() <= receiver.s.len() {
+                    if receiver.s.slice(i, i + sep.len()) == sep {
+                        out.items.push(tpl_string(&receiver.s.slice(start, i)));
+                        i = i + sep.len();
+                        start = i;
+                    } else {
+                        i = i + 1;
+                    }
+                }
+                out.items.push(tpl_string(&receiver.s.slice(start, receiver.s.len())));
+                return tpl_clone(&out);
+            }
+            if method == "join" {
+                if args.len() == 0 || args[0].kind != TPL_LIST {
+                    tpl_expr_error(ctx, p, "join needs a list");
+                    return tpl_null();
+                }
+                var join_args: List<TplValue> = [];
+                join_args.push(tpl_clone(&receiver));
+                var join_names: List<String> = [""];
+                return tpl_apply_filter(ctx, p, &args[0], &"join", &join_args, &join_names);
+            }
+            if method == "startswith" || method == "endswith" || method == "find" {
+                if args.len() == 0 {
+                    tpl_expr_error(ctx, p, method + " needs an argument");
+                    return tpl_null();
+                }
+                let needle = tpl_stringify(ctx, p, &args[0]);
+                if method == "startswith" {
+                    return tpl_bool(receiver.s.len() >= needle.len() && receiver.s.slice(0, needle.len()) == needle);
+                }
+                if method == "endswith" {
+                    return tpl_bool(receiver.s.len() >= needle.len() && receiver.s.slice(receiver.s.len() - needle.len(), receiver.s.len()) == needle);
+                }
+                var i = 0;
+                while i + needle.len() <= receiver.s.len() {
+                    if receiver.s.slice(i, i + needle.len()) == needle {
+                        return tpl_int(i);
+                    }
+                    i = i + 1;
+                }
+                return tpl_int(0 - 1);
+            }
+        }
+        if receiver.kind == TPL_MAP {
+            if method == "keys" {
+                return tpl_from_strings(&receiver.keys);
+            }
+            if method == "values" {
+                var out = tpl_list();
+                var i = 0;
+                while i < receiver.items.len() {
+                    out.items.push(tpl_clone(&receiver.items[i]));
+                    i = i + 1;
+                }
+                return tpl_clone(&out);
+            }
+            if method == "items" {
+                return tpl_apply_filter(ctx, p, &receiver, &"items", args, &no_names);
+            }
+            if method == "get" {
+                if args.len() == 0 {
+                    tpl_expr_error(ctx, p, "get needs a key");
+                    return tpl_null();
+                }
+                let key = tpl_stringify(ctx, p, &args[0]);
+                let at = tpl_map_index(&receiver, &key);
+                if at >= 0 {
+                    return tpl_clone(&receiver.items[at]);
+                }
+                if args.len() > 1 {
+                    return tpl_clone(&args[1]);
+                }
+                return tpl_null();
+            }
+        }
+        if receiver.kind == TPL_LIST {
+            if method == "index" || method == "count" {
+                if args.len() == 0 {
+                    tpl_expr_error(ctx, p, method + " needs an argument");
+                    return tpl_null();
+                }
+                var found_at = 0 - 1;
+                var count = 0;
+                var i = 0;
+                while i < receiver.items.len() {
+                    if tpl_equals(&receiver.items[i], &args[0]) {
+                        if found_at < 0 {
+                            found_at = i;
+                        }
+                        count = count + 1;
+                    }
+                    i = i + 1;
+                }
+                if method == "count" {
+                    return tpl_int(count);
+                }
+                if found_at < 0 {
+                    tpl_expr_error(ctx, p, "value not in list");
+                    return tpl_null();
+                }
+                return tpl_int(found_at);
+            }
+        }
+    }
+    tpl_expr_error(ctx, p, "value is not callable");
     return tpl_null();
 }
 
@@ -1874,7 +3564,7 @@ fn tpl_parse_postfix(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, p: &mu
             if p.eval {
                 value = tpl_get_index(ctx, p, &value, &index);
             }
-        } else if p.pos < p.text.len() && p.text.byte_at(p.pos) == 124 {
+        } else if p.pos < p.text.len() && p.text.byte_at(p.pos) == 124 && !p.suppress_filter {
             p.pos = p.pos + 1;
             tpl_skip_ws(p);
             let name = tpl_peek_word(p);
@@ -1884,38 +3574,86 @@ fn tpl_parse_postfix(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, p: &mu
             }
             p.pos = p.pos + name.len();
             var args: List<TplValue> = [];
+            var arg_names: List<String> = [];
             tpl_skip_ws(p);
             if p.pos < p.text.len() && p.text.byte_at(p.pos) == 40 {
-                p.pos = p.pos + 1;
-                tpl_skip_ws(p);
-                if p.pos < p.text.len() && p.text.byte_at(p.pos) == 41 {
-                    p.pos = p.pos + 1;
-                } else {
-                    var args_done = false;
-                    while !args_done {
-                        let arg = tpl_parse_expr(ctx, frames, p);
-                        args.push(arg);
-                        tpl_skip_ws(p);
-                        if p.pos < p.text.len() && p.text.byte_at(p.pos) == 44 {
-                            p.pos = p.pos + 1;
-                        } else if p.pos < p.text.len() && p.text.byte_at(p.pos) == 41 {
-                            p.pos = p.pos + 1;
-                            args_done = true;
-                        } else {
-                            tpl_expr_error(ctx, p, "expected ',' or ')' in filter arguments");
-                            return tpl_null();
-                        }
-                    }
+                tpl_parse_call_args(ctx, frames, p, &mut args, &mut arg_names);
+                if ctx.error.len() > 0 {
+                    return tpl_null();
                 }
             }
             if p.eval {
-                value = tpl_apply_filter(ctx, p, &value, &name, &args);
+                value = tpl_apply_filter(ctx, p, &value, &name, &args, &arg_names);
+            }
+        } else if p.pos < p.text.len() && p.text.byte_at(p.pos) == 40 {
+            var args: List<TplValue> = [];
+            var arg_names: List<String> = [];
+            tpl_parse_call_args(ctx, frames, p, &mut args, &mut arg_names);
+            if ctx.error.len() > 0 {
+                return tpl_null();
+            }
+            if p.eval {
+                if value.kind == TPL_MACRO {
+                    value = tpl_call_macro(ctx, frames, p, &value, &args, &arg_names);
+                } else if value.kind == TPL_BUILTIN {
+                    value = tpl_call_builtin(ctx, p, &value, &args, &arg_names);
+                } else {
+                    tpl_expr_error(ctx, p, "value is not callable");
+                    return tpl_null();
+                }
             }
         } else {
             done = true;
         }
     }
     return value;
+}
+
+// Parses "(arg, name=arg, ...)" at p.pos.
+fn tpl_parse_call_args(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, p: &mut TplExprParser, args: &mut List<TplValue>, arg_names: &mut List<String>) -> Unit {
+    p.pos = p.pos + 1;
+    tpl_skip_ws(p);
+    if p.pos < p.text.len() && p.text.byte_at(p.pos) == 41 {
+        p.pos = p.pos + 1;
+        return;
+    }
+    var done = false;
+    while !done && ctx.error.len() == 0 {
+        tpl_skip_ws(p);
+        var arg_name = "";
+        let saved = p.pos;
+        let word = tpl_peek_word(p);
+        if word.len() > 0 {
+            var look = p.pos + word.len();
+            while look < p.text.len() && p.text.byte_at(look) == 32 {
+                look = look + 1;
+            }
+            if look < p.text.len() && p.text.byte_at(look) == 61 && (look + 1 >= p.text.len() || p.text.byte_at(look + 1) != 61) {
+                arg_name = word.slice(0, word.len());
+                p.pos = look + 1;
+            } else {
+                p.pos = saved;
+            }
+        }
+        let arg = tpl_parse_expr(ctx, frames, p);
+        args.push(arg);
+        arg_names.push(arg_name);
+        tpl_skip_ws(p);
+        if p.pos < p.text.len() && p.text.byte_at(p.pos) == 44 {
+            p.pos = p.pos + 1;
+            tpl_skip_ws(p);
+            if p.pos < p.text.len() && p.text.byte_at(p.pos) == 41 {
+                p.pos = p.pos + 1;
+                done = true;
+            }
+        } else if p.pos < p.text.len() && p.text.byte_at(p.pos) == 41 {
+            p.pos = p.pos + 1;
+            done = true;
+        } else {
+            tpl_expr_error(ctx, p, "expected ',' or ')' in arguments");
+            return;
+        }
+    }
 }
 
 fn tpl_arith(ctx: &mut TplRenderCtx, p: &TplExprParser, op: &String, a: &TplValue, b: &TplValue) -> TplValue {
@@ -1933,7 +3671,7 @@ fn tpl_arith(ctx: &mut TplRenderCtx, p: &TplExprParser, op: &String, a: &TplValu
             out.items.push(tpl_clone(&b.items[i]));
             i = i + 1;
         }
-        return out;
+        return tpl_clone(&out);
     }
     if op == "*" && (a.kind == TPL_STRING && b.kind == TPL_INT || a.kind == TPL_INT && b.kind == TPL_STRING) {
         var text = a.s.slice(0, a.s.len());
@@ -2096,18 +3834,47 @@ fn tpl_parse_unary(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, p: &mut 
     tpl_skip_ws(p);
     if p.pos < p.text.len() && p.text.byte_at(p.pos) == 45 {
         p.pos = p.pos + 1;
-        let value = tpl_parse_unary(ctx, frames, p);
+        // Filters bind looser than unary minus in Jinja:
+        // -5 | abs is (-5) | abs.
+        let saved_suppress = p.suppress_filter;
+        p.suppress_filter = true;
+        let operand = tpl_parse_unary(ctx, frames, p);
+        p.suppress_filter = saved_suppress;
         if !p.eval {
             return tpl_null();
         }
-        if value.kind == TPL_INT {
-            return tpl_int(0 - value.i);
+        var value = tpl_null();
+        if operand.kind == TPL_INT {
+            value = tpl_int(0 - operand.i);
+        } else if operand.kind == TPL_FLOAT {
+            value = tpl_float(0.0 - operand.f);
+        } else {
+            tpl_expr_error(ctx, p, "unary - needs a number");
+            return tpl_null();
         }
-        if value.kind == TPL_FLOAT {
-            return tpl_float(0.0 - value.f);
+        tpl_skip_ws(p);
+        while p.pos < p.text.len() && p.text.byte_at(p.pos) == 124 && !p.suppress_filter && ctx.error.len() == 0 {
+            p.pos = p.pos + 1;
+            tpl_skip_ws(p);
+            let filter_name = tpl_peek_word(p);
+            if filter_name.len() == 0 {
+                tpl_expr_error(ctx, p, "expected a filter name");
+                return tpl_null();
+            }
+            p.pos = p.pos + filter_name.len();
+            var filter_args: List<TplValue> = [];
+            var filter_names: List<String> = [];
+            tpl_skip_ws(p);
+            if p.pos < p.text.len() && p.text.byte_at(p.pos) == 40 {
+                tpl_parse_call_args(ctx, frames, p, &mut filter_args, &mut filter_names);
+                if ctx.error.len() > 0 {
+                    return tpl_null();
+                }
+            }
+            value = tpl_apply_filter(ctx, p, &value, &filter_name, &filter_args, &filter_names);
+            tpl_skip_ws(p);
         }
-        tpl_expr_error(ctx, p, "unary - needs a number");
-        return tpl_null();
+        return value;
     }
     if p.pos < p.text.len() && p.text.byte_at(p.pos) == 43 {
         p.pos = p.pos + 1;
@@ -2157,6 +3924,8 @@ fn tpl_parse_add(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, p: &mut Tp
             op = "+";
         } else if p.pos < p.text.len() && p.text.byte_at(p.pos) == 45 {
             op = "-";
+        } else if p.pos < p.text.len() && p.text.byte_at(p.pos) == 126 {
+            op = "~";
         }
         if op.len() == 0 {
             done = true;
@@ -2164,7 +3933,13 @@ fn tpl_parse_add(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, p: &mut Tp
             p.pos = p.pos + 1;
             let rhs = tpl_parse_mul(ctx, frames, p);
             if p.eval {
-                value = tpl_arith(ctx, p, &op, &value, &rhs);
+                if op == "~" {
+                    let left_text = tpl_stringify(ctx, p, &value);
+                    let right_text = tpl_stringify(ctx, p, &rhs);
+                    value = tpl_string(&(left_text + right_text));
+                } else {
+                    value = tpl_arith(ctx, p, &op, &value, &rhs);
+                }
             }
         }
     }
@@ -2273,28 +4048,21 @@ fn tpl_parse_comparison(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, p: 
             return tpl_null();
         }
         p.pos = p.pos + test.len();
+        var test_args: List<TplValue> = [];
+        tpl_skip_ws(p);
+        if p.pos < p.text.len() && p.text.byte_at(p.pos) == 40 {
+            var test_names: List<String> = [];
+            tpl_parse_call_args(ctx, frames, p, &mut test_args, &mut test_names);
+            if ctx.error.len() > 0 {
+                return tpl_null();
+            }
+        }
         var result = false;
-        if test == "defined" {
-            result = value.kind != TPL_UNDEFINED;
-        } else if test == "undefined" {
-            result = value.kind == TPL_UNDEFINED;
-        } else if test == "none" {
-            result = value.kind == TPL_NULL;
-        } else if test == "string" {
-            result = value.kind == TPL_STRING;
-        } else if test == "number" {
-            result = tpl_is_number(&value);
-        } else if test == "boolean" {
-            result = value.kind == TPL_BOOL;
-        } else if test == "list" {
-            result = value.kind == TPL_LIST;
-        } else if test == "mapping" {
-            result = value.kind == TPL_MAP;
-        } else if test == "iterable" {
-            result = value.kind == TPL_LIST || value.kind == TPL_MAP || value.kind == TPL_STRING;
-        } else {
-            tpl_expr_error(ctx, p, "unknown test '" + test + "'");
-            return tpl_null();
+        if p.eval {
+            result = tpl_apply_test(ctx, p, &value, &test, &test_args);
+            if ctx.error.len() > 0 {
+                return tpl_null();
+            }
         }
         if negate {
             result = !result;
@@ -2389,12 +4157,28 @@ fn tpl_parse_expr(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, p: &mut T
             value = rhs;
         }
     }
+    if ctx.error.len() == 0 && tpl_consume_word(p, &"if") {
+        // Inline conditional: value if cond else other.
+        let cond = tpl_parse_and(ctx, frames, p);
+        var other = tpl_undefined(&"");
+        let saved_eval = p.eval;
+        if tpl_consume_word(p, &"else") {
+            if saved_eval && tpl_truthy(&cond) {
+                p.eval = false;
+            }
+            other = tpl_parse_expr(ctx, frames, p);
+            p.eval = saved_eval;
+        }
+        if saved_eval && !tpl_truthy(&cond) {
+            value = other;
+        }
+    }
     p.depth = p.depth - 1;
     return value;
 }
 
 fn tpl_eval(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, text: &String, line: Int) -> TplValue {
-    var parser = TplExprParser { text: text.slice(0, text.len()), pos: 0, line: line, eval: true, depth: 0 };
+    var parser = TplExprParser { text: text.slice(0, text.len()), pos: 0, line: line, eval: true, depth: 0, suppress_filter: false };
     let value = tpl_parse_expr(ctx, frames, &mut parser);
     if ctx.error.len() == 0 {
         tpl_skip_ws(&mut parser);
@@ -2432,10 +4216,226 @@ fn tpl_clone_chains(chains: &List<TplBlockChain>) -> List<TplBlockChain> {
     return out;
 }
 
+// Splits on top-level commas (depth 0, outside string literals).
+fn tpl_split_top(text: &String) -> List<String> {
+    var out: List<String> = [];
+    var depth = 0;
+    var start = 0;
+    var i = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b == 34 || b == 39 {
+            i = i + 1;
+            while i < text.len() && text.byte_at(i) != b {
+                if text.byte_at(i) == 92 {
+                    i = i + 1;
+                }
+                i = i + 1;
+            }
+        } else if b == 40 || b == 91 || b == 123 {
+            depth = depth + 1;
+        } else if b == 41 || b == 93 || b == 125 {
+            depth = depth - 1;
+        } else if b == 44 && depth == 0 {
+            out.push(tpl_trim(&text.slice(start, i)));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    let last = tpl_trim(&text.slice(start, text.len()));
+    if last.len() > 0 || out.len() > 0 {
+        out.push(last);
+    }
+    return out;
+}
+
+fn tpl_clone_macro(m: &TplMacro) -> TplMacro {
+    var out = TplMacro { id: m.id.slice(0, m.id.len()), name: m.name.slice(0, m.name.len()), params: [], defaults: [], body: tpl_clone_nodes(&m.body), frames: tpl_clone_frames(&m.frames) };
+    var i = 0;
+    while i < m.params.len() {
+        out.params.push(m.params[i].slice(0, m.params[i].len()));
+        out.defaults.push(m.defaults[i].slice(0, m.defaults[i].len()));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tpl_register_macro(ctx: &mut TplRenderCtx, name: &String, params_text: &String, body: &List<TplNode>, frames: &List<TplValue>) -> TplValue {
+    ctx.macro_counter = ctx.macro_counter + 1;
+    let id = "macro-" + tpl_int_to_string(ctx.macro_counter);
+    var params: List<String> = [];
+    var defaults: List<String> = [];
+    if tpl_trim(params_text).len() > 0 {
+        let parts = tpl_split_top(params_text);
+        var i = 0;
+        while i < parts.len() {
+            var eq = 0 - 1;
+            var depth = 0;
+            var j = 0;
+            while j < parts[i].len() && eq < 0 {
+                let b = parts[i].byte_at(j);
+                if b == 40 || b == 91 || b == 123 {
+                    depth = depth + 1;
+                }
+                if b == 41 || b == 93 || b == 125 {
+                    depth = depth - 1;
+                }
+                if b == 61 && depth == 0 && (j + 1 >= parts[i].len() || parts[i].byte_at(j + 1) != 61) {
+                    eq = j;
+                }
+                j = j + 1;
+            }
+            if eq >= 0 {
+                params.push(tpl_trim(&parts[i].slice(0, eq)));
+                defaults.push(tpl_trim(&parts[i].slice(eq + 1, parts[i].len())));
+            } else {
+                params.push(tpl_trim(&parts[i]));
+                defaults.push("");
+            }
+            i = i + 1;
+        }
+    }
+    ctx.macros.push(TplMacro { id: id.slice(0, id.len()), name: name.slice(0, name.len()), params: params, defaults: defaults, body: tpl_clone_nodes(body), frames: tpl_clone_frames(frames) });
+    var value = tpl_make(TPL_MACRO);
+    value.s = id;
+    return value;
+}
+
+fn tpl_find_macro(ctx: &TplRenderCtx, id: &String) -> Int {
+    var i = 0;
+    while i < ctx.macros.len() {
+        if ctx.macros[i].id == id {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// Calls a macro value with positional/keyword arguments. The
+// result is a safe string (macro output is already escaped at
+// its own output points, as in Jinja).
+fn tpl_call_macro(ctx: &mut TplRenderCtx, frames: &List<TplValue>, p: &TplExprParser, macro_value: &TplValue, args: &List<TplValue>, arg_names: &List<String>) -> TplValue {
+    let at = tpl_find_macro(ctx, &macro_value.s);
+    if at < 0 {
+        tpl_expr_error(ctx, p, "unknown macro");
+        return tpl_null();
+    }
+    let macro_def = tpl_clone_macro(&ctx.macros[at]);
+    var frame = tpl_map();
+    var varargs = tpl_list();
+    var kwargs = tpl_map();
+    var positional = 0;
+    var i = 0;
+    while i < args.len() {
+        if arg_names[i].len() > 0 {
+            var placed = false;
+            var j = 0;
+            while j < macro_def.params.len() {
+                if macro_def.params[j] == arg_names[i] {
+                    tpl_map_put(&mut frame, &arg_names[i], tpl_clone(&args[i]));
+                    placed = true;
+                }
+                j = j + 1;
+            }
+            if !placed {
+                tpl_map_put(&mut kwargs, &arg_names[i], tpl_clone(&args[i]));
+            }
+        } else if positional < macro_def.params.len() {
+            tpl_map_put(&mut frame, &macro_def.params[positional], tpl_clone(&args[i]));
+            positional = positional + 1;
+        } else {
+            varargs.items.push(tpl_clone(&args[i]));
+        }
+        i = i + 1;
+    }
+    var macro_frames = tpl_clone_frames(&macro_def.frames);
+    macro_frames.push(tpl_clone(&frame));
+    var k = 0;
+    while k < macro_def.params.len() {
+        if tpl_map_index(&frame, &macro_def.params[k]) < 0 {
+            if macro_def.defaults[k].len() > 0 {
+                let fallback = tpl_eval(ctx, &mut macro_frames, &macro_def.defaults[k], p.line);
+                if ctx.error.len() > 0 {
+                    return tpl_null();
+                }
+                tpl_map_put(&mut frame, &macro_def.params[k], fallback);
+            } else {
+                tpl_map_put(&mut frame, &macro_def.params[k], tpl_undefined(&macro_def.params[k]));
+            }
+        }
+        k = k + 1;
+    }
+    let caller_value = tpl_lookup(frames, &"caller");
+    if caller_value.kind == TPL_MACRO {
+        tpl_map_put(&mut frame, &"caller", caller_value);
+    }
+    tpl_map_put(&mut frame, &"varargs", varargs);
+    tpl_map_put(&mut frame, &"kwargs", kwargs);
+    macro_frames[macro_frames.len() - 1] = frame;
+    ctx.depth = ctx.depth + 1;
+    if ctx.depth > 200 {
+        ctx.depth = ctx.depth - 1;
+        tpl_expr_error(ctx, p, "macro recursion too deep");
+        return tpl_null();
+    }
+    let rendered = tpl_render_nodes(ctx, &mut macro_frames, &macro_def.body);
+    ctx.depth = ctx.depth - 1;
+    var out = tpl_string(&rendered);
+    out.safe = true;
+    return tpl_clone(&out);
+}
+
+// Registers the top-level macros of a named template and returns
+// them as a mapping name -> macro value.
+fn tpl_import_macros(ctx: &mut TplRenderCtx, frames: &List<TplValue>, name: &String, with_context: Bool, line: Int) -> TplValue {
+    var source = "";
+    match tpl_find_template(ctx, name) {
+        Some(v) => {
+            source = v;
+        },
+        None => {
+            ctx.error = "template: line " + tpl_int_to_string(line) + ": unknown template '" + name + "'";
+            return tpl_null();
+        },
+    };
+    var parse_error: List<String> = [""];
+    let nodes = tpl_parse_template(&source, &mut parse_error);
+    if parse_error[0].len() > 0 {
+        ctx.error = parse_error[0].slice(0, parse_error[0].len());
+        return tpl_null();
+    }
+    var macro_frames: List<TplValue> = [];
+    if with_context {
+        macro_frames = tpl_clone_frames(frames);
+    } else if frames.len() > 0 {
+        macro_frames.push(tpl_clone(&frames[0]));
+    }
+    var out = tpl_map();
+    var i = 0;
+    while i < nodes.len() {
+        if nodes[i].kind == TPL_NODE_MACRO {
+            let value = tpl_register_macro(ctx, &nodes[i].text, &nodes[i].expr, &nodes[i].children, &macro_frames);
+            tpl_map_put(&mut out, &nodes[i].text, value);
+        }
+        i = i + 1;
+    }
+    return tpl_clone(&out);
+}
+
+fn tpl_bind(frames: &mut List<TplValue>, name: &String, value: TplValue) -> Unit {
+    if frames.len() == 0 {
+        return;
+    }
+    var top = tpl_clone(&frames[frames.len() - 1]);
+    tpl_map_put(&mut top, name, value);
+    frames[frames.len() - 1] = top;
+}
+
 fn tpl_render_nodes(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, nodes: &List<TplNode>) -> String {
     var pieces: List<String> = [];
     var i = 0;
-    while i < nodes.len() && ctx.error.len() == 0 {
+    while i < nodes.len() && ctx.error.len() == 0 && ctx.loop_signal == 0 {
         let node = tpl_clone_node(&nodes[i]);
         if node.kind == TPL_NODE_TEXT {
             pieces.push(node.text.slice(0, node.text.len()));
@@ -2445,7 +4445,7 @@ fn tpl_render_nodes(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, nodes: 
                 if ctx.strict && value.kind == TPL_UNDEFINED {
                     ctx.error = "template: line " + tpl_int_to_string(node.line) + ": undefined value '" + value.s + "'";
                 } else {
-                    var parser = TplExprParser { text: "", pos: 0, line: node.line, eval: true, depth: 0 };
+                    var parser = TplExprParser { text: "", pos: 0, line: node.line, eval: true, depth: 0, suppress_filter: false };
                     let text = tpl_stringify(ctx, &parser, &value);
                     if ctx.error.len() == 0 {
                         if ctx.autoescape && !value.safe {
@@ -2501,37 +4501,153 @@ fn tpl_render_nodes(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, nodes: 
                     iterable_ok = false;
                 }
                 if iterable_ok {
+                    let names = tpl_split_top(&node.text);
+                    if node.extra.len() > 0 {
+                        var filtered: List<TplValue> = [];
+                        var fi = 0;
+                        while fi < items.len() && ctx.error.len() == 0 {
+                            var cond_frame = tpl_map();
+                            if names.len() > 1 && items[fi].kind == TPL_LIST {
+                                var ni = 0;
+                                while ni < names.len() && ni < items[fi].items.len() {
+                                    tpl_map_put(&mut cond_frame, &names[ni], tpl_clone(&items[fi].items[ni]));
+                                    ni = ni + 1;
+                                }
+                            } else {
+                                tpl_map_put(&mut cond_frame, &names[0], tpl_clone(&items[fi]));
+                            }
+                            frames.push(cond_frame);
+                            let keep = tpl_eval(ctx, frames, &node.extra, node.line);
+                            frames.pop();
+                            if ctx.error.len() == 0 && tpl_truthy(&keep) {
+                                filtered.push(tpl_clone(&items[fi]));
+                            }
+                            fi = fi + 1;
+                        }
+                        items = filtered;
+                    }
                     if items.len() == 0 {
                         pieces.push(tpl_render_nodes(ctx, frames, &node.else_children));
                     } else {
+                        ctx.loop_depth = ctx.loop_depth + 1;
+                        ctx.macro_counter = ctx.macro_counter + 1;
+                        let loop_id = ctx.macro_counter;
                         var index = 0;
-                        while index < items.len() && ctx.error.len() == 0 {
+                        var broke = false;
+                        while index < items.len() && ctx.error.len() == 0 && !broke {
                             var frame = tpl_map();
-                            tpl_map_put(&mut frame, &node.text, tpl_clone(&items[index]));
+                            if names.len() > 1 {
+                                if items[index].kind == TPL_LIST {
+                                    var ni = 0;
+                                    while ni < names.len() {
+                                        if ni < items[index].items.len() {
+                                            tpl_map_put(&mut frame, &names[ni], tpl_clone(&items[index].items[ni]));
+                                        } else {
+                                            tpl_map_put(&mut frame, &names[ni], tpl_undefined(&names[ni]));
+                                        }
+                                        ni = ni + 1;
+                                    }
+                                } else {
+                                    ctx.error = "template: line " + tpl_int_to_string(node.line) + ": cannot unpack a " + tpl_kind_name(items[index].kind);
+                                }
+                            } else {
+                                tpl_map_put(&mut frame, &names[0], tpl_clone(&items[index]));
+                            }
                             var loop_info = tpl_map();
                             tpl_map_put(&mut loop_info, &"index", tpl_int(index + 1));
                             tpl_map_put(&mut loop_info, &"index0", tpl_int(index));
+                            tpl_map_put(&mut loop_info, &"revindex", tpl_int(items.len() - index));
+                            tpl_map_put(&mut loop_info, &"revindex0", tpl_int(items.len() - index - 1));
                             tpl_map_put(&mut loop_info, &"first", tpl_bool(index == 0));
                             tpl_map_put(&mut loop_info, &"last", tpl_bool(index == items.len() - 1));
                             tpl_map_put(&mut loop_info, &"length", tpl_int(items.len()));
+                            tpl_map_put(&mut loop_info, &"depth", tpl_int(ctx.loop_depth));
+                            tpl_map_put(&mut loop_info, &"depth0", tpl_int(ctx.loop_depth - 1));
+                            if index > 0 {
+                                tpl_map_put(&mut loop_info, &"previtem", tpl_clone(&items[index - 1]));
+                            } else {
+                                tpl_map_put(&mut loop_info, &"previtem", tpl_undefined(&"previtem"));
+                            }
+                            if index + 1 < items.len() {
+                                tpl_map_put(&mut loop_info, &"nextitem", tpl_clone(&items[index + 1]));
+                            } else {
+                                tpl_map_put(&mut loop_info, &"nextitem", tpl_undefined(&"nextitem"));
+                            }
+                            var cycle_value = tpl_make(TPL_BUILTIN);
+                            cycle_value.s = "cycle";
+                            cycle_value.i = index;
+                            tpl_map_put(&mut loop_info, &"cycle", cycle_value);
+                            var changed_value = tpl_make(TPL_BUILTIN);
+                            changed_value.s = "changed-" + tpl_int_to_string(loop_id);
+                            tpl_map_put(&mut loop_info, &"changed", changed_value);
                             tpl_map_put(&mut frame, &"loop", loop_info);
                             frames.push(frame);
                             pieces.push(tpl_render_nodes(ctx, frames, &node.children));
                             frames.pop();
+                            if ctx.loop_signal == 1 {
+                                ctx.loop_signal = 0;
+                                broke = true;
+                            } else if ctx.loop_signal == 2 {
+                                ctx.loop_signal = 0;
+                            }
                             index = index + 1;
                         }
+                        ctx.loop_depth = ctx.loop_depth - 1;
                     }
                 }
             }
         } else if node.kind == TPL_NODE_SET {
-            let value = tpl_eval(ctx, frames, &node.expr, node.line);
-            if ctx.error.len() == 0 {
-                if ctx.strict && value.kind == TPL_UNDEFINED {
-                    ctx.error = "template: line " + tpl_int_to_string(node.line) + ": undefined value '" + value.s + "'";
-                } else if frames.len() > 0 {
-                    var top = tpl_clone(&frames[frames.len() - 1]);
-                    tpl_map_put(&mut top, &node.text, value);
-                    frames[frames.len() - 1] = top;
+            if node.extra == "capture" {
+                let captured = tpl_render_nodes(ctx, frames, &node.children);
+                if ctx.error.len() == 0 {
+                    var value = tpl_string(&captured);
+                    value.safe = true;
+                    tpl_bind(frames, &node.text, value);
+                }
+            } else {
+                let value = tpl_eval(ctx, frames, &node.expr, node.line);
+                if ctx.error.len() == 0 {
+                    if ctx.strict && value.kind == TPL_UNDEFINED {
+                        ctx.error = "template: line " + tpl_int_to_string(node.line) + ": undefined value '" + value.s + "'";
+                    } else {
+                        var dot = 0 - 1;
+                        var di = 0;
+                        while di < node.text.len() {
+                            if node.text.byte_at(di) == 46 {
+                                dot = di;
+                            }
+                            di = di + 1;
+                        }
+                        if dot > 0 {
+                            // Namespace attribute assignment: write
+                            // back into the frame holding the namespace.
+                            let ns_name = node.text.slice(0, dot);
+                            let attr = node.text.slice(dot + 1, node.text.len());
+                            var placed = false;
+                            var fi = frames.len() - 1;
+                            while fi >= 0 && !placed {
+                                let at = tpl_map_index(&frames[fi], &ns_name);
+                                if at >= 0 {
+                                    var ns_value = tpl_clone(&frames[fi].items[at]);
+                                    if ns_value.kind != TPL_NAMESPACE && ns_value.kind != TPL_MAP {
+                                        ctx.error = "template: line " + tpl_int_to_string(node.line) + ": '" + ns_name + "' is not a namespace";
+                                    } else {
+                                        tpl_map_put(&mut ns_value, &attr, tpl_clone(&value));
+                                        var frame_copy = tpl_clone(&frames[fi]);
+                                        tpl_map_put(&mut frame_copy, &ns_name, tpl_clone(&ns_value));
+                                        frames[fi] = frame_copy;
+                                    }
+                                    placed = true;
+                                }
+                                fi = fi - 1;
+                            }
+                            if !placed {
+                                ctx.error = "template: line " + tpl_int_to_string(node.line) + ": undefined namespace '" + ns_name + "'";
+                            }
+                        } else {
+                            tpl_bind(frames, &node.text, value);
+                        }
+                    }
                 }
             }
         } else if node.kind == TPL_NODE_INCLUDE {
@@ -2549,6 +4665,117 @@ fn tpl_render_nodes(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, nodes: 
                 pieces.push(tpl_render_block_level(ctx, frames, chain_at, 0));
             } else {
                 pieces.push(tpl_render_nodes(ctx, frames, &node.children));
+            }
+        } else if node.kind == TPL_NODE_MACRO {
+            let value = tpl_register_macro(ctx, &node.text, &node.expr, &node.children, frames);
+            tpl_bind(frames, &node.text, value);
+        } else if node.kind == TPL_NODE_CALL {
+            let caller_value = tpl_register_macro(ctx, &"caller", &node.text, &node.children, frames);
+            var call_frame = tpl_map();
+            tpl_map_put(&mut call_frame, &"caller", caller_value);
+            frames.push(call_frame);
+            let value = tpl_eval(ctx, frames, &node.expr, node.line);
+            frames.pop();
+            if ctx.error.len() == 0 {
+                var parser = TplExprParser { text: "", pos: 0, line: node.line, eval: true, depth: 0, suppress_filter: false };
+                let text = tpl_stringify(ctx, &parser, &value);
+                if ctx.error.len() == 0 {
+                    if ctx.autoescape && !value.safe {
+                        pieces.push(tpl_escape_html(&text));
+                    } else {
+                        pieces.push(text);
+                    }
+                }
+            }
+        } else if node.kind == TPL_NODE_FILTER {
+            let captured = tpl_render_nodes(ctx, frames, &node.children);
+            if ctx.error.len() == 0 {
+                var capture_frame = tpl_map();
+                tpl_map_put(&mut capture_frame, &"__tpl_capture", tpl_string(&captured));
+                frames.push(capture_frame);
+                let value = tpl_eval(ctx, frames, &("__tpl_capture | " + node.expr), node.line);
+                frames.pop();
+                if ctx.error.len() == 0 {
+                    var parser = TplExprParser { text: "", pos: 0, line: node.line, eval: true, depth: 0, suppress_filter: false };
+                    let text = tpl_stringify(ctx, &parser, &value);
+                    if ctx.error.len() == 0 {
+                        if ctx.autoescape && !value.safe {
+                            pieces.push(tpl_escape_html(&text));
+                        } else {
+                            pieces.push(text);
+                        }
+                    }
+                }
+            }
+        } else if node.kind == TPL_NODE_WITH {
+            var with_frame = tpl_map();
+            if node.expr.len() > 0 {
+                let parts = tpl_split_top(&node.expr);
+                var wi = 0;
+                while wi < parts.len() && ctx.error.len() == 0 {
+                    var eq = 0 - 1;
+                    var depth = 0;
+                    var j = 0;
+                    while j < parts[wi].len() && eq < 0 {
+                        let b = parts[wi].byte_at(j);
+                        if b == 40 || b == 91 || b == 123 {
+                            depth = depth + 1;
+                        }
+                        if b == 41 || b == 93 || b == 125 {
+                            depth = depth - 1;
+                        }
+                        if b == 61 && depth == 0 && (j + 1 >= parts[wi].len() || parts[wi].byte_at(j + 1) != 61) {
+                            eq = j;
+                        }
+                        j = j + 1;
+                    }
+                    if eq < 0 {
+                        ctx.error = "template: line " + tpl_int_to_string(node.line) + ": malformed with assignment";
+                    } else {
+                        let value = tpl_eval(ctx, frames, &tpl_trim(&parts[wi].slice(eq + 1, parts[wi].len())), node.line);
+                        tpl_map_put(&mut with_frame, &tpl_trim(&parts[wi].slice(0, eq)), value);
+                    }
+                    wi = wi + 1;
+                }
+            }
+            if ctx.error.len() == 0 {
+                frames.push(with_frame);
+                pieces.push(tpl_render_nodes(ctx, frames, &node.children));
+                frames.pop();
+            }
+        } else if node.kind == TPL_NODE_BREAK || node.kind == TPL_NODE_CONTINUE {
+            if ctx.loop_depth == 0 {
+                ctx.error = "template: line " + tpl_int_to_string(node.line) + ": break/continue outside a for loop";
+            } else if node.kind == TPL_NODE_BREAK {
+                ctx.loop_signal = 1;
+            } else {
+                ctx.loop_signal = 2;
+            }
+        } else if node.kind == TPL_NODE_IMPORT {
+            let imported = tpl_import_macros(ctx, frames, &node.text, node.extra == "with", node.line);
+            if ctx.error.len() == 0 {
+                tpl_bind(frames, &node.expr, imported);
+            }
+        } else if node.kind == TPL_NODE_FROM {
+            let imported = tpl_import_macros(ctx, frames, &node.text, node.extra == "with", node.line);
+            if ctx.error.len() == 0 {
+                let parts = tpl_split_top(&node.expr);
+                var pi = 0;
+                while pi < parts.len() && ctx.error.len() == 0 {
+                    var source_name = tpl_tag_word(&parts[pi]);
+                    var alias = source_name.slice(0, source_name.len());
+                    let tail = tpl_tag_rest(&parts[pi]);
+                    if tpl_tag_word(&tail) == "as" {
+                        alias = tpl_tag_rest(&tail);
+                    }
+                    let at = tpl_map_index(&imported, &source_name);
+                    if at < 0 {
+                        ctx.error = "template: line " + tpl_int_to_string(node.line) + ": template '" + node.text + "' has no macro '" + source_name + "'";
+                    } else {
+                        tpl_bind(frames, &alias, tpl_clone(&imported.items[at]));
+                    }
+                    pi = pi + 1;
+                }
             }
         } else if node.kind == TPL_NODE_EXTENDS {
             ctx.error = "template: line " + tpl_int_to_string(node.line) + ": extends must be the first tag in the template";
@@ -2613,13 +4840,77 @@ fn tpl_collect_blocks(nodes: &List<TplNode>, chains: &mut List<TplBlockChain>) -
     }
 }
 
+// Applies trim_blocks/lstrip_blocks to template source text.
+// {%+ ... %} opts out of both for that tag (Jinja semantics).
+fn tpl_apply_whitespace_options(source: &String, trim_blocks: Bool, lstrip_blocks: Bool) -> String {
+    if !trim_blocks && !lstrip_blocks {
+        return source.slice(0, source.len());
+    }
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < source.len() {
+        if i + 1 < source.len() && source.byte_at(i) == 123 && source.byte_at(i + 1) == 37 {
+            var plus = i + 2 < source.len() && source.byte_at(i + 2) == 43;
+            var tag_start = i + 2;
+            if plus {
+                tag_start = tag_start + 1;
+            }
+            var close = tag_start;
+            var found = false;
+            while close + 1 < source.len() && !found {
+                if source.byte_at(close) == 37 && source.byte_at(close + 1) == 125 {
+                    found = true;
+                } else {
+                    close = close + 1;
+                }
+            }
+            if !found {
+                pieces.push(source.slice(i, source.len()));
+                i = source.len();
+            } else {
+                pieces.push("{%" + source.slice(tag_start, close + 2));
+                i = close + 2;
+                if trim_blocks && !plus && i < source.len() && source.byte_at(i) == 10 {
+                    i = i + 1;
+                } else if trim_blocks && !plus && i + 1 < source.len() && source.byte_at(i) == 13 && source.byte_at(i + 1) == 10 {
+                    i = i + 2;
+                }
+            }
+        } else {
+            // Copy a text run; lstrip_blocks strips spaces/tabs
+            // between a newline and a following {% tag.
+            var j = i;
+            while j + 1 < source.len() && !(source.byte_at(j) == 123 && source.byte_at(j + 1) == 37) {
+                j = j + 1;
+            }
+            if j + 1 >= source.len() {
+                j = source.len();
+            }
+            var text = source.slice(i, j);
+            if lstrip_blocks && j < source.len() && !(j + 2 < source.len() && source.byte_at(j + 2) == 43) {
+                var k = text.len();
+                while k > 0 && (text.byte_at(k - 1) == 32 || text.byte_at(k - 1) == 9) {
+                    k = k - 1;
+                }
+                if k < text.len() && (k == 0 || text.byte_at(k - 1) == 10) {
+                    text = text.slice(0, k);
+                }
+            }
+            pieces.push(text);
+            i = j;
+        }
+    }
+    return tpl_join_pieces(&pieces);
+}
+
 fn tpl_render_source(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, source: &String, chains: &List<TplBlockChain>) -> String {
     if ctx.depth > 32 {
         ctx.error = "template: include/extends nested too deeply";
         return "";
     }
     var parse_error: List<String> = [""];
-    let nodes = tpl_parse_template(source, &mut parse_error);
+    let prepared = tpl_apply_whitespace_options(source, ctx.trim_blocks, ctx.lstrip_blocks);
+    let nodes = tpl_parse_template(&prepared, &mut parse_error);
     if parse_error[0].len() > 0 {
         ctx.error = parse_error[0].slice(0, parse_error[0].len());
         return "";
@@ -2718,11 +5009,11 @@ fn tpl_render_include(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, name:
     return rendered;
 }
 
-fn tpl_render_internal(source: &String, context: &TplValue, templates: &List<TplFile>, autoescape: Bool, strict: Bool) -> Result<String, String> {
+fn tpl_render_internal(source: &String, context: &TplValue, templates: &List<TplFile>, autoescape: Bool, strict: Bool, trim_blocks: Bool, lstrip_blocks: Bool) -> Result<String, String> {
     if context.kind != TPL_MAP {
         return Result::Err("template: context must be a mapping");
     }
-    var ctx = TplRenderCtx { templates: [], autoescape: autoescape, strict: strict, error: "", depth: 0, block_chains: [], current_block: "", current_level: 0 };
+    var ctx = TplRenderCtx { templates: [], autoescape: autoescape, strict: strict, error: "", depth: 0, block_chains: [], current_block: "", current_level: 0, macros: [], macro_counter: 0, loop_signal: 0, loop_depth: 0, changed_keys: [], changed_vals: [], trim_blocks: trim_blocks, lstrip_blocks: lstrip_blocks };
     var i = 0;
     while i < templates.len() {
         ctx.templates.push(TplFile { name: templates[i].name.slice(0, templates[i].name.len()), source: templates[i].source.slice(0, templates[i].source.len()) });
@@ -2741,24 +5032,24 @@ fn tpl_render_internal(source: &String, context: &TplValue, templates: &List<Tpl
 // Renders with HTML autoescaping and lenient undefined values.
 fn tpl_render(source: &String, context: &TplValue) -> Result<String, String> {
     var no_templates: List<TplFile> = [];
-    return tpl_render_internal(source, context, &no_templates, true, false);
+    return tpl_render_internal(source, context, &no_templates, true, false, false, false);
 }
 
 // Renders without HTML autoescaping (for plain-text templates).
 fn tpl_render_unescaped(source: &String, context: &TplValue) -> Result<String, String> {
     var no_templates: List<TplFile> = [];
-    return tpl_render_internal(source, context, &no_templates, false, false);
+    return tpl_render_internal(source, context, &no_templates, false, false, false, false);
 }
 
 // Renders with autoescaping; using an undefined value is an error.
 fn tpl_render_strict(source: &String, context: &TplValue) -> Result<String, String> {
     var no_templates: List<TplFile> = [];
-    return tpl_render_internal(source, context, &no_templates, true, true);
+    return tpl_render_internal(source, context, &no_templates, true, true, false, false);
 }
 
 // Renders with named templates available to include/extends.
 fn tpl_render_with(source: &String, context: &TplValue, templates: &List<TplFile>) -> Result<String, String> {
-    return tpl_render_internal(source, context, templates, true, false);
+    return tpl_render_internal(source, context, templates, true, false, false, false);
 }
 
 // Renders one of the named templates by name.
@@ -2766,7 +5057,7 @@ fn tpl_render_named(name: &String, context: &TplValue, templates: &List<TplFile>
     var i = 0;
     while i < templates.len() {
         if templates[i].name == name {
-            return tpl_render_internal(&templates[i].source, context, templates, true, false);
+            return tpl_render_internal(&templates[i].source, context, templates, true, false, false, false);
         }
         i = i + 1;
     }
@@ -2779,4 +5070,11 @@ fn tpl_is_valid(source: &String) -> Bool {
     var parse_error: List<String> = [""];
     tpl_parse_template(source, &mut parse_error);
     return parse_error[0].len() == 0;
+}
+
+// Full-options render: named templates, autoescape, strict
+// undefined, and Jinja trim_blocks/lstrip_blocks whitespace
+// options.
+fn tpl_render_opts(source: &String, context: &TplValue, templates: &List<TplFile>, autoescape: Bool, strict: Bool, trim_blocks: Bool, lstrip_blocks: Bool) -> Result<String, String> {
+    return tpl_render_internal(source, context, templates, autoescape, strict, trim_blocks, lstrip_blocks);
 }

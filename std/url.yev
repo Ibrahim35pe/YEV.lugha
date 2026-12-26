@@ -1377,3 +1377,153 @@ fn url_host_to_ascii(host: &String) -> Option<String> {
     }
     return Option::Some(out);
 }
+
+// ---------- closure stage 9: DNS hostname validation, WHATWG ----------
+// url_hostname_valid applies the DNS label rules browsers use
+// for domain names (LDH rule): labels of 1..63 bytes, letters /
+// digits / hyphen, no leading or trailing hyphen, total length
+// at most 253 (254 with the root dot), and the last label must
+// not be all-numeric (that would be an IPv4 attempt).
+fn url_hostname_valid(host: &String) -> Bool {
+    var h = host.slice(0, host.len());
+    if h.len() > 0 && h.byte_at(h.len() - 1) == 46 {
+        h = h.slice(0, h.len() - 1);
+    }
+    if h.len() == 0 || h.len() > 253 {
+        return false;
+    }
+    var label_start = 0;
+    var last_label_start = 0;
+    var i = 0;
+    while i <= h.len() {
+        if i == h.len() || h.byte_at(i) == 46 {
+            let label_len = i - label_start;
+            if label_len < 1 || label_len > 63 {
+                return false;
+            }
+            if h.byte_at(label_start) == 45
+                || h.byte_at(i - 1) == 45 {
+                return false;
+            }
+            last_label_start = label_start;
+            label_start = i + 1;
+        } else {
+            let b = h.byte_at(i);
+            let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90)
+                || (b >= 97 && b <= 122) || b == 45;
+            if !ok {
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+    var all_numeric = true;
+    i = last_label_start;
+    while i < h.len() {
+        let b = h.byte_at(i);
+        if b < 48 || b > 57 {
+            all_numeric = false;
+        }
+        i = i + 1;
+    }
+    return !all_numeric;
+}
+fn url_is_special_scheme(scheme: &String) -> Bool {
+    return scheme == "http" || scheme == "https"
+        || scheme == "ws" || scheme == "wss"
+        || scheme == "ftp" || scheme == "file";
+}
+fn url_whatwg_default_port(scheme: &String) -> Int {
+    if scheme == "http" || scheme == "ws" { return 80; }
+    if scheme == "https" || scheme == "wss" { return 443; }
+    if scheme == "ftp" { return 21; }
+    return 0 - 1;
+}
+fn url_percent_encode_non_ascii(s: &String) -> String {
+    let hex = "0123456789ABCDEF";
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b >= 128 || b == 32 || b == 34 || b == 60 || b == 62
+            || b == 96 {
+            out = &out + &"%";
+            out = &out + &byte_string(hex.byte_at(b / 16));
+            out = &out + &byte_string(hex.byte_at(b % 16));
+        } else {
+            out = &out + &byte_string(b);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// WHATWG-flavoured normalisation for special schemes: backslash
+// counts as slash, the host is lowercased and IDNA-encoded, a
+// default port is dropped, and non-ASCII bytes in path, query
+// and fragment are percent-encoded as UTF-8. Non-special
+// schemes keep their opaque path (only the encoding applies).
+fn url_whatwg_normalize(s: &String) -> Option<String> {
+    var text = s.slice(0, s.len());
+    // The strict parser rejects backslashes, so read the scheme
+    // textually first to decide whether they count as slashes.
+    var scheme = "";
+    var colon = 0 - 1;
+    var scan = 0;
+    while scan < text.len() && colon < 0 {
+        let b = text.byte_at(scan);
+        if b == 58 {
+            colon = scan;
+        } else if b == 47 || b == 92 || b == 63 || b == 35 {
+            scan = text.len();
+        }
+        scan = scan + 1;
+    }
+    if colon > 0 {
+        scheme = text.slice(0, colon);
+        var lowered = "";
+        var li = 0;
+        while li < scheme.len() {
+            var b = scheme.byte_at(li);
+            if b >= 65 && b <= 90 { b = b + 32; }
+            lowered = &lowered + &byte_string(b);
+            li = li + 1;
+        }
+        scheme = lowered;
+    }
+    if url_is_special_scheme(&scheme) {
+        {
+            {
+                var fixed = "";
+                var i = 0;
+                while i < text.len() {
+                    if text.byte_at(i) == 92 {
+                        fixed = &fixed + &"/";
+                    } else {
+                        fixed = &fixed + &byte_string(text.byte_at(i));
+                    }
+                    i = i + 1;
+                }
+                text = fixed;
+            }
+        }
+    }
+    match url_parse(&text) {
+        Some(parsed) => {
+            var u = parsed;
+            if u.host.len() > 0 && u.host.byte_at(0) != 91 {
+                match url_host_to_ascii(&u.host) {
+                    Some(ascii) => { u.host = ascii; },
+                    None => { return Option::None; }
+                };
+            }
+            if u.port == url_whatwg_default_port(&u.scheme) {
+                u.port = 0 - 1;
+            }
+            u.path = url_percent_encode_non_ascii(&u.path);
+            u.query = url_percent_encode_non_ascii(&u.query);
+            u.fragment = url_percent_encode_non_ascii(&u.fragment);
+            return Option::Some(url_to_string(&u));
+        },
+        None => { return Option::None; }
+    };
+}

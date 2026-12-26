@@ -10,10 +10,11 @@
 //     only, no indefinite lengths, no overlong length-of-length
 //     beyond 4 bytes, elements must fit their parent exactly).
 //   * RSA (2048+ bit) and EC P-256 subject public keys.
-//   * Signature algorithms sha256WithRSAEncryption,
-//     RSASSA-PSS (SHA-256/MGF1-SHA256 parameters), and
-//     ecdsa-with-SHA256. Certificates signed with SHA-384/512
-//     or other curves are rejected, not silently accepted.
+//   * Signature algorithms sha256/384/512WithRSAEncryption,
+//     RSASSA-PSS (SHA-256/384/512 with matching MGF1 hash
+//     parameters), and ecdsa-with-SHA256/384/512.
+//     Certificates signed with other hashes or other curves
+//     are rejected, not silently accepted.
 //   * Validity window (UTCTime and GeneralizedTime, Z or
 //     numeric offset), subjectAltName dNSName (exact and
 //     single-label wildcard) and iPAddress (IPv4) matching --
@@ -27,13 +28,25 @@
 //     trust anchor; name chaining is exact DER equality of
 //     issuer/subject, and every signature is verified.
 //
-// Not supported: name constraints, policy processing,
-// revocation (CRL/OCSP), AIA fetching, cross-signed path
-// search beyond the presented order. Those are stated limits,
-// and unknown critical extensions are rejected rather than
-// ignored.
+// Also supported (closure stages 3+6): name constraints
+// (DNS/IP/email/URI permitted+excluded, fail-closed), CRL
+// revocation checks, OCSP response validation for stapling
+// (issuer or delegated responder), AIA caIssuers/OCSP and
+// CRL distribution-point URL extraction, must-staple, and
+// cross-signed path search over an unordered intermediate
+// pool (x509_verify_chain_pool, chain or leaf form). The
+// stage-3 field names (serial, permitted_dns/excluded_dns,
+// permitted_ips/excluded_ips, aia_ocsp_urls,
+// aia_issuer_urls, crl_urls) are kept alongside the stage-6
+// names (serial_bytes, nc_*, aia_ocsp, aia_ca_issuers,
+// crl_distribution_points) with identical values.
+// Not supported: policy processing beyond name constraints,
+// AIA/OCSP/CRL fetching inside path validation. Those are
+// stated limits, and unknown critical extensions are
+// rejected rather than ignored.
 
 import "crypto.yev";
+
 import "encoding.yev";
 
 // ---------- DER reader ----------
@@ -44,16 +57,16 @@ struct DerElement {
     tag: Int,
     header_len: Int,
     content_len: Int,
-    start: Int
+    start: Int,
 }
-fn x509_der_at(bytes: &List<Int>, at: Int,
-        limit: Int) -> Option<DerElement> {
+
+fn x509_der_at(bytes: &List<Int>, at: Int, limit: Int) -> Option<DerElement> {
     if at < 0 || at + 2 > limit || limit > bytes.len() {
         return Option::None;
     }
     let first = bytes[at];
     let cls = first >> 6;
-    let constructed = ((first >> 5) & 1) == 1;
+    let constructed = (first >> 5 & 1) == 1;
     var tag = first & 31;
     var pos = at + 1;
     if tag == 31 {
@@ -100,38 +113,33 @@ fn x509_der_at(bytes: &List<Int>, at: Int,
     if pos + content_len > limit {
         return Option::None;
     }
-    return Option::Some(DerElement {
-        cls: cls,
-        constructed: constructed,
-        tag: tag,
-        header_len: pos - at,
-        content_len: content_len,
-        start: at
-    });
+    return Option::Some(DerElement { cls: cls, constructed: constructed, tag: tag, header_len: pos - at, content_len: content_len, start: at });
 }
-fn x509_der_content(bytes: &List<Int>,
-        element: &DerElement) -> List<Int> {
-    return crypto_slice(bytes, element.start + element.header_len,
-        element.content_len);
+
+fn x509_der_content(bytes: &List<Int>, element: &DerElement) -> List<Int> {
+    return crypto_slice(bytes, element.start + element.header_len, element.content_len);
 }
+
 fn x509_der_full(bytes: &List<Int>, element: &DerElement) -> List<Int> {
-    return crypto_slice(bytes, element.start,
-        element.header_len + element.content_len);
+    return crypto_slice(bytes, element.start, element.header_len + element.content_len);
 }
+
 fn x509_der_end(element: &DerElement) -> Int {
     return element.start + element.header_len + element.content_len;
 }
+
 // Children of a constructed element; None unless they tile the
 // content exactly.
-fn x509_der_children(bytes: &List<Int>,
-        parent: &DerElement) -> Option<List<DerElement>> {
+fn x509_der_children(bytes: &List<Int>, parent: &DerElement) -> Option<List<DerElement>> {
     var children: List<DerElement> = [];
     var pos = parent.start + parent.header_len;
     let limit = x509_der_end(parent);
     while pos < limit {
         let child = match x509_der_at(bytes, pos, limit) {
             Some(element) => element,
-            None => { return Option::None; }
+            None => {
+                return Option::None;
+            },
         };
         children.push(child);
         pos = x509_der_end(&child);
@@ -141,18 +149,17 @@ fn x509_der_children(bytes: &List<Int>,
     }
     return Option::Some(children);
 }
-fn x509_der_is(element: &DerElement, cls: Int, constructed: Bool,
-        tag: Int) -> Bool {
-    return element.cls == cls && element.constructed == constructed
-        && element.tag == tag;
+
+fn x509_der_is(element: &DerElement, cls: Int, constructed: Bool, tag: Int) -> Bool {
+    return element.cls == cls && element.constructed == constructed && element.tag == tag;
 }
+
 // OID content bytes to dotted string; "" when malformed.
 fn x509_oid_string(content: &List<Int>) -> String {
     if content.len() == 0 {
         return "";
     }
-    var out = to_string(content[0] / 40) + "."
-        + to_string(content[0] % 40);
+    var out = to_string(content[0] / 40) + "." + to_string(content[0] % 40);
     var value = 0;
     var i = 1;
     var pending = false;
@@ -173,6 +180,7 @@ fn x509_oid_string(content: &List<Int>) -> String {
     }
     return out;
 }
+
 // Non-negative DER INTEGER content as bignum; None when negative
 // or empty. A single leading zero byte is the usual sign pad.
 fn x509_der_integer_bn(content: &List<Int>) -> Option<List<Int>> {
@@ -185,10 +193,28 @@ fn x509_der_integer_bn(content: &List<Int>) -> Option<List<Int>> {
 // ---------- certificate ----------
 
 const X509_KEY_RSA: Int = 1;
+
 const X509_KEY_EC_P256: Int = 2;
+
+const X509_KEY_EC_P384: Int = 3;
+
 const X509_SIG_RSA_PKCS1_SHA256: Int = 1;
+
 const X509_SIG_RSA_PSS_SHA256: Int = 2;
+
 const X509_SIG_ECDSA_SHA256: Int = 3;
+
+const X509_SIG_RSA_PKCS1_SHA384: Int = 4;
+
+const X509_SIG_RSA_PKCS1_SHA512: Int = 5;
+
+const X509_SIG_RSA_PSS_SHA384: Int = 6;
+
+const X509_SIG_RSA_PSS_SHA512: Int = 7;
+
+const X509_SIG_ECDSA_SHA384: Int = 8;
+
+const X509_SIG_ECDSA_SHA512: Int = 9;
 
 struct X509Certificate {
     raw: List<Int>,
@@ -214,36 +240,45 @@ struct X509Certificate {
     ext_key_usage_server_auth: Bool,
     ext_key_usage_client_auth: Bool,
     sig_alg: Int,
-    signature: List<Int>
+    signature: List<Int>,
+    // Closure stage 6 additions.
+    serial_bytes: List<Int>,
+    public_key_bytes: List<Int>,
+    san_emails: List<String>,
+    san_uris: List<String>,
+    has_name_constraints: Bool,
+    nc_permitted_dns: List<String>,
+    nc_excluded_dns: List<String>,
+    nc_permitted_ip: List<String>,
+    nc_excluded_ip: List<String>,
+    nc_permitted_email: List<String>,
+    nc_excluded_email: List<String>,
+    nc_permitted_uri: List<String>,
+    nc_excluded_uri: List<String>,
+    aia_ca_issuers: List<String>,
+    aia_ocsp: List<String>,
+    crl_distribution_points: List<String>,
+    must_staple: Bool,
+    ext_key_usage_ocsp_signing: Bool,
+    // Closure stage-3 names for the same values, restored
+    // after the stage-6 merge renamed them: serial ==
+    // serial_bytes, permitted_*/excluded_* == nc_* dns/ip,
+    // aia_ocsp_urls == aia_ocsp, aia_issuer_urls ==
+    // aia_ca_issuers, crl_urls == crl_distribution_points.
+    serial: List<Int>,
+    permitted_dns: List<String>,
+    excluded_dns: List<String>,
+    permitted_ips: List<String>,
+    excluded_ips: List<String>,
+    aia_ocsp_urls: List<String>,
+    aia_issuer_urls: List<String>,
+    crl_urls: List<String>,
 }
+
 fn x509_empty_cert() -> X509Certificate {
-    return X509Certificate {
-        raw: [],
-        tbs: [],
-        issuer_der: [],
-        subject_der: [],
-        not_before: 0,
-        not_after: 0,
-        key_kind: 0,
-        rsa_modulus: [0],
-        rsa_exponent: [0],
-        ec_x: [0],
-        ec_y: [0],
-        san_dns: [],
-        san_ips: [],
-        has_basic_constraints: false,
-        is_ca: false,
-        path_len: 0 - 1,
-        has_key_usage: false,
-        key_usage_digital_signature: false,
-        key_usage_cert_sign: false,
-        has_ext_key_usage: false,
-        ext_key_usage_server_auth: false,
-        ext_key_usage_client_auth: false,
-        sig_alg: 0,
-        signature: []
-    };
+    return X509Certificate { raw: [], tbs: [], issuer_der: [], subject_der: [], not_before: 0, not_after: 0, key_kind: 0, rsa_modulus: [0], rsa_exponent: [0], ec_x: [0], ec_y: [0], san_dns: [], san_ips: [], has_basic_constraints: false, is_ca: false, path_len: 0 - 1, has_key_usage: false, key_usage_digital_signature: false, key_usage_cert_sign: false, has_ext_key_usage: false, ext_key_usage_server_auth: false, ext_key_usage_client_auth: false, sig_alg: 0, signature: [], serial_bytes: [], public_key_bytes: [], san_emails: [], san_uris: [], has_name_constraints: false, nc_permitted_dns: [], nc_excluded_dns: [], nc_permitted_ip: [], nc_excluded_ip: [], nc_permitted_email: [], nc_excluded_email: [], nc_permitted_uri: [], nc_excluded_uri: [], aia_ca_issuers: [], aia_ocsp: [], crl_distribution_points: [], must_staple: false, ext_key_usage_ocsp_signing: false, serial: [], permitted_dns: [], excluded_dns: [], permitted_ips: [], excluded_ips: [], aia_ocsp_urls: [], aia_issuer_urls: [], crl_urls: [] };
 }
+
 // Days since 1970-01-01 for a civil date (Howard Hinnant's
 // algorithm), valid for the full certificate date range.
 fn x509_days_from_civil(year: Int, month: Int, day: Int) -> Int {
@@ -266,8 +301,8 @@ fn x509_days_from_civil(year: Int, month: Int, day: Int) -> Int {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     return era * 146097 + doe - 719468;
 }
-fn x509_parse_digits(bytes: &List<Int>, at: Int,
-        count: Int) -> Option<Int> {
+
+fn x509_parse_digits(bytes: &List<Int>, at: Int, count: Int) -> Option<Int> {
     var value = 0;
     var i = 0;
     while i < count {
@@ -280,6 +315,7 @@ fn x509_parse_digits(bytes: &List<Int>, at: Int,
     }
     return Option::Some(value);
 }
+
 // UTCTime (tag 23) or GeneralizedTime (tag 24) content to epoch
 // seconds. Accepts Z or a numeric +HHMM/-HHMM offset; fractional
 // seconds in GeneralizedTime are rejected (DER forbids them in
@@ -293,7 +329,9 @@ fn x509_parse_time(tag: Int, content: &List<Int>) -> Option<Int> {
         }
         let yy = match x509_parse_digits(content, 0, 2) {
             Some(v) => v,
-            None => { return Option::None; }
+            None => {
+                return Option::None;
+            },
         };
         if yy < 50 {
             year = 2000 + yy;
@@ -307,7 +345,9 @@ fn x509_parse_time(tag: Int, content: &List<Int>) -> Option<Int> {
         }
         year = match x509_parse_digits(content, 0, 4) {
             Some(v) => v,
-            None => { return Option::None; }
+            None => {
+                return Option::None;
+            },
         };
         pos = 4;
     } else {
@@ -315,47 +355,62 @@ fn x509_parse_time(tag: Int, content: &List<Int>) -> Option<Int> {
     }
     let month = match x509_parse_digits(content, pos, 2) {
         Some(v) => v,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
     let day = match x509_parse_digits(content, pos + 2, 2) {
         Some(v) => v,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
     let hour = match x509_parse_digits(content, pos + 4, 2) {
         Some(v) => v,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
     let minute = match x509_parse_digits(content, pos + 6, 2) {
         Some(v) => v,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
     var second = 0;
     pos = pos + 8;
-    if pos + 1 < content.len()
-        && content[pos] >= 48 && content[pos] <= 57 {
+    if pos + 1 < content.len() && content[pos] >= 48 && content[pos] <= 57 {
         second = match x509_parse_digits(content, pos, 2) {
             Some(v) => v,
-            None => { return Option::None; }
+            None => {
+                return Option::None;
+            },
         };
         pos = pos + 2;
     }
-    if month < 1 || month > 12 || day < 1 || day > 31
-        || hour > 23 || minute > 59 || second > 60 {
+    if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60 {
         return Option::None;
     }
     var offset_seconds = 0;
     if pos < content.len() && content[pos] == 90 {
         pos = pos + 1;
-    } else if pos + 5 <= content.len()
-        && (content[pos] == 43 || content[pos] == 45) {
-        let sign = if content[pos] == 43 { 1 } else { 0 - 1 };
+    } else if pos + 5 <= content.len() && (content[pos] == 43 || content[pos] == 45) {
+        let sign = if content[pos] == 43 {
+            1
+        } else {
+            0 - 1
+        };
         let off_hour = match x509_parse_digits(content, pos + 1, 2) {
             Some(v) => v,
-            None => { return Option::None; }
+            None => {
+                return Option::None;
+            },
         };
         let off_minute = match x509_parse_digits(content, pos + 3, 2) {
             Some(v) => v,
-            None => { return Option::None; }
+            None => {
+                return Option::None;
+            },
         };
         offset_seconds = sign * (off_hour * 3600 + off_minute * 60);
         pos = pos + 5;
@@ -366,29 +421,64 @@ fn x509_parse_time(tag: Int, content: &List<Int>) -> Option<Int> {
         return Option::None;
     }
     let days = x509_days_from_civil(year, month, day);
-    return Option::Some(days * 86400 + hour * 3600 + minute * 60
-        + second - offset_seconds);
+    return Option::Some(days * 86400 + hour * 3600 + minute * 60 + second - offset_seconds);
 }
+
+fn x509_hash_oid_id(oid: &String) -> Int {
+    if oid == "2.16.840.1.101.3.4.2.1" {
+        return 256;
+    }
+    if oid == "2.16.840.1.101.3.4.2.2" {
+        return 384;
+    }
+    if oid == "2.16.840.1.101.3.4.2.3" {
+        return 512;
+    }
+    return 0;
+}
+
+fn x509_sig_hash_id(sig_alg: Int) -> Int {
+    if sig_alg == X509_SIG_RSA_PKCS1_SHA384 || sig_alg == X509_SIG_RSA_PSS_SHA384 || sig_alg == X509_SIG_ECDSA_SHA384 {
+        return 384;
+    }
+    if sig_alg == X509_SIG_RSA_PKCS1_SHA512 || sig_alg == X509_SIG_RSA_PSS_SHA512 || sig_alg == X509_SIG_ECDSA_SHA512 {
+        return 512;
+    }
+    return 256;
+}
+
 // AlgorithmIdentifier to one of the X509_SIG_* / key constants.
 // For RSASSA-PSS the parameters, when present, must name
 // SHA-256 and MGF1-SHA256 (absent fields default to SHA-1 in
 // RFC 8017, which this implementation does not accept).
-fn x509_sig_alg_of(bytes: &List<Int>,
-        alg_element: &DerElement) -> Int {
+fn x509_sig_alg_of(bytes: &List<Int>, alg_element: &DerElement) -> Int {
     let children = match x509_der_children(bytes, alg_element) {
         Some(list) => list,
-        None => { return 0; }
+        None => {
+            return 0;
+        },
     };
-    if children.len() < 1 || children.len() > 2
-        || !x509_der_is(&children[0], 0, false, 6) {
+    if children.len() < 1 || children.len() > 2 || !x509_der_is(&children[0], 0, false, 6) {
         return 0;
     }
     let oid = x509_oid_string(&x509_der_content(bytes, &children[0]));
     if oid == "1.2.840.113549.1.1.11" {
         return X509_SIG_RSA_PKCS1_SHA256;
     }
+    if oid == "1.2.840.113549.1.1.12" {
+        return X509_SIG_RSA_PKCS1_SHA384;
+    }
+    if oid == "1.2.840.113549.1.1.13" {
+        return X509_SIG_RSA_PKCS1_SHA512;
+    }
     if oid == "1.2.840.10045.4.3.2" {
         return X509_SIG_ECDSA_SHA256;
+    }
+    if oid == "1.2.840.10045.4.3.3" {
+        return X509_SIG_ECDSA_SHA384;
+    }
+    if oid == "1.2.840.10045.4.3.4" {
+        return X509_SIG_ECDSA_SHA512;
     }
     if oid == "1.2.840.113549.1.1.10" {
         if children.len() != 2 {
@@ -398,10 +488,12 @@ fn x509_sig_alg_of(bytes: &List<Int>,
         // [1] maskGenAlgorithm, [2] saltLength, [3] trailer }
         let params = match x509_der_children(bytes, &children[1]) {
             Some(list) => list,
-            None => { return 0; }
+            None => {
+                return 0;
+            },
         };
-        var hash_ok = false;
-        var mgf_ok = false;
+        var hash_id = 0;
+        var mgf_hash_id = 0;
         var i = 0;
         while i < params.len() {
             let field = params[i];
@@ -410,45 +502,51 @@ fn x509_sig_alg_of(bytes: &List<Int>,
             }
             let inner = match x509_der_children(bytes, &field) {
                 Some(list) => list,
-                None => { return 0; }
+                None => {
+                    return 0;
+                },
             };
             if field.tag == 0 && inner.len() == 1 {
                 let hash_alg = match x509_der_children(bytes, &inner[0]) {
                     Some(list) => list,
-                    None => { return 0; }
+                    None => {
+                        return 0;
+                    },
                 };
-                if hash_alg.len() >= 1
-                    && x509_oid_string(
-                        &x509_der_content(bytes, &hash_alg[0]))
-                        == "2.16.840.1.101.3.4.2.1" {
-                    hash_ok = true;
+                if hash_alg.len() >= 1 {
+                    hash_id = x509_hash_oid_id(&x509_oid_string(&x509_der_content(bytes, &hash_alg[0])));
                 }
             } else if field.tag == 1 && inner.len() == 1 {
                 let mgf_alg = match x509_der_children(bytes, &inner[0]) {
                     Some(list) => list,
-                    None => { return 0; }
+                    None => {
+                        return 0;
+                    },
                 };
-                if mgf_alg.len() == 2
-                    && x509_oid_string(
-                        &x509_der_content(bytes, &mgf_alg[0]))
-                        == "1.2.840.113549.1.1.8" {
-                    let mgf_hash = match x509_der_children(
-                            bytes, &mgf_alg[1]) {
+                if mgf_alg.len() == 2 && x509_oid_string(&x509_der_content(bytes, &mgf_alg[0])) == "1.2.840.113549.1.1.8" {
+                    let mgf_hash = match x509_der_children(bytes, &mgf_alg[1]) {
                         Some(list) => list,
-                        None => { return 0; }
+                        None => {
+                            return 0;
+                        },
                     };
-                    if mgf_hash.len() >= 1
-                        && x509_oid_string(
-                            &x509_der_content(bytes, &mgf_hash[0]))
-                            == "2.16.840.1.101.3.4.2.1" {
-                        mgf_ok = true;
+                    if mgf_hash.len() >= 1 {
+                        mgf_hash_id = x509_hash_oid_id(&x509_oid_string(&x509_der_content(bytes, &mgf_hash[0])));
                     }
                 }
             }
             i = i + 1;
         }
-        if hash_ok && mgf_ok {
-            return X509_SIG_RSA_PSS_SHA256;
+        if hash_id != 0 && hash_id == mgf_hash_id {
+            if hash_id == 256 {
+                return X509_SIG_RSA_PSS_SHA256;
+            }
+            if hash_id == 384 {
+                return X509_SIG_RSA_PSS_SHA384;
+            }
+            if hash_id == 512 {
+                return X509_SIG_RSA_PSS_SHA512;
+            }
         }
         return 0;
     }
@@ -464,15 +562,18 @@ fn x509_parse_certificate(der: &List<Int>) -> Option<X509Certificate> {
     }
     let top = match x509_der_at(der, 0, der.len()) {
         Some(element) => element,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
-    if !x509_der_is(&top, 0, true, 16)
-        || x509_der_end(&top) != der.len() {
+    if !x509_der_is(&top, 0, true, 16) || x509_der_end(&top) != der.len() {
         return Option::None;
     }
     let parts = match x509_der_children(der, &top) {
         Some(list) => list,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
     if parts.len() != 3 {
         return Option::None;
@@ -480,9 +581,7 @@ fn x509_parse_certificate(der: &List<Int>) -> Option<X509Certificate> {
     let tbs_element = parts[0];
     let outer_alg = parts[1];
     let sig_element = parts[2];
-    if !x509_der_is(&tbs_element, 0, true, 16)
-        || !x509_der_is(&outer_alg, 0, true, 16)
-        || !x509_der_is(&sig_element, 0, false, 3) {
+    if !x509_der_is(&tbs_element, 0, true, 16) || !x509_der_is(&outer_alg, 0, true, 16) || !x509_der_is(&sig_element, 0, false, 3) {
         return Option::None;
     }
     var cert = x509_empty_cert();
@@ -499,7 +598,9 @@ fn x509_parse_certificate(der: &List<Int>) -> Option<X509Certificate> {
     cert.signature = crypto_slice(&sig_content, 1, sig_content.len() - 1);
     let tbs = match x509_der_children(der, &tbs_element) {
         Some(list) => list,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
     var at = 0;
     if tbs.len() > 0 && tbs[0].cls == 2 && tbs[0].tag == 0 {
@@ -513,36 +614,51 @@ fn x509_parse_certificate(der: &List<Int>) -> Option<X509Certificate> {
     if x509_sig_alg_of(der, &inner_alg) != cert.sig_alg {
         return Option::None;
     }
+    let serial_content = x509_der_content(der, &tbs[at]);
+    var serial_at = 0;
+    while serial_at + 1 < serial_content.len() && serial_content[serial_at] == 0 {
+        serial_at = serial_at + 1;
+    }
+    cert.serial_bytes = crypto_slice(&serial_content, serial_at, serial_content.len() - serial_at);
+    cert.serial = crypto_slice(&cert.serial_bytes, 0, cert.serial_bytes.len());
     cert.issuer_der = x509_der_full(der, &tbs[at + 2]);
     let validity = match x509_der_children(der, &tbs[at + 3]) {
         Some(list) => list,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
     if validity.len() != 2 {
         return Option::None;
     }
-    cert.not_before = match x509_parse_time(validity[0].tag,
-            &x509_der_content(der, &validity[0])) {
+    cert.not_before = match x509_parse_time(validity[0].tag, &x509_der_content(der, &validity[0])) {
         Some(v) => v,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
-    cert.not_after = match x509_parse_time(validity[1].tag,
-            &x509_der_content(der, &validity[1])) {
+    cert.not_after = match x509_parse_time(validity[1].tag, &x509_der_content(der, &validity[1])) {
         Some(v) => v,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
     cert.subject_der = x509_der_full(der, &tbs[at + 4]);
     // SubjectPublicKeyInfo
     let spki = match x509_der_children(der, &tbs[at + 5]) {
         Some(list) => list,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
     if spki.len() != 2 || !x509_der_is(&spki[1], 0, false, 3) {
         return Option::None;
     }
     let spki_alg = match x509_der_children(der, &spki[0]) {
         Some(list) => list,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
     if spki_alg.len() < 1 || !x509_der_is(&spki_alg[0], 0, false, 6) {
         return Option::None;
@@ -553,59 +669,74 @@ fn x509_parse_certificate(der: &List<Int>) -> Option<X509Certificate> {
         return Option::None;
     }
     let key_bytes = crypto_slice(&key_bits, 1, key_bits.len() - 1);
+    cert.public_key_bytes = crypto_slice(&key_bytes, 0, key_bytes.len());
     if key_oid == "1.2.840.113549.1.1.1" {
         // RSAPublicKey ::= SEQUENCE { modulus, publicExponent }
         let rsa_seq = match x509_der_at(&key_bytes, 0, key_bytes.len()) {
             Some(element) => element,
-            None => { return Option::None; }
+            None => {
+                return Option::None;
+            },
         };
-        if !x509_der_is(&rsa_seq, 0, true, 16)
-            || x509_der_end(&rsa_seq) != key_bytes.len() {
+        if !x509_der_is(&rsa_seq, 0, true, 16) || x509_der_end(&rsa_seq) != key_bytes.len() {
             return Option::None;
         }
         let rsa_parts = match x509_der_children(&key_bytes, &rsa_seq) {
             Some(list) => list,
-            None => { return Option::None; }
+            None => {
+                return Option::None;
+            },
         };
         if rsa_parts.len() != 2 {
             return Option::None;
         }
-        cert.rsa_modulus = match x509_der_integer_bn(
-                &x509_der_content(&key_bytes, &rsa_parts[0])) {
+        cert.rsa_modulus = match x509_der_integer_bn(&x509_der_content(&key_bytes, &rsa_parts[0])) {
             Some(v) => v,
-            None => { return Option::None; }
+            None => {
+                return Option::None;
+            },
         };
-        cert.rsa_exponent = match x509_der_integer_bn(
-                &x509_der_content(&key_bytes, &rsa_parts[1])) {
+        cert.rsa_exponent = match x509_der_integer_bn(&x509_der_content(&key_bytes, &rsa_parts[1])) {
             Some(v) => v,
-            None => { return Option::None; }
+            None => {
+                return Option::None;
+            },
         };
-        if crypto_bn_bit_len(&cert.rsa_modulus) < 2048
-            || crypto_bn_cmp(&cert.rsa_exponent, &[3]) < 0
-            || (cert.rsa_exponent[0] & 1) == 0 {
+        if crypto_bn_bit_len(&cert.rsa_modulus) < 2048 || crypto_bn_cmp(&cert.rsa_exponent, &[3]) < 0 || (cert.rsa_exponent[0] & 1) == 0 {
             return Option::None;
         }
         cert.key_kind = X509_KEY_RSA;
     } else if key_oid == "1.2.840.10045.2.1" {
-        // EC public key; parameters must name prime256v1 and
-        // the point must be uncompressed and on the curve.
-        if spki_alg.len() != 2
-            || !x509_der_is(&spki_alg[1], 0, false, 6)
-            || x509_oid_string(&x509_der_content(der, &spki_alg[1]))
-                != "1.2.840.10045.3.1.7" {
+        // EC public key; parameters must name prime256v1 or
+        // secp384r1 and the point must be uncompressed and
+        // on the curve.
+        if spki_alg.len() != 2 || !x509_der_is(&spki_alg[1], 0, false, 6) {
             return Option::None;
         }
-        if key_bytes.len() != 65 || key_bytes[0] != 4 {
+        let curve_oid = x509_oid_string(&x509_der_content(der, &spki_alg[1]));
+        if curve_oid == "1.2.840.10045.3.1.7" {
+            if key_bytes.len() != 65 || key_bytes[0] != 4 {
+                return Option::None;
+            }
+            cert.ec_x = crypto_bn_from_bytes_be(&crypto_slice(&key_bytes, 1, 32));
+            cert.ec_y = crypto_bn_from_bytes_be(&crypto_slice(&key_bytes, 33, 32));
+            if !p256_point_on_curve(&cert.ec_x, &cert.ec_y) {
+                return Option::None;
+            }
+            cert.key_kind = X509_KEY_EC_P256;
+        } else if curve_oid == "1.3.132.0.34" {
+            if key_bytes.len() != 97 || key_bytes[0] != 4 {
+                return Option::None;
+            }
+            cert.ec_x = crypto_bn_from_bytes_be(&crypto_slice(&key_bytes, 1, 48));
+            cert.ec_y = crypto_bn_from_bytes_be(&crypto_slice(&key_bytes, 49, 48));
+            if !p384_point_on_curve(&cert.ec_x, &cert.ec_y) {
+                return Option::None;
+            }
+            cert.key_kind = X509_KEY_EC_P384;
+        } else {
             return Option::None;
         }
-        cert.ec_x = crypto_bn_from_bytes_be(
-            &crypto_slice(&key_bytes, 1, 32));
-        cert.ec_y = crypto_bn_from_bytes_be(
-            &crypto_slice(&key_bytes, 33, 32));
-        if !p256_point_on_curve(&cert.ec_x, &cert.ec_y) {
-            return Option::None;
-        }
-        cert.key_kind = X509_KEY_EC_P256;
     } else {
         return Option::None;
     }
@@ -616,20 +747,22 @@ fn x509_parse_certificate(der: &List<Int>) -> Option<X509Certificate> {
         if field.cls == 2 && field.tag == 3 && field.constructed {
             let wrapper = match x509_der_children(der, &field) {
                 Some(list) => list,
-                None => { return Option::None; }
+                None => {
+                    return Option::None;
+                },
             };
-            if wrapper.len() != 1
-                || !x509_der_is(&wrapper[0], 0, true, 16) {
+            if wrapper.len() != 1 || !x509_der_is(&wrapper[0], 0, true, 16) {
                 return Option::None;
             }
             let extensions = match x509_der_children(der, &wrapper[0]) {
                 Some(list) => list,
-                None => { return Option::None; }
+                None => {
+                    return Option::None;
+                },
             };
             var e = 0;
             while e < extensions.len() {
-                let parsed = x509_parse_extension(der,
-                    &extensions[e], &mut cert);
+                let parsed = x509_parse_extension(der, &extensions[e], &mut cert);
                 if !parsed {
                     return Option::None;
                 }
@@ -644,16 +777,422 @@ fn x509_parse_certificate(der: &List<Int>) -> Option<X509Certificate> {
     }
     return Option::Some(cert);
 }
+
+
+// ---------- closure stage 6: name constraints, AIA, CRL DP ----------
+
+fn x509_hex2(b: Int) -> String {
+    let digits = "0123456789abcdef";
+    return digits.slice(b >> 4, (b >> 4) + 1) + digits.slice(b & 15, (b & 15) + 1);
+}
+
+// Canonical-ish IPv6 text: eight lowercase hex groups, no
+// compression (comparison form for SAN/constraint matching is
+// the parsed bytes, this is display + hostname comparison
+// after the caller normalises through x509_ipv6_canonical).
+fn x509_ipv6_text(addr: &List<Int>) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < 8 {
+        let group = addr[i * 2] << 8 | addr[i * 2 + 1];
+        var text = x509_hex2(group >> 8 & 255) + x509_hex2(group & 255);
+        var at = 0;
+        while at + 1 < text.len() && text.byte_at(at) == 48 {
+            at = at + 1;
+        }
+        pieces.push(text.slice(at, text.len()));
+        i = i + 1;
+    }
+    var out = pieces[0].slice(0, pieces[0].len());
+    i = 1;
+    while i < 8 {
+        out = out + ":" + pieces[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+// Parse an IPv4/IPv6 literal to address bytes; [] if invalid.
+fn x509_ip_bytes(text: &String) -> List<Int> {
+    if x509_find(text, &":") >= 0 {
+        return x509_ipv6_bytes(text);
+    }
+    var parts: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= text.len() {
+        if i == text.len() || text.byte_at(i) == 46 {
+            parts.push(text.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if parts.len() != 4 {
+        return [];
+    }
+    var out: List<Int> = [];
+    i = 0;
+    while i < 4 {
+        if parts[i].len() == 0 || parts[i].len() > 3 {
+            return [];
+        }
+        var value = 0;
+        var j = 0;
+        while j < parts[i].len() {
+            let b = parts[i].byte_at(j);
+            if b < 48 || b > 57 {
+                return [];
+            }
+            value = value * 10 + b - 48;
+            j = j + 1;
+        }
+        if value > 255 {
+            return [];
+        }
+        out.push(value);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn x509_ipv6_bytes(text: &String) -> List<Int> {
+    // Split on "::" at most once.
+    let dc = x509_find(text, &"::");
+    var head = text.slice(0, text.len());
+    var tail = "";
+    var has_dc = false;
+    if dc >= 0 {
+        has_dc = true;
+        head = text.slice(0, dc);
+        tail = text.slice(dc + 2, text.len());
+        if x509_find(&tail, &"::") >= 0 {
+            return [];
+        }
+    }
+    let head_groups = x509_ipv6_groups(&head);
+    let tail_groups = x509_ipv6_groups(&tail);
+    if head_groups.len() > 8 || tail_groups.len() > 8 {
+        return [];
+    }
+    var groups: List<Int> = [];
+    var i = 0;
+    if has_dc {
+        if head_groups.len() + tail_groups.len() > 7 {
+            return [];
+        }
+        while i < head_groups.len() {
+            if head_groups[i] < 0 {
+                return [];
+            }
+            groups.push(head_groups[i]);
+            i = i + 1;
+        }
+        var zeros = 8 - head_groups.len() - tail_groups.len();
+        while zeros > 0 {
+            groups.push(0);
+            zeros = zeros - 1;
+        }
+        i = 0;
+        while i < tail_groups.len() {
+            if tail_groups[i] < 0 {
+                return [];
+            }
+            groups.push(tail_groups[i]);
+            i = i + 1;
+        }
+    } else {
+        if head_groups.len() != 8 {
+            return [];
+        }
+        while i < 8 {
+            if head_groups[i] < 0 {
+                return [];
+            }
+            groups.push(head_groups[i]);
+            i = i + 1;
+        }
+    }
+    var out: List<Int> = [];
+    i = 0;
+    while i < 8 {
+        out.push(groups[i] >> 8 & 255);
+        out.push(groups[i] & 255);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Colon-separated hex groups; [-1] marks invalid input.
+fn x509_ipv6_groups(text: &String) -> List<Int> {
+    if text.len() == 0 {
+        return [];
+    }
+    var groups: List<Int> = [];
+    var start = 0;
+    var i = 0;
+    while i <= text.len() {
+        if i == text.len() || text.byte_at(i) == 58 {
+            let piece = text.slice(start, i);
+            if piece.len() == 0 || piece.len() > 4 {
+                return [0 - 1];
+            }
+            var value = 0;
+            var j = 0;
+            while j < piece.len() {
+                let b = piece.byte_at(j);
+                var digit = 0 - 1;
+                if b >= 48 && b <= 57 {
+                    digit = b - 48;
+                } else if b >= 97 && b <= 102 {
+                    digit = b - 87;
+                } else if b >= 65 && b <= 70 {
+                    digit = b - 55;
+                }
+                if digit < 0 {
+                    return [0 - 1];
+                }
+                value = value * 16 + digit;
+                j = j + 1;
+            }
+            groups.push(value);
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return groups;
+}
+
+// One GeneralSubtree base name into the right constraint
+// list. Unsupported name forms reject the certificate:
+// a critical name-constraints extension we cannot process
+// must never be silently ignored (RFC 5280 4.2.1.10).
+fn x509_nc_add(cert: &mut X509Certificate, permitted: Bool, name: &DerElement, value: &List<Int>) -> Bool {
+    if name.cls != 2 || name.constructed {
+        return false;
+    }
+    let content = x509_der_content(value, name);
+    if name.tag == 2 {
+        let text = x509_lower_ascii(&crypto_string_of(&content));
+        if permitted {
+            cert.permitted_dns.push(text.slice(0, text.len()));
+            cert.nc_permitted_dns.push(text);
+        } else {
+            cert.excluded_dns.push(text.slice(0, text.len()));
+            cert.nc_excluded_dns.push(text);
+        }
+        return true;
+    }
+    if name.tag == 1 {
+        let text = x509_lower_ascii(&crypto_string_of(&content));
+        if permitted {
+            cert.nc_permitted_email.push(text);
+        } else {
+            cert.nc_excluded_email.push(text);
+        }
+        return true;
+    }
+    if name.tag == 6 {
+        let text = x509_lower_ascii(&crypto_string_of(&content));
+        if permitted {
+            cert.nc_permitted_uri.push(text);
+        } else {
+            cert.nc_excluded_uri.push(text);
+        }
+        return true;
+    }
+    if name.tag == 7 {
+        // Address + mask: 8 bytes (IPv4) or 32 (IPv6).
+        if content.len() != 8 && content.len() != 32 {
+            return false;
+        }
+        let half = content.len() / 2;
+        var encoded = "";
+        var i = 0;
+        while i < content.len() {
+            encoded = encoded + x509_hex2(content[i]);
+            i = i + 1;
+        }
+        if half == 4 {
+            encoded = to_string(content[0]) + "." + to_string(content[1]) + "." + to_string(content[2]) + "." + to_string(content[3]) + "/" + to_string(content[4]) + "." + to_string(content[5]) + "." + to_string(content[6]) + "." + to_string(content[7]);
+        }
+        if permitted {
+            cert.permitted_ips.push(encoded.slice(0, encoded.len()));
+            cert.nc_permitted_ip.push(encoded);
+        } else {
+            cert.excluded_ips.push(encoded.slice(0, encoded.len()));
+            cert.nc_excluded_ip.push(encoded);
+        }
+        return true;
+    }
+    return false;
+}
+
+fn x509_parse_name_constraints(value: &List<Int>, cert: &mut X509Certificate) -> Bool {
+    let seq = match x509_der_at(value, 0, value.len()) {
+        Some(el) => el,
+        None => {
+            return false;
+        },
+    };
+    if !x509_der_is(&seq, 0, true, 16) {
+        return false;
+    }
+    let fields = match x509_der_children(value, &seq) {
+        Some(list) => list,
+        None => {
+            return false;
+        },
+    };
+    if fields.len() == 0 || fields.len() > 2 {
+        return false;
+    }
+    cert.has_name_constraints = true;
+    var f = 0;
+    while f < fields.len() {
+        let field = fields[f];
+        if field.cls != 2 || !field.constructed || field.tag > 1 {
+            return false;
+        }
+        let permitted = field.tag == 0;
+        let subtrees = match x509_der_children(value, &field) {
+            Some(list) => list,
+            None => {
+                return false;
+            },
+        };
+        if subtrees.len() == 0 {
+            return false;
+        }
+        var i = 0;
+        while i < subtrees.len() {
+            let parts = match x509_der_children(value, &subtrees[i]) {
+                Some(list) => list,
+                None => {
+                    return false;
+                },
+            };
+            if parts.len() == 0 {
+                return false;
+            }
+            if !x509_nc_add(cert, permitted, &parts[0], value) {
+                return false;
+            }
+            i = i + 1;
+        }
+        f = f + 1;
+    }
+    return true;
+}
+
+fn x509_parse_aia(value: &List<Int>, cert: &mut X509Certificate) -> Bool {
+    let seq = match x509_der_at(value, 0, value.len()) {
+        Some(el) => el,
+        None => {
+            return false;
+        },
+    };
+    let descriptions = match x509_der_children(value, &seq) {
+        Some(list) => list,
+        None => {
+            return false;
+        },
+    };
+    var i = 0;
+    while i < descriptions.len() {
+        let parts = match x509_der_children(value, &descriptions[i]) {
+            Some(list) => list,
+            None => {
+                return false;
+            },
+        };
+        if parts.len() != 2 || !x509_der_is(&parts[0], 0, false, 6) {
+            return false;
+        }
+        let method = x509_oid_string(&x509_der_content(value, &parts[0]));
+        if parts[1].cls == 2 && parts[1].tag == 6 && !parts[1].constructed {
+            let uri = crypto_string_of(&x509_der_content(value, &parts[1]));
+            if method == "1.3.6.1.5.5.7.48.2" {
+                cert.aia_issuer_urls.push(uri.slice(0, uri.len()));
+                cert.aia_ca_issuers.push(uri);
+            } else if method == "1.3.6.1.5.5.7.48.1" {
+                cert.aia_ocsp_urls.push(uri.slice(0, uri.len()));
+                cert.aia_ocsp.push(uri);
+            }
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn x509_parse_crl_dp(value: &List<Int>, cert: &mut X509Certificate) -> Bool {
+    let seq = match x509_der_at(value, 0, value.len()) {
+        Some(el) => el,
+        None => {
+            return false;
+        },
+    };
+    let points = match x509_der_children(value, &seq) {
+        Some(list) => list,
+        None => {
+            return false;
+        },
+    };
+    var i = 0;
+    while i < points.len() {
+        let fields = match x509_der_children(value, &points[i]) {
+            Some(list) => list,
+            None => {
+                return false;
+            },
+        };
+        var f = 0;
+        while f < fields.len() {
+            if fields[f].cls == 2 && fields[f].tag == 0 && fields[f].constructed {
+                let inner = match x509_der_children(value, &fields[f]) {
+                    Some(list) => list,
+                    None => {
+                        return false;
+                    },
+                };
+                var k = 0;
+                while k < inner.len() {
+                    if inner[k].cls == 2 && inner[k].tag == 0 && inner[k].constructed {
+                        let names = match x509_der_children(value, &inner[k]) {
+                            Some(list) => list,
+                            None => {
+                                return false;
+                            },
+                        };
+                        var n = 0;
+                        while n < names.len() {
+                            if names[n].cls == 2 && names[n].tag == 6 && !names[n].constructed {
+                                let crl_url = crypto_string_of(&x509_der_content(value, &names[n]));
+                                cert.crl_urls.push(crl_url.slice(0, crl_url.len()));
+                                cert.crl_distribution_points.push(crl_url);
+                            }
+                            n = n + 1;
+                        }
+                    }
+                    k = k + 1;
+                }
+            }
+            f = f + 1;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
 // One extension; false rejects the certificate (malformed, or a
 // critical extension this implementation does not process).
-fn x509_parse_extension(der: &List<Int>, element: &DerElement,
-        cert: &mut X509Certificate) -> Bool {
+fn x509_parse_extension(der: &List<Int>, element: &DerElement, cert: &mut X509Certificate) -> Bool {
     let parts = match x509_der_children(der, element) {
         Some(list) => list,
-        None => { return false; }
+        None => {
+            return false;
+        },
     };
-    if parts.len() < 2 || parts.len() > 3
-        || !x509_der_is(&parts[0], 0, false, 6) {
+    if parts.len() < 2 || parts.len() > 3 || !x509_der_is(&parts[0], 0, false, 6) {
         return false;
     }
     let oid = x509_oid_string(&x509_der_content(der, &parts[0]));
@@ -675,27 +1214,32 @@ fn x509_parse_extension(der: &List<Int>, element: &DerElement,
         // subjectAltName ::= SEQUENCE OF GeneralName
         let seq = match x509_der_at(&value, 0, value.len()) {
             Some(el) => el,
-            None => { return false; }
+            None => {
+                return false;
+            },
         };
         let names = match x509_der_children(&value, &seq) {
             Some(list) => list,
-            None => { return false; }
+            None => {
+                return false;
+            },
         };
         var i = 0;
         while i < names.len() {
             let name = names[i];
             if name.cls == 2 && name.tag == 2 && !name.constructed {
-                let text = crypto_string_of(
-                    &x509_der_content(&value, &name));
+                let text = crypto_string_of(&x509_der_content(&value, &name));
                 cert.san_dns.push(text);
-            } else if name.cls == 2 && name.tag == 7
-                && !name.constructed {
+            } else if name.cls == 2 && name.tag == 1 && !name.constructed {
+                cert.san_emails.push(crypto_string_of(&x509_der_content(&value, &name)));
+            } else if name.cls == 2 && name.tag == 6 && !name.constructed {
+                cert.san_uris.push(crypto_string_of(&x509_der_content(&value, &name)));
+            } else if name.cls == 2 && name.tag == 7 && !name.constructed {
                 let addr = x509_der_content(&value, &name);
                 if addr.len() == 4 {
-                    cert.san_ips.push(to_string(addr[0]) + "."
-                        + to_string(addr[1]) + "."
-                        + to_string(addr[2]) + "."
-                        + to_string(addr[3]));
+                    cert.san_ips.push(to_string(addr[0]) + "." + to_string(addr[1]) + "." + to_string(addr[2]) + "." + to_string(addr[3]));
+                } else if addr.len() == 16 {
+                    cert.san_ips.push(x509_ipv6_text(&addr));
                 }
             }
             i = i + 1;
@@ -707,11 +1251,15 @@ fn x509_parse_extension(der: &List<Int>, element: &DerElement,
         // FALSE, pathLenConstraint INTEGER OPTIONAL }
         let seq = match x509_der_at(&value, 0, value.len()) {
             Some(el) => el,
-            None => { return false; }
+            None => {
+                return false;
+            },
         };
         let fields = match x509_der_children(&value, &seq) {
             Some(list) => list,
-            None => { return false; }
+            None => {
+                return false;
+            },
         };
         cert.has_basic_constraints = true;
         cert.is_ca = false;
@@ -722,10 +1270,11 @@ fn x509_parse_extension(der: &List<Int>, element: &DerElement,
                 let flag = x509_der_content(&value, &fields[i]);
                 cert.is_ca = flag.len() == 1 && flag[0] != 0;
             } else if x509_der_is(&fields[i], 0, false, 2) {
-                let number = match x509_der_integer_bn(
-                        &x509_der_content(&value, &fields[i])) {
+                let number = match x509_der_integer_bn(&x509_der_content(&value, &fields[i])) {
                     Some(v) => v,
-                    None => { return false; }
+                    None => {
+                        return false;
+                    },
                 };
                 if number.len() > 1 {
                     cert.path_len = 1000000;
@@ -744,7 +1293,9 @@ fn x509_parse_extension(der: &List<Int>, element: &DerElement,
         // bit 5 keyCertSign (MSB-first within the first byte).
         let bits = match x509_der_at(&value, 0, value.len()) {
             Some(el) => el,
-            None => { return false; }
+            None => {
+                return false;
+            },
         };
         if !x509_der_is(&bits, 0, false, 3) {
             return false;
@@ -762,40 +1313,82 @@ fn x509_parse_extension(der: &List<Int>, element: &DerElement,
         // extKeyUsage ::= SEQUENCE OF OID
         let seq = match x509_der_at(&value, 0, value.len()) {
             Some(el) => el,
-            None => { return false; }
+            None => {
+                return false;
+            },
         };
         let usages = match x509_der_children(&value, &seq) {
             Some(list) => list,
-            None => { return false; }
+            None => {
+                return false;
+            },
         };
         cert.has_ext_key_usage = true;
         cert.ext_key_usage_server_auth = false;
         cert.ext_key_usage_client_auth = false;
         var i = 0;
         while i < usages.len() {
-            let usage = x509_oid_string(
-                &x509_der_content(&value, &usages[i]));
+            let usage = x509_oid_string(&x509_der_content(&value, &usages[i]));
             if usage == "1.3.6.1.5.5.7.3.1" || usage == "2.5.29.37.0" {
                 cert.ext_key_usage_server_auth = true;
             }
             if usage == "1.3.6.1.5.5.7.3.2" || usage == "2.5.29.37.0" {
                 cert.ext_key_usage_client_auth = true;
             }
+            if usage == "1.3.6.1.5.5.7.3.9" {
+                cert.ext_key_usage_ocsp_signing = true;
+            }
             i = i + 1;
         }
         return true;
     }
-    if oid == "2.5.29.14" || oid == "2.5.29.35"
-        || oid == "1.3.6.1.5.5.7.1.1" || oid == "2.5.29.31"
-        || oid == "1.3.6.1.4.1.11129.2.4.2" {
-        // subject/authority key identifiers, AIA, CRL
-        // distribution points, SCT list: recognized, not used
-        // for path validation here.
+    if oid == "2.5.29.30" {
+        return x509_parse_name_constraints(&value, cert);
+    }
+    if oid == "1.3.6.1.5.5.7.1.1" {
+        return x509_parse_aia(&value, cert);
+    }
+    if oid == "2.5.29.31" {
+        return x509_parse_crl_dp(&value, cert);
+    }
+    if oid == "1.3.6.1.5.5.7.1.24" {
+        // TLS Feature (must-staple is feature 5, status_request).
+        let seq = match x509_der_at(&value, 0, value.len()) {
+            Some(el) => el,
+            None => {
+                return false;
+            },
+        };
+        let features = match x509_der_children(&value, &seq) {
+            Some(list) => list,
+            None => {
+                return false;
+            },
+        };
+        var fi = 0;
+        while fi < features.len() {
+            let num = match x509_der_integer_bn(&x509_der_content(&value, &features[fi])) {
+                Some(v) => v,
+                None => {
+                    return false;
+                },
+            };
+            if crypto_bn_cmp(&num, &[5]) == 0 {
+                cert.must_staple = true;
+            }
+            fi = fi + 1;
+        }
+        return true;
+    }
+    if oid == "2.5.29.14" || oid == "2.5.29.35" || oid == "1.3.6.1.4.1.11129.2.4.2" {
+        // subject/authority key identifiers, SCT list:
+        // recognized, not used for path validation here.
         return true;
     }
     // Anything else: reject when critical, ignore otherwise.
     return !critical;
 }
+
 // All CERTIFICATE blocks in a PEM text. None when a block is
 // malformed or a certificate does not parse.
 fn x509_parse_pem_all(pem: &String) -> Option<List<X509Certificate>> {
@@ -808,8 +1401,7 @@ fn x509_parse_pem_all(pem: &String) -> Option<List<X509Certificate>> {
         if begin < 0 {
             searching = false;
         } else {
-            let after_begin = rest.slice(begin + begin_marker.len(),
-                rest.len());
+            let after_begin = rest.slice(begin + begin_marker.len(), rest.len());
             let end_marker = "-----END CERTIFICATE-----";
             let end = x509_find(&after_begin, &end_marker);
             if end < 0 {
@@ -819,19 +1411,23 @@ fn x509_parse_pem_all(pem: &String) -> Option<List<X509Certificate>> {
             let cleaned = x509_strip_pem_body(&body);
             let der = match base64_decode_bytes(&cleaned) {
                 Some(bytes) => bytes,
-                None => { return Option::None; }
+                None => {
+                    return Option::None;
+                },
             };
             let cert = match x509_parse_certificate(&der) {
                 Some(parsed) => parsed,
-                None => { return Option::None; }
+                None => {
+                    return Option::None;
+                },
             };
             certs.push(cert);
-            rest = after_begin.slice(end + end_marker.len(),
-                after_begin.len());
+            rest = after_begin.slice(end + end_marker.len(), after_begin.len());
         }
     }
     return Option::Some(certs);
 }
+
 fn x509_find(haystack: &String, needle: &String) -> Int {
     var i = 0;
     while i + needle.len() <= haystack.len() {
@@ -842,6 +1438,7 @@ fn x509_find(haystack: &String, needle: &String) -> Int {
     }
     return 0 - 1;
 }
+
 fn x509_strip_pem_body(body: &String) -> String {
     var pieces: List<String> = [];
     var i = 0;
@@ -861,7 +1458,7 @@ fn x509_strip_pem_body(body: &String) -> String {
         var j = 0;
         while j < cur.len() {
             if j + 1 < cur.len() {
-                next.push(&cur[j] + &cur[j + 1]);
+                next.push(&cur[j] + (&cur[j + 1]));
             } else {
                 next.push(cur[j].slice(0, cur[j].len()));
             }
@@ -875,58 +1472,62 @@ fn x509_strip_pem_body(body: &String) -> String {
 // ---------- path validation ----------
 
 // Verify cert's signature with issuer's public key.
-fn x509_verify_signature(cert: &X509Certificate,
-        issuer: &X509Certificate) -> Bool {
-    if cert.sig_alg == X509_SIG_RSA_PKCS1_SHA256 {
+fn x509_verify_signature(cert: &X509Certificate, issuer: &X509Certificate) -> Bool {
+    if cert.sig_alg == X509_SIG_RSA_PKCS1_SHA256 || cert.sig_alg == X509_SIG_RSA_PKCS1_SHA384 || cert.sig_alg == X509_SIG_RSA_PKCS1_SHA512 {
         if issuer.key_kind != X509_KEY_RSA {
             return false;
         }
-        return rsa_pkcs1_sha256_verify(&issuer.rsa_modulus,
-            &issuer.rsa_exponent, &cert.tbs, &cert.signature);
+        return rsa_pkcs1_verify_hash(&issuer.rsa_modulus, &issuer.rsa_exponent, &cert.tbs, &cert.signature, x509_sig_hash_id(cert.sig_alg));
     }
-    if cert.sig_alg == X509_SIG_RSA_PSS_SHA256 {
+    if cert.sig_alg == X509_SIG_RSA_PSS_SHA256 || cert.sig_alg == X509_SIG_RSA_PSS_SHA384 || cert.sig_alg == X509_SIG_RSA_PSS_SHA512 {
         if issuer.key_kind != X509_KEY_RSA {
             return false;
         }
-        return rsa_pss_sha256_verify(&issuer.rsa_modulus,
-            &issuer.rsa_exponent, &cert.tbs, &cert.signature, 0 - 1);
+        return rsa_pss_verify_hash(&issuer.rsa_modulus, &issuer.rsa_exponent, &cert.tbs, &cert.signature, 0 - 1, x509_sig_hash_id(cert.sig_alg));
     }
-    if cert.sig_alg == X509_SIG_ECDSA_SHA256 {
-        if issuer.key_kind != X509_KEY_EC_P256 {
+    if cert.sig_alg == X509_SIG_ECDSA_SHA256 || cert.sig_alg == X509_SIG_ECDSA_SHA384 || cert.sig_alg == X509_SIG_ECDSA_SHA512 {
+        if issuer.key_kind != X509_KEY_EC_P256 && issuer.key_kind != X509_KEY_EC_P384 {
             return false;
         }
         // Ecdsa-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }
-        let seq = match x509_der_at(&cert.signature, 0,
-                cert.signature.len()) {
+        let seq = match x509_der_at(&cert.signature, 0, cert.signature.len()) {
             Some(element) => element,
-            None => { return false; }
+            None => {
+                return false;
+            },
         };
-        if !x509_der_is(&seq, 0, true, 16)
-            || x509_der_end(&seq) != cert.signature.len() {
+        if !x509_der_is(&seq, 0, true, 16) || x509_der_end(&seq) != cert.signature.len() {
             return false;
         }
         let parts = match x509_der_children(&cert.signature, &seq) {
             Some(list) => list,
-            None => { return false; }
+            None => {
+                return false;
+            },
         };
         if parts.len() != 2 {
             return false;
         }
-        let r = match x509_der_integer_bn(
-                &x509_der_content(&cert.signature, &parts[0])) {
+        let r = match x509_der_integer_bn(&x509_der_content(&cert.signature, &parts[0])) {
             Some(v) => v,
-            None => { return false; }
+            None => {
+                return false;
+            },
         };
-        let s = match x509_der_integer_bn(
-                &x509_der_content(&cert.signature, &parts[1])) {
+        let s = match x509_der_integer_bn(&x509_der_content(&cert.signature, &parts[1])) {
             Some(v) => v,
-            None => { return false; }
+            None => {
+                return false;
+            },
         };
-        return ecdsa_p256_sha256_verify(&issuer.ec_x, &issuer.ec_y,
-            &cert.tbs, &r, &s);
+        if issuer.key_kind == X509_KEY_EC_P384 {
+            return ecdsa_p384_verify_hash(&issuer.ec_x, &issuer.ec_y, &cert.tbs, &r, &s, x509_sig_hash_id(cert.sig_alg));
+        }
+        return ecdsa_p256_verify_hash(&issuer.ec_x, &issuer.ec_y, &cert.tbs, &r, &s, x509_sig_hash_id(cert.sig_alg));
     }
     return false;
 }
+
 fn x509_lower_ascii(text: &String) -> String {
     var pieces: List<String> = [];
     var i = 0;
@@ -940,6 +1541,7 @@ fn x509_lower_ascii(text: &String) -> String {
     }
     return x509_join_pieces(&pieces);
 }
+
 fn x509_join_pieces(pieces: &List<String>) -> String {
     var cur: List<String> = [];
     var i = 0;
@@ -955,7 +1557,7 @@ fn x509_join_pieces(pieces: &List<String>) -> String {
         var j = 0;
         while j < cur.len() {
             if j + 1 < cur.len() {
-                next.push(&cur[j] + &cur[j + 1]);
+                next.push(&cur[j] + (&cur[j + 1]));
             } else {
                 next.push(cur[j].slice(0, cur[j].len()));
             }
@@ -965,6 +1567,7 @@ fn x509_join_pieces(pieces: &List<String>) -> String {
     }
     return cur[0].slice(0, cur[0].len());
 }
+
 // One SAN dNSName against the hostname: exact (case-insensitive)
 // or a single left-most wildcard label ("*.example.com" matches
 // "a.example.com", not "example.com" or "a.b.example.com").
@@ -984,8 +1587,8 @@ fn x509_dns_name_matches(pattern: &String, hostname: &String) -> Bool {
     }
     return pat == host;
 }
-fn x509_hostname_matches(cert: &X509Certificate,
-        hostname: &String) -> Bool {
+
+fn x509_hostname_matches(cert: &X509Certificate, hostname: &String) -> Bool {
     var i = 0;
     while i < cert.san_dns.len() {
         if x509_dns_name_matches(&cert.san_dns[i], hostname) {
@@ -1002,10 +1605,9 @@ fn x509_hostname_matches(cert: &X509Certificate,
     }
     return false;
 }
+
 // Issuer-side checks for one link; "" when the link is good.
-fn x509_check_link(cert: &X509Certificate,
-        issuer: &X509Certificate, issuer_is_root: Bool,
-        ca_below: Int) -> String {
+fn x509_check_link(cert: &X509Certificate, issuer: &X509Certificate, issuer_is_root: Bool, ca_below: Int) -> String {
     if !crypto_ct_equal(&issuer.subject_der, &cert.issuer_der) {
         return "issuer name does not chain";
     }
@@ -1030,29 +1632,24 @@ fn x509_check_link(cert: &X509Certificate,
     }
     return "";
 }
+
 // Validate a presented chain (leaf first, as TLS sends it)
 // against caller-supplied trust anchors, for hostname at time
 // now_epoch (seconds). Ok(chain length) or Err(reason). There
 // is no option to skip any part of this.
-fn x509_verify_chain(chain: &List<X509Certificate>,
-        roots: &List<X509Certificate>, hostname: &String,
-        now_epoch: Int) -> Result<Int, String> {
-    return x509_verify_chain_purpose(chain, roots, hostname,
-        now_epoch, 0);
+fn x509_verify_chain(chain: &List<X509Certificate>, roots: &List<X509Certificate>, hostname: &String, now_epoch: Int) -> Result<Int, String> {
+    return x509_verify_chain_purpose(chain, roots, hostname, now_epoch, 0);
 }
+
 // Client-certificate path validation: same chain, validity
 // and usage rules, but no hostname (a client certificate
 // names a person/service, not a host) and the leaf must
 // allow clientAuth (or anyEKU) instead of serverAuth.
-fn x509_verify_client_chain(chain: &List<X509Certificate>,
-        roots: &List<X509Certificate>,
-        now_epoch: Int) -> Result<Int, String> {
-    return x509_verify_chain_purpose(chain, roots, &"",
-        now_epoch, 1);
+fn x509_verify_client_chain(chain: &List<X509Certificate>, roots: &List<X509Certificate>, now_epoch: Int) -> Result<Int, String> {
+    return x509_verify_chain_purpose(chain, roots, &"", now_epoch, 1);
 }
-fn x509_verify_chain_purpose(chain: &List<X509Certificate>,
-        roots: &List<X509Certificate>, hostname: &String,
-        now_epoch: Int, purpose: Int) -> Result<Int, String> {
+
+fn x509_verify_ordered_chain(chain: &List<X509Certificate>, roots: &List<X509Certificate>, hostname: &String, now_epoch: Int, purpose: Int) -> Result<Int, String> {
     if chain.len() == 0 {
         return Result::Err("empty certificate chain");
     }
@@ -1062,24 +1659,19 @@ fn x509_verify_chain_purpose(chain: &List<X509Certificate>,
     if roots.len() == 0 {
         return Result::Err("no trust anchors supplied");
     }
-    if now_epoch < chain[0].not_before
-        || now_epoch > chain[0].not_after {
+    if now_epoch < chain[0].not_before || now_epoch > chain[0].not_after {
         return Result::Err("leaf certificate expired or not yet valid");
     }
-    if purpose == 0
-        && !x509_hostname_matches(&chain[0], hostname) {
+    if purpose == 0 && !x509_hostname_matches(&chain[0], hostname) {
         return Result::Err("hostname does not match certificate");
     }
-    if chain[0].has_key_usage
-        && !chain[0].key_usage_digital_signature {
+    if chain[0].has_key_usage && !chain[0].key_usage_digital_signature {
         return Result::Err("leaf keyUsage lacks digitalSignature");
     }
-    if purpose == 0 && chain[0].has_ext_key_usage
-        && !chain[0].ext_key_usage_server_auth {
+    if purpose == 0 && chain[0].has_ext_key_usage && !chain[0].ext_key_usage_server_auth {
         return Result::Err("leaf extendedKeyUsage lacks serverAuth");
     }
-    if purpose == 1 && chain[0].has_ext_key_usage
-        && !chain[0].ext_key_usage_client_auth {
+    if purpose == 1 && chain[0].has_ext_key_usage && !chain[0].ext_key_usage_client_auth {
         return Result::Err("leaf extendedKeyUsage lacks clientAuth");
     }
     if chain[0].has_basic_constraints && chain[0].is_ca {
@@ -1087,12 +1679,11 @@ fn x509_verify_chain_purpose(chain: &List<X509Certificate>,
     }
     // Each presented certificate is issued by the next one; the
     // last is issued by a trust anchor.
+    var chosen_root = 0 - 1;
     var i = 0;
     while i < chain.len() {
-        if now_epoch < chain[i].not_before
-            || now_epoch > chain[i].not_after {
-            return Result::Err(
-                "certificate expired or not yet valid");
+        if now_epoch < chain[i].not_before || now_epoch > chain[i].not_after {
+            return Result::Err("certificate expired or not yet valid");
         }
         // CA certificates below the issuer: the presented
         // intermediates between leaf and this issuer.
@@ -1104,16 +1695,22 @@ fn x509_verify_chain_purpose(chain: &List<X509Certificate>,
         }
         var problem = "issuer not in trust anchors";
         if i + 1 < chain.len() {
-            problem = x509_check_link(&chain[i], &chain[i + 1],
-                false, ca_below);
+            problem = x509_check_link(&chain[i], &chain[i + 1], false, ca_below);
         } else {
+            // Cross-signed roots: try every anchor with a
+            // matching subject until one verifies.
             var r = 0;
             while r < roots.len() {
-                if crypto_ct_equal(&roots[r].subject_der,
-                        &chain[i].issuer_der) {
-                    problem = x509_check_link(&chain[i], &roots[r],
-                        true, ca_below);
-                    r = roots.len();
+                if crypto_ct_equal(&roots[r].subject_der, &chain[i].issuer_der) {
+                    let attempt = x509_check_link(&chain[i], &roots[r], true, ca_below);
+                    if attempt.len() == 0 {
+                        problem = "";
+                        chosen_root = r;
+                        r = roots.len();
+                    } else {
+                        problem = attempt;
+                        r = r + 1;
+                    }
                 } else {
                     r = r + 1;
                 }
@@ -1124,7 +1721,185 @@ fn x509_verify_chain_purpose(chain: &List<X509Certificate>,
         }
         i = i + 1;
     }
+    // Name constraints from every issuer above each
+    // certificate (including the trust anchor) apply to
+    // that certificate's names; self-issued intermediates
+    // are exempt unless they are the leaf (RFC 5280 6.1.4).
+    i = 0;
+    while i < chain.len() {
+        let self_issued = crypto_ct_equal(&chain[i].subject_der, &chain[i].issuer_der);
+        if i == 0 || !self_issued {
+            var j = i + 1;
+            while j < chain.len() {
+                let problem = x509_nc_check_cert(&chain[i], &chain[j]);
+                if problem.len() > 0 {
+                    return Result::Err(problem);
+                }
+                j = j + 1;
+            }
+            if chosen_root >= 0 {
+                let problem = x509_nc_check_cert(&chain[i], &roots[chosen_root]);
+                if problem.len() > 0 {
+                    return Result::Err(problem);
+                }
+            }
+        }
+        i = i + 1;
+    }
     return Result::Ok(chain.len());
+}
+
+// Path search over a pool of intermediates (cross-signed /
+// out-of-order / extra certificates): depth-first from the
+// leaf, each candidate issuer tried in pool order, bounded
+// depth, no certificate repeated in a path. The ordered
+// verifier above still checks every link, validity, usage
+// and name constraints on the candidate path.
+fn x509_pool_search(path: &List<X509Certificate>, pool: &List<X509Certificate>, roots: &List<X509Certificate>, hostname: &String, now_epoch: Int, purpose: Int) -> Result<Int, String> {
+    match x509_verify_ordered_chain(path, roots, hostname, now_epoch, purpose) {
+        Ok(n) => {
+            return Result::Ok(n);
+        },
+        Err(reason) => {
+            var last_error = crypto_string_of(&crypto_bytes_of(&reason));
+            if path.len() >= 10 {
+                return Result::Err(crypto_string_of(&crypto_bytes_of(&last_error)));
+            }
+            let last = path[path.len() - 1];
+            var i = 0;
+            while i < pool.len() {
+                if crypto_ct_equal(&pool[i].subject_der, &last.issuer_der) {
+                    var already = false;
+                    var k = 0;
+                    while k < path.len() {
+                        if crypto_ct_equal(&path[k].raw, &pool[i].raw) {
+                            already = true;
+                        }
+                        k = k + 1;
+                    }
+                    if !already {
+                        var extended: List<X509Certificate> = [];
+                        k = 0;
+                        while k < path.len() {
+                            extended.push(path[k]);
+                            k = k + 1;
+                        }
+                        extended.push(pool[i]);
+                        match x509_pool_search(&extended, pool, roots, hostname, now_epoch, purpose) {
+                            Ok(n) => {
+                                return Result::Ok(n);
+                            },
+                            Err(inner) => {
+                                let inner_len = inner.len();
+                                last_error = inner.slice(0, inner_len);
+                            },
+                        };
+                    }
+                }
+                i = i + 1;
+            }
+            return Result::Err(last_error);
+        },
+    };
+}
+
+// Verify with an explicit intermediate pool in addition to
+// whatever the presented chain carries.
+fn x509_verify_chain_pool(chain: &List<X509Certificate>, pool: &List<X509Certificate>, roots: &List<X509Certificate>, hostname: &String, now_epoch: Int, purpose: Int) -> Result<Int, String> {
+    if chain.len() == 0 {
+        return Result::Err("empty certificate chain");
+    }
+    var combined: List<X509Certificate> = [];
+    var i = 1;
+    while i < chain.len() {
+        combined.push(chain[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < pool.len() {
+        combined.push(pool[i]);
+        i = i + 1;
+    }
+    return x509_pool_search(&[chain[0]], &combined, roots, hostname, now_epoch, purpose);
+}
+
+fn x509_clone_strings(values: &List<String>) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < values.len() {
+        out.push(values[i].slice(0, values[i].len()));
+        i = i + 1;
+    }
+    return out;
+}
+
+// Deep copy (closure stage 3; dropped in the stage-6 merge).
+fn x509_clone_cert(cert: &X509Certificate) -> X509Certificate {
+    var copy = x509_empty_cert();
+    copy.raw = crypto_slice(&cert.raw, 0, cert.raw.len());
+    copy.tbs = crypto_slice(&cert.tbs, 0, cert.tbs.len());
+    copy.issuer_der = crypto_slice(&cert.issuer_der, 0, cert.issuer_der.len());
+    copy.subject_der = crypto_slice(&cert.subject_der, 0, cert.subject_der.len());
+    copy.not_before = cert.not_before;
+    copy.not_after = cert.not_after;
+    copy.key_kind = cert.key_kind;
+    copy.rsa_modulus = crypto_slice(&cert.rsa_modulus, 0, cert.rsa_modulus.len());
+    copy.rsa_exponent = crypto_slice(&cert.rsa_exponent, 0, cert.rsa_exponent.len());
+    copy.ec_x = crypto_slice(&cert.ec_x, 0, cert.ec_x.len());
+    copy.ec_y = crypto_slice(&cert.ec_y, 0, cert.ec_y.len());
+    copy.san_dns = x509_clone_strings(&cert.san_dns);
+    copy.san_ips = x509_clone_strings(&cert.san_ips);
+    copy.has_basic_constraints = cert.has_basic_constraints;
+    copy.is_ca = cert.is_ca;
+    copy.path_len = cert.path_len;
+    copy.has_key_usage = cert.has_key_usage;
+    copy.key_usage_digital_signature = cert.key_usage_digital_signature;
+    copy.key_usage_cert_sign = cert.key_usage_cert_sign;
+    copy.has_ext_key_usage = cert.has_ext_key_usage;
+    copy.ext_key_usage_server_auth = cert.ext_key_usage_server_auth;
+    copy.ext_key_usage_client_auth = cert.ext_key_usage_client_auth;
+    copy.sig_alg = cert.sig_alg;
+    copy.signature = crypto_slice(&cert.signature, 0, cert.signature.len());
+    copy.serial_bytes = crypto_slice(&cert.serial_bytes, 0, cert.serial_bytes.len());
+    copy.public_key_bytes = crypto_slice(&cert.public_key_bytes, 0, cert.public_key_bytes.len());
+    copy.san_emails = x509_clone_strings(&cert.san_emails);
+    copy.san_uris = x509_clone_strings(&cert.san_uris);
+    copy.has_name_constraints = cert.has_name_constraints;
+    copy.nc_permitted_dns = x509_clone_strings(&cert.nc_permitted_dns);
+    copy.nc_excluded_dns = x509_clone_strings(&cert.nc_excluded_dns);
+    copy.nc_permitted_ip = x509_clone_strings(&cert.nc_permitted_ip);
+    copy.nc_excluded_ip = x509_clone_strings(&cert.nc_excluded_ip);
+    copy.nc_permitted_email = x509_clone_strings(&cert.nc_permitted_email);
+    copy.nc_excluded_email = x509_clone_strings(&cert.nc_excluded_email);
+    copy.nc_permitted_uri = x509_clone_strings(&cert.nc_permitted_uri);
+    copy.nc_excluded_uri = x509_clone_strings(&cert.nc_excluded_uri);
+    copy.aia_ca_issuers = x509_clone_strings(&cert.aia_ca_issuers);
+    copy.aia_ocsp = x509_clone_strings(&cert.aia_ocsp);
+    copy.crl_distribution_points = x509_clone_strings(&cert.crl_distribution_points);
+    copy.must_staple = cert.must_staple;
+    copy.ext_key_usage_ocsp_signing = cert.ext_key_usage_ocsp_signing;
+    copy.serial = crypto_slice(&cert.serial, 0, cert.serial.len());
+    copy.permitted_dns = x509_clone_strings(&cert.permitted_dns);
+    copy.excluded_dns = x509_clone_strings(&cert.excluded_dns);
+    copy.permitted_ips = x509_clone_strings(&cert.permitted_ips);
+    copy.excluded_ips = x509_clone_strings(&cert.excluded_ips);
+    copy.aia_ocsp_urls = x509_clone_strings(&cert.aia_ocsp_urls);
+    copy.aia_issuer_urls = x509_clone_strings(&cert.aia_issuer_urls);
+    copy.crl_urls = x509_clone_strings(&cert.crl_urls);
+    return copy;
+}
+
+// Closure stage-3 leaf form of the pool search (the stage-6
+// chain form above is the same search with a presented
+// chain); both names/signatures stay available.
+fn x509_verify_chain_pool(leaf: &X509Certificate, pool: &List<X509Certificate>, roots: &List<X509Certificate>, hostname: &String, now_epoch: Int, purpose: Int) -> Result<Int, String> {
+    var chain: List<X509Certificate> = [x509_clone_cert(leaf)];
+    return x509_verify_chain_pool(&chain, pool, roots, hostname, now_epoch, purpose);
+}
+
+fn x509_verify_chain_purpose(chain: &List<X509Certificate>, roots: &List<X509Certificate>, hostname: &String, now_epoch: Int, purpose: Int) -> Result<Int, String> {
+    let empty_pool: List<X509Certificate> = [];
+    return x509_verify_chain_pool(chain, &empty_pool, roots, hostname, now_epoch, purpose);
 }
 
 // ---------- private keys (for the TLS server) ----------
@@ -1150,26 +1925,16 @@ struct X509PrivateKey {
     rsa_dp: List<Int>,
     rsa_dq: List<Int>,
     rsa_qinv: List<Int>,
-    ec_private: List<Int>
+    ec_private: List<Int>,
 }
+
 fn x509_empty_private_key() -> X509PrivateKey {
-    return X509PrivateKey {
-        kind: 0,
-        rsa_modulus: [],
-        rsa_exponent: [],
-        rsa_private_exponent: [],
-        rsa_p: [],
-        rsa_q: [],
-        rsa_dp: [],
-        rsa_dq: [],
-        rsa_qinv: [],
-        ec_private: []
-    };
+    return X509PrivateKey { kind: 0, rsa_modulus: [], rsa_exponent: [], rsa_private_exponent: [], rsa_p: [], rsa_q: [], rsa_dp: [], rsa_dq: [], rsa_qinv: [], ec_private: [] };
 }
+
 // All PEM blocks of one label in `pem`, as DER byte lists.
 // None when a block of that label is malformed.
-fn x509_pem_der_all(pem: &String,
-        label: &String) -> Option<List<List<Int>>> {
+fn x509_pem_der_all(pem: &String, label: &String) -> Option<List<List<Int>>> {
     var blocks: List<List<Int>> = [];
     var rest = pem.slice(0, pem.len());
     let begin_marker = "-----BEGIN " + label + "-----";
@@ -1180,8 +1945,7 @@ fn x509_pem_der_all(pem: &String,
         if begin < 0 {
             searching = false;
         } else {
-            let after_begin = rest.slice(begin + begin_marker.len(),
-                rest.len());
+            let after_begin = rest.slice(begin + begin_marker.len(), rest.len());
             let end = x509_find(&after_begin, &end_marker);
             if end < 0 {
                 return Option::None;
@@ -1193,50 +1957,56 @@ fn x509_pem_der_all(pem: &String,
             let cleaned = x509_strip_pem_body(&body);
             let der = match base64_decode_bytes(&cleaned) {
                 Some(bytes) => bytes,
-                None => { return Option::None; }
+                None => {
+                    return Option::None;
+                },
             };
             blocks.push(der);
-            rest = after_begin.slice(end + end_marker.len(),
-                after_begin.len());
+            rest = after_begin.slice(end + end_marker.len(), after_begin.len());
         }
     }
     return Option::Some(blocks);
 }
+
 // DER of every CERTIFICATE block, in order (the chain a TLS
 // server presents).
-fn x509_certificate_der_all(
-        pem: &String) -> Option<List<List<Int>>> {
+fn x509_certificate_der_all(pem: &String) -> Option<List<List<Int>>> {
     return x509_pem_der_all(pem, &"CERTIFICATE");
 }
-fn x509_der_integer_at(bytes: &List<Int>,
-        element: &DerElement) -> Option<List<Int>> {
+
+fn x509_der_integer_at(bytes: &List<Int>, element: &DerElement) -> Option<List<Int>> {
     if !x509_der_is(element, 0, false, 2) {
         return Option::None;
     }
     return x509_der_integer_bn(&x509_der_content(bytes, element));
 }
+
 // PKCS#1 RSAPrivateKey ::= SEQUENCE { version, n, e, d, p, q,
 // dP, dQ, qInv, ... }. Only version 0 (two-prime) is accepted.
-fn x509_parse_rsa_private_key(
-        der: &List<Int>) -> Option<X509PrivateKey> {
+fn x509_parse_rsa_private_key(der: &List<Int>) -> Option<X509PrivateKey> {
     let top = match x509_der_at(der, 0, der.len()) {
         Some(element) => element,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
-    if !x509_der_is(&top, 0, true, 16)
-        || x509_der_end(&top) != der.len() {
+    if !x509_der_is(&top, 0, true, 16) || x509_der_end(&top) != der.len() {
         return Option::None;
     }
     let fields = match x509_der_children(der, &top) {
         Some(list) => list,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
     if fields.len() < 9 {
         return Option::None;
     }
     let version = match x509_der_integer_at(der, &fields[0]) {
         Some(value) => value,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
     if !crypto_bn_is_zero(&version) {
         return Option::None;
@@ -1246,7 +2016,9 @@ fn x509_parse_rsa_private_key(
     while i < 9 {
         let value = match x509_der_integer_at(der, &fields[i]) {
             Some(bn) => bn,
-            None => { return Option::None; }
+            None => {
+                return Option::None;
+            },
         };
         if crypto_bn_is_zero(&value) {
             return Option::None;
@@ -1269,29 +2041,34 @@ fn x509_parse_rsa_private_key(
     key.rsa_qinv = crypto_slice(&values[7], 0, values[7].len());
     return Option::Some(key);
 }
+
 // SEC 1 ECPrivateKey ::= SEQUENCE { version(1), privateKey
 // OCTET STRING, [0] parameters OPTIONAL, [1] publicKey
 // OPTIONAL }. Parameters, when present, must name P-256.
-fn x509_parse_ec_private_key(
-        der: &List<Int>) -> Option<X509PrivateKey> {
+fn x509_parse_ec_private_key(der: &List<Int>) -> Option<X509PrivateKey> {
     let top = match x509_der_at(der, 0, der.len()) {
         Some(element) => element,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
-    if !x509_der_is(&top, 0, true, 16)
-        || x509_der_end(&top) != der.len() {
+    if !x509_der_is(&top, 0, true, 16) || x509_der_end(&top) != der.len() {
         return Option::None;
     }
     let fields = match x509_der_children(der, &top) {
         Some(list) => list,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
     if fields.len() < 2 {
         return Option::None;
     }
     let version = match x509_der_integer_at(der, &fields[0]) {
         Some(value) => value,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
     if crypto_bn_cmp(&version, &[1]) != 0 {
         return Option::None;
@@ -1300,9 +2077,10 @@ fn x509_parse_ec_private_key(
         return Option::None;
     }
     let scalar_bytes = x509_der_content(der, &fields[1]);
-    if scalar_bytes.len() != 32 {
+    if scalar_bytes.len() != 32 && scalar_bytes.len() != 48 {
         return Option::None;
     }
+    var curve_oid = "";
     var i = 2;
     while i < fields.len() {
         if x509_der_is(&fields[i], 2, true, 0) {
@@ -1310,116 +2088,1037 @@ fn x509_parse_ec_private_key(
             // (1.2.840.10045.3.1.7).
             let inner = match x509_der_children(der, &fields[i]) {
                 Some(list) => list,
-                None => { return Option::None; }
+                None => {
+                    return Option::None;
+                },
             };
-            if inner.len() != 1
-                || !x509_der_is(&inner[0], 0, false, 6)
-                || x509_oid_string(
-                    &x509_der_content(der, &inner[0]))
-                    != "1.2.840.10045.3.1.7" {
+            if inner.len() != 1 || !x509_der_is(&inner[0], 0, false, 6) {
                 return Option::None;
             }
+            curve_oid = x509_oid_string(&x509_der_content(der, &inner[0]));
         }
         i = i + 1;
     }
     let scalar = crypto_bn_from_bytes_be(&scalar_bytes);
-    if crypto_bn_is_zero(&scalar)
-        || crypto_bn_cmp(&scalar, &crypto_p256_n()) >= 0 {
-        return Option::None;
-    }
     var key = x509_empty_private_key();
-    key.kind = X509_KEY_EC_P256;
+    if scalar_bytes.len() == 48 {
+        if curve_oid.len() > 0 && curve_oid != "1.3.132.0.34" {
+            return Option::None;
+        }
+        if crypto_bn_is_zero(&scalar) || crypto_bn_cmp(&scalar, &crypto_p384_n()) >= 0 {
+            return Option::None;
+        }
+        key.kind = X509_KEY_EC_P384;
+    } else {
+        if curve_oid.len() > 0 && curve_oid != "1.2.840.10045.3.1.7" {
+            return Option::None;
+        }
+        if crypto_bn_is_zero(&scalar) || crypto_bn_cmp(&scalar, &crypto_p256_n()) >= 0 {
+            return Option::None;
+        }
+        key.kind = X509_KEY_EC_P256;
+    }
     key.ec_private = scalar;
     return Option::Some(key);
 }
+
 // PKCS#8 PrivateKeyInfo ::= SEQUENCE { version(0), algorithm,
 // privateKey OCTET STRING, ... }.
-fn x509_parse_pkcs8_private_key(
-        der: &List<Int>) -> Option<X509PrivateKey> {
+fn x509_parse_pkcs8_private_key(der: &List<Int>) -> Option<X509PrivateKey> {
     let top = match x509_der_at(der, 0, der.len()) {
         Some(element) => element,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
-    if !x509_der_is(&top, 0, true, 16)
-        || x509_der_end(&top) != der.len() {
+    if !x509_der_is(&top, 0, true, 16) || x509_der_end(&top) != der.len() {
         return Option::None;
     }
     let fields = match x509_der_children(der, &top) {
         Some(list) => list,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
     if fields.len() < 3 {
         return Option::None;
     }
     let version = match x509_der_integer_at(der, &fields[0]) {
         Some(value) => value,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
     if !crypto_bn_is_zero(&version) {
         return Option::None;
     }
-    if !x509_der_is(&fields[1], 0, true, 16)
-        || !x509_der_is(&fields[2], 0, false, 4) {
+    if !x509_der_is(&fields[1], 0, true, 16) || !x509_der_is(&fields[2], 0, false, 4) {
         return Option::None;
     }
     let algorithm = match x509_der_children(der, &fields[1]) {
         Some(list) => list,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
-    if algorithm.len() < 1
-        || !x509_der_is(&algorithm[0], 0, false, 6) {
+    if algorithm.len() < 1 || !x509_der_is(&algorithm[0], 0, false, 6) {
         return Option::None;
     }
-    let oid = x509_oid_string(
-        &x509_der_content(der, &algorithm[0]));
+    let oid = x509_oid_string(&x509_der_content(der, &algorithm[0]));
     let inner = x509_der_content(der, &fields[2]);
     if oid == "1.2.840.113549.1.1.1" {
         // rsaEncryption: inner is a PKCS#1 key.
         return x509_parse_rsa_private_key(&inner);
     }
     if oid == "1.2.840.10045.2.1" {
-        // id-ecPublicKey: parameters must name P-256, inner
-        // is a SEC 1 key.
-        if algorithm.len() < 2
-            || !x509_der_is(&algorithm[1], 0, false, 6)
-            || x509_oid_string(
-                &x509_der_content(der, &algorithm[1]))
-                != "1.2.840.10045.3.1.7" {
+        // id-ecPublicKey: parameters must name P-256 or
+        // P-384 and agree with the SEC 1 scalar length.
+        if algorithm.len() < 2 || !x509_der_is(&algorithm[1], 0, false, 6) {
             return Option::None;
         }
-        return x509_parse_ec_private_key(&inner);
+        let curve_oid = x509_oid_string(&x509_der_content(der, &algorithm[1]));
+        let parsed = match x509_parse_ec_private_key(&inner) {
+            Some(key) => key,
+            None => {
+                return Option::None;
+            },
+        };
+        let parsed_kind = parsed.kind;
+        if curve_oid == "1.2.840.10045.3.1.7" && parsed_kind == X509_KEY_EC_P256 || curve_oid == "1.3.132.0.34" && parsed_kind == X509_KEY_EC_P384 {
+            return Option::Some(parsed);
+        }
+        return Option::None;
     }
     return Option::None;
 }
+
 // Parse the first unencrypted private key in a PEM text, in
 // any of the three forms above. None when there is none or
 // it is malformed, encrypted, or of an unsupported kind
 // (non-P-256 EC, RSA below 2048 bits, multi-prime RSA).
-fn x509_parse_private_key_pem(
-        pem: &String) -> Option<X509PrivateKey> {
+fn x509_parse_private_key_pem(pem: &String) -> Option<X509PrivateKey> {
     if x509_find(pem, &"ENCRYPTED PRIVATE KEY") >= 0 {
         return Option::None;
     }
     let pkcs8 = match x509_pem_der_all(pem, &"PRIVATE KEY") {
         Some(blocks) => blocks,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
     if pkcs8.len() > 0 {
         return x509_parse_pkcs8_private_key(&pkcs8[0]);
     }
     let rsa = match x509_pem_der_all(pem, &"RSA PRIVATE KEY") {
         Some(blocks) => blocks,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
     if rsa.len() > 0 {
         return x509_parse_rsa_private_key(&rsa[0]);
     }
     let ec = match x509_pem_der_all(pem, &"EC PRIVATE KEY") {
         Some(blocks) => blocks,
-        None => { return Option::None; }
+        None => {
+            return Option::None;
+        },
     };
     if ec.len() > 0 {
         return x509_parse_ec_private_key(&ec[0]);
     }
     return Option::None;
+}
+
+// ---------- closure stage 6: name-constraint enforcement ----------
+
+fn x509_nc_dns_matches(constraint: &String, host: &String) -> Bool {
+    let c = x509_lower_ascii(constraint);
+    let h = x509_lower_ascii(host);
+    if c.len() == 0 {
+        return true;
+    }
+    if h == c {
+        return true;
+    }
+    let suffix = "." + c;
+    return h.len() > suffix.len() && h.slice(h.len() - suffix.len(), h.len()) == suffix;
+}
+
+fn x509_nc_email_matches(constraint: &String, email: &String) -> Bool {
+    let c = x509_lower_ascii(constraint);
+    let e = x509_lower_ascii(email);
+    if x509_find(&c, &"@") >= 0 {
+        return c == e;
+    }
+    let at = x509_find(&e, &"@");
+    if at < 0 {
+        return false;
+    }
+    let host = e.slice(at + 1, e.len());
+    if c.len() > 0 && c.byte_at(0) == 46 {
+        // ".example.com": any host within the domain.
+        return host.len() > c.len() && host.slice(host.len() - c.len(), host.len()) == c;
+    }
+    return host == c;
+}
+
+fn x509_uri_host(uri: &String) -> String {
+    var start = 0;
+    let scheme_end = x509_find(uri, &"://");
+    if scheme_end >= 0 {
+        start = scheme_end + 3;
+    }
+    var end = uri.len();
+    var i = start;
+    while i < uri.len() {
+        let b = uri.byte_at(i);
+        if b == 47 || b == 63 || b == 35 {
+            end = i;
+            i = uri.len();
+        } else {
+            i = i + 1;
+        }
+    }
+    // userinfo@
+    i = start;
+    while i < end {
+        if uri.byte_at(i) == 64 {
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if start < end && uri.byte_at(start) == 91 {
+        i = start + 1;
+        while i < end {
+            if uri.byte_at(i) == 93 {
+                return uri.slice(start + 1, i);
+            }
+            i = i + 1;
+        }
+        return uri.slice(start, end);
+    }
+    i = start;
+    while i < end {
+        if uri.byte_at(i) == 58 {
+            end = i;
+            i = uri.len();
+        } else {
+            i = i + 1;
+        }
+    }
+    return uri.slice(start, end);
+}
+
+fn x509_nc_uri_matches(constraint: &String, uri: &String) -> Bool {
+    let c = x509_lower_ascii(constraint);
+    let host = x509_lower_ascii(&x509_uri_host(uri));
+    if c.len() > 0 && c.byte_at(0) == 46 {
+        return host.len() > c.len() && host.slice(host.len() - c.len(), host.len()) == c || host == c.slice(1, c.len());
+    }
+    return host == c;
+}
+
+fn x509_nc_ip_matches(constraint: &String, ip_text: &String) -> Bool {
+    let addr = x509_ip_bytes(ip_text);
+    if addr.len() == 0 {
+        return false;
+    }
+    var net: List<Int> = [];
+    var mask: List<Int> = [];
+    let slash = x509_find(constraint, &"/");
+    if slash >= 0 {
+        net = x509_ip_bytes(&constraint.slice(0, slash));
+        mask = x509_ip_bytes(&constraint.slice(slash + 1, constraint.len()));
+    } else {
+        // IPv6 form stored as 64 hex chars: address || mask.
+        if constraint.len() != 64 {
+            return false;
+        }
+        let raw = crypto_const_hex(constraint);
+        if raw.len() != 32 {
+            return false;
+        }
+        net = crypto_slice(&raw, 0, 16);
+        mask = crypto_slice(&raw, 16, 16);
+    }
+    if net.len() != addr.len() || mask.len() != addr.len() {
+        return false;
+    }
+    var i = 0;
+    while i < addr.len() {
+        if (addr[i] & mask[i]) != (net[i] & mask[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Check one certificate's names against one issuer's
+// constraints. "" = allowed.
+fn x509_nc_check_cert(cert: &X509Certificate, issuer: &X509Certificate) -> String {
+    if !issuer.has_name_constraints {
+        return "";
+    }
+    var i = 0;
+    while i < cert.san_dns.len() {
+        var k = 0;
+        while k < issuer.nc_excluded_dns.len() {
+            if x509_nc_dns_matches(&issuer.nc_excluded_dns[k], &cert.san_dns[i]) {
+                return "name constraints violated (excluded DNS subtree)";
+            }
+            k = k + 1;
+        }
+        if issuer.nc_permitted_dns.len() > 0 {
+            var allowed = false;
+            k = 0;
+            while k < issuer.nc_permitted_dns.len() {
+                if x509_nc_dns_matches(&issuer.nc_permitted_dns[k], &cert.san_dns[i]) {
+                    allowed = true;
+                }
+                k = k + 1;
+            }
+            if !allowed {
+                return "name constraints violated (DNS outside permitted subtree)";
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < cert.san_ips.len() {
+        var k = 0;
+        while k < issuer.nc_excluded_ip.len() {
+            if x509_nc_ip_matches(&issuer.nc_excluded_ip[k], &cert.san_ips[i]) {
+                return "name constraints violated (excluded IP subtree)";
+            }
+            k = k + 1;
+        }
+        if issuer.nc_permitted_ip.len() > 0 {
+            var allowed = false;
+            k = 0;
+            while k < issuer.nc_permitted_ip.len() {
+                if x509_nc_ip_matches(&issuer.nc_permitted_ip[k], &cert.san_ips[i]) {
+                    allowed = true;
+                }
+                k = k + 1;
+            }
+            if !allowed {
+                return "name constraints violated (IP outside permitted subtree)";
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < cert.san_emails.len() {
+        var k = 0;
+        while k < issuer.nc_excluded_email.len() {
+            if x509_nc_email_matches(&issuer.nc_excluded_email[k], &cert.san_emails[i]) {
+                return "name constraints violated (excluded email subtree)";
+            }
+            k = k + 1;
+        }
+        if issuer.nc_permitted_email.len() > 0 {
+            var allowed = false;
+            k = 0;
+            while k < issuer.nc_permitted_email.len() {
+                if x509_nc_email_matches(&issuer.nc_permitted_email[k], &cert.san_emails[i]) {
+                    allowed = true;
+                }
+                k = k + 1;
+            }
+            if !allowed {
+                return "name constraints violated (email outside permitted subtree)";
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < cert.san_uris.len() {
+        var k = 0;
+        while k < issuer.nc_excluded_uri.len() {
+            if x509_nc_uri_matches(&issuer.nc_excluded_uri[k], &cert.san_uris[i]) {
+                return "name constraints violated (excluded URI subtree)";
+            }
+            k = k + 1;
+        }
+        if issuer.nc_permitted_uri.len() > 0 {
+            var allowed = false;
+            k = 0;
+            while k < issuer.nc_permitted_uri.len() {
+                if x509_nc_uri_matches(&issuer.nc_permitted_uri[k], &cert.san_uris[i]) {
+                    allowed = true;
+                }
+                k = k + 1;
+            }
+            if !allowed {
+                return "name constraints violated (URI outside permitted subtree)";
+            }
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+// ---------- closure stage 6: CRL revocation (RFC 5280 6.3) ----------
+
+struct X509Crl {
+    raw: List<Int>,
+    tbs: List<Int>,
+    issuer_der: List<Int>,
+    this_update: Int,
+    next_update: Int,
+    sig_alg: Int,
+    signature: List<Int>,
+    revoked_serials: List<List<Int>>,
+}
+
+fn x509_empty_crl() -> X509Crl {
+    return X509Crl { raw: [], tbs: [], issuer_der: [], this_update: 0, next_update: 0, sig_alg: 0, signature: [], revoked_serials: [] };
+}
+
+fn x509_parse_crl_der(der: &List<Int>) -> Option<X509Crl> {
+    if !crypto_bytes_valid(der) {
+        return Option::None;
+    }
+    let top = match x509_der_at(der, 0, der.len()) {
+        Some(el) => el,
+        None => {
+            return Option::None;
+        },
+    };
+    if !x509_der_is(&top, 0, true, 16) || x509_der_end(&top) != der.len() {
+        return Option::None;
+    }
+    let parts = match x509_der_children(der, &top) {
+        Some(list) => list,
+        None => {
+            return Option::None;
+        },
+    };
+    if parts.len() != 3 {
+        return Option::None;
+    }
+    var crl = x509_empty_crl();
+    crl.raw = crypto_slice(der, 0, der.len());
+    crl.tbs = x509_der_full(der, &parts[0]);
+    crl.sig_alg = x509_sig_alg_of(der, &parts[1]);
+    if crl.sig_alg == 0 {
+        return Option::None;
+    }
+    let sig_content = x509_der_content(der, &parts[2]);
+    if sig_content.len() < 1 || sig_content[0] != 0 {
+        return Option::None;
+    }
+    crl.signature = crypto_slice(&sig_content, 1, sig_content.len() - 1);
+    let tbs = match x509_der_children(der, &parts[0]) {
+        Some(list) => list,
+        None => {
+            return Option::None;
+        },
+    };
+    var at = 0;
+    if tbs.len() > 0 && x509_der_is(&tbs[0], 0, false, 2) {
+        at = 1;
+    }
+    // signature, issuer, thisUpdate, [nextUpdate], [revoked]
+    if tbs.len() < at + 3 {
+        return Option::None;
+    }
+    if x509_sig_alg_of(der, &tbs[at]) != crl.sig_alg {
+        return Option::None;
+    }
+    crl.issuer_der = x509_der_full(der, &tbs[at + 1]);
+    crl.this_update = match x509_parse_time(tbs[at + 2].tag, &x509_der_content(der, &tbs[at + 2])) {
+        Some(v) => v,
+        None => {
+            return Option::None;
+        },
+    };
+    var i = at + 3;
+    while i < tbs.len() {
+        let field = tbs[i];
+        if x509_der_is(&field, 0, false, 23) || x509_der_is(&field, 0, false, 24) {
+            crl.next_update = match x509_parse_time(field.tag, &x509_der_content(der, &field)) {
+                Some(v) => v,
+                None => {
+                    return Option::None;
+                },
+            };
+        } else if x509_der_is(&field, 0, true, 16) {
+            let entries = match x509_der_children(der, &field) {
+                Some(list) => list,
+                None => {
+                    return Option::None;
+                },
+            };
+            var e = 0;
+            while e < entries.len() {
+                let entry = match x509_der_children(der, &entries[e]) {
+                    Some(list) => list,
+                    None => {
+                        return Option::None;
+                    },
+                };
+                if entry.len() < 2 || !x509_der_is(&entry[0], 0, false, 2) {
+                    return Option::None;
+                }
+                let serial_content = x509_der_content(der, &entry[0]);
+                var serial_at = 0;
+                while serial_at + 1 < serial_content.len() && serial_content[serial_at] == 0 {
+                    serial_at = serial_at + 1;
+                }
+                crl.revoked_serials.push(crypto_slice(&serial_content, serial_at, serial_content.len() - serial_at));
+                e = e + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return Option::Some(crl);
+}
+
+fn x509_parse_crl_pem_all(pem: &String) -> Option<List<X509Crl>> {
+    var crls: List<X509Crl> = [];
+    let labels = ["X509 CRL", "CRL"];
+    var l = 0;
+    while l < labels.len() {
+        let blocks = match x509_pem_der_all(pem, &labels[l]) {
+            Some(list) => list,
+            None => {
+                return Option::None;
+            },
+        };
+        var i = 0;
+        while i < blocks.len() {
+            let crl = match x509_parse_crl_der(&blocks[i]) {
+                Some(parsed) => parsed,
+                None => {
+                    return Option::None;
+                },
+            };
+            crls.push(crl);
+            i = i + 1;
+        }
+        l = l + 1;
+    }
+    return Option::Some(crls);
+}
+
+// Verify a signature (sig_alg over tbs) with a cert's key.
+fn x509_verify_sig_with_key(sig_alg: Int, tbs: &List<Int>, signature: &List<Int>, issuer: &X509Certificate) -> Bool {
+    var probe = x509_empty_cert();
+    probe.sig_alg = sig_alg;
+    probe.tbs = crypto_slice(tbs, 0, tbs.len());
+    probe.signature = crypto_slice(signature, 0, signature.len());
+    return x509_verify_signature(&probe, issuer);
+}
+
+// "" when not revoked by any supplied CRL from this issuer.
+// A CRL that matches the issuer but fails signature/validity
+// is an error, never silently ignored.
+fn x509_crl_check(cert: &X509Certificate, issuer: &X509Certificate, crls: &List<X509Crl>, now_epoch: Int, required: Bool) -> String {
+    var found = false;
+    var i = 0;
+    while i < crls.len() {
+        if crypto_ct_equal(&crls[i].issuer_der, &cert.issuer_der) {
+            found = true;
+            if !x509_verify_sig_with_key(crls[i].sig_alg, &crls[i].tbs, &crls[i].signature, issuer) {
+                return "CRL signature invalid";
+            }
+            if now_epoch < crls[i].this_update {
+                return "CRL not yet valid";
+            }
+            if crls[i].next_update > 0 && now_epoch > crls[i].next_update {
+                return "CRL expired";
+            }
+            var r = 0;
+            while r < crls[i].revoked_serials.len() {
+                if crypto_ct_equal(&crls[i].revoked_serials[r], &cert.serial_bytes) {
+                    return "certificate revoked (CRL)";
+                }
+                r = r + 1;
+            }
+        }
+        i = i + 1;
+    }
+    if required && !found {
+        return "no CRL supplied for issuer";
+    }
+    return "";
+}
+
+// Check every certificate in a verified path against CRLs.
+// Path is leaf-first; the last issuer is roots-matched by
+// subject (first match). "" = clean.
+fn x509_chain_crl_check(chain: &List<X509Certificate>, roots: &List<X509Certificate>, crls: &List<X509Crl>, now_epoch: Int, required: Bool) -> String {
+    var i = 0;
+    while i < chain.len() {
+        var issuer_index = 0 - 1;
+        var issuer_is_root = false;
+        if i + 1 < chain.len() {
+            issuer_index = i + 1;
+        } else {
+            var r = 0;
+            while r < roots.len() {
+                if crypto_ct_equal(&roots[r].subject_der, &chain[i].issuer_der) {
+                    issuer_index = r;
+                    issuer_is_root = true;
+                    r = roots.len();
+                } else {
+                    r = r + 1;
+                }
+            }
+        }
+        if issuer_index < 0 {
+            return "issuer not found for CRL check";
+        }
+        var problem = "";
+        if issuer_is_root {
+            problem = x509_crl_check(&chain[i], &roots[issuer_index], crls, now_epoch, required);
+        } else {
+            problem = x509_crl_check(&chain[i], &chain[issuer_index], crls, now_epoch, required);
+        }
+        if problem.len() > 0 {
+            return problem;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+// ---------- closure stage 6: OCSP response validation (RFC 6960) ----------
+
+struct X509OcspResult {
+    // 0 good, 1 revoked, 2 unknown, -1 invalid response.
+    status: Int,
+    this_update: Int,
+    next_update: Int,
+    error: String,
+}
+
+fn x509_ocsp_bad(reason: &String) -> X509OcspResult {
+    return X509OcspResult { status: 0 - 1, this_update: 0, next_update: 0, error: reason.slice(0, reason.len()) };
+}
+
+fn x509_hash_for_ocsp(oid: &String, data: &List<Int>) -> List<Int> {
+    if oid == "1.3.14.3.2.26" {
+        return sha1_digest(&crypto_string_of(data));
+    }
+    if oid == "2.16.840.1.101.3.4.2.1" {
+        return crypto_sha256_bytes(data);
+    }
+    if oid == "2.16.840.1.101.3.4.2.2" {
+        return crypto_sha384_bytes(data);
+    }
+    if oid == "2.16.840.1.101.3.4.2.3" {
+        return crypto_sha512_bytes(data);
+    }
+    return [];
+}
+
+// Validate a (stapled) OCSP response for leaf issued by
+// issuer at now_epoch. The signer must be the issuer itself
+// or a delegated responder certificate issued by the issuer
+// carrying the OCSP-signing EKU. CertID name/key hashes and
+// serial must match; thisUpdate must not be in the future
+// (5-minute clock skew) and nextUpdate, when present, must
+// not have passed.
+fn x509_ocsp_validate(response_der: &List<Int>, leaf: &X509Certificate, issuer: &X509Certificate, now_epoch: Int) -> X509OcspResult {
+    let top = match x509_der_at(response_der, 0, response_der.len()) {
+        Some(el) => el,
+        None => {
+            return x509_ocsp_bad(&"OCSP response malformed");
+        },
+    };
+    if !x509_der_is(&top, 0, true, 16) || x509_der_end(&top) != response_der.len() {
+        return x509_ocsp_bad(&"OCSP response malformed");
+    }
+    let parts = match x509_der_children(response_der, &top) {
+        Some(list) => list,
+        None => {
+            return x509_ocsp_bad(&"OCSP response malformed");
+        },
+    };
+    if parts.len() != 2 || !x509_der_is(&parts[0], 0, false, 10) {
+        return x509_ocsp_bad(&"OCSP response has no response bytes");
+    }
+    let status_content = x509_der_content(response_der, &parts[0]);
+    if status_content.len() != 1 || status_content[0] != 0 {
+        return x509_ocsp_bad(&"OCSP responder status is not successful");
+    }
+    if parts[1].cls != 2 || parts[1].tag != 0 || !parts[1].constructed {
+        return x509_ocsp_bad(&"OCSP response bytes missing");
+    }
+    let wrapped = match x509_der_children(response_der, &parts[1]) {
+        Some(list) => list,
+        None => {
+            return x509_ocsp_bad(&"OCSP response malformed");
+        },
+    };
+    if wrapped.len() != 1 {
+        return x509_ocsp_bad(&"OCSP response malformed");
+    }
+    let rb = match x509_der_children(response_der, &wrapped[0]) {
+        Some(list) => list,
+        None => {
+            return x509_ocsp_bad(&"OCSP response malformed");
+        },
+    };
+    if rb.len() != 2 || x509_oid_string(&x509_der_content(response_der, &rb[0])) != "1.3.6.1.5.5.7.48.1.1" || !x509_der_is(&rb[1], 0, false, 4) {
+        return x509_ocsp_bad(&"OCSP response is not a basic response");
+    }
+    let basic = x509_der_content(response_der, &rb[1]);
+    let basic_top = match x509_der_at(&basic, 0, basic.len()) {
+        Some(el) => el,
+        None => {
+            return x509_ocsp_bad(&"OCSP basic response malformed");
+        },
+    };
+    let basic_parts = match x509_der_children(&basic, &basic_top) {
+        Some(list) => list,
+        None => {
+            return x509_ocsp_bad(&"OCSP basic response malformed");
+        },
+    };
+    if basic_parts.len() < 3 {
+        return x509_ocsp_bad(&"OCSP basic response malformed");
+    }
+    let tbs = x509_der_full(&basic, &basic_parts[0]);
+    let sig_alg = x509_sig_alg_of(&basic, &basic_parts[1]);
+    if sig_alg == 0 {
+        return x509_ocsp_bad(&"OCSP signature algorithm unsupported");
+    }
+    let sig_content = x509_der_content(&basic, &basic_parts[2]);
+    if sig_content.len() < 1 || sig_content[0] != 0 {
+        return x509_ocsp_bad(&"OCSP signature malformed");
+    }
+    let signature = crypto_slice(&sig_content, 1, sig_content.len() - 1);
+    // Signer: delegated responder cert in [0], else issuer.
+    var signer_ok = false;
+    if basic_parts.len() >= 4 && basic_parts[3].cls == 2 && basic_parts[3].tag == 0 {
+        var cert_els = match x509_der_children(&basic, &basic_parts[3]) {
+            Some(list) => list,
+            None => {
+                return x509_ocsp_bad(&"OCSP responder certificate malformed");
+            },
+        };
+        // certs is [0] EXPLICIT SEQUENCE OF Certificate:
+        // unwrap the inner SEQUENCE when present.
+        if cert_els.len() == 1 && x509_der_is(&cert_els[0], 0, true, 16) {
+            match x509_der_children(&basic, &cert_els[0]) {
+                Some(inner) => {
+                    if inner.len() > 0 && x509_der_is(&inner[0], 0, true, 16) {
+                        cert_els = inner;
+                    }
+                },
+                None => {},
+            };
+        }
+        var ci = 0;
+        while ci < cert_els.len() && !signer_ok {
+            let responder = match x509_parse_certificate(&x509_der_full(&basic, &cert_els[ci])) {
+                Some(cert) => cert,
+                None => {
+                    return x509_ocsp_bad(&"OCSP responder certificate malformed");
+                },
+            };
+            let is_issuer_itself = crypto_ct_equal(&responder.subject_der, &issuer.subject_der) && crypto_ct_equal(&responder.public_key_bytes, &issuer.public_key_bytes);
+            if crypto_ct_equal(&responder.issuer_der, &issuer.subject_der) && (responder.ext_key_usage_ocsp_signing || is_issuer_itself) && now_epoch >= responder.not_before && now_epoch <= responder.not_after && x509_verify_signature(&responder, issuer) && x509_verify_sig_with_key(sig_alg, &tbs, &signature, &responder) {
+                signer_ok = true;
+            }
+            ci = ci + 1;
+        }
+        if !signer_ok {
+            return x509_ocsp_bad(&"OCSP responder certificate not trusted");
+        }
+    } else {
+        if !x509_verify_sig_with_key(sig_alg, &tbs, &signature, issuer) {
+            return x509_ocsp_bad(&"OCSP signature invalid");
+        }
+        signer_ok = true;
+    }
+    let tbs_parts = match x509_der_children(&basic, &basic_parts[0]) {
+        Some(list) => list,
+        None => {
+            return x509_ocsp_bad(&"OCSP tbs malformed");
+        },
+    };
+    var at = 0;
+    if tbs_parts.len() > 0 && tbs_parts[0].cls == 2 && tbs_parts[0].tag == 0 {
+        at = 1;
+    }
+    // responderID, producedAt, responses
+    if tbs_parts.len() < at + 3 {
+        return x509_ocsp_bad(&"OCSP tbs malformed");
+    }
+    let responses = match x509_der_children(&basic, &tbs_parts[at + 2]) {
+        Some(list) => list,
+        None => {
+            return x509_ocsp_bad(&"OCSP responses malformed");
+        },
+    };
+    var i = 0;
+    while i < responses.len() {
+        let single = match x509_der_children(&basic, &responses[i]) {
+            Some(list) => list,
+            None => {
+                return x509_ocsp_bad(&"OCSP single response malformed");
+            },
+        };
+        if single.len() < 3 {
+            return x509_ocsp_bad(&"OCSP single response malformed");
+        }
+        let cert_id = match x509_der_children(&basic, &single[0]) {
+            Some(list) => list,
+            None => {
+                return x509_ocsp_bad(&"OCSP certID malformed");
+            },
+        };
+        if cert_id.len() != 4 {
+            return x509_ocsp_bad(&"OCSP certID malformed");
+        }
+        let hash_alg = match x509_der_children(&basic, &cert_id[0]) {
+            Some(list) => list,
+            None => {
+                return x509_ocsp_bad(&"OCSP certID hash malformed");
+            },
+        };
+        if hash_alg.len() < 1 {
+            return x509_ocsp_bad(&"OCSP certID hash malformed");
+        }
+        let hash_oid = x509_oid_string(&x509_der_content(&basic, &hash_alg[0]));
+        let name_hash = x509_der_content(&basic, &cert_id[1]);
+        let key_hash = x509_der_content(&basic, &cert_id[2]);
+        let serial_content = x509_der_content(&basic, &cert_id[3]);
+        var serial_at = 0;
+        while serial_at + 1 < serial_content.len() && serial_content[serial_at] == 0 {
+            serial_at = serial_at + 1;
+        }
+        let serial = crypto_slice(&serial_content, serial_at, serial_content.len() - serial_at);
+        let expected_name = x509_hash_for_ocsp(&hash_oid, &issuer.subject_der);
+        let expected_key = x509_hash_for_ocsp(&hash_oid, &issuer.public_key_bytes);
+        if expected_name.len() > 0 && crypto_ct_equal(&expected_name, &name_hash) && crypto_ct_equal(&expected_key, &key_hash) && crypto_ct_equal(&serial, &leaf.serial_bytes) {
+            var status = 2;
+            if single[1].cls == 2 && single[1].tag == 0 {
+                status = 0;
+            } else if single[1].cls == 2 && single[1].tag == 1 {
+                status = 1;
+            } else if single[1].cls == 2 && single[1].tag == 2 {
+                status = 2;
+            } else {
+                return x509_ocsp_bad(&"OCSP cert status malformed");
+            }
+            let this_update = match x509_parse_time(single[2].tag, &x509_der_content(&basic, &single[2])) {
+                Some(v) => v,
+                None => {
+                    return x509_ocsp_bad(&"OCSP thisUpdate malformed");
+                },
+            };
+            var next_update = 0;
+            var k = 3;
+            while k < single.len() {
+                if single[k].cls == 2 && single[k].tag == 0 && single[k].constructed {
+                    let inner = match x509_der_children(&basic, &single[k]) {
+                        Some(list) => list,
+                        None => {
+                            return x509_ocsp_bad(&"OCSP nextUpdate malformed");
+                        },
+                    };
+                    if inner.len() == 1 {
+                        next_update = match x509_parse_time(inner[0].tag, &x509_der_content(&basic, &inner[0])) {
+                            Some(v) => v,
+                            None => {
+                                return x509_ocsp_bad(&"OCSP nextUpdate malformed");
+                            },
+                        };
+                    }
+                }
+                k = k + 1;
+            }
+            if this_update > now_epoch + 300 {
+                return x509_ocsp_bad(&"OCSP response from the future");
+            }
+            if next_update > 0 && now_epoch > next_update {
+                return x509_ocsp_bad(&"OCSP response expired");
+            }
+            return X509OcspResult { status: status, this_update: this_update, next_update: next_update, error: "" };
+        }
+        i = i + 1;
+    }
+    return x509_ocsp_bad(&"OCSP response does not cover this certificate");
+}
+
+// ---------- closure stage 6: encrypted PKCS#8 (RFC 8018 PBES2) ----------
+
+// Decrypt an EncryptedPrivateKeyInfo DER with a passphrase.
+// Supported: PBES2 + PBKDF2 (HMAC-SHA-256/384/512) +
+// AES-128/192/256-CBC, the OpenSSL `pkcs8 -topk8` defaults.
+// Anything else (scrypt, DES, PKCS#12 PBE) is refused.
+fn x509_decrypt_pkcs8_der(der: &List<Int>, passphrase: &String) -> Option<X509PrivateKey> {
+    let top = match x509_der_at(der, 0, der.len()) {
+        Some(el) => el,
+        None => {
+            return Option::None;
+        },
+    };
+    let parts = match x509_der_children(der, &top) {
+        Some(list) => list,
+        None => {
+            return Option::None;
+        },
+    };
+    if parts.len() != 2 || !x509_der_is(&parts[1], 0, false, 4) {
+        return Option::None;
+    }
+    let alg = match x509_der_children(der, &parts[0]) {
+        Some(list) => list,
+        None => {
+            return Option::None;
+        },
+    };
+    if alg.len() != 2 || x509_oid_string(&x509_der_content(der, &alg[0])) != "1.2.840.113549.1.5.13" {
+        return Option::None;
+    }
+    let params = match x509_der_children(der, &alg[1]) {
+        Some(list) => list,
+        None => {
+            return Option::None;
+        },
+    };
+    if params.len() != 2 {
+        return Option::None;
+    }
+    let kdf = match x509_der_children(der, &params[0]) {
+        Some(list) => list,
+        None => {
+            return Option::None;
+        },
+    };
+    if kdf.len() != 2 || x509_oid_string(&x509_der_content(der, &kdf[0])) != "1.2.840.113549.1.5.12" {
+        return Option::None;
+    }
+    let kdf_params = match x509_der_children(der, &kdf[1]) {
+        Some(list) => list,
+        None => {
+            return Option::None;
+        },
+    };
+    if kdf_params.len() < 2 || !x509_der_is(&kdf_params[0], 0, false, 4) {
+        return Option::None;
+    }
+    let salt = x509_der_content(der, &kdf_params[0]);
+    let iter_bn = match x509_der_integer_at(der, &kdf_params[1]) {
+        Some(v) => v,
+        None => {
+            return Option::None;
+        },
+    };
+    if iter_bn.len() > 2 {
+        return Option::None;
+    }
+    var iterations = 0;
+    var ii = iter_bn.len() - 1;
+    while ii >= 0 {
+        iterations = iterations * 65536 + iter_bn[ii];
+        ii = ii - 1;
+    }
+    var prf_hash = 256;
+    var key_len = 0;
+    var kp = 2;
+    while kp < kdf_params.len() {
+        if x509_der_is(&kdf_params[kp], 0, false, 2) {
+            let len_bn = match x509_der_integer_at(der, &kdf_params[kp]) {
+                Some(v) => v,
+                None => {
+                    return Option::None;
+                },
+            };
+            if len_bn.len() == 1 {
+                key_len = len_bn[0];
+            }
+        } else if x509_der_is(&kdf_params[kp], 0, true, 16) {
+            let prf = match x509_der_children(der, &kdf_params[kp]) {
+                Some(list) => list,
+                None => {
+                    return Option::None;
+                },
+            };
+            if prf.len() < 1 {
+                return Option::None;
+            }
+            let prf_oid = x509_oid_string(&x509_der_content(der, &prf[0]));
+            if prf_oid == "1.2.840.113549.2.9" {
+                prf_hash = 256;
+            } else if prf_oid == "1.2.840.113549.2.10" {
+                prf_hash = 384;
+            } else if prf_oid == "1.2.840.113549.2.11" {
+                prf_hash = 512;
+            } else {
+                return Option::None;
+            }
+        }
+        kp = kp + 1;
+    }
+    let enc = match x509_der_children(der, &params[1]) {
+        Some(list) => list,
+        None => {
+            return Option::None;
+        },
+    };
+    if enc.len() != 2 || !x509_der_is(&enc[1], 0, false, 4) {
+        return Option::None;
+    }
+    let enc_oid = x509_oid_string(&x509_der_content(der, &enc[0]));
+    var cipher_key_len = 0;
+    if enc_oid == "2.16.840.1.101.3.4.1.2" {
+        cipher_key_len = 16;
+    } else if enc_oid == "2.16.840.1.101.3.4.1.22" {
+        cipher_key_len = 24;
+    } else if enc_oid == "2.16.840.1.101.3.4.1.42" {
+        cipher_key_len = 32;
+    } else {
+        return Option::None;
+    }
+    if key_len == 0 {
+        key_len = cipher_key_len;
+    }
+    if key_len != cipher_key_len {
+        return Option::None;
+    }
+    let iv = x509_der_content(der, &enc[1]);
+    let key = match crypto_pbkdf2(prf_hash, &crypto_bytes_of(passphrase), &salt, iterations, key_len) {
+        Some(bytes) => bytes,
+        None => {
+            return Option::None;
+        },
+    };
+    let plain = match aes_cbc_decrypt_pkcs7(&key, &iv, &x509_der_content(der, &parts[1])) {
+        Some(bytes) => bytes,
+        None => {
+            return Option::None;
+        },
+    };
+    return x509_parse_pkcs8_private_key(&plain);
+}
+
+// Parse a private key PEM, decrypting an ENCRYPTED PRIVATE
+// KEY block with the passphrase when present. Empty
+// passphrase + encrypted block = None, as before.
+fn x509_parse_private_key_pem_passphrase(pem: &String, passphrase: &String) -> Option<X509PrivateKey> {
+    if x509_find(pem, &"ENCRYPTED PRIVATE KEY") >= 0 {
+        if passphrase.len() == 0 {
+            return Option::None;
+        }
+        let blocks = match x509_pem_der_all(pem, &"ENCRYPTED PRIVATE KEY") {
+            Some(list) => list,
+            None => {
+                return Option::None;
+            },
+        };
+        if blocks.len() == 0 {
+            return Option::None;
+        }
+        return x509_decrypt_pkcs8_der(&blocks[0], passphrase);
+    }
+    return x509_parse_private_key_pem(pem);
 }

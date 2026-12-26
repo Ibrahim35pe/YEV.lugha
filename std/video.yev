@@ -3341,3 +3341,244 @@ fn vid_qoe_is_healthy(q: &VidQoe) -> Bool {
         && vid_qoe_rebuffer_ratio_milli(q) < 10
         && vid_qoe_dropped_ratio_milli(q) < 10;
 }
+
+// ---------- closure stage 12-13: HLS key/byterange/PDT ----------
+//
+// Detail parsers the media-playlist summary deliberately
+// did not carry: EXT-X-KEY attributes (method, URI, IV,
+// KEYFORMAT -- the values a DRM/key-fetch decision needs),
+// EXT-X-BYTERANGE, and EXT-X-PROGRAM-DATE-TIME. Parsing
+// only; fetching keys or segments stays the adapter's job
+// and no key material is ever invented here.
+
+struct VidHlsKey {
+    ok: Bool,
+    method: String,
+    uri: String,
+    iv_hex: String,
+    key_format: String,
+    key_format_versions: String
+}
+fn vid_hls_key_bad() -> VidHlsKey {
+    return VidHlsKey {
+        ok: false, method: "", uri: "", iv_hex: "",
+        key_format: "", key_format_versions: ""
+    };
+}
+fn vid_hls_key_parse(line: &String) -> VidHlsKey {
+    var result = vid_hls_key_bad();
+    let trimmed = vid_trim(line);
+    if !trimmed.starts_with(&"#EXT-X-KEY:") {
+        return vid_hls_key_bad();
+    }
+    result.method = vid_hls_attr(&trimmed, &"METHOD");
+    if result.method.len() == 0 {
+        return vid_hls_key_bad();
+    }
+    result.uri = vid_hls_attr(&trimmed, &"URI");
+    result.iv_hex = vid_hls_attr(&trimmed, &"IV");
+    result.key_format = vid_hls_attr(&trimmed, &"KEYFORMAT");
+    result.key_format_versions = vid_hls_attr(
+        &trimmed, &"KEYFORMATVERSIONS");
+    if result.method != "NONE" && result.uri.len() == 0 {
+        return vid_hls_key_bad();
+    }
+    if result.iv_hex.len() > 0 {
+        // IV is 0x-prefixed 128-bit hex (RFC 8216 4.3.2.4).
+        if result.iv_hex.len() != 34
+            || !result.iv_hex.starts_with(&"0x") {
+            return vid_hls_key_bad();
+        }
+        var i = 2;
+        while i < result.iv_hex.len() {
+            let b = result.iv_hex.byte_at(i);
+            let hex = (b >= 48 && b <= 57)
+                || (b >= 97 && b <= 102)
+                || (b >= 65 && b <= 70);
+            if !hex {
+                return vid_hls_key_bad();
+            }
+            i = i + 1;
+        }
+    }
+    result.ok = true;
+    return result;
+}
+struct VidByteRange {
+    ok: Bool,
+    length: Int,
+    offset: Int
+}
+// EXT-X-BYTERANGE:<n>[@<o>] -- offset -1 means "continues
+// from the previous segment" (RFC 8216 4.3.2.2).
+fn vid_byterange_bad() -> VidByteRange {
+    return VidByteRange {
+        ok: false, length: 0, offset: 0 - 1
+    };
+}
+fn vid_hls_byterange_parse(line: &String) -> VidByteRange {
+    var result = vid_byterange_bad();
+    let trimmed = vid_trim(line);
+    if !trimmed.starts_with(&"#EXT-X-BYTERANGE:") {
+        return vid_byterange_bad();
+    }
+    let rest = trimmed.slice(17, trimmed.len());
+    var at = 0 - 1;
+    var i = 0;
+    while i < rest.len() {
+        if rest.byte_at(i) == 64 {
+            at = i;
+            break;
+        }
+        i = i + 1;
+    }
+    var length_text = rest.slice(0, rest.len());
+    if at >= 0 {
+        length_text = rest.slice(0, at);
+        result.offset = vid_parse_uint(
+            &rest.slice(at + 1, rest.len()));
+        if result.offset < 0 {
+            return vid_byterange_bad();
+        }
+    }
+    result.length = vid_parse_uint(&length_text);
+    if result.length <= 0 {
+        return vid_byterange_bad();
+    }
+    result.ok = true;
+    return result;
+}
+// Resolve a byte range against the previous segment end:
+// returns (offset, end-exclusive), or (-1, -1) invalid.
+fn vid_byterange_resolve(range: &VidByteRange,
+        previous_end: Int) -> (Int, Int) {
+    if !range.ok {
+        return (0 - 1, 0 - 1);
+    }
+    var offset = range.offset;
+    if offset < 0 {
+        offset = previous_end;
+    }
+    if offset < 0 {
+        return (0 - 1, 0 - 1);
+    }
+    return (offset, offset + range.length);
+}
+// EXT-X-PROGRAM-DATE-TIME: ISO 8601 with mandatory offset;
+// returns epoch milliseconds, or -1 when malformed. The
+// civil-date conversion is the same algorithm the
+// contacts engine uses, kept local so video stays
+// self-contained.
+fn vid_days_from_civil(year: Int, month: Int, day: Int)
+        -> Int {
+    var y = year;
+    if month <= 2 {
+        y = y - 1;
+    }
+    var era = y / 400;
+    if y < 0 && y % 400 != 0 {
+        era = era - 1;
+    }
+    let yoe = y - era * 400;
+    var mp = month - 3;
+    if month <= 2 {
+        mp = month + 9;
+    }
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+fn vid_pdt_number(text: &String, start: Int, count: Int)
+        -> Int {
+    if start + count > text.len() {
+        return 0 - 1;
+    }
+    var value = 0;
+    var i = 0;
+    while i < count {
+        let b = text.byte_at(start + i);
+        if b < 48 || b > 57 {
+            return 0 - 1;
+        }
+        value = value * 10 + b - 48;
+        i = i + 1;
+    }
+    return value;
+}
+fn vid_hls_program_date_time_ms(line: &String) -> Int {
+    let trimmed = vid_trim(line);
+    if !trimmed.starts_with(&"#EXT-X-PROGRAM-DATE-TIME:") {
+        return 0 - 1;
+    }
+    let text = trimmed.slice(25, trimmed.len());
+    // YYYY-MM-DDTHH:MM:SS[.fff](Z|+HH:MM|-HH:MM)
+    if text.len() < 20 {
+        return 0 - 1;
+    }
+    let year = vid_pdt_number(&text, 0, 4);
+    let month = vid_pdt_number(&text, 5, 2);
+    let day = vid_pdt_number(&text, 8, 2);
+    let hour = vid_pdt_number(&text, 11, 2);
+    let minute = vid_pdt_number(&text, 14, 2);
+    let second = vid_pdt_number(&text, 17, 2);
+    if year < 1970 || month < 1 || month > 12 || day < 1
+        || day > 31 || hour > 23 || minute > 59
+        || second > 60 || text.byte_at(4) != 45
+        || text.byte_at(7) != 45 || text.byte_at(10) != 84
+        || text.byte_at(13) != 58
+        || text.byte_at(16) != 58 {
+        return 0 - 1;
+    }
+    var pos = 19;
+    var millis = 0;
+    if pos < text.len() && text.byte_at(pos) == 46 {
+        pos = pos + 1;
+        var digits = 0;
+        var scale = 100;
+        while pos < text.len()
+            && text.byte_at(pos) >= 48
+            && text.byte_at(pos) <= 57 && digits < 3 {
+            millis = millis
+                + (text.byte_at(pos) - 48) * scale;
+            scale = scale / 10;
+            pos = pos + 1;
+            digits = digits + 1;
+        }
+        if digits == 0 {
+            return 0 - 1;
+        }
+        while pos < text.len()
+            && text.byte_at(pos) >= 48
+            && text.byte_at(pos) <= 57 {
+            pos = pos + 1;
+        }
+    }
+    var offset_min = 0;
+    if pos < text.len() && text.byte_at(pos) == 90 {
+        pos = pos + 1;
+    } else if pos + 6 <= text.len()
+        && (text.byte_at(pos) == 43
+            || text.byte_at(pos) == 45) {
+        let sign = text.byte_at(pos);
+        let off_hour = vid_pdt_number(&text, pos + 1, 2);
+        let off_min = vid_pdt_number(&text, pos + 4, 2);
+        if off_hour < 0 || off_hour > 14 || off_min > 59
+            || text.byte_at(pos + 3) != 58 {
+            return 0 - 1;
+        }
+        offset_min = off_hour * 60 + off_min;
+        if sign == 45 {
+            offset_min = 0 - offset_min;
+        }
+        pos = pos + 6;
+    } else {
+        return 0 - 1;
+    }
+    if pos != text.len() {
+        return 0 - 1;
+    }
+    let days = vid_days_from_civil(year, month, day);
+    let epoch_min = days * 1440 + hour * 60 + minute
+        - offset_min;
+    return epoch_min * 60000 + second * 1000 + millis;
+}

@@ -1,0 +1,5418 @@
+// YEV standard library: yev.storage / yev.db (spec 20.11,
+// mobile 7.1/7.2), written in YEV.
+//
+// The catalog surface, pinned as this language gives it
+// (spec ch. 20: signatures are preliminary; `throws`-style
+// failures are Result<_, StorageError>, never a bare Bool):
+//
+//   Types: Database, Connection, Query, Row, Transaction,
+//          Migration, KeyValueStore, SecureStore, Cache
+//   connect(config)              -> Result<Connection, _>
+//   query(conn, sql, parameters) -> Result<List<Row>, _>
+//   execute(conn, sql, params)   -> Result<ExecResult, _>
+//   transaction(conn, operation) -> Result<Bool, _>
+//   commit(conn) / rollback(conn)-> Result<(), _>
+//   migrate(conn, migrations, version) -> Result<Int, _>
+//   preferences_get/set(store, key[, value])
+//   cache_get/set(cache, key[, value, ttl])
+//
+// Driver layer (spec: "support different DB drivers, do not
+// tie the language to one database engine"): the same SQL
+// program runs on every shipped driver --
+//   "sqlite"  a real SQLite file (std/sqlite_write.yev:
+//             journal/WAL, FK, triggers, CHECK, indexes;
+//             files interoperate with other SQLite tools)
+//   "memory"  in-process tables (std/db.yev) with schema
+//             enforcement in this layer
+//   "yevdb"   the memory engine persisted as a crash-atomic
+//             snapshot file (std/db.yev format)
+// External-server drivers (PostgreSQL/MySQL/...) need a
+// server and its wire protocol; they are not shipped and
+// connect() refuses their names as Unsupported instead of
+// pretending. Driver differences that remain are named in
+// docs/closure-storage.md; the headline ones: the memory
+// drivers refuse CHECK/FOREIGN KEY/generated columns at
+// CREATE TABLE (Unsupported, never silently unenforced),
+// and Bool is a distinct value there while SQLite stores
+// it as INTEGER 0/1 (as Python's sqlite3 does).
+//
+// SQL: a deliberately bounded, fully parameterised subset.
+// `?` parameters are bound as values, never interpolated
+// into SQL text, so a parameter cannot inject. Supported:
+// CREATE TABLE [IF NOT EXISTS] (types, NOT NULL, UNIQUE,
+// PRIMARY KEY, DEFAULT literal, CHECK, REFERENCES,
+// AUTOINCREMENT on sqlite), CREATE [UNIQUE] INDEX, DROP
+// TABLE/INDEX [IF EXISTS], ALTER TABLE ADD COLUMN /
+// RENAME TO / RENAME COLUMN / DROP COLUMN, INSERT [OR
+// IGNORE] INTO ... VALUES (...)[,(...)], UPDATE ... SET
+// ... [WHERE ...], DELETE FROM ... [WHERE ...], SELECT
+// [DISTINCT] cols|*|COUNT/SUM/AVG/MIN/MAX FROM t [JOIN u
+// ON a.x = b.y] [WHERE cond [AND cond...]] [ORDER BY
+// col [ASC|DESC], ...] [LIMIT n] [OFFSET n], BEGIN /
+// COMMIT / ROLLBACK / SAVEPOINT / RELEASE / ROLLBACK TO,
+// VACUUM (sqlite), PRAGMA user_version / application_id /
+// journal_mode / foreign_keys / page_count /
+// freelist_count / page_size. Conditions: col op value
+// (= != <> < <= > >=), IS [NOT] NULL, [NOT] LIKE, [NOT]
+// IN (values), [NOT] BETWEEN a AND b. Anything else --
+// OR, GROUP BY, subqueries, expressions in the select
+// list, named parameters, multiple statements -- is
+// refused by name (Unsupported/SqlError), never partially
+// executed. WHERE/ORDER BY comparison follows SQLite:
+// NULL smallest, exact int/float comparison, bytewise
+// text/blob, three-valued logic (comparison with NULL is
+// not true).
+//
+// Transactions: transaction(conn, work) is
+// Database.transaction(work) from the mobile document --
+// commit all of work's changes, or roll every one back if
+// work returns false or any statement inside it failed.
+// Explicit begin/commit/rollback and savepoints are the
+// same machinery. Migrations apply one transaction per
+// migration, record a checksum per applied version in
+// __yev_migrations, and refuse tampered history and
+// downgrades by name.
+//
+// KeyValueStore/preferences is std/kv.yev (ordinary
+// settings, plaintext -- never secrets); Cache is its LRU
+// TTL cache; SecureStore is the std/secure_storage.yev
+// policy vault. Real secret persistence belongs to the
+// platform keystore (Android Keystore / iOS Keychain);
+// that adapter is device work and is not claimed here.
+// Encrypted backup uses ChaCha20-Poly1305 (std/crypto.yev,
+// the standard AEAD construction) with a caller-supplied
+// 32-byte key; key custody is the caller's/platform's.
+//
+// Cost model, stated: query/update/delete scan the table
+// in this layer (indexes are maintained and enforced by
+// the sqlite engine, but this layer does not plan index
+// scans); whole results are materialised as List<Row>.
+
+import "sqlite_write.yev";
+
+import "kv.yev";
+
+import "secure_storage.yev";
+
+import "crypto.yev";
+
+// ---- errors ----
+
+enum StorageError {
+    InvalidConfig(String),
+    Unsupported(String),
+    SqlError(String),
+    Constraint(String),
+    Locked(String),
+    Io(String),
+    MigrationError(String),
+    Closed(String),
+}
+
+fn storage_error_kind(error: &StorageError) -> String {
+    match error {
+        InvalidConfig(_) => {
+            return "InvalidConfig";
+        },
+        Unsupported(_) => {
+            return "Unsupported";
+        },
+        SqlError(_) => {
+            return "SqlError";
+        },
+        Constraint(_) => {
+            return "Constraint";
+        },
+        Locked(_) => {
+            return "Locked";
+        },
+        Io(_) => {
+            return "Io";
+        },
+        MigrationError(_) => {
+            return "MigrationError";
+        },
+        Closed(_) => {
+            return "Closed";
+        },
+    };
+    return "Other";
+}
+
+fn storage_error_message(error: &StorageError) -> String {
+    match error {
+        InvalidConfig(m) => {
+            return m.slice(0, m.len());
+        },
+        Unsupported(m) => {
+            return m.slice(0, m.len());
+        },
+        SqlError(m) => {
+            return m.slice(0, m.len());
+        },
+        Constraint(m) => {
+            return m.slice(0, m.len());
+        },
+        Locked(m) => {
+            return m.slice(0, m.len());
+        },
+        Io(m) => {
+            return m.slice(0, m.len());
+        },
+        MigrationError(m) => {
+            return m.slice(0, m.len());
+        },
+        Closed(m) => {
+            return m.slice(0, m.len());
+        },
+    };
+    return "";
+}
+
+fn storage_err_sql(message: &String) -> StorageError {
+    return StorageError::SqlError(message.slice(0, message.len()));
+}
+
+fn storage_err_unsupported(message: &String) -> StorageError {
+    return StorageError::Unsupported(message.slice(0, message.len()));
+}
+
+// Map an engine message to the typed error: constraint and
+// lock failures keep their identity instead of collapsing
+// into a generic SQL error.
+fn storage_classify(message: &String) -> StorageError {
+    let lower = sec_lower(message);
+    if kv_string_compare(&lower, &"") != 0 && (storage_contains(&lower, &"constraint") || storage_contains(&lower, &"unique") || storage_contains(&lower, &"not null") || storage_contains(&lower, &"foreign key") || storage_contains(&lower, &"check")) {
+        return StorageError::Constraint(message.slice(0, message.len()));
+    }
+    if storage_contains(&lower, &"locked") {
+        return StorageError::Locked(message.slice(0, message.len()));
+    }
+    return StorageError::SqlError(message.slice(0, message.len()));
+}
+
+fn storage_contains(haystack: &String, needle: &String) -> Bool {
+    if needle.len() == 0 {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    var start = 0;
+    while start + needle.len() <= haystack.len() {
+        if &haystack.slice(start, start + needle.len()) == needle {
+            return true;
+        }
+        start = start + 1;
+    }
+    return false;
+}
+
+// ---- values ----
+
+// kind: "null" | "bool" | "int" | "float" | "text" | "blob"
+struct StorageValue {
+    kind: String,
+    i: Int,
+    f: Float,
+    s: String,
+    b: Bool,
+}
+
+fn value_null() -> StorageValue {
+    return StorageValue { kind: "null", i: 0, f: 0.0, s: "", b: false };
+}
+
+fn value_bool(v: Bool) -> StorageValue {
+    return StorageValue { kind: "bool", i: 0, f: 0.0, s: "", b: v };
+}
+
+fn value_int(v: Int) -> StorageValue {
+    return StorageValue { kind: "int", i: v, f: 0.0, s: "", b: false };
+}
+
+fn value_float(v: Float) -> StorageValue {
+    return StorageValue { kind: "float", i: 0, f: v, s: "", b: false };
+}
+
+fn value_text(v: &String) -> StorageValue {
+    return StorageValue { kind: "text", i: 0, f: 0.0, s: v.slice(0, v.len()), b: false };
+}
+
+fn value_blob(v: &String) -> StorageValue {
+    return StorageValue { kind: "blob", i: 0, f: 0.0, s: v.slice(0, v.len()), b: false };
+}
+
+fn storage_copy_value(v: &StorageValue) -> StorageValue {
+    return StorageValue { kind: v.kind.slice(0, v.kind.len()), i: v.i, f: v.f, s: v.s.slice(0, v.s.len()), b: v.b };
+}
+
+fn value_is_null(v: &StorageValue) -> Bool {
+    return &v.kind == &"null";
+}
+
+fn value_as_int(v: &StorageValue) -> Option<Int> {
+    if &v.kind == &"int" {
+        return Option::Some(v.i);
+    }
+    if &v.kind == &"bool" {
+        if v.b {
+            return Option::Some(1);
+        }
+        return Option::Some(0);
+    }
+    return Option::None;
+}
+
+fn value_as_float(v: &StorageValue) -> Option<Float> {
+    if &v.kind == &"float" {
+        return Option::Some(v.f);
+    }
+    if &v.kind == &"int" {
+        return Option::Some(toFloat(v.i));
+    }
+    return Option::None;
+}
+
+fn value_as_text(v: &StorageValue) -> Option<String> {
+    if &v.kind == &"text" {
+        return Option::Some(v.s.slice(0, v.s.len()));
+    }
+    return Option::None;
+}
+
+fn value_as_bool(v: &StorageValue) -> Option<Bool> {
+    if &v.kind == &"bool" {
+        return Option::Some(v.b);
+    }
+    if &v.kind == &"int" {
+        return Option::Some(v.i != 0);
+    }
+    return Option::None;
+}
+
+// SQLite total order: NULL < numbers (bool counts as 0/1)
+// < text < blob; int/float exact; NaN is stored as NULL
+// by SQLite and sorts with NULL here.
+fn storage_value_rank(v: &StorageValue) -> Int {
+    if &v.kind == &"null" {
+        return 0;
+    }
+    if &v.kind == &"float" && v.f != v.f {
+        return 0;
+    }
+    if &v.kind == &"bool" || &v.kind == &"int" || &v.kind == &"float" {
+        return 1;
+    }
+    if &v.kind == &"text" {
+        return 2;
+    }
+    return 3;
+}
+
+fn storage_value_compare(a: &StorageValue, b: &StorageValue) -> Int {
+    let rank_a = storage_value_rank(a);
+    let rank_b = storage_value_rank(b);
+    if rank_a != rank_b {
+        if rank_a < rank_b {
+            return 0 - 1;
+        }
+        return 1;
+    }
+    if rank_a == 0 {
+        return 0;
+    }
+    if rank_a == 1 {
+        let a_int = &a.kind == &"int" || &a.kind == &"bool";
+        let b_int = &b.kind == &"int" || &b.kind == &"bool";
+        var ai = a.i;
+        if &a.kind == &"bool" {
+            ai = if a.b {
+                1
+            } else {
+                0
+            };
+        }
+        var bi = b.i;
+        if &b.kind == &"bool" {
+            bi = if b.b {
+                1
+            } else {
+                0
+            };
+        }
+        if a_int && b_int {
+            if ai < bi {
+                return 0 - 1;
+            }
+            if ai > bi {
+                return 1;
+            }
+            return 0;
+        }
+        if a_int {
+            return sqlitew_compare_int_float(ai, b.f);
+        }
+        if b_int {
+            return 0 - sqlitew_compare_int_float(bi, a.f);
+        }
+        if a.f < b.f {
+            return 0 - 1;
+        }
+        if a.f > b.f {
+            return 1;
+        }
+        return 0;
+    }
+    return kv_string_compare(&a.s, &b.s);
+}
+
+fn storage_values_equal(a: &StorageValue, b: &StorageValue) -> Bool {
+    return storage_value_compare(a, b) == 0 && storage_value_rank(a) == storage_value_rank(b);
+}
+
+fn value_to_string(v: &StorageValue) -> String {
+    if &v.kind == &"null" {
+        return "NULL";
+    }
+    if &v.kind == &"bool" {
+        if v.b {
+            return "true";
+        }
+        return "false";
+    }
+    if &v.kind == &"int" {
+        return to_string(v.i);
+    }
+    if &v.kind == &"float" {
+        return float_to_string_exact(v.f);
+    }
+    if &v.kind == &"blob" {
+        return "blob(" + to_string(v.s.len()) + " bytes)";
+    }
+    return v.s.slice(0, v.s.len());
+}
+
+fn storage_to_sqlite(v: &StorageValue) -> SqliteValue {
+    if &v.kind == &"int" {
+        return sqlitew_int(v.i);
+    }
+    if &v.kind == &"float" {
+        return sqlitew_real(v.f);
+    }
+    if &v.kind == &"text" {
+        return sqlitew_text(&v.s);
+    }
+    if &v.kind == &"blob" {
+        return sqlitew_blob(&v.s);
+    }
+    if &v.kind == &"bool" {
+        if v.b {
+            return sqlitew_int(1);
+        }
+        return sqlitew_int(0);
+    }
+    return sqlitew_null();
+}
+
+fn storage_from_sqlite(v: &SqliteValue) -> StorageValue {
+    if &v.kind == &"int" {
+        return value_int(v.i);
+    }
+    if &v.kind == &"float" {
+        return value_float(v.f);
+    }
+    if &v.kind == &"text" {
+        return value_text(&v.s);
+    }
+    if &v.kind == &"blob" {
+        return value_blob(&v.s);
+    }
+    return value_null();
+}
+
+fn storage_to_db(v: &StorageValue) -> DbValue {
+    if &v.kind == &"int" {
+        return db_int(v.i);
+    }
+    if &v.kind == &"float" {
+        return db_float(v.f);
+    }
+    if &v.kind == &"text" {
+        return db_text(&v.s);
+    }
+    if &v.kind == &"blob" {
+        return db_blob(&v.s);
+    }
+    if &v.kind == &"bool" {
+        return db_bool(v.b);
+    }
+    return db_null();
+}
+
+fn storage_from_db(v: &DbValue) -> StorageValue {
+    if v.kind == DB_INT {
+        return value_int(v.i);
+    }
+    if v.kind == DB_FLOAT {
+        return value_float(v.f);
+    }
+    if v.kind == DB_TEXT {
+        return value_text(&v.s);
+    }
+    if v.kind == DB_BLOB {
+        return value_blob(&v.s);
+    }
+    if v.kind == DB_BOOL {
+        return value_bool(v.b);
+    }
+    return value_null();
+}
+
+// ---- config / connection ----
+
+struct DbConfig {
+    driver: String,
+    path: String,
+    page_size: Int,
+    journal_mode: String,
+    foreign_keys: Bool,
+    create_if_missing: Bool,
+}
+
+fn config_sqlite(path: &String) -> DbConfig {
+    return DbConfig { driver: "sqlite", path: path.slice(0, path.len()), page_size: 4096, journal_mode: "", foreign_keys: false, create_if_missing: true };
+}
+
+fn config_memory() -> DbConfig {
+    return DbConfig { driver: "memory", path: "", page_size: 0, journal_mode: "", foreign_keys: false, create_if_missing: true };
+}
+
+fn config_yevdb(path: &String) -> DbConfig {
+    return DbConfig { driver: "yevdb", path: path.slice(0, path.len()), page_size: 0, journal_mode: "", foreign_keys: false, create_if_missing: true };
+}
+
+// Parse "sqlite:<path>", "memory:" or "yevdb:<path>".
+fn config_from_dsn(dsn: &String) -> Result<DbConfig, StorageError> {
+    var colon = 0 - 1;
+    var i = 0;
+    while i < dsn.len() && colon < 0 {
+        if dsn.byte_at(i) == 58 {
+            colon = i;
+        }
+        i = i + 1;
+    }
+    if colon < 0 {
+        return Result::Err(StorageError::InvalidConfig("dsn must be driver:path"));
+    }
+    let driver = sec_lower(&dsn.slice(0, colon));
+    let path = dsn.slice(colon + 1, dsn.len());
+    if &driver == &"sqlite" {
+        return Result::Ok(config_sqlite(&path));
+    }
+    if &driver == &"memory" {
+        return Result::Ok(config_memory());
+    }
+    if &driver == &"yevdb" {
+        return Result::Ok(config_yevdb(&path));
+    }
+    return Result::Err(storage_err_unsupported(&("no driver named " + driver + " (shipped: sqlite, memory, yevdb; " + "external-server drivers need their server)")));
+}
+
+// Memory-driver schema registry (the sqlite driver keeps
+// schema in the file; Db tables alone carry no constraints).
+struct MemColumn {
+    name: String,
+    decl_type: String,
+    not_null: Bool,
+    unique: Bool,
+    primary_key: Bool,
+    autoincrement: Bool,
+    has_default: Bool,
+    default_value: StorageValue,
+}
+
+struct MemUniqueGroup {
+    columns: List<String>,
+}
+
+struct MemSchema {
+    table: String,
+    columns: List<MemColumn>,
+    pk_columns: List<String>,
+    unique_groups: List<MemUniqueGroup>,
+}
+
+struct MemIndex {
+    name: String,
+    table: String,
+    columns: List<String>,
+    unique: Bool,
+}
+
+struct Connection {
+    driver: String,
+    path: String,
+    closed: Bool,
+    sqlite: SqliteWDb,
+    mem: Db,
+    mem_schemas: List<MemSchema>,
+    mem_indexes: List<MemIndex>,
+    mem_version: Int,
+    in_transaction: Bool,
+    txn_failed: Bool,
+    mem_snapshot: Db,
+    mem_schema_snapshot: List<MemSchema>,
+    mem_index_snapshot: List<MemIndex>,
+    mem_version_snapshot: Int,
+    savepoint_names: List<String>,
+    savepoint_dbs: List<Db>,
+    savepoint_schemas: List<List<MemSchema>>,
+    savepoint_indexes: List<List<MemIndex>>,
+    savepoint_versions: List<Int>,
+    last_changes: Int,
+    last_rowid: Int,
+}
+
+// Database is the configured handle; connect() opens a
+// Connection from it (Database.open in the mobile doc).
+struct Database {
+    config: DbConfig,
+}
+
+fn database_new(config: DbConfig) -> Database {
+    return Database { config: config };
+}
+
+fn storage_copy_config(c: &DbConfig) -> DbConfig {
+    return DbConfig { driver: c.driver.slice(0, c.driver.len()), path: c.path.slice(0, c.path.len()), page_size: c.page_size, journal_mode: c.journal_mode.slice(0, c.journal_mode.len()), foreign_keys: c.foreign_keys, create_if_missing: c.create_if_missing };
+}
+
+fn storage_empty_connection(driver: &String, path: &String) -> Connection {
+    return Connection { driver: driver.slice(0, driver.len()), path: path.slice(0, path.len()), closed: false, sqlite: sqlitew_db_error(path, &"not a sqlite driver"), mem: db_new(), mem_schemas: [], mem_indexes: [], mem_version: 0, in_transaction: false, txn_failed: false, mem_snapshot: db_new(), mem_schema_snapshot: [], mem_index_snapshot: [], mem_version_snapshot: 0, savepoint_names: [], savepoint_dbs: [], savepoint_schemas: [], savepoint_indexes: [], savepoint_versions: [], last_changes: 0, last_rowid: 0 };
+}
+
+fn storage_copy_mem_column(c: &MemColumn) -> MemColumn {
+    return MemColumn { name: c.name.slice(0, c.name.len()), decl_type: c.decl_type.slice(0, c.decl_type.len()), not_null: c.not_null, unique: c.unique, primary_key: c.primary_key, autoincrement: c.autoincrement, has_default: c.has_default, default_value: storage_copy_value(&c.default_value) };
+}
+
+fn storage_copy_mem_schemas(schemas: &List<MemSchema>) -> List<MemSchema> {
+    var out: List<MemSchema> = [];
+    var i = 0;
+    while i < schemas.len() {
+        var cols: List<MemColumn> = [];
+        var k = 0;
+        while k < schemas[i].columns.len() {
+            cols.push(storage_copy_mem_column(&schemas[i].columns[k]));
+            k = k + 1;
+        }
+        var pk: List<String> = [];
+        k = 0;
+        while k < schemas[i].pk_columns.len() {
+            pk.push(schemas[i].pk_columns[k].slice(0, schemas[i].pk_columns[k].len()));
+            k = k + 1;
+        }
+        var groups: List<MemUniqueGroup> = [];
+        k = 0;
+        while k < schemas[i].unique_groups.len() {
+            var gcols: List<String> = [];
+            var j = 0;
+            while j < schemas[i].unique_groups[k].columns.len() {
+                gcols.push(schemas[i].unique_groups[k].columns[j].slice(0, schemas[i].unique_groups[k].columns[j].len()));
+                j = j + 1;
+            }
+            groups.push(MemUniqueGroup { columns: gcols });
+            k = k + 1;
+        }
+        out.push(MemSchema { table: schemas[i].table.slice(0, schemas[i].table.len()), columns: cols, pk_columns: pk, unique_groups: groups });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn storage_copy_mem_indexes(indexes: &List<MemIndex>) -> List<MemIndex> {
+    var out: List<MemIndex> = [];
+    var i = 0;
+    while i < indexes.len() {
+        var cols: List<String> = [];
+        var k = 0;
+        while k < indexes[i].columns.len() {
+            cols.push(indexes[i].columns[k].slice(0, indexes[i].columns[k].len()));
+            k = k + 1;
+        }
+        out.push(MemIndex { name: indexes[i].name.slice(0, indexes[i].name.len()), table: indexes[i].table.slice(0, indexes[i].table.len()), columns: cols, unique: indexes[i].unique });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn storage_copy_mem_schema(schema: &MemSchema) -> MemSchema {
+    var one: List<MemSchema> = [];
+    // Build through the list copier without moving fields:
+    var cols: List<MemColumn> = [];
+    var i = 0;
+    while i < schema.columns.len() {
+        cols.push(storage_copy_mem_column(&schema.columns[i]));
+        i = i + 1;
+    }
+    var groups: List<MemUniqueGroup> = [];
+    i = 0;
+    while i < schema.unique_groups.len() {
+        groups.push(MemUniqueGroup { columns: storage_copy_strings(&schema.unique_groups[i].columns) });
+        i = i + 1;
+    }
+    return MemSchema { table: schema.table.slice(0, schema.table.len()), columns: cols, pk_columns: storage_copy_strings(&schema.pk_columns), unique_groups: groups };
+}
+
+fn storage_schema_index(conn: &Connection, table: &String) -> Int {
+    var i = 0;
+    while i < conn.mem_schemas.len() {
+        if sqlitew_name_eq(&conn.mem_schemas[i].table, table) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// yevdb persistence: schema registry + version ride in
+// reserved tables inside the snapshot, so one crash-atomic
+// db_save persists data and schema together.
+fn storage_mem_sync_meta(conn: &mut Connection) -> Unit {
+    if db_has_table(&conn.mem, &"__yev_schema") {
+        db_drop_table(&mut conn.mem, &"__yev_schema");
+    }
+    if db_has_table(&conn.mem, &"__yev_index") {
+        db_drop_table(&mut conn.mem, &"__yev_index");
+    }
+    if db_has_table(&conn.mem, &"__yev_meta") {
+        db_drop_table(&mut conn.mem, &"__yev_meta");
+    }
+    var schema_cols: List<String> = ["tbl", "col", "decl", "flags", "dflt"];
+    db_create_table(&mut conn.mem, &"__yev_schema", schema_cols);
+    var i = 0;
+    while i < conn.mem_schemas.len() {
+        let schema = storage_copy_mem_schema(&conn.mem_schemas[i]);
+        var k = 0;
+        while k < schema.columns.len() {
+            let c = &schema.columns[k];
+            var flags = 0;
+            if c.not_null {
+                flags = flags + 1;
+            }
+            if c.unique {
+                flags = flags + 2;
+            }
+            if c.primary_key {
+                flags = flags + 4;
+            }
+            if c.autoincrement {
+                flags = flags + 8;
+            }
+            if c.has_default {
+                flags = flags + 16;
+            }
+            var dflt = db_null();
+            if c.has_default {
+                dflt = storage_to_db(&c.default_value);
+            }
+            var row: List<DbValue> = [db_text(&schema.table), db_text(&c.name), db_text(&c.decl_type), db_int(flags), dflt];
+            db_insert(&mut conn.mem, &"__yev_schema", row);
+            k = k + 1;
+        }
+        k = 0;
+        while k < schema.pk_columns.len() {
+            var row: List<DbValue> = [db_text(&schema.table), db_text(&schema.pk_columns[k]), db_text(&"__pk__"), db_int(k), db_null()];
+            db_insert(&mut conn.mem, &"__yev_schema", row);
+            k = k + 1;
+        }
+        k = 0;
+        while k < schema.unique_groups.len() {
+            var j = 0;
+            while j < schema.unique_groups[k].columns.len() {
+                var row: List<DbValue> = [db_text(&schema.table), db_text(&schema.unique_groups[k].columns[j]), db_text(&"__unique__"), db_int(k * 1000 + j), db_null()];
+                db_insert(&mut conn.mem, &"__yev_schema", row);
+                j = j + 1;
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    var index_cols: List<String> = ["name", "tbl", "col", "pos", "uniq"];
+    db_create_table(&mut conn.mem, &"__yev_index", index_cols);
+    i = 0;
+    while i < conn.mem_indexes.len() {
+        var k = 0;
+        while k < conn.mem_indexes[i].columns.len() {
+            var row: List<DbValue> = [db_text(&conn.mem_indexes[i].name), db_text(&conn.mem_indexes[i].table), db_text(&conn.mem_indexes[i].columns[k]), db_int(k), db_int(if conn.mem_indexes[i].unique {
+                1
+            } else {
+                0
+            })];
+            db_insert(&mut conn.mem, &"__yev_index", row);
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    var meta_cols: List<String> = ["key", "value"];
+    db_create_table(&mut conn.mem, &"__yev_meta", meta_cols);
+    var meta_row: List<DbValue> = [db_text(&"user_version"), db_int(conn.mem_version)];
+    db_insert(&mut conn.mem, &"__yev_meta", meta_row);
+}
+
+fn storage_mem_load_meta(conn: &mut Connection) -> Unit {
+    conn.mem_schemas = [];
+    conn.mem_indexes = [];
+    conn.mem_version = 0;
+    let schema_rows = db_select_all(&conn.mem, &"__yev_schema");
+    if schema_rows.ok {
+        var r = 0;
+        while r < schema_rows.rows.len() {
+            let row = &schema_rows.rows[r];
+            let tbl = storage_from_db(&row[0]).s;
+            let col = storage_from_db(&row[1]).s;
+            let decl = storage_from_db(&row[2]).s;
+            let flags = storage_from_db(&row[3]).i;
+            var at = storage_schema_index(conn, &tbl);
+            if at < 0 {
+                conn.mem_schemas.push(MemSchema { table: tbl.slice(0, tbl.len()), columns: [], pk_columns: [], unique_groups: [] });
+                at = conn.mem_schemas.len() - 1;
+            }
+            if &decl == &"__pk__" {
+                conn.mem_schemas[at].pk_columns.push(col.slice(0, col.len()));
+            } else if &decl == &"__unique__" {
+                let group = flags / 1000;
+                while conn.mem_schemas[at].unique_groups.len() <= group {
+                    conn.mem_schemas[at].unique_groups.push(MemUniqueGroup { columns: [] });
+                }
+
+                conn.mem_schemas[at].unique_groups[group].columns.push(col.slice(0, col.len()));
+            } else {
+                conn.mem_schemas[at].columns.push(MemColumn { name: col.slice(0, col.len()), decl_type: decl.slice(0, decl.len()), not_null: flags % 2 == 1, unique: flags / 2 % 2 == 1, primary_key: flags / 4 % 2 == 1, autoincrement: flags / 8 % 2 == 1, has_default: flags / 16 % 2 == 1, default_value: storage_from_db(&row[4]) });
+            }
+            r = r + 1;
+        }
+    }
+    let index_rows = db_select_all(&conn.mem, &"__yev_index");
+    if index_rows.ok {
+        var r = 0;
+        while r < index_rows.rows.len() {
+            let row = &index_rows.rows[r];
+            let name = storage_from_db(&row[0]).s;
+            var at = 0 - 1;
+            var i = 0;
+            while i < conn.mem_indexes.len() {
+                if &conn.mem_indexes[i].name == &name {
+                    at = i;
+                }
+                i = i + 1;
+            }
+            if at < 0 {
+                conn.mem_indexes.push(MemIndex { name: name.slice(0, name.len()), table: storage_from_db(&row[1]).s, columns: [], unique: storage_from_db(&row[4]).i != 0 });
+                at = conn.mem_indexes.len() - 1;
+            }
+            conn.mem_indexes[at].columns.push(storage_from_db(&row[2]).s);
+            r = r + 1;
+        }
+    }
+    let meta_rows = db_select_all(&conn.mem, &"__yev_meta");
+    if meta_rows.ok {
+        var r = 0;
+        while r < meta_rows.rows.len() {
+            if &storage_from_db(&meta_rows.rows[r][0]).s == &"user_version" {
+                conn.mem_version = storage_from_db(&meta_rows.rows[r][1]).i;
+            }
+            r = r + 1;
+        }
+    }
+    // Tables present without registry entries (created via
+    // std/db.yev directly) get a plain schema so SQL can
+    // read them.
+    let names = db_table_names(&conn.mem);
+    var i = 0;
+    while i < names.len() {
+        let name = &names[i];
+        if !storage_is_reserved_table(name) && storage_schema_index(conn, name) < 0 {
+            var cols: List<MemColumn> = [];
+            let col_names = db_columns(&conn.mem, name);
+            var k = 0;
+            while k < col_names.len() {
+                cols.push(MemColumn { name: col_names[k].slice(0, col_names[k].len()), decl_type: "", not_null: false, unique: false, primary_key: false, autoincrement: false, has_default: false, default_value: value_null() });
+                k = k + 1;
+            }
+            conn.mem_schemas.push(MemSchema { table: name.slice(0, name.len()), columns: cols, pk_columns: [], unique_groups: [] });
+        }
+        i = i + 1;
+    }
+}
+
+fn storage_is_reserved_table(name: &String) -> Bool {
+    return &name == &"__yev_schema" || &name == &"__yev_index" || &name == &"__yev_meta";
+}
+
+fn storage_mem_persist(conn: &mut Connection) -> Result<(), StorageError> {
+    if &conn.driver != &"yevdb" {
+        return Result::Ok(());
+    }
+    storage_mem_sync_meta(conn);
+    if db_save(&conn.mem, &conn.path) {
+        return Result::Ok(());
+    }
+    return Result::Err(StorageError::Io("cannot persist yevdb snapshot"));
+}
+
+fn connect(config: &DbConfig) -> Result<Connection, StorageError> {
+    let driver = sec_lower(&config.driver);
+    if &driver == &"sqlite" {
+        if config.path.len() == 0 {
+            return Result::Err(StorageError::InvalidConfig("sqlite driver needs a path"));
+        }
+        if !config.create_if_missing && !file_exists(&config.path) {
+            return Result::Err(StorageError::Io("no such file: " + config.path));
+        }
+        var conn = storage_empty_connection(&"sqlite", &config.path);
+        if config.page_size != 4096 && config.page_size > 0 && !file_exists(&config.path) {
+            conn.sqlite = sqlitew_create(&config.path, config.page_size);
+        } else {
+            conn.sqlite = sqlitew_open(&config.path);
+        }
+        if !conn.sqlite.ok {
+            return Result::Err(storage_classify(&conn.sqlite.error));
+        }
+        if config.journal_mode.len() > 0 {
+            if !sqlitew_set_journal_mode(&mut conn.sqlite, &config.journal_mode) {
+                return Result::Err(storage_classify(&conn.sqlite.error));
+            }
+        }
+        if config.foreign_keys {
+            sqlitew_set_foreign_keys(&mut conn.sqlite, true);
+        }
+        return Result::Ok(conn);
+    }
+    if &driver == &"memory" {
+        return Result::Ok(storage_empty_connection(&"memory", &""));
+    }
+    if &driver == &"yevdb" {
+        if config.path.len() == 0 {
+            return Result::Err(StorageError::InvalidConfig("yevdb driver needs a path"));
+        }
+        var conn = storage_empty_connection(&"yevdb", &config.path);
+        if file_exists(&config.path) {
+            match db_load(&config.path) {
+                Some(db) => {
+                    conn.mem = db;
+                    storage_mem_load_meta(&mut conn);
+                },
+                None => {
+                    return Result::Err(StorageError::Io("cannot load yevdb snapshot: " + config.path));
+                },
+            };
+        } else if !config.create_if_missing {
+            return Result::Err(StorageError::Io("no such file: " + config.path));
+        }
+        return Result::Ok(conn);
+    }
+    return Result::Err(storage_err_unsupported(&("no driver named " + driver + " (shipped: sqlite, memory, yevdb; " + "external-server drivers need their server)")));
+}
+
+fn database_connect(database: &Database) -> Result<Connection, StorageError> {
+    return connect(&database.config);
+}
+
+// Database.open(schema, options) from the mobile document:
+// open and migrate to the latest schema version in one
+// call. Returns the connection ready for use.
+fn database_open(config: &DbConfig, migrations: &List<Migration>) -> Result<Connection, StorageError> {
+    var conn = match connect(config) {
+        Ok(c) => c,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    if migrations.len() > 0 {
+        match migrate(&mut conn, migrations, 0) {
+            Ok(v) => {},
+            Err(e) => {
+                close(&mut conn);
+                return Result::Err(e);
+            },
+        };
+    }
+    return Result::Ok(conn);
+}
+
+fn close(conn: &mut Connection) -> Result<(), StorageError> {
+    if conn.closed {
+        return Result::Ok(());
+    }
+    if conn.in_transaction {
+        rollback(conn);
+    }
+    var result: Result<(), StorageError> = Result::Ok(());
+    if &conn.driver == &"sqlite" {
+        if !sqlitew_close(&mut conn.sqlite) {
+            result = Result::Err(storage_classify(&conn.sqlite.error));
+        }
+    }
+    conn.closed = true;
+    return result;
+}
+
+fn storage_check_open(conn: &Connection) -> Result<(), StorageError> {
+    if conn.closed {
+        return Result::Err(StorageError::Closed("connection is closed"));
+    }
+    return Result::Ok(());
+}
+
+// ---- SQL tokenizer / parser ----
+
+struct SqlTok {
+    kind: String,
+    text: String,
+    upper: String,
+}
+
+fn storage_tokenize(sql: &String) -> Result<List<SqlTok>, StorageError> {
+    var toks: List<SqlTok> = [];
+    var i = 0;
+    while i < sql.len() {
+        let b = sql.byte_at(i);
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            i = i + 1;
+        } else if b == 45 && i + 1 < sql.len() && sql.byte_at(i + 1) == 45 {
+            while i < sql.len() && sql.byte_at(i) != 10 {
+                i = i + 1;
+            }
+        } else if b == 47 && i + 1 < sql.len() && sql.byte_at(i + 1) == 42 {
+            i = i + 2;
+            var closed = false;
+            while i + 1 < sql.len() && !closed {
+                if sql.byte_at(i) == 42 && sql.byte_at(i + 1) == 47 {
+                    closed = true;
+                    i = i + 2;
+                } else {
+                    i = i + 1;
+                }
+            }
+            if !closed {
+                return Result::Err(storage_err_sql(&"unterminated comment"));
+            }
+        } else if b == 39 {
+            var j = i + 1;
+            var value = "";
+            var closed = false;
+            while j < sql.len() && !closed {
+                if sql.byte_at(j) == 39 {
+                    if j + 1 < sql.len() && sql.byte_at(j + 1) == 39 {
+                        value += "'";
+                        j = j + 2;
+                    } else {
+                        closed = true;
+                        j = j + 1;
+                    }
+                } else {
+                    value += sql.slice(j, j + 1);
+                    j = j + 1;
+                }
+            }
+            if !closed {
+                return Result::Err(storage_err_sql(&"unterminated string literal"));
+            }
+            toks.push(SqlTok { kind: "string", text: value, upper: "" });
+            i = j;
+        } else if b == 34 || b == 96 || b == 91 {
+            let close_byte = if b == 91 {
+                93
+            } else {
+                b
+            };
+            var j = i + 1;
+            var name = "";
+            var closed = false;
+            while j < sql.len() && !closed {
+                if sql.byte_at(j) == close_byte {
+                    if close_byte != 93 && j + 1 < sql.len() && sql.byte_at(j + 1) == close_byte {
+                        name += sql.slice(j, j + 1);
+                        j = j + 2;
+                    } else {
+                        closed = true;
+                        j = j + 1;
+                    }
+                } else {
+                    name += sql.slice(j, j + 1);
+                    j = j + 1;
+                }
+            }
+            if !closed {
+                return Result::Err(storage_err_sql(&"unterminated quoted identifier"));
+            }
+            let upper = sqlitew_sql_upper(&name);
+            toks.push(SqlTok { kind: "ident", text: name, upper: upper });
+            i = j;
+        } else if b == 63 {
+            toks.push(SqlTok { kind: "param", text: "?", upper: "" });
+            i = i + 1;
+        } else if b >= 48 && b <= 57 || b == 46 && i + 1 < sql.len() && sql.byte_at(i + 1) >= 48 && sql.byte_at(i + 1) <= 57 {
+            var j = i;
+            var seen_dot = false;
+            var seen_exp = false;
+            while j < sql.len() {
+                let c = sql.byte_at(j);
+                if c >= 48 && c <= 57 {
+                    j = j + 1;
+                } else if c == 46 && !seen_dot && !seen_exp {
+                    seen_dot = true;
+                    j = j + 1;
+                } else if (c == 101 || c == 69) && !seen_exp {
+                    seen_exp = true;
+                    j = j + 1;
+                    if j < sql.len() && (sql.byte_at(j) == 43 || sql.byte_at(j) == 45) {
+                        j = j + 1;
+                    }
+                } else {
+                    j = sql.len() + 1;
+                }
+            }
+            if j > sql.len() {
+                j = sql.len();
+                // Recompute the real end: scan again simply.
+                j = i;
+                var scanning = true;
+                while scanning && j < sql.len() {
+                    let c = sql.byte_at(j);
+                    if c >= 48 && c <= 57 || c == 46 || c == 101 || c == 69 {
+                        j = j + 1;
+                        if (c == 101 || c == 69) && j < sql.len() && (sql.byte_at(j) == 43 || sql.byte_at(j) == 45) {
+                            j = j + 1;
+                        }
+                    } else {
+                        scanning = false;
+                    }
+                }
+            }
+            let text = sql.slice(i, j);
+            toks.push(SqlTok { kind: "number", text: text, upper: "" });
+            i = j;
+        } else if sqlitew_is_ident_start(b) {
+            var j = i;
+            while j < sql.len() && sqlitew_is_ident_part(sql.byte_at(j)) {
+                j = j + 1;
+            }
+            let word = sql.slice(i, j);
+            let upper = sqlitew_sql_upper(&word);
+            toks.push(SqlTok { kind: "word", text: word, upper: upper });
+            i = j;
+        } else if b == 40 || b == 41 || b == 44 || b == 59 || b == 42 || b == 46 {
+            toks.push(SqlTok { kind: "punct", text: sql.slice(i, i + 1), upper: "" });
+            i = i + 1;
+        } else if b == 61 || b == 60 || b == 62 || b == 33 {
+            var j = i + 1;
+            if j < sql.len() && (sql.byte_at(j) == 61 || sql.byte_at(j) == 62) {
+                j = j + 1;
+            }
+            let op = sql.slice(i, j);
+            if &op == &"!" {
+                return Result::Err(storage_err_sql(&"unexpected character: !"));
+            }
+            toks.push(SqlTok { kind: "op", text: op, upper: "" });
+            i = j;
+        } else if b == 43 || b == 45 {
+            toks.push(SqlTok { kind: "sign", text: sql.slice(i, i + 1), upper: "" });
+            i = i + 1;
+        } else if b == 58 || b == 64 || b == 36 {
+            return Result::Err(storage_err_unsupported(&"named parameters are not supported; use ?"));
+        } else {
+            return Result::Err(storage_err_sql(&("unexpected character in sql: " + sql.slice(i, i + 1))));
+        }
+    }
+    return Result::Ok(toks);
+}
+
+struct SqlParser {
+    toks: List<SqlTok>,
+    at: Int,
+    params: List<StorageValue>,
+    param_at: Int,
+    sql: String,
+}
+
+fn storage_parser_new(sql: &String, params: &List<StorageValue>) -> Result<SqlParser, StorageError> {
+    let toks = match storage_tokenize(sql) {
+        Ok(t) => t,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    var copied: List<StorageValue> = [];
+    var i = 0;
+    while i < params.len() {
+        copied.push(storage_copy_value(&params[i]));
+        i = i + 1;
+    }
+    return Result::Ok(SqlParser { toks: toks, at: 0, params: copied, param_at: 0, sql: sql.slice(0, sql.len()) });
+}
+
+fn storage_peek(p: &SqlParser) -> String {
+    if p.at >= p.toks.len() {
+        return "";
+    }
+    return p.toks[p.at].upper.slice(0, p.toks[p.at].upper.len());
+}
+
+fn storage_peek_kind(p: &SqlParser) -> String {
+    if p.at >= p.toks.len() {
+        return "";
+    }
+    return p.toks[p.at].kind.slice(0, p.toks[p.at].kind.len());
+}
+
+fn storage_peek_text(p: &SqlParser) -> String {
+    if p.at >= p.toks.len() {
+        return "";
+    }
+    return p.toks[p.at].text.slice(0, p.toks[p.at].text.len());
+}
+
+fn storage_eat_word(p: &mut SqlParser, word: &String) -> Bool {
+    if &storage_peek(p) == word && &storage_peek_kind(p) == &"word" {
+        p.at = p.at + 1;
+        return true;
+    }
+    return false;
+}
+
+fn storage_expect_word(p: &mut SqlParser, word: &String) -> Result<(), StorageError> {
+    if storage_eat_word(p, word) {
+        return Result::Ok(());
+    }
+    return Result::Err(storage_err_sql(&("expected " + word.slice(0, word.len()) + ", found " + storage_peek_text(p))));
+}
+
+fn storage_eat_punct(p: &mut SqlParser, punct: &String) -> Bool {
+    if &storage_peek_kind(p) == &"punct" && &storage_peek_text(p) == punct {
+        p.at = p.at + 1;
+        return true;
+    }
+    return false;
+}
+
+fn storage_expect_punct(p: &mut SqlParser, punct: &String) -> Result<(), StorageError> {
+    if storage_eat_punct(p, punct) {
+        return Result::Ok(());
+    }
+    return Result::Err(storage_err_sql(&("expected " + punct.slice(0, punct.len()) + ", found " + storage_peek_text(p))));
+}
+
+// An identifier: quoted ident, or a bare word that is not a
+// reserved keyword of this grammar.
+fn storage_parse_ident(p: &mut SqlParser) -> Result<String, StorageError> {
+    let kind = storage_peek_kind(p);
+    if &kind == &"ident" {
+        let text = storage_peek_text(p);
+        p.at = p.at + 1;
+        return Result::Ok(text);
+    }
+    if &kind == &"word" {
+        let upper = storage_peek(p);
+        if storage_is_reserved(&upper) {
+            return Result::Err(storage_err_sql(&("expected identifier, found keyword " + upper)));
+        }
+        let text = storage_peek_text(p);
+        p.at = p.at + 1;
+        return Result::Ok(text);
+    }
+    return Result::Err(storage_err_sql(&("expected identifier, found " + storage_peek_text(p))));
+}
+
+fn storage_is_reserved(upper: &String) -> Bool {
+    return &upper == &"SELECT" || &upper == &"FROM" || &upper == &"WHERE" || &upper == &"AND" || &upper == &"OR" || &upper == &"ORDER" || &upper == &"BY" || &upper == &"LIMIT" || &upper == &"OFFSET" || &upper == &"INSERT" || &upper == &"INTO" || &upper == &"VALUES" || &upper == &"UPDATE" || &upper == &"SET" || &upper == &"DELETE" || &upper == &"CREATE" || &upper == &"TABLE" || &upper == &"INDEX" || &upper == &"DROP" || &upper == &"ALTER" || &upper == &"ADD" || &upper == &"COLUMN" || &upper == &"RENAME" || &upper == &"TO" || &upper == &"JOIN" || &upper == &"ON" || &upper == &"AS" || &upper == &"IS" || &upper == &"NOT" || &upper == &"NULL" || &upper == &"LIKE" || &upper == &"IN" || &upper == &"BETWEEN" || &upper == &"DISTINCT" || &upper == &"GROUP" || &upper == &"HAVING" || &upper == &"UNION" || &upper == &"BEGIN" || &upper == &"COMMIT" || &upper == &"ROLLBACK" || &upper == &"SAVEPOINT" || &upper == &"RELEASE" || &upper == &"PRAGMA" || &upper == &"VACUUM" || &upper == &"IF" || &upper == &"EXISTS" || &upper == &"UNIQUE" || &upper == &"PRIMARY" || &upper == &"KEY" || &upper == &"CHECK" || &upper == &"REFERENCES" || &upper == &"DEFAULT" || &upper == &"ASC" || &upper == &"DESC";
+}
+
+// A value expression: ? | literal | NULL | TRUE | FALSE |
+// X'hex' | [+-]number. Parameters bind here, by position.
+fn storage_parse_value(p: &mut SqlParser) -> Result<StorageValue, StorageError> {
+    let kind = storage_peek_kind(p);
+    if &kind == &"param" {
+        p.at = p.at + 1;
+        if p.param_at >= p.params.len() {
+            return Result::Err(storage_err_sql(&"not enough parameters for ? placeholders"));
+        }
+        let value = storage_copy_value(&p.params[p.param_at]);
+        p.param_at = p.param_at + 1;
+        return Result::Ok(value);
+    }
+    if &kind == &"string" {
+        let text = storage_peek_text(p);
+        p.at = p.at + 1;
+        return Result::Ok(value_text(&text));
+    }
+    if &kind == &"sign" {
+        let sign = storage_peek_text(p);
+        p.at = p.at + 1;
+        if &storage_peek_kind(p) != &"number" {
+            return Result::Err(storage_err_sql(&"expected number after sign"));
+        }
+        let text = storage_peek_text(p);
+        p.at = p.at + 1;
+        return storage_number_value(&text, &sign == &"-");
+    }
+    if &kind == &"number" {
+        let text = storage_peek_text(p);
+        p.at = p.at + 1;
+        return storage_number_value(&text, false);
+    }
+    if &kind == &"word" {
+        let upper = storage_peek(p);
+        if &upper == &"NULL" {
+            p.at = p.at + 1;
+            return Result::Ok(value_null());
+        }
+        if &upper == &"TRUE" {
+            p.at = p.at + 1;
+            return Result::Ok(value_bool(true));
+        }
+        if &upper == &"FALSE" {
+            p.at = p.at + 1;
+            return Result::Ok(value_bool(false));
+        }
+        if &upper == &"X" && p.at + 1 < p.toks.len() && &p.toks[p.at + 1].kind == &"string" {
+            let hex = p.toks[p.at + 1].text.slice(0, p.toks[p.at + 1].text.len());
+            p.at = p.at + 2;
+            return storage_hex_blob(&hex);
+        }
+    }
+    return Result::Err(storage_err_unsupported(&("unsupported value expression near " + storage_peek_text(p) + " (use ? parameters or literals)")));
+}
+
+fn storage_number_value(text: &String, neg: Bool) -> Result<StorageValue, StorageError> {
+    var is_float = false;
+    var i = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b == 46 || b == 101 || b == 69 {
+            is_float = true;
+        }
+        i = i + 1;
+    }
+    if is_float {
+        let signed = if neg {
+            "-" + text.slice(0, text.len())
+        } else {
+            text.slice(0, text.len())
+        };
+        match parse_float(&signed) {
+            Some(v) => {
+                return Result::Ok(value_float(v));
+            },
+            None => {
+                return Result::Err(storage_err_sql(&("bad number literal: " + text)));
+            },
+        };
+    }
+    let signed = if neg {
+        "-" + text.slice(0, text.len())
+    } else {
+        text.slice(0, text.len())
+    };
+    match kv_parse_int_checked(&signed) {
+        Some(v) => {
+            return Result::Ok(value_int(v));
+        },
+        None => {
+            // Integer literal beyond Int range: SQLite
+            // reads it as a float.
+            match parse_float(&signed) {
+                Some(v) => {
+                    return Result::Ok(value_float(v));
+                },
+                None => {
+                    return Result::Err(storage_err_sql(&("bad number literal: " + text)));
+                },
+            };
+        },
+    };
+    return Result::Err(storage_err_sql(&"bad number literal"));
+}
+
+fn storage_hex_blob(hex: &String) -> Result<StorageValue, StorageError> {
+    if hex.len() % 2 != 0 {
+        return Result::Err(storage_err_sql(&"hex blob literal needs an even digit count"));
+    }
+    var bytes = "";
+    var i = 0;
+    while i < hex.len() {
+        let hi = sqlitew_hex_value(hex.byte_at(i));
+        let lo = sqlitew_hex_value(hex.byte_at(i + 1));
+        if hi < 0 || lo < 0 {
+            return Result::Err(storage_err_sql(&"bad hex blob literal"));
+        }
+        bytes += byte_string(hi * 16 + lo);
+        i = i + 2;
+    }
+    return Result::Ok(value_blob(&bytes));
+}
+
+fn storage_finish(p: &SqlParser) -> Result<(), StorageError> {
+    var at = p.at;
+    if at < p.toks.len() && &p.toks[at].kind == &"punct" && &p.toks[at].text == &";" {
+        at = at + 1;
+    }
+    if at != p.toks.len() {
+        return Result::Err(storage_err_unsupported(&("unsupported or trailing sql near " + p.toks[at].text + " (one statement per call)")));
+    }
+    if p.param_at != p.params.len() {
+        return Result::Err(storage_err_sql(&"too many parameters for ? placeholders"));
+    }
+    return Result::Ok(());
+}
+
+// ---- table fetch (unified row source) ----
+
+struct TableData {
+    name: String,
+    columns: List<String>,
+    rows: List<List<StorageValue>>,
+    rowids: List<Int>,
+}
+
+fn storage_fetch_table(conn: &mut Connection, table: &String) -> Result<TableData, StorageError> {
+    if &conn.driver == &"sqlite" {
+        var loaded = sqlitew_load_table(&mut conn.sqlite, table);
+        if !loaded.ok {
+            return Result::Err(storage_classify(&loaded.error));
+        }
+        var columns: List<String> = [];
+        var i = 0;
+        while i < loaded.columns.len() {
+            columns.push(loaded.columns[i].name.slice(0, loaded.columns[i].name.len()));
+            i = i + 1;
+        }
+        conn.sqlite.error = "";
+        let cells = sqlitew_rows(&mut conn.sqlite, table);
+        if conn.sqlite.error.len() > 0 {
+            return Result::Err(storage_classify(&conn.sqlite.error));
+        }
+        var rows: List<List<StorageValue>> = [];
+        var rowids: List<Int> = [];
+        i = 0;
+        while i < cells.len() {
+            var row: List<StorageValue> = [];
+            var k = 0;
+            while k < cells[i].record.values.len() {
+                row.push(storage_from_sqlite(&cells[i].record.values[k]));
+                k = k + 1;
+            }
+            rows.push(row);
+            rowids.push(cells[i].rowid);
+            i = i + 1;
+        }
+        return Result::Ok(TableData { name: loaded.name.slice(0, loaded.name.len()), columns: columns, rows: rows, rowids: rowids });
+    }
+    let at = db_table_index(&conn.mem, table);
+    if at < 0 || storage_is_reserved_table(table) {
+        return Result::Err(storage_err_sql(&("no such table: " + table)));
+    }
+    let columns = db_columns(&conn.mem, table);
+    let result = db_select_all(&conn.mem, table);
+    var rows: List<List<StorageValue>> = [];
+    var rowids: List<Int> = [];
+    var i = 0;
+    while i < result.rows.len() {
+        var row: List<StorageValue> = [];
+        var k = 0;
+        while k < result.rows[i].len() {
+            row.push(storage_from_db(&result.rows[i][k]));
+            k = k + 1;
+        }
+        rows.push(row);
+        rowids.push(i + 1);
+        i = i + 1;
+    }
+    return Result::Ok(TableData { name: table.slice(0, table.len()), columns: columns, rows: rows, rowids: rowids });
+}
+
+fn storage_column_index(columns: &List<String>, name: &String) -> Int {
+    var i = 0;
+    while i < columns.len() {
+        if sqlitew_name_eq(&columns[i], name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn storage_table_names(conn: &mut Connection) -> List<String> {
+    if &conn.driver == &"sqlite" {
+        return sqlitew_table_names(&mut conn.sqlite);
+    }
+    var out: List<String> = [];
+    let names = db_table_names(&conn.mem);
+    var i = 0;
+    while i < names.len() {
+        if !storage_is_reserved_table(&names[i]) {
+            out.push(names[i].slice(0, names[i].len()));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- conditions ----
+
+// kind: cmp | isnull | notnull | like | notlike | in |
+//       notin | between | notbetween
+struct Condition {
+    table: String,
+    column: String,
+    kind: String,
+    op: String,
+    value: StorageValue,
+    value2: StorageValue,
+    values: List<StorageValue>,
+}
+
+fn storage_copy_condition(cond: &Condition) -> Condition {
+    var values: List<StorageValue> = [];
+    var i = 0;
+    while i < cond.values.len() {
+        values.push(storage_copy_value(&cond.values[i]));
+        i = i + 1;
+    }
+    return Condition { table: cond.table.slice(0, cond.table.len()), column: cond.column.slice(0, cond.column.len()), kind: cond.kind.slice(0, cond.kind.len()), op: cond.op.slice(0, cond.op.len()), value: storage_copy_value(&cond.value), value2: storage_copy_value(&cond.value2), values: values };
+}
+
+fn storage_copy_conditions(conds: &List<Condition>) -> List<Condition> {
+    var out: List<Condition> = [];
+    var i = 0;
+    while i < conds.len() {
+        out.push(storage_copy_condition(&conds[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn storage_parse_column_ref(p: &mut SqlParser) -> Result<Condition, StorageError> {
+    let first = match storage_parse_ident(p) {
+        Ok(v) => v,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    var cond = Condition { table: "", column: first, kind: "", op: "", value: value_null(), value2: value_null(), values: [] };
+    if storage_eat_punct(p, &".") {
+        cond.table = cond.column.slice(0, cond.column.len());
+        cond.column = match storage_parse_ident(p) {
+            Ok(v) => v,
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+    }
+    return Result::Ok(storage_copy_condition(&cond));
+}
+
+fn storage_parse_condition(p: &mut SqlParser) -> Result<Condition, StorageError> {
+    var cond = match storage_parse_column_ref(p) {
+        Ok(c) => c,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    if storage_eat_word(p, &"IS") {
+        if storage_eat_word(p, &"NOT") {
+            match storage_expect_word(p, &"NULL") {
+                Ok(u) => {},
+                Err(e) => {
+                    return Result::Err(e);
+                },
+            };
+            cond.kind = "notnull";
+            return Result::Ok(storage_copy_condition(&cond));
+        }
+        match storage_expect_word(p, &"NULL") {
+            Ok(u) => {},
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        cond.kind = "isnull";
+        return Result::Ok(storage_copy_condition(&cond));
+    }
+    var negated = false;
+    if &storage_peek(p) == &"NOT" {
+        negated = true;
+        p.at = p.at + 1;
+    }
+    if storage_eat_word(p, &"LIKE") {
+        cond.kind = if negated {
+            "notlike"
+        } else {
+            "like"
+        };
+        cond.value = match storage_parse_value(p) {
+            Ok(v) => v,
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        return Result::Ok(storage_copy_condition(&cond));
+    }
+    if storage_eat_word(p, &"IN") {
+        cond.kind = if negated {
+            "notin"
+        } else {
+            "in"
+        };
+        match storage_expect_punct(p, &"(") {
+            Ok(u) => {},
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        if &storage_peek(p) == &"SELECT" {
+            return Result::Err(storage_err_unsupported(&"subqueries are not supported"));
+        }
+        var done = false;
+        while !done {
+            let v = match storage_parse_value(p) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Result::Err(e);
+                },
+            };
+            cond.values.push(v);
+            if storage_eat_punct(p, &",") {} else {
+                done = true;
+            }
+        }
+        match storage_expect_punct(p, &")") {
+            Ok(u) => {},
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        return Result::Ok(storage_copy_condition(&cond));
+    }
+    if storage_eat_word(p, &"BETWEEN") {
+        cond.kind = if negated {
+            "notbetween"
+        } else {
+            "between"
+        };
+        cond.value = match storage_parse_value(p) {
+            Ok(v) => v,
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        match storage_expect_word(p, &"AND") {
+            Ok(u) => {},
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        cond.value2 = match storage_parse_value(p) {
+            Ok(v) => v,
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        return Result::Ok(storage_copy_condition(&cond));
+    }
+    if negated {
+        return Result::Err(storage_err_sql(&"expected LIKE, IN or BETWEEN after NOT"));
+    }
+    if &storage_peek_kind(p) == &"op" {
+        cond.kind = "cmp";
+        cond.op = storage_peek_text(p);
+        p.at = p.at + 1;
+        cond.value = match storage_parse_value(p) {
+            Ok(v) => v,
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        return Result::Ok(storage_copy_condition(&cond));
+    }
+    return Result::Err(storage_err_unsupported(&("unsupported condition near " + storage_peek_text(p))));
+}
+
+fn storage_parse_where(p: &mut SqlParser) -> Result<List<Condition>, StorageError> {
+    var conds: List<Condition> = [];
+    if !storage_eat_word(p, &"WHERE") {
+        return Result::Ok(storage_copy_conditions(&conds));
+    }
+    var done = false;
+    while !done {
+        let cond = match storage_parse_condition(p) {
+            Ok(c) => c,
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        conds.push(cond);
+        if storage_eat_word(p, &"AND") {} else if &storage_peek(p) == &"OR" {
+            return Result::Err(storage_err_unsupported(&"OR conditions are not supported; use IN or separate queries"));
+        } else {
+            done = true;
+        }
+    }
+    return Result::Ok(storage_copy_conditions(&conds));
+}
+
+fn storage_like_match(pattern: &String, text: &String) -> Bool {
+    // SQLite LIKE: % any run, _ one character (byte here;
+    // ASCII case-insensitive). Recursive with memo-free
+    // backtracking on the last %.
+    var px = 0;
+    var tx = 0;
+    var star_p = 0 - 1;
+    var star_t = 0;
+    while tx < text.len() {
+        if px < pattern.len() && pattern.byte_at(px) == 37 {
+            star_p = px;
+            star_t = tx;
+            px = px + 1;
+        } else if px < pattern.len() && (pattern.byte_at(px) == 95 || storage_ascii_lower(pattern.byte_at(px)) == storage_ascii_lower(text.byte_at(tx))) {
+            px = px + 1;
+            tx = tx + 1;
+        } else if star_p >= 0 {
+            px = star_p + 1;
+            star_t = star_t + 1;
+            tx = star_t;
+        } else {
+            return false;
+        }
+    }
+    while px < pattern.len() && pattern.byte_at(px) == 37 {
+        px = px + 1;
+    }
+    return px == pattern.len();
+}
+
+fn storage_ascii_lower(b: Int) -> Int {
+    if b >= 65 && b <= 90 {
+        return b + 32;
+    }
+    return b;
+}
+
+// Resolve a condition against a joined row: fields carry
+// (table, column, value) triples flattened in parallel.
+struct JoinedRow {
+    tables: List<String>,
+    columns: List<String>,
+    values: List<StorageValue>,
+    rowids: List<Int>,
+}
+
+fn storage_copy_joined(row: &JoinedRow) -> JoinedRow {
+    var tables: List<String> = [];
+    var columns: List<String> = [];
+    var values: List<StorageValue> = [];
+    var rowids: List<Int> = [];
+    var i = 0;
+    while i < row.columns.len() {
+        tables.push(row.tables[i].slice(0, row.tables[i].len()));
+        columns.push(row.columns[i].slice(0, row.columns[i].len()));
+        values.push(storage_copy_value(&row.values[i]));
+        i = i + 1;
+    }
+    i = 0;
+    while i < row.rowids.len() {
+        rowids.push(row.rowids[i]);
+        i = i + 1;
+    }
+    return JoinedRow { tables: tables, columns: columns, values: values, rowids: rowids };
+}
+
+fn storage_copy_strings(items: &List<String>) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < items.len() {
+        out.push(items[i].slice(0, items[i].len()));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn storage_resolve_field(row: &JoinedRow, table: &String, column: &String) -> Int {
+    var found = 0 - 1;
+    var i = 0;
+    while i < row.columns.len() {
+        if sqlitew_name_eq(&row.columns[i], column) && (table.len() == 0 || sqlitew_name_eq(&row.tables[i], table)) {
+            if found >= 0 && table.len() == 0 {
+                return 0 - 2;
+            }
+            found = i;
+        }
+        i = i + 1;
+    }
+    return found;
+}
+
+fn storage_condition_matches(cond: &Condition, row: &JoinedRow) -> Result<Bool, StorageError> {
+    let at = storage_resolve_field(row, &cond.table, &cond.column);
+    if at == 0 - 2 {
+        return Result::Err(storage_err_sql(&("ambiguous column: " + cond.column)));
+    }
+    if at < 0 {
+        return Result::Err(storage_err_sql(&("no such column: " + cond.column)));
+    }
+    let cell = &row.values[at];
+    if &cond.kind == &"isnull" {
+        return Result::Ok(value_is_null(cell) || &cell.kind == &"float" && cell.f != cell.f);
+    }
+    if &cond.kind == &"notnull" {
+        return Result::Ok(!value_is_null(cell) && !(&cell.kind == &"float" && cell.f != cell.f));
+    }
+    if value_is_null(cell) {
+        return Result::Ok(false);
+    }
+    if &cond.kind == &"cmp" {
+        if value_is_null(&cond.value) {
+            return Result::Ok(false);
+        }
+        let cmp = storage_value_compare(cell, &cond.value);
+        if &cond.op == &"=" {
+            return Result::Ok(cmp == 0);
+        }
+        if &cond.op == &"!=" || &cond.op == &"<>" {
+            return Result::Ok(cmp != 0);
+        }
+        if &cond.op == &"<" {
+            return Result::Ok(cmp < 0);
+        }
+        if &cond.op == &"<=" {
+            return Result::Ok(cmp <= 0);
+        }
+        if &cond.op == &">" {
+            return Result::Ok(cmp > 0);
+        }
+        if &cond.op == &">=" {
+            return Result::Ok(cmp >= 0);
+        }
+        return Result::Err(storage_err_sql(&("bad operator: " + cond.op)));
+    }
+    if &cond.kind == &"like" || &cond.kind == &"notlike" {
+        if &cell.kind != &"text" || &cond.value.kind != &"text" {
+            return Result::Ok(false);
+        }
+        let matched = storage_like_match(&cond.value.s, &cell.s);
+        if &cond.kind == &"notlike" {
+            return Result::Ok(!matched);
+        }
+        return Result::Ok(matched);
+    }
+    if &cond.kind == &"in" || &cond.kind == &"notin" {
+        var found = false;
+        var i = 0;
+        while i < cond.values.len() {
+            if !value_is_null(&cond.values[i]) && storage_values_equal(cell, &cond.values[i]) {
+                found = true;
+            }
+            i = i + 1;
+        }
+        if &cond.kind == &"notin" {
+            return Result::Ok(!found);
+        }
+        return Result::Ok(found);
+    }
+    if &cond.kind == &"between" || &cond.kind == &"notbetween" {
+        if value_is_null(&cond.value) || value_is_null(&cond.value2) {
+            return Result::Ok(false);
+        }
+        let inside = storage_value_compare(cell, &cond.value) >= 0 && storage_value_compare(cell, &cond.value2) <= 0;
+        if &cond.kind == &"notbetween" {
+            return Result::Ok(!inside);
+        }
+        return Result::Ok(inside);
+    }
+    return Result::Err(storage_err_sql(&"bad condition"));
+}
+
+fn storage_row_matches(conds: &List<Condition>, row: &JoinedRow) -> Result<Bool, StorageError> {
+    var i = 0;
+    while i < conds.len() {
+        match storage_condition_matches(&conds[i], row) {
+            Ok(matched) => {
+                if !matched {
+                    return Result::Ok(false);
+                }
+            },
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        i = i + 1;
+    }
+    return Result::Ok(true);
+}
+
+fn storage_joined_from(data: &TableData, alias: &String) -> List<JoinedRow> {
+    var out: List<JoinedRow> = [];
+    var i = 0;
+    while i < data.rows.len() {
+        var tables: List<String> = [];
+        var columns: List<String> = [];
+        var values: List<StorageValue> = [];
+        var k = 0;
+        while k < data.columns.len() {
+            tables.push(alias.slice(0, alias.len()));
+            columns.push(data.columns[k].slice(0, data.columns[k].len()));
+            values.push(storage_copy_value(&data.rows[i][k]));
+            k = k + 1;
+        }
+        var rowids: List<Int> = [data.rowids[i]];
+        out.push(JoinedRow { tables: tables, columns: columns, values: values, rowids: rowids });
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- Row / Query ----
+
+struct Row {
+    columns: List<String>,
+    values: List<StorageValue>,
+}
+
+fn row_get(row: &Row, column: &String) -> Option<StorageValue> {
+    let at = storage_column_index(&row.columns, column);
+    if at < 0 {
+        return Option::None;
+    }
+    return Option::Some(storage_copy_value(&row.values[at]));
+}
+
+fn row_get_int(row: &Row, column: &String) -> Option<Int> {
+    match row_get(row, column) {
+        Some(v) => {
+            return value_as_int(&v);
+        },
+        None => {
+            return Option::None;
+        },
+    };
+}
+
+fn row_get_text(row: &Row, column: &String) -> Option<String> {
+    match row_get(row, column) {
+        Some(v) => {
+            return value_as_text(&v);
+        },
+        None => {
+            return Option::None;
+        },
+    };
+}
+
+fn row_get_float(row: &Row, column: &String) -> Option<Float> {
+    match row_get(row, column) {
+        Some(v) => {
+            return value_as_float(&v);
+        },
+        None => {
+            return Option::None;
+        },
+    };
+}
+
+struct Query {
+    sql: String,
+    params: List<StorageValue>,
+}
+
+fn query_new(sql: &String, params: List<StorageValue>) -> Query {
+    return Query { sql: sql.slice(0, sql.len()), params: params };
+}
+
+struct ExecResult {
+    changes: Int,
+    last_rowid: Int,
+}
+
+struct SelectItem {
+    kind: String,
+    table: String,
+    column: String,
+    alias: String,
+}
+
+struct OrderKey {
+    table: String,
+    column: String,
+    desc: Bool,
+}
+
+fn storage_parse_select(conn: &mut Connection, p: &mut SqlParser) -> Result<List<Row>, StorageError> {
+    match storage_expect_word(p, &"SELECT") {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    var distinct = false;
+    if storage_eat_word(p, &"DISTINCT") {
+        distinct = true;
+    }
+    var items: List<SelectItem> = [];
+    var star = false;
+    if storage_eat_punct(p, &"*") {
+        star = true;
+    } else {
+        var done = false;
+        while !done {
+            let upper = storage_peek(p);
+            if &upper == &"COUNT" || &upper == &"SUM" || &upper == &"AVG" || &upper == &"MIN" || &upper == &"MAX" {
+                p.at = p.at + 1;
+                match storage_expect_punct(p, &"(") {
+                    Ok(u) => {},
+                    Err(e) => {
+                        return Result::Err(e);
+                    },
+                };
+                var item = SelectItem { kind: sec_lower(&upper), table: "", column: "", alias: "" };
+                if storage_eat_punct(p, &"*") {
+                    if &upper != &"COUNT" {
+                        return Result::Err(storage_err_unsupported(&"only COUNT(*) may use *"));
+                    }
+                    item.column = "*";
+                } else {
+                    let ref = match storage_parse_column_ref(p) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            return Result::Err(e);
+                        },
+                    };
+                    item.table = ref.table.slice(0, ref.table.len());
+                    item.column = ref.column.slice(0, ref.column.len());
+                }
+                match storage_expect_punct(p, &")") {
+                    Ok(u) => {},
+                    Err(e) => {
+                        return Result::Err(e);
+                    },
+                };
+                item.alias = upper + "(" + item.column + ")";
+                if storage_eat_word(p, &"AS") {
+                    item.alias = match storage_parse_ident(p) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return Result::Err(e);
+                        },
+                    };
+                }
+                items.push(item);
+            } else {
+                let ref = match storage_parse_column_ref(p) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return Result::Err(e);
+                    },
+                };
+                var item = SelectItem { kind: "col", table: ref.table.slice(0, ref.table.len()), column: ref.column.slice(0, ref.column.len()), alias: ref.column.slice(0, ref.column.len()) };
+                if storage_eat_word(p, &"AS") {
+                    item.alias = match storage_parse_ident(p) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return Result::Err(e);
+                        },
+                    };
+                }
+                items.push(item);
+            }
+            if storage_eat_punct(p, &",") {} else {
+                done = true;
+            }
+        }
+    }
+    match storage_expect_word(p, &"FROM") {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    let table = match storage_parse_ident(p) {
+        Ok(v) => v,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    var alias = table.slice(0, table.len());
+    if storage_eat_word(p, &"AS") {
+        alias = match storage_parse_ident(p) {
+            Ok(v) => v,
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+    } else if &storage_peek_kind(p) == &"ident" || &storage_peek_kind(p) == &"word" && !storage_is_reserved(&storage_peek(p)) && &storage_peek(p) != &"INNER" && &storage_peek(p) != &"LEFT" {
+        alias = match storage_parse_ident(p) {
+            Ok(v) => v,
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+    }
+    let data = match storage_fetch_table(conn, &table) {
+        Ok(d) => d,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    var joined = storage_joined_from(&data, &alias);
+    // Optional single JOIN ... ON a.x = b.y (inner).
+    storage_eat_word(p, &"INNER");
+    if storage_eat_word(p, &"JOIN") {
+        let table2 = match storage_parse_ident(p) {
+            Ok(v) => v,
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        var alias2 = table2.slice(0, table2.len());
+        if storage_eat_word(p, &"AS") {
+            alias2 = match storage_parse_ident(p) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Result::Err(e);
+                },
+            };
+        } else if &storage_peek_kind(p) == &"ident" || &storage_peek_kind(p) == &"word" && !storage_is_reserved(&storage_peek(p)) {
+            alias2 = match storage_parse_ident(p) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Result::Err(e);
+                },
+            };
+        }
+        match storage_expect_word(p, &"ON") {
+            Ok(u) => {},
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        let left = match storage_parse_column_ref(p) {
+            Ok(c) => c,
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        if &storage_peek_kind(p) != &"op" || &storage_peek_text(p) != &"=" {
+            return Result::Err(storage_err_unsupported(&"JOIN ON supports equality only"));
+        }
+        p.at = p.at + 1;
+        let right = match storage_parse_column_ref(p) {
+            Ok(c) => c,
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        let data2 = match storage_fetch_table(conn, &table2) {
+            Ok(d) => d,
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        let joined2 = storage_joined_from(&data2, &alias2);
+        var out: List<JoinedRow> = [];
+        var i = 0;
+        while i < joined.len() {
+            var j = 0;
+            while j < joined2.len() {
+                var merged = JoinedRow { tables: [], columns: [], values: [], rowids: [] };
+                var k = 0;
+                while k < joined[i].columns.len() {
+                    merged.tables.push(joined[i].tables[k].slice(0, joined[i].tables[k].len()));
+                    merged.columns.push(joined[i].columns[k].slice(0, joined[i].columns[k].len()));
+                    merged.values.push(storage_copy_value(&joined[i].values[k]));
+                    k = k + 1;
+                }
+                k = 0;
+                while k < joined2[j].columns.len() {
+                    merged.tables.push(joined2[j].tables[k].slice(0, joined2[j].tables[k].len()));
+                    merged.columns.push(joined2[j].columns[k].slice(0, joined2[j].columns[k].len()));
+                    merged.values.push(storage_copy_value(&joined2[j].values[k]));
+                    k = k + 1;
+                }
+                merged.rowids.push(joined[i].rowids[0]);
+                merged.rowids.push(joined2[j].rowids[0]);
+                let li = storage_resolve_field(&merged, &left.table, &left.column);
+                let ri = storage_resolve_field(&merged, &right.table, &right.column);
+                if li < 0 || ri < 0 {
+                    return Result::Err(storage_err_sql(&"no such column in JOIN ON"));
+                }
+                if !value_is_null(&merged.values[li]) && storage_values_equal(&merged.values[li], &merged.values[ri]) {
+                    out.push(merged);
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        joined = out;
+    } else if &storage_peek(p) == &"LEFT" || &storage_peek(p) == &"CROSS" {
+        return Result::Err(storage_err_unsupported(&"only inner JOIN is supported"));
+    }
+    let conds = match storage_parse_where(p) {
+        Ok(c) => c,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    if &storage_peek(p) == &"GROUP" {
+        return Result::Err(storage_err_unsupported(&"GROUP BY is not supported"));
+    }
+    var filtered: List<JoinedRow> = [];
+    var i = 0;
+    while i < joined.len() {
+        match storage_row_matches(&conds, &joined[i]) {
+            Ok(matched) => {
+                if matched {
+                    filtered.push(storage_copy_joined(&joined[i]));
+                }
+            },
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        i = i + 1;
+    }
+    // Validate select/where columns even when no rows match
+    // (SQLite errors on unknown columns regardless).
+    if filtered.len() == 0 && joined.len() == 0 {
+        var probe = JoinedRow { tables: [], columns: [], values: [], rowids: [] };
+        var k = 0;
+        while k < data.columns.len() {
+            probe.tables.push(alias.slice(0, alias.len()));
+            probe.columns.push(data.columns[k].slice(0, data.columns[k].len()));
+            probe.values.push(value_null());
+            k = k + 1;
+        }
+        i = 0;
+        while i < conds.len() {
+            if storage_resolve_field(&probe, &conds[i].table, &conds[i].column) < 0 {
+                return Result::Err(storage_err_sql(&("no such column: " + conds[i].column)));
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while i < items.len() {
+            if &items[i].column != &"*" && storage_resolve_field(&probe, &items[i].table, &items[i].column) < 0 {
+                return Result::Err(storage_err_sql(&("no such column: " + items[i].column)));
+            }
+            i = i + 1;
+        }
+    }
+    var order_keys: List<OrderKey> = [];
+    if storage_eat_word(p, &"ORDER") {
+        match storage_expect_word(p, &"BY") {
+            Ok(u) => {},
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        var done = false;
+        while !done {
+            let ref = match storage_parse_column_ref(p) {
+                Ok(c) => c,
+                Err(e) => {
+                    return Result::Err(e);
+                },
+            };
+            var key = OrderKey { table: ref.table.slice(0, ref.table.len()), column: ref.column.slice(0, ref.column.len()), desc: false };
+            if storage_eat_word(p, &"DESC") {
+                key.desc = true;
+            } else {
+                storage_eat_word(p, &"ASC");
+            }
+            order_keys.push(key);
+            if storage_eat_punct(p, &",") {} else {
+                done = true;
+            }
+        }
+    }
+    var limit = 0 - 1;
+    var offset = 0;
+    if storage_eat_word(p, &"LIMIT") {
+        let v = match storage_parse_value(p) {
+            Ok(v) => v,
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        match value_as_int(&v) {
+            Some(n) => {
+                limit = n;
+            },
+            None => {
+                return Result::Err(storage_err_sql(&"LIMIT needs an integer"));
+            },
+        };
+    }
+    if storage_eat_word(p, &"OFFSET") {
+        let v = match storage_parse_value(p) {
+            Ok(v) => v,
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        match value_as_int(&v) {
+            Some(n) => {
+                offset = n;
+            },
+            None => {
+                return Result::Err(storage_err_sql(&"OFFSET needs an integer"));
+            },
+        };
+    }
+    match storage_finish(p) {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    // Aggregates collapse to one row (SQLite semantics:
+    // COUNT of empty is 0, SUM/AVG/MIN/MAX of empty NULL).
+    var has_aggregate = false;
+    i = 0;
+    while i < items.len() {
+        if &items[i].kind != &"col" {
+            has_aggregate = true;
+        }
+        i = i + 1;
+    }
+    if has_aggregate {
+        var columns: List<String> = [];
+        var values: List<StorageValue> = [];
+        i = 0;
+        while i < items.len() {
+            if &items[i].kind == &"col" {
+                return Result::Err(storage_err_unsupported(&"mixing plain columns with aggregates needs GROUP BY"));
+            }
+            columns.push(items[i].alias.slice(0, items[i].alias.len()));
+            let agg = match storage_aggregate(&items[i], &filtered) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Result::Err(e);
+                },
+            };
+            values.push(agg);
+            i = i + 1;
+        }
+        var rows: List<Row> = [Row { columns: columns, values: values }];
+        return Result::Ok(rows);
+    }
+    // Stable sort by order keys (merge sort on indices).
+    if order_keys.len() > 0 {
+        var indices: List<Int> = [];
+        i = 0;
+        while i < filtered.len() {
+            indices.push(i);
+            i = i + 1;
+        }
+        indices = match storage_sort_indices(&filtered, &order_keys, &indices) {
+            Ok(v) => v,
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        var sorted: List<JoinedRow> = [];
+        i = 0;
+        while i < indices.len() {
+            sorted.push(storage_copy_joined(&filtered[indices[i]]));
+            i = i + 1;
+        }
+        filtered = sorted;
+    }
+    var rows: List<Row> = [];
+    i = 0;
+    while i < filtered.len() {
+        var columns: List<String> = [];
+        var values: List<StorageValue> = [];
+        if star {
+            var k = 0;
+            while k < filtered[i].columns.len() {
+                columns.push(filtered[i].columns[k].slice(0, filtered[i].columns[k].len()));
+                values.push(storage_copy_value(&filtered[i].values[k]));
+                k = k + 1;
+            }
+        } else {
+            var k = 0;
+            while k < items.len() {
+                let at = storage_resolve_field(&filtered[i], &items[k].table, &items[k].column);
+                if at == 0 - 2 {
+                    return Result::Err(storage_err_sql(&("ambiguous column: " + items[k].column)));
+                }
+                if at < 0 {
+                    return Result::Err(storage_err_sql(&("no such column: " + items[k].column)));
+                }
+                columns.push(items[k].alias.slice(0, items[k].alias.len()));
+                values.push(storage_copy_value(&filtered[i].values[at]));
+                k = k + 1;
+            }
+        }
+        if distinct {
+            var seen = false;
+            var r = 0;
+            while r < rows.len() && !seen {
+                if rows[r].values.len() == values.len() {
+                    var same = true;
+                    var k = 0;
+                    while k < values.len() {
+                        let a = &rows[r].values[k];
+                        let b = &values[k];
+                        if !(value_is_null(a) && value_is_null(b)) && !storage_values_equal(a, b) {
+                            same = false;
+                        }
+                        k = k + 1;
+                    }
+                    if same {
+                        seen = true;
+                    }
+                }
+                r = r + 1;
+            }
+            if seen {
+                i = i + 1;
+                continue;
+            }
+        }
+        rows.push(Row { columns: columns, values: values });
+        i = i + 1;
+    }
+    // Offset/limit window (negative limit = no limit, as
+    // SQLite; negative offset = 0).
+    var start = offset;
+    if start < 0 {
+        start = 0;
+    }
+    var end = rows.len();
+    if limit >= 0 && limit < end - start {
+        end = start + limit;
+    }
+    if start > end {
+        start = end;
+    }
+    var window: List<Row> = [];
+    i = start;
+    while i < end {
+        var cols: List<String> = [];
+        var vals: List<StorageValue> = [];
+        var k = 0;
+        while k < rows[i].columns.len() {
+            cols.push(rows[i].columns[k].slice(0, rows[i].columns[k].len()));
+            vals.push(storage_copy_value(&rows[i].values[k]));
+            k = k + 1;
+        }
+        window.push(Row { columns: cols, values: vals });
+        i = i + 1;
+    }
+    return Result::Ok(window);
+}
+
+fn storage_aggregate(item: &SelectItem, rows: &List<JoinedRow>) -> Result<StorageValue, StorageError> {
+    if &item.kind == &"count" && &item.column == &"*" {
+        return Result::Ok(value_int(rows.len()));
+    }
+    var count = 0;
+    var int_sum = 0;
+    var float_sum = 0.0;
+    var saw_float = false;
+    var best = value_null();
+    var i = 0;
+    while i < rows.len() {
+        let at = storage_resolve_field(&rows[i], &item.table, &item.column);
+        if at < 0 {
+            return Result::Err(storage_err_sql(&("no such column: " + item.column)));
+        }
+        let cell = &rows[i].values[at];
+        if !value_is_null(cell) {
+            count = count + 1;
+            if &item.kind == &"sum" || &item.kind == &"avg" {
+                if &cell.kind == &"int" || &cell.kind == &"bool" {
+                    var add = cell.i;
+                    if &cell.kind == &"bool" {
+                        add = if cell.b {
+                            1
+                        } else {
+                            0
+                        };
+                    }
+                    if !saw_float {
+                        // Overflow-checked int sum; SQLite
+                        // errors, we widen to float only
+                        // when a float input appears.
+                        if add > 0 && int_sum > 9223372036854775807 - add || add < 0 && int_sum < 0 - 9223372036854775807 - 1 - add {
+                            return Result::Err(storage_err_sql(&"integer overflow in SUM"));
+                        }
+                        int_sum = int_sum + add;
+                    } else {
+                        float_sum = float_sum + toFloat(add);
+                    }
+                } else if &cell.kind == &"float" {
+                    if !saw_float {
+                        saw_float = true;
+                        float_sum = toFloat(int_sum);
+                    }
+                    float_sum = float_sum + cell.f;
+                }
+            }
+            if &item.kind == &"min" {
+                if count == 1 || storage_value_compare(cell, &best) < 0 {
+                    best = storage_copy_value(cell);
+                }
+            }
+            if &item.kind == &"max" {
+                if count == 1 || storage_value_compare(cell, &best) > 0 {
+                    best = storage_copy_value(cell);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if &item.kind == &"count" {
+        return Result::Ok(value_int(count));
+    }
+    if count == 0 {
+        return Result::Ok(value_null());
+    }
+    if &item.kind == &"sum" {
+        if saw_float {
+            return Result::Ok(value_float(float_sum));
+        }
+        return Result::Ok(value_int(int_sum));
+    }
+    if &item.kind == &"avg" {
+        if saw_float {
+            return Result::Ok(value_float(float_sum / toFloat(count)));
+        }
+        return Result::Ok(value_float(toFloat(int_sum) / toFloat(count)));
+    }
+    return Result::Ok(best);
+}
+
+fn storage_sort_indices(rows: &List<JoinedRow>, keys: &List<OrderKey>, indices: &List<Int>) -> Result<List<Int>, StorageError> {
+    if indices.len() <= 1 {
+        var copy: List<Int> = [];
+        var i = 0;
+        while i < indices.len() {
+            copy.push(indices[i]);
+            i = i + 1;
+        }
+        return Result::Ok(copy);
+    }
+    let mid = indices.len() / 2;
+    var left: List<Int> = [];
+    var right: List<Int> = [];
+    var i = 0;
+    while i < indices.len() {
+        if i < mid {
+            left.push(indices[i]);
+        } else {
+            right.push(indices[i]);
+        }
+        i = i + 1;
+    }
+    let a = match storage_sort_indices(rows, keys, &left) {
+        Ok(v) => v,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    let b = match storage_sort_indices(rows, keys, &right) {
+        Ok(v) => v,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    var out: List<Int> = [];
+    var x = 0;
+    var y = 0;
+    while x < a.len() && y < b.len() {
+        let cmp = match storage_order_compare(rows, keys, a[x], b[y]) {
+            Ok(v) => v,
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        if cmp <= 0 {
+            out.push(a[x]);
+            x = x + 1;
+        } else {
+            out.push(b[y]);
+            y = y + 1;
+        }
+    }
+    while x < a.len() {
+        out.push(a[x]);
+        x = x + 1;
+    }
+    while y < b.len() {
+        out.push(b[y]);
+        y = y + 1;
+    }
+    return Result::Ok(out);
+}
+
+fn storage_order_compare(rows: &List<JoinedRow>, keys: &List<OrderKey>, a: Int, b: Int) -> Result<Int, StorageError> {
+    var i = 0;
+    while i < keys.len() {
+        let ai = storage_resolve_field(&rows[a], &keys[i].table, &keys[i].column);
+        let bi = storage_resolve_field(&rows[b], &keys[i].table, &keys[i].column);
+        if ai < 0 || bi < 0 {
+            return Result::Err(storage_err_sql(&("no such column: " + keys[i].column)));
+        }
+        var cmp = storage_value_compare(&rows[a].values[ai], &rows[b].values[bi]);
+        if keys[i].desc {
+            cmp = 0 - cmp;
+        }
+        if cmp != 0 {
+            return Result::Ok(cmp);
+        }
+        i = i + 1;
+    }
+    return Result::Ok(0);
+}
+
+// ---- DML ----
+
+fn storage_mem_column_index(schema: &MemSchema, name: &String) -> Int {
+    var i = 0;
+    while i < schema.columns.len() {
+        if sqlitew_name_eq(&schema.columns[i].name, name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// Build a full memory row from named values, applying
+// defaults, affinity, NOT NULL and autoincrement; unique
+// groups are checked by the caller against existing rows
+// (excluding exclude_row for updates, -1 for inserts).
+fn storage_mem_build_row(conn: &Connection, schema: &MemSchema, names: &List<String>, values: &List<StorageValue>, exclude_row: Int) -> Result<List<StorageValue>, StorageError> {
+    var row: List<StorageValue> = [];
+    var i = 0;
+    while i < schema.columns.len() {
+        let col = &schema.columns[i];
+        var value = value_null();
+        var provided = false;
+        var k = 0;
+        while k < names.len() {
+            if sqlitew_name_eq(&names[k], &col.name) {
+                value = storage_copy_value(&values[k]);
+                provided = true;
+            }
+            k = k + 1;
+        }
+        if !provided && col.has_default {
+            value = storage_copy_value(&col.default_value);
+        }
+        if value_is_null(&value) && (col.autoincrement || col.primary_key && &sqlitew_sql_upper(&sqlitew_sql_trim(&col.decl_type)) == &"INTEGER") {
+            // INTEGER PRIMARY KEY is the rowid alias: NULL
+            // auto-assigns, as in SQLite.
+            var max_id = 0;
+            let at = db_table_index(&conn.mem, &schema.table);
+            if at >= 0 {
+                let existing = db_select_all(&conn.mem, &schema.table);
+                var r = 0;
+                while r < existing.rows.len() {
+                    let cell = storage_from_db(&existing.rows[r][i]);
+                    if &cell.kind == &"int" && cell.i > max_id {
+                        max_id = cell.i;
+                    }
+                    r = r + 1;
+                }
+            }
+            value = value_int(max_id + 1);
+        }
+        if &value.kind != &"bool" {
+            let affinity = sqlitew_affinity_of(&col.decl_type);
+            value = storage_from_sqlite(&sqlitew_apply_affinity(&storage_to_sqlite(&value), affinity));
+        }
+        if value_is_null(&value) && (col.not_null || col.primary_key || storage_name_in(&schema.pk_columns, &col.name)) {
+            return Result::Err(StorageError::Constraint("NOT NULL constraint failed: " + schema.table + "." + col.name));
+        }
+        row.push(value);
+        i = i + 1;
+    }
+    // Unique / PK groups.
+    var groups: List<MemUniqueGroup> = [];
+    if schema.pk_columns.len() > 0 {
+        groups.push(MemUniqueGroup { columns: storage_copy_strings(&schema.pk_columns) });
+    }
+    i = 0;
+    while i < schema.columns.len() {
+        if schema.columns[i].unique || schema.columns[i].primary_key {
+            var cols: List<String> = [schema.columns[i].name.slice(0, schema.columns[i].name.len())];
+            groups.push(MemUniqueGroup { columns: cols });
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < schema.unique_groups.len() {
+        groups.push(MemUniqueGroup { columns: storage_copy_strings(&schema.unique_groups[i].columns) });
+        i = i + 1;
+    }
+    let existing = db_select_all(&conn.mem, &schema.table);
+    var g = 0;
+    while g < groups.len() {
+        var r = 0;
+        while r < existing.rows.len() {
+            if r != exclude_row {
+                var same = true;
+                var any_null = false;
+                var k = 0;
+                while k < groups[g].columns.len() {
+                    let ci = storage_mem_column_index(schema, &groups[g].columns[k]);
+                    let mine = &row[ci];
+                    let theirs = storage_from_db(&existing.rows[r][ci]);
+                    if value_is_null(mine) || value_is_null(&theirs) {
+                        any_null = true;
+                    } else if !storage_values_equal(mine, &theirs) {
+                        same = false;
+                    }
+                    k = k + 1;
+                }
+                if same && !any_null {
+                    return Result::Err(StorageError::Constraint("UNIQUE constraint failed: " + schema.table));
+                }
+            }
+            r = r + 1;
+        }
+        g = g + 1;
+    }
+    // Unique indexes.
+    var x = 0;
+    while x < conn.mem_indexes.len() {
+        let index = &conn.mem_indexes[x];
+        if index.unique && sqlitew_name_eq(&index.table, &schema.table) {
+            var r = 0;
+            while r < existing.rows.len() {
+                if r != exclude_row {
+                    var same = true;
+                    var any_null = false;
+                    var k = 0;
+                    while k < index.columns.len() {
+                        let ci = storage_mem_column_index(schema, &index.columns[k]);
+                        if ci >= 0 {
+                            let mine = &row[ci];
+                            let theirs = storage_from_db(&existing.rows[r][ci]);
+                            if value_is_null(mine) || value_is_null(&theirs) {
+                                any_null = true;
+                            } else if !storage_values_equal(mine, &theirs) {
+                                same = false;
+                            }
+                        }
+                        k = k + 1;
+                    }
+                    if same && !any_null {
+                        return Result::Err(StorageError::Constraint("UNIQUE constraint failed: " + index.name));
+                    }
+                }
+                r = r + 1;
+            }
+        }
+        x = x + 1;
+    }
+    return Result::Ok(row);
+}
+
+fn storage_name_in(names: &List<String>, name: &String) -> Bool {
+    var i = 0;
+    while i < names.len() {
+        if sqlitew_name_eq(&names[i], name) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn storage_mem_insert(conn: &mut Connection, table: &String, names: &List<String>, values: &List<StorageValue>, or_ignore: Bool) -> Result<ExecResult, StorageError> {
+    let at = storage_schema_index(conn, table);
+    if at < 0 {
+        return Result::Err(storage_err_sql(&("no such table: " + table)));
+    }
+    let schema = storage_copy_mem_schema(&conn.mem_schemas[at]);
+    var use_names: List<String> = [];
+    var i = 0;
+    while i < names.len() {
+        use_names.push(names[i].slice(0, names[i].len()));
+        i = i + 1;
+    }
+    if use_names.len() == 0 {
+        i = 0;
+        while i < schema.columns.len() {
+            use_names.push(schema.columns[i].name.slice(0, schema.columns[i].name.len()));
+            i = i + 1;
+        }
+    }
+    if use_names.len() != values.len() {
+        return Result::Err(storage_err_sql(&"column count does not match value count"));
+    }
+    i = 0;
+    while i < use_names.len() {
+        if storage_mem_column_index(&schema, &use_names[i]) < 0 {
+            return Result::Err(storage_err_sql(&("no such column: " + use_names[i])));
+        }
+        i = i + 1;
+    }
+    let row = match storage_mem_build_row(conn, &schema, &use_names, values, 0 - 1) {
+        Ok(r) => r,
+        Err(e) => {
+            if or_ignore && &storage_error_kind(&e) == &"Constraint" {
+                return Result::Ok(ExecResult { changes: 0, last_rowid: conn.last_rowid });
+            }
+            return Result::Err(e);
+        },
+    };
+    var db_row: List<DbValue> = [];
+    i = 0;
+    while i < row.len() {
+        db_row.push(storage_to_db(&row[i]));
+        i = i + 1;
+    }
+    if !db_insert(&mut conn.mem, table, db_row) {
+        return Result::Err(storage_err_sql(&("insert failed: " + table)));
+    }
+    let rowid = db_row_count(&conn.mem, table);
+    return Result::Ok(ExecResult { changes: 1, last_rowid: rowid });
+}
+
+fn storage_parse_insert(conn: &mut Connection, p: &mut SqlParser) -> Result<ExecResult, StorageError> {
+    match storage_expect_word(p, &"INSERT") {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    var or_ignore = false;
+    if storage_eat_word(p, &"OR") {
+        if storage_eat_word(p, &"IGNORE") {
+            or_ignore = true;
+        } else {
+            return Result::Err(storage_err_unsupported(&"only INSERT OR IGNORE conflict handling is supported"));
+        }
+    }
+    storage_eat_word(p, &"INTO");
+    let table = match storage_parse_ident(p) {
+        Ok(v) => v,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    var names: List<String> = [];
+    if storage_eat_punct(p, &"(") {
+        var done = false;
+        while !done {
+            let name = match storage_parse_ident(p) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Result::Err(e);
+                },
+            };
+            names.push(name);
+            if storage_eat_punct(p, &",") {} else {
+                done = true;
+            }
+        }
+        match storage_expect_punct(p, &")") {
+            Ok(u) => {},
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+    }
+    if &storage_peek(p) == &"SELECT" {
+        return Result::Err(storage_err_unsupported(&"INSERT INTO ... SELECT is not supported"));
+    }
+    match storage_expect_word(p, &"VALUES") {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    var batches: List<List<StorageValue>> = [];
+    var done = false;
+    while !done {
+        match storage_expect_punct(p, &"(") {
+            Ok(u) => {},
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        var values: List<StorageValue> = [];
+        var inner_done = false;
+        while !inner_done {
+            let v = match storage_parse_value(p) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Result::Err(e);
+                },
+            };
+            values.push(v);
+            if storage_eat_punct(p, &",") {} else {
+                inner_done = true;
+            }
+        }
+        match storage_expect_punct(p, &")") {
+            Ok(u) => {},
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        batches.push(values);
+        if storage_eat_punct(p, &",") {} else {
+            done = true;
+        }
+    }
+    match storage_finish(p) {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    // Multi-row VALUES is one statement: all rows or none.
+    let nested = conn.in_transaction;
+    if !nested {
+        match storage_begin_inner(conn) {
+            Ok(u) => {},
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+    }
+    var total = 0;
+    var last_rowid = conn.last_rowid;
+    var i = 0;
+    while i < batches.len() {
+        let result = if &conn.driver == &"sqlite" {
+            storage_sqlite_insert(conn, &table, &names, &batches[i], or_ignore)
+        } else {
+            storage_mem_insert(conn, &table, &names, &batches[i], or_ignore)
+        };
+        match result {
+            Ok(r) => {
+                total = total + r.changes;
+                last_rowid = r.last_rowid;
+            },
+            Err(e) => {
+                if !nested {
+                    storage_rollback_inner(conn);
+                }
+                return Result::Err(e);
+            },
+        };
+        i = i + 1;
+    }
+    if !nested {
+        match storage_commit_inner(conn) {
+            Ok(u) => {},
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+    }
+    return Result::Ok(ExecResult { changes: total, last_rowid: last_rowid });
+}
+
+fn storage_sqlite_insert(conn: &mut Connection, table: &String, names: &List<String>, values: &List<StorageValue>, or_ignore: Bool) -> Result<ExecResult, StorageError> {
+    var sqlite_values: List<SqliteValue> = [];
+    var i = 0;
+    while i < values.len() {
+        sqlite_values.push(storage_to_sqlite(&values[i]));
+        i = i + 1;
+    }
+    var result = if names.len() == 0 {
+        sqlitew_insert(&mut conn.sqlite, table, sqlite_values)
+    } else {
+        var cols: List<String> = [];
+        var k = 0;
+        while k < names.len() {
+            cols.push(names[k].slice(0, names[k].len()));
+            k = k + 1;
+        }
+        sqlitew_insert_cols(&mut conn.sqlite, table, cols, sqlite_values)
+    };
+    if !result.ok {
+        let error = storage_classify(&result.error);
+        if or_ignore && &storage_error_kind(&error) == &"Constraint" {
+            return Result::Ok(ExecResult { changes: 0, last_rowid: conn.last_rowid });
+        }
+        return Result::Err(error);
+    }
+    return Result::Ok(ExecResult { changes: result.changes, last_rowid: result.rowid });
+}
+
+fn storage_parse_update(conn: &mut Connection, p: &mut SqlParser) -> Result<ExecResult, StorageError> {
+    match storage_expect_word(p, &"UPDATE") {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    if &storage_peek(p) == &"OR" {
+        return Result::Err(storage_err_unsupported(&"UPDATE OR ... conflict handling is not supported"));
+    }
+    let table = match storage_parse_ident(p) {
+        Ok(v) => v,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    match storage_expect_word(p, &"SET") {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    var set_names: List<String> = [];
+    var set_values: List<StorageValue> = [];
+    var set_refs: List<String> = [];
+    var set_ops: List<String> = [];
+    var done = false;
+    while !done {
+        let name = match storage_parse_ident(p) {
+            Ok(v) => v,
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        if &storage_peek_kind(p) != &"op" || &storage_peek_text(p) != &"=" {
+            return Result::Err(storage_err_sql(&"expected = in SET assignment"));
+        }
+        p.at = p.at + 1;
+        // SET value, or SET col = other_col [+/- value]
+        // (the counter-increment form).
+        var value = value_null();
+        var ref_col = "";
+        var ref_op = "";
+        if (&storage_peek_kind(p) == &"ident" || &storage_peek_kind(p) == &"word" && !storage_is_reserved(&storage_peek(p))) && !(p.at + 1 < p.toks.len() && &p.toks[p.at + 1].kind == &"punct" && &p.toks[p.at + 1].text == &"(") {
+            let ref = match storage_parse_column_ref(p) {
+                Ok(c) => c,
+                Err(e) => {
+                    return Result::Err(e);
+                },
+            };
+            ref_col = ref.column.slice(0, ref.column.len());
+            if &storage_peek_kind(p) == &"sign" {
+                ref_op = storage_peek_text(p);
+                p.at = p.at + 1;
+                value = match storage_parse_value(p) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Result::Err(e);
+                    },
+                };
+            }
+        } else {
+            value = match storage_parse_value(p) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Result::Err(e);
+                },
+            };
+        }
+        set_names.push(name);
+        set_values.push(value);
+        set_refs.push(ref_col);
+        set_ops.push(ref_op);
+        if storage_eat_punct(p, &",") {} else {
+            done = true;
+        }
+    }
+    let conds = match storage_parse_where(p) {
+        Ok(c) => c,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    match storage_finish(p) {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    let data = match storage_fetch_table(conn, &table) {
+        Ok(d) => d,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    var i = 0;
+    while i < set_names.len() {
+        if storage_column_index(&data.columns, &set_names[i]) < 0 {
+            return Result::Err(storage_err_sql(&("no such column: " + set_names[i])));
+        }
+        i = i + 1;
+    }
+    let joined = storage_joined_from(&data, &table);
+    var targets: List<Int> = [];
+    i = 0;
+    while i < joined.len() {
+        match storage_row_matches(&conds, &joined[i]) {
+            Ok(matched) => {
+                if matched {
+                    targets.push(i);
+                }
+            },
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        i = i + 1;
+    }
+    if targets.len() == 0 && conds.len() > 0 && joined.len() == 0 {
+        // Still validate condition columns on empty tables.
+        var probe = JoinedRow { tables: [], columns: [], values: [], rowids: [] };
+        var k = 0;
+        while k < data.columns.len() {
+            probe.tables.push(table.slice(0, table.len()));
+            probe.columns.push(data.columns[k].slice(0, data.columns[k].len()));
+            probe.values.push(value_null());
+            k = k + 1;
+        }
+        i = 0;
+        while i < conds.len() {
+            if storage_resolve_field(&probe, &conds[i].table, &conds[i].column) < 0 {
+                return Result::Err(storage_err_sql(&("no such column: " + conds[i].column)));
+            }
+            i = i + 1;
+        }
+    }
+    let nested = conn.in_transaction;
+    if !nested {
+        match storage_begin_inner(conn) {
+            Ok(u) => {},
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+    }
+    var changes = 0;
+    i = 0;
+    while i < targets.len() {
+        let row_at = targets[i];
+        var resolved: List<StorageValue> = [];
+        var sk = 0;
+        while sk < set_names.len() {
+            if set_refs[sk].len() == 0 {
+                resolved.push(storage_copy_value(&set_values[sk]));
+            } else {
+                let ci = storage_column_index(&data.columns, &set_refs[sk]);
+                if ci < 0 {
+                    if !nested {
+                        storage_rollback_inner(conn);
+                    }
+                    return Result::Err(storage_err_sql(&("no such column: " + set_refs[sk])));
+                }
+                let base = &data.rows[row_at][ci];
+                if set_ops[sk].len() == 0 || value_is_null(base) {
+                    resolved.push(storage_copy_value(base));
+                } else if &base.kind == &"int" && &set_values[sk].kind == &"int" {
+                    if &set_ops[sk] == &"+" {
+                        resolved.push(value_int(base.i + set_values[sk].i));
+                    } else {
+                        resolved.push(value_int(base.i - set_values[sk].i));
+                    }
+                } else {
+                    match value_as_float(base) {
+                        Some(bf) => {
+                            match value_as_float(&set_values[sk]) {
+                                Some(df) => {
+                                    if &set_ops[sk] == &"+" {
+                                        resolved.push(value_float(bf + df));
+                                    } else {
+                                        resolved.push(value_float(bf - df));
+                                    }
+                                },
+                                None => {
+                                    resolved.push(value_null());
+                                },
+                            };
+                        },
+                        None => {
+                            resolved.push(value_null());
+                        },
+                    };
+                }
+            }
+            sk = sk + 1;
+        }
+        let result = if &conn.driver == &"sqlite" {
+            storage_sqlite_update_row(conn, &table, data.rowids[row_at], &set_names, &resolved)
+        } else {
+            storage_mem_update_row(conn, &table, row_at, &set_names, &resolved)
+        };
+        match result {
+            Ok(r) => {
+                changes = changes + r.changes;
+            },
+            Err(e) => {
+                if !nested {
+                    storage_rollback_inner(conn);
+                }
+                return Result::Err(e);
+            },
+        };
+        i = i + 1;
+    }
+    if !nested {
+        match storage_commit_inner(conn) {
+            Ok(u) => {},
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+    }
+    return Result::Ok(ExecResult { changes: changes, last_rowid: conn.last_rowid });
+}
+
+fn storage_sqlite_update_row(conn: &mut Connection, table: &String, rowid: Int, names: &List<String>, values: &List<StorageValue>) -> Result<ExecResult, StorageError> {
+    var cols: List<String> = [];
+    var sqlite_values: List<SqliteValue> = [];
+    var i = 0;
+    while i < names.len() {
+        cols.push(names[i].slice(0, names[i].len()));
+        sqlite_values.push(storage_to_sqlite(&values[i]));
+        i = i + 1;
+    }
+    let result = sqlitew_update_rowid(&mut conn.sqlite, table, rowid, cols, sqlite_values);
+    if !result.ok {
+        return Result::Err(storage_classify(&result.error));
+    }
+    return Result::Ok(ExecResult { changes: result.changes, last_rowid: conn.last_rowid });
+}
+
+fn storage_mem_update_row(conn: &mut Connection, table: &String, row_at: Int, names: &List<String>, values: &List<StorageValue>) -> Result<ExecResult, StorageError> {
+    let at = storage_schema_index(conn, table);
+    if at < 0 {
+        return Result::Err(storage_err_sql(&("no such table: " + table)));
+    }
+    let schema = storage_copy_mem_schema(&conn.mem_schemas[at]);
+    let existing = db_select_all(&conn.mem, table);
+    if row_at < 0 || row_at >= existing.rows.len() {
+        return Result::Err(storage_err_sql(&"row vanished during update"));
+    }
+    // Merge current row with assignments, revalidate whole.
+    var merged_names: List<String> = [];
+    var merged_values: List<StorageValue> = [];
+    var i = 0;
+    while i < schema.columns.len() {
+        merged_names.push(schema.columns[i].name.slice(0, schema.columns[i].name.len()));
+        merged_values.push(storage_from_db(&existing.rows[row_at][i]));
+        i = i + 1;
+    }
+    i = 0;
+    while i < names.len() {
+        let ci = storage_mem_column_index(&schema, &names[i]);
+        merged_values[ci] = storage_copy_value(&values[i]);
+        i = i + 1;
+    }
+    let row = match storage_mem_build_row(conn, &schema, &merged_names, &merged_values, row_at) {
+        Ok(r) => r,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    // Write back cell by cell through db_update_where on a
+    // unique row marker is not available; rebuild the table
+    // rows in place via the Db structure.
+    let table_at = db_table_index(&conn.mem, table);
+    var k = 0;
+    while k < row.len() {
+        conn.mem.tables[table_at].rows[row_at][k] = storage_to_db(&row[k]);
+        k = k + 1;
+    }
+    return Result::Ok(ExecResult { changes: 1, last_rowid: conn.last_rowid });
+}
+
+fn storage_parse_delete(conn: &mut Connection, p: &mut SqlParser) -> Result<ExecResult, StorageError> {
+    match storage_expect_word(p, &"DELETE") {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    storage_eat_word(p, &"FROM");
+    let table = match storage_parse_ident(p) {
+        Ok(v) => v,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    let conds = match storage_parse_where(p) {
+        Ok(c) => c,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    match storage_finish(p) {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    let data = match storage_fetch_table(conn, &table) {
+        Ok(d) => d,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    let joined = storage_joined_from(&data, &table);
+    var targets: List<Int> = [];
+    var i = 0;
+    while i < joined.len() {
+        match storage_row_matches(&conds, &joined[i]) {
+            Ok(matched) => {
+                if matched {
+                    targets.push(i);
+                }
+            },
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        i = i + 1;
+    }
+    let nested = conn.in_transaction;
+    if !nested {
+        match storage_begin_inner(conn) {
+            Ok(u) => {},
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+    }
+    var changes = 0;
+    // Delete from the end so memory row indices stay valid.
+    i = targets.len() - 1;
+    while i >= 0 {
+        let row_at = targets[i];
+        if &conn.driver == &"sqlite" {
+            let result = sqlitew_delete_rowid(&mut conn.sqlite, &table, data.rowids[row_at]);
+            if !result.ok {
+                if !nested {
+                    storage_rollback_inner(conn);
+                }
+                return Result::Err(storage_classify(&result.error));
+            }
+            changes = changes + result.changes;
+        } else {
+            let table_at = db_table_index(&conn.mem, &table);
+            conn.mem.tables[table_at].rows.remove(row_at);
+            changes = changes + 1;
+        }
+        i = i - 1;
+    }
+    if !nested {
+        match storage_commit_inner(conn) {
+            Ok(u) => {},
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+    }
+    return Result::Ok(ExecResult { changes: changes, last_rowid: conn.last_rowid });
+}
+
+// ---- DDL ----
+
+// sqlitew_parse_column_def reports CHECK/REFERENCES in
+// parsed.checks / parsed.fks, not in the column struct;
+// transfer them so CREATE/ADD COLUMN do not silently drop
+// constraints (closure defect: REFERENCES was lost).
+// Extra checks/FKs beyond the first become table
+// constraint strings appended by the caller.
+fn storage_apply_parsed_column(parsed: &SqliteWParsedColumn, extra_constraints: &mut List<String>) -> SqliteWColumn {
+    var col = sqlitew_copy_column(&parsed.column);
+    var i = 0;
+    while i < parsed.checks.len() {
+        if i == 0 {
+            col.check_name = parsed.checks[i].name.slice(0, parsed.checks[i].name.len());
+            col.check_expr = parsed.checks[i].expr.slice(0, parsed.checks[i].expr.len());
+        } else {
+            extra_constraints.push("CHECK (" + parsed.checks[i].expr + ")");
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < parsed.fks.len() {
+        let fk = &parsed.fks[i];
+        if i == 0 {
+            col.ref_table = fk.parent_table.slice(0, fk.parent_table.len());
+            if fk.parent_cols.len() > 0 {
+                col.ref_column = fk.parent_cols[0].slice(0, fk.parent_cols[0].len());
+            }
+            col.ref_on_delete = fk.on_delete.slice(0, fk.on_delete.len());
+            col.ref_on_update = fk.on_update.slice(0, fk.on_update.len());
+            col.ref_deferred = fk.deferred;
+        } else {
+            var seg = "FOREIGN KEY (" + sqlitew_quote_ident(&col.name) + ") REFERENCES " + sqlitew_quote_ident(&fk.parent_table);
+            if fk.parent_cols.len() > 0 {
+                seg += " (" + sqlitew_quote_ident(&fk.parent_cols[0]) + ")";
+            }
+            let on_delete = sqlitew_fk_action_sql(&fk.on_delete);
+            if on_delete.len() > 0 {
+                seg += " ON DELETE " + on_delete;
+            }
+            let on_update = sqlitew_fk_action_sql(&fk.on_update);
+            if on_update.len() > 0 {
+                seg += " ON UPDATE " + on_update;
+            }
+            extra_constraints.push(seg);
+        }
+        i = i + 1;
+    }
+    return col;
+}
+
+fn storage_parse_create_table(conn: &mut Connection, p: &mut SqlParser) -> Result<ExecResult, StorageError> {
+    match storage_expect_word(p, &"CREATE") {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    match storage_expect_word(p, &"TABLE") {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    var if_not_exists = false;
+    if storage_eat_word(p, &"IF") {
+        match storage_expect_word(p, &"NOT") {
+            Ok(u) => {},
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        match storage_expect_word(p, &"EXISTS") {
+            Ok(u) => {},
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        if_not_exists = true;
+    }
+    let table = match storage_parse_ident(p) {
+        Ok(v) => v,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    if storage_is_reserved_table(&table) {
+        return Result::Err(storage_err_sql(&("table name is reserved: " + table)));
+    }
+    if if_not_exists && storage_name_in(&storage_table_names(conn), &table) {
+        // Consume the rest without validating, as SQLite
+        // does not re-check the definition.
+        p.at = p.toks.len();
+        return Result::Ok(ExecResult { changes: 0, last_rowid: conn.last_rowid });
+    }
+    // Column definitions are parsed from the raw SQL segment
+    // by the sqlite schema parser (shared grammar), then
+    // applied per driver.
+    var open = 0;
+    while open < p.sql.len() && p.sql.byte_at(open) != 40 {
+        open = open + 1;
+    }
+    if open >= p.sql.len() {
+        return Result::Err(storage_err_sql(&"CREATE TABLE needs a column list"));
+    }
+    let close = sqlitew_sql_matching_paren(&p.sql, open);
+    if close < 0 {
+        return Result::Err(storage_err_sql(&"unbalanced parentheses in CREATE TABLE"));
+    }
+    let tail = sqlitew_sql_upper(&sqlitew_sql_trim(&p.sql.slice(close + 1, p.sql.len())));
+    if tail.len() > 0 && &tail != &";" && &tail != &"STRICT" && &tail != &"STRICT;" && &tail != &"WITHOUT ROWID" && &tail != &"WITHOUT ROWID;" {
+        return Result::Err(storage_err_unsupported(&("unsupported CREATE TABLE tail: " + tail)));
+    }
+    if (&tail == &"WITHOUT ROWID" || &tail == &"WITHOUT ROWID;") && &conn.driver != &"sqlite" {
+        return Result::Err(storage_err_unsupported(&"WITHOUT ROWID needs the sqlite driver"));
+    }
+    let segments = sqlitew_sql_split_top(&p.sql, open + 1, close);
+    var columns: List<SqliteWColumn> = [];
+    var pk_columns: List<String> = [];
+    var constraints: List<String> = [];
+    var unique_groups: List<MemUniqueGroup> = [];
+    var i = 0;
+    while i < segments.len() {
+        let seg = sqlitew_sql_trim(&segments[i]);
+        if seg.len() == 0 {
+            return Result::Err(storage_err_sql(&"empty column definition"));
+        }
+        let first = sqlitew_sql_read_ident(&seg, 0);
+        let first_upper = if first.ok {
+            sqlitew_sql_upper(&first.text)
+        } else {
+            ""
+        };
+        if &first_upper == &"PRIMARY" || &first_upper == &"UNIQUE" || &first_upper == &"CHECK" || &first_upper == &"FOREIGN" || &first_upper == &"CONSTRAINT" {
+            let parsed = sqlitew_parse_table_constraint(&seg);
+            if !parsed.ok {
+                return Result::Err(storage_err_sql(&parsed.error));
+            }
+            if &parsed.kind == &"primary_key" {
+                var k = 0;
+                while k < parsed.columns.len() {
+                    pk_columns.push(parsed.columns[k].name.slice(0, parsed.columns[k].name.len()));
+                    k = k + 1;
+                }
+            } else if &parsed.kind == &"unique" {
+                var cols: List<String> = [];
+                var k = 0;
+                while k < parsed.columns.len() {
+                    cols.push(parsed.columns[k].name.slice(0, parsed.columns[k].name.len()));
+                    k = k + 1;
+                }
+                unique_groups.push(MemUniqueGroup { columns: cols });
+                constraints.push(seg);
+            } else {
+                constraints.push(seg);
+            }
+        } else {
+            let parsed = sqlitew_parse_column_def(&seg);
+            if !parsed.ok {
+                return Result::Err(storage_err_sql(&parsed.error));
+            }
+            columns.push(storage_apply_parsed_column(&parsed, &mut constraints));
+        }
+        i = i + 1;
+    }
+    p.at = p.toks.len();
+    if &conn.driver == &"sqlite" {
+        var columns_copy: List<SqliteWColumn> = [];
+        var ci = 0;
+        while ci < columns.len() {
+            columns_copy.push(sqlitew_copy_column(&columns[ci]));
+            ci = ci + 1;
+        }
+        if !sqlitew_create_table_ex(&mut conn.sqlite, &table, columns_copy, storage_copy_strings(&pk_columns), storage_copy_strings(&constraints)) {
+            return Result::Err(storage_classify(&conn.sqlite.error));
+        }
+        return Result::Ok(ExecResult { changes: 0, last_rowid: conn.last_rowid });
+    }
+    // Memory drivers: refuse what they cannot enforce.
+    i = 0;
+    while i < constraints.len() {
+        let upper = sqlitew_sql_upper(&constraints[i]);
+        if storage_contains(&upper, &"CHECK") {
+            return Result::Err(storage_err_unsupported(&"CHECK constraints need the sqlite driver"));
+        }
+        if storage_contains(&upper, &"FOREIGN") {
+            return Result::Err(storage_err_unsupported(&"FOREIGN KEY constraints need the sqlite driver"));
+        }
+        i = i + 1;
+    }
+    var mem_columns: List<MemColumn> = [];
+    i = 0;
+    while i < columns.len() {
+        let c = &columns[i];
+        if c.generated {
+            return Result::Err(storage_err_unsupported(&"generated columns need the sqlite driver"));
+        }
+        if c.check_expr.len() > 0 {
+            return Result::Err(storage_err_unsupported(&"CHECK constraints need the sqlite driver"));
+        }
+        if c.ref_table.len() > 0 {
+            return Result::Err(storage_err_unsupported(&"FOREIGN KEY constraints need the sqlite driver"));
+        }
+        if c.default_expr.len() > 0 {
+            return Result::Err(storage_err_unsupported(&"expression defaults need the sqlite driver"));
+        }
+        if c.collate.len() > 0 && &sqlitew_sql_upper(&c.collate) != &"BINARY" {
+            return Result::Err(storage_err_unsupported(&"non-BINARY collation needs the sqlite driver"));
+        }
+        mem_columns.push(MemColumn { name: c.name.slice(0, c.name.len()), decl_type: c.decl_type.slice(0, c.decl_type.len()), not_null: c.not_null, unique: c.unique, primary_key: c.primary_key, autoincrement: c.autoincrement, has_default: c.has_default, default_value: storage_from_sqlite(&c.default_value) });
+        i = i + 1;
+    }
+    var col_names: List<String> = [];
+    i = 0;
+    while i < mem_columns.len() {
+        col_names.push(mem_columns[i].name.slice(0, mem_columns[i].name.len()));
+        i = i + 1;
+    }
+    if !db_create_table(&mut conn.mem, &table, col_names) {
+        return Result::Err(storage_err_sql(&("cannot create table: " + table)));
+    }
+    conn.mem_schemas.push(MemSchema { table: table.slice(0, table.len()), columns: mem_columns, pk_columns: pk_columns, unique_groups: unique_groups });
+    match storage_mem_autopersist(conn) {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    return Result::Ok(ExecResult { changes: 0, last_rowid: conn.last_rowid });
+}
+
+fn storage_mem_autopersist(conn: &mut Connection) -> Result<(), StorageError> {
+    if conn.in_transaction {
+        return Result::Ok(());
+    }
+    return storage_mem_persist(conn);
+}
+
+fn storage_parse_create_index(conn: &mut Connection, p: &mut SqlParser, unique: Bool) -> Result<ExecResult, StorageError> {
+    match storage_expect_word(p, &"INDEX") {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    var if_not_exists = false;
+    if storage_eat_word(p, &"IF") {
+        match storage_expect_word(p, &"NOT") {
+            Ok(u) => {},
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        match storage_expect_word(p, &"EXISTS") {
+            Ok(u) => {},
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        if_not_exists = true;
+    }
+    let name = match storage_parse_ident(p) {
+        Ok(v) => v,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    match storage_expect_word(p, &"ON") {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    let table = match storage_parse_ident(p) {
+        Ok(v) => v,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    match storage_expect_punct(p, &"(") {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    var index_cols: List<SqliteWIndexCol> = [];
+    var col_names: List<String> = [];
+    var done = false;
+    while !done {
+        let col = match storage_parse_ident(p) {
+            Ok(v) => v,
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        var index_col = sqlitew_index_col(&col);
+        if storage_eat_word(p, &"DESC") {
+            index_col.desc = true;
+        } else {
+            storage_eat_word(p, &"ASC");
+        }
+        index_cols.push(index_col);
+        col_names.push(col);
+        if storage_eat_punct(p, &",") {} else {
+            done = true;
+        }
+    }
+    match storage_expect_punct(p, &")") {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    if &storage_peek(p) == &"WHERE" {
+        return Result::Err(storage_err_unsupported(&"partial indexes are not supported"));
+    }
+    match storage_finish(p) {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    if &conn.driver == &"sqlite" {
+        if if_not_exists {
+            let found = sqlitew_find_entry(&mut conn.sqlite, &"index", &name);
+            if found.found {
+                return Result::Ok(ExecResult { changes: 0, last_rowid: conn.last_rowid });
+            }
+        }
+        if !sqlitew_create_index(&mut conn.sqlite, &name, &table, index_cols, unique) {
+            return Result::Err(storage_classify(&conn.sqlite.error));
+        }
+        return Result::Ok(ExecResult { changes: 0, last_rowid: conn.last_rowid });
+    }
+    var i = 0;
+    while i < conn.mem_indexes.len() {
+        if sqlitew_name_eq(&conn.mem_indexes[i].name, &name) {
+            if if_not_exists {
+                return Result::Ok(ExecResult { changes: 0, last_rowid: conn.last_rowid });
+            }
+            return Result::Err(storage_err_sql(&("index already exists: " + name)));
+        }
+        i = i + 1;
+    }
+    let schema_at = storage_schema_index(conn, &table);
+    if schema_at < 0 {
+        return Result::Err(storage_err_sql(&("no such table: " + table)));
+    }
+    i = 0;
+    while i < col_names.len() {
+        if storage_mem_column_index(&conn.mem_schemas[schema_at], &col_names[i]) < 0 {
+            return Result::Err(storage_err_sql(&("no such column: " + col_names[i])));
+        }
+        i = i + 1;
+    }
+    if unique {
+        // Existing rows must already satisfy it.
+        let data = match storage_fetch_table(conn, &table) {
+            Ok(d) => d,
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        var r = 0;
+        while r < data.rows.len() {
+            var s = r + 1;
+            while s < data.rows.len() {
+                var same = true;
+                var any_null = false;
+                var k = 0;
+                while k < col_names.len() {
+                    let ci = storage_column_index(&data.columns, &col_names[k]);
+                    if value_is_null(&data.rows[r][ci]) || value_is_null(&data.rows[s][ci]) {
+                        any_null = true;
+                    } else if !storage_values_equal(&data.rows[r][ci], &data.rows[s][ci]) {
+                        same = false;
+                    }
+                    k = k + 1;
+                }
+                if same && !any_null {
+                    return Result::Err(StorageError::Constraint("UNIQUE constraint failed: " + name));
+                }
+                s = s + 1;
+            }
+            r = r + 1;
+        }
+    }
+    conn.mem_indexes.push(MemIndex { name: name.slice(0, name.len()), table: table.slice(0, table.len()), columns: col_names, unique: unique });
+    match storage_mem_autopersist(conn) {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    return Result::Ok(ExecResult { changes: 0, last_rowid: conn.last_rowid });
+}
+
+fn storage_parse_drop(conn: &mut Connection, p: &mut SqlParser) -> Result<ExecResult, StorageError> {
+    match storage_expect_word(p, &"DROP") {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    var is_table = false;
+    if storage_eat_word(p, &"TABLE") {
+        is_table = true;
+    } else {
+        match storage_expect_word(p, &"INDEX") {
+            Ok(u) => {},
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+    }
+    var if_exists = false;
+    if storage_eat_word(p, &"IF") {
+        match storage_expect_word(p, &"EXISTS") {
+            Ok(u) => {},
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        if_exists = true;
+    }
+    let name = match storage_parse_ident(p) {
+        Ok(v) => v,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    match storage_finish(p) {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    if &conn.driver == &"sqlite" {
+        let ok = if is_table {
+            sqlitew_drop_table(&mut conn.sqlite, &name)
+        } else {
+            sqlitew_drop_index(&mut conn.sqlite, &name)
+        };
+        if !ok {
+            if if_exists && storage_contains(&sec_lower(&conn.sqlite.error), &"no such") {
+                conn.sqlite.error = "";
+                return Result::Ok(ExecResult { changes: 0, last_rowid: conn.last_rowid });
+            }
+            return Result::Err(storage_classify(&conn.sqlite.error));
+        }
+        return Result::Ok(ExecResult { changes: 0, last_rowid: conn.last_rowid });
+    }
+    if is_table {
+        if storage_is_reserved_table(&name) {
+            return Result::Err(storage_err_sql(&("table name is reserved: " + name)));
+        }
+        if !db_drop_table(&mut conn.mem, &name) {
+            if if_exists {
+                return Result::Ok(ExecResult { changes: 0, last_rowid: conn.last_rowid });
+            }
+            return Result::Err(storage_err_sql(&("no such table: " + name)));
+        }
+        let at = storage_schema_index(conn, &name);
+        if at >= 0 {
+            conn.mem_schemas.remove(at);
+        }
+        var kept: List<MemIndex> = [];
+        var i = 0;
+        while i < conn.mem_indexes.len() {
+            if !sqlitew_name_eq(&conn.mem_indexes[i].table, &name) {
+                kept.push(MemIndex { name: conn.mem_indexes[i].name.slice(0, conn.mem_indexes[i].name.len()), table: conn.mem_indexes[i].table.slice(0, conn.mem_indexes[i].table.len()), columns: storage_copy_strings(&conn.mem_indexes[i].columns), unique: conn.mem_indexes[i].unique });
+            }
+            i = i + 1;
+        }
+        conn.mem_indexes = kept;
+    } else {
+        var found = false;
+        var kept: List<MemIndex> = [];
+        var i = 0;
+        while i < conn.mem_indexes.len() {
+            if sqlitew_name_eq(&conn.mem_indexes[i].name, &name) {
+                found = true;
+            } else {
+                kept.push(MemIndex { name: conn.mem_indexes[i].name.slice(0, conn.mem_indexes[i].name.len()), table: conn.mem_indexes[i].table.slice(0, conn.mem_indexes[i].table.len()), columns: storage_copy_strings(&conn.mem_indexes[i].columns), unique: conn.mem_indexes[i].unique });
+            }
+            i = i + 1;
+        }
+        if !found && !if_exists {
+            return Result::Err(storage_err_sql(&("no such index: " + name)));
+        }
+        conn.mem_indexes = kept;
+    }
+    match storage_mem_autopersist(conn) {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    return Result::Ok(ExecResult { changes: 0, last_rowid: conn.last_rowid });
+}
+
+fn storage_parse_alter(conn: &mut Connection, p: &mut SqlParser) -> Result<ExecResult, StorageError> {
+    match storage_expect_word(p, &"ALTER") {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    match storage_expect_word(p, &"TABLE") {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    let table = match storage_parse_ident(p) {
+        Ok(v) => v,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    if storage_eat_word(p, &"ADD") {
+        storage_eat_word(p, &"COLUMN");
+        // Rest of the statement is one column definition.
+        var start = 0;
+        var words = 0;
+        // Find where the column definition begins in raw
+        // SQL: after the table name token. Re-tokenise is
+        // overkill; locate the table name then take the
+        // remainder after ADD [COLUMN].
+        let upper_sql = sqlitew_sql_upper(&p.sql);
+        var at = storage_find_word(&upper_sql, &"ADD");
+        if at < 0 {
+            return Result::Err(storage_err_sql(&"bad ALTER TABLE ADD COLUMN"));
+        }
+        at = at + 3;
+        let after = sqlitew_sql_trim(&p.sql.slice(at, p.sql.len()));
+        var def = after.slice(0, after.len());
+        if storage_contains(&sqlitew_sql_upper(&after.slice(0, if after.len() < 6 {
+            after.len()
+        } else {
+            6
+        })), &"COLUMN") {
+            def = sqlitew_sql_trim(&after.slice(6, after.len()));
+        }
+        if def.len() > 0 && def.byte_at(def.len() - 1) == 59 {
+            def = sqlitew_sql_trim(&def.slice(0, def.len() - 1));
+        }
+        let parsed = sqlitew_parse_column_def(&def);
+        if !parsed.ok {
+            return Result::Err(storage_err_sql(&parsed.error));
+        }
+        var extra: List<String> = [];
+        let applied = storage_apply_parsed_column(&parsed, &mut extra);
+        if extra.len() > 0 {
+            return Result::Err(storage_err_unsupported(&"multiple CHECK/REFERENCES on one added column"));
+        }
+        p.at = p.toks.len();
+        if &conn.driver == &"sqlite" {
+            if !sqlitew_add_column(&mut conn.sqlite, &table, sqlitew_copy_column(&applied)) {
+                return Result::Err(storage_classify(&conn.sqlite.error));
+            }
+            return Result::Ok(ExecResult { changes: 0, last_rowid: conn.last_rowid });
+        }
+        let c = &applied;
+        if c.primary_key || c.unique || c.autoincrement || c.generated || c.check_expr.len() > 0 || c.ref_table.len() > 0 || c.default_expr.len() > 0 {
+            return Result::Err(storage_err_unsupported(&"this ADD COLUMN form needs the sqlite driver"));
+        }
+        if c.not_null && (!c.has_default || sqlitew_is_null(&c.default_value)) {
+            return Result::Err(storage_err_sql(&"cannot add a NOT NULL column with a NULL default"));
+        }
+        let fill = if c.has_default {
+            storage_to_db(&storage_from_sqlite(&c.default_value))
+        } else {
+            db_null()
+        };
+        if !db_add_column(&mut conn.mem, &table, &c.name, fill) {
+            return Result::Err(storage_err_sql(&("cannot add column: " + c.name)));
+        }
+        let at_schema = storage_schema_index(conn, &table);
+        if at_schema >= 0 {
+            conn.mem_schemas[at_schema].columns.push(MemColumn { name: c.name.slice(0, c.name.len()), decl_type: c.decl_type.slice(0, c.decl_type.len()), not_null: c.not_null, unique: c.unique, primary_key: false, autoincrement: false, has_default: c.has_default, default_value: storage_from_sqlite(&c.default_value) });
+        }
+        match storage_mem_autopersist(conn) {
+            Ok(u) => {},
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        return Result::Ok(ExecResult { changes: 0, last_rowid: conn.last_rowid });
+    }
+    if storage_eat_word(p, &"RENAME") {
+        if storage_eat_word(p, &"TO") {
+            let new_name = match storage_parse_ident(p) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Result::Err(e);
+                },
+            };
+            match storage_finish(p) {
+                Ok(u) => {},
+                Err(e) => {
+                    return Result::Err(e);
+                },
+            };
+            if &conn.driver == &"sqlite" {
+                if !sqlitew_rename_table(&mut conn.sqlite, &table, &new_name) {
+                    return Result::Err(storage_classify(&conn.sqlite.error));
+                }
+                return Result::Ok(ExecResult { changes: 0, last_rowid: conn.last_rowid });
+            }
+            if !db_rename_table(&mut conn.mem, &table, &new_name) {
+                return Result::Err(storage_err_sql(&("cannot rename table: " + table)));
+            }
+            let at = storage_schema_index(conn, &table);
+            if at >= 0 {
+                conn.mem_schemas[at].table = new_name.slice(0, new_name.len());
+            }
+            var i = 0;
+            while i < conn.mem_indexes.len() {
+                if sqlitew_name_eq(&conn.mem_indexes[i].table, &table) {
+                    conn.mem_indexes[i].table = new_name.slice(0, new_name.len());
+                }
+                i = i + 1;
+            }
+            match storage_mem_autopersist(conn) {
+                Ok(u) => {},
+                Err(e) => {
+                    return Result::Err(e);
+                },
+            };
+            return Result::Ok(ExecResult { changes: 0, last_rowid: conn.last_rowid });
+        }
+        storage_eat_word(p, &"COLUMN");
+        let old_name = match storage_parse_ident(p) {
+            Ok(v) => v,
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        match storage_expect_word(p, &"TO") {
+            Ok(u) => {},
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        let new_name = match storage_parse_ident(p) {
+            Ok(v) => v,
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        match storage_finish(p) {
+            Ok(u) => {},
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        if &conn.driver == &"sqlite" {
+            if !sqlitew_rename_column(&mut conn.sqlite, &table, &old_name, &new_name) {
+                return Result::Err(storage_classify(&conn.sqlite.error));
+            }
+            return Result::Ok(ExecResult { changes: 0, last_rowid: conn.last_rowid });
+        }
+        if !db_rename_column(&mut conn.mem, &table, &old_name, &new_name) {
+            return Result::Err(storage_err_sql(&("cannot rename column: " + old_name)));
+        }
+        let at = storage_schema_index(conn, &table);
+        if at >= 0 {
+            let ci = storage_mem_column_index(&conn.mem_schemas[at], &old_name);
+            if ci >= 0 {
+                conn.mem_schemas[at].columns[ci].name = new_name.slice(0, new_name.len());
+            }
+            var i = 0;
+            while i < conn.mem_schemas[at].pk_columns.len() {
+                if sqlitew_name_eq(&conn.mem_schemas[at].pk_columns[i], &old_name) {
+                    conn.mem_schemas[at].pk_columns[i] = new_name.slice(0, new_name.len());
+                }
+                i = i + 1;
+            }
+        }
+        var i = 0;
+        while i < conn.mem_indexes.len() {
+            var k = 0;
+            while k < conn.mem_indexes[i].columns.len() {
+                if sqlitew_name_eq(&conn.mem_indexes[i].columns[k], &old_name) {
+                    conn.mem_indexes[i].columns[k] = new_name.slice(0, new_name.len());
+                }
+                k = k + 1;
+            }
+            i = i + 1;
+        }
+        match storage_mem_autopersist(conn) {
+            Ok(u) => {},
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        return Result::Ok(ExecResult { changes: 0, last_rowid: conn.last_rowid });
+    }
+    if storage_eat_word(p, &"DROP") {
+        storage_eat_word(p, &"COLUMN");
+        let column = match storage_parse_ident(p) {
+            Ok(v) => v,
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        match storage_finish(p) {
+            Ok(u) => {},
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        if &conn.driver == &"sqlite" {
+            if !sqlitew_drop_column(&mut conn.sqlite, &table, &column) {
+                return Result::Err(storage_classify(&conn.sqlite.error));
+            }
+            return Result::Ok(ExecResult { changes: 0, last_rowid: conn.last_rowid });
+        }
+        let at = storage_schema_index(conn, &table);
+        if at >= 0 {
+            let ci = storage_mem_column_index(&conn.mem_schemas[at], &column);
+            if ci >= 0 && (conn.mem_schemas[at].columns[ci].primary_key || storage_name_in(&conn.mem_schemas[at].pk_columns, &column)) {
+                return Result::Err(storage_err_sql(&"cannot drop a PRIMARY KEY column"));
+            }
+        }
+        if !db_drop_column(&mut conn.mem, &table, &column) {
+            return Result::Err(storage_err_sql(&("cannot drop column: " + column)));
+        }
+        if at >= 0 {
+            let ci = storage_mem_column_index(&conn.mem_schemas[at], &column);
+            if ci >= 0 {
+                conn.mem_schemas[at].columns.remove(ci);
+            }
+        }
+        match storage_mem_autopersist(conn) {
+            Ok(u) => {},
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        return Result::Ok(ExecResult { changes: 0, last_rowid: conn.last_rowid });
+    }
+    return Result::Err(storage_err_unsupported(&"unsupported ALTER TABLE form"));
+}
+
+fn storage_find_word(haystack: &String, word: &String) -> Int {
+    var i = 0;
+    while i + word.len() <= haystack.len() {
+        if &haystack.slice(i, i + word.len()) == word {
+            let before_ok = i == 0 || !sqlitew_is_ident_part(haystack.byte_at(i - 1));
+            let after_ok = i + word.len() == haystack.len() || !sqlitew_is_ident_part(haystack.byte_at(i + word.len()));
+            if before_ok && after_ok {
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// ---- transactions ----
+
+struct Transaction {
+    active: Bool,
+}
+
+fn storage_begin_inner(conn: &mut Connection) -> Result<(), StorageError> {
+    if conn.in_transaction {
+        return Result::Err(storage_err_sql(&"cannot start a transaction within a transaction"));
+    }
+    if &conn.driver == &"sqlite" {
+        if !sqlitew_begin(&mut conn.sqlite) {
+            return Result::Err(storage_classify(&conn.sqlite.error));
+        }
+    } else {
+        conn.mem_snapshot = db_clone(&conn.mem);
+        conn.mem_schema_snapshot = storage_copy_mem_schemas(&conn.mem_schemas);
+        conn.mem_index_snapshot = storage_copy_mem_indexes(&conn.mem_indexes);
+        conn.mem_version_snapshot = conn.mem_version;
+    }
+    conn.in_transaction = true;
+    conn.txn_failed = false;
+    conn.savepoint_names = [];
+    conn.savepoint_dbs = [];
+    conn.savepoint_schemas = [];
+    conn.savepoint_indexes = [];
+    conn.savepoint_versions = [];
+    return Result::Ok(());
+}
+
+fn storage_commit_inner(conn: &mut Connection) -> Result<(), StorageError> {
+    if !conn.in_transaction {
+        return Result::Err(storage_err_sql(&"no transaction is active"));
+    }
+    if &conn.driver == &"sqlite" {
+        if !sqlitew_commit(&mut conn.sqlite) {
+            // Deferred FK failure leaves the transaction
+            // active, as in SQLite.
+            return Result::Err(storage_classify(&conn.sqlite.error));
+        }
+    } else {
+        match storage_mem_persist(conn) {
+            Ok(u) => {},
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+    }
+    conn.in_transaction = false;
+    conn.txn_failed = false;
+    conn.savepoint_names = [];
+    conn.savepoint_dbs = [];
+    conn.savepoint_schemas = [];
+    conn.savepoint_indexes = [];
+    conn.savepoint_versions = [];
+    return Result::Ok(());
+}
+
+fn storage_rollback_inner(conn: &mut Connection) -> Result<(), StorageError> {
+    if !conn.in_transaction {
+        return Result::Err(storage_err_sql(&"no transaction is active"));
+    }
+    if &conn.driver == &"sqlite" {
+        if !sqlitew_rollback(&mut conn.sqlite) {
+            return Result::Err(storage_classify(&conn.sqlite.error));
+        }
+    } else {
+        conn.mem = db_clone(&conn.mem_snapshot);
+        conn.mem_schemas = storage_copy_mem_schemas(&conn.mem_schema_snapshot);
+        conn.mem_indexes = storage_copy_mem_indexes(&conn.mem_index_snapshot);
+        conn.mem_version = conn.mem_version_snapshot;
+    }
+    conn.in_transaction = false;
+    conn.txn_failed = false;
+    conn.savepoint_names = [];
+    conn.savepoint_dbs = [];
+    conn.savepoint_schemas = [];
+    conn.savepoint_indexes = [];
+    conn.savepoint_versions = [];
+    return Result::Ok(());
+}
+
+fn begin_transaction(conn: &mut Connection) -> Result<Transaction, StorageError> {
+    match storage_check_open(conn) {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    match storage_begin_inner(conn) {
+        Ok(u) => {
+            return Result::Ok(Transaction { active: true });
+        },
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+}
+
+fn commit(conn: &mut Connection) -> Result<(), StorageError> {
+    match storage_check_open(conn) {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    return storage_commit_inner(conn);
+}
+
+fn rollback(conn: &mut Connection) -> Result<(), StorageError> {
+    match storage_check_open(conn) {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    return storage_rollback_inner(conn);
+}
+
+// Database.transaction(work): all of work's changes commit,
+// or every one rolls back -- when work returns false, and
+// also when any statement inside work failed even if work
+// returns true. Returns work's verdict on commit.
+fn transaction(conn: &mut Connection, work: fn(&mut Connection) -> Bool) -> Result<Bool, StorageError> {
+    match storage_check_open(conn) {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    if conn.in_transaction {
+        return Result::Err(storage_err_sql(&"cannot start a transaction within a transaction"));
+    }
+    match storage_begin_inner(conn) {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    let verdict = work(conn);
+    let failed = conn.txn_failed;
+    if !verdict || failed {
+        storage_rollback_inner(conn);
+        if failed && verdict {
+            return Result::Err(storage_err_sql(&"transaction rolled back: a statement inside it failed"));
+        }
+        return Result::Ok(false);
+    }
+    match storage_commit_inner(conn) {
+        Ok(u) => {
+            return Result::Ok(true);
+        },
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+}
+
+fn savepoint(conn: &mut Connection, name: &String) -> Result<(), StorageError> {
+    match storage_check_open(conn) {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    if !conn.in_transaction {
+        match storage_begin_inner(conn) {
+            Ok(u) => {},
+            Err(e) => {
+                return Result::Err(e);
+            },
+        };
+    }
+    if &conn.driver == &"sqlite" {
+        if !sqlitew_savepoint(&mut conn.sqlite, name) {
+            return Result::Err(storage_classify(&conn.sqlite.error));
+        }
+    }
+    conn.savepoint_names.push(name.slice(0, name.len()));
+    conn.savepoint_dbs.push(db_clone(&conn.mem));
+    conn.savepoint_schemas.push(storage_copy_mem_schemas(&conn.mem_schemas));
+    conn.savepoint_indexes.push(storage_copy_mem_indexes(&conn.mem_indexes));
+    conn.savepoint_versions.push(conn.mem_version);
+    return Result::Ok(());
+}
+
+fn storage_savepoint_index(conn: &Connection, name: &String) -> Int {
+    var i = conn.savepoint_names.len() - 1;
+    while i >= 0 {
+        if &conn.savepoint_names[i] == name {
+            return i;
+        }
+        i = i - 1;
+    }
+    return 0 - 1;
+}
+
+fn release_savepoint(conn: &mut Connection, name: &String) -> Result<(), StorageError> {
+    match storage_check_open(conn) {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    let at = storage_savepoint_index(conn, name);
+    if at < 0 {
+        return Result::Err(storage_err_sql(&"no such savepoint"));
+    }
+    if &conn.driver == &"sqlite" {
+        if !sqlitew_release(&mut conn.sqlite, name) {
+            return Result::Err(storage_classify(&conn.sqlite.error));
+        }
+        if !conn.sqlite.in_transaction {
+            conn.in_transaction = false;
+        }
+    }
+    while conn.savepoint_names.len() > at {
+        conn.savepoint_names.remove(conn.savepoint_names.len() - 1);
+        conn.savepoint_dbs.remove(conn.savepoint_dbs.len() - 1);
+        conn.savepoint_schemas.remove(conn.savepoint_schemas.len() - 1);
+        conn.savepoint_indexes.remove(conn.savepoint_indexes.len() - 1);
+        conn.savepoint_versions.remove(conn.savepoint_versions.len() - 1);
+    }
+    if &conn.driver != &"sqlite" && conn.savepoint_names.len() == 0 && conn.in_transaction {
+        // Releasing the outermost savepoint commits, as in
+        // SQLite, when it started the transaction. We
+        // cannot distinguish that from an explicit BEGIN
+        // here, so memory drivers keep the transaction
+        // open until commit() -- declared difference.
+    }
+    return Result::Ok(());
+}
+
+fn rollback_to_savepoint(conn: &mut Connection, name: &String) -> Result<(), StorageError> {
+    match storage_check_open(conn) {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    let at = storage_savepoint_index(conn, name);
+    if at < 0 {
+        return Result::Err(storage_err_sql(&"no such savepoint"));
+    }
+    if &conn.driver == &"sqlite" {
+        if !sqlitew_rollback_to(&mut conn.sqlite, name) {
+            return Result::Err(storage_classify(&conn.sqlite.error));
+        }
+    } else {
+        conn.mem = db_clone(&conn.savepoint_dbs[at]);
+        conn.mem_schemas = storage_copy_mem_schemas(&conn.savepoint_schemas[at]);
+        conn.mem_indexes = storage_copy_mem_indexes(&conn.savepoint_indexes[at]);
+        conn.mem_version = conn.savepoint_versions[at];
+    }
+    while conn.savepoint_names.len() > at + 1 {
+        conn.savepoint_names.remove(conn.savepoint_names.len() - 1);
+        conn.savepoint_dbs.remove(conn.savepoint_dbs.len() - 1);
+        conn.savepoint_schemas.remove(conn.savepoint_schemas.len() - 1);
+        conn.savepoint_indexes.remove(conn.savepoint_indexes.len() - 1);
+        conn.savepoint_versions.remove(conn.savepoint_versions.len() - 1);
+    }
+    return Result::Ok(());
+}
+
+// ---- dispatch ----
+
+fn storage_note_failure(conn: &mut Connection) -> Unit {
+    if conn.in_transaction {
+        conn.txn_failed = true;
+    }
+}
+
+fn query(conn: &mut Connection, sql: &String, params: &List<StorageValue>) -> Result<List<Row>, StorageError> {
+    match storage_check_open(conn) {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    var p = match storage_parser_new(sql, params) {
+        Ok(v) => v,
+        Err(e) => {
+            storage_note_failure(conn);
+            return Result::Err(e);
+        },
+    };
+    let head = storage_peek(&p);
+    var result: Result<List<Row>, StorageError> = Result::Err(storage_err_sql(&"empty sql"));
+    if &head == &"SELECT" {
+        result = storage_parse_select(conn, &mut p);
+    } else if &head == &"PRAGMA" {
+        result = storage_parse_pragma_query(conn, &mut p);
+    } else {
+        result = Result::Err(storage_err_unsupported(&("query() runs SELECT/PRAGMA; use execute() for " + head)));
+    }
+    match result {
+        Ok(rows) => {
+            return Result::Ok(rows);
+        },
+        Err(e) => {
+            storage_note_failure(conn);
+            return Result::Err(e);
+        },
+    };
+}
+
+fn execute_query(conn: &mut Connection, q: &Query) -> Result<List<Row>, StorageError> {
+    return query(conn, &q.sql, &q.params);
+}
+
+fn execute(conn: &mut Connection, sql: &String, params: &List<StorageValue>) -> Result<ExecResult, StorageError> {
+    match storage_check_open(conn) {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    var p = match storage_parser_new(sql, params) {
+        Ok(v) => v,
+        Err(e) => {
+            storage_note_failure(conn);
+            return Result::Err(e);
+        },
+    };
+    let head = storage_peek(&p);
+    var result: Result<ExecResult, StorageError> = Result::Err(storage_err_sql(&"empty sql"));
+    if &head == &"INSERT" {
+        result = storage_parse_insert(conn, &mut p);
+    } else if &head == &"UPDATE" {
+        result = storage_parse_update(conn, &mut p);
+    } else if &head == &"DELETE" {
+        result = storage_parse_delete(conn, &mut p);
+    } else if &head == &"CREATE" {
+        // Look ahead: TABLE or [UNIQUE] INDEX.
+        var look = p.at + 1;
+        var unique = false;
+        if look < p.toks.len() && &p.toks[look].upper == &"UNIQUE" {
+            unique = true;
+            look = look + 1;
+        }
+        if look < p.toks.len() && &p.toks[look].upper == &"TABLE" {
+            result = storage_parse_create_table(conn, &mut p);
+        } else if look < p.toks.len() && &p.toks[look].upper == &"INDEX" {
+            p.at = p.at + 1;
+            if unique {
+                p.at = p.at + 1;
+            }
+            result = storage_parse_create_index(conn, &mut p, unique);
+        } else {
+            result = Result::Err(storage_err_unsupported(&"only CREATE TABLE / CREATE INDEX are supported"));
+        }
+    } else if &head == &"DROP" {
+        result = storage_parse_drop(conn, &mut p);
+    } else if &head == &"ALTER" {
+        result = storage_parse_alter(conn, &mut p);
+    } else if &head == &"BEGIN" {
+        p.at = p.at + 1;
+        storage_eat_word(&mut p, &"TRANSACTION");
+        storage_eat_word(&mut p, &"DEFERRED");
+        storage_eat_word(&mut p, &"IMMEDIATE");
+        storage_eat_word(&mut p, &"EXCLUSIVE");
+        match storage_finish(&p) {
+            Ok(u) => {
+                result = match storage_begin_inner(conn) {
+                    Ok(u2) => Result::Ok(ExecResult { changes: 0, last_rowid: conn.last_rowid }),
+                    Err(e) => Result::Err(e),
+                };
+            },
+            Err(e) => {
+                result = Result::Err(e);
+            },
+        };
+    } else if &head == &"COMMIT" || &head == &"END" {
+        p.at = p.at + 1;
+        storage_eat_word(&mut p, &"TRANSACTION");
+        match storage_finish(&p) {
+            Ok(u) => {
+                result = match storage_commit_inner(conn) {
+                    Ok(u2) => Result::Ok(ExecResult { changes: 0, last_rowid: conn.last_rowid }),
+                    Err(e) => Result::Err(e),
+                };
+            },
+            Err(e) => {
+                result = Result::Err(e);
+            },
+        };
+    } else if &head == &"ROLLBACK" {
+        p.at = p.at + 1;
+        storage_eat_word(&mut p, &"TRANSACTION");
+        if storage_eat_word(&mut p, &"TO") {
+            storage_eat_word(&mut p, &"SAVEPOINT");
+            match storage_parse_ident(&mut p) {
+                Ok(name) => {
+                    match storage_finish(&p) {
+                        Ok(u) => {
+                            result = match rollback_to_savepoint(conn, &name) {
+                                Ok(u2) => Result::Ok(ExecResult { changes: 0, last_rowid: conn.last_rowid }),
+                                Err(e) => Result::Err(e),
+                            };
+                        },
+                        Err(e) => {
+                            result = Result::Err(e);
+                        },
+                    };
+                },
+                Err(e) => {
+                    result = Result::Err(e);
+                },
+            };
+        } else {
+            match storage_finish(&p) {
+                Ok(u) => {
+                    result = match storage_rollback_inner(conn) {
+                        Ok(u2) => Result::Ok(ExecResult { changes: 0, last_rowid: conn.last_rowid }),
+                        Err(e) => Result::Err(e),
+                    };
+                },
+                Err(e) => {
+                    result = Result::Err(e);
+                },
+            };
+        }
+    } else if &head == &"SAVEPOINT" {
+        p.at = p.at + 1;
+        match storage_parse_ident(&mut p) {
+            Ok(name) => {
+                match storage_finish(&p) {
+                    Ok(u) => {
+                        result = match savepoint(conn, &name) {
+                            Ok(u2) => Result::Ok(ExecResult { changes: 0, last_rowid: conn.last_rowid }),
+                            Err(e) => Result::Err(e),
+                        };
+                    },
+                    Err(e) => {
+                        result = Result::Err(e);
+                    },
+                };
+            },
+            Err(e) => {
+                result = Result::Err(e);
+            },
+        };
+    } else if &head == &"RELEASE" {
+        p.at = p.at + 1;
+        storage_eat_word(&mut p, &"SAVEPOINT");
+        match storage_parse_ident(&mut p) {
+            Ok(name) => {
+                match storage_finish(&p) {
+                    Ok(u) => {
+                        result = match release_savepoint(conn, &name) {
+                            Ok(u2) => Result::Ok(ExecResult { changes: 0, last_rowid: conn.last_rowid }),
+                            Err(e) => Result::Err(e),
+                        };
+                    },
+                    Err(e) => {
+                        result = Result::Err(e);
+                    },
+                };
+            },
+            Err(e) => {
+                result = Result::Err(e);
+            },
+        };
+    } else if &head == &"VACUUM" {
+        p.at = p.at + 1;
+        match storage_finish(&p) {
+            Ok(u) => {
+                if &conn.driver == &"sqlite" {
+                    if sqlitew_vacuum(&mut conn.sqlite) {
+                        result = Result::Ok(ExecResult { changes: 0, last_rowid: conn.last_rowid });
+                    } else {
+                        result = Result::Err(storage_classify(&conn.sqlite.error));
+                    }
+                } else if &conn.driver == &"yevdb" {
+                    result = match storage_mem_persist(conn) {
+                        Ok(u2) => Result::Ok(ExecResult { changes: 0, last_rowid: conn.last_rowid }),
+                        Err(e) => Result::Err(e),
+                    };
+                } else {
+                    result = Result::Ok(ExecResult { changes: 0, last_rowid: conn.last_rowid });
+                }
+            },
+            Err(e) => {
+                result = Result::Err(e);
+            },
+        };
+    } else if &head == &"PRAGMA" {
+        result = storage_parse_pragma_execute(conn, &mut p);
+    } else if &head == &"SELECT" {
+        result = Result::Err(storage_err_unsupported(&"execute() does not run SELECT; use query()"));
+    } else {
+        result = Result::Err(storage_err_unsupported(&("unsupported statement: " + head)));
+    }
+    match result {
+        Ok(r) => {
+            conn.last_changes = r.changes;
+            conn.last_rowid = r.last_rowid;
+            // Memory drivers persist after each autocommit
+            // statement (DDL/DML already did; this covers
+            // the rest uniformly).
+            if &conn.driver == &"yevdb" && !conn.in_transaction {
+                match storage_mem_persist(conn) {
+                    Ok(u) => {},
+                    Err(e) => {
+                        return Result::Err(e);
+                    },
+                };
+            }
+            return Result::Ok(r);
+        },
+        Err(e) => {
+            storage_note_failure(conn);
+            return Result::Err(e);
+        },
+    };
+}
+
+fn storage_parse_pragma_query(conn: &mut Connection, p: &mut SqlParser) -> Result<List<Row>, StorageError> {
+    match storage_expect_word(p, &"PRAGMA") {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    let name = match storage_parse_ident(p) {
+        Ok(v) => v,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    let lower = sec_lower(&name);
+    match storage_finish(p) {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    var value = value_null();
+    if &lower == &"user_version" {
+        value = value_int(storage_user_version(conn));
+    } else if &lower == &"application_id" {
+        if &conn.driver == &"sqlite" {
+            value = value_int(sqlitew_application_id(&conn.sqlite));
+        } else {
+            value = value_int(0);
+        }
+    } else if &lower == &"journal_mode" {
+        if &conn.driver == &"sqlite" {
+            value = value_text(&sqlitew_journal_mode(&conn.sqlite));
+        } else {
+            value = value_text(&conn.driver);
+        }
+    } else if &lower == &"foreign_keys" {
+        if &conn.driver == &"sqlite" {
+            value = value_int(if sqlitew_foreign_keys(&conn.sqlite) {
+                1
+            } else {
+                0
+            });
+        } else {
+            value = value_int(0);
+        }
+    } else if &lower == &"page_count" {
+        if &conn.driver == &"sqlite" {
+            value = value_int(sqlitew_page_count(&conn.sqlite));
+        } else {
+            value = value_int(0);
+        }
+    } else if &lower == &"freelist_count" {
+        if &conn.driver == &"sqlite" {
+            value = value_int(sqlitew_freelist_count(&conn.sqlite));
+        } else {
+            value = value_int(0);
+        }
+    } else if &lower == &"page_size" {
+        if &conn.driver == &"sqlite" {
+            value = value_int(conn.sqlite.page_size);
+        } else {
+            value = value_int(0);
+        }
+    } else if &lower == &"integrity_check" {
+        value = value_text(&storage_integrity_check(conn));
+    } else {
+        return Result::Err(storage_err_unsupported(&("unsupported PRAGMA: " + name)));
+    }
+    var columns: List<String> = [lower];
+    var values: List<StorageValue> = [value];
+    var rows: List<Row> = [Row { columns: columns, values: values }];
+    return Result::Ok(rows);
+}
+
+fn storage_parse_pragma_execute(conn: &mut Connection, p: &mut SqlParser) -> Result<ExecResult, StorageError> {
+    match storage_expect_word(p, &"PRAGMA") {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    let name = match storage_parse_ident(p) {
+        Ok(v) => v,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    let lower = sec_lower(&name);
+    if &storage_peek_kind(p) != &"op" || &storage_peek_text(p) != &"=" {
+        return Result::Err(storage_err_unsupported(&"use query() to read a PRAGMA"));
+    }
+    p.at = p.at + 1;
+    let value = match storage_parse_value(p) {
+        Ok(v) => v,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    match storage_finish(p) {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    if &lower == &"user_version" {
+        match value_as_int(&value) {
+            Some(n) => {
+                match storage_set_user_version(conn, n) {
+                    Ok(u) => {},
+                    Err(e) => {
+                        return Result::Err(e);
+                    },
+                };
+            },
+            None => {
+                return Result::Err(storage_err_sql(&"user_version needs an integer"));
+            },
+        };
+    } else if &lower == &"application_id" {
+        match value_as_int(&value) {
+            Some(n) => {
+                if &conn.driver == &"sqlite" {
+                    if !sqlitew_set_application_id(&mut conn.sqlite, n) {
+                        return Result::Err(storage_classify(&conn.sqlite.error));
+                    }
+                }
+            },
+            None => {
+                return Result::Err(storage_err_sql(&"application_id needs an integer"));
+            },
+        };
+    } else if &lower == &"journal_mode" {
+        match value_as_text(&value) {
+            Some(mode) => {
+                if &conn.driver == &"sqlite" {
+                    if !sqlitew_set_journal_mode(&mut conn.sqlite, &mode) {
+                        return Result::Err(storage_classify(&conn.sqlite.error));
+                    }
+                } else {
+                    return Result::Err(storage_err_unsupported(&"journal_mode needs the sqlite driver"));
+                }
+            },
+            None => {
+                return Result::Err(storage_err_sql(&"journal_mode needs text"));
+            },
+        };
+    } else if &lower == &"foreign_keys" {
+        match value_as_int(&value) {
+            Some(n) => {
+                if &conn.driver == &"sqlite" {
+                    sqlitew_set_foreign_keys(&mut conn.sqlite, n != 0);
+                } else if n != 0 {
+                    return Result::Err(storage_err_unsupported(&"foreign_keys needs the sqlite driver"));
+                }
+            },
+            None => {
+                return Result::Err(storage_err_sql(&"foreign_keys needs an integer"));
+            },
+        };
+    } else {
+        return Result::Err(storage_err_unsupported(&("unsupported PRAGMA: " + name)));
+    }
+    return Result::Ok(ExecResult { changes: 0, last_rowid: conn.last_rowid });
+}
+
+fn storage_user_version(conn: &Connection) -> Int {
+    if &conn.driver == &"sqlite" {
+        return sqlitew_user_version(&conn.sqlite);
+    }
+    return conn.mem_version;
+}
+
+fn storage_set_user_version(conn: &mut Connection, n: Int) -> Result<(), StorageError> {
+    if &conn.driver == &"sqlite" {
+        if !sqlitew_set_user_version(&mut conn.sqlite, n) {
+            return Result::Err(storage_classify(&conn.sqlite.error));
+        }
+        return Result::Ok(());
+    }
+    conn.mem_version = n;
+    return storage_mem_autopersist(conn);
+}
+
+fn storage_integrity_check(conn: &mut Connection) -> String {
+    // Scan every table through the driver; a corrupt file
+    // surfaces as a fetch error naming the table. This is
+    // not SQLite's full PRAGMA integrity_check (index
+    // cross-checks); it is the structural scan this layer
+    // can honestly claim.
+    let names = storage_table_names(conn);
+    var i = 0;
+    while i < names.len() {
+        match storage_fetch_table(conn, &names[i]) {
+            Ok(d) => {},
+            Err(e) => {
+                return "error in table " + names[i] + ": " + storage_error_message(&e);
+            },
+        };
+        i = i + 1;
+    }
+    return "ok";
+}
+
+// ---- migrations ----
+
+struct Migration {
+    version: Int,
+    name: String,
+    statements: List<String>,
+}
+
+fn migration_new(version: Int, name: &String, statements: List<String>) -> Migration {
+    return Migration { version: version, name: name.slice(0, name.len()), statements: statements };
+}
+
+fn storage_migration_checksum(m: &Migration) -> String {
+    var h = 2166136261;
+    var text = to_string(m.version) + ":" + m.name;
+    var i = 0;
+    while i < m.statements.len() {
+        text += "\n" + m.statements[i];
+        i = i + 1;
+    }
+    i = 0;
+    while i < text.len() {
+        h = (h ^ text.byte_at(i)) * 16777619 & 2147483647;
+        i = i + 1;
+    }
+    return to_string(h);
+}
+
+fn storage_ensure_migrations_table(conn: &mut Connection) -> Result<(), StorageError> {
+    var no_params: List<StorageValue> = [];
+    match execute(conn, &"CREATE TABLE IF NOT EXISTS __yev_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at INTEGER NOT NULL)", &no_params) {
+        Ok(r) => {
+            return Result::Ok(());
+        },
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+}
+
+// migrate(conn, migrations, version): apply every pending
+// migration up to `version` (0 = latest), one transaction
+// per migration, recording version+checksum and setting
+// user_version inside the same transaction. Returns the
+// resulting schema version. Downgrades, duplicate or
+// unsorted versions, a target that does not exist, and
+// checksum drift in already-applied history are refused
+// by name; a failing migration rolls back whole and
+// earlier migrations stay applied (each was its own
+// transaction), exactly like Room/SQLDelight migrators.
+fn migrate(conn: &mut Connection, migrations: &List<Migration>, target: Int) -> Result<Int, StorageError> {
+    match storage_check_open(conn) {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    if conn.in_transaction {
+        return Result::Err(StorageError::MigrationError("cannot migrate inside a transaction"));
+    }
+    var i = 0;
+    while i < migrations.len() {
+        if migrations[i].version <= 0 {
+            return Result::Err(StorageError::MigrationError("migration versions must be positive"));
+        }
+        if i > 0 && migrations[i].version <= migrations[i - 1].version {
+            return Result::Err(StorageError::MigrationError("migrations must be sorted by unique version"));
+        }
+        i = i + 1;
+    }
+    var goal = target;
+    if goal == 0 && migrations.len() > 0 {
+        goal = migrations[migrations.len() - 1].version;
+    }
+    if target != 0 {
+        var exists = false;
+        i = 0;
+        while i < migrations.len() {
+            if migrations[i].version == target {
+                exists = true;
+            }
+            i = i + 1;
+        }
+        if !exists {
+            return Result::Err(StorageError::MigrationError("no migration with version " + to_string(target)));
+        }
+    }
+    match storage_ensure_migrations_table(conn) {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    var no_params: List<StorageValue> = [];
+    let applied = match query(conn, &"SELECT version, checksum FROM __yev_migrations ORDER BY version ASC", &no_params) {
+        Ok(rows) => rows,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    var current = 0;
+    i = 0;
+    while i < applied.len() {
+        let version = match row_get_int(&applied[i], &"version") {
+            Some(v) => v,
+            None => 0,
+        };
+        if version > current {
+            current = version;
+        }
+        // Checksum drift check for known versions.
+        var k = 0;
+        while k < migrations.len() {
+            if migrations[k].version == version {
+                let stored = match row_get_text(&applied[i], &"checksum") {
+                    Some(v) => v,
+                    None => "",
+                };
+                if &stored != &storage_migration_checksum(&migrations[k]) {
+                    return Result::Err(StorageError::MigrationError("migration " + to_string(version) + " changed after it was applied"));
+                }
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    if storage_user_version(conn) > current && applied.len() > 0 {
+        return Result::Err(StorageError::MigrationError("user_version is ahead of migration history"));
+    }
+    if goal < current {
+        return Result::Err(StorageError::MigrationError("downgrade from " + to_string(current) + " to " + to_string(goal) + " is not supported"));
+    }
+    i = 0;
+    while i < migrations.len() {
+        let m = &migrations[i];
+        if m.version > current && m.version <= goal {
+            match storage_begin_inner(conn) {
+                Ok(u) => {},
+                Err(e) => {
+                    return Result::Err(e);
+                },
+            };
+            var fail_message = "";
+            var s = 0;
+            while s < m.statements.len() && fail_message.len() == 0 {
+                match execute(conn, &m.statements[s], &no_params) {
+                    Ok(r) => {},
+                    Err(e) => {
+                        fail_message = storage_error_message(&e);
+                    },
+                };
+                s = s + 1;
+            }
+            if fail_message.len() == 0 {
+                var params: List<StorageValue> = [value_int(m.version), value_text(&m.name), value_text(&storage_migration_checksum(m)), value_int(time_ms())];
+                match execute(conn, &"INSERT INTO __yev_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)", &params) {
+                    Ok(r) => {},
+                    Err(e) => {
+                        fail_message = storage_error_message(&e);
+                    },
+                };
+            }
+            if fail_message.len() == 0 {
+                match storage_set_user_version(conn, m.version) {
+                    Ok(u) => {},
+                    Err(e) => {
+                        fail_message = storage_error_message(&e);
+                    },
+                };
+            }
+            if fail_message.len() == 0 {
+                match storage_commit_inner(conn) {
+                    Ok(u) => {
+                        current = m.version;
+                    },
+                    Err(e) => {
+                        return Result::Err(StorageError::MigrationError("migration " + to_string(m.version) + " commit failed: " + storage_error_message(&e)));
+                    },
+                };
+            } else {
+                storage_rollback_inner(conn);
+                return Result::Err(StorageError::MigrationError("migration " + to_string(m.version) + " (" + m.name + ") failed and was rolled back: " + fail_message));
+            }
+        }
+        i = i + 1;
+    }
+    return Result::Ok(current);
+}
+
+fn storage_schema_version(conn: &mut Connection) -> Result<Int, StorageError> {
+    return Result::Ok(storage_user_version(conn));
+}
+
+// ---- size monitoring / policy / backup ----
+
+struct StorageStats {
+    driver: String,
+    path: String,
+    file_bytes: Int,
+    page_size: Int,
+    page_count: Int,
+    freelist_pages: Int,
+    table_count: Int,
+    total_rows: Int,
+    user_version: Int,
+}
+
+fn storage_stats(conn: &mut Connection) -> StorageStats {
+    var stats = StorageStats { driver: conn.driver.slice(0, conn.driver.len()), path: conn.path.slice(0, conn.path.len()), file_bytes: 0, page_size: 0, page_count: 0, freelist_pages: 0, table_count: 0, total_rows: 0, user_version: storage_user_version(conn) };
+    if &conn.driver == &"sqlite" {
+        stats.page_size = conn.sqlite.page_size;
+        stats.page_count = sqlitew_page_count(&conn.sqlite);
+        stats.freelist_pages = sqlitew_freelist_count(&conn.sqlite);
+        stats.file_bytes = stats.page_size * stats.page_count;
+    } else {
+        stats.file_bytes = db_serialized_bytes(&conn.mem);
+    }
+    let names = storage_table_names(conn);
+    stats.table_count = names.len();
+    var i = 0;
+    while i < names.len() {
+        if &conn.driver == &"sqlite" {
+            let n = sqlitew_count(&mut conn.sqlite, &names[i]);
+            if n > 0 {
+                stats.total_rows = stats.total_rows + n;
+            }
+        } else {
+            let n = db_row_count(&conn.mem, &names[i]);
+            if n > 0 {
+                stats.total_rows = stats.total_rows + n;
+            }
+        }
+        i = i + 1;
+    }
+    return stats;
+}
+
+// Mobile 7.1: the developer defines encryption, backup and
+// retention policy. This is that policy value plus its
+// enforcement points (migrate_with_policy, backup paths,
+// size checks, kv/cache purge for retention).
+struct StoragePolicy {
+    require_encryption: Bool,
+    backup_before_migrate: Bool,
+    retention_ms: Int,
+    max_size_bytes: Int,
+}
+
+fn storage_policy_default() -> StoragePolicy {
+    return StoragePolicy { require_encryption: false, backup_before_migrate: true, retention_ms: 0, max_size_bytes: 0 };
+}
+
+fn storage_policy_validate(policy: &StoragePolicy) -> Result<(), StorageError> {
+    if policy.retention_ms < 0 {
+        return Result::Err(StorageError::InvalidConfig("retention_ms must not be negative"));
+    }
+    if policy.max_size_bytes < 0 {
+        return Result::Err(StorageError::InvalidConfig("max_size_bytes must not be negative"));
+    }
+    return Result::Ok(());
+}
+
+fn storage_check_size(conn: &mut Connection, policy: &StoragePolicy) -> Result<(), StorageError> {
+    match storage_policy_validate(policy) {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    if policy.max_size_bytes > 0 {
+        let stats = storage_stats(conn);
+        if stats.file_bytes > policy.max_size_bytes {
+            return Result::Err(StorageError::Io("database size " + to_string(stats.file_bytes) + " exceeds policy max " + to_string(policy.max_size_bytes)));
+        }
+    }
+    return Result::Ok(());
+}
+
+// Crash-atomic backup copy. sqlite: WAL is checkpointed
+// first so the copy is the whole database; the copy
+// itself is temp + fsync + rename + directory fsync.
+// memory/yevdb: a snapshot file in db.yev format.
+fn storage_backup(conn: &mut Connection, dest: &String) -> Result<(), StorageError> {
+    match storage_check_open(conn) {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    if conn.in_transaction {
+        return Result::Err(storage_err_sql(&"cannot back up inside a transaction"));
+    }
+    if &conn.driver == &"sqlite" {
+        if &sqlitew_journal_mode(&conn.sqlite) == &"wal" {
+            let frames = sqlitew_wal_checkpoint(&mut conn.sqlite);
+            if frames < 0 {
+                return Result::Err(storage_classify(&conn.sqlite.error));
+            }
+        }
+        var content = "";
+        match read_file(&conn.path) {
+            Ok(data) => {
+                content = data;
+            },
+            Err(e) => {
+                return Result::Err(StorageError::Io(e));
+            },
+        };
+        if kv_atomic_replace(dest, &content) {
+            return Result::Ok(());
+        }
+        return Result::Err(StorageError::Io("cannot write backup: " + dest));
+    }
+    storage_mem_sync_meta(conn);
+    if db_save(&conn.mem, dest) {
+        return Result::Ok(());
+    }
+    return Result::Err(StorageError::Io("cannot write backup: " + dest));
+}
+
+// Encrypted backup: "YEVENC1\n" + 12-byte random nonce +
+// ChaCha20-Poly1305 ciphertext||tag of the backup bytes,
+// AAD = the magic. Key is caller-supplied 32 bytes; a
+// wrong key or tampered file fails authentication and
+// nothing is written.
+fn storage_backup_encrypted(conn: &mut Connection, dest: &String, key: &List<Int>) -> Result<(), StorageError> {
+    if key.len() != 32 || !crypto_bytes_valid(key) {
+        return Result::Err(StorageError::InvalidConfig("encryption key must be 32 bytes"));
+    }
+    let plain_path = dest.slice(0, dest.len()) + ".plain-tmp";
+    match storage_backup(conn, &plain_path) {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    var plain = "";
+    match read_file(&plain_path) {
+        Ok(data) => {
+            plain = data;
+        },
+        Err(e) => {
+            remove_file(&plain_path);
+            return Result::Err(StorageError::Io(e));
+        },
+    };
+    remove_file(&plain_path);
+    let nonce = match crypto_os_random(12) {
+        Some(n) => n,
+        None => {
+            return Result::Err(StorageError::Io("no OS randomness for nonce"));
+        },
+    };
+    let aad = crypto_bytes_of(&"YEVENC1\n");
+    let sealed = match chacha20_poly1305_encrypt(key, &nonce, &crypto_bytes_of(&plain), &aad) {
+        Some(v) => v,
+        None => {
+            return Result::Err(StorageError::Io("encryption failed"));
+        },
+    };
+    let out = "YEVENC1\n" + crypto_string_of(&nonce) + crypto_string_of(&sealed);
+    if kv_atomic_replace(dest, &out) {
+        return Result::Ok(());
+    }
+    return Result::Err(StorageError::Io("cannot write encrypted backup: " + dest));
+}
+
+fn storage_restore_encrypted(src: &String, dest: &String, key: &List<Int>) -> Result<(), StorageError> {
+    if key.len() != 32 || !crypto_bytes_valid(key) {
+        return Result::Err(StorageError::InvalidConfig("encryption key must be 32 bytes"));
+    }
+    var content = "";
+    match read_file(src) {
+        Ok(data) => {
+            content = data;
+        },
+        Err(e) => {
+            return Result::Err(StorageError::Io(e));
+        },
+    };
+    if content.len() < 8 + 12 + 16 || &content.slice(0, 8) != &"YEVENC1\n" {
+        return Result::Err(StorageError::Io("not a YEVENC1 encrypted backup"));
+    }
+    let nonce = crypto_bytes_of(&content.slice(8, 20));
+    let sealed = crypto_bytes_of(&content.slice(20, content.len()));
+    let aad = crypto_bytes_of(&"YEVENC1\n");
+    let plain = match chacha20_poly1305_decrypt(key, &nonce, &sealed, &aad) {
+        Some(v) => v,
+        None => {
+            return Result::Err(StorageError::Io("encrypted backup authentication failed (wrong key or tampered file)"));
+        },
+    };
+    if kv_atomic_replace(dest, &crypto_string_of(&plain)) {
+        return Result::Ok(());
+    }
+    return Result::Err(StorageError::Io("cannot write restored backup: " + dest));
+}
+
+// Migrate under a policy: optional pre-migration backup
+// (encrypted when the policy requires encryption, which
+// then demands a key), then migrate(), then size check.
+fn migrate_with_policy(conn: &mut Connection, migrations: &List<Migration>, target: Int, policy: &StoragePolicy, backup_path: &String, key: &List<Int>) -> Result<Int, StorageError> {
+    match storage_policy_validate(policy) {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    if policy.backup_before_migrate {
+        if backup_path.len() == 0 {
+            return Result::Err(StorageError::InvalidConfig("policy requires a backup path"));
+        }
+        if policy.require_encryption {
+            match storage_backup_encrypted(conn, backup_path, key) {
+                Ok(u) => {},
+                Err(e) => {
+                    return Result::Err(e);
+                },
+            };
+        } else {
+            match storage_backup(conn, backup_path) {
+                Ok(u) => {},
+                Err(e) => {
+                    return Result::Err(e);
+                },
+            };
+        }
+    } else if policy.require_encryption {
+        return Result::Err(StorageError::InvalidConfig("require_encryption needs backup_before_migrate in this layer"));
+    }
+    let version = match migrate(conn, migrations, target) {
+        Ok(v) => v,
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    match storage_check_size(conn, policy) {
+        Ok(u) => {},
+        Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    return Result::Ok(version);
+}
+
+// ---- KeyValueStore / preferences ----
+
+struct KeyValueStore {
+    path: String,
+}
+
+fn key_value_store(path: &String) -> KeyValueStore {
+    return KeyValueStore { path: path.slice(0, path.len()) };
+}
+
+fn preferences_get(store: &KeyValueStore, key: &String) -> Option<String> {
+    return kv_get_at(&store.path, key, time_ms());
+}
+
+fn preferences_set(store: &KeyValueStore, key: &String, value: &String) -> Bool {
+    return kv_put(&store.path, key, value);
+}
+
+fn preferences_delete(store: &KeyValueStore, key: &String) -> Bool {
+    return kv_delete(&store.path, key);
+}
+
+fn preferences_has(store: &KeyValueStore, key: &String) -> Bool {
+    return kv_has_at(&store.path, key, time_ms());
+}
+
+fn preferences_keys(store: &KeyValueStore) -> List<String> {
+    return kv_keys_at(&store.path, time_ms());
+}
+
+fn preferences_get_int(store: &KeyValueStore, key: &String) -> Option<Int> {
+    match preferences_get(store, key) {
+        Some(v) => {
+            return kv_parse_int_checked(&v);
+        },
+        None => {
+            return Option::None;
+        },
+    };
+}
+
+fn preferences_set_int(store: &KeyValueStore, key: &String, value: Int) -> Bool {
+    return kv_put_int(&store.path, key, value);
+}
+
+fn preferences_get_bool(store: &KeyValueStore, key: &String) -> Option<Bool> {
+    match preferences_get(store, key) {
+        Some(v) => {
+            if &v == &"true" {
+                return Option::Some(true);
+            }
+            if &v == &"false" {
+                return Option::Some(false);
+            }
+            return Option::None;
+        },
+        None => {
+            return Option::None;
+        },
+    };
+}
+
+fn preferences_set_bool(store: &KeyValueStore, key: &String, value: Bool) -> Bool {
+    return kv_put_bool(&store.path, key, value);
+}
+
+fn preferences_set_ttl(store: &KeyValueStore, key: &String, value: &String, ttl_ms: Int) -> Bool {
+    return kv_put_ttl(&store.path, key, value, ttl_ms, time_ms());
+}
+
+fn preferences_purge_expired(store: &KeyValueStore) -> Int {
+    return kv_purge_expired(&store.path, time_ms());
+}
+
+// ---- Cache ----
+
+struct Cache {
+    inner: KvCache,
+}
+
+fn cache_new(capacity: Int) -> Cache {
+    return Cache { inner: kv_cache_new(capacity) };
+}
+
+fn cache_get(cache: &mut Cache, key: &String) -> Option<String> {
+    return kv_cache_get(&mut cache.inner, key, time_ms());
+}
+
+fn cache_set(cache: &mut Cache, key: &String, value: &String, ttl_ms: Int) -> Unit {
+    kv_cache_set(&mut cache.inner, key, value, ttl_ms, time_ms());
+}
+
+fn cache_delete(cache: &mut Cache, key: &String) -> Bool {
+    return kv_cache_delete(&mut cache.inner, key);
+}
+
+fn cache_clear(cache: &mut Cache) -> Unit {
+    kv_cache_clear(&mut cache.inner);
+}
+
+fn cache_len(cache: &Cache) -> Int {
+    return kv_cache_len(&cache.inner, time_ms());
+}
+
+fn cache_stats(cache: &Cache) -> KvCacheStats {
+    return kv_cache_stats(&cache.inner, time_ms());
+}
+
+// ---- SecureStore ----
+
+// Policy vault over std/secure_storage.yev. The platform
+// adapter reports unlock verdicts (biometric/PIN checked
+// by the OS) and owns keystore persistence; this layer
+// enforces lock state, expiry, integrity tags, access
+// policy validity and redaction. Secrets are never
+// written to logs or plain files by this API.
+struct StorageSecureStore {
+    vault: SecVault,
+}
+
+fn storage_secure_store_new(salt: &String) -> StorageSecureStore {
+    return StorageSecureStore { vault: sec_vault_new(salt) };
+}
+
+fn storage_secure_store_unlock(store: &mut StorageSecureStore, verified: Bool) -> Bool {
+    return sec_unlock(&mut store.vault, verified, time_ms() / 1000) == SEC_OK;
+}
+
+fn storage_secure_store_lock(store: &mut StorageSecureStore) -> Unit {
+    sec_lock(&mut store.vault);
+}
+
+fn storage_secure_store_is_unlocked(store: &StorageSecureStore) -> Bool {
+    return sec_is_unlocked(&store.vault, time_ms() / 1000);
+}
+
+// SecureStore.set(key, value, policy) from the mobile
+// document. expires_at_ms 0 = no expiry.
+fn storage_secure_store_set(store: &mut StorageSecureStore, key: &String, value: &String, policy: &SecAccessPolicy, expires_at_ms: Int) -> Result<(), StorageError> {
+    if !sec_policy_valid(policy) {
+        return Result::Err(StorageError::InvalidConfig(sec_policy_error(policy)));
+    }
+    let expires_s = if expires_at_ms > 0 {
+        expires_at_ms / 1000
+    } else {
+        0
+    };
+    let code = sec_secret_put(&mut store.vault, key, value, time_ms() / 1000, expires_s);
+    if code == SEC_OK {
+        return Result::Ok(());
+    }
+    return Result::Err(StorageError::Io(sec_error_name(code)));
+}
+
+fn storage_secure_store_get(store: &mut StorageSecureStore, key: &String) -> Result<String, StorageError> {
+    let result = sec_secret_get(&mut store.vault, key, time_ms() / 1000);
+    if result.ok {
+        return Result::Ok(result.value.slice(0, result.value.len()));
+    }
+    return Result::Err(StorageError::Io(sec_error_name(result.error)));
+}
+
+fn storage_secure_store_delete(store: &mut StorageSecureStore, key: &String) -> Bool {
+    return sec_secret_delete(&mut store.vault, key, time_ms() / 1000) == SEC_OK;
+}
+
+fn storage_secure_store_names(store: &mut StorageSecureStore) -> List<String> {
+    return sec_secret_names(&mut store.vault, time_ms() / 1000);
+}

@@ -1755,3 +1755,40 @@ fn ui_pool_assign(pool: &mut UiRecyclePool, first: Int,
     }
     return rebinds;
 }
+
+// --- Closure pass additions (yev.ui 20.12) ---
+// The catalog surface lives in std/mobile_ui.yev (mui_*); this
+// retained desktop-style surface gains the same lifecycle events,
+// high-contrast theme, and dirty-rectangle rendering accounting so
+// both surfaces honour 19.4/19.5.
+const UI_EVENT_APPEAR: Int = 8;
+const UI_EVENT_DISAPPEAR: Int = 9;
+const UI_EVENT_BLUR: Int = 10;
+const UI_EVENT_SUBMIT: Int = 11;
+const UI_EVENT_LONG_PRESS: Int = 12;
+fn ui_theme_high_contrast(app: &mut UiApp) -> Unit {
+    app.theme_bg = GFX_WHITE;
+    app.theme_panel = GFX_WHITE;
+    app.theme_fg = GFX_BLACK;
+    app.theme_accent = gfx_rgb(0, 0, 204);
+    app.theme_border = GFX_BLACK;
+    app.theme_button = gfx_rgb(255, 255, 0);
+    app.theme_field = GFX_WHITE;
+}
+fn ui_appear(app: &mut UiApp, id: Int) -> Unit {
+    ui_set_visible(app, id, true);
+    ui_emit(app, UI_EVENT_APPEAR, id, 0, 0, 0, 0);
+}
+fn ui_disappear(app: &mut UiApp, id: Int) -> Unit {
+    ui_emit(app, UI_EVENT_DISAPPEAR, id, 0, 0, 0, 0);
+    ui_set_visible(app, id, false);
+}
+// Render and report the dirty rectangle versus the previous frame
+// canvas (what a window presenter would blit). Returns the rect as
+// (x, y, w, h); the caller keeps `previous` updated with a clone.
+fn ui_render_dirty(app: &UiApp, canvas: &mut GfxCanvas,
+                   previous: &GfxCanvas) -> (Int, Int, Int, Int) {
+    ui_render(app, canvas);
+    let rect = gfx_canvas_diff_rect(previous, canvas);
+    return (rect.x, rect.y, rect.w, rect.h);
+}

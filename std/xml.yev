@@ -1359,3 +1359,317 @@ fn xml_pretty_at(node: &XmlNode, depth: Int) -> String {
 fn xml_serialize_pretty(node: &XmlNode) -> String {
     return xml_pretty_at(node, 0) + "\n";
 }
+
+// ---------- closure stage 9: namespaces and XPath subset ----------
+// Namespace resolution follows XML Namespaces 1.0: xmlns and
+// xmlns:prefix declarations scope over the element and its
+// descendants, inner declarations shadow outer ones, and an
+// unprefixed element uses the default namespace while an
+// unprefixed attribute is in no namespace. Expanded names use
+// the ElementTree "{uri}local" spelling.
+struct XmlNamespace {
+    prefix: String,
+    uri: String
+}
+fn xml_scope_lookup(scope: &List<XmlNamespace>,
+        prefix: &String) -> Option<String> {
+    var i = scope.len() - 1;
+    while i >= 0 {
+        if scope[i].prefix == prefix {
+            return Option::Some(
+                scope[i].uri.slice(0, scope[i].uri.len()));
+        }
+        i = i - 1;
+    }
+    return Option::None;
+}
+fn xml_scope_extend(scope: &List<XmlNamespace>,
+        node: &XmlNode) -> List<XmlNamespace> {
+    var out: List<XmlNamespace> = [];
+    var i = 0;
+    while i < scope.len() {
+        out.push(XmlNamespace {
+            prefix: scope[i].prefix.slice(0, scope[i].prefix.len()),
+            uri: scope[i].uri.slice(0, scope[i].uri.len())
+        });
+        i = i + 1;
+    }
+    i = 0;
+    while i < node.attr_keys.len() {
+        let key = node.attr_keys[i].slice(0, node.attr_keys[i].len());
+        if key == "xmlns" {
+            out.push(XmlNamespace {
+                prefix: "",
+                uri: node.attr_values[i].slice(
+                    0, node.attr_values[i].len())
+            });
+        } else if key.len() > 6 && key.slice(0, 6) == "xmlns:" {
+            out.push(XmlNamespace {
+                prefix: key.slice(6, key.len()),
+                uri: node.attr_values[i].slice(
+                    0, node.attr_values[i].len())
+            });
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn xml_split_qname(name: &String) -> List<String> {
+    var i = 0;
+    while i < name.len() {
+        if name.byte_at(i) == 58 {
+            return [name.slice(0, i), name.slice(i + 1, name.len())];
+        }
+        i = i + 1;
+    }
+    return ["", name.slice(0, name.len())];
+}
+// Expanded "{uri}local" name of an element given the namespace
+// declarations in scope from its ancestors (the element's own
+// declarations are added here). None when a prefix is unbound.
+fn xml_expanded_name(node: &XmlNode,
+        inherited: &List<XmlNamespace>) -> Option<String> {
+    if node.kind != XML_ELEMENT {
+        return Option::None;
+    }
+    let scope = xml_scope_extend(inherited, node);
+    let parts = xml_split_qname(&node.name);
+    if parts[0].len() == 0 {
+        match xml_scope_lookup(&scope, &"") {
+            Some(uri) => {
+                if uri.len() == 0 {
+                    return Option::Some(parts[1].slice(
+                        0, parts[1].len()));
+                }
+                return Option::Some(
+                    &(&"{" + &uri) + &(&"}" + &parts[1]));
+            },
+            None => {
+                return Option::Some(parts[1].slice(0, parts[1].len()));
+            }
+        };
+    }
+    match xml_scope_lookup(&scope, &parts[0]) {
+        Some(uri) => {
+            if uri.len() == 0 {
+                return Option::None;
+            }
+            return Option::Some(&(&"{" + &uri) + &(&"}" + &parts[1]));
+        },
+        None => { return Option::None; }
+    };
+}
+fn xml_find_expanded_into(node: &XmlNode, uri: &String,
+        local: &String, scope: &List<XmlNamespace>,
+        out: &mut List<XmlNode>) -> Unit {
+    if node.kind != XML_ELEMENT {
+        return;
+    }
+    let want = &(&"{" + uri) + &(&"}" + local);
+    match xml_expanded_name(node, scope) {
+        Some(expanded) => {
+            if expanded == want {
+                out.push(xml_clone(node));
+            }
+        },
+        None => { }
+    };
+    let child_scope = xml_scope_extend(scope, node);
+    var i = 0;
+    while i < node.children.len() {
+        xml_find_expanded_into(&node.children[i], uri, local,
+            &child_scope, out);
+        i = i + 1;
+    }
+}
+fn xml_find_expanded(root: &XmlNode, uri: &String,
+        local: &String) -> List<XmlNode> {
+    var out: List<XmlNode> = [];
+    let empty: List<XmlNamespace> = [];
+    xml_find_expanded_into(root, uri, local, &empty, &mut out);
+    return out;
+}
+// XPath subset: absolute or relative steps separated by "/",
+// "//" for descendant-or-self, "*" wildcard, predicates
+// [@attr='value'] and [n] (1-based among matching siblings).
+// Anything outside the subset returns an empty list.
+fn xml_descendants_into(node: &XmlNode,
+        out: &mut List<XmlNode>) -> Unit {
+    out.push(xml_clone(node));
+    var i = 0;
+    while i < node.children.len() {
+        if node.children[i].kind == XML_ELEMENT {
+            xml_descendants_into(&node.children[i], out);
+        }
+        i = i + 1;
+    }
+}
+fn xml_xpath_step_matches(node: &XmlNode, name: &String) -> Bool {
+    if node.kind != XML_ELEMENT {
+        return false;
+    }
+    return name == "*" || node.name == name;
+}
+fn xml_xpath(root: &XmlNode, expr: &String) -> List<XmlNode> {
+    var current: List<XmlNode> = [xml_clone(root)];
+    var first_step = true;
+    var absolute = expr.len() > 0 && expr.byte_at(0) == 47
+        && !(expr.len() > 1 && expr.byte_at(1) == 47);
+    var i = 0;
+    if expr.len() == 0 {
+        return [];
+    }
+    while i < expr.len() {
+        var descendant = false;
+        if expr.byte_at(i) == 47 {
+            i = i + 1;
+            if i < expr.len() && expr.byte_at(i) == 47 {
+                descendant = true;
+                i = i + 1;
+            }
+        }
+        if i >= expr.len() {
+            return [];
+        }
+        let start = i;
+        while i < expr.len() && expr.byte_at(i) != 47
+            && expr.byte_at(i) != 91 {
+            i = i + 1;
+        }
+        let name = expr.slice(start, i);
+        if name.len() == 0 {
+            return [];
+        }
+        var pred_attr = "";
+        var pred_value = "";
+        var pred_index = 0 - 1;
+        if i < expr.len() && expr.byte_at(i) == 91 {
+            let close = i;
+            var j = i;
+            while j < expr.len() && expr.byte_at(j) != 93 {
+                j = j + 1;
+            }
+            if j >= expr.len() {
+                return [];
+            }
+            let pred = expr.slice(close + 1, j);
+            i = j + 1;
+            if pred.len() > 0 && pred.byte_at(0) == 64 {
+                var eq = 0 - 1;
+                var k = 0;
+                while k < pred.len() {
+                    if pred.byte_at(k) == 61 {
+                        eq = k;
+                    }
+                    k = k + 1;
+                }
+                if eq < 2 || pred.len() < eq + 3 {
+                    return [];
+                }
+                pred_attr = pred.slice(1, eq);
+                let quote = pred.byte_at(eq + 1);
+                if (quote != 39 && quote != 34)
+                    || pred.byte_at(pred.len() - 1) != quote {
+                    return [];
+                }
+                pred_value = pred.slice(eq + 2, pred.len() - 1);
+            } else {
+                var value = 0;
+                var k = 0;
+                if pred.len() == 0 {
+                    return [];
+                }
+                while k < pred.len() {
+                    let b = pred.byte_at(k);
+                    if b < 48 || b > 57 {
+                        return [];
+                    }
+                    value = value * 10 + (b - 48);
+                    k = k + 1;
+                }
+                if value < 1 {
+                    return [];
+                }
+                pred_index = value;
+            }
+        }
+        var next: List<XmlNode> = [];
+        if descendant {
+            var pool: List<XmlNode> = [];
+            var p0 = 0;
+            while p0 < current.len() {
+                xml_descendants_into(&current[p0], &mut pool);
+                p0 = p0 + 1;
+            }
+            var matched_all: List<XmlNode> = [];
+            var q = 0;
+            while q < pool.len() {
+                if xml_xpath_step_matches(&pool[q], &name) {
+                    matched_all.push(xml_clone(&pool[q]));
+                }
+                q = q + 1;
+            }
+            var m0 = 0;
+            while m0 < matched_all.len() {
+                var keep0 = true;
+                if pred_attr.len() > 0 {
+                    match xml_attr(&matched_all[m0], &pred_attr) {
+                        Some(v) => { keep0 = v == pred_value; },
+                        None => { keep0 = false; }
+                    };
+                }
+                if pred_index > 0 && m0 + 1 != pred_index {
+                    keep0 = false;
+                }
+                if keep0 {
+                    next.push(xml_clone(&matched_all[m0]));
+                }
+                m0 = m0 + 1;
+            }
+            current = next;
+            first_step = false;
+        } else {
+        var parents = current;
+        var p = 0;
+        while p < parents.len() {
+            var matched: List<XmlNode> = [];
+            if first_step && absolute {
+                if xml_xpath_step_matches(&parents[p], &name) {
+                    matched.push(xml_clone(&parents[p]));
+                }
+            } else {
+                var c = 0;
+                while c < parents[p].children.len() {
+                    if xml_xpath_step_matches(
+                            &parents[p].children[c], &name) {
+                        matched.push(
+                            xml_clone(&parents[p].children[c]));
+                    }
+                    c = c + 1;
+                }
+            }
+            var m = 0;
+            while m < matched.len() {
+                var keep = true;
+                if pred_attr.len() > 0 {
+                    match xml_attr(&matched[m], &pred_attr) {
+                        Some(v) => { keep = v == pred_value; },
+                        None => { keep = false; }
+                    };
+                }
+                if pred_index > 0 && m + 1 != pred_index {
+                    keep = false;
+                }
+                if keep {
+                    next.push(xml_clone(&matched[m]));
+                }
+                m = m + 1;
+            }
+            p = p + 1;
+        }
+        current = next;
+        first_step = false;
+        }
+    }
+    return current;
+}

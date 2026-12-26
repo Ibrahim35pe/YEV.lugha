@@ -8,6 +8,7 @@
 //!   `YEV_REGISTRY=http://...` and by `yev-studio publish`.
 
 pub mod base64;
+pub mod designer;
 pub mod hash;
 pub mod http;
 pub mod json;

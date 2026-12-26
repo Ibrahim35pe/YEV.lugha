@@ -1,0 +1,1232 @@
+// YEV standard library: yev.test (spec chapter 20.15,
+// testing and observability; ch.23 test kinds; Mobile
+// Extensions 11.1 mandatory test kinds, 11 snapshot/fuzz
+// tools).
+//
+// The catalog surface, pinned to this language (spec ch.20:
+// signatures are preliminary and are pinned here):
+//
+//   test(name, body), suite(name, body),
+//   assertTrue(value), assertFalse(value),
+//   assertEqual(actual, expected), assertThrows(operation),
+//   assertSnapshot(value), propertyTest(generator, body),
+//   fuzz(target), benchmark(name, body),
+//   mock<T>(), fake<T>(), fixture(name, setup)
+//
+// Pinning decisions, stated plainly:
+//   * There is no hidden global test registry. suite(name,
+//     body) creates a TestContext and hands it to body;
+//     test(ctx, name, body) and every assertion take that
+//     context (assertTrue(ctx, value), or ctx.assertTrue(v)).
+//     Assertions record outcomes and never abort the run, so
+//     one failure never hides the rest; a test with no
+//     assertions is a failure, an empty suite is not green,
+//     and skips alone are not green.
+//   * assertThrows(operation) takes an operation returning
+//     Result<T, E> -- "throws" in YEV is a typed Result (the
+//     same pinning as yev.io). A panic is by design
+//     unrecoverable in-process (spec 12.4, exit 101), so
+//     expecting a panic is a runner-level check: a test file
+//     that must panic is run by `yevc test` / the harness
+//     and its exit code and stderr are the assertion. This
+//     unit never pretends to catch a panic.
+//   * assertEqual<T> is for scalar and String values (the
+//     types with value equality); lists and structs use the
+//     typed assertEqualListInt / assertEqualListString /
+//     field-wise assertions, floats use assertNear (NaN is
+//     never equal, including to itself).
+//   * assertSnapshot(ctx, name, value) compares against a
+//     golden file <snapshot_dir>/<name>.snap. A missing
+//     snapshot is a failure, not a silent creation; writing
+//     snapshots requires update mode (ctx.update_snapshots
+//     or YEV_UPDATE_SNAPSHOTS=1), so CI cannot bless its own
+//     output. assertSnapshotNear adds a line-similarity
+//     threshold for outputs with tolerated drift (the text
+//     analogue of the Mobile snapshot diff threshold).
+//   * propertyTest(generator, body) is deterministic: the
+//     suite seed drives generation, a failure reports seed +
+//     case index, and replaying the same seed regenerates
+//     the same inputs. Typed helpers (Int/String/List<Int>)
+//     shrink counterexamples via std/proptest.yev. Passing
+//     N cases is evidence, not proof, and the report says so
+//     by naming the case count and seed.
+//   * fuzz(target) is seeded mutation fuzzing over a corpus
+//     with dictionary tokens, splicing and a minimiser for
+//     the failing input. It has no coverage feedback --
+//     coverage guidance needs compiler instrumentation,
+//     which is tooling (ch.23), not this library; the result
+//     never claims coverage it did not measure.
+//   * benchmark(name, body) warms up, calibrates batch size
+//     against the monotonic clock, and reports min/median/
+//     mean/p95/max ns-per-op over samples plus the method
+//     (batching, sample count, checksum of body results so
+//     the work cannot be optimised away silently). The
+//     clock resolution is milliseconds, made honest by
+//     batching each sample to at least ~20ms.
+//   * mock<T>() / fake<T>(): YEV has no runtime interface
+//     generation, so these are typed test doubles, not
+//     generated proxies. Mock<T> is a recording stub with a
+//     queue of stubbed returns and call verification;
+//     Fake<T> is a working in-memory keyed store (the
+//     repository-fake pattern). A trait-shaped double is
+//     written by hand against the trait, using these for
+//     recording and storage.
+//   * fixture(name, setup) builds a fresh value per run and
+//     always runs teardown afterwards (assertions record,
+//     they do not abort, so teardown is not skipped on a
+//     failed assertion; a panic still ends the process).
+//     The shared form sets up once and is closed explicitly.
+//
+// Effect / errors / cost / permissions (ch.20 general rule):
+// assertions and runners are in-memory; snapshots read/write
+// golden files under the process's own permissions;
+// benchmark/fuzz/property run caller code repeatedly, so
+// their cost is the body's cost times the case count, and a
+// body that hangs hangs the suite (per-file timeouts are
+// `yevc test`'s job, YEV_TEST_TIMEOUT_MS). No network, no
+// ambient authority beyond the snapshot directory.
+
+import "core.yev";
+
+import "proptest.yev";
+
+// ---- context and report ----
+
+struct TestContext {
+    suite: TestkitSuite,
+    seed: Int,
+    snapshot_dir: String,
+    update_snapshots: Bool,
+    filter: String,
+    property_cases: Int,
+    tests_run: Int,
+    tests_failed: Int,
+    tests_skipped: Int,
+    test_names: List<String>,
+    current_test: String,
+}
+
+struct TestReport {
+    name: String,
+    passed: Int,
+    failed: Int,
+    skipped: Int,
+    tests_run: Int,
+    tests_failed: Int,
+    tests_skipped: Int,
+    seed: Int,
+    text: String,
+}
+
+impl TestReport {
+    // Green means at least one assertion ran, none failed,
+    // and no test failed. Empty and skip-only are not green.
+    fn is_green(self: &Self) -> Bool {
+        return self.passed > 0 && self.failed == 0 && self.tests_failed == 0;
+    }
+    fn exit_code(self: &Self) -> Int {
+        if self.is_green() {
+            return 0;
+        }
+        return 1;
+    }
+}
+
+fn test_context_new(name: &String, seed: Int) -> TestContext {
+    var update = false;
+    match env(&"YEV_UPDATE_SNAPSHOTS") {
+        Some(v) => {
+            update = v == "1" || v == "true";
+        },
+        None => {
+            update = false;
+        },
+    };
+    var filter = "";
+    match env(&"YEV_TEST_FILTER") {
+        Some(v) => {
+            filter = v.slice(0, v.len());
+        },
+        None => {
+            filter = "";
+        },
+    };
+    return TestContext { suite: testkit_suite_new(name, seed), seed: seed, snapshot_dir: "snapshots", update_snapshots: update, filter: filter, property_cases: 100, tests_run: 0, tests_failed: 0, tests_skipped: 0, test_names: [], current_test: "" };
+}
+
+fn test_contains(haystack: &String, needle: &String) -> Bool {
+    return testkit_contains(haystack, needle);
+}
+
+// Record one assertion outcome under the current test.
+fn test_record(ctx: &mut TestContext, name: &String, ok: Bool, detail: &String) -> Bool {
+    return testkit_record(&mut ctx.suite, name, ok, detail);
+}
+
+// Catalog: suite(name, body). Runs body with a fresh
+// context and returns the report; printing and the process
+// exit code are the caller's (report.exit_code()).
+fn suite(name: &String, body: fn(&mut TestContext) -> Unit) -> TestReport {
+    return suite_seeded(name, 1, body);
+}
+
+fn suite_seeded(name: &String, seed: Int, body: fn(&mut TestContext) -> Unit) -> TestReport {
+    var ctx = test_context_new(name, seed);
+    body(&mut ctx);
+    return test_report(&ctx);
+}
+
+fn test_report(ctx: &TestContext) -> TestReport {
+    var text = testkit_report(&ctx.suite);
+    text += "\n  tests: run=" + to_string(ctx.tests_run) + " failed=" + to_string(ctx.tests_failed) + " skipped=" + to_string(ctx.tests_skipped);
+    return TestReport { name: ctx.suite.name.slice(0, ctx.suite.name.len()), passed: ctx.suite.passed, failed: ctx.suite.failed, skipped: ctx.suite.skipped, tests_run: ctx.tests_run, tests_failed: ctx.tests_failed, tests_skipped: ctx.tests_skipped, seed: ctx.seed, text: text };
+}
+
+// Catalog: test(name, body). One named test inside a suite.
+// Filtered-out tests are skipped and counted; duplicate
+// names and assertion-free bodies are failures.
+fn test(ctx: &mut TestContext, name: &String, body: fn(&mut TestContext) -> Unit) -> Bool {
+    if ctx.filter.len() > 0 && !test_contains(name, &ctx.filter) {
+        ctx.tests_skipped = ctx.tests_skipped + 1;
+        testkit_skip(&mut ctx.suite, name, &"filtered out");
+        return true;
+    }
+    var duplicate = false;
+    var i = 0;
+    while i < ctx.test_names.len() {
+        if ctx.test_names[i] == name {
+            duplicate = true;
+        }
+        i = i + 1;
+    }
+    if duplicate {
+        ctx.tests_run = ctx.tests_run + 1;
+        ctx.tests_failed = ctx.tests_failed + 1;
+        return test_record(ctx, name, false, &"duplicate test name");
+    }
+    ctx.test_names.push(name.slice(0, name.len()));
+    let passed_before = ctx.suite.passed;
+    let failed_before = ctx.suite.failed;
+    let previous = ctx.current_test.slice(0, ctx.current_test.len());
+    ctx.current_test = name.slice(0, name.len());
+    testkit_group(&mut ctx.suite, name);
+    body(ctx);
+    testkit_group(&mut ctx.suite, &"");
+    ctx.current_test = previous;
+    ctx.tests_run = ctx.tests_run + 1;
+    let ran = ctx.suite.passed - passed_before + (ctx.suite.failed - failed_before);
+    if ran == 0 {
+        ctx.tests_failed = ctx.tests_failed + 1;
+        return test_record(ctx, name, false, &"no assertions ran");
+    }
+    if ctx.suite.failed > failed_before {
+        ctx.tests_failed = ctx.tests_failed + 1;
+        return false;
+    }
+    return true;
+}
+
+// Skip a named test with a reason (counted, never green
+// on its own).
+fn test_skip(ctx: &mut TestContext, name: &String, reason: &String) -> Unit {
+    ctx.tests_skipped = ctx.tests_skipped + 1;
+    testkit_skip(&mut ctx.suite, name, reason);
+}
+
+// ---- assertions ----
+
+// Catalog: assertTrue(value) / assertFalse(value), pinned
+// with the context first (or ctx.assertTrue(value)).
+fn assertTrue(ctx: &mut TestContext, value: Bool) -> Bool {
+    return test_record(ctx, &"assertTrue", value, &"expected true");
+}
+
+fn assertFalse(ctx: &mut TestContext, value: Bool) -> Bool {
+    return test_record(ctx, &"assertFalse", !value, &"expected false");
+}
+
+fn assert_true_named(ctx: &mut TestContext, name: &String, value: Bool) -> Bool {
+    return test_record(ctx, name, value, &"expected true");
+}
+
+// Catalog: assertEqual(actual, expected) for scalar/String
+// values. Detail names both sides when they are printable
+// through the typed variants below; the generic form
+// reports the mismatch without inventing a rendering.
+fn assertEqual<T>(ctx: &mut TestContext, actual: &T, expected: &T) -> Bool {
+    return test_record(ctx, &"assertEqual", actual == expected, &"values differ");
+}
+
+fn assertNotEqual<T>(ctx: &mut TestContext, actual: &T, expected: &T) -> Bool {
+    return test_record(ctx, &"assertNotEqual", actual != expected, &"values are equal");
+}
+
+fn assertEqualInt(ctx: &mut TestContext, actual: Int, expected: Int) -> Bool {
+    return test_record(ctx, &"assertEqualInt", actual == expected, &("actual " + to_string(actual) + " expected " + to_string(expected)));
+}
+
+fn assertEqualString(ctx: &mut TestContext, actual: &String, expected: &String) -> Bool {
+    return test_record(ctx, &"assertEqualString", actual == expected, &("actual \"" + actual + "\" expected \"" + expected + "\""));
+}
+
+fn assertEqualBool(ctx: &mut TestContext, actual: Bool, expected: Bool) -> Bool {
+    return test_record(ctx, &"assertEqualBool", actual == expected, &"booleans differ");
+}
+
+// Float equality with an explicit tolerance. NaN on either
+// side, or a negative tolerance, always fails.
+fn assertNear(ctx: &mut TestContext, actual: Float, expected: Float, tolerance: Float) -> Bool {
+    let diff = if actual >= expected {
+        actual - expected
+    } else {
+        expected - actual
+    };
+    let ok = tolerance >= 0.0 && actual == actual && expected == expected && diff <= tolerance;
+    return test_record(ctx, &"assertNear", ok, &"floats differ beyond tolerance");
+}
+
+fn assertEqualListInt(ctx: &mut TestContext, actual: &List<Int>, expected: &List<Int>) -> Bool {
+    var ok = actual.len() == expected.len();
+    var first_diff = 0 - 1;
+    var i = 0;
+    while i < actual.len() && i < expected.len() {
+        if actual[i] != expected[i] {
+            ok = false;
+            if first_diff < 0 {
+                first_diff = i;
+            }
+        }
+        i = i + 1;
+    }
+    return test_record(ctx, &"assertEqualListInt", ok, &("len actual " + to_string(actual.len()) + " expected " + to_string(expected.len()) + " first_diff " + to_string(first_diff)));
+}
+
+fn assertEqualListString(ctx: &mut TestContext, actual: &List<String>, expected: &List<String>) -> Bool {
+    var ok = actual.len() == expected.len();
+    var first_diff = 0 - 1;
+    var i = 0;
+    while i < actual.len() && i < expected.len() {
+        if actual[i] != expected[i] {
+            ok = false;
+            if first_diff < 0 {
+                first_diff = i;
+            }
+        }
+        i = i + 1;
+    }
+    return test_record(ctx, &"assertEqualListString", ok, &("len actual " + to_string(actual.len()) + " expected " + to_string(expected.len()) + " first_diff " + to_string(first_diff)));
+}
+
+fn assertContains(ctx: &mut TestContext, haystack: &String, needle: &String) -> Bool {
+    return test_record(ctx, &"assertContains", test_contains(haystack, needle), &("missing \"" + needle + "\""));
+}
+
+// Catalog: assertThrows(operation). The operation returns
+// a Result; the assertion passes exactly when it is Err.
+// assertOk returns the value for chaining (None on Err,
+// after recording the failure).
+fn assertThrows<T, E>(ctx: &mut TestContext, operation: fn() -> Result<T, E>) -> Bool {
+    match operation() {
+        Ok(v) => {
+            return test_record(ctx, &"assertThrows", false, &"operation succeeded");
+        },
+        Err(e) => {
+            return test_record(ctx, &"assertThrows", true, &"");
+        },
+    };
+}
+
+fn assertOk<T, E>(ctx: &mut TestContext, operation: fn() -> Result<T, E>) -> Option<T> {
+    match operation() {
+        Ok(v) => {
+            test_record(ctx, &"assertOk", true, &"");
+            return Option::Some(v);
+        },
+        Err(e) => {
+            test_record(ctx, &"assertOk", false, &"operation failed");
+            return Option::None;
+        },
+    };
+}
+
+fn assertSome<T>(ctx: &mut TestContext, value: Option<T>) -> Option<T> {
+    match value {
+        Some(v) => {
+            test_record(ctx, &"assertSome", true, &"");
+            return Option::Some(v);
+        },
+        None => {
+            test_record(ctx, &"assertSome", false, &"value is None");
+            return Option::None;
+        },
+    };
+}
+
+fn assertNone<T>(ctx: &mut TestContext, value: Option<T>) -> Bool {
+    match value {
+        Some(v) => {
+            return test_record(ctx, &"assertNone", false, &"value is Some");
+        },
+        None => {
+            return test_record(ctx, &"assertNone", true, &"");
+        },
+    };
+}
+
+// Poll a condition until it holds or the (monotonic)
+// timeout passes, for eventually-consistent observations.
+fn assertEventually(ctx: &mut TestContext, name: &String, timeout_ms: Int, condition: fn() -> Bool) -> Bool {
+    return testkit_eventually(&mut ctx.suite, name, timeout_ms, condition);
+}
+
+impl TestContext {
+    fn assertTrue(self: &mut Self, value: Bool) -> Bool {
+        return assertTrue(self, value);
+    }
+    fn assertFalse(self: &mut Self, value: Bool) -> Bool {
+        return assertFalse(self, value);
+    }
+    fn assertEqualInt(self: &mut Self, actual: Int, expected: Int) -> Bool {
+        return assertEqualInt(self, actual, expected);
+    }
+    fn assertEqualString(self: &mut Self, actual: &String, expected: &String) -> Bool {
+        return assertEqualString(self, actual, expected);
+    }
+    fn check(self: &mut Self, name: &String, value: Bool) -> Bool {
+        return assert_true_named(self, name, value);
+    }
+}
+
+// ---- snapshots ----
+
+// Snapshot names are file names, not paths: anything with a
+// separator or parent reference is refused, so a snapshot
+// can never escape the snapshot directory.
+fn test_snapshot_name_ok(name: &String) -> Bool {
+    if name.len() == 0 {
+        return false;
+    }
+    var i = 0;
+    while i < name.len() {
+        let b = name.byte_at(i);
+        let ok = b >= 65 && b <= 90 || b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 95 || b == 45 || b == 46;
+        if !ok {
+            return false;
+        }
+        if b == 46 && i + 1 < name.len() && name.byte_at(i + 1) == 46 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return name.byte_at(0) != 46;
+}
+
+fn test_snapshot_path(ctx: &TestContext, name: &String) -> String {
+    return ctx.snapshot_dir + "/" + name + ".snap";
+}
+
+// First differing line (1-based) and a short excerpt, for
+// the failure detail. -1 when the texts are equal.
+fn test_first_diff_line(actual: &String, expected: &String) -> Int {
+    var line = 1;
+    var i = 0;
+    while i < actual.len() && i < expected.len() {
+        if actual.byte_at(i) != expected.byte_at(i) {
+            return line;
+        }
+        if actual.byte_at(i) == 10 {
+            line = line + 1;
+        }
+        i = i + 1;
+    }
+    if actual.len() == expected.len() {
+        return 0 - 1;
+    }
+    return line;
+}
+
+// Line similarity per-mille: identical lines at the same
+// position over the longer line count. 1000 = identical.
+fn test_line_similarity_milli(actual: &String, expected: &String) -> Int {
+    let a_lines = test_split_lines(actual);
+    let e_lines = test_split_lines(expected);
+    var longer = a_lines.len();
+    if e_lines.len() > longer {
+        longer = e_lines.len();
+    }
+    if longer == 0 {
+        return 1000;
+    }
+    var same = 0;
+    var i = 0;
+    while i < a_lines.len() && i < e_lines.len() {
+        if a_lines[i] == e_lines[i] {
+            same = same + 1;
+        }
+        i = i + 1;
+    }
+    return same * 1000 / longer;
+}
+
+fn test_split_lines(s: &String) -> List<String> {
+    var out: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= s.len() {
+        if i == s.len() || s.byte_at(i) == 10 {
+            out.push(s.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    // A trailing newline does not add an empty final line.
+    if s.len() > 0 && s.byte_at(s.len() - 1) == 10 && out.len() > 0 {
+        out.remove(out.len() - 1);
+    }
+    if s.len() == 0 {
+        out.clear();
+    }
+    return out;
+}
+
+// Catalog: assertSnapshot(value), pinned as
+// assertSnapshot(ctx, name, value) against the golden file.
+// Missing snapshot: failure unless update mode writes it.
+// Mismatch: failure unless update mode rewrites it (and the
+// rewrite is reported in the detail, never silent).
+fn assertSnapshot(ctx: &mut TestContext, name: &String, value: &String) -> Bool {
+    return assertSnapshotNear(ctx, name, value, 1000);
+}
+
+fn assertSnapshotNear(ctx: &mut TestContext, name: &String, value: &String, similarity_milli: Int) -> Bool {
+    if !test_snapshot_name_ok(name) {
+        return test_record(ctx, &"assertSnapshot", false, &("bad snapshot name \"" + name + "\""));
+    }
+    let path = test_snapshot_path(ctx, name);
+    match read_file(&path) {
+        Ok(expected) => {
+            if value == &expected {
+                return test_record(ctx, &"assertSnapshot", true, &"");
+            }
+            let similarity = test_line_similarity_milli(value, &expected);
+            if similarity_milli < 1000 && similarity >= similarity_milli {
+                return test_record(ctx, &"assertSnapshot", true, &("similarity " + to_string(similarity) + " >= " + to_string(similarity_milli)));
+            }
+            if ctx.update_snapshots {
+                if write_file(&path, value) {
+                    return test_record(ctx, &"assertSnapshot", true, &("snapshot updated: " + path));
+                }
+                return test_record(ctx, &"assertSnapshot", false, &("snapshot update failed: " + path));
+            }
+            let line = test_first_diff_line(value, &expected);
+            return test_record(ctx, &"assertSnapshot", false, &("snapshot differs at line " + to_string(line) + " similarity " + to_string(similarity) + " file " + path));
+        },
+        Err(e) => {
+            if ctx.update_snapshots {
+                make_dir(&ctx.snapshot_dir);
+                if write_file(&path, value) {
+                    return test_record(ctx, &"assertSnapshot", true, &("snapshot created: " + path));
+                }
+                return test_record(ctx, &"assertSnapshot", false, &("snapshot create failed: " + path));
+            }
+            return test_record(ctx, &"assertSnapshot", false, &("missing snapshot " + path + " (set YEV_UPDATE_SNAPSHOTS=1 to create)"));
+        },
+    };
+}
+
+// ---- property tests ----
+
+// Catalog: propertyTest(generator, body). The generator
+// draws one value per case from the seeded RNG; body must
+// hold for every case. Deterministic in the suite seed:
+// a failure names the seed and case index, and rerunning
+// the suite regenerates the identical sequence.
+fn propertyTest<T>(ctx: &mut TestContext, name: &String, generator: fn(&mut TestkitRng, Int) -> T, body: fn(&T) -> Bool) -> Bool {
+    return propertyTestCases(ctx, name, ctx.property_cases, generator, body);
+}
+
+fn propertyTestCases<T>(ctx: &mut TestContext, name: &String, cases: Int, generator: fn(&mut TestkitRng, Int) -> T, body: fn(&T) -> Bool) -> Bool {
+    if cases <= 0 {
+        return test_record(ctx, name, false, &"no cases generated");
+    }
+    var rng = testkit_rng_new(ctx.seed);
+    var i = 0;
+    while i < cases {
+        let value = generator(&mut rng, i);
+        if !body(&value) {
+            return test_record(ctx, name, false, &("counterexample at case " + to_string(i) + " seed " + to_string(ctx.seed) + " (rerun with this seed to replay)"));
+        }
+        i = i + 1;
+    }
+    return test_record(ctx, name, true, &("cases=" + to_string(cases) + " seed=" + to_string(ctx.seed)));
+}
+
+// Typed property helpers with shrinking counterexamples
+// (std/proptest.yev): edge-biased generation, locally
+// minimal shrunk value, seed + case replay in the detail.
+fn propertyTestInt(ctx: &mut TestContext, name: &String, lo: Int, hi: Int, body: fn(Int) -> Bool) -> Bool {
+    let cfg = prop_config_cases(ctx.seed, ctx.property_cases);
+    let result = prop_for_all_int(&cfg, name, lo, hi, body);
+    return prop_assert(&mut ctx.suite, &result);
+}
+
+fn propertyTestString(ctx: &mut TestContext, name: &String, alphabet: &String, max_len: Int, body: fn(&String) -> Bool) -> Bool {
+    let cfg = prop_config_cases(ctx.seed, ctx.property_cases);
+    let result = prop_for_all_string(&cfg, name, alphabet, max_len, body);
+    return prop_assert(&mut ctx.suite, &result);
+}
+
+fn propertyTestListInt(ctx: &mut TestContext, name: &String, lo: Int, hi: Int, max_len: Int, body: fn(&List<Int>) -> Bool) -> Bool {
+    let cfg = prop_config_cases(ctx.seed, ctx.property_cases);
+    let result = prop_for_all_list_int(&cfg, name, lo, hi, max_len, body);
+    return prop_assert(&mut ctx.suite, &result);
+}
+
+// ---- fuzzing ----
+
+struct FuzzResult {
+    name: String,
+    passed: Bool,
+    iterations: Int,
+    seed: Int,
+    failing_case: Int,
+    failing_input: String,
+    minimized_input: String,
+    pool_size: Int,
+}
+
+fn test_join_pieces(parts: List<String>) -> String {
+    var cur: List<String> = parts;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + (&cur[i + 1]));
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
+
+// Escape non-printable bytes as \xNN for reports, so a
+// failing input can be copied into a regression test.
+fn test_escape(s: &String) -> String {
+    let hex = "0123456789abcdef";
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 92 {
+            pieces.push("\\\\");
+        } else if b == 34 {
+            pieces.push("\\\"");
+        } else if b == 10 {
+            pieces.push("\\n");
+        } else if b == 13 {
+            pieces.push("\\r");
+        } else if b == 9 {
+            pieces.push("\\t");
+        } else if b >= 32 && b < 127 {
+            pieces.push(s.slice(i, i + 1));
+        } else {
+            var esc = "\\x";
+            esc += hex.slice(b / 16, b / 16 + 1);
+            esc += hex.slice(b % 16, b % 16 + 1);
+            pieces.push(esc);
+        }
+        i = i + 1;
+    }
+    return test_join_pieces(pieces);
+}
+
+fn test_fuzz_dictionary() -> List<String> {
+    return ["{}", "[]", "null", "true", "-1", "0", "999999999999999999", "../", "%s", "%n", "' OR 1=1 --", "<script>", "\"", "\\", "password=", "eyJ", "\n\n", "aaaaaaaa"];
+}
+
+// One seeded mutation of `input` (splicing needs the pool).
+fn test_fuzz_mutate(rng: &mut TestkitRng, input: &String, pool: &List<String>) -> String {
+    let dict = test_fuzz_dictionary();
+    let choice = testkit_rng_range(rng, 0, 8);
+    if input.len() == 0 {
+        let at = testkit_rng_range(rng, 0, dict.len());
+        return dict[at].slice(0, dict[at].len());
+    }
+    if choice == 0 {
+        // Flip one byte.
+        let at = testkit_rng_range(rng, 0, input.len());
+        let flipped = (input.byte_at(at) + 1 + testkit_rng_range(rng, 0, 255)) % 256;
+        return input.slice(0, at) + byte_string(flipped) + input.slice(at + 1, input.len());
+    }
+    if choice == 1 {
+        // Insert a dictionary token.
+        let at = testkit_rng_range(rng, 0, input.len() + 1);
+        let tok = testkit_rng_range(rng, 0, dict.len());
+        return input.slice(0, at) + dict[tok] + input.slice(at, input.len());
+    }
+    if choice == 2 {
+        // Delete a slice.
+        let at = testkit_rng_range(rng, 0, input.len());
+        let span = 1 + testkit_rng_range(rng, 0, input.len() - at);
+        return input.slice(0, at) + input.slice(at + span, input.len());
+    }
+    if choice == 3 {
+        // Duplicate a slice.
+        let at = testkit_rng_range(rng, 0, input.len());
+        let span = 1 + testkit_rng_range(rng, 0, input.len() - at);
+        let piece = input.slice(at, at + span);
+        return input.slice(0, at) + piece + piece + input.slice(at + span, input.len());
+    }
+    if choice == 4 && pool.len() > 0 {
+        // Splice with another pool input.
+        let other_at = testkit_rng_range(rng, 0, pool.len());
+        let other = &pool[other_at];
+        let cut_a = testkit_rng_range(rng, 0, input.len() + 1);
+        var cut_b = 0;
+        if other.len() > 0 {
+            cut_b = testkit_rng_range(rng, 0, other.len());
+        }
+        return input.slice(0, cut_a) + other.slice(cut_b, other.len());
+    }
+    if choice == 5 {
+        // Truncate.
+        let at = testkit_rng_range(rng, 0, input.len());
+        return input.slice(0, at);
+    }
+    if choice == 6 {
+        // Repeat the whole input (bounded).
+        var out = input.slice(0, input.len());
+        var reps = 1 + testkit_rng_range(rng, 0, 4);
+        while reps > 0 && out.len() < 4096 {
+            out += input;
+            reps = reps - 1;
+        }
+        return out;
+    }
+    // Insert one random byte.
+    let at = testkit_rng_range(rng, 0, input.len() + 1);
+    let byte = testkit_rng_range(rng, 0, 256);
+    return input.slice(0, at) + byte_string(byte) + input.slice(at, input.len());
+}
+
+// Minimise a failing input by deleting chunks while the
+// target still fails (bounded steps; heuristic, stated).
+fn test_fuzz_minimize(input: &String, target: fn(&String) -> Bool) -> String {
+    var current = input.slice(0, input.len());
+    var steps = 0;
+    var chunk = current.len() / 2;
+    while chunk >= 1 && steps < 512 {
+        var i = 0;
+        var progressed = false;
+        while i + chunk <= current.len() && steps < 512 {
+            let candidate = current.slice(0, i) + current.slice(i + chunk, current.len());
+            steps = steps + 1;
+            if !target(&candidate) {
+                current = candidate;
+                progressed = true;
+            } else {
+                i = i + chunk;
+            }
+        }
+        if !progressed {
+            chunk = chunk / 2;
+        }
+    }
+    return current;
+}
+
+// Catalog: fuzz(target), pinned with context, name, corpus
+// and budget. The target returns true when the input is
+// handled; false is a found failure, reported with the
+// escaped input, its minimised form, seed and case index
+// for exact replay. Corpus inputs themselves are checked
+// first: a corpus entry that already fails is a failure,
+// not a starting point.
+fn fuzz(ctx: &mut TestContext, name: &String, corpus: &List<String>, iterations: Int, target: fn(&String) -> Bool) -> Bool {
+    let result = fuzz_run(name, corpus, iterations, ctx.seed, target);
+    if result.passed {
+        return test_record(ctx, name, true, &("iterations=" + to_string(result.iterations) + " seed=" + to_string(result.seed) + " pool=" + to_string(result.pool_size)));
+    }
+    return test_record(ctx, name, false, &("failing input \"" + test_escape(&result.minimized_input) + "\" case " + to_string(result.failing_case) + " seed " + to_string(result.seed) + " (replay: same seed, corpus and target)"));
+}
+
+fn fuzz_run(name: &String, corpus: &List<String>, iterations: Int, seed: Int, target: fn(&String) -> Bool) -> FuzzResult {
+    var pool: List<String> = [];
+    var i = 0;
+    while i < corpus.len() {
+        pool.push(corpus[i].slice(0, corpus[i].len()));
+        i = i + 1;
+    }
+    if pool.len() == 0 {
+        pool.push("");
+        pool.push("a");
+        pool.push("{}");
+    }
+    var passed = true;
+    var failing_case = 0 - 1;
+    var failing_input = "";
+    var ran = 0;
+    if iterations <= 0 {
+        passed = false;
+        failing_case = 0;
+    }
+    // Corpus first: a corpus entry that already fails is a
+    // failure, not a starting point.
+    i = 0;
+    while passed && i < pool.len() {
+        if !target(&pool[i]) {
+            passed = false;
+            failing_case = i;
+            failing_input = pool[i].slice(0, pool[i].len());
+        }
+        i = i + 1;
+    }
+    var rng = testkit_rng_new(seed);
+    var case_index = 0;
+    while passed && case_index < iterations {
+        let base_at = testkit_rng_range(&mut rng, 0, pool.len());
+        let base = pool[base_at].slice(0, pool[base_at].len());
+        var mutated = test_fuzz_mutate(&mut rng, &base, &pool);
+        if mutated.len() > 8192 {
+            mutated = mutated.slice(0, 8192);
+        }
+        ran = case_index + 1;
+        if !target(&mutated) {
+            passed = false;
+            failing_case = case_index;
+            failing_input = mutated.slice(0, mutated.len());
+        } else if pool.len() < 64 {
+            // Pool growth without coverage feedback: keep a
+            // bounded set of distinct-length survivors so
+            // splicing has material. Not coverage guidance.
+            var known_length = false;
+            var j = 0;
+            while j < pool.len() {
+                if pool[j].len() == mutated.len() {
+                    known_length = true;
+                }
+                j = j + 1;
+            }
+            if !known_length {
+                pool.push(mutated);
+            }
+        }
+        case_index = case_index + 1;
+    }
+    var minimized = "";
+    if !passed && iterations > 0 {
+        minimized = test_fuzz_minimize(&failing_input, target);
+    }
+    return FuzzResult { name: name.slice(0, name.len()), passed: passed, iterations: ran, seed: seed, failing_case: failing_case, failing_input: failing_input, minimized_input: minimized, pool_size: pool.len() };
+}
+
+// ---- benchmark ----
+
+struct BenchmarkResult {
+    name: String,
+    samples: Int,
+    iterations_per_sample: Int,
+    warmup_iterations: Int,
+    total_ms: Int,
+    min_ns_per_op: Int,
+    median_ns_per_op: Int,
+    mean_ns_per_op: Int,
+    p95_ns_per_op: Int,
+    max_ns_per_op: Int,
+    ops_per_sec: Int,
+    checksum: Int,
+}
+
+// Sort a copy ascending (insertion sort; sample counts are
+// small by design).
+fn test_sorted_ints(xs: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < xs.len() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    var a = 1;
+    while a < out.len() {
+        var b = a;
+        while b > 0 && out[b] < out[b - 1] {
+            let tmp = out[b];
+            out[b] = out[b - 1];
+            out[b - 1] = tmp;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    return out;
+}
+
+// Nearest-rank percentile of a sorted list, percent 1..100.
+fn test_percentile_sorted(sorted: &List<Int>, percent: Int) -> Int {
+    if sorted.len() == 0 {
+        return 0;
+    }
+    var rank = (percent * sorted.len() + 99) / 100;
+    if rank < 1 {
+        rank = 1;
+    }
+    if rank > sorted.len() {
+        rank = sorted.len();
+    }
+    return sorted[rank - 1];
+}
+
+// Statistics over per-sample ns/op values. Pure, so the
+// arithmetic is checkable against a reference exactly.
+fn test_bench_stats(name: &String, per_op_ns: &List<Int>, iterations_per_sample: Int, warmup_iterations: Int, total_ms: Int, checksum: Int) -> BenchmarkResult {
+    let sorted = test_sorted_ints(per_op_ns);
+    var sum = 0;
+    var i = 0;
+    while i < sorted.len() {
+        sum = sum + sorted[i];
+        i = i + 1;
+    }
+    var mean = 0;
+    var median = 0;
+    var min_v = 0;
+    var max_v = 0;
+    var p95 = 0;
+    if sorted.len() > 0 {
+        mean = sum / sorted.len();
+        median = test_percentile_sorted(&sorted, 50);
+        min_v = sorted[0];
+        max_v = sorted[sorted.len() - 1];
+        p95 = test_percentile_sorted(&sorted, 95);
+    }
+    var ops = 0;
+    if median > 0 {
+        ops = 1000000000 / median;
+    }
+    return BenchmarkResult { name: name.slice(0, name.len()), samples: sorted.len(), iterations_per_sample: iterations_per_sample, warmup_iterations: warmup_iterations, total_ms: total_ms, min_ns_per_op: min_v, median_ns_per_op: median, mean_ns_per_op: mean, p95_ns_per_op: p95, max_ns_per_op: max_v, ops_per_sec: ops, checksum: checksum };
+}
+
+// Catalog: benchmark(name, body). Warmup batches double
+// until one takes at least ~20ms; then 7 samples of the
+// calibrated batch size (each at least ~20ms where the
+// body allows) give min/median/mean/p95/max ns per op.
+// The monotonic clock resolves milliseconds; batching is
+// what makes sub-millisecond bodies measurable, and the
+// report states the batch size so the method is auditable
+// (ch.23.3: no performance claim without its method).
+fn benchmark(name: &String, body: fn() -> Int) -> BenchmarkResult {
+    return benchmark_samples(name, 7, body);
+}
+
+fn benchmark_samples(name: &String, samples_wanted: Int, body: fn() -> Int) -> BenchmarkResult {
+    let overall_start = monotonic_ms();
+    var iterations = 1;
+    var warmup_iterations = 0;
+    var checksum = 0;
+    var elapsed = 0;
+    var calibrating = true;
+    while calibrating {
+        let batch_start = monotonic_ms();
+        var bi = 0;
+        while bi < iterations {
+            checksum = checksum ^ body() + bi;
+            bi = bi + 1;
+        }
+        elapsed = monotonic_ms() - batch_start;
+        warmup_iterations = warmup_iterations + iterations;
+        if elapsed >= 20 || iterations >= 16777216 {
+            calibrating = false;
+        } else if elapsed <= 0 {
+            iterations = iterations * 16;
+        } else {
+            // Scale toward a ~20ms sample, at least doubling.
+            var scaled = iterations * 20 / elapsed;
+            if scaled <= iterations {
+                scaled = iterations * 2;
+            }
+            iterations = scaled;
+        }
+    }
+    var samples = samples_wanted;
+    if samples < 1 {
+        samples = 1;
+    }
+    if samples > 101 {
+        samples = 101;
+    }
+    var per_op: List<Int> = [];
+    var s = 0;
+    while s < samples {
+        let batch_start = monotonic_ms();
+        var bi = 0;
+        while bi < iterations {
+            checksum = checksum ^ body() + bi;
+            bi = bi + 1;
+        }
+        let batch_ms = monotonic_ms() - batch_start;
+        var ns = batch_ms * 1000000 / iterations;
+        if batch_ms <= 0 {
+            // Faster than the clock at the batch cap: report
+            // the resolution bound, not zero.
+            ns = 1000000 / iterations;
+            if ns < 1 {
+                ns = 1;
+            }
+        }
+        per_op.push(ns);
+        s = s + 1;
+    }
+    return test_bench_stats(name, &per_op, iterations, warmup_iterations, monotonic_ms() - overall_start, checksum);
+}
+
+fn benchmark_report(result: &BenchmarkResult) -> String {
+    return "benchmark " + result.name + ": median=" + to_string(result.median_ns_per_op) + "ns/op min=" + to_string(result.min_ns_per_op) + " mean=" + to_string(result.mean_ns_per_op) + " p95=" + to_string(result.p95_ns_per_op) + " max=" + to_string(result.max_ns_per_op) + " ops/sec=" + to_string(result.ops_per_sec) + " samples=" + to_string(result.samples) + " iterations/sample=" + to_string(result.iterations_per_sample) + " warmup=" + to_string(result.warmup_iterations) + " total_ms=" + to_string(result.total_ms) + " clock=monotonic_ms batched" + " checksum=" + to_string(result.checksum);
+}
+
+// Benchmark and record a budget assertion on the median.
+fn assertBenchmark(ctx: &mut TestContext, name: &String, body: fn() -> Int, budget_ns_per_op: Int) -> BenchmarkResult {
+    let result = benchmark(name, body);
+    test_record(ctx, name, budget_ns_per_op > 0 && result.median_ns_per_op <= budget_ns_per_op, &benchmark_report(&result));
+    return result;
+}
+
+// ---- mock and fake ----
+
+// Recording stub. Stubbed returns are queued with
+// mock_expect; mock_call pops the next one, then repeats
+// the last (or the default when none was queued). In
+// strict mode a call with an empty queue is unexpected
+// and counted for mock_verify.
+struct Mock<T> {
+    name: String,
+    stubbed: List<T>,
+    last: Option<T>,
+    calls: Int,
+    call_args: List<String>,
+    strict: Bool,
+    unexpected: Int,
+}
+
+// Catalog: mock<T>() -- a mock whose unstubbed return is
+// T's default value.
+fn mock<T: Default>() -> Mock<T> {
+    return Mock { name: "mock", stubbed: [], last: Option::Some(default::<T>()), calls: 0, call_args: [], strict: false, unexpected: 0 };
+}
+
+fn mock_named<T: Default>(name: &String) -> Mock<T> {
+    var m = mock::<T>();
+    m.name = name.slice(0, name.len());
+    return m;
+}
+
+fn mock_with<T>(value: T) -> Mock<T> {
+    return Mock { name: "mock", stubbed: [], last: Option::Some(value), calls: 0, call_args: [], strict: false, unexpected: 0 };
+}
+
+fn mock_expect<T>(m: &mut Mock<T>, value: T) -> Unit {
+    m.stubbed.push(value);
+}
+
+fn mock_strict<T>(m: &mut Mock<T>, strict: Bool) -> Unit {
+    m.strict = strict;
+}
+
+// One recorded call. `arg` is a printable rendering of the
+// argument(s) for verification and failure details.
+fn mock_call<T: Clone>(m: &mut Mock<T>, arg: &String) -> T {
+    m.calls = m.calls + 1;
+    m.call_args.push(arg.slice(0, arg.len()));
+    if m.stubbed.len() > 0 {
+        let value = clone(&m.stubbed[0]);
+        m.stubbed.remove(0);
+        m.last = Option::Some(clone(&value));
+        return value;
+    }
+    if m.strict {
+        m.unexpected = m.unexpected + 1;
+    }
+    match m.last {
+        Some(v) => {
+            return clone(&v);
+        },
+        None => {
+            // Unreachable through the constructors (last is
+            // always set); a panic here is a library bug,
+            // stated rather than hidden.
+            panic(&"mock has no stubbed or default value");
+        },
+    };
+}
+
+fn mock_calls<T>(m: &Mock<T>) -> Int {
+    return m.calls;
+}
+
+fn mock_unexpected<T>(m: &Mock<T>) -> Int {
+    return m.unexpected;
+}
+
+// Verify the exact call count (and, in strict mode, that
+// no unexpected call happened).
+fn mock_verify<T>(ctx: &mut TestContext, m: &Mock<T>, expected_calls: Int) -> Bool {
+    let ok = m.calls == expected_calls && m.unexpected == 0;
+    return test_record(ctx, &("mock " + m.name), ok, &("calls " + to_string(m.calls) + " expected " + to_string(expected_calls) + " unexpected " + to_string(m.unexpected)));
+}
+
+fn mock_verify_arg<T>(ctx: &mut TestContext, m: &Mock<T>, index: Int, expected_arg: &String) -> Bool {
+    var ok = false;
+    var got = "<no call>";
+    if index >= 0 && index < m.call_args.len() {
+        got = m.call_args[index].slice(0, m.call_args[index].len());
+        ok = got == expected_arg;
+    }
+    return test_record(ctx, &("mock " + m.name + " arg"), ok, &("call " + to_string(index) + " arg \"" + got + "\" expected \"" + expected_arg + "\""));
+}
+
+// Working in-memory fake: a keyed store with a call log,
+// the repository-fake pattern. Unlike a mock it behaves;
+// unlike the real store it has no I/O.
+struct Fake<T> {
+    name: String,
+    keys: List<String>,
+    values: List<T>,
+    calls: Int,
+    log: List<String>,
+}
+
+// Catalog: fake<T>() -- an empty fake store of T.
+fn fake<T>() -> Fake<T> {
+    return Fake { name: "fake", keys: [], values: [], calls: 0, log: [] };
+}
+
+fn fake_named<T>(name: &String) -> Fake<T> {
+    var f = fake::<T>();
+    f.name = name.slice(0, name.len());
+    return f;
+}
+
+fn fake_index<T>(f: &Fake<T>, key: &String) -> Int {
+    var i = 0;
+    while i < f.keys.len() {
+        if f.keys[i] == key {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn fake_put<T>(f: &mut Fake<T>, key: &String, value: T) -> Unit {
+    f.calls = f.calls + 1;
+    f.log.push("put " + key);
+    let at = fake_index(f, key);
+    if at >= 0 {
+        f.values[at] = value;
+    } else {
+        f.keys.push(key.slice(0, key.len()));
+        f.values.push(value);
+    }
+}
+
+fn fake_get<T: Clone>(f: &mut Fake<T>, key: &String) -> Option<T> {
+    f.calls = f.calls + 1;
+    f.log.push("get " + key);
+    let at = fake_index(f, key);
+    if at < 0 {
+        return Option::None;
+    }
+    return Option::Some(clone(&f.values[at]));
+}
+
+fn fake_remove<T>(f: &mut Fake<T>, key: &String) -> Bool {
+    f.calls = f.calls + 1;
+    f.log.push("remove " + key);
+    let at = fake_index(f, key);
+    if at < 0 {
+        return false;
+    }
+    f.keys.remove(at);
+    f.values.remove(at);
+    return true;
+}
+
+fn fake_contains<T>(f: &Fake<T>, key: &String) -> Bool {
+    return fake_index(f, key) >= 0;
+}
+
+fn fake_len<T>(f: &Fake<T>) -> Int {
+    return f.keys.len();
+}
+
+fn fake_keys<T>(f: &Fake<T>) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < f.keys.len() {
+        out.push(f.keys[i].slice(0, f.keys[i].len()));
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- fixture ----
+
+struct Fixture<T> {
+    name: String,
+    setup: fn() -> T,
+    teardown: fn(&mut T) -> Unit,
+    setups: Int,
+    teardowns: Int,
+    shared: List<T>,
+}
+
+// Catalog: fixture(name, setup). Fresh value per run, no
+// teardown. fixture_with_teardown adds the cleanup half.
+fn fixture<T>(name: &String, setup: fn() -> T) -> Fixture<T> {
+    return Fixture { name: name.slice(0, name.len()), setup: setup, teardown: |value: &mut T| -> Unit {}, setups: 0, teardowns: 0, shared: [] };
+}
+
+fn fixture_with_teardown<T>(name: &String, setup: fn() -> T, teardown: fn(&mut T) -> Unit) -> Fixture<T> {
+    return Fixture { name: name.slice(0, name.len()), setup: setup, teardown: teardown, setups: 0, teardowns: 0, shared: [] };
+}
+
+// Run body with a fresh fixture value; teardown always
+// runs afterwards, including when assertions inside body
+// failed (they record, they do not abort).
+fn fixture_run<T>(ctx: &mut TestContext, fx: &mut Fixture<T>, body: fn(&mut TestContext, &mut T) -> Unit) -> Bool {
+    var value = fx.setup();
+    fx.setups = fx.setups + 1;
+    let failed_before = ctx.suite.failed;
+    body(ctx, &mut value);
+    fx.teardown(&mut value);
+    fx.teardowns = fx.teardowns + 1;
+    return ctx.suite.failed == failed_before;
+}
+
+// Shared form: set up once on first use, reuse across
+// runs, tear down on fixture_close. For expensive setup
+// (a seeded store, a parsed corpus) where isolation is
+// the caller's stated trade-off.
+fn fixture_run_shared<T>(ctx: &mut TestContext, fx: &mut Fixture<T>, body: fn(&mut TestContext, &mut T) -> Unit) -> Bool {
+    if fx.shared.len() == 0 {
+        fx.shared.push(fx.setup());
+        fx.setups = fx.setups + 1;
+    }
+    let failed_before = ctx.suite.failed;
+    body(ctx, &mut fx.shared[0]);
+    return ctx.suite.failed == failed_before;
+}
+
+fn fixture_close<T>(fx: &mut Fixture<T>) -> Bool {
+    if fx.shared.len() == 0 {
+        return false;
+    }
+    fx.teardown(&mut fx.shared[0]);
+    fx.teardowns = fx.teardowns + 1;
+    fx.shared.clear();
+    return true;
+}

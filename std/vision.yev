@@ -20,12 +20,15 @@
 // geometry (flip/rotate90/rotate/crop/translate/resize nearest
 // + bilinear), analysis (histogram/percentile/Otsu/adaptive
 // threshold/connected components/integral image/template
-// matching/distance transform). Honest limits: grayscale only
-// (colour lives in std/media.yev + std/gfx.yev), no PNG/JPEG
-// codec here (JPEG decode is in std/media.yev), no feature
-// detectors (Harris/SIFT) or Hough transforms, brute-force
-// template matching. Empty/invalid images never crash: every
-// operation tolerates 0x0 and documents its fallback.
+// matching/distance transform). Closure stage 3 adds colour
+// (VisionColorImage RGB, BT.601 luma conversion, channel
+// split/merge, HSV), PPM P6/P3 IO, bilateral filtering,
+// Harris corners, Hough lines and normalised-cross-correlation
+// template matching. Honest limits: no PNG/JPEG codec here
+// (JPEG decode is in std/media.yev), no SIFT/descriptors or
+// FFT-based matching, no camera capture (device backend).
+// Empty/invalid images never crash: every operation tolerates
+// 0x0 and documents its fallback.
 
 struct VisionImage {
     width: Int,
@@ -1783,4 +1786,650 @@ fn vision_canny(img: &VisionImage, low: Int,
         i = i + 1;
     }
     return out;
+}
+
+// ---- closure stage 3 additions (2026-12-26) ----
+// Colour images, PPM interchange, Harris corners, Hough lines,
+// bilateral filtering and normalised-cross-correlation template
+// matching: the closable-here remainders named in
+// docs/WAVE3_ENGINES.md. SIFT/FFT matching stay named gaps.
+
+// RGB image, row-major, three interleaved channels 0..255.
+struct VisionColorImage {
+    width: Int,
+    height: Int,
+    pixels: List<Int>
+}
+
+fn vision_color_new(width: Int, height: Int, r: Int, g: Int,
+                    b: Int) -> VisionColorImage {
+    var pixels: List<Int> = [];
+    var w = width;
+    var h = height;
+    if width <= 0 || height <= 0 {
+        w = 0;
+        h = 0;
+    }
+    var i = 0;
+    while i < w * h {
+        pixels.push(vision_clamp_pixel(r));
+        pixels.push(vision_clamp_pixel(g));
+        pixels.push(vision_clamp_pixel(b));
+        i = i + 1;
+    }
+    return VisionColorImage { width: w, height: h, pixels: pixels };
+}
+
+fn vision_color_is_valid(img: &VisionColorImage) -> Bool {
+    return img.width > 0 && img.height > 0
+        && img.pixels.len() == img.width * img.height * 3;
+}
+
+// BT.601 luma, same weights as vision_luma.
+fn vision_color_to_gray(img: &VisionColorImage) -> VisionImage {
+    if !vision_color_is_valid(img) {
+        return vision_new(0, 0, 0);
+    }
+    var out = vision_new(img.width, img.height, 0);
+    var i = 0;
+    while i < img.width * img.height {
+        out.pixels[i] = vision_luma(img.pixels[3 * i],
+            img.pixels[3 * i + 1], img.pixels[3 * i + 2]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn vision_gray_to_color(img: &VisionImage) -> VisionColorImage {
+    if !vision_is_valid(img) || img.width <= 0 {
+        return vision_color_new(0, 0, 0, 0, 0);
+    }
+    var out = vision_color_new(img.width, img.height, 0, 0, 0);
+    var i = 0;
+    while i < img.width * img.height {
+        let v = vision_clamp_pixel(img.pixels[i]);
+        out.pixels[3 * i] = v;
+        out.pixels[3 * i + 1] = v;
+        out.pixels[3 * i + 2] = v;
+        i = i + 1;
+    }
+    return out;
+}
+
+// channel: 0=R, 1=G, 2=B. Invalid channel gives 0x0.
+fn vision_color_channel(img: &VisionColorImage,
+                        channel: Int) -> VisionImage {
+    if !vision_color_is_valid(img) || channel < 0 || channel > 2 {
+        return vision_new(0, 0, 0);
+    }
+    var out = vision_new(img.width, img.height, 0);
+    var i = 0;
+    while i < img.width * img.height {
+        out.pixels[i] = vision_clamp_pixel(
+            img.pixels[3 * i + channel]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn vision_color_merge(r: &VisionImage, g: &VisionImage,
+                      b: &VisionImage) -> VisionColorImage {
+    if !vision_is_valid(r) || r.width <= 0
+        || g.width != r.width || g.height != r.height
+        || b.width != r.width || b.height != r.height {
+        return vision_color_new(0, 0, 0, 0, 0);
+    }
+    var out = vision_color_new(r.width, r.height, 0, 0, 0);
+    var i = 0;
+    while i < r.width * r.height {
+        out.pixels[3 * i] = vision_clamp_pixel(r.pixels[i]);
+        out.pixels[3 * i + 1] = vision_clamp_pixel(g.pixels[i]);
+        out.pixels[3 * i + 2] = vision_clamp_pixel(b.pixels[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// HSV of one pixel: hue degrees 0..359, saturation/value 0..255
+// (the OpenCV-style byte scaling for S and V, hue in degrees).
+struct VisionHsv {
+    hue: Int,
+    saturation: Int,
+    value: Int
+}
+
+fn vision_rgb_to_hsv(r: Int, g: Int, b: Int) -> VisionHsv {
+    let rr = vision_clamp_pixel(r);
+    let gg = vision_clamp_pixel(g);
+    let bb = vision_clamp_pixel(b);
+    var mx = rr;
+    if gg > mx { mx = gg; }
+    if bb > mx { mx = bb; }
+    var mn = rr;
+    if gg < mn { mn = gg; }
+    if bb < mn { mn = bb; }
+    let diff = mx - mn;
+    var hue = 0;
+    if diff > 0 {
+        var h = 0.0;
+        if mx == rr {
+            h = 60.0 * (toFloat(gg - bb) / toFloat(diff));
+            if h < 0.0 { h = h + 360.0; }
+        } else if mx == gg {
+            h = 60.0 * (toFloat(bb - rr) / toFloat(diff)) + 120.0;
+        } else {
+            h = 60.0 * (toFloat(rr - gg) / toFloat(diff)) + 240.0;
+        }
+        hue = toInt(h + 0.5);
+        if hue >= 360 { hue = hue - 360; }
+    }
+    var sat = 0;
+    if mx > 0 {
+        sat = (diff * 255 + mx / 2) / mx;
+    }
+    return VisionHsv { hue: hue, saturation: sat, value: mx };
+}
+
+fn vision_hsv_to_rgb(hsv: &VisionHsv) -> VisionColorImage {
+    var hue = hsv.hue % 360;
+    if hue < 0 { hue = hue + 360; }
+    let s = toFloat(vision_clamp_pixel(hsv.saturation)) / 255.0;
+    let v = toFloat(vision_clamp_pixel(hsv.value));
+    let c = v * s;
+    let sector = toFloat(hue) / 60.0;
+    var frac = sector - toFloat(toInt(sector));
+    if toInt(sector) % 2 == 1 {
+        frac = 1.0 - frac;
+    }
+    let x = c * frac;
+    let m = v - c;
+    var r = 0.0;
+    var g = 0.0;
+    var b = 0.0;
+    let si = toInt(sector) % 6;
+    if si == 0 { r = c; g = x; }
+    else if si == 1 { r = x; g = c; }
+    else if si == 2 { g = c; b = x; }
+    else if si == 3 { g = x; b = c; }
+    else if si == 4 { r = x; b = c; }
+    else { r = c; b = x; }
+    return vision_color_new(1, 1, toInt(r + m + 0.5),
+        toInt(g + m + 0.5), toInt(b + m + 0.5));
+}
+
+// Binary PPM (P6) write; P6 and ASCII P3 read, maxval to 65535
+// scaled, '#' comments accepted -- mirrors the PGM pair.
+fn vision_ppm_encode(img: &VisionColorImage) -> String {
+    if !vision_color_is_valid(img) {
+        return "";
+    }
+    var pieces: List<String> = [];
+    pieces.push("P6\n");
+    pieces.push(to_string(img.width));
+    pieces.push(" ");
+    pieces.push(to_string(img.height));
+    pieces.push("\n255\n");
+    var i = 0;
+    while i < img.pixels.len() {
+        pieces.push(byte_string(vision_clamp_pixel(img.pixels[i])));
+        i = i + 1;
+    }
+    return vision_join_pieces(pieces);
+}
+
+fn vision_ppm_decode(data: &String) -> Option<VisionColorImage> {
+    if data.len() < 2 || data.byte_at(0) != 80 {
+        return Option::None;
+    }
+    let kind = data.byte_at(1);
+    if kind != 54 && kind != 51 {
+        return Option::None;
+    }
+    let w_scan = vision_scan_uint(data, 2);
+    if !w_scan.ok { return Option::None; }
+    let h_scan = vision_scan_uint(data, w_scan.pos);
+    if !h_scan.ok { return Option::None; }
+    let max_scan = vision_scan_uint(data, h_scan.pos);
+    if !max_scan.ok || max_scan.value < 1
+        || max_scan.value > 65535 {
+        return Option::None;
+    }
+    let width = w_scan.value;
+    let height = h_scan.value;
+    if width <= 0 || height <= 0 || width > 100000
+        || height > 100000 {
+        return Option::None;
+    }
+    let maxval = max_scan.value;
+    var img = vision_color_new(width, height, 0, 0, 0);
+    let count = width * height * 3;
+    if kind == 54 {
+        var at = max_scan.pos;
+        if at < data.len() {
+            let bb = data.byte_at(at);
+            if bb == 32 || bb == 9 || bb == 10 || bb == 13 {
+                at = at + 1;
+                if bb == 13 && at < data.len()
+                    && data.byte_at(at) == 10 {
+                    at = at + 1;
+                }
+            }
+        }
+        let bytes_per = if maxval > 255 { 2 } else { 1 };
+        if at + count * bytes_per > data.len() {
+            return Option::None;
+        }
+        var i = 0;
+        while i < count {
+            var raw = 0;
+            if bytes_per == 1 {
+                raw = data.byte_at(at + i);
+            } else {
+                raw = data.byte_at(at + 2 * i) * 256
+                    + data.byte_at(at + 2 * i + 1);
+            }
+            img.pixels[i] = vision_clamp_pixel(
+                (raw * 255 + maxval / 2) / maxval);
+            i = i + 1;
+        }
+        return Option::Some(img);
+    } else {
+    var pos = max_scan.pos;
+    var i = 0;
+    while i < count {
+        let scan = vision_scan_uint(data, pos);
+        if !scan.ok {
+            return Option::None;
+        }
+        img.pixels[i] = vision_clamp_pixel(
+            (scan.value * 255 + maxval / 2) / maxval);
+        pos = scan.pos;
+        i = i + 1;
+    }
+    return Option::Some(img);
+    }
+}
+
+fn vision_save_ppm(path: &String, img: &VisionColorImage) -> Bool {
+    let bytes = vision_ppm_encode(img);
+    if bytes.len() == 0 {
+        return false;
+    }
+    return write_file(path, &bytes);
+}
+
+fn vision_load_ppm(path: &String) -> Option<VisionColorImage> {
+    var result: Option<VisionColorImage> = Option::None;
+    match read_file(path) {
+        Ok(content) => {
+            result = vision_ppm_decode(&content);
+        },
+        Err(e) => {
+        }
+    };
+    return result;
+}
+
+// Bilateral filter: spatial Gaussian (sigma_space, pixels) times
+// range Gaussian (sigma_range, intensity levels) over a
+// (2*radius+1)^2 window; edge-preserving smoothing.
+fn vision_bilateral(img: &VisionImage, radius: Int,
+                    sigma_space: Float,
+                    sigma_range: Float) -> VisionImage {
+    if !vision_is_valid(img) || img.width <= 0 || radius <= 0
+        || sigma_space <= 0.0 || sigma_range <= 0.0 {
+        return vision_clone(img);
+    }
+    var out = vision_new(img.width, img.height, 0);
+    let inv_s = 1.0 / (2.0 * sigma_space * sigma_space);
+    let inv_r = 1.0 / (2.0 * sigma_range * sigma_range);
+    var y = 0;
+    while y < img.height {
+        var x = 0;
+        while x < img.width {
+            let centre = vision_get_clamped(img, x, y);
+            var sum = 0.0;
+            var wsum = 0.0;
+            var dy = 0 - radius;
+            while dy <= radius {
+                var dx = 0 - radius;
+                while dx <= radius {
+                    let v = vision_get_clamped(img, x + dx, y + dy);
+                    let ds = toFloat(dx * dx + dy * dy);
+                    let dr = toFloat(v - centre);
+                    let w = vision_exp(0.0 - ds * inv_s
+                        - dr * dr * inv_r);
+                    sum = sum + w * toFloat(v);
+                    wsum = wsum + w;
+                    dx = dx + 1;
+                }
+                dy = dy + 1;
+            }
+            out.pixels[y * img.width + x] = vision_clamp_pixel(
+                toInt(sum / wsum + 0.5));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return out;
+}
+
+// Harris corner response R = det(M) - k*trace(M)^2 over a 3x3
+// structure tensor of Sobel gradients, scaled to an image by
+// dividing by 2^20 and clamping (relative response only; use
+// vision_harris_corners for points).
+fn vision_harris_response(img: &VisionImage,
+                          k_milli: Int) -> List<Float> {
+    var out: List<Float> = [];
+    let k = toFloat(k_milli) / 1000.0;
+    var y = 0;
+    while vision_is_valid(img) && img.width > 0 && y < img.height {
+        var x = 0;
+        while x < img.width {
+            var sxx = 0.0;
+            var syy = 0.0;
+            var sxy = 0.0;
+            var dy = 0 - 1;
+            while dy <= 1 {
+                var dx = 0 - 1;
+                while dx <= 1 {
+                    let cx = x + dx;
+                    let cy = y + dy;
+                    let gx = toFloat(
+                        vision_get_clamped(img, cx + 1, cy - 1)
+                        + 2 * vision_get_clamped(img, cx + 1, cy)
+                        + vision_get_clamped(img, cx + 1, cy + 1)
+                        - vision_get_clamped(img, cx - 1, cy - 1)
+                        - 2 * vision_get_clamped(img, cx - 1, cy)
+                        - vision_get_clamped(img, cx - 1, cy + 1));
+                    let gy = toFloat(
+                        vision_get_clamped(img, cx - 1, cy + 1)
+                        + 2 * vision_get_clamped(img, cx, cy + 1)
+                        + vision_get_clamped(img, cx + 1, cy + 1)
+                        - vision_get_clamped(img, cx - 1, cy - 1)
+                        - 2 * vision_get_clamped(img, cx, cy - 1)
+                        - vision_get_clamped(img, cx + 1, cy - 1));
+                    sxx = sxx + gx * gx;
+                    syy = syy + gy * gy;
+                    sxy = sxy + gx * gy;
+                    dx = dx + 1;
+                }
+                dy = dy + 1;
+            }
+            let det = sxx * syy - sxy * sxy;
+            let trace = sxx + syy;
+            out.push(det - k * trace * trace);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return out;
+}
+
+struct VisionPoint {
+    x: Int,
+    y: Int,
+    // Response / votes, scaled per detector (documented there).
+    strength: Int
+}
+
+// Harris corners: local maxima of the response above
+// threshold_milli * (max response) / 1000, strongest first,
+// capped at max_points (<=0 means no cap beyond image size).
+fn vision_harris_corners(img: &VisionImage, k_milli: Int,
+                         threshold_milli: Int,
+                         max_points: Int) -> List<VisionPoint> {
+    var points: List<VisionPoint> = [];
+    let resp = vision_harris_response(img, k_milli);
+    var peak = 0.0;
+    var i = 0;
+    while i < resp.len() {
+        if resp[i] > peak { peak = resp[i]; }
+        i = i + 1;
+    }
+    var threshold = peak * toFloat(threshold_milli) / 1000.0;
+    if peak <= 0.0 {
+        threshold = 1.0;
+    }
+    var y = 1;
+    while peak > 0.0 && y < img.height - 1 {
+        var x = 1;
+        while x < img.width - 1 {
+            let idx = y * img.width + x;
+            let r = resp[idx];
+            if r > threshold
+                && r >= resp[idx - 1] && r >= resp[idx + 1]
+                && r >= resp[idx - img.width]
+                && r >= resp[idx + img.width]
+                && r >= resp[idx - img.width - 1]
+                && r >= resp[idx - img.width + 1]
+                && r >= resp[idx + img.width - 1]
+                && r >= resp[idx + img.width + 1] {
+                points.push(VisionPoint {
+                    x: x, y: y,
+                    strength: toInt(r / peak * 1000.0) });
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    // Insertion sort, strongest first (corner counts are small).
+    var a = 1;
+    while a < points.len() {
+        var b = a;
+        while b > 0
+            && points[b].strength > points[b - 1].strength {
+            let tmp = points[b];
+            points[b] = points[b - 1];
+            points[b - 1] = tmp;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    if max_points > 0 {
+        while points.len() > max_points {
+            match points.pop() { Some(v) => {}, None => {} };
+        }
+    }
+    return points;
+}
+
+struct VisionLine {
+    // rho in pixels (signed), theta in degrees 0..179: the line
+    // is x*cos(theta) + y*sin(theta) = rho.
+    rho: Int,
+    theta_deg: Int,
+    votes: Int
+}
+
+// Hough line transform over edge pixels (>127): theta steps of
+// 1 degree, rho bins of 1 pixel. Returns accumulator peaks with
+// at least min_votes votes, strongest first, non-maximum
+// suppressed in a 9x9 (theta x rho) neighbourhood, capped.
+fn vision_hough_empty() -> List<VisionLine> {
+    var empty: List<VisionLine> = [];
+    return empty;
+}
+
+fn vision_hough_lines(edges: &VisionImage, min_votes: Int,
+                      max_lines: Int) -> List<VisionLine> {
+    var lines: List<VisionLine> = [];
+    if !vision_is_valid(edges) || edges.width <= 0
+        || min_votes <= 0 {
+        return vision_hough_empty();
+    }
+    let diag = toInt(vision_pow(
+        toFloat(edges.width * edges.width
+            + edges.height * edges.height), 0.5)) + 1;
+    let rho_bins = 2 * diag + 1;
+    var acc: List<Int> = [];
+    var i = 0;
+    while i < 180 * rho_bins {
+        acc.push(0);
+        i = i + 1;
+    }
+    var cos_t: List<Float> = [];
+    var sin_t: List<Float> = [];
+    var t = 0;
+    while t < 180 {
+        let rad = toFloat(t) * 3.141592653589793 / 180.0;
+        cos_t.push(vision_cos(rad));
+        sin_t.push(vision_sin(rad));
+        t = t + 1;
+    }
+    var y = 0;
+    while y < edges.height {
+        var x = 0;
+        while x < edges.width {
+            if edges.pixels[y * edges.width + x] > 127 {
+                t = 0;
+                while t < 180 {
+                    let rho = toFloat(x) * cos_t[t]
+                        + toFloat(y) * sin_t[t];
+                    var bin = toInt(rho + 0.5) + diag;
+                    if rho < 0.0 {
+                        bin = toInt(rho - 0.5) + diag;
+                    }
+                    acc[t * rho_bins + bin]
+                        = acc[t * rho_bins + bin] + 1;
+                    t = t + 1;
+                }
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    // Greedy peak picking with neighbourhood suppression.
+    var suppressed: List<Bool> = [];
+    i = 0;
+    while i < acc.len() {
+        suppressed.push(false);
+        i = i + 1;
+    }
+    var cap = max_lines;
+    if cap <= 0 { cap = 16; }
+    while lines.len() < cap {
+        var best = 0 - 1;
+        var best_votes = min_votes - 1;
+        i = 0;
+        while i < acc.len() {
+            if !suppressed[i] && acc[i] > best_votes {
+                best_votes = acc[i];
+                best = i;
+            }
+            i = i + 1;
+        }
+        if best < 0 {
+            cap = lines.len();
+        } else {
+        let bt = best / rho_bins;
+        let br = best % rho_bins;
+        lines.push(VisionLine {
+            rho: br - diag, theta_deg: bt, votes: best_votes });
+        var dt = 0 - 4;
+        while dt <= 4 {
+            var dr = 0 - 4;
+            while dr <= 4 {
+                let tt = bt + dt;
+                let rr = br + dr;
+                if tt >= 0 && tt < 180 && rr >= 0
+                    && rr < rho_bins {
+                    suppressed[tt * rho_bins + rr] = true;
+                }
+                dr = dr + 1;
+            }
+            dt = dt + 1;
+        }
+        }
+    }
+    return lines;
+}
+
+// Template matching by normalised cross-correlation: invariant
+// to affine brightness change of the patch, unlike SSD.
+// score_milli is NCC * 1000 in -1000..1000 (higher is better).
+fn vision_template_match_ncc(img: &VisionImage,
+                             template: &VisionImage) -> VisionMatch {
+    let none = VisionMatch {
+        found: false, x: 0 - 1, y: 0 - 1, score_milli: 0 - 1001
+    };
+    if !vision_is_valid(img) || !vision_is_valid(template)
+        || template.width <= 0 || template.height <= 0
+        || template.width > img.width
+        || template.height > img.height {
+        return none;
+    }
+    let area = template.width * template.height;
+    var t_sum = 0.0;
+    var i = 0;
+    while i < area {
+        t_sum = t_sum + toFloat(
+            vision_clamp_pixel(template.pixels[i]));
+        i = i + 1;
+    }
+    let t_mean = t_sum / toFloat(area);
+    var t_var = 0.0;
+    i = 0;
+    while i < area {
+        let d = toFloat(vision_clamp_pixel(template.pixels[i]))
+            - t_mean;
+        t_var = t_var + d * d;
+        i = i + 1;
+    }
+    if t_var <= 0.0 {
+        return none;
+    }
+    var best = 0.0 - 2.0;
+    var best_x = 0;
+    var best_y = 0;
+    var y = 0;
+    while y + template.height <= img.height {
+        var x = 0;
+        while x + template.width <= img.width {
+            var p_sum = 0.0;
+            var ty = 0;
+            while ty < template.height {
+                var tx = 0;
+                while tx < template.width {
+                    p_sum = p_sum + toFloat(vision_clamp_pixel(
+                        img.pixels[(y + ty) * img.width + x + tx]));
+                    tx = tx + 1;
+                }
+                ty = ty + 1;
+            }
+            let p_mean = p_sum / toFloat(area);
+            var num = 0.0;
+            var p_var = 0.0;
+            ty = 0;
+            while ty < template.height {
+                var tx = 0;
+                while tx < template.width {
+                    let pv = toFloat(vision_clamp_pixel(
+                        img.pixels[(y + ty) * img.width + x + tx]))
+                        - p_mean;
+                    let tv = toFloat(vision_clamp_pixel(
+                        template.pixels[ty * template.width + tx]))
+                        - t_mean;
+                    num = num + pv * tv;
+                    p_var = p_var + pv * pv;
+                    tx = tx + 1;
+                }
+                ty = ty + 1;
+            }
+            var score = 0.0 - 2.0;
+            if p_var > 0.0 {
+                score = num / vision_pow(p_var * t_var, 0.5);
+            }
+            if score > best {
+                best = score;
+                best_x = x;
+                best_y = y;
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return VisionMatch {
+        found: true, x: best_x, y: best_y,
+        score_milli: toInt(best * 1000.0) };
 }

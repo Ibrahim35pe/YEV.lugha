@@ -1,5 +1,19 @@
-// YEV standard library: text helpers (byte-based, written in YEV).
+// YEV standard library: yev.text (spec 20.2, written in YEV).
 //
+// The catalogued surface (length, contains, startsWith/endsWith,
+// replace, split, join, trim, toUpper/toLower with locale,
+// normalize over UnicodeForm, parseInt/parseFloat returning
+// Result<_, ParseError>, format over Map<String, Any>, graphemes)
+// is implemented in full at the end of this file over the embedded
+// Unicode 15.1 tables in text_unicode.yev, together with UAX #29
+// word/sentence segmentation, full case folding, canonical and
+// compatibility equivalence, and UCA root (DUCET) collation. The
+// older byte-based helpers keep their documented semantics.
+// See docs/closure-text.md for the per-requirement evidence.
+import "text_unicode.yev";
+import "core.yev";
+import "collections.yev";
+
 // Performance note: building a String by concatenating one character
 // at a time is O(n^2) in copied bytes (and, with the current runtime
 // allocator, runs out of memory around a few hundred KB). The helpers
@@ -156,8 +170,10 @@ fn text_is_space(b: Int) -> Bool {
 }
 // Decode the codepoint at byte offset `at` as (codepoint, byte
 // length). Invalid UTF-8 bytes decode as their own byte value with
-// length 1, consistent with the codepoint helpers below; overlong
-// forms and surrogates are not special-cased.
+// length 1, consistent with the codepoint helpers below. Overlong
+// forms, UTF-16 surrogates and values above U+10FFFF are invalid
+// and decode byte by byte (closure fix: they previously decoded to
+// the forbidden codepoint, so e.g. ED A0 80 yielded U+D800).
 fn text_decode_codepoint(s: &String, at: Int) -> (Int, Int) {
     let b = s.byte_at(at);
     if b < 128 {
@@ -189,11 +205,33 @@ fn text_decode_codepoint(s: &String, at: Int) -> (Int, Int) {
         cp = cp * 64 + (c - 128);
         i = i + 1;
     }
+    // Reject overlong forms, surrogates and out-of-range values.
+    if want == 2 && cp < 128 {
+        return (b, 1);
+    }
+    if want == 3 && cp < 2048 {
+        return (b, 1);
+    }
+    if want == 4 && cp < 65536 {
+        return (b, 1);
+    }
+    if cp >= 55296 && cp <= 57343 {
+        return (b, 1);
+    }
+    if cp > 1114111 {
+        return (b, 1);
+    }
     return (cp, want);
 }
-// Encode one codepoint as UTF-8 (invalid values become their low
-// byte, matching byte_string behaviour for 0..255).
+// Encode one codepoint as UTF-8. Invalid values (negative,
+// UTF-16 surrogates, above U+10FFFF) encode as U+FFFD, like Rust
+// char::from_u32(..).unwrap_or(REPLACEMENT) and Python's
+// errors="replace" (closure fix: they previously produced invalid
+// UTF-8 bytes).
 fn text_encode_codepoint(cp: Int) -> String {
+    if cp < 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+        return text_encode_codepoint(65533);
+    }
     if cp < 128 {
         return byte_string(cp);
     }
@@ -1218,27 +1256,10 @@ fn float_to_string_exact(x: Float) -> String {
 // (Previously width was bytes and the pad was truncated by bytes,
 // which could split a UTF-8 sequence.)
 fn text_codepoint_len(s: &String, at: Int) -> Int {
-    let b = s.byte_at(at);
-    var want = 1;
-    if b >= 194 && b <= 223 {
-        want = 2;
-    } else if b >= 224 && b <= 239 {
-        want = 3;
-    } else if b >= 240 && b <= 244 {
-        want = 4;
-    }
-    if at + want > s.len() {
-        return 1;
-    }
-    var i = 1;
-    while i < want {
-        let c = s.byte_at(at + i);
-        if c < 128 || c > 191 {
-            return 1;
-        }
-        i = i + 1;
-    }
-    return want;
+    // Agrees with text_decode_codepoint, including rejecting
+    // overlong forms, surrogates and values above U+10FFFF.
+    let (cp, step) = text_decode_codepoint(s, at);
+    return step;
 }
 fn text_codepoint_count(s: &String) -> Int {
     var count = 0;
@@ -2061,35 +2082,17 @@ fn text_lower_codepoint(cp: Int) -> Int {
     }
     return cp;
 }
+// Full Unicode uppercase (closure fix: previously a hand-listed
+// subset of ranges -- Latin/Greek/Cyrillic only, no ß -> SS, no
+// Armenian/Cherokee/Deseret/fullwidth; now the complete mapping
+// behind toUpper).
 fn text_upper_unicode(s: &String) -> String {
-    var pieces: List<String> = [];
-    var i = 0;
-    while i < s.len() {
-        let (cp, step) = text_decode_codepoint(s, i);
-        let mapped = text_upper_codepoint(cp);
-        if mapped == cp {
-            pieces.push(s.slice(i, i + step));
-        } else {
-            pieces.push(text_encode_codepoint(mapped));
-        }
-        i = i + step;
-    }
-    return text_join_pieces(pieces);
+    return toUpper(s, Option::None);
 }
+// Full Unicode lowercase including final sigma (closure fix:
+// previously a hand-listed subset of ranges; now toLower).
 fn text_lower_unicode(s: &String) -> String {
-    var pieces: List<String> = [];
-    var i = 0;
-    while i < s.len() {
-        let (cp, step) = text_decode_codepoint(s, i);
-        let mapped = text_lower_codepoint(cp);
-        if mapped == cp {
-            pieces.push(s.slice(i, i + step));
-        } else {
-            pieces.push(text_encode_codepoint(mapped));
-        }
-        i = i + step;
-    }
-    return text_join_pieces(pieces);
+    return toLower(s, Option::None);
 }
 // Python str.partition: (before, sep, after) at the first
 // occurrence; (s, "", "") when sep is absent or empty (Python
@@ -2148,4 +2151,2649 @@ fn text_is_ascii(s: &String) -> Bool {
         i = i + 1;
     }
     return true;
+}
+
+// =================================================================
+// yev.text closure (spec 20.2): full Unicode implementation.
+//
+// Conventions for everything below (ch20 general rule): every
+// public function states its effect, errors, approximate cost and
+// permissions. Permissions are none throughout: pure computation
+// over the embedded Unicode 15.1 tables (text_unicode.yev), no
+// I/O, no host locale/Unicode data. Errors: functions are total
+// unless they return Result/Option; invalid UTF-8 bytes in the
+// input are preserved byte-for-byte by the Unicode operations
+// (they travel through the codepoint lists as pseudo-codepoints
+// 0x110000+byte, never match a table entry, and encode back to
+// the same byte), so no input is silently replaced or dropped.
+// Costs are in input codepoints n; table lookups are binary
+// searches over the embedded tables (log of the table size), and
+// each public call fetches the tables it needs once.
+// =================================================================
+
+// ---- embedded-table access (base85 payload, fixed records) ----
+
+// Decode payload character to its base85 digit.
+fn text_b85_digit(c: Int) -> Int {
+    var v = c - 33;
+    if c > 34 {
+        v = v - 1;
+    }
+    if c > 92 {
+        v = v - 1;
+    }
+    return v;
+}
+// Byte i of a base85-packed table.
+fn text_table_byte(table: &String, i: Int) -> Int {
+    let group = i / 4;
+    let at = group * 5;
+    var value = 0;
+    var k = 0;
+    while k < 5 {
+        value = value * 85 + text_b85_digit(table.byte_at(at + k));
+        k = k + 1;
+    }
+    let shift = (3 - i % 4) * 8;
+    var divisor = 1;
+    if shift == 8 {
+        divisor = 256;
+    } else if shift == 16 {
+        divisor = 65536;
+    } else if shift == 24 {
+        divisor = 16777216;
+    }
+    return value / divisor % 256;
+}
+// Big-endian 3-byte and 2-byte integers at byte offset `at`.
+fn text_table_u24(table: &String, at: Int) -> Int {
+    return text_table_byte(table, at) * 65536
+        + text_table_byte(table, at + 1) * 256
+        + text_table_byte(table, at + 2);
+}
+fn text_table_u16(table: &String, at: Int) -> Int {
+    return text_table_byte(table, at) * 256
+        + text_table_byte(table, at + 1);
+}
+// Record count of a fixed-width table.
+fn text_table_records(table: &String, width: Int) -> Int {
+    return table.len() / 5 * 4 / width;
+}
+// Binary search: index of the record whose 3-byte key at offset 0
+// equals cp, or -1. Records must be sorted by key.
+fn text_table_find(table: &String, width: Int, cp: Int) -> Int {
+    var lo = 0;
+    var hi = text_table_records(table, width) - 1;
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let key = text_table_u24(table, mid * width);
+        if key == cp {
+            return mid;
+        }
+        if key < cp {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return 0 - 1;
+}
+// Class of cp in a ranges table (7-byte records start/end/class,
+// non-overlapping, sorted by start), or 0 when in no range.
+fn text_range_class(table: &String, cp: Int) -> Int {
+    if cp < 0 || cp > 1114111 {
+        return 0;
+    }
+    var lo = 0;
+    var hi = text_table_records(table, 7) - 1;
+    var found = 0 - 1;
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        if text_table_u24(table, mid * 7) <= cp {
+            found = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if found < 0 {
+        return 0;
+    }
+    if cp <= text_table_u24(table, found * 7 + 3) {
+        return text_table_byte(table, found * 7 + 6);
+    }
+    return 0;
+}
+// Append the mapped sequence for cp from a seq table (index record
+// cp(3) offset(2) len(1) ..., data = codepoints 3B each) to out.
+// Returns true when cp had an entry.
+fn text_seq_lookup(index: &String, data: &String, width: Int,
+        cp: Int, out: &mut List<Int>) -> Bool {
+    if cp < 0 || cp > 1114111 {
+        return false;
+    }
+    let rec = text_table_find(index, width, cp);
+    if rec < 0 {
+        return false;
+    }
+    let offset = text_table_u16(index, rec * width + 3);
+    let count = text_table_byte(index, rec * width + 5);
+    var i = 0;
+    while i < count {
+        out.push(text_table_u24(data, (offset + i) * 3));
+        i = i + 1;
+    }
+    return true;
+}
+
+// ---- codepoint list conversion ----
+
+// Effect: decode s to codepoints; invalid bytes become
+// 0x110000+byte pseudo-codepoints (see header). Cost O(n).
+fn text_to_codepoints(s: &String) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        let (cp, step) = text_decode_codepoint(s, i);
+        if step == 1 && cp >= 128 {
+            out.push(1114112 + cp);
+        } else {
+            out.push(cp);
+        }
+        i = i + step;
+    }
+    return out;
+}
+// Effect: encode codepoints back to a String; pseudo-codepoints
+// become their original byte, other invalid values U+FFFD.
+// Cost O(n log n) copied bytes via pairwise join.
+fn text_from_codepoints(cps: &List<Int>) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < cps.len() {
+        let cp = cps[i];
+        if cp >= 1114112 && cp < 1114112 + 256 {
+            pieces.push(byte_string(cp - 1114112));
+        } else {
+            pieces.push(text_encode_codepoint(cp));
+        }
+        i = i + 1;
+    }
+    return text_join_pieces(pieces);
+}
+
+// ---- normalization (UAX #15) ----
+
+// The four Unicode normalization forms named by spec 20.2's
+// normalize(text, form: UnicodeForm).
+enum UnicodeForm {
+    NFC,
+    NFD,
+    NFKC,
+    NFKD
+}
+// Effect: the form's name ("NFC" etc). Errors: none. Cost O(1).
+fn unicode_form_name(form: UnicodeForm) -> String {
+    match form {
+        NFC => { return "NFC"; },
+        NFD => { return "NFD"; },
+        NFKC => { return "NFKC"; },
+        NFKD => { return "NFKD"; }
+    };
+    return "";
+}
+// Effect: parse "NFC"/"NFD"/"NFKC"/"NFKD" (any case) to a form.
+// Errors: None for anything else. Cost O(1).
+fn unicode_form_parse(name: &String) -> Option<UnicodeForm> {
+    let up = upper(name);
+    if up == "NFC" {
+        return Option::Some(UnicodeForm::NFC);
+    }
+    if up == "NFD" {
+        return Option::Some(UnicodeForm::NFD);
+    }
+    if up == "NFKC" {
+        return Option::Some(UnicodeForm::NFKC);
+    }
+    if up == "NFKD" {
+        return Option::Some(UnicodeForm::NFKD);
+    }
+    return Option::None;
+}
+// Canonical combining class of cp (0 for starters/unknown).
+fn text_ccc_with(table: &String, cp: Int) -> Int {
+    if cp < 0 || cp > 1114111 {
+        return 0;
+    }
+    let rec = text_table_find(table, 4, cp);
+    if rec < 0 {
+        return 0;
+    }
+    return text_table_byte(table, rec * 4 + 3);
+}
+// Recursively decompose one codepoint (Hangul algorithmic).
+fn text_decompose_one(index: &String, data: &String, cp: Int,
+        compat: Bool, out: &mut List<Int>) -> Unit {
+    if cp >= 44032 && cp <= 55203 {
+        let s_index = cp - 44032;
+        out.push(4352 + s_index / 588);
+        out.push(4449 + (s_index % 588) / 28);
+        let t = s_index % 28;
+        if t > 0 {
+            out.push(4519 + t);
+        }
+        return;
+    }
+    if cp >= 0 && cp <= 1114111 {
+        let rec = text_table_find(index, 8, cp);
+        if rec >= 0 {
+            let kind = text_table_byte(index, rec * 8 + 6);
+            if compat || kind == 0 {
+                let offset = text_table_u16(index, rec * 8 + 3);
+                let count = text_table_byte(index, rec * 8 + 5);
+                var i = 0;
+                while i < count {
+                    text_decompose_one(index, data,
+                        text_table_u24(data, (offset + i) * 3),
+                        compat, out);
+                    i = i + 1;
+                }
+                return;
+            }
+        }
+    }
+    out.push(cp);
+}
+// Decompose a codepoint list, then apply canonical ordering
+// (stable sort of each combining sequence by ccc).
+fn text_decomposed(cps: &List<Int>, compat: Bool) -> List<Int> {
+    let index = tu_decomp_index();
+    let data = tu_decomp_data();
+    let ccc_table = tu_ccc();
+    var out: List<Int> = [];
+    var i = 0;
+    while i < cps.len() {
+        text_decompose_one(&index, &data, cps[i], compat, &mut out);
+        i = i + 1;
+    }
+    // Canonical ordering: insertion step, stable. Combining
+    // classes are computed once and swapped alongside.
+    var cccs: List<Int> = [];
+    var m = 0;
+    while m < out.len() {
+        cccs.push(text_ccc_with(&ccc_table, out[m]));
+        m = m + 1;
+    }
+    var j = 1;
+    while j < out.len() {
+        let cc = cccs[j];
+        if cc != 0 {
+            var k = j;
+            while k > 0 {
+                if cccs[k - 1] <= cc {
+                    k = 0 - 1;
+                } else {
+                    let tmp = out[k];
+                    out[k] = out[k - 1];
+                    out[k - 1] = tmp;
+                    let tmp_cc = cccs[k];
+                    cccs[k] = cccs[k - 1];
+                    cccs[k - 1] = tmp_cc;
+                    k = k - 1;
+                }
+            }
+        }
+        j = j + 1;
+    }
+    return out;
+}
+// Primary composite of (starter, cp), or -1. Hangul algorithmic.
+fn text_composite_with(table: &String, starter: Int,
+        cp: Int) -> Int {
+    // Hangul L + V.
+    if starter >= 4352 && starter <= 4370
+        && cp >= 4449 && cp <= 4469 {
+        return 44032 + ((starter - 4352) * 21 + (cp - 4449)) * 28;
+    }
+    // Hangul LV + T.
+    if starter >= 44032 && starter <= 55203
+        && (starter - 44032) % 28 == 0
+        && cp >= 4520 && cp <= 4546 {
+        return starter + (cp - 4519);
+    }
+    if starter < 0 || starter > 1114111 || cp < 0 || cp > 1114111 {
+        return 0 - 1;
+    }
+    // Binary search over (first, second) 9-byte records.
+    var lo = 0;
+    var hi = text_table_records(table, 9) - 1;
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let first = text_table_u24(table, mid * 9);
+        let second = text_table_u24(table, mid * 9 + 3);
+        if first == starter && second == cp {
+            return text_table_u24(table, mid * 9 + 6);
+        }
+        if first < starter || (first == starter && second < cp) {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return 0 - 1;
+}
+// Canonical composition of an already decomposed+ordered list.
+fn text_composed(cps: &List<Int>) -> List<Int> {
+    let compose_table = tu_compose();
+    let ccc_table = tu_ccc();
+    var out: List<Int> = [];
+    var starter_at = 0 - 1;
+    var last_ccc = 0;
+    var i = 0;
+    while i < cps.len() {
+        let cp = cps[i];
+        let cc = text_ccc_with(&ccc_table, cp);
+        var consumed = false;
+        if starter_at >= 0 && (last_ccc < cc || last_ccc == 0) {
+            let composite = text_composite_with(&compose_table,
+                out[starter_at], cp);
+            if composite >= 0 {
+                out[starter_at] = composite;
+                consumed = true;
+            }
+        }
+        if !consumed {
+            out.push(cp);
+            if cc == 0 {
+                starter_at = out.len() - 1;
+            }
+            last_ccc = cc;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Normalize a codepoint list to the given form.
+fn text_normalize_cps(cps: &List<Int>,
+        form: UnicodeForm) -> List<Int> {
+    var compat = false;
+    var compose = false;
+    match form {
+        NFC => { compose = true; },
+        NFD => {},
+        NFKC => { compat = true; compose = true; },
+        NFKD => { compat = true; }
+    };
+    let decomposed = text_decomposed(cps, compat);
+    if compose {
+        return text_composed(&decomposed);
+    }
+    return decomposed;
+}
+// Effect: normalize(text, form) from spec 20.2 -- full UAX #15
+// NFC/NFD/NFKC/NFKD over Unicode 15.1, including Hangul
+// algorithmic decomposition/composition, canonical ordering and
+// composition exclusions. Errors: none; invalid bytes pass
+// through unchanged. Cost O(n log table). Permissions: none.
+fn normalize(text: &String, form: UnicodeForm) -> String {
+    let cps = text_to_codepoints(text);
+    return text_from_codepoints(&text_normalize_cps(&cps, form));
+}
+// Effect: true when text is already in the given form. Cost: one
+// normalization, O(n log table). Errors/permissions: none.
+fn text_is_normalized(text: &String, form: UnicodeForm) -> Bool {
+    return normalize(text, form) == text.slice(0, text.len());
+}
+// Effect: canonical equivalence (NFC equality): "é" as one
+// codepoint equals "e" + combining acute. Cost O(n log table).
+fn text_equal_canonical(a: &String, b: &String) -> Bool {
+    return normalize(a, UnicodeForm::NFC)
+        == normalize(b, UnicodeForm::NFC);
+}
+// Effect: compatibility equivalence (NFKC equality): "ﬁ" equals
+// "fi", "①" equals "1". Cost O(n log table).
+fn text_equal_compat(a: &String, b: &String) -> Bool {
+    return normalize(a, UnicodeForm::NFKC)
+        == normalize(b, UnicodeForm::NFKC);
+}
+
+// ---- full case mapping and folding ----
+//
+// Full (possibly multi-codepoint) mappings from SpecialCasing
+// unconditional entries + UnicodeData simple mappings, so
+// ß -> SS, ﬀ -> FF, İ -> i + combining dot above, etc. The
+// conditional SpecialCasing rules are implemented as logic:
+// Final_Sigma for Greek lowercasing, Turkic (tr/az) dotted and
+// dotless I, Lithuanian (lt) dot retention/removal. A locale is
+// a BCP 47 tag; only its language subtag matters here, unknown
+// locales use the default Unicode mapping (documented, like
+// ICU's root). Cost O(n log table) per call.
+
+// Language subtag of a locale tag, lowercased ("tr-TR" -> "tr").
+fn text_locale_language(locale: &String) -> String {
+    var end = 0;
+    while end < locale.len() && locale.byte_at(end) != 45
+        && locale.byte_at(end) != 95 {
+        end = end + 1;
+    }
+    return lower(&locale.slice(0, end));
+}
+fn text_locale_is_turkic(lang: &String) -> Bool {
+    return lang == "tr" || lang == "az";
+}
+// True when some cased character precedes index i, skipping
+// case-ignorable characters (Final_Sigma context, UAX/SpecialCasing).
+fn text_cased_before(cps: &List<Int>, i: Int, cased: &String,
+        ignorable: &String) -> Bool {
+    var j = i - 1;
+    while j >= 0 {
+        if text_range_class(cased, cps[j]) != 0 {
+            return true;
+        }
+        if text_range_class(ignorable, cps[j]) == 0 {
+            return false;
+        }
+        j = j - 1;
+    }
+    return false;
+}
+fn text_cased_after(cps: &List<Int>, i: Int, cased: &String,
+        ignorable: &String) -> Bool {
+    var j = i + 1;
+    while j < cps.len() {
+        if text_range_class(cased, cps[j]) != 0 {
+            return true;
+        }
+        if text_range_class(ignorable, cps[j]) == 0 {
+            return false;
+        }
+        j = j + 1;
+    }
+    return false;
+}
+// Soft-dotted characters for the Lithuanian After_Soft_Dotted
+// condition (i, j, į and friends, both cases).
+fn text_is_soft_dotted(cp: Int) -> Bool {
+    return cp == 105 || cp == 106 || cp == 303 || cp == 616
+        || cp == 669 || cp == 690 || cp == 73 || cp == 74
+        || cp == 302;
+}
+// Map one string's codepoints with a case table plus the
+// conditional rules. mode: 0 upper, 1 lower, 2 title-first-cased
+// handled by caller, 3 fold.
+fn text_case_map_cps(cps: &List<Int>, mode: Int,
+        lang: &String) -> List<Int> {
+    var index = "";
+    var data = "";
+    if mode == 0 {
+        index = tu_case_upper_index();
+        data = tu_case_upper_data();
+    } else if mode == 1 {
+        index = tu_case_lower_index();
+        data = tu_case_lower_data();
+    } else if mode == 2 {
+        index = tu_case_title_index();
+        data = tu_case_title_data();
+    } else {
+        index = tu_case_fold_index();
+        data = tu_case_fold_data();
+    }
+    let cased = tu_cased();
+    let ignorable = tu_case_ignorable();
+    let ccc_table = tu_ccc();
+    let turkic = text_locale_is_turkic(lang);
+    let lithuanian = lang == "lt";
+    var out: List<Int> = [];
+    var i = 0;
+    while i < cps.len() {
+        let cp = cps[i];
+        var handled = true;
+        if mode == 0 && turkic && cp == 105 {
+            out.push(304);
+        } else if mode == 0 && lithuanian && cp == 775
+            && i > 0 && text_is_soft_dotted(cps[i - 1]) {
+            // lt After_Soft_Dotted: dot above is removed in upper.
+        } else if mode == 1 && cp == 931
+            && text_cased_before(cps, i, &cased, &ignorable)
+            && !text_cased_after(cps, i, &cased, &ignorable) {
+            out.push(962);
+        } else if mode == 1 && turkic && cp == 304 {
+            out.push(105);
+        } else if mode == 1 && turkic && cp == 73 {
+            if i + 1 < cps.len() && cps[i + 1] == 775 {
+                // I + dot above -> i (dot consumed, After_I).
+                out.push(105);
+                i = i + 1;
+            } else {
+                out.push(305);
+            }
+        } else if mode == 1 && lithuanian
+            && (cp == 73 || cp == 74 || cp == 302)
+            && i + 1 < cps.len()
+            && text_ccc_with(&ccc_table, cps[i + 1]) == 230 {
+            // lt More_Above: retain the dot before an accent.
+            if cp == 73 {
+                out.push(105);
+            } else if cp == 74 {
+                out.push(106);
+            } else {
+                out.push(303);
+            }
+            out.push(775);
+        } else if mode == 1 && lithuanian && cp == 204 {
+            out.push(105);
+            out.push(775);
+            out.push(768);
+        } else if mode == 1 && lithuanian && cp == 205 {
+            out.push(105);
+            out.push(775);
+            out.push(769);
+        } else if mode == 1 && lithuanian && cp == 296 {
+            out.push(105);
+            out.push(775);
+            out.push(771);
+        } else if mode == 3 && turkic && cp == 73 {
+            out.push(305);
+        } else if mode == 3 && turkic && cp == 304 {
+            out.push(105);
+        } else {
+            handled = false;
+        }
+        if !handled {
+            if !text_seq_lookup(&index, &data, 7, cp, &mut out) {
+                out.push(cp);
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Effect: toUpper(text, locale) from spec 20.2 -- full Unicode
+// uppercase; locale None = default mapping, Some("tr") etc for
+// language rules. Errors: none. Cost O(n log table).
+fn toUpper(text: &String, locale: Option<String>) -> String {
+    var lang = "";
+    match locale {
+        Some(tag) => { lang = text_locale_language(&tag); },
+        None => {}
+    };
+    let cps = text_to_codepoints(text);
+    return text_from_codepoints(&text_case_map_cps(&cps, 0, &lang));
+}
+// Effect: toLower(text, locale) from spec 20.2 -- full Unicode
+// lowercase including final sigma and Turkic/Lithuanian rules.
+fn toLower(text: &String, locale: Option<String>) -> String {
+    var lang = "";
+    match locale {
+        Some(tag) => { lang = text_locale_language(&tag); },
+        None => {}
+    };
+    let cps = text_to_codepoints(text);
+    return text_from_codepoints(&text_case_map_cps(&cps, 1, &lang));
+}
+// Effect: full Unicode case folding (CaseFolding C+F), the
+// caseless-matching normal form: ß -> ss, Σ/ς -> σ. Turkic
+// folding via text_casefold_locale. Cost O(n log table).
+fn text_casefold(text: &String) -> String {
+    let cps = text_to_codepoints(text);
+    let lang = "";
+    return text_from_codepoints(&text_case_map_cps(&cps, 3, &lang));
+}
+fn text_casefold_locale(text: &String,
+        locale: Option<String>) -> String {
+    var lang = "";
+    match locale {
+        Some(tag) => { lang = text_locale_language(&tag); },
+        None => {}
+    };
+    let cps = text_to_codepoints(text);
+    return text_from_codepoints(&text_case_map_cps(&cps, 3, &lang));
+}
+// Effect: caseless equality via case folding (also canonical:
+// both sides NFC-normalized first, per Unicode caseless matching
+// recommendation D144). Cost O(n log table).
+fn text_equal_casefold(a: &String, b: &String) -> Bool {
+    return text_casefold(&normalize(a, UnicodeForm::NFC))
+        == text_casefold(&normalize(b, UnicodeForm::NFC));
+}
+// Effect: titlecase the first cased character, lowercase the
+// rest (Unicode titlecase mapping, e.g. ǳ -> ǲ, ß -> Ss).
+fn text_capitalize_unicode(text: &String,
+        locale: Option<String>) -> String {
+    var lang = "";
+    match locale {
+        Some(tag) => { lang = text_locale_language(&tag); },
+        None => {}
+    };
+    let cps = text_to_codepoints(text);
+    let cased = tu_cased();
+    var out: List<Int> = [];
+    var i = 0;
+    var done = false;
+    while i < cps.len() {
+        if !done && text_range_class(&cased, cps[i]) != 0 {
+            var one: List<Int> = [cps[i]];
+            let titled = text_case_map_cps(&one, 2, &lang);
+            var j = 0;
+            while j < titled.len() {
+                out.push(titled[j]);
+                j = j + 1;
+            }
+            done = true;
+            i = i + 1;
+            // Lowercase the remainder as one context.
+            var rest: List<Int> = [];
+            while i < cps.len() {
+                rest.push(cps[i]);
+                i = i + 1;
+            }
+            let lowered = text_case_map_cps(&rest, 1, &lang);
+            var k = 0;
+            while k < lowered.len() {
+                out.push(lowered[k]);
+                k = k + 1;
+            }
+        } else {
+            out.push(cps[i]);
+            i = i + 1;
+        }
+    }
+    return text_from_codepoints(&out);
+}
+
+// ---- UAX #29 segmentation: grapheme, word, sentence ----
+//
+// Extended grapheme clusters (GB1-GB999 including GB9c Indic
+// conjuncts and GB11 emoji ZWJ sequences), word boundaries
+// (WB1-WB999) and sentence boundaries (SB1-SB11) over Unicode
+// 15.1 property tables. Each *_boundaries function returns byte
+// offsets into the original string, always including 0 and
+// text.len(); the segment functions slice the original, so
+// invalid bytes are preserved. Cost O(n log table).
+
+// Byte offset of each codepoint start, plus the final length.
+fn text_codepoint_offsets(s: &String) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < s.len() {
+        out.push(i);
+        let (cp, step) = text_decode_codepoint(s, i);
+        i = i + step;
+    }
+    out.push(s.len());
+    return out;
+}
+// Slice s at boundary offsets into segments.
+fn text_segments_at(s: &String,
+        boundaries: &List<Int>) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i + 1 < boundaries.len() {
+        out.push(s.slice(boundaries[i], boundaries[i + 1]));
+        i = i + 1;
+    }
+    return out;
+}
+// Grapheme cluster boundaries (byte offsets).
+fn text_grapheme_boundaries(s: &String) -> List<Int> {
+    let cps = text_to_codepoints(s);
+    let offsets = text_codepoint_offsets(s);
+    let gcb = tu_gcb();
+    let incb = tu_incb();
+    let ext_pict = tu_ext_pict();
+    var classes: List<Int> = [];
+    var i = 0;
+    while i < cps.len() {
+        classes.push(text_range_class(&gcb, cps[i]));
+        i = i + 1;
+    }
+    var out: List<Int> = [0];
+    var ri_run = 0;
+    // GB11 state: 1 = Extended_Pictographic seen, then Extend*;
+    // 2 = ... ZWJ seen (next Extended_Pictographic joins).
+    var pict_state = 0;
+    // GB9c state: 1 = InCB Consonant seen, then (Extend|Linker)*;
+    // 2 = a Linker has been seen in that run.
+    var incb_state = 0;
+    i = 0;
+    while i < cps.len() {
+        if i > 0 {
+            let prev = classes[i - 1];
+            let cur = classes[i];
+            var brk = true;
+            if prev == 2 && cur == 3 {
+                brk = false;  // GB3 CR x LF
+            } else if prev == 1 || prev == 2 || prev == 3 {
+                brk = true;  // GB4
+            } else if cur == 1 || cur == 2 || cur == 3 {
+                brk = true;  // GB5
+            } else if prev == 9
+                && (cur == 9 || cur == 10 || cur == 12 || cur == 13) {
+                brk = false;  // GB6
+            } else if (prev == 12 || prev == 10)
+                && (cur == 10 || cur == 11) {
+                brk = false;  // GB7
+            } else if (prev == 13 || prev == 11) && cur == 11 {
+                brk = false;  // GB8
+            } else if cur == 4 || cur == 5 {
+                brk = false;  // GB9 x (Extend|ZWJ)
+            } else if cur == 8 {
+                brk = false;  // GB9a x SpacingMark
+            } else if prev == 7 {
+                brk = false;  // GB9b Prepend x
+            } else if incb_state == 2
+                && text_range_class(&incb, cps[i]) == 1 {
+                brk = false;  // GB9c
+            } else if pict_state == 2
+                && text_range_class(&ext_pict, cps[i]) != 0 {
+                brk = false;  // GB11
+            } else if prev == 6 && cur == 6 && ri_run % 2 == 1 {
+                brk = false;  // GB12/13 RI pairs
+            }
+            if brk {
+                out.push(offsets[i]);
+                ri_run = 0;
+                pict_state = 0;
+                incb_state = 0;
+            }
+        }
+        // Update run states with cps[i].
+        if classes[i] == 6 {
+            ri_run = ri_run + 1;
+        } else {
+            ri_run = 0;
+        }
+        if text_range_class(&ext_pict, cps[i]) != 0 {
+            pict_state = 1;
+        } else if pict_state == 1 && classes[i] == 4 {
+            // Extend keeps GB11 state.
+        } else if pict_state == 1 && classes[i] == 5 {
+            pict_state = 2;
+        } else {
+            pict_state = 0;
+        }
+        let ic = text_range_class(&incb, cps[i]);
+        if ic == 1 {
+            incb_state = 1;
+        } else if incb_state >= 1 && ic == 2 {
+            incb_state = 2;
+        } else if incb_state >= 1 && ic == 3 {
+            // InCB Extend keeps GB9c state.
+        } else {
+            incb_state = 0;
+        }
+        i = i + 1;
+    }
+    if s.len() > 0 {
+        out.push(s.len());
+    }
+    return out;
+}
+// Effect: graphemes(text) from spec 20.2 -- the extended
+// grapheme clusters (user-perceived characters): family emoji,
+// flags, Indic conjuncts and combining sequences each stay one
+// element. (Spec signature returns Iterator<String>; YEV
+// generators/iterators materialize as List<String>, the same
+// adaptation as collections.) Errors: none. Cost O(n log table).
+fn graphemes(text: &String) -> List<String> {
+    return text_segments_at(text, &text_grapheme_boundaries(text));
+}
+// Effect: number of grapheme clusters. Cost O(n log table).
+fn grapheme_count(text: &String) -> Int {
+    let boundaries = text_grapheme_boundaries(text);
+    if boundaries.len() == 0 {
+        return 0;
+    }
+    return boundaries.len() - 1;
+}
+// Effect: grapheme at index i, or None out of range.
+fn text_grapheme_at(text: &String, i: Int) -> Option<String> {
+    let parts = graphemes(text);
+    if i < 0 || i >= parts.len() {
+        return Option::None;
+    }
+    return Option::Some(parts[i].slice(0, parts[i].len()));
+}
+// Effect: slice by grapheme indices [start, end), clamped.
+fn text_slice_graphemes(text: &String, start: Int,
+        end: Int) -> String {
+    let boundaries = text_grapheme_boundaries(text);
+    let count = boundaries.len() - 1;
+    var lo = start;
+    var hi = end;
+    if lo < 0 {
+        lo = 0;
+    }
+    if hi > count {
+        hi = count;
+    }
+    if lo >= hi || count <= 0 {
+        return "";
+    }
+    return text.slice(boundaries[lo], boundaries[hi]);
+}
+// Effect: reverse by grapheme cluster, so emoji/combining
+// sequences survive reversal intact.
+fn text_reverse_graphemes(text: &String) -> String {
+    let parts = graphemes(text);
+    var pieces: List<String> = [];
+    var i = parts.len() - 1;
+    while i >= 0 {
+        pieces.push(parts[i].slice(0, parts[i].len()));
+        i = i - 1;
+    }
+    return text_join_pieces(pieces);
+}
+
+// Word boundaries (byte offsets), UAX #29 WB1-WB999.
+fn text_word_boundaries(s: &String) -> List<Int> {
+    let cps = text_to_codepoints(s);
+    let offsets = text_codepoint_offsets(s);
+    let wb = tu_wb();
+    let ext_pict = tu_ext_pict();
+    var classes: List<Int> = [];
+    var i = 0;
+    while i < cps.len() {
+        classes.push(text_range_class(&wb, cps[i]));
+        i = i + 1;
+    }
+    var out: List<Int> = [0];
+    var ri_run = 0;
+    i = 1;
+    while i < cps.len() {
+        let prev = classes[i - 1];
+        let cur = classes[i];
+        // Significant neighbours, skipping Extend/Format/ZWJ (WB4).
+        var p = i - 1;
+        while p >= 0 && (classes[p] == 4 || classes[p] == 7
+            || classes[p] == 5) {
+            p = p - 1;
+        }
+        var q = i;
+        while q < cps.len() && (classes[q] == 4 || classes[q] == 7
+            || classes[q] == 5) {
+            q = q + 1;
+        }
+        let sig_prev = if p >= 0 { classes[p] } else { 0 };
+        let sig_cur = if q < cps.len() { classes[q] } else { 0 };
+        var brk = true;
+        if prev == 1 && cur == 2 {
+            brk = false;  // WB3
+        } else if prev == 1 || prev == 2 || prev == 3 {
+            brk = true;  // WB3a
+        } else if cur == 1 || cur == 2 || cur == 3 {
+            brk = true;  // WB3b
+        } else if prev == 5
+            && text_range_class(&ext_pict, cps[i]) != 0 {
+            brk = false;  // WB3c
+        } else if prev == 18 && cur == 18 {
+            brk = false;  // WB3d
+        } else if cur == 4 || cur == 7 || cur == 5 {
+            brk = false;  // WB4
+        } else if (sig_prev == 10 || sig_prev == 9)
+            && (sig_cur == 10 || sig_cur == 9) {
+            brk = false;  // WB5 (Extend/Format/ZWJ ignored, WB4)
+        } else if brk && p >= 0 && q < cps.len() {
+            // Rules with a mid character / lookahead. Here the
+            // boundary is between i-1 and i; the significant
+            // characters around it are sig_prev (at p) and the
+            // first significant at/after i (at q). When i itself
+            // is significant, q == i.
+            // Significant character before the boundary is at
+            // p; before_mid is the significant class before it.
+            let mid = sig_prev;
+            let before_mid = if p >= 1 {
+                text_wb_sig_before(&classes, p)
+            } else { 0 };
+            let after_cur = text_wb_sig_after(&classes, i + 1);
+            if (sig_prev == 10 || sig_prev == 9)
+                && (cur == 14 || cur == 13 || cur == 11)
+                && (after_cur == 10 || after_cur == 9) {
+                brk = false;  // WB6
+            } else if (before_mid == 10 || before_mid == 9)
+                && (mid == 14 || mid == 13 || mid == 11)
+                && (cur == 10 || cur == 9) {
+                brk = false;  // WB7
+            } else if sig_prev == 9 && cur == 11 {
+                brk = false;  // WB7a
+            } else if sig_prev == 9 && cur == 12
+                && after_cur == 9 {
+                brk = false;  // WB7b
+            } else if before_mid == 9 && mid == 12 && cur == 9 {
+                brk = false;  // WB7c
+            } else if sig_prev == 16 && sig_cur == 16 {
+                brk = false;  // WB8
+            } else if (sig_prev == 10 || sig_prev == 9)
+                && sig_cur == 16 {
+                brk = false;  // WB9
+            } else if sig_prev == 16
+                && (sig_cur == 10 || sig_cur == 9) {
+                brk = false;  // WB10
+            } else if before_mid == 16
+                && (mid == 15 || mid == 13 || mid == 11)
+                && cur == 16 {
+                brk = false;  // WB11
+            } else if sig_prev == 16
+                && (cur == 15 || cur == 13 || cur == 11)
+                && after_cur == 16 {
+                brk = false;  // WB12
+            } else if sig_prev == 8 && sig_cur == 8 {
+                brk = false;  // WB13
+            } else if (sig_prev == 10 || sig_prev == 9
+                || sig_prev == 16 || sig_prev == 8
+                || sig_prev == 17) && cur == 17 {
+                brk = false;  // WB13a
+            } else if sig_prev == 17
+                && (cur == 10 || cur == 9 || cur == 16
+                    || cur == 8) {
+                brk = false;  // WB13b
+            } else if cur == 6 && sig_prev == 6
+                && text_wb_ri_run(&classes, p) % 2 == 1 {
+                brk = false;  // WB15/16 RI pairs
+            }
+        }
+        if brk {
+            out.push(offsets[i]);
+            ri_run = 0;
+        }
+        if classes[i - 1] == 6 {
+            ri_run = ri_run + 1;
+        } else if brk {
+            ri_run = 0;
+        }
+        i = i + 1;
+    }
+    if s.len() > 0 {
+        out.push(s.len());
+    }
+    return out;
+}
+// Class of the last significant (non Extend/Format/ZWJ)
+// character strictly before index i, or 0.
+fn text_wb_sig_before(classes: &List<Int>, i: Int) -> Int {
+    var p = i - 1;
+    while p >= 0 {
+        if classes[p] != 4 && classes[p] != 7 && classes[p] != 5 {
+            return classes[p];
+        }
+        p = p - 1;
+    }
+    return 0;
+}
+// Class of the first significant character at/after index i, or 0.
+fn text_wb_sig_after(classes: &List<Int>, i: Int) -> Int {
+    var q = i;
+    while q < classes.len() {
+        if classes[q] != 4 && classes[q] != 7 && classes[q] != 5 {
+            return classes[q];
+        }
+        q = q + 1;
+    }
+    return 0;
+}
+// Number of significant Regional_Indicator characters in the
+// run ending at index p (Extend/Format/ZWJ ignored, WB4).
+fn text_wb_ri_run(classes: &List<Int>, p: Int) -> Int {
+    var count = 0;
+    var j = p;
+    var done = false;
+    while j >= 0 && !done {
+        if classes[j] == 6 {
+            count = count + 1;
+            j = j - 1;
+        } else if classes[j] == 4 || classes[j] == 7
+            || classes[j] == 5 {
+            j = j - 1;
+        } else {
+            done = true;
+        }
+    }
+    return count;
+}
+// Effect: UAX #29 word segments (words, numbers, punctuation and
+// whitespace runs each as segments; joining them reproduces the
+// input). Errors: none. Cost O(n log table).
+fn words(text: &String) -> List<String> {
+    return text_segments_at(text, &text_word_boundaries(text));
+}
+// Effect: titlecase each word segment (first cased character
+// titlecased, rest lowercased), locale-aware -- ICU
+// u_strToTitle semantics. Cost O(n log table).
+fn text_titlecase(text: &String, locale: Option<String>) -> String {
+    var lang = "";
+    match locale {
+        Some(tag) => { lang = text_locale_language(&tag); },
+        None => {}
+    };
+    let parts = words(text);
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < parts.len() {
+        pieces.push(text_capitalize_unicode(&parts[i],
+            Option::Some(lang.slice(0, lang.len()))));
+        i = i + 1;
+    }
+    return text_join_pieces(pieces);
+}
+
+// Sentence boundaries (byte offsets), UAX #29 SB1-SB11.
+fn text_sentence_boundaries(s: &String) -> List<Int> {
+    let cps = text_to_codepoints(s);
+    let offsets = text_codepoint_offsets(s);
+    let sb = tu_sb();
+    var classes: List<Int> = [];
+    var i = 0;
+    while i < cps.len() {
+        classes.push(text_range_class(&sb, cps[i]));
+        i = i + 1;
+    }
+    var out: List<Int> = [0];
+    i = 1;
+    while i < cps.len() {
+        let prev = classes[i - 1];
+        let cur = classes[i];
+        var brk = true;
+        if prev == 1 && cur == 2 {
+            brk = false;  // SB3
+        } else if prev == 3 || prev == 1 || prev == 2 {
+            brk = true;  // SB4
+        } else if cur == 4 || cur == 5 {
+            brk = false;  // SB5 x (Extend|Format)
+        } else {
+            // Significant context ignoring Extend/Format (SB5),
+            // then Close/Sp chains for SB8-SB11.
+            let sig_prev = text_sb_sig_before(&classes, i);
+            if sig_prev == 11 && cur == 10 {
+                brk = false;  // SB6 ATerm x Numeric
+            } else if cur == 8
+                && text_sb_aterm_upper_lower(&classes, i) {
+                brk = false;  // SB7 (Upper|Lower) ATerm x Upper
+            } else if cur == 7
+                && text_sb_term_chain(&classes, i, 2) {
+                brk = false;  // SB8 ATerm Close* Sp* x Lower
+            } else if (cur == 12 || cur == 13 || cur == 11)
+                && text_sb_term_chain(&classes, i, 1) {
+                brk = false;  // SB8a (STerm|ATerm) Close* Sp* x ..
+            } else if (cur == 14 || cur == 6 || cur == 3
+                || cur == 1 || cur == 2)
+                && text_sb_term_chain(&classes, i, 0) {
+                brk = false;  // SB9
+            } else if (cur == 6 || cur == 3 || cur == 1
+                || cur == 2)
+                && text_sb_term_chain(&classes, i, 1) {
+                brk = false;  // SB10
+            } else if cur == 14
+                && text_sb_term_chain(&classes, i, 1)
+                && text_sb_lookahead_lower(&classes, i) {
+                // SB8 lookahead: inside an ATerm (Close|Sp)* run
+                // that ends at a Lower, no break (e.g.
+                // "etc.)' '(the" stays one sentence).
+                brk = false;
+            } else if text_sb_term_chain(&classes, i, 1)
+                && !text_sb_is_term(cur) {
+                // SB11: break after (STerm|ATerm) Close* Sp*
+                // (Sep|CR|LF)? -- i.e. this boundary is the break,
+                // unless a rule above kept it together. But only
+                // when the chain is complete: the previous
+                // significant char is not itself Close/Sp still
+                // awaiting its terminator context... SB9/SB10
+                // already handled Close/Sp/Sep on the right.
+                brk = true;
+            } else if !text_sb_term_chain(&classes, i, 1) {
+                brk = false;  // SB998: no break otherwise
+            }
+        }
+        if brk {
+            out.push(offsets[i]);
+        }
+        i = i + 1;
+    }
+    if s.len() > 0 {
+        out.push(s.len());
+    }
+    return out;
+}
+fn text_sb_is_term(cls: Int) -> Bool {
+    return cls == 11 || cls == 13;
+}
+// Last significant (non Extend/Format) class before index i.
+fn text_sb_sig_before(classes: &List<Int>, i: Int) -> Int {
+    var p = i - 1;
+    while p >= 0 {
+        if classes[p] != 4 && classes[p] != 5 {
+            return classes[p];
+        }
+        p = p - 1;
+    }
+    return 0;
+}
+// SB7 context: significant chars before i are ATerm preceded by
+// Upper or Lower.
+fn text_sb_aterm_upper_lower(classes: &List<Int>,
+        i: Int) -> Bool {
+    var p = i - 1;
+    while p >= 0 && (classes[p] == 4 || classes[p] == 5) {
+        p = p - 1;
+    }
+    if p < 0 || classes[p] != 11 {
+        return false;
+    }
+    p = p - 1;
+    while p >= 0 && (classes[p] == 4 || classes[p] == 5) {
+        p = p - 1;
+    }
+    return p >= 0 && (classes[p] == 8 || classes[p] == 7);
+}
+// True when the significant context before i ends with a
+// sentence terminator chain (Extend/Format ignored, SB5):
+//   mode 0: (STerm|ATerm) Close*          (SB9)
+//   mode 1: (STerm|ATerm) Close* Sp*      (SB8a/SB10/SB11)
+//   mode 2: ATerm (Close|Sp)*             (SB8)
+fn text_sb_term_chain(classes: &List<Int>, i: Int,
+        mode: Int) -> Bool {
+    var p = i - 1;
+    if mode == 2 {
+        while p >= 0 && (classes[p] == 14 || classes[p] == 6
+            || classes[p] == 4 || classes[p] == 5) {
+            p = p - 1;
+        }
+        return p >= 0 && classes[p] == 11;
+    }
+    if mode == 1 {
+        while p >= 0 && (classes[p] == 6 || classes[p] == 4
+            || classes[p] == 5) {
+            p = p - 1;
+        }
+    }
+    while p >= 0 && (classes[p] == 14 || classes[p] == 4
+        || classes[p] == 5) {
+        p = p - 1;
+    }
+    return p >= 0 && text_sb_is_term(classes[p]);
+}
+// True when skipping Close/Sp/Extend/Format from i reaches a
+// Lower (SB8 lookahead).
+fn text_sb_lookahead_lower(classes: &List<Int>, i: Int) -> Bool {
+    var q = i;
+    while q < classes.len() && (classes[q] == 14
+        || classes[q] == 6 || classes[q] == 4
+        || classes[q] == 5) {
+        q = q + 1;
+    }
+    return q < classes.len() && classes[q] == 7;
+}
+// Effect: UAX #29 sentence segments. Errors: none.
+// Cost O(n log table).
+fn sentences(text: &String) -> List<String> {
+    return text_segments_at(text, &text_sentence_boundaries(text));
+}
+
+// ---- UCA root collation (DUCET) ----
+//
+// Unicode Collation Algorithm over the embedded DUCET table
+// (allkeys.txt 15.1): NFD first, longest contraction match
+// (including discontiguous contractions blocked by intervening
+// combining marks), expansions, implicit weights for CJK and
+// unassigned codepoints, variable weights treated as
+// non-ignorable (the root default, as in ICU's root collator).
+// Strengths: 1 primary (base letters), 2 +accents, 3 +case and
+// variants, 4 +quaternary, 5 identical (codepoint tiebreak).
+// Locale tailorings are yev.localization territory; this is the
+// language-neutral root order every locale starts from.
+
+// Collation elements of one string as parallel lists.
+struct TextCollationElements {
+    primary: List<Int>,
+    secondary: List<Int>,
+    tertiary: List<Int>,
+    variable: List<Bool>
+}
+fn text_collation_elements_new() -> TextCollationElements {
+    return TextCollationElements {
+        primary: [], secondary: [], tertiary: [], variable: []
+    };
+}
+fn text_collation_push(out: &mut TextCollationElements,
+        primary: Int, secondary: Int, tertiary: Int,
+        variable: Bool) -> Unit {
+    out.primary.push(primary);
+    out.secondary.push(secondary);
+    out.tertiary.push(tertiary);
+    out.variable.push(variable);
+}
+// Append the elements of collation index record `rec`.
+fn text_collation_push_record(data: &String, index: &String,
+        rec: Int, out: &mut TextCollationElements) -> Unit {
+    let elem_offset = text_table_u16(index, rec * 9 + 3);
+    let count = text_table_byte(index, rec * 9 + 8);
+    var i = 0;
+    while i < count {
+        let at = (elem_offset + i) * 4;
+        let primary = text_table_u16(data, at);
+        let packed = text_table_u16(data, at + 2);
+        text_collation_push(out, primary, packed / 32 % 512,
+            packed % 32, packed >= 16384);
+        i = i + 1;
+    }
+}
+// Implicit weights (UCA S2.2) for codepoints with no DUCET entry.
+fn text_collation_implicit(cp: Int,
+        out: &mut TextCollationElements) -> Unit {
+    var base = 64448;  // 0xFBC0: other unassigned
+    if cp >= 13312 && cp <= 19903 {
+        base = 64320;  // 0xFB40: CJK ext A
+    } else if (cp >= 19968 && cp <= 40959)
+        || (cp >= 63744 && cp <= 64255) {
+        base = 64256;  // 0xFB00: CJK unified + compatibility
+    } else if cp >= 131072 && cp <= 195103 {
+        base = 64384;  // 0xFB80: CJK ext B+
+    } else if cp >= 983040 {
+        base = 64448;
+    }
+    if cp < 0 || cp > 1114111 {
+        // Invalid byte pseudo-codepoint: sort after everything,
+        // ordered by byte value, never equal to a real character.
+        text_collation_push(out, 65533, 32, 2, false);
+        text_collation_push(out, 32768 + (cp - 1114112), 0, 0,
+            false);
+        return;
+    }
+    text_collation_push(out, base + cp / 32768, 32, 2, false);
+    text_collation_push(out, cp % 32768 + 32768, 0, 0, false);
+}
+// First index record with first_cp == cp, or -1. The index is
+// sorted by (first_cp, key length descending, key).
+fn text_collation_first_record(index: &String, cp: Int) -> Int {
+    var lo = 0;
+    var hi = text_table_records(index, 9) - 1;
+    var found = 0 - 1;
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let key = text_table_u24(index, mid * 9);
+        if key == cp {
+            found = mid;
+            hi = mid - 1;
+        } else if key < cp {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return found;
+}
+// Try to match contraction record `rec` at cps[start]; returns
+// the list of consumed input indices, or [] when it does not
+// match. Discontiguous matching: a later key character may match
+// past intervening combining marks that do not block it
+// (intervening ccc greater than the matched character's ccc).
+fn text_collation_match(index: &String, keys: &String,
+        ccc_table: &String, rec: Int, cps: &List<Int>,
+        start: Int) -> List<Int> {
+    let key_len = text_table_byte(index, rec * 9 + 7);
+    let key_offset = text_table_u16(index, rec * 9 + 5);
+    var consumed: List<Int> = [start];
+    var pos = start;
+    var k = 1;
+    while k < key_len {
+        let want = text_table_u24(keys, (key_offset + k - 1) * 3);
+        let want_ccc = text_ccc_with(ccc_table, want);
+        var scan = pos + 1;
+        var matched = 0 - 1;
+        var blocked = false;
+        while scan < cps.len() && !blocked && matched < 0 {
+            if cps[scan] == want {
+                matched = scan;
+            } else {
+                let cc = text_ccc_with(ccc_table, cps[scan]);
+                if cc == 0 || cc <= want_ccc {
+                    blocked = true;
+                }
+                scan = scan + 1;
+            }
+        }
+        if matched < 0 {
+            var empty: List<Int> = [];
+            return empty;
+        }
+        consumed.push(matched);
+        pos = matched;
+        k = k + 1;
+    }
+    return consumed;
+}
+// Collation elements for a codepoint list (NFD applied by caller
+// through text_collation_elements).
+fn text_collation_elements_cps(cps: &List<Int>)
+        -> TextCollationElements {
+    let index = tu_coll_index();
+    let keys = tu_coll_keys();
+    let data = tu_coll_data();
+    let ccc_table = tu_ccc();
+    var out = text_collation_elements_new();
+    var used: List<Bool> = [];
+    var i = 0;
+    while i < cps.len() {
+        used.push(false);
+        i = i + 1;
+    }
+    i = 0;
+    while i < cps.len() {
+        if used[i] {
+            i = i + 1;
+        } else {
+            let cp = cps[i];
+            var done = false;
+            if cp >= 0 && cp <= 1114111 {
+                var rec = text_collation_first_record(&index, cp);
+                while rec >= 0 && !done
+                    && text_table_u24(&index, rec * 9) == cp {
+                    let consumed = text_collation_match(&index,
+                        &keys, &ccc_table, rec, cps, i);
+                    if consumed.len() > 0 {
+                        text_collation_push_record(&data, &index,
+                            rec, &mut out);
+                        var j = 0;
+                        while j < consumed.len() {
+                            used[consumed[j]] = true;
+                            j = j + 1;
+                        }
+                        done = true;
+                    }
+                    rec = rec + 1;
+                }
+            }
+            if !done {
+                text_collation_implicit(cp, &mut out);
+                used[i] = true;
+            }
+            i = i + 1;
+        }
+    }
+    return out;
+}
+// Effect: UCA collation elements of text (NFD-normalized first).
+// Errors: none. Cost O(n log table).
+fn text_collation_elements(text: &String)
+        -> TextCollationElements {
+    let cps = text_normalize_cps(&text_to_codepoints(text),
+        UnicodeForm::NFD);
+    return text_collation_elements_cps(&cps);
+}
+// Append a 16-bit weight big-endian to a byte list.
+fn text_key_push_weight(bytes: &mut List<Int>, w: Int) -> Unit {
+    bytes.push(w / 256);
+    bytes.push(w % 256);
+}
+// Effect: UCA sort key for text at the given strength (1..5,
+// clamped). Byte-wise comparison of keys gives the collation
+// order; keys are binary strings (may contain NUL bytes).
+// Errors: none. Cost O(n log table).
+fn text_collation_key(text: &String, strength: Int) -> String {
+    var level = strength;
+    if level < 1 {
+        level = 1;
+    }
+    if level > 5 {
+        level = 5;
+    }
+    let elems = text_collation_elements(text);
+    var bytes: List<Int> = [];
+    var i = 0;
+    while i < elems.primary.len() {
+        if elems.primary[i] != 0 {
+            text_key_push_weight(&mut bytes, elems.primary[i]);
+        }
+        i = i + 1;
+    }
+    if level >= 2 {
+        bytes.push(0);
+        i = 0;
+        while i < elems.secondary.len() {
+            if elems.secondary[i] != 0 {
+                text_key_push_weight(&mut bytes,
+                    elems.secondary[i]);
+            }
+            i = i + 1;
+        }
+    }
+    if level >= 3 {
+        bytes.push(0);
+        i = 0;
+        while i < elems.tertiary.len() {
+            if elems.tertiary[i] != 0 {
+                text_key_push_weight(&mut bytes,
+                    elems.tertiary[i]);
+            }
+            i = i + 1;
+        }
+    }
+    if level >= 4 {
+        bytes.push(0);
+        i = 0;
+        while i < elems.primary.len() {
+            if elems.variable[i] && elems.primary[i] != 0 {
+                text_key_push_weight(&mut bytes,
+                    elems.primary[i]);
+            }
+            i = i + 1;
+        }
+    }
+    if level >= 5 {
+        bytes.push(0);
+        let cps = text_normalize_cps(&text_to_codepoints(text),
+            UnicodeForm::NFD);
+        i = 0;
+        while i < cps.len() {
+            let cp = cps[i];
+            bytes.push(cp / 65536 % 256);
+            bytes.push(cp / 256 % 256);
+            bytes.push(cp % 256);
+            i = i + 1;
+        }
+    }
+    var pieces: List<String> = [];
+    i = 0;
+    while i < bytes.len() {
+        pieces.push(byte_string(bytes[i]));
+        i = i + 1;
+    }
+    return text_join_pieces(pieces);
+}
+// Byte-wise compare of two sort keys: -1, 0 or 1.
+fn text_key_compare(a: &String, b: &String) -> Int {
+    var i = 0;
+    while i < a.len() && i < b.len() {
+        if a.byte_at(i) != b.byte_at(i) {
+            if a.byte_at(i) < b.byte_at(i) {
+                return 0 - 1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    if a.len() == b.len() {
+        return 0;
+    }
+    if a.len() < b.len() {
+        return 0 - 1;
+    }
+    return 1;
+}
+// Effect: compare a and b in UCA root collation order at the
+// given strength (1..5): -1, 0 or 1. At strength 3 (the usual
+// default) "resume" < "résumé" < "Resume" orderings follow the
+// DUCET weights. Errors: none. Cost O(n log table). For sorting
+// many strings, compare text_collation_key values instead.
+fn text_collate_compare(a: &String, b: &String,
+        strength: Int) -> Int {
+    return text_key_compare(&text_collation_key(a, strength),
+        &text_collation_key(b, strength));
+}
+// Effect: codepoint-order comparison (not collation): -1/0/1 by
+// first differing codepoint, then length. Cost O(n).
+fn text_compare_codepoints(a: &String, b: &String) -> Int {
+    let ca = text_to_codepoints(a);
+    let cb = text_to_codepoints(b);
+    var i = 0;
+    while i < ca.len() && i < cb.len() {
+        if ca[i] != cb[i] {
+            if ca[i] < cb[i] {
+                return 0 - 1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    if ca.len() == cb.len() {
+        return 0;
+    }
+    if ca.len() < cb.len() {
+        return 0 - 1;
+    }
+    return 1;
+}
+
+// ---- catalogued API (spec 20.2) and explicit indexing ----
+
+// Effect: length(text) from spec 20.2. The declared Unicode unit
+// is the codepoint (Unicode scalar value); byte and grapheme
+// lengths are the explicit length_bytes / length_graphemes
+// interfaces the spec requires alongside. Cost O(n).
+fn length(text: &String) -> Int {
+    return text_codepoint_count(text);
+}
+fn length_bytes(text: &String) -> Int {
+    return text.len();
+}
+fn length_codepoints(text: &String) -> Int {
+    return text_codepoint_count(text);
+}
+fn length_graphemes(text: &String) -> Int {
+    return grapheme_count(text);
+}
+// Effect: startsWith / endsWith from spec 20.2 (byte-prefix
+// semantics, exact for UTF-8). Cost O(prefix).
+fn startsWith(text: &String, prefix: &String) -> Bool {
+    return starts_with(text, prefix);
+}
+fn endsWith(text: &String, suffix: &String) -> Bool {
+    return ends_with(text, suffix);
+}
+// Effect: explicit indexing by codepoint (spec 7.1): codepoint
+// at codepoint index i, or None. Cost O(n).
+fn text_codepoint_at(text: &String, i: Int) -> Option<Int> {
+    let cps = text_to_codepoints(text);
+    if i < 0 || i >= cps.len() {
+        return Option::None;
+    }
+    return Option::Some(cps[i]);
+}
+// Effect: byte offset of codepoint index i (i may equal the
+// codepoint count, giving text.len()), or -1 out of range.
+fn text_byte_offset_of_codepoint(text: &String, i: Int) -> Int {
+    let offsets = text_codepoint_offsets(text);
+    if i < 0 || i >= offsets.len() {
+        return 0 - 1;
+    }
+    return offsets[i];
+}
+// Effect: codepoint index of a byte offset, or -1 when the
+// offset is not on a codepoint boundary / out of range.
+fn text_codepoint_index_of_byte(text: &String, at: Int) -> Int {
+    let offsets = text_codepoint_offsets(text);
+    var i = 0;
+    while i < offsets.len() {
+        if offsets[i] == at {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Effect: Char (Unicode scalar) from a codepoint, None when the
+// value is not a scalar. Cost O(1).
+fn text_char_from_codepoint(cp: Int) -> Option<Char> {
+    if cp < 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+        return Option::None;
+    }
+    return Option::Some(toChar(cp));
+}
+// Effect: codepoint of a Char. Cost O(1).
+fn text_char_codepoint(c: Char) -> Int {
+    return toInt(c);
+}
+
+// A borrowed-view value type (spec 7.1 StringView at library
+// level): a byte range [start, end) of an owned text, always on
+// codepoint boundaries when built through text_view.
+struct TextView {
+    text: String,
+    start: Int,
+    end: Int
+}
+// Effect: view of text[start..end] in bytes, clamped to the
+// string and snapped outward to codepoint boundaries.
+// Errors: none. Cost O(n).
+fn text_view(text: &String, start: Int, end: Int) -> TextView {
+    var lo = start;
+    var hi = end;
+    if lo < 0 {
+        lo = 0;
+    }
+    if hi > text.len() {
+        hi = text.len();
+    }
+    if lo > hi {
+        lo = hi;
+    }
+    while lo > 0 && lo < text.len()
+        && text.byte_at(lo) >= 128 && text.byte_at(lo) <= 191 {
+        lo = lo - 1;
+    }
+    while hi > lo && hi < text.len()
+        && text.byte_at(hi) >= 128 && text.byte_at(hi) <= 191 {
+        hi = hi + 1;
+    }
+    return TextView {
+        text: text.slice(0, text.len()), start: lo, end: hi
+    };
+}
+// Effect: the viewed text as an owned String. Cost O(view).
+fn text_view_text(view: &TextView) -> String {
+    return view.text.slice(view.start, view.end);
+}
+// Effect: view length in codepoints. Cost O(view).
+fn text_view_length(view: &TextView) -> Int {
+    return length(&text_view_text(view));
+}
+
+// ---- Unicode character-class predicates ----
+//
+// General-category / derived-property based, for whole strings
+// (non-empty, every codepoint must satisfy, like Python's str
+// predicates). Cost O(n log table).
+
+fn text_all_in_ranges(text: &String, table: &String) -> Bool {
+    let cps = text_to_codepoints(text);
+    if cps.len() == 0 {
+        return false;
+    }
+    var i = 0;
+    while i < cps.len() {
+        if text_range_class(table, cps[i]) == 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Effect: every codepoint is Alphabetic (letters + letter marks).
+fn text_is_alpha_unicode(text: &String) -> Bool {
+    return text_all_in_ranges(text, &tu_alphabetic());
+}
+// Effect: every codepoint is a decimal digit (category Nd).
+fn text_is_digit_unicode(text: &String) -> Bool {
+    let gc = tu_gc();
+    let cps = text_to_codepoints(text);
+    if cps.len() == 0 {
+        return false;
+    }
+    var i = 0;
+    while i < cps.len() {
+        if text_range_class(&gc, cps[i]) != 9 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Effect: every codepoint is White_Space.
+fn text_is_space_unicode(text: &String) -> Bool {
+    return text_all_in_ranges(text, &tu_white_space());
+}
+// Effect: at least one cased character and all cased characters
+// are lowercase (Python str.islower semantics, full Unicode).
+fn text_is_lower_unicode(text: &String) -> Bool {
+    let lower_prop = tu_lowercase_prop();
+    let upper_prop = tu_uppercase_prop();
+    let cps = text_to_codepoints(text);
+    var cased = false;
+    var i = 0;
+    while i < cps.len() {
+        if text_range_class(&upper_prop, cps[i]) != 0 {
+            return false;
+        }
+        if text_range_class(&lower_prop, cps[i]) != 0 {
+            cased = true;
+        }
+        i = i + 1;
+    }
+    return cased;
+}
+// Effect: at least one cased character and all cased characters
+// are uppercase (Python str.isupper semantics, full Unicode).
+fn text_is_upper_unicode(text: &String) -> Bool {
+    let lower_prop = tu_lowercase_prop();
+    let upper_prop = tu_uppercase_prop();
+    let cps = text_to_codepoints(text);
+    var cased = false;
+    var i = 0;
+    while i < cps.len() {
+        if text_range_class(&lower_prop, cps[i]) != 0 {
+            return false;
+        }
+        if text_range_class(&upper_prop, cps[i]) != 0 {
+            cased = true;
+        }
+        i = i + 1;
+    }
+    return cased;
+}
+// Effect: general category of a codepoint as its two-letter
+// code ("Lu", "Nd", "Cn" for unassigned, ...). Cost O(log table).
+fn text_general_category(cp: Int) -> String {
+    let names: List<String> = [
+        "Lu", "Ll", "Lt", "Lm", "Lo", "Mn", "Mc", "Me", "Nd",
+        "Nl", "No", "Pc", "Pd", "Ps", "Pe", "Pi", "Pf", "Po",
+        "Sm", "Sc", "Sk", "So", "Zs", "Zl", "Zp", "Cc", "Cf",
+        "Cs", "Co", "Cn"
+    ];
+    let cls = text_range_class(&tu_gc(), cp);
+    if cls == 0 {
+        return "Cn";
+    }
+    return names[cls - 1].slice(0, 2);
+}
+// Effect: caseless contains / startsWith / endsWith via case
+// folding. Cost O(n log table).
+fn text_contains_ignore_case(text: &String,
+        part: &String) -> Bool {
+    return contains(&text_casefold(text), &text_casefold(part));
+}
+fn text_starts_with_ignore_case(text: &String,
+        prefix: &String) -> Bool {
+    return starts_with(&text_casefold(text),
+        &text_casefold(prefix));
+}
+fn text_ends_with_ignore_case(text: &String,
+        suffix: &String) -> Bool {
+    return ends_with(&text_casefold(text), &text_casefold(suffix));
+}
+
+// ---- parseInt / parseFloat with typed errors ----
+
+const PARSE_EMPTY: Int = 0;
+const PARSE_INVALID: Int = 1;
+const PARSE_OVERFLOW: Int = 2;
+const PARSE_TRAILING: Int = 3;
+// The ParseError of spec 20.2: what went wrong, at which byte
+// position, with a human-readable message.
+struct ParseError {
+    kind: Int,
+    position: Int,
+    message: String
+}
+fn parse_error_name(kind: Int) -> String {
+    if kind == PARSE_EMPTY {
+        return "Empty";
+    }
+    if kind == PARSE_INVALID {
+        return "InvalidDigit";
+    }
+    if kind == PARSE_OVERFLOW {
+        return "Overflow";
+    }
+    if kind == PARSE_TRAILING {
+        return "TrailingCharacters";
+    }
+    return "Unknown";
+}
+fn text_parse_error(kind: Int, position: Int,
+        message: &String) -> ParseError {
+    return ParseError {
+        kind: kind, position: position,
+        message: message.slice(0, message.len())
+    };
+}
+// Effect: parseInt(text) from spec 20.2 -- strict decimal Int64,
+// no implicit conversion, no surrounding spaces: optional sign
+// then digits only. Errors: Err(ParseError) naming the byte
+// position of the first invalid digit, empty input, or overflow.
+// Cost O(n).
+fn parseInt(text: &String) -> Result<Int, ParseError> {
+    if text.len() == 0 {
+        return Result::Err(text_parse_error(PARSE_EMPTY, 0,
+            &"empty input"));
+    }
+    var i = 0;
+    if text.byte_at(0) == 43 || text.byte_at(0) == 45 {
+        i = 1;
+        if text.len() == 1 {
+            return Result::Err(text_parse_error(PARSE_INVALID, 1,
+                &"sign with no digits"));
+        }
+    }
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b < 48 || b > 57 {
+            return Result::Err(text_parse_error(PARSE_INVALID, i,
+                &"invalid digit"));
+        }
+        i = i + 1;
+    }
+    match parse_int(text) {
+        Some(value) => { return Result::Ok(value); },
+        None => {
+            return Result::Err(text_parse_error(PARSE_OVERFLOW, 0,
+                &"integer overflow"));
+        }
+    };
+    return Result::Err(text_parse_error(PARSE_INVALID, 0,
+        &"invalid integer"));
+}
+// Effect: parseFloat(text) from spec 20.2 -- decimal Float64
+// ([+-]digits[.digits][e[+-]digits], ".5", "inf"/"infinity"/
+// "nan" any case), correctly rounded. Errors: Err(ParseError)
+// with position; a numeric literal overflowing to infinity is
+// Overflow, underflow to zero/subnormal is Ok. Cost O(n).
+fn parseFloat(text: &String) -> Result<Float, ParseError> {
+    if text.len() == 0 {
+        return Result::Err(text_parse_error(PARSE_EMPTY, 0,
+            &"empty input"));
+    }
+    match parse_float(text) {
+        Some(value) => { return Result::Ok(value); },
+        None => {}
+    };
+    // Diagnose: walk the grammar to find the first bad position;
+    // a grammatically valid literal that parse_float rejected
+    // overflowed.
+    var i = 0;
+    if text.byte_at(0) == 43 || text.byte_at(0) == 45 {
+        i = 1;
+    }
+    let rest = lower(&text.slice(i, text.len()));
+    if rest == "inf" || rest == "infinity" || rest == "nan" {
+        return Result::Err(text_parse_error(PARSE_INVALID, i,
+            &"invalid float"));
+    }
+    var digits = 0;
+    while i < text.len() && text.byte_at(i) >= 48
+        && text.byte_at(i) <= 57 {
+        i = i + 1;
+        digits = digits + 1;
+    }
+    if i < text.len() && text.byte_at(i) == 46 {
+        i = i + 1;
+        while i < text.len() && text.byte_at(i) >= 48
+            && text.byte_at(i) <= 57 {
+            i = i + 1;
+            digits = digits + 1;
+        }
+    }
+    if digits == 0 {
+        return Result::Err(text_parse_error(PARSE_INVALID, i,
+            &"invalid float"));
+    }
+    if i < text.len()
+        && (text.byte_at(i) == 101 || text.byte_at(i) == 69) {
+        i = i + 1;
+        if i < text.len()
+            && (text.byte_at(i) == 43 || text.byte_at(i) == 45) {
+            i = i + 1;
+        }
+        var exp_digits = 0;
+        while i < text.len() && text.byte_at(i) >= 48
+            && text.byte_at(i) <= 57 {
+            i = i + 1;
+            exp_digits = exp_digits + 1;
+        }
+        if exp_digits == 0 {
+            return Result::Err(text_parse_error(PARSE_INVALID, i,
+                &"exponent with no digits"));
+        }
+    }
+    if i < text.len() {
+        return Result::Err(text_parse_error(PARSE_TRAILING, i,
+            &"trailing characters"));
+    }
+    return Result::Err(text_parse_error(PARSE_OVERFLOW, 0,
+        &"float overflow"));
+}
+
+// ---- format(template, values) ----
+//
+// Template placeholders {name} and {name:spec}; {{ and }} are
+// literal braces. The spec mini-language (a documented subset of
+// Python's format spec): [[fill]align][sign][0][width][.precision]
+// [type] with align < > ^, sign + or space, type d/x/X/o/b for
+// integers, f/e/E/g/G/% for floats, s for strings; width and
+// precision count codepoints. Rendering of Any values: Int and
+// Float in decimal, Bool as true/false, String/Char as
+// themselves, List as [a, b], Map as {k: v}, Unit as empty.
+// format() is total (spec signature returns String): an unknown
+// name or malformed placeholder is left verbatim. The checked
+// variant returns Err(ParseError) instead. Cost O(n + output).
+
+// Render an Any value in its default form.
+fn text_any_to_string(value: &Any) -> String {
+    if value.kind == ANY_UNIT {
+        return "";
+    }
+    if value.kind == ANY_BOOL {
+        if value.b {
+            return "true";
+        }
+        return "false";
+    }
+    if value.kind == ANY_INT {
+        return int_to_string(value.i);
+    }
+    if value.kind == ANY_FLOAT {
+        return float_to_string(value.f);
+    }
+    if value.kind == ANY_CHAR {
+        return text_encode_codepoint(toInt(value.c));
+    }
+    if value.kind == ANY_STRING {
+        return value.s.slice(0, value.s.len());
+    }
+    if value.kind == ANY_LIST {
+        var pieces: List<String> = ["["];
+        var i = 0;
+        while i < value.items.len() {
+            if i > 0 {
+                pieces.push(", ");
+            }
+            pieces.push(text_any_to_string(&value.items[i]));
+            i = i + 1;
+        }
+        pieces.push("]");
+        return text_join_pieces(pieces);
+    }
+    if value.kind == ANY_MAP {
+        var pieces: List<String> = ["{"];
+        var i = 0;
+        while i < value.keys.len() && i < value.items.len() {
+            if i > 0 {
+                pieces.push(", ");
+            }
+            pieces.push(value.keys[i].slice(0,
+                value.keys[i].len()));
+            pieces.push(": ");
+            pieces.push(text_any_to_string(&value.items[i]));
+            i = i + 1;
+        }
+        pieces.push("}");
+        return text_join_pieces(pieces);
+    }
+    return "";
+}
+// Pad rendered text to width codepoints per align/fill.
+fn text_format_pad(rendered: &String, width: Int, align: Int,
+        fill: &String) -> String {
+    let have = length(rendered);
+    if width <= have {
+        return rendered.slice(0, rendered.len());
+    }
+    let need = width - have;
+    if align == 62 {
+        return text_padding(need, fill)
+            + rendered.slice(0, rendered.len());
+    }
+    if align == 94 {
+        let left = need / 2;
+        return text_padding(left, fill)
+            + rendered.slice(0, rendered.len())
+            + text_padding(need - left, fill);
+    }
+    return rendered.slice(0, rendered.len())
+        + text_padding(need, fill);
+}
+// Fixed-point float rendering with `precision` digits after the
+// point (round-half-even via the exact decimal expansion).
+fn text_format_fixed(x: Float, precision: Int) -> String {
+    if text_is_nan(x) {
+        return "nan";
+    }
+    if x > 1.7976931348623157e308 {
+        return "inf";
+    }
+    if x < 0.0 - 1.7976931348623157e308 {
+        return "-inf";
+    }
+    let exact = float_to_string_exact(x);
+    // exact is decimal or scientific; normalize through the
+    // digit machinery: value = digits * 10^e10 form.
+    let (digits, e10, negative) = text_decimal_parts(&exact);
+    // Round to precision fractional digits: keep digits down to
+    // the 10^-precision place.
+    let keep_exp = 0 - precision;
+    var kept = digits.slice(0, digits.len());
+    var kept_e10 = e10;
+    if e10 < keep_exp {
+        let drop = keep_exp - e10;
+        if drop >= digits.len() {
+            // Everything rounds away unless exactly at/above half
+            // of the last kept place.
+            var round_up = false;
+            if drop == digits.len() {
+                round_up = text_decimal_round_up(&digits, 0);
+            }
+            if round_up {
+                kept = "1";
+                kept_e10 = keep_exp;
+            } else {
+                kept = "0";
+                kept_e10 = keep_exp;
+            }
+        } else {
+            let cut = digits.len() - drop;
+            var head = digits.slice(0, cut);
+            if text_decimal_round_up(&digits, cut) {
+                head = text_digits_add_one(&head);
+            }
+            kept = head;
+            kept_e10 = keep_exp;
+        }
+    }
+    // Render kept * 10^kept_e10 with exactly precision decimals.
+    var int_part = "";
+    var frac_part = "";
+    if kept_e10 >= 0 {
+        int_part = kept;
+        var z = 0;
+        while z < kept_e10 {
+            int_part = int_part + "0";
+            z = z + 1;
+        }
+    } else {
+        let point = kept.len() + kept_e10;
+        if point > 0 {
+            int_part = kept.slice(0, point);
+            frac_part = kept.slice(point, kept.len());
+        } else {
+            int_part = "0";
+            var z = 0;
+            while z < 0 - point {
+                frac_part = frac_part + "0";
+                z = z + 1;
+            }
+            frac_part = frac_part + kept;
+        }
+    }
+    while frac_part.len() < precision {
+        frac_part = frac_part + "0";
+    }
+    if frac_part.len() > precision {
+        frac_part = frac_part.slice(0, precision);
+    }
+    var out = int_part;
+    if precision > 0 {
+        out = out + "." + frac_part;
+    }
+    if negative {
+        out = "-" + out;
+    }
+    return out;
+}
+// Split a decimal/scientific literal into (digits, e10, negative)
+// with value = digits * 10^e10, digits without leading zeros
+// (except the single "0").
+fn text_decimal_parts(s: &String) -> (String, Int, Bool) {
+    var i = 0;
+    var negative = false;
+    if i < s.len() && s.byte_at(i) == 45 {
+        negative = true;
+        i = i + 1;
+    } else if i < s.len() && s.byte_at(i) == 43 {
+        i = i + 1;
+    }
+    var digits = "";
+    var frac_len = 0;
+    var seen_dot = false;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b >= 48 && b <= 57 {
+            digits = digits + s.slice(i, i + 1);
+            if seen_dot {
+                frac_len = frac_len + 1;
+            }
+            i = i + 1;
+        } else if b == 46 {
+            seen_dot = true;
+            i = i + 1;
+        } else {
+            i = s.len();
+        }
+    }
+    // Exponent part, if the scan stopped at e/E: re-scan simply.
+    var exp = 0;
+    var j = 0;
+    while j < s.len() {
+        if s.byte_at(j) == 101 || s.byte_at(j) == 69 {
+            match parse_int(&s.slice(j + 1, s.len())) {
+                Some(v) => { exp = v; },
+                None => {}
+            };
+            j = s.len();
+        } else {
+            j = j + 1;
+        }
+    }
+    var start = 0;
+    while start + 1 < digits.len() && digits.byte_at(start) == 48 {
+        start = start + 1;
+    }
+    if start > 0 {
+        digits = digits.slice(start, digits.len());
+    }
+    if digits.len() == 0 {
+        digits = "0";
+    }
+    return (digits, exp - frac_len, negative);
+}
+// Round-half-even decision: digits[cut..] is the dropped tail;
+// true when it is above half, or exactly half with odd kept digit.
+fn text_decimal_round_up(digits: &String, cut: Int) -> Bool {
+    if cut >= digits.len() {
+        return false;
+    }
+    let first = digits.byte_at(cut) - 48;
+    if first > 5 {
+        return true;
+    }
+    if first < 5 {
+        return false;
+    }
+    var i = cut + 1;
+    while i < digits.len() {
+        if digits.byte_at(i) != 48 {
+            return true;
+        }
+        i = i + 1;
+    }
+    // Exactly half: round to even.
+    if cut == 0 {
+        return false;
+    }
+    return (digits.byte_at(cut - 1) - 48) % 2 == 1;
+}
+// Render one value under a format spec; None when the spec is
+// malformed or does not apply to the value's type.
+fn text_format_value(value: &Any, spec: &String)
+        -> Option<String> {
+    var i = 0;
+    var fill = " ";
+    var align = 0;
+    // [[fill]align]
+    if spec.len() >= 2 && text_is_align(spec.byte_at(1)) {
+        fill = spec.slice(0, 1);
+        align = spec.byte_at(1);
+        i = 2;
+    } else if spec.len() >= 1 && text_is_align(spec.byte_at(0)) {
+        align = spec.byte_at(0);
+        i = 1;
+    }
+    var sign = 0;
+    if i < spec.len() && (spec.byte_at(i) == 43
+        || spec.byte_at(i) == 32) {
+        sign = spec.byte_at(i);
+        i = i + 1;
+    }
+    var zero_pad = false;
+    if i < spec.len() && spec.byte_at(i) == 48 {
+        zero_pad = true;
+        i = i + 1;
+    }
+    var width = 0;
+    var have_width = false;
+    while i < spec.len() && spec.byte_at(i) >= 48
+        && spec.byte_at(i) <= 57 {
+        width = width * 10 + (spec.byte_at(i) - 48);
+        have_width = true;
+        i = i + 1;
+    }
+    var precision = 0 - 1;
+    if i < spec.len() && spec.byte_at(i) == 46 {
+        i = i + 1;
+        precision = 0;
+        var any_digit = false;
+        while i < spec.len() && spec.byte_at(i) >= 48
+            && spec.byte_at(i) <= 57 {
+            precision = precision * 10 + (spec.byte_at(i) - 48);
+            any_digit = true;
+            i = i + 1;
+        }
+        if !any_digit {
+            return Option::None;
+        }
+    }
+    var type_char = 0;
+    if i < spec.len() {
+        type_char = spec.byte_at(i);
+        i = i + 1;
+    }
+    if i != spec.len() {
+        return Option::None;
+    }
+    var rendered = "";
+    var numeric = false;
+    if value.kind == ANY_INT
+        && (type_char == 0 || type_char == 100) {
+        rendered = int_to_string(value.i);
+        numeric = true;
+    } else if value.kind == ANY_INT && type_char == 120 {
+        match int_to_string_radix(value.i, 16) {
+            Some(v) => { rendered = v; },
+            None => { return Option::None; }
+        };
+        numeric = true;
+    } else if value.kind == ANY_INT && type_char == 88 {
+        match int_to_string_radix(value.i, 16) {
+            Some(v) => { rendered = upper(&v); },
+            None => { return Option::None; }
+        };
+        numeric = true;
+    } else if value.kind == ANY_INT && type_char == 111 {
+        match int_to_string_radix(value.i, 8) {
+            Some(v) => { rendered = v; },
+            None => { return Option::None; }
+        };
+        numeric = true;
+    } else if value.kind == ANY_INT && type_char == 98 {
+        match int_to_string_radix(value.i, 2) {
+            Some(v) => { rendered = v; },
+            None => { return Option::None; }
+        };
+        numeric = true;
+    } else if value.kind == ANY_FLOAT
+        && (type_char == 0 || type_char == 103
+            || type_char == 71) {
+        if precision >= 0 {
+            rendered = text_format_general(value.f, precision,
+                type_char == 71);
+        } else {
+            rendered = float_to_string(value.f);
+            if type_char == 71 {
+                rendered = upper(&rendered);
+            }
+        }
+        numeric = true;
+    } else if value.kind == ANY_FLOAT && type_char == 102 {
+        let p = if precision >= 0 { precision } else { 6 };
+        rendered = text_format_fixed(value.f, p);
+        numeric = true;
+    } else if value.kind == ANY_FLOAT && type_char == 37 {
+        let p = if precision >= 0 { precision } else { 6 };
+        rendered = text_format_fixed(value.f * 100.0, p) + "%";
+        numeric = true;
+    } else if value.kind == ANY_FLOAT
+        && (type_char == 101 || type_char == 69) {
+        let p = if precision >= 0 { precision } else { 6 };
+        rendered = text_format_scientific(value.f, p,
+            type_char == 69);
+        numeric = true;
+    } else if type_char == 0 || type_char == 115 {
+        rendered = text_any_to_string(value);
+        if precision >= 0 && length(&rendered) > precision {
+            rendered = text_slice_codepoints(&rendered, 0,
+                precision);
+        }
+    } else {
+        return Option::None;
+    }
+    if numeric && sign != 0 && !starts_with(&rendered, &"-") {
+        rendered = byte_string(sign) + &rendered;
+    }
+    if align == 0 {
+        align = if numeric { 62 } else { 60 };
+    }
+    if zero_pad && numeric && have_width {
+        // Zero padding goes after any sign.
+        var prefix = "";
+        var body = rendered.slice(0, rendered.len());
+        if rendered.len() > 0 && (rendered.byte_at(0) == 45
+            || rendered.byte_at(0) == 43
+            || rendered.byte_at(0) == 32) {
+            prefix = rendered.slice(0, 1);
+            body = rendered.slice(1, rendered.len());
+        }
+        let have = length(&rendered);
+        if have < width {
+            let zeros = text_padding(width - have, &"0");
+            rendered = prefix + &zeros + &body;
+        }
+        return Option::Some(rendered.slice(0, rendered.len()));
+    }
+    return Option::Some(text_format_pad(&rendered, width, align,
+        &fill));
+}
+fn text_is_align(b: Int) -> Bool {
+    return b == 60 || b == 62 || b == 94;
+}
+// Scientific rendering d.dddde±XX with precision fractional digits.
+fn text_format_scientific(x: Float, precision: Int,
+        upper_case: Bool) -> String {
+    if text_is_nan(x) {
+        return if upper_case { "NAN" } else { "nan" };
+    }
+    if x > 1.7976931348623157e308
+        || x < 0.0 - 1.7976931348623157e308 {
+        if x < 0.0 {
+            return if upper_case { "-INF" } else { "-inf" };
+        }
+        return if upper_case { "INF" } else { "inf" };
+    }
+    if x == 0.0 {
+        var mantissa = "0";
+        if precision > 0 {
+            mantissa = mantissa + ".";
+            var z = 0;
+            while z < precision {
+                mantissa = mantissa + "0";
+                z = z + 1;
+            }
+        }
+        let e = if upper_case { "E" } else { "e" };
+        var sign = "";
+        if float_to_string(x) == "-0.0" {
+            sign = "-";
+        }
+        return sign + mantissa + e + "+00";
+    }
+    let exact = float_to_string_exact(x);
+    let (digits0, e10_0, negative) = text_decimal_parts(&exact);
+    var digits = digits0;
+    var e10 = e10_0;
+    // value = d.ddd * 10^exp
+    var exp = e10 + digits.len() - 1;
+    let keep = precision + 1;
+    if digits.len() > keep {
+        var head = digits.slice(0, keep);
+        if text_decimal_round_up(&digits, keep) {
+            head = text_digits_add_one(&head);
+            if head.len() > keep {
+                head = head.slice(0, keep);
+                exp = exp + 1;
+            }
+        }
+        digits = head;
+    }
+    while digits.len() < keep {
+        digits = digits + "0";
+    }
+    var mantissa = digits.slice(0, 1);
+    if precision > 0 {
+        mantissa = mantissa + "." + digits.slice(1, digits.len());
+    }
+    let e = if upper_case { "E" } else { "e" };
+    var exp_text = int_to_string(exp);
+    var exp_sign = "+";
+    if exp < 0 {
+        exp_sign = "-";
+        exp_text = int_to_string(0 - exp);
+    }
+    if exp_text.len() < 2 {
+        exp_text = "0" + exp_text;
+    }
+    var out = mantissa + e + exp_sign + exp_text;
+    if negative {
+        out = "-" + out;
+    }
+    return out;
+}
+// General rendering with precision significant digits (Python g).
+fn text_format_general(x: Float, precision: Int,
+        upper_case: Bool) -> String {
+    var p = precision;
+    if p == 0 {
+        p = 1;
+    }
+    if text_is_nan(x) || x > 1.7976931348623157e308
+        || x < 0.0 - 1.7976931348623157e308 {
+        return text_format_scientific(x, 6, upper_case);
+    }
+    if x == 0.0 {
+        if float_to_string(x) == "-0.0" {
+            return "-0";
+        }
+        return "0";
+    }
+    let exact = float_to_string_exact(x);
+    let (digits0, e10_0, negative) = text_decimal_parts(&exact);
+    var digits = digits0;
+    var e10 = e10_0;
+    var exp = e10 + digits.len() - 1;
+    if digits.len() > p {
+        var head = digits.slice(0, p);
+        if text_decimal_round_up(&digits, p) {
+            head = text_digits_add_one(&head);
+            if head.len() > p {
+                head = head.slice(0, p);
+                exp = exp + 1;
+            }
+        }
+        e10 = e10 + (digits.len() - p);
+        digits = head;
+    }
+    // Strip trailing zeros (g removes them).
+    while digits.len() > 1
+        && digits.byte_at(digits.len() - 1) == 48 {
+        digits = digits.slice(0, digits.len() - 1);
+        e10 = e10 + 1;
+    }
+    var out = "";
+    if exp < 0 - 4 || exp >= p {
+        // Scientific with trimmed mantissa.
+        var mantissa = digits.slice(0, 1);
+        if digits.len() > 1 {
+            mantissa = mantissa + "."
+                + digits.slice(1, digits.len());
+        }
+        let e = if upper_case { "E" } else { "e" };
+        var exp_text = int_to_string(exp);
+        var exp_sign = "+";
+        if exp < 0 {
+            exp_sign = "-";
+            exp_text = int_to_string(0 - exp);
+        }
+        if exp_text.len() < 2 {
+            exp_text = "0" + exp_text;
+        }
+        out = mantissa + e + exp_sign + exp_text;
+    } else if e10 >= 0 {
+        out = digits;
+        var z = 0;
+        while z < e10 {
+            out = out + "0";
+            z = z + 1;
+        }
+    } else {
+        let point = digits.len() + e10;
+        if point > 0 {
+            out = digits.slice(0, point) + "."
+                + digits.slice(point, digits.len());
+        } else {
+            out = "0.";
+            var z = 0;
+            while z < 0 - point {
+                out = out + "0";
+                z = z + 1;
+            }
+            out = out + digits;
+        }
+    }
+    if negative {
+        out = "-" + out;
+    }
+    return out;
+}
+// Shared format engine; checked=true turns unknown names and
+// malformed placeholders into Err.
+fn text_format_impl(template: &String,
+        values: &Map<String, Any>, checked: Bool)
+        -> Result<String, ParseError> {
+    var pieces: List<String> = [];
+    var i = 0;
+    var run_start = 0;
+    while i < template.len() {
+        let b = template.byte_at(i);
+        if b == 123 || b == 125 {
+            if i + 1 < template.len()
+                && template.byte_at(i + 1) == b {
+                if i > run_start {
+                    pieces.push(template.slice(run_start, i));
+                }
+                pieces.push(template.slice(i, i + 1));
+                i = i + 2;
+                run_start = i;
+            } else if b == 125 {
+                if checked {
+                    return Result::Err(text_parse_error(
+                        PARSE_INVALID, i, &"unmatched }"));
+                }
+                i = i + 1;
+            } else {
+                // Find the closing brace.
+                var j = i + 1;
+                var colon = 0 - 1;
+                while j < template.len()
+                    && template.byte_at(j) != 125
+                    && template.byte_at(j) != 123 {
+                    if template.byte_at(j) == 58 && colon < 0 {
+                        colon = j;
+                    }
+                    j = j + 1;
+                }
+                if j >= template.len()
+                    || template.byte_at(j) != 125 {
+                    if checked {
+                        return Result::Err(text_parse_error(
+                            PARSE_INVALID, i,
+                            &"unterminated placeholder"));
+                    }
+                    i = i + 1;
+                } else {
+                    let name_end = if colon >= 0 { colon }
+                        else { j };
+                    let name = template.slice(i + 1, name_end);
+                    let spec = if colon >= 0 {
+                        template.slice(colon + 1, j)
+                    } else { "" };
+                    var rendered = "";
+                    var ok = false;
+                    // Borrow the value in place: gmap_get copies
+                    // the Any out of the map, and copying a
+                    // struct with List fields shallowly corrupts
+                    // the heap on repeated use (probed: the third
+                    // gmap_get<Any> hangs). Index + borrow is
+                    // exact and safe.
+                    let at = gmap_index(values, &name);
+                    if at >= 0 {
+                        match text_format_value(
+                                &values.values[at], &spec) {
+                            Some(text) => {
+                                rendered = text;
+                                ok = true;
+                            },
+                            None => {}
+                        };
+                    }
+                    if !ok && checked {
+                        return Result::Err(text_parse_error(
+                            PARSE_INVALID, i,
+                            &"unknown name or bad format spec"));
+                    }
+                    if i > run_start {
+                        pieces.push(template.slice(run_start, i));
+                    }
+                    if ok {
+                        pieces.push(rendered);
+                    } else {
+                        pieces.push(template.slice(i, j + 1));
+                    }
+                    i = j + 1;
+                    run_start = i;
+                }
+            }
+        } else {
+            i = i + 1;
+        }
+    }
+    if template.len() > run_start {
+        pieces.push(template.slice(run_start, template.len()));
+    }
+    return Result::Ok(text_join_pieces(pieces));
+}
+// Effect: format(template, values) from spec 20.2. Total: unknown
+// names / malformed placeholders stay verbatim (use
+// text_format_checked to detect them). Cost O(n + output).
+fn format(template: &String,
+        values: &Map<String, Any>) -> String {
+    match text_format_impl(template, values, false) {
+        Ok(text) => { return text; },
+        Err(e) => { return template.slice(0, template.len()); }
+    };
+    return "";
+}
+// Effect: checked format; Err(ParseError) on unknown name,
+// malformed placeholder or bad spec, with byte position.
+fn text_format_checked(template: &String,
+        values: &Map<String, Any>) -> Result<String, ParseError> {
+    return text_format_impl(template, values, true);
+}
+
+// ---- closure stage 8: locale collation tailorings ----
+// The root UCA order above is language-neutral; these are the
+// CLDR tailorings that change primary order for common locales,
+// implemented as a codepoint transform before the root key:
+//   sv/fi: å ä ö are separate letters after z; v and w share a
+//          primary (sv).
+//   da/nb/nn: æ ø å after z, in that order.
+//   es:    ñ is a separate letter after n (before o, and after
+//          every n-initial word).
+//   de (phonebook): ä ö ü expand to ae oe ue.
+// Tailored letters map to private-use codepoints whose implicit
+// UCA weights order them after the Latin block in mapping order;
+// against CJK/unassigned text they therefore sort late, which is
+// the named limit of this transform approach. Unknown locales
+// fall back to the root order, stated rather than guessed.
+fn text_collation_locale_primary(locale: &String) -> String {
+    var lang = locale.slice(0, locale.len());
+    var i = 0;
+    while i < lang.len() {
+        let b = lang.byte_at(i);
+        if b == 45 || b == 95 {
+            lang = lang.slice(0, i);
+            break;
+        }
+        i = i + 1;
+    }
+    return lang.lower();
+}
+fn text_collation_tailored(text: &String,
+                           locale: &String) -> String {
+    let lang = text_collation_locale_primary(locale);
+    if lang != "sv" && lang != "fi" && lang != "da"
+        && lang != "nb" && lang != "nn" && lang != "es"
+        && lang != "de" {
+        return text.slice(0, text.len());
+    }
+    // NFC first so decomposed å/ñ/ä map like composed forms.
+    let cps = text_to_codepoints(
+        &normalize(text, UnicodeForm::NFC));
+    var out: List<Int> = [];
+    var i = 0;
+    while i < cps.len() {
+        let cp = cps[i];
+        var mapped = false;
+        if lang == "sv" || lang == "fi" {
+            if cp == 229 || cp == 197 { out.push(57345); mapped = true; }
+            else if cp == 228 || cp == 196 { out.push(57346); mapped = true; }
+            else if cp == 246 || cp == 214 { out.push(57347); mapped = true; }
+            else if lang == "sv" && (cp == 119 || cp == 87) {
+                out.push(cp - 1);
+                mapped = true;
+            }
+        } else if lang == "da" || lang == "nb" || lang == "nn" {
+            if cp == 230 || cp == 198 { out.push(57345); mapped = true; }
+            else if cp == 248 || cp == 216 { out.push(57346); mapped = true; }
+            else if cp == 229 || cp == 197 { out.push(57347); mapped = true; }
+        } else if lang == "es" {
+            if cp == 241 || cp == 209 {
+                out.push(110);
+                out.push(57345);
+                mapped = true;
+            }
+        } else if lang == "de" {
+            if cp == 228 { out.push(97); out.push(101); mapped = true; }
+            else if cp == 196 { out.push(65); out.push(101); mapped = true; }
+            else if cp == 246 { out.push(111); out.push(101); mapped = true; }
+            else if cp == 214 { out.push(79); out.push(101); mapped = true; }
+            else if cp == 252 { out.push(117); out.push(101); mapped = true; }
+            else if cp == 220 { out.push(85); out.push(101); mapped = true; }
+        }
+        if !mapped {
+            out.push(cp);
+        }
+        i = i + 1;
+    }
+    return text_from_codepoints(&out);
+}
+// Effect: locale-tailored UCA sort key (see tailorings above).
+// Errors: none. Cost O(n log table).
+fn text_collation_key_locale(text: &String, strength: Int,
+                             locale: &String) -> String {
+    return text_collation_key(
+        &text_collation_tailored(text, locale), strength);
+}
+// Effect: compare a and b in the locale's collation order at
+// the given strength: -1, 0 or 1. Errors: none.
+fn text_collate_compare_locale(a: &String, b: &String,
+                               strength: Int,
+                               locale: &String) -> Int {
+    return text_key_compare(
+        &text_collation_key_locale(a, strength, locale),
+        &text_collation_key_locale(b, strength, locale));
 }

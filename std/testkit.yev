@@ -37,12 +37,22 @@ fn testkit_rng_reseed(rng: &mut TestkitRng, seed: Int) -> Unit {
     rng.draws = 0;
 }
 // Next value in 0..2^31-1. state*1103515245 stays below 2^62,
-// so no Int overflow abort is possible.
+// so no Int overflow abort is possible. The returned value is
+// the state passed through a xorshift32 output mix: returning
+// the raw LCG state made small-range draws cycle with period
+// equal to the range (range(0,8) repeated 3,0,1,6,7,4,5,2),
+// which starved fuzz mutation choices and correlated every
+// generated case. The mix is deterministic, so a seed still
+// replays the exact same sequence.
 fn testkit_rng_next(rng: &mut TestkitRng) -> Int {
     rng.state = (rng.state * 1103515245 + 12345)
         % TESTKIT_RNG_MODULUS;
     rng.draws = rng.draws + 1;
-    return rng.state;
+    var out = rng.state;
+    out = (out ^ ((out * 8192) % 4294967296)) % 4294967296;
+    out = (out ^ (out / 131072)) % 4294967296;
+    out = (out ^ ((out * 32) % 4294967296)) % 4294967296;
+    return out % TESTKIT_RNG_MODULUS;
 }
 // Uniform in [lo, hi); hi <= lo returns lo. Rejection sampling
 // over 31-bit draws keeps it unbiased for widths up to 2^31;
@@ -598,9 +608,11 @@ fn testkit_shrink_failing_int(value: Int,
 fn testkit_eventually(suite: &mut TestkitSuite, name: &String,
                       timeout_ms: Int,
                       condition: fn() -> Bool) -> Bool {
-    let deadline = time_ms() + timeout_ms;
+    // Monotonic deadline: a wall-clock jump must not extend
+    // or cut short the wait (same rule as yev.time).
+    let deadline = monotonic_ms() + timeout_ms;
     var ok = condition();
-    while !ok && time_ms() < deadline {
+    while !ok && monotonic_ms() < deadline {
         sleep_ms(1);
         ok = condition();
     }
@@ -608,11 +620,12 @@ fn testkit_eventually(suite: &mut TestkitSuite, name: &String,
         &("timeout_ms " + to_string(timeout_ms)));
 }
 // Time one run of body: (body result, elapsed milliseconds by
-// the wall clock -- coarse, for smoke budgets not benchmarks).
+// the monotonic clock -- coarse, for smoke budgets not
+// benchmarks; std/test.yev benchmark() is the real thing).
 fn testkit_time_ms(body: fn() -> Int) -> (Int, Int) {
-    let start = time_ms();
+    let start = monotonic_ms();
     let value = body();
-    return (value, time_ms() - start);
+    return (value, monotonic_ms() - start);
 }
 // Generate a list of n ints in [lo, hi); n <= 0 gives [].
 fn testkit_rng_int_list(rng: &mut TestkitRng, n: Int, lo: Int,
