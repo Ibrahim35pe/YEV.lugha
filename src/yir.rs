@@ -3828,6 +3828,7 @@ impl<'a> Lower<'a> {
             }
             ExprKind::Yield(_)
             | ExprKind::YieldFrom(_)
+            | ExprKind::DeferExpr(_)
             | ExprKind::MacroCall(..)
             | ExprKind::NamedArg(..)
             | ExprKind::Spread(..) => {
@@ -5585,6 +5586,7 @@ impl<'a> Lower<'a> {
             is_override: false,
             name: wrapper.clone(),
             is_async: false,
+            async_postfix: false,
             span: Span::default(),
             type_params: Vec::new(),
             params,
@@ -5710,6 +5712,7 @@ impl<'a> Lower<'a> {
             is_override: false,
             name: lifted_name.clone(),
             is_async: false,
+            async_postfix: false,
             span,
             type_params: Vec::new(),
             params: decl_params,
@@ -5817,6 +5820,7 @@ impl<'a> Lower<'a> {
             is_override: false,
             name: wrapper.clone(),
             is_async: false,
+            async_postfix: false,
             span: Span::default(),
             type_params: Vec::new(),
             params: vec![(
