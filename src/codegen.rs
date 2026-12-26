@@ -14,11 +14,18 @@ const RUNTIME_ASM_SYSCALL: &str = include_str!("../runtime/yev_rt_syscall.s");
 
 /// Bounded MPMC channel runtime (x86-64), appended after the base
 /// runtime when a program uses channels. State layout (qwords):
-///   0 mutex (futex word)   8 closed        16 capacity
+///   0 lock_next (ticket)   8 closed        16 capacity
 ///  24 count               32 head         40 tail
 ///  48 send_seq (futex)    56 recv_seq (futex)
 ///  64 handoff_gen         72 taken_gen     80 recv_waiters
-///  88 ring buffer of max(capacity,1) value slots
+///  88 lock_serving        96 send_next    104 send_serving
+/// 112 recv_next          120 recv_serving
+/// 128 ring buffer of max(capacity,1) value slots
+/// Fairness (closure batch 13): the channel lock is a ticket
+/// lock and blocking send/recv take FIFO tickets; only the head
+/// ticket may proceed and try_send/try_recv never barge ahead
+/// of a queued waiter, so no waiter can starve under contention
+/// (Mutex<T> is a capacity-1 channel and inherits this).
 /// Capacity 0 is a rendezvous channel (spec 13.3 default): a
 /// blocking send enqueues into the single slot and waits until a
 /// receiver takes the value (taken_gen reaches its handoff
@@ -27,45 +34,74 @@ const RUNTIME_ASM_SYSCALL: &str = include_str!("../runtime/yev_rt_syscall.s");
 /// rendezvous channel succeeds only while a receiver is waiting
 /// (blocked in recv, or registered by select/recv_cancellable
 /// polling via poll_begin/poll_end).
-/// Waiters snapshot a sequence word under the mutex, drop the mutex,
-/// and futex-wait on the snapshot; state changes bump the sequence
-/// under the mutex and wake after unlocking, so no wakeup is lost.
+/// Waiters snapshot a sequence word under the lock, drop the lock,
+/// and futex-wait on the snapshot; state changes bump both
+/// sequences under the lock and wake all queued waiters on each
+/// non-empty side after unlocking, so no wakeup is lost and the
+/// head ticket is always among those woken.
 /// Only syscalls + `yev_rt_alloc_zero`/`yev_rt_die` are used, so the
 /// same code works over both the syscall and libc runtimes and with
 /// YEV's own assembler.
 const CHANNEL_ASM_X86: &str = r#"
     .text
-# ---- futex mutex: rdi = address of i32 word (0 free, 1 held, 2 contended) ----
+# ---- ticket lock: rdi = channel. lock_next at +0 hands out
+# tickets by atomic fetch-add (cmpxchg loop; YEV's own assembler
+# has no xadd), lock_serving at +88 is the ticket now holding
+# the lock. Acquisition is strict FIFO: a new arrival can never
+# barge ahead of a queued waiter, unlike the old futex mutex
+# (0/1/2 word, unlock wakes one, arrivals race the woken waiter
+# and can starve it -- the HTTP/2 reader starvation of 9c1c3cb).
+# Waiters spin briefly (critical sections are a few field
+# updates) then futex-wait on lock_serving; unlock advances
+# serving and wakes all queued tickets, only the head proceeds.
 yev_chan_lock:
-    push rbx
-    mov rbx, rdi
-    xor eax, eax
-    mov ecx, 1
-    lock cmpxchg dword ptr [rbx], ecx
+    mov rax, [rdi]
+.Lchan_lock_ticket:
+    lea rcx, [rax + 1]
+    lock cmpxchg qword ptr [rdi], rcx
+    jne .Lchan_lock_ticket
+    cmp rax, [rdi + 88]
     je .Lchan_lock_done
-.Lchan_lock_loop:
-    mov eax, 2
-    xchg eax, dword ptr [rbx]
-    test eax, eax
-    jz .Lchan_lock_done
-    mov rax, 202
-    mov rdi, rbx
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12, rax
+    mov r13, 64
+.Lchan_lock_spin:
+    mov rax, [rbx + 88]
+    cmp rax, r12
+    je .Lchan_lock_acquired
+    pause
+    dec r13
+    jnz .Lchan_lock_spin
+.Lchan_lock_wait:
+    mov rax, [rbx + 88]
+    cmp rax, r12
+    je .Lchan_lock_acquired
+    mov edx, eax
+    lea rdi, [rbx + 88]
     xor esi, esi
-    mov edx, 2
     xor r10, r10
+    mov rax, 202
     syscall
-    jmp .Lchan_lock_loop
-.Lchan_lock_done:
+    jmp .Lchan_lock_wait
+.Lchan_lock_acquired:
+    pop r13
+    pop r12
     pop rbx
+.Lchan_lock_done:
     ret
 yev_chan_unlock:
-    xor eax, eax
-    xchg eax, dword ptr [rdi]
-    cmp eax, 2
-    jne .Lchan_unlock_done
-    mov rax, 202
+    mov rax, [rdi + 88]
+    inc rax
+    mov [rdi + 88], rax
+    cmp rax, [rdi]
+    je .Lchan_unlock_done
+    lea rdi, [rdi + 88]
     mov esi, 1
-    mov edx, 1
+    mov edx, 2147483647
+    mov rax, 202
     syscall
 .Lchan_unlock_done:
     ret
@@ -83,6 +119,54 @@ yev_chan_futex_wake:
     mov esi, 1
     mov rax, 202
     syscall
+    ret
+# ---- state change tail: rbx = channel, lock held. Bump both
+# sequence words, unlock, and wake ALL queued senders/receivers
+# on each side whose ticket queue is non-empty. Wake-all plus
+# ticket checks is what makes acquisition order exactly FIFO.
+# Rendezvous channels always wake both sides: a handoff-
+# pending sender waits on send_seq without holding a ticket.
+# every waiter rechecks, only the head ticket may proceed, the
+# rest wait again on the new sequence snapshot, so no wakeup is
+# lost and none can overtake. Preserves rbx and r12-r15. ----
+yev_chan_bump_wake:
+    xor eax, eax
+    cmp qword ptr [rbx + 16], 0
+    jne .Lchan_bw_queues
+    or eax, 3
+.Lchan_bw_queues:
+    mov rcx, [rbx + 96]
+    cmp rcx, [rbx + 104]
+    je .Lchan_bw_no_send
+    or eax, 1
+.Lchan_bw_no_send:
+    mov rcx, [rbx + 112]
+    cmp rcx, [rbx + 120]
+    je .Lchan_bw_no_recv
+    or eax, 2
+.Lchan_bw_no_recv:
+    push rax
+    inc qword ptr [rbx + 48]
+    inc qword ptr [rbx + 56]
+    mov rdi, rbx
+    call yev_chan_unlock
+    mov rax, [rsp]
+    and eax, 1
+    cmp eax, 0
+    je .Lchan_bw_skip_send
+    lea rdi, [rbx + 48]
+    mov esi, 2147483647
+    call yev_chan_futex_wake
+.Lchan_bw_skip_send:
+    mov rax, [rsp]
+    and eax, 2
+    cmp eax, 0
+    je .Lchan_bw_skip_recv
+    lea rdi, [rbx + 56]
+    mov esi, 2147483647
+    call yev_chan_futex_wake
+.Lchan_bw_skip_recv:
+    pop rax
     ret
 # ---- tagged box: rdi = tag, rsi = payload -> rax (Option/Result) ----
 yev_chan_box:
@@ -108,7 +192,7 @@ yev_rt_channel_new:
     jl .Lchan_bad_cap
     cmp rbx, 1048576
     jg .Lchan_bad_cap
-    lea rdi, [rbx * 8 + 96]
+    lea rdi, [rbx * 8 + 136]
     call yev_rt_alloc_zero
     mov [rax + 16], rbx
     pop rbx
@@ -120,6 +204,13 @@ yev_rt_channel_new:
     ret
 .Lchan_bad_cap_msg: .asciz "channel capacity must be between 0 and 1048576"
 # ---- send: rdi = channel, rsi = value, rdx = blocking ----
+# r15 state: 0 = no ticket, 1 = rendezvous handoff pending
+# (r14 = handoff generation), 2 = queued with ticket at [rsp].
+# A sender may enqueue/hand off only at the head of the send
+# ticket queue, or immediately when the queue is empty. That
+# includes try_send: with senders queued it fails instead of
+# barging into a freed slot. Queued senders leave in ticket
+# order on close too (head advances serving, wakes the rest).
     .globl yev_rt_channel_send
 yev_rt_channel_send:
     mov edx, 1
@@ -144,6 +235,7 @@ yev_chan_send_common:
     push r13
     push r14
     push r15
+    sub rsp, 16
     mov rbx, rdi
     mov r12, rsi
     mov r13, rdx
@@ -151,52 +243,100 @@ yev_chan_send_common:
     mov rdi, rbx
     call yev_chan_lock
 .Lchan_send_loop:
-    test r15, r15
-    jnz .Lchan_send_wait_done
+    cmp r15, 1
+    je .Lchan_send_wait_done
     cmp qword ptr [rbx + 8], 0
-    jne .Lchan_send_reject
+    jne .Lchan_send_closed
     cmp qword ptr [rbx + 16], 0
     je .Lchan_send_rendezvous
     mov rax, [rbx + 24]
     cmp rax, [rbx + 16]
-    jb .Lchan_send_enqueue
+    jae .Lchan_send_full
+    cmp r15, 2
+    je .Lchan_send_ticket_space
+    mov rax, [rbx + 96]
+    cmp rax, [rbx + 104]
+    je .Lchan_send_enqueue
     test r13, r13
     jz .Lchan_send_reject
+    jmp .Lchan_send_queue
+.Lchan_send_ticket_space:
+    mov rax, [rsp]
+    cmp rax, [rbx + 104]
+    je .Lchan_send_enqueue
     jmp .Lchan_send_wait
+.Lchan_send_full:
+    test r13, r13
+    jz .Lchan_send_reject
+    jmp .Lchan_send_queue
 .Lchan_send_rendezvous:
     cmp qword ptr [rbx + 24], 0
     jne .Lchan_send_rendezvous_full
+    cmp r15, 2
+    je .Lchan_send_ticket_rendezvous
+    mov rax, [rbx + 96]
+    cmp rax, [rbx + 104]
+    je .Lchan_send_rendezvous_gate
+    test r13, r13
+    jz .Lchan_send_reject
+    jmp .Lchan_send_queue
+.Lchan_send_ticket_rendezvous:
+    mov rax, [rsp]
+    cmp rax, [rbx + 104]
+    je .Lchan_send_rendezvous_gate
+    jmp .Lchan_send_wait
+.Lchan_send_rendezvous_gate:
     test r13, r13
     jnz .Lchan_send_handoff
     cmp qword ptr [rbx + 80], 0
     je .Lchan_send_reject
+    jmp .Lchan_send_handoff
+.Lchan_send_rendezvous_full:
+    test r13, r13
+    jz .Lchan_send_reject
+    jmp .Lchan_send_queue
 .Lchan_send_handoff:
-    mov [rbx + 88], r12
+    cmp r15, 2
+    jne .Lchan_send_handoff_place
+    inc qword ptr [rbx + 104]
+.Lchan_send_handoff_place:
+    mov [rbx + 128], r12
     mov qword ptr [rbx + 24], 1
     inc qword ptr [rbx + 64]
     mov r14, [rbx + 64]
     mov r15, 1
-    inc qword ptr [rbx + 56]
-    mov rdi, rbx
-    call yev_chan_unlock
-    lea rdi, [rbx + 56]
-    mov esi, 1
-    call yev_chan_futex_wake
+    call yev_chan_bump_wake
     test r13, r13
     jz .Lchan_send_ok_box
     mov rdi, rbx
     call yev_chan_lock
     jmp .Lchan_send_loop
-.Lchan_send_rendezvous_full:
-    test r13, r13
-    jz .Lchan_send_reject
-    jmp .Lchan_send_wait
 .Lchan_send_wait_done:
     mov rax, [rbx + 72]
     cmp rax, r14
     jae .Lchan_send_success
     cmp qword ptr [rbx + 8], 0
     jne .Lchan_send_remove
+    jmp .Lchan_send_wait
+.Lchan_send_closed:
+    cmp r15, 2
+    jne .Lchan_send_reject
+    mov rax, [rsp]
+    cmp rax, [rbx + 104]
+    jne .Lchan_send_wait
+    inc qword ptr [rbx + 104]
+    call yev_chan_bump_wake
+    mov edi, 1
+    mov rsi, r12
+    call yev_chan_box
+    jmp .Lchan_send_ret
+.Lchan_send_queue:
+    cmp r15, 2
+    je .Lchan_send_wait
+    mov rax, [rbx + 96]
+    mov [rsp], rax
+    inc qword ptr [rbx + 96]
+    mov r15, 2
 .Lchan_send_wait:
     mov rax, [rbx + 48]
     push rax
@@ -210,13 +350,8 @@ yev_chan_send_common:
     jmp .Lchan_send_loop
 .Lchan_send_remove:
     mov qword ptr [rbx + 24], 0
-    mov qword ptr [rbx + 88], 0
-    inc qword ptr [rbx + 48]
-    mov rdi, rbx
-    call yev_chan_unlock
-    lea rdi, [rbx + 48]
-    mov esi, 2147483647
-    call yev_chan_futex_wake
+    mov qword ptr [rbx + 128], 0
+    call yev_chan_bump_wake
     mov edi, 1
     mov rsi, r12
     call yev_chan_box
@@ -230,8 +365,12 @@ yev_chan_send_common:
     call yev_chan_box
     jmp .Lchan_send_ret
 .Lchan_send_enqueue:
+    cmp r15, 2
+    jne .Lchan_send_enqueue_place
+    inc qword ptr [rbx + 104]
+.Lchan_send_enqueue_place:
     mov rax, [rbx + 40]
-    lea rcx, [rbx + 88]
+    lea rcx, [rbx + 128]
     mov [rcx + rax * 8], r12
     inc rax
     cmp rax, [rbx + 16]
@@ -240,12 +379,7 @@ yev_chan_send_common:
 .Lchan_send_tail_ok:
     mov [rbx + 40], rax
     inc qword ptr [rbx + 24]
-    inc qword ptr [rbx + 56]
-    mov rdi, rbx
-    call yev_chan_unlock
-    lea rdi, [rbx + 56]
-    mov esi, 1
-    call yev_chan_futex_wake
+    call yev_chan_bump_wake
     xor edi, edi
     xor esi, esi
     call yev_chan_box
@@ -257,6 +391,7 @@ yev_chan_send_common:
     mov rsi, r12
     call yev_chan_box
 .Lchan_send_ret:
+    add rsp, 16
     pop r15
     pop r14
     pop r13
@@ -264,6 +399,14 @@ yev_chan_send_common:
     pop rbx
     ret
 # ---- recv: rdi = channel, rsi = blocking ----
+# r13 = ticket, r14 = has ticket. Same FIFO rule as send: a
+# receiver may dequeue only at the head of the recv ticket
+# queue, or immediately when it is empty. try_recv therefore
+# returns None while receivers are queued, even if a value is
+# momentarily present -- it is reserved for the head waiter.
+# This is what makes Mutex<T> (capacity-1 channel) fair: the
+# previous holder unlocking and immediately re-locking queues
+# behind every waiter already blocked in mutex_lock.
     .globl yev_rt_channel_recv
 yev_rt_channel_recv:
     mov esi, 1
@@ -276,18 +419,56 @@ yev_chan_recv_common:
     push rbx
     push r12
     push r13
+    push r14
     mov rbx, rdi
     mov r12, rsi
+    xor r14d, r14d
     mov rdi, rbx
     call yev_chan_lock
 .Lchan_recv_loop:
     cmp qword ptr [rbx + 24], 0
-    ja .Lchan_recv_dequeue
+    ja .Lchan_recv_have_item
     cmp qword ptr [rbx + 8], 0
-    jne .Lchan_recv_none
+    jne .Lchan_recv_closed_empty
     test r12, r12
     jz .Lchan_recv_none
+    jmp .Lchan_recv_queue
+.Lchan_recv_have_item:
+    test r14, r14
+    jnz .Lchan_recv_ticket_item
+    mov rax, [rbx + 112]
+    cmp rax, [rbx + 120]
+    je .Lchan_recv_dequeue
+    test r12, r12
+    jz .Lchan_recv_none
+    jmp .Lchan_recv_queue
+.Lchan_recv_ticket_item:
+    mov rax, r13
+    cmp rax, [rbx + 120]
+    je .Lchan_recv_dequeue
+    jmp .Lchan_recv_wait
+.Lchan_recv_closed_empty:
+    test r14, r14
+    jz .Lchan_recv_none
+    mov rax, r13
+    cmp rax, [rbx + 120]
+    jne .Lchan_recv_wait
+    inc qword ptr [rbx + 120]
+    dec qword ptr [rbx + 80]
+    call yev_chan_bump_wake
+    xor edi, edi
+    xor esi, esi
+    call yev_chan_box
+    jmp .Lchan_recv_ret
+.Lchan_recv_queue:
+    test r14, r14
+    jnz .Lchan_recv_wait
+    mov rax, [rbx + 112]
+    mov r13, rax
+    inc qword ptr [rbx + 112]
+    mov r14, 1
     inc qword ptr [rbx + 80]
+.Lchan_recv_wait:
     mov rax, [rbx + 56]
     push rax
     mov rdi, rbx
@@ -297,11 +478,15 @@ yev_chan_recv_common:
     call yev_chan_futex_wait
     mov rdi, rbx
     call yev_chan_lock
-    dec qword ptr [rbx + 80]
     jmp .Lchan_recv_loop
 .Lchan_recv_dequeue:
+    test r14, r14
+    jz .Lchan_recv_dequeue_place
+    inc qword ptr [rbx + 120]
+    dec qword ptr [rbx + 80]
+.Lchan_recv_dequeue_place:
     mov rax, [rbx + 32]
-    lea rcx, [rbx + 88]
+    lea rcx, [rbx + 128]
     mov r12, [rcx + rax * 8]
     mov qword ptr [rcx + rax * 8], 0
     inc rax
@@ -312,21 +497,11 @@ yev_chan_recv_common:
     mov [rbx + 32], rax
     dec qword ptr [rbx + 24]
     cmp qword ptr [rbx + 16], 0
-    jne .Lchan_recv_seq
+    jne .Lchan_recv_bump
     mov rax, [rbx + 64]
     mov [rbx + 72], rax
-.Lchan_recv_seq:
-    inc qword ptr [rbx + 48]
-    mov r13, [rbx + 16]
-    mov rdi, rbx
-    call yev_chan_unlock
-    lea rdi, [rbx + 48]
-    mov esi, 1
-    test r13, r13
-    jnz .Lchan_recv_wake
-    mov esi, 2147483647
-.Lchan_recv_wake:
-    call yev_chan_futex_wake
+.Lchan_recv_bump:
+    call yev_chan_bump_wake
     mov edi, 1
     mov rsi, r12
     call yev_chan_box
@@ -338,11 +513,17 @@ yev_chan_recv_common:
     xor esi, esi
     call yev_chan_box
 .Lchan_recv_ret:
+    pop r14
     pop r13
     pop r12
     pop rbx
     ret
 # ---- poll registration: select/recv_cancellable count as receivers ----
+# Pollers hold no ticket: they cannot be FIFO-queued because
+# they may abandon the wait (timeout/default/cancel), which
+# would strand the queue head. They are subordinate to queued
+# blocking receivers (try_recv/try_send do not barge), and race
+# only with other pollers.
     .globl yev_rt_channel_poll_begin
 yev_rt_channel_poll_begin:
     push rbx
