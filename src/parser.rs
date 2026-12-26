@@ -30,9 +30,16 @@ pub struct Parser {
     depth: usize,
     /// `macro name(params) => expr;` definitions seen in this file.
     /// Macros are expanded in `parse_program` before checking and
-    /// never become items, so they are visible only in the file that
-    /// defines them (documented in docs/GRAMMAR.ebnf).
+    /// never become items. Closure16-e: a macro is also exported
+    /// through imports (plain/re-export under its own name, a
+    /// names import under the chosen name, an alias import as
+    /// `alias::name!(...)`); the loader seeds those into
+    /// `seeded_macros` before parsing the importing file.
     macros: Vec<MacroDecl>,
+    seeded_macros: Vec<MacroDecl>,
+    /// Every macro defined here, kept after expansion
+    /// consumes `macros` (loader harvest).
+    macro_defs: Vec<MacroDecl>,
     /// Free functions defined in this file: name -> every
     /// overload candidate's parameters (name, default, type
     /// head) plus its variadic flag, for named/default/
@@ -315,11 +322,20 @@ static NEXT_FILE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// argument expressions for parameter names, renaming every
 /// template-bound name so it cannot capture call-site names.
 #[derive(Clone, Debug)]
-struct MacroDecl {
-    name: String,
-    params: Vec<String>,
-    body: Expr,
-    span: Span,
+pub struct MacroDecl {
+    pub name: String,
+    pub params: Vec<String>,
+    /// Last parameter written `rest...` (closure16-e): the
+    /// invocation may pass any number of extra arguments and
+    /// `rest` substitutes as a list literal of them, so
+    /// `f(...rest)` spreads them into a variadic call.
+    pub variadic: bool,
+    pub body: Expr,
+    pub span: Span,
+    /// Defining file for an imported macro (loader-seeded);
+    /// empty for a macro defined in the file being parsed.
+    /// Diamond imports of one definition dedupe by origin.
+    pub origin: String,
 }
 
 // LetChainSeg lives in ast.rs (formatter preserves chains
@@ -405,6 +421,8 @@ impl Parser {
             no_struct_lit: false,
             depth: 0,
             macros: Vec::new(),
+            seeded_macros: Vec::new(),
+            macro_defs: Vec::new(),
             fn_sigs: std::collections::HashMap::new(),
             method_sigs: std::collections::HashMap::new(),
             local_fns: Vec::new(),
@@ -429,6 +447,17 @@ impl Parser {
     pub fn for_formatting(mut self) -> Self {
         self.preserve_source = true;
         self
+    }
+
+    /// Seed macros exported by this file's imports (loader).
+    pub fn seed_macros(&mut self, macros: Vec<MacroDecl>) {
+        self.seeded_macros = macros;
+    }
+
+    /// Macros defined in this file (loader harvest for
+    /// importers; valid after `parse_program`).
+    pub fn defined_macros(&self) -> Vec<MacroDecl> {
+        self.macro_defs.clone()
     }
 
     pub fn set_source_name(&mut self, name: &str) {
@@ -613,6 +642,7 @@ impl Parser {
                         name: decl.name,
                         span: decl.span,
                         params: decl.params,
+                        variadic: decl.variadic,
                         body: decl.body,
                     }));
                 }
@@ -733,6 +763,7 @@ impl Parser {
         let (name, _) = self.ident()?;
         self.expect(&Tok::LParen, "`(` after macro name")?;
         let mut params: Vec<String> = Vec::new();
+        let mut variadic = false;
         if *self.peek() != Tok::RParen {
             loop {
                 let (pname, pspan) = self.ident()?;
@@ -744,7 +775,24 @@ impl Parser {
                     ));
                 }
                 params.push(pname);
+                if self.eat(&Tok::Ellipsis) {
+                    // `rest...` collects the remaining
+                    // arguments; it must be the last parameter.
+                    variadic = true;
+                    self.meta_expanded = true;
+                    if *self.peek() != Tok::RParen {
+                        return Err(Diagnostic::new(
+                            pspan,
+                            "E205",
+                            "a variadic macro parameter `name...` must be the last parameter",
+                        ));
+                    }
+                    break;
+                }
                 if !self.eat(&Tok::Comma) {
+                    break;
+                }
+                if *self.peek() == Tok::RParen {
                     break;
                 }
             }
@@ -756,10 +804,13 @@ impl Parser {
         let decl = MacroDecl {
             name,
             params,
+            variadic,
             body,
             span,
+            origin: String::new(),
         };
         self.macros.push(decl.clone());
+        self.macro_defs.push(decl.clone());
         Ok(decl)
     }
 
@@ -1372,6 +1423,7 @@ impl Parser {
                 type_params: Vec::new(),
                 fields: fields.into_iter().map(|f| (f.name, f.ty, f.span)).collect(),
                 special_fields: Vec::new(),
+                member_annotations: Vec::new(),
             };
             let mut plain_methods: Vec<FnDecl> = methods.into_iter().map(|m| m.decl).collect();
             if let Some(check) = invariant_check {
@@ -1397,6 +1449,9 @@ impl Parser {
                 value: str_ex(&self.file_id.to_string(), span),
             }));
             items.extend(extra);
+            if !self.preserve_source {
+                items.extend(deprecated_type_items(&anns, &name)?);
+            }
             return Ok(items);
         }
         // `@derive(...)` on an extended/generic class: the
@@ -1432,6 +1487,11 @@ impl Parser {
                 decl: check,
             });
         }
+        let class_meta = if self.preserve_source {
+            Vec::new()
+        } else {
+            deprecated_type_items(&anns, &name)?
+        };
         let decl = ClassDecl {
             annotations: if self.preserve_source {
                 anns
@@ -1490,6 +1550,7 @@ impl Parser {
             }));
         }
         items.extend(extra);
+        items.extend(class_meta);
         Ok(items)
     }
 
@@ -2975,6 +3036,7 @@ impl Parser {
                 type_params: type_params.clone(),
                 fields,
                 special_fields: Vec::new(),
+                member_annotations: Vec::new(),
             }),
             Item::Enum(EnumDecl {
                 derives: Vec::new(),
@@ -2983,6 +3045,7 @@ impl Parser {
                 span,
                 type_params: type_params.clone(),
                 variants,
+                member_annotations: Vec::new(),
             }),
             Item::Struct(StructDecl {
                 derives: Vec::new(),
@@ -3000,6 +3063,7 @@ impl Parser {
                     span,
                 )],
                 special_fields: Vec::new(),
+                member_annotations: Vec::new(),
             }),
             Item::Impl(ImplDecl {
                 type_name: state_name,
@@ -3126,12 +3190,45 @@ impl Parser {
                 self.parse_impl()
             }
             Tok::Trait | Tok::Interface => {
-                reject_annotations(&anns, "a `trait`")?;
-                Ok(vec![Item::Trait(self.parse_trait()?)])
+                // Closure16-e: `@deprecated` on a trait.
+                for ann in &anns {
+                    if ann.name != "deprecated" {
+                        return Err(Diagnostic::new(
+                            ann.span,
+                            "E205",
+                            format!(
+                                "`@{}` cannot annotate a `trait`; only `@deprecated(...)` applies here",
+                                ann.name
+                            ),
+                        ));
+                    }
+                }
+                let decl = self.parse_trait()?;
+                let mut items = vec![Item::Trait(decl.clone())];
+                if !self.preserve_source {
+                    items.extend(deprecated_type_items(&anns, &decl.name)?);
+                }
+                Ok(items)
             }
             Tok::Type => {
-                reject_annotations(&anns, "a type alias")?;
-                Ok(vec![Item::TypeAlias(self.parse_type_alias()?)])
+                for ann in &anns {
+                    if ann.name != "deprecated" {
+                        return Err(Diagnostic::new(
+                            ann.span,
+                            "E205",
+                            format!(
+                                "`@{}` cannot annotate a type alias; only `@deprecated(...)` applies here",
+                                ann.name
+                            ),
+                        ));
+                    }
+                }
+                let decl = self.parse_type_alias()?;
+                let mut items = vec![Item::TypeAlias(decl.clone())];
+                if !self.preserve_source {
+                    items.extend(deprecated_type_items(&anns, &decl.name)?);
+                }
+                Ok(items)
             }
             Tok::Ident(kw) if kw == "extension" => {
                 reject_annotations(&anns, "an `extension` block (annotate its methods)")?;
@@ -4024,14 +4121,24 @@ impl Parser {
         let mut special_fields = Vec::new();
         let mut extra_items: Vec<Item> = Vec::new();
         let mut lazy_getters: Vec<FnDecl> = Vec::new();
+        let mut field_meta: Vec<Item> = Vec::new();
+        let mut member_annotations: Vec<(String, Vec<Annotation>)> = Vec::new();
         while *self.peek() != Tok::RBrace {
+            // Closure16-e: `@deprecated` on a field; other
+            // annotations on fields stay rejected.
             let fann = self.parse_annotations()?;
-            if !fann.is_empty() {
-                return Err(Diagnostic::new(
-                    fann[0].span,
-                    "E205",
-                    "annotations on struct fields are not supported; annotate the struct itself",
-                ));
+            for ann in &fann {
+                if ann.name != "deprecated" {
+                    return Err(Diagnostic::new(
+                        ann.span,
+                        "E205",
+                        format!(
+                            "`@{}` cannot annotate a struct field; only `@deprecated(...)` applies here",
+                            ann.name
+                        ),
+                    ));
+                }
+                deprecated_message(ann)?;
             }
             // `lazy name: T = init` / `static name: T = init`
             // (a field actually named `lazy`/`static` is
@@ -4055,6 +4162,18 @@ impl Parser {
                 self.meta_expanded = true;
             }
             let (fname, fspan) = self.ident()?;
+            if self.preserve_source && !fann.is_empty() {
+                member_annotations.push((fname.clone(), fann.clone()));
+            }
+            for ann in &fann {
+                let msg = deprecated_message(ann)?;
+                field_meta.push(meta_const(
+                    "deprecated",
+                    &format!("{name}$field${fname}"),
+                    &msg,
+                    ann.span,
+                ));
+            }
             self.expect(&Tok::Colon, "`:`")?;
             let ty = self.parse_type()?;
             if m_lazy || m_static {
@@ -4107,10 +4226,15 @@ impl Parser {
             type_params,
             fields,
             special_fields,
+            member_annotations,
         };
         let mut items = vec![Item::Struct(decl.clone())];
         if !self.preserve_source && !generic {
             items.extend(derive_items_struct(&decl, &anns)?);
+        }
+        if !self.preserve_source {
+            items.extend(deprecated_type_items(&anns, &decl.name)?);
+            items.extend(field_meta);
         }
         if !lazy_getters.is_empty() {
             items.push(derive_impl(&decl.name, lazy_getters, span));
@@ -4129,16 +4253,37 @@ impl Parser {
         let type_params: Vec<String> = raw_params.into_iter().map(|(n, _)| n).collect();
         self.expect(&Tok::LBrace, "`{`")?;
         let mut variants = Vec::new();
+        let mut variant_meta: Vec<Item> = Vec::new();
+        let mut member_annotations: Vec<(String, Vec<Annotation>)> = Vec::new();
         loop {
+            // Closure16-e: `@deprecated` on a variant.
             let vann = self.parse_annotations()?;
-            if !vann.is_empty() {
-                return Err(Diagnostic::new(
-                    vann[0].span,
-                    "E205",
-                    "annotations on enum variants are not supported; annotate the enum itself",
-                ));
+            for ann in &vann {
+                if ann.name != "deprecated" {
+                    return Err(Diagnostic::new(
+                        ann.span,
+                        "E205",
+                        format!(
+                            "`@{}` cannot annotate an enum variant; only `@deprecated(...)` applies here",
+                            ann.name
+                        ),
+                    ));
+                }
+                deprecated_message(ann)?;
             }
             let (vname, vspan) = self.ident()?;
+            if self.preserve_source && !vann.is_empty() {
+                member_annotations.push((vname.clone(), vann.clone()));
+            }
+            for ann in &vann {
+                let msg = deprecated_message(ann)?;
+                variant_meta.push(meta_const(
+                    "deprecated",
+                    &format!("{name}$variant${vname}"),
+                    &msg,
+                    ann.span,
+                ));
+            }
             let mut tys = Vec::new();
             if self.eat(&Tok::LParen) {
                 loop {
@@ -4175,10 +4320,15 @@ impl Parser {
             span,
             type_params,
             variants,
+            member_annotations,
         };
         let mut items = vec![Item::Enum(decl.clone())];
         if !self.preserve_source && !generic {
             items.extend(derive_items_enum(&decl, &anns)?);
+        }
+        if !self.preserve_source {
+            items.extend(deprecated_type_items(&anns, &decl.name)?);
+            items.extend(variant_meta);
         }
         Ok(items)
     }
@@ -5102,6 +5252,11 @@ impl Parser {
                                 | Tok::StarEq
                                 | Tok::SlashEq
                                 | Tok::PercentEq
+                                | Tok::AmpEq
+                                | Tok::PipeEq
+                                | Tok::CaretEq
+                                | Tok::ShlEq
+                                | Tok::ShrEq
                                 | Tok::Dot
                                 | Tok::Question
                         )
@@ -5122,6 +5277,11 @@ impl Parser {
                         Tok::StarEq => Some(BinOp::Mul),
                         Tok::SlashEq => Some(BinOp::Div),
                         Tok::PercentEq => Some(BinOp::Mod),
+                        Tok::AmpEq => Some(BinOp::BitAnd),
+                        Tok::PipeEq => Some(BinOp::BitOr),
+                        Tok::CaretEq => Some(BinOp::BitXor),
+                        Tok::ShlEq => Some(BinOp::Shl),
+                        Tok::ShrEq => Some(BinOp::Shr),
                         _ => None,
                     };
                     if let Some(op) = compound {
@@ -5364,7 +5524,7 @@ impl Parser {
             self.expect(&Tok::Semi, "`;`")?;
             None
         };
-        let refutable = pattern_is_refutable(&pattern);
+        let refutable = self.pattern_is_refutable(&pattern);
         match &els {
             None if refutable => {
                 return Err(Diagnostic::new(
@@ -6921,6 +7081,39 @@ impl Parser {
                 Ok(m)
             }
             Tok::Ident(name) => {
+                // Alias-imported macro: alias::name!(args)
+                // (closure16-e). Only this exact shape is
+                // claimed, so `Type::Variant` paths and
+                // `alias::fn(...)` calls are unaffected.
+                if *self.peek2() == Tok::ColonColon
+                    && matches!(self.peek_at(2), Tok::Ident(_))
+                    && *self.peek_at(3) == Tok::Bang
+                    && *self.peek_at(4) == Tok::LParen
+                {
+                    self.meta_expanded = true;
+                    self.bump(); // alias
+                    self.bump(); // ::
+                    let (member, _) = self.ident()?;
+                    self.bump(); // !
+                    let args = self.parse_call_args()?;
+                    let qname = format!("{name}::{member}");
+                    if self.preserve_source {
+                        return Ok(Expr {
+                            kind: ExprKind::MacroCall(qname, args),
+                            span: span.with_end(self.prev_span()),
+                        });
+                    }
+                    return Ok(Expr {
+                        kind: ExprKind::Call(
+                            Box::new(Expr {
+                                kind: ExprKind::Name(format!("$macro${qname}")),
+                                span,
+                            }),
+                            args,
+                        ),
+                        span,
+                    });
+                }
                 // macro / reflection invocation: name!(args)
                 if *self.peek2() == Tok::Bang && *self.peek_at(2) == Tok::LParen {
                     self.meta_expanded = true;
@@ -9532,6 +9725,27 @@ fn meta_const(kind: &str, key: &str, msg: &str, span: Span) -> Item {
     })
 }
 
+/// `@deprecated` on a type declaration (struct/enum/class/
+/// record/union/trait/type alias, closure16-e): meta key
+/// `<Name>$type`, enforced by the checker on type references,
+/// struct literals and variant construction. `@allow(deprecated)`
+/// on the using function exempts it, as for functions.
+fn deprecated_type_items(anns: &[Annotation], name: &str) -> PResult<Vec<Item>> {
+    let mut items = Vec::new();
+    for ann in anns {
+        if ann.name == "deprecated" {
+            let msg = deprecated_message(ann)?;
+            items.push(meta_const(
+                "deprecated",
+                &format!("{name}$type"),
+                &msg,
+                ann.span,
+            ));
+        }
+    }
+    Ok(items)
+}
+
 /// Validate annotations on a function/method and turn them into
 /// `$meta$…` constants. `key` is the checker key: the function name
 /// for a free function, `Type$method` for a method.
@@ -9625,12 +9839,19 @@ fn derive_names(anns: &[Annotation], target: &str) -> PResult<Vec<String>> {
                     }
                 }
             }
-            "deprecated" | "must_use" | "allow" => {
+            // Closure16-e: `@deprecated` applies to a type
+            // declaration too; the meta constant is emitted by
+            // `deprecated_type_items`, here it is only
+            // validated (derive expansion re-reads the list).
+            "deprecated" => {
+                deprecated_message(ann)?;
+            }
+            "must_use" | "allow" => {
                 return Err(Diagnostic::new(
                     ann.span,
                     "E205",
                     format!(
-                        "`@{}` cannot annotate {target}; only `@derive(...)` applies here",
+                        "`@{}` cannot annotate {target}; only `@derive(...)` and `@deprecated(...)` apply here",
                         ann.name
                     ),
                 ))
@@ -12942,17 +13163,30 @@ impl Subst<'_> {
 /// Syntactic only: a variant pattern is refutable even for a
 /// single-variant enum, and a struct/tuple pattern is
 /// irrefutable exactly when every sub-pattern is.
-fn pattern_is_refutable(pattern: &Pattern) -> bool {
-    match pattern {
-        Pattern::Wildcard | Pattern::Binding(_) => false,
-        Pattern::Variant(..) | Pattern::Literal(_) | Pattern::Range { .. } => true,
-        Pattern::Tuple(pats) => pats.iter().any(pattern_is_refutable),
-        Pattern::Struct { fields, .. } => fields.iter().any(|(_, sub)| pattern_is_refutable(sub)),
-        Pattern::At(_, inner) => pattern_is_refutable(inner),
-        // An or-pattern is treated as refutable even if one
-        // alternative covers everything (`x | 1`): the binding
-        // rules make that form useless anyway.
-        Pattern::Or(_) => true,
+impl Parser {
+    /// Refutability for `let ... else`: a struct pattern
+    /// naming a class that has a parent is a downcast
+    /// pattern and can fail against an ancestor-typed
+    /// scrutinee (closure batch 17; the parser knows the
+    /// class hierarchy from declarations and the loader
+    /// seed, but not the scrutinee type, so an exact-type
+    /// scrutinee may leave the `else` dead -- the match
+    /// desugaring still type-checks).
+    fn pattern_is_refutable(&self, pattern: &Pattern) -> bool {
+        match pattern {
+            Pattern::Wildcard | Pattern::Binding(_) => false,
+            Pattern::Variant(..) | Pattern::Literal(_) | Pattern::Range { .. } => true,
+            Pattern::Tuple(pats) => pats.iter().any(|p| self.pattern_is_refutable(p)),
+            Pattern::Struct { name, fields, .. } => {
+                self.class_parents.contains_key(&name.replace("::", "$"))
+                    || fields.iter().any(|(_, sub)| self.pattern_is_refutable(sub))
+            }
+            Pattern::At(_, inner) => self.pattern_is_refutable(inner),
+            // An or-pattern is treated as refutable even if one
+            // alternative covers everything (`x | 1`): the binding
+            // rules make that form useless anyway.
+            Pattern::Or(_) => true,
+        }
     }
 }
 
@@ -13117,20 +13351,32 @@ impl Expander {
                     span,
                     "E205",
                     format!(
-                        "unknown macro `{name}!`; define it in this file with `macro {name}(...) => ...;` before use"
+                        "unknown macro `{name}!`; define it in this file with `macro {name}(...) => ...;` or import a file that defines it"
                     ),
                 ))
             }
         };
-        if args.len() != decl.params.len() {
+        let fixed = if decl.variadic {
+            decl.params.len().saturating_sub(1)
+        } else {
+            decl.params.len()
+        };
+        if (decl.variadic && args.len() < fixed) || (!decl.variadic && args.len() != fixed) {
             return Err(Diagnostic::new(
                 span,
                 "E205",
-                format!(
-                    "macro `{name}!` takes {} argument(s), found {}",
-                    decl.params.len(),
-                    args.len()
-                ),
+                if decl.variadic {
+                    format!(
+                        "macro `{name}!` takes at least {fixed} argument(s) (last parameter is variadic), found {}",
+                        args.len()
+                    )
+                } else {
+                    format!(
+                        "macro `{name}!` takes {} argument(s), found {}",
+                        decl.params.len(),
+                        args.len()
+                    )
+                },
             ));
         }
         if self.depth >= MAX_MACRO_DEPTH {
@@ -13142,8 +13388,26 @@ impl Expander {
                 ),
             ));
         }
-        let arg_map: std::collections::HashMap<String, Expr> =
-            decl.params.iter().cloned().zip(args).collect();
+        let mut arg_map: std::collections::HashMap<String, Expr> = decl
+            .params
+            .iter()
+            .take(fixed)
+            .cloned()
+            .zip(args.iter().cloned())
+            .collect();
+        if decl.variadic {
+            // `rest` substitutes as a list literal of the
+            // remaining arguments (possibly empty); a template
+            // `f(...rest)` then spreads that literal.
+            let rest: Vec<Expr> = args.into_iter().skip(fixed).collect();
+            arg_map.insert(
+                decl.params[fixed].clone(),
+                Expr {
+                    kind: ExprKind::ListLit(rest),
+                    span,
+                },
+            );
+        }
         let mut template = decl.body.clone();
         // Diagnostics inside an expansion point at the invocation.
         set_expr_spans(&mut template, span);
@@ -14186,6 +14450,41 @@ impl Parser {
         }
         let mut macros: std::collections::HashMap<String, MacroDecl> =
             std::collections::HashMap::new();
+        // Imported macros first (loader-seeded); a local
+        // definition of the same name is a duplicate, exactly
+        // like two local definitions. Diamond imports of one
+        // definition (same origin) dedupe silently.
+        let mut seeded_seen: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        for decl in std::mem::take(&mut self.seeded_macros) {
+            if !seeded_seen.insert((decl.name.clone(), decl.origin.clone())) {
+                continue;
+            }
+            if let Some(prev) = macros.get(&decl.name) {
+                if prev.origin == decl.origin && !decl.origin.is_empty() {
+                    continue;
+                }
+                return Err(Diagnostic::new(
+                    decl.span,
+                    "E205",
+                    format!(
+                        "macro `{}` is exported by more than one import; import one of them by name (`import \"...\" {{ {} as other }};`) or by alias",
+                        decl.name, decl.name
+                    ),
+                ));
+            }
+            if !decl.name.contains("::") && declared.contains(&decl.name) {
+                return Err(Diagnostic::new(
+                    decl.span,
+                    "E205",
+                    format!(
+                        "imported macro `{}` collides with the top-level declaration of the same name in this file; import it by name or alias",
+                        decl.name
+                    ),
+                ));
+            }
+            macros.insert(decl.name.clone(), decl);
+        }
         for decl in std::mem::take(&mut self.macros) {
             if REFLECTION_FORMS.contains(&decl.name.as_str()) {
                 return Err(Diagnostic::new(

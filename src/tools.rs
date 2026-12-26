@@ -408,8 +408,15 @@ pub struct Manifest {
     /// against the workspace root in `load_workspace`.
     pub inherited_dependencies: Vec<String>,
     /// `[dev-dependencies]`: parsed and validated, excluded from
-    /// normal builds (test tooling consumes them separately).
+    /// normal builds; closure18 makes them resolve in
+    /// `yevc test` builds (see `dev_path_dependencies`).
     pub dev_dependencies: Vec<(String, String)>,
+    /// Closure18: (alias, relative path) for dev-dependencies
+    /// declared with `path = "..."` (plain or host-matching
+    /// `[target.*.dev-dependencies]`). The path used to be
+    /// dropped at parse time, so a test importing
+    /// `pkg:<dev-dep>` fell through to the registry.
+    pub dev_path_dependencies: Vec<(String, String)>,
     /// Optional dependencies (`optional = true`) not enabled by
     /// the default feature set; excluded from resolution.
     pub optional_dependencies: Vec<(String, String)>,
@@ -441,6 +448,15 @@ pub struct Manifest {
     /// Every dependency declared `optional = true`, whether or
     /// not the default feature set enabled it.
     pub optional_names: Vec<String>,
+    /// Renamed dependencies (closure17 stage 9):
+    /// (alias, real package name) for
+    /// `alias = { package = "real", version = "..." }`.
+    /// The alias is what `[features]`, `dep/feature` and
+    /// `import "pkg:alias"` name; resolution, the lockfile
+    /// and the registry use the real name, so two aliases
+    /// of one package at different requirements resolve
+    /// as two versions of the real package.
+    pub renamed_dependencies: Vec<(String, String)>,
     /// Optional dependencies the manifest's own `default`
     /// feature enables (computed at parse time).
     pub default_optionals: Vec<String>,
@@ -489,8 +505,27 @@ impl Manifest {
         }
     }
 
+    /// Real package name behind a dependency alias
+    /// (closure17); the alias itself when not renamed.
+    pub fn real_dependency_name<'a>(&'a self, alias: &'a str) -> &'a str {
+        self.renamed_dependencies
+            .iter()
+            .find(|(a, _)| a == alias)
+            .map(|(_, real)| real.as_str())
+            .unwrap_or(alias)
+    }
+
     pub fn path_dependency(&self, name: &str) -> Option<&str> {
         self.path_dependencies
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, p)| p.as_str())
+    }
+
+    /// Closure18: path of a dev-dependency declared with
+    /// `path = "..."`, by alias.
+    pub fn dev_path_dependency(&self, name: &str) -> Option<&str> {
+        self.dev_path_dependencies
             .iter()
             .find(|(n, _)| n == name)
             .map(|(_, p)| p.as_str())
@@ -810,6 +845,50 @@ pub fn expand_features(
             && !manifest.features.iter().any(|(n, _)| n == name)
     };
     let mut expansion = FeatureExpansion::default();
+    // One `dep/feature` / weak `dep?/feature` request,
+    // whether it came from a feature member (closure12)
+    // or directly from the command line
+    // (`--features dep/feature`, closure16): a strong
+    // request enables an optional dependency, a weak one
+    // only records the feature for when something else
+    // enables it. Unknown dependencies are refused by
+    // name either way.
+    let apply_dep_feature =
+        |context: &str, member: &str, expansion: &mut FeatureExpansion| -> Result<(), String> {
+            let Some((dep_part, dep_feature)) = member.split_once('/') else {
+                return Err(format!(
+                    "{context} names `{member}`, which is not a valid `dep/feature` member"
+                ));
+            };
+            let (dep, weak) = match dep_part.strip_suffix('?') {
+                Some(dep) => (dep, true),
+                None => (dep_part, false),
+            };
+            if dep.is_empty() || dep_feature.is_empty() || dep_feature.contains('/') {
+                return Err(format!(
+                    "{context} names `{member}`, which is not a valid `dep/feature` member"
+                ));
+            }
+            if !declared.contains(dep) {
+                return Err(format!(
+                    "{context} names `{member}`, but `{dep}` is not a dependency of `{}`",
+                    manifest.name
+                ));
+            }
+            if weak && !optional.contains(dep) {
+                return Err(format!(
+                    "{context} names weak `{member}`, but `{dep}` is not an optional dependency"
+                ));
+            }
+            if !weak && optional.contains(dep) {
+                expansion.optionals.insert(dep.to_string());
+            }
+            let request = (dep.to_string(), dep_feature.to_string());
+            if !expansion.dep_features.contains(&request) {
+                expansion.dep_features.push(request);
+            }
+            Ok(())
+        };
     let mut queue: Vec<String> = requested.to_vec();
     if allow_default
         && manifest.features.iter().any(|(n, _)| n == "default")
@@ -823,6 +902,14 @@ pub fn expand_features(
             continue;
         }
         let Some((_, members)) = manifest.features.iter().find(|(n, _)| n == &feature) else {
+            if feature.contains('/') {
+                apply_dep_feature(
+                    &format!("requested feature of package `{}`", manifest.name),
+                    &feature,
+                    &mut expansion,
+                )?;
+                continue;
+            }
             if implicit(&feature) {
                 expansion.optionals.insert(feature);
                 continue;
@@ -842,36 +929,12 @@ pub fn expand_features(
                         manifest.name
                     ));
                 }
-            } else if let Some((dep_part, dep_feature)) = member.split_once('/') {
-                let (dep, weak) = match dep_part.strip_suffix('?') {
-                    Some(dep) => (dep, true),
-                    None => (dep_part, false),
-                };
-                if dep.is_empty() || dep_feature.is_empty() || dep_feature.contains('/') {
-                    return Err(format!(
-                        "feature `{feature}` of package `{}` names `{member}`, which is not a valid `dep/feature` member",
-                        manifest.name
-                    ));
-                }
-                if !declared.contains(dep) {
-                    return Err(format!(
-                        "feature `{feature}` of package `{}` names `{member}`, but `{dep}` is not a dependency of `{}`",
-                        manifest.name, manifest.name
-                    ));
-                }
-                if weak && !optional.contains(dep) {
-                    return Err(format!(
-                        "feature `{feature}` of package `{}` names weak `{member}`, but `{dep}` is not an optional dependency",
-                        manifest.name
-                    ));
-                }
-                if !weak && optional.contains(dep) {
-                    expansion.optionals.insert(dep.to_string());
-                }
-                let request = (dep.to_string(), dep_feature.to_string());
-                if !expansion.dep_features.contains(&request) {
-                    expansion.dep_features.push(request);
-                }
+            } else if member.contains('/') {
+                apply_dep_feature(
+                    &format!("feature `{feature}` of package `{}`", manifest.name),
+                    member,
+                    &mut expansion,
+                )?;
             } else if optional.contains(member.as_str()) {
                 expansion.optionals.insert(member.clone());
             } else if manifest.features.iter().any(|(n, _)| n == member) {
@@ -1068,11 +1131,13 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
         workspace_path_dependencies: Vec::new(),
         inherited_dependencies: Vec::new(),
         dev_dependencies: Vec::new(),
+        dev_path_dependencies: Vec::new(),
         optional_dependencies: Vec::new(),
         features: Vec::new(),
         target_dependencies: Vec::new(),
         dep_features: Vec::new(),
         optional_names: Vec::new(),
+        renamed_dependencies: Vec::new(),
         default_optionals: Vec::new(),
         has_name: false,
         has_version: false,
@@ -1197,15 +1262,32 @@ fn apply_manifest_value(
         .strip_prefix("target.")
         .and_then(|rest| rest.strip_suffix(".dependencies"))
         .map(|t| t.trim().to_string());
+    // Closure16 stage 9: `[target.<name>.dev-dependencies]`
+    // parses and validates like the target-dependencies
+    // form; a host-matching target joins `dev_dependencies`
+    // (parsed/validated, excluded from normal builds, like
+    // plain dev-dependencies), a non-matching one is
+    // validated and excluded.
+    let target_dev_section: Option<String> = section
+        .strip_prefix("target.")
+        .and_then(|rest| rest.strip_suffix(".dev-dependencies"))
+        .map(|t| t.trim().to_string());
     if section == "dependencies"
         || section == "dev-dependencies"
         || section == "workspace.dependencies"
         || target_section.is_some()
+        || target_dev_section.is_some()
     {
         // Normalize/validate the target once (plain name or
         // cfg(...) expression, closure12 stage 9); the stored
         // form has TOML quotes stripped.
         let target_section: Option<String> = match &target_section {
+            Some(target) => {
+                Some(validate_target(target).map_err(|e| format!("yev.toml:{lineno}: {e}"))?)
+            }
+            None => None,
+        };
+        let target_dev_section: Option<String> = match &target_dev_section {
             Some(target) => {
                 Some(validate_target(target).map_err(|e| format!("yev.toml:{lineno}: {e}"))?)
             }
@@ -1224,6 +1306,7 @@ fn apply_manifest_value(
         let existing = match section {
             "dev-dependencies" => &m.dev_dependencies,
             "workspace.dependencies" => &m.workspace_dependencies,
+            _ if target_dev_section.is_some() => &m.dev_dependencies,
             _ => &m.dependencies,
         };
         if target_section.is_none() && existing.iter().any(|(n, _)| n == key) {
@@ -1241,6 +1324,7 @@ fn apply_manifest_value(
                     format!("yev.toml:{lineno}: malformed inline table for dependency `{key}`")
                 })?;
             let mut req: Option<String> = None;
+            let mut package: Option<String> = None;
             let mut path: Option<String> = None;
             let mut workspace = false;
             let mut optional = false;
@@ -1254,6 +1338,7 @@ fn apply_manifest_value(
                 };
                 match toml_key(k).as_str() {
                     "version" => req = Some(toml_string(v)),
+                    "package" => package = Some(toml_string(v)),
                     "path" => path = Some(toml_string(v)),
                     "workspace" => workspace = v.trim() == "true",
                     "optional" => optional = v.trim() == "true",
@@ -1268,10 +1353,23 @@ fn apply_manifest_value(
                     other => {
                         return Err(format!(
                             "yev.toml:{lineno}: unknown key `{other}` in dependency `{key}` \
-                             (supported: version, path, workspace, optional, features, default-features)"
+                             (supported: version, package, path, workspace, optional, features, default-features)"
                         ));
                     }
                 }
+            }
+            if let Some(real) = &package {
+                if !valid_package_name(real) {
+                    return Err(format!(
+                        "yev.toml:{lineno}: dependency `{key}` renames to invalid package name `{real}`"
+                    ));
+                }
+                if m.renamed_dependencies.iter().any(|(a, _)| a == key) {
+                    return Err(format!(
+                        "yev.toml:{lineno}: duplicate dependency `{key}` (declare it once)"
+                    ));
+                }
+                m.renamed_dependencies.push((key.to_string(), real.clone()));
             }
             if workspace && (req.is_some() || path.is_some()) {
                 return Err(format!(
@@ -1304,9 +1402,21 @@ fn apply_manifest_value(
                 }
                 return Ok(());
             }
+            if let Some(target) = &target_dev_section {
+                if host_target_matches(target) {
+                    m.dev_dependencies.push((key.to_string(), req_text));
+                    if let Some(path) = path {
+                        m.dev_path_dependencies.push((key.to_string(), path));
+                    }
+                }
+                return Ok(());
+            }
             match section {
                 "dev-dependencies" => {
                     m.dev_dependencies.push((key.to_string(), req_text));
+                    if let Some(path) = path {
+                        m.dev_path_dependencies.push((key.to_string(), path));
+                    }
                 }
                 "workspace.dependencies" => {
                     m.workspace_dependencies.push((key.to_string(), req_text));
@@ -1337,6 +1447,12 @@ fn apply_manifest_value(
             if let Some(target) = &target_section {
                 m.target_dependencies
                     .push((target.clone(), key.to_string(), req_text, false));
+                return Ok(());
+            }
+            if let Some(target) = &target_dev_section {
+                if host_target_matches(target) {
+                    m.dev_dependencies.push((key.to_string(), req_text));
+                }
                 return Ok(());
             }
             match section {
@@ -6805,6 +6921,33 @@ pub fn load_workspace(root: &std::path::Path) -> Result<Workspace, String> {
                     dep.1 = req.clone();
                 }
             }
+            // Closure17: a rename declared at the root
+            // (`alias = { package = "real", ... }` in
+            // [workspace.dependencies]) is inherited with
+            // the requirement; a member-side rename of the
+            // same alias to a different package conflicts.
+            if let Some((_, real)) = root_manifest
+                .renamed_dependencies
+                .iter()
+                .find(|(a, _)| a == &name)
+            {
+                match manifest
+                    .renamed_dependencies
+                    .iter()
+                    .find(|(a, _)| a == &name)
+                {
+                    Some((_, member_real)) if member_real != real => {
+                        return Err(format!(
+                            "workspace member `{}` renames dependency `{name}` to `{member_real}` but the root renames it to `{real}`",
+                            manifest.name
+                        ));
+                    }
+                    Some(_) => {}
+                    None => manifest
+                        .renamed_dependencies
+                        .push((name.clone(), real.clone())),
+                }
+            }
             if let Some((_, path)) = root_manifest
                 .workspace_path_dependencies
                 .iter()
@@ -6911,8 +7054,23 @@ impl ProjectContext {
 }
 
 pub fn project_context(dir: &std::path::Path) -> Result<ProjectContext, String> {
-    let manifest = read_manifest(dir)?;
+    let mut manifest = read_manifest(dir)?;
     let workspace = find_workspace(dir)?;
+    // Closure17: a workspace member's manifest here is the
+    // inheritance-resolved one (root requirement/path and
+    // renamed-dependency alias copied in), so the loader
+    // and graph agree on what an alias resolves to.
+    if let Some(ws) = &workspace {
+        if let Ok(dir_canon) = dir.canonicalize() {
+            if let Some((_, member)) = ws
+                .members
+                .iter()
+                .find(|(d, _)| d.canonicalize().ok().as_ref() == Some(&dir_canon))
+            {
+                manifest = member.clone();
+            }
+        }
+    }
     let lock_dir = match &workspace {
         Some(ws) => ws.root.clone(),
         None => dir.to_path_buf(),
@@ -7081,10 +7239,24 @@ pub fn resolve_graph_with_root_features(
                 .iter()
                 .enumerate()
                 .filter(|(i, feature)| {
-                    // Declared, or an implicit feature naming an
-                    // optional dependency (closure12 stage 9).
+                    // Declared, an implicit feature naming an
+                    // optional dependency (closure12 stage 9),
+                    // or a `dep/feature` / `dep?/feature`
+                    // request naming a declared dependency
+                    // (closure16 stage 9, command-line form).
+                    let dep_feature_declared =
+                        feature.split_once('/').is_some_and(|(dep_part, _)| {
+                            let dep = dep_part.strip_suffix('?').unwrap_or(dep_part);
+                            manifest.dependencies.iter().any(|(n, _)| n == dep)
+                                || manifest.optional_names.iter().any(|n| n == dep)
+                                || manifest
+                                    .target_dependencies
+                                    .iter()
+                                    .any(|(_, n, _, _)| n == dep)
+                        });
                     let has = manifest.features.iter().any(|(n, _)| n == *feature)
-                        || manifest.optional_names.iter().any(|n| n == *feature);
+                        || manifest.optional_names.iter().any(|n| n == *feature)
+                        || dep_feature_declared;
                     if has {
                         any_declared[*i] = true;
                     }
@@ -7129,9 +7301,16 @@ pub fn resolve_graph_with_root_features(
              enabled: Option<&FeatureExpansion>,
              required_by: String,
              constraints: &mut Vec<(String, Constraint)>| {
-                for (name, req) in effective_dependencies(manifest, enabled.map(|e| &e.optionals)) {
+                for (alias, req) in effective_dependencies(manifest, enabled.map(|e| &e.optionals))
+                {
+                    // Closure17: constraints are keyed by the
+                    // real package name; the alias stays the
+                    // feature/import name. Path dependencies
+                    // are declared under the alias, workspace
+                    // members carry the real name.
+                    let name = manifest.real_dependency_name(&alias).to_string();
                     let local_dir = if local_source {
-                        if let Some(path) = manifest.path_dependency(&name) {
+                        if let Some(path) = manifest.path_dependency(&alias) {
                             Some(manifest_dir.join(path))
                         } else {
                             locals
@@ -7142,7 +7321,7 @@ pub fn resolve_graph_with_root_features(
                     } else {
                         None
                     };
-                    let (mut features, default_features) = manifest.dep_feature_request(&name);
+                    let (mut features, default_features) = manifest.dep_feature_request(&alias);
                     // Features this package's enabled feature set
                     // requests on the dependency (`dep/feature`
                     // and weak `dep?/feature` members). A weak
@@ -7150,7 +7329,7 @@ pub fn resolve_graph_with_root_features(
                     // participates, which is its semantics.
                     if let Some(enabled) = enabled {
                         for (dep, feature) in &enabled.dep_features {
-                            if dep == &name && !features.contains(feature) {
+                            if dep == &alias && !features.contains(feature) {
                                 features.push(feature.clone());
                             }
                         }
@@ -7518,7 +7697,10 @@ fn component_for_package(pkg: &ResolvedPackage) -> SbomComponent {
     let (license, dependencies) = match read_manifest(&pkg.dir) {
         Ok(m) => (
             m.license.clone(),
-            m.dependencies.iter().map(|(n, _)| n.clone()).collect(),
+            m.dependencies
+                .iter()
+                .map(|(n, _)| m.real_dependency_name(n).to_string())
+                .collect(),
         ),
         Err(_) => (None, Vec::new()),
     };
@@ -8151,6 +8333,13 @@ pub fn validate_manifest_basic(m: &Manifest, require_declared: bool) -> Result<(
             })?;
         }
     }
+    for (alias, real) in &m.renamed_dependencies {
+        if !valid_package_name(real) {
+            return Err(format!(
+                "dependency `{alias}` renames to invalid package name `{real}` in yev.toml"
+            ));
+        }
+    }
     for (dep_name, path) in &m.path_dependencies {
         if path.is_empty() {
             return Err(format!(
@@ -8224,7 +8413,17 @@ pub fn set_dependency_text(text: &str, name: &str, version: &str) -> String {
     }
     let entry_line = format!("{name} = \"{version}\"");
     match (existing_line, deps_header) {
-        (Some(i), _) => lines[i] = entry_line,
+        (Some(i), _) => {
+            // Closure17: a renamed dependency keeps its
+            // inline table (package/features/optional);
+            // only the version value moves.
+            let line = lines[i].clone();
+            if line.contains('{') && line.contains("package") {
+                lines[i] = replace_inline_version(&line, version).unwrap_or(entry_line);
+            } else {
+                lines[i] = entry_line;
+            }
+        }
         (None, Some(i)) => lines.insert(i + 1, entry_line),
         (None, None) => {
             if !lines.is_empty() && !lines.last().unwrap().is_empty() {
@@ -8237,6 +8436,37 @@ pub fn set_dependency_text(text: &str, name: &str, version: &str) -> String {
     let mut out = lines.join("\n");
     out.push('\n');
     out
+}
+
+/// Replace (or insert) `version = "..."` inside an inline
+/// dependency table on one line, preserving every other
+/// key (closure17 renamed dependencies).
+fn replace_inline_version(line: &str, version: &str) -> Option<String> {
+    let open = line.find('{')?;
+    let close = line.rfind('}')?;
+    let inner = &line[open + 1..close];
+    let mut parts: Vec<String> = Vec::new();
+    let mut replaced = false;
+    for part in split_top_level(inner) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if part.split_once('=').map(|(k, _)| toml_key(k)).as_deref() == Some("version") {
+            parts.push(format!("version = \"{version}\""));
+            replaced = true;
+        } else {
+            parts.push(part.to_string());
+        }
+    }
+    if !replaced {
+        parts.push(format!("version = \"{version}\""));
+    }
+    Some(format!(
+        "{} {{ {} }}",
+        line[..open].trim_end(),
+        parts.join(", ")
+    ))
 }
 
 /// Remove `name` from the `[dependencies]` section. `Ok(None)` when
@@ -8568,6 +8798,24 @@ pub fn remove_dependency(dir: &std::path::Path, name: &str) -> ToolResult<String
             dir.display()
         )));
     };
+    // Closure17: removing a renamed alias drops the
+    // real package's lock lines, unless another alias
+    // still depends on the same real package.
+    let (real_name, still_needed) = match parse_manifest(&text) {
+        Ok(before) => {
+            let real = before.real_dependency_name(name).to_string();
+            let still = parse_manifest(&new_text)
+                .map(|after| {
+                    after
+                        .dependencies
+                        .iter()
+                        .any(|(n, _)| after.real_dependency_name(n) == real)
+                })
+                .unwrap_or(false);
+            (real, still)
+        }
+        Err(_) => (name.to_string(), false),
+    };
     std::fs::write(&toml_path, new_text)
         .map_err(|e| ToolError::io(format!("cannot write {}: {e}", toml_path.display())))?;
     let lock_dir = project_context(dir)
@@ -8579,9 +8827,10 @@ pub fn remove_dependency(dir: &std::path::Path, name: &str) -> ToolResult<String
             .lines()
             .filter(|line| {
                 let line = line.trim();
-                !line.starts_with(&format!("dependency = \"{name} "))
-                    && !line.starts_with(&format!("dependency-sha256 = \"{name} "))
-                    && !line.starts_with(&format!("dependency-signer = \"{name} "))
+                still_needed
+                    || (!line.starts_with(&format!("dependency = \"{real_name} "))
+                        && !line.starts_with(&format!("dependency-sha256 = \"{real_name} "))
+                        && !line.starts_with(&format!("dependency-signer = \"{real_name} ")))
             })
             .collect();
         let mut out = kept.join("\n");
@@ -8608,7 +8857,10 @@ pub fn update_dependencies(
     let roots = ctx.roots();
     let locals = ctx.locals();
     let is_local_dep = |manifest: &Manifest, name: &str| {
-        manifest.path_dependency(name).is_some() || locals.iter().any(|(n, _)| n == name)
+        manifest.path_dependency(name).is_some()
+            || locals
+                .iter()
+                .any(|(n, _)| n == manifest.real_dependency_name(name))
     };
     if let Some(name) = only {
         if !roots
@@ -8633,7 +8885,7 @@ pub fn update_dependencies(
                 targeted.push(name.clone());
             }
             if let Some(exact) = requirement_exact(req) {
-                let versions = available_versions(name, &ctx.extra)
+                let versions = available_versions(manifest.real_dependency_name(name), &ctx.extra)
                     .map_err(|e| ToolError::refused(format!("cannot update `{name}`: {e}")))?;
                 if let Some(latest) = latest_version(&versions) {
                     if compare_versions(latest, &exact) == std::cmp::Ordering::Greater {
@@ -8658,7 +8910,19 @@ pub fn update_dependencies(
         }
     }
     let pins: Vec<LockedDep> = match only {
-        Some(name) => ctx.pins().into_iter().filter(|p| p.name != name).collect(),
+        Some(name) => {
+            // `only` names the declared dependency (the
+            // alias when renamed); pins carry real names.
+            let reals: Vec<String> = roots
+                .iter()
+                .filter(|(m, _)| m.dependencies.iter().any(|(n, _)| n == name))
+                .map(|(m, _)| m.real_dependency_name(name).to_string())
+                .collect();
+            ctx.pins()
+                .into_iter()
+                .filter(|p| !reals.contains(&p.name))
+                .collect()
+        }
         None => Vec::new(),
     };
     let resolved = resolve_graph(&new_roots, &ctx.extra, &locals, &pins)
@@ -8713,7 +8977,7 @@ pub fn update_dependencies(
                 roots.iter().find_map(|(m, _)| {
                     m.dependencies
                         .iter()
-                        .find(|(n, _)| n == &pkg.name)
+                        .find(|(n, _)| m.real_dependency_name(n) == pkg.name)
                         .and_then(|(_, req)| requirement_exact(req))
                 })
             });
@@ -8770,14 +9034,18 @@ pub fn outdated_dependencies(dir: &std::path::Path) -> ToolResult<Vec<OutdatedRo
     for name in names {
         let mut reqs: Vec<String> = Vec::new();
         let mut local = false;
+        // Closure17: the row names the declared alias;
+        // resolution/registry use the real package name.
+        let mut real_name = name.clone();
         for (manifest, _) in &roots {
             for (dep_name, req) in &manifest.dependencies {
                 if dep_name == &name {
+                    real_name = manifest.real_dependency_name(&name).to_string();
                     if !reqs.contains(req) {
                         reqs.push(req.clone());
                     }
                     if manifest.path_dependency(&name).is_some()
-                        || locals.iter().any(|(n, _)| n == &name)
+                        || locals.iter().any(|(n, _)| n == &real_name)
                     {
                         local = true;
                     }
@@ -8786,7 +9054,7 @@ pub fn outdated_dependencies(dir: &std::path::Path) -> ToolResult<Vec<OutdatedRo
         }
         let current = resolved
             .iter()
-            .find(|p| p.name == name)
+            .find(|p| p.name == real_name)
             .map(|p| p.version.clone());
         if local {
             rows.push(OutdatedRow {
@@ -8799,13 +9067,13 @@ pub fn outdated_dependencies(dir: &std::path::Path) -> ToolResult<Vec<OutdatedRo
             });
             continue;
         }
-        let versions = available_versions(&name, &ctx.extra)
+        let versions = available_versions(&real_name, &ctx.extra)
             .map_err(|e| ToolError::refused(format!("cannot check `{name}` for updates: {e}")))?;
         let req_refs: Vec<&str> = reqs.iter().map(|r| r.as_str()).collect();
         // A channel requirement wants the channel's current
         // version, not the highest in a range.
         let wanted = match reqs.iter().find_map(|r| requirement_dist_tag(r)) {
-            Some(tag) => resolve_package(&name, Some(tag), &ctx.extra)
+            Some(tag) => resolve_package(&real_name, Some(tag), &ctx.extra)
                 .map(|pkg| pkg.version)
                 .ok(),
             None => best_satisfying(&versions, &req_refs).cloned(),
@@ -11403,6 +11671,10 @@ fn registry_index_json_full(
         .ok()
         .and_then(|all| all.get(name).copied())
         .unwrap_or(0);
+    let installs = load_installs(registry)
+        .ok()
+        .and_then(|all| all.get(name).copied())
+        .unwrap_or(0);
     let advisories = load_advisories(registry)
         .unwrap_or_default()
         .iter()
@@ -11411,10 +11683,11 @@ fn registry_index_json_full(
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "{},\"channels\":{{{}}},\"downloads\":{},\"advisories\":[{}]}}\n",
+        "{},\"channels\":{{{}}},\"downloads\":{},\"installs\":{},\"advisories\":[{}]}}\n",
         base.trim_end().trim_end_matches('}'),
         channel_json,
         downloads,
+        installs,
         advisories
     )
 }
@@ -12419,6 +12692,192 @@ fn record_download(registry: &std::path::Path, name: &str) {
             false,
         );
     }
+}
+
+/// Completed-install counts (.registry/installs.json):
+/// clients POST /packages/{name}/{version}/installed only
+/// after a package was fetched, verified and installed, so
+/// this counts completed installs, unlike `downloads` which
+/// counts metadata/file requests. It is a client report (like
+/// every registry's install ping), rate-limited per IP and
+/// per credential like other mutations; it is not proof
+/// against a determined inflator.
+fn load_installs(
+    registry: &std::path::Path,
+) -> Result<std::collections::BTreeMap<String, u64>, String> {
+    let path = registry_state_dir(registry).join("installs.json");
+    let Some(json) = read_state_json(&path)? else {
+        return Ok(Default::default());
+    };
+    let packages = match json.get("installs") {
+        Some(Json::Obj(pairs)) => pairs.clone(),
+        _ => {
+            return Err(format!(
+                "registry state {} has no \"installs\" object",
+                path.display()
+            ))
+        }
+    };
+    Ok(packages
+        .iter()
+        .filter_map(|(name, value)| value.as_u64().map(|n| (name.clone(), n)))
+        .collect())
+}
+
+fn record_install(registry: &std::path::Path, name: &str) -> Result<u64, String> {
+    let _guard = REGISTRY_COUNTER_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut installs = load_installs(registry)?;
+    let count = installs.entry(name.to_string()).or_insert(0);
+    *count += 1;
+    let total = *count;
+    let items: Vec<String> = installs
+        .iter()
+        .map(|(n, count)| format!("\"{}\":{}", json_escape(n), count))
+        .collect();
+    let text = format!("{{\"installs\":{{{}}}}}\n", items.join(","));
+    atomic_write(
+        &registry_state_dir(registry).join("installs.json"),
+        text.as_bytes(),
+        false,
+    )?;
+    Ok(total)
+}
+
+fn html_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Read-only registry web UI (closure batch 16): package
+/// search/browse and a package page over the same data the
+/// JSON routes serve. No accounts, no mutation, every
+/// interpolated value HTML-escaped; blocked packages are
+/// hidden exactly as in search.
+fn registry_ui_index(registry: &std::path::Path, query: &str) -> String {
+    let search = registry_search_json(registry, query, 100)
+        .unwrap_or_else(|_| "{\"results\":[]}".to_string());
+    let parsed = parse_json(&search).unwrap_or(Json::Null);
+    let mut rows = String::new();
+    if let Some(Json::Arr(results)) = parsed.get("results") {
+        for item in results {
+            let name = item.get("name").and_then(Json::as_str).unwrap_or("");
+            let latest = item.get("latest").and_then(Json::as_str).unwrap_or("");
+            let description = item.get("description").and_then(Json::as_str).unwrap_or("");
+            let downloads = item.get("downloads").and_then(Json::as_u64).unwrap_or(0);
+            let installs = item.get("installs").and_then(Json::as_u64).unwrap_or(0);
+            rows.push_str(&format!(
+                "<li><a href=\"/ui/packages/{}\">{}</a> {} — {}                  ({} downloads, {} installs)</li>\n",
+                html_escape(name),
+                html_escape(name),
+                html_escape(latest),
+                html_escape(description),
+                downloads,
+                installs
+            ));
+        }
+    }
+    if rows.is_empty() {
+        rows.push_str("<li>No packages found.</li>\n");
+    }
+    format!(
+        "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">         <title>YEV package registry</title></head><body>\n         <h1>YEV package registry</h1>\n         <form method=\"get\" action=\"/ui\"><input name=\"q\" value=\"{}\"          placeholder=\"Search packages\"><button type=\"submit\">Search</button></form>\n         <ul>\n{}</ul>\n</body></html>\n",
+        html_escape(query),
+        rows
+    )
+}
+
+fn registry_ui_package(registry: &std::path::Path, name: &str) -> Option<String> {
+    let versions = registry_package_versions(registry, name).ok()?;
+    if versions.is_empty() {
+        return None;
+    }
+    let yanked = yanked_versions(registry, name).unwrap_or_default();
+    let downloads = load_downloads(registry)
+        .ok()
+        .and_then(|all| all.get(name).copied())
+        .unwrap_or(0);
+    let installs = load_installs(registry)
+        .ok()
+        .and_then(|all| all.get(name).copied())
+        .unwrap_or(0);
+    let owners = load_registry_owners(registry)
+        .ok()
+        .and_then(|all| all.get(name).map(|r| r.owners.join(", ")))
+        .unwrap_or_default();
+    let channels = load_channels(registry)
+        .ok()
+        .and_then(|all| all.get(name).cloned())
+        .unwrap_or_default();
+    let advisories: Vec<String> = load_advisories(registry)
+        .unwrap_or_default()
+        .iter()
+        .filter(|a| a.package == name)
+        .map(|a| {
+            format!(
+                "<li>{} {}: {}</li>",
+                html_escape(&a.id),
+                html_escape(&a.severity),
+                html_escape(&a.summary)
+            )
+        })
+        .collect();
+    let live: Vec<&String> = versions
+        .iter()
+        .filter(|v| !yanked.iter().any(|y| y == *v))
+        .collect();
+    let latest = live.last().map(|v| v.as_str()).unwrap_or("");
+    let (description, license) = if latest.is_empty() {
+        (String::new(), String::new())
+    } else {
+        let dir = registry.join(name).join(latest);
+        (
+            manifest_field(&dir, "description"),
+            manifest_field(&dir, "license"),
+        )
+    };
+    let version_items: Vec<String> = versions
+        .iter()
+        .map(|v| {
+            let mark = if yanked.iter().any(|y| y == v) {
+                " (yanked)"
+            } else {
+                ""
+            };
+            format!("<li>{}{}</li>", html_escape(v), mark)
+        })
+        .collect();
+    let channel_items: Vec<String> = channels
+        .iter()
+        .map(|(c, v)| format!("<li>{}: {}</li>", html_escape(c), html_escape(v)))
+        .collect();
+    Some(format!(
+        "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">         <title>{} — YEV package registry</title></head><body>\n         <p><a href=\"/ui\">All packages</a></p>\n<h1>{}</h1>\n         <p>{}</p>\n<p>Latest: {} · License: {} · Owners: {}</p>\n         <p>{} downloads · {} installs</p>\n         <p>Install: <code>yevc add {} {}</code></p>\n         <h2>Versions</h2><ul>{}</ul>\n         <h2>Channels</h2><ul>{}</ul>\n         <h2>Advisories</h2><ul>{}</ul>\n</body></html>\n",
+        html_escape(name),
+        html_escape(name),
+        html_escape(&description),
+        html_escape(latest),
+        html_escape(&license),
+        html_escape(&owners),
+        downloads,
+        installs,
+        html_escape(name),
+        html_escape(latest),
+        version_items.join("\n"),
+        channel_items.join("\n"),
+        advisories.join("\n")
+    ))
 }
 
 /// Operator blocklist (.registry/blocked.json): a JSON array of
@@ -13476,6 +13935,7 @@ fn registry_search_json(
     let needle = query.to_ascii_lowercase();
     let blocked = load_blocked(registry)?;
     let downloads = load_downloads(registry).unwrap_or_default();
+    let installs = load_installs(registry).unwrap_or_default();
     let owners = load_registry_owners(registry).unwrap_or_default();
     let channels = load_channels(registry).unwrap_or_default();
     let advisories = load_advisories(registry).unwrap_or_default();
@@ -13516,6 +13976,7 @@ fn registry_search_json(
             continue;
         }
         let count = downloads.get(&name).copied().unwrap_or(0);
+        let install_count = installs.get(&name).copied().unwrap_or(0);
         let owner_list: Vec<String> = owners
             .get(&name)
             .map(|r| {
@@ -13536,7 +13997,7 @@ fn registry_search_json(
         let advisory_count = advisories.iter().filter(|a| a.package == name).count();
         let json = format!(
             "{{\"name\":\"{}\",\"latest\":\"{}\",\"versions\":{},\"description\":\"{}\",\
-             \"license\":\"{}\",\"owners\":[{}],\"downloads\":{},\
+             \"license\":\"{}\",\"owners\":[{}],\"downloads\":{},\"installs\":{},\
              \"channels\":{{{}}},\"advisories\":{}}}",
             json_escape(&name),
             json_escape(latest),
@@ -13545,6 +14006,7 @@ fn registry_search_json(
             json_escape(&license),
             owner_list.join(","),
             count,
+            install_count,
             channel_list.join(","),
             advisory_count
         );
@@ -15457,11 +15919,80 @@ fn registry_handle_request_inner(registry: &std::path::Path, raw: &[u8]) -> Vec<
                     "{\"name\":\"yev-registry\",\"protocol\":1,\
                      \"index\":\"GET /packages/{name}\",\
                      \"publish\":\"PUT /packages/{name}/{version} (Bearer token, signed tar)\",\
-                     \"yank\":\"POST /packages/{name}/{version}/yank\",\"search\":\"GET /search?q=\",\"search-packages\":\"GET /packages?q={text}&limit=\",\"owners\":\"POST /packages/{name}/owners\",\"rotate-signer\":\"POST /packages/{name}/rotate-signer\",\"channel\":\"POST /packages/{name}/{version}/channel\",\"channels\":\"POST /packages/{name}/channels/{stable|beta|nightly}\",\"advisory\":\"POST /packages/{name}/{version}/advisory\",\"advisories\":\"GET /advisories\",\"package-advisories\":\"GET /packages/{name}/advisories\",\"sbom\":\"GET /packages/{name}/{version}/sbom.json\",\"audit-head\":\"GET /audit/head\",\"blocklist\":\"operator .registry/blocked.json (yevc registry block|unblock|blocked)\",\"accounts\":\"POST /accounts/signup|verify|login|password-reset (signup when YEV_REGISTRY_SIGNUP=1)\",\"transparency\":\"GET /transparency/checkpoint|proof/{seq}|log|witnesses, POST /transparency/witness\",\"content-coding\":\"gzip, deflate (request and response)\",\"transfer-coding\":\"chunked request bodies\"}\n",
+                     \"yank\":\"POST /packages/{name}/{version}/yank\",\"search\":\"GET /search?q=\",\"search-packages\":\"GET /packages?q={text}&limit=\",\"owners\":\"POST /packages/{name}/owners\",\"rotate-signer\":\"POST /packages/{name}/rotate-signer\",\"channel\":\"POST /packages/{name}/{version}/channel\",\"channels\":\"POST /packages/{name}/channels/{stable|beta|nightly}\",\"advisory\":\"POST /packages/{name}/{version}/advisory\",\"advisories\":\"GET /advisories\",\"package-advisories\":\"GET /packages/{name}/advisories\",\"sbom\":\"GET /packages/{name}/{version}/sbom.json\",\"audit-head\":\"GET /audit/head\",\"blocklist\":\"operator .registry/blocked.json (yevc registry block|unblock|blocked)\",\"accounts\":\"POST /accounts/signup|verify|login|password-reset (signup when YEV_REGISTRY_SIGNUP=1)\",\"transparency\":\"GET /transparency/checkpoint|proof/{seq}|log|witnesses, POST /transparency/witness\",\"ui\":\"GET /ui, GET /ui/packages/{name}\",\"installed\":\"POST /packages/{name}/{version}/installed\",\"content-coding\":\"gzip, deflate (request and response)\",\"transfer-coding\":\"chunked request bodies\"}\n",
                     head_only,
                 )
             } else {
                 registry_error_response(405, "method not allowed")
+            }
+        }
+        ["ui"] => {
+            if !matches!(request.method.as_str(), "GET" | "HEAD") {
+                return registry_error_response(405, "method not allowed");
+            }
+            let query = query_param(&request.query, "q");
+            registry_response(
+                200,
+                "text/html; charset=utf-8",
+                registry_ui_index(registry, &query).as_bytes(),
+                head_only,
+            )
+        }
+        ["ui", "packages", name] => {
+            if !matches!(request.method.as_str(), "GET" | "HEAD") {
+                return registry_error_response(405, "method not allowed");
+            }
+            if !valid_package_name(name) {
+                return registry_error_response(404, &format!("package `{name}` not found"));
+            }
+            if let Some(response) = blocked_response(registry, name) {
+                return response;
+            }
+            match registry_ui_package(registry, name) {
+                Some(page) => {
+                    registry_response(200, "text/html; charset=utf-8", page.as_bytes(), head_only)
+                }
+                None => registry_error_response(404, &format!("package `{name}` not found")),
+            }
+        }
+        ["packages", name, version, "installed"] => {
+            if request.method != "POST" {
+                return registry_error_response(405, "method not allowed");
+            }
+            if !valid_package_name(name) || !valid_version(version) {
+                return registry_error_response(404, "package version not found");
+            }
+            if let Some(response) = blocked_response(registry, name) {
+                return response;
+            }
+            if !registry.join(name).join(version).is_dir() {
+                return registry_error_response(
+                    404,
+                    &format!("package `{name}` {version} not found"),
+                );
+            }
+            match yanked_versions(registry, name) {
+                Ok(yanked) if yanked.iter().any(|y| y == version) => {
+                    return registry_error_response(
+                        410,
+                        &format!("package `{name}` {version} is yanked"),
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => return registry_error_response(500, &e),
+            }
+            match record_install(registry, name) {
+                Ok(total) => registry_json_response(
+                    200,
+                    &format!(
+                        "{{\"name\":\"{}\",\"version\":\"{}\",\"installs\":{}}}\n",
+                        json_escape(name),
+                        json_escape(version),
+                        total
+                    ),
+                    false,
+                ),
+                Err(e) => registry_error_response(500, &e),
             }
         }
         ["accounts", ..] => registry_account_route(registry, &request, &segments),
@@ -16600,6 +17131,81 @@ mod registry_tests {
         assert_eq!(status, 401);
 
         let _ = std::fs::remove_dir_all(&registry);
+    }
+
+    #[test]
+    fn closure16_web_ui_and_completed_install_counts() {
+        let registry = temp_registry("closure16-ui");
+        let alice = registry_token_add(&registry, "alice").unwrap();
+        let seed = [7u8; 32];
+        let (status, body) = request(
+            &registry,
+            "PUT",
+            "/packages/mathx/1.0.0",
+            Some(&alice),
+            &signed_tar(&seed, "1.0.0", LIB),
+        );
+        assert_eq!(status, 201, "{body}");
+
+        // Web UI index lists the package; the package page
+        // shows versions, owners and the install command.
+        let (status, body) = request(&registry, "GET", "/ui", None, b"");
+        assert_eq!(status, 200);
+        assert!(body.contains("/ui/packages/mathx"), "{body}");
+        let (status, body) = request(&registry, "GET", "/ui?q=math", None, b"");
+        assert_eq!(status, 200);
+        assert!(body.contains("mathx"), "{body}");
+        let (status, body) = request(&registry, "GET", "/ui?q=zzz", None, b"");
+        assert_eq!(status, 200);
+        assert!(body.contains("No packages found"), "{body}");
+        let (status, body) = request(&registry, "GET", "/ui/packages/mathx", None, b"");
+        assert_eq!(status, 200);
+        assert!(body.contains("yevc add mathx 1.0.0"), "{body}");
+        assert!(body.contains("alice"), "{body}");
+        assert!(body.contains("0 installs"), "{body}");
+        let (status, _) = request(&registry, "GET", "/ui/packages/nope", None, b"");
+        assert_eq!(status, 404);
+        let (status, _) = request(&registry, "POST", "/ui", None, b"");
+        assert_eq!(status, 405);
+
+        // Completed-install reports count separately from
+        // downloads and surface in index, search and UI.
+        let (status, body) = request(
+            &registry,
+            "POST",
+            "/packages/mathx/1.0.0/installed",
+            None,
+            b"",
+        );
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"installs\":1"), "{body}");
+        let (status, body) = request(
+            &registry,
+            "POST",
+            "/packages/mathx/1.0.0/installed",
+            None,
+            b"",
+        );
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"installs\":2"), "{body}");
+        let (status, _) = request(
+            &registry,
+            "POST",
+            "/packages/mathx/9.9.9/installed",
+            None,
+            b"",
+        );
+        assert_eq!(status, 404);
+        let (status, body) = request(&registry, "GET", "/packages/mathx", None, b"");
+        assert_eq!(status, 200);
+        assert!(body.contains("\"installs\":2"), "{body}");
+        let (status, body) = request(&registry, "GET", "/packages?q=mathx", None, b"");
+        assert_eq!(status, 200);
+        assert!(body.contains("\"installs\":2"), "{body}");
+        let (status, body) = request(&registry, "GET", "/ui/packages/mathx", None, b"");
+        assert_eq!(status, 200);
+        assert!(body.contains("2 installs"), "{body}");
+        assert_eq!(load_installs(&registry).unwrap()["mathx"], 2);
     }
 
     #[test]
@@ -17810,6 +18416,104 @@ mod closure12_stage9_tests {
         )
         .unwrap();
         assert!(expand_features(&manifest, &["optlib".into()], true).is_err());
+    }
+
+    #[test]
+    fn closure16_target_dev_dependencies_and_cli_dep_feature() {
+        // [target.*.dev-dependencies]: host-matching joins
+        // dev_dependencies, non-matching is validated and
+        // excluded, unknown target and duplicates error.
+        let manifest = parse_manifest(
+            "[package]\nname = \"app\"\nversion = \"1.0.0\"\n\
+             [dev-dependencies]\nplain = \"^1.0.0\"\n\
+             [target.unix.dev-dependencies]\nunixdev = \"^2.0.0\"\n\
+             [target.windows.dev-dependencies]\nwinedev = { version = \"^3.0.0\" }\n",
+        )
+        .unwrap();
+        let dev: Vec<&str> = manifest
+            .dev_dependencies
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+        assert!(dev.contains(&"plain"), "{dev:?}");
+        assert_eq!(dev.contains(&"unixdev"), cfg!(unix), "{dev:?}");
+        assert_eq!(dev.contains(&"winedev"), cfg!(windows), "{dev:?}");
+        assert!(manifest.dependencies.is_empty());
+        // Closure18: dev-dependency paths are recorded
+        // (plain and host-matching target), by alias.
+        let manifest = parse_manifest(
+            "[package]\nname = \"app\"\nversion = \"1.0.0\"\n\
+             [dev-dependencies]\nhelper = { path = \"../helper\" }\n\
+             alias = { package = \"helper\", path = \"../helper\" }\n\
+             [target.unix.dev-dependencies]\nunixdev = { path = \"../unixdev\" }\n",
+        )
+        .unwrap();
+        assert_eq!(manifest.dev_path_dependency("helper"), Some("../helper"));
+        assert_eq!(manifest.dev_path_dependency("alias"), Some("../helper"));
+        assert_eq!(manifest.real_dependency_name("alias"), "helper");
+        assert_eq!(
+            manifest.dev_path_dependency("unixdev").is_some(),
+            cfg!(unix)
+        );
+        assert!(manifest.path_dependency("helper").is_none());
+        assert!(parse_manifest("[target.plan9.dev-dependencies]\nx = \"^1.0.0\"\n").is_err());
+        assert!(parse_manifest(
+            "[dev-dependencies]\nx = \"^1.0.0\"\n\
+             [target.unix.dev-dependencies]\nx = \"^2.0.0\"\n"
+        )
+        .is_err());
+        // Command-line dep/feature requests expand exactly
+        // like feature members; unknown deps refuse.
+        let manifest = parse_manifest(
+            "[package]\nname = \"featlib\"\nversion = \"1.0.0\"\n\
+             [dependencies]\n\
+             optlib = { version = \"^1.0.0\", optional = true }\n\
+             [features]\ndefault = []\n",
+        )
+        .unwrap();
+        let strong = expand_features(&manifest, &["optlib/extra".into()], true).unwrap();
+        assert!(strong.optionals.contains("optlib"));
+        assert_eq!(
+            strong.dep_features,
+            vec![("optlib".to_string(), "extra".to_string())]
+        );
+        let weak = expand_features(&manifest, &["optlib?/extra".into()], true).unwrap();
+        assert!(weak.optionals.is_empty());
+        assert_eq!(weak.dep_features.len(), 1);
+        assert!(expand_features(&manifest, &["nope/extra".into()], true).is_err());
+        assert!(expand_features(&manifest, &["optlib/".into()], true).is_err());
+    }
+
+    #[test]
+    fn closure17_renamed_dependencies() {
+        // alias = { package = "real", ... }: the alias is
+        // the declared/import/feature name, the real name
+        // resolves. Two aliases of one package coexist.
+        let manifest = parse_manifest(
+            "[package]\nname = \"app\"\nversion = \"1.0.0\"\n\
+             [dependencies]\n\
+             old = { package = \"lib\", version = \"^1.0.0\" }\n\
+             new = { package = \"lib\", version = \"^2.0.0\", optional = true }\n\
+             plain = \"^1.0.0\"\n\
+             [features]\ndefault = []\nnext = [\"dep:new\"]\n",
+        )
+        .unwrap();
+        assert_eq!(manifest.real_dependency_name("old"), "lib");
+        assert_eq!(manifest.real_dependency_name("new"), "lib");
+        assert_eq!(manifest.real_dependency_name("plain"), "plain");
+        // Invalid real names refuse by name.
+        assert!(parse_manifest(
+            "[dependencies]\nx = { package = \"../evil\", version = \"1.0.0\" }\n"
+        )
+        .is_err());
+        // set_dependency_text moves only the version inside
+        // a renamed inline table.
+        let text =
+            "[dependencies]\nold = { package = \"lib\", version = \"1.0.0\", optional = true }\n";
+        let updated = set_dependency_text(text, "old", "1.1.0");
+        assert!(updated.contains("package = \"lib\""), "{updated}");
+        assert!(updated.contains("version = \"1.1.0\""), "{updated}");
+        assert!(updated.contains("optional = true"), "{updated}");
     }
 
     #[test]
