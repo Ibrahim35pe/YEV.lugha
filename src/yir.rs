@@ -296,6 +296,7 @@ impl YirModule {
             "yev_rt_sock_family",
             "yev_rt_rename_file",
             "yev_rt_io_read_file",
+            "yev_rt_io_read_range",
             "yev_rt_io_write_file",
             "yev_rt_io_append_file",
             "yev_rt_io_copy_file",
@@ -2375,7 +2376,11 @@ impl<'a> Lower<'a> {
                     self.expr(e, None);
                 }
             },
-            Stmt::GuardLet { .. } | Stmt::LocalFn(_) => panic!("formatter-only form reached YIR"),
+            Stmt::GuardLet { .. }
+            | Stmt::IfLet { .. }
+            | Stmt::WhileLet { .. }
+            | Stmt::LetPattern { .. }
+            | Stmt::LocalFn(_) => panic!("formatter-only form reached YIR"),
         }
     }
 
@@ -4313,6 +4318,8 @@ impl<'a> Lower<'a> {
             ExprKind::SafeNav(..)
             | ExprKind::Coalesce(..)
             | ExprKind::When(..)
+            | ExprKind::IfLet(..)
+            | ExprKind::Interp(_)
             | ExprKind::SpreadList(_) => panic!("formatter-only form reached YIR"),
         }
     }
