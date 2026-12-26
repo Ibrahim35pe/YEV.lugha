@@ -54,6 +54,18 @@ const RB_A_WORDB: Int = 4;
 
 const RB_A_NWORDB: Int = 5;
 
+// Closure20: UTS #18 boundary assertions in byte mode,
+// ASCII word bytes, matching std/regex.yev semantics:
+// start = !before && after, end = before && !after,
+// start-half = !before, end-half = !after.
+const RB_A_WORD_START: Int = 6;
+
+const RB_A_WORD_END: Int = 7;
+
+const RB_A_WORD_START_HALF: Int = 8;
+
+const RB_A_WORD_END_HALF: Int = 9;
+
 struct RegexBytes {
     ok: Bool,
     error: String,
@@ -438,8 +450,51 @@ fn rb_parse_escape(p: &mut RbParser, in_class: Bool) -> RbEscape {
         if b == 65 {
             return RbEscape { kind: 2, value: RB_A_BOT, negated: false };
         }
-        if b == 122 {
+        if b == 122 || b == 90 {
+            // \z and \Z: absolute end (parity with
+            // std/regex.yev, where both are end-only).
             return RbEscape { kind: 2, value: RB_A_EOT, negated: false };
+        }
+        if b == 98 && rb_peek(p) == 123 {
+            // \b{start} / \b{end} / \b{start-half} /
+            // \b{end-half} (closure20). Any other name
+            // is a bad pattern, never a plain \b.
+            p.pos = p.pos + 1;
+            var word_name = "";
+            var closed = false;
+            while p.pos < p.pattern.len() {
+                let nb = p.pattern.byte_at(p.pos);
+                if nb == 125 {
+                    closed = true;
+                    p.pos = p.pos + 1;
+                    break;
+                }
+                word_name += p.pattern.slice(
+                    p.pos, p.pos + 1);
+                p.pos = p.pos + 1;
+            }
+            if closed && word_name == "start" {
+                return RbEscape { kind: 2,
+                    value: RB_A_WORD_START,
+                    negated: false };
+            }
+            if closed && word_name == "end" {
+                return RbEscape { kind: 2,
+                    value: RB_A_WORD_END,
+                    negated: false };
+            }
+            if closed && word_name == "start-half" {
+                return RbEscape { kind: 2,
+                    value: RB_A_WORD_START_HALF,
+                    negated: false };
+            }
+            if closed && word_name == "end-half" {
+                return RbEscape { kind: 2,
+                    value: RB_A_WORD_END_HALF,
+                    negated: false };
+            }
+            p.error = "unknown \\b{...} boundary name";
+            return RbEscape { kind: 0 - 1, value: 0, negated: false };
         }
         if b == 98 {
             return RbEscape { kind: 2, value: RB_A_WORDB, negated: false };
@@ -1257,6 +1312,18 @@ fn rb_assert_holds(re: &RegexBytes, which: Int, text: &String, pos: Int) -> Bool
     let after = pos < text.len() && rb_is_word(text.byte_at(pos));
     if which == RB_A_WORDB {
         return before != after;
+    }
+    if which == RB_A_WORD_START {
+        return !before && after;
+    }
+    if which == RB_A_WORD_END {
+        return before && !after;
+    }
+    if which == RB_A_WORD_START_HALF {
+        return !before;
+    }
+    if which == RB_A_WORD_END_HALF {
+        return !after;
     }
     return before == after;
 }

@@ -168,6 +168,13 @@ struct RegexParser {
     ascii: Bool,
     // (?R): CRLF newline convention for ^ $ and dot.
     crlf: Bool,
+    // Closure19: Turkish/Azeri locale folding
+    // (CaseFolding.txt status T), set only via
+    // regex_compile_locale: I folds to dotless i
+    // (U+0131) and dotted capital I (U+0130) folds
+    // to plain i, so I/i and U+0130/U+0131 do NOT
+    // match each other. The batch-18 named remainder.
+    turkic: Bool,
     // $ also matches before a final newline (Python form);
     // set only via regex_compile_options_ex.
     dollar_trailing_newline: Bool,
@@ -6719,6 +6726,17 @@ fn regex_unicode_property_ranges(name: &String)
     return regex_script_ranges(&key);
 }
 // Simple case folding of one codepoint (itself when unlisted).
+// Closure19: in Turkish/Azeri locale the status-T
+// mappings replace the default ones for the four
+// I codepoints; everything else folds as usual.
+fn regex_fold_cp_locale(cp: Int, turkic: Bool) -> Int {
+    if turkic {
+        if cp == 73 { return 305; }
+        if cp == 304 { return 105; }
+        if cp == 105 || cp == 305 { return cp; }
+    }
+    return regex_fold_cp(cp);
+}
 fn regex_fold_cp(cp: Int) -> Int {
     let pairs = regex_unicode_fold_pairs();
     var lo = 0;
@@ -6741,16 +6759,23 @@ fn regex_fold_cp(cp: Int) -> Int {
 // each fold class (e.g. Sigma and final sigma via sigma).
 // In ASCII mode only ASCII letters fold.
 fn regex_ranges_fold_close(ranges: &mut List<Int>,
-                           ascii: Bool) -> Unit {
+                           ascii: Bool,
+                           turkic: Bool) -> Unit {
     if ascii {
         var c = 65;
         while c <= 90 {
-            if regex_ranges_contains(ranges, c)
-                || regex_ranges_contains(ranges, c + 32) {
+            // Closure19: Turkic I does not fold to i
+            // even in ASCII mode; its pair is U+0131.
+            if !(turkic && c == 73)
+                && (regex_ranges_contains(ranges, c)
+                    || regex_ranges_contains(ranges, c + 32)) {
                 regex_ranges_add(ranges, c, c);
                 regex_ranges_add(ranges, c + 32, c + 32);
             }
             c = c + 1;
+        }
+        if turkic {
+            regex_ranges_turkic_close(ranges);
         }
         return;
     }
@@ -6759,8 +6784,20 @@ fn regex_ranges_fold_close(ranges: &mut List<Int>,
     while pass < 2 {
         var i = 0;
         while i + 1 < pairs.len() {
-            if regex_ranges_contains(ranges, pairs[i])
-                || regex_ranges_contains(ranges, pairs[i + 1]) {
+            // Closure19: the default I/i pair must not
+            // close in Turkic locale (nor any pair
+            // touching the four I codepoints).
+            let turkic_pair = turkic
+                && (pairs[i] == 73 || pairs[i] == 105
+                    || pairs[i] == 304 || pairs[i] == 305
+                    || pairs[i + 1] == 73
+                    || pairs[i + 1] == 105
+                    || pairs[i + 1] == 304
+                    || pairs[i + 1] == 305);
+            if !turkic_pair
+                && (regex_ranges_contains(ranges, pairs[i])
+                    || regex_ranges_contains(
+                        ranges, pairs[i + 1])) {
                 regex_ranges_add(ranges, pairs[i], pairs[i]);
                 regex_ranges_add(ranges, pairs[i + 1],
                                  pairs[i + 1]);
@@ -6768,6 +6805,24 @@ fn regex_ranges_fold_close(ranges: &mut List<Int>,
             i = i + 2;
         }
         pass = pass + 1;
+    }
+    if turkic {
+        regex_ranges_turkic_close(ranges);
+    }
+}
+// Closure19: the two Turkic fold classes, {I, U+0131}
+// and {U+0130, i}, closed in both directions.
+fn regex_ranges_turkic_close(ranges: &mut List<Int>)
+        -> Unit {
+    if regex_ranges_contains(ranges, 73)
+        || regex_ranges_contains(ranges, 305) {
+        regex_ranges_add(ranges, 73, 73);
+        regex_ranges_add(ranges, 305, 305);
+    }
+    if regex_ranges_contains(ranges, 304)
+        || regex_ranges_contains(ranges, 105) {
+        regex_ranges_add(ranges, 304, 304);
+        regex_ranges_add(ranges, 105, 105);
     }
 }
 // Predefined class ranges for \d \w \s \D \W \S in the
@@ -6810,7 +6865,7 @@ fn regex_predefined_ranges(code: Int, ascii: Bool)
 fn regex_literal_state(p: &mut RegexParser, cp: Int) -> Int {
     if p.ci {
         var ranges: List<Int> = [cp, cp];
-        regex_ranges_fold_close(&mut ranges, p.ascii);
+        regex_ranges_fold_close(&mut ranges, p.ascii, p.turkic);
         if ranges.len() > 2 || ranges[0] != cp
             || ranges[1] != cp {
             let class_at = regex_class_encode(p, &ranges);
@@ -6921,7 +6976,7 @@ fn regex_full_fold_class(p: &mut RegexParser, cp: Int,
         }
         i = i + 2 + count;
     }
-    regex_ranges_fold_close(&mut ranges, p.ascii);
+    regex_ranges_fold_close(&mut ranges, p.ascii, p.turkic);
     let class_at = regex_class_encode(p, &ranges);
     return regex_new_state(p, REGEX_CLASS, class_at);
 }
@@ -6933,7 +6988,10 @@ fn regex_full_fold_class(p: &mut RegexParser, cp: Int,
 // "Ss" and "ss" all match a sharp-s atom.
 fn regex_literal_fragment(p: &mut RegexParser, cp: Int)
         -> (Int, List<Int>) {
-    if p.ci && !p.ascii {
+    // Closure19: U+0130 full-folds to i + combining
+    // dot by default, but in Turkic locale it folds
+    // to plain i (status T), so no sequence branch.
+    if p.ci && !p.ascii && !(p.turkic && cp == 304) {
         let fold = regex_full_fold(cp);
         if fold.len() > 1 {
             let single = regex_full_fold_class(p, cp, &fold);
@@ -7023,7 +7081,8 @@ fn regex_full_fold_sequence(p: &mut RegexParser)
             var fold: List<Int> = [];
             var i = 0;
             while i < take {
-                fold.push(regex_fold_cp(cps[i]));
+                fold.push(regex_fold_cp_locale(
+                    cps[i], p.turkic));
                 i = i + 1;
             }
             // Any codepoint with exactly this full fold?
@@ -7032,7 +7091,10 @@ fn regex_full_fold_sequence(p: &mut RegexParser)
             var t = 0;
             while t < table.len() && found < 0 {
                 let count = table[t + 1];
-                if count == take {
+                // Closure19: "i + combining dot" does
+                // not merge to U+0130 in Turkic locale.
+                if count == take
+                    && !(p.turkic && table[t] == 304) {
                     var same = true;
                     var j = 0;
                     while j < count {
@@ -7836,7 +7898,7 @@ fn regex_parse_atom(p: &mut RegexParser) -> (Int, List<Int>) {
                 None => { p.ok = false; }
             };
             if p.ci {
-                regex_ranges_fold_close(&mut ranges, p.ascii);
+                regex_ranges_fold_close(&mut ranges, p.ascii, p.turkic);
             }
             let class_at = regex_class_encode(p, &ranges);
             let state = regex_new_state(p, REGEX_CLASS, class_at);
@@ -7855,7 +7917,7 @@ fn regex_parse_atom(p: &mut RegexParser) -> (Int, List<Int>) {
                 return regex_epsilon_fragment(p);
             }
             if p.ci {
-                regex_ranges_fold_close(&mut ranges, p.ascii);
+                regex_ranges_fold_close(&mut ranges, p.ascii, p.turkic);
             }
             let class_at = regex_class_encode(p, &ranges);
             let state = regex_new_state(p, REGEX_CLASS, class_at);
@@ -8295,7 +8357,7 @@ fn regex_parse_class_ranges_ex(p: &mut RegexParser,
     if p.ci {
         // Fold closure before negation, so (?i)[^a] excludes
         // 'A' too.
-        regex_ranges_fold_close(&mut ranges, p.ascii);
+        regex_ranges_fold_close(&mut ranges, p.ascii, p.turkic);
     }
     if negate {
         ranges = regex_ranges_negate(&ranges);
@@ -8341,6 +8403,65 @@ fn regex_compile_options_ex(pattern: &String, ci: Bool,
                             leftmost_first: Bool,
                             dollar_trailing_newline: Bool)
         -> Option<Regex> {
+    return regex_compile_locale_inner(pattern, ci,
+        leftmost_first, dollar_trailing_newline, false);
+}
+// Closure19: compile with a case-folding locale.
+// "tr"/"az" (optionally with a region/script suffix,
+// e.g. "tr-TR") select Turkish/Azeri folding --
+// CaseFolding.txt status T: I <-> U+0131 and
+// U+0130 <-> i, and the default I/i pairing does
+// not apply, in literals, classes and full folding
+// alike. ""/"root"/"und" select the default Unicode
+// folding. Any other locale is refused (None)
+// rather than silently folded by the wrong rules.
+// Case-insensitive matching is what the locale
+// changes; pass ci=true for it to matter.
+fn regex_compile_locale(pattern: &String, ci: Bool,
+                        locale: &String)
+        -> Option<Regex> {
+    var lang = locale.slice(0, locale.len());
+    var i = 0;
+    while i < lang.len() {
+        let b = lang.byte_at(i);
+        if b == 45 || b == 95 {
+            lang = lang.slice(0, i);
+            break;
+        }
+        i = i + 1;
+    }
+    // ASCII-lowercase the language subtag (byte-wise;
+    // a non-ASCII subtag simply matches nothing).
+    let alpha = "abcdefghijklmnopqrstuvwxyz";
+    var lower = "";
+    i = 0;
+    while i < lang.len() {
+        var b = lang.byte_at(i);
+        if b >= 65 && b <= 90 { b = b + 32; }
+        if b >= 97 && b <= 122 {
+            lower += &alpha.slice(b - 97, b - 96);
+        } else {
+            lower += &"?";
+        }
+        i = i + 1;
+    }
+    if &lower == &"tr" || &lower == &"az" {
+        return regex_compile_locale_inner(pattern, ci,
+            false, false, true);
+    }
+    if lower.len() == 0 || &lower == &"root"
+        || &lower == &"und" {
+        return regex_compile_locale_inner(pattern, ci,
+            false, false, false);
+    }
+    return Option::None;
+}
+fn regex_compile_locale_inner(pattern: &String,
+                              ci: Bool,
+                              leftmost_first: Bool,
+                              dollar_trailing_newline: Bool,
+                              turkic: Bool)
+        -> Option<Regex> {
     if !regex_is_valid_utf8(pattern) {
         return Option::None;
     }
@@ -8354,6 +8475,7 @@ fn regex_compile_options_ex(pattern: &String, ci: Bool,
         verbose: false,
         ascii: false,
         crlf: false,
+        turkic: turkic,
         dollar_trailing_newline: dollar_trailing_newline,
         leftmost_first: leftmost_first,
         depth: 0,
@@ -10637,6 +10759,50 @@ fn regex_bytes_parse_atom(p: &mut RegexBytesParser)
     if b == 92 {
         p.pos = p.pos + 1;
         let esc = regex_bytes_peek(p);
+        if esc == 98 && p.pos + 1 < p.pat.len()
+            && p.pat.byte_at(p.pos + 1) == 123 {
+            // Closure20: \b{start} / \b{end} /
+            // \b{start-half} / \b{end-half} in byte
+            // mode (ASCII word bytes), chars 10 + kind
+            // as in the Unicode parser. Unknown names
+            // are a bad pattern.
+            p.pos = p.pos + 2;
+            p.last_atom_assertion = true;
+            var word_name = "";
+            var closed = false;
+            while p.pos < p.pat.len() {
+                let nb = p.pat.byte_at(p.pos);
+                if nb == 125 {
+                    closed = true;
+                    p.pos = p.pos + 1;
+                    break;
+                }
+                word_name += p.pat.slice(
+                    p.pos, p.pos + 1);
+                p.pos = p.pos + 1;
+            }
+            var kind_code = 0 - 1;
+            if closed && word_name == "start" {
+                kind_code = 0;
+            } else if closed && word_name == "end" {
+                kind_code = 1;
+            } else if closed
+                && word_name == "start-half" {
+                kind_code = 2;
+            } else if closed
+                && word_name == "end-half" {
+                kind_code = 3;
+            }
+            if kind_code < 0 {
+                p.ok = false;
+                let eps = regex_bytes_new_state(
+                    p, REGEX_EPSILON, 0);
+                return (eps, [eps * 2]);
+            }
+            let bstate = regex_bytes_new_state(
+                p, REGEX_ASSERT_WORD, 10 + kind_code);
+            return (bstate, [bstate * 2]);
+        }
         if esc == 98 || esc == 66 {
             p.pos = p.pos + 1;
             p.last_atom_assertion = true;
@@ -10648,11 +10814,11 @@ fn regex_bytes_parse_atom(p: &mut RegexBytesParser)
                 p, REGEX_ASSERT_WORD, want);
             return (state, [state * 2]);
         }
-        if esc == 65 || esc == 122 {
+        if esc == 65 || esc == 122 || esc == 90 {
             p.pos = p.pos + 1;
             p.last_atom_assertion = true;
             var kind = REGEX_ASSERT_START;
-            if esc == 122 {
+            if esc == 122 || esc == 90 {
                 kind = REGEX_ASSERT_END;
             }
             let state = regex_bytes_new_state(p, kind, 2);
@@ -10924,6 +11090,20 @@ fn regex_bytes_assertion_passes(re: &RegexBytes,
             after = regex_is_word_byte(text.byte_at(pos));
         }
         let boundary = before != after;
+        if re.chars[state] >= 10 {
+            // Closure20 UTS #18 forms, chars 10 + kind.
+            let kind_code = re.chars[state] - 10;
+            if kind_code == 0 {
+                return !before && after;
+            }
+            if kind_code == 1 {
+                return before && !after;
+            }
+            if kind_code == 2 {
+                return !before;
+            }
+            return !after;
+        }
         if re.chars[state] == 1 {
             return boundary;
         }
