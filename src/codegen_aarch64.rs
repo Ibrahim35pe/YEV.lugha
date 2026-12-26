@@ -478,7 +478,9 @@ struct Gen<'a> {
 }
 
 pub fn emit_asm_aarch64(module: &YirModule) -> String {
-    let mut out = String::from("    .text\n");
+    // yev_bss_start/yev_bss_end bound every .bss global
+    // for the arena allocator's GC root scan (batch 9).
+    let mut out = String::from("    .section .bss\nyev_bss_start:\n    .text\n");
     let mut all_strings = Vec::new();
     for f in &module.fns {
         let mut g = Gen {
@@ -532,6 +534,21 @@ pub fn emit_asm_aarch64(module: &YirModule) -> String {
         }
     }
     out.push('\n');
+    let has_main = module.fns.iter().any(|f| f.name == "main");
+    if has_main {
+        // Rename the user entry; the wrapper below records
+        // the entry stack bound for the GC root scan.
+        let renamed = out.replacen(
+            "    .globl main\nmain:\n",
+            "    .globl yev_user_main\nyev_user_main:\n",
+            1,
+        );
+        assert!(
+            renamed.contains("yev_user_main:"),
+            "aarch64 user main not found for entry wrapper"
+        );
+        out = renamed;
+    }
     out.push_str(RUNTIME_ASM);
     let uses_channels = module.fns.iter().any(|f| {
         f.insts.iter().any(
@@ -541,6 +558,22 @@ pub fn emit_asm_aarch64(module: &YirModule) -> String {
     if uses_channels {
         out.push_str(CHANNEL_ASM_AARCH64);
     }
+    if has_main {
+        out.push_str(
+            "\n    .text\n    .globl main\nmain:\n\
+             \x20   stp x29, x30, [sp, -16]!\n\
+             \x20   mov x29, sp\n\
+             \x20   adrp x9, yev_stack_base\n\
+             \x20   add x9, x9, :lo12:yev_stack_base\n\
+             \x20   add x10, sp, 16\n\
+             \x20   str x10, [x9]\n\
+             \x20   bl yev_gc_init_main\n\
+             \x20   bl yev_user_main\n\
+             \x20   ldp x29, x30, [sp], 16\n\
+             \x20   ret\n",
+        );
+    }
+    out.push_str("\n    .section .bss\nyev_bss_end:\n    .text\n");
     out
 }
 
