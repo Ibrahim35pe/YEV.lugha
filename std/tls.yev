@@ -62,6 +62,13 @@
 // verified, and must-staple certificates are enforced;
 // the server staples ocsp_response_hex (stage-3 name) or
 // ocsp_staple_hex (stage-6 name), the same DER hex value.
+// Closure batch 12: AIA caIssuers fetching over https
+// (verified against the caller's roots; the nested
+// handshake never fetches AIA itself, so no recursion and
+// no skip-verify) beside plain http, and live OCSP
+// fetching (tls_ocsp_fetch: SHA-256 request built by
+// std/x509.yev, POSTed to the responder URI, response
+// validated like a staple).
 // No 0-RTT (early data is never sent or accepted), no
 // post-handshake auth.
 // tcp_connect reaches "localhost" or a dotted IPv4 literal
@@ -2778,24 +2785,52 @@ fn tls_chain_issuer(chain: &List<X509Certificate>, roots: &List<X509Certificate>
     return x509_empty_cert();
 }
 
-// Fetch one AIA caIssuers URI over plain HTTP (the form
-// CAs publish; https would recurse into TLS verification
-// of an untrusted endpoint and is refused). Returns the
-// parsed certificates, [] on any failure.
-fn tls_fetch_aia_certificates(uri: &String) -> List<X509Certificate> {
-    var empty: List<X509Certificate> = [];
-    if uri.len() < 7 || uri.slice(0, 7) != "http://" {
-        return [];
+// ---------- closure batch 12: AIA https fetch + OCSP fetch ----------
+
+// One HTTP fetch result: status 0 + error on transport or
+// parse failure; body is the exact response body bytes as
+// a byte string (DER-safe).
+struct TlsHttpFetch {
+    status: Int,
+    content_type: String,
+    body: String,
+    error: String,
+}
+
+fn tls_http_fetch_clone(result: &TlsHttpFetch) -> TlsHttpFetch {
+    return TlsHttpFetch { status: result.status, content_type: result.content_type.slice(0, result.content_type.len()), body: result.body.slice(0, result.body.len()), error: result.error.slice(0, result.error.len()) };
+}
+
+fn tls_http_fetch_bad(reason: &String) -> TlsHttpFetch {
+    return TlsHttpFetch { status: 0, content_type: "", body: "", error: reason.slice(0, reason.len()) };
+}
+
+// Parse an http/https URI into (scheme, host, port, path).
+// Userinfo, fragments, controls and spaces are refused: the
+// URI comes from a certificate, so it must never become
+// header injection. Empty scheme = malformed.
+fn tls_parse_fetch_uri(uri: &String) -> (String, String, Int, String) {
+    var scheme = "";
+    var rest_at = 0;
+    if uri.len() > 7 && uri.slice(0, 7) == "http://" {
+        scheme = "http";
+        rest_at = 7;
+    } else if uri.len() > 8 && uri.slice(0, 8) == "https://" {
+        scheme = "https";
+        rest_at = 8;
+    } else {
+        return ("", "", 0, "");
     }
-    let host = x509_uri_host(uri);
-    if host.len() == 0 {
-        return [];
+    var i = 0;
+    while i < uri.len() {
+        let b = uri.byte_at(i);
+        if b <= 32 || b == 127 || b == 35 {
+            return ("", "", 0, "");
+        }
+        i = i + 1;
     }
-    var port = 80;
-    // Optional :port after host (non-IPv6 form).
-    let authority_start = 7;
     var path_at = uri.len();
-    var i = authority_start;
+    i = rest_at;
     while i < uri.len() {
         if uri.byte_at(i) == 47 {
             path_at = i;
@@ -2804,23 +2839,50 @@ fn tls_fetch_aia_certificates(uri: &String) -> List<X509Certificate> {
             i = i + 1;
         }
     }
-    let authority = uri.slice(authority_start, path_at);
-    let colon = x509_find(&authority, &":");
-    if colon >= 0 && x509_find(&authority, &"[") < 0 {
+    let authority = uri.slice(rest_at, path_at);
+    if authority.len() == 0 || x509_find(&authority, &"@") >= 0 {
+        return ("", "", 0, "");
+    }
+    let host = x509_uri_host(uri);
+    if host.len() == 0 {
+        return ("", "", 0, "");
+    }
+    var port = if scheme == "https" { 443 } else { 80 };
+    // Optional :port (after the closing bracket for IPv6).
+    var colon = 0 - 1;
+    if authority.byte_at(0) == 91 {
+        let close = x509_find(&authority, &"]");
+        if close < 0 {
+            return ("", "", 0, "");
+        }
+        if close + 1 < authority.len() {
+            if authority.byte_at(close + 1) != 58 {
+                return ("", "", 0, "");
+            }
+            colon = close + 1;
+        }
+    } else {
+        colon = x509_find(&authority, &":");
+    }
+    if colon >= 0 {
         var value = 0;
         var j = colon + 1;
-        var valid = j < authority.len();
+        if j >= authority.len() {
+            return ("", "", 0, "");
+        }
         while j < authority.len() {
             let b = authority.byte_at(j);
             if b < 48 || b > 57 {
-                valid = false;
-            } else {
-                value = value * 10 + b - 48;
+                return ("", "", 0, "");
+            }
+            value = value * 10 + b - 48;
+            if value > 65535 {
+                return ("", "", 0, "");
             }
             j = j + 1;
         }
-        if !valid || value < 1 || value > 65535 {
-            return [];
+        if value < 1 {
+            return ("", "", 0, "");
         }
         port = value;
     }
@@ -2828,37 +2890,360 @@ fn tls_fetch_aia_certificates(uri: &String) -> List<X509Certificate> {
     if path_at < uri.len() {
         path = uri.slice(path_at, uri.len());
     }
-    let fd = tcp_connect(&host, port);
-    if fd < 0 {
-        return [];
-    }
-    let request = "GET " + path + " HTTP/1.0\r\nHost: " + host + "\r\nAccept: application/pkix-cert, application/x-x509-ca-cert\r\nConnection: close\r\n\r\n";
-    if !tcp_send(fd, &request) {
-        tcp_close(fd);
-        return [];
-    }
-    var response = "";
-    var reading = true;
-    while reading && response.len() < 1048576 {
-        let chunk = tcp_recv_n(fd, 65536);
-        if chunk.len() == 0 {
-            reading = false;
+    return (scheme, host, port, path);
+}
+
+// Decode a chunked body; "" + ok=false on malformation.
+fn tls_http_dechunk(body: &String) -> (String, Bool) {
+    var out = "";
+    var at = 0;
+    var done = false;
+    while !done {
+        let line_end = x509_find(&body.slice(at, body.len()), &"\r\n");
+        if line_end < 0 {
+            return ("", false);
+        }
+        var size = 0;
+        var digits = 0;
+        var i = at;
+        while i < at + line_end {
+            let b = body.byte_at(i);
+            if b == 59 {
+                i = at + line_end;
+            } else {
+                var digit = 0 - 1;
+                if b >= 48 && b <= 57 {
+                    digit = b - 48;
+                } else if b >= 97 && b <= 102 {
+                    digit = b - 87;
+                } else if b >= 65 && b <= 70 {
+                    digit = b - 55;
+                }
+                if digit < 0 {
+                    return ("", false);
+                }
+                size = size * 16 + digit;
+                digits = digits + 1;
+                if size > 1048576 {
+                    return ("", false);
+                }
+                i = i + 1;
+            }
+        }
+        if digits == 0 {
+            return ("", false);
+        }
+        at = at + line_end + 2;
+        if size == 0 {
+            done = true;
+        } else if at + size + 2 > body.len()
+            || body.slice(at + size, at + size + 2) != "\r\n" {
+            return ("", false);
         } else {
-            response = response + chunk;
+            out = out + body.slice(at, at + size);
+            at = at + size + 2;
         }
     }
-    tcp_close(fd);
-    let header_end = x509_find(&response, &"\r\n\r\n");
+    return (out, true);
+}
+
+// Parse a complete HTTP/1.x response (head + body as read
+// to close / content-length). Returns the fetch result and
+// the Location header ("" when absent) for redirects.
+fn tls_http_parse_response(response: &String) -> (TlsHttpFetch, String) {
+    let header_end = x509_find(response, &"\r\n\r\n");
+    if header_end < 0 || response.len() < 12
+        || response.slice(0, 5) != "HTTP/" {
+        return (tls_http_fetch_bad(&"malformed HTTP response"), "");
+    }
+    var status = 0;
+    var i = 9;
+    while i < 12 {
+        let b = response.byte_at(i);
+        if b < 48 || b > 57 {
+            return (tls_http_fetch_bad(&"malformed HTTP status"), "");
+        }
+        status = status * 10 + b - 48;
+        i = i + 1;
+    }
+    let head = tls_lower_ascii(&response.slice(0, header_end));
+    var content_type = "";
+    var location = "";
+    var chunked = false;
+    var content_length = 0 - 1;
+    var line_at = 0;
+    while line_at < head.len() {
+        var line_end = x509_find(&head.slice(line_at, head.len()), &"\r\n");
+        if line_end < 0 {
+            line_end = head.len() - line_at;
+        }
+        let line = head.slice(line_at, line_at + line_end);
+        let colon = x509_find(&line, &":");
+        if colon > 0 {
+            let name = line.slice(0, colon);
+            var value_at = colon + 1;
+            while value_at < line.len()
+                && line.byte_at(value_at) == 32 {
+                value_at = value_at + 1;
+            }
+            let value = line.slice(value_at, line.len());
+            if name == "content-type" {
+                content_type = value.slice(0, value.len());
+            } else if name == "location" {
+                // Location is case-sensitive: re-read it from
+                // the original head at the same offsets.
+                location = response.slice(line_at + value_at,
+                    line_at + line_end);
+            } else if name == "transfer-encoding"
+                && x509_find(&value, &"chunked") >= 0 {
+                chunked = true;
+            } else if name == "content-length" {
+                var parsed = 0;
+                var valid = value.len() > 0;
+                var j = 0;
+                while j < value.len() {
+                    let b = value.byte_at(j);
+                    if b < 48 || b > 57 {
+                        valid = false;
+                    } else {
+                        parsed = parsed * 10 + b - 48;
+                    }
+                    j = j + 1;
+                }
+                if valid && parsed <= 1048576 {
+                    content_length = parsed;
+                }
+            }
+        }
+        line_at = line_at + line_end + 2;
+    }
+    var body = response.slice(header_end + 4, response.len());
+    if chunked {
+        let (decoded, ok) = tls_http_dechunk(&body);
+        if !ok {
+            return (tls_http_fetch_bad(&"malformed chunked body"), "");
+        }
+        body = decoded;
+    } else if content_length >= 0 {
+        if body.len() < content_length {
+            return (tls_http_fetch_bad(&"truncated HTTP body"), "");
+        }
+        body = body.slice(0, content_length);
+    }
+    return (TlsHttpFetch { status: status, content_type: content_type, body: body, error: "" }, location);
+}
+
+// True when the response head is complete and the body
+// (content-length or chunked terminator) has fully arrived,
+// so the reader can stop before the peer closes.
+fn tls_http_response_complete(response: &String) -> Bool {
+    let header_end = x509_find(response, &"\r\n\r\n");
     if header_end < 0 {
+        return false;
+    }
+    let head = tls_lower_ascii(&response.slice(0, header_end));
+    if x509_find(&head, &"transfer-encoding:") >= 0
+        && x509_find(&head, &"chunked") >= 0 {
+        let body = response.slice(header_end + 4, response.len());
+        let (decoded, ok) = tls_http_dechunk(&body);
+        return ok && decoded.len() >= 0;
+    }
+    let marker = "content-length:";
+    let at = x509_find(&head, &marker);
+    if at < 0 {
+        return false;
+    }
+    var i = at + marker.len();
+    while i < head.len() && head.byte_at(i) == 32 {
+        i = i + 1;
+    }
+    var length = 0;
+    var digits = 0;
+    while i < head.len() {
+        let b = head.byte_at(i);
+        if b < 48 || b > 57 {
+            i = head.len();
+        } else {
+            length = length * 10 + b - 48;
+            digits = digits + 1;
+            i = i + 1;
+        }
+    }
+    return digits > 0
+        && response.len() - header_end - 4 >= length;
+}
+
+// One HTTP request over plain TCP or verified TLS. The
+// https form verifies the endpoint against `ca_pem` with
+// the URI host as SNI/hostname -- there is no skip-verify
+// path, and an https URI with no roots is refused. The
+// nested handshake never fetches AIA itself
+// (fetch_aia=false), so verification cannot recurse.
+// Redirects (301/302/307/308) are followed at most 3
+// times and never downgrade https to http. Response cap
+// 1 MiB; 10 s socket timeout on the body read.
+fn tls_http_fetch(uri: &String, method: &String,
+        body: &String, content_type: &String,
+        accept: &String, ca_pem: &String) -> TlsHttpFetch {
+    var current = uri.slice(0, uri.len());
+    var redirects = 0;
+    loop {
+        let (scheme, host, port, path) =
+            tls_parse_fetch_uri(&current);
+        if scheme.len() == 0 {
+            return tls_http_fetch_bad(&"unsupported or malformed fetch URI");
+        }
+        if scheme == "https" && ca_pem.len() == 0 {
+            return tls_http_fetch_bad(&"https fetch needs trust roots (no skip-verify)");
+        }
+        var authority = host.slice(0, host.len());
+        if x509_find(&host, &":") >= 0 {
+            authority = "[" + host + "]";
+        }
+        let default_port = if scheme == "https" { 443 } else { 80 };
+        if port != default_port {
+            authority = authority + ":" + to_string(port);
+        }
+        var request = method.slice(0, method.len()) + " " + path
+            + " HTTP/1.1\r\nHost: " + authority + "\r\n";
+        if accept.len() > 0 {
+            request = request + "Accept: " + accept + "\r\n";
+        }
+        if content_type.len() > 0 {
+            request = request + "Content-Type: " + content_type + "\r\n";
+        }
+        request = request + "Content-Length: "
+            + to_string(body.len())
+            + "\r\nConnection: close\r\n\r\n" + body;
+        var response = "";
+        if scheme == "https" {
+            var config = tls_client_config(ca_pem, &"http/1.1");
+            config.fetch_aia = false;
+            config.request_ocsp = false;
+            config.request_ocsp_staple = false;
+            config.require_ocsp = false;
+            var client = match tls_connect_config(&host, port,
+                    &host, &config) {
+                Ok(connected) => connected,
+                Err(reason) => {
+                    return tls_http_fetch_bad(
+                        &("https fetch handshake failed: " + reason));
+                },
+            };
+            tcp_set_timeout(client.fd, 10000);
+            if !tls_send(&mut client, &request) {
+                let problem = tls_last_error(&client);
+                tls_close(&mut client);
+                return tls_http_fetch_bad(
+                    &("https fetch send failed: " + problem));
+            }
+            while response.len() < 1048576
+                && !tls_http_response_complete(&response) {
+                let chunk = tls_recv(&mut client);
+                if chunk.len() == 0 {
+                    break;
+                }
+                response = response + chunk;
+            }
+            tls_close(&mut client);
+        } else {
+            let fd = tcp_connect(&host, port);
+            if fd < 0 {
+                return tls_http_fetch_bad(&"fetch connect failed");
+            }
+            tcp_set_timeout(fd, 10000);
+            if !tcp_send(fd, &request) {
+                tcp_close(fd);
+                return tls_http_fetch_bad(&"fetch send failed");
+            }
+            while response.len() < 1048576
+                && !tls_http_response_complete(&response) {
+                let chunk = tcp_recv_n(fd, 65536);
+                if chunk.len() == 0 {
+                    break;
+                }
+                response = response + chunk;
+            }
+            tcp_close(fd);
+        }
+        if response.len() >= 1048576
+            && !tls_http_response_complete(&response) {
+            return tls_http_fetch_bad(&"fetch response too large");
+        }
+        let (result, location) = tls_http_parse_response(&response);
+        if result.error.len() > 0 {
+            return tls_http_fetch_clone(&result);
+        }
+        let is_redirect = result.status == 301
+            || result.status == 302 || result.status == 307
+            || result.status == 308;
+        if !is_redirect || location.len() == 0 {
+            return tls_http_fetch_clone(&result);
+        }
+        if redirects >= 3 {
+            return tls_http_fetch_bad(&"too many fetch redirects");
+        }
+        redirects = redirects + 1;
+        if location.slice(0, 1) == "/" {
+            current = scheme + "://" + authority + location;
+        } else {
+            let (next_scheme, next_host, next_port, next_path) =
+                tls_parse_fetch_uri(&location);
+            if next_scheme.len() == 0 || next_host.len() == 0
+                || next_port < 1 || next_path.len() == 0 {
+                return tls_http_fetch_bad(&"malformed redirect location");
+            }
+            if scheme == "https" && next_scheme == "http" {
+                return tls_http_fetch_bad(&"refusing https to http redirect downgrade");
+            }
+            current = location.slice(0, location.len());
+        }
+    }
+    return tls_http_fetch_bad(&"unreachable");
+}
+
+// PEM-encode trust roots so an https AIA fetch inside
+// chain verification can verify against the same anchors.
+fn tls_roots_to_pem(roots: &List<X509Certificate>) -> String {
+    var out = "";
+    var i = 0;
+    while i < roots.len() {
+        if roots[i].raw.len() > 0 {
+            match base64_encode_bytes(&roots[i].raw) {
+                Some(encoded) => {
+                    out = out + "-----BEGIN CERTIFICATE-----\n";
+                    var at = 0;
+                    while at < encoded.len() {
+                        var take = 64;
+                        if at + take > encoded.len() {
+                            take = encoded.len() - at;
+                        }
+                        out = out + encoded.slice(at, at + take) + "\n";
+                        at = at + take;
+                    }
+                    out = out + "-----END CERTIFICATE-----\n";
+                },
+                None => {
+                },
+            };
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// Fetch one AIA caIssuers URI (http, or https verified
+// against `ca_pem`). Returns the parsed certificates (DER
+// or PEM body), [] on any failure.
+fn tls_fetch_aia_certificates_with_roots(uri: &String,
+        ca_pem: &String) -> List<X509Certificate> {
+    let result = tls_http_fetch(uri, &"GET", &"", &"",
+        &"application/pkix-cert, application/x-x509-ca-cert",
+        ca_pem);
+    if result.error.len() > 0 || result.status != 200 {
         return [];
     }
-    let status_line = response.slice(0, 12);
-    if x509_find(&status_line, &" 200") < 0 {
-        return [];
-    }
-    let body = response.slice(header_end + 4, response.len());
-    let body_bytes = crypto_bytes_of(&body);
-    // DER certificate first, then PEM.
+    let body_bytes = crypto_bytes_of(&result.body);
     match x509_parse_certificate(&body_bytes) {
         Some(cert) => {
             return [cert];
@@ -2866,7 +3251,7 @@ fn tls_fetch_aia_certificates(uri: &String) -> List<X509Certificate> {
         None => {
         },
     };
-    match x509_parse_pem_all(&body) {
+    match x509_parse_pem_all(&result.body) {
         Some(certs) => {
             return certs;
         },
@@ -2874,6 +3259,64 @@ fn tls_fetch_aia_certificates(uri: &String) -> List<X509Certificate> {
             return [];
         },
     };
+}
+
+// Fetch one AIA caIssuers URI over plain HTTP (the form
+// CAs publish). An https URI here returns []: without
+// trust roots it cannot be verified, and there is no
+// skip-verify mode; use
+// tls_fetch_aia_certificates_with_roots for https.
+fn tls_fetch_aia_certificates(uri: &String) -> List<X509Certificate> {
+    return tls_fetch_aia_certificates_with_roots(uri, &"");
+}
+
+// Fetch an OCSP response for a prebuilt request DER
+// (x509_ocsp_build_request) from a responder URI (http,
+// or https verified against `ca_pem`) by POST
+// application/ocsp-request. Returns the response DER,
+// [] on any failure (non-200, wrong content type when
+// one is declared, malformed body).
+fn tls_ocsp_fetch_der(uri: &String, request_der: &List<Int>,
+        ca_pem: &String) -> List<Int> {
+    if request_der.len() == 0 {
+        return [];
+    }
+    let result = tls_http_fetch(uri, &"POST",
+        &crypto_string_of(request_der),
+        &"application/ocsp-request",
+        &"application/ocsp-response", ca_pem);
+    if result.error.len() > 0 || result.status != 200
+        || result.body.len() == 0 {
+        return [];
+    }
+    if result.content_type.len() > 0
+        && x509_find(&result.content_type,
+            &"application/ocsp-response") < 0 {
+        return [];
+    }
+    return crypto_bytes_of(&result.body);
+}
+
+// Live OCSP check: build a SHA-256 request for leaf/issuer
+// (with `nonce` when non-empty; a responder nonce echo is
+// not required), fetch it from `uri`, and validate the
+// response exactly like a staple (signer, CertID,
+// freshness). The result status is 0 good / 1 revoked /
+// 2 unknown / -1 invalid-or-unreachable with `error` set.
+fn tls_ocsp_fetch(uri: &String, leaf: &X509Certificate,
+        issuer: &X509Certificate, nonce: &List<Int>,
+        ca_pem: &String, now_epoch: Int) -> X509OcspResult {
+    let request = x509_ocsp_build_request_sha256(leaf,
+        issuer, nonce);
+    if request.len() == 0 {
+        return x509_ocsp_bad(&"cannot build OCSP request");
+    }
+    let response = tls_ocsp_fetch_der(uri, &request, ca_pem);
+    if response.len() == 0 {
+        return x509_ocsp_bad(&"OCSP fetch failed");
+    }
+    return x509_ocsp_validate(&response, leaf, issuer,
+        now_epoch);
 }
 
 // Full chain verification: path (with pool search and
@@ -2897,7 +3340,7 @@ fn tls_verify_chain_full(chain: &List<X509Certificate>, roots: &List<X509Certifi
         var fetched_any = false;
         var u = 0;
         while u < chain[0].aia_ca_issuers.len() {
-            let fetched = tls_fetch_aia_certificates(&chain[0].aia_ca_issuers[u]);
+            let fetched = tls_fetch_aia_certificates_with_roots(&chain[0].aia_ca_issuers[u], &tls_roots_to_pem(roots));
             var f = 0;
             while f < fetched.len() {
                 pool.push(fetched[f]);
