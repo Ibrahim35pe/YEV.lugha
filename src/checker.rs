@@ -3046,7 +3046,10 @@ impl Checker {
                 Type::Named(name) => Self::task_elem(&name).or(Some(Type::Named(name))),
                 other => Some(other),
             },
-            ExprKind::Defer(_) | ExprKind::Select(_) | ExprKind::Guard { .. } => Some(Type::Unit),
+            ExprKind::Defer(_)
+            | ExprKind::DeferExpr(_)
+            | ExprKind::Select(_)
+            | ExprKind::Guard { .. } => Some(Type::Unit),
             ExprKind::Yield(_) => Some(Type::Unit),
             // Source-preserving-parse nodes; a normal parse
             // expands these away before checking.
@@ -5831,6 +5834,7 @@ impl Checker {
             is_override: false,
             name: "$deep_clone".to_string(),
             is_async: false,
+            async_postfix: false,
             span,
             type_params: Vec::new(),
             params: vec![(
@@ -6286,6 +6290,7 @@ impl Checker {
                 is_override: false,
                 name: name.to_string(),
                 is_async: false,
+                async_postfix: false,
                 span,
                 type_params: Vec::new(),
                 params,
@@ -7081,6 +7086,7 @@ impl Checker {
                 is_override: false,
                 name: name.to_string(),
                 is_async: false,
+                async_postfix: false,
                 span,
                 type_params: Vec::new(),
                 params,
@@ -8754,7 +8760,10 @@ impl Checker {
             ExprKind::Await(_) => {
                 self.err(e.span, "E204", "const initializer cannot use `await`");
             }
-            ExprKind::Defer(_) | ExprKind::Select(_) | ExprKind::Guard { .. } => {
+            ExprKind::Defer(_)
+            | ExprKind::DeferExpr(_)
+            | ExprKind::Select(_)
+            | ExprKind::Guard { .. } => {
                 self.err(
                     e.span,
                     "E102",
@@ -11343,7 +11352,7 @@ impl Checker {
                     other => other,
                 }
             }
-            ExprKind::Defer(_) => {
+            ExprKind::Defer(_) | ExprKind::DeferExpr(_) => {
                 self.err(
                     e.span,
                     "E102",
@@ -18018,6 +18027,7 @@ fn derive_schema_methods(
         is_override: false,
         name,
         is_async: false,
+        async_postfix: false,
         span,
         type_params: Vec::new(),
         params: Vec::new(),
