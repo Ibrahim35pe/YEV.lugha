@@ -1,0 +1,94 @@
+// Closure batch 11 (stage 4) outside-developer trial:
+// SQLite virtual tables (R*Tree DML, FTS5 creation for
+// SQLite MATCH), binary game replay + networking decision
+// layer, and the HTTP router that server_serve_tls_n
+// serves over TLS/HTTP2. Run with a database path:
+//   yevc build examples/closure11_stage4.yev -o /tmp/trial
+//   /tmp/trial /tmp/trial.db
+import "../std/sqlite_write.yev";
+import "../std/game.yev";
+import "../std/server.yev";
+
+fn hello(req: ServerRequest) -> ServerResponse {
+    return server_text(200,
+        &("hello " + server_param(&req, &"name")));
+}
+
+fn main() -> Int {
+    var db = sqlitew_create(&arg(1), 4096);
+    if !db.ok {
+        println("open failed: " + db.error);
+        return 1;
+    }
+    if !sqlitew_create_virtual_table(&mut db, &"places",
+            &"rtree", &"id, x0, x1, y0, y1, +label") {
+        println("rtree create failed: " + db.error);
+        return 1;
+    }
+    var rows: List<List<SqliteValue>> = [];
+    rows.push([sqlitew_int(1), sqlitew_real(31.0),
+        sqlitew_real(31.5), sqlitew_real(30.0),
+        sqlitew_real(30.5), sqlitew_text(&"cairo")]);
+    rows.push([sqlitew_int(2), sqlitew_real(-0.5),
+        sqlitew_real(0.0), sqlitew_real(51.0),
+        sqlitew_real(51.5), sqlitew_text(&"london")]);
+    let inserted = sqlitew_insert_many(
+        &mut db, &"places", rows);
+    println("rtree inserted " + to_string(inserted.changes)
+        + " count "
+        + to_string(sqlitew_count(&mut db, &"places")));
+    if !sqlitew_create_virtual_table(&mut db, &"docs",
+            &"fts5", &"title, body") {
+        println("fts5 create failed: " + db.error);
+        return 1;
+    }
+    println("fts5 created for SQLite MATCH");
+    if !sqlitew_close(&mut db) {
+        println("close failed: " + db.error);
+        return 1;
+    }
+
+    var frames: List<GameInput> = [];
+    var i = 0;
+    while i < 120 {
+        frames.push(game_input_from_buttons(
+            if i < 60 { GAME_BUTTON_RIGHT } else {
+                GAME_BUTTON_JUMP
+            }));
+        i = i + 1;
+    }
+    let replay = game_replay_encode_binary(&frames, 7);
+    let decoded = game_replay_decode_binary(&replay);
+    println("replay binary " + to_string(replay.len())
+        + " bytes, decoded " + to_string(decoded.ok)
+        + " frames " + to_string(decoded.frames.len())
+        + " seed " + to_string(decoded.seed));
+
+    var alice = game_net_session_new(1, 2, 2, 8);
+    var bob = game_net_session_new(2, 1, 2, 8);
+    var tick = 0;
+    while tick < 20 {
+        let pa = game_net_local_input(&mut alice,
+            &game_input_from_buttons(GAME_BUTTON_RIGHT));
+        let pb = game_net_local_input(&mut bob,
+            &game_input_from_buttons(GAME_BUTTON_LEFT));
+        game_net_receive(&mut alice, &pb);
+        game_net_receive(&mut bob, &pa);
+        game_net_advance(&mut alice);
+        game_net_advance(&mut bob);
+        tick = tick + 1;
+    }
+    println("net confirmed alice "
+        + to_string(alice.confirmed_frame) + " bob "
+        + to_string(bob.confirmed_frame)
+        + " desynced " + to_string(alice.desynced)
+        + "/" + to_string(bob.desynced));
+
+    var srv = server_new();
+    server_get(&mut srv, &"/hello/:name", hello);
+    println("server routes " + to_string(
+        server_route_count(&srv))
+        + " (serve over TLS/HTTP2 with "
+        + "server_serve_tls_n)");
+    return 0;
+}
