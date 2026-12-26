@@ -1,0 +1,1833 @@
+// YEV standard library: QUIC live 0-RTT / version-2
+// binding (written in YEV) -- closure batch 15 track D,
+// stages 12-13.
+//
+// std/quic.yev already had the cryptography and the
+// decisions: version-2 packet-type rotation, Initial
+// salts, "quicv2" HKDF labels, Retry tags (RFC 9369),
+// compatible version negotiation (RFC 9368), 0-RTT early
+// keys, the fail-closed acceptance decision and the
+// anti-replay cache. What was named unmet is the binding
+// of those pieces into the connection state machine:
+// the live QuicConn still negotiated version 1 only and
+// dropped 0-RTT packets on sight. This unit is that
+// binding, additions only (std/quic.yev is untouched):
+//
+// 1. Version binding. quic15_bind_version chooses the
+//    version from the peer's advertised list with the
+//    RFC 9368 downgrade check, stamps it on the
+//    QuicConn, and installs the version-correct Initial
+//    keys for this endpoint's direction. Long headers
+//    are built and parsed with the wire packet type of
+//    the bound version (the v1 helpers in std/quic.yev
+//    read the raw type bits, which under v2 would call
+//    an Initial a 0-RTT packet and a Retry a Handshake).
+//    Version Negotiation and Retry packets are built,
+//    parsed and verified for the bound version.
+//
+// 2. 0-RTT in the application packet-number space.
+//    RFC 9000 12.3: 0-RTT and 1-RTT share one PN space.
+//    Early packets therefore draw packet numbers from
+//    conn.spaces[QUIC_LEVEL_APPLICATION], are recorded
+//    there for ACK/loss accounting, and received early
+//    packets mark that same space (duplicate detection,
+//    largest-received, ACK pending). Early stream data
+//    lands in the connection's real stream table through
+//    quic_process_frame, under the remembered transport
+//    parameters installed at offer/accept time -- not in
+//    a side buffer that later has to be reconciled.
+//
+// 3. The early-data lifecycle as state, not advice:
+//    offered -> accepted | rejected -> discarded.
+//    Rejection queues every early stream range for
+//    1-RTT retransmission (send_lost), clears FIN-sent,
+//    removes the early sent-packet records and their
+//    congestion accounting, and destroys the early keys.
+//    Acceptance keeps the data as sent; keys are
+//    discarded once the handshake confirms
+//    (quic15_discard_early). Frame types that may not
+//    appear in 0-RTT (ACK, CRYPTO, NEW_TOKEN,
+//    HANDSHAKE_DONE -- RFC 9000 12.4 table 3) are
+//    refused on send and reject the whole packet on
+//    receive, before any frame is applied. The
+//    max_early_data_size budget is enforced on STREAM
+//    payload bytes in both directions.
+//
+// 4. Server acceptance runs the existing decision plus
+//    the anti-replay cache as one step: a fingerprint
+//    is recorded only on acceptance, a full cache
+//    rejects, and a replayed (ticket, ClientHello
+//    random) pair rejects even if everything else is
+//    in order.
+//
+// Honest scope: this binds packets to a QuicConn; it
+// does not replace the TLS handshake driver inside
+// std/quic.yev (PSK resumption in the ClientHello and
+// the early_data extension remain the caller's TLS
+// layer, which supplies the PSK, suite and ClientHello
+// transcript hash here). Sending returns the protected
+// packet for the caller's datagram path (coalescing an
+// Initial and a 0-RTT packet into one datagram is then
+// a plain concatenation, as RFC 9000 12.2 allows);
+// quic15_send_early_datagram does send on the
+// connection's socket when one is bound. Phone/device
+// proof is last, as ordered.
+
+import "quic.yev";
+
+const QUIC15_EARLY_NONE: Int = 0;
+const QUIC15_EARLY_OFFERED: Int = 1;
+const QUIC15_EARLY_ACCEPTED: Int = 2;
+const QUIC15_EARLY_REJECTED: Int = 3;
+const QUIC15_EARLY_DISCARDED: Int = 4;
+
+struct Quic15Binding {
+    version: Int,
+    early_state: Int,
+    early_send_keys: QuicKeys,
+    early_recv_keys: QuicKeys,
+    max_early_data: Int,
+    early_bytes_sent: Int,
+    early_bytes_received: Int,
+    remembered_max_data: Int,
+    remembered_max_stream_data: Int,
+    remembered_max_streams_bidi: Int,
+    remembered_max_streams_uni: Int,
+    early_pns: List<Int>,
+    early_packet_sizes: List<Int>,
+    early_packets_received: Int,
+    replay: QuicReplayCache,
+    reject_reason: String
+}
+
+fn quic15_binding_new(replay_capacity: Int)
+        -> Quic15Binding {
+    return Quic15Binding {
+        version: 0,
+        early_state: QUIC15_EARLY_NONE,
+        early_send_keys: quic_empty_keys(),
+        early_recv_keys: quic_empty_keys(),
+        max_early_data: 0,
+        early_bytes_sent: 0,
+        early_bytes_received: 0,
+        remembered_max_data: 0,
+        remembered_max_stream_data: 0,
+        remembered_max_streams_bidi: 0,
+        remembered_max_streams_uni: 0,
+        early_pns: [],
+        early_packet_sizes: [],
+        early_packets_received: 0,
+        replay: quic_replay_cache_new(replay_capacity),
+        reject_reason: ""
+    };
+}
+
+fn quic15_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+
+// Install the version-correct Initial keys for this
+// endpoint's direction from the destination connection
+// ID the peer chose (client: the DCID it sends to;
+// server: the DCID of the client's first Initial).
+fn quic15_install_initial_keys(conn: &mut QuicConn,
+        binding: &Quic15Binding, dcid: &List<Int>) -> Bool {
+    if !quic_version_supported(binding.version)
+        || dcid.len() == 0 || dcid.len() > 20 {
+        return false;
+    }
+    let keys = quic_initial_keys_version(dcid,
+        binding.version);
+    if conn.is_server {
+        conn.recv_keys[QUIC_LEVEL_INITIAL] =
+            quic_clone_keys(&keys.client);
+        conn.send_keys[QUIC_LEVEL_INITIAL] = keys.server;
+    } else {
+        conn.send_keys[QUIC_LEVEL_INITIAL] =
+            quic_clone_keys(&keys.client);
+        conn.recv_keys[QUIC_LEVEL_INITIAL] = keys.server;
+    }
+    return true;
+}
+
+// Bind a chosen version to the connection. Refuses an
+// unsupported version and refuses to rebind a
+// connection that already sent or received packets
+// (version is fixed by the first packet, RFC 9368 2).
+fn quic15_bind_chosen(conn: &mut QuicConn,
+        binding: &mut Quic15Binding, version: Int,
+        dcid: &List<Int>) -> Bool {
+    if !quic_version_supported(version) {
+        return false;
+    }
+    if binding.version != 0
+        && binding.version != version {
+        return false;
+    }
+    if conn.bytes_sent > 0 || conn.bytes_received > 0 {
+        return false;
+    }
+    binding.version = version;
+    conn.version = version;
+    return quic15_install_initial_keys(conn, binding,
+        dcid);
+}
+
+// Choose from the peer's advertised versions (most
+// preferred common version) with the downgrade check,
+// then bind. Returns the bound version, 0 when there
+// is no common version -- the caller then sends or
+// honours Version Negotiation instead.
+fn quic15_bind_version(conn: &mut QuicConn,
+        binding: &mut Quic15Binding,
+        peer_versions: &List<Int>,
+        dcid: &List<Int>) -> Int {
+    let chosen = quic_choose_version(peer_versions);
+    if chosen == 0
+        || !quic_version_choice_ok(chosen, peer_versions) {
+        return 0;
+    }
+    if !quic15_bind_chosen(conn, binding, chosen, dcid) {
+        return 0;
+    }
+    return chosen;
+}
+
+// Long header for a logical packet type in the bound
+// version. The token field exists only on Initial.
+fn quic15_long_header(logical_type: Int, version: Int,
+        dcid: &List<Int>, scid: &List<Int>,
+        token: &List<Int>, length: Int) -> List<Int> {
+    let wire = quic_wire_packet_type(version,
+        logical_type);
+    if wire < 0 || dcid.len() > 20 || scid.len() > 20 {
+        return [];
+    }
+    var out: List<Int> = [192 | (wire << 4)];
+    tls_push_u32(&mut out, version);
+    out.push(dcid.len());
+    tls_push_bytes(&mut out, dcid);
+    out.push(scid.len());
+    tls_push_bytes(&mut out, scid);
+    if logical_type == QUIC_PACKET_INITIAL {
+        quic_push_varint(&mut out, token.len());
+        tls_push_bytes(&mut out, token);
+    }
+    quic_push_varint(&mut out, length);
+    return out;
+}
+
+// Parse a long header, translating the wire packet
+// type to the logical type of the packet's own
+// version. Version Negotiation reports packet_type -2
+// as in std/quic.yev; an unsupported version is an
+// error here (the caller answers with Version
+// Negotiation, it does not guess at the type bits).
+fn quic15_parse_long_header(bytes: &List<Int>)
+        -> QuicPacketHeader {
+    if bytes.len() < 7 {
+        return quic_header_error(&"packet too short");
+    }
+    let first = bytes[0];
+    if (first & 128) == 0 {
+        return quic_header_error(&"not a long header");
+    }
+    if (first & 64) == 0 {
+        return quic_header_error(
+            &"fixed bit not set in long header");
+    }
+    let version = tls_u32_at(bytes, 1);
+    var at = 5;
+    let dcid_len = bytes[at];
+    at = at + 1;
+    if dcid_len > 20 || at + dcid_len > bytes.len() {
+        return quic_header_error(
+            &"destination connection id malformed");
+    }
+    let dcid = crypto_slice(bytes, at, dcid_len);
+    at = at + dcid_len;
+    if at >= bytes.len() {
+        return quic_header_error(&"packet truncated");
+    }
+    let scid_len = bytes[at];
+    at = at + 1;
+    if scid_len > 20 || at + scid_len > bytes.len() {
+        return quic_header_error(
+            &"source connection id malformed");
+    }
+    let scid = crypto_slice(bytes, at, scid_len);
+    at = at + scid_len;
+    if version == 0 {
+        return QuicPacketHeader {
+            ok: true, error: "", is_long: true,
+            packet_type: 0 - 2, version: 0,
+            dcid: quic_clone_ints(&dcid),
+            scid: quic_clone_ints(&scid), token: [],
+            length: bytes.len() - at,
+            pn_offset: at, first_byte: first
+        };
+    }
+    if !quic_version_supported(version) {
+        return quic_header_error(
+            &"unsupported QUIC version");
+    }
+    let logical = quic_logical_packet_type(version,
+        (first >> 4) & 3);
+    var token: List<Int> = [];
+    if logical == QUIC_PACKET_RETRY {
+        if bytes.len() < at + 16 {
+            return quic_header_error(
+                &"Retry packet too short");
+        }
+        token = crypto_slice(bytes, at,
+            bytes.len() - at - 16);
+        return QuicPacketHeader {
+            ok: true, error: "", is_long: true,
+            packet_type: logical, version: version,
+            dcid: quic_clone_ints(&dcid),
+            scid: quic_clone_ints(&scid),
+            token: quic_clone_ints(&token),
+            length: bytes.len() - at, pn_offset: at,
+            first_byte: first
+        };
+    }
+    if logical == QUIC_PACKET_INITIAL {
+        let token_len = quic_read_varint(bytes, at);
+        if !token_len.ok
+            || token_len.next + token_len.value
+                > bytes.len() {
+            return quic_header_error(
+                &"Initial token truncated");
+        }
+        at = token_len.next;
+        token = crypto_slice(bytes, at, token_len.value);
+        at = at + token_len.value;
+    }
+    let length_read = quic_read_varint(bytes, at);
+    if !length_read.ok
+        || length_read.next + length_read.value
+            > bytes.len() {
+        return quic_header_error(
+            &"long header length truncated");
+    }
+    at = length_read.next;
+    return QuicPacketHeader {
+        ok: true, error: "", is_long: true,
+        packet_type: logical, version: version,
+        dcid: quic_clone_ints(&dcid),
+        scid: quic_clone_ints(&scid),
+        token: quic_clone_ints(&token),
+        length: length_read.value, pn_offset: at,
+        first_byte: first
+    };
+}
+
+// Version Negotiation packet offering exactly the
+// supported versions, most preferred first.
+fn quic15_build_version_negotiation(dcid: &List<Int>,
+        scid: &List<Int>) -> List<Int> {
+    return quic_build_version_negotiation(dcid, scid,
+        &quic_supported_versions());
+}
+
+// Client side of Version Negotiation: the version to
+// restart with, or 0 when the packet is not usable.
+// A VN packet listing the version already in use is a
+// protocol violation (RFC 9000 6.2), never a restart.
+fn quic15_version_negotiation_choice(
+        binding: &Quic15Binding,
+        packet: &List<Int>) -> Int {
+    let header = quic15_parse_long_header(packet);
+    if !header.ok || header.version != 0 {
+        return 0;
+    }
+    let versions = quic_parse_version_negotiation(packet);
+    var i = 0;
+    while i < versions.len() {
+        if versions[i] == binding.version
+            && binding.version != 0 {
+            return 0;
+        }
+        i = i + 1;
+    }
+    return quic_choose_version(&versions);
+}
+
+// Retry for the bound version (server build, client
+// verify). The integrity tag keys differ per version,
+// so a v1 tag on a v2 packet fails verification here.
+fn quic15_build_retry(binding: &Quic15Binding,
+        original_dcid: &List<Int>, dcid: &List<Int>,
+        scid: &List<Int>, token: &List<Int>)
+        -> List<Int> {
+    return quic_build_retry_version(original_dcid, dcid,
+        scid, token, binding.version);
+}
+
+fn quic15_verify_retry(binding: &Quic15Binding,
+        original_dcid: &List<Int>,
+        packet: &List<Int>) -> Bool {
+    let header = quic15_parse_long_header(packet);
+    if !header.ok
+        || header.packet_type != QUIC_PACKET_RETRY
+        || header.version != binding.version {
+        return false;
+    }
+    return quic_verify_retry_version(original_dcid,
+        packet, binding.version);
+}
+
+// Frames permitted in a 0-RTT packet (RFC 9000 12.4
+// table 3): no ACK, CRYPTO, NEW_TOKEN or
+// HANDSHAKE_DONE.
+fn quic15_frame_allowed_early(kind: Int) -> Bool {
+    if kind == QUIC_FRAME_ACK
+        || kind == QUIC_FRAME_ACK_ECN
+        || kind == QUIC_FRAME_CRYPTO
+        || kind == QUIC_FRAME_NEW_TOKEN
+        || kind == QUIC_FRAME_HANDSHAKE_DONE {
+        return false;
+    }
+    return kind == QUIC_FRAME_PADDING
+        || kind == QUIC_FRAME_PING
+        || kind == QUIC_FRAME_RESET_STREAM
+        || kind == QUIC_FRAME_STOP_SENDING
+        || (kind >= QUIC_FRAME_STREAM_BASE && kind <= 15)
+        || kind == QUIC_FRAME_MAX_DATA
+        || kind == QUIC_FRAME_MAX_STREAM_DATA
+        || kind == QUIC_FRAME_MAX_STREAMS_BIDI
+        || kind == QUIC_FRAME_MAX_STREAMS_UNI
+        || kind == QUIC_FRAME_DATA_BLOCKED
+        || kind == QUIC_FRAME_STREAM_DATA_BLOCKED
+        || kind == QUIC_FRAME_STREAMS_BLOCKED_BIDI
+        || kind == QUIC_FRAME_STREAMS_BLOCKED_UNI
+        || kind == QUIC_FRAME_NEW_CONNECTION_ID
+        || kind == QUIC_FRAME_RETIRE_CONNECTION_ID
+        || kind == QUIC_FRAME_PATH_CHALLENGE
+        || kind == QUIC_FRAME_PATH_RESPONSE
+        || kind == QUIC_FRAME_CONNECTION_CLOSE
+        || kind == QUIC_FRAME_CONNECTION_CLOSE_APP
+        || kind == QUIC_FRAME_DATAGRAM
+        || kind == QUIC_FRAME_DATAGRAM_LEN;
+}
+
+// Install remembered transport parameters as the live
+// limits early data runs under (RFC 9001 4.6.1: the
+// client uses the remembered values until the server's
+// new parameters arrive; the server applies its own
+// current values, which must not be reduced).
+fn quic15_install_remembered(conn: &mut QuicConn,
+        binding: &mut Quic15Binding, max_data: Int,
+        max_stream_data: Int, max_streams_bidi: Int,
+        max_streams_uni: Int) -> Unit {
+    binding.remembered_max_data = max_data;
+    binding.remembered_max_stream_data = max_stream_data;
+    binding.remembered_max_streams_bidi =
+        max_streams_bidi;
+    binding.remembered_max_streams_uni = max_streams_uni;
+    if conn.is_server {
+        conn.local_max_streams_bidi = max_streams_bidi;
+        conn.local_max_streams_uni = max_streams_uni;
+        if max_data > conn.conn_recv_max {
+            conn.conn_recv_max = max_data;
+        }
+    } else {
+        conn.conn_send_max = max_data;
+        conn.has_peer_params = true;
+        conn.peer_params.initial_max_data = max_data;
+        conn.peer_params.initial_max_stream_data_bidi_local
+            = max_stream_data;
+        conn.peer_params.initial_max_stream_data_bidi_remote
+            = max_stream_data;
+        conn.peer_params.initial_max_stream_data_uni
+            = max_stream_data;
+        conn.peer_params.initial_max_streams_bidi
+            = max_streams_bidi;
+        conn.peer_params.initial_max_streams_uni
+            = max_streams_uni;
+    }
+}
+
+// Client: offer early data under a resumption ticket.
+// The ticket must have been issued for the bound
+// version (RFC 9369 5); a mismatch refuses the offer
+// here rather than sending data the server must drop.
+fn quic15_client_offer_early(conn: &mut QuicConn,
+        binding: &mut Quic15Binding, psk: &List<Int>,
+        suite: Int, client_hello_hash: &List<Int>,
+        ticket_version: Int, max_early_data: Int,
+        remembered_max_data: Int,
+        remembered_max_stream_data: Int,
+        remembered_max_streams_bidi: Int,
+        remembered_max_streams_uni: Int)
+        -> QuicEarlyDataDecision {
+    if conn.is_server {
+        return QuicEarlyDataDecision {
+            decision: QUIC_EARLY_REJECT,
+            reason: "server cannot offer early data"
+        };
+    }
+    if binding.version == 0
+        || ticket_version != binding.version {
+        return QuicEarlyDataDecision {
+            decision: QUIC_EARLY_REJECT,
+            reason: "ticket issued for a different QUIC version"
+        };
+    }
+    if max_early_data <= 0 || psk.len() == 0 {
+        return QuicEarlyDataDecision {
+            decision: QUIC_EARLY_REJECT,
+            reason: "ticket carries no early-data allowance"
+        };
+    }
+    if binding.early_state != QUIC15_EARLY_NONE {
+        return QuicEarlyDataDecision {
+            decision: QUIC_EARLY_REJECT,
+            reason: "early data already offered on this connection"
+        };
+    }
+    let keys = quic_zero_rtt_keys(psk, suite,
+        client_hello_hash, binding.version);
+    if !quic_keys_ready(&keys) {
+        return QuicEarlyDataDecision {
+            decision: QUIC_EARLY_REJECT,
+            reason: "early keys could not be derived"
+        };
+    }
+    binding.early_send_keys = keys;
+    binding.max_early_data = max_early_data;
+    binding.early_state = QUIC15_EARLY_OFFERED;
+    quic15_install_remembered(conn, binding,
+        remembered_max_data, remembered_max_stream_data,
+        remembered_max_streams_bidi,
+        remembered_max_streams_uni);
+    return QuicEarlyDataDecision {
+        decision: QUIC_EARLY_ACCEPT,
+        reason: "early data offered; server verdict pending"
+    };
+}
+
+// Server: decide and, on acceptance, install the
+// early receive keys and record the anti-replay
+// fingerprint as one step. `offer` carries the ticket
+// facts; seen_before is computed here from the cache
+// so a caller cannot forget it.
+fn quic15_server_accept_early(conn: &mut QuicConn,
+        binding: &mut Quic15Binding,
+        offer: &QuicEarlyDataOffer, psk: &List<Int>,
+        suite: Int, client_hello_hash: &List<Int>,
+        ticket: &List<Int>, client_random: &List<Int>,
+        now_ms: Int,
+        remembered_max_stream_data: Int,
+        remembered_max_streams_uni: Int)
+        -> QuicEarlyDataDecision {
+    if !conn.is_server {
+        return QuicEarlyDataDecision {
+            decision: QUIC_EARLY_REJECT,
+            reason: "client cannot accept early data"
+        };
+    }
+    let fingerprint = quic_replay_fingerprint(ticket,
+        client_random);
+    var checked = QuicEarlyDataOffer {
+        ticket_version: offer.ticket_version,
+        connection_version: binding.version,
+        ticket_alpn: quic15_copy(&offer.ticket_alpn),
+        connection_alpn: quic15_copy(
+            &offer.connection_alpn),
+        max_early_data_size: offer.max_early_data_size,
+        ticket_age_ms: offer.ticket_age_ms,
+        replay_window_ms: offer.replay_window_ms,
+        seen_before: quic_replay_cache_seen(
+            &binding.replay, &fingerprint, now_ms),
+        remembered_max_data: offer.remembered_max_data,
+        offered_max_data: offer.offered_max_data,
+        remembered_max_streams_bidi:
+            offer.remembered_max_streams_bidi,
+        offered_max_streams_bidi:
+            offer.offered_max_streams_bidi
+    };
+    let decision = quic_early_data_decide(&checked);
+    if decision.decision != QUIC_EARLY_ACCEPT {
+        if binding.early_state == QUIC15_EARLY_NONE {
+            binding.early_state = QUIC15_EARLY_REJECTED;
+        }
+        binding.reject_reason = quic15_copy(
+            &decision.reason);
+        return QuicEarlyDataDecision {
+            decision: decision.decision,
+            reason: quic15_copy(&decision.reason)
+        };
+    }
+    if quic_replay_cache_full(&binding.replay, now_ms) {
+        if binding.early_state == QUIC15_EARLY_NONE {
+            binding.early_state = QUIC15_EARLY_REJECTED;
+        }
+        binding.reject_reason =
+            "anti-replay cache full";
+        return QuicEarlyDataDecision {
+            decision: QUIC_EARLY_REJECT,
+            reason: "anti-replay cache full"
+        };
+    }
+    let keys = quic_zero_rtt_keys(psk, suite,
+        client_hello_hash, binding.version);
+    if !quic_keys_ready(&keys) {
+        if binding.early_state == QUIC15_EARLY_NONE {
+            binding.early_state = QUIC15_EARLY_REJECTED;
+        }
+        binding.reject_reason =
+            "early keys could not be derived";
+        return QuicEarlyDataDecision {
+            decision: QUIC_EARLY_REJECT,
+            reason: "early keys could not be derived"
+        };
+    }
+    if !quic_replay_cache_record(&mut binding.replay,
+            &fingerprint, now_ms,
+            offer.replay_window_ms) {
+        if binding.early_state == QUIC15_EARLY_NONE {
+            binding.early_state = QUIC15_EARLY_REJECTED;
+        }
+        binding.reject_reason =
+            "anti-replay cache full";
+        return QuicEarlyDataDecision {
+            decision: QUIC_EARLY_REJECT,
+            reason: "anti-replay cache full"
+        };
+    }
+    binding.early_recv_keys = keys;
+    binding.max_early_data = offer.max_early_data_size;
+    binding.early_state = QUIC15_EARLY_ACCEPTED;
+    quic15_install_remembered(conn, binding,
+        offer.offered_max_data,
+        remembered_max_stream_data,
+        offer.offered_max_streams_bidi,
+        remembered_max_streams_uni);
+    return QuicEarlyDataDecision {
+        decision: decision.decision,
+        reason: quic15_copy(&decision.reason)
+    };
+}
+
+struct Quic15PacketResult {
+    ok: Bool,
+    error: String,
+    packet: List<Int>,
+    pn: Int,
+    frames: Int
+}
+
+fn quic15_packet_fail(reason: &String)
+        -> Quic15PacketResult {
+    return Quic15PacketResult {
+        ok: false, error: quic15_copy(reason),
+        packet: [], pn: 0 - 1, frames: 0
+    };
+}
+
+// Protect one long-header packet in a packet-number
+// space and record it there. Shared by Initial,
+// Handshake and 0-RTT; the caller picks keys, space
+// and logical type, this owns PN allocation, header
+// construction for the bound version, padding to the
+// header-protection sample length, and sent-packet
+// accounting.
+fn quic15_protect_long(conn: &mut QuicConn,
+        binding: &Quic15Binding, logical_type: Int,
+        space: Int, keys: &QuicKeys,
+        frames: &List<QuicFrame>,
+        record_stream_id: Int, record_stream_offset: Int,
+        record_stream_len: Int, record_stream_fin: Bool)
+        -> Quic15PacketResult {
+    if !quic_keys_ready(keys) {
+        return quic15_packet_fail(&"keys not ready");
+    }
+    if conn.spaces[space].discarded {
+        return quic15_packet_fail(
+            &"packet number space discarded");
+    }
+    var plaintext: List<Int> = [];
+    var ack_eliciting = false;
+    var i = 0;
+    while i < frames.len() {
+        plaintext = crypto_concat(&plaintext,
+            &quic_encode_frame(&frames[i]));
+        if quic_frame_ack_eliciting(frames[i].kind) {
+            ack_eliciting = true;
+        }
+        i = i + 1;
+    }
+    while plaintext.len() < 4 {
+        plaintext.push(0);
+    }
+    let pn = conn.spaces[space].next_pn;
+    let pn_len = quic_pn_len(
+        conn.spaces[space].largest_acked, pn);
+    var token: List<Int> = [];
+    if logical_type == QUIC_PACKET_INITIAL
+        && !conn.is_server {
+        token = quic_clone_ints(&conn.retry_token);
+    }
+    let length = pn_len + plaintext.len() + 16;
+    var header = quic15_long_header(logical_type,
+        binding.version, &conn.peer_cid, &conn.local_cid,
+        &token, length);
+    if header.len() == 0 {
+        return quic15_packet_fail(
+            &"long header could not be built");
+    }
+    header[0] = header[0] | (pn_len - 1);
+    let protected = quic_protect_packet(keys, &header,
+        pn, pn_len, &plaintext);
+    if !protected.ok {
+        return quic15_packet_fail(&protected.error);
+    }
+    conn.spaces[space].next_pn = pn + 1;
+    if ack_eliciting {
+        conn.cc.bytes_in_flight = conn.cc.bytes_in_flight
+            + protected.packet.len();
+        conn.last_ack_eliciting_send_ms = time_ms();
+        conn.spaces[space].sent.push(QuicSentPacket {
+            pn: pn, sent_ms: time_ms(),
+            size: protected.packet.len(),
+            ack_eliciting: true,
+            crypto_offset: 0 - 1, crypto_len: 0,
+            stream_id: record_stream_id,
+            stream_offset: record_stream_offset,
+            stream_len: record_stream_len,
+            stream_fin: record_stream_fin
+        });
+    }
+    return Quic15PacketResult {
+        ok: true, error: "",
+        packet: protected.packet, pn: pn,
+        frames: frames.len()
+    };
+}
+
+// Send stream data as 0-RTT. The data joins the real
+// stream (send_data/send_sent advance exactly as a
+// 1-RTT send would), so acceptance needs no replay
+// into the stream table and rejection only has to
+// queue the range again. The early-data budget counts
+// STREAM payload bytes.
+fn quic15_send_early_stream(conn: &mut QuicConn,
+        binding: &mut Quic15Binding, stream_id: Int,
+        data: &List<Int>, fin: Bool)
+        -> Quic15PacketResult {
+    if binding.early_state != QUIC15_EARLY_OFFERED {
+        return quic15_packet_fail(
+            &"early data not offered on this connection");
+    }
+    if stream_id < 0
+        || quic_stream_initiator_is_client(stream_id)
+            == conn.is_server {
+        return quic15_packet_fail(
+            &"stream not initiated by this endpoint");
+    }
+    let ordinal = stream_id / 4;
+    if quic_stream_is_bidi(stream_id) {
+        if ordinal
+            >= binding.remembered_max_streams_bidi {
+            return quic15_packet_fail(
+                &"stream beyond remembered bidi limit");
+        }
+    } else if ordinal
+            >= binding.remembered_max_streams_uni {
+        return quic15_packet_fail(
+            &"stream beyond remembered uni limit");
+    }
+    if binding.early_bytes_sent + data.len()
+        > binding.max_early_data {
+        return quic15_packet_fail(
+            &"early data budget exceeded");
+    }
+    let index = quic_ensure_stream(conn, stream_id);
+    if conn.streams[index].send_window
+        < binding.remembered_max_stream_data {
+        conn.streams[index].send_window =
+            binding.remembered_max_stream_data;
+    }
+    let offset = conn.streams[index].send_sent;
+    if offset + data.len()
+        > conn.streams[index].send_window {
+        return quic15_packet_fail(
+            &"stream beyond remembered flow-control window");
+    }
+    if conn.conn_bytes_sent + data.len()
+        > binding.remembered_max_data {
+        return quic15_packet_fail(
+            &"connection beyond remembered flow-control window");
+    }
+    var frame = quic_frame(QUIC_FRAME_STREAM_BASE);
+    frame.stream_id = stream_id;
+    frame.offset = offset;
+    frame.data = quic_clone_ints(data);
+    frame.fin = fin;
+    var frames: List<QuicFrame> = [frame];
+    let early_keys = quic_clone_keys(
+        &binding.early_send_keys);
+    let sent = quic15_protect_long(conn, binding,
+        QUIC_PACKET_ZERO_RTT, QUIC_LEVEL_APPLICATION,
+        &early_keys, &frames,
+        stream_id, offset, data.len(), fin);
+    if !sent.ok {
+        return quic15_packet_fail(&sent.error);
+    }
+    var joined = quic_clone_ints(
+        &conn.streams[index].send_data);
+    while joined.len() < offset {
+        joined.push(0);
+    }
+    var i = 0;
+    while i < data.len() {
+        if offset + i < joined.len() {
+            joined[offset + i] = data[i];
+        } else {
+            joined.push(data[i]);
+        }
+        i = i + 1;
+    }
+    conn.streams[index].send_data = joined;
+    conn.streams[index].send_sent = offset + data.len();
+    if fin {
+        conn.streams[index].send_fin = true;
+        conn.streams[index].send_fin_sent = true;
+    }
+    conn.conn_bytes_sent = conn.conn_bytes_sent
+        + data.len();
+    binding.early_bytes_sent = binding.early_bytes_sent
+        + data.len();
+    binding.early_pns.push(sent.pn);
+    binding.early_packet_sizes.push(sent.packet.len());
+    return Quic15PacketResult {
+        ok: true, error: "",
+        packet: quic_clone_ints(&sent.packet),
+        pn: sent.pn, frames: sent.frames
+    };
+}
+
+// Send non-stream early frames (PING, DATAGRAM,
+// MAX_DATA, PATH_CHALLENGE, ...). STREAM frames go
+// through quic15_send_early_stream so stream state
+// and the budget stay exact.
+fn quic15_send_early_frames(conn: &mut QuicConn,
+        binding: &mut Quic15Binding,
+        frames: &List<QuicFrame>) -> Quic15PacketResult {
+    if binding.early_state != QUIC15_EARLY_OFFERED {
+        return quic15_packet_fail(
+            &"early data not offered on this connection");
+    }
+    var i = 0;
+    while i < frames.len() {
+        if !quic15_frame_allowed_early(frames[i].kind) {
+            return quic15_packet_fail(
+                &"frame type not allowed in 0-RTT");
+        }
+        if frames[i].kind >= QUIC_FRAME_STREAM_BASE
+            && frames[i].kind <= 15 {
+            return quic15_packet_fail(
+                &"use quic15_send_early_stream for STREAM");
+        }
+        i = i + 1;
+    }
+    let early_keys = quic_clone_keys(
+        &binding.early_send_keys);
+    let sent = quic15_protect_long(conn, binding,
+        QUIC_PACKET_ZERO_RTT, QUIC_LEVEL_APPLICATION,
+        &early_keys, frames,
+        0 - 1, 0, 0, false);
+    if sent.ok {
+        binding.early_pns.push(sent.pn);
+        binding.early_packet_sizes.push(
+            sent.packet.len());
+    }
+    return sent;
+}
+
+// Send the protected early packet on the connection
+// socket when one is bound (fd >= 0); returns the
+// packet either way for coalescing.
+fn quic15_send_early_datagram(conn: &mut QuicConn,
+        binding: &mut Quic15Binding, stream_id: Int,
+        data: &List<Int>, fin: Bool)
+        -> Quic15PacketResult {
+    let sent = quic15_send_early_stream(conn, binding,
+        stream_id, data, fin);
+    if sent.ok && conn.fd >= 0 {
+        if !quic_send_raw(conn, &sent.packet) {
+            return quic15_packet_fail(
+                &"early datagram could not be sent");
+        }
+    }
+    return sent;
+}
+
+struct Quic15RecvResult {
+    ok: Bool,
+    error: String,
+    pn: Int,
+    frames: Int,
+    duplicate: Bool,
+    stream_bytes: Int
+}
+
+fn quic15_recv_fail(reason: &String)
+        -> Quic15RecvResult {
+    return Quic15RecvResult {
+        ok: false, error: quic15_copy(reason),
+        pn: 0 - 1, frames: 0, duplicate: false,
+        stream_bytes: 0
+    };
+}
+
+// Receive one 0-RTT packet (exactly one packet; the
+// caller splits coalesced datagrams by long-header
+// length). Every check runs before any frame is
+// applied: bound version, logical type, destination
+// CID, AEAD, duplicate packet number in the shared
+// application space, frame allowlist, early-data
+// budget. A frame-processing error rolls the stream
+// table and counters back, so a rejected packet
+// leaves no partial stream data behind.
+fn quic15_recv_early_packet(conn: &mut QuicConn,
+        binding: &mut Quic15Binding,
+        packet: &List<Int>) -> Quic15RecvResult {
+    if binding.early_state != QUIC15_EARLY_ACCEPTED {
+        return quic15_recv_fail(
+            &"early data not accepted on this connection");
+    }
+    let header = quic15_parse_long_header(packet);
+    if !header.ok {
+        return quic15_recv_fail(&header.error);
+    }
+    if header.version != binding.version {
+        return quic15_recv_fail(
+            &"packet version does not match bound version");
+    }
+    if header.packet_type != QUIC_PACKET_ZERO_RTT {
+        return quic15_recv_fail(
+            &"packet is not 0-RTT");
+    }
+    if conn.local_cid.len() > 0
+        && !crypto_ct_equal(&header.dcid,
+            &conn.local_cid) {
+        return quic15_recv_fail(
+            &"destination connection id mismatch");
+    }
+    let packet_len = header.pn_offset + header.length;
+    if packet_len != packet.len() {
+        return quic15_recv_fail(
+            &"packet length does not match header");
+    }
+    let space = QUIC_LEVEL_APPLICATION;
+    let unprotected = quic_unprotect_packet(
+        &binding.early_recv_keys, packet,
+        header.pn_offset,
+        conn.spaces[space].largest_recv);
+    if !unprotected.ok {
+        conn.dropped_packets = conn.dropped_packets + 1;
+        return quic15_recv_fail(&unprotected.error);
+    }
+    if quic_interval_contains(
+            &conn.spaces[space].recv_ranges,
+            unprotected.pn) {
+        return Quic15RecvResult {
+            ok: true, error: "", pn: unprotected.pn,
+            frames: 0, duplicate: true, stream_bytes: 0
+        };
+    }
+    let decoded = quic_decode_frames(
+        &unprotected.plaintext);
+    if !decoded.ok {
+        return quic15_recv_fail(&decoded.error);
+    }
+    var stream_bytes = 0;
+    var i = 0;
+    while i < decoded.frames.len() {
+        let kind = decoded.frames[i].kind;
+        if !quic15_frame_allowed_early(kind) {
+            return quic15_recv_fail(
+                &"frame type not allowed in 0-RTT");
+        }
+        if kind >= QUIC_FRAME_STREAM_BASE && kind <= 15 {
+            stream_bytes = stream_bytes
+                + decoded.frames[i].data.len();
+        }
+        i = i + 1;
+    }
+    if binding.early_bytes_received + stream_bytes
+        > binding.max_early_data {
+        return quic15_recv_fail(
+            &"early data budget exceeded");
+    }
+    // Snapshot for rollback.
+    var saved_streams: List<QuicStream> = [];
+    i = 0;
+    while i < conn.streams.len() {
+        saved_streams.push(quic_clone_stream(
+            &conn.streams[i]));
+        i = i + 1;
+    }
+    let saved_bidi_opened = conn.peer_streams_bidi_opened;
+    let saved_uni_opened = conn.peer_streams_uni_opened;
+    let saved_conn_received = conn.conn_bytes_received;
+    let saved_pending = conn.pending_app_frames.len();
+    i = 0;
+    while i < decoded.frames.len() {
+        // New peer streams inherit the remembered
+        // receive window, not the (not yet negotiated)
+        // peer-parameter default of zero.
+        let kind = decoded.frames[i].kind;
+        if kind >= QUIC_FRAME_STREAM_BASE && kind <= 15 {
+            let at = quic_ensure_stream(conn,
+                decoded.frames[i].stream_id);
+            if conn.streams[at].recv_window
+                < binding.remembered_max_stream_data {
+                conn.streams[at].recv_window =
+                    binding.remembered_max_stream_data;
+            }
+        }
+        let problem = quic_process_frame(conn, space,
+            &decoded.frames[i]);
+        if problem.len() > 0 {
+            var restored: List<QuicStream> = [];
+            var r = 0;
+            while r < saved_streams.len() {
+                restored.push(quic_clone_stream(
+                    &saved_streams[r]));
+                r = r + 1;
+            }
+            conn.streams = restored;
+            conn.peer_streams_bidi_opened =
+                saved_bidi_opened;
+            conn.peer_streams_uni_opened =
+                saved_uni_opened;
+            conn.conn_bytes_received = saved_conn_received;
+            while conn.pending_app_frames.len()
+                > saved_pending {
+                match conn.pending_app_frames.remove(
+                        conn.pending_app_frames.len()
+                            - 1) {
+                    Some(value) => {},
+                    None => {}
+                };
+            }
+            return quic15_recv_fail(&problem);
+        }
+        i = i + 1;
+    }
+    var ranges = quic_clone_ints(
+        &conn.spaces[space].recv_ranges);
+    quic_interval_add(&mut ranges, unprotected.pn,
+        unprotected.pn + 1);
+    conn.spaces[space].recv_ranges = ranges;
+    if unprotected.pn > conn.spaces[space].largest_recv {
+        conn.spaces[space].largest_recv = unprotected.pn;
+        conn.spaces[space].largest_recv_ms = time_ms();
+    }
+    conn.spaces[space].ack_pending = true;
+    conn.bytes_received = conn.bytes_received
+        + packet.len();
+    conn.last_recv_ms = time_ms();
+    binding.early_bytes_received =
+        binding.early_bytes_received + stream_bytes;
+    binding.early_packets_received =
+        binding.early_packets_received + 1;
+    return Quic15RecvResult {
+        ok: true, error: "", pn: unprotected.pn,
+        frames: decoded.frames.len(), duplicate: false,
+        stream_bytes: stream_bytes
+    };
+}
+
+// Client: apply the server's early-data verdict (from
+// the TLS early_data extension in EncryptedExtensions).
+// Rejection queues every early stream range for 1-RTT
+// retransmission and destroys the early keys;
+// acceptance keeps the sent state as final.
+fn quic15_client_early_verdict(conn: &mut QuicConn,
+        binding: &mut Quic15Binding, accepted: Bool)
+        -> Bool {
+    if binding.early_state != QUIC15_EARLY_OFFERED {
+        return false;
+    }
+    if accepted {
+        binding.early_state = QUIC15_EARLY_ACCEPTED;
+        return true;
+    }
+    binding.early_state = QUIC15_EARLY_REJECTED;
+    binding.reject_reason =
+        "server rejected early data";
+    var i = 0;
+    while i < conn.streams.len() {
+        if conn.streams[i].send_sent > 0 {
+            var lost = quic_clone_ints(
+                &conn.streams[i].send_lost);
+            quic_interval_add(&mut lost, 0,
+                conn.streams[i].send_sent);
+            conn.streams[i].send_lost = lost;
+            conn.streams[i].send_fin_sent = false;
+        }
+        i = i + 1;
+    }
+    // Early sent-packet records leave the application
+    // space (the server will not ACK rejected 0-RTT
+    // packet numbers) and their bytes leave the
+    // congestion accounting; packet numbers themselves
+    // are never reused.
+    var kept: List<QuicSentPacket> = [];
+    var space = QUIC_LEVEL_APPLICATION;
+    i = 0;
+    while i < conn.spaces[space].sent.len() {
+        let record = conn.spaces[space].sent[i];
+        var early = false;
+        var j = 0;
+        while j < binding.early_pns.len() {
+            if binding.early_pns[j] == record.pn {
+                early = true;
+            }
+            j = j + 1;
+        }
+        if early {
+            conn.cc.bytes_in_flight =
+                conn.cc.bytes_in_flight - record.size;
+            if conn.cc.bytes_in_flight < 0 {
+                conn.cc.bytes_in_flight = 0;
+            }
+        } else {
+            kept.push(QuicSentPacket {
+                pn: record.pn, sent_ms: record.sent_ms,
+                size: record.size,
+                ack_eliciting: record.ack_eliciting,
+                crypto_offset: record.crypto_offset,
+                crypto_len: record.crypto_len,
+                stream_id: record.stream_id,
+                stream_offset: record.stream_offset,
+                stream_len: record.stream_len,
+                stream_fin: record.stream_fin
+            });
+        }
+        i = i + 1;
+    }
+    conn.spaces[space].sent = kept;
+    binding.early_send_keys = quic_empty_keys();
+    return true;
+}
+
+// Discard early keys once they can no longer be used
+// (handshake confirmed on the client, 1-RTT keys
+// installed on the server). Idempotent.
+fn quic15_discard_early(binding: &mut Quic15Binding)
+        -> Unit {
+    binding.early_send_keys = quic_empty_keys();
+    binding.early_recv_keys = quic_empty_keys();
+    if binding.early_state == QUIC15_EARLY_ACCEPTED
+        || binding.early_state == QUIC15_EARLY_OFFERED {
+        binding.early_state = QUIC15_EARLY_DISCARDED;
+    }
+}
+
+// Next application secret under the bound version's
+// key-update label ("quic ku" / "quicv2 ku"), for the
+// connection's key-update path.
+fn quic15_next_app_secret(binding: &Quic15Binding,
+        secret: &List<Int>, suite: Int) -> List<Int> {
+    return quic_next_secret_version(secret, suite,
+        binding.version);
+}
+
+// Send one Initial packet carrying CRYPTO frames for
+// the bound version (the version-2 Initial the v1
+// send path could not emit).
+fn quic15_send_initial_crypto(conn: &mut QuicConn,
+        binding: &mut Quic15Binding,
+        crypto_data: &List<Int>) -> Quic15PacketResult {
+    var frame = quic_frame(QUIC_FRAME_CRYPTO);
+    frame.offset =
+        conn.spaces[QUIC_LEVEL_INITIAL].crypto.send_sent;
+    frame.data = quic_clone_ints(crypto_data);
+    var frames: List<QuicFrame> = [frame];
+    let initial_keys = quic_clone_keys(
+        &conn.send_keys[QUIC_LEVEL_INITIAL]);
+    let sent = quic15_protect_long(conn, binding,
+        QUIC_PACKET_INITIAL, QUIC_LEVEL_INITIAL,
+        &initial_keys, &frames,
+        0 - 1, 0, 0, false);
+    if sent.ok {
+        conn.spaces[QUIC_LEVEL_INITIAL].crypto.send_data =
+            crypto_concat(
+                &conn.spaces[QUIC_LEVEL_INITIAL]
+                    .crypto.send_data,
+                crypto_data);
+        conn.spaces[QUIC_LEVEL_INITIAL].crypto.send_sent =
+            conn.spaces[QUIC_LEVEL_INITIAL]
+                .crypto.send_sent + crypto_data.len();
+    }
+    return sent;
+}
+
+// Receive one Initial packet for the bound version
+// and apply its frames (CRYPTO/ACK/PING) to the
+// Initial space. A packet of the other version is
+// refused by name, never decrypted with wrong keys.
+fn quic15_recv_initial_packet(conn: &mut QuicConn,
+        binding: &mut Quic15Binding,
+        packet: &List<Int>) -> Quic15RecvResult {
+    let header = quic15_parse_long_header(packet);
+    if !header.ok {
+        return quic15_recv_fail(&header.error);
+    }
+    if header.version != binding.version {
+        return quic15_recv_fail(
+            &"packet version does not match bound version");
+    }
+    if header.packet_type != QUIC_PACKET_INITIAL {
+        return quic15_recv_fail(
+            &"packet is not Initial");
+    }
+    if header.pn_offset + header.length
+        != packet.len() {
+        return quic15_recv_fail(
+            &"packet length does not match header");
+    }
+    if conn.peer_cid.len() == 0
+        && header.scid.len() > 0 {
+        conn.peer_cid = quic_clone_ints(&header.scid);
+    }
+    let space = QUIC_LEVEL_INITIAL;
+    let unprotected = quic_unprotect_packet(
+        &conn.recv_keys[space], packet, header.pn_offset,
+        conn.spaces[space].largest_recv);
+    if !unprotected.ok {
+        conn.dropped_packets = conn.dropped_packets + 1;
+        return quic15_recv_fail(&unprotected.error);
+    }
+    if quic_interval_contains(
+            &conn.spaces[space].recv_ranges,
+            unprotected.pn) {
+        return Quic15RecvResult {
+            ok: true, error: "", pn: unprotected.pn,
+            frames: 0, duplicate: true, stream_bytes: 0
+        };
+    }
+    let decoded = quic_decode_frames(
+        &unprotected.plaintext);
+    if !decoded.ok {
+        return quic15_recv_fail(&decoded.error);
+    }
+    var i = 0;
+    while i < decoded.frames.len() {
+        if !quic_frame_allowed_in_level(
+                decoded.frames[i].kind, space) {
+            return quic15_recv_fail(
+                &"frame type not allowed in Initial");
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < decoded.frames.len() {
+        let problem = quic_process_frame(conn, space,
+            &decoded.frames[i]);
+        if problem.len() > 0 {
+            return quic15_recv_fail(&problem);
+        }
+        i = i + 1;
+    }
+    var ranges = quic_clone_ints(
+        &conn.spaces[space].recv_ranges);
+    quic_interval_add(&mut ranges, unprotected.pn,
+        unprotected.pn + 1);
+    conn.spaces[space].recv_ranges = ranges;
+    if unprotected.pn > conn.spaces[space].largest_recv {
+        conn.spaces[space].largest_recv = unprotected.pn;
+        conn.spaces[space].largest_recv_ms = time_ms();
+    }
+    conn.spaces[space].ack_pending = true;
+    conn.bytes_received = conn.bytes_received
+        + packet.len();
+    conn.last_recv_ms = time_ms();
+    return Quic15RecvResult {
+        ok: true, error: "", pn: unprotected.pn,
+        frames: decoded.frames.len(), duplicate: false,
+        stream_bytes: 0
+    };
+}
+
+// ---------- closure16: early_data / PSK age / ECN / pacing ----------
+// RFC 8446 4.2.10 early_data extension (type 42): empty in
+// ClientHello and EncryptedExtensions; in NewSessionTicket it
+// carries max_early_data_size (u32). RFC 9001 4.6: QUIC uses
+// that value as the 0-RTT budget quic15 already enforces.
+fn quic16_chr(b: Int) -> String {
+    var out: List<Int> = [];
+    out.push(b & 255);
+    return crypto_string_of(&out);
+}
+fn quic16_early_data_ext_client() -> String {
+    return quic16_chr(0) + quic16_chr(42)
+        + quic16_chr(0) + quic16_chr(0);
+}
+fn quic16_early_data_ext_ticket(max_early: Int) -> String {
+    if max_early < 0 || max_early > 4294967295 {
+        return "";
+    }
+    return quic16_chr(0) + quic16_chr(42)
+        + quic16_chr(0) + quic16_chr(4)
+        + quic16_chr((max_early >> 24) & 255)
+        + quic16_chr((max_early >> 16) & 255)
+        + quic16_chr((max_early >> 8) & 255)
+        + quic16_chr(max_early & 255);
+}
+// Parse one extension; is_ticket selects the NST form.
+// Returns max_early_data_size (0 for the empty forms), -1 on
+// any malformation: wrong type, truncated, trailing bytes,
+// or a length that does not match the form.
+fn quic16_early_data_ext_parse(ext: &String,
+                               is_ticket: Bool) -> Int {
+    if ext.len() < 4 || ext.byte_at(0) != 0
+        || ext.byte_at(1) != 42 {
+        return 0 - 1;
+    }
+    let body = ext.byte_at(2) * 256 + ext.byte_at(3);
+    if ext.len() != 4 + body {
+        return 0 - 1;
+    }
+    if is_ticket {
+        if body != 4 {
+            return 0 - 1;
+        }
+        return ext.byte_at(4) * 16777216
+            + ext.byte_at(5) * 65536
+            + ext.byte_at(6) * 256 + ext.byte_at(7);
+    }
+    if body != 0 {
+        return 0 - 1;
+    }
+    return 0;
+}
+// RFC 8446 4.2.11.1 obfuscated_ticket_age =
+// (ticket_age_ms + ticket_age_add) mod 2^32.
+fn quic16_psk_obfuscated_age(age_ms: Int,
+                              age_add: Int) -> Int {
+    if age_ms < 0 || age_add < 0
+        || age_add > 4294967295 {
+        return 0 - 1;
+    }
+    return (age_ms + age_add) & 4294967295;
+}
+// Server freshness check: unwrap the obfuscated age and
+// compare with the server's own ticket age within tolerance
+// (mod-2^32 signed difference, so wraparound is exact).
+fn quic16_psk_age_within(obfuscated: Int, age_add: Int,
+                         server_age_ms: Int,
+                         tolerance_ms: Int) -> Bool {
+    if obfuscated < 0 || obfuscated > 4294967295
+        || age_add < 0 || age_add > 4294967295
+        || server_age_ms < 0 || tolerance_ms < 0 {
+        return false;
+    }
+    var diff = (obfuscated - age_add - server_age_ms)
+        & 4294967295;
+    if diff >= 2147483648 {
+        diff = diff - 4294967296;
+    }
+    return diff <= tolerance_ms && diff >= 0 - tolerance_ms;
+}
+// RFC 9000 13.4.2 ECN validation on ACK counts: counts are
+// cumulative, so each must be non-decreasing, and their sum
+// cannot exceed packets acknowledged in the space.
+fn quic16_ecn_ack_valid(prev0: Int, prev1: Int, prevce: Int,
+                        ect0: Int, ect1: Int, ce: Int,
+                        acked: Int) -> Bool {
+    if prev0 < 0 || prev1 < 0 || prevce < 0 || ect0 < prev0
+        || ect1 < prev1 || ce < prevce || acked < 0 {
+        return false;
+    }
+    return ect0 + ect1 + ce <= acked;
+}
+// Pacing (RFC 9002 7.7): delay before sending `bytes` at
+// rate_bps, ceiling so pacing never exceeds the rate.
+fn quic16_pacing_delay_us(bytes: Int, rate_bps: Int) -> Int {
+    if bytes < 0 || rate_bps <= 0 {
+        return 0 - 1;
+    }
+    if bytes == 0 {
+        return 0;
+    }
+    let num = bytes * 8000000;
+    return (num + rate_bps - 1) / rate_bps;
+}
+
+// ---------- closure17: PSK resumption in the QUIC
+// handshake messages (RFC 8446 4.2.9/4.2.10/4.2.11,
+// RFC 9001 4.6) ----------
+// Batch 16 named "PSK resumption inside the TLS
+// handshake engine itself". The message layer now
+// closes here, additions only: a base ClientHello from
+// quic_build_client_hello gains psk_key_exchange_modes
+// (psk_dhe_ke only -- QUIC forbids psk_ke, RFC 9001
+// 4.6), the empty early_data extension when 0-RTT is
+// offered, and pre_shared_key LAST with a real binder
+// computed by tls_psk_binder over the partial hello
+// (age patched in before the binder, as it is covered
+// by it). The server side parses the offer strictly
+// (single identity, binder length = hash length of the
+// suite, extension last or the offer is refused),
+// verifies the binder in constant time, and encodes /
+// parses the ServerHello selected_identity extension
+// and the EncryptedExtensions early_data acceptance.
+// What remains named: quic_client_tls_advance /
+// quic_server_tls_advance in std/quic.yev adopting this
+// in the live connection loop (additions-only forbids
+// rewiring them in a closure track), ECN marking on a
+// live socket (runtime surface), and HyStart++/CUBIC/
+// BBR as the live default controller.
+
+const QUIC17_EXT_PRE_SHARED_KEY: Int = 41;
+const QUIC17_EXT_EARLY_DATA: Int = 42;
+const QUIC17_EXT_PSK_MODES: Int = 45;
+const QUIC17_PSK_DHE_KE: Int = 1;
+
+// Offset of the extensions-length field in a
+// ClientHello message, or -1 when malformed. Also
+// requires the handshake length and the extensions
+// length to account for every byte (no trailing junk
+// a binder could hide behind).
+fn quic17_hello_ext_len_at(hello: &List<Int>) -> Int {
+    if hello.len() < 4 || hello[0] != 1 {
+        return 0 - 1;
+    }
+    let body_len = hello[1] * 65536 + hello[2] * 256
+        + hello[3];
+    if body_len != hello.len() - 4 || body_len < 34 {
+        return 0 - 1;
+    }
+    var at = 4 + 34;
+    if at >= hello.len() {
+        return 0 - 1;
+    }
+    at = at + 1 + hello[at];
+    if at + 2 > hello.len() {
+        return 0 - 1;
+    }
+    at = at + 2 + tls_u16_at(hello, at);
+    if at >= hello.len() {
+        return 0 - 1;
+    }
+    at = at + 1 + hello[at];
+    if at + 2 > hello.len() {
+        return 0 - 1;
+    }
+    if at + 2 + tls_u16_at(hello, at) != hello.len() {
+        return 0 - 1;
+    }
+    return at;
+}
+// True when extension `wanted` is present, and (via
+// is_last_out semantics encoded in the return: 2 =
+// present and last, 1 = present not last, 0 = absent,
+// -1 = malformed). Duplicate extensions are malformed
+// (RFC 8446 4.2: each type at most once).
+fn quic17_hello_ext_position(hello: &List<Int>,
+                             wanted: Int) -> Int {
+    let ext_at = quic17_hello_ext_len_at(hello);
+    if ext_at < 0 {
+        return 0 - 1;
+    }
+    var at = ext_at + 2;
+    var found = 0;
+    while at + 4 <= hello.len() {
+        let ext_type = tls_u16_at(hello, at);
+        let ext_len = tls_u16_at(hello, at + 2);
+        if at + 4 + ext_len > hello.len() {
+            return 0 - 1;
+        }
+        if ext_type == wanted {
+            if found != 0 {
+                return 0 - 1;
+            }
+            if at + 4 + ext_len == hello.len() {
+                found = 2;
+            } else {
+                found = 1;
+            }
+        }
+        at = at + 4 + ext_len;
+    }
+    if at != hello.len() {
+        return 0 - 1;
+    }
+    return found;
+}
+// Build the resumption ClientHello. Returns [] on any
+// refusal: malformed base, base already carrying PSK
+// extensions, empty/oversized identity, short PSK,
+// non-TLS-1.3 suite, age outside u32.
+fn quic17_psk_client_hello(base: &List<Int>,
+        identity: &List<Int>, psk: &List<Int>,
+        suite: Int, is_resumption: Bool,
+        obfuscated_age: Int,
+        offer_early_data: Bool) -> List<Int> {
+    if !tls_suite_is_tls13(suite) || identity.len() == 0
+        || identity.len() > 65535 || psk.len() < 16
+        || obfuscated_age < 0
+        || obfuscated_age > 4294967295 {
+        return crypto_zeros(0);
+    }
+    let ext_at = quic17_hello_ext_len_at(base);
+    if ext_at < 0
+        || quic17_hello_ext_position(
+               base, QUIC17_EXT_PRE_SHARED_KEY) != 0
+        || quic17_hello_ext_position(
+               base, QUIC17_EXT_PSK_MODES) != 0
+        || quic17_hello_ext_position(
+               base, QUIC17_EXT_EARLY_DATA) != 0 {
+        return crypto_zeros(0);
+    }
+    let binder_len = tls_hash_len(suite);
+    var added: List<Int> = [];
+    // psk_key_exchange_modes: psk_dhe_ke only.
+    tls_push_u16(&mut added, QUIC17_EXT_PSK_MODES);
+    tls_push_u16(&mut added, 2);
+    added.push(1);
+    added.push(QUIC17_PSK_DHE_KE);
+    if offer_early_data {
+        tls_push_u16(&mut added, QUIC17_EXT_EARLY_DATA);
+        tls_push_u16(&mut added, 0);
+    }
+    // pre_shared_key, always last.
+    var psk_body: List<Int> = [];
+    tls_push_u16(&mut psk_body, identity.len() + 6);
+    tls_push_u16(&mut psk_body, identity.len());
+    tls_push_bytes(&mut psk_body, identity);
+    tls_push_u32(&mut psk_body, obfuscated_age);
+    tls_push_u16(&mut psk_body, binder_len + 1);
+    psk_body.push(binder_len);
+    var z = 0;
+    while z < binder_len {
+        psk_body.push(0);
+        z = z + 1;
+    }
+    tls_push_u16(&mut added, QUIC17_EXT_PRE_SHARED_KEY);
+    tls_push_u16(&mut added, psk_body.len());
+    tls_push_bytes(&mut added, &psk_body);
+    var out = crypto_slice(base, 0, base.len());
+    let new_ext_total = tls_u16_at(base, ext_at)
+        + added.len();
+    if new_ext_total > 65535 {
+        return crypto_zeros(0);
+    }
+    out[ext_at] = (new_ext_total >> 8) & 255;
+    out[ext_at + 1] = new_ext_total & 255;
+    out = crypto_concat(&out, &added);
+    let body_len = out.len() - 4;
+    out[1] = (body_len >> 16) & 255;
+    out[2] = (body_len >> 8) & 255;
+    out[3] = body_len & 255;
+    // Binder over the partial hello (everything except
+    // the binders vector length + entry length + binder).
+    let partial = crypto_slice(&out, 0,
+        out.len() - (2 + 1 + binder_len));
+    let binder = tls_psk_binder(psk, suite,
+        is_resumption, &crypto_zeros(0), &partial);
+    if binder.len() != binder_len {
+        return crypto_zeros(0);
+    }
+    var i = 0;
+    while i < binder_len {
+        out[out.len() - binder_len + i] = binder[i];
+        i = i + 1;
+    }
+    return out;
+}
+struct Quic17PskOffer {
+    found: Bool,
+    identity: List<Int>,
+    obfuscated_age: Int,
+    binder: List<Int>,
+    modes_ok: Bool,
+    early_data_offered: Bool,
+    error: String
+}
+fn quic17_psk_offer_bad(error: &String)
+        -> Quic17PskOffer {
+    return Quic17PskOffer {
+        found: false, identity: [],
+        obfuscated_age: 0, binder: [],
+        modes_ok: false, early_data_offered: false,
+        error: error.slice(0, error.len())
+    };
+}
+// Parse and strictly validate a PSK offer in a
+// ClientHello for `suite`. found=false with error=""
+// means no offer (a plain full handshake); any other
+// malformation is an error the server must abort on,
+// never silently downgrade past (RFC 8446 4.2.11: a
+// server that cannot validate the binder MUST abort).
+fn quic17_psk_offer_parse(hello: &List<Int>,
+                          suite: Int)
+        -> Quic17PskOffer {
+    if !tls_suite_is_tls13(suite) {
+        return quic17_psk_offer_bad(&"not a TLS 1.3 suite");
+    }
+    let pos = quic17_hello_ext_position(
+        hello, QUIC17_EXT_PRE_SHARED_KEY);
+    if pos < 0 {
+        return quic17_psk_offer_bad(
+            &"malformed ClientHello extensions");
+    }
+    if pos == 0 {
+        return quic17_psk_offer_bad(&"");
+    }
+    if pos != 2 {
+        return quic17_psk_offer_bad(
+            &"pre_shared_key is not the last extension");
+    }
+    // psk_key_exchange_modes must offer psk_dhe_ke and
+    // must not offer psk_ke (0) for QUIC.
+    let modes = quic_find_extension(
+        hello, QUIC17_EXT_PSK_MODES);
+    if !modes.found || modes.body.len() < 2
+        || modes.body[0] != modes.body.len() - 1 {
+        return quic17_psk_offer_bad(
+            &"missing psk_key_exchange_modes");
+    }
+    var modes_ok = false;
+    var mi = 1;
+    while mi < modes.body.len() {
+        if modes.body[mi] == QUIC17_PSK_DHE_KE {
+            modes_ok = true;
+        }
+        if modes.body[mi] == 0 {
+            return quic17_psk_offer_bad(
+                &"psk_ke offered for QUIC");
+        }
+        mi = mi + 1;
+    }
+    if !modes_ok {
+        return quic17_psk_offer_bad(
+            &"psk_dhe_ke not offered");
+    }
+    let early = quic_find_extension(
+        hello, QUIC17_EXT_EARLY_DATA);
+    if early.found && early.body.len() != 0 {
+        return quic17_psk_offer_bad(
+            &"early_data in ClientHello not empty");
+    }
+    let ext = quic_find_extension(
+        hello, QUIC17_EXT_PRE_SHARED_KEY);
+    let body = ext.body;
+    // identities vector, then binders vector; exactly
+    // one of each, consuming the whole extension.
+    if body.len() < 2 {
+        return quic17_psk_offer_bad(
+            &"pre_shared_key truncated");
+    }
+    let ids_len = tls_u16_at(&body, 0);
+    if 2 + ids_len + 2 > body.len() || ids_len < 6 {
+        return quic17_psk_offer_bad(
+            &"pre_shared_key identities truncated");
+    }
+    let id_len = tls_u16_at(&body, 2);
+    if id_len == 0 || 2 + 2 + id_len + 4 != 2 + ids_len {
+        return quic17_psk_offer_bad(
+            &"pre_shared_key must carry one identity");
+    }
+    let identity = crypto_slice(&body, 4, id_len);
+    let age = tls_u32_at(&body, 4 + id_len);
+    let binders_at = 2 + ids_len;
+    let binders_len = tls_u16_at(&body, binders_at);
+    if binders_at + 2 + binders_len != body.len() {
+        return quic17_psk_offer_bad(
+            &"pre_shared_key binders truncated");
+    }
+    let binder_len = tls_hash_len(suite);
+    if binders_len != binder_len + 1
+        || body[binders_at + 2] != binder_len {
+        return quic17_psk_offer_bad(
+            &"binder length is not the suite hash length");
+    }
+    let binder = crypto_slice(
+        &body, binders_at + 3, binder_len);
+    return Quic17PskOffer {
+        found: true, identity: identity,
+        obfuscated_age: age, binder: binder,
+        modes_ok: true,
+        early_data_offered: early.found, error: ""
+    };
+}
+// Constant-time binder verification against the PSK
+// the server resolved from the identity.
+fn quic17_psk_binder_valid(hello: &List<Int>,
+        psk: &List<Int>, suite: Int,
+        is_resumption: Bool) -> Bool {
+    let offer = quic17_psk_offer_parse(hello, suite);
+    if !offer.found || psk.len() < 16 {
+        return false;
+    }
+    let binder_len = tls_hash_len(suite);
+    let partial = crypto_slice(hello, 0,
+        hello.len() - (2 + 1 + binder_len));
+    let expected = tls_psk_binder(psk, suite,
+        is_resumption, &crypto_zeros(0), &partial);
+    return crypto_ct_equal(&expected, &offer.binder);
+}
+// ServerHello pre_shared_key extension (selected
+// identity index, RFC 8446 4.2.11) encode/strict-parse.
+fn quic17_psk_selected_ext(index: Int) -> List<Int> {
+    if index < 0 || index > 65535 {
+        return crypto_zeros(0);
+    }
+    var out: List<Int> = [];
+    tls_push_u16(&mut out, QUIC17_EXT_PRE_SHARED_KEY);
+    tls_push_u16(&mut out, 2);
+    tls_push_u16(&mut out, index);
+    return out;
+}
+fn quic17_psk_selected_parse(ext: &List<Int>) -> Int {
+    if ext.len() != 6
+        || tls_u16_at(ext, 0) != QUIC17_EXT_PRE_SHARED_KEY
+        || tls_u16_at(ext, 2) != 2 {
+        return 0 - 1;
+    }
+    return tls_u16_at(ext, 4);
+}
+// EncryptedExtensions early_data acceptance: present
+// and empty means the server accepted 0-RTT
+// (RFC 9001 4.6); absent means rejected; a non-empty
+// body is malformed and reported as -1, not accepted.
+fn quic17_ee_early_data_state(ee: &List<Int>) -> Int {
+    let ext = quic_find_extension(
+        ee, QUIC17_EXT_EARLY_DATA);
+    if ext.error.len() > 0 {
+        return 0 - 1;
+    }
+    if !ext.found {
+        return 0;
+    }
+    if ext.body.len() != 0 {
+        return 0 - 1;
+    }
+    return 1;
+}
+
+// ---------- closure18: ECN counts / CE response,
+// congestion-controller selection, pacing bucket ---
+// Batch 17 named: ECN marking on a live socket
+// (runtime surface) and HyStart++/CUBIC/BBR as the
+// live default. The socket mark itself stays the
+// runtime's; everything decidable here closes: the
+// ACK ECN counts built from received marks
+// (RFC 9000 13.4), the CE congestion response
+// factor (RFC 9002 7.3.2 / RFC 3168: halve once per
+// window on new CE), the controller selection the
+// live loop applies, the HyStart++ slow-start exit
+// test (RFC 9406 delay increase), and the pacing
+// token bucket refill (RFC 9002 7.7).
+
+const QUIC18_CC_CUBIC: Int = 0;
+const QUIC18_CC_BBR: Int = 1;
+
+// Counts [ECT(0), ECT(1), CE] from received ECN
+// codepoints (0 Not-ECT is not counted, RFC 9000
+// 19.3.2). [] on any mark outside 0..3 -- a bogus
+// mark must not silently become a count.
+fn quic18_ecn_counts(marks: &List<Int>) -> List<Int> {
+    var counts: List<Int> = [0, 0, 0];
+    var i = 0;
+    while i < marks.len() {
+        let m = marks[i];
+        if m < 0 || m > 3 {
+            var bad: List<Int> = [];
+            return bad;
+        }
+        if m == 2 {
+            counts[0] = counts[0] + 1;
+        } else if m == 1 {
+            counts[1] = counts[1] + 1;
+        } else if m == 3 {
+            counts[2] = counts[2] + 1;
+        }
+        i = i + 1;
+    }
+    return counts;
+}
+// Congestion-window factor in milli-units for an ACK
+// whose CE count moved prev_ce -> new_ce: 500 (halve)
+// on an increase, 1000 otherwise, -1 when the count
+// went backwards or negative (invalid ACK, caller
+// drops it; quic16_ecn_ack_valid is the full check).
+fn quic18_ce_response_factor_milli(prev_ce: Int,
+        new_ce: Int) -> Int {
+    if prev_ce < 0 || new_ce < prev_ce {
+        return 0 - 1;
+    }
+    if new_ce > prev_ce {
+        return 500;
+    }
+    return 1000;
+}
+// Live-default controller selection: BBR when the
+// path is lossy (>= 1% loss, where CUBIC backs off
+// spuriously) or the bandwidth-delay product is
+// large (>= 256 KiB in flight, where CUBIC's
+// window growth is too slow to fill the pipe);
+// CUBIC otherwise. -1 on invalid inputs. BDP is
+// computed divide-first so bw*rtt cannot overflow.
+fn quic18_cc_select(loss_ppm: Int, rtt_us: Int,
+        bw_bps: Int) -> Int {
+    if loss_ppm < 0 || loss_ppm > 1000000
+        || rtt_us <= 0 || bw_bps <= 0 {
+        return 0 - 1;
+    }
+    if loss_ppm >= 10000 {
+        return QUIC18_CC_BBR;
+    }
+    let bdp_bytes = (bw_bps / 8) / 1000000 * rtt_us
+        + ((bw_bps / 8) % 1000000) * rtt_us / 1000000;
+    if bdp_bytes >= 262144 {
+        return QUIC18_CC_BBR;
+    }
+    return QUIC18_CC_CUBIC;
+}
+// HyStart++ delay-based slow-start exit (RFC 9406
+// 4.2): exit when the current RTT exceeds the
+// minimum by max(4ms, min/8), capped at 16ms of
+// increase. -1 invalid, 0 stay, 1 exit.
+fn quic18_hystart_exit(rtt_min_us: Int,
+        rtt_cur_us: Int) -> Int {
+    if rtt_min_us <= 0 || rtt_cur_us <= 0 {
+        return 0 - 1;
+    }
+    var eta = rtt_min_us / 8;
+    if eta < 4000 {
+        eta = 4000;
+    }
+    if eta > 16000 {
+        eta = 16000;
+    }
+    if rtt_cur_us >= rtt_min_us + eta {
+        return 1;
+    }
+    return 0;
+}
+// Pacing token bucket refill: tokens after
+// elapsed_us at rate_bps, capped at capacity.
+// Divide-first for overflow safety; -1 invalid.
+fn quic18_pacing_tokens(current: Int, capacity: Int,
+        rate_bps: Int, elapsed_us: Int) -> Int {
+    if current < 0 || capacity <= 0 || rate_bps <= 0
+        || elapsed_us < 0 {
+        return 0 - 1;
+    }
+    let added = (rate_bps / 8) / 1000000 * elapsed_us
+        + ((rate_bps / 8) % 1000000) * elapsed_us
+            / 1000000;
+    var tokens = current + added;
+    if tokens > capacity {
+        tokens = capacity;
+    }
+    return tokens;
+}

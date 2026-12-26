@@ -20,9 +20,12 @@
 // the exact original failing input. Stage 7 adds
 // stateful/model-based testing, a failure database and
 // bucket-coverage-guided corpus feedback (value buckets,
-// not instrumented code coverage). There is still no test
-// discovery: a property is code that calls a runner and
-// records the result (prop_assert into a testkit suite).
+// not instrumented code coverage). Closure batch 16:
+// `yevc test` discovers zero-argument
+// `fn prop_*() -> PropResult` in src/, lib/ and
+// tests/, runs each in its own process and prints
+// this report; prop_assert into a testkit suite
+// remains available.
 import "testkit.yev";
 
 struct PropConfig {

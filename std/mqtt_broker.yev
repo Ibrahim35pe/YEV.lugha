@@ -59,16 +59,22 @@
 // config's client_ca_pem / require_client_cert.
 //
 // Honest limits: clustering is a named remainder
-// (bridging is below); enhanced authentication methods
-// each carry a static challenge/expected response (the
-// AUTH packet flow is real; plugging in a SCRAM verifier
-// is application code), the TLS 1.2 session cache is
+// (bridging is below); static enhanced-authentication
+// methods carry a fixed challenge/expected response,
+// and SCRAM-SHA-256 verifier records are built in
+// (closure batch 15, no channel binding, no SASLprep),
+// the TLS 1.2 session cache is
 // per-connection (resumption tickets still work with a
 // ticket_key), and a partial TLS record blocks that
 // connection's actor (outbound drain waits for the
 // record to complete).
 
 import "mqtt5.yev";
+import "hash.yev";
+import "encoding.yev";
+// Closure batch 16: SASLprep (RFC 4013) needs NFKC
+// and codepoint handling from the text unit.
+import "text.yev";
 
 // One enhanced-authentication method (closure batch 14):
 // the broker may offer several at once; the client picks
@@ -147,7 +153,17 @@ struct MqttBrokerConfig {
     // them in CONNECT; an unknown or missing method is
     // refused with Bad authentication method (0x8C).
     // Duplicate method names: the first entry wins.
-    auth_methods: List<MqttBrokerAuthMethod>
+    auth_methods: List<MqttBrokerAuthMethod>,
+    // Closure batch 15: SCRAM-SHA-256 verifier records.
+    // Non-empty offers the "SCRAM-SHA-256" enhanced-auth
+    // method beside auth_methods (see the SCRAM section).
+    scram_verifiers: List<MqttScramVerifier>,
+    // Closure batch 16: tls-server-end-point channel
+    // binding data (raw server-certificate hash
+    // bytes). Non-empty additionally offers
+    // "SCRAM-SHA-256-PLUS"; set it only on a TLS
+    // broker whose certificate hash this is.
+    scram_channel_binding_data: String
 }
 fn mqtt_broker_config() -> MqttBrokerConfig {
     return MqttBrokerConfig {
@@ -168,7 +184,9 @@ fn mqtt_broker_config() -> MqttBrokerConfig {
         acl_rules: [], persistence_path: "",
         sys_interval_ms: 10000,
         offline_queue_max: 0,
-        auth_methods: []
+        auth_methods: [],
+        scram_verifiers: [],
+        scram_channel_binding_data: ""
     };
 }
 fn mqtt_broker_clone_config(
@@ -204,7 +222,13 @@ fn mqtt_broker_clone_config(
         sys_interval_ms: config.sys_interval_ms,
         offline_queue_max: config.offline_queue_max,
         auth_methods: mqtt_broker_clone_auth_methods(
-            &config.auth_methods)
+            &config.auth_methods),
+        scram_verifiers: mqtt_scram_clone_verifiers(
+            &config.scram_verifiers),
+        scram_channel_binding_data: config
+            .scram_channel_binding_data.slice(
+                0, config
+                    .scram_channel_binding_data.len())
     };
 }
 // Every enhanced-authentication method on offer: the
@@ -248,6 +272,37 @@ fn mqtt_broker_effective_auth_methods(
                 &config.auth_expected_data));
         }
     }
+    if config.scram_verifiers.len() > 0 {
+        var present = false;
+        var i = 0;
+        while i < out.len() {
+            if out[i].method == MQTT_SCRAM_METHOD {
+                present = true;
+            }
+            i = i + 1;
+        }
+        if !present {
+            // Challenge/expected stay empty: the SCRAM
+            // exchange is computed per connection.
+            out.push(mqtt_broker_auth_method(
+                &MQTT_SCRAM_METHOD, &"", &""));
+        }
+        if config.scram_channel_binding_data.len() > 0 {
+            var plus_present = false;
+            var pi = 0;
+            while pi < out.len() {
+                if out[pi].method
+                        == MQTT_SCRAM_PLUS_METHOD {
+                    plus_present = true;
+                }
+                pi = pi + 1;
+            }
+            if !plus_present {
+                out.push(mqtt_broker_auth_method(
+                    &MQTT_SCRAM_PLUS_METHOD, &"", &""));
+            }
+        }
+    }
     return out;
 }
 // Index of `method` in the effective list, or -1.
@@ -264,6 +319,947 @@ fn mqtt_broker_auth_method_index(
         i = i + 1;
     }
     return 0 - 1;
+}
+
+
+// ---- closure batch 15: SCRAM-SHA-256 enhanced auth ----
+//
+// Real SCRAM (RFC 5802 / RFC 7677) as an MQTT 5
+// enhanced-authentication method named "SCRAM-SHA-256",
+// beside the static challenge/expected methods above.
+// The broker stores verifier records only (salt,
+// iterations, StoredKey, ServerKey -- never passwords):
+// configure MqttBrokerConfig.scram_verifiers and the
+// method is offered automatically. The client sends
+// client-first as CONNECT Authentication Data, receives
+// server-first in AUTH (0x18), answers client-final in
+// AUTH (0x18), and the server-final verifier rides in
+// CONNACK Authentication Data. Re-authentication runs
+// the same exchange (AUTH 0x19 client-first, 0x18
+// server-first, 0x18 client-final, 0x00 server-final).
+// Closure batch 16 adds SASLprep preparation of
+// usernames/passwords and SCRAM-SHA-256-PLUS with
+// tls-server-end-point channel binding when
+// MqttBrokerConfig.scram_channel_binding_data is set
+// (see the SASLprep section below).
+// Unknown users get a deterministic fake verifier so
+// the exchange shape does not enumerate accounts; the
+// proof then fails like a wrong password.
+
+const MQTT_SCRAM_METHOD: String = "SCRAM-SHA-256";
+
+// ---- closure batch 16: SASLprep + channel binding ----
+//
+// SASLprep (RFC 4013, stringprep RFC 3454) for SCRAM
+// usernames and passwords: map table B.1 to nothing
+// and C.1.2 (non-ASCII space) to U+0020, NFKC
+// normalise, refuse prohibited output (C.2.1, C.2.2,
+// C.3-C.9) and enforce the bidi rules (D.1 RandALCat
+// / D.2 LCat). Two stated deviations from the 2005
+// profile: NFKC uses this tree's Unicode 15.1 tables
+// (RFC 3454 froze Unicode 3.2), and code points
+// unassigned in Unicode 3.2 (table A.1) are accepted
+// rather than refused, so a password containing a
+// newer character (an emoji, say) keeps working --
+// the PRECIS-era practice. ASCII input is unchanged,
+// so existing verifier records keep verifying.
+struct MqttSaslprepResult {
+    ok: Bool,
+    error: String,
+    text: String
+}
+fn mqtt_saslprep_in_ranges(cp: Int,
+        ranges: &String) -> Bool {
+    var start = 0;
+    var i = 0;
+    while i <= ranges.len() {
+        if i == ranges.len()
+                || ranges.byte_at(i) == 44 {
+            let part = ranges.slice(start, i);
+            var dash = 0 - 1;
+            var j = 0;
+            while j < part.len() {
+                if part.byte_at(j) == 45 {
+                    dash = j;
+                }
+                j = j + 1;
+            }
+            var lo = 0;
+            var hi = 0;
+            if dash < 0 {
+                lo = mqtt_saslprep_parse_int(&part);
+                hi = lo;
+            } else {
+                lo = mqtt_saslprep_parse_int(
+                    &part.slice(0, dash));
+                hi = mqtt_saslprep_parse_int(
+                    &part.slice(dash + 1, part.len()));
+            }
+            if cp >= lo && cp <= hi {
+                return true;
+            }
+            // Every table below is sorted ascending,
+            // so once a range starts above cp no later
+            // range can contain it.
+            if cp < lo {
+                return false;
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+fn mqtt_saslprep_parse_int(text: &String) -> Int {
+    var n = 0;
+    var i = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b >= 48 && b <= 57 {
+            n = n * 10 + (b - 48);
+        }
+        i = i + 1;
+    }
+    return n;
+}
+fn mqtt_saslprep_error(message: &String)
+        -> MqttSaslprepResult {
+    return MqttSaslprepResult {
+        ok: false,
+        error: message.slice(0, message.len()),
+        text: ""
+    };
+}
+fn mqtt_saslprep(input: &String)
+        -> MqttSaslprepResult {
+    // Fast path, exact not approximate: printable
+    // ASCII (space through tilde) is untouched by
+    // every SASLprep step -- no B.1/C.1.2 mapping, NFKC
+    // is the identity on it, nothing in it is
+    // prohibited, and it contains no RandALCat, so the
+    // bidi rules cannot fire. Credentials are almost
+    // always printable ASCII, and the full table scan
+    // below costs about a second per call in YEV,
+    // which timed out live broker handshakes.
+    var ascii = true;
+    var k = 0;
+    while k < input.len() {
+        let b = input.byte_at(k);
+        if b < 32 || b > 126 {
+            ascii = false;
+        }
+        k = k + 1;
+    }
+    if ascii {
+        return MqttSaslprepResult {
+            ok: true, error: "",
+            text: input.slice(0, input.len())
+        };
+    }
+    let cps = text_codepoints(input);
+    // Invalid UTF-8 decodes to U+FFFD in
+    // text_codepoints; refuse it by name instead of
+    // silently preparing a different password. A
+    // genuine U+FFFD in the input is prohibited
+    // output anyway (table C.6), so this loses
+    // nothing SASLprep would accept.
+    var mapped: List<Int> = [];
+    var i = 0;
+    while i < cps.len() {
+        let cp = cps[i];
+        if cp == 65533 {
+            return mqtt_saslprep_error(
+                &"SASLprep: invalid UTF-8 or U+FFFD in input");
+        }
+        if mqtt_saslprep_in_ranges(cp,
+                &"173,847,6150,6155-6157,8203-8205,8288,65024-65039,65279") {
+            // Mapped to nothing.
+        } else if mqtt_saslprep_in_ranges(cp,
+                &"160,5760,8192-8203,8239,8287,12288") {
+            mapped.push(32);
+        } else {
+            mapped.push(cp);
+        }
+        i = i + 1;
+    }
+    let normalised = normalize(
+        &text_from_codepoints(&mapped),
+        UnicodeForm::NFKC);
+    let out_cps = text_codepoints(&normalised);
+    var has_randal = false;
+    var has_lcat = false;
+    i = 0;
+    while i < out_cps.len() {
+        let cp = out_cps[i];
+        if mqtt_saslprep_in_ranges(cp,
+                &"0-31,127-159,832-833,1757,1807,6158,8204-8207,8232-8238,8288-8291,8298-8303,12272-12283,55296-63743,64976-65007,65279,65529-65535,119155-119162,131070-131071,196606-196607,262142-262143,327678-327679,393214-393215,458750-458751,524286-524287,589822-589823,655358-655359,720894-720895,786430-786431,851966-851967,917502-917503,917505,917536-917631,983038-1114111") {
+            return mqtt_saslprep_error(
+                &("SASLprep: prohibited code point U+"
+                    + to_string(cp)));
+        }
+        if mqtt_saslprep_in_ranges(cp,
+                &"1470,1472,1475,1488-1514,1520-1524,1563,1567,1569-1594,1600-1610,1645-1647,1649-1749,1757,1765-1766,1786-1790,1792-1805,1808,1810-1836,1920-1957,1969,8207,64285,64287-64296,64298-64310,64312-64316,64318,64320-64321,64323-64324,64326-64433,64467-64829,64848-64911,64914-64967,65008-65020,65136-65140,65142-65276") {
+            has_randal = true;
+        }
+        if mqtt_saslprep_in_ranges(cp,
+                &"65-90,97-122,170,181,186,192-214,216-246,248-544,546-563,592-685,688-696,699-705,720-721,736-740,750,890,902,904-906,908,910-929,931-974,976-1013,1024-1154,1162-1230,1232-1269,1272-1273,1280-1295,1329-1366,1369-1375,1377-1415,1417,2307,2309-2361,2365-2368,2377-2380,2384,2392-2401,2404-2416,2434-2435,2437-2444,2447-2448,2451-2472,2474-2480,2482,2486-2489,2494-2496,2503-2504,2507-2508,2519,2524-2525,2527-2529,2534-2545,2548-2554,2565-2570,2575-2576,2579-2600,2602-2608,2610-2611,2613-2614,2616-2617,2622-2624,2649-2652,2654,2662-2671,2674-2676,2691,2693-2699,2701,2703-2705,2707-2728,2730-2736,2738-2739,2741-2745,2749-2752,2761,2763-2764,2768,2784,2790-2799,2818-2819,2821-2828,2831-2832,2835-2856,2858-2864,2866-2867,2870-2873,2877-2878,2880,2887-2888,2891-2892,2903,2908-2909,2911-2913,2918-2928,2947,2949-2954,2958-2960,2962-2965,2969-2970,2972,2974-2975,2979-2980,2984-2986,2990-2997,2999-3001,3006-3007,3009-3010,3014-3016,3018-3020,3031,3047-3058,3073-3075,3077-3084,3086-3088,3090-3112,3114-3123,3125-3129,3137-3140,3168-3169,3174-3183,3202-3203,3205-3212,3214-3216,3218-3240,3242-3251,3253-3257,3262,3264-3268,3271-3272,3274-3275,3285-3286,3294,3296-3297,3302-3311,3330-3331,3333-3340,3342-3344,3346-3368,3370-3385,3390-3392,3398-3400,3402-3404,3415,3424-3425,3430-3439,3458-3459,3461-3478,3482-3505,3507-3515,3517,3520-3526,3535-3537,3544-3551,3570-3572,3585-3632,3634-3635,3648-3654,3663-3675,3713-3714,3716,3719-3720,3722,3725,3732-3735,3737-3743,3745-3747,3749,3751,3754-3755,3757-3760,3762-3763,3773,3776-3780,3782,3792-3801,3804-3805,3840-3863,3866-3892,3894,3896,3902-3911,3913-3946,3967,3973,3976-3979,4030-4037,4039-4044,4047,4096-4129,4131-4135,4137-4138,4140,4145,4152,4160-4183,4256-4293,4304-4344,4347,4352-4441,4447-4514,4520-4601,4608-4614,4616-4678,4680,4682-4685,4688-4694,4696,4698-4701,4704-4742,4744,4746-4749,4752-4782,4784,4786-4789,4792-4798,4800,4802-4805,4808-4814,4816-4822,4824-4846,4848-4878,4880,4882-4885,4888-4894,4896-4934,4936-4954,4961-4988,5024-5108,5121-5750,5761-5786,5792-5872,5888-5900,5902-5905,5920-5937,5941-5942,5952-5969,5984-5996,5998-6000,6016-6070,6078-6085,6087-6088,6100-6106,6108,6112-6121,6160-6169,6176-6263,6272-6312,7680-7835,7840-7929,7936-7957,7960-7965,7968-8005,8008-8013,8016-8023,8025,8027,8029,8031-8061,8064-8116,8118-8124,8126,8130-8132,8134-8140,8144-8147,8150-8155,8160-8172,8178-8180,8182-8188,8206,8305,8319,8450,8455,8458-8467,8469,8473-8477,8484,8486,8488,8490-8493,8495-8497,8499-8505,8509-8511,8517-8521,8544-8579,9014-9082,9109,9372-9449,12293-12295,12321-12329,12337-12341,12344-12348,12353-12438,12445-12447,12449-12538,12540-12543,12549-12588,12593-12686,12688-12727,12784-12828,12832-12867,12896-12923,12927-12976,12992-13003,13008-13054,13056-13174,13179-13277,13280-13310,13312-19893,19968-40869,40960-42124,44032-55203,55296-64045,64048-64106,64256-64262,64275-64279,65313-65338,65345-65370,65382-65470,65474-65479,65482-65487,65490-65495,65498-65500,66304-66334,66336-66339,66352-66378,66560-66597,66600-66637,118784-119029,119040-119078,119082-119142,119146-119154,119171-119172,119180-119209,119214-119261,119808-119892,119894-119964,119966-119967,119970,119973-119974,119977-119980,119982-119993,119995,119997-120000,120002-120003,120005-120069,120071-120074,120077-120084,120086-120092,120094-120121,120123-120126,120128-120132,120134,120138-120144,120146-120483,120488-120777,131072-173782,194560-195101,983040-1048573,1048576-1114109") {
+            has_lcat = true;
+        }
+        i = i + 1;
+    }
+    if has_randal && has_lcat {
+        return mqtt_saslprep_error(
+            &"SASLprep: RandALCat and LCat characters must not mix");
+    }
+    if has_randal && out_cps.len() > 0 {
+        let first_randal = mqtt_saslprep_in_ranges(
+            out_cps[0], &"1470,1472,1475,1488-1514,1520-1524,1563,1567,1569-1594,1600-1610,1645-1647,1649-1749,1757,1765-1766,1786-1790,1792-1805,1808,1810-1836,1920-1957,1969,8207,64285,64287-64296,64298-64310,64312-64316,64318,64320-64321,64323-64324,64326-64433,64467-64829,64848-64911,64914-64967,65008-65020,65136-65140,65142-65276");
+        let last_randal = mqtt_saslprep_in_ranges(
+            out_cps[out_cps.len() - 1],
+            &"1470,1472,1475,1488-1514,1520-1524,1563,1567,1569-1594,1600-1610,1645-1647,1649-1749,1757,1765-1766,1786-1790,1792-1805,1808,1810-1836,1920-1957,1969,8207,64285,64287-64296,64298-64310,64312-64316,64318,64320-64321,64323-64324,64326-64433,64467-64829,64848-64911,64914-64967,65008-65020,65136-65140,65142-65276");
+        if !first_randal || !last_randal {
+            return mqtt_saslprep_error(
+                &"SASLprep: a RandALCat string must start and end with RandALCat");
+        }
+    }
+    return MqttSaslprepResult {
+        ok: true, error: "",
+        text: normalised.slice(0, normalised.len())
+    };
+}
+
+struct MqttScramVerifier {
+    username: String,
+    salt_b64: String,
+    iterations: Int,
+    stored_key_b64: String,
+    server_key_b64: String
+}
+fn mqtt_scram_clone_verifier(
+        v: &MqttScramVerifier) -> MqttScramVerifier {
+    return MqttScramVerifier {
+        username: v.username.slice(0, v.username.len()),
+        salt_b64: v.salt_b64.slice(0, v.salt_b64.len()),
+        iterations: v.iterations,
+        stored_key_b64: v.stored_key_b64.slice(
+            0, v.stored_key_b64.len()),
+        server_key_b64: v.server_key_b64.slice(
+            0, v.server_key_b64.len())
+    };
+}
+fn mqtt_scram_clone_verifiers(
+        verifiers: &List<MqttScramVerifier>)
+        -> List<MqttScramVerifier> {
+    var out: List<MqttScramVerifier> = [];
+    var i = 0;
+    while i < verifiers.len() {
+        out.push(mqtt_scram_clone_verifier(
+            &verifiers[i]));
+        i = i + 1;
+    }
+    return out;
+}
+fn mqtt_scram_bytes_to_string(
+        bytes: &List<Int>) -> String {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < bytes.len() {
+        pieces.push(byte_string(bytes[i] & 255));
+        i = i + 1;
+    }
+    var out = "";
+    i = 0;
+    while i < pieces.len() {
+        out += pieces[i];
+        i = i + 1;
+    }
+    return out;
+}
+fn mqtt_scram_b64(bytes: &List<Int>) -> String {
+    return match base64_encode_bytes(bytes) {
+        Some(text) => text,
+        None => ""
+    };
+}
+fn mqtt_scram_unb64(text: &String) -> List<Int> {
+    return match base64_decode_bytes(text) {
+        Some(bytes) => bytes,
+        None => []
+    };
+}
+// Build a verifier record from a password. `salt` is raw
+// bytes (use at least 16 random bytes in production);
+// iterations below 4096 are raised to 4096 (RFC 7677
+// minimum). An empty username/password or salt yields
+// a record with iterations 0, which the broker refuses.
+// Closure batch 16: username and password are
+// SASLprep-prepared (mqtt_saslprep); a preparation
+// failure also yields the refused record. ASCII is
+// unchanged, so existing records keep verifying.
+fn mqtt_scram_verifier(username: &String,
+                       password: &String,
+                       salt: &String,
+                       iterations: Int)
+        -> MqttScramVerifier {
+    var rounds = iterations;
+    if rounds < 4096 {
+        rounds = 4096;
+    }
+    let prepared_user = mqtt_saslprep(username);
+    let prepared_pass = mqtt_saslprep(password);
+    if username.len() == 0 || password.len() == 0
+            || salt.len() == 0
+            || !prepared_user.ok || !prepared_pass.ok
+            || prepared_user.text.len() == 0
+            || prepared_pass.text.len() == 0 {
+        return MqttScramVerifier {
+            username: username.slice(0, username.len()),
+            salt_b64: "", iterations: 0,
+            stored_key_b64: "", server_key_b64: ""
+        };
+    }
+    let salted = match hash_pbkdf2_sha256(
+            &prepared_pass.text, salt, rounds, 32) {
+        Some(bytes) => bytes,
+        None => []
+    };
+    let salted_text = mqtt_scram_bytes_to_string(&salted);
+    let client_key = hmac_sha256_digest(
+        &salted_text, &"Client Key");
+    let stored_key = sha256_digest(
+        &mqtt_scram_bytes_to_string(&client_key));
+    let server_key = hmac_sha256_digest(
+        &salted_text, &"Server Key");
+    return MqttScramVerifier {
+        username: prepared_user.text.slice(
+            0, prepared_user.text.len()),
+        salt_b64: base64_encode(salt),
+        iterations: rounds,
+        stored_key_b64: mqtt_scram_b64(&stored_key),
+        server_key_b64: mqtt_scram_b64(&server_key)
+    };
+}
+fn mqtt_scram_escape_username(name: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < name.len() {
+        let b = name.byte_at(i);
+        if b == 61 {
+            out += "=3D";
+        } else if b == 44 {
+            out += "=2C";
+        } else {
+            out += name.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn mqtt_scram_unescape_username(
+        name: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < name.len() {
+        if i + 2 < name.len()
+                && name.byte_at(i) == 61
+                && name.byte_at(i + 1) == 51
+                && name.byte_at(i + 2) == 68 {
+            out += "=";
+            i = i + 3;
+        } else if i + 2 < name.len()
+                && name.byte_at(i) == 61
+                && name.byte_at(i + 1) == 50
+                && name.byte_at(i + 2) == 67 {
+            out += ",";
+            i = i + 3;
+        } else {
+            out += name.slice(i, i + 1);
+            i = i + 1;
+        }
+    }
+    return out;
+}
+fn mqtt_scram_nonce_ok(nonce: &String) -> Bool {
+    if nonce.len() < 8 || nonce.len() > 128 {
+        return false;
+    }
+    var i = 0;
+    while i < nonce.len() {
+        let b = nonce.byte_at(i);
+        if b < 33 || b > 126 || b == 44 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Split "k=v,k=v" SCRAM attributes; values may contain
+// '=' (base64) but not ','. Returns parallel lists via
+// a struct; ok=false on a malformed attribute.
+struct MqttScramAttrs {
+    ok: Bool,
+    keys: List<String>,
+    values: List<String>
+}
+fn mqtt_scram_parse_attrs(text: &String)
+        -> MqttScramAttrs {
+    var out = MqttScramAttrs {
+        ok: true, keys: [], values: []
+    };
+    var start = 0;
+    var i = 0;
+    while i <= text.len() {
+        if i == text.len() || text.byte_at(i) == 44 {
+            let part = text.slice(start, i);
+            if part.len() < 2 || part.byte_at(1) != 61 {
+                out.ok = false;
+            } else {
+                out.keys.push(part.slice(0, 1));
+                out.values.push(part.slice(2, part.len()));
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn mqtt_scram_attr(attrs: &MqttScramAttrs,
+                   key: &String) -> String {
+    var i = 0;
+    while i < attrs.keys.len() {
+        if &attrs.keys[i] == key {
+            return attrs.values[i].slice(
+                0, attrs.values[i].len());
+        }
+        i = i + 1;
+    }
+    return "";
+}
+// Constant-time equality for proofs and keys.
+fn mqtt_scram_ct_equal(a: &List<Int>,
+                       b: &List<Int>) -> Bool {
+    var diff = a.len() ^ b.len();
+    var i = 0;
+    while i < a.len() && i < b.len() {
+        diff = diff | (a[i] ^ b[i]);
+        i = i + 1;
+    }
+    return diff == 0;
+}
+
+struct MqttScramServer {
+    ok: Bool,
+    error: String,
+    username: String,
+    client_first_bare: String,
+    server_first: String,
+    full_nonce: String,
+    stored_key_b64: String,
+    server_key_b64: String,
+    // Closure batch 16: the exact base64 `c=` value
+    // client-final must carry ("biws"/"eSws" without
+    // channel binding; base64(gs2 header + binding
+    // data) for SCRAM-SHA-256-PLUS).
+    expected_channel_binding: String
+}
+fn mqtt_scram_server_error(
+        message: &String) -> MqttScramServer {
+    return MqttScramServer {
+        ok: false,
+        error: message.slice(0, message.len()),
+        username: "", client_first_bare: "",
+        server_first: "", full_nonce: "",
+        stored_key_b64: "", server_key_b64: "",
+        expected_channel_binding: ""
+    };
+}
+fn mqtt_scram_empty_server() -> MqttScramServer {
+    return mqtt_scram_server_error(&"");
+}
+const MQTT_SCRAM_PLUS_METHOD: String =
+    "SCRAM-SHA-256-PLUS";
+// The base64 `c=` value for tls-server-end-point
+// channel binding (RFC 5929): base64 of the gs2
+// header followed by the binding data (the hash of
+// the server certificate, computed by the caller who
+// owns the certificate; the hash algorithm follows
+// the certificate signature algorithm, SHA-256 when
+// that is MD5/SHA-1).
+fn mqtt_scram_channel_binding_b64(
+        channel_binding_data: &String) -> String {
+    return base64_encode(
+        &("p=tls-server-end-point,,"
+            + channel_binding_data.slice(
+                0, channel_binding_data.len())));
+}
+fn mqtt_scram_is_method(method: &String) -> Bool {
+    return method == &MQTT_SCRAM_METHOD
+        || method == &MQTT_SCRAM_PLUS_METHOD;
+}
+// The (unescaped, SASLprep-prepared) username from a
+// client-first message with any gs2 header this
+// broker accepts; "" when malformed.
+fn mqtt_scram_client_first_username(
+        client_first: &String) -> String {
+    var bare = "";
+    let header = "p=tls-server-end-point,,";
+    if client_first.len() > header.len()
+            && client_first.slice(
+                0, header.len()) == header {
+        bare = client_first.slice(
+            header.len(), client_first.len());
+    } else if client_first.len() >= 3
+            && (client_first.slice(0, 3) == "n,,"
+                || client_first.slice(0, 3) == "y,,") {
+        bare = client_first.slice(
+            3, client_first.len());
+    } else {
+        return "";
+    }
+    let attrs = mqtt_scram_parse_attrs(&bare);
+    if !attrs.ok {
+        return "";
+    }
+    return mqtt_scram_unescape_username(
+        &mqtt_scram_attr(&attrs, &"n"));
+}
+// Server step 1: parse client-first, produce
+// server-first. `server_nonce` is appended to the
+// client nonce (the broker passes fresh OS randomness,
+// base64; tests may pass a fixed value).
+fn mqtt_scram_server_first(
+        verifier: &MqttScramVerifier,
+        client_first: &String,
+        server_nonce: &String) -> MqttScramServer {
+    return mqtt_scram_server_first_cb(
+        verifier, client_first, server_nonce, &"");
+}
+// Closure batch 16: SCRAM-SHA-256-PLUS server step 1.
+// A non-empty `channel_binding_data` requires the
+// gs2 header "p=tls-server-end-point,," and pins the
+// exact `c=` value client-final must present; empty
+// keeps the plain n,,/y,, behaviour above.
+fn mqtt_scram_server_first_cb(
+        verifier: &MqttScramVerifier,
+        client_first: &String,
+        server_nonce: &String,
+        channel_binding_data: &String)
+        -> MqttScramServer {
+    var bare = "";
+    var expected_cb = "biws";
+    if channel_binding_data.len() > 0 {
+        let header = "p=tls-server-end-point,,";
+        if client_first.len() > header.len()
+                && client_first.slice(
+                    0, header.len()) == header {
+            bare = client_first.slice(
+                header.len(), client_first.len());
+            expected_cb =
+                mqtt_scram_channel_binding_b64(
+                    channel_binding_data);
+        } else {
+            return mqtt_scram_server_error(
+                &"SCRAM-PLUS client-first must start with p=tls-server-end-point,,");
+        }
+    } else if client_first.len() >= 3
+            && (client_first.slice(0, 3) == "n,,"
+                || client_first.slice(0, 3) == "y,,") {
+        bare = client_first.slice(3, client_first.len());
+        if client_first.slice(0, 3) == "y,," {
+            expected_cb = "eSws";
+        }
+    } else {
+        return mqtt_scram_server_error(
+            &"SCRAM client-first must start with n,, or y,, (channel binding not offered)");
+    }
+    let attrs = mqtt_scram_parse_attrs(&bare);
+    if !attrs.ok {
+        return mqtt_scram_server_error(
+            &"malformed SCRAM client-first");
+    }
+    let username = mqtt_scram_unescape_username(
+        &mqtt_scram_attr(&attrs, &"n"));
+    let client_nonce = mqtt_scram_attr(&attrs, &"r");
+    if username.len() == 0
+            || !mqtt_scram_nonce_ok(&client_nonce)
+            || !mqtt_scram_nonce_ok(server_nonce) {
+        return mqtt_scram_server_error(
+            &"SCRAM client-first needs a username and a valid nonce");
+    }
+    if verifier.iterations < 4096
+            || verifier.salt_b64.len() == 0
+            || verifier.stored_key_b64.len() == 0
+            || verifier.server_key_b64.len() == 0 {
+        return mqtt_scram_server_error(
+            &"SCRAM verifier record is invalid");
+    }
+    let full_nonce = client_nonce
+        + server_nonce.slice(0, server_nonce.len());
+    let server_first = "r=" + full_nonce
+        + ",s=" + verifier.salt_b64.slice(
+            0, verifier.salt_b64.len())
+        + ",i=" + to_string(verifier.iterations);
+    return MqttScramServer {
+        ok: true, error: "",
+        username: username,
+        client_first_bare: bare,
+        server_first: server_first,
+        full_nonce: full_nonce,
+        stored_key_b64: verifier.stored_key_b64.slice(
+            0, verifier.stored_key_b64.len()),
+        server_key_b64: verifier.server_key_b64.slice(
+            0, verifier.server_key_b64.len()),
+        expected_channel_binding: expected_cb
+    };
+}
+struct MqttScramResult {
+    ok: Bool,
+    error: String,
+    data: String
+}
+// Server step 2: verify client-final proof, produce
+// server-final ("v=...").
+fn mqtt_scram_server_final(
+        server: &MqttScramServer,
+        client_final: &String) -> MqttScramResult {
+    if !server.ok {
+        return MqttScramResult {
+            ok: false,
+            error: server.error.slice(
+                0, server.error.len()),
+            data: ""
+        };
+    }
+    // client-final-without-proof is everything before
+    // the final ",p=" attribute.
+    var proof_at = 0 - 1;
+    var i = 0;
+    while i + 2 < client_final.len() {
+        if client_final.byte_at(i) == 44
+                && client_final.byte_at(i + 1) == 112
+                && client_final.byte_at(i + 2) == 61 {
+            proof_at = i;
+        }
+        i = i + 1;
+    }
+    if proof_at < 0 {
+        return MqttScramResult {
+            ok: false,
+            error: "SCRAM client-final has no proof",
+            data: ""
+        };
+    }
+    let without_proof = client_final.slice(0, proof_at);
+    let proof_b64 = client_final.slice(
+        proof_at + 3, client_final.len());
+    let attrs = mqtt_scram_parse_attrs(&without_proof);
+    if !attrs.ok {
+        return MqttScramResult {
+            ok: false,
+            error: "malformed SCRAM client-final",
+            data: ""
+        };
+    }
+    let channel_binding = mqtt_scram_attr(&attrs, &"c");
+    // Exact match against the gs2 header this
+    // connection started with (batch 16: for PLUS
+    // that pins the tls-server-end-point data; a
+    // downgrade to biws/eSws is refused).
+    if server.expected_channel_binding.len() > 0
+            && channel_binding
+                != server.expected_channel_binding {
+        return MqttScramResult {
+            ok: false,
+            error: "SCRAM channel binding mismatch",
+            data: ""
+        };
+    }
+    if server.expected_channel_binding.len() == 0
+            && channel_binding != "biws"
+            && channel_binding != "eSws" {
+        return MqttScramResult {
+            ok: false,
+            error: "SCRAM channel binding mismatch",
+            data: ""
+        };
+    }
+    if mqtt_scram_attr(&attrs, &"r")
+            != server.full_nonce {
+        return MqttScramResult {
+            ok: false,
+            error: "SCRAM nonce mismatch",
+            data: ""
+        };
+    }
+    let auth_message = server.client_first_bare.slice(
+            0, server.client_first_bare.len())
+        + "," + server.server_first.slice(
+            0, server.server_first.len())
+        + "," + without_proof;
+    let stored_key = mqtt_scram_unb64(
+        &server.stored_key_b64);
+    let client_signature = hmac_sha256_digest(
+        &mqtt_scram_bytes_to_string(&stored_key),
+        &auth_message);
+    let proof = mqtt_scram_unb64(&proof_b64);
+    if proof.len() != 32 || stored_key.len() != 32 {
+        return MqttScramResult {
+            ok: false,
+            error: "SCRAM proof has the wrong length",
+            data: ""
+        };
+    }
+    var client_key: List<Int> = [];
+    i = 0;
+    while i < 32 {
+        client_key.push(proof[i]
+            ^ client_signature[i]);
+        i = i + 1;
+    }
+    let recovered_stored = sha256_digest(
+        &mqtt_scram_bytes_to_string(&client_key));
+    if !mqtt_scram_ct_equal(&recovered_stored,
+            &stored_key) {
+        return MqttScramResult {
+            ok: false,
+            error: "SCRAM proof verification failed",
+            data: ""
+        };
+    }
+    let server_key = mqtt_scram_unb64(
+        &server.server_key_b64);
+    let server_signature = hmac_sha256_digest(
+        &mqtt_scram_bytes_to_string(&server_key),
+        &auth_message);
+    return MqttScramResult {
+        ok: true, error: "",
+        data: "v=" + mqtt_scram_b64(&server_signature)
+    };
+}
+// Client step 1: client-first message for CONNECT
+// Authentication Data. The bare form (without gs2
+// header) is needed again for client-final.
+fn mqtt_scram_client_first_bare(
+        username: &String,
+        client_nonce: &String) -> String {
+    // Closure batch 16: the username on the wire is
+    // SASLprep-prepared, matching the verifier
+    // record. A preparation failure sends the raw
+    // name, which then simply does not match any
+    // verifier (the exchange fails like an unknown
+    // user, never silently as a different account).
+    let prepared = mqtt_saslprep(username);
+    let wire_name = if prepared.ok {
+        prepared.text.slice(0, prepared.text.len())
+    } else {
+        username.slice(0, username.len())
+    };
+    return "n=" + mqtt_scram_escape_username(&wire_name)
+        + ",r=" + client_nonce.slice(
+            0, client_nonce.len());
+}
+fn mqtt_scram_client_first(username: &String,
+                           client_nonce: &String)
+        -> String {
+    return "n,," + mqtt_scram_client_first_bare(
+        username, client_nonce);
+}
+// Closure batch 16: SCRAM-SHA-256-PLUS client-first
+// (tls-server-end-point channel binding; the binding
+// data itself is presented in client-final via
+// mqtt_scram_client_final_cb).
+fn mqtt_scram_client_first_plus(username: &String,
+                                client_nonce: &String)
+        -> String {
+    return "p=tls-server-end-point,,"
+        + mqtt_scram_client_first_bare(
+            username, client_nonce);
+}
+struct MqttScramClientResult {
+    ok: Bool,
+    error: String,
+    client_final: String,
+    expected_server_final: String
+}
+// Client step 2: answer server-first with client-final;
+// also computes the expected server-final so the
+// caller can verify the broker in CONNACK/AUTH.
+fn mqtt_scram_client_final(
+        password: &String,
+        client_first_bare: &String,
+        server_first: &String)
+        -> MqttScramClientResult {
+    return mqtt_scram_client_final_cb(
+        password, client_first_bare, server_first,
+        &"");
+}
+// Closure batch 16: client-final with
+// tls-server-end-point channel binding data (raw
+// bytes, the server-certificate hash). Empty data
+// is the plain exchange (c=biws).
+fn mqtt_scram_client_final_cb(
+        password: &String,
+        client_first_bare: &String,
+        server_first: &String,
+        channel_binding_data: &String)
+        -> MqttScramClientResult {
+    let attrs = mqtt_scram_parse_attrs(server_first);
+    if !attrs.ok {
+        return MqttScramClientResult {
+            ok: false,
+            error: "malformed SCRAM server-first",
+            client_final: "", expected_server_final: ""
+        };
+    }
+    let full_nonce = mqtt_scram_attr(&attrs, &"r");
+    let salt_b64 = mqtt_scram_attr(&attrs, &"s");
+    let iterations_text = mqtt_scram_attr(&attrs, &"i");
+    var iterations = 0;
+    var i = 0;
+    while i < iterations_text.len() {
+        let b = iterations_text.byte_at(i);
+        if b < 48 || b > 57 {
+            iterations = 0 - 1;
+            i = iterations_text.len();
+        } else {
+            iterations = iterations * 10 + (b - 48);
+            i = i + 1;
+        }
+    }
+    let salt = mqtt_scram_unb64(&salt_b64);
+    if !mqtt_scram_nonce_ok(&full_nonce)
+            || salt.len() == 0 || iterations < 4096
+            || iterations > 10000000 {
+        return MqttScramClientResult {
+            ok: false,
+            error: "SCRAM server-first has an invalid nonce, salt or iteration count",
+            client_final: "", expected_server_final: ""
+        };
+    }
+    // Closure batch 16: SASLprep the password, as
+    // the verifier record was built from the
+    // prepared form. Preparation failure is an
+    // error here, not a silent raw-password proof.
+    let prepared_pass = mqtt_saslprep(password);
+    if !prepared_pass.ok
+            || prepared_pass.text.len() == 0 {
+        return MqttScramClientResult {
+            ok: false,
+            error: prepared_pass.error.slice(
+                0, prepared_pass.error.len()),
+            client_final: "", expected_server_final: ""
+        };
+    }
+    let salted = match hash_pbkdf2_sha256(
+            &prepared_pass.text,
+            &mqtt_scram_bytes_to_string(&salt),
+            iterations, 32) {
+        Some(bytes) => bytes,
+        None => []
+    };
+    let salted_text = mqtt_scram_bytes_to_string(&salted);
+    let client_key = hmac_sha256_digest(
+        &salted_text, &"Client Key");
+    let stored_key = sha256_digest(
+        &mqtt_scram_bytes_to_string(&client_key));
+    let cb_b64 = if channel_binding_data.len() > 0 {
+        mqtt_scram_channel_binding_b64(
+            channel_binding_data)
+    } else {
+        "biws".slice(0, 4)
+    };
+    let without_proof = "c=" + cb_b64
+        + ",r=" + full_nonce;
+    let auth_message = client_first_bare.slice(
+            0, client_first_bare.len())
+        + "," + server_first.slice(
+            0, server_first.len())
+        + "," + without_proof;
+    let client_signature = hmac_sha256_digest(
+        &mqtt_scram_bytes_to_string(&stored_key),
+        &auth_message);
+    var proof: List<Int> = [];
+    i = 0;
+    while i < 32 {
+        proof.push(client_key[i]
+            ^ client_signature[i]);
+        i = i + 1;
+    }
+    let server_key = hmac_sha256_digest(
+        &salted_text, &"Server Key");
+    let server_signature = hmac_sha256_digest(
+        &mqtt_scram_bytes_to_string(&server_key),
+        &auth_message);
+    return MqttScramClientResult {
+        ok: true, error: "",
+        client_final: without_proof + ",p="
+            + mqtt_scram_b64(&proof),
+        expected_server_final: "v="
+            + mqtt_scram_b64(&server_signature)
+    };
+}
+// Verify the broker's server-final against the value
+// computed in mqtt_scram_client_final.
+fn mqtt_scram_client_verify(
+        expected_server_final: &String,
+        server_final: &String) -> Bool {
+    if expected_server_final.len() == 0
+            || expected_server_final.len()
+                != server_final.len() {
+        return false;
+    }
+    var diff = 0;
+    var i = 0;
+    while i < server_final.len() {
+        diff = diff | (expected_server_final.byte_at(i)
+            ^ server_final.byte_at(i));
+        i = i + 1;
+    }
+    return diff == 0;
+}
+// Deterministic fake verifier for an unknown username,
+// so the exchange does not enumerate accounts.
+fn mqtt_scram_fake_verifier(
+        username: &String) -> MqttScramVerifier {
+    let digest = sha256_digest(
+        &("yev-scram-fake-salt:" + username.slice(
+            0, username.len())));
+    var salt: List<Int> = [];
+    var i = 0;
+    while i < 16 {
+        salt.push(digest[i]);
+        i = i + 1;
+    }
+    return MqttScramVerifier {
+        username: username.slice(0, username.len()),
+        salt_b64: mqtt_scram_b64(&salt),
+        iterations: 4096,
+        stored_key_b64: mqtt_scram_b64(&digest),
+        server_key_b64: mqtt_scram_b64(&digest)
+    };
+}
+fn mqtt_broker_scram_verifier_for(
+        config: &MqttBrokerConfig,
+        username: &String) -> MqttScramVerifier {
+    var i = 0;
+    while i < config.scram_verifiers.len() {
+        if &config.scram_verifiers[i].username
+                == username {
+            return mqtt_scram_clone_verifier(
+                &config.scram_verifiers[i]);
+        }
+        i = i + 1;
+    }
+    return mqtt_scram_fake_verifier(username);
+}
+// Fresh server nonce from OS randomness, base64.
+// "" when randomness is unavailable (fail closed).
+fn mqtt_scram_server_nonce() -> String {
+    let raw = os_random(18);
+    if raw.len() != 18 {
+        return "";
+    }
+    return base64_encode(&raw);
 }
 
 struct MqttBrokerSubscription {
@@ -313,6 +1309,14 @@ struct MqttBrokerClient {
     auth_pending: Bool,
     // Enhanced-auth method selected in CONNECT ("" = none).
     auth_method: String,
+    // Closure batch 15: SCRAM exchange in flight (server
+    // state between server-first and client-final), the
+    // server-final data for CONNACK / re-auth AUTH, and
+    // whether a re-authentication exchange is in flight
+    // on an established connection.
+    auth_scram: MqttScramServer,
+    auth_final_data: String,
+    auth_reauth_pending: Bool,
     version: Int,
     client_id: String,
     clean_start: Bool,
@@ -379,6 +1383,8 @@ fn mqtt_broker_new_client(gen: Int, fd: Int, is_tls: Bool,
         gen: gen, fd: fd, is_tls: is_tls, tls_out: tls_out,
         established: false,
         auth_pending: false, auth_method: "",
+        auth_scram: mqtt_scram_empty_server(),
+        auth_final_data: "", auth_reauth_pending: false,
         version: 0, client_id: "",
         clean_start: true, session_expiry: 0, keep_alive: 0,
         last_seen_ms: time_ms(), buffer: "", username: "",
@@ -1223,6 +2229,18 @@ fn mqtt_broker_establish(state: &mut MqttBrokerState,
             props.session_expiry =
                 state.clients[idx].session_expiry;
         }
+        if state.clients[idx].auth_final_data.len() > 0 {
+            // SCRAM server-final verifier (closure
+            // batch 15) rides in CONNACK.
+            props.auth_method = state.clients[idx]
+                .auth_method.slice(0, state.clients[idx]
+                    .auth_method.len());
+            props.auth_data = state.clients[idx]
+                .auth_final_data.slice(0, state.clients[idx]
+                    .auth_final_data.len());
+            props.has_auth_data = true;
+            state.clients[idx].auth_final_data = "";
+        }
         if state.clients[idx].request_response_info == 1
             && state.config.response_information.len() > 0 {
             props.response_information =
@@ -1490,7 +2508,9 @@ fn mqtt_broker_handle_connect(state: &mut MqttBrokerState,
     if state.config.username.len() > 0 {
         if &options.username != &state.config.username
             || !options.has_password
-            || &options.password != &state.config.password {
+            || !hash_constant_time_equal(
+                &options.password,
+                &state.config.password) {
             mqtt_broker_refuse_connect(state, idx, level,
                 MQTT5_REASON_BAD_USERNAME_OR_PASSWORD);
             return;
@@ -1515,6 +2535,68 @@ fn mqtt_broker_handle_connect(state: &mut MqttBrokerState,
         var props = mqtt5_properties();
         props.auth_method = offered[selected].method.slice(
             0, offered[selected].method.len());
+        if mqtt_scram_is_method(
+                &offered[selected].method)
+                && state.config.scram_verifiers.len() > 0 {
+            // SCRAM: CONNECT Authentication Data is
+            // client-first; answer with server-first.
+            if !options.has_auth_data {
+                mqtt_broker_refuse_connect(state, idx, 5,
+                    MQTT5_REASON_NOT_AUTHORIZED);
+                return;
+            }
+            // Downgrade guard: y,, claims the client
+            // supports channel binding but the server
+            // does not offer PLUS; when PLUS is on
+            // offer that claim is false, refuse it.
+            if offered[selected].method
+                    == MQTT_SCRAM_METHOD
+                    && state.config
+                        .scram_channel_binding_data
+                        .len() > 0
+                    && options.auth_data.len() >= 3
+                    && options.auth_data.slice(0, 3)
+                        == "y,," {
+                mqtt_broker_refuse_connect(state, idx, 5,
+                    MQTT5_REASON_NOT_AUTHORIZED);
+                return;
+            }
+            let username =
+                mqtt_scram_client_first_username(
+                    &options.auth_data);
+            let verifier = mqtt_broker_scram_verifier_for(
+                &state.config, &username);
+            let server_nonce = mqtt_scram_server_nonce();
+            if server_nonce.len() == 0 {
+                mqtt_broker_refuse_connect(state, idx, 5,
+                    MQTT5_REASON_SERVER_UNAVAILABLE);
+                return;
+            }
+            let scram = mqtt_scram_server_first_cb(
+                &verifier, &options.auth_data,
+                &server_nonce,
+                if offered[selected].method
+                        == MQTT_SCRAM_PLUS_METHOD {
+                    &state.config
+                        .scram_channel_binding_data
+                } else {
+                    &""
+                });
+            if !scram.ok {
+                mqtt_broker_refuse_connect(state, idx, 5,
+                    MQTT5_REASON_NOT_AUTHORIZED);
+                return;
+            }
+            state.clients[idx].auth_scram = scram;
+            props.auth_data = state.clients[idx]
+                .auth_scram.server_first.slice(0,
+                    state.clients[idx].auth_scram
+                        .server_first.len());
+            props.has_auth_data = true;
+            mqtt_broker_send(state, idx,
+                &mqtt5_auth_packet(24, &props));
+            return;
+        }
         props.auth_data = offered[selected].challenge
             .slice(0, offered[selected].challenge.len());
         props.has_auth_data = true;
@@ -2139,9 +3221,37 @@ fn mqtt_broker_handle_auth(state: &mut MqttBrokerState,
                 MQTT5_REASON_BAD_AUTH_METHOD);
             return;
         }
+        if mqtt_scram_is_method(
+                &state.clients[idx].auth_method)
+                && state.config.scram_verifiers.len() > 0 {
+            if !auth.properties.has_auth_data {
+                mqtt_broker_refuse_connect(state, idx, 5,
+                    MQTT5_REASON_NOT_AUTHORIZED);
+                return;
+            }
+            let result = mqtt_scram_server_final(
+                &state.clients[idx].auth_scram,
+                &auth.properties.auth_data);
+            if !result.ok {
+                mqtt_broker_refuse_connect(state, idx, 5,
+                    MQTT5_REASON_NOT_AUTHORIZED);
+                return;
+            }
+            state.clients[idx].username = state
+                .clients[idx].auth_scram.username.slice(0,
+                    state.clients[idx].auth_scram
+                        .username.len());
+            state.clients[idx].auth_final_data =
+                result.data.slice(0, result.data.len());
+            state.clients[idx].auth_scram =
+                mqtt_scram_empty_server();
+            mqtt_broker_establish(state, gen);
+            return;
+        }
         if !auth.properties.has_auth_data
-            || &auth.properties.auth_data
-                != &offered[selected].expected_data {
+            || !hash_constant_time_equal(
+                &auth.properties.auth_data,
+                &offered[selected].expected_data) {
             mqtt_broker_refuse_connect(state, idx, 5,
                 MQTT5_REASON_NOT_AUTHORIZED);
             return;
@@ -2151,6 +3261,40 @@ fn mqtt_broker_handle_auth(state: &mut MqttBrokerState,
     }
     if !state.clients[idx].established {
         mqtt_broker_teardown(state, idx, 0);
+        return;
+    }
+    // SCRAM re-authentication, second step: AUTH 0x18
+    // carrying client-final answers the server-first
+    // sent for the AUTH 0x19 client-first below.
+    if state.clients[idx].auth_reauth_pending {
+        if auth.reason != 24
+                || &auth.properties.auth_method
+                    != &state.clients[idx].auth_method
+                || !auth.properties.has_auth_data {
+            mqtt_broker_disconnect_client(state, idx,
+                MQTT5_REASON_BAD_AUTH_METHOD, 1);
+            return;
+        }
+        let result = mqtt_scram_server_final(
+            &state.clients[idx].auth_scram,
+            &auth.properties.auth_data);
+        state.clients[idx].auth_reauth_pending = false;
+        state.clients[idx].auth_scram =
+            mqtt_scram_empty_server();
+        if !result.ok {
+            mqtt_broker_disconnect_client(state, idx,
+                MQTT5_REASON_NOT_AUTHORIZED, 1);
+            return;
+        }
+        var props = mqtt5_properties();
+        props.auth_method = state.clients[idx]
+            .auth_method.slice(0, state.clients[idx]
+                .auth_method.len());
+        props.auth_data = result.data.slice(
+            0, result.data.len());
+        props.has_auth_data = true;
+        mqtt_broker_send(state, idx,
+            &mqtt5_auth_packet(0, &props));
         return;
     }
     // Re-authentication.
@@ -2176,9 +3320,73 @@ fn mqtt_broker_handle_auth(state: &mut MqttBrokerState,
             MQTT5_REASON_BAD_AUTH_METHOD, 1);
         return;
     }
+    if mqtt_scram_is_method(&offered[selected].method)
+            && state.config.scram_verifiers.len() > 0 {
+        // SCRAM re-authentication, first step: AUTH
+        // 0x19 carries client-first; answer server-first
+        // in AUTH 0x18 and await client-final.
+        if !auth.properties.has_auth_data {
+            mqtt_broker_disconnect_client(state, idx,
+                MQTT5_REASON_NOT_AUTHORIZED, 1);
+            return;
+        }
+        if offered[selected].method
+                == MQTT_SCRAM_METHOD
+                && state.config
+                    .scram_channel_binding_data.len() > 0
+                && auth.properties.auth_data.len() >= 3
+                && auth.properties.auth_data.slice(0, 3)
+                    == "y,," {
+            mqtt_broker_disconnect_client(state, idx,
+                MQTT5_REASON_NOT_AUTHORIZED, 1);
+            return;
+        }
+        let username =
+            mqtt_scram_client_first_username(
+                &auth.properties.auth_data);
+        let verifier = mqtt_broker_scram_verifier_for(
+            &state.config, &username);
+        let server_nonce = mqtt_scram_server_nonce();
+        if server_nonce.len() == 0 {
+            mqtt_broker_disconnect_client(state, idx,
+                MQTT5_REASON_SERVER_UNAVAILABLE, 1);
+            return;
+        }
+        let scram = mqtt_scram_server_first_cb(
+            &verifier, &auth.properties.auth_data,
+            &server_nonce,
+            if offered[selected].method
+                    == MQTT_SCRAM_PLUS_METHOD {
+                &state.config.scram_channel_binding_data
+            } else {
+                &""
+            });
+        if !scram.ok {
+            mqtt_broker_disconnect_client(state, idx,
+                MQTT5_REASON_NOT_AUTHORIZED, 1);
+            return;
+        }
+        state.clients[idx].auth_method =
+            offered[selected].method.slice(
+                0, offered[selected].method.len());
+        state.clients[idx].auth_scram = scram;
+        state.clients[idx].auth_reauth_pending = true;
+        var props = mqtt5_properties();
+        props.auth_method = offered[selected].method
+            .slice(0, offered[selected].method.len());
+        props.auth_data = state.clients[idx]
+            .auth_scram.server_first.slice(0,
+                state.clients[idx].auth_scram
+                    .server_first.len());
+        props.has_auth_data = true;
+        mqtt_broker_send(state, idx,
+            &mqtt5_auth_packet(24, &props));
+        return;
+    }
     if !auth.properties.has_auth_data
-        || &auth.properties.auth_data
-            != &offered[selected].expected_data {
+        || !hash_constant_time_equal(
+            &auth.properties.auth_data,
+            &offered[selected].expected_data) {
         mqtt_broker_disconnect_client(state, idx,
             MQTT5_REASON_NOT_AUTHORIZED, 1);
         return;
@@ -3383,7 +4591,31 @@ struct MqttBridgeConfig {
     remote_tls_ca_pem: String,
     remote_tls_server_name: String,
     remote_tls_client_cert_pem: String,
-    remote_tls_client_key_pem: String
+    remote_tls_client_key_pem: String,
+    // Closure batch 15: per-side enhanced authentication.
+    // A non-empty method is selected in CONNECT on that
+    // side; auth_data rides in CONNECT and
+    // auth_challenge_response answers the AUTH challenge
+    // (static methods). For "SCRAM-SHA-256" the side's
+    // username/password run the SCRAM exchange instead
+    // (fresh client nonce per attempt; auth_data and
+    // auth_challenge_response must stay empty).
+    local_auth_method: String,
+    local_auth_data: String,
+    local_auth_challenge_response: String,
+    remote_auth_method: String,
+    remote_auth_data: String,
+    remote_auth_challenge_response: String,
+    // Closure batch 17: per-side SCRAM-SHA-256-PLUS
+    // channel-binding data (raw tls-server-end-point
+    // hash bytes of that side's server certificate,
+    // computed by the operator who owns the
+    // certificate, exactly as the broker side takes
+    // it). Required non-empty when that side's auth
+    // method is SCRAM-SHA-256-PLUS, refused otherwise,
+    // and PLUS itself requires that side's TLS.
+    local_scram_channel_binding_data: String,
+    remote_scram_channel_binding_data: String
 }
 fn mqtt_bridge_config(id: &String,
                       local_host: &String, local_port: Int,
@@ -3411,7 +4643,13 @@ fn mqtt_bridge_config(id: &String,
         local_tls_client_key_pem: "",
         remote_tls_ca_pem: "", remote_tls_server_name: "",
         remote_tls_client_cert_pem: "",
-        remote_tls_client_key_pem: ""
+        remote_tls_client_key_pem: "",
+        local_auth_method: "", local_auth_data: "",
+        local_auth_challenge_response: "",
+        remote_auth_method: "", remote_auth_data: "",
+        remote_auth_challenge_response: "",
+        local_scram_channel_binding_data: "",
+        remote_scram_channel_binding_data: ""
     };
 }
 fn mqtt_bridge_clone_config(config: &MqttBridgeConfig)
@@ -3476,7 +4714,29 @@ fn mqtt_bridge_clone_config(config: &MqttBridgeConfig)
                 0, config.remote_tls_client_cert_pem.len()),
         remote_tls_client_key_pem: config
             .remote_tls_client_key_pem.slice(
-                0, config.remote_tls_client_key_pem.len())
+                0, config.remote_tls_client_key_pem.len()),
+        local_auth_method: config.local_auth_method
+            .slice(0, config.local_auth_method.len()),
+        local_auth_data: config.local_auth_data
+            .slice(0, config.local_auth_data.len()),
+        local_auth_challenge_response: config
+            .local_auth_challenge_response.slice(0,
+                config.local_auth_challenge_response.len()),
+        remote_auth_method: config.remote_auth_method
+            .slice(0, config.remote_auth_method.len()),
+        remote_auth_data: config.remote_auth_data
+            .slice(0, config.remote_auth_data.len()),
+        remote_auth_challenge_response: config
+            .remote_auth_challenge_response.slice(0,
+                config.remote_auth_challenge_response.len()),
+        local_scram_channel_binding_data: config
+            .local_scram_channel_binding_data.slice(0,
+                config.local_scram_channel_binding_data
+                    .len()),
+        remote_scram_channel_binding_data: config
+            .remote_scram_channel_binding_data.slice(0,
+                config.remote_scram_channel_binding_data
+                    .len())
     };
 }
 // Credentials one bridge side will present: its own pair
@@ -3516,6 +4776,54 @@ fn mqtt_bridge_side_is_tls(config: &MqttBridgeConfig,
         return config.remote_tls_ca_pem.len() > 0;
     }
     return config.local_tls_ca_pem.len() > 0;
+}
+// Enhanced-auth method one bridge side selects (""
+// = none). Direction IN is the remote side, as with
+// credentials above.
+fn mqtt_bridge_side_auth_method(
+        config: &MqttBridgeConfig,
+        direction: Int) -> String {
+    if direction == MQTT_BRIDGE_IN {
+        return config.remote_auth_method.slice(
+            0, config.remote_auth_method.len());
+    }
+    return config.local_auth_method.slice(
+        0, config.local_auth_method.len());
+}
+fn mqtt_bridge_side_auth_data(
+        config: &MqttBridgeConfig,
+        direction: Int) -> String {
+    if direction == MQTT_BRIDGE_IN {
+        return config.remote_auth_data.slice(
+            0, config.remote_auth_data.len());
+    }
+    return config.local_auth_data.slice(
+        0, config.local_auth_data.len());
+}
+fn mqtt_bridge_side_auth_response(
+        config: &MqttBridgeConfig,
+        direction: Int) -> String {
+    if direction == MQTT_BRIDGE_IN {
+        return config.remote_auth_challenge_response
+            .slice(0, config
+                .remote_auth_challenge_response.len());
+    }
+    return config.local_auth_challenge_response.slice(
+        0, config.local_auth_challenge_response.len());
+}
+// Channel-binding data one bridge side presents for
+// SCRAM-SHA-256-PLUS ("" = none configured).
+fn mqtt_bridge_side_channel_binding(
+        config: &MqttBridgeConfig,
+        direction: Int) -> String {
+    if direction == MQTT_BRIDGE_IN {
+        return config.remote_scram_channel_binding_data
+            .slice(0, config
+                .remote_scram_channel_binding_data.len());
+    }
+    return config.local_scram_channel_binding_data
+        .slice(0, config
+            .local_scram_channel_binding_data.len());
 }
 fn mqtt_bridge_normalize_prefix(prefix: &String) -> String {
     var end = prefix.len();
@@ -3569,6 +4877,69 @@ fn mqtt_bridge_validate(config: &MqttBridgeConfig)
                 || config.remote_tls_client_cert_pem
                     .len() > 0) {
         return "bridge remote TLS settings need a CA bundle";
+    }
+    // Half-configured enhanced auth fails closed too:
+    // data/response without a method, and SCRAM without
+    // that side's username/password (or with static
+    // data, which SCRAM computes itself).
+    if (config.local_auth_data.len() > 0
+            || config.local_auth_challenge_response
+                .len() > 0)
+            && config.local_auth_method.len() == 0 {
+        return "bridge local auth data needs an auth method";
+    }
+    if (config.remote_auth_data.len() > 0
+            || config.remote_auth_challenge_response
+                .len() > 0)
+            && config.remote_auth_method.len() == 0 {
+        return "bridge remote auth data needs an auth method";
+    }
+    if mqtt_scram_is_method(&config.local_auth_method)
+            && (mqtt_bridge_side_username(config,
+                    MQTT_BRIDGE_OUT).len() == 0
+                || mqtt_bridge_side_password(config,
+                    MQTT_BRIDGE_OUT).len() == 0
+                || config.local_auth_data.len() > 0
+                || config.local_auth_challenge_response
+                    .len() > 0) {
+        return "bridge local SCRAM needs username/password and no static auth data";
+    }
+    if mqtt_scram_is_method(&config.remote_auth_method)
+            && (mqtt_bridge_side_username(config,
+                    MQTT_BRIDGE_IN).len() == 0
+                || mqtt_bridge_side_password(config,
+                    MQTT_BRIDGE_IN).len() == 0
+                || config.remote_auth_data.len() > 0
+                || config.remote_auth_challenge_response
+                    .len() > 0) {
+        return "bridge remote SCRAM needs username/password and no static auth data";
+    }
+    // Closure batch 17: SCRAM-SHA-256-PLUS on a bridge
+    // side needs that side's TLS and channel-binding
+    // data; binding data without PLUS is refused so a
+    // half-configured side never silently downgrades
+    // to plain SCRAM.
+    if config.local_auth_method
+            == MQTT_SCRAM_PLUS_METHOD
+            && config.local_tls_ca_pem.len() == 0 {
+        return "bridge local SCRAM-PLUS needs TLS on that side";
+    }
+    if config.remote_auth_method
+            == MQTT_SCRAM_PLUS_METHOD
+            && config.remote_tls_ca_pem.len() == 0 {
+        return "bridge remote SCRAM-PLUS needs TLS on that side";
+    }
+    if (config.local_auth_method
+                == MQTT_SCRAM_PLUS_METHOD)
+            != (config.local_scram_channel_binding_data
+                .len() > 0) {
+        return "bridge local SCRAM-PLUS needs channel binding data";
+    }
+    if (config.remote_auth_method
+                == MQTT_SCRAM_PLUS_METHOD)
+            != (config.remote_scram_channel_binding_data
+                .len() > 0) {
+        return "bridge remote SCRAM-PLUS needs channel binding data";
     }
     if config.rules.len() == 0 {
         return "bridge has no rules";
@@ -3917,8 +5288,47 @@ struct MqttBridgeConn {
 fn mqtt_bridge_connect_once(config: &MqttBridgeConfig,
                             direction: Int,
                             host: &String, port: Int,
-                            options: &Mqtt5ConnectOptions)
+                            options_in: &Mqtt5ConnectOptions)
         -> Mqtt5ConnectResult {
+    var options_owned = mqtt5_clone_connect_options(
+        options_in);
+    // SCRAM side: fresh client nonce per attempt,
+    // client-first in CONNECT, client-final computed by
+    // the auth callback from the side password.
+    var scram_password = "";
+    var scram_bare = "";
+    let scram = mqtt_scram_is_method(
+        &options_owned.auth_method);
+    let scram_plus = options_owned.auth_method
+        == MQTT_SCRAM_PLUS_METHOD;
+    var scram_binding = "";
+    if scram {
+        let nonce = mqtt_scram_server_nonce();
+        if nonce.len() == 0 {
+            return Mqtt5ConnectResult {
+                ok: false,
+                error: "OS randomness unavailable for SCRAM client nonce",
+                reason: 0 - 1, conn: mqtt5_dead_conn()
+            };
+        }
+        scram_bare = mqtt_scram_client_first_bare(
+            &options_owned.username, &nonce);
+        if scram_plus {
+            scram_binding =
+                mqtt_bridge_side_channel_binding(
+                    config, direction);
+            options_owned.auth_data =
+                "p=tls-server-end-point,,"
+                + scram_bare;
+        } else {
+            options_owned.auth_data =
+                "n,," + scram_bare;
+        }
+        options_owned.has_auth_data = true;
+        scram_password = options_owned.password.slice(
+            0, options_owned.password.len());
+    }
+    let options = &options_owned;
     if mqtt_bridge_side_is_tls(config, direction) {
         var tls_config = tls_client_config(
             &(if direction == MQTT_BRIDGE_IN {
@@ -3964,9 +5374,46 @@ fn mqtt_bridge_connect_once(config: &MqttBridgeConfig,
                     config.local_tls_server_name
                         .len());
         }
+        if scram {
+            let tls_scram_password = scram_password
+                .slice(0, scram_password.len());
+            let tls_scram_bare = scram_bare.slice(
+                0, scram_bare.len());
+            let tls_scram_binding = scram_binding
+                .slice(0, scram_binding.len());
+            return mqtt5_connect_tls_with_auth(
+                host, port, &server_name, &tls_config,
+                options,
+                |method: String,
+                 challenge: String| -> String {
+                    let answer =
+                        mqtt_scram_client_final_cb(
+                            &tls_scram_password,
+                            &tls_scram_bare, &challenge,
+                            &tls_scram_binding);
+                    if answer.ok {
+                        return answer.client_final;
+                    }
+                    return "";
+                });
+        }
         return mqtt5_connect_tls_config(
             host, port, &server_name, &tls_config,
             options);
+    }
+    if scram {
+        return mqtt5_connect_with_auth(
+            host, port, options,
+            |method: String,
+             challenge: String| -> String {
+                let answer = mqtt_scram_client_final_cb(
+                    &scram_password, &scram_bare,
+                    &challenge, &scram_binding);
+                if answer.ok {
+                    return answer.client_final;
+                }
+                return "";
+            });
     }
     return mqtt5_connect(host, port, options);
 }
@@ -3994,6 +5441,25 @@ fn mqtt_bridge_connect_side(config: &MqttBridgeConfig,
     if side_password.len() > 0 {
         options.password = side_password;
         options.has_password = true;
+    }
+    let side_auth_method = mqtt_bridge_side_auth_method(
+        config, direction);
+    if side_auth_method.len() > 0 {
+        options.auth_method = side_auth_method;
+        let side_auth_data = mqtt_bridge_side_auth_data(
+            config, direction);
+        if side_auth_data.len() > 0 {
+            options.auth_data = side_auth_data;
+            options.has_auth_data = true;
+        }
+        let side_auth_response =
+            mqtt_bridge_side_auth_response(
+                config, direction);
+        if side_auth_response.len() > 0 {
+            options.auth_challenge_response =
+                side_auth_response;
+            options.has_auth_challenge_response = true;
+        }
     }
     if config.notify {
         options.will_topic = mqtt_bridge_notify_topic(config);
