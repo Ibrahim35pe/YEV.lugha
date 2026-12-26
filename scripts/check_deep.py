@@ -9,6 +9,21 @@ import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _check_tmp_parent():
+    """Scratch parent for this check: disk-backed
+    target/check-tmp (gitignored) unless TMPDIR is set.
+    The default temp dir can be a small shared tmpfs
+    (512 MB /tmp here) that fills with ENOSPC under
+    parallel check batches holding many YEV binaries."""
+    if os.environ.get("TMPDIR"):
+        return None
+    parent = os.path.join(ROOT, "target", "check-tmp")
+    os.makedirs(parent, exist_ok=True)
+    return parent
+
+
 YEVC = os.path.join(ROOT, "target", "debug", "yevc")
 
 
@@ -19,7 +34,7 @@ def build(src, out, extra=None):
 
 
 def run_expected(src, expected_path, env=None, extra=None):
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(dir=_check_tmp_parent()) as td:
         binary = os.path.join(td, "bin")
         build(src, binary, extra)
         full_env = dict(os.environ)
@@ -51,7 +66,7 @@ def main():
     )
 
     # HTTP server written in YEV, real socket round-trip
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(dir=_check_tmp_parent()) as td:
         binary = os.path.join(td, "http")
         build(os.path.join(deep, "05_http_server.yev"), binary)
         proc = subprocess.Popen([binary])
@@ -79,7 +94,7 @@ def main():
     print("[ok] HTTP server (std/http.yev) real socket round-trip")
 
     # Self-hosting pieces written in YEV
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(dir=_check_tmp_parent()) as td:
         parser = os.path.join(td, "parser")
         build(os.path.join(ROOT, "selfhost", "parser.yev"), parser)
         r = subprocess.run(
@@ -122,7 +137,7 @@ def main():
             fn main() -> Int { return 0; }
         """,
     }
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(dir=_check_tmp_parent()) as td:
         for label, src in invalid.items():
             path = os.path.join(td, "bad.yev")
             open(path, "w").write(src)

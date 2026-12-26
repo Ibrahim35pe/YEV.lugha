@@ -18,6 +18,21 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _check_tmp_parent():
+    """Scratch parent for this check: disk-backed
+    target/check-tmp (gitignored) unless TMPDIR is set.
+    The default temp dir can be a small shared tmpfs
+    (512 MB /tmp here) that fills with ENOSPC under
+    parallel check batches holding many YEV binaries."""
+    if os.environ.get("TMPDIR"):
+        return None
+    parent = os.path.join(ROOT, "target", "check-tmp")
+    os.makedirs(parent, exist_ok=True)
+    return parent
+
+
 YEVC = os.path.join(ROOT, "target", "debug", "yevc")
 CHECKS = 0
 FAILURES = []
@@ -35,7 +50,7 @@ def check(name, cond, detail=""):
 
 def build_and_run(src, extra_args=(), env=None, name="prog"):
     """Returns (build_rc, run_rc, stdout, stderr)."""
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(dir=_check_tmp_parent()) as td:
         path = os.path.join(td, name + ".yev")
         out = os.path.join(td, name)
         with open(path, "w") as f:
@@ -119,12 +134,15 @@ fn f(x: Int) -> Int
 { return x; }
 fn main() -> Int { return f(1); }
 """, ["only allowed in `ensures`"])
-expect_compile_error("contract on async rejected", """
+# Stage 7: async contracts are supported (wrapper awaits
+# the inner body; ensures checked after completion).
+expect_ok("contract on async accepted", """
 async fn f(x: Int) -> Int
     requires x > 0
-{ return x; }
-fn main() -> Int { return 0; }
-""", ["not supported on `async fn`"])
+    ensures result == x * 2
+{ return x * 2; }
+async fn main() -> Int { println(await f(21)); return 0; }
+""", ["42"])
 expect_compile_error("clause type error caught", """
 fn f(x: Int) -> Int
     requires x + true
@@ -775,7 +793,7 @@ for example, needles in [
     ("examples/inheritance.yev", ["total area 28"]),
 ]:
     path = os.path.join(ROOT, example)
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(dir=_check_tmp_parent()) as td:
         out = os.path.join(td, "prog")
         b = subprocess.run([YEVC, "build", path, "-o", out],
                            capture_output=True, text=True)
