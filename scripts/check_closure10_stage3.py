@@ -921,12 +921,14 @@ def check_onnx(exe, tmp):
           "ml: ONNX float16 initializer + Div + Flatten",
           f"{data} vs {expected3}")
     # Unsupported op fails closed with its name.
-    m4 = model([node("Conv", ["X", "W"], ["Y"])],
+    # (Conv was the example here until batch 11 added it
+    # to the subset; Resize is still outside it.)
+    m4 = model([node("Resize", ["X", "W"], ["Y"])],
                [tensor_f32("W", [1, 1, 1, 1], [1.0])])
     out = run_onnx(exe, tmp, "m4", m4, [1, 1, 2, 2],
                    [1.0, 2.0, 3.0, 4.0])
     ok, error, detail, shape, data = onnx_result(out)
-    check(ok == "false" and error == 3 and detail == "Conv",
+    check(ok == "false" and error == 3 and detail == "Resize",
           "ml: unsupported ONNX op named, not faked",
           str(out["onnx_result"]))
     # Malformed protobuf fails closed.
