@@ -4653,3 +4653,442 @@ fn vision_match_keypoints_kdtree(
     return vision_match_descriptor_vectors_kdtree(
         &qv, &tv, ratio_milli, cross_check);
 }
+
+// ---- closure batch 14 stage 3: Fourier-Mellin
+// rotation/scale/translation estimation ----
+//
+// Batches 10-13 named "no Fourier-Mellin rotation/
+// scale FFT matching" as a remainder. This section
+// closes it: the magnitude spectra of both images are
+// resampled into log-polar coordinates (256 angle bins
+// x 128 log-radius bins, Hann-windowed, mean-removed,
+// log-compressed, centre frequencies suppressed), and
+// phase correlation of the log-polar images gives the
+// rotation (an angle shift) and the scale (a
+// log-radius shift) in one peak, with parabolic
+// sub-bin refinement. Magnitude spectra are
+// centrosymmetric, so the angle is first known modulo
+// 180 degrees; both candidates are warped and phase-
+// correlated against the target for translation, and
+// the higher peak wins, which also yields dx/dy.
+//
+// Convention: b(p) ~= a(R(-angle) * (p - c - d) /
+// scale + c), with p = (x, y), x right, y down,
+// c = (width/2, height/2), d = (dx, dy), and R the
+// ordinary rotation matrix in those coordinates (a
+// positive angle rotates the content clockwise as
+// displayed). vision_rotate_scale applies exactly
+// this transform, so an estimate can be replayed.
+// Images must have the same size, at least 32x32, and
+// non-flat content; anything else returns found=false.
+// Accuracy is bin-limited (about 1.4 degrees and the
+// log-radius step before refinement); score_milli is
+// the winning translation phase-correlation peak.
+
+struct VisionSimilarity {
+    found: Bool,
+    // Rotation, degrees x1000, -180000..180000.
+    angle_milli: Int,
+    // Content scale of b relative to a, x1000.
+    scale_milli: Int,
+    dx: Int,
+    dy: Int,
+    // Winning phase-correlation peak x1000.
+    score_milli: Int
+}
+
+fn vision_fm_floor(x: Float) -> Int {
+    var i = toInt(x);
+    if x < 0.0 && toFloat(i) != x {
+        i = i - 1;
+    }
+    return i;
+}
+
+fn vision_fm_bilinear(data: &List<Float>, w: Int,
+                      h: Int, x: Float,
+                      y: Float) -> Float {
+    let x0 = vision_fm_floor(x);
+    let y0 = vision_fm_floor(y);
+    let fx = x - toFloat(x0);
+    let fy = y - toFloat(y0);
+    var acc = 0.0;
+    var oy = 0;
+    while oy <= 1 {
+        var ox = 0;
+        while ox <= 1 {
+            let xi = x0 + ox;
+            let yi = y0 + oy;
+            if xi >= 0 && xi < w && yi >= 0 && yi < h {
+                var weight = 1.0;
+                if ox == 0 {
+                    weight = weight * (1.0 - fx);
+                } else {
+                    weight = weight * fx;
+                }
+                if oy == 0 {
+                    weight = weight * (1.0 - fy);
+                } else {
+                    weight = weight * fy;
+                }
+                acc = acc + weight * data[yi * w + xi];
+            }
+            ox = ox + 1;
+        }
+        oy = oy + 1;
+    }
+    return acc;
+}
+
+// Log-polar magnitude spectrum: 128 log-radius rows x
+// 256 angle columns, row-major.
+fn vision_fm_logpolar(img: &VisionImage, size: Int)
+        -> List<Float> {
+    var mean = 0.0;
+    var i = 0;
+    while i < img.pixels.len() {
+        mean = mean + toFloat(vision_clamp_pixel(
+            img.pixels[i]));
+        i = i + 1;
+    }
+    mean = mean / toFloat(img.pixels.len());
+    var re: List<Float> = [];
+    var im: List<Float> = [];
+    i = 0;
+    while i < size * size {
+        re.push(0.0);
+        im.push(0.0);
+        i = i + 1;
+    }
+    let off_x = (size - img.width) / 2;
+    let off_y = (size - img.height) / 2;
+    var y = 0;
+    while y < img.height {
+        var wy = 1.0;
+        if img.height > 1 {
+            wy = 0.5 - 0.5 * vision_cos(
+                6.283185307179586 * toFloat(y)
+                    / toFloat(img.height - 1));
+        }
+        var x = 0;
+        while x < img.width {
+            var wx = 1.0;
+            if img.width > 1 {
+                wx = 0.5 - 0.5 * vision_cos(
+                    6.283185307179586 * toFloat(x)
+                        / toFloat(img.width - 1));
+            }
+            re[(y + off_y) * size + x + off_x]
+                = (toFloat(vision_clamp_pixel(
+                    img.pixels[y * img.width + x]))
+                    - mean) * wx * wy;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    vision_fft2d(&mut re, &mut im, size, size, false);
+    // Shifted log magnitude, centre frequencies cut.
+    var mag: List<Float> = [];
+    i = 0;
+    while i < size * size {
+        mag.push(0.0);
+        i = i + 1;
+    }
+    var fy = 0 - size / 2;
+    while fy < size / 2 {
+        var fx = 0 - size / 2;
+        while fx < size / 2 {
+            let src_y = (fy + size) % size;
+            let src_x = (fx + size) % size;
+            let at = src_y * size + src_x;
+            let radius = vision_sqrt_float(
+                toFloat(fx * fx + fy * fy));
+            if radius >= 3.0 {
+                mag[(fy + size / 2) * size
+                    + fx + size / 2]
+                    = vision_ln(1.0
+                        + vision_sqrt_float(
+                            re[at] * re[at]
+                                + im[at] * im[at]));
+            }
+            fx = fx + 1;
+        }
+        fy = fy + 1;
+    }
+    let r_min = 4.0;
+    let r_max = toFloat(size / 2 - 1);
+    let dlog = vision_ln(r_max / r_min) / 127.0;
+    var lp: List<Float> = [];
+    var rho = 0;
+    while rho < 128 {
+        let radius = r_min
+            * vision_exp(toFloat(rho) * dlog);
+        var theta = 0;
+        while theta < 256 {
+            let angle = 6.283185307179586
+                * toFloat(theta) / 256.0;
+            let x = toFloat(size / 2)
+                + radius * vision_cos(angle);
+            let y = toFloat(size / 2)
+                + radius * vision_sin(angle);
+            lp.push(vision_fm_bilinear(
+                &mag, size, size, x, y));
+            theta = theta + 1;
+        }
+        rho = rho + 1;
+    }
+    return lp;
+}
+
+// Phase-correlation shift of b relative to a over
+// w x h float images (both powers of two): returns
+// [dx, dy, peak] with sub-bin parabolic refinement.
+// b(p) ~= a(p - d), cyclically.
+fn vision_fm_phase_shift(a: &List<Float>,
+                         b: &List<Float>, w: Int,
+                         h: Int) -> List<Float> {
+    var mean_a = 0.0;
+    var mean_b = 0.0;
+    var i = 0;
+    while i < w * h {
+        mean_a = mean_a + a[i];
+        mean_b = mean_b + b[i];
+        i = i + 1;
+    }
+    mean_a = mean_a / toFloat(w * h);
+    mean_b = mean_b / toFloat(w * h);
+    var are: List<Float> = [];
+    var aim: List<Float> = [];
+    var bre: List<Float> = [];
+    var bim: List<Float> = [];
+    i = 0;
+    while i < w * h {
+        are.push(a[i] - mean_a);
+        aim.push(0.0);
+        bre.push(b[i] - mean_b);
+        bim.push(0.0);
+        i = i + 1;
+    }
+    vision_fft2d(&mut are, &mut aim, w, h, false);
+    vision_fft2d(&mut bre, &mut bim, w, h, false);
+    i = 0;
+    while i < w * h {
+        let r = are[i] * bre[i] + aim[i] * bim[i];
+        let m = are[i] * bim[i] - aim[i] * bre[i];
+        let mag = vision_sqrt_float(r * r + m * m);
+        if mag > 0.0 {
+            are[i] = r / mag;
+            aim[i] = m / mag;
+        } else {
+            are[i] = 0.0;
+            aim[i] = 0.0;
+        }
+        i = i + 1;
+    }
+    vision_fft2d(&mut are, &mut aim, w, h, true);
+    var best = 0.0 - 1.0e30;
+    var best_x = 0;
+    var best_y = 0;
+    var y = 0;
+    while y < h {
+        var x = 0;
+        while x < w {
+            if are[y * w + x] > best {
+                best = are[y * w + x];
+                best_x = x;
+                best_y = y;
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    // Parabolic sub-bin refinement, wrapping both axes.
+    let left = are[best_y * w
+        + (best_x + w - 1) % w];
+    let right = are[best_y * w + (best_x + 1) % w];
+    let up = are[((best_y + h - 1) % h) * w + best_x];
+    let down = are[((best_y + 1) % h) * w + best_x];
+    var sub_x = 0.0;
+    var denom = left - 2.0 * best + right;
+    if denom < 0.0 {
+        sub_x = 0.5 * (left - right) / denom;
+    }
+    var sub_y = 0.0;
+    denom = up - 2.0 * best + down;
+    if denom < 0.0 {
+        sub_y = 0.5 * (up - down) / denom;
+    }
+    if sub_x > 1.0 { sub_x = 1.0; }
+    if sub_x < 0.0 - 1.0 { sub_x = 0.0 - 1.0; }
+    if sub_y > 1.0 { sub_y = 1.0; }
+    if sub_y < 0.0 - 1.0 { sub_y = 0.0 - 1.0; }
+    var dx = toFloat(best_x) + sub_x;
+    var dy = toFloat(best_y) + sub_y;
+    if dx > toFloat(w) / 2.0 {
+        dx = dx - toFloat(w);
+    }
+    if dy > toFloat(h) / 2.0 {
+        dy = dy - toFloat(h);
+    }
+    var out: List<Float> = [dx, dy, best];
+    return out;
+}
+
+// Apply a similarity transform: out(p) = img(R(-angle)
+// * (p - c - d) / scale + c), bilinear, 0 outside.
+// Angle in degrees x1000, scale x1000.
+fn vision_rotate_scale(img: &VisionImage,
+                       angle_milli: Int,
+                       scale_milli: Int, dx: Int,
+                       dy: Int) -> VisionImage {
+    if !vision_is_valid(img) || scale_milli <= 0 {
+        return vision_new(img.width, img.height, 0);
+    }
+    var out = vision_new(img.width, img.height, 0);
+    var data: List<Float> = [];
+    var i = 0;
+    while i < img.pixels.len() {
+        data.push(toFloat(vision_clamp_pixel(
+            img.pixels[i])));
+        i = i + 1;
+    }
+    let angle = toFloat(angle_milli) / 1000.0
+        * 3.141592653589793 / 180.0;
+    let scale = toFloat(scale_milli) / 1000.0;
+    let cos_a = vision_cos(angle);
+    let sin_a = vision_sin(angle);
+    let cx = toFloat(img.width) / 2.0;
+    let cy = toFloat(img.height) / 2.0;
+    var y = 0;
+    while y < img.height {
+        var x = 0;
+        while x < img.width {
+            let px = toFloat(x) - cx - toFloat(dx);
+            let py = toFloat(y) - cy - toFloat(dy);
+            let sx = (cos_a * px + sin_a * py) / scale
+                + cx;
+            let sy = (0.0 - sin_a * px + cos_a * py)
+                / scale + cy;
+            var v = vision_fm_bilinear(
+                &data, img.width, img.height, sx, sy);
+            if v < 0.0 { v = 0.0; }
+            if v > 255.0 { v = 255.0; }
+            out.pixels[y * img.width + x]
+                = toInt(v + 0.5);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return out;
+}
+
+fn vision_fourier_mellin(a: &VisionImage,
+                         b: &VisionImage)
+        -> VisionSimilarity {
+    let none = VisionSimilarity {
+        found: false, angle_milli: 0, scale_milli: 0,
+        dx: 0, dy: 0, score_milli: 0 };
+    if !vision_is_valid(a) || !vision_is_valid(b)
+        || a.width != b.width || a.height != b.height
+        || a.width < 32 || a.height < 32
+        || vision_min(a) == vision_max(a)
+        || vision_min(b) == vision_max(b) {
+        return none;
+    }
+    var size = vision_next_pow2(a.width);
+    if vision_next_pow2(a.height) > size {
+        size = vision_next_pow2(a.height);
+    }
+    if size < 64 {
+        size = 64;
+    }
+    let lp_a = vision_fm_logpolar(a, size);
+    let lp_b = vision_fm_logpolar(b, size);
+    let shift = vision_fm_phase_shift(
+        &lp_a, &lp_b, 256, 128);
+    let dlog = vision_ln(
+        toFloat(size / 2 - 1) / 4.0) / 127.0;
+    let scale = vision_exp(0.0 - shift[1] * dlog);
+    if scale < 0.2 || scale > 5.0 {
+        return none;
+    }
+    let base_angle = shift[0] * 360.0 / 256.0;
+    // Target as padded float image for translation
+    // phase correlation.
+    var target: List<Float> = [];
+    var i = 0;
+    while i < size * size {
+        target.push(0.0);
+        i = i + 1;
+    }
+    var y = 0;
+    while y < b.height {
+        var x = 0;
+        while x < b.width {
+            target[y * size + x]
+                = toFloat(vision_clamp_pixel(
+                    b.pixels[y * b.width + x]));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    var best_score = 0.0 - 1.0;
+    var best_angle = base_angle;
+    var best_dx = 0;
+    var best_dy = 0;
+    var candidate = 0;
+    while candidate < 2 {
+        var angle = base_angle;
+        if candidate == 1 {
+            angle = angle + 180.0;
+        }
+        let warped = vision_rotate_scale(a,
+            toInt(angle * 1000.0),
+            toInt(scale * 1000.0 + 0.5), 0, 0);
+        var source: List<Float> = [];
+        i = 0;
+        while i < size * size {
+            source.push(0.0);
+            i = i + 1;
+        }
+        y = 0;
+        while y < warped.height {
+            var x = 0;
+            while x < warped.width {
+                source[y * size + x]
+                    = toFloat(warped.pixels[
+                        y * warped.width + x]);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        let moved = vision_fm_phase_shift(
+            &source, &target, size, size);
+        if moved[2] > best_score {
+            best_score = moved[2];
+            best_angle = angle;
+            best_dx = toInt(moved[0]
+                + (if moved[0] >= 0.0 { 0.5 }
+                   else { 0.0 - 0.5 }));
+            best_dy = toInt(moved[1]
+                + (if moved[1] >= 0.0 { 0.5 }
+                   else { 0.0 - 0.5 }));
+        }
+        candidate = candidate + 1;
+    }
+    var angle = best_angle;
+    while angle > 180.0 {
+        angle = angle - 360.0;
+    }
+    while angle <= 0.0 - 180.0 {
+        angle = angle + 360.0;
+    }
+    return VisionSimilarity {
+        found: true,
+        angle_milli: toInt(angle * 1000.0
+            + (if angle >= 0.0 { 0.5 }
+               else { 0.0 - 0.5 })),
+        scale_milli: toInt(scale * 1000.0 + 0.5),
+        dx: best_dx, dy: best_dy,
+        score_milli: toInt(best_score * 1000.0) };
+}

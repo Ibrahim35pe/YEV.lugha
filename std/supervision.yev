@@ -35,9 +35,16 @@
 //     returns Crash is consumed and lost (at-most-once), so
 //     asks take a timeout and return Option<R>.
 //
-// The supervisor loop polls its control/exit channels with
-// sleep_ms(1), like the latch/barrier in std/concurrent.yev:
-// that costs up to a millisecond of latency, never correctness.
+// The supervisor loop itself still polls its control/exit
+// channels with sleep_ms(1) (it also owns restart timers, and
+// processes at most one exit and one control message per
+// pass, so neither can starve the other); that costs up to a
+// millisecond of latency, never correctness. Everything
+// waiting *on* the supervisor or an actor blocks instead
+// (closure batch 14): supervisor_wait and the reply waits
+// block on a done channel closed at termination, the actor
+// loop blocks in recv_cancellable, and asks select on their
+// reply channel -- no 1 ms polling, no wakeup races.
 
 import "concurrent.yev";
 
@@ -147,6 +154,9 @@ enum SupControl {
 struct Supervisor {
     control: Channel<SupControl>,
     report: Mutex<Option<SupReport>>,
+    // Closed by sup_finish after the report is stored;
+    // waiters block on it instead of polling (batch 14).
+    done: Channel<Int>,
 }
 
 fn child_spec(id: String, start: fn(CancelToken) -> ChildExit, restart: RestartType, shutdown_ms: Int) -> ChildSpec {
@@ -310,23 +320,47 @@ fn sup_terminate_child(state: &mut SupState, i: Int) -> Bool {
     var exited: Bool = false;
     var waiting: Bool = true;
     while waiting {
-        match state.exits.try_recv() {
-            Some(exit) => {
-                if exit.id == &state.children[i].spec.id && exit.generation == state.children[i].generation {
-                    exited = true;
+        let remaining = deadline - monotonic_ms();
+        if remaining <= 0 {
+            // One last non-blocking drain so an exit that
+            // landed exactly at the deadline still counts.
+            match state.exits.try_recv() {
+                Some(exit) => {
+                    if exit.id == &state.children[i].spec.id && exit.generation == state.children[i].generation {
+                        exited = true;
+                    } else {
+                        state.pending_exits.push(exit);
+                    }
+                },
+                None => {},
+            };
+            waiting = false;
+        } else {
+            // Block for the next exit (batch 14; was 1 ms
+            // polling). Exits of other children are stashed
+            // in arrival order, never lost or reordered.
+            let exits = state.exits;
+            select {
+                received = exits.recv() => {
+                    match received {
+                        Some(exit) => {
+                            if exit.id == &state.children[i].spec.id && exit.generation == state.children[i].generation {
+                                exited = true;
+                                waiting = false;
+                            } else {
+                                state.pending_exits.push(exit);
+                            }
+                        },
+                        None => {
+                            waiting = false;
+                        },
+                    };
+                },
+                timeout(remaining) => {
                     waiting = false;
-                } else {
-                    state.pending_exits.push(exit);
-                }
-            },
-            None => {
-                if monotonic_ms() >= deadline {
-                    waiting = false;
-                } else {
-                    sleep_ms(1);
-                }
-            },
-        };
+                },
+            }
+        }
     }
     state.children[i].running = false;
     if !exited {
@@ -502,17 +536,20 @@ fn sup_handle_exit(state: &mut SupState, exit: SupExit) -> Int {
     return 0 - 1;
 }
 
-fn sup_finish(state: &SupState, outcome_code: Int, report: Mutex<Option<SupReport>>) -> Unit {
+fn sup_finish(state: &SupState, outcome_code: Int, report: Mutex<Option<SupReport>>, done_ch: Channel<Int>) -> Unit {
     let final_report = SupReport { outcome_code: outcome_code, total_restarts: state.total_restarts, timed_out: state.timed_out, children: sup_info(state) };
     let old = mutex_lock(report);
     mutex_unlock(report, Option::Some(final_report));
+    // Report first, then wake every waiter: a waiter that
+    // observes `done` closed always finds the report stored.
+    done_ch.close();
 }
 
 // The supervisor loop: start initial children in spec order,
 // then poll control and exit channels. Terminates only via
 // Shutdown control or intensity escalation, storing the report
 // for waiters either way.
-fn sup_loop(config: SupervisorConfig, specs: List<ChildSpec>, control: Channel<SupControl>, report: Mutex<Option<SupReport>>) -> Unit {
+fn sup_loop(config: SupervisorConfig, specs: List<ChildSpec>, control: Channel<SupControl>, report: Mutex<Option<SupReport>>, done_ch: Channel<Int>) -> Unit {
     var state = SupState { config: config, children: [], exits: channel(4096), pending_exits: [], restart_times: [], total_restarts: 0, timed_out: 0 };
     var rest: List<ChildSpec> = specs;
     while rest.len() > 0 {
@@ -538,7 +575,7 @@ fn sup_loop(config: SupervisorConfig, specs: List<ChildSpec>, control: Channel<S
                 Some(exit) => {
                     let outcome = sup_handle_exit(&mut state, exit);
                     if outcome >= 0 {
-                        sup_finish(&state, outcome, report);
+                        sup_finish(&state, outcome, report, done_ch);
                         done = true;
                     }
                 },
@@ -551,7 +588,7 @@ fn sup_loop(config: SupervisorConfig, specs: List<ChildSpec>, control: Channel<S
                 if !done {
                     let outcome = sup_handle_exit(&mut state, exit);
                     if outcome >= 0 {
-                        sup_finish(&state, outcome, report);
+                        sup_finish(&state, outcome, report, done_ch);
                         done = true;
                     }
                 }
@@ -623,7 +660,7 @@ fn sup_loop(config: SupervisorConfig, specs: List<ChildSpec>, control: Channel<S
                         },
                         Shutdown => {
                             sup_terminate_range(&mut state, 0, state.children.len());
-                            sup_finish(&state, SUP_SHUTDOWN, report);
+                            sup_finish(&state, SUP_SHUTDOWN, report, done_ch);
                             done = true;
                         },
                     };
@@ -698,11 +735,12 @@ fn supervisor_start(config: SupervisorConfig, specs: List<ChildSpec>) -> Result<
     let control: Channel<SupControl> = channel(256);
     let empty: Option<SupReport> = Option::None;
     let report: Mutex<Option<SupReport>> = mutex_new(empty);
+    let done: Channel<Int> = channel(1);
     spawn(|| -> Int {
-        sup_loop(config, specs, control, report);
+        sup_loop(config, specs, control, report, done);
         return 0;
     });
-    return Result::Ok(Supervisor { control: control, report: report });
+    return Result::Ok(Supervisor { control: control, report: report, done: done });
 }
 
 // The final report if the supervisor has terminated.
@@ -722,25 +760,20 @@ fn supervisor_try_wait(sup: Supervisor) -> Option<SupReport> {
 // Block until the supervisor terminates; any number of waiters,
 // before or after termination, get the same report.
 fn supervisor_wait(sup: Supervisor) -> SupReport {
-    var waiting: Bool = true;
-    var result: Option<SupReport> = Option::None;
-    while waiting {
-        match supervisor_try_wait(sup) {
-            Some(rep) => {
-                result = Option::Some(rep);
-                waiting = false;
-            },
-            None => {
-                sleep_ms(1);
-            },
-        };
-    }
-    match result {
+    // Block on the done channel (closed after the report is
+    // stored); every waiter, before or after termination,
+    // wakes and reads the same report. Batch 14: no polling.
+    match sup.done.recv() {
+        Some(v) => {},
+        None => {},
+    };
+    match supervisor_try_wait(sup) {
         Some(rep) => {
             return rep;
         },
         None => {
-            // Unreachable: the loop only exits with a report.
+            // Unreachable: done closes only after the report
+            // is stored.
             return SupReport { outcome_code: SUP_SHUTDOWN, total_restarts: 0, timed_out: 0, children: [] };
         },
     };
@@ -763,25 +796,22 @@ fn supervisor_shutdown(sup: Supervisor) -> SupReport {
 // Wait for a Bool reply, giving up (false) if the supervisor
 // terminates first -- operations never hang on a dead supervisor.
 fn sup_wait_bool_reply(sup: Supervisor, reply: Channel<Bool>) -> Bool {
-    var waiting: Bool = true;
+    // Reply arm first (written-order priority): a reply that
+    // raced with termination is still honoured; the done arm
+    // only wins when no reply is ready. Batch 14: blocking
+    // select instead of 1 ms polling.
     var answer: Bool = false;
-    while waiting {
-        match reply.try_recv() {
-            Some(v) => {
-                answer = v;
-                waiting = false;
-            },
-            None => {
-                match supervisor_try_wait(sup) {
-                    Some(rep) => {
-                        waiting = false;
-                    },
-                    None => {
-                        sleep_ms(1);
-                    },
-                };
-            },
-        };
+    let done = sup.done;
+    select {
+        received = reply.recv() => {
+            match received {
+                Some(v) => {
+                    answer = v;
+                },
+                None => {},
+            };
+        },
+        finished = done.recv() => {},
     }
     return answer;
 }
@@ -926,26 +956,25 @@ fn supervisor_which_children(sup: Supervisor) -> List<ChildInfo> {
             return [];
         },
     };
-    var waiting: Bool = true;
     var answer: List<ChildInfo> = [];
-    while waiting {
-        match reply.try_recv() {
-            Some(infos) => {
-                answer = infos;
-                waiting = false;
-            },
-            None => {
-                match supervisor_try_wait(sup) {
-                    Some(rep) => {
-                        answer = rep.children;
-                        waiting = false;
-                    },
-                    None => {
-                        sleep_ms(1);
-                    },
-                };
-            },
-        };
+    let done = sup.done;
+    select {
+        received = reply.recv() => {
+            match received {
+                Some(infos) => {
+                    answer = infos;
+                },
+                None => {},
+            };
+        },
+        finished = done.recv() => {
+            match supervisor_try_wait(sup) {
+                Some(rep) => {
+                    answer = rep.children;
+                },
+                None => {},
+            };
+        },
     }
     return answer;
 }
@@ -957,26 +986,25 @@ fn supervisor_which_children(sup: Supervisor) -> List<ChildInfo> {
 fn supervisor_run_as_child(config: SupervisorConfig, specs: List<ChildSpec>, token: CancelToken) -> ChildExit {
     match supervisor_start(config, specs) {
         Ok(sup) => {
-            var running: Bool = true;
             var exit: ChildExit = ChildExit::Normal;
-            while running {
-                match supervisor_try_wait(sup) {
-                    Some(rep) => {
-                        if rep.outcome_code == SUP_INTENSITY_EXCEEDED {
-                            exit = ChildExit::Failed("supervisor restart intensity exceeded");
-                        }
-                        running = false;
-                    },
-                    None => {
-                        if token.is_cancelled() {
-                            supervisor_shutdown(sup);
-                            running = false;
-                        } else {
-                            sleep_ms(1);
-                        }
-                    },
-                };
-            }
+            // Block until the nested supervisor finishes or
+            // the parent cancels (batch 14; was 1 ms polling).
+            // recv_cancellable returns None for both; the
+            // report distinguishes them.
+            match sup.done.recv_cancellable(token) {
+                Some(v) => {},
+                None => {},
+            };
+            match supervisor_try_wait(sup) {
+                Some(rep) => {
+                    if rep.outcome_code == SUP_INTENSITY_EXCEEDED {
+                        exit = ChildExit::Failed("supervisor restart intensity exceeded");
+                    }
+                },
+                None => {
+                    supervisor_shutdown(sup);
+                },
+            };
             return exit;
         },
         Err(reason) => {
@@ -1076,23 +1104,18 @@ fn gen_actor_ask<M, R>(actor: GenActor<M>, make: fn(Channel<R>) -> M, timeout_ms
     if !gen_actor_tell(actor, make(reply)) {
         return Option::None;
     }
-    let deadline = monotonic_ms() + timeout_ms;
-    var waiting: Bool = true;
+    // Block on the reply channel (batch 14; was 1 ms
+    // polling). A reply arriving after a timeout lands in
+    // the capacity-1 channel and is dropped with it.
+    if timeout_ms < 0 {
+        return reply.recv();
+    }
     var answer: Option<R> = Option::None;
-    while waiting {
-        match reply.try_recv() {
-            Some(v) => {
-                answer = Option::Some(v);
-                waiting = false;
-            },
-            None => {
-                if timeout_ms >= 0 && monotonic_ms() >= deadline {
-                    waiting = false;
-                } else {
-                    sleep_ms(1);
-                }
-            },
-        };
+    select {
+        received = reply.recv() => {
+            answer = received;
+        },
+        timeout(timeout_ms) => {},
     }
     return answer;
 }
@@ -1113,7 +1136,17 @@ fn gen_actor_loop_counted<S, M>(mailbox: Channel<M>, token: CancelToken, init: f
         if token.is_cancelled() {
             running = false;
         } else {
-            match mailbox.try_recv() {
+            // Block on the mailbox (batch 14; was try_recv +
+            // sleep_ms(1) polling). Messages are handled in
+            // mailbox FIFO order -- senders queue FIFO by
+            // ticket (batch 13) and this loop is the only
+            // receiver, so no sender is overtaken. A message
+            // already queued when cancellation lands may
+            // still be handled once (recv_cancellable lets a
+            // queued value win); the token check at the top
+            // then stops the loop. None means cancelled, or
+            // mailbox closed and drained.
+            match mailbox.recv_cancellable(token) {
                 Some(msg) => {
                     sup_counter_add(handled, 1);
                     match handler(&mut state, msg) {
@@ -1128,11 +1161,7 @@ fn gen_actor_loop_counted<S, M>(mailbox: Channel<M>, token: CancelToken, init: f
                     };
                 },
                 None => {
-                    if mailbox.is_closed() {
-                        running = false;
-                    } else {
-                        sleep_ms(1);
-                    }
+                    running = false;
                 },
             };
         }
@@ -1157,8 +1186,14 @@ fn gen_actor_child<S, M>(actor: GenActor<M>, init: fn() -> S, handler: fn(&mut S
             if token.is_cancelled() {
                 running = false;
             } else {
-                match mailbox.try_recv() {
+                // Blocking mailbox wait, as in
+                // gen_actor_loop_counted (batch 14). The
+                // handled counter is incremented here too --
+                // it was captured but never counted on this
+                // path, so supervised actors under-reported.
+                match mailbox.recv_cancellable(token) {
                     Some(msg) => {
+                        sup_counter_add(handled, 1);
                         match handler(&mut state, msg) {
                             Continue => {},
                             Stop => {
@@ -1171,11 +1206,7 @@ fn gen_actor_child<S, M>(actor: GenActor<M>, init: fn() -> S, handler: fn(&mut S
                         };
                     },
                     None => {
-                        if mailbox.is_closed() {
-                            running = false;
-                        } else {
-                            sleep_ms(1);
-                        }
+                        running = false;
                     },
                 };
             }
