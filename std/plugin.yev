@@ -2087,6 +2087,14 @@ fn plugin_fetch_plan(reg: &PluginRegistry) -> List<String> {
 // load. This is a lexical audit, not a proof: a plugin that
 // reaches a capability through a name this table does not
 // know is the host compiler's checker problem, named here.
+// Closure batch 11 hardening: char literals are stripped
+// too (a '"' char used to make the stripper blank real
+// code as if it were string content), macro
+// declarations/invocations and annotations are refused
+// (they expand to code the audit cannot see as written),
+// the f-string scan no longer fires on mentions inside
+// comments/strings, and os_random / file_try_lock /
+// file_unlock are mapped to permissions.
 
 struct PluginSandboxReport {
     ok: Bool,
@@ -2119,6 +2127,25 @@ fn plugin_sandbox_strip(source: &String) -> String {
                 } else {
                     out += " ";
                 }
+                i = i + 1;
+            }
+        } else if b == 39 {
+            // Char literal: blank it whole so a '"' or '/'
+            // inside cannot confuse the string/comment
+            // stripping and hide following code.
+            out += " ";
+            i = i + 1;
+            while i < source.len() && source.byte_at(i) != 39 && source.byte_at(i) != 10 {
+                if source.byte_at(i) == 92 && i + 1 < source.len() {
+                    out += "  ";
+                    i = i + 2;
+                } else {
+                    out += " ";
+                    i = i + 1;
+                }
+            }
+            if i < source.len() && source.byte_at(i) == 39 {
+                out += " ";
                 i = i + 1;
             }
         } else if b == 34 {
@@ -2156,13 +2183,13 @@ fn plugin_sandbox_starts_with(name: &String, prefix: &String) -> Bool {
 // Permission an identifier needs: "" = none, "!" = always
 // refused in the sandbox, otherwise a known permission.
 fn plugin_sandbox_permission_for(name: &String) -> String {
-    if name == "extern" || name == "unsafe" || name == "spawn" || name == "spawn_cancellable" || name == "exit" || name == "panic" || name == "input" {
+    if name == "extern" || name == "unsafe" || name == "macro" || name == "spawn" || name == "spawn_cancellable" || name == "exit" || name == "panic" || name == "input" {
         return "!";
     }
     if name == "print" || name == "println" || name == "eprint" || name == "eprintln" {
         return "log";
     }
-    if name == "env" || name == "arg" || name == "arg_count" {
+    if name == "env" || name == "arg" || name == "arg_count" || name == "os_random" {
         return "env";
     }
     if name == "time_ms" || name == "monotonic_ms" || name == "sleep_ms" || name == "sleep_cancellable" {
@@ -2177,10 +2204,56 @@ fn plugin_sandbox_permission_for(name: &String) -> String {
     if name == "read_file" || name == "io_read_file" || name == "io_read_range" || name == "io_list_dir" || name == "io_stat" || name == "list_dir" || name == "is_dir" || name == "is_symlink" || name == "file_exists" {
         return "storage-read";
     }
-    if plugin_sandbox_starts_with(name, &"io_") || name == "write_file" || name == "append_file" || name == "remove_file" || name == "rename_file" || name == "make_dir" || name == "remove_dir" || name == "fsync_file" || name == "fsync_dir" {
+    if plugin_sandbox_starts_with(name, &"io_") || name == "write_file" || name == "append_file" || name == "remove_file" || name == "rename_file" || name == "make_dir" || name == "remove_dir" || name == "fsync_file" || name == "fsync_dir" || name == "file_try_lock" || name == "file_unlock" {
         return "storage-write";
     }
     return "";
+}
+
+// True when source contains an interpolated f-string
+// outside comments, strings and char literals. An `f`
+// glued to a preceding identifier character is part of
+// that identifier, not an f-string prefix.
+fn plugin_sandbox_has_fstring(source: &String) -> Bool {
+    var i = 0;
+    while i < source.len() {
+        let b = source.byte_at(i);
+        if b == 47 && i + 1 < source.len() && source.byte_at(i + 1) == 47 {
+            while i < source.len() && source.byte_at(i) != 10 {
+                i = i + 1;
+            }
+        } else if b == 47 && i + 1 < source.len() && source.byte_at(i + 1) == 42 {
+            i = i + 2;
+            while i + 1 < source.len() && !(source.byte_at(i) == 42 && source.byte_at(i + 1) == 47) {
+                i = i + 1;
+            }
+            i = i + 2;
+        } else if b == 34 || b == 39 {
+            let quote = b;
+            i = i + 1;
+            while i < source.len() && source.byte_at(i) != quote {
+                if source.byte_at(i) == 92 && i + 1 < source.len() {
+                    i = i + 2;
+                } else {
+                    i = i + 1;
+                }
+            }
+            i = i + 1;
+        } else if b == 102 && i + 1 < source.len() && source.byte_at(i + 1) == 34 {
+            var glued = false;
+            if i > 0 {
+                let prev = source.byte_at(i - 1);
+                glued = (prev >= 65 && prev <= 90) || (prev >= 97 && prev <= 122) || (prev >= 48 && prev <= 57) || prev == 95;
+            }
+            if !glued {
+                return true;
+            }
+            i = i + 1;
+        } else {
+            i = i + 1;
+        }
+    }
+    return false;
 }
 
 fn plugin_sandbox_audit(source: &String, granted: &List<String>) -> PluginSandboxReport {
@@ -2206,17 +2279,44 @@ fn plugin_sandbox_audit(source: &String, granted: &List<String>) -> PluginSandbo
         }
         li = li + 1;
     }
-    // Interpolated strings fail closed (see header).
-    var fi = 0;
-    while fi + 1 < source.len() {
-        if source.byte_at(fi) == 102 && source.byte_at(fi + 1) == 34 {
-            if !plugin_contains(&violations, &"sandbox: interpolated f-string refused (not lexically auditable)") {
-                violations.push("sandbox: interpolated f-string refused (not lexically auditable)");
-            }
-        }
-        fi = fi + 1;
+    // Interpolated strings fail closed (see header). The
+    // scan skips comments, strings and char literals, so
+    // mentioning f"..." in a comment is not a use.
+    if plugin_sandbox_has_fstring(source) {
+        violations.push("sandbox: interpolated f-string refused (not lexically auditable)");
     }
     let stripped = plugin_sandbox_strip(source);
+    // Annotations (@derive and friends) generate code the
+    // audit cannot see as written: refuse any `@` outside
+    // comments/strings (the manifest lives in comments,
+    // which are stripped).
+    var ai = 0;
+    while ai < stripped.len() {
+        // Annotation position only: `@` after start of
+        // line / `;` / `{` / `}`. A pattern binding
+        // `name @ pattern` has an identifier before it
+        // and stays allowed.
+        var annotation_at = false;
+        if stripped.byte_at(ai) == 64 {
+            var back = ai;
+            while back > 0 && (stripped.byte_at(back - 1) == 32 || stripped.byte_at(back - 1) == 9) {
+                back = back - 1;
+            }
+            if back == 0 {
+                annotation_at = true;
+            } else {
+                let prev = stripped.byte_at(back - 1);
+                annotation_at = prev == 10 || prev == 59 || prev == 123 || prev == 125;
+            }
+        }
+        if annotation_at {
+            if !plugin_contains(&violations, &"sandbox: annotations are refused in sandboxed plugin source") {
+                violations.push("sandbox: annotations are refused in sandboxed plugin source");
+            }
+            break;
+        }
+        ai = ai + 1;
+    }
     var i = 0;
     while i < stripped.len() {
         let b = stripped.byte_at(i);
@@ -2237,6 +2337,18 @@ fn plugin_sandbox_audit(source: &String, granted: &List<String>) -> PluginSandbo
         let name = stripped.slice(i, j);
         i = j;
         if name == "import" {
+            continue;
+        }
+        // Macro / reflection invocation `name!(` expands
+        // to code not written here: refuse. (`!=` is a
+        // comparison, not an invocation.)
+        if j + 1 < stripped.len() && stripped.byte_at(j) == 33 && stripped.byte_at(j + 1) == 40 {
+            var mmsg = "sandbox: macro invocation `";
+            mmsg += &name;
+            mmsg += "!` is refused in sandboxed plugin source";
+            if !plugin_contains(&violations, &mmsg) {
+                violations.push(mmsg);
+            }
             continue;
         }
         let permission = plugin_sandbox_permission_for(&name);
