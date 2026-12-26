@@ -2157,3 +2157,388 @@ fn geo_wkt_parse(text: &String) -> GeoGeometry {
     }
     return out;
 }
+
+// ---- closure batch 9 (stage 4 remainders): UPS, altitude,
+// WKT EMPTY. Additions only; the parsers above keep their
+// documented refusals, these are the wider entry points. ----
+
+fn geo_exp(x: Float) -> Float {
+    if geo_is_nan(x) {
+        return x;
+    }
+    if x > 709.0 {
+        return 1.0 / 0.0;
+    }
+    if x < 0.0 - 745.0 {
+        return 0.0;
+    }
+    // Range reduction by powers of two, then Taylor.
+    var k = 0;
+    var r = x;
+    while r > 0.5 {
+        r = r - 0.6931471805599453;
+        k = k + 1;
+    }
+    while r < 0.0 - 0.5 {
+        r = r + 0.6931471805599453;
+        k = k - 1;
+    }
+    var sum = 1.0;
+    var term = 1.0;
+    var n = 1;
+    while n <= 20 {
+        term = term * r / toFloat(n);
+        sum = sum + term;
+        n = n + 1;
+    }
+    while k > 0 {
+        sum = sum * 2.0;
+        k = k - 1;
+    }
+    while k < 0 {
+        sum = sum / 2.0;
+        k = k + 1;
+    }
+    return sum;
+}
+fn geo_pow_pos(base: Float, exponent: Float) -> Float {
+    if base <= 0.0 {
+        return 0.0 / 0.0;
+    }
+    return geo_exp(exponent * geo_ln(base));
+}
+
+struct GeoUps {
+    ok: Bool,
+    error: String,
+    north: Bool,
+    easting_m: Float,
+    northing_m: Float
+}
+// WGS84 Universal Polar Stereographic (the projection UTM
+// hands off to outside [-80, 84]): k0 = 0.994 at the pole,
+// false easting/northing 2,000,000 m, ellipsoidal polar
+// stereographic series (Snyder). Valid for |lat| >= 80 in
+// normal use; computed for any non-NaN latitude so callers
+// can cross-check the UTM/UPS overlap band.
+fn geo_ups_from_point(p: &GeoPoint) -> GeoUps {
+    if geo_is_nan(p.lat) || geo_is_nan(p.lon) {
+        return GeoUps {
+            ok: false,
+            error: "NaN coordinate has no UPS projection",
+            north: true, easting_m: 0.0, northing_m: 0.0
+        };
+    }
+    let a = 6378137.0;
+    let f = 1.0 / 298.257223563;
+    let e = geo_sqrt(f * (2.0 - f));
+    let k0 = 0.994;
+    let north = p.lat >= 0.0;
+    var phi = geo_deg_to_rad(p.lat);
+    if !north {
+        phi = 0.0 - phi;
+    }
+    let lam = geo_deg_to_rad(geo_normalize_lon(p.lon));
+    let sin_phi = geo_sin(phi);
+    let t = geo_tan(GEO_PI / 4.0 - phi / 2.0)
+        / geo_pow_pos((1.0 - e * sin_phi)
+            / (1.0 + e * sin_phi), e / 2.0);
+    let rho = a * k0 * 2.0 * t
+        / geo_sqrt(geo_pow_pos(1.0 + e, 1.0 + e)
+            * geo_pow_pos(1.0 - e, 1.0 - e));
+    var northing = 2000000.0 - rho * geo_cos(lam);
+    if !north {
+        northing = 2000000.0 + rho * geo_cos(lam);
+    }
+    return GeoUps {
+        ok: true, error: "", north: north,
+        easting_m: 2000000.0 + rho * geo_sin(lam),
+        northing_m: northing
+    };
+}
+// Inverse UPS. NaN point on NaN input.
+fn geo_point_from_ups(north: Bool, easting_m: Float,
+                      northing_m: Float) -> GeoPoint {
+    let nan = 0.0 / 0.0;
+    if geo_is_nan(easting_m) || geo_is_nan(northing_m) {
+        return GeoPoint { lat: nan, lon: nan };
+    }
+    let a = 6378137.0;
+    let f = 1.0 / 298.257223563;
+    let e2 = f * (2.0 - f);
+    let e = geo_sqrt(e2);
+    let k0 = 0.994;
+    let dx = easting_m - 2000000.0;
+    var dy = northing_m - 2000000.0;
+    if north {
+        dy = 0.0 - dy;
+    }
+    let rho = geo_sqrt(dx * dx + dy * dy);
+    if rho == 0.0 {
+        var pole_lat = 90.0;
+        if !north {
+            pole_lat = 0.0 - 90.0;
+        }
+        return GeoPoint { lat: pole_lat, lon: 0.0 };
+    }
+    let t = rho * geo_sqrt(geo_pow_pos(1.0 + e, 1.0 + e)
+        * geo_pow_pos(1.0 - e, 1.0 - e)) / (2.0 * a * k0);
+    let chi = GEO_PI / 2.0 - 2.0 * geo_atan(t);
+    let e4 = e2 * e2;
+    let e6 = e4 * e2;
+    let e8 = e4 * e4;
+    var phi = chi
+        + (e2 / 2.0 + 5.0 * e4 / 24.0 + e6 / 12.0
+            + 13.0 * e8 / 360.0) * geo_sin(2.0 * chi)
+        + (7.0 * e4 / 48.0 + 29.0 * e6 / 240.0
+            + 811.0 * e8 / 11520.0) * geo_sin(4.0 * chi)
+        + (7.0 * e6 / 120.0 + 81.0 * e8 / 1120.0)
+            * geo_sin(6.0 * chi)
+        + (4279.0 * e8 / 161280.0) * geo_sin(8.0 * chi);
+    if !north {
+        phi = 0.0 - phi;
+    }
+    let lam = geo_atan2(dx, dy);
+    return geo_point(geo_rad_to_deg(phi),
+                     geo_rad_to_deg(lam));
+}
+
+// GeoJSON with altitude: positions may be [lon, lat] or
+// [lon, lat, altitude_m]; altitudes[i] pairs with
+// geometry.points[i] and is NaN where the position had no
+// third element (never silently invented as 0).
+struct GeoGeometryAlt {
+    geometry: GeoGeometry,
+    altitudes_m: List<Float>
+}
+fn geo_geojson_point_alt(p: &GeoPoint,
+                         altitude_m: Float) -> String {
+    return "{\"type\":\"Point\",\"coordinates\":["
+        + geo_format_coord(p.lon) + ","
+        + geo_format_coord(p.lat) + ","
+        + geo_format_coord(altitude_m) + "]}";
+}
+fn geo_geojson_parse_alt(text: &String) -> GeoGeometryAlt {
+    let nan = 0.0 / 0.0;
+    var kind = "";
+    if geo_find_substring(text, &"\"Polygon\"") >= 0 {
+        kind = "Polygon";
+    } else if geo_find_substring(text, &"\"LineString\"") >= 0 {
+        kind = "LineString";
+    } else if geo_find_substring(text, &"\"Point\"") >= 0 {
+        kind = "Point";
+    } else {
+        return GeoGeometryAlt {
+            geometry: geo_geometry_error(
+                &"GeoJSON type is not Point/LineString/Polygon"),
+            altitudes_m: []
+        };
+    }
+    let coords_at = geo_find_substring(text, &"\"coordinates\"");
+    if coords_at < 0 {
+        return GeoGeometryAlt {
+            geometry: geo_geometry_error(
+                &"GeoJSON geometry has no coordinates"),
+            altitudes_m: []
+        };
+    }
+    var i = coords_at + 13;
+    while i < text.len() && text.byte_at(i) != 91 {
+        i = i + 1;
+    }
+    if i >= text.len() {
+        return GeoGeometryAlt {
+            geometry: geo_geometry_error(
+                &"GeoJSON coordinates is not an array"),
+            altitudes_m: []
+        };
+    }
+    // Walk positions: an innermost [...] group is one
+    // position; count its numbers (2 or 3, else refused).
+    var points: List<GeoPoint> = [];
+    var altitudes: List<Float> = [];
+    var ring_starts: List<Int> = [0];
+    var depth = 0;
+    var pos_numbers: List<Float> = [];
+    var in_position = false;
+    var done = false;
+    var bad = "";
+    while i < text.len() && !done && bad.len() == 0 {
+        let b = text.byte_at(i);
+        if b == 91 {
+            depth = depth + 1;
+            var pos_depth = 3;
+            if kind == "Point" {
+                pos_depth = 1;
+            } else if kind == "LineString" {
+                pos_depth = 2;
+            }
+            if depth == pos_depth {
+                in_position = true;
+                pos_numbers = [];
+            } else if kind == "Polygon" && depth == 2
+                && points.len() > 0 {
+                ring_starts.push(points.len());
+            }
+            i = i + 1;
+        } else if b == 93 {
+            if in_position {
+                if pos_numbers.len() != 2
+                    && pos_numbers.len() != 3 {
+                    bad = "GeoJSON position must have "
+                        + "2 or 3 elements";
+                } else {
+                    let lon = pos_numbers[0];
+                    let lat = pos_numbers[1];
+                    if lat < 0.0 - 90.0 || lat > 90.0
+                        || lon < 0.0 - 180.0 || lon > 180.0 {
+                        bad = "GeoJSON coordinate out of range";
+                    } else {
+                        points.push(geo_point(lat, lon));
+                        if pos_numbers.len() == 3 {
+                            altitudes.push(pos_numbers[2]);
+                        } else {
+                            altitudes.push(nan);
+                        }
+                    }
+                }
+                in_position = false;
+            }
+            depth = depth - 1;
+            if depth == 0 {
+                done = true;
+            }
+            i = i + 1;
+        } else if in_position
+            && ((b >= 48 && b <= 57) || b == 45) {
+            // One number, same grammar as geo_scan_numbers.
+            let slice = text.slice(i, text.len());
+            let scanned = geo_scan_numbers(&slice, 0);
+            if scanned.len() == 0 {
+                bad = "GeoJSON coordinate is not a number";
+            } else {
+                pos_numbers.push(scanned[0]);
+                // Advance past this number token.
+                var j = i;
+                if text.byte_at(j) == 45 {
+                    j = j + 1;
+                }
+                while j < text.len()
+                    && ((text.byte_at(j) >= 48
+                        && text.byte_at(j) <= 57)
+                        || text.byte_at(j) == 46
+                        || text.byte_at(j) == 101
+                        || text.byte_at(j) == 69
+                        || text.byte_at(j) == 43
+                        || text.byte_at(j) == 45) {
+                    // Stop a sign that starts the next
+                    // number after a comma is impossible
+                    // here: signs only follow e/E inside a
+                    // token, handled by the scan grammar;
+                    // a '-' right after digits ends it.
+                    if (text.byte_at(j) == 43
+                        || text.byte_at(j) == 45)
+                        && j > i
+                        && text.byte_at(j - 1) != 101
+                        && text.byte_at(j - 1) != 69 {
+                        break;
+                    }
+                    j = j + 1;
+                }
+                i = j;
+            }
+        } else {
+            i = i + 1;
+        }
+    }
+    if bad.len() > 0 {
+        return GeoGeometryAlt {
+            geometry: geo_geometry_error(&bad),
+            altitudes_m: []
+        };
+    }
+    if !done || points.len() == 0 {
+        return GeoGeometryAlt {
+            geometry: geo_geometry_error(
+                &"GeoJSON coordinates array is unbalanced"),
+            altitudes_m: []
+        };
+    }
+    if kind == "Point" && points.len() != 1 {
+        return GeoGeometryAlt {
+            geometry: geo_geometry_error(
+                &"GeoJSON Point must have one position"),
+            altitudes_m: []
+        };
+    }
+    if kind == "LineString" && points.len() < 2 {
+        return GeoGeometryAlt {
+            geometry: geo_geometry_error(
+                &"GeoJSON LineString needs two or more positions"),
+            altitudes_m: []
+        };
+    }
+    return GeoGeometryAlt {
+        geometry: GeoGeometry {
+            ok: true, error: "",
+            kind: kind.slice(0, kind.len()),
+            points: points, ring_starts: ring_starts
+        },
+        altitudes_m: altitudes
+    };
+}
+
+// WKT EMPTY (ISO 19125): POINT EMPTY / LINESTRING EMPTY /
+// POLYGON EMPTY parse to an ok geometry with no points.
+// Non-EMPTY input delegates to geo_wkt_parse unchanged.
+fn geo_wkt_parse_empty(text: &String) -> GeoGeometry {
+    var upper = "";
+    var i = 0;
+    while i < text.len() {
+        var b = text.byte_at(i);
+        if b >= 97 && b <= 122 {
+            b = b - 32;
+        }
+        if b >= 65 && b <= 90 {
+            let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+            upper += letters.slice(b - 65, b - 64);
+        } else {
+            upper += text.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    var kind = "";
+    if geo_find_substring(&upper, &"POLYGON") == 0 {
+        kind = "Polygon";
+    } else if geo_find_substring(&upper, &"LINESTRING") == 0 {
+        kind = "LineString";
+    } else if geo_find_substring(&upper, &"POINT") == 0 {
+        kind = "Point";
+    } else {
+        return geo_wkt_parse(text);
+    }
+    if geo_find_substring(&upper, &"EMPTY") < 0 {
+        return geo_wkt_parse(text);
+    }
+    if geo_find_substring(&upper, &"(") >= 0 {
+        return geo_geometry_error(
+            &"WKT EMPTY must not carry coordinates");
+    }
+    return GeoGeometry {
+        ok: true, error: "",
+        kind: kind.slice(0, kind.len()),
+        points: [], ring_starts: [0]
+    };
+}
+fn geo_wkt_empty(kind: &String) -> String {
+    if kind == &"Point" {
+        return "POINT EMPTY";
+    }
+    if kind == &"LineString" {
+        return "LINESTRING EMPTY";
+    }
+    if kind == &"Polygon" {
+        return "POLYGON EMPTY";
+    }
+    return "";
+}
