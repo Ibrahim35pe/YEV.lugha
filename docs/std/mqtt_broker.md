@@ -49,7 +49,7 @@ core ticks every 50 ms for keep-alive, will delay, session
 and message expiry.
 
 Honest limits: no TLS listener (client TLS is in
-std/mqtt5.yev), no bridging/clustering, offline queue
+std/mqtt5.yev), no clustering (bridging: closure batch 12), offline queue
 unbounded, authentication is a single
 configured method with a static challenge/expected
 response (the AUTH packet flow is real; plugging in a
@@ -155,3 +155,19 @@ fn mqtt_broker_persist_string( cursor: &mut MqttBrokerPersistCursor) -> String
 fn mqtt_broker_persist_byte( cursor: &mut MqttBrokerPersistCursor) -> Int
 fn mqtt_broker_load_persistence( state: &mut MqttBrokerState) -> Unit
 ```
+
+## Closure batch 12: bridging
+
+`MqttBridgeConfig` + `MqttBridgeRule` (direction
+in/out/both, wildcard filter on the remainder after the
+source prefix, local/remote prefixes, QoS cap, retain
+mode) with a pure decision layer
+(`mqtt_bridge_validate`, `mqtt_bridge_decide`,
+`mqtt_bridge_decide_all`, loop/hop prevention via the
+`yev-bridge` user property) and an execution layer
+(`mqtt_bridge_run_n`, `mqtt_bridge_serve`) that connects
+to both brokers, forwards with properties preserved,
+queues QoS 1/2 boundedly while a side is down,
+reconnects with backoff and resubscribes, and publishes
+retained `$SYS/bridge/<id>/state` notifications.
+Clustering remains a named remainder.

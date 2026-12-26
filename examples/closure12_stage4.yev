@@ -1,0 +1,190 @@
+// Closure batch 12 (stage 4) outside-developer trial:
+// inheritance pattern-matching downcast + RTTI +
+// formatter-preserved `init`, rotating-body continuous
+// time of impact + CCD step + multi-track binary replay,
+// and MQTT bridging between two brokers.
+//   yevc build examples/closure12_stage4.yev -o /tmp/trial
+//   /tmp/trial [local-port] [remote-port]
+import "../std/game.yev";
+import "../std/mqtt_broker.yev";
+
+abstract class Animal {
+    pub name: String,
+    pub abstract fn speak(self: &Self) -> String;
+}
+class Dog extends Animal {
+    pub breed: String,
+    pub init(name: String, breed: String) {
+        return Dog { name: name, breed: breed };
+    }
+    pub override fn speak(self: &Self) -> String {
+        return "woof";
+    }
+}
+final class Cat extends Animal {
+    pub lives: Int = 9,
+    pub init(name: String) {
+        return Cat { name: name };
+    }
+    pub override fn speak(self: &Self) -> String {
+        return "meow";
+    }
+}
+sealed class Shape {
+}
+class Circle extends Shape {
+    pub r: Float,
+    pub init(r: Float) { return Circle { r: r }; }
+}
+class Square extends Shape {
+    pub s: Float,
+    pub init(s: Float) { return Square { s: s }; }
+}
+
+fn describe(a: Animal) -> String {
+    return match a {
+        Dog { breed: "lab", name, .. } => "lab:" + name,
+        Dog(d) => "dog:" + d.breed,
+        Cat { lives, .. } => "cat:" + to_string(lives),
+        _ => "other"
+    };
+}
+fn area(s: Shape) -> Float {
+    // Sealed: covering both subclasses is exhaustive.
+    return match s {
+        Circle(c) => 3.141592653589793 * c.r * c.r,
+        Square { s: side, .. } => side * side
+    };
+}
+
+fn parse_port(text: &String, fallback: Int) -> Int {
+    var value = 0;
+    var i = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b < 48 || b > 57 {
+            return fallback;
+        }
+        value = value * 10 + (b - 48);
+        i = i + 1;
+    }
+    if value < 1 || value > 65535 {
+        return fallback;
+    }
+    return value;
+}
+
+fn main() -> Int {
+    // Inheritance: pattern downcast, RTTI, init.
+    let rex: Animal = Dog::new("rex", "lab");
+    println(describe(rex));
+    let tom: Animal = Cat::new("tom");
+    println(describe(tom));
+    println("circle area "
+        + to_string(toInt(area(Circle::new(2.0)) * 100.0)));
+    let dog: Animal = Dog::new("fido", "pug");
+    println("rtti " + class_metadata(&dog));
+    let cat: Animal = Cat::new("tom");
+    println("depth " + to_string(class_depth(&dog))
+        + " final " + to_string(class_is_final(&cat)));
+
+    // Game: a fast rotating bar cannot tunnel through a
+    // small target, and a CCD step bounces a fast box.
+    var bar = game_body_new(0.0, 0.0, 3.0, 0.2, 1.0);
+    bar.ang_vel_deg = 720.0;
+    var target = game_body_new(0.0, 2.5, 0.3, 0.3, 1.0);
+    target.immovable = true;
+    let hit = game_body_toi(&bar, &target, 0.5);
+    println("rotating toi hit=" + to_string(hit.hit)
+        + " time_ms=" + to_string(toInt(hit.time * 1000.0)));
+    var bodies: List<GameBody> = [];
+    var fast = game_body_new(0.0, 0.0, 0.5, 0.5, 1.0);
+    fast.vx = 60.0;
+    fast.restitution = 1.0;
+    fast.friction = 0.0;
+    bodies.push(fast);
+    var wall = game_body_new(5.0, 0.0, 0.5, 5.0, 1.0);
+    wall.immovable = true;
+    wall.restitution = 1.0;
+    wall.friction = 0.0;
+    bodies.push(wall);
+    let contacts = game_bodies_step_ccd(&mut bodies, 0.2, 0.0);
+    println("ccd contacts=" + to_string(contacts)
+        + " x=" + to_string(bodies[0].x)
+        + " vx=" + to_string(bodies[0].vx));
+
+    // Multi-track binary replay (two lockstep players).
+    var track0: List<GameInput> = [
+        game_input_from_buttons(GAME_BUTTON_RIGHT),
+        game_input_from_buttons(GAME_BUTTON_RIGHT),
+        game_input_from_buttons(GAME_BUTTON_JUMP)
+    ];
+    var track1: List<GameInput> = [
+        game_input_from_buttons(GAME_BUTTON_LEFT),
+        game_input_from_buttons(0),
+        game_input_from_buttons(0)
+    ];
+    let replay = game_replay_encode_multi(
+        &[track0, track1], 42);
+    let info = game_replay_binary_info(&replay);
+    let frame = game_replay_binary_frame_at(&replay, 2);
+    println("replay v" + to_string(info.version)
+        + " players=" + to_string(info.player_count)
+        + " frame2=" + to_string(frame.inputs[0].buttons)
+        + "," + to_string(frame.inputs[1].buttons));
+
+    // MQTT bridging between two brokers on loopback.
+    var local_port = 18893;
+    var remote_port = 18894;
+    if arg_count() > 1 {
+        local_port = parse_port(&arg(1), local_port);
+    }
+    if arg_count() > 2 {
+        remote_port = parse_port(&arg(2), remote_port);
+    }
+    spawn(|| -> Int {
+        return mqtt_broker_serve(
+            local_port, &mqtt_broker_config());
+    });
+    spawn(|| -> Int {
+        return mqtt_broker_serve(
+            remote_port, &mqtt_broker_config());
+    });
+    sleep_ms(300);
+    var bridge = mqtt_bridge_config(&"trial",
+        &"127.0.0.1", local_port,
+        &"127.0.0.1", remote_port);
+    bridge.rules.push(mqtt_bridge_rule(
+        MQTT_BRIDGE_BOTH, &"#", &"local", &"remote"));
+    println("bridge validate=["
+        + mqtt_bridge_validate(&bridge) + "]");
+    let bridge_cfg = mqtt_bridge_clone_config(&bridge);
+    spawn(|| -> Int {
+        let stats = mqtt_bridge_run_n(&bridge_cfg, 2, 10000);
+        println("bridge forwarded in="
+            + to_string(stats.forwarded_in)
+            + " out=" + to_string(stats.forwarded_out));
+        return 0;
+    });
+    sleep_ms(500);
+    let local_opts = mqtt5_connect_options(&"trial-local");
+    var local = mqtt5_connect(
+        &"127.0.0.1", local_port, &local_opts);
+    mqtt5_subscribe(&mut local.conn, &"local/hum", 1);
+    let remote_opts = mqtt5_connect_options(&"trial-remote");
+    var remote = mqtt5_connect(
+        &"127.0.0.1", remote_port, &remote_opts);
+    mqtt5_subscribe(&mut remote.conn, &"remote/temp", 1);
+    mqtt5_publish_simple(&mut local.conn,
+        &"local/temp", &"21", 1, false);
+    let got_remote = mqtt5_recv_message(&mut remote.conn);
+    println("bridged to remote: " + got_remote.message.topic
+        + "=" + got_remote.message.payload);
+    mqtt5_publish_simple(&mut remote.conn,
+        &"remote/hum", &"40", 1, false);
+    let got_local = mqtt5_recv_message(&mut local.conn);
+    println("bridged to local: " + got_local.message.topic
+        + "=" + got_local.message.payload);
+    sleep_ms(500);
+    return 0;
+}

@@ -58,11 +58,12 @@ mem_known=true
 - `struct DeviceBattery`
 - `struct DeviceNetCounters`
 - `struct DeviceMount`
+- `struct DeviceDiskUsage`
 - `struct DeviceProcess`
 
 ## Functions
 
-71 top-level functions. Methods on the types above are documented by their declarations in `std/device.yev` and by `yevc doc std/device.yev`.
+76 top-level functions. Methods on the types above are documented by their declarations in `std/device.yev` and by `yevc doc std/device.yev`.
 
 ```text
 fn device_copy(s: &String) -> String
@@ -136,4 +137,9 @@ fn device_process_ids() -> List<Int>
 fn device_power_supply_names() -> List<String>
 fn device_batteries() -> List<DeviceBattery>
 fn device_thermal_zones_milli_c() -> List<Int>
+fn device_disk_invalid(path: &String, errno: Int) -> DeviceDiskUsage
+fn device_blocks_bytes(blocks: Int, unit: Int) -> Int
+fn device_parse_disk_usage(fields: &List<Int>, path: &String) -> DeviceDiskUsage
+fn device_disk_usage(path: &String) -> DeviceDiskUsage
+fn device_disk_usages() -> List<DeviceDiskUsage>
 ```

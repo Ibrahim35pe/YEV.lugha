@@ -19,8 +19,10 @@ item is checked by the acceptance suite; anything not listed
 is a named gap below, not an implied feature.
 
 1. `requires`/`ensures` on free functions, methods, eager
-   generators and trait implementations; `result` in
-   `ensures`; `old(expr)` snapshots taken on entry.
+   generators, trait implementations, `async fn` (stage 7),
+   actor handlers and `lazy generator fn` (closure batch
+   12); `result` in `ensures`; `old(expr)` snapshots taken
+   on entry.
 2. Class `invariant` clauses checked on entry to and exit
    from exported (pub/protected) instance methods and
    properties, and on exit from associated constructors
@@ -115,11 +117,29 @@ while i < n
   (renamed declarations would reference unrenamed names),
   and an ancestor declared later in the same file still
   contributes no clauses.
-- Contracts are not supported on `async fn`, actor
-  handlers or `lazy generator fn` (E002 with guidance);
-  wrap the call or check inside the body. There is no
-  static prover: a contract that passes is one that was
-  checked on the inputs that ran.
+- `async fn` contracts (stage 7): `requires` is checked
+  when the async function is called, `ensures` after the
+  awaited body completes, with `result` the awaited value.
+- Actor handler contracts (closure batch 12): the wrapper
+  runs on the actor thread, so `requires`/`ensures` see
+  the state the handler sees, including `old(self.field)`;
+  a violation panics naming the handler. The synthetic
+  contract inner is not a message — no handle/`try_*`
+  method exists for it. Tell and ask handlers, and generic
+  actors, are covered.
+- `lazy generator fn` contracts (closure batch 12):
+  `requires` is checked in the caller, before the producer
+  thread spawns; `ensures` is checked in the producer for
+  every yielded element, with `result` bound to that
+  element and `old(...)` snapshotted at producer entry. A
+  violating element is never delivered. There is no final
+  `ensures` check on exhaustion (no final `result`
+  exists). A class `lazy generator fn` method keeps its
+  eager-body form (a class `self` cannot cross to a
+  producer thread) with the same per-element `ensures`.
+  Checking levels apply to all of these as usual.
+- There is no static prover: a contract that passes is
+  one that was checked on the inputs that ran.
 - Levels: `off` (nothing evaluated), `pre` (requires),
   `ensure` (+ ensures/old snapshots), `invariant`
   (+ class/loop invariants), `all` (+ loop variants;
@@ -179,10 +199,10 @@ prop_assert(&mut suite, &r);   // into a testkit suite
 ## Classification
 
 - Runtime contracts: **complete against the criteria
-  above**, partial against Eiffel/D in full (same-file
-  contract inheritance, entry-only invariant for
-  async/lazy/owning receivers, no static verification,
-  no contract on async/actor/lazy declarations).
+  above**, partial against Eiffel/D in full
+  (entry-only invariant for async/lazy/owning receivers,
+  no static verification; contract inheritance does not
+  harvest `pkg:`/alias/cfg-gated imports).
 - Property engine: **complete against the criteria
   above**, partial against Hypothesis in full (no
   stateful testing, no database of past failures, no

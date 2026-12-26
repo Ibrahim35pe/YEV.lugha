@@ -318,15 +318,26 @@ partial, 3 documentary) — the counts do not change.
   (RAII `drop`); `init(...)` initializers (closure stage 4,
   desugaring to `fn new(...) -> Self`), associated
   constructors + `super(...)` + field defaults are the
-  mechanism. The formatter prints the desugared form.
+  mechanism. The formatter preserves the written `init`
+  form (closure batch 12), in classes and inherent impls.
 - Container covariance is intentionally absent (invariance).
 - No boxed trait-object type beyond class upcasting.
 - Compile-time reflection sees inherited fields only when the
   whole chain is in the same file (existing reflection limit).
-- Runtime reflection is limited to `is_a`/`downcast`/
-  `class_name`/`class_parent_name`/`class_ancestors`
-  (closure stage 4); no general RTTI/metadata, no
-  pattern-matching downcast.
+- Runtime reflection (closure stage 4 + batch 12):
+  `is_a`/`downcast`, `class_name`/`class_parent_name`/
+  `class_ancestors`, and RTTI over the dynamic class —
+  `class_depth`, `class_is_abstract`/`class_is_final`/
+  `class_is_sealed`, `class_fields`, `class_methods`,
+  `class_traits`, `class_subclasses`, `class_metadata`.
+  Pattern-matching downcast: `Dog(d)`, `Dog`,
+  `Dog { breed, .. }` against a related class scrutinee
+  (match/if-let/let-else/guard/or/nested/borrowed;
+  sealed scrutinees are exhaustive when every direct
+  subclass is covered). Self-host parity for the batch-12
+  surface remains a named gap, as does struct-pattern
+  `let ... else` (the parser cannot tell a downcast
+  struct pattern from an exact one; use `Dog(d)` there).
 - Covariant return types are not allowed (invariant override
   signatures); async/by-value/associated methods cannot be
   virtual.

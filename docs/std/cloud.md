@@ -4,7 +4,8 @@ YEV cloud engine (written in YEV): an HTTP/1.1 client for
 simple cloud-style services, over the TCP syscalls, with
 bounded retries (exponential backoff) and HMAC-SHA256 request
 signing. Responses may be Content-Length or chunked; both are
-decoded. One request per connection (Connection: close).
+decoded. One request per connection by default; keep-alive
+pooling is opt-in (cloud_set_keep_alive).
 
 Signing: when a secret is configured, every request carries
 X-Yev-Timestamp: <unix ms>
@@ -14,14 +15,14 @@ over the canonical string "METHOD\nPATH\nTIMESTAMP\nBODY"
 verify method, path, freshness and body. An API key, when set,
 is sent as X-Api-Key.
 
-Honest limits: plain HTTP only -- this client does not
-speak TLS (std/tls.yev does, separately), so https:// URLs
-are rejected explicitly rather than
-silently downgraded; do not send secrets over untrusted
-networks. There is also no socket timeout builtin, so a peer
-that accepts and then never answers can block a request; the
-retry policy covers connect failures, empty replies, 429 and
-5xx, which are the failures a client can actually observe here.
+Closure12: https:// works over std/tls.yev with mandatory
+certificate + hostname verification against a caller-supplied
+CA bundle (cloud_set_tls / cloud_client_from_url_tls; there is
+no skip-verify mode and no silent downgrade to http), and
+keep-alive connection pooling (cloud_set_keep_alive) reuses
+one plain or TLS connection across requests, with a single
+stale-connection retry for idempotent methods. The retry
+policy covers connect failures, empty replies, 429 and 5xx.
 
 ## Use
 
@@ -89,7 +90,7 @@ url_error=
 
 ## Functions
 
-81 top-level functions. Methods on the types above are documented by their declarations in `std/cloud.yev` and by `yevc doc std/cloud.yev`.
+93 top-level functions. Methods on the types above are documented by their declarations in `std/cloud.yev` and by `yevc doc std/cloud.yev`.
 
 ```text
 fn cloud_copy(s: &String) -> String
@@ -173,4 +174,16 @@ fn cloud_json_element_span(s: &String, arr_start: Int, index: Int) -> CloudJsonS
 fn cloud_json_path_span(body: &String, path: &String) -> CloudJsonSpan
 fn cloud_json_path_text(body: &String, path: &String) -> CloudJsonString
 fn cloud_json_path_int(body: &String, path: &String) -> CloudJsonInt
+fn cloud_empty_tls() -> TlsClient
+fn cloud_set_tls(client: &mut CloudClient, ca_pem: &String, server_name: &String) -> Unit
+fn cloud_client_from_url_tls(url: &String, ca_pem: &String) -> CloudClientResult { let parsed = cloud_parse_url(url); if !parsed.ok { return CloudClientResult { ok: false, client: cloud_client_new(&"", 0), error: cloud_copy(&parsed.error) }; } if !parsed.tls { return CloudClientResult { ok: false, client: cloud_client_new(&"", 0), error: "url is not https" }; } var client = cloud_client_new(&parsed.host, parsed.port); if parsed.path != "/" { client.base_path = cloud_copy(&parsed.path); } cloud_set_tls(&mut client, ca_pem, &""); return CloudClientResult { ok: true, client: client, error: "" }; } // Enable/disable keep-alive pooling. Disabling closes the // pooled connection immediately. fn cloud_set_keep_alive(client: &mut CloudClient, enabled: Bool) -> Unit
+fn cloud_set_keep_alive(client: &mut CloudClient, enabled: Bool) -> Unit
+fn cloud_close_pool(client: &mut CloudClient) -> Unit
+fn cloud_method_idempotent(method: &String) -> Bool
+fn cloud_response_consumed(raw: &String, method: &String) -> Int
+fn cloud_response_keep_alive(raw: &String) -> Bool
+fn cloud_pool_connect(client: &mut CloudClient) -> String
+fn cloud_attempt_mut(client: &mut CloudClient, method: &String, path: &String, body: &String, headers: &List<CloudHeader>, content_type: &String) -> CloudAttemptEx
+fn cloud_sigv4_trim_value(value: &String) -> String
+fn cloud_sigv4_authorization_headers(secret: &String, access_key: &String, region: &String, service: &String, method: &String, path: &String, query: &String, payload: &String, amz_date: &String, date_stamp: &String, headers: &List<CloudHeader>) -> String
 ```

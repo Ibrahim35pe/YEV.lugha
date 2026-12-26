@@ -1,0 +1,31 @@
+// Closure batch 12 stage 8 example: disk usage, SigV4 with
+// arbitrary signed headers, cloud TLS/pooling configuration.
+// Build and run: yevc run examples/closure12_stage8.yev
+import "../std/device.yev";
+import "../std/cloud.yev";
+
+fn main() -> Int {
+    let disk = device_disk_usage(&"/");
+    println("disk valid=" + to_string(disk.valid)
+        + " total_bytes=" + to_string(disk.total_bytes)
+        + " used_percent_x100="
+        + to_string(disk.used_percent_x100));
+    let auth = cloud_sigv4_authorization_headers(
+        &"wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        &"AKIDEXAMPLE", &"us-east-1", &"iam", &"GET",
+        &"/", &"Version=2010-05-08&Action=ListUsers", &"",
+        &"20150830T123600Z", &"20150830",
+        &[cloud_header(&"Host", &"iam.amazonaws.com"),
+          cloud_header(&"X-Amz-Date", &"20150830T123600Z"),
+          cloud_header(&"Content-Type",
+              &"application/x-www-form-urlencoded; charset=utf-8")]);
+    println("sigv4=" + auth);
+    var made = cloud_client_from_url_tls(
+        &"https://api.example.com/v1", &"");
+    println("https client ok=" + to_string(made.ok)
+        + " tls=" + to_string(made.client.use_tls));
+    cloud_set_keep_alive(&mut made.client, true);
+    println("pooling=" + to_string(made.client.keep_alive)
+        + " opened=" + to_string(made.client.pool_opened));
+    return 0;
+}

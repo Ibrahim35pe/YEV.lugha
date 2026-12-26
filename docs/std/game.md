@@ -218,3 +218,18 @@ fn game_input_from_buttons(buttons: Int) -> GameInput
 fn game_replay_encode(frames: &List<GameInput>) -> String
 fn game_replay_decode(text: &String) -> GameReplay
 ```
+
+## Closure batch 12: rotating TOI/CCD, multi-track replay
+
+`game_body_toi(a, b, dt) -> GameToi` finds the earliest
+contact of two oriented boxes under constant linear +
+angular velocity (signed Euclidean separation, Lipschitz
+subdivision + bisection; no tunnelling, grazing included).
+`game_bodies_step_ccd(bodies, dt, gravity)` advances to
+each earliest pairwise TOI, resolves the contact with the
+same impulse model as `game_body_step`, and repeats (max
+8 events). `game_replay_encode_multi` /
+`game_replay_decode_multi` are the multi-track binary
+replay `YEVREPLAY3` (one RLE track per player, 1–16);
+`game_replay_binary_info`, `game_replay_binary_frame_at`
+and `game_replay_binary_merge` read/merge v2 and v3 logs.

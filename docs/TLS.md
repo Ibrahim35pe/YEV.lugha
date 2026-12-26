@@ -276,5 +276,41 @@ verification and SEC1/PKCS#8 keys for both, TLS 1.3 schemes
 directions, P-521 also in TLS 1.2 (Ed448 stays 1.3-only).
 Verified against OpenSSL-generated chains and live
 handshakes both ways in `scripts/check_closure10_stage69.py`.
-Still missing: constant-time audit, AIA over https, live
-OCSP requests. 0-RTT is never sent, deliberately.
+Still missing at that point: constant-time audit, AIA
+over https, live OCSP requests (both closed in batch 12
+below). 0-RTT is never sent, deliberately.
+
+## Update — closure batch 12 track D (2026-12-26)
+
+AIA fetching now works over **https** as well as http
+(`tls_fetch_aia_certificates_with_roots`,
+`tls_http_fetch`): the endpoint is verified against the
+caller's trust anchors with the URI host as SNI/hostname
+— no skip-verify, and plain `tls_fetch_aia_certificates`
+still refuses https because it has no roots. Inside
+`tls_verify_chain_full`, https AIA verifies against the
+same roots as the chain, and the nested connection never
+fetches AIA or OCSP itself, so verification cannot
+recurse. Certificate-supplied URIs are refused if they
+carry userinfo, a fragment or header-injection bytes;
+redirects are followed at most three times and an
+https→http downgrade is refused; bodies are capped at
+1 MiB, chunked encoding is decoded, and DER or PEM
+certificates are accepted.
+
+OCSP **request building** is implemented in
+`std/x509.yev` (`x509_ocsp_build_request`,
+`x509_ocsp_build_request_multi`,
+`x509_ocsp_build_request_sha256`): unsigned RFC 6960
+requests with SHA-1/256/384/512 CertIDs and an optional
+nonce extension, refusing an issuer that does not match
+the leaf. Live fetching (`tls_ocsp_fetch`,
+`tls_ocsp_fetch_der`) POSTs the request over http or
+verified https and validates the response exactly like a
+staple; a declared non-OCSP content type is refused. A
+sent nonce's echo is not required of the responder, and
+signed OCSP requests are not generated. Verified against
+OpenSSL's OCSP responder (request parsing, good/revoked,
+multi-cert) and Python https endpoints in
+`scripts/check_closure12_stage57.py`. Still missing:
+constant-time audit. 0-RTT is never sent, deliberately.

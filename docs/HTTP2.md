@@ -154,16 +154,27 @@ Remaining limits, named plainly:
 
 - No 0-RTT; connection coalescing is decision logic,
   the caller opens/reuses the connection.
-- No background reader thread — the caller drives the
-  event pump (`http2_conn_next_event` /
-  `http2_conn_pump`); `config.timeout_ms` bounds each
-  read/write so a silent peer no longer blocks forever.
-  One connection object is single-threaded; the
-  convenience server handles connections sequentially
-  (streams within a connection are multiplexed).
-- Extended CONNECT / tunnelling works at the connection
-  layer (headers + DATA both ways) but the convenience
-  handler assembles a complete request before running,
-  so it is not a tunnel API.
+- Background reader (closure batch 12):
+  `http2_background_start` moves a connection behind a
+  mutex with a reader thread delivering events on a
+  bounded channel (`http2_background_next`), plus writer
+  helpers for streams, extended CONNECT, DATA, PING,
+  RST, GOAWAY and WINDOW_UPDATE; `config.timeout_ms`
+  stays the idle timeout. A bare connection object is
+  still single-threaded, and the convenience server
+  still handles connections sequentially (streams within
+  a connection are multiplexed). A `send_data` blocked
+  on flow control pumps inline under the lock, so the
+  reader waits for that send; events it queues are
+  delivered afterwards, in wire order.
+- Extended CONNECT tunnel handler (closure batch 12):
+  `http2_serve_once_with_tunnel` /
+  `http2_serve_once_tls_with_tunnel` take a tunnel
+  handler beside the ordinary handler; accepting returns
+  an `on_data(request, chunk, end_stream)` callback
+  whose reply DATA (and optional close) is sent per
+  chunk, so stateful protocols (WebSocket-style) run
+  without assembling a complete request. The earlier
+  greeting/echo decision API is unchanged.
 - Device proof (on-phone network) is the last stage,
   as ordered.

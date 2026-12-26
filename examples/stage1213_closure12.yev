@@ -1,0 +1,94 @@
+// Outside-developer trial for closure batch 12 track E
+// (stages 12-13): QUIC algorithm decision, HyStart++,
+// BBR, pacing/ECN send gate, and an authoritative DNS
+// zone applying UPDATEs and serving/applying IXFR -- the
+// way an app developer would call them.
+//
+// Build: yevc build examples/stage1213_closure12.yev \
+//          -o /tmp/stage1213
+import "../std/quic_closure12.yev";
+import "../std/dns_authoritative.yev";
+
+fn main() -> Int {
+    // 1. Pick a congestion controller from path signals.
+    let algo = quic12_choose_cc(20, 60, 0, 100000);
+    println(quic12_algo_name(algo));
+    println(quic12_choose_cc_reason(20, 60, 0, 100000));
+
+    // 2. HyStart++: a rising round-minimum RTT enters
+    // Conservative Slow Start.
+    var hs = quic12_hystart_new(12000);
+    var window = 12000;
+    var ack = 0;
+    while ack < 10 {
+        let result = quic12_hystart_on_ack(&mut hs, 1200,
+            40, window);
+        window = result.cwnd;
+        ack = ack + 1;
+    }
+    ack = 0;
+    var action = 0;
+    while ack < 10 {
+        let result = quic12_hystart_on_ack(&mut hs, 1200,
+            60, window);
+        window = result.cwnd;
+        if result.action != 0 {
+            action = result.action;
+        }
+        ack = ack + 1;
+    }
+    println(action);
+    println(hs.in_css);
+
+    // 3. BBR execution through the unified gate.
+    var cc = quic12_cc_new(QUIC12_ALGO_BBR, 1200, 0);
+    let gate = quic12_cc_send_gate(&mut cc, 1200, 0);
+    println(gate.allowed);
+    println(gate.mark);
+    quic12_cc_on_send(&mut cc, 1200, gate.mark, 0);
+    let acked = quic12_cc_on_ack(&mut cc, 1200, 1, 40,
+        40, 1, 0, 0, 40);
+    println(acked.ecn_action);
+    println(cc.ecn.state);
+
+    // 4. Authoritative zone + UPDATE applying.
+    var zone = dns12_zone_new(&"example.com",
+        &"ns1.example.com", &"hostmaster.example.com",
+        100, 3600);
+    dns12_zone_add(&mut zone, &dns_make_record(
+        &"www.example.com", DNS_TYPE_A, 300,
+        &dns_rdata_a(&"192.0.2.1")));
+    var ops: List<DnsUpdateOp> = [DnsUpdateOp {
+        kind: DNS_UPDATE_ADD, name: "mail.example.com",
+        rtype: DNS_TYPE_A, ttl: 300,
+        rdata: dns_rdata_a(&"192.0.2.2")
+    }];
+    var pre: List<DnsRawRecord> = [];
+    let update = dns_update_build(7, &"example.com",
+        &pre, &ops);
+    let applied = dns12_zone_apply_update(&mut zone,
+        &update, true);
+    println(applied.rcode);
+    println(applied.new_serial);
+
+    // 5. A secondary at serial 100 applies the IXFR
+    // delta the primary serves from its journal.
+    var secondary = dns12_zone_new(&"example.com",
+        &"ns1.example.com", &"hostmaster.example.com",
+        100, 3600);
+    dns12_zone_add(&mut secondary, &dns_make_record(
+        &"www.example.com", DNS_TYPE_A, 300,
+        &dns_rdata_a(&"192.0.2.1")));
+    let ixfr_query = dns_ixfr_build_query(9,
+        &"example.com", 100);
+    let served = dns12_zone_serve_ixfr(&zone,
+        &ixfr_query, true);
+    println(served.is_axfr);
+    let caught_up = dns12_zone_apply_ixfr(
+        &mut secondary, &served.messages);
+    println(caught_up.ok);
+    println(secondary.serial);
+    println(dns12_zone_lookup(&secondary,
+        &"mail.example.com", DNS_TYPE_A).len());
+    return 0;
+}
