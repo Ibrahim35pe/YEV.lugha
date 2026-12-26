@@ -21413,8 +21413,7 @@ fn lt_var_types(toks: &List<MTok>, d: &LtDecls) -> LtVars {
     var decl_i: List<Int> = [];
     var i: Int = 0;
     while i < d.par_name.len() {
-        if d.par_ty[i].len() > 0
-            && !str_eq(&d.par_name[i], &"self") {
+        if d.par_ty[i].len() > 0 {
             let fi: Int = d.par_fn[i];
             var sa: Int = 0;
             var sb: Int = toks.len();
@@ -21431,7 +21430,26 @@ fn lt_var_types(toks: &List<MTok>, d: &LtDecls) -> LtVars {
                 }
             }
             names.push(dup(&d.par_name[i]));
-            tys.push(dup(&d.par_ty[i]));
+            if str_eq(&d.par_name[i], &"self")
+                && fi >= 0 && fi < d.fn_name.len()
+                && d.fn_owner[fi].len() > 0 {
+                // `self` has the owner's type, so method
+                // calls on it resolve their receiver.
+                var self_ty: String = dup(
+                    &d.fn_owner[fi]);
+                let oti: Int = lt_find_type(
+                    d, &self_ty);
+                if oti >= 0
+                    && d.ty_params[oti].len() > 0 {
+                    self_ty = self_ty + "<";
+                    self_ty = self_ty
+                        + &d.ty_params[oti];
+                    self_ty = self_ty + ">";
+                }
+                tys.push(self_ty);
+            } else {
+                tys.push(dup(&d.par_ty[i]));
+            }
             scope_a.push(sa);
             scope_b.push(sb);
             decl_i.push(sa);
@@ -23303,6 +23321,87 @@ fn lt_owner_matches(d: &LtDecls, owner: &String,
     return false;
 }
 
+// Deterministic generic-method mangling from the
+// signature alone (owner + name + generic parameters +
+// parameter types), like lt_ov_mangled: a generic method
+// hoisted in its own file, summarised into an importing
+// file, and called from a generated concrete declaration
+// must carry the same name in every view. The old
+// whole-file hash suffix made the kept-declaration call
+// reference a name the separately registered imported
+// file never declared.
+fn lt_gm_mangled(d: &LtDecls, fi: Int) -> String {
+    var out: String = "__yev_lt_gm_";
+    out = out + &d.fn_owner[fi];
+    out = out + "_";
+    out = out + &d.fn_name[fi];
+    if d.fn_params[fi].len() > 0 {
+        out = out + "__gen_";
+        out = out + &lt_encode_type(&d.fn_params[fi]);
+    }
+    let params: List<Int> = lt_fn_params(d, fi);
+    var k: Int = 0;
+    while k < params.len() {
+        out = out + "__p_";
+        if d.par_variadic[params[k]] == 1 {
+            out = out + "var_";
+        }
+        if d.par_self[params[k]] > 0 {
+            if d.par_self[params[k]] == 2 {
+                out = out + "ref_";
+            } else if d.par_self[params[k]] == 3 {
+                out = out + "refmut_";
+            }
+            out = out + &lt_encode_type(&d.fn_owner[fi]);
+        } else {
+            out = out + &lt_encode_type(
+                &d.par_ty[params[k]]);
+        }
+        k = k + 1;
+    }
+    if params.len() == 0 {
+        out = out + "__p_none";
+    }
+    return out;
+}
+
+// Deduplicate call candidates by owner+name+signature,
+// preferring the declaration that still carries call
+// shape (generic/default/variadic): a whole-program view
+// can contain both the merged declaration (shape erased
+// by its own file's desugar) and its original-form
+// summary stub. Returns one representative per distinct
+// signature.
+fn lt_dedup_candidates(d: &LtDecls,
+                       cands: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i: Int = 0;
+    while i < cands.len() {
+        let fi: Int = cands[i];
+        var found: Int = 0 - 1;
+        var j: Int = 0;
+        while j < out.len() {
+            if str_eq(&d.fn_owner[out[j]],
+                      &d.fn_owner[fi])
+                && str_eq(&d.fn_name[out[j]],
+                          &d.fn_name[fi])
+                && str_eq(&lt_method_sig_key(d, out[j]),
+                          &lt_method_sig_key(d, fi)) {
+                found = j;
+            }
+            j = j + 1;
+        }
+        if found < 0 {
+            out.push(fi);
+        } else if lt_fn_call_shape(d, fi)
+            && !lt_fn_call_shape(d, out[found]) {
+            out[found] = fi;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
 fn lt_pass_calls(toks: &List<MTok>) -> LtOut {
     let d: LtDecls = lt_scan_decls(toks);
     // deserialize::<T>(text, &"json") from std/data.yev:
@@ -23485,12 +23584,7 @@ fn lt_pass_calls(toks: &List<MTok>) -> LtOut {
                 msg = msg + "`)";
                 lt_die(toks, d.fn_name_i[fi], &"E102", &msg);
             }
-            var mangled: String = "__yev_lt_gm_";
-            mangled = mangled + &owner;
-            mangled = mangled + "_";
-            mangled = mangled + &d.fn_name[fi];
-            mangled = mangled + "_";
-            mangled = mangled + &suffix;
+            let mangled: String = lt_gm_mangled(&d, fi);
             // Owner type with its parameters, for Self.
             var owner_ty: String = dup(&owner);
             var gen_list: List<String> = [];
@@ -23609,8 +23703,7 @@ fn lt_pass_calls(toks: &List<MTok>) -> LtOut {
                 let recv_head: String = lt_type_head(
                     &recv_ty);
                 // Candidate methods with this name.
-                var cand: Int = 0 - 1;
-                var cand_count: Int = 0;
+                var cand_list: List<Int> = [];
                 fi = 0;
                 while fi < d.fn_name.len() {
                     if d.fn_owner[fi].len() > 0
@@ -23619,10 +23712,47 @@ fn lt_pass_calls(toks: &List<MTok>) -> LtOut {
                             || lt_owner_matches(
                                    &d, &d.fn_owner[fi],
                                    &recv_head)) {
-                        cand = fi;
-                        cand_count = cand_count + 1;
+                        cand_list.push(fi);
                     }
                     fi = fi + 1;
+                }
+                let cand_reps: List<Int> =
+                    lt_dedup_candidates(&d, &cand_list);
+                var cand: Int = if cand_reps.len() > 0 {
+                    cand_reps[0]
+                } else {
+                    0 - 1
+                };
+                var cand_count: Int = cand_reps.len();
+                // A generic method summarised from an
+                // imported file arrives as its hoisted
+                // __yev_lt_gm_ free function; recognise it
+                // as the method candidate so a call inside
+                // a generated concrete declaration rewrites
+                // to the same deterministic name the
+                // imported file registers.
+                var gm_direct: String = "";
+                if cand_count == 0 && recv_head.len() > 0 {
+                    var prefix: String = "__yev_lt_gm_";
+                    prefix = prefix + &recv_head;
+                    prefix = prefix + "_";
+                    prefix = prefix + &cname;
+                    prefix = prefix + "__";
+                    fi = 0;
+                    while fi < d.fn_name.len() {
+                        if d.fn_owner[fi].len() == 0
+                            && meta_starts(&d.fn_name[fi],
+                                           &prefix) {
+                            cand = fi;
+                            cand_count = cand_count + 1;
+                            gm_direct = dup(
+                                &d.fn_name[fi]);
+                        }
+                        fi = fi + 1;
+                    }
+                    if cand_count != 1 {
+                        gm_direct = "";
+                    }
                 }
                 if cand_count == 1 {
                     let params_all: List<Int> =
@@ -23639,6 +23769,18 @@ fn lt_pass_calls(toks: &List<MTok>) -> LtOut {
                         }
                         k = k + 1;
                     }
+                    if gm_direct.len() > 0
+                        && params_all.len() > 0 {
+                        let sty: String = dup(
+                            &d.par_ty[params_all[0]]);
+                        if meta_starts(&sty, &"&mut") {
+                            self_kind = 3;
+                        } else if meta_starts(&sty, &"&") {
+                            self_kind = 2;
+                        } else {
+                            self_kind = 1;
+                        }
+                    }
                     let resolved: String = lt_resolve_args(
                         toks, &d, &params, i + 1);
                     let arg_text: String =
@@ -23649,14 +23791,12 @@ fn lt_pass_calls(toks: &List<MTok>) -> LtOut {
                         };
                     if d.fn_params[cand].len() > 0 {
                         // Generic method call.
-                        var mangled: String =
-                            "__yev_lt_gm_";
-                        mangled = mangled
-                            + &d.fn_owner[cand];
-                        mangled = mangled + "_";
-                        mangled = mangled + &cname;
-                        mangled = mangled + "_";
-                        mangled = mangled + &suffix;
+                        let mangled: String =
+                            if gm_direct.len() > 0 {
+                                dup(&gm_direct)
+                            } else {
+                                lt_gm_mangled(&d, cand)
+                            };
                         var text: String = "";
                         if self_kind == 2
                             || self_kind == 3 {
@@ -23739,16 +23879,48 @@ fn lt_pass_calls(toks: &List<MTok>) -> LtOut {
                 && i >= 2 && mt_kind(toks, i - 2) == 0 {
                 // Associated function call Owner::name(..).
                 let owner: String = lt_txt(toks, i - 2);
-                var cand: Int = 0 - 1;
-                var cand_count: Int = 0;
+                var cand_list: List<Int> = [];
                 fi = 0;
                 while fi < d.fn_name.len() {
-                    if str_eq(&d.fn_owner[fi], &owner)
+                    if d.fn_owner[fi].len() > 0
+                        && lt_owner_matches(
+                               &d, &d.fn_owner[fi],
+                               &owner)
                         && str_eq(&d.fn_name[fi], &cname) {
-                        cand = fi;
-                        cand_count = cand_count + 1;
+                        cand_list.push(fi);
                     }
                     fi = fi + 1;
+                }
+                let cand_reps: List<Int> =
+                    lt_dedup_candidates(&d, &cand_list);
+                var cand: Int = if cand_reps.len() > 0 {
+                    cand_reps[0]
+                } else {
+                    0 - 1
+                };
+                var cand_count: Int = cand_reps.len();
+                var gm_direct: String = "";
+                if cand_count == 0 {
+                    var prefix: String = "__yev_lt_gm_";
+                    prefix = prefix + &owner;
+                    prefix = prefix + "_";
+                    prefix = prefix + &cname;
+                    prefix = prefix + "__";
+                    fi = 0;
+                    while fi < d.fn_name.len() {
+                        if d.fn_owner[fi].len() == 0
+                            && meta_starts(&d.fn_name[fi],
+                                           &prefix) {
+                            cand = fi;
+                            cand_count = cand_count + 1;
+                            gm_direct = dup(
+                                &d.fn_name[fi]);
+                        }
+                        fi = fi + 1;
+                    }
+                    if cand_count != 1 {
+                        gm_direct = "";
+                    }
                 }
                 if cand_count == 1 {
                     let params_all: List<Int> =
@@ -23764,13 +23936,12 @@ fn lt_pass_calls(toks: &List<MTok>) -> LtOut {
                     let resolved: String = lt_resolve_args(
                         toks, &d, &params, i + 1);
                     if d.fn_params[cand].len() > 0 {
-                        var mangled: String =
-                            "__yev_lt_gm_";
-                        mangled = mangled + &owner;
-                        mangled = mangled + "_";
-                        mangled = mangled + &cname;
-                        mangled = mangled + "_";
-                        mangled = mangled + &suffix;
+                        let mangled: String =
+                            if gm_direct.len() > 0 {
+                                dup(&gm_direct)
+                            } else {
+                                lt_gm_mangled(&d, cand)
+                            };
                         var text: String = dup(&mangled);
                         if resolved.len() > 0 {
                             text = text + &resolved;
@@ -23789,36 +23960,233 @@ fn lt_pass_calls(toks: &List<MTok>) -> LtOut {
                     }
                 }
             } else {
-                // Free function call: variadic packing.
-                var cand: Int = 0 - 1;
-                var cand_count: Int = 0;
+                // Free function call: resolve named/default/
+                // variadic arguments against the overload
+                // candidate whose shape and literal argument
+                // types match (the name stays plain; the
+                // whole-program overload pass mangles it).
+                // Identical resolved forms are left for that
+                // pass to pick by type.
+                var cand_list: List<Int> = [];
                 fi = 0;
                 while fi < d.fn_name.len() {
                     if d.fn_owner[fi].len() == 0
                         && str_eq(&d.fn_name[fi], &cname) {
-                        cand = fi;
-                        cand_count = cand_count + 1;
+                        cand_list.push(fi);
                     }
                     fi = fi + 1;
                 }
-                if cand_count == 1 {
-                    let params: List<Int> =
-                        lt_fn_params(&d, cand);
-                    var has_variadic: Bool = false;
+                let cand_reps: List<Int> =
+                    lt_dedup_candidates(&d, &cand_list);
+                if cand_reps.len() > 0 {
+                    let pieces: LtRanges = lt_split_top(
+                        toks, i + 2, args_end - 1, &",");
+                    var arg_tys: List<String> = [];
+                    var arg_names: List<String> = [];
                     var k: Int = 0;
-                    while k < params.len() {
-                        if d.par_variadic[params[k]] == 1 {
-                            has_variadic = true;
+                    while k < pieces.starts.len() {
+                        let pa: Int = pieces.starts[k];
+                        let pb: Int = pieces.ends[k];
+                        if mt_kind(toks, pa) == 0
+                            && lt_is(toks, pa + 1, &":") {
+                            arg_names.push(
+                                lt_txt(toks, pa));
+                            arg_tys.push(lt_infer_type(
+                                toks, &d, &vars,
+                                pa + 2, pb));
+                        } else if lt_is(toks, pa, &"..")
+                            && lt_is(toks, pa + 1, &".") {
+                            arg_names.push("...");
+                            arg_tys.push(lt_infer_type(
+                                toks, &d, &vars,
+                                pa + 2, pb));
+                        } else {
+                            arg_names.push("");
+                            arg_tys.push(lt_infer_type(
+                                toks, &d, &vars, pa, pb));
                         }
                         k = k + 1;
                     }
-                    if has_variadic {
-                        let resolved: String =
-                            lt_resolve_args(toks, &d,
-                                            &params, i + 1);
-                        if resolved.len() > 0 {
+                    var best_text: String = "";
+                    var best_score: Int = 0 - 1000000;
+                    var tie_diff: Bool = false;
+                    var ci: Int = 0;
+                    while ci < cand_reps.len() {
+                        let cfi: Int = cand_reps[ci];
+                        let params: List<Int> =
+                            lt_fn_params(&d, cfi);
+                        var has_variadic: Bool = false;
+                        var has_default: Bool = false;
+                        k = 0;
+                        while k < params.len() {
+                            if d.par_variadic[params[k]]
+                                == 1 {
+                                has_variadic = true;
+                            }
+                            if d.par_def_a[params[k]]
+                                >= 0 {
+                                has_default = true;
+                            }
+                            k = k + 1;
+                        }
+                        var has_named: Bool = false;
+                        var has_spread: Bool = false;
+                        k = 0;
+                        while k < arg_names.len() {
+                            if str_eq(&arg_names[k],
+                                      &"...") {
+                                has_spread = true;
+                            } else if arg_names[k].len()
+                                > 0 {
+                                has_named = true;
+                            }
+                            k = k + 1;
+                        }
+                        // Validity and score.
+                        var ok: Bool = true;
+                        var score: Int = 0;
+                        var positional: Int = 0;
+                        var supplied: List<Int> = [];
+                        k = 0;
+                        while k < params.len() {
+                            supplied.push(0);
+                            k = k + 1;
+                        }
+                        k = 0;
+                        while ok && k < arg_tys.len() {
+                            var pi: Int = 0 - 1;
+                            if arg_names[k].len() > 0
+                                && !str_eq(&arg_names[k],
+                                           &"...") {
+                                var pj: Int = 0;
+                                while pj < params.len() {
+                                    if str_eq(
+                                        &d.par_name[
+                                            params[pj]],
+                                        &arg_names[k]) {
+                                        pi = pj;
+                                    }
+                                    pj = pj + 1;
+                                }
+                                if pi < 0 {
+                                    ok = false;
+                                }
+                            } else if positional
+                                < params.len() {
+                                pi = positional;
+                                if d.par_variadic[
+                                    params[pi]] == 0 {
+                                    positional =
+                                        positional + 1;
+                                }
+                            } else {
+                                ok = false;
+                            }
+                            if ok && pi >= 0 {
+                                supplied[pi] = 1;
+                                var pty: String = dup(
+                                    &d.par_ty[params[pi]]);
+                                if str_eq(&arg_names[k],
+                                          &"...") {
+                                    pty = "List<" + &pty
+                                        + ">";
+                                }
+                                let aty: String = dup(
+                                    &arg_tys[k]);
+                                if aty.len() == 0 {
+                                    score = score + 1;
+                                } else if str_eq(&aty,
+                                                 &pty) {
+                                    score = score + 30;
+                                } else if str_eq(
+                                        &aty,
+                                        &"List<Unknown>")
+                                    && meta_starts(
+                                        &pty, &"List<") {
+                                    score = score + 20;
+                                } else if lt_is_subtype(
+                                    &d, &aty, &pty) {
+                                    score = score + 20;
+                                } else if str_eq(&aty,
+                                                 &"Int")
+                                    && str_eq(&pty,
+                                              &"Float") {
+                                    score = score + 5;
+                                } else {
+                                    score = score - 40;
+                                }
+                            }
+                            k = k + 1;
+                        }
+                        if ok {
+                            k = 0;
+                            while k < params.len() {
+                                if supplied[k] == 0 {
+                                    if d.par_def_a[
+                                            params[k]]
+                                            >= 0 {
+                                        score = score - 1;
+                                    } else if d.par_variadic[
+                                                  params[k]]
+                                              == 1 {
+                                        score = score - 2;
+                                    } else {
+                                        ok = false;
+                                    }
+                                }
+                                k = k + 1;
+                            }
+                        }
+                        if ok {
+                            var resolved: String =
+                                lt_resolve_args(
+                                    toks, &d, &params,
+                                    i + 1);
+                            if resolved.len() == 0 {
+                                resolved = lt_join_sp(
+                                    toks, i + 1,
+                                    args_end);
+                            }
+                            if score > best_score {
+                                best_score = score;
+                                best_text = dup(&resolved);
+                                tie_diff = false;
+                            } else if score == best_score
+                                && !str_eq(&resolved,
+                                           &best_text) {
+                                tie_diff = true;
+                            }
+                        }
+                        ci = ci + 1;
+                    }
+                    if best_text.len() > 0 && !tie_diff {
+                        // Skip a rewrite that only respaces
+                        // the original argument list.
+                        let orig_text: String = lt_join_sp(
+                            toks, i + 1, args_end);
+                        var norm_best: String = "";
+                        var norm_orig: String = "";
+                        var ni: Int = 0;
+                        while ni < best_text.len() {
+                            if best_text.byte_at(ni) != 32 {
+                                norm_best = norm_best
+                                    + &best_text.slice(
+                                        ni, ni + 1);
+                            }
+                            ni = ni + 1;
+                        }
+                        ni = 0;
+                        while ni < orig_text.len() {
+                            if orig_text.byte_at(ni) != 32 {
+                                norm_orig = norm_orig
+                                    + &orig_text.slice(
+                                        ni, ni + 1);
+                            }
+                            ni = ni + 1;
+                        }
+                        if !str_eq(&norm_best, &norm_orig) {
                             var text: String = dup(&cname);
-                            text = text + &resolved;
+                            text = text + &best_text;
                             lt_edit(&mut e, i, args_end,
                                     &text,
                                     lt_line(toks, i));
@@ -23963,20 +24331,98 @@ fn lt_pass_overload(toks: &List<MTok>) -> LtOut {
     var over_names: List<String> = [];
     var fi: Int = 0;
     while fi < d.fn_name.len() {
-        if d.fn_owner[fi].len() == 0 {
-            var count: Int = 0;
+        if d.fn_owner[fi].len() == 0
+            && !meta_starts(&d.fn_name[fi],
+                            &"__yev_lt_") {
+            // Distinct signatures: a summary stub and the
+            // merged declaration of the same function are
+            // one signature, not an overload set.
+            var sigs: List<String> = [];
             var fj: Int = 0;
             while fj < d.fn_name.len() {
                 if d.fn_owner[fj].len() == 0
                     && str_eq(&d.fn_name[fj],
                               &d.fn_name[fi]) {
-                    count = count + 1;
+                    let sig: String = lt_method_sig_key(
+                        &d, fj);
+                    if !lt_in_list(&sigs, &sig) {
+                        sigs.push(sig);
+                    }
                 }
                 fj = fj + 1;
             }
-            if count > 1
+            if sigs.len() > 1
                 && !lt_in_list(&over_names, &d.fn_name[fi]) {
                 over_names.push(dup(&d.fn_name[fi]));
+            }
+        }
+        fi = fi + 1;
+    }
+    // Duplicate signatures are rejected even when they
+    // are the only declarations of the name (then there
+    // is no overload set, but Stage 0 still reports a
+    // duplicate overload, not a duplicate function). A
+    // summary stub duplicating the merged declaration
+    // is not a duplicate.
+    var dup_summary_a: Int = 0 - 1;
+    var dup_summary_b: Int = 0 - 1;
+    var dsti: Int = 0;
+    while dsti < toks.len() {
+        if str_eq(&lt_txt(toks, dsti),
+                  &"__yev_lt_extern_begin") {
+            dup_summary_a = dsti;
+        }
+        if str_eq(&lt_txt(toks, dsti),
+                  &"__yev_lt_extern_end") {
+            dup_summary_b = dsti;
+        }
+        dsti = dsti + 1;
+    }
+    fi = 0;
+    while fi < d.fn_name.len() {
+        if d.fn_owner[fi].len() == 0
+            && !meta_starts(&d.fn_name[fi],
+                            &"__yev_lt_") {
+            var fj: Int = fi + 1;
+            while fj < d.fn_name.len() {
+                if d.fn_owner[fj].len() == 0
+                    && str_eq(&d.fn_name[fj],
+                              &d.fn_name[fi]) {
+                    let pa: List<Int> =
+                        lt_fn_params(&d, fi);
+                    let pb: List<Int> =
+                        lt_fn_params(&d, fj);
+                    var same: Bool =
+                        pa.len() == pb.len();
+                    var k: Int = 0;
+                    while same && k < pa.len() {
+                        if !str_eq(&d.par_ty[pa[k]],
+                                   &d.par_ty[pb[k]])
+                            || d.par_variadic[pa[k]]
+                                != d.par_variadic[pb[k]] {
+                            same = false;
+                        }
+                        k = k + 1;
+                    }
+                    let fi_stub: Bool =
+                        dup_summary_a >= 0
+                        && d.fn_start[fi] > dup_summary_a
+                        && d.fn_start[fi] < dup_summary_b;
+                    let fj_stub: Bool =
+                        dup_summary_a >= 0
+                        && d.fn_start[fj] > dup_summary_a
+                        && d.fn_start[fj] < dup_summary_b;
+                    if same && !fi_stub && !fj_stub {
+                        var msg: String =
+                            "duplicate overload of `";
+                        msg = msg + &d.fn_name[fi];
+                        msg = msg
+                            + "` with the same parameter types; overloads must differ in parameter types";
+                        lt_die(toks, d.fn_name_i[fj],
+                               &"E101", &msg);
+                    }
+                }
+                fj = fj + 1;
             }
         }
         fi = fi + 1;
@@ -23990,7 +24436,23 @@ fn lt_pass_overload(toks: &List<MTok>) -> LtOut {
         return LtOut { toks: [], changed: 0 };
     }
     let vars: LtVars = lt_var_types(toks, &d);
-    // Duplicate signatures are rejected, as in Stage 0.
+    var summary_a: Int = 0 - 1;
+    var summary_b: Int = 0 - 1;
+    var sti: Int = 0;
+    while sti < toks.len() {
+        if str_eq(&lt_txt(toks, sti),
+                  &"__yev_lt_extern_begin") {
+            summary_a = sti;
+        }
+        if str_eq(&lt_txt(toks, sti),
+                  &"__yev_lt_extern_end") {
+            summary_b = sti;
+        }
+        sti = sti + 1;
+    }
+    // Duplicate signatures are rejected, as in Stage 0
+    // (a summary stub duplicating the merged declaration
+    // is not a duplicate).
     fi = 0;
     while fi < d.fn_name.len() {
         if d.fn_owner[fi].len() == 0
@@ -24013,7 +24475,13 @@ fn lt_pass_overload(toks: &List<MTok>) -> LtOut {
                         }
                         k = k + 1;
                     }
-                    if same {
+                    let fi_stub: Bool = summary_a >= 0
+                        && d.fn_start[fi] > summary_a
+                        && d.fn_start[fi] < summary_b;
+                    let fj_stub: Bool = summary_a >= 0
+                        && d.fn_start[fj] > summary_a
+                        && d.fn_start[fj] < summary_b;
+                    if same && !fi_stub && !fj_stub {
                         var msg: String =
                             "duplicate overload of `";
                         msg = msg + &d.fn_name[fi];
@@ -24121,10 +24589,23 @@ fn lt_pass_overload(toks: &List<MTok>) -> LtOut {
             var best: Int = 0 - 1;
             var best_score: Int = 0 - 1000000;
             var tie: Bool = false;
+            // Candidate representatives, deduplicated by
+            // signature (summary stub vs merged decl).
+            var cand_all: List<Int> = [];
             fi = 0;
             while fi < d.fn_name.len() {
                 if d.fn_owner[fi].len() == 0
                     && str_eq(&d.fn_name[fi], &cname) {
+                    cand_all.push(fi);
+                }
+                fi = fi + 1;
+            }
+            let cand_reps: List<Int> =
+                lt_dedup_candidates(&d, &cand_all);
+            var cand_i: Int = 0;
+            while cand_i < cand_reps.len() {
+                fi = cand_reps[cand_i];
+                if true {
                     let params: List<Int> =
                         lt_fn_params(&d, fi);
                     let gen_params: List<String> =
@@ -24175,6 +24656,11 @@ fn lt_pass_overload(toks: &List<MTok>) -> LtOut {
                                 score = score + 1;
                             } else if str_eq(&aty, &pty) {
                                 score = score + 30;
+                            } else if str_eq(
+                                    &aty, &"List<Unknown>")
+                                && meta_starts(&pty,
+                                               &"List<") {
+                                score = score + 20;
                             } else if lt_is_subtype(
                                 &d, &aty, &pty) {
                                 score = score + 20;
@@ -24229,7 +24715,7 @@ fn lt_pass_overload(toks: &List<MTok>) -> LtOut {
                         }
                     }
                 }
-                fi = fi + 1;
+                cand_i = cand_i + 1;
             }
             if best < 0 {
                 var msg: String = "no overload of `";
@@ -24291,6 +24777,860 @@ fn lt_pass_overload(toks: &List<MTok>) -> LtOut {
         i = i + 1;
     }
     return lt_apply_edits(toks, &e, &"", 1);
+}
+
+// ---- method / associated-function overloading ----
+//
+// The core checker/compiler keep one method per name per
+// owner, so overloaded methods desugar to signature-
+// mangled method names, exactly like free overloads
+// (lt_ov_mangled). Mangling is deterministic from the
+// signature alone, so a declaration in an imported file,
+// its extern-summary stub in an importing file, and a
+// call site in either mangle identically. Same-signature
+// declarations in a subclass keep the same mangled name,
+// which preserves the core virtual-dispatch slot; a
+// different signature in a subclass is a new overload
+// with its own name and needs no `override`.
+//
+// When the overload set only becomes overloaded in a
+// subclass (the ancestor declares one plain signature,
+// the subclass adds another), the ancestor declaration
+// stays plain in its own file, so the subclass also gets
+// a generated forwarding overload for the inherited
+// signature that calls super.<plain>(...). Calls through
+// the subclass to the inherited signature rewrite to the
+// forwarding name; calls through the ancestor stay plain.
+
+fn lt_is_op_name(name: &String) -> Bool {
+    return str_eq(name, &"add") || str_eq(name, &"sub")
+        || str_eq(name, &"mul") || str_eq(name, &"div")
+        || str_eq(name, &"rem") || str_eq(name, &"eq")
+        || str_eq(name, &"ne") || str_eq(name, &"lt")
+        || str_eq(name, &"le") || str_eq(name, &"gt")
+        || str_eq(name, &"ge") || str_eq(name, &"neg")
+        || str_eq(name, &"not") || str_eq(name, &"get")
+        || str_eq(name, &"drop");
+}
+
+// Signature identity of a method declaration: receiver
+// kind plus parameter types after self (written form, so
+// `Self` in a parameter matches across an override).
+fn lt_method_sig_key(d: &LtDecls, fi: Int) -> String {
+    var out: String = "";
+    let params: List<Int> = lt_fn_params(d, fi);
+    var k: Int = 0;
+    var has_self: Bool = false;
+    while k < params.len() {
+        if d.par_self[params[k]] > 0 {
+            has_self = true;
+            out = out + "self";
+            out = out + &int_to_string(
+                d.par_self[params[k]]);
+            out = out + ";";
+        } else {
+            // A variadic parameter and its desugared
+            // List<...> form are the same signature (a
+            // summary stub and the merged declaration).
+            if d.par_variadic[params[k]] == 1 {
+                out = out + "List<";
+                out = out + &d.par_ty[params[k]];
+                out = out + ">";
+            } else {
+                out = out + &d.par_ty[params[k]];
+            }
+            out = out + ";";
+        }
+        k = k + 1;
+    }
+    if !has_self {
+        out = "assoc;" + &out;
+    }
+    if lt_flags_has(&d.fn_flags[fi], &"async") {
+        out = out + "async;";
+    }
+    return out;
+}
+
+fn lt_method_has_self(d: &LtDecls, fi: Int) -> Bool {
+    let params: List<Int> = lt_fn_params(d, fi);
+    var k: Int = 0;
+    while k < params.len() {
+        if d.par_self[params[k]] > 0 {
+            return true;
+        }
+        k = k + 1;
+    }
+    return false;
+}
+
+// Deterministic mangled name for an overloaded method.
+// The owner is deliberately absent: a same-signature
+// override in a subclass must carry the identical name
+// so the core virtual-dispatch slot is shared, and
+// method names are owner-scoped in the core anyway.
+fn lt_method_mangled(d: &LtDecls, fi: Int) -> String {
+    var out: String = "__yev_lt_ovm_";
+    out = out + &d.fn_name[fi];
+    if d.fn_params[fi].len() > 0 {
+        out = out + "__gen_";
+        out = out + &lt_encode_type(&d.fn_params[fi]);
+    }
+    if lt_flags_has(&d.fn_flags[fi], &"async") {
+        out = out + "__async_";
+    }
+    let params: List<Int> = lt_fn_params(d, fi);
+    var k: Int = 0;
+    var any_param: Bool = false;
+    while k < params.len() {
+        if d.par_self[params[k]] > 0 {
+            out = out + "__self";
+            out = out + &int_to_string(
+                d.par_self[params[k]]);
+            any_param = true;
+        } else {
+            out = out + "__p_";
+            if d.par_variadic[params[k]] == 1 {
+                out = out + "var_";
+            }
+            out = out + &lt_encode_type(
+                &d.par_ty[params[k]]);
+            any_param = true;
+        }
+        k = k + 1;
+    }
+    if !any_param {
+        out = out + "__p_none";
+    }
+    return out;
+}
+
+// Is this declaration a trait/interface method or a
+// trait-impl method? Those have one fixed signature and
+// are never overloaded (a second declaration is the core
+// duplicate/trait-mismatch error, as in Stage 0).
+fn lt_decl_in_trait(d: &LtDecls, fi: Int) -> Bool {
+    let ti: Int = lt_find_type(d, &d.fn_owner[fi]);
+    if ti >= 0
+        && (str_eq(&d.ty_kind[ti], &"trait")
+            || str_eq(&d.ty_kind[ti], &"interface")) {
+        return true;
+    }
+    var ii: Int = 0;
+    while ii < d.imp_owner.len() {
+        if d.fn_start[fi] >= d.imp_body_a[ii]
+            && d.fn_start[fi] < d.imp_body_b[ii]
+            && d.imp_trait[ii].len() > 0 {
+            return true;
+        }
+        ii = ii + 1;
+    }
+    return false;
+}
+
+fn lt_method_candidate(d: &LtDecls, fi: Int) -> Bool {
+    return d.fn_owner[fi].len() > 0
+        && !meta_starts(&d.fn_name[fi], &"$")
+        && !meta_starts(&d.fn_name[fi], &"__yev_lt_")
+        && !lt_is_op_name(&d.fn_name[fi])
+        && !lt_decl_in_trait(d, fi);
+}
+
+// Distance from recv_head up to owner in the class chain,
+// or -1 when owner is not recv_head or an ancestor.
+fn lt_owner_distance(d: &LtDecls, owner: &String,
+                     recv_head: &String) -> Int {
+    var cur: String = dup(recv_head);
+    var steps: Int = 0;
+    while cur.len() > 0 && steps < 64 {
+        if str_eq(&cur, owner) {
+            return steps;
+        }
+        let ti: Int = lt_find_type(d, &cur);
+        if ti < 0 || d.ty_parent[ti].len() == 0 {
+            return 0 - 1;
+        }
+        let parent: String = dup(&d.ty_parent[ti]);
+        cur = if lt_type_args(&parent).len() > 0 {
+            lt_generated_name(&parent)
+        } else {
+            lt_type_head(&parent)
+        };
+        steps = steps + 1;
+    }
+    return 0 - 1;
+}
+
+fn lt_pass_method_overload(toks: &List<MTok>) -> LtOut {
+    let d: LtDecls = lt_scan_decls(toks);
+    // Decide which declarations mangle.
+    var mangled: List<Int> = [];
+    var any_set: Bool = false;
+    var fi: Int = 0;
+    while fi < d.fn_name.len() {
+        mangled.push(0);
+        fi = fi + 1;
+    }
+    fi = 0;
+    while fi < d.fn_name.len() {
+        if lt_method_candidate(&d, fi) {
+            // Distinct signatures for this owner+name: a
+            // summary stub and the merged declaration of
+            // the same method are one signature, not an
+            // overload set.
+            var owner_sigs: List<String> = [];
+            var fj: Int = 0;
+            while fj < d.fn_name.len() {
+                if lt_method_candidate(&d, fj)
+                    && str_eq(&d.fn_owner[fj],
+                              &d.fn_owner[fi])
+                    && str_eq(&d.fn_name[fj],
+                              &d.fn_name[fi])
+                    && lt_method_has_self(&d, fj)
+                        == lt_method_has_self(&d, fi) {
+                    let sig: String = lt_method_sig_key(
+                        &d, fj);
+                    if !lt_in_list(&owner_sigs, &sig) {
+                        owner_sigs.push(sig);
+                    }
+                }
+                fj = fj + 1;
+            }
+            let owner_count: Int = owner_sigs.len();
+            if owner_count > 1 {
+                mangled[fi] = 1;
+                any_set = true;
+            } else {
+                // A single declaration that adds a new
+                // signature to an inherited set, or
+                // overrides a signature of an overloaded
+                // ancestor set, mangles too.
+                let my_sig: String = lt_method_sig_key(
+                    &d, fi);
+                fj = 0;
+                while fj < d.fn_name.len() {
+                    if lt_method_candidate(&d, fj)
+                        && !str_eq(&d.fn_owner[fj],
+                                   &d.fn_owner[fi])
+                        && str_eq(&d.fn_name[fj],
+                                  &d.fn_name[fi])
+                        && lt_method_has_self(&d, fj)
+                            == lt_method_has_self(&d, fi)
+                        && lt_owner_distance(
+                               &d, &d.fn_owner[fj],
+                               &d.fn_owner[fi]) > 0
+                        && !lt_flags_has(
+                               &d.fn_flags[fj],
+                               &"private") {
+                        if !str_eq(
+                            &lt_method_sig_key(&d, fj),
+                            &my_sig) {
+                            mangled[fi] = 1;
+                            any_set = true;
+                        }
+                    }
+                    fj = fj + 1;
+                }
+            }
+        }
+        fi = fi + 1;
+    }
+    if !any_set {
+        return LtOut { toks: [], changed: 0 };
+    }
+    let vars: LtVars = lt_var_types(toks, &d);
+    var e: LtEdits = lt_edits_new();
+    var append: String = "";
+    let append_line: Int = lt_line(toks, toks.len() - 1);
+    // Summary region (extern stubs), when present:
+    // forwarding declarations for owners declared there
+    // belong to the imported file's own registration, not
+    // to this file.
+    var summary_a: Int = 0 - 1;
+    var summary_b: Int = 0 - 1;
+    var ti2: Int = 0;
+    while ti2 < toks.len() {
+        if str_eq(&lt_txt(toks, ti2),
+                  &"__yev_lt_extern_begin") {
+            summary_a = ti2;
+        }
+        if str_eq(&lt_txt(toks, ti2),
+                  &"__yev_lt_extern_end") {
+            summary_b = ti2;
+        }
+        ti2 = ti2 + 1;
+    }
+    // Rename mangled declarations.
+    fi = 0;
+    while fi < d.fn_name.len() {
+        if mangled[fi] == 1 {
+            lt_edit(&mut e, d.fn_name_i[fi],
+                    d.fn_name_i[fi] + 1,
+                    &lt_method_mangled(&d, fi),
+                    lt_line(toks, d.fn_name_i[fi]));
+        }
+        fi = fi + 1;
+    }
+    // Forwarding overloads for inherited plain signatures
+    // in owners that added an overload.
+    var fwd_done: List<String> = [];
+    fi = 0;
+    while fi < d.fn_name.len() {
+        if mangled[fi] == 1
+            && !(summary_a >= 0 && fi >= 0
+                 && d.fn_start[fi] > summary_a
+                 && d.fn_start[fi] < summary_b) {
+            let owner: String = dup(&d.fn_owner[fi]);
+            let mname: String = dup(&d.fn_name[fi]);
+            let has_self: Bool = lt_method_has_self(
+                &d, fi);
+            // Inherited candidates for this owner+name.
+            var fj: Int = 0;
+            while fj < d.fn_name.len() {
+                if lt_method_candidate(&d, fj)
+                    && mangled[fj] == 0
+                    && d.fn_params[fj].len() == 0
+                    && !str_eq(&d.fn_owner[fj], &owner)
+                    && str_eq(&d.fn_name[fj], &mname)
+                    && lt_method_has_self(&d, fj)
+                        == has_self
+                    && lt_owner_distance(
+                           &d, &d.fn_owner[fj],
+                           &owner) > 0
+                    && !lt_flags_has(&d.fn_flags[fj],
+                                     &"private")
+                    && !lt_flags_has(&d.fn_flags[fj],
+                                     &"abstract") {
+                    // Not overridden in owner, and the
+                    // nearest declaration of its signature.
+                    let sig: String = lt_method_sig_key(
+                        &d, fj);
+                    var overridden: Bool = false;
+                    var nearer: Bool = false;
+                    var fk: Int = 0;
+                    while fk < d.fn_name.len() {
+                        if lt_method_candidate(&d, fk)
+                            && str_eq(&d.fn_name[fk],
+                                      &mname)
+                            && lt_method_has_self(
+                                   &d, fk) == has_self
+                            && str_eq(
+                                &lt_method_sig_key(
+                                    &d, fk),
+                                &sig) {
+                            if str_eq(&d.fn_owner[fk],
+                                      &owner) {
+                                overridden = true;
+                            } else if lt_owner_distance(
+                                          &d,
+                                          &d.fn_owner[fk],
+                                          &owner) >= 0
+                                && lt_owner_distance(
+                                       &d,
+                                       &d.fn_owner[fk],
+                                       &owner)
+                                    < lt_owner_distance(
+                                          &d,
+                                          &d.fn_owner[fj],
+                                          &owner) {
+                                nearer = true;
+                            }
+                        }
+                        fk = fk + 1;
+                    }
+                    let fwd_name: String =
+                        lt_method_mangled(&d, fj);
+                    var fwd_key: String = dup(&owner);
+                    fwd_key = fwd_key + "::";
+                    fwd_key = fwd_key + &fwd_name;
+                    if !overridden && !nearer
+                        && !lt_in_list(&fwd_done,
+                                       &fwd_key) {
+                        fwd_done.push(fwd_key);
+                        // Parameter list and argument list
+                        // from the ancestor declaration,
+                        // with Self bound to the ancestor.
+                        let params: List<Int> =
+                            lt_fn_params(&d, fj);
+                        var par_text: String = "";
+                        var arg_text: String = "";
+                        var k: Int = 0;
+                        var first: Bool = true;
+                        var first_arg: Bool = true;
+                        while k < params.len() {
+                            let pi: Int = params[k];
+                            if !first {
+                                par_text = par_text + ", ";
+                            }
+                            first = false;
+                            if d.par_self[pi] > 0 {
+                                par_text = par_text
+                                    + "self: ";
+                                if d.par_self[pi] == 2 {
+                                    par_text = par_text
+                                        + "&Self";
+                                } else if d.par_self[pi]
+                                    == 3 {
+                                    par_text = par_text
+                                        + "&mut Self";
+                                } else {
+                                    par_text = par_text
+                                        + "Self";
+                                }
+                            } else {
+                                par_text = par_text
+                                    + &d.par_name[pi];
+                                par_text = par_text + ": ";
+                                var pty: String = dup(
+                                    &d.par_ty[pi]);
+                                if str_eq(&pty, &"Self") {
+                                    pty = dup(
+                                        &d.fn_owner[fj]);
+                                }
+                                if d.par_variadic[pi]
+                                    == 1 {
+                                    par_text = par_text
+                                        + "List<";
+                                    par_text = par_text
+                                        + &pty;
+                                    par_text = par_text
+                                        + ">";
+                                } else {
+                                    par_text = par_text
+                                        + &pty;
+                                }
+                                if !first_arg {
+                                    arg_text = arg_text
+                                        + ", ";
+                                }
+                                first_arg = false;
+                                arg_text = arg_text
+                                    + &d.par_name[pi];
+                            }
+                            k = k + 1;
+                        }
+                        var ret: String = dup(
+                            &d.fn_ret[fj]);
+                        if str_eq(&ret, &"Self") {
+                            ret = dup(&d.fn_owner[fj]);
+                        }
+                        var vis: String = "";
+                        if lt_flags_has(&d.fn_flags[fj],
+                                        &"pub") {
+                            vis = "pub ";
+                        } else if lt_flags_has(
+                            &d.fn_flags[fj],
+                            &"protected") {
+                            vis = "protected ";
+                        }
+                        let owner_ty: String = dup(&owner);
+                        append = append + "impl ";
+                        append = append + &owner_ty;
+                        append = append + " { ";
+                        append = append + &vis;
+                        if lt_flags_has(&d.fn_flags[fj],
+                                        &"async") {
+                            append = append + "async ";
+                        }
+                        append = append + "fn ";
+                        append = append + &fwd_name;
+                        append = append + "(";
+                        append = append + &par_text;
+                        append = append + ") -> ";
+                        append = append + &ret;
+                        append = append + " { return ";
+                        if has_self {
+                            append = append + "super.";
+                            append = append + &mname;
+                        } else {
+                            append = append
+                                + &d.fn_owner[fj];
+                            append = append + "::";
+                            append = append + &mname;
+                        }
+                        append = append + "(";
+                        append = append + &arg_text;
+                        append = append + "); } }\n";
+                    }
+                }
+                fj = fj + 1;
+            }
+        }
+        fi = fi + 1;
+    }
+    // Call sites.
+    var i: Int = 0;
+    while i < toks.len() {
+        if mt_kind(toks, i) == 0
+            && lt_is(toks, i + 1, &"(")
+            && !lt_is(toks, i - 1, &"fn")
+            && !meta_starts(&lt_txt(toks, i), &"$")
+            && !meta_starts(&lt_txt(toks, i),
+                            &"__yev_lt_") {
+            let cname: String = lt_txt(toks, i);
+            var recv_head: String = "";
+            var call_has_self: Bool = false;
+            var is_super_call: Bool = false;
+            var call_site: Bool = false;
+            if lt_is(toks, i - 1, &".") {
+                call_site = true;
+                call_has_self = true;
+                if lt_is(toks, i - 2, &"super") {
+                    is_super_call = true;
+                    // Enclosing method's owner, then its
+                    // parent.
+                    var enc: Int = 0 - 1;
+                    var enc_size: Int = toks.len() + 1;
+                    fi = 0;
+                    while fi < d.fn_name.len() {
+                        if d.fn_body_a[fi] >= 0
+                            && i >= d.fn_body_a[fi]
+                            && i < d.fn_body_b[fi]
+                            && d.fn_body_b[fi]
+                                - d.fn_body_a[fi]
+                                < enc_size {
+                            enc = fi;
+                            enc_size = d.fn_body_b[fi]
+                                - d.fn_body_a[fi];
+                        }
+                        fi = fi + 1;
+                    }
+                    if enc >= 0
+                        && d.fn_owner[enc].len() > 0 {
+                        let oti: Int = lt_find_type(
+                            &d, &d.fn_owner[enc]);
+                        if oti >= 0
+                            && d.ty_parent[oti].len()
+                                > 0 {
+                            recv_head = lt_type_head(
+                                &d.ty_parent[oti]);
+                        }
+                    }
+                } else {
+                    let recv_a: Int = lt_primary_start(
+                        toks, i - 1);
+                    let recv_ty: String = lt_infer_type(
+                        toks, &d, &vars, recv_a, i - 1);
+                    recv_head = lt_type_head(&recv_ty);
+                }
+            } else if lt_is(toks, i - 1, &"::")
+                && i >= 2 && mt_kind(toks, i - 2) == 0 {
+                call_site = true;
+                call_has_self = false;
+                recv_head = lt_txt(toks, i - 2);
+                if str_eq(&recv_head, &"super") {
+                    is_super_call = true;
+                    var enc: Int = 0 - 1;
+                    var enc_size: Int = toks.len() + 1;
+                    fi = 0;
+                    while fi < d.fn_name.len() {
+                        if d.fn_body_a[fi] >= 0
+                            && i >= d.fn_body_a[fi]
+                            && i < d.fn_body_b[fi]
+                            && d.fn_body_b[fi]
+                                - d.fn_body_a[fi]
+                                < enc_size {
+                            enc = fi;
+                            enc_size = d.fn_body_b[fi]
+                                - d.fn_body_a[fi];
+                        }
+                        fi = fi + 1;
+                    }
+                    if enc >= 0
+                        && d.fn_owner[enc].len() > 0 {
+                        let oti: Int = lt_find_type(
+                            &d, &d.fn_owner[enc]);
+                        if oti >= 0
+                            && d.ty_parent[oti].len()
+                                > 0 {
+                            recv_head = lt_type_head(
+                                &d.ty_parent[oti]);
+                        }
+                    }
+                }
+            }
+            if call_site && recv_head.len() > 0 {
+                // Candidates in the receiver chain.
+                var cand: List<Int> = [];
+                var cand_dist: List<Int> = [];
+                fi = 0;
+                while fi < d.fn_name.len() {
+                    if lt_method_candidate(&d, fi)
+                        && str_eq(&d.fn_name[fi], &cname)
+                        && lt_method_has_self(&d, fi)
+                            == call_has_self {
+                        let dist: Int = lt_owner_distance(
+                            &d, &d.fn_owner[fi],
+                            &recv_head);
+                        if dist >= 0
+                            && !(dist > 0
+                                 && lt_flags_has(
+                                        &d.fn_flags[fi],
+                                        &"private")) {
+                            cand.push(fi);
+                            cand_dist.push(dist);
+                        }
+                    }
+                    fi = fi + 1;
+                }
+                // Only act when the set is overloaded in
+                // this chain (a mangled declaration, or
+                // several distinct signatures).
+                var set_overloaded: Bool = false;
+                var ci: Int = 0;
+                while ci < cand.len() {
+                    if mangled[cand[ci]] == 1 {
+                        set_overloaded = true;
+                    }
+                    var cj: Int = ci + 1;
+                    while cj < cand.len() {
+                        if !str_eq(
+                            &lt_method_sig_key(
+                                &d, cand[ci]),
+                            &lt_method_sig_key(
+                                &d, cand[cj])) {
+                            set_overloaded = true;
+                        }
+                        cj = cj + 1;
+                    }
+                    ci = ci + 1;
+                }
+                if set_overloaded && cand.len() > 0 {
+                    let args_end: Int = lt_match(
+                        toks, i + 1);
+                    let pieces: LtRanges = lt_split_top(
+                        toks, i + 2, args_end - 1, &",");
+                    var arg_tys: List<String> = [];
+                    var arg_names: List<String> = [];
+                    var k: Int = 0;
+                    while k < pieces.starts.len() {
+                        let pa: Int = pieces.starts[k];
+                        let pb: Int = pieces.ends[k];
+                        if mt_kind(toks, pa) == 0
+                            && lt_is(toks, pa + 1, &":") {
+                            arg_names.push(
+                                lt_txt(toks, pa));
+                            arg_tys.push(lt_infer_type(
+                                toks, &d, &vars,
+                                pa + 2, pb));
+                        } else if lt_is(toks, pa, &"..")
+                            && lt_is(toks, pa + 1, &".") {
+                            arg_names.push("...");
+                            arg_tys.push(lt_infer_type(
+                                toks, &d, &vars,
+                                pa + 2, pb));
+                        } else {
+                            arg_names.push("");
+                            arg_tys.push(lt_infer_type(
+                                toks, &d, &vars, pa, pb));
+                        }
+                        k = k + 1;
+                    }
+                    var best: Int = 0 - 1;
+                    var best_score: Int = 0 - 1000000;
+                    var tie: Bool = false;
+                    ci = 0;
+                    while ci < cand.len() {
+                        let cfi: Int = cand[ci];
+                        // Shadowed by a nearer declaration
+                        // of the same signature.
+                        var shadowed: Bool = false;
+                        var cj: Int = 0;
+                        while cj < cand.len() {
+                            if cj != ci
+                                && str_eq(
+                                    &lt_method_sig_key(
+                                        &d, cand[cj]),
+                                    &lt_method_sig_key(
+                                        &d, cfi))
+                                && (cand_dist[cj]
+                                        < cand_dist[ci]
+                                    || (cand_dist[cj]
+                                            == cand_dist[ci]
+                                        && cj < ci)) {
+                                shadowed = true;
+                            }
+                            cj = cj + 1;
+                        }
+                        if !shadowed {
+                            let params_all: List<Int> =
+                                lt_fn_params(&d, cfi);
+                            var params: List<Int> = [];
+                            k = 0;
+                            while k < params_all.len() {
+                                if d.par_self[
+                                    params_all[k]] == 0 {
+                                    params.push(
+                                        params_all[k]);
+                                }
+                                k = k + 1;
+                            }
+                            let gen_params: List<String> =
+                                lt_split(
+                                    &d.fn_params[cfi],
+                                    44);
+                            var score: Int = 0;
+                            var ok: Bool = true;
+                            var positional: Int = 0;
+                            k = 0;
+                            while ok
+                                && k < arg_tys.len() {
+                                var pi: Int = 0 - 1;
+                                if arg_names[k].len() > 0
+                                    && !str_eq(
+                                        &arg_names[k],
+                                        &"...") {
+                                    var pj: Int = 0;
+                                    while pj
+                                        < params.len() {
+                                        if str_eq(
+                                            &d.par_name[
+                                                params[pj]],
+                                            &arg_names[k]) {
+                                            pi = pj;
+                                        }
+                                        pj = pj + 1;
+                                    }
+                                    if pi < 0 {
+                                        ok = false;
+                                    }
+                                } else if positional
+                                    < params.len() {
+                                    pi = positional;
+                                    if d.par_variadic[
+                                        params[pi]]
+                                        == 0 {
+                                        positional =
+                                            positional
+                                                + 1;
+                                    }
+                                } else {
+                                    ok = false;
+                                }
+                                if ok && pi >= 0 {
+                                    var pty: String =
+                                        dup(&d.par_ty[
+                                            params[pi]]);
+                                    let aty: String =
+                                        dup(&arg_tys[k]);
+                                    if str_eq(
+                                        &arg_names[k],
+                                        &"...") {
+                                        pty = "List<"
+                                            + &pty + ">";
+                                    }
+                                    if aty.len() == 0 {
+                                        score = score + 1;
+                                    } else if str_eq(
+                                        &aty, &pty) {
+                                        score = score + 30;
+                                    } else if str_eq(
+                                            &aty,
+                                            &"List<Unknown>")
+                                        && meta_starts(
+                                            &pty, &"List<") {
+                                        score = score + 20;
+                                    } else if lt_is_subtype(
+                                        &d, &aty, &pty) {
+                                        score = score + 20;
+                                    } else if gen_params
+                                            .len() > 0
+                                        && lt_pattern_match(
+                                            &pty, &aty,
+                                            &gen_params) {
+                                        score = score + 10;
+                                    } else if str_eq(
+                                            &aty, &"Int")
+                                        && str_eq(
+                                            &pty,
+                                            &"Float") {
+                                        score = score + 5;
+                                    } else {
+                                        ok = false;
+                                    }
+                                }
+                                k = k + 1;
+                            }
+                            if ok {
+                                var required: Int = 0;
+                                k = 0;
+                                while k < params.len() {
+                                    if d.par_def_a[
+                                            params[k]]
+                                            < 0
+                                        && d.par_variadic[
+                                               params[k]]
+                                            == 0 {
+                                        required =
+                                            required + 1;
+                                    }
+                                    k = k + 1;
+                                }
+                                if arg_tys.len()
+                                    < required {
+                                    ok = false;
+                                }
+                                if gen_params.len() > 0 {
+                                    score = score - 1;
+                                }
+                            }
+                            if ok {
+                                if score > best_score {
+                                    best = cfi;
+                                    best_score = score;
+                                    tie = false;
+                                } else if score
+                                    == best_score {
+                                    tie = true;
+                                }
+                            }
+                        }
+                        ci = ci + 1;
+                    }
+                    if best < 0 {
+                        var msg: String =
+                            "no overload of `";
+                        msg = msg + &recv_head;
+                        msg = msg + "::";
+                        msg = msg + &cname;
+                        msg = msg
+                            + "` matches these argument types";
+                        lt_die(toks, i, &"E102", &msg);
+                    }
+                    if tie {
+                        var msg: String =
+                            "ambiguous overload of `";
+                        msg = msg + &recv_head;
+                        msg = msg + "::";
+                        msg = msg + &cname;
+                        msg = msg
+                            + "`; annotate the argument type";
+                        lt_die(toks, i, &"E102", &msg);
+                    }
+                    if mangled[best] == 1 {
+                        lt_edit(
+                            &mut e, i, i + 1,
+                            &lt_method_mangled(&d, best),
+                            lt_line(toks, i));
+                    } else if !is_super_call
+                        && !str_eq(&d.fn_owner[best],
+                                   &recv_head) {
+                        // Inherited plain signature called
+                        // through a subclass that added an
+                        // overload: use the forwarding
+                        // overload name.
+                        lt_edit(
+                            &mut e, i, i + 1,
+                            &lt_method_mangled(&d, best),
+                            lt_line(toks, i));
+                    }
+                    i = args_end - 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return lt_apply_edits(toks, &e, &append, append_line);
 }
 
 fn lt_op_method(op: &String) -> String {
@@ -25767,11 +27107,27 @@ fn lt_class_fields(d: &LtDecls, class_name: &String) -> LtFields {
         var fi: Int = 0;
         while fi < d.fld_name.len() {
             if str_eq(&d.fld_owner[fi], &chain[ci]) {
-                owner.push(dup(&d.fld_owner[fi]));
-                name.push(dup(&d.fld_name[fi]));
-                ty.push(dup(&d.fld_ty[fi]));
-                def_a.push(d.fld_def_a[fi]);
-                def_b.push(d.fld_def_b[fi]);
+                // A summary stub can duplicate a type
+                // declaration; its fields are the same
+                // fields, not additional ones.
+                var dup_field: Bool = false;
+                var di: Int = 0;
+                while di < name.len() {
+                    if str_eq(&owner[di],
+                              &d.fld_owner[fi])
+                        && str_eq(&name[di],
+                                  &d.fld_name[fi]) {
+                        dup_field = true;
+                    }
+                    di = di + 1;
+                }
+                if !dup_field {
+                    owner.push(dup(&d.fld_owner[fi]));
+                    name.push(dup(&d.fld_name[fi]));
+                    ty.push(dup(&d.fld_ty[fi]));
+                    def_a.push(d.fld_def_a[fi]);
+                    def_b.push(d.fld_def_b[fi]);
+                }
             }
             fi = fi + 1;
         }
@@ -28206,11 +29562,128 @@ fn lt_needs_desugar(toks: &List<MTok>) -> Bool {
     var i: Int = 0;
     var depth: Int = 0;
     var free_fns: List<String> = [];
+    // Owner context for method-overload detection: the
+    // enclosing type/impl at brace depth 1, its parent,
+    // and every (owner, method) pair seen so far. A
+    // duplicate pair, or a method whose name an ancestor
+    // also declares (override or added overload), needs
+    // the desugar.
+    var pending_owner: String = "";
+    var pending_parent: String = "";
+    var cur_owner: String = "";
+    var cur_parent: String = "";
+    var type_names_seen: List<String> = [];
+    var type_parents_seen: List<String> = [];
+    var method_owners: List<String> = [];
+    var method_names_seen: List<String> = [];
     while i < toks.len() {
         if lt_is(toks, i, &"{") {
             depth = depth + 1;
+            if depth == 1 && pending_owner.len() > 0 {
+                cur_owner = dup(&pending_owner);
+                cur_parent = dup(&pending_parent);
+                pending_owner = "";
+                pending_parent = "";
+            }
         } else if lt_is(toks, i, &"}") {
+            if depth == 1 {
+                cur_owner = "";
+                cur_parent = "";
+            }
             depth = depth - 1;
+        }
+        if depth == 0 && mt_kind(toks, i) == 0
+            && (lt_is(toks, i, &"class")
+                || lt_is(toks, i, &"struct")
+                || lt_is(toks, i, &"enum")
+                || lt_is(toks, i, &"trait")
+                || lt_is(toks, i, &"interface")
+                || lt_is(toks, i, &"record"))
+            && mt_kind(toks, i + 1) == 0 {
+            pending_owner = lt_txt(toks, i + 1);
+            pending_parent = "";
+            var j: Int = i + 2;
+            while j < toks.len()
+                && !lt_is(toks, j, &"{")
+                && !lt_is(toks, j, &";") {
+                if lt_is(toks, j, &"extends")
+                    && mt_kind(toks, j + 1) == 0 {
+                    pending_parent = lt_txt(toks, j + 1);
+                }
+                j = j + 1;
+            }
+            type_names_seen.push(dup(&pending_owner));
+            type_parents_seen.push(dup(&pending_parent));
+        }
+        if depth == 0 && lt_is(toks, i, &"impl") {
+            // impl Owner / impl Trait for Owner, with an
+            // optional generic parameter list.
+            var j: Int = i + 1;
+            if lt_is(toks, j, &"<") {
+                let close: Int = lt_angle_close(toks, j);
+                if close > j {
+                    j = close + 1;
+                }
+            }
+            pending_owner = "";
+            pending_parent = "";
+            var last_ident: String = "";
+            while j < toks.len()
+                && !lt_is(toks, j, &"{")
+                && !lt_is(toks, j, &";") {
+                if lt_is(toks, j, &"for")
+                    && mt_kind(toks, j + 1) == 0 {
+                    pending_owner = lt_txt(toks, j + 1);
+                } else if mt_kind(toks, j) == 0
+                    && pending_owner.len() == 0 {
+                    last_ident = lt_txt(toks, j);
+                }
+                j = j + 1;
+            }
+            if pending_owner.len() == 0 {
+                pending_owner = dup(&last_ident);
+            }
+        }
+        if depth == 1 && cur_owner.len() > 0
+            && lt_is(toks, i, &"fn")
+            && mt_kind(toks, i + 1) == 0 {
+            let mname: String = lt_txt(toks, i + 1);
+            var mi: Int = 0;
+            while mi < method_names_seen.len() {
+                if str_eq(&method_names_seen[mi], &mname) {
+                    if str_eq(&method_owners[mi],
+                              &cur_owner) {
+                        return true;
+                    }
+                    // Ancestor also declares this name?
+                    var anc: String = dup(&cur_parent);
+                    var steps: Int = 0;
+                    while anc.len() > 0 && steps < 64 {
+                        if str_eq(&method_owners[mi],
+                                  &anc) {
+                            return true;
+                        }
+                        var next_anc: String = "";
+                        var tii: Int = 0;
+                        while tii
+                            < type_names_seen.len() {
+                            if str_eq(
+                                &type_names_seen[tii],
+                                &anc) {
+                                next_anc = dup(
+                                    &type_parents_seen[
+                                        tii]);
+                            }
+                            tii = tii + 1;
+                        }
+                        anc = dup(&next_anc);
+                        steps = steps + 1;
+                    }
+                }
+                mi = mi + 1;
+            }
+            method_owners.push(dup(&cur_owner));
+            method_names_seen.push(mname);
         }
         if lt_is(toks, i, &"?") || lt_is(toks, i, &"@") {
             return true;
@@ -28415,6 +29888,17 @@ fn lt_desugar(src: &String) -> String {
             changed = 1;
             toks = outd.toks;
         }
+        // Method overloading resolves per file (with the
+        // extern summary for imports): mangling is
+        // signature-deterministic and owner-scoped, unlike
+        // free overload sets. It runs before the call pass
+        // so named/default/variadic arguments then resolve
+        // against the unique mangled declaration.
+        var outm: LtOut = lt_pass_method_overload(&toks);
+        if outm.changed == 1 {
+            changed = 1;
+            toks = outm.toks;
+        }
         var out3: LtOut = lt_pass_calls(&toks);
         if out3.changed == 1 {
             changed = 1;
@@ -28472,8 +29956,8 @@ fn lt_desugar(src: &String) -> String {
 //   generated code (derive methods, super rewrite,
 //   signature-mangled overload calls) stays and matches
 //   the separately registered imported declarations.
-//   pkg: imports are not summarised (named remainder for
-//   parser/checker; the compiler merged pass covers them).
+//   `pkg:` imports are summarised through the real
+//   package resolver, exactly like relative imports.
 
 // Does the source declare a generic class/trait/struct/
 // enum template (keyword Name<...>)?
@@ -28500,6 +29984,132 @@ fn lt_has_generic_template(src: &String) -> Bool {
 // deferred marker, a leftover super(...) or a generic
 // template remains, so ordinary merged programs pay only
 // the overload pass they already paid.
+// Does this program declare a method overload set (a
+// duplicate owner+name, or a subclass method whose name
+// an ancestor also declares)? Owner-context scan, like
+// the method-overload trigger in lt_needs_desugar.
+fn lt_has_method_overload(toks: &List<MTok>) -> Bool {
+    var depth: Int = 0;
+    var pending_owner: String = "";
+    var pending_parent: String = "";
+    var cur_owner: String = "";
+    var cur_parent: String = "";
+    var type_names_seen: List<String> = [];
+    var type_parents_seen: List<String> = [];
+    var method_owners: List<String> = [];
+    var method_names_seen: List<String> = [];
+    var i: Int = 0;
+    while i < toks.len() {
+        if lt_is(toks, i, &"{") {
+            depth = depth + 1;
+            if depth == 1 && pending_owner.len() > 0 {
+                cur_owner = dup(&pending_owner);
+                cur_parent = dup(&pending_parent);
+                pending_owner = "";
+                pending_parent = "";
+            }
+        } else if lt_is(toks, i, &"}") {
+            if depth == 1 {
+                cur_owner = "";
+                cur_parent = "";
+            }
+            depth = depth - 1;
+        }
+        if depth == 0 && mt_kind(toks, i) == 0
+            && (lt_is(toks, i, &"class")
+                || lt_is(toks, i, &"struct")
+                || lt_is(toks, i, &"enum")
+                || lt_is(toks, i, &"trait")
+                || lt_is(toks, i, &"interface")
+                || lt_is(toks, i, &"record"))
+            && mt_kind(toks, i + 1) == 0 {
+            pending_owner = lt_txt(toks, i + 1);
+            pending_parent = "";
+            var j: Int = i + 2;
+            while j < toks.len()
+                && !lt_is(toks, j, &"{")
+                && !lt_is(toks, j, &";") {
+                if lt_is(toks, j, &"extends")
+                    && mt_kind(toks, j + 1) == 0 {
+                    pending_parent = lt_txt(toks, j + 1);
+                }
+                j = j + 1;
+            }
+            type_names_seen.push(dup(&pending_owner));
+            type_parents_seen.push(dup(&pending_parent));
+        }
+        if depth == 0 && lt_is(toks, i, &"impl") {
+            var j: Int = i + 1;
+            if lt_is(toks, j, &"<") {
+                let close: Int = lt_angle_close(toks, j);
+                if close > j {
+                    j = close + 1;
+                }
+            }
+            pending_owner = "";
+            pending_parent = "";
+            var last_ident: String = "";
+            while j < toks.len()
+                && !lt_is(toks, j, &"{")
+                && !lt_is(toks, j, &";") {
+                if lt_is(toks, j, &"for")
+                    && mt_kind(toks, j + 1) == 0 {
+                    pending_owner = lt_txt(toks, j + 1);
+                } else if mt_kind(toks, j) == 0
+                    && pending_owner.len() == 0 {
+                    last_ident = lt_txt(toks, j);
+                }
+                j = j + 1;
+            }
+            if pending_owner.len() == 0 {
+                pending_owner = dup(&last_ident);
+            }
+        }
+        if depth == 1 && cur_owner.len() > 0
+            && lt_is(toks, i, &"fn")
+            && mt_kind(toks, i + 1) == 0 {
+            let mname: String = lt_txt(toks, i + 1);
+            var mi: Int = 0;
+            while mi < method_names_seen.len() {
+                if str_eq(&method_names_seen[mi], &mname) {
+                    if str_eq(&method_owners[mi],
+                              &cur_owner) {
+                        return true;
+                    }
+                    var anc: String = dup(&cur_parent);
+                    var steps: Int = 0;
+                    while anc.len() > 0 && steps < 64 {
+                        if str_eq(&method_owners[mi],
+                                  &anc) {
+                            return true;
+                        }
+                        var next_anc: String = "";
+                        var tii: Int = 0;
+                        while tii
+                            < type_names_seen.len() {
+                            if str_eq(
+                                &type_names_seen[tii],
+                                &anc) {
+                                next_anc = dup(
+                                    &type_parents_seen[
+                                        tii]);
+                            }
+                            tii = tii + 1;
+                        }
+                        anc = dup(&next_anc);
+                        steps = steps + 1;
+                    }
+                }
+                mi = mi + 1;
+            }
+            method_owners.push(dup(&cur_owner));
+            method_names_seen.push(mname);
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
 fn lt_resolve_whole(src: &String) -> String {
     if str_eq(&match env(&"YEV_LT_DEBUG") {
         Some(v) => v,
@@ -28522,7 +30132,11 @@ fn lt_resolve_whole(src: &String) -> String {
         || lt_contains(src, &"__yev_lt_pure_check_")
         || lt_contains(src, &"__yev_lt_pure_decl_")
         || has_super
-        || lt_has_generic_template(src);
+        || lt_has_generic_template(src)
+        || lt_contains(src, &"YevLt")
+        || lt_contains(src, &"__yev_lt_extern_begin")
+        || lt_contains(src, &"__yev_lt_ovm_")
+        || lt_has_method_overload(&scan_toks);
     var toks: List<MTok> = meta_tokenize(src);
     var changed_any: Int = 0;
     var iter: Int = 0;
@@ -28544,6 +30158,37 @@ fn lt_resolve_whole(src: &String) -> String {
             if outd.changed == 1 {
                 changed = 1;
                 toks = outd.toks;
+            }
+            // Instantiation/derive generation can leave
+            // call-shape forms inside the generated
+            // declarations (generic-method, default/
+            // variadic/named, Char, operator and method-
+            // overload calls on imported declarations)
+            // that the per-file passes could not rewrite
+            // before the concrete declaration existed.
+            // Rerun those passes on the whole program;
+            // they are idempotent on already-rewritten
+            // forms.
+            var oute: LtOut = lt_pass_expr(&toks);
+            if oute.changed == 1 {
+                changed = 1;
+                toks = oute.toks;
+            }
+            var outm: LtOut =
+                lt_pass_method_overload(&toks);
+            if outm.changed == 1 {
+                changed = 1;
+                toks = outm.toks;
+            }
+            var outc: LtOut = lt_pass_calls(&toks);
+            if outc.changed == 1 {
+                changed = 1;
+                toks = outc.toks;
+            }
+            var outop: LtOut = lt_pass_operators(&toks);
+            if outop.changed == 1 {
+                changed = 1;
+                toks = outop.toks;
             }
         }
         var outo: LtOut = lt_pass_overload(&toks);
@@ -28614,11 +30259,233 @@ fn lt_extern_fn_stub(toks: &List<MTok>, d: &LtDecls,
         if def.len() > 0 {
             out = out + &def;
         } else {
-            out = out + "panic(\"extern\")";
+            out = out + "panic(\"__yev_lt_extern_stub\")";
         }
         out = out + "; }\n";
     } else {
-        out = out + " { panic(\"extern\"); }\n";
+        out = out + " { panic(\"__yev_lt_extern_stub\"); }\n";
+    }
+    return out;
+}
+
+// Does this declaration carry call-shape information the
+// desugar erases (generic method, default or variadic
+// parameter, method overload set)? Such declarations are
+// summarised from the original source, not the desugared
+// one, so call sites in an importing file (or inside a
+// generated concrete declaration) rewrite exactly as
+// they would in the declaring file.
+fn lt_fn_call_shape(d: &LtDecls, fi: Int) -> Bool {
+    if d.fn_owner[fi].len() > 0
+        && d.fn_params[fi].len() > 0 {
+        return true;
+    }
+    var pi: Int = 0;
+    while pi < d.par_fn.len() {
+        if d.par_fn[pi] == fi
+            && (d.par_def_a[pi] >= 0
+                || d.par_variadic[pi] == 1) {
+            return true;
+        }
+        pi = pi + 1;
+    }
+    if d.fn_owner[fi].len() > 0 {
+        var count: Int = 0;
+        var fj: Int = 0;
+        while fj < d.fn_name.len() {
+            if str_eq(&d.fn_owner[fj], &d.fn_owner[fi])
+                && str_eq(&d.fn_name[fj], &d.fn_name[fi]) {
+                count = count + 1;
+            }
+            fj = fj + 1;
+        }
+        if count > 1 {
+            return true;
+        }
+        // Added overload / override within a hierarchy:
+        // an ancestor declares the same name.
+        fj = 0;
+        while fj < d.fn_name.len() {
+            if d.fn_owner[fj].len() > 0
+                && !str_eq(&d.fn_owner[fj],
+                           &d.fn_owner[fi])
+                && str_eq(&d.fn_name[fj], &d.fn_name[fi])
+                && lt_owner_distance(&d, &d.fn_owner[fj],
+                                     &d.fn_owner[fi])
+                    > 0 {
+                return true;
+            }
+            fj = fj + 1;
+        }
+    }
+    return false;
+}
+
+// Original-form stubs for call-shape methods (generic,
+// default/variadic, overloaded), grouped by owner.
+// Class-body methods keep a class container (with the
+// fields, so the duplicate summary declaration is
+// complete) because their virtual slot matters; other
+// methods go in an inherent impl. Generic owners are
+// already summarised verbatim as templates, and trait
+// methods have one fixed signature, so both are skipped
+// here.
+// Call-shape declaration, or a declaration whose
+// parameter names a named argument in the importing
+// program may target (merged declarations have their
+// parameter names hygienically renamed, so named
+// resolution needs the original stub).
+fn lt_fn_shape_or_named(d: &LtDecls, fi: Int,
+                        named: &List<String>) -> Bool {
+    if lt_fn_call_shape(d, fi) {
+        return true;
+    }
+    var pi: Int = 0;
+    while pi < d.par_fn.len() {
+        if d.par_fn[pi] == fi
+            && d.par_self[pi] == 0
+            && lt_in_list(named, &d.par_name[pi]) {
+            return true;
+        }
+        pi = pi + 1;
+    }
+    return false;
+}
+
+fn lt_extern_shape_methods(toks: &List<MTok>,
+                           d: &LtDecls,
+                           named: &List<String>) -> String {
+    var out: String = "";
+    var owners_done: List<String> = [];
+    var fi: Int = 0;
+    while fi < d.fn_name.len() {
+        if d.fn_owner[fi].len() > 0
+            && lt_fn_shape_or_named(d, fi, named)
+            && !lt_in_list(&owners_done, &d.fn_owner[fi]) {
+            let owner: String = dup(&d.fn_owner[fi]);
+            owners_done.push(dup(&owner));
+            let ti: Int = lt_find_type(d, &owner);
+            var kind: String = "";
+            if ti >= 0 {
+                kind = dup(&d.ty_kind[ti]);
+            }
+            let generic_owner: Bool = ti >= 0
+                && d.ty_params[ti].len() > 0;
+            if !generic_owner
+                && !str_eq(&kind, &"trait")
+                && !str_eq(&kind, &"interface") {
+                // Any shape method declared in the class
+                // body keeps the class container.
+                var in_class_body: Bool = false;
+                var fj: Int = 0;
+                while fj < d.fn_name.len() {
+                    if str_eq(&d.fn_owner[fj], &owner)
+                        && lt_fn_shape_or_named(d, fj, named)
+                        && ti >= 0
+                        && str_eq(&kind, &"class")
+                        && d.fn_start[fj] >= d.ty_body_a[ti]
+                        && d.fn_start[fj] < d.ty_body_b[ti] {
+                        in_class_body = true;
+                    }
+                    fj = fj + 1;
+                }
+                if in_class_body {
+                    let flags: List<String> = lt_split(
+                        &d.ty_flags[ti], 44);
+                    var k: Int = 0;
+                    while k < flags.len() {
+                        if flags[k].len() > 0 {
+                            out = out + &flags[k] + " ";
+                        }
+                        k = k + 1;
+                    }
+                    out = out + "class " + &owner;
+                    if d.ty_parent[ti].len() > 0 {
+                        out = out + " extends "
+                            + &d.ty_parent[ti];
+                    }
+                    out = out + " { ";
+                    var fdi: Int = 0;
+                    while fdi < d.fld_name.len() {
+                        if str_eq(&d.fld_owner[fdi],
+                                  &owner) {
+                            if d.fld_vis[fdi].len() > 0 {
+                                out = out
+                                    + &d.fld_vis[fdi]
+                                    + " ";
+                            }
+                            out = out + &d.fld_name[fdi]
+                                + ": " + &d.fld_ty[fdi];
+                            if d.fld_def_a[fdi] >= 0 {
+                                out = out + " = "
+                                    + &lt_join_sp(
+                                        toks,
+                                        d.fld_def_a[fdi],
+                                        d.fld_def_b[fdi]);
+                            }
+                            out = out + ", ";
+                        }
+                        fdi = fdi + 1;
+                    }
+                    fj = 0;
+                    while fj < d.fn_name.len() {
+                        if str_eq(&d.fn_owner[fj], &owner)
+                            && lt_fn_shape_or_named(d, fj, named)
+                            && d.fn_start[fj]
+                                >= d.ty_body_a[ti]
+                            && d.fn_start[fj]
+                                < d.ty_body_b[ti] {
+                            out = out + &lt_extern_fn_stub(
+                                toks, d, fj);
+                        }
+                        fj = fj + 1;
+                    }
+                    out = out + "}\n";
+                }
+                // Shape methods outside the class body go
+                // in an inherent impl (trait-impl methods
+                // are excluded: one fixed signature).
+                var impl_stubs: String = "";
+                fj = 0;
+                while fj < d.fn_name.len() {
+                    if str_eq(&d.fn_owner[fj], &owner)
+                        && lt_fn_shape_or_named(d, fj, named) {
+                        var in_body: Bool = ti >= 0
+                            && d.fn_start[fj]
+                                >= d.ty_body_a[ti]
+                            && d.fn_start[fj]
+                                < d.ty_body_b[ti];
+                        var in_trait_impl: Bool = false;
+                        var ii: Int = 0;
+                        while ii < d.imp_owner.len() {
+                            if d.fn_start[fj]
+                                    >= d.imp_body_a[ii]
+                                && d.fn_start[fj]
+                                    < d.imp_body_b[ii]
+                                && d.imp_trait[ii].len()
+                                    > 0 {
+                                in_trait_impl = true;
+                            }
+                            ii = ii + 1;
+                        }
+                        if !in_trait_impl
+                            && !(in_body
+                                 && in_class_body) {
+                            impl_stubs = impl_stubs
+                                + &lt_extern_fn_stub(
+                                    toks, d, fj);
+                        }
+                    }
+                    fj = fj + 1;
+                }
+                if impl_stubs.len() > 0 {
+                    out = out + "impl " + &owner + " { ";
+                    out = out + &impl_stubs;
+                    out = out + "}\n";
+                }
+            }
+        }
+        fi = fi + 1;
     }
     return out;
 }
@@ -28642,7 +30509,8 @@ fn lt_extern_summary(src: &String, mode: Int,
             || str_eq(&kind, &"trait")
             || str_eq(&kind, &"interface"))
             && (mode == 0
-                || d.ty_params[ti].len() > 0) {
+                || ((mode == 1 || mode == 2)
+                    && d.ty_params[ti].len() > 0)) {
             if mode >= 1 {
                 out = out + &lt_join_sp(
                     &toks, d.ty_start[ti], d.ty_end[ti]);
@@ -28728,12 +30596,18 @@ fn lt_extern_summary(src: &String, mode: Int,
                 }
                 fi = fi + 1;
             }
-            // Methods declared in the type body.
+            // Methods declared in the type body (call-shape
+            // methods come from the original source instead;
+            // see the skip keys in lt_collect_extern).
             var fj: Int = 0;
             while fj < d.fn_name.len() {
                 if str_eq(&d.fn_owner[fj], &d.ty_name[ti])
                     && d.fn_start[fj] >= d.ty_body_a[ti]
-                    && d.fn_start[fj] < d.ty_body_b[ti] {
+                    && d.fn_start[fj] < d.ty_body_b[ti]
+                    && !lt_in_list(
+                        skip,
+                        &(dup(&d.fn_owner[fj]) + "::"
+                            + &d.fn_name[fj])) {
                     out = out
                         + &lt_extern_fn_stub(&toks, &d, fj);
                 }
@@ -28767,7 +30641,11 @@ fn lt_extern_summary(src: &String, mode: Int,
         var fj: Int = 0;
         while fj < d.fn_name.len() {
             if d.fn_start[fj] >= d.imp_body_a[ii]
-                && d.fn_start[fj] < d.imp_body_b[ii] {
+                && d.fn_start[fj] < d.imp_body_b[ii]
+                && !lt_in_list(
+                    skip,
+                    &(dup(&d.fn_owner[fj]) + "::"
+                        + &d.fn_name[fj])) {
                 out = out
                     + &lt_extern_fn_stub(&toks, &d, fj);
             }
@@ -28776,18 +30654,46 @@ fn lt_extern_summary(src: &String, mode: Int,
         out = out + "}\n";
         ii = ii + 1;
     }
-    // Free functions, consts, aliases.
+    // Free functions, consts, aliases. Mode 2 (original
+    // source) carries pure functions and every free
+    // overload set containing a default/variadic member,
+    // whose shape the desugared summary would erase.
     if mode != 1 {
+    var shape_free: List<String> = [];
+    if mode == 2 || mode == 3 {
+        var sf: Int = 0;
+        while sf < d.fn_name.len() {
+            if d.fn_owner[sf].len() == 0
+                && lt_fn_call_shape(&d, sf)
+                && !lt_in_list(&shape_free, &d.fn_name[sf]) {
+                shape_free.push(dup(&d.fn_name[sf]));
+            }
+            sf = sf + 1;
+        }
+    }
     var fj: Int = 0;
     while fj < d.fn_name.len() {
         if d.fn_owner[fj].len() == 0
             && !lt_in_list(skip, &d.fn_name[fj])
             && (mode == 0
-                || lt_flags_has(&d.fn_flags[fj],
-                                &"pure")) {
+                || (mode == 2
+                    && lt_flags_has(&d.fn_flags[fj],
+                                    &"pure"))
+                || lt_in_list(&shape_free, &d.fn_name[fj])
+                || (mode == 3
+                    && lt_fn_shape_or_named(
+                           &d, fj, skip))) {
             out = out + &lt_extern_fn_stub(&toks, &d, fj);
         }
         fj = fj + 1;
+    }
+    if mode == 2 || mode == 3 {
+        // Mode 3's skip list carries named-argument names
+        // from the importing program.
+        let no_named: List<String> = [];
+        out = out + &lt_extern_shape_methods(
+            &toks, &d,
+            if mode == 3 { skip } else { &no_named });
     }
     if mode == 0 {
     var ci: Int = 0;
@@ -28817,11 +30723,19 @@ fn lt_extern_summary(src: &String, mode: Int,
     return out;
 }
 
-// Collect transitive relative imports of src (resolved
-// against path). Returns parallel path/source lists via
-// two output lists; unreadable or pkg: imports are
-// skipped (the core tools report them).
-fn lt_collect_imports(src: &String, path: &String,
+// Collect transitive imports of src (resolved against
+// path). Returns parallel path/source lists via two
+// output lists; unreadable relative imports are skipped
+// (the core tools report them). `pkg:` imports resolve
+// through the real package resolver (path dependencies,
+// workspace members, lock pins, vendor, local and
+// HTTP(S) registries), so parser/checker summaries cover
+// package imports exactly like relative ones; a package
+// that cannot resolve dies E101 at the import, as in
+// Stage 0 and the core tools. The Meta carries pins and
+// seen registry state across the transitive walk.
+fn lt_collect_imports(m: &mut Meta, src: &String,
+                      path: &String,
                       visited: &mut List<String>,
                       paths: &mut List<String>,
                       srcs: &mut List<String>) -> Unit {
@@ -28838,26 +30752,34 @@ fn lt_collect_imports(src: &String, path: &String,
             && mt_kind(&toks, i + 1) == 2 {
             let target: String = meta_unescape_string(
                 &lt_txt(&toks, i + 1));
-            if !meta_starts(&target, &"pkg:") {
-                var resolved: String = dup(&target);
+            var resolved: String = "";
+            if meta_starts(&target, &"pkg:") {
+                m.pkg_line = toks[i].line;
+                m.pkg_col = toks[i].col;
+                resolved = pkg_resolve_import(
+                    m, &target.slice(4, target.len()),
+                    path);
+                resolved = meta_normalize_path(&resolved);
+            } else {
+                resolved = dup(&target);
                 if !meta_starts(&target, &"/") {
                     resolved = meta_dir_of(path) + &target;
                 }
                 resolved = meta_normalize_path(&resolved);
-                if !lt_in_list(visited, &resolved) {
-                    visited.push(dup(&resolved));
-                    let imported: String = match read_file(
-                        &resolved) {
-                        Ok(text) => text,
-                        Err(message) => ""
-                    };
-                    if imported.len() > 0 {
-                        paths.push(dup(&resolved));
-                        srcs.push(dup(&imported));
-                        lt_collect_imports(
-                            &imported, &resolved, visited,
-                            paths, srcs);
-                    }
+            }
+            if !lt_in_list(visited, &resolved) {
+                visited.push(dup(&resolved));
+                let imported: String = match read_file(
+                    &resolved) {
+                    Ok(text) => text,
+                    Err(message) => ""
+                };
+                if imported.len() > 0 {
+                    paths.push(dup(&resolved));
+                    srcs.push(dup(&imported));
+                    lt_collect_imports(
+                        m, &imported, &resolved, visited,
+                        paths, srcs);
                 }
             }
         }
@@ -28876,15 +30798,22 @@ fn lt_collect_extern(src: &String, path: &String) -> String {
     visited.push(meta_normalize_path(path));
     var paths: List<String> = [];
     var srcs: List<String> = [];
-    lt_collect_imports(src, path, &mut visited, &mut paths,
-                       &mut srcs);
+    var pkg_meta: Meta = meta_new(src, 1, 1, 0);
+    lt_collect_imports(&mut pkg_meta, src, path,
+                       &mut visited, &mut paths, &mut srcs);
     if paths.len() == 0 {
         return "";
     }
-    // Imported names: classes, overload sets, templates.
+    // Imported names: classes, overload sets, templates,
+    // and call-shape names (method overload sets, generic
+    // methods, default/variadic parameters) whose call
+    // sites only rewrite correctly with the declaration
+    // summarised into this file.
     var imp_classes: List<String> = [];
     var imp_overloads: List<String> = [];
     var imp_templates: List<String> = [];
+    var imp_call_names: List<String> = [];
+    var imp_param_names: List<String> = [];
     var si: Int = 0;
     while si < srcs.len() {
         let toks: List<MTok> = meta_tokenize(&srcs[si]);
@@ -28917,6 +30846,75 @@ fn lt_collect_extern(src: &String, path: &String) -> String {
                                    &d.fn_name[fi]) {
                     imp_overloads.push(
                         dup(&d.fn_name[fi]));
+                }
+            }
+            // Call-shape declaration?
+            var call_shape: Bool = false;
+            if d.fn_owner[fi].len() > 0 {
+                if d.fn_params[fi].len() > 0 {
+                    call_shape = true;
+                }
+                var mcount: Int = 0;
+                var fj: Int = 0;
+                while fj < d.fn_name.len() {
+                    if str_eq(&d.fn_owner[fj],
+                              &d.fn_owner[fi])
+                        && str_eq(&d.fn_name[fj],
+                                  &d.fn_name[fi]) {
+                        mcount = mcount + 1;
+                    }
+                    fj = fj + 1;
+                }
+                if mcount > 1 {
+                    call_shape = true;
+                }
+            }
+            var pi: Int = 0;
+            while pi < d.par_fn.len() {
+                if d.par_fn[pi] == fi
+                    && (d.par_def_a[pi] >= 0
+                        || d.par_variadic[pi] == 1) {
+                    call_shape = true;
+                }
+                pi = pi + 1;
+            }
+            if call_shape
+                && !lt_in_list(&imp_call_names,
+                               &d.fn_name[fi]) {
+                imp_call_names.push(dup(&d.fn_name[fi]));
+            }
+            pi = 0;
+            while pi < d.par_fn.len() {
+                if d.par_fn[pi] == fi
+                    && d.par_self[pi] == 0
+                    && !lt_in_list(&imp_param_names,
+                                   &d.par_name[pi]) {
+                    imp_param_names.push(
+                        dup(&d.par_name[pi]));
+                }
+                pi = pi + 1;
+            }
+            // A subclass adding an overload to an
+            // inherited signature: the set is only
+            // overloaded across the hierarchy.
+            if d.fn_owner[fi].len() > 0 {
+                var fj2: Int = 0;
+                while fj2 < d.fn_name.len() {
+                    if d.fn_owner[fj2].len() > 0
+                        && !str_eq(&d.fn_owner[fj2],
+                                   &d.fn_owner[fi])
+                        && str_eq(&d.fn_name[fj2],
+                                  &d.fn_name[fi])
+                        && lt_owner_distance(
+                               &d, &d.fn_owner[fj2],
+                               &d.fn_owner[fi]) > 0
+                        && !lt_in_list(
+                               &imp_call_names,
+                               &d.fn_name[fi]) {
+                        imp_call_names.push(
+                            dup(&d.fn_name[fi]));
+                    }
+                    fj2 = fj2 + 1;
                 }
             }
             fi = fi + 1;
@@ -28954,6 +30952,35 @@ fn lt_collect_extern(src: &String, path: &String) -> String {
             && lt_is(&toks, i + 1, &"(") {
             needed = true;
         }
+        if lt_is(&toks, i + 1, &"(")
+            && lt_in_list(&imp_call_names, &t)
+            && !lt_is(&toks, i - 1, &"fn") {
+            needed = true;
+        }
+        // Named/spread arguments and @derive may target
+        // imported declarations; summarise so the rewrite
+        // sees their parameter shapes and fields.
+        if lt_is(&toks, i, &"..")
+            && lt_is(&toks, i + 1, &".") {
+            needed = true;
+        }
+        if str_eq(&t, &"derive")
+            && lt_is(&toks, i - 1, &"@") {
+            needed = true;
+        }
+        i = i + 1;
+    }
+    // A named argument anywhere (ident `:` inside a call)
+    // may target an imported declaration.
+    i = 0;
+    while i + 2 < toks.len() && !needed {
+        if (lt_is(&toks, i, &"(") || lt_is(&toks, i, &","))
+            && mt_kind(&toks, i + 1) == 0
+            && lt_is(&toks, i + 2, &":")
+            && lt_in_list(&imp_param_names,
+                          &lt_txt(&toks, i + 1)) {
+            needed = true;
+        }
         i = i + 1;
     }
     // A pure function in src calling anything imported:
@@ -28973,23 +31000,51 @@ fn lt_collect_extern(src: &String, path: &String) -> String {
     while si < srcs.len() {
         // Desugared summary carries generated derive
         // methods; generic templates (removed by the
-        // desugar when uninstantiated in their own file)
-        // and pure flags (stripped by the desugar) come
-        // from the original source.
+        // desugar when uninstantiated in their own file),
+        // pure flags (stripped by the desugar) and
+        // call-shape declarations (generic/default/
+        // variadic/overloaded methods, whose shapes the
+        // desugar erases) come from the original source.
         let otoks: List<MTok> = meta_tokenize(&srcs[si]);
         let od: LtDecls = lt_scan_decls(&otoks);
-        var pure_names: List<String> = [];
+        // Skip keys for the desugared summary: pure and
+        // call-shape free functions (by name), call-shape
+        // methods (by Owner::name), and the hoisted
+        // generic-method free functions the desugar
+        // generated for them (by mangled name). All of
+        // those come from the original source instead, so
+        // their parameter shapes survive.
+        var skip_names: List<String> = [];
         var fi: Int = 0;
         while fi < od.fn_name.len() {
             if od.fn_owner[fi].len() == 0
-                && lt_flags_has(&od.fn_flags[fi],
-                                &"pure") {
-                pure_names.push(dup(&od.fn_name[fi]));
+                && (lt_flags_has(&od.fn_flags[fi],
+                                 &"pure")
+                    || lt_fn_call_shape(&od, fi)) {
+                if !lt_in_list(&skip_names,
+                               &od.fn_name[fi]) {
+                    skip_names.push(dup(&od.fn_name[fi]));
+                }
+            }
+            if od.fn_owner[fi].len() > 0
+                && lt_fn_call_shape(&od, fi) {
+                let key: String = dup(&od.fn_owner[fi])
+                    + "::" + &od.fn_name[fi];
+                if !lt_in_list(&skip_names, &key) {
+                    skip_names.push(key);
+                }
+                if od.fn_params[fi].len() > 0 {
+                    let gm: String = lt_gm_mangled(
+                        &od, fi);
+                    if !lt_in_list(&skip_names, &gm) {
+                        skip_names.push(gm);
+                    }
+                }
             }
             fi = fi + 1;
         }
         var part: String = lt_extern_summary(
-            &lt_desugar(&srcs[si]), 0, &pure_names);
+            &lt_desugar(&srcs[si]), 0, &skip_names);
         let no_skip: List<String> = [];
         part = part + &lt_extern_summary(
             &srcs[si], 2, &no_skip);
@@ -29078,6 +31133,51 @@ fn lt_strip_extern(expanded_in: &String) -> String {
     stripped = stripped + &kept;
     stripped = stripped
         + &expanded.slice(stop, expanded.len());
+    // Generic-method stubs summarised from an import are
+    // hoisted by the call pass to a top-level
+    // __yev_lt_gm_ declaration appended after the summary
+    // region. That declaration is a stub (its body is the
+    // extern marker); the separately registered imported
+    // file declares the real one under the same
+    // deterministic name, so drop the stub here or the
+    // core tools see a duplicate. A generic method
+    // declared in this file hoists to a real body and
+    // stays.
+    let stoks: List<MTok> = meta_tokenize(&stripped);
+    let sd: LtDecls = lt_scan_decls(&stoks);
+    var out_text: String = "";
+    var cursor: Int = 0;
+    var fi: Int = 0;
+    var removed: Bool = false;
+    while fi < sd.fn_name.len() {
+        if sd.fn_owner[fi].len() == 0
+            && meta_starts(&sd.fn_name[fi],
+                           &"__yev_lt_gm_")
+            && sd.fn_body_a[fi] >= 0 {
+            var is_stub: Bool = false;
+            var bi: Int = sd.fn_body_a[fi];
+            while bi < sd.fn_body_b[fi] {
+                if lt_contains(&lt_txt(&stoks, bi),
+                               &"__yev_lt_extern_stub") {
+                    is_stub = true;
+                }
+                bi = bi + 1;
+            }
+            if is_stub && sd.fn_start[fi] >= cursor {
+                out_text = out_text + &lt_join_sp(
+                    &stoks, cursor, sd.fn_start[fi]);
+                out_text = out_text + "\n";
+                cursor = sd.fn_end[fi];
+                removed = true;
+            }
+        }
+        fi = fi + 1;
+    }
+    if removed {
+        out_text = out_text + &lt_join_sp(
+            &stoks, cursor, stoks.len());
+        return out_text;
+    }
     return stripped;
 }
 
@@ -29099,6 +31199,58 @@ fn lt_decl_is_generated(toks: &List<MTok>, a: Int,
 // the whole program; see lt_resolve_whole above.
 fn lt_resolve_overloads(src: &String) -> String {
     return lt_resolve_whole(src);
+}
+
+// Named-argument names in a token stream: identifiers
+// followed by `:` directly inside a call's parentheses
+// (struct-literal fields and type annotations excluded
+// by tracking the bracket context).
+fn lt_named_arg_names(toks: &List<MTok>) -> List<String> {
+    var out: List<String> = [];
+    // Context stack: 1 call paren, 2 other paren,
+    // 3 brace, 4 bracket.
+    var stack: List<Int> = [];
+    var i: Int = 0;
+    while i < toks.len() {
+        if lt_is(toks, i, &"(") {
+            let is_call: Bool = i > 0
+                && (mt_kind(toks, i - 1) == 0
+                    || lt_is(toks, i - 1, &")")
+                    || lt_is(toks, i - 1, &"]"))
+                && !lt_is(toks, i - 1, &"if")
+                && !lt_is(toks, i - 1, &"while")
+                && !lt_is(toks, i - 1, &"match")
+                && !lt_is(toks, i - 1, &"return")
+                && !(i >= 2 && lt_is(toks, i - 2, &"fn"));
+            stack.push(if is_call { 1 } else { 2 });
+        } else if lt_is(toks, i, &"{") {
+            stack.push(3);
+        } else if lt_is(toks, i, &"[") {
+            stack.push(4);
+        } else if lt_is(toks, i, &")")
+            || lt_is(toks, i, &"}")
+            || lt_is(toks, i, &"]") {
+            if stack.len() > 0 {
+                var smaller: List<Int> = [];
+                var si: Int = 0;
+                while si + 1 < stack.len() {
+                    smaller.push(stack[si]);
+                    si = si + 1;
+                }
+                stack = smaller;
+            }
+        } else if stack.len() > 0
+            && stack[stack.len() - 1] == 1
+            && mt_kind(toks, i) == 0
+            && lt_is(toks, i + 1, &":")
+            && (lt_is(toks, i - 1, &"(")
+                || lt_is(toks, i - 1, &","))
+            && !lt_in_list(&out, &lt_txt(toks, i)) {
+            out.push(lt_txt(toks, i));
+        }
+        i = i + 1;
+    }
+    return out;
 }
 
 fn meta_expand_program(src: &String, path: &String) -> String {
@@ -29125,8 +31277,9 @@ fn meta_expand_program(src: &String, path: &String) -> String {
     visited.push(meta_normalize_path(path));
     var paths: List<String> = [];
     var srcs: List<String> = [];
-    lt_collect_imports(src, path, &mut visited, &mut paths,
-                       &mut srcs);
+    var pkg_meta: Meta = meta_new(src, 1, 1, 0);
+    lt_collect_imports(&mut pkg_meta, src, path,
+                       &mut visited, &mut paths, &mut srcs);
     var stubs: String = "";
     var seen: List<String> = [];
     var si: Int = 0;
@@ -29167,6 +31320,41 @@ fn meta_expand_program(src: &String, path: &String) -> String {
             let no_skip: List<String> = [];
             stubs = stubs + &lt_extern_summary(
                 &srcs[si], 1, &no_skip);
+        }
+        // Call-shape declarations (generic/default/
+        // variadic/overloaded methods, default/variadic
+        // free functions) lose their shape in the per-file
+        // desugar of the declaring file, so a call site in
+        // another file cannot rewrite against the merged
+        // declaration alone. Recover their original-form
+        // stubs the same way; whole-program passes resolve
+        // the calls against the stubs, then strip them.
+        // Named-argument names in the merged program and
+        // in this import's own templates.
+        var named_names: List<String> =
+            lt_named_arg_names(&meta_tokenize(&merged));
+        let import_named: List<String> =
+            lt_named_arg_names(&toks);
+        var nti: Int = 0;
+        while nti < import_named.len() {
+            if !lt_in_list(&named_names,
+                           &import_named[nti]) {
+                named_names.push(dup(&import_named[nti]));
+            }
+            nti = nti + 1;
+        }
+        var has_shape: Bool = false;
+        var sfi: Int = 0;
+        while sfi < d.fn_name.len() {
+            if lt_fn_shape_or_named(&d, sfi,
+                                    &named_names) {
+                has_shape = true;
+            }
+            sfi = sfi + 1;
+        }
+        if has_shape {
+            stubs = stubs + &lt_extern_summary(
+                &srcs[si], 3, &named_names);
         }
         si = si + 1;
     }
@@ -29278,9 +31466,9 @@ fn meta_expand_file(m: &mut Meta, src: &String,
 // signature policy), and HTTP(S) registries through the
 // verified cache plus fetch (https through std/https.yev with
 // mandatory certificate + hostname verification). Copied from
-// selfhost/compiler.yev (wave 13) so the checker resolves
-// `pkg:` imports exactly like the compiler; keep the two
-// copies in sync. Canonical-path checks are textual.
+// selfhost/compiler.yev (wave 13) so the checker and
+// parser resolve `pkg:` imports exactly like the
+// compiler; keep the copies in sync. Canonical-path checks are textual.
 
 struct PkgManifest {
     name: String,
