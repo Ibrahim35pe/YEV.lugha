@@ -486,12 +486,12 @@ fn scenario_modify(st: &mut TestState, path: &String) -> Int {
     println("check_error " + r.error);
     r = sqlitew_insert(&mut db, &"without_rowid_t",
         [sqlitew_text(&"a"), sqlitew_int(1)]);
-    expect(st, !r.ok, &"without rowid DML refused");
-    println("wor_error " + r.error);
+    expect(st, r.ok, &"without rowid DML supported");
+    println("wor_inserted " + to_string(r.ok));
     r = sqlitew_insert(&mut db, &"with_expr_index",
         [sqlitew_text(&"abc")]);
-    expect(st, !r.ok, &"expression index DML refused");
-    println("expr_error " + r.error);
+    expect(st, r.ok, &"expression index DML supported");
+    println("expr_inserted " + to_string(r.ok));
     sqlitew_close(&mut db);
     return finish(st, &"MODIFY");
 }
