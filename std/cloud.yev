@@ -2508,3 +2508,470 @@ fn cloud_sigv4_authorization_headers(
         + scope + ", SignedHeaders=" + signed_headers
         + ", Signature=" + signature;
 }
+
+// SigV4 presigned URLs (the stage-8 remainder named in
+// docs/closure12-stage8.md): the signature travels in the
+// query string (X-Amz-*) instead of the Authorization
+// header, so a plain GET/PUT from any client is authorized
+// until X-Amz-Expires runs out (1..604800 seconds, the AWS
+// limit). The payload is UNSIGNED-PAYLOAD unless the caller
+// passes its SHA-256 hex, which then binds the body.
+// Signed headers must include host; x-amz-date is not
+// signed (the date is X-Amz-Date in the query). Invalid
+// input returns "" rather than a wrong URL, matching
+// cloud_sigv4_authorization_headers. Verification
+// (cloud_sigv4_presign_verify) recomputes the signature
+// from the parsed parameters, checks the credential scope,
+// the signed-header set, the host binding and the expiry
+// window against a caller-supplied epoch second.
+struct CloudSigv4Canonical {
+    ok: Bool,
+    canonical_headers: String,
+    signed_headers: String
+}
+fn cloud_sigv4_canonical_headers(
+        headers: &List<CloudHeader>) -> CloudSigv4Canonical {
+    var names: List<String> = [];
+    var values: List<String> = [];
+    var i = 0;
+    while i < headers.len() {
+        var bad = !cloud_header_name_valid(&headers[i].name);
+        var j = 0;
+        while j < headers[i].value.len() {
+            let b = headers[i].value.byte_at(j);
+            if b < 32 || b > 126 { bad = true; }
+            j = j + 1;
+        }
+        if bad {
+            return CloudSigv4Canonical {
+                ok: false, canonical_headers: "",
+                signed_headers: ""
+            };
+        }
+        let name = cloud_lower_ascii(&headers[i].name);
+        let value = cloud_sigv4_trim_value(&headers[i].value);
+        var at = 0 - 1;
+        var k = 0;
+        while k < names.len() {
+            if names[k] == name { at = k; }
+            k = k + 1;
+        }
+        if at >= 0 {
+            values[at] = values[at] + "," + value;
+        } else {
+            names.push(name);
+            values.push(value);
+        }
+        i = i + 1;
+    }
+    var has_host = false;
+    i = 0;
+    while i < names.len() {
+        if names[i] == "host" { has_host = true; }
+        i = i + 1;
+    }
+    if !has_host {
+        return CloudSigv4Canonical {
+            ok: false, canonical_headers: "",
+            signed_headers: ""
+        };
+    }
+    i = 1;
+    while i < names.len() {
+        var j = i;
+        while j > 0 && names[j] < names[j - 1] {
+            let tmp_name = cloud_copy(&names[j - 1]);
+            let tmp_value = cloud_copy(&values[j - 1]);
+            names[j - 1] = cloud_copy(&names[j]);
+            values[j - 1] = cloud_copy(&values[j]);
+            names[j] = tmp_name;
+            values[j] = tmp_value;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    var canonical_headers = "";
+    var signed_headers = "";
+    i = 0;
+    while i < names.len() {
+        canonical_headers += &names[i];
+        canonical_headers += ":";
+        canonical_headers += &values[i];
+        canonical_headers += "\n";
+        if i > 0 { signed_headers += ";"; }
+        signed_headers += &names[i];
+        i = i + 1;
+    }
+    return CloudSigv4Canonical {
+        ok: true, canonical_headers: canonical_headers,
+        signed_headers: signed_headers
+    };
+}
+// Canonical query from decoded name/value pairs: UriEncode
+// each side, sort the encoded pairs bytewise, join with &.
+// Building from pairs (not a raw string) keeps values that
+// contain & or = intact through encode/decode round trips.
+fn cloud_sigv4_canonical_pairs(names: &List<String>,
+                               values: &List<String>)
+        -> String {
+    var pairs: List<String> = [];
+    var i = 0;
+    while i < names.len() {
+        pairs.push(cloud_sigv4_uri_encode(&names[i], false)
+            + "=" + cloud_sigv4_uri_encode(&values[i], false));
+        i = i + 1;
+    }
+    i = 1;
+    while i < pairs.len() {
+        var j = i;
+        while j > 0 && pairs[j] < pairs[j - 1] {
+            let tmp = cloud_copy(&pairs[j - 1]);
+            pairs[j - 1] = cloud_copy(&pairs[j]);
+            pairs[j] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    var out = "";
+    i = 0;
+    while i < pairs.len() {
+        if i > 0 { out += "&"; }
+        out += &pairs[i];
+        i = i + 1;
+    }
+    return out;
+}
+fn cloud_sigv4_amz_date_epoch(amz_date: &String) -> Int {
+    // "YYYYMMDDTHHMMSSZ" exactly; -1 when malformed.
+    if amz_date.len() != 16
+        || amz_date.byte_at(8) != 84
+        || amz_date.byte_at(15) != 90 {
+        return 0 - 1;
+    }
+    let year = cloud_parse_fixed_uint(amz_date, 0, 4);
+    let month = cloud_parse_fixed_uint(amz_date, 4, 2);
+    let day = cloud_parse_fixed_uint(amz_date, 6, 2);
+    let hour = cloud_parse_fixed_uint(amz_date, 9, 2);
+    let minute = cloud_parse_fixed_uint(amz_date, 11, 2);
+    let second = cloud_parse_fixed_uint(amz_date, 13, 2);
+    if year < 1970 || month < 1 || month > 12
+        || day < 1 || day > 31 || hour > 23
+        || minute > 59 || second > 60 {
+        return 0 - 1;
+    }
+    return cloud_days_from_civil(year, month, day) * 86400
+        + hour * 3600 + minute * 60 + second;
+}
+fn cloud_sigv4_payload_hash_valid(payload_hash: &String)
+        -> Bool {
+    if payload_hash.len() == 0
+        || payload_hash == "UNSIGNED-PAYLOAD" {
+        return true;
+    }
+    if payload_hash.len() != 64 { return false; }
+    var i = 0;
+    while i < 64 {
+        let b = payload_hash.byte_at(i);
+        let digit = b >= 48 && b <= 57;
+        let lower = b >= 97 && b <= 102;
+        if !digit && !lower { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+fn cloud_sigv4_presign_signature(secret: &String,
+        region: &String, service: &String,
+        method: &String, canonical_path: &String,
+        canonical_query: &String,
+        canonical: &CloudSigv4Canonical,
+        payload_hash: &String, amz_date: &String,
+        date_stamp: &String) -> String {
+    var hash = cloud_copy(payload_hash);
+    if hash.len() == 0 { hash = "UNSIGNED-PAYLOAD"; }
+    let request = cloud_copy(method) + "\n"
+        + canonical_path + "\n" + canonical_query + "\n"
+        + canonical.canonical_headers + "\n"
+        + canonical.signed_headers + "\n" + hash;
+    let scope = cloud_copy(date_stamp) + "/" + region + "/"
+        + service + "/aws4_request";
+    let string_to_sign = "AWS4-HMAC-SHA256\n" + amz_date
+        + "\n" + scope + "\n" + sha256_hex(&request);
+    var k = cloud_hmac_sha256_bytes(
+        &cloud_string_bytes(&("AWS4" + secret)), date_stamp);
+    k = cloud_hmac_sha256_bytes(&k, region);
+    k = cloud_hmac_sha256_bytes(&k, service);
+    k = cloud_hmac_sha256_bytes(&k, &"aws4_request");
+    return cloud_hex_bytes(
+        &cloud_hmac_sha256_bytes(&k, &string_to_sign));
+}
+// Full presigned URL, or "" on invalid input. `query` is
+// the caller's own query string (may be ""); X-Amz-*
+// parameters are added and the whole set is canonicalized.
+// `session_token` "" means no X-Amz-Security-Token.
+fn cloud_sigv4_presigned_url(secret: &String,
+        access_key: &String, region: &String,
+        service: &String, method: &String,
+        scheme: &String, host: &String, path: &String,
+        query: &String, payload_hash: &String,
+        amz_date: &String, date_stamp: &String,
+        expires_s: Int, session_token: &String,
+        headers: &List<CloudHeader>) -> String {
+    if secret.len() == 0 || access_key.len() == 0
+        || region.len() == 0 || service.len() == 0
+        || !cloud_method_valid(method)
+        || (scheme != "https" && scheme != "http")
+        || host.len() == 0 || host.contains(&"/")
+        || host.contains(&" ") || host.contains(&"?")
+        || host.contains(&"#") || host.contains(&"@")
+        || expires_s < 1 || expires_s > 604800
+        || cloud_sigv4_amz_date_epoch(amz_date) < 0
+        || date_stamp != amz_date.slice(0, 8)
+        || !cloud_sigv4_payload_hash_valid(payload_hash) {
+        return "";
+    }
+    let canonical = cloud_sigv4_canonical_headers(headers);
+    if !canonical.ok { return ""; }
+    // The signed host must be the URL host.
+    var host_matches = false;
+    var i = 0;
+    while i < headers.len() {
+        if cloud_lower_ascii(&headers[i].name) == "host"
+            && cloud_lower_ascii(
+                &cloud_sigv4_trim_value(&headers[i].value))
+                == cloud_lower_ascii(host) {
+            host_matches = true;
+        }
+        i = i + 1;
+    }
+    if !host_matches { return ""; }
+    let scope = cloud_copy(date_stamp) + "/" + region + "/"
+        + service + "/aws4_request";
+    let parsed = cloud_parse_query(query);
+    var names: List<String> = [];
+    var values: List<String> = [];
+    i = 0;
+    while i < parsed.names.len() {
+        if parsed.names[i].starts_with(&"X-Amz-") {
+            return "";
+        }
+        names.push(cloud_copy(&parsed.names[i]));
+        values.push(cloud_copy(&parsed.values[i]));
+        i = i + 1;
+    }
+    names.push("X-Amz-Algorithm");
+    values.push("AWS4-HMAC-SHA256");
+    names.push("X-Amz-Credential");
+    values.push(cloud_copy(access_key) + "/" + scope);
+    names.push("X-Amz-Date");
+    values.push(cloud_copy(amz_date));
+    names.push("X-Amz-Expires");
+    values.push(to_string(expires_s));
+    names.push("X-Amz-SignedHeaders");
+    values.push(cloud_copy(&canonical.signed_headers));
+    if session_token.len() > 0 {
+        names.push("X-Amz-Security-Token");
+        values.push(cloud_copy(session_token));
+    }
+    var canonical_path = cloud_sigv4_uri_encode(path, true);
+    if canonical_path.len() == 0 { canonical_path = "/"; }
+    let canonical_query =
+        cloud_sigv4_canonical_pairs(&names, &values);
+    let signature = cloud_sigv4_presign_signature(
+        secret, region, service, method, &canonical_path,
+        &canonical_query, &canonical, payload_hash,
+        amz_date, date_stamp);
+    return cloud_copy(scheme) + "://" + host
+        + canonical_path + "?" + canonical_query
+        + "&X-Amz-Signature=" + signature;
+}
+// The common case: https, host-only signed headers,
+// unsigned payload, no session token, no extra query.
+fn cloud_sigv4_presigned_url_simple(secret: &String,
+        access_key: &String, region: &String,
+        service: &String, method: &String,
+        host: &String, path: &String,
+        amz_date: &String, date_stamp: &String,
+        expires_s: Int) -> String {
+    return cloud_sigv4_presigned_url(
+        secret, access_key, region, service, method,
+        &"https", host, path, &"", &"", amz_date,
+        date_stamp, expires_s, &"",
+        &[cloud_header(&"host", host)]);
+}
+struct CloudPresignVerdict {
+    ok: Bool,
+    error: String
+}
+fn cloud_presign_fail(error: &String)
+        -> CloudPresignVerdict {
+    return CloudPresignVerdict {
+        ok: false, error: cloud_copy(error)
+    };
+}
+// Verify a presigned URL's query string (the part after
+// '?', or a full URL) for this method/host/path at
+// `now_epoch_s`. The caller supplies the signed headers
+// the request actually carried (host at minimum) and the
+// payload hash it expects ("" for UNSIGNED-PAYLOAD).
+fn cloud_sigv4_presign_verify(secret: &String,
+        access_key: &String, region: &String,
+        service: &String, method: &String,
+        host: &String, path: &String, url: &String,
+        payload_hash: &String, now_epoch_s: Int,
+        headers: &List<CloudHeader>)
+        -> CloudPresignVerdict {
+    var query = cloud_copy(url);
+    var q = 0 - 1;
+    var i = 0;
+    while i < query.len() {
+        if query.byte_at(i) == 63 { q = i; break; }
+        i = i + 1;
+    }
+    if q >= 0 {
+        query = query.slice(q + 1, query.len());
+    }
+    let parsed = cloud_parse_query(&query);
+    var algorithm = "";
+    var credential = "";
+    var amz_date = "";
+    var expires_text = "";
+    var signed_headers = "";
+    var signature = "";
+    var names: List<String> = [];
+    var values: List<String> = [];
+    i = 0;
+    while i < parsed.names.len() {
+        let name = cloud_copy(&parsed.names[i]);
+        let value = cloud_copy(&parsed.values[i]);
+        if name == "X-Amz-Signature" {
+            if signature.len() > 0 {
+                return cloud_presign_fail(
+                    &"duplicate X-Amz-Signature");
+            }
+            signature = value;
+        } else {
+            if name == "X-Amz-Algorithm" {
+                if algorithm.len() > 0 {
+                    return cloud_presign_fail(
+                        &"duplicate X-Amz-Algorithm");
+                }
+                algorithm = cloud_copy(&value);
+            }
+            if name == "X-Amz-Credential" {
+                if credential.len() > 0 {
+                    return cloud_presign_fail(
+                        &"duplicate X-Amz-Credential");
+                }
+                credential = cloud_copy(&value);
+            }
+            if name == "X-Amz-Date" {
+                if amz_date.len() > 0 {
+                    return cloud_presign_fail(
+                        &"duplicate X-Amz-Date");
+                }
+                amz_date = cloud_copy(&value);
+            }
+            if name == "X-Amz-Expires" {
+                if expires_text.len() > 0 {
+                    return cloud_presign_fail(
+                        &"duplicate X-Amz-Expires");
+                }
+                expires_text = cloud_copy(&value);
+            }
+            if name == "X-Amz-SignedHeaders" {
+                if signed_headers.len() > 0 {
+                    return cloud_presign_fail(
+                        &"duplicate X-Amz-SignedHeaders");
+                }
+                signed_headers = cloud_copy(&value);
+            }
+            names.push(name);
+            values.push(value);
+        }
+        i = i + 1;
+    }
+    if algorithm != "AWS4-HMAC-SHA256" {
+        return cloud_presign_fail(&"bad X-Amz-Algorithm");
+    }
+    let issued = cloud_sigv4_amz_date_epoch(&amz_date);
+    if issued < 0 {
+        return cloud_presign_fail(&"bad X-Amz-Date");
+    }
+    let date_stamp = amz_date.slice(0, 8);
+    let expected_credential = cloud_copy(access_key) + "/"
+        + date_stamp + "/" + region + "/" + service
+        + "/aws4_request";
+    if credential != expected_credential {
+        return cloud_presign_fail(
+            &"credential scope mismatch");
+    }
+    var expires_s = 0;
+    if expires_text.len() == 0 || expires_text.len() > 6 {
+        return cloud_presign_fail(&"bad X-Amz-Expires");
+    }
+    i = 0;
+    while i < expires_text.len() {
+        let b = expires_text.byte_at(i);
+        if b < 48 || b > 57 {
+            return cloud_presign_fail(
+                &"bad X-Amz-Expires");
+        }
+        expires_s = expires_s * 10 + (b - 48);
+        i = i + 1;
+    }
+    if expires_s < 1 || expires_s > 604800 {
+        return cloud_presign_fail(
+            &"X-Amz-Expires out of range");
+    }
+    if now_epoch_s > issued + expires_s {
+        return cloud_presign_fail(&"presigned URL expired");
+    }
+    if !cloud_sigv4_payload_hash_valid(payload_hash) {
+        return cloud_presign_fail(&"bad payload hash");
+    }
+    let canonical = cloud_sigv4_canonical_headers(headers);
+    if !canonical.ok {
+        return cloud_presign_fail(
+            &"signed headers invalid or host missing");
+    }
+    if canonical.signed_headers != signed_headers {
+        return cloud_presign_fail(
+            &"signed headers mismatch");
+    }
+    var host_matches = false;
+    i = 0;
+    while i < headers.len() {
+        if cloud_lower_ascii(&headers[i].name) == "host"
+            && cloud_lower_ascii(
+                &cloud_sigv4_trim_value(&headers[i].value))
+                == cloud_lower_ascii(host) {
+            host_matches = true;
+        }
+        i = i + 1;
+    }
+    if !host_matches {
+        return cloud_presign_fail(&"host mismatch");
+    }
+    var canonical_path = cloud_sigv4_uri_encode(path, true);
+    if canonical_path.len() == 0 { canonical_path = "/"; }
+    let canonical_query =
+        cloud_sigv4_canonical_pairs(&names, &values);
+    let expected = cloud_sigv4_presign_signature(
+        secret, region, service, method, &canonical_path,
+        &canonical_query, &canonical, payload_hash,
+        &amz_date, &date_stamp);
+    if signature.len() != expected.len() {
+        return cloud_presign_fail(&"signature mismatch");
+    }
+    var diff = 0;
+    i = 0;
+    while i < signature.len() {
+        diff = diff
+            | (signature.byte_at(i) ^ expected.byte_at(i));
+        i = i + 1;
+    }
+    if diff != 0 {
+        return cloud_presign_fail(&"signature mismatch");
+    }
+    return CloudPresignVerdict { ok: true, error: "" };
+}

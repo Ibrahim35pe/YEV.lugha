@@ -27,6 +27,13 @@
 //                 travels through a capacity-1 channel, so holding
 //                 the lock *is* holding the value. `mutex_lock`
 //                 blocks until the previous holder unlocks.
+//                 Fair: channel send/recv queue FIFO by ticket
+//                 (closure batch 13), so waiters acquire in the
+//                 order they blocked and a holder unlocking and
+//                 immediately re-locking queues behind them --
+//                 no barging, no starvation. `mutex_try_lock`
+//                 likewise fails while waiters are queued, even
+//                 if the value is momentarily back in the slot.
 //   AtomicInt     sequentially-consistent integer cell
 //                 (load/store/fetch_add/fetch_sub/compare_exchange).
 //   AtomicBool    the same for Bool.
@@ -42,6 +49,9 @@
 //                 supervision trees are std/supervision.yev).
 //
 // Honest limits: AtomicInt/AtomicBool/Semaphore are mutex/channel
+// (Semaphore acquire queues FIFO on per-waiter channels; see its
+// section. RwLock below is reader-preference by design and can
+// starve a writer under a steady reader stream -- stated there.)
 // backed, not lock-free hardware atomics — they give the same
 // observable semantics (each operation is indivisible and
 // sequentially consistent) at blocking cost. Cancellation is
@@ -201,15 +211,23 @@ fn atomic_bool_swap(a: AtomicBool, value: Bool) -> Bool {
 }
 
 // ---------- Semaphore ----------
-// Counting semaphore over a mutex-guarded (available, max) pair;
-// acquire polls at 1 ms when no permit is available (like the
-// latch/barrier below). `semaphore_new(0)` starts with no permits
-// — acquire blocks until a release (the signal pattern); it is
-// NOT silently clamped to 1. Releasing beyond the maximum
-// (max(permits, 1)) is reported (false) instead of silently
-// growing the semaphore.
+// Counting semaphore with a FIFO waiter queue (closure batch
+// 13; previously acquire polled try_acquire every 1 ms, so a
+// steady stream of new acquirers could barge ahead of a waiter
+// indefinitely). Each blocked acquirer waits on its own
+// capacity-1 channel; release hands the permit directly to the
+// head waiter instead of returning it to the pool, and
+// try_acquire fails while waiters are queued. Waiters therefore
+// acquire in the order they blocked. `semaphore_new(0)` starts
+// with no permits -- acquire blocks until a release (the signal
+// pattern); it is NOT silently clamped to 1. Releasing beyond
+// the maximum (max(permits, 1)) is reported (false) instead of
+// silently growing the semaphore. `semaphore_available` counts
+// pooled permits only: a permit being handed to the head waiter
+// is not counted as available.
 struct Semaphore {
-    state: Mutex<(Int, Int)>,
+    // (available, max_permits, FIFO waiter channels)
+    state: Mutex<(Int, Int, List<Channel<Int>>)>,
 }
 
 fn semaphore_new(permits: Int) -> Semaphore {
@@ -221,36 +239,85 @@ fn semaphore_new(permits: Int) -> Semaphore {
     if max_permits < 1 {
         max_permits = 1;
     }
-    return Semaphore { state: mutex_new((initial, max_permits)) };
+    return Semaphore { state: mutex_new((initial, max_permits, [])) };
 }
 
 fn semaphore_try_acquire(s: Semaphore) -> Bool {
-    return mutex_with(s.state, |pair: (Int, Int)| -> ((Int, Int), Bool) {
-        if pair.0 > 0 {
-            return ((pair.0 - 1, pair.1), true);
+    return mutex_with(s.state, |st: (Int, Int, List<Channel<Int>>)| -> ((Int, Int, List<Channel<Int>>), Bool) {
+        var (available, max_permits, waiters) = st;
+        let waiter_count = waiters.len();
+        var acquired: Bool = false;
+        if available > 0 && waiter_count == 0 {
+            available -= 1;
+            acquired = true;
         }
-        return (pair, false);
+        return ((available, max_permits, waiters), acquired);
     });
 }
 
 fn semaphore_acquire(s: Semaphore) -> Unit {
-    while !semaphore_try_acquire(s) {
-        sleep_ms(1);
+    let mine: Channel<Int> = channel(1);
+    let queued = mutex_with(s.state, |st: (Int, Int, List<Channel<Int>>)| -> ((Int, Int, List<Channel<Int>>), Bool) {
+        var (available, max_permits, waiters) = st;
+        let waiter_count = waiters.len();
+        var queued: Bool = false;
+        if available > 0 && waiter_count == 0 {
+            available -= 1;
+        } else {
+            waiters.push(mine);
+            queued = true;
+        }
+        return ((available, max_permits, waiters), queued);
+    });
+    if queued {
+        match mine.recv() {
+            Some(v) => {},
+            None => {},
+        };
     }
 }
 
 fn semaphore_release(s: Semaphore) -> Bool {
-    return mutex_with(s.state, |pair: (Int, Int)| -> ((Int, Int), Bool) {
-        if pair.0 >= pair.1 {
-            return (pair, false);
+    // Result code: 0 = over-release, 1 = pooled, 2 = handed to
+    // the head waiter (channel in the second element).
+    let outcome = mutex_with(s.state, |st: (Int, Int, List<Channel<Int>>)| -> ((Int, Int, List<Channel<Int>>), (Int, Option<Channel<Int>>)) {
+        var (available, max_permits, waiters) = st;
+        let waiter_count = waiters.len();
+        var code: Int = 0;
+        var next: Option<Channel<Int>> = Option::None;
+        if waiter_count > 0 {
+            next = waiters.remove(0);
+            code = 2;
+        } else if available < max_permits {
+            available += 1;
+            code = 1;
         }
-        return ((pair.0 + 1, pair.1), true);
+        return ((available, max_permits, waiters), (code, next));
     });
+    if outcome.0 == 2 {
+        match outcome.1 {
+            Some(waiter) => {
+                match waiter.try_send(1) {
+                    Ok(u) => {
+                        return true;
+                    },
+                    Err(v) => {
+                        return false;
+                    },
+                };
+            },
+            None => {
+                return false;
+            },
+        };
+    }
+    return outcome.0 == 1;
 }
 
 fn semaphore_available(s: Semaphore) -> Int {
-    return mutex_with(s.state, |pair: (Int, Int)| -> ((Int, Int), Int) {
-        return (pair, pair.0);
+    return mutex_with(s.state, |st: (Int, Int, List<Channel<Int>>)| -> ((Int, Int, List<Channel<Int>>), Int) {
+        let (available, max_permits, waiters) = st;
+        return ((available, max_permits, waiters), available);
     });
 }
 

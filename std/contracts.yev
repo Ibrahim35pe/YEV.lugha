@@ -702,3 +702,778 @@ fn contract_require_one_of_strings(c: &mut Contract, name: &String,
     return contract_record(c, name, CONTRACT_PRE, found,
         &("value=" + value.slice(0, value.len())));
 }
+
+// ---------- closure batch 13 (stage 7): static linear prover ----------
+//
+// A sound, deliberately small static prover for contract
+// clauses over integer variables: linear arithmetic only
+// (variables, integer constants, +, -, multiplication by an
+// integer constant, parentheses; comparisons <= < >= > ==
+// !=). contract_prove_linear(hypotheses, goal) decides
+// whether the hypotheses imply the goal by Fourier-Motzkin
+// elimination over the rationals after exact integer
+// normalisation (a strict integer inequality a < b is
+// a <= b - 1). "proven" therefore means the implication
+// holds for every integer assignment. "not-proven" is NOT
+// a counterexample: a goal that needs integer rounding
+// beyond strictness (e.g. 2*x == 1 is impossible, yet
+// rationally feasible) or non-linear reasoning stays
+// not-proven, honestly. Malformed input, division,
+// variable*variable, more than 12 variables / 32
+// hypotheses, or coefficients that would overflow the
+// exact arithmetic are "invalid", never silently proven.
+// This is a clause-level prover a host can call with the
+// requires/ensures text it already has; it does not make
+// the compiler prove clauses by itself, and runtime
+// checking above is unchanged.
+
+const CONTRACT_PROOF_PROVEN: Int = 1;
+const CONTRACT_PROOF_NOT_PROVEN: Int = 0;
+const CONTRACT_PROOF_INVALID: Int = 0 - 1;
+
+struct ContractProof {
+    status: Int,
+    reason: String,
+    variables: Int,
+    hypotheses: Int
+}
+
+struct ContractLinClause {
+    // 0: sum <= rhs; 1: sum == rhs; 2: sum != rhs.
+    kind: Int,
+    coeffs: List<Int>,
+    rhs: Int
+}
+
+struct ContractLinParser {
+    text: String,
+    at: Int,
+    vars: List<String>,
+    coeffs: List<Int>,
+    constant: Int,
+    ok: Bool,
+    error: String
+}
+
+fn contract_lin_abs(n: Int) -> Int {
+    if n < 0 {
+        return 0 - n;
+    }
+    return n;
+}
+fn contract_lin_gcd(a: Int, b: Int) -> Int {
+    var x = contract_lin_abs(a);
+    var y = contract_lin_abs(b);
+    while y != 0 {
+        let r = x % y;
+        x = y;
+        y = r;
+    }
+    return x;
+}
+fn contract_lin_skip(p: &mut ContractLinParser) -> Unit {
+    while p.at < p.text.len() {
+        let b = p.text.byte_at(p.at);
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            p.at = p.at + 1;
+        } else {
+            return;
+        }
+    }
+}
+fn contract_lin_fail(p: &mut ContractLinParser,
+                     error: &String) -> Unit {
+    if p.ok {
+        p.ok = false;
+        p.error = contract_copy(error);
+    }
+}
+fn contract_lin_var(p: &mut ContractLinParser,
+                    name: &String) -> Int {
+    var i = 0;
+    while i < p.vars.len() {
+        if &p.vars[i] == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    if p.vars.len() >= 12 {
+        contract_lin_fail(p, &"too many variables (max 12)");
+        return 0;
+    }
+    p.vars.push(contract_copy(name));
+    p.coeffs.push(0);
+    return p.vars.len() - 1;
+}
+fn contract_lin_add(p: &mut ContractLinParser, at: Int,
+                    delta: Int) -> Unit {
+    if contract_lin_abs(delta) > 1000000000
+            || contract_lin_abs(p.coeffs[at])
+                > 1000000000 {
+        contract_lin_fail(p, &"coefficient too large");
+        return;
+    }
+    p.coeffs[at] = p.coeffs[at] + delta;
+}
+fn contract_lin_number(p: &mut ContractLinParser) -> Int {
+    var value = 0;
+    var digits = 0;
+    while p.at < p.text.len() {
+        let b = p.text.byte_at(p.at);
+        if b < 48 || b > 57 {
+            return value;
+        }
+        value = value * 10 + (b - 48);
+        digits = digits + 1;
+        if value > 1000000 || digits > 7 {
+            contract_lin_fail(p, &"constant too large");
+            return value;
+        }
+        p.at = p.at + 1;
+    }
+    return value;
+}
+// Parse one term at the given scale into p.coeffs/constant.
+fn contract_lin_term(p: &mut ContractLinParser,
+                     scale: Int) -> Unit {
+    contract_lin_skip(p);
+    if !p.ok || p.at >= p.text.len() {
+        contract_lin_fail(p, &"expected a term");
+        return;
+    }
+    let b = p.text.byte_at(p.at);
+    if b == 40 {
+        p.at = p.at + 1;
+        contract_lin_expr(p, scale);
+        contract_lin_skip(p);
+        if p.at >= p.text.len()
+                || p.text.byte_at(p.at) != 41 {
+            contract_lin_fail(p, &"missing closing parenthesis");
+            return;
+        }
+        p.at = p.at + 1;
+        return;
+    }
+    if b >= 48 && b <= 57 {
+        let number = contract_lin_number(p);
+        contract_lin_skip(p);
+        if p.at < p.text.len()
+                && p.text.byte_at(p.at) == 42 {
+            p.at = p.at + 1;
+            if contract_lin_abs(scale) > 1000
+                    || number > 1000 {
+                contract_lin_fail(p,
+                    &"multiplier too large");
+                return;
+            }
+            contract_lin_term(p, scale * number);
+            return;
+        }
+        if contract_lin_abs(scale * number) > 1000000000 {
+            contract_lin_fail(p, &"constant too large");
+            return;
+        }
+        p.constant = p.constant + scale * number;
+        return;
+    }
+    if (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || b == 95 {
+        let start = p.at;
+        while p.at < p.text.len() {
+            let c = p.text.byte_at(p.at);
+            if (c >= 65 && c <= 90)
+                    || (c >= 97 && c <= 122)
+                    || (c >= 48 && c <= 57)
+                    || c == 95 || c == 46 {
+                p.at = p.at + 1;
+            } else {
+                break;
+            }
+        }
+        let name = p.text.slice(start, p.at);
+        let at = contract_lin_var(p, &name);
+        contract_lin_skip(p);
+        if p.at < p.text.len()
+                && p.text.byte_at(p.at) == 42 {
+            p.at = p.at + 1;
+            contract_lin_skip(p);
+            if p.at >= p.text.len()
+                    || p.text.byte_at(p.at) < 48
+                    || p.text.byte_at(p.at) > 57 {
+                contract_lin_fail(p,
+                    &"only multiplication by an integer constant is linear");
+                return;
+            }
+            let number = contract_lin_number(p);
+            if contract_lin_abs(scale) > 1000000
+                    || number > 1000 {
+                contract_lin_fail(p,
+                    &"multiplier too large");
+                return;
+            }
+            contract_lin_add(p, at, scale * number);
+            return;
+        }
+        contract_lin_add(p, at, scale);
+        return;
+    }
+    contract_lin_fail(p, &"expected a term");
+}
+// Parse expr := term (('+' | '-') term)* at the given scale.
+// Stops before a comparison operator or ')' or end of text.
+fn contract_lin_expr(p: &mut ContractLinParser,
+                     scale: Int) -> Unit {
+    contract_lin_skip(p);
+    var sign = 1;
+    if p.at < p.text.len()
+            && p.text.byte_at(p.at) == 45 {
+        sign = 0 - 1;
+        p.at = p.at + 1;
+    } else if p.at < p.text.len()
+            && p.text.byte_at(p.at) == 43 {
+        p.at = p.at + 1;
+    }
+    contract_lin_term(p, scale * sign);
+    while p.ok {
+        contract_lin_skip(p);
+        if p.at >= p.text.len() {
+            return;
+        }
+        let b = p.text.byte_at(p.at);
+        if b == 43 {
+            p.at = p.at + 1;
+            contract_lin_term(p, scale);
+        } else if b == 45 {
+            p.at = p.at + 1;
+            contract_lin_term(p, 0 - scale);
+        } else {
+            return;
+        }
+    }
+}
+
+// Parse one clause sharing the variable table in `vars`
+// (grown in place). On failure ok=false with the reason.
+struct ContractLinParsed {
+    ok: Bool,
+    error: String,
+    clause: ContractLinClause,
+    vars: List<String>
+}
+fn contract_lin_parse(text: &String,
+                      vars_in: &List<String>)
+        -> ContractLinParsed {
+    var vars: List<String> = [];
+    var coeffs: List<Int> = [];
+    var i = 0;
+    while i < vars_in.len() {
+        vars.push(contract_copy(&vars_in[i]));
+        coeffs.push(0);
+        i = i + 1;
+    }
+    var p = ContractLinParser {
+        text: contract_copy(text), at: 0, vars: vars,
+        coeffs: coeffs, constant: 0, ok: true, error: ""
+    };
+    contract_lin_expr(&mut p, 1);
+    contract_lin_skip(&mut p);
+    var op = "";
+    if p.ok {
+        if p.at + 1 < p.text.len()
+                && p.text.byte_at(p.at + 1) == 61 {
+            let b = p.text.byte_at(p.at);
+            if b == 60 {
+                op = "<=";
+            } else if b == 62 {
+                op = ">=";
+            } else if b == 61 {
+                op = "==";
+            } else if b == 33 {
+                op = "!=";
+            }
+            if op.len() > 0 {
+                p.at = p.at + 2;
+            }
+        }
+        if op.len() == 0 && p.at < p.text.len() {
+            let b = p.text.byte_at(p.at);
+            if b == 60 {
+                op = "<";
+                p.at = p.at + 1;
+            } else if b == 62 {
+                op = ">";
+                p.at = p.at + 1;
+            }
+        }
+        if op.len() == 0 {
+            contract_lin_fail(&mut p,
+                &"expected a comparison (<= < >= > == !=)");
+        }
+    }
+    // Snapshot the left side, then parse the right side
+    // into a fresh accumulator over the same variables.
+    var left_coeffs: List<Int> = [];
+    i = 0;
+    while i < p.coeffs.len() {
+        left_coeffs.push(p.coeffs[i]);
+        i = i + 1;
+    }
+    let left_constant = p.constant;
+    var zeroed: List<Int> = [];
+    i = 0;
+    while i < p.vars.len() {
+        zeroed.push(0);
+        i = i + 1;
+    }
+    p.coeffs = zeroed;
+    p.constant = 0;
+    if p.ok {
+        contract_lin_expr(&mut p, 1);
+        contract_lin_skip(&mut p);
+        if p.ok && p.at != p.text.len() {
+            contract_lin_fail(&mut p,
+                &"trailing text after clause");
+        }
+    }
+    if !p.ok {
+        var kept_vars: List<String> = [];
+        i = 0;
+        while i < p.vars.len() {
+            kept_vars.push(contract_copy(&p.vars[i]));
+            i = i + 1;
+        }
+        return ContractLinParsed {
+            ok: false, error: contract_copy(&p.error),
+            clause: ContractLinClause {
+                kind: 0, coeffs: [], rhs: 0
+            },
+            vars: kept_vars
+        };
+    }
+    // difference = left - right; clause is about
+    // sum(diff_coeffs * x) compared with -diff_constant.
+    var diff: List<Int> = [];
+    i = 0;
+    while i < p.vars.len() {
+        var left = 0;
+        if i < left_coeffs.len() {
+            left = left_coeffs[i];
+        }
+        diff.push(left - p.coeffs[i]);
+        i = i + 1;
+    }
+    let bound = p.constant - left_constant;
+    var kind = 0;
+    var rhs = bound;
+    if op == "<" {
+        rhs = bound - 1;
+    } else if op == ">=" || op == ">" {
+        var negated: List<Int> = [];
+        i = 0;
+        while i < diff.len() {
+            negated.push(0 - diff[i]);
+            i = i + 1;
+        }
+        diff = negated;
+        rhs = 0 - bound;
+        if op == ">" {
+            rhs = 0 - bound - 1;
+        }
+    } else if op == "==" {
+        kind = 1;
+    } else if op == "!=" {
+        kind = 2;
+    }
+    var kept_vars: List<String> = [];
+    i = 0;
+    while i < p.vars.len() {
+        kept_vars.push(contract_copy(&p.vars[i]));
+        i = i + 1;
+    }
+    return ContractLinParsed {
+        ok: true, error: "",
+        clause: ContractLinClause {
+            kind: kind, coeffs: diff, rhs: rhs
+        },
+        vars: kept_vars
+    };
+}
+fn contract_lin_clone_clause(clause: &ContractLinClause)
+        -> ContractLinClause {
+    var coeffs: List<Int> = [];
+    var i = 0;
+    while i < clause.coeffs.len() {
+        coeffs.push(clause.coeffs[i]);
+        i = i + 1;
+    }
+    return ContractLinClause {
+        kind: clause.kind, coeffs: coeffs, rhs: clause.rhs
+    };
+}
+fn contract_lin_negated(clause: &ContractLinClause,
+                        adjust: Int) -> ContractLinClause {
+    var coeffs: List<Int> = [];
+    var i = 0;
+    while i < clause.coeffs.len() {
+        coeffs.push(0 - clause.coeffs[i]);
+        i = i + 1;
+    }
+    return ContractLinClause {
+        kind: 0, coeffs: coeffs,
+        rhs: 0 - clause.rhs + adjust
+    };
+}
+fn contract_lin_padded(clause: &ContractLinClause,
+                       nvars: Int) -> ContractLinClause {
+    var coeffs: List<Int> = [];
+    var i = 0;
+    while i < nvars {
+        if i < clause.coeffs.len() {
+            coeffs.push(clause.coeffs[i]);
+        } else {
+            coeffs.push(0);
+        }
+        i = i + 1;
+    }
+    return ContractLinClause {
+        kind: 0, coeffs: coeffs, rhs: clause.rhs
+    };
+}
+// Normalise one <= constraint: divide by the gcd of its
+// coefficients (rhs floored, sound for integer variables).
+fn contract_lin_normalise(clause: &ContractLinClause)
+        -> ContractLinClause {
+    var g = 0;
+    var i = 0;
+    while i < clause.coeffs.len() {
+        g = contract_lin_gcd(g, clause.coeffs[i]);
+        i = i + 1;
+    }
+    var out = contract_lin_clone_clause(clause);
+    out.kind = 0;
+    if g > 1 {
+        i = 0;
+        while i < out.coeffs.len() {
+            out.coeffs[i] = out.coeffs[i] / g;
+            i = i + 1;
+        }
+        if out.rhs >= 0 {
+            out.rhs = out.rhs / g;
+        } else {
+            out.rhs = 0 - ((0 - out.rhs + g - 1) / g);
+        }
+    }
+    return out;
+}
+fn contract_lin_same(a: &ContractLinClause,
+                     b: &ContractLinClause) -> Bool {
+    if a.rhs != b.rhs
+            || a.coeffs.len() != b.coeffs.len() {
+        return false;
+    }
+    var i = 0;
+    while i < a.coeffs.len() {
+        if a.coeffs[i] != b.coeffs[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Fourier-Motzkin feasibility of <= constraints.
+// 1 = infeasible, 0 = feasible, -1 = too large to decide.
+fn contract_lin_feasible(constraints_in: &List<ContractLinClause>,
+                         nvars: Int) -> Int {
+    var constraints: List<ContractLinClause> = [];
+    var i = 0;
+    while i < constraints_in.len() {
+        constraints.push(contract_lin_normalise(
+            &contract_lin_padded(&constraints_in[i], nvars)));
+        i = i + 1;
+    }
+    var v = 0;
+    while v < nvars {
+        var next: List<ContractLinClause> = [];
+        i = 0;
+        while i < constraints.len() {
+            if constraints[i].coeffs[v] == 0 {
+                next.push(contract_lin_clone_clause(
+                    &constraints[i]));
+            }
+            i = i + 1;
+        }
+        var pi = 0;
+        while pi < constraints.len() {
+            let pos = constraints[pi].coeffs[v];
+            if pos > 0 {
+                var ni = 0;
+                while ni < constraints.len() {
+                    let neg = constraints[ni].coeffs[v];
+                    if neg < 0 {
+                        var coeffs: List<Int> = [];
+                        var k = 0;
+                        var too_big = false;
+                        while k < nvars {
+                            let a = constraints[pi]
+                                .coeffs[k];
+                            let b = constraints[ni]
+                                .coeffs[k];
+                            if (a != 0
+                                    && contract_lin_abs(neg)
+                                        > 4000000000000
+                                            / contract_lin_abs(a))
+                                    || (b != 0
+                                    && pos
+                                        > 4000000000000
+                                            / contract_lin_abs(b)) {
+                                too_big = true;
+                            }
+                            coeffs.push(
+                                (0 - neg) * a + pos * b);
+                            k = k + 1;
+                        }
+                        if too_big
+                                || contract_lin_abs(
+                                    constraints[pi].rhs)
+                                    > 4000000000000
+                                        / contract_lin_abs(neg)
+                                || contract_lin_abs(
+                                    constraints[ni].rhs)
+                                    > 4000000000000 / pos {
+                            return 0 - 1;
+                        }
+                        let combined =
+                            contract_lin_normalise(
+                                &ContractLinClause {
+                                    kind: 0,
+                                    coeffs: coeffs,
+                                    rhs: (0 - neg)
+                                        * constraints[pi].rhs
+                                        + pos
+                                        * constraints[ni].rhs
+                                });
+                        var duplicate = false;
+                        var d = 0;
+                        while d < next.len() {
+                            if contract_lin_same(
+                                    &next[d], &combined) {
+                                duplicate = true;
+                                d = next.len();
+                            } else {
+                                d = d + 1;
+                            }
+                        }
+                        if !duplicate {
+                            next.push(combined);
+                            if next.len() > 600 {
+                                return 0 - 1;
+                            }
+                        }
+                    }
+                    ni = ni + 1;
+                }
+            }
+            pi = pi + 1;
+        }
+        constraints = next;
+        v = v + 1;
+    }
+    i = 0;
+    while i < constraints.len() {
+        var all_zero = true;
+        var k = 0;
+        while k < nvars {
+            if constraints[i].coeffs[k] != 0 {
+                all_zero = false;
+            }
+            k = k + 1;
+        }
+        if all_zero && constraints[i].rhs < 0 {
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Infeasibility of hypotheses (from index `at`, branching
+// on !=) plus fixed <= constraints. 1/0/-1 as above; a
+// feasible branch decides feasible, too-large only when
+// no branch was feasible and some branch was undecided.
+fn contract_lin_refute(hypotheses: &List<ContractLinClause>,
+                       at: Int,
+                       fixed: &List<ContractLinClause>,
+                       nvars: Int) -> Int {
+    if at >= hypotheses.len() {
+        return contract_lin_feasible(fixed, nvars);
+    }
+    let clause = contract_lin_clone_clause(&hypotheses[at]);
+    if clause.kind == 2 {
+        var below: List<ContractLinClause> = [];
+        var above: List<ContractLinClause> = [];
+        var i = 0;
+        while i < fixed.len() {
+            below.push(contract_lin_clone_clause(&fixed[i]));
+            above.push(contract_lin_clone_clause(&fixed[i]));
+            i = i + 1;
+        }
+        var under = contract_lin_clone_clause(&clause);
+        under.kind = 0;
+        under.rhs = clause.rhs - 1;
+        below.push(under);
+        above.push(contract_lin_negated(&clause, 0 - 1));
+        let first = contract_lin_refute(
+            hypotheses, at + 1, &below, nvars);
+        if first == 0 {
+            return 0;
+        }
+        let second = contract_lin_refute(
+            hypotheses, at + 1, &above, nvars);
+        if second == 0 {
+            return 0;
+        }
+        if first == 1 && second == 1 {
+            return 1;
+        }
+        return 0 - 1;
+    }
+    var extended: List<ContractLinClause> = [];
+    var i = 0;
+    while i < fixed.len() {
+        extended.push(contract_lin_clone_clause(&fixed[i]));
+        i = i + 1;
+    }
+    var as_le = contract_lin_clone_clause(&clause);
+    as_le.kind = 0;
+    extended.push(as_le);
+    if clause.kind == 1 {
+        extended.push(contract_lin_negated(&clause, 0));
+    }
+    return contract_lin_refute(
+        hypotheses, at + 1, &extended, nvars);
+}
+fn contract_prove_linear(hypotheses: &List<String>,
+                         goal: &String) -> ContractProof {
+    if hypotheses.len() > 32 {
+        return ContractProof {
+            status: CONTRACT_PROOF_INVALID,
+            reason: "too many hypotheses (max 32)",
+            variables: 0,
+            hypotheses: hypotheses.len()
+        };
+    }
+    var vars: List<String> = [];
+    var clauses: List<ContractLinClause> = [];
+    var i = 0;
+    while i < hypotheses.len() {
+        let parsed = contract_lin_parse(
+            &hypotheses[i], &vars);
+        if !parsed.ok {
+            return ContractProof {
+                status: CONTRACT_PROOF_INVALID,
+                reason: "hypothesis " + to_string(i + 1)
+                    + ": " + contract_copy(&parsed.error),
+                variables: parsed.vars.len(),
+                hypotheses: hypotheses.len()
+            };
+        }
+        clauses.push(contract_lin_clone_clause(
+            &parsed.clause));
+        vars = parsed.vars;
+        i = i + 1;
+    }
+    let parsed_goal = contract_lin_parse(goal, &vars);
+    if !parsed_goal.ok {
+        return ContractProof {
+            status: CONTRACT_PROOF_INVALID,
+            reason: "goal: "
+                + contract_copy(&parsed_goal.error),
+            variables: parsed_goal.vars.len(),
+            hypotheses: hypotheses.len()
+        };
+    }
+    let target = contract_lin_clone_clause(
+        &parsed_goal.clause);
+    vars = parsed_goal.vars;
+    let nvars = vars.len();
+    // Refutations to attempt: each is a list of <= clauses
+    // whose infeasibility with the hypotheses proves the
+    // goal (== needs both directions; != needs either).
+    var attempts: List<List<ContractLinClause>> = [];
+    if target.kind == 0 {
+        var one: List<ContractLinClause> = [];
+        one.push(contract_lin_negated(&target, 0 - 1));
+        attempts.push(one);
+    } else if target.kind == 1 {
+        var first: List<ContractLinClause> = [];
+        first.push(contract_lin_negated(&target, 0 - 1));
+        attempts.push(first);
+        var second: List<ContractLinClause> = [];
+        var over = contract_lin_clone_clause(&target);
+        over.kind = 0;
+        over.rhs = target.rhs - 1;
+        second.push(over);
+        attempts.push(second);
+    } else {
+        var below: List<ContractLinClause> = [];
+        var equal: List<ContractLinClause> = [];
+        var as_le = contract_lin_clone_clause(&target);
+        as_le.kind = 0;
+        equal.push(as_le);
+        equal.push(contract_lin_negated(&target, 0));
+        below.push(contract_lin_clone_clause(&equal[0]));
+        below.push(contract_lin_clone_clause(&equal[1]));
+        attempts.push(below);
+    }
+    var proven_count = 0;
+    var undecided = false;
+    i = 0;
+    while i < attempts.len() {
+        let outcome = contract_lin_refute(
+            &clauses, 0, &attempts[i], nvars);
+        if outcome == 1 {
+            proven_count = proven_count + 1;
+        } else if outcome < 0 {
+            undecided = true;
+        }
+        i = i + 1;
+    }
+    if proven_count == attempts.len() {
+        return ContractProof {
+            status: CONTRACT_PROOF_PROVEN,
+            reason: "hypotheses imply the goal for every integer assignment (Fourier-Motzkin)",
+            variables: nvars,
+            hypotheses: hypotheses.len()
+        };
+    }
+    if undecided && proven_count == 0 {
+        return ContractProof {
+            status: CONTRACT_PROOF_INVALID,
+            reason: "proof search exceeded exact-arithmetic limits",
+            variables: nvars,
+            hypotheses: hypotheses.len()
+        };
+    }
+    return ContractProof {
+        status: CONTRACT_PROOF_NOT_PROVEN,
+        reason: "not implied by linear reasoning alone (no counterexample is claimed)",
+        variables: nvars,
+        hypotheses: hypotheses.len()
+    };
+}
+// Prove and record: a proven clause is recorded as a
+// passed check; not-proven/invalid record nothing, so the
+// clause stays honestly unproven in the report.
+fn contract_prove_and_record(c: &mut Contract,
+                             name: &String, kind: Int,
+                             hypotheses: &List<String>,
+                             goal: &String)
+        -> ContractProof {
+    let proof = contract_prove_linear(hypotheses, goal);
+    if proof.status == CONTRACT_PROOF_PROVEN {
+        contract_record(c, name, kind, true,
+            &("static linear proof: " + goal.slice(
+                0, goal.len())));
+    }
+    return proof;
+}

@@ -1,0 +1,1125 @@
+// YEV standard library: DNS secondary operation -- NOTIFY,
+// refresh/retry/expire timers, TSIG-signed authoritative
+// responses, and UPDATE forwarding (written in YEV) --
+// closure batch 13, stages 12-13.
+//
+// Batch 12 (std/dns_authoritative.yev) closed the zone
+// itself and named four remainders: NOTIFY sending/
+// receiving and refresh timers, TSIG signing of the
+// responses built there, DNSSEC signing of zone data, and
+// UPDATE forwarding from a secondary to the primary. This
+// unit closes the first, second and fourth, additions
+// only. DNSSEC zone signing is not touched here (it is
+// signing-key management plus RRSIG/NSEC generation, a
+// separate piece of work; the validator in std/dns.yev is
+// unchanged).
+//
+// 1. NOTIFY (RFC 1996): build/parse (opcode 4, AA set,
+//    zone SOA question, optional SOA in the answer
+//    section carrying the new serial), a primary-side
+//    sender that notifies a target list over UDP with
+//    retransmission and per-target acknowledgement
+//    results, and a secondary-side handler that checks
+//    the zone and the source against an allowlist,
+//    acknowledges without refreshing when the notified
+//    serial is not newer (RFC 1982 comparison), and
+//    schedules an immediate refresh otherwise. An
+//    unauthorized source gets silence, not a response
+//    (no amplification, no oracle).
+//
+// 2. Refresh timers (RFC 1035 SOA fields): a secondary
+//    state machine driven by explicit timestamps (the
+//    caller owns the clock, so behaviour is testable and
+//    the same code runs under any scheduler). Refresh
+//    success re-reads refresh/retry/expire from the
+//    primary's SOA; failure reschedules at the retry
+//    interval; when now - last_success reaches expire the
+//    zone is expired and dns13_secondary_may_answer
+//    reports false until a refresh succeeds again -- an
+//    expired secondary must stop answering, and that is
+//    enforced here as state, not left as advice.
+//    dns13_secondary_poll is the live driver: SOA query,
+//    serial comparison, IXFR fetch and atomic apply via
+//    batch 12 when the primary is newer.
+//
+// 3. TSIG response signing (RFC 8945): the batch-12
+//    answer / UPDATE-apply / IXFR-serve / AXFR-serve
+//    entry points wrapped so a TSIG-signed request is
+//    verified, the work is done on the unsigned message,
+//    and the response is signed with the request MAC as
+//    prior MAC. Multi-message transfers are chain-signed:
+//    every message carries a TSIG and each MAC covers the
+//    previous message's MAC. Verification failures return
+//    a TSIG error response (BADSIG/BADALG signed with the
+//    known key, BADTIME signed with the request MAC as
+//    prior and the server time in Other Data, BADKEY
+//    unsigned because the named key is not held). An
+//    unsigned request is served unsigned unless the
+//    caller requires TSIG, in which case it is REFUSED.
+//
+// 4. UPDATE forwarding (RFC 2136 section 6 forwarding
+//    behaviour): a secondary that receives an UPDATE for
+//    a zone it does not primary forwards it to the
+//    primary instead of applying it locally, waits for
+//    the primary's response, and relays that rcode to the
+//    client. The upstream message gets a fresh ID (mapped
+//    back on relay), a client TSIG is verified and
+//    stripped before forwarding and the relayed response
+//    is re-signed for the client, and an upstream TSIG
+//    key signs the forwarded request and verifies the
+//    primary's response. An unreachable primary yields
+//    SERVFAIL to the client; nothing is applied locally,
+//    ever, on the forwarding path.
+
+import "dns_authoritative.yev";
+
+const DNS13_OPCODE_NOTIFY: Int = 4;
+
+const DNS13_NOTIFY_IGNORE: Int = 0;
+const DNS13_NOTIFY_ACK_NOOP: Int = 1;
+const DNS13_NOTIFY_REFRESH: Int = 2;
+const DNS13_NOTIFY_REFUSED: Int = 3;
+
+const DNS13_SECONDARY_NONE: Int = 0;
+const DNS13_SECONDARY_REFRESH: Int = 1;
+const DNS13_SECONDARY_EXPIRED: Int = 2;
+
+const DNS13_FORWARD_APPLY: Int = 0;
+const DNS13_FORWARD_FORWARD: Int = 1;
+const DNS13_FORWARD_REFUSE: Int = 2;
+
+fn dns13_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+
+// ---- SOA rdata parsing (timers) ----
+
+struct Dns13Soa {
+    ok: Bool,
+    mname: String,
+    rname: String,
+    serial: Int,
+    refresh: Int,
+    retry: Int,
+    expire: Int,
+    minimum: Int
+}
+fn dns13_soa_error() -> Dns13Soa {
+    return Dns13Soa {
+        ok: false, mname: "", rname: "", serial: 0,
+        refresh: 0, retry: 0, expire: 0, minimum: 0
+    };
+}
+fn dns13_parse_soa_rdata(rdata: &String) -> Dns13Soa {
+    let m = dns_decode_labels(rdata, 0, false);
+    if !m.ok {
+        return dns13_soa_error();
+    }
+    let r = dns_decode_labels(rdata, m.next_offset, false);
+    if !r.ok {
+        return dns13_soa_error();
+    }
+    let at = r.next_offset;
+    if at + 20 > rdata.len() {
+        return dns13_soa_error();
+    }
+    return Dns13Soa {
+        ok: true,
+        mname: dns_labels_presentation(&m.labels),
+        rname: dns_labels_presentation(&r.labels),
+        serial: dns_read_u32(rdata, at),
+        refresh: dns_read_u32(rdata, at + 4),
+        retry: dns_read_u32(rdata, at + 8),
+        expire: dns_read_u32(rdata, at + 12),
+        minimum: dns_read_u32(rdata, at + 16)
+    };
+}
+fn dns13_soa_from_record(record: &DnsRawRecord)
+        -> Dns13Soa {
+    if record.rtype != DNS_TYPE_SOA {
+        return dns13_soa_error();
+    }
+    return dns13_parse_soa_rdata(&record.rdata_canonical);
+}
+
+// ---- NOTIFY build / parse ----
+
+// Build a NOTIFY request. serial >= 0 includes an SOA in
+// the answer section carrying that serial (RFC 1996 3.2:
+// the primary SHOULD include the new SOA); serial < 0
+// omits it. "" on an invalid zone name.
+fn dns13_notify_build(id: Int, zone: &String,
+                      serial: Int) -> String {
+    var answers: List<DnsRawRecord> = [];
+    if serial >= 0 {
+        let rdata = dns_soa_rdata(zone, zone,
+                                  serial & 4294967295);
+        if rdata.len() == 0 {
+            return "";
+        }
+        answers.push(dns_make_record(zone, DNS_TYPE_SOA,
+                                     0, &rdata));
+    }
+    var empty: List<DnsRawRecord> = [];
+    // QR=0, opcode=NOTIFY, AA=1.
+    let flags = (DNS13_OPCODE_NOTIFY << 11) | 1024;
+    return dns_build_message(id, flags, zone,
+        DNS_TYPE_SOA, DNS_CLASS_IN, &answers, &empty,
+        &empty);
+}
+struct Dns13Notify {
+    ok: Bool,
+    error: String,
+    id: Int,
+    is_response: Bool,
+    rcode: Int,
+    zone: String,
+    has_serial: Bool,
+    serial: Int
+}
+fn dns13_notify_parse(message: &String) -> Dns13Notify {
+    let parsed = dns_parse_message_raw(message);
+    if !parsed.ok {
+        return Dns13Notify {
+            ok: false, error: dns13_copy(&parsed.error),
+            id: 0, is_response: false, rcode: 0, zone: "",
+            has_serial: false, serial: 0
+        };
+    }
+    if parsed.opcode != DNS13_OPCODE_NOTIFY {
+        return Dns13Notify {
+            ok: false, error: "opcode is not NOTIFY",
+            id: parsed.id,
+            is_response: parsed.is_response,
+            rcode: parsed.rcode, zone: "",
+            has_serial: false, serial: 0
+        };
+    }
+    var has_serial = false;
+    var serial = 0;
+    var i = 0;
+    while i < parsed.answers.len() {
+        if parsed.answers[i].rtype == DNS_TYPE_SOA {
+            let soa = dns13_soa_from_record(
+                &parsed.answers[i]);
+            if soa.ok {
+                has_serial = true;
+                serial = soa.serial;
+            }
+        }
+        i = i + 1;
+    }
+    return Dns13Notify {
+        ok: true, error: "", id: parsed.id,
+        is_response: parsed.is_response,
+        rcode: parsed.rcode,
+        zone: dns13_copy(&parsed.question_name),
+        has_serial: has_serial, serial: serial
+    };
+}
+
+// ---- secondary state / refresh timers ----
+
+struct Dns13Secondary {
+    zone_name: String,
+    primary_host: String,
+    primary_port: Int,
+    serial: Int,
+    refresh_s: Int,
+    retry_s: Int,
+    expire_s: Int,
+    last_success_s: Int,
+    next_refresh_s: Int,
+    consecutive_failures: Int,
+    expired: Bool,
+    pending_notify: Bool
+}
+fn dns13_secondary_new(zone_name: &String,
+                       primary_host: &String,
+                       primary_port: Int, serial: Int,
+                       refresh_s: Int, retry_s: Int,
+                       expire_s: Int, now_s: Int)
+        -> Dns13Secondary {
+    // Timer sanity: a zero/negative refresh or retry would
+    // spin the scheduler; fall back to RFC 1035-flavoured
+    // defaults rather than trusting a broken SOA.
+    var refresh = refresh_s;
+    if refresh <= 0 {
+        refresh = 7200;
+    }
+    var retry = retry_s;
+    if retry <= 0 {
+        retry = 3600;
+    }
+    if retry > refresh {
+        retry = refresh;
+    }
+    var expire = expire_s;
+    if expire <= 0 {
+        expire = 1209600;
+    }
+    if expire < refresh + retry {
+        expire = refresh + retry;
+    }
+    return Dns13Secondary {
+        zone_name: dns13_copy(zone_name),
+        primary_host: dns13_copy(primary_host),
+        primary_port: primary_port,
+        serial: serial & 4294967295,
+        refresh_s: refresh, retry_s: retry,
+        expire_s: expire, last_success_s: now_s,
+        next_refresh_s: now_s + refresh,
+        consecutive_failures: 0, expired: false,
+        pending_notify: false
+    };
+}
+// What the scheduler should do at now_s. Expiry is
+// reported (and latched) even when a refresh is also due:
+// the zone must stop answering first, then refresh.
+fn dns13_secondary_due(sec: &mut Dns13Secondary,
+                       now_s: Int) -> Int {
+    if now_s - sec.last_success_s >= sec.expire_s {
+        sec.expired = true;
+    }
+    if sec.pending_notify || now_s >= sec.next_refresh_s {
+        return DNS13_SECONDARY_REFRESH;
+    }
+    if sec.expired {
+        return DNS13_SECONDARY_EXPIRED;
+    }
+    return DNS13_SECONDARY_NONE;
+}
+fn dns13_secondary_may_answer(sec: &Dns13Secondary,
+                              now_s: Int) -> Bool {
+    if sec.expired {
+        return false;
+    }
+    return now_s - sec.last_success_s < sec.expire_s;
+}
+fn dns13_secondary_on_success(sec: &mut Dns13Secondary,
+                              serial: Int,
+                              refresh_s: Int,
+                              retry_s: Int,
+                              expire_s: Int,
+                              now_s: Int) -> Unit {
+    let fresh = dns13_secondary_new(&sec.zone_name,
+        &sec.primary_host, sec.primary_port, serial,
+        refresh_s, retry_s, expire_s, now_s);
+    sec.serial = fresh.serial;
+    sec.refresh_s = fresh.refresh_s;
+    sec.retry_s = fresh.retry_s;
+    sec.expire_s = fresh.expire_s;
+    sec.last_success_s = now_s;
+    sec.next_refresh_s = now_s + sec.refresh_s;
+    sec.consecutive_failures = 0;
+    sec.expired = false;
+    sec.pending_notify = false;
+}
+fn dns13_secondary_on_failure(sec: &mut Dns13Secondary,
+                              now_s: Int) -> Unit {
+    sec.consecutive_failures =
+        sec.consecutive_failures + 1;
+    sec.next_refresh_s = now_s + sec.retry_s;
+    sec.pending_notify = false;
+    if now_s - sec.last_success_s >= sec.expire_s {
+        sec.expired = true;
+    }
+}
+
+// ---- NOTIFY handling (secondary side) ----
+
+struct Dns13NotifyResult {
+    action: Int,
+    response: String,
+    rcode: Int,
+    reason: String
+}
+// Handle one NOTIFY datagram. allowed_primaries lists the
+// source hosts accepted for this zone; an empty list
+// accepts any source (the caller chose not to restrict --
+// stated, not hidden). On REFRESH the caller should poll
+// (dns13_secondary_poll) promptly; the response is the
+// acknowledgement to send back to the primary.
+fn dns13_notify_handle(sec: &mut Dns13Secondary,
+                       message: &String,
+                       source_host: &String,
+                       allowed_primaries: &List<String>,
+                       now_s: Int) -> Dns13NotifyResult {
+    let notify = dns13_notify_parse(message);
+    if !notify.ok || notify.is_response {
+        return Dns13NotifyResult {
+            action: DNS13_NOTIFY_IGNORE, response: "",
+            rcode: 0, reason: "not a NOTIFY request"
+        };
+    }
+    var empty: List<DnsRawRecord> = [];
+    if !dns_names_equal(&notify.zone, &sec.zone_name) {
+        return Dns13NotifyResult {
+            action: DNS13_NOTIFY_REFUSED,
+            response: dns_build_response(message,
+                DNS12_RCODE_NOTAUTH, false, false, &empty,
+                &empty, &empty, 0),
+            rcode: DNS12_RCODE_NOTAUTH,
+            reason: "NOTIFY for a zone not served here"
+        };
+    }
+    if allowed_primaries.len() > 0 {
+        var allowed = false;
+        var i = 0;
+        while i < allowed_primaries.len() {
+            if &allowed_primaries[i] == source_host {
+                allowed = true;
+            }
+            i = i + 1;
+        }
+        if !allowed {
+            return Dns13NotifyResult {
+                action: DNS13_NOTIFY_IGNORE, response: "",
+                rcode: 0,
+                reason: "NOTIFY source not in allowlist"
+            };
+        }
+    }
+    let response = dns_build_response(message, 0, true,
+        false, &empty, &empty, &empty, 0);
+    if notify.has_serial
+        && !dns_serial_newer(notify.serial, sec.serial) {
+        return Dns13NotifyResult {
+            action: DNS13_NOTIFY_ACK_NOOP,
+            response: dns13_copy(&response), rcode: 0,
+            reason: "notified serial is not newer"
+        };
+    }
+    sec.pending_notify = true;
+    sec.next_refresh_s = now_s;
+    return Dns13NotifyResult {
+        action: DNS13_NOTIFY_REFRESH, response: response,
+        rcode: 0, reason: "refresh scheduled"
+    };
+}
+
+// ---- UDP exchange helper ----
+
+// One connected-UDP exchange: send, then wait until the
+// deadline for a response echoing id + opcode. "" on
+// timeout or socket failure.
+fn dns13_udp_exchange(host: &String, port: Int,
+                      message: &String, timeout_ms: Int,
+                      expect_id: Int, expect_opcode: Int)
+        -> String {
+    let fd = dns_rt_udp_bind(0);
+    if fd < 0 {
+        return "";
+    }
+    if !dns_rt_udp_connect(fd, host, port) {
+        dns_rt_udp_close(fd);
+        return "";
+    }
+    if timeout_ms > 0 {
+        dns_rt_udp_set_timeout(fd, timeout_ms);
+    }
+    if !dns_rt_udp_send(fd, message) {
+        dns_rt_udp_close(fd);
+        return "";
+    }
+    let deadline = time_ms() + timeout_ms;
+    var result = "";
+    var done = false;
+    while !done {
+        let packet = dns_rt_udp_recv(fd);
+        if packet.len() == 0 {
+            done = true;
+        } else {
+            let parsed = dns_parse_message_raw(&packet);
+            if parsed.ok && parsed.is_response
+                && parsed.id == (expect_id & 65535)
+                && parsed.opcode == expect_opcode {
+                result = packet;
+                done = true;
+            } else if timeout_ms > 0
+                && time_ms() >= deadline {
+                done = true;
+            }
+        }
+    }
+    dns_rt_udp_close(fd);
+    return result;
+}
+
+// ---- NOTIFY sending (primary side) ----
+
+struct Dns13NotifyTarget {
+    host: String,
+    port: Int
+}
+struct Dns13NotifyAck {
+    host: String,
+    port: Int,
+    acked: Bool,
+    rcode: Int,
+    attempts: Int
+}
+// Notify every target, retransmitting up to max_attempts
+// times per target until an acknowledgement with the
+// matching ID arrives (RFC 1996 3.5 retransmission).
+fn dns13_notify_send_all(zone: &String, serial: Int,
+                         targets: &List<Dns13NotifyTarget>,
+                         id_base: Int, timeout_ms: Int,
+                         max_attempts: Int)
+        -> List<Dns13NotifyAck> {
+    var results: List<Dns13NotifyAck> = [];
+    var attempts_cap = max_attempts;
+    if attempts_cap < 1 {
+        attempts_cap = 1;
+    }
+    if attempts_cap > 10 {
+        attempts_cap = 10;
+    }
+    var t = 0;
+    while t < targets.len() {
+        let id = (id_base + t) & 65535;
+        let message = dns13_notify_build(id, zone, serial);
+        var acked = false;
+        var rcode = 0 - 1;
+        var attempt = 0;
+        while attempt < attempts_cap && !acked
+            && message.len() > 0 {
+            attempt = attempt + 1;
+            let reply = dns13_udp_exchange(
+                &targets[t].host, targets[t].port,
+                &message, timeout_ms, id,
+                DNS13_OPCODE_NOTIFY);
+            if reply.len() > 0 {
+                let parsed = dns13_notify_parse(&reply);
+                if parsed.ok && parsed.is_response {
+                    acked = true;
+                    rcode = parsed.rcode;
+                }
+            }
+        }
+        results.push(Dns13NotifyAck {
+            host: dns13_copy(&targets[t].host),
+            port: targets[t].port, acked: acked,
+            rcode: rcode, attempts: attempt
+        });
+        t = t + 1;
+    }
+    return results;
+}
+
+// ---- live refresh poll ----
+
+struct Dns13PollResult {
+    action: Int,
+    ok: Bool,
+    refreshed: Bool,
+    new_serial: Int,
+    reason: String
+}
+// Drive one scheduler tick: nothing when not due; when
+// due, SOA-check the primary and IXFR-apply when it is
+// newer. Timers and expiry are updated in sec either way.
+fn dns13_secondary_poll(sec: &mut Dns13Secondary,
+                        zone: &mut Dns12Zone, now_s: Int,
+                        timeout_ms: Int, id_base: Int)
+        -> Dns13PollResult {
+    let due = dns13_secondary_due(sec, now_s);
+    if due == DNS13_SECONDARY_NONE {
+        return Dns13PollResult {
+            action: due, ok: true, refreshed: false,
+            new_serial: zone.serial, reason: "not due"
+        };
+    }
+    let soa_query = dns_build_query_flags(id_base,
+        &sec.zone_name, DNS_TYPE_SOA, false);
+    let soa_reply = dns13_udp_exchange(&sec.primary_host,
+        sec.primary_port, &soa_query, timeout_ms, id_base,
+        0);
+    if soa_reply.len() == 0 {
+        dns13_secondary_on_failure(sec, now_s);
+        return Dns13PollResult {
+            action: DNS13_SECONDARY_REFRESH, ok: false,
+            refreshed: false, new_serial: zone.serial,
+            reason: "primary did not answer SOA query"
+        };
+    }
+    let parsed = dns_parse_message_raw(&soa_reply);
+    var soa = dns13_soa_error();
+    if parsed.ok && parsed.rcode == 0 {
+        var i = 0;
+        while i < parsed.answers.len() {
+            if parsed.answers[i].rtype == DNS_TYPE_SOA
+                && dns_names_equal(&parsed.answers[i].name,
+                                   &sec.zone_name) {
+                soa = dns13_soa_from_record(
+                    &parsed.answers[i]);
+            }
+            i = i + 1;
+        }
+    }
+    if !soa.ok {
+        dns13_secondary_on_failure(sec, now_s);
+        return Dns13PollResult {
+            action: DNS13_SECONDARY_REFRESH, ok: false,
+            refreshed: false, new_serial: zone.serial,
+            reason: "primary SOA answer unusable"
+        };
+    }
+    if !dns_serial_newer(soa.serial, zone.serial) {
+        dns13_secondary_on_success(sec, zone.serial,
+            soa.refresh, soa.retry, soa.expire, now_s);
+        return Dns13PollResult {
+            action: DNS13_SECONDARY_REFRESH, ok: true,
+            refreshed: false, new_serial: zone.serial,
+            reason: "already up to date"
+        };
+    }
+    let ixfr_id = (id_base + 1) & 65535;
+    let ixfr_query = dns_ixfr_build_query(ixfr_id,
+        &sec.zone_name, zone.serial);
+    let ixfr_reply = dns13_udp_exchange(&sec.primary_host,
+        sec.primary_port, &ixfr_query, timeout_ms, ixfr_id,
+        0);
+    if ixfr_reply.len() == 0 {
+        dns13_secondary_on_failure(sec, now_s);
+        return Dns13PollResult {
+            action: DNS13_SECONDARY_REFRESH, ok: false,
+            refreshed: false, new_serial: zone.serial,
+            reason: "primary did not answer IXFR query"
+        };
+    }
+    var messages: List<String> = [ixfr_reply];
+    let applied = dns12_zone_apply_ixfr(zone, &messages);
+    if !applied.ok {
+        dns13_secondary_on_failure(sec, now_s);
+        return Dns13PollResult {
+            action: DNS13_SECONDARY_REFRESH, ok: false,
+            refreshed: false, new_serial: zone.serial,
+            reason: dns13_copy(&applied.reason)
+        };
+    }
+    dns13_secondary_on_success(sec, zone.serial,
+        soa.refresh, soa.retry, soa.expire, now_s);
+    return Dns13PollResult {
+        action: DNS13_SECONDARY_REFRESH, ok: true,
+        refreshed: true, new_serial: zone.serial,
+        reason: "zone refreshed by IXFR"
+    };
+}
+
+// ---- TSIG-signed authoritative responses ----
+
+struct Dns13TsigKey {
+    enabled: Bool,
+    key_name: String,
+    algorithm: String,
+    secret: String,
+    fudge: Int
+}
+fn dns13_tsig_key(key_name: &String,
+                  algorithm: &String,
+                  secret: &String, fudge: Int)
+        -> Dns13TsigKey {
+    return Dns13TsigKey {
+        enabled: true, key_name: dns13_copy(key_name),
+        algorithm: dns13_copy(algorithm),
+        secret: dns13_copy(secret), fudge: fudge
+    };
+}
+fn dns13_tsig_none() -> Dns13TsigKey {
+    return Dns13TsigKey {
+        enabled: false, key_name: "", algorithm: "",
+        secret: "", fudge: 0
+    };
+}
+struct Dns13TsigGate {
+    proceed: Bool,
+    verified: Bool,
+    unsigned_message: String,
+    prior_mac: String,
+    error_response: String,
+    error_code: Int,
+    reason: String
+}
+fn dns13_time48(epoch_s: Int) -> String {
+    var out = "";
+    var shift = 40;
+    while shift >= 0 {
+        out = out + byte_string((epoch_s >> shift) & 255);
+        shift = shift - 8;
+    }
+    return out;
+}
+// Verify the request TSIG (if any) against key and decide
+// whether the caller may proceed on the unsigned message.
+// On failure error_response is ready to send ("" only
+// when the request itself is unparsable).
+fn dns13_tsig_gate(message: &String,
+                   key: &Dns13TsigKey, now_s: Int,
+                   require_tsig: Bool) -> Dns13TsigGate {
+    let info = dns_tsig_parse(message);
+    var empty: List<DnsRawRecord> = [];
+    if !info.ok {
+        return Dns13TsigGate {
+            proceed: false, verified: false,
+            unsigned_message: "", prior_mac: "",
+            error_response: "", error_code: 16,
+            reason: dns13_copy(&info.error)
+        };
+    }
+    if !info.present {
+        if require_tsig {
+            return Dns13TsigGate {
+                proceed: false, verified: false,
+                unsigned_message: "", prior_mac: "",
+                error_response: dns_build_response(message,
+                    DNS12_RCODE_REFUSED, false, false,
+                    &empty, &empty, &empty, 0),
+                error_code: DNS12_RCODE_REFUSED,
+                reason: "TSIG required but absent"
+            };
+        }
+        return Dns13TsigGate {
+            proceed: true, verified: false,
+            unsigned_message: dns13_copy(message),
+            prior_mac: "", error_response: "",
+            error_code: 0, reason: ""
+        };
+    }
+    if !key.enabled {
+        return Dns13TsigGate {
+            proceed: false, verified: false,
+            unsigned_message: "", prior_mac: "",
+            error_response: dns_build_response(
+                &info.unsigned_message, 17, false, false,
+                &empty, &empty, &empty, 0),
+            error_code: 17,
+            reason: "TSIG key not held here"
+        };
+    }
+    let verdict = dns_tsig_verify(message, &key.key_name,
+        &key.secret, now_s, &"");
+    if verdict.ok && verdict.error_code == 0 {
+        return Dns13TsigGate {
+            proceed: true, verified: true,
+            unsigned_message: dns13_copy(
+                &verdict.unsigned_message),
+            prior_mac: dns13_copy(&verdict.mac),
+            error_response: "", error_code: 0, reason: ""
+        };
+    }
+    // Error response. BADTIME: MAC was valid, so sign with
+    // the request MAC as prior and carry server time in
+    // Other Data (RFC 8945 5.2.3). BADSIG/BADALG with a
+    // matching key name: sign with the known key, no prior
+    // (the request MAC is untrusted). BADKEY: the named
+    // key is not held, so the response is unsigned.
+    let code = verdict.error_code;
+    let base = dns_build_response(&info.unsigned_message,
+        code, false, false, &empty, &empty, &empty, 0);
+    var response = dns13_copy(&base);
+    if code == 18 && verdict.mac_valid {
+        let signed = dns_tsig_sign_ex(&base, &key.key_name,
+            &key.algorithm, &key.secret, now_s, key.fudge,
+            info.original_id, 18, &dns13_time48(now_s),
+            &verdict.mac);
+        if signed.len() > 0 {
+            response = signed;
+        }
+    } else if code != 17
+        && dns_names_equal(&info.key_name, &key.key_name) {
+        let signed = dns_tsig_sign_ex(&base, &key.key_name,
+            &key.algorithm, &key.secret, now_s, key.fudge,
+            info.original_id, code, &"", &"");
+        if signed.len() > 0 {
+            response = signed;
+        }
+    }
+    return Dns13TsigGate {
+        proceed: false, verified: false,
+        unsigned_message: "", prior_mac: "",
+        error_response: response, error_code: code,
+        reason: dns13_copy(&verdict.reason)
+    };
+}
+// Sign one response for a verified request; unsigned
+// requests get their response back unchanged.
+fn dns13_tsig_sign_response(response: &String,
+                            key: &Dns13TsigKey,
+                            now_s: Int,
+                            gate: &Dns13TsigGate) -> String {
+    if !gate.verified || response.len() == 0 {
+        return dns13_copy(response);
+    }
+    let signed = dns_tsig_sign(response, &key.key_name,
+        &key.algorithm, &key.secret, now_s, key.fudge,
+        &gate.prior_mac);
+    if signed.len() == 0 {
+        return "";
+    }
+    return signed;
+}
+struct Dns13SignedResult {
+    ok: Bool,
+    verified: Bool,
+    response: String,
+    rcode: Int,
+    applied: Bool,
+    new_serial: Int,
+    reason: String
+}
+fn dns13_zone_answer_signed(zone: &Dns12Zone,
+                            message: &String,
+                            max_len: Int,
+                            key: &Dns13TsigKey,
+                            now_s: Int,
+                            require_tsig: Bool)
+        -> Dns13SignedResult {
+    let gate = dns13_tsig_gate(message, key, now_s,
+                               require_tsig);
+    if !gate.proceed {
+        return Dns13SignedResult {
+            ok: false, verified: false,
+            response: dns13_copy(&gate.error_response),
+            rcode: gate.error_code, applied: false,
+            new_serial: zone.serial,
+            reason: dns13_copy(&gate.reason)
+        };
+    }
+    let answer = dns12_zone_answer(zone,
+        &gate.unsigned_message, max_len);
+    let signed = dns13_tsig_sign_response(&answer, key,
+                                          now_s, &gate);
+    if signed.len() == 0 && answer.len() > 0 {
+        return Dns13SignedResult {
+            ok: false, verified: gate.verified,
+            response: "", rcode: DNS12_RCODE_SERVFAIL,
+            applied: false, new_serial: zone.serial,
+            reason: "response signing failed"
+        };
+    }
+    var rcode = 0;
+    if answer.len() >= 12 {
+        rcode = dns_read_u16(&answer, 2) & 15;
+    }
+    return Dns13SignedResult {
+        ok: true, verified: gate.verified,
+        response: signed, rcode: rcode, applied: false,
+        new_serial: zone.serial, reason: ""
+    };
+}
+fn dns13_zone_apply_update_signed(zone: &mut Dns12Zone,
+                                  message: &String,
+                                  key: &Dns13TsigKey,
+                                  now_s: Int,
+                                  require_tsig: Bool)
+        -> Dns13SignedResult {
+    let gate = dns13_tsig_gate(message, key, now_s,
+                               require_tsig);
+    if !gate.proceed {
+        return Dns13SignedResult {
+            ok: false, verified: false,
+            response: dns13_copy(&gate.error_response),
+            rcode: gate.error_code, applied: false,
+            new_serial: zone.serial,
+            reason: dns13_copy(&gate.reason)
+        };
+    }
+    // Authorization is exactly TSIG verification here: an
+    // unsigned UPDATE proceeds only when the caller did
+    // not require TSIG, and then it is the caller's stated
+    // policy, not an accident.
+    let applied = dns12_zone_apply_update(zone,
+        &gate.unsigned_message, true);
+    let signed = dns13_tsig_sign_response(
+        &applied.response, key, now_s, &gate);
+    if signed.len() == 0 && applied.response.len() > 0 {
+        return Dns13SignedResult {
+            ok: false, verified: gate.verified,
+            response: "", rcode: DNS12_RCODE_SERVFAIL,
+            applied: applied.applied,
+            new_serial: applied.new_serial,
+            reason: "response signing failed"
+        };
+    }
+    return Dns13SignedResult {
+        ok: true, verified: gate.verified,
+        response: signed, rcode: applied.rcode,
+        applied: applied.applied,
+        new_serial: applied.new_serial,
+        reason: dns13_copy(&applied.reason)
+    };
+}
+struct Dns13SignedTransfer {
+    ok: Bool,
+    verified: Bool,
+    rcode: Int,
+    messages: List<String>,
+    reason: String
+}
+fn dns13_serve_transfer_signed(zone: &Dns12Zone,
+                               message: &String,
+                               is_axfr: Bool,
+                               key: &Dns13TsigKey,
+                               now_s: Int,
+                               require_tsig: Bool)
+        -> Dns13SignedTransfer {
+    let gate = dns13_tsig_gate(message, key, now_s,
+                               require_tsig);
+    if !gate.proceed {
+        var messages: List<String> = [];
+        if gate.error_response.len() > 0 {
+            messages.push(dns13_copy(&gate.error_response));
+        }
+        return Dns13SignedTransfer {
+            ok: false, verified: false,
+            rcode: gate.error_code, messages: messages,
+            reason: dns13_copy(&gate.reason)
+        };
+    }
+    var served = dns12_zone_serve_ixfr(zone,
+        &gate.unsigned_message, true);
+    if is_axfr {
+        served = dns12_zone_serve_axfr(zone,
+            &gate.unsigned_message, true);
+    }
+    if !served.ok {
+        return Dns13SignedTransfer {
+            ok: false, verified: gate.verified,
+            rcode: served.rcode, messages: [],
+            reason: dns13_copy(&served.reason)
+        };
+    }
+    if !gate.verified {
+        var plain: List<String> = [];
+        var i = 0;
+        while i < served.messages.len() {
+            plain.push(dns13_copy(&served.messages[i]));
+            i = i + 1;
+        }
+        return Dns13SignedTransfer {
+            ok: true, verified: false, rcode: 0,
+            messages: plain, reason: ""
+        };
+    }
+    // Chain signing: first message's prior MAC is the
+    // request MAC; each later message covers the previous
+    // response MAC (RFC 8945 multi-message envelope).
+    var signed_messages: List<String> = [];
+    var prior = dns13_copy(&gate.prior_mac);
+    var i = 0;
+    while i < served.messages.len() {
+        let signed = dns_tsig_sign(&served.messages[i],
+            &key.key_name, &key.algorithm, &key.secret,
+            now_s, key.fudge, &prior);
+        if signed.len() == 0 {
+            return Dns13SignedTransfer {
+                ok: false, verified: true,
+                rcode: DNS12_RCODE_SERVFAIL, messages: [],
+                reason: "transfer signing failed"
+            };
+        }
+        let info = dns_tsig_parse(&signed);
+        prior = dns13_copy(&info.mac);
+        signed_messages.push(signed);
+        i = i + 1;
+    }
+    return Dns13SignedTransfer {
+        ok: true, verified: true, rcode: 0,
+        messages: signed_messages, reason: ""
+    };
+}
+fn dns13_zone_serve_ixfr_signed(zone: &Dns12Zone,
+                                message: &String,
+                                key: &Dns13TsigKey,
+                                now_s: Int,
+                                require_tsig: Bool)
+        -> Dns13SignedTransfer {
+    return dns13_serve_transfer_signed(zone, message,
+        false, key, now_s, require_tsig);
+}
+fn dns13_zone_serve_axfr_signed(zone: &Dns12Zone,
+                                message: &String,
+                                key: &Dns13TsigKey,
+                                now_s: Int,
+                                require_tsig: Bool)
+        -> Dns13SignedTransfer {
+    return dns13_serve_transfer_signed(zone, message,
+        true, key, now_s, require_tsig);
+}
+
+// ---- UPDATE forwarding ----
+
+// Decide what a server does with an UPDATE: apply it
+// (it is primary for the zone), forward it (secondary),
+// or refuse (wrong zone / not an UPDATE).
+fn dns13_forward_decision(zone_name: &String,
+                          is_primary: Bool,
+                          message: &String) -> Int {
+    let parsed = dns_update_parse(message);
+    if !parsed.ok || parsed.is_response {
+        return DNS13_FORWARD_REFUSE;
+    }
+    if !dns_names_equal(&parsed.zone, zone_name) {
+        return DNS13_FORWARD_REFUSE;
+    }
+    if is_primary {
+        return DNS13_FORWARD_APPLY;
+    }
+    return DNS13_FORWARD_FORWARD;
+}
+struct Dns13ForwardResult {
+    ok: Bool,
+    forwarded: Bool,
+    response: String,
+    rcode: Int,
+    attempts: Int,
+    reason: String
+}
+// Forward one client UPDATE to the primary and relay the
+// response. client_key verifies/strips/re-signs the
+// client side when the client signed; upstream_key signs
+// toward the primary and verifies its response. Either
+// may be dns13_tsig_none(). Nothing is applied locally.
+fn dns13_forward_update(message: &String,
+                        zone_name: &String,
+                        primary_host: &String,
+                        primary_port: Int,
+                        timeout_ms: Int,
+                        max_attempts: Int,
+                        upstream_id: Int,
+                        client_key: &Dns13TsigKey,
+                        upstream_key: &Dns13TsigKey,
+                        now_s: Int)
+        -> Dns13ForwardResult {
+    var empty: List<DnsRawRecord> = [];
+    let decision = dns13_forward_decision(zone_name,
+                                          false, message);
+    if decision != DNS13_FORWARD_FORWARD {
+        // Still answer the client: NOTZONE/FORMERR rather
+        // than silence, built from the unsigned form when
+        // one exists.
+        let info = dns_tsig_parse(message);
+        var base_message = dns13_copy(message);
+        if info.ok && info.present {
+            base_message = dns13_copy(
+                &info.unsigned_message);
+        }
+        let parsed = dns_parse_message_raw(&base_message);
+        var response = "";
+        var rcode = DNS12_RCODE_FORMERR;
+        if parsed.ok {
+            if parsed.opcode == DNS_OPCODE_UPDATE {
+                rcode = DNS12_RCODE_NOTZONE;
+            }
+            response = dns_build_response(&base_message,
+                rcode, false, false, &empty, &empty,
+                &empty, 0);
+        }
+        return Dns13ForwardResult {
+            ok: false, forwarded: false,
+            response: response, rcode: rcode, attempts: 0,
+            reason: "UPDATE not forwardable for this zone"
+        };
+    }
+    // Client TSIG: verify when a client key is held and
+    // the client signed. A signed request we cannot verify
+    // is refused, never forwarded on trust.
+    let client_gate = dns13_tsig_gate(message, client_key,
+                                       now_s, false);
+    if !client_gate.proceed {
+        return Dns13ForwardResult {
+            ok: false, forwarded: false,
+            response: dns13_copy(&client_gate.error_response),
+            rcode: client_gate.error_code, attempts: 0,
+            reason: dns13_copy(&client_gate.reason)
+        };
+    }
+    let original_id = dns_read_u16(
+        &client_gate.unsigned_message, 0);
+    // Fresh upstream ID; the client's ID is restored on
+    // relay so ID collisions across clients cannot cross.
+    var upstream = dns_u16be(upstream_id & 65535)
+        + client_gate.unsigned_message.slice(
+            2, client_gate.unsigned_message.len());
+    var upstream_prior = "";
+    if upstream_key.enabled {
+        let signed = dns_tsig_sign(&upstream,
+            &upstream_key.key_name,
+            &upstream_key.algorithm, &upstream_key.secret,
+            now_s, upstream_key.fudge, &"");
+        if signed.len() == 0 {
+            return Dns13ForwardResult {
+                ok: false, forwarded: false, response: "",
+                rcode: DNS12_RCODE_SERVFAIL, attempts: 0,
+                reason: "upstream signing failed"
+            };
+        }
+        upstream_prior = dns13_copy(
+            &dns_tsig_parse(&signed).mac);
+        upstream = signed;
+    }
+    var attempts_cap = max_attempts;
+    if attempts_cap < 1 {
+        attempts_cap = 1;
+    }
+    if attempts_cap > 10 {
+        attempts_cap = 10;
+    }
+    var reply = "";
+    var attempt = 0;
+    while attempt < attempts_cap && reply.len() == 0 {
+        attempt = attempt + 1;
+        reply = dns13_udp_exchange(primary_host,
+            primary_port, &upstream, timeout_ms,
+            upstream_id, DNS_OPCODE_UPDATE);
+    }
+    if reply.len() == 0 {
+        let servfail = dns_build_response(
+            &client_gate.unsigned_message,
+            DNS12_RCODE_SERVFAIL, false, false, &empty,
+            &empty, &empty, 0);
+        return Dns13ForwardResult {
+            ok: false, forwarded: true,
+            response: dns13_tsig_sign_response(&servfail,
+                client_key, now_s, &client_gate),
+            rcode: DNS12_RCODE_SERVFAIL,
+            attempts: attempt,
+            reason: "primary did not answer forwarded UPDATE"
+        };
+    }
+    // Primary response: verify/strip upstream TSIG when we
+    // signed toward it; an unsigned or badly signed reply
+    // to a signed request is not relayed as truth.
+    var relay = dns13_copy(&reply);
+    if upstream_key.enabled {
+        let verdict = dns_tsig_verify(&reply,
+            &upstream_key.key_name, &upstream_key.secret,
+            now_s, &upstream_prior);
+        if !verdict.ok {
+            let servfail = dns_build_response(
+                &client_gate.unsigned_message,
+                DNS12_RCODE_SERVFAIL, false, false, &empty,
+                &empty, &empty, 0);
+            return Dns13ForwardResult {
+                ok: false, forwarded: true,
+                response: dns13_tsig_sign_response(
+                    &servfail, client_key, now_s,
+                    &client_gate),
+                rcode: DNS12_RCODE_SERVFAIL,
+                attempts: attempt,
+                reason: "primary response TSIG invalid"
+            };
+        }
+        relay = dns13_copy(&verdict.unsigned_message);
+    }
+    let rcode = dns_read_u16(&relay, 2) & 15;
+    relay = dns_u16be(original_id)
+        + relay.slice(2, relay.len());
+    return Dns13ForwardResult {
+        ok: rcode == 0, forwarded: true,
+        response: dns13_tsig_sign_response(&relay,
+            client_key, now_s, &client_gate),
+        rcode: rcode, attempts: attempt, reason: ""
+    };
+}

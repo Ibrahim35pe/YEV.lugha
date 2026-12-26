@@ -961,3 +961,396 @@ fn dns11_doh2_resolve_h2c_loopback(
     http2_conn_close(&mut conn);
     return result;
 }
+
+// ---------- KEY RR (RFC 2535) + DH key (RFC 2539) ----------
+// Closure13: the KEY RR codec named as the remainder in
+// the header above. TKEY Diffie-Hellman mode (RFC 2930
+// 4.1) carries the DH public value in an accompanying KEY
+// RR (type 25, algorithm 2 = DH) whose public-key field
+// is the RFC 2539 triple of length-prefixed prime,
+// generator and public value. This section encodes and
+// parses that wire form and validates the pairing with a
+// TKEY request. Deriving the shared secret itself needs
+// modular exponentiation over the prime, which std does
+// not expose as a bignum surface; that remains the named
+// remainder, as does the GSS-API context.
+
+const DNS11_TYPE_KEY: Int = 25;
+const DNS11_KEY_PROTOCOL_RESERVED: Int = 0;
+const DNS11_KEY_PROTOCOL_TLS: Int = 1;
+const DNS11_KEY_PROTOCOL_EMAIL: Int = 2;
+const DNS11_KEY_PROTOCOL_DNSSEC: Int = 3;
+const DNS11_KEY_PROTOCOL_IPSEC: Int = 4;
+const DNS11_KEY_PROTOCOL_ALL: Int = 255;
+const DNS11_KEY_ALGORITHM_DH: Int = 2;
+const DNS11_TKEY_ACT_DH_KEY_READY: Int = 5;
+
+fn dns11_key_protocol_name(protocol: Int) -> String {
+    if protocol == 0 { return "reserved"; }
+    if protocol == 1 { return "tls"; }
+    if protocol == 2 { return "email"; }
+    if protocol == 3 { return "dnssec"; }
+    if protocol == 4 { return "ipsec"; }
+    if protocol == 255 { return "all"; }
+    return "protocol-" + to_string(protocol);
+}
+fn dns11_key_algorithm_name(algorithm: Int) -> String {
+    if algorithm == DNS11_KEY_ALGORITHM_DH {
+        return "DH";
+    }
+    return dns_dnssec_algorithm_name(algorithm);
+}
+fn dns11_lower(s: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        var b = s.byte_at(i);
+        if b >= 65 && b <= 90 { b = b + 32; }
+        out += byte_string(b);
+        i = i + 1;
+    }
+    return out;
+}
+struct Dns11KeyRr {
+    ok: Bool,
+    error: String,
+    present: Bool,
+    owner: String,
+    flags: Int,
+    protocol: Int,
+    algorithm: Int,
+    public_key: String
+}
+fn dns11_key_error(message: &String) -> Dns11KeyRr {
+    return Dns11KeyRr {
+        ok: false, error: dns11_copy(message),
+        present: false, owner: "", flags: 0,
+        protocol: 0, algorithm: 0, public_key: ""
+    };
+}
+// KEY RDATA: flags u16, protocol u8, algorithm u8,
+// public key. "" on out-of-range input.
+fn dns11_key_rdata(flags: Int, protocol: Int,
+                   algorithm: Int,
+                   public_key: &String) -> String {
+    if flags < 0 || flags > 65535
+        || protocol < 0 || protocol > 255
+        || algorithm < 0 || algorithm > 255
+        || public_key.len() > 65531 {
+        return "";
+    }
+    return dns_u16be(flags) + byte_string(protocol)
+        + byte_string(algorithm) + dns11_copy(public_key);
+}
+fn dns11_key_parse_rdata(rdata: &String) -> Dns11KeyRr {
+    if rdata.len() < 4 {
+        return dns11_key_error(
+            &"KEY rdata shorter than 4 bytes");
+    }
+    return Dns11KeyRr {
+        ok: true, error: "", present: true, owner: "",
+        flags: dns_read_u16(rdata, 0),
+        protocol: rdata.byte_at(2),
+        algorithm: rdata.byte_at(3),
+        public_key: rdata.slice(4, rdata.len())
+    };
+}
+// A message carrying one KEY RR in the additional
+// section (class ANY, TTL 0), question (owner, KEY, ANY)
+// -- the shape a TKEY DH exchange accompanies. "" on
+// invalid input.
+fn dns11_key_build_message(id: Int, owner: &String,
+        flags: Int, protocol: Int, algorithm: Int,
+        public_key: &String) -> String {
+    let wire_owner = dns_encode_name(owner);
+    let rdata = dns11_key_rdata(
+        flags, protocol, algorithm, public_key);
+    if wire_owner.len() == 0 || rdata.len() == 0 {
+        return "";
+    }
+    return dns_u16be(id & 65535) + dns_u16be(0)
+        + dns_u16be(1) + dns_u16be(0)
+        + dns_u16be(0) + dns_u16be(1)
+        + wire_owner
+        + dns_u16be(DNS11_TYPE_KEY)
+        + dns_u16be(DNS_CLASS_ANY)
+        + wire_owner
+        + dns_u16be(DNS11_TYPE_KEY)
+        + dns_u16be(DNS_CLASS_ANY)
+        + dns_u16be(0) + dns_u16be(0)
+        + dns_u16be(rdata.len()) + rdata;
+}
+// Parse the KEY RR of a message, with the same placement
+// rules as the TKEY parser: additional section only,
+// class ANY, TTL 0, no duplicates, exact message length.
+// ok with present=false when there is none.
+fn dns11_key_parse_message(message: &String)
+        -> Dns11KeyRr {
+    if message.len() < 12 {
+        return dns11_key_error(
+            &"message shorter than DNS header");
+    }
+    let counts: List<Int> = [
+        dns_read_u16(message, 4),
+        dns_read_u16(message, 6),
+        dns_read_u16(message, 8),
+        dns_read_u16(message, 10)];
+    var pos = 12;
+    var q = 0;
+    while q < counts[0] {
+        let name = dns_decode_labels(message, pos, true);
+        if !name.ok {
+            return dns11_key_error(&name.error);
+        }
+        pos = name.next_offset + 4;
+        if pos > message.len() {
+            return dns11_key_error(
+                &"truncated question");
+        }
+        q = q + 1;
+    }
+    var found = dns11_key_error(&"");
+    var found_count = 0;
+    var section = 0;
+    while section < 3 {
+        var i = 0;
+        while i < counts[section + 1] {
+            let owner =
+                dns_decode_labels(message, pos, true);
+            if !owner.ok {
+                return dns11_key_error(&owner.error);
+            }
+            pos = owner.next_offset;
+            if pos + 10 > message.len() {
+                return dns11_key_error(
+                    &"truncated resource record");
+            }
+            let rtype = dns_read_u16(message, pos);
+            let rclass = dns_read_u16(message, pos + 2);
+            let ttl = dns_read_u32(message, pos + 4);
+            let rdlen = dns_read_u16(message, pos + 8);
+            pos = pos + 10;
+            if pos + rdlen > message.len() {
+                return dns11_key_error(
+                    &"rdata runs past end of message");
+            }
+            if rtype == DNS11_TYPE_KEY {
+                found_count = found_count + 1;
+                if section != 2 {
+                    return dns11_key_error(&(
+                        "KEY outside additional "
+                        + "section"));
+                }
+                if rclass != DNS_CLASS_ANY || ttl != 0 {
+                    return dns11_key_error(&(
+                        "KEY class/TTL must be ANY/0"));
+                }
+                var parsed = dns11_key_parse_rdata(
+                    &message.slice(pos, pos + rdlen));
+                if !parsed.ok {
+                    return dns11_key_error(&parsed.error);
+                }
+                parsed.owner = dns_labels_presentation(
+                    &owner.labels);
+                found = parsed;
+            }
+            pos = pos + rdlen;
+            i = i + 1;
+        }
+        section = section + 1;
+    }
+    if found_count > 1 {
+        return dns11_key_error(&"duplicate KEY");
+    }
+    if pos != message.len() {
+        return dns11_key_error(
+            &"trailing bytes after message");
+    }
+    if found_count == 0 {
+        return Dns11KeyRr {
+            ok: true, error: "", present: false,
+            owner: "", flags: 0, protocol: 0,
+            algorithm: 0, public_key: ""
+        };
+    }
+    return found;
+}
+struct Dns11DhKey {
+    ok: Bool,
+    error: String,
+    prime: String,
+    generator: String,
+    public_value: String
+}
+fn dns11_dh_error(message: &String) -> Dns11DhKey {
+    return Dns11DhKey {
+        ok: false, error: dns11_copy(message),
+        prime: "", generator: "", public_value: ""
+    };
+}
+// Unsigned big-endian compare: -1, 0 or 1. Leading zero
+// bytes do not change the value.
+fn dns11_bigint_compare(a: &String, b: &String) -> Int {
+    var ai = 0;
+    while ai < a.len() && a.byte_at(ai) == 0 {
+        ai = ai + 1;
+    }
+    var bi = 0;
+    while bi < b.len() && b.byte_at(bi) == 0 {
+        bi = bi + 1;
+    }
+    let alen = a.len() - ai;
+    let blen = b.len() - bi;
+    if alen != blen {
+        if alen < blen { return 0 - 1; }
+        return 1;
+    }
+    var i = 0;
+    while i < alen {
+        let av = a.byte_at(ai + i);
+        let bv = b.byte_at(bi + i);
+        if av != bv {
+            if av < bv { return 0 - 1; }
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+fn dns11_dh_key_validate(prime: &String,
+        generator: &String,
+        public_value: &String) -> String {
+    if prime.len() == 0 || generator.len() == 0
+        || public_value.len() == 0 {
+        return "DH prime/generator/public value empty";
+    }
+    if prime.len() > 65535 || generator.len() > 65535
+        || public_value.len() > 65535 {
+        return "DH field longer than 65535 bytes";
+    }
+    // A DH prime is odd and at least 3; generator and
+    // public value lie in [2, prime).
+    if prime.byte_at(prime.len() - 1) % 2 == 0 {
+        return "DH prime is even";
+    }
+    if dns11_bigint_compare(prime, &byte_string(3)) < 0 {
+        return "DH prime smaller than 3";
+    }
+    if dns11_bigint_compare(generator, &byte_string(2))
+            < 0
+        || dns11_bigint_compare(generator, prime) >= 0 {
+        return "DH generator outside [2, prime)";
+    }
+    if dns11_bigint_compare(public_value, &byte_string(2))
+            < 0
+        || dns11_bigint_compare(public_value, prime)
+            >= 0 {
+        return "DH public value outside [2, prime)";
+    }
+    return "";
+}
+// RFC 2539 public-key field: prime, generator and public
+// value, each u16 length-prefixed. "" when invalid.
+fn dns11_dh_key_encode(prime: &String,
+        generator: &String,
+        public_value: &String) -> String {
+    if dns11_dh_key_validate(
+            prime, generator, public_value).len() > 0 {
+        return "";
+    }
+    return dns_u16be(prime.len()) + dns11_copy(prime)
+        + dns_u16be(generator.len())
+        + dns11_copy(generator)
+        + dns_u16be(public_value.len())
+        + dns11_copy(public_value);
+}
+fn dns11_dh_key_decode(public_key: &String)
+        -> Dns11DhKey {
+    var pos = 0;
+    var fields: List<String> = [];
+    var i = 0;
+    while i < 3 {
+        if pos + 2 > public_key.len() {
+            return dns11_dh_error(
+                &"truncated DH length prefix");
+        }
+        let size = dns_read_u16(public_key, pos);
+        pos = pos + 2;
+        if pos + size > public_key.len() {
+            return dns11_dh_error(
+                &"truncated DH field");
+        }
+        fields.push(public_key.slice(pos, pos + size));
+        pos = pos + size;
+        i = i + 1;
+    }
+    if pos != public_key.len() {
+        return dns11_dh_error(
+            &"trailing bytes after DH key");
+    }
+    let problem = dns11_dh_key_validate(
+        &fields[0], &fields[1], &fields[2]);
+    if problem.len() > 0 {
+        return dns11_dh_error(&problem);
+    }
+    return Dns11DhKey {
+        ok: true, error: "",
+        prime: dns11_copy(&fields[0]),
+        generator: dns11_copy(&fields[1]),
+        public_value: dns11_copy(&fields[2])
+    };
+}
+// Pair a TKEY DH request with its accompanying KEY RR:
+// owner must match the TKEY key name (case-insensitively),
+// algorithm must be DH, and the public-key field must be
+// a valid RFC 2539 triple. Ready means the caller can run
+// the DH exchange; the shared-secret derivation itself is
+// not claimed here.
+fn dns11_tkey_dh_decide(request: &Dns11Tkey,
+        key: &Dns11KeyRr) -> Dns11TkeyDecision {
+    if !request.ok || !request.present
+        || request.mode
+            != DNS11_TKEY_MODE_DIFFIE_HELLMAN {
+        return Dns11TkeyDecision {
+            action: DNS11_TKEY_ACT_REJECT,
+            error_code: DNS11_TSIG_ERROR_BADMODE,
+            reason: "not a TKEY Diffie-Hellman request"
+        };
+    }
+    if !key.ok || !key.present {
+        return Dns11TkeyDecision {
+            action: DNS11_TKEY_ACT_EXPECT_KEY_RR,
+            error_code: 0,
+            reason: "expect accompanying KEY RR"
+        };
+    }
+    if dns11_lower(&key.owner)
+            != dns11_lower(&request.key_name) {
+        return Dns11TkeyDecision {
+            action: DNS11_TKEY_ACT_REJECT,
+            error_code: DNS11_TSIG_ERROR_BADNAME,
+            reason: "KEY owner does not match TKEY "
+                + "key name"
+        };
+    }
+    if key.algorithm != DNS11_KEY_ALGORITHM_DH {
+        return Dns11TkeyDecision {
+            action: DNS11_TKEY_ACT_REJECT,
+            error_code: DNS11_TSIG_ERROR_BADALG,
+            reason: "KEY algorithm is not DH"
+        };
+    }
+    let dh = dns11_dh_key_decode(&key.public_key);
+    if !dh.ok {
+        return Dns11TkeyDecision {
+            action: DNS11_TKEY_ACT_REJECT,
+            error_code: DNS11_TSIG_ERROR_BADKEY,
+            reason: dh.error
+        };
+    }
+    return Dns11TkeyDecision {
+        action: DNS11_TKEY_ACT_DH_KEY_READY,
+        error_code: 0,
+        reason: "DH KEY RR ready"
+    };
+}

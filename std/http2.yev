@@ -1964,6 +1964,10 @@ struct Http2Conn {
     frag_is_push: Bool,
     frag_promised_id: Int,
     pending_pushes: List<Http2PushResource>,
+    // Closure batch 13: dynamic push providers, consulted
+    // per response (see http2_conn_set_push_provider).
+    push_providers: List<fn(&Http2Request,
+        &Http2ServerResponse) -> List<Http2PushResource>>,
     priority_updates: List<Http2PriorityUpdateInfo>
 }
 struct Http2PushResource {
@@ -2247,7 +2251,8 @@ fn http2_conn_start(fd: Int, use_tls: Bool,
         frag_priority_exclusive: false,
         frag_has_priority: false,
         frag_is_push: false, frag_promised_id: 0,
-        pending_pushes: [], priority_updates: []
+        pending_pushes: [], push_providers: [],
+        priority_updates: []
     };
     if config.timeout_ms > 0 && fd >= 0 {
         tcp_set_timeout(fd, config.timeout_ms);
@@ -4388,27 +4393,84 @@ fn http2_serve_send_response(conn: &mut Http2Conn,
     }
     // Promised resources go out before the parent
     // response completes; a client that disabled push is
-    // silently skipped (RFC 9113 section 8.4).
+    // silently skipped (RFC 9113 section 8.4). Sources:
+    // the static pending_pushes list (parent_path must
+    // match) and, closure batch 13, dynamic push providers
+    // consulted with this request+response -- that is how
+    // a router turns its own Link: rel=preload headers
+    // into pushes whose bodies it dispatched itself.
+    // At most 16 pushes per response; empty/non-absolute
+    // paths, the parent path itself, and duplicates are
+    // skipped rather than promised.
     if conn.peer_enable_push
-        && conn.pending_pushes.len() > 0 {
+            && (conn.pending_pushes.len() > 0
+                || conn.push_providers.len() > 0) {
+        var pushes: List<Http2PushResource> = [];
         var pi = 0;
         while pi < conn.pending_pushes.len() {
             if &conn.pending_pushes[pi].parent_path
                     == &request.path {
-                let authority =
-                    if request.authority.len() > 0 {
-                        http2_clone_string(
-                            &request.authority)
-                    } else {
-                        http2_headers_get(
-                            &request.headers, &"host")
-                    };
-                let push_path = http2_clone_string(
-                    &conn.pending_pushes[pi].path);
+                pushes.push(Http2PushResource {
+                    parent_path: http2_clone_string(
+                        &conn.pending_pushes[pi]
+                            .parent_path),
+                    path: http2_clone_string(
+                        &conn.pending_pushes[pi].path),
+                    content_type: http2_clone_string(
+                        &conn.pending_pushes[pi]
+                            .content_type),
+                    body: http2_clone_string(
+                        &conn.pending_pushes[pi].body)
+                });
+            }
+            pi = pi + 1;
+        }
+        if conn.push_providers.len() > 0 {
+            let provided = conn.push_providers[0](
+                request, response);
+            pi = 0;
+            while pi < provided.len() {
+                pushes.push(Http2PushResource {
+                    parent_path: http2_clone_string(
+                        &provided[pi].parent_path),
+                    path: http2_clone_string(
+                        &provided[pi].path),
+                    content_type: http2_clone_string(
+                        &provided[pi].content_type),
+                    body: http2_clone_string(
+                        &provided[pi].body)
+                });
+                pi = pi + 1;
+            }
+        }
+        let authority =
+            if request.authority.len() > 0 {
+                http2_clone_string(&request.authority)
+            } else {
+                http2_headers_get(&request.headers,
+                    &"host")
+            };
+        var sent_paths: List<String> = [];
+        pi = 0;
+        while pi < pushes.len()
+                && sent_paths.len() < 16 {
+            let push_path = http2_clone_string(
+                &pushes[pi].path);
+            var skip = push_path.len() == 0
+                || push_path.byte_at(0) != 47
+                || &push_path == &request.path;
+            var si = 0;
+            while si < sent_paths.len() {
+                if &sent_paths[si] == &push_path {
+                    skip = true;
+                }
+                si = si + 1;
+            }
+            if !skip {
                 let push_type = http2_clone_string(
-                    &conn.pending_pushes[pi].content_type);
+                    &pushes[pi].content_type);
                 let push_body = http2_clone_string(
-                    &conn.pending_pushes[pi].body);
+                    &pushes[pi].body);
                 let push_failure =
                     http2_conn_push_resource(conn,
                         request.stream_id, &push_path,
@@ -4417,6 +4479,7 @@ fn http2_serve_send_response(conn: &mut Http2Conn,
                 if push_failure.len() > 0 {
                     return push_failure;
                 }
+                sent_paths.push(push_path);
             }
             pi = pi + 1;
         }
@@ -5735,6 +5798,30 @@ fn http2_serve_connection_with_pushes(
         i = i + 1;
     }
     conn.pending_pushes = copied;
+    return http2_serve_connection(conn, handler);
+}
+// Closure batch 13 (stages 4-5): dynamic server push.
+// The provider is consulted for every response (only when
+// the peer left SETTINGS_ENABLE_PUSH on) and returns the
+// resources to promise on that response's stream; bodies
+// are the provider's, so a router can dispatch them
+// through its own handlers. Setting a provider replaces
+// any previous one; static pending_pushes still apply.
+fn http2_conn_set_push_provider(conn: &mut Http2Conn,
+        provider: fn(&Http2Request, &Http2ServerResponse)
+            -> List<Http2PushResource>) -> Unit {
+    var providers: List<fn(&Http2Request,
+        &Http2ServerResponse)
+        -> List<Http2PushResource>> = [];
+    providers.push(provider);
+    conn.push_providers = providers;
+}
+fn http2_serve_connection_with_push_provider(
+        conn: &mut Http2Conn,
+        handler: fn(Http2Request) -> Http2ServerResponse,
+        provider: fn(&Http2Request, &Http2ServerResponse)
+            -> List<Http2PushResource>) -> String {
+    http2_conn_set_push_provider(conn, provider);
     return http2_serve_connection(conn, handler);
 }
 // Extended CONNECT (RFC 8441): open a tunnel stream for
