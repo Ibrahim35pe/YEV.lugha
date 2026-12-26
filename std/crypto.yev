@@ -3653,3 +3653,581 @@ fn crypto_pbkdf2(hash_id: Int, password: &List<Int>, salt: &List<Int>, iteration
     }
     return Option::Some(out);
 }
+
+// ---------- closure10 stage 6: P-521 + Ed448 certificates ----------
+//
+// P-521 (secp521r1, FIPS 186-4 / SEC 2) reuses the generic
+// Jacobian formulas above (a = -3) with its own constants;
+// field elements are 66-byte big-endian, the uncompressed
+// point is 133 bytes. Ed448 is RFC 8032 section 5.2 over
+// p = 2^448 - 2^224 - 1, d = -39081, with SHAKE256 and the
+// dom4 prefix "SigEd448" || 0x00 || 0x00 (no context, no
+// prehash -- the form X.509 / TLS use, RFC 8410/8446).
+// Variable-time like the rest of this file.
+
+fn crypto_p521_p() -> List<Int> {
+    let hex = "01ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+    return crypto_bn_from_bytes_be(&crypto_const_hex(&hex));
+}
+
+fn crypto_p521_n() -> List<Int> {
+    let hex = "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409";
+    return crypto_bn_from_bytes_be(&crypto_const_hex(&hex));
+}
+
+fn crypto_p521_b() -> List<Int> {
+    let hex = "0051953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00";
+    return crypto_bn_from_bytes_be(&crypto_const_hex(&hex));
+}
+
+fn crypto_p521_generator() -> P256Point {
+    let gx_hex = "00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66";
+    let gy_hex = "011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650";
+    return P256Point { x: crypto_bn_from_bytes_be(&crypto_const_hex(&gx_hex)), y: crypto_bn_from_bytes_be(&crypto_const_hex(&gy_hex)), z: crypto_bn_one() };
+}
+
+fn p521_point_on_curve(x: &List<Int>, y: &List<Int>) -> Bool {
+    let p = crypto_p521_p();
+    if crypto_bn_cmp(x, &p) >= 0 || crypto_bn_cmp(y, &p) >= 0 {
+        return false;
+    }
+    let left = crypto_bn_modmul(y, y, &p);
+    let x_cubed = crypto_bn_modmul(&crypto_bn_modmul(x, x, &p), x, &p);
+    let three_x = crypto_bn_modmul(&[3], x, &p);
+    let right = crypto_bn_modadd(&crypto_bn_modsub(&x_cubed, &three_x, &p), &crypto_p521_b(), &p);
+    return crypto_bn_cmp(&left, &right) == 0;
+}
+
+fn p521_private_from_bytes(bytes: &List<Int>) -> Option<List<Int>> {
+    if bytes.len() != 66 {
+        return Option::None;
+    }
+    let scalar = crypto_bn_from_bytes_be(bytes);
+    if crypto_bn_is_zero(&scalar) || crypto_bn_cmp(&scalar, &crypto_p521_n()) >= 0 {
+        return Option::None;
+    }
+    return Option::Some(scalar);
+}
+
+// Uncompressed point 0x04 || X || Y (133 bytes).
+fn p521_public_key(private_key: &List<Int>) -> Option<List<Int>> {
+    if crypto_bn_is_zero(private_key) || crypto_bn_cmp(private_key, &crypto_p521_n()) >= 0 {
+        return Option::None;
+    }
+    let p = crypto_p521_p();
+    let generator = crypto_p521_generator();
+    let point = crypto_ec_affine(&crypto_ec_scalar_mul(private_key, &generator, &p), &p);
+    if crypto_bn_is_zero(&point.z) {
+        return Option::None;
+    }
+    let x = match crypto_bn_to_bytes_be(&point.x, 66) {
+        Some(bytes) => bytes,
+        None => {
+            return Option::None;
+        },
+    };
+    let y = match crypto_bn_to_bytes_be(&point.y, 66) {
+        Some(bytes) => bytes,
+        None => {
+            return Option::None;
+        },
+    };
+    var out: List<Int> = [4];
+    out = crypto_concat(&out, &x);
+    out = crypto_concat(&out, &y);
+    return Option::Some(out);
+}
+
+// ECDH shared secret: 66-byte big-endian x coordinate. Peer
+// point must be uncompressed and on the curve.
+fn p521_shared(private_key: &List<Int>, peer_public: &List<Int>) -> Option<List<Int>> {
+    if peer_public.len() != 133 || peer_public[0] != 4 {
+        return Option::None;
+    }
+    if crypto_bn_is_zero(private_key) || crypto_bn_cmp(private_key, &crypto_p521_n()) >= 0 {
+        return Option::None;
+    }
+    let qx = crypto_bn_from_bytes_be(&crypto_slice(peer_public, 1, 66));
+    let qy = crypto_bn_from_bytes_be(&crypto_slice(peer_public, 67, 66));
+    if !p521_point_on_curve(&qx, &qy) {
+        return Option::None;
+    }
+    let p = crypto_p521_p();
+    let peer = P256Point { x: qx, y: qy, z: crypto_bn_one() };
+    let point = crypto_ec_affine(&crypto_ec_scalar_mul(private_key, &peer, &p), &p);
+    if crypto_bn_is_zero(&point.z) {
+        return Option::None;
+    }
+    return crypto_bn_to_bytes_be(&point.x, 66);
+}
+
+fn ecdsa_p521_verify_hash(qx: &List<Int>, qy: &List<Int>, message: &List<Int>, r: &List<Int>, s: &List<Int>, hash_id: Int) -> Bool {
+    if crypto_hash_len(hash_id) == 0 {
+        return false;
+    }
+    let n = crypto_p521_n();
+    if crypto_bn_is_zero(r) || crypto_bn_cmp(r, &n) >= 0 || crypto_bn_is_zero(s) || crypto_bn_cmp(s, &n) >= 0 {
+        return false;
+    }
+    if !p521_point_on_curve(qx, qy) {
+        return false;
+    }
+    // qlen is 521, so even a SHA-512 digest is used whole
+    // (the leftmost 521 bits are the whole digest).
+    let digest = crypto_hash_bytes(hash_id, message);
+    let e = crypto_bn_mod(&crypto_bn_from_bytes_be(&digest), &n);
+    let w = crypto_bn_modinv_prime(s, &n);
+    let u1 = crypto_bn_modmul(&e, &w, &n);
+    let u2 = crypto_bn_modmul(r, &w, &n);
+    let p = crypto_p521_p();
+    let generator = crypto_p521_generator();
+    let public_point = P256Point { x: crypto_slice(qx, 0, qx.len()), y: crypto_slice(qy, 0, qy.len()), z: crypto_bn_one() };
+    let sum = crypto_ec_add(&crypto_ec_scalar_mul(&u1, &generator, &p), &crypto_ec_scalar_mul(&u2, &public_point, &p), &p);
+    if crypto_bn_is_zero(&sum.z) {
+        return false;
+    }
+    let affine = crypto_ec_affine(&sum, &p);
+    let v = crypto_bn_mod(&affine.x, &n);
+    return crypto_bn_cmp(&v, r) == 0;
+}
+
+// RFC 6979 nonce for P-521 with HMAC-SHA-512 (qlen 521,
+// rolen 66): the candidate is the leftmost 521 bits of two
+// HMAC outputs, exactly as RFC 6979 section 3.2 step h.
+fn crypto_rfc6979_k521(private_key: &List<Int>, digest: &List<Int>, attempt: Int) -> List<Int> {
+    let n = crypto_p521_n();
+    let x = match crypto_bn_to_bytes_be(private_key, 66) {
+        Some(bytes) => bytes,
+        None => crypto_zeros(66),
+    };
+    let reduced = crypto_bn_mod(&crypto_bn_from_bytes_be(digest), &n);
+    let h1 = match crypto_bn_to_bytes_be(&reduced, 66) {
+        Some(bytes) => bytes,
+        None => crypto_zeros(66),
+    };
+    var v = crypto_zeros(64);
+    var i = 0;
+    while i < 64 {
+        v[i] = 1;
+        i = i + 1;
+    }
+    var k_state = crypto_zeros(64);
+    var round = 0;
+    while round < 2 {
+        var input = crypto_slice(&v, 0, 64);
+        input.push(round);
+        input = crypto_concat(&input, &x);
+        input = crypto_concat(&input, &h1);
+        let k_text = crypto_string_of(&k_state);
+        let input_text = crypto_string_of(&input);
+        k_state = hmac_sha512_digest(&k_text, &input_text);
+        let v_text = crypto_string_of(&v);
+        let k_text2 = crypto_string_of(&k_state);
+        v = hmac_sha512_digest(&k_text2, &v_text);
+        round = round + 1;
+    }
+    var skipped = 0;
+    var candidate = crypto_bn_zero();
+    var searching = true;
+    while searching {
+        var t: List<Int> = [];
+        while t.len() < 66 {
+            let v_text = crypto_string_of(&v);
+            let k_text = crypto_string_of(&k_state);
+            v = hmac_sha512_digest(&k_text, &v_text);
+            t = crypto_concat(&t, &v);
+        }
+        // Leftmost 521 bits of T: 65 full bytes plus the
+        // top bit of byte 65, i.e. (first 66 bytes) >> 7.
+        candidate = crypto_bn_shr_bits(&crypto_bn_from_bytes_be(&crypto_slice(&t, 0, 66)), 7);
+        if !crypto_bn_is_zero(&candidate) && crypto_bn_cmp(&candidate, &n) < 0 && skipped >= attempt {
+            searching = false;
+        } else {
+            if !crypto_bn_is_zero(&candidate) && crypto_bn_cmp(&candidate, &n) < 0 {
+                skipped = skipped + 1;
+            }
+            var input = crypto_slice(&v, 0, 64);
+            input.push(0);
+            let input_text = crypto_string_of(&input);
+            let k_text = crypto_string_of(&k_state);
+            k_state = hmac_sha512_digest(&k_text, &input_text);
+            let v_text2 = crypto_string_of(&v);
+            let k_text2 = crypto_string_of(&k_state);
+            v = hmac_sha512_digest(&k_text2, &v_text2);
+        }
+    }
+    return candidate;
+}
+
+fn ecdsa_p521_sign_hash(private_key: &List<Int>, message: &List<Int>, hash_id: Int) -> Option<EcdsaSignature> {
+    if crypto_hash_len(hash_id) == 0 {
+        return Option::None;
+    }
+    let n = crypto_p521_n();
+    if crypto_bn_is_zero(private_key) || crypto_bn_cmp(private_key, &n) >= 0 {
+        return Option::None;
+    }
+    let digest = crypto_hash_bytes(hash_id, message);
+    let e = crypto_bn_mod(&crypto_bn_from_bytes_be(&digest), &n);
+    let p = crypto_p521_p();
+    let generator = crypto_p521_generator();
+    var attempt = 0;
+    while attempt < 16 {
+        let k = crypto_rfc6979_k521(private_key, &digest, attempt);
+        let point = crypto_ec_scalar_mul(&k, &generator, &p);
+        if !crypto_bn_is_zero(&point.z) {
+            let affine = crypto_ec_affine(&point, &p);
+            let r = crypto_bn_mod(&affine.x, &n);
+            if !crypto_bn_is_zero(&r) {
+                let k_inv = crypto_bn_modinv_prime(&k, &n);
+                let rd = crypto_bn_modmul(&r, private_key, &n);
+                let sum = crypto_bn_modadd(&e, &rd, &n);
+                var s = crypto_bn_modmul(&k_inv, &sum, &n);
+                if !crypto_bn_is_zero(&s) {
+                    let half = crypto_bn_shr_bits(&n, 1);
+                    if crypto_bn_cmp(&s, &half) > 0 {
+                        s = crypto_bn_sub(&n, &s);
+                    }
+                    return Option::Some(EcdsaSignature { r: r, s: s });
+                }
+            }
+        }
+        attempt = attempt + 1;
+    }
+    return Option::None;
+}
+
+// ---------- Ed448 (RFC 8032 section 5.2) ----------
+
+fn crypto_ed448_p() -> List<Int> {
+    let hex = "fffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+    return crypto_bn_from_bytes_be(&crypto_const_hex(&hex));
+}
+
+fn crypto_ed448_order() -> List<Int> {
+    let hex = "3fffffffffffffffffffffffffffffffffffffffffffffffffffffff7cca23e9c44edb49aed63690216cc2728dc58f552378c292ab5844f3";
+    return crypto_bn_from_bytes_be(&crypto_const_hex(&hex));
+}
+
+fn crypto_ed448_d() -> List<Int> {
+    // d = -39081 mod p.
+    let hex = "fffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffffffffffffffffffffffffffffffffffffffffffffffff6756";
+    return crypto_bn_from_bytes_be(&crypto_const_hex(&hex));
+}
+
+// Field multiplication with the Solinas form
+// 2^448 = 2^224 + 1 (mod p), as in std/dns.yev.
+fn crypto_ed448_fe_mul(a: &List<Int>, b: &List<Int>) -> List<Int> {
+    var x = crypto_bn_mul(a, b);
+    while crypto_bn_bit_len(&x) > 448 {
+        var lo: List<Int> = [];
+        var i = 0;
+        while i < 28 && i < x.len() {
+            lo.push(x[i]);
+            i = i + 1;
+        }
+        var hi: List<Int> = [];
+        i = 28;
+        while i < x.len() {
+            hi.push(x[i]);
+            i = i + 1;
+        }
+        hi = crypto_bn_trim(&hi);
+        var hi_shifted: List<Int> = [];
+        i = 0;
+        while i < 14 {
+            hi_shifted.push(0);
+            i = i + 1;
+        }
+        i = 0;
+        while i < hi.len() {
+            hi_shifted.push(hi[i]);
+            i = i + 1;
+        }
+        x = crypto_bn_add(&crypto_bn_add(&crypto_bn_trim(&lo), &hi), &crypto_bn_trim(&hi_shifted));
+    }
+    let p = crypto_ed448_p();
+    while crypto_bn_cmp(&x, &p) >= 0 {
+        x = crypto_bn_sub(&x, &p);
+    }
+    return crypto_bn_trim(&x);
+}
+
+fn crypto_ed448_fe_pow(base: &List<Int>, exponent: &List<Int>) -> List<Int> {
+    var result = crypto_bn_one();
+    var bit = crypto_bn_bit_len(exponent) - 1;
+    while bit >= 0 {
+        result = crypto_ed448_fe_mul(&result, &result);
+        if crypto_bn_bit(exponent, bit) == 1 {
+            result = crypto_ed448_fe_mul(&result, base);
+        }
+        bit = bit - 1;
+    }
+    return result;
+}
+
+struct Ed448Point {
+    x: List<Int>,
+    y: List<Int>,
+    z: List<Int>
+}
+
+fn crypto_ed448_identity() -> Ed448Point {
+    return Ed448Point { x: crypto_bn_zero(), y: crypto_bn_one(), z: crypto_bn_one() };
+}
+
+fn crypto_ed448_clone(point: &Ed448Point) -> Ed448Point {
+    return Ed448Point { x: crypto_slice(&point.x, 0, point.x.len()), y: crypto_slice(&point.y, 0, point.y.len()), z: crypto_slice(&point.z, 0, point.z.len()) };
+}
+
+// Projective addition for a = 1 (same formulas as dns448_add).
+fn crypto_ed448_add(a: &Ed448Point, b: &Ed448Point) -> Ed448Point {
+    let p = crypto_ed448_p();
+    let d = crypto_ed448_d();
+    let a_val = crypto_ed448_fe_mul(&a.z, &b.z);
+    let a2 = crypto_ed448_fe_mul(&a_val, &a_val);
+    let c_val = crypto_ed448_fe_mul(&a.x, &b.x);
+    let d_val = crypto_ed448_fe_mul(&a.y, &b.y);
+    let e_val = crypto_ed448_fe_mul(&d, &crypto_ed448_fe_mul(&c_val, &d_val));
+    let cross = crypto_bn_modadd(&crypto_ed448_fe_mul(&a.x, &b.y), &crypto_ed448_fe_mul(&b.x, &a.y), &p);
+    let x3 = crypto_ed448_fe_mul(&crypto_ed448_fe_mul(&cross, &a_val), &crypto_bn_modsub(&a2, &e_val, &p));
+    let y3 = crypto_ed448_fe_mul(&crypto_ed448_fe_mul(&crypto_bn_modsub(&d_val, &c_val, &p), &a_val), &crypto_bn_modadd(&a2, &e_val, &p));
+    let z3 = crypto_bn_modsub(&crypto_ed448_fe_mul(&a2, &a2), &crypto_ed448_fe_mul(&e_val, &e_val), &p);
+    return Ed448Point { x: x3, y: y3, z: z3 };
+}
+
+fn crypto_ed448_scalar_mul(scalar: &List<Int>, point: &Ed448Point) -> Ed448Point {
+    var result = crypto_ed448_identity();
+    var addend = crypto_ed448_clone(point);
+    let bits = crypto_bn_bit_len(scalar);
+    var i = 0;
+    while i < bits {
+        if crypto_bn_bit(scalar, i) == 1 {
+            result = crypto_ed448_add(&result, &addend);
+        }
+        addend = crypto_ed448_add(&addend, &addend);
+        i = i + 1;
+    }
+    return result;
+}
+
+struct Ed448Decoded {
+    ok: Bool,
+    point: Ed448Point
+}
+
+// Decode a 57-byte compressed point (RFC 8032 5.2.2).
+fn crypto_ed448_decode(encoded: &List<Int>) -> Ed448Decoded {
+    if encoded.len() != 57 || !crypto_bytes_valid(encoded) {
+        return Ed448Decoded { ok: false, point: crypto_ed448_identity() };
+    }
+    let top = encoded[56];
+    if top != 0 && top != 128 {
+        return Ed448Decoded { ok: false, point: crypto_ed448_identity() };
+    }
+    let sign = top >> 7;
+    let y = crypto_bn_from_bytes_le(&crypto_slice(encoded, 0, 56));
+    let p = crypto_ed448_p();
+    if crypto_bn_cmp(&y, &p) >= 0 {
+        return Ed448Decoded { ok: false, point: crypto_ed448_identity() };
+    }
+    let y2 = crypto_ed448_fe_mul(&y, &y);
+    let d = crypto_ed448_d();
+    let u = crypto_bn_modsub(&crypto_bn_one(), &y2, &p);
+    let v = crypto_bn_modsub(&crypto_bn_one(), &crypto_ed448_fe_mul(&d, &y2), &p);
+    if crypto_bn_is_zero(&v) {
+        return Ed448Decoded { ok: false, point: crypto_ed448_identity() };
+    }
+    let v_inv_hex = "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffffffffffffffffffffffffffffffffffffffffffffffffffffd";
+    let v_inv = crypto_ed448_fe_pow(&v, &crypto_bn_from_bytes_be(&crypto_const_hex(&v_inv_hex)));
+    let x2 = crypto_ed448_fe_mul(&u, &v_inv);
+    let sqrt_hex = "3fffffffffffffffffffffffffffffffffffffffffffffffffffffffc0000000000000000000000000000000000000000000000000000000";
+    var x = crypto_ed448_fe_pow(&x2, &crypto_bn_from_bytes_be(&crypto_const_hex(&sqrt_hex)));
+    if crypto_bn_cmp(&crypto_ed448_fe_mul(&x, &x), &x2) != 0 {
+        return Ed448Decoded { ok: false, point: crypto_ed448_identity() };
+    }
+    if crypto_bn_is_zero(&x) && sign == 1 {
+        return Ed448Decoded { ok: false, point: crypto_ed448_identity() };
+    }
+    if crypto_bn_bit(&x, 0) != sign {
+        x = crypto_bn_sub(&p, &x);
+    }
+    return Ed448Decoded { ok: true, point: Ed448Point { x: x, y: y, z: crypto_bn_one() } };
+}
+
+fn crypto_ed448_encode(point: &Ed448Point) -> Option<List<Int>> {
+    let p = crypto_ed448_p();
+    if crypto_bn_is_zero(&point.z) {
+        return Option::None;
+    }
+    let z_inv = crypto_ed448_fe_pow(&point.z, &crypto_bn_sub(&p, &[2]));
+    let x = crypto_ed448_fe_mul(&point.x, &z_inv);
+    let y = crypto_ed448_fe_mul(&point.y, &z_inv);
+    var out = match crypto_bn_to_bytes_le(&y, 56) {
+        Some(bytes) => bytes,
+        None => {
+            return Option::None;
+        },
+    };
+    out.push(crypto_bn_bit(&x, 0) << 7);
+    return Option::Some(out);
+}
+
+fn crypto_ed448_base() -> Ed448Decoded {
+    let hex = "14fa30f25b790898adc8d74e2c13bdfdc4397ce61cffd33ad7c2a0051e9c78874098a36c7373ea4b62c7c9563720768824bcb66e71463f6900";
+    return crypto_ed448_decode(&crypto_const_hex(&hex));
+}
+
+fn crypto_ed448_is_identity(point: &Ed448Point) -> Bool {
+    return crypto_bn_is_zero(&point.x) && crypto_bn_cmp(&point.y, &point.z) == 0;
+}
+
+fn crypto_ed448_small_order(point: &Ed448Point) -> Bool {
+    let four = crypto_ed448_scalar_mul(&[4], point);
+    return crypto_ed448_is_identity(&four);
+}
+
+// dom4(0, "") || data, hashed with SHAKE256 to 114 bytes.
+fn crypto_ed448_hash114(data: &List<Int>) -> Option<List<Int>> {
+    var input: List<Int> = crypto_bytes_of(&"SigEd448");
+    input.push(0);
+    input.push(0);
+    input = crypto_concat(&input, data);
+    let text = crypto_string_of(&input);
+    return shake256_digest(&text, 114);
+}
+
+// Expand a 57-byte seed into (clamped scalar, prefix).
+fn crypto_ed448_expand(seed: &List<Int>) -> Option<List<Int>> {
+    if seed.len() != 57 || !crypto_bytes_valid(seed) {
+        return Option::None;
+    }
+    let text = crypto_string_of(seed);
+    return shake256_digest(&text, 114);
+}
+
+fn crypto_ed448_scalar_of(expanded: &List<Int>) -> List<Int> {
+    var head = crypto_slice(expanded, 0, 57);
+    head[0] = head[0] & 252;
+    head[55] = head[55] | 128;
+    head[56] = 0;
+    return crypto_bn_from_bytes_le(&head);
+}
+
+// Public key (57 bytes) for a 57-byte Ed448 seed.
+fn ed448_public_key(seed: &List<Int>) -> Option<List<Int>> {
+    let expanded = match crypto_ed448_expand(seed) {
+        Some(bytes) => bytes,
+        None => {
+            return Option::None;
+        },
+    };
+    let base = crypto_ed448_base();
+    if !base.ok {
+        return Option::None;
+    }
+    let point = crypto_ed448_scalar_mul(&crypto_ed448_scalar_of(&expanded), &base.point);
+    return crypto_ed448_encode(&point);
+}
+
+// Deterministic Ed448 signature (114 bytes), RFC 8032 5.2.6.
+fn ed448_sign(seed: &List<Int>, message: &List<Int>) -> Option<List<Int>> {
+    if !crypto_bytes_valid(message) {
+        return Option::None;
+    }
+    let expanded = match crypto_ed448_expand(seed) {
+        Some(bytes) => bytes,
+        None => {
+            return Option::None;
+        },
+    };
+    let scalar = crypto_ed448_scalar_of(&expanded);
+    let prefix = crypto_slice(&expanded, 57, 57);
+    let public_key = match ed448_public_key(seed) {
+        Some(bytes) => bytes,
+        None => {
+            return Option::None;
+        },
+    };
+    let order = crypto_ed448_order();
+    var r_input = crypto_slice(&prefix, 0, 57);
+    r_input = crypto_concat(&r_input, message);
+    let r_hash = match crypto_ed448_hash114(&r_input) {
+        Some(bytes) => bytes,
+        None => {
+            return Option::None;
+        },
+    };
+    let r = crypto_bn_mod(&crypto_bn_from_bytes_le(&r_hash), &order);
+    let base = crypto_ed448_base();
+    if !base.ok {
+        return Option::None;
+    }
+    let r_point = crypto_ed448_scalar_mul(&r, &base.point);
+    let r_encoded = match crypto_ed448_encode(&r_point) {
+        Some(bytes) => bytes,
+        None => {
+            return Option::None;
+        },
+    };
+    var k_input = crypto_slice(&r_encoded, 0, 57);
+    k_input = crypto_concat(&k_input, &public_key);
+    k_input = crypto_concat(&k_input, message);
+    let k_hash = match crypto_ed448_hash114(&k_input) {
+        Some(bytes) => bytes,
+        None => {
+            return Option::None;
+        },
+    };
+    let k = crypto_bn_mod(&crypto_bn_from_bytes_le(&k_hash), &order);
+    let s = crypto_bn_mod(&crypto_bn_add(&r, &crypto_bn_mul(&k, &scalar)), &order);
+    let s_bytes = match crypto_bn_to_bytes_le(&s, 57) {
+        Some(bytes) => bytes,
+        None => {
+            return Option::None;
+        },
+    };
+    return Option::Some(crypto_concat(&r_encoded, &s_bytes));
+}
+
+// Ed448 verification (RFC 8032 5.2.7, cofactorless):
+// [S]B = R + [k]A. Small-order A or R and S >= L rejected.
+fn ed448_verify(public_key: &List<Int>, message: &List<Int>, signature: &List<Int>) -> Bool {
+    if public_key.len() != 57 || signature.len() != 114 {
+        return false;
+    }
+    if !crypto_bytes_valid(public_key) || !crypto_bytes_valid(message) || !crypto_bytes_valid(signature) {
+        return false;
+    }
+    let a_decoded = crypto_ed448_decode(public_key);
+    if !a_decoded.ok || crypto_ed448_small_order(&a_decoded.point) {
+        return false;
+    }
+    let r_encoded = crypto_slice(signature, 0, 57);
+    let r_decoded = crypto_ed448_decode(&r_encoded);
+    if !r_decoded.ok || crypto_ed448_small_order(&r_decoded.point) {
+        return false;
+    }
+    let s = crypto_bn_from_bytes_le(&crypto_slice(signature, 57, 57));
+    let order = crypto_ed448_order();
+    if crypto_bn_cmp(&s, &order) >= 0 {
+        return false;
+    }
+    var k_input = crypto_slice(&r_encoded, 0, 57);
+    k_input = crypto_concat(&k_input, public_key);
+    k_input = crypto_concat(&k_input, message);
+    let k_hash = match crypto_ed448_hash114(&k_input) {
+        Some(bytes) => bytes,
+        None => {
+            return false;
+        },
+    };
+    let k = crypto_bn_mod(&crypto_bn_from_bytes_le(&k_hash), &order);
+    let base = crypto_ed448_base();
+    if !base.ok {
+        return false;
+    }
+    let left = crypto_ed448_scalar_mul(&s, &base.point);
+    let right = crypto_ed448_add(&r_decoded.point, &crypto_ed448_scalar_mul(&k, &a_decoded.point));
+    return crypto_bn_cmp(&crypto_ed448_fe_mul(&left.x, &right.z), &crypto_ed448_fe_mul(&right.x, &left.z)) == 0 && crypto_bn_cmp(&crypto_ed448_fe_mul(&left.y, &right.z), &crypto_ed448_fe_mul(&right.y, &left.z)) == 0;
+}
