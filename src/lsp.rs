@@ -825,6 +825,8 @@ const BUILTINS: &[&str] = &[
     "spawn_cancellable",
     "byte_string",
     "os_random",
+    "float_bits",
+    "float_from_bits",
     "downcast",
     "is_a",
     "class_name",
@@ -1791,10 +1793,11 @@ pub fn run() -> std::process::ExitCode {
                 let uri = param_uri(&params);
                 let source = docs.get(&uri).map(|d| d.text.clone()).unwrap_or_default();
                 let (line, character) = param_position(&params);
+                let texts = doc_texts(&docs);
                 let result = if method == "textDocument/prepareCallHierarchy" {
-                    prepare_call_hierarchy(&source, &uri, line, character)
+                    prepare_call_hierarchy(&source, &uri, line, character, &texts)
                 } else {
-                    prepare_type_hierarchy(&source, &uri, line, character)
+                    prepare_type_hierarchy(&source, &uri, line, character, &texts)
                 };
                 send_result(&mut out, &id, &result);
             }
@@ -1816,18 +1819,43 @@ pub fn run() -> std::process::ExitCode {
                     .or_else(|| item.and_then(|i| i.get("name")).and_then(|n| n.as_str()))
                     .unwrap_or_default()
                     .to_string();
-                let source = docs.get(&uri).map(|d| d.text.clone()).unwrap_or_default();
+                let container = item
+                    .and_then(|i| i.get("data"))
+                    .and_then(|d| d.get("container"))
+                    .and_then(|c| c.as_str())
+                    .map(|c| c.to_string());
+                // The item may name a file that is not open
+                // (an imported declaration): read it from
+                // disk so hierarchy still resolves.
+                let source = docs
+                    .get(&uri)
+                    .map(|d| d.text.clone())
+                    .or_else(|| std::fs::read_to_string(uri_to_path(&uri)).ok())
+                    .unwrap_or_default();
+                let texts = doc_texts(&docs);
                 let result = match method.as_str() {
-                    "callHierarchy/incomingCalls" => {
-                        call_hierarchy_calls(&source, &uri, &name, true)
-                    }
-                    "callHierarchy/outgoingCalls" => {
-                        call_hierarchy_calls(&source, &uri, &name, false)
-                    }
+                    "callHierarchy/incomingCalls" => call_hierarchy_calls(
+                        &source,
+                        &uri,
+                        &name,
+                        container.as_deref(),
+                        true,
+                        &texts,
+                        &roots,
+                    ),
+                    "callHierarchy/outgoingCalls" => call_hierarchy_calls(
+                        &source,
+                        &uri,
+                        &name,
+                        container.as_deref(),
+                        false,
+                        &texts,
+                        &roots,
+                    ),
                     "typeHierarchy/supertypes" => {
-                        type_hierarchy_related(&source, &uri, &name, true)
+                        type_hierarchy_related(&source, &uri, &name, true, &texts, &roots)
                     }
-                    _ => type_hierarchy_related(&source, &uri, &name, false),
+                    _ => type_hierarchy_related(&source, &uri, &name, false, &texts, &roots),
                 };
                 send_result(&mut out, &id, &result);
             }
@@ -3682,6 +3710,24 @@ fn generic_call_return(
     explicit: Option<&[String]>,
     arg_types: &[Option<String>],
 ) -> Option<String> {
+    generic_call_return_expected(decl, explicit, arg_types, None)
+}
+
+/// As `generic_call_return`, plus the expected result type
+/// from context (an annotated binding, a parameter or field
+/// type, a list element type): parameters the arguments do
+/// not bind are unified from the return pattern against the
+/// expected type (`empty_box<T>() -> Box<T>` in a
+/// `Box<Point>` position binds T=Point). Argument bindings
+/// win; a conflict with the expected type leaves the return
+/// unknown, never guessed. (Closure batch 16: the named
+/// remainder from batches 11/13/14/15.)
+fn generic_call_return_expected(
+    decl: &DeclInfo,
+    explicit: Option<&[String]>,
+    arg_types: &[Option<String>],
+    expected: Option<&str>,
+) -> Option<String> {
     let ret = decl.ty_name.clone()?;
     if decl.type_params.is_empty() {
         return Some(ret);
@@ -3698,6 +3744,9 @@ fn generic_call_return(
                 if let Some(actual) = arg_ty {
                     unify_type_param(param_ty, actual, &decl.type_params, &mut map);
                 }
+            }
+            if let Some(expected) = expected {
+                unify_type_param(&ret, expected, &decl.type_params, &mut map);
             }
         }
     }
@@ -4375,6 +4424,20 @@ fn infer_expr_type(
     locals: &[LocalInfo],
     pos: Span,
 ) -> Option<String> {
+    infer_expr_type_expected(expr, decls, locals, pos, None)
+}
+
+/// `infer_expr_type` with an expected type from context,
+/// threaded into generic calls (their parameters bind from
+/// the expected return), call arguments (parameter types),
+/// struct-literal fields, list/tuple elements and if arms.
+fn infer_expr_type_expected(
+    expr: &Expr,
+    decls: &[DeclInfo],
+    locals: &[LocalInfo],
+    pos: Span,
+    expected: Option<&str>,
+) -> Option<String> {
     match &expr.kind {
         ExprKind::Int(_) => Some("Int".into()),
         ExprKind::Float(_) => Some("Float".into()),
@@ -4389,11 +4452,29 @@ fn infer_expr_type(
             match container {
                 Some(container) if !container.type_params.is_empty() => {
                     let mut map: Vec<(String, String)> = Vec::new();
+                    if let Some(expected) = expected {
+                        unify_type_param(
+                            &format!("{name}<{}>", container.type_params.join(", ")),
+                            expected,
+                            &container.type_params,
+                            &mut map,
+                        );
+                    }
                     for (field, value, _) in fields {
                         if let Some(member) = member_decl(decls, name, field) {
+                            let field_expected = member
+                                .ty_name
+                                .as_ref()
+                                .map(|pattern| substitute_type(pattern, &map));
                             if let (Some(pattern), Some(actual)) = (
                                 member.ty_name.as_ref(),
-                                infer_expr_type(value, decls, locals, pos),
+                                infer_expr_type_expected(
+                                    value,
+                                    decls,
+                                    locals,
+                                    pos,
+                                    field_expected.as_deref(),
+                                ),
                             ) {
                                 unify_type_param(
                                     pattern,
@@ -4438,15 +4519,23 @@ fn infer_expr_type(
             element_type(&recv)
         }
         ExprKind::ListLit(items) => {
-            let elem = items
-                .first()
-                .and_then(|item| infer_expr_type(item, decls, locals, pos))?;
+            let elem_expected = expected.and_then(|e| generic_arg(e, 0));
+            let elem = items.first().and_then(|item| {
+                infer_expr_type_expected(item, decls, locals, pos, elem_expected.as_deref())
+            })?;
             Some(format!("List<{elem}>"))
         }
         ExprKind::TupleLit(items) => {
             let mut parts: Vec<String> = Vec::new();
-            for item in items {
-                parts.push(infer_expr_type(item, decls, locals, pos)?);
+            for (index, item) in items.iter().enumerate() {
+                let elem_expected = expected.and_then(|e| tuple_element(e, index));
+                parts.push(infer_expr_type_expected(
+                    item,
+                    decls,
+                    locals,
+                    pos,
+                    elem_expected.as_deref(),
+                )?);
             }
             Some(format!("({})", parts.join(", ")))
         }
@@ -4456,12 +4545,34 @@ fn infer_expr_type(
                 .find(|d| d.is_top && &d.name == name)
                 .and_then(|d| {
                     // Generic function: infer its type
-                    // parameters from the argument types.
+                    // parameters from the argument types and
+                    // the expected return type; arguments in
+                    // turn see their parameter type (with
+                    // parameters the expected return already
+                    // binds substituted) as their expected
+                    // type.
+                    let mut outer_map: Vec<(String, String)> = Vec::new();
+                    if let (Some(expected), Some(ret)) = (expected, d.ty_name.as_ref()) {
+                        unify_type_param(ret, expected, &d.type_params, &mut outer_map);
+                    }
                     let arg_types: Vec<Option<String>> = args
                         .iter()
-                        .map(|a| infer_expr_type(a, decls, locals, pos))
+                        .enumerate()
+                        .map(|(index, a)| {
+                            let param_expected = d
+                                .params
+                                .get(index)
+                                .map(|(_, pattern)| substitute_type(pattern, &outer_map));
+                            let usable = param_expected.as_deref().filter(|pattern| {
+                                !d.type_params.iter().any(|param| {
+                                    substitute_type(pattern, &[(param.clone(), "\u{1}".into())])
+                                        .contains('\u{1}')
+                                })
+                            });
+                            infer_expr_type_expected(a, decls, locals, pos, usable)
+                        })
                         .collect();
-                    generic_call_return(d, None, &arg_types)
+                    generic_call_return_expected(d, None, &arg_types, expected)
                 })
                 .or_else(|| {
                     // A struct/class name called as a
@@ -4553,7 +4664,7 @@ fn infer_expr_type(
                         .iter()
                         .map(|a| infer_expr_type(a, decls, locals, pos))
                         .collect();
-                    return generic_call_return(&method_decl, None, &arg_types);
+                    return generic_call_return_expected(&method_decl, None, &arg_types, expected);
                 }
                 // Builtin methods with a known result type.
                 match (base.as_str(), method.as_str()) {
@@ -4630,11 +4741,11 @@ fn infer_expr_type(
             let then_ty = then
                 .tail
                 .as_ref()
-                .and_then(|t| infer_expr_type(t, decls, locals, pos))?;
+                .and_then(|t| infer_expr_type_expected(t, decls, locals, pos, expected))?;
             let else_ty = els
                 .tail
                 .as_ref()
-                .and_then(|t| infer_expr_type(t, decls, locals, pos))?;
+                .and_then(|t| infer_expr_type_expected(t, decls, locals, pos, expected))?;
             if then_ty == else_ty {
                 Some(then_ty)
             } else {
@@ -4658,11 +4769,18 @@ fn infer_expr_type(
     }
 }
 
-/// Types for match-pattern bindings from the scrutinee
-/// type: a plain binding takes it whole, `Some(x)` /
-/// `Ok(x)` / `Err(x)` unwrap it, an enum variant binding
-/// takes the variant payload type, a struct pattern field
-/// takes the field type, tuple parts take element types.
+/// Types for pattern bindings from the scrutinee type
+/// (match arms, if-let / while-let chains, guard-let and
+/// let-pattern, closure batch 15): a plain binding takes
+/// it whole, `Some(x)` / `Ok(x)` / `Err(x)` unwrap it, an
+/// enum variant binding takes the variant payload type, a
+/// struct pattern field takes the field type, tuple parts
+/// take element types. Generic scrutinees substitute
+/// (`Box<Point> { value }` binds `value: Point`, a
+/// `Wrap<T>` variant payload `T` binds the argument), and
+/// every or-pattern alternative contributes its bindings
+/// (the first alternative that types a name wins; the
+/// checker requires the same names in each).
 fn pattern_binding_types(
     pattern: &crate::ast::Pattern,
     scrut_ty: Option<&str>,
@@ -4689,11 +4807,19 @@ fn pattern_binding_types(
                 "Ok" => vec![generic_arg(ty, 0)],
                 "Err" => vec![generic_arg(ty, 1)],
                 _ => {
-                    let detail = member_decl(decls, &base_type_name(ty), variant)
-                        .map(|d| d.detail)
+                    // Variant payload types live in the
+                    // declaration's params (its detail is
+                    // `Wrap::Full(T)`, not a tuple type).
+                    let params = member_decl(decls, &base_type_name(ty), variant)
+                        .map(|d| d.params)
                         .unwrap_or_default();
+                    let map = receiver_type_map(decls, ty);
                     (0..names.len())
-                        .map(|i| tuple_element(&detail, i))
+                        .map(|i| {
+                            params
+                                .get(i)
+                                .map(|(_, payload)| substitute_type(payload, &map))
+                        })
                         .collect()
                 }
             };
@@ -4704,8 +4830,16 @@ fn pattern_binding_types(
             }
         }
         Pattern::Struct { name, fields, .. } => {
+            // Substitute the scrutinee's type arguments
+            // when it names this struct (`Box<Point>`).
+            let map = match scrut_ty {
+                Some(ty) if base_type_name(ty) == *name => receiver_type_map(decls, ty),
+                _ => Vec::new(),
+            };
             for (field, sub) in fields {
-                let field_ty = member_decl(decls, name, field).and_then(|d| d.ty_name);
+                let field_ty = member_decl(decls, name, field)
+                    .and_then(|d| d.ty_name)
+                    .map(|ty| substitute_type(&ty, &map));
                 pattern_binding_types(sub, field_ty.as_deref(), decls, out);
             }
         }
@@ -4716,11 +4850,110 @@ fn pattern_binding_types(
             }
         }
         Pattern::Or(parts) => {
-            if let Some(first) = parts.first() {
-                pattern_binding_types(first, scrut_ty, decls, out);
+            for part in parts {
+                pattern_binding_types(part, scrut_ty, decls, out);
             }
         }
         _ => {}
+    }
+}
+
+/// Push one local per name a pattern binds, typed by
+/// `pattern_binding_types` against the scrutinee type.
+/// `label` names the construct in hover detail ("match
+/// binding", "if-let binding", ...). Binding name spans
+/// are searched from `search_from` (advancing past each
+/// found name, so chained segments and repeated names in
+/// or-patterns resolve in textual order) up to
+/// `search_to`; the local is in scope
+/// `scope_start..=scope_end` and at its own name span.
+#[allow(clippy::too_many_arguments)]
+fn push_pattern_locals(
+    source: &str,
+    pattern: &crate::ast::Pattern,
+    scrut_ty: Option<&str>,
+    decls: &[DeclInfo],
+    label: &str,
+    search_from: Span,
+    search_to: Span,
+    scope_start: Span,
+    scope_end: Span,
+    out: &mut Vec<LocalInfo>,
+) {
+    let mut binding_types: Vec<(String, String)> = Vec::new();
+    pattern_binding_types(pattern, scrut_ty, decls, &mut binding_types);
+    let mut names = Vec::new();
+    pattern_bindings(pattern, &mut names);
+    let mut cursor = search_from;
+    for name in names {
+        if name == "_" {
+            continue;
+        }
+        let name_span = ident_span_between(source, &name, cursor, search_to).unwrap_or(search_from);
+        cursor = Span::new(name_span.line, name_span.col + name.chars().count());
+        let binding_ty = binding_types
+            .iter()
+            .find(|(n, _)| n == &name)
+            .map(|(_, t)| t.clone());
+        out.push(LocalInfo {
+            name: name.clone(),
+            name_span,
+            detail: match &binding_ty {
+                Some(t) => format!("{label} {name}: {t}"),
+                None => format!("{label} {name}"),
+            },
+            ty_name: binding_ty,
+            scope_start,
+            scope_end,
+        });
+    }
+}
+
+/// Locals for an if-let / while-let chain (closure batch
+/// 15): each pattern segment binds against its scrutinee
+/// type, and later segments see earlier bindings (their
+/// scrutinees are inferred after the earlier locals are
+/// pushed). The bindings scope over the then/body block
+/// only, never the else block.
+fn let_chain_locals(
+    source: &str,
+    segs: &[LetChainSeg],
+    label: &str,
+    search_from: Span,
+    body: &Block,
+    decls: &[DeclInfo],
+    out: &mut Vec<LocalInfo>,
+) {
+    let body_end = brace_end_span(source, body.span);
+    let mut cursor = search_from;
+    for seg in segs {
+        match seg {
+            LetChainSeg::Pattern(pattern, scrut) => {
+                expr_locals(source, scrut, decls, out);
+                let scrut_ty = infer_expr_type(scrut, decls, out, scrut.span);
+                let before = out.len();
+                push_pattern_locals(
+                    source,
+                    pattern,
+                    scrut_ty.as_deref(),
+                    decls,
+                    label,
+                    cursor,
+                    body.span,
+                    body.span,
+                    body_end,
+                    out,
+                );
+                if out.len() > before {
+                    let last = &out[out.len() - 1];
+                    cursor = Span::new(
+                        last.name_span.line,
+                        last.name_span.col + last.name.chars().count(),
+                    );
+                }
+            }
+            LetChainSeg::Cond(cond) => expr_locals(source, cond, decls, out),
+        }
     }
 }
 
@@ -4851,11 +5084,17 @@ fn stmt_locals(
             let mut from = *span;
             for (index, name) in names.iter().enumerate() {
                 if let Some(name_span) = name_token_span(source, name, from) {
+                    let elem_ty = tuple_ty.as_deref().and_then(|t| tuple_element(t, index));
                     out.push(LocalInfo {
                         name: name.clone(),
                         name_span,
-                        detail: format!("{} {name}", if *mutable { "var" } else { "let" }),
-                        ty_name: tuple_ty.as_deref().and_then(|t| tuple_element(t, index)),
+                        detail: match &elem_ty {
+                            Some(t) => {
+                                format!("{} {name}: {t}", if *mutable { "var" } else { "let" })
+                            }
+                            None => format!("{} {name}", if *mutable { "var" } else { "let" }),
+                        },
+                        ty_name: elem_ty,
                         scope_start: after_semi_span(source, *span),
                         scope_end: block_end,
                     });
@@ -4936,21 +5175,44 @@ fn stmt_locals(
         }
         Stmt::Expr(expr) => expr_locals(source, expr, decls, out),
         Stmt::Break(_, _) | Stmt::Continue(_, _) => {}
-        Stmt::GuardLet { value, els, .. } => {
+        // Guard-let / if-let / while-let / let-pattern as
+        // written (a normal parse desugars them to match,
+        // whose bindings are typed above; these arms keep
+        // the same typing if a source-preserving parse
+        // ever feeds locals, batch 15).
+        Stmt::GuardLet {
+            name,
+            span,
+            value,
+            els,
+        } => {
             expr_locals(source, value, decls, out);
+            let value_ty = infer_expr_type(value, decls, out, *span)
+                .and_then(|ty| generic_arg(&ty, 0).or(Some(ty)));
+            if let Some(name_span) = name_token_span(source, name, *span) {
+                out.push(LocalInfo {
+                    name: name.clone(),
+                    name_span,
+                    detail: match &value_ty {
+                        Some(t) => format!("guard binding {name}: {t}"),
+                        None => format!("guard binding {name}"),
+                    },
+                    ty_name: value_ty,
+                    scope_start: after_semi_span(source, *span),
+                    scope_end: block_end,
+                });
+            }
             for s in &els.stmts {
                 stmt_locals(source, s, block_end, decls, out);
             }
         }
         Stmt::IfLet {
-            segs, then, els, ..
+            segs,
+            then,
+            els,
+            span,
         } => {
-            for seg in segs {
-                match seg {
-                    LetChainSeg::Pattern(_, scrut) => expr_locals(source, scrut, decls, out),
-                    LetChainSeg::Cond(cond) => expr_locals(source, cond, decls, out),
-                }
-            }
+            let_chain_locals(source, segs, "if-let binding", *span, then, decls, out);
             block_locals(source, then, decls, out);
             if let Some(boxed) = els {
                 match &**boxed {
@@ -4959,17 +5221,33 @@ fn stmt_locals(
                 }
             }
         }
-        Stmt::WhileLet { segs, body, .. } => {
-            for seg in segs {
-                match seg {
-                    LetChainSeg::Pattern(_, scrut) => expr_locals(source, scrut, decls, out),
-                    LetChainSeg::Cond(cond) => expr_locals(source, cond, decls, out),
-                }
-            }
+        Stmt::WhileLet {
+            segs, body, span, ..
+        } => {
+            let_chain_locals(source, segs, "while-let binding", *span, body, decls, out);
             block_locals(source, body, decls, out);
         }
-        Stmt::LetPattern { value, els, .. } => {
+        Stmt::LetPattern {
+            pattern,
+            value,
+            els,
+            span,
+            ..
+        } => {
             expr_locals(source, value, decls, out);
+            let value_ty = infer_expr_type(value, decls, out, *span);
+            push_pattern_locals(
+                source,
+                pattern,
+                value_ty.as_deref(),
+                decls,
+                "let binding",
+                *span,
+                after_semi_span(source, *span),
+                after_semi_span(source, *span),
+                block_end,
+                out,
+            );
             if let Some(els) = els {
                 block_locals(source, els, decls, out);
             }
@@ -5039,12 +5317,7 @@ fn expr_locals(source: &str, expr: &Expr, decls: &[DeclInfo], out: &mut Vec<Loca
             block_locals(source, els, decls, out);
         }
         ExprKind::IfLet(segs, then, els) => {
-            for seg in segs {
-                match seg {
-                    LetChainSeg::Pattern(_, scrut) => expr_locals(source, scrut, decls, out),
-                    LetChainSeg::Cond(cond) => expr_locals(source, cond, decls, out),
-                }
-            }
+            let_chain_locals(source, segs, "if-let binding", expr.span, then, decls, out);
             block_locals(source, then, decls, out);
             block_locals(source, els, decls, out);
         }
@@ -5059,38 +5332,27 @@ fn expr_locals(source: &str, expr: &Expr, decls: &[DeclInfo], out: &mut Vec<Loca
             expr_locals(source, scrutinee, decls, out);
             let scrut_ty = infer_expr_type(scrutinee, decls, out, scrutinee.span);
             for arm in arms {
-                let mut binding_types: Vec<(String, String)> = Vec::new();
-                pattern_binding_types(&arm.pattern, scrut_ty.as_deref(), decls, &mut binding_types);
-                let mut names = Vec::new();
-                pattern_bindings(&arm.pattern, &mut names);
-                names.sort();
-                names.dedup();
                 let (body_start, body_end) = match &arm.body {
                     ArmBody::Block(block) => (block.span, brace_end_span(source, block.span)),
                     ArmBody::Expr(e) => (e.span, expr_end_span(source, e.span)),
                 };
-                for name in names {
-                    if name == "_" {
-                        continue;
-                    }
-                    let name_span =
-                        ident_span_between(source, &name, arm.span, body_start).unwrap_or(arm.span);
-                    let binding_ty = binding_types
-                        .iter()
-                        .find(|(n, _)| n == &name)
-                        .map(|(_, t)| t.clone());
-                    out.push(LocalInfo {
-                        name: name.clone(),
-                        name_span,
-                        detail: match &binding_ty {
-                            Some(t) => format!("match binding {name}: {t}"),
-                            None => format!("match binding {name}"),
-                        },
-                        ty_name: binding_ty,
-                        scope_start: body_start,
-                        scope_end: body_end,
-                    });
-                }
+                // Bindings scope over the guard as well as
+                // the body (batch 15: hover in `if s.x > 0`
+                // resolves `s`); the guard expression's own
+                // span may start at its operator, so scope
+                // from the arm start.
+                push_pattern_locals(
+                    source,
+                    &arm.pattern,
+                    scrut_ty.as_deref(),
+                    decls,
+                    "match binding",
+                    arm.span,
+                    body_start,
+                    arm.span,
+                    body_end,
+                    out,
+                );
                 if let Some(guard) = &arm.guard {
                     expr_locals(source, guard, decls, out);
                 }
@@ -5240,6 +5502,8 @@ const BUILTIN_SIGS: &[(&str, &str)] = &[
     ("char_string", "fn char_string(c: Char) -> String"),
     ("byte_string", "fn byte_string(b: Byte) -> String"),
     ("os_random", "fn os_random(count: Int) -> String"),
+    ("float_bits", "fn float_bits(value: Float) -> Int"),
+    ("float_from_bits", "fn float_from_bits(bits: Int) -> Float"),
     ("spawn", "fn spawn(task) -> Task"),
     ("channel", "fn channel() -> Channel"),
     ("cancel_token", "fn cancel_token() -> CancelToken"),
@@ -8094,11 +8358,17 @@ fn fallback_locals_with(source: &str, decls: &[DeclInfo]) -> Vec<LocalInfo> {
 }
 
 // ---- closure stage 8: call/type hierarchy, code lens ----
-// The stage-2 LSP remainders closable here. Single-file model,
-// like documentHighlight: callers/callees and super/subtypes
-// resolve against declarations in the same document (cross-file
-// references/rename already exist for top-level names; hierarchy
-// across files is named in docs/closure-stage8.md).
+// The stage-2 LSP remainders closable here. Cross-file since
+// closure batch 15: prepare resolves a declaration in the
+// file or its transitive imports, incoming calls and
+// subtypes scan the declaring file plus workspace/open
+// importers (transitive), outgoing calls and supertypes
+// resolve callees/parents through the declaring file's
+// imports. An importer declaring its own same-named
+// top-level symbol shadows the import and is skipped, as
+// in cross-file references; unknown names are never
+// guessed. Item `data` carries the container so a method
+// target stays distinct from a free function.
 
 struct CallableUnit {
     name: String,
@@ -8171,20 +8441,110 @@ fn hierarchy_item_json(
     name_span: Span,
     detail: &str,
 ) -> String {
+    hierarchy_item_json_in(source, uri, name, kind, name_span, detail, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hierarchy_item_json_in(
+    source: &str,
+    uri: &str,
+    name: &str,
+    kind: u32,
+    name_span: Span,
+    detail: &str,
+    container: Option<&str>,
+) -> String {
     let range = range_json(
         span_pos(source, name_span),
         span_end_pos(source, name_span, name),
     );
+    let container_json = match container {
+        Some(container) => format!("\"{}\"", json_escape(container)),
+        None => "null".to_string(),
+    };
     format!(
-        "{{\"name\":\"{}\",\"kind\":{},\"detail\":\"{}\",\"uri\":\"{}\",\"range\":{},\"selectionRange\":{},\"data\":{{\"name\":\"{}\"}}}}",
+        "{{\"name\":\"{}\",\"kind\":{},\"detail\":\"{}\",\"uri\":\"{}\",\"range\":{},\"selectionRange\":{},\"data\":{{\"name\":\"{}\",\"container\":{}}}}}",
         json_escape(name),
         kind,
         json_escape(detail),
         json_escape(uri),
         range,
         range,
-        json_escape(name)
+        json_escape(name),
+        container_json
     )
+}
+
+/// The file itself plus its transitive imports (open
+/// buffers win over disk), breadth-first so closer
+/// declarations shadow same-named ones further away.
+fn hierarchy_import_files(
+    source: &str,
+    uri: &str,
+    docs: &std::collections::HashMap<String, String>,
+) -> Vec<(String, String)> {
+    let mut files: Vec<(String, String)> = vec![(uri.to_string(), source.to_string())];
+    let mut visited: Vec<String> = vec![uri_to_path(uri)];
+    let mut index = 0;
+    while index < files.len() && files.len() < 64 {
+        let (file_uri, text) = files[index].clone();
+        index += 1;
+        for (written, _) in imports_of(&text) {
+            if let Some((import_uri, import_text)) = read_import(&file_uri, docs, &written) {
+                let path = uri_to_path(&import_uri);
+                if !visited.contains(&path) {
+                    visited.push(path);
+                    files.push((import_uri, import_text));
+                }
+            }
+        }
+    }
+    files
+}
+
+/// Does `text` (at `file_uri`) import `target_path`,
+/// directly or transitively?
+fn hierarchy_imports_target(
+    file_uri: &str,
+    text: &str,
+    target_path: &str,
+    docs: &std::collections::HashMap<String, String>,
+) -> bool {
+    hierarchy_import_files(text, file_uri, docs)
+        .iter()
+        .skip(1)
+        .any(|(uri, _)| uri_to_path(uri) == target_path)
+}
+
+/// Workspace/open files that import the target file
+/// (transitively), excluding the target itself. Open
+/// buffers win over the disk scan, as in cross-file
+/// references.
+fn hierarchy_importer_files(
+    target_uri: &str,
+    docs: &std::collections::HashMap<String, String>,
+    roots: &[String],
+) -> Vec<(String, String)> {
+    let target_path = uri_to_path(target_uri);
+    let mut files: Vec<(String, String)> = Vec::new();
+    let open_paths: Vec<String> = docs.keys().map(|uri| uri_to_path(uri)).collect();
+    for (uri, text) in scan_workspace(roots) {
+        if !open_paths.contains(&uri_to_path(&uri)) {
+            files.push((uri, text));
+        }
+    }
+    let mut uris: Vec<&String> = docs.keys().collect();
+    uris.sort();
+    for uri in uris {
+        files.push((uri.clone(), docs[uri].clone()));
+    }
+    files
+        .into_iter()
+        .filter(|(uri, text)| {
+            uri_to_path(uri) != target_path
+                && hierarchy_imports_target(uri, text, &target_path, docs)
+        })
+        .collect()
 }
 
 /// Call sites of `name` inside `unit`: identifier tokens
@@ -8220,89 +8580,180 @@ fn call_sites_in(source: &str, unit: &CallableUnit, name: &str, member: bool) ->
     out
 }
 
-fn prepare_call_hierarchy(source: &str, uri: &str, line: usize, character: usize) -> String {
+fn prepare_call_hierarchy(
+    source: &str,
+    uri: &str,
+    line: usize,
+    character: usize,
+    docs: &std::collections::HashMap<String, String>,
+) -> String {
     let word = word_at(source, line, character);
     if word.is_empty() {
         return "null".to_string();
     }
-    let units = callable_units(source);
-    // Prefer a free function; a unique method is fine too.
-    let found = units
-        .iter()
-        .find(|u| u.name == word && u.container.is_none())
-        .or_else(|| {
-            let mut methods = units.iter().filter(|u| u.name == word);
-            match (methods.next(), methods.next()) {
-                (Some(one), None) => Some(one),
-                _ => None,
+    // The file, then its transitive imports: a use site of
+    // an imported function prepares the imported item.
+    let files = hierarchy_import_files(source, uri, docs);
+    let mut methods: Vec<(usize, CallableUnit)> = Vec::new();
+    for (index, (file_uri, text)) in files.iter().enumerate() {
+        for unit in callable_units(text) {
+            if unit.name != word {
+                continue;
             }
-        });
-    match found {
-        Some(unit) => format!(
+            if unit.container.is_none() {
+                return format!(
+                    "[{}]",
+                    hierarchy_item_json_in(
+                        text,
+                        file_uri,
+                        &unit.name,
+                        unit.kind,
+                        unit.name_span,
+                        "",
+                        None
+                    )
+                );
+            }
+            methods.push((index, unit));
+        }
+    }
+    // A unique method across the file and its imports.
+    if methods.len() == 1 {
+        let (index, unit) = &methods[0];
+        let (file_uri, text) = &files[*index];
+        return format!(
             "[{}]",
-            hierarchy_item_json(
-                source,
-                uri,
+            hierarchy_item_json_in(
+                text,
+                file_uri,
                 &unit.name,
                 unit.kind,
                 unit.name_span,
-                unit.container.as_deref().unwrap_or("")
+                unit.container.as_deref().unwrap_or(""),
+                unit.container.as_deref()
             )
-        ),
-        None => "null".to_string(),
+        );
     }
+    "null".to_string()
 }
 
-fn call_hierarchy_calls(source: &str, uri: &str, name: &str, incoming: bool) -> String {
-    let units = callable_units(source);
-    let target_member = !units
-        .iter()
-        .any(|u| u.name == name && u.container.is_none());
+#[allow(clippy::too_many_arguments)]
+fn call_hierarchy_calls(
+    source: &str,
+    uri: &str,
+    name: &str,
+    container: Option<&str>,
+    incoming: bool,
+    docs: &std::collections::HashMap<String, String>,
+    roots: &[String],
+) -> String {
     let mut entries: Vec<String> = Vec::new();
     if incoming {
-        for unit in &units {
-            let sites = call_sites_in(source, unit, name, target_member);
-            if sites.is_empty() {
-                continue;
-            }
-            let ranges = sites
+        let target_member = container.is_some()
+            || !callable_units(source)
                 .iter()
-                .map(|(s, e)| range_json(*s, *e))
-                .collect::<Vec<_>>()
-                .join(",");
-            entries.push(format!(
-                "{{\"from\":{},\"fromRanges\":[{}]}}",
-                hierarchy_item_json(
-                    source,
-                    uri,
-                    &unit.name,
-                    unit.kind,
-                    unit.name_span,
-                    unit.container.as_deref().unwrap_or("")
-                ),
-                ranges
-            ));
-        }
-    } else {
-        // Outgoing: callees of the named unit(s).
-        let mut by_callee: Vec<(String, Vec<(Pos, Pos)>)> = Vec::new();
-        for unit in units.iter().filter(|u| u.name == name) {
-            for callee in &units {
-                let member = callee.container.is_some();
-                let sites = call_sites_in(source, unit, &callee.name, member);
+                .any(|u| u.name == name && u.container.is_none());
+        let mut files = vec![(uri.to_string(), source.to_string())];
+        files.extend(hierarchy_importer_files(uri, docs, roots));
+        for (file_uri, text) in &files {
+            let is_target = uri_to_path(file_uri) == uri_to_path(uri);
+            if !is_target {
+                // Shadowing: an importer declaring its own
+                // same-named function (or its own type with
+                // the method's container name) calls that,
+                // not the target.
+                let shadow = if target_member {
+                    container.is_some_and(|container| {
+                        all_decls(text)
+                            .iter()
+                            .any(|d| d.is_top && d.name == container)
+                    })
+                } else {
+                    all_decls(text).iter().any(|d| d.is_top && d.name == name)
+                };
+                if shadow {
+                    continue;
+                }
+            }
+            for unit in callable_units(text) {
+                let sites = call_sites_in(text, &unit, name, target_member);
                 if sites.is_empty() {
                     continue;
                 }
-                match by_callee.iter_mut().find(|(n, _)| n == &callee.name) {
+                let ranges = sites
+                    .iter()
+                    .map(|(s, e)| range_json(*s, *e))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                entries.push(format!(
+                    "{{\"from\":{},\"fromRanges\":[{}]}}",
+                    hierarchy_item_json_in(
+                        text,
+                        file_uri,
+                        &unit.name,
+                        unit.kind,
+                        unit.name_span,
+                        unit.container.as_deref().unwrap_or(""),
+                        unit.container.as_deref()
+                    ),
+                    ranges
+                ));
+            }
+        }
+    } else {
+        // Outgoing: callees of the named unit(s), resolved
+        // in the declaring file or its transitive imports
+        // (local free function first, then local method,
+        // then imported free, then imported method).
+        let files = hierarchy_import_files(source, uri, docs);
+        let mut candidates: Vec<(usize, String, CallableUnit)> = Vec::new();
+        for (index, (file_uri, text)) in files.iter().enumerate() {
+            for unit in callable_units(text) {
+                candidates.push((index, file_uri.clone(), unit));
+            }
+        }
+        let mut by_callee: Vec<(String, Vec<(Pos, Pos)>)> = Vec::new();
+        for unit in callable_units(source).iter().filter(|u| {
+            u.name == name
+                && match container {
+                    Some(container) => u.container.as_deref() == Some(container),
+                    None => true,
+                }
+        }) {
+            let mut callee_names: Vec<String> = Vec::new();
+            for (_, _, callee) in &candidates {
+                if !callee_names.contains(&callee.name) {
+                    callee_names.push(callee.name.clone());
+                }
+            }
+            for callee_name in callee_names {
+                let chosen = candidates
+                    .iter()
+                    .filter(|(_, _, c)| c.name == callee_name)
+                    .min_by_key(|(index, _, c)| (*index > 0, c.container.is_some(), *index));
+                let Some((_, _, callee)) = chosen else {
+                    continue;
+                };
+                let member = callee.container.is_some();
+                let sites = call_sites_in(source, unit, &callee_name, member);
+                if sites.is_empty() {
+                    continue;
+                }
+                match by_callee.iter_mut().find(|(n, _)| n == &callee_name) {
                     Some((_, all)) => all.extend(sites),
-                    None => by_callee.push((callee.name.clone(), sites)),
+                    None => by_callee.push((callee_name, sites)),
                 }
             }
         }
         for (callee_name, sites) in &by_callee {
-            let Some(callee) = units.iter().find(|u| &u.name == callee_name) else {
+            let Some((index, file_uri, callee)) = candidates
+                .iter()
+                .filter(|(_, _, c)| &c.name == callee_name)
+                .min_by_key(|(index, _, c)| (*index > 0, c.container.is_some(), *index))
+            else {
                 continue;
             };
+            let text = &files[*index].1;
             let ranges = sites
                 .iter()
                 .map(|(s, e)| range_json(*s, *e))
@@ -8310,13 +8761,14 @@ fn call_hierarchy_calls(source: &str, uri: &str, name: &str, incoming: bool) -> 
                 .join(",");
             entries.push(format!(
                 "{{\"to\":{},\"fromRanges\":[{}]}}",
-                hierarchy_item_json(
-                    source,
-                    uri,
+                hierarchy_item_json_in(
+                    text,
+                    file_uri,
                     &callee.name,
                     callee.kind,
                     callee.name_span,
-                    callee.container.as_deref().unwrap_or("")
+                    callee.container.as_deref().unwrap_or(""),
+                    callee.container.as_deref()
                 ),
                 ranges
             ));
@@ -8369,34 +8821,60 @@ fn type_units(source: &str) -> Vec<TypeUnit> {
     units
 }
 
-fn prepare_type_hierarchy(source: &str, uri: &str, line: usize, character: usize) -> String {
+fn prepare_type_hierarchy(
+    source: &str,
+    uri: &str,
+    line: usize,
+    character: usize,
+    docs: &std::collections::HashMap<String, String>,
+) -> String {
     let word = word_at(source, line, character);
-    match type_units(source).iter().find(|u| u.name == word) {
-        Some(unit) => format!(
-            "[{}]",
-            hierarchy_item_json(source, uri, &unit.name, unit.kind, unit.name_span, "")
-        ),
-        None => "null".to_string(),
+    if word.is_empty() {
+        return "null".to_string();
     }
+    for (file_uri, text) in hierarchy_import_files(source, uri, docs) {
+        if let Some(unit) = type_units(&text).iter().find(|u| u.name == word) {
+            return format!(
+                "[{}]",
+                hierarchy_item_json(&text, &file_uri, &unit.name, unit.kind, unit.name_span, "")
+            );
+        }
+    }
+    "null".to_string()
 }
 
-fn type_hierarchy_related(source: &str, uri: &str, name: &str, supertypes: bool) -> String {
-    let units = type_units(source);
+fn type_hierarchy_related(
+    source: &str,
+    uri: &str,
+    name: &str,
+    supertypes: bool,
+    docs: &std::collections::HashMap<String, String>,
+    roots: &[String],
+) -> String {
     let mut entries: Vec<String> = Vec::new();
     if supertypes {
-        if let Some(unit) = units.iter().find(|u| u.name == name) {
+        if let Some(unit) = type_units(source).iter().find(|u| u.name == name) {
+            let files = hierarchy_import_files(source, uri, docs);
             for (parent, pspan) in &unit.parents {
-                match units.iter().find(|u| &u.name == parent) {
-                    Some(decl) => entries.push(hierarchy_item_json(
-                        source,
-                        uri,
-                        &decl.name,
-                        decl.kind,
-                        decl.name_span,
-                        "",
-                    )),
-                    // Unresolved in this file: still report the
-                    // named supertype at its use site rather than
+                let mut resolved: Option<String> = None;
+                for (file_uri, text) in &files {
+                    if let Some(decl) = type_units(text).iter().find(|u| &u.name == parent) {
+                        resolved = Some(hierarchy_item_json(
+                            text,
+                            file_uri,
+                            &decl.name,
+                            decl.kind,
+                            decl.name_span,
+                            "",
+                        ));
+                        break;
+                    }
+                }
+                match resolved {
+                    Some(item) => entries.push(item),
+                    // Unresolved in this file or its
+                    // imports: still report the named
+                    // supertype at its use site rather than
                     // hiding the inheritance edge.
                     None => entries.push(hierarchy_item_json(
                         source,
@@ -8410,16 +8888,27 @@ fn type_hierarchy_related(source: &str, uri: &str, name: &str, supertypes: bool)
             }
         }
     } else {
-        for unit in &units {
-            if unit.parents.iter().any(|(p, _)| p == name) {
-                entries.push(hierarchy_item_json(
-                    source,
-                    uri,
-                    &unit.name,
-                    unit.kind,
-                    unit.name_span,
-                    "",
-                ));
+        let mut files = vec![(uri.to_string(), source.to_string())];
+        files.extend(hierarchy_importer_files(uri, docs, roots));
+        for (file_uri, text) in &files {
+            let is_target = uri_to_path(file_uri) == uri_to_path(uri);
+            // An importer declaring its own type with the
+            // target's name shadows the import: its
+            // subtypes extend that type, not this one.
+            if !is_target && type_units(text).iter().any(|u| u.name == name) {
+                continue;
+            }
+            for unit in type_units(text) {
+                if unit.parents.iter().any(|(p, _)| p == name) {
+                    entries.push(hierarchy_item_json(
+                        text,
+                        file_uri,
+                        &unit.name,
+                        unit.kind,
+                        unit.name_span,
+                        "",
+                    ));
+                }
             }
         }
     }
@@ -8825,5 +9314,48 @@ mod tests {
             let _ = col;
         }
         assert!(line >= 7);
+    }
+
+    #[test]
+    fn generic_params_bind_from_expected_return() {
+        // Closure batch 16: `empty_box<T>() -> Box<T>` has no
+        // argument to bind T; the expected type binds it.
+        let src = "struct Point { x: Int }\n\
+            struct Box<T> { value: T }\n\
+            fn empty_box<T>() -> Box<T> { return Box { value: Point { x: 0 } }; }\n\
+            fn id_box<T>(b: Box<T>) -> Box<T> { return b; }\n\
+            fn main() -> Int { let b = id_box(empty_box()); return b.value.x; }\n";
+        let decls = decls_with_imports(src, "file:///t.yev", &std::collections::HashMap::new());
+        let empty = decls.iter().find(|d| d.name == "empty_box").unwrap();
+        assert_eq!(generic_call_return(empty, None, &[]), None);
+        assert_eq!(
+            generic_call_return_expected(empty, None, &[], Some("Box<Point>")).as_deref(),
+            Some("Box<Point>")
+        );
+        // A conflicting expected type stays unknown.
+        let pair_src = "struct Pair<T, U> { a: T, b: U }\n\
+            fn make_pair<T, U>(a: T) -> Pair<T, U> { return Pair { a: a, b: a }; }\n";
+        let decls =
+            decls_with_imports(pair_src, "file:///t.yev", &std::collections::HashMap::new());
+        let make = decls.iter().find(|d| d.name == "make_pair").unwrap();
+        assert_eq!(
+            generic_call_return_expected(
+                make,
+                None,
+                &[Some("Int".into())],
+                Some("Pair<Int, String>")
+            )
+            .as_deref(),
+            Some("Pair<Int, String>")
+        );
+        assert_eq!(
+            generic_call_return_expected(
+                make,
+                None,
+                &[Some("Int".into())],
+                Some("Pair<String, String>")
+            ),
+            None
+        );
     }
 }

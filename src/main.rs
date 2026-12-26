@@ -6,6 +6,7 @@ mod ast;
 mod checker;
 mod codegen;
 mod codegen_aarch64;
+mod contract_prove;
 mod debugger;
 mod diag;
 mod fmt;
@@ -933,19 +934,24 @@ fn rename_item(item: &mut ast::Item, map: &RenameMap) {
                 }
             } else if c.name.starts_with("$meta$") {
                 // `$meta$<kind>$<key>`: key may start with a
-                // renamed declaration (`Type$method`, `fn`).
-                let parts: Vec<&str> = c.name.splitn(3, '$').collect();
-                if parts.len() == 3 {
-                    let key = parts[2];
-                    let (head, tail) = match key.split_once('$') {
-                        Some((h, t)) => (h, Some(t)),
-                        None => (key, None),
-                    };
-                    if let Some(new) = map.get(head) {
-                        c.name = match tail {
-                            Some(t) => format!("$meta${}${new}${t}", parts[1]),
-                            None => format!("$meta${}${new}", parts[1]),
+                // renamed declaration (`Type$method`, `fn`,
+                // `Type$type`, `Type$field$f`). Closure16-e
+                // fix: the old splitn(3) took `meta` as the
+                // kind and `deprecated` as the key head, so
+                // deprecation was silently lost under alias /
+                // names imports.
+                if let Some(rest) = c.name.clone().strip_prefix("$meta$") {
+                    if let Some((kind, key)) = rest.split_once('$') {
+                        let (head, tail) = match key.split_once('$') {
+                            Some((h, t)) => (h, Some(t)),
+                            None => (key, None),
                         };
+                        if let Some(new) = map.get(head) {
+                            c.name = match tail {
+                                Some(t) => format!("$meta${kind}${new}${t}"),
+                                None => format!("$meta${kind}${new}"),
+                            };
+                        }
                     }
                 }
             }
@@ -1321,6 +1327,12 @@ struct Loader {
     /// Files whose seed was already merged unrenamed
     /// (plain/re-export import semantics).
     harvested_plain_merged: std::collections::HashSet<std::path::PathBuf>,
+    /// Closure16-e: macros exported by each harvested file
+    /// (its own plus plain/re-export transitive ones) and
+    /// its exported declaration names, for importers.
+    harvested_macros:
+        std::collections::HashMap<std::path::PathBuf, (Vec<parser::MacroDecl>, Vec<String>)>,
+    macro_harvest_stack: Vec<std::path::PathBuf>,
 }
 
 impl Loader {
@@ -1340,6 +1352,8 @@ impl Loader {
             harvested: std::collections::HashSet::new(),
             harvested_seeds: std::collections::HashMap::new(),
             harvested_plain_merged: std::collections::HashSet::new(),
+            harvested_macros: std::collections::HashMap::new(),
+            macro_harvest_stack: Vec::new(),
         }
     }
 
@@ -1416,11 +1430,31 @@ impl Loader {
                         reqs.push(v.clone());
                     }
                 }
+                // Closure18: in a test build the declared
+                // dev-dependency requirement picks the
+                // version, like a normal dependency's.
+                if test_build() {
+                    for (n, v) in &m.dev_dependencies {
+                        if n == pkg && !reqs.contains(v) {
+                            reqs.push(v.clone());
+                        }
+                    }
+                }
                 reqs
             }
             None => Vec::new(),
         };
         let req = reqs.first().cloned();
+        // Closure17: a renamed dependency is imported by
+        // its alias but resolved (graph preference, lock
+        // pin, registry, local package name) by the real
+        // package name.
+        let real_pkg: String = match &ctx {
+            Some(ctx) => ctx.manifest.real_dependency_name(pkg).to_string(),
+            None => pkg.to_string(),
+        };
+        let alias = pkg;
+        let pkg = real_pkg.as_str();
         if let Some(candidates) = self.preferred.get(pkg).cloned() {
             let satisfying: Vec<&(String, Option<std::path::PathBuf>)> = candidates
                 .iter()
@@ -1474,7 +1508,18 @@ impl Loader {
         let published = ctx.dir.join("yev-package.json").is_file();
         if !published {
             let local_dir = manifest
-                .path_dependency(pkg)
+                // Path dependencies are declared under
+                // the alias (closure17).
+                .path_dependency(alias)
+                // Closure18: a dev-dependency path
+                // resolves in test builds only.
+                .or_else(|| {
+                    if test_build() {
+                        manifest.dev_path_dependency(alias)
+                    } else {
+                        None
+                    }
+                })
                 .map(|path| ctx.dir.join(path))
                 .or_else(|| {
                     ctx.locals()
@@ -1526,6 +1571,218 @@ impl Loader {
     /// own imports but not parsed, so a large import
     /// graph is not double-parsed whole. Errors are
     /// ignored here: the real load reports them.
+    /// Closure16-e: macros visible to the file at `importer`
+    /// through its imports. Returns (seed for this file's
+    /// parse, plain/re-export macros this file re-exports,
+    /// plain/re-export declaration names). Plain and
+    /// `pub import` bring macros under their own names;
+    /// `import "x" { m as n }` brings only the listed macros
+    /// (renamed); `import "x" as lib` brings them as
+    /// `lib::m!(...)`, with body references to the defining
+    /// file's declarations renamed to the loader's
+    /// `lib$decl` form. A macro body that invokes a sibling
+    /// macro works under plain import; under alias/names it
+    /// is a named remainder (the sibling is not seeded
+    /// under the name the body uses).
+    fn harvest_macros(
+        &mut self,
+        importer: &std::path::Path,
+        toks: &[lexer::Token],
+    ) -> (Vec<parser::MacroDecl>, Vec<parser::MacroDecl>, Vec<String>) {
+        let parent = importer
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let ident_at = |toks: &[lexer::Token], i: usize| -> Option<String> {
+            match toks.get(i).map(|t| &t.tok) {
+                Some(lexer::Tok::Ident(name)) => Some(name.clone()),
+                _ => None,
+            }
+        };
+        let mut seed: Vec<parser::MacroDecl> = Vec::new();
+        let mut plain_macros: Vec<parser::MacroDecl> = Vec::new();
+        let mut plain_decls: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < toks.len() {
+            let import_at = if matches!(toks[i].tok, lexer::Tok::Import) {
+                Some(i)
+            } else if ident_at(toks, i).as_deref() == Some("pub")
+                && toks
+                    .get(i + 1)
+                    .is_some_and(|t| matches!(t.tok, lexer::Tok::Import))
+            {
+                Some(i + 1)
+            } else {
+                None
+            };
+            let Some(at) = import_at else {
+                i += 1;
+                continue;
+            };
+            let Some(lexer::Tok::Str(rel)) = toks.get(at + 1).map(|t| &t.tok).cloned() else {
+                i += 1;
+                continue;
+            };
+            let mut j = at + 2;
+            let mut alias: Option<String> = None;
+            let mut names: Option<Vec<(String, Option<String>)>> = None;
+            if ident_at(toks, j).as_deref() == Some("as") {
+                alias = ident_at(toks, j + 1);
+                j += 2;
+            } else if toks
+                .get(j)
+                .is_some_and(|t| matches!(t.tok, lexer::Tok::LBrace))
+            {
+                j += 1;
+                let mut list = Vec::new();
+                while let Some(name) = ident_at(toks, j) {
+                    j += 1;
+                    let mut renamed = None;
+                    if ident_at(toks, j).as_deref() == Some("as") {
+                        renamed = ident_at(toks, j + 1);
+                        j += 2;
+                    }
+                    list.push((name, renamed));
+                    if toks
+                        .get(j)
+                        .is_some_and(|t| matches!(t.tok, lexer::Tok::Comma))
+                    {
+                        j += 1;
+                        continue;
+                    }
+                    break;
+                }
+                if toks
+                    .get(j)
+                    .is_some_and(|t| matches!(t.tok, lexer::Tok::RBrace))
+                {
+                    j += 1;
+                }
+                names = Some(list);
+            }
+            let mut cfg: Option<String> = None;
+            if toks.get(j).is_some_and(|t| matches!(t.tok, lexer::Tok::If)) {
+                j += 1;
+                let neg = toks
+                    .get(j)
+                    .is_some_and(|t| matches!(t.tok, lexer::Tok::Bang));
+                if neg {
+                    j += 1;
+                }
+                if let Some(name) = ident_at(toks, j) {
+                    cfg = Some(if neg { format!("!{name}") } else { name });
+                    j += 1;
+                }
+            }
+            i = j.max(i + 1);
+            if cfg.as_deref().is_some_and(|c| !cfg_matches(c)) {
+                continue;
+            }
+            let canonical = if let Some(pkg) = rel.strip_prefix("pkg:") {
+                match self.resolve_import(pkg, &parent) {
+                    Ok(resolved) => match resolved.entry.canonicalize() {
+                        Ok(c) => c,
+                        Err(_) => continue,
+                    },
+                    Err(_) => continue,
+                }
+            } else {
+                match parent.join(&rel).canonicalize() {
+                    Ok(c) => c,
+                    Err(_) => continue,
+                }
+            };
+            let (exported, decls) = self.harvest_macro_file(&canonical);
+            if let Some(alias) = alias {
+                let map: RenameMap = decls
+                    .iter()
+                    .map(|d| (d.clone(), format!("{alias}${d}")))
+                    .collect();
+                for mut m in exported {
+                    let mut bound = m.params.clone();
+                    rename_expr(&mut m.body, &map, &mut bound);
+                    m.name = format!("{alias}::{}", m.name);
+                    seed.push(m);
+                }
+            } else if let Some(names) = names {
+                let map: RenameMap = names
+                    .iter()
+                    .filter_map(|(name, renamed)| {
+                        renamed.as_ref().map(|r| (name.clone(), r.clone()))
+                    })
+                    .collect();
+                for (name, renamed) in &names {
+                    if let Some(mut m) = exported.iter().find(|m| &m.name == name).cloned() {
+                        let mut bound = m.params.clone();
+                        rename_expr(&mut m.body, &map, &mut bound);
+                        if let Some(r) = renamed {
+                            m.name = r.clone();
+                        }
+                        seed.push(m);
+                    }
+                }
+            } else {
+                seed.extend(exported.iter().cloned());
+                plain_macros.extend(exported);
+                plain_decls.extend(decls);
+            }
+        }
+        (seed, plain_macros, plain_decls)
+    }
+
+    /// Macros + declaration names one file exports to its
+    /// importers: its own macros plus plain/re-export
+    /// transitive ones. Cached; cycles yield what is known
+    /// so far (the real load reports the cycle).
+    fn harvest_macro_file(
+        &mut self,
+        canonical: &std::path::Path,
+    ) -> (Vec<parser::MacroDecl>, Vec<String>) {
+        if let Some(cached) = self.harvested_macros.get(canonical) {
+            return cached.clone();
+        }
+        if self.macro_harvest_stack.contains(&canonical.to_path_buf()) {
+            return (Vec::new(), Vec::new());
+        }
+        let Ok(src) = std::fs::read_to_string(canonical) else {
+            return (Vec::new(), Vec::new());
+        };
+        if !src.contains("macro") && !src.contains("import") {
+            let empty = (Vec::new(), Vec::new());
+            self.harvested_macros
+                .insert(canonical.to_path_buf(), empty.clone());
+            return empty;
+        }
+        let Ok(toks) = lexer::lex(&src) else {
+            return (Vec::new(), Vec::new());
+        };
+        self.macro_harvest_stack.push(canonical.to_path_buf());
+        let (seed, plain_macros, mut decls) = self.harvest_macros(canonical, &toks);
+        let mut exported = plain_macros;
+        let mut file_parser = parser::Parser::new(toks);
+        file_parser.set_source_name(&canonical.display().to_string());
+        file_parser.seed_contracts(&self.contract_seed);
+        file_parser.seed_macros(seed);
+        if let Ok(prog) = file_parser.parse_program() {
+            for item in &prog.items {
+                if let Some(d) = decl_name(item) {
+                    if !decls.contains(&d) {
+                        decls.push(d);
+                    }
+                }
+            }
+            for mut m in file_parser.defined_macros() {
+                m.origin = canonical.display().to_string();
+                exported.push(m);
+            }
+        }
+        self.macro_harvest_stack.pop();
+        let result = (exported, decls);
+        self.harvested_macros
+            .insert(canonical.to_path_buf(), result.clone());
+        result
+    }
+
     fn harvest_contracts(&mut self, importer: &std::path::Path, toks: &[lexer::Token]) {
         let parent = importer
             .parent()
@@ -1757,6 +2014,7 @@ impl Loader {
         // imports' contract declarations before parsing
         // this file, then seed the parser with them.
         self.harvest_contracts(canonical, &toks);
+        let (macro_seed, _, _) = self.harvest_macros(canonical, &toks);
         // Closure11: pre-parse this file itself (when it
         // mentions contracts) so an ancestor declared
         // later in the same file is in the seed for the
@@ -1778,6 +2036,7 @@ impl Loader {
         let mut file_parser = parser::Parser::new(toks);
         file_parser.set_source_name(display);
         file_parser.seed_contracts(&self.contract_seed);
+        file_parser.seed_macros(macro_seed);
         let prog = file_parser
             .parse_program()
             .map_err(|e| vec![FileDiag::new(display, e)])?;
@@ -1907,7 +2166,11 @@ impl Loader {
                         let is_trait = items
                             .iter()
                             .any(|i| matches!(i, ast::Item::Trait(t) if &t.name == name));
-                        if !decls.contains(name) && !is_trait {
+                        let is_macro = self
+                            .harvested_macros
+                            .get(&canonical)
+                            .is_some_and(|(ms, _)| ms.iter().any(|m| &m.name == name));
+                        if !decls.contains(name) && !is_trait && !is_macro {
                             return Err(err(format!("import `{rel}` has no declaration `{name}`")));
                         }
                         map.insert(name.clone(), alias.clone().unwrap_or_else(|| name.clone()));
@@ -2060,7 +2323,7 @@ fn usage_text() -> String {
     format!(
         "yevc {VERSION} (YEV Stage 0 compiler)\n\
          usage:\n\
-         \x20 yevc check <file.yev> [--contracts=<level>]\n\
+         \x20 yevc check <file.yev> [--contracts=<level>] [--prove-contracts]\n\
          \x20 yevc emit-yir <file.yev> [--opt]\n\
          \x20 yevc emit-asm <file.yev> [--opt]\n\
          \x20 yevc emit-asm-aarch64 <file.yev> [--opt]\n\
@@ -2116,7 +2379,7 @@ fn usage_text() -> String {
          \x20 yevc trace <file.yev> [--fn <name>] [--all] [--json] [-- args...]\n\
          \x20 yevc profile <file.yev> [--fn <name>] [--all] [--json] [-- args...]\n\
          \x20 yevc debug <file.yev> [--break <fn|line>]... [--all] [-- args...]\n\
-         \x20 yevc dap <file.yev> [--all] [-- args...]\n\
+         \x20 yevc dap <file.yev> [--all] [--listen 127.0.0.1:<port>] [-- args...]\n\
          \x20 yevc debug-native <executable> [--break <symbol>]... [--attach <pid>] [-- args...]\n\
          \x20 yevc debug-native --core <core-file> [<executable>]\n\
          \x20 yevc mobile init <dir> --name <app name> --id <com.example.app> [--platforms android,ios] [--permission camera=\"reason\"]\n\
@@ -2193,6 +2456,7 @@ fn main() -> ExitCode {
     // arguments after `--` belong to the program being run.
     let mut filtered: Vec<String> = Vec::new();
     let mut contracts_flag: Option<String> = None;
+    let mut prove_contracts = false;
     {
         let raw = &args[2..];
         let mut i = 0;
@@ -2204,6 +2468,8 @@ fn main() -> ExitCode {
             } else if a == "--" {
                 seen_separator = true;
                 filtered.push(a.clone());
+            } else if a == "--prove-contracts" {
+                prove_contracts = true;
             } else if let Some(level) = a.strip_prefix("--contracts=") {
                 contracts_flag = Some(level.to_string());
             } else if a == "--contracts" {
@@ -2234,6 +2500,9 @@ fn main() -> ExitCode {
                 ))
             }
         }
+    }
+    if prove_contracts && cmd != "check" {
+        return usage_error("`--prove-contracts` is only valid with `check`");
     }
     let rest: &[String] = &filtered;
     let help_scope: &[String] = if cmd == "run" {
@@ -2355,6 +2624,9 @@ fn main() -> ExitCode {
                 }
             };
             if cmd == "check" {
+                if prove_contracts {
+                    return cmd_prove_contracts(path, &src);
+                }
                 println!("ok: {path}");
                 return ExitCode::SUCCESS;
             }
@@ -2377,6 +2649,59 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
     }
+}
+
+/// `yevc check --prove-contracts <file.yev>`: after the
+/// normal frontend succeeds, prove the root file's
+/// `ensures` clauses in the linear integer model
+/// (src/contract_prove.rs). Exit 1 when a clause is
+/// refuted; unproven clauses are reported by name and
+/// keep their runtime checks.
+fn cmd_prove_contracts(path: &str, src: &str) -> ExitCode {
+    let toks = match lexer::lex(src) {
+        Ok(t) => t,
+        Err(errors) => {
+            for d in &errors {
+                eprintln!("{}", d.render(path));
+            }
+            return ExitCode::from(1);
+        }
+    };
+    let mut file_parser = parser::Parser::new(toks).for_formatting();
+    file_parser.set_source_name(path);
+    let prog = match file_parser.parse_program() {
+        Ok(p) => p,
+        Err(d) => {
+            eprintln!("{}", d.render(path));
+            return ExitCode::from(1);
+        }
+    };
+    let verdicts = contract_prove::prove_program(&prog);
+    let mut proven = 0;
+    let mut refuted = 0;
+    let mut unproven = 0;
+    for v in &verdicts {
+        match &v.verdict {
+            contract_prove::Verdict::Proven => {
+                proven += 1;
+                println!("prove: {} ensures[{}] proven", v.owner, v.clause);
+            }
+            contract_prove::Verdict::Refuted => {
+                refuted += 1;
+                println!("prove: {} ensures[{}] refuted", v.owner, v.clause);
+            }
+            contract_prove::Verdict::Unproven(why) => {
+                unproven += 1;
+                println!("prove: {} ensures[{}] unproven ({why})", v.owner, v.clause);
+            }
+        }
+    }
+    println!("contracts: {proven} proven, {refuted} refuted, {unproven} unproven");
+    if refuted > 0 {
+        return ExitCode::from(1);
+    }
+    println!("ok: {path}");
+    ExitCode::SUCCESS
 }
 
 /// `yevc disasm <executable> [--check]`: disassemble a YEV-built
@@ -4601,18 +4926,39 @@ fn fresh_temp_dir(tag: &str) -> Option<std::path::PathBuf> {
     None
 }
 
-/// One discovered unit test: a zero-argument `fn test_*() -> Bool`
-/// in a `src/` or `tests/` file (closure10 stage 7).
-struct UnitTestFile {
-    path: std::path::PathBuf,
-    tests: Vec<String>,
+thread_local! {
+    /// Closure18: true while `yevc test` builds test
+    /// binaries. Dev-dependencies resolve only then
+    /// (Cargo semantics): a normal build importing a
+    /// dev-only package still falls through to the
+    /// registry/lock exactly as before, and the graph
+    /// resolver / lockfile never see dev-dependencies.
+    static TEST_BUILD: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
-/// Parse one file (no imports) and list its unit-test functions:
-/// top-level, non-async, zero parameters, `-> Bool`, name
-/// starting `test_`. A file that does not parse discovers none;
-/// the build step reports the real error.
-fn discover_unit_tests(path: &std::path::Path) -> Vec<String> {
+fn test_build() -> bool {
+    TEST_BUILD.with(|flag| flag.get())
+}
+
+/// One discovered unit test: a zero-argument
+/// `fn test_*() -> Bool`, or (closure batch 16) a
+/// zero-argument `fn prop_*() -> PropResult` property
+/// test, in a `src/` or `tests/` file.
+struct UnitTestFile {
+    path: std::path::PathBuf,
+    /// (name, is_property)
+    tests: Vec<(String, bool)>,
+}
+
+/// Parse one file (no imports) and list its unit-test
+/// and property-test functions: top-level, non-async,
+/// zero parameters, `test_* -> Bool` or
+/// `prop_* -> PropResult` (the std/proptest result
+/// type; the file imports it). A file that does not
+/// parse discovers none; the build step reports the
+/// real error.
+fn discover_unit_tests(path: &std::path::Path) -> Vec<(String, bool)> {
     let Ok(src) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
@@ -4625,14 +4971,19 @@ fn discover_unit_tests(path: &std::path::Path) -> Vec<String> {
     let mut names = Vec::new();
     for item in &prog.items {
         if let ast::Item::Fn(f) = item {
+            if f.is_async || !f.type_params.is_empty() || !f.params.is_empty() {
+                continue;
+            }
             if f.name.starts_with("test_")
                 && f.name.len() > 5
-                && !f.is_async
-                && f.type_params.is_empty()
-                && f.params.is_empty()
                 && matches!(&f.ret, ast::TypeExpr::Named(n, _) if n == "Bool")
             {
-                names.push(f.name.clone());
+                names.push((f.name.clone(), false));
+            } else if f.name.starts_with("prop_")
+                && f.name.len() > 5
+                && matches!(&f.ret, ast::TypeExpr::Named(n, _) if n == "PropResult")
+            {
+                names.push((f.name.clone(), true));
             }
         }
     }
@@ -4830,7 +5181,11 @@ fn rename_top_level_main(src: &str) -> String {
 /// - program tests: `tests/**/*.yev` with a sibling `.expected`
 ///   file; the program's stdout must match it exactly
 ///   (historical behavior, unchanged).
-/// - unit tests: zero-argument `fn test_*() -> Bool` in
+/// - unit tests: zero-argument `fn test_*() -> Bool`
+///   and property tests `fn prop_*() -> PropResult`
+///   (closure batch 16; the file imports
+///   std/proptest, the report with seed/counterexample
+///   is printed, gave-up counts as failure) in
 ///   `src/**/*.yev`, `lib/**/*.yev`, or a
 ///   `tests/**/*.yev` file without a
 ///   `.expected`. Each runs in its own process (the file is
@@ -4851,6 +5206,7 @@ fn rename_top_level_main(src: &str) -> String {
 /// Generic/async functions and tail expressions are not
 /// counted.
 fn cmd_test(args: &[String]) -> ExitCode {
+    TEST_BUILD.with(|flag| flag.set(true));
     let mut dir: Option<&str> = None;
     let mut coverage = false;
     let mut coverage_imports = false;
@@ -4949,7 +5305,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
             }
         }
         for unit in &unit_files {
-            for name in &unit.tests {
+            for (name, _) in &unit.tests {
                 let label = format!("{}::{name}", unit.path.display());
                 if matches_filter(&label) {
                     println!("{label}");
@@ -4976,7 +5332,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
             .flat_map(|u| {
                 u.tests
                     .iter()
-                    .map(move |n| format!("{}::{n}", u.path.display()))
+                    .map(move |(n, _)| format!("{}::{n}", u.path.display()))
             })
             .filter(|label| matches_filter(label))
             .count()
@@ -5087,10 +5443,10 @@ fn cmd_test(args: &[String]) -> ExitCode {
     // Unit tests: one harness binary per file, one process per
     // test function.
     for (idx, unit) in unit_files.iter().enumerate() {
-        let selected: Vec<&String> = unit
+        let selected: Vec<&(String, bool)> = unit
             .tests
             .iter()
-            .filter(|name| matches_filter(&format!("{}::{name}", unit.path.display())))
+            .filter(|(name, _)| matches_filter(&format!("{}::{name}", unit.path.display())))
             .collect();
         if selected.is_empty() {
             continue;
@@ -5098,7 +5454,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
         let src = match std::fs::read_to_string(&unit.path) {
             Ok(s) => s,
             Err(e) => {
-                for name in &selected {
+                for (name, _) in &selected {
                     ran += 1;
                     println!("FAIL {}::{name} (read: {e})", unit.path.display());
                 }
@@ -5113,10 +5469,21 @@ fn cmd_test(args: &[String]) -> ExitCode {
         harness.push_str(
             "\nfn main() -> Int {\n    let only = if arg_count() > 1 { arg(1) } else { \"\" };\n    var failures: Int = 0;\n    var ran: Int = 0;\n",
         );
-        for name in &unit.tests {
-            harness.push_str(&format!(
-                "    if &only == &\"\" || &only == &\"{name}\" {{\n        ran = ran + 1;\n        if {name}() {{\n            println(\"ok {name}\");\n        }} else {{\n            println(\"not ok {name}\");\n            failures = failures + 1;\n        }}\n    }}\n"
-            ));
+        for (name, is_property) in &unit.tests {
+            if *is_property {
+                // Property test: run it, print the
+                // proptest report (seed, counterexample
+                // and replay on failure), pass iff the
+                // property passed (gave-up is a failure
+                // here, as prop_assert records it).
+                harness.push_str(&format!(
+                    "    if &only == &\"\" || &only == &\"{name}\" {{\n        ran = ran + 1;\n        let prop_result = {name}();\n        println(prop_result_report(&prop_result));\n        if prop_result.passed {{\n            println(\"ok {name}\");\n        }} else {{\n            println(\"not ok {name}\");\n            failures = failures + 1;\n        }}\n    }}\n"
+                ));
+            } else {
+                harness.push_str(&format!(
+                    "    if &only == &\"\" || &only == &\"{name}\" {{\n        ran = ran + 1;\n        if {name}() {{\n            println(\"ok {name}\");\n        }} else {{\n            println(\"not ok {name}\");\n            failures = failures + 1;\n        }}\n    }}\n"
+                ));
+            }
         }
         harness.push_str(
             "    if ran == 0 {\n        println(\"no such test\");\n        return 2;\n    }\n    if failures > 0 {\n        return 1;\n    }\n    return 0;\n}\n",
@@ -5127,7 +5494,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
             .path
             .with_file_name(format!(".yevc-test-{}-{idx}.yev", std::process::id()));
         if let Err(e) = std::fs::write(&harness_path, &harness) {
-            for name in &selected {
+            for (name, _) in &selected {
                 ran += 1;
                 println!("FAIL {}::{name} (harness write: {e})", unit.path.display());
             }
@@ -5154,14 +5521,14 @@ fn cmd_test(args: &[String]) -> ExitCode {
                 })
             }
             Err(_) => {
-                for name in &selected {
+                for (name, _) in &selected {
                     ran += 1;
                     println!("FAIL {}::{name} (build)", unit.path.display());
                 }
                 continue;
             }
         };
-        for (tidx, name) in selected.iter().enumerate() {
+        for (tidx, (name, is_property)) in selected.iter().enumerate() {
             ran += 1;
             let stdout_path = tmp_dir.join(format!("unit-{idx}-{tidx}.out"));
             let stderr_path = tmp_dir.join(format!("unit-{idx}-{tidx}.err"));
@@ -5185,6 +5552,16 @@ fn cmd_test(args: &[String]) -> ExitCode {
                     if success && stdout.contains(&format!("ok {name}")) {
                         passed += 1;
                         println!("PASS {}::{name}", unit.path.display());
+                        if *is_property {
+                            // Surface the property report
+                            // (cases/seed) on success too,
+                            // not only on failure.
+                            for line in stdout.lines() {
+                                if line.starts_with("property ") {
+                                    println!("  {line}");
+                                }
+                            }
+                        }
                     } else {
                         let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
                         println!(
@@ -6727,6 +7104,7 @@ struct TraceOptions {
     only: Vec<String>,
     all: bool,
     json: bool,
+    listen: Option<String>,
     prog_args: Vec<String>,
 }
 
@@ -6737,6 +7115,7 @@ fn parse_trace_args(cmd: &str, args: &[String]) -> Result<TraceOptions, ExitCode
         only: Vec::new(),
         all: false,
         json: false,
+        listen: None,
         prog_args: Vec::new(),
     };
     let mut i = 0;
@@ -6768,6 +7147,19 @@ fn parse_trace_args(cmd: &str, args: &[String]) -> Result<TraceOptions, ExitCode
                 opts.json = true;
                 i += 1;
             }
+            "--listen" => {
+                let Some(value) = args.get(i + 1) else {
+                    return Err(usage_error(&format!(
+                        "`{cmd} --listen` needs a loopback address like 127.0.0.1:4711"
+                    )));
+                };
+                opts.listen = Some(value.clone());
+                i += 2;
+            }
+            other if other.starts_with("--listen=") => {
+                opts.listen = Some(other["--listen=".len()..].to_string());
+                i += 1;
+            }
             other if other.starts_with("--break=") => {
                 opts.breakpoints.push(other["--break=".len()..].to_string());
                 i += 1;
@@ -6790,6 +7182,11 @@ fn parse_trace_args(cmd: &str, args: &[String]) -> Result<TraceOptions, ExitCode
     }
     if opts.file.is_empty() {
         return Err(usage_error(&format!("`{cmd}` takes a .yev file")));
+    }
+    if opts.listen.is_some() && cmd != "dap" {
+        return Err(usage_error(&format!(
+            "`{cmd}` does not take --listen (remote debugging is `yevc dap --listen 127.0.0.1:<port>`)"
+        )));
     }
     Ok(opts)
 }
@@ -6825,8 +7222,8 @@ fn build_instrumented(
         debugger::instrument(&front.prog, mode, !opts.all, LINE_OFFSET, only.as_ref());
     if instrumented.traced.is_empty() {
         eprintln!(
-            "yevc: no functions could be traced in {} (generic/async/reference-returning \
-             functions and methods are not wrapped)",
+            "yevc: no functions could be traced in {} (reference-returning/generator/variadic \
+             functions and generic/async methods are not wrapped)",
             opts.file
         );
         return Err(ExitCode::from(1));
@@ -7060,13 +7457,13 @@ fn cmd_trace(args: &[String], summary_only: bool) -> ExitCode {
         }
         if !skipped.is_empty() {
             println!(
-                "  not traced (generic/async/reference-returning): {}",
+                "  not traced (reference-returning/generator/variadic, generic/async methods, return-only type parameters): {}",
                 skipped.join(", ")
             );
         }
         println!(
             "  note: times are inclusive wall time of instrumented wrappers; \
-             methods are not traced"
+             method exits carry no return value (deferred exit)"
         );
     }
     if exit_ok {
@@ -7117,6 +7514,11 @@ fn cmd_dap(args: &[String]) -> ExitCode {
     if opts.json {
         return usage_error("`dap` does not take --json");
     }
+    if let Some(addr) = &opts.listen {
+        if let Err(e) = debugger::validate_dap_listen(addr) {
+            return usage_error(&e);
+        }
+    }
     let built = match build_instrumented(&opts, debugger::Mode::Debug) {
         Ok(v) => v,
         Err(code) => return code,
@@ -7124,6 +7526,7 @@ fn cmd_dap(args: &[String]) -> ExitCode {
     let code = debugger::run_dap_session(
         &built.bin,
         &opts.prog_args,
+        opts.listen.as_deref(),
         debugger::SessionInfo {
             label: opts.file.clone(),
             files: built.files,
