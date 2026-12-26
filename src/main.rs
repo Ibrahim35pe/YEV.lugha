@@ -306,6 +306,48 @@ fn offset_stmt(s: &mut ast::Stmt, delta: i64) {
             offset_expr(value, delta);
             offset_block(els, delta);
         }
+        ast::Stmt::IfLet {
+            span,
+            segs,
+            then,
+            els,
+        } => {
+            offset_span(span, delta);
+            for seg in segs {
+                match seg {
+                    ast::LetChainSeg::Pattern(_, scrut) => offset_expr(scrut, delta),
+                    ast::LetChainSeg::Cond(cond) => offset_expr(cond, delta),
+                }
+            }
+            offset_block(then, delta);
+            if let Some(els) = els {
+                match &mut **els {
+                    ast::StmtOrBlock::Block(b) => offset_block(b, delta),
+                    ast::StmtOrBlock::If(inner) => offset_stmt(inner, delta),
+                }
+            }
+        }
+        ast::Stmt::WhileLet {
+            span, segs, body, ..
+        } => {
+            offset_span(span, delta);
+            for seg in segs {
+                match seg {
+                    ast::LetChainSeg::Pattern(_, scrut) => offset_expr(scrut, delta),
+                    ast::LetChainSeg::Cond(cond) => offset_expr(cond, delta),
+                }
+            }
+            offset_block(body, delta);
+        }
+        ast::Stmt::LetPattern {
+            span, value, els, ..
+        } => {
+            offset_span(span, delta);
+            offset_expr(value, delta);
+            if let Some(els) = els {
+                offset_block(els, delta);
+            }
+        }
         ast::Stmt::LocalFn(decl) => {
             offset_span(&mut decl.span, delta);
             offset_block(&mut decl.body, delta);
@@ -621,6 +663,38 @@ fn rename_stmt(s: &mut ast::Stmt, map: &RenameMap, bound: &mut Vec<String>) {
             bound.push(name.clone());
             rename_block(els, map, bound);
             bound.pop();
+        }
+        ast::Stmt::IfLet {
+            segs, then, els, ..
+        } => {
+            for seg in segs {
+                match seg {
+                    ast::LetChainSeg::Pattern(_, scrut) => rename_expr(scrut, map, bound),
+                    ast::LetChainSeg::Cond(cond) => rename_expr(cond, map, bound),
+                }
+            }
+            rename_block(then, map, bound);
+            if let Some(els) = els {
+                match &mut **els {
+                    ast::StmtOrBlock::Block(b) => rename_block(b, map, bound),
+                    ast::StmtOrBlock::If(inner) => rename_stmt(inner, map, bound),
+                }
+            }
+        }
+        ast::Stmt::WhileLet { segs, body, .. } => {
+            for seg in segs {
+                match seg {
+                    ast::LetChainSeg::Pattern(_, scrut) => rename_expr(scrut, map, bound),
+                    ast::LetChainSeg::Cond(cond) => rename_expr(cond, map, bound),
+                }
+            }
+            rename_block(body, map, bound);
+        }
+        ast::Stmt::LetPattern { value, els, .. } => {
+            rename_expr(value, map, bound);
+            if let Some(els) = els {
+                rename_block(els, map, bound);
+            }
         }
         ast::Stmt::LocalFn(decl) => rename_fn(decl, map),
         ast::Stmt::Break(..) | ast::Stmt::Continue(..) => {}
@@ -1220,13 +1294,18 @@ struct Loader {
     /// the root project's vendor directory and lockfile.
     seen_extra: Vec<std::path::PathBuf>,
     seen_pins: Vec<tools::LockedDep>,
-    /// Versions chosen by dependency-graph resolution (unification
-    /// across direct + transitive requirements), when the caller
-    /// resolved the graph first: name -> (version, local dir).
-    /// The loader must load exactly these, not re-resolve each
-    /// import against only its importer's requirement.
-    preferred: std::collections::HashMap<String, (String, Option<std::path::PathBuf>)>,
+    /// Versions chosen by dependency-graph resolution, when the
+    /// caller resolved the graph first: name -> [(version,
+    /// local dir)]. Several versions of one name appear when
+    /// incompatible majors resolve side by side; the importer's
+    /// declared requirement picks which one it loads.
+    preferred: std::collections::HashMap<String, Vec<(String, Option<std::path::PathBuf>)>>,
     rich_import_counter: usize,
+    /// Contract declarations harvested from plain-imported
+    /// files (closure10 stage 7), seeded into every file
+    /// parse so contract inheritance crosses files.
+    contract_seed: parser::ContractSeed,
+    harvested: std::collections::HashSet<std::path::PathBuf>,
 }
 
 impl Loader {
@@ -1242,6 +1321,8 @@ impl Loader {
             seen_pins: Vec::new(),
             preferred: std::collections::HashMap::new(),
             rich_import_counter: 0,
+            contract_seed: parser::ContractSeed::default(),
+            harvested: std::collections::HashSet::new(),
         }
     }
 
@@ -1265,7 +1346,11 @@ impl Loader {
                     }
                 }
                 for pin in ctx.pins() {
-                    if !self.seen_pins.iter().any(|p| p.name == pin.name) {
+                    if !self
+                        .seen_pins
+                        .iter()
+                        .any(|p| p.name == pin.name && p.version == pin.version)
+                    {
                         self.seen_pins.push(pin);
                     }
                 }
@@ -1287,21 +1372,72 @@ impl Loader {
         importer_dir: &std::path::Path,
     ) -> Result<tools::ResolvedPackage, String> {
         let ctx = self.declared_context(importer_dir)?;
-        if let Some((version, local_dir)) = self.preferred.get(pkg).cloned() {
-            return match local_dir {
-                Some(dir) => tools::resolve_local_package(&dir, pkg),
-                None => tools::resolve_package(pkg, Some(&version), &self.seen_extra.clone()),
+        // Every requirement the importer declares on this
+        // package (normal, optional, host-matching target).
+        let reqs: Vec<String> = match &ctx {
+            Some(ctx) => {
+                let m = &ctx.manifest;
+                let mut reqs: Vec<String> = tools::effective_dependencies(m, None)
+                    .into_iter()
+                    .filter(|(n, _)| n == pkg)
+                    .map(|(_, v)| v)
+                    .collect();
+                for (n, v) in &m.optional_dependencies {
+                    if n == pkg && !reqs.contains(v) {
+                        reqs.push(v.clone());
+                    }
+                }
+                reqs
+            }
+            None => Vec::new(),
+        };
+        let req = reqs.first().cloned();
+        if let Some(candidates) = self.preferred.get(pkg).cloned() {
+            let satisfying: Vec<&(String, Option<std::path::PathBuf>)> = candidates
+                .iter()
+                .filter(|(version, _)| {
+                    reqs.iter().all(|r| {
+                        tools::requirement_dist_tag(r).is_some()
+                            || tools::requirement_matches(r, version)
+                    })
+                })
+                .collect();
+            let picked = match satisfying.len() {
+                1 => Some(satisfying[0].clone()),
+                0 if candidates.len() == 1 => Some(candidates[0].clone()),
+                _ => None,
             };
+            match picked {
+                Some((version, local_dir)) => {
+                    return match local_dir {
+                        Some(dir) => tools::resolve_local_package(&dir, pkg),
+                        None => {
+                            tools::resolve_package(pkg, Some(&version), &self.seen_extra.clone())
+                        }
+                    };
+                }
+                None => {
+                    return Err(format!(
+                        "package `{pkg}` resolves at {} versions ({}) and the importer's                          requirement ({}) does not pick one; declare a version requirement                          for `{pkg}` in yev.toml",
+                        candidates.len(),
+                        candidates
+                            .iter()
+                            .map(|(v, _)| v.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        if reqs.is_empty() {
+                            "none declared".to_string()
+                        } else {
+                            reqs.join(", ")
+                        }
+                    ));
+                }
+            }
         }
         let Some(ctx) = ctx else {
             return tools::resolve_package(pkg, None, &self.seen_extra.clone());
         };
         let manifest = &ctx.manifest;
-        let req = manifest
-            .dependencies
-            .iter()
-            .find(|(n, _)| n == pkg)
-            .map(|(_, v)| v.clone());
         // A published package (yev-package.json present) never
         // honours path dependencies or workspace shadowing: its
         // dependencies resolve from the registry/vendor like the
@@ -1319,35 +1455,89 @@ impl Loader {
                 });
             if let Some(local_dir) = local_dir {
                 let resolved = tools::resolve_local_package(&local_dir, pkg)?;
-                if let Some(req) = &req {
-                    if !tools::requirement_matches(req, &resolved.version) {
-                        return Err(format!(
+                if let Some(req) = reqs
+                    .iter()
+                    .find(|r| !tools::requirement_matches(r, &resolved.version))
+                {
+                    return Err(format!(
                             "local package `{pkg}` {} at {} does not satisfy                              requirement `{req}`",
                             resolved.version,
                             local_dir.display()
                         ));
-                    }
                 }
                 return Ok(resolved);
             }
         }
         let extra = self.seen_extra.clone();
-        if let Some(pin) = self.seen_pins.iter().find(|p| p.name == pkg) {
-            let pin_ok = match &req {
-                // A dist-tag requirement honours the lock pin
-                // recorded from its channel resolution, like
-                // the graph resolver; `yevc update` re-resolves.
-                Some(req) => {
-                    tools::requirement_dist_tag(req).is_some()
-                        || tools::requirement_matches(req, &pin.version)
-                }
-                None => true,
-            };
-            if pin_ok {
-                return tools::resolve_package(pkg, Some(&pin.version), &extra);
-            }
+        // A lock pin satisfying the importer's requirements
+        // wins (a dist-tag requirement honours the pin recorded
+        // from its channel resolution, like the graph resolver;
+        // `yevc update` re-resolves).
+        if let Some(pin) = self.seen_pins.iter().find(|p| {
+            p.name == pkg
+                && reqs.iter().all(|r| {
+                    tools::requirement_dist_tag(r).is_some()
+                        || tools::requirement_matches(r, &p.version)
+                })
+        }) {
+            let version = pin.version.clone();
+            return tools::resolve_package(pkg, Some(&version), &extra);
         }
         tools::resolve_package(pkg, req.as_deref(), &extra)
+    }
+
+    /// Harvest contract declarations from the plain
+    /// (non-rich, non-cfg, relative-path) imports named in
+    /// `toks`, recursively. Files without contract keywords
+    /// are traversed for their own imports but not parsed,
+    /// so a large import graph is not double-parsed whole.
+    /// Errors are ignored here: the real load reports them.
+    fn harvest_contracts(&mut self, importer: &std::path::Path, toks: &[lexer::Token]) {
+        let parent = importer
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let mut i = 0;
+        while i + 2 < toks.len() {
+            let is_plain_import = matches!(toks[i].tok, lexer::Tok::Import)
+                && matches!(&toks[i + 1].tok, lexer::Tok::Str(rel) if !rel.starts_with("pkg:"))
+                && matches!(toks[i + 2].tok, lexer::Tok::Semi);
+            if is_plain_import {
+                if let lexer::Tok::Str(rel) = &toks[i + 1].tok {
+                    if let Ok(canonical) = parent.join(rel).canonicalize() {
+                        self.harvest_contract_file(&canonical);
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn harvest_contract_file(&mut self, canonical: &std::path::Path) {
+        if !self.harvested.insert(canonical.to_path_buf()) {
+            return;
+        }
+        let Ok(src) = std::fs::read_to_string(canonical) else {
+            return;
+        };
+        let Ok(toks) = lexer::lex(&src) else {
+            return;
+        };
+        self.harvest_contracts(canonical, &toks);
+        if !(src.contains("requires")
+            || src.contains("ensures")
+            || src.contains("invariant")
+            || src.contains("extends"))
+        {
+            return;
+        }
+        let mut file_parser = parser::Parser::new(toks);
+        file_parser.set_source_name(&canonical.display().to_string());
+        file_parser.seed_contracts(&self.contract_seed);
+        if file_parser.parse_program().is_ok() {
+            let seed = file_parser.contract_seed();
+            self.contract_seed.merge(seed);
+        }
     }
 
     /// Load one file and, recursively, its imports. `source` overrides
@@ -1390,11 +1580,18 @@ impl Loader {
                 .map(|d| FileDiag::new(display, d))
                 .collect::<Vec<_>>()
         })?;
+        // Contract inheritance across files: harvest the
+        // plain imports' contract declarations before parsing
+        // this file, then seed the parser with them.
+        self.harvest_contracts(canonical, &toks);
         let mut file_parser = parser::Parser::new(toks);
         file_parser.set_source_name(display);
+        file_parser.seed_contracts(&self.contract_seed);
         let prog = file_parser
             .parse_program()
             .map_err(|e| vec![FileDiag::new(display, e)])?;
+        let harvested_seed = file_parser.contract_seed();
+        self.contract_seed.merge(harvested_seed);
         let parent = canonical
             .parent()
             .map(|p| p.to_path_buf())
@@ -1587,17 +1784,14 @@ fn frontend_opts_preferred(
         .unwrap_or_else(|_| absolute_normalized(root));
     let mut loader = Loader::new();
     for pkg in preferred {
-        loader.preferred.insert(
-            pkg.name.clone(),
-            (
-                pkg.version.clone(),
-                if pkg.local {
-                    Some(pkg.dir.clone())
-                } else {
-                    None
-                },
-            ),
-        );
+        loader.preferred.entry(pkg.name.clone()).or_default().push((
+            pkg.version.clone(),
+            if pkg.local {
+                Some(pkg.dir.clone())
+            } else {
+                None
+            },
+        ));
     }
     let mut items = loader.load(path, &canonical, Some(src))?;
     // Omitted default arguments in calls to imported free
@@ -1699,7 +1893,7 @@ fn usage_text() -> String {
          \x20 yevc fmt <file.yev> [--check | -w]\n\
          \x20 yevc lint <file.yev>\n\
          \x20 yevc doc <file.yev>\n\
-         \x20 yevc test <project-dir>\n\
+         \x20 yevc test <project-dir> [--coverage] [--filter <substr>] [--list]\n\
          \x20 yevc publish <project-dir> <registry-dir> [--sign-key <file>]\n\
          \x20 yevc publish <project-dir> https://<registry-host> --sign-key <file>\n\
          \x20 yevc yank <name> <version> <registry-dir|https://<registry-host>>\n\
@@ -1911,7 +2105,7 @@ fn main() -> ExitCode {
             .map(|a| usage_error(&format!("unknown flag `{a}` for `{cmd}`")))
     };
     match cmd {
-        "new" | "lint" | "doc" | "test" | "check" => {
+        "new" | "lint" | "doc" | "check" => {
             if rest.len() != 1 {
                 return usage_error(&format!("`{cmd}` takes exactly one argument"));
             }
@@ -1942,6 +2136,7 @@ fn main() -> ExitCode {
             }
         }
         "fmt" => return cmd_fmt(rest),
+        "test" => return cmd_test(rest),
         "build" => return cmd_build(rest),
         _ => return usage_error(&format!("unknown command `{cmd}`")),
     }
@@ -1949,7 +2144,6 @@ fn main() -> ExitCode {
         "new" => cmd_new(&rest[0]),
         "lint" => cmd_lint(&rest[0]),
         "doc" => cmd_doc(&rest[0]),
-        "test" => cmd_test(&rest[0]),
         "add" => cmd_add(&rest[0], &rest[1], rest.get(2).map(|s| s.as_str())),
         _ => {
             // check / emit-*
@@ -2782,15 +2976,25 @@ fn build_one_project(
         }
     };
     for pkg in &front.packages {
-        match resolved.iter().find(|p| p.name == pkg.name) {
-            Some(existing) if existing.version != pkg.version => {
+        match resolved
+            .iter()
+            .find(|p| p.name == pkg.name && p.version == pkg.version)
+        {
+            Some(_) => {}
+            None if resolved.iter().any(|p| p.name == pkg.name) => {
+                let versions: Vec<&str> = resolved
+                    .iter()
+                    .filter(|p| p.name == pkg.name)
+                    .map(|p| p.version.as_str())
+                    .collect();
                 eprintln!(
-                    "yevc: conflicting versions of `{}`: {} and {}",
-                    pkg.name, existing.version, pkg.version
+                    "yevc: conflicting versions of `{}`: graph resolved {} but the loader pulled {}",
+                    pkg.name,
+                    versions.join(", "),
+                    pkg.version
                 );
                 return ExitCode::from(1);
             }
-            Some(_) => {}
             None => {
                 // Imported but not declared in any manifest of the
                 // graph: it resolved as "latest", which the lock
@@ -4160,21 +4364,365 @@ fn fresh_temp_dir(tag: &str) -> Option<std::path::PathBuf> {
     None
 }
 
-fn cmd_test(dir: &str) -> ExitCode {
+/// One discovered unit test: a zero-argument `fn test_*() -> Bool`
+/// in a `src/` or `tests/` file (closure10 stage 7).
+struct UnitTestFile {
+    path: std::path::PathBuf,
+    tests: Vec<String>,
+}
+
+/// Parse one file (no imports) and list its unit-test functions:
+/// top-level, non-async, zero parameters, `-> Bool`, name
+/// starting `test_`. A file that does not parse discovers none;
+/// the build step reports the real error.
+fn discover_unit_tests(path: &std::path::Path) -> Vec<String> {
+    let Ok(src) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(toks) = lexer::lex(&src) else {
+        return Vec::new();
+    };
+    let Ok(prog) = parser::Parser::new(toks).parse_program() else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for item in &prog.items {
+        if let ast::Item::Fn(f) = item {
+            if f.name.starts_with("test_")
+                && f.name.len() > 5
+                && !f.is_async
+                && f.type_params.is_empty()
+                && f.params.is_empty()
+                && matches!(&f.ret, ast::TypeExpr::Named(n, _) if n == "Bool")
+            {
+                names.push(f.name.clone());
+            }
+        }
+    }
+    names
+}
+
+/// Build `entry` (a source file on disk) to `output`, optionally
+/// with line-coverage instrumentation of the root file's free
+/// functions. Returns the coverable (file_idx, line) set and the
+/// root file's display path when coverage is on.
+fn build_test_binary(
+    entry: &std::path::Path,
+    output: &std::path::Path,
+    coverage: bool,
+    exclude_fn_after_line: Option<usize>,
+) -> Result<Option<(std::collections::HashSet<(usize, usize)>, Vec<String>)>, ExitCode> {
+    let path = entry.to_string_lossy().to_string();
+    let src = read_source(&path)?;
+    let mut front = frontend(&path, &src).map_err(|errors| {
+        print_errors(&errors);
+        ExitCode::from(1)
+    })?;
+    if !coverage {
+        let module = yir::lower(&front.prog, &mut front.checker);
+        if let Err(e) = module.verify() {
+            eprintln!("yevc: internal error: invalid YIR: {e}");
+            return Err(ExitCode::from(2));
+        }
+        let code = build(&module, &output.to_string_lossy(), false, true);
+        return if code == ExitCode::SUCCESS {
+            Ok(None)
+        } else {
+            Err(code)
+        };
+    }
+    let instrumented = debugger::instrument(
+        &front.prog,
+        debugger::Mode::Coverage,
+        true,
+        LINE_OFFSET,
+        None,
+    );
+    let coverable: std::collections::HashSet<(usize, usize)> = instrumented
+        .lines
+        .iter()
+        .filter(|(_, fname, line)| {
+            !(fname == "main"
+                && exclude_fn_after_line
+                    .map(|limit| *line > limit)
+                    .unwrap_or(false))
+        })
+        .map(|(file_idx, _, line)| (*file_idx, *line))
+        .collect();
+    let mut checker = checker::Checker::new();
+    let errors = checker.check_program(&instrumented.prog);
+    if !errors.is_empty() {
+        eprintln!("yevc: coverage instrumentation does not check for {path}:");
+        for mut diag in errors {
+            let (file, line) = front.file_for_line(diag.span.line);
+            diag.span.line = line.max(1);
+            eprintln!("{}", diag.render(&file));
+        }
+        return Err(ExitCode::from(1));
+    }
+    let module = yir::lower(&instrumented.prog, &mut checker);
+    if let Err(e) = module.verify() {
+        eprintln!("yevc: internal error: invalid YIR: {e}");
+        return Err(ExitCode::from(2));
+    }
+    let code = build(&module, &output.to_string_lossy(), false, true);
+    if code != ExitCode::SUCCESS {
+        return Err(code);
+    }
+    Ok(Some((coverable, front.files.clone())))
+}
+
+/// Run a test binary with a timeout, stdout/stderr to files.
+/// Returns (exit success, timed out).
+fn run_test_binary(
+    bin: &std::path::Path,
+    args: &[String],
+    stdout_path: &std::path::Path,
+    stderr_path: &std::path::Path,
+    timeout_ms: u64,
+) -> Result<(bool, bool), String> {
+    let stdout_file = std::fs::File::create(stdout_path).map_err(|e| e.to_string())?;
+    let stderr_file = std::fs::File::create(stderr_path).map_err(|e| e.to_string())?;
+    let mut child = std::process::Command::new(bin)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(stdout_file)
+        .stderr(stderr_file)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok((status.success(), false)),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok((false, true));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+/// Split coverage markers out of captured stdout: returns the
+/// program's own output and the covered (file_idx, line) set.
+fn split_coverage(stdout: &str) -> (String, std::collections::HashSet<(usize, usize)>) {
+    let mut kept = String::new();
+    let mut covered = std::collections::HashSet::new();
+    for line in stdout.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\n', '\r']);
+        if let Some(rest) = trimmed.strip_prefix(debugger::COV_MARKER) {
+            let parts: Vec<&str> = rest.split('\t').collect();
+            // "\tline\t<fn>\t<line>\t<file_idx>"
+            if parts.len() == 5 {
+                if let (Ok(l), Ok(f)) = (parts[3].parse::<usize>(), parts[4].parse::<usize>()) {
+                    covered.insert((f, l));
+                }
+            }
+            continue;
+        }
+        kept.push_str(line);
+    }
+    (kept, covered)
+}
+
+/// Rename a top-level `fn main` in `src` so a generated harness
+/// `main` can be appended (unit-test files may also be programs).
+/// Token-precise: only a `fn` at brace depth 0 followed by the
+/// identifier `main`.
+fn rename_top_level_main(src: &str) -> String {
+    let Ok(toks) = lexer::lex(src) else {
+        return src.to_string();
+    };
+    let mut depth: i64 = 0;
+    for (i, tok) in toks.iter().enumerate() {
+        match &tok.tok {
+            lexer::Tok::LBrace => depth += 1,
+            lexer::Tok::RBrace => depth -= 1,
+            lexer::Tok::Fn if depth == 0 => {
+                if let Some(next) = toks.get(i + 1) {
+                    if matches!(&next.tok, lexer::Tok::Ident(n) if n == "main") {
+                        // Byte offset of (line, col): col is 1-based chars.
+                        let mut offset = 0usize;
+                        for (ln, line) in src.split_inclusive('\n').enumerate() {
+                            if ln + 1 == next.span.line {
+                                let col_bytes: usize = line
+                                    .chars()
+                                    .take(next.span.col - 1)
+                                    .map(|c| c.len_utf8())
+                                    .sum();
+                                offset += col_bytes;
+                                break;
+                            }
+                            offset += line.len();
+                        }
+                        if src[offset..].starts_with("main") {
+                            let mut out = src.to_string();
+                            out.replace_range(offset..offset + 4, "__yevc_test_main");
+                            return out;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    src.to_string()
+}
+
+/// `yevc test <project-dir> [--coverage] [--filter <substr>]
+/// [--list]` (closure10 stage 7).
+///
+/// Two kinds of tests, discovered automatically:
+/// - program tests: `tests/**/*.yev` with a sibling `.expected`
+///   file; the program's stdout must match it exactly
+///   (historical behavior, unchanged).
+/// - unit tests: zero-argument `fn test_*() -> Bool` in
+///   `src/**/*.yev` or in a `tests/**/*.yev` file without a
+///   `.expected`. Each runs in its own process (the file is
+///   built once with a generated harness `main`; a file's own
+///   `main` is renamed out of the way). Returning `false`, or
+///   panicking, fails that one test.
+///
+/// `--list` prints every discovered test and runs nothing.
+/// `--filter <substr>` runs only tests whose `path` or
+/// `path::test_name` contains the substring. `--coverage`
+/// instruments the root file of each test binary (free
+/// functions, statement lines) and reports covered/coverable
+/// lines per file plus the uncovered line numbers; imported
+/// files, methods, generic/async functions and tail
+/// expressions are not counted.
+fn cmd_test(args: &[String]) -> ExitCode {
+    let mut dir: Option<&str> = None;
+    let mut coverage = false;
+    let mut list_only = false;
+    let mut filter: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--coverage" => coverage = true,
+            "--list" => list_only = true,
+            "--filter" => {
+                i += 1;
+                let Some(value) = args.get(i) else {
+                    return usage_error("`test --filter` takes a substring argument");
+                };
+                filter = Some(value.clone());
+            }
+            flag if flag.starts_with('-') => {
+                return usage_error(&format!("unknown flag `{flag}` for `test`"));
+            }
+            positional => {
+                if dir.is_some() {
+                    return usage_error("`test` takes exactly one project directory");
+                }
+                dir = Some(positional);
+            }
+        }
+        i += 1;
+    }
+    let Some(dir) = dir else {
+        return usage_error("`test` takes exactly one project directory");
+    };
     let dirp = std::path::Path::new(dir);
-    let tests = dirp.join("tests");
-    if !tests.is_dir() {
-        eprintln!(
-            "yevc: cannot read tests/: {} does not exist",
-            tests.display()
-        );
+    if !dirp.is_dir() {
+        eprintln!("yevc: cannot read project directory {}", dirp.display());
         return ExitCode::from(2);
     }
-    let mut entries = Vec::new();
-    collect_tests(&tests, &mut entries);
-    entries.sort();
-    if entries.is_empty() {
-        eprintln!("yevc: no tests found under {}", tests.display());
+    let mut test_files = Vec::new();
+    collect_tests(&dirp.join("tests"), &mut test_files);
+    test_files.sort();
+    let mut src_files = Vec::new();
+    collect_tests(&dirp.join("src"), &mut src_files);
+    src_files.sort();
+
+    // Classify: program tests (tests/ + .expected), unit-test
+    // files (test_* fns in src/, or tests/ without .expected),
+    // and tests/ files with neither (historical FAIL).
+    let mut program_tests: Vec<std::path::PathBuf> = Vec::new();
+    let mut missing_expected: Vec<std::path::PathBuf> = Vec::new();
+    let mut unit_files: Vec<UnitTestFile> = Vec::new();
+    for path in &test_files {
+        if path.with_extension("expected").is_file() {
+            program_tests.push(path.clone());
+        } else {
+            let tests = discover_unit_tests(path);
+            if tests.is_empty() {
+                missing_expected.push(path.clone());
+            } else {
+                unit_files.push(UnitTestFile {
+                    path: path.clone(),
+                    tests,
+                });
+            }
+        }
+    }
+    for path in &src_files {
+        let tests = discover_unit_tests(path);
+        if !tests.is_empty() {
+            unit_files.push(UnitTestFile {
+                path: path.clone(),
+                tests,
+            });
+        }
+    }
+    let matches_filter = |label: &str| match &filter {
+        None => true,
+        Some(f) => label.contains(f.as_str()),
+    };
+    if list_only {
+        let mut count = 0usize;
+        for path in &program_tests {
+            let label = path.display().to_string();
+            if matches_filter(&label) {
+                println!("{label}");
+                count += 1;
+            }
+        }
+        for unit in &unit_files {
+            for name in &unit.tests {
+                let label = format!("{}::{name}", unit.path.display());
+                if matches_filter(&label) {
+                    println!("{label}");
+                    count += 1;
+                }
+            }
+        }
+        for path in &missing_expected {
+            let label = path.display().to_string();
+            if matches_filter(&label) {
+                println!("{label} (missing .expected, no test_* functions)");
+                count += 1;
+            }
+        }
+        println!("{count} tests discovered");
+        return ExitCode::SUCCESS;
+    }
+    let total_planned = program_tests
+        .iter()
+        .filter(|p| matches_filter(&p.display().to_string()))
+        .count()
+        + unit_files
+            .iter()
+            .flat_map(|u| {
+                u.tests
+                    .iter()
+                    .map(move |n| format!("{}::{n}", u.path.display()))
+            })
+            .filter(|label| matches_filter(label))
+            .count()
+        + missing_expected
+            .iter()
+            .filter(|p| matches_filter(&p.display().to_string()))
+            .count();
+    if total_planned == 0 {
+        eprintln!(
+            "yevc: no tests found under {} (tests/**/*.yev with .expected, or fn test_*() -> Bool in src/ or tests/)",
+            dirp.display()
+        );
         println!("0/0 tests passed");
         return ExitCode::from(1);
     }
@@ -4188,60 +4736,57 @@ fn cmd_test(dir: &str) -> ExitCode {
         return ExitCode::from(2);
     };
     let mut passed = 0usize;
-    for (idx, test) in entries.iter().enumerate() {
-        let bin = tmp_dir.join(format!("test-{idx}"));
-        let code = build_entry(test, &bin);
-        if code != ExitCode::SUCCESS {
-            println!("FAIL {} (build)", test.display());
+    let mut ran = 0usize;
+    // Coverage aggregates per display path.
+    let mut cov_coverable: std::collections::HashMap<String, std::collections::HashSet<usize>> =
+        std::collections::HashMap::new();
+    let mut cov_covered: std::collections::HashMap<String, std::collections::HashSet<usize>> =
+        std::collections::HashMap::new();
+    let mut record_coverage =
+        |info: &Option<(std::collections::HashSet<(usize, usize)>, Vec<String>)>,
+         covered: &std::collections::HashSet<(usize, usize)>| {
+            if let Some((coverable, files)) = info {
+                for (file_idx, line) in coverable {
+                    if let Some(path) = files.get(*file_idx) {
+                        cov_coverable.entry(path.clone()).or_default().insert(*line);
+                    }
+                }
+                for (file_idx, line) in covered {
+                    if coverable.contains(&(*file_idx, *line)) {
+                        if let Some(path) = files.get(*file_idx) {
+                            cov_covered.entry(path.clone()).or_default().insert(*line);
+                        }
+                    }
+                }
+            }
+        };
+
+    // Program tests.
+    for (idx, test) in program_tests.iter().enumerate() {
+        if !matches_filter(&test.display().to_string()) {
             continue;
         }
-        let expected_path = test.with_extension("expected");
-        let expected = match std::fs::read_to_string(&expected_path) {
-            Ok(e) => e,
+        ran += 1;
+        let bin = tmp_dir.join(format!("test-{idx}"));
+        let cov_info = match build_test_binary(test, &bin, coverage, None) {
+            Ok(info) => info,
             Err(_) => {
-                println!(
-                    "FAIL {} (missing .expected file: {})",
-                    test.display(),
-                    expected_path.display()
-                );
+                println!("FAIL {} (build)", test.display());
                 continue;
             }
         };
-        // Run with a timeout; stdout/stderr go to files so a chatty
-        // or hung test cannot deadlock on a full pipe.
+        let expected_path = test.with_extension("expected");
+        let expected = std::fs::read_to_string(&expected_path).unwrap_or_default();
         let stdout_path = tmp_dir.join(format!("test-{idx}.out"));
         let stderr_path = tmp_dir.join(format!("test-{idx}.err"));
-        let run = (|| -> Result<(bool, bool), String> {
-            let stdout_file = std::fs::File::create(&stdout_path).map_err(|e| e.to_string())?;
-            let stderr_file = std::fs::File::create(&stderr_path).map_err(|e| e.to_string())?;
-            let mut child = std::process::Command::new(&bin)
-                .stdin(std::process::Stdio::null())
-                .stdout(stdout_file)
-                .stderr(stderr_file)
-                .spawn()
-                .map_err(|e| e.to_string())?;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => return Ok((status.success(), false)),
-                    Ok(None) => {
-                        if std::time::Instant::now() >= deadline {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            return Ok((false, true));
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                    }
-                    Err(e) => return Err(e.to_string()),
-                }
-            }
-        })();
-        match run {
+        match run_test_binary(&bin, &[], &stdout_path, &stderr_path, timeout_ms) {
             Ok((_, true)) => {
                 println!("FAIL {} (timeout after {timeout_ms} ms)", test.display());
             }
             Ok((success, false)) => {
-                let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+                let raw = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+                let (stdout, covered) = split_coverage(&raw);
+                record_coverage(&cov_info, &covered);
                 if success && stdout == expected {
                     passed += 1;
                     println!("PASS {}", test.display());
@@ -4261,9 +4806,175 @@ fn cmd_test(dir: &str) -> ExitCode {
             Err(e) => println!("FAIL {} ({e})", test.display()),
         }
     }
+    for path in &missing_expected {
+        if !matches_filter(&path.display().to_string()) {
+            continue;
+        }
+        ran += 1;
+        println!(
+            "FAIL {} (missing .expected file: {}, and no test_* functions discovered)",
+            path.display(),
+            path.with_extension("expected").display()
+        );
+    }
+
+    // Unit tests: one harness binary per file, one process per
+    // test function.
+    for (idx, unit) in unit_files.iter().enumerate() {
+        let selected: Vec<&String> = unit
+            .tests
+            .iter()
+            .filter(|name| matches_filter(&format!("{}::{name}", unit.path.display())))
+            .collect();
+        if selected.is_empty() {
+            continue;
+        }
+        let src = match std::fs::read_to_string(&unit.path) {
+            Ok(s) => s,
+            Err(e) => {
+                for name in &selected {
+                    ran += 1;
+                    println!("FAIL {}::{name} (read: {e})", unit.path.display());
+                }
+                continue;
+            }
+        };
+        let orig_lines = src.lines().count();
+        let mut harness = rename_top_level_main(&src);
+        if !harness.ends_with('\n') {
+            harness.push('\n');
+        }
+        harness.push_str(
+            "\nfn main() -> Int {\n    let only = if arg_count() > 1 { arg(1) } else { \"\" };\n    var failures: Int = 0;\n    var ran: Int = 0;\n",
+        );
+        for name in &unit.tests {
+            harness.push_str(&format!(
+                "    if &only == &\"\" || &only == &\"{name}\" {{\n        ran = ran + 1;\n        if {name}() {{\n            println(\"ok {name}\");\n        }} else {{\n            println(\"not ok {name}\");\n            failures = failures + 1;\n        }}\n    }}\n"
+            ));
+        }
+        harness.push_str(
+            "    if ran == 0 {\n        println(\"no such test\");\n        return 2;\n    }\n    if failures > 0 {\n        return 1;\n    }\n    return 0;\n}\n",
+        );
+        // The harness lives beside the source file so its
+        // relative imports resolve exactly as the file's do.
+        let harness_path = unit
+            .path
+            .with_file_name(format!(".yevc-test-{}-{idx}.yev", std::process::id()));
+        if let Err(e) = std::fs::write(&harness_path, &harness) {
+            for name in &selected {
+                ran += 1;
+                println!("FAIL {}::{name} (harness write: {e})", unit.path.display());
+            }
+            continue;
+        }
+        let bin = tmp_dir.join(format!("unit-{idx}"));
+        let cov_info = build_test_binary(&harness_path, &bin, coverage, Some(orig_lines));
+        let _ = std::fs::remove_file(&harness_path);
+        let cov_info = match cov_info {
+            Ok(info) => {
+                // Coverage lines belong to the source file, not
+                // the generated harness beside it.
+                info.map(|(coverable, mut files)| {
+                    if let Some(root) = files.first_mut() {
+                        *root = unit.path.display().to_string();
+                    }
+                    (coverable, files)
+                })
+            }
+            Err(_) => {
+                for name in &selected {
+                    ran += 1;
+                    println!("FAIL {}::{name} (build)", unit.path.display());
+                }
+                continue;
+            }
+        };
+        for (tidx, name) in selected.iter().enumerate() {
+            ran += 1;
+            let stdout_path = tmp_dir.join(format!("unit-{idx}-{tidx}.out"));
+            let stderr_path = tmp_dir.join(format!("unit-{idx}-{tidx}.err"));
+            match run_test_binary(
+                &bin,
+                &[name.to_string()],
+                &stdout_path,
+                &stderr_path,
+                timeout_ms,
+            ) {
+                Ok((_, true)) => {
+                    println!(
+                        "FAIL {}::{name} (timeout after {timeout_ms} ms)",
+                        unit.path.display()
+                    );
+                }
+                Ok((success, false)) => {
+                    let raw = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+                    let (stdout, covered) = split_coverage(&raw);
+                    record_coverage(&cov_info, &covered);
+                    if success && stdout.contains(&format!("ok {name}")) {
+                        passed += 1;
+                        println!("PASS {}::{name}", unit.path.display());
+                    } else {
+                        let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+                        println!(
+                            "FAIL {}::{name} (exit ok: {success}, stdout {stdout:?}{})",
+                            unit.path.display(),
+                            if stderr.is_empty() {
+                                String::new()
+                            } else {
+                                format!(", stderr {stderr:?}")
+                            }
+                        );
+                    }
+                }
+                Err(e) => println!("FAIL {}::{name} ({e})", unit.path.display()),
+            }
+        }
+    }
     let _ = std::fs::remove_dir_all(&tmp_dir);
-    println!("{passed}/{} tests passed", entries.len());
-    if passed == entries.len() {
+    println!("{passed}/{ran} tests passed");
+    if coverage {
+        let mut paths: Vec<&String> = cov_coverable.keys().collect();
+        paths.sort();
+        let mut total_coverable = 0usize;
+        let mut total_covered = 0usize;
+        for path in &paths {
+            let coverable = &cov_coverable[*path];
+            let covered = cov_covered.get(*path).cloned().unwrap_or_default();
+            let hit = coverable.intersection(&covered).count();
+            total_coverable += coverable.len();
+            total_covered += hit;
+            let pct = if coverable.is_empty() {
+                100.0
+            } else {
+                hit as f64 * 100.0 / coverable.len() as f64
+            };
+            let mut uncovered: Vec<usize> = coverable.difference(&covered).cloned().collect();
+            uncovered.sort_unstable();
+            println!(
+                "coverage {path}: {hit}/{} lines ({pct:.1}%){}",
+                coverable.len(),
+                if uncovered.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " uncovered: {}",
+                        uncovered
+                            .iter()
+                            .map(|l| l.to_string())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    )
+                }
+            );
+        }
+        let pct = if total_coverable == 0 {
+            100.0
+        } else {
+            total_covered as f64 * 100.0 / total_coverable as f64
+        };
+        println!("coverage: {total_covered}/{total_coverable} lines ({pct:.1}%)");
+    }
+    if passed == ran && ran > 0 {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
