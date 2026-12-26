@@ -4062,10 +4062,105 @@ fn audio_round_float(x: Float) -> Int {
     return 0 - toInt(0.0 - x + 0.5);
 }
 
+// ---- closure batch 14 stage 3: FLAC apodization
+// search ----
+//
+// Batch 11 named "no apodization search ... like
+// libFLAC -8..-12". The search encoder below plans
+// every subframe under each of these analysis windows
+// (the Hann window of the plain LPC encoder first, so
+// the result is never larger in estimated bits) and
+// keeps the smallest plan, exactly as it already
+// searches predictor order, Rice partitioning and
+// stereo decorrelation. It is opt-in because it costs
+// roughly one LPC analysis per window, like a high
+// libFLAC compression level; audio_flac_encode_lpc is
+// unchanged. No claim of byte-size parity with any
+// particular libFLAC level is made: block size, order
+// set and precision search still differ.
+
+fn audio_flac_apodization_windows() -> List<String> {
+    var names: List<String> = [
+        "hann", "hamming", "blackman",
+        "blackman_harris_4term", "bartlett", "welch",
+        "tukey", "rectangular", "flattop", "gaussian"];
+    return names;
+}
+
+// Symmetric analysis window value at i of n, by kind
+// (index into audio_flac_apodization_windows).
+fn audio_flac_apodization_window(kind: Int, i: Int,
+                                 n: Int) -> Float {
+    if n <= 1 || kind == 7 {
+        return 1.0;
+    }
+    let theta = 6.283185307179586 * toFloat(i)
+        / toFloat(n - 1);
+    let mid = toFloat(n - 1) / 2.0;
+    if kind == 1 {
+        return 0.54 - 0.46 * audio_cos(theta);
+    }
+    if kind == 2 {
+        return 0.42 - 0.5 * audio_cos(theta)
+            + 0.08 * audio_cos(2.0 * theta);
+    }
+    if kind == 3 {
+        return 0.35875 - 0.48829 * audio_cos(theta)
+            + 0.14128 * audio_cos(2.0 * theta)
+            - 0.01168 * audio_cos(3.0 * theta);
+    }
+    if kind == 4 {
+        var d = (toFloat(i) - mid) / mid;
+        if d < 0.0 {
+            d = 0.0 - d;
+        }
+        return 1.0 - d;
+    }
+    if kind == 5 {
+        let d = (toFloat(i) - mid)
+            / (toFloat(n + 1) / 2.0);
+        return 1.0 - d * d;
+    }
+    if kind == 6 {
+        // Tukey, alpha = 0.5: cosine taper over the
+        // first and last quarters, flat between.
+        let taper = toFloat(n - 1) / 4.0;
+        if toFloat(i) < taper {
+            return 0.5 * (1.0 + audio_cos(
+                3.141592653589793
+                    * (toFloat(i) / taper - 1.0)));
+        }
+        if toFloat(i) > toFloat(n - 1) - taper {
+            return 0.5 * (1.0 + audio_cos(
+                3.141592653589793
+                    * ((toFloat(n - 1) - toFloat(i))
+                        / taper - 1.0)));
+        }
+        return 1.0;
+    }
+    if kind == 8 {
+        return 0.21557895
+            - 0.41663158 * audio_cos(theta)
+            + 0.277263158 * audio_cos(2.0 * theta)
+            - 0.083578947 * audio_cos(3.0 * theta)
+            + 0.006947368 * audio_cos(4.0 * theta);
+    }
+    if kind == 9 {
+        let d = (toFloat(i) - mid) / (0.4 * mid);
+        return audio_exp(0.0 - 0.5 * d * d);
+    }
+    // Kind 0 (and any unknown kind): Hann, the plain
+    // LPC encoder's window.
+    return 0.5 - 0.5 * audio_cos(theta);
+}
+
 // Plan the smallest subframe for one channel block at
 // `bps` bits/sample (17 for a decorrelation side channel).
-fn audio_flac_plan_subframe(samples: &List<Int>,
-                            bps: Int) -> AudioFlacPlan {
+// With `search`, every apodization window is planned;
+// without it, only Hann (the batch-11 behaviour).
+fn audio_flac_plan_subframe_windows(
+        samples: &List<Int>, bps: Int,
+        search: Bool) -> AudioFlacPlan {
     let n = samples.len();
     var best = AudioFlacPlan {
         kind: 1, order: 0, wasted: 0, precision: 0,
@@ -4133,22 +4228,28 @@ fn audio_flac_plan_subframe(samples: &List<Int>,
         }
         order = order + 1;
     }
-    // LPC: Hann-windowed autocorrelation, Levinson-Durbin
+    // LPC: windowed autocorrelation, Levinson-Durbin
     // giving every order 1..max_order incrementally.
+    // Batch 14: with `search`, repeat the analysis
+    // under every apodization window and keep the
+    // smallest plan overall (Hann first).
     var max_order = 32;
     if max_order >= n {
         max_order = n - 1;
     }
+    var window_count = 1;
+    if search {
+        window_count = audio_flac_apodization_windows()
+            .len();
+    }
+    var window_kind = 0;
+    while window_kind < window_count {
     if max_order >= 1 {
         var windowed: List<Float> = [];
         i = 0;
         while i < n {
-            var w = 1.0;
-            if n > 1 {
-                w = 0.5 - 0.5 * audio_cos(
-                    6.283185307179586 * toFloat(i)
-                    / toFloat(n - 1));
-            }
+            let w = audio_flac_apodization_window(
+                window_kind, i, n);
             windowed.push(toFloat(eff[i]) * w);
             i = i + 1;
         }
@@ -4295,7 +4396,15 @@ fn audio_flac_plan_subframe(samples: &List<Int>,
             }
         }
     }
+    window_kind = window_kind + 1;
+    }
     return best;
+}
+
+fn audio_flac_plan_subframe(samples: &List<Int>,
+                            bps: Int) -> AudioFlacPlan {
+    return audio_flac_plan_subframe_windows(
+        samples, bps, false);
 }
 
 fn audio_flac_write_plan(bw: &mut AudioBitWriter,
@@ -4360,7 +4469,9 @@ fn audio_flac_write_plan(bw: &mut AudioBitWriter,
 
 // Encode to [STREAMINFO block, frame, frame, ...] so
 // both the native and Ogg wrappers share one encoder.
-fn audio_flac_encode_parts(buf: &AudioBuffer)
+// `search` selects the batch-14 apodization search.
+fn audio_flac_encode_parts_mode(buf: &AudioBuffer,
+                                search: Bool)
         -> List<String> {
     var parts: List<String> = [];
     if !audio_is_valid(buf) || buf.channels > 8
@@ -4437,8 +4548,10 @@ fn audio_flac_encode_parts(buf: &AudioBuffer)
                     }
                     i = i + 1;
                 }
-                let p0 = audio_flac_plan_subframe(&s0, b0);
-                let p1 = audio_flac_plan_subframe(&s1, b1);
+                let p0 = audio_flac_plan_subframe_windows(
+                    &s0, b0, search);
+                let p1 = audio_flac_plan_subframe_windows(
+                    &s1, b1, search);
                 if p0.bits + p1.bits < best_bits {
                     best_bits = p0.bits + p1.bits;
                     assignment = cand;
@@ -4453,8 +4566,9 @@ fn audio_flac_encode_parts(buf: &AudioBuffer)
             while ch < buf.channels {
                 plan_samples.push(channels_data[ch]);
                 plan_bps.push(16);
-                plans.push(audio_flac_plan_subframe(
-                    &channels_data[ch], 16));
+                plans.push(
+                    audio_flac_plan_subframe_windows(
+                        &channels_data[ch], 16, search));
                 ch = ch + 1;
             }
         }
@@ -4527,11 +4641,20 @@ fn audio_flac_encode_parts(buf: &AudioBuffer)
     return parts;
 }
 
+fn audio_flac_encode_parts(buf: &AudioBuffer)
+        -> List<String> {
+    return audio_flac_encode_parts_mode(buf, false);
+}
+
 // Native FLAC with LPC analysis, stereo decorrelation
 // search, partitioned Rice, wasted bits and a real
 // STREAMINFO MD5. Invalid buffers encode as "".
-fn audio_flac_encode_lpc(buf: &AudioBuffer) -> String {
-    let parts = audio_flac_encode_parts(buf);
+// With `search`, the batch-14 apodization search runs
+// (never larger, usually slower).
+fn audio_flac_encode_lpc_mode(buf: &AudioBuffer,
+                              search: Bool) -> String {
+    let parts = audio_flac_encode_parts_mode(
+        buf, search);
     if parts.len() == 0 {
         return "";
     }
@@ -4542,6 +4665,18 @@ fn audio_flac_encode_lpc(buf: &AudioBuffer) -> String {
         i = i + 1;
     }
     return audio_join_pieces(pieces);
+}
+
+fn audio_flac_encode_lpc(buf: &AudioBuffer) -> String {
+    return audio_flac_encode_lpc_mode(buf, false);
+}
+
+// Native FLAC with the apodization search (batch 14):
+// every subframe is planned under all ten analysis
+// windows and the smallest plan wins.
+fn audio_flac_encode_lpc_apodization(
+        buf: &AudioBuffer) -> String {
+    return audio_flac_encode_lpc_mode(buf, true);
 }
 
 // The 16 STREAMINFO MD5 bytes, or [] when absent.
@@ -4725,8 +4860,10 @@ fn audio_ogg_page(packet: &String, header_type: Int,
 // last-block flag clear as in the mapping spec), then
 // one frame packet per page with granule positions in
 // samples. Invalid buffers encode as "".
-fn audio_flac_encode_ogg(buf: &AudioBuffer) -> String {
-    let parts = audio_flac_encode_parts(buf);
+fn audio_flac_encode_ogg_mode(buf: &AudioBuffer,
+                              search: Bool) -> String {
+    let parts = audio_flac_encode_parts_mode(
+        buf, search);
     if parts.len() == 0 {
         return "";
     }
@@ -4774,6 +4911,16 @@ fn audio_flac_encode_ogg(buf: &AudioBuffer) -> String {
         i = i + 1;
     }
     return audio_join_pieces(pieces);
+}
+
+fn audio_flac_encode_ogg(buf: &AudioBuffer) -> String {
+    return audio_flac_encode_ogg_mode(buf, false);
+}
+
+// Ogg-FLAC with the apodization search (batch 14).
+fn audio_flac_encode_ogg_apodization(
+        buf: &AudioBuffer) -> String {
+    return audio_flac_encode_ogg_mode(buf, true);
 }
 
 // Ogg-FLAC decode. Verifies page CRCs and a single

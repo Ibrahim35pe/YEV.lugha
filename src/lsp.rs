@@ -1317,7 +1317,8 @@ pub fn run() -> std::process::ExitCode {
                 let uri = param_uri(&params);
                 let (line, character) = param_position(&params);
                 let source = docs.get(&uri).map(|d| d.text.clone()).unwrap_or_default();
-                let items = completion_items(&source, &uri, line, character);
+                let texts = doc_texts(&docs);
+                let items = completion_items(&source, &uri, &texts, line, character);
                 send_result(
                     &mut out,
                     &id,
@@ -1761,10 +1762,11 @@ pub fn run() -> std::process::ExitCode {
                             .unwrap_or(usize::MAX),
                     )
                 });
+                let texts = doc_texts(&docs);
                 send_result(
                     &mut out,
                     &id,
-                    &format!("[{}]", inlay_hints(&source, range).join(",")),
+                    &format!("[{}]", inlay_hints(&source, &uri, &texts, range).join(",")),
                 );
             }
             "textDocument/codeAction" => {
@@ -1833,7 +1835,8 @@ pub fn run() -> std::process::ExitCode {
                 let id = id.unwrap_or(Json::Num("1".into()));
                 let uri = param_uri(&params);
                 let source = docs.get(&uri).map(|d| d.text.clone()).unwrap_or_default();
-                send_result(&mut out, &id, &code_lenses(&source, &uri));
+                let texts = doc_texts(&docs);
+                send_result(&mut out, &id, &code_lenses(&source, &uri, &texts));
             }
             "textDocument/onTypeFormatting" => {
                 let id = id.unwrap_or(Json::Num("1".into()));
@@ -2662,7 +2665,11 @@ fn cross_file_occurrences(
             {
                 Vec::new()
             } else {
-                attributed_member_occurrences_ex(
+                // Cross-file inference (batch 14): a
+                // receiver bound from an imported
+                // function attributes in the importer.
+                let inference = decls_with_imports(text, file_uri, docs);
+                attributed_member_occurrences_ex_in(
                     text,
                     name,
                     member_container,
@@ -2673,6 +2680,7 @@ fn cross_file_occurrences(
                     },
                     false,
                     include_declaration,
+                    &inference,
                 )
             }
         } else if is_member {
@@ -2859,13 +2867,14 @@ fn attributed_member_occurrences(
         .count()
         == 1;
     let _ = locals;
-    attributed_member_occurrences_ex(
+    attributed_member_occurrences_ex_in(
         source,
         &decl.name,
         decl.container.as_deref(),
         Some(decl.name_span),
         unique,
         include_declaration,
+        decls,
     )
 }
 
@@ -2885,9 +2894,35 @@ fn attributed_member_occurrences_ex(
     unique_fallback: bool,
     include_declaration: bool,
 ) -> Vec<(Pos, Pos)> {
+    attributed_member_occurrences_ex_in(
+        source,
+        name,
+        container,
+        decl_span,
+        unique_fallback,
+        include_declaration,
+        &all_decls(source),
+    )
+}
+
+/// As above, with receiver types inferred against
+/// `inference` declarations (batch 14: imported
+/// declarations included, so a receiver bound from an
+/// imported function attributes correctly in an
+/// importer).
+#[allow(clippy::too_many_arguments)]
+fn attributed_member_occurrences_ex_in(
+    source: &str,
+    name: &str,
+    container: Option<&str>,
+    decl_span: Option<Span>,
+    unique_fallback: bool,
+    include_declaration: bool,
+    inference: &[DeclInfo],
+) -> Vec<(Pos, Pos)> {
     let toks = tokens_of(source);
-    let decls = all_decls(source);
-    let locals = collect_locals(source);
+    let decls = inference.to_vec();
+    let locals = collect_locals_with(source, &decls);
     let unique = unique_fallback;
     let mut out = Vec::new();
     for (i, t) in toks.iter().enumerate() {
@@ -2914,9 +2949,14 @@ fn attributed_member_occurrences_ex(
                         // to this declaration / container.
                         Some(base.as_str()) == container
                             || member_decl_in(source, &decls, &base, name).is_some_and(|found| {
-                                Some(found.name_span) == decl_span
-                                    || (decl_span.is_none()
-                                        && found.container.as_deref() == container)
+                                // Container must match too:
+                                // with imported declarations in
+                                // `decls` (batch 14), a span
+                                // alone could coincide with a
+                                // same-named member of another
+                                // type in another file.
+                                found.container.as_deref() == container
+                                    && (decl_span.is_none() || Some(found.name_span) == decl_span)
                             })
                     }
                     None => unique,
@@ -4685,10 +4725,19 @@ fn pattern_binding_types(
 }
 
 fn collect_locals(source: &str) -> Vec<LocalInfo> {
+    collect_locals_with(source, &all_decls(source))
+}
+
+/// Locals with initializer types inferred against
+/// `decls`, which may include imported declarations
+/// (closure batch 14: cross-file type inference, so
+/// `let b = make_box(p); b.value` types `b` from an
+/// imported generic function).
+fn collect_locals_with(source: &str, decls: &[DeclInfo]) -> Vec<LocalInfo> {
     let Some(prog) = parse_doc(source) else {
-        return fallback_locals(source);
+        return fallback_locals_with(source, decls);
     };
-    let decls = all_decls(source);
+    let decls = decls.to_vec();
     let mut out = Vec::new();
     for item in &prog.items {
         match item {
@@ -5585,10 +5634,11 @@ impl Resolved {
 
 /// Inferred types of call arguments between the parens at
 /// token indices `open`..`close`, for generic inference
-/// from a call receiver. Only single-token arguments (a
-/// local/top-level name or a literal) are typed; anything
-/// richer stays unknown here -- the AST path
-/// (`infer_expr_type`) covers let-bound receivers.
+/// from a call receiver. Single-token arguments (a
+/// local/top-level name or a literal) and struct-literal
+/// / call arguments are typed; anything richer stays
+/// unknown here -- the AST path (`infer_expr_type`)
+/// covers let-bound receivers.
 fn token_arg_types(
     toks: &[crate::lexer::Token],
     open: usize,
@@ -5619,6 +5669,18 @@ fn token_arg_types(
         .iter()
         .map(|(from, to)| {
             if to - from != 1 {
+                // Struct-literal and call arguments type
+                // through the fallback initializer model
+                // (batch 14: `make_box(Point { ... })`
+                // binds T=Point mid-typing, including
+                // when make_box is imported). Anything
+                // richer stays unknown.
+                let second = toks.get(from + 1).map(|t| &t.tok);
+                if matches!(&toks[*from].tok, Tok::Ident(_))
+                    && matches!(second, Some(Tok::LBrace) | Some(Tok::LParen))
+                {
+                    return fallback_initializer_type(toks, *from, decls, locals);
+                }
                 return None;
             }
             match &toks[*from].tok {
@@ -5949,7 +6011,22 @@ fn imports_of(source: &str) -> Vec<(String, Span)> {
                 _ => None,
             })
             .collect(),
-        None => Vec::new(),
+        // Mid-typing files may not parse yet (batch 14):
+        // `import "path";` is still recognisable from
+        // tokens, so cross-file inference keeps working
+        // while the user types a member access.
+        None => {
+            let toks = tokens_of(source);
+            let mut out = Vec::new();
+            for pair in toks.windows(2) {
+                if pair[0].tok == Tok::Import {
+                    if let Tok::Str(path) = &pair[1].tok {
+                        out.push((path.clone(), pair[0].span));
+                    }
+                }
+            }
+            out
+        }
     }
 }
 
@@ -5976,7 +6053,12 @@ fn resolve_at(
     let tok_idx = toks.iter().position(|t| t.span == pos);
     let prev = tok_idx.and_then(|i| if i > 0 { Some(&toks[i - 1].tok) } else { None });
     let decls = all_decls(source);
-    let locals = collect_locals(source);
+    // Cross-file inference (batch 14): receiver and
+    // initializer types resolve against imported
+    // declarations too. Declaration identity below
+    // still uses only the local `decls`.
+    let inference = decls_with_imports(source, uri, docs);
+    let locals = collect_locals_with(source, &inference);
 
     let resolved = if let Some(decl) = decls.iter().find(|d| d.name_span == pos && d.name == word) {
         // Cursor on the declaration name itself (including
@@ -5984,7 +6066,7 @@ fn resolve_at(
         Some(Resolved::from_decl(decl.clone()))
     } else if prev == Some(&Tok::Dot) {
         let dot_idx = tok_idx.unwrap() - 1;
-        match receiver_type_full(source, &toks, dot_idx, pos, &decls, &locals) {
+        match receiver_type_full(source, &toks, dot_idx, pos, &inference, &locals) {
             Some(full_ty) => match member_decl_in(source, &decls, &base_type_name(&full_ty), &word)
             {
                 Some(decl) => {
@@ -5992,10 +6074,10 @@ fn resolve_at(
                     // `Box<Point>.value` is `value: Point`,
                     // not `value: T` (closure batch 11).
                     let mut resolved = Resolved::from_decl(decl.clone());
-                    let map = receiver_type_map(&decls, &full_ty);
+                    let map = receiver_type_map(&inference, &full_ty);
                     if !map.is_empty() {
                         resolved.detail = substitute_type(&resolved.detail, &map);
-                        resolved.ty_name = member_type_substituted(&decls, &full_ty, &decl);
+                        resolved.ty_name = member_type_substituted(&inference, &full_ty, &decl);
                         resolved.params = resolved
                             .params
                             .iter()
@@ -6028,7 +6110,27 @@ fn resolve_at(
                     // declaration lives in an imported file,
                     // so hover/definition/references/rename
                     // resolve there instead of failing.
-                    imported_member(source, uri, docs, &base_type_name(&full_ty), &word)
+                    // Batch 14: hover detail substitutes
+                    // the receiver's type arguments too
+                    // (`Box<Point>.value` from an import
+                    // shows `value: Point`, not `value: T`).
+                    imported_member(source, uri, docs, &base_type_name(&full_ty), &word).map(
+                        |mut resolved| {
+                            let map = receiver_type_map(&inference, &full_ty);
+                            if !map.is_empty() {
+                                resolved.detail = substitute_type(&resolved.detail, &map);
+                                if let Some(ty) = &resolved.ty_name {
+                                    resolved.ty_name = Some(substitute_type(ty, &map));
+                                }
+                                resolved.params = resolved
+                                    .params
+                                    .iter()
+                                    .map(|(n, ty)| (n.clone(), substitute_type(ty, &map)))
+                                    .collect();
+                            }
+                            resolved
+                        },
+                    )
                 }
             },
             None => {
@@ -6216,6 +6318,73 @@ fn imported_member(
     None
 }
 
+/// Declarations for type inference in `source`: its own
+/// declarations first, then imported declarations
+/// (transitively, since an imported function's return
+/// type may be declared in that file's own import).
+/// Closure batch 14, closing the batch-11/13 remainder
+/// "inference is intra-file". A top-level name already
+/// declared closer to `source` shadows the same name
+/// further away, and a shadowed type's members are not
+/// merged. Import cycles and runaway graphs are cut by
+/// a visited set and a file cap. These declarations
+/// carry spans in their own files, so they are for
+/// inference only -- declaration identity, definition
+/// targets and rename spans still resolve through the
+/// local/imported paths, never through this list.
+fn decls_with_imports(
+    source: &str,
+    uri: &str,
+    docs: &std::collections::HashMap<String, String>,
+) -> Vec<DeclInfo> {
+    fn visit(
+        source: &str,
+        uri: &str,
+        docs: &std::collections::HashMap<String, String>,
+        out: &mut Vec<DeclInfo>,
+        seen_top: &mut Vec<String>,
+        visited: &mut Vec<String>,
+    ) {
+        if visited.len() >= 64 {
+            return;
+        }
+        let path = uri_to_path(uri);
+        if visited.contains(&path) {
+            return;
+        }
+        visited.push(path);
+        let decls = all_decls(source);
+        let mut added_top: Vec<String> = Vec::new();
+        for decl in decls.iter().filter(|d| d.is_top) {
+            if !seen_top.contains(&decl.name) {
+                seen_top.push(decl.name.clone());
+                added_top.push(decl.name.clone());
+                out.push(decl.clone());
+            }
+        }
+        for decl in decls.iter().filter(|d| !d.is_top) {
+            let container = decl.container.clone().unwrap_or_default();
+            // Members of a type added from this file, or
+            // of a type not declared anywhere yet (an
+            // impl for an imported type), merge; members
+            // of a shadowed type do not.
+            if added_top.contains(&container) || !seen_top.contains(&container) {
+                out.push(decl.clone());
+            }
+        }
+        for (written, _) in imports_of(source) {
+            if let Some((file_uri, text)) = read_import(uri, docs, &written) {
+                visit(&text, &file_uri, docs, out, seen_top, visited);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut seen_top = Vec::new();
+    let mut visited = Vec::new();
+    visit(source, uri, docs, &mut out, &mut seen_top, &mut visited);
+    out
+}
+
 /// Doc comment lines (`//` / `///`) immediately above a
 /// declaration, as markdown text.
 fn doc_comment(source: &str, decl_span: Span) -> String {
@@ -6347,7 +6516,13 @@ fn completion_kind(symbol_kind: u32) -> u32 {
 }
 
 /// Context-aware completion items (JSON array body).
-fn completion_items(source: &str, uri: &str, line: usize, character: usize) -> Vec<String> {
+fn completion_items(
+    source: &str,
+    uri: &str,
+    docs: &std::collections::HashMap<String, String>,
+    line: usize,
+    character: usize,
+) -> Vec<String> {
     let offset = offset_at(source, line, character);
     let before = &source[..offset.min(source.len())];
     // Import path completion: `import "hel|` -> sibling .yev files.
@@ -6379,8 +6554,11 @@ fn completion_items(source: &str, uri: &str, line: usize, character: usize) -> V
     if cursor_in_string_or_comment(source, offset) {
         return Vec::new();
     }
-    let decls = all_decls(source);
-    let locals = collect_locals(source);
+    // Cross-file inference (batch 14): imported types,
+    // members and functions complete like local ones.
+    let local_decls = all_decls(source);
+    let decls = decls_with_imports(source, uri, docs);
+    let locals = collect_locals_with(source, &decls);
     let pos = Span::new(
         line + 1,
         char_index_at_utf16(source.lines().nth(line).unwrap_or(""), character) + 1,
@@ -6461,7 +6639,9 @@ fn completion_items(source: &str, uri: &str, line: usize, character: usize) -> V
             None => {
                 // Unknown receiver type: every member in the
                 // file, deduplicated, rather than keywords.
-                for decl in decls.iter().filter(|d| !d.is_top) {
+                // Local only, so an import of a large unit
+                // does not flood the list (batch 14).
+                for decl in local_decls.iter().filter(|d| !d.is_top) {
                     if !seen.contains(&decl.name) {
                         seen.push(decl.name.clone());
                         items.push(completion_item(
@@ -6778,11 +6958,19 @@ fn document_links(
 /// Inlay hints: parameter names at call sites of known
 /// functions, and inferred types for `let`/`var` without an
 /// annotation when the initializer type is obvious.
-fn inlay_hints(source: &str, range: Option<(usize, usize)>) -> Vec<String> {
+fn inlay_hints(
+    source: &str,
+    uri: &str,
+    docs: &std::collections::HashMap<String, String>,
+    range: Option<(usize, usize)>,
+) -> Vec<String> {
     let Some(prog) = parse_doc(source) else {
         return Vec::new();
     };
-    let decls = all_decls(source);
+    // Cross-file inference (batch 14): inferred-type
+    // and parameter-name hints cover imported
+    // functions and types.
+    let decls = decls_with_imports(source, uri, docs);
     let mut out: Vec<String> = Vec::new();
     let in_range = |line0: usize| match range {
         Some((lo, hi)) => line0 >= lo && line0 <= hi,
@@ -6805,7 +6993,7 @@ fn inlay_hints(source: &str, range: Option<(usize, usize)>) -> Vec<String> {
             } = stmt
             {
                 if let Some(inferred) =
-                    infer_expr_type(value, decls, &collect_locals(source), *span)
+                    infer_expr_type(value, decls, &collect_locals_with(source, decls), *span)
                 {
                     if let Some(name_span) = name_token_span(source, name, *span) {
                         let line0 = name_span.line - 1;
@@ -7782,9 +7970,9 @@ fn fallback_initializer_type(
     }
 }
 
-fn fallback_locals(source: &str) -> Vec<LocalInfo> {
+fn fallback_locals_with(source: &str, decls: &[DeclInfo]) -> Vec<LocalInfo> {
     let toks = tokens_of(source);
-    let decls = fallback_decls(source);
+    let decls = decls.to_vec();
     let mut out: Vec<LocalInfo> = Vec::new();
     let eof = Span::new(usize::MAX / 2, 1);
     let mut i = 0usize;
@@ -8316,7 +8504,11 @@ fn on_type_indent_edits(
 
 /// One lens per top-level declaration: reference count from the
 /// same occurrence model as references/rename.
-fn code_lenses(source: &str, uri: &str) -> String {
+fn code_lenses(
+    source: &str,
+    uri: &str,
+    docs: &std::collections::HashMap<String, String>,
+) -> String {
     let mut lenses: Vec<String> = Vec::new();
     let decls = all_decls(source);
     for decl in decls.iter().filter(|d| d.is_top) {
@@ -8356,9 +8548,12 @@ fn code_lenses(source: &str, uri: &str) -> String {
     // are attributed by receiver type, so two types with a
     // same-named member each get their own count and
     // unknown receivers are not guessed (closure batch 11).
-    let locals = collect_locals(source);
+    // Receivers bound from imported functions attribute
+    // too (batch 14); lenses themselves stay local.
+    let inference = decls_with_imports(source, uri, docs);
+    let locals = collect_locals_with(source, &inference);
     for decl in decls.iter().filter(|d| !d.is_top) {
-        let refs = attributed_member_occurrences(source, decl, &decls, &locals, false).len();
+        let refs = attributed_member_occurrences(source, decl, &inference, &locals, false).len();
         let title = if refs == 1 {
             "1 reference".to_string()
         } else {
@@ -8461,7 +8656,13 @@ mod tests {
             .iter()
             .any(|d| !d.is_top && d.name == "x" && d.container.as_deref() == Some("Point")));
         let col = src.lines().nth(1).unwrap().find("p.").unwrap() + 2;
-        let items = completion_items(src, "file:///tmp/x.yev", 1, col);
+        let items = completion_items(
+            src,
+            "file:///tmp/x.yev",
+            &std::collections::HashMap::new(),
+            1,
+            col,
+        );
         assert!(items.iter().any(|i| i.contains("\"x\"")));
         assert!(!items.iter().any(|i| i.contains("\"fn\"")));
     }
@@ -8471,13 +8672,25 @@ mod tests {
         let src = "enum Shape { Circle(Int), Square }\n\
             fn main() -> Int { let s: String = \"x\"; println(s.upper()); return 0; }\n";
         // Inside the string: nothing.
-        let in_string = completion_items(src, "file:///tmp/x.yev", 1, 36);
+        let in_string = completion_items(
+            src,
+            "file:///tmp/x.yev",
+            &std::collections::HashMap::new(),
+            1,
+            36,
+        );
         assert!(in_string.is_empty(), "{in_string:?}");
         // After Shape::: variants only (unparseable tail).
         let typing =
             "enum Shape { Circle(Int), Square }\nfn main() -> Int { let s: Shape = Shape::";
         let col = typing.lines().nth(1).unwrap().len();
-        let items = completion_items(typing, "file:///tmp/x.yev", 1, col);
+        let items = completion_items(
+            typing,
+            "file:///tmp/x.yev",
+            &std::collections::HashMap::new(),
+            1,
+            col,
+        );
         assert_eq!(items.len(), 2, "{items:?}");
     }
 
@@ -8543,7 +8756,7 @@ mod tests {
             \x20   let b = B { x: 2 };\n\
             \x20   return a.x + a.x + b.x;\n\
             }\n";
-        let lenses = code_lenses(src, "file:///tmp/x.yev");
+        let lenses = code_lenses(src, "file:///tmp/x.yev", &std::collections::HashMap::new());
         // A.x: literal field + two a.x = 3; B.x: literal + b.x = 2.
         assert!(lenses.contains("\"3 references\""), "{lenses}");
         assert!(lenses.contains("\"2 references\""), "{lenses}");
