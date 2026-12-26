@@ -1627,6 +1627,151 @@ fn kv_apply_batch(path: &String, puts: &List<KvPair>,
     return ok;
 }
 
+// Closure16 stage 10: conditional multi-key batch, the
+// multi-key form of kv_compare_and_swap (Redis
+// WATCH/MULTI, bbolt update transaction): under one store
+// lock, every expectation must hold against the current
+// raw latest value (kv_get_opt semantics, like CAS --
+// TTL expiry is not consulted), then puts/deletes apply
+// as the same crash-atomic rewrite as kv_apply_batch
+// (puts win over deletes, puts clear TTL, deletes remove
+// TTL). Any failed expectation, duplicate expectation
+// key, TTL-reserved key in any list, contended lock or
+// write failure returns false with the store unchanged.
+struct KvExpectation {
+    key: String,
+    // None means "key absent".
+    value: Option<String>
+}
+fn kv_apply_batch_if(path: &String,
+                     expected: &List<KvExpectation>,
+                     puts: &List<KvPair>,
+                     deletes: &List<String>) -> Bool {
+    var i = 0;
+    while i < expected.len() {
+        if kv_is_ttl_key(&expected[i].key) {
+            return false;
+        }
+        var j = i + 1;
+        while j < expected.len() {
+            if &expected[j].key == &expected[i].key {
+                return false;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < puts.len() {
+        if kv_is_ttl_key(&puts[i].key) {
+            return false;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < deletes.len() {
+        if kv_is_ttl_key(&deletes[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    let handle = kv_lock(path);
+    if handle < 0 {
+        return false;
+    }
+    i = 0;
+    while i < expected.len() {
+        var matches = false;
+        match kv_get_opt(path, &expected[i].key) {
+            Some(current) => {
+                match &expected[i].value {
+                    Some(want) => {
+                        matches = &current == want;
+                    },
+                    None => {
+                    }
+                };
+            },
+            None => {
+                match &expected[i].value {
+                    Some(want) => {
+                    },
+                    None => {
+                        matches = true;
+                    }
+                };
+            }
+        };
+        if !matches {
+            kv_unlock(handle);
+            return false;
+        }
+        i = i + 1;
+    }
+    // Expectations hold: same rewrite as kv_apply_batch,
+    // still under this lock (kv_apply_batch itself would
+    // fail fast on the contended lock, so inline it).
+    var entries = kv_entries_raw(path);
+    var kept: List<KvPair> = [];
+    i = 0;
+    while i < entries.len() {
+        var drop = false;
+        var j = 0;
+        while j < deletes.len() {
+            if &entries[i].key == &deletes[j]
+                || &entries[i].key
+                    == &kv_ttl_key(&deletes[j]) {
+                drop = true;
+            }
+            j = j + 1;
+        }
+        if !drop {
+            kept.push(KvPair {
+                key: entries[i].key.slice(
+                    0, entries[i].key.len()),
+                value: entries[i].value.slice(
+                    0, entries[i].value.len())
+            });
+        }
+        i = i + 1;
+    }
+    entries = kept;
+    i = 0;
+    while i < puts.len() {
+        kv_set_entry(&mut entries, &puts[i].key,
+            &puts[i].value);
+        i = i + 1;
+    }
+    var final_entries: List<KvPair> = [];
+    i = 0;
+    while i < entries.len() {
+        var drop = false;
+        if kv_is_ttl_key(&entries[i].key) {
+            let owner = entries[i].key.slice(
+                kv_ttl_prefix().len(), entries[i].key.len());
+            var j = 0;
+            while j < puts.len() {
+                if &puts[j].key == &owner {
+                    drop = true;
+                }
+                j = j + 1;
+            }
+        }
+        if !drop {
+            final_entries.push(KvPair {
+                key: entries[i].key.slice(
+                    0, entries[i].key.len()),
+                value: entries[i].value.slice(
+                    0, entries[i].value.len())
+            });
+        }
+        i = i + 1;
+    }
+    let ok = kv_rewrite_unlocked(path, &final_entries);
+    kv_unlock(handle);
+    return ok;
+}
+
 fn kv_join_ref(pieces: &List<String>) -> String {
     var copy: List<String> = [];
     var i = 0;
@@ -2359,6 +2504,503 @@ fn kv_get_or_put(path: &String, key: &String,
             }
         }
     };
+    kv_unlock(handle);
+    return result;
+}
+
+// ---------- closure17: expiry-aware conditional writes ----------
+// kv_compare_and_swap / kv_apply_batch_if consult the raw
+// latest value (their signatures carry no clock), so an
+// expired-but-unpurged key still counts as present there.
+// These *_at forms are the expiry-aware counterparts
+// (Redis parity: an expired key is absent for WATCH/MULTI
+// too): expectations are checked against kv_get_at under
+// the store lock at now_ms, so an expired key matches an
+// absent expectation and never a value expectation. A
+// successful put clears TTL, a delete removes it, exactly
+// as the raw forms; contended lock / failed expectation /
+// TTL-reserved key returns false with the store unchanged.
+fn kv_compare_and_swap_at(path: &String, key: &String,
+                          expected: Option<String>,
+                          new_value: Option<String>,
+                          now_ms: Int) -> Bool {
+    if kv_is_ttl_key(key) {
+        return false;
+    }
+    let handle = kv_lock(path);
+    if handle < 0 {
+        return false;
+    }
+    var matches = false;
+    match kv_get_at(path, key, now_ms) {
+        Some(current) => {
+            match expected {
+                Some(want) => {
+                    matches = &current == &want;
+                },
+                None => {
+                }
+            };
+        },
+        None => {
+            match expected {
+                Some(want) => {
+                },
+                None => {
+                    matches = true;
+                }
+            };
+        }
+    };
+    var ok = false;
+    if matches {
+        match new_value {
+            Some(value) => {
+                if kv_has(path, &kv_ttl_key(key)) {
+                    kv_delete_unlocked(
+                        path, &kv_ttl_key(key));
+                }
+                ok = kv_put_unlocked(path, key, &value);
+            },
+            None => {
+                if kv_has(path, key) {
+                    ok = kv_delete_unlocked(path, key);
+                    if ok && kv_has(
+                            path, &kv_ttl_key(key)) {
+                        kv_delete_unlocked(
+                            path, &kv_ttl_key(key));
+                    }
+                } else {
+                    ok = true;
+                }
+            }
+        };
+    }
+    kv_unlock(handle);
+    return ok;
+}
+fn kv_apply_batch_if_at(path: &String,
+                        expected: &List<KvExpectation>,
+                        puts: &List<KvPair>,
+                        deletes: &List<String>,
+                        now_ms: Int) -> Bool {
+    var i = 0;
+    while i < expected.len() {
+        if kv_is_ttl_key(&expected[i].key) {
+            return false;
+        }
+        var j = i + 1;
+        while j < expected.len() {
+            if &expected[j].key == &expected[i].key {
+                return false;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < puts.len() {
+        if kv_is_ttl_key(&puts[i].key) {
+            return false;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < deletes.len() {
+        if kv_is_ttl_key(&deletes[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    let handle = kv_lock(path);
+    if handle < 0 {
+        return false;
+    }
+    i = 0;
+    while i < expected.len() {
+        var matches = false;
+        match kv_get_at(path, &expected[i].key, now_ms) {
+            Some(current) => {
+                match &expected[i].value {
+                    Some(want) => {
+                        matches = &current == want;
+                    },
+                    None => {
+                    }
+                };
+            },
+            None => {
+                match &expected[i].value {
+                    Some(want) => {
+                    },
+                    None => {
+                        matches = true;
+                    }
+                };
+            }
+        };
+        if !matches {
+            kv_unlock(handle);
+            return false;
+        }
+        i = i + 1;
+    }
+    // Expectations hold at now_ms: the same crash-atomic
+    // rewrite as kv_apply_batch_if, under this lock.
+    var entries = kv_entries_raw(path);
+    var kept: List<KvPair> = [];
+    i = 0;
+    while i < entries.len() {
+        var drop = false;
+        var j = 0;
+        while j < deletes.len() {
+            if &entries[i].key == &deletes[j]
+                || &entries[i].key
+                    == &kv_ttl_key(&deletes[j]) {
+                drop = true;
+            }
+            j = j + 1;
+        }
+        if !drop {
+            kept.push(KvPair {
+                key: entries[i].key.slice(
+                    0, entries[i].key.len()),
+                value: entries[i].value.slice(
+                    0, entries[i].value.len())
+            });
+        }
+        i = i + 1;
+    }
+    entries = kept;
+    i = 0;
+    while i < puts.len() {
+        kv_set_entry(&mut entries, &puts[i].key,
+            &puts[i].value);
+        i = i + 1;
+    }
+    var final_entries: List<KvPair> = [];
+    i = 0;
+    while i < entries.len() {
+        var drop = false;
+        if kv_is_ttl_key(&entries[i].key) {
+            let owner = entries[i].key.slice(
+                kv_ttl_prefix().len(), entries[i].key.len());
+            var j = 0;
+            while j < puts.len() {
+                if &puts[j].key == &owner {
+                    drop = true;
+                }
+                j = j + 1;
+            }
+        }
+        if !drop {
+            final_entries.push(KvPair {
+                key: entries[i].key.slice(
+                    0, entries[i].key.len()),
+                value: entries[i].value.slice(
+                    0, entries[i].value.len())
+            });
+        }
+        i = i + 1;
+    }
+    let ok = kv_rewrite_unlocked(path, &final_entries);
+    kv_unlock(handle);
+    return ok;
+}
+
+// ---------- closure18: rename / copy / conditional expiry ----------
+// Redis-parity key operations the unit did not have, all
+// under the store lock as one crash-atomic rewrite, all
+// expiry-aware at the caller's now_ms (an expired source
+// is absent, an expired destination does not block a
+// no-replace copy/rename). TTL metadata moves with the
+// value on rename and is duplicated on copy; a replaced
+// destination's old TTL never survives. TTL-reserved
+// keys, a missing/expired source, a same-key rename,
+// contended lock or write failure return false with the
+// store unchanged.
+fn kv18_entry_value(entries: &List<KvPair>, key: &String)
+        -> Option<String> {
+    var result: Option<String> = Option::None;
+    var i = 0;
+    while i < entries.len() {
+        if &entries[i].key == key {
+            result = Option::Some(entries[i].value.slice(
+                0, entries[i].value.len()));
+        }
+        i = i + 1;
+    }
+    return result;
+}
+fn kv18_live(entries: &List<KvPair>, key: &String,
+             now_ms: Int) -> Bool {
+    match kv18_entry_value(entries, key) {
+        Some(value) => {
+            match kv18_entry_value(entries,
+                    &kv_ttl_key(key)) {
+                Some(text) => {
+                    match kv_parse_int_checked(&text) {
+                        Some(expires) => {
+                            return now_ms < expires;
+                        },
+                        None => { return false; }
+                    };
+                },
+                None => { return true; }
+            };
+        },
+        None => { return false; }
+    };
+    return false;
+}
+fn kv18_without(entries: &List<KvPair>, key: &String)
+        -> List<KvPair> {
+    var kept: List<KvPair> = [];
+    var i = 0;
+    while i < entries.len() {
+        if &entries[i].key != key
+            && &entries[i].key != &kv_ttl_key(key) {
+            kept.push(KvPair {
+                key: entries[i].key.slice(
+                    0, entries[i].key.len()),
+                value: entries[i].value.slice(
+                    0, entries[i].value.len())
+            });
+        }
+        i = i + 1;
+    }
+    return kept;
+}
+// Move `from` to `to` (Redis RENAME; replace=false is
+// RENAMENX). The destination's previous value and TTL
+// are replaced whole.
+fn kv_rename_at(path: &String, from_key: &String,
+                to_key: &String, replace: Bool,
+                now_ms: Int) -> Bool {
+    if kv_is_ttl_key(from_key) || kv_is_ttl_key(to_key)
+        || from_key == to_key {
+        return false;
+    }
+    let handle = kv_lock(path);
+    if handle < 0 {
+        return false;
+    }
+    var ok = false;
+    let entries = kv_entries_raw(path);
+    if kv18_live(&entries, from_key, now_ms)
+        && (replace
+            || !kv18_live(&entries, to_key, now_ms)) {
+        var value = "";
+        match kv18_entry_value(&entries, from_key) {
+            Some(found) => {
+                value = found.slice(0, found.len());
+            },
+            None => { ok = false; }
+        };
+        var expiry: Option<String> = Option::None;
+        match kv18_entry_value(&entries,
+                &kv_ttl_key(from_key)) {
+            Some(found) => {
+                expiry = Option::Some(
+                    found.slice(0, found.len()));
+            },
+            None => { ok = false; }
+        };
+        var next = kv18_without(&entries, from_key);
+        next = kv18_without(&next, to_key);
+        kv_set_entry(&mut next, to_key, &value);
+        match expiry {
+            Some(text) => {
+                kv_set_entry(&mut next,
+                    &kv_ttl_key(to_key), &text);
+            },
+            None => { ok = false; }
+        };
+        ok = kv_rewrite_unlocked(path, &next);
+    }
+    kv_unlock(handle);
+    return ok;
+}
+// Duplicate `from` onto `to` (Redis COPY; replace=false
+// refuses a live destination). The source keeps its
+// value and TTL.
+fn kv_copy_at(path: &String, from_key: &String,
+              to_key: &String, replace: Bool,
+              now_ms: Int) -> Bool {
+    if kv_is_ttl_key(from_key) || kv_is_ttl_key(to_key)
+        || from_key == to_key {
+        return false;
+    }
+    let handle = kv_lock(path);
+    if handle < 0 {
+        return false;
+    }
+    var ok = false;
+    let entries = kv_entries_raw(path);
+    if kv18_live(&entries, from_key, now_ms)
+        && (replace
+            || !kv18_live(&entries, to_key, now_ms)) {
+        var value = "";
+        match kv18_entry_value(&entries, from_key) {
+            Some(found) => {
+                value = found.slice(0, found.len());
+            },
+            None => { ok = false; }
+        };
+        var expiry: Option<String> = Option::None;
+        match kv18_entry_value(&entries,
+                &kv_ttl_key(from_key)) {
+            Some(found) => {
+                expiry = Option::Some(
+                    found.slice(0, found.len()));
+            },
+            None => { ok = false; }
+        };
+        var next = kv18_without(&entries, to_key);
+        kv_set_entry(&mut next, to_key, &value);
+        match expiry {
+            Some(text) => {
+                kv_set_entry(&mut next,
+                    &kv_ttl_key(to_key), &text);
+            },
+            None => { ok = false; }
+        };
+        ok = kv_rewrite_unlocked(path, &next);
+    }
+    kv_unlock(handle);
+    return ok;
+}
+// Conditional expiry (Redis EXPIRE NX|XX|GT|LT):
+// mode "nx" only when the key has no expiry, "xx" only
+// when it has one, "gt" only when the new expiry is
+// later than the current (no current expiry counts as
+// infinite, so gt refuses), "lt" only when earlier (no
+// current expiry counts as infinite, so lt applies),
+// "always" unconditional. An expiry at or before
+// now_ms deletes the key (Redis semantics) when the
+// condition holds. Absent/expired key, unknown mode,
+// TTL-reserved key or contended lock: false, unchanged.
+fn kv_expire_at_if(path: &String, key: &String,
+                   expires_at_ms: Int, mode: &String,
+                   now_ms: Int) -> Bool {
+    if kv_is_ttl_key(key)
+        || (mode != &"nx" && mode != &"xx"
+            && mode != &"gt" && mode != &"lt"
+            && mode != &"always") {
+        return false;
+    }
+    let handle = kv_lock(path);
+    if handle < 0 {
+        return false;
+    }
+    var ok = false;
+    let entries = kv_entries_raw(path);
+    if kv18_live(&entries, key, now_ms) {
+        var current: Option<Int> = Option::None;
+        match kv18_entry_value(&entries, &kv_ttl_key(key)) {
+            Some(text) => {
+                current = kv_parse_int_checked(&text);
+            },
+            None => { current = Option::None; }
+        };
+        var applies = false;
+        if mode == &"always" {
+            applies = true;
+        } else if mode == &"nx" {
+            match current {
+                Some(found) => { applies = false; },
+                None => { applies = true; }
+            };
+        } else if mode == &"xx" {
+            match current {
+                Some(found) => { applies = true; },
+                None => { applies = false; }
+            };
+        } else if mode == &"gt" {
+            match current {
+                Some(found) => {
+                    applies = expires_at_ms > found;
+                },
+                None => { applies = false; }
+            };
+        } else {
+            match current {
+                Some(found) => {
+                    applies = expires_at_ms < found;
+                },
+                None => { applies = true; }
+            };
+        }
+        if applies {
+            if expires_at_ms <= now_ms {
+                let next = kv18_without(&entries, key);
+                ok = kv_rewrite_unlocked(path, &next);
+            } else {
+                var next = kv18_without(&entries, key);
+                var value = "";
+                match kv18_entry_value(&entries, key) {
+                    Some(found) => {
+                        value = found.slice(
+                            0, found.len());
+                    },
+                    None => { applies = false; }
+                };
+                kv_set_entry(&mut next, key, &value);
+                kv_set_entry(&mut next, &kv_ttl_key(key),
+                    &to_string(expires_at_ms));
+                ok = kv_rewrite_unlocked(path, &next);
+            }
+        }
+    }
+    kv_unlock(handle);
+    return ok;
+}
+// Read and set expiry in one locked step (Redis GETEX):
+// ttl_ms > 0 sets expiry now_ms + ttl_ms, ttl_ms == 0
+// persists (clears expiry), ttl_ms < 0 leaves expiry
+// alone. None when the key is absent/expired at now_ms
+// or the lock is contended; the returned value is the
+// live value either way the expiry step lands.
+fn kv_get_and_expire_at(path: &String, key: &String,
+                        ttl_ms: Int, now_ms: Int)
+        -> Option<String> {
+    if kv_is_ttl_key(key) {
+        return Option::None;
+    }
+    let handle = kv_lock(path);
+    if handle < 0 {
+        return Option::None;
+    }
+    var result: Option<String> = Option::None;
+    let entries = kv_entries_raw(path);
+    if kv18_live(&entries, key, now_ms) {
+        match kv18_entry_value(&entries, key) {
+            Some(found) => {
+                result = Option::Some(
+                    found.slice(0, found.len()));
+            },
+            None => { result = Option::None; }
+        };
+        if ttl_ms >= 0 {
+            var next = kv18_without(&entries, key);
+            var value = "";
+            match &result {
+                Some(found) => {
+                    value = found.slice(0, found.len());
+                },
+                None => { result = Option::None; }
+            };
+            kv_set_entry(&mut next, key, &value);
+            if ttl_ms > 0 {
+                kv_set_entry(&mut next, &kv_ttl_key(key),
+                    &to_string(
+                        kv_cache_expiry(ttl_ms, now_ms)));
+            }
+            if !kv_rewrite_unlocked(path, &next) {
+                result = Option::None;
+            }
+        }
+    }
     kv_unlock(handle);
     return result;
 }

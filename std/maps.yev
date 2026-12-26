@@ -3016,3 +3016,207 @@ fn maps_plus_code_decode(code: &String) -> MapsPoint {
         lon: lon + lon_res / 2.0
     };
 }
+
+// ---------- closure16: tile pyramid + MVT extent ----------
+// Parent/children of a slippy tile and its exact bounds
+// (west/east from maps_tile_lon, north/south from
+// maps_tile_lat, so bounds agree with tile addressing).
+fn maps16_tile_parent_x(x: Int, zoom: Int) -> Int {
+    if zoom <= 0 || zoom > 22 || x < 0
+        || x >= maps_tiles_per_side(zoom) {
+        return 0 - 1;
+    }
+    return x / 2;
+}
+fn maps16_tile_child_x(x: Int, zoom: Int,
+                        east: Bool) -> Int {
+    if zoom < 0 || zoom >= 22 || x < 0
+        || x >= maps_tiles_per_side(zoom) {
+        return 0 - 1;
+    }
+    if east {
+        return x * 2 + 1;
+    }
+    return x * 2;
+}
+fn maps16_tile_bounds_west(x: Int, zoom: Int) -> Float {
+    return maps_tile_lon(x, zoom);
+}
+fn maps16_tile_bounds_east(x: Int, zoom: Int) -> Float {
+    return maps_tile_lon(x + 1, zoom);
+}
+fn maps16_tile_bounds_north(y: Int, zoom: Int) -> Float {
+    return maps_tile_lat(y, zoom);
+}
+fn maps16_tile_bounds_south(y: Int, zoom: Int) -> Float {
+    return maps_tile_lat(y + 1, zoom);
+}
+// Mapbox Vector Tile extent transform: a point inside tile
+// (x,y,zoom) to extent coordinates (default extent 4096),
+// x east, y south from the tile's north-west corner, in
+// milli-extent units so no precision is hidden in Float.
+// Returns -1 outside the tile (buffer is the caller's).
+fn maps16_mvt_x_milli(lon: Float, x: Int, zoom: Int,
+                      extent: Int) -> Int {
+    if extent <= 0 || zoom < 0 || zoom > 22 {
+        return 0 - 1;
+    }
+    let west = maps_tile_lon(x, zoom);
+    let east = maps_tile_lon(x + 1, zoom);
+    if lon < west || lon > east || east <= west {
+        return 0 - 1;
+    }
+    let frac = (lon - west) / (east - west);
+    return toInt(frac * toFloat(extent) * 1000.0 + 0.5);
+}
+
+// ---------- closure17: MVT y + tile containment ----
+// Batch 16 closed the MVT x transform and tile
+// bounds; the y half was the asymmetric remainder.
+// maps17_mvt_y_milli is its exact counterpart (y
+// south from the tile's north edge, milli-extent,
+// -1 outside the tile), computed from the same
+// Mercator y-fraction tile addressing uses so a
+// point and its tile always agree. Containment uses
+// the batch-16 bounds: west/north inclusive,
+// east/south exclusive, except the world edge
+// (lon 180 / Mercator south limit) which belongs to
+// the last tile, matching maps_tile_x/y clamping.
+// Remainder stays (2): platform adapter tile
+// fetch/render + device proof only.
+fn maps17_mvt_y_milli(lat: Float, y: Int, zoom: Int,
+                      extent: Int) -> Int {
+    if extent <= 0 || zoom < 0 || zoom > 22
+        || maps_is_nan(lat) {
+        return 0 - 1;
+    }
+    let n = maps_tiles_per_side(zoom);
+    if y < 0 || y >= n {
+        return 0 - 1;
+    }
+    let frac = maps_mercator_y_fraction(lat)
+        * toFloat(n) - toFloat(y);
+    if frac < 0.0 || frac > 1.0 {
+        return 0 - 1;
+    }
+    return toInt(frac * toFloat(extent) * 1000.0 + 0.5);
+}
+fn maps17_tile_contains(lat: Float, lon: Float,
+                        x: Int, y: Int,
+                        zoom: Int) -> Bool {
+    if zoom < 0 || zoom > 22 || maps_is_nan(lat)
+        || maps_is_nan(lon) {
+        return false;
+    }
+    let n = maps_tiles_per_side(zoom);
+    if x < 0 || x >= n || y < 0 || y >= n {
+        return false;
+    }
+    let west = maps16_tile_bounds_west(x, zoom);
+    let east = maps16_tile_bounds_east(x, zoom);
+    let north = maps16_tile_bounds_north(y, zoom);
+    let south = maps16_tile_bounds_south(y, zoom);
+    let lon_ok = lon >= west
+        && (lon < east || (x == n - 1 && lon <= east));
+    let lat_ok = lat <= north
+        && (lat > south || (y == n - 1 && lat >= south));
+    return lon_ok && lat_ok;
+}
+// Tile centre in degrees (midpoint of the bounds;
+// latitude centre is the Mercator midpoint, not the
+// arithmetic mean of north/south).
+fn maps17_tile_centre_lon(x: Int, zoom: Int) -> Float {
+    return (maps16_tile_bounds_west(x, zoom)
+        + maps16_tile_bounds_east(x, zoom)) / 2.0;
+}
+fn maps17_tile_centre_lat(y: Int, zoom: Int) -> Float {
+    if zoom < 0 || zoom > 22 {
+        return 0.0 / 0.0;
+    }
+    let n = maps_tiles_per_side(zoom);
+    if y < 0 || y >= n {
+        return 0.0 / 0.0;
+    }
+    // Invert the Mercator y-fraction at the tile's
+    // vertical midpoint: lat = atan(sinh(pi*(1-2f))).
+    let f = (toFloat(y) + 0.5) / toFloat(n);
+    return maps_rad_to_deg(maps_atan(
+        maps_sinh(MAPS_PI * (1.0 - 2.0 * f))));
+}
+
+// ---------- closure18: quadkey decode, neighbours,
+// scale denominator ----------
+// maps stays (2): platform tile fetch/render +
+// device proof only. Batch 16/17 closed tile
+// pyramid/bounds/MVT/containment/centre; the
+// inverse of maps_quadkey, wrapped/clamped tile
+// neighbours (what a panning adapter asks for at
+// the world edge) and the cartographic scale
+// denominator close here.
+
+// Inverse of maps_quadkey: [x, y, zoom], [] on a
+// digit outside '0'..'3' or zoom over 22.
+fn maps18_quadkey_decode(key: &String) -> List<Int> {
+    if key.len() > 22 {
+        var bad: List<Int> = [];
+        return bad;
+    }
+    var x = 0;
+    var y = 0;
+    var i = 0;
+    while i < key.len() {
+        let d = key.byte_at(i) - 48;
+        if d < 0 || d > 3 {
+            var bad: List<Int> = [];
+            return bad;
+        }
+        x = x * 2 + (d & 1);
+        y = y * 2 + ((d >> 1) & 1);
+        i = i + 1;
+    }
+    var out: List<Int> = [x, y, key.len()];
+    return out;
+}
+// Neighbour tile x wraps at the antimeridian;
+// neighbour y does not wrap (no tiles beyond the
+// poles) and reports -1 outside. dx/dy are -1/0/1
+// steps (any small step works, x modulo n).
+fn maps18_tile_neighbour_x(x: Int, zoom: Int,
+        dx: Int) -> Int {
+    if !maps_zoom_is_valid(zoom) {
+        return 0 - 1;
+    }
+    let n = maps_tiles_per_side(zoom);
+    if x < 0 || x >= n {
+        return 0 - 1;
+    }
+    var nx = (x + dx) % n;
+    if nx < 0 {
+        nx = nx + n;
+    }
+    return nx;
+}
+fn maps18_tile_neighbour_y(y: Int, zoom: Int,
+        dy: Int) -> Int {
+    if !maps_zoom_is_valid(zoom) {
+        return 0 - 1;
+    }
+    let n = maps_tiles_per_side(zoom);
+    let ny = y + dy;
+    if y < 0 || y >= n || ny < 0 || ny >= n {
+        return 0 - 1;
+    }
+    return ny;
+}
+// Scale denominator (1:N) at a latitude/zoom for a
+// display dpi: N = metres-per-pixel * dpi / 0.0254.
+// NaN on invalid zoom/dpi.
+fn maps18_scale_denominator(lat: Float, zoom: Int,
+        dpi: Int) -> Float {
+    if !maps_zoom_is_valid(zoom) || dpi <= 0
+        || maps_is_nan(lat) {
+        return 0.0 / 0.0;
+    }
+    return maps_meters_per_pixel(lat, zoom)
+        * toFloat(dpi) / 0.0254;
+}

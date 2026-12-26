@@ -2732,8 +2732,58 @@ fn g3_texture_sample(texture: &GfxCanvas, u: Float, v: Float, bilinear: Bool, wr
 }
 
 // Perspective-correct textured rasterizer with z-buffer.
-// Triangles crossing the near plane are skipped whole
-// (named limit; g3_render_depth clips untextured geometry).
+// Closure batch 16: triangles crossing the near or
+// far plane are clipped in view space
+// (Sutherland-Hodgman, UVs interpolated at the clip
+// points) and the visible polygon fan is rasterised,
+// instead of the whole triangle being skipped. The
+// return value still counts source triangles with a
+// visible part, as before.
+struct G3ClipVert {
+    p: Vec3,
+    u: Float,
+    v: Float
+}
+fn g3_clip_textured_polygon(poly: &List<G3ClipVert>,
+                            plane_id: Int,
+                            near: Float, far: Float)
+        -> List<G3ClipVert> {
+    var out: List<G3ClipVert> = [];
+    if poly.len() == 0 {
+        return [];
+    }
+    var i = 0;
+    while i < poly.len() {
+        let cur = &poly[i];
+        var prev_at = i - 1;
+        if prev_at < 0 {
+            prev_at = poly.len() - 1;
+        }
+        let prev = &poly[prev_at];
+        let f_cur = g3_clip_plane_value(
+            &cur.p, plane_id, near, far);
+        let f_prev = g3_clip_plane_value(
+            &prev.p, plane_id, near, far);
+        let cur_in = f_cur >= 0.0;
+        let prev_in = f_prev >= 0.0;
+        if cur_in != prev_in {
+            let t = f_prev / (f_prev - f_cur);
+            out.push(G3ClipVert {
+                p: g3_vec_lerp(&prev.p, &cur.p, t),
+                u: prev.u + (cur.u - prev.u) * t,
+                v: prev.v + (cur.v - prev.v) * t
+            });
+        }
+        if cur_in {
+            out.push(G3ClipVert {
+                p: g3_vec(cur.p.x, cur.p.y, cur.p.z),
+                u: cur.u, v: cur.v
+            });
+        }
+        i = i + 1;
+    }
+    return out;
+}
 fn g3_render_textured(canvas: &mut GfxCanvas, textured: &G3TexturedMesh, camera: &G3Camera, bilinear: Bool, wrap: Bool) -> Int {
     let mesh = &textured.mesh;
     if canvas.w < 1 || canvas.h < 1 || !g3_mesh_valid(mesh) {
@@ -2742,8 +2792,16 @@ fn g3_render_textured(canvas: &mut GfxCanvas, textured: &G3TexturedMesh, camera:
     if textured.uvs.len() != mesh.vertices.len() * 2 {
         return 0;
     }
+    var near = camera.near;
+    if near != near || near <= 0.0 {
+        near = 0.1;
+    }
+    var far = camera.far;
+    if far != far || far <= near {
+        far = near + 1.0;
+    }
     let view = g3_mat_look_at(&camera.eye, &camera.target, &camera.up);
-    let proj = g3_mat_perspective(camera.fov_y_deg, toFloat(canvas.w) / toFloat(canvas.h), camera.near, camera.far);
+    let proj = g3_mat_perspective(camera.fov_y_deg, toFloat(canvas.w) / toFloat(canvas.h), near, far);
     var depth: List<Float> = [];
     var i = 0;
     while i < canvas.w * canvas.h {
@@ -2753,94 +2811,110 @@ fn g3_render_textured(canvas: &mut GfxCanvas, textured: &G3TexturedMesh, camera:
     var drawn = 0;
     var t = 0;
     while t < mesh.colors.len() {
-        var sx: List<Float> = [];
-        var sy: List<Float> = [];
-        var sz: List<Float> = [];
-        var iw: List<Float> = [];
-        var ok = true;
+        var poly: List<G3ClipVert> = [];
         var k = 0;
         while k < 3 {
-            let world = &mesh.vertices[mesh.indices[t * 3 + k]];
-            let view_p = g3_mat_transform_point(&view, world);
-            if 0.0 - view_p.z < camera.near {
-                ok = false;
-            }
-            let clip_x = proj.m00 * view_p.x + proj.m01 * view_p.y + proj.m02 * view_p.z + proj.m03;
-            let clip_y = proj.m10 * view_p.x + proj.m11 * view_p.y + proj.m12 * view_p.z + proj.m13;
-            let clip_z = proj.m20 * view_p.x + proj.m21 * view_p.y + proj.m22 * view_p.z + proj.m23;
-            let clip_w = proj.m30 * view_p.x + proj.m31 * view_p.y + proj.m32 * view_p.z + proj.m33;
-            if clip_w <= 0.0 {
-                ok = false;
-                sx.push(0.0); sy.push(0.0); sz.push(0.0); iw.push(0.0);
-            } else {
-                sx.push((clip_x / clip_w + 1.0) / 2.0 * toFloat(canvas.w - 1));
-                sy.push((1.0 - clip_y / clip_w) / 2.0 * toFloat(canvas.h - 1));
-                sz.push(clip_z / clip_w);
-                iw.push(1.0 / clip_w);
-            }
+            let vertex = mesh.indices[t * 3 + k];
+            let world = &mesh.vertices[vertex];
+            poly.push(G3ClipVert {
+                p: g3_mat_transform_point(&view, world),
+                u: textured.uvs[vertex * 2],
+                v: textured.uvs[vertex * 2 + 1]
+            });
             k = k + 1;
         }
-        if ok {
-            let area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]);
-            if area != 0.0 {
-                var min_x = g3_floor_int(sx[0]);
-                var max_x = g3_floor_int(sx[0]);
-                var min_y = g3_floor_int(sy[0]);
-                var max_y = g3_floor_int(sy[0]);
-                k = 1;
-                while k < 3 {
-                    if g3_floor_int(sx[k]) < min_x { min_x = g3_floor_int(sx[k]); }
-                    if g3_floor_int(sx[k]) > max_x { max_x = g3_floor_int(sx[k]); }
-                    if g3_floor_int(sy[k]) < min_y { min_y = g3_floor_int(sy[k]); }
-                    if g3_floor_int(sy[k]) > max_y { max_y = g3_floor_int(sy[k]); }
-                    k = k + 1;
+        poly = g3_clip_textured_polygon(
+            &poly, 0, near, far);
+        poly = g3_clip_textured_polygon(
+            &poly, 1, near, far);
+        if poly.len() >= 3 {
+            // Project the clipped polygon once.
+            var sx: List<Float> = [];
+            var sy: List<Float> = [];
+            var sz: List<Float> = [];
+            var iw: List<Float> = [];
+            var ok = true;
+            k = 0;
+            while k < poly.len() {
+                let view_p = &poly[k].p;
+                let clip_x = proj.m00 * view_p.x + proj.m01 * view_p.y + proj.m02 * view_p.z + proj.m03;
+                let clip_y = proj.m10 * view_p.x + proj.m11 * view_p.y + proj.m12 * view_p.z + proj.m13;
+                let clip_z = proj.m20 * view_p.x + proj.m21 * view_p.y + proj.m22 * view_p.z + proj.m23;
+                let clip_w = proj.m30 * view_p.x + proj.m31 * view_p.y + proj.m32 * view_p.z + proj.m33;
+                if clip_w <= 0.0 {
+                    ok = false;
+                    sx.push(0.0); sy.push(0.0);
+                    sz.push(0.0); iw.push(0.0);
+                } else {
+                    sx.push((clip_x / clip_w + 1.0) / 2.0 * toFloat(canvas.w - 1));
+                    sy.push((1.0 - clip_y / clip_w) / 2.0 * toFloat(canvas.h - 1));
+                    sz.push(clip_z / clip_w);
+                    iw.push(1.0 / clip_w);
                 }
-                if min_x < 0 { min_x = 0; }
-                if min_y < 0 { min_y = 0; }
-                if max_x >= canvas.w { max_x = canvas.w - 1; }
-                if max_y >= canvas.h { max_y = canvas.h - 1; }
-                var y = min_y;
-                while y <= max_y {
-                    var x = min_x;
-                    while x <= max_x {
-                        let px = toFloat(x);
-                        let py = toFloat(y);
-                        let w0 = ((sx[1] - px) * (sy[2] - py) - (sx[2] - px) * (sy[1] - py)) / area;
-                        let w1 = ((sx[2] - px) * (sy[0] - py) - (sx[0] - px) * (sy[2] - py)) / area;
-                        let w2 = 1.0 - w0 - w1;
-                        if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
-                            let z = w0 * sz[0] + w1 * sz[1] + w2 * sz[2];
-                            let at = y * canvas.w + x;
-                            if z < depth[at] {
-                                let denom = w0 * iw[0] + w1 * iw[1] + w2 * iw[2];
-                                var u = 0.0;
-                                var v = 0.0;
-                                k = 0;
-                                while k < 3 {
-                                    var weight = w2;
-                                    if k == 0 {
-                                        weight = w0;
-                                    }
-                                    if k == 1 {
-                                        weight = w1;
-                                    }
-                                    let vertex = mesh.indices[t * 3 + k];
-                                    u = u + weight * iw[k] * textured.uvs[vertex * 2];
-                                    v = v + weight * iw[k] * textured.uvs[vertex * 2 + 1];
-                                    k = k + 1;
-                                }
-                                if denom != 0.0 {
-                                    u = u / denom;
-                                    v = v / denom;
-                                }
-                                depth[at] = z;
-                                canvas.pixels[at] = g3_texture_sample(&textured.texture, u, v, bilinear, wrap);
-                            }
-                        }
-                        x = x + 1;
+                k = k + 1;
+            }
+            var drew_triangle = false;
+            var fan = 1;
+            while ok && fan + 1 < poly.len() {
+                var idx: List<Int> = [];
+                idx.push(0);
+                idx.push(fan);
+                idx.push(fan + 1);
+                let area = (sx[idx[1]] - sx[idx[0]]) * (sy[idx[2]] - sy[idx[0]]) - (sx[idx[2]] - sx[idx[0]]) * (sy[idx[1]] - sy[idx[0]]);
+                if area != 0.0 {
+                    var min_x = g3_floor_int(sx[idx[0]]);
+                    var max_x = min_x;
+                    var min_y = g3_floor_int(sy[idx[0]]);
+                    var max_y = min_y;
+                    k = 1;
+                    while k < 3 {
+                        if g3_floor_int(sx[idx[k]]) < min_x { min_x = g3_floor_int(sx[idx[k]]); }
+                        if g3_floor_int(sx[idx[k]]) > max_x { max_x = g3_floor_int(sx[idx[k]]); }
+                        if g3_floor_int(sy[idx[k]]) < min_y { min_y = g3_floor_int(sy[idx[k]]); }
+                        if g3_floor_int(sy[idx[k]]) > max_y { max_y = g3_floor_int(sy[idx[k]]); }
+                        k = k + 1;
                     }
-                    y = y + 1;
+                    if min_x < 0 { min_x = 0; }
+                    if min_y < 0 { min_y = 0; }
+                    if max_x >= canvas.w { max_x = canvas.w - 1; }
+                    if max_y >= canvas.h { max_y = canvas.h - 1; }
+                    var y = min_y;
+                    while y <= max_y {
+                        var x = min_x;
+                        while x <= max_x {
+                            let px = toFloat(x);
+                            let py = toFloat(y);
+                            let w0 = ((sx[idx[1]] - px) * (sy[idx[2]] - py) - (sx[idx[2]] - px) * (sy[idx[1]] - py)) / area;
+                            let w1 = ((sx[idx[2]] - px) * (sy[idx[0]] - py) - (sx[idx[0]] - px) * (sy[idx[2]] - py)) / area;
+                            let w2 = 1.0 - w0 - w1;
+                            if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                                let z = w0 * sz[idx[0]] + w1 * sz[idx[1]] + w2 * sz[idx[2]];
+                                let at = y * canvas.w + x;
+                                if z < depth[at] {
+                                    let denom = w0 * iw[idx[0]] + w1 * iw[idx[1]] + w2 * iw[idx[2]];
+                                    var u = w0 * iw[idx[0]] * poly[idx[0]].u
+                                        + w1 * iw[idx[1]] * poly[idx[1]].u
+                                        + w2 * iw[idx[2]] * poly[idx[2]].u;
+                                    var v = w0 * iw[idx[0]] * poly[idx[0]].v
+                                        + w1 * iw[idx[1]] * poly[idx[1]].v
+                                        + w2 * iw[idx[2]] * poly[idx[2]].v;
+                                    if denom != 0.0 {
+                                        u = u / denom;
+                                        v = v / denom;
+                                    }
+                                    depth[at] = z;
+                                    canvas.pixels[at] = g3_texture_sample(&textured.texture, u, v, bilinear, wrap);
+                                }
+                            }
+                            x = x + 1;
+                        }
+                        y = y + 1;
+                    }
+                    drew_triangle = true;
                 }
+                fan = fan + 1;
+            }
+            if drew_triangle {
                 drawn = drawn + 1;
             }
         }

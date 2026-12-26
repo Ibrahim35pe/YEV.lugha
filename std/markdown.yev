@@ -34,13 +34,24 @@
 //     document structure without rendering.
 //
 // Documented limits/differences:
-//   * Tabs are expanded to spaces (4-column stops) up front,
-//     including inside code blocks.
-//   * Link reference definitions inside list items are not
-//     collected (top level and blockquotes are).
-//   * Emphasis matching is a simplified delimiter search, not the
-//     full CommonMark delimiter-stack algorithm; pathological
-//     nesting such as "*a **b* c**" may differ.
+//   * Tabs expand to 4-column stops only in block indentation
+//     (leading space, quote/list markers); tabs inside code
+//     blocks, code spans and paragraph text are preserved, as
+//     in CommonMark.
+//   * Link reference and footnote definitions are collected at
+//     top level, in blockquotes, and in list items (first line
+//     of an item or a block after a blank line); a definition
+//     continuing a paragraph inside an item stays paragraph
+//     text, as in CommonMark.
+//   * Emphasis/strong (* and _) use the CommonMark
+//     delimiter-stack algorithm (flanking rules, rule of 3),
+//     so pathological nesting such as "*a **b* c**" matches
+//     the reference. Flanking classification is byte-based:
+//     ASCII whitespace/punctuation exactly, a multibyte
+//     character counts as a letter (Unicode punctuation
+//     adjacent to a delimiter is the named remainder).
+//     Strikethrough/highlight/sub/superscript keep the
+//     simpler search and do not span emphasis boundaries.
 //   * Emoji shortcodes cover a common subset, not GitHub's full
 //     table; unknown names stay literal.
 struct MdHeading {
@@ -1053,8 +1064,124 @@ fn md_contains_text(haystack: &String, needle: &String) -> Bool {
     return false;
 }
 
+
+// Append a rendered HTML piece as an inline node.
+fn md_node_html(kinds: &mut List<Int>, texts: &mut List<String>, dchars: &mut List<Int>, dcounts: &mut List<Int>, dopen: &mut List<Bool>, dclose: &mut List<Bool>, html: &String) -> Unit {
+    kinds.push(0);
+    texts.push(html.slice(0, html.len()));
+    dchars.push(0);
+    dcounts.push(0);
+    dopen.push(false);
+    dclose.push(false);
+}
+
+fn md_node_insert(kinds: &mut List<Int>, texts: &mut List<String>, dchars: &mut List<Int>, dcounts: &mut List<Int>, dopen: &mut List<Bool>, dclose: &mut List<Bool>, at: Int, html: &String) -> Unit {
+    kinds.push(0); texts.push(""); dchars.push(0); dcounts.push(0); dopen.push(false); dclose.push(false);
+    var i = kinds.len() - 1;
+    while i > at {
+        kinds[i] = kinds[i - 1];
+        texts[i] = texts[i - 1].slice(0, texts[i - 1].len());
+        dchars[i] = dchars[i - 1];
+        dcounts[i] = dcounts[i - 1];
+        dopen[i] = dopen[i - 1];
+        dclose[i] = dclose[i - 1];
+        i = i - 1;
+    }
+    kinds[at] = 0;
+    texts[at] = html.slice(0, html.len());
+    dchars[at] = 0;
+    dcounts[at] = 0;
+    dopen[at] = false;
+    dclose[at] = false;
+}
+
+// The CommonMark delimiter-stack algorithm (appendix of the
+// spec): scan closers in order, match the nearest preceding
+// opener of the same character subject to the rule of 3,
+// wrap the nodes between in <em> (1 delimiter) or <strong>
+// (2), and remove delimiter runs between a matched pair
+// from the stack (they stay as literal text).
+fn md_process_emphasis(kinds: &mut List<Int>, texts: &mut List<String>, dchars: &mut List<Int>, dcounts: &mut List<Int>, dopen: &mut List<Bool>, dclose: &mut List<Bool>) -> Unit {
+    var ci = 0;
+    while ci < kinds.len() {
+        if kinds[ci] != 1 || !dclose[ci] || dcounts[ci] == 0 {
+            ci = ci + 1;
+        } else {
+            var oi = ci - 1;
+            var matched = 0 - 1;
+            while oi >= 0 && matched < 0 {
+                if kinds[oi] == 1 && dchars[oi] == dchars[ci] && dopen[oi] && dcounts[oi] > 0 {
+                    let odd = (dclose[oi] || dopen[ci]) && (dcounts[oi] + dcounts[ci]) % 3 == 0 && !(dcounts[oi] % 3 == 0 && dcounts[ci] % 3 == 0);
+                    if !odd {
+                        matched = oi;
+                    }
+                }
+                oi = oi - 1;
+            }
+            if matched < 0 {
+                if !dopen[ci] {
+                    // Cannot open either: literal, off the stack.
+                    var lit = "";
+                    var r = 0;
+                    while r < dcounts[ci] {
+                        lit = lit + byte_string(dchars[ci]);
+                        r = r + 1;
+                    }
+                    kinds[ci] = 0;
+                    texts[ci] = lit;
+                    dcounts[ci] = 0;
+                }
+                ci = ci + 1;
+            } else {
+                var use = 1;
+                if dcounts[matched] >= 2 && dcounts[ci] >= 2 {
+                    use = 2;
+                }
+                dcounts[matched] = dcounts[matched] - use;
+                dcounts[ci] = dcounts[ci] - use;
+                // Delimiters between the pair leave the stack.
+                var between = matched + 1;
+                while between < ci {
+                    if kinds[between] == 1 {
+                        var lit = "";
+                        var r = 0;
+                        while r < dcounts[between] {
+                            lit = lit + byte_string(dchars[between]);
+                            r = r + 1;
+                        }
+                        kinds[between] = 0;
+                        texts[between] = lit;
+                        dcounts[between] = 0;
+                    }
+                    between = between + 1;
+                }
+                var open_tag = "<em>";
+                var close_tag = "</em>";
+                if use == 2 {
+                    open_tag = "<strong>";
+                    close_tag = "</strong>";
+                }
+                md_node_insert(kinds, texts, dchars, dcounts, dopen, dclose, ci, &close_tag);
+                md_node_insert(kinds, texts, dchars, dcounts, dopen, dclose, matched + 1, &open_tag);
+                ci = ci + 2;
+                if dcounts[ci] == 0 {
+                    ci = ci + 1;
+                }
+            }
+        }
+    }
+}
+
 fn md_inline(ctx: &mut MdCtx, s: &String) -> String {
-    var pieces: List<String> = [];
+    // Inline nodes: kind 0 = rendered HTML piece, kind 1 =
+    // emphasis delimiter run (* or _) awaiting the
+    // delimiter-stack pass below.
+    var kinds: List<Int> = [];
+    var texts: List<String> = [];
+    var dchars: List<Int> = [];
+    var dcounts: List<Int> = [];
+    var dopen: List<Bool> = [];
+    var dclose: List<Bool> = [];
     var i = 0;
     while i < s.len() {
         let b = s.byte_at(i);
@@ -1069,17 +1196,17 @@ fn md_inline(ctx: &mut MdCtx, s: &String) -> String {
             }
             if close >= 0 {
                 let content = s.slice(i + 2, close);
-                pieces.push("<span class=\"math math-inline\">" + md_escape_html(&content) + "</span>");
+                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("<span class=\"math math-inline\">" + md_escape_html(&content) + "</span>"));
                 i = close + 2;
             } else {
-                pieces.push("(");
+                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("("));
                 i = i + 2;
             }
         } else if b == 92 && i + 1 < s.len() && s.byte_at(i + 1) == 10 {
-            pieces.push("<br />\n");
+            md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("<br />\n"));
             i = i + 2;
         } else if b == 92 && i + 1 < s.len() && md_is_punct(s.byte_at(i + 1)) {
-            pieces.push(md_escape_html(&s.slice(i + 1, i + 2)));
+            md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &(md_escape_html(&s.slice(i + 1, i + 2))));
             i = i + 2;
         } else if b == 96 {
             var run = 0;
@@ -1103,7 +1230,7 @@ fn md_inline(ctx: &mut MdCtx, s: &String) -> String {
                 }
             }
             if close < 0 {
-                pieces.push(s.slice(i, i + run));
+                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &(s.slice(i, i + run)));
                 i = i + run;
             } else {
                 var content = s.slice(i + run, close);
@@ -1129,15 +1256,17 @@ fn md_inline(ctx: &mut MdCtx, s: &String) -> String {
                 if content.len() > 2 && content.byte_at(0) == 32 && content.byte_at(content.len() - 1) == 32 && md_trim(&content).len() > 0 {
                     content = content.slice(1, content.len() - 1);
                 }
-                pieces.push("<code>" + md_escape_html(&content) + "</code>");
+                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("<code>" + md_escape_html(&content) + "</code>"));
                 i = close + run;
             }
         } else if b == 33 && i + 1 < s.len() && s.byte_at(i + 1) == 91 {
-            let end = md_render_link(ctx, s, i + 1, true, &mut pieces);
+            var link_pieces: List<String> = [];
+            let end = md_render_link(ctx, s, i + 1, true, &mut link_pieces);
             if end < 0 {
-                pieces.push("!");
+                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &"!");
                 i = i + 1;
             } else {
+                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &md_join_pieces(&link_pieces));
                 i = end;
             }
         } else if b == 91 && i + 2 < s.len() && s.byte_at(i + 1) == 94 {
@@ -1166,21 +1295,23 @@ fn md_inline(ctx: &mut MdCtx, s: &String) -> String {
                     if ctx.footnote_ref_counts[number - 1] > 1 {
                         ref_id = ref_id + "-" + md_int_to_string(ctx.footnote_ref_counts[number - 1]);
                     }
-                    pieces.push("<sup><a href=\"#fn-" + md_escape_attr(&norm) + "\" id=\"" + md_escape_attr(&ref_id) + "\">" + md_int_to_string(number) + "</a></sup>");
+                    md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("<sup><a href=\"#fn-" + md_escape_attr(&norm) + "\" id=\"" + md_escape_attr(&ref_id) + "\">" + md_int_to_string(number) + "</a></sup>"));
                     i = close + 1;
                     handled_fn = true;
                 }
             }
             if !handled_fn {
-                pieces.push("[");
+                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("["));
                 i = i + 1;
             }
         } else if b == 91 {
-            let end = md_render_link(ctx, s, i, false, &mut pieces);
+            var link_pieces: List<String> = [];
+            let end = md_render_link(ctx, s, i, false, &mut link_pieces);
             if end < 0 {
-                pieces.push("[");
+                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &"[");
                 i = i + 1;
             } else {
+                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &md_join_pieces(&link_pieces));
                 i = end;
             }
         } else if b == 60 {
@@ -1239,107 +1370,106 @@ fn md_inline(ctx: &mut MdCtx, s: &String) -> String {
                     if is_email {
                         href = "mailto:" + href;
                     }
-                    pieces.push("<a href=\"" + md_escape_attr(&href) + "\">" + md_escape_html(&inner) + "</a>");
+                    md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("<a href=\"" + md_escape_attr(&href) + "\">" + md_escape_html(&inner) + "</a>"));
                     i = j + 1;
                     handled = true;
                 } else if inner.byte_at(0) >= 65 && inner.byte_at(0) <= 90 || inner.byte_at(0) >= 97 && inner.byte_at(0) <= 122 || inner.byte_at(0) == 47 || inner.byte_at(0) == 33 || inner.byte_at(0) == 63 {
                     if ctx.escape_raw {
-                        pieces.push(md_escape_html(&s.slice(i, j + 1)));
+                        md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &(md_escape_html(&s.slice(i, j + 1))));
                     } else {
-                        pieces.push(s.slice(i, j + 1));
+                        md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &(s.slice(i, j + 1)));
                     }
                     i = j + 1;
                     handled = true;
                 }
             }
             if !handled {
-                pieces.push("&lt;");
+                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("&lt;"));
                 i = i + 1;
             }
         } else if b == 38 {
             let len = md_entity_len(s, i);
             if len > 0 {
-                pieces.push(md_escape_html(&md_decode_entity(&s.slice(i + 1, i + len - 1))));
+                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &(md_escape_html(&md_decode_entity(&s.slice(i + 1, i + len - 1)))));
                 i = i + len;
             } else {
-                pieces.push("&amp;");
+                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("&amp;"));
                 i = i + 1;
             }
-        } else if (b == 42 || b == 95) && i + 1 < s.len() && s.byte_at(i + 1) != 32 && s.byte_at(i + 1) != 10 && !(b == 95 && i > 0 && md_is_alnum(s.byte_at(i - 1))) {
+        } else if b == 42 || b == 95 {
             var run = 0;
             while i + run < s.len() && s.byte_at(i + run) == b {
                 run = run + 1;
             }
-            var rendered = false;
-            if run >= 3 {
-                let close = md_find_em_close(s, i + 3, b, 3);
-                if close >= 0 {
-                    let content = s.slice(i + 3, close);
-                    pieces.push("<em><strong>" + md_inline(ctx, &content) + "</strong></em>");
-                    i = close + 3;
-                    rendered = true;
-                }
+            // CommonMark flanking: class of the neighbouring
+            // characters (start/end count as whitespace).
+            var prev_ws = true;
+            var prev_punct = false;
+            if i > 0 {
+                let pb = s.byte_at(i - 1);
+                prev_ws = pb == 32 || pb == 10 || pb == 9 || pb == 13;
+                prev_punct = md_is_punct(pb);
             }
-            if !rendered && run >= 2 {
-                let close = md_find_em_close(s, i + 2, b, 2);
-                if close >= 0 {
-                    let content = s.slice(i + 2, close);
-                    pieces.push("<strong>" + md_inline(ctx, &content) + "</strong>");
-                    i = close + 2;
-                    rendered = true;
-                }
+            var next_ws = true;
+            var next_punct = false;
+            if i + run < s.len() {
+                let nb = s.byte_at(i + run);
+                next_ws = nb == 32 || nb == 10 || nb == 9 || nb == 13;
+                next_punct = md_is_punct(nb);
             }
-            if !rendered {
-                let close = md_find_em_close(s, i + 1, b, 1);
-                if close >= 0 {
-                    let content = s.slice(i + 1, close);
-                    pieces.push("<em>" + md_inline(ctx, &content) + "</em>");
-                    i = close + 1;
-                    rendered = true;
-                }
+            let left_flanking = !next_ws && (!next_punct || prev_ws || prev_punct);
+            let right_flanking = !prev_ws && (!prev_punct || next_ws || next_punct);
+            var can_open = left_flanking;
+            var can_close = right_flanking;
+            if b == 95 {
+                can_open = left_flanking && (!right_flanking || prev_punct);
+                can_close = right_flanking && (!left_flanking || next_punct);
             }
-            if !rendered {
-                pieces.push(s.slice(i, i + run));
-                i = i + run;
-            }
+            kinds.push(1);
+            texts.push("");
+            dchars.push(b);
+            dcounts.push(run);
+            dopen.push(can_open);
+            dclose.push(can_close);
+            i = i + run;
         } else if b == 126 && i + 2 < s.len() && s.byte_at(i + 1) == 126 && s.byte_at(i + 2) != 32 {
             let close = md_find_em_close(s, i + 2, 126, 2);
             if close >= 0 {
                 let content = s.slice(i + 2, close);
-                pieces.push("<del>" + md_inline(ctx, &content) + "</del>");
+                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("<del>" + md_inline(ctx, &content) + "</del>"));
                 i = close + 2;
             } else {
-                pieces.push("~~");
+                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("~~"));
                 i = i + 2;
             }
         } else if b == 61 && i + 2 < s.len() && s.byte_at(i + 1) == 61 && s.byte_at(i + 2) != 32 && s.byte_at(i + 2) != 61 {
             let close = md_find_em_close(s, i + 2, 61, 2);
             if close >= 0 {
                 let content = s.slice(i + 2, close);
-                pieces.push("<mark>" + md_inline(ctx, &content) + "</mark>");
+                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("<mark>" + md_inline(ctx, &content) + "</mark>"));
                 i = close + 2;
             } else {
-                pieces.push("==");
+                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("=="));
                 i = i + 2;
             }
         } else if b == 126 && i + 1 < s.len() && s.byte_at(i + 1) != 126 && s.byte_at(i + 1) != 32 {
             let close = md_find_em_close(s, i + 1, 126, 1);
             if close >= 0 {
                 let content = s.slice(i + 1, close);
-                pieces.push("<sub>" + md_inline(ctx, &content) + "</sub>");
+                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("<sub>" + md_inline(ctx, &content) + "</sub>"));
                 i = close + 1;
             } else {
-                pieces.push("~");
+                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("~"));
                 i = i + 1;
             }
         } else if b == 94 && i + 1 < s.len() && s.byte_at(i + 1) != 32 {
             let close = md_find_em_close(s, i + 1, 94, 1);
             if close >= 0 {
                 let content = s.slice(i + 1, close);
-                pieces.push("<sup>" + md_inline(ctx, &content) + "</sup>");
+                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("<sup>" + md_inline(ctx, &content) + "</sup>"));
                 i = close + 1;
             } else {
-                pieces.push("^");
+                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("^"));
                 i = i + 1;
             }
         } else if b == 36 && i + 1 < s.len() && s.byte_at(i + 1) != 32 && s.byte_at(i + 1) != 36 {
@@ -1353,10 +1483,10 @@ fn md_inline(ctx: &mut MdCtx, s: &String) -> String {
             }
             if close > i + 1 {
                 let content = s.slice(i + 1, close);
-                pieces.push("<span class=\"math math-inline\">" + md_escape_html(&content) + "</span>");
+                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("<span class=\"math math-inline\">" + md_escape_html(&content) + "</span>"));
                 i = close + 1;
             } else {
-                pieces.push("$");
+                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("$"));
                 i = i + 1;
             }
         } else if b == 58 {
@@ -1368,13 +1498,13 @@ fn md_inline(ctx: &mut MdCtx, s: &String) -> String {
             if j > i + 1 && j < s.len() && s.byte_at(j) == 58 {
                 let glyph = md_emoji(&s.slice(i + 1, j));
                 if glyph.len() > 0 {
-                    pieces.push(glyph);
+                    md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &(glyph));
                     i = j + 1;
                     rendered_emoji = true;
                 }
             }
             if !rendered_emoji {
-                pieces.push(":");
+                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &(":"));
                 i = i + 1;
             }
         } else if (b == 104 || b == 119) && (i == 0 || s.byte_at(i - 1) == 32 || s.byte_at(i - 1) == 10 || s.byte_at(i - 1) == 40) && md_autolink_at(s, i) > 0 {
@@ -1384,7 +1514,7 @@ fn md_inline(ctx: &mut MdCtx, s: &String) -> String {
             if url.len() > 4 && url.slice(0, 4) == "www." {
                 href = "http://" + href;
             }
-            pieces.push("<a href=\"" + md_escape_attr(&href) + "\">" + md_escape_html(&url) + "</a>");
+            md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("<a href=\"" + md_escape_attr(&href) + "\">" + md_escape_html(&url) + "</a>"));
             i = end;
         } else if b == 32 {
             // Hard break: two or more spaces before a newline.
@@ -1393,10 +1523,10 @@ fn md_inline(ctx: &mut MdCtx, s: &String) -> String {
                 j = j + 1;
             }
             if j - i >= 2 && j < s.len() && s.byte_at(j) == 10 {
-                pieces.push("<br />\n");
+                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &("<br />\n"));
                 i = j + 1;
             } else {
-                pieces.push(s.slice(i, j));
+                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &(s.slice(i, j)));
                 i = j;
             }
         } else {
@@ -1413,13 +1543,30 @@ fn md_inline(ctx: &mut MdCtx, s: &String) -> String {
                 j = j + 1;
             }
             if j == i {
-                pieces.push(md_escape_html(&s.slice(i, i + 1)));
+                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &(md_escape_html(&s.slice(i, i + 1))));
                 i = i + 1;
             } else {
-                pieces.push(md_escape_html(&s.slice(i, j)));
+                md_node_html(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose, &(md_escape_html(&s.slice(i, j))));
                 i = j;
             }
         }
+    }
+    md_process_emphasis(&mut kinds, &mut texts, &mut dchars, &mut dcounts, &mut dopen, &mut dclose);
+    var pieces: List<String> = [];
+    var n = 0;
+    while n < kinds.len() {
+        if kinds[n] == 1 {
+            var left = "";
+            var r = 0;
+            while r < dcounts[n] {
+                left = left + byte_string(dchars[n]);
+                r = r + 1;
+            }
+            pieces.push(left);
+        } else {
+            pieces.push(texts[n].slice(0, texts[n].len()));
+        }
+        n = n + 1;
     }
     return md_join_pieces(&pieces);
 }
@@ -1550,60 +1697,106 @@ fn md_dedent(line: &String, count: Int) -> String {
     return line.slice(i, line.len());
 }
 
-fn md_preprocess(s: &String) -> List<String> {
-    // Normalize line endings, expand tabs to 4-column stops.
-    var pieces: List<String> = [];
+fn md_expand_prefix_tabs(line: &String) -> String {
+    // Expand tabs in block indentation only: leading whitespace,
+    // blockquote markers and list markers (repeated for nesting).
+    // Tabs in content (code, code spans, text) are preserved.
+    var out = "";
     var col = 0;
     var i = 0;
-    var run_start = 0;
+    var prefix = true;
+    while prefix && i < line.len() {
+        let b = line.byte_at(i);
+        if b == 32 {
+            out = out + " ";
+            col = col + 1;
+            i = i + 1;
+        } else if b == 9 {
+            var spaces = 4 - col % 4;
+            while spaces > 0 {
+                out = out + " ";
+                col = col + 1;
+                spaces = spaces - 1;
+            }
+            i = i + 1;
+        } else if b == 62 {
+            out = out + ">";
+            col = col + 1;
+            i = i + 1;
+        } else if (b == 45 || b == 42 || b == 43) && i + 1 < line.len() && (line.byte_at(i + 1) == 32 || line.byte_at(i + 1) == 9) {
+            out = out + byte_string(b);
+            col = col + 1;
+            i = i + 1;
+        } else if b >= 48 && b <= 57 {
+            var j = i;
+            while j < line.len() && line.byte_at(j) >= 48 && line.byte_at(j) <= 57 {
+                j = j + 1;
+            }
+            if j < line.len() && (line.byte_at(j) == 46 || line.byte_at(j) == 41) && j + 1 < line.len() && (line.byte_at(j + 1) == 32 || line.byte_at(j + 1) == 9) {
+                out = out + line.slice(i, j + 1);
+                col = col + (j + 1 - i);
+                i = j + 1;
+            } else {
+                prefix = false;
+            }
+        } else {
+            prefix = false;
+        }
+    }
+    return out + line.slice(i, line.len());
+}
+
+fn md_preprocess(s: &String) -> List<String> {
+    // Normalize line endings; expand indentation tabs (above).
+    // Fenced code content is preserved byte for byte.
+    var raw_lines: List<String> = [];
+    var start = 0;
+    var i = 0;
     while i < s.len() {
         let b = s.byte_at(i);
-        if b == 9 || b == 13 {
-            if i > run_start {
-                pieces.push(s.slice(run_start, i));
-            }
-            if b == 9 {
-                var spaces = 4 - col % 4;
-                var pad = "";
-                while spaces > 0 {
-                    pad = pad + " ";
-                    spaces = spaces - 1;
-                }
-                pieces.push(pad);
-                col = col + (4 - col % 4);
-            } else {
-                pieces.push("\n");
-                col = 0;
-                if i + 1 < s.len() && s.byte_at(i + 1) == 10 {
-                    i = i + 1;
-                }
+        if b == 10 || b == 13 {
+            raw_lines.push(s.slice(start, i));
+            if b == 13 && i + 1 < s.len() && s.byte_at(i + 1) == 10 {
+                i = i + 1;
             }
             i = i + 1;
-            run_start = i;
+            start = i;
         } else {
-            if b == 10 {
-                col = 0;
-            } else {
-                col = col + 1;
-            }
             i = i + 1;
         }
     }
-    if s.len() > run_start {
-        pieces.push(s.slice(run_start, s.len()));
-    }
-    let text = md_join_pieces(&pieces);
+    raw_lines.push(s.slice(start, s.len()));
     var lines: List<String> = [];
-    var start = 0;
-    var j = 0;
-    while j < text.len() {
-        if text.byte_at(j) == 10 {
-            lines.push(text.slice(start, j));
-            start = j + 1;
+    var in_fence = false;
+    var fence_ch = 0;
+    var fence_run = 0;
+    var n = 0;
+    while n < raw_lines.len() {
+        if in_fence {
+            var ch: List<Int> = [0];
+            var info: List<String> = [""];
+            let expanded = md_expand_prefix_tabs(&raw_lines[n]);
+            let run = md_fence(&expanded, &mut ch, &mut info);
+            if run >= fence_run && ch[0] == fence_ch && info[0].len() == 0 {
+                in_fence = false;
+                lines.push(expanded);
+            } else {
+                lines.push(raw_lines[n].slice(0, raw_lines[n].len()));
+            }
+        } else {
+            let expanded = md_expand_prefix_tabs(&raw_lines[n]);
+            var ch: List<Int> = [0];
+            var info: List<String> = [""];
+            let run = md_fence(&expanded, &mut ch, &mut info);
+            if run > 0 {
+                in_fence = true;
+                fence_ch = ch[0];
+                fence_run = run;
+            }
+            lines.push(expanded);
         }
-        j = j + 1;
+        n = n + 1;
     }
-    lines.push(text.slice(start, text.len()));
     return lines;
 }
 
@@ -2011,12 +2204,19 @@ fn md_render_def_list(ctx: &mut MdCtx, lines: &List<String>, pos: &mut List<Int>
     return md_join_pieces(&pieces);
 }
 
+// A collected reference/footnote definition line, replaced by
+// this sentinel so block structure (list looseness, quote
+// continuation) is preserved while the text disappears.
+fn md_is_refdef_sentinel(line: &String) -> Bool {
+    return md_trim(line) == byte_string(1) + "refdef";
+}
+
 fn md_blocks(ctx: &mut MdCtx, lines: &List<String>, tight: Bool) -> String {
     var pieces: List<String> = [];
     var i = 0;
     while i < lines.len() {
         let line = lines[i].slice(0, lines[i].len());
-        if md_line_blank(&line) {
+        if md_line_blank(&line) || md_is_refdef_sentinel(&line) {
             i = i + 1;
         } else {
             var fence_ch: List<Int> = [0];
@@ -2548,12 +2748,19 @@ fn md_render_list(ctx: &mut MdCtx, lines: &List<String>, pos: &mut List<Int>) ->
     return md_join_pieces(&pieces);
 }
 
-// Collects top-level link reference definitions, blanking their
-// lines. First definition of an id wins, as in CommonMark.
+// Collects link reference and footnote definitions, replacing
+// their lines with a sentinel (md_is_refdef_sentinel). First
+// definition of an id wins, as in CommonMark. Definitions count
+// at top level, inside blockquotes, as the first content of a
+// list item, and as a block inside a list item after a blank
+// line; one continuing a paragraph inside an item is paragraph
+// text and is left alone.
 fn md_collect_refs(ctx: &mut MdCtx, lines: &mut List<String>) -> Unit {
     var in_fence = false;
     var fence_ch = 0;
     var fence_run = 0;
+    var prev_blank = true;
+    var list_indent = 0 - 1;
     var i = 0;
     while i < lines.len() {
         var ch: List<Int> = [0];
@@ -2563,42 +2770,69 @@ fn md_collect_refs(ctx: &mut MdCtx, lines: &mut List<String>) -> Unit {
             if run >= fence_run && ch[0] == fence_ch && info[0].len() == 0 {
                 in_fence = false;
             }
+            prev_blank = false;
             i = i + 1;
         } else if run > 0 {
             in_fence = true;
             fence_ch = ch[0];
             fence_run = run;
+            prev_blank = false;
+            i = i + 1;
+        } else if md_line_blank(&lines[i]) {
+            prev_blank = true;
             i = i + 1;
         } else {
             let indent = md_line_indent(&lines[i]);
             var content = lines[i].slice(indent, lines[i].len());
-            // Reference definitions inside blockquotes count too.
-            var stripped_quote = false;
             while md_is_quote_line(&content) {
-                content = md_quote_content(&content);
-                stripped_quote = true;
+                content = md_trim(&md_quote_content(&content));
             }
-            if stripped_quote {
-                content = md_trim(&content);
+            // Strip list markers (nested items included): a
+            // definition as an item's first content counts.
+            var marker_found = false;
+            var stripping = true;
+            while stripping {
+                var k: List<Int> = [0];
+                var m: List<Int> = [0];
+                var sn: List<Int> = [0];
+                var ci: List<Int> = [0];
+                let width = md_list_marker(&content, &mut k, &mut m, &mut sn, &mut ci);
+                if width > 0 && ci[0] < content.len() {
+                    content = md_trim(&content.slice(ci[0], content.len()));
+                    marker_found = true;
+                    if list_indent < 0 || indent < list_indent {
+                        list_indent = indent;
+                    }
+                } else {
+                    stripping = false;
+                }
+            }
+            var candidate = false;
+            if marker_found {
+                candidate = indent <= 3 || prev_blank || list_indent >= 0;
+            } else if indent <= 3 {
+                // Inside a list item, an indented definition
+                // continuing a paragraph is paragraph text.
+                candidate = !(list_indent >= 0 && indent > list_indent && !prev_blank);
+            } else if indent <= 7 && list_indent >= 0 && prev_blank {
+                candidate = true;
             }
             var consumed = false;
-            if indent <= 3 && content.len() > 4 && content.byte_at(0) == 91 && content.byte_at(1) == 94 {
+            if candidate && content.len() > 4 && content.byte_at(0) == 91 && content.byte_at(1) == 94 {
                 let close = md_find_bracket_close(&content, 0);
                 if close > 2 && close + 1 < content.len() && content.byte_at(close + 1) == 58 {
                     let label = content.slice(2, close);
                     var text = md_trim(&content.slice(close + 2, content.len()));
-                    lines[i] = "";
+                    lines[i] = md_refdef_replacement(&lines[i]);
                     i = i + 1;
-                    // Indented continuation lines belong to the note.
                     var cont_done = false;
                     while i < lines.len() && !cont_done {
                         if md_line_indent(&lines[i]) >= 4 && !md_line_blank(&lines[i]) {
                             text = text + "\n" + md_dedent(&lines[i], 4);
-                            lines[i] = "";
+                            lines[i] = md_refdef_replacement(&lines[i]);
                             i = i + 1;
                         } else if md_line_blank(&lines[i]) && i + 1 < lines.len() && md_line_indent(&lines[i + 1]) >= 4 {
                             text = text + "\n";
-                            lines[i] = "";
                             i = i + 1;
                         } else {
                             cont_done = true;
@@ -2612,7 +2846,7 @@ fn md_collect_refs(ctx: &mut MdCtx, lines: &mut List<String>) -> Unit {
                     i = i - 1;
                 }
             }
-            if indent <= 3 && content.len() > 2 && content.byte_at(0) == 91 {
+            if candidate && !consumed && content.len() > 2 && content.byte_at(0) == 91 {
                 let close = md_find_bracket_close(&content, 0);
                 if close > 1 && close + 1 < content.len() && content.byte_at(close + 1) == 58 {
                     let label = content.slice(1, close);
@@ -2628,12 +2862,16 @@ fn md_collect_refs(ctx: &mut MdCtx, lines: &mut List<String>) -> Unit {
                                 ctx.ref_urls.push(url[0].slice(0, url[0].len()));
                                 ctx.ref_titles.push(title[0].slice(0, title[0].len()));
                             }
-                            lines[i] = "";
+                            lines[i] = md_refdef_replacement(&lines[i]);
                             consumed = true;
                         }
                     }
                 }
             }
+            if !marker_found && indent <= list_indent {
+                list_indent = 0 - 1;
+            }
+            prev_blank = false;
             i = i + 1;
             if consumed {
                 // A title may sit alone on the next line.
@@ -2645,7 +2883,7 @@ fn md_collect_refs(ctx: &mut MdCtx, lines: &mut List<String>) -> Unit {
                         let fake2 = "(x " + next + ")";
                         if md_parse_link_target(&fake2, 0, &mut url2, &mut title2) == fake2.len() {
                             ctx.ref_titles[ctx.ref_titles.len() - 1] = title2[0].slice(0, title2[0].len());
-                            lines[i] = "";
+                            lines[i] = md_refdef_replacement(&lines[i]);
                             i = i + 1;
                         }
                     }
@@ -2653,6 +2891,20 @@ fn md_collect_refs(ctx: &mut MdCtx, lines: &mut List<String>) -> Unit {
             }
         }
     }
+}
+
+// The sentinel line replacing a collected definition: the
+// original block prefix (indent, quote/list markers) is kept so
+// the surrounding block structure is unchanged.
+fn md_refdef_replacement(line: &String) -> String {
+    var at = 0;
+    while at < line.len() && line.byte_at(at) != 91 {
+        at = at + 1;
+    }
+    if at >= line.len() {
+        at = md_line_indent(line);
+    }
+    return line.slice(0, at) + byte_string(1) + "refdef";
 }
 
 fn md_new_ctx(escape_raw: Bool) -> MdCtx {
