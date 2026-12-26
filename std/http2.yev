@@ -62,6 +62,14 @@
 // RFC 9218 priority fields + PRIORITY_UPDATE and a
 // prioritised DATA batch scheduler, Alt-Svc parsing and a
 // connection-coalescing decision, extended CONNECT helper.
+// Closure batch 11: extended CONNECT (RFC 8441) completed --
+// SETTINGS_ENABLE_CONNECT_PROTOCOL advertised by an opted-in
+// server (config.enable_connect_protocol), required by the
+// client before opening a tunnel, :protocol validated
+// (exactly once, CONNECT only, :authority required), and a
+// server tunnel handler (http2_serve_connection_with_connect)
+// that accepts/rejects the tunnel and echoes DATA until
+// END_STREAM instead of buffering it as a request body.
 // Honest limits: no background reader thread (the caller
 // drives the event pump; a timeout bounds each read/write),
 // no 0-RTT, one connection object is single-threaded.
@@ -112,6 +120,8 @@ const HTTP2_SETTINGS_MAX_CONCURRENT_STREAMS: Int = 3;
 const HTTP2_SETTINGS_INITIAL_WINDOW_SIZE: Int = 4;
 const HTTP2_SETTINGS_MAX_FRAME_SIZE: Int = 5;
 const HTTP2_SETTINGS_MAX_HEADER_LIST_SIZE: Int = 6;
+// RFC 8441 section 3.
+const HTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL: Int = 8;
 
 const HTTP2_PREFACE: String = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const HTTP2_DEFAULT_WINDOW: Int = 65535;
@@ -1207,6 +1217,10 @@ fn http2_settings_value_error(id: Int, value: Int) -> Int {
         && value != 0 && value != 1 {
         return HTTP2_PROTOCOL_ERROR;
     }
+    if id == HTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL
+        && value != 0 && value != 1 {
+        return HTTP2_PROTOCOL_ERROR;
+    }
     if id == HTTP2_SETTINGS_INITIAL_WINDOW_SIZE
         && value > HTTP2_MAX_WINDOW {
         return HTTP2_FLOW_CONTROL_ERROR;
@@ -1565,6 +1579,13 @@ fn http2_validate_headers(headers: &List<Http2Header>,
         if http2_headers_count(headers, &":authority") > 1 {
             return "duplicate :authority";
         }
+        if http2_headers_count(headers, &":protocol") > 1 {
+            return "duplicate :protocol";
+        }
+        if http2_headers_has(headers, &":protocol")
+            && &method != &"CONNECT" {
+            return ":protocol only on CONNECT requests";
+        }
         if &method == &"CONNECT"
             && !http2_headers_has(headers, &":protocol") {
             // Classic CONNECT: :authority only, no
@@ -1578,6 +1599,15 @@ fn http2_validate_headers(headers: &List<Http2Header>,
                 return "CONNECT must not carry :scheme/:path";
             }
         } else {
+            if &method == &"CONNECT"
+                && http2_headers_count(headers,
+                    &":authority") != 1 {
+                // Extended CONNECT (RFC 8441 section 4):
+                // :authority is required alongside
+                // :protocol/:scheme/:path.
+                return "extended CONNECT needs exactly "
+                    + "one :authority";
+            }
             if http2_headers_count(headers, &":scheme") != 1 {
                 return "request needs exactly one :scheme";
             }
@@ -1759,6 +1789,7 @@ struct Http2Config {
     max_header_block_size: Int,
     max_body_size: Int,
     enable_push: Bool,
+    enable_connect_protocol: Bool,
     timeout_ms: Int
 }
 fn http2_config() -> Http2Config {
@@ -1772,6 +1803,7 @@ fn http2_config() -> Http2Config {
         max_header_block_size: 1048576,
         max_body_size: 16777216,
         enable_push: false,
+        enable_connect_protocol: false,
         timeout_ms: 0
     };
 }
@@ -1893,6 +1925,7 @@ struct Http2Conn {
     queued_data_bytes: Int,
     peer_header_table_size: Int,
     peer_enable_push: Bool,
+    peer_enable_connect_protocol: Bool,
     peer_max_concurrent: Int,
     peer_initial_window: Int,
     peer_max_frame: Int,
@@ -2148,6 +2181,12 @@ fn http2_conn_our_settings(conn: &Http2Conn) -> String {
         values.push(if conn.config.enable_push { 1 }
                     else { 0 });
     }
+    if !conn.is_client
+            && conn.config.enable_connect_protocol {
+        ids.push(
+            HTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL);
+        values.push(1);
+    }
     ids.push(HTTP2_SETTINGS_MAX_CONCURRENT_STREAMS);
     values.push(conn.config.max_concurrent_streams);
     ids.push(HTTP2_SETTINGS_INITIAL_WINDOW_SIZE);
@@ -2175,6 +2214,7 @@ fn http2_conn_start(fd: Int, use_tls: Bool,
         queued_data_bytes: 0,
         peer_header_table_size: 4096,
         peer_enable_push: true,
+        peer_enable_connect_protocol: false,
         peer_max_concurrent: 0 - 1,
         peer_initial_window: HTTP2_DEFAULT_WINDOW,
         peer_max_frame: HTTP2_MIN_MAX_FRAME,
@@ -3232,6 +3272,10 @@ fn http2_conn_process_settings(conn: &mut Http2Conn,
         } else if id == HTTP2_SETTINGS_ENABLE_PUSH {
             conn.peer_enable_push = value == 1;
         } else if id
+                == HTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL {
+            conn.peer_enable_connect_protocol =
+                value == 1;
+        } else if id
                 == HTTP2_SETTINGS_MAX_CONCURRENT_STREAMS {
             conn.peer_max_concurrent = value;
         } else if id
@@ -4230,6 +4274,7 @@ fn http2_client_fetch_tls(host: &String, port: Int,
 struct Http2Request {
     stream_id: Int,
     method: String,
+    protocol: String,
     scheme: String,
     path: String,
     authority: String,
@@ -4358,11 +4403,48 @@ fn http2_serve_send_response(conn: &mut Http2Conn,
     }
     return "";
 }
+// Extended CONNECT tunnel decision (RFC 8441): the
+// handler sees the CONNECT request (protocol is the
+// :protocol value, body empty) and either rejects it
+// with `status` (a normal response; DATA the client
+// already sent is drained) or accepts it: a 2xx response
+// head goes out with no content-length, `greeting` (if
+// any) is the first tunnel DATA, and every later DATA
+// frame is echoed back verbatim when `echo` is true
+// (discarded when false) until the client half-closes,
+// which closes our side too. Set
+// config.enable_connect_protocol before accepting the
+// connection so SETTINGS advertises the feature; a
+// tunnel offered without that advertisement is answered
+// 501 and the handler is not called.
+struct Http2ConnectDecision {
+    accept: Bool,
+    status: Int,
+    headers: List<Http2Header>,
+    echo: Bool,
+    greeting: String
+}
+fn http2_connect_accept(echo: Bool,
+        greeting: &String) -> Http2ConnectDecision {
+    return Http2ConnectDecision {
+        accept: true, status: 200, headers: [],
+        echo: echo,
+        greeting: http2_clone_string(greeting)
+    };
+}
+fn http2_connect_reject(status: Int)
+    -> Http2ConnectDecision {
+    return Http2ConnectDecision {
+        accept: false, status: status, headers: [],
+        echo: false, greeting: ""
+    };
+}
 fn http2_clone_request(request: &Http2Request)
     -> Http2Request {
     return Http2Request {
         stream_id: request.stream_id,
         method: http2_clone_string(&request.method),
+        protocol: http2_clone_string(&request.protocol),
         scheme: http2_clone_string(&request.scheme),
         path: http2_clone_string(&request.path),
         authority: http2_clone_string(&request.authority),
@@ -4379,8 +4461,12 @@ fn http2_clone_request(request: &Http2Request)
 // order. Returns "" on a clean finish.
 fn http2_serve_connection_inner(conn: &mut Http2Conn,
         handlers: &List<fn(Http2Request)
-            -> Http2ServerResponse>) -> String {
+            -> Http2ServerResponse>,
+        connect_handlers: &List<fn(Http2Request)
+            -> Http2ConnectDecision>) -> String {
     var assemblies: List<Http2Assembly> = [];
+    var tunnel_ids: List<Int> = [];
+    var tunnel_echo: List<Bool> = [];
     loop {
         let event = http2_conn_next_event(conn);
         if event.kind == HTTP2_EVENT_HEADERS {
@@ -4393,7 +4479,103 @@ fn http2_serve_connection_inner(conn: &mut Http2Conn,
             };
             let declared_length = http2_content_length(
                 &event.headers);
-            if !event.end_stream
+            let is_tunnel = connect_handlers.len() > 0
+                && http2_headers_get(&event.headers,
+                    &":method") == "CONNECT"
+                && http2_headers_get(&event.headers,
+                    &":protocol").len() > 0;
+            if is_tunnel {
+                let request = Http2Request {
+                    stream_id: event.stream_id,
+                    method: http2_headers_get(
+                        &event.headers, &":method"),
+                    protocol: http2_headers_get(
+                        &event.headers, &":protocol"),
+                    scheme: http2_headers_get(
+                        &event.headers, &":scheme"),
+                    path: http2_headers_get(
+                        &event.headers, &":path"),
+                    authority: http2_headers_get(
+                        &event.headers, &":authority"),
+                    headers: http2_clone_headers(
+                        &event.headers),
+                    body: "",
+                    trailers: []
+                };
+                if !conn.config.enable_connect_protocol {
+                    let failure =
+                        http2_serve_send_response(conn,
+                            &request,
+                            &http2_text_response(501,
+                                &("extended CONNECT not "
+                                + "enabled on this "
+                                + "server\n")));
+                    if failure.len() > 0 {
+                        return failure;
+                    }
+                } else {
+                    let decision = connect_handlers[0](
+                        http2_clone_request(&request));
+                    if !decision.accept
+                            || decision.status < 200
+                            || decision.status > 299 {
+                        var status = decision.status;
+                        if decision.accept
+                                || status < 400
+                                || status > 599 {
+                            status = 403;
+                        }
+                        let failure =
+                            http2_serve_send_response(
+                                conn, &request,
+                                &http2_text_response(
+                                    status,
+                                    &"tunnel refused\n"));
+                        if failure.len() > 0 {
+                            return failure;
+                        }
+                    } else {
+                        var head: List<Http2Header> = [];
+                        head.push(http2_header(
+                            &":status",
+                            &to_string(decision.status)));
+                        var hi = 0;
+                        while hi
+                                < decision.headers.len() {
+                            head.push(
+                                http2_clone_header(
+                                    &decision
+                                        .headers[hi]));
+                            hi = hi + 1;
+                        }
+                        let close_now = event.end_stream
+                            && decision.greeting.len()
+                                == 0;
+                        var failure =
+                            http2_conn_send_headers(conn,
+                                event.stream_id, &head,
+                                close_now);
+                        if failure.len() == 0
+                                && decision.greeting
+                                    .len() > 0 {
+                            failure =
+                                http2_conn_send_data(conn,
+                                    event.stream_id,
+                                    &decision.greeting,
+                                    event.end_stream);
+                        }
+                        if failure.len() > 0 {
+                            return failure;
+                        }
+                        if !event.end_stream {
+                            tunnel_ids.push(
+                                event.stream_id);
+                            tunnel_echo.push(
+                                decision.echo);
+                        }
+                    }
+                }
+            } else if !event.end_stream
                 && conn.config.max_body_size > 0
                 && declared_length
                     > conn.config.max_body_size {
@@ -4410,6 +4592,8 @@ fn http2_serve_connection_inner(conn: &mut Http2Conn,
                     stream_id: event.stream_id,
                     method: http2_headers_get(
                         &event.headers, &":method"),
+                    protocol: http2_headers_get(
+                        &event.headers, &":protocol"),
                     scheme: http2_headers_get(
                         &event.headers, &":scheme"),
                     path: http2_headers_get(
@@ -4435,6 +4619,8 @@ fn http2_serve_connection_inner(conn: &mut Http2Conn,
                     stream_id: assembly.stream_id,
                     method: http2_headers_get(
                         &assembly.headers, &":method"),
+                    protocol: http2_headers_get(
+                        &assembly.headers, &":protocol"),
                     scheme: http2_headers_get(
                         &assembly.headers, &":scheme"),
                     path: http2_headers_get(
@@ -4489,6 +4675,37 @@ fn http2_serve_connection_inner(conn: &mut Http2Conn,
             }
         } else if event.kind == HTTP2_EVENT_DATA
             || event.kind == HTTP2_EVENT_TRAILERS {
+            var tunnel_at = 0 - 1;
+            var ti = 0;
+            while ti < tunnel_ids.len() && tunnel_at < 0 {
+                if tunnel_ids[ti] == event.stream_id {
+                    tunnel_at = ti;
+                }
+                ti = ti + 1;
+            }
+            if tunnel_at >= 0 {
+                // Tunnel DATA is not a request body: echo
+                // it (or discard it) frame by frame, and
+                // the client's half-close closes our side.
+                var failure = "";
+                if event.kind == HTTP2_EVENT_DATA
+                        && tunnel_echo[tunnel_at]
+                        && event.data.len() > 0 {
+                    failure = http2_conn_send_data(conn,
+                        event.stream_id, &event.data,
+                        event.end_stream);
+                } else if event.end_stream {
+                    failure = http2_conn_send_data(conn,
+                        event.stream_id, &"", true);
+                }
+                if event.end_stream {
+                    tunnel_ids.remove(tunnel_at);
+                    tunnel_echo.remove(tunnel_at);
+                }
+                if failure.len() > 0 {
+                    return failure;
+                }
+            }
             var at = 0 - 1;
             var i = 0;
             while i < assemblies.len() && at < 0 {
@@ -4538,6 +4755,9 @@ fn http2_serve_connection_inner(conn: &mut Http2Conn,
                             method: http2_headers_get(
                                 &assembly.headers,
                                 &":method"),
+                            protocol: http2_headers_get(
+                                &assembly.headers,
+                                &":protocol"),
                             scheme: http2_headers_get(
                                 &assembly.headers,
                                 &":scheme"),
@@ -4578,9 +4798,19 @@ fn http2_serve_connection_inner(conn: &mut Http2Conn,
                     i = i + 1;
                 }
             }
+            i = 0;
+            while i < tunnel_ids.len() {
+                if tunnel_ids[i] == event.stream_id {
+                    tunnel_ids.remove(i);
+                    tunnel_echo.remove(i);
+                } else {
+                    i = i + 1;
+                }
+            }
         } else if event.kind
                 == HTTP2_EVENT_GOAWAY_RECEIVED {
-            if assemblies.len() == 0 {
+            if assemblies.len() == 0
+                    && tunnel_ids.len() == 0 {
                 http2_conn_close(conn);
                 return "";
             }
@@ -4597,6 +4827,7 @@ fn http2_serve_connection_inner(conn: &mut Http2Conn,
         }
         if conn.goaway_received
             && assemblies.len() == 0
+            && tunnel_ids.len() == 0
             && http2_conn_active_streams(conn, true) == 0 {
             http2_conn_close(conn);
             return "";
@@ -4610,7 +4841,28 @@ fn http2_serve_connection(conn: &mut Http2Conn,
     var handlers: List<fn(Http2Request)
         -> Http2ServerResponse> = [];
     handlers.push(handler);
-    return http2_serve_connection_inner(conn, &handlers);
+    var no_connect: List<fn(Http2Request)
+        -> Http2ConnectDecision> = [];
+    return http2_serve_connection_inner(conn, &handlers,
+        &no_connect);
+}
+// Serve with an extended CONNECT tunnel handler (see
+// Http2ConnectDecision). Ordinary requests still go to
+// `handler`; tunnels go to `connect_handler` at header
+// time and then stream DATA both ways.
+fn http2_serve_connection_with_connect(
+        conn: &mut Http2Conn,
+        handler: fn(Http2Request) -> Http2ServerResponse,
+        connect_handler: fn(Http2Request)
+            -> Http2ConnectDecision) -> String {
+    var handlers: List<fn(Http2Request)
+        -> Http2ServerResponse> = [];
+    handlers.push(handler);
+    var connect_handlers: List<fn(Http2Request)
+        -> Http2ConnectDecision> = [];
+    connect_handlers.push(connect_handler);
+    return http2_serve_connection_inner(conn, &handlers,
+        &connect_handlers);
 }
 // Serve exactly one h2c connection on `port`.
 fn http2_serve_once(port: Int, config: Http2Config,
@@ -4625,6 +4877,27 @@ fn http2_serve_once(port: Int, config: Http2Config,
     };
     let failure = http2_serve_connection(&mut conn,
         handler);
+    http2_conn_close(&mut conn);
+    return failure;
+}
+// Serve exactly one h2c connection with an extended
+// CONNECT tunnel handler. `config` must carry
+// enable_connect_protocol = true (it is advertised in
+// SETTINGS at accept time).
+fn http2_serve_once_with_connect(port: Int,
+        config: Http2Config,
+        handler: fn(Http2Request) -> Http2ServerResponse,
+        connect_handler: fn(Http2Request)
+            -> Http2ConnectDecision) -> String {
+    var conn = match http2_server_listen_accept(port,
+            config) {
+        Ok(connected) => connected,
+        Err(reason) => {
+            return reason;
+        }
+    };
+    let failure = http2_serve_connection_with_connect(
+        &mut conn, handler, connect_handler);
     http2_conn_close(&mut conn);
     return failure;
 }
@@ -4647,8 +4920,12 @@ fn http2_serve(port: Int, config: Http2Config,
             match http2_server_accept(fd, config) {
                 Ok(connected) => {
                     var conn = connected;
+                    var no_connect:
+                        List<fn(Http2Request)
+                            -> Http2ConnectDecision> = [];
                     http2_serve_connection_inner(
-                        &mut conn, &handlers);
+                        &mut conn, &handlers,
+                        &no_connect);
                     http2_conn_close(&mut conn);
                 },
                 Err(reason) => {}
@@ -4694,8 +4971,12 @@ fn http2_serve_tls(port: Int, cert_chain_pem: &String,
                     config) {
                 Ok(connected) => {
                     var conn = connected;
+                    var no_connect:
+                        List<fn(Http2Request)
+                            -> Http2ConnectDecision> = [];
                     http2_serve_connection_inner(
-                        &mut conn, &handlers);
+                        &mut conn, &handlers,
+                        &no_connect);
                     http2_conn_close(&mut conn);
                 },
                 Err(reason) => {}
@@ -5176,8 +5457,10 @@ fn http2_serve_connection_with_pushes(
     return http2_serve_connection(conn, handler);
 }
 // Extended CONNECT (RFC 8441): open a tunnel stream for
-// `protocol` (e.g. "websocket"). DATA then flows both
-// ways through the connection layer.
+// `protocol` (e.g. "websocket"). Waits for the server's
+// SETTINGS and refuses unless it advertised
+// ENABLE_CONNECT_PROTOCOL=1. DATA then flows both ways
+// through the connection layer.
 fn http2_conn_open_extended_connect(conn: &mut Http2Conn,
         protocol: &String, scheme: &String,
         path: &String, authority: &String,
@@ -5187,6 +5470,31 @@ fn http2_conn_open_extended_connect(conn: &mut Http2Conn,
         return Http2OpenResult {
             ok: false, stream_id: 0,
             error: "extended CONNECT needs a protocol"
+        };
+    }
+    if authority.len() == 0 {
+        return Http2OpenResult {
+            ok: false, stream_id: 0,
+            error: "extended CONNECT needs an authority"
+        };
+    }
+    // RFC 8441 section 3: a client must not use extended
+    // CONNECT until the server's SETTINGS carried
+    // ENABLE_CONNECT_PROTOCOL=1. Pump for that first
+    // SETTINGS frame (other events stay queued) instead
+    // of guessing.
+    let wait_failure = http2_conn_wait_settings(conn);
+    if wait_failure.len() > 0 {
+        return Http2OpenResult {
+            ok: false, stream_id: 0,
+            error: wait_failure
+        };
+    }
+    if !conn.peer_enable_connect_protocol {
+        return Http2OpenResult {
+            ok: false, stream_id: 0,
+            error: "server did not advertise "
+                + "SETTINGS_ENABLE_CONNECT_PROTOCOL"
         };
     }
     var all: List<Http2Header> = [];
@@ -5482,6 +5790,11 @@ fn http2_settings_payload_for(is_client: Bool,
         ids.push(HTTP2_SETTINGS_ENABLE_PUSH);
         values.push(if config.enable_push { 1 }
                     else { 0 });
+    }
+    if !is_client && config.enable_connect_protocol {
+        ids.push(
+            HTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL);
+        values.push(1);
     }
     ids.push(HTTP2_SETTINGS_MAX_CONCURRENT_STREAMS);
     values.push(config.max_concurrent_streams);
@@ -5813,6 +6126,10 @@ fn http2_server_accept_upgrade(fd: Int,
                 value);
         } else if id == HTTP2_SETTINGS_ENABLE_PUSH {
             conn.peer_enable_push = value == 1;
+        } else if id
+                == HTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL {
+            conn.peer_enable_connect_protocol =
+                value == 1;
         } else if id
                 == HTTP2_SETTINGS_MAX_CONCURRENT_STREAMS {
             conn.peer_max_concurrent = value;
