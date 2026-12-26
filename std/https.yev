@@ -1,5 +1,6 @@
 // YEV standard library: HTTPS client fetch and TLS file
-// server (written in YEV), over std/tls.yev + std/http.yev.
+// server (written in YEV), over std/tls.yev + std/http.yev
+// + std/http2.yev.
 //
 // This is the layer the package registry runs on: `yevc`
 // fetches https:// registries through https_get_raw (with
@@ -7,31 +8,236 @@
 // trust anchors -- there is no skip-verify mode), publishes
 // and yanks through https_request_raw, and
 // `yevc registry serve` serves the registry through
-// https_serve_dynamic: this unit terminates TLS and frames
-// one HTTP request per connection, the host process (yevc)
-// decides the response (auth, ownership, signatures, yank,
-// audit) and hands the raw response back. https_serve_files
-// remains the static document-root server. All are also
-// usable directly.
+// https_serve_dynamic: this unit terminates TLS, the host
+// process (yevc) decides each response (auth, ownership,
+// signatures, yank, audit) and hands the raw response
+// back. https_serve_files remains the static document-root
+// server. All are also usable directly.
 //
-// Limits, stated plainly: one request per connection
-// (Connection: close), request headers capped at 64 KiB,
-// request bodies capped at 16 MiB on the dynamic server,
-// responses capped at 64 MiB on the client, no chunked
-// request bodies, no redirects (the caller decides), no
-// compression. The file server serves files under a
-// document root only: percent-decoded path segments that
-// are empty, "." or "..", or contain a backslash or NUL,
-// are refused, so a request cannot escape the root. The
-// dynamic server never touches the filesystem except its
-// IPC directory; routing and path safety are the host's.
+// Transports (closure batch 8): the dynamic server is
+// concurrent -- one spawned thread per connection, bounded
+// in flight, a socket timeout per connection so a silent
+// or slow client never blocks the others -- and speaks
+// both HTTP/2 (ALPN "h2", multiplexed streams per
+// connection via std/http2.yev) and HTTP/1.1 (ALPN
+// "http/1.1" or no ALPN, one request per connection,
+// Connection: close) on the same port. An h2 stream is
+// translated to the same raw HTTP/1.1 request the host
+// already parses, and the host's raw response is
+// translated back, so registry policy is identical on
+// both transports. The client offers ALPN
+// ["h2", "http/1.1"] and speaks whichever the server
+// negotiates (no ALPN = HTTP/1.1, as before); the raw
+// request/response interface callers see is unchanged.
+//
+// Limits, stated plainly: HTTP/1.1 is one request per
+// connection, request headers capped at 64 KiB on both
+// transports, request bodies capped at 16 MiB on the
+// dynamic server, responses capped at 64 MiB on the
+// client, no chunked request bodies, no redirects (the
+// caller decides), no compression. The file server serves
+// files under a document root only: percent-decoded path
+// segments that are empty, "." or "..", or contain a
+// backslash or NUL, are refused, so a request cannot
+// escape the root. The dynamic server never touches the
+// filesystem except its IPC directory; routing and path
+// safety are the host's.
 
 import "tls.yev";
 import "http.yev";
+import "http2.yev";
 
 const HTTPS_MAX_RESPONSE: Int = 67108864;
 const HTTPS_MAX_REQUEST: Int = 65536;
 const HTTPS_MAX_BODY: Int = 16777216;
+// Dynamic-server concurrency bound: at most this many
+// connections are handled at once; further connections
+// wait in the listen backlog. Each connection also gets
+// this socket timeout (per read/write), so a silent or
+// trickling client is dropped instead of pinning a thread
+// forever -- and never blocks other clients either way.
+const HTTPS_MAX_CONNECTIONS: Int = 64;
+const HTTPS_SOCKET_TIMEOUT_MS: Int = 120000;
+
+// ---- raw HTTP head parsing (h2 translation) ----
+//
+// Both h2 directions translate through the raw HTTP/1.1
+// form the registry host already speaks, so one parser
+// serves the client (raw request -> h2, h2 response ->
+// raw) and the server (h2 request -> raw, raw response
+// -> h2). Header names are lowercased (HTTP/2 field
+// names are lowercase by rule); values are trimmed.
+
+struct HttpsHead {
+    ok: Bool,
+    first_line: String,
+    names: List<String>,
+    values: List<String>,
+    body: String
+}
+fn https_clone(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+fn https_lower(s: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        var b = s.byte_at(i);
+        if b >= 65 && b <= 90 {
+            b = b + 32;
+        }
+        out = out + byte_string(b);
+        i = i + 1;
+    }
+    return out;
+}
+fn https_trim(s: &String) -> String {
+    var a = 0;
+    var b = s.len();
+    while a < b && (s.byte_at(a) == 32 || s.byte_at(a) == 9) {
+        a = a + 1;
+    }
+    while b > a && (s.byte_at(b - 1) == 32
+        || s.byte_at(b - 1) == 9) {
+        b = b - 1;
+    }
+    return s.slice(a, b);
+}
+// A header name/value that is safe to re-emit in the
+// other transport: no CR/LF/NUL smuggling, non-empty name
+// without spaces or a colon.
+fn https_field_safe(name: &String, value: &String) -> Bool {
+    if name.len() == 0 {
+        return false;
+    }
+    var i = 0;
+    while i < name.len() {
+        let b = name.byte_at(i);
+        if b <= 32 || b == 58 || b == 127 {
+            return false;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < value.len() {
+        let b = value.byte_at(i);
+        if b == 0 || b == 10 || b == 13 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+// Connection-specific fields (RFC 9113 section 8.2.2)
+// never cross between HTTP/1.1 and HTTP/2.
+fn https_connection_specific(name: &String) -> Bool {
+    return &name == &"connection"
+        || &name == &"keep-alive"
+        || &name == &"proxy-connection"
+        || &name == &"transfer-encoding"
+        || &name == &"upgrade"
+        || &name == &"te";
+}
+fn https_parse_head(raw: &String) -> HttpsHead {
+    var ok = true;
+    var first_line = "";
+    var names: List<String> = [];
+    var values: List<String> = [];
+    var body = "";
+    let header_end = http_header_end(raw);
+    if header_end < 0 {
+        ok = false;
+    } else {
+        body = raw.slice(header_end, raw.len());
+        var line_start = 0;
+        var first = true;
+        while ok && line_start < header_end {
+            var line_end = line_start;
+            while line_end < header_end
+                && raw.byte_at(line_end) != 10 {
+                line_end = line_end + 1;
+            }
+            var content_end = line_end;
+            if content_end > line_start
+                && raw.byte_at(content_end - 1) == 13 {
+                content_end = content_end - 1;
+            }
+            let line = raw.slice(line_start, content_end);
+            line_start = line_end + 1;
+            if first {
+                first_line = https_clone(&line);
+                first = false;
+            } else if line.len() > 0 {
+                var colon = 0 - 1;
+                var i = 0;
+                while i < line.len() && colon < 0 {
+                    if line.byte_at(i) == 58 {
+                        colon = i;
+                    }
+                    i = i + 1;
+                }
+                if colon <= 0 {
+                    ok = false;
+                } else {
+                    let name = https_lower(
+                        &https_trim(&line.slice(0, colon)));
+                    let value = https_trim(
+                        &line.slice(colon + 1, line.len()));
+                    if !https_field_safe(&name, &value) {
+                        ok = false;
+                    } else {
+                        names.push(name);
+                        values.push(value);
+                    }
+                }
+            }
+        }
+        if first_line.len() == 0 {
+            ok = false;
+        }
+    }
+    return HttpsHead {
+        ok: ok, first_line: first_line, names: names,
+        values: values, body: body
+    };
+}
+// The nth space-separated token of a request/status line
+// ("" when absent).
+fn https_line_token(line: &String, which: Int) -> String {
+    var token = 0;
+    var i = 0;
+    while i < line.len() {
+        while i < line.len() && line.byte_at(i) == 32 {
+            i = i + 1;
+        }
+        var end = i;
+        while end < line.len() && line.byte_at(end) != 32 {
+            end = end + 1;
+        }
+        if token == which {
+            return line.slice(i, end);
+        }
+        token = token + 1;
+        i = end;
+    }
+    return "";
+}
+fn https_parse_int(text: &String) -> Int {
+    if text.len() == 0 {
+        return 0 - 1;
+    }
+    var value = 0;
+    var i = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b < 48 || b > 57 {
+            return 0 - 1;
+        }
+        value = value * 10 + (b - 48);
+        i = i + 1;
+    }
+    return value;
+}
 
 // One HTTPS GET. `dial_host` is what tcp_connect dials
 // ("localhost" or a dotted IPv4 literal; resolve names with
@@ -52,6 +258,115 @@ fn https_get_raw(dial_host: &String, port: Int,
     return https_request_raw(dial_host, port, server_name,
         ca_pem, &request);
 }
+// Send one raw HTTP/1.1 request over an established
+// ALPN-"h2" TLS connection and return the response in
+// the same raw HTTP/1.1 form the HTTP/1.1 path returns,
+// so callers cannot tell (and do not need to) which
+// transport negotiated. The request must carry
+// Content-Length (not chunked), exactly as the HTTP/1.1
+// path requires of its callers.
+fn https_request_via_h2(accepted: TlsClient,
+        server_name: &String,
+        request: &String) -> Result<String, String> {
+    var conn = accepted;
+    let head = https_parse_head(request);
+    if !head.ok {
+        tls_close(&mut conn);
+        return Result::Err(
+            "HTTPS request is not a well-formed raw HTTP request");
+    }
+    let method = https_line_token(&head.first_line, 0);
+    let target = https_line_token(&head.first_line, 1);
+    if method.len() == 0 || target.len() == 0 {
+        tls_close(&mut conn);
+        return Result::Err(
+            "HTTPS request line has no method/target");
+    }
+    var authority = https_clone(server_name);
+    var headers: List<Http2Header> = [];
+    var declared = 0 - 1;
+    var i = 0;
+    while i < head.names.len() {
+        let name = https_clone(&head.names[i]);
+        let value = https_clone(&head.values[i]);
+        if &name == &"host" {
+            if value.len() > 0 {
+                authority = value;
+            }
+        } else if &name == &"content-length" {
+            declared = https_parse_int(&value);
+        } else if &name == &"transfer-encoding" {
+            tls_close(&mut conn);
+            return Result::Err(
+                "chunked request bodies are not supported");
+        } else if &name == &"expect" {
+            // 100-continue has no HTTP/2 equivalent need:
+            // the body is sent immediately.
+        } else if !https_connection_specific(&name) {
+            if &name == &"authorization"
+                || &name == &"cookie" {
+                headers.push(http2_header_never_indexed(
+                    &name, &value));
+            } else {
+                headers.push(http2_header(&name, &value));
+            }
+        }
+        i = i + 1;
+    }
+    if declared >= 0 && declared != head.body.len() {
+        tls_close(&mut conn);
+        return Result::Err(
+            "HTTPS request Content-Length does not match its body");
+    }
+    var config = http2_config();
+    config.max_body_size = HTTPS_MAX_RESPONSE;
+    config.timeout_ms = HTTPS_SOCKET_TIMEOUT_MS;
+    let fd = conn.fd;
+    var h2 = http2_conn_start(fd, true, conn, true, config);
+    if h2.closed {
+        let problem = https_clone(&h2.error);
+        http2_conn_close(&mut h2);
+        return Result::Err(
+            "HTTP/2 connection failed: " + problem);
+    }
+    var result = http2_client_request(&mut h2, &method,
+        &"https", &target, &authority, &headers, &head.body);
+    http2_conn_close(&mut h2);
+    var response = match result {
+        Ok(got) => got,
+        Err(reason) => {
+            return Result::Err("HTTP/2 request failed: " + reason);
+        }
+    };
+    // Re-frame as raw HTTP/1.1. A HEAD response keeps its
+    // declared Content-Length with an empty body, exactly
+    // as an HTTP/1.1 server would send it.
+    var raw = "HTTP/1.1 " + to_string(response.status)
+        + " " + http_status_text(response.status) + "\r\n";
+    var response_declared = 0 - 1;
+    i = 0;
+    while i < response.headers.len() {
+        let name = https_lower(&response.headers[i].name);
+        let value = https_clone(&response.headers[i].value);
+        if name.len() > 0 && name.byte_at(0) != 58
+            && https_field_safe(&name, &value)
+            && !https_connection_specific(&name) {
+            if &name == &"content-length" {
+                response_declared = https_parse_int(&value);
+            } else {
+                raw = raw + name + ": " + value + "\r\n";
+            }
+        }
+        i = i + 1;
+    }
+    var length = response.body.len();
+    if &method == &"HEAD" && response_declared >= 0 {
+        length = response_declared;
+    }
+    raw = raw + "Content-Length: " + to_string(length)
+        + "\r\nConnection: close\r\n\r\n" + response.body;
+    return Result::Ok(raw);
+}
 // One HTTPS request with a caller-built raw HTTP request
 // (any method, headers and body -- this is how `yevc
 // publish` sends its authenticated PUT). Certificate
@@ -59,17 +374,43 @@ fn https_get_raw(dial_host: &String, port: Int,
 // against `ca_pem`, no skip-verify mode. Returns the raw
 // HTTP response. The caller owns request correctness
 // (Content-Length must match the body it appended).
+// ALPN offers HTTP/2 first, then HTTP/1.1; a server that
+// negotiates neither is spoken HTTP/1.1 (the pre-h2
+// behaviour), and any other negotiated protocol is an
+// error rather than a guess.
 fn https_request_raw(dial_host: &String, port: Int,
         server_name: &String, ca_pem: &String,
         request: &String) -> Result<String, String> {
-    var result = tls_connect(dial_host, port, server_name,
-        ca_pem, &"");
+    var config = tls_client_config(ca_pem, &"");
+    config.alpn_list = ["h2", "http/1.1"];
+    var result = tls_connect_config(dial_host, port,
+        server_name, &config);
     var conn = match result {
         Ok(connected) => connected,
         Err(reason) => {
             return Result::Err(reason);
         }
     };
+    let negotiated = tls_negotiated_alpn(&conn);
+    if &negotiated == &"h2" {
+        return https_request_via_h2(conn, server_name,
+            request);
+    } else if negotiated.len() > 0
+        && &negotiated != &"http/1.1" {
+        tls_close(&mut conn);
+        return Result::Err(
+            "server negotiated unexpected ALPN \""
+            + negotiated + "\"");
+    } else {
+        return https_request_http1(conn, request);
+    }
+}
+// The HTTP/1.1 path of https_request_raw: send the raw
+// request, read one response (Content-Length framed, or
+// close-delimited), return it raw.
+fn https_request_http1(accepted: TlsClient,
+        request: &String) -> Result<String, String> {
+    var conn = accepted;
     if !tls_send(&mut conn, request) {
         let problem = tls_last_error(&conn);
         tls_close(&mut conn);
@@ -190,6 +531,24 @@ fn https_docroot_path(docroot: &String,
     return out;
 }
 fn https_content_type(path: &String) -> String {
+    if path.ends_with(&".html") || path.ends_with(&".htm") {
+        return "text/html; charset=utf-8";
+    }
+    if path.ends_with(&".css") {
+        return "text/css; charset=utf-8";
+    }
+    if path.ends_with(&".js") {
+        return "text/javascript; charset=utf-8";
+    }
+    if path.ends_with(&".png") {
+        return "image/png";
+    }
+    if path.ends_with(&".jpg") || path.ends_with(&".jpeg") {
+        return "image/jpeg";
+    }
+    if path.ends_with(&".svg") {
+        return "image/svg+xml";
+    }
     if path.ends_with(&".json") {
         return "application/json";
     }
@@ -342,29 +701,37 @@ fn https_serve_files(port: Int, docroot: &String,
 // ------------------------------------------------------------------
 // Dynamic HTTPS server (the public-registry transport).
 //
-// https_serve_dynamic terminates TLS, frames exactly one
-// HTTP request per connection (headers + Content-Length
-// body, binary-safe), and hands the raw request to the
-// host process through an IPC directory; the host writes
-// the raw response back and this unit sends it. Registry
-// policy (auth, ownership, signature verification, yank,
-// audit) therefore lives in the host, while every TLS byte
-// is YEV's -- the same split as https_get_raw/yevc.
+// https_serve_dynamic terminates TLS and frames requests
+// (HTTP/1.1: one per connection, headers + Content-Length
+// body, binary-safe; HTTP/2: multiplexed streams, each
+// translated to that same raw form), handing each raw
+// request to the host process through an IPC directory;
+// the host writes the raw response back and this unit
+// sends it. Registry policy (auth, ownership, signature
+// verification, yank, audit) therefore lives in the
+// host, while every TLS/HTTP byte is YEV's -- the same
+// split as https_get_raw/yevc. Connections run
+// concurrently (one spawned thread each, bounded); the
+// host likewise answers requests on its own threads and
+// serializes only registry mutations, so parallel clients
+// are served in parallel without racing registry state.
 //
-// IPC protocol (one connection at a time, sequential):
-//   server -> host:  req.bin (raw request), then
-//                    req.ready ("<seq> <byte length>")
-//   host -> server:  resp.bin (raw response), then
-//                    resp.ready ("<seq> <byte length>")
-// The sequence number identifies the request, so a stale
-// response from a timed-out request is discarded instead
-// of being sent as a later request's answer.
-// The host deletes req.* after reading them; the server
-// deletes resp.* after reading them. The ready file is
-// written last and carries the length, so a partially
-// written payload is never consumed. The IPC directory
-// must be private to the two processes (the host creates
-// it under its temp dir with a unique name).
+// IPC protocol (per request, concurrent-safe):
+//   server -> host:  req-<seq>.bin (raw request), then
+//                    req-<seq>.ready ("<seq> <length>")
+//   host -> server:  resp-<seq>.bin (raw response), then
+//                    resp-<seq>.ready ("<seq> <length>")
+// The sequence number is unique per request (connection
+// number shifted, plus the h2 stream id; HTTP/1.1 uses
+// stream 0), so concurrent requests never share files
+// and a stale response can never be sent as another
+// request's answer. The host deletes req-<seq>.* after
+// reading them; the server deletes resp-<seq>.* after
+// reading them. Ready files are written last via temp +
+// rename and carry the length, so a partially written
+// payload is never consumed. The IPC directory must be
+// private to the two processes (the host creates it
+// under its temp dir with a unique name).
 // ------------------------------------------------------------------
 struct HttpsRead {
     text: String,
@@ -537,40 +904,36 @@ fn https_ready_field(text: &String, which: Int) -> Int {
     }
     return 0 - 1;
 }
-// Serve one accepted connection through the host IPC.
-// `seq` identifies this request: a stale response from an
-// earlier, timed-out request is discarded, never sent as
-// this request's answer.
-fn https_serve_dynamic_one(conn: &mut TlsClient,
-        ipc_dir: &String, seq: Int) -> Unit {
-    let read = https_read_request(conn);
-    if read.is_error {
-        if read.text.len() > 0 {
-            tls_send(conn, &read.text);
-        }
-        tls_close(conn);
-        return;
-    }
-    let req_bin = ipc_dir + "/req.bin";
-    let req_ready = ipc_dir + "/req.ready";
-    let resp_bin = ipc_dir + "/resp.bin";
-    let resp_ready = ipc_dir + "/resp.ready";
-    if !write_file(&req_bin, &read.text)
-        || !write_file(&req_ready,
+// Exchange one raw request/response with the host
+// through the IPC directory. Always returns a raw
+// response: the host's, or a 500 explaining the failure
+// (host unavailable / malformed answer / 120 s timeout).
+// Safe to call concurrently: every file is per-seq.
+fn https_ipc_exchange(ipc_dir: &String, seq: Int,
+        raw_request: &String) -> String {
+    let stem = ipc_dir + "/req-" + to_string(seq);
+    let req_bin = stem + ".bin";
+    let req_ready = stem + ".ready";
+    let req_ready_tmp = stem + ".ready.tmp";
+    let resp_stem = ipc_dir + "/resp-" + to_string(seq);
+    let resp_bin = resp_stem + ".bin";
+    let resp_ready = resp_stem + ".ready";
+    // Ready file last, via temp + rename: the host polls
+    // for it and must never observe a partially written
+    // seq/length.
+    if !write_file(&req_bin, raw_request)
+        || !write_file(&req_ready_tmp,
             &(to_string(seq) + " "
-                + to_string(read.text.len()))) {
-        tls_send(conn, &http_response(500, &"text/plain",
-            &"registry host unavailable\n"));
-        tls_close(conn);
-        return;
+                + to_string(raw_request.len())))
+        || !rename_file(&req_ready_tmp, &req_ready) {
+        remove_file(&req_bin);
+        remove_file(&req_ready_tmp);
+        return http_response(500, &"text/plain",
+            &"registry host unavailable\n");
     }
-    // Wait for the host response to THIS request (bounded:
-    // 120 s of wall clock; stale responses are discarded).
     let started = time_ms();
-    var response = "";
-    var have_response = false;
     var problem = "registry host did not answer in time\n";
-    while !have_response && time_ms() - started < 120000 {
+    while time_ms() - started < 120000 {
         if file_exists(&resp_ready) {
             var ready_text = "";
             match read_file(&resp_ready) {
@@ -583,7 +946,13 @@ fn https_serve_dynamic_one(conn: &mut TlsClient,
             };
             let resp_seq = https_ready_field(&ready_text, 0);
             let declared = https_ready_field(&ready_text, 1);
-            if resp_seq == seq && declared >= 0 {
+            if resp_seq < 0 || declared < 0 {
+                // Partially visible ready file: wait, do
+                // not discard a response still arriving.
+                sleep_ms(2);
+            } else if resp_seq == seq {
+                var response = "";
+                var have_response = false;
                 match read_file(&resp_bin) {
                     Ok(content) => {
                         if content.len() == declared {
@@ -599,36 +968,208 @@ fn https_serve_dynamic_one(conn: &mut TlsClient,
                 };
                 remove_file(&resp_ready);
                 remove_file(&resp_bin);
-                if !have_response {
-                    // Malformed answer for this request:
-                    // fail it instead of waiting.
-                    tls_send(conn, &http_response(500,
-                        &"text/plain", &problem));
-                    tls_close(conn);
-                    return;
+                if have_response {
+                    return response;
                 }
+                return http_response(500, &"text/plain",
+                    &problem);
             } else {
-                // Stale response from an earlier request.
+                // A response file for another seq under
+                // this seq's name: malformed host answer.
                 remove_file(&resp_ready);
                 remove_file(&resp_bin);
+                return http_response(500, &"text/plain",
+                    &"registry host response sequence mismatch\n");
             }
         } else {
             sleep_ms(2);
         }
     }
-    if have_response {
-        tls_send(conn, &response);
-    } else {
-        tls_send(conn, &http_response(500, &"text/plain",
-            &problem));
-    }
-    tls_close(conn);
+    // Timed out: withdraw the request if the host has not
+    // claimed it, so it is not answered into the void.
+    remove_file(&req_ready);
+    remove_file(&req_bin);
+    return http_response(500, &"text/plain", &problem);
 }
-// Serve dynamic requests over TLS on `port`, one request
-// per connection, `max_requests` connections in total
+// Translate one HTTP/2 request to the raw HTTP/1.1 form
+// the host parses. "" when a field cannot be represented
+// safely (the caller answers 400). Content-Length is
+// always re-emitted from the assembled body, so the
+// host's body rules (PUT/POST require it, 16 MiB cap)
+// apply identically on both transports.
+fn https_h2_request_to_raw(request: &Http2Request)
+        -> String {
+    if request.method.len() == 0
+        || request.path.len() == 0
+        || request.path.byte_at(0) != 47 {
+        return "";
+    }
+    var authority = https_clone(&request.authority);
+    if authority.len() == 0 {
+        authority = http2_headers_get(&request.headers,
+            &"host");
+    }
+    if authority.len() == 0 {
+        authority = "localhost";
+    }
+    if !https_field_safe(&"host", &authority) {
+        return "";
+    }
+    var raw = request.method + " " + request.path
+        + " HTTP/1.1\r\nHost: " + authority + "\r\n";
+    var i = 0;
+    while i < request.headers.len() {
+        let name = https_lower(&request.headers[i].name);
+        let value = https_clone(&request.headers[i].value);
+        if name.len() > 0 && name.byte_at(0) != 58
+            && &name != &"host"
+            && &name != &"content-length"
+            && &name != &"expect"
+            && !https_connection_specific(&name) {
+            if !https_field_safe(&name, &value) {
+                return "";
+            }
+            raw = raw + name + ": " + value + "\r\n";
+        }
+        i = i + 1;
+    }
+    raw = raw + "Content-Length: "
+        + to_string(request.body.len()) + "\r\n\r\n"
+        + request.body;
+    return raw;
+}
+// Translate the host's raw HTTP/1.1 response to an
+// HTTP/2 response. Connection-specific fields are
+// dropped; Content-Length is kept (the h2 layer checks
+// it against the body, and HEAD keeps its declared
+// length with no body). A malformed host response is a
+// 500, never a guess.
+fn https_raw_response_to_h2(raw: &String)
+        -> Http2ServerResponse {
+    let head = https_parse_head(raw);
+    let status = https_parse_int(
+        &https_line_token(&head.first_line, 1));
+    if !head.ok || status < 100 || status > 599 {
+        return http2_text_response(500,
+            &"registry host response malformed\n");
+    }
+    var headers: List<Http2Header> = [];
+    var i = 0;
+    while i < head.names.len() {
+        let name = https_clone(&head.names[i]);
+        let value = https_clone(&head.values[i]);
+        if !https_connection_specific(&name) {
+            headers.push(http2_header(&name, &value));
+        }
+        i = i + 1;
+    }
+    return Http2ServerResponse {
+        status: status, headers: headers,
+        body: https_clone(&head.body), trailers: []
+    };
+}
+fn https_h2_error(status: Int, message: &String)
+        -> Http2ServerResponse {
+    var headers: List<Http2Header> = [];
+    headers.push(http2_header(&"content-type",
+        &"application/json"));
+    return Http2ServerResponse {
+        status: status, headers: headers,
+        body: "{\"error\":\"" + message + "\"}\n",
+        trailers: []
+    };
+}
+// Serve one HTTP/2 connection: multiplexed streams, each
+// completed request exchanged with the host. Requests on
+// one connection are answered in completion order (the
+// h2 connection object is single-threaded); other
+// connections proceed in parallel on their own threads.
+fn https_serve_dynamic_h2(conn: TlsClient,
+        ipc_dir: &String, conn_seq: Int) -> Unit {
+    var config = http2_config();
+    config.max_concurrent_streams = 64;
+    config.max_header_list_size = HTTPS_MAX_REQUEST;
+    // The 16 MiB registry cap: a declared Content-Length
+    // over it is refused 413 from the headers alone (the
+    // h2 serve loop), and an undeclared body over it is
+    // reset by the assembly cap / handler check below.
+    config.max_body_size = HTTPS_MAX_BODY;
+    config.timeout_ms = HTTPS_SOCKET_TIMEOUT_MS;
+    let fd = conn.fd;
+    var h2 = http2_conn_start(fd, true, conn, false,
+        config);
+    if h2.closed {
+        http2_conn_close(&mut h2);
+        return;
+    }
+    let failure = http2_server_finish_accept(&mut h2);
+    if failure.len() > 0 {
+        http2_conn_close(&mut h2);
+        return;
+    }
+    let ipc = https_clone(ipc_dir);
+    let base = conn_seq * 2147483648;
+    let handler = |request: Http2Request|
+            -> Http2ServerResponse {
+        if request.body.len() > HTTPS_MAX_BODY {
+            return https_h2_error(413,
+                &"request body over the 16 MiB limit");
+        }
+        let raw = https_h2_request_to_raw(&request);
+        if raw.len() == 0 {
+            return https_h2_error(400,
+                &"malformed HTTP/2 request");
+        }
+        let response = https_ipc_exchange(&ipc,
+            base + request.stream_id, &raw);
+        return https_raw_response_to_h2(&response);
+    };
+    http2_serve_connection(&mut h2, handler);
+    http2_conn_close(&mut h2);
+}
+// Serve one accepted connection (either transport,
+// chosen by negotiated ALPN) through the host IPC.
+// `conn_seq` is unique per connection; the IPC sequence
+// for a request is conn_seq shifted plus the h2 stream
+// id (0 for HTTP/1.1's single request).
+fn https_serve_dynamic_one(accepted: TlsClient,
+        ipc_dir: &String, conn_seq: Int) -> Unit {
+    var conn = accepted;
+    let negotiated = tls_negotiated_alpn(&conn);
+    if &negotiated == &"h2" {
+        https_serve_dynamic_h2(conn, ipc_dir, conn_seq);
+    } else if negotiated.len() > 0
+        && &negotiated != &"http/1.1" {
+        tls_close(&mut conn);
+    } else {
+        let read = https_read_request(&mut conn);
+        if read.is_error {
+            if read.text.len() > 0 {
+                tls_send(&mut conn, &read.text);
+            }
+            tls_close(&mut conn);
+        } else {
+            let response = https_ipc_exchange(ipc_dir,
+                conn_seq * 2147483648, &read.text);
+            tls_send(&mut conn, &response);
+            tls_close(&mut conn);
+        }
+    }
+}
+// Serve dynamic requests over TLS on `port`,
+// concurrently: one spawned thread per connection (TLS
+// handshake included), at most HTTPS_MAX_CONNECTIONS in
+// flight, further connections waiting in the listen
+// backlog. ALPN offers "h2" then "http/1.1"; a client
+// offering neither is spoken HTTP/1.1 (the pre-h2
+// behaviour), a client offering only something else
+// fails ALPN negotiation in the handshake.
+// `max_requests` bounds accepted connections in total
 // (0 = forever; handshake failures count, as in
-// https_serve_files). Credentials are validated before
-// listening. Returns how many connections were served.
+// https_serve_files) and the call returns once every
+// accepted connection has finished. Credentials are
+// validated before listening. Returns how many
+// connections were accepted.
 fn https_serve_dynamic(port: Int, ipc_dir: &String,
         cert_chain_pem: &String,
         private_key_pem: &String,
@@ -644,28 +1185,83 @@ fn https_serve_dynamic(port: Int, ipc_dir: &String,
         return Result::Err("TCP listen failed on port "
             + to_string(port));
     }
-    var served = 0;
-    while max_requests == 0 || served < max_requests {
-        let fd = tcp_accept(listener);
-        if fd < 0 {
-            tcp_close(listener);
-            return Result::Err("TCP accept failed");
-        }
-        served = served + 1;
-        var result = tls_accept(fd, cert_chain_pem,
-            private_key_pem, &"");
-        match result {
-            Ok(accepted) => {
-                var conn = accepted;
-                https_serve_dynamic_one(&mut conn, ipc_dir,
-                    served);
-            },
-            Err(reason) => {
-                // Handshake failure: tls_accept already
-                // closed the socket. Keep serving.
+    let done: Channel<Int> = channel(1024);
+    var accepted = 0;
+    var in_flight = 0;
+    var finished = false;
+    while !finished {
+        let may_accept = (max_requests == 0
+            || accepted < max_requests)
+            && in_flight < HTTPS_MAX_CONNECTIONS;
+        if may_accept {
+            let fd = tcp_accept_timeout(listener, 50);
+            if fd >= 0 {
+                accepted = accepted + 1;
+                in_flight = in_flight + 1;
+                let conn_seq = accepted;
+                let conn_ipc = https_clone(ipc_dir);
+                let conn_cert = https_clone(
+                    cert_chain_pem);
+                let conn_key = https_clone(
+                    private_key_pem);
+                let conn_done: Channel<Int> = done;
+                spawn(|| -> Int {
+                    tcp_set_timeout(fd,
+                        HTTPS_SOCKET_TIMEOUT_MS);
+                    var config = tls_server_config(
+                        &conn_cert, &conn_key, &"");
+                    config.alpn_list = ["h2", "http/1.1"];
+                    var result = tls_accept_config(fd,
+                        &config);
+                    match result {
+                        Ok(conn) => {
+                            https_serve_dynamic_one(conn,
+                                &conn_ipc, conn_seq);
+                        },
+                        Err(reason) => {
+                            // Handshake failure (bad
+                            // client, plain HTTP probe,
+                            // ALPN mismatch, ...):
+                            // tls_accept_config already
+                            // closed the socket.
+                        }
+                    };
+                    conn_done.send(1);
+                    return 1;
+                });
+            } else {
+                // Reap any finished connection without
+                // blocking, so in_flight stays honest
+                // while no new client arrives.
+                select {
+                    v = done.recv() => {
+                        match v {
+                            Some(count) => {
+                                in_flight = in_flight - 1;
+                            },
+                            None => {},
+                        };
+                    },
+                    timeout(1) => {},
+                }
             }
-        };
+        } else if in_flight > 0 {
+            // At the connection cap, or draining the last
+            // accepted connections: wait for one to finish.
+            match done.recv() {
+                Some(count) => {
+                    in_flight = in_flight - 1;
+                },
+                None => {
+                    in_flight = 0;
+                },
+            };
+        }
+        if max_requests > 0 && accepted >= max_requests
+            && in_flight == 0 {
+            finished = true;
+        }
     }
     tcp_close(listener);
-    return Result::Ok(served);
+    return Result::Ok(accepted);
 }

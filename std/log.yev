@@ -1,0 +1,630 @@
+// YEV standard library: yev.log (spec chapter 20.15, testing
+// and observability; Mobile Extensions 11.2 diagnostic logs).
+//
+// The catalog surface, pinned to this language (spec ch.20:
+// signatures are preliminary and are pinned here):
+//
+//   Logger.trace/debug/info/warn/error(message) -> Bool
+//   Metrics.counter(name, delta)   -> Int   (new total)
+//   Metrics.gauge(name, value)     -> Int   (value set)
+//   Metrics.histogram(name, value) -> Bool  (observed)
+//   Trace.start(name) -> Int, Trace.span(name) -> Int,
+//   Trace.end(span) -> Bool
+//   "secrets and sensitive data must be hidden from logs"
+//
+// Pinning decisions, stated plainly:
+//   * Logger/Metrics/Trace are values the program owns (no
+//     hidden global registry): a Logger carries its tag,
+//     minimum level, bounded ring buffer, context fields,
+//     registered secrets and sink. That keeps tests and
+//     libraries from fighting over process-wide state, the
+//     failure mode of global-logger designs.
+//   * The five catalog levels are methods; fatal is a sixth
+//     level above error for completeness. Each returns
+//     whether the entry was recorded (false = filtered by
+//     level), so a dropped log is never silent.
+//   * Metrics.counter/gauge/histogram are recording calls on
+//     a Metrics registry (counter adds, gauge sets, histogram
+//     observes into default buckets unless buckets were set
+//     first). Values are Int (counts, milliseconds, bytes);
+//     averages/quantiles come back per-mille to stay exact.
+//     Labelled variants exist for every kind.
+//   * Trace.start begins a span (a root when none is open),
+//     Trace.span begins a child of the currently open span,
+//     Trace.end closes by id. Ids are W3C-shaped; a default
+//     Trace seeds from the OS CSPRNG, Trace::seeded is the
+//     deterministic form for tests/replays.
+//   * Redaction is automatic (see std/observability.yev):
+//     sensitive-named fields/attributes/labels are stored as
+//     "***", free text is scrubbed before storage, and a
+//     caller can additionally register exact secret values
+//     with redact_value() so every occurrence is replaced
+//     wherever it appears. Nothing unscrubbed reaches the
+//     buffer, a sink, or an export.
+//
+// Sinks: buffer only, stderr (the Logger::new default, like
+// a console logger), stdout, or append-to-file. A sink
+// failure never loses the buffered entry and never aborts
+// the program; it is counted in sink_errors().
+//
+// Diagnostics (Mobile 11.2): capture() is consent-gated and
+// strict-scrubbed (phone numbers too), export is local only,
+// and nothing in this unit sends anything over a network:
+// remote crash/usage reporting is opt-in product policy
+// built on top of export_local(), never a stdlib default.
+//
+// Effect / errors / cost / permissions (ch.20 general rule):
+// logging writes to the chosen sink under the process's own
+// permissions (stderr/stdout/file append); metrics and
+// tracing are in-memory only. Errors are reported as Bool /
+// counters, never panics. Cost is O(message + fields) per
+// entry plus the scrub scan; the ring buffer is bounded by
+// capacity (default 1024, oldest evicted and counted).
+
+import "observability.yev";
+
+const LOG_TRACE: Int = 0;
+
+const LOG_DEBUG: Int = 1;
+
+const LOG_INFO: Int = 2;
+
+const LOG_WARN: Int = 3;
+
+const LOG_ERROR: Int = 4;
+
+const LOG_FATAL: Int = 5;
+
+const LOG_SINK_BUFFER: Int = 0;
+
+const LOG_SINK_STDERR: Int = 1;
+
+const LOG_SINK_STDOUT: Int = 2;
+
+const LOG_SINK_FILE: Int = 3;
+
+fn log_level_name(level: Int) -> String {
+    return obs_level_name(level);
+}
+
+// "info" / "WARN" / "warning" -> level, -1 when unrecognised.
+fn log_parse_level(name: &String) -> Int {
+    return obs_parse_level(name);
+}
+
+// Scrub free text (secret assignments, Bearer/Basic, URL
+// passwords, JWTs, PEM keys, emails, card numbers).
+fn log_scrub(text: &String) -> String {
+    return obs_redact_text(text);
+}
+
+// Strict scrub for diagnostics export (also phone numbers).
+fn log_scrub_strict(text: &String) -> String {
+    return obs_redact_text_strict(text);
+}
+
+// True when a field/attribute/label name looks sensitive.
+fn log_key_sensitive(key: &String) -> Bool {
+    return obs_key_sensitive(key);
+}
+
+// Replace every exact occurrence of `secret` in `text`.
+// Secrets shorter than 4 bytes are refused by redact_value
+// (replacing "a" everywhere would destroy the log); this
+// helper itself replaces whatever it is given.
+fn log_replace_all(text: &String, secret: &String, replacement: &String) -> String {
+    if secret.len() == 0 || secret.len() > text.len() {
+        return text.slice(0, text.len());
+    }
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < text.len() {
+        var matched = false;
+        if i + secret.len() <= text.len() {
+            matched = true;
+            var j = 0;
+            while j < secret.len() {
+                if text.byte_at(i + j) != secret.byte_at(j) {
+                    matched = false;
+                    j = secret.len();
+                } else {
+                    j = j + 1;
+                }
+            }
+        }
+        if matched {
+            pieces.push(replacement.slice(0, replacement.len()));
+            i = i + secret.len();
+        } else {
+            pieces.push(text.slice(i, i + 1));
+            i = i + 1;
+        }
+    }
+    return obs_join_pieces(pieces);
+}
+
+// ---- Logger ----
+
+struct Logger {
+    inner: ObsLogger,
+    tag: String,
+    sink: Int,
+    file_path: String,
+    secrets: List<String>,
+    sink_error_count: Int,
+    strict: Bool,
+}
+
+impl Logger {
+    // Console logger: INFO and above to stderr, plus the
+    // bounded ring buffer for dump()/export.
+    fn new(tag: &String) -> Self {
+        return Logger::with_level(tag, LOG_INFO);
+    }
+    fn with_level(tag: &String, min_level: Int) -> Self {
+        return Logger { inner: obs_logger_new(min_level, 1024), tag: obs_redact_text(tag), sink: LOG_SINK_STDERR, file_path: "", secrets: [], sink_error_count: 0, strict: false };
+    }
+    // Buffer only: nothing is printed. For tests, libraries,
+    // and apps that ship logs themselves via dump/export.
+    fn buffered(tag: &String, min_level: Int, capacity: Int) -> Self {
+        return Logger { inner: obs_logger_new(min_level, capacity), tag: obs_redact_text(tag), sink: LOG_SINK_BUFFER, file_path: "", secrets: [], sink_error_count: 0, strict: false };
+    }
+    fn set_level(self: &mut Self, min_level: Int) -> Unit {
+        obs_logger_set_level(&mut self.inner, min_level);
+    }
+    // Per-tag override (applies to entries logged under that
+    // tag through log_tagged / a child with that tag sharing
+    // this buffer is not possible; the override lives here).
+    fn set_tag_level(self: &mut Self, tag: &String, level: Int) -> Unit {
+        obs_logger_set_tag_level(&mut self.inner, tag, level);
+    }
+    fn set_sink(self: &mut Self, sink: Int) -> Unit {
+        self.sink = sink;
+    }
+    // Append every recorded entry to `path` (created if
+    // needed). Returns false for an empty path.
+    fn set_file_sink(self: &mut Self, path: &String) -> Bool {
+        if path.len() == 0 {
+            return false;
+        }
+        self.file_path = path.slice(0, path.len());
+        self.sink = LOG_SINK_FILE;
+        return true;
+    }
+    // Strict scrubbing (phone numbers too) for diagnostics.
+    fn set_strict(self: &mut Self, strict: Bool) -> Unit {
+        self.strict = strict;
+    }
+    // Context fields attached to every subsequent entry
+    // (service, request id, ...). Sensitive-named values are
+    // stored redacted, as everywhere.
+    fn add_context(self: &mut Self, key: &String, value: &String) -> Unit {
+        let clean = self.scrub(value);
+        obs_logger_add_context(&mut self.inner, key, &clean);
+    }
+    fn set_context(self: &mut Self, names: &List<String>, values: &List<String>) -> Unit {
+        var clean_values: List<String> = [];
+        var i = 0;
+        while i < values.len() {
+            clean_values.push(self.scrub(&values[i]));
+            i = i + 1;
+        }
+        obs_logger_set_context(&mut self.inner, names, &clean_values);
+    }
+    // Always redact this field name, whatever it looks like.
+    fn redact_key(self: &mut Self, key: &String) -> Unit {
+        obs_logger_redact(&mut self.inner, key);
+    }
+    // Register an exact secret value: every occurrence in
+    // messages and field values is replaced before storage.
+    // Values shorter than 4 bytes are refused (false).
+    fn redact_value(self: &mut Self, secret: &String) -> Bool {
+        if secret.len() < 4 {
+            return false;
+        }
+        var i = 0;
+        while i < self.secrets.len() {
+            if self.secrets[i] == secret {
+                return true;
+            }
+            i = i + 1;
+        }
+        self.secrets.push(secret.slice(0, secret.len()));
+        return true;
+    }
+    // Scrub text the way this logger would before storage:
+    // registered secrets first, then the automatic scrubber.
+    fn scrub(self: &Self, text: &String) -> String {
+        var out = if self.strict {
+            obs_redact_text_strict(text)
+        } else {
+            obs_redact_text(text)
+        };
+        var i = 0;
+        while i < self.secrets.len() {
+            out = log_replace_all(&out, &self.secrets[i], &"[redacted]");
+            i = i + 1;
+        }
+        return out;
+    }
+    // Child logger: same level/sink/secrets/context, new tag,
+    // fresh buffer. Context is copied through the scrubber.
+    fn child(self: &Self, tag: &String) -> Logger {
+        var out = Logger { inner: obs_logger_new(self.inner.min_level, self.inner.capacity), tag: obs_redact_text(tag), sink: self.sink, file_path: self.file_path.slice(0, self.file_path.len()), secrets: [], sink_error_count: 0, strict: self.strict };
+        var i = 0;
+        while i < self.secrets.len() {
+            out.secrets.push(self.secrets[i].slice(0, self.secrets[i].len()));
+            i = i + 1;
+        }
+        obs_logger_set_context(&mut out.inner, &self.inner.context_names, &self.inner.context_values);
+        var r = 0;
+        while r < self.inner.redact_keys.len() {
+            obs_logger_redact(&mut out.inner, &self.inner.redact_keys[r]);
+            r = r + 1;
+        }
+        return out;
+    }
+    // Core recording path. Returns false when filtered out
+    // by level; a sink failure still returns true (the entry
+    // is buffered) and bumps sink_errors().
+    fn log_fields_at(self: &mut Self, ts_ms: Int, level: Int, message: &String, field_names: &List<String>, field_values: &List<String>) -> Bool {
+        let clean_message = self.scrub(message);
+        var clean_values: List<String> = [];
+        var i = 0;
+        while i < field_values.len() {
+            clean_values.push(self.scrub(&field_values[i]));
+            i = i + 1;
+        }
+        let tag = self.tag.slice(0, self.tag.len());
+        let recorded = obs_log_fields_at(&mut self.inner, ts_ms, level, &tag, &clean_message, field_names, &clean_values);
+        if recorded && self.sink != LOG_SINK_BUFFER {
+            let at = obs_log_count(&self.inner) - 1;
+            let line = obs_log_line(&self.inner, at);
+            if self.sink == LOG_SINK_STDERR {
+                eprintln(line);
+            } else if self.sink == LOG_SINK_STDOUT {
+                println(line);
+            } else if self.sink == LOG_SINK_FILE {
+                if !append_file(&self.file_path, &(line + "\n")) {
+                    self.sink_error_count = self.sink_error_count + 1;
+                }
+            }
+        }
+        return recorded;
+    }
+    fn log_at(self: &mut Self, ts_ms: Int, level: Int, message: &String) -> Bool {
+        var no_names: List<String> = [];
+        var no_values: List<String> = [];
+        return self.log_fields_at(ts_ms, level, message, &no_names, &no_values);
+    }
+    fn log(self: &mut Self, level: Int, message: &String) -> Bool {
+        return self.log_at(time_ms(), level, message);
+    }
+    fn log_fields(self: &mut Self, level: Int, message: &String, field_names: &List<String>, field_values: &List<String>) -> Bool {
+        return self.log_fields_at(time_ms(), level, message, field_names, field_values);
+    }
+    // The five catalog levels, plus fatal.
+    fn trace(self: &mut Self, message: &String) -> Bool {
+        return self.log(LOG_TRACE, message);
+    }
+    fn debug(self: &mut Self, message: &String) -> Bool {
+        return self.log(LOG_DEBUG, message);
+    }
+    fn info(self: &mut Self, message: &String) -> Bool {
+        return self.log(LOG_INFO, message);
+    }
+    fn warn(self: &mut Self, message: &String) -> Bool {
+        return self.log(LOG_WARN, message);
+    }
+    fn error(self: &mut Self, message: &String) -> Bool {
+        return self.log(LOG_ERROR, message);
+    }
+    fn fatal(self: &mut Self, message: &String) -> Bool {
+        return self.log(LOG_FATAL, message);
+    }
+    fn trace_fields(self: &mut Self, message: &String, names: &List<String>, values: &List<String>) -> Bool {
+        return self.log_fields(LOG_TRACE, message, names, values);
+    }
+    fn debug_fields(self: &mut Self, message: &String, names: &List<String>, values: &List<String>) -> Bool {
+        return self.log_fields(LOG_DEBUG, message, names, values);
+    }
+    fn info_fields(self: &mut Self, message: &String, names: &List<String>, values: &List<String>) -> Bool {
+        return self.log_fields(LOG_INFO, message, names, values);
+    }
+    fn warn_fields(self: &mut Self, message: &String, names: &List<String>, values: &List<String>) -> Bool {
+        return self.log_fields(LOG_WARN, message, names, values);
+    }
+    fn error_fields(self: &mut Self, message: &String, names: &List<String>, values: &List<String>) -> Bool {
+        return self.log_fields(LOG_ERROR, message, names, values);
+    }
+    // Would an entry at this level be recorded?
+    fn enabled(self: &Self, level: Int) -> Bool {
+        return level >= obs_logger_effective_level(&self.inner, &self.tag);
+    }
+    fn count(self: &Self) -> Int {
+        return obs_log_count(&self.inner);
+    }
+    fn dropped(self: &Self) -> Int {
+        return obs_log_dropped(&self.inner);
+    }
+    fn filtered(self: &Self) -> Int {
+        return obs_log_filtered(&self.inner);
+    }
+    fn count_level(self: &Self, level: Int) -> Int {
+        return obs_log_count_level(&self.inner, level);
+    }
+    fn sink_errors(self: &Self) -> Int {
+        return self.sink_error_count;
+    }
+    fn line(self: &Self, index: Int) -> String {
+        return obs_log_line(&self.inner, index);
+    }
+    fn json(self: &Self, index: Int) -> String {
+        return obs_log_json(&self.inner, index);
+    }
+    fn logfmt(self: &Self, index: Int) -> String {
+        return obs_log_logfmt(&self.inner, index);
+    }
+    // All kept entries, one "[ts] LEVEL tag: message" line
+    // each, newline-terminated. Already scrubbed.
+    fn dump(self: &Self) -> String {
+        return obs_log_dump(&self.inner);
+    }
+    // All kept entries as JSON lines (structured export).
+    fn dump_json(self: &Self) -> String {
+        return obs_log_dump_json(&self.inner);
+    }
+    fn clear(self: &mut Self) -> Unit {
+        obs_log_clear(&mut self.inner);
+    }
+    // Local export of the JSON-lines dump to a file the user
+    // chose (Mobile 11.2). False when the write fails.
+    fn export_local(self: &Self, path: &String) -> Bool {
+        if path.len() == 0 {
+            return false;
+        }
+        return write_file(path, &self.dump_json());
+    }
+}
+
+// ---- Metrics ----
+
+struct Metrics {
+    inner: ObsMetrics,
+}
+
+impl Metrics {
+    fn new() -> Self {
+        return Metrics { inner: obs_metrics_new() };
+    }
+    // Catalog: Metrics.counter -- add delta (negative deltas
+    // are ignored; counters only go up). Returns the new
+    // total, or -1 for an invalid name / kind clash.
+    fn counter(self: &mut Self, name: &String, delta: Int) -> Int {
+        return obs_counter_add(&mut self.inner, name, delta);
+    }
+    fn counter_inc(self: &mut Self, name: &String) -> Int {
+        return obs_counter_inc(&mut self.inner, name);
+    }
+    fn counter_labels(self: &mut Self, name: &String, delta: Int, label_names: &List<String>, label_values: &List<String>) -> Int {
+        return obs_counter_add_labels(&mut self.inner, name, delta, label_names, label_values);
+    }
+    // Catalog: Metrics.gauge -- set the current value.
+    fn gauge(self: &mut Self, name: &String, value: Int) -> Int {
+        return obs_gauge_set(&mut self.inner, name, value);
+    }
+    fn gauge_add(self: &mut Self, name: &String, delta: Int) -> Int {
+        return obs_gauge_add(&mut self.inner, name, delta);
+    }
+    fn gauge_labels(self: &mut Self, name: &String, value: Int, label_names: &List<String>, label_values: &List<String>) -> Int {
+        return obs_gauge_set_labels(&mut self.inner, name, value, label_names, label_values);
+    }
+    // Catalog: Metrics.histogram -- observe one value into
+    // the default buckets [10,50,100,500,1000,5000] unless
+    // histogram_buckets set explicit bounds first.
+    fn histogram(self: &mut Self, name: &String, value: Int) -> Bool {
+        return obs_histogram_observe_labels(&mut self.inner, name, value, &empty_log_names(), &empty_log_names());
+    }
+    fn histogram_buckets(self: &mut Self, name: &String, bounds: &List<Int>) -> Bool {
+        return obs_histogram_new_labels(&mut self.inner, name, bounds, &empty_log_names(), &empty_log_names());
+    }
+    fn histogram_labels(self: &mut Self, name: &String, value: Int, label_names: &List<String>, label_values: &List<String>) -> Bool {
+        return obs_histogram_observe_labels(&mut self.inner, name, value, label_names, label_values);
+    }
+    fn help(self: &mut Self, name: &String, text: &String) -> Bool {
+        return obs_metric_help(&mut self.inner, name, text);
+    }
+    fn value(self: &Self, name: &String) -> Int {
+        return obs_metric_value(&self.inner, name);
+    }
+    fn series_count(self: &Self) -> Int {
+        return obs_metric_series_count(&self.inner);
+    }
+    fn names(self: &Self) -> List<String> {
+        return obs_metric_names(&self.inner);
+    }
+    fn histogram_count(self: &Self, name: &String) -> Int {
+        return obs_histogram_count(&self.inner, name);
+    }
+    fn histogram_sum(self: &Self, name: &String) -> Int {
+        return obs_histogram_sum(&self.inner, name);
+    }
+    fn histogram_avg_milli(self: &Self, name: &String) -> Int {
+        return obs_histogram_avg_milli(&self.inner, name);
+    }
+    // Prometheus-interpolated quantile, per-mille in and out
+    // (500 -> p50 in milli-units of the observed value).
+    fn histogram_quantile_milli(self: &Self, name: &String, quantile_milli: Int) -> Int {
+        return obs_histogram_quantile_milli(&self.inner, name, quantile_milli);
+    }
+    // Prometheus text exposition (HELP/TYPE + series).
+    fn prometheus(self: &Self) -> String {
+        return obs_metrics_prometheus(&self.inner);
+    }
+}
+
+fn empty_log_names() -> List<String> {
+    var none: List<String> = [];
+    return none;
+}
+
+// ---- Trace ----
+
+struct Trace {
+    inner: ObsTracer,
+}
+
+impl Trace {
+    // Entropy-seeded: unique trace id per process.
+    fn new() -> Self {
+        return Trace { inner: obs_tracer_new() };
+    }
+    // Deterministic ids for tests and replays.
+    fn seeded(seed: Int) -> Self {
+        return Trace { inner: obs_tracer_new_seeded(seed) };
+    }
+    fn trace_id(self: &Self) -> String {
+        return obs_tracer_trace_id(&self.inner);
+    }
+    // Catalog: Trace.start -- begin a span (root when no span
+    // is open, otherwise a child of the open span).
+    fn start(self: &mut Self, name: &String) -> Int {
+        return obs_span_start(&mut self.inner, name);
+    }
+    fn start_at(self: &mut Self, name: &String, ts_ms: Int) -> Int {
+        return obs_span_start_at(&mut self.inner, name, ts_ms);
+    }
+    // Catalog: Trace.span -- begin a child span of the
+    // currently open span (a root when none is open).
+    fn span(self: &mut Self, name: &String) -> Int {
+        return obs_span_start(&mut self.inner, name);
+    }
+    fn span_at(self: &mut Self, name: &String, ts_ms: Int) -> Int {
+        return obs_span_start_at(&mut self.inner, name, ts_ms);
+    }
+    // Continue a remote trace from a W3C traceparent header.
+    // -1 on a malformed header (no span made).
+    fn start_remote(self: &mut Self, name: &String, traceparent: &String) -> Int {
+        return obs_span_start_remote_at(&mut self.inner, name, time_ms(), traceparent);
+    }
+    // Catalog: Trace.end -- close a span by id. Ending twice
+    // or an unknown id is false, never a panic.
+    fn end(self: &mut Self, span: Int) -> Bool {
+        return obs_span_end(&mut self.inner, span, OBS_SPAN_OK);
+    }
+    fn end_at(self: &mut Self, span: Int, ts_ms: Int) -> Bool {
+        return obs_span_end_at(&mut self.inner, span, ts_ms, OBS_SPAN_OK);
+    }
+    fn end_error(self: &mut Self, span: Int, description: &String) -> Bool {
+        obs_span_set_status(&mut self.inner, span, OBS_SPAN_ERROR, description);
+        return obs_span_end(&mut self.inner, span, OBS_SPAN_ERROR);
+    }
+    fn set_attr(self: &mut Self, span: Int, key: &String, value: &String) -> Bool {
+        return obs_span_set_attr(&mut self.inner, span, key, value);
+    }
+    fn add_event(self: &mut Self, span: Int, name: &String, attr_key: &String, attr_value: &String) -> Bool {
+        return obs_span_add_event_at(&mut self.inner, span, name, time_ms(), attr_key, attr_value);
+    }
+    fn current(self: &Self) -> Int {
+        return obs_current_span(&self.inner);
+    }
+    fn open_count(self: &Self) -> Int {
+        return obs_open_span_count(&self.inner);
+    }
+    fn span_count(self: &Self) -> Int {
+        return obs_span_count(&self.inner);
+    }
+    fn duration_ms(self: &Self, span: Int) -> Int {
+        return obs_span_duration(&self.inner, span);
+    }
+    fn span_id(self: &Self, span: Int) -> String {
+        return obs_span_id_hex(&self.inner, span);
+    }
+    // W3C traceparent header for downstream propagation.
+    fn traceparent(self: &Self, span: Int) -> String {
+        return obs_span_traceparent(&self.inner, span);
+    }
+    fn render(self: &Self) -> String {
+        return obs_trace_render(&self.inner);
+    }
+    // OTLP/JSON export for a collector; attributes were
+    // scrubbed when set, so no secret rides along.
+    fn otlp_json(self: &Self, service: &String) -> String {
+        return obs_trace_otlp_json(&self.inner, service);
+    }
+}
+
+// Crash report: scrubbed error + open spans + recent logs.
+// Local text only; sending it anywhere is the caller's
+// explicit, consented choice (Mobile 11.2).
+fn log_crash_report(logger: &Logger, trace: &Trace, error: &String) -> String {
+    let clean = logger.scrub(error);
+    return obs_crash_report(&logger.inner, &trace.inner, &clean, time_ms());
+}
+
+// ---- Diagnostics (Mobile 11.2) ----
+//
+// Consent-gated, strict-scrubbed diagnostic capture with
+// local export. Capture without consent drops the event and
+// counts the drop, so "we collect nothing without consent"
+// is checkable, not a promise. There is deliberately no
+// remote-send method in the standard library.
+
+struct Diagnostics {
+    logger: Logger,
+    consent: Bool,
+    captured: Int,
+    dropped_no_consent: Int,
+}
+
+impl Diagnostics {
+    fn new(consent: Bool) -> Self {
+        var logger = Logger::buffered(&"diagnostics", LOG_TRACE, 512);
+        logger.set_strict(true);
+        return Diagnostics { logger: logger, consent: consent, captured: 0, dropped_no_consent: 0 };
+    }
+    fn set_consent(self: &mut Self, consent: Bool) -> Unit {
+        self.consent = consent;
+    }
+    fn has_consent(self: &Self) -> Bool {
+        return self.consent;
+    }
+    // Mobile Diagnostics.capture(event): record one
+    // diagnostic event with sensitive fields hidden, subject
+    // to the consent policy. False when dropped.
+    fn capture(self: &mut Self, category: &String, event: &String) -> Bool {
+        if !self.consent {
+            self.dropped_no_consent = self.dropped_no_consent + 1;
+            return false;
+        }
+        let recorded = self.logger.info_fields(event, &["category"], &[log_scrub_strict(category)]);
+        if recorded {
+            self.captured = self.captured + 1;
+        }
+        return recorded;
+    }
+    fn captured_count(self: &Self) -> Int {
+        return self.captured;
+    }
+    fn dropped_count(self: &Self) -> Int {
+        return self.dropped_no_consent;
+    }
+    // The local report (strict-scrubbed JSON lines).
+    fn report(self: &Self) -> String {
+        return self.logger.dump_json();
+    }
+    // Export the report to a local file the user chose.
+    // Requires consent, like capture.
+    fn export_local(self: &Self, path: &String) -> Bool {
+        if !self.consent {
+            return false;
+        }
+        return self.logger.export_local(path);
+    }
+    // Remote sending is never a stdlib default: always false
+    // here. An app that wants it builds opt-in upload on top
+    // of export_local() with its own declared policy.
+    fn remote_enabled(self: &Self) -> Bool {
+        return false;
+    }
+}

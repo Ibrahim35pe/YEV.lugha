@@ -2350,3 +2350,362 @@ fn http_client_roundtrip_timeout(host: &String, port: Int,
     tcp_close(fd);
     return http_join_chunks(&chunks);
 }
+
+// ---- closure stage 8: keep-alive, HEAD framing, multi-range ----
+// The deepen8 http remainders closable here: one-request-per-
+// connection (now persistent connections with pipelined-byte
+// carry-over), HEAD response framing (the caller's concern
+// before), and multi-range requests (rejected before).
+
+// Should this connection stay open after the response?
+// HTTP/1.1 defaults to keep-alive, HTTP/1.0 to close; an
+// explicit Connection token wins either way (RFC 9112 9.3).
+fn http_wants_keep_alive(request: &String) -> Bool {
+    let connection = http_header_combined(request, &"Connection");
+    var keep = false;
+    var i = 0;
+    var token_start = 0;
+    while i <= connection.len() {
+        if i == connection.len() || connection.byte_at(i) == 44 {
+            var a = token_start;
+            var b = i;
+            while a < b && (connection.byte_at(a) == 32
+                || connection.byte_at(a) == 9) { a = a + 1; }
+            while b > a && (connection.byte_at(b - 1) == 32
+                || connection.byte_at(b - 1) == 9) { b = b - 1; }
+            let token = connection.slice(a, b).lower();
+            if token == "close" { return false; }
+            if token == "keep-alive" { keep = true; }
+            token_start = i + 1;
+        }
+        i = i + 1;
+    }
+    if keep { return true; }
+    return http_request_version(request) != "1.0";
+}
+// Rewrite a handler response's Connection header to the actual
+// connection disposition, so what is sent never lies about
+// whether the socket stays open. Other headers/body untouched.
+fn http_with_connection(response: &String,
+                        keep_alive: Bool) -> String {
+    let header_end = http_header_end(response);
+    if header_end < 0 { return response.slice(0, response.len()); }
+    let head = response.slice(0, header_end);
+    let body = response.slice(header_end, response.len());
+    var kept = "";
+    var line_start = 0;
+    var first = true;
+    while line_start < head.len() {
+        var line_end = line_start;
+        while line_end < head.len()
+            && head.byte_at(line_end) != 10 {
+            line_end = line_end + 1;
+        }
+        var line = head.slice(line_start, line_end);
+        if line.len() > 0 && line.byte_at(line.len() - 1) == 13 {
+            line = line.slice(0, line.len() - 1);
+        }
+        var drop = false;
+        if !first && line.len() > 11
+            && http_ascii_ieq(&line.slice(0, 11), &"Connection:") {
+            drop = true;
+        }
+        if !drop && line.len() > 0 {
+            kept += &line;
+            kept += "\r\n";
+        }
+        first = false;
+        line_start = line_end + 1;
+    }
+    if keep_alive {
+        kept += "Connection: keep-alive\r\n";
+    } else {
+        kept += "Connection: close\r\n";
+    }
+    kept += "\r\n";
+    return kept + body;
+}
+// HEAD framing: identical headers (Content-Length included),
+// no body bytes (RFC 9110 9.3.2). Apply to the response a GET
+// would have produced.
+fn http_head_response(response: &String) -> String {
+    let header_end = http_header_end(response);
+    if header_end < 0 { return response.slice(0, response.len()); }
+    return response.slice(0, header_end);
+}
+
+struct HttpBufferedRead {
+    text: String,
+    is_error: Bool,
+    rest: String,
+    closed: Bool
+}
+// Read one request from a persistent connection, starting from
+// bytes already buffered (pipelining) and returning the surplus
+// past this request for the next read. Same validation and
+// limits as http_read_request; closed=true when the peer went
+// away (cleanly between requests or mid-request).
+fn http_read_request_buffered(client: Int,
+                              buffered: &String)
+                              -> HttpBufferedRead {
+    var data = buffered.slice(0, buffered.len());
+    var sent_continue = false;
+    loop {
+        let header_end = http_header_end(&data);
+        if header_end >= 0 {
+            if header_end > HTTP_MAX_HEADER {
+                return HttpBufferedRead {
+                    text: http_response(431, &"text/plain",
+                        &"request headers too large"),
+                    is_error: true, rest: "", closed: false
+                };
+            }
+            if http_has_header(&data, &"Transfer-Encoding") {
+                return HttpBufferedRead {
+                    text: http_response(501, &"text/plain",
+                        &"transfer-encoding not supported"),
+                    is_error: true, rest: "", closed: false
+                };
+            }
+            let declared = http_content_length(&data);
+            if declared == 0 - 2 {
+                return HttpBufferedRead {
+                    text: http_response(400, &"text/plain",
+                        &"invalid content-length"),
+                    is_error: true, rest: "", closed: false
+                };
+            }
+            if declared > HTTP_MAX_BODY {
+                return HttpBufferedRead {
+                    text: http_response(413, &"text/plain",
+                        &"request body too large"),
+                    is_error: true, rest: "", closed: false
+                };
+            }
+            var content_length = declared;
+            if content_length < 0 { content_length = 0; }
+            if http_request_method(&data).len() == 0
+                || http_request_version(&data).len() == 0
+                || !http_headers_valid(&data) {
+                return HttpBufferedRead {
+                    text: http_response(400, &"text/plain",
+                        &"malformed request"),
+                    is_error: true, rest: "", closed: false
+                };
+            }
+            if data.len() >= header_end + content_length {
+                return HttpBufferedRead {
+                    text: data.slice(
+                        0, header_end + content_length),
+                    is_error: false,
+                    rest: data.slice(
+                        header_end + content_length, data.len()),
+                    closed: false
+                };
+            }
+            if !sent_continue {
+                let expect = http_header_value(&data, &"Expect");
+                if http_ascii_ieq(&expect, &"100-continue") {
+                    tcp_send(client,
+                        &"HTTP/1.1 100 Continue\r\n\r\n");
+                    sent_continue = true;
+                }
+            }
+        } else if data.len() > HTTP_MAX_HEADER {
+            return HttpBufferedRead {
+                text: http_response(431, &"text/plain",
+                    &"request headers too large"),
+                is_error: true, rest: "", closed: false
+            };
+        }
+        let chunk: String = tcp_recv(client);
+        if chunk.len() == 0 {
+            if data.len() == 0 {
+                return HttpBufferedRead {
+                    text: "", is_error: true, rest: "",
+                    closed: true
+                };
+            }
+            return HttpBufferedRead {
+                text: http_response(400, &"text/plain",
+                    &"incomplete request"),
+                is_error: true, rest: "", closed: true
+            };
+        }
+        data += &chunk;
+    }
+    return HttpBufferedRead {
+        text: "", is_error: true, rest: "", closed: true
+    };
+}
+// Serve persistent connections: up to max_requests requests per
+// connection (clamped 1..1000), idle_timeout_ms between requests
+// (0 = no timeout), Connection disposition honoured and stated
+// truthfully, HEAD bodies stripped. Serves until stopped, like
+// http_serve; returns false only when listen fails.
+fn http_serve_keep_alive(port: Int,
+                         handler: fn(String) -> String,
+                         max_requests: Int,
+                         idle_timeout_ms: Int) -> Bool {
+    let server: Int = tcp_listen(port);
+    if server < 0 { return false; }
+    var cap = max_requests;
+    if cap < 1 { cap = 1; }
+    if cap > 1000 { cap = 1000; }
+    loop {
+        let client: Int = tcp_accept(server);
+        if client >= 0 {
+            if idle_timeout_ms > 0 {
+                tcp_set_timeout(client, idle_timeout_ms);
+            }
+            var buffered = "";
+            var served = 0;
+            var open = true;
+            while open && served < cap {
+                let read = http_read_request_buffered(
+                    client, &buffered);
+                buffered = read.rest.slice(0, read.rest.len());
+                if read.text.len() == 0 {
+                    open = false;
+                } else {
+                    served = served + 1;
+                    var keep = false;
+                    var response = "";
+                    if read.is_error {
+                        response = read.text.slice(
+                            0, read.text.len());
+                    } else {
+                        keep = http_wants_keep_alive(&read.text)
+                            && served < cap && !read.closed;
+                        response = handler(read.text.slice(
+                            0, read.text.len()));
+                        if http_request_method(&read.text)
+                            == "HEAD" {
+                            response = http_head_response(&response);
+                        }
+                    }
+                    response = http_with_connection(&response, keep);
+                    if !tcp_send(client, &response) {
+                        open = false;
+                    }
+                    if !keep { open = false; }
+                }
+            }
+            tcp_close(client);
+        }
+    }
+    return true;
+}
+
+// Multi-range Range header (RFC 9110 14.2): every satisfiable
+// range kept in request order; unsatisfiable members are
+// dropped when at least one is satisfiable, and the whole
+// header is unsatisfiable only when none are. Malformed
+// members make ok=false (ignore the header, serve 200).
+struct HttpRanges {
+    ok: Bool,
+    satisfiable: Bool,
+    starts: List<Int>,
+    ends: List<Int>
+}
+fn http_ranges_bad() -> HttpRanges {
+    return HttpRanges {
+        ok: false, satisfiable: false, starts: [], ends: []
+    };
+}
+fn http_parse_ranges(header: &String, size: Int) -> HttpRanges {
+    // (fresh bad value per return: ownership)
+    var text = header.slice(0, header.len());
+    var a = 0;
+    var b = text.len();
+    while a < b && (text.byte_at(a) == 32 || text.byte_at(a) == 9) {
+        a = a + 1;
+    }
+    while b > a && (text.byte_at(b - 1) == 32
+        || text.byte_at(b - 1) == 9) {
+        b = b - 1;
+    }
+    text = text.slice(a, b);
+    if text.len() < 6 || &text.slice(0, 6) != &"bytes=" {
+        return http_ranges_bad();
+    }
+    let specs = text.slice(6, text.len());
+    var starts: List<Int> = [];
+    var ends: List<Int> = [];
+    var any_member = false;
+    var start = 0;
+    var i = 0;
+    while i <= specs.len() {
+        if i == specs.len() || specs.byte_at(i) == 44 {
+            let member = specs.slice(start, i);
+            var m_a = 0;
+            var m_b = member.len();
+            while m_a < m_b && (member.byte_at(m_a) == 32
+                || member.byte_at(m_a) == 9) { m_a = m_a + 1; }
+            while m_b > m_a && (member.byte_at(m_b - 1) == 32
+                || member.byte_at(m_b - 1) == 9) { m_b = m_b - 1; }
+            let trimmed = member.slice(m_a, m_b);
+            if trimmed.len() == 0 { return http_ranges_bad(); }
+            any_member = true;
+            let one = http_parse_range(
+                &("bytes=" + trimmed), size);
+            if !one.ok { return http_ranges_bad(); }
+            if one.satisfiable {
+                starts.push(one.start);
+                ends.push(one.end);
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if !any_member { return http_ranges_bad(); }
+    return HttpRanges {
+        ok: true,
+        satisfiable: starts.len() > 0,
+        starts: starts,
+        ends: ends
+    };
+}
+// multipart/byteranges body for a satisfiable multi-range set.
+// Boundary must be header-safe; an unsafe boundary yields ""
+// rather than a corrupt body.
+fn http_multipart_ranges(body: &String,
+                         content_type: &String,
+                         ranges: &HttpRanges,
+                         boundary: &String) -> String {
+    if !ranges.ok || !ranges.satisfiable
+        || ranges.starts.len() == 0 || boundary.len() == 0
+        || boundary.len() > 70 {
+        return "";
+    }
+    var i = 0;
+    while i < boundary.len() {
+        let c = boundary.byte_at(i);
+        if c < 33 || c > 126 || c == 34 {
+            return "";
+        }
+        i = i + 1;
+    }
+    var out = "";
+    i = 0;
+    while i < ranges.starts.len() {
+        out += "--";
+        out += boundary;
+        out += "\r\nContent-Type: ";
+        out += http_safe_content_type(content_type);
+        out += "\r\nContent-Range: bytes ";
+        out += to_string(ranges.starts[i]);
+        out += "-";
+        out += to_string(ranges.ends[i]);
+        out += "/";
+        out += to_string(body.len());
+        out += "\r\n\r\n";
+        out += &body.slice(ranges.starts[i], ranges.ends[i] + 1);
+        out += "\r\n";
+        i = i + 1;
+    }
+    out += "--";
+    out += boundary;
+    out += "--\r\n";
+    return out;
+}

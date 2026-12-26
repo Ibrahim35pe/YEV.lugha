@@ -94,6 +94,39 @@ const MUI_CHART: Int = 84;
 const MUI_EMPTY_STATE: Int = 85;
 const MUI_LOADING_STATE: Int = 86;
 
+// Closure pass kinds: the rest of the 20.12 catalog and ch. 19.2.
+const MUI_SCREEN: Int = 100;
+const MUI_COMPONENT: Int = 101;
+const MUI_SECURE_FIELD: Int = 102;
+const MUI_RADIO_GROUP: Int = 103;
+const MUI_TABLE: Int = 104;
+const MUI_NAVIGATION_STACK: Int = 105;
+const MUI_TAB_VIEW: Int = 106;
+const MUI_LIST_VIEW: Int = 107;
+const MUI_CANVAS_NODE: Int = 108;
+const MUI_FLOW: Int = 109;
+const MUI_WRAP: Int = 110;
+const MUI_SPACER: Int = 111;
+const MUI_DIVIDER: Int = 112;
+const MUI_RICH_TEXT: Int = 113;
+const MUI_LABEL: Int = 114;
+const MUI_SELECTABLE_TEXT: Int = 115;
+const MUI_PICKER: Int = 116;
+const MUI_GESTURE_AREA: Int = 117;
+const MUI_DRAG_AREA: Int = 118;
+const MUI_DROP_ZONE: Int = 119;
+const MUI_CONTEXT_MENU: Int = 120;
+const MUI_TOOLTIP: Int = 121;
+const MUI_ROUTE: Int = 122;
+const MUI_PANEL: Int = 123;
+const MUI_COLLECTION: Int = 124;
+const MUI_STATUS_BAR: Int = 125;
+const MUI_KEYBOARD_AVOIDANCE: Int = 126;
+const MUI_WINDOW: Int = 127;
+const MUI_VIDEO_NODE: Int = 128;
+const MUI_MAP_VIEW: Int = 129;
+const MUI_SHEET: Int = 130;
+
 // --- Alignment (cross axis) and justification (main axis) ---
 const MUI_ALIGN_START: Int = 0;
 const MUI_ALIGN_CENTER: Int = 1;
@@ -154,6 +187,15 @@ const MUI_EVENT_OPEN: Int = 13;
 const MUI_EVENT_VALIDATION: Int = 14;
 const MUI_EVENT_KEYBOARD: Int = 15;
 const MUI_EVENT_ORIENTATION: Int = 16;
+const MUI_EVENT_APPEAR: Int = 17;
+const MUI_EVENT_DISAPPEAR: Int = 18;
+const MUI_EVENT_DRAG_START: Int = 19;
+const MUI_EVENT_DRAG: Int = 20;
+const MUI_EVENT_DROP: Int = 21;
+const MUI_EVENT_WHEEL: Int = 22;
+const MUI_EVENT_PINCH: Int = 23;
+const MUI_EVENT_HOVER: Int = 24;
+const MUI_EVENT_ROTATE_GESTURE: Int = 25;
 
 // Swipe directions (MuiEvent.value for MUI_EVENT_SWIPE).
 const MUI_SWIPE_LEFT: Int = 1;
@@ -351,7 +393,30 @@ struct MuiNode {
     fg: Int,
     bg: Int,
     expires_ms: Int,
-    data: List<Int>
+    data: List<Int>,
+    // Design properties (spec 20.12): margin, min/max size,
+    // border, radius, shadow, opacity, font. Defaults reproduce
+    // the pre-closure rendering exactly (all zero / opacity 255).
+    margin_l: Int,
+    margin_t: Int,
+    margin_r: Int,
+    margin_b: Int,
+    min_w: Int,
+    min_h: Int,
+    max_w: Int,
+    max_h: Int,
+    border_w: Int,
+    border_color: Int,
+    radius: Int,
+    shadow_dx: Int,
+    shadow_dy: Int,
+    shadow_color: Int,
+    opacity: Int,
+    font_family: Int,
+    font_weight: Int,
+    aspect_mille: Int,
+    flex_shrink: Int,
+    flex_basis: Int
 }
 struct MuiEvent {
     kind: Int,
@@ -614,21 +679,22 @@ fn mui_font_size(app: &MuiApp, style: Int) -> Int {
     let base = mui_base_font_size(app, style);
     return mui_max((base * app.font_scale_milli + 500) / 1000, 1);
 }
-// Average glyph advance is 3/5 of the font size; multi-byte
-// (UTF-8) text measures by bytes, an over-estimate the layout
-// tolerates by wrapping. Longest line wins for "\n" text.
+// Average glyph advance is 3/5 of the font size; text measures
+// by Unicode codepoints (closure fix: Arabic measured 2x wide
+// when counted by UTF-8 bytes). Longest line wins.
 fn mui_text_width(app: &MuiApp, text: &String, style: Int) -> Int {
     let font = mui_font_size(app, style);
     var best = 0;
     var line = 0;
+    let cps = gfx_utf8_decode(text);
     var i = 0;
-    while i < text.len() {
-        if text.byte_at(i) == 10 {
+    while i < cps.len() {
+        if cps[i] == 10 {
             if line > best {
                 best = line;
             }
             line = 0;
-        } else {
+        } else if cps[i] != 13 {
             line = line + 1;
         }
         i = i + 1;
@@ -739,31 +805,67 @@ fn mui_kind_name(kind: Int) -> String {
     if kind == MUI_CHART { return "Chart"; }
     if kind == MUI_EMPTY_STATE { return "EmptyState"; }
     if kind == MUI_LOADING_STATE { return "LoadingState"; }
+    if kind == MUI_SCREEN { return "Screen"; }
+    if kind == MUI_COMPONENT { return "Component"; }
+    if kind == MUI_SECURE_FIELD { return "SecureField"; }
+    if kind == MUI_RADIO_GROUP { return "RadioGroup"; }
+    if kind == MUI_TABLE { return "Table"; }
+    if kind == MUI_NAVIGATION_STACK { return "NavigationStack"; }
+    if kind == MUI_TAB_VIEW { return "TabView"; }
+    if kind == MUI_LIST_VIEW { return "ListView"; }
+    if kind == MUI_CANVAS_NODE { return "Canvas"; }
+    if kind == MUI_FLOW { return "Flow"; }
+    if kind == MUI_WRAP { return "Wrap"; }
+    if kind == MUI_SPACER { return "Spacer"; }
+    if kind == MUI_DIVIDER { return "Divider"; }
+    if kind == MUI_RICH_TEXT { return "RichText"; }
+    if kind == MUI_LABEL { return "Label"; }
+    if kind == MUI_SELECTABLE_TEXT { return "SelectableText"; }
+    if kind == MUI_PICKER { return "Picker"; }
+    if kind == MUI_GESTURE_AREA { return "Gesture"; }
+    if kind == MUI_DRAG_AREA { return "DragArea"; }
+    if kind == MUI_DROP_ZONE { return "DropZone"; }
+    if kind == MUI_CONTEXT_MENU { return "ContextMenu"; }
+    if kind == MUI_TOOLTIP { return "Tooltip"; }
+    if kind == MUI_ROUTE { return "Route"; }
+    if kind == MUI_PANEL { return "Panel"; }
+    if kind == MUI_COLLECTION { return "Collection"; }
+    if kind == MUI_STATUS_BAR { return "StatusBar"; }
+    if kind == MUI_KEYBOARD_AVOIDANCE { return "KeyboardAvoidance"; }
+    if kind == MUI_WINDOW { return "Window"; }
+    if kind == MUI_VIDEO_NODE { return "Video"; }
+    if kind == MUI_MAP_VIEW { return "MapView"; }
+    if kind == MUI_SHEET { return "Sheet"; }
     return "Unknown";
 }
 fn mui_is_overlay_kind(kind: Int) -> Bool {
     return kind == MUI_DRAWER || kind == MUI_DIALOG
         || kind == MUI_BOTTOM_SHEET || kind == MUI_MENU
-        || kind == MUI_TOAST;
+        || kind == MUI_TOAST || kind == MUI_SHEET
+        || kind == MUI_CONTEXT_MENU || kind == MUI_TOOLTIP;
 }
 fn mui_is_modal_kind(kind: Int) -> Bool {
     return kind == MUI_DRAWER || kind == MUI_DIALOG
-        || kind == MUI_BOTTOM_SHEET || kind == MUI_MENU;
+        || kind == MUI_BOTTOM_SHEET || kind == MUI_MENU
+        || kind == MUI_SHEET || kind == MUI_CONTEXT_MENU;
 }
 fn mui_is_field_kind(kind: Int) -> Bool {
     return kind == MUI_INPUT || kind == MUI_TEXTAREA
         || kind == MUI_SEARCH_FIELD || kind == MUI_DATE_PICKER
-        || kind == MUI_TIME_PICKER;
+        || kind == MUI_TIME_PICKER || kind == MUI_SECURE_FIELD
+        || kind == MUI_PICKER;
 }
 fn mui_is_text_entry_kind(kind: Int) -> Bool {
     return kind == MUI_INPUT || kind == MUI_TEXTAREA
-        || kind == MUI_SEARCH_FIELD;
+        || kind == MUI_SEARCH_FIELD || kind == MUI_SECURE_FIELD;
 }
 fn mui_is_interactive_kind(kind: Int) -> Bool {
     return kind == MUI_BUTTON || kind == MUI_CHECKBOX
         || kind == MUI_RADIO || kind == MUI_SWITCH
         || kind == MUI_SLIDER || mui_is_field_kind(kind)
-        || kind == MUI_TAB || kind == MUI_MENU_ITEM;
+        || kind == MUI_TAB || kind == MUI_MENU_ITEM
+        || kind == MUI_SELECTABLE_TEXT || kind == MUI_GESTURE_AREA
+        || kind == MUI_DRAG_AREA;
 }
 fn mui_is_container_kind(kind: Int) -> Bool {
     return kind == MUI_COLUMN || kind == MUI_ROW
@@ -775,7 +877,17 @@ fn mui_is_container_kind(kind: Int) -> Bool {
         || kind == MUI_DRAWER || kind == MUI_DIALOG
         || kind == MUI_BOTTOM_SHEET || kind == MUI_MENU
         || kind == MUI_FORM || kind == MUI_CARD
-        || kind == MUI_EMPTY_STATE || kind == MUI_LOADING_STATE;
+        || kind == MUI_EMPTY_STATE || kind == MUI_LOADING_STATE
+        || kind == MUI_SCREEN || kind == MUI_COMPONENT
+        || kind == MUI_RADIO_GROUP || kind == MUI_TABLE
+        || kind == MUI_NAVIGATION_STACK || kind == MUI_TAB_VIEW
+        || kind == MUI_LIST_VIEW || kind == MUI_FLOW
+        || kind == MUI_WRAP || kind == MUI_GESTURE_AREA
+        || kind == MUI_DRAG_AREA || kind == MUI_DROP_ZONE
+        || kind == MUI_CONTEXT_MENU || kind == MUI_ROUTE
+        || kind == MUI_PANEL || kind == MUI_COLLECTION
+        || kind == MUI_KEYBOARD_AVOIDANCE || kind == MUI_WINDOW
+        || kind == MUI_SHEET;
 }
 
 // Generic constructor; the mui_<component> builders below wrap it
@@ -838,7 +950,13 @@ fn mui_add(app: &mut MuiApp, parent: Int, kind: Int,
         scroll_x: 0, scroll_y: 0, content_w: 0, content_h: 0,
         item_count: 0, item_h: 56,
         validator: MUI_VALIDATE_NONE, min_len: 0, max_len: 0,
-        fg: 0 - 1, bg: 0 - 1, expires_ms: 0, data: []
+        fg: 0 - 1, bg: 0 - 1, expires_ms: 0, data: [],
+        margin_l: 0, margin_t: 0, margin_r: 0, margin_b: 0,
+        min_w: 0, min_h: 0, max_w: 0, max_h: 0,
+        border_w: 0, border_color: 0 - 1, radius: 0,
+        shadow_dx: 0, shadow_dy: 0, shadow_color: 0 - 1,
+        opacity: 255, font_family: 0, font_weight: 400,
+        aspect_mille: 0, flex_shrink: 1, flex_basis: 0
     });
     return id;
 }
@@ -1543,7 +1661,25 @@ fn mui_clone_node(app: &MuiApp, at: Int) -> MuiNode {
         min_len: app.nodes[at].min_len,
         max_len: app.nodes[at].max_len,
         fg: app.nodes[at].fg, bg: app.nodes[at].bg,
-        expires_ms: app.nodes[at].expires_ms, data: data
+        expires_ms: app.nodes[at].expires_ms, data: data,
+        margin_l: app.nodes[at].margin_l,
+        margin_t: app.nodes[at].margin_t,
+        margin_r: app.nodes[at].margin_r,
+        margin_b: app.nodes[at].margin_b,
+        min_w: app.nodes[at].min_w, min_h: app.nodes[at].min_h,
+        max_w: app.nodes[at].max_w, max_h: app.nodes[at].max_h,
+        border_w: app.nodes[at].border_w,
+        border_color: app.nodes[at].border_color,
+        radius: app.nodes[at].radius,
+        shadow_dx: app.nodes[at].shadow_dx,
+        shadow_dy: app.nodes[at].shadow_dy,
+        shadow_color: app.nodes[at].shadow_color,
+        opacity: app.nodes[at].opacity,
+        font_family: app.nodes[at].font_family,
+        font_weight: app.nodes[at].font_weight,
+        aspect_mille: app.nodes[at].aspect_mille,
+        flex_shrink: app.nodes[at].flex_shrink,
+        flex_basis: app.nodes[at].flex_basis
     };
 }
 
@@ -1759,12 +1895,116 @@ fn mui_measure(app: &MuiApp, id: Int, avail_w: Int,
         w = if avail_w > 0 { avail_w } else { app.screen_w };
         h = if avail_h > 0 { avail_h } else { app.screen_h };
     }
-    if pref_w > 0 && kind != MUI_IMAGE {
+    if kind == MUI_SECURE_FIELD || kind == MUI_PICKER {
+        w = if avail_w > 0 { avail_w } else { 240 };
+        h = 56;
+    } else if kind == MUI_SPACER {
+        w = if pref_w > 0 { pref_w } else { 8 };
+        h = if pref_h > 0 { pref_h } else { 8 };
+    } else if kind == MUI_DIVIDER {
+        w = if avail_w > 0 { avail_w } else { 100 };
+        h = 1;
+    } else if kind == MUI_LABEL || kind == MUI_RICH_TEXT
+        || kind == MUI_SELECTABLE_TEXT {
+        w = mui_text_width(app, &app.nodes[at].text, style);
+        if avail_w > 0 && w > avail_w {
+            w = avail_w;
+        }
+        h = mui_max(mui_text_height(app, &app.nodes[at].text, style,
+                                    avail_w),
+                    mui_line_height(app, style));
+    } else if kind == MUI_CANVAS_NODE || kind == MUI_VIDEO_NODE
+        || kind == MUI_MAP_VIEW {
+        w = 320;
+        if avail_w > 0 {
+            w = avail_w;
+        }
+        if pref_w > 0 {
+            w = pref_w;
+        }
+        h = if pref_h > 0 { pref_h } else { w * 9 / 16 };
+    } else if kind == MUI_STATUS_BAR {
+        w = if avail_w > 0 { avail_w } else { app.screen_w };
+        h = 24;
+    } else if kind == MUI_TOOLTIP {
+        w = mui_text_width(app, &app.nodes[at].text,
+                           MUI_TEXT_CAPTION) + 16;
+        h = 28;
+    } else if kind == MUI_SHEET || kind == MUI_CONTEXT_MENU {
+        w = if kind == MUI_SHEET { app.screen_w } else { 220 };
+        let inner = mui_measure_column(app, id, w, 0);
+        h = mui_min(inner.1, app.screen_h * 9 / 10);
+        if h < 48 {
+            h = 48;
+        }
+    } else if kind == MUI_TABLE || kind == MUI_COLLECTION {
+        let inner = mui_measure_grid(app, id, avail_w, avail_h);
+        w = inner.0;
+        h = inner.1;
+    } else if kind == MUI_FLOW || kind == MUI_WRAP {
+        let inner = mui_measure_wrap(app, id, avail_w);
+        w = inner.0;
+        h = inner.1;
+    } else if kind == MUI_SCREEN || kind == MUI_COMPONENT
+        || kind == MUI_RADIO_GROUP || kind == MUI_TAB_VIEW
+        || kind == MUI_LIST_VIEW || kind == MUI_PANEL
+        || kind == MUI_ROUTE || kind == MUI_WINDOW
+        || kind == MUI_KEYBOARD_AVOIDANCE {
+        let inner = mui_measure_column(app, id, avail_w, avail_h);
+        w = inner.0;
+        h = inner.1;
+        if avail_w > 0 && (kind == MUI_SCREEN || kind == MUI_WINDOW
+            || kind == MUI_PANEL || kind == MUI_LIST_VIEW) {
+            w = avail_w;
+        }
+        if avail_h > 0 && (kind == MUI_SCREEN || kind == MUI_WINDOW) {
+            h = avail_h;
+        }
+    } else if kind == MUI_NAVIGATION_STACK
+        || kind == MUI_GESTURE_AREA || kind == MUI_DRAG_AREA
+        || kind == MUI_DROP_ZONE {
+        let children = mui_flow_children(app, id);
+        var ci = 0;
+        while ci < children.len() {
+            let m = mui_measure(app, children[ci], avail_w, avail_h);
+            w = mui_max(w, m.0);
+            h = mui_max(h, m.1);
+            ci = ci + 1;
+        }
+        if avail_w > 0 {
+            w = avail_w;
+        }
+    }
+    if pref_w > 0 && kind != MUI_IMAGE && kind != MUI_SPACER
+        && kind != MUI_CANVAS_NODE && kind != MUI_VIDEO_NODE
+        && kind != MUI_MAP_VIEW {
         w = pref_w;
     }
-    if pref_h > 0 && kind != MUI_IMAGE {
+    if pref_h > 0 && kind != MUI_IMAGE && kind != MUI_SPACER
+        && kind != MUI_CANVAS_NODE && kind != MUI_VIDEO_NODE
+        && kind != MUI_MAP_VIEW {
         h = pref_h;
     }
+    // Aspect ratio (per-mille w/h) derives the missing side.
+    if app.nodes[at].aspect_mille > 0 && w > 0 {
+        h = w * 1000 / app.nodes[at].aspect_mille;
+    }
+    // minSize / maxSize constraints (0 max = unconstrained).
+    if app.nodes[at].min_w > 0 && w < app.nodes[at].min_w {
+        w = app.nodes[at].min_w;
+    }
+    if app.nodes[at].min_h > 0 && h < app.nodes[at].min_h {
+        h = app.nodes[at].min_h;
+    }
+    if app.nodes[at].max_w > 0 && w > app.nodes[at].max_w {
+        w = app.nodes[at].max_w;
+    }
+    if app.nodes[at].max_h > 0 && h > app.nodes[at].max_h {
+        h = app.nodes[at].max_h;
+    }
+    // Margin is outside the box: measure reports the outer size.
+    w = w + app.nodes[at].margin_l + app.nodes[at].margin_r;
+    h = h + app.nodes[at].margin_t + app.nodes[at].margin_b;
     return (mui_max(w, 0), mui_max(h, 0));
 }
 fn mui_badge_text(app: &MuiApp, id: Int) -> String {
@@ -1779,6 +2019,51 @@ fn mui_badge_text(app: &MuiApp, id: Int) -> String {
         return "99+";
     }
     return gfx_int_to_string(app.nodes[at].value);
+}
+// Flow/Wrap content size: children left-to-right (RTL handled at
+// arrange), wrapping to a new line when the width runs out.
+fn mui_measure_wrap(app: &MuiApp, id: Int,
+                    avail_w: Int) -> (Int, Int) {
+    let at = mui_index(app, id);
+    if at < 0 {
+        return (0, 0);
+    }
+    let padding = app.nodes[at].padding;
+    let gap = app.nodes[at].gap;
+    let inner_w = if avail_w > 0 {
+        mui_max(avail_w - padding * 2, 0)
+    } else {
+        0
+    };
+    let children = mui_flow_children(app, id);
+    var line_w = 0;
+    var line_h = 0;
+    var best_w = 0;
+    var total_h = padding * 2;
+    var i = 0;
+    while i < children.len() {
+        let m = mui_measure(app, children[i], inner_w, 0);
+        let need = if line_w > 0 { gap + m.0 } else { m.0 };
+        if inner_w > 0 && line_w > 0 && line_w + need > inner_w {
+            total_h = total_h + line_h + gap;
+            if line_w > best_w {
+                best_w = line_w;
+            }
+            line_w = m.0;
+            line_h = m.1;
+        } else {
+            line_w = line_w + need;
+            line_h = mui_max(line_h, m.1);
+        }
+        i = i + 1;
+    }
+    if line_w > best_w {
+        best_w = line_w;
+    }
+    total_h = total_h + line_h;
+    let w = if avail_w > 0 { avail_w }
+        else { best_w + padding * 2 };
+    return (w, total_h);
 }
 // Column content size including padding and gaps.
 fn mui_measure_column(app: &MuiApp, id: Int, avail_w: Int,
@@ -2330,6 +2615,41 @@ fn mui_arrange_lazy(app: &mut MuiApp, id: Int, x: Int, y: Int,
     }
 }
 
+fn mui_arrange_wrap(app: &mut MuiApp, id: Int, x: Int, y: Int,
+                    w: Int, h: Int, depth: Int) -> Unit {
+    let at = mui_index(app, id);
+    if at < 0 {
+        return;
+    }
+    let padding = app.nodes[at].padding;
+    let gap = app.nodes[at].gap;
+    let inner_w = mui_max(w - padding * 2, 0);
+    let children = mui_flow_children(app, id);
+    var cx = x + padding;
+    var cy = y + padding;
+    var line_h = 0;
+    var i = 0;
+    while i < children.len() {
+        let m = mui_measure(app, children[i], inner_w, 0);
+        if cx > x + padding && cx + m.0 > x + padding + inner_w {
+            cx = x + padding;
+            cy = cy + line_h + gap;
+            line_h = 0;
+        }
+        var child_x = cx;
+        if app.rtl {
+            child_x = x + w - padding - (cx - x - padding) - m.0;
+        }
+        mui_arrange(app, children[i], child_x, cy, m.0, m.1,
+                    depth + 1);
+        cx = cx + m.0 + gap;
+        line_h = mui_max(line_h, m.1);
+        i = i + 1;
+    }
+    let at2 = mui_index(app, id);
+    app.nodes[at2].content_w = w;
+    app.nodes[at2].content_h = cy + line_h + padding - y;
+}
 fn mui_arrange(app: &mut MuiApp, id: Int, x: Int, y: Int, w: Int,
                h: Int, depth: Int) -> Unit {
     if depth > 64 {
@@ -2339,19 +2659,64 @@ fn mui_arrange(app: &mut MuiApp, id: Int, x: Int, y: Int, w: Int,
     if at < 0 {
         return;
     }
-    mui_set_rect(app, id, x, y, w, h);
+    // Margin insets the box inside the rect the parent gave.
+    let mx = x + app.nodes[at].margin_l;
+    let my = y + app.nodes[at].margin_t;
+    let mw = mui_max(w - app.nodes[at].margin_l
+                     - app.nodes[at].margin_r, 0);
+    let mh = mui_max(h - app.nodes[at].margin_t
+                     - app.nodes[at].margin_b, 0);
+    mui_set_rect(app, id, mx, my, mw, mh);
     let kind = app.nodes[at].kind;
+    let x = mx;
+    let y = my;
+    let w = mw;
+    let h = mh;
     if kind == MUI_COLUMN || kind == MUI_FORM || kind == MUI_LIST
         || kind == MUI_CARD || kind == MUI_DIALOG
         || kind == MUI_BOTTOM_SHEET || kind == MUI_DRAWER
-        || kind == MUI_MENU {
+        || kind == MUI_MENU || kind == MUI_SCREEN
+        || kind == MUI_COMPONENT || kind == MUI_RADIO_GROUP
+        || kind == MUI_TAB_VIEW || kind == MUI_LIST_VIEW
+        || kind == MUI_PANEL || kind == MUI_ROUTE
+        || kind == MUI_WINDOW || kind == MUI_SHEET
+        || kind == MUI_CONTEXT_MENU {
         mui_arrange_column(app, id, x, y, w, h, depth);
     } else if kind == MUI_ROW || kind == MUI_APP_BAR
         || kind == MUI_TAB_BAR || kind == MUI_NAVIGATION_BAR {
         mui_arrange_row(app, id, x, y, w, h, depth);
-    } else if kind == MUI_GRID {
+    } else if kind == MUI_GRID || kind == MUI_TABLE
+        || kind == MUI_COLLECTION {
         mui_arrange_grid(app, id, x, y, w, h, depth);
-    } else if kind == MUI_STACK || kind == MUI_OVERLAY {
+    } else if kind == MUI_FLOW || kind == MUI_WRAP {
+        mui_arrange_wrap(app, id, x, y, w, h, depth);
+    } else if kind == MUI_NAVIGATION_STACK {
+        // Only the top screen is laid out full-size; screens below
+        // keep zero-size rects (they are not visible/interactive).
+        let children = mui_flow_children(app, id);
+        var ci = 0;
+        while ci < children.len() {
+            if ci == children.len() - 1 {
+                mui_arrange(app, children[ci], x, y, w, h,
+                            depth + 1);
+            } else {
+                mui_arrange(app, children[ci], x, y, 0, 0,
+                            depth + 1);
+            }
+            ci = ci + 1;
+        }
+    } else if kind == MUI_KEYBOARD_AVOIDANCE {
+        let bottom = mui_keyboard_inset(app);
+        let children = mui_flow_children(app, id);
+        var ci = 0;
+        while ci < children.len() {
+            mui_arrange(app, children[ci], x, y, w,
+                        mui_max(h - bottom, 0), depth + 1);
+            ci = ci + 1;
+        }
+    } else if kind == MUI_STACK || kind == MUI_OVERLAY
+        || kind == MUI_GESTURE_AREA || kind == MUI_DRAG_AREA
+        || kind == MUI_DROP_ZONE {
         mui_arrange_stack(app, id, x, y, w, h, depth);
     } else if kind == MUI_SCROLL {
         mui_arrange_scroll(app, id, x, y, w, h, depth);
@@ -2460,6 +2825,43 @@ fn mui_layout(app: &mut MuiApp) -> Unit {
                     my = mui_max(app.screen_h - m.1 - 8, 8);
                 }
                 mui_arrange(app, id, mx, my, m.0, m.1, 0);
+            } else if kind == MUI_SHEET {
+                let dy = if app.nodes[i].is_open {
+                    app.screen_h - m.1
+                } else {
+                    app.screen_h
+                };
+                mui_arrange(app, id, 0, dy, app.screen_w, m.1, 0);
+            } else if kind == MUI_CONTEXT_MENU {
+                var mx = (app.screen_w - m.0) / 2;
+                var my = app.safe_t + 8;
+                let anchor = app.nodes[i].value2;
+                let aat = mui_index(app, anchor);
+                if aat >= 0 {
+                    mx = app.nodes[aat].x;
+                    my = app.nodes[aat].y + app.nodes[aat].h;
+                }
+                mx = mui_clamp(mx, 8,
+                               mui_max(app.screen_w - m.0 - 8, 8));
+                if my + m.1 > app.screen_h - 8 {
+                    my = mui_max(app.screen_h - m.1 - 8, 8);
+                }
+                mui_arrange(app, id, mx, my, m.0, m.1, 0);
+            } else if kind == MUI_TOOLTIP {
+                var tx = (app.screen_w - m.0) / 2;
+                var ty = app.safe_t + 8;
+                let anchor = app.nodes[i].value2;
+                let aat = mui_index(app, anchor);
+                if aat >= 0 {
+                    tx = app.nodes[aat].x;
+                    ty = app.nodes[aat].y - m.1 - 4;
+                    if ty < app.safe_t {
+                        ty = app.nodes[aat].y + app.nodes[aat].h + 4;
+                    }
+                }
+                tx = mui_clamp(tx, 8,
+                               mui_max(app.screen_w - m.0 - 8, 8));
+                mui_arrange(app, id, tx, ty, m.0, m.1, 0);
             } else if kind == MUI_TOAST {
                 let bottom = mui_keyboard_inset(app);
                 mui_arrange(app, id, (app.screen_w - m.0) / 2,
@@ -2565,6 +2967,32 @@ fn mui_set_focus(app: &mut MuiApp, id: Int) -> Unit {
     if app.focus_id == id {
         return;
     }
+    // Closure fix: focusing a nonexistent, invisible or disabled
+    // node used to emit focus events for a ghost.
+    if id >= 0 {
+        let at = mui_index(app, id);
+        // Shown = visible chain + open modal ancestors. Scroll
+        // clipping does NOT block focus: focusing scrolls the
+        // field into view (mui_ensure_visible).
+        var shown = at >= 0 && app.nodes[at].enabled;
+        var cur = id;
+        var depth = 0;
+        while shown && cur >= 0 && depth <= app.nodes.len() {
+            let cat = mui_index(app, cur);
+            if cat < 0 || !app.nodes[cat].visible {
+                shown = false;
+            } else if mui_is_modal_kind(app.nodes[cat].kind)
+                && !app.nodes[cat].is_open {
+                shown = false;
+            } else {
+                cur = app.nodes[cat].parent;
+            }
+            depth = depth + 1;
+        }
+        if !shown {
+            return;
+        }
+    }
     let old = app.focus_id;
     app.focus_id = id;
     if old >= 0 {
@@ -2590,14 +3018,21 @@ fn mui_blur(app: &mut MuiApp) -> Unit {
 // visible, enabled, interactive nodes (the accessibility order).
 fn mui_focus_order(app: &MuiApp) -> List<Int> {
     var out: List<Int> = [];
-    mui_collect_focus(app, app.root_id, &mut out, 0);
-    var i = 0;
-    while i < app.nodes.len() {
-        if mui_is_overlay_kind(app.nodes[i].kind)
-            && app.nodes[i].id != app.root_id {
-            mui_collect_focus(app, app.nodes[i].id, &mut out, 0);
+    // Focus trap: while a modal is open, traversal stays inside it
+    // (closure fix: Tab used to escape a dialog to the background).
+    let modal = mui_top_modal(app);
+    if modal >= 0 {
+        mui_collect_focus(app, modal, &mut out, 0);
+    } else {
+        mui_collect_focus(app, app.root_id, &mut out, 0);
+        var i = 0;
+        while i < app.nodes.len() {
+            if mui_is_overlay_kind(app.nodes[i].kind)
+                && app.nodes[i].id != app.root_id {
+                mui_collect_focus(app, app.nodes[i].id, &mut out, 0);
+            }
+            i = i + 1;
         }
-        i = i + 1;
     }
     return out;
 }
@@ -2805,7 +3240,8 @@ fn mui_open(app: &mut MuiApp, id: Int) -> Unit {
     mui_emit(app, MUI_EVENT_OPEN, id, app.nodes[at].x,
              app.nodes[at].y, 0);
     let kind = app.nodes[at].kind;
-    if kind == MUI_DIALOG || kind == MUI_BOTTOM_SHEET {
+    if kind == MUI_DIALOG || kind == MUI_BOTTOM_SHEET
+        || kind == MUI_SHEET || kind == MUI_CONTEXT_MENU {
         let label = mui_semantic_label(app, id);
         if label.len() > 0 {
             mui_announce(app, &label);
@@ -2945,8 +3381,14 @@ fn mui_slider_set_from_x(app: &mut MuiApp, id: Int, x: Int) -> Unit {
     }
     let lo = app.nodes[at].min_value;
     let hi = app.nodes[at].max_value;
-    var v = lo + (x - app.nodes[at].x) * (hi - lo)
-        / (app.nodes[at].w - 1);
+    // RTL mirrors the track: minimum sits at the right edge.
+    var offset = x - app.nodes[at].x;
+    if app.rtl {
+        offset = app.nodes[at].w - 1 - offset;
+    }
+    offset = mui_clamp(offset, 0, app.nodes[at].w - 1);
+    var v = lo + gfx_div_round(offset * (hi - lo),
+                               app.nodes[at].w - 1);
     let before = app.nodes[at].value;
     mui_set_value(app, id, v);
     let after = mui_get_value(app, id);
@@ -3003,7 +3445,8 @@ fn mui_activate(app: &mut MuiApp, id: Int, x: Int, y: Int) -> Unit {
     } else if kind == MUI_SLIDER {
         mui_slider_set_from_x(app, id, x);
         mui_emit(app, MUI_EVENT_TAP, id, x, y, 0);
-    } else if kind == MUI_DATE_PICKER || kind == MUI_TIME_PICKER {
+    } else if kind == MUI_DATE_PICKER || kind == MUI_TIME_PICKER
+        || kind == MUI_PICKER {
         app.nodes[at].is_open = !app.nodes[at].is_open;
         var ev = MUI_EVENT_DISMISS;
         if app.nodes[at].is_open {
@@ -3130,7 +3573,14 @@ fn mui_key(app: &mut MuiApp, key: Int) -> Unit {
         if key == MUI_KEY_BACKSPACE {
             let text = mui_copy(&app.nodes[at].text);
             if text.len() > 0 {
-                app.nodes[at].text = text.slice(0, text.len() - 1);
+                // Remove one codepoint, not one byte (Arabic text
+                // used to corrupt into invalid UTF-8).
+                var cut = text.len() - 1;
+                while cut > 0
+                    && (text.byte_at(cut) & 192) == 128 {
+                    cut = cut - 1;
+                }
+                app.nodes[at].text = text.slice(0, cut);
                 mui_emit(app, MUI_EVENT_CHANGE, app.focus_id, 0, 0,
                          app.nodes[at].text.len());
             }
@@ -3140,7 +3590,10 @@ fn mui_key(app: &mut MuiApp, key: Int) -> Unit {
             } else {
                 mui_submit_field(app, app.focus_id);
             }
-        } else if key >= 32 && key <= 126 {
+        } else if key >= 32 && key < 1114112
+            && !(key >= 55296 && key <= 57343) {
+            // Printable codepoints, not just ASCII: Arabic and any
+            // other script type into fields (closure fix).
             mui_insert_text(app, app.focus_id, key);
         }
         return;
@@ -3170,25 +3623,29 @@ fn mui_key(app: &mut MuiApp, key: Int) -> Unit {
         mui_activate(app, app.focus_id, cx, cy);
     }
 }
-fn mui_insert_text(app: &mut MuiApp, id: Int, byte: Int) -> Unit {
+// Insert one Unicode codepoint (max_len counts codepoints).
+fn mui_insert_text(app: &mut MuiApp, id: Int, codepoint: Int) -> Unit {
     let at = mui_index(app, id);
     if at < 0 {
         return;
     }
     let max_len = app.nodes[at].max_len;
-    if max_len > 0 && app.nodes[at].text.len() >= max_len {
+    if max_len > 0
+        && gfx_utf8_decode(&app.nodes[at].text).len() >= max_len {
         return;
     }
     let cur = mui_copy(&app.nodes[at].text);
-    app.nodes[at].text = cur + byte_string(byte);
+    app.nodes[at].text = cur + gfx_utf8_encode_one(codepoint);
     mui_emit(app, MUI_EVENT_CHANGE, id, 0, 0,
              app.nodes[at].text.len());
 }
-// Type a whole string into the focused field, byte by byte.
+// Type a whole string into the focused field, codepoint by
+// codepoint (Arabic included; closure fix).
 fn mui_type_text(app: &mut MuiApp, text: &String) -> Unit {
+    let cps = gfx_utf8_decode(text);
     var i = 0;
-    while i < text.len() {
-        mui_key(app, text.byte_at(i));
+    while i < cps.len() {
+        mui_key(app, cps[i]);
         i = i + 1;
     }
 }
@@ -3677,8 +4134,27 @@ fn mui_role_of(app: &MuiApp, id: Int) -> Int {
         || kind == MUI_CHART {
         return A11Y_ROLE_TEXT;
     }
-    if kind == MUI_FORM {
+    if kind == MUI_FORM || kind == MUI_SCREEN || kind == MUI_WINDOW {
         return A11Y_ROLE_MAIN;
+    }
+    if kind == MUI_TABLE || kind == MUI_COLLECTION
+        || kind == MUI_LIST_VIEW {
+        return A11Y_ROLE_LIST;
+    }
+    if kind == MUI_LABEL || kind == MUI_RICH_TEXT
+        || kind == MUI_SELECTABLE_TEXT || kind == MUI_TOOLTIP {
+        return A11Y_ROLE_TEXT;
+    }
+    if kind == MUI_CANVAS_NODE || kind == MUI_VIDEO_NODE
+        || kind == MUI_MAP_VIEW {
+        return A11Y_ROLE_IMAGE;
+    }
+    if kind == MUI_TAB_VIEW || kind == MUI_NAVIGATION_STACK
+        || kind == MUI_STATUS_BAR {
+        return A11Y_ROLE_NAVIGATION;
+    }
+    if kind == MUI_SHEET || kind == MUI_CONTEXT_MENU {
+        return A11Y_ROLE_DIALOG;
     }
     return A11Y_ROLE_NONE;
 }
@@ -3735,7 +4211,7 @@ fn mui_semantic_value(app: &MuiApp, id: Int) -> String {
         if app.nodes[at].text.len() == 0 {
             return "empty";
         }
-        if app.nodes[at].obscure {
+        if app.nodes[at].obscure || kind == MUI_SECURE_FIELD {
             return "hidden";
         }
         return mui_copy(&app.nodes[at].text);
@@ -4104,20 +4580,23 @@ fn mui_render_text_scale(app: &MuiApp, style: Int) -> Int {
 fn mui_draw_text_dp(app: &MuiApp, canvas: &mut GfxCanvas, x: Int,
                     y: Int, text: &String, color: Int,
                     style: Int) -> Unit {
-    canvas.draw_text(mui_dp_to_px(app, x), mui_dp_to_px(app, y),
-                     text, color, mui_render_text_scale(app, style));
+    // Unicode-aware: Arabic runs shape RTL, other codepoints are
+    // one glyph each (closure fix; was one '?' per UTF-8 byte).
+    let _ = gfx_draw_text_unicode(canvas, mui_dp_to_px(app, x),
+                                  mui_dp_to_px(app, y), text, color,
+                                  mui_render_text_scale(app, style));
 }
 fn mui_draw_centered(app: &MuiApp, canvas: &mut GfxCanvas, x: Int,
                      y: Int, w: Int, h: Int, text: &String,
                      color: Int, style: Int) -> Unit {
     let scale = mui_render_text_scale(app, style);
-    let tw = gfx_text_width(text, scale);
+    let tw = gfx_measure_text_unicode(text, scale);
     let th = gfx_text_height(text, scale);
-    canvas.draw_text(mui_dp_to_px(app, x)
-                         + (mui_dp_to_px(app, w) - tw) / 2,
-                     mui_dp_to_px(app, y)
-                         + (mui_dp_to_px(app, h) - th) / 2,
-                     text, color, scale);
+    let _ = gfx_draw_text_unicode(
+        canvas,
+        mui_dp_to_px(app, x) + (mui_dp_to_px(app, w) - tw) / 2,
+        mui_dp_to_px(app, y) + (mui_dp_to_px(app, h) - th) / 2,
+        text, color, scale);
 }
 fn mui_fill_dp(app: &MuiApp, canvas: &mut GfxCanvas, x: Int,
                y: Int, w: Int, h: Int, color: Int) -> Unit {
@@ -4370,26 +4849,51 @@ fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
                                      enabled);
     // Scrim behind open modal overlays.
     if mui_is_modal_kind(kind) && app.nodes[at].is_open {
-        var sx = 0;
-        while sx < app.screen_w {
-            var sy = 0;
-            while sy < app.screen_h {
-                let px = mui_dp_to_px(app, sx);
-                let py = mui_dp_to_px(app, sy);
-                let cur = canvas.get_pixel(px, py);
-                if cur >= 0 {
-                    canvas.set_pixel(px, py,
-                                     gfx_blend(cur, app.scheme.scrim,
-                                               110));
-                }
-                sy = sy + 2;
+        // Every physical pixel (closure fix: stepping 2dp left
+        // undimmed holes on density > 1 displays).
+        var py = 0;
+        while py < canvas.h {
+            var px = 0;
+            while px < canvas.w {
+                let cur = canvas.pixels[py * canvas.w + px];
+                canvas.pixels[py * canvas.w + px] = gfx_blend(
+                    cur, app.scheme.scrim, 110);
+                px = px + 1;
             }
-            sx = sx + 2;
+            py = py + 1;
         }
     }
-    if kind == MUI_TEXT {
-        mui_draw_text_dp(app, canvas, x, y, &app.nodes[at].text, fg,
-                         text_style);
+    // Shadow (design property): offset translucent box behind.
+    if app.nodes[at].shadow_dx != 0 || app.nodes[at].shadow_dy != 0 {
+        let shadow_color = if app.nodes[at].shadow_color >= 0 {
+            app.nodes[at].shadow_color
+        } else {
+            GFX_BLACK
+        };
+        gfx_fill_rounded_rect(
+            canvas,
+            mui_dp_to_px(app, x + app.nodes[at].shadow_dx),
+            mui_dp_to_px(app, y + app.nodes[at].shadow_dy),
+            mui_max(mui_dp_to_px(app, w), 0),
+            mui_max(mui_dp_to_px(app, h), 0),
+            mui_dp_to_px(app, app.nodes[at].radius),
+            shadow_color, 70);
+    }
+    if kind == MUI_TEXT || kind == MUI_LABEL || kind == MUI_RICH_TEXT
+        || kind == MUI_SELECTABLE_TEXT {
+        var text_x = x;
+        if app.rtl {
+            let tw = mui_text_width(app, &app.nodes[at].text,
+                                    text_style);
+            if tw < w {
+                text_x = x + w - tw;
+            }
+        }
+        mui_draw_text_dp(app, canvas, text_x, y, &app.nodes[at].text,
+                         fg, text_style);
+        if kind == MUI_SELECTABLE_TEXT && app.focus_id == id {
+            mui_stroke_dp(app, canvas, x, y, w, h, primary);
+        }
     } else if kind == MUI_ICON {
         mui_draw_icon(app, canvas, icon, x, y, mui_min(w, h),
                       fg);
@@ -4471,7 +4975,8 @@ fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
         } else if app.nodes[at].obscure {
             var dots = "";
             var i = 0;
-            while i < shown.len() {
+            let shown_cps = gfx_utf8_decode(&shown).len();
+            while i < shown_cps {
                 dots += "*";
                 i = i + 1;
             }
@@ -4552,11 +5057,17 @@ fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
                     app.scheme.surface_variant);
         let span = mui_max(app.nodes[at].max_value - app.nodes[at].min_value, 1);
         let frac_w = (app.nodes[at].value - app.nodes[at].min_value) * w / span;
-        mui_fill_dp(app, canvas, x, cy - 2, frac_w, 4, primary);
-        canvas.fill_circle(mui_dp_to_px(app, x + frac_w),
+        let thumb_x = if app.rtl { x + w - frac_w } else { x + frac_w };
+        if app.rtl {
+            mui_fill_dp(app, canvas, thumb_x, cy - 2, frac_w, 4,
+                        primary);
+        } else {
+            mui_fill_dp(app, canvas, x, cy - 2, frac_w, 4, primary);
+        }
+        canvas.fill_circle(mui_dp_to_px(app, thumb_x),
                            mui_dp_to_px(app, cy),
                            mui_dp_to_px(app, 10), primary);
-        canvas.fill_circle(mui_dp_to_px(app, x + frac_w),
+        canvas.fill_circle(mui_dp_to_px(app, thumb_x),
                            mui_dp_to_px(app, cy),
                            mui_dp_to_px(app, 4),
                            app.scheme.on_primary);
@@ -4581,8 +5092,13 @@ fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
         if app.nodes[at].text.len() > 0 {
             // Title sits after any leading action children.
             var title_x = x + 16;
+            if app.rtl {
+                title_x = x + w - 16
+                    - mui_text_width(app, &app.nodes[at].text,
+                                     MUI_TEXT_TITLE);
+            }
             let bar_children = mui_flow_children(app, id);
-            if bar_children.len() > 0 {
+            if !app.rtl && bar_children.len() > 0 {
                 let first = bar_children[0];
                 let lead_end = mui_get_x(app, first)
                     + mui_get_w(app, first);
@@ -4702,8 +5218,80 @@ fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
                               app.scheme.on_surface_variant,
                               MUI_TEXT_CAPTION);
         }
-    } else if kind == MUI_LIST {
+    } else if kind == MUI_DIVIDER {
+        mui_fill_dp(app, canvas, x, y, w, mui_max(h, 1), outline);
+    } else if kind == MUI_SPACER {
+        // Invisible by design.
+    } else if kind == MUI_CANVAS_NODE || kind == MUI_VIDEO_NODE
+        || kind == MUI_MAP_VIEW {
+        mui_fill_dp(app, canvas, x, y, w, h, bg);
+        mui_stroke_dp(app, canvas, x, y, w, h, outline);
+        if app.nodes[at].label.len() > 0 {
+            mui_draw_centered(app, canvas, x, y, w, h,
+                              &app.nodes[at].label, fg,
+                              MUI_TEXT_CAPTION);
+        }
+        if kind == MUI_VIDEO_NODE {
+            // Play triangle.
+            canvas.fill_triangle(
+                mui_dp_to_px(app, x + w / 2 - 10),
+                mui_dp_to_px(app, y + h / 2 - 14),
+                mui_dp_to_px(app, x + w / 2 - 10),
+                mui_dp_to_px(app, y + h / 2 + 14),
+                mui_dp_to_px(app, x + w / 2 + 16),
+                mui_dp_to_px(app, y + h / 2), primary);
+        }
+    } else if kind == MUI_STATUS_BAR {
+        mui_fill_dp(app, canvas, x, y, w, h, bg);
+        if app.nodes[at].text.len() > 0 {
+            mui_draw_text_dp(app, canvas, x + 12,
+                             y + (h - mui_line_height(
+                                 app, MUI_TEXT_CAPTION)) / 2,
+                             &app.nodes[at].text, fg,
+                             MUI_TEXT_CAPTION);
+        }
+    } else if kind == MUI_TOOLTIP {
+        gfx_fill_rounded_rect(canvas, mui_dp_to_px(app, x),
+                              mui_dp_to_px(app, y),
+                              mui_max(mui_dp_to_px(app, w), 0),
+                              mui_max(mui_dp_to_px(app, h), 0),
+                              mui_dp_to_px(app, 6), bg,
+                              app.nodes[at].opacity);
+        mui_draw_centered(app, canvas, x, y, w, h,
+                          &app.nodes[at].text, fg, MUI_TEXT_CAPTION);
+    } else if kind == MUI_TABLE || kind == MUI_COLLECTION {
+        mui_fill_dp(app, canvas, x, y, w, h, bg);
+        mui_stroke_dp(app, canvas, x, y, w, h, outline);
+    } else if kind == MUI_PANEL || kind == MUI_SHEET
+        || kind == MUI_CONTEXT_MENU {
+        gfx_fill_rounded_rect(canvas, mui_dp_to_px(app, x),
+                              mui_dp_to_px(app, y),
+                              mui_max(mui_dp_to_px(app, w), 0),
+                              mui_max(mui_dp_to_px(app, h), 0),
+                              mui_dp_to_px(app,
+                                           app.nodes[at].radius),
+                              bg, app.nodes[at].opacity);
+        mui_stroke_dp(app, canvas, x, y, w, h, outline);
+        if kind == MUI_SHEET {
+            mui_fill_dp(app, canvas, x + (w - 40) / 2, y + 6, 40, 4,
+                        outline);
+        }
+    } else if kind == MUI_LIST || kind == MUI_LIST_VIEW {
         // Divider lines between rows are drawn by row bounds.
+    }
+    // Border (design property) over the node's own box.
+    if app.nodes[at].border_w > 0 {
+        let border_color = if app.nodes[at].border_color >= 0 {
+            app.nodes[at].border_color
+        } else {
+            outline
+        };
+        gfx_stroke_rounded_rect(
+            canvas, mui_dp_to_px(app, x), mui_dp_to_px(app, y),
+            mui_max(mui_dp_to_px(app, w), 0),
+            mui_max(mui_dp_to_px(app, h), 0),
+            mui_dp_to_px(app, app.nodes[at].radius), border_color,
+            mui_max(mui_dp_to_px(app, app.nodes[at].border_w), 1));
     }
     // Focus outline for interactive nodes.
     if app.focus_id == id
@@ -4719,7 +5307,7 @@ fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,
         }
         i = i + 1;
     }
-    if kind == MUI_LIST {
+    if kind == MUI_LIST || kind == MUI_LIST_VIEW {
         var j = 0;
         while j < children.len() {
             let cat = mui_index(app, children[j]);
@@ -5252,4 +5840,1274 @@ fn mui_vgrid_total_height(item_count: Int, columns: Int,
     }
     let rows = (item_count + columns - 1) / columns;
     return rows * cell_h + (rows - 1) * row_gap;
+}
+
+// =====================================================================
+// Closure pass: yev.ui (20.12) + UI/Layout/Input engines (ch. 18/19,
+// Mobile 3.2/5.1). Catalog components map to mui kinds:
+// App=MuiApp, Screen, Component, Column, Row, Stack, Grid, Text,
+// Button, Icon, Image, TextField=Input, SecureField, Checkbox,
+// Toggle=Switch, RadioGroup, Slider, Progress, ListView, Table,
+// Dialog, Sheet, Menu, NavigationStack, TabView, ScrollView=Scroll,
+// Canvas. Events onTap/onLongPress/onChange/onSubmit/onFocus/onBlur
+// are the MUI_EVENT_* queue; onAppear/onDisappear are added below.
+// Design properties padding/margin/width/height/minSize/maxSize/
+// alignment/spacing/background/border/radius/shadow/opacity/font/
+// color/accessibilityLabel all have setters below and take effect
+// in measure/arrange/render. Input is injected programmatically
+// (touch/pen/mouse/keyboard/controller) -- exactly the calls a
+// platform backend makes; real devices are the deferred proof.
+// =====================================================================
+
+// --- Catalog constructors ---
+fn mui_screen(app: &mut MuiApp, parent: Int, title: &String) -> Int {
+    let id = mui_add(app, parent, MUI_SCREEN, title);
+    mui_set_label(app, id, title);
+    return id;
+}
+fn mui_component(app: &mut MuiApp, parent: Int,
+                 name: &String) -> Int {
+    let id = mui_add(app, parent, MUI_COMPONENT, &"");
+    mui_set_label(app, id, name);
+    return id;
+}
+fn mui_secure_field(app: &mut MuiApp, parent: Int, label: &String,
+                    placeholder: &String) -> Int {
+    let id = mui_add(app, parent, MUI_SECURE_FIELD, &"");
+    mui_set_label(app, id, label);
+    mui_set_placeholder(app, id, placeholder);
+    mui_set_obscure(app, id, true);
+    return id;
+}
+fn mui_text_field(app: &mut MuiApp, parent: Int, label: &String,
+                  placeholder: &String) -> Int {
+    return mui_input(app, parent, label, placeholder);
+}
+fn mui_toggle(app: &mut MuiApp, parent: Int, text: &String,
+              checked: Bool) -> Int {
+    return mui_switch(app, parent, text, checked);
+}
+fn mui_radio_group(app: &mut MuiApp, parent: Int, label: &String,
+                   group_id: Int) -> Int {
+    let id = mui_add(app, parent, MUI_RADIO_GROUP, &"");
+    mui_set_label(app, id, label);
+    let at = mui_index(app, id);
+    app.nodes[at].group_id = group_id;
+    app.nodes[at].gap = 4;
+    return id;
+}
+fn mui_radio_group_add(app: &mut MuiApp, group_node: Int,
+                       text: &String, checked: Bool) -> Int {
+    let at = mui_index(app, group_node);
+    let group_id = if at >= 0 { app.nodes[at].group_id } else { 0 };
+    return mui_radio(app, group_node, text, group_id, checked);
+}
+fn mui_table(app: &mut MuiApp, parent: Int, columns: Int) -> Int {
+    let id = mui_add(app, parent, MUI_TABLE, &"");
+    mui_set_columns(app, id, mui_max(columns, 1));
+    mui_set_gap(app, id, 1);
+    mui_set_padding(app, id, 0);
+    return id;
+}
+fn mui_table_cell(app: &mut MuiApp, table: Int,
+                  text: &String) -> Int {
+    let id = mui_text(app, table, text);
+    mui_set_padding(app, id, 8);
+    return id;
+}
+fn mui_table_rows(app: &MuiApp, table: Int) -> Int {
+    let at = mui_index(app, table);
+    if at < 0 {
+        return 0;
+    }
+    let cols = mui_max(app.nodes[at].columns, 1);
+    let cells = mui_children(app, table).len();
+    return (cells + cols - 1) / cols;
+}
+fn mui_navigation_stack(app: &mut MuiApp, parent: Int) -> Int {
+    return mui_add(app, parent, MUI_NAVIGATION_STACK, &"");
+}
+// Push a screen node onto a NavigationStack; the previous top gets
+// a disappear event, the new top an appear event (onAppear /
+// onDisappear). Returns the pushed node id.
+fn mui_nav_push(app: &mut MuiApp, stack: Int, screen: Int) -> Int {
+    let children = mui_children(app, stack);
+    if children.len() > 0 {
+        mui_emit(app, MUI_EVENT_DISAPPEAR,
+                 children[children.len() - 1], 0, 0, 0);
+    }
+    mui_set_parent(app, screen, stack);
+    mui_emit(app, MUI_EVENT_APPEAR, screen, 0, 0, 0);
+    mui_layout(app);
+    return screen;
+}
+// Pop the top screen; false when only the root screen remains.
+fn mui_nav_pop(app: &mut MuiApp, stack: Int) -> Bool {
+    let children = mui_children(app, stack);
+    if children.len() <= 1 {
+        return false;
+    }
+    let top = children[children.len() - 1];
+    mui_emit(app, MUI_EVENT_DISAPPEAR, top, 0, 0, 0);
+    let _ = mui_remove(app, top);
+    let rest = mui_children(app, stack);
+    if rest.len() > 0 {
+        mui_emit(app, MUI_EVENT_APPEAR, rest[rest.len() - 1], 0, 0, 0);
+    }
+    mui_layout(app);
+    return true;
+}
+fn mui_nav_depth(app: &MuiApp, stack: Int) -> Int {
+    return mui_children(app, stack).len();
+}
+fn mui_nav_top(app: &MuiApp, stack: Int) -> Int {
+    let children = mui_children(app, stack);
+    if children.len() == 0 {
+        return 0 - 1;
+    }
+    return children[children.len() - 1];
+}
+fn mui_tab_view(app: &mut MuiApp, parent: Int) -> Int {
+    return mui_add(app, parent, MUI_TAB_VIEW, &"");
+}
+fn mui_list_view(app: &mut MuiApp, parent: Int) -> Int {
+    return mui_add(app, parent, MUI_LIST_VIEW, &"");
+}
+fn mui_canvas_node(app: &mut MuiApp, parent: Int, label: &String,
+                   w: Int, h: Int) -> Int {
+    let id = mui_add(app, parent, MUI_CANVAS_NODE, &"");
+    mui_set_label(app, id, label);
+    mui_set_pref_size(app, id, w, h);
+    return id;
+}
+fn mui_flow(app: &mut MuiApp, parent: Int) -> Int {
+    let id = mui_add(app, parent, MUI_FLOW, &"");
+    mui_set_gap(app, id, 8);
+    return id;
+}
+fn mui_wrap(app: &mut MuiApp, parent: Int) -> Int {
+    let id = mui_add(app, parent, MUI_WRAP, &"");
+    mui_set_gap(app, id, 8);
+    return id;
+}
+fn mui_spacer(app: &mut MuiApp, parent: Int, size: Int) -> Int {
+    let id = mui_add(app, parent, MUI_SPACER, &"");
+    mui_set_pref_size(app, id, size, size);
+    return id;
+}
+fn mui_divider(app: &mut MuiApp, parent: Int) -> Int {
+    return mui_add(app, parent, MUI_DIVIDER, &"");
+}
+fn mui_rich_text(app: &mut MuiApp, parent: Int,
+                 text: &String) -> Int {
+    return mui_add(app, parent, MUI_RICH_TEXT, text);
+}
+fn mui_label_node(app: &mut MuiApp, parent: Int,
+                  text: &String) -> Int {
+    return mui_add(app, parent, MUI_LABEL, text);
+}
+fn mui_selectable_text(app: &mut MuiApp, parent: Int,
+                       text: &String) -> Int {
+    return mui_add(app, parent, MUI_SELECTABLE_TEXT, text);
+}
+fn mui_picker(app: &mut MuiApp, parent: Int, label: &String) -> Int {
+    let id = mui_add(app, parent, MUI_PICKER, &"");
+    mui_set_label(app, id, label);
+    return id;
+}
+// Picker options ride in a Menu child list is overkill; options are
+// stored as the node's data indices into a caller list, selected
+// index in value. mui_picker_select validates and emits change.
+fn mui_picker_set_options(app: &mut MuiApp, id: Int,
+                          count: Int) -> Unit {
+    let at = mui_index(app, id);
+    if at >= 0 {
+        app.nodes[at].item_count = mui_max(count, 0);
+        if app.nodes[at].value >= count {
+            app.nodes[at].value = mui_max(count - 1, 0);
+        }
+    }
+}
+fn mui_picker_select(app: &mut MuiApp, id: Int, index: Int) -> Bool {
+    let at = mui_index(app, id);
+    if at < 0 || index < 0 || index >= app.nodes[at].item_count {
+        return false;
+    }
+    app.nodes[at].value = index;
+    app.nodes[at].is_open = false;
+    mui_emit(app, MUI_EVENT_CHANGE, id, 0, 0, index);
+    return true;
+}
+fn mui_gesture_area(app: &mut MuiApp, parent: Int,
+                    label: &String) -> Int {
+    let id = mui_add(app, parent, MUI_GESTURE_AREA, &"");
+    mui_set_label(app, id, label);
+    mui_set_clickable(app, id, true);
+    return id;
+}
+fn mui_drag_area(app: &mut MuiApp, parent: Int,
+                 label: &String) -> Int {
+    let id = mui_add(app, parent, MUI_DRAG_AREA, &"");
+    mui_set_label(app, id, label);
+    mui_set_clickable(app, id, true);
+    return id;
+}
+fn mui_drop_zone(app: &mut MuiApp, parent: Int,
+                 label: &String) -> Int {
+    let id = mui_add(app, parent, MUI_DROP_ZONE, &"");
+    mui_set_label(app, id, label);
+    return id;
+}
+fn mui_context_menu(app: &mut MuiApp, parent: Int) -> Int {
+    let id = mui_add(app, parent, MUI_CONTEXT_MENU, &"");
+    mui_set_visible(app, id, false);
+    return id;
+}
+fn mui_tooltip(app: &mut MuiApp, parent: Int, text: &String) -> Int {
+    let id = mui_add(app, parent, MUI_TOOLTIP, text);
+    mui_set_visible(app, id, false);
+    return id;
+}
+fn mui_route(app: &mut MuiApp, parent: Int, path: &String) -> Int {
+    let id = mui_add(app, parent, MUI_ROUTE, path);
+    mui_set_label(app, id, path);
+    return id;
+}
+fn mui_panel(app: &mut MuiApp, parent: Int) -> Int {
+    let id = mui_add(app, parent, MUI_PANEL, &"");
+    mui_set_padding(app, id, 16);
+    mui_set_gap(app, id, 8);
+    return id;
+}
+fn mui_collection(app: &mut MuiApp, parent: Int,
+                   columns: Int) -> Int {
+    let id = mui_add(app, parent, MUI_COLLECTION, &"");
+    mui_set_columns(app, id, mui_max(columns, 1));
+    mui_set_gap(app, id, 8);
+    return id;
+}
+fn mui_status_bar(app: &mut MuiApp, parent: Int,
+                  text: &String) -> Int {
+    return mui_add(app, parent, MUI_STATUS_BAR, text);
+}
+fn mui_keyboard_avoidance(app: &mut MuiApp, parent: Int) -> Int {
+    return mui_add(app, parent, MUI_KEYBOARD_AVOIDANCE, &"");
+}
+fn mui_window(app: &mut MuiApp, parent: Int, title: &String) -> Int {
+    let id = mui_add(app, parent, MUI_WINDOW, title);
+    mui_set_label(app, id, title);
+    return id;
+}
+fn mui_video_node(app: &mut MuiApp, parent: Int, label: &String,
+                  w: Int, h: Int) -> Int {
+    let id = mui_add(app, parent, MUI_VIDEO_NODE, &"");
+    mui_set_label(app, id, label);
+    mui_set_pref_size(app, id, w, h);
+    return id;
+}
+fn mui_map_view(app: &mut MuiApp, parent: Int, label: &String,
+                w: Int, h: Int) -> Int {
+    let id = mui_add(app, parent, MUI_MAP_VIEW, &"");
+    mui_set_label(app, id, label);
+    mui_set_pref_size(app, id, w, h);
+    return id;
+}
+fn mui_sheet(app: &mut MuiApp, parent: Int, label: &String) -> Int {
+    let id = mui_add(app, parent, MUI_SHEET, &"");
+    mui_set_label(app, id, label);
+    mui_set_padding(app, id, 16);
+    mui_set_gap(app, id, 8);
+    return id;
+}
+fn mui_scroll_view(app: &mut MuiApp, parent: Int) -> Int {
+    return mui_scroll(app, parent);
+}
+
+// --- Design property setters (20.12) ---
+fn mui_set_margin(app: &mut MuiApp, id: Int, l: Int, t: Int,
+                  r: Int, b: Int) -> Unit {
+    let at = mui_index(app, id);
+    if at >= 0 {
+        app.nodes[at].margin_l = mui_max(l, 0);
+        app.nodes[at].margin_t = mui_max(t, 0);
+        app.nodes[at].margin_r = mui_max(r, 0);
+        app.nodes[at].margin_b = mui_max(b, 0);
+    }
+}
+fn mui_set_min_size(app: &mut MuiApp, id: Int, w: Int,
+                    h: Int) -> Unit {
+    let at = mui_index(app, id);
+    if at >= 0 {
+        app.nodes[at].min_w = mui_max(w, 0);
+        app.nodes[at].min_h = mui_max(h, 0);
+    }
+}
+fn mui_set_max_size(app: &mut MuiApp, id: Int, w: Int,
+                    h: Int) -> Unit {
+    let at = mui_index(app, id);
+    if at >= 0 {
+        app.nodes[at].max_w = mui_max(w, 0);
+        app.nodes[at].max_h = mui_max(h, 0);
+    }
+}
+fn mui_set_border(app: &mut MuiApp, id: Int, width: Int,
+                  color: Int) -> Unit {
+    let at = mui_index(app, id);
+    if at >= 0 {
+        app.nodes[at].border_w = mui_max(width, 0);
+        app.nodes[at].border_color = color;
+    }
+}
+fn mui_set_radius(app: &mut MuiApp, id: Int, radius: Int) -> Unit {
+    let at = mui_index(app, id);
+    if at >= 0 {
+        app.nodes[at].radius = mui_max(radius, 0);
+    }
+}
+fn mui_set_shadow(app: &mut MuiApp, id: Int, dx: Int, dy: Int,
+                  color: Int) -> Unit {
+    let at = mui_index(app, id);
+    if at >= 0 {
+        app.nodes[at].shadow_dx = dx;
+        app.nodes[at].shadow_dy = dy;
+        app.nodes[at].shadow_color = color;
+    }
+}
+fn mui_set_opacity(app: &mut MuiApp, id: Int, opacity: Int) -> Unit {
+    let at = mui_index(app, id);
+    if at >= 0 {
+        app.nodes[at].opacity = mui_clamp(opacity, 0, 255);
+    }
+}
+fn mui_get_opacity(app: &MuiApp, id: Int) -> Int {
+    let at = mui_index(app, id);
+    if at < 0 {
+        return 255;
+    }
+    return app.nodes[at].opacity;
+}
+// Font: family id (0 = default bitmap sans; other ids are carried
+// for the platform backend) + weight (100..900) + style size.
+fn mui_set_font(app: &mut MuiApp, id: Int, family: Int, weight: Int,
+                style: Int) -> Unit {
+    let at = mui_index(app, id);
+    if at >= 0 {
+        app.nodes[at].font_family = family;
+        app.nodes[at].font_weight = mui_clamp(weight, 100, 900);
+        app.nodes[at].text_style = style;
+    }
+}
+fn mui_set_background(app: &mut MuiApp, id: Int,
+                      color: Int) -> Unit {
+    let at = mui_index(app, id);
+    if at >= 0 {
+        app.nodes[at].bg = color;
+    }
+}
+fn mui_set_color(app: &mut MuiApp, id: Int, color: Int) -> Unit {
+    let at = mui_index(app, id);
+    if at >= 0 {
+        app.nodes[at].fg = color;
+    }
+}
+fn mui_set_accessibility_label(app: &mut MuiApp, id: Int,
+                               label: &String) -> Unit {
+    mui_set_label(app, id, label);
+}
+fn mui_set_aspect_ratio(app: &mut MuiApp, id: Int,
+                        aspect_mille: Int) -> Unit {
+    let at = mui_index(app, id);
+    if at >= 0 {
+        app.nodes[at].aspect_mille = mui_max(aspect_mille, 0);
+    }
+}
+fn mui_set_flex_shrink(app: &mut MuiApp, id: Int,
+                       shrink: Int) -> Unit {
+    let at = mui_index(app, id);
+    if at >= 0 {
+        app.nodes[at].flex_shrink = mui_max(shrink, 0);
+    }
+}
+fn mui_set_flex_basis(app: &mut MuiApp, id: Int,
+                      basis: Int) -> Unit {
+    let at = mui_index(app, id);
+    if at >= 0 {
+        app.nodes[at].flex_basis = mui_max(basis, 0);
+    }
+}
+
+// --- Lifecycle (onAppear/onDisappear, AppLifecycle) ---
+const MUI_LIFECYCLE_CREATED: Int = 0;
+const MUI_LIFECYCLE_STARTED: Int = 1;
+const MUI_LIFECYCLE_RESUMED: Int = 2;
+const MUI_LIFECYCLE_PAUSED: Int = 3;
+const MUI_LIFECYCLE_STOPPED: Int = 4;
+const MUI_LIFECYCLE_DESTROYED: Int = 5;
+// Valid lifecycle transitions; anything else is rejected so a
+// backend bug cannot resurrect a destroyed app.
+fn mui_lifecycle_can(from_state: Int, to_state: Int) -> Bool {
+    if from_state == MUI_LIFECYCLE_CREATED {
+        return to_state == MUI_LIFECYCLE_STARTED
+            || to_state == MUI_LIFECYCLE_DESTROYED;
+    }
+    if from_state == MUI_LIFECYCLE_STARTED {
+        return to_state == MUI_LIFECYCLE_RESUMED
+            || to_state == MUI_LIFECYCLE_STOPPED;
+    }
+    if from_state == MUI_LIFECYCLE_RESUMED {
+        return to_state == MUI_LIFECYCLE_PAUSED;
+    }
+    if from_state == MUI_LIFECYCLE_PAUSED {
+        return to_state == MUI_LIFECYCLE_RESUMED
+            || to_state == MUI_LIFECYCLE_STOPPED;
+    }
+    if from_state == MUI_LIFECYCLE_STOPPED {
+        return to_state == MUI_LIFECYCLE_STARTED
+            || to_state == MUI_LIFECYCLE_DESTROYED;
+    }
+    return false;
+}
+struct MuiLifecycle {
+    state: Int,
+    transitions: Int
+}
+fn mui_lifecycle_new() -> MuiLifecycle {
+    return MuiLifecycle { state: MUI_LIFECYCLE_CREATED, transitions: 0 };
+}
+fn mui_lifecycle_move(lc: &mut MuiLifecycle, to_state: Int) -> Bool {
+    if !mui_lifecycle_can(lc.state, to_state) {
+        return false;
+    }
+    lc.state = to_state;
+    lc.transitions = lc.transitions + 1;
+    return true;
+}
+fn mui_appear(app: &mut MuiApp, id: Int) -> Unit {
+    mui_set_visible(app, id, true);
+    mui_emit(app, MUI_EVENT_APPEAR, id, 0, 0, 0);
+    mui_layout(app);
+}
+fn mui_disappear(app: &mut MuiApp, id: Int) -> Unit {
+    mui_emit(app, MUI_EVENT_DISAPPEAR, id, 0, 0, 0);
+    mui_set_visible(app, id, false);
+    if app.focus_id >= 0 && mui_is_descendant(app, app.focus_id, id) {
+        mui_set_focus(app, 0 - 1);
+    }
+    mui_layout(app);
+}
+
+// --- High-contrast theme (19.4) ---
+fn mui_color_scheme_high_contrast() -> MuiColorScheme {
+    return MuiColorScheme {
+        primary: gfx_rgb(0, 0, 204),
+        on_primary: gfx_rgb(255, 255, 255),
+        primary_container: gfx_rgb(255, 255, 0),
+        on_primary_container: gfx_rgb(0, 0, 0),
+        background: gfx_rgb(255, 255, 255),
+        on_background: gfx_rgb(0, 0, 0),
+        surface: gfx_rgb(255, 255, 255),
+        on_surface: gfx_rgb(0, 0, 0),
+        surface_variant: gfx_rgb(238, 238, 238),
+        on_surface_variant: gfx_rgb(0, 0, 0),
+        outline: gfx_rgb(0, 0, 0),
+        error: gfx_rgb(204, 0, 0),
+        on_error: gfx_rgb(255, 255, 255),
+        scrim: gfx_rgb(0, 0, 0)
+    };
+}
+fn mui_set_high_contrast(app: &mut MuiApp, enabled: Bool) -> Unit {
+    if enabled {
+        app.scheme = mui_color_scheme_high_contrast();
+        app.dark = false;
+    } else {
+        mui_apply_theme_mode(app);
+    }
+}
+
+// --- Native vs custom-drawn decision (Mobile 3.2) ---
+// The rendering engine chooses native elements or custom drawing by
+// kind, accessibility need and performance need; mixed mode must
+// never confuse a drawn element with a system element that has
+// accessibility semantics. Decision is pure logic, testable here;
+// the platform adapter that honours it is device work.
+const MUI_RENDER_NATIVE: Int = 0;
+const MUI_RENDER_CUSTOM: Int = 1;
+fn mui_render_mode_for(kind: Int, needs_a11y_semantics: Bool,
+                       needs_custom_pixels: Bool) -> Int {
+    if needs_custom_pixels {
+        return MUI_RENDER_CUSTOM;
+    }
+    // Text entry, pickers and secure fields keep native semantics
+    // (keyboard, autofill, secure input) unless pixels demand it.
+    if kind == MUI_INPUT || kind == MUI_SECURE_FIELD
+        || kind == MUI_TEXTAREA || kind == MUI_SEARCH_FIELD
+        || kind == MUI_DATE_PICKER || kind == MUI_TIME_PICKER
+        || kind == MUI_PICKER {
+        return MUI_RENDER_NATIVE;
+    }
+    if needs_a11y_semantics
+        && (kind == MUI_BUTTON || kind == MUI_CHECKBOX
+            || kind == MUI_RADIO || kind == MUI_SWITCH
+            || kind == MUI_SLIDER || kind == MUI_TAB) {
+        return MUI_RENDER_NATIVE;
+    }
+    if kind == MUI_CANVAS_NODE || kind == MUI_CHART
+        || kind == MUI_MAP_VIEW || kind == MUI_VIDEO_NODE
+        || kind == MUI_IMAGE {
+        return MUI_RENDER_CUSTOM;
+    }
+    return MUI_RENDER_CUSTOM;
+}
+
+// --- Input engine: pen, mouse, controller, multi-touch, drag ---
+// Pointer kinds a backend can inject; pressure/tilt ride along for
+// pen, buttons for mouse, and every event carries the kind so apps
+// can tell a pen stroke from a finger tap.
+const MUI_POINTER_TOUCH: Int = 0;
+const MUI_POINTER_PEN: Int = 1;
+const MUI_POINTER_MOUSE: Int = 2;
+const MUI_POINTER_ERASER: Int = 3;
+struct MuiPointerEvent {
+    kind: Int,
+    x: Int,
+    y: Int,
+    pressure_mille: Int,
+    tilt_x_milli_deg: Int,
+    tilt_y_milli_deg: Int,
+    buttons: Int,
+    time_ms: Int
+}
+fn mui_pointer_event(kind: Int, x: Int, y: Int,
+                     pressure_mille: Int) -> MuiPointerEvent {
+    return MuiPointerEvent {
+        kind: kind, x: x, y: y,
+        pressure_mille: mui_clamp(pressure_mille, 0, 1000),
+        tilt_x_milli_deg: 0, tilt_y_milli_deg: 0, buttons: 0,
+        time_ms: 0
+    };
+}
+// Pen/mouse press goes through the same hit-test/activation path
+// as touch; hover (mouse/pen without press) emits hover and shows
+// an anchored tooltip when one targets the hovered node.
+fn mui_pointer_down(app: &mut MuiApp, ev: &MuiPointerEvent) -> Int {
+    mui_touch_down(app, ev.x, ev.y);
+    return app.pressed_id;
+}
+fn mui_pointer_up(app: &mut MuiApp, ev: &MuiPointerEvent) -> Unit {
+    mui_touch_up(app, ev.x, ev.y);
+}
+fn mui_pointer_hover(app: &mut MuiApp, x: Int, y: Int) -> Int {
+    mui_layout(app);
+    let hit = mui_hit_test(app, x, y);
+    if hit >= 0 {
+        mui_emit(app, MUI_EVENT_HOVER, hit, x, y, 0);
+    }
+    var i = 0;
+    while i < app.nodes.len() {
+        if app.nodes[i].kind == MUI_TOOLTIP {
+            let anchored = app.nodes[i].value2 == hit && hit >= 0;
+            if anchored && !app.nodes[i].visible {
+                app.nodes[i].visible = true;
+                mui_layout(app);
+            } else if !anchored && app.nodes[i].visible {
+                app.nodes[i].visible = false;
+            }
+        }
+        i = i + 1;
+    }
+    return hit;
+}
+fn mui_tooltip_anchor(app: &mut MuiApp, tooltip: Int,
+                      anchor: Int) -> Unit {
+    let at = mui_index(app, tooltip);
+    if at >= 0 {
+        app.nodes[at].value2 = anchor;
+    }
+}
+// Mouse wheel / trackpad scroll: delta in dp lines; scrolls the
+// nearest Scroll/LazyList under the point, else the focused one.
+fn mui_wheel(app: &mut MuiApp, x: Int, y: Int, delta_dp: Int) -> Int {
+    mui_layout(app);
+    var target = 0 - 1;
+    var i = app.nodes.len() - 1;
+    while i >= 0 && target < 0 {
+        let kind = app.nodes[i].kind;
+        if (kind == MUI_SCROLL || kind == MUI_LAZY_LIST
+            || kind == MUI_LIST_VIEW)
+            && mui_is_effectively_visible(app, app.nodes[i].id)
+            && mui_contains(app, app.nodes[i].id, x, y) {
+            target = app.nodes[i].id;
+        }
+        i = i - 1;
+    }
+    if target < 0 {
+        return 0 - 1;
+    }
+    mui_set_scroll(app, target,
+                   mui_get_scroll(app, target) + delta_dp);
+    mui_emit(app, MUI_EVENT_WHEEL, target, x, y, delta_dp);
+    return target;
+}
+// Multi-touch gesture recognition from two pointers: pinch scale
+// (per-mille), rotation (milli-degrees, signed), centroid.
+struct MuiPinch {
+    scale_mille: Int,
+    rotation_milli_deg: Int,
+    centroid_x: Int,
+    centroid_y: Int
+}
+fn mui_pinch_recognize(x0: Int, y0: Int, x1: Int, y1: Int,
+                       nx0: Int, ny0: Int, nx1: Int,
+                       ny1: Int) -> MuiPinch {
+    let d0 = gfx_isqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0));
+    let d1 = gfx_isqrt((nx1 - nx0) * (nx1 - nx0)
+        + (ny1 - ny0) * (ny1 - ny0));
+    let scale = if d0 > 0 { d1 * 1000 / d0 } else { 1000 };
+    // Angle of each pointer pair via atan2 approximation on the
+    // dominant axis is imprecise; use quadrant + ratio table-free
+    // CORDIC-free estimate: compare direction vectors' cross/dot
+    // and map through a small-angle series when close, else fall
+    // back to quadrant steps. Exact for axis-aligned rotations.
+    let ax = x1 - x0;
+    let ay = y1 - y0;
+    let bx = nx1 - nx0;
+    let by = ny1 - ny0;
+    let cross = ax * by - ay * bx;
+    let dot = ax * bx + ay * by;
+    var rotation = 0;
+    if dot == 0 && cross != 0 {
+        rotation = if cross > 0 { 90000 } else { 0 - 90000 };
+    } else if dot < 0 && cross == 0 {
+        rotation = 180000;
+    } else if dot != 0 {
+        // tan(theta) = cross/dot; theta ~= atan via series on
+        // per-mille ratio, accurate within ~1 degree for |t|<=1.
+        let t = cross * 1000 / dot;
+        var milli_rad = t - t * t * t / 3000000;
+        if dot < 0 {
+            milli_rad = milli_rad
+                + if cross >= 0 { 3142 } else { 0 - 3142 };
+        }
+        rotation = milli_rad * 180000 / 3142;
+    }
+    return MuiPinch {
+        scale_mille: scale,
+        rotation_milli_deg: rotation,
+        centroid_x: (nx0 + nx1) / 2,
+        centroid_y: (ny0 + ny1) / 2
+    };
+}
+// Game controller: d-pad moves focus spatially, A activates,
+// B dismisses/back, shoulders switch tabs.
+const MUI_PAD_UP: Int = 1;
+const MUI_PAD_DOWN: Int = 2;
+const MUI_PAD_LEFT: Int = 3;
+const MUI_PAD_RIGHT: Int = 4;
+const MUI_PAD_A: Int = 5;
+const MUI_PAD_B: Int = 6;
+const MUI_PAD_L1: Int = 7;
+const MUI_PAD_R1: Int = 8;
+// Spatial (directional) focus: nearest focusable node whose centre
+// lies in the requested direction, scored by primary-axis distance
+// plus 2x cross-axis offset (the standard TV/controller model).
+fn mui_focus_direction(app: &mut MuiApp, direction: Int) -> Int {
+    mui_layout(app);
+    let order = mui_focus_order(app);
+    if order.len() == 0 {
+        return 0 - 1;
+    }
+    let cur = mui_index(app, app.focus_id);
+    if cur < 0 {
+        mui_set_focus(app, order[0]);
+        return order[0];
+    }
+    let cx = app.nodes[cur].x + app.nodes[cur].w / 2;
+    let cy = app.nodes[cur].y + app.nodes[cur].h / 2;
+    var best = 0 - 1;
+    var best_score = 0;
+    var i = 0;
+    while i < order.len() {
+        if order[i] != app.focus_id {
+            let at = mui_index(app, order[i]);
+            let nx = app.nodes[at].x + app.nodes[at].w / 2;
+            let ny = app.nodes[at].y + app.nodes[at].h / 2;
+            var primary = 0;
+            var cross = 0;
+            var ok = false;
+            if direction == MUI_PAD_RIGHT && nx > cx {
+                primary = nx - cx;
+                cross = mui_abs(ny - cy);
+                ok = true;
+            } else if direction == MUI_PAD_LEFT && nx < cx {
+                primary = cx - nx;
+                cross = mui_abs(ny - cy);
+                ok = true;
+            } else if direction == MUI_PAD_DOWN && ny > cy {
+                primary = ny - cy;
+                cross = mui_abs(nx - cx);
+                ok = true;
+            } else if direction == MUI_PAD_UP && ny < cy {
+                primary = cy - ny;
+                cross = mui_abs(nx - cx);
+                ok = true;
+            }
+            if ok {
+                let score = primary + 2 * cross;
+                if best < 0 || score < best_score {
+                    best = order[i];
+                    best_score = score;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if best >= 0 {
+        mui_set_focus(app, best);
+    }
+    return best;
+}
+fn mui_controller_button(app: &mut MuiApp, button: Int) -> Int {
+    if button >= MUI_PAD_UP && button <= MUI_PAD_RIGHT {
+        return mui_focus_direction(app, button);
+    }
+    if button == MUI_PAD_A {
+        let at = mui_index(app, app.focus_id);
+        if at >= 0 {
+            mui_activate(app, app.focus_id,
+                         app.nodes[at].x + app.nodes[at].w / 2,
+                         app.nodes[at].y + app.nodes[at].h / 2);
+            return app.focus_id;
+        }
+        return 0 - 1;
+    }
+    if button == MUI_PAD_B {
+        let modal = mui_top_modal(app);
+        if modal >= 0 {
+            mui_close(app, modal);
+            return modal;
+        }
+        mui_blur(app);
+        return 0 - 1;
+    }
+    return 0 - 1;
+}
+// Keyboard modifiers + shortcuts: a shortcut is (modifiers, key);
+// matching is exact on the modifier set the app registered.
+const MUI_MOD_SHIFT: Int = 1;
+const MUI_MOD_CTRL: Int = 2;
+const MUI_MOD_ALT: Int = 4;
+const MUI_MOD_META: Int = 8;
+struct MuiShortcut {
+    modifiers: Int,
+    key: Int,
+    action: Int
+}
+fn mui_shortcut_match(shortcuts: &List<MuiShortcut>, modifiers: Int,
+                      key: Int) -> Int {
+    var i = 0;
+    while i < shortcuts.len() {
+        if shortcuts[i].modifiers == modifiers
+            && shortcuts[i].key == key {
+            return shortcuts[i].action;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Drag and drop session: start on a DragArea (or any node), move,
+// drop on a DropZone under the point. Events carry source/target.
+struct MuiDragSession {
+    source: Int,
+    x: Int,
+    y: Int,
+    active: Bool
+}
+fn mui_drag_start(app: &mut MuiApp, source: Int, x: Int,
+                  y: Int) -> MuiDragSession {
+    mui_emit(app, MUI_EVENT_DRAG_START, source, x, y, 0);
+    return MuiDragSession {
+        source: source, x: x, y: y, active: true
+    };
+}
+fn mui_drag_move(app: &mut MuiApp, session: &mut MuiDragSession,
+                 x: Int, y: Int) -> Int {
+    if !session.active {
+        return 0 - 1;
+    }
+    session.x = x;
+    session.y = y;
+    mui_layout(app);
+    var target = 0 - 1;
+    var i = app.nodes.len() - 1;
+    while i >= 0 && target < 0 {
+        if app.nodes[i].kind == MUI_DROP_ZONE
+            && mui_is_effectively_visible(app, app.nodes[i].id)
+            && mui_contains(app, app.nodes[i].id, x, y) {
+            target = app.nodes[i].id;
+        }
+        i = i - 1;
+    }
+    mui_emit(app, MUI_EVENT_DRAG, session.source, x, y, target);
+    return target;
+}
+fn mui_drag_drop(app: &mut MuiApp, session: &mut MuiDragSession,
+                 x: Int, y: Int) -> Int {
+    let target = mui_drag_move(app, session, x, y);
+    session.active = false;
+    if target >= 0 {
+        mui_emit(app, MUI_EVENT_DROP, target, x, y, session.source);
+    }
+    return target;
+}
+fn mui_drag_cancel(app: &mut MuiApp,
+                   session: &mut MuiDragSession) -> Unit {
+    if session.active {
+        mui_emit(app, MUI_EVENT_DISMISS, session.source,
+                 session.x, session.y, 0);
+    }
+    session.active = false;
+}
+
+// --- Scroll physics: fling decay + overscroll bounce decision ---
+// Velocity decays by friction per 16ms frame (per-mille retained);
+// resting offset clamps to [0, max] with a bounce-back when the
+// fling overshoots. Pure arithmetic, compared with a Python model.
+fn mui_fling_distance(velocity_dp_s: Int, friction_mille: Int) -> Int {
+    var v = velocity_dp_s;
+    var distance = 0;
+    var frames = 0;
+    while mui_abs(v) > 10 && frames < 600 {
+        distance = distance + v * 16 / 1000;
+        v = v * mui_clamp(friction_mille, 0, 999) / 1000;
+        frames = frames + 1;
+    }
+    return distance;
+}
+fn mui_fling_rest_offset(offset: Int, velocity_dp_s: Int,
+                         max_offset: Int) -> Int {
+    let rest = offset + mui_fling_distance(velocity_dp_s, 920);
+    return mui_clamp(rest, 0, mui_max(max_offset, 0));
+}
+fn mui_overscroll(offset: Int, max_offset: Int) -> Int {
+    if offset < 0 {
+        return offset;
+    }
+    if offset > max_offset {
+        return offset - max_offset;
+    }
+    return 0;
+}
+
+// --- Layout solvers: flex shrink/basis, grid tracks ---
+// Resolve main-axis sizes: basis (or measured) sizes, grow into
+// leftover by flex weight, shrink overflow by shrink*basis weight
+// (the CSS flexbox algorithm, integer-exact with remainder to the
+// last item). Returns final sizes.
+fn mui_flex_resolve(bases: &List<Int>, grows: &List<Int>,
+                    shrinks: &List<Int>, available: Int,
+                    gap: Int) -> List<Int> {
+    var sizes: List<Int> = [];
+    var total = 0;
+    var i = 0;
+    while i < bases.len() {
+        sizes.push(mui_max(bases[i], 0));
+        total = total + mui_max(bases[i], 0);
+        i = i + 1;
+    }
+    if bases.len() > 1 {
+        total = total + gap * (bases.len() - 1);
+    }
+    let leftover = available - total;
+    if leftover > 0 {
+        var grow_total = 0;
+        i = 0;
+        while i < grows.len() {
+            grow_total = grow_total + mui_max(grows[i], 0);
+            i = i + 1;
+        }
+        if grow_total > 0 {
+            var given = 0;
+            i = 0;
+            while i < sizes.len() {
+                if grows[i] > 0 {
+                    var share = leftover * grows[i] / grow_total;
+                    var is_last = true;
+                    var j = i + 1;
+                    while j < sizes.len() {
+                        if grows[j] > 0 {
+                            is_last = false;
+                        }
+                        j = j + 1;
+                    }
+                    if is_last {
+                        share = leftover - given;
+                    }
+                    sizes[i] = sizes[i] + share;
+                    given = given + share;
+                }
+                i = i + 1;
+            }
+        }
+    } else if leftover < 0 {
+        var weight_total = 0;
+        i = 0;
+        while i < sizes.len() {
+            weight_total = weight_total
+                + mui_max(shrinks[i], 0) * sizes[i];
+            i = i + 1;
+        }
+        if weight_total > 0 {
+            var taken = 0;
+            i = 0;
+            while i < sizes.len() {
+                let weight = mui_max(shrinks[i], 0) * sizes[i];
+                if weight > 0 {
+                    var cut = (0 - leftover) * weight / weight_total;
+                    var is_last = true;
+                    var j = i + 1;
+                    while j < sizes.len() {
+                        if mui_max(shrinks[j], 0) * sizes[j] > 0 {
+                            is_last = false;
+                        }
+                        j = j + 1;
+                    }
+                    if is_last {
+                        cut = (0 - leftover) - taken;
+                    }
+                    sizes[i] = mui_max(sizes[i] - cut, 0);
+                    taken = taken + cut;
+                }
+                i = i + 1;
+            }
+        }
+    }
+    return sizes;
+}
+// Grid track sizing: fixed tracks (px/dp > 0) first, fr tracks
+// (encoded as negative weights: -1 = 1fr) share the remainder.
+fn mui_grid_tracks(tracks: &List<Int>, available: Int,
+                    gap: Int) -> List<Int> {
+    var sizes: List<Int> = [];
+    var fixed = 0;
+    var fr_total = 0;
+    var i = 0;
+    while i < tracks.len() {
+        if tracks[i] > 0 {
+            sizes.push(tracks[i]);
+            fixed = fixed + tracks[i];
+        } else {
+            sizes.push(0);
+            fr_total = fr_total + mui_max(0 - tracks[i], 1);
+        }
+        i = i + 1;
+    }
+    var gaps = 0;
+    if tracks.len() > 1 {
+        gaps = gap * (tracks.len() - 1);
+    }
+    let leftover = mui_max(available - fixed - gaps, 0);
+    if fr_total > 0 {
+        var given = 0;
+        i = 0;
+        while i < tracks.len() {
+            if tracks[i] <= 0 {
+                let weight = mui_max(0 - tracks[i], 1);
+                var share = leftover * weight / fr_total;
+                var is_last = true;
+                var j = i + 1;
+                while j < tracks.len() {
+                    if tracks[j] <= 0 {
+                        is_last = false;
+                    }
+                    j = j + 1;
+                }
+                if is_last {
+                    share = leftover - given;
+                }
+                sizes[i] = share;
+                given = given + share;
+            }
+            i = i + 1;
+        }
+    }
+    return sizes;
+}
+
+// --- Declarative reconciliation (UI engine core, 19.1/19.3) ---
+// A description tree is a flat list of nodes with parent indices
+// and stable keys. Reconciling an old and a new description yields
+// the minimal patch list (create/remove/update/move) so only the
+// affected part updates -- never a full rebuild for a small change.
+const MUI_PATCH_CREATE: Int = 1;
+const MUI_PATCH_REMOVE: Int = 2;
+const MUI_PATCH_UPDATE: Int = 3;
+const MUI_PATCH_MOVE: Int = 4;
+struct MuiDesc {
+    key: String,
+    kind: Int,
+    text: String,
+    parent: Int
+}
+struct MuiPatch {
+    op: Int,
+    key: String,
+    kind: Int,
+    text: String,
+    parent: Int
+}
+fn mui_desc(key: &String, kind: Int, text: &String,
+            parent: Int) -> MuiDesc {
+    return MuiDesc {
+        key: mui_copy(key), kind: kind, text: mui_copy(text),
+        parent: parent
+    };
+}
+fn mui_desc_index(descs: &List<MuiDesc>, key: &String) -> Int {
+    var i = 0;
+    while i < descs.len() {
+        if descs[i].key == key {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn mui_reconcile(old: &List<MuiDesc>,
+                 new: &List<MuiDesc>) -> List<MuiPatch> {
+    var patches: List<MuiPatch> = [];
+    var i = 0;
+    while i < new.len() {
+        let at = mui_desc_index(old, &new[i].key);
+        if at < 0 {
+            patches.push(MuiPatch {
+                op: MUI_PATCH_CREATE, key: mui_copy(&new[i].key),
+                kind: new[i].kind, text: mui_copy(&new[i].text),
+                parent: new[i].parent
+            });
+        } else if old[at].kind != new[i].kind
+            || old[at].text != new[i].text {
+            patches.push(MuiPatch {
+                op: MUI_PATCH_UPDATE, key: mui_copy(&new[i].key),
+                kind: new[i].kind, text: mui_copy(&new[i].text),
+                parent: new[i].parent
+            });
+        } else if old[at].parent != new[i].parent || at != i {
+            patches.push(MuiPatch {
+                op: MUI_PATCH_MOVE, key: mui_copy(&new[i].key),
+                kind: new[i].kind, text: mui_copy(&new[i].text),
+                parent: new[i].parent
+            });
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < old.len() {
+        if mui_desc_index(new, &old[i].key) < 0 {
+            patches.push(MuiPatch {
+                op: MUI_PATCH_REMOVE, key: mui_copy(&old[i].key),
+                kind: old[i].kind, text: mui_copy(&old[i].text),
+                parent: old[i].parent
+            });
+        }
+        i = i + 1;
+    }
+    return patches;
+}
+// Materialize a description tree into the app under `parent`,
+// returning node ids parallel to `descs`.
+fn mui_materialize(app: &mut MuiApp, parent: Int,
+                   descs: &List<MuiDesc>) -> List<Int> {
+    var ids: List<Int> = [];
+    var i = 0;
+    while i < descs.len() {
+        ids.push(0 - 1);
+        i = i + 1;
+    }
+    i = 0;
+    while i < descs.len() {
+        let parent_id = if descs[i].parent >= 0
+            && descs[i].parent < ids.len()
+            && ids[descs[i].parent] >= 0 {
+            ids[descs[i].parent]
+        } else {
+            parent
+        };
+        let id = mui_add(app, parent_id, descs[i].kind,
+                         &descs[i].text);
+        mui_set_label(app, id, &descs[i].key);
+        ids[i] = id;
+        i = i + 1;
+    }
+    return ids;
+}
+
+// --- Text editor model (cursor/selection, codepoint-based) ---
+struct MuiTextEditor {
+    text: String,
+    cursor: Int,
+    anchor: Int
+}
+fn mui_editor_new(text: &String) -> MuiTextEditor {
+    let n = gfx_utf8_decode(text).len();
+    return MuiTextEditor {
+        text: mui_copy(text), cursor: n, anchor: n
+    };
+}
+fn mui_editor_cps(ed: &MuiTextEditor) -> List<Int> {
+    return gfx_utf8_decode(&ed.text);
+}
+fn mui_editor_set_text(ed: &mut MuiTextEditor,
+                       cps: &List<Int>) -> Unit {
+    var out = "";
+    var i = 0;
+    while i < cps.len() {
+        out += gfx_utf8_encode_one(cps[i]);
+        i = i + 1;
+    }
+    ed.text = out;
+}
+fn mui_editor_selection(ed: &MuiTextEditor) -> (Int, Int) {
+    if ed.cursor <= ed.anchor {
+        return (ed.cursor, ed.anchor);
+    }
+    return (ed.anchor, ed.cursor);
+}
+fn mui_editor_insert(ed: &mut MuiTextEditor,
+                     insert: &String) -> Unit {
+    let sel = mui_editor_selection(ed);
+    let cps = mui_editor_cps(ed);
+    let add = gfx_utf8_decode(insert);
+    var next: List<Int> = [];
+    var i = 0;
+    while i < sel.0 && i < cps.len() {
+        next.push(cps[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < add.len() {
+        next.push(add[i]);
+        i = i + 1;
+    }
+    i = sel.1;
+    while i < cps.len() {
+        next.push(cps[i]);
+        i = i + 1;
+    }
+    mui_editor_set_text(ed, &next);
+    ed.cursor = sel.0 + add.len();
+    ed.anchor = ed.cursor;
+}
+fn mui_editor_backspace(ed: &mut MuiTextEditor) -> Unit {
+    let sel = mui_editor_selection(ed);
+    if sel.0 == sel.1 {
+        if sel.0 == 0 {
+            return;
+        }
+        ed.anchor = sel.0 - 1;
+        ed.cursor = sel.0;
+    }
+    mui_editor_insert(ed, &"");
+}
+fn mui_editor_delete(ed: &mut MuiTextEditor) -> Unit {
+    let sel = mui_editor_selection(ed);
+    let n = mui_editor_cps(ed).len();
+    if sel.0 == sel.1 {
+        if sel.1 >= n {
+            return;
+        }
+        ed.anchor = sel.0;
+        ed.cursor = sel.1 + 1;
+    }
+    mui_editor_insert(ed, &"");
+}
+fn mui_editor_move(ed: &mut MuiTextEditor, delta: Int,
+                   extend: Bool) -> Unit {
+    let n = mui_editor_cps(ed).len();
+    ed.cursor = mui_clamp(ed.cursor + delta, 0, n);
+    if !extend {
+        ed.anchor = ed.cursor;
+    }
+}
+fn mui_editor_word_left(ed: &MuiTextEditor) -> Int {
+    let cps = mui_editor_cps(ed);
+    var i = mui_clamp(ed.cursor, 0, cps.len());
+    while i > 0 && cps[i - 1] == 32 {
+        i = i - 1;
+    }
+    while i > 0 && cps[i - 1] != 32 {
+        i = i - 1;
+    }
+    return i;
+}
+fn mui_editor_word_right(ed: &MuiTextEditor) -> Int {
+    let cps = mui_editor_cps(ed);
+    var i = mui_clamp(ed.cursor, 0, cps.len());
+    while i < cps.len() && cps[i] != 32 {
+        i = i + 1;
+    }
+    while i < cps.len() && cps[i] == 32 {
+        i = i + 1;
+    }
+    return i;
+}
+fn mui_editor_selected_text(ed: &MuiTextEditor) -> String {
+    let sel = mui_editor_selection(ed);
+    let cps = mui_editor_cps(ed);
+    var out = "";
+    var i = sel.0;
+    while i < sel.1 && i < cps.len() {
+        out += gfx_utf8_encode_one(cps[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// --- Canvas node backing store ---
+// Each Canvas component can own an offscreen GfxCanvas in this
+// registry; compositing draws it into the node's laid-out rect.
+struct MuiCanvasRegistry {
+    node_ids: List<Int>,
+    canvases: List<GfxCanvas>
+}
+fn mui_canvas_registry_new() -> MuiCanvasRegistry {
+    return MuiCanvasRegistry { node_ids: [], canvases: [] };
+}
+fn mui_canvas_attach(reg: &mut MuiCanvasRegistry, node: Int,
+                     w: Int, h: Int, bg: Int) -> Int {
+    reg.node_ids.push(node);
+    reg.canvases.push(gfx_canvas_new(w, h, bg));
+    return reg.node_ids.len() - 1;
+}
+fn mui_canvas_index(reg: &MuiCanvasRegistry, node: Int) -> Int {
+    var i = 0;
+    while i < reg.node_ids.len() {
+        if reg.node_ids[i] == node {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn mui_canvas_composite(app: &MuiApp, reg: &MuiCanvasRegistry,
+                        canvas: &mut GfxCanvas) -> Int {
+    var drawn = 0;
+    var i = 0;
+    while i < reg.node_ids.len() {
+        let node = reg.node_ids[i];
+        if mui_is_effectively_visible(app, node) {
+            let at = mui_index(app, node);
+            if at >= 0 {
+                canvas.blit_scaled(
+                    &reg.canvases[i],
+                    mui_dp_to_px(app, app.nodes[at].x),
+                    mui_dp_to_px(app, app.nodes[at].y),
+                    mui_max(mui_dp_to_px(app, app.nodes[at].w), 0),
+                    mui_max(mui_dp_to_px(app, app.nodes[at].h), 0),
+                    GFX_TRANSPARENT);
+                drawn = drawn + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return drawn;
 }

@@ -2808,3 +2808,211 @@ fn maps_geojson_parse_points(text: &String)
     }
     return MapsPolylineResult { ok: true, points: points };
 }
+
+// ---------- closure stage 12-13: Open Location Code ----------
+//
+// Plus Codes (the offline, provider-free location code):
+// encode/decode/validate, full codes only -- short-code
+// recovery needs a reference locality and stays a named
+// remainder. Alphabet and pair/grid resolutions are the
+// published OLC specification; verified against its
+// reference examples in the closure check.
+
+fn maps_plus_code_alphabet() -> String {
+    return "23456789CFGHJMPQRVWX";
+}
+fn maps_plus_code_value(b: Int) -> Int {
+    let alphabet = maps_plus_code_alphabet();
+    var i = 0;
+    while i < alphabet.len() {
+        if alphabet.byte_at(i) == b {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Encode at code_length significant digits (even, 2..15;
+// 10 is the usual ~14 m code, 11+ uses the grid refinement).
+// Returns "" for an invalid point or length.
+fn maps_plus_code_encode(point: &MapsPoint,
+        code_length: Int) -> String {
+    if !maps_point_is_valid(point) || code_length < 2
+        || code_length > 15
+        || (code_length < 10 && code_length % 2 != 0) {
+        return "";
+    }
+    var lat = point.lat;
+    var lon = point.lon;
+    if lat >= 90.0 {
+        lat = 90.0 - 0.0000001;
+    }
+    lat = lat + 90.0;
+    lon = lon + 180.0;
+    if lon >= 360.0 {
+        lon = lon - 360.0;
+    }
+    let alphabet = maps_plus_code_alphabet();
+    var code = "";
+    var pair_resolutions: List<Float> = [
+        20.0, 1.0, 0.05, 0.0025, 0.000125
+    ];
+    var digits = 0;
+    var pair = 0;
+    while pair < 5 && digits < code_length {
+        let res = pair_resolutions[pair];
+        let lat_digit = toInt(lat / res);
+        let lon_digit = toInt(lon / res);
+        code += alphabet.slice(lat_digit, lat_digit + 1);
+        code += alphabet.slice(lon_digit, lon_digit + 1);
+        lat = lat - toFloat(lat_digit) * res;
+        lon = lon - toFloat(lon_digit) * res;
+        digits = digits + 2;
+        pair = pair + 1;
+        if digits == 8 && code_length > 8 {
+            code += "+";
+        }
+    }
+    if code_length <= 8 {
+        // Pad to the separator position with '0'.
+        while code.len() < 8 {
+            code += "0";
+        }
+        code += "+";
+        return code.slice(0, code.len());
+    }
+    // Grid refinement for digits beyond 10: 5 rows, 4 cols.
+    var lat_res = 0.000125;
+    var lon_res = 0.000125;
+    while digits < code_length {
+        lat_res = lat_res / 5.0;
+        lon_res = lon_res / 4.0;
+        var row = toInt(lat / lat_res);
+        var col = toInt(lon / lon_res);
+        if row > 4 {
+            row = 4;
+        }
+        if col > 3 {
+            col = 3;
+        }
+        let index = row * 4 + col;
+        code += alphabet.slice(index, index + 1);
+        lat = lat - toFloat(row) * lat_res;
+        lon = lon - toFloat(col) * lon_res;
+        digits = digits + 1;
+    }
+    return code;
+}
+fn maps_plus_code_is_valid(code: &String) -> Bool {
+    var plus_at = 0 - 1;
+    var i = 0;
+    while i < code.len() {
+        let b = code.byte_at(i);
+        if b == 43 {
+            if plus_at >= 0 {
+                return false;
+            }
+            plus_at = i;
+        } else if b == 48 {
+            if plus_at >= 0 {
+                return false;
+            }
+        } else if maps_plus_code_value(b) < 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    if plus_at != 8 {
+        return false;
+    }
+    // Padding zeros must form a suffix before the '+' and
+    // the significant length before it must be even.
+    var significant = 8;
+    i = 0;
+    while i < 8 {
+        if code.byte_at(i) == 48 {
+            significant = i;
+            break;
+        }
+        i = i + 1;
+    }
+    if significant % 2 != 0 || significant < 2 {
+        return false;
+    }
+    i = significant;
+    while i < 8 {
+        if code.byte_at(i) != 48 {
+            return false;
+        }
+        i = i + 1;
+    }
+    let total = significant + (code.len() - 9);
+    return total >= 2 && total <= 15;
+}
+// Decode a full code to the centre of its cell; the
+// returned point is invalid (lat 999) for a bad code.
+fn maps_plus_code_decode(code: &String) -> MapsPoint {
+    if !maps_plus_code_is_valid(code) {
+        return MapsPoint { lat: 999.0, lon: 999.0 };
+    }
+    var digits: List<Int> = [];
+    var i = 0;
+    while i < code.len() {
+        let b = code.byte_at(i);
+        if b != 43 && b != 48 {
+            digits.push(maps_plus_code_value(b));
+        } else if b == 48 {
+            break;
+        }
+        i = i + 1;
+    }
+    // Digits after the separator continue the sequence; the
+    // loop above stopped at padding, so re-collect cleanly.
+    digits = [];
+    i = 0;
+    var past_plus = false;
+    while i < code.len() {
+        let b = code.byte_at(i);
+        if b == 43 {
+            past_plus = true;
+        } else if b == 48 && !past_plus {
+            // padding: skip to the separator
+            while i < code.len() && code.byte_at(i) != 43 {
+                i = i + 1;
+            }
+            past_plus = true;
+        } else {
+            digits.push(maps_plus_code_value(b));
+        }
+        i = i + 1;
+    }
+    var lat = 0.0 - 90.0;
+    var lon = 0.0 - 180.0;
+    var pair_resolutions: List<Float> = [
+        20.0, 1.0, 0.05, 0.0025, 0.000125
+    ];
+    var pair = 0;
+    var lat_res = 20.0;
+    var lon_res = 20.0;
+    while pair < 5 && pair * 2 + 1 < digits.len() {
+        lat_res = pair_resolutions[pair];
+        lon_res = pair_resolutions[pair];
+        lat = lat + toFloat(digits[pair * 2]) * lat_res;
+        lon = lon + toFloat(digits[pair * 2 + 1]) * lon_res;
+        pair = pair + 1;
+    }
+    var index = pair * 2;
+    while index < digits.len() {
+        lat_res = lat_res / 5.0;
+        lon_res = lon_res / 4.0;
+        let row = digits[index] / 4;
+        let col = digits[index] % 4;
+        lat = lat + toFloat(row) * lat_res;
+        lon = lon + toFloat(col) * lon_res;
+        index = index + 1;
+    }
+    return MapsPoint {
+        lat: lat + lat_res / 2.0,
+        lon: lon + lon_res / 2.0
+    };
+}

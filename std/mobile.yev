@@ -3187,3 +3187,234 @@ fn mob_sync_restore(text: &String) -> MobSyncRestore {
     }
     return MobSyncRestore { ok: true, queue: queue, error: "" };
 }
+
+// ---- closure stage 8: background/notification persistence ----
+// Offline sync already survived process death (snapshot above);
+// background work and queued notifications did not, although
+// WorkManager-style work is defined by surviving it. Same line
+// format, percent-escaped fields and checksum as the sync
+// snapshot; restore refuses malformed/tampered text whole, and
+// a RUNNING background task comes back PENDING (the process
+// died mid-run; attempts already counted the start, so retry
+// accounting stays honest). Notifications re-validate on
+// restore: a snapshot carrying sensitive text or an unknown
+// channel is refused, never queued.
+
+struct MobBgRestore {
+    ok: Bool,
+    scheduler: MobBackgroundScheduler,
+    error: String
+}
+fn mob_bg_restore_fail(message: &String) -> MobBgRestore {
+    return MobBgRestore {
+        ok: false, scheduler: mob_bg_scheduler_new(),
+        error: mob_copy(message)
+    };
+}
+fn mob_bg_snapshot(sched: &MobBackgroundScheduler) -> String {
+    var body = "YEVBG1\n";
+    body += "next " + to_string(sched.next_id) + "\n";
+    var i = 0;
+    while i < sched.tasks.len() {
+        let task = &sched.tasks[i];
+        var charging = 0;
+        if task.requires_charging { charging = 1; }
+        body += "task " + to_string(task.id)
+            + " " + mob_sync_escape(&task.name)
+            + " " + to_string(task.kind)
+            + " " + to_string(task.requires_network)
+            + " " + to_string(charging)
+            + " " + to_string(task.min_battery)
+            + " " + to_string(task.earliest)
+            + " " + to_string(task.deadline)
+            + " " + to_string(task.state)
+            + " " + to_string(task.attempts)
+            + " " + to_string(task.max_attempts)
+            + " " + to_string(task.progress) + "\n";
+        i = i + 1;
+    }
+    return body + "sum " + to_string(mob_checksum(&body)) + "\n";
+}
+fn mob_snapshot_checksum_ok(lines: &List<String>,
+                            sum_at: Int) -> Bool {
+    if sum_at < 1 { return false; }
+    var body = "";
+    var i = 0;
+    while i < sum_at {
+        body += &lines[i];
+        body += "\n";
+        i = i + 1;
+    }
+    let declared = mob_sync_parse_uint(
+        &lines[sum_at].slice(4, lines[sum_at].len()));
+    return declared.ok && declared.value == mob_checksum(&body);
+}
+fn mob_snapshot_sum_line(lines: &List<String>) -> Int {
+    var sum_at = 0 - 1;
+    var i = 0;
+    while i < lines.len() {
+        if lines[i].starts_with(&"sum ") { sum_at = i; }
+        i = i + 1;
+    }
+    return sum_at;
+}
+fn mob_bg_restore(text: &String) -> MobBgRestore {
+    let lines = mob_split(text, &"\n");
+    if lines.len() < 3 || lines[0] != "YEVBG1" {
+        return mob_bg_restore_fail(&"bad background snapshot header");
+    }
+    let sum_at = mob_snapshot_sum_line(&lines);
+    if !mob_snapshot_checksum_ok(&lines, sum_at) {
+        return mob_bg_restore_fail(
+            &"background snapshot checksum mismatch");
+    }
+    var sched = mob_bg_scheduler_new();
+    var i = 1;
+    while i < sum_at {
+        let fields = mob_split(&lines[i], &" ");
+        if fields.len() == 2 && fields[0] == "next" {
+            let parsed = mob_sync_parse_uint(&fields[1]);
+            if !parsed.ok || parsed.value < 1 {
+                return mob_bg_restore_fail(&"bad next id");
+            }
+            sched.next_id = parsed.value;
+        } else if fields.len() == 13 && fields[0] == "task" {
+            let name = mob_sync_unescape(&fields[2]);
+            let id = mob_sync_parse_uint(&fields[1]);
+            let kind = mob_sync_parse_uint(&fields[3]);
+            let network = mob_sync_parse_uint(&fields[4]);
+            let charging = mob_sync_parse_uint(&fields[5]);
+            let battery = mob_sync_parse_uint(&fields[6]);
+            let earliest = mob_sync_parse_uint(&fields[7]);
+            let deadline = mob_sync_parse_uint(&fields[8]);
+            let state = mob_sync_parse_uint(&fields[9]);
+            let attempts = mob_sync_parse_uint(&fields[10]);
+            let max_attempts = mob_sync_parse_uint(&fields[11]);
+            let progress = mob_sync_parse_uint(&fields[12]);
+            if !name.ok || !id.ok || !kind.ok || !network.ok
+                || !charging.ok || !battery.ok || !earliest.ok
+                || !deadline.ok || !state.ok || !attempts.ok
+                || !max_attempts.ok || !progress.ok
+                || id.value < 1 || mob_is_blank(&name.value)
+                || kind.value < MOB_BG_SHORT
+                || kind.value > MOB_BG_RESUMABLE
+                || network.value > MOB_BG_NET_UNMETERED
+                || charging.value > 1 || battery.value > 100
+                || (deadline.value > 0
+                    && deadline.value < earliest.value)
+                || state.value < MOB_BG_PENDING
+                || state.value > MOB_BG_EXPIRED
+                || max_attempts.value < 1
+                || progress.value > 100
+                || mob_bg_task_index(&sched, id.value) >= 0 {
+                return mob_bg_restore_fail(&"bad task line");
+            }
+            var restored_state = state.value;
+            if restored_state == MOB_BG_RUNNING {
+                restored_state = MOB_BG_PENDING;
+            }
+            sched.tasks.push(MobBgTask {
+                id: id.value,
+                name: name.value,
+                kind: kind.value,
+                requires_network: network.value,
+                requires_charging: charging.value == 1,
+                min_battery: battery.value,
+                earliest: earliest.value,
+                deadline: deadline.value,
+                state: restored_state,
+                attempts: attempts.value,
+                max_attempts: max_attempts.value,
+                progress: progress.value
+            });
+            if sched.next_id <= id.value {
+                sched.next_id = id.value + 1;
+            }
+        } else if lines[i].len() > 0 {
+            return mob_bg_restore_fail(&"unknown snapshot line");
+        }
+        i = i + 1;
+    }
+    return MobBgRestore { ok: true, scheduler: sched, error: "" };
+}
+
+struct MobNotifRestore {
+    ok: Bool,
+    center: MobNotificationCenter,
+    error: String
+}
+fn mob_notif_restore_fail(message: &String) -> MobNotifRestore {
+    return MobNotifRestore {
+        ok: false, center: mob_notif_center_new(),
+        error: mob_copy(message)
+    };
+}
+fn mob_notif_snapshot(center: &MobNotificationCenter) -> String {
+    var body = "YEVNOTIF1\n";
+    var i = 0;
+    while i < center.channels.len() {
+        let channel = &center.channels[i];
+        body += "channel " + mob_sync_escape(&channel.id)
+            + " " + mob_sync_escape(&channel.name)
+            + " " + mob_sync_escape(&channel.category)
+            + " " + to_string(channel.importance) + "\n";
+        i = i + 1;
+    }
+    i = 0;
+    while i < center.queued.len() {
+        let notif = &center.queued[i];
+        body += "notif " + mob_sync_escape(&notif.channel_id)
+            + " " + mob_sync_escape(&notif.title)
+            + " " + mob_sync_escape(&notif.body)
+            + " " + mob_sync_escape(&notif.category) + "\n";
+        i = i + 1;
+    }
+    return body + "sum " + to_string(mob_checksum(&body)) + "\n";
+}
+fn mob_notif_restore(text: &String) -> MobNotifRestore {
+    let lines = mob_split(text, &"\n");
+    if lines.len() < 2 || lines[0] != "YEVNOTIF1" {
+        return mob_notif_restore_fail(
+            &"bad notification snapshot header");
+    }
+    let sum_at = mob_snapshot_sum_line(&lines);
+    if sum_at < 1 || !mob_snapshot_checksum_ok(&lines, sum_at) {
+        return mob_notif_restore_fail(
+            &"notification snapshot checksum mismatch");
+    }
+    var center = mob_notif_center_new();
+    var i = 1;
+    while i < sum_at {
+        let fields = mob_split(&lines[i], &" ");
+        if fields.len() == 5 && fields[0] == "channel" {
+            let id = mob_sync_unescape(&fields[1]);
+            let name = mob_sync_unescape(&fields[2]);
+            let category = mob_sync_unescape(&fields[3]);
+            let importance = mob_sync_parse_uint(&fields[4]);
+            if !id.ok || !name.ok || !category.ok
+                || !importance.ok
+                || !mob_notif_add_channel(&mut center, &id.value,
+                    &name.value, &category.value,
+                    importance.value) {
+                return mob_notif_restore_fail(&"bad channel line");
+            }
+        } else if fields.len() == 5 && fields[0] == "notif" {
+            let channel_id = mob_sync_unescape(&fields[1]);
+            let title = mob_sync_unescape(&fields[2]);
+            let body = mob_sync_unescape(&fields[3]);
+            let category = mob_sync_unescape(&fields[4]);
+            if !channel_id.ok || !title.ok || !body.ok
+                || !category.ok
+                || mob_notif_queue(&mut center, &channel_id.value,
+                    &title.value, &body.value, &category.value)
+                    != MOB_NOTIF_OK {
+                return mob_notif_restore_fail(
+                    &"notification failed re-validation");
+            }
+        } else if lines[i].len() > 0 {
+            return mob_notif_restore_fail(&"unknown snapshot line");
+        }
+        i = i + 1;
+    }
+    return MobNotifRestore { ok: true, center: center, error: "" };
+}

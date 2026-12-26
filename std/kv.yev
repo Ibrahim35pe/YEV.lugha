@@ -194,6 +194,72 @@ fn kv_lines(content: &String) -> List<String> {
     return lines;
 }
 
+
+// ---- hash index over distinct keys (closure pass) ----
+// Open addressing, load factor <= 1/2 by construction (the
+// caller sizes it from the line count, an upper bound on
+// distinct keys), so kv_entries/kv_keys/kv_compact are O(n)
+// expected instead of the previous O(n^2) dedup scan. First-
+// seen key order and latest-value semantics are unchanged.
+fn kv_hash_key(key: &String) -> Int {
+    var h = 2166136261;
+    var i = 0;
+    while i < key.len() {
+        h = ((h ^ key.byte_at(i)) * 16777619) & 2147483647;
+        i = i + 1;
+    }
+    return h;
+}
+fn kv_index_new(hint: Int) -> List<Int> {
+    var cap = 16;
+    while cap < hint * 2 + 16 {
+        cap = cap * 2;
+    }
+    var slots: List<Int> = [];
+    var i = 0;
+    while i < cap {
+        slots.push(0 - 1);
+        i = i + 1;
+    }
+    return slots;
+}
+fn kv_index_lookup(slots: &List<Int>, keys: &List<String>,
+                   key: &String) -> Int {
+    var at = kv_hash_key(key) % slots.len();
+    while slots[at] >= 0 {
+        if &keys[slots[at]] == key {
+            return slots[at];
+        }
+        at = (at + 1) % slots.len();
+    }
+    return 0 - 1;
+}
+fn kv_index_insert(slots: &mut List<Int>,
+                   keys: &List<String>, index: Int) -> Unit {
+    var at = kv_hash_key(&keys[index]) % slots.len();
+    while slots[at] >= 0 {
+        at = (at + 1) % slots.len();
+    }
+    slots[at] = index;
+}
+// Reserved expiry-entry key prefix for persistent TTL (below).
+// A user key beginning with these bytes is treated as expiry
+// metadata: hidden from kv_keys/kv_entries and removed by
+// kv_delete of the owning key. Declared, not silent.
+fn kv_ttl_prefix() -> String {
+    return byte_string(1) + "yev-ttl" + byte_string(1);
+}
+fn kv_ttl_key(key: &String) -> String {
+    return kv_ttl_prefix() + key.slice(0, key.len());
+}
+fn kv_is_ttl_key(key: &String) -> Bool {
+    let prefix = kv_ttl_prefix();
+    if key.len() < prefix.len() {
+        return false;
+    }
+    return &key.slice(0, prefix.len()) == &prefix;
+}
+
 // ---- wave 11: locking + crash-atomic replace helpers ----
 // Directory part of a store path ("." for a bare filename,
 // "/" for a root-level file), for fsync_dir after a rename.
@@ -290,6 +356,11 @@ fn kv_put(path: &String, key: &String, value: &String) -> Bool {
     if handle < 0 {
         return false;
     }
+    // A plain put clears any persistent TTL for the key
+    // (Redis SET semantics); kv_put_ttl sets one.
+    if kv_has(path, &kv_ttl_key(key)) {
+        kv_delete_unlocked(path, &kv_ttl_key(key));
+    }
     let ok = kv_put_unlocked(path, key, value);
     kv_unlock(handle);
     return ok;
@@ -369,8 +440,11 @@ fn kv_delete_unlocked(path: &String, key: &String) -> Bool {
                 if content.byte_at(i) == 10 {
                     let line = content.slice(start, i);
                     let entry = kv_parse_line(&line);
-                    if entry.valid && &entry.key == key {
-                        removed = true;
+                    if entry.valid && (&entry.key == key
+                            || &entry.key == &kv_ttl_key(key)) {
+                        if &entry.key == key {
+                            removed = true;
+                        }
                     } else {
                         pieces.push(line);
                         pieces.push("\n");
@@ -382,8 +456,11 @@ fn kv_delete_unlocked(path: &String, key: &String) -> Bool {
             if start < content.len() {
                 let line = content.slice(start, content.len());
                 let entry = kv_parse_line(&line);
-                if entry.valid && &entry.key == key {
-                    removed = true;
+                if entry.valid && (&entry.key == key
+                        || &entry.key == &kv_ttl_key(key)) {
+                    if &entry.key == key {
+                        removed = true;
+                    }
                 } else {
                     pieces.push(line);
                 }
@@ -398,27 +475,23 @@ fn kv_delete_unlocked(path: &String, key: &String) -> Bool {
     };
     return removed && write_ok;
 }
-// Distinct keys in first-seen order.
+// Distinct keys in first-seen order (expiry-metadata keys
+// hidden; see kv_ttl_prefix).
 fn kv_keys(path: &String) -> List<String> {
     var keys: List<String> = [];
     match read_file(path) {
         Ok(content) => {
             let lines = kv_lines(&content);
+            var slots = kv_index_new(lines.len());
             var i = 0;
             while i < lines.len() {
                 let entry = kv_parse_line(&lines[i]);
-                if entry.valid {
-                    var seen = false;
-                    var j = 0;
-                    while j < keys.len() {
-                        if &keys[j] == &entry.key {
-                            seen = true;
-                        }
-                        j = j + 1;
-                    }
-                    if !seen {
-                        keys.push(entry.key.slice(0, entry.key.len()));
-                    }
+                if entry.valid && !kv_is_ttl_key(&entry.key)
+                    && kv_index_lookup(&slots, &keys,
+                        &entry.key) < 0 {
+                    keys.push(entry.key.slice(0, entry.key.len()));
+                    kv_index_insert(&mut slots, &keys,
+                        keys.len() - 1);
                 }
                 i = i + 1;
             }
@@ -588,18 +661,13 @@ fn kv_compact_unlocked(path: &String) -> Int {
         Ok(content) => {
             read_ok = true;
             let lines = kv_lines(&content);
+            var slots = kv_index_new(lines.len());
             var i = 0;
             while i < lines.len() {
                 let entry = kv_parse_line(&lines[i]);
                 if entry.valid {
-                    var at = 0 - 1;
-                    var j = 0;
-                    while j < keys.len() {
-                        if &keys[j] == &entry.key {
-                            at = j;
-                        }
-                        j = j + 1;
-                    }
+                    let at = kv_index_lookup(&slots, &keys,
+                        &entry.key);
                     if at >= 0 {
                         values[at] = entry.value.slice(
                             0, entry.value.len());
@@ -608,6 +676,8 @@ fn kv_compact_unlocked(path: &String) -> Int {
                             0, entry.key.len()));
                         values.push(entry.value.slice(
                             0, entry.value.len()));
+                        kv_index_insert(&mut slots, &keys,
+                            keys.len() - 1);
                     }
                 }
                 i = i + 1;
@@ -620,8 +690,12 @@ fn kv_compact_unlocked(path: &String) -> Int {
         return 0 - 1;
     }
     var pieces: List<String> = [];
+    var live = 0;
     var i = 0;
     while i < keys.len() {
+        if !kv_is_ttl_key(&keys[i]) {
+            live = live + 1;
+        }
         pieces.push(kv_escape(&keys[i]) + "="
             + kv_escape(&values[i]) + "\n");
         i = i + 1;
@@ -629,7 +703,7 @@ fn kv_compact_unlocked(path: &String) -> Int {
     if !kv_atomic_replace(path, &kv_join_pieces(pieces)) {
         return 0 - 1;
     }
-    return keys.len();
+    return live;
 }
 // File size in bytes as stored (0 if unreadable/missing).
 fn kv_file_bytes(path: &String) -> Int {
@@ -650,31 +724,28 @@ struct KvPair {
 // All live entries, first-seen key order, latest value per key
 // (one pass; kv_keys + kv_get per key would be O(n^2) reads).
 fn kv_entries(path: &String) -> List<KvPair> {
-    var out: List<KvPair> = [];
+    var keys: List<String> = [];
+    var values: List<String> = [];
     match read_file(path) {
         Ok(content) => {
             let lines = kv_lines(&content);
+            var slots = kv_index_new(lines.len());
             var i = 0;
             while i < lines.len() {
                 let entry = kv_parse_line(&lines[i]);
-                if entry.valid {
-                    var at = 0 - 1;
-                    var j = 0;
-                    while j < out.len() {
-                        if &out[j].key == &entry.key {
-                            at = j;
-                        }
-                        j = j + 1;
-                    }
+                if entry.valid && !kv_is_ttl_key(&entry.key) {
+                    let at = kv_index_lookup(&slots, &keys,
+                        &entry.key);
                     if at >= 0 {
-                        out[at].value = entry.value.slice(
+                        values[at] = entry.value.slice(
                             0, entry.value.len());
                     } else {
-                        out.push(KvPair {
-                            key: entry.key.slice(0, entry.key.len()),
-                            value: entry.value.slice(
-                                0, entry.value.len())
-                        });
+                        keys.push(entry.key.slice(
+                            0, entry.key.len()));
+                        values.push(entry.value.slice(
+                            0, entry.value.len()));
+                        kv_index_insert(&mut slots, &keys,
+                            keys.len() - 1);
                     }
                 }
                 i = i + 1;
@@ -683,6 +754,15 @@ fn kv_entries(path: &String) -> List<KvPair> {
         Err(e) => {
         }
     };
+    var out: List<KvPair> = [];
+    var i = 0;
+    while i < keys.len() {
+        out.push(KvPair {
+            key: keys[i].slice(0, keys[i].len()),
+            value: values[i].slice(0, values[i].len())
+        });
+        i = i + 1;
+    }
     return out;
 }
 fn kv_values(path: &String) -> List<String> {
@@ -696,39 +776,11 @@ fn kv_values(path: &String) -> List<String> {
     return out;
 }
 // Live keys in byte-sorted order (bbolt iterates sorted).
+// Merge sort via kv_sort_strings (closure pass; was O(n^2)
+// insertion sort).
 fn kv_sorted_keys(path: &String) -> List<String> {
-    var keys = kv_keys(path);
-    var i = 1;
-    while i < keys.len() {
-        let value = keys[i].slice(0, keys[i].len());
-        var j = i - 1;
-        var shifting = true;
-        while shifting && j >= 0 {
-            var greater = false;
-            var a = 0;
-            var decided = false;
-            while !decided && a < keys[j].len()
-                && a < value.len() {
-                if keys[j].byte_at(a) != value.byte_at(a) {
-                    greater = keys[j].byte_at(a) > value.byte_at(a);
-                    decided = true;
-                }
-                a = a + 1;
-            }
-            if !decided {
-                greater = keys[j].len() > value.len();
-            }
-            if greater {
-                keys[j + 1] = keys[j].slice(0, keys[j].len());
-                j = j - 1;
-            } else {
-                shifting = false;
-            }
-        }
-        keys[j + 1] = value;
-        i = i + 1;
-    }
-    return keys;
+    let keys = kv_keys(path);
+    return kv_sort_strings(&keys);
 }
 fn kv_get_or_default(path: &String, key: &String,
                      fallback: &String) -> String {
@@ -1031,4 +1083,1179 @@ fn kv_cache_len(cache: &KvCache, now_ms: Int) -> Int {
         i = i + 1;
     }
     return count;
+}
+
+// ---------- Closure pass (yev.storage 20.11) ----------
+// Persistent TTL, range/prefix entry scans, statistics,
+// size-limit-checked puts, atomic multi-key batches (the KV
+// transaction), JSON import/export, backup/restore, and Cache
+// extras. Time arguments are explicit milliseconds (pass
+// time_ms() in real programs) so expiry is deterministic.
+
+struct KvStats {
+    live_keys: Int,
+    total_lines: Int,
+    dead_lines: Int,
+    junk_lines: Int,
+    ttl_keys: Int,
+    file_bytes: Int
+}
+// dead_lines: superseded entries compaction would reclaim.
+// junk_lines: blank/unparseable lines (preserved by delete,
+// dropped by compact). Missing file: all zeros.
+fn kv_stats(path: &String) -> KvStats {
+    var stats = KvStats {
+        live_keys: 0, total_lines: 0, dead_lines: 0,
+        junk_lines: 0, ttl_keys: 0, file_bytes: 0
+    };
+    match read_file(path) {
+        Ok(content) => {
+            stats.file_bytes = content.len();
+            let lines = kv_lines(&content);
+            stats.total_lines = lines.len();
+            var keys: List<String> = [];
+            var slots = kv_index_new(lines.len());
+            var valid = 0;
+            var i = 0;
+            while i < lines.len() {
+                let entry = kv_parse_line(&lines[i]);
+                if entry.valid {
+                    valid = valid + 1;
+                    if kv_index_lookup(&slots, &keys,
+                            &entry.key) < 0 {
+                        keys.push(entry.key.slice(
+                            0, entry.key.len()));
+                        kv_index_insert(&mut slots, &keys,
+                            keys.len() - 1);
+                        if kv_is_ttl_key(&entry.key) {
+                            stats.ttl_keys = stats.ttl_keys + 1;
+                        } else {
+                            stats.live_keys = stats.live_keys + 1;
+                        }
+                    }
+                } else {
+                    stats.junk_lines = stats.junk_lines + 1;
+                }
+                i = i + 1;
+            }
+            stats.dead_lines = valid - keys.len();
+        },
+        Err(e) => {
+        }
+    };
+    return stats;
+}
+
+fn kv_string_compare(a: &String, b: &String) -> Int {
+    var i = 0;
+    while i < a.len() && i < b.len() {
+        if a.byte_at(i) != b.byte_at(i) {
+            if a.byte_at(i) < b.byte_at(i) { return 0 - 1; }
+            return 1;
+        }
+        i = i + 1;
+    }
+    if a.len() < b.len() { return 0 - 1; }
+    if a.len() > b.len() { return 1; }
+    return 0;
+}
+// Merge sort (O(n log n)); kv_sorted_keys keeps its contract.
+fn kv_sort_strings(items: &List<String>) -> List<String> {
+    if items.len() <= 1 {
+        var copy: List<String> = [];
+        var k = 0;
+        while k < items.len() {
+            copy.push(items[k].slice(0, items[k].len()));
+            k = k + 1;
+        }
+        return copy;
+    }
+    let mid = items.len() / 2;
+    var left: List<String> = [];
+    var right: List<String> = [];
+    var i = 0;
+    while i < items.len() {
+        if i < mid {
+            left.push(items[i].slice(0, items[i].len()));
+        } else {
+            right.push(items[i].slice(0, items[i].len()));
+        }
+        i = i + 1;
+    }
+    let a = kv_sort_strings(&left);
+    let b = kv_sort_strings(&right);
+    var out: List<String> = [];
+    var x = 0;
+    var y = 0;
+    while x < a.len() && y < b.len() {
+        if kv_string_compare(&a[x], &b[y]) <= 0 {
+            out.push(a[x].slice(0, a[x].len()));
+            x = x + 1;
+        } else {
+            out.push(b[y].slice(0, b[y].len()));
+            y = y + 1;
+        }
+    }
+    while x < a.len() {
+        out.push(a[x].slice(0, a[x].len()));
+        x = x + 1;
+    }
+    while y < b.len() {
+        out.push(b[y].slice(0, b[y].len()));
+        y = y + 1;
+    }
+    return out;
+}
+// Live entries whose key is in [from, to) byte order, sorted
+// by key (bbolt/LevelDB range-scan semantics). An empty `to`
+// means unbounded above; from >= to (non-empty) is empty.
+fn kv_entries_range(path: &String, from: &String,
+                    to: &String) -> List<KvPair> {
+    let all_keys = kv_keys(path);
+    let sorted = kv_sort_strings(&all_keys);
+    var out: List<KvPair> = [];
+    var i = 0;
+    while i < sorted.len() {
+        let key = &sorted[i];
+        if kv_string_compare(key, from) >= 0
+            && (to.len() == 0
+                || kv_string_compare(key, to) < 0) {
+            match kv_get_opt(path, key) {
+                Some(value) => {
+                    out.push(KvPair {
+                        key: key.slice(0, key.len()),
+                        value: value
+                    });
+                },
+                None => {
+                }
+            };
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn kv_keys_range(path: &String, from: &String,
+                 to: &String) -> List<String> {
+    let entries = kv_entries_range(path, from, to);
+    var out: List<String> = [];
+    var i = 0;
+    while i < entries.len() {
+        out.push(entries[i].key.slice(0, entries[i].key.len()));
+        i = i + 1;
+    }
+    return out;
+}
+fn kv_entries_with_prefix(path: &String,
+                          prefix: &String) -> List<KvPair> {
+    var out: List<KvPair> = [];
+    let entries = kv_entries(path);
+    var i = 0;
+    while i < entries.len() {
+        var ok = entries[i].key.len() >= prefix.len();
+        var j = 0;
+        while ok && j < prefix.len() {
+            if entries[i].key.byte_at(j) != prefix.byte_at(j) {
+                ok = false;
+            }
+            j = j + 1;
+        }
+        if ok {
+            out.push(KvPair {
+                key: entries[i].key.slice(
+                    0, entries[i].key.len()),
+                value: entries[i].value.slice(
+                    0, entries[i].value.len())
+            });
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Size limits are the caller's policy (the format itself has
+// no key/value size limit beyond memory); this checked put
+// refuses oversize entries without touching the store. A
+// limit <= 0 means unbounded on that side.
+fn kv_put_checked(path: &String, key: &String,
+                  value: &String, max_key_bytes: Int,
+                  max_value_bytes: Int) -> Bool {
+    if max_key_bytes > 0 && key.len() > max_key_bytes {
+        return false;
+    }
+    if max_value_bytes > 0 && value.len() > max_value_bytes {
+        return false;
+    }
+    return kv_put(path, key, value);
+}
+
+// ---- persistent TTL / retention ----
+// Expiry is stored as a reserved metadata entry in the same
+// file (kv_ttl_prefix), so value+expiry survive together and
+// compaction preserves both. kv_put_ttl and kv_purge_expired
+// rewrite the whole store crash-atomically under the lock
+// (junk lines are dropped, as in kv_compact); a crash sees
+// the old store or the new store, never a value without its
+// expiry. Plain readers (kv_get/kv_keys/...) do not consult
+// the clock: an expired-but-unpurged value is still returned
+// by them, and the *_at readers below are the expiry-aware
+// forms. That split is deliberate: the old signatures have
+// no clock to consult.
+fn kv_expiry_of(path: &String, key: &String) -> Option<Int> {
+    match kv_get_opt(path, &kv_ttl_key(key)) {
+        Some(text) => {
+            return kv_parse_int_checked(&text);
+        },
+        None => {
+            return Option::None;
+        }
+    };
+}
+fn kv_is_expired(path: &String, key: &String,
+                 now_ms: Int) -> Bool {
+    match kv_expiry_of(path, key) {
+        Some(expires) => {
+            return now_ms >= expires;
+        },
+        None => {
+            return false;
+        }
+    };
+}
+fn kv_get_at(path: &String, key: &String,
+             now_ms: Int) -> Option<String> {
+    if kv_is_expired(path, key, now_ms) {
+        return Option::None;
+    }
+    return kv_get_opt(path, key);
+}
+fn kv_has_at(path: &String, key: &String,
+             now_ms: Int) -> Bool {
+    match kv_get_at(path, key, now_ms) {
+        Some(value) => { return true; },
+        None => { return false; }
+    };
+}
+fn kv_entries_at(path: &String, now_ms: Int) -> List<KvPair> {
+    var out: List<KvPair> = [];
+    let entries = kv_entries(path);
+    var i = 0;
+    while i < entries.len() {
+        if !kv_is_expired(path, &entries[i].key, now_ms) {
+            out.push(KvPair {
+                key: entries[i].key.slice(
+                    0, entries[i].key.len()),
+                value: entries[i].value.slice(
+                    0, entries[i].value.len())
+            });
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn kv_keys_at(path: &String, now_ms: Int) -> List<String> {
+    let entries = kv_entries_at(path, now_ms);
+    var out: List<String> = [];
+    var i = 0;
+    while i < entries.len() {
+        out.push(entries[i].key.slice(0, entries[i].key.len()));
+        i = i + 1;
+    }
+    return out;
+}
+// Rewrite the store from a full entry list (including any
+// expiry entries the caller wants kept), crash-atomically.
+// Caller must hold the lock.
+fn kv_rewrite_unlocked(path: &String,
+                       entries: &List<KvPair>) -> Bool {
+    var pieces: List<String> = [];
+    var i = 0;
+    while i < entries.len() {
+        pieces.push(kv_escape(&entries[i].key) + "="
+            + kv_escape(&entries[i].value) + "\n");
+        i = i + 1;
+    }
+    return kv_atomic_replace(path, &kv_join_pieces(pieces));
+}
+// All entries including expiry metadata, first-seen order.
+fn kv_entries_raw(path: &String) -> List<KvPair> {
+    var keys: List<String> = [];
+    var values: List<String> = [];
+    match read_file(path) {
+        Ok(content) => {
+            let lines = kv_lines(&content);
+            var slots = kv_index_new(lines.len());
+            var i = 0;
+            while i < lines.len() {
+                let entry = kv_parse_line(&lines[i]);
+                if entry.valid {
+                    let at = kv_index_lookup(&slots, &keys,
+                        &entry.key);
+                    if at >= 0 {
+                        values[at] = entry.value.slice(
+                            0, entry.value.len());
+                    } else {
+                        keys.push(entry.key.slice(
+                            0, entry.key.len()));
+                        values.push(entry.value.slice(
+                            0, entry.value.len()));
+                        kv_index_insert(&mut slots, &keys,
+                            keys.len() - 1);
+                    }
+                }
+                i = i + 1;
+            }
+        },
+        Err(e) => {
+        }
+    };
+    var out: List<KvPair> = [];
+    var i = 0;
+    while i < keys.len() {
+        out.push(KvPair {
+            key: keys[i].slice(0, keys[i].len()),
+            value: values[i].slice(0, values[i].len())
+        });
+        i = i + 1;
+    }
+    return out;
+}
+fn kv_set_entry(entries: &mut List<KvPair>, key: &String,
+                value: &String) -> Unit {
+    var i = 0;
+    while i < entries.len() {
+        if &entries[i].key == key {
+            entries[i].value = value.slice(0, value.len());
+            return;
+        }
+        i = i + 1;
+    }
+    entries.push(KvPair {
+        key: key.slice(0, key.len()),
+        value: value.slice(0, value.len())
+    });
+}
+// Put with a time-to-live. ttl_ms <= 0 means no expiry (same
+// as kv_put). The expiry instant saturates at Int max.
+fn kv_put_ttl(path: &String, key: &String, value: &String,
+              ttl_ms: Int, now_ms: Int) -> Bool {
+    if ttl_ms <= 0 {
+        return kv_put(path, key, value);
+    }
+    let handle = kv_lock(path);
+    if handle < 0 {
+        return false;
+    }
+    var entries = kv_entries_raw(path);
+    kv_set_entry(&mut entries, key, value);
+    let expires = kv_cache_expiry(ttl_ms, now_ms);
+    kv_set_entry(&mut entries, &kv_ttl_key(key),
+        &to_string(expires));
+    let ok = kv_rewrite_unlocked(path, &entries);
+    kv_unlock(handle);
+    return ok;
+}
+// Set/replace the expiry of an existing key; false when the
+// key is absent. ttl_ms <= 0 clears the expiry.
+fn kv_set_expiry(path: &String, key: &String, ttl_ms: Int,
+                 now_ms: Int) -> Bool {
+    let handle = kv_lock(path);
+    if handle < 0 {
+        return false;
+    }
+    var ok = false;
+    if kv_has(path, key) {
+        var entries = kv_entries_raw(path);
+        if ttl_ms <= 0 {
+            var kept: List<KvPair> = [];
+            var i = 0;
+            while i < entries.len() {
+                if &entries[i].key != &kv_ttl_key(key) {
+                    kept.push(KvPair {
+                        key: entries[i].key.slice(
+                            0, entries[i].key.len()),
+                        value: entries[i].value.slice(
+                            0, entries[i].value.len())
+                    });
+                }
+                i = i + 1;
+            }
+            entries = kept;
+        } else {
+            let expires = kv_cache_expiry(ttl_ms, now_ms);
+            kv_set_entry(&mut entries, &kv_ttl_key(key),
+                &to_string(expires));
+        }
+        ok = kv_rewrite_unlocked(path, &entries);
+    }
+    kv_unlock(handle);
+    return ok;
+}
+// Physically remove every expired entry (and orphan expiry
+// metadata whose key is gone). Returns how many user keys
+// were removed, or -1 on I/O failure / lock contention.
+// No rewrite happens when nothing is expired.
+fn kv_purge_expired(path: &String, now_ms: Int) -> Int {
+    let handle = kv_lock(path);
+    if handle < 0 {
+        return 0 - 1;
+    }
+    let entries = kv_entries_raw(path);
+    var kept: List<KvPair> = [];
+    var removed = 0;
+    var changed = false;
+    var i = 0;
+    while i < entries.len() {
+        let key = &entries[i].key;
+        if kv_is_ttl_key(key) {
+            let owner = key.slice(kv_ttl_prefix().len(),
+                key.len());
+            var owner_alive = false;
+            var j = 0;
+            while j < entries.len() {
+                if &entries[j].key == &owner {
+                    owner_alive = true;
+                }
+                j = j + 1;
+            }
+            let expired = match kv_parse_int_checked(
+                    &entries[i].value) {
+                Some(expires) => now_ms >= expires,
+                None => true
+            };
+            if !owner_alive || expired {
+                changed = true;
+            } else {
+                kept.push(KvPair {
+                    key: key.slice(0, key.len()),
+                    value: entries[i].value.slice(
+                        0, entries[i].value.len())
+                });
+            }
+        } else if kv_is_expired(path, key, now_ms) {
+            removed = removed + 1;
+            changed = true;
+        } else {
+            kept.push(KvPair {
+                key: key.slice(0, key.len()),
+                value: entries[i].value.slice(
+                    0, entries[i].value.len())
+            });
+        }
+        i = i + 1;
+    }
+    var result = removed;
+    if changed && !kv_rewrite_unlocked(path, &kept) {
+        result = 0 - 1;
+    }
+    kv_unlock(handle);
+    return result;
+}
+
+// ---- atomic batch (KV transaction) ----
+// Apply puts and deletes as one crash-atomic rewrite: a
+// crash sees the old store or the whole batch, never a
+// prefix (contrast kv_put_many's append). Deletes of absent
+// keys are no-ops; a key in both lists is put (puts win).
+// Expiry metadata of deleted keys is removed; puts clear
+// expiry like kv_put. Junk lines are dropped (compact
+// semantics). Returns false on lock contention / I/O failure
+// with the store unchanged.
+fn kv_apply_batch(path: &String, puts: &List<KvPair>,
+                  deletes: &List<String>) -> Bool {
+    let handle = kv_lock(path);
+    if handle < 0 {
+        return false;
+    }
+    var entries = kv_entries_raw(path);
+    var kept: List<KvPair> = [];
+    var i = 0;
+    while i < entries.len() {
+        var drop = false;
+        var j = 0;
+        while j < deletes.len() {
+            if &entries[i].key == &deletes[j]
+                || &entries[i].key == &kv_ttl_key(&deletes[j]) {
+                drop = true;
+            }
+            j = j + 1;
+        }
+        if !drop {
+            kept.push(KvPair {
+                key: entries[i].key.slice(
+                    0, entries[i].key.len()),
+                value: entries[i].value.slice(
+                    0, entries[i].value.len())
+            });
+        }
+        i = i + 1;
+    }
+    entries = kept;
+    i = 0;
+    while i < puts.len() {
+        kv_set_entry(&mut entries, &puts[i].key,
+            &puts[i].value);
+        i = i + 1;
+    }
+    // Puts clear expiry.
+    var final_entries: List<KvPair> = [];
+    i = 0;
+    while i < entries.len() {
+        var drop = false;
+        if kv_is_ttl_key(&entries[i].key) {
+            let owner = entries[i].key.slice(
+                kv_ttl_prefix().len(), entries[i].key.len());
+            var j = 0;
+            while j < puts.len() {
+                if &puts[j].key == &owner {
+                    drop = true;
+                }
+                j = j + 1;
+            }
+        }
+        if !drop {
+            final_entries.push(KvPair {
+                key: entries[i].key.slice(
+                    0, entries[i].key.len()),
+                value: entries[i].value.slice(
+                    0, entries[i].value.len())
+            });
+        }
+        i = i + 1;
+    }
+    let ok = kv_rewrite_unlocked(path, &final_entries);
+    kv_unlock(handle);
+    return ok;
+}
+
+fn kv_join_ref(pieces: &List<String>) -> String {
+    var copy: List<String> = [];
+    var i = 0;
+    while i < pieces.len() {
+        copy.push(pieces[i].slice(0, pieces[i].len()));
+        i = i + 1;
+    }
+    return kv_join_pieces(copy);
+}
+fn kv_copy_pairs(pairs: &List<KvPair>) -> List<KvPair> {
+    var out: List<KvPair> = [];
+    var i = 0;
+    while i < pairs.len() {
+        out.push(KvPair {
+            key: pairs[i].key.slice(0, pairs[i].key.len()),
+            value: pairs[i].value.slice(0, pairs[i].value.len())
+        });
+        i = i + 1;
+    }
+    return out;
+}
+// ---- JSON import/export (flat string -> string object) ----
+fn kv_utf8_valid(s: &String) -> Bool {
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b < 128 {
+            i = i + 1;
+        } else if b >= 194 && b <= 223 {
+            if i + 1 >= s.len()
+                || s.byte_at(i + 1) < 128
+                || s.byte_at(i + 1) > 191 {
+                return false;
+            }
+            i = i + 2;
+        } else if b >= 224 && b <= 239 {
+            if i + 2 >= s.len() {
+                return false;
+            }
+            let b1 = s.byte_at(i + 1);
+            let b2 = s.byte_at(i + 2);
+            if b1 < 128 || b1 > 191 || b2 < 128 || b2 > 191 {
+                return false;
+            }
+            if b == 224 && b1 < 160 { return false; }
+            if b == 237 && b1 > 159 { return false; }
+            i = i + 3;
+        } else if b >= 240 && b <= 244 {
+            if i + 3 >= s.len() {
+                return false;
+            }
+            let b1 = s.byte_at(i + 1);
+            let b2 = s.byte_at(i + 2);
+            let b3 = s.byte_at(i + 3);
+            if b1 < 128 || b1 > 191 || b2 < 128 || b2 > 191
+                || b3 < 128 || b3 > 191 {
+                return false;
+            }
+            if b == 240 && b1 < 144 { return false; }
+            if b == 244 && b1 > 143 { return false; }
+            i = i + 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+fn kv_json_escape(s: &String) -> String {
+    var pieces: List<String> = ["\""];
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 34 {
+            pieces.push("\\\"");
+        } else if b == 92 {
+            pieces.push("\\\\");
+        } else if b == 10 {
+            pieces.push("\\n");
+        } else if b == 13 {
+            pieces.push("\\r");
+        } else if b == 9 {
+            pieces.push("\\t");
+        } else if b == 8 {
+            pieces.push("\\b");
+        } else if b == 12 {
+            pieces.push("\\f");
+        } else if b < 32 {
+            let hex = "0123456789abcdef";
+            pieces.push("\\u00"
+                + hex.slice(b / 16, b / 16 + 1)
+                + hex.slice(b % 16, b % 16 + 1));
+        } else {
+            pieces.push(s.slice(i, i + 1));
+        }
+        i = i + 1;
+    }
+    pieces.push("\"");
+    return kv_join_pieces(pieces);
+}
+// Sorted-key JSON object of live entries. None when any key
+// or value is not valid UTF-8 (JSON text cannot carry it;
+// nothing is lossy-escaped).
+fn kv_export_json(path: &String) -> Option<String> {
+    let entries = kv_entries_range(path, &"", &"");
+    var pieces: List<String> = ["{"];
+    var i = 0;
+    while i < entries.len() {
+        if !kv_utf8_valid(&entries[i].key)
+            || !kv_utf8_valid(&entries[i].value) {
+            return Option::None;
+        }
+        if i > 0 {
+            pieces.push(",");
+        }
+        pieces.push(kv_json_escape(&entries[i].key));
+        pieces.push(":");
+        pieces.push(kv_json_escape(&entries[i].value));
+        i = i + 1;
+    }
+    pieces.push("}");
+    return Option::Some(kv_join_pieces(pieces));
+}
+struct KvJsonParser {
+    text: String,
+    at: Int,
+    ok: Bool
+}
+fn kv_json_skip_ws(p: &mut KvJsonParser) -> Unit {
+    while p.at < p.text.len() {
+        let b = p.text.byte_at(p.at);
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            p.at = p.at + 1;
+        } else {
+            return;
+        }
+    }
+}
+fn kv_json_hex4(p: &mut KvJsonParser) -> Int {
+    if p.at + 4 > p.text.len() {
+        p.ok = false;
+        return 0;
+    }
+    var v = 0;
+    var i = 0;
+    while i < 4 {
+        let b = p.text.byte_at(p.at + i);
+        var digit = 0 - 1;
+        if b >= 48 && b <= 57 { digit = b - 48; }
+        if b >= 97 && b <= 102 { digit = b - 87; }
+        if b >= 65 && b <= 70 { digit = b - 55; }
+        if digit < 0 {
+            p.ok = false;
+            return 0;
+        }
+        v = v * 16 + digit;
+        i = i + 1;
+    }
+    p.at = p.at + 4;
+    return v;
+}
+fn kv_utf8_encode(cp: Int) -> String {
+    if cp < 128 {
+        return byte_string(cp);
+    }
+    if cp < 2048 {
+        return byte_string(192 + cp / 64)
+            + byte_string(128 + cp % 64);
+    }
+    if cp < 65536 {
+        return byte_string(224 + cp / 4096)
+            + byte_string(128 + (cp / 64) % 64)
+            + byte_string(128 + cp % 64);
+    }
+    return byte_string(240 + cp / 262144)
+        + byte_string(128 + (cp / 4096) % 64)
+        + byte_string(128 + (cp / 64) % 64)
+        + byte_string(128 + cp % 64);
+}
+fn kv_json_string(p: &mut KvJsonParser) -> String {
+    if p.at >= p.text.len() || p.text.byte_at(p.at) != 34 {
+        p.ok = false;
+        return "";
+    }
+    p.at = p.at + 1;
+    var pieces: List<String> = [];
+    while p.at < p.text.len() {
+        let b = p.text.byte_at(p.at);
+        if b == 34 {
+            p.at = p.at + 1;
+            return kv_join_ref(&pieces);
+        }
+        if b < 32 {
+            p.ok = false;
+            return "";
+        }
+        if b == 92 {
+            p.at = p.at + 1;
+            if p.at >= p.text.len() {
+                p.ok = false;
+                return "";
+            }
+            let e = p.text.byte_at(p.at);
+            p.at = p.at + 1;
+            if e == 34 { pieces.push("\""); }
+            else if e == 92 { pieces.push("\\"); }
+            else if e == 47 { pieces.push("/"); }
+            else if e == 98 { pieces.push(byte_string(8)); }
+            else if e == 102 { pieces.push(byte_string(12)); }
+            else if e == 110 { pieces.push("\n"); }
+            else if e == 114 { pieces.push("\r"); }
+            else if e == 116 { pieces.push("\t"); }
+            else if e == 117 {
+                var cp = kv_json_hex4(p);
+                if !p.ok { return ""; }
+                if cp >= 55296 && cp <= 56319 {
+                    // High surrogate: a low one must follow.
+                    if p.at + 1 < p.text.len()
+                        && p.text.byte_at(p.at) == 92
+                        && p.text.byte_at(p.at + 1) == 117 {
+                        p.at = p.at + 2;
+                        let lo = kv_json_hex4(p);
+                        if !p.ok || lo < 56320 || lo > 57343 {
+                            p.ok = false;
+                            return "";
+                        }
+                        cp = 65536 + (cp - 55296) * 1024
+                            + (lo - 56320);
+                    } else {
+                        p.ok = false;
+                        return "";
+                    }
+                } else if cp >= 56320 && cp <= 57343 {
+                    p.ok = false;
+                    return "";
+                }
+                pieces.push(kv_utf8_encode(cp));
+            } else {
+                p.ok = false;
+                return "";
+            }
+        } else {
+            pieces.push(p.text.slice(p.at, p.at + 1));
+            p.at = p.at + 1;
+        }
+    }
+    p.ok = false;
+    return "";
+}
+// Parse a flat JSON object of string->string. None on any
+// malformation, non-string value, or duplicate key (never
+// silently dropped, per spec 20.8's rule).
+fn kv_parse_json_object(text: &String) -> Option<List<KvPair>> {
+    var p = KvJsonParser {
+        text: text.slice(0, text.len()), at: 0, ok: true
+    };
+    var out: List<KvPair> = [];
+    kv_json_skip_ws(&mut p);
+    if p.at >= p.text.len() || p.text.byte_at(p.at) != 123 {
+        return Option::None;
+    }
+    p.at = p.at + 1;
+    kv_json_skip_ws(&mut p);
+    if p.at < p.text.len() && p.text.byte_at(p.at) == 125 {
+        p.at = p.at + 1;
+        kv_json_skip_ws(&mut p);
+        if p.at != p.text.len() {
+            return Option::None;
+        }
+        return Option::Some(kv_copy_pairs(&out));
+    }
+    var done = false;
+    while !done {
+        kv_json_skip_ws(&mut p);
+        let key = kv_json_string(&mut p);
+        if !p.ok {
+            return Option::None;
+        }
+        var dup = false;
+        var i = 0;
+        while i < out.len() {
+            if &out[i].key == &key { dup = true; }
+            i = i + 1;
+        }
+        if dup {
+            return Option::None;
+        }
+        kv_json_skip_ws(&mut p);
+        if p.at >= p.text.len() || p.text.byte_at(p.at) != 58 {
+            return Option::None;
+        }
+        p.at = p.at + 1;
+        kv_json_skip_ws(&mut p);
+        let value = kv_json_string(&mut p);
+        if !p.ok {
+            return Option::None;
+        }
+        out.push(KvPair { key: key, value: value });
+        kv_json_skip_ws(&mut p);
+        if p.at < p.text.len() && p.text.byte_at(p.at) == 44 {
+            p.at = p.at + 1;
+        } else if p.at < p.text.len()
+            && p.text.byte_at(p.at) == 125 {
+            p.at = p.at + 1;
+            done = true;
+        } else {
+            return Option::None;
+        }
+    }
+    kv_json_skip_ws(&mut p);
+    if p.at != p.text.len() {
+        return Option::None;
+    }
+    return Option::Some(out);
+}
+// Import a flat JSON object. replace=true swaps the whole
+// store; false merges (imported keys win, expiry of imported
+// keys cleared). One crash-atomic rewrite either way; a
+// malformed document changes nothing.
+fn kv_import_json(path: &String, text: &String,
+                  replace: Bool) -> Bool {
+    let parsed = match kv_parse_json_object(text) {
+        Some(entries) => entries,
+        None => { return false; }
+    };
+    if replace {
+        let handle = kv_lock(path);
+        if handle < 0 {
+            return false;
+        }
+        let ok = kv_rewrite_unlocked(path, &parsed);
+        kv_unlock(handle);
+        return ok;
+    }
+    var no_deletes: List<String> = [];
+    return kv_apply_batch(path, &parsed, &no_deletes);
+}
+
+// ---- backup / restore ----
+// Crash-atomic copy of the store file (temp + fsync + rename
+// + directory fsync at the destination). The source is read
+// under its writer lock, so the copy is a consistent store,
+// never a torn append. False when the source is missing or
+// contended.
+fn kv_backup(path: &String, dest: &String) -> Bool {
+    let handle = kv_lock(path);
+    if handle < 0 {
+        return false;
+    }
+    var ok = false;
+    match read_file(path) {
+        Ok(content) => {
+            ok = kv_atomic_replace(dest, &content);
+        },
+        Err(e) => {
+        }
+    };
+    kv_unlock(handle);
+    return ok;
+}
+// Restore a backup over the store, crash-atomically, under
+// the store lock. The backup must exist; its content is
+// copied verbatim (junk lines included, as kv_backup made
+// it).
+fn kv_restore(backup: &String, path: &String) -> Bool {
+    var content = "";
+    var read_ok = false;
+    match read_file(backup) {
+        Ok(data) => {
+            content = data;
+            read_ok = true;
+        },
+        Err(e) => {
+        }
+    };
+    if !read_ok {
+        return false;
+    }
+    let handle = kv_lock(path);
+    if handle < 0 {
+        return false;
+    }
+    let ok = kv_atomic_replace(path, &content);
+    kv_unlock(handle);
+    return ok;
+}
+
+// ---- Cache extras ----
+struct KvCacheStats {
+    hits: Int,
+    misses: Int,
+    evictions: Int,
+    live_entries: Int,
+    capacity: Int
+}
+fn kv_cache_stats(cache: &KvCache, now_ms: Int) -> KvCacheStats {
+    return KvCacheStats {
+        hits: cache.hits, misses: cache.misses,
+        evictions: cache.evictions,
+        live_entries: kv_cache_len(cache, now_ms),
+        capacity: cache.capacity
+    };
+}
+// Drop every expired entry; returns how many were dropped.
+fn kv_cache_purge_expired(cache: &mut KvCache,
+                          now_ms: Int) -> Int {
+    var kept: List<KvCacheEntry> = [];
+    var dropped = 0;
+    var i = 0;
+    while i < cache.entries.len() {
+        if cache.entries[i].has_expiry
+            && now_ms >= cache.entries[i].expires_at {
+            dropped = dropped + 1;
+        } else {
+            kept.push(KvCacheEntry {
+                key: cache.entries[i].key.slice(
+                    0, cache.entries[i].key.len()),
+                value: cache.entries[i].value.slice(
+                    0, cache.entries[i].value.len()),
+                expires_at: cache.entries[i].expires_at,
+                has_expiry: cache.entries[i].has_expiry,
+                last_used: cache.entries[i].last_used
+            });
+        }
+        i = i + 1;
+    }
+    cache.entries = kept;
+    return dropped;
+}
+fn kv_cache_keys(cache: &KvCache, now_ms: Int) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < cache.entries.len() {
+        if !cache.entries[i].has_expiry
+            || now_ms < cache.entries[i].expires_at {
+            out.push(cache.entries[i].key.slice(
+                0, cache.entries[i].key.len()));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Get, or compute + store with TTL on a miss (the usual
+// cache-aside pattern). The loader runs at most once per
+// call and only on a miss/expiry.
+fn kv_cache_get_or_set(cache: &mut KvCache, key: &String,
+                       ttl_ms: Int, now_ms: Int,
+                       load: fn() -> String) -> String {
+    match kv_cache_get(cache, key, now_ms) {
+        Some(value) => {
+            return value;
+        },
+        None => {
+            let value = load();
+            kv_cache_set(cache, key, &value, ttl_ms, now_ms);
+            return value.slice(0, value.len());
+        }
+    };
+}
+
+// ---------- Closure stage 10: kv remainders ----------
+// Wave-10 unmet (a) for this unit (persistent TTL, range/prefix
+// iteration, size limits, statistics, JSON import/export, hash
+// index, crash-atomic rewrite, inter-process locking) were
+// closed by later waves; what remained against competitor
+// parity (bbolt/LevelDB iterators, Redis SCAN/change polling)
+// is a resumable cursor, a sorted-entries view, a snapshot
+// diff, and a change token. Additions only.
+
+// All live entries sorted by key (byte order).
+fn kv_entries_sorted(path: &String) -> List<KvPair> {
+    return kv_entries_range(path, &"", &"");
+}
+// Resumable scan cursor (Redis SCAN / LevelDB iterator
+// parity): pass the empty token to start, then feed back
+// next_token until done is true. Keys are visited in sorted
+// order; the token is the last key returned, so inserts or
+// deletes behind the cursor do not repeat or skip ahead of
+// it. limit <= 0 returns everything remaining.
+struct KvScanPage {
+    entries: List<KvPair>,
+    next_token: String,
+    done: Bool
+}
+fn kv_scan(path: &String, token: &String, limit: Int)
+        -> KvScanPage {
+    let sorted = kv_entries_sorted(path);
+    var out: List<KvPair> = [];
+    var last = token.slice(0, token.len());
+    var done = true;
+    var i = 0;
+    while i < sorted.len() {
+        if kv_string_compare(&sorted[i].key, token) > 0 {
+            if limit > 0 && out.len() >= limit {
+                done = false;
+                break;
+            }
+            out.push(KvPair {
+                key: sorted[i].key.slice(
+                    0, sorted[i].key.len()),
+                value: sorted[i].value.slice(
+                    0, sorted[i].value.len())
+            });
+            last = sorted[i].key.slice(
+                0, sorted[i].key.len());
+        }
+        i = i + 1;
+    }
+    if out.len() == 0 {
+        done = true;
+    }
+    return KvScanPage {
+        entries: out,
+        next_token: last,
+        done: done
+    };
+}
+// Snapshot diff between two stores (or a store and its
+// backup): keys added, removed, and changed, each sorted.
+struct KvDiff {
+    added: List<String>,
+    removed: List<String>,
+    changed: List<String>
+}
+fn kv_diff(before_path: &String, after_path: &String)
+        -> KvDiff {
+    let before = kv_entries_sorted(before_path);
+    let after = kv_entries_sorted(after_path);
+    var added: List<String> = [];
+    var removed: List<String> = [];
+    var changed: List<String> = [];
+    var a = 0;
+    var b = 0;
+    while a < before.len() && b < after.len() {
+        let order = kv_string_compare(&before[a].key,
+                                      &after[b].key);
+        if order < 0 {
+            removed.push(before[a].key.slice(
+                0, before[a].key.len()));
+            a = a + 1;
+        } else if order > 0 {
+            added.push(after[b].key.slice(
+                0, after[b].key.len()));
+            b = b + 1;
+        } else {
+            if &before[a].value != &after[b].value {
+                changed.push(before[a].key.slice(
+                    0, before[a].key.len()));
+            }
+            a = a + 1;
+            b = b + 1;
+        }
+    }
+    while a < before.len() {
+        removed.push(before[a].key.slice(
+            0, before[a].key.len()));
+        a = a + 1;
+    }
+    while b < after.len() {
+        added.push(after[b].key.slice(
+            0, after[b].key.len()));
+        b = b + 1;
+    }
+    return KvDiff {
+        added: added,
+        removed: removed,
+        changed: changed
+    };
+}
+// Change token for polling watchers: a 64-bit FNV-1a hash of
+// the live sorted entries. It changes exactly when the live
+// key/value set changes (dead lines and compaction do not
+// move it); it is a change detector, not a security hash.
+// Missing store hashes as the empty store.
+// Wrapping 64-bit multiply/add via 16-bit limbs (plain Int
+// multiplication panics on overflow in YEV).
+fn kv_add64(a: Int, b: Int) -> Int {
+    var result = 0;
+    var carry = 0;
+    var i = 0;
+    while i < 4 {
+        let sum = ((a >> (i * 16)) & 65535)
+            + ((b >> (i * 16)) & 65535) + carry;
+        result = result | ((sum & 65535) << (i * 16));
+        carry = sum >> 16;
+        i = i + 1;
+    }
+    return result;
+}
+fn kv_mul64_low(a: Int, b: Int) -> Int {
+    var result = 0;
+    var i = 0;
+    while i < 4 {
+        let limb_a = (a >> (i * 16)) & 65535;
+        var j = 0;
+        while j < 4 - i {
+            let limb_b = (b >> (j * 16)) & 65535;
+            result = kv_add64(result,
+                (limb_a * limb_b) << ((i + j) * 16));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return result;
+}
+fn kv_change_token(path: &String) -> Int {
+    var hash = 0 - 3750763034362895579;
+    let entries = kv_entries_sorted(path);
+    var i = 0;
+    while i < entries.len() {
+        var j = 0;
+        while j < entries[i].key.len() {
+            hash = kv_mul64_low(
+                hash ^ entries[i].key.byte_at(j),
+                1099511628211);
+            j = j + 1;
+        }
+        hash = kv_mul64_low(hash ^ 61, 1099511628211);
+        j = 0;
+        while j < entries[i].value.len() {
+            hash = kv_mul64_low(
+                hash ^ entries[i].value.byte_at(j),
+                1099511628211);
+            j = j + 1;
+        }
+        hash = kv_mul64_low(hash ^ 10, 1099511628211);
+        i = i + 1;
+    }
+    return hash;
+}
+fn kv_changed_since(path: &String, token: Int) -> Bool {
+    return kv_change_token(path) != token;
 }

@@ -6,7 +6,7 @@
 //   * [section] headers; text after the closing ] is ignored, and
 //     the section name is taken verbatim between the brackets
 //     (so [ a] and [a ] are different sections). Section names are
-//     case-sensitive; option keys are lower-cased (ASCII).
+//     case-sensitive; option keys are lower-cased (Unicode).
 //   * key = value and key: value; the first delimiter splits, the
 //     value is trimmed, empty values are allowed, a bare key with
 //     no delimiter is an error, and options before any section
@@ -89,24 +89,9 @@ fn ini_trim(s: &String) -> String {
 }
 
 fn ini_lower(s: &String) -> String {
-    var pieces: List<String> = [];
-    var i = 0;
-    var run_start = 0;
-    while i < s.len() {
-        let b = s.byte_at(i);
-        if b >= 65 && b <= 90 {
-            if i > run_start {
-                pieces.push(s.slice(run_start, i));
-            }
-            pieces.push(byte_string(b + 32));
-            run_start = i + 1;
-        }
-        i = i + 1;
-    }
-    if s.len() > run_start {
-        pieces.push(s.slice(run_start, s.len()));
-    }
-    return ini_join_pieces(&pieces);
+    // Full Unicode lower-casing, like configparser (closure
+    // stage 9; previously ASCII-only).
+    return text_lower_unicode(s);
 }
 
 fn ini_int_to_string(n: Int) -> String {
@@ -989,4 +974,120 @@ fn ini_get_extended(ini: &Ini, section: &String,
         None => { return Option::None; }
     };
     return ini_interpolate_extended(ini, section, &raw, 0);
+}
+
+// ---------- closure stage 9: configparser options surface ----------
+// ini_parse_with_options mirrors configparser's delimiters /
+// comment_prefixes / inline_comment_prefixes / allow_no_value
+// options (single-byte forms): delimiter is the key/value
+// separator byte, comment is the full-line comment byte (or -1
+// for none), inline_comment strips " <byte>..." from values
+// (or -1), and allow_no_value accepts bare keys with an empty
+// value. Duplicate sections/options are errors (strict), as in
+// ini_parse. Continuation lines are not part of this surface.
+fn ini_parse_with_options(src: &String, delimiter: Int,
+        comment: Int, inline_comment: Int,
+        allow_no_value: Bool) -> Option<Ini> {
+    var ini = ini_new();
+    var section = "";
+    var have_section = false;
+    var start = 0;
+    var i = 0;
+    while i <= src.len() {
+        if i == src.len() || src.byte_at(i) == 10 {
+            var line = src.slice(start, i);
+            if line.len() > 0 && line.byte_at(line.len() - 1) == 13 {
+                line = line.slice(0, line.len() - 1);
+            }
+            let trimmed = ini_trim(&line);
+            if trimmed.len() > 0
+                && !(comment >= 0 && trimmed.byte_at(0) == comment) {
+                if trimmed.byte_at(0) == 91 {
+                    var close = 0 - 1;
+                    var j = 0;
+                    while j < trimmed.len() {
+                        if trimmed.byte_at(j) == 93 {
+                            close = j;
+                        }
+                        j = j + 1;
+                    }
+                    if close < 1 {
+                        return Option::None;
+                    }
+                    section = trimmed.slice(1, close);
+                    if ini_section_index(&ini, &section) >= 0
+                        && section != "DEFAULT" {
+                        return Option::None;
+                    }
+                    have_section = true;
+                    if ini_section_index(&ini, &section) < 0 {
+                        ini_add_section(&mut ini, &section);
+                    }
+                } else {
+                    if !have_section {
+                        return Option::None;
+                    }
+                    var delim = 0 - 1;
+                    var j = 0;
+                    while j < trimmed.len() && delim < 0 {
+                        if trimmed.byte_at(j) == delimiter {
+                            delim = j;
+                        }
+                        j = j + 1;
+                    }
+                    var key = "";
+                    var value = "";
+                    if delim < 0 {
+                        if !allow_no_value {
+                            return Option::None;
+                        }
+                        key = ini_trim(&trimmed);
+                    } else {
+                        key = ini_trim(&trimmed.slice(0, delim));
+                        value = ini_trim(
+                            &trimmed.slice(delim + 1, trimmed.len()));
+                        if inline_comment >= 0 {
+                            var k = 1;
+                            var cut = 0 - 1;
+                            while k < value.len() && cut < 0 {
+                                if value.byte_at(k) == inline_comment
+                                    && (value.byte_at(k - 1) == 32
+                                        || value.byte_at(k - 1) == 9) {
+                                    cut = k;
+                                }
+                                k = k + 1;
+                            }
+                            if cut >= 0 {
+                                value = ini_trim(
+                                    &value.slice(0, cut));
+                            }
+                        }
+                    }
+                    if key.len() == 0 {
+                        return Option::None;
+                    }
+                    match ini_get(&ini, &section, &key) {
+                        Some(existing) => {
+                            // Strict: duplicate option. (A DEFAULT
+                            // fallback also counts here only when
+                            // the section itself defines it; check
+                            // the raw entry table to be exact.)
+                            let at = ini_section_index(&ini, &section);
+                            let lowered = ini_lower(&key);
+                            if ini_entry_index(&ini, at, &lowered) >= 0 {
+                                return Option::None;
+                            }
+                        },
+                        None => { }
+                    };
+                    if !ini_set(&mut ini, &section, &key, &value) {
+                        return Option::None;
+                    }
+                }
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return Option::Some(ini);
 }

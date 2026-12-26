@@ -55,19 +55,16 @@
 //     TLS ALPN "h2" client + server (negotiated ALPN is
 //     required to be exactly "h2").
 //
-// Honest limits (partial vs Go/Rust, named plainly): no
-// server push (SETTINGS_ENABLE_PUSH=0 is advertised and
-// PUSH_PROMISE is a connection error; Go deprecated push and
-// browsers removed it, but nghttp2 can still send it), no
-// HTTP/1.1 Upgrade to h2c (prior knowledge and ALPN only),
-// PRIORITY is recorded, not used for scheduling (DATA is
-// sent in call order), no background reader thread or socket
-// timeouts (the runtime has neither: the caller drives the
-// event pump, and a silent peer blocks a read), no
-// connection coalescing / Alt-Svc / 0-RTT, one connection
-// object is single-threaded. tcp_connect reaches
-// "localhost" or a dotted IPv4 literal only (see
-// std/dns.yev).
+// Closure stage 5 additions: opt-in server push
+// (config.enable_push; default off, preserving the old
+// SETTINGS_ENABLE_PUSH=0 behaviour), HTTP/1.1 Upgrade to
+// h2c both directions, socket timeouts (config.timeout_ms),
+// RFC 9218 priority fields + PRIORITY_UPDATE and a
+// prioritised DATA batch scheduler, Alt-Svc parsing and a
+// connection-coalescing decision, extended CONNECT helper.
+// Honest limits: no background reader thread (the caller
+// drives the event pump; a timeout bounds each read/write),
+// no 0-RTT, one connection object is single-threaded.
 
 import "tls.yev";
 
@@ -82,6 +79,8 @@ const HTTP2_FRAME_PING: Int = 6;
 const HTTP2_FRAME_GOAWAY: Int = 7;
 const HTTP2_FRAME_WINDOW_UPDATE: Int = 8;
 const HTTP2_FRAME_CONTINUATION: Int = 9;
+// RFC 9218 PRIORITY_UPDATE.
+const HTTP2_FRAME_PRIORITY_UPDATE: Int = 16;
 
 // Frame flags.
 const HTTP2_FLAG_END_STREAM: Int = 1;
@@ -142,6 +141,8 @@ const HTTP2_EVENT_CLOSED: Int = 11;
 const HTTP2_EVENT_ERROR: Int = 12;
 const HTTP2_EVENT_STREAM_ERROR: Int = 13;
 const HTTP2_EVENT_INFORMATIONAL: Int = 14;
+const HTTP2_EVENT_PUSH_PROMISE: Int = 15;
+const HTTP2_EVENT_PRIORITY_UPDATE: Int = 16;
 
 fn http2_error_name(code: Int) -> String {
     if code == HTTP2_NO_ERROR { return "NO_ERROR"; }
@@ -1661,6 +1662,90 @@ fn http2_status_code(headers: &List<Http2Header>) -> Int {
         + (status.byte_at(2) - 48);
 }
 
+// ---- RFC 9218 extensible priorities ----
+// `priority: u=1, i` -- urgency 0 (highest) .. 7, default
+// 3; `i` marks incremental delivery. Unknown parameters
+// are ignored, as RFC 9218 requires; a malformed urgency
+// leaves the default.
+struct Http2PriorityField {
+    urgency: Int,
+    incremental: Bool,
+    present: Bool
+}
+fn http2_parse_priority_field(value: &String)
+    -> Http2PriorityField {
+    var urgency = 3;
+    var incremental = false;
+    var present = false;
+    var i = 0;
+    while i < value.len() {
+        // Skip separators / whitespace.
+        while i < value.len()
+            && (value.byte_at(i) == 32
+                || value.byte_at(i) == 9
+                || value.byte_at(i) == 44) {
+            i = i + 1;
+        }
+        if i >= value.len() { break; }
+        var end = i;
+        while end < value.len()
+            && value.byte_at(end) != 44 {
+            end = end + 1;
+        }
+        let part = value.slice(i, end);
+        // Trim trailing whitespace of the part.
+        var plen = part.len();
+        while plen > 0
+            && (part.byte_at(plen - 1) == 32
+                || part.byte_at(plen - 1) == 9) {
+            plen = plen - 1;
+        }
+        let item = part.slice(0, plen);
+        if &item == &"i" {
+            incremental = true;
+            present = true;
+        } else if item.len() >= 3
+            && item.byte_at(0) == 117
+            && item.byte_at(1) == 61 {
+            let d = item.byte_at(2);
+            if item.len() == 3 && d >= 48 && d <= 55 {
+                urgency = d - 48;
+                present = true;
+            }
+        }
+        i = end;
+    }
+    return Http2PriorityField {
+        urgency: urgency, incremental: incremental,
+        present: present
+    };
+}
+fn http2_priority_field_value(urgency: Int,
+        incremental: Bool) -> String {
+    var u = urgency;
+    if u < 0 { u = 0; }
+    if u > 7 { u = 7; }
+    var out = "u=" + to_string(u);
+    if incremental { out += ", i"; }
+    return out;
+}
+// Apply a `priority` header, when present, to a stream.
+fn http2_apply_priority_header(conn: &mut Http2Conn,
+        stream_id: Int,
+        headers: &List<Http2Header>) -> Unit {
+    if !http2_headers_has(headers, &"priority") {
+        return;
+    }
+    let parsed = http2_parse_priority_field(
+        &http2_headers_get(headers, &"priority"));
+    let at = http2_conn_stream_index(conn, stream_id);
+    if at >= 0 && parsed.present {
+        conn.streams[at].urgency = parsed.urgency;
+        conn.streams[at].incremental =
+            parsed.incremental;
+    }
+}
+
 
 // ---- connection ----
 
@@ -1672,7 +1757,9 @@ struct Http2Config {
     max_header_list_size: Int,
     connection_window_size: Int,
     max_header_block_size: Int,
-    max_body_size: Int
+    max_body_size: Int,
+    enable_push: Bool,
+    timeout_ms: Int
 }
 fn http2_config() -> Http2Config {
     return Http2Config {
@@ -1683,7 +1770,9 @@ fn http2_config() -> Http2Config {
         max_header_list_size: 262144,
         connection_window_size: 1048576,
         max_header_block_size: 1048576,
-        max_body_size: 16777216
+        max_body_size: 16777216,
+        enable_push: false,
+        timeout_ms: 0
     };
 }
 fn http2_config_error(config: &Http2Config) -> String {
@@ -1716,6 +1805,9 @@ fn http2_config_error(config: &Http2Config) -> String {
     if config.max_body_size < 0 {
         return "max_body_size must be >= 0";
     }
+    if config.timeout_ms < 0 {
+        return "timeout_ms must be >= 0";
+    }
     return "";
 }
 
@@ -1738,7 +1830,11 @@ struct Http2Stream {
     reset_sent: Bool,
     priority_dependency: Int,
     priority_weight: Int,
-    priority_exclusive: Bool
+    priority_exclusive: Bool,
+    promised: Bool,
+    push_parent: Int,
+    urgency: Int,
+    incremental: Bool
 }
 fn http2_new_stream(id: Int, send_window: Int,
         recv_window: Int) -> Http2Stream {
@@ -1752,7 +1848,9 @@ fn http2_new_stream(id: Int, send_window: Int,
         no_body_recv: false, no_body_send: false,
         reset_received: false, reset_sent: false,
         priority_dependency: 0, priority_weight: 16,
-        priority_exclusive: false
+        priority_exclusive: false,
+        promised: false, push_parent: 0,
+        urgency: 3, incremental: false
     };
 }
 
@@ -1763,13 +1861,14 @@ struct Http2Event {
     data: String,
     end_stream: Bool,
     error_code: Int,
-    error: String
+    error: String,
+    parent_stream_id: Int
 }
 fn http2_event(kind: Int, stream_id: Int) -> Http2Event {
     return Http2Event {
         kind: kind, stream_id: stream_id, headers: [],
         data: "", end_stream: false, error_code: 0,
-        error: ""
+        error: "", parent_stream_id: 0
     };
 }
 struct Http2PriorityInfo {
@@ -1816,7 +1915,22 @@ struct Http2Conn {
     frag_priority_dependency: Int,
     frag_priority_weight: Int,
     frag_priority_exclusive: Bool,
-    frag_has_priority: Bool
+    frag_has_priority: Bool,
+    frag_is_push: Bool,
+    frag_promised_id: Int,
+    pending_pushes: List<Http2PushResource>,
+    priority_updates: List<Http2PriorityUpdateInfo>
+}
+struct Http2PushResource {
+    parent_path: String,
+    path: String,
+    content_type: String,
+    body: String
+}
+struct Http2PriorityUpdateInfo {
+    stream_id: Int,
+    urgency: Int,
+    incremental: Bool
 }
 fn http2_dead_tls() -> TlsClient {
     return TlsClient {
@@ -1844,7 +1958,8 @@ fn http2_dead_tls() -> TlsClient {
         session_lifetime: 0,
         session_issued: 0,
         session_server_name: "",
-        ems: false
+        ems: false,
+        session_id_bytes: []
     };
 }
 fn http2_conn_is_closed(conn: &Http2Conn) -> Bool {
@@ -2030,7 +2145,8 @@ fn http2_conn_our_settings(conn: &Http2Conn) -> String {
         // Only clients advertise ENABLE_PUSH; a server
         // simply never pushes.
         ids.push(HTTP2_SETTINGS_ENABLE_PUSH);
-        values.push(0);
+        values.push(if conn.config.enable_push { 1 }
+                    else { 0 });
     }
     ids.push(HTTP2_SETTINGS_MAX_CONCURRENT_STREAMS);
     values.push(conn.config.max_concurrent_streams);
@@ -2077,8 +2193,13 @@ fn http2_conn_start(fd: Int, use_tls: Bool,
         frag_priority_dependency: 0,
         frag_priority_weight: 16,
         frag_priority_exclusive: false,
-        frag_has_priority: false
+        frag_has_priority: false,
+        frag_is_push: false, frag_promised_id: 0,
+        pending_pushes: [], priority_updates: []
     };
+    if config.timeout_ms > 0 && fd >= 0 {
+        tcp_set_timeout(fd, config.timeout_ms);
+    }
     var flight = "";
     if is_client {
         flight += HTTP2_PREFACE;
@@ -2237,6 +2358,8 @@ fn http2_conn_open_stream(conn: &mut Http2Conn,
         i = i + 1;
     }
     conn.streams.push(stream);
+    http2_apply_priority_header(conn, stream_id, headers);
+    http2_apply_priority_update(conn, stream_id);
     if !http2_conn_send_header_block(conn, stream_id,
             headers, end_stream) {
         return Http2OpenResult {
@@ -2295,10 +2418,14 @@ fn http2_conn_send_headers(conn: &mut Http2Conn,
     let status = http2_status_code(headers);
     if kind == "response" {
         conn.streams[at].status = status;
-        if status == 204 || status == 304
-            || (status >= 100 && status < 200)
-            || &conn.streams[at].method == &"HEAD" {
-            conn.streams[at].no_body_send = true;
+        // Body rules are decided by the final response: an
+        // informational (1xx) response such as 100 Continue
+        // must not latch no_body_send, or the final
+        // response could never carry its body.
+        if status < 100 || status >= 200 {
+            conn.streams[at].no_body_send =
+                status == 204 || status == 304
+                || &conn.streams[at].method == &"HEAD";
         }
         if status >= 100 && status < 200 && end_stream {
             return "informational response must not "
@@ -2579,6 +2706,29 @@ fn http2_conn_close(conn: &mut Http2Conn) -> Unit {
                 &""));
         conn.goaway_sent = true;
     }
+    if !conn.use_tls && conn.fd >= 0 {
+        // Graceful transport close: half-close our write
+        // side and briefly drain whatever the peer still
+        // sends (WINDOW_UPDATEs, its GOAWAY) before
+        // close(). Closing with unread received data makes
+        // the kernel send RST, which discards data the
+        // peer already queued for us -- and, mirrored, a
+        // peer that closes that way can lose request data
+        // it sent but we have not read yet. The drain is
+        // bounded (64 reads, 250 ms socket timeout) so
+        // close never blocks on a silent peer.
+        tcp_shutdown(conn.fd, 1);
+        tcp_set_timeout(conn.fd, 250);
+        var drained = 0;
+        while drained < 64 {
+            let chunk = tcp_recv(conn.fd);
+            if chunk.len() == 0 {
+                drained = 64;
+            } else {
+                drained = drained + 1;
+            }
+        }
+    }
     http2_conn_close_transport(conn);
 }
 // Immediate close without GOAWAY.
@@ -2705,6 +2855,9 @@ fn http2_conn_process_header_block(conn: &mut Http2Conn,
         conn.streams[at].recv_headers = true;
         conn.streams[at].method =
             http2_headers_get(&headers, &":method");
+        http2_apply_priority_header(conn, stream_id,
+            &headers);
+        http2_apply_priority_update(conn, stream_id);
         conn.streams[at].content_length = content_length;
         if end_stream {
             conn.streams[at].state =
@@ -3133,6 +3286,16 @@ fn http2_conn_pump(conn: &mut Http2Conn) -> Bool {
     while !frame.complete {
         let chunk = http2_conn_recv_raw(conn);
         if chunk.len() == 0 {
+            if conn.config.timeout_ms > 0
+                && (net_last_error() == 110
+                    || net_last_error() == 11) {
+                return http2_conn_fail(conn,
+                    HTTP2_SETTINGS_TIMEOUT,
+                    &("timed out waiting for peer "
+                    + "(timeout_ms="
+                    + to_string(conn.config.timeout_ms)
+                    + ")"));
+            }
             if conn.buffer.len() > 0 {
                 return http2_conn_fail(conn,
                     HTTP2_PROTOCOL_ERROR,
@@ -3411,10 +3574,69 @@ fn http2_conn_pump(conn: &mut Http2Conn) -> Bool {
             }
         }
     } else if frame.frame_type
+            == HTTP2_FRAME_PRIORITY_UPDATE {
+        if frame.stream_id != 0 {
+            alive = http2_conn_fail(conn,
+                HTTP2_PROTOCOL_ERROR,
+                &"PRIORITY_UPDATE on a stream");
+        } else if frame.payload.len() < 4 {
+            alive = http2_conn_fail(conn,
+                HTTP2_FRAME_SIZE_ERROR,
+                &"truncated PRIORITY_UPDATE");
+        } else {
+            let target = http2_read_u32(&frame.payload, 0)
+                & HTTP2_MAX_WINDOW;
+            let field = frame.payload.slice(4,
+                frame.payload.len());
+            if target == 0 {
+                alive = http2_conn_fail(conn,
+                    HTTP2_PROTOCOL_ERROR,
+                    &"PRIORITY_UPDATE for stream 0");
+            } else {
+                let parsed =
+                    http2_parse_priority_field(&field);
+                http2_record_priority_update(conn, target,
+                    parsed.urgency, parsed.incremental);
+                var event = http2_event(
+                    HTTP2_EVENT_PRIORITY_UPDATE, target);
+                event.data = field.slice(0, field.len());
+                http2_conn_queue_event(conn, event);
+            }
+        }
+    } else if frame.frame_type
             == HTTP2_FRAME_PUSH_PROMISE {
-        alive = http2_conn_fail(conn, HTTP2_PROTOCOL_ERROR,
-            &("PUSH_PROMISE received but server push is "
-            + "disabled"));
+        if frame.stream_id == 0 {
+            alive = http2_conn_fail(conn,
+                HTTP2_PROTOCOL_ERROR,
+                &"PUSH_PROMISE on stream 0");
+        } else {
+            let parsed = http2_parse_push_promise(
+                &frame.payload, frame.flags);
+            if !parsed.ok {
+                alive = http2_conn_fail(conn,
+                    HTTP2_FRAME_SIZE_ERROR, &parsed.error);
+            } else if (frame.flags
+                    & HTTP2_FLAG_END_HEADERS) != 0 {
+                alive = http2_conn_process_push_promise(
+                    conn, frame.stream_id,
+                    parsed.promised_stream_id,
+                    &parsed.fragment);
+            } else if parsed.fragment.len()
+                    > conn.config.max_header_block_size {
+                alive = http2_conn_fail(conn,
+                    HTTP2_ENHANCE_YOUR_CALM,
+                    &"header block too large");
+            } else {
+                conn.frag_stream = frame.stream_id;
+                conn.frag_is_push = true;
+                conn.frag_promised_id =
+                    parsed.promised_stream_id;
+                conn.frag_data = http2_clone_string(
+                    &parsed.fragment);
+                conn.frag_end_stream = false;
+                conn.frag_has_priority = false;
+            }
+        }
     } else if frame.frame_type == HTTP2_FRAME_HEADERS {
         if frame.stream_id == 0 {
             alive = http2_conn_fail(conn,
@@ -3521,11 +3743,24 @@ fn http2_conn_pump(conn: &mut Http2Conn) -> Bool {
                 let weight = conn.frag_priority_weight;
                 let exclusive =
                     conn.frag_priority_exclusive;
+                let was_push = conn.frag_is_push;
+                let promised_id = conn.frag_promised_id;
                 conn.frag_stream = 0 - 1;
                 conn.frag_data = "";
-                alive = http2_conn_process_header_block(
-                    conn, stream_id, &block, end_stream,
-                    has_priority, dep, weight, exclusive);
+                conn.frag_is_push = false;
+                conn.frag_promised_id = 0;
+                if was_push {
+                    alive =
+                        http2_conn_process_push_promise(
+                            conn, stream_id, promised_id,
+                            &block);
+                } else {
+                    alive =
+                        http2_conn_process_header_block(
+                            conn, stream_id, &block,
+                            end_stream, has_priority, dep,
+                            weight, exclusive);
+                }
             }
         }
     } else if frame.frame_type == HTTP2_FRAME_DATA {
@@ -4065,6 +4300,41 @@ fn http2_serve_send_response(conn: &mut Http2Conn,
         headers.push(http2_header(&"content-length",
             &to_string(body.len())));
     }
+    // Promised resources go out before the parent
+    // response completes; a client that disabled push is
+    // silently skipped (RFC 9113 section 8.4).
+    if conn.peer_enable_push
+        && conn.pending_pushes.len() > 0 {
+        var pi = 0;
+        while pi < conn.pending_pushes.len() {
+            if &conn.pending_pushes[pi].parent_path
+                    == &request.path {
+                let authority =
+                    if request.authority.len() > 0 {
+                        http2_clone_string(
+                            &request.authority)
+                    } else {
+                        http2_headers_get(
+                            &request.headers, &"host")
+                    };
+                let push_path = http2_clone_string(
+                    &conn.pending_pushes[pi].path);
+                let push_type = http2_clone_string(
+                    &conn.pending_pushes[pi].content_type);
+                let push_body = http2_clone_string(
+                    &conn.pending_pushes[pi].body);
+                let push_failure =
+                    http2_conn_push_resource(conn,
+                        request.stream_id, &push_path,
+                        &authority, &push_type,
+                        &push_body);
+                if push_failure.len() > 0 {
+                    return push_failure;
+                }
+            }
+            pi = pi + 1;
+        }
+    }
     let send_body = !no_body && body.len() > 0;
     let has_trailers = response.trailers.len() > 0;
     let failure = http2_conn_send_headers(conn,
@@ -4121,7 +4391,46 @@ fn http2_serve_connection_inner(conn: &mut Http2Conn,
                 body_parts: [], body_total: 0,
                 trailers: []
             };
-            if event.end_stream {
+            let declared_length = http2_content_length(
+                &event.headers);
+            if !event.end_stream
+                && conn.config.max_body_size > 0
+                && declared_length
+                    > conn.config.max_body_size {
+                // Refuse from the headers alone: reading a
+                // body already known to be over the cap
+                // would waste the connection (and, for a
+                // registry, minutes of TLS work) only to
+                // answer 413 at the end. Answer now and
+                // reset the stream so the client stops
+                // sending; DATA already in flight on the
+                // closed stream is drained by the frame
+                // layer against the connection window.
+                let refused = Http2Request {
+                    stream_id: event.stream_id,
+                    method: http2_headers_get(
+                        &event.headers, &":method"),
+                    scheme: http2_headers_get(
+                        &event.headers, &":scheme"),
+                    path: http2_headers_get(
+                        &event.headers, &":path"),
+                    authority: http2_headers_get(
+                        &event.headers, &":authority"),
+                    headers: http2_clone_headers(
+                        &event.headers),
+                    body: "",
+                    trailers: []
+                };
+                let failure = http2_serve_send_response(
+                    conn, &refused,
+                    &http2_text_response(413,
+                        &"request body too large\n"));
+                if failure.len() > 0 {
+                    return failure;
+                }
+                http2_conn_reset(conn, event.stream_id,
+                    HTTP2_CANCEL);
+            } else if event.end_stream {
                 let request = Http2Request {
                     stream_id: assembly.stream_id,
                     method: http2_headers_get(
@@ -4145,6 +4454,37 @@ fn http2_serve_connection_inner(conn: &mut Http2Conn,
                     return failure;
                 }
             } else {
+                // Expect: 100-continue (curl/nghttp2 sends
+                // it for larger bodies and waits): answer
+                // the informational response now, or the
+                // client never sends the body and the
+                // request deadlocks until a timeout.
+                let expect = http2_headers_get(
+                    &event.headers, &"expect");
+                if expect.len() > 0 {
+                    var lowered = "";
+                    var ei = 0;
+                    while ei < expect.len() {
+                        var eb = expect.byte_at(ei);
+                        if eb >= 65 && eb <= 90 {
+                            eb = eb + 32;
+                        }
+                        lowered = lowered + byte_string(eb);
+                        ei = ei + 1;
+                    }
+                    if &lowered == &"100-continue" {
+                        var informational: List<Http2Header> = [];
+                        informational.push(http2_header(
+                            &":status", &"100"));
+                        let info_failure =
+                            http2_conn_send_headers(conn,
+                                event.stream_id,
+                                &informational, false);
+                        if info_failure.len() > 0 {
+                            return info_failure;
+                        }
+                    }
+                }
                 assemblies.push(assembly);
             }
         } else if event.kind == HTTP2_EVENT_DATA
@@ -4365,3 +4705,1164 @@ fn http2_serve_tls(port: Int, cert_chain_pem: &String,
     return "";
 }
 
+
+// ---- closure stage 5: push, priorities, upgrade ----
+
+fn http2_record_priority_update(conn: &mut Http2Conn,
+        stream_id: Int, urgency: Int,
+        incremental: Bool) -> Unit {
+    var found = false;
+    var i = 0;
+    while i < conn.priority_updates.len() {
+        if conn.priority_updates[i].stream_id
+                == stream_id {
+            conn.priority_updates[i].urgency = urgency;
+            conn.priority_updates[i].incremental =
+                incremental;
+            found = true;
+        }
+        i = i + 1;
+    }
+    if !found {
+        if conn.priority_updates.len() >= 1024 {
+            conn.priority_updates.remove(0);
+        }
+        conn.priority_updates.push(
+            Http2PriorityUpdateInfo {
+                stream_id: stream_id, urgency: urgency,
+                incremental: incremental
+            });
+    }
+    let at = http2_conn_stream_index(conn, stream_id);
+    if at >= 0 {
+        conn.streams[at].urgency = urgency;
+        conn.streams[at].incremental = incremental;
+    }
+}
+fn http2_apply_priority_update(conn: &mut Http2Conn,
+        stream_id: Int) -> Unit {
+    var i = 0;
+    while i < conn.priority_updates.len() {
+        if conn.priority_updates[i].stream_id
+                == stream_id {
+            let at = http2_conn_stream_index(conn,
+                stream_id);
+            if at >= 0 {
+                conn.streams[at].urgency =
+                    conn.priority_updates[i].urgency;
+                conn.streams[at].incremental =
+                    conn.priority_updates[i].incremental;
+            }
+        }
+        i = i + 1;
+    }
+}
+// RFC 9218 PRIORITY_UPDATE for a stream (idle allowed).
+fn http2_conn_send_priority_update(conn: &mut Http2Conn,
+        stream_id: Int, urgency: Int,
+        incremental: Bool) -> String {
+    if conn.closed {
+        return "connection closed: " + conn.error;
+    }
+    if stream_id <= 0 {
+        return "PRIORITY_UPDATE needs a stream id";
+    }
+    let payload = http2_u32be(stream_id)
+        + http2_priority_field_value(urgency,
+            incremental);
+    if !http2_conn_send_frame(conn,
+            HTTP2_FRAME_PRIORITY_UPDATE, 0, 0, &payload) {
+        return http2_clone_string(&conn.error);
+    }
+    http2_record_priority_update(conn, stream_id,
+        urgency, incremental);
+    return "";
+}
+fn http2_stream_urgency(conn: &Http2Conn,
+        stream_id: Int) -> Int {
+    let at = http2_conn_stream_index(conn, stream_id);
+    if at < 0 { return 3; }
+    return conn.streams[at].urgency;
+}
+// Stream ids in scheduling order: urgency ascending,
+// then PRIORITY weight descending, then id ascending.
+fn http2_schedule_order(conn: &Http2Conn,
+        stream_ids: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < stream_ids.len() {
+        out.push(stream_ids[i]);
+        i = i + 1;
+    }
+    var a = 1;
+    while a < out.len() {
+        let key = out[a];
+        var b = a - 1;
+        while b >= 0
+            && http2_schedule_before(conn, key, out[b]) {
+            out[b + 1] = out[b];
+            b = b - 1;
+        }
+        out[b + 1] = key;
+        a = a + 1;
+    }
+    return out;
+}
+fn http2_schedule_before(conn: &Http2Conn, x: Int,
+        y: Int) -> Bool {
+    let ux = http2_stream_urgency(conn, x);
+    let uy = http2_stream_urgency(conn, y);
+    if ux != uy { return ux < uy; }
+    let ax = http2_conn_stream_index(conn, x);
+    let ay = http2_conn_stream_index(conn, y);
+    let wx = if ax >= 0 {
+        conn.streams[ax].priority_weight
+    } else { 16 };
+    let wy = if ay >= 0 {
+        conn.streams[ay].priority_weight
+    } else { 16 };
+    if wx != wy { return wx > wy; }
+    return x < y;
+}
+struct Http2DataChunk {
+    stream_id: Int,
+    data: String,
+    end_stream: Bool
+}
+// Send DATA for several streams honouring RFC 9218
+// urgency: lower urgency first; within one urgency,
+// non-incremental chunks go in order, then incremental
+// chunks interleave in frame-sized slices. Returns ""
+// or the first error.
+fn http2_conn_send_data_prioritized(conn: &mut Http2Conn,
+        chunks: &List<Http2DataChunk>) -> String {
+    var offsets: List<Int> = [];
+    var i = 0;
+    while i < chunks.len() {
+        offsets.push(0);
+        i = i + 1;
+    }
+    loop {
+        // Lowest urgency with work remaining.
+        var best = 8;
+        var any = false;
+        i = 0;
+        while i < chunks.len() {
+            if offsets[i] < chunks[i].data.len()
+                || (chunks[i].data.len() == 0
+                    && offsets[i] == 0) {
+                any = true;
+                let u = http2_stream_urgency(conn,
+                    chunks[i].stream_id);
+                if u < best { best = u; }
+            }
+            i = i + 1;
+        }
+        if !any { return ""; }
+        // Non-incremental chunks at this urgency, in
+        // order, each in full.
+        var progressed = false;
+        i = 0;
+        while i < chunks.len() {
+            let at = http2_conn_stream_index(conn,
+                chunks[i].stream_id);
+            let incremental = at >= 0
+                && conn.streams[at].incremental;
+            if http2_stream_urgency(conn,
+                    chunks[i].stream_id) == best
+                && !incremental
+                && (offsets[i] < chunks[i].data.len()
+                    || (chunks[i].data.len() == 0
+                        && offsets[i] == 0)) {
+                let failure = http2_conn_send_data(conn,
+                    chunks[i].stream_id,
+                    &chunks[i].data.slice(offsets[i],
+                        chunks[i].data.len()),
+                    chunks[i].end_stream);
+                if failure.len() > 0 { return failure; }
+                offsets[i] = chunks[i].data.len();
+                if chunks[i].data.len() == 0 {
+                    offsets[i] = 1;
+                }
+                progressed = true;
+            }
+            i = i + 1;
+        }
+        if progressed { continue; }
+        // Incremental round-robin, one slice each.
+        i = 0;
+        while i < chunks.len() {
+            if http2_stream_urgency(conn,
+                    chunks[i].stream_id) == best
+                && offsets[i] < chunks[i].data.len() {
+                var take = chunks[i].data.len()
+                    - offsets[i];
+                if take > 16384 { take = 16384; }
+                let last = offsets[i] + take
+                    >= chunks[i].data.len();
+                let failure = http2_conn_send_data(conn,
+                    chunks[i].stream_id,
+                    &chunks[i].data.slice(offsets[i],
+                        offsets[i] + take),
+                    last && chunks[i].end_stream);
+                if failure.len() > 0 { return failure; }
+                offsets[i] = offsets[i] + take;
+            }
+            i = i + 1;
+        }
+    }
+    return "";
+}
+
+// Process a complete PUSH_PROMISE header block (client).
+fn http2_conn_process_push_promise(conn: &mut Http2Conn,
+        parent_id: Int, promised_id: Int,
+        block: &String) -> Bool {
+    let decoded = http2_hpack_decode(&mut conn.decoder,
+        block);
+    if !decoded.ok {
+        return http2_conn_fail(conn,
+            HTTP2_COMPRESSION_ERROR,
+            &("HPACK decoding failed: " + decoded.error));
+    }
+    let headers = http2_clone_headers(&decoded.headers);
+    if !conn.is_client || !conn.config.enable_push {
+        return http2_conn_fail(conn, HTTP2_PROTOCOL_ERROR,
+            &("PUSH_PROMISE received but server push is "
+            + "disabled"));
+    }
+    let parent_at = http2_conn_stream_index(conn,
+        parent_id);
+    if parent_at < 0
+        || (conn.streams[parent_at].state
+                != HTTP2_STATE_OPEN
+            && conn.streams[parent_at].state
+                != HTTP2_STATE_HALF_CLOSED_LOCAL) {
+        return http2_conn_fail(conn, HTTP2_PROTOCOL_ERROR,
+            &"PUSH_PROMISE on a stream that is not open");
+    }
+    if promised_id % 2 == 1 || promised_id <= 0
+        || promised_id <= conn.last_peer_stream_id
+        || http2_conn_stream_index(conn, promised_id)
+            >= 0 {
+        return http2_conn_fail(conn, HTTP2_PROTOCOL_ERROR,
+            &("PUSH_PROMISE promised id is not a fresh "
+            + "even stream id"));
+    }
+    conn.last_peer_stream_id = promised_id;
+    var stream = http2_new_stream(promised_id,
+        conn.peer_initial_window,
+        conn.config.initial_window_size);
+    stream.state = HTTP2_STATE_OPEN;
+    stream.promised = true;
+    stream.push_parent = parent_id;
+    stream.sent_headers = true;
+    stream.method = http2_headers_get(&headers,
+        &":method");
+    conn.streams.push(stream);
+    http2_apply_priority_header(conn, promised_id,
+        &headers);
+    let problem = http2_validate_headers(&headers,
+        &"request");
+    if problem.len() > 0
+        || &http2_headers_get(&headers, &":method")
+            != &"GET" {
+        http2_conn_reset_stream(conn, promised_id,
+            HTTP2_PROTOCOL_ERROR,
+            &"malformed promised request", true);
+        return true;
+    }
+    if http2_conn_active_streams(conn, true)
+            > conn.config.max_concurrent_streams {
+        http2_conn_reset_stream(conn, promised_id,
+            HTTP2_REFUSED_STREAM,
+            &"SETTINGS_MAX_CONCURRENT_STREAMS exceeded",
+            true);
+        return true;
+    }
+    var event = http2_event(HTTP2_EVENT_PUSH_PROMISE,
+        promised_id);
+    event.headers = http2_clone_headers(&headers);
+    event.parent_stream_id = parent_id;
+    http2_conn_queue_event(conn, event);
+    return true;
+}
+// Promise a pushed resource (server). The promised
+// stream then takes response headers/DATA through
+// http2_conn_send_headers / http2_conn_send_data.
+fn http2_conn_send_push_promise(conn: &mut Http2Conn,
+        parent_id: Int, headers: &List<Http2Header>)
+    -> Http2OpenResult {
+    if conn.closed {
+        return Http2OpenResult {
+            ok: false, stream_id: 0,
+            error: "connection closed: " + conn.error
+        };
+    }
+    if conn.is_client {
+        return Http2OpenResult {
+            ok: false, stream_id: 0,
+            error: "clients do not push"
+        };
+    }
+    if !conn.peer_enable_push {
+        return Http2OpenResult {
+            ok: false, stream_id: 0,
+            error: "peer disabled server push "
+                + "(SETTINGS_ENABLE_PUSH=0)"
+        };
+    }
+    let parent_at = http2_conn_stream_index(conn,
+        parent_id);
+    if parent_at < 0
+        || (conn.streams[parent_at].state
+                != HTTP2_STATE_OPEN
+            && conn.streams[parent_at].state
+                != HTTP2_STATE_HALF_CLOSED_REMOTE) {
+        return Http2OpenResult {
+            ok: false, stream_id: 0,
+            error: "parent stream is not open"
+        };
+    }
+    let problem = http2_validate_headers(headers,
+        &"request");
+    if problem.len() > 0 {
+        return Http2OpenResult {
+            ok: false, stream_id: 0, error: problem
+        };
+    }
+    if &http2_headers_get(headers, &":method")
+            != &"GET" {
+        return Http2OpenResult {
+            ok: false, stream_id: 0,
+            error: "promised request must be GET"
+        };
+    }
+    if conn.peer_max_concurrent >= 0
+        && http2_conn_active_streams(conn, false)
+            >= conn.peer_max_concurrent {
+        return Http2OpenResult {
+            ok: false, stream_id: 0,
+            error: "peer SETTINGS_MAX_CONCURRENT_STREAMS "
+                + "reached"
+        };
+    }
+    while http2_conn_stream_index(conn,
+            conn.next_stream_id) >= 0 {
+        conn.next_stream_id = conn.next_stream_id + 2;
+    }
+    if conn.next_stream_id > HTTP2_MAX_WINDOW {
+        return Http2OpenResult {
+            ok: false, stream_id: 0,
+            error: "stream ids exhausted"
+        };
+    }
+    let promised_id = conn.next_stream_id;
+    conn.next_stream_id = conn.next_stream_id + 2;
+    var stream = http2_new_stream(promised_id,
+        conn.peer_initial_window,
+        conn.config.initial_window_size);
+    stream.state = HTTP2_STATE_HALF_CLOSED_REMOTE;
+    stream.promised = true;
+    stream.push_parent = parent_id;
+    stream.method = "GET";
+    conn.streams.push(stream);
+    http2_apply_priority_header(conn, promised_id,
+        headers);
+    // PUSH_PROMISE payload: promised id + header block,
+    // fragmented with CONTINUATION at the peer frame size.
+    let block = http2_hpack_encode(&mut conn.encoder,
+        headers);
+    var at = 0;
+    var first = true;
+    loop {
+        var capacity = conn.peer_max_frame;
+        if first { capacity = capacity - 4; }
+        var take = capacity;
+        if at + take > block.len() {
+            take = block.len() - at;
+        }
+        let last = at + take >= block.len();
+        var flags = 0;
+        if last { flags = HTTP2_FLAG_END_HEADERS; }
+        let sent_ok = if first {
+            http2_conn_send_frame(conn,
+                HTTP2_FRAME_PUSH_PROMISE, flags, parent_id,
+                &http2_push_promise_payload(promised_id,
+                    &block.slice(at, at + take)))
+        } else {
+            http2_conn_send_frame(conn,
+                HTTP2_FRAME_CONTINUATION, flags, parent_id,
+                &block.slice(at, at + take))
+        };
+        if !sent_ok {
+            return Http2OpenResult {
+                ok: false, stream_id: promised_id,
+                error: http2_clone_string(&conn.error)
+            };
+        }
+        at = at + take;
+        first = false;
+        if last {
+            return Http2OpenResult {
+                ok: true, stream_id: promised_id,
+                error: ""
+            };
+        }
+    }
+    return Http2OpenResult {
+        ok: false, stream_id: 0, error: "unreachable"
+    };
+}
+// Promise + answer one pushed resource in one call.
+fn http2_conn_push_resource(conn: &mut Http2Conn,
+        parent_id: Int, path: &String,
+        authority: &String, content_type: &String,
+        body: &String) -> String {
+    var request_headers: List<Http2Header> = [];
+    request_headers.push(http2_header(&":method",
+        &"GET"));
+    request_headers.push(http2_header(&":scheme",
+        &"https"));
+    request_headers.push(http2_header(&":path", path));
+    if authority.len() > 0 {
+        request_headers.push(http2_header(
+            &":authority", authority));
+    }
+    let promised = http2_conn_send_push_promise(conn,
+        parent_id, &request_headers);
+    if !promised.ok {
+        return http2_clone_string(&promised.error);
+    }
+    var response_headers: List<Http2Header> = [];
+    response_headers.push(http2_header(&":status",
+        &"200"));
+    if content_type.len() > 0 {
+        response_headers.push(http2_header(
+            &"content-type", content_type));
+    }
+    response_headers.push(http2_header(
+        &"content-length", &to_string(body.len())));
+    let failure = http2_conn_send_headers(conn,
+        promised.stream_id, &response_headers,
+        body.len() == 0);
+    if failure.len() > 0 { return failure; }
+    if body.len() > 0 {
+        return http2_conn_send_data(conn,
+            promised.stream_id, body, true);
+    }
+    return "";
+}
+// Serve one connection, promising `pushes` whose
+// parent_path matches each request path.
+fn http2_serve_connection_with_pushes(
+        conn: &mut Http2Conn,
+        handler: fn(Http2Request) -> Http2ServerResponse,
+        pushes: &List<Http2PushResource>) -> String {
+    var copied: List<Http2PushResource> = [];
+    var i = 0;
+    while i < pushes.len() {
+        copied.push(Http2PushResource {
+            parent_path: http2_clone_string(
+                &pushes[i].parent_path),
+            path: http2_clone_string(&pushes[i].path),
+            content_type: http2_clone_string(
+                &pushes[i].content_type),
+            body: http2_clone_string(&pushes[i].body)
+        });
+        i = i + 1;
+    }
+    conn.pending_pushes = copied;
+    return http2_serve_connection(conn, handler);
+}
+// Extended CONNECT (RFC 8441): open a tunnel stream for
+// `protocol` (e.g. "websocket"). DATA then flows both
+// ways through the connection layer.
+fn http2_conn_open_extended_connect(conn: &mut Http2Conn,
+        protocol: &String, scheme: &String,
+        path: &String, authority: &String,
+        headers: &List<Http2Header>) -> Http2OpenResult {
+    if protocol.len() == 0
+        || !http2_valid_field_value(protocol) {
+        return Http2OpenResult {
+            ok: false, stream_id: 0,
+            error: "extended CONNECT needs a protocol"
+        };
+    }
+    var all: List<Http2Header> = [];
+    all.push(http2_header(&":method", &"CONNECT"));
+    all.push(http2_header(&":protocol", protocol));
+    all.push(http2_header(&":scheme", scheme));
+    all.push(http2_header(&":path", path));
+    if authority.len() > 0 {
+        all.push(http2_header(&":authority", authority));
+    }
+    var i = 0;
+    while i < headers.len() {
+        all.push(http2_clone_header(&headers[i]));
+        i = i + 1;
+    }
+    return http2_conn_open_stream(conn, &all, false);
+}
+
+// ---- Alt-Svc (RFC 7838) + coalescing decision ----
+struct Http2AltSvc {
+    ok: Bool,
+    protocol: String,
+    host: String,
+    port: Int,
+    max_age: Int,
+    persist: Bool,
+    error: String
+}
+fn http2_lower_ascii(s: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        var b = s.byte_at(i);
+        if b >= 65 && b <= 90 { b = b + 32; }
+        out += byte_string(b);
+        i = i + 1;
+    }
+    return out;
+}
+fn http2_trim(s: &String) -> String {
+    var lo = 0;
+    var hi = s.len();
+    while lo < hi
+        && (s.byte_at(lo) == 32 || s.byte_at(lo) == 9) {
+        lo = lo + 1;
+    }
+    while hi > lo
+        && (s.byte_at(hi - 1) == 32
+            || s.byte_at(hi - 1) == 9) {
+        hi = hi - 1;
+    }
+    return s.slice(lo, hi);
+}
+fn http2_parse_alt_svc(value: &String) -> Http2AltSvc {
+    // Entries are comma-separated; find the first h2/h2c.
+    var start = 0;
+    loop {
+        var end = start;
+        var quoted = false;
+        while end < value.len() {
+            let b = value.byte_at(end);
+            if b == 34 { quoted = !quoted; }
+            if b == 44 && !quoted { break; }
+            end = end + 1;
+        }
+        let entry = http2_trim(&value.slice(start, end));
+        let parsed = http2_parse_alt_svc_entry(&entry);
+        if parsed.ok
+            && (&parsed.protocol == &"h2"
+                || &parsed.protocol == &"h2c") {
+            return parsed;
+        }
+        if end >= value.len() { break; }
+        start = end + 1;
+    }
+    return Http2AltSvc {
+        ok: false, protocol: "", host: "", port: 0,
+        max_age: 86400, persist: false,
+        error: "no h2 Alt-Svc entry"
+    };
+}
+fn http2_alt_svc_bad() -> Http2AltSvc {
+    return Http2AltSvc {
+        ok: false, protocol: "", host: "", port: 0,
+        max_age: 86400, persist: false,
+        error: "malformed Alt-Svc entry"
+    };
+}
+fn http2_parse_alt_svc_entry(entry: &String)
+    -> Http2AltSvc {
+
+    var eq = 0 - 1;
+    var i = 0;
+    while i < entry.len() && eq < 0 {
+        if entry.byte_at(i) == 61 { eq = i; }
+        i = i + 1;
+    }
+    if eq <= 0 { return http2_alt_svc_bad(); }
+    let protocol = http2_lower_ascii(&http2_trim(
+        &entry.slice(0, eq)));
+    var rest = http2_trim(&entry.slice(eq + 1,
+        entry.len()));
+    if rest.len() < 2 || rest.byte_at(0) != 34 {
+        return http2_alt_svc_bad();
+    }
+    var close = 1;
+    while close < rest.len()
+        && rest.byte_at(close) != 34 {
+        close = close + 1;
+    }
+    if close >= rest.len() { return http2_alt_svc_bad(); }
+    let authority = rest.slice(1, close);
+    let params = rest.slice(close + 1, rest.len());
+    // authority is host:port or :port (same host).
+    var colon = 0 - 1;
+    i = authority.len() - 1;
+    while i >= 0 && colon < 0 {
+        if authority.byte_at(i) == 58 { colon = i; }
+        i = i - 1;
+    }
+    if colon < 0 { return http2_alt_svc_bad(); }
+    let host = authority.slice(0, colon);
+    let port_text = authority.slice(colon + 1,
+        authority.len());
+    if port_text.len() == 0 { return http2_alt_svc_bad(); }
+    var port = 0;
+    i = 0;
+    while i < port_text.len() {
+        let b = port_text.byte_at(i);
+        if b < 48 || b > 57 { return http2_alt_svc_bad(); }
+        port = port * 10 + (b - 48);
+        if port > 65535 { return http2_alt_svc_bad(); }
+        i = i + 1;
+    }
+    if port == 0 { return http2_alt_svc_bad(); }
+    var max_age = 86400;
+    var persist = false;
+    // Parameters: ; ma=SECONDS ; persist=1
+    var at = 0;
+    while at < params.len() {
+        var seg_end = at;
+        while seg_end < params.len()
+            && params.byte_at(seg_end) != 59 {
+            seg_end = seg_end + 1;
+        }
+        let segment = http2_trim(&params.slice(at,
+            seg_end));
+        if segment.len() > 3
+            && &segment.slice(0, 3) == &"ma=" {
+            var value = 0;
+            var valid = true;
+            var j = 3;
+            while j < segment.len() {
+                let b = segment.byte_at(j);
+                if b < 48 || b > 57 { valid = false; }
+                if valid {
+                    value = value * 10 + (b - 48);
+                }
+                j = j + 1;
+            }
+            if valid { max_age = value; }
+        } else if &segment == &"persist=1" {
+            persist = true;
+        }
+        at = seg_end + 1;
+    }
+    return Http2AltSvc {
+        ok: true, protocol: protocol, host: host,
+        port: port, max_age: max_age, persist: persist,
+        error: ""
+    };
+}
+// Certificate SAN match: exact, or one-label wildcard.
+fn http2_san_matches(host: &String, san: &String)
+    -> Bool {
+    let h = http2_lower_ascii(host);
+    let pattern = http2_lower_ascii(san);
+    if &h == &pattern { return true; }
+    if pattern.len() > 2
+        && pattern.byte_at(0) == 42
+        && pattern.byte_at(1) == 46 {
+        let suffix = pattern.slice(1, pattern.len());
+        if h.len() > suffix.len()
+            && &h.slice(h.len() - suffix.len(),
+                h.len()) == &suffix {
+            let label = h.slice(0,
+                h.len() - suffix.len());
+            var i = 0;
+            while i < label.len() {
+                if label.byte_at(i) == 46 {
+                    return false;
+                }
+                i = i + 1;
+            }
+            return label.len() > 0;
+        }
+    }
+    return false;
+}
+// May an existing connection to conn_host:conn_port be
+// reused for origin_host:origin_port? Requires the same
+// IP (caller-checked), a certificate valid for the
+// origin, and either the same port or an Alt-Svc
+// advertisement covering the origin.
+fn http2_can_coalesce(origin_host: &String,
+        origin_port: Int, conn_host: &String,
+        conn_port: Int, sans: &List<String>,
+        same_ip: Bool, alt_svc_advertised: Bool)
+    -> Bool {
+    if !same_ip { return false; }
+    if origin_port != conn_port && !alt_svc_advertised {
+        return false;
+    }
+    var i = 0;
+    while i < sans.len() {
+        if http2_san_matches(origin_host, &sans[i]) {
+            return true;
+        }
+        i = i + 1;
+    }
+    // Same host needs no SAN list when the connection
+    // was already authenticated for it.
+    return &http2_lower_ascii(origin_host)
+        == &http2_lower_ascii(conn_host)
+        && origin_port == conn_port;
+}
+
+// ---- HTTP/1.1 Upgrade to h2c (RFC 9113 section 3.2) ----
+fn http2_base64url_encode(data: &String) -> String {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        + "abcdefghijklmnopqrstuvwxyz0123456789-_";
+    var out = "";
+    var i = 0;
+    while i < data.len() {
+        let b0 = data.byte_at(i);
+        let b1 = if i + 1 < data.len() {
+            data.byte_at(i + 1)
+        } else { 0 };
+        let b2 = if i + 2 < data.len() {
+            data.byte_at(i + 2)
+        } else { 0 };
+        out += alphabet.slice(b0 >> 2, (b0 >> 2) + 1);
+        let v1 = ((b0 & 3) << 4) | (b1 >> 4);
+        out += alphabet.slice(v1, v1 + 1);
+        if i + 1 < data.len() {
+            let v2 = ((b1 & 15) << 2) | (b2 >> 6);
+            out += alphabet.slice(v2, v2 + 1);
+        }
+        if i + 2 < data.len() {
+            let v3 = b2 & 63;
+            out += alphabet.slice(v3, v3 + 1);
+        }
+        i = i + 3;
+    }
+    return out;
+}
+fn http2_base64url_decode(data: &String)
+    -> Result<String, String> {
+    var out = "";
+    var acc = 0;
+    var bits = 0;
+    var i = 0;
+    while i < data.len() {
+        let b = data.byte_at(i);
+        if b == 61 { break; }
+        var v = 0 - 1;
+        if b >= 65 && b <= 90 { v = b - 65; }
+        if b >= 97 && b <= 122 { v = b - 97 + 26; }
+        if b >= 48 && b <= 57 { v = b - 48 + 52; }
+        if b == 45 { v = 62; }
+        if b == 95 { v = 63; }
+        if v < 0 {
+            return Result::Err(
+                "invalid base64url in HTTP2-Settings");
+        }
+        acc = (acc << 6) | v;
+        bits = bits + 6;
+        if bits >= 8 {
+            bits = bits - 8;
+            out += byte_string((acc >> bits) & 255);
+        }
+        i = i + 1;
+    }
+    return Result::Ok(out);
+}
+fn http2_settings_payload_for(is_client: Bool,
+        config: &Http2Config) -> String {
+    var ids: List<Int> = [];
+    var values: List<Int> = [];
+    ids.push(HTTP2_SETTINGS_HEADER_TABLE_SIZE);
+    values.push(config.header_table_size);
+    if is_client {
+        ids.push(HTTP2_SETTINGS_ENABLE_PUSH);
+        values.push(if config.enable_push { 1 }
+                    else { 0 });
+    }
+    ids.push(HTTP2_SETTINGS_MAX_CONCURRENT_STREAMS);
+    values.push(config.max_concurrent_streams);
+    ids.push(HTTP2_SETTINGS_INITIAL_WINDOW_SIZE);
+    values.push(config.initial_window_size);
+    ids.push(HTTP2_SETTINGS_MAX_FRAME_SIZE);
+    values.push(config.max_frame_size);
+    ids.push(HTTP2_SETTINGS_MAX_HEADER_LIST_SIZE);
+    values.push(config.max_header_list_size);
+    return http2_settings_payload(&ids, &values);
+}
+struct Http2Http1Head {
+    ok: Bool,
+    first_line: String,
+    names: List<String>,
+    values: List<String>,
+    leftover: String,
+    error: String
+}
+fn http2_find_head_end(data: &String) -> Int {
+    var i = 0;
+    while i + 3 < data.len() {
+        if data.byte_at(i) == 13
+            && data.byte_at(i + 1) == 10
+            && data.byte_at(i + 2) == 13
+            && data.byte_at(i + 3) == 10 {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn http2_parse_http1_head(data: &String)
+    -> Http2Http1Head {
+    let head_end = http2_find_head_end(data);
+    if head_end < 0 {
+        return Http2Http1Head {
+            ok: false, first_line: "", names: [],
+            values: [], leftover: "",
+            error: "incomplete HTTP/1.1 head"
+        };
+    }
+    let head = data.slice(0, head_end);
+    let leftover = data.slice(head_end + 4, data.len());
+    var lines: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i + 1 < head.len() {
+        if head.byte_at(i) == 13
+            && head.byte_at(i + 1) == 10 {
+            lines.push(head.slice(start, i));
+            i = i + 2;
+            start = i;
+        } else {
+            i = i + 1;
+        }
+    }
+    lines.push(head.slice(start, head.len()));
+    if lines.len() == 0 || lines[0].len() == 0 {
+        return Http2Http1Head {
+            ok: false, first_line: "", names: [],
+            values: [],
+            leftover: http2_clone_string(&leftover),
+            error: "empty HTTP/1.1 head"
+        };
+    }
+    var names: List<String> = [];
+    var values: List<String> = [];
+    i = 1;
+    while i < lines.len() {
+        let line = lines[i];
+        var colon = 0 - 1;
+        var j = 0;
+        while j < line.len() && colon < 0 {
+            if line.byte_at(j) == 58 { colon = j; }
+            j = j + 1;
+        }
+        if colon <= 0 {
+            return Http2Http1Head {
+                ok: false,
+                first_line: http2_clone_string(&lines[0]),
+                names: [], values: [],
+                leftover: http2_clone_string(&leftover),
+                error: "malformed HTTP/1.1 header line"
+            };
+        }
+        names.push(http2_lower_ascii(&http2_trim(
+            &line.slice(0, colon))));
+        values.push(http2_trim(&line.slice(colon + 1,
+            line.len())));
+        i = i + 1;
+    }
+    return Http2Http1Head {
+        ok: true,
+        first_line: http2_clone_string(&lines[0]),
+        names: names, values: values,
+        leftover: http2_clone_string(&leftover),
+        error: ""
+    };
+}
+fn http2_http1_header(head: &Http2Http1Head,
+        name: &String) -> String {
+    var i = 0;
+    while i < head.names.len() {
+        if &head.names[i] == name {
+            return http2_clone_string(&head.values[i]);
+        }
+        i = i + 1;
+    }
+    return "";
+}
+fn http2_header_has_token(value: &String,
+        token: &String) -> Bool {
+    let lower = http2_lower_ascii(value);
+    var start = 0;
+    loop {
+        var end = start;
+        while end < lower.len()
+            && lower.byte_at(end) != 44 {
+            end = end + 1;
+        }
+        if &http2_trim(&lower.slice(start, end)) == token {
+            return true;
+        }
+        if end >= lower.len() { return false; }
+        start = end + 1;
+    }
+    return false;
+}
+fn http2_read_http1_head(fd: Int)
+    -> Result<Http2Http1Head, String> {
+    var data = "";
+    loop {
+        if http2_find_head_end(&data) >= 0 {
+            let parsed = http2_parse_http1_head(&data);
+            if !parsed.ok {
+                return Result::Err(
+                    http2_clone_string(&parsed.error));
+            }
+            return Result::Ok(parsed);
+        }
+        if data.len() > 65536 {
+            return Result::Err(
+                "HTTP/1.1 head larger than 64 KiB");
+        }
+        let chunk = tcp_recv(fd);
+        if chunk.len() == 0 {
+            if net_last_error() == 110
+                || net_last_error() == 11 {
+                return Result::Err(
+                    "timed out reading HTTP/1.1 head");
+            }
+            return Result::Err(
+                "connection closed during HTTP/1.1 head");
+        }
+        data += chunk;
+    }
+    return Result::Err("unreachable");
+}
+// Client: HTTP/1.1 Upgrade to h2c. Stream 1 is the
+// upgraded GET; its response arrives through the event
+// pump. A non-101 reply is an error, never a fallback.
+fn http2_client_connect_upgrade(host: &String,
+        port: Int, path: &String, authority: &String,
+        config: Http2Config) -> Result<Http2Conn, String> {
+    let problem = http2_config_error(&config);
+    if problem.len() > 0 {
+        return Result::Err(problem);
+    }
+    let fd: Int = tcp_connect(host, port);
+    if fd < 0 {
+        return Result::Err("TCP connect failed");
+    }
+    if config.timeout_ms > 0 {
+        tcp_set_timeout(fd, config.timeout_ms);
+    }
+    let settings = http2_base64url_encode(
+        &http2_settings_payload_for(true, &config));
+    var request = "GET " + path + " HTTP/1.1\r\n";
+    request += "Host: " + authority + "\r\n";
+    request += "Connection: Upgrade, HTTP2-Settings\r\n";
+    request += "Upgrade: h2c\r\n";
+    request += "HTTP2-Settings: " + settings + "\r\n";
+    request += "\r\n";
+    if !tcp_send(fd, &request) {
+        tcp_close(fd);
+        return Result::Err("TCP send failed");
+    }
+    let head = match http2_read_http1_head(fd) {
+        Ok(parsed) => parsed,
+        Err(reason) => {
+            tcp_close(fd);
+            return Result::Err(reason);
+        }
+    };
+    let status_ok = head.first_line.len() >= 12
+        && &head.first_line.slice(9, 12) == &"101";
+    if !status_ok
+        || !http2_header_has_token(
+            &http2_http1_header(&head, &"upgrade"),
+            &"h2c") {
+        tcp_close(fd);
+        return Result::Err(
+            "server refused h2c upgrade: "
+            + head.first_line);
+    }
+    var conn = http2_conn_start(fd, false,
+        http2_dead_tls(), true, config);
+    if conn.closed {
+        return Result::Err(http2_clone_string(
+            &conn.error));
+    }
+    conn.buffer = http2_clone_string(&head.leftover);
+    var stream = http2_new_stream(1,
+        conn.peer_initial_window,
+        config.initial_window_size);
+    stream.state = HTTP2_STATE_HALF_CLOSED_LOCAL;
+    stream.sent_headers = true;
+    stream.method = "GET";
+    conn.streams.push(stream);
+    conn.next_stream_id = 3;
+    return Result::Ok(conn);
+}
+// Server: accept an HTTP/1.1 Upgrade to h2c on an
+// accepted socket. Stream 1 arrives as a HEADERS event;
+// the client's preface + SETTINGS are then verified as
+// usual. Requests with a body are refused.
+fn http2_server_accept_upgrade(fd: Int,
+        config: Http2Config) -> Result<Http2Conn, String> {
+    let problem = http2_config_error(&config);
+    if problem.len() > 0 {
+        tcp_close(fd);
+        return Result::Err(problem);
+    }
+    if config.timeout_ms > 0 {
+        tcp_set_timeout(fd, config.timeout_ms);
+    }
+    let head = match http2_read_http1_head(fd) {
+        Ok(parsed) => parsed,
+        Err(reason) => {
+            tcp_close(fd);
+            return Result::Err(reason);
+        }
+    };
+    // Request line: METHOD SP PATH SP HTTP/1.1
+    var parts: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= head.first_line.len() {
+        if i == head.first_line.len()
+            || head.first_line.byte_at(i) == 32 {
+            parts.push(head.first_line.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    let upgrade_ok = parts.len() == 3
+        && http2_header_has_token(
+            &http2_http1_header(&head, &"connection"),
+            &"upgrade")
+        && http2_header_has_token(
+            &http2_http1_header(&head, &"upgrade"),
+            &"h2c")
+        && http2_http1_header(&head,
+            &"http2-settings").len() > 0;
+    if !upgrade_ok {
+        tcp_send(fd, &("HTTP/1.1 400 Bad Request\r\n"
+            + "Content-Length: 0\r\n\r\n"));
+        tcp_close(fd);
+        return Result::Err(
+            "not an h2c upgrade request: "
+            + head.first_line);
+    }
+    let content_length = http2_http1_header(&head,
+        &"content-length");
+    if content_length.len() > 0
+        && &content_length != &"0" {
+        tcp_send(fd, &("HTTP/1.1 400 Bad Request\r\n"
+            + "Content-Length: 0\r\n\r\n"));
+        tcp_close(fd);
+        return Result::Err(
+            "h2c upgrade request must not carry a body");
+    }
+    let settings_payload = match http2_base64url_decode(
+            &http2_http1_header(&head,
+                &"http2-settings")) {
+        Ok(decoded) => decoded,
+        Err(reason) => {
+            tcp_close(fd);
+            return Result::Err(reason);
+        }
+    };
+    let peer_settings = http2_parse_settings(
+        &settings_payload);
+    if !peer_settings.ok {
+        tcp_close(fd);
+        return Result::Err(
+            "invalid HTTP2-Settings: "
+            + peer_settings.error);
+    }
+    if !tcp_send(fd, &("HTTP/1.1 101 Switching "
+            + "Protocols\r\nConnection: Upgrade\r\n"
+            + "Upgrade: h2c\r\n\r\n")) {
+        tcp_close(fd);
+        return Result::Err("TCP send failed");
+    }
+    var conn = http2_conn_start(fd, false,
+        http2_dead_tls(), false, config);
+    if conn.closed {
+        return Result::Err(http2_clone_string(
+            &conn.error));
+    }
+    conn.buffer = http2_clone_string(&head.leftover);
+    // Apply the upgrade settings as the peer's initial
+    // settings; the SETTINGS frame that follows the
+    // preface re-states them and is processed normally.
+    i = 0;
+    while i < peer_settings.ids.len() {
+        let id = peer_settings.ids[i];
+        let value = peer_settings.values[i];
+        if http2_settings_value_error(id, value) != 0 {
+            http2_conn_close_transport_quiet(&mut conn);
+            return Result::Err(
+                "invalid HTTP2-Settings value");
+        }
+        if id == HTTP2_SETTINGS_HEADER_TABLE_SIZE {
+            conn.peer_header_table_size = value;
+            http2_hpack_set_max_size(&mut conn.encoder,
+                value);
+        } else if id == HTTP2_SETTINGS_ENABLE_PUSH {
+            conn.peer_enable_push = value == 1;
+        } else if id
+                == HTTP2_SETTINGS_MAX_CONCURRENT_STREAMS {
+            conn.peer_max_concurrent = value;
+        } else if id
+                == HTTP2_SETTINGS_INITIAL_WINDOW_SIZE {
+            conn.peer_initial_window = value;
+        } else if id
+                == HTTP2_SETTINGS_MAX_FRAME_SIZE {
+            conn.peer_max_frame = value;
+        } else if id
+                == HTTP2_SETTINGS_MAX_HEADER_LIST_SIZE {
+            conn.peer_max_header_list = value;
+        }
+        i = i + 1;
+    }
+    var stream = http2_new_stream(1,
+        conn.peer_initial_window,
+        config.initial_window_size);
+    stream.state = HTTP2_STATE_HALF_CLOSED_REMOTE;
+    stream.recv_headers = true;
+    stream.method = http2_clone_string(&parts[0]);
+    conn.streams.push(stream);
+    conn.last_peer_stream_id = 1;
+    var headers: List<Http2Header> = [];
+    headers.push(http2_header(&":method", &parts[0]));
+    headers.push(http2_header(&":scheme", &"http"));
+    headers.push(http2_header(&":path", &parts[1]));
+    let host = http2_http1_header(&head, &"host");
+    if host.len() > 0 {
+        headers.push(http2_header(&":authority", &host));
+    }
+    i = 0;
+    while i < head.names.len() {
+        let name = head.names[i];
+        if &name != &"host" && &name != &"connection"
+            && &name != &"upgrade"
+            && &name != &"http2-settings"
+            && &name != &"content-length" {
+            headers.push(http2_header(&name,
+                &head.values[i]));
+        }
+        i = i + 1;
+    }
+    var event = http2_event(HTTP2_EVENT_HEADERS, 1);
+    event.headers = headers;
+    event.end_stream = true;
+    http2_conn_queue_event(&mut conn, event);
+    let failure = http2_server_finish_accept(&mut conn);
+    if failure.len() > 0 {
+        return Result::Err(failure);
+    }
+    return Result::Ok(conn);
+}

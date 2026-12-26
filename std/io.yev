@@ -1510,3 +1510,21 @@ fn watch(path: &Path) -> Result<Stream<FileEvent>, IoError> {
     };
     return Result::Err(IoError::InvalidData("unreachable"));
 }
+
+// Set permission bits (chmod(2), follows symlinks, like
+// Python os.chmod). Mode must be in 0..4095 (0o7777); added
+// by the closure-security pass so std/security.yev can force
+// its store file to 0600 regardless of umask.
+fn set_permissions(path: &Path, mode: Int) -> Result<(), IoError> {
+    if mode < 0 || mode > 4095 {
+        return Result::Err(IoError::InvalidInput("permission mode out of range"));
+    }
+    if !path_is_valid(path) {
+        return Result::Err(IoError::InvalidInput(path_text(path)));
+    }
+    let errno = io_chmod(&path.text, mode);
+    if errno != 0 {
+        return Result::Err(io_err_from_errno(errno, &path.text));
+    }
+    return Result::Ok(());
+}

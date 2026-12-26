@@ -8,12 +8,18 @@
 // Everything is deterministic: same data in, same model out
 // (no randomness anywhere; splits use a seeded shuffle).
 //
-// Scope, honestly: dense Float data that fits in memory, no GPU,
-// no autograd, no neural networks, no SVM/ensemble methods, no
-// sparse data, no external model runtime (ONNX etc. -- the spec
-// ML engine's trusted-backend story is not this file). Decision
-// trees serialise to a documented text format
-// (ml_tree_serialize); other models do not yet. Invalid shapes
+// Closure stage 3 adds a one-hidden-layer MLP (tanh/sigmoid,
+// backprop), linear SVM (Pegasos), RBF kernel SVM (dual
+// coordinate ascent, <=2000 points), random forest (bagged CART
+// with OOB accuracy; no per-split feature subsampling),
+// gradient boosting (squared-loss regression trees), sparse
+// vectors, kNN/tree grid search over CV, and text serialisation
+// for linear/SVM/k-means/MLP models (micro-unit integers,
+// recovered to 1e-6). Scope, honestly: dense Float data that
+// fits in memory, no GPU, no general autograd, no external
+// model runtime (ONNX etc. -- the spec ML engine's
+// trusted-backend story is not this file), sparse training
+// beyond sparse vector ops is not included. Invalid shapes
 // never crash: constructors/trainers return models with
 // trained=false (or 0x0 matrices), predictors return 0 / -1 as
 // documented per function, and metrics on mismatched input
@@ -2147,6 +2153,1183 @@ fn ml_tree_deserialize(text: &String) -> MlTreeModel {
         model.label.push(fields[4]);
         n = n + 1;
     }
+    model.trained = true;
+    return model;
+}
+
+// ---- closure stage 3 additions (2026-12-26) ----
+// Neural network (MLP with backpropagation), SVM (linear
+// Pegasos + RBF-kernel dual), random forest (bagged trees),
+// gradient-boosted regression trees, sparse vectors, grid
+// search, and text serialisation for the linear/k-means/MLP
+// models: the closable-here remainders named in
+// docs/WAVE3_ENGINES.md. GPU/autograd/ONNX remain named gaps.
+
+// Deterministic LCG in [0,1): same seed, same stream.
+fn ml_rng_next(state: &mut List<Int>) -> Float {
+    var s = state[0] % 2147483647;
+    if s <= 0 {
+        s = s + 2147483646;
+    }
+    s = (s * 48271) % 2147483647;
+    state[0] = s;
+    return toFloat(s) / 2147483647.0;
+}
+
+fn ml_tanh(x: Float) -> Float {
+    if x > 10.0 {
+        return 1.0;
+    }
+    if x < 0.0 - 10.0 {
+        return 0.0 - 1.0;
+    }
+    let e = ml_exp(2.0 * x);
+    return (e - 1.0) / (e + 1.0);
+}
+
+// One-hidden-layer MLP, binary classification (labels 0/1),
+// tanh hidden units, sigmoid output, full-batch gradient
+// descent on cross-entropy with L2. Deterministic init.
+struct MlMlpModel {
+    dims: Int,
+    hidden: Int,
+    weights1: List<Float>,
+    bias1: List<Float>,
+    weights2: List<Float>,
+    bias2: Float,
+    trained: Bool,
+    train_accuracy_milli: Int
+}
+
+fn ml_mlp_untrained() -> MlMlpModel {
+    return MlMlpModel {
+        dims: 0, hidden: 0, weights1: [], bias1: [],
+        weights2: [], bias2: 0.0, trained: false,
+        train_accuracy_milli: 0 - 1 };
+}
+
+fn ml_mlp_probability(model: &MlMlpModel,
+                      x: &List<Float>) -> Float {
+    if !model.trained || x.len() != model.dims {
+        return 0.0 - 1.0;
+    }
+    var out = model.bias2;
+    var h = 0;
+    while h < model.hidden {
+        var z = model.bias1[h];
+        var d = 0;
+        while d < model.dims {
+            z = z + model.weights1[h * model.dims + d] * x[d];
+            d = d + 1;
+        }
+        out = out + model.weights2[h] * ml_tanh(z);
+        h = h + 1;
+    }
+    return ml_sigmoid(out);
+}
+
+fn ml_mlp_predict(model: &MlMlpModel, x: &List<Float>) -> Int {
+    let p = ml_mlp_probability(model, x);
+    if p < 0.0 {
+        return 0 - 1;
+    }
+    if p >= 0.5 {
+        return 1;
+    }
+    return 0;
+}
+
+fn ml_mlp_train(features: &List<List<Float>>,
+                labels: &List<Int>, hidden: Int, epochs: Int,
+                learning_rate: Float, l2: Float,
+                seed: Int) -> MlMlpModel {
+    let dims = ml_data_dims(features);
+    if dims <= 0 || features.len() != labels.len()
+        || hidden <= 0 || hidden > 512 || epochs <= 0
+        || learning_rate <= 0.0 {
+        return ml_mlp_untrained();
+    }
+    var i = 0;
+    while i < labels.len() {
+        if labels[i] != 0 && labels[i] != 1 {
+            return ml_mlp_untrained();
+        }
+        i = i + 1;
+    }
+    var model = ml_mlp_untrained();
+    model.dims = dims;
+    model.hidden = hidden;
+    var state: List<Int> = [seed];
+    let scale1 = ml_sqrt(2.0 / toFloat(dims + hidden));
+    var h = 0;
+    while h < hidden {
+        var d = 0;
+        while d < dims {
+            model.weights1.push(
+                (ml_rng_next(&mut state) * 2.0 - 1.0) * scale1);
+            d = d + 1;
+        }
+        model.bias1.push(0.0);
+        model.weights2.push(
+            (ml_rng_next(&mut state) * 2.0 - 1.0)
+                * ml_sqrt(2.0 / toFloat(hidden + 1)));
+        h = h + 1;
+    }
+    let n = toFloat(features.len());
+    var epoch = 0;
+    while epoch < epochs {
+        var grad_w1: List<Float> = [];
+        var grad_b1: List<Float> = [];
+        var grad_w2: List<Float> = [];
+        i = 0;
+        while i < hidden * dims {
+            grad_w1.push(0.0);
+            i = i + 1;
+        }
+        h = 0;
+        while h < hidden {
+            grad_b1.push(0.0);
+            grad_w2.push(0.0);
+            h = h + 1;
+        }
+        var grad_b2 = 0.0;
+        i = 0;
+        while i < features.len() {
+            var acts: List<Float> = [];
+            h = 0;
+            while h < hidden {
+                var z = model.bias1[h];
+                var d = 0;
+                while d < dims {
+                    z = z + model.weights1[h * dims + d]
+                        * features[i][d];
+                    d = d + 1;
+                }
+                acts.push(ml_tanh(z));
+                h = h + 1;
+            }
+            var out = model.bias2;
+            h = 0;
+            while h < hidden {
+                out = out + model.weights2[h] * acts[h];
+                h = h + 1;
+            }
+            let delta_out = ml_sigmoid(out) - toFloat(labels[i]);
+            grad_b2 = grad_b2 + delta_out;
+            h = 0;
+            while h < hidden {
+                grad_w2[h] = grad_w2[h] + delta_out * acts[h];
+                let delta_h = delta_out * model.weights2[h]
+                    * (1.0 - acts[h] * acts[h]);
+                grad_b1[h] = grad_b1[h] + delta_h;
+                var d = 0;
+                while d < dims {
+                    grad_w1[h * dims + d] = grad_w1[h * dims + d]
+                        + delta_h * features[i][d];
+                    d = d + 1;
+                }
+                h = h + 1;
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while i < hidden * dims {
+            model.weights1[i] = model.weights1[i]
+                - learning_rate
+                    * (grad_w1[i] / n + l2 * model.weights1[i]);
+            i = i + 1;
+        }
+        h = 0;
+        while h < hidden {
+            model.bias1[h] = model.bias1[h]
+                - learning_rate * grad_b1[h] / n;
+            model.weights2[h] = model.weights2[h]
+                - learning_rate
+                    * (grad_w2[h] / n + l2 * model.weights2[h]);
+            h = h + 1;
+        }
+        model.bias2 = model.bias2
+            - learning_rate * grad_b2 / n;
+        epoch = epoch + 1;
+    }
+    model.trained = true;
+    var correct = 0;
+    i = 0;
+    while i < features.len() {
+        if ml_mlp_predict(&model, &features[i]) == labels[i] {
+            correct = correct + 1;
+        }
+        i = i + 1;
+    }
+    model.train_accuracy_milli = correct * 1000 / features.len();
+    return model;
+}
+
+// Linear SVM by Pegasos (labels 0/1 mapped to -1/+1):
+// minimise lambda/2*||w||^2 + mean hinge. Deterministic order.
+struct MlSvmModel {
+    weights: List<Float>,
+    bias: Float,
+    dims: Int,
+    trained: Bool,
+    train_accuracy_milli: Int
+}
+
+fn ml_svm_untrained() -> MlSvmModel {
+    return MlSvmModel {
+        weights: [], bias: 0.0, dims: 0, trained: false,
+        train_accuracy_milli: 0 - 1 };
+}
+
+fn ml_svm_margin(model: &MlSvmModel, x: &List<Float>) -> Float {
+    if !model.trained || x.len() != model.dims {
+        return 0.0;
+    }
+    return ml_dot(&model.weights, x) + model.bias;
+}
+
+fn ml_svm_predict(model: &MlSvmModel, x: &List<Float>) -> Int {
+    if !model.trained || x.len() != model.dims {
+        return 0 - 1;
+    }
+    if ml_svm_margin(model, x) >= 0.0 {
+        return 1;
+    }
+    return 0;
+}
+
+fn ml_svm_train(features: &List<List<Float>>,
+                labels: &List<Int>, lambda: Float,
+                epochs: Int) -> MlSvmModel {
+    let dims = ml_data_dims(features);
+    if dims <= 0 || features.len() != labels.len()
+        || lambda <= 0.0 || epochs <= 0 {
+        return ml_svm_untrained();
+    }
+    var model = ml_svm_untrained();
+    model.dims = dims;
+    var d = 0;
+    while d < dims {
+        model.weights.push(0.0);
+        d = d + 1;
+    }
+    var t = 0;
+    var epoch = 0;
+    while epoch < epochs {
+        var i = 0;
+        while i < features.len() {
+            if labels[i] != 0 && labels[i] != 1 {
+                return ml_svm_untrained();
+            }
+            t = t + 1;
+            let eta = 1.0 / (lambda * toFloat(t));
+            var y = 1.0;
+            if labels[i] == 0 {
+                y = 0.0 - 1.0;
+            }
+            let margin = y
+                * (ml_dot(&model.weights, &features[i])
+                    + model.bias);
+            let shrink = 1.0 - eta * lambda;
+            d = 0;
+            while d < dims {
+                model.weights[d] = model.weights[d] * shrink;
+                if margin < 1.0 {
+                    model.weights[d] = model.weights[d]
+                        + eta * y * features[i][d];
+                }
+                d = d + 1;
+            }
+            if margin < 1.0 {
+                model.bias = model.bias + eta * y;
+            }
+            i = i + 1;
+        }
+        epoch = epoch + 1;
+    }
+    model.trained = true;
+    var correct = 0;
+    var i = 0;
+    while i < features.len() {
+        if ml_svm_predict(&model, &features[i]) == labels[i] {
+            correct = correct + 1;
+        }
+        i = i + 1;
+    }
+    model.train_accuracy_milli = correct * 1000 / features.len();
+    return model;
+}
+
+// RBF-kernel SVM trained in the dual by deterministic
+// coordinate ascent on alpha in [0, c] (SMO-style single
+// coordinate updates with the bias refit from free support
+// vectors each sweep; exact for separable data in practice).
+struct MlKernelSvmModel {
+    support: List<List<Float>>,
+    alpha_y: List<Float>,
+    bias: Float,
+    gamma: Float,
+    dims: Int,
+    trained: Bool,
+    train_accuracy_milli: Int
+}
+
+fn ml_kernel_svm_untrained() -> MlKernelSvmModel {
+    return MlKernelSvmModel {
+        support: [], alpha_y: [], bias: 0.0, gamma: 0.0,
+        dims: 0, trained: false, train_accuracy_milli: 0 - 1 };
+}
+
+fn ml_rbf(a: &List<Float>, b: &List<Float>,
+          gamma: Float) -> Float {
+    return ml_exp(0.0 - gamma * ml_sq_distance(a, b));
+}
+
+fn ml_kernel_svm_margin(model: &MlKernelSvmModel,
+                        x: &List<Float>) -> Float {
+    if !model.trained || x.len() != model.dims {
+        return 0.0;
+    }
+    var sum = model.bias;
+    var i = 0;
+    while i < model.support.len() {
+        sum = sum + model.alpha_y[i]
+            * ml_rbf(&model.support[i], x, model.gamma);
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn ml_kernel_svm_predict(model: &MlKernelSvmModel,
+                         x: &List<Float>) -> Int {
+    if !model.trained || x.len() != model.dims {
+        return 0 - 1;
+    }
+    if ml_kernel_svm_margin(model, x) >= 0.0 {
+        return 1;
+    }
+    return 0;
+}
+
+fn ml_kernel_svm_train(features: &List<List<Float>>,
+                       labels: &List<Int>, c: Float,
+                       gamma: Float,
+                       sweeps: Int) -> MlKernelSvmModel {
+    let dims = ml_data_dims(features);
+    let n = features.len();
+    if dims <= 0 || n != labels.len() || c <= 0.0
+        || gamma <= 0.0 || sweeps <= 0 || n > 2000 {
+        return ml_kernel_svm_untrained();
+    }
+    var ys: List<Float> = [];
+    var i = 0;
+    while i < n {
+        if labels[i] == 1 {
+            ys.push(1.0);
+        } else if labels[i] == 0 {
+            ys.push(0.0 - 1.0);
+        } else {
+            return ml_kernel_svm_untrained();
+        }
+        i = i + 1;
+    }
+    // Gram matrix, flat.
+    var gram: List<Float> = [];
+    i = 0;
+    while i < n {
+        var j = 0;
+        while j < n {
+            gram.push(ml_rbf(&features[i], &features[j], gamma));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    var alpha: List<Float> = [];
+    i = 0;
+    while i < n {
+        alpha.push(0.0);
+        i = i + 1;
+    }
+    var bias = 0.0;
+    var sweep = 0;
+    while sweep < sweeps {
+        i = 0;
+        while i < n {
+            var f = bias;
+            var j = 0;
+            while j < n {
+                f = f + alpha[j] * ys[j] * gram[j * n + i];
+                j = j + 1;
+            }
+            // Optimal single-coordinate step for alpha_i.
+            let grad = 1.0 - ys[i] * (f - bias);
+            var next = alpha[i] + grad / gram[i * n + i];
+            if next < 0.0 { next = 0.0; }
+            if next > c { next = c; }
+            alpha[i] = next;
+            i = i + 1;
+        }
+        // Refit bias: mean residual over free support vectors,
+        // else over all points.
+        var sum = 0.0;
+        var count = 0;
+        i = 0;
+        while i < n {
+            if alpha[i] > 0.000001 && alpha[i] < c - 0.000001 {
+                var f = 0.0;
+                var j = 0;
+                while j < n {
+                    f = f + alpha[j] * ys[j] * gram[j * n + i];
+                    j = j + 1;
+                }
+                sum = sum + (ys[i] - f);
+                count = count + 1;
+            }
+            i = i + 1;
+        }
+        if count > 0 {
+            bias = sum / toFloat(count);
+        }
+        sweep = sweep + 1;
+    }
+    var model = ml_kernel_svm_untrained();
+    model.dims = dims;
+    model.gamma = gamma;
+    model.bias = bias;
+    i = 0;
+    while i < n {
+        if alpha[i] > 0.000001 {
+            model.support.push(ml_copy_point(&features[i]));
+            model.alpha_y.push(alpha[i] * ys[i]);
+        }
+        i = i + 1;
+    }
+    model.trained = true;
+    var correct = 0;
+    i = 0;
+    while i < n {
+        if ml_kernel_svm_predict(&model, &features[i])
+            == labels[i] {
+            correct = correct + 1;
+        }
+        i = i + 1;
+    }
+    model.train_accuracy_milli = correct * 1000 / n;
+    return model;
+}
+
+// Random forest: bagged CART trees (bootstrap resampling with
+// the deterministic LCG), majority vote. Feature subsampling
+// per split is not in the tree builder, so this is bagging --
+// named honestly in the docs.
+struct MlForestModel {
+    trees: List<MlTreeModel>,
+    dims: Int,
+    trained: Bool,
+    oob_accuracy_milli: Int
+}
+
+fn ml_forest_untrained() -> MlForestModel {
+    return MlForestModel {
+        trees: [], dims: 0, trained: false,
+        oob_accuracy_milli: 0 - 1 };
+}
+
+fn ml_forest_train(features: &List<List<Float>>,
+                   labels: &List<Int>, tree_count: Int,
+                   max_depth: Int, min_leaf: Int,
+                   seed: Int) -> MlForestModel {
+    let dims = ml_data_dims(features);
+    let n = features.len();
+    if dims <= 0 || n != labels.len() || tree_count <= 0
+        || tree_count > 512 {
+        return ml_forest_untrained();
+    }
+    var model = ml_forest_untrained();
+    model.dims = dims;
+    var state: List<Int> = [seed];
+    var in_bag: List<List<Bool>> = [];
+    var t = 0;
+    while t < tree_count {
+        var sample_x: List<List<Float>> = [];
+        var sample_y: List<Int> = [];
+        var seen: List<Bool> = [];
+        var i = 0;
+        while i < n {
+            seen.push(false);
+            i = i + 1;
+        }
+        i = 0;
+        while i < n {
+            var idx = toInt(ml_rng_next(&mut state)
+                * toFloat(n));
+            if idx >= n { idx = n - 1; }
+            sample_x.push(ml_copy_point(&features[idx]));
+            sample_y.push(labels[idx]);
+            seen[idx] = true;
+            i = i + 1;
+        }
+        in_bag.push(seen);
+        model.trees.push(ml_tree_train(&sample_x, &sample_y,
+            max_depth, min_leaf));
+        t = t + 1;
+    }
+    model.trained = true;
+    // Out-of-bag accuracy.
+    var correct = 0;
+    var counted = 0;
+    var i = 0;
+    while i < n {
+        var votes: List<Int> = [];
+        t = 0;
+        while t < tree_count {
+            if !in_bag[t][i] {
+                votes.push(ml_tree_predict(&model.trees[t],
+                    &features[i]));
+            }
+            t = t + 1;
+        }
+        if votes.len() > 0 {
+            counted = counted + 1;
+            if ml_majority_of(&votes) == labels[i] {
+                correct = correct + 1;
+            }
+        }
+        i = i + 1;
+    }
+    if counted > 0 {
+        model.oob_accuracy_milli = correct * 1000 / counted;
+    }
+    return model;
+}
+
+fn ml_majority_of(votes: &List<Int>) -> Int {
+    var best_label = 0 - 1;
+    var best_count = 0;
+    var i = 0;
+    while i < votes.len() {
+        var count = 0;
+        var j = 0;
+        while j < votes.len() {
+            if votes[j] == votes[i] {
+                count = count + 1;
+            }
+            j = j + 1;
+        }
+        if count > best_count {
+            best_count = count;
+            best_label = votes[i];
+        }
+        i = i + 1;
+    }
+    return best_label;
+}
+
+fn ml_forest_predict(model: &MlForestModel,
+                     x: &List<Float>) -> Int {
+    if !model.trained || x.len() != model.dims {
+        return 0 - 1;
+    }
+    var votes: List<Int> = [];
+    var t = 0;
+    while t < model.trees.len() {
+        votes.push(ml_tree_predict(&model.trees[t], x));
+        t = t + 1;
+    }
+    return ml_majority_of(&votes);
+}
+
+// Vote share for `label`, per-mille.
+fn ml_forest_vote_share_milli(model: &MlForestModel,
+                              x: &List<Float>,
+                              label: Int) -> Int {
+    if !model.trained || x.len() != model.dims
+        || model.trees.len() == 0 {
+        return 0 - 1;
+    }
+    var count = 0;
+    var t = 0;
+    while t < model.trees.len() {
+        if ml_tree_predict(&model.trees[t], x) == label {
+            count = count + 1;
+        }
+        t = t + 1;
+    }
+    return count * 1000 / model.trees.len();
+}
+
+// Gradient-boosted regression trees (squared loss): each round
+// fits a depth-limited regression tree to the residuals.
+struct MlRegTree {
+    feature: List<Int>,
+    threshold: List<Float>,
+    left: List<Int>,
+    right: List<Int>,
+    value: List<Float>
+}
+
+struct MlBoostModel {
+    trees: List<MlRegTree>,
+    init: Float,
+    learning_rate: Float,
+    dims: Int,
+    trained: Bool,
+    train_rmse: Float
+}
+
+fn ml_boost_untrained() -> MlBoostModel {
+    return MlBoostModel {
+        trees: [], init: 0.0, learning_rate: 0.0, dims: 0,
+        trained: false, train_rmse: 0.0 - 1.0 };
+}
+
+fn ml_reg_tree_build(tree: &mut MlRegTree,
+                     features: &List<List<Float>>,
+                     targets: &List<Float>,
+                     indices: &List<Int>, depth: Int,
+                     max_depth: Int, min_leaf: Int) -> Int {
+    var sum = 0.0;
+    var i = 0;
+    while i < indices.len() {
+        sum = sum + targets[indices[i]];
+        i = i + 1;
+    }
+    let mean = sum / toFloat(indices.len());
+    let node = tree.feature.len();
+    tree.feature.push(0 - 1);
+    tree.threshold.push(0.0);
+    tree.left.push(0 - 1);
+    tree.right.push(0 - 1);
+    tree.value.push(mean);
+    if depth >= max_depth || indices.len() < 2 * min_leaf {
+        return node;
+    }
+    var sse = 0.0;
+    i = 0;
+    while i < indices.len() {
+        let d = targets[indices[i]] - mean;
+        sse = sse + d * d;
+        i = i + 1;
+    }
+    if sse <= 0.0000000001 {
+        return node;
+    }
+    let dims = features[0].len();
+    var best_gain = 0.0;
+    var best_feature = 0 - 1;
+    var best_threshold = 0.0;
+    var d = 0;
+    while d < dims {
+        // Candidate thresholds: midpoints of sorted distinct
+        // values (selection over the index set, small data).
+        var a = 0;
+        while a < indices.len() {
+            var b = 0;
+            while b < indices.len() {
+                let va = features[indices[a]][d];
+                let vb = features[indices[b]][d];
+                if va < vb {
+                    let threshold = (va + vb) / 2.0;
+                    var left_sum = 0.0;
+                    var left_count = 0;
+                    var right_sum = 0.0;
+                    var right_count = 0;
+                    var k = 0;
+                    while k < indices.len() {
+                        if features[indices[k]][d]
+                            <= threshold {
+                            left_sum = left_sum
+                                + targets[indices[k]];
+                            left_count = left_count + 1;
+                        } else {
+                            right_sum = right_sum
+                                + targets[indices[k]];
+                            right_count = right_count + 1;
+                        }
+                        k = k + 1;
+                    }
+                    if left_count >= min_leaf
+                        && right_count >= min_leaf {
+                        let lm = left_sum
+                            / toFloat(left_count);
+                        let rm = right_sum
+                            / toFloat(right_count);
+                        var child_sse = 0.0;
+                        k = 0;
+                        while k < indices.len() {
+                            var m = rm;
+                            if features[indices[k]][d]
+                                <= threshold {
+                                m = lm;
+                            }
+                            let dd = targets[indices[k]] - m;
+                            child_sse = child_sse + dd * dd;
+                            k = k + 1;
+                        }
+                        let gain = sse - child_sse;
+                        if gain > best_gain {
+                            best_gain = gain;
+                            best_feature = d;
+                            best_threshold = threshold;
+                        }
+                    }
+                }
+                b = b + 1;
+            }
+            a = a + 1;
+        }
+        d = d + 1;
+    }
+    if best_feature < 0 {
+        return node;
+    }
+    var left_idx: List<Int> = [];
+    var right_idx: List<Int> = [];
+    i = 0;
+    while i < indices.len() {
+        if features[indices[i]][best_feature]
+            <= best_threshold {
+            left_idx.push(indices[i]);
+        } else {
+            right_idx.push(indices[i]);
+        }
+        i = i + 1;
+    }
+    tree.feature[node] = best_feature;
+    tree.threshold[node] = best_threshold;
+    let left = ml_reg_tree_build(tree, features, targets,
+        &left_idx, depth + 1, max_depth, min_leaf);
+    let right = ml_reg_tree_build(tree, features, targets,
+        &right_idx, depth + 1, max_depth, min_leaf);
+    tree.left[node] = left;
+    tree.right[node] = right;
+    return node;
+}
+
+fn ml_reg_tree_predict(tree: &MlRegTree,
+                       x: &List<Float>) -> Float {
+    if tree.feature.len() == 0 {
+        return 0.0;
+    }
+    var node = 0;
+    var steps = 0;
+    while tree.feature[node] >= 0
+        && steps <= tree.feature.len() {
+        if x[tree.feature[node]] <= tree.threshold[node] {
+            node = tree.left[node];
+        } else {
+            node = tree.right[node];
+        }
+        if node < 0 || node >= tree.feature.len() {
+            return 0.0;
+        }
+        steps = steps + 1;
+    }
+    return tree.value[node];
+}
+
+fn ml_boost_predict(model: &MlBoostModel,
+                    x: &List<Float>) -> Float {
+    if !model.trained || x.len() != model.dims {
+        return 0.0;
+    }
+    var out = model.init;
+    var t = 0;
+    while t < model.trees.len() {
+        out = out + model.learning_rate
+            * ml_reg_tree_predict(&model.trees[t], x);
+        t = t + 1;
+    }
+    return out;
+}
+
+fn ml_boost_train(features: &List<List<Float>>,
+                  targets: &List<Float>, rounds: Int,
+                  learning_rate: Float, max_depth: Int,
+                  min_leaf: Int) -> MlBoostModel {
+    let dims = ml_data_dims(features);
+    if dims <= 0 || features.len() != targets.len()
+        || rounds <= 0 || rounds > 2000
+        || learning_rate <= 0.0 || max_depth <= 0 {
+        return ml_boost_untrained();
+    }
+    var leaf = min_leaf;
+    if leaf < 1 { leaf = 1; }
+    var model = ml_boost_untrained();
+    model.dims = dims;
+    model.learning_rate = learning_rate;
+    model.init = ml_mean(targets);
+    var residuals: List<Float> = [];
+    var i = 0;
+    while i < targets.len() {
+        residuals.push(targets[i] - model.init);
+        i = i + 1;
+    }
+    var all: List<Int> = [];
+    i = 0;
+    while i < features.len() {
+        all.push(i);
+        i = i + 1;
+    }
+    var round = 0;
+    while round < rounds {
+        var tree = MlRegTree {
+            feature: [], threshold: [], left: [], right: [],
+            value: [] };
+        ml_reg_tree_build(&mut tree, features, &residuals,
+            &all, 0, max_depth, leaf);
+        i = 0;
+        while i < features.len() {
+            residuals[i] = residuals[i] - learning_rate
+                * ml_reg_tree_predict(&tree, &features[i]);
+            i = i + 1;
+        }
+        model.trees.push(tree);
+        round = round + 1;
+    }
+    model.trained = true;
+    var predicted: List<Float> = [];
+    i = 0;
+    while i < features.len() {
+        predicted.push(ml_boost_predict(&model, &features[i]));
+        i = i + 1;
+    }
+    model.train_rmse = ml_rmse(&predicted, targets);
+    return model;
+}
+
+// Sparse vectors: sorted unique indices with values.
+struct MlSparseVector {
+    indices: List<Int>,
+    values: List<Float>,
+    dims: Int
+}
+
+fn ml_sparse_from_dense(x: &List<Float>) -> MlSparseVector {
+    var out = MlSparseVector {
+        indices: [], values: [], dims: x.len() };
+    var i = 0;
+    while i < x.len() {
+        if x[i] != 0.0 {
+            out.indices.push(i);
+            out.values.push(x[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ml_sparse_to_dense(v: &MlSparseVector) -> List<Float> {
+    var out: List<Float> = [];
+    var i = 0;
+    while i < v.dims {
+        out.push(0.0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < v.indices.len() {
+        if v.indices[i] >= 0 && v.indices[i] < v.dims {
+            out[v.indices[i]] = v.values[i];
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ml_sparse_dot(a: &MlSparseVector,
+                 b: &MlSparseVector) -> Float {
+    var i = 0;
+    var j = 0;
+    var sum = 0.0;
+    while i < a.indices.len() && j < b.indices.len() {
+        if a.indices[i] == b.indices[j] {
+            sum = sum + a.values[i] * b.values[j];
+            i = i + 1;
+            j = j + 1;
+        } else if a.indices[i] < b.indices[j] {
+            i = i + 1;
+        } else {
+            j = j + 1;
+        }
+    }
+    return sum;
+}
+
+fn ml_sparse_dot_dense(a: &MlSparseVector,
+                       x: &List<Float>) -> Float {
+    var sum = 0.0;
+    var i = 0;
+    while i < a.indices.len() {
+        if a.indices[i] >= 0 && a.indices[i] < x.len() {
+            sum = sum + a.values[i] * x[a.indices[i]];
+        }
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn ml_sparse_norm(a: &MlSparseVector) -> Float {
+    return ml_sqrt(ml_sparse_dot(a, a));
+}
+
+// Grid search by k-fold CV accuracy (per-mille) over k for
+// kNN and over depth for the decision tree.
+struct MlGridResult {
+    best_param: Int,
+    best_score_milli: Int,
+    scores_milli: List<Int>
+}
+
+fn ml_grid_search_knn(features: &List<List<Float>>,
+                      labels: &List<Int>,
+                      candidates: &List<Int>,
+                      folds: Int) -> MlGridResult {
+    var result = MlGridResult {
+        best_param: 0 - 1, best_score_milli: 0 - 1,
+        scores_milli: [] };
+    var i = 0;
+    while i < candidates.len() {
+        let score = ml_cv_knn_accuracy_milli(features, labels,
+            folds, candidates[i]);
+        result.scores_milli.push(score);
+        if score > result.best_score_milli {
+            result.best_score_milli = score;
+            result.best_param = candidates[i];
+        }
+        i = i + 1;
+    }
+    return result;
+}
+
+fn ml_grid_search_tree(features: &List<List<Float>>,
+                       labels: &List<Int>,
+                       candidates: &List<Int>,
+                       folds: Int) -> MlGridResult {
+    var result = MlGridResult {
+        best_param: 0 - 1, best_score_milli: 0 - 1,
+        scores_milli: [] };
+    var i = 0;
+    while i < candidates.len() {
+        let score = ml_cv_tree_accuracy_milli(features, labels,
+            folds, candidates[i], 1);
+        result.scores_milli.push(score);
+        if score > result.best_score_milli {
+            result.best_score_milli = score;
+            result.best_param = candidates[i];
+        }
+        i = i + 1;
+    }
+    return result;
+}
+
+// Text serialisation (micro-unit integers, like the tree
+// format: values recovered to 1e-6) for logistic, SVM,
+// k-means and MLP models, with validating parsers.
+fn ml_micro(v: Float) -> Int {
+    var micro = toInt(v * 1000000.0);
+    if v < 0.0 && toFloat(micro) != v * 1000000.0 {
+        micro = micro - 1;
+    }
+    return micro;
+}
+
+fn ml_join_ints(values: &List<Int>) -> String {
+    var out = "";
+    var i = 0;
+    while i < values.len() {
+        if i > 0 {
+            out = out + " ";
+        }
+        out = out + to_string(values[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ml_parse_ints(text: &String, start: Int,
+                 count: Int) -> List<Int> {
+    // Returns count values then ok flag appended; empty on
+    // failure. Caller checks len == count + 1.
+    var out: List<Int> = [];
+    var pos = start;
+    var i = 0;
+    while i < count {
+        let parsed = ml_parse_int_at(text, pos);
+        if parsed[2] == 0 {
+            var empty: List<Int> = [];
+            return empty;
+        }
+        out.push(parsed[0]);
+        pos = parsed[1];
+        i = i + 1;
+    }
+    out.push(1);
+    return out;
+}
+
+fn ml_linear_serialize(weights: &List<Float>,
+                       bias: Float) -> String {
+    var micros: List<Int> = [];
+    var i = 0;
+    while i < weights.len() {
+        micros.push(ml_micro(weights[i]));
+        i = i + 1;
+    }
+    return "YEVLINEAR1 " + to_string(weights.len()) + " "
+        + to_string(ml_micro(bias)) + "\n"
+        + ml_join_ints(&micros) + "\n";
+}
+
+fn ml_svm_serialize(model: &MlSvmModel) -> String {
+    if !model.trained {
+        return "";
+    }
+    return ml_linear_serialize(&model.weights, model.bias);
+}
+
+fn ml_svm_deserialize(text: &String) -> MlSvmModel {
+    if text.len() < 11 || text.slice(0, 10) != "YEVLINEAR1" {
+        return ml_svm_untrained();
+    }
+    let head = ml_parse_ints(text, 10, 2);
+    if head.len() != 3 || head[0] <= 0 {
+        return ml_svm_untrained();
+    }
+    // Re-scan to find where the weights begin.
+    let first = ml_parse_int_at(text, 10);
+    let second = ml_parse_int_at(text, first[1]);
+    let weights = ml_parse_ints(text, second[1], head[0]);
+    if weights.len() != head[0] + 1 {
+        return ml_svm_untrained();
+    }
+    var model = ml_svm_untrained();
+    model.dims = head[0];
+    model.bias = toFloat(head[1]) / 1000000.0;
+    var i = 0;
+    while i < head[0] {
+        model.weights.push(toFloat(weights[i]) / 1000000.0);
+        i = i + 1;
+    }
+    model.trained = true;
+    return model;
+}
+
+fn ml_kmeans_serialize(model: &MlKMeansModel) -> String {
+    if !model.trained {
+        return "";
+    }
+    var micros: List<Int> = [];
+    var c = 0;
+    while c < model.centroids.len() {
+        var d = 0;
+        while d < model.dims {
+            micros.push(ml_micro(model.centroids[c][d]));
+            d = d + 1;
+        }
+        c = c + 1;
+    }
+    return "YEVKMEANS1 " + to_string(model.centroids.len())
+        + " " + to_string(model.dims) + "\n"
+        + ml_join_ints(&micros) + "\n";
+}
+
+fn ml_kmeans_deserialize(text: &String) -> MlKMeansModel {
+    if text.len() < 11 || text.slice(0, 10) != "YEVKMEANS1" {
+        return ml_kmeans_untrained();
+    }
+    let head = ml_parse_ints(text, 10, 2);
+    if head.len() != 3 || head[0] <= 0 || head[1] <= 0 {
+        return ml_kmeans_untrained();
+    }
+    let first = ml_parse_int_at(text, 10);
+    let second = ml_parse_int_at(text, first[1]);
+    let values = ml_parse_ints(text, second[1],
+        head[0] * head[1]);
+    if values.len() != head[0] * head[1] + 1 {
+        return ml_kmeans_untrained();
+    }
+    var model = ml_kmeans_untrained();
+    model.dims = head[1];
+    var c = 0;
+    while c < head[0] {
+        var centroid: List<Float> = [];
+        var d = 0;
+        while d < head[1] {
+            centroid.push(
+                toFloat(values[c * head[1] + d]) / 1000000.0);
+            d = d + 1;
+        }
+        model.centroids.push(centroid);
+        c = c + 1;
+    }
+    model.trained = true;
+    return model;
+}
+
+fn ml_mlp_serialize(model: &MlMlpModel) -> String {
+    if !model.trained {
+        return "";
+    }
+    var micros: List<Int> = [];
+    var i = 0;
+    while i < model.weights1.len() {
+        micros.push(ml_micro(model.weights1[i]));
+        i = i + 1;
+    }
+    i = 0;
+    while i < model.bias1.len() {
+        micros.push(ml_micro(model.bias1[i]));
+        i = i + 1;
+    }
+    i = 0;
+    while i < model.weights2.len() {
+        micros.push(ml_micro(model.weights2[i]));
+        i = i + 1;
+    }
+    micros.push(ml_micro(model.bias2));
+    return "YEVMLP1 " + to_string(model.dims) + " "
+        + to_string(model.hidden) + "\n"
+        + ml_join_ints(&micros) + "\n";
+}
+
+fn ml_mlp_deserialize(text: &String) -> MlMlpModel {
+    if text.len() < 8 || text.slice(0, 7) != "YEVMLP1" {
+        return ml_mlp_untrained();
+    }
+    let head = ml_parse_ints(text, 7, 2);
+    if head.len() != 3 || head[0] <= 0 || head[1] <= 0 {
+        return ml_mlp_untrained();
+    }
+    let dims = head[0];
+    let hidden = head[1];
+    let total = hidden * dims + hidden + hidden + 1;
+    let first = ml_parse_int_at(text, 7);
+    let second = ml_parse_int_at(text, first[1]);
+    let values = ml_parse_ints(text, second[1], total);
+    if values.len() != total + 1 {
+        return ml_mlp_untrained();
+    }
+    var model = ml_mlp_untrained();
+    model.dims = dims;
+    model.hidden = hidden;
+    var i = 0;
+    while i < hidden * dims {
+        model.weights1.push(toFloat(values[i]) / 1000000.0);
+        i = i + 1;
+    }
+    var h = 0;
+    while h < hidden {
+        model.bias1.push(
+            toFloat(values[hidden * dims + h]) / 1000000.0);
+        h = h + 1;
+    }
+    h = 0;
+    while h < hidden {
+        model.weights2.push(toFloat(
+            values[hidden * dims + hidden + h]) / 1000000.0);
+        h = h + 1;
+    }
+    model.bias2 = toFloat(values[total - 1]) / 1000000.0;
     model.trained = true;
     return model;
 }

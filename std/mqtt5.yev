@@ -40,13 +40,16 @@
 //     enforcement both directions, server DISCONNECT handling.
 //   * QoS 0/1/2 flows exactly as 3.1.1, with v5 acks.
 //
-// Honest limits: no TLS (mqtts:// -- see std/mqtt.yev), no
-// background keep-alive thread (call mqtt5_ping within the
-// negotiated interval, as with any single-threaded client),
-// tcp_connect reaches "localhost" or a dotted IPv4 literal
-// only (see std/dns.yev).
+// Honest limits: no background keep-alive thread (call
+// mqtt5_ping within the negotiated interval, as with any
+// single-threaded client); tcp_connect reaches "localhost"
+// or a dotted IPv4 literal only (see std/dns.yev). TLS
+// (mqtts://), automatic reconnect and a disk-persisted
+// offline queue are in the closure-stage-4 section at the
+// end of this unit.
 
 import "mqtt.yev";
+import "tls.yev";
 
 // Property identifiers (MQTT 5.0 section 2.2.2.2).
 const MQTT5_PROP_PAYLOAD_FORMAT: Int = 1;
@@ -3515,4 +3518,804 @@ fn mqtt5_disconnect(conn: &mut Mqtt5Conn) -> Unit {
 // after its will delay / session expiry).
 fn mqtt5_conn_close(conn: &mut Mqtt5Conn) -> Unit {
     mqtt5_conn_close_socket(conn);
+}
+
+// ---- closure stage 4: reconnect, offline queue, TLS ----
+//
+// Named gaps from docs/DEEPEN4_WAVE.md: no TLS, no automatic
+// reconnect, no persistence to disk, no verification against
+// a real broker (scripts/check_closure_stage4.py speaks
+// MQTT 5.0 from an independent Python peer, plain and over
+// TLS with a Python ssl server).
+
+struct Mqtt5QueuedPublish {
+    topic: String,
+    payload: String,
+    qos: Int,
+    retain: Bool
+}
+fn mqtt5_clone_queued(
+    item: &Mqtt5QueuedPublish) -> Mqtt5QueuedPublish {
+    return Mqtt5QueuedPublish {
+        topic: item.topic.slice(0, item.topic.len()),
+        payload: item.payload.slice(0, item.payload.len()),
+        qos: item.qos, retain: item.retain
+    };
+}
+// Offline queue persistence: binary, length-prefixed, so
+// payloads may contain any bytes. Format: "YEVQ1" then per
+// item qos(1) retain(1) topic_len(u32be) topic
+// payload_len(u32be) payload.
+fn mqtt5_u32be_string(value: Int) -> String {
+    return byte_string((value >> 24) & 255)
+        + byte_string((value >> 16) & 255)
+        + byte_string((value >> 8) & 255)
+        + byte_string(value & 255);
+}
+fn mqtt5_outbox_encode(
+    items: &List<Mqtt5QueuedPublish>) -> String {
+    var out = "YEVQ1";
+    var i = 0;
+    while i < items.len() {
+        out += byte_string(items[i].qos);
+        if items[i].retain {
+            out += byte_string(1);
+        } else {
+            out += byte_string(0);
+        }
+        out += mqtt5_u32be_string(items[i].topic.len());
+        out += items[i].topic.slice(
+            0, items[i].topic.len());
+        out += mqtt5_u32be_string(items[i].payload.len());
+        out += items[i].payload.slice(
+            0, items[i].payload.len());
+        i = i + 1;
+    }
+    return out;
+}
+struct Mqtt5Outbox {
+    ok: Bool,
+    error: String,
+    items: List<Mqtt5QueuedPublish>
+}
+fn mqtt5_outbox_decode(data: &String) -> Mqtt5Outbox {
+    if data.len() < 5 || data.slice(0, 5) != "YEVQ1" {
+        return Mqtt5Outbox {
+            ok: false, error: "not a YEVQ1 outbox",
+            items: []
+        };
+    }
+    var items: List<Mqtt5QueuedPublish> = [];
+    var pos = 5;
+    while pos < data.len() {
+        if pos + 6 > data.len() {
+            return Mqtt5Outbox {
+                ok: false, error: "truncated outbox item",
+                items: []
+            };
+        }
+        let qos = data.byte_at(pos);
+        let retain = data.byte_at(pos + 1) != 0;
+        pos = pos + 2;
+        if qos > 2 {
+            return Mqtt5Outbox {
+                ok: false, error: "bad QoS in outbox",
+                items: []
+            };
+        }
+        let topic_len = mqtt5_read_u32(data, pos);
+        pos = pos + 4;
+        if topic_len < 0 || pos + topic_len > data.len() {
+            return Mqtt5Outbox {
+                ok: false, error: "truncated outbox topic",
+                items: []
+            };
+        }
+        let topic = data.slice(pos, pos + topic_len);
+        pos = pos + topic_len;
+        if pos + 4 > data.len() {
+            return Mqtt5Outbox {
+                ok: false, error: "truncated outbox item",
+                items: []
+            };
+        }
+        let payload_len = mqtt5_read_u32(data, pos);
+        pos = pos + 4;
+        if payload_len < 0
+            || pos + payload_len > data.len() {
+            return Mqtt5Outbox {
+                ok: false,
+                error: "truncated outbox payload",
+                items: []
+            };
+        }
+        let payload = data.slice(pos, pos + payload_len);
+        pos = pos + payload_len;
+        items.push(Mqtt5QueuedPublish {
+            topic: topic, payload: payload,
+            qos: qos, retain: retain
+        });
+    }
+    return Mqtt5Outbox {
+        ok: true, error: "", items: items
+    };
+}
+fn mqtt5_outbox_save(path: &String,
+                     items: &List<Mqtt5QueuedPublish>)
+        -> Bool {
+    if path.len() == 0 {
+        return true;
+    }
+    // Atomic replace so a crash mid-write cannot truncate
+    // the previously persisted queue.
+    let tmp = path.slice(0, path.len()) + ".tmp";
+    var saved = write_file(&tmp, &mqtt5_outbox_encode(items));
+    if saved {
+        saved = fsync_file(&tmp);
+    }
+    if saved {
+        saved = rename_file(&tmp, path);
+    }
+    if !saved {
+        remove_file(&tmp);
+    }
+    return saved;
+}
+fn mqtt5_outbox_load(path: &String) -> Mqtt5Outbox {
+    if path.len() == 0 {
+        return Mqtt5Outbox {
+            ok: true, error: "", items: []
+        };
+    }
+    match read_file(path) {
+        Ok(data) => {
+            return mqtt5_outbox_decode(&data);
+        },
+        Err(message) => {
+            // A missing queue file is an empty queue; other
+            // errors are reported by the caller via ok=false
+            // only when the file exists but is unreadable --
+            // read_file does not distinguish, so treat any
+            // failure as empty-but-noted.
+            return Mqtt5Outbox {
+                ok: true, error: message, items: []
+            };
+        },
+    };
+}
+
+// A reconnecting session: remembers subscriptions and an
+// offline outbox (persisted when queue_path is non-empty).
+// Publish while disconnected queues QoS 1/2 messages instead
+// of losing them; connect resubscribes and flushes in order.
+struct Mqtt5Session {
+    host: String,
+    port: Int,
+    options: Mqtt5ConnectOptions,
+    conn: Mqtt5Conn,
+    connected: Bool,
+    subscriptions: List<Mqtt5Subscription>,
+    outbox: List<Mqtt5QueuedPublish>,
+    queue_path: String,
+    max_attempts: Int,
+    base_delay_ms: Int,
+    max_delay_ms: Int,
+    reconnects: Int,
+    last_error: String
+}
+fn mqtt5_session_new(host: &String, port: Int,
+                     options: &Mqtt5ConnectOptions,
+                     queue_path: &String) -> Mqtt5Session {
+    let loaded = mqtt5_outbox_load(queue_path);
+    let loaded_error = loaded.error.slice(
+        0, loaded.error.len());
+    var loaded_items: List<Mqtt5QueuedPublish> = [];
+    var li = 0;
+    while li < loaded.items.len() {
+        loaded_items.push(
+            mqtt5_clone_queued(&loaded.items[li]));
+        li = li + 1;
+    }
+    return Mqtt5Session {
+        host: host.slice(0, host.len()),
+        port: port,
+        options: mqtt5_clone_connect_options(options),
+        conn: mqtt5_dead_conn(),
+        connected: false,
+        subscriptions: [],
+        outbox: loaded_items,
+        queue_path: queue_path.slice(0, queue_path.len()),
+        max_attempts: 5,
+        base_delay_ms: 100,
+        max_delay_ms: 5000,
+        reconnects: 0,
+        last_error: loaded_error
+    };
+}
+// Exponential backoff delay for attempt n (0-based), capped.
+fn mqtt5_backoff_ms(base_delay_ms: Int, max_delay_ms: Int,
+                    attempt: Int) -> Int {
+    var delay = base_delay_ms;
+    var i = 0;
+    while i < attempt {
+        delay = delay * 2;
+        if delay > max_delay_ms {
+            delay = max_delay_ms;
+        }
+        i = i + 1;
+    }
+    if delay > max_delay_ms {
+        delay = max_delay_ms;
+    }
+    if delay < 0 {
+        delay = 0;
+    }
+    return delay;
+}
+fn mqtt5_session_persist(session: &Mqtt5Session) -> Bool {
+    return mqtt5_outbox_save(
+        &session.queue_path, &session.outbox);
+}
+fn mqtt5_session_flush(session: &mut Mqtt5Session) -> Bool {
+    while session.outbox.len() > 0 {
+        let item = mqtt5_clone_queued(&session.outbox[0]);
+        if !mqtt5_publish_simple(&mut session.conn,
+                &item.topic, &item.payload, item.qos,
+                item.retain) {
+            session.connected = false;
+            session.last_error = session.conn.last_error
+                .slice(0, session.conn.last_error.len());
+            mqtt5_session_persist(session);
+            return false;
+        }
+        match session.outbox.remove(0) {
+            Some(done) => {},
+            None => {},
+        };
+        mqtt5_session_persist(session);
+    }
+    return true;
+}
+// Connect with retries and exponential backoff; on success
+// resubscribe everything recorded and flush the outbox.
+fn mqtt5_session_connect(session: &mut Mqtt5Session) -> Bool {
+    var attempt = 0;
+    var attempts = session.max_attempts;
+    if attempts < 1 {
+        attempts = 1;
+    }
+    while attempt < attempts {
+        if attempt > 0 {
+            sleep_ms(mqtt5_backoff_ms(
+                session.base_delay_ms,
+                session.max_delay_ms, attempt - 1));
+            session.reconnects = session.reconnects + 1;
+        }
+        let result = mqtt5_connect(
+            &session.host, session.port, &session.options);
+        if result.ok {
+            session.conn = mqtt5_clone_conn(&result.conn);
+            session.connected = true;
+            session.last_error = "";
+            if session.subscriptions.len() > 0 {
+                let props = mqtt5_properties();
+                var subs_copy: List<Mqtt5Subscription> = [];
+                var si = 0;
+                while si < session.subscriptions.len() {
+                    subs_copy.push(Mqtt5Subscription {
+                        filter: session.subscriptions[si]
+                            .filter.slice(0, session
+                                .subscriptions[si]
+                                .filter.len()),
+                        qos: session.subscriptions[si].qos,
+                        no_local: session.subscriptions[si]
+                            .no_local,
+                        retain_as_published: session
+                            .subscriptions[si]
+                            .retain_as_published,
+                        retain_handling: session
+                            .subscriptions[si]
+                            .retain_handling
+                    });
+                    si = si + 1;
+                }
+                let codes = mqtt5_subscribe_many(
+                    &mut session.conn, &subs_copy, &props);
+                if codes.len()
+                    != session.subscriptions.len() {
+                    session.connected = false;
+                    session.last_error =
+                        "resubscribe failed after reconnect";
+                    return false;
+                }
+            }
+            return mqtt5_session_flush(session);
+        }
+        session.last_error = result.error.slice(
+            0, result.error.len());
+        attempt = attempt + 1;
+    }
+    session.connected = false;
+    return false;
+}
+struct Mqtt5SessionPublish {
+    ok: Bool,
+    queued: Bool,
+    error: String
+}
+// Publish through the session. QoS 1/2 while disconnected
+// (or when the send fails) is queued and persisted; QoS 0
+// while disconnected is an error, never silently dropped
+// or silently queued.
+fn mqtt5_session_publish(session: &mut Mqtt5Session,
+                         topic: &String,
+                         payload: &String, qos: Int,
+                         retain: Bool)
+        -> Mqtt5SessionPublish {
+    if session.connected
+        && mqtt5_publish_simple(&mut session.conn, topic,
+            payload, qos, retain) {
+        return Mqtt5SessionPublish {
+            ok: true, queued: false, error: ""
+        };
+    }
+    if session.connected {
+        session.connected = false;
+        session.last_error = session.conn.last_error.slice(
+            0, session.conn.last_error.len());
+    }
+    if qos == 0 {
+        return Mqtt5SessionPublish {
+            ok: false, queued: false,
+            error: "not connected (QoS 0 is not queued)"
+        };
+    }
+    session.outbox.push(Mqtt5QueuedPublish {
+        topic: topic.slice(0, topic.len()),
+        payload: payload.slice(0, payload.len()),
+        qos: qos, retain: retain
+    });
+    if !mqtt5_session_persist(session) {
+        return Mqtt5SessionPublish {
+            ok: false, queued: true,
+            error: "queued in memory; persisting failed"
+        };
+    }
+    return Mqtt5SessionPublish {
+        ok: true, queued: true, error: ""
+    };
+}
+// Record a subscription (deduplicated by filter) and send it
+// now when connected. Returns granted QoS, -1 on failure,
+// -2 when recorded offline for the next connect.
+fn mqtt5_session_subscribe(session: &mut Mqtt5Session,
+                           filter: &String,
+                           qos: Int) -> Int {
+    var found = false;
+    var i = 0;
+    while i < session.subscriptions.len() {
+        if &session.subscriptions[i].filter == filter {
+            session.subscriptions[i].qos = qos;
+            found = true;
+        }
+        i = i + 1;
+    }
+    if !found {
+        session.subscriptions.push(
+            mqtt5_subscription(filter, qos));
+    }
+    if !session.connected {
+        return 0 - 2;
+    }
+    let granted = mqtt5_subscribe(
+        &mut session.conn, filter, qos);
+    if granted < 0 {
+        session.connected = false;
+    }
+    return granted;
+}
+fn mqtt5_session_recv(session: &mut Mqtt5Session)
+        -> Mqtt5RecvResult {
+    if !session.connected {
+        return Mqtt5RecvResult {
+            ok: false, error: "not connected",
+            message: mqtt5_empty_message()
+        };
+    }
+    let result = mqtt5_recv_message(&mut session.conn);
+    if !result.ok {
+        session.connected = false;
+        session.last_error = result.error.slice(
+            0, result.error.len());
+    }
+    return Mqtt5RecvResult {
+        ok: result.ok,
+        error: result.error.slice(0, result.error.len()),
+        message: mqtt5_clone_message(&result.message)
+    };
+}
+fn mqtt5_session_disconnect(session: &mut Mqtt5Session)
+        -> Unit {
+    if session.connected {
+        mqtt5_disconnect(&mut session.conn);
+    }
+    session.connected = false;
+    mqtt5_session_persist(session);
+}
+
+// ---- MQTT over TLS (mqtts://) ----
+//
+// Same MQTT 5.0 codec over the verified TLS client in
+// std/tls.yev (certificate + hostname verification is
+// mandatory; there is no skip-verify). QoS 0/1/2 publish,
+// subscribe, receive with acknowledgement, ping, disconnect.
+struct Mqtt5TlsConn {
+    tls: List<TlsClient>,
+    buffer: String,
+    closed: Bool,
+    next_packet_id: Int,
+    inbox: List<Mqtt5Message>,
+    last_error: String,
+    session_present: Bool
+}
+struct Mqtt5TlsResult {
+    ok: Bool,
+    error: String,
+    conn: Mqtt5TlsConn
+}
+fn mqtt5_tls_dead() -> Mqtt5TlsConn {
+    return Mqtt5TlsConn {
+        tls: [], buffer: "", closed: true,
+        next_packet_id: 1, inbox: [],
+        last_error: "", session_present: false
+    };
+}
+fn mqtt5_tls_send(conn: &mut Mqtt5TlsConn,
+                  packet: &String) -> Bool {
+    if conn.closed || conn.tls.len() == 0 {
+        conn.last_error = "TLS connection closed";
+        return false;
+    }
+    if !tls_send(&mut conn.tls[0], packet) {
+        conn.closed = true;
+        conn.last_error = conn.tls[0].error.slice(
+            0, conn.tls[0].error.len());
+        return false;
+    }
+    return true;
+}
+fn mqtt5_tls_recv_packet(conn: &mut Mqtt5TlsConn)
+        -> MqttPacket {
+    loop {
+        let packet = mqtt_decode_packet(&conn.buffer);
+        if packet.complete {
+            if packet.ok {
+                conn.buffer = conn.buffer.slice(
+                    packet.consumed, conn.buffer.len());
+            } else {
+                conn.last_error = packet.error.slice(
+                    0, packet.error.len());
+                conn.closed = true;
+            }
+            return packet;
+        }
+        if conn.closed || conn.tls.len() == 0 {
+            return mqtt_packet_error(
+                &"TLS connection closed");
+        }
+        let chunk = tls_recv(&mut conn.tls[0]);
+        if chunk.len() == 0 {
+            conn.closed = true;
+            if conn.tls[0].error.len() > 0 {
+                conn.last_error = conn.tls[0].error.slice(
+                    0, conn.tls[0].error.len());
+            } else {
+                conn.last_error =
+                    "server closed the TLS connection";
+            }
+            return mqtt_packet_error(&conn.last_error);
+        }
+        conn.buffer += chunk;
+        if conn.buffer.len() > MQTT_MAX_PACKET + 8 {
+            conn.closed = true;
+            conn.last_error = "packet too large";
+            return mqtt_packet_error(&conn.last_error);
+        }
+    }
+    return mqtt_packet_error(&"TLS connection closed");
+}
+// Connect to an mqtts:// broker. `host` is dialled,
+// `server_name` is verified against the certificate (SNI),
+// `ca_pem` is the trust anchor bundle.
+fn mqtt5_connect_tls(host: &String, port: Int,
+                     server_name: &String,
+                     ca_pem: &String,
+                     options: &Mqtt5ConnectOptions)
+        -> Mqtt5TlsResult {
+    let packet = mqtt5_connect_packet(options);
+    if packet.len() == 0 {
+        return Mqtt5TlsResult {
+            ok: false, error: "invalid connect options",
+            conn: mqtt5_tls_dead()
+        };
+    }
+    match tls_connect(host, port, server_name, ca_pem,
+            &"mqtt") {
+        Ok(client) => {
+            var conn = mqtt5_tls_dead();
+            conn.tls.push(client);
+            conn.closed = false;
+            if !mqtt5_tls_send(&mut conn, &packet) {
+                let message = conn.last_error.slice(
+                    0, conn.last_error.len());
+                return Mqtt5TlsResult {
+                    ok: false, error: message,
+                    conn: mqtt5_tls_dead()
+                };
+            }
+            let reply = mqtt5_tls_recv_packet(&mut conn);
+            if !reply.ok {
+                let message = conn.last_error.slice(
+                    0, conn.last_error.len());
+                return Mqtt5TlsResult {
+                    ok: false, error: message,
+                    conn: mqtt5_tls_dead()
+                };
+            }
+            let connack = mqtt5_parse_connack(&reply);
+            if !connack.ok {
+                return Mqtt5TlsResult {
+                    ok: false, error: connack.error.slice(
+                        0, connack.error.len()),
+                    conn: mqtt5_tls_dead()
+                };
+            }
+            if connack.reason != 0 {
+                return Mqtt5TlsResult {
+                    ok: false,
+                    error: "CONNACK reason "
+                        + to_string(connack.reason),
+                    conn: mqtt5_tls_dead()
+                };
+            }
+            conn.session_present = connack.session_present;
+            return Mqtt5TlsResult {
+                ok: true, error: "", conn: conn
+            };
+        },
+        Err(message) => {
+            return Mqtt5TlsResult {
+                ok: false,
+                error: "TLS: " + message,
+                conn: mqtt5_tls_dead()
+            };
+        },
+    };
+}
+fn mqtt5_tls_allocate_id(conn: &mut Mqtt5TlsConn) -> Int {
+    let id = conn.next_packet_id;
+    conn.next_packet_id = conn.next_packet_id + 1;
+    if conn.next_packet_id > 65535 {
+        conn.next_packet_id = 1;
+    }
+    return id;
+}
+// Handle one inbound packet that is not the awaited ack:
+// queue publishes (acking QoS 1/2), answer pings. Returns
+// 1 handled, 0 unexpected, -1 protocol/transport error.
+fn mqtt5_tls_handle_background(conn: &mut Mqtt5TlsConn,
+                               packet: &MqttPacket) -> Int {
+    if packet.packet_type == MQTT_PUBLISH {
+        let parsed = mqtt5_parse_publish(packet);
+        if !parsed.ok {
+            conn.last_error = parsed.error.slice(
+                0, parsed.error.len());
+            conn.closed = true;
+            return 0 - 1;
+        }
+        let message = mqtt5_clone_message(&parsed.message);
+        if message.qos == 1 {
+            let props = mqtt5_properties();
+            if !mqtt5_tls_send(conn, &mqtt5_ack_packet(
+                    MQTT_PUBACK, message.packet_id, 0,
+                    &props)) {
+                return 0 - 1;
+            }
+        } else if message.qos == 2 {
+            let props = mqtt5_properties();
+            if !mqtt5_tls_send(conn, &mqtt5_ack_packet(
+                    MQTT_PUBREC, message.packet_id, 0,
+                    &props)) {
+                return 0 - 1;
+            }
+        }
+        conn.inbox.push(message);
+        return 1;
+    }
+    if packet.packet_type == MQTT_PUBREL {
+        let ack = mqtt5_parse_ack(packet);
+        if !ack.ok {
+            conn.last_error = ack.error.slice(
+                0, ack.error.len());
+            conn.closed = true;
+            return 0 - 1;
+        }
+        let props = mqtt5_properties();
+        if !mqtt5_tls_send(conn, &mqtt5_ack_packet(
+                MQTT_PUBCOMP, ack.packet_id, 0, &props)) {
+            return 0 - 1;
+        }
+        return 1;
+    }
+    if packet.packet_type == MQTT_PINGRESP {
+        return 1;
+    }
+    if packet.packet_type == MQTT_DISCONNECT {
+        conn.closed = true;
+        conn.last_error = "server sent DISCONNECT";
+        return 0 - 1;
+    }
+    return 0;
+}
+fn mqtt5_tls_wait_ack(conn: &mut Mqtt5TlsConn,
+                      packet_id: Int, qos: Int) -> Bool {
+    var stage = 1;
+    loop {
+        let packet = mqtt5_tls_recv_packet(conn);
+        if !packet.ok {
+            return false;
+        }
+        if qos == 1 && packet.packet_type == MQTT_PUBACK {
+            let ack = mqtt5_parse_ack(&packet);
+            return ack.ok && ack.packet_id == packet_id
+                && ack.reason < 128;
+        }
+        if qos == 2 && stage == 1
+            && packet.packet_type == MQTT_PUBREC {
+            let ack = mqtt5_parse_ack(&packet);
+            if !ack.ok || ack.packet_id != packet_id
+                || ack.reason >= 128 {
+                return false;
+            }
+            let props = mqtt5_properties();
+            if !mqtt5_tls_send(conn, &mqtt5_ack_packet(
+                    MQTT_PUBREL, packet_id, 0, &props)) {
+                return false;
+            }
+            stage = 2;
+        } else if qos == 2 && stage == 2
+            && packet.packet_type == MQTT_PUBCOMP {
+            let ack = mqtt5_parse_ack(&packet);
+            return ack.ok && ack.packet_id == packet_id
+                && ack.reason < 128;
+        } else if mqtt5_tls_handle_background(conn, &packet)
+            <= 0 {
+            if conn.last_error.len() == 0 {
+                conn.last_error = "unexpected packet "
+                    + mqtt_packet_type_name(
+                        packet.packet_type);
+            }
+            return false;
+        }
+    }
+    return false;
+}
+fn mqtt5_tls_publish(conn: &mut Mqtt5TlsConn,
+                     topic: &String, payload: &String,
+                     qos: Int, retain: Bool) -> Bool {
+    var options = mqtt5_publish_options(qos);
+    options.retain = retain;
+    if qos > 0 {
+        options.packet_id = mqtt5_tls_allocate_id(conn);
+    }
+    let packet = mqtt5_publish_packet(topic, payload,
+        &options);
+    if packet.len() == 0 {
+        conn.last_error = "invalid publish options";
+        return false;
+    }
+    if !mqtt5_tls_send(conn, &packet) {
+        return false;
+    }
+    if qos == 0 {
+        return true;
+    }
+    return mqtt5_tls_wait_ack(conn, options.packet_id, qos);
+}
+fn mqtt5_tls_subscribe(conn: &mut Mqtt5TlsConn,
+                       filter: &String, qos: Int) -> Int {
+    let packet_id = mqtt5_tls_allocate_id(conn);
+    var subs: List<Mqtt5Subscription> = [
+        mqtt5_subscription(filter, qos)
+    ];
+    let props = mqtt5_properties();
+    if !mqtt5_tls_send(conn, &mqtt5_subscribe_packet(
+            packet_id, &subs, &props)) {
+        return 0 - 1;
+    }
+    loop {
+        let packet = mqtt5_tls_recv_packet(conn);
+        if !packet.ok {
+            return 0 - 1;
+        }
+        if packet.packet_type == MQTT_SUBACK {
+            let suback = mqtt5_parse_suback(&packet);
+            if !suback.ok
+                || suback.packet_id != packet_id
+                || suback.reasons.len() == 0 {
+                return 0 - 1;
+            }
+            return suback.reasons[0];
+        }
+        if mqtt5_tls_handle_background(conn, &packet) <= 0 {
+            return 0 - 1;
+        }
+    }
+    return 0 - 1;
+}
+fn mqtt5_tls_recv_message(conn: &mut Mqtt5TlsConn)
+        -> Mqtt5RecvResult {
+    loop {
+        if conn.inbox.len() > 0 {
+            match conn.inbox.remove(0) {
+                Some(message) => {
+                    return Mqtt5RecvResult {
+                        ok: true, error: "",
+                        message: message
+                    };
+                },
+                None => {},
+            };
+        }
+        let packet = mqtt5_tls_recv_packet(conn);
+        if !packet.ok {
+            return Mqtt5RecvResult {
+                ok: false,
+                error: conn.last_error.slice(
+                    0, conn.last_error.len()),
+                message: mqtt5_empty_message()
+            };
+        }
+        if mqtt5_tls_handle_background(conn, &packet) <= 0 {
+            return Mqtt5RecvResult {
+                ok: false,
+                error: conn.last_error.slice(
+                    0, conn.last_error.len()),
+                message: mqtt5_empty_message()
+            };
+        }
+    }
+    return Mqtt5RecvResult {
+        ok: false, error: "connection closed",
+        message: mqtt5_empty_message()
+    };
+}
+fn mqtt5_tls_ping(conn: &mut Mqtt5TlsConn) -> Bool {
+    if !mqtt5_tls_send(conn, &mqtt_pingreq_packet()) {
+        return false;
+    }
+    loop {
+        let packet = mqtt5_tls_recv_packet(conn);
+        if !packet.ok {
+            return false;
+        }
+        if packet.packet_type == MQTT_PINGRESP {
+            return packet.body.len() == 0;
+        }
+        if mqtt5_tls_handle_background(conn, &packet) <= 0 {
+            return false;
+        }
+    }
+    return false;
+}
+fn mqtt5_tls_disconnect(conn: &mut Mqtt5TlsConn) -> Unit {
+    if !conn.closed {
+        let props = mqtt5_properties();
+        mqtt5_tls_send(conn,
+            &mqtt5_disconnect_packet(0, &props));
+    }
+    if conn.tls.len() > 0 {
+        tls_close(&mut conn.tls[0]);
+    }
+    conn.closed = true;
 }

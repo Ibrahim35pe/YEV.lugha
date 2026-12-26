@@ -1,8 +1,9 @@
 // YEV standard library: math (written in YEV).
 //
 // Catalogued surface (spec ch20.4 yev.math; signatures there are
-// preliminary and YEV has no overloading, so Int forms keep the
-// plain name and Float forms take the _float suffix):
+// preliminary; Int forms keep the plain name and Float forms take
+// the _float suffix, a naming split kept from before free-function
+// overloading existed so existing callers do not break):
 //   abs/min/max/clamp/sign/pow          Int, plus *_float forms
 //   floor/ceil/round/trunc/sqrt/exp/ln/log10/sin/cos/tan/asin/
 //   acos/atan2/radians/degrees/lerp     *_float (round_float is
@@ -171,7 +172,7 @@ fn gcd(a: Int, b: Int) -> Int {
 }
 
 // --- Extended math helpers ---
-fn sign(x: Int) -> Int {
+fn sign_int(x: Int) -> Int {
     if x > 0 {
         return 1;
     }

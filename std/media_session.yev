@@ -1080,3 +1080,314 @@ fn msess_sleep_timer_ms(s: &MsessSession, minutes: Int) -> Int {
     if !msess_has_current(s) { return 0 - 1; }
     return msess_remaining_ms(s);
 }
+
+// ---------- closure stage 9: pitch, crossfade run, persistence ----------
+// Playback-rate pitch model: without time-stretch correction a
+// speed change shifts pitch by 12*log2(speed) semitones; with
+// correction the resample ratio is the speed itself. The
+// crossfade runner advances an equal-power fade over logical
+// time. Session persistence encodes queue + position + modes
+// as text so playback survives process death; titles/artists
+// are percent-escaped for the separators.
+fn msess_ln(x: Float) -> Float {
+    var v = x;
+    var halvings = 0;
+    while v > 1.5 {
+        v = photo_sqrt_msess(v);
+        halvings = halvings + 1;
+    }
+    while v < 0.75 {
+        v = photo_sqrt_msess(v);
+        halvings = halvings + 1;
+    }
+    let t = (v - 1.0) / (v + 1.0);
+    var term = t;
+    var sum = 0.0;
+    var n = 1;
+    while n <= 31 {
+        sum = sum + term / toFloat(n);
+        term = term * t * t;
+        n = n + 2;
+    }
+    var scale = 2.0;
+    var i = 0;
+    while i < halvings {
+        scale = scale * 2.0;
+        i = i + 1;
+    }
+    return scale * sum;
+}
+fn photo_sqrt_msess(x: Float) -> Float {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    var guess = x;
+    if guess < 1.0 {
+        guess = 1.0;
+    }
+    var i = 0;
+    while i < 60 {
+        guess = (guess + x / guess) / 2.0;
+        i = i + 1;
+    }
+    return guess;
+}
+// Pitch shift in milli-semitones for a speed in milli-units
+// (1000 = normal). 2000 -> +12000, 500 -> -12000.
+fn msess_pitch_shift_milli_semitones(speed_milli: Int) -> Int {
+    if speed_milli <= 0 {
+        return 0;
+    }
+    let ratio = toFloat(speed_milli) / 1000.0;
+    let semis = 12.0 * msess_ln(ratio) / 0.6931471805599453;
+    if semis >= 0.0 {
+        return toInt(semis * 1000.0 + 0.5);
+    }
+    return 0 - toInt((0.0 - semis) * 1000.0 + 0.5);
+}
+// Resample ratio (milli) a pitch-correcting player must apply.
+fn msess_resample_ratio_milli(speed_milli: Int) -> Int {
+    if speed_milli <= 0 {
+        return 1000;
+    }
+    return speed_milli;
+}
+struct MsessCrossfade {
+    from_id: Int,
+    to_id: Int,
+    duration_ms: Int,
+    elapsed_ms: Int,
+    active: Bool
+}
+fn msess_crossfade_start(from_id: Int, to_id: Int,
+        duration_ms: Int) -> Option<MsessCrossfade> {
+    if duration_ms <= 0 || from_id == to_id {
+        return Option::None;
+    }
+    return Option::Some(MsessCrossfade {
+        from_id: from_id, to_id: to_id,
+        duration_ms: duration_ms, elapsed_ms: 0, active: true
+    });
+}
+// Advance the fade; returns [from_gain_milli, to_gain_milli,
+// finished(0/1)] with equal-power gains.
+fn msess_crossfade_advance(fade: &mut MsessCrossfade,
+        elapsed_ms: Int) -> List<Int> {
+    if !fade.active || elapsed_ms < 0 {
+        let gains = msess_crossfade_gains_milli(
+            fade.elapsed_ms * 1000 / fade.duration_ms);
+        return [gains[0], gains[1], 0];
+    }
+    fade.elapsed_ms = fade.elapsed_ms + elapsed_ms;
+    var finished = 0;
+    if fade.elapsed_ms >= fade.duration_ms {
+        fade.elapsed_ms = fade.duration_ms;
+        fade.active = false;
+        finished = 1;
+    }
+    let gains = msess_crossfade_gains_milli(
+        fade.elapsed_ms * 1000 / fade.duration_ms);
+    return [gains[0], gains[1], finished];
+}
+fn msess_escape_field(s: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 37 {
+            out = &out + &"%25";
+        } else if b == 124 {
+            out = &out + &"%7C";
+        } else if b == 10 {
+            out = &out + &"%0A";
+        } else if b == 13 {
+            out = &out + &"%0D";
+        } else {
+            out = &out + &byte_string(b);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn msess_unescape_field(s: &String) -> Option<String> {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        if s.byte_at(i) == 37 {
+            if i + 2 >= s.len() {
+                return Option::None;
+            }
+            let code = s.slice(i + 1, i + 3);
+            if code == "25" {
+                out = &out + &"%";
+            } else if code == "7C" {
+                out = &out + &"|";
+            } else if code == "0A" {
+                out = &out + &"\n";
+            } else if code == "0D" {
+                out = &out + &"\r";
+            } else {
+                return Option::None;
+            }
+            i = i + 3;
+        } else {
+            out = &out + &byte_string(s.byte_at(i));
+            i = i + 1;
+        }
+    }
+    return Option::Some(out);
+}
+// "yev-msess1|current|position|speed|volume|muted|repeat|
+// shuffle" header line, then one "id|duration|title|artist"
+// line per queue item.
+fn msess_encode(s: &MsessSession) -> String {
+    var out = "yev-msess1|";
+    out = &out + &to_string(s.current);
+    out = &out + &"|";
+    out = &out + &to_string(s.position_ms);
+    out = &out + &"|";
+    out = &out + &to_string(s.speed_milli);
+    out = &out + &"|";
+    out = &out + &to_string(s.volume_percent);
+    out = &out + &"|";
+    if s.muted {
+        out = &out + &"1|";
+    } else {
+        out = &out + &"0|";
+    }
+    out = &out + &to_string(s.repeat_mode);
+    out = &out + &"|";
+    if s.shuffle {
+        out = &out + &"1\n";
+    } else {
+        out = &out + &"0\n";
+    }
+    var i = 0;
+    while i < s.queue.len() {
+        out = &out + &to_string(s.queue[i].id);
+        out = &out + &"|";
+        out = &out + &to_string(s.queue[i].duration_ms);
+        out = &out + &"|";
+        out = &out + &msess_escape_field(&s.queue[i].title);
+        out = &out + &"|";
+        out = &out + &msess_escape_field(&s.queue[i].artist);
+        out = &out + &"\n";
+        i = i + 1;
+    }
+    return out;
+}
+fn msess_parse_int(text: &String) -> Int {
+    if text.len() == 0 || text.len() > 12 {
+        return 0 - 2147483647;
+    }
+    var i = 0;
+    var sign = 1;
+    if text.byte_at(0) == 45 {
+        sign = 0 - 1;
+        i = 1;
+    }
+    if i >= text.len() {
+        return 0 - 2147483647;
+    }
+    var value = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b < 48 || b > 57 {
+            return 0 - 2147483647;
+        }
+        value = value * 10 + (b - 48);
+        i = i + 1;
+    }
+    return sign * value;
+}
+fn msess_split_fields(line: &String) -> List<String> {
+    var fields: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= line.len() {
+        if i == line.len() || line.byte_at(i) == 124 {
+            fields.push(line.slice(start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return fields;
+}
+// Restore a session in PAUSED state at the saved position
+// (never auto-plays after process death). Malformed text is
+// refused whole.
+fn msess_decode(text: &String) -> Option<MsessSession> {
+    var lines: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= text.len() {
+        if i == text.len() || text.byte_at(i) == 10 {
+            let line = text.slice(start, i);
+            if line.len() > 0 {
+                lines.push(line);
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if lines.len() == 0 {
+        return Option::None;
+    }
+    let head = msess_split_fields(&lines[0]);
+    if head.len() != 8 || head[0] != "yev-msess1" {
+        return Option::None;
+    }
+    var s = msess_new();
+    var li = 1;
+    while li < lines.len() {
+        let fields = msess_split_fields(&lines[li]);
+        if fields.len() != 4 {
+            return Option::None;
+        }
+        let id = msess_parse_int(&fields[0]);
+        let duration = msess_parse_int(&fields[1]);
+        if id == 0 - 2147483647 || duration <= 0 {
+            return Option::None;
+        }
+        var title = "";
+        var artist = "";
+        match msess_unescape_field(&fields[2]) {
+            Some(v) => { title = v; },
+            None => { return Option::None; }
+        };
+        match msess_unescape_field(&fields[3]) {
+            Some(v) => { artist = v; },
+            None => { return Option::None; }
+        };
+        if !msess_add_item(&mut s, id, &title, &artist, duration) {
+            return Option::None;
+        }
+        li = li + 1;
+    }
+    let current = msess_parse_int(&head[1]);
+    let position = msess_parse_int(&head[2]);
+    let speed = msess_parse_int(&head[3]);
+    let volume = msess_parse_int(&head[4]);
+    let repeat_mode = msess_parse_int(&head[6]);
+    if current < 0 - 1 || current >= s.queue.len()
+        || position < 0 || speed <= 0 || volume < 0
+        || volume > 100 || repeat_mode < 0 || repeat_mode > 2
+        || (head[5] != "0" && head[5] != "1")
+        || (head[7] != "0" && head[7] != "1") {
+        return Option::None;
+    }
+    s.current = current;
+    s.position_ms = position;
+    if current >= 0 && position > s.queue[current].duration_ms {
+        s.position_ms = s.queue[current].duration_ms;
+    }
+    s.speed_milli = speed;
+    s.volume_percent = volume;
+    s.muted = head[5] == "1";
+    s.repeat_mode = repeat_mode;
+    s.shuffle = head[7] == "1";
+    if s.queue.len() > 0 && current >= 0 {
+        s.state = MSESS_PAUSED;
+    }
+    return Option::Some(s);
+}
