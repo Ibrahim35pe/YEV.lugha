@@ -1404,6 +1404,18 @@ impl Loader {
                         reqs.push(v.clone());
                     }
                 }
+                // Optional target dependencies a feature may
+                // have enabled (closure12 stage 9): their
+                // requirement still picks the version to load.
+                for (target, n, v, optional) in &m.target_dependencies {
+                    if *optional
+                        && n == pkg
+                        && tools::host_target_matches(target)
+                        && !reqs.contains(v)
+                    {
+                        reqs.push(v.clone());
+                    }
+                }
                 reqs
             }
             None => Vec::new(),

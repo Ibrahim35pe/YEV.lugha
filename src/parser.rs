@@ -55,9 +55,10 @@ pub struct Parser {
     /// closure body, where `yield` is not allowed).
     in_generator: usize,
     /// True while parsing an `actor` body, where `async`/
-    /// `generator`/contract methods are rejected with an
+    /// `generator` methods are rejected with an
     /// actor-specific diagnostic (the handler runs on the actor
-    /// thread; see `parse_actor`).
+    /// thread; see `parse_actor`). Contract clauses on
+    /// handlers are supported (closure batch 12).
     in_actor: bool,
     /// Nesting depth of pattern `let`s whose continuation (the
     /// rest of the block) is still being parsed. Each one nests
@@ -107,6 +108,14 @@ pub struct Parser {
     /// the ancestor/trait whose contract this method inherits
     /// (`override` methods and trait implementations only).
     pending_contract_parent: Option<String>,
+    /// Set by `parse_class` around a method parse when the
+    /// `lazy` member modifier was consumed before
+    /// `generator fn`. A class lazy method keeps its
+    /// historical eager-body form (a class `self` is a
+    /// reference type and cannot cross to a producer
+    /// thread); with contract clauses its `ensures` is
+    /// still checked per yielded element in that body.
+    pending_lazy_method: bool,
     /// Parent class of each class declared earlier in this
     /// file, so an `override` method in a later inherent
     /// `impl` block can find the contract it inherits.
@@ -410,6 +419,7 @@ impl Parser {
             contract_registry: std::collections::HashMap::new(),
             classes_with_invariant: std::collections::HashSet::new(),
             pending_contract_parent: None,
+            pending_lazy_method: false,
             class_parents: std::collections::HashMap::new(),
         }
     }
@@ -1109,7 +1119,9 @@ impl Parser {
                     } else {
                         None
                     };
+                    self.pending_lazy_method = m_lazy;
                     let parsed = self.parse_fn(Some(&name), manns, false);
+                    self.pending_lazy_method = false;
                     self.pending_contract_parent = None;
                     let (mut method, meta, extras) = parsed?;
                     if m_static {
@@ -1317,6 +1329,7 @@ impl Parser {
                         name: String::new(),
                         is_async: false,
                         async_postfix: false,
+                        is_init: false,
                         span,
                         type_params: Vec::new(),
                         params: Vec::new(),
@@ -1594,6 +1607,7 @@ impl Parser {
             name,
             is_async: async_prefix || async_postfix,
             async_postfix,
+            is_init: false,
             span,
             type_params,
             params,
@@ -1668,6 +1682,7 @@ impl Parser {
             name: format!("${kw}${name}"),
             is_async: false,
             async_postfix: false,
+            is_init: false,
             span,
             type_params: Vec::new(),
             params,
@@ -1769,6 +1784,13 @@ impl Parser {
         let run_name = format!("${name}$run");
         let mut fields: Vec<(String, TypeExpr, Span)> = Vec::new();
         let mut methods: Vec<FnDecl> = Vec::new();
+        // Synthetic declarations a handler expands to (the
+        // `$contract$...` inner body of a handler with
+        // requires/ensures, closure batch 12): they live on
+        // the state impl beside the handlers but are not
+        // messages, so no variant/handle method is generated
+        // for them.
+        let mut hidden_methods: Vec<FnDecl> = Vec::new();
         while *self.peek() != Tok::RBrace {
             let member_fields = fields.len();
             let member_methods = methods.len();
@@ -1791,7 +1813,7 @@ impl Parser {
                 self.in_actor = saved_actor;
                 let (method, _meta, extra_methods) = parsed?;
                 methods.push(method);
-                methods.extend(extra_methods);
+                hidden_methods.extend(extra_methods);
             } else if self.at_property_decl() {
                 return Err(Diagnostic::new(
                     self.span(),
@@ -2043,6 +2065,7 @@ impl Parser {
                     name: method.name.clone(),
                     is_async: false,
                     async_postfix: false,
+                    is_init: false,
                     span: mspan,
                     type_params: Vec::new(),
                     params,
@@ -2182,6 +2205,7 @@ impl Parser {
                     name: method.name.clone(),
                     is_async: false,
                     async_postfix: false,
+                    is_init: false,
                     span: mspan,
                     type_params: Vec::new(),
                     params,
@@ -2245,6 +2269,7 @@ impl Parser {
                 name,
                 is_async: false,
                 async_postfix: false,
+                is_init: false,
                 span: mspan,
                 type_params: Vec::new(),
                 params,
@@ -2643,6 +2668,7 @@ impl Parser {
                 name: lname.to_string(),
                 is_async: false,
                 async_postfix: false,
+                is_init: false,
                 span,
                 type_params: Vec::new(),
                 params: vec![self_ref(span)],
@@ -2691,6 +2717,7 @@ impl Parser {
             name: "spawn".to_string(),
             is_async: false,
             async_postfix: false,
+            is_init: false,
             span,
             type_params: Vec::new(),
             params: spawn_params,
@@ -2846,6 +2873,7 @@ impl Parser {
             name: run_name,
             is_async: false,
             async_postfix: false,
+            is_init: false,
             span,
             type_params: type_params.iter().map(|n| (n.clone(), None)).collect(),
             params: vec![
@@ -2937,6 +2965,7 @@ impl Parser {
             },
         };
 
+        methods.extend(hidden_methods);
         Ok(vec![
             Item::Struct(StructDecl {
                 derives: Vec::new(),
@@ -3382,6 +3411,8 @@ impl Parser {
                 "`static` applies to a class/impl method (an associated function); a free function is already static",
             ));
         }
+        let pending_lazy_method = self.pending_lazy_method;
+        self.pending_lazy_method = false;
         let is_lazy = if self.at_lazy_generator_decl() {
             self.bump(); // `lazy`
             true
@@ -3614,21 +3645,23 @@ impl Parser {
             requires = requires2;
             ensures = ensures2;
         }
+        // Class `lazy generator fn` with contracts keeps
+        // the eager body (see pending_lazy_method) but
+        // checks `ensures` per element there instead of
+        // binding the whole List as `result`.
+        let class_lazy_contract = pending_lazy_method
+            && !is_lazy
+            && (!requires.is_empty() || !ensures.is_empty())
+            && !self.preserve_source;
+        // Closure batch 12: contracts on actor handlers and
+        // on `lazy generator fn` are supported. An actor
+        // handler's wrapper runs on the actor thread (the
+        // `$contract$...` inner is a hidden state method, not
+        // a message); a lazy generator checks `requires` in
+        // the caller before the producer spawns and `ensures`
+        // per yielded element in the producer (see the
+        // is_lazy expansion below).
         if !requires.is_empty() || !ensures.is_empty() {
-            if self.in_actor {
-                return Err(Diagnostic::new(
-                    span,
-                    "E002",
-                    "contract clauses (`requires`/`ensures`) are not supported on actor methods; check inside the handler body",
-                ));
-            }
-            if is_lazy {
-                return Err(Diagnostic::new(
-                    span,
-                    "E002",
-                    "contract clauses (`requires`/`ensures`) are not supported on `lazy generator fn`; check inside the body",
-                ));
-            }
             // Trait implementations may carry clauses: they are
             // merged with the trait's contract (precondition
             // weakened, postcondition strengthened) by
@@ -3649,13 +3682,27 @@ impl Parser {
         self.in_generator = saved_generator;
         let mut body = body?;
         let mut extra: Vec<FnDecl> = Vec::new();
+        let mut lazy_contract_done = false;
         if self.preserve_source {
             // Body and return type stay as written; the
             // generator kind is recorded on the declaration.
         } else if is_generator && !is_lazy {
             let elem = ret.clone();
             ret = TypeExpr::List(Box::new(elem.clone()), span);
-            body = generator_body(body, &elem, span)?;
+            if class_lazy_contract {
+                lazy_contract_done = true;
+                let source = self.source_name.clone();
+                let (requires_stmts, snapshot_stmts, ensures_stmts) =
+                    lazy_contract_parts(owner, &name, requires.clone(), ensures.clone(), &source)?;
+                let mut checked = generator_body(body, &elem, span, &ensures_stmts)?;
+                let mut stmts = requires_stmts;
+                stmts.extend(snapshot_stmts);
+                stmts.extend(checked.stmts);
+                checked.stmts = stmts;
+                body = checked;
+            } else {
+                body = generator_body(body, &elem, span, &[])?;
+            }
         } else if is_lazy {
             let elem = ret.clone();
             ret = TypeExpr::Generic("Generator".to_string(), vec![elem.clone()], span);
@@ -3666,6 +3713,23 @@ impl Parser {
                 TypeExpr::Generic("Channel".to_string(), vec![elem.clone()], span),
                 span,
             ));
+            // Contract clauses (closure batch 12): requires
+            // run in the wrapper before spawning, old(...)
+            // snapshots at producer entry, ensures per yield.
+            let (requires_stmts, snapshot_stmts, ensures_stmts) =
+                if requires.is_empty() && ensures.is_empty() {
+                    (Vec::new(), Vec::new(), Vec::new())
+                } else {
+                    lazy_contract_done = true;
+                    let source = self.source_name.clone();
+                    lazy_contract_parts(owner, &name, requires.clone(), ensures.clone(), &source)?
+                };
+            let mut producer_body = body;
+            if !snapshot_stmts.is_empty() {
+                let mut stmts = snapshot_stmts;
+                stmts.extend(producer_body.stmts);
+                producer_body.stmts = stmts;
+            }
             extra.push(FnDecl {
                 annotations: Vec::new(),
                 defaults: Vec::new(),
@@ -3684,13 +3748,21 @@ impl Parser {
                 name: producer_name.clone(),
                 is_async: false,
                 async_postfix: false,
+                is_init: false,
                 span,
                 type_params: type_params.clone(),
                 params: producer_params,
                 ret: named_ty("Unit", span),
-                body: lazy_generator_body(body, span)?,
+                body: lazy_generator_body(producer_body, span, &ensures_stmts)?,
             });
-            body = lazy_generator_wrapper(owner, &producer_name, &params, &elem, span);
+            let mut wrapper_body =
+                lazy_generator_wrapper(owner, &producer_name, &params, &elem, span);
+            if !requires_stmts.is_empty() {
+                let mut stmts = requires_stmts;
+                stmts.extend(wrapper_body.stmts);
+                wrapper_body.stmts = stmts;
+            }
+            body = wrapper_body;
         }
         let decl_defaults: Vec<Option<Expr>> = defaults.iter().map(|(_, d)| d.clone()).collect();
         {
@@ -3750,6 +3822,7 @@ impl Parser {
             name: name.clone(),
             is_async,
             async_postfix,
+            is_init,
             span,
             type_params: type_params.clone(),
             params: params.clone(),
@@ -3800,6 +3873,11 @@ impl Parser {
                         ensures: ensures.clone(),
                     },
                 );
+        }
+        if lazy_contract_done {
+            // Already expanded above; the declaration itself
+            // is the checking wrapper.
+            return Ok((decl, meta, extra));
         }
         let source = self.source_name.clone();
         let (wrapper, inner) = contract_wrap(
@@ -3922,6 +4000,7 @@ impl Parser {
                 name: method_name,
                 is_async: false,
                 async_postfix: false,
+                is_init: false,
                 span,
                 type_params: Vec::new(),
                 params,
@@ -4365,7 +4444,7 @@ impl Parser {
                     || matches!(self.peek2(), Tok::Ident(n)
                         if matches!(n.as_str(),
                             "pub" | "protected" | "private" | "final" | "override"
-                                | "abstract" | "get" | "set" | "generator" | "lazy" | "pure" | "inline" | "noinline" | "tailrec" | "static"));
+                                | "abstract" | "get" | "set" | "generator" | "lazy" | "pure" | "inline" | "noinline" | "tailrec" | "static" | "init"));
                 if !follows {
                     break;
                 }
@@ -7637,6 +7716,101 @@ fn rename_names_block(b: &mut Block, map: &std::collections::HashMap<String, Exp
     }
 }
 
+/// Display owner for contract messages: an actor handler's
+/// owner is the synthetic `$Name$State`, shown as `Name`.
+fn contract_display(owner: Option<&str>, name: &str) -> String {
+    match owner {
+        Some(owner) => {
+            let shown = owner
+                .strip_prefix('$')
+                .and_then(|rest| rest.strip_suffix("$State"))
+                .unwrap_or(owner);
+            format!("{shown}::{name}")
+        }
+        None => name.to_string(),
+    }
+}
+
+/// Contract parts for a `lazy generator fn` (closure batch
+/// 12): `requires` statements for the wrapper (checked in
+/// the caller, before the producer thread spawns),
+/// `old(...)` snapshot statements for the producer entry,
+/// and `ensures` check statements evaluated per yielded
+/// element in the producer with `result` bound to the
+/// element about to be sent. There is no final-element
+/// check on exhaustion: no `result` exists there.
+fn lazy_contract_parts(
+    owner: Option<&str>,
+    name: &str,
+    requires: Vec<Expr>,
+    mut ensures: Vec<Expr>,
+    source: &str,
+) -> PResult<(Vec<Stmt>, Vec<Stmt>, Vec<Stmt>)> {
+    let level = contract_level();
+    for clause in &requires {
+        if contains_old_call(clause) {
+            return Err(Diagnostic::new(
+                clause.span,
+                "E002",
+                "`old(...)` is only allowed in `ensures`; in `requires` the value is already the entry value",
+            ));
+        }
+    }
+    let mut old_snapshots: Vec<Expr> = Vec::new();
+    for clause in &mut ensures {
+        extract_old(clause, &mut old_snapshots)?;
+    }
+    let display = contract_display(owner, name);
+    let requires_stmts: Vec<Stmt> = requires
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let msg = contract_msg(
+                &format!("precondition #{}", i + 1),
+                &display,
+                c.span,
+                source,
+            );
+            contract_check_stmt(c, msg, level >= CONTRACT_PRE)
+        })
+        .collect();
+    let mut snapshot_stmts: Vec<Stmt> = Vec::new();
+    if level >= CONTRACT_ENSURE {
+        for (i, snapshot) in old_snapshots.into_iter().enumerate() {
+            snapshot_stmts.push(Stmt::Let {
+                name: format!("$old{i}"),
+                span: snapshot.span,
+                mutable: false,
+                ty: None,
+                value: snapshot,
+            });
+        }
+    } else {
+        let map: std::collections::HashMap<String, Expr> = old_snapshots
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| (format!("$old{i}"), s))
+            .collect();
+        for clause in &mut ensures {
+            rename_names(clause, &map);
+        }
+    }
+    let ensures_stmts: Vec<Stmt> = ensures
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let msg = contract_msg(
+                &format!("postcondition #{}", i + 1),
+                &display,
+                c.span,
+                source,
+            );
+            contract_check_stmt(c, msg, level >= CONTRACT_ENSURE)
+        })
+        .collect();
+    Ok((requires_stmts, snapshot_stmts, ensures_stmts))
+}
+
 /// Build the checking wrapper + inner function for a declaration
 /// with `requires`/`ensures` clauses. The wrapper keeps the
 /// written name/signature; the body moves to `$contract$<name>`.
@@ -7673,10 +7847,7 @@ fn contract_wrap(
     for clause in &mut ensures {
         extract_old(clause, &mut old_snapshots)?;
     }
-    let display = match owner {
-        Some(owner) => format!("{owner}::{}", decl.name),
-        None => decl.name.clone(),
-    };
+    let display = contract_display(owner, &decl.name);
     // Owner-unique inner name: with a plain `$contract$<name>`,
     // a `super.m()` call from a subclass that overrides `m`
     // would dispatch the wrapper's inner call to the override
@@ -7794,6 +7965,7 @@ fn contract_wrap(
         name: decl.name.clone(),
         is_async: decl.is_async,
         async_postfix: decl.async_postfix,
+        is_init: decl.is_init,
         span: decl.span,
         type_params: decl.type_params.clone(),
         params: decl.params.clone(),
@@ -7822,6 +7994,7 @@ fn contract_wrap(
         name: inner_name,
         is_async: decl.is_async,
         async_postfix: decl.async_postfix,
+        is_init: decl.is_init,
         span: decl.span,
         type_params: decl.type_params,
         params: decl.params,
@@ -7898,6 +8071,7 @@ fn invariant_check_decl(
         name: invariant_check_name(class),
         is_async: false,
         async_postfix: false,
+        is_init: false,
         span,
         type_params: Vec::new(),
         params: vec![(
@@ -8048,6 +8222,7 @@ fn invariant_wrap_decl(
                 name: inner_name,
                 is_async: decl.is_async,
                 async_postfix: false,
+                is_init: false,
                 span: decl.span,
                 type_params: decl.type_params.clone(),
                 params: decl.params.clone(),
@@ -8704,7 +8879,12 @@ fn e_span(stmt: &Stmt) -> Span {
 /// yielded. `return e;`, a tail value, and `yield` inside a
 /// `defer` are errors. Closures are not descended into: a `yield`
 /// there reaches the checker and is E102.
-fn generator_body(mut body: Block, elem: &TypeExpr, span: Span) -> PResult<Block> {
+fn generator_body(
+    mut body: Block,
+    elem: &TypeExpr,
+    span: Span,
+    yield_checks: &[Stmt],
+) -> PResult<Block> {
     if body.tail.is_some() {
         return Err(Diagnostic::new(
             span,
@@ -8712,7 +8892,7 @@ fn generator_body(mut body: Block, elem: &TypeExpr, span: Span) -> PResult<Block
             "a generator body cannot end with a value expression; use `yield expr;` to produce values and `return;` to finish early",
         ));
     }
-    gen_transform_block(&mut body, false, false)?;
+    gen_transform_block(&mut body, false, false, yield_checks)?;
     let mut stmts = vec![Stmt::Let {
         name: "$yielded".to_string(),
         span,
@@ -8736,7 +8916,7 @@ fn generator_body(mut body: Block, elem: &TypeExpr, span: Span) -> PResult<Block
 /// the producer's own `defer`s have run (defers are LIFO and the
 /// user's are registered later). `return;` finishes early; the
 /// defer still closes the channel.
-fn lazy_generator_body(mut body: Block, span: Span) -> PResult<Block> {
+fn lazy_generator_body(mut body: Block, span: Span, yield_checks: &[Stmt]) -> PResult<Block> {
     if body.tail.is_some() {
         return Err(Diagnostic::new(
             span,
@@ -8744,7 +8924,7 @@ fn lazy_generator_body(mut body: Block, span: Span) -> PResult<Block> {
             "a generator body cannot end with a value expression; use `yield expr;` to produce values and `return;` to finish early",
         ));
     }
-    gen_transform_block(&mut body, false, true)?;
+    gen_transform_block(&mut body, false, true, yield_checks)?;
     let mut stmts = vec![Stmt::Expr(ex(
         ExprKind::Defer(Block {
             stmts: vec![Stmt::Expr(method_ex(
@@ -8863,9 +9043,14 @@ fn lazy_generator_wrapper(
     }
 }
 
-fn gen_transform_block(block: &mut Block, in_defer: bool, lazy: bool) -> PResult<()> {
+fn gen_transform_block(
+    block: &mut Block,
+    in_defer: bool,
+    lazy: bool,
+    yield_checks: &[Stmt],
+) -> PResult<()> {
     for stmt in &mut block.stmts {
-        gen_transform_stmt(stmt, in_defer, lazy)?;
+        gen_transform_stmt(stmt, in_defer, lazy, yield_checks)?;
     }
     // Statements after an unconditional `return` in the same block
     // are unreachable; dropping them keeps a `yield` after
@@ -8879,12 +9064,17 @@ fn gen_transform_block(block: &mut Block, in_defer: bool, lazy: bool) -> PResult
         block.tail = None;
     }
     if let Some(tail) = &mut block.tail {
-        gen_transform_expr(tail, in_defer, lazy)?;
+        gen_transform_expr(tail, in_defer, lazy, yield_checks)?;
     }
     Ok(())
 }
 
-fn gen_transform_stmt(stmt: &mut Stmt, in_defer: bool, lazy: bool) -> PResult<()> {
+fn gen_transform_stmt(
+    stmt: &mut Stmt,
+    in_defer: bool,
+    lazy: bool,
+    yield_checks: &[Stmt],
+) -> PResult<()> {
     match stmt {
         Stmt::Expr(e) if matches!(e.kind, ExprKind::Yield(_)) => {
             if in_defer {
@@ -8900,16 +9090,27 @@ fn gen_transform_stmt(stmt: &mut Stmt, in_defer: bool, lazy: bool) -> PResult<()
                 _ => unreachable!(),
             };
             let mut value = value;
-            gen_transform_expr(&mut value, in_defer, lazy)?;
+            gen_transform_expr(&mut value, in_defer, lazy, yield_checks)?;
             if lazy {
                 // `yield v;` in a lazy producer sends one value to
                 // the consumer and blocks until it is taken. If
                 // the consumer closed the generator the send fails
                 // and the producer returns, running its `defer`s;
                 // the rejected value is dropped with the match.
-                *stmt = Stmt::Expr(ex(
+                // With contract `ensures` (closure batch 12) the
+                // value is first bound to `result` and checked,
+                // so a violating element never reaches the
+                // consumer.
+                let mut bind_value: Option<Expr> = None;
+                let sent = if yield_checks.is_empty() {
+                    value
+                } else {
+                    bind_value = Some(value);
+                    name_ex("result", span)
+                };
+                let send_stmt = Stmt::Expr(ex(
                     ExprKind::Match(
-                        Box::new(method_ex(name_ex("$out", span), "send", vec![value], span)),
+                        Box::new(method_ex(name_ex("$out", span), "send", vec![sent], span)),
                         vec![
                             Arm {
                                 pattern: Pattern::Variant(
@@ -8941,11 +9142,58 @@ fn gen_transform_stmt(stmt: &mut Stmt, in_defer: bool, lazy: bool) -> PResult<()
                     ),
                     span,
                 ));
-            } else {
+                if yield_checks.is_empty() {
+                    *stmt = send_stmt;
+                } else {
+                    let mut stmts = vec![Stmt::Let {
+                        name: "result".to_string(),
+                        span,
+                        mutable: false,
+                        ty: None,
+                        value: bind_value.expect("checked yield binds result"),
+                    }];
+                    stmts.extend(yield_checks.iter().cloned());
+                    stmts.push(send_stmt);
+                    *stmt = Stmt::Expr(ex(
+                        ExprKind::Block(Block {
+                            stmts,
+                            tail: None,
+                            span,
+                        }),
+                        span,
+                    ));
+                }
+            } else if yield_checks.is_empty() {
                 *stmt = Stmt::Expr(method_ex(
                     name_ex("$yielded", span),
                     "push",
                     vec![value],
+                    span,
+                ));
+            } else {
+                // Per-element contract `ensures` in an eager
+                // body (class lazy generator method): bind
+                // `result`, check, then push.
+                let mut stmts = vec![Stmt::Let {
+                    name: "result".to_string(),
+                    span,
+                    mutable: false,
+                    ty: None,
+                    value,
+                }];
+                stmts.extend(yield_checks.iter().cloned());
+                stmts.push(Stmt::Expr(method_ex(
+                    name_ex("$yielded", span),
+                    "push",
+                    vec![name_ex("result", span)],
+                    span,
+                )));
+                *stmt = Stmt::Expr(ex(
+                    ExprKind::Block(Block {
+                        stmts,
+                        tail: None,
+                        span,
+                    }),
                     span,
                 ));
             }
@@ -8970,58 +9218,62 @@ fn gen_transform_stmt(stmt: &mut Stmt, in_defer: bool, lazy: bool) -> PResult<()
             }
         }
         Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => {
-            gen_transform_expr(value, in_defer, lazy)
+            gen_transform_expr(value, in_defer, lazy, yield_checks)
         }
         Stmt::Assign { place, value, .. } => {
-            gen_transform_expr(place, in_defer, lazy)?;
-            gen_transform_expr(value, in_defer, lazy)
+            gen_transform_expr(place, in_defer, lazy, yield_checks)?;
+            gen_transform_expr(value, in_defer, lazy, yield_checks)
         }
         Stmt::If {
             cond, then, els, ..
         } => {
-            gen_transform_expr(cond, in_defer, lazy)?;
-            gen_transform_block(then, in_defer, lazy)?;
+            gen_transform_expr(cond, in_defer, lazy, yield_checks)?;
+            gen_transform_block(then, in_defer, lazy, yield_checks)?;
             match els {
                 Some(e) => match &mut **e {
-                    StmtOrBlock::Block(b) => gen_transform_block(b, in_defer, lazy),
-                    StmtOrBlock::If(s) => gen_transform_stmt(s, in_defer, lazy),
+                    StmtOrBlock::Block(b) => gen_transform_block(b, in_defer, lazy, yield_checks),
+                    StmtOrBlock::If(s) => gen_transform_stmt(s, in_defer, lazy, yield_checks),
                 },
                 None => Ok(()),
             }
         }
         Stmt::While { cond, body, .. } => {
-            gen_transform_expr(cond, in_defer, lazy)?;
-            gen_transform_block(body, in_defer, lazy)
+            gen_transform_expr(cond, in_defer, lazy, yield_checks)?;
+            gen_transform_block(body, in_defer, lazy, yield_checks)
         }
         Stmt::For { from, to, body, .. } => {
-            gen_transform_expr(from, in_defer, lazy)?;
-            gen_transform_expr(to, in_defer, lazy)?;
-            gen_transform_block(body, in_defer, lazy)
+            gen_transform_expr(from, in_defer, lazy, yield_checks)?;
+            gen_transform_expr(to, in_defer, lazy, yield_checks)?;
+            gen_transform_block(body, in_defer, lazy, yield_checks)
         }
         Stmt::ForEach { iter, body, .. } => {
-            gen_transform_expr(iter, in_defer, lazy)?;
-            gen_transform_block(body, in_defer, lazy)
+            gen_transform_expr(iter, in_defer, lazy, yield_checks)?;
+            gen_transform_block(body, in_defer, lazy, yield_checks)
         }
-        Stmt::Expr(e) => gen_transform_expr(e, in_defer, lazy),
+        Stmt::Expr(e) => gen_transform_expr(e, in_defer, lazy, yield_checks),
         Stmt::Break(_, _) | Stmt::Continue(_, _) => Ok(()),
         Stmt::GuardLet { value, els, .. } => {
-            gen_transform_expr(value, in_defer, lazy)?;
-            gen_transform_block(els, in_defer, lazy)
+            gen_transform_expr(value, in_defer, lazy, yield_checks)?;
+            gen_transform_block(els, in_defer, lazy, yield_checks)
         }
         Stmt::IfLet {
             segs, then, els, ..
         } => {
             for seg in segs {
                 match seg {
-                    LetChainSeg::Pattern(_, scrut) => gen_transform_expr(scrut, in_defer, lazy)?,
-                    LetChainSeg::Cond(cond) => gen_transform_expr(cond, in_defer, lazy)?,
+                    LetChainSeg::Pattern(_, scrut) => {
+                        gen_transform_expr(scrut, in_defer, lazy, yield_checks)?
+                    }
+                    LetChainSeg::Cond(cond) => {
+                        gen_transform_expr(cond, in_defer, lazy, yield_checks)?
+                    }
                 }
             }
-            gen_transform_block(then, in_defer, lazy)?;
+            gen_transform_block(then, in_defer, lazy, yield_checks)?;
             match els {
                 Some(e) => match &mut **e {
-                    StmtOrBlock::Block(b) => gen_transform_block(b, in_defer, lazy),
-                    StmtOrBlock::If(st) => gen_transform_stmt(st, in_defer, lazy),
+                    StmtOrBlock::Block(b) => gen_transform_block(b, in_defer, lazy, yield_checks),
+                    StmtOrBlock::If(st) => gen_transform_stmt(st, in_defer, lazy, yield_checks),
                 },
                 None => Ok(()),
             }
@@ -9029,24 +9281,33 @@ fn gen_transform_stmt(stmt: &mut Stmt, in_defer: bool, lazy: bool) -> PResult<()
         Stmt::WhileLet { segs, body, .. } => {
             for seg in segs {
                 match seg {
-                    LetChainSeg::Pattern(_, scrut) => gen_transform_expr(scrut, in_defer, lazy)?,
-                    LetChainSeg::Cond(cond) => gen_transform_expr(cond, in_defer, lazy)?,
+                    LetChainSeg::Pattern(_, scrut) => {
+                        gen_transform_expr(scrut, in_defer, lazy, yield_checks)?
+                    }
+                    LetChainSeg::Cond(cond) => {
+                        gen_transform_expr(cond, in_defer, lazy, yield_checks)?
+                    }
                 }
             }
-            gen_transform_block(body, in_defer, lazy)
+            gen_transform_block(body, in_defer, lazy, yield_checks)
         }
         Stmt::LetPattern { value, els, .. } => {
-            gen_transform_expr(value, in_defer, lazy)?;
+            gen_transform_expr(value, in_defer, lazy, yield_checks)?;
             match els {
-                Some(b) => gen_transform_block(b, in_defer, lazy),
+                Some(b) => gen_transform_block(b, in_defer, lazy, yield_checks),
                 None => Ok(()),
             }
         }
-        Stmt::LocalFn(decl) => gen_transform_block(&mut decl.body, in_defer, lazy),
+        Stmt::LocalFn(decl) => gen_transform_block(&mut decl.body, in_defer, lazy, &[]),
     }
 }
 
-fn gen_transform_expr(e: &mut Expr, in_defer: bool, lazy: bool) -> PResult<()> {
+fn gen_transform_expr(
+    e: &mut Expr,
+    in_defer: bool,
+    lazy: bool,
+    yield_checks: &[Stmt],
+) -> PResult<()> {
     match &mut e.kind {
         ExprKind::Yield(_) | ExprKind::YieldFrom(_) | ExprKind::DeferExpr(_) => {
             Err(Diagnostic::new(
@@ -9059,99 +9320,105 @@ fn gen_transform_expr(e: &mut Expr, in_defer: bool, lazy: bool) -> PResult<()> {
         // generator body is rewritten only in a normal parse).
         ExprKind::MacroCall(_, args) => {
             for arg in args {
-                gen_transform_expr(arg, in_defer, lazy)?;
+                gen_transform_expr(arg, in_defer, lazy, yield_checks)?;
             }
             Ok(())
         }
         ExprKind::IfLet(segs, then, els) => {
             for seg in segs {
                 match seg {
-                    LetChainSeg::Pattern(_, scrut) => gen_transform_expr(scrut, in_defer, lazy)?,
-                    LetChainSeg::Cond(cond) => gen_transform_expr(cond, in_defer, lazy)?,
+                    LetChainSeg::Pattern(_, scrut) => {
+                        gen_transform_expr(scrut, in_defer, lazy, yield_checks)?
+                    }
+                    LetChainSeg::Cond(cond) => {
+                        gen_transform_expr(cond, in_defer, lazy, yield_checks)?
+                    }
                 }
             }
-            gen_transform_block(then, in_defer, lazy)?;
-            gen_transform_block(els, in_defer, lazy)
+            gen_transform_block(then, in_defer, lazy, yield_checks)?;
+            gen_transform_block(els, in_defer, lazy, yield_checks)
         }
         ExprKind::Interp(segs) => {
             for seg in segs {
                 if let InterpSeg::Expr(inner) = seg {
-                    gen_transform_expr(inner, in_defer, lazy)?;
+                    gen_transform_expr(inner, in_defer, lazy, yield_checks)?;
                 }
             }
             Ok(())
         }
         ExprKind::NamedArg(_, inner) | ExprKind::Spread(inner) => {
-            gen_transform_expr(inner, in_defer, lazy)
+            gen_transform_expr(inner, in_defer, lazy, yield_checks)
         }
         // A closure is a new function: `yield` inside it is left
         // for the checker to reject as misplaced.
         ExprKind::Lambda { .. } | ExprKind::AsyncLambda { .. } => Ok(()),
-        ExprKind::Defer(block) => gen_transform_block(block, true, lazy),
+        ExprKind::Defer(block) => gen_transform_block(block, true, lazy, yield_checks),
         ExprKind::Select(arms) => {
             for arm in arms {
                 match &mut arm.kind {
                     SelectArmKind::Recv { channel, .. } => {
-                        gen_transform_expr(channel, in_defer, lazy)?
+                        gen_transform_expr(channel, in_defer, lazy, yield_checks)?
                     }
                     SelectArmKind::Send { channel, value, .. } => {
-                        gen_transform_expr(channel, in_defer, lazy)?;
-                        gen_transform_expr(value, in_defer, lazy)?;
+                        gen_transform_expr(channel, in_defer, lazy, yield_checks)?;
+                        gen_transform_expr(value, in_defer, lazy, yield_checks)?;
                     }
-                    SelectArmKind::Timeout(ms) => gen_transform_expr(ms, in_defer, lazy)?,
+                    SelectArmKind::Timeout(ms) => {
+                        gen_transform_expr(ms, in_defer, lazy, yield_checks)?
+                    }
                     SelectArmKind::Default => {}
                 }
-                gen_transform_block(&mut arm.body, in_defer, lazy)?;
+                gen_transform_block(&mut arm.body, in_defer, lazy, yield_checks)?;
             }
             Ok(())
         }
         ExprKind::Guard { cond, els } => {
-            gen_transform_expr(cond, in_defer, lazy)?;
-            gen_transform_block(els, in_defer, lazy)
+            gen_transform_expr(cond, in_defer, lazy, yield_checks)?;
+            gen_transform_block(els, in_defer, lazy, yield_checks)
         }
         ExprKind::If(cond, then, els) => {
-            gen_transform_expr(cond, in_defer, lazy)?;
-            gen_transform_block(then, in_defer, lazy)?;
-            gen_transform_block(els, in_defer, lazy)
+            gen_transform_expr(cond, in_defer, lazy, yield_checks)?;
+            gen_transform_block(then, in_defer, lazy, yield_checks)?;
+            gen_transform_block(els, in_defer, lazy, yield_checks)
         }
         ExprKind::Match(scrut, arms) => {
-            gen_transform_expr(scrut, in_defer, lazy)?;
+            gen_transform_expr(scrut, in_defer, lazy, yield_checks)?;
             for arm in arms {
                 if let Some(g) = &mut arm.guard {
-                    gen_transform_expr(g, in_defer, lazy)?;
+                    gen_transform_expr(g, in_defer, lazy, yield_checks)?;
                 }
                 match &mut arm.body {
-                    ArmBody::Expr(e) => gen_transform_expr(e, in_defer, lazy)?,
-                    ArmBody::Block(b) => gen_transform_block(b, in_defer, lazy)?,
+                    ArmBody::Expr(e) => gen_transform_expr(e, in_defer, lazy, yield_checks)?,
+                    ArmBody::Block(b) => gen_transform_block(b, in_defer, lazy, yield_checks)?,
                 }
             }
             Ok(())
         }
-        ExprKind::Block(block) => gen_transform_block(block, in_defer, lazy),
+        ExprKind::Block(block) => gen_transform_block(block, in_defer, lazy, yield_checks),
         ExprKind::Unary(_, inner)
         | ExprKind::Try(inner)
         | ExprKind::Await(inner)
-        | ExprKind::Field(inner, _) => gen_transform_expr(inner, in_defer, lazy),
+        | ExprKind::Field(inner, _) => gen_transform_expr(inner, in_defer, lazy, yield_checks),
         ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
-            gen_transform_expr(a, in_defer, lazy)?;
-            gen_transform_expr(b, in_defer, lazy)
+            gen_transform_expr(a, in_defer, lazy, yield_checks)?;
+            gen_transform_expr(b, in_defer, lazy, yield_checks)
         }
         ExprKind::Call(callee, args) => {
-            gen_transform_expr(callee, in_defer, lazy)?;
+            gen_transform_expr(callee, in_defer, lazy, yield_checks)?;
             for a in args {
-                gen_transform_expr(a, in_defer, lazy)?;
+                gen_transform_expr(a, in_defer, lazy, yield_checks)?;
             }
             Ok(())
         }
         ExprKind::GenericCall(_, _, args) | ExprKind::ListLit(args) | ExprKind::TupleLit(args) => {
             for a in args {
-                gen_transform_expr(a, in_defer, lazy)?;
+                gen_transform_expr(a, in_defer, lazy, yield_checks)?;
             }
             Ok(())
         }
         ExprKind::StructLit(_, fields) => {
             for (_, v, _) in fields {
-                gen_transform_expr(v, in_defer, lazy)?;
+                gen_transform_expr(v, in_defer, lazy, yield_checks)?;
             }
             Ok(())
         }
@@ -9163,34 +9430,34 @@ fn gen_transform_expr(e: &mut Expr, in_defer: bool, lazy: bool) -> PResult<()> {
         | ExprKind::Name(_)
         | ExprKind::Qualified(_) => Ok(()),
         ExprKind::SafeNav(inner, _, args) => {
-            gen_transform_expr(inner, in_defer, lazy)?;
+            gen_transform_expr(inner, in_defer, lazy, yield_checks)?;
             if let Some(args) = args {
                 for a in args {
-                    gen_transform_expr(a, in_defer, lazy)?;
+                    gen_transform_expr(a, in_defer, lazy, yield_checks)?;
                 }
             }
             Ok(())
         }
         ExprKind::Coalesce(a, b) => {
-            gen_transform_expr(a, in_defer, lazy)?;
-            gen_transform_expr(b, in_defer, lazy)
+            gen_transform_expr(a, in_defer, lazy, yield_checks)?;
+            gen_transform_expr(b, in_defer, lazy, yield_checks)
         }
         ExprKind::When(scrut, arms) => {
-            gen_transform_expr(scrut, in_defer, lazy)?;
+            gen_transform_expr(scrut, in_defer, lazy, yield_checks)?;
             for arm in arms {
                 if let Some(g) = &mut arm.guard {
-                    gen_transform_expr(g, in_defer, lazy)?;
+                    gen_transform_expr(g, in_defer, lazy, yield_checks)?;
                 }
                 match &mut arm.body {
-                    ArmBody::Expr(e) => gen_transform_expr(e, in_defer, lazy)?,
-                    ArmBody::Block(b) => gen_transform_block(b, in_defer, lazy)?,
+                    ArmBody::Expr(e) => gen_transform_expr(e, in_defer, lazy, yield_checks)?,
+                    ArmBody::Block(b) => gen_transform_block(b, in_defer, lazy, yield_checks)?,
                 }
             }
             Ok(())
         }
         ExprKind::SpreadList(items) => {
             for i in items {
-                gen_transform_expr(i, in_defer, lazy)?;
+                gen_transform_expr(i, in_defer, lazy, yield_checks)?;
             }
             Ok(())
         }
@@ -10202,6 +10469,7 @@ fn derive_method(
         name: name.to_string(),
         is_async: false,
         async_postfix: false,
+        is_init: false,
         span,
         type_params: Vec::new(),
         params,
