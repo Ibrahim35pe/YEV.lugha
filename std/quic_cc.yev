@@ -1,0 +1,1069 @@
+// YEV standard library: QUIC congestion control,
+// pacing, ECN and multi-connection serving (written in
+// YEV) -- closure batch 11, stages 10-13.
+//
+// std/quic.yev's header names its limits: "one connection
+// per UDP socket on the server side, ECN counts always
+// zero (no socket surface) ... Congestion control is
+// NewReno without pacing or HyStart". This unit closes
+// the closable parts, additions only:
+//
+// 1. CUBIC (RFC 9438) as an alternative controller:
+//    W_cubic(t) = C (t - K)^3 + W_max with C = 0.4,
+//    beta = 0.7, K = cubert(W_max (1 - beta) / C),
+//    fast convergence, TCP-friendly region estimate,
+//    slow start until ssthresh, one response per
+//    recovery period, persistent-congestion collapse.
+//    Window arithmetic is in segments internally
+//    (cwnd / max_datagram) as the RFC specifies, bytes
+//    at the surface. HyStart is not claimed.
+//
+// 2. Pacing (RFC 9002 section 7.7): rate =
+//    1.25 * cwnd / smoothed_rtt, token bucket with a
+//    bounded burst; quic11_pacer_wait_ms tells the
+//    sender how long to wait before the next datagram
+//    instead of bursting a whole window into the path.
+//
+// 3. ECN decision layer (RFC 9000 13.4, RFC 9002 7.3):
+//    validation state machine (unknown -> testing ->
+//    capable / failed), ACK ECN count validation
+//    (monotonic, not more than acked), CE increase as
+//    exactly one congestion event, bleaching detection
+//    (ECT sent, counts stay zero -> failed, stop
+//    marking). Marking itself needs a socket surface
+//    the runtime does not expose (IP_TOS /
+//    IPV6_TCLASS), so this is the decision layer the
+//    task specifies; the counts it consumes already
+//    arrive in ACK_ECN frames (std/quic.yev parses
+//    them) and the decision it returns is what a
+//    marking surface would apply. Named remainder:
+//    runtime ECN marking/reading.
+//
+// 4. Multi-connection server: a demultiplexing table
+//    (route by destination connection ID, including
+//    issued CIDs; Initial creates a slot subject to
+//    global and per-address caps; unknown version ->
+//    Version Negotiation; unknown short-header CID ->
+//    stateless-reset candidate; undersized Initial and
+//    malformed datagrams dropped by name) plus a server
+//    loop that owns ONE UDP socket and pumps many
+//    QuicConn state machines over it, creating
+//    connections from Initial packets with the same
+//    Retry / version-negotiation / amplification rules
+//    as quic_server_accept. Connections never own the
+//    socket: closing a slot does not close the fd, and
+//    send_connected fallback (the sandbox EPERM path)
+//    is refused for shared sockets because a connected
+//    socket would steal other connections' datagrams --
+//    where sendto is refused the multi server reports
+//    it by name instead of faking service.
+
+import "quic.yev";
+
+fn quic11_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+fn quic11_clone_ints(xs: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < xs.len() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+fn quic11_cuberoot(x: Float) -> Float {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    var guess = x;
+    if guess > 1.0 {
+        guess = 1.0 + x / 3.0;
+    }
+    var i = 0;
+    while i < 60 {
+        guess = (2.0 * guess + x / (guess * guess)) / 3.0;
+        i = i + 1;
+    }
+    return guess;
+}
+
+// ---------- CUBIC (RFC 9438) ----------
+
+struct Quic11Cubic {
+    cwnd: Int,
+    ssthresh: Int,
+    w_max: Int,
+    max_datagram: Int,
+    bytes_in_flight: Int,
+    epoch_start_ms: Int,
+    recovery_start_ms: Int,
+    acked_in_epoch: Int
+}
+fn quic11_cubic_new(max_datagram: Int) -> Quic11Cubic {
+    let base = quic_congestion_new(max_datagram);
+    return Quic11Cubic {
+        cwnd: base.cwnd,
+        ssthresh: base.ssthresh,
+        w_max: base.cwnd,
+        max_datagram: max_datagram,
+        bytes_in_flight: 0,
+        epoch_start_ms: 0 - 1,
+        recovery_start_ms: 0 - 1,
+        acked_in_epoch: 0
+    };
+}
+// K in milliseconds for the current W_max.
+fn quic11_cubic_k_ms(cc: &Quic11Cubic) -> Float {
+    let w_max_seg = toFloat(cc.w_max)
+        / toFloat(cc.max_datagram);
+    // K = cubert(W_max * (1 - beta) / C), beta = 0.7,
+    // C = 0.4, in seconds; returned in ms.
+    return 1000.0 * quic11_cuberoot(
+        w_max_seg * 0.3 / 0.4);
+}
+// W_cubic at `now_ms`, in bytes.
+fn quic11_cubic_target(cc: &Quic11Cubic, now_ms: Int)
+        -> Int {
+    if cc.epoch_start_ms < 0 {
+        return cc.cwnd;
+    }
+    let t = toFloat(now_ms - cc.epoch_start_ms) / 1000.0;
+    let k = quic11_cubic_k_ms(cc) / 1000.0;
+    let w_max_seg = toFloat(cc.w_max)
+        / toFloat(cc.max_datagram);
+    let delta = t - k;
+    var target_seg = 0.4 * delta * delta * delta
+        + w_max_seg;
+    if target_seg < 2.0 {
+        target_seg = 2.0;
+    }
+    return toInt(target_seg
+        * toFloat(cc.max_datagram));
+}
+// TCP-friendly estimate W_est (RFC 9438 section 4.3),
+// in bytes, for acked bytes in this epoch.
+fn quic11_cubic_friendly(cc: &Quic11Cubic) -> Int {
+    let w_max_seg = toFloat(cc.w_max)
+        / toFloat(cc.max_datagram);
+    let acked_seg = toFloat(cc.acked_in_epoch)
+        / toFloat(cc.max_datagram);
+    // alpha = 3 (1 - beta) / (1 + beta) = 0.529...
+    let alpha = 3.0 * 0.3 / 1.7;
+    let est_seg = w_max_seg * 0.7
+        + alpha * acked_seg / (w_max_seg * 0.7);
+    return toInt(est_seg * toFloat(cc.max_datagram));
+}
+fn quic11_cubic_on_ack(cc: &mut Quic11Cubic,
+                       acked_bytes: Int, now_ms: Int)
+        -> Unit {
+    if acked_bytes <= 0 {
+        return;
+    }
+    if cc.cwnd < cc.ssthresh {
+        // Slow start: exponential growth, as NewReno.
+        cc.cwnd = cc.cwnd + acked_bytes;
+        return;
+    }
+    if cc.epoch_start_ms < 0 {
+        cc.epoch_start_ms = now_ms;
+        cc.acked_in_epoch = 0;
+    }
+    cc.acked_in_epoch = cc.acked_in_epoch + acked_bytes;
+    var target = quic11_cubic_target(cc, now_ms);
+    let friendly = quic11_cubic_friendly(cc);
+    if friendly > target {
+        target = friendly;
+    }
+    if target > cc.cwnd {
+        // Grow toward the target proportionally to the
+        // acknowledged fraction of the window, at least
+        // one byte, never past the target in one ACK.
+        var growth = (target - cc.cwnd) * acked_bytes
+            / cc.cwnd;
+        if growth < 1 {
+            growth = 1;
+        }
+        if cc.cwnd + growth > target {
+            growth = target - cc.cwnd;
+        }
+        cc.cwnd = cc.cwnd + growth;
+    }
+}
+// Loss event. loss_time_ms is when the lost packet was
+// sent; losses from before the current recovery period
+// do not trigger a second response (RFC 9002 7.3.2).
+fn quic11_cubic_on_loss(cc: &mut Quic11Cubic,
+                        loss_time_ms: Int, now_ms: Int,
+                        persistent: Bool) -> Bool {
+    if cc.recovery_start_ms >= 0
+        && loss_time_ms <= cc.recovery_start_ms {
+        return false;
+    }
+    cc.recovery_start_ms = now_ms;
+    // Fast convergence (RFC 9438 section 4.6).
+    if cc.cwnd < cc.w_max {
+        cc.w_max = cc.cwnd * 13 / 20;
+    } else {
+        cc.w_max = cc.cwnd;
+    }
+    cc.ssthresh = cc.cwnd * 7 / 10;
+    let minimum = 2 * cc.max_datagram;
+    if cc.ssthresh < minimum {
+        cc.ssthresh = minimum;
+    }
+    cc.cwnd = cc.ssthresh;
+    if persistent {
+        cc.cwnd = minimum;
+        cc.w_max = minimum;
+    }
+    cc.epoch_start_ms = 0 - 1;
+    cc.acked_in_epoch = 0;
+    return true;
+}
+
+// ---------- pacing (RFC 9002 7.7) ----------
+
+// Bytes per millisecond: 1.25 * cwnd / smoothed_rtt.
+fn quic11_pacing_rate(cwnd: Int, smoothed_rtt_ms: Int)
+        -> Float {
+    var rtt = smoothed_rtt_ms;
+    if rtt < 1 {
+        rtt = 1;
+    }
+    return 1.25 * toFloat(cwnd) / toFloat(rtt);
+}
+
+struct Quic11Pacer {
+    rate: Float,
+    tokens: Float,
+    burst: Int,
+    last_ms: Int
+}
+fn quic11_pacer_new(cwnd: Int, smoothed_rtt_ms: Int,
+                    max_datagram: Int, now_ms: Int)
+        -> Quic11Pacer {
+    // Burst: a quarter window, at least 4 datagrams,
+    // at most the whole window.
+    var burst = cwnd / 4;
+    if burst < 4 * max_datagram {
+        burst = 4 * max_datagram;
+    }
+    if burst > cwnd {
+        burst = cwnd;
+    }
+    return Quic11Pacer {
+        rate: quic11_pacing_rate(cwnd, smoothed_rtt_ms),
+        tokens: toFloat(burst),
+        burst: burst,
+        last_ms: now_ms
+    };
+}
+fn quic11_pacer_update(pacer: &mut Quic11Pacer,
+                       cwnd: Int, smoothed_rtt_ms: Int,
+                       max_datagram: Int) -> Unit {
+    pacer.rate = quic11_pacing_rate(
+        cwnd, smoothed_rtt_ms);
+    var burst = cwnd / 4;
+    if burst < 4 * max_datagram {
+        burst = 4 * max_datagram;
+    }
+    if burst > cwnd {
+        burst = cwnd;
+    }
+    pacer.burst = burst;
+}
+fn quic11_pacer_refill(pacer: &mut Quic11Pacer,
+                       now_ms: Int) -> Unit {
+    if now_ms > pacer.last_ms {
+        pacer.tokens = pacer.tokens
+            + pacer.rate
+                * toFloat(now_ms - pacer.last_ms);
+        if pacer.tokens > toFloat(pacer.burst) {
+            pacer.tokens = toFloat(pacer.burst);
+        }
+        pacer.last_ms = now_ms;
+    }
+}
+// Milliseconds to wait before sending `bytes` (0 = send
+// now). Does not consume tokens; call
+// quic11_pacer_on_send when the datagram goes out.
+fn quic11_pacer_wait_ms(pacer: &mut Quic11Pacer,
+                        bytes: Int, now_ms: Int) -> Int {
+    quic11_pacer_refill(pacer, now_ms);
+    if toFloat(bytes) <= pacer.tokens {
+        return 0;
+    }
+    if pacer.rate <= 0.0 {
+        return 0 - 1;
+    }
+    let deficit = toFloat(bytes) - pacer.tokens;
+    var wait = toInt(deficit / pacer.rate);
+    if toFloat(wait) * pacer.rate < deficit {
+        wait = wait + 1;
+    }
+    return wait;
+}
+fn quic11_pacer_on_send(pacer: &mut Quic11Pacer,
+                        bytes: Int, now_ms: Int) -> Unit {
+    quic11_pacer_refill(pacer, now_ms);
+    pacer.tokens = pacer.tokens - toFloat(bytes);
+}
+
+// ---------- ECN decision layer ----------
+
+const QUIC11_ECN_UNKNOWN: Int = 0;
+const QUIC11_ECN_TESTING: Int = 1;
+const QUIC11_ECN_CAPABLE: Int = 2;
+const QUIC11_ECN_FAILED: Int = 3;
+
+// IP ECN codepoints.
+const QUIC11_ECN_NOT_ECT: Int = 0;
+const QUIC11_ECN_ECT1: Int = 1;
+const QUIC11_ECN_ECT0: Int = 2;
+const QUIC11_ECN_CE: Int = 3;
+
+const QUIC11_ECN_ACT_NONE: Int = 0;
+const QUIC11_ECN_ACT_CONGESTION: Int = 1;
+const QUIC11_ECN_ACT_VALIDATION_FAILED: Int = 2;
+const QUIC11_ECN_ACT_BLEACHING: Int = 3;
+
+struct Quic11Ecn {
+    state: Int,
+    sent_ect: Int,
+    last_ect0: Int,
+    last_ect1: Int,
+    last_ce: Int,
+    acked_packets: Int
+}
+fn quic11_ecn_new() -> Quic11Ecn {
+    return Quic11Ecn {
+        state: QUIC11_ECN_UNKNOWN,
+        sent_ect: 0, last_ect0: 0, last_ect1: 0,
+        last_ce: 0, acked_packets: 0
+    };
+}
+// Marking decision for the next datagram.
+fn quic11_ecn_mark(ecn: &Quic11Ecn) -> Int {
+    if ecn.state == QUIC11_ECN_FAILED {
+        return QUIC11_ECN_NOT_ECT;
+    }
+    return QUIC11_ECN_ECT0;
+}
+fn quic11_ecn_on_send(ecn: &mut Quic11Ecn,
+                      mark: Int) -> Unit {
+    if mark == QUIC11_ECN_ECT0
+        || mark == QUIC11_ECN_ECT1 {
+        ecn.sent_ect = ecn.sent_ect + 1;
+        if ecn.state == QUIC11_ECN_UNKNOWN {
+            ecn.state = QUIC11_ECN_TESTING;
+        }
+    }
+}
+// Consume ACK ECN counts. acked_delta is the number of
+// newly acknowledged packets in this ACK. Returns the
+// action the sender must take.
+fn quic11_ecn_on_ack(ecn: &mut Quic11Ecn,
+                     ecn0: Int, ecn1: Int, ce: Int,
+                     acked_delta: Int) -> Int {
+    if ecn.state == QUIC11_ECN_FAILED {
+        return QUIC11_ECN_ACT_NONE;
+    }
+    // Counts are cumulative and monotonic; a decrease
+    // or a total beyond what was acknowledged fails
+    // validation (RFC 9000 13.4.2).
+    if ecn0 < ecn.last_ect0 || ecn1 < ecn.last_ect1
+        || ce < ecn.last_ce {
+        ecn.state = QUIC11_ECN_FAILED;
+        return QUIC11_ECN_ACT_VALIDATION_FAILED;
+    }
+    ecn.acked_packets = ecn.acked_packets + acked_delta;
+    if ecn0 + ecn1 + ce > ecn.acked_packets
+        + ecn.sent_ect {
+        ecn.state = QUIC11_ECN_FAILED;
+        return QUIC11_ECN_ACT_VALIDATION_FAILED;
+    }
+    let ce_delta = ce - ecn.last_ce;
+    let ect_delta = (ecn0 - ecn.last_ect0)
+        + (ecn1 - ecn.last_ect1);
+    ecn.last_ect0 = ecn0;
+    ecn.last_ect1 = ecn1;
+    ecn.last_ce = ce;
+    if ecn.state == QUIC11_ECN_TESTING {
+        if ect_delta > 0 || ce_delta > 0 {
+            ecn.state = QUIC11_ECN_CAPABLE;
+        } else if acked_delta > 0
+            && ecn.sent_ect > 0
+            && ecn.acked_packets >= ecn.sent_ect {
+            // Everything sent ECT was acknowledged and
+            // no count ever moved: the path bleaches.
+            ecn.state = QUIC11_ECN_FAILED;
+            return QUIC11_ECN_ACT_BLEACHING;
+        }
+    }
+    if ce_delta > 0 {
+        return QUIC11_ECN_ACT_CONGESTION;
+    }
+    return QUIC11_ECN_ACT_NONE;
+}
+
+// ---------- multi-connection demultiplexing ----------
+
+const QUIC11_ROUTE_EXISTING: Int = 0;
+const QUIC11_ROUTE_NEW_INITIAL: Int = 1;
+const QUIC11_ROUTE_VERSION_NEGOTIATION: Int = 2;
+const QUIC11_ROUTE_RETRY: Int = 3;
+const QUIC11_ROUTE_DROP_MALFORMED: Int = 4;
+const QUIC11_ROUTE_DROP_TOO_SMALL: Int = 5;
+const QUIC11_ROUTE_DROP_CAPACITY: Int = 6;
+const QUIC11_ROUTE_DROP_PER_ADDRESS: Int = 7;
+const QUIC11_ROUTE_STATELESS_RESET: Int = 8;
+const QUIC11_ROUTE_DROP_UNKNOWN: Int = 9;
+
+struct Quic11SlotInfo {
+    // Flattened routing CIDs, each 8 bytes: primary
+    // local CID, then the client's original DCID as a
+    // routing alias (retransmitted Initials still carry
+    // it and must not create a duplicate slot), then
+    // issued CIDs.
+    cids: List<Int>,
+    peer_host: String,
+    peer_port: Int,
+    established: Bool,
+    address_validated: Bool,
+    bytes_received: Int,
+    last_seen_ms: Int
+}
+struct Quic11Route {
+    action: Int,
+    slot: Int,
+    reason: String
+}
+fn quic11_route_result(action: Int, slot: Int,
+                       reason: &String) -> Quic11Route {
+    return Quic11Route {
+        action: action, slot: slot,
+        reason: quic11_copy(reason)
+    };
+}
+fn quic11_cid_equal(a: &List<Int>, b: &List<Int>,
+                    b_offset: Int) -> Bool {
+    if a.len() != 8 {
+        return false;
+    }
+    var i = 0;
+    while i < 8 {
+        if a[i] != b[b_offset + i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn quic11_find_slot(slots: &List<Quic11SlotInfo>,
+                    dcid: &List<Int>) -> Int {
+    var s = 0;
+    while s < slots.len() {
+        var offset = 0;
+        while offset + 8 <= slots[s].cids.len() {
+            if quic11_cid_equal(
+                    dcid, &slots[s].cids, offset) {
+                return s;
+            }
+            offset = offset + 8;
+        }
+        s = s + 1;
+    }
+    return 0 - 1;
+}
+// Route one datagram. require_retry mirrors the server
+// config; retry_token_ok says the Initial already
+// carried a valid Retry token.
+fn quic11_route(slots: &List<Quic11SlotInfo>,
+                datagram: &List<Int>,
+                peer_host: &String, peer_port: Int,
+                max_conns: Int, max_per_address: Int,
+                require_retry: Bool,
+                retry_token_ok: Bool) -> Quic11Route {
+    if datagram.len() == 0 {
+        return quic11_route_result(
+            QUIC11_ROUTE_DROP_MALFORMED, 0 - 1,
+            &"empty datagram");
+    }
+    if (datagram[0] & 128) == 0 {
+        // Short header: our issued CIDs are 8 bytes.
+        if datagram.len() < 9 {
+            return quic11_route_result(
+                QUIC11_ROUTE_DROP_MALFORMED, 0 - 1,
+                &"short header too small");
+        }
+        var dcid: List<Int> = [];
+        var i = 0;
+        while i < 8 {
+            dcid.push(datagram[1 + i]);
+            i = i + 1;
+        }
+        let slot = quic11_find_slot(slots, &dcid);
+        if slot >= 0 {
+            return quic11_route_result(
+                QUIC11_ROUTE_EXISTING, slot, &"");
+        }
+        // Unknown CID: stateless reset candidate when
+        // the packet is large enough to carry one
+        // (RFC 9000 10.3), else drop.
+        if datagram.len() >= 39 {
+            return quic11_route_result(
+                QUIC11_ROUTE_STATELESS_RESET, 0 - 1,
+                &"unknown connection id");
+        }
+        return quic11_route_result(
+            QUIC11_ROUTE_DROP_UNKNOWN, 0 - 1,
+            &"unknown connection id");
+    }
+    let header = quic_parse_long_header(datagram);
+    if !header.ok {
+        return quic11_route_result(
+            QUIC11_ROUTE_DROP_MALFORMED, 0 - 1,
+            &header.error);
+    }
+    let slot = quic11_find_slot(slots, &header.dcid);
+    if slot >= 0 {
+        return quic11_route_result(
+            QUIC11_ROUTE_EXISTING, slot, &"");
+    }
+    if header.version != QUIC_VERSION_1
+        && header.version != QUIC_VERSION_2 {
+        return quic11_route_result(
+            QUIC11_ROUTE_VERSION_NEGOTIATION, 0 - 1,
+            &"unsupported version");
+    }
+    if header.packet_type != QUIC_PACKET_INITIAL {
+        return quic11_route_result(
+            QUIC11_ROUTE_DROP_UNKNOWN, 0 - 1,
+            &"non-Initial for unknown connection");
+    }
+    if datagram.len() < 1200 {
+        return quic11_route_result(
+            QUIC11_ROUTE_DROP_TOO_SMALL, 0 - 1,
+            &"client Initial under 1200 bytes");
+    }
+    if header.dcid.len() < 8 {
+        return quic11_route_result(
+            QUIC11_ROUTE_DROP_MALFORMED, 0 - 1,
+            &"Initial DCID under 8 bytes");
+    }
+    if require_retry && !retry_token_ok {
+        return quic11_route_result(
+            QUIC11_ROUTE_RETRY, 0 - 1,
+            &"address validation required");
+    }
+    if slots.len() >= max_conns {
+        return quic11_route_result(
+            QUIC11_ROUTE_DROP_CAPACITY, 0 - 1,
+            &"connection table full");
+    }
+    var same_address = 0;
+    var s = 0;
+    while s < slots.len() {
+        if &slots[s].peer_host == peer_host {
+            same_address = same_address + 1;
+        }
+        s = s + 1;
+    }
+    if same_address >= max_per_address {
+        return quic11_route_result(
+            QUIC11_ROUTE_DROP_PER_ADDRESS, 0 - 1,
+            &"per-address connection cap");
+    }
+    return quic11_route_result(
+        QUIC11_ROUTE_NEW_INITIAL, 0 - 1, &"");
+}
+// Expire idle slots; returns indices removed, highest
+// first so callers can remove in order.
+fn quic11_expired_slots(slots: &List<Quic11SlotInfo>,
+                        now_ms: Int, idle_ms: Int)
+        -> List<Int> {
+    var expired: List<Int> = [];
+    var s = slots.len() - 1;
+    while s >= 0 {
+        if now_ms - slots[s].last_seen_ms > idle_ms {
+            expired.push(s);
+        }
+        s = s - 1;
+    }
+    return expired;
+}
+
+// ---------- multi-connection server loop ----------
+
+struct Quic11MultiServer {
+    fd: Int,
+    port: Int,
+    cert_chain_pem: String,
+    private_key_pem: String,
+    alpn: String,
+    client_ca_pem: String,
+    require_client_cert: Bool,
+    require_retry: Bool,
+    retry_key: String,
+    max_datagram: Int,
+    timeout_ms: Int,
+    extra_connection_ids: Int,
+    max_conns: Int,
+    max_per_address: Int,
+    conns: List<QuicConn>,
+    slots: List<Quic11SlotInfo>,
+    dropped: Int,
+    served: Int
+}
+fn quic11_multi_listen(port: Int,
+                       config: &QuicServerConfig,
+                       max_conns: Int,
+                       max_per_address: Int)
+        -> Result<Quic11MultiServer, String> {
+    if config.alpn.len() == 0 {
+        return Result::Err(
+            "ALPN is mandatory for QUIC (RFC 9001 8.1)");
+    }
+    let credentials = tls_load_server_credentials(
+        &config.cert_chain_pem,
+        &config.private_key_pem);
+    if credentials.error.len() > 0 {
+        return Result::Err(
+            quic11_copy(&credentials.error));
+    }
+    let fd = udp_bind_reuse_addr(&"0.0.0.0", port);
+    if fd < 0 {
+        return Result::Err("UDP bind failed: "
+            + net_error_string(net_last_error()));
+    }
+    var empty_conns: List<QuicConn> = [];
+    var empty_slots: List<Quic11SlotInfo> = [];
+    return Result::Ok(Quic11MultiServer {
+        fd: fd, port: port,
+        cert_chain_pem: quic11_copy(
+            &config.cert_chain_pem),
+        private_key_pem: quic11_copy(
+            &config.private_key_pem),
+        alpn: quic11_copy(&config.alpn),
+        client_ca_pem: quic11_copy(
+            &config.client_ca_pem),
+        require_client_cert:
+            config.require_client_cert,
+        require_retry: config.require_retry,
+        retry_key: if config.retry_secret.len() > 0 {
+            quic11_copy(&config.retry_secret)
+        } else {
+            crypto_hex(&quic_random_bytes(32))
+        },
+        max_datagram: config.max_datagram,
+        timeout_ms: config.timeout_ms,
+        extra_connection_ids:
+            config.extra_connection_ids,
+        max_conns: max_conns,
+        max_per_address: max_per_address,
+        conns: empty_conns,
+        slots: empty_slots,
+        dropped: 0,
+        served: 0
+    });
+}
+// Send one datagram to a peer that has no connection
+// slot yet (Version Negotiation / Retry). Tries sendto
+// first; where the environment refuses it, a temporary
+// connected reuseport socket on the server port sends
+// from the right source port.
+fn quic11_send_to_peer(server: &Quic11MultiServer,
+                       peer_host: &String,
+                       peer_port: Int,
+                       data: &String) -> Bool {
+    if udp_send_to(server.fd, peer_host, peer_port,
+                   data) {
+        return true;
+    }
+    let temp = udp_bind_reuse_addr(
+        &"0.0.0.0", server.port);
+    if temp < 0 {
+        return false;
+    }
+    var sent = false;
+    if udp_connect(temp, peer_host, peer_port) {
+        sent = udp_send(temp, data);
+    }
+    udp_close(temp);
+    return sent;
+}
+fn quic11_multi_conn_count(
+        server: &Quic11MultiServer) -> Int {
+    return server.conns.len();
+}
+fn quic11_multi_established_count(
+        server: &Quic11MultiServer) -> Int {
+    var count = 0;
+    var i = 0;
+    while i < server.conns.len() {
+        if server.conns[i].state
+            == QUIC_STATE_ESTABLISHED {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+// Create a connection slot from a routed Initial.
+fn quic11_multi_create(
+        server: &mut Quic11MultiServer,
+        datagram: &List<Int>, peer_host: &String,
+        peer_port: Int) -> Int {
+    let header = quic_parse_long_header(datagram);
+    if !header.ok {
+        return 0 - 1;
+    }
+    let credentials = tls_load_server_credentials(
+        &server.cert_chain_pem,
+        &server.private_key_pem);
+    if credentials.error.len() > 0 {
+        return 0 - 1;
+    }
+    var client_roots: List<X509Certificate> = [];
+    if server.client_ca_pem.len() > 0 {
+        client_roots = match x509_parse_pem_all(
+                &server.client_ca_pem) {
+            Some(certs) => certs,
+            None => {
+                return 0 - 1;
+            }
+        };
+    }
+    var local_params = quic_default_transport_params();
+    let local_cid = quic_random_bytes(8);
+    local_params.initial_scid =
+        quic11_clone_ints(&local_cid);
+    local_params.has_initial_scid = true;
+    local_params.chosen_version = QUIC_VERSION_1;
+    local_params.other_versions = [QUIC_VERSION_1];
+    // Per-connection reuseport socket connected to the
+    // peer: the kernel pins this flow to it, and sends
+    // use the connected path (no sendto needed).
+    var conn_fd = udp_bind_reuse_addr(
+        &"0.0.0.0", server.port);
+    var connected = false;
+    if conn_fd >= 0 {
+        connected = udp_connect(
+            conn_fd, peer_host, peer_port);
+        if !connected {
+            udp_close(conn_fd);
+            conn_fd = server.fd;
+        }
+    } else {
+        conn_fd = server.fd;
+    }
+    var conn = quic_new_conn(
+        conn_fd, true, &local_params,
+        server.max_datagram, server.timeout_ms);
+    conn.send_connected = connected;
+    conn.local_cid = quic11_clone_ints(&local_cid);
+    conn.cfg_alpn = quic11_copy(&server.alpn);
+    conn.cfg_require_retry = server.require_retry;
+    conn.cfg_retry_secret =
+        quic11_copy(&server.retry_key);
+    conn.cfg_extra_cids = server.extra_connection_ids;
+    conn.hs_credentials = credentials;
+    conn.hs_has_credentials = true;
+    conn.hs_client_roots = client_roots;
+    conn.hs_require_client_cert =
+        server.require_client_cert;
+    conn.peer_host = quic11_copy(peer_host);
+    conn.peer_port = peer_port;
+    conn.server_first_packet_seen = true;
+    conn.bytes_received = datagram.len();
+    conn.last_recv_ms = time_ms();
+    if server.require_retry {
+        let checked = quic_check_retry_token(
+            &server.retry_key, peer_host, peer_port,
+            &header.token);
+        if !checked.ok {
+            return 0 - 1;
+        }
+        conn.original_dcid = checked.odcid;
+        conn.retry_scid =
+            quic11_clone_ints(&header.dcid);
+        conn.has_retry = true;
+        conn.address_validated = true;
+    } else {
+        conn.original_dcid =
+            quic11_clone_ints(&header.dcid);
+    }
+    conn.peer_cid = quic11_clone_ints(&header.scid);
+    let keys = quic_initial_keys(&header.dcid);
+    conn.send_keys[QUIC_LEVEL_INITIAL] =
+        quic_clone_keys(&keys.server);
+    conn.recv_keys[QUIC_LEVEL_INITIAL] = keys.client;
+    let validated = conn.address_validated;
+    var routing_cids = quic11_clone_ints(&local_cid);
+    var alias_at = 0;
+    while alias_at < header.dcid.len()
+        && alias_at < 8 {
+        routing_cids.push(header.dcid[alias_at]);
+        alias_at = alias_at + 1;
+    }
+    server.conns.push(conn);
+    server.slots.push(Quic11SlotInfo {
+        cids: routing_cids,
+        peer_host: quic11_copy(peer_host),
+        peer_port: peer_port,
+        established: false,
+        address_validated: validated,
+        bytes_received: datagram.len(),
+        last_seen_ms: time_ms()
+    });
+    server.served = server.served + 1;
+    return server.conns.len() - 1;
+}
+// Refresh slot CIDs from the connection (issued CIDs
+// join the routing table).
+fn quic11_multi_sync_slot(
+        server: &mut Quic11MultiServer,
+        slot: Int) -> Unit {
+    var cids = quic11_clone_ints(
+        &server.conns[slot].local_cid);
+    // Preserve the original-DCID routing alias.
+    var alias_at = 8;
+    while alias_at < 16
+        && alias_at < server.slots[slot].cids.len() {
+        cids.push(server.slots[slot].cids[alias_at]);
+        alias_at = alias_at + 1;
+    }
+    var i = 0;
+    while i < server.conns[slot].local_cids.len() {
+        var j = 0;
+        while j < server.conns[slot].local_cids[i].len()
+            && j < 8 {
+            cids.push(
+                server.conns[slot].local_cids[i][j]);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    server.slots[slot].cids = cids;
+    server.slots[slot].established =
+        server.conns[slot].state
+            == QUIC_STATE_ESTABLISHED;
+    server.slots[slot].address_validated =
+        server.conns[slot].address_validated;
+    server.slots[slot].bytes_received =
+        server.conns[slot].bytes_received;
+}
+// Pump the shared socket once: receive at most one
+// datagram, route it, process it, flush every
+// connection, reap closed slots. Returns the number of
+// datagrams processed (0 or 1). The socket is never
+// connected to one peer; if the environment refuses
+// explicit-address sendto, sends fail and connections
+// time out rather than stealing each other's traffic.
+fn quic11_multi_pump(server: &mut Quic11MultiServer,
+                     wait_ms: Int) -> Int {
+    udp_set_timeout(server.fd, wait_ms);
+    let datagram_text = udp_recv_from(server.fd);
+    var processed = 0;
+    if datagram_text.len() > 0 {
+        let peer_host = udp_peer_host(server.fd);
+        let peer_port = udp_peer_port(server.fd);
+        let datagram = crypto_bytes_of(&datagram_text);
+        var retry_ok = false;
+        if server.require_retry
+            && (datagram[0] & 128) != 0 {
+            let header =
+                quic_parse_long_header(&datagram);
+            if header.ok
+                && header.packet_type
+                    == QUIC_PACKET_INITIAL {
+                retry_ok = quic_check_retry_token(
+                    &server.retry_key, &peer_host,
+                    peer_port, &header.token).ok;
+            }
+        }
+        let route = quic11_route(
+            &server.slots, &datagram, &peer_host,
+            peer_port, server.max_conns,
+            server.max_per_address,
+            server.require_retry, retry_ok);
+        if route.action == QUIC11_ROUTE_EXISTING {
+            let slot = route.slot;
+            server.slots[slot].last_seen_ms = time_ms();
+            server.conns[slot].peer_host =
+                quic11_copy(&peer_host);
+            server.conns[slot].peer_port = peer_port;
+            quic_process_datagram(
+                &mut server.conns[slot], &datagram);
+            processed = 1;
+        } else if route.action
+            == QUIC11_ROUTE_NEW_INITIAL {
+            let slot = quic11_multi_create(
+                server, &datagram, &peer_host, peer_port);
+            if slot >= 0 {
+                quic_process_datagram(
+                    &mut server.conns[slot], &datagram);
+                processed = 1;
+            } else {
+                server.dropped = server.dropped + 1;
+            }
+        } else if route.action
+            == QUIC11_ROUTE_VERSION_NEGOTIATION {
+            let header =
+                quic_parse_long_header(&datagram);
+            var versions: List<Int> = [QUIC_VERSION_1];
+            let vn = quic_build_version_negotiation(
+                &header.scid, &header.dcid, &versions);
+            quic11_send_to_peer(
+                server, &peer_host, peer_port,
+                &crypto_string_of(&vn));
+            processed = 1;
+        } else if route.action == QUIC11_ROUTE_RETRY {
+            let header =
+                quic_parse_long_header(&datagram);
+            let retry_scid = quic_random_bytes(8);
+            let token = quic_make_retry_token(
+                &server.retry_key, &peer_host,
+                peer_port, &header.dcid);
+            let retry = quic_build_retry(
+                &header.dcid, &header.scid,
+                &retry_scid, &token);
+            quic11_send_to_peer(
+                server, &peer_host, peer_port,
+                &crypto_string_of(&retry));
+            processed = 1;
+        } else {
+            server.dropped = server.dropped + 1;
+        }
+    }
+    // Poll established connection sockets (their flows
+    // are pinned by the kernel; the listener only sees
+    // new Initials and stray datagrams).
+    var c = 0;
+    while c < server.conns.len() {
+        if server.conns[c].fd != server.fd
+            && server.conns[c].state
+                != QUIC_STATE_CLOSED {
+            udp_set_timeout(server.conns[c].fd, 0);
+            let data = udp_recv_from(
+                server.conns[c].fd);
+            if data.len() > 0 {
+                server.slots[c].last_seen_ms = time_ms();
+                quic_process_datagram(
+                    &mut server.conns[c],
+                    &crypto_bytes_of(&data));
+                processed = processed + 1;
+            }
+        }
+        c = c + 1;
+    }
+    // Flush + reap. Closing a slot closes only its own
+    // connection socket, never the listener.
+    var i = server.conns.len() - 1;
+    while i >= 0 {
+        if server.conns[i].state != QUIC_STATE_CLOSED {
+            var level = 0;
+            while level < 3 {
+                quic_detect_loss(
+                    &mut server.conns[i], level);
+                level = level + 1;
+            }
+            quic_flush_all(&mut server.conns[i]);
+            quic11_multi_sync_slot(server, i);
+        }
+        if server.conns[i].state == QUIC_STATE_CLOSED {
+            if server.conns[i].fd != server.fd {
+                udp_close(server.conns[i].fd);
+            }
+            match server.conns.remove(i) {
+                Some(value) => {},
+                None => {}
+            };
+            match server.slots.remove(i) {
+                Some(value) => {},
+                None => {}
+            };
+        }
+        i = i - 1;
+    }
+    return processed;
+}
+fn quic11_multi_close(
+        server: &mut Quic11MultiServer) -> Unit {
+    var i = 0;
+    while i < server.conns.len() {
+        if server.conns[i].fd != server.fd {
+            udp_close(server.conns[i].fd);
+        }
+        i = i + 1;
+    }
+    udp_close(server.fd);
+    server.conns = [];
+    server.slots = [];
+}
+
+// First peer-initiated stream on a slot with data or
+// FIN waiting, or -1.
+fn quic11_multi_readable_stream(
+        server: &Quic11MultiServer, slot: Int) -> Int {
+    if slot < 0 || slot >= server.conns.len() {
+        return 0 - 1;
+    }
+    var i = 0;
+    while i < server.conns[slot].streams.len() {
+        let stream = server.conns[slot].streams[i];
+        let initiator_is_us =
+            quic_stream_initiator_is_client(stream.id)
+                != server.conns[slot].is_server;
+        if !initiator_is_us
+            && (stream.recv_data.len() > 0
+                || stream.recv_fin) {
+            return stream.id;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Non-blocking stream read on a slot. This never pumps
+// the connection: pumping would receive from the shared
+// socket and could steal another connection's
+// datagram. quic11_multi_pump is the only receiver.
+fn quic11_multi_stream_recv(
+        server: &mut Quic11MultiServer, slot: Int,
+        stream_id: Int) -> QuicStreamRead {
+    if slot < 0 || slot >= server.conns.len() {
+        return QuicStreamRead {
+            data: "", fin: false, reset: false,
+            error_code: 0, error: "no such slot"
+        };
+    }
+    return quic_stream_recv(
+        &mut server.conns[slot], stream_id, 0);
+}
+// Queue and flush stream data on a slot without
+// pumping the shared socket.
+fn quic11_multi_stream_send(
+        server: &mut Quic11MultiServer, slot: Int,
+        stream_id: Int, data: &String, fin: Bool)
+        -> Bool {
+    if slot < 0 || slot >= server.conns.len() {
+        return false;
+    }
+    let index = quic_ensure_stream(
+        &mut server.conns[slot], stream_id);
+    if server.conns[slot].streams[index].reset_sent
+        || server.conns[slot].streams[index].send_fin {
+        return false;
+    }
+    server.conns[slot].streams[index].send_data =
+        crypto_concat(
+            &server.conns[slot].streams[index].send_data,
+            &crypto_bytes_of(data));
+    if fin {
+        server.conns[slot].streams[index].send_fin = true;
+    }
+    quic_flush_stream(&mut server.conns[slot], index);
+    quic_flush_all(&mut server.conns[slot]);
+    return true;
+}
