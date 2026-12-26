@@ -43,6 +43,33 @@ pub enum Type {
     Error,
 }
 
+/// Operator-overloading convention (closure17-e completes
+/// the set): a binary operator on a user type calls the
+/// method of this name on the left operand, when declared.
+/// Shared by the checker and YIR lowering so the two cannot
+/// drift. `!=` additionally falls back to `!eq(...)`.
+pub fn operator_method_name(op: BinOp) -> Option<&'static str> {
+    match op {
+        BinOp::Add => Some("add"),
+        BinOp::Sub => Some("sub"),
+        BinOp::Mul => Some("mul"),
+        BinOp::Div => Some("div"),
+        BinOp::Mod => Some("rem"),
+        BinOp::Eq => Some("eq"),
+        BinOp::NotEq => Some("ne"),
+        BinOp::Lt => Some("lt"),
+        BinOp::Le => Some("le"),
+        BinOp::Gt => Some("gt"),
+        BinOp::Ge => Some("ge"),
+        BinOp::BitAnd => Some("bitand"),
+        BinOp::BitOr => Some("bitor"),
+        BinOp::BitXor => Some("bitxor"),
+        BinOp::Shl => Some("shl"),
+        BinOp::Shr => Some("shr"),
+        BinOp::And | BinOp::Or => None,
+    }
+}
+
 /// The type of a suffixed/character literal value.
 pub fn num_value_type(v: NumValue) -> Type {
     match v {
@@ -1209,6 +1236,20 @@ impl Checker {
         if self.current_fn_key.as_deref() == Some(key) {
             return;
         }
+        // Closure16-e: a deprecated type/field/variant may be
+        // used inside its own owner's methods (derive-generated
+        // code included) without tripping its own deprecation.
+        if let Some(caller) = &self.current_fn_key {
+            for marker in ["$type", "$field$", "$variant$"] {
+                if let Some(owner) = key.split(marker).next() {
+                    if key.contains(marker)
+                        && (caller == owner || caller.starts_with(&format!("{owner}$")))
+                    {
+                        return;
+                    }
+                }
+            }
+        }
         if let Some(caller) = &self.current_fn_key {
             if self.allow_deprecated.contains(caller) {
                 return;
@@ -1219,7 +1260,59 @@ impl Checker {
         } else {
             format!(": {msg}")
         };
+        let display = display.replace('$', "::");
         self.err(span, "E205", format!("use of deprecated {display}{suffix}"));
+    }
+
+    /// `@deprecated` on a type (closure16-e). Type references
+    /// are only enforced inside a function body/signature
+    /// context (`current_fn_key` set): declaration registration
+    /// resolves field/payload types with no caller, and a
+    /// deprecated type must still be able to declare itself
+    /// (recursive fields included). Construction sites
+    /// (struct literal, qualified variant) check separately.
+    fn check_deprecated_type(&mut self, span: Span, name: &str) {
+        if self.current_fn_key.is_none() {
+            return;
+        }
+        let display = name.replace('$', "::");
+        self.check_deprecated(span, &format!("{name}$type"), &format!("type `{display}`"));
+    }
+
+    /// Walk a written type for deprecated type names
+    /// (function signatures, closure16-e).
+    fn check_deprecated_in_type(&mut self, te: &TypeExpr) {
+        match te {
+            TypeExpr::Named(name, span) => {
+                if name != "Self" {
+                    self.check_deprecated_type(*span, name);
+                }
+            }
+            TypeExpr::Generic(name, args, span) => {
+                self.check_deprecated_type(*span, name);
+                for a in args {
+                    self.check_deprecated_in_type(a);
+                }
+            }
+            TypeExpr::Option(inner, _) | TypeExpr::List(inner, _) | TypeExpr::Ref(_, inner, _) => {
+                self.check_deprecated_in_type(inner)
+            }
+            TypeExpr::Result(a, b, _) => {
+                self.check_deprecated_in_type(a);
+                self.check_deprecated_in_type(b);
+            }
+            TypeExpr::Tuple(ts, _) => {
+                for t in ts {
+                    self.check_deprecated_in_type(t);
+                }
+            }
+            TypeExpr::Fn(params, ret, _) => {
+                for t in params {
+                    self.check_deprecated_in_type(t);
+                }
+                self.check_deprecated_in_type(ret);
+            }
+        }
     }
 
     /// `@must_use` enforcement: a call whose result is discarded as
@@ -1545,6 +1638,43 @@ impl Checker {
             }
         }
         None
+    }
+
+    /// Signature of `method` on concrete owner `owner`, with
+    /// generic type parameters substituted from the instance
+    /// (`Box<Int>` -> the `impl Box` signature at `Int`), the
+    /// same substitution `property_sig` applies. Returns the
+    /// declaring owner and the substituted signature. Used by
+    /// compound assignment and index `get`/`set` places, which
+    /// call the method on an already-evaluated receiver temp
+    /// instead of going through a source-level method call.
+    pub fn method_sig_for(&self, owner: &str, method: &str) -> Option<(String, FnSig)> {
+        let (decl_owner, key, has_self) = self.lookup_method(owner, method)?;
+        if !has_self {
+            return None;
+        }
+        let raw = self.fns.get(&key)?.clone();
+        let sig = if type_contains_param(&raw.ret) || raw.params.iter().any(type_contains_param) {
+            match generic_instance(owner) {
+                Some((_, arg_tys)) => {
+                    let subst: HashMap<String, Type> = self
+                        .impl_type_params(&decl_owner)
+                        .iter()
+                        .map(|(n, _)| n.clone())
+                        .zip(arg_tys)
+                        .collect();
+                    FnSig {
+                        params: raw.params.iter().map(|t| subst_type(t, &subst)).collect(),
+                        ret: subst_type(&raw.ret, &subst),
+                        is_async: raw.is_async,
+                    }
+                }
+                None => raw,
+            }
+        } else {
+            raw
+        };
+        Some((decl_owner, sig))
     }
 
     /// Function key assigned to one method declaration
@@ -2179,6 +2309,7 @@ impl Checker {
                 self.resolve_assoc_type(&owner, &assoc, *span)
             }
             TypeExpr::Generic(name, args, span) => {
+                self.check_deprecated_type(*span, name);
                 let arg_tys: Vec<Type> = args.iter().map(|a| self.resolve_type(a)).collect();
                 self.instantiate_named(name, &arg_tys, *span)
             }
@@ -2296,6 +2427,9 @@ impl Checker {
     }
 
     fn resolve_named(&mut self, name: &str, span: Span) -> Type {
+        if name != "Self" {
+            self.check_deprecated_type(span, name);
+        }
         match name {
             "Bool" | "Int" | "Int64" | "Int8" | "Int16" | "Int32" | "Byte" | "UInt8" | "UInt16"
             | "UInt32" | "UInt64" | "Int128" | "UInt128" | "Float" | "Float64" | "Float32"
@@ -2502,7 +2636,24 @@ impl Checker {
     /// outlive the caller, so borrowed parameters (including
     /// `&self`/`&mut self` receivers) are rejected.
     fn check_async_params(&mut self, span: Span, what: &str, params: &[Type]) {
-        for pty in params {
+        self.check_async_params_ex(span, what, params, false);
+    }
+
+    /// As `check_async_params`, but an owning `self: Self`
+    /// receiver of a class method is exempt from the
+    /// class-alias rule (closure batch 15): the receiver is
+    /// consumed by the call and YIR deep-copies the dynamic
+    /// object at the thread boundary, so no alias crosses.
+    /// Borrowed receivers and every other parameter keep
+    /// the full rule.
+    fn check_async_params_ex(
+        &mut self,
+        span: Span,
+        what: &str,
+        params: &[Type],
+        exempt_receiver: bool,
+    ) {
+        for (i, pty) in params.iter().enumerate() {
             if self.contains_ref(pty) {
                 self.err(
                     span,
@@ -2512,6 +2663,9 @@ impl Checker {
                         pty.display()
                     ),
                 );
+            }
+            if exempt_receiver && i == 0 && matches!(pty, Type::Named(_)) {
+                continue;
             }
             self.check_sendable(span, pty, &format!("`async {what}` parameter"));
         }
@@ -3359,6 +3513,7 @@ impl Checker {
                         | "time_ms"
                         | "monotonic_ms"
                         | "toInt"
+                        | "float_bits"
                         | "udp_bind"
                         | "udp_peer_port"
                         | "udp_local_port"
@@ -3398,7 +3553,7 @@ impl Checker {
                         | "tcp_get_quickack"
                         | "sock_family"
                         | "file_try_lock" => Some(Type::Int),
-                        "toFloat" => Some(Type::Float),
+                        "toFloat" | "float_from_bits" => Some(Type::Float),
                         "toInt8" => Some(Type::Int8),
                         "toInt16" => Some(Type::Int16),
                         "toInt32" => Some(Type::Int32),
@@ -3869,6 +4024,8 @@ impl Checker {
             "char_string",
             "byte_string",
             "os_random",
+            "float_bits",
+            "float_from_bits",
             "spawn",
             "channel",
             "cancel_token",
@@ -4867,7 +5024,17 @@ impl Checker {
                 );
             }
             if m.is_async {
-                self.check_async_params(m.span, &format!("fn {}", m.name), &sig.params);
+                let has_self = m
+                    .params
+                    .first()
+                    .map(|(n, _, _)| n == "self")
+                    .unwrap_or(false);
+                self.check_async_params_ex(
+                    m.span,
+                    &format!("fn {}", m.name),
+                    &sig.params,
+                    has_self,
+                );
             }
             self.check_self_param(m.span, &m.params, &sig.params, true);
         }
@@ -5126,7 +5293,17 @@ impl Checker {
                 );
             }
             if decl.is_async {
-                self.check_async_params(decl.span, &format!("fn {}", decl.name), &params);
+                let has_self = decl
+                    .params
+                    .first()
+                    .map(|(n, _, _)| n == "self")
+                    .unwrap_or(false);
+                self.check_async_params_ex(
+                    decl.span,
+                    &format!("fn {}", decl.name),
+                    &params,
+                    has_self,
+                );
             }
             let key = self.method_decl_key(&c.name, decl);
             let has_self = decl
@@ -5134,6 +5311,16 @@ impl Checker {
                 .first()
                 .map(|(n, _, _)| n == "self")
                 .unwrap_or(false);
+            // Closure batch 16: properties (`$get$`/`$set$`)
+            // are excluded from the overload pre-pass, so
+            // their receiver flag was never recorded and
+            // `method_sig_identity` treated the receiver as
+            // an ordinary parameter -- a property override
+            // then never matched its ancestor (`&Square`
+            // vs `&Shape`) and abstract properties could
+            // not be implemented. Record it here, where
+            // every class-body declaration passes.
+            self.method_key_has_self.insert(key.clone(), has_self);
             declared.push(ClassMethodInfo {
                 name: decl.name.clone(),
                 vis: m.vis,
@@ -7718,6 +7905,11 @@ impl Checker {
                             .map(|(n, _, _)| n == "self")
                             .unwrap_or(false),
                     };
+                    // Closure batch 16: impl-block
+                    // properties need the same receiver
+                    // record as class-body ones (above).
+                    self.method_key_has_self
+                        .insert(info.key.clone(), info.has_self);
                     let class = self.classes.get_mut(&owner).unwrap();
                     if !class
                         .declared_methods
@@ -7913,37 +8105,20 @@ impl Checker {
                     ),
                 );
             }
-            if !has_self {
-                self.err(
-                    m.span,
-                    "E102",
-                    format!(
-                        "abstract method `{display}` must take a `self` receiver; associated functions cannot be abstract"
-                    ),
-                );
-            }
-            if let Some(sig) = &sig {
-                if sig.is_async {
-                    self.err(
-                        m.span,
-                        "E102",
-                        format!(
-                            "abstract method `{display}` cannot be `async`: async methods take `self` by value and cannot dispatch dynamically"
-                        ),
-                    );
-                }
-                if let Some(self_ty) = sig.params.first() {
-                    if has_self && !matches!(self_ty, Type::Ref(_, _)) {
-                        self.err(
-                            m.span,
-                            "E102",
-                            format!(
-                                "abstract method `{display}` must take `self: &Self` or `self: &mut Self` so it can dispatch dynamically"
-                            ),
-                        );
-                    }
-                }
-            }
+            // Closure batch 18: abstract associated
+            // functions are virtual associated methods:
+            // every concrete subclass must implement
+            // one with `override`, dispatch is by the
+            // subclass name (`Circle::make()`), and
+            // calling through the abstract class (or
+            // `super::`) is refused at the call site.
+            // Closure batch 15: abstract methods may be
+            // `async` and/or take an owning `self: Self`
+            // receiver; dispatch selects the override by
+            // class id exactly as for borrowed receivers
+            // (async dispatch runs inside the spawned
+            // wrapper, on a deep copy of the object).
+            let _ = &sig;
         }
         match ancestor {
             None => {
@@ -7953,7 +8128,8 @@ impl Checker {
                             .as_ref()
                             .map(|s| {
                                 format!(
-                                    "fn {display}({}) -> {}",
+                                    "{}fn {display}({}) -> {}",
+                                    if s.is_async { "async " } else { "" },
                                     s.params
                                         .iter()
                                         .map(|t| t.display())
@@ -8001,6 +8177,57 @@ impl Checker {
                             .synthesized_methods
                             .iter()
                             .any(|(o, d)| o == &anc && d.name == m.name);
+                    if anc_info.is_abstract && !synthesized_pair {
+                        // Virtual associated method
+                        // (closure batch 18): the
+                        // implementation is an override,
+                        // with the same visibility and
+                        // return-covariance rules as a
+                        // virtual method.
+                        if !m.is_override {
+                            self.err(
+                                m.span,
+                                "E102",
+                                format!(
+                                    "associated function `{display}` in class `{name}` implements abstract `{anc}::{display}`; mark it `override`"
+                                ),
+                            );
+                        }
+                        if m.vis.rank() > anc_info.vis.rank() {
+                            self.err(
+                                m.span,
+                                "E104",
+                                format!(
+                                    "override `{display}` in class `{name}` narrows the visibility of `{anc}::{display}` from `{}` to `{}`; an override may widen visibility, never narrow it",
+                                    anc_info.vis.keyword(),
+                                    m.vis.keyword()
+                                ),
+                            );
+                        }
+                        let anc_sig = self.fns.get(&anc_info.key).cloned();
+                        if let (Some(sig), Some(anc_sig)) = (&sig, &anc_sig) {
+                            if sig.is_async != anc_sig.is_async {
+                                self.err(
+                                    m.span,
+                                    "E102",
+                                    format!(
+                                        "`{display}` in class `{name}` cannot override `{anc}::{display}`: async effect differs (an async override needs an async ancestor method, and vice versa)"
+                                    ),
+                                );
+                            } else if !self.is_subtype(&sig.ret, &anc_sig.ret) {
+                                self.err(
+                                    m.span,
+                                    "E102",
+                                    format!(
+                                        "`{display}` in class `{name}` cannot override `{anc}::{display}`: return type `{}` is not a subtype of `{}`",
+                                        sig.ret.display(),
+                                        anc_sig.ret.display()
+                                    ),
+                                );
+                            }
+                        }
+                        return;
+                    }
                     if m.is_override && !synthesized_pair {
                         self.err(
                             m.span,
@@ -8066,12 +8293,12 @@ impl Checker {
                             s.params[1..].to_vec()
                         }
                     };
-                    if sig.is_async || anc_sig.is_async {
+                    if sig.is_async != anc_sig.is_async {
                         self.err(
                             m.span,
                             "E102",
                             format!(
-                                "`{display}` in class `{name}` cannot override `{anc}::{display}`: async methods take `self` by value and cannot dispatch dynamically"
+                                "`{display}` in class `{name}` cannot override `{anc}::{display}`: async effect differs (an async override needs an async ancestor method, and vice versa)"
                             ),
                         );
                     } else if self
@@ -8128,15 +8355,12 @@ impl Checker {
                                 sig.ret.display()
                             ),
                         );
-                    } else if receiver_kind(sig, name) == "Self" {
-                        self.err(
-                            m.span,
-                            "E102",
-                            format!(
-                                "`{display}` in class `{name}` cannot override `{anc}::{display}` with an owning `self: Self` receiver: a virtual method must take `self: &Self` or `self: &mut Self`"
-                            ),
-                        );
                     }
+                    // Closure batch 15: an owning
+                    // `self: Self` receiver may override and
+                    // dispatch dynamically; the object layout
+                    // is a prefix and the call consumes the
+                    // receiver, so no slicing occurs.
                 }
             }
         }
@@ -8390,7 +8614,12 @@ impl Checker {
                 );
             }
             if m.is_async {
-                self.check_async_params(m.span, &format!("fn {}", m.name), &params);
+                let has_self = m
+                    .params
+                    .first()
+                    .map(|(n, _, _)| n == "self")
+                    .unwrap_or(false);
+                self.check_async_params_ex(m.span, &format!("fn {}", m.name), &params, has_self);
             }
             let decl_key = self.method_decl_key(&im.type_name, m);
             sigs.insert(
@@ -9512,6 +9741,11 @@ impl Checker {
             is_async: f.is_async,
         });
         let saved_key = self.current_fn_key.replace(key.to_string());
+        // Closure16-e: deprecated types in the signature.
+        for (_, ty, _) in &f.params {
+            self.check_deprecated_in_type(ty);
+        }
+        self.check_deprecated_in_type(&f.ret);
         let saved_super_pending = std::mem::replace(
             &mut self.super_pending,
             match f.body.stmts.first() {
@@ -10457,7 +10691,7 @@ impl Checker {
                 span,
                 compound,
             } => {
-                let place_ty = self.check_place(place, *span);
+                let place_ty = self.check_place(place, *span, compound.is_some());
                 if compound.is_some() {
                     if let ExprKind::Field(base, field) = &place.kind {
                         if let Some(bt) = self.guess_type(base) {
@@ -10476,7 +10710,73 @@ impl Checker {
                         }
                     }
                 }
-                if compound.is_some() {
+                // Closure17-e: compound assignment on a user
+                // type goes through the operator method, like
+                // the binary operator (`place += v` is
+                // `place = place.add(v)` with the place
+                // evaluated once). The method must take
+                // `self: &Self` — a by-value or `&mut Self`
+                // receiver would consume or alias the old
+                // value that the store then drops — and return
+                // the place type. Anything else keeps the
+                // guidance to write the binary form out.
+                let compound_op: Option<(String, String, FnSig)> = match compound {
+                    Some(op) => match place_ty.deref() {
+                        Type::Named(owner) => operator_method_name(*op)
+                            .and_then(|method| {
+                                self.method_sig_for(&owner, method)
+                                    .map(|(decl, sig)| (decl, method.to_string(), sig))
+                            })
+                            .filter(|(_, _, sig)| sig.params.len() == 2),
+                        // Closure18-e: compound assignment
+                        // through a trait bound on `T`.
+                        Type::Param(pname) => operator_method_name(*op)
+                            .and_then(|method| {
+                                self.bound_operator_sig(&pname, method)
+                                    .map(|sig| (pname.clone(), method.to_string(), sig))
+                            })
+                            .filter(|(_, _, sig)| sig.params.len() == 2),
+                        _ => None,
+                    },
+                    None => None,
+                };
+                if let (Some(op), Some((decl_owner, method, sig))) = (compound, &compound_op) {
+                    let base = place_ty.deref();
+                    let receiver_ok = matches!(
+                        sig.params.first(),
+                        Some(Type::Ref(false, inner))
+                            if matches!(&**inner, Type::Named(n)
+                                if Self::base_owner_name(n)
+                                    == Self::base_owner_name(
+                                        match &base { Type::Named(o) => o, _ => "" }))
+                                || matches!(&**inner, Type::Param(n)
+                                    if matches!(&base, Type::Param(o) if n == o))
+                    );
+                    let ret_ok = sig.ret == base
+                        || matches!(&sig.ret, Type::Named(n)
+                            if matches!(&base, Type::Named(o)
+                                if Self::base_owner_name(n) == Self::base_owner_name(o)));
+                    if sig.is_async || !receiver_ok || !ret_ok {
+                        self.err(
+                            *span,
+                            "E102",
+                            format!(
+                                "compound assignment `{}` needs `fn {method}(self: &Self, ...) -> {}` on {}; write the binary form out instead",
+                                op.symbol(),
+                                base.display(),
+                                base.display()
+                            ),
+                        );
+                    }
+                    self.check_deprecated(
+                        *span,
+                        &format!("{decl_owner}${method}"),
+                        &format!("method `{decl_owner}::{method}`"),
+                    );
+                    let expected = sig.params[1].deref();
+                    let got = self.check_expr(value, Some(&expected));
+                    self.expect_type(value.span, &expected, &got.deref(), "assignment");
+                } else if compound.is_some() {
                     // `place op= value` reads value; a borrowed String
                     // is copied by concatenation, so &String is fine.
                     let expected = place_ty.deref();
@@ -10488,20 +10788,30 @@ impl Checker {
                 }
                 if let Some(op) = compound {
                     let base = place_ty.deref();
-                    let ok = match op {
-                        BinOp::Add => base.is_numeric() || base == Type::Str,
-                        BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => base.is_numeric(),
-                        BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
-                            base.is_integer()
-                        }
-                        _ => false,
-                    };
+                    let ok = compound_op.is_some()
+                        || match op {
+                            BinOp::Add => base.is_numeric() || base == Type::Str,
+                            BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => base.is_numeric(),
+                            BinOp::BitAnd
+                            | BinOp::BitOr
+                            | BinOp::BitXor
+                            | BinOp::Shl
+                            | BinOp::Shr => base.is_integer(),
+                            _ => false,
+                        };
                     if !ok && base != Type::Error {
+                        let hint = match (&base, operator_method_name(*op)) {
+                            (Type::Named(_), Some(method)) => format!(
+                                "; define `fn {method}(self: &Self, other: &Self) -> {}` to enable it",
+                                base.display()
+                            ),
+                            _ => String::new(),
+                        };
                         self.err(
                             *span,
                             "E102",
                             format!(
-                                "compound assignment `{}` is not defined for {}",
+                                "compound assignment `{}` is not defined for {}{hint}",
                                 op.symbol(),
                                 base.display()
                             ),
@@ -10943,7 +11253,7 @@ impl Checker {
         }
     }
 
-    fn check_place(&mut self, place: &Expr, span: Span) -> Type {
+    fn check_place(&mut self, place: &Expr, span: Span, compound: bool) -> Type {
         match &place.kind {
             ExprKind::Qualified(parts) if parts.len() == 2 => {
                 if let Some((_, _, ty, _)) = self
@@ -11035,13 +11345,95 @@ impl Checker {
             ExprKind::Index(base, idx) => {
                 let bt = self.check_expr_borrowed(base);
                 self.check_mutable_base(span, base, &bt, "assign to an element");
+                // Closure17-e: index assignment on a user
+                // type calls `set` (`g[i] = v` is
+                // `g.set(i, v)`, base and index evaluated
+                // once), mirroring index reads through `get`.
+                // The index and value types are the method's,
+                // so key types other than Int work. Compound
+                // assignment additionally needs `get` returning
+                // the value type `set` takes.
+                if let Type::Named(owner) = bt.deref() {
+                    if let Some((decl_owner, sig)) = self.method_sig_for(&owner, "set") {
+                        let receiver_ok = matches!(
+                            sig.params.first(),
+                            Some(Type::Ref(true, inner))
+                                if matches!(&**inner, Type::Named(n)
+                                    if Self::base_owner_name(n)
+                                        == Self::base_owner_name(&owner))
+                        );
+                        if sig.params.len() != 3
+                            || sig.is_async
+                            || !receiver_ok
+                            || sig.ret != Type::Unit
+                        {
+                            self.err(
+                                span,
+                                "E102",
+                                format!(
+                                    "index assignment on {} needs `fn set(self: &mut Self, index, value) -> Unit`",
+                                    bt.deref().display()
+                                ),
+                            );
+                            self.check_expr(idx, None);
+                            return Type::Error;
+                        }
+                        self.check_deprecated(
+                            span,
+                            &format!("{decl_owner}$set"),
+                            &format!("method `{decl_owner}::set`"),
+                        );
+                        let idx_ty = sig.params[1].deref();
+                        let it = self.check_expr(idx, Some(&idx_ty));
+                        self.expect_type(idx.span, &idx_ty, &it.deref(), "index");
+                        let value_ty = sig.params[2].deref();
+                        if compound {
+                            match self.method_sig_for(&owner, "get") {
+                                Some((get_decl, get_sig))
+                                    if get_sig.params.len() == 2
+                                        && !get_sig.is_async
+                                        && get_sig.params[1].deref() == idx_ty
+                                        && get_sig.ret == value_ty =>
+                                {
+                                    self.check_deprecated(
+                                        span,
+                                        &format!("{get_decl}$get"),
+                                        &format!("method `{get_decl}::get`"),
+                                    );
+                                }
+                                _ => {
+                                    self.err(
+                                        span,
+                                        "E102",
+                                        format!(
+                                            "compound assignment through an index of {} needs `fn get(self: &Self, {}) -> {}` beside `set`",
+                                            bt.deref().display(),
+                                            idx_ty.display(),
+                                            value_ty.display()
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        return value_ty;
+                    }
+                }
                 let it = self.check_expr(idx, Some(&Type::Int));
                 self.expect_type(idx.span, &Type::Int, &it, "index");
                 match bt.deref() {
                     Type::List(elem) | Type::Array(elem, _) => *elem,
                     Type::Error => Type::Error,
                     other => {
-                        self.err(span, "E102", format!("cannot index {}", other.display()));
+                        let hint = if matches!(other, Type::Named(_)) {
+                            "; define `fn set(self: &mut Self, index, value) -> Unit` to enable index assignment"
+                        } else {
+                            ""
+                        };
+                        self.err(
+                            span,
+                            "E102",
+                            format!("cannot index {}{hint}", other.display()),
+                        );
                         Type::Error
                     }
                 }
@@ -11068,8 +11460,39 @@ impl Checker {
         }
         if let Some(t) = self.real_field_type(base, field) {
             if let Type::Named(owner) = base.deref() {
-                if let Some((declaring, finfo)) = self.lookup_field(&owner, field) {
-                    self.check_visibility(span, finfo.vis, &declaring, &format!("field `{field}`"));
+                // Plain structs are not in the class table;
+                // their declaring owner is the struct itself.
+                let declaring = match self.lookup_field(&owner, field) {
+                    Some((declaring, finfo)) => {
+                        self.check_visibility(
+                            span,
+                            finfo.vis,
+                            &declaring,
+                            &format!("field `{field}`"),
+                        );
+                        Some(declaring)
+                    }
+                    None if self.structs.contains_key(&owner) => Some(owner.clone()),
+                    None => None,
+                };
+                if let Some(declaring) = declaring {
+                    // Closure16-e: deprecated field read/write.
+                    // `declaring` may be a generic instance
+                    // (`Box$Int`); the meta key uses the
+                    // template name, so try both.
+                    let base_owner = declaring.split('$').next().unwrap_or(&declaring);
+                    self.check_deprecated(
+                        span,
+                        &format!("{declaring}$field${field}"),
+                        &format!("field `{field}` of `{}`", declaring.replace('$', "::")),
+                    );
+                    if base_owner != declaring {
+                        self.check_deprecated(
+                            span,
+                            &format!("{base_owner}$field${field}"),
+                            &format!("field `{field}` of `{base_owner}`"),
+                        );
+                    }
                 }
             }
             return t;
@@ -11257,6 +11680,16 @@ impl Checker {
     fn check_properties(&mut self, prog: &Program) {
         for item in &prog.items {
             let Item::Impl(im) = item else { continue };
+            // Closure16-e: implementing a deprecated trait.
+            if let Some(trait_name) = &im.trait_name {
+                let base = trait_name.split('$').next().unwrap_or(trait_name);
+                let saved = self.current_fn_key.clone();
+                if saved.is_none() {
+                    self.current_fn_key = Some(String::new());
+                }
+                self.check_deprecated_type(im.span, base);
+                self.current_fn_key = saved;
+            }
             for m in &im.methods {
                 let Some(prop) = m
                     .name
@@ -11736,6 +12169,24 @@ impl Checker {
                         self.check_expr(v, None);
                     }
                     return Type::Error;
+                }
+                // Closure16-e: constructing a deprecated type,
+                // or writing a deprecated field, is E205
+                // (owner's own methods exempt).
+                {
+                    let saved = self.current_fn_key.clone();
+                    if saved.is_none() {
+                        self.current_fn_key = Some(String::new());
+                    }
+                    self.check_deprecated_type(e.span, name);
+                    for (fname, _, fspan) in fields {
+                        self.check_deprecated(
+                            *fspan,
+                            &format!("{name}$field${fname}"),
+                            &format!("field `{fname}` of `{}`", name.replace('$', "::")),
+                        );
+                    }
+                    self.current_fn_key = saved;
                 }
                 self.check_simultaneous_borrows(
                     e.span,
@@ -12246,13 +12697,28 @@ impl Checker {
         let op_method = match op {
             UnOp::Neg => Some("neg"),
             UnOp::Not => Some("not"),
+            UnOp::BitNot => Some("bitnot"),
             _ => None,
         };
         if let Some(method) = op_method {
-            if let Some(Type::Named(owner)) = self.guess_type(inner).map(|t| t.deref()) {
-                if self.lookup_method(&owner, method).is_some() {
-                    return self.check_method(span, inner, method, &[], false);
+            match self.guess_type(inner).map(|t| t.deref()) {
+                Some(Type::Named(owner)) => {
+                    if self.lookup_method(&owner, method).is_some() {
+                        return self.check_method(span, inner, method, &[], false);
+                    }
                 }
+                // Closure18-e: unary operator through a
+                // trait bound (`-v` is `v.neg()`).
+                Some(Type::Param(pname)) => {
+                    if self
+                        .bound_operator_sig(&pname, method)
+                        .map(|sig| sig.params.len() == 1 && !sig.is_async)
+                        .unwrap_or(false)
+                    {
+                        return self.check_method(span, inner, method, &[], false);
+                    }
+                }
+                _ => {}
             }
         }
         match op {
@@ -12356,7 +12822,61 @@ impl Checker {
 
     /// Operator overloading: `a + b` is `a.add(&b)` when
     /// the left type declares `add` (likewise sub/mul/div/
-    /// rem/eq/ne/lt/le/gt/ge, unary neg/not, index `get`).
+    /// rem/eq/ne/lt/le/gt/ge, bitwise bitand/bitor/bitxor
+    /// and shifts shl/shr — closure17-e — unary neg/not/
+    /// bitnot, index `get`/`set`, and compound assignment
+    /// through the same binary methods).
+    /// Closure18-e: operator method declared by a trait
+    /// bound on a type parameter (`T: Addable` makes
+    /// `a + b` mean `a.add(b)` inside the generic body,
+    /// exactly as the explicit method call already
+    /// worked). Signature with `Self` substituted by the
+    /// parameter; monomorphisation resolves the concrete
+    /// implementation in YIR, so no new dispatch exists.
+    fn bound_operator_sig(&self, pname: &str, method: &str) -> Option<FnSig> {
+        let bound = self
+            .current_type_params
+            .iter()
+            .find(|(n, _)| n == pname)
+            .and_then(|(_, b)| b.clone())?;
+        let m = Self::bound_traits(&bound).into_iter().find_map(|one| {
+            let tdecl = self.traits.get(one)?;
+            tdecl.methods.iter().find(|m| m.name == method).cloned()
+        })?;
+        if m.params
+            .first()
+            .map(|(n, _, _)| n != "self")
+            .unwrap_or(true)
+        {
+            return None;
+        }
+        // resolve_type_clone_params only resolves
+        // `Self` inside an impl; here Self is the
+        // parameter itself, so intercept it (and
+        // references to it) before delegating.
+        fn resolve_bound(checker: &Checker, pname: &str, ty: &TypeExpr) -> Option<Type> {
+            match ty {
+                TypeExpr::Named(name, _) if name == "Self" => Some(Type::Param(pname.to_string())),
+                TypeExpr::Ref(m, inner, _) => Some(Type::Ref(
+                    *m,
+                    Box::new(resolve_bound(checker, pname, inner)?),
+                )),
+                _ => checker.resolve_type_clone_params(ty, &["Self".to_string()]),
+            }
+        }
+        let params: Vec<Type> = m
+            .params
+            .iter()
+            .map(|(_, ty, _)| resolve_bound(self, pname, ty))
+            .collect::<Option<Vec<_>>>()?;
+        let ret = resolve_bound(self, pname, &m.ret)?;
+        Some(FnSig {
+            params,
+            ret,
+            is_async: m.is_async,
+        })
+    }
+
     fn operator_method(&self, lhs: &Expr, method: &str) -> bool {
         match self.guess_type(lhs).map(|t| t.deref()) {
             Some(Type::Named(owner)) => self
@@ -12370,25 +12890,16 @@ impl Checker {
                             .unwrap_or(false)
                 })
                 .unwrap_or(false),
+            Some(Type::Param(pname)) => self
+                .bound_operator_sig(&pname, method)
+                .map(|sig| sig.params.len() == 2 && !sig.is_async)
+                .unwrap_or(false),
             _ => false,
         }
     }
 
     fn check_binary(&mut self, span: Span, op: BinOp, lhs: &Expr, rhs: &Expr) -> Type {
-        let op_method = match op {
-            BinOp::Add => Some("add"),
-            BinOp::Sub => Some("sub"),
-            BinOp::Mul => Some("mul"),
-            BinOp::Div => Some("div"),
-            BinOp::Mod => Some("rem"),
-            BinOp::Eq => Some("eq"),
-            BinOp::NotEq => Some("ne"),
-            BinOp::Lt => Some("lt"),
-            BinOp::Le => Some("le"),
-            BinOp::Gt => Some("gt"),
-            BinOp::Ge => Some("ge"),
-            _ => None,
-        };
+        let op_method = operator_method_name(op);
         if let Some(method) = op_method {
             if self.operator_method(lhs, method) {
                 // `a == b` passes `&b` when `eq` takes a
@@ -12399,6 +12910,10 @@ impl Checker {
                     Some(Type::Named(owner)) => self
                         .lookup_method(&owner, method)
                         .and_then(|(_, key, _)| self.fns.get(&key).cloned())
+                        .map(|sig| matches!(sig.params.get(1), Some(Type::Ref(_, _))))
+                        .unwrap_or(false),
+                    Some(Type::Param(pname)) => self
+                        .bound_operator_sig(&pname, method)
                         .map(|sig| matches!(sig.params.get(1), Some(Type::Ref(_, _))))
                         .unwrap_or(false),
                     _ => false,
@@ -12686,6 +13201,33 @@ impl Checker {
             }
             return Type::Error;
         }
+        // Closure16-e: `Owner::Variant(...)` on a deprecated
+        // enum, or a deprecated variant, is E205. Associated
+        // functions on a deprecated type are caught by the
+        // type check alone.
+        {
+            let saved = self.current_fn_key.clone();
+            if saved.is_none() {
+                self.current_fn_key = Some(String::new());
+            }
+            self.check_deprecated_type(span, owner);
+            let is_variant = self
+                .enums
+                .get(owner.as_str())
+                .is_some_and(|e| e.variants.iter().any(|(n, _)| n == variant))
+                || self
+                    .enum_templates
+                    .get(owner.as_str())
+                    .is_some_and(|e| e.variants.iter().any(|(n, _, _)| n == variant));
+            if is_variant {
+                self.check_deprecated(
+                    span,
+                    &format!("{owner}$variant${variant}"),
+                    &format!("variant `{owner}::{variant}`"),
+                );
+            }
+            self.current_fn_key = saved;
+        }
         // Static field read: `Owner::field`.
         if let Some((_, _, ty, _)) = self
             .static_fields
@@ -12855,6 +13397,20 @@ impl Checker {
                             &decl_owner,
                             &format!("associated function `{variant}`"),
                         );
+                        if decl.is_abstract {
+                            // Virtual associated method
+                            // (closure batch 18): no
+                            // implementation exists at
+                            // this owner; dispatch is by
+                            // concrete subclass name.
+                            self.err(
+                                span,
+                                "E102",
+                                format!(
+                                    "cannot call abstract associated function `{owner}::{variant}` declared in `{decl_owner}`; call it through a concrete subclass"
+                                ),
+                            );
+                        }
                     }
                     self.check_deprecated(span, &key, &format!("function `{owner}::{variant}`"));
                     self.check_must_use(span, &key, &format!("`{owner}::{variant}`"), discarded);
@@ -14267,6 +14823,26 @@ impl Checker {
                     } else {
                         Type::Int
                     };
+                }
+                "float_bits" | "float_from_bits" => {
+                    // Closure15: IEEE 754 bitcast. Float values
+                    // are carried as their 64-bit pattern, so
+                    // this is the identity at runtime; it makes
+                    // the NaN sign/payload observable (sort
+                    // totalOrder, copysign) like Rust
+                    // f64::to_bits / from_bits.
+                    if args.len() != 1 {
+                        self.err(span, "E102", format!("`{name}` takes exactly one argument"));
+                    }
+                    let (want, ret) = if name == "float_bits" {
+                        (Type::Float, Type::Int)
+                    } else {
+                        (Type::Int, Type::Float)
+                    };
+                    for arg in args {
+                        self.check_arg(arg, &want);
+                    }
+                    return ret;
                 }
                 "env" => {
                     if args.len() != 1 {
@@ -15972,6 +16548,23 @@ impl Checker {
                     match variants {
                         Some(vs) => match vs.iter().find(|(n, _)| n == vname) {
                             Some((_, payload)) => {
+                                // Closure16-e: matching a
+                                // deprecated variant is E205.
+                                if let Type::Named(owner) = st {
+                                    let base_owner = owner.split('$').next().unwrap_or(owner);
+                                    self.check_deprecated(
+                                        span,
+                                        &format!("{owner}$variant${vname}"),
+                                        &format!("variant `{owner}::{vname}`"),
+                                    );
+                                    if base_owner != owner {
+                                        self.check_deprecated(
+                                            span,
+                                            &format!("{base_owner}$variant${vname}"),
+                                            &format!("variant `{base_owner}::{vname}`"),
+                                        );
+                                    }
+                                }
                                 covered.insert(vname.clone());
                                 if names.len() != payload.len() {
                                     self.err(

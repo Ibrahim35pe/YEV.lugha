@@ -876,6 +876,7 @@ pub fn emit_asm(module: &YirModule, runtime: Runtime) -> String {
                      \x20   push rbx\n\
                      \x20   lea rax, [rsp + 16]\n\
                      \x20   mov [rip + yev_stack_base], rax\n\
+                     \x20   call yev_rt_ignore_sigpipe\n\
                      \x20   call yev_gc_init_main\n\
                      \x20   call yev_user_main\n\
                      \x20   pop rbx\n\
