@@ -229,8 +229,11 @@ Contracts, Validation and TestKit.
 - A package manager with real semver resolution, lockfile v2 with tamper
   detection, workspaces, vendoring for offline builds, `update` and
   `outdated`.
-- A registry over TLS with mandatory Ed25519 signing, owner tokens,
-  yank/unyank and a hash-chained audit log.
+- A registry over TLS (HTTP/2 and HTTP/1.1 keep-alive) with mandatory
+  Ed25519 signing, owner tokens, self-service accounts with TOTP,
+  yank/unyank, channels, advisories, SBOMs, per-IP rate limits,
+  gzip/deflate compression, and a hash-chained audit log with signed
+  Merkle transparency checkpoints that independent witnesses cosign.
 - The self-hosted compiler resolves `pkg:` imports and fetches over HTTPS
   with mandatory verification.
 

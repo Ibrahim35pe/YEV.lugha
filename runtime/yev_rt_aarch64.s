@@ -15,16 +15,1794 @@ yev_rt_die:
     mov x0, 101
     bl exit
 
+// ---- allocator: bump arena + size-class free bins + GC ----
+// Closure batch 9: the same arena allocator as the x86-64
+// runtimes (batches 8/9), translated for AArch64. Blocks
+// tile each mmap chunk contiguously: header 16 bytes
+// before the payload, [size|flags][next_all]; flags bit0
+// = GC mark, bit1 = free. Allocation reuses size-class
+// free bins (splitting large remainders) before bump
+// allocating. After enough churn a conservative
+// mark-sweep runs: roots are every registered thread's
+// machine stack (spawned threads are stopped with a
+// SIGUSR2 handshake that copies their registers and parks
+// them on a futex; SIGUSR2 is reserved by the runtime),
+// the slot root boxes, and .bss outside the allocator
+// internals. The sweep coalesces adjacent free blocks,
+// returns page-aligned interiors of large free runs with
+// MADV_DONTNEED, resets/releases an empty current chunk,
+// and munmaps wholly empty non-current chunks; moving
+// compaction is not safe under conservative roots.
+// Collection is skipped while a thread is registering,
+// with no entry stack, after a fork, or after a handshake
+// timeout (then disabled permanently, never a hang).
+// Thread slot layout (320 bytes, 128 slots): +0 state
+// (0 empty, 2 running, 3 parked, 4 exited, 5 abandoned),
+// +8 tid, +16 stack_top, +24 saved_sp, +32 root box,
+// +40 park generation, +48 saved x0-x30 and sp.
+
+yev_gc_lock:
+    adrp x9, yev_gc_mutex
+    add x9, x9, :lo12:yev_gc_mutex
+    mov w10, 1
+.Lgc_lock_try:
+    ldaxr w11, [x9]
+    cbnz w11, .Lgc_lock_contended
+    stlxr w12, w10, [x9]
+    cbnz w12, .Lgc_lock_try
+    ret
+.Lgc_lock_contended:
+    mov w10, 2
+.Lgc_lock_loop:
+    ldaxr w11, [x9]
+    stlxr w12, w10, [x9]
+    cbnz w12, .Lgc_lock_loop
+    cbz w11, .Lgc_lock_done
+    mov x0, x9
+    mov x1, 0
+    mov x2, 2
+    mov x3, 0
+    mov x8, 98
+    svc 0
+    b .Lgc_lock_loop
+.Lgc_lock_done:
+    ret
+yev_gc_unlock:
+    adrp x9, yev_gc_mutex
+    add x9, x9, :lo12:yev_gc_mutex
+.Lgc_unlock_loop:
+    ldaxr w11, [x9]
+    stlxr w12, wzr, [x9]
+    cbnz w12, .Lgc_unlock_loop
+    cmp w11, 2
+    b.ne .Lgc_unlock_done
+    mov x0, x9
+    mov x1, 1
+    mov x2, 1
+    mov x8, 98
+    svc 0
+.Lgc_unlock_done:
+    ret
+
+// bin index: x0 = size -> x0 (0..127), clobbers x9
+yev_gc_bin_index:
+    cmp x0, 1024
+    b.hi .Lgc_bi_large
+    lsr x0, x0, 4
+    sub x0, x0, 1
+    ret
+.Lgc_bi_large:
+    mov x9, x0
+    mov x0, 0
+.Lgc_bi_loop:
+    lsr x9, x9, 1
+    add x0, x0, 1
+    cmp x9, 1
+    b.hi .Lgc_bi_loop
+    add x0, x0, 54
+    cmp x0, 127
+    b.ls .Lgc_bi_done
+    mov x0, 127
+.Lgc_bi_done:
+    ret
+
+// push free block: x0 = header. Preserves x19-x28.
+yev_gc_bin_push:
+    stp x29, x30, [sp, -32]!
+    mov x29, sp
+    str x19, [sp, 16]
+    mov x19, x0
+    ldr x0, [x19]
+    and x0, x0, -16
+    bl yev_gc_bin_index
+    adrp x9, yev_gc_bins
+    add x9, x9, :lo12:yev_gc_bins
+    ldr x10, [x9, x0, lsl 3]
+    str x10, [x19, 16]
+    str x19, [x9, x0, lsl 3]
+    ldr x19, [sp, 16]
+    ldp x29, x30, [sp], 32
+    ret
+
+// mark one root/payload word: x0 = word.
+// Preserves x19-x28.
+yev_gc_mark_word:
+    adrp x9, yev_gc_heap_lo
+    ldr x9, [x9, :lo12:yev_gc_heap_lo]
+    cmp x0, x9
+    b.lo .Lgc_mw_ret
+    adrp x9, yev_gc_heap_hi
+    ldr x9, [x9, :lo12:yev_gc_heap_hi]
+    cmp x0, x9
+    b.hs .Lgc_mw_ret
+    mov x10, 0
+    adrp x11, yev_gc_nchunks
+    ldr x11, [x11, :lo12:yev_gc_nchunks]
+    adrp x12, yev_gc_chunks
+    add x12, x12, :lo12:yev_gc_chunks
+.Lgc_mw_chunk:
+    cmp x10, x11
+    b.hs .Lgc_mw_ret
+    lsl x13, x10, 5
+    add x13, x12, x13
+    ldr x14, [x13]
+    cmp x0, x14
+    b.lo .Lgc_mw_next
+    ldr x15, [x13, 16]
+    cmp x0, x15
+    b.hs .Lgc_mw_next
+    sub x14, x0, x14
+    lsr x14, x14, 8
+    ldr x15, [x13, 24]
+    add x12, x15, x14, lsl 3
+    ldr x14, [x12]
+    cbz x14, .Lgc_mw_ret
+.Lgc_mw_walk:
+    ldr x15, [x14]
+    and x16, x15, -16
+    add x17, x14, x16
+    add x17, x17, 16
+    cmp x0, x17
+    b.lo .Lgc_mw_found
+    mov x14, x17
+    ldr x17, [x13, 16]
+    cmp x14, x17
+    b.lo .Lgc_mw_walk
+    ret
+.Lgc_mw_found:
+    tst x15, 3
+    b.ne .Lgc_mw_ret
+    orr x15, x15, 1
+    str x15, [x14]
+    adrp x9, yev_gc_mark_len
+    ldr x16, [x9, :lo12:yev_gc_mark_len]
+    adrp x10, yev_gc_mark_cap
+    ldr x17, [x10, :lo12:yev_gc_mark_cap]
+    cmp x16, x17
+    b.hs .Lgc_mw_grow
+    adrp x10, yev_gc_mark_stack
+    ldr x17, [x10, :lo12:yev_gc_mark_stack]
+    str x14, [x17, x16, lsl 3]
+    add x16, x16, 1
+    str x16, [x9, :lo12:yev_gc_mark_len]
+    ret
+.Lgc_mw_grow:
+    stp x29, x30, [sp, -32]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    mov x19, x14
+    adrp x9, yev_gc_mark_stack
+    ldr x0, [x9, :lo12:yev_gc_mark_stack]
+    adrp x9, yev_gc_mark_cap
+    ldr x1, [x9, :lo12:yev_gc_mark_cap]
+    lsl x1, x1, 3
+    lsl x2, x1, 1
+    mov x3, 1
+    mov x8, 216
+    svc 0
+    cmn x0, 4095
+    b.hs .Lgc_mw_overflow
+    adrp x9, yev_gc_mark_stack
+    str x0, [x9, :lo12:yev_gc_mark_stack]
+    adrp x9, yev_gc_mark_cap
+    ldr x10, [x9, :lo12:yev_gc_mark_cap]
+    add x10, x10, x10
+    str x10, [x9, :lo12:yev_gc_mark_cap]
+    adrp x9, yev_gc_mark_len
+    ldr x16, [x9, :lo12:yev_gc_mark_len]
+    str x19, [x0, x16, lsl 3]
+    add x16, x16, 1
+    str x16, [x9, :lo12:yev_gc_mark_len]
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldp x29, x30, [sp], 32
+    ret
+.Lgc_mw_overflow:
+    adrp x9, yev_gc_overflow
+    mov x10, 1
+    str x10, [x9, :lo12:yev_gc_overflow]
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldp x29, x30, [sp], 32
+    ret
+.Lgc_mw_next:
+    add x10, x10, 1
+    b .Lgc_mw_chunk
+.Lgc_mw_ret:
+    ret
+
+// SIGUSR2 stop-the-world handler: x2 = ucontext (regs at
+// +176, sp at +424). Copies registers into the slot,
+// parks on the state word, self-resumes if its collection
+// has ended.
+yev_gc_stw_handler:
+    adrp x9, yev_gc_collecting
+    ldr x9, [x9, :lo12:yev_gc_collecting]
+    cbz x9, .Lgc_h_ret
+    mov x19, x2
+    mov x8, 178
+    svc 0
+    adrp x9, yev_gc_collector_tid
+    ldr x9, [x9, :lo12:yev_gc_collector_tid]
+    cmp x0, x9
+    b.eq .Lgc_h_ret
+    mov x20, x0
+    adrp x21, yev_gc_threads
+    add x21, x21, :lo12:yev_gc_threads
+    mov x22, 0
+.Lgc_h_find:
+    cmp x22, 128
+    b.hs .Lgc_h_ret
+    ldr x9, [x21, 8]
+    cmp x9, x20
+    b.ne .Lgc_h_next
+    ldr x9, [x21]
+    cmp x9, 2
+    b.eq .Lgc_h_found
+.Lgc_h_next:
+    add x21, x21, 320
+    add x22, x22, 1
+    b .Lgc_h_find
+.Lgc_h_found:
+    add x9, x19, 176
+    add x10, x21, 48
+    mov x11, 0
+.Lgc_h_copy:
+    cmp x11, 31
+    b.hs .Lgc_h_copied
+    ldr x12, [x9, x11, lsl 3]
+    str x12, [x10, x11, lsl 3]
+    add x11, x11, 1
+    b .Lgc_h_copy
+.Lgc_h_copied:
+    ldr x9, [x19, 424]
+    str x9, [x21, 24]
+    add x10, x21, 48
+    str x9, [x10, 248]
+.Lgc_h_cas:
+    ldaxr x9, [x21]
+    cmp x9, 2
+    b.ne .Lgc_h_cas_fail
+    mov x10, 3
+    stlxr w11, x10, [x21]
+    cbnz w11, .Lgc_h_cas
+    b .Lgc_h_park
+.Lgc_h_cas_fail:
+    cmp x9, 5
+    b.ne .Lgc_h_ret
+.Lgc_h_reset:
+    ldaxr x9, [x21]
+    cmp x9, 5
+    b.ne .Lgc_h_ret
+    mov x10, 2
+    stlxr w11, x10, [x21]
+    cbnz w11, .Lgc_h_reset
+    ret
+.Lgc_h_park:
+    sub sp, sp, 32
+.Lgc_h_wait:
+    ldr x9, [x21]
+    cmp x9, 3
+    b.ne .Lgc_h_wake
+    adrp x9, yev_gc_collecting
+    ldr x9, [x9, :lo12:yev_gc_collecting]
+    cbz x9, .Lgc_h_self_resume
+    adrp x9, yev_gc_collect_gen
+    ldr x9, [x9, :lo12:yev_gc_collect_gen]
+    ldr x10, [x21, 40]
+    cmp x9, x10
+    b.ne .Lgc_h_self_resume
+    str xzr, [sp]
+    movz x9, 0xe100
+    movk x9, 0x5f5, lsl 16
+    str x9, [sp, 8]
+    mov x0, x21
+    mov x1, 0
+    mov x2, 3
+    mov x3, sp
+    mov x8, 98
+    svc 0
+    b .Lgc_h_wait
+.Lgc_h_self_resume:
+    ldaxr x9, [x21]
+    cmp x9, 3
+    b.ne .Lgc_h_wake
+    mov x10, 2
+    stlxr w11, x10, [x21]
+    cbnz w11, .Lgc_h_self_resume
+.Lgc_h_wake:
+    add sp, sp, 32
+.Lgc_h_ret:
+    ret
+
+yev_gc_install_handler:
+    adrp x9, yev_gc_handler_ok
+    ldr x9, [x9, :lo12:yev_gc_handler_ok]
+    cbnz x9, .Lgc_ih_ret
+    stp x29, x30, [sp, -64]!
+    mov x29, sp
+    adrp x9, yev_gc_stw_handler
+    add x9, x9, :lo12:yev_gc_stw_handler
+    str x9, [sp, 16]
+    movz x9, 4
+    movk x9, 0x1000, lsl 16
+    str x9, [sp, 24]
+    str xzr, [sp, 32]
+    str xzr, [sp, 40]
+    mov x0, 12
+    add x1, sp, 16
+    mov x2, 0
+    mov x3, 8
+    mov x8, 134
+    svc 0
+    cbnz x0, .Lgc_ih_fail
+    mov x8, 172
+    svc 0
+    adrp x9, yev_gc_pid
+    str x0, [x9, :lo12:yev_gc_pid]
+    adrp x9, yev_gc_handler_ok
+    mov x10, 1
+    str x10, [x9, :lo12:yev_gc_handler_ok]
+    ldp x29, x30, [sp], 64
+    ret
+.Lgc_ih_fail:
+    adrp x9, yev_gc_disabled
+    mov x10, 1
+    str x10, [x9, :lo12:yev_gc_disabled]
+    ldp x29, x30, [sp], 64
+.Lgc_ih_ret:
+    ret
+
+// x0 = stack_top, x1 = root, x2 = completes a spawn.
+// Caller holds the allocator lock.
+yev_gc_register_locked:
+    stp x29, x30, [sp, -48]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    mov x19, x0
+    mov x20, x1
+    mov x21, x2
+    bl yev_gc_install_handler
+    adrp x9, yev_gc_threads
+    add x9, x9, :lo12:yev_gc_threads
+    mov x10, 0
+.Lgc_reg_find:
+    cmp x10, 128
+    b.hs .Lgc_reg_full
+    ldr x11, [x9]
+    cbz x11, .Lgc_reg_use
+    cmp x11, 4
+    b.eq .Lgc_reg_use
+    add x9, x9, 320
+    add x10, x10, 1
+    b .Lgc_reg_find
+.Lgc_reg_use:
+    str x19, [x9, 16]
+    str x20, [x9, 32]
+    str xzr, [x9, 24]
+    mov x19, x9
+    mov x8, 178
+    svc 0
+    str x0, [x19, 8]
+    mov x10, 2
+.Lgc_reg_state:
+    ldaxr x11, [x19]
+    stlxr w12, x10, [x19]
+    cbnz w12, .Lgc_reg_state
+    b .Lgc_reg_done
+.Lgc_reg_full:
+    adrp x9, yev_gc_disabled
+    mov x10, 1
+    str x10, [x9, :lo12:yev_gc_disabled]
+.Lgc_reg_done:
+    cbz x21, .Lgc_reg_ret
+    adrp x9, yev_gc_starting
+    add x9, x9, :lo12:yev_gc_starting
+.Lgc_reg_dec:
+    ldaxr x10, [x9]
+    sub x10, x10, 1
+    stlxr w11, x10, [x9]
+    cbnz w11, .Lgc_reg_dec
+.Lgc_reg_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldp x29, x30, [sp], 48
+    ret
+
+    .globl yev_gc_init_main
+yev_gc_init_main:
+    adrp x9, yev_stack_base
+    ldr x9, [x9, :lo12:yev_stack_base]
+    cbz x9, .Lgc_im_ret
+    stp x29, x30, [sp, -32]!
+    mov x29, sp
+    str x19, [sp, 16]
+    mov x19, x9
+    bl yev_gc_lock
+    mov x0, x19
+    mov x1, 0
+    mov x2, 0
+    bl yev_gc_register_locked
+    bl yev_gc_unlock
+    ldr x19, [sp, 16]
+    ldp x29, x30, [sp], 32
+.Lgc_im_ret:
+    ret
+
+    .globl yev_gc_spawn_begin
+yev_gc_spawn_begin:
+    adrp x9, yev_gc_starting
+    add x9, x9, :lo12:yev_gc_starting
+.Lgc_sb_loop:
+    ldaxr x10, [x9]
+    add x10, x10, 1
+    stlxr w11, x10, [x9]
+    cbnz w11, .Lgc_sb_loop
+    ret
+    .globl yev_gc_spawn_abort
+yev_gc_spawn_abort:
+    adrp x9, yev_gc_starting
+    add x9, x9, :lo12:yev_gc_starting
+.Lgc_sa_loop:
+    ldaxr x10, [x9]
+    sub x10, x10, 1
+    stlxr w11, x10, [x9]
+    cbnz w11, .Lgc_sa_loop
+    ret
+
+    .globl yev_gc_thread_register
+yev_gc_thread_register:
+    stp x29, x30, [sp, -48]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    mov x19, x0
+    mov x20, x1
+    bl yev_gc_lock
+    mov x0, x19
+    mov x1, x20
+    mov x2, 1
+    bl yev_gc_register_locked
+    bl yev_gc_unlock
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldp x29, x30, [sp], 48
+    ret
+
+    .globl yev_gc_thread_exit
+yev_gc_thread_exit:
+    mov x8, 178
+    svc 0
+    mov x9, x0
+    adrp x10, yev_gc_threads
+    add x10, x10, :lo12:yev_gc_threads
+    mov x11, 0
+.Lgc_te_find:
+    cmp x11, 128
+    b.hs .Lgc_te_ret
+    ldr x12, [x10, 8]
+    cmp x12, x9
+    b.ne .Lgc_te_next
+    ldr x12, [x10]
+    cbz x12, .Lgc_te_next
+    cmp x12, 4
+    b.eq .Lgc_te_next
+.Lgc_te_state:
+    ldaxr x12, [x10]
+    mov x13, 4
+    stlxr w14, x13, [x10]
+    cbnz w14, .Lgc_te_state
+    ret
+.Lgc_te_next:
+    add x10, x10, 320
+    add x11, x11, 1
+    b .Lgc_te_find
+.Lgc_te_ret:
+    ret
+
+    .globl yev_gc_thread_clear
+yev_gc_thread_clear:
+    stp x29, x30, [sp, -48]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    mov x19, x0
+    bl yev_gc_lock
+    adrp x20, yev_gc_threads
+    add x20, x20, :lo12:yev_gc_threads
+    mov x21, 0
+.Lgc_tc_find:
+    cmp x21, 128
+    b.hs .Lgc_tc_done
+    ldr x9, [x20, 32]
+    cmp x9, x19
+    b.ne .Lgc_tc_next
+    ldr x9, [x20]
+    cmp x9, 4
+    b.ne .Lgc_tc_next
+    str xzr, [x20, 32]
+    str xzr, [x20, 8]
+    str xzr, [x20]
+    b .Lgc_tc_done
+.Lgc_tc_next:
+    add x20, x20, 320
+    add x21, x21, 1
+    b .Lgc_tc_find
+.Lgc_tc_done:
+    bl yev_gc_unlock
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldp x29, x30, [sp], 48
+    ret
+
+yev_gc_resume_world:
+    stp x29, x30, [sp, -48]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    adrp x9, yev_gc_collecting
+    str xzr, [x9, :lo12:yev_gc_collecting]
+    adrp x19, yev_gc_threads
+    add x19, x19, :lo12:yev_gc_threads
+    mov x20, 0
+.Lgc_rw_loop:
+    cmp x20, 128
+    b.hs .Lgc_rw_done
+    ldr x9, [x19]
+    cmp x9, 3
+    b.ne .Lgc_rw_next
+.Lgc_rw_state:
+    ldaxr x9, [x19]
+    cmp x9, 3
+    b.ne .Lgc_rw_next
+    mov x10, 2
+    stlxr w11, x10, [x19]
+    cbnz w11, .Lgc_rw_state
+    mov x0, x19
+    mov x1, 1
+    mov x2, 2147483647
+    mov x8, 98
+    svc 0
+.Lgc_rw_next:
+    add x19, x19, 320
+    add x20, x20, 1
+    b .Lgc_rw_loop
+.Lgc_rw_done:
+    adrp x9, yev_gc_collector_tid
+    str xzr, [x9, :lo12:yev_gc_collector_tid]
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldp x29, x30, [sp], 48
+    ret
+
+// Stop every other registered thread; x0 = 1 when all
+// parked/exited, 0 to skip. Caller holds the lock.
+yev_gc_stop_world:
+    stp x29, x30, [sp, -96]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    str x22, [sp, 40]
+    str x23, [sp, 48]
+    adrp x9, yev_gc_starting
+    ldr x9, [x9, :lo12:yev_gc_starting]
+    cbnz x9, .Lgc_sw_skip
+    bl yev_gc_install_handler
+    adrp x9, yev_gc_disabled
+    ldr x9, [x9, :lo12:yev_gc_disabled]
+    cbnz x9, .Lgc_sw_skip
+    mov x8, 172
+    svc 0
+    adrp x9, yev_gc_pid
+    ldr x10, [x9, :lo12:yev_gc_pid]
+    cmp x0, x10
+    b.ne .Lgc_sw_forked
+    mov x8, 178
+    svc 0
+    mov x19, x0
+    adrp x9, yev_gc_collector_tid
+    str x0, [x9, :lo12:yev_gc_collector_tid]
+    adrp x9, yev_gc_collect_gen
+    add x9, x9, :lo12:yev_gc_collect_gen
+.Lgc_sw_gen:
+    ldaxr x10, [x9]
+    add x10, x10, 1
+    stlxr w11, x10, [x9]
+    cbnz w11, .Lgc_sw_gen
+    adrp x9, yev_gc_collecting
+    mov x10, 1
+    str x10, [x9, :lo12:yev_gc_collecting]
+    adrp x20, yev_gc_threads
+    add x20, x20, :lo12:yev_gc_threads
+    mov x21, 0
+.Lgc_sw_signal:
+    cmp x21, 128
+    b.hs .Lgc_sw_wait_init
+    ldr x9, [x20]
+    cmp x9, 2
+    b.ne .Lgc_sw_signal_next
+    ldr x9, [x20, 8]
+    cmp x9, x19
+    b.eq .Lgc_sw_signal_next
+    adrp x10, yev_gc_collect_gen
+    ldr x10, [x10, :lo12:yev_gc_collect_gen]
+    str x10, [x20, 40]
+    adrp x0, yev_gc_pid
+    ldr x0, [x0, :lo12:yev_gc_pid]
+    ldr x1, [x20, 8]
+    mov x2, 12
+    mov x8, 131
+    svc 0
+    cmn x0, 3
+    b.ne .Lgc_sw_signal_next
+.Lgc_sw_dead:
+    ldaxr x9, [x20]
+    mov x10, 4
+    stlxr w11, x10, [x20]
+    cbnz w11, .Lgc_sw_dead
+.Lgc_sw_signal_next:
+    add x20, x20, 320
+    add x21, x21, 1
+    b .Lgc_sw_signal
+.Lgc_sw_wait_init:
+    mov x0, 1
+    add x1, sp, 56
+    mov x8, 113
+    svc 0
+    mov x22, 0
+.Lgc_sw_wait:
+    adrp x20, yev_gc_threads
+    add x20, x20, :lo12:yev_gc_threads
+    mov x21, 0
+    mov x23, 0
+.Lgc_sw_scan:
+    cmp x21, 128
+    b.hs .Lgc_sw_scan_done
+    ldr x9, [x20]
+    cmp x9, 2
+    b.ne .Lgc_sw_scan_next
+    ldr x9, [x20, 8]
+    cmp x9, x19
+    b.eq .Lgc_sw_scan_next
+    mov x23, 1
+.Lgc_sw_scan_next:
+    add x20, x20, 320
+    add x21, x21, 1
+    b .Lgc_sw_scan
+.Lgc_sw_scan_done:
+    cbz x23, .Lgc_sw_ok
+    add x22, x22, 1
+    cmp x22, 1024
+    b.lo .Lgc_sw_yield
+    mov x22, 0
+    mov x0, 1
+    add x1, sp, 72
+    mov x8, 113
+    svc 0
+    ldr x9, [sp, 72]
+    ldr x10, [sp, 56]
+    sub x9, x9, x10
+    cmp x9, 5
+    b.hi .Lgc_sw_timeout
+    b.lo .Lgc_sw_yield
+    ldr x9, [sp, 80]
+    ldr x10, [sp, 64]
+    cmp x9, x10
+    b.hs .Lgc_sw_timeout
+.Lgc_sw_yield:
+    mov x8, 124
+    svc 0
+    b .Lgc_sw_wait
+.Lgc_sw_ok:
+    mov x0, 1
+    b .Lgc_sw_ret
+.Lgc_sw_timeout:
+    adrp x20, yev_gc_threads
+    add x20, x20, :lo12:yev_gc_threads
+    mov x21, 0
+.Lgc_sw_abandon:
+    cmp x21, 128
+    b.hs .Lgc_sw_abandoned
+    ldr x9, [x20, 8]
+    cmp x9, x19
+    b.eq .Lgc_sw_abandon_next
+.Lgc_sw_abandon_cas:
+    ldaxr x9, [x20]
+    cmp x9, 2
+    b.ne .Lgc_sw_abandon_next
+    mov x10, 5
+    stlxr w11, x10, [x20]
+    cbnz w11, .Lgc_sw_abandon_cas
+.Lgc_sw_abandon_next:
+    add x20, x20, 320
+    add x21, x21, 1
+    b .Lgc_sw_abandon
+.Lgc_sw_abandoned:
+    adrp x9, yev_gc_disabled
+    mov x10, 1
+    str x10, [x9, :lo12:yev_gc_disabled]
+    bl yev_gc_resume_world
+    mov x0, 0
+    b .Lgc_sw_ret
+.Lgc_sw_forked:
+    adrp x9, yev_gc_disabled
+    mov x10, 1
+    str x10, [x9, :lo12:yev_gc_disabled]
+.Lgc_sw_skip:
+    mov x0, 0
+.Lgc_sw_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldr x22, [sp, 40]
+    ldr x23, [sp, 48]
+    ldp x29, x30, [sp], 96
+    ret
+
+// Flush free run [x0, x1) into its bin, link into the
+// rebuilt all list (x2 head -> x0 new head), release its
+// page-aligned interior when large. Preserves x19-x28.
+yev_gc_flush_free:
+    stp x29, x30, [sp, -48]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    mov x19, x0
+    mov x20, x1
+    mov x21, x2
+    sub x9, x20, x19
+    sub x9, x9, 16
+    orr x9, x9, 2
+    str x9, [x19]
+    str x21, [x19, 8]
+    mov x0, x19
+    bl yev_gc_bin_push
+    add x9, x19, 24
+    add x9, x9, 4095
+    and x9, x9, -4096
+    and x10, x20, -4096
+    sub x10, x10, x9
+    mov x11, 65536
+    cmp x10, x11
+    b.lo .Lgc_ff_done
+    mov x0, x9
+    mov x1, x10
+    mov x2, 4
+    mov x8, 233
+    svc 0
+.Lgc_ff_done:
+    mov x0, x19
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldp x29, x30, [sp], 48
+    ret
+
+// Conservative mark-sweep. Caller holds the lock.
+// Preserves x19-x28.
+yev_gc_collect:
+    adrp x9, yev_gc_disabled
+    ldr x9, [x9, :lo12:yev_gc_disabled]
+    cbnz x9, .Lgc_ret0
+    stp x29, x30, [sp, -176]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    str x22, [sp, 40]
+    str x23, [sp, 48]
+    str x24, [sp, 56]
+    // locals at sp+64.. : +0 idx, +8 chunk, +16 base,
+    // +24 used, +32 p, +40 free_run, +48 dirty,
+    // +56 any_live, +64 is_current, +72 live_total,
+    // +80 all_new, +88 own_top, +96 scratch
+    mov x8, 178
+    svc 0
+    mov x19, x0
+    adrp x9, yev_stack_base
+    ldr x9, [x9, :lo12:yev_stack_base]
+    str x9, [sp, 152]
+    adrp x20, yev_gc_threads
+    add x20, x20, :lo12:yev_gc_threads
+    mov x21, 0
+.Lgc_own_find:
+    cmp x21, 128
+    b.hs .Lgc_own_done
+    ldr x9, [x20, 8]
+    cmp x9, x19
+    b.ne .Lgc_own_next
+    ldr x9, [x20]
+    cmp x9, 2
+    b.ne .Lgc_own_next
+    ldr x9, [x20, 16]
+    str x9, [sp, 152]
+    b .Lgc_own_done
+.Lgc_own_next:
+    add x20, x20, 320
+    add x21, x21, 1
+    b .Lgc_own_find
+.Lgc_own_done:
+    ldr x9, [sp, 152]
+    cbz x9, .Lgc_skip
+    adrp x9, yev_gc_mark_stack
+    ldr x9, [x9, :lo12:yev_gc_mark_stack]
+    cbnz x9, .Lgc_have_stack
+    mov x0, 0
+    mov x1, 16777216
+    mov x2, 3
+    mov x3, 34
+    mov x4, -1
+    mov x5, 0
+    mov x8, 222
+    svc 0
+    cmn x0, 4095
+    b.hs .Lgc_no_stack
+    adrp x9, yev_gc_mark_stack
+    str x0, [x9, :lo12:yev_gc_mark_stack]
+    adrp x9, yev_gc_mark_cap
+    mov x10, 2097152
+    str x10, [x9, :lo12:yev_gc_mark_cap]
+.Lgc_have_stack:
+    bl yev_gc_stop_world
+    cbz x0, .Lgc_skip
+    adrp x9, yev_gc_mark_len
+    str xzr, [x9, :lo12:yev_gc_mark_len]
+    adrp x9, yev_gc_overflow
+    str xzr, [x9, :lo12:yev_gc_overflow]
+    add x20, sp, 176
+    ldr x21, [sp, 152]
+.Lgc_scan_stack:
+    cmp x20, x21
+    b.hs .Lgc_scan_threads
+    ldr x0, [x20]
+    bl yev_gc_mark_word
+    add x20, x20, 8
+    b .Lgc_scan_stack
+.Lgc_scan_threads:
+    adrp x19, yev_gc_threads
+    add x19, x19, :lo12:yev_gc_threads
+    mov x22, 0
+.Lgc_st_loop:
+    cmp x22, 128
+    b.hs .Lgc_scan_bss1
+    ldr x9, [x19]
+    cbz x9, .Lgc_st_next
+    ldr x0, [x19, 32]
+    bl yev_gc_mark_word
+    ldr x9, [x19]
+    cmp x9, 3
+    b.ne .Lgc_st_next
+    add x20, x19, 48
+    add x21, x19, 304
+.Lgc_st_regs:
+    cmp x20, x21
+    b.hs .Lgc_st_stack_init
+    ldr x0, [x20]
+    bl yev_gc_mark_word
+    add x20, x20, 8
+    b .Lgc_st_regs
+.Lgc_st_stack_init:
+    ldr x20, [x19, 24]
+    ldr x21, [x19, 16]
+.Lgc_st_stack:
+    cmp x20, x21
+    b.hs .Lgc_st_next
+    ldr x0, [x20]
+    bl yev_gc_mark_word
+    add x20, x20, 8
+    b .Lgc_st_stack
+.Lgc_st_next:
+    add x19, x19, 320
+    add x22, x22, 1
+    b .Lgc_st_loop
+.Lgc_scan_bss1:
+    adrp x20, yev_bss_start
+    add x20, x20, :lo12:yev_bss_start
+    adrp x21, yev_gc_internal_start
+    add x21, x21, :lo12:yev_gc_internal_start
+.Lgc_scan_bss1_loop:
+    cmp x20, x21
+    b.hs .Lgc_scan_bss2
+    ldr x0, [x20]
+    bl yev_gc_mark_word
+    add x20, x20, 8
+    b .Lgc_scan_bss1_loop
+.Lgc_scan_bss2:
+    adrp x20, yev_gc_internal_end
+    add x20, x20, :lo12:yev_gc_internal_end
+    adrp x21, yev_bss_end
+    add x21, x21, :lo12:yev_bss_end
+.Lgc_scan_bss2_loop:
+    cmp x20, x21
+    b.hs .Lgc_drain
+    ldr x0, [x20]
+    bl yev_gc_mark_word
+    add x20, x20, 8
+    b .Lgc_scan_bss2_loop
+.Lgc_drain:
+    adrp x9, yev_gc_mark_len
+    ldr x9, [x9, :lo12:yev_gc_mark_len]
+    cbz x9, .Lgc_overflow_check
+    sub x9, x9, 1
+    adrp x10, yev_gc_mark_len
+    str x9, [x10, :lo12:yev_gc_mark_len]
+    adrp x10, yev_gc_mark_stack
+    ldr x10, [x10, :lo12:yev_gc_mark_stack]
+    ldr x20, [x10, x9, lsl 3]
+    ldr x9, [x20]
+    and x9, x9, -16
+    add x21, x20, x9
+    add x21, x21, 16
+    add x20, x20, 16
+.Lgc_drain_loop:
+    cmp x20, x21
+    b.hs .Lgc_drain
+    ldr x0, [x20]
+    bl yev_gc_mark_word
+    add x20, x20, 8
+    b .Lgc_drain_loop
+.Lgc_overflow_check:
+    adrp x9, yev_gc_overflow
+    ldr x9, [x9, :lo12:yev_gc_overflow]
+    cbz x9, .Lgc_sweep
+    adrp x9, yev_gc_overflow
+    str xzr, [x9, :lo12:yev_gc_overflow]
+    adrp x20, yev_heap_all
+    ldr x20, [x20, :lo12:yev_heap_all]
+.Lgc_rescan:
+    cbz x20, .Lgc_drain
+    ldr x19, [x20, 8]
+    ldr x9, [x20]
+    tst x9, 1
+    b.eq .Lgc_rescan_next
+    and x9, x9, -16
+    add x21, x20, x9
+    add x21, x21, 16
+    add x20, x20, 16
+.Lgc_rescan_loop:
+    cmp x20, x21
+    b.hs .Lgc_rescan_next
+    ldr x0, [x20]
+    bl yev_gc_mark_word
+    add x20, x20, 8
+    b .Lgc_rescan_loop
+.Lgc_rescan_next:
+    mov x20, x19
+    b .Lgc_rescan
+.Lgc_sweep:
+    adrp x20, yev_gc_bins
+    add x20, x20, :lo12:yev_gc_bins
+    mov x9, 0
+.Lgc_clear_bins:
+    cmp x9, 128
+    b.hs .Lgc_sweep_init
+    str xzr, [x20, x9, lsl 3]
+    add x9, x9, 1
+    b .Lgc_clear_bins
+.Lgc_sweep_init:
+    str xzr, [sp, 64]
+    str xzr, [sp, 136]
+    str xzr, [sp, 144]
+.Lgc_chunk_loop:
+    ldr x9, [sp, 64]
+    adrp x10, yev_gc_nchunks
+    ldr x10, [x10, :lo12:yev_gc_nchunks]
+    cmp x9, x10
+    b.hs .Lgc_sweep_done
+    adrp x11, yev_gc_chunks
+    add x11, x11, :lo12:yev_gc_chunks
+    lsl x9, x9, 5
+    add x11, x11, x9
+    str x11, [sp, 72]
+    ldr x9, [x11]
+    str x9, [sp, 80]
+    ldr x9, [x11, 16]
+    str x9, [sp, 88]
+    str xzr, [sp, 120]
+    ldr x9, [sp, 80]
+    str x9, [sp, 96]
+.Lgc_prescan:
+    ldr x9, [sp, 96]
+    ldr x10, [sp, 88]
+    cmp x9, x10
+    b.hs .Lgc_prescan_done
+    ldr x11, [x9]
+    tst x11, 1
+    b.eq .Lgc_prescan_next
+    mov x12, 1
+    str x12, [sp, 120]
+.Lgc_prescan_next:
+    and x11, x11, -16
+    add x9, x9, x11
+    add x9, x9, 16
+    str x9, [sp, 96]
+    b .Lgc_prescan
+.Lgc_prescan_done:
+    str xzr, [sp, 128]
+    ldr x9, [sp, 72]
+    adrp x10, yev_gc_cur_chunk
+    ldr x10, [x10, :lo12:yev_gc_cur_chunk]
+    cmp x9, x10
+    b.ne .Lgc_chunk_empty_check
+    mov x9, 1
+    str x9, [sp, 128]
+.Lgc_chunk_empty_check:
+    ldr x9, [sp, 120]
+    cbnz x9, .Lgc_chunk_walk_init
+    ldr x9, [sp, 88]
+    ldr x10, [sp, 80]
+    cmp x9, x10
+    b.eq .Lgc_chunk_next
+    ldr x9, [sp, 128]
+    cbz x9, .Lgc_chunk_munmap
+    ldr x9, [sp, 88]
+    ldr x10, [sp, 80]
+    sub x9, x9, x10
+    mov x11, 16777216
+    cmp x9, x11
+    b.lo .Lgc_chunk_walk_init
+    ldr x9, [sp, 80]
+    adrp x10, yev_heap_cur
+    str x9, [x10, :lo12:yev_heap_cur]
+    ldr x11, [sp, 72]
+    str x9, [x11, 16]
+    ldr x9, [sp, 88]
+    ldr x10, [sp, 80]
+    sub x9, x9, x10
+    lsr x9, x9, 8
+    ldr x11, [sp, 72]
+    ldr x11, [x11, 24]
+    mov x12, 0
+.Lgc_chunk_reset_granule:
+    cmp x12, x9
+    b.hi .Lgc_chunk_reset_madvise
+    str xzr, [x11, x12, lsl 3]
+    add x12, x12, 1
+    b .Lgc_chunk_reset_granule
+.Lgc_chunk_reset_madvise:
+    ldr x11, [sp, 72]
+    ldr x1, [x11, 8]
+    ldr x0, [x11]
+    sub x1, x1, x0
+    mov x2, 4
+    mov x8, 233
+    svc 0
+    b .Lgc_chunk_next
+.Lgc_chunk_munmap:
+    ldr x11, [sp, 72]
+    ldr x1, [x11, 8]
+    ldr x0, [x11]
+    sub x1, x1, x0
+    str x1, [sp, 160]
+    mov x8, 215
+    svc 0
+    ldr x11, [sp, 72]
+    ldr x0, [x11, 24]
+    ldr x1, [sp, 160]
+    lsr x1, x1, 5
+    mov x8, 215
+    svc 0
+    adrp x9, yev_gc_nchunks
+    ldr x10, [x9, :lo12:yev_gc_nchunks]
+    sub x10, x10, 1
+    str x10, [x9, :lo12:yev_gc_nchunks]
+    ldr x19, [sp, 64]
+.Lgc_chunk_shift:
+    adrp x9, yev_gc_nchunks
+    ldr x9, [x9, :lo12:yev_gc_nchunks]
+    cmp x19, x9
+    b.hs .Lgc_chunk_loop
+    adrp x11, yev_gc_chunks
+    add x11, x11, :lo12:yev_gc_chunks
+    lsl x12, x19, 5
+    add x11, x11, x12
+    add x12, x11, 32
+    ldr x13, [x12]
+    str x13, [x11]
+    ldr x13, [x12, 8]
+    str x13, [x11, 8]
+    ldr x13, [x12, 16]
+    str x13, [x11, 16]
+    ldr x13, [x12, 24]
+    str x13, [x11, 24]
+    adrp x13, yev_gc_cur_chunk
+    ldr x14, [x13, :lo12:yev_gc_cur_chunk]
+    cmp x14, x12
+    b.ne .Lgc_chunk_shift_next
+    str x11, [x13, :lo12:yev_gc_cur_chunk]
+.Lgc_chunk_shift_next:
+    add x19, x19, 1
+    b .Lgc_chunk_shift
+.Lgc_chunk_walk_init:
+    str xzr, [sp, 104]
+    str xzr, [sp, 112]
+    ldr x9, [sp, 80]
+    str x9, [sp, 96]
+.Lgc_walk:
+    ldr x9, [sp, 96]
+    ldr x10, [sp, 88]
+    cmp x9, x10
+    b.hs .Lgc_walk_trailing
+    ldr x11, [x9]
+    and x12, x11, -16
+    add x13, x9, x12
+    add x13, x13, 16
+    str x13, [sp, 160]
+    tst x11, 1
+    b.eq .Lgc_walk_free
+    ldr x9, [sp, 104]
+    cbz x9, .Lgc_walk_live
+    ldr x0, [sp, 104]
+    ldr x1, [sp, 96]
+    ldr x2, [sp, 144]
+    bl yev_gc_flush_free
+    str x0, [sp, 144]
+    str xzr, [sp, 104]
+.Lgc_walk_live:
+    ldr x9, [sp, 96]
+    ldr x11, [x9]
+    and x11, x11, -16
+    str x11, [x9]
+    add x11, x11, 16
+    ldr x12, [sp, 136]
+    add x12, x12, x11
+    str x12, [sp, 136]
+    ldr x12, [sp, 144]
+    str x12, [x9, 8]
+    str x9, [sp, 144]
+    b .Lgc_walk_next
+.Lgc_walk_free:
+    ldr x9, [sp, 104]
+    cbnz x9, .Lgc_walk_merge
+    ldr x9, [sp, 96]
+    str x9, [sp, 104]
+    b .Lgc_walk_next
+.Lgc_walk_merge:
+    mov x9, 1
+    str x9, [sp, 112]
+.Lgc_walk_next:
+    ldr x9, [sp, 160]
+    str x9, [sp, 96]
+    b .Lgc_walk
+.Lgc_walk_trailing:
+    ldr x9, [sp, 104]
+    cbz x9, .Lgc_chunk_granule
+    ldr x9, [sp, 128]
+    cbz x9, .Lgc_trailing_flush
+    ldr x9, [sp, 88]
+    adrp x10, yev_heap_cur
+    ldr x10, [x10, :lo12:yev_heap_cur]
+    cmp x9, x10
+    b.ne .Lgc_trailing_flush
+    ldr x9, [sp, 104]
+    adrp x10, yev_heap_cur
+    str x9, [x10, :lo12:yev_heap_cur]
+    ldr x11, [sp, 72]
+    str x9, [x11, 16]
+    mov x9, 1
+    str x9, [sp, 112]
+    ldr x9, [sp, 88]
+    ldr x10, [sp, 104]
+    sub x9, x9, x10
+    mov x11, 1048576
+    cmp x9, x11
+    b.lo .Lgc_chunk_granule
+    ldr x9, [sp, 104]
+    add x9, x9, 24
+    add x9, x9, 4095
+    and x9, x9, -4096
+    ldr x10, [sp, 88]
+    and x10, x10, -4096
+    sub x10, x10, x9
+    mov x11, 65536
+    cmp x10, x11
+    b.lo .Lgc_chunk_granule
+    mov x0, x9
+    mov x1, x10
+    mov x2, 4
+    mov x8, 233
+    svc 0
+    b .Lgc_chunk_granule
+.Lgc_trailing_flush:
+    ldr x0, [sp, 104]
+    ldr x1, [sp, 88]
+    ldr x2, [sp, 144]
+    bl yev_gc_flush_free
+    str x0, [sp, 144]
+.Lgc_chunk_granule:
+    ldr x9, [sp, 112]
+    cbz x9, .Lgc_chunk_next
+    // Zero up to the pre-trim used end so stale
+    // entries in a trimmed region cannot mislead
+    // a later mark walk (see x86-64 note).
+    ldr x9, [sp, 88]
+    ldr x10, [sp, 80]
+    sub x9, x9, x10
+    lsr x9, x9, 8
+    ldr x11, [sp, 72]
+    ldr x11, [x11, 24]
+    mov x12, 0
+.Lgc_granule_zero:
+    cmp x12, x9
+    b.hi .Lgc_granule_walk_init
+    str xzr, [x11, x12, lsl 3]
+    add x12, x12, 1
+    b .Lgc_granule_zero
+.Lgc_granule_walk_init:
+    ldr x9, [sp, 80]
+    str x9, [sp, 96]
+.Lgc_granule_walk:
+    ldr x11, [sp, 72]
+    ldr x9, [sp, 96]
+    ldr x10, [x11, 16]
+    cmp x9, x10
+    b.hs .Lgc_chunk_next
+    ldr x12, [x9]
+    and x12, x12, -16
+    add x13, x9, x12
+    add x13, x13, 16
+    str x13, [sp, 160]
+    ldr x11, [sp, 72]
+    ldr x14, [x11, 24]
+    ldr x15, [sp, 96]
+    ldr x16, [sp, 80]
+    sub x15, x15, x16
+    lsr x15, x15, 8
+    ldr x17, [sp, 160]
+    add x17, x17, 14
+    sub x17, x17, x16
+    lsr x17, x17, 8
+.Lgc_granule_set:
+    cmp x15, x17
+    b.hi .Lgc_granule_next
+    ldr x18, [x14, x15, lsl 3]
+    cbnz x18, .Lgc_granule_set_next
+    ldr x18, [sp, 96]
+    str x18, [x14, x15, lsl 3]
+.Lgc_granule_set_next:
+    add x15, x15, 1
+    b .Lgc_granule_set
+.Lgc_granule_next:
+    ldr x9, [sp, 160]
+    str x9, [sp, 96]
+    b .Lgc_granule_walk
+.Lgc_chunk_next:
+    ldr x9, [sp, 64]
+    add x9, x9, 1
+    str x9, [sp, 64]
+    b .Lgc_chunk_loop
+.Lgc_sweep_done:
+    ldr x9, [sp, 144]
+    adrp x10, yev_heap_all
+    str x9, [x10, :lo12:yev_heap_all]
+    ldr x9, [sp, 136]
+    adrp x10, yev_gc_live
+    str x9, [x10, :lo12:yev_gc_live]
+    adrp x10, yev_gc_since
+    str xzr, [x10, :lo12:yev_gc_since]
+    bl yev_gc_resume_world
+    b .Lgc_collect_ret
+.Lgc_skip:
+    adrp x9, yev_gc_since
+    ldr x10, [x9, :lo12:yev_gc_since]
+    lsr x10, x10, 1
+    str x10, [x9, :lo12:yev_gc_since]
+    b .Lgc_collect_ret
+.Lgc_no_stack:
+    adrp x9, yev_gc_disabled
+    mov x10, 1
+    str x10, [x9, :lo12:yev_gc_disabled]
+.Lgc_collect_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldr x22, [sp, 40]
+    ldr x23, [sp, 48]
+    ldr x24, [sp, 56]
+    ldp x29, x30, [sp], 176
+.Lgc_ret0:
+    ret
+yev_gc_collect_end:
+
+// alloc core: x0 = size -> x0 zeroed payload. Caller
+// holds the lock and saved caller registers on the stack.
+yev_gc_alloc_core:
+    stp x29, x30, [sp, -80]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    str x22, [sp, 40]
+    str x23, [sp, 48]
+    add x19, x0, 15
+    and x19, x19, -16
+    cmp x19, 16
+    b.hs .Laz_size_ok
+    mov x19, 16
+.Laz_size_ok:
+    mov x23, 0
+    adrp x9, yev_gc_disabled
+    ldr x9, [x9, :lo12:yev_gc_disabled]
+    cbnz x9, .Laz_search_bins
+    adrp x9, yev_gc_live
+    ldr x9, [x9, :lo12:yev_gc_live]
+    lsr x9, x9, 1
+    mov x11, 16777216
+    add x9, x9, x11
+    adrp x10, yev_gc_since
+    ldr x10, [x10, :lo12:yev_gc_since]
+    cmp x10, x9
+    b.ls .Laz_search_bins
+    mov x23, 1
+    bl yev_gc_collect
+.Laz_search_bins:
+    mov x0, x19
+    bl yev_gc_bin_index
+    mov x20, x0
+    add x21, x0, 4
+    cmp x21, 128
+    b.ls .Laz_bin_loop
+    mov x21, 128
+.Laz_bin_loop:
+    cmp x20, x21
+    b.hs .Laz_search_large
+    adrp x22, yev_gc_bins
+    add x22, x22, :lo12:yev_gc_bins
+    add x22, x22, x20, lsl 3
+    ldr x9, [x22]
+    mov x10, 128
+.Laz_block_loop:
+    cbz x9, .Laz_next_bin
+    ldr x11, [x9]
+    and x11, x11, -16
+    cmp x11, x19
+    b.hs .Laz_found
+    add x22, x9, 16
+    ldr x9, [x22]
+    sub x10, x10, 1
+    cbnz x10, .Laz_block_loop
+.Laz_next_bin:
+    add x20, x20, 1
+    b .Laz_bin_loop
+.Laz_found:
+    ldr x12, [x9, 16]
+    str x12, [x22]
+    mov x22, x9
+    add x12, x19, 64
+    cmp x11, x12
+    b.lo .Laz_use_whole
+    add x13, x22, x19
+    add x13, x13, 16
+    sub x14, x11, x19
+    sub x14, x14, 16
+    orr x15, x14, 2
+    str x15, [x13]
+    ldr x15, [x22, 8]
+    str x15, [x13, 8]
+    str x13, [x22, 8]
+    str x19, [x22]
+    mov x0, x13
+    bl yev_gc_bin_push
+    mov x11, x19
+    b .Laz_zero
+.Laz_use_whole:
+    str x11, [x22]
+.Laz_zero:
+    // Granule entries starting inside this block
+    // point at its header (see x86-64 note).
+    mov x9, 0
+    adrp x10, yev_gc_nchunks
+    ldr x10, [x10, :lo12:yev_gc_nchunks]
+    adrp x12, yev_gc_chunks
+    add x12, x12, :lo12:yev_gc_chunks
+.Laz_gran_chunk:
+    cmp x9, x10
+    b.hs .Laz_gran_done
+    add x13, x12, x9, lsl 5
+    ldr x14, [x13]
+    cmp x22, x14
+    b.lo .Laz_gran_next
+    ldr x14, [x13, 16]
+    cmp x22, x14
+    b.hs .Laz_gran_next
+    ldr x14, [x13]
+    sub x15, x22, x14
+    add x15, x15, 255
+    lsr x15, x15, 8
+    add x16, x22, x11
+    add x16, x16, 16
+    sub x16, x16, x14
+    add x16, x16, 255
+    lsr x16, x16, 8
+    ldr x17, [x13, 24]
+.Laz_gran_set:
+    cmp x15, x16
+    b.hs .Laz_gran_done
+    str x22, [x17, x15, lsl 3]
+    add x15, x15, 1
+    b .Laz_gran_set
+.Laz_gran_next:
+    add x9, x9, 1
+    b .Laz_gran_chunk
+.Laz_gran_done:
+    add x9, x22, 16
+    mov x10, 0
+.Laz_zero_loop:
+    cmp x10, x11
+    b.hs .Laz_account
+    str xzr, [x9, x10]
+    add x10, x10, 8
+    b .Laz_zero_loop
+.Laz_account:
+    adrp x9, yev_gc_since
+    ldr x10, [x9, :lo12:yev_gc_since]
+    add x10, x10, x19
+    add x10, x10, 16
+    str x10, [x9, :lo12:yev_gc_since]
+    add x0, x22, 16
+    b .Laz_ret
+    // Split a large coalesced run instead of
+    // bump-allocating past it (see x86-64 note).
+.Laz_search_large:
+    cmp x20, 128
+    b.hs .Laz_miss
+    adrp x22, yev_gc_bins
+    add x22, x22, :lo12:yev_gc_bins
+    add x22, x22, x20, lsl 3
+    ldr x9, [x22]
+    mov x10, 128
+.Laz_large_loop:
+    cbz x9, .Laz_large_next
+    ldr x11, [x9]
+    and x11, x11, -16
+    cmp x11, x19
+    b.hs .Laz_found
+    add x22, x9, 16
+    ldr x9, [x22]
+    sub x10, x10, 1
+    cbnz x10, .Laz_large_loop
+.Laz_large_next:
+    add x20, x20, 1
+    b .Laz_search_large
+.Laz_miss:
+    cbnz x23, .Laz_bump
+    mov x23, 1
+    adrp x9, yev_gc_disabled
+    ldr x9, [x9, :lo12:yev_gc_disabled]
+    cbnz x9, .Laz_bump
+    adrp x9, yev_gc_live
+    ldr x9, [x9, :lo12:yev_gc_live]
+    lsr x9, x9, 1
+    mov x11, 16777216
+    add x9, x9, x11
+    adrp x10, yev_gc_since
+    ldr x10, [x10, :lo12:yev_gc_since]
+    cmp x10, x9
+    b.ls .Laz_bump
+    bl yev_gc_collect
+    b .Laz_search_bins
+.Laz_bump:
+    adrp x9, yev_heap_cur
+    ldr x9, [x9, :lo12:yev_heap_cur]
+    cbz x9, .Laz_need_chunk
+    add x10, x9, x19
+    add x10, x10, 16
+    adrp x11, yev_heap_end
+    ldr x11, [x11, :lo12:yev_heap_end]
+    cmp x10, x11
+    b.hi .Laz_need_chunk
+    adrp x11, yev_heap_cur
+    str x10, [x11, :lo12:yev_heap_cur]
+    adrp x11, yev_gc_cur_chunk
+    ldr x11, [x11, :lo12:yev_gc_cur_chunk]
+    str x10, [x11, 16]
+    mov x22, x9
+    str x19, [x22]
+    adrp x11, yev_heap_all
+    ldr x12, [x11, :lo12:yev_heap_all]
+    str x12, [x22, 8]
+    str x22, [x11, :lo12:yev_heap_all]
+    adrp x11, yev_gc_cur_chunk
+    ldr x11, [x11, :lo12:yev_gc_cur_chunk]
+    ldr x13, [x11, 24]
+    ldr x14, [x11]
+    sub x15, x22, x14
+    lsr x15, x15, 8
+    add x16, x22, x19
+    add x16, x16, 15
+    sub x16, x16, x14
+    lsr x16, x16, 8
+.Laz_granule_loop:
+    cmp x15, x16
+    b.hi .Laz_bump_zero
+    ldr x17, [x13, x15, lsl 3]
+    cbnz x17, .Laz_granule_next
+    str x22, [x13, x15, lsl 3]
+.Laz_granule_next:
+    add x15, x15, 1
+    b .Laz_granule_loop
+.Laz_bump_zero:
+    mov x11, x19
+    b .Laz_zero
+.Laz_need_chunk:
+    cbnz x23, .Laz_new_chunk
+    mov x23, 1
+    adrp x9, yev_gc_disabled
+    ldr x9, [x9, :lo12:yev_gc_disabled]
+    cbnz x9, .Laz_new_chunk
+    bl yev_gc_collect
+    b .Laz_search_bins
+.Laz_new_chunk:
+    adrp x9, yev_gc_nchunks
+    ldr x9, [x9, :lo12:yev_gc_nchunks]
+    cmp x9, 64
+    b.hs .Laz_oom
+    mov x20, 1
+    lsl x20, x20, 30
+    add x10, x19, 8192
+    cmp x10, x20
+    b.ls .Laz_chunk_size_ok
+    mov x20, x10
+    add x20, x20, 4095
+    and x20, x20, -4096
+.Laz_chunk_size_ok:
+    mov x0, 0
+    mov x1, x20
+    mov x2, 3
+    mov x3, 34
+    mov x4, -1
+    mov x5, 0
+    mov x8, 222
+    svc 0
+    cmn x0, 4095
+    b.hs .Laz_oom
+    mov x21, x0
+    mov x0, 0
+    lsr x1, x20, 5
+    mov x2, 3
+    mov x3, 34
+    mov x4, -1
+    mov x5, 0
+    mov x8, 222
+    svc 0
+    cmn x0, 4095
+    b.hs .Laz_oom
+    adrp x11, yev_gc_chunks
+    add x11, x11, :lo12:yev_gc_chunks
+    adrp x12, yev_gc_nchunks
+    ldr x13, [x12, :lo12:yev_gc_nchunks]
+    lsl x14, x13, 5
+    add x11, x11, x14
+    str x21, [x11]
+    add x14, x21, x20
+    str x14, [x11, 8]
+    str x21, [x11, 16]
+    str x0, [x11, 24]
+    adrp x14, yev_gc_cur_chunk
+    str x11, [x14, :lo12:yev_gc_cur_chunk]
+    add x13, x13, 1
+    str x13, [x12, :lo12:yev_gc_nchunks]
+    adrp x14, yev_heap_cur
+    str x21, [x14, :lo12:yev_heap_cur]
+    add x14, x21, x20
+    adrp x15, yev_heap_end
+    str x14, [x15, :lo12:yev_heap_end]
+    adrp x15, yev_gc_heap_lo
+    ldr x16, [x15, :lo12:yev_gc_heap_lo]
+    cbz x16, .Laz_lo_set
+    cmp x21, x16
+    b.hs .Laz_hi_check
+.Laz_lo_set:
+    str x21, [x15, :lo12:yev_gc_heap_lo]
+.Laz_hi_check:
+    add x14, x21, x20
+    adrp x15, yev_gc_heap_hi
+    ldr x16, [x15, :lo12:yev_gc_heap_hi]
+    cmp x14, x16
+    b.ls .Laz_bump
+    str x14, [x15, :lo12:yev_gc_heap_hi]
+    b .Laz_bump
+.Laz_oom:
+    adrp x0, .Lmsg_oom
+    add x0, x0, :lo12:.Lmsg_oom
+    bl yev_rt_die
+.Laz_ret:
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldr x22, [sp, 40]
+    ldr x23, [sp, 48]
+    ldp x29, x30, [sp], 80
+    ret
+
+yev_gc_free_core:
+    cbz x0, .Lf_done
+    stp x29, x30, [sp, -32]!
+    mov x29, sp
+    str x19, [sp, 16]
+    sub x19, x0, 16
+    ldr x9, [x19]
+    tst x9, 2
+    b.ne .Lf_pop
+    orr x9, x9, 2
+    str x9, [x19]
+    mov x0, x19
+    bl yev_gc_bin_push
+.Lf_pop:
+    ldr x19, [sp, 16]
+    ldp x29, x30, [sp], 32
+.Lf_done:
+    ret
+
+// Public entry points save every caller register so the
+// root scan sees pointers held only in registers.
     .globl yev_rt_alloc_zero
 yev_rt_alloc_zero:
-    stp x29, x30, [sp, -16]!
-    mov x29, sp
-    mov x1, x0
-    mov x0, 1
-    bl calloc
-    cbz x0, .Loom
-    ldp x29, x30, [sp], 16
+    sub sp, sp, 192
+    stp x0, x1, [sp]
+    stp x2, x3, [sp, 16]
+    stp x4, x5, [sp, 32]
+    stp x6, x7, [sp, 48]
+    stp x8, x9, [sp, 64]
+    stp x10, x11, [sp, 80]
+    stp x12, x13, [sp, 96]
+    stp x14, x15, [sp, 112]
+    stp x16, x17, [sp, 128]
+    stp x18, x29, [sp, 144]
+    str x30, [sp, 160]
+    str x19, [sp, 168]
+    mov x19, x0
+    bl yev_gc_lock
+    mov x0, x19
+    bl yev_gc_alloc_core
+    mov x19, x0
+    bl yev_gc_unlock
+    mov x0, x19
+    ldp x2, x3, [sp, 16]
+    ldp x4, x5, [sp, 32]
+    ldp x6, x7, [sp, 48]
+    ldp x8, x9, [sp, 64]
+    ldp x10, x11, [sp, 80]
+    ldp x12, x13, [sp, 96]
+    ldp x14, x15, [sp, 112]
+    ldp x16, x17, [sp, 128]
+    ldp x18, x29, [sp, 144]
+    ldr x30, [sp, 160]
+    ldr x19, [sp, 168]
+    add sp, sp, 192
     ret
+
+    .globl yev_rt_free
+yev_rt_free:
+    sub sp, sp, 192
+    stp x0, x1, [sp]
+    stp x2, x3, [sp, 16]
+    stp x4, x5, [sp, 32]
+    stp x6, x7, [sp, 48]
+    stp x8, x9, [sp, 64]
+    stp x10, x11, [sp, 80]
+    stp x12, x13, [sp, 96]
+    stp x14, x15, [sp, 112]
+    stp x16, x17, [sp, 128]
+    stp x18, x29, [sp, 144]
+    str x30, [sp, 160]
+    str x19, [sp, 168]
+    mov x19, x0
+    bl yev_gc_lock
+    mov x0, x19
+    bl yev_gc_free_core
+    bl yev_gc_unlock
+    ldp x0, x1, [sp]
+    ldp x2, x3, [sp, 16]
+    ldp x4, x5, [sp, 32]
+    ldp x6, x7, [sp, 48]
+    ldp x8, x9, [sp, 64]
+    ldp x10, x11, [sp, 80]
+    ldp x12, x13, [sp, 96]
+    ldp x14, x15, [sp, 112]
+    ldp x16, x17, [sp, 128]
+    ldp x18, x29, [sp, 144]
+    ldr x30, [sp, 160]
+    ldr x19, [sp, 168]
+    add sp, sp, 192
+    ret
+
+    .globl yev_rt_realloc
+yev_rt_realloc:
+    stp x29, x30, [sp, -48]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    str x21, [sp, 32]
+    mov x19, x0
+    mov x20, x1
+    mov x0, x1
+    bl yev_rt_alloc_zero
+    mov x21, x0
+    cbz x19, .Lre_done
+    ldr x9, [x19, -16]
+    and x9, x9, -16
+    cmp x9, x20
+    b.ls .Lre_copy_init
+    mov x9, x20
+.Lre_copy_init:
+    mov x10, 0
+.Lre_copy:
+    cmp x10, x9
+    b.hs .Lre_free
+    ldrb w11, [x19, x10]
+    strb w11, [x21, x10]
+    add x10, x10, 1
+    b .Lre_copy
+.Lre_free:
+    mov x0, x19
+    bl yev_rt_free
+.Lre_done:
+    mov x0, x21
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldr x21, [sp, 32]
+    ldp x29, x30, [sp], 48
+    ret
+
+    .section .bss
+    .align 3
+yev_gc_internal_start:
+yev_heap_cur:  .zero 8
+yev_heap_end:  .zero 8
+yev_heap_all:  .zero 8
+yev_gc_cur_chunk: .zero 8
+yev_gc_nchunks: .zero 8
+yev_gc_since:  .zero 8
+yev_gc_live:   .zero 8
+yev_gc_disabled: .zero 8
+    .globl yev_stack_base
+yev_stack_base: .zero 8
+yev_gc_heap_lo: .zero 8
+yev_gc_heap_hi: .zero 8
+yev_gc_mark_stack: .zero 8
+yev_gc_mark_cap: .zero 8
+yev_gc_mark_len: .zero 8
+yev_gc_overflow: .zero 8
+yev_gc_mutex:  .zero 8
+yev_gc_starting: .zero 8
+yev_gc_collecting: .zero 8
+yev_gc_collect_gen: .zero 8
+yev_gc_collector_tid: .zero 8
+yev_gc_pid:    .zero 8
+yev_gc_handler_ok: .zero 8
+yev_gc_bins:   .zero 1024
+yev_gc_chunks: .zero 2048
+yev_gc_threads: .zero 40960
+yev_gc_internal_end:
+    .text
+
 .Loom:
     adrp x0, .Lmsg_oom
     add x0, x0, :lo12:.Lmsg_oom
@@ -42,7 +1820,7 @@ yev_rt_string_from:
     bl yev_rt_alloc_zero
     str x0, [sp, 8]
     add x0, x20, 1
-    bl malloc
+    bl yev_rt_alloc_zero
     cbz x0, .Loom
     ldr x2, [sp, 8]
     str x0, [x2]
@@ -76,7 +1854,7 @@ yev_rt_string_concat:
     ldr x0, [x20, 8]
     add x22, x22, x0
     add x0, x22, 1
-    bl malloc
+    bl yev_rt_alloc_zero
     cbz x0, .Loom
     str x0, [x21]
     str x22, [x21, 8]
@@ -183,7 +1961,7 @@ yev_rt_list_push:
     str x1, [x19, 16]
     ldr x0, [x19]
     lsl x1, x1, 3
-    bl realloc
+    bl yev_rt_realloc
     cbz x0, .Loom
     str x0, [x19]
 .Lpush_store:
@@ -396,9 +2174,9 @@ yev_rt_drop_string:
     cbz x0, .Lds_done
     mov x19, x0
     ldr x0, [x19]
-    bl free
+    bl yev_rt_free
     mov x0, x19
-    bl free
+    bl yev_rt_free
 .Lds_done:
     ldr x19, [sp, 16]
     ldp x29, x30, [sp], 32
@@ -410,7 +2188,7 @@ yev_rt_drop_list:
 
     .globl yev_rt_drop_box
 yev_rt_drop_box:
-    b free
+    b yev_rt_free
 
 # ---- M5 additions ----
     .globl yev_rt_exit
@@ -610,7 +2388,7 @@ yev_rt_read_file:
     cbz x0, .Lrf_err
     mov x19, x0
     mov x0, 4096
-    bl malloc
+    bl yev_rt_alloc_zero
     cbz x0, .Loom
     mov x20, x0
     mov x21, 0
@@ -620,7 +2398,7 @@ yev_rt_read_file:
     b.lo .Lrf_read
     mov x0, x20
     lsl x1, x22, 1
-    bl realloc
+    bl yev_rt_realloc
     cbz x0, .Loom
     mov x20, x0
     lsl x22, x22, 1
@@ -964,7 +2742,7 @@ yev_rt_input:
     mov x29, sp
     str x19, [sp, 16]
     mov x0, 4097
-    bl malloc
+    bl yev_rt_alloc_zero
     mov x19, x0
     adrp x2, :got:stdin
     ldr x2, [x2, :got_lo12:stdin]
@@ -1000,7 +2778,7 @@ yev_rt_input:
 .La64_in_ret:
     str x0, [sp, 24]
     mov x0, x19
-    bl free
+    bl yev_rt_free
     ldr x0, [sp, 24]
     ldr x19, [sp, 16]
     ldp x29, x30, [sp], 32
@@ -1373,7 +3151,7 @@ yev_rt_tcp_recv:
     str x19, [sp, 16]
     str x0, [sp, 24]
     mov x0, 4096
-    bl malloc
+    bl yev_rt_alloc_zero
     mov x19, x0
     ldr x0, [sp, 24]
     mov x1, x19
@@ -1390,7 +3168,7 @@ yev_rt_tcp_recv:
     bl yev_rt_string_from
     str x0, [sp, 24]
     mov x0, x19
-    bl free
+    bl yev_rt_free
     ldr x0, [sp, 24]
     ldr x19, [sp, 16]
     ldp x29, x30, [sp], 32
@@ -1830,7 +3608,7 @@ yev_rt_string_repeat:
     str x0, [x21, 8]
     str x0, [x21, 16]
     add x0, x0, 1
-    bl malloc
+    bl yev_rt_alloc_zero
     cbz x0, .Loom
     str x0, [x21]
     mov x22, 0
@@ -1866,6 +3644,9 @@ yev_rt_string_repeat:
     mov x29, sp
     str x19, [sp, 16]
     mov x19, x0
+    add x0, sp, 32
+    mov x1, x19
+    bl yev_gc_thread_register
     ldr x0, [x19, 16]
     ldr x1, [x0]
     blr x1
@@ -1874,6 +3655,7 @@ yev_rt_string_repeat:
     fmov x0, d0
 .La64_tm_int:
     str x0, [x19, 8]
+    bl yev_gc_thread_exit
     mov x0, 1
     str x0, [x19]
     mov x0, 0
@@ -1894,6 +3676,7 @@ yev_rt_spawn_float:
     str x19, [sp, 16]
     mov x19, x0
     str x9, [sp, 24]
+    bl yev_gc_spawn_begin
     mov x0, 40
     bl yev_rt_alloc_zero
     str x19, [x0, 16]
@@ -1911,6 +3694,7 @@ yev_rt_spawn_float:
     ldr x0, [sp, 24]
     b .La64_spawn_ret
 .La64_spawn_fail:
+    bl yev_gc_spawn_abort
     mov x0, 0
 .La64_spawn_ret:
     ldr x19, [sp, 16]
@@ -1937,6 +3721,10 @@ yev_rt_join:
     mov x1, 0
     bl pthread_join
     ldr x0, [x19, 8]
+    str x0, [sp, 24]
+    mov x0, x19
+    bl yev_gc_thread_clear
+    ldr x0, [sp, 24]
     b .La64_join_ret
 .La64_join_zero:
     mov x0, 0
@@ -3325,7 +5113,7 @@ yev_a64_udp_recv_common:
     cmp x19, 0
     b.lt .La64_ur2_empty
     mov x0, 65536
-    bl malloc
+    bl yev_rt_alloc_zero
     cbz x0, .La64_ur2_empty
     mov x20, x0
 .La64_ur2_again:
@@ -3344,7 +5132,7 @@ yev_a64_udp_recv_common:
     cmp x0, 4
     b.eq .La64_ur2_again
     mov x0, x20
-    bl free
+    bl yev_rt_free
     b .La64_ur2_empty
 .La64_ur2_got:
     mov x21, x0
@@ -3356,7 +5144,7 @@ yev_a64_udp_recv_common:
     bl yev_rt_string_from
     mov x21, x0
     mov x0, x20
-    bl free
+    bl yev_rt_free
     mov x0, x21
     b .La64_ur2_ret
 .La64_ur2_empty:
@@ -3578,7 +5366,7 @@ yev_rt_tcp_recv_n:
     cmp x20, x0
     b.gt .La64_rn_empty
     mov x0, x20
-    bl malloc
+    bl yev_rt_alloc_zero
     cbz x0, .La64_rn_empty
     mov x21, x0
 .La64_rn_again:
@@ -3593,7 +5381,7 @@ yev_rt_tcp_recv_n:
     cmp x0, 4
     b.eq .La64_rn_again
     mov x0, x21
-    bl free
+    bl yev_rt_free
     b .La64_rn_empty
 .La64_rn_got:
     mov x1, x0
@@ -3601,7 +5389,7 @@ yev_rt_tcp_recv_n:
     bl yev_rt_string_from
     str x0, [sp, 40]
     mov x0, x21
-    bl free
+    bl yev_rt_free
     ldr x0, [sp, 40]
     b .La64_rn_ret
 .La64_rn_empty:
@@ -5479,7 +7267,7 @@ yev_rt_udp_recv_trunc:
     cmp x20, x0
     b.gt .La64_ut_bad
     mov x0, x20
-    bl malloc
+    bl yev_rt_alloc_zero
     cbz x0, .La64_ut_empty
     mov x21, x0
 .La64_ut_again:
@@ -5498,7 +7286,7 @@ yev_rt_udp_recv_trunc:
     cmp x0, 4
     b.eq .La64_ut_again
     mov x0, x21
-    bl free
+    bl yev_rt_free
     bl yev_w11_empty_string
     b .La64_ut_ret
 .La64_ut_got:
@@ -5518,7 +7306,7 @@ yev_rt_udp_recv_trunc:
     bl yev_rt_string_from
     mov x22, x0
     mov x0, x21
-    bl free
+    bl yev_rt_free
     mov x0, x22
     b .La64_ut_ret
 .La64_ut_bad:
@@ -5728,7 +7516,7 @@ yev_rt_udp_send_batch:
     cbz x21, .La64_usb_zero
     mov x0, 8192
     mov x1, 1
-    bl calloc
+    bl yev_rt_alloc_zero
     cbz x0, .La64_usb_bad
     mov x22, x0
     mov x23, 0
@@ -5766,7 +7554,7 @@ yev_rt_udp_send_batch:
     mov x23, x0
 .La64_usb_free:
     mov x0, x22
-    bl free
+    bl yev_rt_free
     mov x0, x23
     b .La64_usb_ret
 .La64_usb_zero:
@@ -5815,7 +7603,7 @@ yev_rt_udp_recv_batch:
     mul x0, x20, x21
     add x0, x0, 2048
     mov x1, 1
-    bl calloc
+    bl yev_rt_alloc_zero
     cbz x0, .La64_urb_empty
     mov x22, x0
     mov x23, 0
@@ -5853,7 +7641,7 @@ yev_rt_udp_recv_batch:
     cmp x0, 4
     b.eq .La64_urb_call
     mov x0, x22
-    bl free
+    bl yev_rt_free
     bl yev_w11_empty_string
     b .La64_urb_ret
 .La64_urb_got:
@@ -5865,7 +7653,7 @@ yev_rt_udp_recv_batch:
     bl yev_a64_peer_record
     add x0, x21, 16
     mul x0, x0, x20
-    bl malloc
+    bl yev_rt_alloc_zero
     cbz x0, .La64_urb_free_empty
     mov x23, x0
     mov x24, x0
@@ -5908,14 +7696,14 @@ yev_rt_udp_recv_batch:
     bl yev_rt_string_from
     mov x23, x0
     ldr x0, [sp, 72]
-    bl free
+    bl yev_rt_free
     mov x0, x22
-    bl free
+    bl yev_rt_free
     mov x0, x23
     b .La64_urb_ret
 .La64_urb_free_empty:
     mov x0, x22
-    bl free
+    bl yev_rt_free
     bl yev_w11_empty_string
     b .La64_urb_ret
 .La64_urb_bad:
@@ -6920,7 +8708,7 @@ yev_rt_io_read_file:
     b.lt .La64_io_rf_err
     mov x22, x0
     mov x0, 4096
-    bl malloc
+    bl yev_rt_alloc_zero
     cbz x0, .La64_io_oom
     mov x19, x0
     mov x20, 0
@@ -6930,7 +8718,7 @@ yev_rt_io_read_file:
     b.lo .La64_io_rf_read
     mov x0, x19
     lsl x1, x21, 1
-    bl realloc
+    bl yev_rt_realloc
     cbz x0, .La64_io_oom
     mov x19, x0
     lsl x21, x21, 1
@@ -7124,7 +8912,7 @@ yev_rt_io_copy_file:
     bl ftruncate
     cbnz w0, .La64_io_cp_both_err
     mov x0, 32768
-    bl malloc
+    bl yev_rt_alloc_zero
     cbz x0, .La64_io_oom
     str x0, [sp, 320]
 .La64_io_cp_loop:
@@ -7524,7 +9312,7 @@ yev_rt_io_watch_next:
     b.eq .La64_io_wn_empty
     b.lt .La64_io_wn_poll_err
     mov x0, 65536
-    bl malloc
+    bl yev_rt_alloc_zero
     cbz x0, .La64_io_oom
     mov x21, x0
 .La64_io_wn_read:

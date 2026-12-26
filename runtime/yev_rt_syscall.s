@@ -159,7 +159,9 @@ yev_rt_memcpy:
     ret
 
 # ---- allocator: bump arena + size-class free bins + GC ----
-# Closure batch 8 (arena freeing). Blocks tile each mmap
+# Closure batch 8 (arena freeing), batch 9 (threaded
+# collection, coalescing, page/chunk return; same allocator
+# in the syscall and libc runtimes). Blocks tile each mmap
 # chunk contiguously: header 16 bytes before the payload,
 # [size|flags][next_all]; flags bit0 = GC mark, bit1 =
 # free. A free block threads its bin list through payload
@@ -170,29 +172,85 @@ yev_rt_memcpy:
 #
 # When bin misses show enough allocation churn since the
 # last collection, a conservative mark-sweep runs: roots
-# are the machine stack (from the current frame to the
-# entry stack saved in yev_stack_base), every register
-# saved by the allocator entry, and .bss outside the
-# allocator's own internal globals. A word that points
-# into a live block (start or interior) marks it; marked
-# blocks' payload words are scanned transitively. The
-# sweep returns every unmarked block to its bin. Values
-# are plain 8-byte slots with no pointer tagging, so
-# conservative marking cannot miss a reachable block; it
-# may only retain a dead block whose address happens to
-# appear as data.
+# are the machine stacks of every registered thread (the
+# collector's own plus every spawned thread, stopped with
+# a SIGUSR2 handshake that copies their registers and
+# parks them on a futex), the slot roots (spawn handle /
+# closure boxes), and .bss outside the allocator's own
+# internal globals. A word that points into a live block
+# (start or interior) marks it; marked blocks' payload
+# words are scanned transitively. Values are plain 8-byte
+# slots with no pointer tagging, so conservative marking
+# cannot miss a reachable block; it may only retain a dead
+# block whose address happens to appear as data. SIGUSR2
+# is reserved by the runtime for this handshake.
 #
-# Collection is disabled (bump + explicit-free reuse
-# only, the previous behaviour) when no entry stack was
-# recorded, and permanently once a thread is spawned:
-# other threads' stacks are not scanned, so collecting
-# then could free blocks they still hold.
+# Collection is skipped (bump + explicit-free reuse only,
+# the previous behaviour) while a spawned thread is still
+# registering, when no entry stack was recorded, after a
+# fork (registry tids are stale), or if a thread does not
+# park within the handshake deadline (then collection is
+# disabled permanently rather than hanging). Moving
+# compaction is not safe under conservative roots (an
+# ambiguous word cannot be rewritten), so the sweep
+# instead coalesces adjacent free blocks into single
+# runs, returns page-aligned interiors of large free runs
+# to the OS with MADV_DONTNEED, resets and releases an
+# empty current chunk, and munmaps wholly empty
+# non-current chunks.
 #
 # Pointer-to-block lookup uses a per-chunk granule table
 # (one entry per 256 bytes, mmap'd beside the chunk):
 # the entry names a block header at or before the
 # granule, and blocks tile the chunk, so walking forward
-# by block sizes reaches the containing block.
+# by block sizes reaches the containing block. Chunks
+# where coalescing merged blocks get their granule table
+# rebuilt during the sweep.
+#
+# Thread slot layout (320 bytes, 128 slots):
+#   +0 state (0 empty, 2 running, 3 parked, 4 exited,
+#      5 abandoned by a timed-out handshake)
+#   +8 tid, +16 stack_top, +24 saved_rsp, +32 root box,
+#   +40 park generation, +48 saved registers (23 words)
+
+# futex mutex around the allocator core. Collection runs
+# under it, so the thread registry is stable while other
+# threads are parked; a thread waiting for the mutex is
+# parked by the handshake like any other.
+yev_gc_lock:
+    push rbx
+    lea rbx, [rip + yev_gc_mutex]
+    xor eax, eax
+    mov ecx, 1
+    lock cmpxchg dword ptr [rbx], ecx
+    je .Lgc_lock_done
+.Lgc_lock_loop:
+    mov eax, 2
+    xchg eax, dword ptr [rbx]
+    test eax, eax
+    jz .Lgc_lock_done
+    mov rax, 202
+    mov rdi, rbx
+    xor esi, esi
+    mov edx, 2
+    xor r10d, r10d
+    syscall
+    jmp .Lgc_lock_loop
+.Lgc_lock_done:
+    pop rbx
+    ret
+yev_gc_unlock:
+    lea rdi, [rip + yev_gc_mutex]
+    xor eax, eax
+    xchg eax, dword ptr [rdi]
+    cmp eax, 2
+    jne .Lgc_unlock_done
+    mov rax, 202
+    mov esi, 1
+    mov edx, 1
+    syscall
+.Lgc_unlock_done:
+    ret
 
 # bin index: rdi = size -> rax (0..127), clobbers rcx
 yev_gc_bin_index:
@@ -257,7 +315,8 @@ yev_gc_mark_word:
     sub rax, [r11]
     shr rax, 8
     mov rcx, [r11 + 24]
-    mov rax, [rcx + rax * 8]
+    lea r8, [rcx + rax * 8]
+    mov rax, [r8]
     test rax, rax
     jz .Lgc_mw_ret
 .Lgc_mw_walk:
@@ -320,21 +379,525 @@ yev_gc_mark_word:
 .Lgc_mw_ret:
     ret
 
+# SIGUSR2 stop-the-world handler. The kernel restores the
+# interrupted context on sigreturn, so registers may be
+# clobbered freely. Copies the interrupted registers and
+# stack pointer into the thread's slot, parks on the slot
+# state word, and self-resumes if the collection it parked
+# for has ended (spurious or late signal).
+yev_gc_stw_handler:
+    cmp qword ptr [rip + yev_gc_collecting], 0
+    je .Lgc_h_ret
+    mov rax, 186
+    syscall
+    cmp rax, [rip + yev_gc_collector_tid]
+    je .Lgc_h_ret
+    mov rbx, rax
+    lea r12, [rip + yev_gc_threads]
+    xor ecx, ecx
+.Lgc_h_find:
+    cmp rcx, 128
+    jae .Lgc_h_ret
+    cmp [r12 + 8], rbx
+    jne .Lgc_h_next
+    cmp qword ptr [r12], 2
+    je .Lgc_h_found
+.Lgc_h_next:
+    add r12, 320
+    inc rcx
+    jmp .Lgc_h_find
+.Lgc_h_found:
+    lea rsi, [rdx + 40]
+    lea rdi, [r12 + 48]
+    xor ecx, ecx
+.Lgc_h_copy:
+    cmp rcx, 23
+    jae .Lgc_h_copied
+    mov rax, [rsi + rcx * 8]
+    mov [rdi + rcx * 8], rax
+    inc rcx
+    jmp .Lgc_h_copy
+.Lgc_h_copied:
+    mov rax, [rdx + 160]
+    mov [r12 + 24], rax
+    mov rax, 2
+    mov rcx, 3
+    lock cmpxchg [r12], rcx
+    je .Lgc_h_park
+    cmp qword ptr [r12], 5
+    jne .Lgc_h_ret
+    mov rax, 5
+    mov rcx, 2
+    lock cmpxchg [r12], rcx
+    ret
+.Lgc_h_park:
+    sub rsp, 32
+.Lgc_h_wait:
+    cmp qword ptr [r12], 3
+    jne .Lgc_h_wake
+    cmp qword ptr [rip + yev_gc_collecting], 0
+    je .Lgc_h_self_resume
+    mov rax, [rip + yev_gc_collect_gen]
+    cmp rax, [r12 + 40]
+    jne .Lgc_h_self_resume
+    mov qword ptr [rsp], 0
+    mov qword ptr [rsp + 8], 100000000
+    mov rax, 202
+    mov rdi, r12
+    xor esi, esi
+    mov edx, 3
+    mov r10, rsp
+    syscall
+    jmp .Lgc_h_wait
+.Lgc_h_self_resume:
+    mov rax, 3
+    mov rcx, 2
+    lock cmpxchg [r12], rcx
+.Lgc_h_wake:
+    add rsp, 32
+.Lgc_h_ret:
+    ret
+yev_gc_stw_restorer:
+    mov rax, 15
+    syscall
+
+# Install the SIGUSR2 handler once. Caller holds the
+# allocator lock (or is the only thread). Failure disables
+# collection; allocation continues with bin reuse.
+yev_gc_install_handler:
+    cmp qword ptr [rip + yev_gc_handler_ok], 0
+    jne .Lgc_ih_ret
+    sub rsp, 48
+    lea rax, [rip + yev_gc_stw_handler]
+    mov [rsp], rax
+    mov qword ptr [rsp + 8], 335544324
+    lea rax, [rip + yev_gc_stw_restorer]
+    mov [rsp + 16], rax
+    mov qword ptr [rsp + 24], 0
+    mov rax, 13
+    mov rdi, 12
+    mov rsi, rsp
+    xor edx, edx
+    mov r10, 8
+    syscall
+    add rsp, 48
+    test rax, rax
+    jnz .Lgc_ih_fail
+    mov rax, 39
+    syscall
+    mov [rip + yev_gc_pid], rax
+    mov qword ptr [rip + yev_gc_handler_ok], 1
+    ret
+.Lgc_ih_fail:
+    mov qword ptr [rip + yev_gc_disabled], 1
+.Lgc_ih_ret:
+    ret
+
+# Register the current thread. rdi = stack_top, rsi = root
+# box (spawn handle/closure, or 0 for main), rdx = 1 when
+# this registration completes a spawn (decrements the
+# starting count the spawner incremented). Caller holds
+# the allocator lock. A full table disables collection.
+yev_gc_register_locked:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    call yev_gc_install_handler
+    lea rdx, [rip + yev_gc_threads]
+    xor ecx, ecx
+.Lgc_reg_find:
+    cmp rcx, 128
+    jae .Lgc_reg_full
+    cmp qword ptr [rdx], 0
+    je .Lgc_reg_use
+    cmp qword ptr [rdx], 4
+    je .Lgc_reg_use
+    add rdx, 320
+    inc rcx
+    jmp .Lgc_reg_find
+.Lgc_reg_use:
+    mov [rdx + 16], rbx
+    mov [rdx + 32], r12
+    mov qword ptr [rdx + 24], 0
+    mov rax, 186
+    syscall
+    mov [rdx + 8], rax
+    mov rax, 2
+    xchg [rdx], rax
+    jmp .Lgc_reg_done
+.Lgc_reg_full:
+    mov qword ptr [rip + yev_gc_disabled], 1
+.Lgc_reg_done:
+    test r13, r13
+    jz .Lgc_reg_ret
+    lock dec qword ptr [rip + yev_gc_starting]
+.Lgc_reg_ret:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# Entry registration for the main thread; yev_stack_base
+# must already hold the entry stack pointer.
+    .globl yev_gc_init_main
+yev_gc_init_main:
+    cmp qword ptr [rip + yev_stack_base], 0
+    je .Lgc_im_ret
+    push rbx
+    call yev_gc_lock
+    mov rdi, [rip + yev_stack_base]
+    xor esi, esi
+    xor edx, edx
+    call yev_gc_register_locked
+    call yev_gc_unlock
+    pop rbx
+.Lgc_im_ret:
+    ret
+
+# Spawner: announce a thread that is about to exist so
+# collection skips until it registers (or aborts).
+    .globl yev_gc_spawn_begin
+yev_gc_spawn_begin:
+    lock inc qword ptr [rip + yev_gc_starting]
+    ret
+    .globl yev_gc_spawn_abort
+yev_gc_spawn_abort:
+    lock dec qword ptr [rip + yev_gc_starting]
+    ret
+
+# Spawned thread entry: rdi = stack_top, rsi = root box.
+    .globl yev_gc_thread_register
+yev_gc_thread_register:
+    push rbx
+    push r12
+    mov rbx, rdi
+    mov r12, rsi
+    call yev_gc_lock
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, 1
+    call yev_gc_register_locked
+    call yev_gc_unlock
+    pop r12
+    pop rbx
+    ret
+
+# Spawned thread exit, after its result is stored in the
+# root box and before the done flag is published. Never
+# takes the allocator lock: the collector may hold it and
+# be waiting for this thread to park or exit.
+    .globl yev_gc_thread_exit
+yev_gc_thread_exit:
+    push rbx
+    push r12
+    mov rax, 186
+    syscall
+    mov rbx, rax
+    lea r12, [rip + yev_gc_threads]
+    xor ecx, ecx
+.Lgc_te_find:
+    cmp rcx, 128
+    jae .Lgc_te_ret
+    cmp [r12 + 8], rbx
+    jne .Lgc_te_next
+    cmp qword ptr [r12], 0
+    je .Lgc_te_next
+    cmp qword ptr [r12], 4
+    je .Lgc_te_next
+    mov rax, 4
+    xchg [r12], rax
+    jmp .Lgc_te_ret
+.Lgc_te_next:
+    add r12, 320
+    inc rcx
+    jmp .Lgc_te_find
+.Lgc_te_ret:
+    pop r12
+    pop rbx
+    ret
+
+# Join: release the exited thread's slot (and its root)
+# for reuse. rdi = root box.
+    .globl yev_gc_thread_clear
+yev_gc_thread_clear:
+    push rbx
+    push r12
+    mov rbx, rdi
+    call yev_gc_lock
+    lea r12, [rip + yev_gc_threads]
+    xor ecx, ecx
+.Lgc_tc_find:
+    cmp rcx, 128
+    jae .Lgc_tc_done
+    cmp [r12 + 32], rbx
+    jne .Lgc_tc_next
+    cmp qword ptr [r12], 4
+    jne .Lgc_tc_next
+    mov qword ptr [r12 + 32], 0
+    mov qword ptr [r12 + 8], 0
+    mov qword ptr [r12], 0
+    jmp .Lgc_tc_done
+.Lgc_tc_next:
+    add r12, 320
+    inc rcx
+    jmp .Lgc_tc_find
+.Lgc_tc_done:
+    call yev_gc_unlock
+    pop r12
+    pop rbx
+    ret
+
+# Stop every other registered thread. Caller holds the
+# allocator lock. Returns rax = 1 when all are parked (or
+# exited), 0 to skip this collection. On handshake
+# timeout the parked threads are resumed and collection
+# is disabled permanently: a thread that cannot park
+# (blocked signal, uninterruptible sleep) must not hang
+# allocation forever.
+yev_gc_stop_world:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 48
+    cmp qword ptr [rip + yev_gc_starting], 0
+    jne .Lgc_sw_skip
+    call yev_gc_install_handler
+    cmp qword ptr [rip + yev_gc_disabled], 0
+    jne .Lgc_sw_skip
+    mov rax, 39
+    syscall
+    cmp rax, [rip + yev_gc_pid]
+    jne .Lgc_sw_forked
+    mov rax, 186
+    syscall
+    mov rbx, rax
+    mov [rip + yev_gc_collector_tid], rax
+    lock inc qword ptr [rip + yev_gc_collect_gen]
+    mov qword ptr [rip + yev_gc_collecting], 1
+    # signal every running peer
+    lea r12, [rip + yev_gc_threads]
+    xor r13d, r13d
+.Lgc_sw_signal:
+    cmp r13, 128
+    jae .Lgc_sw_wait_init
+    cmp qword ptr [r12], 2
+    jne .Lgc_sw_signal_next
+    cmp [r12 + 8], rbx
+    je .Lgc_sw_signal_next
+    mov rax, [rip + yev_gc_collect_gen]
+    mov [r12 + 40], rax
+    mov rax, 234
+    mov rdi, [rip + yev_gc_pid]
+    mov rsi, [r12 + 8]
+    mov rdx, 12
+    syscall
+    cmp rax, -3
+    jne .Lgc_sw_signal_next
+    mov rax, 4
+    xchg [r12], rax
+.Lgc_sw_signal_next:
+    add r12, 320
+    inc r13
+    jmp .Lgc_sw_signal
+.Lgc_sw_wait_init:
+    mov rax, 228
+    mov rdi, 1
+    mov rsi, rsp
+    syscall
+    xor r14d, r14d
+.Lgc_sw_wait:
+    lea r12, [rip + yev_gc_threads]
+    xor r13d, r13d
+    xor r15d, r15d
+.Lgc_sw_scan:
+    cmp r13, 128
+    jae .Lgc_sw_scan_done
+    cmp qword ptr [r12], 2
+    jne .Lgc_sw_scan_next
+    cmp [r12 + 8], rbx
+    je .Lgc_sw_scan_next
+    mov r15, 1
+.Lgc_sw_scan_next:
+    add r12, 320
+    inc r13
+    jmp .Lgc_sw_scan
+.Lgc_sw_scan_done:
+    test r15, r15
+    jz .Lgc_sw_ok
+    inc r14
+    cmp r14, 1024
+    jb .Lgc_sw_yield
+    xor r14d, r14d
+    mov rax, 228
+    mov rdi, 1
+    lea rsi, [rsp + 16]
+    syscall
+    mov rax, [rsp + 16]
+    sub rax, [rsp]
+    cmp rax, 5
+    ja .Lgc_sw_timeout
+    jb .Lgc_sw_yield
+    mov rax, [rsp + 24]
+    cmp rax, [rsp + 8]
+    jae .Lgc_sw_timeout
+.Lgc_sw_yield:
+    mov rax, 24
+    syscall
+    jmp .Lgc_sw_wait
+.Lgc_sw_ok:
+    mov rax, 1
+    jmp .Lgc_sw_ret
+.Lgc_sw_timeout:
+    # Abandon unparked peers (their handler, if it ever
+    # runs, resets the slot and returns), resume parked
+    # ones, and never collect again.
+    lea r12, [rip + yev_gc_threads]
+    xor r13d, r13d
+.Lgc_sw_abandon:
+    cmp r13, 128
+    jae .Lgc_sw_abandoned
+    cmp [r12 + 8], rbx
+    je .Lgc_sw_abandon_next
+    mov rax, 2
+    mov rcx, 5
+    lock cmpxchg [r12], rcx
+.Lgc_sw_abandon_next:
+    add r12, 320
+    inc r13
+    jmp .Lgc_sw_abandon
+.Lgc_sw_abandoned:
+    mov qword ptr [rip + yev_gc_disabled], 1
+    call yev_gc_resume_world
+    xor eax, eax
+    jmp .Lgc_sw_ret
+.Lgc_sw_forked:
+    mov qword ptr [rip + yev_gc_disabled], 1
+.Lgc_sw_skip:
+    xor eax, eax
+.Lgc_sw_ret:
+    add rsp, 48
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# Resume every parked thread.
+yev_gc_resume_world:
+    push rbx
+    push r12
+    push r13
+    mov qword ptr [rip + yev_gc_collecting], 0
+    lea r12, [rip + yev_gc_threads]
+    xor r13d, r13d
+.Lgc_rw_loop:
+    cmp r13, 128
+    jae .Lgc_rw_done
+    cmp qword ptr [r12], 3
+    jne .Lgc_rw_next
+    mov rax, 2
+    xchg [r12], rax
+    mov rax, 202
+    mov rdi, r12
+    mov esi, 1
+    mov edx, 2147483647
+    syscall
+.Lgc_rw_next:
+    add r12, 320
+    inc r13
+    jmp .Lgc_rw_loop
+.Lgc_rw_done:
+    mov qword ptr [rip + yev_gc_collector_tid], 0
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# Flush one coalesced free run [rdi, rsi) into its bin,
+# link it into the rebuilt all-blocks list (rdx head,
+# returns new head in rax), and return its page-aligned
+# interior to the OS when large. The header and bin link
+# stay resident. Preserves rbx, r12-r15.
+yev_gc_flush_free:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov rax, r12
+    sub rax, rbx
+    sub rax, 16
+    or rax, 2
+    mov [rbx], rax
+    mov [rbx + 8], r13
+    mov rdi, rbx
+    call yev_gc_bin_push
+    lea rax, [rbx + 24]
+    add rax, 4095
+    and rax, -4096
+    mov rcx, r12
+    and rcx, -4096
+    sub rcx, rax
+    cmp rcx, 65536
+    jb .Lgc_ff_done
+    mov rdi, rax
+    mov rsi, rcx
+    mov rdx, 4
+    mov rax, 28
+    syscall
+.Lgc_ff_done:
+    mov rax, rbx
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
 # conservative mark-sweep collection (see header note).
-# Preserves rbx, r12-r15, rbp.
+# Caller holds the allocator lock. Preserves rbx, r12-r15,
+# rbp.
 yev_gc_collect:
     mov rax, [rip + yev_gc_disabled]
     test rax, rax
     jnz .Lgc_ret0
-    mov rax, [rip + yev_stack_base]
-    test rax, rax
-    jz .Lgc_ret0
     push rbx
     push r12
     push r13
     push r14
     push r15
     push rbp
+    sub rsp, 104
+    # own stack top: registered slot, else entry stack
+    mov rax, 186
+    syscall
+    mov rbx, rax
+    mov rax, [rip + yev_stack_base]
+    mov [rsp + 88], rax
+    lea r12, [rip + yev_gc_threads]
+    xor ecx, ecx
+.Lgc_own_find:
+    cmp rcx, 128
+    jae .Lgc_own_done
+    cmp [r12 + 8], rbx
+    jne .Lgc_own_next
+    cmp qword ptr [r12], 2
+    jne .Lgc_own_next
+    mov rax, [r12 + 16]
+    mov [rsp + 88], rax
+    jmp .Lgc_own_done
+.Lgc_own_next:
+    add r12, 320
+    inc rcx
+    jmp .Lgc_own_find
+.Lgc_own_done:
+    cmp qword ptr [rsp + 88], 0
+    je .Lgc_skip
     mov rax, [rip + yev_gc_mark_stack]
     test rax, rax
     jnz .Lgc_have_stack
@@ -351,18 +914,58 @@ yev_gc_collect:
     mov [rip + yev_gc_mark_stack], rax
     mov qword ptr [rip + yev_gc_mark_cap], 2097152
 .Lgc_have_stack:
+    call yev_gc_stop_world
+    test rax, rax
+    jz .Lgc_skip
     mov qword ptr [rip + yev_gc_mark_len], 0
     mov qword ptr [rip + yev_gc_overflow], 0
-    # roots: machine stack up to the entry stack
-    mov r12, rsp
-    mov r13, [rip + yev_stack_base]
+    # roots: own machine stack
+    lea r12, [rsp + 104]
+    mov r13, [rsp + 88]
 .Lgc_scan_stack:
     cmp r12, r13
-    jae .Lgc_scan_bss1
+    jae .Lgc_scan_threads
     mov rdi, [r12]
     call yev_gc_mark_word
     add r12, 8
     jmp .Lgc_scan_stack
+    # roots: parked peers (registers + stack) and every
+    # slot root box
+.Lgc_scan_threads:
+    lea rbx, [rip + yev_gc_threads]
+    xor r14d, r14d
+.Lgc_st_loop:
+    cmp r14, 128
+    jae .Lgc_scan_bss1
+    cmp qword ptr [rbx], 0
+    je .Lgc_st_next
+    mov rdi, [rbx + 32]
+    call yev_gc_mark_word
+    cmp qword ptr [rbx], 3
+    jne .Lgc_st_next
+    lea r12, [rbx + 48]
+    lea r13, [rbx + 232]
+.Lgc_st_regs:
+    cmp r12, r13
+    jae .Lgc_st_stack_init
+    mov rdi, [r12]
+    call yev_gc_mark_word
+    add r12, 8
+    jmp .Lgc_st_regs
+.Lgc_st_stack_init:
+    mov r12, [rbx + 24]
+    mov r13, [rbx + 16]
+.Lgc_st_stack:
+    cmp r12, r13
+    jae .Lgc_st_next
+    mov rdi, [r12]
+    call yev_gc_mark_word
+    add r12, 8
+    jmp .Lgc_st_stack
+.Lgc_st_next:
+    add rbx, 320
+    inc r14
+    jmp .Lgc_st_loop
     # roots: .bss before the allocator internals
 .Lgc_scan_bss1:
     lea r12, [rip + yev_bss_start]
@@ -433,43 +1036,301 @@ yev_gc_collect:
 .Lgc_rescan_next:
     mov r12, rbx
     jmp .Lgc_rescan
-    # sweep: rebuild bins from every unmarked block
+    # sweep: coalesce adjacent free blocks per chunk,
+    # rebuild bins and the all-blocks list, return empty
+    # chunks/pages to the OS.
+    # locals: +0 chunk idx, +8 chunk ptr, +16 base,
+    # +24 used_end, +32 p, +40 free_run, +48 dirty,
+    # +56 any_live, +64 is_current, +72 live_total,
+    # +80 all_new, +88 own stack top, +96 scratch
 .Lgc_sweep:
     lea r12, [rip + yev_gc_bins]
     xor ecx, ecx
 .Lgc_clear_bins:
     cmp rcx, 128
-    jae .Lgc_sweep_all
+    jae .Lgc_sweep_init
     mov qword ptr [r12 + rcx * 8], 0
     inc rcx
     jmp .Lgc_clear_bins
-.Lgc_sweep_all:
-    xor r13d, r13d
-    mov r12, [rip + yev_heap_all]
-.Lgc_sweep_loop:
-    test r12, r12
-    jz .Lgc_done
-    mov r14, [r12 + 8]
-    mov rax, [r12]
-    mov rcx, rax
+.Lgc_sweep_init:
+    mov qword ptr [rsp], 0
+    mov qword ptr [rsp + 72], 0
+    mov qword ptr [rsp + 80], 0
+.Lgc_chunk_loop:
+    mov rax, [rsp]
+    cmp rax, [rip + yev_gc_nchunks]
+    jae .Lgc_sweep_done
+    lea rcx, [rip + yev_gc_chunks]
+    mov rax, [rsp]
+    shl rax, 5
+    add rcx, rax
+    mov [rsp + 8], rcx
+    mov rax, [rcx]
+    mov [rsp + 16], rax
+    mov rax, [rcx + 16]
+    mov [rsp + 24], rax
+    mov qword ptr [rsp + 56], 0
+    mov rax, [rsp + 16]
+    mov [rsp + 32], rax
+.Lgc_prescan:
+    mov rax, [rsp + 32]
+    cmp rax, [rsp + 24]
+    jae .Lgc_prescan_done
+    mov rcx, [rax]
+    test rcx, 1
+    jz .Lgc_prescan_next
+    mov qword ptr [rsp + 56], 1
+.Lgc_prescan_next:
     and rcx, -16
-    test rax, 1
-    jz .Lgc_sweep_free
-    mov [r12], rcx
-    add r13, rcx
-    add r13, 16
-    jmp .Lgc_sweep_next
-.Lgc_sweep_free:
-    or rcx, 2
-    mov [r12], rcx
-    mov rdi, r12
-    call yev_gc_bin_push
-.Lgc_sweep_next:
-    mov r12, r14
-    jmp .Lgc_sweep_loop
-.Lgc_done:
-    mov [rip + yev_gc_live], r13
+    add rax, rcx
+    add rax, 16
+    mov [rsp + 32], rax
+    jmp .Lgc_prescan
+.Lgc_prescan_done:
+    mov qword ptr [rsp + 64], 0
+    mov rax, [rsp + 8]
+    cmp rax, [rip + yev_gc_cur_chunk]
+    jne .Lgc_chunk_empty_check
+    mov qword ptr [rsp + 64], 1
+.Lgc_chunk_empty_check:
+    cmp qword ptr [rsp + 56], 0
+    jne .Lgc_chunk_walk_init
+    mov rax, [rsp + 24]
+    cmp rax, [rsp + 16]
+    je .Lgc_chunk_next
+    cmp qword ptr [rsp + 64], 0
+    je .Lgc_chunk_munmap
+    mov rax, [rsp + 24]
+    sub rax, [rsp + 16]
+    cmp rax, 16777216
+    jb .Lgc_chunk_walk_init
+    # empty current chunk: reset the bump pointer and
+    # release its resident pages; it stays mapped for
+    # reuse. Granule entries for the used range are
+    # cleared so stale words cannot find old headers.
+    mov rax, [rsp + 16]
+    mov [rip + yev_heap_cur], rax
+    mov rcx, [rsp + 8]
+    mov [rcx + 16], rax
+    mov rax, [rsp + 24]
+    sub rax, [rsp + 16]
+    shr rax, 8
+    mov rcx, [rsp + 8]
+    mov rcx, [rcx + 24]
+    xor edx, edx
+.Lgc_chunk_reset_granule:
+    cmp rdx, rax
+    ja .Lgc_chunk_reset_madvise
+    mov qword ptr [rcx + rdx * 8], 0
+    inc rdx
+    jmp .Lgc_chunk_reset_granule
+.Lgc_chunk_reset_madvise:
+    mov rcx, [rsp + 8]
+    mov rsi, [rcx + 8]
+    sub rsi, [rcx]
+    mov rdi, [rcx]
+    mov rdx, 4
+    mov rax, 28
+    syscall
+    jmp .Lgc_chunk_next
+.Lgc_chunk_munmap:
+    # wholly empty non-current chunk: unmap it and its
+    # granule table, shift the chunk array down.
+    mov rcx, [rsp + 8]
+    mov rsi, [rcx + 8]
+    sub rsi, [rcx]
+    mov [rsp + 96], rsi
+    mov rdi, [rcx]
+    mov rax, 11
+    syscall
+    mov rcx, [rsp + 8]
+    mov rdi, [rcx + 24]
+    mov rsi, [rsp + 96]
+    shr rsi, 5
+    mov rax, 11
+    syscall
+    mov rax, [rip + yev_gc_nchunks]
+    dec rax
+    mov [rip + yev_gc_nchunks], rax
+    mov rcx, [rsp]
+.Lgc_chunk_shift:
+    cmp rcx, [rip + yev_gc_nchunks]
+    jae .Lgc_chunk_loop
+    lea rdx, [rip + yev_gc_chunks]
+    mov rax, rcx
+    shl rax, 5
+    lea rsi, [rdx + rax]
+    lea rdi, [rsi + 32]
+    mov rax, [rdi]
+    mov [rsi], rax
+    mov rax, [rdi + 8]
+    mov [rsi + 8], rax
+    mov rax, [rdi + 16]
+    mov [rsi + 16], rax
+    mov rax, [rdi + 24]
+    mov [rsi + 24], rax
+    # cur_chunk pointer follows its entry when shifted
+    cmp [rip + yev_gc_cur_chunk], rdi
+    jne .Lgc_chunk_shift_next
+    mov [rip + yev_gc_cur_chunk], rsi
+.Lgc_chunk_shift_next:
+    inc rcx
+    jmp .Lgc_chunk_shift
+.Lgc_chunk_walk_init:
+    mov qword ptr [rsp + 40], 0
+    mov qword ptr [rsp + 48], 0
+    mov rax, [rsp + 16]
+    mov [rsp + 32], rax
+.Lgc_walk:
+    mov rax, [rsp + 32]
+    cmp rax, [rsp + 24]
+    jae .Lgc_walk_trailing
+    mov rcx, [rax]
+    mov rdx, rcx
+    and rdx, -16
+    lea rsi, [rax + rdx + 16]
+    mov [rsp + 96], rsi
+    test rcx, 1
+    jz .Lgc_walk_free
+    cmp qword ptr [rsp + 40], 0
+    je .Lgc_walk_live
+    mov rdi, [rsp + 40]
+    mov rsi, [rsp + 32]
+    mov rdx, [rsp + 80]
+    call yev_gc_flush_free
+    mov [rsp + 80], rax
+    mov qword ptr [rsp + 40], 0
+.Lgc_walk_live:
+    mov rax, [rsp + 32]
+    mov rcx, [rax]
+    and rcx, -16
+    mov [rax], rcx
+    add rcx, 16
+    add [rsp + 72], rcx
+    mov rcx, [rsp + 80]
+    mov [rax + 8], rcx
+    mov [rsp + 80], rax
+    jmp .Lgc_walk_next
+.Lgc_walk_free:
+    cmp qword ptr [rsp + 40], 0
+    jne .Lgc_walk_merge
+    mov rax, [rsp + 32]
+    mov [rsp + 40], rax
+    jmp .Lgc_walk_next
+.Lgc_walk_merge:
+    mov qword ptr [rsp + 48], 1
+.Lgc_walk_next:
+    mov rax, [rsp + 96]
+    mov [rsp + 32], rax
+    jmp .Lgc_walk
+.Lgc_walk_trailing:
+    cmp qword ptr [rsp + 40], 0
+    je .Lgc_chunk_granule
+    cmp qword ptr [rsp + 64], 0
+    je .Lgc_trailing_flush
+    mov rax, [rsp + 24]
+    cmp rax, [rip + yev_heap_cur]
+    jne .Lgc_trailing_flush
+    # trailing free run in the current chunk returns to
+    # the bump pointer; release its pages when large
+    mov rax, [rsp + 40]
+    mov [rip + yev_heap_cur], rax
+    mov rcx, [rsp + 8]
+    mov [rcx + 16], rax
+    mov qword ptr [rsp + 48], 1
+    mov rax, [rsp + 24]
+    sub rax, [rsp + 40]
+    cmp rax, 1048576
+    jb .Lgc_chunk_granule
+    mov rax, [rsp + 40]
+    add rax, 24
+    add rax, 4095
+    and rax, -4096
+    mov rcx, [rsp + 24]
+    and rcx, -4096
+    sub rcx, rax
+    cmp rcx, 65536
+    jb .Lgc_chunk_granule
+    mov rdi, rax
+    mov rsi, rcx
+    mov rdx, 4
+    mov rax, 28
+    syscall
+    jmp .Lgc_chunk_granule
+.Lgc_trailing_flush:
+    mov rdi, [rsp + 40]
+    mov rsi, [rsp + 24]
+    mov rdx, [rsp + 80]
+    call yev_gc_flush_free
+    mov [rsp + 80], rax
+.Lgc_chunk_granule:
+    cmp qword ptr [rsp + 48], 0
+    je .Lgc_chunk_next
+    # coalescing/trimming moved headers: rebuild this
+    # chunk's granule table from the surviving blocks.
+    # Zero up to the pre-trim used end ([rsp + 24]) so
+    # stale entries in a trimmed trailing region cannot
+    # send a later mark walk into payload bytes.
+    mov rax, [rsp + 24]
+    sub rax, [rsp + 16]
+    shr rax, 8
+    mov rcx, [rsp + 8]
+    mov rcx, [rcx + 24]
+    xor edx, edx
+.Lgc_granule_zero:
+    cmp rdx, rax
+    ja .Lgc_granule_walk_init
+    mov qword ptr [rcx + rdx * 8], 0
+    inc rdx
+    jmp .Lgc_granule_zero
+.Lgc_granule_walk_init:
+    mov rax, [rsp + 16]
+    mov [rsp + 32], rax
+.Lgc_granule_walk:
+    mov rcx, [rsp + 8]
+    mov rax, [rsp + 32]
+    cmp rax, [rcx + 16]
+    jae .Lgc_chunk_next
+    mov rdx, [rax]
+    and rdx, -16
+    lea rsi, [rax + rdx + 16]
+    mov [rsp + 96], rsi
+    mov rcx, [rsp + 8]
+    mov r10, [rcx + 24]
+    mov rdx, rax
+    sub rdx, [rsp + 16]
+    shr rdx, 8
+    lea r11, [rax + 14]
+    mov rax, [rsp + 96]
+    add r11, rax
+    sub r11, [rsp + 32]
+    sub r11, [rsp + 16]
+    shr r11, 8
+.Lgc_granule_set:
+    cmp rdx, r11
+    ja .Lgc_granule_next
+    cmp qword ptr [r10 + rdx * 8], 0
+    jne .Lgc_granule_set_next
+    mov rax, [rsp + 32]
+    mov [r10 + rdx * 8], rax
+.Lgc_granule_set_next:
+    inc rdx
+    jmp .Lgc_granule_set
+.Lgc_granule_next:
+    mov rax, [rsp + 96]
+    mov [rsp + 32], rax
+    jmp .Lgc_granule_walk
+.Lgc_chunk_next:
+    inc qword ptr [rsp]
+    jmp .Lgc_chunk_loop
+.Lgc_sweep_done:
+    mov rax, [rsp + 80]
+    mov [rip + yev_heap_all], rax
+    mov rax, [rsp + 72]
+    mov [rip + yev_gc_live], rax
     mov qword ptr [rip + yev_gc_since], 0
+    call yev_gc_resume_world
+    add rsp, 104
     pop rbp
     pop r15
     pop r14
@@ -478,9 +1339,25 @@ yev_gc_collect:
     pop rbx
 .Lgc_ret0:
     ret
+.Lgc_skip:
+    # Skipped (thread registering, no entry stack, or
+    # handshake abort): retry after half the churn window
+    # instead of on every allocation miss.
+    mov rax, [rip + yev_gc_since]
+    shr rax, 1
+    mov [rip + yev_gc_since], rax
+    add rsp, 104
+    pop rbp
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
 .Lgc_no_stack:
     # No mark stack: never collect again (safe fallback).
     mov qword ptr [rip + yev_gc_disabled], 1
+    add rsp, 104
     pop rbp
     pop r15
     pop r14
@@ -491,10 +1368,9 @@ yev_gc_collect:
 yev_gc_collect_end:
 
 # alloc_zero core: rdi = size -> rax = zeroed payload.
-# Every register is saved on entry so the stack root scan
-# sees any pointer a caller held only in a register.
-    .globl yev_rt_alloc_zero
-yev_rt_alloc_zero:
+# Caller holds the allocator lock and has saved every
+# register on the stack for the root scan.
+yev_gc_alloc_core:
     push rbx
     push r12
     push r13
@@ -518,6 +1394,22 @@ yev_rt_alloc_zero:
     mov rbx, 16
 .Laz_size_ok:
     xor r15d, r15d
+    # Churn-triggered collection even when a bin hit
+    # would satisfy this allocation: splitting a large
+    # coalesced run must not starve the collector.
+    mov rax, [rip + yev_gc_disabled]
+    test rax, rax
+    jnz .Laz_search_bins
+    mov rax, [rip + yev_gc_live]
+    shr rax, 1
+    add rax, 16777216
+    mov rcx, [rip + yev_gc_since]
+    cmp rcx, rax
+    jbe .Laz_search_bins
+    mov r15, 1
+    push rbx
+    call yev_gc_collect
+    pop rbx
 .Laz_search_bins:
     mov rdi, rbx
     call yev_gc_bin_index
@@ -529,7 +1421,7 @@ yev_rt_alloc_zero:
 .Laz_bin_range_ok:
 .Laz_bin_loop:
     cmp r12, r14
-    jae .Laz_miss
+    jae .Laz_search_large
     lea r13, [rip + yev_gc_bins]
     lea r13, [r13 + r12 * 8]
     mov rcx, [r13]
@@ -575,6 +1467,47 @@ yev_rt_alloc_zero:
 .Laz_use_whole:
     mov [r14], rax
 .Laz_zero:
+    # Point granule entries that start inside this
+    # block straight at its header. Without this, a
+    # mark walk for a block split from a coalesced run
+    # traverses every earlier split (the gen-1 compile
+    # was quadratic). Entries for the partial first
+    # granule keep the earliest touching header.
+    push rax
+    xor r8d, r8d
+    mov r9, [rip + yev_gc_nchunks]
+    lea r10, [rip + yev_gc_chunks]
+.Laz_gran_chunk:
+    cmp r8, r9
+    jae .Laz_gran_done
+    mov rax, r8
+    shl rax, 5
+    lea r11, [r10 + rax]
+    cmp r14, [r11]
+    jb .Laz_gran_next
+    cmp r14, [r11 + 16]
+    jae .Laz_gran_next
+    mov rcx, r14
+    sub rcx, [r11]
+    add rcx, 255
+    shr rcx, 8
+    mov rdx, [rsp]
+    lea rdx, [r14 + rdx + 16]
+    sub rdx, [r11]
+    add rdx, 255
+    shr rdx, 8
+    mov rsi, [r11 + 24]
+.Laz_gran_set:
+    cmp rcx, rdx
+    jae .Laz_gran_done
+    mov [rsi + rcx * 8], r14
+    inc rcx
+    jmp .Laz_gran_set
+.Laz_gran_next:
+    inc r8
+    jmp .Laz_gran_chunk
+.Laz_gran_done:
+    pop rax
     lea rcx, [r14 + 16]
     xor edx, edx
 .Laz_zero_loop:
@@ -589,6 +1522,31 @@ yev_rt_alloc_zero:
     mov [rip + yev_gc_since], rax
     lea rax, [r14 + 16]
     jmp .Laz_ret
+    # Coalesced free runs sit in large bins; a small
+    # allocation must be able to split one instead of
+    # bump-allocating past it (batch 9: without this the
+    # gen-1 compile grew past 4 GiB).
+.Laz_search_large:
+    cmp r12, 128
+    jae .Laz_miss
+    lea r13, [rip + yev_gc_bins]
+    lea r13, [r13 + r12 * 8]
+    mov rcx, [r13]
+    mov r10, 128
+.Laz_large_loop:
+    test rcx, rcx
+    jz .Laz_large_next
+    mov rax, [rcx]
+    and rax, -16
+    cmp rax, rbx
+    jae .Laz_found
+    lea r13, [rcx + 16]
+    mov rcx, [r13]
+    dec r10
+    jnz .Laz_large_loop
+.Laz_large_next:
+    inc r12
+    jmp .Laz_search_large
 .Laz_miss:
     test r15, r15
     jnz .Laz_bump
@@ -596,9 +1554,6 @@ yev_rt_alloc_zero:
     mov rax, [rip + yev_gc_disabled]
     test rax, rax
     jnz .Laz_bump
-    mov rax, [rip + yev_stack_base]
-    test rax, rax
-    jz .Laz_bump
     # collect only after enough churn since the last one
     mov rax, [rip + yev_gc_live]
     shr rax, 1
@@ -651,9 +1606,6 @@ yev_rt_alloc_zero:
     mov rax, [rip + yev_gc_disabled]
     test rax, rax
     jnz .Laz_new_chunk
-    mov rax, [rip + yev_stack_base]
-    test rax, rax
-    jz .Laz_new_chunk
     call yev_gc_collect
     jmp .Laz_search_bins
 .Laz_new_chunk:
@@ -740,9 +1692,10 @@ yev_rt_alloc_zero:
     pop rbx
     ret
 
-# free: rdi = payload pointer from the allocator.
+# free core: rdi = payload pointer from the allocator.
 # Double free is ignored; the block returns to its bin.
-yev_rt_free:
+# Caller holds the allocator lock.
+yev_gc_free_core:
     test rdi, rdi
     jz .Lf_done
     push rbx
@@ -758,6 +1711,162 @@ yev_rt_free:
     pop rbx
 .Lf_done:
     ret
+
+# ---- public allocator entry points ----
+# Every register is saved on entry so the GC stack root
+# scan sees any pointer a caller held only in a register.
+    .globl yev_rt_alloc_zero
+yev_rt_alloc_zero:
+    push rbx
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    push rbp
+    mov rbx, rdi
+    call yev_gc_lock
+    mov rdi, rbx
+    call yev_gc_alloc_core
+    mov rbx, rax
+    call yev_gc_unlock
+    mov rax, rbx
+    pop rbp
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    add rsp, 8
+    pop rbx
+    ret
+
+    .globl yev_rt_free
+yev_rt_free:
+    push rbx
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    push rbp
+    mov rbx, rdi
+    call yev_gc_lock
+    mov rdi, rbx
+    call yev_gc_free_core
+    call yev_gc_unlock
+    pop rbp
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    pop rbx
+    ret
+
+# realloc: rdi = old payload or 0, rsi = new size.
+# Allocates zeroed, copies the smaller payload, frees old.
+    .globl yev_rt_realloc
+yev_rt_realloc:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12, rsi
+    mov rdi, rsi
+    call yev_rt_alloc_zero
+    mov r13, rax
+    test rbx, rbx
+    jz .Lre_done
+    mov rax, [rbx - 16]
+    and rax, -16
+    cmp rax, r12
+    jbe .Lre_copy_init
+    mov rax, r12
+.Lre_copy_init:
+    xor ecx, ecx
+.Lre_copy:
+    cmp rcx, rax
+    jae .Lre_free
+    mov dl, [rbx + rcx]
+    mov [r13 + rcx], dl
+    inc rcx
+    jmp .Lre_copy
+.Lre_free:
+    mov rdi, rbx
+    call yev_rt_free
+.Lre_done:
+    mov rax, r13
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+    .section .bss
+    .align 8
+# Allocator internals are excluded from the GC root scan
+# (they hold free-list/chunk/thread-slot pointers, not
+# user roots; slot roots are scanned explicitly).
+yev_gc_internal_start:
+yev_heap_cur:  .zero 8
+yev_heap_end:  .zero 8
+yev_heap_all:  .zero 8
+yev_gc_cur_chunk: .zero 8
+yev_gc_nchunks: .zero 8
+yev_gc_since:  .zero 8
+yev_gc_live:   .zero 8
+yev_gc_disabled: .zero 8
+    .globl yev_stack_base
+yev_stack_base: .zero 8
+yev_gc_heap_lo: .zero 8
+yev_gc_heap_hi: .zero 8
+yev_gc_mark_stack: .zero 8
+yev_gc_mark_cap: .zero 8
+yev_gc_mark_len: .zero 8
+yev_gc_overflow: .zero 8
+yev_gc_mutex:  .zero 8
+yev_gc_starting: .zero 8
+yev_gc_collecting: .zero 8
+yev_gc_collect_gen: .zero 8
+yev_gc_collector_tid: .zero 8
+yev_gc_pid:    .zero 8
+yev_gc_handler_ok: .zero 8
+yev_gc_bins:   .zero 1024
+yev_gc_chunks: .zero 2048
+yev_gc_threads: .zero 40960
+yev_gc_internal_end:
+    .text
 
 # ---- string_from: rdi=bytes, rsi=len -> rax=String* ----
     .globl yev_rt_string_from
@@ -1202,30 +2311,6 @@ yev_rt_drop_box:
 .Lmsg_div_zero:     .asciz "division by zero"
 .Lmsg_shift:        .asciz "shift amount out of range"
 .Lmsg_conversion:   .asciz "conversion overflow"
-
-    .section .bss
-# Allocator internals are excluded from the GC root scan
-# (they hold free-list/chunk pointers, not user roots).
-yev_gc_internal_start:
-yev_heap_cur:  .zero 8
-yev_heap_end:  .zero 8
-yev_heap_all:  .zero 8
-yev_gc_cur_chunk: .zero 8
-yev_gc_nchunks: .zero 8
-yev_gc_since:  .zero 8
-yev_gc_live:   .zero 8
-yev_gc_disabled: .zero 8
-    .globl yev_stack_base
-yev_stack_base: .zero 8
-yev_gc_heap_lo: .zero 8
-yev_gc_heap_hi: .zero 8
-yev_gc_mark_stack: .zero 8
-yev_gc_mark_cap: .zero 8
-yev_gc_mark_len: .zero 8
-yev_gc_overflow: .zero 8
-yev_gc_bins:   .zero 1024
-yev_gc_chunks: .zero 2048
-yev_gc_internal_end:
 
 # ---- M5 additions: files, args, exit, string byte/slice, eprint ----
     .text
@@ -2827,7 +3912,7 @@ yev_rt_spawn_float:
     push r12
     push r13
     push r14
-    mov qword ptr [rip + yev_gc_disabled], 1
+    call yev_gc_spawn_begin
     mov rbx, rdi
     mov edi, 32
     call yev_rt_alloc_zero
@@ -2866,6 +3951,7 @@ yev_rt_spawn_float:
     pop rbx
     ret
 .Lw6_spawn_fail:
+    call yev_gc_spawn_abort
     xor eax, eax
     pop r14
     pop r13
@@ -2875,6 +3961,9 @@ yev_rt_spawn_float:
 .Lw6_child:
     mov rbx, [rsp - 8]
     mov r12, [rsp - 16]
+    mov rdi, rsp
+    mov rsi, r12
+    call yev_gc_thread_register
     mov rax, [rbx]
     mov rdi, rbx
     call rax
@@ -2883,6 +3972,7 @@ yev_rt_spawn_float:
     movq rax, xmm0
 .Lw6_child_int:
     mov [r12 + 8], rax
+    call yev_gc_thread_exit
     mov qword ptr [r12], 1
     mov rax, 202
     mov rdi, r12
@@ -2916,6 +4006,10 @@ yev_rt_join:
     jmp .Lw6_join_wait
 .Lw6_join_done:
     mov rax, [rbx + 8]
+    push rax
+    mov rdi, rbx
+    call yev_gc_thread_clear
+    pop rax
     pop rbx
     ret
 .Lw6_join_zero:

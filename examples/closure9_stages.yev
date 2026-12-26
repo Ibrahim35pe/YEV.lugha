@@ -1,0 +1,72 @@
+// Outside-developer trial for closure batch 9 (earliest
+// stages): UPS + GeoJSON altitude + WKT EMPTY (stage 4
+// geo), async generators (stage 2), ECS (stage 4 game).
+// WebSocket serving and MQTT broker persistence/bounds are
+// exercised over real sockets in
+// scripts/check_closure9_stages.py.
+import "../std/geo.yev";
+import "../std/generator.yev";
+import "../std/game.yev";
+
+fn double_it(x: Int) -> Int {
+    return x * 2;
+}
+fn is_even(x: &Int) -> Bool {
+    return x % 2 == 0;
+}
+
+fn main() -> Int {
+    let pole = geo_ups_from_point(&geo_point(85.0, -30.0));
+    println("ups85 " + to_string(toInt(pole.easting_m))
+        + " " + to_string(toInt(pole.northing_m)));
+    let back = geo_point_from_ups(true, pole.easting_m,
+                                  pole.northing_m);
+    println("ups-back " + geo_format_coord(back.lat)
+        + " " + geo_format_coord(back.lon));
+    let geojson_text = "{\"type\":\"LineString\","
+        + "\"coordinates\":[[31.2357,30.0444,23.0],"
+        + "[31.3,30.1]]}";
+    let parsed = geo_geojson_parse_alt(&geojson_text);
+    println("alt ok " + to_string(parsed.geometry.ok)
+        + " first " + geo_format_coord(parsed.altitudes_m[0])
+        + " second-nan "
+        + to_string(parsed.altitudes_m[1]
+            != parsed.altitudes_m[1]));
+    let empty = geo_wkt_parse_empty(&"POINT EMPTY");
+    println("wkt-empty " + to_string(empty.ok)
+        + " " + empty.kind
+        + " " + to_string(empty.points.len())
+        + " " + geo_wkt_empty(&empty.kind));
+
+    let token = cancel_token();
+    let values = gen_async_collect(gen_async_take(
+        gen_async_map(gen_async_filter(
+            gen_async_range(0, 20, 1, 0, 4, token),
+            is_even, 4, token), double_it, 4, token),
+        3, 4, token));
+    var line = "async";
+    var i = 0;
+    while i < values.len() {
+        line = line + " " + to_string(values[i]);
+        i = i + 1;
+    }
+    println(line);
+
+    var world = game_ecs_world_new();
+    var positions = game_ecs_store_new::<Int>();
+    var health = game_ecs_store_new::<Int>();
+    let a = game_ecs_spawn(&mut world);
+    let b = game_ecs_spawn(&mut world);
+    game_ecs_set(&mut positions, a, 10);
+    game_ecs_set(&mut positions, b, 20);
+    game_ecs_set(&mut health, b, 7);
+    println("ecs join "
+        + to_string(game_ecs_join(&positions, &health).len())
+        + " count " + to_string(game_ecs_count(&world)));
+    game_ecs_despawn(&mut world, a);
+    let c = game_ecs_spawn(&mut world);
+    println("ecs stale " + to_string(game_ecs_alive(&world, a))
+        + " recycled-alive "
+        + to_string(game_ecs_alive(&world, c)));
+    return 0;
+}

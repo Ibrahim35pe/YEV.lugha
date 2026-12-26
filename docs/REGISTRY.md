@@ -381,3 +381,126 @@ blocklist/stage-3/stage-7 checks.
   limits, completed-install counts, external advisory
   sync. Spec chapter 15 remains partial overall;
   chapters 0/31, counters unchanged by this batch.
+
+## Update — accounts, transparency, per-IP limits, compression, keep-alive (closure batch 9, 2026-12-26)
+
+Superseding the matching remainders above. Verified end
+to end by `scripts/check_closure9_registry.py` (real TLS
+peers: curl on HTTP/2 and HTTP/1.1, Python ssl/http.client
+raw sockets, openssl verifying Ed25519 signatures, plus
+the yevc client and an outside consumer that adds, builds
+and runs a package). Every earlier registry feature is
+preserved on the same registry — publish/search (both
+routes), channels, advisories, SBOM, owners, yank/unyank,
+operator blocklist, hash-chained audit, concurrent
+serving and HTTP/2 were re-exercised beside the new
+routes. Work was additions-only in a worktree from
+`f900fce`, with a dated backup note outside the repo
+(`~/workspace/backups-2026-12-26-yev-closure9-registry-pre/`).
+
+- **Self-service accounts** (`/accounts/*`). Signup is an
+  operator opt-in (`YEV_REGISTRY_SIGNUP=1`): a registry
+  that never enables it keeps the previous posture
+  exactly (operator-issued tokens only), while existing
+  accounts can still log in if signup is later disabled.
+  `POST /accounts/signup` (username = package-name rules,
+  reserved names and impersonating an existing token or
+  package owner refused, password at least 12 characters),
+  `POST /accounts/verify`, `POST /accounts/login`,
+  `POST /accounts/password-reset[/confirm]`,
+  `GET /accounts/me`, `GET|POST /accounts/tokens`,
+  `POST /accounts/tokens/revoke`, `POST /accounts/password`,
+  and TOTP `POST /accounts/totp/enroll|confirm|disable`
+  (RFC 6238, HMAC-SHA-256, replay-protected). Passwords
+  are PBKDF2-HMAC-SHA256 (120k iterations, per-account
+  salt, count stored per account); verification/reset
+  tokens are single-use, expiring, stored only as hashes,
+  and never returned over HTTP — they are appended to a
+  private mail spool (`.registry/mail-outbox.jsonl`, mode
+  0600) for the operator's mailer to drain; the registry
+  itself sends no mail, so a hosted deployment must wire
+  a mail provider to that spool. Login failures are
+  generic, unknown users cost the same PBKDF2 work, and
+  repeated failures lock the account (429 +
+  `Retry-After`). Successful verify/login issues an
+  ordinary registry bearer token (only its hash stored,
+  now with a label), so account users publish under the
+  same ownership/signature rules as operator tokens.
+  Password reset/change revokes all outstanding tokens.
+  Account events are audited; passwords and tokens never
+  are. CLI: `yevc registry account signup|verify|login|
+  password-reset` (secrets via environment only).
+  OAuth/trusted publishing against an external identity
+  provider is not implemented.
+- **Transparency witnessing** (`/transparency/*`). A
+  Merkle tree (RFC 6962 style leaf/node domain
+  separation) over the audit entry hashes:
+  `GET /transparency/checkpoint` serves entries/head/
+  root/timestamp, signed with Ed25519 when a checkpoint
+  key exists (`yevc registry witness-init <dir>` creates
+  `.registry/checkpoint.key`, refusing overwrite, or
+  `YEV_REGISTRY_CHECKPOINT_KEY_FILE` points at a keygen
+  seed; without a key the checkpoint is served explicitly
+  `signed:false`). The canonical signed message is public
+  (`yev-registry-checkpoint v1` + entries/head/root/ts).
+  `GET /transparency/proof/{seq}` serves inclusion proofs
+  that fold to the root, `GET /transparency/log` pages
+  the entry hashes, and `POST /transparency/witness`
+  accepts an independent witness's Ed25519 cosignature
+  only when its entries/head/root exactly match the
+  recomputed prefix tree — a forked or future head is
+  refused 422. Cosignatures live in
+  `.registry/witnesses.json` and are shown on the
+  checkpoint; they are deliberately not audit-appended
+  (that would move the head being witnessed).
+  `yevc registry checkpoint <dir|https://…>` prints a
+  checkpoint; `yevc registry witness <https://…> --key
+  <witness.yevkey>` verifies the registry signature
+  before cosigning. Running independent witnesses and
+  comparing checkpoints over time is operations, external
+  to this code.
+- **Per-IP rate limits.**
+  `YEV_REGISTRY_RATE_LIMIT_PER_IP_PER_MIN` caps requests
+  per rolling minute per client IP across all routes;
+  account routes default to 30/min/IP even when it is
+  unset (`0` disables). The client IP is the transport
+  peer injected by the TLS helper (`x-yev-internal-peer`,
+  client copies stripped on both transports);
+  `X-Forwarded-For` is trusted only with
+  `YEV_REGISTRY_TRUST_PROXY=1`. Buckets persist in
+  `.registry/rate-ip.json` keyed by a hash of the IP (the
+  state file is not a visitor log), bounded and pruned.
+  It composes with the existing global and per-credential
+  limits; every 429 now carries `Retry-After`.
+- **Compression and chunked bodies.** Responses are
+  gzip/deflate content-coded when the client accepts it
+  (`Accept-Encoding`, `q=0` honoured), the body is at
+  least 256 bytes and coding actually shrinks it, with
+  `Vary: Accept-Encoding` and HEAD declaring the coded
+  length. Request bodies may arrive
+  `Content-Encoding: gzip|deflate` (decoded before
+  routing, decompressed size capped at the same 16 MiB;
+  unsupported coding 415, malformed 400, over-cap 413)
+  and/or `Transfer-Encoding: chunked` (extensions and
+  trailers accepted, decoded and re-framed);
+  Transfer-Encoding together with Content-Length is
+  refused 400, a non-chunked final transfer coding 501.
+  The DEFLATE/gzip/zlib codec is implemented in the host
+  (no external crates) and the yevc client both offers
+  and decodes gzip/deflate.
+- **HTTP/1.1 keep-alive.** The dynamic server keeps
+  HTTP/1.1 connections open (HTTP/1.0 only on request,
+  `Connection: close` always honoured), reads pipelined
+  requests from a persistent buffer, answers
+  `Expect: 100-continue`, caps a connection at 100
+  requests, and states the real disposition in every
+  response's `Connection` header. The static file server
+  remains one request per connection.
+
+Still not claimed: a hosted public instance (host,
+domain, public CA, uptime, backups and abuse handling
+are deployment, external), mail delivery wiring,
+independent witness operation, OAuth/trusted publishing,
+a web UI, completed-install counts, external advisory
+sync. Spec chapter 15 remains partial overall; chapters
+0/31, counters unchanged by this batch.
