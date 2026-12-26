@@ -582,7 +582,10 @@ fn geo_bbox_of(points: &List<GeoPoint>) -> GeoBBox {
 // forms (geohash, DMS), and the turf.js-style great-circle and
 // polygon operations. Vincenty iteration does not converge for
 // near-antipodal points; that is reported via `converged`, never
-// hidden behind a plausible-looking number.
+// hidden behind a plausible-looking number. Closure batch 10 adds
+// geo_karney_inverse / geo_karney_direct below: Karney's
+// auxiliary-sphere formulation, which converges for antipodal
+// points too.
 
 const GEO_WGS84_A_M: Float = 6378137.0;
 const GEO_WGS84_F: Float = 0.0033528106647474805;
@@ -863,6 +866,462 @@ fn geo_geodesic_direct(from: &GeoPoint, bearing_deg: Float,
         lat: dest.lat, lon: dest.lon,
         final_bearing_deg: geo_bearing_normalize(
             geo_rad_to_deg(alpha2)),
+        converged: true
+    };
+}
+
+// ---- Karney geodesic (closure batch 10) ----
+//
+// Karney's auxiliary-sphere formulation (C. F. F. Karney,
+// "Algorithms for geodesics", J. Geodesy 87, 2013): with
+// reduced latitude beta (tan beta = (1-f) tan phi), azimuth
+// alpha and Clairaut constant sin(alpha0) = sin(alpha) cos(beta),
+// a geodesic is parametrized by arc sigma on the auxiliary
+// sphere, sin(beta) = cos(alpha0) sin(sigma). Distance and
+// longitude are the integrals
+//   s = b * integral sqrt(1 + k^2 sin^2 sigma) d sigma,
+//   lambda12 = omega12 - f sin(alpha0) * integral g(sigma) d sigma,
+//   g(sigma) = (1 - (1-f) sqrt(1 + k^2 sin^2 sigma))
+//              / (f (1 - cos^2(alpha0) sin^2 sigma)),
+//   k^2 = e'^2 cos^2(alpha0), e'^2 = f (2-f) / (1-f)^2,
+// where omega is longitude on the auxiliary sphere. g stays
+// bounded at pole crossings (sigma = pi/2 + k pi), which is
+// why this formulation handles antipodal geodesics that
+// Vincenty cannot. GeographicLib evaluates these integrals
+// with series in f; here they are evaluated directly by
+// 10-point Gauss-Legendre quadrature on panels of at most
+// 0.25 rad (the integrands are analytic and periodic, so this
+// is at float precision), the direct problem Newton-solves
+// sigma12 from the distance integral, and the inverse problem
+// is a two-variable Newton shooting on (alpha1, sigma12)
+// against (beta2, lambda12), trying extra starting azimuths
+// near the antipode and keeping the shortest solution.
+// converged is true only when the residuals are below
+// 2e-13 rad; otherwise the numeric fields are NaN.
+
+fn geo_karney_gl(i: Int) -> (Float, Float) {
+    if i == 0 {
+        return (0.0 - 0.9739065285171717, 0.06667134430868807);
+    }
+    if i == 1 {
+        return (0.0 - 0.8650633666889845, 0.14945134915058036);
+    }
+    if i == 2 {
+        return (0.0 - 0.6794095682990244, 0.219086362515982);
+    }
+    if i == 3 {
+        return (0.0 - 0.4333953941292472, 0.2692667193099965);
+    }
+    if i == 4 {
+        return (0.0 - 0.14887433898163122, 0.295524224714753);
+    }
+    if i == 5 {
+        return (0.14887433898163122, 0.295524224714753);
+    }
+    if i == 6 {
+        return (0.4333953941292472, 0.2692667193099965);
+    }
+    if i == 7 {
+        return (0.6794095682990244, 0.219086362515982);
+    }
+    if i == 8 {
+        return (0.8650633666889845, 0.14945134915058036);
+    }
+    return (0.9739065285171717, 0.06667134430868807);
+}
+fn geo_karney_integrand(kind: Int, sigma: Float, k2: Float,
+                        cos_alpha0: Float) -> Float {
+    let sin_sigma = geo_sin(sigma);
+    let root = geo_sqrt(1.0 + k2 * sin_sigma * sin_sigma);
+    if kind == 0 {
+        return root;
+    }
+    let f = GEO_WGS84_F;
+    // Algebraically identical to the g(sigma) in the header
+    // (multiply numerator and denominator by the conjugate;
+    // the (1 - cos^2(alpha0) sin^2 sigma) factors cancel),
+    // but numerically stable at pole crossings, where the
+    // original form is 0/0 for a meridian geodesic.
+    return (2.0 - f) / (1.0 + (1.0 - f) * root);
+}
+fn geo_karney_quad(kind: Int, from: Float, to: Float,
+                   k2: Float, cos_alpha0: Float) -> Float {
+    if from == to {
+        return 0.0;
+    }
+    var panels = toInt(geo_abs(to - from) / 0.25) + 1;
+    if panels < 1 {
+        panels = 1;
+    }
+    var total: Float = 0.0;
+    var panel = 0;
+    while panel < panels {
+        let a = from + (to - from) * toFloat(panel)
+            / toFloat(panels);
+        let b = from + (to - from) * toFloat(panel + 1)
+            / toFloat(panels);
+        let mid = (a + b) / 2.0;
+        let half = (b - a) / 2.0;
+        var sum: Float = 0.0;
+        var i = 0;
+        while i < 10 {
+            let node = geo_karney_gl(i);
+            sum = sum + node.1 * geo_karney_integrand(
+                kind, mid + half * node.0, k2, cos_alpha0);
+            i = i + 1;
+        }
+        total = total + half * sum;
+        panel = panel + 1;
+    }
+    return total;
+}
+fn geo_wrap_pi(x: Float) -> Float {
+    var v = x;
+    while v > GEO_PI {
+        v = v - 2.0 * GEO_PI;
+    }
+    while v <= 0.0 - GEO_PI {
+        v = v + 2.0 * GEO_PI;
+    }
+    return v;
+}
+fn geo_floor_float(x: Float) -> Float {
+    var v = toFloat(toInt(x));
+    if v > x {
+        v = v - 1.0;
+    }
+    return v;
+}
+// Auxiliary-sphere longitude difference omega2 - omega1,
+// unwrapped across pole crossings sigma = pi/2 + k pi.
+fn geo_karney_omega12(sin_alpha0: Float, sigma1: Float,
+                      sigma2: Float) -> Float {
+    var total: Float = 0.0;
+    var current = sigma1;
+    var done = false;
+    while !done {
+        var next = sigma2;
+        if sigma2 > current {
+            let k = geo_floor_float(
+                (current - GEO_PI / 2.0) / GEO_PI) + 1.0;
+            let crossing = GEO_PI / 2.0 + k * GEO_PI;
+            if crossing < sigma2 {
+                next = crossing;
+            }
+        } else if sigma2 < current {
+            let k = geo_floor_float(
+                (current - GEO_PI / 2.0) / GEO_PI);
+            var crossing = GEO_PI / 2.0 + k * GEO_PI;
+            if crossing >= current {
+                crossing = crossing - GEO_PI;
+            }
+            if crossing > sigma2 {
+                next = crossing;
+            }
+        }
+        let omega_from = geo_atan2(
+            sin_alpha0 * geo_sin(current), geo_cos(current));
+        let omega_to = geo_atan2(
+            sin_alpha0 * geo_sin(next), geo_cos(next));
+        total = total + geo_wrap_pi(omega_to - omega_from);
+        current = next;
+        if current == sigma2 {
+            done = true;
+        }
+    }
+    return total;
+}
+struct GeoKarneyEval {
+    distance_m: Float,
+    beta2: Float,
+    lambda12: Float,
+    alpha2: Float
+}
+// Evaluate the geodesic from latitude lat1 (radians) with
+// initial azimuth alpha1 (radians) over auxiliary arc
+// sigma12. Pole starts need a longitude correction (the
+// auxiliary longitude origin is undefined there): from the
+// north pole the destination meridian is lon1 + pi - alpha1,
+// from the south pole lon1 + alpha1; the correction is
+// applied to lambda12 here.
+fn geo_karney_eval(lat1: Float, alpha1: Float,
+                   sigma12: Float) -> GeoKarneyEval {
+    let f = GEO_WGS84_F;
+    let semi_b = GEO_WGS84_A_M * (1.0 - f);
+    let beta1 = geo_atan2((1.0 - f) * geo_sin(lat1),
+        geo_cos(lat1));
+    let sin_alpha0 = geo_sin(alpha1) * geo_cos(beta1);
+    var cos_sq_alpha0 = 1.0 - sin_alpha0 * sin_alpha0;
+    if cos_sq_alpha0 < 0.0 {
+        cos_sq_alpha0 = 0.0;
+    }
+    let cos_alpha0 = geo_sqrt(cos_sq_alpha0);
+    let sigma1 = geo_atan2(geo_sin(beta1),
+        geo_cos(beta1) * geo_cos(alpha1));
+    let sigma2 = sigma1 + sigma12;
+    let ep2 = f * (2.0 - f) / ((1.0 - f) * (1.0 - f));
+    let k2 = ep2 * cos_sq_alpha0;
+    let distance = semi_b * geo_karney_quad(
+        0, sigma1, sigma2, k2, cos_alpha0);
+    var lambda12 = geo_karney_omega12(sin_alpha0, sigma1, sigma2)
+        - f * sin_alpha0 * geo_karney_quad(
+            1, sigma1, sigma2, k2, cos_alpha0);
+    if lat1 >= GEO_PI / 2.0 {
+        lambda12 = lambda12 - alpha1;
+    } else if lat1 <= 0.0 - GEO_PI / 2.0 {
+        lambda12 = lambda12 + alpha1;
+    }
+    var sin_beta2 = cos_alpha0 * geo_sin(sigma2);
+    if sin_beta2 > 1.0 {
+        sin_beta2 = 1.0;
+    }
+    if sin_beta2 < 0.0 - 1.0 {
+        sin_beta2 = 0.0 - 1.0;
+    }
+    let beta2 = geo_asin(sin_beta2);
+    let alpha2 = geo_atan2(sin_alpha0,
+        cos_alpha0 * geo_cos(sigma2));
+    return GeoKarneyEval {
+        distance_m: distance, beta2: beta2,
+        lambda12: lambda12, alpha2: alpha2
+    };
+}
+// Karney direct problem: point reached travelling
+// distance_m from `from` along the given initial bearing,
+// plus the final azimuth. Negative distances travel the
+// opposite way. NaN input gives converged=false.
+fn geo_karney_direct(from: &GeoPoint, bearing_deg: Float,
+                     distance_m: Float) -> GeoDirect {
+    let nan = 0.0 / 0.0;
+    if geo_is_nan(from.lat) || geo_is_nan(from.lon)
+        || geo_is_nan(bearing_deg) || geo_is_nan(distance_m) {
+        return GeoDirect {
+            lat: nan, lon: nan, final_bearing_deg: nan,
+            converged: false
+        };
+    }
+    let f = GEO_WGS84_F;
+    let semi_b = GEO_WGS84_A_M * (1.0 - f);
+    let lat1 = geo_deg_to_rad(geo_clamp_lat(from.lat));
+    let alpha1 = geo_deg_to_rad(bearing_deg);
+    let beta1 = geo_atan2((1.0 - f) * geo_sin(lat1),
+        geo_cos(lat1));
+    let sin_alpha0 = geo_sin(alpha1) * geo_cos(beta1);
+    var cos_sq_alpha0 = 1.0 - sin_alpha0 * sin_alpha0;
+    if cos_sq_alpha0 < 0.0 {
+        cos_sq_alpha0 = 0.0;
+    }
+    let cos_alpha0 = geo_sqrt(cos_sq_alpha0);
+    let sigma1 = geo_atan2(geo_sin(beta1),
+        geo_cos(beta1) * geo_cos(alpha1));
+    let ep2 = f * (2.0 - f) / ((1.0 - f) * (1.0 - f));
+    let k2 = ep2 * cos_sq_alpha0;
+    var sigma12 = distance_m / semi_b;
+    var converged = false;
+    var iter = 0;
+    while iter < 50 && !converged {
+        let current = semi_b * geo_karney_quad(
+            0, sigma1, sigma1 + sigma12, k2, cos_alpha0);
+        let sin_end = geo_sin(sigma1 + sigma12);
+        let deriv = semi_b * geo_sqrt(
+            1.0 + k2 * sin_end * sin_end);
+        let step = (distance_m - current) / deriv;
+        sigma12 = sigma12 + step;
+        if geo_abs(step) < 0.000000000000001 {
+            converged = true;
+        }
+        iter = iter + 1;
+    }
+    if !converged {
+        return GeoDirect {
+            lat: nan, lon: nan, final_bearing_deg: nan,
+            converged: false
+        };
+    }
+    let eval = geo_karney_eval(lat1, alpha1, sigma12);
+    let phi2 = geo_atan2(geo_sin(eval.beta2),
+        (1.0 - f) * geo_cos(eval.beta2));
+    let dest = geo_point(geo_rad_to_deg(phi2),
+        from.lon + geo_rad_to_deg(eval.lambda12));
+    return GeoDirect {
+        lat: dest.lat, lon: dest.lon,
+        final_bearing_deg: geo_bearing_normalize(
+            geo_rad_to_deg(eval.alpha2)),
+        converged: true
+    };
+}
+// One Newton shooting attempt for the inverse problem.
+// Returns (converged, distance_m, alpha1, alpha2).
+fn geo_karney_shoot(lat1: Float, beta2_target: Float,
+                    lambda12_target: Float, alpha1_start: Float,
+                    sigma12_start: Float)
+        -> (Bool, Float, Float, Float) {
+    var alpha1 = alpha1_start;
+    var sigma12 = sigma12_start;
+    if sigma12 == 0.0 {
+        sigma12 = 0.000001;
+    }
+    var iter = 0;
+    while iter < 40 {
+        let eval = geo_karney_eval(lat1, alpha1, sigma12);
+        let r_beta = eval.beta2 - beta2_target;
+        let r_lambda = geo_wrap_pi(
+            eval.lambda12 - lambda12_target);
+        if geo_abs(r_beta) < 0.0000000000002
+            && geo_abs(r_lambda) < 0.0000000000002 {
+            return (true, eval.distance_m, alpha1, eval.alpha2);
+        }
+        let h = 0.0000001;
+        let eval_a = geo_karney_eval(lat1, alpha1 + h, sigma12);
+        let eval_s = geo_karney_eval(lat1, alpha1, sigma12 + h);
+        let j11 = (eval_a.beta2 - eval.beta2) / h;
+        let j21 = geo_wrap_pi(eval_a.lambda12 - eval.lambda12) / h;
+        let j12 = (eval_s.beta2 - eval.beta2) / h;
+        let j22 = geo_wrap_pi(eval_s.lambda12 - eval.lambda12) / h;
+        let det = j11 * j22 - j12 * j21;
+        if det == 0.0 || geo_is_nan(det) {
+            return (false, 0.0, alpha1, 0.0);
+        }
+        var d_alpha = (0.0 - r_beta * j22 + r_lambda * j12) / det;
+        var d_sigma = (0.0 - j11 * r_lambda + j21 * r_beta) / det;
+        var scale: Float = 1.0;
+        if geo_abs(d_alpha) > 0.5 {
+            scale = 0.5 / geo_abs(d_alpha);
+        }
+        if geo_abs(d_sigma) * scale > 0.5 {
+            scale = 0.5 / geo_abs(d_sigma);
+        }
+        d_alpha = d_alpha * scale;
+        d_sigma = d_sigma * scale;
+        alpha1 = geo_wrap_pi(alpha1 + d_alpha);
+        sigma12 = sigma12 + d_sigma;
+        if sigma12 < 0.0 {
+            sigma12 = 0.0 - sigma12;
+            alpha1 = geo_wrap_pi(alpha1 + GEO_PI);
+        }
+        iter = iter + 1;
+    }
+    let eval = geo_karney_eval(lat1, alpha1, sigma12);
+    if geo_abs(eval.beta2 - beta2_target) < 0.0000000000002
+        && geo_abs(geo_wrap_pi(
+            eval.lambda12 - lambda12_target))
+            < 0.0000000000002 {
+        return (true, eval.distance_m, alpha1, eval.alpha2);
+    }
+    return (false, 0.0, alpha1, 0.0);
+}
+// Karney inverse problem: distance and initial/final
+// azimuths, including near-antipodal and antipodal points
+// where Vincenty does not converge. Coincident points give
+// distance 0 and bearings 0.
+fn geo_karney_inverse(a: &GeoPoint, b: &GeoPoint)
+        -> GeoGeodesic {
+    let nan = 0.0 / 0.0;
+    if geo_is_nan(a.lat) || geo_is_nan(a.lon)
+        || geo_is_nan(b.lat) || geo_is_nan(b.lon) {
+        return GeoGeodesic {
+            distance_m: nan, initial_bearing_deg: nan,
+            final_bearing_deg: nan, converged: false
+        };
+    }
+    let f = GEO_WGS84_F;
+    let lat1_deg = geo_clamp_lat(a.lat);
+    let lat2_deg = geo_clamp_lat(b.lat);
+    let lambda12 = geo_deg_to_rad(geo_lon_delta(a.lon, b.lon));
+    if (lat1_deg == lat2_deg && lambda12 == 0.0)
+        || (lat1_deg == 90.0 && lat2_deg == 90.0)
+        || (lat1_deg == 0.0 - 90.0 && lat2_deg == 0.0 - 90.0) {
+        return GeoGeodesic {
+            distance_m: 0.0, initial_bearing_deg: 0.0,
+            final_bearing_deg: 0.0, converged: true
+        };
+    }
+    let lat1 = geo_deg_to_rad(lat1_deg);
+    let lat2 = geo_deg_to_rad(lat2_deg);
+    let beta1 = geo_atan2((1.0 - f) * geo_sin(lat1),
+        geo_cos(lat1));
+    let beta2 = geo_atan2((1.0 - f) * geo_sin(lat2),
+        geo_cos(lat2));
+    // Pole starts: azimuth is fixed by the destination
+    // meridian (see geo_karney_eval), distance is the
+    // meridian arc.
+    if lat1_deg == 90.0 || lat1_deg == 0.0 - 90.0 {
+        var sigma12 = geo_abs(beta1 - beta2);
+        var alpha1: Float = 0.0;
+        if lat1_deg == 90.0 {
+            alpha1 = GEO_PI - lambda12;
+        } else {
+            alpha1 = lambda12;
+        }
+        let eval = geo_karney_eval(lat1, alpha1, sigma12);
+        return GeoGeodesic {
+            distance_m: eval.distance_m,
+            initial_bearing_deg: geo_bearing_normalize(
+                geo_rad_to_deg(alpha1)),
+            final_bearing_deg: geo_bearing_normalize(
+                geo_rad_to_deg(eval.alpha2)),
+            converged: true
+        };
+    }
+    // Spherical starting guess on the auxiliary sphere.
+    let y = geo_sin(lambda12) * geo_cos(beta2);
+    let x = geo_cos(beta1) * geo_sin(beta2)
+        - geo_sin(beta1) * geo_cos(beta2) * geo_cos(lambda12);
+    let alpha_guess = geo_atan2(y, x);
+    var cos_sigma = geo_sin(beta1) * geo_sin(beta2)
+        + geo_cos(beta1) * geo_cos(beta2) * geo_cos(lambda12);
+    if cos_sigma > 1.0 {
+        cos_sigma = 1.0;
+    }
+    if cos_sigma < 0.0 - 1.0 {
+        cos_sigma = 0.0 - 1.0;
+    }
+    let sigma_guess = geo_acos(cos_sigma);
+    var best_distance: Float = 0.0;
+    var best_alpha1: Float = 0.0;
+    var best_alpha2: Float = 0.0;
+    var found = false;
+    var attempt = 0;
+    // Near the antipode several geodesics can satisfy the
+    // endpoints; try meridian/equatorial starts too and keep
+    // the shortest. Elsewhere the spherical guess is enough,
+    // with the extra starts as fallback if it fails.
+    while attempt < 5 {
+        var start_alpha = alpha_guess;
+        if attempt == 1 {
+            start_alpha = 0.0;
+        } else if attempt == 2 {
+            start_alpha = GEO_PI;
+        } else if attempt == 3 {
+            start_alpha = GEO_PI / 2.0;
+        } else if attempt == 4 {
+            start_alpha = 0.0 - GEO_PI / 2.0;
+        }
+        if attempt == 0 || !found || sigma_guess > 2.8 {
+            let shot = geo_karney_shoot(
+                lat1, beta2, lambda12, start_alpha,
+                sigma_guess);
+            if shot.0 && (!found || shot.1 < best_distance) {
+                found = true;
+                best_distance = shot.1;
+                best_alpha1 = shot.2;
+                best_alpha2 = shot.3;
+            }
+        }
+        attempt = attempt + 1;
+    }
+    if !found {
+        return GeoGeodesic {
+            distance_m: nan, initial_bearing_deg: nan,
+            final_bearing_deg: nan, converged: false
+        };
+    }
+    return GeoGeodesic {
+        distance_m: best_distance,
+        initial_bearing_deg: geo_bearing_normalize(
+            geo_rad_to_deg(best_alpha1)),
+        final_bearing_deg: geo_bearing_normalize(
+            geo_rad_to_deg(best_alpha2)),
         converged: true
     };
 }
