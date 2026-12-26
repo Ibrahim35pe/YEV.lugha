@@ -574,6 +574,23 @@ fn main() -> Int {
     return 0;
 }
 """, ["stopped", "cancelled"]),
+    # Capacity 0 is a rendezvous mailbox since the yev.concurrent
+    # closure: tell/ask hand off directly to the actor thread.
+    ("actor_capacity_zero_rendezvous", """
+actor Counter {
+    count: Int,
+    fn inc(self: &mut Self) -> Unit { self.count += 1; }
+    fn get(self: &Self) -> Int { return self.count; }
+}
+fn main() -> Int {
+    let (counter, done) = Counter::spawn(0, 41);
+    counter.inc();
+    println(counter.get());
+    counter.stop();
+    println(done.join().count);
+    return 0;
+}
+""", ["42", "42"]),
 ]
 
 REJECT = [
@@ -729,16 +746,6 @@ fn main() -> Int {
     return 0;
 }
 """, "actor `Counter` stopped before answering `get`"),
-    ("actor_capacity_zero", """
-actor Counter {
-    count: Int,
-    fn get(self: &Self) -> Int { return self.count; }
-}
-fn main() -> Int {
-    let (counter, done) = Counter::spawn(0, 0);
-    return 0;
-}
-""", "capacity"),
 ]
 
 COMBINED = """

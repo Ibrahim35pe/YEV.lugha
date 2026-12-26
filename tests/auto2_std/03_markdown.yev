@@ -58,7 +58,7 @@ fn main() -> Int {
     check_str(&mut c, &"md autolink", html(&"<https://example.com>\n"), &"<p><a href=\"https://example.com\">https://example.com</a></p>\n");
     check_str(&mut c, &"md email autolink", html(&"<a@example.com>\n"), &"<p><a href=\"mailto:a@example.com\">a@example.com</a></p>\n");
     check_str(&mut c, &"md bare autolink", html(&"visit www.example.com/a.\n"), &"<p>visit <a href=\"http://www.example.com/a\">www.example.com/a</a>.</p>\n");
-    check_str(&mut c, &"md entity", html(&"&copy; &amp; &#35;\n"), &"<p>&copy; &amp; &#35;</p>\n");
+    check_str(&mut c, &"md entity", html(&"&copy; &amp; &#35;\n"), &"<p>© &amp; #</p>\n");
     check_str(&mut c, &"md bare ampersand", html(&"a & b\n"), &"<p>a &amp; b</p>\n");
     check_str(&mut c, &"md backslash escape", html(&"\\*not em\\*\n"), &"<p>*not em*</p>\n");
     check_str(&mut c, &"md raw inline html", html(&"a <b>bold</b> c\n"), &"<p>a <b>bold</b> c</p>\n");

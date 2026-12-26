@@ -84,7 +84,7 @@ fn main() -> Int {
     check_str(&mut c, &"tpl filters length join", render(&"{{ items | length }} {{ items | join(', ') }}", &ctx), &"3 a, b, c");
     check_str(&mut c, &"tpl filter default", render(&"{{ missing | default('anon') }} {{ '' | default('anon', true) }}", &ctx), &"anon anon");
     check_str(&mut c, &"tpl filters first last reverse", render(&"{{ items | first }} {{ items | last }} {{ items | reverse | join('') }}", &ctx), &"a c cba");
-    check_str(&mut c, &"tpl filter replace truncate", render(&"{{ 'hello world' | replace('world', 'there') }} {{ 'hello world' | truncate(8) }}", &ctx), &"hello there hello...");
+    check_str(&mut c, &"tpl filter replace truncate", render(&"{{ 'hello world' | replace('world', 'there') }} {{ 'hello world this is long' | truncate(8) }}", &ctx), &"hello there hello...");
     check_str(&mut c, &"tpl filter urlencode", render(&"{{ 'a b&c' | urlencode }}", &ctx), &"a%20b%26c");
     check_str(&mut c, &"tpl filter int float string", render(&"{{ '42' | int + 1 }} {{ price | string }} {{ 'x' | int(7) }}", &ctx), &"43 1.5 7");
     check_str(&mut c, &"tpl list and map literals", render(&"{{ [1, 2, 3] | length }} {{ {'a': 5}.a }}", &ctx), &"3 5");

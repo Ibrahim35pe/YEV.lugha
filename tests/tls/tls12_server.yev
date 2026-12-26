@@ -61,7 +61,8 @@ fn accepted_placeholder() -> TlsClient {
         peer_identity: "", session_ticket: [],
         session_secret: [], session_nonce: [],
         session_age_add: 0, session_lifetime: 0,
-        session_issued: 0, session_server_name: "", ems: false
+        session_issued: 0, session_server_name: "", ems: false,
+        session_id_bytes: []
     };
 }
 fn main() -> Int {

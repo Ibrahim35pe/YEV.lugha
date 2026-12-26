@@ -591,8 +591,22 @@ fn main() -> Int {
     return 0;
 }
 """, "7\n42\n"),
+    # Closure batch 7: generic classes/traits/methods are
+    # valid langtools now (docs/closure7-selfhost.md).
+    ("generic-method-in-impl", """
+struct Box<T> { value: T }
+impl Box { fn convert<U>(self: Self, x: U) -> U { return x; } }
+fn main() -> Int { return 0; }
+""", ""),
+    ("generic-class", """
+class Box<T> { pub value: T }
+fn main() -> Int { return 0; }
+""", ""),
+    ("generic-trait", """
+trait Show<T> { fn show(self: &Self) -> String; }
+fn main() -> Int { return 0; }
+""", ""),
 ]
-
 INVALID = [
     ("non-exhaustive-match", """
 enum Wrap<T> { Empty, Full(T) }
@@ -687,11 +701,6 @@ struct Box<T> { value: T }
 impl<T> Box<T> { fn get(self: Self) -> T { return self.value; } }
 fn main() -> Int { return 0; }
 """, None),
-    ("generic-method-in-impl", """
-struct Box<T> { value: T }
-impl Box { fn convert<U>(self: Self, x: U) -> U { return x; } }
-fn main() -> Int { return 0; }
-""", None),
     ("duplicate-declaration", """
 struct Box<T> { value: T }
 fn Box() -> Int { return 1; }
@@ -737,14 +746,6 @@ fn main() -> Int {
     println(show_it(&b));
     return 0;
 }
-""", None),
-    ("generic-class", """
-class Box<T> { pub value: T }
-fn main() -> Int { return 0; }
-""", None),
-    ("generic-trait", """
-trait Show<T> { fn show(self: &Self) -> String; }
-fn main() -> Int { return 0; }
 """, None),
     ("infinite-size-plain", """
 struct A { b: B }

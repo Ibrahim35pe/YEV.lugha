@@ -502,10 +502,10 @@ class B { }
 class C extends A, B { }
 fn main() -> Int { return 0; }
 """, "E002", "single"),
-    ("generic_class", """
-class Box<T> { pub x: Int = 1, }
-fn main() -> Int { return 0; }
-""", "E002", "generic"),
+    ("generic_class_bare", """
+class Box<T> { pub value: T, }
+fn main() -> Int { let b: Box = Box { value: 1 }; return 0; }
+""", "E102", "needs type arguments"),
     ("container_invariance", ANIMALS + """
 fn main() -> Int {
     let dogs: List<Dog> = [Dog::new("Rex")];
@@ -575,8 +575,8 @@ impl T for A {
 }
 fn main() -> Int { return 0; }
 """, "E002", "trait"),
-    ("derive_on_extended", """
-@derive(Debug)
+    ("derive_unknown_on_extended", """
+@derive(Frobnicate)
 class A extends B { pub x: Int = 1, }
 class B { pub y: Int = 2, }
 fn main() -> Int { return 0; }

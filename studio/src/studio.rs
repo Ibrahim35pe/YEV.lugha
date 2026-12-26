@@ -192,9 +192,7 @@ fn diagnostics_json(stdout: &str, stderr: &str) -> String {
             else {
                 continue;
             };
-            if let (Ok(line_no), Ok(col_no)) =
-                (line_no.parse::<usize>(), col_no.parse::<usize>())
-            {
+            if let (Ok(line_no), Ok(col_no)) = (line_no.parse::<usize>(), col_no.parse::<usize>()) {
                 if message.starts_with(" error") || message.starts_with(" warning") {
                     parsed = Some((line[..i].to_string(), line_no, col_no, message.trim()));
                     break;
@@ -389,11 +387,50 @@ impl Studio {
                     Ok(result_json("run", &run, file))
                 })
             }
+            ("POST", Some("design")) => self.design(request),
+            ("POST", Some("debug")) => self.debug(request),
+            ("POST", Some("profile")) => self.profile(request),
+            ("POST", Some("project")) => self.project(request),
+            ("POST", Some("packages")) => self.packages(request),
+            ("POST", Some("preview")) => {
+                self.with_source(request, |_studio, file, _stdin, _expected| {
+                    let source = std::fs::read_to_string(file)
+                        .map_err(|e| format!("cannot read temp source: {e}"))?;
+                    Ok(preview_json(&source))
+                })
+            }
             _ => Response::error(
                 404,
                 "unknown Studio API route (GET /api/health, POST /api/check, \
-                 POST /api/format, POST /api/build, POST /api/test, POST /api/run)",
+                 POST /api/format, POST /api/build, POST /api/test, POST /api/run, \
+                 POST /api/design, POST /api/packages, POST /api/preview, \
+                 POST /api/debug, POST /api/profile, POST /api/project)",
             ),
+        }
+    }
+
+    /// Visual designer: widget tree JSON -> YEV source.
+    fn design(&self, request: &Request) -> Response {
+        let body = match std::str::from_utf8(&request.body) {
+            Ok(b) => b,
+            Err(_) => return Response::error(400, "request body is not UTF-8 JSON"),
+        };
+        if body.len() > MAX_SOURCE {
+            return Response::error(413, "design is too large");
+        }
+        let parsed = match json::parse(body) {
+            Ok(p) => p,
+            Err(e) => return Response::error(400, &format!("invalid JSON: {e}")),
+        };
+        match crate::designer::generate(&parsed) {
+            Ok(code) => Response::json(
+                200,
+                format!(
+                    "{{\"ok\":true,\"phase\":\"design\",\"source\":{}}}\n",
+                    json::quoted(&code)
+                ),
+            ),
+            Err(e) => Response::error(400, &e),
         }
     }
 
@@ -417,6 +454,210 @@ impl Studio {
                     json::quoted(&self.yevc.to_string_lossy())
                 ),
             ),
+        }
+    }
+
+    /// Package/dependency viewer: parse the project's
+    /// yev.toml manifest and yev.lock lockfile text and
+    /// return the dependency table (name, version, source,
+    /// license, checksum) the UI renders. Nothing is
+    /// fetched; this is a view over files the user supplies.
+    fn packages(&self, request: &Request) -> Response {
+        let body = match std::str::from_utf8(&request.body) {
+            Ok(b) => b,
+            Err(_) => return Response::error(400, "request body is not UTF-8 JSON"),
+        };
+        let parsed = match json::parse(body) {
+            Ok(p) => p,
+            Err(e) => return Response::error(400, &format!("invalid JSON: {e}")),
+        };
+        let manifest = parsed.get("manifest").and_then(Json::as_str).unwrap_or("");
+        let lock = parsed.get("lock").and_then(Json::as_str).unwrap_or("");
+        if manifest.len() > MAX_SOURCE || lock.len() > MAX_SOURCE {
+            return Response::error(413, "manifest/lock text is over the size limit");
+        }
+        if manifest.is_empty() && lock.is_empty() {
+            return Response::error(
+                400,
+                "request needs \"manifest\" (yev.toml) and/or \"lock\" (yev.lock) text",
+            );
+        }
+        Response::json(200, packages_json(manifest, lock))
+    }
+
+    /// Debugger panel backend: run the real `yevc debug` with a
+    /// scripted command list (breakpoints as line numbers or
+    /// function names) and return its transcript. Commands are
+    /// capped and each is one REPL line, so a session is
+    /// bounded and reproducible; EOF in the REPL runs the
+    /// program to completion instead of hanging.
+    fn debug(&self, request: &Request) -> Response {
+        let parsed = match parse_body(request) {
+            Ok(p) => p,
+            Err(response) => return response,
+        };
+        let commands = string_list(parsed.get("commands"), 200);
+        let breakpoints = string_list(parsed.get("breakpoints"), 64);
+        self.with_source(request, |studio, file, _stdin, _expected| {
+            let mut cmd = Command::new(&studio.yevc);
+            cmd.arg("debug").arg(file);
+            for bp in &breakpoints {
+                cmd.arg("--break").arg(bp);
+            }
+            let script = commands.join("\n") + "\n";
+            let result = run_process(cmd, Some(&script), CHECK_TIMEOUT)?;
+            Ok(result_json("debug", &result, file))
+        })
+    }
+
+    /// Performance panel backend: `yevc profile --json` over the
+    /// buffer; the parsed profile is embedded when the compiler
+    /// produced one, so the UI can chart call counts/times.
+    fn profile(&self, request: &Request) -> Response {
+        self.with_source(request, |studio, file, _stdin, _expected| {
+            let mut cmd = Command::new(&studio.yevc);
+            cmd.arg("profile").arg("--json").arg(file);
+            let result = run_process(cmd, None, CHECK_TIMEOUT)?;
+            let profile = result.stdout.trim();
+            let embedded = if profile.starts_with('{') && profile.ends_with('}') {
+                profile.to_string()
+            } else {
+                "null".to_string()
+            };
+            Ok(result_json_extra(
+                "profile",
+                &result,
+                file,
+                &format!(",\"profile\":{embedded}"),
+            ))
+        })
+    }
+
+    /// Multi-file project editing: the whole file set is
+    /// written to a temp project (names validated: relative
+    /// .yev paths, no traversal) and the chosen action runs
+    /// against the main file, so imports between buffers work
+    /// exactly as on disk.
+    fn project(&self, request: &Request) -> Response {
+        let parsed = match parse_body(request) {
+            Ok(p) => p,
+            Err(response) => return response,
+        };
+        let action = parsed.get("action").and_then(Json::as_str).unwrap_or("run");
+        if !matches!(action, "run" | "check" | "build" | "debug" | "profile") {
+            return Response::error(400, "project action must be run|check|build|debug|profile");
+        }
+        let main = parsed
+            .get("main")
+            .and_then(Json::as_str)
+            .unwrap_or("main.yev")
+            .to_string();
+        let Some(Json::Obj(files)) = parsed.get("files") else {
+            return Response::error(400, "request needs a \"files\" object of name -> source");
+        };
+        if files.is_empty() || files.len() > 32 {
+            return Response::error(400, "project must have 1..32 files");
+        }
+        let mut total = 0usize;
+        for (name, source) in files {
+            if !valid_project_path(name) {
+                return Response::error(400, &format!("invalid project file name: {name}"));
+            }
+            let Some(source) = source.as_str() else {
+                return Response::error(400, &format!("file {name} has no source string"));
+            };
+            total += source.len();
+            if total > MAX_SOURCE {
+                return Response::error(413, "project sources are over the size limit");
+            }
+        }
+        if !files.iter().any(|(name, _)| name == &main) {
+            return Response::error(400, &format!("main file {main} is not in the project"));
+        }
+        let stdin = parsed
+            .get("stdin")
+            .and_then(Json::as_str)
+            .map(|s| s.to_string());
+        let commands = string_list(parsed.get("commands"), 200);
+        let breakpoints = string_list(parsed.get("breakpoints"), 64);
+        let temp = match TempDir::new() {
+            Ok(t) => t,
+            Err(e) => return Response::error(500, &e),
+        };
+        for (name, source) in files {
+            let path = temp.0.join(name);
+            if let Some(parent) = path.parent() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    return Response::error(500, &format!("cannot create project dir: {e}"));
+                }
+            }
+            if let Err(e) = std::fs::write(&path, source.as_str().unwrap_or("")) {
+                return Response::error(500, &format!("cannot write project file: {e}"));
+            }
+        }
+        let file = temp.0.join(&main);
+        let outcome: Result<String, String> = (|| match action {
+            "check" => {
+                let mut cmd = Command::new(&self.yevc);
+                cmd.arg("check").arg(&file);
+                let result = run_process(cmd, None, CHECK_TIMEOUT)?;
+                Ok(result_json("check", &result, &file))
+            }
+            "build" => {
+                let bin = temp.0.join("program");
+                let mut cmd = Command::new(&self.yevc);
+                cmd.arg("build").arg(&file).arg("-o").arg(&bin);
+                let result = run_process(cmd, None, CHECK_TIMEOUT)?;
+                let size = std::fs::metadata(&bin).map(|m| m.len()).unwrap_or(0);
+                Ok(result_json_extra(
+                    "build",
+                    &result,
+                    &file,
+                    &format!(",\"binary_size\":{size}"),
+                ))
+            }
+            "debug" => {
+                let mut cmd = Command::new(&self.yevc);
+                cmd.arg("debug").arg(&file);
+                for bp in &breakpoints {
+                    cmd.arg("--break").arg(bp);
+                }
+                let script = commands.join("\n") + "\n";
+                let result = run_process(cmd, Some(&script), CHECK_TIMEOUT)?;
+                Ok(result_json("debug", &result, &file))
+            }
+            "profile" => {
+                let mut cmd = Command::new(&self.yevc);
+                cmd.arg("profile").arg("--json").arg(&file);
+                let result = run_process(cmd, None, CHECK_TIMEOUT)?;
+                let profile = result.stdout.trim();
+                let embedded = if profile.starts_with('{') && profile.ends_with('}') {
+                    profile.to_string()
+                } else {
+                    "null".to_string()
+                };
+                Ok(result_json_extra(
+                    "profile",
+                    &result,
+                    &file,
+                    &format!(",\"profile\":{embedded}"),
+                ))
+            }
+            _ => {
+                let bin = temp.0.join("program");
+                let mut build = Command::new(&self.yevc);
+                build.arg("build").arg(&file).arg("-o").arg(&bin);
+                let built = run_process(build, None, CHECK_TIMEOUT)?;
+                if built.exit != Some(0) || built.timed_out {
+                    return Ok(result_json("build", &built, &file));
+                }
+                let run = run_process(Command::new(&bin), stdin.as_deref(), RUN_TIMEOUT)?;
+                Ok(result_json("run", &run, &file))
+            }
+        })();
+        match outcome {
+            Ok(body) => Response::json(200, body),
+            Err(e) => Response::error(500, &e),
         }
     }
 
@@ -468,6 +709,267 @@ impl Studio {
             Err(e) => Response::error(500, &e),
         }
     }
+}
+
+fn parse_body(request: &Request) -> Result<Json, Response> {
+    let body = std::str::from_utf8(&request.body)
+        .map_err(|_| Response::error(400, "request body is not UTF-8 JSON"))?;
+    if body.len() > MAX_SOURCE + MAX_STDIN {
+        return Err(Response::error(413, "request body is over the size limit"));
+    }
+    json::parse(body).map_err(|e| Response::error(400, &format!("invalid JSON: {e}")))
+}
+
+/// Bounded list of short strings from a JSON array field.
+fn string_list(value: Option<&Json>, cap: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(Json::Arr(items)) = value {
+        for item in items.iter().take(cap) {
+            if let Some(text) = item.as_str() {
+                if text.len() <= 512 && !text.contains('\n') {
+                    out.push(text.to_string());
+                }
+            } else if let Json::Num(n) = item {
+                out.push(format!("{}", *n as i64));
+            }
+        }
+    }
+    out
+}
+
+/// A project file name must stay inside the temp project:
+/// relative, .yev, no empty/dot/dotdot components, shallow.
+fn valid_project_path(name: &str) -> bool {
+    if name.is_empty() || name.len() > 128 || name.starts_with('/') || name.contains('\\') {
+        return false;
+    }
+    if !name.ends_with(".yev") {
+        return false;
+    }
+    let parts: Vec<&str> = name.split('/').collect();
+    if parts.len() > 4 {
+        return false;
+    }
+    parts.iter().all(|part| {
+        !part.is_empty()
+            && *part != "."
+            && *part != ".."
+            && part
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    })
+}
+
+#[derive(Default, Clone)]
+struct PackageRow {
+    name: String,
+    version: String,
+    source: String,
+    license: String,
+    checksum: String,
+    direct: bool,
+}
+
+fn toml_string_value(raw: &str) -> String {
+    let raw = raw.trim().trim_end_matches(',');
+    if let Some(rest) = raw.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            return rest[..end].to_string();
+        }
+    }
+    raw.trim_matches('"').to_string()
+}
+
+/// Extract `key = "value"` (or key = value) from one TOML
+/// line or inline table fragment.
+fn toml_field(text: &str, key: &str) -> Option<String> {
+    for part in text.split(',') {
+        let part = part.trim().trim_start_matches('{').trim_end_matches('}');
+        if let Some((k, v)) = part.split_once('=') {
+            if k.trim() == key {
+                return Some(toml_string_value(v));
+            }
+        }
+    }
+    None
+}
+
+fn packages_json(manifest: &str, lock: &str) -> String {
+    let mut rows: Vec<PackageRow> = Vec::new();
+    // Manifest [dependencies]: name = "version" or
+    // name = { version = "...", license = "..." }.
+    let mut in_deps = false;
+    for line in manifest.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_deps = line == "[dependencies]";
+            continue;
+        }
+        if !in_deps || line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((name, value)) = line.split_once('=') {
+            let name = name.trim().trim_matches('"').to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let version = toml_field(value, "version").unwrap_or_else(|| toml_string_value(value));
+            rows.push(PackageRow {
+                name,
+                version,
+                source: toml_field(value, "source").unwrap_or_default(),
+                license: toml_field(value, "license").unwrap_or_default(),
+                checksum: String::new(),
+                direct: true,
+            });
+        }
+    }
+    // Lockfile [[package]] blocks merge over manifest rows.
+    let mut current: Option<PackageRow> = None;
+    let flush = |current: &mut Option<PackageRow>, rows: &mut Vec<PackageRow>| {
+        if let Some(row) = current.take() {
+            if let Some(existing) = rows.iter_mut().find(|r| r.name == row.name) {
+                if !row.version.is_empty() {
+                    existing.version = row.version;
+                }
+                if !row.source.is_empty() {
+                    existing.source = row.source;
+                }
+                if !row.license.is_empty() {
+                    existing.license = row.license;
+                }
+                existing.checksum = row.checksum;
+            } else {
+                rows.push(row);
+            }
+        }
+    };
+    for line in lock.lines() {
+        let line = line.trim();
+        if line == "[[package]]" {
+            flush(&mut current, &mut rows);
+            current = Some(PackageRow::default());
+            continue;
+        }
+        if line.starts_with('[') {
+            flush(&mut current, &mut rows);
+            continue;
+        }
+        if let Some(row) = current.as_mut() {
+            if let Some((key, value)) = line.split_once('=') {
+                match key.trim() {
+                    "name" => row.name = toml_string_value(value),
+                    "version" => row.version = toml_string_value(value),
+                    "source" => row.source = toml_string_value(value),
+                    "license" => row.license = toml_string_value(value),
+                    "checksum" | "sha256" => row.checksum = toml_string_value(value),
+                    _ => {}
+                }
+            }
+        }
+    }
+    flush(&mut current, &mut rows);
+    rows.sort_by(|a, b| a.name.cmp(&b.name));
+    let items: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            format!(
+                "{{\"name\":{},\"version\":{},\"source\":{},\"license\":{},\"checksum\":{},\"direct\":{}}}",
+                json::quoted(&r.name),
+                json::quoted(&r.version),
+                json::quoted(&r.source),
+                json::quoted(&r.license),
+                json::quoted(&r.checksum),
+                r.direct
+            )
+        })
+        .collect();
+    format!(
+        "{{\"ok\":true,\"phase\":\"packages\",\"packages\":[{}],\"diagnostics\":[]}}\n",
+        items.join(",")
+    )
+}
+
+/// Visual preview model: the ui_add_* widget declarations
+/// in the source with literal geometry/text, which the UI
+/// renders as boxes. Non-literal arguments are reported as
+/// dynamic (null) instead of being guessed.
+fn preview_json(source: &str) -> String {
+    const KINDS: &[(&str, &str)] = &[
+        ("ui_add_panel", "panel"),
+        ("ui_add_label", "label"),
+        ("ui_add_button", "button"),
+        ("ui_add_checkbox", "checkbox"),
+        ("ui_add_slider", "slider"),
+        ("ui_add_progress", "progress"),
+        ("ui_add_textfield", "textfield"),
+    ];
+    let mut widgets: Vec<String> = Vec::new();
+    for (line_no, line) in source.lines().enumerate() {
+        for (func, kind) in KINDS {
+            let Some(at) = line.find(func) else { continue };
+            let rest = &line[at + func.len()..];
+            let Some(open) = rest.find('(') else { continue };
+            let args_text = &rest[open + 1..];
+            // Split top-level commas (strings may hold commas).
+            let mut args: Vec<String> = Vec::new();
+            let mut depth = 0i32;
+            let mut in_string = false;
+            let mut current = String::new();
+            for c in args_text.chars() {
+                match c {
+                    '"' => {
+                        in_string = !in_string;
+                        current.push(c);
+                    }
+                    '(' | '[' if !in_string => {
+                        depth += 1;
+                        current.push(c);
+                    }
+                    ')' if !in_string && depth == 0 => break,
+                    ')' | ']' if !in_string => {
+                        depth -= 1;
+                        current.push(c);
+                    }
+                    ',' if !in_string && depth == 0 => {
+                        args.push(current.trim().to_string());
+                        current = String::new();
+                    }
+                    _ => current.push(c),
+                }
+            }
+            if !current.trim().is_empty() {
+                args.push(current.trim().to_string());
+            }
+            // ui_add_*(app, x, y, w, h, ...) -- geometry is
+            // args[1..5]; text is the first string literal.
+            let num = |idx: usize| -> String {
+                args.get(idx)
+                    .and_then(|a| a.parse::<i64>().ok())
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "null".to_string())
+            };
+            let text = args
+                .iter()
+                .find(|a| a.starts_with('"'))
+                .map(|a| a.trim_matches('"').to_string())
+                .unwrap_or_default();
+            widgets.push(format!(
+                "{{\"kind\":{},\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"text\":{},\"line\":{}}}",
+                json::quoted(kind),
+                num(1),
+                num(2),
+                num(3),
+                num(4),
+                json::quoted(&text),
+                line_no + 1
+            ));
+        }
+    }
+    format!(
+        "{{\"ok\":true,\"phase\":\"preview\",\"widgets\":[{}],\"diagnostics\":[]}}\n",
+        widgets.join(",")
+    )
 }
 
 /// Find the yevc binary: explicit flag, $YEVC, beside/above this

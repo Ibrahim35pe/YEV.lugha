@@ -164,8 +164,10 @@ fn main() -> Int {
         check_str(&mut c, &"yaml parse_all second", ypath_str(&docs[1], &"1"), &"y");
     }
     check(&mut c, &"yaml single parse rejects multi", !yaml_is_valid(&"---\na: 1\n---\nb: 2\n"));
+    check(&mut c, &"yaml directive", yaml_is_valid(&"%YAML 1.2\n---\na: 1\n"));
+    check(&mut c, &"yaml timestamp tag", yaml_is_valid(&"a: !!timestamp 2026-12-25\n"));
     // Invalid documents.
-    let bad_docs: List<String> = ["a: 1\na: 2\n", "a:\n\tb: 1\n", "a: [1,\n", "a: *missing\n", "a: \"bad\\q\"\n", "- a\nb: 1\n", "a: 1\n b: 2\n", "a: {k: v, k: w}\n", "a: [,]\n", "%YAML 1.2\n---\na: 1\n", "a: !!timestamp 2026-12-25\n", "a: 99999999999999999999999\n"];
+    let bad_docs: List<String> = ["a: 1\na: 2\n", "a:\n\tb: 1\n", "a: [1,\n", "a: *missing\n", "a: \"bad\\q\"\n", "- a\nb: 1\n", "a: 1\n b: 2\n", "a: {k: v, k: w}\n", "a: [,]\n", "a: 99999999999999999999999\n"];
     var bi = 0;
     while bi < bad_docs.len() {
         check(&mut c, &"yaml invalid doc", !yaml_is_valid(&bad_docs[bi]));

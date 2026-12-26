@@ -688,6 +688,13 @@ fn test_navigation(c: &mut Checks) -> Unit {
           nav_can_go_forward(&nav5));
     let snapshot = nav_stack_snapshot(&nav5);
     var nav6 = nav_new();
+    // Restore revalidates against the route table (closure
+    // pass: a snapshot is untrusted on-disk input), so the
+    // app registers its routes before restoring.
+    nav_add_route(&mut nav6, &"/a", &"a");
+    nav_add_route(&mut nav6, &"/b", &"b");
+    nav_add_route(&mut nav6, &"/c", &"c");
+    nav_add_route(&mut nav6, &"/users/:id", &"user");
     check(c, &"snapshot v2 restore",
           nav_stack_restore(&mut nav6, &snapshot));
     check_int(c, &"snapshot depth", nav_depth(&nav6),

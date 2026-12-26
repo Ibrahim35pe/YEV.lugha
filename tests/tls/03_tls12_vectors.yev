@@ -143,6 +143,7 @@ fn main() -> Int {
         alpn: "",
         identity: "3014abcd",
         ems: false,
+        is_session_id: false,
         error: ""
     };
     let encoded = tls_session_encode(&session);

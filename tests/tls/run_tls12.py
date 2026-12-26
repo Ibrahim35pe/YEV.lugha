@@ -596,8 +596,12 @@ def main():
             # (verified, mTLS) handshake instead.
             raw = bytearray(bytes.fromhex(
                 sess_file.read_text().strip()))
-            secret_len = int.from_bytes(raw[18:20], "big")
-            ticket_at = 18 + 2 + secret_len + 2
+            # Session format v2 inserts a kind byte after
+            # the version byte (v1 layout shifted by one).
+            base = 19 if raw[0] == 2 else 18
+            secret_len = int.from_bytes(
+                raw[base:base + 2], "big")
+            ticket_at = base + 2 + secret_len + 2
             raw[ticket_at + 20] ^= 1
             tampered = tmp / f"tampered{version}.txt"
             tampered.write_text(raw.hex())
