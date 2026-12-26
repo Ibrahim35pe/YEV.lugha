@@ -141,9 +141,16 @@
     <button id="designer-delete">حذف المحدد</button>
     <button id="designer-duplicate" title="نسخ المحدد">نسخ</button>
     <button id="designer-align-left" title="محاذاة الإخوة لليسار">محاذاة يسار</button>
+    <button id="designer-align-right" title="محاذاة الإخوة لليمين">محاذاة يمين</button>
     <button id="designer-align-top" title="محاذاة الإخوة للأعلى">محاذاة أعلى</button>
+    <button id="designer-align-bottom" title="محاذاة الإخوة للأسفل">محاذاة أسفل</button>
+    <button id="designer-align-center-x" title="محاذاة الإخوة للمنتصف أفقيًا">منتصف أفقي</button>
+    <button id="designer-align-center-y" title="محاذاة الإخوة للمنتصف رأسيًا">منتصف رأسي</button>
+    <button id="designer-distribute-x" title="توزيع الإخوة بمسافات متساوية أفقيًا">توزيع أفقي</button>
+    <button id="designer-distribute-y" title="توزيع الإخوة بمسافات متساوية رأسيًا">توزيع رأسي</button>
     <button id="designer-group" title="تجميع الإخوة في لوحة">تجميع</button>
     <button id="designer-ungroup" title="فك تجميع اللوحة المحددة">فك تجميع</button>
+    <button id="designer-match-size" title="مطابقة حجم الإخوة مع المحدد">مطابقة الحجم</button>
     <button id="designer-undo" title="تراجع">تراجع</button>
     <button id="designer-redo" title="إعادة">إعادة</button>
     <button id="designer-save" title="حفظ التصميم JSON">حفظ التصميم</button>
@@ -1024,7 +1031,33 @@ async function alignSiblings(edge) {
   if (data) { syncDesignProps(); renderDesign(); }
 }
 document.getElementById("designer-align-left").addEventListener("click", () => alignSiblings("left"));
+document.getElementById("designer-align-right").addEventListener("click", () => alignSiblings("right"));
 document.getElementById("designer-align-top").addEventListener("click", () => alignSiblings("top"));
+document.getElementById("designer-align-bottom").addEventListener("click", () => alignSiblings("bottom"));
+document.getElementById("designer-align-center-x").addEventListener("click", () => alignSiblings("center_x"));
+document.getElementById("designer-align-center-y").addEventListener("click", () => alignSiblings("center_y"));
+// Distribute siblings with equal gaps (server needs at
+// least three same-parent widgets; first/last stay put).
+async function distributeSiblings(axis) {
+  if (!designSelected) return;
+  const parent = parentOfDesignWidget(designWidgets, designSelected, "") || "";
+  const names = designPreview.filter(r => r.parent === parent).map(r => r.name);
+  if (names.length < 3) return;
+  const data = await designOp({ op: "distribute", names, axis });
+  if (data) { syncDesignProps(); renderDesign(); }
+}
+document.getElementById("designer-distribute-x").addEventListener("click", () => distributeSiblings("x"));
+document.getElementById("designer-distribute-y").addEventListener("click", () => distributeSiblings("y"));
+// Match siblings to the selected widget's size (the
+// selected widget is the reference, so it goes first).
+document.getElementById("designer-match-size").addEventListener("click", async () => {
+  if (!designSelected) return;
+  const parent = parentOfDesignWidget(designWidgets, designSelected, "") || "";
+  const siblings = designPreview.filter(r => r.parent === parent).map(r => r.name);
+  const names = [designSelected, ...siblings.filter(n => n !== designSelected)];
+  if (names.length < 2) return;
+  if (await designOp({ op: "match_size", names, dimension: "both" })) { syncDesignProps(); renderDesign(); }
+});
 // Group the selected widget with its siblings into a
 // panel; ungroup the selected panel back into its
 // parent (the server refuses mixed parents / non-panels).

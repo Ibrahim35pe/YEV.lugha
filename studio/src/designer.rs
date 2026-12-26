@@ -848,6 +848,54 @@ impl Session {
                 }
                 Ok(())
             }
+            // Closure19: match same-parent widgets to
+            // the first named widget's size (width,
+            // height or both), positions untouched.
+            // Mixed parents are refused, as
+            // align/distribute/group do.
+            "match_size" => {
+                let names: Vec<String> = match op.get("names") {
+                    Some(Json::Arr(items)) => items
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect(),
+                    _ => return Err("match_size has no \"names\" array".into()),
+                };
+                let dimension = op
+                    .get("dimension")
+                    .and_then(Json::as_str)
+                    .ok_or("match_size has no \"dimension\"")?;
+                if dimension != "width" && dimension != "height" && dimension != "both" {
+                    return Err(format!("unknown match_size dimension `{dimension}`"));
+                }
+                if names.len() < 2 {
+                    return Err("match_size needs at least two widgets".into());
+                }
+                let mut parent: Option<String> = None;
+                for name in &names {
+                    let found = parent_of(&self.widgets, name, "")
+                        .ok_or_else(|| format!("no widget named `{name}`"))?;
+                    match &parent {
+                        None => parent = Some(found),
+                        Some(p) if *p != found => {
+                            return Err("match_size needs widgets with the same parent".into());
+                        }
+                        _ => {}
+                    }
+                }
+                let reference = find_widget(&mut self.widgets, &names[0]).expect("checked above");
+                let (ref_w, ref_h) = (reference.w, reference.h);
+                for name in &names[1..] {
+                    let w = find_widget(&mut self.widgets, name).expect("checked above");
+                    if dimension != "height" {
+                        w.w = ref_w;
+                    }
+                    if dimension != "width" {
+                        w.h = ref_h;
+                    }
+                }
+                Ok(())
+            }
             // Closure18: group same-parent widgets into a
             // new panel at their bounding box, children
             // rebased to the panel frame, sibling order
@@ -1284,5 +1332,55 @@ mod tests {
         // Undo covers ungroup.
         session.apply(&op(r#"{"op":"undo"}"#)).unwrap();
         assert!(session.preview().iter().any(|r| r.name == "group"));
+    }
+    #[test]
+    fn match_size() {
+        // Closure19 stage 11.
+        let op = |text: &str| json::parse(text).unwrap();
+        let mut session = Session::new();
+        for (name, x, w, h) in [("a", 0, 80, 30), ("b", 100, 50, 20), ("c", 200, 40, 10)] {
+            session
+                .apply(&op(&format!(
+                    "{{\"op\":\"add\",\"widget\":{{\"kind\":\"label\",\"name\":\"{name}\",\"x\":{x},\"y\":0,\"w\":{w},\"h\":{h}}}}}"
+                )))
+                .unwrap();
+        }
+        session
+            .apply(&op(
+                r#"{"op":"match_size","names":["a","b","c"],"dimension":"width"}"#,
+            ))
+            .unwrap();
+        let rows = session.preview();
+        assert!(rows.iter().all(|r| r.w == 80));
+        assert_eq!(rows.iter().find(|r| r.name == "b").unwrap().h, 20);
+        session
+            .apply(&op(
+                r#"{"op":"match_size","names":["a","b"],"dimension":"both"}"#,
+            ))
+            .unwrap();
+        let rows = session.preview();
+        let b = rows.iter().find(|r| r.name == "b").unwrap();
+        assert_eq!((b.x, b.w, b.h), (100, 80, 30));
+        // Refusals: single, unknown dimension, unknown
+        // name; refused ops roll back whole.
+        assert!(session
+            .apply(&op(
+                r#"{"op":"match_size","names":["a"],"dimension":"both"}"#
+            ))
+            .is_err());
+        assert!(session
+            .apply(&op(
+                r#"{"op":"match_size","names":["a","b"],"dimension":"area"}"#
+            ))
+            .is_err());
+        assert!(session
+            .apply(&op(
+                r#"{"op":"match_size","names":["a","nope"],"dimension":"both"}"#
+            ))
+            .is_err());
+        // Undo covers match_size.
+        session.apply(&op(r#"{"op":"undo"}"#)).unwrap();
+        let rows = session.preview();
+        assert_eq!(rows.iter().find(|r| r.name == "b").unwrap().h, 20);
     }
 }

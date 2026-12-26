@@ -3929,3 +3929,196 @@ fn vid18_timeline_index_at_time(
     }
     return 0 - 1;
 }
+
+// ---------- closure19: box walk + ftyp brands -----
+// Whole-file structure over vid18_box_header: a
+// file is a sequence of top-level boxes ending
+// exactly at EOF. Trailing bytes that are not a
+// whole box refuse the walk, never a partial count.
+
+// [box_count, bytes_consumed] walking top-level
+// boxes to EOF; [] when any box is malformed or
+// trailing garbage remains. Empty input is [0, 0].
+fn vid19_box_walk(data: &String) -> List<Int> {
+    var offset = 0;
+    var count = 0;
+    while offset < data.len() {
+        let box = vid18_box_header(data, offset);
+        if !box.ok || box.size <= 0 {
+            var bad: List<Int> = [];
+            return bad;
+        }
+        offset = offset + box.size;
+        count = count + 1;
+    }
+    var out: List<Int> = [count, offset];
+    return out;
+}
+// True when the file starts with an ftyp box whose
+// major brand or compatible-brand list contains
+// `brand` (exactly 4 bytes). Malformed ftyp (not
+// first, size not 16 + 4k, truncated) is false.
+fn vid19_ftyp_brand_supported(data: &String,
+        brand: &String) -> Bool {
+    if brand.len() != 4 {
+        return false;
+    }
+    let box = vid18_box_header(data, 0);
+    if !box.ok || box.box_type != "ftyp"
+        || box.size < 16 || (box.size - 16) % 4 != 0 {
+        return false;
+    }
+    if data.slice(8, 12) == brand {
+        return true;
+    }
+    var at = 16;
+    while at + 4 <= box.size {
+        if data.slice(at, at + 4) == brand {
+            return true;
+        }
+        at = at + 4;
+    }
+    return false;
+}
+
+// ---------- closure20: mvhd movie header --------
+// ISO-BMFF moov/mvhd: the movie timescale and
+// duration a player needs before any codec work,
+// over the batch-18/19 box walk. Codec/player
+// adapter stays deferred; this is the container
+// arithmetic, refused whole when malformed.
+
+// Child-box count of the first top-level box of
+// the given 4-byte type; -1 when there is no such
+// box or its children do not tile it exactly.
+fn vid20_child_box_count(data: &String,
+        parent_type: &String) -> Int {
+    if parent_type.len() != 4 {
+        return 0 - 1;
+    }
+    var offset = 0;
+    while offset < data.len() {
+        let box = vid18_box_header(data, offset);
+        if !box.ok || box.size <= 0 {
+            return 0 - 1;
+        }
+        if box.box_type == parent_type {
+            var at = offset + box.header_len;
+            let end = offset + box.size;
+            var count = 0;
+            while at < end {
+                let child = vid18_box_header(
+                    data, at);
+                if !child.ok || child.size <= 0
+                    || at + child.size > end {
+                    return 0 - 1;
+                }
+                at = at + child.size;
+                count = count + 1;
+            }
+            if at != end {
+                return 0 - 1;
+            }
+            return count;
+        }
+        offset = offset + box.size;
+    }
+    return 0 - 1;
+}
+// [timescale, duration_units, duration_ms,
+// creation_unix_s] from moov/mvhd, versions 0
+// and 1. duration_ms is exact integer division
+// (floor). creation is seconds since 1904 in the
+// file, converted to Unix seconds; a stored 0
+// (unset) reports -1 in that slot. [] when there
+// is no moov/mvhd, the version is unknown, the
+// box is truncated, timescale is 0, or a 64-bit
+// field exceeds 2^53.
+fn vid20_mvhd(data: &String) -> List<Int> {
+    var offset = 0;
+    while offset < data.len() {
+        let box = vid18_box_header(data, offset);
+        if !box.ok || box.size <= 0 {
+            { var bad: List<Int> = []; return bad; }
+        }
+        if box.box_type == "moov" {
+            var at = offset + box.header_len;
+            let end = offset + box.size;
+            while at < end {
+                let child = vid18_box_header(
+                    data, at);
+                if !child.ok || child.size <= 0
+                    || at + child.size > end {
+                    { var bad: List<Int> = []; return bad; }
+                }
+                if child.box_type == "mvhd" {
+                    let body = at
+                        + child.header_len;
+                    let body_len = child.size
+                        - child.header_len;
+                    if body_len < 4 {
+                        { var bad: List<Int> = []; return bad; }
+                    }
+                    let version =
+                        data.byte_at(body);
+                    var creation = 0;
+                    var timescale = 0;
+                    var duration = 0;
+                    if version == 1 {
+                        if body_len < 32 {
+                            { var bad: List<Int> = []; return bad; }
+                        }
+                        let chi = vid18_u32be(
+                            data, body + 4);
+                        let dhi = vid18_u32be(
+                            data, body + 24);
+                        if chi > 2097151
+                            || dhi > 2097151 {
+                            { var bad: List<Int> = []; return bad; }
+                        }
+                        creation = chi * 4294967296
+                            + vid18_u32be(
+                                data, body + 8);
+                        timescale = vid18_u32be(
+                            data, body + 20);
+                        duration = dhi * 4294967296
+                            + vid18_u32be(
+                                data, body + 28);
+                    } else if version == 0 {
+                        if body_len < 20 {
+                            { var bad: List<Int> = []; return bad; }
+                        }
+                        creation = vid18_u32be(
+                            data, body + 4);
+                        timescale = vid18_u32be(
+                            data, body + 12);
+                        duration = vid18_u32be(
+                            data, body + 16);
+                    } else {
+                        { var bad: List<Int> = []; return bad; }
+                    }
+                    if timescale <= 0 {
+                        { var bad: List<Int> = []; return bad; }
+                    }
+                    let duration_ms =
+                        duration / timescale * 1000
+                        + duration % timescale
+                            * 1000 / timescale;
+                    var creation_unix = 0 - 1;
+                    if creation > 0 {
+                        creation_unix = creation
+                            - 2082844800;
+                    }
+                    var out: List<Int> = [
+                        timescale, duration,
+                        duration_ms, creation_unix];
+                    return out;
+                }
+                at = at + child.size;
+            }
+            { var bad: List<Int> = []; return bad; }
+        }
+        offset = offset + box.size;
+    }
+    { var bad: List<Int> = []; return bad; }
+}
