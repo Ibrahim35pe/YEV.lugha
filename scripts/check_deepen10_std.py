@@ -775,11 +775,13 @@ def check_refs(refs):
               ",".join(map(str, order)))
         exact(f"sdistinct{idx}", refs[f"sdistinct{idx}"],
               "|".join(dict.fromkeys(xs)))
+    # Closure15: 0.0/0.0 is a negative NaN (x86 indefinite
+    # QNaN); full totalOrder via float_bits puts it first.
     exact("float_total", refs["float_total"],
-          "-inf,-2.5,-0,0,1,3.5,inf,nan")
+          "nan,-inf,-2.5,-0,0,1,3.5,inf")
     exact("float_desc", refs["float_desc"], "3,2,1,nan")
     exact("float_bsearch_negzero", refs["float_bsearch_negzero"],
-          "true,2")
+          "true,3")
     perms = sorted(set(itertools.permutations([1, 1, 2])))
     exact("perm_next", refs["perm_next"],
           ";".join(",".join(map(str, q)) for q in perms))
