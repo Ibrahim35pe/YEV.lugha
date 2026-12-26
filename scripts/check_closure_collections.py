@@ -671,7 +671,10 @@ def expected():
     exp["float_distinct"] = "2.5,nan,-0,inf,-inf,-1.5,nan"
     exp["float_distinct_total"] = "2.5,nan,-0,0,inf,-inf,-1.5"
     exp["cmp_nan_inf"] = "1"
-    exp["cmp_nan_inf_total"] = "1"
+    # Closure15: 0.0/0.0 is a negative NaN on x86 (indefinite
+    # QNaN), and totalOrder now sees its sign via float_bits,
+    # so it sorts below -inf, not above +inf.
+    exp["cmp_nan_inf_total"] = "-1"
     exp["cmp_nz_pz"] = "0"
     exp["cmp_nz_pz_total"] = "-1"
     exp["cmp_pz_nz"] = "0"

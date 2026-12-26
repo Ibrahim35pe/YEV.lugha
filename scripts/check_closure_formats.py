@@ -454,7 +454,8 @@ def main():
                 check_contains(f"yaml {i} tag kept", dump, tag)
             continue
         if want == "complexkey":
-            check_contains(f"yaml {i} complex key", dump, "[a, b]: v")
+            # Batch 18: collection keys dump in explicit form.
+            check_contains(f"yaml {i} complex key", dump, "? [a, b]\n: v")
             continue
         if want == "timestamp":
             check_contains(f"yaml {i} timestamp", dump,
