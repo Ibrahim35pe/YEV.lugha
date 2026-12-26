@@ -2469,6 +2469,11 @@ pub fn resolve_package(
 /// SHA-256 of `data`, lowercase hex. Implemented here because the
 /// compiler is std-only (no external crates).
 pub fn sha256_hex(data: &[u8]) -> String {
+    hex_encode(&sha256_digest(data))
+}
+
+/// SHA-256 digest bytes (the hex form above wraps this).
+fn sha256_digest(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -2537,7 +2542,11 @@ pub fn sha256_hex(data: &[u8]) -> String {
             *slot = slot.wrapping_add(v);
         }
     }
-    h.iter().map(|v| format!("{v:08x}")).collect()
+    let mut out = [0u8; 32];
+    for (slot, value) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
+        slot.copy_from_slice(&value.to_be_bytes());
+    }
+    out
 }
 
 /// Minimal JSON value, enough for registry metadata.
@@ -2892,7 +2901,7 @@ fn http_get(base: &HttpBase, path: &str) -> Result<Vec<u8>, String> {
         let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(15)));
         let request = format!(
             "GET {request_path} HTTP/1.1\r\nHost: {authority}\r\n\
-             User-Agent: yevc\r\nAccept: application/json, */*\r\nConnection: close\r\n\r\n"
+             User-Agent: yevc\r\nAccept: application/json, */*\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n"
         );
         stream
             .write_all(request.as_bytes())
@@ -2938,6 +2947,7 @@ fn http_get(base: &HttpBase, path: &str) -> Result<Vec<u8>, String> {
         let mut content_length: Option<usize> = None;
         let mut chunked = false;
         let mut location: Option<String> = None;
+        let mut content_encoding = String::new();
         for line in lines {
             if let Some((key, value)) = line.split_once(':') {
                 let value = value.trim();
@@ -2945,6 +2955,7 @@ fn http_get(base: &HttpBase, path: &str) -> Result<Vec<u8>, String> {
                     "content-length" => content_length = value.parse().ok(),
                     "transfer-encoding" => chunked = value.to_ascii_lowercase().contains("chunked"),
                     "location" => location = Some(value.to_string()),
+                    "content-encoding" => content_encoding = value.to_string(),
                     _ => {}
                 }
             }
@@ -3038,6 +3049,12 @@ fn http_get(base: &HttpBase, path: &str) -> Result<Vec<u8>, String> {
                 }
             }
         }
+        if !content_encoding.is_empty() {
+            body =
+                decode_content_encoding(&content_encoding, &body, HTTP_MAX_BODY).map_err(|e| {
+                    format!("registry {} sent a bad compressed body: {e}", base.display)
+                })?;
+        }
         if status != 200 {
             let snippet: String = String::from_utf8_lossy(&body).chars().take(200).collect();
             return Err(format!(
@@ -3059,24 +3076,614 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn decode_chunked(data: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut rest = data;
+    parse_chunked_body(data, HTTP_MAX_BODY)
+        .ok()
+        .map(|(body, _)| body)
+}
+
+// --- Content coding: gzip / deflate (closure batch 9) -------------
+//
+// The registry speaks HTTP content coding both ways, with no
+// external crate: a DEFLATE (RFC 1951) inflater (stored, fixed
+// and dynamic Huffman blocks) and a fixed-Huffman LZ77
+// compressor, wrapped as gzip (RFC 1952, multi-member on
+// decode, CRC-32 + ISIZE verified) and zlib (RFC 1950,
+// Adler-32 verified). Every decode is output-capped by the
+// caller, so a zip bomb is refused at the cap, not after
+// expanding. `deflate` on the wire is the zlib form (RFC 9110);
+// a bare raw-DEFLATE body is also accepted on decode, as some
+// peers send that despite the RFC.
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xffff_ffff;
+    for &byte in data {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    for chunk in data.chunks(5552) {
+        for &byte in chunk {
+            a += byte as u32;
+            b += a;
+        }
+        a %= 65521;
+        b %= 65521;
+    }
+    (b << 16) | a
+}
+
+struct DeflateBits<'a> {
+    data: &'a [u8],
+    pos: usize, // bit position
+}
+
+impl DeflateBits<'_> {
+    fn bit(&mut self) -> Result<u32, String> {
+        let byte = *self
+            .data
+            .get(self.pos / 8)
+            .ok_or("deflate stream is truncated")?;
+        let value = (byte >> (self.pos % 8)) & 1;
+        self.pos += 1;
+        Ok(value as u32)
+    }
+    fn bits(&mut self, count: u32) -> Result<u32, String> {
+        let mut value = 0u32;
+        for i in 0..count {
+            value |= self.bit()? << i;
+        }
+        Ok(value)
+    }
+    fn align_byte(&mut self) {
+        self.pos = self.pos.div_ceil(8) * 8;
+    }
+}
+
+/// Canonical Huffman decoder (the puff.c algorithm): counts
+/// per code length plus symbols sorted by (length, symbol).
+struct Huffman {
+    counts: [u16; 16],
+    symbols: Vec<u16>,
+}
+
+impl Huffman {
+    fn new(lengths: &[u8]) -> Result<Huffman, String> {
+        let mut counts = [0u16; 16];
+        for &len in lengths {
+            if len > 15 {
+                return Err("deflate code length over 15".into());
+            }
+            counts[len as usize] += 1;
+        }
+        counts[0] = 0;
+        // Over-subscription / incompleteness check, allowing
+        // the single-code and empty alphabets DEFLATE permits.
+        let mut left: i32 = 1;
+        for count in counts.iter().skip(1) {
+            left <<= 1;
+            left -= *count as i32;
+            if left < 0 {
+                return Err("deflate Huffman code is over-subscribed".into());
+            }
+        }
+        let total: usize = counts.iter().map(|c| *c as usize).sum();
+        if left > 0 && total > 1 {
+            return Err("deflate Huffman code is incomplete".into());
+        }
+        let mut offsets = [0usize; 16];
+        for len in 1..15 {
+            offsets[len + 1] = offsets[len] + counts[len] as usize;
+        }
+        let mut symbols = vec![0u16; total];
+        for (symbol, &len) in lengths.iter().enumerate() {
+            if len != 0 {
+                symbols[offsets[len as usize]] = symbol as u16;
+                offsets[len as usize] += 1;
+            }
+        }
+        Ok(Huffman { counts, symbols })
+    }
+    fn decode(&self, bits: &mut DeflateBits) -> Result<u16, String> {
+        let mut code: i32 = 0;
+        let mut first: i32 = 0;
+        let mut index: i32 = 0;
+        for len in 1..16 {
+            code |= bits.bit()? as i32;
+            let count = self.counts[len] as i32;
+            if code - first < count {
+                return Ok(self.symbols[(index + (code - first)) as usize]);
+            }
+            index += count;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+        Err("deflate stream has an invalid Huffman code".into())
+    }
+}
+
+const DEFLATE_LENGTH_BASE: [usize; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+];
+const DEFLATE_LENGTH_EXTRA: [u32; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DEFLATE_DIST_BASE: [usize; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DEFLATE_DIST_EXTRA: [u32; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+
+/// Inflate one raw DEFLATE stream. Returns the bytes and how
+/// many input bytes the stream consumed (rounded up to a byte
+/// boundary, where a gzip/zlib trailer begins).
+fn inflate_raw(data: &[u8], max_out: usize) -> Result<(Vec<u8>, usize), String> {
+    let mut bits = DeflateBits { data, pos: 0 };
+    let mut out: Vec<u8> = Vec::new();
     loop {
-        let line_end = find_subslice(rest, b"\r\n")?;
-        let size_text = std::str::from_utf8(&rest[..line_end]).ok()?;
-        let size = usize::from_str_radix(size_text.split(';').next()?.trim(), 16).ok()?;
-        rest = &rest[line_end + 2..];
+        let final_block = bits.bits(1)? == 1;
+        match bits.bits(2)? {
+            0 => {
+                bits.align_byte();
+                let start = bits.pos / 8;
+                let header = data
+                    .get(start..start + 4)
+                    .ok_or("deflate stored block is truncated")?;
+                let len = u16::from_le_bytes([header[0], header[1]]) as usize;
+                let nlen = u16::from_le_bytes([header[2], header[3]]);
+                if len as u16 != !nlen {
+                    return Err("deflate stored block length check failed".into());
+                }
+                let body = data
+                    .get(start + 4..start + 4 + len)
+                    .ok_or("deflate stored block is truncated")?;
+                if out.len() + len > max_out {
+                    return Err("decompressed body is over the size limit".into());
+                }
+                out.extend_from_slice(body);
+                bits.pos = (start + 4 + len) * 8;
+            }
+            block_type @ (1 | 2) => {
+                let (lit, dist) = if block_type == 1 {
+                    let mut lit_lengths = [0u8; 288];
+                    lit_lengths[..144].fill(8);
+                    lit_lengths[144..256].fill(9);
+                    lit_lengths[256..280].fill(7);
+                    lit_lengths[280..].fill(8);
+                    (Huffman::new(&lit_lengths)?, Huffman::new(&[5u8; 32])?)
+                } else {
+                    let hlit = bits.bits(5)? as usize + 257;
+                    let hdist = bits.bits(5)? as usize + 1;
+                    let hclen = bits.bits(4)? as usize + 4;
+                    if hlit > 288 || hdist > 32 {
+                        return Err("deflate dynamic header is out of range".into());
+                    }
+                    const ORDER: [usize; 19] = [
+                        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+                    ];
+                    let mut code_lengths = [0u8; 19];
+                    for &slot in &ORDER[..hclen] {
+                        code_lengths[slot] = bits.bits(3)? as u8;
+                    }
+                    let code_code = Huffman::new(&code_lengths)?;
+                    let mut lengths = vec![0u8; hlit + hdist];
+                    let mut i = 0;
+                    while i < lengths.len() {
+                        let symbol = code_code.decode(&mut bits)?;
+                        match symbol {
+                            0..=15 => {
+                                lengths[i] = symbol as u8;
+                                i += 1;
+                            }
+                            16 => {
+                                if i == 0 {
+                                    return Err("deflate repeat with no previous length".into());
+                                }
+                                let previous = lengths[i - 1];
+                                let repeat = 3 + bits.bits(2)? as usize;
+                                if i + repeat > lengths.len() {
+                                    return Err("deflate length repeat overruns".into());
+                                }
+                                lengths[i..i + repeat].fill(previous);
+                                i += repeat;
+                            }
+                            17 => {
+                                let repeat = 3 + bits.bits(3)? as usize;
+                                if i + repeat > lengths.len() {
+                                    return Err("deflate length repeat overruns".into());
+                                }
+                                i += repeat;
+                            }
+                            18 => {
+                                let repeat = 11 + bits.bits(7)? as usize;
+                                if i + repeat > lengths.len() {
+                                    return Err("deflate length repeat overruns".into());
+                                }
+                                i += repeat;
+                            }
+                            _ => return Err("deflate length symbol out of range".into()),
+                        }
+                    }
+                    if lengths[256] == 0 {
+                        return Err("deflate stream has no end-of-block code".into());
+                    }
+                    (
+                        Huffman::new(&lengths[..hlit])?,
+                        Huffman::new(&lengths[hlit..])?,
+                    )
+                };
+                loop {
+                    let symbol = lit.decode(&mut bits)?;
+                    match symbol {
+                        0..=255 => {
+                            if out.len() + 1 > max_out {
+                                return Err("decompressed body is over the size limit".into());
+                            }
+                            out.push(symbol as u8);
+                        }
+                        256 => break,
+                        257..=285 => {
+                            let slot = (symbol - 257) as usize;
+                            let length = DEFLATE_LENGTH_BASE[slot]
+                                + bits.bits(DEFLATE_LENGTH_EXTRA[slot])? as usize;
+                            let dist_symbol = dist.decode(&mut bits)? as usize;
+                            if dist_symbol >= 30 {
+                                return Err("deflate distance symbol out of range".into());
+                            }
+                            let distance = DEFLATE_DIST_BASE[dist_symbol]
+                                + bits.bits(DEFLATE_DIST_EXTRA[dist_symbol])? as usize;
+                            if distance > out.len() {
+                                return Err("deflate distance reaches before the output".into());
+                            }
+                            if out.len() + length > max_out {
+                                return Err("decompressed body is over the size limit".into());
+                            }
+                            let start = out.len() - distance;
+                            for offset in 0..length {
+                                let byte = out[start + offset];
+                                out.push(byte);
+                            }
+                        }
+                        _ => return Err("deflate literal/length symbol out of range".into()),
+                    }
+                }
+            }
+            _ => return Err("deflate block type 3 is reserved".into()),
+        }
+        if final_block {
+            break;
+        }
+    }
+    Ok((out, bits.pos.div_ceil(8)))
+}
+
+fn gzip_decompress(data: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut rest = data;
+    if rest.is_empty() {
+        return Err("gzip body is empty".into());
+    }
+    while !rest.is_empty() {
+        if rest.len() < 18 || rest[0] != 0x1f || rest[1] != 0x8b || rest[2] != 8 {
+            return Err("gzip body has a bad header".into());
+        }
+        let flags = rest[3];
+        if flags & 0xe0 != 0 {
+            return Err("gzip body sets reserved flag bits".into());
+        }
+        let mut pos = 10usize;
+        if flags & 0x04 != 0 {
+            // FEXTRA
+            let extra = rest
+                .get(pos..pos + 2)
+                .ok_or("gzip extra field is truncated")?;
+            pos += 2 + u16::from_le_bytes([extra[0], extra[1]]) as usize;
+        }
+        for flag in [0x08u8, 0x10] {
+            // FNAME, FCOMMENT: NUL-terminated.
+            if flags & flag != 0 {
+                let end = rest[pos..]
+                    .iter()
+                    .position(|b| *b == 0)
+                    .ok_or("gzip name/comment is truncated")?;
+                pos += end + 1;
+            }
+        }
+        if flags & 0x02 != 0 {
+            pos += 2; // FHCRC (not verified, as in most readers)
+        }
+        if pos > rest.len() {
+            return Err("gzip header is truncated".into());
+        }
+        let (member, consumed) = inflate_raw(&rest[pos..], max_out - out.len())?;
+        let trailer = rest
+            .get(pos + consumed..pos + consumed + 8)
+            .ok_or("gzip trailer is truncated")?;
+        let crc = u32::from_le_bytes(trailer[..4].try_into().unwrap());
+        let isize = u32::from_le_bytes(trailer[4..].try_into().unwrap());
+        if crc != crc32_ieee(&member) || isize != member.len() as u32 {
+            return Err("gzip CRC-32 / size check failed".into());
+        }
+        out.extend_from_slice(&member);
+        rest = &rest[pos + consumed + 8..];
+    }
+    Ok(out)
+}
+
+fn zlib_decompress(data: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
+    if data.len() < 6 {
+        return Err("zlib body is truncated".into());
+    }
+    let (cmf, flg) = (data[0] as u32, data[1] as u32);
+    if (cmf * 256 + flg) % 31 != 0 || cmf & 0x0f != 8 || cmf >> 4 > 7 {
+        return Err("zlib body has a bad header".into());
+    }
+    if flg & 0x20 != 0 {
+        return Err("zlib preset dictionaries are not supported".into());
+    }
+    let (out, consumed) = inflate_raw(&data[2..], max_out)?;
+    let trailer = data
+        .get(2 + consumed..2 + consumed + 4)
+        .ok_or("zlib Adler-32 trailer is truncated")?;
+    if u32::from_be_bytes(trailer.try_into().unwrap()) != adler32(&out) {
+        return Err("zlib Adler-32 check failed".into());
+    }
+    if 2 + consumed + 4 != data.len() {
+        return Err("zlib body has trailing bytes".into());
+    }
+    Ok(out)
+}
+
+/// Decode one `Content-Encoding` value (a comma list, applied
+/// in order, so decoded in reverse). Unknown codings are an
+/// error naming the coding, never a silent pass-through.
+fn decode_content_encoding(encoding: &str, body: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
+    let mut current = body.to_vec();
+    let codings: Vec<String> = encoding
+        .split(',')
+        .map(|c| c.trim().to_ascii_lowercase())
+        .filter(|c| !c.is_empty())
+        .collect();
+    for coding in codings.iter().rev() {
+        current = match coding.as_str() {
+            "identity" => current,
+            "gzip" | "x-gzip" => gzip_decompress(&current, max_out)?,
+            "deflate" => match zlib_decompress(&current, max_out) {
+                Ok(out) => out,
+                Err(zlib_error) => inflate_raw(&current, max_out)
+                    .map(|(out, _)| out)
+                    .map_err(|_| zlib_error)?,
+            },
+            other => {
+                return Err(format!(
+                    "unsupported Content-Encoding `{other}` (gzip, deflate)"
+                ))
+            }
+        };
+    }
+    Ok(current)
+}
+
+struct DeflateWriter {
+    bytes: Vec<u8>,
+    bit_buffer: u32,
+    bit_count: u32,
+}
+
+impl DeflateWriter {
+    fn new() -> DeflateWriter {
+        DeflateWriter {
+            bytes: Vec::new(),
+            bit_buffer: 0,
+            bit_count: 0,
+        }
+    }
+    fn bits(&mut self, value: u32, count: u32) {
+        self.bit_buffer |= value << self.bit_count;
+        self.bit_count += count;
+        while self.bit_count >= 8 {
+            self.bytes.push((self.bit_buffer & 0xff) as u8);
+            self.bit_buffer >>= 8;
+            self.bit_count -= 8;
+        }
+    }
+    /// Huffman codes are packed most-significant-bit first,
+    /// unlike every other DEFLATE field.
+    fn code(&mut self, code: u32, count: u32) {
+        let reversed = code.reverse_bits() >> (32 - count);
+        self.bits(reversed, count);
+    }
+    fn finish(mut self) -> Vec<u8> {
+        if self.bit_count > 0 {
+            self.bytes.push((self.bit_buffer & 0xff) as u8);
+        }
+        self.bytes
+    }
+}
+
+fn deflate_fixed_literal(writer: &mut DeflateWriter, symbol: u16) {
+    match symbol {
+        0..=143 => writer.code(0x30 + symbol as u32, 8),
+        144..=255 => writer.code(0x190 + (symbol as u32 - 144), 9),
+        256..=279 => writer.code(symbol as u32 - 256, 7),
+        _ => writer.code(0xc0 + (symbol as u32 - 280), 8),
+    }
+}
+
+/// Compress as one fixed-Huffman DEFLATE block: greedy LZ77
+/// over hash chains of 3-byte sequences (32 KiB window,
+/// matches 3..=258). Not optimal parsing, but real
+/// compression: repetitive registry JSON/text shrinks well
+/// past half, and the caller only sends it when it is
+/// actually smaller than the identity body.
+fn deflate_compress(data: &[u8]) -> Vec<u8> {
+    let mut writer = DeflateWriter::new();
+    writer.bits(1, 1); // BFINAL
+    writer.bits(1, 2); // BTYPE = fixed Huffman
+    const HASH_BITS: u32 = 15;
+    let hash = |at: usize| -> usize {
+        let value = (data[at] as u32) << 16 | (data[at + 1] as u32) << 8 | data[at + 2] as u32;
+        ((value.wrapping_mul(0x9e37_79b1)) >> (32 - HASH_BITS)) as usize
+    };
+    let mut head = vec![usize::MAX; 1 << HASH_BITS];
+    let mut prev = vec![usize::MAX; data.len()];
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let mut best_len = 0usize;
+        let mut best_dist = 0usize;
+        if pos + 3 <= data.len() {
+            let mut candidate = head[hash(pos)];
+            let mut tries = 0;
+            while candidate != usize::MAX && pos - candidate <= 32768 && tries < 32 {
+                let max_len = (data.len() - pos).min(258);
+                let mut len = 0;
+                while len < max_len && data[candidate + len] == data[pos + len] {
+                    len += 1;
+                }
+                if len >= 3 && len > best_len {
+                    best_len = len;
+                    best_dist = pos - candidate;
+                    if len >= max_len {
+                        break;
+                    }
+                }
+                candidate = prev[candidate];
+                tries += 1;
+            }
+        }
+        if best_len >= 3 {
+            // Length symbol: largest base not over the length
+            // (258 is symbol 285 with no extra bits).
+            let mut slot = 28usize;
+            while slot > 0 && DEFLATE_LENGTH_BASE[slot] > best_len {
+                slot -= 1;
+            }
+            deflate_fixed_literal(&mut writer, 257 + slot as u16);
+            let extra = DEFLATE_LENGTH_EXTRA[slot];
+            if extra > 0 {
+                writer.bits((best_len - DEFLATE_LENGTH_BASE[slot]) as u32, extra);
+            }
+            let mut dist_slot = 29usize;
+            while dist_slot > 0 && DEFLATE_DIST_BASE[dist_slot] > best_dist {
+                dist_slot -= 1;
+            }
+            writer.code(dist_slot as u32, 5);
+            let dist_extra = DEFLATE_DIST_EXTRA[dist_slot];
+            if dist_extra > 0 {
+                writer.bits(
+                    (best_dist - DEFLATE_DIST_BASE[dist_slot]) as u32,
+                    dist_extra,
+                );
+            }
+            // Index the positions this match skips over, so
+            // later matches can start inside it.
+            let end = pos + best_len;
+            while pos < end {
+                if pos + 3 <= data.len() {
+                    let slot = hash(pos);
+                    prev[pos] = head[slot];
+                    head[slot] = pos;
+                }
+                pos += 1;
+            }
+        } else {
+            deflate_fixed_literal(&mut writer, data[pos] as u16);
+            if pos + 3 <= data.len() {
+                let slot = hash(pos);
+                prev[pos] = head[slot];
+                head[slot] = pos;
+            }
+            pos += 1;
+        }
+    }
+    deflate_fixed_literal(&mut writer, 256);
+    writer.finish()
+}
+
+fn gzip_compress(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
+    out.extend_from_slice(&deflate_compress(data));
+    out.extend_from_slice(&crc32_ieee(data).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
+}
+
+fn zlib_compress(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0x9c];
+    out.extend_from_slice(&deflate_compress(data));
+    out.extend_from_slice(&adler32(data).to_be_bytes());
+    out
+}
+
+/// Parse a chunked transfer body (RFC 9112 section 7.1):
+/// chunk extensions and trailers accepted, bare-LF lines
+/// tolerated as elsewhere in this codebase, decoded size
+/// capped. Returns the body and the encoded bytes consumed,
+/// so pipelined data after the body stays identifiable.
+fn parse_chunked_body(data: &[u8], max_out: usize) -> Result<(Vec<u8>, usize), String> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let line_end = data[pos..]
+            .iter()
+            .position(|b| *b == b'\n')
+            .map(|offset| pos + offset)
+            .ok_or("chunked body is incomplete")?;
+        let mut line = &data[pos..line_end];
+        if line.last() == Some(&b'\r') {
+            line = &line[..line.len() - 1];
+        }
+        let size_text =
+            std::str::from_utf8(line).map_err(|_| "chunk size line is not ASCII".to_string())?;
+        let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
+            .map_err(|_| format!("malformed chunk size `{size_text}`"))?;
+        pos = line_end + 1;
         if size == 0 {
-            return Some(out);
+            // Trailer section: header lines up to a blank line.
+            loop {
+                let end = data[pos..]
+                    .iter()
+                    .position(|b| *b == b'\n')
+                    .map(|offset| pos + offset)
+                    .ok_or("chunked trailers are incomplete")?;
+                let mut trailer = &data[pos..end];
+                if trailer.last() == Some(&b'\r') {
+                    trailer = &trailer[..trailer.len() - 1];
+                }
+                pos = end + 1;
+                if trailer.is_empty() {
+                    return Ok((out, pos));
+                }
+                if !trailer.contains(&b':') || pos > data.len() {
+                    return Err("malformed chunk trailer line".into());
+                }
+            }
         }
-        if rest.len() < size + 2 || &rest[size..size + 2] != b"\r\n" {
-            return None;
+        if out.len() + size > max_out {
+            return Err("chunked body is over the size limit".into());
         }
-        out.extend_from_slice(&rest[..size]);
-        if out.len() > HTTP_MAX_BODY {
-            return None;
+        let chunk = data
+            .get(pos..pos + size)
+            .ok_or("chunked body is incomplete")?;
+        out.extend_from_slice(chunk);
+        pos += size;
+        // CRLF (or bare LF) after the chunk data.
+        match data.get(pos) {
+            Some(b'\r') if data.get(pos + 1) == Some(&b'\n') => pos += 2,
+            Some(b'\n') => pos += 1,
+            _ => return Err("missing CRLF after chunk".into()),
         }
-        rest = &rest[size + 2..];
     }
 }
 
@@ -8745,6 +9352,7 @@ fn parse_raw_http_response(
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
     let mut location: Option<String> = None;
+    let mut content_encoding = String::new();
     for line in lines {
         if let Some((key, value)) = line.split_once(':') {
             let value = value.trim();
@@ -8752,6 +9360,7 @@ fn parse_raw_http_response(
                 "content-length" => content_length = value.parse().ok(),
                 "transfer-encoding" => chunked = value.to_ascii_lowercase().contains("chunked"),
                 "location" => location = Some(value.to_string()),
+                "content-encoding" => content_encoding = value.to_string(),
                 _ => {}
             }
         }
@@ -8776,6 +9385,10 @@ fn parse_raw_http_response(
             ));
         }
         body.truncate(len);
+    }
+    if !content_encoding.is_empty() {
+        body = decode_content_encoding(&content_encoding, &body, HTTP_MAX_BODY)
+            .map_err(|e| format!("registry {} sent a bad compressed body: {e}", base.display))?;
     }
     if body.len() > HTTP_MAX_BODY {
         return Err(format!(
@@ -9036,6 +9649,9 @@ pub fn registry_serve_tls(
     let tokens = load_registry_tokens(registry)?;
     load_registry_owners(registry)?;
     load_yanked(registry)?;
+    load_registry_accounts(registry)?;
+    load_witness_cosignatures(registry)?;
+    let checkpoint = checkpoint_seed(registry)?;
     let docroot = std::env::temp_dir().join(format!(
         "yev-registry-docroot-{}-{}",
         std::process::id(),
@@ -9055,8 +9671,21 @@ pub fn registry_serve_tls(
         "yev registry: verified {count} package version(s) in {}; \
          publishing {}",
         registry.display(),
-        if active_tokens > 0 {
-            format!("enabled ({active_tokens} active token(s))")
+        if active_tokens > 0 || account_signup_enabled() {
+            format!(
+                "enabled ({active_tokens} active token(s), self-service signup {}, \
+                 transparency checkpoint {})",
+                if account_signup_enabled() {
+                    "on"
+                } else {
+                    "off"
+                },
+                if checkpoint.is_some() {
+                    "signed"
+                } else {
+                    "unsigned (yevc registry witness-init)"
+                }
+            )
         } else {
             "disabled (no tokens configured; read-only)".to_string()
         }
@@ -9293,6 +9922,10 @@ pub struct RegistryToken {
     pub sha256: String,
     pub created: u64,
     pub revoked: bool,
+    /// Optional human label (self-service token management,
+    /// closure batch 9); empty for operator-issued tokens and
+    /// for state files written before labels existed.
+    pub label: String,
 }
 
 impl RegistryToken {
@@ -9339,6 +9972,11 @@ fn load_registry_tokens(registry: &std::path::Path) -> Result<Vec<RegistryToken>
             sha256,
             created: item.get("created").and_then(Json::as_u64).unwrap_or(0),
             revoked: matches!(item.get("revoked"), Some(Json::Bool(true))),
+            label: item
+                .get("label")
+                .and_then(Json::as_str)
+                .unwrap_or_default()
+                .to_string(),
         });
     }
     Ok(tokens)
@@ -9352,11 +9990,12 @@ fn save_registry_tokens(
         .iter()
         .map(|t| {
             format!(
-                "{{\"owner\":\"{}\",\"sha256\":\"{}\",\"created\":{},\"revoked\":{}}}",
+                "{{\"owner\":\"{}\",\"sha256\":\"{}\",\"created\":{},\"revoked\":{},\"label\":\"{}\"}}",
                 json_escape(&t.owner),
                 t.sha256,
                 t.created,
-                t.revoked
+                t.revoked,
+                json_escape(&t.label)
             )
         })
         .collect();
@@ -9366,6 +10005,31 @@ fn save_registry_tokens(
         text.as_bytes(),
         true,
     )
+}
+
+/// Issue one bearer token for `owner` and store only its
+/// SHA-256. The caller audits (operator token-add and the
+/// self-service account routes audit under their own action).
+fn issue_registry_token(
+    registry: &std::path::Path,
+    owner: &str,
+    label: &str,
+) -> Result<String, String> {
+    if !registry.is_dir() {
+        std::fs::create_dir_all(registry)
+            .map_err(|e| format!("cannot create registry {}: {e}", registry.display()))?;
+    }
+    let mut tokens = load_registry_tokens(registry)?;
+    let token = format!("yev_{}", hex_encode(&generate_seed()?));
+    tokens.push(RegistryToken {
+        owner: owner.to_string(),
+        sha256: sha256_hex(token.as_bytes()),
+        created: unix_now(),
+        revoked: false,
+        label: label.to_string(),
+    });
+    save_registry_tokens(registry, &tokens)?;
+    Ok(token)
 }
 
 /// Create a bearer token for `owner`; returns the token text
@@ -9380,15 +10044,7 @@ pub fn registry_token_add(registry: &std::path::Path, owner: &str) -> Result<Str
         std::fs::create_dir_all(registry)
             .map_err(|e| format!("cannot create registry {}: {e}", registry.display()))?;
     }
-    let mut tokens = load_registry_tokens(registry)?;
-    let token = format!("yev_{}", hex_encode(&generate_seed()?));
-    tokens.push(RegistryToken {
-        owner: owner.to_string(),
-        sha256: sha256_hex(token.as_bytes()),
-        created: unix_now(),
-        revoked: false,
-    });
-    save_registry_tokens(registry, &tokens)?;
+    let token = issue_registry_token(registry, owner, "")?;
     audit_append(registry, "token-add", "", "", owner, "", "ok", "")?;
     Ok(token)
 }
@@ -10054,6 +10710,10 @@ fn parse_tar(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
 
 struct RegistryRequest {
     method: String,
+    /// HTTP version from the request line ("1.1", "1.0", or
+    /// "" for the h2-translated form, which the helper frames
+    /// as HTTP/1.1). Drives keep-alive disposition.
+    version: String,
     /// Percent-decoded path segments (no leading empty segment).
     segments: Vec<String>,
     query: String,
@@ -10114,6 +10774,12 @@ fn parse_registry_request(raw: &[u8]) -> Result<RegistryRequest, (u16, String)> 
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("").to_string();
+    let version = parts
+        .next()
+        .unwrap_or("")
+        .strip_prefix("HTTP/")
+        .unwrap_or("")
+        .to_string();
     if method.is_empty() || target.is_empty() || !target.starts_with('/') {
         return Err((400, "malformed request line".to_string()));
     }
@@ -10155,25 +10821,97 @@ fn parse_registry_request(raw: &[u8]) -> Result<RegistryRequest, (u16, String)> 
     {
         return Err((400, "malformed or conflicting Content-Length".to_string()));
     }
-    let body = match content_length.first().copied().flatten() {
-        Some(length) => {
-            if length > REGISTRY_MAX_UPLOAD {
-                return Err((413, "request body over the 16 MiB limit".to_string()));
+    // Transfer coding (closure batch 9): chunked request
+    // bodies are decoded here as well as in the TLS helper
+    // (which frames them into Content-Length form), so every
+    // transport and direct caller gets the same rules. A
+    // request carrying both Transfer-Encoding and
+    // Content-Length is refused outright (request-smuggling
+    // shape), as is a non-chunked final transfer coding.
+    let transfer_encoding: Vec<String> = headers
+        .iter()
+        .filter(|(key, _)| key == "transfer-encoding")
+        .map(|(_, value)| value.to_ascii_lowercase())
+        .collect();
+    let chunked = transfer_encoding
+        .iter()
+        .flat_map(|value| value.split(','))
+        .map(|coding| coding.trim().split(';').next().unwrap_or("").trim())
+        .next_back()
+        == Some("chunked");
+    if !transfer_encoding.is_empty() && !chunked {
+        return Err((
+            501,
+            "unsupported Transfer-Encoding (only chunked)".to_string(),
+        ));
+    }
+    if chunked && !content_length.is_empty() {
+        return Err((
+            400,
+            "Transfer-Encoding and Content-Length together are refused".to_string(),
+        ));
+    }
+    let encoded_body = if chunked {
+        match parse_chunked_body(&raw[header_end..], REGISTRY_MAX_UPLOAD) {
+            Ok((body, _consumed)) => body,
+            Err(e) if e.contains("over the size limit") => {
+                return Err((413, "request body over the 16 MiB limit".to_string()))
             }
-            if raw.len() - header_end < length {
-                return Err((400, "request body closed early".to_string()));
-            }
-            raw[header_end..header_end + length].to_vec()
+            Err(e) => return Err((400, format!("malformed chunked body: {e}"))),
         }
-        None => {
-            if matches!(method.as_str(), "PUT" | "POST") {
-                return Err((411, "Content-Length required".to_string()));
+    } else {
+        match content_length.first().copied().flatten() {
+            Some(length) => {
+                if length > REGISTRY_MAX_UPLOAD {
+                    return Err((413, "request body over the 16 MiB limit".to_string()));
+                }
+                if raw.len() - header_end < length {
+                    return Err((400, "request body closed early".to_string()));
+                }
+                raw[header_end..header_end + length].to_vec()
             }
-            Vec::new()
+            None => {
+                if matches!(method.as_str(), "PUT" | "POST") {
+                    return Err((
+                        411,
+                        "Content-Length or chunked Transfer-Encoding required".to_string(),
+                    ));
+                }
+                Vec::new()
+            }
+        }
+    };
+    // Content coding (closure batch 9): gzip/deflate request
+    // bodies are decoded before routing, capped at the same
+    // 16 MiB as an identity body, so compression cannot be
+    // used to smuggle an oversized publish past the cap.
+    let content_encoding: Vec<String> = headers
+        .iter()
+        .filter(|(key, _)| key == "content-encoding")
+        .map(|(_, value)| value.clone())
+        .collect();
+    let body = if content_encoding.is_empty() {
+        encoded_body
+    } else {
+        match decode_content_encoding(
+            &content_encoding.join(","),
+            &encoded_body,
+            REGISTRY_MAX_UPLOAD,
+        ) {
+            Ok(body) => body,
+            Err(e) if e.contains("over the size limit") => {
+                return Err((
+                    413,
+                    "decompressed request body over the 16 MiB limit".into(),
+                ))
+            }
+            Err(e) if e.starts_with("unsupported Content-Encoding") => return Err((415, e)),
+            Err(e) => return Err((400, format!("malformed compressed body: {e}"))),
         }
     };
     Ok(RegistryRequest {
         method,
+        version,
         segments,
         query,
         headers,
@@ -10185,6 +10923,7 @@ fn registry_status_text(status: u16) -> &'static str {
     match status {
         200 => "OK",
         201 => "Created",
+        202 => "Accepted",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -10194,6 +10933,8 @@ fn registry_status_text(status: u16) -> &'static str {
         410 => "Gone",
         411 => "Length Required",
         413 => "Content Too Large",
+        415 => "Unsupported Media Type",
+        423 => "Locked",
         422 => "Unprocessable Content",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
@@ -10203,18 +10944,166 @@ fn registry_status_text(status: u16) -> &'static str {
     }
 }
 
+/// Per-request response disposition (closure batch 9):
+/// content coding the client accepted, whether the
+/// connection stays open, and an optional Retry-After for
+/// 429s. Set by `registry_handle_request` from the raw
+/// request head on the serving thread (thread-local, so
+/// concurrent connections never share it) and read by every
+/// response builder, so all routes -- including errors and
+/// HEAD, whose Content-Length must match the GET it stands
+/// for -- answer consistently. The h2 translator drops the
+/// Connection header and keeps Content-Encoding, as RFC
+/// 9113 requires.
+#[derive(Clone, Default)]
+struct RegistryResponseContext {
+    accept_gzip: bool,
+    accept_deflate: bool,
+    keep_alive: bool,
+    retry_after: Option<u64>,
+}
+
+thread_local! {
+    static REGISTRY_RESPONSE_CONTEXT: std::cell::RefCell<RegistryResponseContext> =
+        const { std::cell::RefCell::new(RegistryResponseContext {
+            accept_gzip: false,
+            accept_deflate: false,
+            keep_alive: false,
+            retry_after: None,
+        }) };
+}
+
+/// Read Accept-Encoding / Connection / version out of a raw
+/// request head. Deliberately a small head scan, not the
+/// full parse: the context must exist even when the full
+/// parse then refuses the request.
+fn registry_response_context(raw: &[u8]) -> RegistryResponseContext {
+    let header_end = find_subslice(raw, b"\r\n\r\n")
+        .map(|pos| pos + 4)
+        .or_else(|| find_subslice(raw, b"\n\n").map(|pos| pos + 2))
+        .unwrap_or(raw.len().min(HTTP_MAX_HEADER));
+    let head = String::from_utf8_lossy(&raw[..header_end.min(raw.len())]);
+    let mut lines = head.lines();
+    let version = lines
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(2)
+        .unwrap_or("")
+        .strip_prefix("HTTP/")
+        .unwrap_or("")
+        .to_string();
+    let mut context = RegistryResponseContext {
+        // HTTP/1.1 keeps alive unless told to close; HTTP/1.0
+        // closes unless it asks to keep alive (RFC 9112 9.3).
+        keep_alive: version != "1.0",
+        ..Default::default()
+    };
+    let (mut gzip, mut deflate, mut star) = (None, None, None);
+    for line in lines {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        match key.trim().to_ascii_lowercase().as_str() {
+            "accept-encoding" => {
+                // Explicit entries win over "*": "gzip;q=0, *"
+                // must not gzip, and "*;q=0, gzip" may.
+                for coding in value.split(',') {
+                    let mut parts = coding.split(';');
+                    let name = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+                    let refused = parts.any(|param| {
+                        let param = param.trim().to_ascii_lowercase();
+                        param
+                            .strip_prefix("q=")
+                            .and_then(|q| q.parse::<f32>().ok())
+                            .is_some_and(|q| q == 0.0)
+                    });
+                    match name.as_str() {
+                        "gzip" | "x-gzip" => gzip = Some(!refused),
+                        "deflate" => deflate = Some(!refused),
+                        "*" => star = Some(!refused),
+                        _ => {}
+                    }
+                }
+            }
+            "connection" => {
+                for token in value.split(',') {
+                    match token.trim().to_ascii_lowercase().as_str() {
+                        "close" => context.keep_alive = false,
+                        "keep-alive" => context.keep_alive = true,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    context.accept_gzip = gzip.or(star).unwrap_or(false);
+    context.accept_deflate = deflate.or(star).unwrap_or(false);
+    context
+}
+
 fn registry_response(status: u16, content_type: &str, body: &[u8], head_only: bool) -> Vec<u8> {
+    let context = REGISTRY_RESPONSE_CONTEXT.with(|cell| cell.borrow().clone());
+    // Compress only when the client accepted a coding, the
+    // body is large enough to be worth it, and the result is
+    // actually smaller -- an incompressible package file is
+    // served identity rather than grown. HEAD computes the
+    // same coding so its Content-Length matches the GET.
+    let mut encoding: Option<&str> = None;
+    let mut coded: Vec<u8> = Vec::new();
+    if body.len() >= 256 && (context.accept_gzip || context.accept_deflate) {
+        if context.accept_gzip {
+            coded = gzip_compress(body);
+            encoding = Some("gzip");
+        } else {
+            coded = zlib_compress(body);
+            encoding = Some("deflate");
+        }
+        if coded.len() >= body.len() {
+            encoding = None;
+            coded = Vec::new();
+        }
+    }
+    let served: &[u8] = if encoding.is_some() { &coded } else { body };
     let mut out = format!(
         "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\n\
-         Content-Length: {}\r\nConnection: close\r\n\r\n",
+         Content-Length: {}\r\n",
         registry_status_text(status),
-        body.len()
-    )
-    .into_bytes();
+        served.len()
+    );
+    if let Some(encoding) = encoding {
+        out.push_str(&format!(
+            "Content-Encoding: {encoding}\r\nVary: Accept-Encoding\r\n"
+        ));
+    }
+    if status == 429 {
+        if let Some(seconds) = context.retry_after {
+            out.push_str(&format!("Retry-After: {seconds}\r\n"));
+        }
+    }
+    out.push_str(if context.keep_alive {
+        "Connection: keep-alive\r\n\r\n"
+    } else {
+        "Connection: close\r\n\r\n"
+    });
+    let mut out = out.into_bytes();
     if !head_only {
-        out.extend_from_slice(body);
+        out.extend_from_slice(served);
     }
     out
+}
+
+/// A 429 with an honest Retry-After, for the rate limits.
+fn registry_rate_limited_response(message: &str, retry_after: u64) -> Vec<u8> {
+    REGISTRY_RESPONSE_CONTEXT.with(|cell| {
+        cell.borrow_mut().retry_after = Some(retry_after.max(1));
+    });
+    let response = registry_error_response(429, message);
+    REGISTRY_RESPONSE_CONTEXT.with(|cell| {
+        cell.borrow_mut().retry_after = None;
+    });
+    response
 }
 
 fn registry_json_response(status: u16, body: &str, head_only: bool) -> Vec<u8> {
@@ -11872,6 +12761,1678 @@ fn query_param(query: &str, key: &str) -> String {
     String::new()
 }
 
+// --- Self-service accounts (closure batch 9) ---------------------------
+//
+// Signup is operator opt-in (`YEV_REGISTRY_SIGNUP=1`): a
+// registry that never enabled it keeps its previous posture
+// exactly (operator-issued tokens only, read-only without
+// them). With signup on, the whole account lifecycle is
+// self-service over the same TLS transport:
+//
+//   POST /accounts/signup            {username,email,password}
+//   POST /accounts/verify            {username,token}
+//   POST /accounts/login             {username,password[,totp]}
+//   POST /accounts/password-reset    {username} or {email}
+//   POST /accounts/password-reset/confirm {username,token,password}
+//   GET  /accounts/me                (Bearer)
+//   GET  /accounts/tokens            (Bearer)
+//   POST /accounts/tokens            (Bearer) {label}
+//   POST /accounts/tokens/revoke     (Bearer) {id}
+//   POST /accounts/password          (Bearer) {current,password}
+//   POST /accounts/totp/enroll       (Bearer)
+//   POST /accounts/totp/confirm      (Bearer) {code}
+//   POST /accounts/totp/disable      (Bearer) {password,code}
+//
+// Passwords are stored as PBKDF2-HMAC-SHA256 (per-account
+// salt, iteration count stored beside the hash); verification
+// and reset tokens are stored only as SHA-256 hashes, expire
+// (24 h / 1 h), and are single-use. The clear token is never
+// returned over HTTP: it is appended to a private mail spool
+// (`.registry/mail-outbox.jsonl`, mode 0600) for the
+// operator's mailer to drain and deliver -- the registry
+// itself sends no mail, and a hosted deployment wires its
+// mail provider to that spool. Login issues an ordinary
+// registry bearer token (owner = username), so publishing,
+// ownership and signer pinning work unchanged. TOTP is
+// RFC 6238 with HMAC-SHA-256 (authenticator apps take
+// `algorithm=SHA256` from the otpauth URI). Every account
+// event is audited; passwords and tokens never reach the
+// audit log. OAuth / trusted publishing against an external
+// identity provider is not claimed: that needs a chosen IdP.
+
+fn sha256_bytes(data: &[u8]) -> Vec<u8> {
+    sha256_digest(data).to_vec()
+}
+
+fn hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        key_block[..32].copy_from_slice(&sha256_bytes(key));
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner: Vec<u8> = key_block.iter().map(|b| b ^ 0x36).collect();
+    inner.extend_from_slice(message);
+    let inner_hash = sha256_bytes(&inner);
+    let mut outer: Vec<u8> = key_block.iter().map(|b| b ^ 0x5c).collect();
+    outer.extend_from_slice(&inner_hash);
+    sha256_bytes(&outer)
+}
+
+fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> Vec<u8> {
+    let mut block = salt.to_vec();
+    block.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = hmac_sha256(password, &block);
+    let mut out = u.clone();
+    for _ in 1..iterations.max(1) {
+        u = hmac_sha256(password, &u);
+        for (slot, byte) in out.iter_mut().zip(&u) {
+            *slot ^= byte;
+        }
+    }
+    out
+}
+
+const ACCOUNT_PBKDF2_ITERATIONS: u32 = 120_000;
+const ACCOUNT_VERIFY_TTL: u64 = 24 * 3600;
+const ACCOUNT_RESET_TTL: u64 = 3600;
+const ACCOUNT_LOCK_THRESHOLD: u64 = 10;
+const ACCOUNT_LOCK_SECONDS: u64 = 900;
+
+#[derive(Clone, Default)]
+struct RegistryAccount {
+    username: String,
+    email: String,
+    password_salt: String,
+    password_hash: String,
+    password_iterations: u32,
+    verified: bool,
+    created: u64,
+    verify_hash: String,
+    verify_expires: u64,
+    reset_hash: String,
+    reset_expires: u64,
+    totp_secret: String,
+    totp_pending_secret: String,
+    totp_enabled: bool,
+    totp_last_counter: u64,
+    failed_logins: u64,
+    locked_until: u64,
+}
+
+fn load_registry_accounts(registry: &std::path::Path) -> Result<Vec<RegistryAccount>, String> {
+    let path = registry_state_dir(registry).join("accounts.json");
+    let Some(json) = read_state_json(&path)? else {
+        return Ok(Vec::new());
+    };
+    let items = json
+        .get("accounts")
+        .and_then(Json::as_arr)
+        .ok_or_else(|| format!("registry state {} has no \"accounts\" list", path.display()))?;
+    let text = |item: &Json, key: &str| {
+        item.get(key)
+            .and_then(Json::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let number = |item: &Json, key: &str| item.get(key).and_then(Json::as_u64).unwrap_or(0);
+    let mut accounts = Vec::new();
+    for item in items {
+        let username = text(item, "username");
+        if username.is_empty() {
+            return Err(format!(
+                "registry state {} has an account without username",
+                path.display()
+            ));
+        }
+        accounts.push(RegistryAccount {
+            username,
+            email: text(item, "email"),
+            password_salt: text(item, "password_salt"),
+            password_hash: text(item, "password_hash"),
+            password_iterations: number(item, "password_iterations") as u32,
+            verified: matches!(item.get("verified"), Some(Json::Bool(true))),
+            created: number(item, "created"),
+            verify_hash: text(item, "verify_hash"),
+            verify_expires: number(item, "verify_expires"),
+            reset_hash: text(item, "reset_hash"),
+            reset_expires: number(item, "reset_expires"),
+            totp_secret: text(item, "totp_secret"),
+            totp_pending_secret: text(item, "totp_pending_secret"),
+            totp_enabled: matches!(item.get("totp_enabled"), Some(Json::Bool(true))),
+            totp_last_counter: number(item, "totp_last_counter"),
+            failed_logins: number(item, "failed_logins"),
+            locked_until: number(item, "locked_until"),
+        });
+    }
+    Ok(accounts)
+}
+
+fn save_registry_accounts(
+    registry: &std::path::Path,
+    accounts: &[RegistryAccount],
+) -> Result<(), String> {
+    let items: Vec<String> = accounts
+        .iter()
+        .map(|a| {
+            format!(
+                "{{\"username\":\"{}\",\"email\":\"{}\",\"password_salt\":\"{}\",\
+                 \"password_hash\":\"{}\",\"password_iterations\":{},\"verified\":{},\
+                 \"created\":{},\"verify_hash\":\"{}\",\"verify_expires\":{},\
+                 \"reset_hash\":\"{}\",\"reset_expires\":{},\"totp_secret\":\"{}\",\
+                 \"totp_pending_secret\":\"{}\",\"totp_enabled\":{},\
+                 \"totp_last_counter\":{},\"failed_logins\":{},\"locked_until\":{}}}",
+                json_escape(&a.username),
+                json_escape(&a.email),
+                a.password_salt,
+                a.password_hash,
+                a.password_iterations,
+                a.verified,
+                a.created,
+                a.verify_hash,
+                a.verify_expires,
+                a.reset_hash,
+                a.reset_expires,
+                a.totp_secret,
+                a.totp_pending_secret,
+                a.totp_enabled,
+                a.totp_last_counter,
+                a.failed_logins,
+                a.locked_until
+            )
+        })
+        .collect();
+    let text = format!("{{\"accounts\":[{}]}}\n", items.join(","));
+    // Private: password hashes, TOTP secrets and token hashes.
+    atomic_write(
+        &registry_state_dir(registry).join("accounts.json"),
+        text.as_bytes(),
+        true,
+    )
+}
+
+fn account_signup_enabled() -> bool {
+    std::env::var("YEV_REGISTRY_SIGNUP").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+}
+
+fn account_password_hash(password: &str) -> Result<(String, String, u32), String> {
+    let seed = generate_seed()?;
+    let salt = &seed[..16];
+    let hash = pbkdf2_hmac_sha256(password.as_bytes(), salt, ACCOUNT_PBKDF2_ITERATIONS);
+    Ok((
+        hex_encode(salt),
+        hex_encode(&hash),
+        ACCOUNT_PBKDF2_ITERATIONS,
+    ))
+}
+
+fn account_password_ok(account: &RegistryAccount, password: &str) -> bool {
+    let Some(salt) = hex_decode(&account.password_salt) else {
+        return false;
+    };
+    let iterations = if account.password_iterations == 0 {
+        ACCOUNT_PBKDF2_ITERATIONS
+    } else {
+        account.password_iterations
+    };
+    let hash = pbkdf2_hmac_sha256(password.as_bytes(), &salt, iterations);
+    ct_eq(
+        hex_encode(&hash).as_bytes(),
+        account.password_hash.as_bytes(),
+    )
+}
+
+fn account_password_policy(username: &str, password: &str) -> Result<(), String> {
+    if password.chars().count() < 12 {
+        return Err("password must be at least 12 characters".into());
+    }
+    if password.len() > 256 {
+        return Err("password is too long (max 256 bytes)".into());
+    }
+    if password.eq_ignore_ascii_case(username) {
+        return Err("password must not be the username".into());
+    }
+    Ok(())
+}
+
+fn account_email_ok(email: &str) -> bool {
+    let Some((local, domain)) = email.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && local.len() <= 64
+        && domain.len() >= 3
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && email.len() <= 254
+        && email
+            .chars()
+            .all(|c| c.is_ascii_graphic() && c != '"' && c != '\\')
+}
+
+/// Append one message to the private mail spool for the
+/// operator's mailer. This is the one place a clear
+/// verification/reset token exists on disk; the file is
+/// created mode 0600 and the token expires and is
+/// single-use, so a drained spool should be truncated by
+/// the mailer like any mail queue.
+fn account_mail_spool(
+    registry: &std::path::Path,
+    kind: &str,
+    account: &RegistryAccount,
+    token: &str,
+    expires: u64,
+) -> Result<(), String> {
+    let dir = registry_state_dir(registry);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let path = dir.join("mail-outbox.jsonl");
+    let line = format!(
+        "{{\"ts\":{},\"kind\":\"{}\",\"to\":\"{}\",\"username\":\"{}\",\
+         \"token\":\"{}\",\"expires\":{}}}\n",
+        unix_now(),
+        json_escape(kind),
+        json_escape(&account.email),
+        json_escape(&account.username),
+        token,
+        expires
+    );
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&path)
+        .map_err(|e| format!("cannot open mail spool {}: {e}", path.display()))?;
+    file.write_all(line.as_bytes())
+        .map_err(|e| format!("cannot write mail spool {}: {e}", path.display()))?;
+    file.sync_all()
+        .map_err(|e| format!("cannot sync mail spool {}: {e}", path.display()))
+}
+
+fn account_error(status: u16, message: &str) -> Vec<u8> {
+    registry_error_response(status, message)
+}
+
+fn account_json(status: u16, body: String) -> Vec<u8> {
+    registry_json_response(status, &body, false)
+}
+
+/// Bearer-authenticate an account route. Unlike package
+/// mutations this is not "disabled" when no tokens exist --
+/// it simply has nobody to authenticate yet.
+fn account_authenticate(
+    registry: &std::path::Path,
+    request: &RegistryRequest,
+) -> Result<String, Vec<u8>> {
+    match registry_authenticate(registry, request) {
+        Ok(RegistryAuth::Owner(owner)) => Ok(owner),
+        Ok(RegistryAuth::Disabled) => Err(account_error(
+            401,
+            "authentication required: send Authorization: Bearer <token>",
+        )),
+        Err((status, message)) => Err(account_error(status, &message)),
+    }
+}
+
+fn base32_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut out = String::new();
+    for chunk in data.chunks(5) {
+        let mut buffer: u64 = 0;
+        for &byte in chunk {
+            buffer = (buffer << 8) | byte as u64;
+        }
+        buffer <<= 8 * (5 - chunk.len());
+        let chars = (chunk.len() * 8).div_ceil(5);
+        for i in 0..chars {
+            let shift = 35 - 5 * i;
+            out.push(ALPHABET[((buffer >> shift) & 31) as usize] as char);
+        }
+    }
+    out
+}
+
+/// RFC 6238 TOTP with HMAC-SHA-256, 30 s step, 6 digits.
+/// Accepts the neighbouring steps for clock skew; the
+/// caller records the matched counter so a code cannot be
+/// replayed inside its window.
+fn totp_match(secret_hex: &str, code: &str, now: u64) -> Option<u64> {
+    let secret = hex_decode(secret_hex)?;
+    let code = code.trim();
+    if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let counter = now / 30;
+    for candidate in [counter.wrapping_sub(1), counter, counter + 1] {
+        let mac = hmac_sha256(&secret, &candidate.to_be_bytes());
+        let offset = (mac[31] & 0x0f) as usize;
+        let value = ((mac[offset] as u32 & 0x7f) << 24)
+            | ((mac[offset + 1] as u32) << 16)
+            | ((mac[offset + 2] as u32) << 8)
+            | mac[offset + 3] as u32;
+        let expected = format!("{:06}", value % 1_000_000);
+        if ct_eq(expected.as_bytes(), code.as_bytes()) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Route one /accounts/* request. Mutations run under the
+/// handler write lock (POST), reads under the read lock.
+fn registry_account_route(
+    registry: &std::path::Path,
+    request: &RegistryRequest,
+    segments: &[&str],
+) -> Vec<u8> {
+    let action = segments.get(1).copied().unwrap_or("");
+    // Fail closed on a broken audit chain before any account
+    // mutation, exactly like package mutations.
+    if request.method == "POST" {
+        if let Err(e) = registry_audit_verify(registry) {
+            return account_error(500, &format!("audit log: {e}"));
+        }
+    }
+    let audit = |action_name: &str, owner: &str, result: &str, detail: &str| {
+        audit_append(registry, action_name, "", "", owner, "", result, detail)
+    };
+    match (request.method.as_str(), segments) {
+        ("POST", ["accounts", "signup"]) => {
+            if !account_signup_enabled() {
+                return account_error(
+                    403,
+                    "self-service signup is not enabled on this registry \
+                     (operator sets YEV_REGISTRY_SIGNUP=1)",
+                );
+            }
+            let json = match request_json(request) {
+                Ok(json) => json,
+                Err((status, message)) => return account_error(status, &message),
+            };
+            let field = |key: &str| {
+                json.get(key)
+                    .and_then(Json::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
+            };
+            let username = field("username");
+            let email = field("email").to_ascii_lowercase();
+            let password = json
+                .get("password")
+                .and_then(Json::as_str)
+                .unwrap_or_default()
+                .to_string();
+            const RESERVED: &[&str] = &[
+                "admin",
+                "administrator",
+                "registry",
+                "system",
+                "local",
+                "root",
+                "support",
+                "yev",
+                "packages",
+                "accounts",
+                "search",
+                "audit",
+                "transparency",
+                "advisories",
+            ];
+            if !valid_package_name(&username)
+                || RESERVED.contains(&username.to_ascii_lowercase().as_str())
+            {
+                return account_error(
+                    400,
+                    "invalid or reserved username (letters, digits, `-`, `_`; max 64)",
+                );
+            }
+            if !account_email_ok(&email) {
+                return account_error(400, "invalid email address");
+            }
+            if let Err(e) = account_password_policy(&username, &password) {
+                return account_error(400, &e);
+            }
+            let mut accounts = match load_registry_accounts(registry) {
+                Ok(accounts) => accounts,
+                Err(e) => return account_error(500, &e),
+            };
+            // A self-service name must never impersonate an
+            // existing operator-token owner or package owner.
+            let taken = accounts
+                .iter()
+                .any(|a| a.username.eq_ignore_ascii_case(&username) || a.email == email)
+                || load_registry_tokens(registry)
+                    .map(|tokens| tokens.iter().any(|t| t.owner == username))
+                    .unwrap_or(true)
+                || load_registry_owners(registry)
+                    .map(|owners| {
+                        owners
+                            .values()
+                            .any(|record| record.owners.iter().any(|o| o == &username))
+                    })
+                    .unwrap_or(true);
+            if taken {
+                let _ = audit(
+                    "account-signup",
+                    &username,
+                    "rejected",
+                    "name or email taken",
+                );
+                return account_error(409, "username or email is already registered");
+            }
+            let (salt, hash, iterations) = match account_password_hash(&password) {
+                Ok(parts) => parts,
+                Err(e) => return account_error(500, &e),
+            };
+            let token = match generate_seed() {
+                Ok(seed) => format!("yev_verify_{}", hex_encode(&seed)),
+                Err(e) => return account_error(500, &e),
+            };
+            let expires = unix_now() + ACCOUNT_VERIFY_TTL;
+            let account = RegistryAccount {
+                username: username.clone(),
+                email,
+                password_salt: salt,
+                password_hash: hash,
+                password_iterations: iterations,
+                verified: false,
+                created: unix_now(),
+                verify_hash: sha256_hex(token.as_bytes()),
+                verify_expires: expires,
+                ..Default::default()
+            };
+            if let Err(e) = account_mail_spool(registry, "verify", &account, &token, expires) {
+                return account_error(500, &e);
+            }
+            accounts.push(account);
+            if let Err(e) = save_registry_accounts(registry, &accounts) {
+                return account_error(500, &e);
+            }
+            if let Err(e) = audit("account-signup", &username, "ok", "") {
+                return account_error(500, &format!("audit log: {e}"));
+            }
+            account_json(
+                201,
+                format!(
+                    "{{\"username\":\"{}\",\"verified\":false,\
+                     \"next\":\"POST /accounts/verify with the token sent to your email\"}}\n",
+                    json_escape(&username)
+                ),
+            )
+        }
+        ("POST", ["accounts", "verify"]) => {
+            let json = match request_json(request) {
+                Ok(json) => json,
+                Err((status, message)) => return account_error(status, &message),
+            };
+            let username = json
+                .get("username")
+                .and_then(Json::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let token = json
+                .get("token")
+                .and_then(Json::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let mut accounts = match load_registry_accounts(registry) {
+                Ok(accounts) => accounts,
+                Err(e) => return account_error(500, &e),
+            };
+            let now = unix_now();
+            let Some(account) = accounts.iter_mut().find(|a| a.username == username) else {
+                return account_error(400, "invalid or expired verification token");
+            };
+            if account.verified {
+                return account_error(409, "account is already verified; log in");
+            }
+            let presented = sha256_hex(token.as_bytes());
+            if account.verify_hash.is_empty()
+                || account.verify_expires < now
+                || !ct_eq(presented.as_bytes(), account.verify_hash.as_bytes())
+            {
+                let _ = audit("account-verify", &username, "rejected", "");
+                return account_error(400, "invalid or expired verification token");
+            }
+            account.verified = true;
+            account.verify_hash = String::new();
+            account.verify_expires = 0;
+            if let Err(e) = save_registry_accounts(registry, &accounts) {
+                return account_error(500, &e);
+            }
+            let issued = match issue_registry_token(registry, &username, "verify") {
+                Ok(token) => token,
+                Err(e) => return account_error(500, &e),
+            };
+            if let Err(e) = audit("account-verify", &username, "ok", "") {
+                return account_error(500, &format!("audit log: {e}"));
+            }
+            account_json(
+                200,
+                format!(
+                    "{{\"username\":\"{}\",\"verified\":true,\"token\":\"{}\",\
+                     \"token_note\":\"shown once; store it as YEV_REGISTRY_TOKEN\"}}\n",
+                    json_escape(&username),
+                    issued
+                ),
+            )
+        }
+        ("POST", ["accounts", "login"]) => {
+            let json = match request_json(request) {
+                Ok(json) => json,
+                Err((status, message)) => return account_error(status, &message),
+            };
+            let username = json
+                .get("username")
+                .and_then(Json::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let password = json
+                .get("password")
+                .and_then(Json::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let totp = json
+                .get("totp")
+                .and_then(Json::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let mut accounts = match load_registry_accounts(registry) {
+                Ok(accounts) => accounts,
+                Err(e) => return account_error(500, &e),
+            };
+            let now = unix_now();
+            let Some(index) = accounts.iter().position(|a| a.username == username) else {
+                // Spend the same PBKDF2 work as a real check,
+                // so unknown users are not obvious by timing.
+                let _ = pbkdf2_hmac_sha256(
+                    password.as_bytes(),
+                    b"yev-registry-dummy",
+                    ACCOUNT_PBKDF2_ITERATIONS,
+                );
+                let _ = audit("account-login", &username, "rejected", "");
+                return account_error(401, "invalid username or password");
+            };
+            if accounts[index].locked_until > now {
+                let retry = accounts[index].locked_until - now;
+                return registry_rate_limited_response(
+                    "account is temporarily locked after repeated failed logins",
+                    retry,
+                );
+            }
+            let password_ok =
+                accounts[index].verified && account_password_ok(&accounts[index], &password);
+            if !password_ok {
+                accounts[index].failed_logins += 1;
+                if accounts[index].failed_logins >= ACCOUNT_LOCK_THRESHOLD {
+                    accounts[index].locked_until = now + ACCOUNT_LOCK_SECONDS;
+                    accounts[index].failed_logins = 0;
+                }
+                let _ = save_registry_accounts(registry, &accounts);
+                let _ = audit("account-login", &username, "rejected", "");
+                return account_error(401, "invalid username or password");
+            }
+            if accounts[index].totp_enabled {
+                let matched = totp_match(&accounts[index].totp_secret, &totp, now);
+                match matched {
+                    Some(counter) if counter > accounts[index].totp_last_counter => {
+                        accounts[index].totp_last_counter = counter;
+                    }
+                    _ => {
+                        accounts[index].failed_logins += 1;
+                        if accounts[index].failed_logins >= ACCOUNT_LOCK_THRESHOLD {
+                            accounts[index].locked_until = now + ACCOUNT_LOCK_SECONDS;
+                            accounts[index].failed_logins = 0;
+                        }
+                        let _ = save_registry_accounts(registry, &accounts);
+                        let _ = audit("account-login", &username, "rejected", "totp");
+                        return account_error(
+                            401,
+                            if totp.is_empty() {
+                                "totp code required"
+                            } else {
+                                "invalid totp code"
+                            },
+                        );
+                    }
+                }
+            }
+            accounts[index].failed_logins = 0;
+            accounts[index].locked_until = 0;
+            if let Err(e) = save_registry_accounts(registry, &accounts) {
+                return account_error(500, &e);
+            }
+            let issued = match issue_registry_token(registry, &username, "login") {
+                Ok(token) => token,
+                Err(e) => return account_error(500, &e),
+            };
+            if let Err(e) = audit("account-login", &username, "ok", "") {
+                return account_error(500, &format!("audit log: {e}"));
+            }
+            account_json(
+                200,
+                format!(
+                    "{{\"username\":\"{}\",\"token\":\"{}\",\
+                     \"token_note\":\"shown once; store it as YEV_REGISTRY_TOKEN\"}}\n",
+                    json_escape(&username),
+                    issued
+                ),
+            )
+        }
+        ("POST", ["accounts", "password-reset"]) => {
+            let json = match request_json(request) {
+                Ok(json) => json,
+                Err((status, message)) => return account_error(status, &message),
+            };
+            let username = json
+                .get("username")
+                .and_then(Json::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let email = json
+                .get("email")
+                .and_then(Json::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            let mut accounts = match load_registry_accounts(registry) {
+                Ok(accounts) => accounts,
+                Err(e) => return account_error(500, &e),
+            };
+            // Always the same answer, account or not: this
+            // route must not enumerate registered names.
+            if let Some(account) = accounts.iter_mut().find(|a| {
+                a.verified
+                    && ((!username.is_empty() && a.username == username)
+                        || (!email.is_empty() && a.email == email))
+            }) {
+                if let Ok(seed) = generate_seed() {
+                    let token = format!("yev_reset_{}", hex_encode(&seed));
+                    let expires = unix_now() + ACCOUNT_RESET_TTL;
+                    account.reset_hash = sha256_hex(token.as_bytes());
+                    account.reset_expires = expires;
+                    let snapshot = account.clone();
+                    if account_mail_spool(registry, "password-reset", &snapshot, &token, expires)
+                        .is_ok()
+                    {
+                        let _ = save_registry_accounts(registry, &accounts);
+                        let _ = audit(
+                            "account-password-reset",
+                            &snapshot.username,
+                            "ok",
+                            "requested",
+                        );
+                    }
+                }
+            }
+            account_json(
+                202,
+                "{\"status\":\"if the account exists, a reset token was sent to its email\"}\n"
+                    .to_string(),
+            )
+        }
+        ("POST", ["accounts", "password-reset", "confirm"]) => {
+            let json = match request_json(request) {
+                Ok(json) => json,
+                Err((status, message)) => return account_error(status, &message),
+            };
+            let username = json
+                .get("username")
+                .and_then(Json::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let token = json
+                .get("token")
+                .and_then(Json::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let password = json
+                .get("password")
+                .and_then(Json::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if let Err(e) = account_password_policy(&username, &password) {
+                return account_error(400, &e);
+            }
+            let mut accounts = match load_registry_accounts(registry) {
+                Ok(accounts) => accounts,
+                Err(e) => return account_error(500, &e),
+            };
+            let now = unix_now();
+            let Some(account) = accounts.iter_mut().find(|a| a.username == username) else {
+                return account_error(400, "invalid or expired reset token");
+            };
+            let presented = sha256_hex(token.as_bytes());
+            if account.reset_hash.is_empty()
+                || account.reset_expires < now
+                || !ct_eq(presented.as_bytes(), account.reset_hash.as_bytes())
+            {
+                let _ = audit("account-password-reset", &username, "rejected", "confirm");
+                return account_error(400, "invalid or expired reset token");
+            }
+            let (salt, hash, iterations) = match account_password_hash(&password) {
+                Ok(parts) => parts,
+                Err(e) => return account_error(500, &e),
+            };
+            account.password_salt = salt;
+            account.password_hash = hash;
+            account.password_iterations = iterations;
+            account.reset_hash = String::new();
+            account.reset_expires = 0;
+            account.failed_logins = 0;
+            account.locked_until = 0;
+            if let Err(e) = save_registry_accounts(registry, &accounts) {
+                return account_error(500, &e);
+            }
+            // A reset revokes every outstanding token: whoever
+            // held one may be why the reset was needed.
+            let _ = registry_token_revoke(registry, &username, None);
+            if let Err(e) = audit("account-password-reset", &username, "ok", "confirmed") {
+                return account_error(500, &format!("audit log: {e}"));
+            }
+            account_json(
+                200,
+                "{\"status\":\"password reset; all previous tokens revoked, log in again\"}\n"
+                    .to_string(),
+            )
+        }
+        ("GET", ["accounts", "me"]) => {
+            let owner = match account_authenticate(registry, request) {
+                Ok(owner) => owner,
+                Err(response) => return response,
+            };
+            let accounts = load_registry_accounts(registry).unwrap_or_default();
+            match accounts.iter().find(|a| a.username == owner) {
+                Some(account) => account_json(
+                    200,
+                    format!(
+                        "{{\"username\":\"{}\",\"email\":\"{}\",\"verified\":{},\
+                         \"created\":{},\"totp_enabled\":{},\"account\":\"self-service\"}}\n",
+                        json_escape(&account.username),
+                        json_escape(&account.email),
+                        account.verified,
+                        account.created,
+                        account.totp_enabled
+                    ),
+                ),
+                // Operator-issued token: a valid owner with no
+                // self-service account behind it.
+                None => account_json(
+                    200,
+                    format!(
+                        "{{\"username\":\"{}\",\"account\":\"operator-issued\"}}\n",
+                        json_escape(&owner)
+                    ),
+                ),
+            }
+        }
+        ("GET", ["accounts", "tokens"]) => {
+            let owner = match account_authenticate(registry, request) {
+                Ok(owner) => owner,
+                Err(response) => return response,
+            };
+            match load_registry_tokens(registry) {
+                Ok(tokens) => {
+                    let items: Vec<String> = tokens
+                        .iter()
+                        .filter(|t| t.owner == owner)
+                        .map(|t| {
+                            format!(
+                                "{{\"id\":\"{}\",\"label\":\"{}\",\"created\":{},\
+                                 \"revoked\":{}}}",
+                                t.id(),
+                                json_escape(&t.label),
+                                t.created,
+                                t.revoked
+                            )
+                        })
+                        .collect();
+                    account_json(200, format!("{{\"tokens\":[{}]}}\n", items.join(",")))
+                }
+                Err(e) => account_error(500, &e),
+            }
+        }
+        ("POST", ["accounts", "tokens"]) => {
+            let owner = match account_authenticate(registry, request) {
+                Ok(owner) => owner,
+                Err(response) => return response,
+            };
+            let label = request_json(request)
+                .ok()
+                .and_then(|json| {
+                    json.get("label")
+                        .and_then(Json::as_str)
+                        .map(|s| s.trim().chars().take(64).collect::<String>())
+                })
+                .unwrap_or_default();
+            match issue_registry_token(registry, &owner, &label) {
+                Ok(issued) => {
+                    if let Err(e) = audit("account-token", &owner, "ok", &label) {
+                        return account_error(500, &format!("audit log: {e}"));
+                    }
+                    account_json(
+                        201,
+                        format!(
+                            "{{\"token\":\"{issued}\",\"label\":\"{}\",\
+                             \"token_note\":\"shown once\"}}\n",
+                            json_escape(&label)
+                        ),
+                    )
+                }
+                Err(e) => account_error(500, &e),
+            }
+        }
+        ("POST", ["accounts", "tokens", "revoke"]) => {
+            let owner = match account_authenticate(registry, request) {
+                Ok(owner) => owner,
+                Err(response) => return response,
+            };
+            let id = match request_json(request).ok().and_then(|json| {
+                json.get("id")
+                    .and_then(Json::as_str)
+                    .map(|s| s.trim().to_string())
+            }) {
+                Some(id) if id.len() >= 8 => id,
+                _ => {
+                    return account_error(
+                        400,
+                        "JSON body needs a token \"id\" (see GET /accounts/tokens)",
+                    )
+                }
+            };
+            // Owner-scoped: the shared revoke only ever
+            // touches this owner's tokens.
+            match registry_token_revoke(registry, &owner, Some(&id)) {
+                Ok(0) => account_error(404, "no active token with that id for this account"),
+                Ok(count) => {
+                    let _ = audit("account-token-revoke", &owner, "ok", &id);
+                    account_json(200, format!("{{\"revoked\":{count}}}\n"))
+                }
+                Err(e) => account_error(500, &e),
+            }
+        }
+        ("POST", ["accounts", "password"]) => {
+            let owner = match account_authenticate(registry, request) {
+                Ok(owner) => owner,
+                Err(response) => return response,
+            };
+            let json = match request_json(request) {
+                Ok(json) => json,
+                Err((status, message)) => return account_error(status, &message),
+            };
+            let current = json
+                .get("current")
+                .and_then(Json::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let password = json
+                .get("password")
+                .and_then(Json::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if let Err(e) = account_password_policy(&owner, &password) {
+                return account_error(400, &e);
+            }
+            let mut accounts = match load_registry_accounts(registry) {
+                Ok(accounts) => accounts,
+                Err(e) => return account_error(500, &e),
+            };
+            let Some(account) = accounts.iter_mut().find(|a| a.username == owner) else {
+                return account_error(403, "operator-issued tokens have no account password");
+            };
+            if !account_password_ok(account, &current) {
+                let _ = audit("account-password", &owner, "rejected", "");
+                return account_error(401, "current password is incorrect");
+            }
+            let (salt, hash, iterations) = match account_password_hash(&password) {
+                Ok(parts) => parts,
+                Err(e) => return account_error(500, &e),
+            };
+            account.password_salt = salt;
+            account.password_hash = hash;
+            account.password_iterations = iterations;
+            if let Err(e) = save_registry_accounts(registry, &accounts) {
+                return account_error(500, &e);
+            }
+            let _ = registry_token_revoke(registry, &owner, None);
+            let issued = match issue_registry_token(registry, &owner, "password-change") {
+                Ok(token) => token,
+                Err(e) => return account_error(500, &e),
+            };
+            if let Err(e) = audit("account-password", &owner, "ok", "") {
+                return account_error(500, &format!("audit log: {e}"));
+            }
+            account_json(
+                200,
+                format!(
+                    "{{\"status\":\"password changed; previous tokens revoked\",\
+                     \"token\":\"{issued}\"}}\n"
+                ),
+            )
+        }
+        ("POST", ["accounts", "totp", "enroll"]) => {
+            let owner = match account_authenticate(registry, request) {
+                Ok(owner) => owner,
+                Err(response) => return response,
+            };
+            let mut accounts = match load_registry_accounts(registry) {
+                Ok(accounts) => accounts,
+                Err(e) => return account_error(500, &e),
+            };
+            let Some(account) = accounts.iter_mut().find(|a| a.username == owner) else {
+                return account_error(403, "operator-issued tokens have no account");
+            };
+            if account.totp_enabled {
+                return account_error(409, "totp is already enabled; disable it first");
+            }
+            let seed = match generate_seed() {
+                Ok(seed) => seed,
+                Err(e) => return account_error(500, &e),
+            };
+            account.totp_pending_secret = hex_encode(&seed[..20]);
+            let secret_base32 = base32_encode(&seed[..20]);
+            if let Err(e) = save_registry_accounts(registry, &accounts) {
+                return account_error(500, &e);
+            }
+            let _ = audit("account-totp", &owner, "ok", "enroll");
+            account_json(
+                200,
+                format!(
+                    "{{\"secret\":\"{secret_base32}\",\
+                     \"otpauth\":\"otpauth://totp/YEV%20Registry:{}?secret={secret_base32}\
+                     &issuer=YEV%20Registry&algorithm=SHA256&digits=6&period=30\",\
+                     \"next\":\"POST /accounts/totp/confirm with a code from your authenticator\"}}\n",
+                    json_escape(&owner)
+                ),
+            )
+        }
+        ("POST", ["accounts", "totp", "confirm"]) => {
+            let owner = match account_authenticate(registry, request) {
+                Ok(owner) => owner,
+                Err(response) => return response,
+            };
+            let code = request_json(request)
+                .ok()
+                .and_then(|json| {
+                    json.get("code")
+                        .and_then(Json::as_str)
+                        .map(|s| s.trim().to_string())
+                })
+                .unwrap_or_default();
+            let mut accounts = match load_registry_accounts(registry) {
+                Ok(accounts) => accounts,
+                Err(e) => return account_error(500, &e),
+            };
+            let Some(account) = accounts.iter_mut().find(|a| a.username == owner) else {
+                return account_error(403, "operator-issued tokens have no account");
+            };
+            if account.totp_pending_secret.is_empty() {
+                return account_error(409, "no totp enrollment in progress");
+            }
+            match totp_match(&account.totp_pending_secret, &code, unix_now()) {
+                Some(counter) => {
+                    account.totp_secret = std::mem::take(&mut account.totp_pending_secret);
+                    account.totp_enabled = true;
+                    account.totp_last_counter = counter;
+                    if let Err(e) = save_registry_accounts(registry, &accounts) {
+                        return account_error(500, &e);
+                    }
+                    let _ = audit("account-totp", &owner, "ok", "enabled");
+                    account_json(200, "{\"totp_enabled\":true}\n".to_string())
+                }
+                None => account_error(401, "invalid totp code"),
+            }
+        }
+        ("POST", ["accounts", "totp", "disable"]) => {
+            let owner = match account_authenticate(registry, request) {
+                Ok(owner) => owner,
+                Err(response) => return response,
+            };
+            let json = match request_json(request) {
+                Ok(json) => json,
+                Err((status, message)) => return account_error(status, &message),
+            };
+            let password = json
+                .get("password")
+                .and_then(Json::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let code = json
+                .get("code")
+                .and_then(Json::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let mut accounts = match load_registry_accounts(registry) {
+                Ok(accounts) => accounts,
+                Err(e) => return account_error(500, &e),
+            };
+            let Some(account) = accounts.iter_mut().find(|a| a.username == owner) else {
+                return account_error(403, "operator-issued tokens have no account");
+            };
+            if !account.totp_enabled {
+                return account_error(409, "totp is not enabled");
+            }
+            if !account_password_ok(account, &password)
+                || totp_match(&account.totp_secret, &code, unix_now()).is_none()
+            {
+                let _ = audit("account-totp", &owner, "rejected", "disable");
+                return account_error(401, "password or totp code is incorrect");
+            }
+            account.totp_enabled = false;
+            account.totp_secret = String::new();
+            account.totp_pending_secret = String::new();
+            if let Err(e) = save_registry_accounts(registry, &accounts) {
+                return account_error(500, &e);
+            }
+            let _ = audit("account-totp", &owner, "ok", "disabled");
+            account_json(200, "{\"totp_enabled\":false}\n".to_string())
+        }
+        _ => {
+            let _ = action;
+            account_error(404, "unknown account route")
+        }
+    }
+}
+
+// --- Transparency witnessing (closure batch 9) -------------------------
+//
+// The audit chain was tamper-evident locally and its head
+// could be anchored by hand (`GET /audit/head`). Now the
+// registry publishes a signed checkpoint over a Merkle tree
+// (RFC 6962 hashing: leaf SHA-256(0x00 || entry-hash), node
+// SHA-256(0x01 || left || right), largest-power-of-two
+// split) of the audit entry hashes, inclusion proofs for
+// any entry, and accepts cosignatures from independent
+// witnesses:
+//
+//   GET  /transparency/checkpoint   signed tree head + cosigs
+//   GET  /transparency/proof/{seq}  inclusion proof (1-based)
+//   GET  /transparency/log?offset=&limit=
+//   GET  /transparency/witnesses
+//   POST /transparency/witness      {entries,head,root,ts,
+//                                    witness,name,signature}
+//
+// The checkpoint signing key is operator-created
+// (`yevc registry witness-init <dir>` writes
+// `.registry/checkpoint.key`, mode 0600, refusing to
+// overwrite; or YEV_REGISTRY_CHECKPOINT_KEY_FILE points at a
+// `yevc keygen` file). Without a key the checkpoint is
+// served unsigned and says so. A witness runs
+// `yevc registry witness https://… --key witness.yevkey`:
+// it fetches the checkpoint, verifies the registry
+// signature when present, signs the same canonical message
+// with its own key, and posts the cosignature; the registry
+// verifies it against the recomputed tree for that entry
+// count (a cosignature for a forked or future head is
+// refused) and serves it beside the checkpoint. Running
+// independent witnesses and comparing checkpoints over time
+// is deployment; the protocol and verification are here.
+
+fn registry_audit_hashes(registry: &std::path::Path) -> Result<Vec<String>, String> {
+    registry_audit_verify(registry)?;
+    let path = audit_log_path(registry);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let mut hashes = Vec::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let json = parse_json(line).map_err(|e| format!("audit log is corrupt: {e}"))?;
+        let hash = json
+            .get("hash")
+            .and_then(Json::as_str)
+            .unwrap_or_default()
+            .to_string();
+        hashes.push(hash);
+    }
+    Ok(hashes)
+}
+
+fn merkle_leaf_hash(entry_hash: &str) -> String {
+    let mut data = vec![0u8];
+    data.extend_from_slice(&hex_decode(entry_hash).unwrap_or_default());
+    sha256_hex(&data)
+}
+
+fn merkle_node_hash(left: &str, right: &str) -> String {
+    let mut data = vec![1u8];
+    data.extend_from_slice(&hex_decode(left).unwrap_or_default());
+    data.extend_from_slice(&hex_decode(right).unwrap_or_default());
+    sha256_hex(&data)
+}
+
+fn merkle_root_of(hashes: &[String]) -> String {
+    match hashes.len() {
+        0 => sha256_hex(b""),
+        1 => merkle_leaf_hash(&hashes[0]),
+        n => {
+            let split = (usize::BITS - (n - 1).leading_zeros() - 1) as usize;
+            let k = 1usize << split;
+            merkle_node_hash(&merkle_root_of(&hashes[..k]), &merkle_root_of(&hashes[k..]))
+        }
+    }
+}
+
+/// Inclusion proof steps, leaf to root: each step is
+/// (sibling hash, sibling_is_left). Folding the leaf hash
+/// through the steps in order yields the root.
+fn merkle_proof_of(hashes: &[String], index: usize) -> Vec<(String, bool)> {
+    if hashes.len() <= 1 {
+        return Vec::new();
+    }
+    let n = hashes.len();
+    let split = (usize::BITS - (n - 1).leading_zeros() - 1) as usize;
+    let k = 1usize << split;
+    if index < k {
+        let mut proof = merkle_proof_of(&hashes[..k], index);
+        proof.push((merkle_root_of(&hashes[k..]), false));
+        proof
+    } else {
+        let mut proof = merkle_proof_of(&hashes[k..], index - k);
+        proof.push((merkle_root_of(&hashes[..k]), true));
+        proof
+    }
+}
+
+/// The exact bytes a checkpoint signature (registry or
+/// witness) covers.
+pub fn registry_checkpoint_message(entries: u64, head: &str, root: &str, ts: u64) -> String {
+    format!("yev-registry-checkpoint v1\nentries={entries}\nhead={head}\nroot={root}\nts={ts}\n")
+}
+
+fn checkpoint_seed(registry: &std::path::Path) -> Result<Option<[u8; 32]>, String> {
+    if let Ok(path) = std::env::var("YEV_REGISTRY_CHECKPOINT_KEY_FILE") {
+        if !path.is_empty() {
+            return load_signing_seed(std::path::Path::new(&path)).map(Some);
+        }
+    }
+    let path = registry_state_dir(registry).join("checkpoint.key");
+    if path.is_file() {
+        return load_signing_seed(&path).map(Some);
+    }
+    Ok(None)
+}
+
+/// Create the checkpoint signing key (`yevc registry
+/// witness-init`); returns the public key hex. Refuses to
+/// overwrite an existing key -- rotating it is a deliberate
+/// operator act with a new key announced to witnesses.
+pub fn registry_witness_init(registry: &std::path::Path) -> Result<String, String> {
+    registry_audit_verify(registry)?;
+    let path = registry_state_dir(registry).join("checkpoint.key");
+    if path.exists() {
+        return Err(format!(
+            "checkpoint key {} already exists; refusing to overwrite it",
+            path.display()
+        ));
+    }
+    let seed = generate_seed()?;
+    let text = format!(
+        "# YEV registry checkpoint signing seed -- keep secret\n{}\n",
+        hex_encode(&seed)
+    );
+    atomic_write(&path, text.as_bytes(), true)?;
+    let public = hex_encode(&ed25519_public_key(&seed));
+    audit_append(
+        registry,
+        "witness-init",
+        "",
+        "",
+        "local",
+        &key_fingerprint(&public),
+        "ok",
+        "",
+    )?;
+    Ok(public)
+}
+
+#[derive(Clone)]
+struct WitnessCosignature {
+    entries: u64,
+    head: String,
+    root: String,
+    ts: u64,
+    witness: String,
+    name: String,
+    signature: String,
+}
+
+fn load_witness_cosignatures(
+    registry: &std::path::Path,
+) -> Result<Vec<WitnessCosignature>, String> {
+    let path = registry_state_dir(registry).join("witnesses.json");
+    let Some(json) = read_state_json(&path)? else {
+        return Ok(Vec::new());
+    };
+    let items = json
+        .get("witnesses")
+        .and_then(Json::as_arr)
+        .ok_or_else(|| {
+            format!(
+                "registry state {} has no \"witnesses\" list",
+                path.display()
+            )
+        })?;
+    let text = |item: &Json, key: &str| {
+        item.get(key)
+            .and_then(Json::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    Ok(items
+        .iter()
+        .map(|item| WitnessCosignature {
+            entries: item.get("entries").and_then(Json::as_u64).unwrap_or(0),
+            head: text(item, "head"),
+            root: text(item, "root"),
+            ts: item.get("ts").and_then(Json::as_u64).unwrap_or(0),
+            witness: text(item, "witness"),
+            name: text(item, "name"),
+            signature: text(item, "signature"),
+        })
+        .collect())
+}
+
+fn save_witness_cosignatures(
+    registry: &std::path::Path,
+    cosignatures: &[WitnessCosignature],
+) -> Result<(), String> {
+    let items: Vec<String> = cosignatures
+        .iter()
+        .map(|c| {
+            format!(
+                "{{\"entries\":{},\"head\":\"{}\",\"root\":\"{}\",\"ts\":{},\
+                 \"witness\":\"{}\",\"name\":\"{}\",\"signature\":\"{}\"}}",
+                c.entries,
+                c.head,
+                c.root,
+                c.ts,
+                c.witness,
+                json_escape(&c.name),
+                c.signature
+            )
+        })
+        .collect();
+    let text = format!("{{\"witnesses\":[{}]}}\n", items.join(","));
+    atomic_write(
+        &registry_state_dir(registry).join("witnesses.json"),
+        text.as_bytes(),
+        false,
+    )
+}
+
+fn cosignature_json(c: &WitnessCosignature) -> String {
+    format!(
+        "{{\"entries\":{},\"head\":\"{}\",\"root\":\"{}\",\"ts\":{},\
+         \"witness\":\"{}\",\"name\":\"{}\",\"signature\":\"{}\"}}",
+        c.entries,
+        c.head,
+        c.root,
+        c.ts,
+        c.witness,
+        json_escape(&c.name),
+        c.signature
+    )
+}
+
+/// Signed checkpoint JSON for the current audit tree, with
+/// the cosignatures that match this exact head.
+pub fn registry_checkpoint_json(registry: &std::path::Path) -> Result<String, String> {
+    let hashes = registry_audit_hashes(registry)?;
+    let entries = hashes.len() as u64;
+    let head = hashes.last().cloned().unwrap_or_else(|| "0".repeat(64));
+    let root = merkle_root_of(&hashes);
+    let ts = unix_now();
+    let cosignatures: Vec<String> = load_witness_cosignatures(registry)
+        .unwrap_or_default()
+        .iter()
+        .filter(|c| c.entries == entries && c.root == root && c.head == head)
+        .map(cosignature_json)
+        .collect();
+    match checkpoint_seed(registry)? {
+        Some(seed) => {
+            let message = registry_checkpoint_message(entries, &head, &root, ts);
+            Ok(format!(
+                "{{\"entries\":{entries},\"head\":\"{head}\",\"root\":\"{root}\",\
+                 \"ts\":{ts},\"signed\":true,\"signer\":\"{}\",\"signature\":\"{}\",\
+                 \"cosignatures\":[{}]}}\n",
+                hex_encode(&ed25519_public_key(&seed)),
+                hex_encode(&ed25519_sign(&seed, message.as_bytes())),
+                cosignatures.join(",")
+            ))
+        }
+        None => Ok(format!(
+            "{{\"entries\":{entries},\"head\":\"{head}\",\"root\":\"{root}\",\
+             \"ts\":{ts},\"signed\":false,\"cosignatures\":[{}],\
+             \"note\":\"operator has not created a checkpoint key \
+             (yevc registry witness-init)\"}}\n",
+            cosignatures.join(",")
+        )),
+    }
+}
+
+fn registry_transparency_route(
+    registry: &std::path::Path,
+    request: &RegistryRequest,
+    segments: &[&str],
+) -> Vec<u8> {
+    let head_only = request.method == "HEAD";
+    match (request.method.as_str(), segments) {
+        ("GET" | "HEAD", ["transparency", "checkpoint"]) => {
+            match registry_checkpoint_json(registry) {
+                Ok(body) => registry_json_response(200, &body, head_only),
+                Err(e) => registry_error_response(500, &e),
+            }
+        }
+        ("GET" | "HEAD", ["transparency", "log"]) => {
+            let offset: usize = query_param(&request.query, "offset").parse().unwrap_or(0);
+            let limit: usize = query_param(&request.query, "limit")
+                .parse()
+                .unwrap_or(100)
+                .min(1000);
+            match registry_audit_hashes(registry) {
+                Ok(hashes) => {
+                    let items: Vec<String> = hashes
+                        .iter()
+                        .enumerate()
+                        .skip(offset)
+                        .take(limit)
+                        .map(|(i, hash)| format!("{{\"seq\":{},\"hash\":\"{hash}\"}}", i + 1))
+                        .collect();
+                    registry_json_response(
+                        200,
+                        &format!(
+                            "{{\"entries\":{},\"offset\":{offset},\"log\":[{}]}}\n",
+                            hashes.len(),
+                            items.join(",")
+                        ),
+                        head_only,
+                    )
+                }
+                Err(e) => registry_error_response(500, &format!("audit log: {e}")),
+            }
+        }
+        ("GET" | "HEAD", ["transparency", "proof", seq]) => {
+            let Ok(seq) = seq.parse::<usize>() else {
+                return registry_error_response(404, "no such audit entry");
+            };
+            match registry_audit_hashes(registry) {
+                Ok(hashes) => {
+                    if seq == 0 || seq > hashes.len() {
+                        return registry_error_response(404, "no such audit entry");
+                    }
+                    let steps: Vec<String> = merkle_proof_of(&hashes, seq - 1)
+                        .iter()
+                        .map(|(hash, sibling_is_left)| {
+                            format!(
+                                "{{\"hash\":\"{hash}\",\"side\":\"{}\"}}",
+                                if *sibling_is_left { "left" } else { "right" }
+                            )
+                        })
+                        .collect();
+                    registry_json_response(
+                        200,
+                        &format!(
+                            "{{\"seq\":{seq},\"entries\":{},\"entry_hash\":\"{}\",\
+                             \"leaf_hash\":\"{}\",\"root\":\"{}\",\"proof\":[{}]}}\n",
+                            hashes.len(),
+                            hashes[seq - 1],
+                            merkle_leaf_hash(&hashes[seq - 1]),
+                            merkle_root_of(&hashes),
+                            steps.join(",")
+                        ),
+                        head_only,
+                    )
+                }
+                Err(e) => registry_error_response(500, &format!("audit log: {e}")),
+            }
+        }
+        ("GET" | "HEAD", ["transparency", "witnesses"]) => {
+            match load_witness_cosignatures(registry) {
+                Ok(cosignatures) => {
+                    let items: Vec<String> = cosignatures.iter().map(cosignature_json).collect();
+                    registry_json_response(
+                        200,
+                        &format!("{{\"witnesses\":[{}]}}\n", items.join(",")),
+                        head_only,
+                    )
+                }
+                Err(e) => registry_error_response(500, &e),
+            }
+        }
+        ("POST", ["transparency", "witness"]) => {
+            if let Err(e) = registry_audit_verify(registry) {
+                return registry_error_response(500, &format!("audit log: {e}"));
+            }
+            let json = match request_json(request) {
+                Ok(json) => json,
+                Err((status, message)) => return registry_error_response(status, &message),
+            };
+            let text = |key: &str| {
+                json.get(key)
+                    .and_then(Json::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase()
+            };
+            let entries = json
+                .get("entries")
+                .and_then(Json::as_u64)
+                .unwrap_or(u64::MAX);
+            let head = text("head");
+            let root = text("root");
+            let ts = json.get("ts").and_then(Json::as_u64).unwrap_or(0);
+            let witness = text("witness");
+            let name: String = json
+                .get("name")
+                .and_then(Json::as_str)
+                .unwrap_or_default()
+                .trim()
+                .chars()
+                .take(64)
+                .collect();
+            let signature = text("signature");
+            let hashes = match registry_audit_hashes(registry) {
+                Ok(hashes) => hashes,
+                Err(e) => return registry_error_response(500, &format!("audit log: {e}")),
+            };
+            if entries as usize > hashes.len() {
+                return registry_error_response(
+                    422,
+                    "cosigned checkpoint is ahead of this registry's audit log",
+                );
+            }
+            let prefix = &hashes[..entries as usize];
+            let expected_head = prefix.last().cloned().unwrap_or_else(|| "0".repeat(64));
+            let expected_root = merkle_root_of(prefix);
+            if head != expected_head || root != expected_root {
+                return registry_error_response(
+                    422,
+                    "cosigned head/root do not match this registry's audit log \
+                     (possible fork)",
+                );
+            }
+            let (Some(public), Some(sig)) = (hex32(&witness), hex64(&signature)) else {
+                return registry_error_response(
+                    400,
+                    "witness must be an Ed25519 public key hex and signature a signature hex",
+                );
+            };
+            let message = registry_checkpoint_message(entries, &head, &root, ts);
+            if !ed25519_verify(&public, message.as_bytes(), &sig) {
+                return registry_error_response(422, "witness signature does not verify");
+            }
+            let mut cosignatures = match load_witness_cosignatures(registry) {
+                Ok(cosignatures) => cosignatures,
+                Err(e) => return registry_error_response(500, &e),
+            };
+            let already = cosignatures
+                .iter()
+                .any(|c| c.entries == entries && c.root == root && c.witness == witness);
+            if !already {
+                if cosignatures.len() >= 1000 {
+                    return registry_error_response(413, "witness cosignature store is full");
+                }
+                cosignatures.push(WitnessCosignature {
+                    entries,
+                    head,
+                    root,
+                    ts,
+                    witness: witness.clone(),
+                    name: name.clone(),
+                    signature,
+                });
+                if let Err(e) = save_witness_cosignatures(registry, &cosignatures) {
+                    return registry_error_response(500, &e);
+                }
+            }
+            // Deliberately not audited: appending to the log
+            // would move the very head being witnessed. The
+            // stored cosignature is the record.
+            registry_json_response(
+                if already { 200 } else { 201 },
+                &format!("{{\"witnessed\":true,\"entries\":{entries},\"duplicate\":{already}}}\n"),
+                false,
+            )
+        }
+        _ => registry_error_response(404, "unknown transparency route"),
+    }
+}
+
+// --- Per-IP rate limit (closure batch 9) -------------------------------
+//
+// `YEV_REGISTRY_RATE_LIMIT_PER_IP_PER_MIN` requests per
+// rolling minute per client IP, across all routes (0 or
+// unset = off, except the account routes, which default to
+// 30/min/IP so signup/login cannot be flooded on a registry
+// that enabled accounts but set no limit; setting the
+// variable to 0 disables even that). The client IP is the
+// transport peer, injected by the TLS helper as
+// `x-yev-internal-peer` after stripping any client-supplied
+// copy -- it is never taken from a client header, except
+// `X-Forwarded-For` when the operator explicitly trusts
+// their reverse proxy (`YEV_REGISTRY_TRUST_PROXY=1`).
+// Buckets are keyed by a hash of the IP and pruned, so the
+// state file does not become a visitor log or grow without
+// bound. This composes with the global and per-credential
+// limits: all configured limits apply.
+
+fn registry_peer_ip(request: &RegistryRequest) -> String {
+    let trust_proxy = std::env::var("YEV_REGISTRY_TRUST_PROXY")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+    if trust_proxy {
+        if let Some(forwarded) = request.header("x-forwarded-for") {
+            let first = forwarded.split(',').next().unwrap_or("").trim();
+            if let Ok(ip) = first.parse::<std::net::IpAddr>() {
+                return ip.to_string();
+            }
+        }
+    }
+    match request
+        .header("x-yev-internal-peer")
+        .and_then(|value| value.trim().parse::<std::net::IpAddr>().ok())
+    {
+        Some(ip) => ip.to_string(),
+        None => "unknown".to_string(),
+    }
+}
+
+/// Ok when the request may proceed; Err(retry_after_seconds)
+/// when this IP is over its limit.
+fn registry_ip_rate_check(
+    registry: &std::path::Path,
+    request: &RegistryRequest,
+    account_route: bool,
+) -> Result<(), u64> {
+    let configured = std::env::var("YEV_REGISTRY_RATE_LIMIT_PER_IP_PER_MIN")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok());
+    let limit = match configured {
+        Some(limit) => limit,
+        None if account_route => 30,
+        None => 0,
+    };
+    if limit == 0 {
+        return Ok(());
+    }
+    let _guard = REGISTRY_COUNTER_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let key = sha256_hex(registry_peer_ip(request).as_bytes())[..32].to_string();
+    let path = registry_state_dir(registry).join("rate-ip.json");
+    let mut buckets: std::collections::BTreeMap<String, Vec<u64>> = Default::default();
+    if let Ok(Some(json)) = read_state_json(&path) {
+        if let Some(Json::Obj(pairs)) = json.get("buckets") {
+            for (name, value) in pairs {
+                if let Some(items) = value.as_arr() {
+                    buckets.insert(
+                        name.clone(),
+                        items.iter().filter_map(|v| v.as_u64()).collect(),
+                    );
+                }
+            }
+        }
+    }
+    let now = unix_now();
+    for times in buckets.values_mut() {
+        times.retain(|ts| now.saturating_sub(*ts) < 60);
+    }
+    buckets.retain(|_, times| !times.is_empty());
+    // Bound the state: a flood of distinct IPs evicts the
+    // stalest buckets instead of growing the file forever.
+    while buckets.len() >= 8192 && !buckets.contains_key(&key) {
+        let stalest = buckets
+            .iter()
+            .min_by_key(|(_, times)| *times.last().unwrap_or(&0))
+            .map(|(name, _)| name.clone());
+        match stalest {
+            Some(name) => {
+                buckets.remove(&name);
+            }
+            None => break,
+        }
+    }
+    let bucket = buckets.entry(key).or_default();
+    if bucket.len() >= limit {
+        let oldest = *bucket.first().unwrap_or(&now);
+        return Err((60u64.saturating_sub(now.saturating_sub(oldest))).max(1));
+    }
+    bucket.push(now);
+    let items: Vec<String> = buckets
+        .iter()
+        .filter(|(_, times)| !times.is_empty())
+        .map(|(name, times)| {
+            format!(
+                "\"{}\":[{}]",
+                json_escape(name),
+                times
+                    .iter()
+                    .map(|t| t.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        })
+        .collect();
+    let text = format!("{{\"buckets\":{{{}}}}}\n", items.join(","));
+    let _ = atomic_write(&path, text.as_bytes(), true);
+    Ok(())
+}
+
 // --- Request router ---------------------------------------------------------
 
 /// Decide the response to one raw HTTP request against a
@@ -11975,7 +14536,10 @@ pub fn registry_handle_request(registry: &std::path::Path, raw: &[u8]) -> Vec<u8
         .split(|b| *b == b' ' || *b == b'\r' || *b == b'\n')
         .next()
         .unwrap_or(b"");
-    if method == b"PUT" || method == b"POST" {
+    REGISTRY_RESPONSE_CONTEXT.with(|cell| {
+        *cell.borrow_mut() = registry_response_context(raw);
+    });
+    let response = if method == b"PUT" || method == b"POST" {
         let _guard = REGISTRY_HANDLER_LOCK
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -11985,7 +14549,11 @@ pub fn registry_handle_request(registry: &std::path::Path, raw: &[u8]) -> Vec<u8
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         registry_handle_request_inner(registry, raw)
-    }
+    };
+    REGISTRY_RESPONSE_CONTEXT.with(|cell| {
+        *cell.borrow_mut() = RegistryResponseContext::default();
+    });
+    response
 }
 
 fn registry_handle_request_inner(registry: &std::path::Path, raw: &[u8]) -> Vec<u8> {
@@ -11995,13 +14563,24 @@ fn registry_handle_request_inner(registry: &std::path::Path, raw: &[u8]) -> Vec<
     };
     let head_only = request.method == "HEAD";
     let segments: Vec<&str> = request.segments.iter().map(String::as_str).collect();
+    // Per-IP limit (closure batch 9) first: it is the
+    // cheapest abuse control and covers account routes by
+    // default. All configured limits compose.
+    let account_route = segments.first() == Some(&"accounts");
+    if let Err(retry_after) = registry_ip_rate_check(registry, &request, account_route) {
+        return registry_rate_limited_response(
+            "rate limit exceeded for this client IP; retry later \
+             (YEV_REGISTRY_RATE_LIMIT_PER_IP_PER_MIN)",
+            retry_after,
+        );
+    }
     // Stage-3 global fixed-window limit (YEV_REGISTRY_RATE_LIMIT,
     // off unless the operator sets it) covers every route,
     // reads included, exactly as stage 3 shipped it.
     if !registry_global_rate_ok(registry) {
-        return registry_error_response(
-            429,
+        return registry_rate_limited_response(
             "rate limit exceeded; retry shortly (YEV_REGISTRY_RATE_LIMIT)",
+            60 - (unix_now() % 60),
         );
     }
     // Stage-7 per-credential limit on mutations and search
@@ -12013,9 +14592,9 @@ fn registry_handle_request_inner(registry: &std::path::Path, raw: &[u8]) -> Vec<
         || segments.first() == Some(&"search")
         || segments.as_slice() == ["packages"];
     if rate_limited_route && !registry_rate_ok(registry, &request) {
-        return registry_error_response(
-            429,
-            "rate limit exceeded; retry after a minute              (YEV_REGISTRY_RATE_LIMIT_PER_MIN)",
+        return registry_rate_limited_response(
+            "rate limit exceeded; retry after a minute (YEV_REGISTRY_RATE_LIMIT_PER_MIN)",
+            60,
         );
     }
     match segments.as_slice() {
@@ -12026,13 +14605,15 @@ fn registry_handle_request_inner(registry: &std::path::Path, raw: &[u8]) -> Vec<
                     "{\"name\":\"yev-registry\",\"protocol\":1,\
                      \"index\":\"GET /packages/{name}\",\
                      \"publish\":\"PUT /packages/{name}/{version} (Bearer token, signed tar)\",\
-                     \"yank\":\"POST /packages/{name}/{version}/yank\",\"search\":\"GET /search?q=\",\"search-packages\":\"GET /packages?q={text}&limit=\",\"owners\":\"POST /packages/{name}/owners\",\"rotate-signer\":\"POST /packages/{name}/rotate-signer\",\"channel\":\"POST /packages/{name}/{version}/channel\",\"channels\":\"POST /packages/{name}/channels/{stable|beta|nightly}\",\"advisory\":\"POST /packages/{name}/{version}/advisory\",\"advisories\":\"GET /advisories\",\"package-advisories\":\"GET /packages/{name}/advisories\",\"sbom\":\"GET /packages/{name}/{version}/sbom.json\",\"audit-head\":\"GET /audit/head\",\"blocklist\":\"operator .registry/blocked.json (yevc registry block|unblock|blocked)\"}\n",
+                     \"yank\":\"POST /packages/{name}/{version}/yank\",\"search\":\"GET /search?q=\",\"search-packages\":\"GET /packages?q={text}&limit=\",\"owners\":\"POST /packages/{name}/owners\",\"rotate-signer\":\"POST /packages/{name}/rotate-signer\",\"channel\":\"POST /packages/{name}/{version}/channel\",\"channels\":\"POST /packages/{name}/channels/{stable|beta|nightly}\",\"advisory\":\"POST /packages/{name}/{version}/advisory\",\"advisories\":\"GET /advisories\",\"package-advisories\":\"GET /packages/{name}/advisories\",\"sbom\":\"GET /packages/{name}/{version}/sbom.json\",\"audit-head\":\"GET /audit/head\",\"blocklist\":\"operator .registry/blocked.json (yevc registry block|unblock|blocked)\",\"accounts\":\"POST /accounts/signup|verify|login|password-reset (signup when YEV_REGISTRY_SIGNUP=1)\",\"transparency\":\"GET /transparency/checkpoint|proof/{seq}|log|witnesses, POST /transparency/witness\",\"content-coding\":\"gzip, deflate (request and response)\",\"transfer-coding\":\"chunked request bodies\"}\n",
                     head_only,
                 )
             } else {
                 registry_error_response(405, "method not allowed")
             }
         }
+        ["accounts", ..] => registry_account_route(registry, &request, &segments),
+        ["transparency", ..] => registry_transparency_route(registry, &request, &segments),
         // Stage-3 search route, alongside stage-7 GET /search:
         // same results JSON, stage-3 defaults (limit 50, cap
         // 500). Blocked names are hidden by the shared search.
@@ -12657,33 +15238,83 @@ fn registry_client_request(
     content_type: &str,
     body: &[u8],
 ) -> Result<(u16, String), String> {
-    let base = parse_http_base(base_url)?;
-    if !base.https {
-        return Err(format!(
-            "refusing to send a registry token over plain http ({}); \
-             publishing and yanking require an https:// registry",
-            base.display
-        ));
-    }
     if token.trim().is_empty() {
         return Err(
-            "no registry token: set YEV_REGISTRY_TOKEN (from `yevc registry token add`)"
+            "no registry token: set YEV_REGISTRY_TOKEN (from `yevc registry token add`, \
+             or sign up / log in where self-service accounts are enabled)"
                 .to_string(),
         );
     }
+    registry_client_request_auth(base_url, method, path, Some(token), content_type, body)
+}
+
+/// Client request with optional bearer auth: account signup/
+/// login and witness cosigning are public routes (their own
+/// credentials ride in the body / signature), everything
+/// else goes through the token-required wrapper above.
+/// Responses may arrive gzip/deflate coded -- we ask for
+/// both and `parse_raw_http_response` decodes.
+fn registry_client_request_auth(
+    base_url: &str,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    content_type: &str,
+    body: &[u8],
+) -> Result<(u16, String), String> {
+    let base = parse_http_base(base_url)?;
+    if !base.https {
+        return Err(format!(
+            "refusing to send registry credentials over plain http ({}); \
+             registry accounts and publishing require an https:// registry",
+            base.display
+        ));
+    }
+    let auth = token
+        .map(|t| format!("Authorization: Bearer {}\r\n", t.trim()))
+        .unwrap_or_default();
     let mut request = format!(
-        "{method} {}{path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: yevc\r\n\
-         Authorization: Bearer {}\r\nContent-Type: {content_type}\r\n\
+        "{method} {}{path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: yevc\r\n{auth}\
+         Content-Type: {content_type}\r\nAccept-Encoding: gzip, deflate\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n",
         base.prefix,
         base.authority,
-        token.trim(),
         body.len()
     )
     .into_bytes();
     request.extend_from_slice(body);
     let (status, response_body) = https_send_raw(&base, &request)?;
     Ok((status, String::from_utf8_lossy(&response_body).to_string()))
+}
+
+/// POST one JSON body to a public https registry route
+/// (account signup/verify/login/reset, witness cosigning).
+/// Mandatory TLS verification, no bearer token.
+pub fn registry_post_https_public(
+    base_url: &str,
+    path: &str,
+    json_body: &str,
+) -> Result<String, String> {
+    let (status, body) = registry_client_request_auth(
+        base_url,
+        "POST",
+        path,
+        None,
+        "application/json",
+        json_body.as_bytes(),
+    )?;
+    if (200..300).contains(&status) {
+        Ok(body.trim().to_string())
+    } else {
+        let message = parse_json(&body)
+            .ok()
+            .and_then(|json| json.get("error").and_then(Json::as_str).map(str::to_string))
+            .unwrap_or_else(|| body.trim().to_string());
+        Err(format!(
+            "registry {} refused POST {path} ({status}): {message}",
+            base_url.trim_end_matches('/')
+        ))
+    }
 }
 
 fn registry_client_result(
@@ -12802,7 +15433,7 @@ pub fn registry_get_https(base_url: &str, path: &str) -> Result<String, String> 
     }
     let request = format!(
         "GET {}{path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: yevc\r\n\
-         Connection: close\r\n\r\n",
+         Accept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n",
         base.prefix, base.authority
     );
     let (status, body) = https_send_raw(&base, request.as_bytes())?;
@@ -13688,6 +16319,389 @@ mod registry_tests {
         assert!(statuses.iter().all(|s| *s == 200), "{statuses:?}");
         assert_eq!(load_downloads(&registry).unwrap()["mathx"], 24);
         assert!(registry_audit_verify(&registry).is_ok());
+    }
+
+    #[test]
+    fn closure9_content_coding_vectors() {
+        // Vectors produced by Python zlib/gzip (independent
+        // implementation), dynamic-Huffman blocks included.
+        let hello = "hello yev registry\n".repeat(20);
+        let zlib =
+            hex_decode("78dacb48cdc9c957a84c2d53284a4dcf2c2e29aae4ca1815a28f1000d0608f5d").unwrap();
+        assert_eq!(zlib_decompress(&zlib, 1 << 20).unwrap(), hello.as_bytes());
+        let gzip = hex_decode(
+            "1f8b0800000000000203cb48cdc9c957a84c2d53284a4dcf2c2e29aae4ca1815a28f1000\
+             425e8bf47c010000",
+        )
+        .unwrap();
+        assert_eq!(gzip_decompress(&gzip, 1 << 20).unwrap(), hello.as_bytes());
+        // Multi-member gzip and the output cap.
+        let mut two = gzip.clone();
+        two.extend_from_slice(&gzip);
+        assert_eq!(gzip_decompress(&two, 1 << 20).unwrap().len(), 760);
+        assert!(gzip_decompress(&gzip, 100).is_err());
+        let mut corrupt = gzip.clone();
+        let last = corrupt.len() - 5;
+        corrupt[last] ^= 0xff;
+        assert!(gzip_decompress(&corrupt, 1 << 20).is_err());
+        // Our compressor round-trips through our inflater and
+        // actually shrinks repetitive data; stored/fixed/
+        // dynamic decode paths are covered by the vectors
+        // above and the round-trips below.
+        for data in [
+            Vec::new(),
+            b"a".to_vec(),
+            hello.as_bytes().to_vec(),
+            (0..=255u8).cycle().take(100_000).collect::<Vec<u8>>(),
+            (0..50_000u32)
+                .map(|i| (i.wrapping_mul(2654435761) >> 24) as u8)
+                .collect::<Vec<u8>>(),
+        ] {
+            assert_eq!(
+                gzip_decompress(&gzip_compress(&data), 1 << 22).unwrap(),
+                data
+            );
+            assert_eq!(
+                zlib_decompress(&zlib_compress(&data), 1 << 22).unwrap(),
+                data
+            );
+        }
+        assert!(gzip_compress(hello.as_bytes()).len() < hello.len() / 2);
+        assert!(decode_content_encoding("br", b"x", 100).is_err());
+        assert_eq!(
+            decode_content_encoding("gzip", &gzip, 1 << 20).unwrap(),
+            hello.as_bytes()
+        );
+    }
+
+    #[test]
+    fn closure9_chunked_and_compressed_publish() {
+        let registry = temp_registry("chunked");
+        let alice = registry_token_add(&registry, "alice").unwrap();
+        let tar = signed_tar(&[7u8; 32], "1.0.0", LIB);
+        // gzip body, chunked framing with an extension and a
+        // trailer, no Content-Length.
+        let coded = gzip_compress(&tar);
+        let mut raw = format!(
+            "PUT /packages/mathx/1.0.0 HTTP/1.1\r\nHost: registry.test\r\n\
+             Authorization: Bearer {alice}\r\nContent-Encoding: gzip\r\n\
+             Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        let half = coded.len() / 2;
+        raw.extend_from_slice(format!("{half:x};ext=1\r\n").as_bytes());
+        raw.extend_from_slice(&coded[..half]);
+        raw.extend_from_slice(b"\r\n");
+        raw.extend_from_slice(format!("{:x}\r\n", coded.len() - half).as_bytes());
+        raw.extend_from_slice(&coded[half..]);
+        raw.extend_from_slice(b"\r\n0\r\nX-Trailer: done\r\n\r\n");
+        let response = registry_handle_request(&registry, &raw);
+        let text = String::from_utf8_lossy(&response);
+        assert!(text.starts_with("HTTP/1.1 201"), "{text}");
+        // Both framings together are refused (smuggling shape).
+        let mut raw = format!(
+            "PUT /packages/mathx/1.0.1 HTTP/1.1\r\nHost: registry.test\r\n\
+             Authorization: Bearer {alice}\r\nContent-Length: 3\r\n\
+             Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        )
+        .into_bytes();
+        raw.extend_from_slice(b"abc");
+        let response = registry_handle_request(&registry, &raw);
+        assert!(
+            String::from_utf8_lossy(&response).starts_with("HTTP/1.1 400"),
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+        // Unknown content coding is 415, not a silent pass.
+        let (status, _) = {
+            let raw = format!(
+                "POST /packages/mathx/1.0.0/yank HTTP/1.1\r\nHost: registry.test\r\n\
+                 Authorization: Bearer {alice}\r\nContent-Encoding: br\r\n\
+                 Content-Length: 2\r\n\r\n{{}}"
+            );
+            let response = registry_handle_request(&registry, raw.as_bytes());
+            let text = String::from_utf8_lossy(&response).to_string();
+            (
+                text.split_whitespace()
+                    .nth(1)
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .unwrap_or(0),
+                text,
+            )
+        };
+        assert_eq!(status, 415);
+    }
+
+    #[test]
+    fn closure9_keep_alive_and_gzip_response() {
+        let registry = temp_registry("keepalive");
+        let alice = registry_token_add(&registry, "alice").unwrap();
+        let big_lib = format!("// {}\n{LIB}", "padding ".repeat(200));
+        let tar = signed_tar(&[7u8; 32], "1.0.0", &big_lib);
+        let (status, body) = request(
+            &registry,
+            "PUT",
+            "/packages/mathx/1.0.0",
+            Some(&alice),
+            &tar,
+        );
+        assert_eq!(status, 201, "{body}");
+        let raw = |head: &str| {
+            registry_handle_request(
+                &registry,
+                format!("GET /packages/mathx/1.0.0/files/src/lib.yev {head}\r\nHost: registry.test\r\nAccept-Encoding: gzip\r\n\r\n")
+                    .as_bytes(),
+            )
+        };
+        // HTTP/1.1 default: keep-alive, gzip body that
+        // inflates to the file, Vary stated.
+        let response = raw("HTTP/1.1");
+        let split = find_subslice(&response, b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&response[..split]).to_string();
+        assert!(head.contains("Connection: keep-alive"), "{head}");
+        assert!(head.contains("Content-Encoding: gzip"), "{head}");
+        assert!(head.contains("Vary: Accept-Encoding"), "{head}");
+        assert_eq!(
+            gzip_decompress(&response[split + 4..], 1 << 20).unwrap(),
+            big_lib.as_bytes()
+        );
+        // Explicit close and HTTP/1.0 default close; HTTP/1.0
+        // with keep-alive stays open.
+        let response = registry_handle_request(
+            &registry,
+            b"GET / HTTP/1.1\r\nHost: registry.test\r\nConnection: close\r\n\r\n",
+        );
+        assert!(String::from_utf8_lossy(&response).contains("Connection: close"));
+        let response =
+            registry_handle_request(&registry, b"GET / HTTP/1.0\r\nHost: registry.test\r\n\r\n");
+        assert!(String::from_utf8_lossy(&response).contains("Connection: close"));
+        let response = registry_handle_request(
+            &registry,
+            b"GET / HTTP/1.0\r\nHost: registry.test\r\nConnection: keep-alive\r\n\r\n",
+        );
+        assert!(String::from_utf8_lossy(&response).contains("Connection: keep-alive"));
+        // q=0 refuses the coding.
+        let response = registry_handle_request(
+            &registry,
+            b"GET /packages/mathx/1.0.0/files/src/lib.yev HTTP/1.1\r\nHost: registry.test\r\nAccept-Encoding: gzip;q=0\r\nConnection: close\r\n\r\n",
+        );
+        assert!(!String::from_utf8_lossy(&response).contains("Content-Encoding"));
+    }
+
+    #[test]
+    fn closure9_pbkdf2_and_totp_vectors() {
+        // RFC 7914 PBKDF2-HMAC-SHA256 vector.
+        assert_eq!(
+            hex_encode(&pbkdf2_hmac_sha256(b"password", b"salt", 1)),
+            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+        );
+        assert_eq!(
+            hex_encode(&pbkdf2_hmac_sha256(b"password", b"salt", 4096)),
+            "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
+        );
+        // TOTP: fixed secret/counter checked against an
+        // independent HMAC-SHA-256 computation in the check
+        // script; here the window and replay rules.
+        let secret = hex_encode(b"12345678901234567890");
+        let now = 1_700_000_000u64;
+        let counter = now / 30;
+        let mac = hmac_sha256(b"12345678901234567890", &counter.to_be_bytes());
+        let offset = (mac[31] & 0x0f) as usize;
+        let value = ((mac[offset] as u32 & 0x7f) << 24)
+            | ((mac[offset + 1] as u32) << 16)
+            | ((mac[offset + 2] as u32) << 8)
+            | mac[offset + 3] as u32;
+        let code = format!("{:06}", value % 1_000_000);
+        assert_eq!(totp_match(&secret, &code, now), Some(counter));
+        assert_eq!(totp_match(&secret, "000000", now), None);
+        assert_eq!(base32_encode(b"12345678901234567890").len(), 32);
+    }
+
+    #[test]
+    fn closure9_self_service_account_flow() {
+        std::env::set_var("YEV_REGISTRY_SIGNUP", "1");
+        let registry = temp_registry("accounts");
+        let post = |path: &str, body: &str| request(&registry, "POST", path, None, body.as_bytes());
+        let (status, body) = post(
+            "/accounts/signup",
+            "{\"username\":\"carol\",\"email\":\"carol@example.com\",\
+             \"password\":\"correct horse battery\"}",
+        );
+        assert_eq!(status, 201, "{body}");
+        // Duplicate and weak-password refusals.
+        let (status, _) = post(
+            "/accounts/signup",
+            "{\"username\":\"carol\",\"email\":\"other@example.com\",\
+             \"password\":\"correct horse battery\"}",
+        );
+        assert_eq!(status, 409);
+        let (status, _) = post(
+            "/accounts/signup",
+            "{\"username\":\"dave\",\"email\":\"dave@example.com\",\"password\":\"short\"}",
+        );
+        assert_eq!(status, 400);
+        // Login before verification fails generically; the
+        // verification token is only in the mail spool.
+        let (status, _) = post(
+            "/accounts/login",
+            "{\"username\":\"carol\",\"password\":\"correct horse battery\"}",
+        );
+        assert_eq!(status, 401);
+        let spool = std::fs::read_to_string(registry.join(".registry/mail-outbox.jsonl")).unwrap();
+        let token = spool
+            .split("\"token\":\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap()
+            .to_string();
+        assert!(!body.contains(&token));
+        let (status, body) = post(
+            "/accounts/verify",
+            &format!("{{\"username\":\"carol\",\"token\":\"{token}\"}}"),
+        );
+        assert_eq!(status, 200, "{body}");
+        let issued = body
+            .split("\"token\":\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap()
+            .to_string();
+        // The issued token publishes like an operator token.
+        let tar = signed_tar(&[9u8; 32], "1.0.0", LIB);
+        let (status, body) = request(
+            &registry,
+            "PUT",
+            "/packages/mathx/1.0.0",
+            Some(&issued),
+            &tar,
+        );
+        assert_eq!(status, 201, "{body}");
+        // Wrong password, then login, then reset revokes.
+        let (status, _) = post(
+            "/accounts/login",
+            "{\"username\":\"carol\",\"password\":\"wrong password here\"}",
+        );
+        assert_eq!(status, 401);
+        let (status, body) = post(
+            "/accounts/login",
+            "{\"username\":\"carol\",\"password\":\"correct horse battery\"}",
+        );
+        assert_eq!(status, 200, "{body}");
+        let (status, _) = post("/accounts/password-reset", "{\"username\":\"carol\"}");
+        assert_eq!(status, 202);
+        let (status, _) = post("/accounts/password-reset", "{\"username\":\"nobody\"}");
+        assert_eq!(status, 202);
+        let spool = std::fs::read_to_string(registry.join(".registry/mail-outbox.jsonl")).unwrap();
+        let reset = spool
+            .lines()
+            .last()
+            .and_then(|line| line.split("\"token\":\"").nth(1))
+            .and_then(|rest| rest.split('"').next())
+            .unwrap()
+            .to_string();
+        let (status, body) = post(
+            "/accounts/password-reset/confirm",
+            &format!(
+                "{{\"username\":\"carol\",\"token\":\"{reset}\",\
+                 \"password\":\"a brand new password\"}}"
+            ),
+        );
+        assert_eq!(status, 200, "{body}");
+        // Old token revoked by the reset; new password works.
+        let (status, _) = request(&registry, "GET", "/accounts/me", Some(&issued), &[]);
+        assert_eq!(status, 401);
+        let (status, _) = post(
+            "/accounts/login",
+            "{\"username\":\"carol\",\"password\":\"a brand new password\"}",
+        );
+        assert_eq!(status, 200);
+        assert!(registry_audit_verify(&registry).is_ok());
+        let audit = std::fs::read_to_string(registry.join(".registry/audit.log")).unwrap();
+        assert!(!audit.contains("correct horse"));
+        assert!(!audit.contains(&issued));
+    }
+
+    #[test]
+    fn closure9_transparency_checkpoint_and_witness() {
+        let registry = temp_registry("transparency");
+        let alice = registry_token_add(&registry, "alice").unwrap();
+        let tar = signed_tar(&[7u8; 32], "1.0.0", LIB);
+        let (status, _) = request(
+            &registry,
+            "PUT",
+            "/packages/mathx/1.0.0",
+            Some(&alice),
+            &tar,
+        );
+        assert_eq!(status, 201);
+        let public = registry_witness_init(&registry).unwrap();
+        assert!(registry_witness_init(&registry).is_err());
+        let checkpoint = registry_checkpoint_json(&registry).unwrap();
+        let json = parse_json(&checkpoint).unwrap();
+        let entries = json.get("entries").and_then(Json::as_u64).unwrap();
+        let head = json.get("head").and_then(Json::as_str).unwrap().to_string();
+        let root = json.get("root").and_then(Json::as_str).unwrap().to_string();
+        let ts = json.get("ts").and_then(Json::as_u64).unwrap();
+        assert_eq!(
+            json.get("signer").and_then(Json::as_str),
+            Some(public.as_str())
+        );
+        let message = registry_checkpoint_message(entries, &head, &root, ts);
+        let signer: [u8; 32] = hex_decode(&public).unwrap().try_into().unwrap();
+        let signature: [u8; 64] = hex_decode(json.get("signature").and_then(Json::as_str).unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert!(ed25519_verify(&signer, message.as_bytes(), &signature));
+        // Inclusion proof folds to the root for every entry.
+        let hashes = registry_audit_hashes(&registry).unwrap();
+        assert_eq!(hashes.len() as u64, entries);
+        for (index, hash) in hashes.iter().enumerate() {
+            let mut current = merkle_leaf_hash(hash);
+            for (sibling, sibling_is_left) in merkle_proof_of(&hashes, index) {
+                current = if sibling_is_left {
+                    merkle_node_hash(&sibling, &current)
+                } else {
+                    merkle_node_hash(&current, &sibling)
+                };
+            }
+            assert_eq!(current, root, "proof for seq {}", index + 1);
+        }
+        // A witness cosigns; a forked head is refused.
+        let witness_seed = [42u8; 32];
+        let witness = hex_encode(&ed25519_public_key(&witness_seed));
+        let body = format!(
+            "{{\"entries\":{entries},\"head\":\"{head}\",\"root\":\"{root}\",\
+             \"ts\":{ts},\"witness\":\"{witness}\",\"name\":\"test-witness\",\
+             \"signature\":\"{}\"}}",
+            hex_encode(&ed25519_sign(&witness_seed, message.as_bytes()))
+        );
+        let (status, response) = request(
+            &registry,
+            "POST",
+            "/transparency/witness",
+            None,
+            body.as_bytes(),
+        );
+        assert_eq!(status, 201, "{response}");
+        let checkpoint = registry_checkpoint_json(&registry).unwrap();
+        assert!(checkpoint.contains(&witness), "{checkpoint}");
+        let forked_root = sha256_hex(b"fork");
+        let fork_message = registry_checkpoint_message(entries, &head, &forked_root, ts);
+        let body = format!(
+            "{{\"entries\":{entries},\"head\":\"{head}\",\"root\":\"{forked_root}\",\
+             \"ts\":{ts},\"witness\":\"{witness}\",\
+             \"signature\":\"{}\"}}",
+            hex_encode(&ed25519_sign(&witness_seed, fork_message.as_bytes()))
+        );
+        let (status, _) = request(
+            &registry,
+            "POST",
+            "/transparency/witness",
+            None,
+            body.as_bytes(),
+        );
+        assert_eq!(status, 422);
     }
 }
 
