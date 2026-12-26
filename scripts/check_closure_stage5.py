@@ -935,7 +935,10 @@ def scheduler_checks(tmp):
         conn, _ = listener.accept()
         conn.settimeout(10)
         read_exact(conn, 24)
-        conn.sendall(frame(4, 0, 0, b""))
+        # SETTINGS_ENABLE_CONNECT_PROTOCOL=1 (RFC 8441):
+        # the client now refuses a tunnel without it.
+        conn.sendall(frame(4, 0, 0,
+                           b"\x00\x08\x00\x00\x00\x01"))
         for _ in range(12):
             ftype, flags, sid, payload = read_frame(conn)
             if ftype == 1:
