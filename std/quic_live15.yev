@@ -1831,3 +1831,183 @@ fn quic18_pacing_tokens(current: Int, capacity: Int,
     }
     return tokens;
 }
+
+// ---------- closure19: RTT estimator + PTO --------
+// RFC 9002 5.3 / 6.2.2, integer microseconds.
+// The live loop owns the clock; the estimator and
+// probe timeout arithmetic close here exactly as
+// the RFC pseudocode states them.
+
+const QUIC19_CLOCK_GRANULARITY_US: Int = 1000;
+
+// Decode an ACK Delay field (RFC 9000 19.3):
+// ack_delay * 2^exponent microseconds. Exponent
+// above 20 is a transport-parameter error; -1.
+fn quic19_ack_delay_decode(encoded: Int,
+        exponent: Int) -> Int {
+    if encoded < 0 || exponent < 0 || exponent > 20 {
+        return 0 - 1;
+    }
+    return encoded << exponent;
+}
+// One RTT sample. smoothed_us == 0 means no sample
+// yet (first sample: smoothed = latest, var =
+// latest/2, min = latest). Otherwise min tracks
+// the smallest latest, and -- only once the
+// handshake is confirmed -- the ack delay (capped
+// at max_ack_delay) is subtracted when it does not
+// take the sample below min_rtt. Returns
+// [smoothed, var, min], [] on invalid input.
+fn quic19_rtt_update(smoothed_us: Int, var_us: Int,
+        min_us: Int, latest_us: Int,
+        ack_delay_us: Int, max_ack_delay_us: Int,
+        handshake_confirmed: Bool) -> List<Int> {
+    if smoothed_us < 0 || var_us < 0 || min_us < 0
+        || latest_us <= 0 || ack_delay_us < 0
+        || max_ack_delay_us < 0 {
+        var bad: List<Int> = [];
+        return bad;
+    }
+    if smoothed_us == 0 {
+        var first: List<Int> = [latest_us,
+            latest_us / 2, latest_us];
+        return first;
+    }
+    var new_min = min_us;
+    if min_us == 0 || latest_us < min_us {
+        new_min = latest_us;
+    }
+    var adjusted = latest_us;
+    if handshake_confirmed {
+        var delay = ack_delay_us;
+        if delay > max_ack_delay_us {
+            delay = max_ack_delay_us;
+        }
+        if latest_us >= new_min + delay {
+            adjusted = latest_us - delay;
+        }
+    }
+    var diff = smoothed_us - adjusted;
+    if diff < 0 {
+        diff = 0 - diff;
+    }
+    let new_var = var_us * 3 / 4 + diff / 4;
+    let new_smoothed = smoothed_us * 7 / 8
+        + adjusted / 8;
+    var out: List<Int> = [new_smoothed, new_var,
+        new_min];
+    return out;
+}
+// Probe timeout (RFC 9002 6.2.1): smoothed +
+// max(4*var, granularity) + max_ack_delay, doubled
+// per consecutive PTO expiry (backoff 0..10).
+// -1 on invalid input or no RTT sample yet.
+fn quic19_pto_us(smoothed_us: Int, var_us: Int,
+        max_ack_delay_us: Int, backoff: Int) -> Int {
+    if smoothed_us <= 0 || var_us < 0
+        || max_ack_delay_us < 0 || backoff < 0
+        || backoff > 10 {
+        return 0 - 1;
+    }
+    var margin = var_us * 4;
+    if margin < QUIC19_CLOCK_GRANULARITY_US {
+        margin = QUIC19_CLOCK_GRANULARITY_US;
+    }
+    return (smoothed_us + margin + max_ack_delay_us)
+        << backoff;
+}
+
+// ---------- closure20: loss detection ----------
+// RFC 9002 6.1 (packet + time thresholds) and 7.6
+// (persistent congestion), integer microseconds.
+// The live loop owns the sent-packet list and the
+// clock; these are the exact threshold decisions it
+// applies per packet. Additions only: the existing
+// connection loop is not rewired here (named (3)
+// remainder in docs/closure20-d.md).
+
+const QUIC20_PACKET_THRESHOLD: Int = 3;
+const QUIC20_PERSISTENT_THRESHOLD: Int = 3;
+
+// Loss delay (RFC 9002 6.1.2): 9/8 of the larger
+// of latest_rtt and smoothed_rtt. smoothed_us == 0
+// means no smoothed sample yet, so latest stands
+// alone. -1 on invalid input.
+fn quic20_loss_delay_us(latest_us: Int,
+        smoothed_us: Int) -> Int {
+    if latest_us <= 0 || smoothed_us < 0 {
+        return 0 - 1;
+    }
+    var base = latest_us;
+    if smoothed_us > base {
+        base = smoothed_us;
+    }
+    return base * 9 / 8;
+}
+// 1 = declare lost, 0 = not lost, -1 = invalid.
+// A packet at or beyond largest_acked is never
+// declared lost here (it is acked, or not yet
+// covered by an ACK). Below it, loss is declared
+// when at least QUIC20_PACKET_THRESHOLD later
+// packets were acked (6.1.1), or when it was sent
+// at least one loss delay ago (6.1.2).
+fn quic20_packet_lost(packet_number: Int,
+        largest_acked: Int, sent_us: Int,
+        now_us: Int, latest_us: Int,
+        smoothed_us: Int) -> Int {
+    let delay = quic20_loss_delay_us(latest_us,
+                                     smoothed_us);
+    if packet_number < 0 || largest_acked < 0
+        || sent_us < 0 || now_us < sent_us
+        || delay < 0 {
+        return 0 - 1;
+    }
+    if packet_number >= largest_acked {
+        return 0;
+    }
+    if largest_acked - packet_number
+            >= QUIC20_PACKET_THRESHOLD {
+        return 1;
+    }
+    if sent_us <= now_us - delay {
+        return 1;
+    }
+    return 0;
+}
+// Persistent congestion duration (RFC 9002 7.6.2):
+// the PTO (without max_ack_delay doubled, i.e.
+// smoothed + max(4*var, granularity) +
+// max_ack_delay) times the threshold of 3.
+// -1 when there is no RTT sample / invalid input.
+fn quic20_persistent_congestion_us(
+        smoothed_us: Int, var_us: Int,
+        max_ack_delay_us: Int) -> Int {
+    let pto = quic19_pto_us(smoothed_us, var_us,
+                            max_ack_delay_us, 0);
+    if pto < 0 {
+        return 0 - 1;
+    }
+    return pto * QUIC20_PERSISTENT_THRESHOLD;
+}
+// 1 = the loss span exceeds the persistent
+// congestion duration (collapse cwnd to minimum,
+// RFC 9002 7.6.1), 0 = it does not, -1 = invalid.
+// The caller ensures every packet in the span was
+// ack-eliciting and in flight; this owns only the
+// duration comparison, which is strict (>).
+fn quic20_is_persistent_congestion(
+        first_loss_us: Int, last_loss_us: Int,
+        smoothed_us: Int, var_us: Int,
+        max_ack_delay_us: Int) -> Int {
+    let duration = quic20_persistent_congestion_us(
+        smoothed_us, var_us, max_ack_delay_us);
+    if first_loss_us < 0
+        || last_loss_us < first_loss_us
+        || duration < 0 {
+        return 0 - 1;
+    }
+    if last_loss_us - first_loss_us > duration {
+        return 1;
+    }
+    return 0;
+}

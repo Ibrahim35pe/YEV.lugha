@@ -2183,7 +2183,10 @@ fn plugin_sandbox_starts_with(name: &String, prefix: &String) -> Bool {
 // Permission an identifier needs: "" = none, "!" = always
 // refused in the sandbox, otherwise a known permission.
 fn plugin_sandbox_permission_for(name: &String) -> String {
-    if name == "extern" || name == "unsafe" || name == "macro" || name == "spawn" || name == "spawn_cancellable" || name == "exit" || name == "panic" || name == "input" {
+    // Closure batch 20: assert* panics the host like
+    // panic; async/actor/await start work the call
+    // quota cannot bound, like spawn.
+    if name == "extern" || name == "unsafe" || name == "macro" || name == "spawn" || name == "spawn_cancellable" || name == "exit" || name == "panic" || name == "input" || name == "assert" || name == "assert_eq" || name == "assert_ne" || name == "async" || name == "actor" || name == "await" {
         return "!";
     }
     if name == "print" || name == "println" || name == "eprint" || name == "eprintln" {
