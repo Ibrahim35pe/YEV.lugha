@@ -1,0 +1,135 @@
+// Stage 12-13 closure outside-developer trial: QUIC v2 +
+// 0-RTT decision, regex byte mode over invalid UTF-8,
+// UTS #46 domains, DNS zone IXFR diff/apply, maps Plus
+// Code, contacts VFREEBUSY, video HLS key/byterange/PDT,
+// sensors FFT -- exercised the way an application
+// developer would write it.
+//
+// Build: yevc build examples/stage1213_closure.yev -o /tmp/s1213
+import "../std/quic.yev";
+import "../std/regex.yev";
+import "../std/net.yev";
+import "../std/dns.yev";
+import "../std/maps.yev";
+import "../std/contacts_calendar.yev";
+import "../std/video.yev";
+import "../std/sensors.yev";
+
+fn main() -> Int {
+    // QUIC v2: negotiate, derive Initial keys, verify a
+    // Retry, and decide on 0-RTT with anti-replay.
+    let peer: List<Int> = [QUIC_VERSION_1, QUIC_VERSION_2];
+    println(quic_choose_version(&peer)
+        == QUIC_VERSION_2);
+    let dcid = crypto_const_hex(&"8394c8f03e515708");
+    let keys = quic_initial_keys_version(&dcid,
+        QUIC_VERSION_2);
+    println(crypto_hex(&keys.client.key));
+    let retry = quic_build_retry_version(&dcid,
+        &crypto_const_hex(&"f067a5502a4262b5"),
+        &crypto_const_hex(&""),
+        &crypto_const_hex(&"746f6b656e"), QUIC_VERSION_2);
+    println(quic_verify_retry_version(&dcid, &retry,
+        QUIC_VERSION_2));
+    var cache = quic_replay_cache_new(1024);
+    let fingerprint = quic_replay_fingerprint(
+        &crypto_const_hex(&"aabbcc"),
+        &crypto_const_hex(&"0102030405060708"));
+    let offer = QuicEarlyDataOffer {
+        ticket_version: QUIC_VERSION_2,
+        connection_version: QUIC_VERSION_2,
+        ticket_alpn: "doq", connection_alpn: "doq",
+        max_early_data_size: 16384,
+        ticket_age_ms: 5000, replay_window_ms: 10000,
+        seen_before: quic_replay_cache_seen(&cache,
+            &fingerprint, 100000),
+        remembered_max_data: 1048576,
+        offered_max_data: 1048576,
+        remembered_max_streams_bidi: 100,
+        offered_max_streams_bidi: 100
+    };
+    let decision = quic_early_data_decide(&offer);
+    println(decision.decision == QUIC_EARLY_ACCEPT);
+    println(quic_replay_cache_record(&mut cache,
+        &fingerprint, 100000, 10000));
+    println(quic_replay_cache_seen(&cache, &fingerprint,
+        100001));
+
+    // Regex byte mode: match raw non-UTF-8 bytes.
+    let log_line = "temp=" + byte_string(255)
+        + byte_string(254) + " ok";
+    match regex_bytes_compile(&"[\\x80-\\xff]+") {
+        Some(re) => {
+            match regex_bytes_search(&re, &log_line) {
+                Some(span) => println(span.0 * 100 + span.1),
+                None => println(-1)
+            };
+        },
+        None => println(-99)
+    };
+
+    // UTS #46: an Arabic domain and a deviation character.
+    println(net_uts46_to_ascii(&"مثال.إختبار"));
+    println(net_uts46_to_ascii(&"faß.de"));
+
+    // DNS: diff two zone snapshots into IXFR and apply it.
+    var old_zone: List<DnsRawRecord> = [];
+    let old_rdata = byte_string(192) + byte_string(0)
+        + byte_string(2) + byte_string(1);
+    old_zone.push(dns_make_record(&"www.example.",
+        1, 3600, &old_rdata));
+    var new_zone: List<DnsRawRecord> = [];
+    let new_rdata = byte_string(192) + byte_string(0)
+        + byte_string(2) + byte_string(2);
+    new_zone.push(dns_make_record(&"www.example.",
+        1, 3600, &new_rdata));
+    let messages = dns_zone_ixfr_messages(7,
+        &"example.", &old_zone, &new_zone, 100, 101, 100);
+    let parsed = dns_ixfr_parse(&messages);
+    println(parsed.ok);
+    let applied = dns_zone_apply_ixfr(&old_zone, &parsed);
+    println(applied.len());
+    println(dns_serial_newer(0, 4294967295));
+
+    // Maps Plus Code for Cairo, decoded back.
+    let code = maps_plus_code_encode(
+        &maps_point(30.044420, 31.235712), 10);
+    println(code);
+    let centre = maps_plus_code_decode(&code);
+    println(toInt(centre.lat * 1000.0));
+
+    // Contacts: free/busy without titles.
+    var events: List<CcEvent> = [];
+    events.push(CcEvent {
+        id: 1, title: "private", start_min: 100,
+        end_min: 200, tz_offset_min: 0, recur_kind: 0,
+        recur_interval: 1, recur_count: 0,
+        recur_until_min: 0, reminders: []
+    });
+    let busy = cc_vfreebusy_parse(
+        &cc_vfreebusy_export(&events, 0, 1000, 0));
+    println(busy.len());
+    println(busy[0].start_min * 1000 + busy[0].end_min);
+
+    // Video: HLS key, byte range, program date time.
+    let key = vid_hls_key_parse(
+        &"#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"");
+    println(key.ok);
+    println(key.uri);
+    let range = vid_hls_byterange_parse(
+        &"#EXT-X-BYTERANGE:1000@2000");
+    println(range.offset + range.length);
+    println(vid_hls_program_date_time_ms(
+        &"#EXT-X-PROGRAM-DATE-TIME:2026-12-26T04:50:47.000+02:00"));
+
+    // Sensors: dominant vibration frequency.
+    var samples: List<Float> = [];
+    var i = 0;
+    while i < 64 {
+        samples.push(sens_sin(
+            6.283185307179586 * 4.0 * toFloat(i) / 64.0));
+        i = i + 1;
+    }
+    println(sens_dominant_frequency_millihz(&samples, 64));
+    return 0;
+}

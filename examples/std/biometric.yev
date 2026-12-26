@@ -1,0 +1,17 @@
+// Runnable example for std/biometric.yev (see docs/std/biometric.md).
+// Build and run: yevc run examples/std/biometric.yev
+// Expected stdout:
+// lockout_1=30
+// lockout_2=60
+// remaining=0
+// blank=true
+import "../../std/biometric.yev";
+
+fn main() -> Int {
+    var engine = bio_engine_new();
+    println("lockout_1=" + to_string(bio_lockout_duration(1)));
+    println("lockout_2=" + to_string(bio_lockout_duration(2)));
+    println("remaining=" + to_string(bio_lockout_remaining(&engine, 0)));
+    println("blank=" + to_string(bio_is_blank(&"")));
+    return 0;
+}

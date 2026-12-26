@@ -1,0 +1,88 @@
+// Stage-8 closure outside-developer trial: device mounts and
+// processes, cloud SigV4 + Retry-After dates + nested JSON,
+// mobile background/notification persistence across process
+// death, and HTTP keep-alive / HEAD / multi-range helpers --
+// exercised the way an application developer would write it.
+//
+// Build: yevc build examples/stage8_closure.yev -o /tmp/s8
+import "../std/device.yev";
+import "../std/cloud.yev";
+import "../std/mobile.yev";
+import "../std/http.yev";
+
+fn main() -> Int {
+    // Device: which filesystem holds /tmp, and who am I?
+    let mounts = device_mounts();
+    let tmp_mount = device_mount_for_path(&mounts, &"/tmp");
+    println("mounts " + to_string(mounts.len())
+        + " /tmp on " + tmp_mount.fstype);
+    let pids = device_process_ids();
+    println("processes " + to_string(pids.len()));
+    let self_proc = device_parse_process_stat(
+        &"4242 (my app) S 1 4242 4242 0 -1 4194304 100 0 0 0 1 1 0 0 20 0 3 0 100 1000000 250", 4);
+    println("proc " + self_proc.name + " threads "
+        + to_string(self_proc.threads) + " rss_kb "
+        + to_string(self_proc.rss_kb));
+    println("batteries " + to_string(device_batteries().len())
+        + " thermal zones "
+        + to_string(device_thermal_zones_milli_c().len()));
+
+    // Cloud: sign an AWS-style request, honour a Retry-After
+    // date, and read a nested JSON field.
+    let auth = cloud_sigv4_authorization(
+        &"wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        &"AKIDEXAMPLE", &"us-east-1", &"iam", &"GET",
+        &"iam.amazonaws.com", &"/",
+        &"Action=ListUsers&Version=2010-05-08", &"",
+        &"20150830T123600Z", &"20150830",
+        &"application/x-www-form-urlencoded; charset=utf-8");
+    println("sigv4 " + auth.slice(auth.len() - 16, auth.len()));
+    println("retry-after date ms " + to_string(
+        cloud_retry_after_ms_at(
+            &"Wed, 21 Oct 2015 07:28:00 GMT", 1445412420)));
+    let payload = "{\"user\":{\"name\":\"إبراهيم\",\"roles\":[\"admin\",\"dev\"]}}";
+    println("json user " + cloud_json_path_text(&payload, &"user.name").value
+        + " role " + cloud_json_path_text(&payload, &"user.roles.1").value);
+    var client = cloud_client_new(&"127.0.0.1", 8080);
+    cloud_set_timeout(&mut client, 2500);
+    println("cloud timeout_ms " + to_string(client.timeout_ms));
+
+    // Mobile: background work and notifications survive death.
+    var sched = mob_bg_scheduler_new();
+    let task = mob_bg_schedule(&mut sched, &"upload photos",
+        MOB_BG_RESUMABLE, MOB_BG_NET_UNMETERED, true, 50,
+        1000, 5000, 3);
+    let cond = mob_bg_conditions(1000, MOB_BG_NET_UNMETERED,
+                                 true, 80);
+    let started = mob_bg_start(&mut sched, task, &cond);
+    mob_bg_update_progress(&mut sched, task, 40);
+    let restored = mob_bg_restore(&mob_bg_snapshot(&sched));
+    println("bg started " + to_string(started)
+        + " restored ok " + to_string(restored.ok)
+        + " state " + to_string(
+            mob_bg_state(&restored.scheduler, task))
+        + " progress " + to_string(
+            mob_bg_progress(&restored.scheduler, task)));
+    var center = mob_notif_center_new();
+    mob_notif_add_channel(&mut center, &"alerts", &"Alerts",
+                          &"alert", 4);
+    mob_notif_queue(&mut center, &"alerts", &"Upload done",
+                    &"40 photos synced", &"alert");
+    let center2 = mob_notif_restore(&mob_notif_snapshot(&center));
+    println("notif restored " + to_string(center2.ok)
+        + " queued " + to_string(
+            mob_notif_queued_count(&center2.center)));
+
+    // HTTP: keep-alive decision, HEAD framing, multi-range.
+    println("keep-alive " + to_string(http_wants_keep_alive(
+        &"GET / HTTP/1.1\r\nHost: x\r\n\r\n")));
+    let head = http_head_response(
+        &"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+    println("head bytes " + to_string(head.len()));
+    let ranges = http_parse_ranges(&"bytes=0-3, 6-9, 100-200", 10);
+    println("ranges " + to_string(ranges.starts.len())
+        + " satisfiable " + to_string(ranges.satisfiable));
+    print(http_multipart_ranges(&"0123456789", &"text/plain",
+                                &ranges, &"BOUNDARY"));
+    return 0;
+}

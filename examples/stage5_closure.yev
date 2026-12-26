@@ -1,0 +1,46 @@
+// Closure stage 5 outside-developer trial: an Arabic
+// store page that is accessible (APCA + semantics + APG
+// keys + audit) and served over HTTP/2 with opt-in push,
+// RFC 9218 priorities and Alt-Svc discovery.
+import "../std/http2.yev";
+
+import "../std/accessibility.yev";
+
+fn main() -> Int {
+    // Accessibility: build the page semantics.
+    var tree = a11y_new();
+    let main = a11y_add(&mut tree, 0 - 1, A11Y_ROLE_MAIN, &"متجر فازي");
+    let tabs = a11y_add(&mut tree, main, A11Y_ROLE_TABLIST, &"الأقسام");
+    let tab = a11y_add(&mut tree, tabs, A11Y_ROLE_TAB, &"المنتجات");
+    a11y_set_checked(&mut tree, tab, 1);
+    let buy = a11y_add(&mut tree, main, A11Y_ROLE_BUTTON, &"اشتري الآن");
+    a11y_set_bounds(&mut tree, buy, 0, 0, 120, 48);
+    var sem = a11y_semantics_new();
+    var sem2 = a11y_semantics2_new();
+    a11y_set_current(&mut sem2, tab, &"page");
+    a11y_set_keyshortcuts(&mut sem2, buy, &"Alt+B");
+    println(a11y_describe_semantic2(&tree, &sem, &sem2, tab));
+    println(a11y_describe_locale(&tree, buy, &"ar-EG"));
+    // APCA: dark text on white passes body guidance.
+    println(a11y_apca_lc_milli(1710638, 16777215));
+    println(a11y_apca_meets(1710638, 16777215, 12000, false));
+    // APG: ArrowLeft moves to the next tab in RTL.
+    println(a11y_key_action(A11Y_ROLE_TAB, &"arrowleft", true) == A11Y_KEY_NEXT);
+    println(a11y_audit_stage5(&tree, &sem2).len());
+
+    // HTTP/2: opt-in push + timeout + priorities.
+    var config = http2_config();
+    config.enable_push = true;
+    config.timeout_ms = 5000;
+    let priority = http2_parse_priority_field(&"u=1, i");
+    println(priority.urgency);
+    println(priority.incremental);
+    let alt = http2_parse_alt_svc(&"h2=\"store.example:8443\"; ma=3600; persist=1");
+    println(alt.ok);
+    println(alt.host);
+    println(alt.port);
+    var sans: List<String> = ["*.example"];
+    println(http2_can_coalesce(&"store.example", 8443, &"store.example", 8443, &sans, true, false));
+    println("stage5 ok");
+    return 0;
+}

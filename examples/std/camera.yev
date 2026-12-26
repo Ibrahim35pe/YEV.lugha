@@ -1,0 +1,17 @@
+// Runnable example for std/camera.yev (see docs/std/camera.md).
+// Build and run: yevc run examples/std/camera.yev
+// Expected stdout:
+// valid=true
+// supports=true
+// zoom=10000
+// state=closed
+import "../../std/camera.yev";
+
+fn main() -> Int {
+    let dev = cam_device_new(&"back", CAM_LENS_BACK, 4032, 3024, 60, true, 1000, 10000, 0 - 2000, 2000);
+    println("valid=" + to_string(cam_device_is_valid(&dev)));
+    println("supports=" + to_string(cam_supports_resolution(&dev, 1920, 1080, 30)));
+    println("zoom=" + to_string(cam_clamp_zoom(&dev, 99999)));
+    println("state=" + cam_state_name(0));
+    return 0;
+}

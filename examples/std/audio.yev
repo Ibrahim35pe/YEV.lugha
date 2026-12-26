@@ -1,0 +1,17 @@
+// Runnable example for std/audio.yev (see docs/std/audio.md).
+// Build and run: yevc run examples/std/audio.yev
+// Expected stdout:
+// valid=true
+// frames=800
+// duration_ms=100
+// clamp=32767
+import "../../std/audio.yev";
+
+fn main() -> Int {
+    let tone = audio_tone(440.0, 100, 8000, 500, 0);
+    println("valid=" + to_string(audio_is_valid(&tone)));
+    println("frames=" + to_string(audio_frames(&tone)));
+    println("duration_ms=" + to_string(audio_duration_ms(&tone)));
+    println("clamp=" + to_string(audio_clamp_sample(99999)));
+    return 0;
+}

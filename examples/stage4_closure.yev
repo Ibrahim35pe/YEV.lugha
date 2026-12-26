@@ -1,0 +1,122 @@
+// Outside-developer trial for closure stage 4: SQLite
+// generated/default/STRICT + trigger conflict handling,
+// MQTT reconnect/offline queue/TLS surface, geo UTM/GeoJSON/
+// WKT, game rotation/joints/replay, server concurrency/
+// timeout/gzip/WebSocket, inheritance init + reflection.
+// Run: ./target/release/yevc build examples/stage4_closure.yev
+//        -o /tmp/stage4_closure && /tmp/stage4_closure [db-path]
+import "../std/geo.yev";
+import "../std/game.yev";
+import "../std/server.yev";
+import "../std/mqtt5.yev";
+import "../std/sqlite_write.yev";
+
+class Animal {
+    protected name: String,
+    pub init(name: String) {
+        return Animal { name: name };
+    }
+    pub fn speak(self: &Self) -> String { return "..."; }
+    pub fn label(self: &Self) -> String {
+        return self.name.slice(0, self.name.len());
+    }
+}
+class Dog extends Animal {
+    pub init(name: String) {
+        super(name);
+        return Dog {};
+    }
+    override fn speak(self: &Self) -> String {
+        return "woof";
+    }
+}
+
+fn main() -> Int {
+    // Geo: UTM + GeoJSON + WKT.
+    let cairo = geo_point(30.0444, 31.2357);
+    let utm = geo_utm_from_point(&cairo);
+    println("utm zone " + to_string(utm.zone)
+        + " easting " + to_string(toInt(utm.easting_m)));
+    println(geo_geojson_point(&cairo));
+    println(geo_wkt_point(&cairo));
+
+    // Game: rotating body settles on a floor, joint, replay.
+    var bodies: List<GameBody> = [];
+    var box_body = game_body_new(0.0, 0.0, 1.0, 1.0, 1.0);
+    box_body.angle_deg = 30.0;
+    bodies.push(box_body);
+    var floor = game_body_new(0.0, 5.0, 20.0, 1.0, 100.0);
+    floor.immovable = true;
+    floor.friction = 0.9;
+    bodies.push(floor);
+    var step = 0;
+    while step < 240 {
+        game_body_step(&mut bodies, 1.0 / 60.0, 9.8);
+        step = step + 1;
+    }
+    println("box y " + to_string(bodies[0].y)
+        + " angle " + to_string(bodies[0].angle_deg));
+    var frames: List<GameInput> = [
+        game_input_from_buttons(GAME_BUTTON_RIGHT
+            | GAME_BUTTON_JUMP),
+        game_input_new()
+    ];
+    let replay = game_replay_decode(
+        &game_replay_encode(&frames));
+    println("replay frames " + to_string(replay.frames.len()));
+
+    // Server: gzip + WebSocket accept key.
+    let gz = server_gzip(
+        &"stage4 stage4 stage4 stage4 stage4 stage4");
+    println("gzip bytes " + to_string(gz.len()));
+    println("ws accept " + server_websocket_accept(
+        &"dGhlIHNhbXBsZSBub25jZQ=="));
+
+    // MQTT: offline queue while no broker is reachable.
+    let options = mqtt5_connect_options(&"stage4-example");
+    var session = mqtt5_session_new(
+        &"127.0.0.1", 1, &options, &"");
+    let queued = mqtt5_session_publish(
+        &mut session, &"sensors/temp", &"21.5", 1, false);
+    println("mqtt queued " + to_string(queued.queued)
+        + " outbox " + to_string(session.outbox.len()));
+
+    // Inheritance: init + runtime reflection.
+    let pet: Animal = Dog::new("rex");
+    println(pet.speak() + " " + pet.label() + " "
+        + class_ancestors(&pet));
+
+    // SQLite: generated column + expression default, in a
+    // database Python sqlite3 can open afterwards.
+    var path = "/tmp/stage4_closure.db";
+    if arg_count() > 1 {
+        path = arg(1);
+    }
+    var db = sqlitew_open(&path);
+    if !db.ok {
+        eprintln("sqlite open failed: " + db.error);
+        return 1;
+    }
+    var cols: List<SqliteWColumn> = [];
+    cols.push(sqlitew_column(&"a", &"INT"));
+    cols.push(sqlitew_column_generated(
+        &sqlitew_column(&"b", &"INT"), &"a * 2"));
+    var stamp = sqlitew_column(&"created", &"TEXT");
+    stamp.default_expr = "CURRENT_TIMESTAMP";
+    cols.push(stamp);
+    var no_pk: List<String> = [];
+    if !sqlitew_create_table(&mut db, &"t", cols, no_pk) {
+        eprintln("create failed: " + db.error);
+        return 1;
+    }
+    var names: List<String> = ["a"];
+    var values: List<SqliteValue> = [sqlitew_int(21)];
+    let inserted = sqlitew_insert_cols(
+        &mut db, &"t", names, values);
+    println("sqlite insert " + to_string(inserted.ok));
+    if !sqlitew_close(&mut db) {
+        eprintln("close failed: " + db.error);
+        return 1;
+    }
+    return 0;
+}

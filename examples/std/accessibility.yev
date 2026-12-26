@@ -1,0 +1,19 @@
+// Runnable example for std/accessibility.yev (see docs/std/accessibility.md).
+// Build and run: yevc run examples/std/accessibility.yev
+// Expected stdout:
+// role=button
+// interactive=true
+// nodes=2
+// valid=true
+import "../../std/accessibility.yev";
+
+fn main() -> Int {
+    var tree = a11y_new();
+    let root = a11y_add(&mut tree, 0 - 1, A11Y_ROLE_MAIN, &"Home");
+    let btn = a11y_add(&mut tree, root, A11Y_ROLE_BUTTON, &"Save");
+    println("role=" + a11y_role_name(A11Y_ROLE_BUTTON));
+    println("interactive=" + to_string(a11y_role_is_interactive(A11Y_ROLE_BUTTON)));
+    println("nodes=" + to_string(a11y_node_count(&tree)));
+    println("valid=" + to_string(a11y_valid(&tree, btn)));
+    return 0;
+}

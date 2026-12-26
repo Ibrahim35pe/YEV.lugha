@@ -1,0 +1,175 @@
+// Stage-7 closure outside-developer trial: JPEG lossless /
+// arithmetic / 12-bit encoders, graphics3d OBJ + texture +
+// scene graph + animation + skinning + shadow + AA,
+// resource compressed bundle + lazy index + signing,
+// plugin ABI/hooks/depends ranges, async contracts and
+// stateful proptest -- exercised the way an application
+// developer would write it.
+//
+// Build: yevc build examples/stage7_closure.yev -o /tmp/s7
+import "../std/media.yev";
+import "../std/graphics3d.yev";
+import "../std/resource.yev";
+import "../std/plugin.yev";
+import "../std/proptest.yev";
+
+async fn double_checked(x: Int) -> Int
+    requires x >= 0
+    ensures result == x * 2
+{
+    return x * 2;
+}
+
+fn counter_step(state: Int, command: Int) -> Int {
+    if command == 0 {
+        return state + 1;
+    }
+    if command == 1 && state > 0 {
+        return state - 1;
+    }
+    return state;
+}
+
+fn counter_ok(state: Int) -> Bool {
+    return state >= 0 && state <= 1000;
+}
+
+fn hook_handler(name: String) -> String {
+    println("hook " + name);
+    return name;
+}
+
+async fn main() -> Int {
+    // JPEG: exact lossless round-trip.
+    var canvas = gfx_canvas_new(8, 8, 0);
+    var y = 0;
+    while y < 8 {
+        var x = 0;
+        while x < 8 {
+            canvas.set_pixel(x, y, gfx_rgb(x * 30, y * 30, (x + y) * 15));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    let lossless = media_jpeg_encode_lossless(&canvas, 1);
+    match media_jpeg_decode(&lossless) {
+        Some(img) => {
+            let p = img.canvas.get_pixel(3, 2);
+            println("lossless " + to_string(gfx_red_of(p)) + "," + to_string(gfx_green_of(p)) + "," + to_string(gfx_blue_of(p)));
+        },
+        None => {
+            println("lossless FAILED");
+        },
+    };
+    // JPEG: arithmetic (SOF9) encode, decode back.
+    let arith = media_jpeg_encode_arithmetic(&canvas, 90);
+    match media_jpeg_decode(&arith) {
+        Some(img) => {
+            println("arith " + to_string(img.width) + "x" + to_string(img.height));
+        },
+        None => {
+            println("arith FAILED");
+        },
+    };
+    // JPEG: 12-bit plane encode, raw precision preserved.
+    var samples: List<Int> = [];
+    var i = 0;
+    while i < 64 {
+        samples.push(i * 60);
+        i = i + 1;
+    }
+    let jpg12 = media_jpeg_encode_planes(8, 8, 1, 12, false, 90, &samples);
+    match media_jpeg_decode(&jpg12) {
+        Some(img) => {
+            println("12bit precision " + to_string(img.precision) + " last " + to_string(img.plane_samples[63]));
+        },
+        None => {
+            println("12bit FAILED");
+        },
+    };
+
+    // Graphics3d: OBJ parse, textured render, scene graph.
+    let obj = "v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nf 1/1 2/2 3/3 4/4\n";
+    let parsed = g3_obj_parse(&obj, gfx_rgb(200, 40, 40));
+    println("obj ok " + to_string(parsed.ok) + " tris " + to_string(parsed.mesh.indices.len() / 3));
+    var texture = gfx_canvas_new(2, 2, gfx_rgb(255, 0, 0));
+    texture.set_pixel(1, 0, gfx_rgb(0, 255, 0));
+    texture.set_pixel(0, 1, gfx_rgb(0, 0, 255));
+    texture.set_pixel(1, 1, gfx_rgb(255, 255, 0));
+    var uvs: List<Float> = [0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0];
+    let textured = G3TexturedMesh { mesh: parsed.mesh, uvs: uvs, texture: texture };
+    var screen = gfx_canvas_new(32, 32, 0);
+    let camera = g3_camera_new(g3_vec(0.0, 0.0, 4.0), g3_vec(0.0, 0.0, 0.0));
+    let drawn = g3_render_textured(&mut screen, &textured, &camera, false, false);
+    println("textured drawn " + to_string(drawn));
+
+    var graph = g3_graph_new();
+    let root = g3_graph_add_node(&mut graph, &"root", 0 - 1, g3_vec(1.0, 0.0, 0.0), g3_vec(0.0, 0.0, 0.0), g3_vec(1.0, 1.0, 1.0));
+    let child = g3_graph_add_node(&mut graph, &"child", root, g3_vec(0.0, 2.0, 0.0), g3_vec(0.0, 0.0, 0.0), g3_vec(1.0, 1.0, 1.0));
+    let world = g3_graph_world_matrix(&graph, child);
+    println("graph world " + to_string(toInt(world.m03 * 1000.0)) + "," + to_string(toInt(world.m13 * 1000.0)));
+
+    var keys: List<G3Keyframe> = [];
+    keys.push(G3Keyframe { time: 0.0, translation: g3_vec(0.0, 0.0, 0.0), euler_deg: g3_vec(0.0, 0.0, 0.0), scale: g3_vec(1.0, 1.0, 1.0) });
+    keys.push(G3Keyframe { time: 2.0, translation: g3_vec(4.0, 0.0, 0.0), euler_deg: g3_vec(0.0, 90.0, 0.0), scale: g3_vec(1.0, 1.0, 1.0) });
+    let anim = G3Animation { keys: keys, duration: 2.0 };
+    let mid = g3_animation_sample(&anim, 1.0, false);
+    println("anim mid x " + to_string(toInt(mid.translation.x)));
+
+    // Resource: compressed bundle, lazy index, signing.
+    var bundle = resource_new();
+    let added = resource_add_text(&mut bundle, &"docs/readme.txt", &"hello stage7");
+    let zipped = resource_bundle_to_zip(&bundle);
+    let restored = resource_bundle_from_zip(&zipped);
+    println("zip bundle ok " + to_string(restored.ok) + " added " + to_string(added));
+    let serialized = resource_serialize(&bundle);
+    let index = resource_index_parse(&serialized);
+    match resource_index_get(&serialized, &index, &"docs/readme.txt") {
+        Some(text) => {
+            println("index get " + text);
+        },
+        None => {
+            println("index FAILED");
+        },
+    };
+    var seed: List<Int> = [];
+    i = 0;
+    while i < 32 {
+        seed.push(i + 1);
+        i = i + 1;
+    }
+    match resource_sign_bundle(&bundle, &seed) {
+        Some(signature) => {
+            match ed25519_public_key(&seed) {
+                Some(public_key) => {
+                    println("signed " + to_string(resource_verify_bundle_signature(&bundle, &public_key, &signature)));
+                },
+                None => {
+                    println("sign FAILED");
+                },
+            }
+        },
+        None => {
+            println("sign FAILED");
+        },
+    };
+
+    // Plugin: ABI, hooks, spaced depends range.
+    var no_permissions: List<String> = [];
+    var reg = plugin_registry_new(&no_permissions, 0);
+    let source = "// @plugin name=greeter version=1.0.0\n// @capability greet\n// @depends core@>=1.0.0 <2.0.0\n// @abi 2\n// @hook init on_init\n// @hook shutdown on_shutdown\n// @entry greet_entry\nfn greet_entry() -> Int { return 1; }\nfn on_init() -> Int { return 0; }\nfn on_shutdown() -> Int { return 0; }\n";
+    let loaded = plugin_load_lifecycle(&mut reg, &source, hook_handler);
+    println("plugin " + to_string(loaded.ok) + " abi " + to_string(plugin_abi_of(&reg, &"greeter")));
+    println("fetch plan " + to_string(plugin_fetch_plan(&reg).len()));
+    let unloaded = plugin_unload_lifecycle(&mut reg, &"greeter", hook_handler);
+    println("unloaded " + to_string(unloaded));
+
+    // Async contract + stateful proptest.
+    println("async contract " + to_string(await double_checked(21)));
+    let cfg = prop_config_cases(42, 200);
+    let model = PropStateful { step: counter_step, invariant: counter_ok };
+    let result = prop_run_stateful(&"counter", &cfg, 0, 2, 32, &model);
+    println(prop_result_report(&result));
+    return 0;
+}
+

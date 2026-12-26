@@ -1,0 +1,48 @@
+// Stage-2 closure outside-developer trial: lazy generator
+// combinators, JPEG metadata/orientation, TLS configuration
+// (multi-ALPN, SNI certificates, ticket-key rotation) and
+// supervisor child control -- the surfaces an application
+// developer touches, exercised the way they would write it.
+import "../std/generator.yev";
+
+import "../std/media.yev";
+
+import "../std/tls.yev";
+
+import "../std/supervision.yev";
+
+fn square(x: Int) -> Int {
+    return x * x;
+}
+
+fn is_even(x: &Int) -> Bool {
+    return x % 2 == 0;
+}
+
+fn add(a: Int, b: Int) -> Int {
+    return a + b;
+}
+
+fn main() -> Int {
+    // Infinite source, filtered/mapped/taken lazily.
+    let total = gen_fold(gen_take(gen_map(gen_filter(gen_range(0, 1000000, 1), is_even), square), 5), 0, add);
+    println(total); // 0 + 4 + 16 + 36 + 64 = 120
+
+    // TLS client offering two ALPN names; verification is
+    // mandatory -- there is no skip-verify field to set.
+    var client = tls_client_config(&"", &"");
+    client.alpn_list = ["h2", "http/1.1"];
+    println(client.alpn_list.len());
+
+    // TLS server with SNI certificates and ticket rotation.
+    var server = tls_server_config(&"", &"", &"");
+    server.alpn_list = ["h2", "http/1.1"];
+    server.ticket_key = "current-ticket-key-0123456789";
+    server.ticket_keys_old = ["previous-ticket-key-012345678"];
+    println(tls_validate_server_config(&server));
+
+    // Supervisor with jittered backoff.
+    let config = supervisor_config_jitter(RestartStrategy::OneForOne, 3, 5000, 100, 1000, 50);
+    println(config.backoff_jitter_ms);
+    return 0;
+}

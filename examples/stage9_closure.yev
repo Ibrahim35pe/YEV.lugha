@@ -1,0 +1,44 @@
+// Closure stage 9 outside-developer trial: the new surfaces
+// used the way an app developer would combine them.
+import "../std/encoding.yev";
+import "../std/hash.yev";
+import "../std/decimal.yev";
+import "../std/biometric.yev";
+import "../std/media_session.yev";
+
+fn main() -> Int {
+    // Encode a payload, fingerprint it two ways.
+    let payload = "yev stage9";
+    println(base85_encode(&payload));
+    println(sha512_256_hex(&payload));
+    println(blake2s_hex(&payload));
+
+    // Money math with a transcendental at 20 digits.
+    match decimal_ln(&decimal_const(&"2"), 20, 0) {
+        Some(v) => { println(decimal_to_string(&v)); },
+        None => { println("none"); }
+    };
+    println(decimal_to_string(&decimal_fma(
+        &decimal_const(&"19.99"), &decimal_const(&"3"),
+        &decimal_const(&"4.50"))));
+
+    // Per-operation biometric policy, persisted as text.
+    var store = bio_policy_store_new();
+    bio_policy_set(&mut store, &"confirm-payment", 2, 60, false);
+    print(bio_policies_encode(&store));
+
+    // Playback session that survives process death.
+    var session = msess_new();
+    msess_add_item(&mut session, 1, &"Song | One", &"Artist", 180000);
+    msess_select(&mut session, 1);
+    session.position_ms = 42000;
+    match msess_decode(&msess_encode(&session)) {
+        Some(restored) => {
+            println(restored.queue[0].title);
+            println(restored.position_ms);
+        },
+        None => { println("none"); }
+    };
+    println(msess_pitch_shift_milli_semitones(1500));
+    return 0;
+}

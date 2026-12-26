@@ -1,0 +1,20 @@
+// Runnable example for std/cloud.yev (see docs/std/cloud.md).
+// Build and run: yevc run examples/std/cloud.yev
+// Expected stdout:
+// canonical=GET
+// /items
+// 1000
+//
+// method_ok=true
+// header_safe=true
+// url_error=
+import "../../std/cloud.yev";
+
+fn main() -> Int {
+    let url = cloud_parse_url(&"http://example.com:8080/items");
+    println("canonical=" + cloud_canonical(&"GET", &"/items", 1000, &""));
+    println("method_ok=" + to_string(cloud_method_valid(&"GET")));
+    println("header_safe=" + to_string(cloud_header_safe(&"text/plain")));
+    println("url_error=" + url.error);
+    return 0;
+}

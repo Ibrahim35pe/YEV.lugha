@@ -1,0 +1,17 @@
+// Runnable example for std/collections.yev (see docs/std/collections.md).
+// Build and run: yevc run examples/std/collections.yev
+// Expected stdout:
+// ali=90
+// size=2
+// has_sara=true
+import "../../std/collections.yev";
+
+fn main() -> Int {
+    var scores = map_new();
+    map_put(&mut scores, &"ali", 90);
+    map_put(&mut scores, &"sara", 95);
+    println("ali=" + to_string(map_get_or(&scores, &"ali", 0)));
+    println("size=" + to_string(map_size(&scores)));
+    println("has_sara=" + to_string(map_has(&scores, &"sara")));
+    return 0;
+}

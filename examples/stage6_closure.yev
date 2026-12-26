@@ -1,0 +1,72 @@
+// Closure stage 6 outside-developer trial: supervision
+// auto_shutdown, nested navigation, float metrics with an
+// exemplar, and a SQLite database with generated columns,
+// a STRICT table and WAL checkpoint modes. Run from the
+// repository root:
+//   yevc build examples/stage6_closure.yev -o /tmp/stage6
+//   /tmp/stage6 /tmp/stage6.db
+import "../std/supervision.yev";
+
+import "../std/navigation.yev";
+
+import "../std/observability.yev";
+
+import "../std/sqlite_write.yev";
+
+fn main() -> Int {
+    // A significant main child finishing shuts the whole
+    // supervisor down (OTP auto_shutdown).
+    let config = supervisor_config_auto_shutdown(supervisor_config(RestartStrategy::OneForOne, 3, 5000), SUP_AUTO_ANY_SIGNIFICANT);
+    let main_child = child_spec_significant("main", |tok: CancelToken| -> ChildExit {
+        sleep_ms(20);
+        return ChildExit::Normal;
+    }, RestartType::Transient, 500);
+    let worker = child_spec("worker", |tok: CancelToken| -> ChildExit {
+        while !tok.is_cancelled() {
+            sleep_ms(5);
+        }
+        return ChildExit::Normal;
+    }, RestartType::Permanent, 500);
+    match supervisor_start(config, [main_child, worker]) {
+        Ok(sup) => {
+            let report = supervisor_wait(sup);
+            println("supervisor outcome " + to_string(report.outcome_code) + " (2 = auto_shutdown)");
+        },
+        Err(reason) => println("supervisor failed: " + reason),
+    };
+
+    // Nested routes with a constraint alternation.
+    var nav = nav_new();
+    nav_add_nested_route(&mut nav, &"/settings", &"profile", &"settings.profile");
+    nav_add_route(&mut nav, &"/:lang(en|ar)/about", &"about");
+    println("nested match: " + nav_match(&nav, &"/settings/profile").name);
+    println("arabic about: " + to_string(nav_match(&nav, &"/ar/about").found));
+
+    // Float metrics with an exemplar, OpenMetrics form.
+    var metrics = obs_float_metrics_new();
+    obs_float_counter_add(&mut metrics, &"requests_total", 2.5);
+    obs_float_exemplar(&mut metrics, &"requests_total", &"trace-1", 2.5, 1700000000000);
+    print(obs_float_prometheus(&metrics));
+
+    // SQLite: generated columns + STRICT + WAL checkpoints.
+    let path = if arg_count() > 1 {
+        arg(1)
+    } else {
+        "/tmp/stage6.db"
+    };
+    var db = sqlitew_open(&path);
+    if !db.ok {
+        println("open failed: " + db.error);
+        return 1;
+    }
+    sqlitew_set_journal_mode(&mut db, &"wal");
+    let cols = [sqlitew_column(&"a", &"INT"), sqlitew_column_generated(&sqlitew_column(&"b", &"INT"), &"a * 2", false), sqlitew_column_generated(&sqlitew_column(&"d", &"INT"), &"a + 1", true)];
+    sqlitew_create_table(&mut db, &"t", cols, []);
+    let inserted = sqlitew_insert_cols(&mut db, &"t", ["a"], [sqlitew_int(21)]);
+    println("insert ok: " + to_string(inserted.ok));
+    let checkpoint = sqlitew_wal_checkpoint_mode(&mut db, &"PASSIVE");
+    println("checkpoint busy=" + to_string(checkpoint.busy) + " log=" + to_string(checkpoint.log_frames) + " checkpointed=" + to_string(checkpoint.checkpointed));
+    sqlitew_close(&mut db);
+    println("done; inspect with: sqlite3 " + path + " 'select a,b,d from t'");
+    return 0;
+}

@@ -1,0 +1,93 @@
+// Outside-developer trial for closure stage 10: Android
+// remainders are in the app/shim (see docs/closure-stage10.md);
+// here a developer uses the regex/dns/kv/sort/haptics/location
+// additions the way an application would.
+import "../std/sort.yev";
+import "../std/kv.yev";
+import "../std/regex.yev";
+import "../std/dns.yev";
+import "../std/haptics.yev";
+import "../std/location.yev";
+
+struct TodoItem {
+    title: String,
+    priority: Int
+}
+fn task_priority(task: &TodoItem) -> Int {
+    return task.priority;
+}
+fn shout(caps: &List<Int>, text: &String) -> String {
+    return "[" + text.slice(caps[0], caps[1]) + "]";
+}
+fn main() -> Int {
+    // Sort by extracted key, stable.
+    var tasks: List<TodoItem> = [
+        TodoItem { title: "ب", priority: 2 },
+        TodoItem { title: "أ", priority: 1 },
+        TodoItem { title: "ج", priority: 2 }
+    ];
+    sort_by_key_int(&mut tasks, task_priority);
+    println(tasks[0].title + tasks[1].title + tasks[2].title);
+    // Regex: UTS #18 boundaries + replace-by-function limit.
+    match regex_compile(&"\\b{start}\\w+\\b{end}") {
+        Some(re) => {
+            println(regex_replace_all_fn_limit(
+                &re, &"one two three", shout, 2));
+        },
+        None => { println("regex failed"); }
+    };
+    // DNS: EDE + QNAME minimisation plan.
+    let ede = dns_edns_option_ede(6, &"");
+    println(dns_ede_name(dns_parse_ede(&ede).info_code));
+    let plan = dns_qname_minimisation_plan(
+        &"www.example.com");
+    println(plan[0] + " -> " + plan[2]);
+    // KV: resumable scan over a store this program creates.
+    let path = &"/tmp/yev-stage10-example.kv";
+    kv_clear(path);
+    kv_put(path, &"b", &"2");
+    kv_put(path, &"a", &"1");
+    kv_put(path, &"c", &"3");
+    var token = "";
+    var seen = "";
+    var done = false;
+    while !done {
+        let page = kv_scan(path, &token, 2);
+        let view = &page;
+        done = view.done;
+        token = view.next_token.slice(
+            0, view.next_token.len());
+        var i = 0;
+        while i < view.entries.len() {
+            seen += view.entries[i].key.slice(
+                0, view.entries[i].key.len());
+            i = i + 1;
+        }
+    }
+    println(seen);
+    // Haptics: AHAP with an intensity curve, sampled.
+    let ahap = "{\"Version\":1.0,\"Pattern\":["
+        + "{\"Event\":{\"Time\":0.0,"
+        + "\"EventType\":\"HapticContinuous\","
+        + "\"EventDuration\":0.2,\"EventParameters\":["
+        + "{\"ParameterID\":\"HapticIntensity\","
+        + "\"ParameterValue\":1.0}]}},"
+        + "{\"ParameterCurve\":{"
+        + "\"ParameterID\":\"HapticIntensityControl\","
+        + "\"Time\":0.0,\"ParameterCurveControlPoints\":["
+        + "{\"Time\":0.0,\"ParameterValue\":0.0},"
+        + "{\"Time\":0.2,\"ParameterValue\":1.0}]}}]}";
+    let sampled = hap_ahap_to_pattern_sampled(&ahap, 100);
+    println("segments=" + to_string(sampled.segments.len())
+        + " first=" + to_string(sampled.segments[0].intensity)
+        + " last=" + to_string(
+            sampled.segments[sampled.segments.len() - 1]
+                .intensity));
+    // Location: GPX import.
+    let gpx_text = "<gpx><trk><trkseg>"
+        + "<trkpt lat=\"30.0444\" lon=\"31.2357\"/>"
+        + "</trkseg></trk></gpx>";
+    let gpx = loc_track_from_gpx(&gpx_text);
+    println("gpx points=" + to_string(gpx.fixes.len()));
+    return 0;
+}

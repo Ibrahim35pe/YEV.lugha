@@ -1,0 +1,16 @@
+// Runnable example for std/bluetooth_nfc.yev (see docs/std/bluetooth_nfc.md).
+// Build and run: yevc run examples/std/bluetooth_nfc.yev
+// Expected stdout:
+// address=AA:BB:CC:DD:EE:FF
+// valid=true
+// rssi=very-close
+// mtu=517
+import "../../std/bluetooth_nfc.yev";
+
+fn main() -> Int {
+    println("address=" + btn_normalize_address(&"aa:bb:cc:dd:ee:ff"));
+    println("valid=" + to_string(btn_address_valid(&"AA:BB:CC:DD:EE:FF")));
+    println("rssi=" + btn_signal_class(0 - 50));
+    println("mtu=" + to_string(btn_clamp_mtu(10000)));
+    return 0;
+}

@@ -1,0 +1,16 @@
+// Runnable example for std/animation.yev (see docs/std/animation.md).
+// Build and run: yevc run examples/std/animation.yev
+// Expected stdout:
+// clamp=1
+// lerp=25
+// ease_name=linear
+// ease_mid=0.5
+import "../../std/animation.yev";
+
+fn main() -> Int {
+    println("clamp=" + to_string(anim_clamp01(1.5)));
+    println("lerp=" + to_string(anim_lerp_int(0, 100, 0.25)));
+    println("ease_name=" + anim_ease_name(0));
+    println("ease_mid=" + to_string(anim_ease(0, 0.5)));
+    return 0;
+}

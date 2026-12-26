@@ -1,0 +1,60 @@
+// Outside-developer trial for closure stage 11: byte-mode
+// regex over binary data, DNS policy decisions, IDNA
+// domain processing, and secure/files adapter plans --
+// the way an app developer would call them.
+import "../std/regex_bytes.yev";
+
+import "../std/dns_policy.yev";
+
+import "../std/net_idna.yev";
+
+import "../std/secure_files_adapter.yev";
+
+fn main() -> Int {
+    // 1. Parse a binary log line: bytes, not text. The
+    // 0xFF separator is data, not invalid UTF-8.
+    var line = "id=42";
+    line += byte_string(255);
+    line += "temp=-7";
+    line += byte_string(255);
+    line += "ok";
+    let re = rb_compile(&"(\\w+)=(-?\\d+)");
+    let matches = rb_find_all(&re, &line);
+    println(matches.len());
+    println(rb_group(&matches[0], &line, 1));
+    println(rb_group(&matches[1], &line, 2));
+    println(rb_replace(&re, &line, &"$1:$2"));
+
+    // 2. DNS policy: minimise the next query, cap ECS,
+    // rate-limit a noisy client class.
+    let step = dp_minimise_next(&"www.shop.example.com", 1, 2);
+    println(step.query_name);
+    println(step.is_final);
+    let policy = dp_ecs_policy_default();
+    var addr = byte_string(203) + byte_string(0) + byte_string(113) + byte_string(77);
+    let ecs = dp_ecs_client_option(&policy, 1, 32, &addr);
+    println(ecs.code);
+    println(ecs.data.byte_at(2));
+    var rrl = dp_rrl_new(1, 2, 2);
+    println(dp_rrl_verdict_name(dp_rrl_decide(&mut rrl, &"203.0.113.0/24|nx", 0)));
+    println(dp_rrl_verdict_name(dp_rrl_decide(&mut rrl, &"203.0.113.0/24|nx", 0)));
+    println(dp_rrl_verdict_name(dp_rrl_decide(&mut rrl, &"203.0.113.0/24|nx", 0)));
+    println(dp_ede_name(6));
+
+    // 3. IDNA: an Arabic domain to its A-label and back.
+    let options = ni_options_default();
+    let ascii = ni_to_ascii(&"مثال.إختبار", &options);
+    println(ascii.value);
+    println(ni_to_unicode(&ascii.value, &options).value);
+    println(ni_to_ascii(&"bücher.de", &options).value);
+
+    // 4. Adapter plans: auth-bound key, share URI.
+    let key = sfa_keystore_plan(&"yev.secrets", SEC_COMPARTMENT_SECRETS, SEC_ACCESS_WHEN_UNLOCKED, 34, true, true);
+    println(key.ok);
+    println(key.strongbox_requested);
+    println(key.auth_validity_seconds);
+    let share = sfa_share_plan(&"com.yev.tasks.fileprovider", &"exports/report.pdf", false, 1);
+    println(share.content_uri);
+    println(share.grant_flags);
+    return 0;
+}
