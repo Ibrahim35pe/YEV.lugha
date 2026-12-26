@@ -1,0 +1,373 @@
+// YEV standard library: parallel sort (written in YEV)
+// -- closure batch 11, stages 10-13.
+//
+// docs/closure-stage10.md named parallel sort as sort's
+// remainder: "needs a thread-pool surface this unit does
+// not own". The surface exists in the language (spawn /
+// Task<T>.join, std/concurrent.yev); what sort.yev lacked
+// was a unit willing to own it. This unit does:
+//
+//   * sort_parallel_plan(n, workers, threshold) -- the
+//     pure chunking decision: below the threshold (or
+//     with one worker) one chunk, otherwise `workers`
+//     contiguous chunks differing in size by at most one.
+//   * sort_ints_parallel / sort_strings_parallel --
+//     chunk, spawn one task per chunk sorting its own
+//     copy, join in chunk order, k-way merge. The merge
+//     is stable: equal elements keep their original
+//     relative order (chunk order, then position inside
+//     the chunk, whose sort is the stable merge sort).
+//   * sort_argsort_ints_parallel -- parallel stable
+//     argsort over precomputed Int keys, which is how a
+//     generic element type parallel-sorts here: extract
+//     keys once (sort_by_key_int's contract), argsort the
+//     keys in parallel, permute. YEV fn values are
+//     move-only, so a comparator closure cannot be
+//     duplicated into N spawned tasks (the same limit
+//     std/concurrent.yev documents for parallel map);
+//     key extraction is the honest generic path and is
+//     named as such, not faked with a comparator copy.
+//
+// Workers are clamped to 1..64 and to the element count.
+// The default threshold (4096) keeps small sorts off the
+// thread path entirely; *_parallel_ex takes an explicit
+// threshold so tests (and callers with cheap elements)
+// can force the parallel path on small inputs.
+
+import "sort.yev";
+
+const SORT_PARALLEL_DEFAULT_THRESHOLD: Int = 4096;
+const SORT_PARALLEL_MAX_WORKERS: Int = 64;
+
+fn sort_parallel_clamp_workers(workers: Int, n: Int)
+        -> Int {
+    var w = workers;
+    if w < 1 {
+        w = 1;
+    }
+    if w > SORT_PARALLEL_MAX_WORKERS {
+        w = SORT_PARALLEL_MAX_WORKERS;
+    }
+    if n > 0 && w > n {
+        w = n;
+    }
+    return w;
+}
+// Chunk boundaries [start0, end0, start1, end1, ...] for
+// n elements. One chunk when n < threshold or workers
+// clamps to 1; empty when n == 0.
+fn sort_parallel_plan(n: Int, workers: Int,
+                      threshold: Int) -> List<Int> {
+    var plan: List<Int> = [];
+    if n <= 0 {
+        return [];
+    }
+    var w = sort_parallel_clamp_workers(workers, n);
+    if n < threshold {
+        w = 1;
+    }
+    let base = n / w;
+    let extra = n % w;
+    var start = 0;
+    var c = 0;
+    while c < w {
+        var size = base;
+        if c < extra {
+            size = size + 1;
+        }
+        plan.push(start);
+        plan.push(start + size);
+        start = start + size;
+        c = c + 1;
+    }
+    return plan;
+}
+fn sort_parallel_chunk_count(plan: &List<Int>) -> Int {
+    return plan.len() / 2;
+}
+
+fn sort_ints_parallel_ex(xs: &mut List<Int>,
+                         workers: Int,
+                         threshold: Int) -> Unit {
+    let n = xs.len();
+    let plan = sort_parallel_plan(n, workers, threshold);
+    if plan.len() <= 2 {
+        sort_ints_stable(xs);
+        return;
+    }
+    var tasks: List<Task<List<Int>>> = [];
+    var c = 0;
+    while c < plan.len() {
+        var chunk: List<Int> = [];
+        var i = plan[c];
+        while i < plan[c + 1] {
+            chunk.push(xs[i]);
+            i = i + 1;
+        }
+        tasks.push(spawn(|| -> List<Int> {
+            var owned = chunk;
+            sort_ints_stable(&mut owned);
+            return owned;
+        }));
+        c = c + 2;
+    }
+    var chunks: List<List<Int>> = [];
+    while tasks.len() > 0 {
+        let task = match tasks.remove(0) {
+            Some(value) => value,
+            None => spawn(|| -> List<Int> {
+                return [];
+            })
+        };
+        chunks.push(task.join());
+    }
+    // Stable k-way merge: on ties the earliest chunk
+    // wins, preserving original relative order.
+    var heads: List<Int> = [];
+    c = 0;
+    while c < chunks.len() {
+        heads.push(0);
+        c = c + 1;
+    }
+    var out: List<Int> = [];
+    while out.len() < n {
+        var best = 0 - 1;
+        c = 0;
+        while c < chunks.len() {
+            if heads[c] < chunks[c].len() {
+                if best < 0
+                    || chunks[c][heads[c]]
+                        < chunks[best][heads[best]] {
+                    best = c;
+                }
+            }
+            c = c + 1;
+        }
+        out.push(chunks[best][heads[best]]);
+        heads[best] = heads[best] + 1;
+    }
+    var i = 0;
+    while i < n {
+        xs[i] = out[i];
+        i = i + 1;
+    }
+}
+fn sort_ints_parallel(xs: &mut List<Int>,
+                      workers: Int) -> Unit {
+    sort_ints_parallel_ex(
+        xs, workers,
+        SORT_PARALLEL_DEFAULT_THRESHOLD);
+}
+
+fn sort_strings_parallel_ex(xs: &mut List<String>,
+                            workers: Int,
+                            threshold: Int) -> Unit {
+    let n = xs.len();
+    let plan = sort_parallel_plan(n, workers, threshold);
+    if plan.len() <= 2 {
+        sort_strings_stable(xs);
+        return;
+    }
+    var tasks: List<Task<List<String>>> = [];
+    var c = 0;
+    while c < plan.len() {
+        var chunk: List<String> = [];
+        var i = plan[c];
+        while i < plan[c + 1] {
+            chunk.push(xs[i].slice(0, xs[i].len()));
+            i = i + 1;
+        }
+        tasks.push(spawn(|| -> List<String> {
+            var owned = chunk;
+            sort_strings_stable(&mut owned);
+            return owned;
+        }));
+        c = c + 2;
+    }
+    var chunks: List<List<String>> = [];
+    while tasks.len() > 0 {
+        let task = match tasks.remove(0) {
+            Some(value) => value,
+            None => spawn(|| -> List<String> {
+                return [];
+            })
+        };
+        chunks.push(task.join());
+    }
+    var heads: List<Int> = [];
+    c = 0;
+    while c < chunks.len() {
+        heads.push(0);
+        c = c + 1;
+    }
+    var out: List<String> = [];
+    while out.len() < n {
+        var best = 0 - 1;
+        c = 0;
+        while c < chunks.len() {
+            if heads[c] < chunks[c].len() {
+                if best < 0
+                    || string_compare(
+                        &chunks[c][heads[c]],
+                        &chunks[best][heads[best]]) < 0 {
+                    best = c;
+                }
+            }
+            c = c + 1;
+        }
+        let picked = chunks[best][heads[best]];
+        out.push(picked.slice(0, picked.len()));
+        heads[best] = heads[best] + 1;
+    }
+    var i = 0;
+    while i < n {
+        xs[i] = out[i].slice(0, out[i].len());
+        i = i + 1;
+    }
+}
+fn sort_strings_parallel(xs: &mut List<String>,
+                         workers: Int) -> Unit {
+    sort_strings_parallel_ex(
+        xs, workers,
+        SORT_PARALLEL_DEFAULT_THRESHOLD);
+}
+
+
+// Stable merge sort of flattened [key, index, ...]
+// pairs by (key, index).
+fn sort_parallel_pairs_sort(pairs: &mut List<Int>)
+        -> Unit {
+    let n = pairs.len() / 2;
+    var width = 1;
+    while width < n {
+        var start = 0;
+        while start < n {
+            var mid = start + width;
+            if mid > n {
+                mid = n;
+            }
+            var end = start + 2 * width;
+            if end > n {
+                end = n;
+            }
+            var merged: List<Int> = [];
+            var a = start;
+            var b = mid;
+            while a < mid || b < end {
+                var take_left = false;
+                if b >= end {
+                    take_left = true;
+                } else if a < mid {
+                    let a_key = pairs[2 * a];
+                    let b_key = pairs[2 * b];
+                    if a_key < b_key
+                        || (a_key == b_key
+                            && pairs[2 * a + 1]
+                                <= pairs[2 * b + 1]) {
+                        take_left = true;
+                    }
+                }
+                if take_left {
+                    merged.push(pairs[2 * a]);
+                    merged.push(pairs[2 * a + 1]);
+                    a = a + 1;
+                } else {
+                    merged.push(pairs[2 * b]);
+                    merged.push(pairs[2 * b + 1]);
+                    b = b + 1;
+                }
+            }
+            var i = 0;
+            while i < merged.len() {
+                pairs[2 * start + i] = merged[i];
+                i = i + 1;
+            }
+            start = start + 2 * width;
+        }
+        width = width * 2;
+    }
+}
+
+// Parallel stable argsort over Int keys: returns the
+// permutation that sorts keys ascending, equal keys in
+// original index order. Chunk tasks sort (key, index)
+// pairs by key then index; the merge compares the same
+// way, so stability does not depend on chunking.
+fn sort_argsort_ints_parallel_ex(keys: &List<Int>,
+                                 workers: Int,
+                                 threshold: Int)
+        -> List<Int> {
+    let n = keys.len();
+    let plan = sort_parallel_plan(n, workers, threshold);
+    if plan.len() <= 2 {
+        return sort_argsort_by(keys, sort_cmp_ints_asc);
+    }
+    // Each task returns flattened [key, index, ...].
+    var tasks: List<Task<List<Int>>> = [];
+    var c = 0;
+    while c < plan.len() {
+        var pairs: List<Int> = [];
+        var i = plan[c];
+        while i < plan[c + 1] {
+            pairs.push(keys[i]);
+            pairs.push(i);
+            i = i + 1;
+        }
+        tasks.push(spawn(|| -> List<Int> {
+            var owned = pairs;
+            sort_parallel_pairs_sort(&mut owned);
+            return owned;
+        }));
+        c = c + 2;
+    }
+    var chunks: List<List<Int>> = [];
+    while tasks.len() > 0 {
+        let task = match tasks.remove(0) {
+            Some(value) => value,
+            None => spawn(|| -> List<Int> {
+                return [];
+            })
+        };
+        chunks.push(task.join());
+    }
+    var heads: List<Int> = [];
+    c = 0;
+    while c < chunks.len() {
+        heads.push(0);
+        c = c + 1;
+    }
+    var order: List<Int> = [];
+    while order.len() < n {
+        var best = 0 - 1;
+        c = 0;
+        while c < chunks.len() {
+            if heads[c] < chunks[c].len() {
+                if best < 0 {
+                    best = c;
+                } else {
+                    let cand_key = chunks[c][heads[c]];
+                    let best_key =
+                        chunks[best][heads[best]];
+                    if cand_key < best_key
+                        || (cand_key == best_key
+                            && chunks[c][heads[c] + 1]
+                                < chunks[best]
+                                    [heads[best] + 1]) {
+                        best = c;
+                    }
+                }
+            }
+            c = c + 1;
+        }
+        order.push(chunks[best][heads[best] + 1]);
+        heads[best] = heads[best] + 2;
+    }
+    return order;
+}
+fn sort_argsort_ints_parallel(keys: &List<Int>,
+                              workers: Int)
+        -> List<Int> {
+    return sort_argsort_ints_parallel_ex(
+        keys, workers,
+        SORT_PARALLEL_DEFAULT_THRESHOLD);
+}
