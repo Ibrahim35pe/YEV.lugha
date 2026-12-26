@@ -9,7 +9,7 @@
 
 <p align="center">
   <code>AOT native</code> · <code>x86-64 + AArch64</code> · <code>ownership, no mandatory GC</code> ·
-  <code>no default null</code> · <code>103 std units written in YEV</code> · <code>105 locales</code> ·
+  <code>no default null</code> · <code>108 std units written in YEV</code> · <code>105 locales</code> ·
   <code>498 IANA time zones</code> · <code>self-hosting</code> · <code>Arabic RTL first-class</code>
 </p>
 
@@ -31,7 +31,7 @@ YEV is not a front-end over another language, and a developer is never forced to
 write another language inside a YEV project. It has its own grammar, its own
 compiler, its own intermediate representation (**YIR**), **x86-64** and
 **AArch64** code generators, its own assembler and **ELF** linker, its own
-**ABI**, a standard library of **103 units written in YEV itself**, application
+**ABI**, a standard library of **108 units written in YEV itself**, application
 engines, a signed package manager and registry, an Arabic RTL Studio, and a
 compiler written in YEV that compiles its own source to a byte-identical fixed
 point.
@@ -128,7 +128,7 @@ silently.
 
 ## Standard Library
 
-**103 units in `std/`, all written in YEV itself** — from TLS and QUIC to
+**108 units in `std/`, all written in YEV itself** — from TLS and QUIC to
 SQLite, JPEG, regex with full Unicode, and Arabic localization.
 
 <p align="center">
