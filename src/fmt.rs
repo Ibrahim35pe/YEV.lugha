@@ -651,6 +651,121 @@ impl Formatter {
         out
     }
 
+    /// A comment after the last sub-expression of a bracketed
+    /// construct (`compute(10, 20 /* c */)`, `[1, 2 /* c */]`)
+    /// stays inside the brackets (closure13 stage 9; the
+    /// parser records the closing bracket as the expression's
+    /// end span). Returns "" or a leading-space fragment the
+    /// caller prints before the closing bracket; a line
+    /// comment continues on the next line so the bracket is
+    /// not swallowed. Constructs with no recorded end span
+    /// (synthetic expressions) claim nothing here.
+    fn take_close_comment(&mut self, e: &Expr, indent: usize) -> String {
+        if e.span.end_line == 0 {
+            return String::new();
+        }
+        let inline = self.take_inline_before(e.span.end_pos(), indent);
+        if inline.is_empty() {
+            return String::new();
+        }
+        if inline.starts_with("//") {
+            format!(" {inline}")
+        } else {
+            format!(" {}", inline.trim_end())
+        }
+    }
+
+    /// Comma-joined sub-expressions, in source order (so
+    /// intra-expression comments attach to the element that
+    /// followed them).
+    fn expr_list(&mut self, items: &[Expr], indent: usize) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for item in items {
+            parts.push(self.expr(item, 0, indent));
+        }
+        parts.join(", ")
+    }
+
+    /// Render a type, keeping comments inside it in place
+    /// (`List</* c */ Int>`, `x: /* c */ Int`; closure13
+    /// stage 9). Each sub-type claims the pending comments
+    /// before its own span, in source order, exactly as
+    /// sub-expressions do. The free `ty` remains the
+    /// comment-free rendering for non-formatter callers.
+    fn ty_c(&mut self, t: &TypeExpr, indent: usize) -> String {
+        let span = ty_span(t);
+        let prefix = self.take_inline_before((span.line, span.col), indent);
+        let body = match t {
+            TypeExpr::Named(n, _) => n.clone(),
+            TypeExpr::Option(inner, _) => {
+                format!("Option<{}>", self.ty_c(inner, indent))
+            }
+            TypeExpr::Result(a, b, _) => {
+                let a = self.ty_c(a, indent);
+                let b = self.ty_c(b, indent);
+                format!("Result<{a}, {b}>")
+            }
+            TypeExpr::List(inner, _) => {
+                format!("List<{}>", self.ty_c(inner, indent))
+            }
+            TypeExpr::Tuple(ts, _) => {
+                let mut parts: Vec<String> = Vec::new();
+                for t in ts {
+                    parts.push(self.ty_c(t, indent));
+                }
+                if parts.len() == 1 {
+                    format!("({},)", parts[0])
+                } else {
+                    format!("({})", parts.join(", "))
+                }
+            }
+            TypeExpr::Generic(n, args, _) if n == "$dyn" => {
+                let inner = self.ty_c(&args[0], indent);
+                format!("dyn {}", trait_use_display(&inner))
+            }
+            TypeExpr::Generic(n, args, _) if n == "Array" && args.len() == 2 => {
+                let elem = self.ty_c(&args[0], indent);
+                let len = self.ty_c(&args[1], indent);
+                format!(
+                    "Array<{}, {}>",
+                    elem,
+                    len.strip_prefix("$const").unwrap_or(&len)
+                )
+            }
+            TypeExpr::Generic(n, args, _) if n == "$assoc" => {
+                let a = self.ty_c(&args[0], indent);
+                let b = self.ty_c(&args[1], indent);
+                format!("{a}::{b}")
+            }
+            TypeExpr::Generic(n, args, _) if n == "$async_fn" => {
+                format!("async {}", self.ty_c(&args[0], indent))
+            }
+            TypeExpr::Generic(n, args, _) => {
+                let mut parts: Vec<String> = Vec::new();
+                for a in args {
+                    parts.push(self.ty_c(a, indent));
+                }
+                format!("{}<{}>", n, parts.join(", "))
+            }
+            TypeExpr::Fn(params, ret, _) => {
+                let mut parts: Vec<String> = Vec::new();
+                for param in params {
+                    parts.push(self.ty_c(param, indent));
+                }
+                let ret = self.ty_c(ret, indent);
+                format!("fn({}) -> {}", parts.join(", "), ret)
+            }
+            TypeExpr::Ref(mutable, inner, _) => {
+                format!(
+                    "&{}{}",
+                    if *mutable { "mut " } else { "" },
+                    self.ty_c(inner, indent)
+                )
+            }
+        };
+        format!("{prefix}{body}")
+    }
+
     /// Blank-line separation before a construct: one blank
     /// line when the source had one between the previous
     /// construct (or its leading comments) and this one.
@@ -666,6 +781,24 @@ impl Formatter {
             }
         }
     }
+}
+
+/// The first member start after `cur`, or `fallback` (the
+/// container's closing brace) when `cur` is the last member.
+/// Member trailing comments are bounded by it (closure13
+/// stage 9) so a same-line comment inside the next member
+/// is not stolen as the previous member's trailing comment.
+fn next_member_start(
+    starts: &[(usize, usize)],
+    cur: (usize, usize),
+    fallback: (usize, usize),
+) -> (usize, usize) {
+    starts
+        .iter()
+        .copied()
+        .filter(|start| *start > cur)
+        .min()
+        .unwrap_or(fallback)
 }
 
 /// Append trailing comments to a line, block comments first
@@ -973,15 +1106,15 @@ impl Formatter {
                 let mut out = String::new();
                 self.annotations(&c.annotations, indent, &mut out);
                 out.push_str(&pad);
-                out.push_str(&format!(
-                    "const {}: {} = {};",
-                    c.name,
-                    ty(&c.ty),
-                    self.expr_indent(&c.value, indent)
-                ));
+                let const_ty = self.ty_c(&c.ty, indent);
+                let value = self.expr_indent(&c.value, indent);
+                out.push_str(&format!("const {}: {} = {};", c.name, const_ty, value));
                 out[pad.len()..].to_string()
             }
-            Item::TypeAlias(a) => format!("type {} = {};", a.name, ty(&a.ty)),
+            Item::TypeAlias(a) => {
+                let alias_ty = self.ty_c(&a.ty, indent);
+                format!("type {} = {};", a.name, alias_ty)
+            }
             Item::Macro(m) => {
                 let body = self.expr_indent(&m.body, indent);
                 format!("macro {}({}) => {};", m.name, m.params.join(", "), body)
@@ -1005,22 +1138,18 @@ impl Formatter {
                     smembers.push((f.4.line, f.4.col, SMember::Special(f)));
                 }
                 smembers.sort_by_key(|(line, col, _)| (*line, *col));
+                let starts: Vec<(usize, usize)> = smembers
+                    .iter()
+                    .map(|(line, col, _)| (*line, *col))
+                    .collect();
                 for (_, _, member) in smembers {
-                    let (span, mut line) = match member {
-                        SMember::Field((name, t, span)) => {
-                            (*span, format!("{}    {name}: {},", pad, ty(t)))
-                        }
-                        SMember::Special((is_lazy, name, t, init, span)) => (
-                            *span,
-                            format!(
-                                "{}    {}{name}: {} = {},",
-                                pad,
-                                if *is_lazy { "lazy " } else { "static " },
-                                ty(t),
-                                self.expr(init, 0, indent + 1)
-                            ),
-                        ),
+                    let span = match &member {
+                        SMember::Field((_, _, span)) => *span,
+                        SMember::Special((_, _, _, _, span)) => *span,
                     };
+                    // Leading comments first: building the line
+                    // first let a special field's initializer
+                    // claim them as intra-expression comments.
                     let last = self.take_leading(
                         (span.line, span.col),
                         indent + 1,
@@ -1028,10 +1157,26 @@ impl Formatter {
                         prev_end,
                     );
                     Self::blank_before(&mut members, prev_end, last, span.line);
+                    let mut line = match member {
+                        SMember::Field((name, t, _)) => {
+                            format!("{}    {name}: {},", pad, self.ty_c(t, indent + 1))
+                        }
+                        SMember::Special((is_lazy, name, t, init, _)) => {
+                            let t = self.ty_c(t, indent + 1);
+                            let init = self.expr(init, 0, indent + 1);
+                            format!(
+                                "{}    {}{name}: {} = {},",
+                                pad,
+                                if *is_lazy { "lazy " } else { "static " },
+                                t,
+                                init
+                            )
+                        }
+                    };
                     self.take_trailing(
                         span.line,
                         span.end_pos().0,
-                        (usize::MAX, usize::MAX),
+                        next_member_start(&starts, (span.line, span.col), s.span.end_pos()),
                         indent + 1,
                         &mut line,
                     );
@@ -1054,6 +1199,11 @@ impl Formatter {
                 let tp = type_params(&e.type_params);
                 let mut members = String::new();
                 let mut prev_end = None;
+                let starts: Vec<(usize, usize)> = e
+                    .variants
+                    .iter()
+                    .map(|(_, _, span)| (span.line, span.col))
+                    .collect();
                 for (name, payload, span) in &e.variants {
                     let last = self.take_leading(
                         (span.line, span.col),
@@ -1065,15 +1215,16 @@ impl Formatter {
                     let mut line = if payload.is_empty() {
                         format!("{pad}    {name},")
                     } else {
-                        format!(
-                            "{pad}    {name}({}),",
-                            payload.iter().map(ty).collect::<Vec<_>>().join(", ")
-                        )
+                        let mut parts: Vec<String> = Vec::new();
+                        for t in payload {
+                            parts.push(self.ty_c(t, indent + 1));
+                        }
+                        format!("{pad}    {name}({}),", parts.join(", "))
                     };
                     self.take_trailing(
                         span.line,
                         span.end_pos().0,
-                        (usize::MAX, usize::MAX),
+                        next_member_start(&starts, (span.line, span.col), e.span.end_pos()),
                         indent + 1,
                         &mut line,
                     );
@@ -1092,6 +1243,12 @@ impl Formatter {
             Item::Trait(t) => {
                 let mut members = String::new();
                 let mut prev_end = None;
+                let starts: Vec<(usize, usize)> = t
+                    .assoc_types
+                    .iter()
+                    .map(|(_, _, span)| (span.line, span.col))
+                    .chain(t.methods.iter().map(|m| (m.span.line, m.span.col)))
+                    .collect();
                 for (aname, default, aspan) in &t.assoc_types {
                     let last = self.take_leading(
                         (aspan.line, aspan.col),
@@ -1101,13 +1258,15 @@ impl Formatter {
                     );
                     Self::blank_before(&mut members, prev_end, last, aspan.line);
                     let mut line = match default {
-                        Some(d) => format!("{pad}    type {aname} = {};", ty(d)),
+                        Some(d) => {
+                            format!("{pad}    type {aname} = {};", self.ty_c(d, indent + 1))
+                        }
                         None => format!("{pad}    type {aname};"),
                     };
                     self.take_trailing(
                         aspan.line,
                         aspan.end_pos().0,
-                        (usize::MAX, usize::MAX),
+                        next_member_start(&starts, (aspan.line, aspan.col), t.span.end_pos()),
                         indent + 1,
                         &mut line,
                     );
@@ -1126,19 +1285,21 @@ impl Formatter {
                     let mut param_parts: Vec<String> = Vec::new();
                     for (n, t, span) in &m.params {
                         let mut part = self.take_inline_before((span.line, span.col), indent + 1);
-                        part.push_str(&format!("{n}: {}", ty(t)));
+                        let t = self.ty_c(t, indent + 1);
+                        part.push_str(&format!("{n}: {}", t));
                         param_parts.push(part);
                     }
                     let params = param_parts.join(", ");
+                    let ret = self.ty_c(&m.ret, indent + 1);
                     let mut line = if m.async_postfix {
-                        format!("{pad}    fn {}({params}) async -> {}", m.name, ty(&m.ret))
+                        format!("{pad}    fn {}({params}) async -> {}", m.name, ret)
                     } else {
                         format!(
                             "{pad}    {}fn {}({}) -> {}",
                             if m.is_async { "async " } else { "" },
                             m.name,
                             params,
-                            ty(&m.ret)
+                            ret
                         )
                     };
                     line.push_str(&self.clauses(&m.requires, &m.ensures, indent + 1));
@@ -1146,7 +1307,7 @@ impl Formatter {
                     self.take_trailing(
                         m.span.line,
                         m.span.end_pos().0,
-                        (usize::MAX, usize::MAX),
+                        next_member_start(&starts, (m.span.line, m.span.col), t.span.end_pos()),
                         indent + 1,
                         &mut line,
                     );
@@ -1197,9 +1358,22 @@ impl Formatter {
                     imembers.push((f.2.line, f.2.col, IMember::Assoc(f)));
                 }
                 imembers.sort_by_key(|(line, col, _)| (*line, *col));
+                let starts: Vec<(usize, usize)> = imembers
+                    .iter()
+                    .map(|(_, _, member)| match member {
+                        IMember::Method(m) => start_with_annotations(&m.annotations, m.span),
+                        IMember::Static(f) => (f.3.line, f.3.col),
+                        IMember::Assoc(f) => (f.2.line, f.2.col),
+                    })
+                    .collect();
                 for (_, _, member) in imembers {
                     match member {
                         IMember::Method(m) => {
+                            let before = next_member_start(
+                                &starts,
+                                start_with_annotations(&m.annotations, m.span),
+                                im.span.end_pos(),
+                            );
                             prev_end = self.member_fn(
                                 m,
                                 &member_prefix(m.vis, false, m.is_final, m.is_override),
@@ -1207,6 +1381,7 @@ impl Formatter {
                                 indent,
                                 &mut members,
                                 prev_end,
+                                before,
                             );
                         }
                         IMember::Assoc((name, t, span)) => {
@@ -1217,11 +1392,16 @@ impl Formatter {
                                 prev_end,
                             );
                             Self::blank_before(&mut members, prev_end, last, span.line);
-                            let mut line = format!("{pad}    type {name} = {};", ty(t));
+                            let mut line =
+                                format!("{pad}    type {name} = {};", self.ty_c(t, indent + 1));
                             self.take_trailing(
                                 span.line,
                                 span.end_pos().0,
-                                (usize::MAX, usize::MAX),
+                                next_member_start(
+                                    &starts,
+                                    (span.line, span.col),
+                                    im.span.end_pos(),
+                                ),
                                 indent + 1,
                                 &mut line,
                             );
@@ -1237,15 +1417,17 @@ impl Formatter {
                                 prev_end,
                             );
                             Self::blank_before(&mut members, prev_end, last, span.line);
-                            let mut line = format!(
-                                "{pad}    static {name}: {} = {};",
-                                ty(t),
-                                self.expr(init, 0, indent + 1)
-                            );
+                            let t = self.ty_c(t, indent + 1);
+                            let init = self.expr(init, 0, indent + 1);
+                            let mut line = format!("{pad}    static {name}: {} = {};", t, init);
                             self.take_trailing(
                                 span.line,
                                 span.end_pos().0,
-                                (usize::MAX, usize::MAX),
+                                next_member_start(
+                                    &starts,
+                                    (span.line, span.col),
+                                    im.span.end_pos(),
+                                ),
                                 indent + 1,
                                 &mut line,
                             );
@@ -1278,6 +1460,13 @@ impl Formatter {
                     members.push((m.span.line, m.span.col, Member::Method(m)));
                 }
                 members.sort_by_key(|(line, col, _)| (*line, *col));
+                let starts: Vec<(usize, usize)> = members
+                    .iter()
+                    .map(|(_, _, member)| match member {
+                        Member::Field(f) => (f.2.line, f.2.col),
+                        Member::Method(m) => start_with_annotations(&m.annotations, m.span),
+                    })
+                    .collect();
                 let mut body = String::new();
                 let mut prev_end = None;
                 for (_, _, member) in members {
@@ -1290,11 +1479,12 @@ impl Formatter {
                                 prev_end,
                             );
                             Self::blank_before(&mut body, prev_end, last, span.line);
-                            let mut line = format!("{pad}    {name}: {},", ty(t));
+                            let mut line =
+                                format!("{pad}    {name}: {},", self.ty_c(t, indent + 1));
                             self.take_trailing(
                                 span.line,
                                 span.end_pos().0,
-                                (usize::MAX, usize::MAX),
+                                next_member_start(&starts, (span.line, span.col), a.span.end_pos()),
                                 indent + 1,
                                 &mut line,
                             );
@@ -1303,7 +1493,13 @@ impl Formatter {
                             prev_end = Some(span.end_pos().0);
                         }
                         Member::Method(m) => {
-                            prev_end = self.member_fn(m, "", false, indent, &mut body, prev_end);
+                            let before = next_member_start(
+                                &starts,
+                                start_with_annotations(&m.annotations, m.span),
+                                a.span.end_pos(),
+                            );
+                            prev_end =
+                                self.member_fn(m, "", false, indent, &mut body, prev_end, before);
                         }
                     }
                 }
@@ -1355,10 +1551,11 @@ impl Formatter {
         if let Some((parent, _)) = &c.parent {
             out.push_str(&format!(" extends {parent}"));
             if !c.parent_args.is_empty() {
-                out.push_str(&format!(
-                    "<{}>",
-                    c.parent_args.iter().map(ty).collect::<Vec<_>>().join(", ")
-                ));
+                let mut parts: Vec<String> = Vec::new();
+                for t in &c.parent_args {
+                    parts.push(self.ty_c(t, indent));
+                }
+                out.push_str(&format!("<{}>", parts.join(", ")));
             }
         }
         if !c.implements.is_empty() {
@@ -1389,6 +1586,8 @@ impl Formatter {
             members.push((inv.span.line, inv.span.col, Member::Invariant(inv)));
         }
         members.sort_by_key(|(line, col, _)| (*line, *col));
+        let starts: Vec<(usize, usize)> =
+            members.iter().map(|(line, col, _)| (*line, *col)).collect();
         let mut body = String::new();
         let mut prev_end = None;
         for (_, _, member) in members {
@@ -1412,7 +1611,8 @@ impl Formatter {
                     if field.is_static {
                         line.push_str("static ");
                     }
-                    line.push_str(&format!("{}: {}", field.name, ty(&field.ty)));
+                    let field_ty = self.ty_c(&field.ty, indent + 1);
+                    line.push_str(&format!("{}: {}", field.name, field_ty));
                     if let Some(default) = &field.default {
                         line.push_str(&format!(" = {}", self.expr(default, 0, indent + 1)));
                     }
@@ -1420,7 +1620,11 @@ impl Formatter {
                     self.take_trailing(
                         field.span.line,
                         field.span.end_pos().0,
-                        (usize::MAX, usize::MAX),
+                        next_member_start(
+                            &starts,
+                            (field.span.line, field.span.col),
+                            c.span.end_pos(),
+                        ),
                         indent + 1,
                         &mut line,
                     );
@@ -1436,6 +1640,11 @@ impl Formatter {
                     };
                     let prefix =
                         member_prefix(vis, method.is_abstract, method.is_final, method.is_override);
+                    let before = next_member_start(
+                        &starts,
+                        start_with_annotations(&method.decl.annotations, method.decl.span),
+                        c.span.end_pos(),
+                    );
                     prev_end = self.member_fn(
                         &method.decl,
                         &prefix,
@@ -1443,6 +1652,7 @@ impl Formatter {
                         indent,
                         &mut body,
                         prev_end,
+                        before,
                     );
                 }
                 Member::Invariant(inv) => {
@@ -1457,7 +1667,7 @@ impl Formatter {
                     self.take_trailing(
                         inv.span.line,
                         inv.span.end_pos().0,
-                        (usize::MAX, usize::MAX),
+                        next_member_start(&starts, (inv.span.line, inv.span.col), c.span.end_pos()),
                         indent + 1,
                         &mut line,
                     );
@@ -1479,6 +1689,7 @@ impl Formatter {
     /// One method/property inside `impl`/`class`/`actor` at
     /// `indent + 1`, with leading/trailing comments and blank
     /// separation. Returns the member's end line.
+    #[allow(clippy::too_many_arguments)]
     fn member_fn(
         &mut self,
         decl: &FnDecl,
@@ -1487,6 +1698,7 @@ impl Formatter {
         indent: usize,
         out: &mut String,
         prev_end: Option<usize>,
+        before: (usize, usize),
     ) -> Option<usize> {
         let start = start_with_annotations(&decl.annotations, decl.span);
         let last = self.take_leading(start, indent + 1, out, prev_end);
@@ -1500,7 +1712,7 @@ impl Formatter {
         self.take_trailing(
             decl.span.line,
             decl.span.end_pos().0,
-            (usize::MAX, usize::MAX),
+            before,
             indent + 1,
             &mut text,
         );
@@ -1534,7 +1746,8 @@ impl Formatter {
     fn fn_decl(&mut self, f: &FnDecl, indent: usize, is_abstract: bool) -> String {
         // Computed properties are `$get$name` / `$set$name`.
         if let Some(prop) = f.name.strip_prefix("$get$") {
-            let mut sig = format!("get {prop} -> {}", ty(&f.ret));
+            let ret = self.ty_c(&f.ret, indent);
+            let mut sig = format!("get {prop} -> {}", ret);
             sig.push_str(&self.clauses(&f.requires, &f.ensures, indent));
             if is_abstract {
                 sig.push(';');
@@ -1544,7 +1757,10 @@ impl Formatter {
         }
         if let Some(prop) = f.name.strip_prefix("$set$") {
             let (value_name, value_ty) = match f.params.get(1) {
-                Some((n, t, _)) => (n.clone(), ty(t)),
+                Some((n, t, _)) => {
+                    let t = self.ty_c(t, indent);
+                    (n.clone(), t)
+                }
                 None => ("value".to_string(), "Int".to_string()),
             };
             let mut sig = format!("set {prop}({value_name}: {value_ty})");
@@ -1562,11 +1778,18 @@ impl Formatter {
             let mut param = self.take_inline_before((span.line, span.col), indent);
             if f.variadic && i + 1 == f.params.len() {
                 match t {
-                    TypeExpr::List(inner, _) => param.push_str(&format!("{n}: ...{}", ty(inner))),
-                    _ => param.push_str(&format!("{n}: {}", ty(t))),
+                    TypeExpr::List(inner, _) => {
+                        let inner = self.ty_c(inner, indent);
+                        param.push_str(&format!("{n}: ...{}", inner));
+                    }
+                    _ => {
+                        let t = self.ty_c(t, indent);
+                        param.push_str(&format!("{n}: {}", t));
+                    }
                 }
             } else {
-                param.push_str(&format!("{n}: {}", ty(t)));
+                let t = self.ty_c(t, indent);
+                param.push_str(&format!("{n}: {}", t));
             }
             if let Some(Some(default)) = f.defaults.get(i) {
                 param.push_str(&format!(" = {}", self.expr(default, 0, indent)));
@@ -1608,20 +1831,20 @@ impl Formatter {
         );
         // `init(params) { ... }` stays in its written form
         // (closure batch 12); semantics are `fn new -> Self`.
+        let ret = self.ty_c(&f.ret, indent);
         let mut sig = if f.is_init {
             format!("{modifiers}init{tp}({params})")
         } else if f.async_postfix {
             format!(
                 "{modifiers}{generator}fn {}{tp}({params}) async -> {ret_prefix}{}",
-                f.name,
-                ty(&f.ret)
+                f.name, ret
             )
         } else {
             format!(
                 "{modifiers}{generator}{}fn {}{tp}({params}) -> {ret_prefix}{}",
                 if f.is_async { "async " } else { "" },
                 f.name,
-                ty(&f.ret)
+                ret
             )
         };
         sig.push_str(&self.clauses(&f.requires, &f.ensures, indent));
@@ -1777,11 +2000,11 @@ impl Formatter {
             } => {
                 let kw = if *mutable { "var" } else { "let" };
                 match t {
-                    Some(t) => format!(
-                        "{kw} {name}: {} = {};",
-                        ty(t),
-                        self.expr_indent(value, indent)
-                    ),
+                    Some(t) => {
+                        let t = self.ty_c(t, indent);
+                        let value = self.expr_indent(value, indent);
+                        format!("{kw} {name}: {} = {};", t, value)
+                    }
                     None => format!("{kw} {name} = {};", self.expr_indent(value, indent)),
                 }
             }
@@ -2169,16 +2392,13 @@ impl Formatter {
             ExprKind::Name(n) => n.clone(),
             ExprKind::TupleLit(items) => {
                 if items.len() == 1 {
-                    format!("({},)", self.expr(&items[0], 0, indent))
+                    let item = self.expr(&items[0], 0, indent);
+                    let close = self.take_close_comment(e, indent);
+                    format!("({item},{close})")
                 } else {
-                    format!(
-                        "({})",
-                        items
-                            .iter()
-                            .map(|i| self.expr(i, 0, indent))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
+                    let items = self.expr_list(items, indent);
+                    let close = self.take_close_comment(e, indent);
+                    format!("({items}{close})")
                 }
             }
             ExprKind::Try(inner) => format!("{}?", self.expr(inner, 9, indent)),
@@ -2186,13 +2406,11 @@ impl Formatter {
             ExprKind::YieldFrom(inner) => {
                 format!("yield from {}", self.expr(inner, 0, indent))
             }
-            ExprKind::MacroCall(name, args) => format!(
-                "{name}!({})",
-                args.iter()
-                    .map(|a| self.expr(a, 0, indent))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+            ExprKind::MacroCall(name, args) => {
+                let args = self.expr_list(args, indent);
+                let close = self.take_close_comment(e, indent);
+                format!("{name}!({args}{close})")
+            }
             ExprKind::NamedArg(name, value) => {
                 format!("{name}: {}", self.expr(value, 0, indent))
             }
@@ -2206,14 +2424,12 @@ impl Formatter {
                 )
             }
             ExprKind::SafeNav(recv, field, args) => match args {
-                Some(args) => format!(
-                    "{}?.{field}({})",
-                    self.expr(recv, 9, indent),
-                    args.iter()
-                        .map(|a| self.expr(a, 0, indent))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
+                Some(args) => {
+                    let recv = self.expr(recv, 9, indent);
+                    let args = self.expr_list(args, indent);
+                    let close = self.take_close_comment(e, indent);
+                    format!("{recv}?.{field}({args}{close})")
+                }
                 None => format!("{}?.{field}", self.expr(recv, 9, indent)),
             },
             ExprKind::Coalesce(lhs, rhs) => {
@@ -2228,14 +2444,11 @@ impl Formatter {
                     s
                 }
             }
-            ExprKind::SpreadList(items) => format!(
-                "[{}]",
-                items
-                    .iter()
-                    .map(|i| self.expr(i, 0, indent))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+            ExprKind::SpreadList(items) => {
+                let items = self.expr_list(items, indent);
+                let close = self.take_close_comment(e, indent);
+                format!("[{items}{close}]")
+            }
             ExprKind::Await(inner) => format!("await {}", self.expr(inner, 9, indent)),
             ExprKind::Lambda { params, ret, body }
             | ExprKind::AsyncLambda { params, ret, body } => {
@@ -2248,14 +2461,20 @@ impl Formatter {
                 for (n, t, span) in params {
                     let mut part = self.take_inline_before((span.line, span.col), indent);
                     match t {
-                        Some(t) => part.push_str(&format!("{n}: {}", ty(t))),
+                        Some(t) => {
+                            let t = self.ty_c(t, indent);
+                            part.push_str(&format!("{n}: {}", t));
+                        }
                         None => part.push_str(n),
                     }
                     ps_parts.push(part);
                 }
                 let ps = ps_parts.join(", ");
                 let r = match ret {
-                    Some(t) => format!(" -> {}", ty(t)),
+                    Some(t) => {
+                        let t = self.ty_c(t, indent);
+                        format!(" -> {}", t)
+                    }
                     None => String::new(),
                 };
                 match &body.kind {
@@ -2268,66 +2487,60 @@ impl Formatter {
             ExprKind::GenericCall(name, type_args, args) => {
                 if let Some(method) = name.strip_prefix("$method$") {
                     if !args.is_empty() {
-                        return format!(
-                            "{}.{}::<{}>({})",
-                            self.expr(&args[0], 0, indent),
-                            method,
-                            type_args.iter().map(ty).collect::<Vec<_>>().join(", "),
-                            args[1..]
-                                .iter()
-                                .map(|a| self.expr(a, 0, indent))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        );
+                        let recv = self.expr(&args[0], 0, indent);
+                        let mut parts: Vec<String> = Vec::new();
+                        for t in type_args {
+                            parts.push(self.ty_c(t, indent));
+                        }
+                        let rest = self.expr_list(&args[1..], indent);
+                        let close = self.take_close_comment(e, indent);
+                        return format!("{recv}.{method}::<{}>({rest}{close})", parts.join(", "));
                     }
                 }
-                format!(
-                    "{name}::<{}>({})",
-                    type_args.iter().map(ty).collect::<Vec<_>>().join(", "),
-                    args.iter()
-                        .map(|a| self.expr(a, 0, indent))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
+                let mut parts: Vec<String> = Vec::new();
+                for t in type_args {
+                    parts.push(self.ty_c(t, indent));
+                }
+                let args = self.expr_list(args, indent);
+                let close = self.take_close_comment(e, indent);
+                format!("{name}::<{}>({args}{close})", parts.join(", "))
             }
-            ExprKind::ListLit(items) => format!(
-                "[{}]",
-                items
-                    .iter()
-                    .map(|i| self.expr(i, 0, indent))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+            ExprKind::ListLit(items) => {
+                let items = self.expr_list(items, indent);
+                let close = self.take_close_comment(e, indent);
+                format!("[{items}{close}]")
+            }
             ExprKind::Qualified(parts) => parts.join("::"),
             ExprKind::StructLit(name, fields) => {
                 if fields.is_empty() {
-                    format!("{name} {{}}")
+                    let close = self.take_close_comment(e, indent);
+                    if close.is_empty() {
+                        format!("{name} {{}}")
+                    } else {
+                        format!("{name} {{{close} }}")
+                    }
                 } else {
-                    format!(
-                        "{name} {{ {} }}",
-                        fields
-                            .iter()
-                            .map(|(n, v, _)| format!("{n}: {}", self.expr(v, 0, indent)))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
+                    let mut parts: Vec<String> = Vec::new();
+                    for (n, v, _) in fields {
+                        let v = self.expr(v, 0, indent);
+                        parts.push(format!("{n}: {v}"));
+                    }
+                    let close = self.take_close_comment(e, indent);
+                    format!("{name} {{ {}{close} }}", parts.join(", "))
                 }
             }
-            ExprKind::Call(callee, args) => format!(
-                "{}({})",
-                self.expr(callee, 9, indent),
-                args.iter()
-                    .map(|a| self.expr(a, 0, indent))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+            ExprKind::Call(callee, args) => {
+                let callee = self.expr(callee, 9, indent);
+                let args = self.expr_list(args, indent);
+                let close = self.take_close_comment(e, indent);
+                format!("{callee}({args}{close})")
+            }
             ExprKind::Field(recv, name) => format!("{}.{name}", self.expr(recv, 9, indent)),
             ExprKind::Index(recv, index) => {
-                format!(
-                    "{}[{}]",
-                    self.expr(recv, 9, indent),
-                    self.expr(index, 0, indent)
-                )
+                let recv = self.expr(recv, 9, indent);
+                let index = self.expr(index, 0, indent);
+                let close = self.take_close_comment(e, indent);
+                format!("{recv}[{index}{close}]")
             }
             ExprKind::Unary(op, inner) => {
                 let prefix = match op {
@@ -2480,6 +2693,30 @@ mod tests {
         assert!(once.contains("[1, /* two */ 2]"), "{once}");
         assert!(once.contains("f\"v={/* hole */ xs[1]}\""), "{once}");
         assert!(once.contains("add(xs[0], // first\n"), "{once}");
+        assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
+    fn member_and_closing_comments_stay_in_place() {
+        // Closure13 stage 9: a same-line comment inside the
+        // next member is not stolen as the previous member's
+        // trailing comment, a comment after the last
+        // sub-expression stays inside the brackets, and a
+        // comment inside a type stays inside the type.
+        let src = "struct S { x: Int, y: /* why */ Int }\n\
+                   enum E { A, B(/* payload */ Int) }\n\
+                   class C { a: Int, b: /* bee */ Int, }\n\
+                   fn compute(a: Int, b: Int) -> Int { return a + b; }\n\
+                   fn main() -> Int { let v = compute(10, 20 /* sum */); \
+                   let xs: List</* elem */ Int> = [1, 2 /* last */]; \
+                   println(v + xs[1]); return 0; }\n";
+        let once = fmt(src);
+        assert!(once.contains("x: Int,\n    y: /* why */ Int,"), "{once}");
+        assert!(once.contains("A,\n    B(/* payload */ Int),"), "{once}");
+        assert!(once.contains("a: Int,\n    b: /* bee */ Int,"), "{once}");
+        assert!(once.contains("compute(10, 20 /* sum */)"), "{once}");
+        assert!(once.contains("List</* elem */ Int>"), "{once}");
+        assert!(once.contains("[1, 2 /* last */]"), "{once}");
         assert_eq!(fmt(&once), once);
     }
 

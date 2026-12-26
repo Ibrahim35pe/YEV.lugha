@@ -28,8 +28,10 @@
 //! for-each element, match payload; or the member name is
 //! unique in the file), and top-level declarations in directly
 //! imported files. References/rename cover top-level
-//! declarations, locals, and members whose name is unique in
-//! the file, within the one open file; they are token-based so
+//! declarations, locals, and members -- unique-named ones
+//! by name, same-named members of different types by
+//! receiver-type attribution (closure batch 13), so
+//! renaming `A.x` never touches `B.x`; they are token-based so
 //! strings and comments never match, member accesses are
 //! excluded from top-level renames, and occurrences shadowed
 //! by a local binding are excluded. References/rename also
@@ -1369,12 +1371,18 @@ pub fn run() -> std::process::ExitCode {
                                 uri.clone(),
                                 local_occurrences(&source, local, include_declaration),
                             )])
-                        } else if r.is_top
-                            || unique_member(r.target_source.as_deref().unwrap_or(&source), &r.name)
-                        {
+                        } else {
+                            // Top-level, or a member: unique
+                            // members match by name as before;
+                            // a member name shared by several
+                            // types matches only occurrences
+                            // attributed to its owning type
+                            // (batch 13), never the other
+                            // type's member.
                             let target_uri = r.uri.clone().unwrap_or_else(|| uri.clone());
                             let target_source =
                                 r.target_source.clone().unwrap_or_else(|| source.clone());
+                            let member_unique = !r.is_top && unique_member(&target_source, &r.name);
                             Some(cross_file_occurrences(
                                 &target_uri,
                                 &target_source,
@@ -1382,11 +1390,11 @@ pub fn run() -> std::process::ExitCode {
                                 r.name_span,
                                 include_declaration,
                                 !r.is_top,
+                                r.container.as_deref(),
+                                member_unique,
                                 &texts,
                                 &roots,
                             ))
-                        } else {
-                            None
                         }
                     };
                 match method.as_str() {
@@ -1521,14 +1529,14 @@ pub fn run() -> std::process::ExitCode {
                                     &mut out,
                                     &id,
                                     -32602,
-                                    "this member name is used by more than one type in this file, so renaming it here could touch the wrong type",
+                                    "this member could not be attributed to an owning type, so renaming it here could touch the wrong type",
                                 )
                             }
                             _ => send_error(
                                 &mut out,
                                 &id,
                                 -32602,
-                                "rename is supported for top-level declarations, locals and unique members",
+                                "rename is supported for top-level declarations, locals and members",
                             ),
                         }
                     }
@@ -2585,7 +2593,7 @@ fn word_range_at(source: &str, line: usize, character_utf16: usize) -> Option<(S
 /// (parameter, `let`/`var`, loop, pattern or closure binding) —
 /// renaming the top-level name must not touch the local's uses.
 /// Strings and comments never produce tokens, so they never match.
-/// Occurrences of a top-level (or unique-member) symbol
+/// Occurrences of a top-level or member symbol
 /// across files: the declaring file, plus every open or
 /// workspace file that imports it. Files declaring their
 /// own top-level symbol of the same name are skipped.
@@ -2597,6 +2605,8 @@ fn cross_file_occurrences(
     decl_name_span: Span,
     include_declaration: bool,
     is_member: bool,
+    member_container: Option<&str>,
+    member_unique: bool,
     docs: &std::collections::HashMap<String, String>,
     roots: &[String],
 ) -> Vec<(String, Vec<(Pos, Pos)>)> {
@@ -2637,7 +2647,35 @@ fn cross_file_occurrences(
         } else {
             Span::default()
         };
-        let occs = if is_member {
+        let occs = if is_member && !member_unique {
+            // Same-named member of another type exists:
+            // only occurrences attributed to the owning
+            // type count. An importer that declares its
+            // own type with the container's name shadows
+            // the import, so it is skipped entirely.
+            if !is_target
+                && member_container.is_some_and(|container| {
+                    all_decls(text)
+                        .iter()
+                        .any(|d| d.is_top && d.name == container)
+                })
+            {
+                Vec::new()
+            } else {
+                attributed_member_occurrences_ex(
+                    text,
+                    name,
+                    member_container,
+                    if is_target {
+                        Some(decl_name_span)
+                    } else {
+                        None
+                    },
+                    false,
+                    include_declaration,
+                )
+            }
+        } else if is_member {
             member_occurrences(text, name, decl_span, include_declaration)
         } else {
             occurrences(text, name, decl_span, include_declaration)
@@ -2815,23 +2853,50 @@ fn attributed_member_occurrences(
     locals: &[LocalInfo],
     include_declaration: bool,
 ) -> Vec<(Pos, Pos)> {
-    let toks = tokens_of(source);
     let unique = decls
         .iter()
         .filter(|d| !d.is_top && d.name == decl.name)
         .count()
         == 1;
+    let _ = locals;
+    attributed_member_occurrences_ex(
+        source,
+        &decl.name,
+        decl.container.as_deref(),
+        Some(decl.name_span),
+        unique,
+        include_declaration,
+    )
+}
+
+/// Attributed member occurrences by name + owning type,
+/// for files that may not declare the member (importers,
+/// batch 13). `decl_span` is set only in the declaring
+/// file. `unique_fallback` lets an unknown-receiver
+/// `.name` count, and is only true when the name is
+/// unique in the declaring file (code-lens counts);
+/// references/rename for a shared name pass false, so
+/// unknown receivers are never guessed.
+fn attributed_member_occurrences_ex(
+    source: &str,
+    name: &str,
+    container: Option<&str>,
+    decl_span: Option<Span>,
+    unique_fallback: bool,
+    include_declaration: bool,
+) -> Vec<(Pos, Pos)> {
+    let toks = tokens_of(source);
+    let decls = all_decls(source);
+    let locals = collect_locals(source);
+    let unique = unique_fallback;
     let mut out = Vec::new();
     for (i, t) in toks.iter().enumerate() {
-        if !matches!(&t.tok, Tok::Ident(n) if n == &decl.name) {
+        if !matches!(&t.tok, Tok::Ident(n) if n == name) {
             continue;
         }
-        if t.span == decl.name_span {
+        if Some(t.span) == decl_span {
             if include_declaration {
-                out.push((
-                    span_pos(source, t.span),
-                    span_end_pos(source, t.span, &decl.name),
-                ));
+                out.push((span_pos(source, t.span), span_end_pos(source, t.span, name)));
             }
             continue;
         }
@@ -2839,10 +2904,20 @@ fn attributed_member_occurrences(
         let next = toks.get(i + 1).map(|t| &t.tok);
         let attributed = match prev {
             Some(Tok::Dot) => {
-                match receiver_type_full(source, &toks, i - 1, t.span, decls, locals) {
+                match receiver_type_full(source, &toks, i - 1, t.span, &decls, &locals) {
                     Some(full_ty) => {
-                        member_decl_in(source, decls, &base_type_name(&full_ty), &decl.name)
-                            .is_some_and(|found| found.name_span == decl.name_span)
+                        let base = base_type_name(&full_ty);
+                        // Receiver is the owning type itself
+                        // (the importer case, where the
+                        // member is not declared locally),
+                        // or resolves through inheritance
+                        // to this declaration / container.
+                        Some(base.as_str()) == container
+                            || member_decl_in(source, &decls, &base, name).is_some_and(|found| {
+                                Some(found.name_span) == decl_span
+                                    || (decl_span.is_none()
+                                        && found.container.as_deref() == container)
+                            })
                     }
                     None => unique,
                 }
@@ -2850,7 +2925,7 @@ fn attributed_member_occurrences(
             Some(Tok::ColonColon) => {
                 i >= 2
                     && matches!(&toks[i - 2].tok, Tok::Ident(owner)
-                        if Some(owner) == decl.container.as_ref())
+                        if Some(owner.as_str()) == container)
             }
             _ if next == Some(&Tok::Colon) => {
                 // Field position: find the enclosing `{`
@@ -2876,15 +2951,12 @@ fn attributed_member_occurrences(
                         _ => {}
                     }
                 }
-                owner.as_ref() == decl.container.as_ref() || unique && owner.is_none()
+                owner.as_deref() == container || unique && owner.is_none()
             }
             _ => false,
         };
         if attributed {
-            out.push((
-                span_pos(source, t.span),
-                span_end_pos(source, t.span, &decl.name),
-            ));
+            out.push((span_pos(source, t.span), span_end_pos(source, t.span, name)));
         }
     }
     out
@@ -5950,7 +6022,14 @@ fn resolve_at(
                         local: None,
                     })
                 }
-                None => None,
+                None => {
+                    // Member of an imported type (batch 13):
+                    // the receiver type is known but its
+                    // declaration lives in an imported file,
+                    // so hover/definition/references/rename
+                    // resolve there instead of failing.
+                    imported_member(source, uri, docs, &base_type_name(&full_ty), &word)
+                }
             },
             None => {
                 // Unknown receiver: only a unique member name
@@ -8468,6 +8547,34 @@ mod tests {
         // A.x: literal field + two a.x = 3; B.x: literal + b.x = 2.
         assert!(lenses.contains("\"3 references\""), "{lenses}");
         assert!(lenses.contains("\"2 references\""), "{lenses}");
+    }
+
+    #[test]
+    fn shared_member_rename_attributed_by_receiver() {
+        // Closure batch 13: references/rename for a member
+        // name shared by two types touch only the owning
+        // type's occurrences, in the declaring file and in
+        // an importer that does not declare the member.
+        let src = "struct A { x: Int }\n\
+            struct B { x: Int }\n\
+            fn main() -> Int {\n\
+            \x20   let a = A { x: 1 };\n\
+            \x20   let b = B { x: 2 };\n\
+            \x20   return a.x + a.x + b.x;\n\
+            }\n";
+        let decls = all_decls(src);
+        let a_x = decls
+            .iter()
+            .find(|d| d.name == "x" && d.container.as_deref() == Some("A"))
+            .unwrap();
+        let occs =
+            attributed_member_occurrences_ex(src, "x", Some("A"), Some(a_x.name_span), false, true);
+        // Declaration + A literal field + two a.x; no B.x.
+        assert_eq!(occs.len(), 4, "{occs:?}");
+        let importer = "import \"a.yev\";\n\
+            fn use_it(a: A, b: B) -> Int { return a.x + b.x; }\n";
+        let occs = attributed_member_occurrences_ex(importer, "x", Some("A"), None, false, true);
+        assert_eq!(occs.len(), 1, "{occs:?}");
     }
 
     #[test]

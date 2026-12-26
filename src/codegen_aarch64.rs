@@ -10,50 +10,58 @@ use crate::yir::{Inst, Local, Temp, YirFn, YirModule};
 
 const RUNTIME_ASM: &str = include_str!("../runtime/yev_rt_aarch64.s");
 
-/// Bounded MPMC channel runtime (AArch64), same state layout and
-/// futex protocol as the x86-64 version in codegen.rs. Uses the raw
+/// Bounded MPMC channel runtime (AArch64), same state layout,
+/// ticket-lock/FIFO-queue fairness protocol and futex use as the
+/// x86-64 version in codegen.rs. Uses the raw
 /// futex syscall (98) so no pthread mutex/cond layout is embedded;
 /// works on Linux and Android (bionic) alike.
 const CHANNEL_ASM_AARCH64: &str = r#"
     .text
-// futex mutex: x0 = address of i32 word (0 free, 1 held, 2 contended)
+// Ticket lock (same fairness protocol as x86-64 in codegen.rs):
+// x0 = channel, lock_next at +0 hands out tickets, lock_serving
+// at +88 is the ticket holding the lock. Strict FIFO acquisition;
+// waiters spin briefly then futex-wait on lock_serving, unlock
+// advances serving and wakes all queued tickets.
 yev_chan_lock:
-    mov x9, x0
-    mov w10, 1
-.Lchan_lock_try:
-    ldaxr w11, [x9]
-    cbnz w11, .Lchan_lock_contended
-    stlxr w12, w10, [x9]
-    cbnz w12, .Lchan_lock_try
-    ret
-.Lchan_lock_contended:
-    mov w10, 2
-.Lchan_lock_loop:
-    ldaxr w11, [x9]
-    stlxr w12, w10, [x9]
-    cbnz w12, .Lchan_lock_loop
-    cbz w11, .Lchan_lock_done
-    mov x0, x9
+    mov x12, x0
+    add x13, x12, 88
+.Lchan_lock_fetch:
+    ldaxr x9, [x12]
+    add x10, x9, 1
+    stlxr w11, x10, [x12]
+    cbnz w11, .Lchan_lock_fetch
+    mov x11, 64
+.Lchan_lock_spin:
+    ldar x10, [x13]
+    cmp x10, x9
+    b.eq .Lchan_lock_done
+    yield
+    subs x11, x11, 1
+    b.ne .Lchan_lock_spin
+.Lchan_lock_wait:
+    ldar x10, [x13]
+    cmp x10, x9
+    b.eq .Lchan_lock_done
+    add x0, x12, 88
     mov x1, 0
-    mov x2, 2
+    mov w2, w10
     mov x3, 0
     mov x8, 98
     svc 0
-    b .Lchan_lock_loop
+    b .Lchan_lock_wait
 .Lchan_lock_done:
     ret
 yev_chan_unlock:
-    mov x9, x0
-    mov w10, 0
-.Lchan_unlock_loop:
-    ldaxr w11, [x9]
-    stlxr w12, w10, [x9]
-    cbnz w12, .Lchan_unlock_loop
-    cmp w11, 2
-    b.ne .Lchan_unlock_done
-    mov x0, x9
+    ldr x9, [x0, 88]
+    add x9, x9, 1
+    add x10, x0, 88
+    stlr x9, [x10]
+    ldr x11, [x0]
+    cmp x9, x11
+    b.eq .Lchan_unlock_done
+    mov x0, x10
     mov x1, 1
-    mov x2, 1
+    mov x2, 2147483647
     mov x8, 98
     svc 0
 .Lchan_unlock_done:
@@ -72,6 +80,54 @@ yev_chan_futex_wake:
     mov x1, 1
     mov x8, 98
     svc 0
+    ret
+// State change tail: x19 = channel, lock held. Bump both
+// sequence words, unlock, wake ALL queued senders/receivers on
+// each non-empty ticket queue. Preserves x19-x25.
+yev_chan_bump_wake:
+    stp x29, x30, [sp, -32]!
+    mov x29, sp
+    mov x9, 0
+    ldr x10, [x19, 16]
+    cbnz x10, .Lchan_bw_queues
+    orr x9, x9, 3
+.Lchan_bw_queues:
+    ldr x10, [x19, 96]
+    ldr x11, [x19, 104]
+    cmp x10, x11
+    b.eq .Lchan_bw_no_send
+    orr x9, x9, 1
+.Lchan_bw_no_send:
+    ldr x10, [x19, 112]
+    ldr x11, [x19, 120]
+    cmp x10, x11
+    b.eq .Lchan_bw_no_recv
+    orr x9, x9, 2
+.Lchan_bw_no_recv:
+    str x9, [sp, 16]
+    ldr x10, [x19, 48]
+    add x10, x10, 1
+    str x10, [x19, 48]
+    ldr x10, [x19, 56]
+    add x10, x10, 1
+    str x10, [x19, 56]
+    mov x0, x19
+    bl yev_chan_unlock
+    ldr x9, [sp, 16]
+    and x10, x9, 1
+    cbz x10, .Lchan_bw_skip_send
+    add x0, x19, 48
+    mov x1, 2147483647
+    bl yev_chan_futex_wake
+.Lchan_bw_skip_send:
+    ldr x9, [sp, 16]
+    and x10, x9, 2
+    cbz x10, .Lchan_bw_skip_recv
+    add x0, x19, 56
+    mov x1, 2147483647
+    bl yev_chan_futex_wake
+.Lchan_bw_skip_recv:
+    ldp x29, x30, [sp], 32
     ret
 // tagged box: x0 = tag, x1 = payload -> x0 (Option/Result)
 yev_chan_box:
@@ -102,7 +158,7 @@ yev_rt_channel_new:
     cmp x19, x9
     b.gt .Lchan_bad_cap
     lsl x0, x19, 3
-    add x0, x0, 96
+    add x0, x0, 136
     bl yev_rt_alloc_zero
     str x19, [x0, 16]
     ldr x19, [sp, 16]
@@ -119,6 +175,10 @@ yev_rt_channel_new:
 .Lchan_bad_cap_msg: .asciz "channel capacity must be between 0 and 1048576"
     .text
 // send: x0 = channel, x1 = value, x2 = blocking
+// x23 state: 0 = no ticket, 1 = rendezvous handoff pending
+// (x22 = generation), 2 = queued with ticket in x24. Only the
+// head of the send ticket queue may enqueue/hand off; try_send
+// fails rather than barging ahead of queued senders.
     .globl yev_rt_channel_send
 yev_rt_channel_send:
     mov x2, 1
@@ -138,7 +198,7 @@ yev_rt_channel_try_send_float:
     mov x2, 0
     b yev_chan_send_common
 yev_chan_send_common:
-    stp x29, x30, [sp, -64]!
+    stp x29, x30, [sp, -80]!
     mov x29, sp
     str x19, [sp, 16]
     str x20, [sp, 24]
@@ -146,6 +206,7 @@ yev_chan_send_common:
     str x22, [sp, 40]
     str x23, [sp, 48]
     str x24, [sp, 56]
+    str x25, [sp, 64]
     mov x19, x0
     mov x20, x1
     mov x21, x2
@@ -153,25 +214,64 @@ yev_chan_send_common:
     mov x0, x19
     bl yev_chan_lock
 .Lchan_send_loop:
-    cbnz x23, .Lchan_send_wait_done
+    cmp x23, 1
+    b.eq .Lchan_send_wait_done
     ldr x9, [x19, 8]
-    cbnz x9, .Lchan_send_reject
+    cbnz x9, .Lchan_send_closed
     ldr x9, [x19, 16]
     cbz x9, .Lchan_send_rendezvous
     ldr x9, [x19, 24]
     ldr x10, [x19, 16]
     cmp x9, x10
-    b.lo .Lchan_send_enqueue
+    b.hs .Lchan_send_full
+    cmp x23, 2
+    b.eq .Lchan_send_ticket_space
+    ldr x9, [x19, 96]
+    ldr x10, [x19, 104]
+    cmp x9, x10
+    b.eq .Lchan_send_enqueue
     cbz x21, .Lchan_send_reject
+    b .Lchan_send_queue
+.Lchan_send_ticket_space:
+    ldr x10, [x19, 104]
+    cmp x24, x10
+    b.eq .Lchan_send_enqueue
     b .Lchan_send_wait
+.Lchan_send_full:
+    cbz x21, .Lchan_send_reject
+    b .Lchan_send_queue
 .Lchan_send_rendezvous:
     ldr x9, [x19, 24]
     cbnz x9, .Lchan_send_rendezvous_full
+    cmp x23, 2
+    b.eq .Lchan_send_ticket_rendezvous
+    ldr x9, [x19, 96]
+    ldr x10, [x19, 104]
+    cmp x9, x10
+    b.eq .Lchan_send_rendezvous_gate
+    cbz x21, .Lchan_send_reject
+    b .Lchan_send_queue
+.Lchan_send_ticket_rendezvous:
+    ldr x10, [x19, 104]
+    cmp x24, x10
+    b.eq .Lchan_send_rendezvous_gate
+    b .Lchan_send_wait
+.Lchan_send_rendezvous_gate:
     cbnz x21, .Lchan_send_handoff
     ldr x9, [x19, 80]
     cbz x9, .Lchan_send_reject
+    b .Lchan_send_handoff
+.Lchan_send_rendezvous_full:
+    cbz x21, .Lchan_send_reject
+    b .Lchan_send_queue
 .Lchan_send_handoff:
-    str x20, [x19, 88]
+    cmp x23, 2
+    b.ne .Lchan_send_handoff_place
+    ldr x9, [x19, 104]
+    add x9, x9, 1
+    str x9, [x19, 104]
+.Lchan_send_handoff_place:
+    str x20, [x19, 128]
     mov x9, 1
     str x9, [x19, 24]
     ldr x9, [x19, 64]
@@ -179,48 +279,53 @@ yev_chan_send_common:
     str x9, [x19, 64]
     mov x22, x9
     mov x23, 1
-    ldr x9, [x19, 56]
-    add x9, x9, 1
-    str x9, [x19, 56]
-    mov x0, x19
-    bl yev_chan_unlock
-    add x0, x19, 56
-    mov x1, 1
-    bl yev_chan_futex_wake
+    bl yev_chan_bump_wake
     cbz x21, .Lchan_send_ok_box
     mov x0, x19
     bl yev_chan_lock
     b .Lchan_send_loop
-.Lchan_send_rendezvous_full:
-    cbz x21, .Lchan_send_reject
-    b .Lchan_send_wait
 .Lchan_send_wait_done:
     ldr x9, [x19, 72]
     cmp x9, x22
     b.hs .Lchan_send_success
     ldr x9, [x19, 8]
     cbnz x9, .Lchan_send_remove
+    b .Lchan_send_wait
+.Lchan_send_closed:
+    cmp x23, 2
+    b.ne .Lchan_send_reject
+    ldr x10, [x19, 104]
+    cmp x24, x10
+    b.ne .Lchan_send_wait
+    ldr x9, [x19, 104]
+    add x9, x9, 1
+    str x9, [x19, 104]
+    bl yev_chan_bump_wake
+    mov x0, 1
+    mov x1, x20
+    bl yev_chan_box
+    b .Lchan_send_ret
+.Lchan_send_queue:
+    cmp x23, 2
+    b.eq .Lchan_send_wait
+    ldr x24, [x19, 96]
+    add x9, x24, 1
+    str x9, [x19, 96]
+    mov x23, 2
 .Lchan_send_wait:
-    ldr x24, [x19, 48]
+    ldr x25, [x19, 48]
     mov x0, x19
     bl yev_chan_unlock
     add x0, x19, 48
-    mov x1, x24
+    mov x1, x25
     bl yev_chan_futex_wait
     mov x0, x19
     bl yev_chan_lock
     b .Lchan_send_loop
 .Lchan_send_remove:
     str xzr, [x19, 24]
-    str xzr, [x19, 88]
-    ldr x9, [x19, 48]
-    add x9, x9, 1
-    str x9, [x19, 48]
-    mov x0, x19
-    bl yev_chan_unlock
-    add x0, x19, 48
-    mov x1, 2147483647
-    bl yev_chan_futex_wake
+    str xzr, [x19, 128]
+    bl yev_chan_bump_wake
     mov x0, 1
     mov x1, x20
     bl yev_chan_box
@@ -234,8 +339,14 @@ yev_chan_send_common:
     bl yev_chan_box
     b .Lchan_send_ret
 .Lchan_send_enqueue:
+    cmp x23, 2
+    b.ne .Lchan_send_enqueue_place
+    ldr x9, [x19, 104]
+    add x9, x9, 1
+    str x9, [x19, 104]
+.Lchan_send_enqueue_place:
     ldr x9, [x19, 40]
-    add x10, x19, 88
+    add x10, x19, 128
     str x20, [x10, x9, lsl 3]
     add x9, x9, 1
     ldr x10, [x19, 16]
@@ -247,14 +358,7 @@ yev_chan_send_common:
     ldr x9, [x19, 24]
     add x9, x9, 1
     str x9, [x19, 24]
-    ldr x9, [x19, 56]
-    add x9, x9, 1
-    str x9, [x19, 56]
-    mov x0, x19
-    bl yev_chan_unlock
-    add x0, x19, 56
-    mov x1, 1
-    bl yev_chan_futex_wake
+    bl yev_chan_bump_wake
     mov x0, 0
     mov x1, 0
     bl yev_chan_box
@@ -272,9 +376,13 @@ yev_chan_send_common:
     ldr x22, [sp, 40]
     ldr x23, [sp, 48]
     ldr x24, [sp, 56]
-    ldp x29, x30, [sp], 64
+    ldr x25, [sp, 64]
+    ldp x29, x30, [sp], 80
     ret
 // recv: x0 = channel, x2 = blocking
+// x21 = ticket, x22 = has ticket. Only the head of the recv
+// ticket queue may dequeue; try_recv returns None while
+// receivers are queued (Mutex<T> fairness).
     .globl yev_rt_channel_recv
 yev_rt_channel_recv:
     mov x2, 1
@@ -284,40 +392,84 @@ yev_rt_channel_try_recv:
     mov x2, 0
     b yev_chan_recv_common
 yev_chan_recv_common:
-    stp x29, x30, [sp, -64]!
+    stp x29, x30, [sp, -80]!
     mov x29, sp
     str x19, [sp, 16]
     str x20, [sp, 24]
     str x21, [sp, 32]
     str x22, [sp, 40]
+    str x23, [sp, 48]
     mov x19, x0
     mov x20, x2
+    mov x22, 0
     mov x0, x19
     bl yev_chan_lock
 .Lchan_recv_loop:
     ldr x9, [x19, 24]
-    cbnz x9, .Lchan_recv_dequeue
+    cbnz x9, .Lchan_recv_have_item
     ldr x9, [x19, 8]
-    cbnz x9, .Lchan_recv_none
+    cbnz x9, .Lchan_recv_closed_empty
     cbz x20, .Lchan_recv_none
-    ldr x9, [x19, 80]
+    b .Lchan_recv_queue
+.Lchan_recv_have_item:
+    cbnz x22, .Lchan_recv_ticket_item
+    ldr x9, [x19, 112]
+    ldr x10, [x19, 120]
+    cmp x9, x10
+    b.eq .Lchan_recv_dequeue
+    cbz x20, .Lchan_recv_none
+    b .Lchan_recv_queue
+.Lchan_recv_ticket_item:
+    ldr x10, [x19, 120]
+    cmp x21, x10
+    b.eq .Lchan_recv_dequeue
+    b .Lchan_recv_wait
+.Lchan_recv_closed_empty:
+    cbz x22, .Lchan_recv_none
+    ldr x10, [x19, 120]
+    cmp x21, x10
+    b.ne .Lchan_recv_wait
+    ldr x9, [x19, 120]
     add x9, x9, 1
-    str x9, [x19, 80]
-    ldr x21, [x19, 56]
-    mov x0, x19
-    bl yev_chan_unlock
-    add x0, x19, 56
-    mov x1, x21
-    bl yev_chan_futex_wait
-    mov x0, x19
-    bl yev_chan_lock
+    str x9, [x19, 120]
     ldr x9, [x19, 80]
     sub x9, x9, 1
     str x9, [x19, 80]
+    bl yev_chan_bump_wake
+    mov x0, 0
+    mov x1, 0
+    bl yev_chan_box
+    b .Lchan_recv_ret
+.Lchan_recv_queue:
+    cbnz x22, .Lchan_recv_wait
+    ldr x21, [x19, 112]
+    add x9, x21, 1
+    str x9, [x19, 112]
+    mov x22, 1
+    ldr x9, [x19, 80]
+    add x9, x9, 1
+    str x9, [x19, 80]
+.Lchan_recv_wait:
+    ldr x23, [x19, 56]
+    mov x0, x19
+    bl yev_chan_unlock
+    add x0, x19, 56
+    mov x1, x23
+    bl yev_chan_futex_wait
+    mov x0, x19
+    bl yev_chan_lock
     b .Lchan_recv_loop
 .Lchan_recv_dequeue:
+    cbz x22, .Lchan_recv_dequeue_place
+    ldr x9, [x19, 120]
+    add x9, x9, 1
+    str x9, [x19, 120]
+    ldr x9, [x19, 80]
+    sub x9, x9, 1
+    str x9, [x19, 80]
+.Lchan_recv_dequeue_place:
     ldr x9, [x19, 32]
-    add x10, x19, 88
+    add x10, x19, 128
     ldr x20, [x10, x9, lsl 3]
     str xzr, [x10, x9, lsl 3]
     add x9, x9, 1
@@ -331,22 +483,11 @@ yev_chan_recv_common:
     sub x9, x9, 1
     str x9, [x19, 24]
     ldr x9, [x19, 16]
-    cbnz x9, .Lchan_recv_seq
+    cbnz x9, .Lchan_recv_bump
     ldr x9, [x19, 64]
     str x9, [x19, 72]
-.Lchan_recv_seq:
-    ldr x9, [x19, 48]
-    add x9, x9, 1
-    str x9, [x19, 48]
-    ldr x22, [x19, 16]
-    mov x0, x19
-    bl yev_chan_unlock
-    add x0, x19, 48
-    mov x1, 1
-    cbnz x22, .Lchan_recv_wake
-    mov x1, 2147483647
-.Lchan_recv_wake:
-    bl yev_chan_futex_wake
+.Lchan_recv_bump:
+    bl yev_chan_bump_wake
     mov x0, 1
     mov x1, x20
     bl yev_chan_box
@@ -362,9 +503,12 @@ yev_chan_recv_common:
     ldr x20, [sp, 24]
     ldr x21, [sp, 32]
     ldr x22, [sp, 40]
-    ldp x29, x30, [sp], 64
+    ldr x23, [sp, 48]
+    ldp x29, x30, [sp], 80
     ret
 // poll registration: select/recv_cancellable count as receivers
+// (no ticket: pollers may abandon the wait; they are subordinate
+// to queued blocking receivers and race only with other pollers)
     .globl yev_rt_channel_poll_begin
 yev_rt_channel_poll_begin:
     stp x29, x30, [sp, -32]!
@@ -437,7 +581,7 @@ yev_rt_channel_close:
     ldr x20, [sp, 24]
     ldp x29, x30, [sp], 32
     ret
-// field reads under the mutex
+// field reads under the lock
     .globl yev_rt_channel_is_closed
 yev_rt_channel_is_closed:
     mov x1, 8
