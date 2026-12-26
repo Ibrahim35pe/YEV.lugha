@@ -1,6 +1,8 @@
 // YEV standard library: Android IME, exact-alarm and
 // AAB split decision layer (written in YEV) -- closure
-// batch 11, stages 10-13.
+// batch 11, stages 10-13; closure16 adds notification
+// permission, foreground-service type and media/photo
+// access decisions at the end of this unit.
 //
 // docs/closure-stage10.md lists Android remainders
 // including "IME InputConnection, scheduled reminders /
@@ -741,4 +743,696 @@ fn and11_delivery_mode(module_bytes: Int,
         return AND11_DELIVERY_INSTALL_TIME;
     }
     return AND11_DELIVERY_ON_DEMAND;
+}
+
+// ---------- closure16: notification / FGS / media ----------
+// Decision layer only: the bridge supplies SDK level and
+// grant/declaration facts; no OS prompt is shown and no
+// device is touched (device proof last).
+
+const AND11_NOTIF_CAN_POST: Int = 0;
+const AND11_NOTIF_MUST_REQUEST: Int = 1;
+const AND11_NOTIF_DENIED_FALLBACK: Int = 2;
+const AND11_NOTIF_MANIFEST_MISSING: Int = 3;
+struct And11NotifDecision {
+    action: Int,
+    // Manifest permission the app must declare ("" when
+    // none is required at this SDK level).
+    manifest_permission: String,
+    reason: String
+}
+// POST_NOTIFICATIONS is a runtime permission from SDK 33
+// (Android 13); before that notifications post without a
+// runtime grant. can_request models
+// shouldShowRequestPermissionRationale / not-yet-asked:
+// false after a permanent denial, where the only honest
+// path is in-app fallback (or Settings), not re-prompting.
+fn and11_notification_decide(sdk: Int,
+        declared_in_manifest: Bool,
+        granted: Bool,
+        can_request: Bool) -> And11NotifDecision {
+    if sdk < 33 {
+        return And11NotifDecision {
+            action: AND11_NOTIF_CAN_POST,
+            manifest_permission: "",
+            reason: "no runtime notification permission before SDK 33"
+        };
+    }
+    let permission = "android.permission.POST_NOTIFICATIONS";
+    if !declared_in_manifest {
+        return And11NotifDecision {
+            action: AND11_NOTIF_MANIFEST_MISSING,
+            manifest_permission: and11_copy(&permission),
+            reason: "POST_NOTIFICATIONS must be declared in the manifest"
+        };
+    }
+    if granted {
+        return And11NotifDecision {
+            action: AND11_NOTIF_CAN_POST,
+            manifest_permission: and11_copy(&permission),
+            reason: "POST_NOTIFICATIONS granted"
+        };
+    }
+    if can_request {
+        return And11NotifDecision {
+            action: AND11_NOTIF_MUST_REQUEST,
+            manifest_permission: and11_copy(&permission),
+            reason: "request POST_NOTIFICATIONS at runtime"
+        };
+    }
+    return And11NotifDecision {
+        action: AND11_NOTIF_DENIED_FALLBACK,
+        manifest_permission: and11_copy(&permission),
+        reason: "permanently denied: use in-app fallback or Settings"
+    };
+}
+
+// Foreground-service types (ServiceInfo constants) and,
+// from SDK 34 (Android 14), the matching
+// FOREGROUND_SERVICE_<TYPE> permission plus a manifest
+// android:foregroundServiceType declaration. The type
+// strings mirror the manifest values exactly.
+fn and11_fgs_permission(fgs_type: &String) -> String {
+    if fgs_type == &"dataSync" {
+        return "android.permission.FOREGROUND_SERVICE_DATA_SYNC";
+    }
+    if fgs_type == &"mediaPlayback" {
+        return "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK";
+    }
+    if fgs_type == &"mediaProjection" {
+        return "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION";
+    }
+    if fgs_type == &"camera" {
+        return "android.permission.FOREGROUND_SERVICE_CAMERA";
+    }
+    if fgs_type == &"microphone" {
+        return "android.permission.FOREGROUND_SERVICE_MICROPHONE";
+    }
+    if fgs_type == &"location" {
+        return "android.permission.FOREGROUND_SERVICE_LOCATION";
+    }
+    if fgs_type == &"phoneCall" {
+        return "android.permission.FOREGROUND_SERVICE_PHONE_CALL";
+    }
+    if fgs_type == &"health" {
+        return "android.permission.FOREGROUND_SERVICE_HEALTH";
+    }
+    if fgs_type == &"remoteMessaging" {
+        return "android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING";
+    }
+    if fgs_type == &"connectedDevice" {
+        return "android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE";
+    }
+    if fgs_type == &"mediaProcessing" {
+        return "android.permission.FOREGROUND_SERVICE_MEDIA_PROCESSING";
+    }
+    if fgs_type == &"specialUse" {
+        return "android.permission.FOREGROUND_SERVICE_SPECIAL_USE";
+    }
+    if fgs_type == &"systemExempted" {
+        return "android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED";
+    }
+    return "";
+}
+const AND11_FGS_CAN_START: Int = 0;
+const AND11_FGS_UNKNOWN_TYPE: Int = 1;
+const AND11_FGS_TYPE_NOT_DECLARED: Int = 2;
+const AND11_FGS_PERMISSION_MISSING: Int = 3;
+const AND11_FGS_WHILE_IN_USE_REQUIRED: Int = 4;
+struct And11FgsDecision {
+    action: Int,
+    manifest_permission: String,
+    reason: String
+}
+// declared_type is the manifest foregroundServiceType for
+// the service ("" when undeclared; a |-separated list is
+// accepted). while_in_use is whether the app is in a
+// state allowed to start this type (visible / exempt):
+// camera, microphone and location types additionally
+// need their runtime permission granted while-in-use on
+// SDK 34+, which the bridge reports through
+// runtime_permission_granted.
+fn and11_fgs_decide(sdk: Int, fgs_type: &String,
+        declared_type: &String,
+        type_permission_granted: Bool,
+        runtime_permission_granted: Bool,
+        while_in_use: Bool) -> And11FgsDecision {
+    let permission = and11_fgs_permission(fgs_type);
+    if permission.len() == 0 {
+        return And11FgsDecision {
+            action: AND11_FGS_UNKNOWN_TYPE,
+            manifest_permission: "",
+            reason: "unknown foreground service type: "
+                + fgs_type.slice(0, fgs_type.len())
+        };
+    }
+    if sdk < 34 {
+        // Typed FGS permissions/declarations are an SDK 34
+        // requirement; the plain FOREGROUND_SERVICE
+        // permission (SDK 28+) is the bridge's manifest
+        // baseline, not decided here.
+        return And11FgsDecision {
+            action: AND11_FGS_CAN_START,
+            manifest_permission: and11_copy(&permission),
+            reason: "typed FGS permission not required before SDK 34"
+        };
+    }
+    var declared = false;
+    var start = 0;
+    var i = 0;
+    while i <= declared_type.len() {
+        if i == declared_type.len()
+            || declared_type.byte_at(i) == 124 {
+            let part = declared_type.slice(start, i);
+            if &part == fgs_type {
+                declared = true;
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if !declared {
+        return And11FgsDecision {
+            action: AND11_FGS_TYPE_NOT_DECLARED,
+            manifest_permission: and11_copy(&permission),
+            reason: "manifest foregroundServiceType does not declare this type"
+        };
+    }
+    if !type_permission_granted {
+        return And11FgsDecision {
+            action: AND11_FGS_PERMISSION_MISSING,
+            manifest_permission: and11_copy(&permission),
+            reason: "matching FOREGROUND_SERVICE_<TYPE> permission not granted"
+        };
+    }
+    if (fgs_type == &"camera"
+        || fgs_type == &"microphone"
+        || fgs_type == &"location")
+        && (!runtime_permission_granted || !while_in_use) {
+        return And11FgsDecision {
+            action: AND11_FGS_WHILE_IN_USE_REQUIRED,
+            manifest_permission: and11_copy(&permission),
+            reason: "camera/microphone/location FGS needs the runtime permission while-in-use"
+        };
+    }
+    return And11FgsDecision {
+        action: AND11_FGS_CAN_START,
+        manifest_permission: and11_copy(&permission),
+        reason: "declared type and permission present"
+    };
+}
+
+// Media/photo access. SDK 33 replaces broad storage read
+// with granular READ_MEDIA_IMAGES / _VIDEO / _AUDIO;
+// SDK 34 adds partial access
+// (READ_MEDIA_VISUAL_USER_SELECTED: only user-selected
+// photos/videos). The system photo picker needs no
+// permission at any level for user-selected items.
+const AND11_MEDIA_FULL: Int = 0;
+const AND11_MEDIA_LIMITED_SELECTED: Int = 1;
+const AND11_MEDIA_PICKER_ONLY: Int = 2;
+const AND11_MEDIA_DENIED: Int = 3;
+const AND11_MEDIA_LEGACY: Int = 4;
+struct And11MediaDecision {
+    access: Int,
+    // Permission to request for full access ("" when the
+    // picker path needs none or legacy rules apply).
+    request_permission: String,
+    reason: String
+}
+fn and11_media_permission(kind: &String) -> String {
+    if kind == &"images" {
+        return "android.permission.READ_MEDIA_IMAGES";
+    }
+    if kind == &"video" {
+        return "android.permission.READ_MEDIA_VIDEO";
+    }
+    if kind == &"audio" {
+        return "android.permission.READ_MEDIA_AUDIO";
+    }
+    return "";
+}
+fn and11_media_decide(sdk: Int, kind: &String,
+        granular_granted: Bool,
+        partial_granted: Bool,
+        legacy_granted: Bool) -> And11MediaDecision {
+    let permission = and11_media_permission(kind);
+    if permission.len() == 0 {
+        return And11MediaDecision {
+            access: AND11_MEDIA_DENIED,
+            request_permission: "",
+            reason: "unknown media kind: "
+                + kind.slice(0, kind.len())
+        };
+    }
+    if sdk < 33 {
+        if legacy_granted {
+            return And11MediaDecision {
+                access: AND11_MEDIA_LEGACY,
+                request_permission:
+                    "android.permission.READ_EXTERNAL_STORAGE",
+                reason: "pre-SDK 33 broad storage read granted"
+            };
+        }
+        return And11MediaDecision {
+            access: AND11_MEDIA_PICKER_ONLY,
+            request_permission:
+                "android.permission.READ_EXTERNAL_STORAGE",
+            reason: "no legacy grant: photo picker needs no permission"
+        };
+    }
+    if granular_granted {
+        return And11MediaDecision {
+            access: AND11_MEDIA_FULL,
+            request_permission: and11_copy(&permission),
+            reason: "granular media permission granted"
+        };
+    }
+    if sdk >= 34 && partial_granted
+        && kind != &"audio" {
+        return And11MediaDecision {
+            access: AND11_MEDIA_LIMITED_SELECTED,
+            request_permission: and11_copy(&permission),
+            reason: "partial access: only user-selected photos/videos"
+        };
+    }
+    return And11MediaDecision {
+        access: AND11_MEDIA_PICKER_ONLY,
+        request_permission: and11_copy(&permission),
+        reason: "no media grant: photo picker needs no permission"
+    };
+}
+
+// ---------- closure17: runtime-permission decisions ----------
+// The remaining dangerous-permission families, same
+// decision-layer contract as notification/FGS/media
+// above: the bridge supplies SDK level and
+// declaration/grant facts; no OS prompt, no device.
+// Capability strings are YEV-side names; permission
+// strings mirror the Android SDK exactly.
+//
+//   camera / microphone / contacts_read / calendar_read /
+//   sms_send / phone_call: install-time before SDK 23,
+//   runtime from 23.
+//   location_coarse / location_fine: runtime from 23.
+//   location_background: follows the foreground grant
+//     before SDK 29; ACCESS_BACKGROUND_LOCATION is a
+//     separate runtime permission from 29 and, from 30,
+//     must be requested only after foreground location
+//     is granted (incremental request).
+//   bluetooth_connect / bluetooth_scan /
+//     bluetooth_advertise: install-time BLUETOOTH
+//     (+ BLUETOOTH_ADMIN for scan/advertise) before
+//     SDK 31; BLUETOOTH_CONNECT / _SCAN / _ADVERTISE are
+//     runtime permissions from 31.
+//   activity_recognition: no Android permission before
+//     SDK 29; ACTIVITY_RECOGNITION runtime from 29.
+//   nearby_wifi: wifi scan results need
+//     ACCESS_FINE_LOCATION before SDK 33;
+//     NEARBY_WIFI_DEVICES is the runtime permission
+//     from 33.
+//   body_sensors: runtime from 23.
+//   body_sensors_background: follows BODY_SENSORS
+//     before SDK 33; BODY_SENSORS_BACKGROUND is
+//     separate from 33 and needs the foreground grant
+//     first, like background location.
+const AND11_PERM_CAN_USE: Int = 0;
+const AND11_PERM_MUST_REQUEST: Int = 1;
+const AND11_PERM_DENIED_FALLBACK: Int = 2;
+const AND11_PERM_MANIFEST_MISSING: Int = 3;
+const AND11_PERM_FOREGROUND_FIRST: Int = 4;
+const AND11_PERM_UNKNOWN_CAPABILITY: Int = 5;
+struct And11PermDecision {
+    action: Int,
+    // Permission the app must declare/request at this
+    // SDK level ("" when none is required).
+    permission: String,
+    reason: String
+}
+// (permission, first SDK where it is a runtime
+// permission, needs foreground grant first). A runtime
+// SDK of 0 means no permission at any level below the
+// capability's own threshold handling in the caller.
+fn and11_perm_rule(sdk: Int, capability: &String)
+        -> (String, Int, Bool) {
+    if capability == &"camera" {
+        return ("android.permission.CAMERA", 23, false);
+    }
+    if capability == &"microphone" {
+        return ("android.permission.RECORD_AUDIO",
+                23, false);
+    }
+    if capability == &"contacts_read" {
+        return ("android.permission.READ_CONTACTS",
+                23, false);
+    }
+    if capability == &"calendar_read" {
+        return ("android.permission.READ_CALENDAR",
+                23, false);
+    }
+    if capability == &"sms_send" {
+        return ("android.permission.SEND_SMS", 23, false);
+    }
+    if capability == &"phone_call" {
+        return ("android.permission.CALL_PHONE",
+                23, false);
+    }
+    if capability == &"location_coarse" {
+        return ("android.permission.ACCESS_COARSE_LOCATION",
+                23, false);
+    }
+    if capability == &"location_fine" {
+        return ("android.permission.ACCESS_FINE_LOCATION",
+                23, false);
+    }
+    if capability == &"location_background" {
+        if sdk < 29 {
+            return ("android.permission.ACCESS_FINE_LOCATION",
+                    23, false);
+        }
+        return ("android.permission.ACCESS_BACKGROUND_LOCATION",
+                29, sdk >= 30);
+    }
+    if capability == &"bluetooth_connect" {
+        if sdk < 31 {
+            return ("android.permission.BLUETOOTH",
+                    0, false);
+        }
+        return ("android.permission.BLUETOOTH_CONNECT",
+                31, false);
+    }
+    if capability == &"bluetooth_scan" {
+        if sdk < 31 {
+            return ("android.permission.BLUETOOTH_ADMIN",
+                    0, false);
+        }
+        return ("android.permission.BLUETOOTH_SCAN",
+                31, false);
+    }
+    if capability == &"bluetooth_advertise" {
+        if sdk < 31 {
+            return ("android.permission.BLUETOOTH_ADMIN",
+                    0, false);
+        }
+        return ("android.permission.BLUETOOTH_ADVERTISE",
+                31, false);
+    }
+    if capability == &"activity_recognition" {
+        if sdk < 29 {
+            return ("", 0, false);
+        }
+        return ("android.permission.ACTIVITY_RECOGNITION",
+                29, false);
+    }
+    if capability == &"nearby_wifi" {
+        if sdk < 33 {
+            return ("android.permission.ACCESS_FINE_LOCATION",
+                    23, false);
+        }
+        return ("android.permission.NEARBY_WIFI_DEVICES",
+                33, false);
+    }
+    if capability == &"body_sensors" {
+        return ("android.permission.BODY_SENSORS",
+                23, false);
+    }
+    if capability == &"body_sensors_background" {
+        if sdk < 33 {
+            return ("android.permission.BODY_SENSORS",
+                    23, false);
+        }
+        return ("android.permission.BODY_SENSORS_BACKGROUND",
+                33, true);
+    }
+    return ("", 0 - 1, false);
+}
+// declared_in_manifest / granted / can_request are the
+// bridge's facts for the permission named in the
+// decision; foreground_granted is the matching
+// foreground permission's grant (background location /
+// body sensors), ignored otherwise.
+fn and11_runtime_permission_decide(sdk: Int,
+        capability: &String,
+        declared_in_manifest: Bool,
+        granted: Bool,
+        can_request: Bool,
+        foreground_granted: Bool) -> And11PermDecision {
+    let (permission, runtime_since, foreground_first) =
+        and11_perm_rule(sdk, capability);
+    if runtime_since < 0 {
+        return And11PermDecision {
+            action: AND11_PERM_UNKNOWN_CAPABILITY,
+            permission: "",
+            reason: "unknown capability: "
+                + capability.slice(0, capability.len())
+        };
+    }
+    if permission.len() == 0 {
+        return And11PermDecision {
+            action: AND11_PERM_CAN_USE,
+            permission: "",
+            reason: "no Android permission required at this SDK level"
+        };
+    }
+    if runtime_since == 0 || sdk < runtime_since {
+        // Install-time permission: declaration is the
+        // whole decision, there is no runtime prompt.
+        if declared_in_manifest {
+            return And11PermDecision {
+                action: AND11_PERM_CAN_USE,
+                permission: and11_copy(&permission),
+                reason: "install-time permission declared"
+            };
+        }
+        return And11PermDecision {
+            action: AND11_PERM_MANIFEST_MISSING,
+            permission: and11_copy(&permission),
+            reason: "install-time permission must be declared in the manifest"
+        };
+    }
+    if !declared_in_manifest {
+        return And11PermDecision {
+            action: AND11_PERM_MANIFEST_MISSING,
+            permission: and11_copy(&permission),
+            reason: "runtime permission must be declared in the manifest"
+        };
+    }
+    if granted {
+        return And11PermDecision {
+            action: AND11_PERM_CAN_USE,
+            permission: and11_copy(&permission),
+            reason: "runtime permission granted"
+        };
+    }
+    if foreground_first && !foreground_granted {
+        return And11PermDecision {
+            action: AND11_PERM_FOREGROUND_FIRST,
+            permission: and11_copy(&permission),
+            reason: "grant the foreground permission first, then request background access separately"
+        };
+    }
+    if can_request {
+        return And11PermDecision {
+            action: AND11_PERM_MUST_REQUEST,
+            permission: and11_copy(&permission),
+            reason: "request the runtime permission"
+        };
+    }
+    return And11PermDecision {
+        action: AND11_PERM_DENIED_FALLBACK,
+        permission: and11_copy(&permission),
+        reason: "permanently denied: use fallback or Settings"
+    };
+}
+
+// ---------- closure18: special app access decisions ----------
+// The remaining Android access families are not runtime
+// permissions: the user grants them per app in Settings
+// (or a system consent dialog), and declaring the
+// permission in the manifest is necessary but never
+// sufficient. Same decision-layer style: the bridge
+// supplies sdk, whether the manifest declares the
+// permission/service/receiver, and whether the Settings
+// grant (canDrawOverlays, Settings.System.canWrite,
+// Environment.isExternalStorageManager,
+// canRequestPackageInstalls, isIgnoringBattery-
+// Optimizations, the usage-access appop, the enabled
+// listener/accessibility/admin lists, the PiP appop,
+// canUseFullScreenIntent) currently holds. No OS prompt
+// is shown here and no device is touched.
+const AND11_PERM_SETTINGS_GRANT: Int = 6;
+// Settings intent action that grants the capability
+// ("" when the grant is a system consent dialog or no
+// Settings screen exists). Strings mirror android.
+// provider.Settings / android.app.admin.DevicePolicy-
+// Manager exactly.
+fn and11_special_access_settings_action(
+        capability: &String) -> String {
+    if capability == &"overlay" {
+        return "android.settings.action.MANAGE_OVERLAY_PERMISSION";
+    }
+    if capability == &"write_settings" {
+        return "android.settings.action.MANAGE_WRITE_SETTINGS";
+    }
+    if capability == &"all_files" {
+        return "android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION";
+    }
+    if capability == &"install_unknown" {
+        return "android.settings.MANAGE_UNKNOWN_APP_SOURCES";
+    }
+    if capability == &"battery_optimization" {
+        return "android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS";
+    }
+    if capability == &"usage_stats" {
+        return "android.settings.USAGE_ACCESS_SETTINGS";
+    }
+    if capability == &"notification_listener" {
+        return "android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS";
+    }
+    if capability == &"accessibility" {
+        return "android.settings.ACCESSIBILITY_SETTINGS";
+    }
+    if capability == &"device_admin" {
+        return "android.app.action.ADD_DEVICE_ADMIN";
+    }
+    if capability == &"full_screen_intent" {
+        return "android.settings.MANAGE_APP_USE_FULL_SCREEN_INTENT";
+    }
+    return "";
+}
+fn and11_special_decision(action: Int,
+        permission: &String, reason: &String)
+        -> And11PermDecision {
+    return And11PermDecision {
+        action: action,
+        permission: and11_copy(permission),
+        reason: and11_copy(reason)
+    };
+}
+fn and11_special_access_decide(sdk: Int,
+        capability: &String, declared: Bool,
+        granted: Bool) -> And11PermDecision {
+    // (permission, settings-grant since SDK; 0 = the
+    // grant model applies at every SDK, -1 = unknown).
+    var permission = "";
+    var since = 0 - 1;
+    var declared_what = "permission";
+    if capability == &"overlay" {
+        permission = "android.permission.SYSTEM_ALERT_WINDOW";
+        since = 23;
+    } else if capability == &"write_settings" {
+        permission = "android.permission.WRITE_SETTINGS";
+        since = 23;
+    } else if capability == &"all_files" {
+        if sdk >= 30 {
+            permission =
+                "android.permission.MANAGE_EXTERNAL_STORAGE";
+            since = 30;
+        } else {
+            // Scoped storage did not exist: broad file
+            // access was the legacy storage permission,
+            // runtime from 23, install-time before.
+            permission =
+                "android.permission.WRITE_EXTERNAL_STORAGE";
+            since = 0;
+            if !declared {
+                return and11_special_decision(
+                    AND11_PERM_MANIFEST_MISSING,
+                    &permission,
+                    &"legacy storage permission must be declared in the manifest");
+            }
+            if granted || sdk < 23 {
+                return and11_special_decision(
+                    AND11_PERM_CAN_USE, &permission,
+                    &"legacy storage access available");
+            }
+            return and11_special_decision(
+                AND11_PERM_MUST_REQUEST, &permission,
+                &"request the legacy storage runtime permission");
+        }
+    } else if capability == &"install_unknown" {
+        permission =
+            "android.permission.REQUEST_INSTALL_PACKAGES";
+        since = 26;
+    } else if capability == &"battery_optimization" {
+        permission = "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS";
+        since = 23;
+    } else if capability == &"usage_stats" {
+        permission =
+            "android.permission.PACKAGE_USAGE_STATS";
+        since = 21;
+    } else if capability == &"notification_listener" {
+        declared_what = "notification listener service";
+        since = 0;
+    } else if capability == &"accessibility" {
+        declared_what = "accessibility service";
+        since = 0;
+    } else if capability == &"device_admin" {
+        declared_what = "device admin receiver";
+        since = 0;
+    } else if capability == &"vpn" {
+        // VpnService consent is a system dialog per
+        // app (prepare() intent); no permission and no
+        // Settings grant. granted = consent already
+        // given for this app.
+        if granted {
+            return and11_special_decision(
+                AND11_PERM_CAN_USE, &"",
+                &"VPN consent already given");
+        }
+        return and11_special_decision(
+            AND11_PERM_MUST_REQUEST, &"",
+            &"show the VpnService consent dialog");
+    } else if capability == &"picture_in_picture" {
+        if sdk < 26 {
+            return and11_special_decision(
+                AND11_PERM_DENIED_FALLBACK, &"",
+                &"picture-in-picture needs SDK 26 or later");
+        }
+        declared_what =
+            "supportsPictureInPicture activity flag";
+        since = 26;
+    } else if capability == &"full_screen_intent" {
+        permission =
+            "android.permission.USE_FULL_SCREEN_INTENT";
+        // Declared = auto-granted before 34; from 34
+        // most apps need the per-app Settings grant
+        // (calling/alarm apps keep it automatically,
+        // which the bridge reports as granted).
+        since = 34;
+    } else {
+        return and11_special_decision(
+            AND11_PERM_UNKNOWN_CAPABILITY, &"",
+            &("unknown capability: "
+                + capability.slice(0, capability.len())));
+    }
+    if sdk < since {
+        // Before the Settings-grant model the declared
+        // permission/flag was the whole decision.
+        if declared {
+            return and11_special_decision(
+                AND11_PERM_CAN_USE, &permission,
+                &"declared; no per-app Settings grant at this SDK level");
+        }
+        return and11_special_decision(
+            AND11_PERM_MANIFEST_MISSING, &permission,
+            &("the " + declared_what
+                + " must be declared in the manifest"));
+    }
+    if !declared {
+        return and11_special_decision(
+            AND11_PERM_MANIFEST_MISSING, &permission,
+            &("the " + declared_what
+                + " must be declared in the manifest before Settings can grant it"));
+    }
+    if granted {
+        return and11_special_decision(
+            AND11_PERM_CAN_USE, &permission,
+            &"special access granted in Settings");
+    }
+    return and11_special_decision(
+        AND11_PERM_SETTINGS_GRANT, &permission,
+        &("send the user to Settings to grant it: "
+            + and11_special_access_settings_action(
+                capability)));
 }

@@ -605,6 +605,15 @@ enum PreparedPlace {
         idx_t: Temp,
         ty: Type,
     },
+    /// User-type index place (closure17-e): load calls
+    /// `get`, store calls `set`. Base and index are
+    /// evaluated once, in `prepare_place`.
+    UserIndex {
+        base_t: Temp,
+        base_ty: Type,
+        idx_t: Temp,
+        ty: Type,
+    },
     /// Computed property: load calls the getter, store calls the
     /// setter. The base is evaluated once, in `prepare_place`.
     Property {
@@ -631,7 +640,8 @@ impl PreparedPlace {
             | PreparedPlace::Field { ty, .. }
             | PreparedPlace::Property { ty, .. }
             | PreparedPlace::Global { ty, .. }
-            | PreparedPlace::Index { ty, .. } => ty.clone(),
+            | PreparedPlace::Index { ty, .. }
+            | PreparedPlace::UserIndex { ty, .. } => ty.clone(),
             PreparedPlace::Invalid => Type::Error,
         }
     }
@@ -686,6 +696,28 @@ struct Lower<'a> {
 /// Body of an async spawn wrapper: direct-call `key` (a function or
 /// method key, or a captured closure name) with the captured
 /// argument names, without spawning again.
+/// Body of an async spawn wrapper for a virtual async
+/// method: dispatch to the override for the receiver's
+/// actual class inside the wrapper thread.
+fn virtual_call_expr(owner: &str, method: &str, chosen_key: &str, names: &[String]) -> Expr {
+    Expr {
+        kind: ExprKind::Call(
+            Box::new(Expr {
+                kind: ExprKind::Name(format!("$asyncvirtual${owner}${method}${chosen_key}")),
+                span: Span::default(),
+            }),
+            names
+                .iter()
+                .map(|n| Expr {
+                    kind: ExprKind::Name(n.clone()),
+                    span: Span::default(),
+                })
+                .collect(),
+        ),
+        span: Span::default(),
+    }
+}
+
 fn direct_call_expr(key: &str, names: &[String]) -> Expr {
     Expr {
         kind: ExprKind::Call(
@@ -2017,26 +2049,52 @@ impl<'a> Lower<'a> {
                     Some(op) => {
                         let old = self.load_prepared(&prepared);
                         let operand_ty = place_ty.deref_ty();
-                        let (rhs, _) = self.expr(value, Some(&operand_ty));
-                        let result = if operand_ty == Type::Int128 || operand_ty == Type::UInt128 {
-                            self.i128_binary(*op, old, rhs, operand_ty.clone()).0
-                        } else if operand_ty == Type::Float16 {
-                            self.f16_binary(*op, old, rhs).0
-                        } else if operand_ty == Type::Str && *op == BinOp::Add {
-                            let t = self.temp(Type::Str);
-                            self.emit(Inst::RtCall(
-                                t,
-                                "yev_rt_string_concat",
-                                vec![old, rhs],
-                                Type::Str,
-                            ));
-                            t
-                        } else {
-                            let t = self.temp(operand_ty.clone());
-                            self.emit(Inst::Bin(t, *op, old, rhs, operand_ty));
-                            t
+                        // Closure17-e: user type with an
+                        // operator method — `place op= v` is
+                        // `place = place.method(v)`, receiver
+                        // and place evaluated once (checker
+                        // validated the `&Self` shape).
+                        let op_method = match &operand_ty {
+                            Type::Named(owner) => crate::checker::operator_method_name(*op)
+                                .and_then(|method| {
+                                    self.checker
+                                        .method_sig_for(owner, method)
+                                        .filter(|(_, sig)| sig.params.len() == 2)
+                                        .map(|(_, sig)| (method, sig))
+                                }),
+                            _ => None,
                         };
-                        self.store_prepared(&prepared, result);
+                        if let Some((method, sig)) = op_method {
+                            let (rhs, _) = self.expr(value, Some(&sig.params[1]));
+                            let result =
+                                match self.method_call_temp(old, &operand_ty, method, vec![rhs]) {
+                                    Some((t, _)) => t,
+                                    None => old,
+                                };
+                            self.store_prepared(&prepared, result);
+                        } else {
+                            let (rhs, _) = self.expr(value, Some(&operand_ty));
+                            let result =
+                                if operand_ty == Type::Int128 || operand_ty == Type::UInt128 {
+                                    self.i128_binary(*op, old, rhs, operand_ty.clone()).0
+                                } else if operand_ty == Type::Float16 {
+                                    self.f16_binary(*op, old, rhs).0
+                                } else if operand_ty == Type::Str && *op == BinOp::Add {
+                                    let t = self.temp(Type::Str);
+                                    self.emit(Inst::RtCall(
+                                        t,
+                                        "yev_rt_string_concat",
+                                        vec![old, rhs],
+                                        Type::Str,
+                                    ));
+                                    t
+                                } else {
+                                    let t = self.temp(operand_ty.clone());
+                                    self.emit(Inst::Bin(t, *op, old, rhs, operand_ty));
+                                    t
+                                };
+                            self.store_prepared(&prepared, result);
+                        }
                     }
                 }
             }
@@ -2860,6 +2918,22 @@ impl<'a> Lower<'a> {
             }
             ExprKind::Index(base, idx) => {
                 let (base_t, base_ty) = self.expr_borrowed(base);
+                // User-type index place: `set` decides the
+                // index and value types (checker-validated).
+                if let Type::Named(owner) = base_ty.deref_ty() {
+                    if let Some((_, sig)) = self.checker.method_sig_for(&owner, "set") {
+                        if sig.params.len() == 3 {
+                            let idx_ty = sig.params[1].deref_ty();
+                            let (idx_t, _) = self.expr(idx, Some(&idx_ty));
+                            return PreparedPlace::UserIndex {
+                                base_t,
+                                base_ty,
+                                idx_t,
+                                ty: sig.params[2].deref_ty(),
+                            };
+                        }
+                    }
+                }
                 let (idx_t, _) = self.expr(idx, Some(&Type::Int));
                 let elem = match base_ty.deref_ty() {
                     Type::List(elem) | Type::Array(elem, _) => *elem,
@@ -3090,6 +3164,68 @@ impl<'a> Lower<'a> {
         Some((t, sig.ret))
     }
 
+    /// Call `method` on an already-evaluated receiver temp
+    /// (closure17-e: compound-assignment operator methods
+    /// and index `get`/`set` places). Mirrors
+    /// `property_call_direct`'s dispatch rules: virtual
+    /// dispatch when the closed world has more than one
+    /// implementation, direct call otherwise, generic owners
+    /// instantiated per concrete type. Argument temps are
+    /// already lowered against the signature.
+    fn method_call_temp(
+        &mut self,
+        base_t: Temp,
+        base_ty: &Type,
+        method: &str,
+        arg_temps: Vec<Temp>,
+    ) -> Option<(Temp, Type)> {
+        let owner = match base_ty.deref_ty() {
+            Type::Named(owner) => owner,
+            _ => return None,
+        };
+        let (decl_owner, _sig) = self.checker.method_sig_for(&owner, method)?;
+        if self.checker.needs_dispatch(&owner, method) {
+            let (_, lowered) = self.ensure_method_lowered(&decl_owner, method, &owner)?;
+            return Some(self.virtual_call(
+                &owner,
+                method,
+                base_t,
+                arg_temps,
+                &lowered.ret.clone(),
+            ));
+        }
+        // One possible implementation calls directly, even
+        // when the static declaration is abstract.
+        let decl_owner = {
+            let groups = self.checker.dispatch_targets(&owner, method);
+            if groups.len() == 1 {
+                groups[0].1.clone()
+            } else {
+                decl_owner
+            }
+        };
+        let concrete = if self.checker.classes.contains_key(&decl_owner) {
+            decl_owner.clone()
+        } else {
+            owner.clone()
+        };
+        let (key, sig) = self.ensure_method_lowered(&decl_owner, method, &concrete)?;
+        if let Some(self_ty) = sig.params.first() {
+            self.temp_types.insert(base_t, self_ty.clone());
+        }
+        let mut call_args = vec![base_t];
+        call_args.extend(arg_temps);
+        let t = self.temp(sig.ret.clone());
+        self.emit(Inst::Call(
+            t,
+            key,
+            call_args,
+            sig.params.clone(),
+            sig.ret.clone(),
+        ));
+        Some((t, sig.ret))
+    }
+
     fn load_prepared(&mut self, prepared: &PreparedPlace) -> Temp {
         let ty = prepared.ty().deref_ty();
         match prepared {
@@ -3127,6 +3263,19 @@ impl<'a> Lower<'a> {
                 ));
                 t
             }
+            PreparedPlace::UserIndex {
+                base_t,
+                base_ty,
+                idx_t,
+                ..
+            } => match self.method_call_temp(*base_t, base_ty, "get", vec![*idx_t]) {
+                Some((t, _)) => t,
+                None => {
+                    let t = self.temp(Type::Int);
+                    self.emit(Inst::ConstInt(t, 0));
+                    t
+                }
+            },
             PreparedPlace::Global { name, .. } => {
                 let t = self.temp(ty.clone());
                 self.emit(Inst::GlobalLoad(t, name.clone(), ty));
@@ -3196,6 +3345,14 @@ impl<'a> Lower<'a> {
                     vec![*base_t, *idx_t, temp],
                     Type::Unit,
                 ));
+            }
+            PreparedPlace::UserIndex {
+                base_t,
+                base_ty,
+                idx_t,
+                ..
+            } => {
+                self.method_call_temp(*base_t, base_ty, "set", vec![*idx_t, temp]);
             }
             PreparedPlace::Global { name, ty } => {
                 let mut visiting = Vec::new();
@@ -3638,9 +3795,13 @@ impl<'a> Lower<'a> {
             }
             ExprKind::Qualified(parts) => self.qualified(e.span, parts, &[], expected),
             ExprKind::Unary(op, inner) => match op {
-                UnOp::Neg | UnOp::Not if matches!(self.guess_ty(inner).map(|t| t.deref_ty()), Some(Type::Named(owner)) if self.checker.lookup_method(&owner, if *op == UnOp::Neg { "neg" } else { "not" }).is_some()) =>
+                UnOp::Neg | UnOp::Not | UnOp::BitNot if matches!(self.guess_ty(inner).map(|t| t.deref_ty()), Some(Type::Named(owner)) if self.checker.lookup_method(&owner, match *op { UnOp::Neg => "neg", UnOp::Not => "not", _ => "bitnot" }).is_some()) =>
                 {
-                    let method = if *op == UnOp::Neg { "neg" } else { "not" };
+                    let method = match *op {
+                        UnOp::Neg => "neg",
+                        UnOp::Not => "not",
+                        _ => "bitnot",
+                    };
                     let callee = Expr {
                         kind: ExprKind::Field(Box::new((**inner).clone()), method.to_string()),
                         span: e.span,
@@ -3708,20 +3869,7 @@ impl<'a> Lower<'a> {
                 }
             },
             ExprKind::Binary(op, lhs, rhs) => {
-                let op_method = match op {
-                    BinOp::Add => Some("add"),
-                    BinOp::Sub => Some("sub"),
-                    BinOp::Mul => Some("mul"),
-                    BinOp::Div => Some("div"),
-                    BinOp::Mod => Some("rem"),
-                    BinOp::Eq => Some("eq"),
-                    BinOp::NotEq => Some("ne"),
-                    BinOp::Lt => Some("lt"),
-                    BinOp::Le => Some("le"),
-                    BinOp::Gt => Some("gt"),
-                    BinOp::Ge => Some("ge"),
-                    _ => None,
-                };
+                let op_method = crate::checker::operator_method_name(*op);
                 if let Some(method) = op_method {
                     if let Some(Type::Named(owner)) = self.guess_ty(lhs).map(|t| t.deref_ty()) {
                         let has = self
@@ -4626,7 +4774,8 @@ impl<'a> Lower<'a> {
                             Box::new(Type::Str),
                         )),
                         "env" => Some(Type::Option(Box::new(Type::Str))),
-                        "toFloat" => Some(Type::Float),
+                        "toFloat" | "float_from_bits" => Some(Type::Float),
+                        "float_bits" => Some(Type::Int),
                         "toInt8" => Some(Type::Int8),
                         "toInt16" => Some(Type::Int16),
                         "toInt32" => Some(Type::Int32),
@@ -5346,6 +5495,99 @@ impl<'a> Lower<'a> {
     /// synthesized `$deep_clone` helper so recursive types
     /// (`Any`) clone to full depth. The source keeps its own
     /// buffers: neither side's drop can free the other's.
+    /// Deep copy of a class object for the async thread
+    /// boundary (closure batch 15): an owning `self: Self`
+    /// receiver of an async method is consumed by the call,
+    /// and the spawned thread must not alias the caller's
+    /// heap box (other aliases may exist, classes being
+    /// reference types). The copy branches on the hidden
+    /// class id so a subclass object keeps its full layout
+    /// (no slicing) and its dispatch identity; fields copy
+    /// recursively (nested class fields by this same
+    /// dynamic copy, other fields by `clone_owned`). A
+    /// class reachable again through its own fields (a
+    /// cycle in the type graph) aliases at the recursion
+    /// point rather than unrolling forever, mirroring
+    /// `copy_for_thread_boundary` for recursive Copy types.
+    fn copy_class_dynamic(&mut self, t: Temp, static_owner: &str) -> Temp {
+        let mut visiting: Vec<String> = Vec::new();
+        self.copy_class_dynamic_rec(t, static_owner, &mut visiting)
+    }
+
+    fn copy_class_dynamic_rec(
+        &mut self,
+        t: Temp,
+        static_owner: &str,
+        visiting: &mut Vec<String>,
+    ) -> Temp {
+        let base = crate::checker::Checker::base_owner_name(static_owner);
+        if visiting.contains(&base) {
+            return t;
+        }
+        let in_hierarchy = self
+            .checker
+            .classes
+            .get(&base)
+            .map(|i| i.in_hierarchy)
+            .unwrap_or(false);
+        if !in_hierarchy {
+            return self.copy_class_fields(t, &base, visiting);
+        }
+        let result = self.new_local(Type::Named(base.clone()));
+        self.emit(Inst::StoreLocal(result, t));
+        let id_t = self.temp(Type::Int);
+        self.emit(Inst::FieldLoad(id_t, t, 0, Type::Int));
+        let end_l = self.label("class_copy_end");
+        for class in self.checker.class_subtree(&base) {
+            let class_id = self.checker.classes[&class].id;
+            let id_const = self.const_int(class_id);
+            let eq = self.cmp(BinOp::Eq, id_t, id_const, &Type::Int);
+            let copy_l = self.label("class_copy_arm");
+            let next_l = self.label("class_copy_next");
+            self.emit(Inst::BrCond(eq, copy_l.clone(), next_l.clone()));
+            self.emit(Inst::Label(copy_l));
+            let copied = self.copy_class_fields(t, &class, visiting);
+            self.emit(Inst::StoreLocal(result, copied));
+            self.emit(Inst::Br(end_l.clone()));
+            self.emit(Inst::Label(next_l));
+        }
+        self.emit(Inst::Br(end_l.clone()));
+        self.emit(Inst::Label(end_l));
+        let out = self.temp(Type::Named(base));
+        self.emit(Inst::LoadLocal(out, result));
+        out
+    }
+
+    fn copy_class_fields(&mut self, t: Temp, class: &str, visiting: &mut Vec<String>) -> Temp {
+        let fields = self
+            .checker
+            .structs
+            .get(class)
+            .map(|info| info.fields.clone())
+            .unwrap_or_default();
+        visiting.push(class.to_string());
+        let box_t = self.temp(Type::Named(class.to_string()));
+        self.emit(Inst::AllocBox(box_t, fields.len().max(1)));
+        for (i, (_, fty)) in fields.iter().enumerate() {
+            let ft = self.temp(fty.clone());
+            self.emit(Inst::FieldLoad(ft, t, i, fty.clone()));
+            let copied = match fty {
+                Type::Named(name)
+                    if self
+                        .checker
+                        .classes
+                        .contains_key(&crate::checker::Checker::base_owner_name(name)) =>
+                {
+                    self.copy_class_dynamic_rec(ft, name, visiting)
+                }
+                _ => self.clone_owned(ft, fty, crate::diag::Span::default()),
+            };
+            self.emit(Inst::FieldStore(box_t, i, copied));
+        }
+        visiting.pop();
+        box_t
+    }
+
     fn clone_owned(&mut self, t: Temp, ty: &Type, span: crate::diag::Span) -> Temp {
         if self.checker.is_copy(ty) {
             // Copy composites (struct/enum/tuple of scalars)
@@ -7609,6 +7851,36 @@ impl<'a> Lower<'a> {
         // `$asyncdirect$<key>`: body of an async spawn wrapper (or
         // async fn-value wrapper) direct-calling the underlying
         // function/method/captured closure without spawning again.
+        // `$asyncvirtual$<owner>$<method>$<chosen_key>`:
+        // body of an async spawn wrapper for a virtual
+        // async method (closure batch 15). Dispatch happens
+        // here, inside the spawned thread, on the deep
+        // copy of the receiver captured by the wrapper;
+        // the selected override body then runs directly on
+        // this thread, exactly like `$asyncdirect$`.
+        if let ExprKind::Name(name) = &callee.kind {
+            if let Some(rest) = name.strip_prefix("$asyncvirtual$") {
+                let mut parts = rest.splitn(3, '$');
+                let owner = parts.next().unwrap_or("").to_string();
+                let method = parts.next().unwrap_or("").to_string();
+                let chosen_key = parts.next().unwrap_or("").to_string();
+                let sig = self.checker.fns.get(&chosen_key).cloned().unwrap();
+                let mut arg_temps = Vec::new();
+                for (arg, pty) in args.iter().zip(sig.params.iter()) {
+                    arg_temps.push(self.expr(arg, Some(pty)).0);
+                }
+                let base_t = arg_temps[0];
+                let rest_temps: Vec<Temp> = arg_temps.iter().skip(1).copied().collect();
+                return self.virtual_call_key(
+                    &owner,
+                    &method,
+                    &chosen_key,
+                    base_t,
+                    rest_temps,
+                    &sig.ret.clone(),
+                );
+            }
+        }
         if let ExprKind::Name(name) = &callee.kind {
             if let Some(target) = name.strip_prefix("$asyncdirect$") {
                 let target = target.to_string();
@@ -7862,11 +8134,34 @@ impl<'a> Lower<'a> {
                                 arg_temps.push(self.expr(arg, Some(pty)).0);
                             }
                             if sig.is_async {
+                                // Closure batch 15: an owning
+                                // class receiver crosses to the
+                                // spawned thread as a deep copy
+                                // of the dynamic object, never
+                                // as an alias of the caller's
+                                // box.
+                                if let Type::Named(self_name) = &self_ty {
+                                    if self.checker.classes.contains_key(
+                                        &crate::checker::Checker::base_owner_name(self_name),
+                                    ) {
+                                        let copied = self.copy_class_dynamic(arg_temps[0], &owner);
+                                        arg_temps[0] = copied;
+                                    }
+                                }
                                 let captures: Vec<(Temp, Type)> = arg_temps
                                     .into_iter()
                                     .zip(sig.params.iter().cloned())
                                     .collect();
                                 let ret = sig.ret.clone();
+                                if dispatch_groups.len() > 1 {
+                                    // Virtual async method:
+                                    // dispatch inside the
+                                    // wrapper (see
+                                    // `$asyncvirtual$`).
+                                    return self.spawn_wrapped(captures, ret, |names| {
+                                        virtual_call_expr(&owner, &method, &chosen_key, names)
+                                    });
+                                }
                                 return self.spawn_wrapped(captures, ret, |names| {
                                     direct_call_expr(&key, names)
                                 });
@@ -8683,6 +8978,17 @@ impl<'a> Lower<'a> {
                     let t = self.temp(target.clone());
                     self.emit(Inst::Convert(t, at, from, target.clone()));
                     return (t, target);
+                }
+                "float_bits" | "float_from_bits" => {
+                    // Identity: a Float temp already holds its
+                    // IEEE 754 bit pattern (closure15).
+                    let (at, _) = self.expr_borrowed(&args[0]);
+                    let ty = if name == "float_bits" {
+                        Type::Int
+                    } else {
+                        Type::Float
+                    };
+                    return (at, ty);
                 }
                 "input" => {
                     let t = self.temp(Type::Str);

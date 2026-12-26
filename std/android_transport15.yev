@@ -1,0 +1,1198 @@
+// YEV standard library: Android GATT and hot-reload
+// transport decisions (written in YEV) -- closure
+// batch 15 track D, stages 12-13.
+//
+// std/bluetooth_nfc.yev modelled the BLE manager
+// (scan, connection, bonding, MTU, per-characteristic
+// property checks) and std/hot_reload.yev the reload
+// decision (dev-only gate, auth, monotonic
+// generations, verify/rollback). The named remainders
+// were the transports: GATT connection operations and
+// hot-reload bundle delivery. This unit is the
+// transport decision layer both adapters consume,
+// additions only; phone proof is last, as ordered,
+// and no radio or socket is faked here.
+//
+// 1. GATT operation queue. Android's BluetoothGatt
+//    allows exactly one outstanding operation; issuing
+//    a second before the callback returns silently
+//    drops work on real stacks. The queue therefore
+//    serialises discover / read / write / CCCD
+//    subscribe / MTU request / RSSI, validates each
+//    enqueue against the BtnManager property checks,
+//    splits long writes into MTU-3 chunks as separate
+//    sequential operations (never a silent
+//    truncation), stamps each active operation with a
+//    deadline, and treats a timeout as a wedged stack:
+//    the verdict is disconnect-and-reconnect, the
+//    queue is cleared, and completions arriving after
+//    a disconnect (stale connection epoch) are ignored
+//    by name. Status 133 (the generic GATT_ERROR
+//    Android returns for most transient failures)
+//    retries the operation once; other failures fail
+//    the operation and advance the queue. The
+//    bring-up order is decided too: connect, request
+//    MTU, discover services, then subscribe CCCDs --
+//    and the CCCD value (notify 0x0001, indicate
+//    0x0002, disable 0x0000) is chosen from the
+//    characteristic properties, indicate preferred
+//    only when notify is absent.
+//
+// 2. Permission decisions by SDK level: API 31+
+//    BLUETOOTH_CONNECT for GATT and BLUETOOTH_SCAN
+//    (neverForLocation) for scanning; API 29-30 fine
+//    location for scans; API 23-28 coarse location.
+//    The decision names the exact manifest
+//    permissions to request, never a vague "bluetooth
+//    permission".
+//
+// 3. Hot-reload transport framing. Length-prefixed
+//    frames ("YHR1" magic, type, generation, sequence,
+//    total chunks, payload length, FNV-1a checksum
+//    over header+payload) with strict decode: bad
+//    magic, unknown type, oversized payload or a
+//    checksum mismatch rejects the frame whole. The
+//    receiver tracks a chunk bitmap -- out-of-order
+//    and duplicate chunks are safe, a resumed transfer
+//    asks only for missing sequences, and the bundle
+//    is complete only when every chunk arrived and
+//    the whole-bundle checksum matches. Transport
+//    admission runs the existing hr_decide gate with
+//    loopback detection (127.0.0.1, ::1, localhost --
+//    which is also what `adb forward` presents) and a
+//    bundle size cap; a release build refuses before
+//    any frame is accepted, exactly as the decision
+//    layer requires. Authenticity remains the token /
+//    loopback rule; checksums are integrity, and are
+//    named as such.
+
+import "bluetooth_nfc.yev";
+import "hot_reload.yev";
+
+// ---------- GATT operation queue ----------
+
+const AND15_GATT_DISCOVER: Int = 1;
+const AND15_GATT_READ: Int = 2;
+const AND15_GATT_WRITE: Int = 3;
+const AND15_GATT_WRITE_NO_RESPONSE: Int = 4;
+const AND15_GATT_SET_NOTIFY: Int = 5;
+const AND15_GATT_REQUEST_MTU: Int = 6;
+const AND15_GATT_READ_RSSI: Int = 7;
+
+const AND15_GATT_OK: Int = 0;
+const AND15_GATT_ERR_NOT_CONNECTED: Int = 1;
+const AND15_GATT_ERR_NOT_DISCOVERED: Int = 2;
+const AND15_GATT_ERR_QUEUE_FULL: Int = 3;
+const AND15_GATT_ERR_BAD_OP: Int = 4;
+const AND15_GATT_ERR_STALE_EPOCH: Int = 5;
+const AND15_GATT_ERR_NO_ACTIVE: Int = 6;
+
+const AND15_GATT_ACT_NONE: Int = 0;
+const AND15_GATT_ACT_ISSUE: Int = 1;
+const AND15_GATT_ACT_RETRY: Int = 2;
+const AND15_GATT_ACT_DISCONNECT: Int = 3;
+
+const AND15_GATT_QUEUE_MAX: Int = 64;
+const AND15_GATT_OP_TIMEOUT_MS: Int = 10000;
+const AND15_GATT_STATUS_SUCCESS: Int = 0;
+const AND15_GATT_STATUS_ERROR_133: Int = 133;
+
+struct And15GattOp {
+    id: Int,
+    kind: Int,
+    uuid: String,
+    payload: String,
+    subscribe: Bool,
+    mtu: Int,
+    retries: Int,
+    deadline_ms: Int
+}
+
+struct And15GattQueue {
+    ops: List<And15GattOp>,
+    active_id: Int,
+    next_id: Int,
+    epoch: Int,
+    connected: Bool,
+    discovered: Bool,
+    mtu: Int,
+    completed: Int,
+    failed: Int,
+    timed_out: Int,
+    stale_completions: Int
+}
+
+fn and15_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+
+fn and15_gatt_queue_new() -> And15GattQueue {
+    return And15GattQueue {
+        ops: [], active_id: 0, next_id: 1, epoch: 1,
+        connected: false, discovered: false,
+        mtu: BTN_MTU_MIN, completed: 0, failed: 0,
+        timed_out: 0, stale_completions: 0
+    };
+}
+
+// Connection lifecycle feeds the queue: connect
+// resets discovery/MTU and bumps the epoch so any
+// completion from a previous connection is stale;
+// disconnect clears every queued operation.
+fn and15_gatt_connected(queue: &mut And15GattQueue)
+        -> Unit {
+    queue.connected = true;
+    queue.discovered = false;
+    queue.mtu = BTN_MTU_MIN;
+    queue.epoch = queue.epoch + 1;
+    queue.ops = [];
+    queue.active_id = 0;
+}
+
+fn and15_gatt_disconnected(queue: &mut And15GattQueue)
+        -> Int {
+    let dropped = queue.ops.len();
+    queue.connected = false;
+    queue.discovered = false;
+    queue.ops = [];
+    queue.active_id = 0;
+    queue.epoch = queue.epoch + 1;
+    return dropped;
+}
+
+fn and15_gatt_enqueue(queue: &mut And15GattQueue,
+        kind: Int, uuid: &String, payload: &String,
+        subscribe: Bool, mtu: Int) -> Int {
+    if !queue.connected {
+        return 0 - AND15_GATT_ERR_NOT_CONNECTED;
+    }
+    if kind < AND15_GATT_DISCOVER
+        || kind > AND15_GATT_READ_RSSI {
+        return 0 - AND15_GATT_ERR_BAD_OP;
+    }
+    if kind != AND15_GATT_DISCOVER
+        && kind != AND15_GATT_REQUEST_MTU
+        && !queue.discovered {
+        return 0 - AND15_GATT_ERR_NOT_DISCOVERED;
+    }
+    if queue.ops.len() >= AND15_GATT_QUEUE_MAX {
+        return 0 - AND15_GATT_ERR_QUEUE_FULL;
+    }
+    let id = queue.next_id;
+    queue.next_id = queue.next_id + 1;
+    queue.ops.push(And15GattOp {
+        id: id, kind: kind, uuid: and15_copy(uuid),
+        payload: and15_copy(payload),
+        subscribe: subscribe, mtu: mtu, retries: 0,
+        deadline_ms: 0
+    });
+    return id;
+}
+
+// Enqueue a write, splitting the payload into
+// MTU-3 chunks as sequential operations. Validates
+// against the manager's property checks first;
+// returns the number of chunk operations queued, or
+// a negative BtnManager/queue error.
+fn and15_gatt_enqueue_write(queue: &mut And15GattQueue,
+        mgr: &BtnManager, address: &String,
+        uuid: &String, payload: &String,
+        with_response: Bool) -> Int {
+    let chunk = btn_max_write_payload(queue.mtu);
+    if chunk <= 0 {
+        return 0 - AND15_GATT_ERR_BAD_OP;
+    }
+    // Property/connection verdict on a one-byte probe
+    // (payload size is handled by chunking here).
+    let verdict = btn_check_write(mgr, address, uuid,
+        1, with_response);
+    if verdict != BTN_OK {
+        return 0 - 100 - verdict;
+    }
+    var chunks = 0;
+    var at = 0;
+    if payload.len() == 0 {
+        chunks = 1;
+    } else {
+        chunks = (payload.len() + chunk - 1) / chunk;
+    }
+    if queue.ops.len() + chunks > AND15_GATT_QUEUE_MAX {
+        return 0 - AND15_GATT_ERR_QUEUE_FULL;
+    }
+    var queued = 0;
+    while queued < chunks {
+        let take = if payload.len() - at > chunk {
+            chunk
+        } else {
+            payload.len() - at
+        };
+        let kind = if with_response {
+            AND15_GATT_WRITE
+        } else {
+            AND15_GATT_WRITE_NO_RESPONSE
+        };
+        let id = and15_gatt_enqueue(queue, kind, uuid,
+            &payload.slice(at, at + take), false, 0);
+        if id < 0 {
+            return id;
+        }
+        at = at + take;
+        queued = queued + 1;
+    }
+    return queued;
+}
+
+// Enqueue a read / subscribe after the manager's
+// property verdict; negative error mirrors write.
+fn and15_gatt_enqueue_read(queue: &mut And15GattQueue,
+        mgr: &BtnManager, address: &String,
+        uuid: &String) -> Int {
+    let verdict = btn_check_read(mgr, address, uuid);
+    if verdict != BTN_OK {
+        return 0 - 100 - verdict;
+    }
+    return and15_gatt_enqueue(queue, AND15_GATT_READ,
+        uuid, &"", false, 0);
+}
+
+struct And15GattNext {
+    action: Int,
+    op: And15GattOp,
+    epoch: Int,
+    reason: String
+}
+
+fn and15_gatt_empty_op() -> And15GattOp {
+    return And15GattOp {
+        id: 0, kind: 0, uuid: "", payload: "",
+        subscribe: false, mtu: 0, retries: 0,
+        deadline_ms: 0
+    };
+}
+
+fn and15_clone_op(op: &And15GattOp) -> And15GattOp {
+    return And15GattOp {
+        id: op.id, kind: op.kind,
+        uuid: and15_copy(&op.uuid),
+        payload: and15_copy(&op.payload),
+        subscribe: op.subscribe, mtu: op.mtu,
+        retries: op.retries, deadline_ms: op.deadline_ms
+    };
+}
+
+// Issue the head operation when none is outstanding.
+// This is the one-outstanding-operation rule made
+// structural: a second call before completion
+// returns ACT_NONE, never a second operation.
+fn and15_gatt_next(queue: &mut And15GattQueue,
+        now_ms: Int) -> And15GattNext {
+    if !queue.connected {
+        return And15GattNext {
+            action: AND15_GATT_ACT_NONE,
+            op: and15_gatt_empty_op(), epoch: queue.epoch,
+            reason: "not connected"
+        };
+    }
+    if queue.active_id != 0 {
+        return And15GattNext {
+            action: AND15_GATT_ACT_NONE,
+            op: and15_gatt_empty_op(), epoch: queue.epoch,
+            reason: "operation already outstanding"
+        };
+    }
+    if queue.ops.len() == 0 {
+        return And15GattNext {
+            action: AND15_GATT_ACT_NONE,
+            op: and15_gatt_empty_op(), epoch: queue.epoch,
+            reason: "queue empty"
+        };
+    }
+    queue.ops[0].deadline_ms = now_ms
+        + AND15_GATT_OP_TIMEOUT_MS;
+    queue.active_id = queue.ops[0].id;
+    return And15GattNext {
+        action: AND15_GATT_ACT_ISSUE,
+        op: and15_clone_op(&queue.ops[0]),
+        epoch: queue.epoch,
+        reason: "issue operation"
+    };
+}
+
+struct And15GattComplete {
+    action: Int,
+    error: Int,
+    op_id: Int,
+    reason: String
+}
+
+// Complete the active operation. `epoch` is the
+// epoch and15_gatt_next issued; a completion from
+// an older connection is stale and changes nothing.
+fn and15_gatt_complete(queue: &mut And15GattQueue,
+        op_id: Int, epoch: Int, status: Int,
+        negotiated_mtu: Int) -> And15GattComplete {
+    if epoch != queue.epoch {
+        queue.stale_completions =
+            queue.stale_completions + 1;
+        return And15GattComplete {
+            action: AND15_GATT_ACT_NONE,
+            error: AND15_GATT_ERR_STALE_EPOCH,
+            op_id: op_id,
+            reason: "stale completion from previous connection"
+        };
+    }
+    if queue.active_id == 0 || queue.ops.len() == 0
+        || queue.ops[0].id != op_id {
+        return And15GattComplete {
+            action: AND15_GATT_ACT_NONE,
+            error: AND15_GATT_ERR_NO_ACTIVE,
+            op_id: op_id,
+            reason: "no such active operation"
+        };
+    }
+    let kind = queue.ops[0].kind;
+    if status == AND15_GATT_STATUS_ERROR_133
+        && queue.ops[0].retries == 0 {
+        queue.ops[0].retries = 1;
+        queue.ops[0].deadline_ms = 0;
+        queue.active_id = 0;
+        return And15GattComplete {
+            action: AND15_GATT_ACT_RETRY,
+            error: AND15_GATT_OK, op_id: op_id,
+            reason: "GATT error 133; retry once"
+        };
+    }
+    match queue.ops.remove(0) {
+        Some(value) => {},
+        None => {}
+    };
+    queue.active_id = 0;
+    if status != AND15_GATT_STATUS_SUCCESS {
+        queue.failed = queue.failed + 1;
+        return And15GattComplete {
+            action: AND15_GATT_ACT_NONE,
+            error: status, op_id: op_id,
+            reason: "operation failed; queue advances"
+        };
+    }
+    queue.completed = queue.completed + 1;
+    if kind == AND15_GATT_DISCOVER {
+        queue.discovered = true;
+    }
+    if kind == AND15_GATT_REQUEST_MTU
+        && negotiated_mtu > 0 {
+        queue.mtu = btn_clamp_mtu(negotiated_mtu);
+    }
+    return And15GattComplete {
+        action: AND15_GATT_ACT_NONE,
+        error: AND15_GATT_OK, op_id: op_id,
+        reason: "operation completed"
+    };
+}
+
+// Deadline check: an active operation past its
+// deadline means the stack is wedged; the verdict
+// is disconnect, and the queue is cleared so the
+// reconnect starts clean.
+fn and15_gatt_check_timeout(queue: &mut And15GattQueue,
+        now_ms: Int) -> And15GattComplete {
+    if queue.active_id == 0 || queue.ops.len() == 0 {
+        return And15GattComplete {
+            action: AND15_GATT_ACT_NONE,
+            error: AND15_GATT_OK, op_id: 0,
+            reason: "nothing outstanding"
+        };
+    }
+    if now_ms <= queue.ops[0].deadline_ms {
+        return And15GattComplete {
+            action: AND15_GATT_ACT_NONE,
+            error: AND15_GATT_OK,
+            op_id: queue.ops[0].id,
+            reason: "within deadline"
+        };
+    }
+    let op_id = queue.ops[0].id;
+    queue.timed_out = queue.timed_out + 1;
+    queue.ops = [];
+    queue.active_id = 0;
+    queue.discovered = false;
+    return And15GattComplete {
+        action: AND15_GATT_ACT_DISCONNECT,
+        error: AND15_GATT_OK, op_id: op_id,
+        reason: "operation timed out; disconnect and reconnect"
+    };
+}
+
+// CCCD value for a subscribe decision, from the
+// characteristic properties: notify preferred,
+// indicate when notify is absent, 0 to disable,
+// -1 when neither property exists.
+fn and15_gatt_cccd_value(properties: Int,
+        subscribe: Bool) -> Int {
+    if !subscribe {
+        return 0;
+    }
+    if btn_has_property(properties, BTN_PROP_NOTIFY) {
+        return 1;
+    }
+    if btn_has_property(properties, BTN_PROP_INDICATE) {
+        return 2;
+    }
+    return 0 - 1;
+}
+
+// Bring-up plan after connect: MTU request (clamped)
+// then discovery, queued in that order.
+fn and15_gatt_bringup(queue: &mut And15GattQueue,
+        requested_mtu: Int) -> Bool {
+    if !queue.connected {
+        return false;
+    }
+    let mtu_id = and15_gatt_enqueue(queue,
+        AND15_GATT_REQUEST_MTU, &"", &"", false,
+        btn_clamp_mtu(requested_mtu));
+    if mtu_id < 0 {
+        return false;
+    }
+    let discover_id = and15_gatt_enqueue(queue,
+        AND15_GATT_DISCOVER, &"", &"", false, 0);
+    return discover_id > 0;
+}
+
+// Exact manifest permissions for BLE by SDK level.
+fn and15_ble_permissions(sdk: Int, scanning: Bool)
+        -> List<String> {
+    var out: List<String> = [];
+    if sdk >= 31 {
+        out.push("android.permission.BLUETOOTH_CONNECT");
+        if scanning {
+            out.push("android.permission.BLUETOOTH_SCAN");
+        }
+    } else if sdk >= 29 {
+        out.push(
+            "android.permission.ACCESS_FINE_LOCATION");
+    } else if sdk >= 23 {
+        out.push(
+            "android.permission.ACCESS_COARSE_LOCATION");
+    }
+    return out;
+}
+
+fn and15_ble_scan_never_for_location(sdk: Int) -> Bool {
+    return sdk >= 31;
+}
+
+// ---------- hot-reload transport ----------
+
+const AND15_HR_FRAME_HELLO: Int = 1;
+const AND15_HR_FRAME_OFFER: Int = 2;
+const AND15_HR_FRAME_CHUNK: Int = 3;
+const AND15_HR_FRAME_ACK: Int = 4;
+const AND15_HR_FRAME_NACK: Int = 5;
+const AND15_HR_FRAME_APPLY: Int = 6;
+const AND15_HR_FRAME_VERDICT: Int = 7;
+
+const AND15_HR_MAX_FRAME_PAYLOAD: Int = 65536;
+const AND15_HR_MAX_BUNDLE_BYTES: Int = 67108864;
+const AND15_HR_HEADER_BYTES: Int = 24;
+
+fn and15_u32be(value: Int) -> String {
+    var out = "";
+    var shift = 24;
+    while shift >= 0 {
+        out += byte_string((value >> shift) & 255);
+        shift = shift - 8;
+    }
+    return out;
+}
+
+fn and15_read_u32(data: &String, at: Int) -> Int {
+    var value = 0;
+    var i = 0;
+    while i < 4 {
+        value = (value << 8) | data.byte_at(at + i);
+        i = i + 1;
+    }
+    return value;
+}
+
+// Frame: "YHR1" | type u8 | reserved u8x3 |
+// generation u32 | sequence u32 | total_chunks u32 |
+// payload_len u32 | payload | checksum u32 (FNV-1a
+// over everything before it). "" on invalid input.
+fn and15_hr_frame_encode(frame_type: Int,
+        generation: Int, sequence: Int,
+        total_chunks: Int, payload: &String) -> String {
+    if frame_type < AND15_HR_FRAME_HELLO
+        || frame_type > AND15_HR_FRAME_VERDICT
+        || generation < 0 || sequence < 0
+        || total_chunks < 0
+        || payload.len() > AND15_HR_MAX_FRAME_PAYLOAD {
+        return "";
+    }
+    var frame = "YHR1" + byte_string(frame_type)
+        + byte_string(0) + byte_string(0)
+        + byte_string(0)
+        + and15_u32be(generation)
+        + and15_u32be(sequence)
+        + and15_u32be(total_chunks)
+        + and15_u32be(payload.len())
+        + and15_copy(payload);
+    return frame + and15_u32be(hr_checksum(&frame));
+}
+
+struct And15HrFrame {
+    ok: Bool,
+    error: String,
+    frame_type: Int,
+    generation: Int,
+    sequence: Int,
+    total_chunks: Int,
+    payload: String
+}
+
+fn and15_hr_frame_bad(reason: &String) -> And15HrFrame {
+    return And15HrFrame {
+        ok: false, error: and15_copy(reason),
+        frame_type: 0, generation: 0, sequence: 0,
+        total_chunks: 0, payload: ""
+    };
+}
+
+fn and15_hr_frame_decode(frame: &String)
+        -> And15HrFrame {
+    if frame.len() < AND15_HR_HEADER_BYTES + 4 {
+        return and15_hr_frame_bad(&"frame too short");
+    }
+    if &frame.slice(0, 4) != &"YHR1" {
+        return and15_hr_frame_bad(&"bad frame magic");
+    }
+    let frame_type = frame.byte_at(4);
+    if frame_type < AND15_HR_FRAME_HELLO
+        || frame_type > AND15_HR_FRAME_VERDICT {
+        return and15_hr_frame_bad(
+            &"unknown frame type");
+    }
+    if frame.byte_at(5) != 0 || frame.byte_at(6) != 0
+        || frame.byte_at(7) != 0 {
+        return and15_hr_frame_bad(
+            &"reserved header bytes not zero");
+    }
+    let payload_len = and15_read_u32(frame, 20);
+    if payload_len > AND15_HR_MAX_FRAME_PAYLOAD {
+        return and15_hr_frame_bad(
+            &"frame payload oversized");
+    }
+    if frame.len() != AND15_HR_HEADER_BYTES
+            + payload_len + 4 {
+        return and15_hr_frame_bad(
+            &"frame length does not match header");
+    }
+    let body = frame.slice(0, frame.len() - 4);
+    let expected = and15_read_u32(frame,
+        frame.len() - 4);
+    if hr_checksum(&body) != expected {
+        return and15_hr_frame_bad(
+            &"frame checksum mismatch");
+    }
+    return And15HrFrame {
+        ok: true, error: "",
+        frame_type: frame_type,
+        generation: and15_read_u32(frame, 8),
+        sequence: and15_read_u32(frame, 12),
+        total_chunks: and15_read_u32(frame, 16),
+        payload: frame.slice(AND15_HR_HEADER_BYTES,
+            AND15_HR_HEADER_BYTES + payload_len)
+    };
+}
+
+// Chunk plan for a bundle: chunk count at a payload
+// size (clamped to the frame cap), -1 oversized.
+fn and15_hr_chunk_count(bundle_bytes: Int,
+        chunk_payload: Int) -> Int {
+    if bundle_bytes < 0
+        || bundle_bytes > AND15_HR_MAX_BUNDLE_BYTES
+        || chunk_payload <= 0 {
+        return 0 - 1;
+    }
+    var size = chunk_payload;
+    if size > AND15_HR_MAX_FRAME_PAYLOAD {
+        size = AND15_HR_MAX_FRAME_PAYLOAD;
+    }
+    if bundle_bytes == 0 {
+        return 1;
+    }
+    return (bundle_bytes + size - 1) / size;
+}
+
+struct And15HrReceiver {
+    generation: Int,
+    total_chunks: Int,
+    total_bytes: Int,
+    expected_checksum: Int,
+    chunks: List<String>,
+    received: List<Bool>,
+    received_count: Int,
+    received_bytes: Int,
+    duplicates: Int,
+    complete: Bool
+}
+
+fn and15_hr_receiver_new(generation: Int,
+        total_chunks: Int, total_bytes: Int,
+        expected_checksum: Int) -> And15HrReceiver {
+    var chunks: List<String> = [];
+    var received: List<Bool> = [];
+    var i = 0;
+    while i < total_chunks {
+        chunks.push("");
+        received.push(false);
+        i = i + 1;
+    }
+    return And15HrReceiver {
+        generation: generation,
+        total_chunks: total_chunks,
+        total_bytes: total_bytes,
+        expected_checksum: expected_checksum,
+        chunks: chunks,
+        received: received,
+        received_count: 0,
+        received_bytes: 0,
+        duplicates: 0,
+        complete: false
+    };
+}
+
+// Accept one decoded CHUNK frame. Returns "" when
+// accepted (duplicates included, counted), else the
+// refusal. Completion requires every chunk and the
+// whole-bundle checksum; a checksum failure at
+// completion refuses the bundle whole.
+fn and15_hr_receiver_accept(
+        receiver: &mut And15HrReceiver,
+        frame: &And15HrFrame) -> String {
+    if !frame.ok {
+        return "undecodable frame";
+    }
+    if frame.frame_type != AND15_HR_FRAME_CHUNK {
+        return "not a chunk frame";
+    }
+    if frame.generation != receiver.generation {
+        return "chunk generation mismatch";
+    }
+    if frame.total_chunks != receiver.total_chunks {
+        return "chunk total mismatch";
+    }
+    if frame.sequence >= receiver.total_chunks {
+        return "chunk sequence out of range";
+    }
+    if receiver.received[frame.sequence] {
+        if &receiver.chunks[frame.sequence]
+            != &frame.payload {
+            return "conflicting duplicate chunk";
+        }
+        receiver.duplicates = receiver.duplicates + 1;
+        return "";
+    }
+    if receiver.received_bytes + frame.payload.len()
+        > receiver.total_bytes {
+        return "bundle larger than announced";
+    }
+    receiver.chunks[frame.sequence] = and15_copy(
+        &frame.payload);
+    receiver.received[frame.sequence] = true;
+    receiver.received_count = receiver.received_count
+        + 1;
+    receiver.received_bytes = receiver.received_bytes
+        + frame.payload.len();
+    if receiver.received_count == receiver.total_chunks {
+        if receiver.received_bytes
+            != receiver.total_bytes {
+            return "bundle byte count mismatch";
+        }
+        var bundle = "";
+        var i = 0;
+        while i < receiver.chunks.len() {
+            bundle += receiver.chunks[i];
+            i = i + 1;
+        }
+        if hr_checksum(&bundle)
+            != receiver.expected_checksum {
+            return "bundle checksum mismatch";
+        }
+        receiver.complete = true;
+    }
+    return "";
+}
+
+// Sequences still missing -- the resume request.
+fn and15_hr_receiver_missing(
+        receiver: &And15HrReceiver) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < receiver.received.len() {
+        if !receiver.received[i] {
+            out.push(i);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// Reassembled bundle, "" until complete.
+fn and15_hr_receiver_bundle(
+        receiver: &And15HrReceiver) -> String {
+    if !receiver.complete {
+        return "";
+    }
+    var bundle = "";
+    var i = 0;
+    while i < receiver.chunks.len() {
+        bundle += receiver.chunks[i];
+        i = i + 1;
+    }
+    return bundle;
+}
+
+fn and15_is_loopback_host(host: &String) -> Bool {
+    var h = and15_copy(host);
+    // Strip an optional :port (not for bare IPv6).
+    if h.len() > 0 && h.byte_at(0) != 91 {
+        var colon = 0 - 1;
+        var colons = 0;
+        var i = 0;
+        while i < h.len() {
+            if h.byte_at(i) == 58 {
+                colon = i;
+                colons = colons + 1;
+            }
+            i = i + 1;
+        }
+        if colons == 1 {
+            h = h.slice(0, colon);
+        }
+    }
+    if h.len() > 2 && h.byte_at(0) == 91 {
+        var close = 0 - 1;
+        var j = 0;
+        while j < h.len() {
+            if h.byte_at(j) == 93 {
+                close = j;
+            }
+            j = j + 1;
+        }
+        if close > 0 {
+            h = h.slice(1, close);
+        }
+    }
+    var lower = "";
+    var i = 0;
+    while i < h.len() {
+        var b = h.byte_at(i);
+        if b >= 65 && b <= 90 {
+            b = b + 32;
+        }
+        lower += byte_string(b);
+        i = i + 1;
+    }
+    return &lower == &"127.0.0.1" || &lower == &"::1"
+        || &lower == &"localhost"
+        || &lower == &"0:0:0:0:0:0:0:1";
+}
+
+struct And15HrTransportDecision {
+    verdict: Int,
+    loopback: Bool,
+    reason: String
+}
+
+// Transport admission: bundle cap first, then the
+// existing hr_decide gate (release build refuses
+// before anything else leaks). `adb forward`
+// presents as loopback, which is the intended dev
+// path; anything else needs the paired token.
+fn and15_hr_transport_decide(debug_build: Bool,
+        host: &String, token_ok: Bool,
+        protocol_version: Int, change_kind: Int,
+        schema_compat: Int, generation: Int,
+        current_generation: Int, bundle_bytes: Int)
+        -> And15HrTransportDecision {
+    let loopback = and15_is_loopback_host(host);
+    if bundle_bytes < 0
+        || bundle_bytes > AND15_HR_MAX_BUNDLE_BYTES {
+        return And15HrTransportDecision {
+            verdict: HR_REFUSE_PROTOCOL,
+            loopback: loopback,
+            reason: "bundle size outside transport cap"
+        };
+    }
+    let verdict = hr_decide(debug_build, loopback,
+        token_ok, protocol_version, change_kind,
+        schema_compat, generation, current_generation);
+    return And15HrTransportDecision {
+        verdict: verdict,
+        loopback: loopback,
+        reason: hr_verdict_name(verdict)
+    };
+}
+
+// Offer a completed transfer to the reload session:
+// only a complete, checksum-verified bundle reaches
+// hr_offer; anything else is refused as protocol.
+fn and15_hr_offer_completed(session: &mut HrSession,
+        receiver: &And15HrReceiver, debug_build: Bool,
+        host: &String, token_ok: Bool,
+        change_kind: Int, schema_compat: Int,
+        now_ms: Int) -> Int {
+    if !receiver.complete {
+        return HR_REFUSE_PROTOCOL;
+    }
+    return hr_offer(session, debug_build,
+        and15_is_loopback_host(host), token_ok,
+        HR_PROTOCOL_VERSION, change_kind, schema_compat,
+        receiver.generation, now_ms);
+}
+
+// ---------- closure16: BLE advertising AD structures ----------
+// Bluetooth Core Supplement Part A: advertising data is a
+// sequence of [length][AD type][length-1 bytes]. Encode
+// flags (0x01) + complete local name (0x09) + 16-bit
+// service UUID list (0x03, little-endian), refusing to
+// exceed the 31-byte legacy advertising limit; decode
+// finds one AD type, rejecting truncated structures.
+fn and16_chr(b: Int) -> String {
+    var out: List<Int> = [];
+    out.push(b & 255);
+    return crypto_string_of(&out);
+}
+fn and16_ble_ad_encode(flags: Int, name: &String,
+                        uuid16: &List<Int>) -> String {
+    if flags < 0 || flags > 255 || name.len() > 29 {
+        return "";
+    }
+    var out = and16_chr(2) + and16_chr(1)
+        + and16_chr(flags);
+    if uuid16.len() > 0 {
+        out = out + and16_chr(1 + uuid16.len() * 2)
+            + and16_chr(3);
+        var i = 0;
+        while i < uuid16.len() {
+            if uuid16[i] < 0 || uuid16[i] > 65535 {
+                return "";
+            }
+            out = out + and16_chr(uuid16[i] & 255)
+                + and16_chr((uuid16[i] >> 8) & 255);
+            i = i + 1;
+        }
+    }
+    if name.len() > 0 {
+        out = out + and16_chr(1 + name.len())
+            + and16_chr(9) + name;
+    }
+    if out.len() > 31 {
+        return "";
+    }
+    return out;
+}
+// Payload of the first structure of ad_type, "" when
+// absent, and "" with and16_ble_ad_valid false when the
+// buffer is malformed (callers check validity first).
+fn and16_ble_ad_valid(data: &String) -> Bool {
+    var i = 0;
+    while i < data.len() {
+        let len = data.byte_at(i);
+        if len == 0 {
+            return i + 1 == data.len();
+        }
+        if i + 1 + len > data.len() {
+            return false;
+        }
+        i = i + 1 + len;
+    }
+    return true;
+}
+fn and16_ble_ad_find(data: &String,
+                      ad_type: Int) -> String {
+    if !and16_ble_ad_valid(data) {
+        return "";
+    }
+    var i = 0;
+    while i < data.len() {
+        let len = data.byte_at(i);
+        if len == 0 {
+            return "";
+        }
+        if data.byte_at(i + 1) == ad_type {
+            return data.slice(i + 2, i + 1 + len);
+        }
+        i = i + 1 + len;
+    }
+    return "";
+}
+
+// ---------- closure17: BLE AD manufacturer data,
+// 128-bit UUIDs, TX power, scan-response split ----
+// Batch 16 encoded flags + 16-bit UUIDs + name. The
+// rest of the legacy advertising payload an adapter
+// actually builds closes here (Bluetooth Core
+// Supplement Part A): manufacturer specific data
+// (0xFF, company id little-endian), complete /
+// incomplete 128-bit service UUID lists (0x07 /
+// 0x06, UUIDs little-endian on the wire -- the
+// reverse of their canonical text form), TX power
+// level (0x0A, signed dBm), and the advertising /
+// scan-response split decision: what does not fit
+// the 31-byte advertising packet moves to the
+// 31-byte scan response, and what fits neither is
+// refused whole, never truncated. Decoding reuses
+// and16_ble_ad_find / and16_ble_ad_valid.
+// Remainder stays (2): real BluetoothGatt /
+// hot-reload socket adapters + device proof only.
+
+const AND17_AD_UUID128_INCOMPLETE: Int = 6;
+const AND17_AD_UUID128_COMPLETE: Int = 7;
+const AND17_AD_TX_POWER: Int = 10;
+const AND17_AD_MANUFACTURER: Int = 255;
+const AND17_BLE_LEGACY_MAX: Int = 31;
+
+// One AD structure: length, type, payload. "" when
+// the payload cannot be length-prefixed in one byte.
+fn and17_ble_ad_structure(ad_type: Int,
+                          payload: &String) -> String {
+    if ad_type < 0 || ad_type > 255
+        || payload.len() > 254 {
+        return "";
+    }
+    return and16_chr(payload.len() + 1)
+        + and16_chr(ad_type) + payload;
+}
+// Manufacturer data structure for a company id
+// (Bluetooth SIG assigned number) + opaque payload.
+fn and17_ble_ad_manufacturer(company_id: Int,
+                             payload: &String)
+        -> String {
+    if company_id < 0 || company_id > 65535 {
+        return "";
+    }
+    let body = and16_chr(company_id & 255)
+        + and16_chr((company_id >> 8) & 255) + payload;
+    return and17_ble_ad_structure(
+        AND17_AD_MANUFACTURER, &body);
+}
+// Company id from a manufacturer payload (the value
+// and16_ble_ad_find returns for type 0xFF), -1 when
+// the payload cannot carry one.
+fn and17_ble_ad_company_id(payload: &String) -> Int {
+    if payload.len() < 2 {
+        return 0 - 1;
+    }
+    return payload.byte_at(0)
+        + payload.byte_at(1) * 256;
+}
+// 128-bit UUID list structure. Each UUID is given
+// in canonical (big-endian text) byte order and
+// reversed onto the wire, as BLE requires.
+fn and17_ble_ad_uuid128(uuids: &List<String>,
+                        complete: Bool) -> String {
+    if uuids.len() == 0 {
+        return "";
+    }
+    var body = "";
+    var i = 0;
+    while i < uuids.len() {
+        if uuids[i].len() != 16 {
+            return "";
+        }
+        var j = 15;
+        while j >= 0 {
+            body = body + and16_chr(
+                uuids[i].byte_at(j));
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    var ad_type = AND17_AD_UUID128_INCOMPLETE;
+    if complete {
+        ad_type = AND17_AD_UUID128_COMPLETE;
+    }
+    return and17_ble_ad_structure(ad_type, &body);
+}
+// First 128-bit UUID from a UUID-list payload, back
+// in canonical byte order; "" when absent/malformed.
+fn and17_ble_ad_uuid128_first(payload: &String)
+        -> String {
+    if payload.len() < 16 || payload.len() % 16 != 0 {
+        return "";
+    }
+    var out = "";
+    var j = 15;
+    while j >= 0 {
+        out = out + and16_chr(payload.byte_at(j));
+        j = j - 1;
+    }
+    return out;
+}
+// TX power level structure: signed dBm in one byte.
+fn and17_ble_ad_tx_power(dbm: Int) -> String {
+    if dbm < 0 - 128 || dbm > 127 {
+        return "";
+    }
+    return and17_ble_ad_structure(
+        AND17_AD_TX_POWER, &and16_chr(dbm & 255));
+}
+fn and17_ble_ad_tx_power_value(payload: &String)
+        -> Int {
+    if payload.len() != 1 {
+        return 0 - 1000;
+    }
+    let b = payload.byte_at(0);
+    if b >= 128 {
+        return b - 256;
+    }
+    return b;
+}
+// Split decision for a set of AD structures (each
+// already encoded): 1 = all fit advertising,
+// 2 = overflow fits the scan response,
+// 0 = fits neither (refuse; do not truncate),
+// -1 = a structure is itself malformed/oversized.
+// Structures are never split across packets.
+fn and17_ble_split_decision(
+        structures: &List<String>) -> Int {
+    var adv = 0;
+    var scan = 0;
+    var i = 0;
+    while i < structures.len() {
+        let s = structures[i];
+        if s.len() == 0
+            || s.len() > AND17_BLE_LEGACY_MAX
+            || !and16_ble_ad_valid(&s) {
+            return 0 - 1;
+        }
+        if adv + s.len() <= AND17_BLE_LEGACY_MAX {
+            adv = adv + s.len();
+        } else if scan + s.len()
+                <= AND17_BLE_LEGACY_MAX {
+            scan = scan + s.len();
+        } else {
+            return 0;
+        }
+        i = i + 1;
+    }
+    if scan == 0 {
+        return 1;
+    }
+    return 2;
+}
+
+// ---------- closure18: BLE service data + scan
+// filter matching ----------
+// Android stays (2): real BluetoothGatt /
+// hot-reload socket adapters + device proof only.
+// Batch 16/17 encoded flags/UUIDs/name/manufacturer/
+// TX power and the split decision; service data
+// (AD 0x16, 16-bit UUID + payload -- what beacons
+// and COVID-era exposure keys ride on) and the
+// scan-filter match an adapter applies before
+// waking the app close here.
+
+const AND18_AD_SERVICE_DATA16: Int = 22;
+const AND18_AD_NAME_SHORTENED: Int = 8;
+const AND18_AD_NAME_COMPLETE: Int = 9;
+
+// Service-data structure: [len][0x16][uuid LE]
+// [payload]. "" when uuid invalid or the structure
+// alone exceeds the 31-byte legacy packet.
+fn and18_ble_ad_service_data16(uuid16: Int,
+        payload: &String) -> String {
+    if uuid16 < 0 || uuid16 > 65535
+        || payload.len() > 27 {
+        return "";
+    }
+    return and16_chr(3 + payload.len())
+        + and16_chr(AND18_AD_SERVICE_DATA16)
+        + and16_chr(uuid16 & 255)
+        + and16_chr((uuid16 >> 8) & 255)
+        + payload;
+}
+// UUID of a service-data payload (from
+// and16_ble_ad_find), -1 when too short.
+fn and18_ble_service_data_uuid(payload: &String)
+        -> Int {
+    if payload.len() < 2 {
+        return 0 - 1;
+    }
+    return payload.byte_at(0)
+        + payload.byte_at(1) * 256;
+}
+fn and18_ble_service_data_body(payload: &String)
+        -> String {
+    if payload.len() < 2 {
+        return "";
+    }
+    return payload.slice(2, payload.len());
+}
+// Scan-filter match over one advertisement (plus
+// scan response concatenated by the caller):
+// every set criterion must match. service_uuid16
+// -1 = any, company_id -1 = any, empty name_prefix
+// = any. Malformed AD never matches. A UUID matches
+// in the 16-bit list (0x02/0x03) or as service
+// data (0x16).
+fn and18_scan_match(ad: &String, service_uuid16: Int,
+        name_prefix: &String, company_id: Int)
+        -> Bool {
+    if !and16_ble_ad_valid(ad) {
+        return false;
+    }
+    if service_uuid16 >= 0 {
+        var found = false;
+        var t = 2;
+        while t <= 3 && !found {
+            let list = and16_ble_ad_find(ad, t);
+            var i = 0;
+            while i + 1 < list.len() {
+                if list.byte_at(i)
+                        + list.byte_at(i + 1) * 256
+                    == service_uuid16 {
+                    found = true;
+                }
+                i = i + 2;
+            }
+            t = t + 1;
+        }
+        if !found {
+            let sd = and16_ble_ad_find(
+                ad, AND18_AD_SERVICE_DATA16);
+            if and18_ble_service_data_uuid(&sd)
+                == service_uuid16 {
+                found = true;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    if name_prefix.len() > 0 {
+        var name = and16_ble_ad_find(
+            ad, AND18_AD_NAME_COMPLETE);
+        if name.len() == 0 {
+            name = and16_ble_ad_find(
+                ad, AND18_AD_NAME_SHORTENED);
+        }
+        if name.len() < name_prefix.len()
+            || &name.slice(0, name_prefix.len())
+                != name_prefix {
+            return false;
+        }
+    }
+    if company_id >= 0 {
+        let mfr = and16_ble_ad_find(
+            ad, AND17_AD_MANUFACTURER);
+        if and17_ble_ad_company_id(&mfr)
+            != company_id {
+            return false;
+        }
+    }
+    return true;
+}
