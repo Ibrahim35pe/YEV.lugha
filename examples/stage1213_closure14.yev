@@ -1,0 +1,116 @@
+// Outside-developer trial for closure batch 14
+// (stages 12-13): sign a small zone with DNSSEC
+// (KSK/ZSK, DS for the parent, NSEC chain), validate
+// one RRset with the existing validator, and shorten /
+// recover a Plus Code against a reference locality --
+// the way an app developer would call them.
+//
+// Build: yevc build examples/stage1213_closure14.yev \
+//          -o /tmp/stage1213_14
+import "../std/dns_signing14.yev";
+import "../std/maps_pluscode14.yev";
+
+fn seed_bytes(first: Int) -> String {
+    var out = "";
+    var i = 0;
+    while i < 32 {
+        out += byte_string((first + i) & 255);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn main() -> Int {
+    // 1. Keys from caller-supplied seeds (in a real app
+    // these come from the platform entropy source and
+    // are stored as secrets; the public view is safe to
+    // print).
+    let ksk = dns14_key_from_seed(&"example.com",
+        &seed_bytes(1), true, 3600);
+    let zsk = dns14_key_from_seed(&"example.com",
+        &seed_bytes(101), false, 3600);
+    println(dns14_key_public_view(&ksk));
+    println(dns14_key_public_view(&zsk));
+
+    // 2. A small zone: apex NS/MX, www, a delegation
+    // with glue, and a name under an empty non-terminal.
+    var zone = dns12_zone_new(&"example.com",
+        &"ns1.example.com", &"hostmaster.example.com",
+        2026122601, 3600);
+    dns12_zone_add(&mut zone, &dns_make_record(
+        &"example.com", DNS_TYPE_NS, 3600,
+        &dns_rdata_name(&"ns1.example.com")));
+    dns12_zone_add(&mut zone, &dns_make_record(
+        &"example.com", DNS_TYPE_MX, 3600,
+        &dns_rdata_mx(10, &"mail.example.com")));
+    dns12_zone_add(&mut zone, &dns_make_record(
+        &"www.example.com", DNS_TYPE_A, 300,
+        &dns_rdata_a(&"192.0.2.1")));
+    dns12_zone_add(&mut zone, &dns_make_record(
+        &"mail.example.com", DNS_TYPE_A, 300,
+        &dns_rdata_a(&"192.0.2.2")));
+    dns12_zone_add(&mut zone, &dns_make_record(
+        &"deep.sub.example.com", DNS_TYPE_TXT, 300,
+        &dns_rdata_txt(&["hello"])));
+    dns12_zone_add(&mut zone, &dns_make_record(
+        &"child.example.com", DNS_TYPE_NS, 3600,
+        &dns_rdata_name(&"ns1.child.example.com")));
+    dns12_zone_add(&mut zone, &dns_make_record(
+        &"ns1.child.example.com", DNS_TYPE_A, 3600,
+        &dns_rdata_a(&"192.0.2.53")));
+
+    // 3. Sign for two weeks from a fixed inception.
+    let inception = 1700000000;
+    let expiration = inception + 14 * 86400;
+    let signed = dns14_sign_zone(&zone, &ksk, &zsk,
+                                 inception, expiration);
+    println(signed.ok);
+    println(signed.records.len());
+    println(signed.nsec_count);
+    println(signed.rrsig_count);
+    println(signed.ds_records.len());
+
+    // 4. The DS the parent publishes, and a validator
+    // verdict on the www A RRset from the signed zone.
+    println(dns_hex(
+        &signed.ds_records[0].rdata_canonical));
+    var www: List<DnsRawRecord> = [];
+    var www_sigs: List<DnsRawRecord> = [];
+    var i = 0;
+    while i < signed.records.len() {
+        if &signed.records[i].name == &"www.example.com" {
+            if signed.records[i].rtype == DNS_TYPE_A {
+                www.push(dns_clone_raw_record(
+                    &signed.records[i]));
+            }
+            if signed.records[i].rtype == DNS_TYPE_RRSIG {
+                www_sigs.push(dns_clone_raw_record(
+                    &signed.records[i]));
+            }
+        }
+        i = i + 1;
+    }
+    let verdict = dns_validate_rrset(&www, &www_sigs,
+        &signed.dnskeys, inception + 3600);
+    println(verdict.outcome);
+    println(dns14_resign_due(expiration,
+                             expiration - 86400, 172800));
+
+    // 5. Plus Code: shorten Zurich's code against a
+    // nearby reference, then recover it from the short
+    // form with a slightly different reference.
+    let zurich = MapsPoint { lat: 47.365590,
+                             lon: 8.524997 };
+    let full = maps_plus_code_encode(&zurich, 10);
+    println(full);
+    let reference = MapsPoint { lat: 47.5, lon: 8.5 };
+    let short = maps14_plus_code_shorten(&full,
+                                         &reference);
+    println(short);
+    let other_reference = MapsPoint { lat: 47.4,
+                                      lon: 8.6 };
+    println(maps14_plus_code_recover_nearest(
+        &short, &other_reference));
+    println(maps14_plus_code_is_short(&short));
+    return 0;
+}

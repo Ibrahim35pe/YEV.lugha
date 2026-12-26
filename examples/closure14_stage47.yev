@@ -1,0 +1,114 @@
+// Closure batch 14 (stages 4-7) outside-developer trial:
+// contracts prover with abs/min/max, game CCD with a
+// caller-chosen (or removed) contact-event cap, MQTT
+// bridge per-side credentials/TLS configuration, and the
+// broker's multiple enhanced-authentication methods.
+// Live broker/bridge/TLS serving is exercised by
+// scripts/check_closure14_stage47.py against raw-socket
+// and OpenSSL peers instead of here.
+//   yevc build examples/closure14_stage47.yev -o /tmp/trial
+//   /tmp/trial
+import "../std/contracts.yev";
+import "../std/game.yev";
+import "../std/mqtt_broker.yev";
+
+fn scene() -> List<GameBody> {
+    var bodies: List<GameBody> = [];
+    var ball = game_body_new(0.0, 0.0, 0.5, 5.0, 1.0);
+    ball.vx = 100.0;
+    ball.restitution = 1.0;
+    ball.friction = 0.0;
+    bodies.push(ball);
+    var left = game_body_new(0.0 - 2.0, 0.0, 0.5, 5.0, 1.0);
+    left.immovable = true;
+    left.restitution = 1.0;
+    left.friction = 0.0;
+    bodies.push(left);
+    var right = game_body_new(2.0, 0.0, 0.5, 5.0, 1.0);
+    right.immovable = true;
+    right.restitution = 1.0;
+    right.friction = 0.0;
+    bodies.push(right);
+    return bodies;
+}
+
+fn main() -> Int {
+    // Stage 7: prove clauses mentioning abs/min/max.
+    let p1 = contract_prove_linear(
+        &["x >= 0 - 3", "x <= 3"], &"abs(x) <= 3");
+    println("abs_bound status=" + to_string(p1.status));
+    let p2 = contract_prove_linear(
+        &["x <= y"], &"min(x, y) == x");
+    println("min_eq status=" + to_string(p2.status));
+    let p3 = contract_prove_linear(
+        &[], &"abs(x - y) <= abs(x) + abs(y)");
+    println("triangle status=" + to_string(p3.status));
+    let p4 = contract_prove_linear(
+        &[], &"min(x, y) >= x");
+    println("min_wrong status=" + to_string(p4.status));
+
+    // Stage 4 game: many bounces in one step. The old
+    // entry point caps at 8 events and reports the
+    // fallback; max_events <= 0 removes the cap.
+    var capped_bodies = scene();
+    let capped = game_bodies_step_ccd_report(
+        &mut capped_bodies, 0.5, 0.0, 8);
+    println("ccd_capped events=" + to_string(capped.events)
+        + " capped=" + to_string(capped.capped));
+    var free_bodies = scene();
+    let free = game_bodies_step_ccd_report(
+        &mut free_bodies, 0.5, 0.0, 0);
+    println("ccd_free events=" + to_string(free.events)
+        + " capped=" + to_string(free.capped)
+        + " x_milli=" + to_string(
+            toInt(free_bodies[0].x * 1000.0))
+        + " vx=" + to_string(free_bodies[0].vx));
+
+    // Stage 4 MQTT bridge: different credentials per
+    // side, TLS only on the remote side.
+    var bridge = mqtt_bridge_config(&"demo",
+        &"127.0.0.1", 1883, &"broker.example", 8883);
+    bridge.rules.push(mqtt_bridge_rule(
+        MQTT_BRIDGE_BOTH, &"#", &"local", &"remote"));
+    bridge.username = "shared-user";
+    bridge.has_local_credentials = true;
+    bridge.local_username = "local-user";
+    bridge.has_remote_credentials = true;
+    bridge.remote_username = "remote-user";
+    bridge.remote_tls_ca_pem = "-----BEGIN CERTIFICATE-----";
+    println("bridge_validate=[" + mqtt_bridge_validate(
+        &bridge) + "] local_user="
+        + mqtt_bridge_side_username(
+            &bridge, MQTT_BRIDGE_OUT)
+        + " remote_user=" + mqtt_bridge_side_username(
+            &bridge, MQTT_BRIDGE_IN)
+        + " local_tls=" + to_string(mqtt_bridge_side_is_tls(
+            &bridge, MQTT_BRIDGE_OUT))
+        + " remote_tls=" + to_string(
+            mqtt_bridge_side_is_tls(
+                &bridge, MQTT_BRIDGE_IN)));
+    var half = mqtt_bridge_clone_config(&bridge);
+    half.local_tls_server_name = "localhost";
+    println("bridge_half_tls=" + mqtt_bridge_validate(
+        &half));
+
+    // Stage 4 broker: two configured methods plus the
+    // legacy single triple are all on offer.
+    var broker = mqtt_broker_config();
+    broker.auth_methods.push(mqtt_broker_auth_method(
+        &"method-a", &"challenge-a", &"answer-a"));
+    broker.auth_methods.push(mqtt_broker_auth_method(
+        &"method-b", &"challenge-b", &"answer-b"));
+    broker.auth_method = "method-c";
+    broker.auth_challenge = "challenge-c";
+    broker.auth_expected_data = "answer-c";
+    let offered = mqtt_broker_effective_auth_methods(
+        &broker);
+    println("auth_offered=" + to_string(offered.len())
+        + " first=" + offered[0].method
+        + " last=" + offered[2].method
+        + " index_b=" + to_string(
+            mqtt_broker_auth_method_index(
+                &broker, &"method-b")));
+    return 0;
+}

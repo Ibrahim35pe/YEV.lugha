@@ -38,6 +38,7 @@ pub fn format_program_with_source(prog: &Program, source: &str) -> String {
     let mut fmt = Formatter {
         comments: extract_comments(source),
         next_comment: 0,
+        source_lines: source.lines().map(|line| line.chars().collect()).collect(),
     };
     let mut out = String::new();
     let mut first = true;
@@ -540,6 +541,12 @@ impl CommentScanner {
 struct Formatter {
     comments: Vec<Comment>,
     next_comment: usize,
+    /// Source as char lines, so a pending comment can be
+    /// told apart as inside the closing bracket of a
+    /// parameter list (`f(a: Int /* c */)`) versus after
+    /// it (`f(a: Int) /* c */ -> Int`); the AST records no
+    /// closing-paren span (closure14 stage 9).
+    source_lines: Vec<Vec<char>>,
 }
 
 impl Formatter {
@@ -675,6 +682,113 @@ impl Formatter {
         }
     }
 
+    /// Code (whitespace and comments stripped) in the
+    /// source between the end of `comment` and `end_pos`,
+    /// or `None` when either position is outside the
+    /// recorded source.
+    fn code_between(&self, comment: &Comment, end_pos: (usize, usize)) -> Option<String> {
+        // End position (1-based line, col just past the
+        // comment text).
+        let (mut line, mut col) = if comment.end_line == comment.line {
+            (comment.line, comment.col + comment.text.chars().count())
+        } else {
+            let last = comment.text.rsplit('\n').next().unwrap_or("");
+            (comment.end_line, last.chars().count() + 1)
+        };
+        if end_pos.0 == 0 || (line, col) > end_pos {
+            return None;
+        }
+        let mut code = String::new();
+        while (line, col) < end_pos {
+            let chars = self.source_lines.get(line - 1)?;
+            if col > chars.len() {
+                // Past end of line: the newline itself.
+                line += 1;
+                col = 1;
+                continue;
+            }
+            let c = chars[col - 1];
+            let next = chars.get(col).copied();
+            if c == '/' && next == Some('/') {
+                col = chars.len() + 1;
+            } else if c == '/' && next == Some('*') {
+                col += 2;
+                loop {
+                    let chars = self.source_lines.get(line - 1)?;
+                    if col > chars.len() {
+                        line += 1;
+                        col = 1;
+                        if (line, col) >= end_pos {
+                            break;
+                        }
+                        continue;
+                    }
+                    if chars[col - 1] == '*' && chars.get(col) == Some(&'/') {
+                        col += 2;
+                        break;
+                    }
+                    col += 1;
+                }
+            } else {
+                if !c.is_whitespace() {
+                    code.push(c);
+                }
+                col += 1;
+            }
+        }
+        Some(code)
+    }
+
+    /// A comment after the last parameter, before the
+    /// closing bracket of the parameter list
+    /// (`fn f(a: Int /* c */) -> Int`, `|a /* c */| x`,
+    /// `fn(Int /* c */) -> Int`), stays inside the
+    /// brackets (closure14 stage 9; it used to relocate
+    /// before the return type). A comment after the
+    /// closing bracket is not claimed here and keeps its
+    /// place before the return type. Returns "" or a
+    /// leading-space fragment printed before the bracket;
+    /// a line comment continues on the next line.
+    fn take_param_close_comment(
+        &mut self,
+        end_pos: (usize, usize),
+        close: char,
+        indent: usize,
+    ) -> String {
+        let mut out = String::new();
+        while let Some(comment) = self.peek_comment() {
+            if (comment.line, comment.col) >= end_pos {
+                break;
+            }
+            let inside = match self.code_between(comment, end_pos) {
+                Some(code) => {
+                    code == close.to_string()
+                        || code == format!("{close}->")
+                        || code == format!("{close}async->")
+                        || code == format!("{close}{{")
+                        || code == format!("{close};")
+                }
+                None => false,
+            };
+            if !inside {
+                break;
+            }
+            let comment = comment.clone();
+            self.next_comment += 1;
+            if comment.text.starts_with("//") {
+                out.push(' ');
+                out.push_str(&comment.text);
+                out.push('\n');
+                out.push_str(&"    ".repeat(indent));
+            } else {
+                let pad = "    ".repeat(indent + 1);
+                out.push(' ');
+                out.push_str(&render_comment(&comment.text, &pad));
+            }
+        }
+        out
+    }
+
     /// Comma-joined sub-expressions, in source order (so
     /// intra-expression comments attach to the element that
     /// followed them).
@@ -752,8 +866,13 @@ impl Formatter {
                 for param in params {
                     parts.push(self.ty_c(param, indent));
                 }
+                let close = self.take_param_close_comment(
+                    (ty_span(ret).line, ty_span(ret).col),
+                    ')',
+                    indent,
+                );
                 let ret = self.ty_c(ret, indent);
-                format!("fn({}) -> {}", parts.join(", "), ret)
+                format!("fn({}{}) -> {}", parts.join(", "), close, ret)
             }
             TypeExpr::Ref(mutable, inner, _) => {
                 format!(
@@ -1289,7 +1408,12 @@ impl Formatter {
                         part.push_str(&format!("{n}: {}", t));
                         param_parts.push(part);
                     }
-                    let params = param_parts.join(", ");
+                    let close = self.take_param_close_comment(
+                        (ty_span(&m.ret).line, ty_span(&m.ret).col),
+                        ')',
+                        indent + 1,
+                    );
+                    let params = format!("{}{}", param_parts.join(", "), close);
                     let ret = self.ty_c(&m.ret, indent + 1);
                     let mut line = if m.async_postfix {
                         format!("{pad}    fn {}({params}) async -> {}", m.name, ret)
@@ -1796,7 +1920,11 @@ impl Formatter {
             }
             param_parts.push(param);
         }
-        let params = param_parts.join(", ");
+        // A comment after the last parameter, before `)`,
+        // stays inside the parameter list (closure14).
+        let close =
+            self.take_param_close_comment((ty_span(&f.ret).line, ty_span(&f.ret).col), ')', indent);
+        let params = format!("{}{}", param_parts.join(", "), close);
         // A comment before the return type stays in the
         // signature, before the type that followed it.
         let ret_prefix =
@@ -2469,7 +2597,12 @@ impl Formatter {
                     }
                     ps_parts.push(part);
                 }
-                let ps = ps_parts.join(", ");
+                let end_pos = match ret {
+                    Some(t) => (ty_span(t).line, ty_span(t).col),
+                    None => (body.span.line, body.span.col),
+                };
+                let close = self.take_param_close_comment(end_pos, '|', indent);
+                let ps = format!("{}{}", ps_parts.join(", "), close);
                 let r = match ret {
                     Some(t) => {
                         let t = self.ty_c(t, indent);
@@ -2717,6 +2850,30 @@ mod tests {
         assert!(once.contains("compute(10, 20 /* sum */)"), "{once}");
         assert!(once.contains("List</* elem */ Int>"), "{once}");
         assert!(once.contains("[1, 2 /* last */]"), "{once}");
+        assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
+    fn last_parameter_comments_stay_inside_parens() {
+        // Closure14 stage 9: a comment after the last
+        // parameter before `)` stays inside the parameter
+        // list (fn, empty params, line comment, lambda,
+        // fn type); a comment after `)` stays before the
+        // return type.
+        let src = "fn add(a: Int, b: Int /* last */) -> Int { return a + b; }\n\
+                   fn zero(/* none */) -> Int { return 0; }\n\
+                   fn inc(a: Int // plus\n) -> Int { return a + 1; }\n\
+                   fn after(a: Int) /* ret */ -> Int { return a; }\n\
+                   fn main() -> Int { let g: fn(Int /* arg */) -> Int = inc; \n\
+                   let f = |x: Int /* ex */| -> Int { return x + 1; }; \n\
+                   println(add(f(zero()), g(after(1)))); return 0; }\n";
+        let once = fmt(src);
+        assert!(once.contains("fn add(a: Int, b: Int /* last */)"), "{once}");
+        assert!(once.contains("fn zero( /* none */)"), "{once}");
+        assert!(once.contains("fn inc(a: Int // plus\n)"), "{once}");
+        assert!(once.contains("fn after(a: Int) -> /* ret */ Int"), "{once}");
+        assert!(once.contains("fn(Int /* arg */) -> Int"), "{once}");
+        assert!(once.contains("|x: Int /* ex */|"), "{once}");
         assert_eq!(fmt(&once), once);
     }
 

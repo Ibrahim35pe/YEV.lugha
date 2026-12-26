@@ -117,6 +117,21 @@ generic cells support swap/store.
   change that: a message that was enqueued may still run after
   the caller times out, and its reply goes to a capacity-1
   reply channel that nobody blocks on.
+- The std synchronizers are **phase-fair / FIFO** (closure
+  batch 14, `docs/closure14-fair2.md`): `RwLock` admits from
+  one FIFO queue — consecutive readers together, a writer
+  alone, a queued writer blocks later readers, and
+  `rwlock_try_read`/`rwlock_try_write` never barge — so
+  neither readers nor writers starve. `CountdownLatch` and
+  `Barrier` waiters block on per-waiter channels and are woken
+  directly (no polling). The bounded `Executor` takes jobs
+  from its queue in strict FIFO order (one worker: execution
+  order is submission order; several: jobs start in
+  submission order), blocked submitters queue FIFO, and
+  `executor_try_submit` never barges. Actor loops block in
+  `recv_cancellable` on the mailbox; scope and supervisor
+  waits block on their result/done channels instead of
+  polling.
 
 ## Cancellation and process exit
 

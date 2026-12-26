@@ -192,4 +192,12 @@ fn kv_add64(a: Int, b: Int) -> Int
 fn kv_mul64_low(a: Int, b: Int) -> Int
 fn kv_change_token(path: &String) -> Int
 fn kv_changed_since(path: &String, token: Int) -> Bool
+fn kv_compare_and_swap(path: &String, key: &String, expected: Option<String>, new_value: Option<String>) -> Bool
+fn kv_get_or_put(path: &String, key: &String, value: &String) -> String
 ```
+
+Closure14: atomic compare-and-swap
+(`kv_compare_and_swap`, `None` expected = absent,
+`None` new value = delete) and `kv_get_or_put`, read +
+comparison + write under the store lock; a contended
+lock fails fast.

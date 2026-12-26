@@ -1,0 +1,82 @@
+// Closure batch 14 example: fair RwLock + FIFO executor.
+//
+//   yevc run examples/closure14_fair2.yev
+//
+// A writer queued behind active readers is no longer starved
+// by later readers: readers arriving after the writer wait
+// behind it (phase-fair FIFO). Executor jobs run in exact
+// submission order on a single worker.
+import "../std/concurrent.yev";
+
+fn main() -> Int {
+    // Main holds a read lock. A writer queues, then three
+    // readers queue behind the writer. When main releases,
+    // the writer is admitted first -- the later readers do
+    // not barge past it.
+    let rw = rwlock_new();
+    let order: Channel<Int> = channel(16);
+    rwlock_read_acquire(rw);
+    spawn(|| -> Int {
+        rwlock_write_acquire(rw);
+        order.send(0);
+        sleep_ms(30);
+        rwlock_write_release(rw);
+        return 0;
+    });
+    sleep_ms(80);
+    var i: Int = 1;
+    while i <= 3 {
+        let id = i;
+        spawn(|| -> Int {
+            rwlock_read_acquire(rw);
+            order.send(id);
+            rwlock_read_release(rw);
+            return id;
+        });
+        sleep_ms(50);
+        i += 1;
+    }
+    println(rwlock_writers_waiting(rw));
+    println(rwlock_readers_waiting(rw));
+    rwlock_read_release(rw);
+    var first: Int = -1;
+    var j: Int = 0;
+    while j < 4 {
+        match order.recv() {
+            Some(x) => {
+                if j == 0 {
+                    first = x;
+                }
+            },
+            None => {},
+        };
+        j += 1;
+    }
+    print("writer admitted first: ");
+    println(first == 0);
+
+    // Executor: one worker, jobs submitted 1..5 run 1..5.
+    let ex = executor_new(1, 8);
+    let ran: Channel<Int> = channel(16);
+    var k: Int = 1;
+    while k <= 5 {
+        let id = k;
+        executor_submit(ex, || -> Int {
+            ran.send(id);
+            return id * 10;
+        });
+        k += 1;
+    }
+    print("executor order:");
+    var m: Int = 0;
+    while m < 5 {
+        match ran.recv() {
+            Some(x) => print(" " + to_string(x)),
+            None => print(" none"),
+        };
+        m += 1;
+    }
+    println("");
+    println(executor_join(ex));
+    return 0;
+}

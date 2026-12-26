@@ -807,15 +807,17 @@ def ml_checks(exe, tmp):
     check(ok == "true" and shape == [4, 2]
           and np.allclose(data, expected.flatten(), atol=2e-6),
           "ml: Resize axes subset", f"{ok} {err} {shape}")
-    # Cubic refused by name; RoiAlign still unsupported.
+    # Cubic landed in batch 14; antialias is the
+    # still-refused Resize form.
     m = model([node("Resize", ["X", "roi", "", "sizes"],
-                    ["Y"], [attr_string("mode", "cubic")])],
+                    ["Y"], [attr_string("mode", "cubic"),
+                            attr_int("antialias", 1)])],
               [roi, sizes])
     ok, err, detail, shape, data = onnx_result(
         run_onnx(exe, tmp, "resize_cubic", m,
                  [1, 1, 2, 2], list(x.flatten())))
     check(ok == "false" and err == 5 and detail == "Resize",
-          "ml: Resize cubic refused by name",
+          "ml: Resize antialias refused by name",
           f"{ok} {err} {detail}")
     # Pad reflect / edge vs NumPy.
     xp = np.arange(6.0).reshape(2, 3)

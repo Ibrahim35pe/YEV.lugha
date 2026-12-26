@@ -189,6 +189,12 @@ fn cloud_sigv4_authorization_headers(secret: &String, access_key: &String, regio
 fn cloud_sigv4_presigned_url(secret: &String, access_key: &String, region: &String, service: &String, method: &String, scheme: &String, host: &String, path: &String, query: &String, payload_hash: &String, amz_date: &String, date_stamp: &String, expires_s: Int, session_token: &String, headers: &List<CloudHeader>) -> String
 fn cloud_sigv4_presigned_url_simple(secret: &String, access_key: &String, region: &String, service: &String, method: &String, host: &String, path: &String, amz_date: &String, date_stamp: &String, expires_s: Int) -> String
 fn cloud_sigv4_presign_verify(secret: &String, access_key: &String, region: &String, service: &String, method: &String, host: &String, path: &String, url: &String, payload_hash: &String, now_epoch_s: Int, headers: &List<CloudHeader>) -> CloudPresignVerdict
+fn cloud_client_cert_problem(client: &CloudClient) -> String
+fn cloud_tls_config(client: &CloudClient) -> TlsClientConfig
+fn cloud_set_client_cert(client: &mut CloudClient, cert_pem: &String, key_pem: &String) -> Bool
+fn cloud_clear_client_cert(client: &mut CloudClient) -> Unit
+fn cloud_set_mtls(client: &mut CloudClient, ca_pem: &String, server_name: &String, cert_pem: &String, key_pem: &String) -> Bool
+fn cloud_client_from_url_mtls(url: &String, ca_pem: &String, cert_pem: &String, key_pem: &String) -> CloudClientResult
 ```
 
 Closure13: SigV4 presigned URLs
@@ -198,3 +204,10 @@ the body, optional session token and extra signed
 headers) with server-side verification
 (`cloud_sigv4_presign_verify`: credential scope, signed
 headers, host binding and expiry window).
+
+Closure14: mTLS client certificates
+(`cloud_set_mtls` / `cloud_set_client_cert` /
+`cloud_client_from_url_mtls`) on both the one-shot and
+pooled paths; an incomplete cert/key pair is refused by
+name at configuration and connect time, and changing
+identity drops any pooled connection.

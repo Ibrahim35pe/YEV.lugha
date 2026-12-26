@@ -1,0 +1,58 @@
+// Closure batch 14, stages 8-11: cloud mTLS identity
+// configuration, DNS DH shared-secret derivation, and
+// atomic kv compare-and-swap, imported together.
+import "../std/cloud.yev";
+import "../std/dns_closure11.yev";
+import "../std/kv.yev";
+
+fn bytes_of(values: &List<Int>) -> String {
+    var out = "";
+    var i = 0;
+    while i < values.len() {
+        out += byte_string(values[i]);
+        i = i + 1;
+    }
+    return out;
+}
+fn main() -> Int {
+    // Stage 8: an incomplete mTLS pair is refused; a
+    // complete pair configures (no network here).
+    var client = cloud_client_new(&"example.com", 443);
+    println("half_pair_refused=" + to_string(
+        !cloud_set_mtls(&mut client, &"CA", &"",
+            &"CERT", &"")));
+    println("mtls_configured=" + to_string(
+        cloud_set_mtls(&mut client, &"CA", &"",
+            &"CERT", &"KEY")));
+    // Stages 10-11: DH exchange over p=23, g=5; both
+    // sides derive the same secret (2).
+    let prime = bytes_of(&[23]);
+    let generator = bytes_of(&[5]);
+    let pub_a = dns11_dh_public_value(
+        &prime, &generator, &bytes_of(&[6]));
+    let pub_b = dns11_dh_public_value(
+        &prime, &generator, &bytes_of(&[15]));
+    let secret_a = dns11_dh_shared_secret(
+        &prime, &pub_b.secret, &bytes_of(&[6]));
+    let secret_b = dns11_dh_shared_secret(
+        &prime, &pub_a.secret, &bytes_of(&[15]));
+    println("dh_agree=" + to_string(
+        secret_a.ok && secret_b.ok
+            && &secret_a.secret == &secret_b.secret));
+    println("dh_secret=" + to_string(
+        secret_a.secret.byte_at(0)));
+    // Stage 10-11 kv: compare-and-swap under the lock.
+    let path = "/tmp/yev-closure14-example.kv";
+    kv_clear(&path);
+    println("cas_create=" + to_string(
+        kv_compare_and_swap(&path, &"counter",
+            Option::None, Option::Some("1"))));
+    println("cas_stale_refused=" + to_string(
+        !kv_compare_and_swap(&path, &"counter",
+            Option::Some("0"), Option::Some("2"))));
+    println("cas_update=" + to_string(
+        kv_compare_and_swap(&path, &"counter",
+            Option::Some("1"), Option::Some("2"))));
+    println("kv_value=" + kv_get(&path, &"counter"));
+    return 0;
+}
