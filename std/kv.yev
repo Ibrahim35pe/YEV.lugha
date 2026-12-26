@@ -3004,3 +3004,456 @@ fn kv_get_and_expire_at(path: &String, key: &String,
     kv_unlock(handle);
     return result;
 }
+
+// ---------- closure19: string operations ----------
+// Redis-parity string commands the unit did not have
+// (APPEND / STRLEN / GETRANGE / SETRANGE /
+// INCRBYFLOAT), all expiry-aware at the caller's
+// now_ms under the store lock as one crash-atomic
+// rewrite: a live key keeps its TTL, an expired key
+// is absent (its TTL never survives into the new
+// value). Byte offsets/lengths, as in Redis.
+// TTL-reserved keys and contended locks fail
+// (-1 / "" / None) with the store unchanged.
+fn kv19_next_with(entries: &List<KvPair>, key: &String,
+                  value: &String, now_ms: Int)
+        -> List<KvPair> {
+    var expiry: Option<String> = Option::None;
+    if kv18_live(entries, key, now_ms) {
+        match kv18_entry_value(entries, &kv_ttl_key(key)) {
+            Some(found) => {
+                expiry = Option::Some(
+                    found.slice(0, found.len()));
+            },
+            None => { expiry = Option::None; }
+        };
+    }
+    var next = kv18_without(entries, key);
+    kv_set_entry(&mut next, key, value);
+    match expiry {
+        Some(text) => {
+            kv_set_entry(&mut next, &kv_ttl_key(key),
+                &text);
+        },
+        None => { expiry = Option::None; }
+    };
+    return next;
+}
+// APPEND: appends to the live value (creating the
+// key when absent/expired); returns the new byte
+// length, -1 on failure.
+fn kv_append_at(path: &String, key: &String,
+                suffix: &String, now_ms: Int) -> Int {
+    if kv_is_ttl_key(key) {
+        return 0 - 1;
+    }
+    let handle = kv_lock(path);
+    if handle < 0 {
+        return 0 - 1;
+    }
+    var result = 0 - 1;
+    let entries = kv_entries_raw(path);
+    var value = "";
+    if kv18_live(&entries, key, now_ms) {
+        match kv18_entry_value(&entries, key) {
+            Some(found) => {
+                value = found.slice(0, found.len());
+            },
+            None => { value = ""; }
+        };
+    }
+    value += suffix;
+    let next = kv19_next_with(&entries, key, &value,
+        now_ms);
+    if kv_rewrite_unlocked(path, &next) {
+        result = value.len();
+    }
+    kv_unlock(handle);
+    return result;
+}
+// STRLEN: byte length of the live value, 0 when
+// absent/expired.
+fn kv_strlen_at(path: &String, key: &String,
+                now_ms: Int) -> Int {
+    if kv_is_ttl_key(key) {
+        return 0;
+    }
+    let entries = kv_entries_raw(path);
+    if !kv18_live(&entries, key, now_ms) {
+        return 0;
+    }
+    match kv18_entry_value(&entries, key) {
+        Some(found) => {
+            return found.len();
+        },
+        None => {
+            return 0;
+        }
+    };
+}
+// GETRANGE: inclusive byte range; negative indices
+// count from the end (-1 is the last byte), both
+// ends clamp, an empty/inverted range and an
+// absent/expired key give "".
+fn kv_get_range_at(path: &String, key: &String,
+                   start: Int, end: Int,
+                   now_ms: Int) -> String {
+    if kv_is_ttl_key(key) {
+        return "";
+    }
+    let entries = kv_entries_raw(path);
+    if !kv18_live(&entries, key, now_ms) {
+        return "";
+    }
+    var value = "";
+    match kv18_entry_value(&entries, key) {
+        Some(found) => {
+            value = found.slice(0, found.len());
+        },
+        None => { value = ""; }
+    };
+    let len = value.len();
+    var lo = start;
+    var hi = end;
+    if lo < 0 { lo = len + lo; }
+    if hi < 0 { hi = len + hi; }
+    if lo < 0 { lo = 0; }
+    if hi >= len { hi = len - 1; }
+    if lo > hi || lo >= len || hi < 0 {
+        return "";
+    }
+    return value.slice(lo, hi + 1);
+}
+// SETRANGE: overwrite from byte offset, padding
+// with zero bytes past the current end (creating
+// the key when absent/expired); returns the new
+// byte length. A negative offset, a result over
+// 16 MiB, or a failure returns -1 unchanged. An
+// empty value is a no-op returning the current
+// length (0 when absent; nothing is created).
+fn kv_set_range_at(path: &String, key: &String,
+                   offset: Int, value: &String,
+                   now_ms: Int) -> Int {
+    if kv_is_ttl_key(key) || offset < 0
+        || offset + value.len() > 16777216 {
+        return 0 - 1;
+    }
+    let handle = kv_lock(path);
+    if handle < 0 {
+        return 0 - 1;
+    }
+    var result = 0 - 1;
+    let entries = kv_entries_raw(path);
+    var current = "";
+    if kv18_live(&entries, key, now_ms) {
+        match kv18_entry_value(&entries, key) {
+            Some(found) => {
+                current = found.slice(0, found.len());
+            },
+            None => { current = ""; }
+        };
+    }
+    if value.len() == 0 {
+        result = current.len();
+    } else {
+        var next_value = "";
+        if offset <= current.len() {
+            next_value = current.slice(0, offset);
+        } else {
+            next_value = current.slice(
+                0, current.len());
+            var pad = offset - current.len();
+            while pad > 0 {
+                next_value += &"\0";
+                pad = pad - 1;
+            }
+        }
+        next_value += value;
+        if offset + value.len() < current.len() {
+            next_value += &current.slice(
+                offset + value.len(), current.len());
+        }
+        let next = kv19_next_with(&entries, key,
+            &next_value, now_ms);
+        if kv_rewrite_unlocked(path, &next) {
+            result = next_value.len();
+        }
+    }
+    kv_unlock(handle);
+    return result;
+}
+// INCRBYFLOAT: add delta to the live value parsed
+// as a float (absent/expired counts as 0), store
+// the exact round-trip form, return the new value.
+// A non-numeric stored value, a non-finite delta
+// or a non-finite result returns None with the
+// store unchanged (Redis refuses those too).
+fn kv_incr_by_float_at(path: &String, key: &String,
+                       delta: Float, now_ms: Int)
+        -> Option<Float> {
+    if kv_is_ttl_key(key) || delta - delta != 0.0 {
+        return Option::None;
+    }
+    let handle = kv_lock(path);
+    if handle < 0 {
+        return Option::None;
+    }
+    var result: Option<Float> = Option::None;
+    let entries = kv_entries_raw(path);
+    var current = 0.0;
+    var usable = true;
+    if kv18_live(&entries, key, now_ms) {
+        match kv18_entry_value(&entries, key) {
+            Some(found) => {
+                match parse_float(&found) {
+                    Some(parsed) => {
+                        current = parsed;
+                    },
+                    None => { usable = false; }
+                };
+            },
+            None => { usable = false; }
+        };
+    }
+    if usable && current - current == 0.0 {
+        let updated = current + delta;
+        if updated - updated == 0.0 {
+            let text = float_to_string_exact(updated);
+            let next = kv19_next_with(&entries, key,
+                &text, now_ms);
+            if kv_rewrite_unlocked(path, &next) {
+                result = Option::Some(updated);
+            }
+        }
+    }
+    kv_unlock(handle);
+    return result;
+}
+
+// ---------- closure20: GETDEL / SET options / MSETNX ----------
+// The remaining Redis string commands, same contract as
+// closure19: expiry-aware at the caller's now_ms, one
+// locked crash-atomic rewrite, TTL-reserved keys and
+// contended locks fail with the store unchanged. An
+// expired key is absent everywhere below.
+
+// GETDEL: return the live value and delete the key
+// (and its TTL) in one locked step. None when absent
+// or expired (an expired key's stale entry and TTL
+// are purged by the same rewrite, so a later read
+// cannot resurrect it).
+fn kv_get_del_at(path: &String, key: &String,
+                 now_ms: Int) -> Option<String> {
+    if kv_is_ttl_key(key) {
+        return Option::None;
+    }
+    let handle = kv_lock(path);
+    if handle < 0 {
+        return Option::None;
+    }
+    var result: Option<String> = Option::None;
+    let entries = kv_entries_raw(path);
+    if kv18_live(&entries, key, now_ms) {
+        match kv18_entry_value(&entries, key) {
+            Some(found) => {
+                result = Option::Some(
+                    found.slice(0, found.len()));
+            },
+            None => { result = Option::None; }
+        };
+    }
+    let next = kv18_without(&entries, key);
+    if !kv_rewrite_unlocked(path, &next) {
+        result = Option::None;
+    }
+    kv_unlock(handle);
+    return result;
+}
+
+// SET with Redis options. condition is "" (always),
+// "nx" (only when absent/expired) or "xx" (only when
+// live); ttl_ms > 0 sets expiry now_ms + ttl_ms,
+// ttl_ms == 0 clears any TTL (Redis SET without
+// KEEPTTL), ttl_ms < 0 is refused. keep_ttl retains
+// a live key's TTL instead and conflicts with
+// ttl_ms > 0 (refused, as Redis refuses KEEPTTL with
+// EX/PX). get_old asks for the previous live value.
+// applied=false means the condition refused the write
+// (store unchanged, old still reports the live value
+// when get_old); ok=false means the call itself was
+// refused (bad condition/ttl/conflict, reserved key,
+// contended lock, write failure).
+struct KvSetResult {
+    ok: Bool,
+    applied: Bool,
+    old: Option<String>
+}
+fn kv_set_refused() -> KvSetResult {
+    return KvSetResult {
+        ok: false, applied: false,
+        old: Option::None
+    };
+}
+fn kv_copy_opt(value: &Option<String>)
+        -> Option<String> {
+    match value {
+        Some(found) => {
+            return Option::Some(
+                found.slice(0, found.len()));
+        },
+        None => { return Option::None; }
+    };
+}
+fn kv_set_options_at(path: &String, key: &String,
+                     value: &String,
+                     condition: &String,
+                     ttl_ms: Int, keep_ttl: Bool,
+                     get_old: Bool, now_ms: Int)
+        -> KvSetResult {
+    if kv_is_ttl_key(key) || ttl_ms < 0
+        || (keep_ttl && ttl_ms > 0)
+        || !(condition == &"" || condition == &"nx"
+            || condition == &"xx") {
+        return kv_set_refused();
+    }
+    let handle = kv_lock(path);
+    if handle < 0 {
+        return kv_set_refused();
+    }
+    let entries = kv_entries_raw(path);
+    let live = kv18_live(&entries, key, now_ms);
+    var old: Option<String> = Option::None;
+    if get_old && live {
+        match kv18_entry_value(&entries, key) {
+            Some(found) => {
+                old = Option::Some(
+                    found.slice(0, found.len()));
+            },
+            None => { old = Option::None; }
+        };
+    }
+    var applies = true;
+    if condition == &"nx" && live {
+        applies = false;
+    }
+    if condition == &"xx" && !live {
+        applies = false;
+    }
+    if !applies {
+        kv_unlock(handle);
+        return KvSetResult {
+            ok: true, applied: false,
+            old: kv_copy_opt(&old)
+        };
+    }
+    var next: List<KvPair> = [];
+    if keep_ttl {
+        // kv19_next_with keeps a live key's TTL and
+        // drops an expired key's.
+        next = kv19_next_with(&entries, key, value,
+            now_ms);
+    } else {
+        next = kv18_without(&entries, key);
+        kv_set_entry(&mut next, key, value);
+        if ttl_ms > 0 {
+            kv_set_entry(&mut next,
+                &kv_ttl_key(key),
+                &to_string(kv_cache_expiry(
+                    ttl_ms, now_ms)));
+        }
+    }
+    let wrote = kv_rewrite_unlocked(path, &next);
+    kv_unlock(handle);
+    if !wrote {
+        return kv_set_refused();
+    }
+    return KvSetResult {
+        ok: true, applied: true, old: old
+    };
+}
+
+// MSETNX: set every pair only when none of the keys
+// is live (Redis MSETNX is all-or-none). Duplicate
+// keys in the batch, a TTL-reserved key, a contended
+// lock or any live key refuses the whole batch with
+// the store unchanged. An empty batch applies
+// trivially. Applied pairs clear any stale TTL of an
+// expired key they replace.
+fn kv_mset_nx_at(path: &String,
+                 pairs: &List<KvPair>,
+                 now_ms: Int) -> Bool {
+    var i = 0;
+    while i < pairs.len() {
+        if kv_is_ttl_key(&pairs[i].key) {
+            return false;
+        }
+        var j = i + 1;
+        while j < pairs.len() {
+            if pairs[j].key == pairs[i].key {
+                return false;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    if pairs.len() == 0 {
+        return true;
+    }
+    let handle = kv_lock(path);
+    if handle < 0 {
+        return false;
+    }
+    var entries = kv_entries_raw(path);
+    i = 0;
+    var blocked = false;
+    while i < pairs.len() {
+        if kv18_live(&entries, &pairs[i].key,
+                     now_ms) {
+            blocked = true;
+        }
+        i = i + 1;
+    }
+    var done = false;
+    if !blocked {
+        i = 0;
+        while i < pairs.len() {
+            entries = kv18_without(&entries,
+                &pairs[i].key);
+            kv_set_entry(&mut entries,
+                &pairs[i].key, &pairs[i].value);
+            i = i + 1;
+        }
+        done = kv_rewrite_unlocked(path, &entries);
+    }
+    kv_unlock(handle);
+    return done;
+}
+
+// MGET: live values for keys in order, None where
+// absent/expired/reserved. One raw read, so the
+// whole batch observes one store snapshot.
+fn kv_mget_at(path: &String, keys: &List<String>,
+              now_ms: Int) -> List<Option<String>> {
+    let entries = kv_entries_raw(path);
+    var out: List<Option<String>> = [];
+    var i = 0;
+    while i < keys.len() {
+        var value: Option<String> = Option::None;
+        if !kv_is_ttl_key(&keys[i])
+            && kv18_live(&entries, &keys[i],
+                         now_ms) {
+            match kv18_entry_value(&entries,
+                                   &keys[i]) {
+                Some(found) => {
+                    value = Option::Some(
+                        found.slice(0,
+                            found.len()));
+                },
+                None => { value = Option::None; }
+            };
+        }
+        out.push(value);
+        i = i + 1;
+    }
+    return out;
+}

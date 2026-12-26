@@ -665,10 +665,15 @@ fn g3_shade_color(color: Int, normal: &Vec3,
         toFloat(gfx_blue_of(color)) * intensity);
     return gfx_rgb(r, g, b);
 }
-// Render a mesh onto the canvas. Triangles with any vertex behind
-// the camera are skipped whole (no near-plane clipping -- keep
-// geometry in front of the near plane). Returns how many
-// triangles were drawn. The canvas is NOT cleared first.
+// Render a mesh onto the canvas (painter's algorithm,
+// far triangles first). Closure batch 19: triangles
+// crossing the near or far plane are clipped in view
+// space (Sutherland-Hodgman, the same clip the depth
+// and textured renderers use) and the visible polygon
+// fan is drawn, instead of the whole triangle being
+// skipped; a wireframe draws the clipped polygon
+// outline. Returns how many source triangles had a
+// visible part. The canvas is NOT cleared first.
 fn g3_render(canvas: &mut GfxCanvas, mesh: &G3Mesh,
              camera: &G3Camera, light_dir: &Vec3,
              wireframe: Bool) -> Int {
@@ -678,39 +683,107 @@ fn g3_render(canvas: &mut GfxCanvas, mesh: &G3Mesh,
     }
     let w = canvas.width();
     let h = canvas.height();
-    // Project every vertex once.
-    var screen_x: List<Int> = [];
-    var screen_y: List<Int> = [];
-    var depth: List<Int> = [];
-    var in_front: List<Bool> = [];
-    var i = 0;
-    while i < mesh.vertices.len() {
-        let p = g3_project(camera, w, h, &mesh.vertices[i]);
-        screen_x.push(p.x);
-        screen_y.push(p.y);
-        depth.push(p.depth_milli);
-        in_front.push(p.visible);
-        i = i + 1;
+    var near = camera.near;
+    if near != near || near <= 0.0 {
+        near = 0.1;
     }
-    // Collect drawable triangles with average depth, far first.
+    var far = camera.far;
+    if far != far || far <= near {
+        far = near + 1.0;
+    }
+    let view = g3_mat_look_at(&camera.eye, &camera.target,
+                              &camera.up);
+    let aspect = toFloat(w) / toFloat(h);
+    let proj = g3_mat_perspective(camera.fov_y_deg,
+                                  aspect, near, far);
+    // Clip and project every triangle once, keeping the
+    // clipped polygon's screen points per source
+    // triangle (flattened, with start/count) and its
+    // average depth for the painter sort.
     var order: List<Int> = [];
     var avg_depth: List<Int> = [];
+    var poly_start: List<Int> = [];
+    var poly_count: List<Int> = [];
+    var screen_x: List<Int> = [];
+    var screen_y: List<Int> = [];
     var t = 0;
     while t < mesh.colors.len() {
-        let a = mesh.indices[t * 3];
-        let b = mesh.indices[t * 3 + 1];
-        let c = mesh.indices[t * 3 + 2];
-        if in_front[a] && in_front[b] && in_front[c] {
-            let area2 = (screen_x[b] - screen_x[a])
-                * (screen_y[c] - screen_y[a])
-                - (screen_y[b] - screen_y[a])
-                * (screen_x[c] - screen_x[a]);
-            // Screen y grows down, so a front face (CCW in world
-            // viewed from outside) has negative signed area here.
-            if wireframe || area2 < 0 {
-                order.push(t);
-                avg_depth.push(
-                    (depth[a] + depth[b] + depth[c]) / 3);
+        var poly: List<Vec3> = [];
+        var k = 0;
+        while k < 3 {
+            let world = &mesh.vertices[
+                mesh.indices[t * 3 + k]];
+            poly.push(g3_mat_transform_point(
+                &view, world));
+            k = k + 1;
+        }
+        poly = g3_clip_polygon(&poly, 0, near, far);
+        poly = g3_clip_polygon(&poly, 1, near, far);
+        poly_start.push(screen_x.len());
+        poly_count.push(0);
+        if poly.len() >= 3 {
+            var xs: List<Int> = [];
+            var ys: List<Int> = [];
+            var depth_sum = 0;
+            var ok = true;
+            k = 0;
+            while k < poly.len() {
+                let p = &poly[k];
+                let clip_x = proj.m00 * p.x
+                    + proj.m01 * p.y + proj.m02 * p.z
+                    + proj.m03;
+                let clip_y = proj.m10 * p.x
+                    + proj.m11 * p.y + proj.m12 * p.z
+                    + proj.m13;
+                let clip_z = proj.m20 * p.x
+                    + proj.m21 * p.y + proj.m22 * p.z
+                    + proj.m23;
+                let clip_w = proj.m30 * p.x
+                    + proj.m31 * p.y + proj.m32 * p.z
+                    + proj.m33;
+                if clip_w <= 0.0 {
+                    ok = false;
+                } else {
+                    let ndc_x = clip_x / clip_w;
+                    let ndc_y = clip_y / clip_w;
+                    let ndc_z = clip_z / clip_w;
+                    xs.push(g3_round_to_int(
+                        (ndc_x + 1.0) / 2.0
+                            * toFloat(w - 1)));
+                    ys.push(g3_round_to_int(
+                        (1.0 - ndc_y) / 2.0
+                            * toFloat(h - 1)));
+                    depth_sum = depth_sum
+                        + g3_round_to_int(
+                            ndc_z * 1000.0);
+                }
+                k = k + 1;
+            }
+            if ok {
+                // Signed area of the clipped polygon:
+                // screen y grows down, so a front face
+                // (CCW in world viewed from outside) has
+                // negative signed area here.
+                var area2 = 0;
+                k = 0;
+                while k < xs.len() {
+                    let next = (k + 1) % xs.len();
+                    area2 = area2 + xs[k] * ys[next]
+                        - xs[next] * ys[k];
+                    k = k + 1;
+                }
+                if wireframe || area2 < 0 {
+                    poly_count[t] = xs.len();
+                    k = 0;
+                    while k < xs.len() {
+                        screen_x.push(xs[k]);
+                        screen_y.push(ys[k]);
+                        k = k + 1;
+                    }
+                    order.push(t);
+                    avg_depth.push(
+                        depth_sum / xs.len());
+                }
             }
         }
         t = t + 1;
@@ -734,22 +807,34 @@ fn g3_render(canvas: &mut GfxCanvas, mesh: &G3Mesh,
     var o = 0;
     while o < order.len() {
         let tri = order[o];
-        let a = mesh.indices[tri * 3];
-        let b = mesh.indices[tri * 3 + 1];
-        let c = mesh.indices[tri * 3 + 2];
+        let start = poly_start[tri];
+        let count = poly_count[tri];
         if wireframe {
             let color = mesh.colors[tri];
-            canvas.draw_triangle(screen_x[a], screen_y[a],
-                                 screen_x[b], screen_y[b],
-                                 screen_x[c], screen_y[c], color);
+            var k = 0;
+            while k < count {
+                let next = (k + 1) % count;
+                canvas.draw_line(
+                    screen_x[start + k],
+                    screen_y[start + k],
+                    screen_x[start + next],
+                    screen_y[start + next], color, 1);
+                k = k + 1;
+            }
         } else {
             let normal = g3_mesh_face_normal(mesh, tri);
             let shaded = g3_shade_color(mesh.colors[tri],
                                         &normal, light_dir);
-            canvas.fill_triangle(screen_x[a], screen_y[a],
-                                 screen_x[b], screen_y[b],
-                                 screen_x[c], screen_y[c],
-                                 shaded);
+            var fan = 1;
+            while fan + 1 < count {
+                canvas.fill_triangle(
+                    screen_x[start], screen_y[start],
+                    screen_x[start + fan],
+                    screen_y[start + fan],
+                    screen_x[start + fan + 1],
+                    screen_y[start + fan + 1], shaded);
+                fan = fan + 1;
+            }
         }
         drawn = drawn + 1;
         o = o + 1;
@@ -957,8 +1042,9 @@ fn g3_ray_pick(mesh: &G3Mesh, origin: &Vec3,
 // mesh geometry queries, frustum culling, ray queries beyond
 // triangle picking, and a z-buffer renderer with near/far
 // plane clipping (the painter renderer above cannot resolve
-// intersecting triangles and drops triangles crossing the near
-// plane whole). Criteria: docs/WAVE7_ENGINES.md.
+// intersecting triangles; since closure batch 19 it clips
+// triangles crossing the near/far planes too). Criteria:
+// docs/WAVE7_ENGINES.md.
 // ============================================================
 
 // ---- inverse trig (atan2-based; no libm in pure YEV) ----
@@ -2130,8 +2216,7 @@ fn g3_barycentric(p: &Vec3, a: &Vec3, b: &Vec3,
 }
 
 // ---- z-buffer renderer with near/far clipping ----
-// Unlike g3_render (painter's algorithm, whole-triangle drop
-// when a vertex is behind the camera), this rasterises per
+// Unlike g3_render (painter's algorithm), this rasterises per
 // pixel with a depth buffer, so intersecting triangles resolve
 // correctly, and clips polygons against the near and far
 // planes in view space, so geometry crossing the near plane
@@ -2192,94 +2277,14 @@ fn g3_clip_polygon(poly: &List<Vec3>, plane_id: Int,
 fn g3_render_depth(canvas: &mut GfxCanvas, mesh: &G3Mesh,
                    camera: &G3Camera, light_dir: &Vec3,
                    cull_backfaces: Bool) -> Int {
-    if canvas.is_empty() || mesh.colors.len() == 0
-        || !g3_mesh_valid(mesh) {
+    if canvas.is_empty() {
         return 0;
     }
-    let w = canvas.width();
-    let h = canvas.height();
-    var near = camera.near;
-    if near != near || near <= 0.0 {
-        near = 0.1;
-    }
-    var far = camera.far;
-    if far != far || far <= near {
-        far = near + 1.0;
-    }
-    let view = g3_mat_look_at(&camera.eye, &camera.target,
-                              &camera.up);
-    let aspect = toFloat(w) / toFloat(h);
-    let proj = g3_mat_perspective(camera.fov_y_deg, aspect,
-                                  near, far);
-    // Depth buffer: micro-units of (ndc_z + 1) / 2, smaller is
-    // nearer; 2000000 is beyond far.
-    var depth_buf: List<Int> = [];
-    var i = 0;
-    while i < w * h {
-        depth_buf.push(2000000);
-        i = i + 1;
-    }
-    var drawn = 0;
-    var t = 0;
-    while t < mesh.colors.len() {
-        var poly: List<Vec3> = [];
-        var k = 0;
-        while k < 3 {
-            let world = &mesh.vertices[mesh.indices[t * 3 + k]];
-            poly.push(g3_mat_transform_point(&view, world));
-            k = k + 1;
-        }
-        poly = g3_clip_polygon(&poly, 0, near, far);
-        poly = g3_clip_polygon(&poly, 1, near, far);
-        if poly.len() >= 3 {
-            // Project the clipped polygon.
-            var screen: List<G3ScreenVert> = [];
-            var ok = true;
-            k = 0;
-            while k < poly.len() {
-                let p = &poly[k];
-                let clip_x = proj.m00 * p.x + proj.m01 * p.y
-                    + proj.m02 * p.z + proj.m03;
-                let clip_y = proj.m10 * p.x + proj.m11 * p.y
-                    + proj.m12 * p.z + proj.m13;
-                let clip_z = proj.m20 * p.x + proj.m21 * p.y
-                    + proj.m22 * p.z + proj.m23;
-                let clip_w = proj.m30 * p.x + proj.m31 * p.y
-                    + proj.m32 * p.z + proj.m33;
-                if clip_w <= 0.0 {
-                    ok = false;
-                } else {
-                    let ndc_x = clip_x / clip_w;
-                    let ndc_y = clip_y / clip_w;
-                    screen.push(G3ScreenVert {
-                        x: (ndc_x + 1.0) / 2.0
-                            * toFloat(w - 1),
-                        y: (1.0 - ndc_y) / 2.0
-                            * toFloat(h - 1),
-                        z: clip_z / clip_w,
-                        inv_w: 1.0 / clip_w
-                    });
-                }
-                k = k + 1;
-            }
-            if ok {
-                let normal = g3_mesh_face_normal(mesh, t);
-                let shaded = g3_shade_color(mesh.colors[t],
-                                            &normal, light_dir);
-                var fan = 1;
-                while fan + 1 < screen.len() {
-                    drawn = drawn + g3_rasterize_triangle(
-                        canvas, &mut depth_buf, w, h,
-                        &screen[0], &screen[fan],
-                        &screen[fan + 1], shaded,
-                        cull_backfaces);
-                    fan = fan + 1;
-                }
-            }
-        }
-        t = t + 1;
-    }
-    return drawn;
+    var depth_buf = g3_depth_buffer_new(
+        canvas.width(), canvas.height());
+    return g3_render_depth_into(
+        canvas, &mut depth_buf, mesh, camera, light_dir,
+        cull_backfaces);
 }
 // Rasterise one screen triangle; returns 1 when it was not
 // culled/degenerate, else 0.
@@ -2289,68 +2294,9 @@ fn g3_rasterize_triangle(canvas: &mut GfxCanvas,
                          a: &G3ScreenVert, b: &G3ScreenVert,
                          c: &G3ScreenVert, color: Int,
                          cull_backfaces: Bool) -> Int {
-    let area2 = (b.x - a.x) * (c.y - a.y)
-        - (b.y - a.y) * (c.x - a.x);
-    if area2 == 0.0 {
-        return 0;
-    }
-    // Screen y grows down: a front face has negative signed area.
-    if cull_backfaces && area2 > 0.0 {
-        return 0;
-    }
-    var min_x = a.x;
-    if b.x < min_x { min_x = b.x; }
-    if c.x < min_x { min_x = c.x; }
-    var max_x = a.x;
-    if b.x > max_x { max_x = b.x; }
-    if c.x > max_x { max_x = c.x; }
-    var min_y = a.y;
-    if b.y < min_y { min_y = b.y; }
-    if c.y < min_y { min_y = c.y; }
-    var max_y = a.y;
-    if b.y > max_y { max_y = b.y; }
-    if c.y > max_y { max_y = c.y; }
-    var x0 = g3_floor_int(min_x);
-    var x1 = g3_floor_int(max_x);
-    var y0 = g3_floor_int(min_y);
-    var y1 = g3_floor_int(max_y);
-    if x0 < 0 { x0 = 0; }
-    if y0 < 0 { y0 = 0; }
-    if x1 > w - 1 { x1 = w - 1; }
-    if y1 > h - 1 { y1 = h - 1; }
-    var py = y0;
-    while py <= y1 {
-        var px = x0;
-        while px <= x1 {
-            let fx = toFloat(px) + 0.5;
-            let fy = toFloat(py) + 0.5;
-            let l0 = ((b.x - fx) * (c.y - fy)
-                - (b.y - fy) * (c.x - fx)) / area2;
-            let l1 = ((c.x - fx) * (a.y - fy)
-                - (c.y - fy) * (a.x - fx)) / area2;
-            let l2 = 1.0 - l0 - l1;
-            if l0 >= 0.0 && l1 >= 0.0 && l2 >= 0.0 {
-                // Perspective-correct depth interpolation.
-                let denom = l0 * a.inv_w + l1 * b.inv_w
-                    + l2 * c.inv_w;
-                if denom != 0.0 {
-                    let z = (l0 * a.z * a.inv_w
-                        + l1 * b.z * b.inv_w
-                        + l2 * c.z * c.inv_w) / denom;
-                    let depth_micro = g3_round_to_int(
-                        (z + 1.0) * 500000.0);
-                    let at = py * w + px;
-                    if depth_micro < depth_buf[at] {
-                        depth_buf[at] = depth_micro;
-                        canvas.set_pixel(px, py, color);
-                    }
-                }
-            }
-            px = px + 1;
-        }
-        py = py + 1;
-    }
-    return 1;
+    return g3_rasterize_triangle_alpha(
+        canvas, depth_buf, w, h, a, b, c, color,
+        cull_backfaces, 255, true);
 }
 
 // --- Material / Scene (catalog types, spec 20.13) ---
@@ -3274,6 +3220,488 @@ fn g3_scene_render_aa(canvas: &mut GfxCanvas, scene: &G3Scene, wireframe: Bool) 
                 dy = dy + 1;
             }
             canvas.pixels[y * canvas.w + x] = gfx_rgb((channels[0] + 2) / 4, (channels[1] + 2) / 4, (channels[2] + 2) / 4);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return drawn;
+}
+
+// ---- closure batch 20 (stage 7): shared-depth scene /
+// graph rendering with material opacity ----
+//
+// Named limits closed here: g3_scene_render drew meshes
+// in insertion order with the painter renderer
+// (cross-mesh occlusion by draw order), g3_graph_render
+// gave every node a fresh depth buffer (same problem
+// across nodes), and G3Material.opacity / roughness /
+// metalness were not consumed by any scene renderer
+// (Blinn-Phong existed as a standalone shade function).
+// The depth renderers below share ONE depth buffer
+// across every mesh in the scene/graph, draw opaque
+// meshes first (depth resolves occlusion regardless of
+// insertion order), then transparent meshes
+// back-to-front by centroid distance with per-triangle
+// back-to-front sorting inside each transparent mesh,
+// alpha blending, and depth test without depth write
+// (the standard transparent pass). Material shading is
+// g3_shade_blinn_phong, so roughness/metalness/emissive
+// and opacity all take effect. Existing entry points
+// keep their behaviour: g3_render_depth is now this core
+// with a fresh buffer and mesh colours, and
+// g3_scene_render / g3_graph_render are untouched.
+// GPU/window presentation remains the device stage.
+
+fn g3_depth_buffer_new(w: Int, h: Int) -> List<Int> {
+    var depth_buf: List<Int> = [];
+    var i = 0;
+    while i < w * h {
+        depth_buf.push(2000000);
+        i = i + 1;
+    }
+    return depth_buf;
+}
+// Rasterise one screen triangle with alpha blending;
+// write_depth=false is the transparent pass (test only).
+fn g3_rasterize_triangle_alpha(canvas: &mut GfxCanvas,
+                         depth_buf: &mut List<Int>,
+                         w: Int, h: Int,
+                         a: &G3ScreenVert, b: &G3ScreenVert,
+                         c: &G3ScreenVert, color: Int,
+                         cull_backfaces: Bool,
+                         opacity: Int,
+                         write_depth: Bool) -> Int {
+    let area2 = (b.x - a.x) * (c.y - a.y)
+        - (b.y - a.y) * (c.x - a.x);
+    if area2 == 0.0 {
+        return 0;
+    }
+    if cull_backfaces && area2 > 0.0 {
+        return 0;
+    }
+    var min_x = a.x;
+    if b.x < min_x { min_x = b.x; }
+    if c.x < min_x { min_x = c.x; }
+    var max_x = a.x;
+    if b.x > max_x { max_x = b.x; }
+    if c.x > max_x { max_x = c.x; }
+    var min_y = a.y;
+    if b.y < min_y { min_y = b.y; }
+    if c.y < min_y { min_y = c.y; }
+    var max_y = a.y;
+    if b.y > max_y { max_y = b.y; }
+    if c.y > max_y { max_y = c.y; }
+    var x0 = g3_floor_int(min_x);
+    var x1 = g3_floor_int(max_x);
+    var y0 = g3_floor_int(min_y);
+    var y1 = g3_floor_int(max_y);
+    if x0 < 0 { x0 = 0; }
+    if y0 < 0 { y0 = 0; }
+    if x1 > w - 1 { x1 = w - 1; }
+    if y1 > h - 1 { y1 = h - 1; }
+    var py = y0;
+    while py <= y1 {
+        var px = x0;
+        while px <= x1 {
+            let fx = toFloat(px) + 0.5;
+            let fy = toFloat(py) + 0.5;
+            let l0 = ((b.x - fx) * (c.y - fy)
+                - (b.y - fy) * (c.x - fx)) / area2;
+            let l1 = ((c.x - fx) * (a.y - fy)
+                - (c.y - fy) * (a.x - fx)) / area2;
+            let l2 = 1.0 - l0 - l1;
+            if l0 >= 0.0 && l1 >= 0.0 && l2 >= 0.0 {
+                let denom = l0 * a.inv_w + l1 * b.inv_w
+                    + l2 * c.inv_w;
+                if denom != 0.0 {
+                    let z = (l0 * a.z * a.inv_w
+                        + l1 * b.z * b.inv_w
+                        + l2 * c.z * c.inv_w) / denom;
+                    let depth_micro = g3_round_to_int(
+                        (z + 1.0) * 500000.0);
+                    let at = py * w + px;
+                    if depth_micro < depth_buf[at] {
+                        if write_depth {
+                            depth_buf[at] = depth_micro;
+                        }
+                        if opacity >= 255 {
+                            canvas.set_pixel(px, py, color);
+                        } else if opacity > 0 {
+                            canvas.blend_pixel(
+                                px, py, color, opacity);
+                        }
+                    }
+                }
+            }
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+    return 1;
+}
+// Core depth renderer into a caller-owned buffer.
+// use_material=false shades mesh colours flat (the
+// g3_render_depth behaviour); true shades with
+// Blinn-Phong from `material`. opacity < 255 sorts
+// triangles back-to-front and skips depth writes.
+fn g3_render_depth_core(canvas: &mut GfxCanvas,
+                        depth_buf: &mut List<Int>,
+                        mesh: &G3Mesh,
+                        material: &G3Material,
+                        use_material: Bool,
+                        camera: &G3Camera,
+                        light_dir: &Vec3,
+                        cull_backfaces: Bool,
+                        opacity: Int) -> Int {
+    if canvas.is_empty() || mesh.colors.len() == 0
+        || !g3_mesh_valid(mesh) || opacity <= 0 {
+        return 0;
+    }
+    let w = canvas.width();
+    let h = canvas.height();
+    if depth_buf.len() < w * h {
+        return 0;
+    }
+    var near = camera.near;
+    if near != near || near <= 0.0 {
+        near = 0.1;
+    }
+    var far = camera.far;
+    if far != far || far <= near {
+        far = near + 1.0;
+    }
+    let view = g3_mat_look_at(&camera.eye, &camera.target,
+                              &camera.up);
+    let aspect = toFloat(w) / toFloat(h);
+    let proj = g3_mat_perspective(camera.fov_y_deg, aspect,
+                                  near, far);
+    // Triangle order: insertion order when opaque,
+    // back-to-front (average view depth) when
+    // transparent.
+    var order: List<Int> = [];
+    var t = 0;
+    while t < mesh.colors.len() {
+        order.push(t);
+        t = t + 1;
+    }
+    if opacity < 255 {
+        var depths: List<Float> = [];
+        t = 0;
+        while t < mesh.colors.len() {
+            var total = 0.0;
+            var k = 0;
+            while k < 3 {
+                let world = &mesh.vertices[
+                    mesh.indices[t * 3 + k]];
+                let in_view = g3_mat_transform_point(
+                    &view, world);
+                total = total + (0.0 - in_view.z);
+                k = k + 1;
+            }
+            depths.push(total / 3.0);
+            t = t + 1;
+        }
+        var i = 1;
+        while i < order.len() {
+            var j = i;
+            while j > 0
+                && depths[order[j]] > depths[order[j - 1]] {
+                let tmp = order[j];
+                order[j] = order[j - 1];
+                order[j - 1] = tmp;
+                j = j - 1;
+            }
+            i = i + 1;
+        }
+    }
+    var drawn = 0;
+    var oi = 0;
+    while oi < order.len() {
+        t = order[oi];
+        var poly: List<Vec3> = [];
+        var k = 0;
+        while k < 3 {
+            let world = &mesh.vertices[mesh.indices[t * 3 + k]];
+            poly.push(g3_mat_transform_point(&view, world));
+            k = k + 1;
+        }
+        poly = g3_clip_polygon(&poly, 0, near, far);
+        poly = g3_clip_polygon(&poly, 1, near, far);
+        if poly.len() >= 3 {
+            var screen: List<G3ScreenVert> = [];
+            var ok = true;
+            k = 0;
+            while k < poly.len() {
+                let p = &poly[k];
+                let clip_x = proj.m00 * p.x + proj.m01 * p.y
+                    + proj.m02 * p.z + proj.m03;
+                let clip_y = proj.m10 * p.x + proj.m11 * p.y
+                    + proj.m12 * p.z + proj.m13;
+                let clip_z = proj.m20 * p.x + proj.m21 * p.y
+                    + proj.m22 * p.z + proj.m23;
+                let clip_w = proj.m30 * p.x + proj.m31 * p.y
+                    + proj.m32 * p.z + proj.m33;
+                if clip_w <= 0.0 {
+                    ok = false;
+                } else {
+                    let ndc_x = clip_x / clip_w;
+                    let ndc_y = clip_y / clip_w;
+                    screen.push(G3ScreenVert {
+                        x: (ndc_x + 1.0) / 2.0
+                            * toFloat(w - 1),
+                        y: (1.0 - ndc_y) / 2.0
+                            * toFloat(h - 1),
+                        z: clip_z / clip_w,
+                        inv_w: 1.0 / clip_w
+                    });
+                }
+                k = k + 1;
+            }
+            if ok {
+                let normal = g3_mesh_face_normal(mesh, t);
+                var shaded = 0;
+                if use_material {
+                    var centroid = g3_vec_zero();
+                    k = 0;
+                    while k < 3 {
+                        let world = &mesh.vertices[
+                            mesh.indices[t * 3 + k]];
+                        centroid = g3_vec_add(
+                            &centroid, world);
+                        k = k + 1;
+                    }
+                    centroid = g3_vec_scale(
+                        &centroid, 1.0 / 3.0);
+                    let view_dir = g3_vec_sub(
+                        &camera.eye, &centroid);
+                    shaded = g3_shade_blinn_phong(
+                        material, &normal, light_dir,
+                        &view_dir);
+                } else {
+                    shaded = g3_shade_color(mesh.colors[t],
+                                            &normal, light_dir);
+                }
+                var fan = 1;
+                while fan + 1 < screen.len() {
+                    drawn = drawn
+                        + g3_rasterize_triangle_alpha(
+                            canvas, depth_buf, w, h,
+                            &screen[0], &screen[fan],
+                            &screen[fan + 1], shaded,
+                            cull_backfaces, opacity,
+                            opacity >= 255);
+                    fan = fan + 1;
+                }
+            }
+        }
+        oi = oi + 1;
+    }
+    return drawn;
+}
+// Opaque mesh-colour render into a shared depth buffer
+// (the canvas is NOT cleared; the caller owns clearing
+// and the buffer, so several meshes occlude correctly).
+fn g3_render_depth_into(canvas: &mut GfxCanvas,
+                        depth_buf: &mut List<Int>,
+                        mesh: &G3Mesh,
+                        camera: &G3Camera,
+                        light_dir: &Vec3,
+                        cull_backfaces: Bool) -> Int {
+    let material = g3_material_new(0);
+    return g3_render_depth_core(
+        canvas, depth_buf, mesh, &material, false,
+        camera, light_dir, cull_backfaces, 255);
+}
+// Material render into a shared depth buffer: opacity
+// from the material (clamped 0..255; 0 draws nothing),
+// Blinn-Phong shading. Transparent materials blend and
+// do not write depth.
+fn g3_render_material_depth_into(canvas: &mut GfxCanvas,
+                        depth_buf: &mut List<Int>,
+                        mesh: &G3Mesh,
+                        material: &G3Material,
+                        camera: &G3Camera,
+                        light_dir: &Vec3,
+                        cull_backfaces: Bool) -> Int {
+    var opacity = material.opacity;
+    if opacity < 0 {
+        opacity = 0;
+    }
+    if opacity > 255 {
+        opacity = 255;
+    }
+    return g3_render_depth_core(
+        canvas, depth_buf, mesh, material, true,
+        camera, light_dir, cull_backfaces, opacity);
+}
+fn g3_mesh_eye_distance_sq(mesh: &G3Mesh, eye: &Vec3)
+        -> Float {
+    let centroid = g3_mesh_centroid(mesh);
+    let d = g3_vec_sub(&centroid, eye);
+    return g3_vec_dot(&d, &d);
+}
+// Scene render with one shared depth buffer: clear to
+// background, opaque meshes first, then transparent
+// meshes back-to-front. Returns triangles rasterised.
+fn g3_scene_render_depth(canvas: &mut GfxCanvas,
+                         scene: &G3Scene) -> Int {
+    if canvas.is_empty() {
+        return 0;
+    }
+    canvas.clear(scene.background);
+    var depth_buf = g3_depth_buffer_new(
+        canvas.width(), canvas.height());
+    var drawn = 0;
+    var transparent: List<Int> = [];
+    var i = 0;
+    while i < scene.meshes.len() {
+        if scene.materials[i].opacity >= 255 {
+            drawn = drawn + g3_render_material_depth_into(
+                canvas, &mut depth_buf, &scene.meshes[i],
+                &scene.materials[i], &scene.camera,
+                &scene.light_dir, true);
+        } else if scene.materials[i].opacity > 0 {
+            transparent.push(i);
+        }
+        i = i + 1;
+    }
+    // Back-to-front by centroid distance.
+    var a = 1;
+    while a < transparent.len() {
+        var b = a;
+        while b > 0
+            && g3_mesh_eye_distance_sq(
+                &scene.meshes[transparent[b]],
+                &scene.camera.eye)
+                > g3_mesh_eye_distance_sq(
+                    &scene.meshes[transparent[b - 1]],
+                    &scene.camera.eye) {
+            let tmp = transparent[b];
+            transparent[b] = transparent[b - 1];
+            transparent[b - 1] = tmp;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    i = 0;
+    while i < transparent.len() {
+        let at = transparent[i];
+        drawn = drawn + g3_render_material_depth_into(
+            canvas, &mut depth_buf, &scene.meshes[at],
+            &scene.materials[at], &scene.camera,
+            &scene.light_dir, true);
+        i = i + 1;
+    }
+    return drawn;
+}
+// Graph render with one shared depth buffer across all
+// nodes (opaque first, transparent back-to-front by
+// world centroid distance).
+fn g3_graph_render_depth(canvas: &mut GfxCanvas,
+                         graph: &G3Graph,
+                         camera: &G3Camera,
+                         light_dir: &Vec3,
+                         background: Int) -> Int {
+    if canvas.is_empty() {
+        return 0;
+    }
+    canvas.clear(background);
+    var depth_buf = g3_depth_buffer_new(
+        canvas.width(), canvas.height());
+    // Collect world-space meshes + materials first so
+    // the transparent sort sees final positions.
+    var meshes: List<G3Mesh> = [];
+    var materials: List<G3Material> = [];
+    var i = 0;
+    while i < graph.nodes.len() {
+        let mesh_index = graph.nodes[i].mesh_index;
+        if mesh_index >= 0 {
+            let world = g3_graph_world_matrix(graph, i);
+            meshes.push(g3_mesh_transform(
+                &graph.meshes[mesh_index], &world));
+            let m = &graph.materials[mesh_index];
+            materials.push(G3Material {
+                color: m.color,
+                roughness_mille: m.roughness_mille,
+                metalness_mille: m.metalness_mille,
+                emissive: m.emissive, opacity: m.opacity
+            });
+        }
+        i = i + 1;
+    }
+    var drawn = 0;
+    var transparent: List<Int> = [];
+    i = 0;
+    while i < meshes.len() {
+        if materials[i].opacity >= 255 {
+            drawn = drawn + g3_render_material_depth_into(
+                canvas, &mut depth_buf, &meshes[i],
+                &materials[i], camera, light_dir, true);
+        } else if materials[i].opacity > 0 {
+            transparent.push(i);
+        }
+        i = i + 1;
+    }
+    var a = 1;
+    while a < transparent.len() {
+        var b = a;
+        while b > 0
+            && g3_mesh_eye_distance_sq(
+                &meshes[transparent[b]], &camera.eye)
+                > g3_mesh_eye_distance_sq(
+                    &meshes[transparent[b - 1]],
+                    &camera.eye) {
+            let tmp = transparent[b];
+            transparent[b] = transparent[b - 1];
+            transparent[b - 1] = tmp;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    i = 0;
+    while i < transparent.len() {
+        let at = transparent[i];
+        drawn = drawn + g3_render_material_depth_into(
+            canvas, &mut depth_buf, &meshes[at],
+            &materials[at], camera, light_dir, true);
+        i = i + 1;
+    }
+    return drawn;
+}
+// 2x2 supersampled shared-depth scene render.
+fn g3_scene_render_depth_aa(canvas: &mut GfxCanvas,
+                            scene: &G3Scene) -> Int {
+    if canvas.w < 1 || canvas.h < 1 {
+        return 0;
+    }
+    var big = gfx_canvas_new(canvas.w * 2, canvas.h * 2,
+                             scene.background);
+    let drawn = g3_scene_render_depth(&mut big, scene);
+    var y = 0;
+    while y < canvas.h {
+        var x = 0;
+        while x < canvas.w {
+            var channels: List<Int> = [0, 0, 0];
+            var dy = 0;
+            while dy < 2 {
+                var dx = 0;
+                while dx < 2 {
+                    let pixel = big.pixels[
+                        (y * 2 + dy) * big.w + x * 2 + dx];
+                    channels[0] = channels[0]
+                        + (pixel >> 16 & 255);
+                    channels[1] = channels[1]
+                        + (pixel >> 8 & 255);
+                    channels[2] = channels[2]
+                        + (pixel & 255);
+                    dx = dx + 1;
+                }
+                dy = dy + 1;
+            }
+            canvas.pixels[y * canvas.w + x] = gfx_rgb(
+                (channels[0] + 2) / 4,
+                (channels[1] + 2) / 4,
+                (channels[2] + 2) / 4);
             x = x + 1;
         }
         y = y + 1;

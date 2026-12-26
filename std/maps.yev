@@ -3220,3 +3220,133 @@ fn maps18_scale_denominator(lat: Float, zoom: Int,
     return maps_meters_per_pixel(lat, zoom)
         * toFloat(dpi) / 0.0254;
 }
+
+// ---------- closure19: rhumb destination ----------
+// Inverse of maps_rhumb_bearing_deg /
+// maps_rhumb_distance_m: the point reached by
+// holding a constant bearing for distance_m on the
+// sphere. NaN point on invalid input, matching
+// maps_destination. The q factor degenerates at
+// the poles (dpsi -> 0 on an east-west rhumb);
+// there q falls back to cos(lat1), the standard
+// limit, instead of dividing by ~0.
+fn maps19_rhumb_destination(a: &MapsPoint,
+        bearing_deg: Float, distance_m: Float)
+        -> MapsPoint {
+    if !maps_point_is_valid(a)
+        || !maps_is_finite(bearing_deg)
+        || !maps_is_finite(distance_m)
+        || distance_m < 0.0 {
+        return maps_point(0.0 / 0.0, 0.0 / 0.0);
+    }
+    let delta = distance_m / MAPS_EARTH_RADIUS_M;
+    let theta = maps_deg_to_rad(
+        maps_normalize_bearing(bearing_deg));
+    let lat1 = maps_deg_to_rad(a.lat);
+    let lon1 = maps_deg_to_rad(a.lon);
+    var lat2 = lat1 + delta * maps_cos(theta);
+    // Crossing a pole reflects latitude and flips
+    // longitude by 180 degrees.
+    var flip = 0.0;
+    if lat2 > MAPS_PI / 2.0 {
+        lat2 = MAPS_PI - lat2;
+        flip = MAPS_PI;
+    } else if lat2 < 0.0 - MAPS_PI / 2.0 {
+        lat2 = 0.0 - MAPS_PI - lat2;
+        flip = MAPS_PI;
+    }
+    let dpsi = maps_ln(maps_tan(lat2 / 2.0
+            + MAPS_PI / 4.0)
+        / maps_tan(lat1 / 2.0 + MAPS_PI / 4.0));
+    var q = maps_cos(lat1);
+    if maps_abs(dpsi) > 0.000000000001 {
+        q = (lat2 - lat1) / dpsi;
+    }
+    let dlon = delta * maps_sin(theta) / q;
+    return maps_point(maps_rad_to_deg(lat2),
+        maps_normalize_lon(
+            maps_rad_to_deg(lon1 + dlon + flip)));
+}
+
+// ---------- closure20: great-circle crossing ----
+// Intersection of the great-circle path from a on
+// bearing_a with the path from b on bearing_b
+// (spherical Earth, same model as the rest of
+// this unit). NaN point when the paths are the
+// same great circle (infinite crossings), when
+// they do not cross on the stated bearings
+// (ambiguous/antipodal crossing), or on invalid
+// input. Tile fetch/render stays the adapter
+// remainder; this is the missing path geometry.
+fn maps20_great_circle_intersection(
+        a: &MapsPoint, bearing_a_deg: Float,
+        b: &MapsPoint, bearing_b_deg: Float)
+        -> MapsPoint {
+    let nan_point = maps_point(0.0 / 0.0, 0.0 / 0.0);
+    if !maps_point_is_valid(a)
+        || !maps_point_is_valid(b)
+        || !maps_is_finite(bearing_a_deg)
+        || !maps_is_finite(bearing_b_deg)
+        || (a.lat == b.lat && a.lon == b.lon) {
+        return nan_point;
+    }
+    let dist12 = maps_distance_m(a, b)
+        / MAPS_EARTH_RADIUS_M;
+    let theta_a = maps_deg_to_rad(
+        maps_normalize_bearing(bearing_a_deg));
+    let theta_b = maps_deg_to_rad(
+        maps_normalize_bearing(bearing_b_deg));
+    let theta12 = maps_deg_to_rad(
+        maps_bearing_deg(a, b));
+    let theta21 = maps_deg_to_rad(
+        maps_bearing_deg(b, a));
+    let alpha1 = theta_a - theta12;
+    let alpha2 = theta21 - theta_b;
+    let sin1 = maps_sin(alpha1);
+    let sin2 = maps_sin(alpha2);
+    if maps_abs(sin1) < 0.000000000001
+        && maps_abs(sin2) < 0.000000000001 {
+        return nan_point;
+    }
+    if sin1 * sin2 < 0.0 {
+        return nan_point;
+    }
+    var cos_alpha3 = 0.0 - maps_cos(alpha1)
+            * maps_cos(alpha2)
+        + sin1 * sin2 * maps_cos(dist12);
+    if cos_alpha3 > 1.0 { cos_alpha3 = 1.0; }
+    if cos_alpha3 < 0.0 - 1.0 {
+        cos_alpha3 = 0.0 - 1.0;
+    }
+    let alpha3 = maps_acos(cos_alpha3);
+    let dist13 = maps_atan2(
+        maps_sin(dist12) * sin1 * sin2,
+        maps_cos(alpha2)
+            + maps_cos(alpha1) * maps_cos(alpha3));
+    let lat1 = maps_deg_to_rad(a.lat);
+    let lon1 = maps_deg_to_rad(a.lon);
+    var sin_lat3 = maps_sin(lat1) * maps_cos(dist13)
+        + maps_cos(lat1) * maps_sin(dist13)
+            * maps_cos(theta_a);
+    if sin_lat3 > 1.0 { sin_lat3 = 1.0; }
+    if sin_lat3 < 0.0 - 1.0 { sin_lat3 = 0.0 - 1.0; }
+    let lat3 = maps_asin(sin_lat3);
+    let dlon = maps_atan2(
+        maps_sin(theta_a) * maps_sin(dist13)
+            * maps_cos(lat1),
+        maps_cos(dist13)
+            - maps_sin(lat1) * maps_sin(lat3));
+    return maps_point(maps_rad_to_deg(lat3),
+        maps_normalize_lon(
+            maps_rad_to_deg(lon1 + dlon)));
+}
+// Antipode: the point diametrically opposite,
+// lat negated and lon shifted by 180 degrees.
+// NaN point on invalid input.
+fn maps20_antipode(a: &MapsPoint) -> MapsPoint {
+    if !maps_point_is_valid(a) {
+        return maps_point(0.0 / 0.0, 0.0 / 0.0);
+    }
+    return maps_point(0.0 - a.lat,
+        maps_normalize_lon(a.lon + 180.0));
+}

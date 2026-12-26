@@ -4026,3 +4026,1472 @@ fn geo_geocode(name: &String,
         distance_km: 0.0, matches: matches
     };
 }
+
+// ---- closure batch 20 (stage 4): complete GeoJSON / WKT
+// geometry types ----
+//
+// The parsers above cover Point / LineString / Polygon
+// (plus WKT EMPTY for those three). This section completes
+// the type list against RFC 7946 (GeoJSON) and ISO 19125
+// (WKT): MultiPoint, MultiLineString, MultiPolygon,
+// GeometryCollection, and for GeoJSON also Feature and
+// FeatureCollection, with EMPTY forms for the multi /
+// collection WKT types. Additions only: the original
+// parsers keep their documented refusals (a MultiPolygon
+// still fails geo_geojson_parse by name); these are the
+// wider entry points, exactly as geo_wkt_parse_empty was.
+//
+// Representation: GeoGeometrySet.kind is the GeoJSON type
+// name ("MultiPolygon", "GeometryCollection", "Feature",
+// ...). Multi* parts and simple geometries live in
+// `geometries` (each a GeoGeometry of the part kind);
+// nested sets (collection members, a Feature's geometry,
+// a FeatureCollection's features) live in `sets`, so
+// nesting is preserved, not flattened. A Feature's
+// properties are NOT preserved (geometry only; the
+// serializer emits an empty properties object) -- named
+// here rather than silently implied. Positions must be
+// exactly [lon, lat]: altitude elements are refused by
+// name, consistent with geo_geojson_parse (the altitude
+// entry points above remain the way to read those).
+
+struct GeoGeometrySet {
+    ok: Bool,
+    error: String,
+    kind: String,
+    geometries: List<GeoGeometry>,
+    sets: List<GeoGeometrySet>
+}
+fn geo_geometry_set_error(message: &String)
+        -> GeoGeometrySet {
+    return GeoGeometrySet {
+        ok: false,
+        error: message.slice(0, message.len()),
+        kind: "", geometries: [], sets: []
+    };
+}
+fn geo_copy_geometry(g: &GeoGeometry) -> GeoGeometry {
+    var points: List<GeoPoint> = [];
+    var i = 0;
+    while i < g.points.len() {
+        points.push(GeoPoint {
+            lat: g.points[i].lat, lon: g.points[i].lon
+        });
+        i = i + 1;
+    }
+    var ring_starts: List<Int> = [];
+    i = 0;
+    while i < g.ring_starts.len() {
+        ring_starts.push(g.ring_starts[i]);
+        i = i + 1;
+    }
+    return GeoGeometry {
+        ok: g.ok, error: g.error.slice(0, g.error.len()),
+        kind: g.kind.slice(0, g.kind.len()),
+        points: points, ring_starts: ring_starts
+    };
+}
+fn geo_copy_geometry_set(s: &GeoGeometrySet)
+        -> GeoGeometrySet {
+    var geometries: List<GeoGeometry> = [];
+    var i = 0;
+    while i < s.geometries.len() {
+        geometries.push(geo_copy_geometry(
+            &s.geometries[i]));
+        i = i + 1;
+    }
+    var sets: List<GeoGeometrySet> = [];
+    i = 0;
+    while i < s.sets.len() {
+        sets.push(geo_copy_geometry_set(&s.sets[i]));
+        i = i + 1;
+    }
+    return GeoGeometrySet {
+        ok: s.ok, error: s.error.slice(0, s.error.len()),
+        kind: s.kind.slice(0, s.kind.len()),
+        geometries: geometries, sets: sets
+    };
+}
+
+fn geo_copy_geometries(list: &List<GeoGeometry>)
+        -> List<GeoGeometry> {
+    var out: List<GeoGeometry> = [];
+    var i = 0;
+    while i < list.len() {
+        out.push(geo_copy_geometry(&list[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- minimal JSON structure scanning (GeoJSON only) ----
+// Spans are [start, end) byte ranges into the source text.
+// Member lookup is top-level only, so a "type" or
+// "coordinates" string inside properties cannot be
+// mistaken for the geometry's own members.
+struct GeoJsonSpan {
+    ok: Bool,
+    start: Int,
+    end: Int
+}
+fn geo_json_span_error() -> GeoJsonSpan {
+    return GeoJsonSpan { ok: false, start: 0, end: 0 };
+}
+fn geo_json_skip_ws(text: &String, from: Int) -> Int {
+    var i = from;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            i = i + 1;
+        } else {
+            return i;
+        }
+    }
+    return i;
+}
+// Index just past the closing quote, or -1. `from` is the
+// opening quote.
+fn geo_json_string_end(text: &String, from: Int) -> Int {
+    var i = from + 1;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b == 92 {
+            i = i + 2;
+        } else if b == 34 {
+            return i + 1;
+        } else {
+            i = i + 1;
+        }
+    }
+    return 0 - 1;
+}
+fn geo_json_hex_value(b: Int) -> Int {
+    if b >= 48 && b <= 57 {
+        return b - 48;
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87;
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55;
+    }
+    return 0 - 1;
+}
+// Unescaped value of the JSON string at `from` (opening
+// quote). \uXXXX decodes for ASCII; non-ASCII becomes
+// "?" (member/type names this is used for are ASCII).
+fn geo_json_string_value(text: &String, from: Int)
+        -> String {
+    var out = "";
+    var i = from + 1;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b == 34 {
+            return out;
+        }
+        if b == 92 && i + 1 < text.len() {
+            let e = text.byte_at(i + 1);
+            if e == 110 {
+                out += "\n";
+                i = i + 2;
+            } else if e == 116 {
+                out += "\t";
+                i = i + 2;
+            } else if e == 114 {
+                out += "\r";
+                i = i + 2;
+            } else if e == 117 && i + 5 < text.len() {
+                var code = 0;
+                var ok = true;
+                var k = 0;
+                while k < 4 {
+                    let v = geo_json_hex_value(
+                        text.byte_at(i + 2 + k));
+                    if v < 0 {
+                        ok = false;
+                    } else {
+                        code = code * 16 + v;
+                    }
+                    k = k + 1;
+                }
+                if ok && code > 0 && code < 128 {
+                    out += byte_string(code);
+                } else {
+                    out += "?";
+                }
+                i = i + 6;
+            } else {
+                out += text.slice(i + 1, i + 2);
+                i = i + 2;
+            }
+        } else {
+            out += text.slice(i, i + 1);
+            i = i + 1;
+        }
+    }
+    return out;
+}
+// Index just past the JSON value starting at `from`
+// (first non-ws byte), or -1 when unbalanced.
+fn geo_json_value_end(text: &String, from: Int) -> Int {
+    if from >= text.len() {
+        return 0 - 1;
+    }
+    let b = text.byte_at(from);
+    if b == 34 {
+        return geo_json_string_end(text, from);
+    }
+    if b == 123 || b == 91 {
+        var depth = 0;
+        var i = from;
+        while i < text.len() {
+            let c = text.byte_at(i);
+            if c == 34 {
+                let end = geo_json_string_end(text, i);
+                if end < 0 {
+                    return 0 - 1;
+                }
+                i = end;
+                continue;
+            }
+            if c == 123 || c == 91 {
+                depth = depth + 1;
+            } else if c == 125 || c == 93 {
+                depth = depth - 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+                if depth < 0 {
+                    return 0 - 1;
+                }
+            }
+            i = i + 1;
+        }
+        return 0 - 1;
+    }
+    var i = from;
+    while i < text.len() {
+        let c = text.byte_at(i);
+        if c == 44 || c == 125 || c == 93 || c == 32
+            || c == 9 || c == 10 || c == 13 {
+            return i;
+        }
+        i = i + 1;
+    }
+    return i;
+}
+// Span of the value of top-level member `key` of the JSON
+// object in `text`, or ok=false when absent/malformed.
+fn geo_json_top_member(text: &String, key: &String)
+        -> GeoJsonSpan {
+    var i = geo_json_skip_ws(text, 0);
+    if i >= text.len() || text.byte_at(i) != 123 {
+        return geo_json_span_error();
+    }
+    i = i + 1;
+    while true {
+        i = geo_json_skip_ws(text, i);
+        if i >= text.len() {
+            return geo_json_span_error();
+        }
+        if text.byte_at(i) == 125 {
+            return geo_json_span_error();
+        }
+        if text.byte_at(i) != 34 {
+            return geo_json_span_error();
+        }
+        let name = geo_json_string_value(text, i);
+        let name_end = geo_json_string_end(text, i);
+        if name_end < 0 {
+            return geo_json_span_error();
+        }
+        i = geo_json_skip_ws(text, name_end);
+        if i >= text.len() || text.byte_at(i) != 58 {
+            return geo_json_span_error();
+        }
+        i = geo_json_skip_ws(text, i + 1);
+        let value_end = geo_json_value_end(text, i);
+        if value_end < 0 {
+            return geo_json_span_error();
+        }
+        if &name == key {
+            return GeoJsonSpan {
+                ok: true, start: i, end: value_end
+            };
+        }
+        i = geo_json_skip_ws(text, value_end);
+        if i < text.len() && text.byte_at(i) == 44 {
+            i = i + 1;
+        } else {
+            return geo_json_span_error();
+        }
+    }
+    return geo_json_span_error();
+}
+// Element spans of the JSON array at `span`.
+fn geo_json_array_elements(text: &String,
+                           span: &GeoJsonSpan)
+        -> List<GeoJsonSpan> {
+    var out: List<GeoJsonSpan> = [];
+    var i = geo_json_skip_ws(text, span.start);
+    if i >= text.len() || text.byte_at(i) != 91 {
+        return [];
+    }
+    i = geo_json_skip_ws(text, i + 1);
+    if i < text.len() && text.byte_at(i) == 93 {
+        return [];
+    }
+    while i < text.len() {
+        let end = geo_json_value_end(text, i);
+        if end < 0 {
+            return [];
+        }
+        out.push(GeoJsonSpan { ok: true, start: i, end: end });
+        i = geo_json_skip_ws(text, end);
+        if i < text.len() && text.byte_at(i) == 44 {
+            i = geo_json_skip_ws(text, i + 1);
+        } else {
+            i = text.len();
+        }
+    }
+    return out;
+}
+fn geo_json_type_of(text: &String) -> String {
+    let span = geo_json_top_member(text, &"type");
+    if !span.ok || span.start >= text.len()
+        || text.byte_at(span.start) != 34 {
+        return "";
+    }
+    return geo_json_string_value(text, span.start);
+}
+
+// Coordinate-array scan shared by the Multi* GeoJSON
+// types: flat points in order, part_starts = point index
+// where each depth-2 array begins, ring_starts = point
+// index where each depth-3 array begins.
+struct GeoCoordScan {
+    ok: Bool,
+    error: String,
+    points: List<GeoPoint>,
+    part_starts: List<Int>,
+    ring_starts: List<Int>,
+    max_depth: Int
+}
+fn geo_coord_scan_error(message: &String) -> GeoCoordScan {
+    return GeoCoordScan {
+        ok: false,
+        error: message.slice(0, message.len()),
+        points: [], part_starts: [], ring_starts: [],
+        max_depth: 0
+    };
+}
+fn geo_scan_coordinates(text: &String, span: &GeoJsonSpan,
+                        want_depth: Int) -> GeoCoordScan {
+    var depth = 0;
+    var max_depth = 0;
+    var numbers_seen = 0;
+    var innermost_numbers_at = 0 - 1;
+    var part_starts: List<Int> = [];
+    var ring_starts: List<Int> = [];
+    var i = span.start;
+    while i < span.end {
+        let b = text.byte_at(i);
+        if b == 91 {
+            depth = depth + 1;
+            if depth > max_depth {
+                max_depth = depth;
+            }
+            if depth == 2 {
+                part_starts.push(numbers_seen / 2);
+            }
+            if depth == 3 {
+                ring_starts.push(numbers_seen / 2);
+            }
+            if depth == want_depth {
+                innermost_numbers_at = numbers_seen;
+            }
+            if depth > want_depth {
+                return geo_coord_scan_error(
+                    &"GeoJSON coordinates nesting does not match type");
+            }
+        } else if b == 93 {
+            if depth == want_depth
+                && innermost_numbers_at >= 0 {
+                let count = numbers_seen
+                    - innermost_numbers_at;
+                if count != 2 {
+                    return geo_coord_scan_error(
+                        &"GeoJSON position must be exactly [lon, lat] (altitude refused here)");
+                }
+                innermost_numbers_at = 0 - 1;
+            }
+            depth = depth - 1;
+            if depth < 0 {
+                return geo_coord_scan_error(
+                    &"GeoJSON coordinates array is unbalanced");
+            }
+        } else if (b >= 48 && b <= 57)
+            || (b == 45 && i + 1 < span.end
+                && text.byte_at(i + 1) >= 48
+                && text.byte_at(i + 1) <= 57) {
+            let prev_ok = i == span.start
+                || !(text.byte_at(i - 1) >= 48
+                    && text.byte_at(i - 1) <= 57)
+                    && text.byte_at(i - 1) != 46
+                    && text.byte_at(i - 1) != 101
+                    && text.byte_at(i - 1) != 69
+                    && text.byte_at(i - 1) != 45;
+            if prev_ok {
+                if depth != want_depth {
+                    return geo_coord_scan_error(
+                        &"GeoJSON coordinates nesting does not match type");
+                }
+                numbers_seen = numbers_seen + 1;
+            }
+        }
+        i = i + 1;
+    }
+    if depth != 0 {
+        return geo_coord_scan_error(
+            &"GeoJSON coordinates array is unbalanced");
+    }
+    let coords = text.slice(span.start, span.end);
+    let numbers = geo_scan_numbers(&coords, 0);
+    if numbers.len() != numbers_seen
+        || numbers.len() % 2 != 0 {
+        return geo_coord_scan_error(
+            &"GeoJSON coordinates must be [lon, lat] pairs");
+    }
+    var points: List<GeoPoint> = [];
+    var k = 0;
+    while k < numbers.len() {
+        let lon = numbers[k];
+        let lat = numbers[k + 1];
+        if lat < 0.0 - 90.0 || lat > 90.0
+            || lon < 0.0 - 180.0 || lon > 180.0 {
+            return geo_coord_scan_error(
+                &"GeoJSON coordinate out of range");
+        }
+        points.push(geo_point(lat, lon));
+        k = k + 2;
+    }
+    return GeoCoordScan {
+        ok: true, error: "", points: points,
+        part_starts: part_starts,
+        ring_starts: ring_starts, max_depth: max_depth
+    };
+}
+fn geo_slice_points(points: &List<GeoPoint>, from: Int,
+                    to: Int) -> List<GeoPoint> {
+    var out: List<GeoPoint> = [];
+    var i = from;
+    while i < to && i < points.len() {
+        out.push(GeoPoint {
+            lat: points[i].lat, lon: points[i].lon
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+// Parse any RFC 7946 GeoJSON object: Point, LineString,
+// Polygon, MultiPoint, MultiLineString, MultiPolygon,
+// GeometryCollection, Feature (geometry may be null),
+// FeatureCollection. Empty coordinates arrays for the
+// Multi* types and empty collections parse as empty sets.
+fn geo_geojson_parse_any(text: &String) -> GeoGeometrySet {
+    let kind = geo_json_type_of(text);
+    if kind.len() == 0 {
+        return geo_geometry_set_error(
+            &"GeoJSON object has no string type member");
+    }
+    if kind == "Point" || kind == "LineString"
+        || kind == "Polygon" {
+        let g = geo_geojson_parse(text);
+        if !g.ok {
+            return geo_geometry_set_error(&g.error);
+        }
+        var geometries: List<GeoGeometry> = [];
+        geometries.push(geo_copy_geometry(&g));
+        return GeoGeometrySet {
+            ok: true, error: "",
+            kind: kind.slice(0, kind.len()),
+            geometries: geometries, sets: []
+        };
+    }
+    if kind == "MultiPoint" || kind == "MultiLineString"
+        || kind == "MultiPolygon" {
+        let span = geo_json_top_member(text, &"coordinates");
+        if !span.ok {
+            return geo_geometry_set_error(
+                &"GeoJSON geometry has no coordinates");
+        }
+        var want_depth = 2;
+        if kind == "MultiLineString" {
+            want_depth = 3;
+        }
+        if kind == "MultiPolygon" {
+            want_depth = 4;
+        }
+        let scan = geo_scan_coordinates(
+            text, &span, want_depth);
+        if !scan.ok {
+            return geo_geometry_set_error(&scan.error);
+        }
+        var geometries: List<GeoGeometry> = [];
+        if scan.points.len() == 0 {
+            return GeoGeometrySet {
+                ok: true, error: "",
+                kind: kind.slice(0, kind.len()),
+                geometries: [], sets: []
+            };
+        }
+        var p = 0;
+        while p < scan.part_starts.len() {
+            let from = scan.part_starts[p];
+            var to = scan.points.len();
+            if p + 1 < scan.part_starts.len() {
+                to = scan.part_starts[p + 1];
+            }
+            if kind == "MultiPoint" {
+                if to - from != 1 {
+                    return geo_geometry_set_error(
+                        &"GeoJSON MultiPoint part must be one position");
+                }
+                geometries.push(GeoGeometry {
+                    ok: true, error: "", kind: "Point",
+                    points: geo_slice_points(
+                        &scan.points, from, to),
+                    ring_starts: [0]
+                });
+            } else if kind == "MultiLineString" {
+                if to - from < 2 {
+                    return geo_geometry_set_error(
+                        &"GeoJSON MultiLineString part needs two or more positions");
+                }
+                geometries.push(GeoGeometry {
+                    ok: true, error: "", kind: "LineString",
+                    points: geo_slice_points(
+                        &scan.points, from, to),
+                    ring_starts: [0]
+                });
+            } else {
+                // MultiPolygon part: rings are the
+                // depth-3 arrays inside [from, to).
+                var ring_starts: List<Int> = [];
+                var r = 0;
+                while r < scan.ring_starts.len() {
+                    let at = scan.ring_starts[r];
+                    if at >= from && at < to {
+                        ring_starts.push(at - from);
+                    }
+                    r = r + 1;
+                }
+                if ring_starts.len() == 0 {
+                    return geo_geometry_set_error(
+                        &"GeoJSON MultiPolygon part has no rings");
+                }
+                r = 0;
+                while r < ring_starts.len() {
+                    var ring_end = to - from;
+                    if r + 1 < ring_starts.len() {
+                        ring_end = ring_starts[r + 1];
+                    }
+                    if ring_end - ring_starts[r] < 4 {
+                        return geo_geometry_set_error(
+                            &"GeoJSON Polygon ring needs four or more positions");
+                    }
+                    r = r + 1;
+                }
+                geometries.push(GeoGeometry {
+                    ok: true, error: "", kind: "Polygon",
+                    points: geo_slice_points(
+                        &scan.points, from, to),
+                    ring_starts: ring_starts
+                });
+            }
+            p = p + 1;
+        }
+        return GeoGeometrySet {
+            ok: true, error: "",
+            kind: kind.slice(0, kind.len()),
+            geometries: geometries, sets: []
+        };
+    }
+    if kind == "GeometryCollection" {
+        let span = geo_json_top_member(text, &"geometries");
+        if !span.ok {
+            return geo_geometry_set_error(
+                &"GeoJSON GeometryCollection has no geometries");
+        }
+        let elements = geo_json_array_elements(text, &span);
+        var sets: List<GeoGeometrySet> = [];
+        var i = 0;
+        while i < elements.len() {
+            let member = text.slice(
+                elements[i].start, elements[i].end);
+            let inner = geo_geojson_parse_any(&member);
+            if !inner.ok {
+                return geo_geometry_set_error(&inner.error);
+            }
+            if inner.kind == "Feature"
+                || inner.kind == "FeatureCollection" {
+                return geo_geometry_set_error(
+                    &"GeoJSON GeometryCollection member must be a geometry");
+            }
+            sets.push(geo_copy_geometry_set(&inner));
+            i = i + 1;
+        }
+        return GeoGeometrySet {
+            ok: true, error: "", kind: "GeometryCollection",
+            geometries: [], sets: sets
+        };
+    }
+    if kind == "Feature" {
+        let span = geo_json_top_member(text, &"geometry");
+        if !span.ok {
+            return geo_geometry_set_error(
+                &"GeoJSON Feature has no geometry member");
+        }
+        let member = text.slice(span.start, span.end);
+        if geo_json_skip_ws(&member, 0) < member.len()
+            && member.slice(
+                geo_json_skip_ws(&member, 0),
+                member.len()) == "null" {
+            return GeoGeometrySet {
+                ok: true, error: "", kind: "Feature",
+                geometries: [], sets: []
+            };
+        }
+        let inner = geo_geojson_parse_any(&member);
+        if !inner.ok {
+            return geo_geometry_set_error(&inner.error);
+        }
+        var sets: List<GeoGeometrySet> = [];
+        sets.push(geo_copy_geometry_set(&inner));
+        return GeoGeometrySet {
+            ok: true, error: "", kind: "Feature",
+            geometries: [], sets: sets
+        };
+    }
+    if kind == "FeatureCollection" {
+        let span = geo_json_top_member(text, &"features");
+        if !span.ok {
+            return geo_geometry_set_error(
+                &"GeoJSON FeatureCollection has no features");
+        }
+        let elements = geo_json_array_elements(text, &span);
+        var sets: List<GeoGeometrySet> = [];
+        var i = 0;
+        while i < elements.len() {
+            let member = text.slice(
+                elements[i].start, elements[i].end);
+            let inner = geo_geojson_parse_any(&member);
+            if !inner.ok {
+                return geo_geometry_set_error(&inner.error);
+            }
+            if inner.kind != "Feature" {
+                return geo_geometry_set_error(
+                    &"GeoJSON FeatureCollection member must be a Feature");
+            }
+            sets.push(geo_copy_geometry_set(&inner));
+            i = i + 1;
+        }
+        return GeoGeometrySet {
+            ok: true, error: "", kind: "FeatureCollection",
+            geometries: [], sets: sets
+        };
+    }
+    return geo_geometry_set_error(
+        &"GeoJSON type is not a geometry, Feature or FeatureCollection");
+}
+// Rings of a Polygon geometry as point lists.
+fn geo_geometry_rings(g: &GeoGeometry)
+        -> List<List<GeoPoint> > {
+    var rings: List<List<GeoPoint> > = [];
+    var r = 0;
+    while r < g.ring_starts.len() {
+        var to = g.points.len();
+        if r + 1 < g.ring_starts.len() {
+            to = g.ring_starts[r + 1];
+        }
+        rings.push(geo_slice_points(
+            &g.points, g.ring_starts[r], to));
+        r = r + 1;
+    }
+    return rings;
+}
+// GeoJSON for one simple geometry ("" for unknown kind
+// or an empty Point).
+fn geo_geojson_geometry(g: &GeoGeometry) -> String {
+    if g.kind == "Point" && g.points.len() >= 1 {
+        return geo_geojson_point(&g.points[0]);
+    }
+    if g.kind == "LineString" {
+        return geo_geojson_line(&g.points);
+    }
+    if g.kind == "Polygon" {
+        let rings = geo_geometry_rings(g);
+        return geo_geojson_polygon(&rings);
+    }
+    return "";
+}
+fn geo_geojson_position(p: &GeoPoint) -> String {
+    return "[" + geo_format_coord(p.lon) + ","
+        + geo_format_coord(p.lat) + "]";
+}
+fn geo_geojson_positions(points: &List<GeoPoint>)
+        -> String {
+    var out = "[";
+    var i = 0;
+    while i < points.len() {
+        if i > 0 {
+            out += ",";
+        }
+        out += geo_geojson_position(&points[i]);
+        i = i + 1;
+    }
+    out += "]";
+    return out;
+}
+// Serialize a set back to GeoJSON ("" when !ok). Feature
+// properties serialize as {} (not preserved on parse).
+fn geo_geojson_geometry_set(s: &GeoGeometrySet) -> String {
+    if !s.ok {
+        return "";
+    }
+    if s.kind == "Point" || s.kind == "LineString"
+        || s.kind == "Polygon" {
+        if s.geometries.len() == 0 {
+            return "";
+        }
+        return geo_geojson_geometry(&s.geometries[0]);
+    }
+    if s.kind == "MultiPoint" {
+        var out = "{\"type\":\"MultiPoint\",\"coordinates\":[";
+        var i = 0;
+        while i < s.geometries.len() {
+            if i > 0 {
+                out += ",";
+            }
+            if s.geometries[i].points.len() > 0 {
+                out += geo_geojson_position(
+                    &s.geometries[i].points[0]);
+            }
+            i = i + 1;
+        }
+        out += "]}";
+        return out;
+    }
+    if s.kind == "MultiLineString" {
+        var out = "{\"type\":\"MultiLineString\",\"coordinates\":[";
+        var i = 0;
+        while i < s.geometries.len() {
+            if i > 0 {
+                out += ",";
+            }
+            out += geo_geojson_positions(
+                &s.geometries[i].points);
+            i = i + 1;
+        }
+        out += "]}";
+        return out;
+    }
+    if s.kind == "MultiPolygon" {
+        var out = "{\"type\":\"MultiPolygon\",\"coordinates\":[";
+        var i = 0;
+        while i < s.geometries.len() {
+            if i > 0 {
+                out += ",";
+            }
+            out += "[";
+            let rings = geo_geometry_rings(
+                &s.geometries[i]);
+            var r = 0;
+            while r < rings.len() {
+                if r > 0 {
+                    out += ",";
+                }
+                out += geo_geojson_positions(&rings[r]);
+                r = r + 1;
+            }
+            out += "]";
+            i = i + 1;
+        }
+        out += "]}";
+        return out;
+    }
+    if s.kind == "GeometryCollection" {
+        var out = "{\"type\":\"GeometryCollection\",\"geometries\":[";
+        var i = 0;
+        while i < s.sets.len() {
+            if i > 0 {
+                out += ",";
+            }
+            out += geo_geojson_geometry_set(&s.sets[i]);
+            i = i + 1;
+        }
+        out += "]}";
+        return out;
+    }
+    if s.kind == "Feature" {
+        var geometry = "null";
+        if s.sets.len() > 0 {
+            geometry = geo_geojson_geometry_set(&s.sets[0]);
+        }
+        return "{\"type\":\"Feature\",\"geometry\":"
+            + geometry + ",\"properties\":{}}";
+    }
+    if s.kind == "FeatureCollection" {
+        var out = "{\"type\":\"FeatureCollection\",\"features\":[";
+        var i = 0;
+        while i < s.sets.len() {
+            if i > 0 {
+                out += ",";
+            }
+            out += geo_geojson_geometry_set(&s.sets[i]);
+            i = i + 1;
+        }
+        out += "]}";
+        return out;
+    }
+    return "";
+}
+
+// ---- WKT multi / collection types ----
+
+fn geo_ascii_upper(text: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b >= 97 && b <= 122 {
+            let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+            out += letters.slice(b - 97, b - 96);
+        } else {
+            out += text.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn geo_trim_ws(text: &String) -> String {
+    var from = 0;
+    while from < text.len()
+        && (text.byte_at(from) == 32
+            || text.byte_at(from) == 9
+            || text.byte_at(from) == 10
+            || text.byte_at(from) == 13) {
+        from = from + 1;
+    }
+    var to = text.len();
+    while to > from
+        && (text.byte_at(to - 1) == 32
+            || text.byte_at(to - 1) == 9
+            || text.byte_at(to - 1) == 10
+            || text.byte_at(to - 1) == 13) {
+        to = to - 1;
+    }
+    return text.slice(from, to);
+}
+// Parenthesis scan for MULTIPOINT / MULTILINESTRING /
+// MULTIPOLYGON bodies: same shape as the GeoJSON scan
+// with '(' / ')' and lon-lat number pairs.
+fn geo_scan_wkt_body(text: &String, from: Int,
+                     want_depth: Int) -> GeoCoordScan {
+    var depth = 0;
+    var max_depth = 0;
+    var numbers_seen = 0;
+    var part_starts: List<Int> = [];
+    var ring_starts: List<Int> = [];
+    var i = from;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b == 40 {
+            depth = depth + 1;
+            if depth > max_depth {
+                max_depth = depth;
+            }
+            if depth == 2 {
+                part_starts.push(numbers_seen / 2);
+            }
+            if depth == 3 {
+                ring_starts.push(numbers_seen / 2);
+            }
+            if depth > want_depth {
+                return geo_coord_scan_error(
+                    &"WKT nesting does not match type");
+            }
+        } else if b == 41 {
+            depth = depth - 1;
+            if depth < 0 {
+                return geo_coord_scan_error(
+                    &"WKT parentheses are unbalanced");
+            }
+        } else if (b >= 48 && b <= 57)
+            || (b == 45 && i + 1 < text.len()
+                && text.byte_at(i + 1) >= 48
+                && text.byte_at(i + 1) <= 57) {
+            let prev_ok = i == from
+                || !(text.byte_at(i - 1) >= 48
+                    && text.byte_at(i - 1) <= 57)
+                    && text.byte_at(i - 1) != 46
+                    && text.byte_at(i - 1) != 101
+                    && text.byte_at(i - 1) != 69
+                    && text.byte_at(i - 1) != 45;
+            if prev_ok {
+                numbers_seen = numbers_seen + 1;
+            }
+        }
+        i = i + 1;
+    }
+    if depth != 0 {
+        return geo_coord_scan_error(
+            &"WKT parentheses are unbalanced");
+    }
+    let numbers = geo_scan_numbers(text, from);
+    if numbers.len() != numbers_seen
+        || numbers.len() % 2 != 0 {
+        return geo_coord_scan_error(
+            &"WKT coordinates must be lon lat pairs");
+    }
+    var points: List<GeoPoint> = [];
+    var k = 0;
+    while k < numbers.len() {
+        let lon = numbers[k];
+        let lat = numbers[k + 1];
+        if lat < 0.0 - 90.0 || lat > 90.0
+            || lon < 0.0 - 180.0 || lon > 180.0 {
+            return geo_coord_scan_error(
+                &"WKT coordinate out of range");
+        }
+        points.push(geo_point(lat, lon));
+        k = k + 2;
+    }
+    return GeoCoordScan {
+        ok: true, error: "", points: points,
+        part_starts: part_starts,
+        ring_starts: ring_starts, max_depth: max_depth
+    };
+}
+// Split a GEOMETRYCOLLECTION body into member texts at
+// commas of depth 1 (inside the outer parentheses).
+fn geo_wkt_collection_members(text: &String, from: Int)
+        -> List<String> {
+    var out: List<String> = [];
+    var depth = 0;
+    var start = 0 - 1;
+    var i = from;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b == 40 {
+            depth = depth + 1;
+            if depth == 1 {
+                start = i + 1;
+            }
+        } else if b == 41 {
+            depth = depth - 1;
+            if depth == 0 && start >= 0 {
+                let member = geo_trim_ws(
+                    &text.slice(start, i));
+                if member.len() > 0 {
+                    out.push(member.slice(
+                        0, member.len()));
+                }
+                start = 0 - 1;
+            }
+        } else if b == 44 && depth == 1 && start >= 0 {
+            let member = geo_trim_ws(
+                &text.slice(start, i));
+            if member.len() > 0 {
+                out.push(member.slice(0, member.len()));
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Parse any WKT geometry: POINT / LINESTRING / POLYGON
+// (delegated, EMPTY included), MULTIPOINT (both the
+// ((..),(..)) and (..),(..) spellings), MULTILINESTRING,
+// MULTIPOLYGON, GEOMETRYCOLLECTION (nestable), and EMPTY
+// for each multi / collection type.
+fn geo_wkt_parse_any(text: &String) -> GeoGeometrySet {
+    let trimmed = geo_trim_ws(text);
+    let upper = geo_ascii_upper(&trimmed);
+    var kind = "";
+    var prefix_len = 0;
+    if geo_find_substring(&upper, &"GEOMETRYCOLLECTION")
+        == 0 {
+        kind = "GeometryCollection";
+        prefix_len = 18;
+    } else if geo_find_substring(&upper, &"MULTIPOLYGON")
+        == 0 {
+        kind = "MultiPolygon";
+        prefix_len = 12;
+    } else if geo_find_substring(&upper,
+            &"MULTILINESTRING") == 0 {
+        kind = "MultiLineString";
+        prefix_len = 15;
+    } else if geo_find_substring(&upper, &"MULTIPOINT")
+        == 0 {
+        kind = "MultiPoint";
+        prefix_len = 10;
+    } else {
+        let g = geo_wkt_parse_empty(&trimmed);
+        if !g.ok {
+            return geo_geometry_set_error(&g.error);
+        }
+        var geometries: List<GeoGeometry> = [];
+        geometries.push(geo_copy_geometry(&g));
+        return GeoGeometrySet {
+            ok: true, error: "",
+            kind: g.kind.slice(0, g.kind.len()),
+            geometries: geometries, sets: []
+        };
+    }
+    let rest = geo_trim_ws(
+        &trimmed.slice(prefix_len, trimmed.len()));
+    let rest_upper = geo_ascii_upper(&rest);
+    if rest_upper == "EMPTY" {
+        return GeoGeometrySet {
+            ok: true, error: "",
+            kind: kind.slice(0, kind.len()),
+            geometries: [], sets: []
+        };
+    }
+    if rest.len() == 0 || rest.byte_at(0) != 40 {
+        return geo_geometry_set_error(
+            &"WKT geometry body must be (...) or EMPTY");
+    }
+    if kind == "GeometryCollection" {
+        let members = geo_wkt_collection_members(
+            &trimmed, prefix_len);
+        if members.len() == 0 {
+            return geo_geometry_set_error(
+                &"WKT GEOMETRYCOLLECTION has no members");
+        }
+        var sets: List<GeoGeometrySet> = [];
+        var i = 0;
+        while i < members.len() {
+            let inner = geo_wkt_parse_any(&members[i]);
+            if !inner.ok {
+                return geo_geometry_set_error(&inner.error);
+            }
+            sets.push(geo_copy_geometry_set(&inner));
+            i = i + 1;
+        }
+        return GeoGeometrySet {
+            ok: true, error: "", kind: "GeometryCollection",
+            geometries: [], sets: sets
+        };
+    }
+    var want_depth = 2;
+    if kind == "MultiLineString" {
+        want_depth = 2;
+    }
+    if kind == "MultiPolygon" {
+        want_depth = 3;
+    }
+    let scan = geo_scan_wkt_body(
+        &trimmed, prefix_len, want_depth);
+    if !scan.ok {
+        return geo_geometry_set_error(&scan.error);
+    }
+    var geometries: List<GeoGeometry> = [];
+    if kind == "MultiPoint" && scan.max_depth == 1 {
+        // MULTIPOINT(1 2, 3 4) spelling.
+        var i = 0;
+        while i < scan.points.len() {
+            geometries.push(GeoGeometry {
+                ok: true, error: "", kind: "Point",
+                points: geo_slice_points(
+                    &scan.points, i, i + 1),
+                ring_starts: [0]
+            });
+            i = i + 1;
+        }
+        return GeoGeometrySet {
+            ok: true, error: "", kind: "MultiPoint",
+            geometries: geo_copy_geometries(&geometries),
+            sets: []
+        };
+    }
+    if scan.part_starts.len() == 0 {
+        return geo_geometry_set_error(
+            &"WKT multi geometry has no parts");
+    }
+    var p = 0;
+    while p < scan.part_starts.len() {
+        let from = scan.part_starts[p];
+        var to = scan.points.len();
+        if p + 1 < scan.part_starts.len() {
+            to = scan.part_starts[p + 1];
+        }
+        if kind == "MultiPoint" {
+            if to - from != 1 {
+                return geo_geometry_set_error(
+                    &"WKT MULTIPOINT part must be one position");
+            }
+            geometries.push(GeoGeometry {
+                ok: true, error: "", kind: "Point",
+                points: geo_slice_points(
+                    &scan.points, from, to),
+                ring_starts: [0]
+            });
+        } else if kind == "MultiLineString" {
+            if to - from < 2 {
+                return geo_geometry_set_error(
+                    &"WKT MULTILINESTRING part needs two or more positions");
+            }
+            geometries.push(GeoGeometry {
+                ok: true, error: "", kind: "LineString",
+                points: geo_slice_points(
+                    &scan.points, from, to),
+                ring_starts: [0]
+            });
+        } else {
+            var ring_starts: List<Int> = [];
+            var r = 0;
+            while r < scan.ring_starts.len() {
+                let at = scan.ring_starts[r];
+                if at >= from && at < to {
+                    ring_starts.push(at - from);
+                }
+                r = r + 1;
+            }
+            if ring_starts.len() == 0 {
+                return geo_geometry_set_error(
+                    &"WKT MULTIPOLYGON part has no rings");
+            }
+            r = 0;
+            while r < ring_starts.len() {
+                var ring_end = to - from;
+                if r + 1 < ring_starts.len() {
+                    ring_end = ring_starts[r + 1];
+                }
+                if ring_end - ring_starts[r] < 4 {
+                    return geo_geometry_set_error(
+                        &"WKT POLYGON ring needs four or more positions");
+                }
+                r = r + 1;
+            }
+            geometries.push(GeoGeometry {
+                ok: true, error: "", kind: "Polygon",
+                points: geo_slice_points(
+                    &scan.points, from, to),
+                ring_starts: ring_starts
+            });
+        }
+        p = p + 1;
+    }
+    return GeoGeometrySet {
+        ok: true, error: "",
+        kind: kind.slice(0, kind.len()),
+        geometries: geometries, sets: []
+    };
+}
+fn geo_wkt_positions(points: &List<GeoPoint>) -> String {
+    var out = "";
+    var i = 0;
+    while i < points.len() {
+        if i > 0 {
+            out += ", ";
+        }
+        out += geo_format_coord(points[i].lon) + " "
+            + geo_format_coord(points[i].lat);
+        i = i + 1;
+    }
+    return out;
+}
+// WKT for a set ("" for Feature kinds, which have no
+// WKT form, and for !ok sets). Empty multi / collection
+// sets serialize as TYPE EMPTY.
+fn geo_wkt_geometry_set(s: &GeoGeometrySet) -> String {
+    if !s.ok {
+        return "";
+    }
+    if s.kind == "Point" || s.kind == "LineString"
+        || s.kind == "Polygon" {
+        if s.geometries.len() == 0 {
+            return "";
+        }
+        let g = &s.geometries[0];
+        if g.points.len() == 0 {
+            return geo_wkt_empty(&g.kind);
+        }
+        if g.kind == "Point" {
+            return geo_wkt_point(&g.points[0]);
+        }
+        if g.kind == "LineString" {
+            return geo_wkt_line(&g.points);
+        }
+        let rings = geo_geometry_rings(g);
+        return geo_wkt_polygon(&rings);
+    }
+    if s.kind == "MultiPoint" {
+        if s.geometries.len() == 0 {
+            return "MULTIPOINT EMPTY";
+        }
+        var out = "MULTIPOINT(";
+        var i = 0;
+        while i < s.geometries.len() {
+            if i > 0 {
+                out += ", ";
+            }
+            out += "(" + geo_wkt_positions(
+                &s.geometries[i].points) + ")";
+            i = i + 1;
+        }
+        out += ")";
+        return out;
+    }
+    if s.kind == "MultiLineString" {
+        if s.geometries.len() == 0 {
+            return "MULTILINESTRING EMPTY";
+        }
+        var out = "MULTILINESTRING(";
+        var i = 0;
+        while i < s.geometries.len() {
+            if i > 0 {
+                out += ", ";
+            }
+            out += "(" + geo_wkt_positions(
+                &s.geometries[i].points) + ")";
+            i = i + 1;
+        }
+        out += ")";
+        return out;
+    }
+    if s.kind == "MultiPolygon" {
+        if s.geometries.len() == 0 {
+            return "MULTIPOLYGON EMPTY";
+        }
+        var out = "MULTIPOLYGON(";
+        var i = 0;
+        while i < s.geometries.len() {
+            if i > 0 {
+                out += ", ";
+            }
+            out += "(";
+            let rings = geo_geometry_rings(
+                &s.geometries[i]);
+            var r = 0;
+            while r < rings.len() {
+                if r > 0 {
+                    out += ", ";
+                }
+                out += "(" + geo_wkt_positions(&rings[r])
+                    + ")";
+                r = r + 1;
+            }
+            out += ")";
+            i = i + 1;
+        }
+        out += ")";
+        return out;
+    }
+    if s.kind == "GeometryCollection" {
+        if s.sets.len() == 0 {
+            return "GEOMETRYCOLLECTION EMPTY";
+        }
+        var out = "GEOMETRYCOLLECTION(";
+        var i = 0;
+        while i < s.sets.len() {
+            if i > 0 {
+                out += ", ";
+            }
+            out += geo_wkt_geometry_set(&s.sets[i]);
+            i = i + 1;
+        }
+        out += ")";
+        return out;
+    }
+    return "";
+}
+
+// ---- contains / area / perimeter over geometries ----
+// Boundary counts as contained (the "covers" reading):
+// a point on a polygon edge, including a hole edge, is
+// contained; a point strictly inside a hole is not.
+// Ring tests unwrap longitudes near the point, so
+// antimeridian-crossing rings work like geo_point_in_ring.
+fn geo_point_on_segment_deg(p: &GeoPoint, a: &GeoPoint,
+                            b: &GeoPoint) -> Bool {
+    let ax = geo_unwrap_lon_near(a.lon, p.lon);
+    let bx = geo_unwrap_lon_near(b.lon, ax);
+    let cross = (bx - ax) * (p.lat - a.lat)
+        - (b.lat - a.lat) * (p.lon - ax);
+    if geo_abs(cross) > 0.000000001 {
+        return false;
+    }
+    let dot = (p.lon - ax) * (p.lon - bx)
+        + (p.lat - a.lat) * (p.lat - b.lat);
+    return dot <= 0.000000001;
+}
+fn geo_point_on_ring_boundary(p: &GeoPoint,
+                              ring: &List<GeoPoint>)
+        -> Bool {
+    if ring.len() == 0 {
+        return false;
+    }
+    var i = 0;
+    while i < ring.len() {
+        let j = (i + 1) % ring.len();
+        if geo_point_on_segment_deg(
+                p, &ring[i], &ring[j]) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+fn geo_geometry_contains_point(g: &GeoGeometry,
+                               p: &GeoPoint) -> Bool {
+    if !g.ok || geo_is_nan(p.lat) || geo_is_nan(p.lon) {
+        return false;
+    }
+    if g.kind == "Point" {
+        return g.points.len() > 0
+            && g.points[0].lat == p.lat
+            && geo_lon_delta(g.points[0].lon, p.lon) == 0.0;
+    }
+    if g.kind == "LineString" {
+        var i = 1;
+        while i < g.points.len() {
+            if geo_point_on_segment_deg(
+                    p, &g.points[i - 1], &g.points[i]) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+    if g.kind == "Polygon" {
+        let rings = geo_geometry_rings(g);
+        if rings.len() == 0 {
+            return false;
+        }
+        if geo_point_on_ring_boundary(p, &rings[0]) {
+            return true;
+        }
+        if !geo_point_in_ring(p, &rings[0]) {
+            return false;
+        }
+        var r = 1;
+        while r < rings.len() {
+            if geo_point_on_ring_boundary(p, &rings[r]) {
+                return true;
+            }
+            if geo_point_in_ring(p, &rings[r]) {
+                return false;
+            }
+            r = r + 1;
+        }
+        return true;
+    }
+    return false;
+}
+fn geo_geometry_set_contains_point(s: &GeoGeometrySet,
+                                   p: &GeoPoint) -> Bool {
+    if !s.ok {
+        return false;
+    }
+    var i = 0;
+    while i < s.geometries.len() {
+        if geo_geometry_contains_point(
+                &s.geometries[i], p) {
+            return true;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < s.sets.len() {
+        if geo_geometry_set_contains_point(&s.sets[i], p) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+// Spherical area: exterior ring minus holes, km^2.
+fn geo_geometry_area_km2(g: &GeoGeometry) -> Float {
+    if !g.ok || g.kind != "Polygon" {
+        return 0.0;
+    }
+    let rings = geo_geometry_rings(g);
+    if rings.len() == 0 {
+        return 0.0;
+    }
+    var area = geo_polygon_area_km2(&rings[0]);
+    var r = 1;
+    while r < rings.len() {
+        area = area - geo_polygon_area_km2(&rings[r]);
+        r = r + 1;
+    }
+    if area < 0.0 {
+        return 0.0;
+    }
+    return area;
+}
+fn geo_geometry_set_area_km2(s: &GeoGeometrySet) -> Float {
+    if !s.ok {
+        return 0.0;
+    }
+    var total = 0.0;
+    var i = 0;
+    while i < s.geometries.len() {
+        total = total
+            + geo_geometry_area_km2(&s.geometries[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < s.sets.len() {
+        total = total + geo_geometry_set_area_km2(&s.sets[i]);
+        i = i + 1;
+    }
+    return total;
+}
+// Perimeter: polygon rings (exterior + holes) or line
+// length, km.
+fn geo_geometry_perimeter_km(g: &GeoGeometry) -> Float {
+    if !g.ok {
+        return 0.0;
+    }
+    if g.kind == "LineString" {
+        return geo_path_length_km(&g.points);
+    }
+    if g.kind == "Polygon" {
+        let rings = geo_geometry_rings(g);
+        var total = 0.0;
+        var r = 0;
+        while r < rings.len() {
+            total = total
+                + geo_polygon_perimeter_km(&rings[r]);
+            r = r + 1;
+        }
+        return total;
+    }
+    return 0.0;
+}
+fn geo_geometry_set_perimeter_km(s: &GeoGeometrySet)
+        -> Float {
+    if !s.ok {
+        return 0.0;
+    }
+    var total = 0.0;
+    var i = 0;
+    while i < s.geometries.len() {
+        total = total
+            + geo_geometry_perimeter_km(&s.geometries[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < s.sets.len() {
+        total = total
+            + geo_geometry_set_perimeter_km(&s.sets[i]);
+        i = i + 1;
+    }
+    return total;
+}
