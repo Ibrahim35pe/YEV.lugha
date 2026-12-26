@@ -21,6 +21,29 @@ yev_rt_die:
 yev_rt_memcpy:
     jmp memcpy@PLT
 
+# ---- ignore SIGPIPE (closure17-e parity) ----
+# Same raw rt_sigaction as the syscall runtime: writes to a
+# closed pipe/socket must fail with EPIPE (which
+# yev_rt_write_checked reports), not kill the process. The
+# syscall entry (_start) already did this; the libc entry
+# wrapper now calls it too, like AArch64.
+    .globl yev_rt_ignore_sigpipe
+yev_rt_ignore_sigpipe:
+    sub rsp, 48
+    mov qword ptr [rsp], 1
+    mov qword ptr [rsp + 8], 0
+    mov qword ptr [rsp + 16], 0
+    mov qword ptr [rsp + 24], 0
+    mov qword ptr [rsp + 32], 0
+    mov rax, 13
+    mov rdi, 13
+    mov rsi, rsp
+    xor edx, edx
+    mov r10, 8
+    syscall
+    add rsp, 48
+    ret
+
 # ---- write_checked: rdi=fd, rsi=buf, rdx=len -> rax=bool ----
 yev_rt_write_checked:
     push rbx

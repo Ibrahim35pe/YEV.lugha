@@ -807,8 +807,8 @@ def ml_checks(exe, tmp):
     check(ok == "true" and shape == [4, 2]
           and np.allclose(data, expected.flatten(), atol=2e-6),
           "ml: Resize axes subset", f"{ok} {err} {shape}")
-    # Cubic landed in batch 14; antialias is the
-    # still-refused Resize form.
+    # Cubic landed in batch 14; antialias landed in
+    # batch 16 (this form now runs).
     m = model([node("Resize", ["X", "roi", "", "sizes"],
                     ["Y"], [attr_string("mode", "cubic"),
                             attr_int("antialias", 1)])],
@@ -816,8 +816,8 @@ def ml_checks(exe, tmp):
     ok, err, detail, shape, data = onnx_result(
         run_onnx(exe, tmp, "resize_cubic", m,
                  [1, 1, 2, 2], list(x.flatten())))
-    check(ok == "false" and err == 5 and detail == "Resize",
-          "ml: Resize antialias refused by name",
+    check(ok == "true",
+          "ml: Resize antialias runs (batch 16)",
           f"{ok} {err} {detail}")
     # Pad reflect / edge vs NumPy.
     xp = np.arange(6.0).reshape(2, 3)

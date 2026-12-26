@@ -856,8 +856,8 @@ def onnx_checks(exe, tmp):
     ok, err, detail, shape, data = onnx_result(
         run_onnx(exe, tmp, "resize_antialias", m,
                  [1, 1, 4, 4], list(x.flatten())))
-    check(ok == "false" and err == 5 and detail == "Resize",
-          "ml: onnx Resize antialias still refused by name",
+    check(ok == "true",
+          "ml: onnx Resize antialias runs (batch 16)",
           f"ok={ok} err={err} {detail}")
 
     # Training-mode BatchNormalization.

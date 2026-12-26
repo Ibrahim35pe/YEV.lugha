@@ -15,6 +15,78 @@ yev_rt_die:
     mov x0, 101
     bl exit
 
+// ---- call-depth guard (closure17-e parity with x86-64) ----
+// Deep recursion dies cleanly with exit 101, no segfault.
+// Same global counter and 60000 limit as both x86-64
+// runtimes (threads share the counter, as there). Clobbers
+// only x9-x12, so argument registers x0-x7/d0-d7 and the
+// return registers x0/d0 survive; the die path branches
+// (never returns), so x30 needs no saving here.
+    .globl yev_rt_depth_enter
+yev_rt_depth_enter:
+    adrp x9, yev_call_depth
+    add x9, x9, :lo12:yev_call_depth
+.Ldepth_enter_retry:
+    ldaxr x10, [x9]
+    add x11, x10, 1
+    stlxr w12, x11, [x9]
+    cbnz w12, .Ldepth_enter_retry
+    movz x12, 60000
+    cmp x11, x12
+    b.gt .Ldepth_die
+    ret
+.Ldepth_die:
+    adrp x0, .Lmsg_stack_overflow
+    add x0, x0, :lo12:.Lmsg_stack_overflow
+    b yev_rt_die
+    .globl yev_rt_depth_exit
+yev_rt_depth_exit:
+    adrp x9, yev_call_depth
+    add x9, x9, :lo12:yev_call_depth
+.Ldepth_exit_retry:
+    ldaxr x10, [x9]
+    sub x11, x10, 1
+    stlxr w12, x11, [x9]
+    cbnz w12, .Ldepth_exit_retry
+    ret
+    .section .rodata
+.Lmsg_stack_overflow: .asciz "stack overflow (call depth limit)"
+    .section .bss
+    .align 3
+    .globl yev_call_depth
+yev_call_depth: .zero 8
+    .text
+    .align 2
+
+// ---- ignore SIGPIPE (closure17-e parity) ----
+// Writes to a closed pipe/socket must fail with EPIPE
+// (which the write helpers report), not kill the process.
+// Raw rt_sigaction (asm-generic 134, sigsetsize 8), the
+// same shape as the x86-64 syscall runtime; works under
+// bionic and glibc. Preserves x0/x1 (argc/argv).
+    .globl yev_rt_ignore_sigpipe
+yev_rt_ignore_sigpipe:
+    stp x29, x30, [sp, -80]!
+    mov x29, sp
+    str x0, [sp, 16]
+    str x1, [sp, 24]
+    mov x9, 1
+    str x9, [sp, 32]
+    str xzr, [sp, 40]
+    str xzr, [sp, 48]
+    str xzr, [sp, 56]
+    str xzr, [sp, 64]
+    mov x0, 13
+    add x1, sp, 32
+    mov x2, 0
+    mov x3, 8
+    mov x8, 134
+    svc 0
+    ldr x0, [sp, 16]
+    ldr x1, [sp, 24]
+    ldp x29, x30, [sp], 80
+    ret
+
 // ---- allocator: bump arena + size-class free bins + GC ----
 // Closure batch 9: the same arena allocator as the x86-64
 // runtimes (batches 8/9), translated for AArch64. Blocks

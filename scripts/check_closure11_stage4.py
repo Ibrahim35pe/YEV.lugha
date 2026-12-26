@@ -22,6 +22,7 @@ Uses ./target/release/yevc (build it first).
 """
 import binascii
 import os
+import re
 import socket
 import sqlite3
 import ssl
@@ -276,8 +277,12 @@ def sqlite_checks(tmp):
           "sqlite rtree constraint message", out)
     check("contentless FTS table stores no content" in out,
           "sqlite contentless rows refusal", out)
-    check("virtual table rows are not readable" in out,
-          "sqlite dbstat rows refusal", out)
+    # Closure batch 18: dbstat rows are computed from
+    # the page image instead of refused.
+    d_rows = re.search(r"d_rows (\d+) err=\n", out)
+    check(d_rows is not None
+          and int(d_rows.group(1)) > 10,
+          "sqlite dbstat rows readable", out)
 
     conn = sqlite3.connect(db_path)
     integrity(conn, "yev-created vtab")
