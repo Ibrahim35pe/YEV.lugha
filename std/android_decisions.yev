@@ -1,0 +1,744 @@
+// YEV standard library: Android IME, exact-alarm and
+// AAB split decision layer (written in YEV) -- closure
+// batch 11, stages 10-13.
+//
+// docs/closure-stage10.md lists Android remainders
+// including "IME InputConnection, scheduled reminders /
+// exact alarm (permission decision), AAB splits". This
+// unit is the platform-independent decision layer for
+// those three, in the same style as
+// std/device_adapters.yev: the Android bridge supplies
+// facts (EditorInfo fields, SDK level,
+// canScheduleExactAlarms, device spec), this layer
+// decides, and the constants mirror the Android SDK
+// exactly so both sides decide identically. No device
+// is touched; device proof is the last stage, as
+// ordered. Nothing here is in yev.device / yev.media.
+//
+// 1. IME: EditorInfo inputType / imeOptions decoding
+//    into a keyboard plan (class, variation, password
+//    handling -- no suggestions, no learning -- action
+//    button, multiline, enter-key behaviour), the
+//    InputConnection composing-text state machine
+//    (setComposingText / commitText /
+//    finishComposingText / deleteSurroundingText /
+//    selection), and the manifest service declaration
+//    an IME must ship. Offsets inside the state machine
+//    are codepoint indices; conversion helpers to and
+//    from Android's UTF-16 code-unit offsets are
+//    provided for the bridge.
+//
+// 2. Exact alarms: the permission decision across SDK
+//    levels (no permission before 31,
+//    SCHEDULE_EXACT_ALARM user grant on 31+,
+//    USE_EXACT_ALARM auto-grant on 33+ only for
+//    alarm-clock / calendar categories), the fallback
+//    ladder (exact-and-allow-while-idle -> exact ->
+//    window -> inexact), the idle quota decision, and
+//    the manifest / Settings-intent strings.
+//
+// 3. AAB splits: split selection for a device spec
+//    (ABI by device preference order, density bucket
+//    smallest-not-smaller, language exact -> language
+//    -> default), split naming as bundletool produces
+//    it, the 64-bit requirement decision, and feature
+//    module delivery-mode decision (install-time /
+//    on-demand / conditional).
+
+fn and11_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+
+// ---------- IME: EditorInfo decoding ----------
+
+// InputType classes (android.text.InputType).
+const AND11_INPUT_CLASS_TEXT: Int = 1;
+const AND11_INPUT_CLASS_NUMBER: Int = 2;
+const AND11_INPUT_CLASS_PHONE: Int = 3;
+const AND11_INPUT_CLASS_DATETIME: Int = 4;
+// Text variations.
+const AND11_TEXT_VAR_URI: Int = 16;
+const AND11_TEXT_VAR_EMAIL: Int = 32;
+const AND11_TEXT_VAR_PASSWORD: Int = 128;
+const AND11_TEXT_VAR_VISIBLE_PASSWORD: Int = 144;
+const AND11_TEXT_VAR_WEB_EMAIL: Int = 208;
+const AND11_TEXT_VAR_WEB_PASSWORD: Int = 224;
+// Text flags.
+const AND11_TEXT_FLAG_CAP_CHARACTERS: Int = 4096;
+const AND11_TEXT_FLAG_CAP_WORDS: Int = 8192;
+const AND11_TEXT_FLAG_CAP_SENTENCES: Int = 16384;
+const AND11_TEXT_FLAG_AUTO_CORRECT: Int = 32768;
+const AND11_TEXT_FLAG_AUTO_COMPLETE: Int = 65536;
+const AND11_TEXT_FLAG_MULTI_LINE: Int = 131072;
+const AND11_TEXT_FLAG_NO_SUGGESTIONS: Int = 524288;
+// Number flags.
+const AND11_NUMBER_FLAG_SIGNED: Int = 4096;
+const AND11_NUMBER_FLAG_DECIMAL: Int = 8192;
+// EditorInfo imeOptions actions.
+const AND11_IME_ACTION_UNSPECIFIED: Int = 0;
+const AND11_IME_ACTION_NONE: Int = 1;
+const AND11_IME_ACTION_GO: Int = 2;
+const AND11_IME_ACTION_SEARCH: Int = 3;
+const AND11_IME_ACTION_SEND: Int = 4;
+const AND11_IME_ACTION_NEXT: Int = 5;
+const AND11_IME_ACTION_DONE: Int = 6;
+const AND11_IME_ACTION_PREVIOUS: Int = 7;
+// imeOptions flags.
+const AND11_IME_FLAG_NO_FULLSCREEN: Int = 33554432;
+const AND11_IME_FLAG_NO_EXTRACT_UI: Int = 268435456;
+const AND11_IME_FLAG_NO_ENTER_ACTION: Int = 1073741824;
+
+const AND11_KB_TEXT: Int = 0;
+const AND11_KB_NUMBER: Int = 1;
+const AND11_KB_PHONE: Int = 2;
+const AND11_KB_DATETIME: Int = 3;
+const AND11_KB_EMAIL: Int = 4;
+const AND11_KB_URI: Int = 5;
+const AND11_KB_PASSWORD: Int = 6;
+
+struct And11ImePlan {
+    keyboard: Int,
+    action: Int,
+    action_label: String,
+    multiline: Bool,
+    suggestions: Bool,
+    autocorrect: Bool,
+    password: Bool,
+    // Password fields must not learn / personalise.
+    learning_allowed: Bool,
+    enter_inserts_newline: Bool,
+    signed: Bool,
+    decimal: Bool,
+    fullscreen_allowed: Bool
+}
+fn and11_ime_action_label(action: Int) -> String {
+    if action == AND11_IME_ACTION_GO {
+        return "Go";
+    }
+    if action == AND11_IME_ACTION_SEARCH {
+        return "Search";
+    }
+    if action == AND11_IME_ACTION_SEND {
+        return "Send";
+    }
+    if action == AND11_IME_ACTION_NEXT {
+        return "Next";
+    }
+    if action == AND11_IME_ACTION_DONE {
+        return "Done";
+    }
+    if action == AND11_IME_ACTION_PREVIOUS {
+        return "Previous";
+    }
+    return "";
+}
+fn and11_ime_plan(input_type: Int, ime_options: Int)
+        -> And11ImePlan {
+    let input_class = input_type & 15;
+    let variation = input_type & 4080;
+    let flags = input_type & 1044480;
+    var keyboard = AND11_KB_TEXT;
+    var password = false;
+    if input_class == AND11_INPUT_CLASS_NUMBER {
+        keyboard = AND11_KB_NUMBER;
+        password = variation == 16;
+    } else if input_class == AND11_INPUT_CLASS_PHONE {
+        keyboard = AND11_KB_PHONE;
+    } else if input_class == AND11_INPUT_CLASS_DATETIME {
+        keyboard = AND11_KB_DATETIME;
+    } else if variation == AND11_TEXT_VAR_EMAIL
+        || variation == AND11_TEXT_VAR_WEB_EMAIL {
+        keyboard = AND11_KB_EMAIL;
+    } else if variation == AND11_TEXT_VAR_URI {
+        keyboard = AND11_KB_URI;
+    } else if variation == AND11_TEXT_VAR_PASSWORD
+        || variation == AND11_TEXT_VAR_VISIBLE_PASSWORD
+        || variation == AND11_TEXT_VAR_WEB_PASSWORD {
+        keyboard = AND11_KB_PASSWORD;
+        password = variation != AND11_TEXT_VAR_VISIBLE_PASSWORD;
+    }
+    let multiline =
+        (flags & AND11_TEXT_FLAG_MULTI_LINE) != 0;
+    var action = ime_options & 255;
+    if multiline
+        || (ime_options & AND11_IME_FLAG_NO_ENTER_ACTION)
+            != 0 {
+        // Enter inserts a newline; no action button
+        // unless the app asked for one explicitly via
+        // a non-multiline field.
+        if multiline {
+            action = AND11_IME_ACTION_NONE;
+        }
+    }
+    if action == AND11_IME_ACTION_UNSPECIFIED {
+        action = AND11_IME_ACTION_DONE;
+    }
+    let no_suggestions = password
+        || (flags & AND11_TEXT_FLAG_NO_SUGGESTIONS) != 0
+        || keyboard == AND11_KB_EMAIL
+        || keyboard == AND11_KB_URI;
+    return And11ImePlan {
+        keyboard: keyboard,
+        action: action,
+        action_label: and11_ime_action_label(action),
+        multiline: multiline,
+        suggestions: !no_suggestions,
+        autocorrect: !no_suggestions
+            && (flags & AND11_TEXT_FLAG_AUTO_CORRECT)
+                != 0,
+        password: password,
+        learning_allowed: !password,
+        enter_inserts_newline: multiline,
+        signed: input_class == AND11_INPUT_CLASS_NUMBER
+            && (flags & AND11_NUMBER_FLAG_SIGNED) != 0,
+        decimal: input_class == AND11_INPUT_CLASS_NUMBER
+            && (flags & AND11_NUMBER_FLAG_DECIMAL) != 0,
+        fullscreen_allowed:
+            (ime_options
+                & AND11_IME_FLAG_NO_FULLSCREEN) == 0
+            && (ime_options
+                & AND11_IME_FLAG_NO_EXTRACT_UI) == 0
+    };
+}
+// Manifest fragment declaring the IME service.
+fn and11_ime_manifest_service(service_class: &String,
+                              label: &String) -> String {
+    return "<service android:name=\"" + service_class
+        + "\" android:label=\"" + label
+        + "\" android:permission="
+        + "\"android.permission.BIND_INPUT_METHOD\""
+        + " android:exported=\"true\">\n"
+        + "  <intent-filter>\n"
+        + "    <action android:name="
+        + "\"android.view.InputMethod\" />\n"
+        + "  </intent-filter>\n"
+        + "  <meta-data android:name="
+        + "\"android.view.im\""
+        + " android:resource=\"@xml/method\" />\n"
+        + "</service>";
+}
+
+// ---------- IME: composing-text state machine ----------
+
+// Text is held as a YEV String; selection and composing
+// offsets are codepoint indices. -1 composing = none.
+struct And11ImeState {
+    text: String,
+    selection_start: Int,
+    selection_end: Int,
+    composing_start: Int,
+    composing_end: Int
+}
+fn and11_ime_state_new(text: &String) -> And11ImeState {
+    let count = and11_codepoint_count(text);
+    return And11ImeState {
+        text: and11_copy(text),
+        selection_start: count,
+        selection_end: count,
+        composing_start: 0 - 1,
+        composing_end: 0 - 1
+    };
+}
+fn and11_codepoint_count(text: &String) -> Int {
+    var count = 0;
+    var pos = 0;
+    while pos < text.len() {
+        pos = pos + and11_utf8_step(text, pos);
+        count = count + 1;
+    }
+    return count;
+}
+fn and11_utf8_step(text: &String, pos: Int) -> Int {
+    if pos >= text.len() {
+        return 0;
+    }
+    let b = text.byte_at(pos);
+    if b < 128 {
+        return 1;
+    }
+    if b >= 240 {
+        return 4;
+    }
+    if b >= 224 {
+        return 3;
+    }
+    if b >= 192 {
+        return 2;
+    }
+    return 1;
+}
+// Byte offset of codepoint index `index` (clamped).
+fn and11_byte_offset(text: &String, index: Int) -> Int {
+    var count = 0;
+    var pos = 0;
+    while pos < text.len() && count < index {
+        pos = pos + and11_utf8_step(text, pos);
+        count = count + 1;
+    }
+    return pos;
+}
+// UTF-16 code units in text (Android offsets).
+fn and11_utf16_length(text: &String) -> Int {
+    var units = 0;
+    var pos = 0;
+    while pos < text.len() {
+        let step = and11_utf8_step(text, pos);
+        if step == 4 {
+            units = units + 2;
+        } else {
+            units = units + 1;
+        }
+        pos = pos + step;
+    }
+    return units;
+}
+// Convert a codepoint index to a UTF-16 offset.
+fn and11_to_utf16_offset(text: &String, index: Int)
+        -> Int {
+    let byte_at = and11_byte_offset(text, index);
+    return and11_utf16_length(
+        &text.slice(0, byte_at));
+}
+fn and11_ime_replace(state: &mut And11ImeState,
+                     start: Int, end: Int,
+                     replacement: &String) -> Unit {
+    let total = and11_codepoint_count(&state.text);
+    var from = start;
+    var to = end;
+    if from < 0 {
+        from = 0;
+    }
+    if to > total {
+        to = total;
+    }
+    if to < from {
+        to = from;
+    }
+    let head = state.text.slice(
+        0, and11_byte_offset(&state.text, from));
+    let tail = state.text.slice(
+        and11_byte_offset(&state.text, to),
+        state.text.len());
+    state.text = head + replacement + tail;
+}
+// setComposingText: replace the composing region (or
+// the selection) and mark the new text composing.
+// new_cursor is relative to the end of the inserted
+// text (Android semantics: 1 = just after it).
+fn and11_ime_set_composing(state: &mut And11ImeState,
+                           composing: &String,
+                           new_cursor: Int) -> Unit {
+    var start = state.selection_start;
+    var end = state.selection_end;
+    if state.composing_start >= 0 {
+        start = state.composing_start;
+        end = state.composing_end;
+    }
+    and11_ime_replace(state, start, end, composing);
+    let inserted = and11_codepoint_count(composing);
+    state.composing_start = start;
+    state.composing_end = start + inserted;
+    var cursor = start + inserted + new_cursor - 1;
+    if cursor < 0 {
+        cursor = 0;
+    }
+    state.selection_start = cursor;
+    state.selection_end = cursor;
+}
+// commitText: replace composing region / selection with
+// final text; composing ends.
+fn and11_ime_commit(state: &mut And11ImeState,
+                    committed: &String,
+                    new_cursor: Int) -> Unit {
+    var start = state.selection_start;
+    var end = state.selection_end;
+    if state.composing_start >= 0 {
+        start = state.composing_start;
+        end = state.composing_end;
+    }
+    and11_ime_replace(state, start, end, committed);
+    let inserted = and11_codepoint_count(committed);
+    state.composing_start = 0 - 1;
+    state.composing_end = 0 - 1;
+    var cursor = start + inserted + new_cursor - 1;
+    if cursor < 0 {
+        cursor = 0;
+    }
+    state.selection_start = cursor;
+    state.selection_end = cursor;
+}
+fn and11_ime_finish_composing(
+        state: &mut And11ImeState) -> Unit {
+    state.composing_start = 0 - 1;
+    state.composing_end = 0 - 1;
+}
+// deleteSurroundingText(before, after): deletes around
+// the selection, never inside the composing region
+// (Android keeps composing text intact; deletion stops
+// at its boundary).
+fn and11_ime_delete_surrounding(
+        state: &mut And11ImeState,
+        before: Int, after: Int) -> Unit {
+    var start = state.selection_start - before;
+    var end = state.selection_end + after;
+    if state.composing_start >= 0 {
+        if start < state.composing_start
+            && state.selection_start
+                >= state.composing_start {
+            start = state.composing_start;
+        }
+        if end > state.composing_end
+            && state.selection_end
+                <= state.composing_end {
+            end = state.composing_end;
+        }
+    }
+    if start < 0 {
+        start = 0;
+    }
+    // Delete [start, selection_start) and
+    // [selection_end, end) as two replacements.
+    and11_ime_replace(state, state.selection_end, end,
+                      &"");
+    and11_ime_replace(state, start,
+                      state.selection_start, &"");
+    let shift = state.selection_start - start;
+    state.selection_start = start;
+    state.selection_end = state.selection_end - shift;
+    if state.composing_start >= 0 {
+        state.composing_start =
+            state.composing_start - shift;
+        state.composing_end =
+            state.composing_end - shift;
+    }
+}
+fn and11_ime_set_selection(state: &mut And11ImeState,
+                           start: Int, end: Int)
+        -> Bool {
+    let total = and11_codepoint_count(&state.text);
+    if start < 0 || end < start || end > total {
+        return false;
+    }
+    state.selection_start = start;
+    state.selection_end = end;
+    return true;
+}
+fn and11_ime_text_before_cursor(
+        state: &And11ImeState, count: Int) -> String {
+    var start = state.selection_start - count;
+    if start < 0 {
+        start = 0;
+    }
+    return state.text.slice(
+        and11_byte_offset(&state.text, start),
+        and11_byte_offset(
+            &state.text, state.selection_start));
+}
+
+// ---------- exact alarms ----------
+
+const AND11_ALARM_RTC_WAKEUP: Int = 0;
+const AND11_ALARM_RTC: Int = 1;
+const AND11_ALARM_ELAPSED_WAKEUP: Int = 2;
+const AND11_ALARM_ELAPSED: Int = 3;
+
+const AND11_ALARM_CAT_OTHER: Int = 0;
+const AND11_ALARM_CAT_ALARM_CLOCK: Int = 1;
+const AND11_ALARM_CAT_CALENDAR: Int = 2;
+const AND11_ALARM_CAT_REMINDER: Int = 3;
+
+const AND11_ALARM_ACT_EXACT_IDLE: Int = 0;
+const AND11_ALARM_ACT_EXACT: Int = 1;
+const AND11_ALARM_ACT_WINDOW: Int = 2;
+const AND11_ALARM_ACT_INEXACT: Int = 3;
+const AND11_ALARM_ACT_REQUEST_PERMISSION: Int = 4;
+
+struct And11AlarmDecision {
+    action: Int,
+    // Manifest permission to declare, "" for none.
+    permission: String,
+    // Settings intent action when the user must grant,
+    // "" otherwise.
+    settings_action: String,
+    reason: String
+}
+// can_schedule_exact is AlarmManager.
+// canScheduleExactAlarms() (true pre-31 by definition).
+// needs_idle: the alarm must fire in Doze.
+// exact_required: false allows the window/inexact
+// fallback instead of asking the user.
+fn and11_alarm_decide(sdk: Int,
+                      can_schedule_exact: Bool,
+                      category: Int,
+                      needs_idle: Bool,
+                      exact_required: Bool)
+        -> And11AlarmDecision {
+    if sdk < 31 {
+        return And11AlarmDecision {
+            action: if needs_idle {
+                AND11_ALARM_ACT_EXACT_IDLE
+            } else {
+                AND11_ALARM_ACT_EXACT
+            },
+            permission: "",
+            settings_action: "",
+            reason: "no exact-alarm permission "
+                + "before SDK 31"
+        };
+    }
+    let use_exact_eligible = sdk >= 33
+        && (category == AND11_ALARM_CAT_ALARM_CLOCK
+            || category == AND11_ALARM_CAT_CALENDAR);
+    if can_schedule_exact || use_exact_eligible {
+        return And11AlarmDecision {
+            action: if needs_idle {
+                AND11_ALARM_ACT_EXACT_IDLE
+            } else {
+                AND11_ALARM_ACT_EXACT
+            },
+            permission: if use_exact_eligible
+                && !can_schedule_exact {
+                "android.permission.USE_EXACT_ALARM"
+            } else {
+                "android.permission"
+                    + ".SCHEDULE_EXACT_ALARM"
+            },
+            settings_action: "",
+            reason: if use_exact_eligible {
+                "USE_EXACT_ALARM auto-grant for "
+                    + "alarm-clock/calendar category"
+            } else {
+                "exact alarms granted"
+            }
+        };
+    }
+    if exact_required {
+        return And11AlarmDecision {
+            action: AND11_ALARM_ACT_REQUEST_PERMISSION,
+            permission: "android.permission"
+                + ".SCHEDULE_EXACT_ALARM",
+            settings_action: "android.settings"
+                + ".REQUEST_SCHEDULE_EXACT_ALARM",
+            reason: "user grant required on SDK 31+"
+        };
+    }
+    return And11AlarmDecision {
+        action: if needs_idle {
+            AND11_ALARM_ACT_WINDOW
+        } else {
+            AND11_ALARM_ACT_INEXACT
+        },
+        permission: "android.permission"
+            + ".SCHEDULE_EXACT_ALARM",
+        settings_action: "",
+        reason: "exact not granted; inexact fallback"
+    };
+}
+// setExactAndAllowWhileIdle quota while idle: about one
+// alarm per 9 minutes per app unless whitelisted.
+// Returns true when an idle-exact alarm may be set now.
+fn and11_alarm_idle_quota_ok(last_idle_alarm_ms: Int,
+                             now_ms: Int,
+                             whitelisted: Bool) -> Bool {
+    if whitelisted {
+        return true;
+    }
+    if last_idle_alarm_ms <= 0 {
+        return true;
+    }
+    return now_ms - last_idle_alarm_ms >= 540000;
+}
+
+// ---------- AAB splits ----------
+
+// Density buckets (dpi) and split names.
+fn and11_density_buckets() -> List<Int> {
+    return [120, 160, 213, 240, 320, 480, 640];
+}
+fn and11_density_name(dpi: Int) -> String {
+    if dpi == 120 { return "ldpi"; }
+    if dpi == 160 { return "mdpi"; }
+    if dpi == 213 { return "tvdpi"; }
+    if dpi == 240 { return "hdpi"; }
+    if dpi == 320 { return "xhdpi"; }
+    if dpi == 480 { return "xxhdpi"; }
+    if dpi == 640 { return "xxxhdpi"; }
+    return "nodpi";
+}
+// Smallest bucket not smaller than the device dpi, so
+// assets scale down, never up; largest when above all.
+fn and11_density_bucket(device_dpi: Int) -> Int {
+    let buckets = and11_density_buckets();
+    var i = 0;
+    while i < buckets.len() {
+        if buckets[i] >= device_dpi {
+            return buckets[i];
+        }
+        i = i + 1;
+    }
+    return buckets[buckets.len() - 1];
+}
+fn and11_split_name(kind: &String, value: &String)
+        -> String {
+    // bundletool naming: config.<value> splits, with
+    // '-' in ABI names becoming '_'.
+    var cleaned = "";
+    var i = 0;
+    while i < value.len() {
+        let b = value.byte_at(i);
+        if b == 45 {
+            cleaned += "_";
+        } else {
+            cleaned += byte_string(b);
+        }
+        i = i + 1;
+    }
+    if kind.len() == 0 {
+        return "config." + cleaned;
+    }
+    return "config." + cleaned;
+}
+// Choose the ABI split: first device-preferred ABI the
+// bundle ships. "" when none matches (install fails).
+fn and11_choose_abi(device_abis: &List<String>,
+                    bundle_abis: &List<String>)
+        -> String {
+    var i = 0;
+    while i < device_abis.len() {
+        var j = 0;
+        while j < bundle_abis.len() {
+            if &device_abis[i] == &bundle_abis[j] {
+                return and11_copy(&device_abis[i]);
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+fn and11_abi_is_64bit(abi: &String) -> Bool {
+    return abi == &"arm64-v8a" || abi == &"x86_64";
+}
+// Play 64-bit requirement: a bundle with native code
+// must ship a 64-bit ABI split.
+fn and11_bundle_64bit_ok(bundle_abis: &List<String>,
+                         has_native_code: Bool) -> Bool {
+    if !has_native_code {
+        return true;
+    }
+    var i = 0;
+    while i < bundle_abis.len() {
+        if and11_abi_is_64bit(&bundle_abis[i]) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+// Language split: exact locale, then bare language,
+// then the default ("" = base module language).
+fn and11_choose_language(device_locale: &String,
+                         bundle_languages: &List<String>)
+        -> String {
+    var i = 0;
+    while i < bundle_languages.len() {
+        if &bundle_languages[i] == device_locale {
+            return and11_copy(device_locale);
+        }
+        i = i + 1;
+    }
+    var language = "";
+    i = 0;
+    while i < device_locale.len() {
+        let b = device_locale.byte_at(i);
+        if b == 45 || b == 95 {
+            break;
+        }
+        language += byte_string(b);
+        i = i + 1;
+    }
+    i = 0;
+    while i < bundle_languages.len() {
+        if &bundle_languages[i] == &language {
+            return and11_copy(&language);
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+struct And11SplitPlan {
+    ok: Bool,
+    reason: String,
+    // Split names to install, base first.
+    splits: List<String>
+}
+fn and11_split_plan(device_abis: &List<String>,
+                    device_dpi: Int,
+                    device_locale: &String,
+                    bundle_abis: &List<String>,
+                    bundle_densities: &List<Int>,
+                    bundle_languages: &List<String>,
+                    has_native_code: Bool)
+        -> And11SplitPlan {
+    var splits: List<String> = ["base"];
+    if has_native_code {
+        let abi = and11_choose_abi(
+            device_abis, bundle_abis);
+        if abi.len() == 0 {
+            return And11SplitPlan {
+                ok: false,
+                reason: "no ABI split matches device",
+                splits: []
+            };
+        }
+        splits.push(and11_split_name(&"abi", &abi));
+    }
+    if bundle_densities.len() > 0 {
+        let bucket = and11_density_bucket(device_dpi);
+        var shipped = false;
+        var i = 0;
+        while i < bundle_densities.len() {
+            if bundle_densities[i] == bucket {
+                shipped = true;
+            }
+            i = i + 1;
+        }
+        if shipped {
+            splits.push(and11_split_name(
+                &"density", &and11_density_name(bucket)));
+        }
+    }
+    let language = and11_choose_language(
+        device_locale, bundle_languages);
+    if language.len() > 0 {
+        splits.push(and11_split_name(
+            &"language", &language));
+    }
+    return And11SplitPlan {
+        ok: true, reason: "", splits: splits
+    };
+}
+
+const AND11_DELIVERY_INSTALL_TIME: Int = 0;
+const AND11_DELIVERY_ON_DEMAND: Int = 1;
+const AND11_DELIVERY_CONDITIONAL: Int = 2;
+// Feature module delivery decision: small or
+// always-used modules install with the base; large
+// rarely-used modules download on demand; modules
+// gated on a device feature are conditional.
+fn and11_delivery_mode(module_bytes: Int,
+                       usage_percent: Int,
+                       needs_device_feature: Bool,
+                       feature_present: Bool) -> Int {
+    if needs_device_feature {
+        if feature_present {
+            return AND11_DELIVERY_CONDITIONAL;
+        }
+        return AND11_DELIVERY_ON_DEMAND;
+    }
+    if module_bytes <= 1048576 || usage_percent >= 50 {
+        return AND11_DELIVERY_INSTALL_TIME;
+    }
+    return AND11_DELIVERY_ON_DEMAND;
+}
