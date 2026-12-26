@@ -2,6 +2,27 @@ use crate::ast::*;
 use crate::diag::{Diagnostic, Span};
 use crate::lexer::{lex, InterpPart, Tok, Token};
 
+/// One overload candidate for named/default/variadic call
+/// resolution: parameters as (name, default, type head),
+/// and whether the last parameter is variadic (its type
+/// head is then the element type).
+pub type CallSig = (Vec<(String, Option<Expr>, String)>, bool);
+
+/// Head name of a written type (`&List<Int>` -> `List`,
+/// `String` -> `String`), for literal-argument matching.
+fn type_head(ty: &TypeExpr) -> String {
+    match ty {
+        TypeExpr::Named(name, _) => name.clone(),
+        TypeExpr::Generic(name, _, _) => name.clone(),
+        TypeExpr::List(_, _) => "List".to_string(),
+        TypeExpr::Option(_, _) => "Option".to_string(),
+        TypeExpr::Result(_, _, _) => "Result".to_string(),
+        TypeExpr::Tuple(_, _) => "Tuple".to_string(),
+        TypeExpr::Fn(_, _, _) => "Fn".to_string(),
+        TypeExpr::Ref(_, inner, _) => type_head(inner),
+    }
+}
+
 pub struct Parser {
     toks: Vec<Token>,
     pos: usize,
@@ -12,20 +33,20 @@ pub struct Parser {
     /// never become items, so they are visible only in the file that
     /// defines them (documented in docs/GRAMMAR.ebnf).
     macros: Vec<MacroDecl>,
-    /// Free functions defined in this file: name -> parameters with
-    /// their default values, for named/default argument resolution.
-    fn_sigs: std::collections::HashMap<String, Vec<(String, Option<Expr>)>>,
-    /// Variadic free functions / methods in this file, and
-    /// method signatures (excluding `self`) for named/default
-    /// /variadic resolution when the method name is unique
-    /// in the file. Ambiguous names are recorded so a call
-    /// needing resolution gets a clear diagnostic instead of
-    /// a guessed owner.
-    fn_variadic: std::collections::HashSet<String>,
-    fn_overloaded: std::collections::HashSet<String>,
-    method_sigs: std::collections::HashMap<String, Vec<(String, Option<Expr>)>>,
-    method_variadic: std::collections::HashSet<String>,
-    method_ambiguous: std::collections::HashSet<String>,
+    /// Free functions defined in this file: name -> every
+    /// overload candidate's parameters (name, default, type
+    /// head) plus its variadic flag, for named/default/
+    /// variadic argument resolution. Overloaded calls pick
+    /// the candidate whose shape (named parameters, arity,
+    /// defaults, variadic tail) and literal argument types
+    /// match; identical shapes are left for the checker to
+    /// pick by type.
+    fn_sigs: std::collections::HashMap<String, Vec<CallSig>>,
+    /// Method candidates by name (excluding `self`), across
+    /// every owner in this file: the receiver type is not
+    /// known at parse time, so shape/literal matching picks
+    /// the candidate, exactly as for free functions.
+    method_sigs: std::collections::HashMap<String, Vec<CallSig>>,
     /// Hoisted local functions (`fn` inside a block),
     /// mangled to `$local$N$name` and appended as items.
     local_fns: Vec<Item>,
@@ -245,11 +266,7 @@ impl Parser {
             depth: 0,
             macros: Vec::new(),
             fn_sigs: std::collections::HashMap::new(),
-            fn_variadic: std::collections::HashSet::new(),
-            fn_overloaded: std::collections::HashSet::new(),
             method_sigs: std::collections::HashMap::new(),
-            method_variadic: std::collections::HashSet::new(),
-            method_ambiguous: std::collections::HashSet::new(),
             local_fns: Vec::new(),
             local_fn_counter: 0,
             in_generator: 0,
@@ -3491,58 +3508,35 @@ impl Parser {
             body = lazy_generator_wrapper(owner, &producer_name, &params, &elem, span);
         }
         let decl_defaults: Vec<Option<Expr>> = defaults.iter().map(|(_, d)| d.clone()).collect();
-        if owner.is_none() {
-            if self.fn_sigs.contains_key(&name) {
-                // Overloaded free function: named/default
-                // resolution is shared only when every
-                // overload has the same parameter names,
-                // defaults and variadic shape (checked in
-                // expansion); otherwise calls must be
-                // positional and the checker picks by type.
-                self.fn_overloaded.insert(name.clone());
-                let same_shape = self.fn_sigs.get(&name).map(|existing| {
-                    existing.len() == defaults.len()
-                        && existing
-                            .iter()
-                            .zip(defaults.iter())
-                            .all(|((a, da), (b, db))| a == b && da.is_some() == db.is_some())
-                }) == Some(true);
-                if !same_shape {
-                    self.fn_sigs.remove(&name);
-                }
-            } else if !self.fn_overloaded.contains(&name) {
-                self.fn_sigs.insert(name.clone(), defaults.clone());
-            }
-            if variadic {
-                self.fn_variadic.insert(name.clone());
-            }
-        } else {
-            let method_params: Vec<(String, Option<Expr>)> = defaults
+        {
+            // Record this declaration as a named/default/
+            // variadic resolution candidate. Every overload
+            // is kept; call sites pick by shape and literal
+            // types (see `resolve_call_candidates`).
+            let candidate_params: Vec<(String, Option<Expr>, String)> = params
                 .iter()
-                .filter(|(n, _)| n != "self")
-                .cloned()
+                .zip(defaults.iter())
+                .filter(|((n, _, _), _)| owner.is_none() || n != "self")
+                .map(|((n, ty, _), (_, default))| {
+                    let head = if variadic && n == &params.last().unwrap().0 {
+                        match ty {
+                            TypeExpr::List(elem, _) => type_head(elem),
+                            _ => type_head(ty),
+                        }
+                    } else {
+                        type_head(ty)
+                    };
+                    (n.clone(), default.clone(), head)
+                })
                 .collect();
-            match self.method_sigs.get(&name) {
-                Some(existing)
-                    if existing.len() != method_params.len()
-                        || existing
-                            .iter()
-                            .zip(method_params.iter())
-                            .any(|((a, da), (b, db))| a != b || da.is_some() != db.is_some()) =>
-                {
-                    self.method_sigs.remove(&name);
-                    self.method_ambiguous.insert(name.clone());
-                }
-                Some(_) => {}
-                None => {
-                    if !self.method_ambiguous.contains(&name) {
-                        self.method_sigs.insert(name.clone(), method_params);
-                    }
-                }
-            }
-            if variadic {
-                self.method_variadic.insert(name.clone());
-            }
+            let map = if owner.is_none() {
+                &mut self.fn_sigs
+            } else {
+                &mut self.method_sigs
+            };
+            map.entry(name.clone())
+                .or_default()
+                .push((candidate_params, variadic));
         }
         let key = match owner {
             Some(owner) => format!("{owner}${name}"),
@@ -12700,7 +12694,7 @@ fn is_spread_arg(e: &Expr) -> bool {
 
 fn resolve_call_args(
     fname: &str,
-    params: &[(String, Option<Expr>)],
+    params: &[(String, Option<Expr>, String)],
     variadic: bool,
     args: &mut Vec<Expr>,
     span: Span,
@@ -12766,7 +12760,7 @@ fn resolve_call_args(
                 }
                 _ => unreachable!(),
             };
-            let index = match params.iter().position(|(p, _)| *p == aname) {
+            let index = match params.iter().position(|(p, _, _)| *p == aname) {
                 Some(index) => index,
                 None => {
                     return Err(Diagnostic::new(
@@ -12819,6 +12813,25 @@ fn resolve_call_args(
             positional += 1;
         }
     }
+    if variadic {
+        if let Some(value) = slots[fixed].take() {
+            // A named variadic argument (`f(xs: [1, 2])`)
+            // already holds the whole list; mark it so the
+            // merged-program pass does not collect it again
+            // as a single element.
+            if !matches!(&value.kind, ExprKind::StructLit(n, _) if n == "$variadic") {
+                slots[fixed] = Some(Expr {
+                    kind: ExprKind::StructLit(
+                        "$variadic".to_string(),
+                        vec![("value".to_string(), value, span)],
+                    ),
+                    span,
+                });
+            } else {
+                slots[fixed] = Some(value);
+            }
+        }
+    }
     if variadic && slots[fixed].is_none() {
         // Wrapped in a `$variadic` marker so the merged
         // imported-defaults pass does not collect an
@@ -12840,7 +12853,7 @@ fn resolve_call_args(
         });
     }
     let mut resolved = Vec::with_capacity(params.len());
-    for ((pname, default), slot) in params.iter().zip(slots) {
+    for ((pname, default, _), slot) in params.iter().zip(slots) {
         match (slot, default) {
             (Some(value), _) => resolved.push(value),
             (None, Some(default)) => resolved.push(default.clone()),
@@ -12857,6 +12870,216 @@ fn resolve_call_args(
     Ok(())
 }
 
+/// Literal type head of an argument expression, when it is
+/// a literal whose type is known without checking.
+fn literal_head(e: &Expr) -> Option<&'static str> {
+    match &e.kind {
+        ExprKind::Int(_) => Some("Int"),
+        ExprKind::Float(_) => Some("Float"),
+        ExprKind::Num(v) => Some(match v {
+            NumValue::Char(_) => "Char",
+            NumValue::Float16(_) | NumValue::Float32(_) => "Float",
+            _ => "Int",
+        }),
+        ExprKind::Str(_) => Some("String"),
+        ExprKind::Bool(_) => Some("Bool"),
+        ExprKind::ListLit(_) => Some("List"),
+        ExprKind::TupleLit(_) => Some("Tuple"),
+        ExprKind::Unary(UnOp::Neg, inner) => literal_head(inner),
+        ExprKind::Unary(UnOp::Ref | UnOp::RefMut, inner) => literal_head(inner),
+        _ => None,
+    }
+}
+
+/// Whether a call needs named/default/variadic resolution
+/// against these candidates: named/spread arguments always
+/// do; otherwise only when some candidate could match by
+/// filling defaults or collecting a variadic tail (a plain
+/// positional call that exactly matches a candidate's arity
+/// is left for the checker's overload choice by type).
+fn call_needs_resolution(args: &[Expr], candidates: &[CallSig]) -> bool {
+    if args.iter().any(is_named_arg) || args.iter().any(is_spread_arg) {
+        return true;
+    }
+    if args
+        .iter()
+        .any(|a| matches!(&a.kind, ExprKind::StructLit(n, _) if n == "$variadic"))
+    {
+        return false;
+    }
+    // A plain candidate that exactly fits the written
+    // arity and whose parameter types match the literal
+    // arguments needs no resolution: the checker picks it
+    // (or an identical-shape overload) by type. This keeps
+    // `f("a")` from being collected into a variadic
+    // `f(xs: Int...)` overload when `f(a: String)` exists.
+    let exact_plain = candidates.iter().any(|(params, variadic)| {
+        !variadic
+            && params.len() == args.len()
+            && params
+                .iter()
+                .zip(args.iter())
+                .all(|((_, _, head), arg)| match literal_head(arg) {
+                    Some(lit) => lit == head || (lit == "Int" && head == "Float"),
+                    None => true,
+                })
+    });
+    if exact_plain {
+        return false;
+    }
+    candidates.iter().any(|(params, variadic)| {
+        let required =
+            params.iter().filter(|(_, d, _)| d.is_none()).count() - if *variadic { 1 } else { 0 };
+        *variadic
+            || (params.iter().any(|(_, d, _)| d.is_some())
+                && args.len() >= required
+                && args.len() < params.len())
+    })
+}
+
+/// Resolve a call against every overload candidate: the
+/// candidate whose shape fits (named parameters, arity,
+/// defaults, variadic tail) and whose parameter types match
+/// the literal arguments wins. Exact-shape candidates beat
+/// default-filled ones, which beat variadic collection.
+/// Candidates producing identical resolved arguments are
+/// equivalent here; the checker picks between them by type.
+fn resolve_call_candidates(
+    fname: &str,
+    candidates: &[CallSig],
+    args: &mut Vec<Expr>,
+    span: Span,
+) -> PResult<()> {
+    // Score one candidate against the written arguments.
+    let score = |params: &[(String, Option<Expr>, String)], variadic: bool| -> i64 {
+        let fixed = if variadic && !params.is_empty() {
+            params.len() - 1
+        } else {
+            params.len()
+        };
+        let mut total: i64 = 0;
+        let mut positional = 0usize;
+        let mut supplied: Vec<bool> = vec![false; params.len()];
+        for arg in args.iter() {
+            if is_spread_arg(arg) {
+                total += if variadic { 4 } else { -16 };
+                positional += 1;
+            } else if is_named_arg(arg) {
+                if let ExprKind::StructLit(_, fields) = &arg.kind {
+                    let (aname, value, _) = &fields[0];
+                    match params.iter().position(|(p, _, _)| p == aname) {
+                        Some(index) => {
+                            supplied[index] = true;
+                            if let Some(head) = literal_head(value) {
+                                if head == params[index].2
+                                    || (head == "Int" && params[index].2 == "Float")
+                                {
+                                    total += 4;
+                                } else {
+                                    total -= 8;
+                                }
+                            }
+                        }
+                        None => total -= 16,
+                    }
+                }
+            } else {
+                let index = if variadic && positional >= fixed {
+                    fixed
+                } else {
+                    positional
+                };
+                if index < params.len() {
+                    supplied[index] = true;
+                    if let Some(head) = literal_head(arg) {
+                        if head == params[index].2 || (head == "Int" && params[index].2 == "Float")
+                        {
+                            total += if variadic && positional >= fixed {
+                                2
+                            } else {
+                                4
+                            };
+                        } else {
+                            total -= 8;
+                        }
+                    }
+                }
+                positional += 1;
+            }
+        }
+        // Default-filled parameters and a collected variadic
+        // tail are weaker matches than an exact shape.
+        for (i, (_, default, _)) in params.iter().enumerate() {
+            if !supplied[i] && default.is_some() {
+                total -= 1;
+            }
+        }
+        if variadic && positional <= fixed {
+            total -= 2;
+        }
+        total
+    };
+    let mut successes: Vec<(i64, Vec<Expr>)> = Vec::new();
+    let mut first_error: Option<Diagnostic> = None;
+    for (params, variadic) in candidates {
+        let mut trial = args.clone();
+        match resolve_call_args(fname, params, *variadic, &mut trial, span) {
+            Ok(()) => successes.push((score(params, *variadic), trial)),
+            Err(e) => {
+                if first_error.is_none() {
+                    first_error = Some(e);
+                }
+            }
+        }
+    }
+    if successes.is_empty() {
+        if candidates.len() == 1 {
+            return Err(first_error.unwrap());
+        }
+        let shapes = candidates
+            .iter()
+            .map(|(params, variadic)| {
+                let mut names: Vec<String> = params.iter().map(|(n, _, _)| n.clone()).collect();
+                if *variadic {
+                    if let Some(last) = names.last_mut() {
+                        *last = format!("{last}...");
+                    }
+                }
+                format!("`{fname}({})`", names.join(", "))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(Diagnostic::new(
+            span,
+            "E205",
+            format!("no overload of `{fname}` matches these arguments; candidates are {shapes}"),
+        ));
+    }
+    successes.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
+    let best = successes[0].0;
+    let winners: Vec<&Vec<Expr>> = successes
+        .iter()
+        .filter(|(s, _)| *s == best)
+        .map(|(_, resolved)| resolved)
+        .collect();
+    // Identical resolved forms are equivalent: the checker
+    // picks the overload by argument types.
+    let identical = winners
+        .iter()
+        .all(|w| format!("{:?}", w) == format!("{:?}", winners[0]));
+    if winners.len() > 1 && !identical {
+        return Err(Diagnostic::new(
+            span,
+            "E205",
+            format!(
+                "ambiguous call to overloaded `{fname}`: several overloads match these arguments equally well; use named arguments to choose"
+            ),
+        ));
+    }
+    *args = winners[0].clone();
+    Ok(())
+}
+
 /// Resolve named/default/variadic arguments in calls to
 /// functions and methods defined in *another* file of the
 /// merged program (e.g. `assert(cond)` importing
@@ -12868,65 +13091,60 @@ fn resolve_call_args(
 /// used; already-resolved calls (full positional form, or a
 /// `$variadic` marker) are left exactly as they are.
 pub fn resolve_imported_defaults(items: &mut [Item]) -> PResult<()> {
-    type Sig = (Vec<(String, Option<Expr>)>, bool);
-    let mut free: std::collections::HashMap<String, Sig> = std::collections::HashMap::new();
-    let mut free_ambiguous: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut methods: std::collections::HashMap<String, Sig> = std::collections::HashMap::new();
-    let mut method_ambiguous: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let record = |map: &mut std::collections::HashMap<String, Sig>,
-                  ambiguous: &mut std::collections::HashSet<String>,
-                  name: &str,
-                  decl: &FnDecl,
-                  skip_self: bool| {
-        let params: Vec<(String, Option<Expr>)> = decl
+    let mut free: std::collections::HashMap<String, Vec<CallSig>> =
+        std::collections::HashMap::new();
+    let mut methods: std::collections::HashMap<String, Vec<CallSig>> =
+        std::collections::HashMap::new();
+    fn record(
+        map: &mut std::collections::HashMap<String, Vec<CallSig>>,
+        name: &str,
+        decl: &FnDecl,
+        skip_self: bool,
+    ) {
+        let params: Vec<(String, Option<Expr>, String)> = decl
             .params
             .iter()
             .enumerate()
             .filter(|(_, (n, _, _))| !(skip_self && n == "self"))
-            .map(|(i, (n, _, _))| (n.clone(), decl.defaults.get(i).cloned().unwrap_or(None)))
+            .map(|(i, (n, ty, _))| {
+                let head = if decl.variadic && i + 1 == decl.params.len() {
+                    match ty {
+                        TypeExpr::List(elem, _) => type_head(elem),
+                        _ => type_head(ty),
+                    }
+                } else {
+                    type_head(ty)
+                };
+                (
+                    n.clone(),
+                    decl.defaults.get(i).cloned().unwrap_or(None),
+                    head,
+                )
+            })
             .collect();
-        if params.iter().all(|(_, d)| d.is_none()) && !decl.variadic {
-            return;
-        }
         let sig = (params, decl.variadic);
-        match map.get(name) {
-            Some(existing)
-                if existing.1 != sig.1
-                    || existing.0.len() != sig.0.len()
-                    || existing
-                        .0
-                        .iter()
-                        .zip(sig.0.iter())
-                        .any(|((a, da), (b, db))| a != b || da.is_some() != db.is_some()) =>
-            {
-                map.remove(name);
-                ambiguous.insert(name.to_string());
-            }
-            Some(_) => {}
-            None => {
-                if !ambiguous.contains(name) {
-                    map.insert(name.to_string(), sig);
-                }
-            }
+        let entry = map.entry(name.to_string()).or_default();
+        // The same declaration can be seen twice (a class
+        // method also listed through an impl); identical
+        // candidates are one candidate.
+        if !entry
+            .iter()
+            .any(|existing| format!("{:?}", existing) == format!("{:?}", sig))
+        {
+            entry.push(sig);
         }
-    };
+    }
     for item in items.iter() {
         match item {
-            Item::Fn(decl) => record(&mut free, &mut free_ambiguous, &decl.name, decl, false),
+            Item::Fn(decl) => record(&mut free, &decl.name, decl, false),
             Item::Impl(im) => {
                 for decl in &im.methods {
-                    record(&mut methods, &mut method_ambiguous, &decl.name, decl, true);
+                    record(&mut methods, &decl.name, decl, true);
                 }
             }
             Item::Class(c) => {
                 for m in &c.methods {
-                    record(
-                        &mut methods,
-                        &mut method_ambiguous,
-                        &m.decl.name,
-                        &m.decl,
-                        true,
-                    );
+                    record(&mut methods, &m.decl.name, &m.decl, true);
                 }
             }
             _ => {}
@@ -12935,47 +13153,35 @@ pub fn resolve_imported_defaults(items: &mut [Item]) -> PResult<()> {
     if free.is_empty() && methods.is_empty() {
         return Ok(());
     }
-    let needs = |args: &[Expr], params: &[(String, Option<Expr>)], variadic: bool| {
-        args.iter().any(is_named_arg)
-            || args.iter().any(is_spread_arg)
-            || (variadic
-                && !args
-                    .iter()
-                    .any(|a| matches!(&a.kind, ExprKind::StructLit(n, _) if n == "$variadic")))
-            || args.len() < params.len()
-    };
     map_items(items, &mut |node| {
         let span = node.span;
         match &mut node.kind {
             ExprKind::Call(callee, args) => {
                 match &callee.kind {
                     ExprKind::Name(name) => {
-                        if let Some((params, variadic)) = free.get(name) {
-                            if needs(args, params, *variadic) {
+                        if let Some(candidates) = free.get(name) {
+                            if call_needs_resolution(args, candidates) {
                                 let name = name.clone();
-                                let params = params.clone();
-                                let variadic = *variadic;
-                                resolve_call_args(&name, &params, variadic, args, span)?;
+                                let candidates = candidates.clone();
+                                resolve_call_candidates(&name, &candidates, args, span)?;
                             }
                         }
                     }
                     ExprKind::Field(_, method) => {
-                        if let Some((params, variadic)) = methods.get(method) {
-                            if needs(args, params, *variadic) {
+                        if let Some(candidates) = methods.get(method) {
+                            if call_needs_resolution(args, candidates) {
                                 let method = method.clone();
-                                let params = params.clone();
-                                let variadic = *variadic;
-                                resolve_call_args(&method, &params, variadic, args, span)?;
+                                let candidates = candidates.clone();
+                                resolve_call_candidates(&method, &candidates, args, span)?;
                             }
                         }
                     }
                     ExprKind::Qualified(parts) if parts.len() == 2 => {
-                        if let Some((params, variadic)) = methods.get(&parts[1]) {
-                            if needs(args, params, *variadic) {
+                        if let Some(candidates) = methods.get(&parts[1]) {
+                            if call_needs_resolution(args, candidates) {
                                 let method = parts[1].clone();
-                                let params = params.clone();
-                                let variadic = *variadic;
-                                resolve_call_args(&method, &params, variadic, args, span)?;
+                                let candidates = candidates.clone();
+                                resolve_call_candidates(&method, &candidates, args, span)?;
                             }
                         }
                     }
@@ -12984,12 +13190,11 @@ pub fn resolve_imported_defaults(items: &mut [Item]) -> PResult<()> {
                 Ok(())
             }
             ExprKind::GenericCall(name, _, args) => {
-                if let Some((params, variadic)) = free.get(name) {
-                    if needs(args, params, *variadic) {
+                if let Some(candidates) = free.get(name) {
+                    if call_needs_resolution(args, candidates) {
                         let name = name.clone();
-                        let params = params.clone();
-                        let variadic = *variadic;
-                        resolve_call_args(&name, &params, variadic, args, span)?;
+                        let candidates = candidates.clone();
+                        resolve_call_candidates(&name, &candidates, args, span)?;
                     }
                 }
                 Ok(())
@@ -13189,33 +13394,35 @@ impl Parser {
         };
         map_items(&mut items, &mut |node| expander.expand_node(node))?;
         // Defaults may themselves use macros/reflection.
-        for params in self.fn_sigs.values_mut() {
-            for (_, default) in params.iter_mut() {
-                if let Some(default) = default {
-                    map_expr(default, &mut |node| expander.expand_node(node))?;
-                    check_default_const_form(default, &const_names)?;
+        for candidates in self.fn_sigs.values_mut() {
+            for (params, _) in candidates.iter_mut() {
+                for (_, default, _) in params.iter_mut() {
+                    if let Some(default) = default {
+                        map_expr(default, &mut |node| expander.expand_node(node))?;
+                        check_default_const_form(default, &const_names)?;
+                    }
                 }
             }
         }
         // Named/default/variadic argument resolution for
-        // declarations in this file. Unknown callees are
-        // left for the merged-program pass
+        // declarations in this file, choosing among overload
+        // candidates by shape and literal types. Unknown
+        // callees are left for the merged-program pass
         // (`resolve_imported_defaults`), which sees imports;
         // anything still unresolved there is rejected by
         // the checker with guidance.
-        for params in self.method_sigs.values_mut() {
-            for (_, default) in params.iter_mut() {
-                if let Some(default) = default {
-                    map_expr(default, &mut |node| expander.expand_node(node))?;
-                    check_default_const_form(default, &const_names)?;
+        for candidates in self.method_sigs.values_mut() {
+            for (params, _) in candidates.iter_mut() {
+                for (_, default, _) in params.iter_mut() {
+                    if let Some(default) = default {
+                        map_expr(default, &mut |node| expander.expand_node(node))?;
+                        check_default_const_form(default, &const_names)?;
+                    }
                 }
             }
         }
         let sigs = self.fn_sigs.clone();
-        let fn_variadic = self.fn_variadic.clone();
         let method_sigs = self.method_sigs.clone();
-        let method_variadic = self.method_variadic.clone();
-        let method_ambiguous = self.method_ambiguous.clone();
         map_items(&mut items, &mut |node| {
             let span = node.span;
             match &mut node.kind {
@@ -13224,54 +13431,30 @@ impl Parser {
                     let has_spread = args.iter().any(is_spread_arg);
                     match &callee.kind {
                         ExprKind::Name(name) => {
-                            if let Some(params) = sigs.get(name) {
-                                let variadic = fn_variadic.contains(name);
-                                if has_named
-                                    || has_spread
-                                    || variadic
-                                    || params.iter().any(|(_, d)| d.is_some())
-                                {
+                            if let Some(candidates) = sigs.get(name) {
+                                if call_needs_resolution(args, candidates) {
                                     let name = name.clone();
-                                    let params = params.clone();
-                                    resolve_call_args(&name, &params, variadic, args, span)?;
+                                    let candidates = candidates.clone();
+                                    resolve_call_candidates(&name, &candidates, args, span)?;
                                 }
                             }
                         }
                         ExprKind::Field(_, method) => {
-                            if let Some(params) = method_sigs.get(method) {
-                                let variadic = method_variadic.contains(method);
-                                if has_named
-                                    || has_spread
-                                    || variadic
-                                    || params.iter().any(|(_, d)| d.is_some())
-                                {
+                            if let Some(candidates) = method_sigs.get(method) {
+                                if call_needs_resolution(args, candidates) {
                                     let method = method.clone();
-                                    let params = params.clone();
-                                    resolve_call_args(&method, &params, variadic, args, span)?;
+                                    let candidates = candidates.clone();
+                                    resolve_call_candidates(&method, &candidates, args, span)?;
                                 }
-                            } else if (has_named || has_spread) && method_ambiguous.contains(method)
-                            {
-                                return Err(Diagnostic::new(
-                                    span,
-                                    "E205",
-                                    format!(
-                                        "named/spread arguments for method `{method}` cannot be resolved: several types in this file declare `{method}` with different parameters; pass arguments positionally"
-                                    ),
-                                ));
                             }
                         }
                         ExprKind::Qualified(parts) if parts.len() == 2 => {
                             let method = &parts[1];
-                            if let Some(params) = method_sigs.get(method) {
-                                let variadic = method_variadic.contains(method);
-                                if has_named
-                                    || has_spread
-                                    || variadic
-                                    || params.iter().any(|(_, d)| d.is_some())
-                                {
+                            if let Some(candidates) = method_sigs.get(method) {
+                                if call_needs_resolution(args, candidates) {
                                     let method = method.clone();
-                                    let params = params.clone();
-                                    resolve_call_args(&method, &params, variadic, args, span)?;
+                                    let candidates = candidates.clone();
+                                    resolve_call_candidates(&method, &candidates, args, span)?;
                                 }
                             }
                         }
@@ -13288,18 +13471,11 @@ impl Parser {
                     Ok(())
                 }
                 ExprKind::GenericCall(name, _, args) => {
-                    let has_named = args.iter().any(is_named_arg);
-                    let has_spread = args.iter().any(is_spread_arg);
-                    if let Some(params) = sigs.get(name) {
-                        let variadic = fn_variadic.contains(name);
-                        if has_named
-                            || has_spread
-                            || variadic
-                            || params.iter().any(|(_, d)| d.is_some())
-                        {
+                    if let Some(candidates) = sigs.get(name) {
+                        if call_needs_resolution(args, candidates) {
                             let name = name.clone();
-                            let params = params.clone();
-                            resolve_call_args(&name, &params, variadic, args, span)?;
+                            let candidates = candidates.clone();
+                            resolve_call_candidates(&name, &candidates, args, span)?;
                         }
                     }
                     Ok(())
