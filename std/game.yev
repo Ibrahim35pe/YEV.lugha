@@ -4370,3 +4370,948 @@ fn game_net_peer_timed_out(last_seen_ms: Int, now_ms: Int,
     return timeout_ms > 0
         && now_ms - last_seen_ms > timeout_ms;
 }
+
+// ---- closure batch 12 (stage 4): rotating-body TOI/CCD
+// and multi-track binary replay ----
+//
+// Continuous time of impact for two oriented boxes moving
+// with constant linear + angular velocity over a step.
+// The signed separation is the true Euclidean distance
+// between the boxes (minimum edge-to-edge distance) when
+// separated and minus the SAT penetration depth when
+// overlapping; it is Lipschitz in time with constant the
+// maximum relative surface-point speed, so interval
+// subdivision with that bound cannot prune an interval
+// containing contact: fast rotating bodies cannot tunnel,
+// including grazing contact. The earliest contact is then
+// refined by bisection. Tolerance: contact is reported
+// when separation reaches 1e-7 units; a near miss closer
+// than that is reported as contact at the closest time.
+
+struct GameToi {
+    hit: Bool,
+    // Fraction of dt at contact, in [0, 1] (1 on a miss).
+    toi: Float,
+    time: Float,
+    // Unit normal pointing from a toward b.
+    nx: Float,
+    ny: Float,
+    // Contact point (midpoint of the closest points).
+    px: Float,
+    py: Float,
+    depth: Float,
+    iterations: Int
+}
+fn game_body_obb_at(b: &GameBody, t: Float) -> GameObb {
+    if b.immovable {
+        return game_body_obb(b);
+    }
+    return game_obb(b.x + b.vx * t, b.y + b.vy * t,
+        b.hw, b.hh, b.angle_deg + b.ang_vel_deg * t);
+}
+fn game_point_segment_distance(px: Float, py: Float,
+                               ax: Float, ay: Float,
+                               bx: Float, by: Float)
+        -> GameVec {
+    // Returns (distance, t) packed as a GameVec: x is the
+    // distance, y is the parameter of the closest point.
+    let dx = bx - ax;
+    let dy = by - ay;
+    let len2 = dx * dx + dy * dy;
+    var t = 0.0;
+    if len2 > 0.0 {
+        t = game_clamp(
+            ((px - ax) * dx + (py - ay) * dy) / len2,
+            0.0, 1.0);
+    }
+    let qx = ax + dx * t;
+    let qy = ay + dy * t;
+    return GameVec {
+        x: game_sqrt((px - qx) * (px - qx)
+            + (py - qy) * (py - qy)),
+        y: t
+    };
+}
+struct GameClosest {
+    dist: Float,
+    ax: Float,
+    ay: Float,
+    bx: Float,
+    by: Float
+}
+// Closest points between two separated oriented boxes:
+// every corner of each against every edge of the other
+// (for convex polygons the closest pair is always of
+// that form when they do not overlap).
+fn game_obb_closest(a: &GameObb, b: &GameObb)
+        -> GameClosest {
+    let corners_a = game_obb_corners(a);
+    let corners_b = game_obb_corners(b);
+    var best = GameClosest {
+        dist: 1.0 / 0.0, ax: a.cx, ay: a.cy,
+        bx: b.cx, by: b.cy
+    };
+    var i = 0;
+    while i < 4 {
+        var j = 0;
+        while j < 4 {
+            let p = corners_a[i];
+            let e0 = corners_b[j];
+            let e1 = corners_b[(j + 1) % 4];
+            let r = game_point_segment_distance(
+                p.x, p.y, e0.x, e0.y, e1.x, e1.y);
+            if r.x < best.dist {
+                best = GameClosest {
+                    dist: r.x, ax: p.x, ay: p.y,
+                    bx: e0.x + (e1.x - e0.x) * r.y,
+                    by: e0.y + (e1.y - e0.y) * r.y
+                };
+            }
+            let q = corners_b[i];
+            let f0 = corners_a[j];
+            let f1 = corners_a[(j + 1) % 4];
+            let r2 = game_point_segment_distance(
+                q.x, q.y, f0.x, f0.y, f1.x, f1.y);
+            if r2.x < best.dist {
+                best = GameClosest {
+                    dist: r2.x,
+                    ax: f0.x + (f1.x - f0.x) * r2.y,
+                    ay: f0.y + (f1.y - f0.y) * r2.y,
+                    bx: q.x, by: q.y
+                };
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return best;
+}
+// Signed separation: > 0 separated (Euclidean distance),
+// < 0 overlapping (minus penetration depth), 0 touching.
+fn game_obb_signed_separation(a: &GameObb, b: &GameObb)
+        -> Float {
+    let sat = game_obb_sat(a, b);
+    if sat.hit {
+        return 0.0 - sat.depth;
+    }
+    return game_obb_closest(a, b).dist;
+}
+// Contact point: average of the midpoints of every
+// corner-edge pair attaining (within 1e-6) the minimum
+// distance. A face-face contact averages its two corners
+// to the face centre (no spurious torque); a corner
+// contact lands at the corner.
+fn game_obb_contact_point(a: &GameObb, b: &GameObb,
+                          nx: Float, ny: Float) -> GameVec {
+    let closest = game_obb_closest(a, b);
+    let corners_a = game_obb_corners(a);
+    let corners_b = game_obb_corners(b);
+    var sum_x = 0.0;
+    var sum_y = 0.0;
+    var count = 0;
+    var i = 0;
+    while i < 4 {
+        var j = 0;
+        while j < 4 {
+            let p = corners_a[i];
+            let e0 = corners_b[j];
+            let e1 = corners_b[(j + 1) % 4];
+            let r = game_point_segment_distance(
+                p.x, p.y, e0.x, e0.y, e1.x, e1.y);
+            if r.x <= closest.dist + 0.000001 {
+                sum_x += (p.x + e0.x
+                    + (e1.x - e0.x) * r.y) / 2.0;
+                sum_y += (p.y + e0.y
+                    + (e1.y - e0.y) * r.y) / 2.0;
+                count = count + 1;
+            }
+            let q = corners_b[i];
+            let f0 = corners_a[j];
+            let f1 = corners_a[(j + 1) % 4];
+            let r2 = game_point_segment_distance(
+                q.x, q.y, f0.x, f0.y, f1.x, f1.y);
+            if r2.x <= closest.dist + 0.000001 {
+                sum_x += (q.x + f0.x
+                    + (f1.x - f0.x) * r2.y) / 2.0;
+                sum_y += (q.y + f0.y
+                    + (f1.y - f0.y) * r2.y) / 2.0;
+                count = count + 1;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    if count == 0 {
+        return GameVec {
+            x: (closest.ax + closest.bx) / 2.0,
+            y: (closest.ay + closest.by) / 2.0
+        };
+    }
+    return GameVec {
+        x: sum_x / toFloat(count),
+        y: sum_y / toFloat(count)
+    };
+}
+fn game_body_surface_speed(b: &GameBody) -> Float {
+    if b.immovable {
+        return 0.0;
+    }
+    let radius = game_sqrt(b.hw * b.hw + b.hh * b.hh);
+    let omega = game_abs(b.ang_vel_deg) * GAME_PI / 180.0;
+    return game_sqrt(b.vx * b.vx + b.vy * b.vy)
+        + omega * radius;
+}
+struct GameToiSearch {
+    toi: Float,
+    iterations: Int
+}
+// Earliest t in [lo, hi] (seconds) with separation at or
+// below the contact tolerance, or -1. Left-first
+// subdivision; an interval is pruned only when every
+// sample is farther than the Lipschitz bound allows
+// contact to be reached inside it.
+fn game_toi_search(a: &GameBody, b: &GameBody,
+                   lo: Float, hi: Float,
+                   sep_lo: Float, sep_hi: Float,
+                   speed: Float, depth: Int)
+        -> GameToiSearch {
+    let tol = 0.0000001;
+    let mid = (lo + hi) / 2.0;
+    let sep_mid = game_obb_signed_separation(
+        &game_body_obb_at(a, mid), &game_body_obb_at(b, mid));
+    if sep_mid <= tol || sep_lo <= tol || sep_hi <= tol {
+        // Bisect for the earliest crossing in [lo, first
+        // sample at/below tolerance].
+        var first = hi;
+        if sep_mid <= tol {
+            first = mid;
+        }
+        if sep_lo <= tol {
+            return GameToiSearch { toi: lo, iterations: 1 };
+        }
+        var left = lo;
+        var right = first;
+        var iter = 0;
+        while iter < 80 && right - left > 0.000000000001 {
+            let m = (left + right) / 2.0;
+            let sep = game_obb_signed_separation(
+                &game_body_obb_at(a, m),
+                &game_body_obb_at(b, m));
+            if sep <= tol {
+                right = m;
+            } else {
+                left = m;
+            }
+            iter = iter + 1;
+        }
+        return GameToiSearch {
+            toi: right, iterations: iter + 1
+        };
+    }
+    let width = hi - lo;
+    var min_sep = sep_lo;
+    if sep_mid < min_sep {
+        min_sep = sep_mid;
+    }
+    if sep_hi < min_sep {
+        min_sep = sep_hi;
+    }
+    if min_sep - speed * width / 4.0 > tol {
+        return GameToiSearch { toi: 0.0 - 1.0, iterations: 1 };
+    }
+    if width <= 0.000000000001 || depth >= 80 {
+        if sep_mid <= tol + speed * width {
+            return GameToiSearch { toi: mid, iterations: 1 };
+        }
+        return GameToiSearch { toi: 0.0 - 1.0, iterations: 1 };
+    }
+    let left = game_toi_search(a, b, lo, mid,
+        sep_lo, sep_mid, speed, depth + 1);
+    if left.toi >= 0.0 {
+        return left;
+    }
+    let right = game_toi_search(a, b, mid, hi,
+        sep_mid, sep_hi, speed, depth + 1);
+    return GameToiSearch {
+        toi: right.toi,
+        iterations: left.iterations + right.iterations + 1
+    };
+}
+// Time of impact of two bodies over dt seconds of
+// constant-velocity (linear + angular) motion.
+fn game_body_toi(a: &GameBody, b: &GameBody, dt: Float)
+        -> GameToi {
+    let miss = GameToi {
+        hit: false, toi: 1.0, time: dt,
+        nx: 0.0, ny: 0.0, px: 0.0, py: 0.0,
+        depth: 0.0, iterations: 0
+    };
+    if dt <= 0.0 || game_is_nan(dt)
+        || a.hw < 0.0 || a.hh < 0.0
+        || b.hw < 0.0 || b.hh < 0.0 {
+        return miss;
+    }
+    let obb_a = game_body_obb(a);
+    let obb_b = game_body_obb(b);
+    let sat = game_obb_sat(&obb_a, &obb_b);
+    if sat.hit {
+        let contact = game_obb_contact_point(
+            &obb_a, &obb_b, sat.nx, sat.ny);
+        return GameToi {
+            hit: true, toi: 0.0, time: 0.0,
+            nx: sat.nx, ny: sat.ny,
+            px: contact.x, py: contact.y,
+            depth: sat.depth, iterations: 1
+        };
+    }
+    let speed = game_body_surface_speed(a)
+        + game_body_surface_speed(b);
+    if speed <= 0.0 {
+        return miss;
+    }
+    let sep0 = game_obb_closest(&obb_a, &obb_b).dist;
+    if sep0 > speed * dt + 0.0000001 {
+        return GameToi {
+            hit: false, toi: 1.0, time: dt,
+            nx: 0.0, ny: 0.0, px: 0.0, py: 0.0,
+            depth: 0.0, iterations: 1
+        };
+    }
+    let sep_dt = game_obb_signed_separation(
+        &game_body_obb_at(a, dt), &game_body_obb_at(b, dt));
+    let found = game_toi_search(a, b, 0.0, dt,
+        sep0, sep_dt, speed, 0);
+    if found.toi < 0.0 {
+        return GameToi {
+            hit: false, toi: 1.0, time: dt,
+            nx: 0.0, ny: 0.0, px: 0.0, py: 0.0,
+            depth: 0.0, iterations: found.iterations
+        };
+    }
+    let t = found.toi;
+    let hit_a = game_body_obb_at(a, t);
+    let hit_b = game_body_obb_at(b, t);
+    let hit_sat = game_obb_sat(&hit_a, &hit_b);
+    let closest = game_obb_closest(&hit_a, &hit_b);
+    var nx = hit_sat.nx;
+    var ny = hit_sat.ny;
+    var depth = 0.0;
+    if hit_sat.hit {
+        depth = hit_sat.depth;
+    }
+    if closest.dist > 0.000000001 {
+        nx = (closest.bx - closest.ax) / closest.dist;
+        ny = (closest.by - closest.ay) / closest.dist;
+    } else if !hit_sat.hit {
+        // Touching with no SAT depth: normal from centres.
+        let dx = hit_b.cx - hit_a.cx;
+        let dy = hit_b.cy - hit_a.cy;
+        let len = game_sqrt(dx * dx + dy * dy);
+        if len > 0.000000001 {
+            nx = dx / len;
+            ny = dy / len;
+        } else {
+            nx = 1.0;
+            ny = 0.0;
+        }
+    }
+    let contact = game_obb_contact_point(
+        &hit_a, &hit_b, nx, ny);
+    return GameToi {
+        hit: true, toi: t / dt, time: t,
+        nx: nx, ny: ny,
+        px: contact.x, py: contact.y,
+        depth: depth, iterations: found.iterations
+    };
+}
+fn game_bodies_advance(bodies: &mut List<GameBody>,
+                       dt: Float) -> Unit {
+    var i = 0;
+    while i < bodies.len() {
+        if !bodies[i].immovable {
+            bodies[i].x += bodies[i].vx * dt;
+            bodies[i].y += bodies[i].vy * dt;
+            bodies[i].angle_deg
+                += bodies[i].ang_vel_deg * dt;
+        }
+        i = i + 1;
+    }
+}
+// Relative normal velocity at a contact (negative =
+// approaching), including angular surface velocity.
+fn game_body_contact_vn(bodies: &List<GameBody>,
+                        i: Int, j: Int,
+                        hit: &GameToi) -> Float {
+    let rax = hit.px - bodies[i].x;
+    let ray = hit.py - bodies[i].y;
+    let rbx = hit.px - bodies[j].x;
+    let rby = hit.py - bodies[j].y;
+    let wa = bodies[i].ang_vel_deg * GAME_PI / 180.0;
+    let wb = bodies[j].ang_vel_deg * GAME_PI / 180.0;
+    let rvx = (bodies[j].vx - wb * rby)
+        - (bodies[i].vx - wa * ray);
+    let rvy = (bodies[j].vy + wb * rbx)
+        - (bodies[i].vy + wa * rax);
+    return rvx * hit.nx + rvy * hit.ny;
+}
+// Resolve one contact (normal a -> b) with the same
+// impulse model as game_body_step: positional split by
+// inverse mass, normal impulse with restitution, Coulomb
+// friction clamped by the normal impulse.
+fn game_body_resolve_contact(bodies: &mut List<GameBody>,
+                             i: Int, j: Int,
+                             hit: &GameToi) -> Unit {
+    var inv_a = 0.0;
+    var inv_b = 0.0;
+    if !bodies[i].immovable {
+        inv_a = 1.0 / bodies[i].mass;
+    }
+    if !bodies[j].immovable {
+        inv_b = 1.0 / bodies[j].mass;
+    }
+    let inv_sum = inv_a + inv_b;
+    if inv_sum <= 0.0 {
+        return;
+    }
+    if hit.depth > 0.0 {
+        bodies[i].x -= hit.nx * hit.depth * (inv_a / inv_sum);
+        bodies[i].y -= hit.ny * hit.depth * (inv_a / inv_sum);
+        bodies[j].x += hit.nx * hit.depth * (inv_b / inv_sum);
+        bodies[j].y += hit.ny * hit.depth * (inv_b / inv_sum);
+    }
+    let rax = hit.px - bodies[i].x;
+    let ray = hit.py - bodies[i].y;
+    let rbx = hit.px - bodies[j].x;
+    let rby = hit.py - bodies[j].y;
+    let wa = bodies[i].ang_vel_deg * GAME_PI / 180.0;
+    let wb = bodies[j].ang_vel_deg * GAME_PI / 180.0;
+    let rvx = (bodies[j].vx - wb * rby)
+        - (bodies[i].vx - wa * ray);
+    let rvy = (bodies[j].vy + wb * rbx)
+        - (bodies[i].vy + wa * rax);
+    let vn = rvx * hit.nx + rvy * hit.ny;
+    if vn >= 0.0 {
+        return;
+    }
+    var rest = bodies[i].restitution;
+    if bodies[j].restitution < rest {
+        rest = bodies[j].restitution;
+    }
+    rest = game_clamp(rest, 0.0, 1.0);
+    let ra_cross_n = rax * hit.ny - ray * hit.nx;
+    let rb_cross_n = rbx * hit.ny - rby * hit.nx;
+    var denom = inv_sum;
+    if !bodies[i].immovable {
+        denom += ra_cross_n * ra_cross_n
+            / game_body_inertia(&bodies[i]);
+    }
+    if !bodies[j].immovable {
+        denom += rb_cross_n * rb_cross_n
+            / game_body_inertia(&bodies[j]);
+    }
+    let jn = 0.0 - (1.0 + rest) * vn / denom;
+    game_body_apply_impulse(&mut bodies[j],
+        jn * hit.nx, jn * hit.ny, rbx, rby);
+    game_body_apply_impulse(&mut bodies[i],
+        0.0 - jn * hit.nx, 0.0 - jn * hit.ny, rax, ray);
+    let tx = 0.0 - hit.ny;
+    let ty = hit.nx;
+    let wa2 = bodies[i].ang_vel_deg * GAME_PI / 180.0;
+    let wb2 = bodies[j].ang_vel_deg * GAME_PI / 180.0;
+    let rvx2 = (bodies[j].vx - wb2 * rby)
+        - (bodies[i].vx - wa2 * ray);
+    let rvy2 = (bodies[j].vy + wb2 * rbx)
+        - (bodies[i].vy + wa2 * rax);
+    let vt = rvx2 * tx + rvy2 * ty;
+    let ra_cross_t = rax * ty - ray * tx;
+    let rb_cross_t = rbx * ty - rby * tx;
+    var denom_t = inv_sum;
+    if !bodies[i].immovable {
+        denom_t += ra_cross_t * ra_cross_t
+            / game_body_inertia(&bodies[i]);
+    }
+    if !bodies[j].immovable {
+        denom_t += rb_cross_t * rb_cross_t
+            / game_body_inertia(&bodies[j]);
+    }
+    var jt = 0.0 - vt / denom_t;
+    var mu = bodies[i].friction;
+    if bodies[j].friction < mu {
+        mu = bodies[j].friction;
+    }
+    let max_friction = mu * jn;
+    if jt > max_friction {
+        jt = max_friction;
+    }
+    if jt < 0.0 - max_friction {
+        jt = 0.0 - max_friction;
+    }
+    game_body_apply_impulse(&mut bodies[j],
+        jt * tx, jt * ty, rbx, rby);
+    game_body_apply_impulse(&mut bodies[i],
+        0.0 - jt * tx, 0.0 - jt * ty, rax, ray);
+}
+// Continuous step: advance to the earliest pairwise TOI,
+// resolve that contact, repeat for the rest of dt (at
+// most 8 contact events; beyond that the remainder is
+// integrated with the discrete solver, which resolves
+// penetration positionally). Returns contacts resolved.
+// Gravity is applied to velocities once, up front, as in
+// game_body_step; within the step motion is constant
+// velocity, which is what the TOI solver assumes.
+fn game_bodies_step_ccd(bodies: &mut List<GameBody>,
+                        dt: Float, gravity: Float) -> Int {
+    if dt <= 0.0 || game_is_nan(dt) {
+        return 0;
+    }
+    var i = 0;
+    while i < bodies.len() {
+        if !bodies[i].immovable {
+            bodies[i].vy += gravity * dt;
+        }
+        i = i + 1;
+    }
+    var remaining = dt;
+    var contacts = 0;
+    var events = 0;
+    while remaining > 0.000000000001 && events < 8 {
+        var best_i = 0 - 1;
+        var best_j = 0 - 1;
+        var best = GameToi {
+            hit: false, toi: 1.0, time: remaining,
+            nx: 0.0, ny: 0.0, px: 0.0, py: 0.0,
+            depth: 0.0, iterations: 0
+        };
+        i = 0;
+        while i < bodies.len() {
+            var j = i + 1;
+            while j < bodies.len() {
+                if !(bodies[i].immovable
+                        && bodies[j].immovable) {
+                    let hit = game_body_toi(
+                        &bodies[i], &bodies[j], remaining);
+                    if hit.hit
+                        && (best_i < 0 || hit.time < best.time) {
+                        best = hit;
+                        best_i = i;
+                        best_j = j;
+                    }
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        if best_i < 0 {
+            game_bodies_advance(bodies, remaining);
+            remaining = 0.0;
+        } else if best.time <= 0.0 && best.depth <= 0.000001
+                && game_body_contact_vn(
+                    bodies, best_i, best_j, &best) >= 0.0 {
+            // Already touching and separating (the contact
+            // just resolved): step past it without counting
+            // a new contact. A later re-entry in this step
+            // is still found by the next TOI search.
+            var nudge = remaining * 0.001;
+            if nudge < 0.000001 {
+                nudge = 0.000001;
+            }
+            if nudge > remaining {
+                nudge = remaining;
+            }
+            game_bodies_advance(bodies, nudge);
+            remaining -= nudge;
+        } else {
+            game_bodies_advance(bodies, best.time);
+            remaining -= best.time;
+            game_body_resolve_contact(
+                bodies, best_i, best_j, &best);
+            contacts = contacts + 1;
+            events = events + 1;
+            if best.time <= 0.0 && remaining > 0.0 {
+                // Touching/separating contact at t=0: nudge
+                // past it so the same pair is not re-found
+                // forever; the event cap bounds this anyway.
+                let nudge = remaining * 0.000001;
+                game_bodies_advance(bodies, nudge);
+                remaining -= nudge;
+            }
+        }
+    }
+    if remaining > 0.000000000001 {
+        contacts += game_body_step(bodies, remaining, 0.0);
+    }
+    return contacts;
+}
+
+// Multi-track binary replay `YEVREPLAY3`: like v2 (magic
+// "YEVR", version, flags, frame count, seed, RLE runs of
+// varint run/buttons + zigzag-varint axis milli-units,
+// CRC-32 trailer) plus a player count byte (1..16) after
+// the seed and one RLE track per player, each track's
+// runs summing to the frame count. Lockstep matches
+// record every player's inputs in one log. Encode
+// returns "" when tracks disagree on length or the
+// player count is out of range; decode refuses the same
+// corruptions as v2, by name, per track.
+fn game_replay_encode_multi(
+        tracks: &List<List<GameInput>>, seed: Int) -> String {
+    if tracks.len() < 1 || tracks.len() > 16 {
+        return "";
+    }
+    let frame_count = tracks[0].len();
+    var p = 0;
+    while p < tracks.len() {
+        if tracks[p].len() != frame_count {
+            return "";
+        }
+        p = p + 1;
+    }
+    var out = "YEVR" + byte_string(3) + byte_string(1)
+        + game_u32le(frame_count)
+        + game_u32le(seed & 4294967295)
+        + byte_string(tracks.len());
+    p = 0;
+    while p < tracks.len() {
+        var i = 0;
+        while i < frame_count {
+            let buttons = tracks[p][i].buttons & 4294967295;
+            let axis_x = game_axis_milli(tracks[p][i].axis_x);
+            let axis_y = game_axis_milli(tracks[p][i].axis_y);
+            var run = 1;
+            while i + run < frame_count
+                    && (tracks[p][i + run].buttons
+                        & 4294967295) == buttons
+                    && game_axis_milli(
+                        tracks[p][i + run].axis_x) == axis_x
+                    && game_axis_milli(
+                        tracks[p][i + run].axis_y) == axis_y {
+                run = run + 1;
+            }
+            out = out + game_varint_encode(run)
+                + game_varint_encode(buttons)
+                + game_varint_encode(
+                    game_zigzag_encode(axis_x))
+                + game_varint_encode(
+                    game_zigzag_encode(axis_y));
+            i = i + run;
+        }
+        p = p + 1;
+    }
+    return out + game_u32le(game_crc32(&out));
+}
+struct GameReplayMulti {
+    ok: Bool,
+    error: String,
+    seed: Int,
+    // tracks[player][frame]
+    tracks: List<List<GameInput>>
+}
+fn game_replay_multi_error(message: &String)
+        -> GameReplayMulti {
+    return GameReplayMulti {
+        ok: false,
+        error: message.slice(0, message.len()),
+        seed: 0, tracks: []
+    };
+}
+fn game_copy_replay_multi(r: &GameReplayMulti)
+        -> GameReplayMulti {
+    var tracks: List<List<GameInput>> = [];
+    var p = 0;
+    while p < r.tracks.len() {
+        var frames: List<GameInput> = [];
+        var i = 0;
+        while i < r.tracks[p].len() {
+            frames.push(GameInput {
+                buttons: r.tracks[p][i].buttons,
+                axis_x: r.tracks[p][i].axis_x,
+                axis_y: r.tracks[p][i].axis_y
+            });
+            i = i + 1;
+        }
+        tracks.push(frames);
+        p = p + 1;
+    }
+    return GameReplayMulti {
+        ok: r.ok, error: r.error.slice(0, r.error.len()),
+        seed: r.seed, tracks: tracks
+    };
+}
+fn game_replay_decode_multi(data: &String)
+        -> GameReplayMulti {
+    if data.len() < 19 {
+        return game_replay_multi_error(
+            &"truncated YEVREPLAY3 log");
+    }
+    if data.slice(0, 4) != "YEVR" {
+        return game_replay_multi_error(
+            &"not a YEVREPLAY3 log");
+    }
+    if data.byte_at(4) != 3 {
+        return game_replay_multi_error(
+            &"unsupported YEVREPLAY3 version");
+    }
+    let flags = data.byte_at(5);
+    if (flags & 254) != 0 {
+        return game_replay_multi_error(
+            &"unknown YEVREPLAY3 flags");
+    }
+    let frame_count = game_read_u32le(data, 6);
+    let seed = if (flags & 1) != 0 {
+        game_read_u32le(data, 10)
+    } else {
+        0
+    };
+    let player_count = data.byte_at(14);
+    if player_count < 1 || player_count > 16 {
+        return game_replay_multi_error(
+            &"bad player count in YEVREPLAY3 log");
+    }
+    let body_end = data.len() - 4;
+    let stored_crc = game_read_u32le(data, body_end);
+    if game_crc32(&data.slice(0, body_end)) != stored_crc {
+        return game_replay_multi_error(
+            &"YEVREPLAY3 checksum mismatch");
+    }
+    var out = GameReplayMulti {
+        ok: false, error: "", seed: seed, tracks: []
+    };
+    var pos = 15;
+    var p = 0;
+    while p < player_count {
+        var frames: List<GameInput> = [];
+        var total = 0;
+        while total < frame_count {
+            let run = game_varint_decode(data, pos);
+            if !run.ok || run.next > body_end {
+                return game_replay_multi_error(
+                    &"truncated YEVREPLAY3 run");
+            }
+            pos = run.next;
+            if run.value == 0 {
+                return game_replay_multi_error(
+                    &"zero-length run in YEVREPLAY3 log");
+            }
+            let buttons = game_varint_decode(data, pos);
+            if !buttons.ok || buttons.next > body_end {
+                return game_replay_multi_error(
+                    &"truncated YEVREPLAY3 run");
+            }
+            pos = buttons.next;
+            let axis_x = game_varint_decode(data, pos);
+            if !axis_x.ok || axis_x.next > body_end {
+                return game_replay_multi_error(
+                    &"truncated YEVREPLAY3 run");
+            }
+            pos = axis_x.next;
+            let axis_y = game_varint_decode(data, pos);
+            if !axis_y.ok || axis_y.next > body_end {
+                return game_replay_multi_error(
+                    &"truncated YEVREPLAY3 run");
+            }
+            pos = axis_y.next;
+            let milli_x = game_zigzag_decode(axis_x.value);
+            let milli_y = game_zigzag_decode(axis_y.value);
+            if milli_x < 0 - 1000 || milli_x > 1000
+                    || milli_y < 0 - 1000 || milli_y > 1000 {
+                return game_replay_multi_error(
+                    &"axis out of range in YEVREPLAY3 log");
+            }
+            if total + run.value > frame_count {
+                return game_replay_multi_error(
+                    &"YEVREPLAY3 runs exceed frame count");
+            }
+            var k = 0;
+            while k < run.value {
+                frames.push(GameInput {
+                    buttons: buttons.value,
+                    axis_x: toFloat(milli_x) / 1000.0,
+                    axis_y: toFloat(milli_y) / 1000.0
+                });
+                k = k + 1;
+            }
+            total = total + run.value;
+        }
+        out.tracks.push(frames);
+        p = p + 1;
+    }
+    if pos != body_end {
+        return game_replay_multi_error(
+            &"trailing bytes in YEVREPLAY3 log");
+    }
+    out.ok = true;
+    return game_copy_replay_multi(&out);
+}
+// Header of a v2 or v3 binary replay without decoding
+// the runs (CRC is still verified).
+struct GameReplayInfo {
+    ok: Bool,
+    error: String,
+    version: Int,
+    seed: Int,
+    frame_count: Int,
+    player_count: Int
+}
+fn game_replay_info_make(ok: Bool, error: &String,
+                         version: Int, seed: Int,
+                         frame_count: Int,
+                         player_count: Int)
+        -> GameReplayInfo {
+    return GameReplayInfo {
+        ok: ok, error: error.slice(0, error.len()),
+        version: version, seed: seed,
+        frame_count: frame_count,
+        player_count: player_count
+    };
+}
+fn game_replay_binary_info(data: &String)
+        -> GameReplayInfo {
+    if data.len() < 18 || data.slice(0, 4) != "YEVR" {
+        return game_replay_info_make(false,
+            &"not a binary replay log", 0, 0, 0, 0);
+    }
+    let version = data.byte_at(4);
+    if version != 2 && version != 3 {
+        return game_replay_info_make(false,
+            &"unsupported binary replay version",
+            version, 0, 0, 0);
+    }
+    if (data.byte_at(5) & 254) != 0 {
+        return game_replay_info_make(false,
+            &"unknown binary replay flags", version, 0, 0, 0);
+    }
+    let frame_count = game_read_u32le(data, 6);
+    var seed = 0;
+    if (data.byte_at(5) & 1) != 0 {
+        seed = game_read_u32le(data, 10);
+    }
+    var player_count = 1;
+    if version == 3 {
+        if data.len() < 19 {
+            return game_replay_info_make(false,
+                &"truncated YEVREPLAY3 log",
+                version, seed, frame_count, 0);
+        }
+        player_count = data.byte_at(14);
+        if player_count < 1 || player_count > 16 {
+            return game_replay_info_make(false,
+                &"bad player count in YEVREPLAY3 log",
+                version, seed, frame_count, player_count);
+        }
+    }
+    let body_end = data.len() - 4;
+    if game_crc32(&data.slice(0, body_end))
+            != game_read_u32le(data, body_end) {
+        return game_replay_info_make(false,
+            &"binary replay checksum mismatch",
+            version, seed, frame_count, player_count);
+    }
+    return game_replay_info_make(true, &"", version, seed,
+        frame_count, player_count);
+}
+// One frame's inputs (one per player) from a v2/v3 log,
+// walking the RLE runs without expanding the whole log.
+struct GameReplayFrame {
+    ok: Bool,
+    error: String,
+    inputs: List<GameInput>
+}
+fn game_replay_binary_frame_at(data: &String, frame: Int)
+        -> GameReplayFrame {
+    let info = game_replay_binary_info(data);
+    if !info.ok {
+        return GameReplayFrame {
+            ok: false,
+            error: info.error.slice(0, info.error.len()),
+            inputs: []
+        };
+    }
+    if frame < 0 || frame >= info.frame_count {
+        return GameReplayFrame {
+            ok: false,
+            error: "frame out of range in binary replay log",
+            inputs: []
+        };
+    }
+    let body_end = data.len() - 4;
+    var pos = 14;
+    if info.version == 3 {
+        pos = 15;
+    }
+    var inputs: List<GameInput> = [];
+    var p = 0;
+    while p < info.player_count {
+        var total = 0;
+        var found = false;
+        while total < info.frame_count {
+            let run = game_varint_decode(data, pos);
+            let buttons = game_varint_decode(data, run.next);
+            let axis_x = game_varint_decode(data, buttons.next);
+            let axis_y = game_varint_decode(data, axis_x.next);
+            if !run.ok || !buttons.ok || !axis_x.ok
+                    || !axis_y.ok || axis_y.next > body_end
+                    || run.value == 0 {
+                return GameReplayFrame {
+                    ok: false,
+                    error: "truncated run in binary replay log",
+                    inputs: []
+                };
+            }
+            pos = axis_y.next;
+            if !found && frame < total + run.value {
+                inputs.push(GameInput {
+                    buttons: buttons.value,
+                    axis_x: toFloat(
+                        game_zigzag_decode(axis_x.value))
+                        / 1000.0,
+                    axis_y: toFloat(
+                        game_zigzag_decode(axis_y.value))
+                        / 1000.0
+                });
+                found = true;
+            }
+            total = total + run.value;
+        }
+        if !found {
+            return GameReplayFrame {
+                ok: false,
+                error: "frame not found in binary replay log",
+                inputs: []
+            };
+        }
+        p = p + 1;
+    }
+    return GameReplayFrame {
+        ok: true, error: "", inputs: inputs
+    };
+}
+// Concatenate two v2 logs with the same seed ("" when
+// either is invalid or the seeds differ).
+fn game_replay_binary_merge(a: &String, b: &String)
+        -> String {
+    let first = game_replay_decode_binary(a);
+    let second = game_replay_decode_binary(b);
+    if !first.ok || !second.ok || first.seed != second.seed {
+        return "";
+    }
+    var frames: List<GameInput> = [];
+    var i = 0;
+    while i < first.frames.len() {
+        frames.push(GameInput {
+            buttons: first.frames[i].buttons,
+            axis_x: first.frames[i].axis_x,
+            axis_y: first.frames[i].axis_y
+        });
+        i = i + 1;
+    }
+    i = 0;
+    while i < second.frames.len() {
+        frames.push(GameInput {
+            buttons: second.frames[i].buttons,
+            axis_x: second.frames[i].axis_x,
+            axis_y: second.frames[i].axis_y
+        });
+        i = i + 1;
+    }
+    return game_replay_encode_binary(&frames, first.seed);
+}

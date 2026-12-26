@@ -6,8 +6,9 @@
 // complete AND Content-Length body bytes have arrived, however the
 // request was fragmented. Limits are explicit: a header block over
 // 64 KiB gets 431, a body over 16 MiB gets 413, a malformed request
-// line / Content-Length gets 400, and Transfer-Encoding (chunked
-// request bodies are not decoded) gets 501 -- never a silently
+// line / Content-Length gets 400, and a non-chunked final
+// Transfer-Encoding gets 501 (chunked bodies are decoded by
+// the *_full and persistent buffered readers) -- never a silently
 // truncated request handed to the handler. "Expect: 100-continue"
 // is answered so clients that wait before sending the body proceed.
 
@@ -2443,7 +2444,11 @@ struct HttpBufferedRead {
 // Read one request from a persistent connection, starting from
 // bytes already buffered (pipelining) and returning the surplus
 // past this request for the next read. Same validation and
-// limits as http_read_request; closed=true when the peer went
+// limits as http_read_request_full (closure12: chunked request
+// bodies are decoded and normalized to Content-Length here too,
+// with trailers consumed and pipelined surplus preserved past
+// them; Transfer-Encoding + Content-Length is 400, a non-chunked
+// final transfer coding is 501); closed=true when the peer went
 // away (cleanly between requests or mid-request).
 fn http_read_request_buffered(client: Int,
                               buffered: &String)
@@ -2460,14 +2465,74 @@ fn http_read_request_buffered(client: Int,
                     is_error: true, rest: "", closed: false
                 };
             }
-            if http_has_header(&data, &"Transfer-Encoding") {
-                return HttpBufferedRead {
-                    text: http_response(501, &"text/plain",
-                        &"transfer-encoding not supported"),
-                    is_error: true, rest: "", closed: false
-                };
-            }
             let declared = http_content_length(&data);
+            if http_has_header(&data, &"Transfer-Encoding") {
+                if declared != 0 - 1 {
+                    return HttpBufferedRead {
+                        text: http_response(400, &"text/plain",
+                            &"both transfer-encoding and content-length"),
+                        is_error: true, rest: "", closed: false
+                    };
+                }
+                if !http_is_chunked(&data) {
+                    return HttpBufferedRead {
+                        text: http_response(501, &"text/plain",
+                            &"transfer-encoding not supported"),
+                        is_error: true, rest: "", closed: false
+                    };
+                }
+                if http_request_method(&data).len() == 0
+                    || http_request_version(&data).len() == 0
+                    || !http_headers_valid(&data) {
+                    return HttpBufferedRead {
+                        text: http_response(400, &"text/plain",
+                            &"malformed request"),
+                        is_error: true, rest: "", closed: false
+                    };
+                }
+                let decoded = http_decode_chunked(
+                    &data.slice(header_end, data.len()));
+                if decoded.complete {
+                    if !decoded.valid {
+                        return HttpBufferedRead {
+                            text: http_response(400,
+                                &"text/plain", &decoded.error),
+                            is_error: true, rest: "",
+                            closed: false
+                        };
+                    }
+                    let normalized = http_normalize_headers(
+                        &data.slice(0, header_end),
+                        decoded.body.len()) + decoded.body;
+                    return HttpBufferedRead {
+                        text: normalized, is_error: false,
+                        rest: data.slice(
+                            header_end + decoded.consumed,
+                            data.len()),
+                        closed: false
+                    };
+                }
+                if !sent_continue {
+                    let expect = http_header_value(&data,
+                        &"Expect");
+                    if http_ascii_ieq(&expect,
+                        &"100-continue") {
+                        tcp_send(client,
+                            &"HTTP/1.1 100 Continue\r\n\r\n");
+                        sent_continue = true;
+                    }
+                }
+                if data.len() > HTTP_MAX_HEADER + HTTP_MAX_BODY
+                    + 1048576 {
+                    return HttpBufferedRead {
+                        text: http_response(413, &"text/plain",
+                            &"request too large"),
+                        is_error: true, rest: "", closed: false
+                    };
+                }
+                // Incomplete chunked body: fall through to
+                // read more bytes below.
+            } else {
             if declared == 0 - 2 {
                 return HttpBufferedRead {
                     text: http_response(400, &"text/plain",
@@ -2502,6 +2567,7 @@ fn http_read_request_buffered(client: Int,
                         header_end + content_length, data.len()),
                     closed: false
                 };
+            }
             }
             if !sent_continue {
                 let expect = http_header_value(&data, &"Expect");

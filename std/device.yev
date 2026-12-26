@@ -1120,3 +1120,122 @@ fn device_thermal_zones_milli_c() -> List<Int> {
     };
     return zones;
 }
+
+// ---- closure12 stage 8: disk usage (statvfs) ----
+// The deepen8/closure-stage8 remainder: disk usage needed a
+// statvfs builtin that did not exist. io_statvfs now reports
+// the kernel's struct statvfs; this layer turns it into byte
+// counts. Byte counts saturate at Int::MAX instead of wrapping
+// on a filesystem too large to count in 64 bits. `used_bytes`
+// follows df: (total - free) blocks, so reserved blocks count
+// as used; `available_bytes` is what an unprivileged writer
+// can still allocate. used_percent_x100 is df's capacity:
+// used / (used + available), in hundredths of a percent,
+// rounded up like df, -1 when the filesystem reports no space.
+struct DeviceDiskUsage {
+    valid: Bool,
+    errno: Int,
+    path: String,
+    block_size: Int,
+    fragment_size: Int,
+    total_bytes: Int,
+    free_bytes: Int,
+    available_bytes: Int,
+    used_bytes: Int,
+    used_percent_x100: Int,
+    total_inodes: Int,
+    free_inodes: Int,
+    available_inodes: Int,
+    readonly: Bool,
+    name_max: Int
+}
+fn device_disk_invalid(path: &String, errno: Int)
+    -> DeviceDiskUsage {
+    return DeviceDiskUsage {
+        valid: false, errno: errno,
+        path: device_copy(path),
+        block_size: 0, fragment_size: 0,
+        total_bytes: 0, free_bytes: 0, available_bytes: 0,
+        used_bytes: 0, used_percent_x100: 0 - 1,
+        total_inodes: 0, free_inodes: 0, available_inodes: 0,
+        readonly: false, name_max: 0
+    };
+}
+// blocks * unit, saturating at 2^63-1; negative inputs are 0.
+fn device_blocks_bytes(blocks: Int, unit: Int) -> Int {
+    if blocks <= 0 || unit <= 0 { return 0; }
+    let cap = 9223372036854775807;
+    if blocks > cap / unit { return cap; }
+    return blocks * unit;
+}
+// Pure conversion of io_statvfs fields (fixture-testable):
+// [errno, block_size, fragment_size, total_blocks,
+// free_blocks, available_blocks, total_inodes, free_inodes,
+// available_inodes, fsid, flags, name_max]. Block counts are
+// in fragment_size units (statvfs(2)); flags bit 0 (ST_RDONLY)
+// is the read-only mount flag.
+fn device_parse_disk_usage(fields: &List<Int>, path: &String)
+    -> DeviceDiskUsage {
+    if fields.len() < 12 {
+        return device_disk_invalid(path, 22);
+    }
+    if fields[0] != 0 {
+        return device_disk_invalid(path, fields[0]);
+    }
+    let unit = fields[2];
+    let total = device_blocks_bytes(fields[3], unit);
+    let free_b = device_blocks_bytes(fields[4], unit);
+    let avail = device_blocks_bytes(fields[5], unit);
+    var used_blocks = fields[3] - fields[4];
+    if used_blocks < 0 { used_blocks = 0; }
+    let used = device_blocks_bytes(used_blocks, unit);
+    var percent = 0 - 1;
+    // Capacity denominator in blocks (overflow-free): used
+    // blocks over used+available blocks, df rounding up.
+    let denom_blocks = used_blocks + fields[5];
+    if denom_blocks > 0 && used_blocks >= 0 {
+        // used_blocks * 10000 can overflow on huge filesystems;
+        // scale both sides down until it cannot.
+        var numer = used_blocks;
+        var denom = denom_blocks;
+        while numer > 922337203685477 {
+            numer = numer / 2;
+            denom = denom / 2;
+        }
+        if denom > 0 {
+            percent = (numer * 10000 + denom - 1) / denom;
+            if percent > 10000 { percent = 10000; }
+        }
+    }
+    return DeviceDiskUsage {
+        valid: true, errno: 0, path: device_copy(path),
+        block_size: fields[1], fragment_size: unit,
+        total_bytes: total, free_bytes: free_b,
+        available_bytes: avail, used_bytes: used,
+        used_percent_x100: percent,
+        total_inodes: fields[6], free_inodes: fields[7],
+        available_inodes: fields[8],
+        readonly: fields[10] % 2 == 1,
+        name_max: fields[11]
+    };
+}
+// Disk usage of the filesystem holding `path` (any file or
+// directory on it). valid=false with the OS errno when the
+// path cannot be statvfs'd -- never invented numbers.
+fn device_disk_usage(path: &String) -> DeviceDiskUsage {
+    return device_parse_disk_usage(&io_statvfs(path), path);
+}
+// Disk usage for every mounted filesystem (device_mounts order;
+// pseudo-filesystems report whatever the kernel reports,
+// usually zero total). Duplicate targets keep both entries --
+// the caller decides what to deduplicate.
+fn device_disk_usages() -> List<DeviceDiskUsage> {
+    var out: List<DeviceDiskUsage> = [];
+    let mounts = device_mounts();
+    var i = 0;
+    while i < mounts.len() {
+        out.push(device_disk_usage(&mounts[i].target));
+        i = i + 1;
+    }
+    return out;
+}

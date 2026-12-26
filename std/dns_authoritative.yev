@@ -1,0 +1,1629 @@
+// YEV standard library: authoritative DNS zone with
+// UPDATE applying and IXFR serving/applying (written in
+// YEV) -- closure batch 12, stages 12-13.
+//
+// std/dns.yev already had the client/codec halves: UPDATE
+// build/parse, dns_update_apply over a bare record list,
+// IXFR query build, IXFR response parse, AXFR fetch. What
+// was missing is the authoritative side that owns a zone:
+// answering from it, applying UPDATEs to it with
+// prerequisite semantics and serial/journal discipline,
+// serving IXFR deltas from that journal, and a secondary
+// applying an IXFR delta sequence to its copy atomically.
+// That is this unit, additions only:
+//
+// 1. Zone model: apex SOA (serial owned by the zone,
+//    rebuilt on every change), records validated in-zone
+//    on load, duplicate suppression, a bounded journal of
+//    per-serial deltas, and text serialize/parse so a
+//    zone survives a restart (name/type/ttl/hex-rdata
+//    lines; rdata is canonical wire, so no presentation
+//    ambiguity).
+//
+// 2. Authoritative answering: exact answers, CNAME
+//    chasing inside the zone, wildcard synthesis, empty
+//    non-terminals as NODATA, NXDOMAIN, NODATA with SOA
+//    in authority, delegation referrals with glue,
+//    REFUSED outside the zone, AA always set for zone
+//    data, UDP truncation via the existing response
+//    builder. No recursion is offered (RA=0): this is an
+//    authoritative server, not a resolver.
+//
+// 3. UPDATE applying (RFC 2136 section 3): zone-section
+//    checks (NOTZONE/FORMERR), an authorization gate the
+//    caller drives (TSIG verification lives in
+//    std/dns.yev / dns_closure11.yev; an unauthorized
+//    UPDATE is REFUSED, never applied), prerequisite
+//    evaluation with the exact failure rcodes (NXDOMAIN,
+//    YXDOMAIN, NXRRSET, YXRRSET, including value-
+//    dependent RRset equality), update-section validation,
+//    atomic application on a copy (a failed UPDATE
+//    changes nothing), CNAME singleton rules, apex
+//    SOA/NS protection, SOA-add serial rules (RFC 1982
+//    comparison), serial bump only when the zone actually
+//    changed, and a journal entry holding the exact
+//    deleted/added diff for IXFR.
+//
+// 4. IXFR serving (RFC 1995): up-to-date single SOA,
+//    delta sequences from the journal when it contiguously
+//    covers client serial -> current serial, AXFR-style
+//    full zone otherwise (unknown/expired journal, client
+//    serial ahead), chunked into response messages.
+//    AXFR serving is the same machinery.
+//
+// 5. IXFR applying (secondary side): the delta sequence
+//    is applied delta by delta in wire order (not as a
+//    flattened delete-set then add-set, which would
+//    resurrect records added and later deleted across
+//    deltas), each delta's from-serial must chain from
+//    the local serial or the whole transfer is refused,
+//    application is atomic, the journal gains the applied
+//    deltas so this secondary can itself serve IXFR, and
+//    an AXFR-style response replaces the zone wholesale.
+//
+// Named remainders: NOTIFY sending/receiving and refresh
+// timers (a secondary's scheduling policy), TSIG signing
+// of the responses built here (caller wraps, as with
+// dns_update_send), DNSSEC signing of zone data, and
+// update forwarding from a secondary to the primary.
+// None of those are faked.
+
+import "dns.yev";
+
+fn dns12_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+fn dns12_clone_strings(xs: &List<String>)
+        -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < xs.len() {
+        out.push(dns12_copy(&xs[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+// Rcodes used here (RFC 2136 section 2.2 / RFC 6891).
+const DNS12_RCODE_NOERROR: Int = 0;
+const DNS12_RCODE_FORMERR: Int = 1;
+const DNS12_RCODE_SERVFAIL: Int = 2;
+const DNS12_RCODE_NXDOMAIN: Int = 3;
+const DNS12_RCODE_NOTIMP: Int = 4;
+const DNS12_RCODE_REFUSED: Int = 5;
+const DNS12_RCODE_YXDOMAIN: Int = 6;
+const DNS12_RCODE_YXRRSET: Int = 7;
+const DNS12_RCODE_NXRRSET: Int = 8;
+const DNS12_RCODE_NOTAUTH: Int = 9;
+const DNS12_RCODE_NOTZONE: Int = 10;
+
+struct Dns12JournalEntry {
+    from_serial: Int,
+    to_serial: Int,
+    deleted: List<DnsRawRecord>,
+    added: List<DnsRawRecord>
+}
+struct Dns12Zone {
+    name: String,
+    name_wire: String,
+    mname: String,
+    rname: String,
+    soa_ttl: Int,
+    serial: Int,
+    records: List<DnsRawRecord>,
+    journal: List<Dns12JournalEntry>,
+    max_journal: Int
+}
+fn dns12_soa_record(zone: &Dns12Zone) -> DnsRawRecord {
+    let rdata = dns_rdata_soa(&zone.mname, &zone.rname,
+        zone.serial, 7200, 3600, 1209600, 3600);
+    return dns_make_record(&zone.name, DNS_TYPE_SOA,
+        zone.soa_ttl, &rdata);
+}
+fn dns12_zone_new(name: &String, mname: &String,
+                  rname: &String, serial: Int,
+                  soa_ttl: Int) -> Dns12Zone {
+    var zone = Dns12Zone {
+        name: dns12_copy(name),
+        name_wire: dns_canonical_wire(name),
+        mname: dns12_copy(mname),
+        rname: dns12_copy(rname), soa_ttl: soa_ttl,
+        serial: serial & 4294967295, records: [],
+        journal: [], max_journal: 64
+    };
+    zone.records.push(dns12_soa_record(&zone));
+    return zone;
+}
+fn dns12_clone_zone(zone: &Dns12Zone) -> Dns12Zone {
+    var journal: List<Dns12JournalEntry> = [];
+    var i = 0;
+    while i < zone.journal.len() {
+        journal.push(Dns12JournalEntry {
+            from_serial: zone.journal[i].from_serial,
+            to_serial: zone.journal[i].to_serial,
+            deleted: dns_clone_records(
+                &zone.journal[i].deleted),
+            added: dns_clone_records(
+                &zone.journal[i].added)
+        });
+        i = i + 1;
+    }
+    return Dns12Zone {
+        name: dns12_copy(&zone.name),
+        name_wire: dns12_copy(&zone.name_wire),
+        mname: dns12_copy(&zone.mname),
+        rname: dns12_copy(&zone.rname),
+        soa_ttl: zone.soa_ttl, serial: zone.serial,
+        records: dns_clone_records(&zone.records),
+        journal: journal, max_journal: zone.max_journal
+    };
+}
+// Canonical wire for a presentation name, including a
+// wildcard owner: dns_encode_name rejects a bare "*"
+// label, but a zone must be able to hold *.example.com.
+fn dns12_name_wire(name: &String) -> String {
+    if name.len() > 2 && name.byte_at(0) == 42
+        && name.byte_at(1) == 46 {
+        return byte_string(1) + byte_string(42)
+            + dns_canonical_wire(
+                &name.slice(2, name.len()));
+    }
+    return dns_canonical_wire(name);
+}
+// Presentation form dns_update_apply/dns_make_record
+// accept for a wildcard owner (escaped asterisk label).
+fn dns12_op_name(name: &String) -> String {
+    if name.len() > 2 && name.byte_at(0) == 42
+        && name.byte_at(1) == 46 {
+        return "\\052." + name.slice(2, name.len());
+    }
+    return dns12_copy(name);
+}
+fn dns12_in_zone(zone: &Dns12Zone, name_wire: &String)
+        -> Bool {
+    return dns_wire_is_subdomain(name_wire,
+        &zone.name_wire);
+}
+fn dns12_record_equal(a: &DnsRawRecord,
+                      b: &DnsRawRecord) -> Bool {
+    return &a.name_wire == &b.name_wire
+        && a.rtype == b.rtype
+        && &a.rdata_canonical == &b.rdata_canonical;
+}
+fn dns12_find_record(records: &List<DnsRawRecord>,
+                     wanted: &DnsRawRecord) -> Int {
+    var i = 0;
+    while i < records.len() {
+        if dns12_record_equal(&records[i], wanted) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Load one record into the zone (initial population, not
+// an UPDATE: no serial bump, no journal). False when the
+// name is outside the zone, the record is an exact
+// duplicate, a second SOA, or a CNAME collision.
+fn dns12_zone_add(zone: &mut Dns12Zone,
+                  record_in: &DnsRawRecord) -> Bool {
+    var owned = dns_clone_raw_record(record_in);
+    if owned.name_wire.len() == 0 {
+        owned.name_wire = dns12_name_wire(&owned.name);
+    }
+    let record = &owned;
+    if !dns12_in_zone(zone, &record.name_wire) {
+        return false;
+    }
+    if record.rtype == DNS_TYPE_SOA {
+        return false;
+    }
+    if dns12_find_record(&zone.records, record) >= 0 {
+        return false;
+    }
+    var i = 0;
+    while i < zone.records.len() {
+        if &zone.records[i].name_wire
+            == &record.name_wire {
+            if zone.records[i].rtype == DNS_TYPE_CNAME
+                || record.rtype == DNS_TYPE_CNAME {
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+    zone.records.push(dns_clone_raw_record(record));
+    return true;
+}
+fn dns12_zone_record_count(zone: &Dns12Zone) -> Int {
+    return zone.records.len();
+}
+// Records at a name (any type when rtype < 0).
+fn dns12_zone_lookup(zone: &Dns12Zone, name: &String,
+                     rtype: Int) -> List<DnsRawRecord> {
+    let wire = dns12_name_wire(name);
+    var out: List<DnsRawRecord> = [];
+    var i = 0;
+    while i < zone.records.len() {
+        if &zone.records[i].name_wire == &wire
+            && (rtype < 0
+                || zone.records[i].rtype == rtype) {
+            out.push(dns_clone_raw_record(
+                &zone.records[i]));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn dns12_name_exists(records: &List<DnsRawRecord>,
+                     name_wire: &String) -> Bool {
+    var i = 0;
+    while i < records.len() {
+        if &records[i].name_wire == name_wire {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+// Empty non-terminal: no records at the name, but some
+// record below it.
+fn dns12_is_empty_nonterminal(
+        records: &List<DnsRawRecord>,
+        name_wire: &String) -> Bool {
+    var i = 0;
+    while i < records.len() {
+        if &records[i].name_wire != name_wire
+            && dns_wire_is_subdomain(
+                &records[i].name_wire, name_wire) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// ---------- authoritative answering ----------
+
+fn dns12_delegation(zone: &Dns12Zone,
+                    qname_wire: &String)
+        -> List<DnsRawRecord> {
+    // Deepest ancestor strictly below the apex (and at or
+    // above the qname) holding NS records is a zone cut.
+    var best: List<DnsRawRecord> = [];
+    var best_depth = 0 - 1;
+    var i = 0;
+    while i < zone.records.len() {
+        let record = zone.records[i];
+        if record.rtype == DNS_TYPE_NS
+            && &record.name_wire != &zone.name_wire
+            && dns_wire_is_subdomain(qname_wire,
+                &record.name_wire) {
+            let depth = dns_wire_label_count(
+                &record.name_wire);
+            if depth > best_depth {
+                best_depth = depth;
+                best = [];
+            }
+            if depth == best_depth {
+                best.push(dns_clone_raw_record(&record));
+            }
+        }
+        i = i + 1;
+    }
+    return best;
+}
+fn dns12_answer_records(zone: &Dns12Zone,
+                        qname_wire: &String, qtype: Int)
+        -> List<DnsRawRecord> {
+    var out: List<DnsRawRecord> = [];
+    var current = dns12_copy(qname_wire);
+    var hops = 0;
+    while hops < 8 {
+        var matched: List<DnsRawRecord> = [];
+        var cname_at = 0 - 1;
+        var i = 0;
+        while i < zone.records.len() {
+            if &zone.records[i].name_wire == &current {
+                if qtype == DNS_TYPE_ANY
+                    || zone.records[i].rtype == qtype {
+                    matched.push(dns_clone_raw_record(
+                        &zone.records[i]));
+                }
+                if zone.records[i].rtype
+                    == DNS_TYPE_CNAME {
+                    cname_at = i;
+                }
+            }
+            i = i + 1;
+        }
+        var m = 0;
+        while m < matched.len() {
+            out.push(dns_clone_raw_record(&matched[m]));
+            m = m + 1;
+        }
+        if qtype == DNS_TYPE_CNAME
+            || qtype == DNS_TYPE_ANY
+            || cname_at < 0 {
+            return dns_clone_records(&out);
+        }
+        // Chase the CNAME inside the zone.
+        let cname = dns_clone_raw_record(
+            &zone.records[cname_at]);
+        var already = false;
+        var k = 0;
+        while k < out.len() {
+            if dns12_record_equal(&out[k], &cname) {
+                already = true;
+            }
+            k = k + 1;
+        }
+        if !already {
+            out.push(dns_clone_raw_record(&cname));
+        }
+        let target = dns12_copy(&cname.rdata_canonical);
+        if !dns12_in_zone(zone, &target)
+            || &target == &current {
+            return dns_clone_records(&out);
+        }
+        current = target;
+        hops = hops + 1;
+    }
+    return out;
+}
+// Answer one query message from the zone. max_len > 0
+// truncates oversized UDP answers with TC=1. "" when the
+// message is unparsable.
+fn dns12_zone_answer(zone: &Dns12Zone, message: &String,
+                     max_len: Int) -> String {
+    let parsed = dns_parse_message_raw(message);
+    if !parsed.ok {
+        return "";
+    }
+    var empty: List<DnsRawRecord> = [];
+    if parsed.opcode != 0 {
+        return dns_build_response(message,
+            DNS12_RCODE_NOTIMP, false, false, &empty,
+            &empty, &empty, max_len);
+    }
+    let qname_wire = dns_canonical_wire(
+        &parsed.question_name);
+    if !dns12_in_zone(zone, &qname_wire) {
+        return dns_build_response(message,
+            DNS12_RCODE_REFUSED, false, false, &empty,
+            &empty, &empty, max_len);
+    }
+    // Delegation referral (DS is answered from the parent
+    // side, so it does not follow the cut).
+    if parsed.question_type != DNS_TYPE_DS {
+        let cut = dns12_delegation(zone, &qname_wire);
+        if cut.len() > 0 {
+            var glue: List<DnsRawRecord> = [];
+            var i = 0;
+            while i < cut.len() {
+                let target = dns12_copy(
+                    &cut[i].rdata_canonical);
+                var j = 0;
+                while j < zone.records.len() {
+                    if &zone.records[j].name_wire
+                        == &target
+                        && (zone.records[j].rtype
+                                == DNS_TYPE_A
+                            || zone.records[j].rtype
+                                == DNS_TYPE_AAAA) {
+                        glue.push(dns_clone_raw_record(
+                            &zone.records[j]));
+                    }
+                    j = j + 1;
+                }
+                i = i + 1;
+            }
+            return dns_build_response(message,
+                DNS12_RCODE_NOERROR, false, false, &empty,
+                &cut, &glue, max_len);
+        }
+    }
+    var answers = dns12_answer_records(zone, &qname_wire,
+        parsed.question_type);
+    if answers.len() > 0 {
+        return dns_build_response(message,
+            DNS12_RCODE_NOERROR, true, false, &answers,
+            &empty, &empty, max_len);
+    }
+    // Wildcard: *.parent of the qname, only when the
+    // qname itself does not exist.
+    if !dns12_name_exists(&zone.records, &qname_wire)
+        && !dns12_is_empty_nonterminal(&zone.records,
+            &qname_wire) {
+        let parent = dns_wire_parent(&qname_wire);
+        if parent.len() > 0
+            && dns12_in_zone(zone, &parent) {
+            var wildcard = byte_string(1)
+                + byte_string(42) + parent;
+            var wild = dns12_answer_records(zone,
+                &wildcard, parsed.question_type);
+            if wild.len() > 0 {
+                var synth: List<DnsRawRecord> = [];
+                var i = 0;
+                while i < wild.len() {
+                    var record = dns_clone_raw_record(
+                        &wild[i]);
+                    if &record.name_wire == &wildcard {
+                        record.name = dns12_copy(
+                            &parsed.question_name);
+                        record.name_wire =
+                            dns12_copy(&qname_wire);
+                    }
+                    synth.push(record);
+                    i = i + 1;
+                }
+                return dns_build_response(message,
+                    DNS12_RCODE_NOERROR, true, false,
+                    &synth, &empty, &empty, max_len);
+            }
+        }
+    }
+    var authority: List<DnsRawRecord> = [
+        dns12_soa_record(zone)
+    ];
+    if dns12_name_exists(&zone.records, &qname_wire)
+        || dns12_is_empty_nonterminal(&zone.records,
+            &qname_wire) {
+        return dns_build_response(message,
+            DNS12_RCODE_NOERROR, true, false, &empty,
+            &authority, &empty, max_len);
+    }
+    return dns_build_response(message,
+        DNS12_RCODE_NXDOMAIN, true, false, &empty,
+        &authority, &empty, max_len);
+}
+
+// ---------- UPDATE applying (RFC 2136) ----------
+
+struct Dns12UpdateResult {
+    response: String,
+    rcode: Int,
+    applied: Bool,
+    changed: Bool,
+    new_serial: Int,
+    reason: String
+}
+fn dns12_update_fail(zone: &Dns12Zone, message: &String,
+                     rcode: Int, reason: &String)
+        -> Dns12UpdateResult {
+    var empty: List<DnsRawRecord> = [];
+    return Dns12UpdateResult {
+        response: dns_build_response(message, rcode,
+            true, false, &empty, &empty, &empty, 0),
+        rcode: rcode, applied: false, changed: false,
+        new_serial: zone.serial,
+        reason: dns12_copy(reason)
+    };
+}
+fn dns12_rrset_exists(records: &List<DnsRawRecord>,
+                      name_wire: &String, rtype: Int)
+        -> Bool {
+    var i = 0;
+    while i < records.len() {
+        if &records[i].name_wire == name_wire
+            && records[i].rtype == rtype {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+// Prerequisite evaluation; 0 = all hold, else the rcode
+// to return (RFC 2136 section 3.2).
+fn dns12_check_prerequisites(
+        zone: &Dns12Zone,
+        prerequisites: &List<DnsRawRecord>) -> Int {
+    var i = 0;
+    while i < prerequisites.len() {
+        let pre = prerequisites[i];
+        if pre.ttl != 0 {
+            return DNS12_RCODE_FORMERR;
+        }
+        if !dns12_in_zone(zone, &pre.name_wire) {
+            return DNS12_RCODE_NOTZONE;
+        }
+        if pre.rclass == DNS_CLASS_ANY {
+            if pre.rdata_canonical.len() != 0 {
+                return DNS12_RCODE_FORMERR;
+            }
+            if pre.rtype == DNS_TYPE_ANY {
+                if !dns12_name_exists(&zone.records,
+                        &pre.name_wire) {
+                    return DNS12_RCODE_NXDOMAIN;
+                }
+            } else if !dns12_rrset_exists(
+                    &zone.records, &pre.name_wire,
+                    pre.rtype) {
+                return DNS12_RCODE_NXRRSET;
+            }
+        } else if pre.rclass == DNS_CLASS_NONE {
+            if pre.rdata_canonical.len() != 0 {
+                return DNS12_RCODE_FORMERR;
+            }
+            if pre.rtype == DNS_TYPE_ANY {
+                if dns12_name_exists(&zone.records,
+                        &pre.name_wire) {
+                    return DNS12_RCODE_YXDOMAIN;
+                }
+            } else if dns12_rrset_exists(
+                    &zone.records, &pre.name_wire,
+                    pre.rtype) {
+                return DNS12_RCODE_YXRRSET;
+            }
+        } else if pre.rclass == DNS_CLASS_IN {
+            // Value-dependent: handled as a set below.
+            if pre.rdata_canonical.len() == 0 {
+                return DNS12_RCODE_FORMERR;
+            }
+        } else {
+            return DNS12_RCODE_FORMERR;
+        }
+        i = i + 1;
+    }
+    // Value-dependent prerequisites: for each name/type,
+    // the prerequisite RDATA set must equal the zone's
+    // RRset exactly.
+    i = 0;
+    while i < prerequisites.len() {
+        let pre = prerequisites[i];
+        if pre.rclass == DNS_CLASS_IN {
+            var first_of_set = true;
+            var j = 0;
+            while j < i {
+                if &prerequisites[j].name_wire
+                    == &pre.name_wire
+                    && prerequisites[j].rtype
+                        == pre.rtype
+                    && prerequisites[j].rclass
+                        == DNS_CLASS_IN {
+                    first_of_set = false;
+                }
+                j = j + 1;
+            }
+            if first_of_set {
+                var zone_count = 0;
+                var k = 0;
+                while k < zone.records.len() {
+                    if &zone.records[k].name_wire
+                        == &pre.name_wire
+                        && zone.records[k].rtype
+                            == pre.rtype {
+                        zone_count = zone_count + 1;
+                        var wanted = false;
+                        var p = 0;
+                        while p < prerequisites.len() {
+                            if &prerequisites[p].name_wire
+                                == &pre.name_wire
+                                && prerequisites[p].rtype
+                                    == pre.rtype
+                                && prerequisites[p].rclass
+                                    == DNS_CLASS_IN
+                                && &prerequisites[p]
+                                    .rdata_canonical
+                                    == &zone.records[k]
+                                        .rdata_canonical {
+                                wanted = true;
+                            }
+                            p = p + 1;
+                        }
+                        if !wanted {
+                            return DNS12_RCODE_NXRRSET;
+                        }
+                    }
+                    k = k + 1;
+                }
+                var pre_count = 0;
+                var p = 0;
+                while p < prerequisites.len() {
+                    if &prerequisites[p].name_wire
+                        == &pre.name_wire
+                        && prerequisites[p].rtype
+                            == pre.rtype
+                        && prerequisites[p].rclass
+                            == DNS_CLASS_IN {
+                        pre_count = pre_count + 1;
+                        if dns12_find_record(
+                                &zone.records,
+                                &prerequisites[p]) < 0 {
+                            return DNS12_RCODE_NXRRSET;
+                        }
+                    }
+                    p = p + 1;
+                }
+                if zone_count != pre_count {
+                    return DNS12_RCODE_NXRRSET;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+fn dns12_diff(old_records: &List<DnsRawRecord>,
+              new_records: &List<DnsRawRecord>,
+              deleted: &mut List<DnsRawRecord>,
+              added: &mut List<DnsRawRecord>) -> Unit {
+    var i = 0;
+    while i < old_records.len() {
+        if old_records[i].rtype != DNS_TYPE_SOA
+            && dns12_find_record(new_records,
+                &old_records[i]) < 0 {
+            deleted.push(dns_clone_raw_record(
+                &old_records[i]));
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < new_records.len() {
+        if new_records[i].rtype != DNS_TYPE_SOA
+            && dns12_find_record(old_records,
+                &new_records[i]) < 0 {
+            added.push(dns_clone_raw_record(
+                &new_records[i]));
+        }
+        i = i + 1;
+    }
+}
+fn dns12_replace_soa(zone: &mut Dns12Zone) -> Unit {
+    var out: List<DnsRawRecord> = [];
+    out.push(dns12_soa_record(zone));
+    var i = 0;
+    while i < zone.records.len() {
+        if zone.records[i].rtype != DNS_TYPE_SOA {
+            out.push(dns_clone_raw_record(
+                &zone.records[i]));
+        }
+        i = i + 1;
+    }
+    zone.records = out;
+}
+fn dns12_journal_push(zone: &mut Dns12Zone,
+                      entry: Dns12JournalEntry) -> Unit {
+    zone.journal.push(entry);
+    while zone.journal.len() > zone.max_journal {
+        match zone.journal.remove(0) {
+            Some(value) => {},
+            None => {}
+        };
+    }
+}
+// Apply one UPDATE message to the zone. authorized is
+// the caller's authentication verdict (TSIG etc.); an
+// unauthorized UPDATE is REFUSED and changes nothing.
+fn dns12_zone_apply_update(zone: &mut Dns12Zone,
+                           message: &String,
+                           authorized: Bool)
+        -> Dns12UpdateResult {
+    let parsed = dns_parse_message_raw(message);
+    if !parsed.ok {
+        return Dns12UpdateResult {
+            response: "", rcode: DNS12_RCODE_FORMERR,
+            applied: false, changed: false,
+            new_serial: zone.serial,
+            reason: dns12_copy(&parsed.error)
+        };
+    }
+    if parsed.opcode != DNS_OPCODE_UPDATE
+        || parsed.is_response {
+        return dns12_update_fail(zone, message,
+            DNS12_RCODE_FORMERR,
+            &"opcode is not UPDATE");
+    }
+    let zone_wire = dns_canonical_wire(
+        &parsed.question_name);
+    if &zone_wire != &zone.name_wire
+        || parsed.question_type != DNS_TYPE_SOA
+        || parsed.question_class != DNS_CLASS_IN {
+        return dns12_update_fail(zone, message,
+            DNS12_RCODE_NOTZONE,
+            &"zone section does not name this zone");
+    }
+    if !authorized {
+        return dns12_update_fail(zone, message,
+            DNS12_RCODE_REFUSED,
+            &"update not authorized");
+    }
+    let update = dns_update_parse(message);
+    if !update.ok {
+        return dns12_update_fail(zone, message,
+            DNS12_RCODE_FORMERR, &update.error);
+    }
+    let pre_rcode = dns12_check_prerequisites(zone,
+        &update.prerequisites);
+    if pre_rcode != 0 {
+        return dns12_update_fail(zone, message, pre_rcode,
+            &"prerequisite failed");
+    }
+    // Validate the update section and translate to ops.
+    var ops: List<DnsUpdateOp> = [];
+    var soa_serial_offer = 0 - 1;
+    var i = 0;
+    while i < update.updates.len() {
+        let record = update.updates[i];
+        if !dns12_in_zone(zone, &record.name_wire) {
+            return dns12_update_fail(zone, message,
+                DNS12_RCODE_NOTZONE,
+                &"update name outside zone");
+        }
+        if record.rclass == DNS_CLASS_IN {
+            if record.rdata_canonical.len() == 0 {
+                return dns12_update_fail(zone, message,
+                    DNS12_RCODE_FORMERR,
+                    &"add with empty rdata");
+            }
+            if record.rtype == DNS_TYPE_SOA {
+                if &record.name_wire != &zone.name_wire {
+                    return dns12_update_fail(zone,
+                        message, DNS12_RCODE_FORMERR,
+                        &"SOA below apex");
+                }
+                soa_serial_offer = dns_soa_serial(
+                    &record);
+                if soa_serial_offer < 0 {
+                    return dns12_update_fail(zone,
+                        message, DNS12_RCODE_FORMERR,
+                        &"malformed SOA rdata");
+                }
+            } else {
+                ops.push(DnsUpdateOp {
+                    kind: DNS_UPDATE_ADD,
+                    name: dns12_copy(&record.name),
+                    rtype: record.rtype,
+                    ttl: record.ttl,
+                    rdata: dns12_copy(
+                        &record.rdata_canonical)
+                });
+            }
+        } else if record.rclass == DNS_CLASS_ANY {
+            if record.ttl != 0
+                || record.rdata_canonical.len() != 0 {
+                return dns12_update_fail(zone, message,
+                    DNS12_RCODE_FORMERR,
+                    &"delete must carry ttl 0, no rdata");
+            }
+            if record.rtype == DNS_TYPE_ANY {
+                ops.push(DnsUpdateOp {
+                    kind: DNS_UPDATE_DELETE_ALL,
+                    name: dns12_copy(&record.name),
+                    rtype: DNS_TYPE_ANY, ttl: 0,
+                    rdata: ""
+                });
+            } else if !(record.rtype == DNS_TYPE_SOA
+                && &record.name_wire
+                    == &zone.name_wire) {
+                ops.push(DnsUpdateOp {
+                    kind: DNS_UPDATE_DELETE_RRSET,
+                    name: dns12_copy(&record.name),
+                    rtype: record.rtype, ttl: 0,
+                    rdata: ""
+                });
+            }
+            // Deleting the apex SOA RRset is ignored
+            // (RFC 2136 section 3.4.2.3 spirit): a zone
+            // without an SOA is not a zone.
+        } else if record.rclass == DNS_CLASS_NONE {
+            if record.ttl != 0
+                || record.rdata_canonical.len() == 0 {
+                return dns12_update_fail(zone, message,
+                    DNS12_RCODE_FORMERR,
+                    &"delete-RR must carry rdata, ttl 0");
+            }
+            if !(record.rtype == DNS_TYPE_SOA
+                && &record.name_wire
+                    == &zone.name_wire) {
+                ops.push(DnsUpdateOp {
+                    kind: DNS_UPDATE_DELETE_RR,
+                    name: dns12_copy(&record.name),
+                    rtype: record.rtype, ttl: 0,
+                    rdata: dns12_copy(
+                        &record.rdata_canonical)
+                });
+            }
+        } else {
+            return dns12_update_fail(zone, message,
+                DNS12_RCODE_FORMERR,
+                &"update class not IN/ANY/NONE");
+        }
+        i = i + 1;
+    }
+    // CNAME singleton pre-pass on the op list: adding a
+    // CNAME first deletes other RRsets at the name;
+    // adding other data where a CNAME stands (and is not
+    // itself being replaced) is ignored.
+    var effective: List<DnsUpdateOp> = [];
+    i = 0;
+    while i < ops.len() {
+        let op = ops[i];
+        var skip = false;
+        if op.kind == DNS_UPDATE_ADD
+            && op.rtype != DNS_TYPE_CNAME {
+            let wire = dns12_name_wire(&op.name);
+            if dns12_rrset_exists(&zone.records, &wire,
+                    DNS_TYPE_CNAME) {
+                var cname_replaced = false;
+                var j = 0;
+                while j < ops.len() {
+                    if ops[j].kind != DNS_UPDATE_ADD
+                        && &dns12_name_wire(
+                            &ops[j].name) == &wire {
+                        cname_replaced = true;
+                    }
+                    j = j + 1;
+                }
+                if !cname_replaced {
+                    skip = true;
+                }
+            }
+        }
+        if !skip {
+            if op.kind == DNS_UPDATE_ADD
+                && op.rtype == DNS_TYPE_CNAME {
+                effective.push(DnsUpdateOp {
+                    kind: DNS_UPDATE_DELETE_ALL,
+                    name: dns12_op_name(&op.name),
+                    rtype: DNS_TYPE_ANY, ttl: 0,
+                    rdata: ""
+                });
+            }
+            effective.push(DnsUpdateOp {
+                kind: op.kind,
+                name: dns12_op_name(&op.name),
+                rtype: op.rtype, ttl: op.ttl,
+                rdata: dns12_copy(&op.rdata)
+            });
+        }
+        i = i + 1;
+    }
+    let old_serial = zone.serial;
+    let new_records = dns_update_apply(&zone.records,
+        &zone.name, &effective);
+    var deleted: List<DnsRawRecord> = [];
+    var added: List<DnsRawRecord> = [];
+    dns12_diff(&zone.records, &new_records,
+        &mut deleted, &mut added);
+    // TTL-only changes count as changes (the RRset's TTL
+    // is part of what secondaries must learn).
+    var ttl_changed = false;
+    i = 0;
+    while i < effective.len() {
+        if effective[i].kind == DNS_UPDATE_ADD {
+            let wanted = dns_make_record(
+                &effective[i].name, effective[i].rtype,
+                effective[i].ttl, &effective[i].rdata);
+            let at = dns12_find_record(&zone.records,
+                &wanted);
+            if at >= 0
+                && zone.records[at].ttl
+                    != effective[i].ttl {
+                ttl_changed = true;
+            }
+        }
+        i = i + 1;
+    }
+    let soa_accepted = soa_serial_offer >= 0
+        && dns_serial_diff(soa_serial_offer,
+            old_serial) > 0;
+    let changed = deleted.len() > 0 || added.len() > 0
+        || ttl_changed || soa_accepted;
+    if changed {
+        zone.records = new_records;
+        if ttl_changed {
+            // dns_update_apply keeps the old TTL on a
+            // duplicate add; apply TTL updates here.
+            i = 0;
+            while i < effective.len() {
+                if effective[i].kind
+                    == DNS_UPDATE_ADD {
+                    let wanted = dns_make_record(
+                        &effective[i].name,
+                        effective[i].rtype,
+                        effective[i].ttl,
+                        &effective[i].rdata);
+                    let at = dns12_find_record(
+                        &zone.records, &wanted);
+                    if at >= 0 {
+                        zone.records[at].ttl =
+                            effective[i].ttl;
+                    }
+                }
+                i = i + 1;
+            }
+        }
+        if soa_accepted {
+            zone.serial = soa_serial_offer
+                & 4294967295;
+        } else {
+            zone.serial = (old_serial + 1)
+                & 4294967295;
+        }
+        dns12_replace_soa(zone);
+        dns12_journal_push(zone, Dns12JournalEntry {
+            from_serial: old_serial,
+            to_serial: zone.serial,
+            deleted: deleted, added: added
+        });
+    }
+    var empty: List<DnsRawRecord> = [];
+    return Dns12UpdateResult {
+        response: dns_build_response(message,
+            DNS12_RCODE_NOERROR, true, false, &empty,
+            &empty, &empty, 0),
+        rcode: DNS12_RCODE_NOERROR, applied: true,
+        changed: changed, new_serial: zone.serial,
+        reason: ""
+    };
+}
+
+// ---------- IXFR / AXFR serving ----------
+
+struct Dns12TransferResult {
+    ok: Bool,
+    rcode: Int,
+    is_axfr: Bool,
+    from_serial: Int,
+    to_serial: Int,
+    messages: List<String>,
+    reason: String
+}
+fn dns12_chunk_messages(zone: &Dns12Zone,
+                        query: &String,
+                        records: &List<DnsRawRecord>,
+                        per_message: Int)
+        -> List<String> {
+    var messages: List<String> = [];
+    var empty: List<DnsRawRecord> = [];
+    var at = 0;
+    if records.len() == 0 {
+        messages.push(dns_build_response(query,
+            DNS12_RCODE_NOERROR, true, false, &empty,
+            &empty, &empty, 0));
+        return dns12_clone_strings(&messages);
+    }
+    while at < records.len() {
+        var chunk: List<DnsRawRecord> = [];
+        var n = 0;
+        while n < per_message && at < records.len() {
+            chunk.push(dns_clone_raw_record(
+                &records[at]));
+            at = at + 1;
+            n = n + 1;
+        }
+        messages.push(dns_build_response(query,
+            DNS12_RCODE_NOERROR, true, false, &chunk,
+            &empty, &empty, 0));
+    }
+    return messages;
+}
+fn dns12_axfr_records(zone: &Dns12Zone)
+        -> List<DnsRawRecord> {
+    var out: List<DnsRawRecord> = [];
+    out.push(dns12_soa_record(zone));
+    var i = 0;
+    while i < zone.records.len() {
+        if zone.records[i].rtype != DNS_TYPE_SOA {
+            out.push(dns_clone_raw_record(
+                &zone.records[i]));
+        }
+        i = i + 1;
+    }
+    out.push(dns12_soa_record(zone));
+    return out;
+}
+fn dns12_soa_at_serial(zone: &Dns12Zone, serial: Int)
+        -> DnsRawRecord {
+    let rdata = dns_rdata_soa(&zone.mname, &zone.rname,
+        serial, 7200, 3600, 1209600, 3600);
+    return dns_make_record(&zone.name, DNS_TYPE_SOA,
+        zone.soa_ttl, &rdata);
+}
+// Serve an IXFR query from the journal. authorized is
+// the caller's transfer-policy verdict (ACL/TSIG).
+fn dns12_zone_serve_ixfr(zone: &Dns12Zone,
+                         message: &String,
+                         authorized: Bool)
+        -> Dns12TransferResult {
+    let parsed = dns_parse_message_raw(message);
+    if !parsed.ok
+        || parsed.question_type != DNS_TYPE_IXFR {
+        return Dns12TransferResult {
+            ok: false, rcode: DNS12_RCODE_FORMERR,
+            is_axfr: false, from_serial: 0 - 1,
+            to_serial: zone.serial,
+            messages: [],
+            reason: "not an IXFR query"
+        };
+    }
+    let qname_wire = dns_canonical_wire(
+        &parsed.question_name);
+    if &qname_wire != &zone.name_wire {
+        return Dns12TransferResult {
+            ok: false, rcode: DNS12_RCODE_NOTZONE,
+            is_axfr: false, from_serial: 0 - 1,
+            to_serial: zone.serial,
+            messages: [],
+            reason: "IXFR for a zone not served here"
+        };
+    }
+    if !authorized {
+        return Dns12TransferResult {
+            ok: false, rcode: DNS12_RCODE_REFUSED,
+            is_axfr: false, from_serial: 0 - 1,
+            to_serial: zone.serial,
+            messages: [],
+            reason: "transfer not authorized"
+        };
+    }
+    var client_serial = 0 - 1;
+    var i = 0;
+    while i < parsed.authorities.len() {
+        if parsed.authorities[i].rtype == DNS_TYPE_SOA {
+            client_serial = dns_soa_serial(
+                &parsed.authorities[i]);
+        }
+        i = i + 1;
+    }
+    if client_serial == zone.serial {
+        var records: List<DnsRawRecord> = [
+            dns12_soa_record(zone)
+        ];
+        return Dns12TransferResult {
+            ok: true, rcode: DNS12_RCODE_NOERROR,
+            is_axfr: false, from_serial: client_serial,
+            to_serial: zone.serial,
+            messages: dns12_chunk_messages(zone, message,
+                &records, 100),
+            reason: "already up to date"
+        };
+    }
+    // Delta path only when the journal contiguously
+    // covers client -> current and the client is behind.
+    var chain_start = 0 - 1;
+    if client_serial >= 0
+        && dns_serial_diff(zone.serial,
+            client_serial) > 0 {
+        var expect = client_serial;
+        i = 0;
+        while i < zone.journal.len() {
+            if zone.journal[i].from_serial == expect {
+                if chain_start < 0 {
+                    chain_start = i;
+                }
+                expect = zone.journal[i].to_serial;
+            } else if chain_start >= 0 {
+                chain_start = 0 - 1;
+                expect = 0 - 1;
+            }
+            i = i + 1;
+        }
+        if expect != zone.serial {
+            chain_start = 0 - 1;
+        }
+    }
+    if chain_start < 0 {
+        let records = dns12_axfr_records(zone);
+        return Dns12TransferResult {
+            ok: true, rcode: DNS12_RCODE_NOERROR,
+            is_axfr: true, from_serial: client_serial,
+            to_serial: zone.serial,
+            messages: dns12_chunk_messages(zone, message,
+                &records, 100),
+            reason: "journal does not cover client "
+                + "serial; AXFR-style full zone"
+        };
+    }
+    var records: List<DnsRawRecord> = [];
+    records.push(dns12_soa_record(zone));
+    i = chain_start;
+    while i < zone.journal.len() {
+        let entry = zone.journal[i];
+        records.push(dns12_soa_at_serial(zone,
+            entry.from_serial));
+        var d = 0;
+        while d < entry.deleted.len() {
+            records.push(dns_clone_raw_record(
+                &entry.deleted[d]));
+            d = d + 1;
+        }
+        records.push(dns12_soa_at_serial(zone,
+            entry.to_serial));
+        var a = 0;
+        while a < entry.added.len() {
+            records.push(dns_clone_raw_record(
+                &entry.added[a]));
+            a = a + 1;
+        }
+        i = i + 1;
+    }
+    records.push(dns12_soa_record(zone));
+    return Dns12TransferResult {
+        ok: true, rcode: DNS12_RCODE_NOERROR,
+        is_axfr: false, from_serial: client_serial,
+        to_serial: zone.serial,
+        messages: dns12_chunk_messages(zone, message,
+            &records, 100),
+        reason: ""
+    };
+}
+fn dns12_zone_serve_axfr(zone: &Dns12Zone,
+                         message: &String,
+                         authorized: Bool)
+        -> Dns12TransferResult {
+    let parsed = dns_parse_message_raw(message);
+    if !parsed.ok
+        || parsed.question_type != DNS_TYPE_AXFR {
+        return Dns12TransferResult {
+            ok: false, rcode: DNS12_RCODE_FORMERR,
+            is_axfr: true, from_serial: 0 - 1,
+            to_serial: zone.serial,
+            messages: [],
+            reason: "not an AXFR query"
+        };
+    }
+    let qname_wire = dns_canonical_wire(
+        &parsed.question_name);
+    if &qname_wire != &zone.name_wire {
+        return Dns12TransferResult {
+            ok: false, rcode: DNS12_RCODE_NOTZONE,
+            is_axfr: true, from_serial: 0 - 1,
+            to_serial: zone.serial,
+            messages: [],
+            reason: "AXFR for a zone not served here"
+        };
+    }
+    if !authorized {
+        return Dns12TransferResult {
+            ok: false, rcode: DNS12_RCODE_REFUSED,
+            is_axfr: true, from_serial: 0 - 1,
+            to_serial: zone.serial,
+            messages: [],
+            reason: "transfer not authorized"
+        };
+    }
+    let records = dns12_axfr_records(zone);
+    return Dns12TransferResult {
+        ok: true, rcode: DNS12_RCODE_NOERROR,
+        is_axfr: true, from_serial: 0 - 1,
+        to_serial: zone.serial,
+        messages: dns12_chunk_messages(zone, message,
+            &records, 100),
+        reason: ""
+    };
+}
+
+// ---------- IXFR applying (secondary) ----------
+
+struct Dns12ApplyResult {
+    ok: Bool,
+    applied: Bool,
+    is_axfr: Bool,
+    from_serial: Int,
+    to_serial: Int,
+    reason: String
+}
+fn dns12_apply_fail(reason: &String, from_serial: Int,
+                    to_serial: Int) -> Dns12ApplyResult {
+    return Dns12ApplyResult {
+        ok: false, applied: false, is_axfr: false,
+        from_serial: from_serial, to_serial: to_serial,
+        reason: dns12_copy(reason)
+    };
+}
+// Apply an IXFR/AXFR response sequence to this zone copy,
+// atomically and delta by delta in wire order.
+fn dns12_zone_apply_ixfr(zone: &mut Dns12Zone,
+                         messages: &List<String>)
+        -> Dns12ApplyResult {
+    var all: List<DnsRawRecord> = [];
+    var m = 0;
+    while m < messages.len() {
+        let parsed = dns_parse_message_raw(&messages[m]);
+        if !parsed.ok {
+            return dns12_apply_fail(&parsed.error,
+                zone.serial, zone.serial);
+        }
+        if parsed.rcode != 0 {
+            return dns12_apply_fail(
+                &"transfer refused by primary",
+                zone.serial, zone.serial);
+        }
+        var i = 0;
+        while i < parsed.answers.len() {
+            all.push(dns_clone_raw_record(
+                &parsed.answers[i]));
+            i = i + 1;
+        }
+        m = m + 1;
+    }
+    if all.len() == 0 || all[0].rtype != DNS_TYPE_SOA
+        || &all[0].name_wire != &zone.name_wire {
+        return dns12_apply_fail(
+            &"transfer does not start with zone SOA",
+            zone.serial, zone.serial);
+    }
+    let to_serial = dns_soa_serial(&all[0]);
+    if to_serial < 0 {
+        return dns12_apply_fail(&"malformed SOA serial",
+            zone.serial, zone.serial);
+    }
+    if all.len() == 1 {
+        // Single SOA: up to date, or a lie.
+        if to_serial == zone.serial {
+            return Dns12ApplyResult {
+                ok: true, applied: false, is_axfr: false,
+                from_serial: zone.serial,
+                to_serial: to_serial,
+                reason: "already up to date"
+            };
+        }
+        return dns12_apply_fail(
+            &"single SOA with a different serial",
+            zone.serial, to_serial);
+    }
+    // AXFR-style: SOA, records..., SOA with same serial,
+    // and no other SOA inside.
+    var soa_count = 0;
+    var i = 0;
+    while i < all.len() {
+        if all[i].rtype == DNS_TYPE_SOA {
+            soa_count = soa_count + 1;
+        }
+        i = i + 1;
+    }
+    let last = all[all.len() - 1];
+    if soa_count == 2 && last.rtype == DNS_TYPE_SOA
+        && dns_soa_serial(&last) == to_serial {
+        var records: List<DnsRawRecord> = [];
+        i = 1;
+        while i < all.len() - 1 {
+            if !dns12_in_zone(zone, &all[i].name_wire) {
+                return dns12_apply_fail(
+                    &"record outside zone in transfer",
+                    zone.serial, to_serial);
+            }
+            if dns12_find_record(&records, &all[i]) < 0 {
+                records.push(dns_clone_raw_record(
+                    &all[i]));
+            }
+            i = i + 1;
+        }
+        let from_serial = zone.serial;
+        zone.records = records;
+        zone.serial = to_serial;
+        dns12_replace_soa(zone);
+        zone.journal = [];
+        return Dns12ApplyResult {
+            ok: true, applied: true, is_axfr: true,
+            from_serial: from_serial,
+            to_serial: to_serial, reason: ""
+        };
+    }
+    // Delta sequence: SOA(new) then, per delta,
+    // SOA(from) deleted... SOA(to) added..., and a final
+    // SOA(new). Apply on a copy; commit only at the end.
+    var records: List<DnsRawRecord> = [];
+    i = 0;
+    while i < zone.records.len() {
+        records.push(dns_clone_raw_record(
+            &zone.records[i]));
+        i = i + 1;
+    }
+    var entries: List<Dns12JournalEntry> = [];
+    var expect_from = zone.serial;
+    var at = 1;
+    var deltas = 0;
+    while at < all.len() {
+        if all[at].rtype != DNS_TYPE_SOA {
+            return dns12_apply_fail(
+                &"delta does not start with SOA",
+                zone.serial, to_serial);
+        }
+        let from_serial = dns_soa_serial(&all[at]);
+        if from_serial == to_serial
+            && at == all.len() - 1 && deltas > 0 {
+            // Final SOA.
+            at = at + 1;
+            break;
+        }
+        if from_serial != expect_from {
+            let gap_reason = "delta chain gap: "
+                + "from-serial does not match local "
+                + "serial";
+            return dns12_apply_fail(&gap_reason,
+                zone.serial, to_serial);
+        }
+        at = at + 1;
+        var deleted: List<DnsRawRecord> = [];
+        while at < all.len()
+            && all[at].rtype != DNS_TYPE_SOA {
+            deleted.push(dns_clone_raw_record(&all[at]));
+            at = at + 1;
+        }
+        if at >= all.len() {
+            return dns12_apply_fail(
+                &"delta lacks its to-SOA",
+                zone.serial, to_serial);
+        }
+        let delta_to = dns_soa_serial(&all[at]);
+        at = at + 1;
+        var added: List<DnsRawRecord> = [];
+        while at < all.len()
+            && all[at].rtype != DNS_TYPE_SOA {
+            added.push(dns_clone_raw_record(&all[at]));
+            at = at + 1;
+        }
+        // Apply this delta now, in order.
+        var d = 0;
+        while d < deleted.len() {
+            let found = dns12_find_record(&records,
+                &deleted[d]);
+            if found >= 0 {
+                match records.remove(found) {
+                    Some(value) => {},
+                    None => {}
+                };
+            }
+            d = d + 1;
+        }
+        var a = 0;
+        while a < added.len() {
+            if !dns12_in_zone(zone,
+                    &added[a].name_wire) {
+                return dns12_apply_fail(
+                    &"added record outside zone",
+                    zone.serial, to_serial);
+            }
+            if dns12_find_record(&records, &added[a])
+                < 0 {
+                records.push(dns_clone_raw_record(
+                    &added[a]));
+            }
+            a = a + 1;
+        }
+        entries.push(Dns12JournalEntry {
+            from_serial: from_serial,
+            to_serial: delta_to,
+            deleted: deleted, added: added
+        });
+        expect_from = delta_to;
+        deltas = deltas + 1;
+    }
+    if deltas == 0 || expect_from != to_serial
+        || at != all.len() {
+        let end_reason = "delta sequence does not "
+            + "end at the new serial";
+        return dns12_apply_fail(&end_reason,
+            zone.serial, to_serial);
+    }
+    let from_serial = zone.serial;
+    zone.records = records;
+    zone.serial = to_serial;
+    dns12_replace_soa(zone);
+    i = 0;
+    while i < entries.len() {
+        dns12_journal_push(zone, entries[i]);
+        i = i + 1;
+    }
+    return Dns12ApplyResult {
+        ok: true, applied: true, is_axfr: false,
+        from_serial: from_serial, to_serial: to_serial,
+        reason: ""
+    };
+}
+
+// ---------- zone serialize / parse ----------
+
+fn dns12_hex_digit(value: Int) -> Int {
+    if value < 10 {
+        return 48 + value;
+    }
+    return 87 + value;
+}
+fn dns12_hex_encode(data: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < data.len() {
+        let byte = data.byte_at(i);
+        out += byte_string(dns12_hex_digit(byte / 16));
+        out += byte_string(dns12_hex_digit(byte % 16));
+        i = i + 1;
+    }
+    return out;
+}
+fn dns12_hex_value(byte: Int) -> Int {
+    if byte >= 48 && byte <= 57 {
+        return byte - 48;
+    }
+    if byte >= 97 && byte <= 102 {
+        return byte - 87;
+    }
+    if byte >= 65 && byte <= 70 {
+        return byte - 55;
+    }
+    return 0 - 1;
+}
+fn dns12_hex_decode(text: &String) -> String {
+    if text.len() % 2 != 0 {
+        return "";
+    }
+    var out = "";
+    var i = 0;
+    while i < text.len() {
+        let hi = dns12_hex_value(text.byte_at(i));
+        let lo = dns12_hex_value(text.byte_at(i + 1));
+        if hi < 0 || lo < 0 {
+            return "";
+        }
+        out += byte_string(hi * 16 + lo);
+        i = i + 2;
+    }
+    return out;
+}
+// Format:
+//   zone <name> <mname> <rname> <serial> <soa_ttl>
+//   record <name> <rtype> <ttl> <hex canonical rdata>
+// The SOA itself is rebuilt from the header on parse.
+fn dns12_zone_serialize(zone: &Dns12Zone) -> String {
+    var out = "zone " + dns12_copy(&zone.name) + " "
+        + dns12_copy(&zone.mname) + " "
+        + dns12_copy(&zone.rname) + " "
+        + to_string(zone.serial) + " "
+        + to_string(zone.soa_ttl) + "\n";
+    var i = 0;
+    while i < zone.records.len() {
+        if zone.records[i].rtype != DNS_TYPE_SOA {
+            out += "record "
+                + dns12_copy(&zone.records[i].name)
+                + " " + to_string(zone.records[i].rtype)
+                + " " + to_string(zone.records[i].ttl)
+                + " " + dns12_hex_encode(
+                    &zone.records[i].rdata_canonical)
+                + "\n";
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn dns12_parse_int(text: &String) -> Int {
+    var value = 0;
+    var i = 0;
+    var negative = false;
+    if text.len() > 0 && text.byte_at(0) == 45 {
+        negative = true;
+        i = 1;
+    }
+    if i >= text.len() {
+        return 0 - 1;
+    }
+    while i < text.len() {
+        let byte = text.byte_at(i);
+        if byte < 48 || byte > 57 {
+            return 0 - 1;
+        }
+        value = value * 10 + (byte - 48);
+        i = i + 1;
+    }
+    if negative {
+        return 0 - value;
+    }
+    return value;
+}
+fn dns12_split_words(line: &String) -> List<String> {
+    var words: List<String> = [];
+    var start = 0 - 1;
+    var i = 0;
+    while i <= line.len() {
+        var is_space = i == line.len();
+        if i < line.len() {
+            let byte = line.byte_at(i);
+            is_space = byte == 32 || byte == 9
+                || byte == 13;
+        }
+        if is_space {
+            if start >= 0 {
+                words.push(line.slice(start, i));
+                start = 0 - 1;
+            }
+        } else if start < 0 {
+            start = i;
+        }
+        i = i + 1;
+    }
+    return words;
+}
+struct Dns12ZoneParse {
+    ok: Bool,
+    error: String,
+    zone: Dns12Zone
+}
+fn dns12_zone_parse(text: &String) -> Dns12ZoneParse {
+    var zone = dns12_zone_new(&".", &".", &".", 0, 3600);
+    var have_header = false;
+    var start = 0;
+    var i = 0;
+    while i <= text.len() {
+        if i == text.len() || text.byte_at(i) == 10 {
+            let line = text.slice(start, i);
+            start = i + 1;
+            let words = dns12_split_words(&line);
+            if words.len() > 0 {
+                if &words[0] == &"zone" {
+                    if have_header || words.len() != 6 {
+                        return Dns12ZoneParse {
+                            ok: false,
+                            error: "bad zone header",
+                            zone: dns12_clone_zone(&zone)
+                        };
+                    }
+                    let serial = dns12_parse_int(
+                        &words[4]);
+                    let soa_ttl = dns12_parse_int(
+                        &words[5]);
+                    if serial < 0 || soa_ttl < 0 {
+                        return Dns12ZoneParse {
+                            ok: false,
+                            error: "bad serial/ttl",
+                            zone: dns12_clone_zone(&zone)
+                        };
+                    }
+                    zone = dns12_zone_new(&words[1],
+                        &words[2], &words[3], serial,
+                        soa_ttl);
+                    have_header = true;
+                } else if &words[0] == &"record" {
+                    if !have_header || words.len() != 5 {
+                        return Dns12ZoneParse {
+                            ok: false,
+                            error: "record before header "
+                                + "or bad record line",
+                            zone: dns12_clone_zone(&zone)
+                        };
+                    }
+                    let rtype = dns12_parse_int(&words[2]);
+                    let ttl = dns12_parse_int(&words[3]);
+                    let rdata = dns12_hex_decode(
+                        &words[4]);
+                    if rtype <= 0 || ttl < 0
+                        || rdata.len() == 0 {
+                        return Dns12ZoneParse {
+                            ok: false,
+                            error: "bad record fields",
+                            zone: dns12_clone_zone(&zone)
+                        };
+                    }
+                    let record = dns_make_record(
+                        &words[1], rtype, ttl, &rdata);
+                    if !dns12_zone_add(&mut zone,
+                            &record) {
+                        return Dns12ZoneParse {
+                            ok: false,
+                            error: "record rejected: "
+                                + dns12_copy(&words[1]),
+                            zone: dns12_clone_zone(&zone)
+                        };
+                    }
+                } else {
+                    return Dns12ZoneParse {
+                        ok: false,
+                        error: "unknown line kind",
+                        zone: dns12_clone_zone(&zone)
+                    };
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if !have_header {
+        return Dns12ZoneParse {
+            ok: false, error: "missing zone header",
+            zone: dns12_clone_zone(&zone)
+        };
+    }
+    return Dns12ZoneParse {
+        ok: true, error: "", zone: dns12_clone_zone(&zone)
+    };
+}

@@ -12,17 +12,18 @@
 // verify method, path, freshness and body. An API key, when set,
 // is sent as X-Api-Key.
 //
-// Honest limits: plain HTTP only -- this client does not
-// speak TLS (std/tls.yev does, separately), so https:// URLs
-// are rejected explicitly rather than
-// silently downgraded; do not send secrets over untrusted
-// networks. There is also no socket timeout builtin, so a peer
-// that accepts and then never answers can block a request; the
-// retry policy covers connect failures, empty replies, 429 and
-// 5xx, which are the failures a client can actually observe here.
+// Closure12: https:// works over std/tls.yev with mandatory
+// certificate + hostname verification against a caller-supplied
+// CA bundle (cloud_set_tls / cloud_client_from_url_tls; there is
+// no skip-verify mode and no silent downgrade to http), and
+// keep-alive connection pooling (cloud_set_keep_alive) reuses
+// one plain or TLS connection across requests, with a single
+// stale-connection retry for idempotent methods. The retry
+// policy covers connect failures, empty replies, 429 and 5xx.
 
 import "hash.yev";
 import "http.yev";
+import "tls.yev";
 
 struct CloudClient {
     host: String,
@@ -34,7 +35,22 @@ struct CloudClient {
     backoff_ms: Int,
     requests: Int,
     retries: Int,
-    timeout_ms: Int
+    timeout_ms: Int,
+    // Closure12 TLS + pooling state. pooled_fd is the plain
+    // pooled socket (-1 = none); pooled_tls/pooled_has_tls the
+    // TLS one; pooled_buffer holds surplus bytes past the last
+    // response (pipelining). pool_opened/pool_reused count
+    // connections opened vs reused, for tests and operators.
+    use_tls: Bool,
+    ca_pem: String,
+    server_name: String,
+    keep_alive: Bool,
+    pooled_fd: Int,
+    pooled_tls: TlsClient,
+    pooled_has_tls: Bool,
+    pooled_buffer: String,
+    pool_opened: Int,
+    pool_reused: Int
 }
 struct CloudResponse {
     ok: Bool,
@@ -60,12 +76,34 @@ struct CloudClientResult {
 fn cloud_copy(s: &String) -> String {
     return s.slice(0, s.len());
 }
+// Inert TlsClient placeholder for a client with no pooled TLS
+// connection yet (fd -1, closed; never sent on).
+fn cloud_empty_tls() -> TlsClient {
+    return TlsClient {
+        fd: 0 - 1, raw_buffer: [],
+        client_keys: TlsKeys { key: [], iv: [], suite: 0 },
+        server_keys: TlsKeys { key: [], iv: [], suite: 0 },
+        client_secret: [], server_secret: [],
+        client_seq: 0, server_seq: 0, closed: true, error: "",
+        negotiated_alpn: "", suite: 0, is_server: false,
+        pending_handshake: [], version: 0, resumed: false,
+        peer_identity: "", session_ticket: [],
+        session_secret: [], session_nonce: [],
+        session_age_add: 0, session_lifetime: 0,
+        session_issued: 0, session_server_name: "",
+        ems: false, session_id_bytes: []
+    };
+}
 fn cloud_client_new(host: &String, port: Int) -> CloudClient {
     return CloudClient {
         host: cloud_copy(host), port: port, base_path: "",
         api_key: "", secret: "",
         max_retries: 2, backoff_ms: 50,
-        requests: 0, retries: 0, timeout_ms: 30000
+        requests: 0, retries: 0, timeout_ms: 30000,
+        use_tls: false, ca_pem: "", server_name: "",
+        keep_alive: false, pooled_fd: 0 - 1,
+        pooled_tls: cloud_empty_tls(), pooled_has_tls: false,
+        pooled_buffer: "", pool_opened: 0, pool_reused: 0
     };
 }
 // Configure credentials and retry policy. max_retries is clamped
@@ -272,8 +310,11 @@ fn cloud_parse_url(url: &String) -> CloudUrl {
         error: ""
     };
 }
-// Client for a base URL like http://127.0.0.1:8080/api . https is
-// refused (no TLS in the runtime), never downgraded to http.
+// Client for a base URL like http://127.0.0.1:8080/api or
+// https://api.example.com/api . An https client still needs a
+// CA bundle (cloud_set_tls, or cloud_client_from_url_tls):
+// verification is mandatory, so requests fail by name until
+// one is configured -- never downgraded to http.
 fn cloud_client_from_url(url: &String) -> CloudClientResult {
     let parsed = cloud_parse_url(url);
     if !parsed.ok {
@@ -282,13 +323,11 @@ fn cloud_client_from_url(url: &String) -> CloudClientResult {
             error: cloud_copy(&parsed.error)
         };
     }
-    if parsed.tls {
-        return CloudClientResult {
-            ok: false, client: cloud_client_new(&"", 0),
-            error: "https is not supported by the cloud client"
-        };
-    }
     var client = cloud_client_new(&parsed.host, parsed.port);
+    if parsed.tls {
+        client.use_tls = true;
+        client.server_name = cloud_copy(&parsed.host);
+    }
     if parsed.path != "/" {
         client.base_path = cloud_copy(&parsed.path);
     }
@@ -429,7 +468,11 @@ fn cloud_build_request(client: &CloudClient, method: &String,
     }
     out += ":";
     out += to_string(client.port);
-    out += "\r\nConnection: close\r\n";
+    if client.keep_alive {
+        out += "\r\nConnection: keep-alive\r\n";
+    } else {
+        out += "\r\nConnection: close\r\n";
+    }
     if client.api_key.len() > 0 {
         out += "X-Api-Key: ";
         out += &client.api_key;
@@ -607,71 +650,17 @@ fn cloud_response_complete(raw: &String) -> Bool {
     }
     return false;
 }
-// One attempt. status 0 + error when no usable response arrived.
+// One attempt (one-shot, no pooling; TLS when configured).
+// status 0 + error when no usable response arrived.
 fn cloud_attempt(client: &CloudClient, method: &String,
                  path: &String, body: &String) -> CloudResponse {
-    let fd: Int = tcp_connect(&client.host, client.port);
-    if fd < 0 {
-        return CloudResponse {
-            ok: false, status: 0, body: "",
-            error: "connect failed", attempts: 1
-        };
-    }
-    if client.timeout_ms > 0 {
-        tcp_set_timeout(fd, client.timeout_ms);
-    }
-    let started_ms = time_ms();
-    let request = cloud_build_request(client, method, path, body,
-                                      time_ms());
-    if !tcp_send(fd, &request) {
-        tcp_close(fd);
-        return CloudResponse {
-            ok: false, status: 0, body: "",
-            error: "send failed", attempts: 1
-        };
-    }
-    var chunks: List<String> = [];
-    var raw = "";
-    var done = false;
-    while !done {
-        let chunk: String = tcp_recv(fd);
-        if chunk.len() == 0 {
-            done = true;
-        } else {
-            chunks.push(chunk);
-            raw = http_join_chunks(&chunks);
-            if raw.len() > 33554432 {
-                done = true;
-            } else if cloud_response_complete(&raw) {
-                done = true;
-            }
-        }
-    }
-    tcp_close(fd);
-    if raw.len() == 0 {
-        var empty_error = "empty response";
-        if client.timeout_ms > 0
-            && time_ms() - started_ms >= client.timeout_ms - 50 {
-            empty_error = "timed out waiting for response";
-        }
-        return CloudResponse {
-            ok: false, status: 0, body: "",
-            error: empty_error, attempts: 1
-        };
-    }
-    let status = cloud_response_status(&raw);
-    if status == 0 {
-        return CloudResponse {
-            ok: false, status: 0, body: "",
-            error: "malformed response", attempts: 1
-        };
-    }
+    let no_headers: List<CloudHeader> = [];
+    let hop = cloud_attempt_ex(client, method, path, body,
+                               &no_headers, &"");
     return CloudResponse {
-        ok: status >= 200 && status < 300,
-        status: status,
-        body: cloud_response_body(&raw),
-        error: "",
-        attempts: 1
+        ok: hop.status >= 200 && hop.status < 300,
+        status: hop.status, body: cloud_copy(&hop.body),
+        error: cloud_copy(&hop.error), attempts: 1
     };
 }
 // Full request with the client's retry policy. ok means a 2xx
@@ -709,8 +698,15 @@ fn cloud_request(client: &mut CloudClient, method: &String,
     let full_path = cloud_full_path(client, path);
     client.requests = client.requests + 1;
     var attempt = 0;
+    let no_headers: List<CloudHeader> = [];
     loop {
-        var response = cloud_attempt(client, method, &full_path, body);
+        let hop = cloud_attempt_mut(client, method, &full_path,
+                                    body, &no_headers, &"");
+        var response = CloudResponse {
+            ok: hop.status >= 200 && hop.status < 300,
+            status: hop.status, body: cloud_copy(&hop.body),
+            error: cloud_copy(&hop.error), attempts: 1
+        };
         response.attempts = attempt + 1;
         if !cloud_should_retry(response.status)
             || attempt >= client.max_retries {
@@ -1025,12 +1021,44 @@ fn cloud_attempt_ex(client: &CloudClient, method: &String,
                     path: &String, body: &String,
                     headers: &List<CloudHeader>,
                     content_type: &String) -> CloudAttemptEx {
-    let fd: Int = tcp_connect(&client.host, client.port);
-    if fd < 0 {
-        return CloudAttemptEx {
-            status: 0, body: "", error: "connect failed",
-            header_names: [], header_values: []
+    // One-shot attempt (no pooling): plain or TLS per the
+    // client. cloud_attempt_mut is the pooling path used by
+    // cloud_request / cloud_request_full.
+    var fd = 0 - 1;
+    var tls_conn = cloud_empty_tls();
+    if client.use_tls {
+        if client.ca_pem.len() == 0 {
+            return CloudAttemptEx {
+                status: 0, body: "",
+                error: "tls ca_pem not configured (verification is mandatory)",
+                header_names: [], header_values: []
+            };
+        }
+        var name = cloud_copy(&client.server_name);
+        if name.len() == 0 { name = cloud_copy(&client.host); }
+        var config = tls_client_config(&client.ca_pem,
+                                       &"http/1.1");
+        var result = tls_connect_config(&client.host,
+            client.port, &name, &config);
+        tls_conn = match result {
+            Ok(connected) => connected,
+            Err(reason) => {
+                return CloudAttemptEx {
+                    status: 0, body: "",
+                    error: "tls connect failed: " + reason,
+                    header_names: [], header_values: []
+                };
+            }
         };
+        fd = tls_conn.fd;
+    } else {
+        fd = tcp_connect(&client.host, client.port);
+        if fd < 0 {
+            return CloudAttemptEx {
+                status: 0, body: "", error: "connect failed",
+                header_names: [], header_values: []
+            };
+        }
     }
     if client.timeout_ms > 0 {
         tcp_set_timeout(fd, client.timeout_ms);
@@ -1071,8 +1099,29 @@ fn cloud_attempt_ex(client: &CloudClient, method: &String,
         request = head + extra + "\r\n"
             + request.slice(header_end, request.len());
     }
-    if !tcp_send(fd, &request) {
-        tcp_close(fd);
+    if client.keep_alive {
+        // One-shot: never claim keep-alive we will not honour.
+        let marker = "Connection: keep-alive\r\n";
+        let at = cloud_index_of_from(&request, &marker, 0);
+        if at >= 0 {
+            request = request.slice(0, at)
+                + "Connection: close\r\n"
+                + request.slice(at + marker.len(),
+                                request.len());
+        }
+    }
+    var sent = false;
+    if client.use_tls {
+        sent = tls_send(&mut tls_conn, &request);
+    } else {
+        sent = tcp_send(fd, &request);
+    }
+    if !sent {
+        if client.use_tls {
+            tls_close(&mut tls_conn);
+        } else {
+            tcp_close(fd);
+        }
         return CloudAttemptEx {
             status: 0, body: "", error: "send failed",
             header_names: [], header_values: []
@@ -1082,7 +1131,12 @@ fn cloud_attempt_ex(client: &CloudClient, method: &String,
     var raw = "";
     var done = false;
     while !done {
-        let chunk: String = tcp_recv(fd);
+        var chunk = "";
+        if client.use_tls {
+            chunk = tls_recv(&mut tls_conn);
+        } else {
+            chunk = tcp_recv(fd);
+        }
         if chunk.len() == 0 {
             done = true;
         } else {
@@ -1094,7 +1148,11 @@ fn cloud_attempt_ex(client: &CloudClient, method: &String,
             }
         }
     }
-    tcp_close(fd);
+    if client.use_tls {
+        tls_close(&mut tls_conn);
+    } else {
+        tcp_close(fd);
+    }
     if raw.len() == 0 {
         var empty_error = "empty response";
         if client.timeout_ms > 0
@@ -1122,9 +1180,10 @@ fn cloud_attempt_ex(client: &CloudClient, method: &String,
     };
 }
 // Resolve a redirect Location against this client. Returns the
-// path to request next, or "" to refuse: cross-host, https,
-// scheme-relative and non-path locations are all refused so
-// credentials never leave the configured host.
+// path to request next, or "" to refuse: cross-host,
+// scheme-changing (http<->https), scheme-relative and non-path
+// locations are all refused so credentials never leave the
+// configured host or scheme.
 fn cloud_redirect_path(client: &CloudClient,
                        location: &String) -> String {
     if location.starts_with(&"/")
@@ -1141,7 +1200,7 @@ fn cloud_redirect_path(client: &CloudClient,
         return "";
     }
     let parsed = cloud_parse_url(location);
-    if !parsed.ok || parsed.tls { return ""; }
+    if !parsed.ok || parsed.tls != client.use_tls { return ""; }
     if cloud_lower_ascii(&parsed.host)
         != cloud_lower_ascii(&client.host)
         || parsed.port != client.port {
@@ -1199,7 +1258,7 @@ fn cloud_request_full(client: &mut CloudClient, method: &String,
     var redirects = 0;
     loop {
         var attempt = 0;
-        var hop: CloudAttemptEx = cloud_attempt_ex(
+        var hop: CloudAttemptEx = cloud_attempt_mut(
             client, &cur_method, &cur_path, &cur_body, headers,
             content_type);
         attempts = attempts + 1;
@@ -1222,9 +1281,9 @@ fn cloud_request_full(client: &mut CloudClient, method: &String,
             if wait > 5000 { wait = 5000; }
             if wait > 0 { sleep_ms(wait); }
             attempt = attempt + 1;
-            hop = cloud_attempt_ex(client, &cur_method, &cur_path,
-                                   &cur_body, headers,
-                                   content_type);
+            hop = cloud_attempt_mut(client, &cur_method,
+                                    &cur_path, &cur_body,
+                                    headers, content_type);
             attempts = attempts + 1;
         }
         let ok = cloud_status_is_success(hop.status);
@@ -2014,4 +2073,438 @@ fn cloud_json_path_int(body: &String,
     return cloud_json_int_field(
         &("{\"k\":" + body.slice(span.start, span.end) + "}"),
         &"k");
+}
+
+// ---- closure12 stage 8: TLS, keep-alive pooling, SigV4 headers ----
+// Configure TLS: ca_pem is the trust-anchor bundle (mandatory;
+// empty refuses requests by name), server_name overrides the
+// SNI/hostname-verification name ("" = the client's host).
+// Switching TLS or CA drops any pooled connection.
+fn cloud_set_tls(client: &mut CloudClient, ca_pem: &String,
+                 server_name: &String) -> Unit {
+    cloud_close_pool(client);
+    client.use_tls = true;
+    client.ca_pem = cloud_copy(ca_pem);
+    if server_name.len() > 0 {
+        client.server_name = cloud_copy(server_name);
+    } else {
+        client.server_name = cloud_copy(&client.host);
+    }
+}
+// https client for a base URL with its CA bundle in one step.
+fn cloud_client_from_url_tls(url: &String, ca_pem: &String)
+    -> CloudClientResult {
+    let parsed = cloud_parse_url(url);
+    if !parsed.ok {
+        return CloudClientResult {
+            ok: false, client: cloud_client_new(&"", 0),
+            error: cloud_copy(&parsed.error)
+        };
+    }
+    if !parsed.tls {
+        return CloudClientResult {
+            ok: false, client: cloud_client_new(&"", 0),
+            error: "url is not https"
+        };
+    }
+    var client = cloud_client_new(&parsed.host, parsed.port);
+    if parsed.path != "/" {
+        client.base_path = cloud_copy(&parsed.path);
+    }
+    cloud_set_tls(&mut client, ca_pem, &"");
+    return CloudClientResult {
+        ok: true, client: client, error: ""
+    };
+}
+// Enable/disable keep-alive pooling. Disabling closes the
+// pooled connection immediately.
+fn cloud_set_keep_alive(client: &mut CloudClient,
+                        enabled: Bool) -> Unit {
+    client.keep_alive = enabled;
+    if !enabled { cloud_close_pool(client); }
+}
+// Close and forget any pooled connection (plain or TLS).
+fn cloud_close_pool(client: &mut CloudClient) -> Unit {
+    if client.pooled_has_tls {
+        tls_close(&mut client.pooled_tls);
+        client.pooled_has_tls = false;
+        client.pooled_tls = cloud_empty_tls();
+    }
+    if client.pooled_fd >= 0 {
+        tcp_close(client.pooled_fd);
+        client.pooled_fd = 0 - 1;
+    }
+    client.pooled_buffer = "";
+}
+fn cloud_method_idempotent(method: &String) -> Bool {
+    return method == &"GET" || method == &"HEAD"
+        || method == &"PUT" || method == &"DELETE"
+        || method == &"OPTIONS" || method == &"TRACE";
+}
+// Bytes one complete response occupies in `raw`, or -1 when
+// more bytes could complete it, or -2 when the body is
+// close-delimited (no length, not chunked: only EOF ends it,
+// so the connection cannot be reused). HEAD, 204 and 304
+// responses have no body whatever their headers claim.
+fn cloud_response_consumed(raw: &String, method: &String) -> Int {
+    let header_end = http_header_end(raw);
+    if header_end < 0 { return 0 - 1; }
+    let status = cloud_response_status(raw);
+    if status == 0 { return 0 - 2; }
+    if method == &"HEAD" || status == 204 || status == 304 {
+        return header_end;
+    }
+    if http_is_chunked(raw) {
+        let decoded = http_decode_chunked(
+            &raw.slice(header_end, raw.len()));
+        if !decoded.complete { return 0 - 1; }
+        if !decoded.valid { return 0 - 2; }
+        return header_end + decoded.consumed;
+    }
+    let length = http_content_length(raw);
+    if length >= 0 { return header_end + length; }
+    return 0 - 2;
+}
+// May this connection serve another request? HTTP/1.1 defaults
+// to keep-alive, HTTP/1.0 to close; a Connection token wins.
+fn cloud_response_keep_alive(raw: &String) -> Bool {
+    let connection = http_header_combined(raw, &"Connection");
+    let lower = cloud_lower_ascii(&connection);
+    if lower.contains(&"close") { return false; }
+    if lower.contains(&"keep-alive") { return true; }
+    return !raw.starts_with(&"HTTP/1.0");
+}
+// Open a fresh connection into the pool slots. "" on success,
+// else the named error. TLS verifies against ca_pem with
+// server_name; ALPN offers http/1.1 only (this client speaks
+// HTTP/1.1; an h2-only peer fails the handshake by name).
+fn cloud_pool_connect(client: &mut CloudClient) -> String {
+    if client.use_tls {
+        if client.ca_pem.len() == 0 {
+            return "tls ca_pem not configured (verification is mandatory)";
+        }
+        var name = cloud_copy(&client.server_name);
+        if name.len() == 0 { name = cloud_copy(&client.host); }
+        var config = tls_client_config(&client.ca_pem,
+                                       &"http/1.1");
+        var result = tls_connect_config(&client.host,
+            client.port, &name, &config);
+        var conn = match result {
+            Ok(connected) => connected,
+            Err(reason) => {
+                return "tls connect failed: " + reason;
+            }
+        };
+        if client.timeout_ms > 0 {
+            tcp_set_timeout(conn.fd, client.timeout_ms);
+        }
+        client.pooled_tls = conn;
+        client.pooled_has_tls = true;
+    } else {
+        let fd: Int = tcp_connect(&client.host, client.port);
+        if fd < 0 { return "connect failed"; }
+        if client.timeout_ms > 0 {
+            tcp_set_timeout(fd, client.timeout_ms);
+        }
+        client.pooled_fd = fd;
+    }
+    client.pool_opened = client.pool_opened + 1;
+    return "";
+}
+// One attempt over the pooled connection (opened on demand,
+// reused when keep_alive, closed after use otherwise). A
+// pooled connection the peer silently dropped is retried once
+// on a fresh connection for idempotent methods when no
+// response byte arrived -- the classic stale-pool race; a
+// non-idempotent method is never replayed.
+fn cloud_attempt_mut(client: &mut CloudClient,
+                     method: &String, path: &String,
+                     body: &String,
+                     headers: &List<CloudHeader>,
+                     content_type: &String) -> CloudAttemptEx {
+    var request = cloud_build_request(client, method, path,
+                                      body, time_ms());
+    if headers.len() > 0 || content_type.len() > 0 {
+        let header_end = http_header_end(&request);
+        var extra = "";
+        var i = 0;
+        while i < headers.len() {
+            extra += &headers[i].name;
+            extra += ": ";
+            extra += &headers[i].value;
+            extra += "\r\n";
+            i = i + 1;
+        }
+        if content_type.len() > 0 {
+            extra += "Content-Type: ";
+            extra += content_type;
+            extra += "\r\n";
+        }
+        var head = request.slice(0, header_end - 2);
+        if content_type.len() > 0 {
+            let marker = "Content-Type: application/octet-stream\r\n";
+            let at = cloud_index_of_from(&head, &marker, 0);
+            if at >= 0 {
+                head = head.slice(0, at)
+                    + head.slice(at + marker.len(), head.len());
+            }
+        }
+        request = head + extra + "\r\n"
+            + request.slice(header_end, request.len());
+    }
+    var stale_retried = false;
+    loop {
+        var reused = false;
+        if client.use_tls && client.pooled_has_tls {
+            reused = true;
+        }
+        if !client.use_tls && client.pooled_fd >= 0 {
+            reused = true;
+        }
+        if reused {
+            client.pool_reused = client.pool_reused + 1;
+        } else {
+            let problem = cloud_pool_connect(client);
+            if problem.len() > 0 {
+                return CloudAttemptEx {
+                    status: 0, body: "", error: problem,
+                    header_names: [], header_values: []
+                };
+            }
+        }
+        let started_ms = time_ms();
+        var sent = false;
+        if client.use_tls {
+            sent = tls_send(&mut client.pooled_tls, &request);
+        } else {
+            sent = tcp_send(client.pooled_fd, &request);
+        }
+        if !sent {
+            cloud_close_pool(client);
+            if reused && !stale_retried
+                && cloud_method_idempotent(method) {
+                stale_retried = true;
+                continue;
+            }
+            return CloudAttemptEx {
+                status: 0, body: "", error: "send failed",
+                header_names: [], header_values: []
+            };
+        }
+        var raw = cloud_copy(&client.pooled_buffer);
+        client.pooled_buffer = "";
+        var eof = false;
+        var consumed = cloud_response_consumed(&raw, method);
+        while consumed == 0 - 1 && !eof
+            && raw.len() <= 33554432 {
+            var chunk = "";
+            if client.use_tls {
+                chunk = tls_recv(&mut client.pooled_tls);
+            } else {
+                chunk = tcp_recv(client.pooled_fd);
+            }
+            if chunk.len() == 0 {
+                eof = true;
+            } else {
+                raw += &chunk;
+                // Skip interim 1xx heads (100 Continue etc).
+                var stripping = true;
+                while stripping {
+                    let head_end = http_header_end(&raw);
+                    let status = cloud_response_status(&raw);
+                    if head_end >= 0 && status >= 100
+                        && status < 200 && status != 101 {
+                        raw = raw.slice(head_end, raw.len());
+                    } else {
+                        stripping = false;
+                    }
+                }
+                consumed = cloud_response_consumed(&raw, method);
+                if consumed >= 0 && raw.len() < consumed {
+                    consumed = 0 - 1;
+                }
+            }
+        }
+        if raw.len() == 0 {
+            cloud_close_pool(client);
+            if reused && !stale_retried
+                && cloud_method_idempotent(method) {
+                stale_retried = true;
+                continue;
+            }
+            var empty_error = "empty response";
+            if client.timeout_ms > 0
+                && time_ms() - started_ms
+                    >= client.timeout_ms - 50 {
+                empty_error = "timed out waiting for response";
+            }
+            return CloudAttemptEx {
+                status: 0, body: "", error: empty_error,
+                header_names: [], header_values: []
+            };
+        }
+        let status = cloud_response_status(&raw);
+        if status == 0 {
+            cloud_close_pool(client);
+            return CloudAttemptEx {
+                status: 0, body: "",
+                error: "malformed response",
+                header_names: [], header_values: []
+            };
+        }
+        var response_raw = cloud_copy(&raw);
+        var surplus = "";
+        if consumed >= 0 && raw.len() >= consumed {
+            response_raw = raw.slice(0, consumed);
+            surplus = raw.slice(consumed, raw.len());
+        }
+        // Keep the connection only when the response framing
+        // is exact, the peer allows it, and pooling is on.
+        if client.keep_alive && consumed >= 0 && !eof
+            && cloud_response_keep_alive(&response_raw) {
+            client.pooled_buffer = surplus;
+        } else {
+            cloud_close_pool(client);
+        }
+        var names: List<String> = [];
+        var values: List<String> = [];
+        cloud_parse_headers(&response_raw, &mut names,
+                            &mut values);
+        return CloudAttemptEx {
+            status: status,
+            body: cloud_response_body(&response_raw),
+            error: "", header_names: names,
+            header_values: values
+        };
+    }
+    return CloudAttemptEx {
+        status: 0, body: "", error: "unreachable",
+        header_names: [], header_values: []
+    };
+}
+
+// SigV4 with arbitrary signed headers (the stage-8 remainder:
+// beyond host;x-amz-date[;content-type]). Canonical form per
+// AWS: header names lowercased, values trimmed with sequential
+// spaces collapsed to one, sorted by name, duplicates combined
+// with commas in caller order. `headers` must include host and
+// x-amz-date (the caller sends exactly the signed set plus the
+// returned Authorization); an invalid name/value or a missing
+// required header returns "" rather than a wrong signature.
+fn cloud_sigv4_trim_value(value: &String) -> String {
+    var out = "";
+    var pending_space = false;
+    var i = 0;
+    while i < value.len() {
+        let b = value.byte_at(i);
+        if b == 32 || b == 9 {
+            pending_space = out.len() > 0;
+        } else {
+            if pending_space {
+                out += " ";
+                pending_space = false;
+            }
+            out += byte_string(b);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn cloud_sigv4_authorization_headers(
+        secret: &String, access_key: &String,
+        region: &String, service: &String,
+        method: &String, path: &String, query: &String,
+        payload: &String, amz_date: &String,
+        date_stamp: &String,
+        headers: &List<CloudHeader>) -> String {
+    var names: List<String> = [];
+    var values: List<String> = [];
+    var i = 0;
+    while i < headers.len() {
+        if !cloud_header_name_valid(&headers[i].name)
+            || !cloud_header_safe(&headers[i].value) {
+            // cloud_header_safe also refuses spaces; header
+            // values may contain them, so check controls only.
+            var bad = !cloud_header_name_valid(
+                &headers[i].name);
+            var j = 0;
+            while j < headers[i].value.len() {
+                let b = headers[i].value.byte_at(j);
+                if b < 32 || b > 126 { bad = true; }
+                j = j + 1;
+            }
+            if bad { return ""; }
+        }
+        let name = cloud_lower_ascii(&headers[i].name);
+        let value = cloud_sigv4_trim_value(&headers[i].value);
+        var at = 0 - 1;
+        var k = 0;
+        while k < names.len() {
+            if names[k] == name { at = k; }
+            k = k + 1;
+        }
+        if at >= 0 {
+            values[at] = values[at] + "," + value;
+        } else {
+            names.push(name);
+            values.push(value);
+        }
+        i = i + 1;
+    }
+    var has_host = false;
+    var has_date = false;
+    i = 0;
+    while i < names.len() {
+        if names[i] == "host" { has_host = true; }
+        if names[i] == "x-amz-date" { has_date = true; }
+        i = i + 1;
+    }
+    if !has_host || !has_date { return ""; }
+    // Sort by name (insertion sort, header sets are short).
+    i = 1;
+    while i < names.len() {
+        var j = i;
+        while j > 0 && names[j] < names[j - 1] {
+            let tmp_name = cloud_copy(&names[j - 1]);
+            let tmp_value = cloud_copy(&values[j - 1]);
+            names[j - 1] = cloud_copy(&names[j]);
+            values[j - 1] = cloud_copy(&values[j]);
+            names[j] = tmp_name;
+            values[j] = tmp_value;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    var canonical_headers = "";
+    var signed_headers = "";
+    i = 0;
+    while i < names.len() {
+        canonical_headers += &names[i];
+        canonical_headers += ":";
+        canonical_headers += &values[i];
+        canonical_headers += "\n";
+        if i > 0 { signed_headers += ";"; }
+        signed_headers += &names[i];
+        i = i + 1;
+    }
+    var canonical_path = cloud_sigv4_uri_encode(path, true);
+    if canonical_path.len() == 0 { canonical_path = "/"; }
+    let canonical = cloud_copy(method) + "\n" + canonical_path
+        + "\n" + cloud_sigv4_canonical_query(query)
+        + "\n" + canonical_headers
+        + "\n" + signed_headers + "\n" + sha256_hex(payload);
+    let scope = cloud_copy(date_stamp) + "/" + region + "/"
+        + service + "/aws4_request";
+    let string_to_sign = "AWS4-HMAC-SHA256\n" + amz_date + "\n"
+        + scope + "\n" + sha256_hex(&canonical);
+    var k2 = cloud_hmac_sha256_bytes(
+        &cloud_string_bytes(&("AWS4" + secret)), date_stamp);
+    k2 = cloud_hmac_sha256_bytes(&k2, region);
+    k2 = cloud_hmac_sha256_bytes(&k2, service);
+    k2 = cloud_hmac_sha256_bytes(&k2, &"aws4_request");
+    let signature = cloud_hex_bytes(
+        &cloud_hmac_sha256_bytes(&k2, &string_to_sign));
+    return "AWS4-HMAC-SHA256 Credential=" + access_key + "/"
+        + scope + ", SignedHeaders=" + signed_headers
+        + ", Signature=" + signature;
 }
