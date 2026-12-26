@@ -1,0 +1,963 @@
+// YEV standard library: closure batch 11 DNS remainders
+// (written in YEV) -- stages 10-13.
+//
+// Named remainders closed here, additions only;
+// std/dns.yev keeps its contracts:
+//
+// 1. TSIG running-digest envelope (RFC 8945 section
+//    5.3.1, multi-message TCP answers such as AXFR).
+//    The first message is signed as a standard answer
+//    (request MAC chained, full TSIG variables). Each
+//    subsequent signed message's MAC covers: prior MAC
+//    (length-prefixed) || every unsigned message since
+//    the last TSIG, in order || the current message
+//    without its TSIG || only the TSIG timers (48-bit
+//    time signed + fudge). Signer and verifier state
+//    machines enforce the RFC rules: first and last
+//    messages signed, at most 99 unsigned intermediaries
+//    between signed messages, non-decreasing time
+//    signed, fudge window, MAC truncation floor. A
+//    stream that ends on an unsigned message fails
+//    dns11_envelope_verifier_finish -- it is never
+//    silently accepted.
+//
+// 2. TKEY (RFC 2930): message build/parse for the TKEY
+//    RR (algorithm, inception, expiration, mode, error,
+//    key data, other data) in the additional section of
+//    a TKEY query, mode/error registries, and the
+//    server-side decision: BADMODE for unknown or
+//    unsupported modes, BADTIME outside the validity
+//    window, BADKEY for deletion of an unknown key,
+//    assignment modes refused without an authenticated
+//    channel (their key data is a secret in cleartext
+//    otherwise), Diffie-Hellman mode expecting the
+//    accompanying KEY RR, GSS-API mode ferrying opaque
+//    tokens. The DH shared-secret derivation and the
+//    GSS-API context itself are not claimed: no KEY RR
+//    codec or GSS stack exists in std, and inventing
+//    either here would be a fake. They are the named
+//    remainder; everything on the wire around them is
+//    implemented and tested.
+//
+// 3. DoH over HTTP/2 (RFC 8484 over RFC 9113). The
+//    existing dns_resolve_doh speaks HTTP/1.1 because
+//    std/http2.yev was a server engine when it landed;
+//    it has a client now. dns11_doh2_resolve offers ALPN
+//    "h2" only (mandatory certificate verification, no
+//    HTTP/1.1 fallback), sends GET (?dns= base64url) or
+//    POST (application/dns-message), and validates
+//    status, Content-Type and the DNS question echo
+//    exactly as the HTTP/1.1 path does. A cleartext h2c
+//    variant exists for loopback testing only and
+//    refuses non-loopback hosts by name; RFC 8484
+//    requires HTTPS on the wire.
+
+import "dns.yev";
+import "http2.yev";
+
+fn dns11_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+fn dns11_u32be(value: Int) -> String {
+    return dns_u16be((value >> 16) & 65535)
+        + dns_u16be(value & 65535);
+}
+fn dns11_time48be(value: Int) -> String {
+    var out = "";
+    var shift = 40;
+    while shift >= 0 {
+        out += byte_string((value >> shift) & 255);
+        shift = shift - 8;
+    }
+    return out;
+}
+
+// ---------- TSIG envelope (RFC 8945 5.3.1) ----------
+
+const DNS11_ENVELOPE_MAX_UNSIGNED: Int = 99;
+
+struct Dns11EnvelopeResult {
+    ok: Bool,
+    // 0, or a TSIG extended error (16 BADSIG, 17 BADKEY,
+    // 18 BADTIME, 21 BADALG, 22 BADTRUNC).
+    error_code: Int,
+    reason: String,
+    mac: String,
+    unsigned_message: String
+}
+fn dns11_envelope_fail(code: Int, reason: &String)
+        -> Dns11EnvelopeResult {
+    return Dns11EnvelopeResult {
+        ok: false, error_code: code,
+        reason: dns11_copy(reason),
+        mac: "", unsigned_message: ""
+    };
+}
+// Append a TSIG RR carrying `mac` to an unsigned message.
+fn dns11_append_tsig(message: &String, key_name: &String,
+                     algorithm: &String,
+                     time_signed: Int, fudge: Int,
+                     mac: &String, original_id: Int)
+        -> String {
+    var rdata = dns_canonical_wire(algorithm);
+    rdata += dns11_time48be(time_signed);
+    rdata += dns_u16be(fudge & 65535);
+    rdata += dns_u16be(mac.len());
+    rdata += dns11_copy(mac);
+    rdata += dns_u16be(original_id & 65535);
+    rdata += dns_u16be(0);
+    rdata += dns_u16be(0);
+    let record = dns_canonical_wire(key_name)
+        + dns_u16be(DNS_TYPE_TSIG)
+        + dns_u16be(DNS_CLASS_ANY)
+        + dns_u16be(0) + dns_u16be(0)
+        + dns_u16be(rdata.len()) + rdata;
+    let ar = dns_read_u16(message, 10) + 1;
+    return message.slice(0, 10) + dns_u16be(ar)
+        + message.slice(12, message.len()) + record;
+}
+// MAC input for a subsequent envelope message: prior MAC
+// length-prefixed, unsigned intermediaries in order,
+// current unsigned message, timers only.
+fn dns11_envelope_mac_input(prior_mac: &String,
+                            pending: &List<String>,
+                            current_unsigned: &String,
+                            time_signed: Int,
+                            fudge: Int) -> String {
+    var pieces: List<String> = [];
+    pieces.push(dns_u16be(prior_mac.len()));
+    pieces.push(dns11_copy(prior_mac));
+    var i = 0;
+    while i < pending.len() {
+        pieces.push(dns11_copy(&pending[i]));
+        i = i + 1;
+    }
+    pieces.push(dns11_copy(current_unsigned));
+    pieces.push(dns11_time48be(time_signed));
+    pieces.push(dns_u16be(fudge & 65535));
+    return dns_join_pieces(&pieces);
+}
+
+struct Dns11EnvelopeSigner {
+    key_name: String,
+    algorithm: String,
+    key_material: String,
+    prior_mac: String,
+    pending: List<String>,
+    started: Bool,
+    finished: Bool,
+    last_time: Int,
+    signed_count: Int
+}
+fn dns11_envelope_signer_new(key_name: &String,
+                             algorithm: &String,
+                             key_material: &String)
+        -> Dns11EnvelopeSigner {
+    return Dns11EnvelopeSigner {
+        key_name: dns11_copy(key_name),
+        algorithm: dns11_copy(algorithm),
+        key_material: dns11_copy(key_material),
+        prior_mac: "", pending: [],
+        started: false, finished: false,
+        last_time: 0, signed_count: 0
+    };
+}
+// Sign the first message as a standard answer chaining
+// the request MAC ("" when there was no signed request).
+// Returns the signed message, "" on invalid input.
+fn dns11_envelope_sign_first(
+        signer: &mut Dns11EnvelopeSigner,
+        message: &String, time_signed: Int, fudge: Int,
+        request_mac: &String) -> String {
+    if signer.started || signer.finished {
+        return "";
+    }
+    let signed = dns_tsig_sign(
+        message, &signer.key_name, &signer.algorithm,
+        &signer.key_material, time_signed, fudge,
+        request_mac);
+    if signed.len() == 0 {
+        return "";
+    }
+    let info = dns_tsig_parse(&signed);
+    if !info.ok || !info.present {
+        return "";
+    }
+    signer.prior_mac = dns11_copy(&info.mac);
+    signer.started = true;
+    signer.last_time = time_signed;
+    signer.signed_count = 1;
+    return signed;
+}
+// Record an unsigned intermediary. Returns the message
+// to send, or "" when the envelope rules forbid it
+// (not started, finished, already TSIG-signed, or it
+// would be the 100th unsigned message in a row -- sign
+// instead, see dns11_envelope_must_sign).
+fn dns11_envelope_add_unsigned(
+        signer: &mut Dns11EnvelopeSigner,
+        message: &String) -> String {
+    if !signer.started || signer.finished {
+        return "";
+    }
+    if signer.pending.len()
+        >= DNS11_ENVELOPE_MAX_UNSIGNED {
+        return "";
+    }
+    let parsed = dns_tsig_parse(message);
+    if !parsed.ok || parsed.present {
+        return "";
+    }
+    signer.pending.push(dns11_copy(message));
+    return dns11_copy(message);
+}
+fn dns11_envelope_must_sign(
+        signer: &Dns11EnvelopeSigner) -> Bool {
+    return signer.started && !signer.finished
+        && signer.pending.len()
+            >= DNS11_ENVELOPE_MAX_UNSIGNED;
+}
+// Sign a subsequent message with the running digest.
+// final=true marks the last message of the stream.
+fn dns11_envelope_sign_next(
+        signer: &mut Dns11EnvelopeSigner,
+        message: &String, time_signed: Int, fudge: Int,
+        final: Bool) -> String {
+    if !signer.started || signer.finished {
+        return "";
+    }
+    if time_signed < signer.last_time {
+        return "";
+    }
+    let parsed = dns_tsig_parse(message);
+    if !parsed.ok || parsed.present {
+        return "";
+    }
+    let base = dns_tsig_algorithm_base(&signer.algorithm);
+    if base.len() == 0 {
+        return "";
+    }
+    let mac = dns_hmac_digest(
+        &base, &signer.key_material,
+        &dns11_envelope_mac_input(
+            &signer.prior_mac, &signer.pending, message,
+            time_signed, fudge));
+    if mac.len() == 0 {
+        return "";
+    }
+    let signed = dns11_append_tsig(
+        message, &signer.key_name, &signer.algorithm,
+        time_signed, fudge, &mac,
+        dns_read_u16(message, 0));
+    signer.prior_mac = dns11_copy(&mac);
+    signer.pending = [];
+    signer.last_time = time_signed;
+    signer.signed_count = signer.signed_count + 1;
+    if final {
+        signer.finished = true;
+    }
+    return signed;
+}
+
+struct Dns11EnvelopeVerifier {
+    key_name: String,
+    algorithm: String,
+    key_material: String,
+    prior_mac: String,
+    pending: List<String>,
+    started: Bool,
+    last_signed: Bool,
+    last_time: Int,
+    signed_count: Int,
+    unsigned_count: Int
+}
+fn dns11_envelope_verifier_new(key_name: &String,
+                               algorithm: &String,
+                               key_material: &String)
+        -> Dns11EnvelopeVerifier {
+    return Dns11EnvelopeVerifier {
+        key_name: dns11_copy(key_name),
+        algorithm: dns11_copy(algorithm),
+        key_material: dns11_copy(key_material),
+        prior_mac: "", pending: [],
+        started: false, last_signed: false,
+        last_time: 0, signed_count: 0, unsigned_count: 0
+    };
+}
+// Verify the first (standard-answer) message.
+fn dns11_envelope_verify_first(
+        verifier: &mut Dns11EnvelopeVerifier,
+        message: &String, now: Int,
+        request_mac: &String) -> Dns11EnvelopeResult {
+    if verifier.started {
+        return dns11_envelope_fail(
+            16, &"envelope already started");
+    }
+    let result = dns_tsig_verify(
+        message, &verifier.key_name,
+        &verifier.key_material, now, request_mac);
+    if !result.ok {
+        return Dns11EnvelopeResult {
+            ok: false,
+            error_code: result.error_code,
+            reason: dns11_copy(&result.reason),
+            mac: "", unsigned_message: ""
+        };
+    }
+    if !dns_names_equal(&result.algorithm,
+                        &verifier.algorithm) {
+        return dns11_envelope_fail(
+            21, &"TSIG algorithm mismatch");
+    }
+    verifier.prior_mac = dns11_copy(&result.mac);
+    verifier.started = true;
+    verifier.last_signed = true;
+    verifier.last_time = result.time_signed;
+    verifier.signed_count = 1;
+    return Dns11EnvelopeResult {
+        ok: true, error_code: 0, reason: "",
+        mac: dns11_copy(&result.mac),
+        unsigned_message:
+            dns11_copy(&result.unsigned_message)
+    };
+}
+// Accept an unsigned intermediary (at most 99 in a row).
+fn dns11_envelope_accept_unsigned(
+        verifier: &mut Dns11EnvelopeVerifier,
+        message: &String) -> Dns11EnvelopeResult {
+    if !verifier.started {
+        return dns11_envelope_fail(
+            16, &"unsigned message before first TSIG");
+    }
+    if verifier.pending.len()
+        >= DNS11_ENVELOPE_MAX_UNSIGNED {
+        return dns11_envelope_fail(16, &(
+            "more than 99 unsigned messages "
+            + "between TSIGs"));
+    }
+    let parsed = dns_tsig_parse(message);
+    if !parsed.ok {
+        return dns11_envelope_fail(16, &parsed.error);
+    }
+    if parsed.present {
+        return dns11_envelope_fail(16, &(
+            "signed message passed to "
+            + "accept_unsigned"));
+    }
+    verifier.pending.push(dns11_copy(message));
+    verifier.last_signed = false;
+    verifier.unsigned_count =
+        verifier.unsigned_count + 1;
+    return Dns11EnvelopeResult {
+        ok: true, error_code: 0, reason: "",
+        mac: "", unsigned_message: dns11_copy(message)
+    };
+}
+// Verify a subsequent signed message against the
+// running digest.
+fn dns11_envelope_verify_next(
+        verifier: &mut Dns11EnvelopeVerifier,
+        message: &String, now: Int)
+        -> Dns11EnvelopeResult {
+    if !verifier.started {
+        return dns11_envelope_fail(
+            16, &"signed message before first TSIG");
+    }
+    let info = dns_tsig_parse(message);
+    if !info.ok {
+        return dns11_envelope_fail(16, &info.error);
+    }
+    if !info.present {
+        return dns11_envelope_fail(
+            16, &"no TSIG record");
+    }
+    if !dns_names_equal(&info.key_name,
+                        &verifier.key_name) {
+        return dns11_envelope_fail(
+            17, &"unknown key name");
+    }
+    if !dns_names_equal(&info.algorithm,
+                        &verifier.algorithm) {
+        return dns11_envelope_fail(
+            21, &"TSIG algorithm mismatch");
+    }
+    let base = dns_tsig_algorithm_base(&info.algorithm);
+    if base.len() == 0 {
+        return dns11_envelope_fail(
+            21, &"unsupported TSIG algorithm");
+    }
+    if info.time_signed < verifier.last_time {
+        return dns11_envelope_fail(18, &(
+            "TSIG time signed went backwards"));
+    }
+    let expected = dns_hmac_digest(
+        &base, &verifier.key_material,
+        &dns11_envelope_mac_input(
+            &verifier.prior_mac, &verifier.pending,
+            &info.unsigned_message, info.time_signed,
+            info.fudge));
+    let floor = if expected.len() / 2 > 10 {
+        expected.len() / 2
+    } else {
+        10
+    };
+    if info.mac.len() < floor
+        || info.mac.len() > expected.len() {
+        return dns11_envelope_fail(22, &(
+            "TSIG MAC truncated below floor"));
+    }
+    if !crypto_ct_equal(
+            &crypto_bytes_of(&info.mac),
+            &crypto_bytes_of(
+                &expected.slice(0, info.mac.len()))) {
+        return dns11_envelope_fail(
+            16, &"TSIG envelope MAC mismatch");
+    }
+    if now > 0 {
+        var skew = now - info.time_signed;
+        if skew < 0 {
+            skew = 0 - skew;
+        }
+        if skew > info.fudge {
+            return dns11_envelope_fail(
+                18, &"TSIG time outside fudge");
+        }
+    }
+    verifier.prior_mac = dns11_copy(&info.mac);
+    verifier.pending = [];
+    verifier.last_signed = true;
+    verifier.last_time = info.time_signed;
+    verifier.signed_count = verifier.signed_count + 1;
+    return Dns11EnvelopeResult {
+        ok: true, error_code: 0, reason: "",
+        mac: dns11_copy(&info.mac),
+        unsigned_message:
+            dns11_copy(&info.unsigned_message)
+    };
+}
+// The stream is complete only when it started and the
+// last message was signed (RFC 8945 5.3.1).
+fn dns11_envelope_verifier_finish(
+        verifier: &Dns11EnvelopeVerifier)
+        -> Dns11EnvelopeResult {
+    if !verifier.started {
+        return dns11_envelope_fail(
+            16, &"envelope never started");
+    }
+    if !verifier.last_signed
+        || verifier.pending.len() > 0 {
+        return dns11_envelope_fail(16, &(
+            "stream ended on an unsigned message"));
+    }
+    return Dns11EnvelopeResult {
+        ok: true, error_code: 0, reason: "",
+        mac: dns11_copy(&verifier.prior_mac),
+        unsigned_message: ""
+    };
+}
+
+// ---------- TKEY (RFC 2930) ----------
+
+const DNS11_TKEY_MODE_SERVER_ASSIGNMENT: Int = 1;
+const DNS11_TKEY_MODE_DIFFIE_HELLMAN: Int = 2;
+const DNS11_TKEY_MODE_GSSAPI: Int = 3;
+const DNS11_TKEY_MODE_RESOLVER_ASSIGNMENT: Int = 4;
+const DNS11_TKEY_MODE_KEY_DELETION: Int = 5;
+
+const DNS11_TSIG_ERROR_BADSIG: Int = 16;
+const DNS11_TSIG_ERROR_BADKEY: Int = 17;
+const DNS11_TSIG_ERROR_BADTIME: Int = 18;
+const DNS11_TSIG_ERROR_BADMODE: Int = 19;
+const DNS11_TSIG_ERROR_BADNAME: Int = 20;
+const DNS11_TSIG_ERROR_BADALG: Int = 21;
+const DNS11_TSIG_ERROR_BADTRUNC: Int = 22;
+
+fn dns11_tkey_mode_name(mode: Int) -> String {
+    if mode == 1 { return "server-assignment"; }
+    if mode == 2 { return "diffie-hellman"; }
+    if mode == 3 { return "gss-api"; }
+    if mode == 4 { return "resolver-assignment"; }
+    if mode == 5 { return "key-deletion"; }
+    return "mode-" + to_string(mode);
+}
+fn dns11_extended_error_name(code: Int) -> String {
+    if code == 16 { return "BADSIG"; }
+    if code == 17 { return "BADKEY"; }
+    if code == 18 { return "BADTIME"; }
+    if code == 19 { return "BADMODE"; }
+    if code == 20 { return "BADNAME"; }
+    if code == 21 { return "BADALG"; }
+    if code == 22 { return "BADTRUNC"; }
+    return dns_rcode_name(code);
+}
+
+struct Dns11Tkey {
+    ok: Bool,
+    error: String,
+    present: Bool,
+    key_name: String,
+    algorithm: String,
+    inception: Int,
+    expiration: Int,
+    mode: Int,
+    error_code: Int,
+    key_data: String,
+    other: String
+}
+fn dns11_tkey_error(message: &String) -> Dns11Tkey {
+    return Dns11Tkey {
+        ok: false, error: dns11_copy(message),
+        present: false, key_name: "", algorithm: "",
+        inception: 0, expiration: 0, mode: 0,
+        error_code: 0, key_data: "", other: ""
+    };
+}
+// Build a TKEY query: question (key_name, TKEY, ANY),
+// one TKEY RR in the additional section (class ANY,
+// TTL 0). "" on invalid input.
+fn dns11_tkey_build_query(id: Int, key_name: &String,
+                          algorithm: &String,
+                          inception: Int,
+                          expiration: Int, mode: Int,
+                          error_code: Int,
+                          key_data: &String,
+                          other: &String) -> String {
+    let wire_key = dns_encode_name(key_name);
+    let wire_alg = dns_encode_name(algorithm);
+    if wire_key.len() == 0 || wire_alg.len() == 0
+        || mode < 0 || mode > 65535
+        || key_data.len() > 65535
+        || other.len() > 65535 {
+        return "";
+    }
+    var rdata = dns11_copy(&wire_alg);
+    rdata += dns11_u32be(inception);
+    rdata += dns11_u32be(expiration);
+    rdata += dns_u16be(mode);
+    rdata += dns_u16be(error_code & 65535);
+    rdata += dns_u16be(key_data.len());
+    rdata += dns11_copy(key_data);
+    rdata += dns_u16be(other.len());
+    rdata += dns11_copy(other);
+    var message = dns_u16be(id & 65535)
+        + dns_u16be(0)
+        + dns_u16be(1) + dns_u16be(0)
+        + dns_u16be(0) + dns_u16be(1)
+        + wire_key
+        + dns_u16be(DNS_TYPE_TKEY)
+        + dns_u16be(DNS_CLASS_ANY)
+        + wire_key
+        + dns_u16be(DNS_TYPE_TKEY)
+        + dns_u16be(DNS_CLASS_ANY)
+        + dns_u16be(0) + dns_u16be(0)
+        + dns_u16be(rdata.len()) + rdata;
+    return message;
+}
+// Parse the TKEY RR of a message. ok with present=false
+// when there is none; ok=false on malformed placement
+// (not additional, duplicated, compressed algorithm,
+// class/TTL not ANY/0, rdata not exact).
+fn dns11_tkey_parse(message: &String) -> Dns11Tkey {
+    if message.len() < 12 {
+        return dns11_tkey_error(
+            &"message shorter than DNS header");
+    }
+    let counts: List<Int> = [
+        dns_read_u16(message, 4),
+        dns_read_u16(message, 6),
+        dns_read_u16(message, 8),
+        dns_read_u16(message, 10)];
+    var pos = 12;
+    var q = 0;
+    while q < counts[0] {
+        let name = dns_decode_labels(message, pos, true);
+        if !name.ok {
+            return dns11_tkey_error(&name.error);
+        }
+        pos = name.next_offset + 4;
+        if pos > message.len() {
+            return dns11_tkey_error(
+                &"truncated question");
+        }
+        q = q + 1;
+    }
+    var found = dns11_tkey_error(&"");
+    var found_count = 0;
+    var section = 0;
+    while section < 3 {
+        var i = 0;
+        while i < counts[section + 1] {
+            let owner =
+                dns_decode_labels(message, pos, true);
+            if !owner.ok {
+                return dns11_tkey_error(&owner.error);
+            }
+            pos = owner.next_offset;
+            if pos + 10 > message.len() {
+                return dns11_tkey_error(
+                    &"truncated resource record");
+            }
+            let rtype = dns_read_u16(message, pos);
+            let rclass = dns_read_u16(message, pos + 2);
+            let ttl = dns_read_u32(message, pos + 4);
+            let rdlen = dns_read_u16(message, pos + 8);
+            pos = pos + 10;
+            if pos + rdlen > message.len() {
+                return dns11_tkey_error(
+                    &"rdata runs past end of message");
+            }
+            if rtype == DNS_TYPE_TKEY {
+                found_count = found_count + 1;
+                if section != 2 {
+                    return dns11_tkey_error(&(
+                        "TKEY outside additional "
+                        + "section"));
+                }
+                if rclass != DNS_CLASS_ANY || ttl != 0 {
+                    return dns11_tkey_error(&(
+                        "TKEY class/TTL must be ANY/0"));
+                }
+                let alg =
+                    dns_decode_labels(message, pos, false);
+                if !alg.ok {
+                    return dns11_tkey_error(&alg.error);
+                }
+                var at = alg.next_offset;
+                if at + 16 > pos + rdlen {
+                    return dns11_tkey_error(
+                        &"truncated TKEY rdata");
+                }
+                let inception =
+                    dns_read_u32(message, at);
+                let expiration =
+                    dns_read_u32(message, at + 4);
+                let mode = dns_read_u16(message, at + 8);
+                let error_code =
+                    dns_read_u16(message, at + 10);
+                let key_size =
+                    dns_read_u16(message, at + 12);
+                at = at + 14;
+                if at + key_size + 2 > pos + rdlen {
+                    return dns11_tkey_error(
+                        &"truncated TKEY key data");
+                }
+                let key_data =
+                    message.slice(at, at + key_size);
+                at = at + key_size;
+                let other_size =
+                    dns_read_u16(message, at);
+                at = at + 2;
+                if at + other_size != pos + rdlen {
+                    return dns11_tkey_error(&(
+                        "TKEY other data length "
+                        + "mismatch"));
+                }
+                found = Dns11Tkey {
+                    ok: true, error: "", present: true,
+                    key_name: dns_labels_presentation(
+                        &owner.labels),
+                    algorithm: dns_labels_presentation(
+                        &alg.labels),
+                    inception: inception,
+                    expiration: expiration,
+                    mode: mode, error_code: error_code,
+                    key_data: key_data,
+                    other: message.slice(
+                        at, at + other_size)
+                };
+            }
+            pos = pos + rdlen;
+            i = i + 1;
+        }
+        section = section + 1;
+    }
+    if found_count > 1 {
+        return dns11_tkey_error(&"duplicate TKEY");
+    }
+    if pos != message.len() {
+        return dns11_tkey_error(
+            &"trailing bytes after message");
+    }
+    if found_count == 0 {
+        return Dns11Tkey {
+            ok: true, error: "", present: false,
+            key_name: "", algorithm: "",
+            inception: 0, expiration: 0, mode: 0,
+            error_code: 0, key_data: "", other: ""
+        };
+    }
+    return found;
+}
+
+const DNS11_TKEY_ACT_REJECT: Int = 0;
+const DNS11_TKEY_ACT_EXPECT_KEY_RR: Int = 1;
+const DNS11_TKEY_ACT_FERRY_TOKEN: Int = 2;
+const DNS11_TKEY_ACT_INSTALL_KEY: Int = 3;
+const DNS11_TKEY_ACT_DELETE_KEY: Int = 4;
+
+struct Dns11TkeyDecision {
+    action: Int,
+    error_code: Int,
+    reason: String
+}
+// Server-side TKEY decision. supported_modes is a bit
+// mask with bit (1 << mode) per supported mode.
+// authenticated means the request arrived over an
+// authenticated channel (existing TSIG key or TLS);
+// assignment modes carry a cleartext secret and are
+// refused without it.
+fn dns11_tkey_decide(request: &Dns11Tkey, now: Int,
+                     supported_modes: Int,
+                     key_exists: Bool,
+                     authenticated: Bool)
+        -> Dns11TkeyDecision {
+    if !request.ok || !request.present {
+        return Dns11TkeyDecision {
+            action: DNS11_TKEY_ACT_REJECT,
+            error_code: DNS11_TSIG_ERROR_BADMODE,
+            reason: "no TKEY record"
+        };
+    }
+    if request.mode < 1 || request.mode > 5
+        || (supported_modes
+            & (1 << request.mode)) == 0 {
+        return Dns11TkeyDecision {
+            action: DNS11_TKEY_ACT_REJECT,
+            error_code: DNS11_TSIG_ERROR_BADMODE,
+            reason: "unsupported TKEY mode "
+                + dns11_tkey_mode_name(request.mode)
+        };
+    }
+    if request.inception > 0
+        && request.expiration > 0
+        && request.expiration <= request.inception {
+        return Dns11TkeyDecision {
+            action: DNS11_TKEY_ACT_REJECT,
+            error_code: DNS11_TSIG_ERROR_BADTIME,
+            reason: "TKEY expiration not after inception"
+        };
+    }
+    if now > 0 && request.mode
+            != DNS11_TKEY_MODE_KEY_DELETION {
+        if request.inception > 0
+            && now < request.inception {
+            return Dns11TkeyDecision {
+                action: DNS11_TKEY_ACT_REJECT,
+                error_code: DNS11_TSIG_ERROR_BADTIME,
+                reason: "TKEY key not yet incepted"
+            };
+        }
+        if request.expiration > 0
+            && now > request.expiration {
+            return Dns11TkeyDecision {
+                action: DNS11_TKEY_ACT_REJECT,
+                error_code: DNS11_TSIG_ERROR_BADTIME,
+                reason: "TKEY key expired"
+            };
+        }
+    }
+    if request.mode == DNS11_TKEY_MODE_DIFFIE_HELLMAN {
+        // The DH public value rides in an accompanying
+        // KEY RR (RFC 2930 4.1), not in TKEY key data.
+        return Dns11TkeyDecision {
+            action: DNS11_TKEY_ACT_EXPECT_KEY_RR,
+            error_code: 0,
+            reason: "expect accompanying KEY RR"
+        };
+    }
+    if request.mode == DNS11_TKEY_MODE_GSSAPI {
+        return Dns11TkeyDecision {
+            action: DNS11_TKEY_ACT_FERRY_TOKEN,
+            error_code: 0,
+            reason: "ferry GSS-API token"
+        };
+    }
+    if request.mode == DNS11_TKEY_MODE_KEY_DELETION {
+        if !key_exists {
+            return Dns11TkeyDecision {
+                action: DNS11_TKEY_ACT_REJECT,
+                error_code: DNS11_TSIG_ERROR_BADKEY,
+                reason: "deletion of unknown key"
+            };
+        }
+        if !authenticated {
+            return Dns11TkeyDecision {
+                action: DNS11_TKEY_ACT_REJECT,
+                error_code: DNS11_TSIG_ERROR_BADSIG,
+                reason: "key deletion requires "
+                    + "authentication"
+            };
+        }
+        return Dns11TkeyDecision {
+            action: DNS11_TKEY_ACT_DELETE_KEY,
+            error_code: 0, reason: "delete key"
+        };
+    }
+    // Server / resolver assignment.
+    if request.key_data.len() == 0 {
+        return Dns11TkeyDecision {
+            action: DNS11_TKEY_ACT_REJECT,
+            error_code: DNS11_TSIG_ERROR_BADKEY,
+            reason: "assignment with empty key data"
+        };
+    }
+    if !authenticated {
+        return Dns11TkeyDecision {
+            action: DNS11_TKEY_ACT_REJECT,
+            error_code: DNS11_TSIG_ERROR_BADSIG,
+            reason: "key assignment requires an "
+                + "authenticated channel"
+        };
+    }
+    return Dns11TkeyDecision {
+        action: DNS11_TKEY_ACT_INSTALL_KEY,
+        error_code: 0, reason: "install assigned key"
+    };
+}
+
+// ---------- DoH over HTTP/2 (RFC 8484 / 9113) ----------
+
+fn dns11_doh2_headers(method: &String)
+        -> List<Http2Header> {
+    var headers: List<Http2Header> = [];
+    headers.push(http2_header(
+        &"accept", &"application/dns-message"));
+    if &dns_lower_bytes(method) == &"post" {
+        headers.push(http2_header(
+            &"content-type",
+            &"application/dns-message"));
+    }
+    return headers;
+}
+// Validate an HTTP/2 DoH response (status, headers,
+// body) against the query question.
+fn dns11_doh2_parse_response(status: Int,
+                             headers: &List<Http2Header>,
+                             body: &String,
+                             name: &String, qtype: Int)
+        -> DnsRawMessage {
+    if status != 200 {
+        return dns_raw_message_error(
+            &("DoH HTTP status " + to_string(status)));
+    }
+    let content_type = dns_lower_bytes(
+        &http2_headers_get(headers, &"content-type"));
+    let wanted = "application/dns-message";
+    var type_ok = false;
+    if content_type.len() >= wanted.len()
+        && &content_type.slice(0, wanted.len())
+            == &wanted {
+        type_ok = content_type.len() == wanted.len()
+            || content_type.byte_at(wanted.len()) == 59
+            || content_type.byte_at(wanted.len()) == 32;
+    }
+    if !type_ok {
+        return dns_raw_message_error(&(
+            "DoH unexpected Content-Type: "
+            + content_type));
+    }
+    if body.len() < 12 || body.len() > DNS_MAX_MESSAGE {
+        return dns_raw_message_error(
+            &"DoH body is not a DNS message");
+    }
+    let message = dns_parse_message_raw(body);
+    let mismatch = dns_response_mismatch(
+        &message, 0, name, qtype, false);
+    if mismatch.len() > 0 {
+        return dns_raw_message_error(&mismatch);
+    }
+    return message;
+}
+fn dns11_doh2_request(conn: &mut Http2Conn,
+                      scheme: &String, path: &String,
+                      host_header: &String,
+                      method: &String,
+                      name: &String, qtype: Int)
+        -> DnsRawMessage {
+    let query = dns_build_query_ex(
+        0, name, qtype, true, false, 1232, false);
+    if query.len() == 0 {
+        return dns_raw_message_error(
+            &"invalid name or query type");
+    }
+    let is_post =
+        &dns_lower_bytes(method) == &"post";
+    let request_path = if is_post {
+        dns11_copy(path)
+    } else {
+        dns_doh_get_path(path, &query)
+    };
+    let body = if is_post {
+        dns11_copy(&query)
+    } else {
+        ""
+    };
+    let headers = dns11_doh2_headers(method);
+    let response = http2_client_request(
+        conn,
+        if is_post { &"POST" } else { &"GET" },
+        scheme, &request_path, host_header,
+        &headers, &body);
+    return match response {
+        Ok(value) => dns11_doh2_parse_response(
+            value.status, &value.headers, &value.body,
+            name, qtype),
+        Err(reason) => dns_raw_message_error(
+            &("DoH HTTP/2 request failed: " + reason))
+    };
+}
+// One DoH query over HTTP/2 + TLS (ALPN "h2" only,
+// mandatory certificate verification, query ID 0).
+fn dns11_doh2_resolve(dial_host: &String, port: Int,
+                      server_name: &String,
+                      ca_pem: &String,
+                      path: &String,
+                      host_header: &String,
+                      method: &String,
+                      name: &String, qtype: Int)
+        -> DnsRawMessage {
+    if ca_pem.len() == 0 {
+        return dns_raw_message_error(
+            &"DoH requires trust anchors (ca_pem)");
+    }
+    var conn = match http2_client_connect_tls(
+            dial_host, port, server_name, ca_pem,
+            http2_config()) {
+        Ok(connected) => connected,
+        Err(reason) => {
+            return dns_raw_message_error(&(
+                "DoH HTTP/2 connect failed: " + reason));
+        }
+    };
+    let result = dns11_doh2_request(
+        &mut conn, &"https", path, host_header,
+        method, name, qtype);
+    http2_conn_close(&mut conn);
+    return result;
+}
+// Cleartext h2c DoH for loopback testing only. RFC 8484
+// requires HTTPS; non-loopback hosts are refused.
+fn dns11_doh2_resolve_h2c_loopback(
+        host: &String, port: Int, path: &String,
+        host_header: &String, method: &String,
+        name: &String, qtype: Int) -> DnsRawMessage {
+    if host != &"localhost" && host != &"127.0.0.1"
+        && host != &"::1" {
+        return dns_raw_message_error(&(
+            "cleartext DoH is loopback-only; "
+            + "use dns11_doh2_resolve"));
+    }
+    var conn = match http2_client_connect(
+            host, port, http2_config()) {
+        Ok(connected) => connected,
+        Err(reason) => {
+            return dns_raw_message_error(&(
+                "DoH h2c connect failed: " + reason));
+        }
+    };
+    let result = dns11_doh2_request(
+        &mut conn, &"http", path, host_header,
+        method, name, qtype);
+    http2_conn_close(&mut conn);
+    return result;
+}
