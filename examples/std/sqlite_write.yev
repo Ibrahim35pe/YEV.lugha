@@ -1,0 +1,14 @@
+// Runnable example for std/sqlite_write.yev (see docs/std/sqlite_write.md).
+// Build and run: yevc run examples/std/sqlite_write.yev
+// Expected stdout:
+// null=true
+// int_null=false
+// u16_len=2
+import "../../std/sqlite_write.yev";
+
+fn main() -> Int {
+    println("null=" + to_string(sqlitew_is_null(&sqlitew_null())));
+    println("int_null=" + to_string(sqlitew_is_null(&sqlitew_int(42))));
+    println("u16_len=" + to_string(sqlitew_u16be_bytes(4660).len()));
+    return 0;
+}

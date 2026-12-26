@@ -1,0 +1,16 @@
+// Runnable example for std/server.yev (see docs/std/server.md).
+// Build and run: yevc run examples/std/server.yev
+// Expected stdout:
+// routes=1
+import "../../std/server.yev";
+
+fn hello(request: ServerRequest) -> ServerResponse {
+    return ServerResponse { status: 200, content_type: "text/plain", body: "hello", extra_headers: [] };
+}
+
+fn main() -> Int {
+    var srv = server_new();
+    server_get(&mut srv, &"/hello", hello);
+    println("routes=" + to_string(server_route_count(&srv)));
+    return 0;
+}

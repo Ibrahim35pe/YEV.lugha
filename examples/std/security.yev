@@ -1,0 +1,16 @@
+// Runnable example for std/security.yev (see docs/std/security.md).
+// Build and run: yevc run examples/std/security.yev
+// Expected stdout:
+// digest_bytes=32
+// algo=sha256
+import "../../std/security.yev";
+
+fn main() -> Int {
+    let data = Bytes { data: [97, 98, 99] };
+    match hash(&data, &"sha256") {
+        Ok(digest) => println("digest_bytes=" + to_string(digest.data.len())),
+        Err(e) => println("error=" + security_error_message(&e)),
+    };
+    println("algo=" + sec_algo_name(&"SHA256"));
+    return 0;
+}

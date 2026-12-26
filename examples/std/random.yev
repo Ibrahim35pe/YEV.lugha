@@ -1,0 +1,14 @@
+// Runnable example for std/random.yev (see docs/std/random.md).
+// Build and run: yevc run examples/std/random.yev
+// Expected stdout:
+// roll=1
+// deterministic=1
+import "../../std/random.yev";
+
+fn main() -> Int {
+    var rng = rng_new(42);
+    println("roll=" + to_string(rng_range_inclusive(&mut rng, 1, 6)));
+    var again = rng_new(42);
+    println("deterministic=" + to_string(rng_range_inclusive(&mut again, 1, 6)));
+    return 0;
+}

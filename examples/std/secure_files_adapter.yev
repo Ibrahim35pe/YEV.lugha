@@ -1,0 +1,11 @@
+// Runnable example for std/secure_files_adapter.yev (see docs/std/secure_files_adapter.md).
+// Build and run: yevc run examples/std/secure_files_adapter.yev
+// Expected stdout:
+// uri=content://com.yev.tasks.fileprovider/exports/report.pdf
+import "../../std/secure_files_adapter.yev";
+
+fn main() -> Int {
+    let share = sfa_share_plan(&"com.yev.tasks.fileprovider", &"exports/report.pdf", false, 1);
+    println("uri=" + share.content_uri);
+    return 0;
+}

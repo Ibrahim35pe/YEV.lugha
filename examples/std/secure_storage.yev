@@ -1,0 +1,15 @@
+// Runnable example for std/secure_storage.yev (see docs/std/secure_storage.md).
+// Build and run: yevc run examples/std/secure_storage.yev
+// Expected stdout:
+// key_ok=true
+// sensitive=true
+// unlocked=false
+import "../../std/secure_storage.yev";
+
+fn main() -> Int {
+    println("key_ok=" + to_string(sec_key_valid(&"api_token")));
+    println("sensitive=" + to_string(sec_key_looks_sensitive(&"password")));
+    var vault = sec_vault_new(&"example-salt");
+    println("unlocked=" + to_string(sec_is_unlocked(&vault, 0)));
+    return 0;
+}

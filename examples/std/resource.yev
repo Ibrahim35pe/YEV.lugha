@@ -1,0 +1,17 @@
+// Runnable example for std/resource.yev (see docs/std/resource.md).
+// Build and run: yevc run examples/std/resource.yev
+// Expected stdout:
+// count=1
+// greeting=hello
+import "../../std/resource.yev";
+
+fn main() -> Int {
+    var bundle = resource_new();
+    resource_add_text(&mut bundle, &"greeting", &"hello");
+    println("count=" + to_string(resource_count(&bundle)));
+    match resource_get(&bundle, &"greeting") {
+        Some(text) => println("greeting=" + text),
+        None => println("missing"),
+    };
+    return 0;
+}

@@ -1,0 +1,12 @@
+// Runnable example for std/text_unicode.yev (see docs/std/text_unicode.md).
+// Build and run: yevc run examples/std/text_unicode.yev
+// Expected stdout:
+// unicode=15.1.0
+// tables=true
+import "../../std/text_unicode.yev";
+
+fn main() -> Int {
+    println("unicode=" + tu_unicode_version());
+    println("tables=" + to_string(tu_decomp_data().len() > 0));
+    return 0;
+}

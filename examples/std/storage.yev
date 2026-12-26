@@ -1,0 +1,14 @@
+// Runnable example for std/storage.yev (see docs/std/storage.md).
+// Build and run: yevc run examples/std/storage.yev
+// Expected stdout:
+// int=42
+// text=yev
+// equal=true
+import "../../std/storage.yev";
+
+fn main() -> Int {
+    println("int=" + value_to_string(&value_int(42)));
+    println("text=" + value_to_string(&value_text(&"yev")));
+    println("equal=" + to_string(storage_values_equal(&value_int(7), &value_int(7))));
+    return 0;
+}

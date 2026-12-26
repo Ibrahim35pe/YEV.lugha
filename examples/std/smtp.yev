@@ -1,0 +1,13 @@
+// Runnable example for std/smtp.yev (see docs/std/smtp.md).
+// Build and run: yevc run examples/std/smtp.yev
+// Expected stdout:
+// code=250
+// address_ok=true
+import "../../std/smtp.yev";
+
+fn main() -> Int {
+    let reply = smtp_parse_reply(&"250 OK\r\n");
+    println("code=" + to_string(reply.code));
+    println("address_ok=" + to_string(smtp_validate_address(&"ibrahim@example.com")));
+    return 0;
+}

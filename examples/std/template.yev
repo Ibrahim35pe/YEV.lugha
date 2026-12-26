@@ -1,0 +1,15 @@
+// Runnable example for std/template.yev (see docs/std/template.md).
+// Build and run: yevc run examples/std/template.yev
+// Expected stdout:
+// Hello YEV!
+import "../../std/template.yev";
+
+fn main() -> Int {
+    var context = tpl_map();
+    tpl_map_put(&mut context, &"name", tpl_string(&"YEV"));
+    match tpl_render(&"Hello {{ name }}!", &context) {
+        Ok(text) => println(text),
+        Err(e) => println("error=" + e),
+    };
+    return 0;
+}

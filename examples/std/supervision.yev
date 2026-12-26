@@ -1,0 +1,18 @@
+// Runnable example for std/supervision.yev (see docs/std/supervision.md).
+// Build and run: yevc run examples/std/supervision.yev
+// Expected stdout:
+// child=worker
+// max_restarts=3
+import "../../std/supervision.yev";
+
+fn worker(token: CancelToken) -> ChildExit {
+    return ChildExit::Normal;
+}
+
+fn main() -> Int {
+    let spec = child_spec("worker", worker, RestartType::Permanent, 1000);
+    println("child=" + spec.id);
+    let config = supervisor_config(RestartStrategy::OneForOne, 3, 60000);
+    println("max_restarts=" + to_string(config.max_restarts));
+    return 0;
+}

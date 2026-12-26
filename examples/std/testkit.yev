@@ -1,0 +1,14 @@
+// Runnable example for std/testkit.yev (see docs/std/testkit.md).
+// Build and run: yevc run examples/std/testkit.yev
+// Expected stdout:
+// suite arithmetic: passed=2 failed=0 skipped=0 groups=0 seed=42
+//   RESULT: PASS
+import "../../std/testkit.yev";
+
+fn main() -> Int {
+    var suite = testkit_suite_new(&"arithmetic", 42);
+    testkit_assert_eq_int(&mut suite, &"one plus one", 1 + 1, 2);
+    testkit_assert_true(&mut suite, &"truth", true);
+    println(testkit_report(&suite));
+    return 0;
+}

@@ -1,0 +1,14 @@
+// Runnable example for std/regex_bytes.yev (see docs/std/regex_bytes.md).
+// Build and run: yevc run examples/std/regex_bytes.yev
+// Expected stdout:
+// matches=2
+// first=id
+import "../../std/regex_bytes.yev";
+
+fn main() -> Int {
+    let re = rb_compile(&"(\\w+)=(-?\\d+)");
+    let matches = rb_find_all(&re, &"id=42 temp=-7");
+    println("matches=" + to_string(matches.len()));
+    println("first=" + rb_group(&matches[0], &"id=42 temp=-7", 1));
+    return 0;
+}

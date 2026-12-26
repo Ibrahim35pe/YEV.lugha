@@ -1,0 +1,12 @@
+// Runnable example for std/regex.yev (see docs/std/regex.md).
+// Build and run: yevc run examples/std/regex.yev
+// Expected stdout:
+// match=true
+// no_match=false
+import "../../std/regex.yev";
+
+fn main() -> Int {
+    println("match=" + to_string(regex_match_str(&"^yev-[0-9]+$", &"yev-42")));
+    println("no_match=" + to_string(regex_match_str(&"^yev-[0-9]+$", &"yev-x")));
+    return 0;
+}

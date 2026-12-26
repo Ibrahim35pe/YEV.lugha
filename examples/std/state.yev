@@ -1,0 +1,13 @@
+// Runnable example for std/state.yev (see docs/std/state.md).
+// Build and run: yevc run examples/std/state.yev
+// Expected stdout:
+// count=42
+import "../../std/state.yev";
+
+fn main() -> Int {
+    var graph = state_new();
+    let count = state_signal(&mut graph, 1);
+    state_set(&mut graph, count, 42);
+    println("count=" + to_string(state_get(&mut graph, count)));
+    return 0;
+}

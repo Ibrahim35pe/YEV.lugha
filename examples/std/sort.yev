@@ -1,0 +1,16 @@
+// Runnable example for std/sort.yev (see docs/std/sort.md).
+// Build and run: yevc run examples/std/sort.yev
+// Expected stdout:
+// sorted=1,2,5,7,9
+// first=ali
+import "../../std/sort.yev";
+
+fn main() -> Int {
+    var xs = [5, 2, 9, 1, 7];
+    sort_ints(&mut xs);
+    println("sorted=" + to_string(xs[0]) + "," + to_string(xs[1]) + "," + to_string(xs[2]) + "," + to_string(xs[3]) + "," + to_string(xs[4]));
+    var names = ["sara", "ali", "omar"];
+    sort_strings(&mut names);
+    println("first=" + names[0]);
+    return 0;
+}

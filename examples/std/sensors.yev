@@ -1,0 +1,14 @@
+// Runnable example for std/sensors.yev (see docs/std/sensors.md).
+// Build and run: yevc run examples/std/sensors.yev
+// Expected stdout:
+// outcome=ok
+// type=accelerometer
+// permission=false
+import "../../std/sensors.yev";
+
+fn main() -> Int {
+    println("outcome=" + sens_outcome_name(SENS_OK));
+    println("type=" + sens_type_name(SENS_TYPE_ACCELEROMETER));
+    println("permission=" + to_string(sens_requires_permission(SENS_TYPE_ACCELEROMETER)));
+    return 0;
+}

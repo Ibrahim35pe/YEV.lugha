@@ -1,0 +1,16 @@
+// Runnable example for std/text.yev (see docs/std/text.md).
+// Build and run: yevc run examples/std/text.yev
+// Expected stdout:
+// trimmed=yev
+// contains=true
+// graphemes=3
+// repeat=ababab
+import "../../std/text.yev";
+
+fn main() -> Int {
+    println("trimmed=" + trim(&"  yev  "));
+    println("contains=" + to_string(contains(&"hello yev", &"yev")));
+    println("graphemes=" + to_string(grapheme_count(&"abc")));
+    println("repeat=" + repeat(&"ab", 3));
+    return 0;
+}

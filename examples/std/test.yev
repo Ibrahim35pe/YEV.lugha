@@ -1,0 +1,18 @@
+// Runnable example for std/test.yev (see docs/std/test.md).
+// Build and run: yevc run examples/std/test.yev
+// Expected stdout:
+// passed=2
+// failed=0
+import "../../std/test.yev";
+
+fn checks(ctx: &mut TestContext) -> Unit {
+    assertTrue(ctx, 1 + 1 == 2);
+    assertFalse(ctx, 1 == 2);
+}
+
+fn main() -> Int {
+    let report = suite(&"arithmetic", checks);
+    println("passed=" + to_string(report.passed));
+    println("failed=" + to_string(report.failed));
+    return 0;
+}
