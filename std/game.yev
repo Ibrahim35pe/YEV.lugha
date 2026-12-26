@@ -3327,3 +3327,152 @@ fn game_replay_decode(text: &String) -> GameReplay {
     out.ok = true;
     return out;
 }
+
+// ---- closure batch 9 (stage 4 remainder): minimal ECS.
+// Entities are integer ids; components live in typed stores
+// keyed by entity id (parallel lists, linear lookup --
+// right for the entity counts a std unit serves, and the
+// iteration order is insertion order, deterministic).
+// Despawning removes the entity from every store the
+// caller registers through game_ecs_despawn_from; the
+// world itself only tracks liveness and generations, so a
+// stale id from a recycled slot is detectable.
+struct GameEcsWorld {
+    generations: List<Int>,
+    alive: List<Bool>,
+    free_slots: List<Int>
+}
+fn game_ecs_world_new() -> GameEcsWorld {
+    return GameEcsWorld {
+        generations: [], alive: [], free_slots: []
+    };
+}
+// Entity handle packs slot and generation: slot * 1048576
+// + generation (generation wraps at 2^20, far past any
+// std-unit lifetime; a wrapped handle can alias, named).
+fn game_ecs_spawn(world: &mut GameEcsWorld) -> Int {
+    if world.free_slots.len() > 0 {
+        match world.free_slots.remove(
+            world.free_slots.len() - 1) {
+            Some(slot) => {
+                world.alive[slot] = true;
+                return slot * 1048576
+                    + world.generations[slot];
+            },
+            None => {},
+        };
+    }
+    let slot = world.generations.len();
+    world.generations.push(0);
+    world.alive.push(true);
+    return slot * 1048576;
+}
+fn game_ecs_alive(world: &GameEcsWorld, entity: Int) -> Bool {
+    if entity < 0 {
+        return false;
+    }
+    let slot = entity / 1048576;
+    let generation = entity % 1048576;
+    if slot >= world.generations.len() {
+        return false;
+    }
+    return world.alive[slot]
+        && world.generations[slot] == generation;
+}
+fn game_ecs_despawn(world: &mut GameEcsWorld,
+                    entity: Int) -> Bool {
+    if !game_ecs_alive(world, entity) {
+        return false;
+    }
+    let slot = entity / 1048576;
+    world.alive[slot] = false;
+    world.generations[slot] =
+        (world.generations[slot] + 1) % 1048576;
+    world.free_slots.push(slot);
+    return true;
+}
+fn game_ecs_count(world: &GameEcsWorld) -> Int {
+    var n = 0;
+    var i = 0;
+    while i < world.alive.len() {
+        if world.alive[i] {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+// Typed component store. `entities` and `values` are
+// parallel; set replaces in place (order kept), remove
+// swap-removes (order of the tail changes, named).
+struct GameEcsStore<T> {
+    entities: List<Int>,
+    values: List<T>
+}
+fn game_ecs_store_new<T>() -> GameEcsStore<T> {
+    return GameEcsStore { entities: [], values: [] };
+}
+fn game_ecs_store_index<T>(store: &GameEcsStore<T>,
+                           entity: Int) -> Int {
+    var i = 0;
+    while i < store.entities.len() {
+        if store.entities[i] == entity {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn game_ecs_set<T>(store: &mut GameEcsStore<T>,
+                   entity: Int, value: T) -> Unit {
+    let at = game_ecs_store_index(store, entity);
+    if at >= 0 {
+        store.values[at] = value;
+    } else {
+        store.entities.push(entity);
+        store.values.push(value);
+    }
+}
+fn game_ecs_has<T>(store: &GameEcsStore<T>,
+                   entity: Int) -> Bool {
+    return game_ecs_store_index(store, entity) >= 0;
+}
+fn game_ecs_remove<T>(store: &mut GameEcsStore<T>,
+                      entity: Int) -> Bool {
+    let at = game_ecs_store_index(store, entity);
+    if at < 0 {
+        return false;
+    }
+    let last = store.entities.len() - 1;
+    if at != last {
+        store.entities[at] = store.entities[last];
+        // Move the last value down by remove+insert so T
+        // needs no Clone bound.
+        match store.values.remove(last) {
+            Some(moved) => {
+                store.values.remove(at);
+                store.values.insert(at, moved);
+            },
+            None => {},
+        };
+        store.entities.remove(last);
+    } else {
+        store.entities.remove(last);
+        store.values.remove(last);
+    }
+    return true;
+}
+// Entities present in both stores (the join a system
+// iterates), in the first store's insertion order.
+fn game_ecs_join<A, B>(a: &GameEcsStore<A>,
+                       b: &GameEcsStore<B>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < a.entities.len() {
+        if game_ecs_has(b, a.entities[i]) {
+            out.push(a.entities[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
