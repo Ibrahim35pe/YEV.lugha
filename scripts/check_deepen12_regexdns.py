@@ -32,6 +32,21 @@ import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def _check_tmp_parent():
+    """Scratch parent for this check: disk-backed
+    target/check-tmp (gitignored) unless TMPDIR is set.
+    The default temp dir can be a small shared tmpfs
+    (512 MB /tmp here) that fills with ENOSPC under
+    parallel check batches holding many YEV binaries."""
+    if os.environ.get("TMPDIR"):
+        return None
+    parent = os.path.join(ROOT, "target", "check-tmp")
+    os.makedirs(parent, exist_ok=True)
+    return parent
+
+
 YEVC = ROOT / "target" / "debug" / "yevc"
 UCD = Path("/usr/share/unicode")
 REF = [0]
@@ -55,7 +70,7 @@ def exact(name, got, want):
 
 
 def build_and_run(source, tag):
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(dir=_check_tmp_parent()) as td:
         src = Path(td) / f"{tag}.yev"
         exe = Path(td) / tag
         src.write_text(source)
@@ -1270,7 +1285,9 @@ def main():
     seen = {}
 
     def responder():
-        server.settimeout(10)
+        # Compile of the YEV program happens after this
+        # thread starts; allow for a slow debug build.
+        server.settimeout(60)
         try:
             data, addr = server.recvfrom(4096)
             seen["query"] = data
@@ -1294,7 +1311,7 @@ def main():
     thread.start()
     out = build_and_run(mdns_network_program(port, "resolve"),
                         "mdns_resolve")
-    thread.join(timeout=10)
+    thread.join(timeout=70)
     server.close()
     refs = parse_refs(out)
     exact("mdns resolve unicast", refs.get("mdns_resolve"),

@@ -43,6 +43,21 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def _check_tmp_parent():
+    """Scratch parent for this check: disk-backed
+    target/check-tmp (gitignored) unless TMPDIR is set.
+    The default temp dir can be a small shared tmpfs
+    (512 MB /tmp here) that fills with ENOSPC under
+    parallel check batches holding many YEV binaries."""
+    if os.environ.get("TMPDIR"):
+        return None
+    parent = os.path.join(ROOT, "target", "check-tmp")
+    os.makedirs(parent, exist_ok=True)
+    return parent
+
+
 YEVC = ROOT / "target" / "debug" / "yevc"
 REF = [0]
 NOTES = []
@@ -3187,7 +3202,18 @@ def main():
         env["PATH"] = str(Path.home() / ".cargo" / "bin") \
             + ":" + env.get("PATH", "")
         run(["cargo", "build"], cwd=ROOT, env=env)
-    with tempfile.TemporaryDirectory() as td:
+    # Scratch holds ~20 retained YEV binaries (~2.3 MB each,
+    # ~46 MB total).  The default temp dir can be a small
+    # shared tmpfs (512 MB /tmp here): under parallel check
+    # batches it fills and a build dies with ENOSPC at
+    # whichever echo_client_* happens to cross the limit --
+    # that, not QUIC, was the echo_client_aes128 failure.
+    # Keep scratch under the disk-backed, gitignored
+    # target/check-tmp unless TMPDIR was chosen explicitly
+    # (see _check_tmp_parent).
+    with tempfile.TemporaryDirectory(
+            prefix="check-deepen13-quic-",
+            dir=_check_tmp_parent()) as td:
         certs = make_certs(td)
         test_units(td)
         print(f"units ok ({REF[0]} checks)")
