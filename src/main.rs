@@ -1717,6 +1717,11 @@ fn usage_text() -> String {
          \x20 yevc registry audit-head <registry-dir>\n\
          \x20 yevc registry block|unblock <registry-dir> <package>\n\
          \x20 yevc registry blocked <registry-dir>\n\
+         \x20 yevc registry account signup <https://…> <username> <email>\n\
+         \x20 yevc registry account verify|login|password-reset <https://…> <username>\n\
+         \x20 yevc registry witness-init <registry-dir>\n\
+         \x20 yevc registry checkpoint <registry-dir|https://…>\n\
+         \x20 yevc registry witness <https://…> --key <witness.yevkey> [--name <name>]\n\
          \x20 yevc add <project-dir> <name> [<requirement>]\n\
          \x20 yevc keygen <key-file>\n\
          \x20 yevc verify <package-dir>\n\
@@ -1740,6 +1745,8 @@ fn usage_text() -> String {
          \x20 consumers verify signatures automatically; YEV_REQUIRE_SIGNATURE=1\n\
          \x20 refuses unsigned packages, YEV_TRUSTED_PUBLIC_KEYS=<hex>[,...] pins signers\n\
          registry: https publish/yank need YEV_REGISTRY_TOKEN (never a flag);\n\
+         \x20 account passwords/tokens ride YEV_REGISTRY_PASSWORD /\n\
+         \x20 YEV_REGISTRY_ACCOUNT_TOKEN / YEV_REGISTRY_TOTP (never flags);\n\
          \x20 https fetch/publish verify certificates against YEV_REGISTRY_CA_FILE\n\
          \x20 or the system CA bundle (no skip-verify); YEV_ALLOW_YANKED=1 resolves\n\
          \x20 yanked versions only to reproduce an existing lockfile\n\
@@ -2355,7 +2362,7 @@ fn build_ex(
     // spawned tasks do not outlive the process or clobber its exit
     // code — matching the libc linker's return-from-main.
     let mut asm = String::from(
-        "    .text\n    .globl _start\n_start:\n    mov [rip + yev_stack_base], rsp\n    call yev_rt_ignore_sigpipe\n    mov rax, [rsp]\n    mov [rip + yev_argc], rax\n    lea rax, [rsp + 8]\n    mov [rip + yev_argv], rax\n    call main\n    mov rdi, rax\n    mov rax, 231\n    syscall\n",
+        "    .text\n    .globl _start\n_start:\n    mov [rip + yev_stack_base], rsp\n    call yev_rt_ignore_sigpipe\n    call yev_gc_init_main\n    mov rax, [rsp]\n    mov [rip + yev_argc], rax\n    lea rax, [rsp + 8]\n    mov [rip + yev_argv], rax\n    call main\n    mov rdi, rax\n    mov rax, 231\n    syscall\n",
     );
     asm.push_str(&codegen::emit_asm(module, codegen::Runtime::Syscall));
     let assembled = match assembler::assemble(&asm) {
@@ -3300,11 +3307,16 @@ fn cmd_registry_token(args: &[String]) -> ExitCode {
                 }
                 for token in &tokens {
                     println!(
-                        "{} owner={} created={} {}",
+                        "{} owner={} created={} {}{}",
                         token.id(),
                         token.owner,
                         token.created,
-                        if token.revoked { "revoked" } else { "active" }
+                        if token.revoked { "revoked" } else { "active" },
+                        if token.label.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" label={}", token.label)
+                        }
                     );
                 }
                 ExitCode::SUCCESS
@@ -3666,6 +3678,234 @@ fn cmd_registry_stage7(action: &str, args: &[String]) -> ExitCode {
                 Err(e) => fail(e),
             }
         }
+        "account" => {
+            // Self-service accounts (closure batch 9). The
+            // password and the emailed token come from the
+            // environment, never a flag (shell history).
+            let password = std::env::var("YEV_REGISTRY_PASSWORD").unwrap_or_default();
+            let account_token = std::env::var("YEV_REGISTRY_ACCOUNT_TOKEN").unwrap_or_default();
+            let totp = std::env::var("YEV_REGISTRY_TOTP").unwrap_or_default();
+            let (path, body) = match args {
+                [op, registry, username, email] if op == "signup" => {
+                    if password.is_empty() {
+                        return usage_error(
+                            "`registry account signup` needs YEV_REGISTRY_PASSWORD set",
+                        );
+                    }
+                    (
+                        (registry.clone(), "/accounts/signup".to_string()),
+                        format!(
+                            "{{\"username\":\"{}\",\"email\":\"{}\",\"password\":\"{}\"}}",
+                            tools::json_escape(username),
+                            tools::json_escape(email),
+                            tools::json_escape(&password)
+                        ),
+                    )
+                }
+                [op, registry, username] if op == "verify" => {
+                    if account_token.is_empty() {
+                        return usage_error(
+                            "`registry account verify` needs YEV_REGISTRY_ACCOUNT_TOKEN \
+                             set to the token from the verification email",
+                        );
+                    }
+                    (
+                        (registry.clone(), "/accounts/verify".to_string()),
+                        format!(
+                            "{{\"username\":\"{}\",\"token\":\"{}\"}}",
+                            tools::json_escape(username),
+                            tools::json_escape(account_token.trim())
+                        ),
+                    )
+                }
+                [op, registry, username] if op == "login" => {
+                    if password.is_empty() {
+                        return usage_error(
+                            "`registry account login` needs YEV_REGISTRY_PASSWORD set",
+                        );
+                    }
+                    (
+                        (registry.clone(), "/accounts/login".to_string()),
+                        format!(
+                            "{{\"username\":\"{}\",\"password\":\"{}\",\"totp\":\"{}\"}}",
+                            tools::json_escape(username),
+                            tools::json_escape(&password),
+                            tools::json_escape(totp.trim())
+                        ),
+                    )
+                }
+                [op, registry, username] if op == "password-reset" => (
+                    (registry.clone(), "/accounts/password-reset".to_string()),
+                    format!("{{\"username\":\"{}\"}}", tools::json_escape(username)),
+                ),
+                _ => {
+                    return usage_error(
+                        "`registry account` takes `signup <https://…> <username> <email>` | \
+                         `verify|login|password-reset <https://…> <username>` \
+                         (password in YEV_REGISTRY_PASSWORD, emailed token in \
+                         YEV_REGISTRY_ACCOUNT_TOKEN, TOTP in YEV_REGISTRY_TOTP)",
+                    )
+                }
+            };
+            let (registry, path) = path;
+            match tools::registry_post_https_public(&registry, &path, &body) {
+                Ok(out) => {
+                    println!("{out}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "witness-init" => {
+            if args.len() != 1 || args[0].starts_with("https://") {
+                return usage_error(
+                    "`registry witness-init` takes <registry-dir> (operator-local; \
+                     creates .registry/checkpoint.key)",
+                );
+            }
+            match tools::registry_witness_init(std::path::Path::new(&args[0])) {
+                Ok(public) => {
+                    println!("checkpoint signer: {public}");
+                    println!("announce this key to witnesses; checkpoints are now signed");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "checkpoint" => {
+            if args.len() != 1 {
+                return usage_error("`registry checkpoint` takes <registry-dir|https://…>");
+            }
+            let result = if args[0].starts_with("https://") || args[0].starts_with("http://") {
+                tools::registry_get_https(&args[0], "/transparency/checkpoint")
+            } else {
+                tools::registry_checkpoint_json(std::path::Path::new(&args[0]))
+                    .map(|out| out.trim().to_string())
+            };
+            match result {
+                Ok(out) => {
+                    println!("{out}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "witness" => {
+            // Independent witnessing: fetch the checkpoint,
+            // verify the registry signature when present,
+            // cosign the same canonical message with our own
+            // key, and post the cosignature back. The
+            // registry refuses a cosignature whose head/root
+            // do not match its audit log at that entry count.
+            let mut positional: Vec<&str> = Vec::new();
+            let mut key: Option<&str> = None;
+            let mut name = String::new();
+            let mut i = 0;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--key" | "--name" => {
+                        let Some(value) = args.get(i + 1) else {
+                            return usage_error(&format!("`{}` takes a value", args[i]));
+                        };
+                        if args[i] == "--key" {
+                            key = Some(value);
+                        } else {
+                            name = value.clone();
+                        }
+                        i += 2;
+                    }
+                    other if other.starts_with('-') => {
+                        return usage_error(&format!(
+                            "unknown flag `{other}` for `registry witness`"
+                        ));
+                    }
+                    other => {
+                        positional.push(other);
+                        i += 1;
+                    }
+                }
+            }
+            let (Some(registry), Some(key)) = (positional.first(), key) else {
+                return usage_error(
+                    "`registry witness` takes `<https://…> --key <witness.yevkey> [--name <name>]`",
+                );
+            };
+            let seed = match tools::load_signing_seed(std::path::Path::new(key)) {
+                Ok(seed) => seed,
+                Err(e) => return fail(e),
+            };
+            let checkpoint = match tools::registry_get_https(registry, "/transparency/checkpoint") {
+                Ok(out) => out,
+                Err(e) => return fail(e),
+            };
+            let text_field = |field: &str| -> String {
+                checkpoint
+                    .split(&format!("\"{field}\":\""))
+                    .nth(1)
+                    .and_then(|rest| rest.split('"').next())
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            let number_field = |field: &str| -> u64 {
+                checkpoint
+                    .split(&format!("\"{field}\":"))
+                    .nth(1)
+                    .and_then(|rest| {
+                        rest.chars()
+                            .take_while(|c| c.is_ascii_digit())
+                            .collect::<String>()
+                            .parse()
+                            .ok()
+                    })
+                    .unwrap_or(0)
+            };
+            let entries = number_field("entries");
+            let head = text_field("head");
+            let root = text_field("root");
+            let ts = number_field("ts");
+            if head.len() != 64 || root.len() != 64 {
+                return fail(format!("registry checkpoint is malformed: {checkpoint}"));
+            }
+            let message = tools::registry_checkpoint_message(entries, &head, &root, ts);
+            if checkpoint.contains("\"signed\":true") {
+                let signer = text_field("signer");
+                let signature = text_field("signature");
+                let verified = tools::hex_decode(&signer)
+                    .and_then(|b| b.try_into().ok())
+                    .zip(tools::hex_decode(&signature).and_then(|b| b.try_into().ok()))
+                    .is_some_and(|(public, sig)| {
+                        tools::ed25519_verify(&public, message.as_bytes(), &sig)
+                    });
+                if !verified {
+                    return fail(
+                        "registry checkpoint signature does not verify; \
+                         refusing to witness it"
+                            .to_string(),
+                    );
+                }
+                println!("registry checkpoint signature verified (signer {signer})");
+            } else {
+                eprintln!(
+                    "yevc: warning: registry checkpoint is unsigned; \
+                     cosigning the head as fetched"
+                );
+            }
+            let witness = tools::hex_encode(&tools::ed25519_public_key(&seed));
+            let body = format!(
+                "{{\"entries\":{entries},\"head\":\"{head}\",\"root\":\"{root}\",\
+                 \"ts\":{ts},\"witness\":\"{witness}\",\"name\":\"{}\",\
+                 \"signature\":\"{}\"}}",
+                tools::json_escape(&name),
+                tools::hex_encode(&tools::ed25519_sign(&seed, message.as_bytes()))
+            );
+            match tools::registry_post_https_public(registry, "/transparency/witness", &body) {
+                Ok(out) => {
+                    println!("witnessed {entries} audit entries at {registry}: {out}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
         _ => usage_error("unknown registry action (see usage)"),
     }
 }
@@ -3677,11 +3917,12 @@ fn cmd_registry(rest: &[String]) -> ExitCode {
         Some("audit") => return cmd_registry_audit(&rest[1..]),
         Some(
             action @ ("owner" | "rotate-signer" | "channel" | "advisory" | "search"
-            | "audit-head" | "block" | "unblock" | "blocked"),
+            | "audit-head" | "block" | "unblock" | "blocked" | "account"
+            | "witness-init" | "checkpoint" | "witness"),
         ) => return cmd_registry_stage7(action, &rest[1..]),
         _ => {
             return usage_error(
-                "`registry` takes `serve|token|audit|owner|rotate-signer|channel|advisory|search|audit-head|block|unblock|blocked ...` (see usage)",
+                "`registry` takes `serve|token|audit|owner|rotate-signer|channel|advisory|search|audit-head|block|unblock|blocked|account|witness-init|checkpoint|witness ...` (see usage)",
             )
         }
     }
