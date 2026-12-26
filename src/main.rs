@@ -1227,6 +1227,13 @@ fn rewrite_alias_refs(items: &mut [ast::Item], alias: &str) {
                 }
             }
             ast::Item::Class(c) => {
+                // `extends alias::Parent` -> the loader's
+                // renamed `alias$Parent` (closure11).
+                if let Some((parent, _)) = &mut c.parent {
+                    if let Some(member) = parent.strip_prefix(&format!("{alias}::")) {
+                        *parent = format!("{alias}${member}");
+                    }
+                }
                 for field in &mut c.fields {
                     ty(&mut field.ty, alias);
                     if let Some(d) = &mut field.default {
@@ -1306,6 +1313,14 @@ struct Loader {
     /// parse so contract inheritance crosses files.
     contract_seed: parser::ContractSeed,
     harvested: std::collections::HashSet<std::path::PathBuf>,
+    /// Per-file harvested seed + declaration names, so a
+    /// rich (alias/names) import of an already-harvested
+    /// file can still seed the renamed contracts.
+    harvested_seeds:
+        std::collections::HashMap<std::path::PathBuf, (parser::ContractSeed, Vec<String>)>,
+    /// Files whose seed was already merged unrenamed
+    /// (plain/re-export import semantics).
+    harvested_plain_merged: std::collections::HashSet<std::path::PathBuf>,
 }
 
 impl Loader {
@@ -1323,6 +1338,8 @@ impl Loader {
             rich_import_counter: 0,
             contract_seed: parser::ContractSeed::default(),
             harvested: std::collections::HashSet::new(),
+            harvested_seeds: std::collections::HashMap::new(),
+            harvested_plain_merged: std::collections::HashSet::new(),
         }
     }
 
@@ -1486,58 +1503,202 @@ impl Loader {
         tools::resolve_package(pkg, req.as_deref(), &extra)
     }
 
-    /// Harvest contract declarations from the plain
-    /// (non-rich, non-cfg, relative-path) imports named in
-    /// `toks`, recursively. Files without contract keywords
-    /// are traversed for their own imports but not parsed,
-    /// so a large import graph is not double-parsed whole.
-    /// Errors are ignored here: the real load reports them.
+    /// Harvest contract declarations from the imports
+    /// named in `toks`, recursively (closure11: plain,
+    /// re-export, alias and names imports, cfg-gated when
+    /// the cfg matches this build, and `pkg:` imports
+    /// resolved the same way the load resolves them).
+    /// Rich imports seed the harvest renamed exactly as
+    /// the loader renames their declarations. Files
+    /// without contract keywords are traversed for their
+    /// own imports but not parsed, so a large import
+    /// graph is not double-parsed whole. Errors are
+    /// ignored here: the real load reports them.
     fn harvest_contracts(&mut self, importer: &std::path::Path, toks: &[lexer::Token]) {
         let parent = importer
             .parent()
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let ident_at = |toks: &[lexer::Token], i: usize| -> Option<String> {
+            match toks.get(i).map(|t| &t.tok) {
+                Some(lexer::Tok::Ident(name)) => Some(name.clone()),
+                _ => None,
+            }
+        };
         let mut i = 0;
-        while i + 2 < toks.len() {
-            let is_plain_import = matches!(toks[i].tok, lexer::Tok::Import)
-                && matches!(&toks[i + 1].tok, lexer::Tok::Str(rel) if !rel.starts_with("pkg:"))
-                && matches!(toks[i + 2].tok, lexer::Tok::Semi);
-            if is_plain_import {
-                if let lexer::Tok::Str(rel) = &toks[i + 1].tok {
-                    if let Ok(canonical) = parent.join(rel).canonicalize() {
-                        self.harvest_contract_file(&canonical);
+        while i < toks.len() {
+            // `import "path" ...;` or `pub import "path" ...;`
+            let import_at = if matches!(toks[i].tok, lexer::Tok::Import) {
+                Some(i)
+            } else if ident_at(toks, i).as_deref() == Some("pub")
+                && toks
+                    .get(i + 1)
+                    .is_some_and(|t| matches!(t.tok, lexer::Tok::Import))
+            {
+                Some(i + 1)
+            } else {
+                None
+            };
+            let Some(at) = import_at else {
+                i += 1;
+                continue;
+            };
+            let Some(lexer::Tok::Str(rel)) = toks.get(at + 1).map(|t| &t.tok).cloned() else {
+                i += 1;
+                continue;
+            };
+            let mut j = at + 2;
+            let mut alias: Option<String> = None;
+            let mut names: Option<Vec<(String, Option<String>)>> = None;
+            if ident_at(toks, j).as_deref() == Some("as") {
+                alias = ident_at(toks, j + 1);
+                j += 2;
+            } else if toks
+                .get(j)
+                .is_some_and(|t| matches!(t.tok, lexer::Tok::LBrace))
+            {
+                j += 1;
+                let mut list = Vec::new();
+                loop {
+                    let Some(name) = ident_at(toks, j) else {
+                        break;
+                    };
+                    j += 1;
+                    let mut renamed = None;
+                    if ident_at(toks, j).as_deref() == Some("as") {
+                        renamed = ident_at(toks, j + 1);
+                        j += 2;
                     }
+                    list.push((name, renamed));
+                    if toks
+                        .get(j)
+                        .is_some_and(|t| matches!(t.tok, lexer::Tok::Comma))
+                    {
+                        j += 1;
+                        continue;
+                    }
+                    break;
+                }
+                if toks
+                    .get(j)
+                    .is_some_and(|t| matches!(t.tok, lexer::Tok::RBrace))
+                {
+                    j += 1;
+                }
+                names = Some(list);
+            }
+            let mut cfg: Option<String> = None;
+            if toks.get(j).is_some_and(|t| matches!(t.tok, lexer::Tok::If)) {
+                j += 1;
+                let neg = toks
+                    .get(j)
+                    .is_some_and(|t| matches!(t.tok, lexer::Tok::Bang));
+                if neg {
+                    j += 1;
+                }
+                if let Some(name) = ident_at(toks, j) {
+                    cfg = Some(if neg { format!("!{name}") } else { name });
+                    j += 1;
                 }
             }
-            i += 1;
+            i = j.max(i + 1);
+            if cfg.as_deref().is_some_and(|c| !cfg_matches(c)) {
+                continue;
+            }
+            let canonical = if let Some(pkg) = rel.strip_prefix("pkg:") {
+                match self.resolve_import(pkg, &parent) {
+                    Ok(resolved) => match resolved.entry.canonicalize() {
+                        Ok(c) => c,
+                        Err(_) => continue,
+                    },
+                    Err(_) => continue,
+                }
+            } else {
+                match parent.join(&rel).canonicalize() {
+                    Ok(c) => c,
+                    Err(_) => continue,
+                }
+            };
+            let plain = alias.is_none() && names.is_none();
+            let Some((seed, decls)) = self.harvest_contract_file(&canonical, plain) else {
+                continue;
+            };
+            if let Some(alias) = alias {
+                // Declaration names plus every contract
+                // owner (transitive ancestors included):
+                // the loader renames all of them to
+                // `alias$Name`. Contracts whose clauses
+                // mention other unmapped names are dropped
+                // rather than seeded broken.
+                let mut map: std::collections::HashMap<String, String> = decls
+                    .iter()
+                    .map(|d| (d.clone(), format!("{alias}${d}")))
+                    .collect();
+                for owner in seed.owner_names() {
+                    map.entry(owner.clone())
+                        .or_insert_with(|| format!("{alias}${owner}"));
+                }
+                self.contract_seed.merge(seed.renamed(&map, true));
+            } else if let Some(names) = names {
+                let map: std::collections::HashMap<String, String> = names
+                    .iter()
+                    .map(|(name, renamed)| {
+                        (
+                            name.clone(),
+                            renamed.clone().unwrap_or_else(|| name.clone()),
+                        )
+                    })
+                    .collect();
+                self.contract_seed.merge(seed.renamed(&map, true));
+            }
+            // Plain/re-export imports already merged their
+            // seed inside harvest_contract_file.
         }
     }
 
-    fn harvest_contract_file(&mut self, canonical: &std::path::Path) {
-        if !self.harvested.insert(canonical.to_path_buf()) {
-            return;
+    /// Pre-parse one imported file for its contract
+    /// declarations, merging them into the loader seed
+    /// (plain-import semantics) and caching the file's own
+    /// seed + declaration names for rich-import renaming.
+    fn harvest_contract_file(
+        &mut self,
+        canonical: &std::path::Path,
+        merge_plain: bool,
+    ) -> Option<(parser::ContractSeed, Vec<String>)> {
+        if let Some(cached) = self.harvested_seeds.get(canonical).cloned() {
+            if merge_plain && self.harvested_plain_merged.insert(canonical.to_path_buf()) {
+                self.contract_seed.merge(cached.0.clone());
+            }
+            return Some(cached);
         }
-        let Ok(src) = std::fs::read_to_string(canonical) else {
-            return;
-        };
-        let Ok(toks) = lexer::lex(&src) else {
-            return;
-        };
+        if !self.harvested.insert(canonical.to_path_buf()) {
+            return None;
+        }
+        let src = std::fs::read_to_string(canonical).ok()?;
+        let toks = lexer::lex(&src).ok()?;
         self.harvest_contracts(canonical, &toks);
         if !(src.contains("requires")
             || src.contains("ensures")
             || src.contains("invariant")
             || src.contains("extends"))
         {
-            return;
+            let empty = (parser::ContractSeed::default(), Vec::new());
+            self.harvested_seeds
+                .insert(canonical.to_path_buf(), empty.clone());
+            return Some(empty);
         }
         let mut file_parser = parser::Parser::new(toks);
         file_parser.set_source_name(&canonical.display().to_string());
         file_parser.seed_contracts(&self.contract_seed);
-        if file_parser.parse_program().is_ok() {
-            let seed = file_parser.contract_seed();
-            self.contract_seed.merge(seed);
+        let prog = file_parser.parse_program().ok()?;
+        let seed = file_parser.contract_seed();
+        let decls: Vec<String> = prog.items.iter().filter_map(decl_name).collect();
+        if merge_plain && self.harvested_plain_merged.insert(canonical.to_path_buf()) {
+            self.contract_seed.merge(seed.clone());
         }
+        self.harvested_seeds
+            .insert(canonical.to_path_buf(), (seed.clone(), decls.clone()));
+        Some((seed, decls))
     }
 
     /// Load one file and, recursively, its imports. `source` overrides
@@ -1581,9 +1742,27 @@ impl Loader {
                 .collect::<Vec<_>>()
         })?;
         // Contract inheritance across files: harvest the
-        // plain imports' contract declarations before parsing
+        // imports' contract declarations before parsing
         // this file, then seed the parser with them.
         self.harvest_contracts(canonical, &toks);
+        // Closure11: pre-parse this file itself (when it
+        // mentions contracts) so an ancestor declared
+        // later in the same file is in the seed for the
+        // real parse. Errors are ignored here; the real
+        // parse below reports them.
+        if src.contains("requires")
+            || src.contains("ensures")
+            || src.contains("invariant")
+            || src.contains("extends")
+        {
+            let mut pre_parser = parser::Parser::new(toks.clone());
+            pre_parser.set_source_name(display);
+            pre_parser.seed_contracts(&self.contract_seed);
+            if pre_parser.parse_program().is_ok() {
+                let own_seed = pre_parser.contract_seed();
+                self.contract_seed.merge(own_seed);
+            }
+        }
         let mut file_parser = parser::Parser::new(toks);
         file_parser.set_source_name(display);
         file_parser.seed_contracts(&self.contract_seed);
@@ -1875,7 +2054,7 @@ fn usage_text() -> String {
          \x20 yevc emit-asm-aarch64 <file.yev> [--opt]\n\
          \x20 yevc build <file.yev> -o <output> [--opt] [--opt-stats] [--mode=debug|release|profile|sanitized|reproducible] [--lto] [--pgo=<profile.json>] [--size] [--debug-info] [--strip] [--linker=cc] [--debug-map] [--contracts=<level>]\n\
          \x20 yevc disasm <executable> [--check]\n\
-         \x20 yevc build <project-dir> [--locked] [--offline] [--frozen]\n\
+         \x20 yevc build <project-dir> [--locked] [--offline] [--frozen] [--features <a,b>] [--no-default-features]\n\
          \x20 yevc new <name>\n\
          \x20 yevc init [dir] [--name <name>]\n\
          \x20 yevc run [<file.yev|project-dir>] [--contracts=<level>] [-- args...]\n\
@@ -1893,7 +2072,7 @@ fn usage_text() -> String {
          \x20 yevc fmt <file.yev> [--check | -w]\n\
          \x20 yevc lint <file.yev>\n\
          \x20 yevc doc <file.yev>\n\
-         \x20 yevc test <project-dir> [--coverage] [--filter <substr>] [--list]\n\
+         \x20 yevc test <project-dir> [--coverage] [--coverage-imports] [--coverage-json] [--filter <substr>] [--list]\n\
          \x20 yevc publish <project-dir> <registry-dir> [--sign-key <file>]\n\
          \x20 yevc publish <project-dir> https://<registry-host> --sign-key <file>\n\
          \x20 yevc yank <name> <version> <registry-dir|https://<registry-host>>\n\
@@ -2256,22 +2435,56 @@ fn cmd_build(args: &[String]) -> ExitCode {
     if std::path::Path::new(first).is_dir() {
         let mut locked = false;
         let mut offline = false;
-        for flag in &args[1..] {
-            match flag.as_str() {
+        let mut features: Vec<String> = Vec::new();
+        let mut allow_default = true;
+        let mut i = 1;
+        while i < args.len() {
+            let flag = args[i].as_str();
+            match flag {
                 "--locked" => locked = true,
                 "--offline" => offline = true,
                 "--frozen" => {
                     locked = true;
                     offline = true;
                 }
+                "--no-default-features" => allow_default = false,
+                "--features" => {
+                    let Some(value) = args.get(i + 1) else {
+                        return usage_error(
+                            "`build --features` takes a comma-separated feature list",
+                        );
+                    };
+                    for feature in value.split(',') {
+                        let feature = feature.trim();
+                        if feature.is_empty() {
+                            return usage_error(
+                                "`build --features` takes a comma-separated feature list",
+                            );
+                        }
+                        features.push(feature.to_string());
+                    }
+                    i += 1;
+                }
+                other if other.starts_with("--features=") => {
+                    for feature in other["--features=".len()..].split(',') {
+                        let feature = feature.trim();
+                        if feature.is_empty() {
+                            return usage_error(
+                                "`build --features` takes a comma-separated feature list",
+                            );
+                        }
+                        features.push(feature.to_string());
+                    }
+                }
                 other => {
                     return usage_error(&format!(
-                        "unknown flag `{other}` for `build <project-dir>`                          (supported: --locked, --offline, --frozen)"
+                        "unknown flag `{other}` for `build <project-dir>` (supported: --locked, --offline, --frozen, --features <a,b>, --no-default-features)"
                     ));
                 }
             }
+            i += 1;
         }
-        return cmd_build_project_opts(first, false, locked, offline);
+        return cmd_build_project_features(first, false, locked, offline, &features, allow_default);
     }
     // build <file.yev> -o <output> [--opt] [--opt-stats] [--linker=cc] [--debug-map] [--contracts=<level>]
     let mut output: Option<String> = None;
@@ -2872,17 +3085,29 @@ fn cmd_build_project_quiet(dir: &str, quiet: bool) -> ExitCode {
 /// silently rewritten. `--locked` also refuses a missing/stale
 /// lock and never rewrites it; `--offline` forbids network fetches.
 fn cmd_build_project_opts(dir: &str, quiet: bool, locked: bool, offline: bool) -> ExitCode {
+    cmd_build_project_features(dir, quiet, locked, offline, &[], true)
+}
+
+fn cmd_build_project_features(
+    dir: &str,
+    quiet: bool,
+    locked: bool,
+    offline: bool,
+    features: &[String],
+    allow_default: bool,
+) -> ExitCode {
     if offline {
         std::env::set_var("YEV_OFFLINE", "1");
     }
     let dirp = std::path::Path::new(dir);
-    let (ctx, resolved) = match tools::resolve_project_graph(dirp) {
-        Ok(pair) => pair,
-        Err(e) => {
-            eprintln!("yevc: {e}");
-            return ExitCode::from(1);
-        }
-    };
+    let (ctx, resolved) =
+        match tools::resolve_project_graph_with_features(dirp, features, allow_default) {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!("yevc: {e}");
+                return ExitCode::from(1);
+            }
+        };
     if let Err(e) = validate_manifest(&ctx.manifest, false) {
         eprintln!("yevc: {e}");
         return ExitCode::from(2);
@@ -4410,6 +4635,7 @@ fn build_test_binary(
     entry: &std::path::Path,
     output: &std::path::Path,
     coverage: bool,
+    coverage_imports: bool,
     exclude_fn_after_line: Option<usize>,
 ) -> Result<Option<(std::collections::HashSet<(usize, usize)>, Vec<String>)>, ExitCode> {
     let path = entry.to_string_lossy().to_string();
@@ -4434,18 +4660,28 @@ fn build_test_binary(
     let instrumented = debugger::instrument(
         &front.prog,
         debugger::Mode::Coverage,
-        true,
+        !coverage_imports,
         LINE_OFFSET,
         None,
     );
     let coverable: std::collections::HashSet<(usize, usize)> = instrumented
         .lines
         .iter()
-        .filter(|(_, fname, line)| {
-            !(fname == "main"
-                && exclude_fn_after_line
-                    .map(|limit| *line > limit)
-                    .unwrap_or(false))
+        .filter(|(file_idx, fname, line)| {
+            // With --coverage-imports, imported project
+            // files count; standard-library units (a
+            // `/std/` path segment) do not, unless the
+            // root file itself is one.
+            let std_import = *file_idx != 0
+                && front
+                    .files
+                    .get(*file_idx)
+                    .is_some_and(|path| path.contains("/std/"));
+            !std_import
+                && !(fname == "main"
+                    && exclude_fn_after_line
+                        .map(|limit| *line > limit)
+                        .unwrap_or(false))
         })
         .map(|(file_idx, _, line)| (*file_idx, *line))
         .collect();
@@ -4573,15 +4809,18 @@ fn rename_top_level_main(src: &str) -> String {
     src.to_string()
 }
 
-/// `yevc test <project-dir> [--coverage] [--filter <substr>]
-/// [--list]` (closure10 stage 7).
+/// `yevc test <project-dir> [--coverage]
+/// [--coverage-imports] [--coverage-json]
+/// [--filter <substr>] [--list]` (closure10 stage 7,
+/// closure11 coverage extensions).
 ///
 /// Two kinds of tests, discovered automatically:
 /// - program tests: `tests/**/*.yev` with a sibling `.expected`
 ///   file; the program's stdout must match it exactly
 ///   (historical behavior, unchanged).
 /// - unit tests: zero-argument `fn test_*() -> Bool` in
-///   `src/**/*.yev` or in a `tests/**/*.yev` file without a
+///   `src/**/*.yev`, `lib/**/*.yev`, or a
+///   `tests/**/*.yev` file without a
 ///   `.expected`. Each runs in its own process (the file is
 ///   built once with a generated harness `main`; a file's own
 ///   `main` is renamed out of the way). Returning `false`, or
@@ -4591,19 +4830,33 @@ fn rename_top_level_main(src: &str) -> String {
 /// `--filter <substr>` runs only tests whose `path` or
 /// `path::test_name` contains the substring. `--coverage`
 /// instruments the root file of each test binary (free
-/// functions, statement lines) and reports covered/coverable
-/// lines per file plus the uncovered line numbers; imported
-/// files, methods, generic/async functions and tail
-/// expressions are not counted.
+/// functions and methods, statement lines including match
+/// arms and closures) and reports covered/coverable lines
+/// per file plus the uncovered line numbers.
+/// `--coverage-imports` also counts imported project files
+/// (standard-library units excluded); `--coverage-json`
+/// additionally prints the report as one JSON object.
+/// Generic/async functions and tail expressions are not
+/// counted.
 fn cmd_test(args: &[String]) -> ExitCode {
     let mut dir: Option<&str> = None;
     let mut coverage = false;
+    let mut coverage_imports = false;
+    let mut coverage_json = false;
     let mut list_only = false;
     let mut filter: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--coverage" => coverage = true,
+            "--coverage-imports" => {
+                coverage = true;
+                coverage_imports = true;
+            }
+            "--coverage-json" => {
+                coverage = true;
+                coverage_json = true;
+            }
             "--list" => list_only = true,
             "--filter" => {
                 i += 1;
@@ -4637,6 +4890,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
     test_files.sort();
     let mut src_files = Vec::new();
     collect_tests(&dirp.join("src"), &mut src_files);
+    collect_tests(&dirp.join("lib"), &mut src_files);
     src_files.sort();
 
     // Classify: program tests (tests/ + .expected), unit-test
@@ -4720,7 +4974,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
             .count();
     if total_planned == 0 {
         eprintln!(
-            "yevc: no tests found under {} (tests/**/*.yev with .expected, or fn test_*() -> Bool in src/ or tests/)",
+            "yevc: no tests found under {} (tests/**/*.yev with .expected, or fn test_*() -> Bool in src/, lib/ or tests/)",
             dirp.display()
         );
         println!("0/0 tests passed");
@@ -4768,7 +5022,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
         }
         ran += 1;
         let bin = tmp_dir.join(format!("test-{idx}"));
-        let cov_info = match build_test_binary(test, &bin, coverage, None) {
+        let cov_info = match build_test_binary(test, &bin, coverage, coverage_imports, None) {
             Ok(info) => info,
             Err(_) => {
                 println!("FAIL {} (build)", test.display());
@@ -4868,7 +5122,13 @@ fn cmd_test(args: &[String]) -> ExitCode {
             continue;
         }
         let bin = tmp_dir.join(format!("unit-{idx}"));
-        let cov_info = build_test_binary(&harness_path, &bin, coverage, Some(orig_lines));
+        let cov_info = build_test_binary(
+            &harness_path,
+            &bin,
+            coverage,
+            coverage_imports,
+            Some(orig_lines),
+        );
         let _ = std::fs::remove_file(&harness_path);
         let cov_info = match cov_info {
             Ok(info) => {
@@ -4973,6 +5233,33 @@ fn cmd_test(args: &[String]) -> ExitCode {
             total_covered as f64 * 100.0 / total_coverable as f64
         };
         println!("coverage: {total_covered}/{total_coverable} lines ({pct:.1}%)");
+        if coverage_json {
+            let mut files_json: Vec<String> = Vec::new();
+            for path in &paths {
+                let coverable = &cov_coverable[*path];
+                let covered = cov_covered.get(*path).cloned().unwrap_or_default();
+                let hit = coverable.intersection(&covered).count();
+                let mut uncovered: Vec<usize> = coverable.difference(&covered).cloned().collect();
+                uncovered.sort_unstable();
+                files_json.push(format!(
+                    "\"{}\":{{\"covered\":{},\"coverable\":{},\"uncovered\":[{}]}}",
+                    tools::json_escape(path),
+                    hit,
+                    coverable.len(),
+                    uncovered
+                        .iter()
+                        .map(|l| l.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ));
+            }
+            println!(
+                "{{\"files\":{{{}}},\"total_covered\":{},\"total_coverable\":{}}}",
+                files_json.join(","),
+                total_covered,
+                total_coverable
+            );
+        }
     }
     if passed == ran && ran > 0 {
         ExitCode::SUCCESS
