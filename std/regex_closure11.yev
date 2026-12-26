@@ -19,13 +19,13 @@
 //    atoms, is refused by name (error field), never
 //    silently treated as Unicode: mixing byte and Unicode
 //    atoms in one NFA is the named remainder. Byte-mode
-//    captures are not reported by this dispatcher (the
-//    byte NFA counts groups but emits no SAVE states);
-//    std/regex_bytes.yev (rb_*) remains the byte engine
-//    with captures, in its own unit because both units
-//    define a RegexBytes struct and cannot be imported
-//    together -- that collision is pre-existing and named
-//    in docs/closure11-stage1013.md.
+//    captures are reported by regex11_captures since
+//    closure16 (the byte NFA emits SAVE states);
+//    std/regex_bytes.yev (rb_*) remains a separate byte
+//    engine in its own unit because both units define a
+//    RegexBytes struct and cannot be imported together --
+//    that collision is pre-existing and named in
+//    docs/closure11-stage1013.md.
 //
 // 2. Full case folding (CaseFolding.txt status F, the
 //    ß = SS class). regex11_full_fold folds a whole string
@@ -90,7 +90,8 @@ fn regex11_dummy_re() -> Regex {
 fn regex11_dummy_bre() -> RegexBytes {
     return RegexBytes {
         kinds: [], chars: [], out1: [], out2: [],
-        classes: [], start: 0, group_count: 0
+        classes: [], start: 0, group_count: 0,
+        group_names: []
     };
 }
 fn regex11_error(message: &String) -> Regex11 {
@@ -398,6 +399,67 @@ fn regex11_group_count(re: &Regex11) -> Int {
         return regex_bytes_group_count(&re.bre);
     }
     return regex_group_count(&re.re);
+}
+// Closure16: captures through the dispatcher, flattened
+// [s0, e0, s1, e1, ...] byte spans (group 0 whole match,
+// -1, -1 non-participating), None when no match or the
+// pattern did not compile. Byte mode routes to the byte
+// Pike VM (leftmost-longest, priority-order captures);
+// Unicode mode to regex_captures.
+fn regex11_captures(re: &Regex11, text: &String)
+        -> Option<List<Int>> {
+    if !re.ok {
+        return Option::None;
+    }
+    if re.byte_mode {
+        return regex_bytes_captures(&re.bre, text);
+    }
+    return regex_captures(&re.re, text);
+}
+
+// Closure17: named-group lookup through the dispatcher
+// (byte mode was index-only before). Unknown/empty name
+// is -1 / "" / None in both modes.
+fn regex11_group_index(re: &Regex11, name: &String)
+        -> Int {
+    if !re.ok {
+        return 0 - 1;
+    }
+    if re.byte_mode {
+        return regex_bytes_group_index(&re.bre, name);
+    }
+    return regex_group_index(&re.re, name);
+}
+fn regex11_group_name(re: &Regex11, index: Int)
+        -> String {
+    if !re.ok {
+        return "";
+    }
+    if re.byte_mode {
+        return regex_bytes_group_name(&re.bre, index);
+    }
+    return regex_group_name(&re.re, index);
+}
+fn regex11_capture_named(re: &Regex11, text: &String,
+                         name: &String)
+        -> Option<(Int, Int)> {
+    let index = regex11_group_index(re, name);
+    if index < 0 {
+        return Option::None;
+    }
+    match regex11_captures(re, text) {
+        Some(caps) => {
+            let start = caps[index * 2];
+            let end = caps[index * 2 + 1];
+            if start < 0 {
+                return Option::None;
+            }
+            return Option::Some((start, end));
+        },
+        None => {
+            return Option::None;
+        }
+    };
 }
 
 // ---------- full case folding ----------
