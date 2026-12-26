@@ -912,6 +912,10 @@ pub struct ClassMethodInfo {
     pub in_class_body: bool,
     pub span: Span,
     pub declaring: String,
+    /// Function key of this declaration (`Owner$method`, or
+    /// `Owner$method$ovN` for one of several overloads).
+    pub key: String,
+    pub has_self: bool,
 }
 
 impl ClassMethodInfo {
@@ -1055,7 +1059,18 @@ pub struct Checker {
     /// (owner, field, type, initializer). One shared cell
     /// per owner, initialized once before `main` runs.
     pub static_fields: Vec<(String, String, Type, Expr)>,
-    pub method_overload_decl_keys: HashMap<(usize, usize), String>,
+    pub method_overload_decl_keys: HashMap<(String, String, usize, usize), String>,
+    /// Fn key -> whether the declaration takes `self`
+    /// (overload candidates mix methods and associated
+    /// functions under one name; call kind filters them).
+    pub method_key_has_self: HashMap<String, bool>,
+    /// Fn key -> declaration, for every method/associated
+    /// function (overloads included). `method_decls` keeps
+    /// the first declaration per (owner, name).
+    pub method_decl_by_key: HashMap<String, FnDecl>,
+    /// Every free-function declaration by its key (plain
+    /// name or `$ovN` overload key).
+    pub fn_decl_by_key: HashMap<String, FnDecl>,
     pub lambda_captures: HashMap<(usize, usize), Vec<(String, Type, bool)>>,
     current_type_params: Vec<(String, Option<String>)>,
     pub method_decls: HashMap<(String, String), FnDecl>,
@@ -1147,6 +1162,9 @@ impl Checker {
             destructor_owners: HashSet::new(),
             static_fields: Vec::new(),
             method_overload_decl_keys: HashMap::new(),
+            method_key_has_self: HashMap::new(),
+            method_decl_by_key: HashMap::new(),
+            fn_decl_by_key: HashMap::new(),
             lambda_captures: HashMap::new(),
             current_type_params: Vec::new(),
             method_decls: HashMap::new(),
@@ -1332,6 +1350,26 @@ impl Checker {
         }
     }
 
+    /// The declaration with exactly this fn key, searching
+    /// `owner` and its ancestors (overloads may differ in
+    /// visibility, so name lookup is not enough).
+    pub fn declared_method_by_key(
+        &self,
+        owner: &str,
+        key: &str,
+    ) -> Option<(String, ClassMethodInfo)> {
+        if self.classes.contains_key(owner) {
+            for class in self.class_chain(owner) {
+                if let Some(info) = self.classes.get(&class) {
+                    if let Some(decl) = info.declared_methods.iter().find(|m| m.key == key) {
+                        return Some((class, decl.clone()));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Method-table lookup walking the class chain:
     /// (declaring owner, fn key, has self). Falls back to the
     /// generic-template base owner (`Box<Int>` -> `impl Box`)
@@ -1376,6 +1414,64 @@ impl Checker {
             }
         }
         None
+    }
+
+    /// Function key assigned to one method declaration
+    /// (`Owner$method$ovN` inside an overload set, else the
+    /// plain `Owner$method`).
+    pub fn method_decl_key(&self, owner: &str, decl: &FnDecl) -> String {
+        self.method_overload_decl_keys
+            .get(&(
+                owner.to_string(),
+                decl.name.clone(),
+                decl.span.line,
+                decl.span.col,
+            ))
+            .cloned()
+            .unwrap_or_else(|| format!("{}${}", owner, decl.name))
+    }
+
+    /// Two overloads with identical parameter types are a
+    /// duplicate, whatever the return type (E101).
+    fn check_overload_duplicate(&mut self, owner: &str, decl: &FnDecl, key: &str, sig: &FnSig) {
+        if !decl.type_params.is_empty() {
+            return;
+        }
+        let Some(keys) = self
+            .method_overloads
+            .get(&(owner.to_string(), decl.name.clone()))
+            .cloned()
+        else {
+            return;
+        };
+        let has_self = decl
+            .params
+            .first()
+            .map(|(n, _, _)| n == "self")
+            .unwrap_or(false);
+        for other in keys {
+            if other == key || self.method_key_has_self.get(&other).copied() != Some(has_self) {
+                continue;
+            }
+            if let Some(other_sig) = self.fns.get(&other) {
+                if other_sig.params == sig.params && !sig.params.iter().any(type_contains_param) {
+                    self.err(
+                        decl.span,
+                        "E101",
+                        format!(
+                            "duplicate overload of `{}::{}` with the same parameter types ({}); overloads must differ in parameter types",
+                            owner,
+                            decl.name,
+                            sig.params
+                                .iter()
+                                .map(|t| t.display())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    );
+                }
+            }
+        }
     }
 
     /// The field declared for `owner` or an ancestor:
@@ -1448,25 +1544,140 @@ impl Checker {
         }
     }
 
+    /// Signature identity of a method declaration for
+    /// override/overload purposes: receiver kind, parameter
+    /// types after `self`, async effect. The receiver's
+    /// class and the return type are excluded (an override
+    /// may return a subtype). `None` when the key is unknown.
+    pub fn method_sig_identity(&self, key: &str) -> Option<(String, Vec<Type>, bool)> {
+        let sig = self.fns.get(key)?;
+        let has_self = self.method_key_has_self.get(key).copied().unwrap_or(false);
+        if has_self {
+            let kind = match sig.params.first() {
+                Some(Type::Ref(true, _)) => "&mut Self",
+                Some(Type::Ref(false, _)) => "&Self",
+                Some(_) => "Self",
+                None => "none",
+            };
+            Some((
+                kind.to_string(),
+                sig.params.iter().skip(1).cloned().collect(),
+                sig.is_async,
+            ))
+        } else {
+            Some(("none".to_string(), sig.params.clone(), sig.is_async))
+        }
+    }
+
+    /// Every overload candidate for `method` visible through
+    /// `owner`: (declaring owner, fn key, has self), nearest
+    /// declaration first. For a class, the whole chain
+    /// contributes (an inherited overload set merges with
+    /// overloads added in a subclass); declarations with the
+    /// same signature identity as a nearer one are shadowed
+    /// (that is the override). A generic overload (plain key,
+    /// type parameters in its signature) is kept as the
+    /// fallback candidate.
+    pub fn method_candidates(&self, owner: &str, method: &str) -> Vec<(String, String, bool)> {
+        let mut owners: Vec<String> = Vec::new();
+        if self.classes.contains_key(owner) {
+            for class in self.class_chain(owner) {
+                owners.push(class.clone());
+                if let Some(tpl) = self.classes[&class].template.clone() {
+                    if tpl != class {
+                        owners.push(tpl);
+                    }
+                }
+            }
+        } else {
+            owners.push(owner.to_string());
+            let base = Self::base_owner_name(owner);
+            if base != owner {
+                owners.push(base);
+            }
+        }
+        let mut out: Vec<(String, String, bool)> = Vec::new();
+        let mut seen_identities: Vec<(String, Vec<Type>, bool)> = Vec::new();
+        for candidate_owner in owners {
+            let keys: Vec<String> = match self
+                .method_overloads
+                .get(&(candidate_owner.clone(), method.to_string()))
+            {
+                Some(keys) => keys.clone(),
+                None => match self
+                    .methods
+                    .get(&(candidate_owner.clone(), method.to_string()))
+                {
+                    Some((key, _)) => vec![key.clone()],
+                    None => Vec::new(),
+                },
+            };
+            for key in keys {
+                if out.iter().any(|(_, k, _)| *k == key) {
+                    continue;
+                }
+                let has_self = self
+                    .method_key_has_self
+                    .get(&key)
+                    .copied()
+                    .unwrap_or_else(|| {
+                        self.methods
+                            .get(&(candidate_owner.clone(), method.to_string()))
+                            .map(|(_, h)| *h)
+                            .unwrap_or(false)
+                    });
+                // Generic overloads keep the plain key and a
+                // parameterised signature; they never shadow
+                // or get shadowed by a concrete signature.
+                let is_generic = self.generic_fns.contains_key(&key);
+                if !is_generic {
+                    if let Some(identity) = self.method_sig_identity(&key) {
+                        if seen_identities.contains(&identity) {
+                            continue;
+                        }
+                        seen_identities.push(identity);
+                    }
+                }
+                out.push((candidate_owner.clone(), key, has_self));
+            }
+        }
+        out
+    }
+
     /// Dynamic-dispatch targets for a virtual call through
-    /// static class `static_owner`: for every concrete class in
-    /// its subtree, the nearest concrete implementation of
-    /// `method` at or above it. Returns (class id, declaring
-    /// owner) pairs grouped by declaring owner. A private
-    /// declaration is not a virtual slot (a same-named derived
-    /// method is a separate method), and a `final` slot root
-    /// has exactly one target, so callers can call directly.
-    pub fn dispatch_targets(&self, static_owner: &str, method: &str) -> Vec<(Vec<i64>, String)> {
-        let mut groups: Vec<(Vec<i64>, String)> = Vec::new();
+    /// static class `static_owner` to the overload identified
+    /// by `chosen_key`: for every concrete class in its
+    /// subtree, the nearest concrete implementation with the
+    /// same signature identity. Returns (class ids, target
+    /// fn key, declaring owner) grouped by target key. A
+    /// private declaration is not a virtual slot, and a
+    /// `final` slot has exactly one target.
+    pub fn dispatch_targets_key(
+        &self,
+        static_owner: &str,
+        method: &str,
+        chosen_key: &str,
+    ) -> Vec<(Vec<i64>, String, String)> {
+        let mut groups: Vec<(Vec<i64>, String, String)> = Vec::new();
         if !self.classes.contains_key(static_owner) || !self.classes[static_owner].in_hierarchy {
             return groups;
         }
-        // A private slot is not virtual: a same-named method in
-        // a subclass is a separate method and must never capture
-        // calls through the declaring class.
-        if let Some((_, slot)) = self.lookup_declared_method(static_owner, method) {
-            if slot.vis == Visibility::Private {
-                return groups;
+        let Some(identity) = self.method_sig_identity(chosen_key) else {
+            return groups;
+        };
+        // A private slot is not virtual: a same-named method
+        // in a subclass is a separate method and must never
+        // capture calls through the declaring class.
+        for class in self.class_chain(static_owner) {
+            if let Some(info) = self.classes.get(&class) {
+                for decl in &info.declared_methods {
+                    if decl.name == method
+                        && self.method_sig_identity(&decl.key).as_ref() == Some(&identity)
+                        && decl.vis == Visibility::Private
+                    {
+                        return groups;
+                    }
+                }
             }
         }
         for class in self.class_subtree(static_owner) {
@@ -1474,43 +1685,65 @@ impl Checker {
             if info.is_abstract || info.is_sealed {
                 continue;
             }
-            // The template-checking parameter instance never
-            // exists at runtime.
             if info.type_args.iter().any(type_contains_param) {
                 continue;
             }
-            // Nearest concrete, non-private declaration at or
-            // above `class`, not crossing above the slot root:
-            // walk from `class` up to the root of the hierarchy;
-            // the first declaration found wins, but a private
-            // declaration in a subclass is a different method
-            // and must not capture the slot, so skip private
-            // declarations below the declaring chain of the
-            // static owner... in practice private overrides are
-            // rejected/narrowing is rejected, so a private
-            // declaration here can only be an unrelated new
-            // method in a subclass whose ancestor slot is
-            // private too; skipping it is the correct rule.
-            let mut target: Option<String> = None;
+            let mut target: Option<(String, String)> = None;
             for anc in self.class_chain(&class) {
-                if let Some(decl) = self.declared_method(&anc, method) {
+                let Some(anc_info) = self.classes.get(&anc) else {
+                    continue;
+                };
+                let mut matched = false;
+                for decl in &anc_info.declared_methods {
+                    if decl.name != method
+                        || self.method_sig_identity(&decl.key).as_ref() != Some(&identity)
+                    {
+                        continue;
+                    }
                     if decl.vis == Visibility::Private && anc != static_owner {
                         continue;
                     }
+                    matched = true;
                     if !decl.is_abstract {
-                        target = Some(anc);
+                        target = Some((decl.key.clone(), anc.clone()));
                     }
                     break;
                 }
+                if matched {
+                    break;
+                }
             }
-            if let Some(declaring) = target {
-                match groups.iter_mut().find(|(_, d)| *d == declaring) {
-                    Some((ids, _)) => ids.push(info.id),
-                    None => groups.push((vec![info.id], declaring)),
+            if let Some((key, declaring)) = target {
+                match groups.iter_mut().find(|(_, k, _)| *k == key) {
+                    Some((ids, _, _)) => ids.push(info.id),
+                    None => groups.push((vec![info.id], key, declaring)),
                 }
             }
         }
         groups
+    }
+
+    /// Whether a call to the `chosen_key` overload through
+    /// `static_owner` needs runtime dispatch.
+    pub fn needs_dispatch_key(&self, static_owner: &str, method: &str, chosen_key: &str) -> bool {
+        self.dispatch_targets_key(static_owner, method, chosen_key)
+            .len()
+            > 1
+    }
+
+    /// Dynamic-dispatch targets for a virtual call through
+    /// static class `static_owner`: for every concrete class in
+    /// its subtree, the nearest concrete implementation of
+    /// `method` at or above it. Returns (class id, declaring
+    /// owner) pairs grouped by declaring owner.
+    pub fn dispatch_targets(&self, static_owner: &str, method: &str) -> Vec<(Vec<i64>, String)> {
+        let Some((_, key, _)) = self.lookup_method(static_owner, method) else {
+            return Vec::new();
+        };
+        self.dispatch_targets_key(static_owner, method, &key)
+            .into_iter()
+            .map(|(ids, _, declaring)| (ids, declaring))
+            .collect()
     }
 
     /// Whether calls to `method` through `static_owner` need
@@ -3564,48 +3797,77 @@ impl Checker {
                     }
                 }
             }
+            for item in &prog.items {
+                if let Item::Fn(f) = item {
+                    let key = self
+                        .overload_decl_keys
+                        .get(&(f.span.line, f.span.col))
+                        .cloned()
+                        .unwrap_or_else(|| f.name.clone());
+                    self.fn_decl_by_key.insert(key, f.clone());
+                }
+            }
         }
         // Overloaded inherent methods share one name per
         // owner; assign each declaration its mangled key up
         // front, exactly like overloaded free functions.
-        // Trait impls are excluded: a trait method has one
-        // signature, so a second declaration there stays a
-        // duplicate error.
+        // Class-body methods (extended classes included) and
+        // inherent `impl` methods form one overload set per
+        // owner. Trait impls are excluded: a trait method has
+        // one signature, so a second declaration there stays
+        // a duplicate error. Synthetic `$...` helpers and
+        // properties are never overloaded.
         {
-            let mut counts: HashMap<(String, String), usize> = HashMap::new();
+            // (owner, declaration) for every inherent method.
+            let mut decls: Vec<(String, &FnDecl)> = Vec::new();
             for item in &prog.items {
-                if let Item::Impl(im) = item {
-                    if im.trait_name.is_none() {
+                match item {
+                    Item::Impl(im) if im.trait_name.is_none() => {
                         for m in &im.methods {
                             if !m.name.starts_with('$') {
-                                *counts
-                                    .entry((im.type_name.clone(), m.name.clone()))
-                                    .or_default() += 1;
+                                decls.push((im.type_name.clone(), m));
                             }
                         }
                     }
+                    Item::Class(c) => {
+                        for m in &c.methods {
+                            if !m.decl.name.starts_with('$') {
+                                decls.push((c.name.clone(), &m.decl));
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
+            let mut counts: HashMap<(String, String), usize> = HashMap::new();
+            for (owner, m) in &decls {
+                *counts.entry((owner.clone(), m.name.clone())).or_default() += 1;
+            }
             let mut indices: HashMap<(String, String), usize> = HashMap::new();
-            for item in &prog.items {
-                if let Item::Impl(im) = item {
-                    if im.trait_name.is_none() {
-                        for m in &im.methods {
-                            let pair = (im.type_name.clone(), m.name.clone());
-                            if counts.get(&pair).copied().unwrap_or(0) > 1 {
-                                let idx = indices.entry(pair.clone()).or_default();
-                                *idx += 1;
-                                let key = if m.type_params.is_empty() {
-                                    format!("{}${}$ov{}", im.type_name, m.name, idx)
-                                } else {
-                                    format!("{}${}", im.type_name, m.name)
-                                };
-                                self.method_overload_decl_keys
-                                    .insert((m.span.line, m.span.col), key.clone());
-                                self.method_overloads.entry(pair).or_default().push(key);
-                            }
-                        }
-                    }
+            for (owner, m) in &decls {
+                let has_self = m
+                    .params
+                    .first()
+                    .map(|(n, _, _)| n == "self")
+                    .unwrap_or(false);
+                let pair = (owner.clone(), m.name.clone());
+                if counts.get(&pair).copied().unwrap_or(0) > 1 {
+                    let idx = indices.entry(pair.clone()).or_default();
+                    *idx += 1;
+                    let key = if m.type_params.is_empty() {
+                        format!("{}${}$ov{}", owner, m.name, idx)
+                    } else {
+                        format!("{}${}", owner, m.name)
+                    };
+                    self.method_overload_decl_keys.insert(
+                        (owner.clone(), m.name.clone(), m.span.line, m.span.col),
+                        key.clone(),
+                    );
+                    self.method_key_has_self.insert(key.clone(), has_self);
+                    self.method_overloads.entry(pair).or_default().push(key);
+                } else {
+                    self.method_key_has_self
+                        .insert(format!("{}${}", owner, m.name), has_self);
                 }
             }
         }
@@ -4031,11 +4293,7 @@ impl Checker {
                         self.current_impl = Some(im.type_name.clone());
                         self.current_type_params = self.impl_type_params_for(im);
                         self.current_type_params.extend(m.type_params.clone());
-                        let key = self
-                            .method_overload_decl_keys
-                            .get(&(m.span.line, m.span.col))
-                            .cloned()
-                            .unwrap_or_else(|| format!("{}${}", im.type_name, m.name));
+                        let key = self.method_decl_key(&im.type_name, m);
                         self.check_fn_as(m, &key);
                         self.current_type_params = Vec::new();
                         self.current_impl = None;
@@ -4092,7 +4350,8 @@ impl Checker {
                                 .chain(m.decl.type_params.clone())
                                 .collect(),
                         );
-                        self.check_fn_as(&m.decl, &format!("{}${}", c.name, m.decl.name));
+                        let key = self.method_decl_key(&c.name, &m.decl);
+                        self.check_fn_as(&m.decl, &key);
                         self.current_type_params = saved;
                         self.current_impl = None;
                     }
@@ -4141,6 +4400,7 @@ impl Checker {
                         for m in &im.methods {
                             if m.is_pure {
                                 pure_keys.insert(format!("{}${}", im.type_name, m.name));
+                                pure_keys.insert(self.method_decl_key(&im.type_name, m));
                             }
                         }
                     }
@@ -4148,6 +4408,7 @@ impl Checker {
                         for m in &c.methods {
                             if m.decl.is_pure {
                                 pure_keys.insert(format!("{}${}", c.name, m.decl.name));
+                                pure_keys.insert(self.method_decl_key(&c.name, &m.decl));
                             }
                         }
                     }
@@ -4714,6 +4975,12 @@ impl Checker {
             if decl.is_async {
                 self.check_async_params(decl.span, &format!("fn {}", decl.name), &params);
             }
+            let key = self.method_decl_key(&c.name, decl);
+            let has_self = decl
+                .params
+                .first()
+                .map(|(n, _, _)| n == "self")
+                .unwrap_or(false);
             declared.push(ClassMethodInfo {
                 name: decl.name.clone(),
                 vis: m.vis,
@@ -4724,14 +4991,33 @@ impl Checker {
                 in_class_body: true,
                 span: decl.span,
                 declaring: c.name.clone(),
+                key: key.clone(),
+                has_self,
             });
-            let key = format!("{}${}", c.name, decl.name);
-            let has_self = decl
-                .params
-                .first()
-                .map(|(n, _, _)| n == "self")
-                .unwrap_or(false);
-            if self
+            let sig = FnSig {
+                params,
+                ret,
+                is_async: decl.is_async,
+            };
+            self.check_overload_duplicate(&c.name, decl, &key, &sig);
+            let overloaded = self
+                .method_overloads
+                .contains_key(&(c.name.clone(), decl.name.clone()));
+            if overloaded {
+                // The plain (owner, method) entry points at
+                // the first overload; call resolution picks
+                // among all of them by argument types.
+                self.methods
+                    .entry((c.name.clone(), decl.name.clone()))
+                    .or_insert((key.clone(), has_self));
+                if !m.is_abstract {
+                    self.method_decls
+                        .entry((c.name.clone(), decl.name.clone()))
+                        .or_insert_with(|| decl.clone());
+                    self.method_decl_by_key.insert(key.clone(), decl.clone());
+                }
+                self.fns.insert(key, sig);
+            } else if self
                 .methods
                 .insert((c.name.clone(), decl.name.clone()), (key.clone(), has_self))
                 .is_some()
@@ -4745,15 +5031,9 @@ impl Checker {
                 if !m.is_abstract {
                     self.method_decls
                         .insert((c.name.clone(), decl.name.clone()), decl.clone());
+                    self.method_decl_by_key.insert(key.clone(), decl.clone());
                 }
-                self.fns.insert(
-                    key,
-                    FnSig {
-                        params,
-                        ret,
-                        is_async: decl.is_async,
-                    },
-                );
+                self.fns.insert(key, sig);
             }
         }
         if let Some(info) = self.classes.get_mut(&c.name) {
@@ -4980,6 +5260,33 @@ impl Checker {
         let ret = subst_type(&self.resolve_type(&decl.ret), subst);
         self.current_type_params = saved_params;
         self.current_impl = saved_impl;
+        // The instance key keeps the template declaration's
+        // overload suffix (`Box$Int$pick$ov2`), so overload
+        // sets and override identity survive instantiation.
+        let template_key = self.method_decl_key(template, decl);
+        let suffix = template_key
+            .strip_prefix(&format!("{}${}", template, decl.name))
+            .unwrap_or("")
+            .to_string();
+        let key = format!("{encoded}${}{suffix}", decl.name);
+        let has_self = decl
+            .params
+            .first()
+            .map(|(n, _, _)| n == "self")
+            .unwrap_or(false);
+        self.method_key_has_self.insert(key.clone(), has_self);
+        if self
+            .method_overloads
+            .contains_key(&(template.to_string(), decl.name.clone()))
+        {
+            let keys = self
+                .method_overloads
+                .entry((encoded.to_string(), decl.name.clone()))
+                .or_default();
+            if !keys.contains(&key) {
+                keys.push(key.clone());
+            }
+        }
         if let Some(info) = self.classes.get_mut(encoded) {
             if !info
                 .declared_methods
@@ -4996,15 +5303,11 @@ impl Checker {
                     in_class_body,
                     span: decl.span,
                     declaring: encoded.to_string(),
+                    key: key.clone(),
+                    has_self,
                 });
             }
         }
-        let key = format!("{encoded}${}", decl.name);
-        let has_self = decl
-            .params
-            .first()
-            .map(|(n, _, _)| n == "self")
-            .unwrap_or(false);
         self.methods
             .entry((encoded.to_string(), decl.name.clone()))
             .or_insert((key.clone(), has_self));
@@ -5016,6 +5319,9 @@ impl Checker {
         if !is_abstract {
             self.method_decls
                 .entry((encoded.to_string(), decl.name.clone()))
+                .or_insert_with(|| decl.clone());
+            self.method_decl_by_key
+                .entry(key.clone())
                 .or_insert_with(|| decl.clone());
         }
     }
@@ -5297,16 +5603,14 @@ impl Checker {
             if !satisfied && (info.is_abstract || info.is_sealed) {
                 let tdecl = self.traits[&trait_name].clone();
                 satisfied = tdecl.methods.iter().all(|req| {
-                    let Some((declaring, decl)) = self.lookup_declared_method(name, &req.name)
-                    else {
+                    let Some((_, decl)) = self.lookup_declared_method(name, &req.name) else {
                         return false;
                     };
                     if !decl.is_abstract {
                         return false;
                     }
                     let want = self.trait_method_sig(&tdecl, req);
-                    let Some(got) = self.fns.get(&format!("{declaring}${}", req.name)).cloned()
-                    else {
+                    let Some(got) = self.fns.get(&decl.key).cloned() else {
                         return false;
                     };
                     let kind = |sig: &FnSig| match sig.params.first() {
@@ -5336,19 +5640,33 @@ impl Checker {
         for m in &info.declared_methods {
             self.check_class_method_rules(name, m, class_abstract);
         }
-        // Abstract obligations of concrete classes.
+        // Abstract obligations of concrete classes, per
+        // overload signature: implementing one overload does
+        // not discharge another.
         if !class_abstract {
-            let mut abstract_names: Vec<(String, String)> = Vec::new();
+            let mut abstract_sigs: Vec<(String, String, Option<(String, Vec<Type>, bool)>)> =
+                Vec::new();
             for class in self.class_chain(name) {
                 for m in &self.classes[&class].declared_methods {
-                    if m.is_abstract && !abstract_names.iter().any(|(n, _)| n == &m.name) {
-                        abstract_names.push((m.name.clone(), class.clone()));
+                    if m.is_abstract {
+                        let identity = self.method_sig_identity(&m.key);
+                        if !abstract_sigs
+                            .iter()
+                            .any(|(n, _, i)| n == &m.name && *i == identity)
+                        {
+                            abstract_sigs.push((m.name.clone(), class.clone(), identity));
+                        }
                     }
                 }
             }
-            for (mname, declaring) in abstract_names {
-                let nearest = self.lookup_declared_method(name, &mname);
-                let implemented = matches!(&nearest, Some((_, d)) if !d.is_abstract);
+            for (mname, declaring, identity) in abstract_sigs {
+                let implemented = self.class_chain(name).iter().any(|class| {
+                    self.classes[class].declared_methods.iter().any(|d| {
+                        d.name == mname
+                            && !d.is_abstract
+                            && self.method_sig_identity(&d.key) == identity
+                    })
+                });
                 if !implemented {
                     let display = mname
                         .strip_prefix("$get$")
@@ -5426,6 +5744,7 @@ impl Checker {
                 is_async: false,
             },
         );
+        self.method_key_has_self.insert(key.clone(), true);
         self.methods.insert(
             (owner.clone(), "$deep_clone".to_string()),
             (key.clone(), true),
@@ -5766,6 +6085,7 @@ impl Checker {
             .first()
             .map(|(n, _, _)| n == "self")
             .unwrap_or(false);
+        self.method_key_has_self.insert(key.clone(), has_self);
         self.methods
             .entry((owner.to_string(), decl.name.clone()))
             .or_insert((key.clone(), has_self));
@@ -5780,6 +6100,7 @@ impl Checker {
         if let Some(tpl) = template {
             if tpl != owner {
                 let tkey = format!("{tpl}${}", decl.name);
+                self.method_key_has_self.insert(tkey.clone(), has_self);
                 self.methods
                     .entry((tpl.to_string(), decl.name.clone()))
                     .or_insert((tkey.clone(), has_self));
@@ -6618,6 +6939,14 @@ impl Checker {
                     .class_ancestors(name)
                     .iter()
                     .any(|a| self.declared_method(a, &decl.name).is_some());
+                let decl_key = format!("{name}${}", decl.name);
+                let decl_has_self = decl
+                    .params
+                    .first()
+                    .map(|(n, _, _)| n == "self")
+                    .unwrap_or(false);
+                self.method_key_has_self
+                    .insert(decl_key.clone(), decl_has_self);
                 if let Some(info) = self.classes.get_mut(name) {
                     info.declared_methods.push(ClassMethodInfo {
                         name: decl.name.clone(),
@@ -6629,6 +6958,8 @@ impl Checker {
                         in_class_body: false,
                         span,
                         declaring: name.to_string(),
+                        key: decl_key,
+                        has_self: decl_has_self,
                     });
                 }
                 let saved_impl = self.current_impl.replace(name.to_string());
@@ -6668,12 +6999,16 @@ impl Checker {
                 self.method_decls
                     .entry((name.to_string(), decl.name.clone()))
                     .or_insert_with(|| decl.clone());
+                self.method_decl_by_key
+                    .entry(key.clone())
+                    .or_insert_with(|| decl.clone());
                 // Template alias so `Pair::default()` /
                 // `Pair::data_decode(...)` resolve and infer
                 // the instance like a written associated fn.
                 if let Some(tpl) = &info.template {
                     if info.type_args.iter().any(type_contains_param) {
                         let tkey = format!("{tpl}${}", decl.name);
+                        self.method_key_has_self.insert(tkey.clone(), has_self);
                         self.methods
                             .entry((tpl.clone(), decl.name.clone()))
                             .or_insert((tkey.clone(), has_self));
@@ -7199,6 +7534,10 @@ impl Checker {
                         continue;
                     }
                     let key = format!("{}${}", im.type_name, m.name);
+                    // Instance owners keep the overload
+                    // suffix under the encoded name.
+                    let template_key = self.method_decl_key(&im.type_name, m);
+                    let suffix = template_key.strip_prefix(&key).unwrap_or("").to_string();
                     let info = ClassMethodInfo {
                         name: m.name.clone(),
                         vis: self
@@ -7213,6 +7552,12 @@ impl Checker {
                         in_class_body: false,
                         span: m.span,
                         declaring: owner.clone(),
+                        key: format!("{}${}{suffix}", owner, m.name),
+                        has_self: m
+                            .params
+                            .first()
+                            .map(|(n, _, _)| n == "self")
+                            .unwrap_or(false),
                     };
                     let class = self.classes.get_mut(&owner).unwrap();
                     if !class
@@ -7332,18 +7677,62 @@ impl Checker {
     /// Rules for one declared method/property of class `name`.
     fn check_class_method_rules(&mut self, name: &str, m: &ClassMethodInfo, class_abstract: bool) {
         let display = m.display_name().to_string();
-        let sig = self.fns.get(&format!("{name}${}", m.name)).cloned();
-        let has_self = self
-            .methods
-            .get(&(name.to_string(), m.name.clone()))
-            .map(|(_, h)| *h)
-            .unwrap_or(false);
-        // Nearest ancestor declaration of the same name.
-        let ancestor: Option<(String, ClassMethodInfo)> = self
+        let sig = self.fns.get(&m.key).cloned();
+        let has_self = m.has_self;
+        // Ancestor declarations of the same name, nearest
+        // first. With overloading, the override target is
+        // the nearest ancestor declaration with the same
+        // signature identity; a different signature is a new
+        // overload added to the inherited set, not an
+        // override. Synthesized `@derive` methods (`clone`
+        // returning the subclass, `eq` taking `&Subclass`)
+        // count as overrides of the ancestor's synthesized
+        // method of the same name despite the shifted types.
+        let ancestors: Vec<(String, ClassMethodInfo)> = self
             .class_ancestors(name)
             .into_iter()
-            .find_map(|anc| self.declared_method(&anc, &m.name).map(|info| (anc, info)));
-        let ancestor = ancestor.filter(|(_, info)| info.vis != Visibility::Private);
+            .flat_map(|anc| {
+                self.classes
+                    .get(&anc)
+                    .map(|info| {
+                        info.declared_methods
+                            .iter()
+                            .filter(|d| d.name == m.name && d.vis != Visibility::Private)
+                            .map(|d| (anc.clone(), d.clone()))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            })
+            .collect();
+        let synthesized_self = self
+            .synthesized_methods
+            .iter()
+            .any(|(o, d)| o == name && d.name == m.name);
+        let identity = self.method_sig_identity(&m.key);
+        let ancestor: Option<(String, ClassMethodInfo)> = ancestors
+            .iter()
+            .find(|(_, info)| {
+                info.has_self == has_self
+                    && identity.is_some()
+                    && self.method_sig_identity(&info.key).as_ref() == identity.as_ref()
+            })
+            .cloned()
+            .or_else(|| {
+                if synthesized_self {
+                    ancestors
+                        .iter()
+                        .find(|(anc, info)| {
+                            info.has_self == has_self
+                                && self
+                                    .synthesized_methods
+                                    .iter()
+                                    .any(|(o, d)| o == anc && d.name == m.name)
+                        })
+                        .cloned()
+                } else {
+                    None
+                }
+            });
         if m.is_abstract {
             if !class_abstract {
                 self.err(
@@ -7400,14 +7789,39 @@ impl Checker {
         match ancestor {
             None => {
                 if m.is_override && !m.from_trait {
-                    self.err(
-                        m.span,
-                        "E102",
-                        format!(
-                            "`override` {} `{display}` in class `{name}` overrides nothing: no ancestor of `{name}` declares `{display}`",
-                            if m.is_property() { "property" } else { "method" }
-                        ),
-                    );
+                    if ancestors.iter().any(|(_, info)| info.has_self == has_self) {
+                        let sig_text = sig
+                            .as_ref()
+                            .map(|s| {
+                                format!(
+                                    "fn {display}({}) -> {}",
+                                    s.params
+                                        .iter()
+                                        .map(|t| t.display())
+                                        .collect::<Vec<_>>()
+                                        .join(", "),
+                                    s.ret.display()
+                                )
+                            })
+                            .unwrap_or_else(|| display.clone());
+                        self.err(
+                            m.span,
+                            "E102",
+                            format!(
+                                "`override` {} `{display}` in class `{name}` does not match any ancestor overload of `{display}`: `{sig_text}` is a new overload, so remove `override` (or match an ancestor signature exactly)",
+                                if m.is_property() { "property" } else { "method" }
+                            ),
+                        );
+                    } else {
+                        self.err(
+                            m.span,
+                            "E102",
+                            format!(
+                                "`override` {} `{display}` in class `{name}` overrides nothing: no ancestor of `{name}` declares `{display}`",
+                                if m.is_property() { "property" } else { "method" }
+                            ),
+                        );
+                    }
                 }
             }
             Some((anc, anc_info)) => {
@@ -7415,11 +7829,7 @@ impl Checker {
                 // constructors like `new`) are inherited and
                 // freely shadowed by a subclass; only an explicit
                 // `override` on one is an error.
-                let anc_has_self = self
-                    .methods
-                    .get(&(anc.clone(), m.name.clone()))
-                    .map(|(_, h)| *h)
-                    .unwrap_or(false);
+                let anc_has_self = anc_info.has_self;
                 if !has_self || !anc_has_self {
                     // Synthesized `@derive` associated functions
                     // (`default`, `data_decode`) shadow the
@@ -7480,7 +7890,7 @@ impl Checker {
                 // parameter types after `self`, same return type,
                 // same async effect. The receiver's class itself
                 // differs by design (`&Animal` vs `&Dog`).
-                let anc_sig = self.fns.get(&format!("{anc}${}", m.name)).cloned();
+                let anc_sig = self.fns.get(&anc_info.key).cloned();
                 if let (Some(sig), Some(anc_sig)) = (&sig, &anc_sig) {
                     let receiver_kind = |s: &FnSig, owner: &str| -> &'static str {
                         match s.params.first() {
@@ -7823,11 +8233,7 @@ impl Checker {
             if m.is_async {
                 self.check_async_params(m.span, &format!("fn {}", m.name), &params);
             }
-            let decl_key = self
-                .method_overload_decl_keys
-                .get(&(m.span.line, m.span.col))
-                .cloned()
-                .unwrap_or_else(|| format!("{}${}", im.type_name, m.name));
+            let decl_key = self.method_decl_key(&im.type_name, m);
             sigs.insert(
                 decl_key,
                 FnSig {
@@ -7935,62 +8341,47 @@ impl Checker {
         }
 
         for m in &im.methods {
-            let key = self
-                .method_overload_decl_keys
-                .get(&(m.span.line, m.span.col))
-                .cloned()
-                .unwrap_or_else(|| format!("{}${}", im.type_name, m.name));
-            let overloaded = self
-                .method_overloads
-                .contains_key(&(im.type_name.clone(), m.name.clone()));
+            let key = self.method_decl_key(&im.type_name, m);
+            let overloaded = im.trait_name.is_none()
+                && self
+                    .method_overloads
+                    .contains_key(&(im.type_name.clone(), m.name.clone()));
             let has_self = m
                 .params
                 .first()
                 .map(|(n, _, _)| n == "self")
                 .unwrap_or(false);
-            // Two overloads with identical parameter types
-            // are a duplicate, whatever the return type.
-            if overloaded && m.type_params.is_empty() {
-                if let Some(sig) = sigs.get(&key) {
-                    for other in
-                        self.method_overloads[&(im.type_name.clone(), m.name.clone())].clone()
-                    {
-                        if other == key {
-                            continue;
-                        }
-                        if let Some(other_sig) = self.fns.get(&other) {
-                            if other_sig.params == sig.params
-                                && !sig.params.iter().any(type_contains_param)
-                            {
-                                self.err(
-                                    m.span,
-                                    "E101",
-                                    format!(
-                                        "duplicate overload of `{}::{}` with the same parameter types ({}); overloads must differ in parameter types",
-                                        im.type_name,
-                                        m.name,
-                                        sig.params
-                                            .iter()
-                                            .map(|t| t.display())
-                                            .collect::<Vec<_>>()
-                                            .join(", ")
-                                    ),
-                                );
-                            }
-                        }
-                    }
-                }
+            if let Some(sig) = sigs.get(&key).cloned() {
+                self.check_overload_duplicate(&im.type_name, m, &key, &sig);
             }
             if overloaded {
                 // The plain (owner, method) entry points at
                 // the first overload; call resolution picks
-                // among all of them by argument types.
+                // among all of them by argument types. An
+                // entry outside the overload set (a trait
+                // impl of the same name) stays a duplicate.
+                if let Some((existing, _)) = self
+                    .methods
+                    .get(&(im.type_name.clone(), m.name.clone()))
+                    .cloned()
+                {
+                    if !self.method_overloads[&(im.type_name.clone(), m.name.clone())]
+                        .contains(&existing)
+                    {
+                        self.err(
+                            m.span,
+                            "E101",
+                            format!("duplicate method `{}::{}`", im.type_name, m.name),
+                        );
+                    }
+                }
                 self.methods
                     .entry((im.type_name.clone(), m.name.clone()))
                     .or_insert((key.clone(), has_self));
                 self.method_decls
                     .entry((im.type_name.clone(), m.name.clone()))
                     .or_insert_with(|| m.clone());
+                self.method_decl_by_key.insert(key.clone(), m.clone());
                 if let Some(sig) = sigs.remove(&key) {
                     self.fns.insert(key, sig);
                 }
@@ -8019,6 +8410,7 @@ impl Checker {
             } else {
                 self.method_decls
                     .insert((im.type_name.clone(), m.name.clone()), m.clone());
+                self.method_decl_by_key.insert(key.clone(), m.clone());
                 if let Some(sig) = sigs.remove(&key) {
                     self.fns.insert(key, sig);
                 }
@@ -10993,7 +11385,7 @@ impl Checker {
             ExprKind::Qualified(parts) => {
                 self.check_qualified(e.span, parts, &[], expected, discarded)
             }
-            ExprKind::Unary(op, inner) => self.check_unary(e.span, *op, inner),
+            ExprKind::Unary(op, inner) => self.check_unary(e.span, *op, inner, expected),
             ExprKind::Binary(op, lhs, rhs) => self.check_binary(e.span, *op, lhs, rhs),
             ExprKind::Call(callee, args) => {
                 self.check_call(e.span, callee, args, expected, discarded)
@@ -11671,7 +12063,7 @@ impl Checker {
         Type::Error
     }
 
-    fn check_unary(&mut self, span: Span, op: UnOp, inner: &Expr) -> Type {
+    fn check_unary(&mut self, span: Span, op: UnOp, inner: &Expr, expected: Option<&Type>) -> Type {
         let op_method = match op {
             UnOp::Neg => Some("neg"),
             UnOp::Not => Some("not"),
@@ -11758,7 +12150,22 @@ impl Checker {
                         }
                     }
                 }
-                let t = self.check_expr_borrowed(inner);
+                // `&[]` / `&[..]` in a position expecting
+                // `&List<T>`: propagate the expected element
+                // type into the literal, exactly as a bare
+                // list literal receives it. Without this an
+                // empty list behind `&` could never infer
+                // its element type (the generated
+                // `@derive(Deserialize)` code for a fieldless
+                // struct passes `&[]` as the allowed-field
+                // list). Place expressions keep the borrowed
+                // check so `&x` still does not move `x`.
+                let t = match (expected, &inner.kind) {
+                    (Some(Type::Ref(_, inner_ty)), ExprKind::ListLit(_)) => {
+                        self.check_expr(inner, Some(inner_ty))
+                    }
+                    _ => self.check_expr_borrowed(inner),
+                };
                 // reborrowing a reference yields a reference to the inner type
                 match t {
                     Type::Ref(_, inner_ty) => Type::Ref(is_mut, inner_ty),
@@ -12233,13 +12640,21 @@ impl Checker {
                 }
             }
             _ => {
-                if let Some((decl_owner, mut key, has_self)) = self.lookup_method(owner, variant) {
-                    if self
-                        .method_overloads
-                        .contains_key(&(decl_owner.clone(), variant.to_string()))
-                    {
-                        match self.choose_method_overload(span, &decl_owner, variant, args, 0) {
-                            Some(chosen) => key = chosen,
+                if let Some((mut decl_owner, mut key, mut has_self)) =
+                    self.lookup_method(owner, variant)
+                {
+                    let assoc_candidates: Vec<(String, String, bool)> = self
+                        .method_candidates(owner, variant)
+                        .into_iter()
+                        .filter(|(_, _, hs)| !*hs)
+                        .collect();
+                    if assoc_candidates.len() > 1 {
+                        match self.choose_method_overload(span, owner, variant, args, 0) {
+                            Some((chosen, chosen_owner)) => {
+                                key = chosen;
+                                decl_owner = chosen_owner;
+                                has_self = false;
+                            }
                             None => {
                                 for arg in args {
                                     self.check_expr(arg, None);
@@ -12247,8 +12662,14 @@ impl Checker {
                                 return Type::Error;
                             }
                         }
+                    } else if assoc_candidates.len() == 1 {
+                        decl_owner = assoc_candidates[0].0.clone();
+                        key = assoc_candidates[0].1.clone();
+                        has_self = false;
+                        self.overload_call_keys
+                            .insert((span.line, span.col), key.clone());
                     }
-                    if let Some((_, decl)) = self.lookup_declared_method(&decl_owner, variant) {
+                    if let Some((_, decl)) = self.declared_method_by_key(&decl_owner, &key) {
                         self.check_visibility(
                             span,
                             decl.vis,
@@ -13251,7 +13672,17 @@ impl Checker {
         expected: Option<&Type>,
     ) -> Option<Type> {
         let keys = self.overloads.get(name).cloned().unwrap_or_default();
-        let guesses: Vec<Option<Type>> = args.iter().map(|a| self.guess_type(a)).collect();
+        // A `$variadic` marker argument guesses as the list
+        // it wraps; only a variadic candidate can take it.
+        let guesses: Vec<Option<Type>> = args
+            .iter()
+            .map(|a| match &a.kind {
+                ExprKind::StructLit(n, fields) if n == "$variadic" => {
+                    fields.first().and_then(|(_, v, _)| self.guess_type(v))
+                }
+                _ => self.guess_type(a),
+            })
+            .collect();
         let mut scored: Vec<(i64, String, FnSig)> = Vec::new();
         for key in &keys {
             if key == name {
@@ -13263,9 +13694,23 @@ impl Checker {
             if sig.params.len() != args.len() {
                 continue;
             }
+            let is_variadic = self
+                .fn_decl_by_key
+                .get(key)
+                .map(|d| d.variadic)
+                .unwrap_or(false);
             let mut score: i64 = 0;
             let mut ok = true;
-            for (guess, pty) in guesses.iter().zip(sig.params.iter()) {
+            for (arg, (guess, pty)) in args.iter().zip(guesses.iter().zip(sig.params.iter())) {
+                if matches!(&arg.kind, ExprKind::StructLit(n, _) if n == "$variadic") {
+                    if is_variadic {
+                        score += 4;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                    continue;
+                }
                 match guess {
                     None => {}
                     Some(g) => {
@@ -14138,17 +14583,33 @@ impl Checker {
         method: &str,
         args: &[Expr],
         skip_self: usize,
-    ) -> Option<String> {
-        let keys = self
-            .method_overloads
-            .get(&(owner.to_string(), method.to_string()))
-            .cloned()?;
-        let plain = format!("{owner}${method}");
-        let guesses: Vec<Option<Type>> = args.iter().map(|a| self.guess_type(a)).collect();
-        let mut scored: Vec<(i64, String)> = Vec::new();
-        for key in &keys {
-            if *key == plain {
-                continue; // generic overload
+    ) -> Option<(String, String)> {
+        let candidates: Vec<(String, String, bool)> = self
+            .method_candidates(owner, method)
+            .into_iter()
+            .filter(|(_, _, has_self)| *has_self == (skip_self == 1))
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        // A `$variadic` marker argument guesses as the list
+        // it wraps (empty list: no guess, but only a variadic
+        // candidate can take it).
+        let guesses: Vec<Option<Type>> = args
+            .iter()
+            .map(|a| match &a.kind {
+                ExprKind::StructLit(name, fields) if name == "$variadic" => {
+                    fields.first().and_then(|(_, v, _)| self.guess_type(v))
+                }
+                _ => self.guess_type(a),
+            })
+            .collect();
+        let mut scored: Vec<(i64, String, String)> = Vec::new();
+        let mut generic_fallback: Option<(String, String)> = None;
+        for (decl_owner, key, _) in &candidates {
+            if self.generic_fns.contains_key(key) {
+                generic_fallback = Some((key.clone(), decl_owner.clone()));
+                continue;
             }
             let Some(sig) = self.fns.get(key).cloned() else {
                 continue;
@@ -14157,9 +14618,27 @@ impl Checker {
             if params.len() != args.len() {
                 continue;
             }
+            let is_variadic = self
+                .method_decl_by_key
+                .get(key)
+                .map(|d| d.variadic)
+                .unwrap_or(false);
             let mut score: i64 = 0;
             let mut ok = true;
-            for (guess, pty) in guesses.iter().zip(params.iter()) {
+            for (arg, (guess, pty)) in args.iter().zip(guesses.iter().zip(params.iter())) {
+                let variadic_marker = matches!(
+                    &arg.kind,
+                    ExprKind::StructLit(name, _) if name == "$variadic"
+                );
+                if variadic_marker {
+                    if is_variadic {
+                        score += 4;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                    continue;
+                }
                 match guess {
                     None => {}
                     Some(g) => {
@@ -14179,27 +14658,32 @@ impl Checker {
                 }
             }
             if ok {
-                scored.push((score, key.clone()));
+                scored.push((score, key.clone(), decl_owner.clone()));
             }
         }
         if scored.is_empty() {
-            if keys.contains(&plain) {
-                return Some(plain);
+            if let Some((key, decl_owner)) = generic_fallback {
+                self.overload_call_keys
+                    .insert((span.line, span.col), key.clone());
+                return Some((key, decl_owner));
             }
-            let candidates = keys
+            let cand_text = candidates
                 .iter()
-                .filter_map(|k| self.fns.get(k))
-                .map(|sig| {
-                    format!(
-                        "`{owner}::{method}({}) -> {}`",
-                        sig.params
-                            .iter()
-                            .skip(skip_self)
-                            .map(|t| t.display())
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                        sig.ret.display()
-                    )
+                .filter_map(|(decl_owner, k, _)| {
+                    self.fns.get(k).map(|sig| {
+                        format!(
+                            "`{}::{}({}) -> {}`",
+                            decl_owner,
+                            method,
+                            sig.params
+                                .iter()
+                                .skip(skip_self)
+                                .map(|t| t.display())
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                            sig.ret.display()
+                        )
+                    })
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
@@ -14207,7 +14691,7 @@ impl Checker {
                 span,
                 "E102",
                 format!(
-                    "no overload of `{owner}::{method}` matches {} argument(s) of type ({}); candidates are {candidates}",
+                    "no overload of `{owner}::{method}` matches {} argument(s) of type ({}); candidates are {cand_text}",
                     args.len(),
                     guesses
                         .iter()
@@ -14232,10 +14716,10 @@ impl Checker {
             );
             return None;
         }
-        let key = scored.into_iter().next().unwrap().1;
+        let (_, key, decl_owner) = scored.into_iter().next().unwrap();
         self.overload_call_keys
             .insert((span.line, span.col), key.clone());
-        Some(key)
+        Some((key, decl_owner))
     }
 
     fn check_method(
@@ -14426,21 +14910,24 @@ impl Checker {
         let found: Option<(String, bool, String)> = self
             .lookup_method(&owner, method)
             .map(|(decl_owner, key, has_self)| (key, has_self, decl_owner));
-        if let Some((mut key, has_self, decl_owner)) = found {
+        if let Some((mut key, mut has_self, mut decl_owner)) = found {
             // Overloaded inherent method: choose by argument
             // types before anything else reads the signature.
-            if self
-                .method_overloads
-                .contains_key(&(decl_owner.clone(), method.to_string()))
-            {
-                match self.choose_method_overload(
-                    span,
-                    &decl_owner,
-                    method,
-                    args,
-                    if has_self { 1 } else { 0 },
-                ) {
-                    Some(chosen) => key = chosen,
+            // Candidates merge the whole class chain, so an
+            // overload added in a subclass and the inherited
+            // set resolve together.
+            let method_candidates: Vec<(String, String, bool)> = self
+                .method_candidates(&owner, method)
+                .into_iter()
+                .filter(|(_, _, hs)| *hs)
+                .collect();
+            if method_candidates.len() > 1 {
+                match self.choose_method_overload(span, &owner, method, args, 1) {
+                    Some((chosen, chosen_owner)) => {
+                        key = chosen;
+                        decl_owner = chosen_owner;
+                        has_self = true;
+                    }
                     None => {
                         for arg in args {
                             self.check_expr(arg, None);
@@ -14448,6 +14935,12 @@ impl Checker {
                         return Type::Error;
                     }
                 }
+            } else if method_candidates.len() == 1 {
+                decl_owner = method_candidates[0].0.clone();
+                key = method_candidates[0].1.clone();
+                has_self = true;
+                self.overload_call_keys
+                    .insert((span.line, span.col), key.clone());
             }
             if method == "drop" {
                 self.err(
@@ -14630,7 +15123,7 @@ impl Checker {
             } else {
                 raw
             };
-            if let Some((_, decl)) = self.lookup_declared_method(&decl_owner, method) {
+            if let Some((_, decl)) = self.declared_method_by_key(&decl_owner, &key) {
                 self.check_visibility(span, decl.vis, &decl_owner, &format!("method `{method}`"));
                 if is_super && decl.is_abstract {
                     self.err(
