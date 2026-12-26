@@ -41,11 +41,17 @@ use std::process::ExitCode;
 
 pub const TRACE_MARKER: &str = "@@YEVTRACE@@";
 pub const LINE_MARKER: &str = "@@YEVDBG@@";
+pub const COV_MARKER: &str = "@@YEVCOV@@";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Trace,
     Debug,
+    /// Line coverage (closure10 stage 7): a marker before
+    /// every statement of every wrapped free function, no
+    /// waiting and no variable snapshots. `lines` is the
+    /// coverable set; executed markers are the covered set.
+    Coverage,
 }
 
 pub struct Instrumented {
@@ -772,7 +778,10 @@ fn stmt_span(stmt: &Stmt) -> Span {
         | Stmt::ForEach { span, .. }
         | Stmt::LetTuple { span, .. } => *span,
         Stmt::Expr(e) => e.span,
-        Stmt::GuardLet { span, .. } => *span,
+        Stmt::GuardLet { span, .. }
+        | Stmt::IfLet { span, .. }
+        | Stmt::WhileLet { span, .. }
+        | Stmt::LetPattern { span, .. } => *span,
         Stmt::LocalFn(decl) => decl.span,
     }
 }
@@ -790,6 +799,46 @@ impl Ctx {
         for stmt in &block.stmts {
             let span = stmt_span(stmt);
             let line = span.line % self.line_offset.max(1);
+            if self.mode == Mode::Coverage {
+                stmts.push(self.marker_stmt(
+                    span,
+                    COV_MARKER,
+                    "line",
+                    fn_name,
+                    line,
+                    file_idx,
+                    &[],
+                ));
+                self.lines.push((file_idx, fn_name.to_string(), line));
+                stmts.push(self.instrument_stmt(stmt, fn_name, file_idx, scope));
+                match stmt {
+                    Stmt::Let {
+                        name,
+                        mutable,
+                        ty,
+                        value,
+                        ..
+                    } => {
+                        let inferred = ty.clone().or_else(|| self.infer(value, scope));
+                        scope.last_mut().expect("frame").push(VarInfo {
+                            name: name.clone(),
+                            ty: inferred,
+                            mutable: *mutable,
+                        });
+                    }
+                    Stmt::LetTuple { names, mutable, .. } => {
+                        for n in names {
+                            scope.last_mut().expect("frame").push(VarInfo {
+                                name: n.clone(),
+                                ty: None,
+                                mutable: *mutable,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             let vars = visible_vars(scope);
             stmts.push(self.marker_stmt(span, LINE_MARKER, "line", fn_name, line, file_idx, &vars));
             let settable = settable_vars(scope);
@@ -1040,6 +1089,33 @@ pub fn instrument(
         let in_root = !root_only || f.span.line < line_offset;
         if !wanted || !in_root {
             items.push(item.clone());
+            continue;
+        }
+        if mode == Mode::Coverage {
+            if !f.type_params.is_empty()
+                || f.is_async
+                || matches!(f.ret, TypeExpr::Ref(..))
+                || f.name.starts_with("__yev")
+            {
+                skipped.push(f.name.clone());
+                items.push(item.clone());
+                continue;
+            }
+            let file_idx = f.span.line / line_offset.max(1);
+            let param_vars: Vec<VarInfo> = f
+                .params
+                .iter()
+                .map(|(name, ty, _)| VarInfo {
+                    name: name.clone(),
+                    ty: Some(ty.clone()),
+                    mutable: false,
+                })
+                .collect();
+            let mut covered = f.clone();
+            let mut scope: Vec<Vec<VarInfo>> = vec![param_vars];
+            covered.body = ctx.instrument_block(&f.body, &f.name, file_idx, &mut scope);
+            items.push(Item::Fn(covered));
+            traced.push(f.name.clone());
             continue;
         }
         let orig_name = format!("{prefix}orig_{}", f.name);
