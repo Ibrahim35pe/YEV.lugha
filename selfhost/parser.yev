@@ -15500,6 +15500,21 @@ fn lt_infer_type(toks: &List<MTok>, d: &LtDecls,
             }
             fi = fi + 1;
         }
+        // Closure19-e: index read through a trait
+        // bound guesses the bound `get` return type
+        // (`Self` is the parameter itself).
+        let scopes: LtBoundScopes = lt_bound_scopes(d);
+        let bmi: Int = lt_op_method_for(
+            d, &scopes, a, &head, &"get");
+        if bmi >= 0 {
+            var self_params: List<String> = [];
+            self_params.push("Self");
+            var self_args: List<String> = [];
+            self_args.push(dup(&head));
+            return lt_subst_type(&d.fn_ret[bmi],
+                                 &self_params,
+                                 &self_args);
+        }
         return "";
     }
     if lt_is(toks, b - 1, &")") {
@@ -15653,6 +15668,22 @@ fn lt_infer_type(toks: &List<MTok>, d: &LtDecls,
                         return "Task<" + &result_ty + ">";
                     }
                     return result_ty;
+                }
+                // Closure19-e: method call through a
+                // trait bound guesses the bound method's
+                // return type (`Self` is the parameter).
+                let scopes: LtBoundScopes =
+                    lt_bound_scopes(d);
+                let bmi: Int = lt_op_method_for(
+                    d, &scopes, a, &head, &mname);
+                if bmi >= 0 {
+                    var self_params: List<String> = [];
+                    self_params.push("Self");
+                    var self_args: List<String> = [];
+                    self_args.push(dup(&head));
+                    return lt_subst_type(
+                        &d.fn_ret[bmi], &self_params,
+                        &self_args);
                 }
                 return "";
             }
@@ -18874,22 +18905,39 @@ fn lt_op_method(op: &String) -> String {
     if str_eq(op, &"<=") { return "le"; }
     if str_eq(op, &">") { return "gt"; }
     if str_eq(op, &">=") { return "ge"; }
+    if str_eq(op, &"&") { return "bitand"; }
+    if str_eq(op, &"|") { return "bitor"; }
+    if str_eq(op, &"^") { return "bitxor"; }
+    if str_eq(op, &"<<") { return "shl"; }
+    if str_eq(op, &">>") { return "shr"; }
     return "";
 }
 
 fn lt_op_prec(op: &String) -> Int {
     if str_eq(op, &"*") || str_eq(op, &"/")
         || str_eq(op, &"%") {
-        return 3;
+        return 7;
     }
     if str_eq(op, &"+") || str_eq(op, &"-") {
-        return 2;
+        return 6;
+    }
+    if str_eq(op, &"<<") || str_eq(op, &">>") {
+        return 5;
     }
     if str_eq(op, &"<") || str_eq(op, &"<=")
         || str_eq(op, &">") || str_eq(op, &">=") {
-        return 1;
+        return 4;
     }
     if str_eq(op, &"==") || str_eq(op, &"!=") {
+        return 3;
+    }
+    if str_eq(op, &"&") {
+        return 2;
+    }
+    if str_eq(op, &"^") {
+        return 1;
+    }
+    if str_eq(op, &"|") {
         return 0;
     }
     return 0 - 1;
@@ -18976,6 +19024,240 @@ fn lt_find_op_method_typed(d: &LtDecls, owner: &String,
     return first;
 }
 
+
+// Closure19-e: operator dispatch through a trait bound.
+// A generic body keeps its type parameter in the lt
+// passes (the core compiler instantiates it later), so
+// `v + v` with `v: &T` and `T: Ops` rewrites to the
+// bound trait's method call here, exactly as a concrete
+// receiver rewrites to its own method. Bound scopes are
+// collected once per pass: kind 0 is a function's type
+// parameters (an unbounded parameter still records a
+// scope, so it shadows a same-named type parameter),
+// kind 1 is a type's parameters plus `Self` inside a
+// trait/interface declaration.
+struct LtBoundScopes {
+    a: List<Int>,
+    b: List<Int>,
+    param: List<String>,
+    traits: List<String>,
+    kind: List<Int>
+}
+
+fn lt_bound_scopes(d: &LtDecls) -> LtBoundScopes {
+    var scopes: LtBoundScopes = LtBoundScopes {
+        a: [], b: [], param: [], traits: [], kind: []
+    };
+    var fi: Int = 0;
+    while fi < d.fn_name.len() {
+        if d.fn_params[fi].len() > 0
+            && d.fn_body_a[fi] >= 0 {
+            let params: List<String> = lt_split(
+                &d.fn_params[fi], 44);
+            let bounds: List<String> = lt_split(
+                &d.fn_bounds[fi], 59);
+            var k: Int = 0;
+            while k < params.len() {
+                scopes.a.push(d.fn_body_a[fi]);
+                scopes.b.push(d.fn_body_b[fi]);
+                scopes.param.push(dup(&params[k]));
+                if k < bounds.len() {
+                    scopes.traits.push(dup(&bounds[k]));
+                } else {
+                    scopes.traits.push("");
+                }
+                scopes.kind.push(0);
+                k = k + 1;
+            }
+        }
+        fi = fi + 1;
+    }
+    var ti: Int = 0;
+    while ti < d.ty_name.len() {
+        if d.ty_body_a[ti] >= 0 {
+            if str_eq(&d.ty_kind[ti], &"trait")
+                || str_eq(&d.ty_kind[ti], &"interface") {
+                scopes.a.push(d.ty_body_a[ti]);
+                scopes.b.push(d.ty_body_b[ti]);
+                scopes.param.push("Self");
+                scopes.traits.push(dup(&d.ty_name[ti]));
+                scopes.kind.push(1);
+            }
+            if d.ty_params[ti].len() > 0 {
+                let params: List<String> = lt_split(
+                    &d.ty_params[ti], 44);
+                let bounds: List<String> = lt_split(
+                    &d.ty_bounds[ti], 59);
+                var k: Int = 0;
+                while k < params.len() {
+                    scopes.a.push(d.ty_body_a[ti]);
+                    scopes.b.push(d.ty_body_b[ti]);
+                    scopes.param.push(dup(&params[k]));
+                    if k < bounds.len() {
+                        scopes.traits.push(
+                            dup(&bounds[k]));
+                    } else {
+                        scopes.traits.push("");
+                    }
+                    scopes.kind.push(1);
+                    k = k + 1;
+                }
+            }
+        }
+        ti = ti + 1;
+    }
+    // Closure20-e: an impl block for a generic type
+    // brings the type's parameters (with their bounds)
+    // into scope for the whole impl body, as Stage 0's
+    // impl_type_params does; the core-trait rule adds
+    // `Clone`/`Default` as the bound of every parameter
+    // inside `impl Clone/Default for Generic`. Before
+    // this, operators and bound method calls on `T`
+    // inside such an impl body did not rewrite.
+    var ii: Int = 0;
+    while ii < d.imp_owner.len() {
+        let owner_head: String =
+            lt_type_head(&d.imp_owner[ii]);
+        let ti2: Int = lt_find_type(d, &owner_head);
+        var params2: List<String> = [];
+        var bounds2: List<String> = [];
+        if ti2 >= 0 && d.ty_params[ti2].len() > 0 {
+            params2 = lt_split(&d.ty_params[ti2], 44);
+            bounds2 = lt_split(&d.ty_bounds[ti2], 59);
+        } else if str_eq(&owner_head, &"List")
+            || str_eq(&owner_head, &"Option")
+            || str_eq(&owner_head, &"Channel")
+            || str_eq(&owner_head, &"Task")
+            || str_eq(&owner_head, &"Generator") {
+            params2.push("T");
+        } else if str_eq(&owner_head, &"Result") {
+            params2.push("T");
+            params2.push("E");
+        }
+        let core_bound: String =
+            lt_type_head(&d.imp_trait[ii]);
+        var k2: Int = 0;
+        while k2 < params2.len() {
+            var bound2: String = "";
+            if k2 < bounds2.len() {
+                bound2 = dup(&bounds2[k2]);
+            }
+            if bound2.len() == 0
+                && (str_eq(&core_bound, &"Clone")
+                    || str_eq(&core_bound, &"Default")) {
+                bound2 = dup(&core_bound);
+            }
+            scopes.a.push(d.imp_body_a[ii]);
+            scopes.b.push(d.imp_body_b[ii]);
+            scopes.param.push(dup(&params2[k2]));
+            scopes.traits.push(bound2);
+            scopes.kind.push(1);
+            k2 = k2 + 1;
+        }
+        ii = ii + 1;
+    }
+    return scopes;
+}
+
+// Operator method for a receiver head at pos: the
+// concrete type's method when it has one, otherwise the
+// method declared by a trait bound on the type
+// parameter (or `Self`) in scope at pos. -1 when neither
+// applies, so unbounded parameters keep the core
+// compiler's plain-operator error.
+fn lt_op_method_for(d: &LtDecls,
+                    scopes: &LtBoundScopes, pos: Int,
+                    head: &String,
+                    mname: &String) -> Int {
+    if head.len() == 0 {
+        return 0 - 1;
+    }
+    if lt_find_type(d, head) >= 0 {
+        let concrete: Int = lt_find_op_method(
+            d, head, mname);
+        if concrete >= 0 {
+            return concrete;
+        }
+    }
+    var kind: Int = 0;
+    while kind <= 1 {
+        var si: Int = 0;
+        while si < scopes.a.len() {
+            if scopes.kind[si] == kind
+                && pos >= scopes.a[si]
+                && pos <= scopes.b[si]
+                && str_eq(&scopes.param[si], head) {
+                let traits: List<String> = lt_split(
+                    &scopes.traits[si], 43);
+                var k: Int = 0;
+                while k < traits.len() {
+                    let trait_head: String =
+                        lt_type_head(&traits[k]);
+                    let mi: Int = lt_find_op_method(
+                        d, &trait_head, mname);
+                    if mi >= 0 {
+                        return mi;
+                    }
+                    k = k + 1;
+                }
+                return 0 - 1;
+            }
+            si = si + 1;
+        }
+        kind = kind + 1;
+    }
+    return 0 - 1;
+}
+
+fn lt_compound_base_op(t: &String) -> String {
+    if str_eq(t, &"+=") { return "+"; }
+    if str_eq(t, &"-=") { return "-"; }
+    if str_eq(t, &"*=") { return "*"; }
+    if str_eq(t, &"/=") { return "/"; }
+    if str_eq(t, &"%=") { return "%"; }
+    if str_eq(t, &"&=") { return "&"; }
+    if str_eq(t, &"|=") { return "|"; }
+    if str_eq(t, &"^=") { return "^"; }
+    return "";
+}
+
+fn lt_is_compound(t: &String) -> Bool {
+    return lt_compound_base_op(t).len() > 0;
+}
+
+// True when the method's non-self parameter is a
+// reference, so the rewritten call borrows its argument.
+fn lt_method_borrows_arg(d: &LtDecls, mi: Int) -> Bool {
+    let params: List<Int> = lt_fn_params(d, mi);
+    var k: Int = 0;
+    while k < params.len() {
+        if d.par_self[params[k]] == 0
+            && lt_starts(&d.par_ty[params[k]], &"&") {
+            return true;
+        }
+        k = k + 1;
+    }
+    return false;
+}
+
+// Matching `[` for the `]` at close, or -1.
+fn lt_reverse_open(toks: &List<MTok>, close: Int) -> Int {
+    var dep: Int = 0;
+    var j: Int = close;
+    while j >= 0 {
+        if lt_is(toks, j, &"]") {
+            dep = dep + 1;
+        } else if lt_is(toks, j, &"[") {
+            dep = dep - 1;
+            if dep == 0 {
+                return j;
+            }
+        }
+        j = j - 1;
+    }
+    return 0 - 1;
+}
+
 // End of an operator right-hand side: a unary primary,
 // extended by tighter-binding operators.
 fn lt_op_rhs_end(toks: &List<MTok>, start: Int,
@@ -19009,6 +19291,7 @@ fn lt_op_rhs_end(toks: &List<MTok>, start: Int,
 fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
     let d: LtDecls = lt_scan_decls(toks);
     let vars: LtVars = lt_var_types(toks, &d);
+    let scopes: LtBoundScopes = lt_bound_scopes(&d);
     // First find the highest precedence level with a
     // rewritable operator, so tighter operators rewrite
     // before looser ones consume their operands.
@@ -19029,20 +19312,22 @@ fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
             let lhs_ty: String = lt_infer_type(
                 toks, &d, &vars, lhs_a, i);
             let head: String = lt_type_head(&lhs_ty);
-            if head.len() > 0
-                && lt_find_type(&d, &head) >= 0 {
+            if head.len() > 0 {
                 let mname: String = lt_op_method(&t);
-                if lt_find_op_method(&d, &head, &mname) >= 0
+                if lt_op_method_for(&d, &scopes, i,
+                                    &head, &mname) >= 0
                     || (str_eq(&t, &"!=")
-                        && lt_find_op_method(&d, &head,
-                                             &"eq") >= 0) {
+                        && lt_op_method_for(&d, &scopes,
+                                            i, &head,
+                                            &"eq") >= 0) {
                     if prec > max_prec {
                         max_prec = prec;
                     }
                 }
             }
         }
-        if (str_eq(&t, &"-") || str_eq(&t, &"!"))
+        if (str_eq(&t, &"-") || str_eq(&t, &"!")
+            || str_eq(&t, &"~"))
             && (i == 0 || lt_is(toks, i - 1, &"=")
                 || lt_is(toks, i - 1, &"(")
                 || lt_is(toks, i - 1, &",")
@@ -19051,19 +19336,27 @@ fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
                 || lt_is(toks, i - 1, &"{")
                 || lt_is(toks, i - 1, &";")
                 || lt_is(toks, i - 1, &"[")
+                || lt_is(toks, i - 1, &"while")
+                || lt_is(toks, i - 1, &"if")
+                || lt_is(toks, i - 1, &"&&")
+                || lt_is(toks, i - 1, &"||")
+                || lt_is_compound(&lt_txt(toks, i - 1))
                 || lt_op_prec(&lt_txt(toks, i - 1)) >= 0) {
             let pe: Int = lt_primary_end(toks, i + 1);
             let ty: String = lt_infer_type(toks, &d, &vars,
                                            i + 1, pe);
             let head: String = lt_type_head(&ty);
-            let mname: String = if str_eq(&t, &"-") {
-                "neg"
-            } else {
-                "not"
-            };
+            var mname: String = "not";
+            if str_eq(&t, &"-") {
+                mname = "neg";
+            }
+            if str_eq(&t, &"~") {
+                mname = "bitnot";
+            }
             if head.len() > 0
-                && lt_find_op_method(&d, &head, &mname) >= 0 {
-                max_prec = 4;
+                && lt_op_method_for(&d, &scopes, i,
+                                    &head, &mname) >= 0 {
+                max_prec = 8;
             }
         }
         if str_eq(&t, &"[") && i > 0
@@ -19074,10 +19367,62 @@ fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
             let recv_ty: String = lt_infer_type(
                 toks, &d, &vars, recv_a, i);
             let head: String = lt_type_head(&recv_ty);
+            let close: Int = lt_match(toks, i);
+            // `recv[idx] = v` is a `set` call, never a
+            // `get` read; compound index assignment is
+            // handled by the compound scan below.
             if head.len() > 0
-                && lt_find_type(&d, &head) >= 0
-                && lt_find_op_method(&d, &head, &"get") >= 0 {
-                max_prec = 4;
+                && ((lt_is(toks, close, &"=")
+                     && lt_op_method_for(
+                            &d, &scopes, i, &head,
+                            &"set") >= 0)
+                    || (!lt_is(toks, close, &"=")
+                        && !lt_is_compound(
+                               &lt_txt(toks, close))
+                        && lt_op_method_for(
+                               &d, &scopes, i, &head,
+                               &"get") >= 0)) {
+                max_prec = 8;
+            }
+        }
+        if lt_is_compound(&t) && i > 0 {
+            let place_a: Int = lt_primary_start(toks, i);
+            if place_a < i {
+                let place_ty: String = lt_infer_type(
+                    toks, &d, &vars, place_a, i);
+                let head: String = lt_type_head(
+                    &place_ty);
+                let mname: String = lt_op_method(
+                    &lt_compound_base_op(&t));
+                if head.len() > 0
+                    && lt_op_method_for(&d, &scopes, i,
+                                        &head,
+                                        &mname) >= 0 {
+                    max_prec = 8;
+                } else if lt_is(toks, i - 1, &"]") {
+                    // Compound through an index whose
+                    // element is plain: `g[i] += 10`
+                    // needs the receiver's get/set pair.
+                    let open: Int = lt_reverse_open(
+                        toks, i - 1);
+                    if open > place_a {
+                        let recv_ty: String =
+                            lt_infer_type(toks, &d,
+                                          &vars, place_a,
+                                          open);
+                        let rhead: String =
+                            lt_type_head(&recv_ty);
+                        if rhead.len() > 0
+                            && lt_op_method_for(
+                                   &d, &scopes, i,
+                                   &rhead, &"get") >= 0
+                            && lt_op_method_for(
+                                   &d, &scopes, i,
+                                   &rhead, &"set") >= 0 {
+                            max_prec = 8;
+                        }
+                    }
+                }
             }
         }
         i = i + 1;
@@ -19102,16 +19447,15 @@ fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
             let lhs_ty: String = lt_infer_type(
                 toks, &d, &vars, lhs_a, i);
             let head: String = lt_type_head(&lhs_ty);
-            if head.len() > 0
-                && lt_find_type(&d, &head) >= 0 {
+            if head.len() > 0 {
                 var mname: String = lt_op_method(&t);
                 var negate: Bool = false;
                 // Infer the RHS type only for overload
                 // sets; single candidates need no typing
                 // (this pass runs on the self-host
                 // sources at fixed-point time).
-                var mi: Int = lt_find_op_method(
-                    &d, &head, &mname);
+                var mi: Int = lt_op_method_for(
+                    &d, &scopes, i, &head, &mname);
                 if lt_op_candidate_count(&d, &head, &mname)
                     > 1 {
                     let rhs_ty0: String = lt_infer_type(
@@ -19121,7 +19465,8 @@ fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
                         &d, &head, &mname, &rhs_ty0);
                 }
                 if mi < 0 && str_eq(&t, &"!=") {
-                    mi = lt_find_op_method(&d, &head, &"eq");
+                    mi = lt_op_method_for(&d, &scopes, i,
+                                          &head, &"eq");
                     if lt_op_candidate_count(&d, &head, &"eq")
                         > 1 {
                         let rhs_ty1: String = lt_infer_type(
@@ -19139,16 +19484,20 @@ fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
                     mname = dup(&d.fn_name[mi]);
                 }
                 if mi >= 0 {
-                    if prec == 1 {
+                    if prec == 4 {
                         // Ordering needs the full set.
-                        if lt_find_op_method(&d, &head,
-                                             &"lt") < 0
-                            || lt_find_op_method(
-                                &d, &head, &"le") < 0
-                            || lt_find_op_method(
-                                &d, &head, &"gt") < 0
-                            || lt_find_op_method(
-                                &d, &head, &"ge") < 0 {
+                        if lt_op_method_for(&d, &scopes,
+                                            i, &head,
+                                            &"lt") < 0
+                            || lt_op_method_for(
+                                   &d, &scopes, i,
+                                   &head, &"le") < 0
+                            || lt_op_method_for(
+                                   &d, &scopes, i,
+                                   &head, &"gt") < 0
+                            || lt_op_method_for(
+                                   &d, &scopes, i,
+                                   &head, &"ge") < 0 {
                             var msg: String = dup(&head);
                             msg = msg + " is not ordered";
                             lt_die(toks, i, &"E102", &msg);
@@ -19213,8 +19562,9 @@ fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
                     i = rhs_b - 1;
                 }
             }
-        } else if max_prec == 4
-            && (str_eq(&t, &"-") || str_eq(&t, &"!"))
+        } else if max_prec == 8
+            && (str_eq(&t, &"-") || str_eq(&t, &"!")
+                || str_eq(&t, &"~"))
             && (i == 0 || lt_is(toks, i - 1, &"=")
                 || lt_is(toks, i - 1, &"(")
                 || lt_is(toks, i - 1, &",")
@@ -19223,18 +19573,26 @@ fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
                 || lt_is(toks, i - 1, &"{")
                 || lt_is(toks, i - 1, &";")
                 || lt_is(toks, i - 1, &"[")
+                || lt_is(toks, i - 1, &"while")
+                || lt_is(toks, i - 1, &"if")
+                || lt_is(toks, i - 1, &"&&")
+                || lt_is(toks, i - 1, &"||")
+                || lt_is_compound(&lt_txt(toks, i - 1))
                 || lt_op_prec(&lt_txt(toks, i - 1)) >= 0) {
             let pe: Int = lt_primary_end(toks, i + 1);
             let ty: String = lt_infer_type(toks, &d, &vars,
                                            i + 1, pe);
             let head: String = lt_type_head(&ty);
-            let mname: String = if str_eq(&t, &"-") {
-                "neg"
-            } else {
-                "not"
-            };
+            var mname: String = "not";
+            if str_eq(&t, &"-") {
+                mname = "neg";
+            }
+            if str_eq(&t, &"~") {
+                mname = "bitnot";
+            }
             let umi: Int = if head.len() > 0 {
-                lt_find_op_method(&d, &head, &mname)
+                lt_op_method_for(&d, &scopes, i,
+                                 &head, &mname)
             } else {
                 0 - 1
             };
@@ -19248,7 +19606,7 @@ fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
                         lt_line(toks, i));
                 i = pe - 1;
             }
-        } else if max_prec == 4 && str_eq(&t, &"[")
+        } else if max_prec == 8 && str_eq(&t, &"[")
             && i > 0
             && (mt_kind(toks, i - 1) == 0
                 || lt_is(toks, i - 1, &")")
@@ -19257,47 +19615,229 @@ fn lt_pass_operators(toks: &List<MTok>) -> LtOut {
             let recv_ty: String = lt_infer_type(
                 toks, &d, &vars, recv_a, i);
             let head: String = lt_type_head(&recv_ty);
-            var mi: Int = 0 - 1;
-            if head.len() > 0 {
-                mi = lt_find_op_method(&d, &head, &"get");
+            let close: Int = lt_match(toks, i);
+            if head.len() > 0 && lt_is(toks, close, &"=") {
+                // Index assignment is a `set` call with
+                // receiver, index and value each
+                // evaluated once.
+                let smi: Int = lt_op_method_for(
+                    &d, &scopes, i, &head, &"set");
+                if smi >= 0 {
+                    let rhs_b: Int = lt_expr_end(
+                        toks, close + 1);
+                    var text: String = lt_join_sp(
+                        toks, recv_a, i);
+                    text = text + ".";
+                    text = text + &d.fn_name[smi];
+                    text = text + "(";
+                    text = text + &lt_join_sp(
+                        toks, i + 1, close - 1);
+                    text = text + ", ";
+                    text = text + &lt_join_sp(
+                        toks, close + 1, rhs_b);
+                    text = text + ")";
+                    lt_edit(&mut e, recv_a, rhs_b, &text,
+                            lt_line(toks, i));
+                    i = rhs_b - 1;
+                }
+            } else if head.len() > 0
+                && !lt_is_compound(&lt_txt(toks, close)) {
+                var mi: Int = lt_op_method_for(
+                    &d, &scopes, i, &head, &"get");
                 if lt_op_candidate_count(&d, &head, &"get")
                     > 1 {
-                    let idx_close0: Int = lt_match(toks, i);
                     let idx_ty: String = lt_infer_type(
                         toks, &d, &vars, i + 1,
-                        idx_close0 - 1);
+                        close - 1);
                     mi = lt_find_op_method_typed(
                         &d, &head, &"get", &idx_ty);
                 }
-            }
-            if mi >= 0
-                && lt_find_type(&d, &head) >= 0 {
-                let close: Int = lt_match(toks, i);
-                let params: List<Int> = lt_fn_params(&d, mi);
-                var borrow: Bool = false;
-                var k: Int = 0;
-                while k < params.len() {
-                    if d.par_self[params[k]] == 0
-                        && lt_starts(&d.par_ty[params[k]],
-                                     &"&") {
-                        borrow = true;
+                if mi >= 0 {
+                    let borrow: Bool =
+                        lt_method_borrows_arg(&d, mi);
+                    var text: String = lt_join_sp(
+                        toks, recv_a, i);
+                    text = text + ".";
+                    text = text + &d.fn_name[mi];
+                    text = text + "(";
+                    if borrow {
+                        text = text + "&";
                     }
-                    k = k + 1;
+                    text = text + &lt_join_sp(
+                        toks, i + 1, close - 1);
+                    text = text + ")";
+                    lt_edit(&mut e, recv_a, close, &text,
+                            lt_line(toks, i));
+                    i = close - 1;
                 }
-                var text: String = lt_join_sp(toks, recv_a,
-                                              i);
-                text = text + ".";
-                text = text + &d.fn_name[mi];
-                text = text + "(";
-                if borrow {
-                    text = text + "&";
+            }
+        } else if max_prec == 8 && lt_is_compound(&t)
+            && i > 0 {
+            // Compound assignment through an operator
+            // method: `acc += v` is
+            // `acc = acc.add(&v)`, and compound through
+            // an index is a get/set pair with the index
+            // and right-hand side evaluated once into
+            // temporaries.
+            let place_a: Int = lt_primary_start(toks, i);
+            let rhs_a: Int = i + 1;
+            let rhs_b: Int = lt_expr_end(toks, rhs_a);
+            let base_op: String = lt_compound_base_op(&t);
+            let mname: String = lt_op_method(&base_op);
+            var done: Bool = false;
+            if place_a < i && lt_is(toks, i - 1, &"]") {
+                let open: Int = lt_reverse_open(
+                    toks, i - 1);
+                if open > place_a {
+                    let recv_ty: String = lt_infer_type(
+                        toks, &d, &vars, place_a, open);
+                    let rhead: String = lt_type_head(
+                        &recv_ty);
+                    let gmi: Int = if rhead.len() > 0 {
+                        lt_op_method_for(&d, &scopes, i,
+                                         &rhead, &"get")
+                    } else {
+                        0 - 1
+                    };
+                    let smi: Int = if rhead.len() > 0 {
+                        lt_op_method_for(&d, &scopes, i,
+                                         &rhead, &"set")
+                    } else {
+                        0 - 1
+                    };
+                    if gmi >= 0 && smi >= 0 {
+                        let recv_text: String =
+                            lt_join_sp(toks, place_a,
+                                       open);
+                        let idx_text: String =
+                            lt_join_sp(toks, open + 1,
+                                       i - 1);
+                        let rhs_text: String =
+                            lt_join_sp(toks, rhs_a, rhs_b);
+                        let iname: String = lt_temp(
+                            toks, i, &"idx");
+                        let rname: String = lt_temp(
+                            toks, i, &"rhs");
+                        // Element operator method, when
+                        // the element type has one (for a
+                        // bound `get` returning `Self`,
+                        // the declaring trait is the
+                        // bound trait itself).
+                        let elem_head: String =
+                            lt_type_head(&d.fn_ret[gmi]);
+                        var emi: Int = lt_op_method_for(
+                            &d, &scopes, i, &elem_head,
+                            &mname);
+                        if emi < 0 {
+                            emi = lt_find_op_method(
+                                &d, &d.fn_owner[gmi],
+                                &mname);
+                            if !str_eq(&elem_head,
+                                       &"Self")
+                                && !str_eq(&elem_head,
+                                           &rhead) {
+                                emi = 0 - 1;
+                            }
+                        }
+                        var text: String = "({ var ";
+                        text = text + &iname;
+                        text = text + " = ";
+                        text = text + &idx_text;
+                        text = text + "; var ";
+                        text = text + &rname;
+                        text = text + " = ";
+                        text = text + &rhs_text;
+                        text = text + "; ";
+                        text = text + &recv_text;
+                        text = text + ".";
+                        text = text + &d.fn_name[smi];
+                        text = text + "(";
+                        text = text + &iname;
+                        text = text + ", ";
+                        text = text + &recv_text;
+                        text = text + ".";
+                        text = text + &d.fn_name[gmi];
+                        text = text + "(";
+                        text = text + &iname;
+                        text = text + ")";
+                        if emi >= 0 {
+                            text = text + ".";
+                            text = text + &d.fn_name[emi];
+                            text = text + "(";
+                            if lt_method_borrows_arg(
+                                   &d, emi) {
+                                text = text + "&";
+                            }
+                            text = text + &rname;
+                            text = text + ")";
+                        } else {
+                            text = text + " ";
+                            text = text + &base_op;
+                            text = text + " ";
+                            text = text + &rname;
+                        }
+                        text = text + ") })";
+                        lt_edit(&mut e, place_a, rhs_b,
+                                &text, lt_line(toks, i));
+                        i = rhs_b - 1;
+                        done = true;
+                    }
                 }
-                text = text + &lt_join_sp(toks, i + 1,
-                                          close - 1);
-                text = text + ")";
-                lt_edit(&mut e, recv_a, close, &text,
-                        lt_line(toks, i));
-                i = close - 1;
+            }
+            if !done && place_a < i {
+                let place_ty: String = lt_infer_type(
+                    toks, &d, &vars, place_a, i);
+                let head: String = lt_type_head(
+                    &place_ty);
+                let mi: Int = if head.len() > 0 {
+                    lt_op_method_for(&d, &scopes, i,
+                                     &head, &mname)
+                } else {
+                    0 - 1
+                };
+                if mi >= 0 {
+                    let place_text: String = lt_join_sp(
+                        toks, place_a, i);
+                    let rhs_text: String = lt_join_sp(
+                        toks, rhs_a, rhs_b);
+                    let borrow: Bool =
+                        lt_method_borrows_arg(&d, mi);
+                    var text: String = "";
+                    if borrow
+                        && lt_primary_end(toks, rhs_a)
+                            != rhs_b {
+                        let tname: String = lt_temp(
+                            toks, i, &"rhs");
+                        text = "({ var ";
+                        text = text + &tname;
+                        text = text + " = ";
+                        text = text + &rhs_text;
+                        text = text + "; ";
+                        text = text + &place_text;
+                        text = text + " = ";
+                        text = text + &place_text;
+                        text = text + ".";
+                        text = text + &d.fn_name[mi];
+                        text = text + "(&";
+                        text = text + &tname;
+                        text = text + "); })";
+                    } else {
+                        text = dup(&place_text);
+                        text = text + " = ";
+                        text = text + &place_text;
+                        text = text + ".";
+                        text = text + &d.fn_name[mi];
+                        text = text + "(";
+                        if borrow {
+                            text = text + "&";
+                        }
+                        text = text + &rhs_text;
+                        text = text + ")";
+                    }
+                    lt_edit(&mut e, place_a, rhs_b,
+                            &text, lt_line(toks, i));
+                    i = rhs_b - 1;
+                }
             }
         }
         i = i + 1;

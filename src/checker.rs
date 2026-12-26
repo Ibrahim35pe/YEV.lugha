@@ -3350,6 +3350,26 @@ impl Checker {
             }
             ExprKind::Index(base, _) => match self.guess_type(base)?.deref() {
                 Type::List(elem) => Some(*elem),
+                // Closure19-e: index read on a user type
+                // guesses the `get` return type, so an
+                // operator on the result dispatches.
+                Type::Named(owner) => self
+                    .method_sig_for(&owner, "get")
+                    .filter(|(_, sig)| sig.params.len() == 2 && !sig.is_async)
+                    .map(|(_, sig)| sig.ret),
+                // Closure19-e: index read through a trait
+                // bound guesses the bound `get` return type.
+                Type::Param(pname) => self
+                    .bound_operator_sig(&pname, "get")
+                    .filter(|sig| sig.params.len() == 2 && !sig.is_async)
+                    .map(|sig| sig.ret),
+                // Closure20-e: index read through
+                // `dyn Trait` guesses the trait `get`
+                // return type (`Self` as the trait object).
+                Type::Dyn(trait_name) => self
+                    .dyn_operator_sig(&trait_name, "get")
+                    .filter(|sig| sig.params.len() == 2 && !sig.is_async)
+                    .map(|sig| sig.ret),
                 _ => None,
             },
             ExprKind::Qualified(parts) => self.guess_qualified(parts, &[]),
@@ -5092,6 +5112,69 @@ impl Checker {
                 .collect(),
             None => Vec::new(),
         }
+    }
+
+    /// Closure20-e: signature of a trait method as seen
+    /// through `dyn Trait`, read-only (for operator/index
+    /// dispatch decisions): `Self` becomes the trait
+    /// object, exactly as `dyn_method_sig`. None when the
+    /// trait has no such method or it has no `self`.
+    pub fn dyn_operator_sig(&self, trait_name: &str, method: &str) -> Option<FnSig> {
+        let tdecl = self.traits.get(trait_name)?;
+        let m = tdecl.methods.iter().find(|m| m.name == method)?;
+        if m.params
+            .first()
+            .map(|(n, _, _)| n != "self")
+            .unwrap_or(true)
+        {
+            return None;
+        }
+        // Intercept `Self` (and references to it) before
+        // delegating: resolve_type_clone_params only
+        // resolves `Self` inside an impl.
+        fn resolve_dyn(checker: &Checker, trait_name: &str, ty: &TypeExpr) -> Option<Type> {
+            match ty {
+                TypeExpr::Named(name, _) if name == "Self" => {
+                    Some(Type::Dyn(trait_name.to_string()))
+                }
+                TypeExpr::Ref(m, inner, _) => Some(Type::Ref(
+                    *m,
+                    Box::new(resolve_dyn(checker, trait_name, inner)?),
+                )),
+                TypeExpr::Option(t, _) => {
+                    Some(Type::Option(Box::new(resolve_dyn(checker, trait_name, t)?)))
+                }
+                TypeExpr::List(t, _) => {
+                    Some(Type::List(Box::new(resolve_dyn(checker, trait_name, t)?)))
+                }
+                TypeExpr::Result(a, b, _) => Some(Type::Result(
+                    Box::new(resolve_dyn(checker, trait_name, a)?),
+                    Box::new(resolve_dyn(checker, trait_name, b)?),
+                )),
+                TypeExpr::Tuple(ts, _) => Some(Type::Tuple(
+                    ts.iter()
+                        .map(|t| resolve_dyn(checker, trait_name, t))
+                        .collect::<Option<Vec<_>>>()?,
+                )),
+                _ => {
+                    let resolved = checker.resolve_type_clone_params(ty, &["Self".to_string()])?;
+                    let mut subst: HashMap<String, Type> = HashMap::new();
+                    subst.insert("Self".to_string(), Type::Dyn(trait_name.to_string()));
+                    Some(subst_type(&resolved, &subst))
+                }
+            }
+        }
+        let params: Vec<Type> = m
+            .params
+            .iter()
+            .map(|(_, ty, _)| resolve_dyn(self, trait_name, ty))
+            .collect::<Option<Vec<_>>>()?;
+        let ret = resolve_dyn(self, trait_name, &m.ret)?;
+        Some(FnSig {
+            params,
+            ret,
+            is_async: m.is_async,
+        })
     }
 
     fn check_self_param(
@@ -10736,6 +10819,14 @@ impl Checker {
                                     .map(|sig| (pname.clone(), method.to_string(), sig))
                             })
                             .filter(|(_, _, sig)| sig.params.len() == 2),
+                        // Closure20-e: compound assignment
+                        // through `dyn Trait`.
+                        Type::Dyn(trait_name) => operator_method_name(*op)
+                            .and_then(|method| {
+                                self.dyn_operator_sig(&trait_name, method)
+                                    .map(|sig| (trait_name.clone(), method.to_string(), sig))
+                            })
+                            .filter(|(_, _, sig)| sig.params.len() == 2 && !sig.is_async),
                         _ => None,
                     },
                     None => None,
@@ -10751,6 +10842,8 @@ impl Checker {
                                         match &base { Type::Named(o) => o, _ => "" }))
                                 || matches!(&**inner, Type::Param(n)
                                     if matches!(&base, Type::Param(o) if n == o))
+                                || matches!(&**inner, Type::Dyn(n)
+                                    if matches!(&base, Type::Dyn(o) if n == o))
                     );
                     let ret_ok = sig.ret == base
                         || matches!(&sig.ret, Type::Named(n)
@@ -11353,70 +11446,112 @@ impl Checker {
                 // so key types other than Int work. Compound
                 // assignment additionally needs `get` returning
                 // the value type `set` takes.
-                if let Type::Named(owner) = bt.deref() {
-                    if let Some((decl_owner, sig)) = self.method_sig_for(&owner, "set") {
-                        let receiver_ok = matches!(
-                            sig.params.first(),
-                            Some(Type::Ref(true, inner))
-                                if matches!(&**inner, Type::Named(n)
+                // Closure19-e: the same through a trait
+                // bound on a type parameter (`g[i] = v` is
+                // `g.set(i, v)` when the bound declares
+                // `set`); the bound signature has `Self`
+                // substituted by the parameter.
+                let set_candidate: Option<(Option<String>, FnSig)> = match bt.deref() {
+                    Type::Named(owner) => self
+                        .method_sig_for(&owner, "set")
+                        .map(|(decl, sig)| (Some(decl), sig)),
+                    Type::Param(pname) => self
+                        .bound_operator_sig(&pname, "set")
+                        .map(|sig| (None, sig)),
+                    // Closure20-e: index assignment
+                    // through `dyn Trait` (`g[i] = v` is
+                    // the trait object's `set`).
+                    Type::Dyn(trait_name) => self
+                        .dyn_operator_sig(&trait_name, "set")
+                        .filter(|sig| !sig.is_async)
+                        .map(|sig| (None, sig)),
+                    _ => None,
+                };
+                if let Some((decl_owner, sig)) = set_candidate {
+                    let base_deref = bt.deref();
+                    let receiver_ok = matches!(
+                        sig.params.first(),
+                        Some(Type::Ref(true, inner))
+                            if matches!(&**inner, Type::Named(n)
+                                if matches!(&base_deref, Type::Named(owner)
                                     if Self::base_owner_name(n)
-                                        == Self::base_owner_name(&owner))
+                                        == Self::base_owner_name(owner)))
+                                || matches!(&**inner, Type::Param(n)
+                                    if matches!(&base_deref, Type::Param(o) if n == o))
+                                || matches!(&**inner, Type::Dyn(n)
+                                    if matches!(&base_deref, Type::Dyn(o) if n == o))
+                    );
+                    if sig.params.len() != 3
+                        || sig.is_async
+                        || !receiver_ok
+                        || sig.ret != Type::Unit
+                    {
+                        self.err(
+                            span,
+                            "E102",
+                            format!(
+                                "index assignment on {} needs `fn set(self: &mut Self, index, value) -> Unit`",
+                                bt.deref().display()
+                            ),
                         );
-                        if sig.params.len() != 3
-                            || sig.is_async
-                            || !receiver_ok
-                            || sig.ret != Type::Unit
-                        {
-                            self.err(
-                                span,
-                                "E102",
-                                format!(
-                                    "index assignment on {} needs `fn set(self: &mut Self, index, value) -> Unit`",
-                                    bt.deref().display()
-                                ),
-                            );
-                            self.check_expr(idx, None);
-                            return Type::Error;
-                        }
+                        self.check_expr(idx, None);
+                        return Type::Error;
+                    }
+                    if let Some(decl_owner) = &decl_owner {
                         self.check_deprecated(
                             span,
                             &format!("{decl_owner}$set"),
                             &format!("method `{decl_owner}::set`"),
                         );
-                        let idx_ty = sig.params[1].deref();
-                        let it = self.check_expr(idx, Some(&idx_ty));
-                        self.expect_type(idx.span, &idx_ty, &it.deref(), "index");
-                        let value_ty = sig.params[2].deref();
-                        if compound {
-                            match self.method_sig_for(&owner, "get") {
-                                Some((get_decl, get_sig))
-                                    if get_sig.params.len() == 2
-                                        && !get_sig.is_async
-                                        && get_sig.params[1].deref() == idx_ty
-                                        && get_sig.ret == value_ty =>
-                                {
+                    }
+                    let idx_ty = sig.params[1].deref();
+                    let it = self.check_expr(idx, Some(&idx_ty));
+                    self.expect_type(idx.span, &idx_ty, &it.deref(), "index");
+                    let value_ty = sig.params[2].deref();
+                    if compound {
+                        let get_candidate: Option<(Option<String>, FnSig)> = match bt.deref() {
+                            Type::Named(owner) => self
+                                .method_sig_for(&owner, "get")
+                                .map(|(decl, sig)| (Some(decl), sig)),
+                            Type::Param(pname) => self
+                                .bound_operator_sig(&pname, "get")
+                                .map(|sig| (None, sig)),
+                            Type::Dyn(trait_name) => self
+                                .dyn_operator_sig(&trait_name, "get")
+                                .filter(|sig| !sig.is_async)
+                                .map(|sig| (None, sig)),
+                            _ => None,
+                        };
+                        match get_candidate {
+                            Some((get_decl, get_sig))
+                                if get_sig.params.len() == 2
+                                    && !get_sig.is_async
+                                    && get_sig.params[1].deref() == idx_ty
+                                    && get_sig.ret == value_ty =>
+                            {
+                                if let Some(get_decl) = &get_decl {
                                     self.check_deprecated(
                                         span,
                                         &format!("{get_decl}$get"),
                                         &format!("method `{get_decl}::get`"),
                                     );
                                 }
-                                _ => {
-                                    self.err(
-                                        span,
-                                        "E102",
-                                        format!(
-                                            "compound assignment through an index of {} needs `fn get(self: &Self, {}) -> {}` beside `set`",
-                                            bt.deref().display(),
-                                            idx_ty.display(),
-                                            value_ty.display()
-                                        ),
-                                    );
-                                }
+                            }
+                            _ => {
+                                self.err(
+                                    span,
+                                    "E102",
+                                    format!(
+                                        "compound assignment through an index of {} needs `fn get(self: &Self, {}) -> {}` beside `set`",
+                                        bt.deref().display(),
+                                        idx_ty.display(),
+                                        value_ty.display()
+                                    ),
+                                );
                             }
                         }
-                        return value_ty;
                     }
+                    return value_ty;
                 }
                 let it = self.check_expr(idx, Some(&Type::Int));
                 self.expect_type(idx.span, &Type::Int, &it, "index");
@@ -11426,6 +11561,10 @@ impl Checker {
                     other => {
                         let hint = if matches!(other, Type::Named(_)) {
                             "; define `fn set(self: &mut Self, index, value) -> Unit` to enable index assignment"
+                        } else if matches!(other, Type::Param(_)) {
+                            "; add a trait bound declaring `fn set(self: &mut Self, index, value) -> Unit` to enable index assignment"
+                        } else if matches!(other, Type::Dyn(_)) {
+                            "; the trait must declare `fn set(self: &mut Self, index, value) -> Unit` to enable index assignment through `dyn`"
                         } else {
                             ""
                         };
@@ -11819,6 +11958,46 @@ impl Checker {
                         );
                     }
                 }
+                // Closure19-e: index read through a trait
+                // bound (`g[i]` is `g.get(i)` when the bound
+                // declares `get`); check_method's bound path
+                // validates receiver and index types, and
+                // monomorphisation resolves the concrete
+                // implementation in YIR.
+                if let Some(Type::Param(pname)) = self.guess_type(base).map(|t| t.deref()) {
+                    if self
+                        .bound_operator_sig(&pname, "get")
+                        .map(|sig| sig.params.len() == 2 && !sig.is_async)
+                        .unwrap_or(false)
+                    {
+                        return self.check_method(
+                            e.span,
+                            base,
+                            "get",
+                            std::slice::from_ref(idx.as_ref()),
+                            false,
+                        );
+                    }
+                }
+                // Closure20-e: index read through
+                // `dyn Trait` (`g[i]` is `g.get(i)`);
+                // check_method's dyn path validates the
+                // receiver and index types.
+                if let Some(Type::Dyn(trait_name)) = self.guess_type(base).map(|t| t.deref()) {
+                    if self
+                        .dyn_operator_sig(&trait_name, "get")
+                        .map(|sig| sig.params.len() == 2 && !sig.is_async)
+                        .unwrap_or(false)
+                    {
+                        return self.check_method(
+                            e.span,
+                            base,
+                            "get",
+                            std::slice::from_ref(idx.as_ref()),
+                            false,
+                        );
+                    }
+                }
                 let bt = self.check_expr_borrowed(base);
                 let it = self.check_expr(idx, Some(&Type::Int));
                 self.expect_type(idx.span, &Type::Int, &it, "index");
@@ -12103,6 +12282,46 @@ impl Checker {
             ExprKind::Index(base, idx) => {
                 if let Some(Type::Named(owner)) = self.guess_type(base).map(|t| t.deref()) {
                     if self.lookup_method(&owner, "get").is_some() {
+                        return self.check_method(
+                            e.span,
+                            base,
+                            "get",
+                            std::slice::from_ref(idx.as_ref()),
+                            false,
+                        );
+                    }
+                }
+                // Closure19-e: index read through a trait
+                // bound (`g[i]` is `g.get(i)` when the bound
+                // declares `get`); check_method's bound path
+                // validates receiver and index types, and
+                // monomorphisation resolves the concrete
+                // implementation in YIR.
+                if let Some(Type::Param(pname)) = self.guess_type(base).map(|t| t.deref()) {
+                    if self
+                        .bound_operator_sig(&pname, "get")
+                        .map(|sig| sig.params.len() == 2 && !sig.is_async)
+                        .unwrap_or(false)
+                    {
+                        return self.check_method(
+                            e.span,
+                            base,
+                            "get",
+                            std::slice::from_ref(idx.as_ref()),
+                            false,
+                        );
+                    }
+                }
+                // Closure20-e: index read through
+                // `dyn Trait` (`g[i]` is `g.get(i)`);
+                // check_method's dyn path validates the
+                // receiver and index types.
+                if let Some(Type::Dyn(trait_name)) = self.guess_type(base).map(|t| t.deref()) {
+                    if self
+                        .dyn_operator_sig(&trait_name, "get")
+                        .map(|sig| sig.params.len() == 2 && !sig.is_async)
+                        .unwrap_or(false)
+                    {
                         return self.check_method(
                             e.span,
                             base,
@@ -12718,6 +12937,16 @@ impl Checker {
                         return self.check_method(span, inner, method, &[], false);
                     }
                 }
+                // Closure20-e: unary operator through
+                // `dyn Trait` (`-v` is `v.neg()`).
+                Some(Type::Dyn(trait_name))
+                    if self
+                        .dyn_operator_sig(&trait_name, method)
+                        .map(|sig| sig.params.len() == 1 && !sig.is_async)
+                        .unwrap_or(false) =>
+                {
+                    return self.check_method(span, inner, method, &[], false);
+                }
                 _ => {}
             }
         }
@@ -12894,6 +13123,13 @@ impl Checker {
                 .bound_operator_sig(&pname, method)
                 .map(|sig| sig.params.len() == 2 && !sig.is_async)
                 .unwrap_or(false),
+            // Closure20-e: binary operator through
+            // `dyn Trait` (`a + b` is `a.add(&b)` when
+            // the trait declares `add`).
+            Some(Type::Dyn(trait_name)) => self
+                .dyn_operator_sig(&trait_name, method)
+                .map(|sig| sig.params.len() == 2 && !sig.is_async)
+                .unwrap_or(false),
             _ => false,
         }
     }
@@ -12914,6 +13150,10 @@ impl Checker {
                         .unwrap_or(false),
                     Some(Type::Param(pname)) => self
                         .bound_operator_sig(&pname, method)
+                        .map(|sig| matches!(sig.params.get(1), Some(Type::Ref(_, _))))
+                        .unwrap_or(false),
+                    Some(Type::Dyn(trait_name)) => self
+                        .dyn_operator_sig(&trait_name, method)
                         .map(|sig| matches!(sig.params.get(1), Some(Type::Ref(_, _))))
                         .unwrap_or(false),
                     _ => false,
@@ -15547,6 +15787,42 @@ impl Checker {
                     }
                     if crate::checker::type_contains_param(&sig.ret) {
                         self.err(span, "E205", format!("method `{method}` returns an associated type; that is not supported through `dyn {trait_name}` yet"));
+                    }
+                    // Closure20-e: `Self` through dyn is
+                    // supported at the top level only
+                    // (`Self`, `&Self`, `&mut Self` params
+                    // unwrap the trait object; a `Self`
+                    // return rewraps with the receiver's
+                    // vtable). Nested `Self` (e.g.
+                    // `List<Self>`) has no such meaning.
+                    fn dyn_contains(t: &Type) -> bool {
+                        match t {
+                            Type::Dyn(_) => true,
+                            Type::Ref(_, inner) => dyn_contains(inner),
+                            Type::List(e) | Type::Array(e, _) | Type::Option(e) => dyn_contains(e),
+                            Type::Result(a, b) => dyn_contains(a) || dyn_contains(b),
+                            Type::Tuple(ts) => ts.iter().any(dyn_contains),
+                            Type::Fn(_, ps, r) => ps.iter().any(dyn_contains) || dyn_contains(r),
+                            // Generic instance encoding
+                            // embeds argument type codes.
+                            Type::Named(n) => n.contains("$Dyn"),
+                            _ => false,
+                        }
+                    }
+                    fn dyn_top_level(t: &Type, trait_name: &str) -> bool {
+                        matches!(t, Type::Dyn(n) if n == trait_name)
+                            || matches!(t, Type::Ref(_, inner)
+                                if matches!(&**inner, Type::Dyn(n) if n == trait_name))
+                            || !dyn_contains(t)
+                    }
+                    if sig
+                        .params
+                        .iter()
+                        .skip(1)
+                        .any(|t| !dyn_top_level(t, &trait_name))
+                        || !dyn_top_level(&sig.ret, &trait_name)
+                    {
+                        self.err(span, "E205", format!("method `{method}` mentions `Self` nested inside another type; only top-level `Self`/`&Self`/`&mut Self` is supported through `dyn {trait_name}`"));
                     }
                     if let Some(self_ty) = sig.params.first().cloned() {
                         self.check_receiver(span, base, &bt, &self_ty, method, args);
