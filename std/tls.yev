@@ -804,6 +804,20 @@ fn tls_pick_sig_scheme(key_kind: Int, offered: &List<Int>, pss_only: Bool) -> In
         }
         return 0;
     }
+    if key_kind == X509_KEY_EC_P521 {
+        if tls_int_in(offered, 1539) {
+            return 1539;
+        }
+        return 0;
+    }
+    if key_kind == X509_KEY_ED448 {
+        // ed448 (0x0808) is a TLS 1.3 scheme here; the
+        // TLS 1.2 picker below deliberately returns 0.
+        if tls_int_in(offered, 2056) {
+            return 2056;
+        }
+        return 0;
+    }
     if key_kind != X509_KEY_RSA {
         return 0;
     }
@@ -844,6 +858,12 @@ fn tls_pick_sig_scheme12(key_kind: Int, offered: &List<Int>) -> Int {
         }
         return 0;
     }
+    if key_kind == X509_KEY_EC_P521 {
+        if tls_int_in(offered, 1539) {
+            return 1539;
+        }
+        return 0;
+    }
     if key_kind != X509_KEY_RSA {
         return 0;
     }
@@ -856,6 +876,29 @@ fn tls_pick_sig_scheme12(key_kind: Int, offered: &List<Int>) -> Int {
         i = i + 1;
     }
     return 0;
+}
+
+// DER SEQUENCE wrapping (long-form length when the body is
+// 128+ bytes, which a P-521 Ecdsa-Sig-Value always is).
+fn tls_der_sequence(body: &List<Int>) -> List<Int> {
+    var out: List<Int> = [48];
+    if body.len() < 128 {
+        out.push(body.len());
+    } else if body.len() < 256 {
+        out.push(129);
+        out.push(body.len());
+    } else {
+        out.push(130);
+        out.push(body.len() >> 8 & 255);
+        out.push(body.len() & 255);
+    }
+    return crypto_concat(&out, body);
+}
+
+fn tls_ecdsa_der(sig: &EcdsaSignature) -> List<Int> {
+    var der_body = tls_der_integer(&sig.r);
+    der_body = crypto_concat(&der_body, &tls_der_integer(&sig.s));
+    return tls_der_sequence(&der_body);
 }
 
 // Sign `message` with a certificate key, TLS 1.2 style:
@@ -901,11 +944,7 @@ fn tls_sign_digitally(key: &X509PrivateKey, message: &List<Int>, wanted_scheme: 
                 return Option::None;
             },
         };
-        var der_body = tls_der_integer(&sig.r);
-        der_body = crypto_concat(&der_body, &tls_der_integer(&sig.s));
-        signature.push(48);
-        signature.push(der_body.len());
-        signature = crypto_concat(&signature, &der_body);
+        signature = tls_ecdsa_der(&sig);
     } else if key.kind == X509_KEY_EC_P256 {
         scheme = 1027;
         let sig = match ecdsa_p256_sign_hash(&key.ec_private, message, tls_scheme_hash_id(scheme)) {
@@ -914,11 +953,24 @@ fn tls_sign_digitally(key: &X509PrivateKey, message: &List<Int>, wanted_scheme: 
                 return Option::None;
             },
         };
-        var der_body = tls_der_integer(&sig.r);
-        der_body = crypto_concat(&der_body, &tls_der_integer(&sig.s));
-        signature.push(48);
-        signature.push(der_body.len());
-        signature = crypto_concat(&signature, &der_body);
+        signature = tls_ecdsa_der(&sig);
+    } else if key.kind == X509_KEY_EC_P521 {
+        scheme = 1539;
+        let sig = match ecdsa_p521_sign_hash(&key.ec_private, message, 512) {
+            Some(value) => value,
+            None => {
+                return Option::None;
+            },
+        };
+        signature = tls_ecdsa_der(&sig);
+    } else if key.kind == X509_KEY_ED448 {
+        scheme = 2056;
+        signature = match ed448_sign(&key.ed_seed, message) {
+            Some(bytes) => bytes,
+            None => {
+                return Option::None;
+            },
+        };
     } else {
         return Option::None;
     }
@@ -964,7 +1016,7 @@ fn tls_verify_digitally(body: &List<Int>, leaf: &X509Certificate, message: &List
         return "";
     }
     if scheme == 1027 || scheme == 1283 || scheme == 1539 {
-        if leaf.key_kind != X509_KEY_EC_P256 && leaf.key_kind != X509_KEY_EC_P384 {
+        if leaf.key_kind != X509_KEY_EC_P256 && leaf.key_kind != X509_KEY_EC_P384 && leaf.key_kind != X509_KEY_EC_P521 {
             return "ECDSA signature with non-EC leaf";
         }
         // TLS 1.2 maps 0x0403 to ECDSA+SHA-256 for any EC
@@ -998,12 +1050,23 @@ fn tls_verify_digitally(body: &List<Int>, leaf: &X509Certificate, message: &List
             },
         };
         var verified = false;
-        if leaf.key_kind == X509_KEY_EC_P384 {
+        if leaf.key_kind == X509_KEY_EC_P521 {
+            verified = ecdsa_p521_verify_hash(&leaf.ec_x, &leaf.ec_y, message, &r, &s, tls_scheme_hash_id(scheme));
+        } else if leaf.key_kind == X509_KEY_EC_P384 {
             verified = ecdsa_p384_verify_hash(&leaf.ec_x, &leaf.ec_y, message, &r, &s, tls_scheme_hash_id(scheme));
         } else {
             verified = ecdsa_p256_verify_hash(&leaf.ec_x, &leaf.ec_y, message, &r, &s, tls_scheme_hash_id(scheme));
         }
         if !verified {
+            return "signature invalid";
+        }
+        return "";
+    }
+    if scheme == 2056 {
+        if leaf.key_kind != X509_KEY_ED448 {
+            return "Ed448 signature with non-Ed448 leaf";
+        }
+        if !ed448_verify(&leaf.public_key_bytes, message, &signature) {
             return "signature invalid";
         }
         return "";
@@ -1586,27 +1649,32 @@ fn tls_build_client_hello(params: &TlsHelloParams) -> List<Int> {
         extensions.push(0);
     }
     // signature_algorithms: rsa_pss_rsae_sha256/384/512,
-    // ecdsa_secp256r1_sha256, rsa_pkcs1_sha256/384/512.
+    // ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384,
+    // ecdsa_secp521r1_sha512, ed448, rsa_pkcs1_sha256/384/512.
     tls_push_u16(&mut extensions, 13);
-    tls_push_u16(&mut extensions, 18);
-    tls_push_u16(&mut extensions, 16);
+    tls_push_u16(&mut extensions, 22);
+    tls_push_u16(&mut extensions, 20);
     tls_push_u16(&mut extensions, 2052);
     tls_push_u16(&mut extensions, 2053);
     tls_push_u16(&mut extensions, 2054);
     tls_push_u16(&mut extensions, 1027);
     tls_push_u16(&mut extensions, 1283);
+    tls_push_u16(&mut extensions, 1539);
+    tls_push_u16(&mut extensions, 2056);
     tls_push_u16(&mut extensions, 1025);
     tls_push_u16(&mut extensions, 1281);
     tls_push_u16(&mut extensions, 1537);
     // signature_algorithms_cert: same set for chain signatures.
     tls_push_u16(&mut extensions, 50);
-    tls_push_u16(&mut extensions, 18);
-    tls_push_u16(&mut extensions, 16);
+    tls_push_u16(&mut extensions, 22);
+    tls_push_u16(&mut extensions, 20);
     tls_push_u16(&mut extensions, 2052);
     tls_push_u16(&mut extensions, 2053);
     tls_push_u16(&mut extensions, 2054);
     tls_push_u16(&mut extensions, 1027);
     tls_push_u16(&mut extensions, 1283);
+    tls_push_u16(&mut extensions, 1539);
+    tls_push_u16(&mut extensions, 2056);
     tls_push_u16(&mut extensions, 1025);
     tls_push_u16(&mut extensions, 1281);
     tls_push_u16(&mut extensions, 1537);
@@ -4759,10 +4827,12 @@ fn tls12_build_server_hello(random: &List<Int>, session_id: &List<Int>, suite: I
 }
 
 fn tls_der_integer(value: &List<Int>) -> List<Int> {
-    // Minimal DER INTEGER for a non-negative bignum.
-    var bytes = match crypto_bn_to_bytes_be(value, 64) {
+    // Minimal DER INTEGER for a non-negative bignum. Width 66
+    // covers P-521 (leading zeros are stripped below, so the
+    // smaller curves encode identically).
+    var bytes = match crypto_bn_to_bytes_be(value, 66) {
         Some(encoded) => encoded,
-        None => crypto_zeros(64),
+        None => crypto_zeros(66),
     };
     var start = 0;
     while start + 1 < bytes.len() && bytes[start] == 0 && (bytes[start + 1] & 128) == 0 {
@@ -4824,11 +4894,7 @@ fn tls_sign_certificate_verify(key: &X509PrivateKey, transcript_hash: &List<Int>
                 return Option::None;
             },
         };
-        var der_body = tls_der_integer(&sig.r);
-        der_body = crypto_concat(&der_body, &tls_der_integer(&sig.s));
-        signature.push(48);
-        signature.push(der_body.len());
-        signature = crypto_concat(&signature, &der_body);
+        signature = tls_ecdsa_der(&sig);
     } else if key.kind == X509_KEY_EC_P256 {
         scheme = 1027;
         let sig = match ecdsa_p256_sign_hash(&key.ec_private, &signed, tls_scheme_hash_id(scheme)) {
@@ -4837,11 +4903,24 @@ fn tls_sign_certificate_verify(key: &X509PrivateKey, transcript_hash: &List<Int>
                 return Option::None;
             },
         };
-        var der_body = tls_der_integer(&sig.r);
-        der_body = crypto_concat(&der_body, &tls_der_integer(&sig.s));
-        signature.push(48);
-        signature.push(der_body.len());
-        signature = crypto_concat(&signature, &der_body);
+        signature = tls_ecdsa_der(&sig);
+    } else if key.kind == X509_KEY_EC_P521 {
+        scheme = 1539;
+        let sig = match ecdsa_p521_sign_hash(&key.ec_private, &signed, 512) {
+            Some(value) => value,
+            None => {
+                return Option::None;
+            },
+        };
+        signature = tls_ecdsa_der(&sig);
+    } else if key.kind == X509_KEY_ED448 {
+        scheme = 2056;
+        signature = match ed448_sign(&key.ed_seed, &signed) {
+            Some(bytes) => bytes,
+            None => {
+                return Option::None;
+            },
+        };
     } else {
         return Option::None;
     }
@@ -4875,6 +4954,26 @@ fn tls_key_matches_leaf(key: &X509PrivateKey, leaf: &X509Certificate) -> Bool {
         let qx = crypto_bn_from_bytes_be(&crypto_slice(&public_key, 1, 48));
         let qy = crypto_bn_from_bytes_be(&crypto_slice(&public_key, 49, 48));
         return crypto_bn_cmp(&qx, &leaf.ec_x) == 0 && crypto_bn_cmp(&qy, &leaf.ec_y) == 0;
+    }
+    if key.kind == X509_KEY_EC_P521 {
+        let public_key = match p521_public_key(&key.ec_private) {
+            Some(bytes) => bytes,
+            None => {
+                return false;
+            },
+        };
+        let qx = crypto_bn_from_bytes_be(&crypto_slice(&public_key, 1, 66));
+        let qy = crypto_bn_from_bytes_be(&crypto_slice(&public_key, 67, 66));
+        return crypto_bn_cmp(&qx, &leaf.ec_x) == 0 && crypto_bn_cmp(&qy, &leaf.ec_y) == 0;
+    }
+    if key.kind == X509_KEY_ED448 {
+        let public_key = match ed448_public_key(&key.ed_seed) {
+            Some(bytes) => bytes,
+            None => {
+                return false;
+            },
+        };
+        return crypto_ct_equal(&public_key, &leaf.public_key_bytes);
     }
     if key.kind == X509_KEY_EC_P256 {
         let generator = crypto_p256_generator();
@@ -4944,7 +5043,7 @@ fn tls_load_server_credentials_pass(cert_chain_pem: &String, private_key_pem: &S
     let key = match x509_parse_private_key_pem_passphrase(private_key_pem, passphrase) {
         Some(parsed) => parsed,
         None => {
-            return tls_bad_credentials(&"cannot parse private key PEM (PKCS#8/PKCS#1/SEC 1, RSA 2048+ or EC P-256/P-384; encrypted PKCS#8 needs key_passphrase)");
+            return tls_bad_credentials(&"cannot parse private key PEM (PKCS#8/PKCS#1/SEC 1, RSA 2048+, EC P-256/P-384/P-521 or Ed448; encrypted PKCS#8 needs key_passphrase)");
         },
     };
     if !tls_key_matches_leaf(&key, &leaf) {
@@ -5326,7 +5425,7 @@ fn tls_select_handshake(config: &TlsServerConfig, credentials: &TlsServerCredent
                         usable = psk_key.len() > 0;
                     } else if has_credentials && auth == 1 && credentials.key.kind == X509_KEY_RSA && tls_pick_sig_scheme(X509_KEY_RSA, &hello.sig_schemes, false) > 0 {
                         usable = true;
-                    } else if has_credentials && auth == 2 && (credentials.key.kind == X509_KEY_EC_P256 || credentials.key.kind == X509_KEY_EC_P384) && tls_pick_sig_scheme12(credentials.key.kind, &hello.sig_schemes) > 0 {
+                    } else if has_credentials && auth == 2 && (credentials.key.kind == X509_KEY_EC_P256 || credentials.key.kind == X509_KEY_EC_P384 || credentials.key.kind == X509_KEY_EC_P521) && tls_pick_sig_scheme12(credentials.key.kind, &hello.sig_schemes) > 0 {
                         usable = true;
                     }
                     if usable {
