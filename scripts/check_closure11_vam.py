@@ -1063,12 +1063,12 @@ def check_onnx(exe, tmp):
           and np.allclose(data, exp4.flatten(), atol=2e-5),
           "ml: ONNX GlobalAveragePool", f"{data}")
     # Named rejections, not plausible wrong answers.
-    m5 = model([node("Resize", ["X"], ["Y"])], [])
+    m5 = model([node("RoiAlign", ["X"], ["Y"])], [])
     out = run_onnx(exe, tmp, "resize", m5, [1, 1, 2, 2],
                    [1.0, 2.0, 3.0, 4.0])
     ok, error, detail, shape, data = onnx_result(out)
     check(ok == "false" and error == 3
-          and detail == "Resize",
+          and detail == "RoiAlign",
           "ml: unsupported ONNX op named", str(out))
     m6 = model(
         [node("Pad", ["X", "pads"], ["Y"],
@@ -1077,8 +1077,11 @@ def check_onnx(exe, tmp):
     out = run_onnx(exe, tmp, "padrefl", m6, [1, 1, 2, 2],
                    [1.0, 2.0, 3.0, 4.0])
     ok, error, detail, shape, data = onnx_result(out)
-    check(ok == "false" and error == 5 and detail == "Pad",
-          "ml: Pad reflect rejected by name", str(out))
+    # Pad reflect joined the subset in closure batch 13.
+    check(ok == "true" and shape == [1, 1, 4, 4]
+          and list(data) == [4, 3, 4, 3, 2, 1, 2, 1,
+                             4, 3, 4, 3, 2, 1, 2, 1],
+          "ml: Pad reflect supported (batch 13)", str(out))
     m7 = model(
         [node("MaxPool", ["X"], ["Y"],
               [attr_ints("kernel_shape", [2, 2]),
@@ -1086,9 +1089,11 @@ def check_onnx(exe, tmp):
     out = run_onnx(exe, tmp, "ceil", m7, [1, 1, 3, 3],
                    list(range(9)))
     ok, error, detail, shape, data = onnx_result(out)
-    check(ok == "false" and error == 5
-          and detail == "MaxPool",
-          "ml: MaxPool ceil_mode rejected by name", str(out))
+    # Pool ceil_mode joined the subset in batch 13.
+    check(ok == "true" and shape == [1, 1, 2, 2]
+          and list(data) == [4, 5, 7, 8],
+          "ml: MaxPool ceil_mode supported (batch 13)",
+          str(out))
 
 
 def main():

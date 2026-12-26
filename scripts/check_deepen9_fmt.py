@@ -423,7 +423,7 @@ CRAFTED = [
      "    println(bad.len());\n"
      "    return 0;\n}\n",
      "3\n",
-     ["let bad = [\"80\", // index 0\n        \"ff\", // index 127\n        \"40\"]; // truncated"]),
+     ["let bad = [\"80\", // index 0\n        \"ff\", // index 127\n        \"40\" // truncated\n        ];"]),
     ("generic_default_named",
      "fn pick<T>(value: T, fallback: Int = 7) -> Int { return fallback; }\n"
      "fn main() -> Int {\n"

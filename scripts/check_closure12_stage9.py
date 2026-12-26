@@ -190,7 +190,7 @@ fn main() -> Int {
     return 0;
 }
 ''', ["let xs = [1, // one\n        2, // two\n        3];",
-      "compute(// first arg\n        xs[0], xs[1]); // second arg",
+      "compute(// first arg\n        xs[0], xs[1] // second arg\n        );",
       "if v > 0 && // positive\n        xs[2] > 0 {"],
         "fmt keeps intra-expression line comments in place",
         expected_out="12\n6\n")
