@@ -130,6 +130,25 @@ YAML/Markdown/Template، التوثيق والأمثلة.
 في الجداول أدناه (device/task/package/storage/security/media/
 plugin/ml/cloud/debugger والفصلان 8/9) صُححت في هذا المسار.
 
+تحديث دفعة الإغلاق 16 مسار E (2026-12-26، `closure16-e`،
+`docs/closure16-e.md`): أُعيد تدقيق الفصول الـ31 ضد الشجرة
+عند `34bf7cc` بفحص `yevc` المبني، فتبين أن صفوفًا قديمة
+متشائمة (octal وpipeline وlabels واستيراد alias/names/
+re-export/cfg والوسائط المسماة/الافتراضية/المتغيرة حتى على
+المستوردة وspread و`Array<T,N>` وextension وrecord/union
+وderive على الأنواع العامة كلها تعمل). أُقفلت أصغر بقايا
+الفصلين 5/14 القابلة للإغلاق هنا: ماكرو متغير الوسائط
+`macro m(first, rest...)`، تصدير الماكرو عبر الاستيراد
+(عادي/أسماء/alias بصيغة `lib::m!(...)`/متعدٍّ)،
+و`@deprecated` على الأنواع وحقول struct ومتغيرات enum
+مع إنفاذ E205 وإعفاء طرق المالك و`@allow(deprecated)`،
+وإصلاح فقدان الإهمال صامتًا تحت استيراد alias/names.
+لا إعادة تصنيف لأي فصل: العدّاد بلا تغيير (وثائقية
+2/29/30 منفذة، 13 مكتمل عدا إثبات الجهاز، الباقي جزئي،
+0/31 بمعنى الوثيقة الكامل). تكافؤ المترجم الذاتي لهذه
+الصيغ فجوة مسماة في `docs/closure16-e.md`. المحظور باقٍ:
+yev.net runtime وyev.device/media.
+
 ## ملخص الفصول
 
 31 فصلًا: **منفذ 3** (فصول وثائقية بطبيعتها)، **جزئي 28**،
@@ -149,13 +168,13 @@ plugin/ml/cloud/debugger والفصلان 8/9) صُححت في هذا المسا
 | 5 | ملفات ومشاريع ووحدات واستيراد | جزئي | `.yev`، `yev.toml`، `yev.lock`، `import "path"` و`import "pkg:name"` | لا `.yevi/.yepkg/.yevo/.yevmod/.yres/yev.workspace`، استيراد غني (مجمع/alias/إعادة تصدير/شرطي) وvisibility كاملة غير موجودة |
 | 6 | قواعد ورموز وكلمات محفوظة | جزئي | `docs/GRAMMAR.ebnf`، `src/lexer.rs`، `src/parser.rs`، f-strings، أعداد hex/binary | معرفات Unicode وأعداد octal ولواحق أنواع وقائمة كلمات الوثيقة الضخمة غير كاملة |
 | 7 | نظام الأنواع والقيم والبيانات | جزئي | Int8/16/32/Int=Int64، Byte/UInt16/32/64، Float32/Float=Float64، Char، Bool، String، Unit، List، Option، Result، struct/enum/class/trait، generics بـmonomorphization، closures، tuples؛ حرفيات بلاحقة وحرف/بايت، تحويلات صريحة مفحوصة، wrapping/saturating/checked (docs/NUMERIC_TYPES.md) | لا Int128/UInt128 ولا Float16 ولا Decimal ولا StringView/Bytes/Any/Dynamic ولا Array<T,N>/Map/Set كلغة ولا Slice/Span ولا record/union ولا تصنيف Unicode على Char |
-| 8 | دوال وإجراءات وتعبيرات | جزئي | دوال، closures وأنواع دوال، `?`، compound assignment، bitwise | وسائط مسماة/افتراضية/متغيرة وspread، overloading للدوال الحرة، generators/yield كسولة التقييم الفوري، operator overloading بالاصطلاح، closures وlocal fn (`docs/closure-langtools.md`)؛ لا pipeline، ولا overloading للطرق |
+| 8 | دوال وإجراءات وتعبيرات | جزئي | دوال، closures وأنواع دوال، `?`، compound assignment، bitwise | وسائط مسماة/افتراضية/متغيرة وspread، overloading للدوال الحرة، generators/yield كسولة التقييم الفوري، operator overloading بالاصطلاح كاملًا (حسابي/مقارنة/bitwise/shift وneg/not/bitnot، وcompound assignment عبر الطريقة، وindex assignment عبر `set` — closure17-e)، closures وlocal fn (`docs/closure-langtools.md`)، pipeline وoverloading للطرق؛ باقٍ: إرسال operator عبر `dyn Trait`/حد نوع عام، وتدقيق الفصل كاملًا ضد الوثيقة |
 | 9 | OOP وواجهات وأنماط | جزئي | struct/enum، `impl`، trait + `impl Trait` + bounds، وراثة class مفردة `extends` + `implements` مع إرسال ديناميكي و`super` و`abstract`/`final`/`sealed` ورؤية `pub`/`protected`/`private` وقيم افتراضية وتحويل صاعد/نازل مفحوص وخصائص افتراضية (`docs/INHERITANCE.md`، `scripts/check_inheritance.py` 60 فحصًا)، interface كاسم بديل لـtrait | record/union/actor/extension وgeneric classes وتمديدها و`@derive` على فئة موروثة و`super(...)` منفذة (`docs/closure-langtools.md`)؛ لا constructors/destructors بمعنى الوثيقة الكامل (RAII drop)، لا انعكاس وقت تشغيل عام |
 | 10 | تحكم وتطابق | جزئي | if/while/loop/for مدى وقائمة ونص، match بحراس وor-patterns وشمولية مفحوصة في Stage 0 | when/guard/defer/generators منفذة؛ لا labels، وiterators الكسولة في `std/collections` (Seq) لا كلغة |
 | 11 | ذاكرة وملكية وسلامة | جزئي | فاحص ملكية/استعارة بأكواد مجمدة (`src/checker.rs`)، RAII ضمني، بلا GC افتراضي | محافظ: لا أعمار كاملة/NLL، إرجاع مرجع ممنوع (قرار D4)، تسريبات محافظة في مسارات، لا unsafe مدقق ولا أدوات تسريب كاملة |
 | 12 | أخطاء واستثناءات وعقود | جزئي | Result/Option و`?` وpanic برسائل وخروج 101؛ عقود runtime كاملة بمعايير معلنة: requires/ensures/result/old، ثوابت فئات وحلقات، variant متناقص، وراثة عقود (pre أضعف/post أقوى)، مستويات فحص `--contracts=off\|pre\|ensure\|invariant\|all`، تشخيص بموقع file:line:col (`docs/CONTRACTS.md`، `scripts/check_contracts7.py`)؛ محرك اختبار خصائص `std/proptest.yev` (توليد/تقليص/بذرة/replay) | لا throws/try/catch؛ وراثة العقود لا تشمل pkg:/alias/cfg imports؛ لا إثبات ساكن؛ عقود async/actor/lazy مدعومة (ensures لكل عنصر في lazy)؛ لا اختبار stateful في proptest |
 | 13 | تزامن ومهام وتدفقات | مكتمل عدا إثبات الجهاز | spawn/Task/is_done، Channel MPMC + rendezvous (سعة 0)، select استقبال/إرسال، actors مع try/timeout/cancellable، async/await (thread-backed)، TaskScope/withTaskGroup، إلغاء تعاوني، Stream/ResultStream، Mutex/Atomic/Semaphore، Sendable ونسخ حدود الخيوط، إشراف OTP (`docs/closure-concurrent.md`، `scripts/check_closure_concurrent.py` 77 فحصًا/105 مقارنات، نموذج ذاكرة `docs/MEMORY_MODEL.md`) | إثبات Android/AArch64 وiOS ومجدول الخلفية في الموبايل (2)؛ async بلا executor، إلغاء تعاوني فقط، atomics seq-cst مدعومة بـmutex |
-| 14 | ميتابرامجة وماكرو وانعكاس | جزئي | annotations مؤثرة وderive وmacros وreflection وقت ترجمة (`tests/meta/`) | لا procedural macros ولا reflection وقت تشغيل؛ macros/reflection نفس الملف فقط |
+| 14 | ميتابرامجة وماكرو وانعكاس | جزئي | annotations مؤثرة وderive وmacros (متغيرة الوسائط ومصدّرة عبر الاستيراد عادي/أسماء/alias، closure16-e) وreflection وقت ترجمة و`@deprecated` على الأنواع/الحقول/المتغيرات | لا procedural macros ولا reflection وقت تشغيل؛ reflection نفس الملف فقط؛ ماكرو يستدعي ماكرو شقيقًا يعمل بالاستيراد العادي فقط |
 | 15 | حزم واعتماديات وسلسلة إمداد | جزئي | `yev.toml`/`yev.lock`، بصمات SHA-256، سجل محلي وHTTP/HTTPS (`YEV_REGISTRY`)، كاش offline يكشف التلف، إصدارات ثابتة؛ موجة 7: نشر فوق TLS بمصادقة توكن (بصمات SHA-256 فقط) وتوقيع Ed25519 إلزامي، ملكية وتثبيت موقّع، yank/unyank، سجل تدقيق بسلسلة بصمات (`docs/REGISTRY.md`، `scripts/check_registry7.py` 32 فحص TLS حقيقي) | لا نسخة مستضافة عامة (نطاق/شهادة عامة/تشغيل) ولا حسابات ذاتية/2FA/تدوير مفاتيح/بحث/واجهة ويب/حد معدلات؛ الخادم متسلسل اتصالًا واحدًا؛ التوقيع/SBOM/audit أضيفت في موجة الوثيقة ومتحقق منها في الدمج |
 | 16 | مترجم وIR وتحسين | جزئي | lexer/parser/checker/YIR 0.1 نصي SSA مع verifier إلزامي (`docs/YIR.md`)، `--opt` طي ثوابت وفروع ميتة، backend x86-64 وAArch64 | لا تحسينات الوثيقة الكاملة (inlining/devirtualization/escape/vectorization/LTO/PGO)، لا أوضاع Profile/Sanitized/Reproducible |
 | 17 | نواة وruntime وإدارة موارد | جزئي | runtime syscall فقط بلا libc في المسار الرسمي، مخصص، خيوط/قنوات | لا بيئات Embedded/WASM/Plugin، لا وحدات ديناميكية، لا scheduler بمعنى الوثيقة |

@@ -1,0 +1,64 @@
+// Closure batch 17 track C example: byte-mode named
+// regex groups, expiry-aware kv conditional writes,
+// Android runtime-permission decisions, and cloud
+// HTTP/2 pooling opt-in, imported together (device
+// proof last; no request is made here).
+import "../std/regex_closure11.yev";
+import "../std/kv.yev";
+import "../std/android_decisions.yev";
+import "../std/cloud.yev";
+
+fn span_str(s: Option<(Int, Int)>) -> String {
+    match s {
+        Some(p) => {
+            return to_string(p.0) + "," + to_string(p.1);
+        },
+        None => { return "none"; }
+    };
+}
+
+fn main() -> Int {
+    // Named groups in byte mode.
+    let re = regex11_compile(
+        &"(?-u)(?<word>[a-z]+)-(?P<num>[0-9]+)");
+    println("word=" + span_str(regex11_capture_named(
+        &re, &"xx abc-123", &"word")));
+    println("num=" + span_str(regex11_capture_named(
+        &re, &"xx abc-123", &"num")));
+    println("name1=" + regex11_group_name(&re, 1));
+
+    // Expiry-aware CAS: at now=2000 the key written
+    // with a 1000ms TTL at t=0 is absent.
+    let path = "/tmp/yev-closure17-example.kv";
+    remove_file(&path);
+    kv_put_ttl(&path, &"session", &"old", 1000, 0);
+    println("cas-at-expired=" + to_string(
+        kv_compare_and_swap_at(&path, &"session",
+            Option::None, Option::Some("new"), 2000)));
+    println("session=" + kv_get(&path, &"session"));
+    println("cas-at-live=" + to_string(
+        kv_compare_and_swap_at(&path, &"session",
+            Option::Some("new"), Option::Some("newer"),
+            2000)));
+    remove_file(&path);
+
+    // Android runtime-permission decisions.
+    let bt = and11_runtime_permission_decide(
+        31, &"bluetooth_scan", true, false, true, false);
+    println("bt-action=" + to_string(bt.action)
+        + " " + bt.permission);
+    let bg = and11_runtime_permission_decide(
+        34, &"location_background", true, false, true,
+        false);
+    println("bg-action=" + to_string(bg.action)
+        + " " + bg.permission);
+
+    // Cloud HTTP/2 + keep-alive pooling opt-in.
+    var client = cloud_client_new(&"localhost", 443);
+    cloud_set_http2(&mut client, true);
+    cloud_set_keep_alive(&mut client, true);
+    println("cloud-h2-pool=" + to_string(client.prefer_h2)
+        + "," + to_string(client.keep_alive));
+    cloud_close_pool(&mut client);
+    return 0;
+}

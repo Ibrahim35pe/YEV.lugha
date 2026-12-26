@@ -116,8 +116,14 @@ parent method outside the closure and capture the result).
 Associated functions (no `self`, e.g. constructors) are
 inherited and freely shadowed by a subclass — each subclass
 may define its own `new`. Marking one `override` is E102.
-Owning-receiver (`self: Self`) and `async` methods cannot be
-virtual or override (E102): async methods take `self` by value.
+Owning-receiver (`self: Self`) and `async` methods can be
+virtual and override (closure batch 15): dispatch selects the
+override by dynamic class id, the full subclass layout is
+preserved (no slicing), and an async receiver is deep-copied
+before crossing to the spawned thread, so mutations inside
+the method affect the copy. Associated functions still
+cannot be virtual. Calling an owning/async parent method
+through `super` remains restricted (`super` borrows).
 
 ### Override rules
 
@@ -339,8 +345,10 @@ partial, 3 documentary) — the counts do not change.
   `let ... else` (the parser cannot tell a downcast
   struct pattern from an exact one; use `Dog(d)` there).
 - Covariant return types are not allowed (invariant override
-  signatures); async/by-value/associated methods cannot be
-  virtual.
+  signatures); associated methods cannot be virtual.
+  Async/by-value virtual dispatch is supported in the
+  Stage 0 compiler (closure batch 15); self-host parity for
+  it remains a named gap.
 - Dispatch is closed-world class-id branching, not a
   separately-compiled vtable ABI; separately compiled class
   hierarchies are not supported.

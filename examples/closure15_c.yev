@@ -1,0 +1,46 @@
+// Closure batch 15 track C example: regex binary properties,
+// sort NaN sign / totalOrder, copysign NaN sign.
+import "../std/regex.yev";
+import "../std/sort.yev";
+import "../std/math.yev";
+import "../std/collections.yev";
+
+fn hit(pattern: &String, text: &String) -> Bool {
+    match regex_compile(pattern) {
+        Some(re) => {
+            match regex_search(&re, text) {
+                Some(m) => { return true; },
+                None => { return false; }
+            };
+        },
+        None => { return false; }
+    };
+    return false;
+}
+
+fn main() -> Int {
+    println("upper=" + to_string(hit(&"\\p{Uppercase}", &"A")));
+    println("math=" + to_string(hit(&"\\p{Math}", &"∑")));
+    println("hex-fullwidth=" + to_string(
+        hit(&"\\p{Hex_Digit}", &"ｆ")));
+    println("not-upper=" + to_string(
+        hit(&"\\p{Uppercase=false}", &"a")));
+    let neg_nan = float_from_bits(0 - 2251799813685248);
+    let neg_inf = 0.0 - (1.0 / 0.0);
+    println("neg-nan-below-neg-inf=" + to_string(
+        sort_float_total_compare(neg_nan, neg_inf) < 0));
+    var collections_less = false;
+    match compare_floats_total(&neg_nan, &neg_inf) {
+        Less => { collections_less = true; },
+        Equal => { },
+        Greater => { }
+    };
+    println("collections-agrees=" + to_string(collections_less));
+    println("copysign-neg-nan=" + to_string(
+        copysign_float(1.0, neg_nan)));
+    var xs: List<Float> = [1.0, neg_nan, 0.0 - 1.0];
+    sort_floats_total(&mut xs);
+    println("first-is-neg-nan=" + to_string(
+        xs[0] != xs[0] && float_bits(xs[0]) < 0));
+    return 0;
+}

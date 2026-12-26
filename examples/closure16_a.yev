@@ -1,0 +1,32 @@
+// Closure batch 16 track A: outside-developer example.
+// Recursive YAML anchors through the graph API, a Markdown
+// list-item reference definition, and a template with
+// cycler/do/custom filter.
+import "../std/yaml.yev";
+import "../std/markdown.yev";
+import "../std/template.yev";
+
+fn main() -> Int {
+    match yaml_parse_graph(&"&a\nname: root\nself: *a\n") {
+        Ok(g) => {
+            print(yaml_graph_dump(&g));
+            print("recursive: ");
+            println(yaml_graph_is_recursive(&g));
+        },
+        Err(e) => println(e)
+    };
+    print(md_to_html(&"- [yev]: https://example.com\n- [yev]\n"));
+    var ctx = tpl_map();
+    tpl_map_put(&mut ctx, &"items", tpl_from_strings(&["a", "b"]));
+    var filters: List<TplFile> = [
+        tpl_custom_def(&"bracket", &"'[' ~ value ~ ']'")];
+    var no_defs: List<TplFile> = [];
+    var no_tpl: List<TplFile> = [];
+    match tpl_render_custom(
+            &"{% set c = cycler('odd', 'even') %}{% for i in items %}{{ c.next() }}:{{ i | bracket }} {% endfor %}",
+            &ctx, &no_tpl, &filters, &no_defs) {
+        Ok(v) => println(v),
+        Err(e) => println(e)
+    };
+    return 0;
+}

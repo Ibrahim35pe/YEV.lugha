@@ -48,7 +48,14 @@ every Unicode script: \p{Arabic}, \p{sc=Arab},
 binary properties (Emoji, Emoji_Presentation,
 Emoji_Modifier, Emoji_Modifier_Base, Emoji_Component,
 Extended_Pictographic), all from UCD 15.1.0 Scripts.txt /
-ScriptExtensions.txt / emoji-data.txt. Unknown names are
+ScriptExtensions.txt / emoji-data.txt. Closure15 adds
+every remaining binary property in PropList.txt and
+DerivedCoreProperties.txt (Uppercase, Lowercase, Cased,
+Math, Hex_Digit, ID_Start, XID_Continue, Grapheme_Extend,
+Dash, Quotation_Mark, Pattern_Syntax, ...; 54 properties,
+scripts/gen_regex_props.py), the short aliases (Upper,
+Lower, Hex, AHex, Join_C, XIDS, ...), ASCII and Assigned,
+and the \p{Property=true/false} form. Unknown names are
 invalid patterns, never silently empty. Names match
 loosely (case, '_'/'-'/space ignored, UTS #18).
 \X matches exactly one grapheme cluster (UAX #29

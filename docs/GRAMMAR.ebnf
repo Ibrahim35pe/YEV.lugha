@@ -421,15 +421,80 @@ guard_stmt     = "guard" expr "else" block ;
    New error code: E205 = metaprogramming (annotation, derive,
    macro, reflection, named/default argument errors).
    Not implemented: runtime reflection, procedural macros,
-   derive on generic types, @deprecated on types, annotations
-   on fields/variants/trait methods, macro export across
-   imports, variadic macros/arguments, operator overloading. *)
+   annotations on trait methods and class fields, operator
+   overloading. (Derive on generic types, variadic arguments
+   and spread landed in later waves; see below.)
+
+   Closure16-e (chapters 5/14 smallest remainders):
+   - Variadic macros: `macro sum_all(first, rest...) => rest;`
+     The last parameter may be written `name...`; it collects
+     every remaining argument and substitutes as a list literal
+     of them (possibly empty), so a template `f(...rest)`
+     spreads them into a variadic call. Too few arguments and
+     a non-last variadic parameter are E205.
+   - Macro export across imports: a macro is exported like a
+     declaration. Plain and `pub import` bring it under its
+     own name (transitively through plain imports; diamond
+     imports of one definition dedupe); a names import
+     `import "x" { m as n };` brings only the listed macros,
+     renamed; an alias import is invoked as `lib::m!(...)`
+     with body references to the defining file's declarations
+     renamed to the loader's `lib$decl` form. Two imports
+     exporting the same macro name, or an imported macro
+     colliding with a local declaration, are E205 with the
+     remedy in the message. Remainder: a macro body invoking
+     a sibling macro works under plain import only; under
+     alias/names the sibling is not seeded under the name the
+     body uses.
+   - `@deprecated("...")` on a type declaration (struct,
+     enum, class, record, union, trait, type alias), on a
+     struct field and on an enum variant. Enforced E205 at
+     type references in signatures/bodies, struct literals,
+     field reads/writes, variant construction and patterns,
+     and trait implementation; the owner's own methods
+     (derive-generated included) and `@allow(deprecated)`
+     functions are exempt, exactly as for functions. The
+     formatter preserves field/variant annotations. Alias /
+     names imports now also preserve deprecation of ordinary
+     declarations (a meta-const renaming bug dropped it).
+
+   Closure17-e (chapter 8 operator set completed; the
+   "operator overloading" line above is superseded):
+   - Binary operators on a user type call the conventional
+     method on the left operand: + add, - sub, * mul, / div,
+     % rem, == eq, != ne (falling back to !eq), < lt, <= le,
+     > gt, >= ge, & bitand, | bitor, ^ bitxor, << shl,
+     >> shr. Unary: - neg, ! not, ~ bitnot. The method takes
+     self plus one argument (any receiver form, as before);
+     builtin numeric/String operands are unaffected.
+   - Compound assignment goes through the same method
+     (`&= |= ^= <<= >>=` are now lexed alongside the
+     arithmetic forms): `place op= v` is
+     `place = place.method(v)` with the
+     place evaluated once, for name/field/property/index
+     places. The method must take `self: &Self` and return
+     the place type (E102 with guidance otherwise; write
+     the binary form out for by-value/&mut receivers).
+   - Index assignment calls `set`: `g[i] = v` is
+     `g.set(i, v)` with base and index evaluated once,
+     mirroring index reads through `get`; index/value types
+     are the method's (String keys work). `set` must take
+     `self: &mut Self` and return Unit. Compound index
+     assignment additionally needs `get` returning the value
+     type `set` takes.
+   Remainders: operator dispatch through `dyn Trait` or a
+   generic type parameter bound, and overload choice among
+   several same-name operator methods for compound/index
+   forms (the method-table entry is used, as for the binary
+   form's lookup). *)
 annotation     = "@" ident [ "(" [ ann_arg { "," ann_arg } ] ")" ] ;
 ann_arg        = ident | string_lit ;
 annotated_item = { annotation } item ;
-macro_decl     = "macro" ident "(" [ ident { "," ident } ] ")"
+macro_decl     = "macro" ident "(" [ ident { "," ident }
+                 [ "," ident "..." ] | ident "..." ] ")"
                  "=>" expr ";" ;
-macro_call     = ident "!" "(" [ expr { "," expr } [ "," ] ] ")" ;
+macro_call     = [ ident "::" ] ident "!"
+                 "(" [ expr { "," expr } [ "," ] ] ")" ;
 reflection     = ( "field_names" | "field_count" | "variant_names"
                  | "variant_count" | "type_name" ) "!" "(" ident ")"
                | "has_field" "!" "(" ident "," string_lit ")" ;

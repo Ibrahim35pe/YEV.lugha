@@ -1,0 +1,81 @@
+import "../std/quic_live15.yev";
+import "../std/dns_signing14.yev";
+import "../std/maps.yev";
+import "../std/contacts_calendar.yev";
+import "../std/video.yev";
+import "../std/sensors.yev";
+import "../std/android_transport15.yev";
+fn hex(s: &String) -> String {
+    let digits = "0123456789abcdef";
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        out = out + digits.slice(b / 16, b / 16 + 1)
+            + digits.slice(b % 16, b % 16 + 1);
+        i = i + 1;
+    }
+    return out;
+}
+fn bytes_of(v: &List<Int>) -> String {
+    return crypto_string_of(v);
+}
+fn main() -> Int {
+    println(hex(&quic16_early_data_ext_client()));
+    println(hex(&quic16_early_data_ext_ticket(16384)));
+    println(quic16_early_data_ext_parse(
+        &quic16_early_data_ext_ticket(16384), true));
+    println(quic16_early_data_ext_parse(
+        &quic16_early_data_ext_client(), true));
+    println(quic16_psk_obfuscated_age(1000, 4294967000));
+    println(quic16_psk_age_within(
+        quic16_psk_obfuscated_age(1000, 4294967000),
+        4294967000, 1200, 500));
+    println(quic16_psk_age_within(
+        quic16_psk_obfuscated_age(1000, 7), 7, 5000, 500));
+    println(quic16_ecn_ack_valid(10, 2, 1, 12, 2, 3, 20));
+    println(quic16_ecn_ack_valid(10, 2, 1, 9, 2, 3, 20));
+    println(quic16_ecn_ack_valid(0, 0, 0, 15, 5, 1, 20));
+    println(quic16_pacing_delay_us(1200, 10000000));
+    println(hex(&dns16_nsec3_hash(
+        &bytes_of(&[7,101,120,97,109,112,108,101,3,99,111,109,0]), &bytes_of(&[170,187]), 10)));
+    println(dns16_base32hex_encode(&dns16_nsec3_hash(
+        &bytes_of(&[7,101,120,97,109,112,108,101,3,99,111,109,0]), &bytes_of(&[170,187]), 10)));
+    println(hex(&dns16_nsec3param_rdata(&bytes_of(&[170,187]), 10, true)));
+    println(hex(&dns16_nsec3_rdata(
+        &dns16_nsec3_hash(&bytes_of(&[7,101,120,97,109,112,108,101,3,99,111,109,0]),
+                          &bytes_of(&[170,187]), 10),
+        &bytes_of(&[0,2,64,1]), &bytes_of(&[170,187]), 10, false)));
+    println(maps16_tile_parent_x(5, 3));
+    println(maps16_tile_child_x(2, 2, true));
+    println(toInt(maps16_tile_bounds_west(0, 1) * 1000.0));
+    println(toInt(maps16_tile_bounds_north(0, 1) * 1000.0));
+    println(maps16_mvt_x_milli(0.0, 1, 1, 4096));
+    println(maps16_mvt_x_milli(-90.0, 1, 1, 4096));
+    var occ: List<Int> = [300, 100, 200, 200];
+    var rd: List<Int> = [400, 100];
+    var ex: List<Int> = [200];
+    let merged = cc16_occurrences_merge(&occ, &rd, &ex);
+    println(merged.len());
+    println(merged[0]);
+    println(merged[2]);
+    println(vid16_dash_template_expand(
+        &"seg-$RepresentationID$-$Number%04d$-$Time$.m4s$$",
+        &"v1", 7, 800000, 12345));
+    println(vid16_dash_template_expand(
+        &"$Foo$/$Bandwidth$", &"a", 1, 42, 0));
+    println(sens16_android_type_id(SENS_TYPE_GYROSCOPE));
+    println(sens16_android_type_id(SENS_TYPE_STEP_COUNTER));
+    println(sens16_android_type_id(999));
+    println(toInt(sens16_complementary_deg(
+        10.0, 20.0, 100, 13.0, 980) * 1000.0));
+    var uuids: List<Int> = [6157, 6158];
+    let ad = and16_ble_ad_encode(6, &"YEV", &uuids);
+    println(hex(&ad));
+    println(and16_ble_ad_find(&ad, 9));
+    println(hex(&and16_ble_ad_find(&ad, 3)));
+    println(and16_ble_ad_valid(&bytes_of(&[5,9,97,98])));
+    println(and16_ble_ad_encode(
+        6, &"123456789012345678901234567890", &uuids).len());
+    return 0;
+}

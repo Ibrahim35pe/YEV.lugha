@@ -1,0 +1,55 @@
+// Closure batch 17 track A example: variadic macros and
+// `@deprecated` on a type/field/variant, enforced the same
+// by Stage 0 and by the self-host parser/checker/compiler.
+// (Macro export across imports is covered by
+// scripts/check_closure17_a.py, which writes its own lib.)
+
+fn total(xs: ...Int) -> Int {
+    var s: Int = 0;
+    for x in xs {
+        s = s + x;
+    }
+    return s;
+}
+
+macro sum_all(xs...) => total(...xs);
+macro head_tail(first, rest...) => first + rest.len();
+
+@deprecated("use NewPoint")
+struct OldPoint {
+    x: Int,
+    @deprecated("use x") old_x: Int
+}
+
+impl OldPoint {
+    fn make() -> OldPoint {
+        return OldPoint { x: 3, old_x: 3 };
+    }
+    fn get(self: &Self) -> Int {
+        return self.old_x;
+    }
+}
+
+enum Mode {
+    Fast,
+    @deprecated("use Fast") Slow
+}
+
+impl Mode {
+    fn label(self: &Self) -> Int {
+        return match self {
+            Fast => 1,
+            Slow => 2
+        };
+    }
+}
+
+@allow(deprecated)
+fn main() -> Int {
+    println(sum_all!(10, 20, 12));
+    println(head_tail!(100, 1, 2));
+    let p: OldPoint = OldPoint::make();
+    println(p.get());
+    println(Mode::Slow.label());
+    return 0;
+}

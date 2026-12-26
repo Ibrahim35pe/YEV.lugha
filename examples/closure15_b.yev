@@ -1,0 +1,151 @@
+// Closure batch 15 track B outside-developer trial:
+// async/by-value virtual dispatch, contracts boolean
+// formulas + clamp, geo timezone decision, SCRAM
+// round-trip, UTF-16le SQLite with a subquery trigger.
+// Run with a database path:
+//   yevc build examples/closure15_b.yev -o /tmp/trial
+//   /tmp/trial /tmp/trial.db
+import "../std/contracts.yev";
+import "../std/geo.yev";
+import "../std/mqtt_broker.yev";
+import "../std/sqlite_write.yev";
+
+class Inner {
+    pub v: Int,
+    pub fn new(v: Int) -> Inner {
+        return Inner { v: v };
+    }
+}
+abstract class A {
+    pub base: Int,
+    pub tags: List<String>,
+    abstract async fn get(self: Self) -> Int;
+}
+class B extends A {
+    pub extra: Int,
+    pub inner: Inner,
+    pub fn new(base: Int, extra: Int) -> B {
+        var tags: List<String> = [];
+        tags.push("b");
+        return B { base: base, tags: tags, extra: extra,
+            inner: Inner::new(7) };
+    }
+    override async fn get(self: Self) -> Int {
+        var me = self;
+        me.base = me.base + 1000;
+        return me.base + me.extra + me.tags.len()
+            + me.inner.v;
+    }
+}
+
+async fn main() -> Int {
+    var a: A = B::new(3, 40);
+    println("async_dispatch " + to_string(await a.get()));
+
+    var hyps: List<String> = [];
+    hyps.push("x > 0 || x < 0");
+    let formula = contract_prove_linear(
+        &hyps, &"abs(x) >= 1");
+    println("formula_proven " + to_string(formula.status));
+    var no_hyps: List<String> = [];
+    let clamped = contract_prove_linear(
+        &no_hyps, &"clamp(x, 0, 10) <= 10");
+    println("clamp_proven " + to_string(clamped.status));
+
+    let decision = geo_timezone_decide(
+        &geo_point(30.0444, 31.2357));
+    println("timezone " + decision.zone
+        + " confidence="
+        + to_string(decision.confidence_milli));
+
+    let verifier = mqtt_scram_verifier(
+        &"alice", &"wonderland",
+        &"0123456789abcdef", 4096);
+    let bare = mqtt_scram_client_first_bare(
+        &"alice", &"trialNonce123456");
+    let server = mqtt_scram_server_first(
+        &verifier, &("n,," + bare),
+        &"serverNonceTrial42");
+    let client = mqtt_scram_client_final(
+        &"wonderland", &bare, &server.server_first);
+    let final = mqtt_scram_server_final(
+        &server, &client.client_final);
+    println("scram_roundtrip " + to_string(
+        final.ok && mqtt_scram_client_verify(
+            &client.expected_server_final, &final.data)));
+
+    var db = sqlitew_create_encoding(
+        &arg(1), 4096, &"UTF-16le");
+    if !db.ok {
+        println("db failed: " + db.error);
+        return 1;
+    }
+    println("utf16_encoding " + sqlitew_encoding(&db));
+    var cols: List<SqliteWColumn> = [];
+    cols.push(sqlitew_column(&"id", &"INTEGER"));
+    cols.push(sqlitew_column(&"x", &"INTEGER"));
+    var pk: List<String> = [];
+    pk.push("id");
+    if !sqlitew_create_table(&mut db, &"a", cols, pk) {
+        println(db.error);
+        return 1;
+    }
+    var cols2: List<SqliteWColumn> = [];
+    cols2.push(sqlitew_column(&"id", &"INTEGER"));
+    cols2.push(sqlitew_column(&"y", &"INTEGER"));
+    var pk2: List<String> = [];
+    pk2.push("id");
+    if !sqlitew_create_table(&mut db, &"b", cols2, pk2) {
+        println(db.error);
+        return 1;
+    }
+    var cols3: List<SqliteWColumn> = [];
+    cols3.push(sqlitew_column(&"id", &"INTEGER"));
+    cols3.push(sqlitew_column(&"msg", &"TEXT"));
+    var pk3: List<String> = [];
+    pk3.push("id");
+    if !sqlitew_create_table(&mut db, &"log", cols3, pk3) {
+        println(db.error);
+        return 1;
+    }
+    var i = 1;
+    while i <= 5 {
+        var row: List<SqliteValue> = [];
+        row.push(sqlitew_int(i));
+        row.push(sqlitew_int(i * 10));
+        let r = sqlitew_insert(&mut db, &"a", row);
+        if !r.ok {
+            println(r.error);
+            return 1;
+        }
+        i = i + 1;
+    }
+    if !sqlitew_create_trigger(&mut db,
+            &("CREATE TRIGGER trg AFTER INSERT ON b "
+                + "WHEN EXISTS (SELECT 1 FROM a "
+                + "WHERE a.x = NEW.y) "
+                + "BEGIN INSERT INTO log VALUES "
+                + "(NEW.id, 'sum=' || "
+                + "(SELECT sum(x) FROM a)); END")) {
+        println(db.error);
+        return 1;
+    }
+    var row: List<SqliteValue> = [];
+    row.push(sqlitew_int(1));
+    row.push(sqlitew_int(30));
+    let inserted = sqlitew_insert(&mut db, &"b", row);
+    if !inserted.ok {
+        println(inserted.error);
+        return 1;
+    }
+    let log_rows = sqlitew_rows(&mut db, &"log");
+    if log_rows.len() > 0 {
+        println("trigger_log "
+            + log_rows[0].record.values[1].s);
+    }
+    if !sqlitew_close(&mut db) {
+        println(db.error);
+        return 1;
+    }
+    return 0;
+}

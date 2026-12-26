@@ -1,0 +1,104 @@
+// Closure batch 16 track C example: byte-mode regex
+// captures through the (?-u) dispatcher, conditional
+// multi-key kv batch, Android notification/FGS/media
+// decisions, cloud HTTP/2 opt-in, and the biometric /
+// photo / media-session / mobile / parallel-sort
+// decision layers imported together (device proof last).
+import "../std/regex_closure11.yev";
+import "../std/kv.yev";
+import "../std/android_decisions.yev";
+import "../std/cloud.yev";
+import "../std/biometric.yev";
+import "../std/photo.yev";
+import "../std/media_session.yev";
+import "../std/mobile.yev";
+import "../std/sort.yev";
+import "../std/sort_parallel.yev";
+
+fn caps_str(caps: Option<List<Int>>) -> String {
+    match caps {
+        Some(xs) => {
+            var out = "";
+            var i = 0;
+            while i < xs.len() {
+                if i > 0 { out += ","; }
+                out += to_string(xs[i]);
+                i = i + 1;
+            }
+            return out;
+        },
+        None => { return "none"; }
+    };
+}
+
+fn main() -> Int {
+    // Byte captures: invalid UTF-8 is ordinary data.
+    var text = "id=";
+    text += byte_string(255);
+    text += "-42";
+    let re = regex11_compile(&"(?-u)(.)-([0-9]+)");
+    println("byte-caps=" + caps_str(
+        regex11_captures(&re, &text)));
+
+    // Conditional batch: both expectations must hold.
+    let path = "/tmp/yev-closure16-example.kv";
+    remove_file(&path);
+    kv_put(&path, &"balance", &"100");
+    let expected: List<KvExpectation> = [
+        KvExpectation { key: "balance",
+                        value: Option::Some("100") },
+        KvExpectation { key: "receipt",
+                        value: Option::None }
+    ];
+    let puts: List<KvPair> = [
+        KvPair { key: "balance", value: "80" },
+        KvPair { key: "receipt", value: "r-1" }
+    ];
+    println("batch-if=" + to_string(
+        kv_apply_batch_if(&path, &expected, &puts, &[])));
+    println("balance=" + kv_get(&path, &"balance"));
+    println("batch-if-stale=" + to_string(
+        kv_apply_batch_if(&path, &expected, &puts, &[])));
+    remove_file(&path);
+
+    // Android decisions (SDK 34 facts from the bridge).
+    let notif = and11_notification_decide(
+        34, true, false, true);
+    println("notif-action=" + to_string(notif.action)
+        + " " + notif.manifest_permission);
+    let fgs = and11_fgs_decide(34, &"mediaPlayback",
+        &"mediaPlayback", true, false, false);
+    println("fgs-action=" + to_string(fgs.action)
+        + " " + fgs.manifest_permission);
+    let media = and11_media_decide(
+        34, &"images", false, true, false);
+    println("media-access=" + to_string(media.access));
+
+    // Cloud HTTP/2 is opt-in; no request is made here.
+    var client = cloud_client_new(&"localhost", 443);
+    cloud_set_http2(&mut client, true);
+    println("cloud-h2=" + to_string(client.prefer_h2));
+
+    // Decision layers, evidence only.
+    println("bio-lockout=" + to_string(
+        bio_lockout_duration(2)));
+    println("photo-access=" + photo_access_name(
+        PHOTO_ACCESS_LIMITED));
+    var session = msess_new();
+    msess_add_item(&mut session, 1, &"Song", &"Artist",
+                   180000);
+    msess_select(&mut session, 1);
+    msess_prepare(&mut session);
+    println("msess-play=" + to_string(
+        msess_play(&mut session)));
+    var app = mob_app_new(&"com.example.yev", &"Demo", 1);
+    mob_app_add_screen(&mut app, &"home", &"/home", &"");
+    mob_app_set_entry(&mut app, &"home");
+    println("mob-route=" + mob_app_screen_route(
+        &app, &"home"));
+    var numbers: List<Int> = [5, 1, 4, 1, 3];
+    sort_ints_parallel_ex(&mut numbers, 2, 2);
+    println("sorted=" + to_string(numbers[0]) + ","
+        + to_string(numbers[4]));
+    return 0;
+}

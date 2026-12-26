@@ -1,0 +1,178 @@
+// Closure batch 16 track B outside-developer trial:
+// virtual property overrides, polygon time-zone
+// decision + gazetteer, game-net UDP transport on
+// loopback, and textured rendering with near-plane
+// clipping -- written the way an application
+// developer would use them.
+//
+// Build: yevc build examples/closure16_b.yev -o /tmp/c16b
+import "../std/geo.yev";
+import "../std/game.yev";
+import "../std/graphics3d.yev";
+
+abstract class Shape {
+    abstract get area -> Int;
+    pub final get kind -> String { return "shape"; }
+    pub get label -> String { return "shape"; }
+}
+class Square extends Shape {
+    pub side: Int = 4,
+    override get area -> Int {
+        return self.side * self.side;
+    }
+    override get label -> String {
+        return super.label + "-square";
+    }
+}
+class Circle extends Shape {
+    pub r: Int = 2,
+    override get area -> Int {
+        return 3 * self.r * self.r;
+    }
+}
+
+fn main() -> Int {
+    // Virtual properties dispatch through the base.
+    let shapes: List<Shape> = [Square {}, Circle {}];
+    println("areas " + to_string(shapes[0].area)
+        + " " + to_string(shapes[1].area)
+        + " " + shapes[0].label
+        + " " + shapes[0].kind);
+
+    // Polygon time zone: a caller-supplied boundary
+    // around Cairo, with a hole; inside the hole the
+    // anchor fallback answers and says so.
+    var ring: List<GeoPoint> = [];
+    ring.push(GeoPoint { lat: 29.0, lon: 30.0 });
+    ring.push(GeoPoint { lat: 29.0, lon: 32.5 });
+    ring.push(GeoPoint { lat: 31.5, lon: 32.5 });
+    ring.push(GeoPoint { lat: 31.5, lon: 30.0 });
+    var hole: List<GeoPoint> = [];
+    hole.push(GeoPoint { lat: 30.0, lon: 31.0 });
+    hole.push(GeoPoint { lat: 30.0, lon: 31.2 });
+    hole.push(GeoPoint { lat: 30.2, lon: 31.2 });
+    hole.push(GeoPoint { lat: 30.2, lon: 31.0 });
+    var rings: List<List<GeoPoint>> = [];
+    rings.push(ring);
+    rings.push(hole);
+    var polygons: List<GeoTimezonePolygon> = [];
+    polygons.push(GeoTimezonePolygon {
+        zone: "Africa/Cairo", country: "EG",
+        rings: rings
+    });
+    let inside = geo_timezone_decide_polygons(
+        &GeoPoint { lat: 30.05, lon: 31.6 },
+        &polygons);
+    println("tz " + inside.zone + " " + inside.source
+        + " matches=" + to_string(inside.matches));
+    let in_hole = geo_timezone_decide_polygons(
+        &GeoPoint { lat: 30.1, lon: 31.1 },
+        &polygons);
+    println("tz-hole " + in_hole.zone + " "
+        + in_hole.source);
+
+    // Gazetteer: reverse + forward decision.
+    var places: List<GeoPlace> = [];
+    places.push(GeoPlace {
+        name: "Cairo", country: "EG",
+        lat: 30.05, lon: 31.25, population: 10000000
+    });
+    places.push(GeoPlace {
+        name: "Giza", country: "EG",
+        lat: 30.01, lon: 31.21, population: 4000000
+    });
+    let near = geo_reverse_geocode(
+        &GeoPoint { lat: 30.04, lon: 31.24 },
+        &places, 50.0);
+    println("near " + near.name + " matches="
+        + to_string(near.matches));
+    let found = geo_geocode(&"cairo", &places);
+    println("geocode " + found.name + " "
+        + to_string(toInt(found.lat * 100.0)));
+
+    // Game-net UDP transport: two peers on loopback
+    // exchange a hello and an input packet.
+    var host = game_net_udp_bind(0);
+    var guest = game_net_udp_bind(0);
+    if host.fd < 0 || guest.fd < 0 {
+        println("udp bind FAILED");
+        return 1;
+    }
+    let hello = GameNetPacket {
+        kind: GAME_NET_HELLO, sender: 2, seq: 1,
+        ack: 0, ack_bits: 0, frame: 0, inputs: [],
+        checksum_frame: 0, state_checksum: 0
+    };
+    // Connected sockets both ways (the kernel then
+    // filters other senders).
+    let guest_connected = game_net_udp_connect(
+        &mut guest, &"127.0.0.1", host.local_port);
+    let host_connected = game_net_udp_connect(
+        &mut host, &"127.0.0.1", guest.local_port);
+    let sent = guest_connected && host_connected
+        && game_net_udp_send(&guest, &hello);
+    let got = game_net_udp_recv(&mut host, 2000);
+    println("udp sent=" + to_string(sent)
+        + " got=" + to_string(got.ok)
+        + " kind=" + to_string(got.packet.kind)
+        + " from=" + to_string(got.peer_port > 0));
+    var inputs: List<GameInput> = [];
+    inputs.push(GameInput {
+        buttons: 5, axis_x: 0.5, axis_y: 0.0 - 0.25
+    });
+    let reply = GameNetPacket {
+        kind: GAME_NET_INPUT, sender: 1, seq: 1,
+        ack: 1, ack_bits: 0, frame: 10,
+        inputs: inputs, checksum_frame: 9,
+        state_checksum: 12345
+    };
+    let _ = game_net_udp_send(&host, &reply);
+    let got2 = game_net_udp_recv(&mut guest, 2000);
+    println("udp reply=" + to_string(got2.ok)
+        + " frame=" + to_string(got2.packet.frame)
+        + " buttons="
+        + to_string(if got2.packet.inputs.len() > 0 {
+            got2.packet.inputs[0].buttons
+        } else {
+            0 - 1
+        }));
+    let _ = game_net_udp_close(&mut host);
+    let _ = game_net_udp_close(&mut guest);
+
+    // Textured triangle crossing the near plane: one
+    // vertex behind the camera, the visible part
+    // still draws (it was skipped whole before).
+    var mesh = g3_mesh_new();
+    let _ = g3_mesh_add_face(&mut mesh,
+        g3_vec(0.0 - 2.0, 0.0 - 1.0, 0.0),
+        g3_vec(2.0, 0.0 - 1.0, 0.0),
+        g3_vec(0.0, 1.0, 6.0),
+        gfx_rgb(255, 255, 255));
+    var texture = gfx_canvas_new(
+        2, 2, gfx_rgb(255, 0, 0));
+    texture.set_pixel(1, 0, gfx_rgb(0, 255, 0));
+    texture.set_pixel(0, 1, gfx_rgb(0, 0, 255));
+    texture.set_pixel(1, 1, gfx_rgb(255, 255, 0));
+    var uvs: List<Float> = [
+        0.0, 0.0, 1.0, 0.0, 0.5, 1.0
+    ];
+    let textured = G3TexturedMesh {
+        mesh: mesh, uvs: uvs, texture: texture
+    };
+    var screen = gfx_canvas_new(32, 32, 0);
+    let camera = g3_camera_new(
+        g3_vec(0.0, 0.0, 4.0), g3_vec(0.0, 0.0, 0.0));
+    let drawn = g3_render_textured(
+        &mut screen, &textured, &camera, false, false);
+    var painted = 0;
+    var i = 0;
+    while i < screen.pixels.len() {
+        if screen.pixels[i] != 0 {
+            painted = painted + 1;
+        }
+        i = i + 1;
+    }
+    println("textured drawn=" + to_string(drawn)
+        + " painted=" + to_string(painted));
+    return 0;
+}

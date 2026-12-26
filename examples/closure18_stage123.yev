@@ -1,0 +1,24 @@
+// Closure batch 18 track B: outside-developer example.
+// CommonMark delimiter-stack emphasis, full Unicode
+// template case mapping, explicit YAML complex keys.
+import "../std/markdown.yev";
+import "../std/template.yev";
+import "../std/yaml.yev";
+
+fn main() -> Int {
+    print(md_to_html(&"*a **b* c** and *foo *bar**\n"));
+    var ctx = tpl_map();
+    tpl_map_put(&mut ctx, &"s",
+        tpl_string(&"straße ǳenana οδυσσεύς"));
+    match tpl_render(
+            &"{{ s|upper }} / {{ s|title }} / {{ s|capitalize }}",
+            &ctx) {
+        Ok(v) => println(v),
+        Err(e) => println(e)
+    };
+    match yaml_parse(&"? [a, b]\n: 1\nplain: 2\n") {
+        Ok(v) => print(yaml_dump(&v)),
+        Err(e) => println(e)
+    };
+    return 0;
+}

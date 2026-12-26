@@ -1,0 +1,169 @@
+// Outside-developer trial for closure batch 15
+// track D (stages 12-13): a QUIC v2 connection
+// offering 0-RTT early data to a server that accepts
+// it, a TSIG-signed DNS UPDATE applied under a scoped
+// key, the first steps of root recursion with QNAME
+// minimisation, and the Android GATT queue plus
+// hot-reload transport framing -- the way an app
+// developer would call them.
+//
+// Build: yevc build examples/stage1213_closure15.yev \
+//          -o /tmp/stage1213_15
+import "../std/quic_live15.yev";
+import "../std/dns_update15.yev";
+import "../std/dns_root15.yev";
+import "../std/android_transport15.yev";
+
+fn bytes_of(text: &String) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < text.len() {
+        out.push(text.byte_at(i));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn main() -> Int {
+    // 1. QUIC v2 + 0-RTT. The TLS layer supplies the
+    // resumption PSK and ClientHello hash; here they
+    // are fixed test values.
+    let params = quic_default_transport_params();
+    var client = quic_new_conn(0 - 1, false, &params,
+        1200, 10000);
+    var server = quic_new_conn(0 - 1, true, &params,
+        1200, 10000);
+    client.local_cid = bytes_of(&"clientcid1");
+    client.peer_cid = bytes_of(&"servercid1");
+    server.local_cid = bytes_of(&"servercid1");
+    server.peer_cid = bytes_of(&"clientcid1");
+    var client_binding = quic15_binding_new(16);
+    var server_binding = quic15_binding_new(16);
+    let peer_versions = [QUIC_VERSION_1, QUIC_VERSION_2];
+    let client_dcid = bytes_of(&"servercid1");
+    let server_dcid = bytes_of(&"servercid1");
+    println(quic15_bind_version(&mut client,
+        &mut client_binding, &peer_versions,
+        &client_dcid) == QUIC_VERSION_2);
+    println(quic15_bind_chosen(&mut server,
+        &mut server_binding, QUIC_VERSION_2,
+        &server_dcid));
+    var psk: List<Int> = [];
+    var hello_hash: List<Int> = [];
+    var i = 0;
+    while i < 32 {
+        psk.push(65 + i);
+        hello_hash.push(97 + i);
+        i = i + 1;
+    }
+    let offered = quic15_client_offer_early(&mut client,
+        &mut client_binding, &psk, TLS_SUITE_AES128_GCM,
+        &hello_hash, QUIC_VERSION_2, 16384,
+        1048576, 262144, 16, 16);
+    println(offered.decision == QUIC_EARLY_ACCEPT);
+    let offer = QuicEarlyDataOffer {
+        ticket_version: QUIC_VERSION_2,
+        connection_version: QUIC_VERSION_2,
+        ticket_alpn: "h3",
+        connection_alpn: "h3",
+        max_early_data_size: 16384,
+        ticket_age_ms: 1000,
+        replay_window_ms: 10000,
+        seen_before: false,
+        remembered_max_data: 1048576,
+        offered_max_data: 1048576,
+        remembered_max_streams_bidi: 16,
+        offered_max_streams_bidi: 16
+    };
+    let accepted = quic15_server_accept_early(
+        &mut server, &mut server_binding, &offer, &psk,
+        TLS_SUITE_AES128_GCM, &hello_hash,
+        &bytes_of(&"ticket-identity"),
+        &bytes_of(&"client-random-0123456789ab"),
+        100000, 262144, 16);
+    println(accepted.decision == QUIC_EARLY_ACCEPT);
+    let sent = quic15_send_early_stream(&mut client,
+        &mut client_binding, 0,
+        &bytes_of(&"GET / HTTP/3"), true);
+    println(sent.ok);
+    let received = quic15_recv_early_packet(&mut server,
+        &mut server_binding, &sent.packet);
+    println(received.ok);
+    println(received.stream_bytes);
+    println(server.streams[0].recv_data.len());
+    println(quic15_client_early_verdict(&mut client,
+        &mut client_binding, true));
+
+    // 2. TSIG-signed UPDATE under a scoped key: the
+    // key may write A records under dyn.example.com
+    // and delete them, nothing else.
+    var zone = dns12_zone_new(&"example.com",
+        &"ns1.example.com", &"hostmaster.example.com",
+        100, 3600);
+    var policy = dns15_policy_new(true, false);
+    var allowed: List<Int> = [DNS_TYPE_A];
+    let key = Dns15UpdateKey {
+        key_name: "dyn-key.example.com",
+        algorithm: "hmac-sha256",
+        secret: "0123456789abcdef0123456789abcdef",
+        zone: "example.com",
+        subtree: "dyn.example.com",
+        allowed_types: allowed,
+        can_delete: true,
+        inception: 0,
+        expiration: 0,
+        source: DNS15_KEY_STATIC,
+        revoked: false
+    };
+    println(dns15_policy_add_key(&mut policy, &key)
+        .len());
+    var prereqs: List<DnsRawRecord> = [];
+    var ops: List<DnsUpdateOp> = [DnsUpdateOp {
+        kind: DNS_UPDATE_ADD,
+        name: "host.dyn.example.com",
+        rtype: DNS_TYPE_A,
+        ttl: 300,
+        rdata: dns_rdata_a(&"192.0.2.55")
+    }];
+    let update = dns_update_build(4242, &"example.com",
+        &prereqs, &ops);
+    let signed = dns_tsig_sign(&update,
+        &"dyn-key.example.com", &"hmac-sha256",
+        &"0123456789abcdef0123456789abcdef",
+        1700000000, 300, &"");
+    let applied = dns15_apply_signed_update(&mut zone,
+        &policy, &signed, 1700000000);
+    println(applied.applied);
+    println(applied.new_serial);
+    println(dns12_zone_lookup(&zone,
+        &"host.dyn.example.com", DNS_TYPE_A).len());
+
+    // 3. Root recursion: first minimised query goes
+    // to a root server asking for the TLD.
+    let hints = dns15_root_hints();
+    println(hints.len());
+    var recursion = dns15_recursion_new(
+        &"www.example.com", DNS_TYPE_A, &hints, false,
+        true);
+    let step = dns15_recursion_next(&mut recursion);
+    println(step.server);
+    println(step.ask_name);
+    println(step.recursion_desired);
+
+    // 4. Android: GATT bring-up order and a hot-reload
+    // chunk frame round trip.
+    var queue = and15_gatt_queue_new();
+    and15_gatt_connected(&mut queue);
+    println(and15_gatt_bringup(&mut queue, 517));
+    let first = and15_gatt_next(&mut queue, 1000);
+    println(first.op.kind == AND15_GATT_REQUEST_MTU);
+    let blocked = and15_gatt_next(&mut queue, 1000);
+    println(blocked.action == AND15_GATT_ACT_NONE);
+    let frame = and15_hr_frame_encode(
+        AND15_HR_FRAME_CHUNK, 7, 0, 1, &"bundle-bytes");
+    let decoded = and15_hr_frame_decode(&frame);
+    println(decoded.ok);
+    println(decoded.payload);
+    println(and15_is_loopback_host(&"127.0.0.1:5037"));
+    return 0;
+}

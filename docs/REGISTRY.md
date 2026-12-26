@@ -504,3 +504,24 @@ independent witness operation, OAuth/trusted publishing,
 a web UI, completed-install counts, external advisory
 sync. Spec chapter 15 remains partial overall; chapters
 0/31, counters unchanged by this batch.
+
+## Update — web UI + completed-install counts (closure batch 16, 2026-12-26)
+
+Superseding the "a web UI, completed-install counts"
+remainders above: `GET /ui` and `GET /ui/packages/{name}`
+serve a read-only, HTML-escaped browse/search and package
+page over the same data as the JSON routes (blocked
+packages hidden/refused as in search), and
+`POST /packages/{name}/{version}/installed` records a
+client report sent after fetch+verify+install, counted in
+`.registry/installs.json` separately from `downloads`
+(metadata/file requests) and exposed as `installs` in the
+package index, search results and the web UI. Yanked
+versions refuse the report (410). It is a client report,
+rate-limited per IP and per credential, not proof against
+a determined inflator. Verified by the
+`closure16_web_ui_and_completed_install_counts` unit test
+in `src/tools.rs`; detail in `docs/closure16-a.md`. Still
+not claimed: a hosted public instance, mail delivery
+wiring, independent witness operation, OAuth/trusted
+publishing, external advisory sync. Counters unchanged.
