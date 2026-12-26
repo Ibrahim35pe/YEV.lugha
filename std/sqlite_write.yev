@@ -121,8 +121,15 @@
 // rebuild at commit, a named subset of SQLite's page-move
 // truncation with the same file-level result).
 //
-// Honest gaps (partial, by name): no virtual tables
-// (refused for DML, preserved untouched), no
+// Closure batch 11 (stage 4) adds virtual tables:
+// rtree/rtree_i32 full DML in SQLite's shadow format,
+// fts5/fts4/fts3 and dbstat creation with exact shadow
+// schema (SQLite then performs MATCH/DML), drop, rename
+// and VACUUM for all of them; FTS index DML and dbstat
+// rows through this writer are refused by name (see the
+// virtual-table section at the end of this unit).
+//
+// Honest gaps (partial, by name): no
 // subqueries or aggregates in CHECK/WHEN/trigger
 // expressions (all refused by name, never silently
 // skipped), ALTER
@@ -3270,7 +3277,43 @@ fn sqlitew_parse_create_table(sql: &String, root_page: Int)
     }
     table.name = name_tok.text.slice(0, name_tok.text.len());
     if table.virtual {
-        table.error = "virtual table: " + table.name;
+        // Closure batch 11: virtual tables parse with their
+        // declared columns; module semantics live in the
+        // virtual-table section at the end of this unit.
+        let vtab = sqlitew_vtab_parse(sql, &table.name);
+        if !vtab.ok {
+            table.error = vtab.error.slice(
+                0, vtab.error.len());
+            return sqlitew_copy_table(&table);
+        }
+        var vi = 0;
+        while vi < vtab.columns.len() {
+            var decl = "";
+            if sqlitew_vtab_is_rtree(&vtab.module_name) {
+                if vi == 0 {
+                    decl = "INTEGER";
+                } else if vtab.aux_start < 0
+                        || vi < vtab.aux_start {
+                    decl = if sqlitew_sql_upper(
+                            &vtab.module_name)
+                            == "RTREE_I32" {
+                        "INTEGER"
+                    } else {
+                        "REAL"
+                    };
+                }
+            }
+            table.columns.push(sqlitew_column(
+                &vtab.columns[vi], &decl));
+            vi = vi + 1;
+        }
+        if sqlitew_vtab_is_rtree(&vtab.module_name)
+                && table.columns.len() > 0 {
+            table.ipk_index = 0;
+            table.columns[0].primary_key = true;
+        }
+        table.ok = true;
+        table.error = "";
         return sqlitew_copy_table(&table);
     }
     pos = sqlitew_sql_skip_ws(sql, pos);
@@ -8809,9 +8852,13 @@ fn sqlitew_check_writable_inner(db: &mut SqliteWDb,
         return sqlitew_fail(db, &table.error);
     }
     if table.virtual {
+        let vtab = sqlitew_vtab_of(table);
+        if sqlitew_vtab_is_rtree(&vtab.module_name) {
+            db.error = "";
+            return true;
+        }
         return sqlitew_fail(db,
-            &("virtual table is not supported for writing: "
-                + table.name));
+            &sqlitew_vtab_write_refusal(&vtab));
     }
     // STRICT tables are writable: types are enforced in
     // prepare_insert/prepare_update (closure stage 4).
@@ -9389,7 +9436,7 @@ fn sqlitew_create_index_inner(db: &mut SqliteWDb, name: &String,
     }
     if table.virtual {
         return sqlitew_fail(db,
-            &"cannot create index on this table");
+            &"virtual tables may not be indexed");
     }
     var index = SqliteWIndex {
         name: name.slice(0, name.len()),
@@ -9604,8 +9651,8 @@ fn sqlitew_drop_table_inner(db: &mut SqliteWDb,
         let parsed = sqlitew_parse_create_table(
             &found.entry.sql, found.entry.root_page);
         if parsed.virtual {
-            return sqlitew_fail(db,
-                &"virtual table cannot be dropped by this writer");
+            return sqlitew_drop_virtual_inner(
+                db, &found.entry);
         }
     }
     // With foreign_keys on, DROP TABLE runs an implicit
@@ -12777,6 +12824,18 @@ fn sqlitew_insert(db: &mut SqliteWDb, table_name: &String,
             db, &view, &no_names, &row, true);
         return sqlitew_finish_view_result(db, &result);
     }
+    if table.virtual {
+        let vtab = sqlitew_vtab_of(&table);
+        if !sqlitew_vtab_is_rtree(&vtab.module_name) {
+            sqlitew_rollback_statement(db);
+            return sqlitew_result_error(
+                &sqlitew_vtab_write_refusal(&vtab));
+        }
+        var vno_names: List<String> = [];
+        let vresult = sqlitew_rtree_insert_inner(
+            db, &vtab, &vno_names, &row, true);
+        return sqlitew_finish_view_result(db, &vresult);
+    }
     if !sqlitew_check_writable_table(db, &table) {
         let message = db.error.slice(0, db.error.len());
         sqlitew_rollback_statement(db);
@@ -12813,6 +12872,17 @@ fn sqlitew_insert_cols(db: &mut SqliteWDb, table_name: &String,
         let result = sqlitew_view_insert_inner(
             db, &view, &col_names, &values, false);
         return sqlitew_finish_view_result(db, &result);
+    }
+    if table.virtual {
+        let vtab = sqlitew_vtab_of(&table);
+        if !sqlitew_vtab_is_rtree(&vtab.module_name) {
+            sqlitew_rollback_statement(db);
+            return sqlitew_result_error(
+                &sqlitew_vtab_write_refusal(&vtab));
+        }
+        let vresult = sqlitew_rtree_insert_inner(
+            db, &vtab, &col_names, &values, false);
+        return sqlitew_finish_view_result(db, &vresult);
     }
     if !sqlitew_check_writable_table(db, &table) {
         let message = db.error.slice(0, db.error.len());
@@ -12867,6 +12937,38 @@ fn sqlitew_insert_many(db: &mut SqliteWDb, table_name: &String,
             sqlitew_end_statement(db);
         }
         return sqlitew_result_ok(0, 0);
+    }
+    if table.virtual {
+        let vtab = sqlitew_vtab_of(&table);
+        if !sqlitew_vtab_is_rtree(&vtab.module_name) {
+            sqlitew_rollback_statement(db);
+            return sqlitew_result_error(
+                &sqlitew_vtab_write_refusal(&vtab));
+        }
+        var vno_names: List<String> = [];
+        var vlast = 0;
+        var vchanges = 0;
+        var vi = 0;
+        while vi < rows.len() {
+            let vresult = sqlitew_rtree_insert_inner(
+                db, &vtab, &vno_names, &rows[vi], true);
+            if !vresult.ok {
+                sqlitew_statement_failed(
+                    db, &vresult.error);
+                return sqlitew_copy_result(&vresult);
+            }
+            vlast = vresult.rowid;
+            vchanges = vchanges + vresult.changes;
+            vi = vi + 1;
+        }
+        if rows.len() > 0 {
+            if !sqlitew_finish_statement(db, true) {
+                return sqlitew_result_error(&db.error);
+            }
+        } else {
+            sqlitew_end_statement(db);
+        }
+        return sqlitew_result_ok(vlast, vchanges);
     }
     if !sqlitew_check_writable_table(db, &table) {
         let message = db.error.slice(0, db.error.len());
@@ -13291,6 +13393,18 @@ fn sqlitew_update_where(db: &mut SqliteWDb,
             &set_cols, &set_values);
         return sqlitew_finish_view_result(db, &result);
     }
+    if table.virtual {
+        let vtab = sqlitew_vtab_of(&table);
+        if !sqlitew_vtab_is_rtree(&vtab.module_name) {
+            sqlitew_rollback_statement(db);
+            return sqlitew_result_error(
+                &sqlitew_vtab_write_refusal(&vtab));
+        }
+        let vresult = sqlitew_rtree_modify_inner(
+            db, &vtab, where_col, op, &where_value,
+            &set_cols, &set_values, false);
+        return sqlitew_finish_view_result(db, &vresult);
+    }
     if !sqlitew_check_writable_table(db, &table) {
         let message = db.error.slice(0, db.error.len());
         sqlitew_rollback_statement(db);
@@ -13372,6 +13486,20 @@ fn sqlitew_delete_where(db: &mut SqliteWDb,
             &no_cols, &no_values);
         return sqlitew_finish_view_result(db, &result);
     }
+    if table.virtual {
+        let vtab = sqlitew_vtab_of(&table);
+        if !sqlitew_vtab_is_rtree(&vtab.module_name) {
+            sqlitew_rollback_statement(db);
+            return sqlitew_result_error(
+                &sqlitew_vtab_write_refusal(&vtab));
+        }
+        var vno_cols: List<String> = [];
+        var vno_values: List<SqliteValue> = [];
+        let vresult = sqlitew_rtree_modify_inner(
+            db, &vtab, where_col, op, &where_value,
+            &vno_cols, &vno_values, true);
+        return sqlitew_finish_view_result(db, &vresult);
+    }
     if !sqlitew_check_writable_table(db, &table) {
         let message = db.error.slice(0, db.error.len());
         sqlitew_rollback_statement(db);
@@ -13444,6 +13572,24 @@ fn sqlitew_update_rowid(db: &mut SqliteWDb,
         sqlitew_rollback_statement(db);
         db.error = message.slice(0, message.len());
         return sqlitew_result_error(&message);
+    }
+    if table.virtual {
+        let vtab = sqlitew_vtab_of(&table);
+        let vresult = sqlitew_rtree_modify_inner(
+            db, &vtab, &vtab.columns[0], DB_OP_EQ,
+            &sqlitew_int(rowid), &set_cols, &set_values,
+            false);
+        return sqlitew_finish_view_result(db, &vresult);
+    }
+    if table.virtual {
+        let vtab = sqlitew_vtab_of(&table);
+        var vno_cols: List<String> = [];
+        var vno_values: List<SqliteValue> = [];
+        let vresult = sqlitew_rtree_modify_inner(
+            db, &vtab, &vtab.columns[0], DB_OP_EQ,
+            &sqlitew_int(rowid), &vno_cols, &vno_values,
+            true);
+        return sqlitew_finish_view_result(db, &vresult);
     }
     if table.without_rowid {
         sqlitew_rollback_statement(db);
@@ -13565,6 +13711,9 @@ fn sqlitew_rows(db: &mut SqliteWDb,
         sqlitew_fail(db, &table.error);
         return [];
     }
+    if table.virtual {
+        return sqlitew_vtab_rows(db, &table);
+    }
     db.error = "";
     let rows = sqlitew_scan_rows(db, &table);
     if db.error.len() > 0 {
@@ -13597,6 +13746,13 @@ fn sqlitew_count(db: &mut SqliteWDb, table_name: &String) -> Int {
     if !table.ok {
         sqlitew_fail(db, &table.error);
         return 0 - 1;
+    }
+    if table.virtual {
+        let vrows = sqlitew_vtab_rows(db, &table);
+        if db.error.len() > 0 {
+            return 0 - 1;
+        }
+        return vrows.len();
     }
     db.error = "";
     let rows = sqlitew_scan_rows(db, &table);
@@ -17200,8 +17356,8 @@ fn sqlitew_drop_trigger(db: &mut SqliteWDb,
 
 // Rebuild the database compactly: same schema SQL verbatim,
 // same rowids and record payloads, no freelist. Views and
-// triggers are carried over; virtual/WITHOUT ROWID tables
-// and expression/partial indexes are refused.
+// triggers are carried over; virtual tables keep their
+// rootpage-0 schema row and shadow tables.
 fn sqlitew_vacuum_inner(db: &mut SqliteWDb) -> Bool {
     return sqlitew_vacuum_inner_ex(
         db, true, db.auto_vacuum);
@@ -17243,9 +17399,17 @@ fn sqlitew_vacuum_inner_ex(db: &mut SqliteWDb,
                 return sqlitew_fail(db, &table.error);
             }
             if table.virtual {
-                return sqlitew_fail(db,
-                    &("VACUUM does not support this table: "
-                        + table.name));
+                // Virtual table: schema row with rootpage
+                // 0; its shadow tables are ordinary tables
+                // copied in this same pass.
+                if !sqlitew_insert_schema_row(&mut temp,
+                        &"table", &entries[i].name,
+                        &entries[i].tbl_name, 0, true,
+                        &entries[i].sql) {
+                    return sqlitew_fail(db, &temp.error);
+                }
+                i = i + 1;
+                continue;
             }
             let root = sqlitew_alloc_page(&mut temp);
             if root == 0 {
@@ -17734,7 +17898,7 @@ fn sqlitew_alter_begin(db: &mut SqliteWDb,
     if table.virtual {
         sqlitew_rollback_statement(db);
         sqlitew_fail(db,
-            &"virtual table cannot be altered by this writer");
+            &"virtual tables may not be altered");
         table.ok = false;
         return sqlitew_copy_table(&table);
     }
@@ -17898,6 +18062,12 @@ fn sqlitew_rename_table(db: &mut SqliteWDb, old_name: &String,
                         new_name: &String) -> Bool {
     if !db.ok {
         return sqlitew_fail(db, &"database is not open");
+    }
+    var probe = sqlitew_load_table(db, old_name);
+    if probe.ok && probe.virtual {
+        sqlitew_begin_statement(db);
+        return sqlitew_rename_virtual_inner(
+            db, &probe, new_name);
     }
     var table = sqlitew_alter_begin(db, old_name);
     if !table.ok {
@@ -18487,6 +18657,2192 @@ fn sqlitew_drop_column(db: &mut SqliteWDb,
     if !sqlitew_update_schema_entry(db, &entry) {
         let message = db.error.slice(0, db.error.len());
         return sqlitew_alter_fail(db, &message);
+    }
+    return sqlitew_alter_finish(db);
+}
+
+// ---- Virtual tables (closure batch 11, stage 4) ----
+//
+// Supported modules, matching what Python sqlite3 (3.45.1)
+// ships: rtree / rtree_i32 (full create/insert/update/
+// delete/rows/count/drop/rename/VACUUM, shadow tables
+// maintained in SQLite's own format), fts5 / fts4 / fts3
+// (create with exact shadow schema and initial rows, drop,
+// rename, VACUUM, content rows read through sqlitew_rows;
+// DML into the FTS index itself is refused by name -- the
+// segment format is not written here, so a database this
+// writer creates is then fully usable by SQLite, which
+// performs MATCH queries and further DML), and dbstat
+// (create/drop/rename; the table is computed by SQLite
+// from the b-trees, sqlitew_rows refuses by name).
+// Unknown modules parse (so VACUUM preserves them) but
+// create/DML/drop refuse with SQLite's "no such module".
+//
+// R*Tree maintenance is a deterministic rebuild of the
+// shadow tables on every mutation (the writer already
+// holds the whole image): entries sorted by first-dimension
+// centre then id, packed into leaves of at most
+// floor((node_len-4)/cell_len) cells where
+// node_len = min(page_size-64, 4+51*cell_len) -- the node
+// size SQLite itself computes, verified against Python
+// sqlite3 at page sizes 512..4096 and 1..5 dimensions.
+// Internal cells carry the child nodeno and the union
+// bounding box; root is nodeno 1; _rowid maps id to leaf
+// (plus auxiliary columns), _parent maps nodeno to parent.
+// The resulting tree is not byte-identical to SQLite's
+// incremental splits, but it is a valid R*Tree: SQLite
+// range queries, further DML and integrity_check all pass
+// on it (checked both directions).
+
+struct SqliteWVtab {
+    ok: Bool,
+    error: String,
+    name: String,
+    module_name: String,
+    args: List<String>,
+    columns: List<String>,
+    // rtree: index of first auxiliary column, -1 when none.
+    aux_start: Int,
+    // fts5/fts4/fts3 external content table; "" = normal
+    // content, "-" = contentless (fts5 content='').
+    content_table: String,
+    content_rowid: String
+}
+fn sqlitew_vtab_error(name: &String,
+                      message: &String) -> SqliteWVtab {
+    return SqliteWVtab {
+        ok: false, error: message.slice(0, message.len()),
+        name: name.slice(0, name.len()), module_name: "",
+        args: [], columns: [], aux_start: 0 - 1,
+        content_table: "", content_rowid: ""
+    };
+}
+fn sqlitew_copy_vtab(v: &SqliteWVtab) -> SqliteWVtab {
+    var args: List<String> = [];
+    var i = 0;
+    while i < v.args.len() {
+        args.push(v.args[i].slice(0, v.args[i].len()));
+        i = i + 1;
+    }
+    var columns: List<String> = [];
+    i = 0;
+    while i < v.columns.len() {
+        columns.push(v.columns[i].slice(
+            0, v.columns[i].len()));
+        i = i + 1;
+    }
+    return SqliteWVtab {
+        ok: v.ok, error: v.error.slice(0, v.error.len()),
+        name: v.name.slice(0, v.name.len()),
+        module_name: v.module_name.slice(0, v.module_name.len()),
+        args: args, columns: columns,
+        aux_start: v.aux_start,
+        content_table: v.content_table.slice(
+            0, v.content_table.len()),
+        content_rowid: v.content_rowid.slice(
+            0, v.content_rowid.len())
+    };
+}
+fn sqlitew_vtab_known_module(module_name: &String) -> Bool {
+    let m = sqlitew_sql_upper(module_name);
+    return m == "RTREE" || m == "RTREE_I32" || m == "FTS5"
+        || m == "FTS4" || m == "FTS3" || m == "DBSTAT";
+}
+fn sqlitew_vtab_is_rtree(module_name: &String) -> Bool {
+    let m = sqlitew_sql_upper(module_name);
+    return m == "RTREE" || m == "RTREE_I32";
+}
+fn sqlitew_vtab_is_fts(module_name: &String) -> Bool {
+    let m = sqlitew_sql_upper(module_name);
+    return m == "FTS5" || m == "FTS4" || m == "FTS3";
+}
+// Option value of an fts argument "key=value" (value
+// unquoted), "" when the argument is not that option.
+fn sqlitew_vtab_option(arg: &String, key: &String) -> String {
+    let tok = sqlitew_sql_read_ident(&arg, 0);
+    if !tok.ok || !sqlitew_name_eq(&tok.text, key) {
+        return "";
+    }
+    var pos = sqlitew_sql_skip_ws(arg, tok.next);
+    if pos >= arg.len() || arg.byte_at(pos) != 61 {
+        return "";
+    }
+    pos = sqlitew_sql_skip_ws(arg, pos + 1);
+    if pos < arg.len() && (arg.byte_at(pos) == 39
+            || arg.byte_at(pos) == 34) {
+        let value_tok = sqlitew_sql_read_ident(arg, pos);
+        if value_tok.ok {
+            return value_tok.text.slice(
+                0, value_tok.text.len());
+        }
+        return "";
+    }
+    return sqlitew_sql_trim(&arg.slice(pos, arg.len()));
+}
+fn sqlitew_vtab_option_key(arg: &String) -> String {
+    let tok = sqlitew_sql_read_ident(&arg, 0);
+    if !tok.ok {
+        return "";
+    }
+    let pos = sqlitew_sql_skip_ws(arg, tok.next);
+    if pos < arg.len() && arg.byte_at(pos) == 61 {
+        return sqlitew_sql_upper(&tok.text);
+    }
+    return "";
+}
+// Parse the USING clause of a CREATE VIRTUAL TABLE sql.
+// name is the already-parsed table name.
+fn sqlitew_vtab_parse(sql: &String,
+                      name: &String) -> SqliteWVtab {
+    var out = sqlitew_vtab_error(name, &"");
+    out.ok = true;
+    // Find USING at top level: scan idents until USING.
+    var pos = 0;
+    var found_using = false;
+    while pos < sql.len() {
+        let tok = sqlitew_sql_read_ident(sql, pos);
+        if !tok.ok {
+            pos = pos + 1;
+            continue;
+        }
+        if !tok.quoted && tok.upper == "USING" {
+            pos = tok.next;
+            found_using = true;
+            break;
+        }
+        pos = tok.next;
+    }
+    if !found_using {
+        return sqlitew_vtab_error(name,
+            &"virtual table sql has no USING clause");
+    }
+    let module_tok = sqlitew_sql_read_ident(sql, pos);
+    if !module_tok.ok {
+        return sqlitew_vtab_error(name,
+            &"virtual table sql has no module name");
+    }
+    out.module_name = module_tok.text.slice(
+        0, module_tok.text.len());
+    pos = sqlitew_sql_skip_ws(sql, module_tok.next);
+    if pos < sql.len() && sql.byte_at(pos) == 40 {
+        let close = sqlitew_sql_matching_paren(sql, pos);
+        if close < 0 {
+            return sqlitew_vtab_error(name,
+                &"unbalanced virtual table arguments");
+        }
+        if sqlitew_sql_trim(&sql.slice(pos + 1, close)).len()
+                > 0 {
+            let raw_args = sqlitew_sql_split_top(
+                sql, pos + 1, close);
+            var i = 0;
+            while i < raw_args.len() {
+                out.args.push(sqlitew_sql_trim(&raw_args[i]));
+                i = i + 1;
+            }
+        }
+    }
+    let module_upper = sqlitew_sql_upper(&out.module_name);
+    if sqlitew_vtab_is_rtree(&out.module_name) {
+        var i = 0;
+        while i < out.args.len() {
+            var arg = sqlitew_sql_trim(&out.args[i]);
+            var aux = false;
+            if arg.len() > 0 && arg.byte_at(0) == 43 {
+                aux = true;
+                arg = sqlitew_sql_trim(
+                    &arg.slice(1, arg.len()));
+            }
+            let tok = sqlitew_sql_read_ident(&arg, 0);
+            if !tok.ok {
+                return sqlitew_vtab_error(name,
+                    &"bad rtree column definition");
+            }
+            if aux && out.aux_start < 0 {
+                out.aux_start = out.columns.len();
+            }
+            out.columns.push(tok.text.slice(
+                0, tok.text.len()));
+            i = i + 1;
+        }
+    } else if sqlitew_vtab_is_fts(&out.module_name) {
+        var i = 0;
+        while i < out.args.len() {
+            let arg = out.args[i].slice(
+                0, out.args[i].len());
+            let key = sqlitew_vtab_option_key(&arg);
+            if key.len() > 0 {
+                if key == "CONTENT" {
+                    let value = sqlitew_vtab_option(
+                        &arg, &"content");
+                    if value.len() == 0 {
+                        out.content_table = "-";
+                    } else {
+                        out.content_table = value.slice(
+                            0, value.len());
+                    }
+                } else if key == "CONTENT_ROWID" {
+                    out.content_rowid = sqlitew_vtab_option(
+                        &arg, &"content_rowid");
+                }
+            } else {
+                let tok = sqlitew_sql_read_ident(&arg, 0);
+                if tok.ok {
+                    out.columns.push(tok.text.slice(
+                        0, tok.text.len()));
+                }
+            }
+            i = i + 1;
+        }
+    } else if module_upper == "DBSTAT" {
+        out.columns = ["name", "path", "pageno", "pagetype",
+            "ncell", "payload", "unused", "mx_payload",
+            "pgoffset", "pgsize"];
+    }
+    return sqlitew_copy_vtab(&out);
+}
+fn sqlitew_vtab_of(table: &SqliteWTable) -> SqliteWVtab {
+    return sqlitew_vtab_parse(&table.sql, &table.name);
+}
+// Shadow table suffixes in SQLite's creation order.
+fn sqlitew_vtab_shadow_suffixes(vtab: &SqliteWVtab)
+        -> List<String> {
+    let module_upper = sqlitew_sql_upper(&vtab.module_name);
+    if sqlitew_vtab_is_rtree(&vtab.module_name) {
+        return ["_rowid", "_node", "_parent"];
+    }
+    if module_upper == "FTS5" {
+        if vtab.content_table.len() == 0 {
+            return ["_data", "_idx", "_content",
+                "_docsize", "_config"];
+        }
+        return ["_data", "_idx", "_docsize", "_config"];
+    }
+    if module_upper == "FTS4" {
+        if vtab.content_table.len() == 0 {
+            return ["_content", "_segments", "_segdir",
+                "_docsize", "_stat"];
+        }
+        return ["_segments", "_segdir", "_docsize",
+            "_stat"];
+    }
+    if module_upper == "FTS3" {
+        if vtab.content_table.len() == 0 {
+            return ["_content", "_segments", "_segdir"];
+        }
+        return ["_segments", "_segdir"];
+    }
+    return [];
+}
+fn sqlitew_vtab_write_refusal(vtab: &SqliteWVtab) -> String {
+    if !sqlitew_vtab_known_module(&vtab.module_name) {
+        return "no such module: " + vtab.module_name;
+    }
+    return "virtual table module '" + vtab.module_name
+        + "' is not supported for writing by this writer: "
+        + vtab.name;
+}
+
+// ---- float32 (R*Tree coordinate cells) ----
+
+fn sqlitew_f32be_bytes(x: Float) -> String {
+    var sign = 0;
+    var v = x;
+    if v < 0.0 || (v == 0.0 && (1.0 / v) < 0.0) {
+        sign = 1;
+        v = 0.0 - v;
+    }
+    var exponent_field = 0;
+    var mantissa = 0;
+    if v != v {
+        exponent_field = 255;
+        mantissa = 4194304;
+    } else if v * 2.0 == v && v != 0.0 {
+        exponent_field = 255;
+    } else if v == 0.0 {
+        exponent_field = 0;
+    } else {
+        var m = v;
+        var e = 0;
+        while m >= 2.0 {
+            m = m / 2.0;
+            e = e + 1;
+        }
+        while m < 1.0 {
+            m = m * 2.0;
+            e = e - 1;
+        }
+        if e > 127 {
+            exponent_field = 255;
+        } else if e >= 0 - 126 {
+            // Round (m-1)*2^23 to nearest, ties to even.
+            // (m-1)*2^23 is exact in f64, so the fraction
+            // comparison is exact.
+            let scaled = (m - 1.0) * 8388608.0;
+            var rounded = toInt(scaled);
+            let frac = scaled - toFloat(rounded);
+            if frac > 0.5
+                    || (frac == 0.5 && rounded % 2 == 1) {
+                rounded = rounded + 1;
+            }
+            if rounded >= 8388608 {
+                rounded = 0;
+                e = e + 1;
+            }
+            if e > 127 {
+                exponent_field = 255;
+                mantissa = 0;
+            } else {
+                exponent_field = e + 127;
+                mantissa = rounded;
+            }
+        } else {
+            // Subnormal f32: mantissa = v / 2^-149, rounded
+            // to nearest even. v = m * 2^e, m in [1,2).
+            let shift = e + 149;
+            var scaled = m;
+            var k = shift;
+            while k > 0 {
+                scaled = scaled * 2.0;
+                k = k - 1;
+            }
+            while k < 0 {
+                scaled = scaled / 2.0;
+                k = k + 1;
+            }
+            var rounded = toInt(scaled);
+            let frac = scaled - toFloat(rounded);
+            if frac > 0.5
+                    || (frac == 0.5 && rounded % 2 == 1) {
+                rounded = rounded + 1;
+            }
+            if rounded >= 8388608 {
+                exponent_field = 1;
+                mantissa = 0;
+            } else {
+                exponent_field = 0;
+                mantissa = rounded;
+            }
+        }
+    }
+    let bits = (sign << 31) + (exponent_field << 23)
+        + mantissa;
+    return sqlitew_u32be_bytes(bits);
+}
+fn sqlitew_f32be_decode(data: &String, offset: Int) -> Float {
+    var bits = 0;
+    var i = 0;
+    while i < 4 {
+        bits = bits * 256 + data.byte_at(offset + i);
+        i = i + 1;
+    }
+    let negative = bits >= 2147483648;
+    let exponent = (bits >> 23) & 255;
+    let mantissa = bits & 8388607;
+    var value = 0.0;
+    if exponent == 255 {
+        if mantissa > 0 {
+            value = 0.0 / 0.0;
+        } else {
+            value = 1.0 / 0.0;
+        }
+    } else if exponent == 0 {
+        value = toFloat(mantissa);
+        var scale = 0;
+        while scale < 149 {
+            value = value / 2.0;
+            scale = scale + 1;
+        }
+    } else {
+        value = toFloat(mantissa + 8388608);
+        var e = exponent - 150;
+        while e > 0 {
+            value = value * 2.0;
+            e = e - 1;
+        }
+        while e < 0 {
+            value = value / 2.0;
+            e = e + 1;
+        }
+    }
+    if negative {
+        value = 0.0 - value;
+    }
+    return value;
+}
+fn sqlitew_i64be_decode(data: &String, offset: Int) -> Int {
+    var value = 0;
+    var i = 0;
+    while i < 8 {
+        value = value * 256 + data.byte_at(offset + i);
+        i = i + 1;
+    }
+    // Values >= 2^63 wrapped negative through i64 overflow
+    // in the accumulation above only if YEV Int wraps; it
+    // is a signed 64-bit, so the bit pattern is already
+    // the signed value.
+    return value;
+}
+
+// ---- R*Tree entries ----
+
+struct SqliteWRtreeEntry {
+    id: Int,
+    coords: List<Float>,
+    aux: List<SqliteValue>
+}
+struct SqliteWRtreeEntries {
+    ok: Bool,
+    error: String,
+    entries: List<SqliteWRtreeEntry>
+}
+fn sqlitew_copy_rtree_entry(e: &SqliteWRtreeEntry)
+        -> SqliteWRtreeEntry {
+    var coords: List<Float> = [];
+    var i = 0;
+    while i < e.coords.len() {
+        coords.push(e.coords[i]);
+        i = i + 1;
+    }
+    return SqliteWRtreeEntry {
+        id: e.id, coords: coords,
+        aux: sqlitew_copy_values(&e.aux)
+    };
+}
+fn sqlitew_copy_rtree_entries(r: &SqliteWRtreeEntries)
+        -> SqliteWRtreeEntries {
+    var entries: List<SqliteWRtreeEntry> = [];
+    var i = 0;
+    while i < r.entries.len() {
+        entries.push(sqlitew_copy_rtree_entry(
+            &r.entries[i]));
+        i = i + 1;
+    }
+    return SqliteWRtreeEntries {
+        ok: r.ok, error: r.error.slice(0, r.error.len()),
+        entries: entries
+    };
+}
+fn sqlitew_rtree_dims(vtab: &SqliteWVtab) -> Int {
+    var coord_cols = vtab.columns.len() - 1;
+    if vtab.aux_start >= 0 {
+        coord_cols = vtab.aux_start - 1;
+    }
+    return coord_cols / 2;
+}
+fn sqlitew_rtree_node_len(page_size: Int, dims: Int) -> Int {
+    let cell_len = 8 + 8 * dims;
+    var node_len = page_size - 64;
+    let capped = 4 + 51 * cell_len;
+    if capped < node_len {
+        node_len = capped;
+    }
+    return node_len;
+}
+fn sqlitew_rtree_max_cells(page_size: Int, dims: Int) -> Int {
+    let cell_len = 8 + 8 * dims;
+    return (sqlitew_rtree_node_len(page_size, dims) - 4)
+        / cell_len;
+}
+// Numeric conversion the way the rtree xUpdate does it:
+// NULL and non-numeric text/blob become 0, numeric text
+// converts, integers widen.
+fn sqlitew_rtree_coord(value: &SqliteValue) -> Float {
+    if &value.kind == &"int" {
+        return toFloat(value.i);
+    }
+    if &value.kind == &"float" {
+        if value.f != value.f {
+            return 0.0;
+        }
+        return value.f;
+    }
+    if &value.kind == &"text" || &value.kind == &"blob" {
+        let converted = sqlitew_apply_affinity(
+            value, SQLITEW_AFF_REAL);
+        if &converted.kind == &"float" {
+            return converted.f;
+        }
+        if &converted.kind == &"int" {
+            return toFloat(converted.i);
+        }
+    }
+    return 0.0;
+}
+fn sqlitew_rtree_id(value: &SqliteValue) -> Int {
+    if &value.kind == &"int" {
+        return value.i;
+    }
+    if &value.kind == &"float" {
+        if value.f != value.f {
+            return 0;
+        }
+        return toInt(value.f);
+    }
+    if &value.kind == &"text" || &value.kind == &"blob" {
+        let converted = sqlitew_apply_affinity(
+            value, SQLITEW_AFF_INTEGER);
+        if &converted.kind == &"int" {
+            return converted.i;
+        }
+        if &converted.kind == &"float" {
+            return toInt(converted.f);
+        }
+    }
+    return 0;
+}
+// Read all entries from the shadow tables. Coordinates
+// come from leaf node cells, auxiliary values from _rowid.
+fn sqlitew_rtree_read(db: &mut SqliteWDb,
+                      vtab: &SqliteWVtab)
+        -> SqliteWRtreeEntries {
+    var out = SqliteWRtreeEntries {
+        ok: false, error: "", entries: []
+    };
+    let dims = sqlitew_rtree_dims(vtab);
+    let is_i32 = sqlitew_sql_upper(&vtab.module_name)
+        == "RTREE_I32";
+    let node_table = sqlitew_load_table(
+        db, &(vtab.name + "_node"));
+    if !node_table.ok {
+        out.error = "rtree shadow table missing: "
+            + vtab.name + "_node";
+        return sqlitew_copy_rtree_entries(&out);
+    }
+    db.error = "";
+    let node_rows = sqlitew_scan_table(
+        db, node_table.root_page);
+    if db.error.len() > 0 {
+        out.error = db.error.slice(0, db.error.len());
+        return sqlitew_copy_rtree_entries(&out);
+    }
+    var i = 0;
+    while i < node_rows.len() {
+        let values = &node_rows[i].values;
+        if values.len() < 2
+                || &values[1].kind != &"blob" {
+            out.error = "rtree node row is corrupt: "
+                + vtab.name;
+            return sqlitew_copy_rtree_entries(&out);
+        }
+        let data = &values[1].s;
+        if data.len() < 4 {
+            out.error = "rtree node blob is corrupt: "
+                + vtab.name;
+            return sqlitew_copy_rtree_entries(&out);
+        }
+        let depth = data.byte_at(0) * 256
+            + data.byte_at(1);
+        let ncell = data.byte_at(2) * 256
+            + data.byte_at(3);
+        let cell_len = 8 + 8 * dims;
+        if 4 + ncell * cell_len > data.len() {
+            out.error = "rtree node blob is corrupt: "
+                + vtab.name;
+            return sqlitew_copy_rtree_entries(&out);
+        }
+        if depth == 0 {
+            var c = 0;
+            while c < ncell {
+                let at = 4 + c * cell_len;
+                var coords: List<Float> = [];
+                var d = 0;
+                while d < dims * 2 {
+                    if is_i32 {
+                        var raw = 0;
+                        var b = 0;
+                        while b < 4 {
+                            raw = raw * 256 + data.byte_at(
+                                at + 8 + d * 4 + b);
+                            b = b + 1;
+                        }
+                        if raw >= 2147483648 {
+                            raw = raw - 4294967296;
+                        }
+                        coords.push(toFloat(raw));
+                    } else {
+                        coords.push(sqlitew_f32be_decode(
+                            data, at + 8 + d * 4));
+                    }
+                    d = d + 1;
+                }
+                out.entries.push(SqliteWRtreeEntry {
+                    id: sqlitew_i64be_decode(data, at),
+                    coords: coords, aux: []
+                });
+                c = c + 1;
+            }
+        }
+        i = i + 1;
+    }
+    // Auxiliary columns from _rowid (a0, a1, ...).
+    let aux_count = if vtab.aux_start >= 0 {
+        vtab.columns.len() - vtab.aux_start
+    } else {
+        0
+    };
+    if aux_count > 0 {
+        let rowid_table = sqlitew_load_table(
+            db, &(vtab.name + "_rowid"));
+        if !rowid_table.ok {
+            out.error = "rtree shadow table missing: "
+                + vtab.name + "_rowid";
+            return sqlitew_copy_rtree_entries(&out);
+        }
+        db.error = "";
+        let rowid_rows = sqlitew_scan_table(
+            db, rowid_table.root_page);
+        if db.error.len() > 0 {
+            out.error = db.error.slice(0, db.error.len());
+            return sqlitew_copy_rtree_entries(&out);
+        }
+        i = 0;
+        while i < out.entries.len() {
+            var aux: List<SqliteValue> = [];
+            var a = 0;
+            while a < aux_count {
+                aux.push(sqlitew_null());
+                a = a + 1;
+            }
+            var r = 0;
+            while r < rowid_rows.len() {
+                if rowid_rows[r].rowid
+                        == out.entries[i].id {
+                    a = 0;
+                    while a < aux_count {
+                        if 2 + a
+                                < rowid_rows[r].values.len() {
+                            aux[a] = sqlitew_copy_value(
+                                &rowid_rows[r]
+                                    .values[2 + a]);
+                        }
+                        a = a + 1;
+                    }
+                }
+                r = r + 1;
+            }
+            out.entries[i].aux = aux;
+            i = i + 1;
+        }
+    }
+    // Sort by id for a stable row order.
+    i = 1;
+    while i < out.entries.len() {
+        let item = sqlitew_copy_rtree_entry(
+            &out.entries[i]);
+        var j = i - 1;
+        var shifting = true;
+        while shifting && j >= 0 {
+            if out.entries[j].id > item.id {
+                out.entries[j + 1] =
+                    sqlitew_copy_rtree_entry(
+                        &out.entries[j]);
+                j = j - 1;
+            } else {
+                shifting = false;
+            }
+        }
+        out.entries[j + 1] = item;
+        i = i + 1;
+    }
+    out.ok = true;
+    return sqlitew_copy_rtree_entries(&out);
+}
+struct SqliteWRtreeNode {
+    nodeno: Int,
+    parent: Int,
+    depth: Int,
+    // Cell ids (entry ids at leaves, child nodenos above)
+    // and per-cell bounding boxes (2*dims floats each).
+    cell_ids: List<Int>,
+    cell_boxes: List<Float>
+}
+// Rewrite the three shadow tables from the entry list.
+// Entries are sorted by first-dimension centre, then id,
+// and packed bottom-up; nodenos are assigned breadth-first
+// from the root (nodeno 1).
+fn sqlitew_rtree_rebuild(db: &mut SqliteWDb,
+                         vtab: &SqliteWVtab,
+                         entries_in: &List<SqliteWRtreeEntry>)
+        -> Bool {
+    let dims = sqlitew_rtree_dims(vtab);
+    let is_i32 = sqlitew_sql_upper(&vtab.module_name)
+        == "RTREE_I32";
+    var entries: List<SqliteWRtreeEntry> = [];
+    var i = 0;
+    while i < entries_in.len() {
+        entries.push(sqlitew_copy_rtree_entry(
+            &entries_in[i]));
+        i = i + 1;
+    }
+    // Sort by (centre of dim 0, id).
+    i = 1;
+    while i < entries.len() {
+        let item = sqlitew_copy_rtree_entry(&entries[i]);
+        let item_centre = (item.coords[0] + item.coords[1])
+            / 2.0;
+        var j = i - 1;
+        var shifting = true;
+        while shifting && j >= 0 {
+            let centre = (entries[j].coords[0]
+                + entries[j].coords[1]) / 2.0;
+            if centre > item_centre
+                    || (centre == item_centre
+                        && entries[j].id > item.id) {
+                entries[j + 1] = sqlitew_copy_rtree_entry(
+                    &entries[j]);
+                j = j - 1;
+            } else {
+                shifting = false;
+            }
+        }
+        entries[j + 1] = item;
+        i = i + 1;
+    }
+    let max_cells = sqlitew_rtree_max_cells(
+        db.page_size, dims);
+    // Build levels bottom-up. Each level is a list of
+    // nodes; boxes are computed from children/entries.
+    var levels: List<List<SqliteWRtreeNode>> = [];
+    var leaves: List<SqliteWRtreeNode> = [];
+    if entries.len() == 0 {
+        leaves.push(SqliteWRtreeNode {
+            nodeno: 0, parent: 0, depth: 0,
+            cell_ids: [], cell_boxes: []
+        });
+    } else {
+        var at = 0;
+        while at < entries.len() {
+            var node = SqliteWRtreeNode {
+                nodeno: 0, parent: 0, depth: 0,
+                cell_ids: [], cell_boxes: []
+            };
+            var c = 0;
+            while c < max_cells && at < entries.len() {
+                node.cell_ids.push(entries[at].id);
+                var d = 0;
+                while d < dims * 2 {
+                    node.cell_boxes.push(
+                        entries[at].coords[d]);
+                    d = d + 1;
+                }
+                at = at + 1;
+                c = c + 1;
+            }
+            leaves.push(node);
+        }
+    }
+    levels.push(leaves);
+    var depth = 0;
+    while levels[levels.len() - 1].len() > 1 {
+        depth = depth + 1;
+        let below = levels[levels.len() - 1];
+        var level: List<SqliteWRtreeNode> = [];
+        var at = 0;
+        while at < below.len() {
+            var node = SqliteWRtreeNode {
+                nodeno: 0, parent: 0, depth: depth,
+                cell_ids: [], cell_boxes: []
+            };
+            var c = 0;
+            while c < max_cells && at < below.len() {
+                // Child index placeholder; replaced with
+                // the child nodeno after numbering.
+                node.cell_ids.push(at);
+                var d = 0;
+                while d < dims {
+                    var lo = below[at].cell_boxes[d * 2];
+                    var hi = below[at].cell_boxes[d * 2 + 1];
+                    var k = 1;
+                    while k < below[at].cell_ids.len() {
+                        let clo = below[at].cell_boxes[
+                            k * dims * 2 + d * 2];
+                        let chi = below[at].cell_boxes[
+                            k * dims * 2 + d * 2 + 1];
+                        if clo < lo { lo = clo; }
+                        if chi > hi { hi = chi; }
+                        k = k + 1;
+                    }
+                    node.cell_boxes.push(lo);
+                    node.cell_boxes.push(hi);
+                    d = d + 1;
+                }
+                at = at + 1;
+                c = c + 1;
+            }
+            level.push(node);
+        }
+        levels.push(level);
+    }
+    // Number breadth-first from the root (top level first).
+    var next_nodeno = 1;
+    var li = levels.len() - 1;
+    while li >= 0 {
+        var ni = 0;
+        while ni < levels[li].len() {
+            levels[li][ni].nodeno = next_nodeno;
+            next_nodeno = next_nodeno + 1;
+            ni = ni + 1;
+        }
+        li = li - 1;
+    }
+    // Resolve child placeholders and parents.
+    li = 1;
+    while li < levels.len() {
+        var ni = 0;
+        while ni < levels[li].len() {
+            var c = 0;
+            while c < levels[li][ni].cell_ids.len() {
+                let child_at = levels[li][ni].cell_ids[c];
+                levels[li][ni].cell_ids[c] =
+                    levels[li - 1][child_at].nodeno;
+                levels[li - 1][child_at].parent =
+                    levels[li][ni].nodeno;
+                c = c + 1;
+            }
+            ni = ni + 1;
+        }
+        li = li + 1;
+    }
+    // Clear shadow tables, then write the new tree.
+    let suffixes = ["_node", "_parent", "_rowid"];
+    var s = 0;
+    while s < suffixes.len() {
+        let shadow = sqlitew_load_table(
+            db, &(vtab.name + suffixes[s]));
+        if !shadow.ok {
+            return sqlitew_fail(db,
+                &("rtree shadow table missing: "
+                    + vtab.name + suffixes[s]));
+        }
+        db.error = "";
+        let rows = sqlitew_scan_table(db, shadow.root_page);
+        if db.error.len() > 0 {
+            return false;
+        }
+        var r = 0;
+        while r < rows.len() {
+            if !sqlitew_delete_row(db, &shadow, &rows[r]) {
+                return false;
+            }
+            r = r + 1;
+        }
+        s = s + 1;
+    }
+    let node_table = sqlitew_load_table(
+        db, &(vtab.name + "_node"));
+    let parent_table = sqlitew_load_table(
+        db, &(vtab.name + "_parent"));
+    let rowid_table = sqlitew_load_table(
+        db, &(vtab.name + "_rowid"));
+    if !node_table.ok || !parent_table.ok
+            || !rowid_table.ok {
+        return sqlitew_fail(db,
+            &"rtree shadow table missing");
+    }
+    let node_len = sqlitew_rtree_node_len(
+        db.page_size, dims);
+    var no_names: List<String> = [];
+    li = 0;
+    while li < levels.len() {
+        var ni = 0;
+        while ni < levels[li].len() {
+            let node = &levels[li][ni];
+            var blob = sqlitew_u16be_bytes(node.depth)
+                + sqlitew_u16be_bytes(node.cell_ids.len());
+            var c = 0;
+            while c < node.cell_ids.len() {
+                blob = blob + sqlitew_int_be_bytes(
+                    node.cell_ids[c], 8);
+                var d = 0;
+                while d < dims * 2 {
+                    let coord = node.cell_boxes[
+                        c * dims * 2 + d];
+                    if is_i32 {
+                        blob = blob + sqlitew_int_be_bytes(
+                            toInt(coord), 4);
+                    } else {
+                        blob = blob
+                            + sqlitew_f32be_bytes(coord);
+                    }
+                    d = d + 1;
+                }
+                c = c + 1;
+            }
+            if blob.len() < node_len {
+                blob = blob
+                    + sqlitew_zeros(node_len - blob.len());
+            }
+            var values: List<SqliteValue> = [];
+            values.push(sqlitew_int(node.nodeno));
+            values.push(sqlitew_blob(&blob));
+            let result = sqlitew_insert_inner(
+                db, &node_table, &no_names, &values, true);
+            if !result.ok {
+                return sqlitew_fail(db, &result.error);
+            }
+            if node.parent > 0 {
+                var pvalues: List<SqliteValue> = [];
+                pvalues.push(sqlitew_int(node.nodeno));
+                pvalues.push(sqlitew_int(node.parent));
+                let presult = sqlitew_insert_inner(
+                    db, &parent_table, &no_names,
+                    &pvalues, true);
+                if !presult.ok {
+                    return sqlitew_fail(db, &presult.error);
+                }
+            }
+            ni = ni + 1;
+        }
+        li = li + 1;
+    }
+    // _rowid: id -> leaf nodeno (+ aux values).
+    var leaf_of: List<Int> = [];
+    i = 0;
+    while i < entries.len() {
+        leaf_of.push(1);
+        i = i + 1;
+    }
+    var ni = 0;
+    var entry_at = 0;
+    while ni < levels[0].len() {
+        var c = 0;
+        while c < levels[0][ni].cell_ids.len() {
+            leaf_of[entry_at] = levels[0][ni].nodeno;
+            entry_at = entry_at + 1;
+            c = c + 1;
+        }
+        ni = ni + 1;
+    }
+    i = 0;
+    while i < entries.len() {
+        var values: List<SqliteValue> = [];
+        values.push(sqlitew_int(entries[i].id));
+        values.push(sqlitew_int(leaf_of[i]));
+        var a = 0;
+        while a < entries[i].aux.len() {
+            values.push(sqlitew_copy_value(
+                &entries[i].aux[a]));
+            a = a + 1;
+        }
+        let result = sqlitew_insert_inner(
+            db, &rowid_table, &no_names, &values, true);
+        if !result.ok {
+            return sqlitew_fail(db, &result.error);
+        }
+        i = i + 1;
+    }
+    db.error = "";
+    return true;
+}
+// Validate one entry's coordinate constraints, SQLite's
+// message shape. Returns "" or the error.
+fn sqlitew_rtree_check_entry(vtab: &SqliteWVtab,
+                             entry: &SqliteWRtreeEntry)
+        -> String {
+    let dims = sqlitew_rtree_dims(vtab);
+    let is_i32 = sqlitew_sql_upper(&vtab.module_name)
+        == "RTREE_I32";
+    var d = 0;
+    while d < dims {
+        var lo = entry.coords[d * 2];
+        var hi = entry.coords[d * 2 + 1];
+        if is_i32 {
+            // xUpdate casts to i32 (wrapping through the
+            // C cast for out-of-range in practice the
+            // constraint then fails, as observed).
+            lo = toFloat(toInt(lo));
+            hi = toFloat(toInt(hi));
+            if lo < 0.0 - 2147483648.0
+                    || lo > 2147483647.0
+                    || hi < 0.0 - 2147483648.0
+                    || hi > 2147483647.0 {
+                return "rtree constraint failed: "
+                    + vtab.name + ".("
+                    + vtab.columns[1 + d * 2] + "<="
+                    + vtab.columns[2 + d * 2] + ")";
+            }
+        }
+        if lo > hi {
+            return "rtree constraint failed: " + vtab.name
+                + ".(" + vtab.columns[1 + d * 2] + "<="
+                + vtab.columns[2 + d * 2] + ")";
+        }
+        d = d + 1;
+    }
+    return "";
+}
+
+// Build an entry from insert values (full row or named
+// columns). id_missing reports an auto-assigned id.
+struct SqliteWRtreeBuilt {
+    ok: Bool,
+    error: String,
+    entry: SqliteWRtreeEntry,
+    id_missing: Bool
+}
+fn sqlitew_copy_rtree_built(b: &SqliteWRtreeBuilt)
+        -> SqliteWRtreeBuilt {
+    return SqliteWRtreeBuilt {
+        ok: b.ok, error: b.error.slice(0, b.error.len()),
+        entry: sqlitew_copy_rtree_entry(&b.entry),
+        id_missing: b.id_missing
+    };
+}
+fn sqlitew_rtree_build_entry(vtab: &SqliteWVtab,
+                             col_names: &List<String>,
+                             values: &List<SqliteValue>,
+                             full_row: Bool)
+        -> SqliteWRtreeBuilt {
+    var out = SqliteWRtreeBuilt {
+        ok: false, error: "",
+        entry: SqliteWRtreeEntry {
+            id: 0, coords: [], aux: []
+        },
+        id_missing: true
+    };
+    let dims = sqlitew_rtree_dims(vtab);
+    var present: List<Bool> = [];
+    var slots: List<SqliteValue> = [];
+    var i = 0;
+    while i < vtab.columns.len() {
+        present.push(false);
+        slots.push(sqlitew_null());
+        i = i + 1;
+    }
+    if full_row {
+        if values.len() != vtab.columns.len() {
+            out.error = "table " + vtab.name + " has "
+                + to_string(vtab.columns.len())
+                + " columns but "
+                + to_string(values.len())
+                + " values were supplied";
+            return sqlitew_copy_rtree_built(&out);
+        }
+        i = 0;
+        while i < values.len() {
+            present[i] = true;
+            slots[i] = sqlitew_copy_value(&values[i]);
+            i = i + 1;
+        }
+    } else {
+        if col_names.len() != values.len() {
+            out.error = "column count does not match "
+                + "value count";
+            return sqlitew_copy_rtree_built(&out);
+        }
+        i = 0;
+        while i < col_names.len() {
+            var at = 0 - 1;
+            var k = 0;
+            while k < vtab.columns.len() {
+                if sqlitew_name_eq(&col_names[i],
+                        &vtab.columns[k]) {
+                    at = k;
+                }
+                k = k + 1;
+            }
+            if at < 0 && sqlitew_name_eq(
+                    &col_names[i], &"rowid") {
+                at = 0;
+            }
+            if at < 0 {
+                out.error = "table " + vtab.name
+                    + " has no column named "
+                    + col_names[i];
+                return sqlitew_copy_rtree_built(&out);
+            }
+            if present[at] {
+                out.error = "duplicate column: "
+                    + col_names[i];
+                return sqlitew_copy_rtree_built(&out);
+            }
+            present[at] = true;
+            slots[at] = sqlitew_copy_value(&values[i]);
+            i = i + 1;
+        }
+    }
+    if present[0] && !sqlitew_is_null(&slots[0]) {
+        out.entry.id = sqlitew_rtree_id(&slots[0]);
+        out.id_missing = false;
+    }
+    i = 0;
+    while i < dims * 2 {
+        out.entry.coords.push(
+            sqlitew_rtree_coord(&slots[1 + i]));
+        i = i + 1;
+    }
+    if vtab.aux_start >= 0 {
+        i = vtab.aux_start;
+        while i < vtab.columns.len() {
+            out.entry.aux.push(
+                sqlitew_copy_value(&slots[i]));
+            i = i + 1;
+        }
+    }
+    out.ok = true;
+    return sqlitew_copy_rtree_built(&out);
+}
+fn sqlitew_rtree_insert_inner(db: &mut SqliteWDb,
+                              vtab: &SqliteWVtab,
+                              col_names: &List<String>,
+                              values: &List<SqliteValue>,
+                              full_row: Bool)
+        -> SqliteWResult {
+    let built = sqlitew_rtree_build_entry(
+        vtab, col_names, values, full_row);
+    if !built.ok {
+        return sqlitew_result_error(&built.error);
+    }
+    let problem = sqlitew_rtree_check_entry(
+        vtab, &built.entry);
+    if problem.len() > 0 {
+        return sqlitew_result_error(&problem);
+    }
+    let read = sqlitew_rtree_read(db, vtab);
+    if !read.ok {
+        return sqlitew_result_error(&read.error);
+    }
+    var entries = read.entries;
+    var entry = sqlitew_copy_rtree_entry(&built.entry);
+    if built.id_missing {
+        var max_id = 0;
+        var i = 0;
+        while i < entries.len() {
+            if i == 0 || entries[i].id > max_id {
+                max_id = entries[i].id;
+            }
+            i = i + 1;
+        }
+        entry.id = if entries.len() == 0 {
+            1
+        } else {
+            max_id + 1
+        };
+    } else {
+        var i = 0;
+        while i < entries.len() {
+            if entries[i].id == entry.id {
+                return sqlitew_result_error(
+                    &("UNIQUE constraint failed: "
+                        + vtab.name + "."
+                        + vtab.columns[0]));
+            }
+            i = i + 1;
+        }
+    }
+    let new_id = entry.id;
+    entries.push(entry);
+    if !sqlitew_rtree_rebuild(db, vtab, &entries) {
+        return sqlitew_result_error(&db.error);
+    }
+    return sqlitew_result_ok(new_id, 1);
+}
+// Where-matching over rtree entries (same operators as
+// sqlitew_update_where / delete_where).
+fn sqlitew_rtree_entry_value(vtab: &SqliteWVtab,
+                             entry: &SqliteWRtreeEntry,
+                             col_index: Int) -> SqliteValue {
+    let is_i32 = sqlitew_sql_upper(&vtab.module_name)
+        == "RTREE_I32";
+    if col_index == 0 {
+        return sqlitew_int(entry.id);
+    }
+    let dims = sqlitew_rtree_dims(vtab);
+    if col_index >= 1 && col_index <= dims * 2 {
+        let coord = entry.coords[col_index - 1];
+        if is_i32 {
+            return sqlitew_int(toInt(coord));
+        }
+        return sqlitew_real(coord);
+    }
+    if vtab.aux_start >= 0
+            && col_index >= vtab.aux_start {
+        return sqlitew_copy_value(
+            &entry.aux[col_index - vtab.aux_start]);
+    }
+    return sqlitew_null();
+}
+fn sqlitew_rtree_modify_inner(db: &mut SqliteWDb,
+                              vtab: &SqliteWVtab,
+                              where_col: &String, op: Int,
+                              where_value: &SqliteValue,
+                              set_cols: &List<String>,
+                              set_values: &List<SqliteValue>,
+                              is_delete: Bool)
+        -> SqliteWResult {
+    var where_at = 0 - 1;
+    var k = 0;
+    while k < vtab.columns.len() {
+        if sqlitew_name_eq(where_col, &vtab.columns[k]) {
+            where_at = k;
+        }
+        k = k + 1;
+    }
+    if where_at < 0 && sqlitew_name_eq(where_col, &"rowid") {
+        where_at = 0;
+    }
+    if where_at < 0 {
+        return sqlitew_result_error(
+            &("no such column: " + where_col.slice(
+                0, where_col.len())));
+    }
+    // Resolve set columns first (errors before mutation).
+    var set_at: List<Int> = [];
+    k = 0;
+    while k < set_cols.len() {
+        var at = 0 - 1;
+        var m = 0;
+        while m < vtab.columns.len() {
+            if sqlitew_name_eq(&set_cols[k],
+                    &vtab.columns[m]) {
+                at = m;
+            }
+            m = m + 1;
+        }
+        if at < 0 && sqlitew_name_eq(&set_cols[k], &"rowid") {
+            at = 0;
+        }
+        if at < 0 {
+            return sqlitew_result_error(
+                &("table " + vtab.name
+                    + " has no column named "
+                    + set_cols[k]));
+        }
+        set_at.push(at);
+        k = k + 1;
+    }
+    let read = sqlitew_rtree_read(db, vtab);
+    if !read.ok {
+        return sqlitew_result_error(&read.error);
+    }
+    var entries: List<SqliteWRtreeEntry> = [];
+    var changes = 0;
+    var i = 0;
+    while i < read.entries.len() {
+        var entry = sqlitew_copy_rtree_entry(
+            &read.entries[i]);
+        let value = sqlitew_rtree_entry_value(
+            vtab, &entry, where_at);
+        var matches = false;
+        if op == SQLITEW_OP_IS_NULL {
+            matches = sqlitew_is_null(&value);
+        } else if op == SQLITEW_OP_IS_NOT_NULL {
+            matches = !sqlitew_is_null(&value);
+        } else if !sqlitew_is_null(&value)
+                && !sqlitew_is_null(where_value) {
+            if op == DB_OP_CONTAINS {
+                matches = &value.kind == &"text"
+                    && &where_value.kind == &"text"
+                    && db_contains(&value.s, &where_value.s);
+            } else {
+                let cmp = sqlitew_value_compare(
+                    &value, where_value, &"");
+                if op == DB_OP_EQ { matches = cmp == 0; }
+                if op == DB_OP_NE { matches = cmp != 0; }
+                if op == DB_OP_LT { matches = cmp < 0; }
+                if op == DB_OP_LE { matches = cmp <= 0; }
+                if op == DB_OP_GT { matches = cmp > 0; }
+                if op == DB_OP_GE { matches = cmp >= 0; }
+            }
+        }
+        if matches {
+            changes = changes + 1;
+            if !is_delete {
+                var s = 0;
+                while s < set_at.len() {
+                    let at = set_at[s];
+                    if at == 0 {
+                        if sqlitew_is_null(
+                                &set_values[s]) {
+                            return sqlitew_result_error(
+                                &("NOT NULL constraint "
+                                    + "failed: "
+                                    + vtab.name + "."
+                                    + vtab.columns[0]));
+                        }
+                        entry.id = sqlitew_rtree_id(
+                            &set_values[s]);
+                    } else if at <= sqlitew_rtree_dims(vtab)
+                            * 2 {
+                        entry.coords[at - 1] =
+                            sqlitew_rtree_coord(
+                                &set_values[s]);
+                    } else {
+                        entry.aux[at - vtab.aux_start] =
+                            sqlitew_copy_value(
+                                &set_values[s]);
+                    }
+                    s = s + 1;
+                }
+                let problem = sqlitew_rtree_check_entry(
+                    vtab, &entry);
+                if problem.len() > 0 {
+                    return sqlitew_result_error(&problem);
+                }
+                entries.push(entry);
+            }
+        } else {
+            entries.push(entry);
+        }
+        i = i + 1;
+    }
+    if changes == 0 {
+        return sqlitew_result_ok(0, 0);
+    }
+    // Duplicate ids after an id update.
+    i = 0;
+    while i < entries.len() {
+        var j = i + 1;
+        while j < entries.len() {
+            if entries[i].id == entries[j].id {
+                return sqlitew_result_error(
+                    &("UNIQUE constraint failed: "
+                        + vtab.name + "."
+                        + vtab.columns[0]));
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    if !sqlitew_rtree_rebuild(db, vtab, &entries) {
+        return sqlitew_result_error(&db.error);
+    }
+    return sqlitew_result_ok(0, changes);
+}
+
+// Rows of a virtual table as reader cells. Sets db.error
+// and returns [] when the module's rows are not readable
+// here (dbstat, contentless FTS, unknown module_name).
+fn sqlitew_copy_cells(cells: &List<SqliteCell>)
+        -> List<SqliteCell> {
+    var out: List<SqliteCell> = [];
+    var i = 0;
+    while i < cells.len() {
+        var serial_types: List<Int> = [];
+        var k = 0;
+        while k < cells[i].record.serial_types.len() {
+            serial_types.push(
+                cells[i].record.serial_types[k]);
+            k = k + 1;
+        }
+        out.push(SqliteCell {
+            ok: cells[i].ok,
+            error: cells[i].error.slice(
+                0, cells[i].error.len()),
+            rowid: cells[i].rowid,
+            payload_length: cells[i].payload_length,
+            overflow_page: cells[i].overflow_page,
+            record: SqliteRecord {
+                ok: cells[i].record.ok,
+                error: cells[i].record.error.slice(
+                    0, cells[i].record.error.len()),
+                serial_types: serial_types,
+                values: sqlitew_copy_values(
+                    &cells[i].record.values)
+            }
+        });
+        i = i + 1;
+    }
+    return out;
+}
+fn sqlitew_vtab_rows(db: &mut SqliteWDb,
+                     table: &SqliteWTable)
+        -> List<SqliteCell> {
+    let vtab = sqlitew_vtab_of(table);
+    var out: List<SqliteCell> = [];
+    if sqlitew_vtab_is_rtree(&vtab.module_name) {
+        let read = sqlitew_rtree_read(db, &vtab);
+        if !read.ok {
+            sqlitew_fail(db, &read.error);
+            return [];
+        }
+        var i = 0;
+        while i < read.entries.len() {
+            var values: List<SqliteValue> = [];
+            var k = 0;
+            while k < vtab.columns.len() {
+                values.push(sqlitew_rtree_entry_value(
+                    &vtab, &read.entries[i], k));
+                k = k + 1;
+            }
+            var serial_types: List<Int> = [];
+            k = 0;
+            while k < values.len() {
+                serial_types.push(
+                    sqlitew_serial_type(&values[k]));
+                k = k + 1;
+            }
+            out.push(SqliteCell {
+                ok: true, error: "",
+                rowid: read.entries[i].id,
+                payload_length: 0, overflow_page: 0,
+                record: SqliteRecord {
+                    ok: true, error: "",
+                    serial_types: serial_types,
+                    values: values
+                }
+            });
+            i = i + 1;
+        }
+        db.error = "";
+        return sqlitew_copy_cells(&out);
+    }
+    if sqlitew_vtab_is_fts(&vtab.module_name) {
+        if vtab.content_table == "-" {
+            sqlitew_fail(db,
+                &("contentless FTS table stores no content: "
+                    + vtab.name));
+            return [];
+        }
+        if vtab.content_table.len() > 0 {
+            // External content: rows live in the content
+            // table under the FTS column names.
+            var content = sqlitew_load_table(
+                db, &vtab.content_table);
+            if !content.ok {
+                sqlitew_fail(db, &content.error);
+                return [];
+            }
+            db.error = "";
+            let rows = sqlitew_scan_rows(db, &content);
+            if db.error.len() > 0 {
+                return [];
+            }
+            var i = 0;
+            while i < rows.len() {
+                let row_values = sqlitew_row_values(
+                    &content, &rows[i]);
+                var values: List<SqliteValue> = [];
+                var k = 0;
+                while k < vtab.columns.len() {
+                    let at = sqlitew_column_index(
+                        &content, &vtab.columns[k]);
+                    if at >= 0 {
+                        values.push(sqlitew_copy_value(
+                            &row_values[at]));
+                    } else {
+                        values.push(sqlitew_null());
+                    }
+                    k = k + 1;
+                }
+                var rowid = rows[i].rowid;
+                if vtab.content_rowid.len() > 0 {
+                    let at = sqlitew_column_index(
+                        &content, &vtab.content_rowid);
+                    if at >= 0
+                            && &row_values[at].kind
+                                == &"int" {
+                        rowid = row_values[at].i;
+                    }
+                }
+                var serial_types: List<Int> = [];
+                k = 0;
+                while k < values.len() {
+                    serial_types.push(
+                        sqlitew_serial_type(&values[k]));
+                    k = k + 1;
+                }
+                out.push(SqliteCell {
+                    ok: true, error: "", rowid: rowid,
+                    payload_length: 0, overflow_page: 0,
+                    record: SqliteRecord {
+                        ok: true, error: "",
+                        serial_types: serial_types,
+                        values: values
+                    }
+                });
+                i = i + 1;
+            }
+            db.error = "";
+            return sqlitew_copy_cells(&out);
+        }
+        let content = sqlitew_load_table(
+            db, &(vtab.name + "_content"));
+        if !content.ok {
+            sqlitew_fail(db,
+                &("FTS shadow table missing: "
+                    + vtab.name + "_content"));
+            return [];
+        }
+        db.error = "";
+        let rows = sqlitew_scan_table(db, content.root_page);
+        if db.error.len() > 0 {
+            return [];
+        }
+        var i = 0;
+        while i < rows.len() {
+            var values: List<SqliteValue> = [];
+            var k = 0;
+            while k < vtab.columns.len() {
+                if 1 + k < rows[i].values.len() {
+                    values.push(sqlitew_copy_value(
+                        &rows[i].values[1 + k]));
+                } else {
+                    values.push(sqlitew_null());
+                }
+                k = k + 1;
+            }
+            var serial_types: List<Int> = [];
+            k = 0;
+            while k < values.len() {
+                serial_types.push(
+                    sqlitew_serial_type(&values[k]));
+                k = k + 1;
+            }
+            out.push(SqliteCell {
+                ok: true, error: "", rowid: rows[i].rowid,
+                payload_length: 0, overflow_page: 0,
+                record: SqliteRecord {
+                    ok: true, error: "",
+                    serial_types: serial_types,
+                    values: values
+                }
+            });
+            i = i + 1;
+        }
+        db.error = "";
+        return sqlitew_copy_cells(&out);
+    }
+    sqlitew_fail(db,
+        &("virtual table rows are not readable by this "
+            + "writer: " + vtab.name + " (module "
+            + vtab.module_name + ")"));
+    return [];
+}
+
+// ---- virtual table DDL ----
+
+fn sqlitew_vtab_shadow_create(db: &mut SqliteWDb,
+                              shadow_name: &String,
+                              columns: List<SqliteWColumn>,
+                              pk_columns: &List<String>,
+                              without_rowid: Bool) -> Bool {
+    var no_constraints: List<String> = [];
+    return sqlitew_create_table_inner_opts(
+        db, shadow_name, &columns, pk_columns,
+        &no_constraints, false, without_rowid);
+}
+fn sqlitew_vtab_pk_column(name: &String,
+                          decl_type: &String)
+        -> SqliteWColumn {
+    var col = sqlitew_column(name, decl_type);
+    col.primary_key = true;
+    return col;
+}
+// Validate module arguments the way SQLite's xCreate
+// does for the supported modules. Returns "" or error.
+fn sqlitew_vtab_validate_create(vtab: &SqliteWVtab)
+        -> String {
+    let module_upper = sqlitew_sql_upper(&vtab.module_name);
+    if sqlitew_vtab_is_rtree(&vtab.module_name) {
+        let coord_cols = if vtab.aux_start >= 0 {
+            vtab.aux_start - 1
+        } else {
+            vtab.columns.len() - 1
+        };
+        if coord_cols < 2 {
+            return "Too few columns for an rtree table";
+        }
+        if coord_cols % 2 != 0 {
+            return "Odd number of coordinate columns "
+                + "for an rtree table";
+        }
+        if coord_cols > 10 {
+            return "Too many columns for an rtree table";
+        }
+        var i = 0;
+        while i < vtab.columns.len() {
+            var j = i + 1;
+            while j < vtab.columns.len() {
+                if sqlitew_name_eq(&vtab.columns[i],
+                        &vtab.columns[j]) {
+                    return "duplicate column: "
+                        + vtab.columns[i];
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        return "";
+    }
+    if module_upper == "FTS5" {
+        if vtab.columns.len() == 0 {
+            return "vtable constructor failed: "
+                + vtab.name;
+        }
+        var i = 0;
+        while i < vtab.args.len() {
+            let key = sqlitew_vtab_option_key(
+                &vtab.args[i]);
+            if key.len() > 0 {
+                if key == "DETAIL" {
+                    let value = sqlitew_sql_upper(
+                        &sqlitew_vtab_option(
+                            &vtab.args[i], &"detail"));
+                    if value != "FULL" && value != "NONE"
+                            && value != "COLUMN" {
+                        return "malformed detail=... "
+                            + "directive";
+                    }
+                } else if key == "COLUMNSIZE" {
+                    let value = sqlitew_vtab_option(
+                        &vtab.args[i], &"columnsize");
+                    if value != "0" && value != "1" {
+                        return "malformed columnsize=... "
+                            + "directive";
+                    }
+                } else if key == "TOKENIZE" {
+                    let value = sqlitew_vtab_option(
+                        &vtab.args[i], &"tokenize");
+                    let first = sqlitew_sql_read_ident(
+                        &value, 0);
+                    let tokenizer = if first.ok {
+                        sqlitew_sql_upper(&first.text)
+                    } else {
+                        ""
+                    };
+                    if tokenizer != "UNICODE61"
+                            && tokenizer != "ASCII"
+                            && tokenizer != "PORTER"
+                            && tokenizer != "TRIGRAM" {
+                        return "no such tokenizer: "
+                            + value;
+                    }
+                } else if key != "CONTENT"
+                        && key != "CONTENT_ROWID"
+                        && key != "PREFIX" {
+                    return "unrecognized option: \""
+                        + sqlitew_sql_read_ident(
+                            &vtab.args[i], 0).text + "\"";
+                }
+            }
+            i = i + 1;
+        }
+        return "";
+    }
+    if module_upper == "FTS4" || module_upper == "FTS3" {
+        if vtab.columns.len() == 0 {
+            return "vtable constructor failed: "
+                + vtab.name;
+        }
+        return "";
+    }
+    if module_upper == "DBSTAT" {
+        if vtab.args.len() > 1 {
+            return "wrong number of arguments to "
+                + "dbstat virtual table";
+        }
+        return "";
+    }
+    return "no such module: " + vtab.module_name;
+}
+fn sqlitew_create_virtual_inner(db: &mut SqliteWDb,
+                                name: &String,
+                                module_name: &String,
+                                args_sql: &String) -> Bool {
+    if name.len() == 0 {
+        return sqlitew_fail(db, &"table name is empty");
+    }
+    if name.len() >= 7
+            && sqlitew_name_eq(&name.slice(0, 7),
+                &"sqlite_") {
+        return sqlitew_fail(db,
+            &"table name is reserved for internal use");
+    }
+    if !sqlitew_vtab_known_module(module_name) {
+        return sqlitew_fail(db,
+            &("no such module: " + module_name.slice(
+                0, module_name.len())));
+    }
+    let existing = sqlitew_find_entry(db, &"", name);
+    if db.error.len() > 0 {
+        return false;
+    }
+    if existing.found {
+        return sqlitew_fail(db,
+            &("there is already a table or index named: "
+                + name.slice(0, name.len())));
+    }
+    let module_lower = sqlitew_sql_upper(module_name);
+    var sql = "CREATE VIRTUAL TABLE "
+        + sqlitew_quote_ident(name) + " USING "
+        + module_name.slice(0, module_name.len());
+    if args_sql.len() > 0
+            || module_lower != "DBSTAT" {
+        sql = sql + "(" + args_sql.slice(
+            0, args_sql.len()) + ")";
+    }
+    let vtab = sqlitew_vtab_parse(&sql, name);
+    if !vtab.ok {
+        return sqlitew_fail(db, &vtab.error);
+    }
+    let problem = sqlitew_vtab_validate_create(&vtab);
+    if problem.len() > 0 {
+        return sqlitew_fail(db, &problem);
+    }
+    // Shadow names must be free too.
+    let suffixes = sqlitew_vtab_shadow_suffixes(&vtab);
+    var i = 0;
+    while i < suffixes.len() {
+        let shadow = sqlitew_find_entry(
+            db, &"", &(name.slice(0, name.len())
+                + suffixes[i]));
+        if db.error.len() > 0 {
+            return false;
+        }
+        if shadow.found {
+            return sqlitew_fail(db,
+                &("there is already a table or index "
+                    + "named: " + name + suffixes[i]));
+        }
+        i = i + 1;
+    }
+    if !sqlitew_insert_schema_row(db, &"table", name, name,
+            0, true, &sql) {
+        return false;
+    }
+    let module_upper = module_lower;
+    if sqlitew_vtab_is_rtree(module_name) {
+        var rowid_cols: List<SqliteWColumn> = [];
+        rowid_cols.push(sqlitew_vtab_pk_column(
+            &"rowid", &"INTEGER"));
+        rowid_cols.push(sqlitew_column(&"nodeno", &""));
+        let aux_count = if vtab.aux_start >= 0 {
+            vtab.columns.len() - vtab.aux_start
+        } else {
+            0
+        };
+        i = 0;
+        while i < aux_count {
+            rowid_cols.push(sqlitew_column(
+                &("a" + to_string(i)), &""));
+            i = i + 1;
+        }
+        var no_pk: List<String> = [];
+        if !sqlitew_vtab_shadow_create(db,
+                &(name.slice(0, name.len()) + "_rowid"),
+                rowid_cols, &no_pk, false) {
+            return false;
+        }
+        var node_cols: List<SqliteWColumn> = [];
+        node_cols.push(sqlitew_vtab_pk_column(
+            &"nodeno", &"INTEGER"));
+        node_cols.push(sqlitew_column(&"data", &""));
+        if !sqlitew_vtab_shadow_create(db,
+                &(name.slice(0, name.len()) + "_node"),
+                node_cols, &no_pk, false) {
+            return false;
+        }
+        var parent_cols: List<SqliteWColumn> = [];
+        parent_cols.push(sqlitew_vtab_pk_column(
+            &"nodeno", &"INTEGER"));
+        parent_cols.push(sqlitew_column(
+            &"parentnode", &""));
+        if !sqlitew_vtab_shadow_create(db,
+                &(name.slice(0, name.len()) + "_parent"),
+                parent_cols, &no_pk, false) {
+            return false;
+        }
+        // Initial root node: depth 0, zero cells.
+        let node_table = sqlitew_load_table(
+            db, &(name.slice(0, name.len()) + "_node"));
+        if !node_table.ok {
+            return sqlitew_fail(db, &node_table.error);
+        }
+        let dims = sqlitew_rtree_dims(&vtab);
+        var values: List<SqliteValue> = [];
+        values.push(sqlitew_int(1));
+        values.push(sqlitew_blob(&sqlitew_zeros(
+            sqlitew_rtree_node_len(db.page_size, dims))));
+        var no_names: List<String> = [];
+        let result = sqlitew_insert_inner(
+            db, &node_table, &no_names, &values, true);
+        if !result.ok {
+            return sqlitew_fail(db, &result.error);
+        }
+    } else if module_upper == "FTS5" {
+        var no_pk: List<String> = [];
+        var data_cols: List<SqliteWColumn> = [];
+        data_cols.push(sqlitew_vtab_pk_column(
+            &"id", &"INTEGER"));
+        data_cols.push(sqlitew_column(&"block", &"BLOB"));
+        if !sqlitew_vtab_shadow_create(db,
+                &(name.slice(0, name.len()) + "_data"),
+                data_cols, &no_pk, false) {
+            return false;
+        }
+        var idx_cols: List<SqliteWColumn> = [];
+        idx_cols.push(sqlitew_column(&"segid", &""));
+        idx_cols.push(sqlitew_column(&"term", &""));
+        idx_cols.push(sqlitew_column(&"pgno", &""));
+        if !sqlitew_vtab_shadow_create(db,
+                &(name.slice(0, name.len()) + "_idx"),
+                idx_cols, &["segid", "term"], true) {
+            return false;
+        }
+        if vtab.content_table.len() == 0 {
+            var content_cols: List<SqliteWColumn> = [];
+            content_cols.push(sqlitew_vtab_pk_column(
+                &"id", &"INTEGER"));
+            i = 0;
+            while i < vtab.columns.len() {
+                content_cols.push(sqlitew_column(
+                    &("c" + to_string(i)), &""));
+                i = i + 1;
+            }
+            if !sqlitew_vtab_shadow_create(db,
+                    &(name.slice(0, name.len())
+                        + "_content"),
+                    content_cols, &no_pk, false) {
+                return false;
+            }
+        }
+        var docsize_cols: List<SqliteWColumn> = [];
+        docsize_cols.push(sqlitew_vtab_pk_column(
+            &"id", &"INTEGER"));
+        docsize_cols.push(sqlitew_column(&"sz", &"BLOB"));
+        if !sqlitew_vtab_shadow_create(db,
+                &(name.slice(0, name.len()) + "_docsize"),
+                docsize_cols, &no_pk, false) {
+            return false;
+        }
+        var config_cols: List<SqliteWColumn> = [];
+        config_cols.push(sqlitew_column(&"k", &""));
+        config_cols.push(sqlitew_column(&"v", &""));
+        if !sqlitew_vtab_shadow_create(db,
+                &(name.slice(0, name.len()) + "_config"),
+                config_cols, &["k"], true) {
+            return false;
+        }
+        // Initial rows, exactly SQLite's empty state:
+        // _data (1, ''), (10, seven zero bytes);
+        // _config ('version', 4).
+        let data_table = sqlitew_load_table(
+            db, &(name.slice(0, name.len()) + "_data"));
+        let config_table = sqlitew_load_table(
+            db, &(name.slice(0, name.len()) + "_config"));
+        if !data_table.ok || !config_table.ok {
+            return sqlitew_fail(db,
+                &"FTS5 shadow table missing");
+        }
+        var no_names: List<String> = [];
+        var values: List<SqliteValue> = [];
+        values.push(sqlitew_int(1));
+        values.push(sqlitew_blob(&""));
+        var result = sqlitew_insert_inner(
+            db, &data_table, &no_names, &values, true);
+        if !result.ok {
+            return sqlitew_fail(db, &result.error);
+        }
+        values = [];
+        values.push(sqlitew_int(10));
+        values.push(sqlitew_blob(&sqlitew_zeros(7)));
+        result = sqlitew_insert_inner(
+            db, &data_table, &no_names, &values, true);
+        if !result.ok {
+            return sqlitew_fail(db, &result.error);
+        }
+        values = [];
+        values.push(sqlitew_text(&"version"));
+        values.push(sqlitew_int(4));
+        result = sqlitew_insert_inner(
+            db, &config_table, &no_names, &values, true);
+        if !result.ok {
+            return sqlitew_fail(db, &result.error);
+        }
+    } else if module_upper == "FTS4"
+            || module_upper == "FTS3" {
+        var no_pk: List<String> = [];
+        if vtab.content_table.len() == 0 {
+            var content_cols: List<SqliteWColumn> = [];
+            content_cols.push(sqlitew_vtab_pk_column(
+                &"docid", &"INTEGER"));
+            i = 0;
+            while i < vtab.columns.len() {
+                content_cols.push(sqlitew_column(
+                    &("c" + to_string(i)
+                        + vtab.columns[i]), &""));
+                i = i + 1;
+            }
+            if !sqlitew_vtab_shadow_create(db,
+                    &(name.slice(0, name.len())
+                        + "_content"),
+                    content_cols, &no_pk, false) {
+                return false;
+            }
+        }
+        var segment_cols: List<SqliteWColumn> = [];
+        segment_cols.push(sqlitew_vtab_pk_column(
+            &"blockid", &"INTEGER"));
+        segment_cols.push(sqlitew_column(
+            &"block", &"BLOB"));
+        if !sqlitew_vtab_shadow_create(db,
+                &(name.slice(0, name.len()) + "_segments"),
+                segment_cols, &no_pk, false) {
+            return false;
+        }
+        var segdir_cols: List<SqliteWColumn> = [];
+        segdir_cols.push(sqlitew_column(
+            &"level", &"INTEGER"));
+        segdir_cols.push(sqlitew_column(
+            &"idx", &"INTEGER"));
+        segdir_cols.push(sqlitew_column(
+            &"start_block", &"INTEGER"));
+        segdir_cols.push(sqlitew_column(
+            &"leaves_end_block", &"INTEGER"));
+        segdir_cols.push(sqlitew_column(
+            &"end_block", &"INTEGER"));
+        segdir_cols.push(sqlitew_column(
+            &"root", &"BLOB"));
+        if !sqlitew_vtab_shadow_create(db,
+                &(name.slice(0, name.len()) + "_segdir"),
+                segdir_cols, &["level", "idx"], false) {
+            return false;
+        }
+        if module_upper == "FTS4" {
+            var docsize_cols: List<SqliteWColumn> = [];
+            docsize_cols.push(sqlitew_vtab_pk_column(
+                &"docid", &"INTEGER"));
+            docsize_cols.push(sqlitew_column(
+                &"size", &"BLOB"));
+            if !sqlitew_vtab_shadow_create(db,
+                    &(name.slice(0, name.len())
+                        + "_docsize"),
+                    docsize_cols, &no_pk, false) {
+                return false;
+            }
+            var stat_cols: List<SqliteWColumn> = [];
+            stat_cols.push(sqlitew_vtab_pk_column(
+                &"id", &"INTEGER"));
+            stat_cols.push(sqlitew_column(
+                &"value", &"BLOB"));
+            if !sqlitew_vtab_shadow_create(db,
+                    &(name.slice(0, name.len()) + "_stat"),
+                    stat_cols, &no_pk, false) {
+                return false;
+            }
+        }
+    }
+    db.schema_cookie = (db.schema_cookie + 1) & 4294967295;
+    sqlitew_render_header(db);
+    sqlitew_clear_cache(db);
+    return true;
+}
+// Create a virtual table: module is "rtree", "rtree_i32",
+// "fts5", "fts4", "fts3" or "dbstat"; args_sql is the raw
+// argument list inside the parentheses ("" for dbstat with
+// no arguments), e.g. "id, x0, x1, y0, y1" or
+// "title, body". Shadow tables and initial rows match
+// SQLite's own creation, so SQLite can use the table
+// immediately (MATCH, range queries, further DML).
+fn sqlitew_create_virtual_table(db: &mut SqliteWDb,
+                                name: &String,
+                                module_name: &String,
+                                args_sql: &String) -> Bool {
+    if !db.ok {
+        return sqlitew_fail(db, &"database is not open");
+    }
+    sqlitew_begin_statement(db);
+    if !sqlitew_create_virtual_inner(
+            db, name, module_name, args_sql) {
+        let message = db.error.slice(0, db.error.len());
+        sqlitew_rollback_statement(db);
+        db.error = message.slice(0, message.len());
+        return false;
+    }
+    return sqlitew_finish_statement(db, true);
+}
+// Drop a virtual table and its shadow tables (inner, for
+// sqlitew_drop_table_inner). Triggers cannot exist on a
+// virtual table in SQLite; any found are dropped too.
+fn sqlitew_drop_virtual_inner(db: &mut SqliteWDb,
+                              entry: &SqliteWSchemaEntry)
+        -> Bool {
+    let vtab = sqlitew_vtab_parse(&entry.sql, &entry.name);
+    if !vtab.ok {
+        return sqlitew_fail(db, &vtab.error);
+    }
+    if !sqlitew_vtab_known_module(&vtab.module_name) {
+        return sqlitew_fail(db,
+            &("no such module: " + vtab.module_name));
+    }
+    let suffixes = sqlitew_vtab_shadow_suffixes(&vtab);
+    var i = 0;
+    while i < suffixes.len() {
+        let shadow_name = entry.name + suffixes[i];
+        let shadow = sqlitew_find_entry(
+            db, &"table", &shadow_name);
+        if db.error.len() > 0 {
+            return false;
+        }
+        if shadow.found {
+            if !sqlitew_drop_table_inner(db, &shadow_name) {
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+    db.error = "";
+    let entries = sqlitew_schema_entries(db);
+    if db.error.len() > 0 {
+        return false;
+    }
+    i = 0;
+    while i < entries.len() {
+        if sqlitew_name_eq(&entries[i].kind, &"trigger")
+                && sqlitew_name_eq(&entries[i].tbl_name,
+                    &entry.name) {
+            if !sqlitew_delete_schema_row(
+                    db, entries[i].rowid) {
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+    if !sqlitew_delete_schema_row(db, entry.rowid) {
+        return false;
+    }
+    db.schema_cookie = (db.schema_cookie + 1) & 4294967295;
+    sqlitew_render_header(db);
+    sqlitew_clear_cache(db);
+    return true;
+}
+// Rename a virtual table: the schema entry, every shadow
+// table (name, tbl_name and its CREATE sql), the segdir
+// autoindex name, and trigger tbl_name/ON clauses move
+// together, as SQLite does. Views mentioning the old name
+// refuse by name. Caller has begun the statement.
+fn sqlitew_rename_virtual_inner(db: &mut SqliteWDb,
+                                table: &SqliteWTable,
+                                new_name: &String) -> Bool {
+    let vtab = sqlitew_vtab_of(table);
+    if !sqlitew_vtab_known_module(&vtab.module_name) {
+        return sqlitew_alter_fail(db,
+            &("no such module: " + vtab.module_name));
+    }
+    if new_name.len() == 0 {
+        return sqlitew_alter_fail(db, &"empty table name");
+    }
+    if new_name.len() >= 7
+            && sqlitew_name_eq(&new_name.slice(0, 7),
+                &"sqlite_") {
+        return sqlitew_alter_fail(db,
+            &"object name reserved for internal use");
+    }
+    let suffixes = sqlitew_vtab_shadow_suffixes(&vtab);
+    let clash = sqlitew_find_entry(db, &"", new_name);
+    if clash.found {
+        return sqlitew_alter_fail(db,
+            &("there is already a table named "
+                + new_name.slice(0, new_name.len())));
+    }
+    var i = 0;
+    while i < suffixes.len() {
+        let shadow_clash = sqlitew_find_entry(
+            db, &"", &(new_name.slice(0, new_name.len())
+                + suffixes[i]));
+        if shadow_clash.found {
+            return sqlitew_alter_fail(db,
+                &("there is already a table named "
+                    + new_name + suffixes[i]));
+        }
+        i = i + 1;
+    }
+    db.error = "";
+    let entries = sqlitew_schema_entries(db);
+    if db.error.len() > 0 {
+        let message = db.error.slice(0, db.error.len());
+        return sqlitew_alter_fail(db, &message);
+    }
+    i = 0;
+    while i < entries.len() {
+        let e = &entries[i];
+        if e.has_sql && &e.kind == &"view"
+                && sqlitew_sql_mentions_ident(
+                    &e.sql, &table.name) {
+            return sqlitew_alter_fail(db,
+                &("cannot rename: view " + e.name
+                    + " references the table"));
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < entries.len() {
+        var e = sqlitew_copy_entry(&entries[i]);
+        var changed = false;
+        if &e.kind == &"table"
+                && sqlitew_name_eq(&e.name, &table.name) {
+            e.name = new_name.slice(0, new_name.len());
+            e.tbl_name = new_name.slice(0, new_name.len());
+            if e.has_sql {
+                e.sql = sqlitew_sql_rewrite_ident(
+                    &e.sql, &table.name, new_name, 1,
+                    &"TABLE");
+            }
+            changed = true;
+        } else if &e.kind == &"table" {
+            var s = 0;
+            while s < suffixes.len() {
+                let old_shadow = table.name + suffixes[s];
+                if sqlitew_name_eq(&e.name, &old_shadow) {
+                    let new_shadow = new_name.slice(
+                        0, new_name.len()) + suffixes[s];
+                    e.name = new_shadow.slice(
+                        0, new_shadow.len());
+                    e.tbl_name = new_shadow.slice(
+                        0, new_shadow.len());
+                    if e.has_sql {
+                        e.sql = sqlitew_sql_rewrite_ident(
+                            &e.sql, &old_shadow,
+                            &new_shadow, 1, &"TABLE");
+                    }
+                    changed = true;
+                }
+                s = s + 1;
+            }
+        } else if sqlitew_name_eq(&e.tbl_name, &table.name) {
+            e.tbl_name = new_name.slice(0, new_name.len());
+            if e.has_sql {
+                e.sql = sqlitew_sql_rewrite_ident(
+                    &e.sql, &table.name, new_name, 1,
+                    &"ON");
+            }
+            changed = true;
+        } else if &e.kind == &"index" {
+            // segdir autoindex: sqlite_autoindex_<old>
+            // _segdir_1 follows its shadow table.
+            var s = 0;
+            while s < suffixes.len() {
+                let old_shadow = table.name + suffixes[s];
+                if sqlitew_name_eq(&e.tbl_name,
+                        &old_shadow) {
+                    let new_shadow = new_name.slice(
+                        0, new_name.len()) + suffixes[s];
+                    e.tbl_name = new_shadow.slice(
+                        0, new_shadow.len());
+                    let auto_prefix = "sqlite_autoindex_"
+                        + old_shadow + "_";
+                    if e.name.len() > auto_prefix.len()
+                            && sqlitew_name_eq(
+                                &e.name.slice(
+                                    0, auto_prefix.len()),
+                                &auto_prefix) {
+                        e.name = "sqlite_autoindex_"
+                            + new_shadow + "_"
+                            + e.name.slice(
+                                auto_prefix.len(),
+                                e.name.len());
+                    }
+                    changed = true;
+                }
+                s = s + 1;
+            }
+        }
+        if changed && !sqlitew_update_schema_entry(db, &e) {
+            let message = db.error.slice(0, db.error.len());
+            return sqlitew_alter_fail(db, &message);
+        }
+        i = i + 1;
     }
     return sqlitew_alter_finish(db);
 }
