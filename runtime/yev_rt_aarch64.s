@@ -9327,6 +9327,57 @@ yev_rt_io_stat:
     ldp x29, x30, [sp], 192
     ret
 
+# io_statvfs: x0=&String path -> List<Int> [errno, block_size,
+# fragment_size, total_blocks, free_blocks, available_blocks,
+# total_inodes, free_inodes, available_inodes, fsid, flags,
+# name_max] (statvfs(2) via libc; struct statvfs is eleven
+# 8-byte fields on aarch64 glibc, same layout as x86-64).
+    .globl yev_rt_io_statvfs
+yev_rt_io_statvfs:
+    stp x29, x30, [sp, -160]!
+    mov x29, sp
+    str x19, [sp, 16]
+    str x20, [sp, 24]
+    mov x19, x0
+    bl yev_rt_list_new
+    str x0, [sp, 144]
+    ldr x0, [x19]
+    add x1, sp, 32
+    bl statvfs
+    cbnz w0, .La64_io_sv_err
+    ldr x0, [sp, 144]
+    mov x1, 0
+    bl yev_rt_list_push
+    mov x20, 0
+.La64_io_sv_loop:
+    cmp x20, 88
+    b.hs .La64_io_sv_ret
+    ldr x0, [sp, 144]
+    add x9, sp, 32
+    ldr x1, [x9, x20]
+    bl yev_rt_list_push
+    add x20, x20, 8
+    b .La64_io_sv_loop
+.La64_io_sv_err:
+    bl yev_io_errno
+    mov x20, x0
+    ldr x0, [sp, 144]
+    mov x1, x20
+    bl yev_rt_list_push
+    mov x20, 11
+.La64_io_sv_zeros:
+    ldr x0, [sp, 144]
+    mov x1, 0
+    bl yev_rt_list_push
+    sub x20, x20, 1
+    cbnz x20, .La64_io_sv_zeros
+.La64_io_sv_ret:
+    ldr x0, [sp, 144]
+    ldr x19, [sp, 16]
+    ldr x20, [sp, 24]
+    ldp x29, x30, [sp], 160
+    ret
+
 # io_watch_open: x0=&String path -> handle or negative errno
 # (inotify, same mask as x86-64).
     .globl yev_rt_io_watch_open

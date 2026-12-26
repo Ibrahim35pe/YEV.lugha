@@ -12640,6 +12640,84 @@ yev_rt_io_stat:
     pop rbx
     ret
 
+# io_statvfs: rdi=&String path -> List<Int> [errno, block_size,
+# fragment_size, total_blocks, free_blocks, available_blocks,
+# total_inodes, free_inodes, available_inodes, fsid, flags,
+# name_max] (statfs(2) syscall 137, mapped to statvfs
+# field order; block counts are in fragment_size units and
+# available_inodes mirrors free_inodes, as glibc statvfs
+# does). On error the remaining fields are 0.
+    .globl yev_rt_io_statvfs
+yev_rt_io_statvfs:
+    push rbx
+    push r12
+    sub rsp, 152
+    mov rbx, rdi
+    call yev_rt_list_new
+    mov [rsp + 144], rax
+    mov rax, 137
+    mov rdi, [rbx]
+    mov rsi, rsp
+    syscall
+    test rax, rax
+    js .Lio_sv_err
+    mov rdi, [rsp + 144]
+    xor esi, esi
+    call yev_rt_list_push
+    mov rdi, [rsp + 144]
+    mov rsi, [rsp + 8]
+    call yev_rt_list_push
+    mov rdi, [rsp + 144]
+    mov rsi, [rsp + 72]
+    call yev_rt_list_push
+    mov rdi, [rsp + 144]
+    mov rsi, [rsp + 16]
+    call yev_rt_list_push
+    mov rdi, [rsp + 144]
+    mov rsi, [rsp + 24]
+    call yev_rt_list_push
+    mov rdi, [rsp + 144]
+    mov rsi, [rsp + 32]
+    call yev_rt_list_push
+    mov rdi, [rsp + 144]
+    mov rsi, [rsp + 40]
+    call yev_rt_list_push
+    mov rdi, [rsp + 144]
+    mov rsi, [rsp + 48]
+    call yev_rt_list_push
+    mov rdi, [rsp + 144]
+    mov rsi, [rsp + 48]
+    call yev_rt_list_push
+    mov rdi, [rsp + 144]
+    mov rsi, [rsp + 56]
+    call yev_rt_list_push
+    mov rdi, [rsp + 144]
+    mov rsi, [rsp + 80]
+    call yev_rt_list_push
+    mov rdi, [rsp + 144]
+    mov rsi, [rsp + 64]
+    call yev_rt_list_push
+    jmp .Lio_sv_ret
+.Lio_sv_err:
+    neg rax
+    mov r12, rax
+    mov rdi, [rsp + 144]
+    mov rsi, r12
+    call yev_rt_list_push
+    mov r12, 11
+.Lio_sv_zeros:
+    mov rdi, [rsp + 144]
+    xor esi, esi
+    call yev_rt_list_push
+    dec r12
+    jnz .Lio_sv_zeros
+.Lio_sv_ret:
+    mov rax, [rsp + 144]
+    add rsp, 152
+    pop r12
+    pop rbx
+    ret
+
 # io_watch_open: rdi=&String path -> Int handle (>= 0) or the
 # negative errno. inotify on the path (following symlinks):
 # modify/attrib/close-write/move/create/delete events for a
