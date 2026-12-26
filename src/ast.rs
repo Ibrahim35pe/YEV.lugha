@@ -258,6 +258,9 @@ pub struct FnDecl {
     /// Written as `fn f(...) async -> T` (formatter only;
     /// `is_async` carries the semantics either way).
     pub async_postfix: bool,
+    /// Written as `init(params) { ... }` in a class/impl
+    /// (formatter only; semantics are `fn new(...) -> Self`).
+    pub is_init: bool,
     pub span: Span,
     pub type_params: Vec<(String, Option<String>)>,
     pub params: Vec<(String, TypeExpr, Span)>,

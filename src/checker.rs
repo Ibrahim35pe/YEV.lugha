@@ -326,7 +326,11 @@ pub fn net12_builtin(name: &str) -> Option<(&'static str, &'static str, &'static
 /// set: `R` = Result<String, Int> (errno), `D` =
 /// Result<List<String>, Int>, `N` = List<Int> (io_stat fields:
 /// [errno, kind, size, modified_ms, permissions, device, inode];
-/// kind 0=file, 1=directory, 2=symlink, 3=other). The errno
+/// kind 0=file, 1=directory, 2=symlink, 3=other;
+/// io_statvfs fields: [errno, block_size, fragment_size,
+/// total_blocks, free_blocks, available_blocks, total_inodes,
+/// free_inodes, available_inodes, fsid, flags, name_max]).
+/// The errno
 /// return of the `I` operations is 0 on success. `io_watch_open`
 /// returns a watch handle (>= 0) or the negative errno;
 /// `io_watch_next(handle, timeout_ms)` returns "" on timeout,
@@ -346,6 +350,7 @@ pub const IO_BUILTINS: &[(&str, &str, &str, &str)] = &[
     ("io_rmdir", "S", "I", "yev_rt_io_rmdir"),
     ("io_list_dir", "S", "D", "yev_rt_io_list_dir"),
     ("io_stat", "SB", "N", "yev_rt_io_stat"),
+    ("io_statvfs", "S", "N", "yev_rt_io_statvfs"),
     ("io_watch_open", "S", "I", "yev_rt_io_watch_open"),
     ("io_watch_next", "II", "S", "yev_rt_io_watch_next"),
     ("io_watch_close", "I", "B", "yev_rt_io_watch_close"),
@@ -1252,6 +1257,131 @@ impl Checker {
     /// Ancestors of `name`, nearest first (excluding `name`).
     pub fn class_ancestors(&self, name: &str) -> Vec<String> {
         self.class_chain(name).into_iter().skip(1).collect()
+    }
+
+    /// Return type of an RTTI builtin (closure batch 12).
+    pub fn rtti_return_type(mode: &str) -> Type {
+        match mode {
+            "class_depth" => Type::Int,
+            "class_is_abstract" | "class_is_final" | "class_is_sealed" => Type::Bool,
+            _ => Type::Str,
+        }
+    }
+
+    /// Runtime type information for one (dynamic) class, as
+    /// text: the RTTI builtins select by the hidden class
+    /// id at runtime and return this per class. Formats:
+    /// fields `name:Type,...` (flattened, root-to-leaf),
+    /// methods effective names (root-to-leaf, overrides
+    /// once, properties by name), traits implemented by
+    /// the class or an ancestor, direct subclasses in
+    /// declaration order, metadata one `key=value;...`
+    /// record. Empty string when there is nothing to list.
+    pub fn class_rtti(&self, class: &str, mode: &str) -> String {
+        let info = self.classes.get(class);
+        let display = |n: &str| Type::Named(n.to_string()).display();
+        let fields = || -> String {
+            self.structs
+                .get(class)
+                .map(|st| {
+                    st.fields
+                        .iter()
+                        .filter(|(n, _)| !n.starts_with('$'))
+                        .map(|(n, t)| format!("{n}:{}", t.display()))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default()
+        };
+        let methods = || -> String {
+            let mut out: Vec<String> = Vec::new();
+            let mut chain = self.class_chain(class);
+            chain.reverse();
+            for owner in &chain {
+                if let Some(owner_info) = self.classes.get(owner) {
+                    for m in &owner_info.declared_methods {
+                        let name = m.display_name().to_string();
+                        if name.starts_with('$') {
+                            continue;
+                        }
+                        if !out.contains(&name) {
+                            out.push(name);
+                        }
+                    }
+                }
+            }
+            out.join(",")
+        };
+        let traits = || -> String {
+            let mut out: Vec<String> = Vec::new();
+            let mut chain = self.class_chain(class);
+            chain.reverse();
+            for owner in &chain {
+                if let Some(owner_info) = self.classes.get(owner) {
+                    for (t, _) in &owner_info.implements {
+                        let name = display(t);
+                        if !out.contains(&name) {
+                            out.push(name);
+                        }
+                    }
+                }
+            }
+            out.join(",")
+        };
+        let subclasses = || -> String {
+            self.class_order
+                .iter()
+                .filter(|c| self.classes[*c].parent.as_deref() == Some(class))
+                .map(|c| display(c))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        match mode {
+            "class_name" => display(class),
+            "class_parent_name" => info
+                .and_then(|c| c.parent.clone())
+                .map(|parent| display(&parent))
+                .unwrap_or_default(),
+            "class_ancestors" => self
+                .class_chain(class)
+                .iter()
+                .map(|c| display(c))
+                .collect::<Vec<_>>()
+                .join(","),
+            "class_depth" => {
+                self.class_ancestors(class).len().to_string()
+            }
+            "class_is_abstract" => info
+                .map(|c| c.is_abstract)
+                .unwrap_or(false)
+                .to_string(),
+            "class_is_final" => info
+                .map(|c| c.is_final)
+                .unwrap_or(false)
+                .to_string(),
+            "class_is_sealed" => info
+                .map(|c| c.is_sealed)
+                .unwrap_or(false)
+                .to_string(),
+            "class_fields" => fields(),
+            "class_methods" => methods(),
+            "class_traits" => traits(),
+            "class_subclasses" => subclasses(),
+            "class_metadata" => format!(
+                "name={};parent={};depth={};abstract={};final={};sealed={};fields={};methods={};traits={};subclasses={}",
+                display(class),
+                self.class_rtti(class, "class_parent_name"),
+                self.class_rtti(class, "class_depth"),
+                self.class_rtti(class, "class_is_abstract"),
+                self.class_rtti(class, "class_is_final"),
+                self.class_rtti(class, "class_is_sealed"),
+                fields(),
+                methods(),
+                traits(),
+                subclasses(),
+            ),
+            _ => String::new(),
+        }
     }
 
     /// `sub` is `sup` or a (transitive) subclass of it. Both
@@ -3144,13 +3274,19 @@ impl Checker {
                         });
                     }
                     match name.as_str() {
+                        "class_depth" => Some(Type::Int),
+                        "class_is_abstract" | "class_is_final" | "class_is_sealed" => {
+                            Some(Type::Bool)
+                        }
                         "to_string" | "input" | "arg" | "char_string" | "byte_string"
                         | "tcp_recv" | "os_random" | "class_name" | "class_parent_name"
-                        | "class_ancestors" | "udp_recv" | "udp_recv_from" | "udp_peer_host"
-                        | "net_resolve" | "net_parse_ip" | "net_error_string" | "net_hostname"
-                        | "tcp_peer_host" | "tcp_local_host" | "tcp_recv_n" | "udp_local_host"
-                        | "udp_peek" | "net_idna_to_ascii" | "net_search_domains"
-                        | "udp_recv_trunc" | "udp_recv_batch" | "tcp_info" => Some(Type::Str),
+                        | "class_ancestors" | "class_fields" | "class_methods" | "class_traits"
+                        | "class_subclasses" | "class_metadata" | "udp_recv" | "udp_recv_from"
+                        | "udp_peer_host" | "net_resolve" | "net_parse_ip" | "net_error_string"
+                        | "net_hostname" | "tcp_peer_host" | "tcp_local_host" | "tcp_recv_n"
+                        | "udp_local_host" | "udp_peek" | "net_idna_to_ascii"
+                        | "net_search_domains" | "udp_recv_trunc" | "udp_recv_batch"
+                        | "tcp_info" => Some(Type::Str),
                         "print" | "println" | "eprint" | "eprintln" | "sleep_ms" => {
                             Some(Type::Unit)
                         }
@@ -3697,6 +3833,7 @@ impl Checker {
             "io_rmdir",
             "io_list_dir",
             "io_stat",
+            "io_statvfs",
             "io_watch_open",
             "io_watch_next",
             "io_watch_close",
@@ -3742,6 +3879,15 @@ impl Checker {
             "class_name",
             "class_parent_name",
             "class_ancestors",
+            "class_depth",
+            "class_is_abstract",
+            "class_is_final",
+            "class_is_sealed",
+            "class_fields",
+            "class_methods",
+            "class_traits",
+            "class_subclasses",
+            "class_metadata",
         ];
         // Chapter 14 annotation records (synthetic `$meta$…`
         // constants emitted by the parser; they travel with imports,
@@ -5835,6 +5981,7 @@ impl Checker {
             name: "$deep_clone".to_string(),
             is_async: false,
             async_postfix: false,
+            is_init: false,
             span,
             type_params: Vec::new(),
             params: vec![(
@@ -6291,6 +6438,7 @@ impl Checker {
                 name: name.to_string(),
                 is_async: false,
                 async_postfix: false,
+                is_init: false,
                 span,
                 type_params: Vec::new(),
                 params,
@@ -7087,6 +7235,7 @@ impl Checker {
                 name: name.to_string(),
                 is_async: false,
                 async_postfix: false,
+                is_init: false,
                 span,
                 type_params: Vec::new(),
                 params,
@@ -9106,6 +9255,15 @@ impl Checker {
                                 | "class_name"
                                 | "class_parent_name"
                                 | "class_ancestors"
+                                | "class_depth"
+                                | "class_is_abstract"
+                                | "class_is_final"
+                                | "class_is_sealed"
+                                | "class_fields"
+                                | "class_methods"
+                                | "class_traits"
+                                | "class_subclasses"
+                                | "class_metadata"
                                 | "is_a"
                                 | "downcast"
                                 | "panic"
@@ -13921,7 +14079,9 @@ impl Checker {
                     }
                     return Type::Error;
                 }
-                "class_name" | "class_parent_name" | "class_ancestors" => {
+                "class_name" | "class_parent_name" | "class_ancestors" | "class_depth"
+                | "class_is_abstract" | "class_is_final" | "class_is_sealed" | "class_fields"
+                | "class_methods" | "class_traits" | "class_subclasses" | "class_metadata" => {
                     if args.len() != 1 {
                         self.err(
                             span,
@@ -13946,7 +14106,7 @@ impl Checker {
                             }
                         }
                     }
-                    return Type::Str;
+                    return Self::rtti_return_type(name);
                 }
                 "to_string" => {
                     if args.len() != 1 {
@@ -15761,41 +15921,89 @@ impl Checker {
                 }
             }
             Pattern::Variant(vname, names) => {
-                let variants = self.variants_of(st);
-                match variants {
-                    Some(vs) => match vs.iter().find(|(n, _)| n == vname) {
-                        Some((_, payload)) => {
-                            covered.insert(vname.clone());
-                            if names.len() != payload.len() {
-                                self.err(
-                                    span,
-                                    "E102",
-                                    format!(
-                                        "variant `{vname}` binds {} value(s), pattern binds {}",
-                                        payload.len(),
-                                        names.len()
-                                    ),
-                                );
-                            }
-                            for (b, pty) in names.iter().zip(payload.iter()) {
-                                if b != "_" {
-                                    bindings.push((b.clone(), pty.clone()));
-                                }
-                            }
-                        }
-                        None => self.err(
+                // Pattern-matching downcast (closure batch 12):
+                // `Dog(d)` / `Dog` against a class scrutinee
+                // tests the dynamic class and binds the value
+                // at the narrower type. The target must be
+                // related to the static type, as `downcast`.
+                let class_target = match st {
+                    Type::Named(encoded)
+                        if self.classes.contains_key(vname)
+                            && self.classes.contains_key(encoded) =>
+                    {
+                        Some(encoded.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(encoded) = class_target {
+                    if !self.is_subclass(vname, &encoded) && !self.is_subclass(&encoded, vname) {
+                        self.err(
                             span,
-                            "E101",
-                            format!("{} has no variant `{vname}`", st.display()),
-                        ),
-                    },
-                    None => {
-                        if *st != Type::Error {
+                            "E102",
+                            format!(
+                                "cannot match `{}` as unrelated class `{vname}`: neither is an ancestor of the other",
+                                st.display()
+                            ),
+                        );
+                    } else {
+                        if names.len() > 1 {
                             self.err(
                                 span,
                                 "E102",
-                                format!("cannot match {} by variant", st.display()),
+                                format!(
+                                    "class pattern `{vname}` binds at most one value, pattern binds {}",
+                                    names.len()
+                                ),
                             );
+                        }
+                        if let Some(b) = names.first() {
+                            if b != "_" {
+                                bindings.push((b.clone(), Type::Named(vname.clone())));
+                            }
+                        }
+                        if self.is_subclass(&encoded, vname) {
+                            *has_wildcard = true;
+                        } else {
+                            covered.insert(format!("class:{vname}"));
+                        }
+                    }
+                } else {
+                    let variants = self.variants_of(st);
+                    match variants {
+                        Some(vs) => match vs.iter().find(|(n, _)| n == vname) {
+                            Some((_, payload)) => {
+                                covered.insert(vname.clone());
+                                if names.len() != payload.len() {
+                                    self.err(
+                                        span,
+                                        "E102",
+                                        format!(
+                                            "variant `{vname}` binds {} value(s), pattern binds {}",
+                                            payload.len(),
+                                            names.len()
+                                        ),
+                                    );
+                                }
+                                for (b, pty) in names.iter().zip(payload.iter()) {
+                                    if b != "_" {
+                                        bindings.push((b.clone(), pty.clone()));
+                                    }
+                                }
+                            }
+                            None => self.err(
+                                span,
+                                "E101",
+                                format!("{} has no variant `{vname}`", st.display()),
+                            ),
+                        },
+                        None => {
+                            if *st != Type::Error {
+                                self.err(
+                                    span,
+                                    "E102",
+                                    format!("cannot match {} by variant", st.display()),
+                                );
+                            }
                         }
                     }
                 }
@@ -15940,13 +16148,33 @@ impl Checker {
                     let base = generic_instance(encoded)
                         .map(|(base, _)| base)
                         .unwrap_or_else(|| encoded.clone());
-                    if base != *name {
+                    // Struct-pattern downcast (closure batch
+                    // 12): `Dog { breed, .. }` against an
+                    // `Animal` scrutinee tests the dynamic
+                    // class, then binds Dog's (flattened)
+                    // fields. Related classes only.
+                    let target = if base == *name {
+                        Some(encoded.clone())
+                    } else if self.classes.contains_key(name)
+                        && self.classes.contains_key(encoded)
+                        && (self.is_subclass(name, encoded) || self.is_subclass(encoded, name))
+                    {
+                        Some(name.clone())
+                    } else {
+                        None
+                    };
+                    let always_matches = target
+                        .as_ref()
+                        .map(|t| !self.classes.contains_key(t) || self.is_subclass(encoded, t))
+                        .unwrap_or(false);
+                    let target_name = target.clone().unwrap_or_default();
+                    if target.is_none() {
                         self.err(
                             span,
                             "E102",
                             format!("struct pattern `{name}` cannot match {}", st.display()),
                         );
-                    } else if let Some(info) = self.structs.get(encoded).cloned() {
+                    } else if let Some(info) = self.structs.get(&target_name).cloned() {
                         let mut all_cover = true;
                         let mut seen: HashSet<&str> = HashSet::new();
                         for (field, sub) in fields {
@@ -15961,7 +16189,7 @@ impl Checker {
                             match info.fields.iter().find(|(n, _)| n == field) {
                                 Some((_, fty)) if !field.starts_with('$') => {
                                     if let Some((declaring, finfo)) =
-                                        self.lookup_field(encoded, field)
+                                        self.lookup_field(&target_name, field)
                                     {
                                         self.check_visibility(
                                             span,
@@ -16018,7 +16246,11 @@ impl Checker {
                             }
                         }
                         if all_cover {
-                            *has_wildcard = true;
+                            if always_matches {
+                                *has_wildcard = true;
+                            } else {
+                                covered.insert(format!("class:{name}"));
+                            }
                         }
                     } else {
                         self.err(
@@ -16167,6 +16399,41 @@ impl Checker {
             arm_states.push(self.snapshot_moved());
         }
 
+        // Sealed-class exhaustiveness (closure batch 12):
+        // unguarded downcast arms covering every direct
+        // subclass of a sealed scrutinee are exhaustive
+        // with no wildcard (sealed = same-file subclasses,
+        // closed world). A covered intermediate class
+        // covers its whole subtree.
+        if !has_wildcard {
+            if let Type::Named(encoded) = &st {
+                if self
+                    .classes
+                    .get(encoded)
+                    .map(|c| c.is_sealed)
+                    .unwrap_or(false)
+                {
+                    let direct: Vec<String> = self
+                        .class_order
+                        .iter()
+                        .filter(|c| self.classes[*c].parent.as_deref() == Some(encoded.as_str()))
+                        .cloned()
+                        .collect();
+                    if !direct.is_empty()
+                        && direct.iter().all(|sub| {
+                            covered.iter().any(|entry| {
+                                entry
+                                    .strip_prefix("class:")
+                                    .map(|t| self.is_subclass(sub, t))
+                                    .unwrap_or(false)
+                            })
+                        })
+                    {
+                        has_wildcard = true;
+                    }
+                }
+            }
+        }
         if !has_wildcard {
             match &variants {
                 Some(vs) => {
@@ -18028,6 +18295,7 @@ fn derive_schema_methods(
         name,
         is_async: false,
         async_postfix: false,
+        is_init: false,
         span,
         type_params: Vec::new(),
         params: Vec::new(),
