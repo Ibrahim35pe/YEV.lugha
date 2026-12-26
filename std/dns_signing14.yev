@@ -1472,3 +1472,127 @@ fn dns18_p384_ds_record(key: &Dns18P384Key,
     return dns_make_record(&key.zone, DNS_TYPE_DS,
                            ttl, &rdata);
 }
+
+// ---------- closure19: RRSIG time validity --------
+// RFC 4034 3.1.5: inception/expiration are seconds
+// since 1970 in 32-bit serial-number arithmetic
+// (RFC 1982), so a window may wrap past 2^32. A
+// plain integer compare misjudges every signature
+// whose window crosses the wrap; these decide it
+// serially. (Validation in the resolver stays the
+// blocked track; this is the signing-side window
+// arithmetic both sides share.)
+
+// Signed serial difference a - b in (-2^31, 2^31).
+// Inputs must be unsigned 32-bit; the sentinel
+// 2147483648 (outside that range) marks invalid.
+fn dns19_serial_diff(a: Int, b: Int) -> Int {
+    if a < 0 || a > 4294967295 || b < 0
+        || b > 4294967295 {
+        return 2147483648;
+    }
+    var d = (a - b) & 4294967295;
+    if d >= 2147483648 {
+        d = d - 4294967296;
+    }
+    return d;
+}
+// Validity-window length in seconds, -1 when the
+// window is empty or backwards serially (such a
+// signature can never validate and must not be
+// published).
+fn dns19_signature_window_seconds(inception: Int,
+        expiration: Int) -> Int {
+    let d = dns19_serial_diff(expiration, inception);
+    if d == 2147483648 || d <= 0 {
+        return 0 - 1;
+    }
+    return d;
+}
+// Time state at `now`: 0 valid (inception <= now <
+// expiration, serially), -1 not yet valid, 1
+// expired, 2 malformed window/input.
+fn dns19_rrsig_time_state(now: Int, inception: Int,
+        expiration: Int) -> Int {
+    if dns19_signature_window_seconds(inception,
+            expiration) < 0
+        || now < 0 || now > 4294967295 {
+        return 2;
+    }
+    if dns19_serial_diff(now, inception) < 0 {
+        return 0 - 1;
+    }
+    if dns19_serial_diff(now, expiration) >= 0 {
+        return 1;
+    }
+    return 0;
+}
+
+// ---------- closure20: RRSIG wildcard state -----
+// RFC 4034 3.1.3 / 5.3.2: the RRSIG Labels field
+// counts the labels in the original owner name,
+// not counting the null label or a wildcard label.
+// Against an expanded owner name, Labels equal to
+// the owner label count means an exact owner;
+// fewer means the RRset was generated from a
+// wildcard, and the original owner is "*." plus
+// the rightmost Labels labels. More is malformed.
+// This is the signer's/validator's shared decision;
+// DNSSEC validation in the system resolver stays
+// the blocked track and is not attempted here.
+
+// 0 = exact owner, 1 = wildcard-expanded,
+// -1 = malformed (bad wire name, a literal
+// wildcard owner -- pass the expanded name -- or
+// a Labels field larger than the owner).
+fn dns20_rrsig_wildcard_state(owner_wire: &String,
+        labels_field: Int) -> Int {
+    let labels = dns_wire_labels(owner_wire);
+    if owner_wire.len() == 0 || labels_field < 0
+        || labels_field > 255 {
+        return 0 - 1;
+    }
+    // Root owner: dns_wire_labels is [] for a valid
+    // root and for malformed input; the wire byte
+    // distinguishes them.
+    if labels.len() == 0 {
+        if owner_wire.len() == 1
+            && owner_wire.byte_at(0) == 0
+            && labels_field == 0 {
+            return 0;
+        }
+        return 0 - 1;
+    }
+    if &labels[0] == &"*" {
+        return 0 - 1;
+    }
+    if labels_field > labels.len() {
+        return 0 - 1;
+    }
+    if labels_field == labels.len() {
+        return 0;
+    }
+    return 1;
+}
+// Original wildcard owner in presentation form
+// ("*.example.com", "*." for a root wildcard), or
+// "" when the state is exact or malformed -- there
+// is no wildcard owner to reconstruct then.
+fn dns20_wildcard_owner(owner_wire: &String,
+        labels_field: Int) -> String {
+    if dns20_rrsig_wildcard_state(owner_wire,
+            labels_field) != 1 {
+        return "";
+    }
+    if labels_field == 0 {
+        return "*.";
+    }
+    let labels = dns_wire_labels(owner_wire);
+    var suffix: List<String> = [];
+    var i = labels.len() - labels_field;
+    while i < labels.len() {
+        suffix.push(dns_copy_str(&labels[i]));
+        i = i + 1;
+    }
+    return "*." + dns_labels_presentation(&suffix);
+}

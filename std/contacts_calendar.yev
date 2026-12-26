@@ -3567,3 +3567,199 @@ fn cc18_expand_day_seconds(day_start_sec: Int,
     }
     return out;
 }
+
+// ---------- closure19: strict RFC 5545 duration ---
+// cc_parse_duration_min rounds seconds up to a
+// minute for reminders; this is the exact dur-value
+// grammar (RFC 5545 3.3.6) in seconds: optional
+// sign, P, then either nW alone or [nD][T[nH][nM]
+// [nS]] with components in order, none repeated,
+// at least one present, T only with a time part.
+// Anything else is refused whole (ok=false), never
+// partially read. Magnitudes are capped so the
+// seconds total cannot overflow.
+fn cc19_duration_seconds(text: &String)
+        -> CcParseInt {
+    var result = CcParseInt { ok: false, value: 0 };
+    var s = cc_trim(text);
+    var sign = 1;
+    if s.starts_with(&"-") {
+        sign = 0 - 1;
+        s = s.slice(1, s.len());
+    } else if s.starts_with(&"+") {
+        s = s.slice(1, s.len());
+    }
+    if !s.starts_with(&"P") || s.len() < 2 {
+        return result;
+    }
+    s = s.slice(1, s.len());
+    var total = 0;
+    var stage = 0;
+    var any = false;
+    var in_time = false;
+    var time_any = false;
+    var i = 0;
+    while i < s.len() {
+        if s.byte_at(i) == 84 {
+            if in_time || stage > 1 {
+                return result;
+            }
+            in_time = true;
+            stage = 2;
+            i = i + 1;
+            continue;
+        }
+        var j = i;
+        while j < s.len() && s.byte_at(j) >= 48
+            && s.byte_at(j) <= 57 {
+            j = j + 1;
+        }
+        if j == i || j >= s.len() || j - i > 9 {
+            return result;
+        }
+        let num = cc_parse_int(&s.slice(i, j));
+        if !num.ok {
+            return result;
+        }
+        let unit = s.byte_at(j);
+        var mult = 0;
+        var unit_stage = 0;
+        if unit == 87 && !in_time {
+            mult = 604800;
+            unit_stage = 1;
+        } else if unit == 68 && !in_time {
+            mult = 86400;
+            unit_stage = 1;
+        } else if unit == 72 && in_time {
+            mult = 3600;
+            unit_stage = 3;
+        } else if unit == 77 && in_time {
+            mult = 60;
+            unit_stage = 4;
+        } else if unit == 83 && in_time {
+            mult = 1;
+            unit_stage = 5;
+        } else {
+            return result;
+        }
+        // Weeks stand alone; every other component
+        // must follow the previous in grammar order.
+        if unit == 87 && (any || j + 1 != s.len()) {
+            return result;
+        }
+        if unit_stage <= stage && !(stage == 2
+                && unit_stage == 3) {
+            return result;
+        }
+        if num.value > 100000000 {
+            return result;
+        }
+        total = total + num.value * mult;
+        if total > 315576000000 {
+            return result;
+        }
+        stage = unit_stage;
+        any = true;
+        if in_time {
+            time_any = true;
+        }
+        i = j + 1;
+    }
+    if !any || (in_time && !time_any) {
+        return result;
+    }
+    result.ok = true;
+    result.value = sign * total;
+    return result;
+}
+// Canonical dur-value for a seconds count:
+// P[nD]T[nH][nM][nS], PT0S for zero, leading '-'
+// for negative. Round-trips cc19_duration_seconds.
+fn cc19_duration_format(seconds: Int) -> String {
+    if seconds == 0 {
+        return "PT0S";
+    }
+    var rest = seconds;
+    var out = "";
+    if rest < 0 {
+        out = "-";
+        rest = 0 - rest;
+    }
+    out = out + "P";
+    let days = rest / 86400;
+    rest = rest % 86400;
+    if days > 0 {
+        out = out + to_string(days) + "D";
+    }
+    if rest > 0 {
+        out = out + "T";
+        let hours = rest / 3600;
+        rest = rest % 3600;
+        if hours > 0 {
+            out = out + to_string(hours) + "H";
+        }
+        let minutes = rest / 60;
+        rest = rest % 60;
+        if minutes > 0 {
+            out = out + to_string(minutes) + "M";
+        }
+        if rest > 0 {
+            out = out + to_string(rest) + "S";
+        }
+    }
+    return out;
+}
+
+// ---------- closure20: ISO 8601 week dates ------
+// Week-date conversion the calendar logic did not
+// have: weeks start Monday, week 1 is the week
+// with the year's first Thursday (equivalently
+// the week containing 4 January), and a date near
+// a year boundary can belong to the neighbouring
+// ISO year. Adapter read/write stays deferred.
+
+// [iso_year, week 1..53, weekday 1=Mon..7=Sun];
+// [] on an invalid date (this unit's date range
+// is 1970..2100, as cc_date_valid states).
+fn cc20_iso_week(year: Int, month: Int, day: Int)
+        -> List<Int> {
+    if !cc_date_valid(year, month, day) {
+        var bad: List<Int> = [];
+        return bad;
+    }
+    let days = cc_days_from_civil(year, month, day);
+    let weekday = cc_weekday(days);
+    // The Thursday of this week decides the ISO
+    // year; the week number counts Thursdays.
+    let thursday = days + (3 - weekday);
+    let iso_year = cc_civil_from_days(thursday).year;
+    let week = (thursday
+        - cc_days_from_civil(iso_year, 1, 1)) / 7 + 1;
+    var out: List<Int> = [iso_year, week,
+                          weekday + 1];
+    return out;
+}
+// 52 or 53: 28 December is always in the last
+// ISO week of its ISO year. 0 on invalid year.
+fn cc20_iso_weeks_in_year(year: Int) -> Int {
+    if year < 1970 || year > 2100 {
+        return 0;
+    }
+    return cc20_iso_week(year, 12, 28)[1];
+}
+// Inverse of cc20_iso_week. The result may fall
+// in the neighbouring calendar year (2026-W01-1
+// is 2025-12-29); that is the definition, not an
+// error. CcDate {0,0,0} on invalid input,
+// including week 53 of a 52-week year.
+fn cc20_date_from_iso_week(iso_year: Int,
+        week: Int, weekday: Int) -> CcDate {
+    if weekday < 1 || weekday > 7 || week < 1
+        || week > cc20_iso_weeks_in_year(iso_year) {
+        return CcDate { year: 0, month: 0, day: 0 };
+    }
+    let jan4 = cc_days_from_civil(iso_year, 1, 4);
+    let monday_week1 = jan4 - cc_weekday(jan4);
+    return cc_civil_from_days(monday_week1
+        + (week - 1) * 7 + (weekday - 1));
+}

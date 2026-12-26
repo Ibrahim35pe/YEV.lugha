@@ -5533,3 +5533,434 @@ fn game_net_udp_close(transport: &mut GameNetUdp)
     transport.connected = false;
     return closed;
 }
+
+// ---- closure batch 20 (stage 4): STUN binding client ----
+//
+// NAT traversal was named application work beside the UDP
+// transport above. The discovery half is a wire protocol,
+// not application policy, so it closes here: an RFC 5389
+// STUN Binding client over the same UDP socket a peer
+// will play on (the mapped address is only meaningful
+// for that socket). Binding request encoding, response
+// parsing (XOR-MAPPED-ADDRESS for IPv4 and IPv6,
+// MAPPED-ADDRESS fallback, ERROR-CODE, SOFTWARE),
+// FINGERPRINT verification when present (RFC 5389
+// section 15.5: CRC-32 of the message up to the
+// fingerprint attribute, XOR 0x5354554e), transaction-id
+// matching, and a retransmitting query (same transaction
+// id, caller-bounded attempts and per-attempt timeout;
+// RFC 5389 section 7.2.1's doubling schedule is the
+// caller's timeout choice per attempt here, stated
+// plainly). Verified in the check script against
+// from-spec Python packets (the RFC 5769 example
+// addresses 192.0.2.1:32853 and the IPv6 example) and a
+// live Python STUN server on loopback.
+//
+// Still application work, named: TURN relay allocation,
+// hole-punch orchestration between two peers, and
+// matchmaking. STUN tells a peer its mapped address;
+// what the game does with it is the game's.
+
+struct GameStunResult {
+    ok: Bool,
+    error: String,
+    // Mapped (server-reflexive) address as text: dotted
+    // quad for family 1, compressed hex groups for 2.
+    mapped_host: String,
+    mapped_port: Int,
+    family: Int,
+    // ERROR-CODE class*100+number, 0 when none.
+    error_code: Int,
+    reason: String,
+    software: String
+}
+fn game_stun_error(message: &String) -> GameStunResult {
+    return GameStunResult {
+        ok: false,
+        error: message.slice(0, message.len()),
+        mapped_host: "", mapped_port: 0, family: 0,
+        error_code: 0, reason: "", software: ""
+    };
+}
+fn game_stun_u16be(value: Int) -> String {
+    return byte_string((value >> 8) & 255)
+        + byte_string(value & 255);
+}
+fn game_stun_read_u16be(data: &String, at: Int) -> Int {
+    return data.byte_at(at) * 256 + data.byte_at(at + 1);
+}
+fn game_stun_read_u32be(data: &String, at: Int) -> Int {
+    return data.byte_at(at) * 16777216
+        + data.byte_at(at + 1) * 65536
+        + data.byte_at(at + 2) * 256
+        + data.byte_at(at + 3);
+}
+// Binding request for a caller-supplied 12-byte
+// transaction id ("" when the id is not 12 bytes; the
+// caller owns randomness, e.g. os_random in the host).
+// No attributes: a plain Binding request needs none.
+fn game_stun_binding_request(transaction_id: &String)
+        -> String {
+    if transaction_id.len() != 12 {
+        return "";
+    }
+    var out = game_stun_u16be(1);
+    out += game_stun_u16be(0);
+    out += byte_string(33);
+    out += byte_string(18);
+    out += byte_string(164);
+    out += byte_string(66);
+    out += transaction_id.slice(0, 12);
+    return out;
+}
+fn game_stun_ipv4_text(a: Int, b: Int, c: Int, d: Int)
+        -> String {
+    return to_string(a) + "." + to_string(b) + "."
+        + to_string(c) + "." + to_string(d);
+}
+fn game_stun_hex_group(value: Int) -> String {
+    if value == 0 {
+        return "0";
+    }
+    let digits = "0123456789abcdef";
+    var out = "";
+    var v = value;
+    while v > 0 {
+        out = digits.slice(v % 16, v % 16 + 1) + out;
+        v = v / 16;
+    }
+    return out;
+}
+// RFC 5952-style compression: longest run of >= 2 zero
+// groups becomes "::" (first longest run wins).
+fn game_stun_ipv6_text(groups: &List<Int>) -> String {
+    var best_start = 0 - 1;
+    var best_len = 0;
+    var i = 0;
+    while i < 8 {
+        if groups[i] == 0 {
+            var j = i;
+            while j < 8 && groups[j] == 0 {
+                j = j + 1;
+            }
+            if j - i > best_len {
+                best_len = j - i;
+                best_start = i;
+            }
+            i = j;
+        } else {
+            i = i + 1;
+        }
+    }
+    if best_len < 2 {
+        best_start = 0 - 1;
+    }
+    var out = "";
+    i = 0;
+    while i < 8 {
+        if i == best_start {
+            if i == 0 {
+                out += "::";
+            } else {
+                out += ":";
+            }
+            i = i + best_len;
+            continue;
+        }
+        if out.len() > 0
+            && out.byte_at(out.len() - 1) != 58 {
+            out += ":";
+        }
+        out += game_stun_hex_group(groups[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn game_copy_stun_result(r: &GameStunResult)
+        -> GameStunResult {
+    return GameStunResult {
+        ok: r.ok, error: r.error.slice(0, r.error.len()),
+        mapped_host: r.mapped_host.slice(
+            0, r.mapped_host.len()),
+        mapped_port: r.mapped_port, family: r.family,
+        error_code: r.error_code,
+        reason: r.reason.slice(0, r.reason.len()),
+        software: r.software.slice(0, r.software.len())
+    };
+}
+// Parse a Binding response (success 0x0101 or error
+// 0x0111) for `transaction_id`. Unknown
+// comprehension-optional attributes are ignored;
+// unknown comprehension-required attributes in a success
+// response are refused by name (RFC 5389 section 7.3.3
+// behaviour for a client that cannot process them is to
+// discard; here the caller learns why). A present
+// FINGERPRINT must verify and be the last attribute.
+fn game_stun_parse_response(data: &String,
+                            transaction_id: &String)
+        -> GameStunResult {
+    if transaction_id.len() != 12 {
+        return game_stun_error(
+            &"STUN transaction id must be 12 bytes");
+    }
+    if data.len() < 20 {
+        return game_stun_error(
+            &"STUN message shorter than the 20-byte header");
+    }
+    let msg_type = game_stun_read_u16be(data, 0);
+    if msg_type != 257 && msg_type != 273 {
+        return game_stun_error(
+            &"STUN message is not a Binding response");
+    }
+    let length = game_stun_read_u16be(data, 2);
+    if length % 4 != 0 || 20 + length > data.len() {
+        return game_stun_error(
+            &"STUN message length is not a multiple of 4 within the datagram");
+    }
+    if game_stun_read_u32be(data, 4) != 554869826 {
+        return game_stun_error(
+            &"STUN magic cookie mismatch");
+    }
+    var i = 0;
+    while i < 12 {
+        if data.byte_at(8 + i)
+            != transaction_id.byte_at(i) {
+            return game_stun_error(
+                &"STUN transaction id mismatch");
+        }
+        i = i + 1;
+    }
+    var out = GameStunResult {
+        ok: false, error: "", mapped_host: "",
+        mapped_port: 0, family: 0, error_code: 0,
+        reason: "", software: ""
+    };
+    var mapped_found = false;
+    var xor_found = false;
+    var pos = 20;
+    let end = 20 + length;
+    while pos + 4 <= end {
+        let attr_type = game_stun_read_u16be(data, pos);
+        let attr_len = game_stun_read_u16be(data, pos + 2);
+        let value_at = pos + 4;
+        if value_at + attr_len > end {
+            return game_stun_error(
+                &"STUN attribute overruns the message");
+        }
+        if attr_type == 32808 {
+            // FINGERPRINT: last attribute, CRC check.
+            if attr_len != 4 {
+                return game_stun_error(
+                    &"STUN FINGERPRINT must be 4 bytes");
+            }
+            let want = game_stun_read_u32be(data, value_at);
+            let head = data.slice(0, pos);
+            // The length field in the CRC input covers
+            // the fingerprint attribute itself (RFC 5389
+            // section 15.5): patch bytes 2..3 of the copy.
+            var patched = head.slice(0, 2);
+            patched += game_stun_u16be(length);
+            patched += head.slice(4, head.len());
+            let crc = game_crc32(&patched) ^ 1398035790;
+            if crc != want {
+                return game_stun_error(
+                    &"STUN FINGERPRINT mismatch");
+            }
+            if value_at + attr_len != end {
+                return game_stun_error(
+                    &"STUN FINGERPRINT is not the last attribute");
+            }
+        } else if attr_type == 32 || attr_type == 1 {
+            // XOR-MAPPED-ADDRESS (0x0020) wins over
+            // MAPPED-ADDRESS (0x0001) when both arrive.
+            if attr_len < 4 {
+                return game_stun_error(
+                    &"STUN address attribute too short");
+            }
+            let family = data.byte_at(value_at + 1);
+            var port = game_stun_read_u16be(
+                data, value_at + 2);
+            if attr_type == 32 {
+                port = port ^ 8466;
+            }
+            if family == 1 {
+                if attr_len != 8 {
+                    return game_stun_error(
+                        &"STUN IPv4 address attribute must be 8 bytes");
+                }
+                var a = data.byte_at(value_at + 4);
+                var b = data.byte_at(value_at + 5);
+                var c = data.byte_at(value_at + 6);
+                var d = data.byte_at(value_at + 7);
+                if attr_type == 32 {
+                    a = a ^ 33;
+                    b = b ^ 18;
+                    c = c ^ 164;
+                    d = d ^ 66;
+                }
+                if attr_type == 32 || !xor_found {
+                    out.mapped_host = game_stun_ipv4_text(
+                        a, b, c, d);
+                    out.mapped_port = port;
+                    out.family = 1;
+                    mapped_found = true;
+                }
+            } else if family == 2 {
+                if attr_len != 20 {
+                    return game_stun_error(
+                        &"STUN IPv6 address attribute must be 20 bytes");
+                }
+                var groups: List<Int> = [];
+                var g = 0;
+                while g < 8 {
+                    var value = game_stun_read_u16be(
+                        data, value_at + 4 + g * 2);
+                    if attr_type == 32 {
+                        // XOR with cookie || transaction id.
+                        var mask = 0;
+                        if g == 0 {
+                            mask = 8466;
+                        } else if g == 1 {
+                            mask = 42050;
+                        } else {
+                            let at = (g - 2) * 2;
+                            mask = transaction_id
+                                .byte_at(at) * 256
+                                + transaction_id
+                                    .byte_at(at + 1);
+                        }
+                        value = value ^ mask;
+                    }
+                    groups.push(value);
+                    g = g + 1;
+                }
+                if attr_type == 32 || !xor_found {
+                    out.mapped_host =
+                        game_stun_ipv6_text(&groups);
+                    out.mapped_port = port;
+                    out.family = 2;
+                    mapped_found = true;
+                }
+            } else {
+                return game_stun_error(
+                    &"STUN address family is not IPv4 or IPv6");
+            }
+            if attr_type == 32 {
+                xor_found = true;
+            }
+        } else if attr_type == 9 {
+            // ERROR-CODE.
+            if attr_len < 4 {
+                return game_stun_error(
+                    &"STUN ERROR-CODE attribute too short");
+            }
+            let err_class = data.byte_at(value_at + 2) & 7;
+            let number = data.byte_at(value_at + 3);
+            out.error_code = err_class * 100 + number;
+            out.reason = data.slice(
+                value_at + 4, value_at + attr_len);
+        } else if attr_type == 32802 {
+            // SOFTWARE (0x8022).
+            out.software = data.slice(
+                value_at, value_at + attr_len);
+        } else if attr_type < 32768 {
+            return game_stun_error(
+                &"STUN unknown comprehension-required attribute");
+        }
+        let padded = ((attr_len + 3) / 4) * 4;
+        pos = value_at + padded;
+    }
+    if pos != end {
+        return game_stun_error(
+            &"STUN attributes do not fill the message");
+    }
+    if msg_type == 273 {
+        var message = "STUN error response";
+        if out.error_code > 0 {
+            message += " " + to_string(out.error_code);
+        }
+        if out.reason.len() > 0 {
+            message += ": " + out.reason;
+        }
+        out.error = message.slice(0, message.len());
+        return game_copy_stun_result(&out);
+    }
+    if !mapped_found {
+        return game_stun_error(
+            &"STUN success response has no mapped address");
+    }
+    out.ok = true;
+    return out;
+}
+// Query a STUN server from an existing game UDP
+// transport: send the Binding request to host:port,
+// wait timeout_ms per attempt, retransmit the same
+// transaction up to `attempts` times. An unconnected
+// transport is connected to the server for the query
+// (the kernel then filters other senders) and
+// disconnected afterwards, restoring it for peer
+// traffic; its recorded peer fields are left untouched.
+// A transport already connected to the server is used
+// as-is. Datagrams that are not this transaction's
+// response spend the attempt (one receive per attempt,
+// so a stray datagram costs one retransmit).
+fn game_stun_query(transport: &GameNetUdp,
+                   host: &String, port: Int,
+                   transaction_id: &String,
+                   timeout_ms: Int, attempts: Int)
+        -> GameStunResult {
+    if transport.fd < 0 {
+        return game_stun_error(
+            &"game net udp socket is closed");
+    }
+    let request = game_stun_binding_request(
+        transaction_id);
+    if request.len() == 0 {
+        return game_stun_error(
+            &"STUN transaction id must be 12 bytes");
+    }
+    var wait = timeout_ms;
+    if wait < 1 {
+        wait = 1;
+    }
+    var tries = attempts;
+    if tries < 1 {
+        tries = 1;
+    }
+    var connected_here = false;
+    if !transport.connected {
+        if !udp_connect(transport.fd, host, port) {
+            return game_stun_error(
+                &"STUN server connect failed");
+        }
+        connected_here = true;
+    }
+    var result = game_stun_error(
+        &"STUN query timed out");
+    var attempt = 0;
+    while attempt < tries {
+        if !udp_send(transport.fd, &request) {
+            result = game_stun_error(
+                &"STUN request send failed");
+            attempt = tries;
+            continue;
+        }
+        let _ = udp_set_timeout(transport.fd, wait);
+        let data = udp_recv(transport.fd);
+        if data.len() > 0 {
+            let parsed = game_stun_parse_response(
+                &data, transaction_id);
+            if parsed.ok || parsed.error_code > 0 {
+                result = game_copy_stun_result(&parsed);
+                attempt = tries;
+                continue;
+            }
+        }
+        attempt = attempt + 1;
+    }
+    if connected_here {
+        let _ = udp_disconnect(transport.fd);
+    }
+    return result;
+}

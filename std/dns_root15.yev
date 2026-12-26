@@ -939,3 +939,112 @@ fn dns17_udp_response_action(response_bytes: Int,
     }
     return 1;
 }
+
+// ---------- closure19: cache lifetime decisions ---
+// RFC 2308 negative caching and RFC 8767 serving
+// stale data: pure lifetime decisions the resolver
+// loop applies; no DNSSEC validation here (that
+// stays the blocked track).
+
+// Negative-cache TTL: min(SOA TTL, SOA MINIMUM)
+// per RFC 2308 3, then the caller's cap when cap
+// > 0 (cap 0 = uncapped). -1 on invalid input.
+fn dns19_negative_cache_ttl(soa_ttl: Int,
+        soa_minimum: Int, cap: Int) -> Int {
+    if soa_ttl < 0 || soa_minimum < 0 || cap < 0 {
+        return 0 - 1;
+    }
+    var ttl = soa_ttl;
+    if soa_minimum < ttl {
+        ttl = soa_minimum;
+    }
+    if cap > 0 && cap < ttl {
+        ttl = cap;
+    }
+    return ttl;
+}
+// Serve-stale decision (RFC 8767): 1 = answer with
+// the expired data now, 0 = keep waiting / fail,
+// -1 = invalid. Stale data is served only inside
+// the caller's stale window and only when the
+// upstream has failed or the client has already
+// waited at least 1800 ms (the RFC's suggested
+// client timeout); fresh data (expired_for_s == 0)
+// is not a stale decision at all.
+fn dns19_serve_stale_decision(expired_for_s: Int,
+        stale_window_s: Int, upstream_failed: Bool,
+        waited_ms: Int) -> Int {
+    if expired_for_s < 0 || stale_window_s <= 0
+        || waited_ms < 0 {
+        return 0 - 1;
+    }
+    if expired_for_s == 0
+        || expired_for_s > stale_window_s {
+        return 0;
+    }
+    if upstream_failed || waited_ms >= 1800 {
+        return 1;
+    }
+    return 0;
+}
+
+// ---------- closure20: cache entry lifetime -----
+// The lifetime half of the batch-19 cache
+// decisions: how much TTL remains, whether an
+// entry is fresh / stale-servable / gone, and
+// when to prefetch before expiry. Pure decisions
+// over caller-owned timestamps; no DNSSEC
+// validation here (blocked track, untouched).
+
+// Remaining TTL in seconds: ttl - age, floored
+// at 0 (an expired entry has none left, never a
+// negative TTL to hand a client). -1 invalid.
+fn dns20_cache_remaining_ttl(ttl_s: Int,
+        age_s: Int) -> Int {
+    if ttl_s < 0 || age_s < 0 {
+        return 0 - 1;
+    }
+    if age_s >= ttl_s {
+        return 0;
+    }
+    return ttl_s - age_s;
+}
+// 0 = fresh (age < ttl), 1 = expired but inside
+// the serve-stale window (age - ttl <= window),
+// 2 = expired past the window (drop it),
+// -1 = invalid. A zero TTL is never fresh.
+fn dns20_cache_entry_state(ttl_s: Int, age_s: Int,
+        stale_window_s: Int) -> Int {
+    if ttl_s < 0 || age_s < 0
+        || stale_window_s < 0 {
+        return 0 - 1;
+    }
+    if age_s < ttl_s {
+        return 0;
+    }
+    if age_s - ttl_s <= stale_window_s {
+        return 1;
+    }
+    return 2;
+}
+// Prefetch decision: refresh in the background
+// once at most a tenth of the TTL remains (and
+// some does -- at 0 the entry is expired, which
+// is the serve-stale path, not prefetch).
+// 1 = prefetch, 0 = not yet / already expired,
+// -1 = invalid.
+fn dns20_prefetch_due(ttl_s: Int, age_s: Int)
+        -> Int {
+    let remaining = dns20_cache_remaining_ttl(
+        ttl_s, age_s);
+    if remaining < 0 || ttl_s == 0 {
+        if ttl_s < 0 || age_s < 0 {
+            return 0 - 1;
+        }
+        return 0;
+    }
+    if remaining > 0 && remaining * 10 <= ttl_s {
+        return 1;
+    }
+    return 0;
+}

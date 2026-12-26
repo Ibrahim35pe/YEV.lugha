@@ -969,10 +969,23 @@ fn cloud_headers_valid(headers: &List<CloudHeader>) -> Bool {
     var i = 0;
     while i < headers.len() {
         if !cloud_header_name_valid(&headers[i].name)
-            || cloud_header_reserved(&headers[i].name)
-            || (headers[i].value.len() > 0
-                && !cloud_header_safe(&headers[i].value)) {
+            || cloud_header_reserved(&headers[i].name) {
             return false;
+        }
+        // Header values may contain spaces and tabs
+        // (an Authorization value does); controls,
+        // DEL and non-ASCII bytes are refused, so a
+        // value can never inject another header line.
+        // Closure20: this used cloud_header_safe,
+        // which refuses spaces and made Authorization
+        // headers impossible to send at all.
+        var j = 0;
+        while j < headers[i].value.len() {
+            let b = headers[i].value.byte_at(j);
+            if (b < 32 && b != 9) || b > 126 {
+                return false;
+            }
+            j = j + 1;
         }
         i = i + 1;
     }
@@ -1956,18 +1969,20 @@ fn cloud_sigv4_canonical_query(query: &String) -> String {
     }
     return out;
 }
-fn cloud_sigv4_authorization(secret: &String,
-                             access_key: &String,
-                             region: &String,
-                             service: &String,
-                             method: &String,
-                             host: &String,
-                             path: &String,
-                             query: &String,
-                             payload: &String,
-                             amz_date: &String,
-                             date_stamp: &String,
-                             content_type: &String) -> String {
+// cloud_sigv4_authorization with the canonical query
+// string already built (closure20): a query value
+// containing '&' or '=' cannot travel through the
+// raw "a=b&c=d" form without being split or
+// double-encoded, so callers with such values build
+// the canonical form from raw pairs and sign that.
+fn cloud_sigv4_authorization_canonical(
+        secret: &String, access_key: &String,
+        region: &String, service: &String,
+        method: &String, host: &String,
+        path: &String, canonical_query: &String,
+        payload: &String, amz_date: &String,
+        date_stamp: &String,
+        content_type: &String) -> String {
     var canonical_path = cloud_sigv4_uri_encode(path, true);
     if canonical_path.len() == 0 { canonical_path = "/"; }
     var canonical_headers = "";
@@ -1984,7 +1999,7 @@ fn cloud_sigv4_authorization(secret: &String,
     canonical_headers += amz_date;
     canonical_headers += "\n";
     let canonical = cloud_copy(method) + "\n" + canonical_path
-        + "\n" + cloud_sigv4_canonical_query(query)
+        + "\n" + canonical_query
         + "\n" + canonical_headers
         + "\n" + signed_headers + "\n" + sha256_hex(payload);
     let scope = cloud_copy(date_stamp) + "/" + region + "/"
@@ -2001,6 +2016,24 @@ fn cloud_sigv4_authorization(secret: &String,
     return "AWS4-HMAC-SHA256 Credential=" + access_key + "/"
         + scope + ", SignedHeaders=" + signed_headers
         + ", Signature=" + signature;
+}
+
+fn cloud_sigv4_authorization(secret: &String,
+                             access_key: &String,
+                             region: &String,
+                             service: &String,
+                             method: &String,
+                             host: &String,
+                             path: &String,
+                             query: &String,
+                             payload: &String,
+                             amz_date: &String,
+                             date_stamp: &String,
+                             content_type: &String) -> String {
+    return cloud_sigv4_authorization_canonical(
+        secret, access_key, region, service, method,
+        host, path, &cloud_sigv4_canonical_query(query),
+        payload, amz_date, date_stamp, content_type);
 }
 
 // Nested JSON access (flat-field access was the deepen8 limit):
@@ -2235,8 +2268,14 @@ fn cloud_tls_config(client: &CloudClient) -> TlsClientConfig {
 // transports. With keep-alive on, an h2 connection is
 // pooled and reused (closure17); without it, one
 // connection per h2 request. Switching drops any
-// pooled connection. Plain-HTTP clients are
-// unaffected (h2c is not offered).
+// pooled connection. Closure19: a plain-HTTP client
+// with HTTP/2 on speaks h2c prior knowledge (the
+// batch-18 named remainder) -- the client connection
+// preface goes out immediately, with no HTTP/1.1
+// Upgrade dance and no fallback: a peer that does
+// not speak h2c fails the request by name, because
+// the preface bytes are already sent. last_alpn
+// reports "h2c" for such requests.
 fn cloud_set_http2(client: &mut CloudClient,
                    enabled: Bool) -> Unit {
     cloud_close_pool(client);
@@ -2483,6 +2522,44 @@ fn cloud_h2_pooled_attempt(client: &mut CloudClient,
         if client.pooled_has_h2 {
             reused = true;
             client.pool_reused = client.pool_reused + 1;
+        } else if !client.use_tls {
+            // Closure19 h2c prior knowledge: plain TCP,
+            // client preface first, pooled/reused and
+            // stale-retried exactly like the TLS path.
+            let fd: Int = tcp_connect(&client.host,
+                client.port);
+            if fd < 0 {
+                return CloudAttemptEx {
+                    status: 0, body: "",
+                    error: "connect failed",
+                    header_names: [], header_values: [],
+                    alpn: ""
+                };
+            }
+            if client.timeout_ms > 0 {
+                tcp_set_timeout(fd, client.timeout_ms);
+            }
+            var h2c_config = http2_config();
+            h2c_config.max_body_size = 33554432;
+            if client.timeout_ms > 0 {
+                h2c_config.timeout_ms = client.timeout_ms;
+            }
+            var h2c = http2_conn_start(fd, false,
+                cloud_empty_tls(), true, h2c_config);
+            if h2c.closed {
+                let problem = cloud_copy(&h2c.error);
+                http2_conn_close(&mut h2c);
+                return CloudAttemptEx {
+                    status: 0, body: "",
+                    error: "http/2 connection failed: "
+                        + problem,
+                    header_names: [], header_values: [],
+                    alpn: "h2c"
+                };
+            }
+            client.pooled_h2 = h2c;
+            client.pooled_has_h2 = true;
+            client.pool_opened = client.pool_opened + 1;
         } else {
             if client.ca_pem.len() == 0 {
                 return CloudAttemptEx {
@@ -2648,8 +2725,14 @@ fn cloud_h2_pooled_attempt(client: &mut CloudClient,
                 &"content-type",
                 &"application/octet-stream"));
         }
+        var scheme = "https";
+        var proto = "h2";
+        if !client.use_tls {
+            scheme = "http";
+            proto = "h2c";
+        }
         var result = http2_client_request(
-            &mut client.pooled_h2, method, &"https", path,
+            &mut client.pooled_h2, method, &scheme, path,
             &authority, &h2_headers, body);
         var resp_status = 0;
         var resp_body = "";
@@ -2684,7 +2767,7 @@ fn cloud_h2_pooled_attempt(client: &mut CloudClient,
                 error: "http/2 request failed: "
                     + resp_error,
                 header_names: [], header_values: [],
-                alpn: "h2"
+                alpn: proto.slice(0, proto.len())
             };
         }
         if client.pooled_h2.closed
@@ -2713,7 +2796,7 @@ fn cloud_h2_pooled_attempt(client: &mut CloudClient,
             status: resp_status,
             body: resp_body,
             error: "", header_names: names,
-            header_values: values, alpn: "h2"
+            header_values: values, alpn: proto.slice(0, proto.len())
         };
     }
     return CloudAttemptEx {
@@ -2732,8 +2815,7 @@ fn cloud_attempt_mut(client: &mut CloudClient,
                      body: &String,
                      headers: &List<CloudHeader>,
                      content_type: &String) -> CloudAttemptEx {
-    if client.use_tls && client.prefer_h2
-        && !client.h2_declined {
+    if client.prefer_h2 && !client.h2_declined {
         // Closure16/17: h2 with keep-alive pools and
         // reuses the h2 connection; without keep-alive
         // it is one connection per request, never the
@@ -2748,6 +2830,16 @@ fn cloud_attempt_mut(client: &mut CloudClient,
             return hop;
         }
         cloud_close_pool(client);
+        if !client.use_tls {
+            // Closure19: one-shot h2c -- pooled
+            // machinery, closed right after.
+            let hop = cloud_h2_pooled_attempt(client,
+                method, path, body, headers,
+                content_type);
+            client.last_alpn = cloud_copy(&hop.alpn);
+            cloud_close_pool(client);
+            return hop;
+        }
         let hop = cloud_attempt_ex(client, method, path,
                                    body, headers,
                                    content_type);
@@ -3510,4 +3602,351 @@ fn cloud_sigv4_presign_verify(secret: &String,
         return cloud_presign_fail(&"signature mismatch");
     }
     return CloudPresignVerdict { ok: true, error: "" };
+}
+
+// ---------- closure20: S3 multipart upload ----------
+// cloud_part_count/cloud_part_size were only a plan;
+// this executes it against an S3-compatible endpoint:
+// CreateMultipartUpload, UploadPart per part,
+// CompleteMultipartUpload, and AbortMultipartUpload
+// on any failure after initiation (best effort, so a
+// failed upload does not leak billable parts). Every
+// request is SigV4-signed (service "s3") through
+// cloud_sigv4_authorization and sent through
+// cloud_request_full, so TLS/mTLS/pooling/h2/h2c and
+// the retry policy apply unchanged; redirects are not
+// followed (a redirect would invalidate the
+// signature). Do not also configure the client's
+// api_key/secret: those add X-Api-Key/X-Yev-* headers
+// S3 does not want. amz_date/date_stamp are
+// caller-supplied, matching the SigV4 surface above.
+// S3 limits are enforced by name: parts are at least
+// 5 MiB except the last (a single-part upload may be
+// smaller), at most 5 GiB, at most 10000 parts, and
+// empty data is refused (use a single PUT).
+struct CloudS3Credentials {
+    access_key: String,
+    secret_key: String,
+    region: String
+}
+struct CloudMultipartResult {
+    ok: Bool,
+    upload_id: String,
+    etags: List<String>,
+    parts: Int,
+    error: String
+}
+fn cloud_xml_escape(s: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b == 38 {
+            out += "&amp;";
+        } else if b == 60 {
+            out += "&lt;";
+        } else if b == 62 {
+            out += "&gt;";
+        } else if b == 34 {
+            out += "&quot;";
+        } else if b == 39 {
+            out += "&apos;";
+        } else {
+            out += s.slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+// Text of the first <tag>...</tag> in an XML body,
+// entity-decoded (&amp; &lt; &gt; &quot; &apos;);
+// "" when absent. Deliberately not a general XML
+// parser: S3 result documents are flat.
+fn cloud_xml_tag_text(body: &String,
+                      tag: &String) -> String {
+    let open = "<" + tag + ">";
+    let close = "</" + tag + ">";
+    let at = cloud_index_of_from(body, &open, 0);
+    if at < 0 {
+        return "";
+    }
+    let start = at + open.len();
+    let end = cloud_index_of_from(body, &close, start);
+    if end < 0 {
+        return "";
+    }
+    let raw = body.slice(start, end);
+    var out = "";
+    var i = 0;
+    while i < raw.len() {
+        if raw.byte_at(i) == 38 {
+            if raw.slice(i, i + 5) == "&amp;" {
+                out += "&";
+                i = i + 5;
+                continue;
+            }
+            if raw.slice(i, i + 4) == "&lt;" {
+                out += "<";
+                i = i + 4;
+                continue;
+            }
+            if raw.slice(i, i + 4) == "&gt;" {
+                out += ">";
+                i = i + 4;
+                continue;
+            }
+            if raw.slice(i, i + 6) == "&quot;" {
+                out += "\"";
+                i = i + 6;
+                continue;
+            }
+            if raw.slice(i, i + 6) == "&apos;" {
+                out += "'";
+                i = i + 6;
+                continue;
+            }
+        }
+        out += raw.slice(i, i + 1);
+        i = i + 1;
+    }
+    return out;
+}
+fn cloud_s3_host_header(client: &CloudClient)
+        -> String {
+    var host = "";
+    if client.host.contains(&":") {
+        host = "[" + &client.host + "]";
+    } else {
+        host = cloud_copy(&client.host);
+    }
+    return host + ":" + to_string(client.port);
+}
+fn cloud_s3_signed_request(client: &mut CloudClient,
+        creds: &CloudS3Credentials,
+        method: &String, path: &String,
+        query_names: &List<String>,
+        query_values: &List<String>,
+        body: &String, content_type: &String,
+        amz_date: &String, date_stamp: &String)
+        -> CloudFullResponse {
+    let signed_path = cloud_full_path(client, path);
+    // Canonical query from the raw pairs, encoded
+    // once and sorted; the sent query is the same
+    // pairs URL-encoded. Signing the sent form
+    // would double-encode values like an UploadId
+    // containing '&'.
+    var pairs: List<String> = [];
+    var sent_query = "";
+    var i = 0;
+    while i < query_names.len() {
+        pairs.push(cloud_sigv4_uri_encode(
+            &query_names[i], false) + "="
+            + cloud_sigv4_uri_encode(
+                &query_values[i], false));
+        if i > 0 {
+            sent_query += "&";
+        }
+        sent_query += cloud_url_encode(&query_names[i]);
+        sent_query += "=";
+        sent_query += cloud_url_encode(
+            &query_values[i]);
+        i = i + 1;
+    }
+    i = 1;
+    while i < pairs.len() {
+        var j = i;
+        while j > 0 && pairs[j] < pairs[j - 1] {
+            let tmp = cloud_copy(&pairs[j - 1]);
+            pairs[j - 1] = cloud_copy(&pairs[j]);
+            pairs[j] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    var canonical_query = "";
+    i = 0;
+    while i < pairs.len() {
+        if i > 0 {
+            canonical_query += "&";
+        }
+        canonical_query += &pairs[i];
+        i = i + 1;
+    }
+    let authorization =
+        cloud_sigv4_authorization_canonical(
+            &creds.secret_key, &creds.access_key,
+            &creds.region, &"s3", method,
+            &cloud_s3_host_header(client), &signed_path,
+            &canonical_query, body, amz_date,
+            date_stamp, content_type);
+    var headers: List<CloudHeader> = [];
+    headers.push(cloud_header(&"Authorization",
+        &authorization));
+    headers.push(cloud_header(&"x-amz-date",
+        amz_date));
+    var full_path = cloud_sigv4_uri_encode(path, true);
+    if sent_query.len() > 0 {
+        full_path += "?";
+        full_path += sent_query;
+    }
+    return cloud_request_full(client, method,
+        &full_path, body, &headers, content_type, 0);
+}
+fn cloud_multipart_fail(upload_id: &String,
+        etags: &List<String>, parts: Int,
+        error: &String) -> CloudMultipartResult {
+    return CloudMultipartResult {
+        ok: false,
+        upload_id: cloud_copy(upload_id),
+        etags: cloud_copy_strings(etags),
+        parts: parts, error: cloud_copy(error)
+    };
+}
+// Abort an initiated upload; true when the endpoint
+// answers 2xx (S3 answers 204).
+fn cloud_s3_multipart_abort(client: &mut CloudClient,
+        creds: &CloudS3Credentials, path: &String,
+        upload_id: &String, amz_date: &String,
+        date_stamp: &String) -> Bool {
+    let response = cloud_s3_signed_request(client,
+        creds, &"DELETE", path,
+        &["uploadId"], &[cloud_copy(upload_id)],
+        &"", &"", amz_date, date_stamp);
+    return response.ok;
+}
+fn cloud_s3_multipart_upload(client: &mut CloudClient,
+        creds: &CloudS3Credentials, path: &String,
+        data: &String, part_bytes: Int,
+        amz_date: &String, date_stamp: &String)
+        -> CloudMultipartResult {
+    let no_etags: List<String> = [];
+    if creds.access_key.len() == 0
+        || creds.secret_key.len() == 0
+        || creds.region.len() == 0 {
+        return cloud_multipart_fail(&"", &no_etags, 0,
+            &"s3 credentials incomplete");
+    }
+    if cloud_sigv4_amz_date_epoch(amz_date) < 0
+        || date_stamp != amz_date.slice(0, 8) {
+        return cloud_multipart_fail(&"", &no_etags, 0,
+            &"amz_date/date_stamp malformed or mismatched");
+    }
+    if data.len() == 0 {
+        return cloud_multipart_fail(&"", &no_etags, 0,
+            &"empty data: use a single PUT, not multipart");
+    }
+    let count = cloud_part_count(data.len(),
+        part_bytes);
+    if count < 0 {
+        return cloud_multipart_fail(&"", &no_etags, 0,
+            &"invalid part size");
+    }
+    if count > 10000 {
+        return cloud_multipart_fail(&"", &no_etags, 0,
+            &"more than 10000 parts: increase part size");
+    }
+    if part_bytes > 5368709120 {
+        return cloud_multipart_fail(&"", &no_etags, 0,
+            &"part size over the 5 GiB S3 limit");
+    }
+    if count > 1 && part_bytes < 5242880 {
+        return cloud_multipart_fail(&"", &no_etags, 0,
+            &"part size under the 5 MiB S3 minimum");
+    }
+    let initiate = cloud_s3_signed_request(client,
+        creds, &"POST", path, &["uploads"], &[""],
+        &"", &"application/xml", amz_date, date_stamp);
+    if !initiate.ok {
+        return cloud_multipart_fail(&"", &no_etags, 0,
+            &("create multipart upload failed: status "
+                + to_string(initiate.status) + " "
+                + initiate.error));
+    }
+    let upload_id = cloud_xml_tag_text(
+        &initiate.body, &"UploadId");
+    if upload_id.len() == 0 {
+        return cloud_multipart_fail(&"", &no_etags, 0,
+            &"create multipart upload: no UploadId in response");
+    }
+    var etags: List<String> = [];
+    var index = 0;
+    while index < count {
+        let start = index * part_bytes;
+        let size = cloud_part_size(data.len(),
+            part_bytes, index);
+        let part = data.slice(start, start + size);
+        let sent = cloud_s3_signed_request(client,
+            creds, &"PUT", path,
+            &["partNumber", "uploadId"],
+            &[to_string(index + 1),
+              cloud_copy(&upload_id)],
+            &part, &"application/octet-stream",
+            amz_date, date_stamp);
+        let etag = cloud_full_header(&sent, &"ETag");
+        if !sent.ok || etag.len() == 0 {
+            let aborted = cloud_s3_multipart_abort(
+                client, creds, path, &upload_id,
+                amz_date, date_stamp);
+            var message = "upload part "
+                + to_string(index + 1)
+                + " failed: status "
+                + to_string(sent.status);
+            if sent.ok {
+                message = "upload part "
+                    + to_string(index + 1)
+                    + " failed: no ETag in response";
+            }
+            if aborted {
+                message += "; upload aborted";
+            } else {
+                message += "; abort also failed";
+            }
+            return cloud_multipart_fail(&upload_id,
+                &etags, count, &message);
+        }
+        etags.push(etag);
+        index = index + 1;
+    }
+    var complete_body =
+        "<CompleteMultipartUpload>";
+    index = 0;
+    while index < count {
+        complete_body += "<Part><PartNumber>";
+        complete_body += to_string(index + 1);
+        complete_body += "</PartNumber><ETag>";
+        complete_body += &cloud_xml_escape(
+            &etags[index]);
+        complete_body += "</ETag></Part>";
+        index = index + 1;
+    }
+    complete_body += "</CompleteMultipartUpload>";
+    let complete = cloud_s3_signed_request(client,
+        creds, &"POST", path,
+        &["uploadId"], &[cloud_copy(&upload_id)],
+        &complete_body, &"application/xml",
+        amz_date, date_stamp);
+    // S3 may answer 200 with an <Error> document.
+    let error_code = cloud_xml_tag_text(
+        &complete.body, &"Code");
+    if !complete.ok || error_code.len() > 0 {
+        let aborted = cloud_s3_multipart_abort(
+            client, creds, path, &upload_id,
+            amz_date, date_stamp);
+        var message = "complete multipart upload failed: status "
+            + to_string(complete.status);
+        if error_code.len() > 0 {
+            message += " " + error_code;
+        }
+        if aborted {
+            message += "; upload aborted";
+        } else {
+            message += "; abort also failed";
+        }
+        return cloud_multipart_fail(&upload_id,
+            &etags, count, &message);
+    }
+    return CloudMultipartResult {
+        ok: true, upload_id: cloud_copy(&upload_id),
+        etags: etags, parts: count, error: ""
+    };
 }
