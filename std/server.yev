@@ -35,9 +35,18 @@
 // together with Transfer-Encoding -> 400;
 // "Expect: 100-continue" is answered). HEAD is answered from
 // the GET handler with the body stripped, OPTIONS automatically,
-// and 405 carries an Allow header. No TLS in this unit (see
-// std/https.yev) and no read timeout. Serving is sequential:
-// one connection at a time.
+// and 405 carries an Allow header. Plain serving is sequential
+// (server_serve_concurrent_n for thread-per-connection).
+//
+// Closure batch 11 (stage 4): TLS + HTTP/2 integration --
+// server_serve_tls_n / server_serve_tls_concurrent_n serve
+// the same router/middleware over TLS, ALPN "h2" (HTTP/2,
+// multiplexed streams via std/http2.yev) or "http/1.1"
+// (keep-alive, chunked bodies, same limits as plain), so a
+// Server needs no changes to gain HTTPS.
+
+import "tls.yev";
+import "http2.yev";
 
 const SERVER_MAX_HEADER: Int = 65536;
 const SERVER_MAX_BODY: Int = 16777216;
@@ -3383,4 +3392,583 @@ fn server_serve_websocket_n(
     }
     tcp_close(client);
     return handled;
+}
+
+// ---- closure batch 11 (stage 4): TLS + HTTP/2 serving ----
+//
+// The same Server router over TLS. ALPN defaults to
+// ["h2", "http/1.1"] when the caller's TlsServerConfig
+// names neither alpn nor alpn_list; a caller-named ALPN
+// is respected (e.g. alpn = "http/1.1" serves HTTP/1.1
+// only). mTLS/SNI/ticket policy are the config's, exactly
+// as std/tls.yev defines them. HTTP/2 streams dispatch
+// through server_dispatch with the same middleware, route
+// params, 404/405/OPTIONS behaviour as HTTP/1.1; request
+// headers are exposed through headers_raw (host from
+// :authority), response extra_headers are carried over
+// lowercased minus connection-specific fields. Counts in
+// the *_n functions are connections (an h2 connection
+// multiplexes many requests), unlike plain
+// server_serve_n which counts requests.
+
+fn server_copy_tls_config(config: &TlsServerConfig)
+        -> TlsServerConfig {
+    var alpn_list: List<String> = [];
+    var i = 0;
+    while i < config.alpn_list.len() {
+        alpn_list.push(server_copy_string(
+            &config.alpn_list[i]));
+        i = i + 1;
+    }
+    var sni_certs: List<TlsSniCert> = [];
+    i = 0;
+    while i < config.sni_certs.len() {
+        sni_certs.push(TlsSniCert {
+            name: server_copy_string(
+                &config.sni_certs[i].name),
+            cert_chain_pem: server_copy_string(
+                &config.sni_certs[i].cert_chain_pem),
+            private_key_pem: server_copy_string(
+                &config.sni_certs[i].private_key_pem)
+        });
+        i = i + 1;
+    }
+    var ticket_keys_old: List<String> = [];
+    i = 0;
+    while i < config.ticket_keys_old.len() {
+        ticket_keys_old.push(server_copy_string(
+            &config.ticket_keys_old[i]));
+        i = i + 1;
+    }
+    var cipher_suites: List<Int> = [];
+    i = 0;
+    while i < config.cipher_suites.len() {
+        cipher_suites.push(config.cipher_suites[i]);
+        i = i + 1;
+    }
+    var groups: List<Int> = [];
+    i = 0;
+    while i < config.groups.len() {
+        groups.push(config.groups[i]);
+        i = i + 1;
+    }
+    return TlsServerConfig {
+        cert_chain_pem: server_copy_string(
+            &config.cert_chain_pem),
+        private_key_pem: server_copy_string(
+            &config.private_key_pem),
+        alpn: server_copy_string(&config.alpn),
+        alpn_list: alpn_list,
+        sni_certs: sni_certs,
+        require_sni_match: config.require_sni_match,
+        ticket_keys_old: ticket_keys_old,
+        client_ca_pem: server_copy_string(
+            &config.client_ca_pem),
+        require_client_cert: config.require_client_cert,
+        min_version: config.min_version,
+        max_version: config.max_version,
+        ticket_key: server_copy_string(&config.ticket_key),
+        psk_identity: server_copy_string(
+            &config.psk_identity),
+        psk_key_hex: server_copy_string(
+            &config.psk_key_hex),
+        cipher_suites: cipher_suites,
+        crl_pem: server_copy_string(&config.crl_pem),
+        require_crl: config.require_crl,
+        key_passphrase: server_copy_string(
+            &config.key_passphrase),
+        groups: groups,
+        ocsp_staple_hex: server_copy_string(
+            &config.ocsp_staple_hex),
+        session_cache_capacity:
+            config.session_cache_capacity,
+        ocsp_response_hex: server_copy_string(
+            &config.ocsp_response_hex)
+    };
+}
+fn server_tls_config_ready(config: &TlsServerConfig)
+        -> TlsServerConfig {
+    var out = server_copy_tls_config(config);
+    if out.alpn.len() == 0 && out.alpn_list.len() == 0 {
+        out.alpn_list = ["h2", "http/1.1"];
+    }
+    return out;
+}
+// Read one HTTP/1.1 request over TLS: the same framing
+// decisions and limits as server_read_conn (plain TCP),
+// with tls_recv/tls_send as the transport.
+fn server_read_tls_conn(conn: &mut TlsClient,
+                        buffer: &mut ServerBuffer)
+        -> ServerConnRead {
+    var sent_continue = false;
+    var done = false;
+    while !done {
+        if buffer.text.len() > 0 {
+            let header_end = server_header_end(&buffer.text);
+            if header_end < 0 {
+                if buffer.text.len() > SERVER_MAX_HEADER {
+                    buffer.text = "";
+                    return server_conn_error(431,
+                        &"request headers too large");
+                }
+            } else if header_end > SERVER_MAX_HEADER {
+                buffer.text = "";
+                return server_conn_error(431,
+                    &"request headers too large");
+            } else {
+                match server_parse_request(&buffer.text) {
+                    Some(partial) => {
+                        let has_te = server_has_header(
+                            &buffer.text,
+                            &"Transfer-Encoding");
+                        let declared = server_content_length(
+                            &buffer.text);
+                        if has_te && declared >= 0 {
+                            buffer.text = "";
+                            return server_conn_error(400,
+                                &"content-length with transfer-encoding");
+                        }
+                        if has_te {
+                            if !server_header_has_token(
+                                    &partial,
+                                    &"Transfer-Encoding",
+                                    &"chunked") {
+                                buffer.text = "";
+                                return server_conn_error(501,
+                                    &"transfer-encoding not supported");
+                            }
+                            let decoded =
+                                server_decode_chunked(
+                                    &buffer.text,
+                                    header_end);
+                            if !decoded.ok {
+                                buffer.text = "";
+                                if decoded.error_status
+                                        == 413 {
+                                    return server_conn_error(
+                                        413,
+                                        &"request body too large");
+                                }
+                                return server_conn_error(400,
+                                    &"malformed chunked body");
+                            }
+                            if decoded.complete {
+                                let raw = buffer.text.slice(
+                                    0, header_end)
+                                    + decoded.body;
+                                let rest = buffer.text.slice(
+                                    header_end
+                                        + decoded.consumed,
+                                    buffer.text.len());
+                                let keep =
+                                    server_wants_keep_alive(
+                                        &raw);
+                                buffer.text = rest;
+                                return ServerConnRead {
+                                    text: raw,
+                                    is_error: false,
+                                    has_request: true,
+                                    keep_alive: keep
+                                };
+                            }
+                        } else {
+                            if declared == 0 - 2 {
+                                buffer.text = "";
+                                return server_conn_error(400,
+                                    &"invalid content-length");
+                            }
+                            if declared > SERVER_MAX_BODY {
+                                buffer.text = "";
+                                return server_conn_error(413,
+                                    &"request body too large");
+                            }
+                            var content_length = 0;
+                            if declared > 0 {
+                                content_length = declared;
+                            }
+                            if buffer.text.len()
+                                    >= header_end
+                                        + content_length {
+                                let raw = buffer.text.slice(
+                                    0, header_end
+                                        + content_length);
+                                let rest = buffer.text.slice(
+                                    header_end
+                                        + content_length,
+                                    buffer.text.len());
+                                let keep =
+                                    server_wants_keep_alive(
+                                        &raw);
+                                buffer.text = rest;
+                                return ServerConnRead {
+                                    text: raw,
+                                    is_error: false,
+                                    has_request: true,
+                                    keep_alive: keep
+                                };
+                            }
+                        }
+                        if !sent_continue {
+                            let expect = server_header(
+                                &partial, &"Expect");
+                            if server_ascii_ieq(&expect,
+                                    &"100-continue") {
+                                tls_send(conn,
+                                    &"HTTP/1.1 100 Continue\r\n\r\n");
+                                sent_continue = true;
+                            }
+                        }
+                    },
+                    None => {
+                        buffer.text = "";
+                        return server_conn_error(400,
+                            &"malformed request line");
+                    }
+                };
+            }
+        }
+        let chunk = tls_recv(conn);
+        if chunk.len() == 0 {
+            if buffer.text.len() == 0 {
+                return ServerConnRead {
+                    text: "", is_error: true,
+                    has_request: false, keep_alive: false
+                };
+            }
+            let header_end = server_header_end(&buffer.text);
+            buffer.text = "";
+            if header_end < 0 {
+                return server_conn_error(400,
+                    &"incomplete request headers");
+            }
+            return server_conn_error(400,
+                &"incomplete request body");
+        }
+        let joined = server_copy_string(&buffer.text)
+            + chunk;
+        buffer.text = joined;
+    }
+    return ServerConnRead {
+        text: "", is_error: true, has_request: false,
+        keep_alive: false
+    };
+}
+fn server_handle_tls_http1(srv: &Server,
+                           conn: &mut TlsClient,
+                           max_requests: Int) -> Int {
+    var buffer = ServerBuffer { text: "" };
+    var served = 0;
+    var open = true;
+    while open && served < max_requests {
+        let read = server_read_tls_conn(conn, &mut buffer);
+        if !read.has_request {
+            open = false;
+        } else if read.is_error {
+            tls_send(conn, &read.text);
+            served = served + 1;
+            open = false;
+        } else {
+            match server_parse_request(&read.text) {
+                Some(request) => {
+                    let head_only =
+                        &request.method == &"HEAD";
+                    let response =
+                        server_dispatch(srv, request);
+                    let keep = read.keep_alive
+                        && served + 1 < max_requests;
+                    let wire = server_format_response_conn(
+                        &response, keep, head_only);
+                    tls_send(conn, &wire);
+                    served = served + 1;
+                    if !keep {
+                        open = false;
+                    }
+                },
+                None => {
+                    let wire = server_format_response(
+                        &server_text(400,
+                            &"malformed request line"));
+                    tls_send(conn, &wire);
+                    served = served + 1;
+                    open = false;
+                }
+            };
+        }
+    }
+    return served;
+}
+fn server_lower_string(s: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        out = out + byte_string(
+            server_lower_byte(s.byte_at(i)));
+        i = i + 1;
+    }
+    return out;
+}
+// Translate one HTTP/2 request into the router's request
+// shape and dispatch it; translate the response back.
+fn server_dispatch_h2(srv: &Server,
+                      request: &Http2Request)
+        -> Http2ServerResponse {
+    var path = server_copy_string(&request.path);
+    var query = "";
+    var i = 0;
+    while i < path.len() {
+        if path.byte_at(i) == 63 {
+            query = path.slice(i + 1, path.len());
+            path = path.slice(0, i);
+            i = path.len();
+        } else {
+            i = i + 1;
+        }
+    }
+    if path.len() == 0 {
+        path = "/";
+    }
+    var headers_raw = "";
+    if request.authority.len() > 0 {
+        headers_raw = headers_raw + "host: "
+            + request.authority + "\r\n";
+    }
+    i = 0;
+    while i < request.headers.len() {
+        let name = &request.headers[i].name;
+        if name.len() > 0 && name.byte_at(0) != 58
+                && !server_ascii_ieq(name, &"host") {
+            headers_raw = headers_raw + name + ": "
+                + request.headers[i].value + "\r\n";
+        }
+        i = i + 1;
+    }
+    let routed = ServerRequest {
+        method: server_copy_string(&request.method),
+        path: path, query: query,
+        body: server_copy_string(&request.body),
+        headers_raw: headers_raw,
+        param_names: [], param_values: []
+    };
+    let response = server_dispatch(srv, routed);
+    var headers: List<Http2Header> = [];
+    headers.push(http2_header(&"content-type",
+        &response.content_type));
+    i = 0;
+    while i < response.extra_headers.len() {
+        let raw = &response.extra_headers[i];
+        var colon = 0 - 1;
+        var k = 0;
+        while k < raw.len() && colon < 0 {
+            if raw.byte_at(k) == 58 {
+                colon = k;
+            }
+            k = k + 1;
+        }
+        if colon > 0 {
+            let name = server_lower_string(
+                &server_trim(&raw.slice(0, colon)));
+            let value = server_trim(
+                &raw.slice(colon + 1, raw.len()));
+            if name != "connection"
+                    && name != "content-length"
+                    && name != "transfer-encoding"
+                    && name != "keep-alive"
+                    && name != "content-type" {
+                headers.push(http2_header(&name, &value));
+            }
+        }
+        i = i + 1;
+    }
+    return Http2ServerResponse {
+        status: response.status, headers: headers,
+        body: server_copy_string(&response.body),
+        trailers: []
+    };
+}
+fn server_handle_tls_h2(srv: &Server, conn: TlsClient)
+        -> Int {
+    var config = http2_config();
+    config.max_header_list_size = SERVER_MAX_HEADER;
+    config.max_body_size = SERVER_MAX_BODY;
+    let fd = conn.fd;
+    var h2 = http2_conn_start(fd, true, conn, false,
+        config);
+    if h2.closed {
+        http2_conn_close(&mut h2);
+        return 0;
+    }
+    let failure = http2_server_finish_accept(&mut h2);
+    if failure.len() > 0 {
+        http2_conn_close(&mut h2);
+        return 0;
+    }
+    let conn_srv = server_clone(srv);
+    var served = 0;
+    let handler = |request: Http2Request|
+            -> Http2ServerResponse {
+        return server_dispatch_h2(&conn_srv, &request);
+    };
+    http2_serve_connection(&mut h2, handler);
+    http2_conn_close(&mut h2);
+    served = 1;
+    return served;
+}
+// Handle one accepted TLS connection (handshake included).
+// Returns 1 when a connection was accepted (handshake
+// failures count, as in https_serve_dynamic), 0 never.
+fn server_handle_tls_conn(srv: &Server, fd: Int,
+                          config: &TlsServerConfig,
+                          options: &ServerOptions) -> Int {
+    if options.read_timeout_ms > 0 {
+        tcp_set_timeout(fd, options.read_timeout_ms);
+    }
+    var ready = server_tls_config_ready(config);
+    var result = tls_accept_config(fd, &ready);
+    match result {
+        Ok(conn) => {
+            var accepted = conn;
+            let negotiated = tls_negotiated_alpn(&accepted);
+            if &negotiated == &"h2" {
+                server_handle_tls_h2(srv, accepted);
+            } else if negotiated.len() == 0
+                    || &negotiated == &"http/1.1" {
+                var cap = options.max_requests_per_conn;
+                if cap <= 0 {
+                    cap = 100;
+                }
+                server_handle_tls_http1(
+                    srv, &mut accepted, cap);
+                tls_close(&mut accepted);
+            } else {
+                tls_close(&mut accepted);
+            }
+        },
+        Err(reason) => {
+            // Handshake failure: tls_accept_config has
+            // already closed the socket.
+        }
+    };
+    return 1;
+}
+fn server_tls_credentials_ok(config: &TlsServerConfig)
+        -> Bool {
+    if config.cert_chain_pem.len() == 0
+            && config.sni_certs.len() > 0 {
+        return true;
+    }
+    let credentials = tls_load_server_credentials_pass(
+        &config.cert_chain_pem, &config.private_key_pem,
+        &config.key_passphrase);
+    return credentials.error.len() == 0;
+}
+// Serve exactly n TLS connections on port (sequential),
+// then return. False when credentials are invalid or
+// listen fails. n <= 0 serves none and returns true.
+fn server_serve_tls_n(srv: &Server, port: Int,
+                      config: &TlsServerConfig,
+                      n: Int) -> Bool {
+    if n <= 0 {
+        return true;
+    }
+    if !server_tls_credentials_ok(config) {
+        return false;
+    }
+    let listener: Int = tcp_listen(port);
+    if listener < 0 {
+        return false;
+    }
+    let options = server_options();
+    var served = 0;
+    while served < n {
+        let fd: Int = tcp_accept(listener);
+        if fd >= 0 {
+            served = served + server_handle_tls_conn(
+                srv, fd, config, &options);
+        }
+    }
+    tcp_close(listener);
+    return true;
+}
+// Concurrent TLS serving: one thread per connection, at
+// most options.max_connections in flight, until n
+// connections have been accepted and finished.
+fn server_serve_tls_concurrent_n(srv: &Server, port: Int,
+                                 config: &TlsServerConfig,
+                                 n: Int,
+                                 options: &ServerOptions)
+        -> Bool {
+    if n <= 0 {
+        return true;
+    }
+    if !server_tls_credentials_ok(config) {
+        return false;
+    }
+    let listener: Int = tcp_listen(port);
+    if listener < 0 {
+        return false;
+    }
+    var max_conn = options.max_connections;
+    if max_conn <= 0 {
+        max_conn = 64;
+    }
+    let done: Channel<Int> = channel(1024);
+    var accepted = 0;
+    var in_flight = 0;
+    var finished = false;
+    while !finished {
+        let may_accept = accepted < n
+            && in_flight < max_conn;
+        if may_accept {
+            let fd: Int = tcp_accept_timeout(listener, 50);
+            if fd >= 0 {
+                accepted = accepted + 1;
+                in_flight = in_flight + 1;
+                let conn_srv = server_clone(srv);
+                let conn_config =
+                    server_copy_tls_config(config);
+                let conn_options = ServerOptions {
+                    read_timeout_ms:
+                        options.read_timeout_ms,
+                    max_requests_per_conn:
+                        options.max_requests_per_conn,
+                    max_connections:
+                        options.max_connections
+                };
+                let conn_done: Channel<Int> = done;
+                spawn(|| -> Int {
+                    let count = server_handle_tls_conn(
+                        &conn_srv, fd, &conn_config,
+                        &conn_options);
+                    conn_done.send(count);
+                    return count;
+                });
+            } else {
+                select {
+                    v = done.recv() => {
+                        match v {
+                            Some(count) => {
+                                in_flight = in_flight - 1;
+                            },
+                            None => {},
+                        };
+                    },
+                    timeout(1) => {},
+                }
+            }
+        } else if in_flight > 0 {
+            match done.recv() {
+                Some(count) => {
+                    in_flight = in_flight - 1;
+                },
+                None => {
+                    in_flight = 0;
+                },
+            };
+        }
+        if accepted >= n && in_flight == 0 {
+            finished = true;
+        }
+    }
+    tcp_close(listener);
+    return true;
 }
