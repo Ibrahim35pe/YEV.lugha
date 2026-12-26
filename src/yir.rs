@@ -832,11 +832,7 @@ pub fn lower(prog: &Program, checker: &mut Checker) -> YirModule {
                     continue;
                 }
                 for m in &im.methods {
-                    let key = checker
-                        .method_overload_decl_keys
-                        .get(&(m.span.line, m.span.col))
-                        .cloned()
-                        .unwrap_or_else(|| format!("{}${}", im.type_name, m.name));
+                    let key = checker.method_decl_key(&im.type_name, m);
                     let (f, lifted) = lower_fn(
                         m,
                         &key,
@@ -860,7 +856,7 @@ pub fn lower(prog: &Program, checker: &mut Checker) -> YirModule {
                     if m.is_abstract {
                         continue;
                     }
-                    let key = format!("{}${}", c.name, m.decl.name);
+                    let key = checker.method_decl_key(&c.name, &m.decl);
                     let (f, lifted) = lower_fn(
                         &m.decl,
                         &key,
@@ -952,15 +948,16 @@ pub fn lower(prog: &Program, checker: &mut Checker) -> YirModule {
                     if info.template.is_none() && !synthesized {
                         continue;
                     }
-                    let key = format!("{owner}${}", m.name);
+                    let key = m.key.clone();
                     if fns.iter().any(|f| f.name == key) {
                         continue;
                     }
-                    let Some(decl) = checker
-                        .method_decls
-                        .get(&(owner.clone(), m.name.clone()))
-                        .cloned()
-                    else {
+                    let Some(decl) = checker.method_decl_by_key.get(&key).cloned().or_else(|| {
+                        checker
+                            .method_decls
+                            .get(&(owner.clone(), m.name.clone()))
+                            .cloned()
+                    }) else {
                         continue;
                     };
                     let (f, lifted) = lower_fn(
@@ -2924,12 +2921,31 @@ impl<'a> Lower<'a> {
         arg_temps: Vec<Temp>,
         ret: &Type,
     ) -> (Temp, Type) {
-        let groups = self.checker.dispatch_targets(static_owner, method);
+        let chosen = self
+            .checker
+            .lookup_method(static_owner, method)
+            .map(|(_, key, _)| key)
+            .unwrap_or_else(|| format!("{static_owner}${method}"));
+        self.virtual_call_key(static_owner, method, &chosen, base_t, arg_temps, ret)
+    }
+
+    fn virtual_call_key(
+        &mut self,
+        static_owner: &str,
+        method: &str,
+        chosen_key: &str,
+        base_t: Temp,
+        arg_temps: Vec<Temp>,
+        ret: &Type,
+    ) -> (Temp, Type) {
+        let groups = self
+            .checker
+            .dispatch_targets_key(static_owner, method, chosen_key);
         let id_t = self.temp(Type::Int);
         self.emit(Inst::FieldLoad(id_t, base_t, 0, Type::Int));
         let result = self.new_local(ret.clone());
         let end_l = self.label("dispatch_end");
-        for (ids, decl_owner) in &groups {
+        for (ids, target_key, decl_owner) in &groups {
             let mut cond: Option<Temp> = None;
             for id in ids {
                 let id_const = self.const_int(*id);
@@ -2949,7 +2965,7 @@ impl<'a> Lower<'a> {
             self.emit(Inst::BrCond(cond, call_l.clone(), next_l.clone()));
             self.emit(Inst::Label(call_l));
             let (key, sig) = self
-                .ensure_method_lowered(decl_owner, method, decl_owner)
+                .ensure_method_lowered_key(decl_owner, method, target_key, decl_owner)
                 .expect("dispatch target is a concrete method");
             let mut call_args = vec![base_t];
             call_args.extend(arg_temps.iter().copied());
@@ -4759,7 +4775,18 @@ impl<'a> Lower<'a> {
             .methods
             .get(&(decl_owner.to_string(), method.to_string()))
             .cloned()?;
-        let raw_sig = self.checker.fns.get(&decl_key).cloned()?;
+        self.ensure_method_lowered_key(decl_owner, method, &decl_key, concrete_owner)
+    }
+
+    /// `ensure_method_lowered` for one specific overload key.
+    fn ensure_method_lowered_key(
+        &mut self,
+        decl_owner: &str,
+        method: &str,
+        decl_key: &str,
+        concrete_owner: &str,
+    ) -> Option<(String, crate::checker::FnSig)> {
+        let raw_sig = self.checker.fns.get(decl_key).cloned()?;
         if decl_owner == concrete_owner
             && !crate::checker::type_contains_param(&raw_sig.ret)
             && !raw_sig
@@ -4767,17 +4794,32 @@ impl<'a> Lower<'a> {
                 .iter()
                 .any(crate::checker::type_contains_param)
         {
-            return Some((decl_key, raw_sig));
+            return Some((decl_key.to_string(), raw_sig));
         }
-        let concrete_key = format!("{concrete_owner}${method}");
+        // Concrete instance key keeps the overload suffix.
+        let suffix = decl_key
+            .strip_prefix(&format!("{decl_owner}${method}"))
+            .unwrap_or("")
+            .to_string();
+        let concrete_key = format!("{concrete_owner}${method}{suffix}");
         if let Some(sig) = self.checker.fns.get(&concrete_key).cloned() {
-            return Some((concrete_key, sig));
+            if !crate::checker::type_contains_param(&sig.ret)
+                && !sig.params.iter().any(crate::checker::type_contains_param)
+            {
+                return Some((concrete_key, sig));
+            }
         }
         let decl = self
             .checker
-            .method_decls
-            .get(&(decl_owner.to_string(), method.to_string()))
-            .cloned()?;
+            .method_decl_by_key
+            .get(decl_key)
+            .cloned()
+            .or_else(|| {
+                self.checker
+                    .method_decls
+                    .get(&(decl_owner.to_string(), method.to_string()))
+                    .cloned()
+            })?;
         let arg_tys = crate::checker::generic_instance(concrete_owner)
             .map(|(_, tys)| tys)
             .unwrap_or_default();
@@ -4798,6 +4840,16 @@ impl<'a> Lower<'a> {
         };
         // Register before lowering so recursive calls find the sig.
         self.checker.fns.insert(concrete_key.clone(), sig.clone());
+        let decl_has_self = self
+            .checker
+            .method_key_has_self
+            .get(decl_key)
+            .copied()
+            .unwrap_or(false);
+        self.checker
+            .method_key_has_self
+            .entry(concrete_key.clone())
+            .or_insert(decl_has_self);
         let const_exprs = self.const_exprs.clone();
         let (lifted_fn, nested) = lower_fn(
             &decl,
@@ -7639,60 +7691,58 @@ impl<'a> Lower<'a> {
             if let Some(owner) = owner {
                 // Resolution order: static class, then ancestors.
                 let found = self.checker.lookup_method(&owner, method);
-                if let Some((decl_owner, _, has_self)) = found {
+                if let Some((lookup_owner, lookup_key, lookup_has_self)) = found {
+                    // The overload the checker chose by argument
+                    // types (candidates merge the class chain);
+                    // a single candidate needs no choice.
+                    let candidates: Vec<(String, String, bool)> = self
+                        .checker
+                        .method_candidates(&owner, method)
+                        .into_iter()
+                        .filter(|(_, _, hs)| *hs)
+                        .collect();
+                    let chosen = self
+                        .checker
+                        .overload_call_keys
+                        .get(&(span.line, span.col))
+                        .cloned()
+                        .filter(|k| candidates.iter().any(|(_, ck, _)| ck == k));
+                    let (mut decl_owner, mut chosen_key) = match &chosen {
+                        Some(k) => (
+                            candidates
+                                .iter()
+                                .find(|(_, ck, _)| ck == k)
+                                .map(|(o, _, _)| o.clone())
+                                .unwrap_or_else(|| lookup_owner.clone()),
+                            k.clone(),
+                        ),
+                        None if candidates.len() == 1 => {
+                            (candidates[0].0.clone(), candidates[0].1.clone())
+                        }
+                        None => (lookup_owner.clone(), lookup_key.clone()),
+                    };
+                    let has_self = lookup_has_self || !candidates.is_empty();
                     // One possible implementation in the closed
                     // world calls directly, even when the static
                     // declaration is abstract.
-                    let decl_owner = if self.is_super_base(base) {
-                        decl_owner
+                    let dispatch_groups = if self.is_super_base(base) {
+                        Vec::new()
                     } else {
-                        let groups = self.checker.dispatch_targets(&owner, method);
-                        if groups.len() == 1 {
-                            groups[0].1.clone()
-                        } else {
-                            decl_owner
-                        }
+                        self.checker
+                            .dispatch_targets_key(&owner, method, &chosen_key)
                     };
+                    if dispatch_groups.len() == 1 {
+                        decl_owner = dispatch_groups[0].2.clone();
+                        chosen_key = dispatch_groups[0].1.clone();
+                    }
                     if has_self {
-                        // Overloaded inherent method: direct
-                        // call to the overload the checker
-                        // chose by argument types.
-                        if let Some(chosen) = self
-                            .checker
-                            .overload_call_keys
-                            .get(&(span.line, span.col))
-                            .cloned()
-                        {
-                            if chosen.contains("$ov") {
-                                if let Some(sig) = self.checker.fns.get(&chosen).cloned() {
-                                    let self_ty = sig.params.first().cloned().unwrap_or(Type::Unit);
-                                    self.temp_types.insert(base_t, self_ty.clone());
-                                    if !matches!(self_ty, Type::Ref(_, _))
-                                        && !self.checker.is_copy(&base_ty.deref_ty())
-                                    {
-                                        if let Some(root) = crate::checker::root_name(base) {
-                                            self.mark_moved(&root);
-                                        }
-                                    }
-                                    let mut arg_temps = vec![base_t];
-                                    for (arg, pty) in args.iter().zip(sig.params.iter().skip(1)) {
-                                        arg_temps.push(self.expr(arg, Some(pty)).0);
-                                    }
-                                    let t = self.temp(sig.ret.clone());
-                                    self.emit(Inst::Call(
-                                        t,
-                                        chosen,
-                                        arg_temps,
-                                        sig.params.clone(),
-                                        sig.ret.clone(),
-                                    ));
-                                    return (t, sig.ret);
-                                }
-                            }
-                        }
                         // Generic method: direct call to the
                         // instantiation recorded by the checker.
-                        let template_key = format!("{decl_owner}${method}");
+                        let template_key = if self.checker.generic_fns.contains_key(&chosen_key) {
+                            chosen_key.clone()
+                        } else {
+                            format!("{decl_owner}${method}")
+                        };
                         if self.checker.generic_fns.contains_key(&template_key) {
                             if let Some((template, arg_tys)) = self
                                 .checker
@@ -7775,9 +7825,12 @@ impl<'a> Lower<'a> {
                         } else {
                             owner.clone()
                         };
-                        if let Some((key, sig)) =
-                            self.ensure_method_lowered(&decl_owner, method, &concrete)
-                        {
+                        if let Some((key, sig)) = self.ensure_method_lowered_key(
+                            &decl_owner,
+                            method,
+                            &chosen_key,
+                            &concrete,
+                        ) {
                             let self_ty = sig.params.first().cloned().unwrap_or(Type::Unit);
                             self.temp_types.insert(base_t, self_ty.clone());
                             if !matches!(self_ty, Type::Ref(_, _))
@@ -7807,13 +7860,12 @@ impl<'a> Lower<'a> {
                             // class. `super.method(...)` and
                             // single-implementation slots call
                             // directly.
-                            if !self.is_super_base(base)
-                                && self.checker.needs_dispatch(&owner, method)
-                            {
+                            if dispatch_groups.len() > 1 {
                                 let rest: Vec<Temp> = arg_temps.iter().skip(1).copied().collect();
-                                return self.virtual_call(
+                                return self.virtual_call_key(
                                     &owner,
                                     method,
+                                    &chosen_key,
                                     base_t,
                                     rest,
                                     &sig.ret.clone(),
