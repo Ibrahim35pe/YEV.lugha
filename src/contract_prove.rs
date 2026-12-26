@@ -20,8 +20,8 @@
 //! contract checks stay in place. The model is mathematical
 //! integers; machine overflow is not modelled, which is
 //! why a `proven` verdict does not elide the runtime check.
-//! Only the root file is proven; imported declarations keep
-//! their runtime checks (named limit).
+//! The root file and every file it imports (transitively)
+//! are proven; runtime checks stay in place regardless.
 //!
 //! Closure batch 18 adds a sound relaxation for
 //! non-linear multiplication and integer division /
@@ -34,6 +34,18 @@
 //! relaxed model admits fractional quotients and
 //! sign-only products. Constant division/remainder
 //! folds exactly (truncating, as in YEV).
+//!
+//! Closure batch 19 strengthens the relaxation: product
+//! auxiliaries also carry magnitude bounds (a non-zero
+//! integer factor has magnitude at least 1, so
+//! `|x * y| >= |x|` and `>= |y|` in sign-case form),
+//! and division/remainder by a variable divisor gets a
+//! quotient/remainder auxiliary pair pinned by the
+//! remainder bounds `|r| < |d|`, the truncating signs
+//! and `x == d * q + r` read through the product
+//! relaxation. A zero divisor panics at runtime, so the
+//! model only constrains the non-zero cases a returned
+//! value can come from.
 
 use crate::ast::{
     BinOp, Block, Expr, ExprKind, FnDecl, Item, Program, Stmt, StmtOrBlock, TypeExpr, UnOp,
@@ -423,8 +435,38 @@ impl Prover {
                             let snapshot = path.env.clone();
                             path.aux_conds.push((cond, snapshot));
                             Some(Lin::var(if *op == BinOp::Div { &q } else { &r }))
+                        } else if lb.is_const() {
+                            self.fail("constant division by zero or non-integer")
                         } else {
-                            self.fail("integer division by a non-constant")
+                            // Variable divisor (closure
+                            // batch 19): quotient/remainder
+                            // auxiliaries pinned by
+                            // `divmod_var_condition`.
+                            path.relaxed = true;
+                            self.aux_counter += 1;
+                            let q = format!("$aux{}", self.aux_counter);
+                            self.aux_counter += 1;
+                            let r = format!("$aux{}", self.aux_counter);
+                            let x_name = format!("$arg{}_0", self.aux_counter);
+                            let d_name = format!("$arg{}_1", self.aux_counter);
+                            path.env.insert(x_name.clone(), la.clone());
+                            path.env.insert(d_name.clone(), lb.clone());
+                            path.env.insert(q.clone(), Lin::var(&q));
+                            path.env.insert(r.clone(), Lin::var(&r));
+                            // One shared product auxiliary
+                            // for d * q, so the equation in
+                            // each sign case reads the same
+                            // relaxed product.
+                            self.aux_counter += 1;
+                            let prod = format!("$aux{}", self.aux_counter);
+                            path.env.insert(prod.clone(), Lin::var(&prod));
+                            let prod_cond = product_condition(&prod, &d_name, &q);
+                            let snapshot = path.env.clone();
+                            path.aux_conds.push((prod_cond, snapshot));
+                            let cond = divmod_var_condition(&x_name, &d_name, &q, &r, &prod);
+                            let snapshot = path.env.clone();
+                            path.aux_conds.push((cond, snapshot));
+                            Some(Lin::var(if *op == BinOp::Div { &q } else { &r }))
                         }
                     }
                     _ => self.fail("operator outside the linear model"),
@@ -839,16 +881,27 @@ fn name_expr_const(v: i64) -> Expr {
 /// a square is non-negative and a same-sign product
 /// cannot slip through at zero.
 fn product_condition(aux: &str, x: &str, y: &str) -> Expr {
-    let case = |x_op: BinOp, y_op: BinOp, p_op: BinOp| {
-        bin(
-            BinOp::And,
-            bin(
-                BinOp::And,
-                bin(x_op, name_expr(x), name_expr_const(0)),
-                bin(y_op, name_expr(y), name_expr_const(0)),
-            ),
+    // Each strict sign case also carries the magnitude
+    // bounds (closure batch 19): a non-zero integer has
+    // magnitude at least 1, so |x * y| >= |x| and >= |y|.
+    // In sign-case form that is two extra linear bounds
+    // per case, no extra DNF branches.
+    let case = |x_op: BinOp, y_op: BinOp, p_op: BinOp, bounds: Vec<Expr>| {
+        let mut all = vec![
+            bin(x_op, name_expr(x), name_expr_const(0)),
+            bin(y_op, name_expr(y), name_expr_const(0)),
             bin(p_op, name_expr(aux), name_expr_const(0)),
-        )
+        ];
+        all.extend(bounds);
+        all.into_iter()
+            .reduce(|a, b| bin(BinOp::And, a, b))
+            .unwrap()
+    };
+    let ge = |a: &str, b: &str| bin(BinOp::Ge, name_expr(a), name_expr(b));
+    let le = |a: &str, b: &str| bin(BinOp::Le, name_expr(a), name_expr(b));
+    let neg = |a: &str| Expr {
+        kind: ExprKind::Unary(UnOp::Neg, Box::new(name_expr(a))),
+        span: crate::diag::Span::new(0, 0),
     };
     let zero_case = |name: &str| {
         bin(
@@ -861,18 +914,172 @@ fn product_condition(aux: &str, x: &str, y: &str) -> Expr {
         BinOp::Or,
         bin(
             BinOp::Or,
-            case(BinOp::Gt, BinOp::Gt, BinOp::Gt),
-            case(BinOp::Lt, BinOp::Lt, BinOp::Gt),
+            // x > 0, y > 0, aux > 0, aux >= x, aux >= y.
+            case(
+                BinOp::Gt,
+                BinOp::Gt,
+                BinOp::Gt,
+                vec![
+                    ge(aux, x),
+                    ge(aux, y),
+                    // xy >= x + y - 1 for x, y >= 1.
+                    bin(
+                        BinOp::Ge,
+                        name_expr(aux),
+                        bin(
+                            BinOp::Sub,
+                            bin(BinOp::Add, name_expr(x), name_expr(y)),
+                            name_expr_const(1),
+                        ),
+                    ),
+                ],
+            ),
+            // x < 0, y < 0, aux > 0, aux >= -x, aux >= -y.
+            case(
+                BinOp::Lt,
+                BinOp::Lt,
+                BinOp::Gt,
+                vec![
+                    bin(BinOp::Ge, name_expr(aux), neg(x)),
+                    bin(BinOp::Ge, name_expr(aux), neg(y)),
+                    bin(
+                        BinOp::Ge,
+                        name_expr(aux),
+                        bin(
+                            BinOp::Sub,
+                            bin(BinOp::Sub, neg(x), name_expr(y)),
+                            name_expr_const(1),
+                        ),
+                    ),
+                ],
+            ),
         ),
         bin(
             BinOp::Or,
             bin(
                 BinOp::Or,
-                case(BinOp::Gt, BinOp::Lt, BinOp::Lt),
-                case(BinOp::Lt, BinOp::Gt, BinOp::Lt),
+                // x > 0, y < 0, aux < 0, aux <= -x, aux <= y.
+                case(
+                    BinOp::Gt,
+                    BinOp::Lt,
+                    BinOp::Lt,
+                    vec![
+                        bin(BinOp::Le, name_expr(aux), neg(x)),
+                        le(aux, y),
+                        bin(
+                            BinOp::Le,
+                            name_expr(aux),
+                            bin(
+                                BinOp::Add,
+                                bin(BinOp::Add, neg(x), name_expr(y)),
+                                name_expr_const(1),
+                            ),
+                        ),
+                    ],
+                ),
+                // x < 0, y > 0, aux < 0, aux <= x, aux <= -y.
+                case(
+                    BinOp::Lt,
+                    BinOp::Gt,
+                    BinOp::Lt,
+                    vec![
+                        le(aux, x),
+                        bin(BinOp::Le, name_expr(aux), neg(y)),
+                        bin(
+                            BinOp::Le,
+                            name_expr(aux),
+                            bin(
+                                BinOp::Add,
+                                bin(BinOp::Sub, name_expr(x), name_expr(y)),
+                                name_expr_const(1),
+                            ),
+                        ),
+                    ],
+                ),
             ),
             bin(BinOp::Or, zero_case(x), zero_case(y)),
         ),
+    )
+}
+
+/// Variable-divisor division/remainder pinning (closure
+/// batch 19): `x == d * q + r` (the product read through
+/// the product relaxation), `|r| < |d|`, `r` carries
+/// `x`'s sign or is zero, and `q` carries the truncating
+/// quotient sign or is zero. Only the `d != 0` cases are
+/// constrained: a zero divisor panics, so no returned
+/// value comes from it.
+fn divmod_var_condition(x: &str, d: &str, q: &str, r: &str, prod: &str) -> Expr {
+    let one = || name_expr_const(1);
+    let equation = || {
+        bin(
+            BinOp::Eq,
+            name_expr(x),
+            bin(BinOp::Add, name_expr(prod), name_expr(r)),
+        )
+    };
+    // One (sign of x, sign of d) case as a conjunction.
+    let case = |x_nonneg: bool, d_pos: bool| {
+        let mut parts: Vec<Expr> = Vec::new();
+        parts.push(if x_nonneg {
+            bin(BinOp::Ge, name_expr(x), name_expr_const(0))
+        } else {
+            bin(BinOp::Lt, name_expr(x), name_expr_const(0))
+        });
+        parts.push(if d_pos {
+            bin(BinOp::Gt, name_expr(d), name_expr_const(0))
+        } else {
+            bin(BinOp::Lt, name_expr(d), name_expr_const(0))
+        });
+        // Remainder sign and |r| <= |d| - 1.
+        if x_nonneg {
+            parts.push(bin(BinOp::Ge, name_expr(r), name_expr_const(0)));
+            parts.push(if d_pos {
+                bin(
+                    BinOp::Le,
+                    name_expr(r),
+                    bin(BinOp::Sub, name_expr(d), one()),
+                )
+            } else {
+                bin(
+                    BinOp::Le,
+                    bin(BinOp::Add, name_expr(r), name_expr(d)),
+                    bin(BinOp::Sub, name_expr_const(0), one()),
+                )
+            });
+        } else {
+            parts.push(bin(BinOp::Le, name_expr(r), name_expr_const(0)));
+            parts.push(if d_pos {
+                bin(
+                    BinOp::Ge,
+                    name_expr(r),
+                    bin(BinOp::Sub, one(), name_expr(d)),
+                )
+            } else {
+                bin(
+                    BinOp::Ge,
+                    bin(BinOp::Sub, name_expr(r), name_expr(d)),
+                    one(),
+                )
+            });
+        }
+        // Quotient sign (or zero).
+        let q_nonneg = x_nonneg == d_pos;
+        parts.push(if q_nonneg {
+            bin(BinOp::Ge, name_expr(q), name_expr_const(0))
+        } else {
+            bin(BinOp::Le, name_expr(q), name_expr_const(0))
+        });
+        parts.push(equation());
+        parts
+            .into_iter()
+            .reduce(|a, b| bin(BinOp::And, a, b))
+            .unwrap()
+    };
+    bin(
+        BinOp::Or,
+        bin(BinOp::Or, case(true, true), case(true, false)),
+        bin(BinOp::Or, case(false, true), case(false, false)),
     )
 }
 
@@ -1022,32 +1229,39 @@ fn prove_fn(owner: &str, decl: &FnDecl, out: &mut Vec<ClauseVerdict>) {
                     };
                     let mut work = path.clone();
                     // Hypotheses: requires + path + aux.
+                    // Reading a hypothesis can itself
+                    // introduce auxiliaries (the product
+                    // inside a variable-divisor equation);
+                    // absorb those conditions too, to a
+                    // fixed point (closure batch 19).
                     let mut branches: Vec<Vec<Constraint>> = vec![Vec::new()];
                     let mut failed = false;
-                    let hypotheses: Vec<(&Expr, &BTreeMap<String, Lin>)> = decl
+                    let mut queue: Vec<(Expr, BTreeMap<String, Lin>)> = decl
                         .requires
                         .iter()
-                        .map(|e| (e, &initial))
-                        .chain(path.conds.iter().map(|(e, env)| (e, env)))
-                        .chain(path.aux_conds.iter().map(|(e, env)| (e, env)))
+                        .map(|e| (e.clone(), initial.clone()))
+                        .chain(path.conds.iter().cloned())
+                        .chain(path.aux_conds.iter().cloned())
                         .collect();
-                    for (hyp, hyp_env) in hypotheses {
-                        match clause_prover.dnf(hyp, hyp_env, &initial, &mut work, false) {
+                    let mut known_aux = path.aux_conds.len();
+                    let mut qi = 0;
+                    while qi < queue.len() && !failed {
+                        let (hyp, hyp_env) = queue[qi].clone();
+                        qi += 1;
+                        match clause_prover.dnf(&hyp, &hyp_env, &initial, &mut work, false) {
                             Some(hyp_branches) => {
                                 match clause_prover
                                     .cross(std::mem::take(&mut branches), hyp_branches)
                                 {
                                     Some(crossed) => branches = crossed,
-                                    None => {
-                                        failed = true;
-                                        break;
-                                    }
+                                    None => failed = true,
                                 }
                             }
-                            None => {
-                                failed = true;
-                                break;
-                            }
+                            None => failed = true,
+                        }
+                        while known_aux < work.aux_conds.len() {
+                            queue.push(work.aux_conds[known_aux].clone());
+                            known_aux += 1;
                         }
                     }
                     if failed {
@@ -1071,24 +1285,30 @@ fn prove_fn(owner: &str, decl: &FnDecl, out: &mut Vec<ClauseVerdict>) {
                         break;
                     };
                     // Aux conditions introduced while
-                    // reading the goal itself.
-                    let extra_aux = work.aux_conds[path.aux_conds.len()..].to_vec();
+                    // reading the goal itself, absorbed
+                    // to a fixed point like hypotheses.
+                    let mut extra_queue: Vec<(Expr, BTreeMap<String, Lin>)> = Vec::new();
+                    while known_aux < work.aux_conds.len() {
+                        extra_queue.push(work.aux_conds[known_aux].clone());
+                        known_aux += 1;
+                    }
                     let mut extra_branches: Vec<Vec<Constraint>> = vec![Vec::new()];
-                    for (hyp, hyp_env) in &extra_aux {
-                        match clause_prover.dnf(hyp, hyp_env, &initial, &mut work, false) {
+                    let mut ei = 0;
+                    while ei < extra_queue.len() && !failed {
+                        let (hyp, hyp_env) = extra_queue[ei].clone();
+                        ei += 1;
+                        match clause_prover.dnf(&hyp, &hyp_env, &initial, &mut work, false) {
                             Some(hb) => {
                                 match clause_prover.cross(std::mem::take(&mut extra_branches), hb) {
                                     Some(c) => extra_branches = c,
-                                    None => {
-                                        failed = true;
-                                        break;
-                                    }
+                                    None => failed = true,
                                 }
                             }
-                            None => {
-                                failed = true;
-                                break;
-                            }
+                            None => failed = true,
+                        }
+                        while known_aux < work.aux_conds.len() {
+                            extra_queue.push(work.aux_conds[known_aux].clone());
+                            known_aux += 1;
                         }
                     }
                     if failed {
@@ -1283,12 +1503,27 @@ mod tests {
     }
 
     #[test]
-    fn relaxation_never_refutes() {
-        // True for integers (x > 1 implies x*x > x)
-        // but the sign-only product relaxation cannot
-        // decide it: unproven, never refuted.
+    fn proves_product_magnitudes_and_variable_divisor() {
         let verdicts = prove(
             "fn f(x: Int) -> Int requires x > 1 ensures result > x { return x * x; }\n\
+             fn g(x: Int, y: Int) -> Int requires x >= 0 requires y > 0 ensures result >= 0 ensures result < y { return x % y; }\n\
+             fn h(x: Int, y: Int) -> Int requires x >= 0 requires y > 0 ensures result >= 0 ensures result <= x { return x / y; }\n\
+             fn main() -> Int { return f(2) + g(7, 3) + h(7, 3); }",
+        );
+        assert_eq!(verdicts.len(), 5);
+        assert!(
+            verdicts.iter().all(|v| v.verdict == Verdict::Proven),
+            "{verdicts:?}"
+        );
+    }
+
+    #[test]
+    fn relaxation_never_refutes() {
+        // True for integers (x > 1 implies x*x > x + 1)
+        // but the product relaxation cannot
+        // decide it: unproven, never refuted.
+        let verdicts = prove(
+            "fn f(x: Int) -> Int requires x > 1 ensures result > x + 1 { return x * x; }\n\
              fn main() -> Int { return f(2); }",
         );
         assert_eq!(verdicts.len(), 1);

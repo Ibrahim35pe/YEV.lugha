@@ -1946,16 +1946,13 @@ impl Loader {
         let src = std::fs::read_to_string(canonical).ok()?;
         let toks = lexer::lex(&src).ok()?;
         self.harvest_contracts(canonical, &toks);
-        if !(src.contains("requires")
-            || src.contains("ensures")
-            || src.contains("invariant")
-            || src.contains("extends"))
-        {
-            let empty = (parser::ContractSeed::default(), Vec::new());
-            self.harvested_seeds
-                .insert(canonical.to_path_buf(), empty.clone());
-            return Some(empty);
-        }
+        // Closure batch 19: every imported file is
+        // pre-parsed, not only contract-bearing ones, so
+        // compile-time reflection types (struct/enum/class
+        // fields) harvest across files like contracts do.
+        // A file that fails this pre-parse reports its
+        // error in the real load; here it simply seeds
+        // nothing.
         let mut file_parser = parser::Parser::new(toks);
         file_parser.set_source_name(&canonical.display().to_string());
         file_parser.seed_contracts(&self.contract_seed);
@@ -2347,7 +2344,7 @@ fn usage_text() -> String {
          \x20 yevc fmt <file.yev> [--check | -w]\n\
          \x20 yevc lint <file.yev>\n\
          \x20 yevc doc <file.yev>\n\
-         \x20 yevc test <project-dir> [--coverage] [--coverage-imports] [--coverage-json] [--filter <substr>] [--list]\n\
+         \x20 yevc test <project-dir> [--coverage] [--coverage-imports] [--coverage-json] [--filter <substr>] [--list] [--junit <path>]\n\
          \x20 yevc publish <project-dir> <registry-dir> [--sign-key <file>]\n\
          \x20 yevc publish <project-dir> https://<registry-host> --sign-key <file>\n\
          \x20 yevc yank <name> <version> <registry-dir|https://<registry-host>>\n\
@@ -2625,7 +2622,7 @@ fn main() -> ExitCode {
             };
             if cmd == "check" {
                 if prove_contracts {
-                    return cmd_prove_contracts(path, &src);
+                    return cmd_prove_contracts(path, &src, &front.files);
                 }
                 println!("ok: {path}");
                 return ExitCode::SUCCESS;
@@ -2652,31 +2649,61 @@ fn main() -> ExitCode {
 }
 
 /// `yevc check --prove-contracts <file.yev>`: after the
-/// normal frontend succeeds, prove the root file's
-/// `ensures` clauses in the linear integer model
-/// (src/contract_prove.rs). Exit 1 when a clause is
+/// normal frontend succeeds, prove the `ensures` clauses
+/// of the root file and every file it imports
+/// (transitively; closure batch 19) in the linear integer
+/// model (src/contract_prove.rs). Imported owners are
+/// reported as `<file>::<owner>`. Exit 1 when a clause is
 /// refuted; unproven clauses are reported by name and
 /// keep their runtime checks.
-fn cmd_prove_contracts(path: &str, src: &str) -> ExitCode {
-    let toks = match lexer::lex(src) {
-        Ok(t) => t,
-        Err(errors) => {
-            for d in &errors {
-                eprintln!("{}", d.render(path));
+fn cmd_prove_contracts(path: &str, src: &str, files: &[String]) -> ExitCode {
+    // (display path, source) for the root and each import,
+    // deduplicated by canonical path.
+    let mut sources: Vec<(String, String, bool)> = vec![(path.to_string(), src.to_string(), true)];
+    let mut seen: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
+    if let Ok(canon) = std::path::Path::new(path).canonicalize() {
+        seen.insert(canon);
+    }
+    for file in files.iter().skip(1) {
+        let canon = match std::path::Path::new(file).canonicalize() {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        if !seen.insert(canon.clone()) {
+            continue;
+        }
+        match std::fs::read_to_string(&canon) {
+            Ok(text) => sources.push((file.clone(), text, false)),
+            Err(_) => continue,
+        }
+    }
+    let mut verdicts = Vec::new();
+    for (file, text, is_root) in &sources {
+        let toks = match lexer::lex(text) {
+            Ok(t) => t,
+            Err(errors) => {
+                for d in &errors {
+                    eprintln!("{}", d.render(file));
+                }
+                return ExitCode::from(1);
             }
-            return ExitCode::from(1);
+        };
+        let mut file_parser = parser::Parser::new(toks).for_formatting();
+        file_parser.set_source_name(file);
+        let prog = match file_parser.parse_program() {
+            Ok(p) => p,
+            Err(d) => {
+                eprintln!("{}", d.render(file));
+                return ExitCode::from(1);
+            }
+        };
+        for mut verdict in contract_prove::prove_program(&prog) {
+            if !is_root {
+                verdict.owner = format!("{file}::{}", verdict.owner);
+            }
+            verdicts.push(verdict);
         }
-    };
-    let mut file_parser = parser::Parser::new(toks).for_formatting();
-    file_parser.set_source_name(path);
-    let prog = match file_parser.parse_program() {
-        Ok(p) => p,
-        Err(d) => {
-            eprintln!("{}", d.render(path));
-            return ExitCode::from(1);
-        }
-    };
-    let verdicts = contract_prove::prove_program(&prog);
+    }
     let mut proven = 0;
     let mut refuted = 0;
     let mut unproven = 0;
@@ -5203,8 +5230,82 @@ fn rename_top_level_main(src: &str) -> String {
 /// `--coverage-imports` also counts imported project files
 /// (standard-library units excluded); `--coverage-json`
 /// additionally prints the report as one JSON object.
+/// `--junit <path>` (closure20) additionally writes a
+/// JUnit XML report (one testcase per test run, failure
+/// message and elapsed time included) for CI systems;
+/// it cannot be combined with `--list`, and a report
+/// that cannot be written is an error (exit 2), never
+/// silently dropped.
 /// Generic/async functions and tail expressions are not
 /// counted.
+/// One finished test for the JUnit report (closure20):
+/// classname is the test file, name the test function
+/// (or file name for a program test), failure the
+/// failure message when it did not pass.
+struct JunitCase {
+    classname: String,
+    name: String,
+    failure: Option<String>,
+    seconds: f64,
+}
+
+fn xml_escape(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            // XML 1.0 cannot carry most control
+            // characters even escaped; drop them rather
+            // than emit a report parsers reject.
+            c if (c as u32) < 0x20 && c != '\t' && c != '\n' && c != '\r' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn junit_xml(cases: &[JunitCase]) -> String {
+    let failures = cases.iter().filter(|c| c.failure.is_some()).count();
+    let total: f64 = cases.iter().map(|c| c.seconds).sum();
+    let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    out.push_str(&format!(
+        "<testsuites tests=\"{}\" failures=\"{}\" errors=\"0\" time=\"{:.3}\">\n",
+        cases.len(),
+        failures,
+        total
+    ));
+    out.push_str(&format!(
+        "  <testsuite name=\"yevc test\" tests=\"{}\" failures=\"{}\" errors=\"0\" skipped=\"0\" time=\"{:.3}\">\n",
+        cases.len(),
+        failures,
+        total
+    ));
+    for case in cases {
+        out.push_str(&format!(
+            "    <testcase classname=\"{}\" name=\"{}\" time=\"{:.3}\">",
+            xml_escape(&case.classname),
+            xml_escape(&case.name),
+            case.seconds
+        ));
+        match &case.failure {
+            None => out.push_str("</testcase>\n"),
+            Some(message) => {
+                out.push_str(&format!(
+                    "\n      <failure message=\"{}\">{}</failure>\n    </testcase>\n",
+                    xml_escape(message),
+                    xml_escape(message)
+                ));
+            }
+        }
+    }
+    out.push_str("  </testsuite>\n</testsuites>\n");
+    out
+}
+
 fn cmd_test(args: &[String]) -> ExitCode {
     TEST_BUILD.with(|flag| flag.set(true));
     let mut dir: Option<&str> = None;
@@ -5213,6 +5314,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
     let mut coverage_json = false;
     let mut list_only = false;
     let mut filter: Option<String> = None;
+    let mut junit_path: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -5226,6 +5328,13 @@ fn cmd_test(args: &[String]) -> ExitCode {
                 coverage_json = true;
             }
             "--list" => list_only = true,
+            "--junit" => {
+                i += 1;
+                let Some(value) = args.get(i) else {
+                    return usage_error("`test --junit` takes a report path argument");
+                };
+                junit_path = Some(value.clone());
+            }
             "--filter" => {
                 i += 1;
                 let Some(value) = args.get(i) else {
@@ -5248,6 +5357,9 @@ fn cmd_test(args: &[String]) -> ExitCode {
     let Some(dir) = dir else {
         return usage_error("`test` takes exactly one project directory");
     };
+    if list_only && junit_path.is_some() {
+        return usage_error("`test --junit` cannot be combined with `--list` (nothing runs)");
+    }
     let dirp = std::path::Path::new(dir);
     if !dirp.is_dir() {
         eprintln!("yevc: cannot read project directory {}", dirp.display());
@@ -5346,6 +5458,12 @@ fn cmd_test(args: &[String]) -> ExitCode {
             dirp.display()
         );
         println!("0/0 tests passed");
+        if let Some(path) = &junit_path {
+            if let Err(e) = std::fs::write(path, junit_xml(&[])) {
+                eprintln!("yevc: cannot write JUnit report {path}: {e}");
+                return ExitCode::from(2);
+            }
+        }
         return ExitCode::from(1);
     }
     let timeout_ms: u64 = std::env::var("YEV_TEST_TIMEOUT_MS")
@@ -5359,6 +5477,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
     };
     let mut passed = 0usize;
     let mut ran = 0usize;
+    let mut junit_cases: Vec<JunitCase> = Vec::new();
     // Coverage aggregates per display path.
     let mut cov_coverable: std::collections::HashMap<String, std::collections::HashSet<usize>> =
         std::collections::HashMap::new();
@@ -5389,11 +5508,22 @@ fn cmd_test(args: &[String]) -> ExitCode {
             continue;
         }
         ran += 1;
+        let started = std::time::Instant::now();
+        let case_name = test
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| test.display().to_string());
         let bin = tmp_dir.join(format!("test-{idx}"));
         let cov_info = match build_test_binary(test, &bin, coverage, coverage_imports, None) {
             Ok(info) => info,
             Err(_) => {
                 println!("FAIL {} (build)", test.display());
+                junit_cases.push(JunitCase {
+                    classname: test.display().to_string(),
+                    name: case_name,
+                    failure: Some("build failed".to_string()),
+                    seconds: started.elapsed().as_secs_f64(),
+                });
                 continue;
             }
         };
@@ -5404,6 +5534,12 @@ fn cmd_test(args: &[String]) -> ExitCode {
         match run_test_binary(&bin, &[], &stdout_path, &stderr_path, timeout_ms) {
             Ok((_, true)) => {
                 println!("FAIL {} (timeout after {timeout_ms} ms)", test.display());
+                junit_cases.push(JunitCase {
+                    classname: test.display().to_string(),
+                    name: case_name.clone(),
+                    failure: Some(format!("timeout after {timeout_ms} ms")),
+                    seconds: started.elapsed().as_secs_f64(),
+                });
             }
             Ok((success, false)) => {
                 let raw = std::fs::read_to_string(&stdout_path).unwrap_or_default();
@@ -5412,6 +5548,12 @@ fn cmd_test(args: &[String]) -> ExitCode {
                 if success && stdout == expected {
                     passed += 1;
                     println!("PASS {}", test.display());
+                    junit_cases.push(JunitCase {
+                        classname: test.display().to_string(),
+                        name: case_name.clone(),
+                        failure: None,
+                        seconds: started.elapsed().as_secs_f64(),
+                    });
                 } else {
                     let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
                     println!(
@@ -5423,9 +5565,30 @@ fn cmd_test(args: &[String]) -> ExitCode {
                             format!(", stderr {stderr:?}")
                         }
                     );
+                    junit_cases.push(JunitCase {
+                        classname: test.display().to_string(),
+                        name: case_name.clone(),
+                        failure: Some(format!(
+                            "exit ok: {success}, stdout {stdout:?}, expected {expected:?}{}",
+                            if stderr.is_empty() {
+                                String::new()
+                            } else {
+                                format!(", stderr {stderr:?}")
+                            }
+                        )),
+                        seconds: started.elapsed().as_secs_f64(),
+                    });
                 }
             }
-            Err(e) => println!("FAIL {} ({e})", test.display()),
+            Err(e) => {
+                println!("FAIL {} ({e})", test.display());
+                junit_cases.push(JunitCase {
+                    classname: test.display().to_string(),
+                    name: case_name.clone(),
+                    failure: Some(e.to_string()),
+                    seconds: started.elapsed().as_secs_f64(),
+                });
+            }
         }
     }
     for path in &missing_expected {
@@ -5438,6 +5601,18 @@ fn cmd_test(args: &[String]) -> ExitCode {
             path.display(),
             path.with_extension("expected").display()
         );
+        junit_cases.push(JunitCase {
+            classname: path.display().to_string(),
+            name: path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string()),
+            failure: Some(format!(
+                "missing .expected file: {}, and no test_* functions discovered",
+                path.with_extension("expected").display()
+            )),
+            seconds: 0.0,
+        });
     }
 
     // Unit tests: one harness binary per file, one process per
@@ -5457,6 +5632,12 @@ fn cmd_test(args: &[String]) -> ExitCode {
                 for (name, _) in &selected {
                     ran += 1;
                     println!("FAIL {}::{name} (read: {e})", unit.path.display());
+                    junit_cases.push(JunitCase {
+                        classname: unit.path.display().to_string(),
+                        name: name.clone(),
+                        failure: Some(format!("read: {e}")),
+                        seconds: 0.0,
+                    });
                 }
                 continue;
             }
@@ -5497,6 +5678,12 @@ fn cmd_test(args: &[String]) -> ExitCode {
             for (name, _) in &selected {
                 ran += 1;
                 println!("FAIL {}::{name} (harness write: {e})", unit.path.display());
+                junit_cases.push(JunitCase {
+                    classname: unit.path.display().to_string(),
+                    name: name.clone(),
+                    failure: Some(format!("harness write: {e}")),
+                    seconds: 0.0,
+                });
             }
             continue;
         }
@@ -5524,12 +5711,19 @@ fn cmd_test(args: &[String]) -> ExitCode {
                 for (name, _) in &selected {
                     ran += 1;
                     println!("FAIL {}::{name} (build)", unit.path.display());
+                    junit_cases.push(JunitCase {
+                        classname: unit.path.display().to_string(),
+                        name: name.clone(),
+                        failure: Some("build failed".to_string()),
+                        seconds: 0.0,
+                    });
                 }
                 continue;
             }
         };
         for (tidx, (name, is_property)) in selected.iter().enumerate() {
             ran += 1;
+            let started = std::time::Instant::now();
             let stdout_path = tmp_dir.join(format!("unit-{idx}-{tidx}.out"));
             let stderr_path = tmp_dir.join(format!("unit-{idx}-{tidx}.err"));
             match run_test_binary(
@@ -5544,6 +5738,12 @@ fn cmd_test(args: &[String]) -> ExitCode {
                         "FAIL {}::{name} (timeout after {timeout_ms} ms)",
                         unit.path.display()
                     );
+                    junit_cases.push(JunitCase {
+                        classname: unit.path.display().to_string(),
+                        name: name.clone(),
+                        failure: Some(format!("timeout after {timeout_ms} ms")),
+                        seconds: started.elapsed().as_secs_f64(),
+                    });
                 }
                 Ok((success, false)) => {
                     let raw = std::fs::read_to_string(&stdout_path).unwrap_or_default();
@@ -5552,6 +5752,12 @@ fn cmd_test(args: &[String]) -> ExitCode {
                     if success && stdout.contains(&format!("ok {name}")) {
                         passed += 1;
                         println!("PASS {}::{name}", unit.path.display());
+                        junit_cases.push(JunitCase {
+                            classname: unit.path.display().to_string(),
+                            name: name.clone(),
+                            failure: None,
+                            seconds: started.elapsed().as_secs_f64(),
+                        });
                         if *is_property {
                             // Surface the property report
                             // (cases/seed) on success too,
@@ -5573,9 +5779,30 @@ fn cmd_test(args: &[String]) -> ExitCode {
                                 format!(", stderr {stderr:?}")
                             }
                         );
+                        junit_cases.push(JunitCase {
+                            classname: unit.path.display().to_string(),
+                            name: name.clone(),
+                            failure: Some(format!(
+                                "exit ok: {success}, stdout {stdout:?}{}",
+                                if stderr.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(", stderr {stderr:?}")
+                                }
+                            )),
+                            seconds: started.elapsed().as_secs_f64(),
+                        });
                     }
                 }
-                Err(e) => println!("FAIL {}::{name} ({e})", unit.path.display()),
+                Err(e) => {
+                    println!("FAIL {}::{name} ({e})", unit.path.display());
+                    junit_cases.push(JunitCase {
+                        classname: unit.path.display().to_string(),
+                        name: name.clone(),
+                        failure: Some(e.to_string()),
+                        seconds: started.elapsed().as_secs_f64(),
+                    });
+                }
             }
         }
     }
@@ -5650,6 +5877,12 @@ fn cmd_test(args: &[String]) -> ExitCode {
             );
         }
     }
+    if let Some(path) = &junit_path {
+        if let Err(e) = std::fs::write(path, junit_xml(&junit_cases)) {
+            eprintln!("yevc: cannot write JUnit report {path}: {e}");
+            return ExitCode::from(2);
+        }
+    }
     if passed == ran && ran > 0 {
         ExitCode::SUCCESS
     } else {
@@ -5666,6 +5899,37 @@ mod tests {
             .iter()
             .map(|d| d.code)
             .collect()
+    }
+
+    #[test]
+    fn junit_report_escapes_and_counts() {
+        // Closure20: JUnit XML for `yevc test --junit`.
+        let cases = vec![
+            JunitCase {
+                classname: "tests/a&b.yev".to_string(),
+                name: "test_ok".to_string(),
+                failure: None,
+                seconds: 0.25,
+            },
+            JunitCase {
+                classname: "tests/a&b.yev".to_string(),
+                name: "test_bad".to_string(),
+                failure: Some("stdout \"<x>\" != expected".to_string()),
+                seconds: 0.5,
+            },
+        ];
+        let xml = junit_xml(&cases);
+        assert!(xml.contains("tests=\"2\" failures=\"1\""), "{xml}");
+        assert!(xml.contains("classname=\"tests/a&amp;b.yev\""), "{xml}");
+        assert!(
+            xml.contains("name=\"test_ok\" time=\"0.250\"></testcase>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<failure message=\"stdout &quot;&lt;x&gt;&quot; != expected\">"),
+            "{xml}"
+        );
+        assert!(junit_xml(&[]).contains("tests=\"0\" failures=\"0\""));
     }
 
     #[test]
