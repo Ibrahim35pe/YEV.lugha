@@ -1,0 +1,135 @@
+// Outside-developer trial for closure batch 11 track E
+// (stages 10-13): (?-u) byte regex, full case folding,
+// POSIX submatch-longest, TSIG envelope + TKEY, parallel
+// sort, QUIC CUBIC/pacing/ECN/routing, Android IME /
+// exact-alarm / AAB-split decisions -- the way an app
+// developer would call them.
+//
+// Build: yevc build examples/stage1013_closure11.yev \
+//          -o /tmp/stage1013
+import "../std/regex_closure11.yev";
+import "../std/dns_closure11.yev";
+import "../std/sort_parallel.yev";
+import "../std/quic_cc.yev";
+import "../std/android_decisions.yev";
+
+fn main() -> Int {
+    // 1. Byte-mode regex over binary data via (?-u).
+    var line = "id=42";
+    line += byte_string(255);
+    line += "ok";
+    let byte_re = regex11_compile(&"(?-u)\\xff\\w+");
+    let (start, end) = regex11_search(&byte_re, &line);
+    println(start);
+    println(end);
+    println(byte_re.byte_mode);
+
+    // 2. Full case folding: ß matches SS.
+    let folded = regex11_full_fold_search(
+        &"strasse", &"Die Straße ist lang");
+    println(folded.found);
+    println(folded.start);
+    println(folded.end);
+
+    // 3. POSIX submatch-longest captures.
+    let posix = regex11_posix_search(
+        &"(a|ab)(c|bcd)(d*)", &"abcd");
+    println(posix.complete);
+    println(posix.captures[2]);
+    println(posix.captures[3]);
+    println(posix.captures[4]);
+    println(posix.captures[5]);
+
+    // 4. TSIG envelope over a multi-message answer.
+    let key_name = "transfer-key.example";
+    let algorithm = "hmac-sha256";
+    let material = "0123456789abcdef0123456789abcdef";
+    var signer = dns11_envelope_signer_new(
+        &key_name, &algorithm, &material);
+    var verifier = dns11_envelope_verifier_new(
+        &key_name, &algorithm, &material);
+    let m1 = dns_build_query(1, &"a.example.com", 1);
+    let m2 = dns_build_query(2, &"b.example.com", 1);
+    let m3 = dns_build_query(3, &"c.example.com", 1);
+    let s1 = dns11_envelope_sign_first(
+        &mut signer, &m1, 1700000000, 300, &"");
+    println(dns11_envelope_verify_first(
+        &mut verifier, &s1, 1700000000, &"").ok);
+    let unsigned = dns11_envelope_add_unsigned(
+        &mut signer, &m2);
+    println(dns11_envelope_accept_unsigned(
+        &mut verifier, &unsigned).ok);
+    let s3 = dns11_envelope_sign_next(
+        &mut signer, &m3, 1700000005, 300, true);
+    println(dns11_envelope_verify_next(
+        &mut verifier, &s3, 1700000005).ok);
+    println(dns11_envelope_verifier_finish(&verifier).ok);
+
+    // 5. TKEY decision.
+    let tkey = dns11_tkey_build_query(
+        7, &"key.example", &"hmac-sha256",
+        1700000000, 1700086400, 2, 0, &"", &"");
+    let parsed = dns11_tkey_parse(&tkey);
+    println(parsed.mode);
+    println(dns11_tkey_mode_name(parsed.mode));
+    let decision = dns11_tkey_decide(
+        &parsed, 1700000100, (1 << 2) | (1 << 5),
+        false, false);
+    println(decision.action);
+
+    // 6. Parallel sort.
+    var numbers: List<Int> = [];
+    var seed = 999;
+    var i = 0;
+    while i < 2000 {
+        seed = (seed * 1103515245 + 12345) % 100000;
+        numbers.push(seed % 1000);
+        i = i + 1;
+    }
+    sort_ints_parallel_ex(&mut numbers, 4, 64);
+    println(is_sorted_ints(&numbers));
+    println(numbers[0]);
+    println(numbers[1999]);
+
+    // 7. QUIC CUBIC + pacing + ECN decisions.
+    var cubic = quic11_cubic_new(1200);
+    cubic.ssthresh = 12000;
+    cubic.cwnd = 12000;
+    cubic.w_max = 24000;
+    cubic.epoch_start_ms = 0;
+    println(quic11_cubic_target(&cubic, 0));
+    var pacer = quic11_pacer_new(12000, 50, 1200, 0);
+    println(toInt(pacer.rate));
+    var ecn = quic11_ecn_new();
+    println(quic11_ecn_mark(&ecn));
+    quic11_ecn_on_send(&mut ecn, QUIC11_ECN_ECT0);
+    println(quic11_ecn_on_ack(&mut ecn, 0, 0, 1, 1));
+    println(ecn.state);
+
+    // 8. Android decisions.
+    let ime = and11_ime_plan(129, 4);
+    println(ime.password);
+    println(ime.suggestions);
+    println(ime.action_label);
+    let alarm = and11_alarm_decide(
+        34, false, AND11_ALARM_CAT_ALARM_CLOCK,
+        true, true);
+    println(alarm.action);
+    println(alarm.permission);
+    var device_abis: List<String> =
+        ["arm64-v8a", "armeabi-v7a"];
+    var bundle_abis: List<String> =
+        ["armeabi-v7a", "arm64-v8a"];
+    var densities: List<Int> = [160, 320, 480];
+    var languages: List<String> = ["en", "ar"];
+    let plan = and11_split_plan(
+        &device_abis, 420, &"ar-EG", &bundle_abis,
+        &densities, &languages, true);
+    println(plan.ok);
+    i = 0;
+    while i < plan.splits.len() {
+        println(plan.splits[i]);
+        i = i + 1;
+    }
+    return 0;
+}
