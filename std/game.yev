@@ -3476,3 +3476,897 @@ fn game_ecs_join<A, B>(a: &GameEcsStore<A>,
     }
     return out;
 }
+
+// ---- closure batch 11 (stage 4): binary replay format ----
+//
+// YEVREPLAY2 binary layout (all fixed fields little-endian):
+//   magic "YEVR" (4 bytes), version u8 = 2, flags u8
+//   (bit 0: seed present; other bits must be zero),
+//   frame_count u32, seed u32 (0 when flag clear), then
+//   run-length-encoded frames: each run is
+//   varint run_length (>= 1), varint buttons (u32),
+//   zigzag-varint axis_x_milli, zigzag-varint
+//   axis_y_milli; runs sum to exactly frame_count.
+//   Trailer: CRC-32 (IEEE) u32 of every preceding byte.
+// Axes are milli-units clamped to [-1000, 1000] on encode
+// (the text format's exactness, kept); decode refuses bad
+// magic/version/flags, truncation, trailing bytes, CRC
+// mismatch, zero-length runs, run sums != frame_count and
+// out-of-range axes, by name. Varints are unsigned LEB128,
+// at most 5 bytes (u32 range), non-canonical encodings
+// (leading zero groups) refused.
+
+fn game_crc32(data: &String) -> Int {
+    var crc = 4294967295;
+    var i = 0;
+    while i < data.len() {
+        crc = crc ^ data.byte_at(i);
+        var k = 0;
+        while k < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 3988292384;
+            } else {
+                crc = crc >> 1;
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return crc ^ 4294967295;
+}
+fn game_u32le(value: Int) -> String {
+    return byte_string(value & 255)
+        + byte_string((value >> 8) & 255)
+        + byte_string((value >> 16) & 255)
+        + byte_string((value >> 24) & 255);
+}
+fn game_read_u32le(data: &String, at: Int) -> Int {
+    return data.byte_at(at)
+        + data.byte_at(at + 1) * 256
+        + data.byte_at(at + 2) * 65536
+        + data.byte_at(at + 3) * 16777216;
+}
+fn game_varint_encode(value: Int) -> String {
+    var out = "";
+    var v = value & 4294967295;
+    var done = false;
+    while !done {
+        var byte = v & 127;
+        v = v >> 7;
+        if v != 0 {
+            byte = byte | 128;
+        } else {
+            done = true;
+        }
+        out = out + byte_string(byte);
+    }
+    return out;
+}
+struct GameVarint {
+    ok: Bool,
+    value: Int,
+    next: Int
+}
+fn game_varint_decode(data: &String, at: Int) -> GameVarint {
+    var value = 0;
+    var shift = 0;
+    var i = at;
+    var bytes = 0;
+    while i < data.len() && bytes < 5 {
+        let byte = data.byte_at(i);
+        value = value + (byte & 127) * (1 << shift);
+        bytes = bytes + 1;
+        i = i + 1;
+        if (byte & 128) == 0 {
+            if bytes > 1 && (byte & 127) == 0 {
+                // Non-canonical: a shorter encoding exists.
+                return GameVarint {
+                    ok: false, value: 0, next: at
+                };
+            }
+            return GameVarint {
+                ok: true, value: value, next: i
+            };
+        }
+        shift = shift + 7;
+    }
+    return GameVarint { ok: false, value: 0, next: at };
+}
+fn game_zigzag_encode(value: Int) -> Int {
+    if value >= 0 {
+        return value * 2;
+    }
+    return (0 - value) * 2 - 1;
+}
+fn game_zigzag_decode(value: Int) -> Int {
+    if value % 2 == 0 {
+        return value / 2;
+    }
+    return 0 - (value + 1) / 2;
+}
+fn game_axis_milli(axis: Float) -> Int {
+    var milli = toInt(axis * 1000.0
+        + if axis >= 0.0 { 0.5 } else { 0.0 - 0.5 });
+    if milli > 1000 {
+        milli = 1000;
+    }
+    if milli < 0 - 1000 {
+        milli = 0 - 1000;
+    }
+    return milli;
+}
+fn game_replay_encode_binary(frames: &List<GameInput>,
+                             seed: Int) -> String {
+    var out = "YEVR" + byte_string(2) + byte_string(1)
+        + game_u32le(frames.len())
+        + game_u32le(seed & 4294967295);
+    var i = 0;
+    while i < frames.len() {
+        let buttons = frames[i].buttons & 4294967295;
+        let axis_x = game_axis_milli(frames[i].axis_x);
+        let axis_y = game_axis_milli(frames[i].axis_y);
+        var run = 1;
+        while i + run < frames.len()
+                && (frames[i + run].buttons & 4294967295)
+                    == buttons
+                && game_axis_milli(frames[i + run].axis_x)
+                    == axis_x
+                && game_axis_milli(frames[i + run].axis_y)
+                    == axis_y {
+            run = run + 1;
+        }
+        out = out + game_varint_encode(run)
+            + game_varint_encode(buttons)
+            + game_varint_encode(
+                game_zigzag_encode(axis_x))
+            + game_varint_encode(
+                game_zigzag_encode(axis_y));
+        i = i + run;
+    }
+    return out + game_u32le(game_crc32(&out));
+}
+struct GameReplayBinary {
+    ok: Bool,
+    error: String,
+    seed: Int,
+    frames: List<GameInput>
+}
+fn game_replay_binary_error(message: &String)
+        -> GameReplayBinary {
+    return GameReplayBinary {
+        ok: false,
+        error: message.slice(0, message.len()),
+        seed: 0, frames: []
+    };
+}
+fn game_copy_replay_binary(r: &GameReplayBinary)
+        -> GameReplayBinary {
+    var frames: List<GameInput> = [];
+    var i = 0;
+    while i < r.frames.len() {
+        frames.push(GameInput {
+            buttons: r.frames[i].buttons,
+            axis_x: r.frames[i].axis_x,
+            axis_y: r.frames[i].axis_y
+        });
+        i = i + 1;
+    }
+    return GameReplayBinary {
+        ok: r.ok, error: r.error.slice(0, r.error.len()),
+        seed: r.seed, frames: frames
+    };
+}
+fn game_replay_decode_binary(data: &String)
+        -> GameReplayBinary {
+    if data.len() < 18 {
+        return game_replay_binary_error(
+            &"truncated YEVREPLAY2 log");
+    }
+    if data.slice(0, 4) != "YEVR" {
+        return game_replay_binary_error(
+            &"not a YEVREPLAY2 log");
+    }
+    if data.byte_at(4) != 2 {
+        return game_replay_binary_error(
+            &"unsupported YEVREPLAY2 version");
+    }
+    let flags = data.byte_at(5);
+    if (flags & 254) != 0 {
+        return game_replay_binary_error(
+            &"unknown YEVREPLAY2 flags");
+    }
+    let frame_count = game_read_u32le(data, 6);
+    let seed = if (flags & 1) != 0 {
+        game_read_u32le(data, 10)
+    } else {
+        0
+    };
+    let body_end = data.len() - 4;
+    let stored_crc = game_read_u32le(data, body_end);
+    if game_crc32(&data.slice(0, body_end)) != stored_crc {
+        return game_replay_binary_error(
+            &"YEVREPLAY2 checksum mismatch");
+    }
+    var out = GameReplayBinary {
+        ok: false, error: "", seed: seed, frames: []
+    };
+    var pos = 14;
+    var total = 0;
+    while total < frame_count {
+        let run = game_varint_decode(data, pos);
+        if !run.ok || run.next > body_end {
+            return game_replay_binary_error(
+                &"truncated YEVREPLAY2 run");
+        }
+        pos = run.next;
+        if run.value == 0 {
+            return game_replay_binary_error(
+                &"zero-length run in YEVREPLAY2 log");
+        }
+        let buttons = game_varint_decode(data, pos);
+        if !buttons.ok || buttons.next > body_end {
+            return game_replay_binary_error(
+                &"truncated YEVREPLAY2 run");
+        }
+        pos = buttons.next;
+        let axis_x = game_varint_decode(data, pos);
+        if !axis_x.ok || axis_x.next > body_end {
+            return game_replay_binary_error(
+                &"truncated YEVREPLAY2 run");
+        }
+        pos = axis_x.next;
+        let axis_y = game_varint_decode(data, pos);
+        if !axis_y.ok || axis_y.next > body_end {
+            return game_replay_binary_error(
+                &"truncated YEVREPLAY2 run");
+        }
+        pos = axis_y.next;
+        let milli_x = game_zigzag_decode(axis_x.value);
+        let milli_y = game_zigzag_decode(axis_y.value);
+        if milli_x < 0 - 1000 || milli_x > 1000
+                || milli_y < 0 - 1000 || milli_y > 1000 {
+            return game_replay_binary_error(
+                &"axis out of range in YEVREPLAY2 log");
+        }
+        if total + run.value > frame_count {
+            return game_replay_binary_error(
+                &"YEVREPLAY2 runs exceed frame count");
+        }
+        var k = 0;
+        while k < run.value {
+            out.frames.push(GameInput {
+                buttons: buttons.value,
+                axis_x: toFloat(milli_x) / 1000.0,
+                axis_y: toFloat(milli_y) / 1000.0
+            });
+            k = k + 1;
+        }
+        total = total + run.value;
+    }
+    if pos != body_end {
+        return game_replay_binary_error(
+            &"trailing bytes in YEVREPLAY2 log");
+    }
+    out.ok = true;
+    return game_copy_replay_binary(&out);
+}
+
+// ---- closure batch 11 (stage 4): networking decision
+// layer ----
+//
+// Deterministic lockstep with input delay, prediction and
+// rollback -- the decision/state logic only, in the same
+// sense as the device decision layers: sockets, NAT and
+// transport are the application's (std/net, std/quic);
+// this layer decides which inputs simulate which frame,
+// when to stall, when to roll back, and whether peers
+// have desynced. Both peers simulate the same frames from
+// the same inputs, so a state checksum per frame detects
+// divergence.
+//
+// Packet wire format (little-endian fixed fields):
+//   magic "YEVN", version u8 = 1, kind u8 (1 = inputs,
+//   2 = hello, 3 = bye), sender u16, seq u32, ack u32
+//   (highest peer seq received, 0 = none), ack_bits u32
+//   (bit i: seq ack-1-i also received), frame u32 (frame
+//   of the first carried input), count u8 (<= 16),
+//   checksum_frame u32, state_checksum u32, then count
+//   inputs (varint buttons, zigzag-varint axis milli x2),
+//   then CRC-32 u32 of all preceding bytes. Input packets
+//   carry up to 16 recent local inputs (redundancy against
+//   loss); receivers deduplicate by frame.
+
+const GAME_NET_INPUT: Int = 1;
+const GAME_NET_HELLO: Int = 2;
+const GAME_NET_BYE: Int = 3;
+struct GameNetPacket {
+    kind: Int,
+    sender: Int,
+    seq: Int,
+    ack: Int,
+    ack_bits: Int,
+    frame: Int,
+    inputs: List<GameInput>,
+    checksum_frame: Int,
+    state_checksum: Int
+}
+fn game_copy_net_packet(p: &GameNetPacket)
+        -> GameNetPacket {
+    var inputs: List<GameInput> = [];
+    var i = 0;
+    while i < p.inputs.len() {
+        inputs.push(GameInput {
+            buttons: p.inputs[i].buttons,
+            axis_x: p.inputs[i].axis_x,
+            axis_y: p.inputs[i].axis_y
+        });
+        i = i + 1;
+    }
+    return GameNetPacket {
+        kind: p.kind, sender: p.sender, seq: p.seq,
+        ack: p.ack, ack_bits: p.ack_bits, frame: p.frame,
+        inputs: inputs,
+        checksum_frame: p.checksum_frame,
+        state_checksum: p.state_checksum
+    };
+}
+fn game_net_packet_encode(packet: &GameNetPacket) -> String {
+    var count = packet.inputs.len();
+    if count > 16 {
+        count = 16;
+    }
+    var out = "YEVN" + byte_string(1)
+        + byte_string(packet.kind & 255)
+        + byte_string(packet.sender & 255)
+        + byte_string((packet.sender >> 8) & 255)
+        + game_u32le(packet.seq & 4294967295)
+        + game_u32le(packet.ack & 4294967295)
+        + game_u32le(packet.ack_bits & 4294967295)
+        + game_u32le(packet.frame & 4294967295)
+        + byte_string(count)
+        + game_u32le(packet.checksum_frame & 4294967295)
+        + game_u32le(packet.state_checksum & 4294967295);
+    var i = 0;
+    while i < count {
+        out = out + game_varint_encode(
+                packet.inputs[i].buttons & 4294967295)
+            + game_varint_encode(game_zigzag_encode(
+                game_axis_milli(packet.inputs[i].axis_x)))
+            + game_varint_encode(game_zigzag_encode(
+                game_axis_milli(packet.inputs[i].axis_y)));
+        i = i + 1;
+    }
+    return out + game_u32le(game_crc32(&out));
+}
+struct GameNetDecoded {
+    ok: Bool,
+    error: String,
+    packet: GameNetPacket
+}
+fn game_copy_net_decoded(d: &GameNetDecoded)
+        -> GameNetDecoded {
+    return GameNetDecoded {
+        ok: d.ok, error: d.error.slice(0, d.error.len()),
+        packet: game_copy_net_packet(&d.packet)
+    };
+}
+fn game_net_packet_decode(data: &String) -> GameNetDecoded {
+    var out = GameNetDecoded {
+        ok: false, error: "",
+        packet: GameNetPacket {
+            kind: 0, sender: 0, seq: 0, ack: 0,
+            ack_bits: 0, frame: 0, inputs: [],
+            checksum_frame: 0, state_checksum: 0
+        }
+    };
+    if data.len() < 37 {
+        out.error = "truncated game net packet";
+        return game_copy_net_decoded(&out);
+    }
+    if data.slice(0, 4) != "YEVN" {
+        out.error = "not a game net packet";
+        return game_copy_net_decoded(&out);
+    }
+    if data.byte_at(4) != 1 {
+        out.error = "unsupported game net packet version";
+        return game_copy_net_decoded(&out);
+    }
+    let body_end = data.len() - 4;
+    if game_crc32(&data.slice(0, body_end))
+            != game_read_u32le(data, body_end) {
+        out.error = "game net packet checksum mismatch";
+        return game_copy_net_decoded(&out);
+    }
+    out.packet.kind = data.byte_at(5);
+    if out.packet.kind != GAME_NET_INPUT
+            && out.packet.kind != GAME_NET_HELLO
+            && out.packet.kind != GAME_NET_BYE {
+        out.error = "unknown game net packet kind";
+        return game_copy_net_decoded(&out);
+    }
+    out.packet.sender = data.byte_at(6)
+        + data.byte_at(7) * 256;
+    out.packet.seq = game_read_u32le(data, 8);
+    out.packet.ack = game_read_u32le(data, 12);
+    out.packet.ack_bits = game_read_u32le(data, 16);
+    out.packet.frame = game_read_u32le(data, 20);
+    let count = data.byte_at(24);
+    if count > 16 {
+        out.error = "game net packet carries too many inputs";
+        return game_copy_net_decoded(&out);
+    }
+    out.packet.checksum_frame = game_read_u32le(data, 25);
+    out.packet.state_checksum = game_read_u32le(data, 29);
+    var pos = 33;
+    var i = 0;
+    while i < count {
+        let buttons = game_varint_decode(data, pos);
+        if !buttons.ok || buttons.next > body_end {
+            out.error = "truncated game net input";
+            return game_copy_net_decoded(&out);
+        }
+        pos = buttons.next;
+        let axis_x = game_varint_decode(data, pos);
+        if !axis_x.ok || axis_x.next > body_end {
+            out.error = "truncated game net input";
+            return game_copy_net_decoded(&out);
+        }
+        pos = axis_x.next;
+        let axis_y = game_varint_decode(data, pos);
+        if !axis_y.ok || axis_y.next > body_end {
+            out.error = "truncated game net input";
+            return game_copy_net_decoded(&out);
+        }
+        pos = axis_y.next;
+        let milli_x = game_zigzag_decode(axis_x.value);
+        let milli_y = game_zigzag_decode(axis_y.value);
+        if milli_x < 0 - 1000 || milli_x > 1000
+                || milli_y < 0 - 1000 || milli_y > 1000 {
+            out.error = "axis out of range in game net input";
+            return game_copy_net_decoded(&out);
+        }
+        out.packet.inputs.push(GameInput {
+            buttons: buttons.value,
+            axis_x: toFloat(milli_x) / 1000.0,
+            axis_y: toFloat(milli_y) / 1000.0
+        });
+        i = i + 1;
+    }
+    if pos != body_end {
+        out.error = "trailing bytes in game net packet";
+        return game_copy_net_decoded(&out);
+    }
+    out.ok = true;
+    return GameNetDecoded {
+        ok: true, error: "",
+        packet: game_copy_net_packet(&out.packet)
+    };
+}
+
+struct GameNetSession {
+    local_id: Int,
+    remote_id: Int,
+    input_delay: Int,
+    rollback_window: Int,
+    // Next frame to simulate, and the highest frame whose
+    // remote input is confirmed (contiguous from frame 0;
+    // -1 = none).
+    next_frame: Int,
+    confirmed_frame: Int,
+    local_inputs: List<GameInput>,
+    local_known: List<Bool>,
+    remote_inputs: List<GameInput>,
+    remote_known: List<Bool>,
+    // Remote input actually used per simulated frame, and
+    // whether it was a prediction.
+    remote_used: List<GameInput>,
+    remote_predicted: List<Bool>,
+    next_seq: Int,
+    local_tick: Int,
+    highest_remote_seq: Int,
+    remote_seq_bits: Int,
+    peer_left: Bool,
+    desynced: Bool
+}
+fn game_net_session_new(local_id: Int, remote_id: Int,
+                        input_delay: Int,
+                        rollback_window: Int)
+        -> GameNetSession {
+    var session = GameNetSession {
+        local_id: local_id, remote_id: remote_id,
+        input_delay: if input_delay < 0 { 0 } else {
+            input_delay
+        },
+        rollback_window: if rollback_window < 0 { 0 } else {
+            rollback_window
+        },
+        next_frame: 0, confirmed_frame: 0 - 1,
+        local_inputs: [], local_known: [],
+        remote_inputs: [], remote_known: [],
+        remote_used: [], remote_predicted: [],
+        next_seq: 1, local_tick: 0,
+        highest_remote_seq: 0,
+        remote_seq_bits: 0,
+        peer_left: false, desynced: false
+    };
+    // Frames before the input delay are neutral by
+    // protocol agreement on both peers.
+    var f = 0;
+    while f < session.input_delay {
+        session.local_inputs.push(game_input_new());
+        session.local_known.push(true);
+        session.remote_inputs.push(game_input_new());
+        session.remote_known.push(true);
+        f = f + 1;
+    }
+    session.confirmed_frame = session.input_delay - 1;
+    return session;
+}
+// which: 0 local, 1 remote, 2 remote_used/predicted.
+fn game_net_grow(session: &mut GameNetSession,
+                 which: Int, frame: Int) -> Unit {
+    if which == 0 {
+        while session.local_inputs.len() <= frame {
+            session.local_inputs.push(game_input_new());
+            session.local_known.push(false);
+        }
+    } else if which == 1 {
+        while session.remote_inputs.len() <= frame {
+            session.remote_inputs.push(game_input_new());
+            session.remote_known.push(false);
+        }
+    } else {
+        while session.remote_used.len() <= frame {
+            session.remote_used.push(game_input_new());
+            session.remote_predicted.push(false);
+        }
+    }
+}
+fn game_input_equal(a: &GameInput, b: &GameInput) -> Bool {
+    return a.buttons == b.buttons
+        && game_axis_milli(a.axis_x)
+            == game_axis_milli(b.axis_x)
+        && game_axis_milli(a.axis_y)
+            == game_axis_milli(b.axis_y);
+}
+// FNV-1a over one frame's two inputs (local first, so
+// the two peers' values differ by perspective; the
+// receiver compares against both orders). (A
+// real game checksums its simulated state; this input
+// checksum is the decision layer's own, and the packet
+// carries whichever u32 the game supplies through
+// game_net_local_input_checksummed.)
+fn game_net_frame_checksum(frame: Int,
+                           local: &GameInput,
+                           remote: &GameInput) -> Int {
+    var hash = 2166136261;
+    let values = [frame, local.buttons,
+        game_axis_milli(local.axis_x) + 1000,
+        game_axis_milli(local.axis_y) + 1000,
+        remote.buttons,
+        game_axis_milli(remote.axis_x) + 1000,
+        game_axis_milli(remote.axis_y) + 1000];
+    var i = 0;
+    while i < values.len() {
+        var v = values[i] & 4294967295;
+        var b = 0;
+        while b < 4 {
+            hash = hash ^ (v & 255);
+            hash = (hash * 16777619) & 4294967295;
+            v = v >> 8;
+            b = b + 1;
+        }
+        i = i + 1;
+    }
+    return hash;
+}
+fn game_net_confirmed_checksum(session: &GameNetSession)
+        -> Int {
+    if session.confirmed_frame < 0 {
+        return 0;
+    }
+    let frame = session.confirmed_frame;
+    if frame >= session.local_inputs.len()
+            || !session.local_known[frame] {
+        return 0;
+    }
+    return game_net_frame_checksum(frame,
+        &session.local_inputs[frame],
+        &session.remote_inputs[frame]);
+}
+// Record the local player's input for the current tick;
+// it takes effect input_delay frames ahead. Returns the
+// packet to send (carrying up to 16 recent local inputs
+// for loss redundancy, plus ack state and the confirmed
+// frame checksum).
+fn game_net_local_input(session: &mut GameNetSession,
+                        input: &GameInput)
+        -> GameNetPacket {
+    return game_net_local_input_checksummed(
+        session, input,
+        game_net_confirmed_checksum(session),
+        if session.confirmed_frame < 0 {
+            0
+        } else {
+            session.confirmed_frame
+        });
+}
+fn game_net_local_input_checksummed(
+        session: &mut GameNetSession,
+        input: &GameInput,
+        state_checksum: Int,
+        checksum_frame: Int) -> GameNetPacket {
+    let frame = session.local_tick + session.input_delay;
+    session.local_tick = session.local_tick + 1;
+    game_net_grow(session, 0, frame);
+    session.local_inputs[frame] = GameInput {
+        buttons: input.buttons, axis_x: input.axis_x,
+        axis_y: input.axis_y
+    };
+    session.local_known[frame] = true;
+    var first = frame - 15;
+    if first < 0 {
+        first = 0;
+    }
+    var inputs: List<GameInput> = [];
+    var f = first;
+    while f <= frame {
+        if f < session.local_inputs.len()
+                && session.local_known[f] {
+            inputs.push(GameInput {
+                buttons: session.local_inputs[f].buttons,
+                axis_x: session.local_inputs[f].axis_x,
+                axis_y: session.local_inputs[f].axis_y
+            });
+        } else {
+            inputs.push(game_input_new());
+        }
+        f = f + 1;
+    }
+    let packet = GameNetPacket {
+        kind: GAME_NET_INPUT, sender: session.local_id,
+        seq: session.next_seq,
+        ack: session.highest_remote_seq,
+        ack_bits: session.remote_seq_bits,
+        frame: first, inputs: inputs,
+        checksum_frame: checksum_frame,
+        state_checksum: state_checksum
+    };
+    session.next_seq = session.next_seq + 1;
+    return game_copy_net_packet(&packet);
+}
+struct GameNetEvent {
+    ok: Bool,
+    error: String,
+    // "none", "rollback", "desync", "peer_left", "hello"
+    action: String,
+    rollback_to: Int,
+    confirmed_frame: Int
+}
+fn game_copy_net_event(e: &GameNetEvent) -> GameNetEvent {
+    return GameNetEvent {
+        ok: e.ok, error: e.error.slice(0, e.error.len()),
+        action: e.action.slice(0, e.action.len()),
+        rollback_to: e.rollback_to,
+        confirmed_frame: e.confirmed_frame
+    };
+}
+fn game_net_receive(session: &mut GameNetSession,
+                    packet: &GameNetPacket) -> GameNetEvent {
+    var event = GameNetEvent {
+        ok: true, error: "", action: "none",
+        rollback_to: 0 - 1,
+        confirmed_frame: session.confirmed_frame
+    };
+    if packet.sender != session.remote_id {
+        event.ok = false;
+        event.error = "packet from unexpected peer";
+        return game_copy_net_event(&event);
+    }
+    if packet.kind == GAME_NET_HELLO {
+        event.action = "hello";
+        return game_copy_net_event(&event);
+    }
+    if packet.kind == GAME_NET_BYE {
+        session.peer_left = true;
+        event.action = "peer_left";
+        return game_copy_net_event(&event);
+    }
+    // Ack bookkeeping for our own outgoing ack fields.
+    if packet.seq > session.highest_remote_seq {
+        let shift = packet.seq
+            - session.highest_remote_seq;
+        if shift >= 32 {
+            session.remote_seq_bits = 0;
+        } else if session.highest_remote_seq > 0 {
+            session.remote_seq_bits =
+                ((session.remote_seq_bits << shift)
+                    | (1 << (shift - 1)))
+                & 4294967295;
+        }
+        session.highest_remote_seq = packet.seq;
+    } else if packet.seq > 0
+            && session.highest_remote_seq - packet.seq
+                < 32 {
+        session.remote_seq_bits = session.remote_seq_bits
+            | (1 << (session.highest_remote_seq
+                - packet.seq - 1));
+    }
+    var rollback_to = 0 - 1;
+    var i = 0;
+    while i < packet.inputs.len() {
+        let frame = packet.frame + i;
+        game_net_grow(session, 1, frame);
+        if !session.remote_known[frame] {
+            session.remote_inputs[frame] = GameInput {
+                buttons: packet.inputs[i].buttons,
+                axis_x: packet.inputs[i].axis_x,
+                axis_y: packet.inputs[i].axis_y
+            };
+            session.remote_known[frame] = true;
+            // A confirmed input that differs from the
+            // prediction used for an already-simulated
+            // frame forces a rollback to that frame.
+            if frame < session.next_frame
+                    && frame < session.remote_used.len()
+                    && session.remote_predicted[frame]
+                    && !game_input_equal(
+                        &session.remote_used[frame],
+                        &packet.inputs[i]) {
+                if rollback_to < 0 || frame < rollback_to {
+                    rollback_to = frame;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    while session.confirmed_frame + 1
+            < session.remote_known.len()
+            && session.remote_known[
+                session.confirmed_frame + 1] {
+        session.confirmed_frame =
+            session.confirmed_frame + 1;
+    }
+    event.confirmed_frame = session.confirmed_frame;
+    // Desync: the peer's checksum for a frame both sides
+    // have confirmed must match ours. (Checksum frame 0
+    // with checksum 0 is the "none yet" sentinel.)
+    if packet.state_checksum != 0
+            && packet.checksum_frame
+                <= session.confirmed_frame
+            && packet.checksum_frame
+                < session.local_inputs.len()
+            && session.local_known[packet.checksum_frame] {
+        let ours = game_net_frame_checksum(
+            packet.checksum_frame,
+            &session.local_inputs[packet.checksum_frame],
+            &session.remote_inputs[packet.checksum_frame]);
+        // The peer checksummed from its perspective
+        // (its local = our remote), so compare against
+        // the swapped computation too: either match is
+        // agreement, neither is desync.
+        let swapped = game_net_frame_checksum(
+            packet.checksum_frame,
+            &session.remote_inputs[packet.checksum_frame],
+            &session.local_inputs[packet.checksum_frame]);
+        if packet.state_checksum != ours
+                && packet.state_checksum != swapped {
+            session.desynced = true;
+            event.action = "desync";
+            return game_copy_net_event(&event);
+        }
+    }
+    if rollback_to >= 0 {
+        // Rewind simulation to the mispredicted frame;
+        // the caller re-simulates from there with
+        // game_net_advance (confirmed inputs now known).
+        session.next_frame = rollback_to;
+        event.action = "rollback";
+        event.rollback_to = rollback_to;
+    }
+    return game_copy_net_event(&event);
+}
+struct GameNetAdvance {
+    // "simulate", "stall" (prediction window exhausted),
+    // "peer_left", "desync"
+    action: String,
+    frame: Int,
+    local_input: GameInput,
+    remote_input: GameInput,
+    predicted: Bool
+}
+// Decide the next frame to simulate. Prediction repeats
+// the last confirmed remote input; when the unconfirmed
+// gap exceeds rollback_window the decision is to stall
+// (wait for the peer) rather than predict further.
+fn game_copy_net_advance(a: &GameNetAdvance)
+        -> GameNetAdvance {
+    return GameNetAdvance {
+        action: a.action.slice(0, a.action.len()),
+        frame: a.frame,
+        local_input: GameInput {
+            buttons: a.local_input.buttons,
+            axis_x: a.local_input.axis_x,
+            axis_y: a.local_input.axis_y
+        },
+        remote_input: GameInput {
+            buttons: a.remote_input.buttons,
+            axis_x: a.remote_input.axis_x,
+            axis_y: a.remote_input.axis_y
+        },
+        predicted: a.predicted
+    };
+}
+fn game_net_advance(session: &mut GameNetSession)
+        -> GameNetAdvance {
+    var out = GameNetAdvance {
+        action: "stall", frame: session.next_frame,
+        local_input: game_input_new(),
+        remote_input: game_input_new(),
+        predicted: false
+    };
+    if session.desynced {
+        out.action = "desync";
+        return game_copy_net_advance(&out);
+    }
+    if session.peer_left {
+        out.action = "peer_left";
+        return game_copy_net_advance(&out);
+    }
+    let frame = session.next_frame;
+    if frame >= session.local_inputs.len()
+            || !session.local_known[frame] {
+        // Local input for this frame not yet supplied
+        // (input delay not yet primed): stall.
+        return game_copy_net_advance(&out);
+    }
+    var remote = game_input_new();
+    var predicted = false;
+    if frame < session.remote_known.len()
+            && session.remote_known[frame] {
+        remote = GameInput {
+            buttons: session.remote_inputs[frame].buttons,
+            axis_x: session.remote_inputs[frame].axis_x,
+            axis_y: session.remote_inputs[frame].axis_y
+        };
+    } else {
+        if frame - session.confirmed_frame - 1
+                > session.rollback_window {
+            return game_copy_net_advance(&out);
+        }
+        predicted = true;
+        if session.confirmed_frame >= 0 {
+            let last = session.confirmed_frame;
+            remote = GameInput {
+                buttons:
+                    session.remote_inputs[last].buttons,
+                axis_x: session.remote_inputs[last].axis_x,
+                axis_y: session.remote_inputs[last].axis_y
+            };
+        }
+    }
+    game_net_grow(session, 2, frame);
+    session.remote_used[frame] = GameInput {
+        buttons: remote.buttons, axis_x: remote.axis_x,
+        axis_y: remote.axis_y
+    };
+    session.remote_predicted[frame] = predicted;
+    out.action = "simulate";
+    out.local_input = GameInput {
+        buttons: session.local_inputs[frame].buttons,
+        axis_x: session.local_inputs[frame].axis_x,
+        axis_y: session.local_inputs[frame].axis_y
+    };
+    out.remote_input = remote;
+    out.predicted = predicted;
+    session.next_frame = frame + 1;
+    return game_copy_net_advance(&out);
+}
+// Peer liveness decision: true when no packet has been
+// seen for timeout_ms (the caller then sends bye / ends
+// the match). Pure decision, clock supplied by caller.
+fn game_net_peer_timed_out(last_seen_ms: Int, now_ms: Int,
+                           timeout_ms: Int) -> Bool {
+    return timeout_ms > 0
+        && now_ms - last_seen_ms > timeout_ms;
+}
