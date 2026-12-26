@@ -469,13 +469,23 @@ def encode_lossless(planes, precision, predictor, point_transform=0,
                           ra + ((rb - rc) >> 1),
                           rb + ((ra - rc) >> 1),
                           (ra + rb) >> 1][predictor]
-                diff = sample - px
-                category = 0
-                while not (-(2 ** category - 1) <= diff <= 2 ** category - 1):
-                    category += 1
+                # Annex H: differences are modulo 2^precision;
+                # SSSS=16 is the single value 32768 with no
+                # additional bits (Table H.2).
+                modulus = 1 << (precision - point_transform)
+                diff = (sample - px) % modulus
+                if diff >= modulus >> 1:
+                    diff -= modulus
+                if diff == -32768:
+                    category = 16
+                else:
+                    category = 0
+                    while not (-(2 ** category - 1) <= diff
+                               <= 2 ** category - 1):
+                        category += 1
                 code, length = codes[category]
                 put(code, length)
-                if category:
+                if category and category < 16:
                     value = diff if diff >= 0 else diff + (1 << category) - 1
                     put(value, category)
             first_unit = False
