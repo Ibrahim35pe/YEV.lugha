@@ -1,0 +1,176 @@
+// Outside-developer example for closure batch 11
+// track B: refined SIFT matching, FLAC LPC + Ogg-FLAC,
+// tensor-autograd MLP training -- public API only.
+// Run: ./target/release/yevc build examples/closure11_vam.yev
+//        -o /tmp/closure11_vam && /tmp/closure11_vam
+import "../std/vision.yev";
+import "../std/audio.yev";
+import "../std/ml.yev";
+
+fn scene(ox: Int, oy: Int) -> VisionImage {
+    var img = vision_new(96, 96, 30);
+    var blobs: List<List<Int>> = [
+        [20, 22, 6, 220], [58, 18, 4, 180],
+        [36, 55, 8, 240], [72, 62, 5, 200],
+        [18, 78, 4, 160]];
+    var b = 0;
+    while b < blobs.len() {
+        let cx = ox + blobs[b][0];
+        let cy = oy + blobs[b][1];
+        let r = blobs[b][2];
+        var y = cy - r - 2;
+        while y <= cy + r + 2 {
+            var x = cx - r - 2;
+            while x <= cx + r + 2 {
+                if (x - cx) * (x - cx)
+                    + (y - cy) * (y - cy) <= r * r
+                    && x >= 0 && y >= 0 && x < 96 && y < 96 {
+                    img.pixels[y * 96 + x] = blobs[b][3];
+                }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        b = b + 1;
+    }
+    return img;
+}
+
+fn main() -> Int {
+    // Vision: refined (sub-pixel) SIFT with initial
+    // doubling, same scene shifted by (7, -5).
+    let a = scene(0, 0);
+    let b = scene(7, 0 - 5);
+    let ka = vision_sift_keypoints_refined(&a, 100, true);
+    let kb = vision_sift_keypoints_refined(&b, 100, true);
+    let matches = vision_match_keypoints_f(
+        &ka, &kb, 750, true);
+    print("vision: refined matches = ");
+    println(matches.len());
+    if matches.len() > 0 {
+        print("vision: first match shift milli = ");
+        print(kb[matches[0].train].x_milli
+            - ka[matches[0].query].x_milli);
+        print(", ");
+        println(kb[matches[0].train].y_milli
+            - ka[matches[0].query].y_milli);
+    }
+    let tmpl = vision_crop(&a, 30, 40, 16, 12);
+    let scales: List<Int> = [750, 1000, 1250];
+    let found = vision_template_match_fft_multiscale(
+        &a, &tmpl, &scales);
+    print("vision: multiscale fft at milli = ");
+    print(found.x_milli);
+    print(", ");
+    print(found.y_milli);
+    print(" scale ");
+    println(found.scale_milli);
+
+    // Audio: LPC FLAC (smaller than fixed-only here),
+    // verified decode, and an Ogg-FLAC round-trip.
+    var stereo = audio_buffer_new(44100, 2);
+    var i = 0;
+    while i < 22050 {
+        let left = toInt(11000.0 * audio_sin(
+            6.283185307179586 * 330.0 * toFloat(i) / 44100.0));
+        stereo.samples.push(left);
+        stereo.samples.push(left * 9 / 10);
+        i = i + 1;
+    }
+    let flac = audio_flac_encode_lpc(&stereo);
+    let plain = audio_flac_encode(&stereo);
+    print("audio: flac lpc bytes = ");
+    print(flac.len());
+    print(" (fixed-only ");
+    print(plain.len());
+    println(")");
+    print("audio: streaminfo md5 = ");
+    println(audio_bytes_hex(
+        &audio_flac_streaminfo_md5(&flac)));
+    let ogg = audio_flac_encode_ogg(&stereo);
+    match audio_flac_decode_ogg(&ogg) {
+        Some(back) => {
+            var diff = 0;
+            i = 0;
+            while i < stereo.samples.len() {
+                if back.samples[i] != stereo.samples[i] {
+                    diff = diff + 1;
+                }
+                i = i + 1;
+            }
+            print("audio: ogg roundtrip diff = ");
+            println(diff);
+        },
+        None => { println("audio: ogg decode failed"); }
+    };
+
+    // ML: train a 2-8-1 tanh MLP through the tensor
+    // tape (matmul + broadcast bias + tanh + MSE).
+    var xs: List<Float> = [];
+    var ys: List<Float> = [];
+    i = 0;
+    while i < 16 {
+        let x1 = toFloat(i % 4) / 1.5 - 1.0;
+        let x2 = toFloat(i / 4) / 1.5 - 1.0;
+        xs.push(x1);
+        xs.push(x2);
+        ys.push(ml_sin(x1) + 0.5 * x2 * x2);
+        i = i + 1;
+    }
+    var w1: List<Float> = [];
+    i = 0;
+    while i < 16 {
+        w1.push(toFloat((i * 37) % 11 - 5) / 8.0);
+        i = i + 1;
+    }
+    var b1: List<Float> = [0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0];
+    var w2: List<Float> = [];
+    i = 0;
+    while i < 8 {
+        w2.push(toFloat((i * 53) % 9 - 4) / 8.0);
+        i = i + 1;
+    }
+    var b2: List<Float> = [0.0];
+    var loss = 0.0;
+    var epoch = 0;
+    while epoch < 3000 {
+        var tape = ml_tt_new();
+        let xv = ml_tt_const(&mut tape, &[16, 2], &xs);
+        let w1v = ml_tt_var(&mut tape, &[2, 8], &w1);
+        let b1v = ml_tt_var(&mut tape, &[8], &b1);
+        let w2v = ml_tt_var(&mut tape, &[8, 1], &w2);
+        let b2v = ml_tt_var(&mut tape, &[1], &b2);
+        let hidden = ml_tt_tanh(&mut tape, ml_tt_add(
+            &mut tape, ml_tt_matmul(&mut tape, xv, w1v),
+            b1v));
+        let pred = ml_tt_add(&mut tape,
+            ml_tt_matmul(&mut tape, hidden, w2v), b2v);
+        let mse = ml_tt_mse(&mut tape, pred, &ys);
+        let done = ml_tt_backward(&mut tape, mse);
+        loss = ml_tt_data(&tape, mse)[0];
+        let gw1 = ml_tt_grad(&tape, w1v);
+        i = 0;
+        while i < w1.len() {
+            w1[i] = w1[i] - 0.08 * gw1[i];
+            i = i + 1;
+        }
+        let gb1 = ml_tt_grad(&tape, b1v);
+        i = 0;
+        while i < b1.len() {
+            b1[i] = b1[i] - 0.08 * gb1[i];
+            i = i + 1;
+        }
+        let gw2 = ml_tt_grad(&tape, w2v);
+        i = 0;
+        while i < w2.len() {
+            w2[i] = w2[i] - 0.08 * gw2[i];
+            i = i + 1;
+        }
+        b2[0] = b2[0] - 0.08 * ml_tt_grad(&tape, b2v)[0];
+        epoch = epoch + 1;
+    }
+    print("ml: mlp loss = ");
+    println(loss);
+    return 0;
+}
