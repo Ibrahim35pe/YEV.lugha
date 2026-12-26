@@ -255,6 +255,9 @@ pub struct FnDecl {
     /// `Task<ret>`; `await` inside the body joins a task. See
     /// docs/GRAMMAR.ebnf for the exact (thread-backed) semantics.
     pub is_async: bool,
+    /// Written as `fn f(...) async -> T` (formatter only;
+    /// `is_async` carries the semantics either way).
+    pub async_postfix: bool,
     pub span: Span,
     pub type_params: Vec<(String, Option<String>)>,
     pub params: Vec<(String, TypeExpr, Span)>,
@@ -366,6 +369,8 @@ pub struct TraitDecl {
 pub struct TraitMethod {
     pub name: String,
     pub is_async: bool,
+    /// Written as `fn f(...) async -> T;` (formatter only).
+    pub async_postfix: bool,
     pub span: Span,
     pub params: Vec<(String, TypeExpr, Span)>,
     pub ret: TypeExpr,
@@ -894,6 +899,9 @@ pub enum ExprKind {
     /// runs (LIFO) at every exit of the enclosing block scope.
     /// Statement-only; the checker rejects it in value position.
     Defer(Block),
+    /// `defer expr;` as written; formatter only (a normal
+    /// parse wraps it in a one-statement block).
+    DeferExpr(Box<Expr>),
     /// `select { v = ch.recv() => { ... } timeout(ms) => { ... }
     /// default => { ... } }` as a statement. Statement-only.
     Select(Vec<SelectArm>),
