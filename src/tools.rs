@@ -417,19 +417,33 @@ pub struct Manifest {
     /// optional dependencies it names.
     pub features: Vec<(String, Vec<String>)>,
     /// `[target.<name>.dependencies]` (closure10 stage 9):
-    /// (target, name, requirement). A target dependency joins
-    /// resolution only when the target matches the build host
-    /// (same names as `cfg(...)`: linux, macos, windows,
-    /// android, ios, unix, debug, release).
-    pub target_dependencies: Vec<(String, String, String)>,
-    /// Per-dependency feature requests from inline tables:
-    /// (name, requested features, default-features allowed).
-    /// Feature unification across dependents happens in
-    /// `resolve_graph`.
-    pub dep_features: Vec<(String, Vec<String>, bool)>,
+    /// (target, name, requirement, optional). A target
+    /// dependency joins resolution only when the target
+    /// matches the build host (same names as `cfg(...)`:
+    /// linux, macos, windows, android, ios, unix, debug,
+    /// release), or when the target is a `cfg(...)` expression
+    /// (closure12 stage 9: `[target.'cfg(unix)'.dependencies]`,
+    /// with `all`/`any`/`not` and `target_os`/`target_family`/
+    /// `target_arch`/`target_pointer_width`/`target_endian`
+    /// predicates). An `optional = true` target dependency
+    /// additionally needs an enabled feature naming it.
+    pub target_dependencies: Vec<(String, String, String, bool)>,
+    /// Per-dependency feature requests from dependency
+    /// declarations: (name, requested features,
+    /// default-features allowed, target when declared under
+    /// `[target.<name>.dependencies]`). Every declaration of a
+    /// dependency records one entry, so feature unification
+    /// can union them (a plain declaration allows the default
+    /// feature; a declaration under a non-matching target does
+    /// not participate). Feature unification across
+    /// dependents happens in `resolve_graph`.
+    pub dep_features: Vec<(String, Vec<String>, bool, Option<String>)>,
     /// Every dependency declared `optional = true`, whether or
     /// not the default feature set enabled it.
     pub optional_names: Vec<String>,
+    /// Optional dependencies the manifest's own `default`
+    /// feature enables (computed at parse time).
+    pub default_optionals: Vec<String>,
     /// Whether each field was actually declared (vs. defaulted).
     pub has_name: bool,
     pub has_version: bool,
@@ -441,14 +455,38 @@ impl Manifest {
         !self.workspace_members.is_empty()
     }
 
-    /// Feature request declared for dependency `name`:
-    /// (requested features, default-features allowed).
+    /// Feature request declared for dependency `name` on this
+    /// host: (requested features, default-features allowed),
+    /// unioned over every declaration of the dependency that
+    /// participates here (normal plus host-matching target
+    /// declarations; closure12 stage 9). The default feature
+    /// is allowed when any participating declaration allows it.
     pub fn dep_feature_request(&self, name: &str) -> (Vec<String>, bool) {
-        self.dep_features
-            .iter()
-            .find(|(n, _, _)| n == name)
-            .map(|(_, f, d)| (f.clone(), *d))
-            .unwrap_or_else(|| (Vec::new(), true))
+        let mut features: Vec<String> = Vec::new();
+        let mut allow_default = false;
+        let mut declared = false;
+        for (n, f, d, target) in &self.dep_features {
+            if n != name {
+                continue;
+            }
+            if let Some(target) = target {
+                if !host_target_matches(target) {
+                    continue;
+                }
+            }
+            declared = true;
+            for feature in f {
+                if !features.contains(feature) {
+                    features.push(feature.clone());
+                }
+            }
+            allow_default |= *d;
+        }
+        if declared {
+            (features, allow_default)
+        } else {
+            (Vec::new(), true)
+        }
     }
 
     pub fn path_dependency(&self, name: &str) -> Option<&str> {
@@ -460,8 +498,12 @@ impl Manifest {
 }
 
 /// Does a `[target.<name>.dependencies]` target match this
-/// build host? Same names as `cfg(...)` in source.
+/// build host? Same names as `cfg(...)` in source, or a
+/// `cfg(...)` expression (closure12 stage 9).
 pub fn host_target_matches(target: &str) -> bool {
+    if let Some(expr) = cfg_expression(target) {
+        return eval_cfg(expr).unwrap_or(false);
+    }
     match target {
         "linux" => cfg!(target_os = "linux"),
         "macos" => cfg!(target_os = "macos"),
@@ -479,17 +521,256 @@ pub const KNOWN_TARGETS: [&str; 8] = [
     "linux", "macos", "windows", "android", "ios", "unix", "debug", "release",
 ];
 
-/// Expand a feature request against a manifest: the set of
-/// optional dependency names it enables. `requested` features
-/// plus `default` (when allowed) expand recursively; a member
-/// is `dep:<name>`, an optional dependency name, or another
-/// feature name. An unknown requested feature or member is an
-/// error (a typo must not silently drop a dependency).
+/// The inside of a `cfg(...)` target, with any surrounding
+/// TOML quotes stripped: `'cfg(unix)'` and `cfg(unix)` both
+/// give `unix`. `None` for a plain target name.
+fn cfg_expression(target: &str) -> Option<&str> {
+    let target = target.trim();
+    let target = target
+        .strip_prefix('\'')
+        .and_then(|t| t.strip_suffix('\''))
+        .or_else(|| target.strip_prefix('"').and_then(|t| t.strip_suffix('"')))
+        .unwrap_or(target);
+    target
+        .strip_prefix("cfg(")
+        .and_then(|t| t.strip_suffix(')'))
+}
+
+/// Validate a `[target.<name>.dependencies]` target: a known
+/// plain name or a well-formed `cfg(...)` expression whose
+/// predicates are all known. Returns the normalized target
+/// to store (quotes stripped from a `cfg(...)`).
+pub fn validate_target(target: &str) -> Result<String, String> {
+    if let Some(expr) = cfg_expression(target) {
+        eval_cfg(expr).map_err(|e| format!("invalid target `cfg({expr})`: {e}"))?;
+        return Ok(format!("cfg({expr})"));
+    }
+    if KNOWN_TARGETS.contains(&target) {
+        return Ok(target.to_string());
+    }
+    Err(format!(
+        "unknown target `{target}` in [target.{target}.dependencies] (known: {}, or a cfg(...) expression)",
+        KNOWN_TARGETS.join(", ")
+    ))
+}
+
+/// Evaluate a `cfg(...)` predicate against this build host,
+/// validating every predicate name/key/value so a typo is an
+/// error instead of a silently non-matching target.
+/// Grammar: `all(p, ...)`, `any(p, ...)`, `not(p)`, a bare
+/// name (`unix`, `windows`, `debug_assertions`, or a known
+/// plain target name), or `key = "value"` with key one of
+/// `target_os`, `target_family`, `target_arch`,
+/// `target_pointer_width`, `target_endian`.
+fn eval_cfg(expr: &str) -> Result<bool, String> {
+    struct CfgParser<'a> {
+        chars: Vec<char>,
+        pos: usize,
+        expr: &'a str,
+    }
+    impl CfgParser<'_> {
+        fn skip_ws(&mut self) {
+            while self.pos < self.chars.len() && self.chars[self.pos].is_whitespace() {
+                self.pos += 1;
+            }
+        }
+        fn peek(&mut self) -> Option<char> {
+            self.skip_ws();
+            self.chars.get(self.pos).copied()
+        }
+        fn ident(&mut self) -> Result<String, String> {
+            self.skip_ws();
+            let start = self.pos;
+            while self.pos < self.chars.len()
+                && (self.chars[self.pos].is_ascii_alphanumeric()
+                    || self.chars[self.pos] == '_'
+                    || self.chars[self.pos] == '-')
+            {
+                self.pos += 1;
+            }
+            if self.pos == start {
+                return Err(format!("expected a predicate in `cfg({})`", self.expr));
+            }
+            Ok(self.chars[start..self.pos].iter().collect())
+        }
+        fn expect(&mut self, c: char) -> Result<(), String> {
+            if self.peek() == Some(c) {
+                self.pos += 1;
+                Ok(())
+            } else {
+                Err(format!("expected `{c}` in `cfg({})`", self.expr))
+            }
+        }
+        fn predicate(&mut self) -> Result<bool, String> {
+            let name = self.ident()?;
+            match name.as_str() {
+                "all" | "any" => {
+                    self.expect('(')?;
+                    let mut values = Vec::new();
+                    loop {
+                        if self.peek() == Some(')') {
+                            self.pos += 1;
+                            break;
+                        }
+                        values.push(self.predicate()?);
+                        if self.peek() == Some(',') {
+                            self.pos += 1;
+                        } else {
+                            self.expect(')')?;
+                            break;
+                        }
+                    }
+                    if values.is_empty() {
+                        return Err(format!(
+                            "`{name}()` in `cfg({})` needs at least one predicate",
+                            self.expr
+                        ));
+                    }
+                    Ok(if name == "all" {
+                        values.iter().all(|v| *v)
+                    } else {
+                        values.iter().any(|v| *v)
+                    })
+                }
+                "not" => {
+                    self.expect('(')?;
+                    let value = self.predicate()?;
+                    self.expect(')')?;
+                    Ok(!value)
+                }
+                _ => {
+                    if self.peek() == Some('=') {
+                        self.pos += 1;
+                        self.skip_ws();
+                        let quote = self.peek().filter(|c| *c == '"' || *c == '\'');
+                        let Some(quote) = quote else {
+                            return Err(format!(
+                                "expected a quoted value for `{name}` in `cfg({})`",
+                                self.expr
+                            ));
+                        };
+                        self.pos += 1;
+                        let start = self.pos;
+                        while self.pos < self.chars.len() && self.chars[self.pos] != quote {
+                            self.pos += 1;
+                        }
+                        let value: String = self.chars[start..self.pos].iter().collect();
+                        self.expect(quote)?;
+                        cfg_key_matches(&name, &value)
+                    } else {
+                        cfg_name_matches(&name)
+                    }
+                }
+            }
+        }
+    }
+    let mut parser = CfgParser {
+        chars: expr.chars().collect(),
+        pos: 0,
+        expr,
+    };
+    let value = parser.predicate()?;
+    if parser.peek().is_some() {
+        return Err(format!("trailing characters in `cfg({expr})`"));
+    }
+    Ok(value)
+}
+
+fn cfg_name_matches(name: &str) -> Result<bool, String> {
+    match name {
+        "unix" => Ok(cfg!(unix)),
+        "windows" => Ok(cfg!(windows)),
+        "debug_assertions" | "debug" => Ok(cfg!(debug_assertions)),
+        "release" => Ok(!cfg!(debug_assertions)),
+        "linux" | "macos" | "android" | "ios" => Ok(host_target_matches(name)),
+        _ => Err(format!(
+            "unknown cfg predicate `{name}` (known: unix, windows, debug_assertions, {})",
+            KNOWN_TARGETS.join(", ")
+        )),
+    }
+}
+
+fn cfg_key_matches(key: &str, value: &str) -> Result<bool, String> {
+    match key {
+        "target_os" => {
+            if !["linux", "macos", "windows", "android", "ios"].contains(&value) {
+                return Err(format!(
+                    "unknown target_os value `{value}` (known: linux, macos, windows, android, ios)"
+                ));
+            }
+            Ok(host_target_matches(value))
+        }
+        "target_family" => match value {
+            "unix" => Ok(cfg!(unix)),
+            "windows" => Ok(cfg!(windows)),
+            _ => Err(format!(
+                "unknown target_family value `{value}` (known: unix, windows)"
+            )),
+        },
+        "target_arch" => {
+            const ARCHES: [&str; 10] = [
+                "x86_64", "x86", "aarch64", "arm", "wasm32", "wasm64", "riscv32",
+                "riscv64", "powerpc64", "s390x",
+            ];
+            if !ARCHES.contains(&value) {
+                return Err(format!(
+                    "unknown target_arch value `{value}` (known: {})",
+                    ARCHES.join(", ")
+                ));
+            }
+            Ok(std::env::consts::ARCH == value)
+        }
+        "target_pointer_width" => match value {
+            "32" => Ok(cfg!(target_pointer_width = "32")),
+            "64" => Ok(cfg!(target_pointer_width = "64")),
+            _ => Err(format!(
+                "unknown target_pointer_width value `{value}` (known: 32, 64)"
+            )),
+        },
+        "target_endian" => match value {
+            "little" => Ok(cfg!(target_endian = "little")),
+            "big" => Ok(cfg!(target_endian = "big")),
+            _ => Err(format!(
+                "unknown target_endian value `{value}` (known: little, big)"
+            )),
+        },
+        _ => Err(format!(
+            "unknown cfg key `{key}` (known: target_os, target_family, target_arch, target_pointer_width, target_endian)"
+        )),
+    }
+}
+
+/// What an enabled feature set turns on: optional
+/// dependencies of the package itself, plus features to
+/// request on its dependencies (`dep/feature` and weak
+/// `dep?/feature` members; closure12 stage 9). A weak
+/// request is recorded like a strong one: the resolver only
+/// applies it when that dependency actually participates in
+/// resolution (enabled by something else), which is exactly
+/// the weak semantics.
+#[derive(Clone, Default, PartialEq)]
+pub struct FeatureExpansion {
+    pub optionals: std::collections::HashSet<String>,
+    /// (dependency name, feature) requests, sorted, unique.
+    pub dep_features: Vec<(String, String)>,
+}
+
+/// Expand a feature request against a manifest. `requested`
+/// features plus `default` (when allowed) expand recursively;
+/// a member is `dep:<name>`, an optional dependency name,
+/// another feature name, `dep/feature` (enables the optional
+/// dependency `dep` and requests `feature` on it), or weak
+/// `dep?/feature` (requests `feature` only if `dep` is
+/// enabled by something else). An optional dependency also
+/// answers to an implicit feature of its own name, unless a
+/// feature uses `dep:<name>` for it (cargo's rule). An
+/// unknown requested feature or member is an error (a typo
+/// must not silently drop a dependency).
 pub fn expand_features(
     manifest: &Manifest,
     requested: &[String],
     allow_default: bool,
-) -> Result<std::collections::HashSet<String>, String> {
+) -> Result<FeatureExpansion, String> {
     let optional: std::collections::HashSet<&str> = manifest
         .optional_names
         .iter()
@@ -501,7 +782,34 @@ pub fn expand_features(
                 .map(|(n, _)| n.as_str()),
         )
         .collect();
-    let mut enabled: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Every dependency name a `dep/feature` member may name:
+    // normal, optional and target declarations.
+    let declared: std::collections::HashSet<&str> = manifest
+        .dependencies
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .chain(optional.iter().copied())
+        .chain(
+            manifest
+                .target_dependencies
+                .iter()
+                .map(|(_, n, _, _)| n.as_str()),
+        )
+        .collect();
+    // Implicit features: an optional dependency's own name,
+    // unless some feature enables it with `dep:<name>`.
+    let dep_syntax: std::collections::HashSet<&str> = manifest
+        .features
+        .iter()
+        .flat_map(|(_, members)| members.iter())
+        .filter_map(|member| member.strip_prefix("dep:"))
+        .collect();
+    let implicit = |name: &str| {
+        optional.contains(name)
+            && !dep_syntax.contains(name)
+            && !manifest.features.iter().any(|(n, _)| n == name)
+    };
+    let mut expansion = FeatureExpansion::default();
     let mut queue: Vec<String> = requested.to_vec();
     if allow_default
         && manifest.features.iter().any(|(n, _)| n == "default")
@@ -515,6 +823,10 @@ pub fn expand_features(
             continue;
         }
         let Some((_, members)) = manifest.features.iter().find(|(n, _)| n == &feature) else {
+            if implicit(&feature) {
+                expansion.optionals.insert(feature);
+                continue;
+            }
             return Err(format!(
                 "package `{}` has no feature `{feature}`",
                 manifest.name
@@ -523,15 +835,45 @@ pub fn expand_features(
         for member in members {
             if let Some(dep) = member.strip_prefix("dep:") {
                 if optional.contains(dep) {
-                    enabled.insert(dep.to_string());
+                    expansion.optionals.insert(dep.to_string());
                 } else {
                     return Err(format!(
                         "feature `{feature}` of package `{}` enables `dep:{dep}`, which is not an optional dependency",
                         manifest.name
                     ));
                 }
+            } else if let Some((dep_part, dep_feature)) = member.split_once('/') {
+                let (dep, weak) = match dep_part.strip_suffix('?') {
+                    Some(dep) => (dep, true),
+                    None => (dep_part, false),
+                };
+                if dep.is_empty() || dep_feature.is_empty() || dep_feature.contains('/') {
+                    return Err(format!(
+                        "feature `{feature}` of package `{}` names `{member}`, which is not a valid `dep/feature` member",
+                        manifest.name
+                    ));
+                }
+                if !declared.contains(dep) {
+                    return Err(format!(
+                        "feature `{feature}` of package `{}` names `{member}`, but `{dep}` is not a dependency of `{}`",
+                        manifest.name, manifest.name
+                    ));
+                }
+                if weak && !optional.contains(dep) {
+                    return Err(format!(
+                        "feature `{feature}` of package `{}` names weak `{member}`, but `{dep}` is not an optional dependency",
+                        manifest.name
+                    ));
+                }
+                if !weak && optional.contains(dep) {
+                    expansion.optionals.insert(dep.to_string());
+                }
+                let request = (dep.to_string(), dep_feature.to_string());
+                if !expansion.dep_features.contains(&request) {
+                    expansion.dep_features.push(request);
+                }
             } else if optional.contains(member.as_str()) {
-                enabled.insert(member.clone());
+                expansion.optionals.insert(member.clone());
             } else if manifest.features.iter().any(|(n, _)| n == member) {
                 queue.push(member.clone());
             } else {
@@ -542,7 +884,8 @@ pub fn expand_features(
             }
         }
     }
-    Ok(enabled)
+    expansion.dep_features.sort();
+    Ok(expansion)
 }
 
 /// The dependencies of `manifest` that participate in
@@ -569,8 +912,20 @@ pub fn effective_dependencies(
             }
         }
     }
-    for (target, name, req) in &manifest.target_dependencies {
-        if host_target_matches(target) {
+    for (target, name, req, optional) in &manifest.target_dependencies {
+        if !host_target_matches(target) {
+            continue;
+        }
+        // An optional target dependency participates only
+        // when an enabled feature names it (closure12
+        // stage 9): with a unified enabled set that set
+        // decides; without one (the manifest's own default
+        // set) the parse-time default expansion decides.
+        let participates = match enabled_optionals {
+            Some(enabled) => !manifest.optional_names.contains(name) || enabled.contains(name),
+            None => !optional || manifest.default_optionals.contains(name),
+        };
+        if participates {
             deps.push((name.clone(), req.clone()));
         }
     }
@@ -718,6 +1073,7 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
         target_dependencies: Vec::new(),
         dep_features: Vec::new(),
         optional_names: Vec::new(),
+        default_optionals: Vec::new(),
         has_name: false,
         has_version: false,
         has_entry: false,
@@ -752,7 +1108,11 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
         if line.is_empty() {
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') && !line.contains('=') {
+        // A section header; it may contain `=` inside a
+        // quoted cfg(...) target (closure12 stage 9), so the
+        // brackets alone decide. A `key = [...]` assignment
+        // never starts with `[`.
+        if line.starts_with('[') && line.ends_with(']') {
             section = line[1..line.len() - 1].trim().to_string();
             continue;
         }
@@ -788,17 +1148,27 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
     // own `default` feature is known; dependents can enable
     // more during graph resolution (feature unification),
     // which reads `optional_dependencies` + `optional_names`.
-    if !m.optional_dependencies.is_empty() {
-        m.optional_names = m
-            .optional_dependencies
-            .iter()
-            .map(|(n, _)| n.clone())
-            .collect();
-        let enabled = expand_features(&m, &[], true).map_err(|e| format!("yev.toml: {e}"))?;
+    // Optional target dependencies count too (closure12
+    // stage 9).
+    let mut optional_names: Vec<String> = m
+        .optional_dependencies
+        .iter()
+        .map(|(n, _)| n.clone())
+        .collect();
+    for (_, name, _, optional) in &m.target_dependencies {
+        if *optional && !optional_names.contains(name) {
+            optional_names.push(name.clone());
+        }
+    }
+    if !optional_names.is_empty() || !m.features.is_empty() {
+        m.optional_names = optional_names;
+        let expansion = expand_features(&m, &[], true).map_err(|e| format!("yev.toml: {e}"))?;
+        m.default_optionals = expansion.optionals.iter().cloned().collect();
+        m.default_optionals.sort();
         m.optional_dependencies.clear();
         let mut kept = Vec::new();
         for dep in m.dependencies.drain(..) {
-            if m.optional_names.contains(&dep.0) && !enabled.contains(&dep.0) {
+            if m.optional_names.contains(&dep.0) && !expansion.optionals.contains(&dep.0) {
                 m.optional_dependencies.push(dep);
             } else {
                 kept.push(dep);
@@ -826,22 +1196,25 @@ fn apply_manifest_value(
     let target_section: Option<String> = section
         .strip_prefix("target.")
         .and_then(|rest| rest.strip_suffix(".dependencies"))
-        .map(|t| t.to_string());
+        .map(|t| t.trim().to_string());
     if section == "dependencies"
         || section == "dev-dependencies"
         || section == "workspace.dependencies"
         || target_section.is_some()
     {
-        if let Some(target) = &target_section {
-            if !KNOWN_TARGETS.contains(&target.as_str()) {
-                return Err(format!(
-                    "yev.toml:{lineno}: unknown target `{target}` in [target.{target}.dependencies] (known: {})",
-                    KNOWN_TARGETS.join(", ")
-                ));
+        // Normalize/validate the target once (plain name or
+        // cfg(...) expression, closure12 stage 9); the stored
+        // form has TOML quotes stripped.
+        let target_section: Option<String> = match &target_section {
+            Some(target) => {
+                Some(validate_target(target).map_err(|e| format!("yev.toml:{lineno}: {e}"))?)
             }
+            None => None,
+        };
+        if let Some(target) = &target_section {
             if m.target_dependencies
                 .iter()
-                .any(|(t, n, _)| t == target && n == key)
+                .any(|(t, n, _, _)| t == target && n == key)
             {
                 return Err(format!(
                     "yev.toml:{lineno}: duplicate dependency `{key}` for target `{target}`"
@@ -911,13 +1284,21 @@ fn apply_manifest_value(
                 ));
             }
             let req_text = req.unwrap_or_else(|| "*".to_string());
-            if !features.is_empty() || !default_features {
-                m.dep_features
-                    .push((key.to_string(), features, default_features));
+            // Every participating declaration records its
+            // feature request, so unification can union a
+            // plain declaration (default allowed) with a
+            // target declaration (closure12 stage 9).
+            if section == "dependencies" || target_section.is_some() {
+                m.dep_features.push((
+                    key.to_string(),
+                    features,
+                    default_features,
+                    target_section.clone(),
+                ));
             }
             if let Some(target) = &target_section {
                 m.target_dependencies
-                    .push((target.clone(), key.to_string(), req_text));
+                    .push((target.clone(), key.to_string(), req_text, optional));
                 if let Some(path) = path {
                     m.path_dependencies.push((key.to_string(), path));
                 }
@@ -949,9 +1330,13 @@ fn apply_manifest_value(
             }
         } else {
             let req_text = toml_string(value);
+            if section == "dependencies" || target_section.is_some() {
+                m.dep_features
+                    .push((key.to_string(), Vec::new(), true, target_section.clone()));
+            }
             if let Some(target) = &target_section {
                 m.target_dependencies
-                    .push((target.clone(), key.to_string(), req_text));
+                    .push((target.clone(), key.to_string(), req_text, false));
                 return Ok(());
             }
             match section {
@@ -6607,9 +6992,11 @@ struct Constraint {
 
 /// Semver compatibility class of a requirement, for multiple
 /// -version resolution: major when major > 0, (0, minor) when
-/// major is 0 (cargo's rule). `None` for `*`/dist-tags/legacy
+/// major is 0 and minor > 0, and (0, 0, patch) under 0.0.x,
+/// where every patch is its own incompatible class (cargo's
+/// rule; closure12 stage 9). `None` for `*`/dist-tags/legacy
 /// requirements, which join any class.
-fn requirement_compat_class(req: &str) -> Option<(u64, u64)> {
+fn requirement_compat_class(req: &str) -> Option<(u64, u64, u64)> {
     if requirement_dist_tag(req).is_some() {
         return None;
     }
@@ -6627,10 +7014,13 @@ fn requirement_compat_class(req: &str) -> Option<(u64, u64)> {
     let mut parts = num.split('.');
     let major: u64 = parts.next()?.parse().ok()?;
     let minor: u64 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    let patch: u64 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
     if major > 0 {
-        Some((major, 0))
+        Some((major, 0, 0))
+    } else if minor > 0 {
+        Some((0, minor, 0))
     } else {
-        Some((0, minor))
+        Some((0, 0, patch))
     }
 }
 
@@ -6679,17 +7069,22 @@ pub fn resolve_graph_with_root_features(
     // requested features. A feature no root declares is an
     // error; a root that does not declare a feature another
     // root declares simply does not enable it.
-    let mut root_enabled: Vec<Option<std::collections::HashSet<String>>> = Vec::new();
-    if root_features.is_empty() && allow_default {
-        root_enabled = roots.iter().map(|_| None).collect();
-    } else {
+    // Always expand the root feature set (even with no
+    // command-line features): the root's `default` feature
+    // may carry `dep/feature` requests that must reach the
+    // graph (closure12 stage 9).
+    let mut root_enabled: Vec<Option<FeatureExpansion>> = Vec::new();
+    {
         let mut any_declared = vec![false; root_features.len()];
         for (manifest, _) in roots {
             let declared: Vec<String> = root_features
                 .iter()
                 .enumerate()
                 .filter(|(i, feature)| {
-                    let has = manifest.features.iter().any(|(n, _)| n == *feature);
+                    // Declared, or an implicit feature naming an
+                    // optional dependency (closure12 stage 9).
+                    let has = manifest.features.iter().any(|(n, _)| n == *feature)
+                        || manifest.optional_names.iter().any(|n| n == *feature);
                     if has {
                         any_declared[*i] = true;
                     }
@@ -6722,7 +7117,7 @@ pub fn resolve_graph_with_root_features(
     // optional dependencies (from the previous round's feature
     // unification) decide which of its optional dependencies
     // contribute constraints.
-    let mut chosen: Vec<(ResolvedPackage, std::collections::HashSet<String>)> = Vec::new();
+    let mut chosen: Vec<(ResolvedPackage, FeatureExpansion)> = Vec::new();
     let mut resolve_cache: std::collections::HashMap<(String, String, bool), ResolvedPackage> =
         std::collections::HashMap::new();
     for _round in 0..64 {
@@ -6731,10 +7126,10 @@ pub fn resolve_graph_with_root_features(
             |manifest: &Manifest,
              manifest_dir: &std::path::Path,
              local_source: bool,
-             enabled_optionals: Option<&std::collections::HashSet<String>>,
+             enabled: Option<&FeatureExpansion>,
              required_by: String,
              constraints: &mut Vec<(String, Constraint)>| {
-                for (name, req) in effective_dependencies(manifest, enabled_optionals) {
+                for (name, req) in effective_dependencies(manifest, enabled.map(|e| &e.optionals)) {
                     let local_dir = if local_source {
                         if let Some(path) = manifest.path_dependency(&name) {
                             Some(manifest_dir.join(path))
@@ -6747,7 +7142,19 @@ pub fn resolve_graph_with_root_features(
                     } else {
                         None
                     };
-                    let (features, default_features) = manifest.dep_feature_request(&name);
+                    let (mut features, default_features) = manifest.dep_feature_request(&name);
+                    // Features this package's enabled feature set
+                    // requests on the dependency (`dep/feature`
+                    // and weak `dep?/feature` members). A weak
+                    // request lands here only when the dependency
+                    // participates, which is its semantics.
+                    if let Some(enabled) = enabled {
+                        for (dep, feature) in &enabled.dep_features {
+                            if dep == &name && !features.contains(feature) {
+                                features.push(feature.clone());
+                            }
+                        }
+                    }
                     constraints.push((
                         name,
                         Constraint {
@@ -6790,7 +7197,7 @@ pub fn resolve_graph_with_root_features(
                 names.push(name.clone());
             }
         }
-        let mut next: Vec<(ResolvedPackage, std::collections::HashSet<String>)> = Vec::new();
+        let mut next: Vec<(ResolvedPackage, FeatureExpansion)> = Vec::new();
         for name in &names {
             let cons: Vec<&Constraint> = constraints
                 .iter()
@@ -6803,38 +7210,44 @@ pub fn resolve_graph_with_root_features(
                     .collect::<Vec<_>>()
                     .join(", ")
             };
-            // Feature unification for this package: union of
-            // requested features; default allowed if any
-            // dependent allows it. Expanded per resolved
-            // version below (features are manifest data).
-            let mut requested: Vec<String> = Vec::new();
-            let mut allow_default = false;
-            for c in &cons {
-                for f in &c.features {
-                    if !requested.contains(f) {
-                        requested.push(f.clone());
-                    }
-                }
-                allow_default |= c.default_features;
-            }
-            let enabled_for =
-                |pkg: &ResolvedPackage| -> Result<std::collections::HashSet<String>, String> {
-                    if pkg.dir.join("yev.toml").is_file() {
-                        if let Ok(m) = read_manifest(&pkg.dir) {
-                            return expand_features(&m, &requested, allow_default)
-                                .map_err(|e| format!("dependency `{name}` {}: {e}", pkg.version));
+            // Feature unification for this package, per
+            // resolved version (closure12 stage 9): the union
+            // of features requested by dependents whose
+            // requirement this version satisfies; default
+            // allowed if any of those dependents allows it.
+            // When several versions resolve side by side, a
+            // feature requested only on the 2.x line must not
+            // be demanded of the 1.x manifest (or enable its
+            // optional dependencies).
+            let enabled_for = |pkg: &ResolvedPackage,
+                               cons: &[&Constraint]|
+             -> Result<FeatureExpansion, String> {
+                let mut requested: Vec<String> = Vec::new();
+                let mut allow_default = false;
+                for c in cons {
+                    for f in &c.features {
+                        if !requested.contains(f) {
+                            requested.push(f.clone());
                         }
                     }
-                    if requested.is_empty() {
-                        Ok(std::collections::HashSet::new())
-                    } else {
-                        Err(format!(
+                    allow_default |= c.default_features;
+                }
+                if pkg.dir.join("yev.toml").is_file() {
+                    if let Ok(m) = read_manifest(&pkg.dir) {
+                        return expand_features(&m, &requested, allow_default)
+                            .map_err(|e| format!("dependency `{name}` {}: {e}", pkg.version));
+                    }
+                }
+                if requested.is_empty() {
+                    Ok(FeatureExpansion::default())
+                } else {
+                    Err(format!(
                         "dependency `{name}` {} has no manifest, so feature(s) {} cannot be enabled",
                         pkg.version,
                         requested.join(", ")
                     ))
-                    }
-                };
+                }
+            };
             // Local sources stay single-version.
             let mut local_dirs: Vec<std::path::PathBuf> = Vec::new();
             for c in &cons {
@@ -6880,7 +7293,7 @@ pub fn resolve_graph_with_root_features(
                         ));
                     }
                 }
-                let enabled = enabled_for(&pkg)?;
+                let enabled = enabled_for(&pkg, &cons)?;
                 next.push((pkg, enabled));
                 continue;
             }
@@ -6990,7 +7403,7 @@ pub fn resolve_graph_with_root_features(
                     // class-less requirements (`*`, dist-tags)
                     // join the first class group, or form their
                     // own when every requirement is class-less.
-                    let mut groups: Vec<(Option<(u64, u64)>, Vec<&Constraint>)> = Vec::new();
+                    let mut groups: Vec<(Option<(u64, u64, u64)>, Vec<&Constraint>)> = Vec::new();
                     for c in &cons {
                         let class = requirement_compat_class(&c.req);
                         match groups.iter_mut().find(|(k, _)| *k == class) {
@@ -7035,7 +7448,24 @@ pub fn resolve_graph_with_root_features(
                         pkg
                     }
                 };
-                let enabled = enabled_for(&pkg)?;
+                // Only dependents whose requirement this
+                // version satisfies unify features onto it.
+                let version_cons: Vec<&Constraint> = cons
+                    .iter()
+                    .copied()
+                    .filter(|c| {
+                        requirement_dist_tag(&c.req).is_some()
+                            || requirement_matches(&c.req, &pkg.version)
+                    })
+                    .collect();
+                let enabled = enabled_for(
+                    &pkg,
+                    if version_cons.is_empty() {
+                        &cons
+                    } else {
+                        &version_cons
+                    },
+                )?;
                 next.push((pkg, enabled));
             }
         }
@@ -17321,5 +17751,73 @@ mod pkg9_tests {
         assert!(validate_manifest_basic(&m, false).is_ok());
         let m = parse_manifest("[dependencies]\na = \"^^1\"\n").unwrap();
         assert!(validate_manifest_basic(&m, false).is_err());
+    }
+}
+
+#[cfg(test)]
+mod closure12_stage9_tests {
+    use super::*;
+
+    #[test]
+    fn cfg_target_expressions_validate_and_match() {
+        assert_eq!(
+            validate_target("'cfg(unix)'").unwrap(),
+            "cfg(unix)".to_string()
+        );
+        assert!(validate_target("plan9").is_err());
+        assert!(validate_target("'cfg(plan9)'").is_err());
+        assert!(validate_target("'cfg(target_os = \"plan9\")'").is_err());
+        assert_eq!(host_target_matches("cfg(unix)"), cfg!(unix));
+        assert_eq!(
+            host_target_matches("cfg(all(unix, not(windows)))"),
+            cfg!(unix)
+        );
+        assert_eq!(
+            host_target_matches("cfg(any(windows, unix))"),
+            cfg!(any(windows, unix))
+        );
+    }
+
+    #[test]
+    fn feature_members_dep_feature_weak_and_implicit() {
+        let manifest = parse_manifest(
+            "[package]\nname = \"featlib\"\nversion = \"1.0.0\"\n\
+             [dependencies]\n\
+             optlib = { version = \"^1.0.0\", optional = true }\n\
+             [features]\ndefault = []\n\
+             extra = [\"optlib/extra\"]\n\
+             weakonly = [\"optlib?/extra\"]\n",
+        )
+        .unwrap();
+        let strong = expand_features(&manifest, &["extra".into()], true).unwrap();
+        assert!(strong.optionals.contains("optlib"));
+        assert_eq!(
+            strong.dep_features,
+            vec![("optlib".to_string(), "extra".to_string())]
+        );
+        let weak = expand_features(&manifest, &["weakonly".into()], true).unwrap();
+        assert!(weak.optionals.is_empty());
+        assert_eq!(weak.dep_features.len(), 1);
+        // Implicit feature named after the optional dependency.
+        let implicit = expand_features(&manifest, &["optlib".into()], true).unwrap();
+        assert!(implicit.optionals.contains("optlib"));
+        // dep: syntax disables the implicit feature.
+        let manifest = parse_manifest(
+            "[package]\nname = \"featlib\"\nversion = \"1.0.0\"\n\
+             [dependencies]\n\
+             optlib = { version = \"^1.0.0\", optional = true }\n\
+             [features]\ndefault = []\nextra = [\"dep:optlib\"]\n",
+        )
+        .unwrap();
+        assert!(expand_features(&manifest, &["optlib".into()], true).is_err());
+    }
+
+    #[test]
+    fn compat_classes_split_0_0_x_patches() {
+        assert_eq!(requirement_compat_class("^0.0.3"), Some((0, 0, 3)));
+        assert_eq!(requirement_compat_class("^0.0.4"), Some((0, 0, 4)));
+        assert_eq!(requirement_compat_class("^0.2.1"), Some((0, 2, 0)));
+        assert_eq!(requirement_compat_class("^1.2.3"), Some((1, 0, 0)));
+        assert_eq!(requirement_compat_class("*"), None);
     }
 }

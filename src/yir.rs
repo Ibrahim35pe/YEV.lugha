@@ -306,6 +306,7 @@ impl YirModule {
             "yev_rt_io_rmdir",
             "yev_rt_io_list_dir",
             "yev_rt_io_stat",
+            "yev_rt_io_statvfs",
             "yev_rt_io_watch_open",
             "yev_rt_io_watch_next",
             "yev_rt_io_watch_close",
@@ -5587,6 +5588,7 @@ impl<'a> Lower<'a> {
             name: wrapper.clone(),
             is_async: false,
             async_postfix: false,
+            is_init: false,
             span: Span::default(),
             type_params: Vec::new(),
             params,
@@ -5713,6 +5715,7 @@ impl<'a> Lower<'a> {
             name: lifted_name.clone(),
             is_async: false,
             async_postfix: false,
+            is_init: false,
             span,
             type_params: Vec::new(),
             params: decl_params,
@@ -5821,6 +5824,7 @@ impl<'a> Lower<'a> {
             name: wrapper.clone(),
             is_async: false,
             async_postfix: false,
+            is_init: false,
             span: Span::default(),
             type_params: Vec::new(),
             params: vec![(
@@ -5957,36 +5961,44 @@ impl<'a> Lower<'a> {
         (t, ret)
     }
 
-    /// `class_name(&value)` / `class_parent_name(&value)` /
-    /// `class_ancestors(&value)`: runtime reflection over the
-    /// dynamic class, selected by the hidden `$vtable` id
-    /// (the static class for a standalone class with no
-    /// hierarchy). Parent is "" for a root class; ancestors
-    /// is the comma-joined chain from the dynamic class up
-    /// to the root, e.g. "Dog,Animal".
+    /// RTTI builtins (closure stage 4 + batch 12):
+    /// `class_name` / `class_parent_name` /
+    /// `class_ancestors` / `class_depth` /
+    /// `class_is_abstract` / `class_is_final` /
+    /// `class_is_sealed` / `class_fields` /
+    /// `class_methods` / `class_traits` /
+    /// `class_subclasses` / `class_metadata`, all over
+    /// the dynamic class, selected by the hidden
+    /// `$vtable` id (the static class for a standalone
+    /// class with no hierarchy). Metadata text is
+    /// computed per class by `Checker::class_rtti`.
     fn class_name_builtin(&mut self, args: &[Expr], mode: &str) -> (Temp, Type) {
-        let reflect = |checker: &crate::checker::Checker, class: &str| -> String {
-            match mode {
-                "class_parent_name" => checker
-                    .classes
-                    .get(class)
-                    .and_then(|c| c.parent.clone())
-                    .map(|parent| Type::Named(parent).display())
-                    .unwrap_or_default(),
-                "class_ancestors" => checker
-                    .class_chain(class)
-                    .iter()
-                    .map(|c| Type::Named(c.clone()).display())
-                    .collect::<Vec<_>>()
-                    .join(","),
-                _ => Type::Named(class.to_string()).display(),
-            }
-        };
+        let ret = crate::checker::Checker::rtti_return_type(mode);
         let (value_t, value_ty) = self.expr_borrowed(&args[0]);
         let static_name = match value_ty.deref_ty() {
             Type::Named(n) => n,
             _ => String::new(),
         };
+        // Emit one class's RTTI value as a constant.
+        macro_rules! emit_rtti {
+            ($class:expr) => {{
+                let text = self.checker.class_rtti($class, mode);
+                let t = self.temp(ret.clone());
+                match ret {
+                    Type::Int => {
+                        let value: i64 = text.parse().unwrap_or(0);
+                        self.emit(Inst::ConstInt(t, value));
+                    }
+                    Type::Bool => {
+                        self.emit(Inst::ConstBool(t, text == "true"));
+                    }
+                    _ => {
+                        self.emit(Inst::ConstStr(t, text));
+                    }
+                }
+                t
+            }};
+        }
         let in_hierarchy = self
             .checker
             .classes
@@ -5994,14 +6006,12 @@ impl<'a> Lower<'a> {
             .map(|c| c.in_hierarchy)
             .unwrap_or(false);
         if !in_hierarchy {
-            let t = self.temp(Type::Str);
-            let text = reflect(self.checker, &static_name);
-            self.emit(Inst::ConstStr(t, text));
-            return (t, Type::Str);
+            let t = emit_rtti!(&static_name);
+            return (t, ret);
         }
         let id_t = self.temp(Type::Int);
         self.emit(Inst::FieldLoad(id_t, value_t, 0, Type::Int));
-        let result = self.new_local(Type::Str);
+        let result = self.new_local(ret.clone());
         let end_l = self.label("class_name_end");
         for class in self.checker.class_subtree(&static_name) {
             let id = self.checker.classes[&class].id;
@@ -6011,22 +6021,18 @@ impl<'a> Lower<'a> {
             let next_l = self.label("class_name_next");
             self.emit(Inst::BrCond(eq, hit_l.clone(), next_l.clone()));
             self.emit(Inst::Label(hit_l));
-            let name_t = self.temp(Type::Str);
-            let text = reflect(self.checker, &class);
-            self.emit(Inst::ConstStr(name_t, text));
-            self.emit(Inst::StoreLocal(result, name_t));
+            let value_t = emit_rtti!(&class);
+            self.emit(Inst::StoreLocal(result, value_t));
             self.emit(Inst::Br(end_l.clone()));
             self.emit(Inst::Label(next_l));
         }
-        let fallback = self.temp(Type::Str);
-        let text = reflect(self.checker, &static_name);
-        self.emit(Inst::ConstStr(fallback, text));
+        let fallback = emit_rtti!(&static_name);
         self.emit(Inst::StoreLocal(result, fallback));
         self.emit(Inst::Br(end_l.clone()));
         self.emit(Inst::Label(end_l));
-        let t = self.temp(Type::Str);
+        let t = self.temp(ret.clone());
         self.emit(Inst::LoadLocal(t, result));
-        (t, Type::Str)
+        (t, ret)
     }
 
     fn generic_call(&mut self, span: Span, name: &str, args: &[Expr]) -> (Temp, Type) {
@@ -8394,7 +8400,9 @@ impl<'a> Lower<'a> {
                 return self.generic_call(span, name, args);
             }
             match name.as_str() {
-                "class_name" | "class_parent_name" | "class_ancestors" => {
+                "class_name" | "class_parent_name" | "class_ancestors" | "class_depth"
+                | "class_is_abstract" | "class_is_final" | "class_is_sealed" | "class_fields"
+                | "class_methods" | "class_traits" | "class_subclasses" | "class_metadata" => {
                     return self.class_name_builtin(args, name);
                 }
                 "to_string" => {
@@ -9013,6 +9021,34 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Pattern-matching downcast target (closure batch 12):
+    /// `Dog(d)` / `Dog { .. }` against a class scrutinee.
+    /// Returns the pattern's class name when both the
+    /// pattern head and the scrutinee type are classes.
+    fn class_pattern_target(&self, name: &str, scrut_ty: &Type) -> Option<String> {
+        match scrut_ty.deref_ty() {
+            Type::Named(encoded)
+                if self.checker.classes.contains_key(name)
+                    && self.checker.classes.contains_key(&encoded) =>
+            {
+                Some(name.to_string())
+            }
+            _ => None,
+        }
+    }
+
+    fn pattern_may_fail(pattern: &Pattern) -> bool {
+        match pattern {
+            Pattern::Wildcard | Pattern::Binding(_) => false,
+            Pattern::Tuple(pats) => pats.iter().any(Self::pattern_may_fail),
+            Pattern::Struct { fields, .. } => {
+                fields.iter().any(|(_, sub)| Self::pattern_may_fail(sub))
+            }
+            Pattern::At(_, inner) => Self::pattern_may_fail(inner),
+            _ => true,
+        }
+    }
+
     /// Condition temp for a pattern, or None if it always matches.
     fn pattern_cond(
         &mut self,
@@ -9024,6 +9060,13 @@ impl<'a> Lower<'a> {
         match pattern {
             Pattern::Wildcard | Pattern::Binding(_) => None,
             Pattern::Variant(vname, _) => {
+                if self.class_pattern_target(vname, scrut_ty).is_some() {
+                    let source = match scrut_ty.deref_ty() {
+                        Type::Named(n) => n,
+                        _ => String::new(),
+                    };
+                    return Some(self.dynamic_type_matches(scrut_t, &source, vname));
+                }
                 let tag_idx = variants.iter().position(|(n, _)| n == vname).unwrap_or(0);
                 let tag = self.temp(Type::Int);
                 self.emit(Inst::FieldLoad(tag, scrut_t, 0, Type::Int));
@@ -9146,38 +9189,98 @@ impl<'a> Lower<'a> {
                 acc
             }
             Pattern::At(_, inner) => self.pattern_cond(inner, scrut_t, scrut_ty, variants),
-            Pattern::Struct { fields, .. } => {
-                let info = match scrut_ty.deref_ty() {
-                    Type::Named(encoded) => self.checker.structs.get(&encoded).cloned(),
-                    _ => None,
-                };
-                let mut acc: Option<Temp> = None;
-                if let Some(info) = info {
-                    for (field, sub) in fields {
-                        if let Some((idx, (_, fty))) = info
-                            .fields
-                            .iter()
-                            .enumerate()
-                            .find(|(_, (n, _))| n == field)
-                        {
-                            let fty = fty.clone();
-                            let ft = self.temp(fty.clone());
-                            self.emit(Inst::FieldLoad(ft, scrut_t, idx, fty.clone()));
-                            let sub_variants = self.variants_of_ty(&fty);
-                            if let Some(c) = self.pattern_cond(sub, ft, &fty, &sub_variants) {
-                                acc = Some(match acc {
-                                    None => c,
-                                    Some(prev) => {
-                                        let t = self.temp(Type::Bool);
-                                        self.emit(Inst::Bin(t, BinOp::And, prev, c, Type::Bool));
-                                        t
-                                    }
-                                });
+            Pattern::Struct { name, fields, .. } => {
+                let target = self.class_pattern_target(name, scrut_ty);
+                let info_name = target.clone().unwrap_or_else(|| match scrut_ty.deref_ty() {
+                    Type::Named(encoded) => encoded,
+                    _ => String::new(),
+                });
+                let info = self.checker.structs.get(&info_name).cloned();
+                // Field sub-conditions, computed only when
+                // they can fail (loading a downcast field
+                // from a smaller sibling box would read
+                // past its allocation).
+                let field_cond = |this: &mut Self| -> Option<Temp> {
+                    let mut acc: Option<Temp> = None;
+                    if let Some(info) = &info {
+                        for (field, sub) in fields {
+                            if !Self::pattern_may_fail(sub) {
+                                continue;
+                            }
+                            if let Some((idx, (_, fty))) = info
+                                .fields
+                                .iter()
+                                .enumerate()
+                                .find(|(_, (n, _))| n == field)
+                            {
+                                let fty = fty.clone();
+                                let ft = this.temp(fty.clone());
+                                this.emit(Inst::FieldLoad(ft, scrut_t, idx, fty.clone()));
+                                let sub_variants = this.variants_of_ty(&fty);
+                                if let Some(c) = this.pattern_cond(sub, ft, &fty, &sub_variants) {
+                                    acc = Some(match acc {
+                                        None => c,
+                                        Some(prev) => {
+                                            let t = this.temp(Type::Bool);
+                                            this.emit(Inst::Bin(
+                                                t,
+                                                BinOp::And,
+                                                prev,
+                                                c,
+                                                Type::Bool,
+                                            ));
+                                            t
+                                        }
+                                    });
+                                }
                             }
                         }
                     }
+                    acc
+                };
+                match target {
+                    None => field_cond(self),
+                    Some(target) => {
+                        let source = match scrut_ty.deref_ty() {
+                            Type::Named(n) => n,
+                            _ => String::new(),
+                        };
+                        if self.checker.is_subclass(&source, &target) {
+                            // Same/ancestor class: always matches
+                            // the class test.
+                            return field_cond(self);
+                        }
+                        let class_cond = self.dynamic_type_matches(scrut_t, &source, &target);
+                        if !fields.iter().any(|(_, sub)| Self::pattern_may_fail(sub)) {
+                            return Some(class_cond);
+                        }
+                        // Refutable field sub-patterns run
+                        // only inside the class-test branch.
+                        let result = self.new_local(Type::Bool);
+                        let false_t = self.temp(Type::Bool);
+                        self.emit(Inst::ConstBool(false_t, false));
+                        self.emit(Inst::StoreLocal(result, false_t));
+                        let hit_l = self.label("class_pat_hit");
+                        let end_l = self.label("class_pat_end");
+                        self.emit(Inst::BrCond(class_cond, hit_l.clone(), end_l.clone()));
+                        self.emit(Inst::Label(hit_l));
+                        let inner = field_cond(self);
+                        let value = match inner {
+                            Some(c) => c,
+                            None => {
+                                let t = self.temp(Type::Bool);
+                                self.emit(Inst::ConstBool(t, true));
+                                t
+                            }
+                        };
+                        self.emit(Inst::StoreLocal(result, value));
+                        self.emit(Inst::Br(end_l.clone()));
+                        self.emit(Inst::Label(end_l));
+                        let t = self.temp(Type::Bool);
+                        self.emit(Inst::LoadLocal(t, result));
+                        Some(t)
+                    }
                 }
-                acc
             }
         }
     }
@@ -9192,7 +9295,13 @@ impl<'a> Lower<'a> {
         match pattern {
             Pattern::Binding(name) => out.push((name.clone(), scrut_ty.deref_ty())),
             Pattern::Variant(vname, bindings) => {
-                if let Some((_, payload)) = variants.iter().find(|(n, _)| n == vname) {
+                if self.class_pattern_target(vname, scrut_ty).is_some() {
+                    if let Some(b) = bindings.first() {
+                        if b != "_" {
+                            out.push((b.clone(), Type::Named(vname.clone())));
+                        }
+                    }
+                } else if let Some((_, payload)) = variants.iter().find(|(n, _)| n == vname) {
                     for (b, pty) in bindings.iter().zip(payload.iter()) {
                         if b != "_" {
                             out.push((b.clone(), pty.clone()));
@@ -9220,11 +9329,14 @@ impl<'a> Lower<'a> {
                 out.push((name.clone(), scrut_ty.deref_ty()));
                 self.pattern_binding_types(inner, scrut_ty, variants, out);
             }
-            Pattern::Struct { fields, .. } => {
-                let info = match scrut_ty.deref_ty() {
-                    Type::Named(encoded) => self.checker.structs.get(&encoded).cloned(),
-                    _ => None,
-                };
+            Pattern::Struct { name, fields, .. } => {
+                let info_name = self
+                    .class_pattern_target(name, scrut_ty)
+                    .unwrap_or_else(|| match scrut_ty.deref_ty() {
+                        Type::Named(encoded) => encoded,
+                        _ => String::new(),
+                    });
+                let info = self.checker.structs.get(&info_name).cloned();
                 if let Some(info) = info {
                     for (field, sub) in fields {
                         if let Some((_, fty)) = info.fields.iter().find(|(n, _)| n == field) {
@@ -9257,7 +9369,17 @@ impl<'a> Lower<'a> {
                 }
             }
             Pattern::Variant(vname, bindings) => {
-                if let Some((_, payload)) = variants.iter().find(|(n, _)| n == vname).cloned() {
+                if self.class_pattern_target(vname, scrut_ty).is_some() {
+                    if let Some(b) = bindings.first() {
+                        if b != "_" {
+                            if let Some(id) = locals.get(b) {
+                                self.emit(Inst::StoreLocal(*id, scrut_t));
+                            }
+                        }
+                    }
+                } else if let Some((_, payload)) =
+                    variants.iter().find(|(n, _)| n == vname).cloned()
+                {
                     for (j, (b, pty)) in bindings.iter().zip(payload.iter()).enumerate() {
                         if b != "_" {
                             if let Some(id) = locals.get(b) {
@@ -9316,11 +9438,14 @@ impl<'a> Lower<'a> {
                 }
                 self.extract_pattern(inner, scrut_t, scrut_ty, variants, locals);
             }
-            Pattern::Struct { fields, .. } => {
-                let info = match scrut_ty.deref_ty() {
-                    Type::Named(encoded) => self.checker.structs.get(&encoded).cloned(),
-                    _ => None,
-                };
+            Pattern::Struct { name, fields, .. } => {
+                let info_name = self
+                    .class_pattern_target(name, scrut_ty)
+                    .unwrap_or_else(|| match scrut_ty.deref_ty() {
+                        Type::Named(encoded) => encoded,
+                        _ => String::new(),
+                    });
+                let info = self.checker.structs.get(&info_name).cloned();
                 if let Some(info) = info {
                     for (field, sub) in fields {
                         if let Some((idx, (_, fty))) = info
