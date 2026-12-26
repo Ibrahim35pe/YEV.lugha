@@ -81,7 +81,13 @@ struct MqttBrokerConfig {
     // Retained + persistent sessions saved here ("" = off).
     persistence_path: String,
     // $SYS publish interval ms (0 = off).
-    sys_interval_ms: Int
+    sys_interval_ms: Int,
+    // Closure batch 9: per-session offline queue bound
+    // (0 = unbounded, the previous behaviour). When full,
+    // the oldest queued message is dropped for the new
+    // one (named policy; QoS flow to connected clients is
+    // unaffected).
+    offline_queue_max: Int
 }
 fn mqtt_broker_config() -> MqttBrokerConfig {
     return MqttBrokerConfig {
@@ -100,7 +106,8 @@ fn mqtt_broker_config() -> MqttBrokerConfig {
         auth_expected_data: "",
         username: "", password: "",
         acl_rules: [], persistence_path: "",
-        sys_interval_ms: 10000
+        sys_interval_ms: 10000,
+        offline_queue_max: 0
     };
 }
 fn mqtt_broker_clone_config(
@@ -133,7 +140,8 @@ fn mqtt_broker_clone_config(
             &config.acl_rules),
         persistence_path: config.persistence_path.slice(
             0, config.persistence_path.len()),
-        sys_interval_ms: config.sys_interval_ms
+        sys_interval_ms: config.sys_interval_ms,
+        offline_queue_max: config.offline_queue_max
     };
 }
 
@@ -353,6 +361,22 @@ fn mqtt_broker_allocate_id(state: &mut MqttBrokerState,
     return 0 - 1;
 }
 
+// Queue offline honouring config.offline_queue_max
+// (drop-oldest when full; 0 = unbounded).
+fn mqtt_broker_offline_push(state: &mut MqttBrokerState,
+                            idx: Int,
+                            message: &MqttBrokerQueued)
+    -> Unit {
+    let max = state.config.offline_queue_max;
+    if max > 0 {
+        while state.clients[idx].offline.len() >= max {
+            state.clients[idx].offline.remove(0);
+        }
+    }
+    state.clients[idx].offline.push(
+        mqtt_broker_clone_queued(message));
+}
+
 // Deliver one copy to one client (or queue it offline /
 // behind the receive-maximum window).
 fn mqtt_broker_deliver_to(state: &mut MqttBrokerState,
@@ -367,8 +391,7 @@ fn mqtt_broker_deliver_to(state: &mut MqttBrokerState,
     if state.clients[idx].disconnected
         || !state.clients[idx].established {
         if message.qos > 0 {
-            state.clients[idx].offline.push(
-                mqtt_broker_clone_queued(message));
+            mqtt_broker_offline_push(state, idx, message);
         }
         return;
     }
@@ -2493,16 +2516,41 @@ fn mqtt_broker_publish_sys(state: &mut MqttBrokerState)
 }
 // Persistence: retained messages and persistent sessions
 // (subscriptions + offline queue) in one binary file.
-// Message properties are not persisted (documented limit);
-// expiry deadlines are stored as remaining milliseconds so
+// Closure batch 9: format YEVB2 also persists each
+// message's MQTT 5 properties (publish-context property
+// block); YEVB1 files still load, with empty properties.
+// Expiry deadlines are stored as remaining milliseconds so
 // a restart does not resurrect expired state.
 fn mqtt_broker_persist_field(value: &String) -> String {
     return mqtt5_u32be_string(value.len())
         + value.slice(0, value.len());
 }
+fn mqtt_broker_persist_properties(
+    props: &Mqtt5Properties) -> String {
+    let encoded = mqtt5_encode_properties(
+        props, MQTT5_CTX_PUBLISH);
+    if encoded.len() == 0 {
+        // Illegal-in-publish property present: persist an
+        // empty block rather than a corrupt one.
+        return byte_string(0);
+    }
+    return encoded;
+}
+fn mqtt_broker_persist_decode_properties(
+    field: &String) -> Mqtt5Properties {
+    if field.len() == 0 {
+        return mqtt5_properties();
+    }
+    let decoded = mqtt5_decode_properties(
+        field, 0, MQTT5_CTX_PUBLISH);
+    if !decoded.ok {
+        return mqtt5_properties();
+    }
+    return decoded.properties;
+}
 fn mqtt_broker_persist_encode(
     state: &MqttBrokerState) -> String {
-    var out = "YEVB1";
+    var out = "YEVB2";
     let now = time_ms();
     out += mqtt5_u32be_string(state.retained.len());
     var i = 0;
@@ -2522,6 +2570,9 @@ fn mqtt_broker_persist_encode(
         out += mqtt_broker_persist_field(&item.topic);
         out += mqtt_broker_persist_field(&item.payload);
         out += mqtt_broker_persist_field(&item.from_client_id);
+        out += mqtt_broker_persist_field(
+            &mqtt_broker_persist_properties(
+                &item.properties));
         i = i + 1;
     }
     var session_count = 0;
@@ -2600,6 +2651,9 @@ fn mqtt_broker_persist_encode(
                 out += mqtt_broker_persist_field(&item.topic);
                 out += mqtt_broker_persist_field(&item.payload);
                 out += mqtt_broker_persist_field(&item.from_client_id);
+                out += mqtt_broker_persist_field(
+                    &mqtt_broker_persist_properties(
+                        &item.properties));
                 j = j + 1;
             }
         }
@@ -2684,7 +2738,10 @@ fn mqtt_broker_load_persistence(
             return;
         },
     };
-    if data.len() < 5 || data.slice(0, 5) != "YEVB1" {
+    let version2 = data.len() >= 5
+        && data.slice(0, 5) == "YEVB2";
+    if data.len() < 5
+        || (!version2 && data.slice(0, 5) != "YEVB1") {
         eprintln("mqtt broker: ignoring unreadable "
             + "persistence file");
         return;
@@ -2702,6 +2759,14 @@ fn mqtt_broker_load_persistence(
         let topic = mqtt_broker_persist_string(&mut cursor);
         let payload = mqtt_broker_persist_string(&mut cursor);
         let from_id = mqtt_broker_persist_string(&mut cursor);
+        var retained_props = mqtt5_properties();
+        if version2 {
+            let props_field =
+                mqtt_broker_persist_string(&mut cursor);
+            retained_props =
+                mqtt_broker_persist_decode_properties(
+                    &props_field);
+        }
         if cursor.ok && remaining != 0 {
             var deadline = 0;
             if remaining > 0 {
@@ -2709,7 +2774,7 @@ fn mqtt_broker_load_persistence(
             }
             state.retained.push(MqttBrokerRetained {
                 topic: topic, payload: payload, qos: qos,
-                properties: mqtt5_properties(),
+                properties: retained_props,
                 expiry_deadline_ms: deadline,
                 from_client_id: from_id
             });
@@ -2773,6 +2838,14 @@ fn mqtt_broker_load_persistence(
                 &mut cursor);
             let from_id = mqtt_broker_persist_string(
                 &mut cursor);
+            var queued_props = mqtt5_properties();
+            if version2 {
+                let props_field =
+                    mqtt_broker_persist_string(&mut cursor);
+                queued_props =
+                    mqtt_broker_persist_decode_properties(
+                        &props_field);
+            }
             if cursor.ok && item_remaining != 0 {
                 var deadline = 0;
                 if item_remaining > 0 {
@@ -2781,7 +2854,7 @@ fn mqtt_broker_load_persistence(
                 client.offline.push(MqttBrokerQueued {
                     topic: topic, payload: payload,
                     qos: qos, retain: retain,
-                    properties: mqtt5_properties(),
+                    properties: queued_props,
                     expiry_deadline_ms: deadline,
                     from_client_id: from_id
                 });
