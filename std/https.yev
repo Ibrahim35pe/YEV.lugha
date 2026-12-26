@@ -14,14 +14,18 @@
 // back. https_serve_files remains the static document-root
 // server. All are also usable directly.
 //
-// Transports (closure batch 8): the dynamic server is
+// Transports (closure batches 8-9): the dynamic server is
 // concurrent -- one spawned thread per connection, bounded
 // in flight, a socket timeout per connection so a silent
 // or slow client never blocks the others -- and speaks
 // both HTTP/2 (ALPN "h2", multiplexed streams per
 // connection via std/http2.yev) and HTTP/1.1 (ALPN
-// "http/1.1" or no ALPN, one request per connection,
-// Connection: close) on the same port. An h2 stream is
+// "http/1.1" or no ALPN, keep-alive with pipelining:
+// up to HTTPS_MAX_KEEPALIVE_REQUESTS requests per
+// connection, chunked request bodies decoded) on the
+// same port. The transport peer IP is injected for the
+// host as x-yev-internal-peer (client copies stripped)
+// on both transports, for per-IP rate limiting. An h2 stream is
 // translated to the same raw HTTP/1.1 request the host
 // already parses, and the host's raw response is
 // translated back, so registry policy is identical on
@@ -30,12 +34,15 @@
 // negotiates (no ALPN = HTTP/1.1, as before); the raw
 // request/response interface callers see is unchanged.
 //
-// Limits, stated plainly: HTTP/1.1 is one request per
-// connection, request headers capped at 64 KiB on both
-// transports, request bodies capped at 16 MiB on the
-// dynamic server, responses capped at 64 MiB on the
-// client, no chunked request bodies, no redirects (the
-// caller decides), no compression. The file server serves
+// Limits, stated plainly: request headers capped at
+// 64 KiB on both transports, request bodies capped at
+// 16 MiB on the dynamic server, responses capped at
+// 64 MiB on the client, no redirects (the caller
+// decides). Content coding (gzip/deflate) is the host's
+// layer: this unit passes Accept-Encoding/Content-
+// Encoding through and the registry host codes bodies.
+// The static file server remains one request per
+// connection. The file server serves
 // files under a document root only: percent-decoded path
 // segments that are empty, "." or "..", or contain a
 // backslash or NUL, are refused, so a request cannot
@@ -58,6 +65,12 @@ const HTTPS_MAX_BODY: Int = 16777216;
 // forever -- and never blocks other clients either way.
 const HTTPS_MAX_CONNECTIONS: Int = 64;
 const HTTPS_SOCKET_TIMEOUT_MS: Int = 120000;
+// HTTP/1.1 keep-alive bound: at most this many requests
+// on one connection, then the server closes it (stated
+// truthfully in the final response's Connection header).
+// The socket timeout above is also the idle timeout
+// between requests on a kept-alive connection.
+const HTTPS_MAX_KEEPALIVE_REQUESTS: Int = 100;
 
 // ---- raw HTTP head parsing (h2 translation) ----
 //
@@ -254,6 +267,7 @@ fn https_get_raw(dial_host: &String, port: Int,
     let request = "GET " + path + " HTTP/1.1\r\nHost: "
         + host_header + "\r\nUser-Agent: yev-https\r\n"
         + "Accept: application/json, */*\r\n"
+        + "Accept-Encoding: gzip, deflate\r\n"
         + "Connection: close\r\n\r\n";
     return https_request_raw(dial_host, port, server_name,
         ca_pem, &request);
@@ -406,8 +420,12 @@ fn https_request_raw(dial_host: &String, port: Int,
     }
 }
 // The HTTP/1.1 path of https_request_raw: send the raw
-// request, read one response (Content-Length framed, or
-// close-delimited), return it raw.
+// request, read one response, return it raw. Framing is
+// Content-Length, chunked transfer coding (decoded and
+// re-framed as Content-Length, so the caller sees one
+// shape -- and a keep-alive peer need not close for the
+// response to complete), or close-delimited. Interim 1xx
+// responses (100 Continue and friends) are skipped.
 fn https_request_http1(accepted: TlsClient,
         request: &String) -> Result<String, String> {
     var conn = accepted;
@@ -418,9 +436,9 @@ fn https_request_http1(accepted: TlsClient,
     }
     var chunks: List<String> = [];
     var total = 0;
-    var joined = "";
-    var header_done = false;
+    var header_end = 0 - 1;
     var body_needed = 0 - 1;
+    var chunked = false;
     var done = false;
     while !done {
         let chunk = tls_recv(&mut conn);
@@ -434,19 +452,62 @@ fn https_request_http1(accepted: TlsClient,
                     "HTTPS response over the 64 MiB limit");
             }
             chunks.push(chunk);
-            if !header_done {
-                joined = http_join_chunks(&chunks);
-                let header_end = http_header_end(&joined);
-                if header_end >= 0 {
-                    header_done = true;
-                    let length = http_content_length(&joined);
-                    if length >= 0 {
-                        body_needed = header_end + length;
+            // Parse the head once it is complete, skipping
+            // any interim 1xx heads already buffered.
+            var parsing = header_end < 0;
+            while parsing {
+                let joined = http_join_chunks(&chunks);
+                let found = http_header_end(&joined);
+                if found < 0 {
+                    parsing = false;
+                } else {
+                    let head = joined.slice(0, found);
+                    let status = https_parse_int(
+                        &https_line_token(&head, 1));
+                    if status >= 100 && status < 200
+                        && status != 101 {
+                        let rest = joined.slice(found,
+                            joined.len());
+                        chunks = [];
+                        total = rest.len();
+                        if total > 0 {
+                            chunks.push(rest);
+                        }
+                    } else {
+                        header_end = found;
+                        chunked = http_is_chunked(&head);
+                        let length = http_content_length(
+                            &joined);
+                        if length >= 0 && !chunked {
+                            body_needed = header_end
+                                + length;
+                        }
+                        parsing = false;
                     }
                 }
             }
             if body_needed >= 0 && total >= body_needed {
                 done = true;
+            } else if chunked && header_end >= 0 {
+                let joined = http_join_chunks(&chunks);
+                let decoded = http_decode_chunked(
+                    &joined.slice(header_end,
+                        joined.len()));
+                if decoded.complete {
+                    if !decoded.valid {
+                        tls_close(&mut conn);
+                        return Result::Err(
+                            "HTTPS response has a malformed chunked body: "
+                            + decoded.error);
+                    }
+                    let normalized =
+                        http_normalize_headers(
+                            &joined.slice(0, header_end),
+                            decoded.body.len())
+                        + decoded.body;
+                    tls_close(&mut conn);
+                    return Result::Ok(normalized);
+                }
             }
         }
     }
@@ -463,7 +524,11 @@ fn https_request_http1(accepted: TlsClient,
             "HTTPS response closed early: got " + to_string(total)
             + " of " + to_string(body_needed) + " bytes");
     }
-    return Result::Ok(http_join_chunks(&chunks));
+    var raw = http_join_chunks(&chunks);
+    if body_needed >= 0 && raw.len() > body_needed {
+        raw = raw.slice(0, body_needed);
+    }
+    return Result::Ok(raw);
 }
 
 // Percent-decode one path segment; "" when malformed. A
@@ -702,8 +767,8 @@ fn https_serve_files(port: Int, docroot: &String,
 // Dynamic HTTPS server (the public-registry transport).
 //
 // https_serve_dynamic terminates TLS and frames requests
-// (HTTP/1.1: one per connection, headers + Content-Length
-// body, binary-safe; HTTP/2: multiplexed streams, each
+// (HTTP/1.1: keep-alive, Content-Length or chunked
+// bodies, binary-safe; HTTP/2: multiplexed streams, each
 // translated to that same raw form), handing each raw
 // request to the host process through an IPC directory;
 // the host writes the raw response back and this unit
@@ -722,8 +787,8 @@ fn https_serve_files(port: Int, docroot: &String,
 //   host -> server:  resp-<seq>.bin (raw response), then
 //                    resp-<seq>.ready ("<seq> <length>")
 // The sequence number is unique per request (connection
-// number shifted, plus the h2 stream id; HTTP/1.1 uses
-// stream 0), so concurrent requests never share files
+// number shifted, plus the h2 stream id or the HTTP/1.1
+// request index), so concurrent requests never share files
 // and a stale response can never be sent as another
 // request's answer. The host deletes req-<seq>.* after
 // reading them; the server deletes resp-<seq>.* after
@@ -735,7 +800,11 @@ fn https_serve_files(port: Int, docroot: &String,
 // ------------------------------------------------------------------
 struct HttpsRead {
     text: String,
-    is_error: Bool
+    is_error: Bool,
+    // Bytes buffered past this request (pipelining).
+    rest: String,
+    keep_alive: Bool,
+    closed: Bool
 }
 // Case-insensitive substring test over bytes (header
 // values such as "chunked" / "100-continue").
@@ -771,108 +840,261 @@ fn https_contains_ci(haystack: &String,
     }
     return false;
 }
-// Read one complete request from a TLS connection.
-// is_error with non-empty text: send that error response.
-// is_error with empty text: close without a response
-// (the peer sent nothing). Otherwise text is the raw
-// request, truncated to headers + Content-Length body.
-fn https_read_request(conn: &mut TlsClient) -> HttpsRead {
-    var chunks: List<String> = [];
-    var total = 0;
-    var header_end = 0 - 1;
-    var content_length = 0;
-    var sent_continue = false;
-    var done = false;
-    while !done {
-        if header_end >= 0
-            && total >= header_end + content_length {
-            done = true;
+// Rebuild a request head for the host: Transfer-Encoding
+// and Content-Length are replaced by one Content-Length
+// for the framed/decoded body (omitted when body_len is
+// negative, preserving the host's "length required" rule
+// for unframed PUT/POST), and any client-supplied
+// x-yev-internal-peer is stripped and replaced with the
+// transport peer the helper actually accepted -- the host
+// keys per-IP rate limits on it, so it must never be
+// client-controlled. All other headers pass byte for byte.
+fn https_normalize_request(head: &String, body_len: Int,
+        peer_ip: &String) -> String {
+    var pieces: List<String> = [];
+    var line_start = 0;
+    var first = true;
+    while line_start < head.len() {
+        var line_end = line_start;
+        while line_end < head.len()
+            && head.byte_at(line_end) != 10 {
+            line_end = line_end + 1;
+        }
+        var content_end = line_end;
+        if content_end > line_start
+            && head.byte_at(content_end - 1) == 13 {
+            content_end = content_end - 1;
+        }
+        if content_end == line_start {
+            line_start = head.len();
         } else {
-            let chunk = tls_recv(conn);
-            if chunk.len() == 0 {
-                done = true;
-            } else {
-                total = total + chunk.len();
-                chunks.push(chunk);
-                if header_end < 0 {
-                    if total > HTTPS_MAX_REQUEST {
-                        let joined = http_join_chunks(&chunks);
-                        if http_header_end(&joined) < 0 {
-                            return HttpsRead {
-                                text: http_response(431,
-                                    &"text/plain",
-                                    &"request headers too large\n"),
-                                is_error: true
-                            };
-                        }
-                    }
-                    let joined = http_join_chunks(&chunks);
-                    let found = http_header_end(&joined);
-                    if found >= 0 {
-                        header_end = found;
-                        if header_end > HTTPS_MAX_REQUEST {
-                            return HttpsRead {
-                                text: http_response(431,
-                                    &"text/plain",
-                                    &"request headers too large\n"),
-                                is_error: true
-                            };
-                        }
-                        let encoding = http_header_value(
-                            &joined, &"Transfer-Encoding");
-                        if https_contains_ci(&encoding,
-                                &"chunked") {
-                            return HttpsRead {
-                                text: http_response(501,
-                                    &"text/plain",
-                                    &"chunked request bodies are not supported; send Content-Length\n"),
-                                is_error: true
-                            };
-                        }
-                        let length = http_content_length(&joined);
-                        if length > HTTPS_MAX_BODY {
-                            return HttpsRead {
-                                text: http_response(413,
-                                    &"text/plain",
-                                    &"request body over the 16 MiB limit\n"),
-                                is_error: true
-                            };
-                        }
-                        if length > 0 {
-                            content_length = length;
-                        }
-                        let expect = http_header_value(
-                            &joined, &"Expect");
-                        if !sent_continue
-                            && https_contains_ci(&expect,
-                                &"100-continue") {
-                            tls_send(conn,
-                                &"HTTP/1.1 100 Continue\r\n\r\n");
-                            sent_continue = true;
-                        }
+            var keep = true;
+            if !first {
+                var colon = line_start;
+                while colon < content_end
+                    && head.byte_at(colon) != 58 {
+                    colon = colon + 1;
+                }
+                if colon < content_end {
+                    let name = https_lower(&https_trim(
+                        &head.slice(line_start, colon)));
+                    if &name == &"transfer-encoding"
+                        || &name == &"content-length"
+                        || &name == &"x-yev-internal-peer" {
+                        keep = false;
                     }
                 }
-                if total > HTTPS_MAX_REQUEST + HTTPS_MAX_BODY {
+            }
+            if keep {
+                pieces.push(head.slice(line_start,
+                    content_end));
+                pieces.push("\r\n");
+            }
+            first = false;
+            line_start = line_end + 1;
+        }
+    }
+    if body_len >= 0 {
+        pieces.push("Content-Length: "
+            + to_string(body_len) + "\r\n");
+    }
+    if peer_ip.len() > 0 {
+        pieces.push("x-yev-internal-peer: " + peer_ip
+            + "\r\n");
+    }
+    pieces.push("\r\n");
+    return http_join_chunks(&pieces);
+}
+// Read one complete request from a TLS connection,
+// starting from bytes buffered past the previous request
+// on a keep-alive connection (pipelining) and returning
+// the surplus in `rest`. Chunked transfer bodies are
+// decoded and re-framed as Content-Length; a request with
+// both Transfer-Encoding and Content-Length, or a
+// non-chunked final transfer coding, is refused. The
+// returned text is normalized by https_normalize_request.
+// is_error with non-empty text: send that error response
+// and close. is_error with empty text: the peer closed
+// cleanly between requests. `keep_alive` is the client's
+// disposition (HTTP/1.1 default on, HTTP/1.0 default off,
+// Connection header wins); the caller may still close at
+// its per-connection request cap.
+fn https_read_buffered(conn: &mut TlsClient,
+        buffered: &String, peer_ip: &String) -> HttpsRead {
+    var data = https_clone(buffered);
+    var sent_continue = false;
+    loop {
+        let header_end = http_header_end(&data);
+        if header_end >= 0 {
+            if header_end > HTTPS_MAX_REQUEST {
+                return HttpsRead {
+                    text: http_response(431,
+                        &"text/plain",
+                        &"request headers too large\n"),
+                    is_error: true, rest: "",
+                    keep_alive: false, closed: false
+                };
+            }
+            let head = data.slice(0, header_end);
+            let chunked = http_is_chunked(&head);
+            let has_te = http_has_header(&head,
+                &"Transfer-Encoding");
+            let declared = http_content_length(&data);
+            if chunked && declared != 0 - 1 {
+                return HttpsRead {
+                    text: http_response(400,
+                        &"text/plain",
+                        &"Transfer-Encoding and Content-Length together are refused\n"),
+                    is_error: true, rest: "",
+                    keep_alive: false, closed: false
+                };
+            }
+            if has_te && !chunked {
+                return HttpsRead {
+                    text: http_response(501,
+                        &"text/plain",
+                        &"unsupported Transfer-Encoding (only chunked)\n"),
+                    is_error: true, rest: "",
+                    keep_alive: false, closed: false
+                };
+            }
+            if declared == 0 - 2 {
+                return HttpsRead {
+                    text: http_response(400,
+                        &"text/plain",
+                        &"invalid Content-Length\n"),
+                    is_error: true, rest: "",
+                    keep_alive: false, closed: false
+                };
+            }
+            if declared > HTTPS_MAX_BODY {
+                return HttpsRead {
+                    text: http_response(413,
+                        &"text/plain",
+                        &"request body over the 16 MiB limit\n"),
+                    is_error: true, rest: "",
+                    keep_alive: false, closed: false
+                };
+            }
+            if !sent_continue {
+                let expect = http_header_value(&head,
+                    &"Expect");
+                if https_contains_ci(&expect,
+                        &"100-continue") {
+                    tls_send(conn,
+                        &"HTTP/1.1 100 Continue\r\n\r\n");
+                    sent_continue = true;
+                }
+            }
+            let keep_alive = http_wants_keep_alive(&head);
+            if chunked {
+                let decoded = http_decode_chunked(
+                    &data.slice(header_end, data.len()));
+                if decoded.complete {
+                    if !decoded.valid {
+                        let status = if https_contains_ci(
+                                &decoded.error,
+                                &"too large") {
+                            413
+                        } else {
+                            400
+                        };
+                        return HttpsRead {
+                            text: http_response(status,
+                                &"text/plain",
+                                &(decoded.error + "\n")),
+                            is_error: true, rest: "",
+                            keep_alive: false,
+                            closed: false
+                        };
+                    }
+                    return HttpsRead {
+                        text: https_normalize_request(
+                            &head, decoded.body.len(),
+                            peer_ip) + decoded.body,
+                        is_error: false,
+                        rest: data.slice(
+                            header_end + decoded.consumed,
+                            data.len()),
+                        keep_alive: keep_alive,
+                        closed: false
+                    };
+                }
+                if data.len() > header_end
+                    + HTTPS_MAX_BODY + HTTPS_MAX_REQUEST {
                     return HttpsRead {
                         text: http_response(413,
                             &"text/plain",
-                            &"request over the size limit\n"),
-                        is_error: true
+                            &"request body over the 16 MiB limit\n"),
+                        is_error: true, rest: "",
+                        keep_alive: false, closed: false
                     };
                 }
+            } else if declared >= 0 {
+                if data.len() >= header_end + declared {
+                    return HttpsRead {
+                        text: https_normalize_request(
+                            &head, declared, peer_ip)
+                            + data.slice(header_end,
+                                header_end + declared),
+                        is_error: false,
+                        rest: data.slice(
+                            header_end + declared,
+                            data.len()),
+                        keep_alive: keep_alive,
+                        closed: false
+                    };
+                }
+            } else {
+                // No body framing: headers are the whole
+                // request (the host refuses unframed
+                // PUT/POST itself).
+                return HttpsRead {
+                    text: https_normalize_request(
+                        &head, 0 - 1, peer_ip),
+                    is_error: false,
+                    rest: data.slice(header_end,
+                        data.len()),
+                    keep_alive: keep_alive,
+                    closed: false
+                };
             }
+        } else if data.len() > HTTPS_MAX_REQUEST {
+            return HttpsRead {
+                text: http_response(431,
+                    &"text/plain",
+                    &"request headers too large\n"),
+                is_error: true, rest: "",
+                keep_alive: false, closed: false
+            };
         }
+        let chunk = tls_recv(conn);
+        if chunk.len() == 0 {
+            if data.len() == 0 {
+                return HttpsRead {
+                    text: "", is_error: true, rest: "",
+                    keep_alive: false, closed: true
+                };
+            }
+            return HttpsRead {
+                text: http_response(400,
+                    &"text/plain",
+                    &"incomplete request\n"),
+                is_error: true, rest: "",
+                keep_alive: false, closed: true
+            };
+        }
+        data = data + chunk;
     }
-    if total == 0 {
-        return HttpsRead { text: "", is_error: true };
-    }
-    var request = http_join_chunks(&chunks);
-    if header_end >= 0
-        && request.len() > header_end + content_length {
-        request = request.slice(0,
-            header_end + content_length);
-    }
-    return HttpsRead { text: request, is_error: false };
+    return HttpsRead {
+        text: "", is_error: true, rest: "",
+        keep_alive: false, closed: true
+    };
+}
+// One-shot form of https_read_buffered for callers that
+// serve a single request per connection.
+fn https_read_request(conn: &mut TlsClient) -> HttpsRead {
+    return https_read_buffered(conn, &"", &"");
 }
 // Parse "<seq> <len>" ready-file content: which = 0 for
 // the sequence number, 1 for the byte length; -1 when
@@ -997,8 +1219,8 @@ fn https_ipc_exchange(ipc_dir: &String, seq: Int,
 // always re-emitted from the assembled body, so the
 // host's body rules (PUT/POST require it, 16 MiB cap)
 // apply identically on both transports.
-fn https_h2_request_to_raw(request: &Http2Request)
-        -> String {
+fn https_h2_request_to_raw(request: &Http2Request,
+        peer_ip: &String) -> String {
     if request.method.len() == 0
         || request.path.len() == 0
         || request.path.byte_at(0) != 47 {
@@ -1024,6 +1246,7 @@ fn https_h2_request_to_raw(request: &Http2Request)
         if name.len() > 0 && name.byte_at(0) != 58
             && &name != &"host"
             && &name != &"content-length"
+            && &name != &"x-yev-internal-peer"
             && &name != &"expect"
             && !https_connection_specific(&name) {
             if !https_field_safe(&name, &value) {
@@ -1032,6 +1255,10 @@ fn https_h2_request_to_raw(request: &Http2Request)
             raw = raw + name + ": " + value + "\r\n";
         }
         i = i + 1;
+    }
+    if peer_ip.len() > 0 {
+        raw = raw + "x-yev-internal-peer: " + peer_ip
+            + "\r\n";
     }
     raw = raw + "Content-Length: "
         + to_string(request.body.len()) + "\r\n\r\n"
@@ -1085,7 +1312,8 @@ fn https_h2_error(status: Int, message: &String)
 // h2 connection object is single-threaded); other
 // connections proceed in parallel on their own threads.
 fn https_serve_dynamic_h2(conn: TlsClient,
-        ipc_dir: &String, conn_seq: Int) -> Unit {
+        ipc_dir: &String, conn_seq: Int,
+        peer_ip: &String) -> Unit {
     var config = http2_config();
     config.max_concurrent_streams = 64;
     config.max_header_list_size = HTTPS_MAX_REQUEST;
@@ -1108,6 +1336,7 @@ fn https_serve_dynamic_h2(conn: TlsClient,
         return;
     }
     let ipc = https_clone(ipc_dir);
+    let peer = https_clone(peer_ip);
     let base = conn_seq * 2147483648;
     let handler = |request: Http2Request|
             -> Http2ServerResponse {
@@ -1115,7 +1344,7 @@ fn https_serve_dynamic_h2(conn: TlsClient,
             return https_h2_error(413,
                 &"request body over the 16 MiB limit");
         }
-        let raw = https_h2_request_to_raw(&request);
+        let raw = https_h2_request_to_raw(&request, &peer);
         if raw.len() == 0 {
             return https_h2_error(400,
                 &"malformed HTTP/2 request");
@@ -1131,29 +1360,61 @@ fn https_serve_dynamic_h2(conn: TlsClient,
 // chosen by negotiated ALPN) through the host IPC.
 // `conn_seq` is unique per connection; the IPC sequence
 // for a request is conn_seq shifted plus the h2 stream
-// id (0 for HTTP/1.1's single request).
+// id, or the HTTP/1.1 request index on a kept-alive
+// connection. HTTP/1.1 keep-alive (closure batch 9):
+// requests are read from a persistent buffer so
+// pipelined bytes are never lost, each response's
+// Connection header states the real disposition, and
+// the connection closes on Connection: close, an
+// HTTP/1.0 request without keep-alive, a framing error,
+// the per-connection request cap, or the idle timeout.
 fn https_serve_dynamic_one(accepted: TlsClient,
         ipc_dir: &String, conn_seq: Int) -> Unit {
     var conn = accepted;
+    let peer_ip = tcp_peer_host(conn.fd);
     let negotiated = tls_negotiated_alpn(&conn);
     if &negotiated == &"h2" {
-        https_serve_dynamic_h2(conn, ipc_dir, conn_seq);
+        https_serve_dynamic_h2(conn, ipc_dir, conn_seq,
+            &peer_ip);
     } else if negotiated.len() > 0
         && &negotiated != &"http/1.1" {
         tls_close(&mut conn);
     } else {
-        let read = https_read_request(&mut conn);
-        if read.is_error {
-            if read.text.len() > 0 {
-                tls_send(&mut conn, &read.text);
+        var buffered = "";
+        var served = 0;
+        var open = true;
+        while open
+            && served < HTTPS_MAX_KEEPALIVE_REQUESTS {
+            let read = https_read_buffered(&mut conn,
+                &buffered, &peer_ip);
+            buffered = https_clone(&read.rest);
+            if read.text.len() == 0 {
+                open = false;
+            } else if read.is_error {
+                tls_send(&mut conn,
+                    &http_with_connection(&read.text,
+                        false));
+                open = false;
+            } else {
+                served = served + 1;
+                let keep = read.keep_alive
+                    && served
+                        < HTTPS_MAX_KEEPALIVE_REQUESTS;
+                let response = https_ipc_exchange(
+                    ipc_dir,
+                    conn_seq * 2147483648 + served,
+                    &read.text);
+                if !tls_send(&mut conn,
+                        &http_with_connection(&response,
+                            keep)) {
+                    open = false;
+                }
+                if !keep {
+                    open = false;
+                }
             }
-            tls_close(&mut conn);
-        } else {
-            let response = https_ipc_exchange(ipc_dir,
-                conn_seq * 2147483648, &read.text);
-            tls_send(&mut conn, &response);
-            tls_close(&mut conn);
         }
+        tls_close(&mut conn);
     }
 }
 // Serve dynamic requests over TLS on `port`,
