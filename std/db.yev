@@ -2156,6 +2156,151 @@ fn sqlite_table_rows(data: &String,
     }
     return out;
 }
+// One index-b-tree cell (leaf, or interior with its child
+// pointer already skipped by the caller): decoded record,
+// payload reassembled across overflow pages. The index
+// local-payload rule differs from the table-leaf rule
+// (file format section 1.6): X = ((U-12)*64/255)-23.
+fn sqlite_index_cell_at(data: &String,
+                        cell_offset: Int) -> SqliteCell {
+    let header = sqlite_parse_header(data);
+    if !header.ok {
+        return sqlite_cell_error(&header.error);
+    }
+    let payload_len = sqlite_varint(data, cell_offset);
+    if !payload_len.ok {
+        return sqlite_cell_error(&"bad payload length varint");
+    }
+    let payload_at = cell_offset + payload_len.length;
+    let total = payload_len.value;
+    if total < 0 {
+        return sqlite_cell_error(&"negative payload length");
+    }
+    let usable = header.page_size - header.reserved_space;
+    let max_local = ((usable - 12) * 64 / 255) - 23;
+    var local = total;
+    var overflow_page = 0;
+    if total > max_local {
+        let min_local = ((usable - 12) * 32 / 255) - 23;
+        let k = min_local + ((total - min_local)
+            % (usable - 4));
+        if k <= max_local {
+            local = k;
+        } else {
+            local = min_local;
+        }
+    }
+    if payload_at + local > data.len() {
+        return sqlite_cell_error(
+            &"cell payload past end of file");
+    }
+    var payload = data.slice(payload_at, payload_at + local);
+    if total > max_local {
+        if payload_at + local + 4 > data.len() {
+            return sqlite_cell_error(
+                &"missing overflow page pointer");
+        }
+        overflow_page = sqlite_u32be(data, payload_at + local);
+        var remaining = total - local;
+        var steps = 0;
+        var page = overflow_page;
+        while remaining > 0 {
+            steps = steps + 1;
+            if page < 1
+                || steps > data.len() / header.page_size + 1 {
+                return sqlite_cell_error(
+                    &"overflow chain is broken or loops");
+            }
+            let start = (page - 1) * header.page_size;
+            if start + header.page_size > data.len() {
+                return sqlite_cell_error(
+                    &"overflow page past end of file");
+            }
+            let next_page = sqlite_u32be(data, start);
+            var take = usable - 4;
+            if take > remaining {
+                take = remaining;
+            }
+            payload += data.slice(start + 4,
+                start + 4 + take);
+            remaining = remaining - take;
+            page = next_page;
+            if remaining > 0 && page == 0 {
+                return sqlite_cell_error(
+                    &"overflow chain ends early");
+            }
+        }
+    }
+    let record = sqlite_parse_record(&payload, 0, total);
+    if !record.ok {
+        return sqlite_cell_error(&record.error);
+    }
+    var tail_rowid = 0;
+    if record.values.len() > 0
+        && &record.values[record.values.len() - 1].kind
+            == &"int" {
+        tail_rowid = record.values[
+            record.values.len() - 1].i;
+    }
+    return SqliteCell {
+        ok: true, error: "", rowid: tail_rowid,
+        payload_length: total, overflow_page: overflow_page,
+        record: record
+    };
+}
+fn sqlite_index_rows_rec(data: &String, page_number: Int,
+                         depth: Int,
+                         out: &mut List<SqliteCell>) -> Unit {
+    if depth > 64 || out.len() > 1000000 {
+        return;
+    }
+    let page = sqlite_parse_page(data, page_number);
+    if !page.ok {
+        return;
+    }
+    let pointers = sqlite_cell_pointers(data, page_number);
+    if page.page_type == 10 {
+        var i = 0;
+        while i < pointers.len() {
+            out.push(sqlite_clone_cell(
+                &sqlite_index_cell_at(data, pointers[i])));
+            i = i + 1;
+        }
+        return;
+    }
+    if page.page_type != 2 {
+        return;
+    }
+    var i = 0;
+    while i < pointers.len() {
+        if pointers[i] + 4 <= data.len() {
+            let child = sqlite_u32be(data, pointers[i]);
+            sqlite_index_rows_rec(data, child, depth + 1, out);
+            // Interior index cells are real entries, in key
+            // order between their child subtrees.
+            out.push(sqlite_clone_cell(&sqlite_index_cell_at(
+                data, pointers[i] + 4)));
+        }
+        i = i + 1;
+    }
+    sqlite_index_rows_rec(data, page.rightmost_pointer,
+        depth + 1, out);
+}
+// Every entry of the index b-tree rooted at `root_page`, in
+// key order. This is also how a WITHOUT ROWID table is read
+// raw: its root is an index b-tree and each record holds
+// the primary-key columns first (in PK order), then the
+// remaining stored columns in declaration order; there is
+// no rowid (the cell rowid field carries the last record
+// value when it is an integer, which for a plain index is
+// the rowid tail). sqlitew_rows in sqlite_write.yev maps
+// WITHOUT ROWID records back to declaration order.
+fn sqlite_index_rows(data: &String,
+                     root_page: Int) -> List<SqliteCell> {
+    var out: List<SqliteCell> = [];
+    sqlite_index_rows_rec(data, root_page, 0, &mut out);
+    return out;
+}
 // Schema entries (type, name, tbl_name, rootpage, sql) from
 // page 1 -- how a reader finds a table's root page.
 fn sqlite_schema_entries(data: &String) -> List<SqliteCell> {
