@@ -1,0 +1,14 @@
+// Runnable example for std/https.yev (see docs/std/https.md).
+// Build and run: yevc run examples/std/https.yev
+// Expected stdout:
+// content_type=text/html; charset=utf-8
+// docroot=/srv/www/index.html
+// segment=hello yev
+import "../../std/https.yev";
+
+fn main() -> Int {
+    println("content_type=" + https_content_type(&"index.html"));
+    println("docroot=" + https_docroot_path(&"/srv/www", &"/index.html"));
+    println("segment=" + https_decode_segment(&"hello%20yev"));
+    return 0;
+}

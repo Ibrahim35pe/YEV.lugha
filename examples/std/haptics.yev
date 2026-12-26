@@ -1,0 +1,16 @@
+// Runnable example for std/haptics.yev (see docs/std/haptics.md).
+// Build and run: yevc run examples/std/haptics.yev
+// Expected stdout:
+// total_ms=130
+// valid=true
+import "../../std/haptics.yev";
+
+fn main() -> Int {
+    var pattern = hap_pattern_new(&"tap");
+    hap_pattern_add(&mut pattern, 50, 80, 50);
+    hap_pattern_add_pause(&mut pattern, 30);
+    hap_pattern_add(&mut pattern, 50, 40, 50);
+    println("total_ms=" + to_string(hap_pattern_total_ms(&pattern)));
+    println("valid=" + to_string(hap_pattern_valid(&pattern)));
+    return 0;
+}

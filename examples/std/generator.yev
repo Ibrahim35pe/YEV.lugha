@@ -1,0 +1,25 @@
+// Runnable example for std/generator.yev (see docs/std/generator.md).
+// Build and run: yevc run examples/std/generator.yev
+// Expected stdout:
+// total=120
+// count=5
+import "../../std/generator.yev";
+
+fn square(x: Int) -> Int {
+    return x * x;
+}
+
+fn is_even(x: &Int) -> Bool {
+    return x % 2 == 0;
+}
+
+fn add(a: Int, b: Int) -> Int {
+    return a + b;
+}
+
+fn main() -> Int {
+    let total = gen_fold(gen_take(gen_map(gen_filter(gen_range(0, 1000000, 1), is_even), square), 5), 0, add);
+    println("total=" + to_string(total));
+    println("count=" + to_string(gen_count(gen_take(gen_range(0, 100, 1), 5))));
+    return 0;
+}

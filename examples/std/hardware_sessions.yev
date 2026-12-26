@@ -1,0 +1,14 @@
+// Runnable example for std/hardware_sessions.yev (see docs/std/hardware_sessions.md).
+// Build and run: yevc run examples/std/hardware_sessions.yev
+// Expected stdout:
+// kind=camera
+// valid=true
+// capture=true
+import "../../std/hardware_sessions.yev";
+
+fn main() -> Int {
+    println("kind=" + hs_kind_name(HS_CAMERA));
+    println("valid=" + to_string(hs_kind_valid(HS_CAMERA)));
+    println("capture=" + to_string(hs_is_capture(HS_CAMERA)));
+    return 0;
+}

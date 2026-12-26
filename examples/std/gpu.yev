@@ -1,0 +1,14 @@
+// Runnable example for std/gpu.yev (see docs/std/gpu.md).
+// Build and run: yevc run examples/std/gpu.yev
+// Expected stdout:
+// tier=vulkan
+// budget_us=16666
+// max_texture=4096
+import "../../std/gpu.yev";
+
+fn main() -> Int {
+    println("tier=" + gpu_tier_name(gpu_tier_from_facts(3200, 13, 8192)));
+    println("budget_us=" + to_string(gpu_frame_budget_us(60)));
+    println("max_texture=" + to_string(gpu_max_texture(2)));
+    return 0;
+}

@@ -1,0 +1,15 @@
+// Runnable example for std/graphics3d.yev (see docs/std/graphics3d.md).
+// Build and run: yevc run examples/std/graphics3d.yev
+// Expected stdout:
+// sum=5,7,9
+// rad=true
+import "../../std/graphics3d.yev";
+
+fn main() -> Int {
+    let a = g3_vec(1.0, 2.0, 3.0);
+    let b = g3_vec(4.0, 5.0, 6.0);
+    let sum = g3_vec_add(&a, &b);
+    println("sum=" + to_string(sum.x) + "," + to_string(sum.y) + "," + to_string(sum.z));
+    println("rad=" + to_string(g3_deg_to_rad(180.0) > 3.14));
+    return 0;
+}

@@ -1,0 +1,20 @@
+// Runnable example for std/ini.yev (see docs/std/ini.md).
+// Build and run: yevc run examples/std/ini.yev
+// Expected stdout:
+// name=yev
+// port=8080
+import "../../std/ini.yev";
+
+fn main() -> Int {
+    match ini_parse(&"[app]\nname = yev\nport = 8080\n") {
+        Ok(config) => {
+            println("name=" + ini_get_or(&config, &"app", &"name", &""));
+            match ini_get_int(&config, &"app", &"port") {
+                Some(port) => println("port=" + to_string(port)),
+                None => println("port missing"),
+            };
+        },
+        Err(e) => println("error=" + e),
+    };
+    return 0;
+}

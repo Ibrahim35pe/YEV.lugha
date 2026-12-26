@@ -1,0 +1,14 @@
+// Runnable example for std/localization.yev (see docs/std/localization.md).
+// Build and run: yevc run examples/std/localization.yev
+// Expected stdout:
+// arabic_rtl=true
+// english_rtl=false
+// contains_rtl=true
+import "../../std/localization.yev";
+
+fn main() -> Int {
+    println("arabic_rtl=" + to_string(loc_is_rtl_locale(&"ar-EG")));
+    println("english_rtl=" + to_string(loc_is_rtl_locale(&"en-US")));
+    println("contains_rtl=" + to_string(loc_contains_rtl(&"hello ا")));
+    return 0;
+}

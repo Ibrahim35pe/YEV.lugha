@@ -1,0 +1,15 @@
+// Runnable example for std/io.yev (see docs/std/io.md).
+// Build and run: yevc run examples/std/io.yev
+// Expected stdout:
+// path=docs/guide.md
+// absolute=true
+// valid=true
+import "../../std/io.yev";
+
+fn main() -> Int {
+    let path = path_join(&path_new(&"docs"), &path_new(&"guide.md"));
+    println("path=" + path_text(&path));
+    println("absolute=" + to_string(path_is_absolute(&path_new(&"/tmp/x"))));
+    println("valid=" + to_string(path_is_valid(&path)));
+    return 0;
+}

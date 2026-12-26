@@ -1,0 +1,14 @@
+// Runnable example for std/geo.yev (see docs/std/geo.md).
+// Build and run: yevc run examples/std/geo.yev
+// Expected stdout:
+// distance_km=true
+// bearing_northwest=true
+import "../../std/geo.yev";
+
+fn main() -> Int {
+    let cairo = geo_point(30.0444, 31.2357);
+    let alex = geo_point(31.2001, 29.9187);
+    println("distance_km=" + to_string(geo_distance_km(&cairo, &alex) > 170.0));
+    println("bearing_northwest=" + to_string(geo_bearing_deg(&cairo, &alex) > 270.0));
+    return 0;
+}

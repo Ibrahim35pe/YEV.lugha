@@ -1,0 +1,15 @@
+// Runnable example for std/http2.yev (see docs/std/http2.md).
+// Build and run: yevc run examples/std/http2.yev
+// Expected stdout:
+// error=NO_ERROR
+// header=content-type: text/plain
+// u16=4660
+import "../../std/http2.yev";
+
+fn main() -> Int {
+    println("error=" + http2_error_name(0));
+    let header = http2_header(&"content-type", &"text/plain");
+    println("header=" + header.name + ": " + header.value);
+    println("u16=" + to_string(http2_read_u16(&http2_u16be(4660), 0)));
+    return 0;
+}

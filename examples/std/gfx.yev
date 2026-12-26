@@ -1,0 +1,16 @@
+// Runnable example for std/gfx.yev (see docs/std/gfx.md).
+// Build and run: yevc run examples/std/gfx.yev
+// Expected stdout:
+// red=255
+// green=128
+// canvas=4x3
+import "../../std/gfx.yev";
+
+fn main() -> Int {
+    let color = gfx_rgb(255, 128, 0);
+    println("red=" + to_string(gfx_red_of(color)));
+    println("green=" + to_string(gfx_green_of(color)));
+    var canvas = gfx_canvas_new(4, 3, color);
+    println("canvas=" + to_string(canvas.w) + "x" + to_string(canvas.h));
+    return 0;
+}

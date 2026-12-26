@@ -1,0 +1,14 @@
+// Runnable example for std/kv.yev (see docs/std/kv.md).
+// Build and run: yevc run examples/std/kv.yev
+// Expected stdout:
+// greeting=hello
+// missing=
+import "../../std/kv.yev";
+
+fn main() -> Int {
+    let path = "yev_docs_kv_example.db";
+    kv_put(&path, &"greeting", &"hello");
+    println("greeting=" + kv_get(&path, &"greeting"));
+    println("missing=" + kv_get(&path, &"nope"));
+    return 0;
+}

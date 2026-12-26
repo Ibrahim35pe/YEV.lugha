@@ -1,0 +1,16 @@
+// Runnable example for std/location.yev (see docs/std/location.md).
+// Build and run: yevc run examples/std/location.yev
+// Expected stdout:
+// outcome=ok
+// permission=fine
+// provider=gps
+// blank=true
+import "../../std/location.yev";
+
+fn main() -> Int {
+    println("outcome=" + loc_outcome_name(LOC_OK));
+    println("permission=" + loc_permission_name(LOC_PERM_FINE));
+    println("provider=" + loc_provider_name(LOC_PROVIDER_GPS));
+    println("blank=" + to_string(loc_is_blank(&" ")));
+    return 0;
+}

@@ -1,0 +1,17 @@
+// Runnable example for std/http.yev (see docs/std/http.md).
+// Build and run: yevc run examples/std/http.yev
+// Expected stdout:
+// status=Not Found
+// method=GET
+// path=/items
+// query=page=2
+import "../../std/http.yev";
+
+fn main() -> Int {
+    println("status=" + http_status_text(404));
+    let request = "GET /items?page=2 HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    println("method=" + http_request_method(&request));
+    println("path=" + http_request_path(&request));
+    println("query=" + http_request_query(&request));
+    return 0;
+}

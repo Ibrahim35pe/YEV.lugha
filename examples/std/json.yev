@@ -1,0 +1,15 @@
+// Runnable example for std/json.yev (see docs/std/json.md).
+// Build and run: yevc run examples/std/json.yev
+// Expected stdout:
+// json={"name":"yev","tags":[1,2]}
+// built="hello"
+import "../../std/json.yev";
+
+fn main() -> Int {
+    match json_parse(&"{\"name\": \"yev\", \"tags\": [1, 2]}") {
+        Ok(value) => println("json=" + json_stringify(&value)),
+        Err(e) => println("error=" + e),
+    };
+    println("built=" + json_stringify(&json_string(&"hello")));
+    return 0;
+}

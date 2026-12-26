@@ -1,0 +1,12 @@
+// Runnable example for std/hash.yev (see docs/std/hash.md).
+// Build and run: yevc run examples/std/hash.yev
+// Expected stdout:
+// sha256_abc=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+// sha256_empty_len=64
+import "../../std/hash.yev";
+
+fn main() -> Int {
+    println("sha256_abc=" + sha256_hex(&"abc"));
+    println("sha256_empty_len=" + to_string(sha256_hex(&"").len()));
+    return 0;
+}

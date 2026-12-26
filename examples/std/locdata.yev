@@ -1,0 +1,12 @@
+// Runnable example for std/locdata.yev (see docs/std/locdata.md).
+// Build and run: yevc run examples/std/locdata.yev
+// Expected stdout:
+// locales=105
+// version_known=true
+import "../../std/locdata.yev";
+
+fn main() -> Int {
+    println("locales=" + to_string(locdata_locale_count()));
+    println("version_known=" + to_string(locdata_version().len() > 0));
+    return 0;
+}

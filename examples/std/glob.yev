@@ -1,0 +1,14 @@
+// Runnable example for std/glob.yev (see docs/std/glob.md).
+// Build and run: yevc run examples/std/glob.yev
+// Expected stdout:
+// match=true
+// no_match=false
+// question=true
+import "../../std/glob.yev";
+
+fn main() -> Int {
+    println("match=" + to_string(glob_match(&"*.yev", &"main.yev")));
+    println("no_match=" + to_string(glob_match(&"*.yev", &"main.rs")));
+    println("question=" + to_string(glob_match(&"file?.txt", &"file1.txt")));
+    return 0;
+}

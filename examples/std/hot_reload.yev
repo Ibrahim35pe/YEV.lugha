@@ -1,0 +1,16 @@
+// Runnable example for std/hot_reload.yev (see docs/std/hot_reload.md).
+// Build and run: yevc run examples/std/hot_reload.yev
+// Expected stdout:
+// checksum_stable=true
+// compat=0
+// generation=7
+import "../../std/hot_reload.yev";
+
+fn main() -> Int {
+    let snapshot = hr_snapshot_make(1, 7, &"count=3");
+    let parsed = hr_snapshot_parse(&snapshot);
+    println("checksum_stable=" + to_string(hr_checksum(&"yev") == hr_checksum(&"yev")));
+    println("compat=" + to_string(hr_schema_compat(1, 1)));
+    println("generation=" + to_string(parsed.generation));
+    return 0;
+}
