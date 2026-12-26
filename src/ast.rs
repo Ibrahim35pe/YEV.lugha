@@ -357,6 +357,9 @@ pub struct TraitDecl {
     pub methods: Vec<TraitMethod>,
     /// Associated types: (name, default, span).
     pub assoc_types: Vec<(String, Option<TypeExpr>, Span)>,
+    /// Written as `interface` rather than `trait`
+    /// (formatter only; the two are synonyms).
+    pub is_interface: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -384,6 +387,23 @@ pub struct Block {
     pub stmts: Vec<Stmt>,
     pub tail: Option<Box<Expr>>,
     pub span: Span,
+}
+
+/// One segment of an `if let` / `while let` chain as
+/// written (formatter only).
+#[derive(Clone, Debug)]
+pub enum LetChainSeg {
+    Pattern(Pattern, Expr),
+    Cond(Expr),
+}
+
+/// One segment of an interpolated string `f"...{expr}..."`
+/// as written (formatter only; a normal parse desugars to
+/// concatenation with `to_string`).
+#[derive(Clone, Debug)]
+pub enum InterpSeg {
+    Text(String),
+    Expr(Box<Expr>),
 }
 
 #[derive(Clone, Debug)]
@@ -453,6 +473,34 @@ pub enum Stmt {
         span: Span,
         mutable: bool,
         value: Expr,
+    },
+    /// `if let PAT = expr && cond { ... } else { ... }` as
+    /// written; formatter only (a normal parse desugars the
+    /// chain to nested `match`/`if`).
+    IfLet {
+        segs: Vec<LetChainSeg>,
+        then: Block,
+        els: Option<Box<StmtOrBlock>>,
+        span: Span,
+    },
+    /// `while let PAT = expr { ... }` as written; formatter
+    /// only (a normal parse desugars to `while true` + match).
+    WhileLet {
+        segs: Vec<LetChainSeg>,
+        body: Block,
+        label: Option<String>,
+        span: Span,
+    },
+    /// `let PAT = expr else { ... }` / irrefutable pattern
+    /// `let` as written; formatter only (a normal parse
+    /// desugars to a continuation match over the rest of
+    /// the block).
+    LetPattern {
+        pattern: Pattern,
+        mutable: bool,
+        value: Expr,
+        els: Option<Block>,
+        span: Span,
     },
     /// `guard let x = option else { ... }` as written;
     /// formatter only (a normal parse desugars to a
@@ -885,6 +933,11 @@ pub enum ExprKind {
     /// `Spread`); formatter only.
     SpreadList(Vec<Expr>),
     If(Box<Expr>, Block, Block),
+    /// `if let PAT = expr { ... } else { ... }` in value
+    /// position, as written; formatter only.
+    IfLet(Vec<LetChainSeg>, Block, Block),
+    /// Interpolated string as written; formatter only.
+    Interp(Vec<InterpSeg>),
     Match(Box<Expr>, Vec<Arm>),
     Block(Block),
 }
