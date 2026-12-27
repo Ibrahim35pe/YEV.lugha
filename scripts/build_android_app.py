@@ -126,6 +126,83 @@ def ensure_keystore(path):
          "-dname", "CN=YEV Debug,O=YEV,C=EG"])
 
 
+def audit_undefined_symbols(abi, lib):
+    """Fail the build if libyev.so references a symbol absent
+    from the API-21 bionic stubs. BIND_NOW resolves every
+    symbol at dlopen, so one glibc-only name (the closure35
+    crash: __errno_location) makes the app exit on tap
+    before any YEV code runs. Weak symbols are exempt."""
+    triple = {"arm64-v8a": "aarch64-linux-android",
+              "x86_64": "x86_64-linux-android"}[abi]
+    stub_dir = os.path.join(
+        ANDROID, "ndk/26.3.11579264/toolchains/llvm/prebuilt/"
+        "linux-x86_64/sysroot/usr/lib", triple, "21")
+    nm = os.path.join(NDK_BIN, "llvm-nm")
+    avail = set()
+    for name in ("libc.so", "liblog.so", "libandroid.so",
+                 "libdl.so", "libm.so"):
+        out = subprocess.run([nm, "-D", os.path.join(stub_dir, name)],
+                             capture_output=True, text=True)
+        for line in out.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 3:
+                avail.add(parts[2].split("@")[0])
+    out = subprocess.run([nm, "-D", lib],
+                         capture_output=True, text=True, check=True)
+    missing = []
+    for line in out.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == "U":
+            sym = parts[1].split("@")[0]
+            if sym not in avail:
+                missing.append(sym)
+    if missing:
+        raise SystemExit(
+            f"{abi}: undefined symbols absent from API-21 "
+            f"bionic (app would fail to load): {missing}")
+    print(f"symbol audit {abi}: all undefined symbols exist "
+          f"at API 21")
+    # closure36-f audits: 16 KiB LOAD alignment (16 KiB
+    # page devices refuse 4 KiB-aligned libraries) and the
+    # exact JNI/NativeActivity exports the Java shim and
+    # framework resolve by name.
+    readelf = os.path.join(NDK_BIN, "llvm-readelf")
+    out = subprocess.run([readelf, "-l", lib],
+                         capture_output=True, text=True,
+                         check=True).stdout
+    for line in out.splitlines():
+        parts = line.split()
+        if parts and parts[0] == "LOAD":
+            align = int(parts[-1], 16)
+            if align < 16384:
+                raise SystemExit(
+                    f"{abi}: LOAD align {hex(align)} < 16 KiB "
+                    f"(app would fail to load on 16 KiB-page "
+                    f"devices)")
+    out = subprocess.run([nm, "-D", "--defined-only", lib],
+                         capture_output=True, text=True,
+                         check=True).stdout
+    exported = {line.split()[-1] for line in out.splitlines()
+                if len(line.split()) >= 3}
+    required = {
+        "ANativeActivity_onCreate",
+        "Java_com_yev_tasks_YevActivity_nativeWarmIntent",
+        "Java_com_yev_tasks_YevActivity_nativePermissionResult",
+        "Java_com_yev_tasks_YevActivity_nativeFileResult",
+        "Java_com_yev_tasks_YevActivity_nativeOsSettings",
+        "Java_com_yev_tasks_YevActivity_nativeA11yTree",
+        "Java_com_yev_tasks_YevActivity_nativeA11yAction",
+        "Java_com_yev_tasks_YevActivity_nativeExportText",
+    }
+    absent = sorted(required - exported)
+    if absent:
+        raise SystemExit(
+            f"{abi}: missing JNI/NativeActivity exports "
+            f"{absent} (UnsatisfiedLinkError on tap)")
+    print(f"alignment+JNI audit {abi}: LOAD >= 16 KiB, "
+          f"all {len(required)} exports present")
+
+
 def build_native_libs(td):
     libs = {}
     src = os.path.join(APP_DIR, "yev_tasks.yev")
@@ -143,8 +220,13 @@ def build_native_libs(td):
              # globals PC-relative; bind them locally so the
              # shared library links on x86_64 as well as arm64.
              "-Wl,-Bsymbolic",
+             # 16 KiB page-size devices (Android 15+): LOAD
+             # segments must be 16 KiB aligned or the library
+             # fails to load and the app exits on tap.
+             "-Wl,-z,max-page-size=16384",
              "-o", lib, asm, bridge, "-llog", "-landroid"])
         run([os.path.join(NDK_BIN, "llvm-strip"), "--strip-all", lib])
+        audit_undefined_symbols(abi, lib)
         libs[abi] = lib
         print(f"native lib {abi}: {os.path.getsize(lib)} bytes")
     return libs
