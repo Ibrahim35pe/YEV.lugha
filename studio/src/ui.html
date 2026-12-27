@@ -690,27 +690,77 @@ async function preview() {
     setStatus("خطأ في المعاينة", "err");
   }
 }
+// The merged table needs both texts, but the editor holds
+// one at a time: remember the last manifest and the last
+// lockfile seen this session and send both, so pasting
+// yev.toml, clicking, then pasting yev.lock and clicking
+// again shows the annotated merged view (kinds, aliases,
+// unlocked requirements) instead of each half alone.
+let lastManifest = "";
+let lastLock = "";
+let lastVerify = null;
 async function packages() {
   setStatus("جارٍ قراءة الحزم…", "");
   try {
     const text = editor.value;
-    // Real yev.lock v2 (lock-version / dependency pins), or
-    // [[package]] blocks; anything else is a yev.toml manifest.
-    const isLock = /lock-version\s*=/.test(text) ||
-      /^\s*dependency\s*=/m.test(text) || text.includes("[[package]]");
-    const payload = isLock ? { lock: text } : { manifest: text };
+    // Closure22: a JSON verify bundle ({"verify":[{name,
+    // version, entry, manifest, signature, files:[{path,
+    // content|content_base64}]}]}) is remembered like the
+    // manifest/lockfile and sent with them; the viewer
+    // checks the supplied bytes against the lockfile
+    // sha256/signer pins. Nothing is fetched.
+    let bundle = null;
+    if (text.trimStart().startsWith("{")) {
+      try {
+        const parsed = JSON.parse(text);
+        if (Array.isArray(parsed.verify)) bundle = parsed.verify;
+      } catch (e) { /* not JSON: manifest/lock below */ }
+    }
+    if (bundle) {
+      lastVerify = bundle;
+    } else {
+      // Real yev.lock v2 (lock-version / dependency pins), or
+      // [[package]] blocks; anything else is a yev.toml manifest.
+      const isLock = /lock-version\s*=/.test(text) ||
+        /^\s*(dev-)?dependency\s*=/m.test(text) || text.includes("[[package]]");
+      if (isLock) { lastLock = text; } else { lastManifest = text; }
+    }
+    const payload = { manifest: lastManifest, lock: lastLock };
+    if (lastVerify) payload.verify = lastVerify;
     const data = await callApi("/api/packages", payload);
+    const integrityMark = p => {
+      switch (p.integrity) {
+        case "verified": return " ✓ integrity verified (sha256+signer)";
+        case "verified-unsigned": return " ✓ sha256 verified (unsigned)";
+        case "sha256-only": return " ~ sha256 verified, signature not supplied";
+        case "mismatch": return " ✗ INTEGRITY MISMATCH";
+        case "signature-invalid": return " ✗ SIGNATURE INVALID";
+        case "no-pin": return " ? no pin to verify against";
+        case "error": return " ! verify error (see below)";
+        default: return "";
+      }
+    };
     const lines = data.packages.map(p =>
-      p.name + " " + p.version +
+      (p.alias ? p.alias + " → " : "") + p.name + " " + p.version +
       (p.license ? " [" + p.license + "]" : "") +
       (p.source ? " @ " + p.source : "") +
       (p.checksum ? " sha256:" + p.checksum.slice(0, 12) + "…" : "") +
-      (p.signer ? " signed" : "") +
+      (p.signer ? " signed " + (p.signer_fingerprint || "") : "") +
+      integrityMark(p) +
       (p.kind && p.kind !== "direct" ? " (" + p.kind + ")" : "") +
       (p.locked ? "" : " (unlocked)"));
     for (const d of data.diagnostics || []) lines.push("! " + d);
     showOutput(lines.join("\n") || "(no packages)", "");
-    setStatus("الحزم: " + data.packages.length, "ok");
+    const bad = data.packages.filter(p =>
+      p.integrity === "mismatch" || p.integrity === "signature-invalid").length;
+    const parts = (lastManifest ? "yev.toml" : "") +
+      (lastManifest && lastLock ? " + " : "") +
+      (lastLock ? "yev.lock" : "") +
+      (lastVerify ? " + verify" : "");
+    setStatus("الحزم: " + data.packages.length +
+      " (" + parts + ")" +
+      (bad ? " — ⚠ " + bad + " integrity failure(s)" : ""),
+      bad ? "err" : "ok");
   } catch (err) {
     showOutput("", String(err));
     setStatus("خطأ في قراءة الحزم", "err");

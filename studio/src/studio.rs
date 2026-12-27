@@ -666,7 +666,17 @@ impl Studio {
     /// yev.toml manifest and yev.lock lockfile text and
     /// return the dependency table (name, version, source,
     /// license, checksum) the UI renders. Nothing is
-    /// fetched; this is a view over files the user supplies.
+    /// fetched — that stays by design; this is a view over
+    /// files the user supplies. Closure22: the request may
+    /// also carry `"verify": [...]` package bundles the
+    /// user supplies (name/version/entry, the package's
+    /// own manifest text, its files as `content` or
+    /// `content_base64`, and optionally the Ed25519
+    /// `signature` hex); each bundle is checked against
+    /// the lockfile's sha256/signer pins and the row
+    /// gains an `integrity` verdict. Verification never
+    /// fetches: no bundle, no verdict beyond
+    /// `not-provided`.
     fn packages(&self, request: &Request) -> Response {
         let body = match std::str::from_utf8(&request.body) {
             Ok(b) => b,
@@ -681,13 +691,17 @@ impl Studio {
         if manifest.len() > MAX_SOURCE || lock.len() > MAX_SOURCE {
             return Response::error(413, "manifest/lock text is over the size limit");
         }
-        if manifest.is_empty() && lock.is_empty() {
+        let verify = match parse_verify_bundles(&parsed) {
+            Ok(v) => v,
+            Err(e) => return Response::error(400, &e),
+        };
+        if manifest.is_empty() && lock.is_empty() && verify.is_empty() {
             return Response::error(
                 400,
                 "request needs \"manifest\" (yev.toml) and/or \"lock\" (yev.lock) text",
             );
         }
-        Response::json(200, packages_json(manifest, lock))
+        Response::json(200, packages_json_verify(manifest, lock, &verify))
     }
 
     /// Debugger panel backend: run the real `yevc debug` with a
@@ -968,15 +982,36 @@ fn valid_project_path(name: &str) -> bool {
 #[derive(Default, Clone)]
 struct PackageRow {
     name: String,
+    /// Manifest key(s) when the dependency is renamed
+    /// (`alias = { package = "real", ... }`); empty otherwise.
+    alias: String,
     version: String,
     source: String,
     license: String,
     checksum: String,
     signer: String,
-    /// direct | dev | target | transitive | member
+    /// Entry-hash pin from the lock dependency line
+    /// (third field), empty when the lock has none.
+    entry_hash: String,
+    /// Closure22 integrity verdict against a supplied
+    /// verify bundle: verified | verified-unsigned |
+    /// sha256-only | mismatch | signature-invalid |
+    /// no-pin | error | not-provided.
+    integrity: String,
+    /// Package digest computed from supplied bytes.
+    digest: String,
+    /// direct | dev | build | target | target-dev |
+    /// target-build | transitive | member
     kind: String,
     direct: bool,
     locked: bool,
+    /// Closure24: the manifest requirement text(s)
+    /// behind this row (`latest`, `^1.0.0`, …), so a
+    /// locked row shows what was asked for beside
+    /// what was pinned, and a dist-tag beside a
+    /// target requirement stays visible instead of
+    /// collapsing into the locked version.
+    requirement: String,
 }
 
 fn toml_string_value(raw: &str) -> String {
@@ -1003,6 +1038,127 @@ fn toml_field(text: &str, key: &str) -> Option<String> {
     None
 }
 
+/// One user-supplied package bundle for integrity
+/// verification (closure22). Bytes come from the request,
+/// never from the network or disk: the viewer fetches
+/// nothing, by design.
+struct VerifyPackage {
+    name: String,
+    version: String,
+    entry: String,
+    /// The package's own yev.toml text, when supplied;
+    /// its [package] name/version/entry must agree with
+    /// the bundle/lock row or the verdict is an error.
+    manifest: String,
+    signature: String,
+    files: Vec<(String, Vec<u8>)>,
+}
+
+const MAX_VERIFY_PACKAGES: usize = 64;
+const MAX_VERIFY_FILES: usize = 512;
+const MAX_VERIFY_BYTES: usize = 32 * 1024 * 1024;
+
+fn parse_verify_bundles(parsed: &Json) -> Result<Vec<VerifyPackage>, String> {
+    let Some(items) = parsed.get("verify") else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = items.as_arr() else {
+        return Err("\"verify\" must be an array of package bundles".to_string());
+    };
+    if items.len() > MAX_VERIFY_PACKAGES {
+        return Err(format!(
+            "\"verify\" holds more than {MAX_VERIFY_PACKAGES} packages"
+        ));
+    }
+    let mut out = Vec::new();
+    let mut total_bytes = 0usize;
+    for item in items {
+        let field = |key: &str| {
+            item.get(key)
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        let name = field("name");
+        if name.is_empty() {
+            return Err("each \"verify\" bundle needs a \"name\"".to_string());
+        }
+        let Some(file_items) = item.get("files").and_then(Json::as_arr) else {
+            return Err(format!("verify bundle `{name}` needs a \"files\" array"));
+        };
+        if file_items.len() > MAX_VERIFY_FILES {
+            return Err(format!(
+                "verify bundle `{name}` holds more than {MAX_VERIFY_FILES} files"
+            ));
+        }
+        let mut files = Vec::new();
+        for f in file_items {
+            let path = f.get("path").and_then(Json::as_str).unwrap_or("");
+            if path.is_empty()
+                || path.starts_with('/')
+                || path.split('/').any(|p| p == ".." || p.is_empty())
+            {
+                return Err(format!(
+                    "verify bundle `{name}` has an unsafe file path `{path}`"
+                ));
+            }
+            if files.iter().any(|(p, _): &(String, Vec<u8>)| p == path) {
+                return Err(format!("verify bundle `{name}` lists `{path}` twice"));
+            }
+            let bytes = if let Some(b64) = f.get("content_base64").and_then(Json::as_str) {
+                crate::base64::decode(b64)
+                    .map_err(|e| format!("verify bundle `{name}` file `{path}`: {e}"))?
+            } else if let Some(text) = f.get("content").and_then(Json::as_str) {
+                text.as_bytes().to_vec()
+            } else {
+                return Err(format!(
+                    "verify bundle `{name}` file `{path}` needs \"content\" or \"content_base64\""
+                ));
+            };
+            total_bytes += bytes.len();
+            if total_bytes > MAX_VERIFY_BYTES {
+                return Err("\"verify\" bundles are over the size limit".to_string());
+            }
+            files.push((path.to_string(), bytes));
+        }
+        out.push(VerifyPackage {
+            name,
+            version: field("version"),
+            entry: field("entry"),
+            manifest: field("manifest"),
+            signature: field("signature"),
+            files,
+        });
+    }
+    Ok(out)
+}
+
+/// [package] name/version/entry from a package's own
+/// manifest text (empty strings when absent).
+fn package_manifest_fields(manifest: &str) -> (String, String, String) {
+    let (mut name, mut version, mut entry) = (String::new(), String::new(), String::new());
+    let mut in_package = false;
+    for line in manifest.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_package = line.split('#').next().unwrap_or(line).trim() == "[package]";
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            match key.trim() {
+                "name" => name = toml_string_value(value),
+                "version" => version = toml_string_value(value),
+                "entry" => entry = toml_string_value(value),
+                _ => {}
+            }
+        }
+    }
+    (name, version, entry)
+}
+
 /// Package table for the Studio viewer (closure15 decision):
 /// the lockfile side parses the real `yev.lock` v2 format
 /// `yevc` writes (`dependency = "name version hash"`,
@@ -1013,50 +1169,208 @@ fn toml_field(text: &str, key: &str) -> Option<String> {
 /// format yevc never writes, so a real lockfile showed zero
 /// packages. `[[package]]` blocks are still accepted.
 /// Manifest rows are requirements ([dependencies],
-/// [dev-dependencies], [target.*.dependencies]); when a
+/// [dev-dependencies], [build-dependencies] and the
+/// [target.*.*] forms, labelled distinctly); a renamed
+/// dependency (`alias = { package = "real", ... }`) is
+/// keyed by its real package name -- the name the lockfile
+/// pins -- with the alias kept for display, so it annotates
+/// its lock row instead of appearing again as unlocked.
+/// Pins are applied after the whole lockfile is read (line
+/// order is not part of the format) and a pin naming no
+/// locked package, a conflicting duplicate pin, or a
+/// malformed member/dependency line is a diagnostic, never
+/// silently dropped. When a
 /// lockfile is supplied the resolved lock rows are the
 /// table (one row per name+version, so multi-version graphs
 /// stay visible), annotated with the manifest kind, plus
 /// any manifest requirement the lock does not cover
-/// (`locked:false`). Nothing is fetched or verified here;
-/// integrity checking stays with `yevc build`/`doctor`.
+/// (`locked:false`). Nothing is fetched here, by design.
+/// Closure22: `dev-dependency` lock lines (batch 21-b)
+/// parse as dev rows with their own sha256/signer pins;
+/// closure23: `build-dependency` / `optional-dependency`
+/// lock lines (batch 22-b) parse the same way as
+/// build/optional rows, pins included, and verify
+/// bundles check against them like dev pins. A manifest
+/// `optional = true` requirement is an optional row
+/// (target form: target-optional), not a direct one.
+/// and supplied verify bundles are checked against the
+/// pins: the package digest is recomputed exactly as
+/// `yevc` computes it (SHA-256 over the canonical
+/// payload of name/version/entry/entry-hash/per-file
+/// sha256+size+path) and compared with the
+/// `dependency-sha256` pin and the entry-hash pin; a
+/// supplied Ed25519 signature is verified against the
+/// `dependency-signer` pin over the same payload. The
+/// verdict lands on the row as `integrity`; a row with
+/// no bundle is `not-provided`, never silently "ok".
+#[cfg(test)]
 fn packages_json(manifest: &str, lock: &str) -> String {
+    packages_json_verify(manifest, lock, &[])
+}
+
+/// Closure24: quoted strings of a TOML array value
+/// (`["env", "network"]`, possibly accumulated over
+/// several lines by the caller).
+fn toml_string_array(value: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = value.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' || c == '\'' {
+            let mut item = String::new();
+            for next in chars.by_ref() {
+                if next == c {
+                    break;
+                }
+                item.push(next);
+            }
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn packages_json_verify(manifest: &str, lock: &str, verify: &[VerifyPackage]) -> String {
     let mut manifest_rows: Vec<PackageRow> = Vec::new();
     let mut section_kind = "";
+    // Closure24: the build-script trust surface
+    // ([package] build / [build] script, permissions,
+    // include / [scripts] build) and manifest
+    // diagnostics, surfaced beside the package table
+    // instead of invisible in the viewer.
+    let mut section_header = String::new();
+    let mut build_script = String::new();
+    let mut build_permissions: Vec<String> = Vec::new();
+    let mut build_includes: Vec<String> = Vec::new();
+    let mut manifest_diagnostics: Vec<String> = Vec::new();
+    let mut pending_array: Option<(String, String)> = None;
     for line in manifest.lines() {
         let line = line.trim();
         if line.starts_with('[') {
-            section_kind = if line == "[dependencies]" {
+            // A trailing comment does not change the section.
+            let header = line.split('#').next().unwrap_or(line).trim();
+            section_header = header.to_string();
+            section_kind = if header == "[dependencies]" {
                 "direct"
-            } else if line == "[dev-dependencies]" {
+            } else if header == "[dev-dependencies]" {
                 "dev"
-            } else if line.starts_with("[target.") && line.ends_with(".dependencies]") {
+            } else if header == "[build-dependencies]" {
+                "build"
+            } else if header == "[workspace.dependencies]" {
+                // Closure24: workspace-shared
+                // requirements are rows too, not
+                // invisible until a member inherits.
+                "workspace"
+            } else if header.starts_with("[target.") && header.ends_with(".dependencies]") {
                 "target"
-            } else if line.starts_with("[target.") && line.ends_with(".dev-dependencies]") {
-                "target"
+            } else if header.starts_with("[target.") && header.ends_with(".dev-dependencies]") {
+                "target-dev"
+            } else if header.starts_with("[target.") && header.ends_with(".build-dependencies]") {
+                "target-build"
             } else {
                 ""
             };
             continue;
         }
-        if section_kind.is_empty() || line.is_empty() || line.starts_with('#') {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // Closure24: multi-line [build] arrays
+        // (permissions/include) accumulate until ']'.
+        if let Some((key, mut acc)) = pending_array.take() {
+            acc.push(' ');
+            acc.push_str(line);
+            if line.contains(']') {
+                let values = toml_string_array(&acc);
+                if key == "permissions" {
+                    build_permissions = values;
+                } else {
+                    build_includes = values;
+                }
+            } else {
+                pending_array = Some((key, acc));
+            }
+            continue;
+        }
+        if section_kind.is_empty() {
+            if let Some((name, value)) = line.split_once('=') {
+                let key = name.trim();
+                let is_script_key = (section_header == "[package]" && key == "build")
+                    || (section_header == "[build]" && key == "script")
+                    || (section_header == "[scripts]" && key == "build");
+                if is_script_key {
+                    let script = toml_string_value(value);
+                    if !build_script.is_empty() && build_script != script {
+                        manifest_diagnostics.push(format!(
+                            "build script declared as both `{build_script}` and `{script}`"
+                        ));
+                    } else {
+                        build_script = script;
+                    }
+                } else if section_header == "[build]" && (key == "permissions" || key == "include")
+                {
+                    if value.contains(']') {
+                        let values = toml_string_array(value);
+                        if key == "permissions" {
+                            build_permissions = values;
+                        } else {
+                            build_includes = values;
+                        }
+                    } else {
+                        pending_array = Some((key.to_string(), value.to_string()));
+                    }
+                }
+            }
             continue;
         }
         if let Some((name, value)) = line.split_once('=') {
-            let name = name.trim().trim_matches('"').to_string();
-            if name.is_empty() {
+            let key = name.trim().trim_matches('"').to_string();
+            if key.is_empty() {
                 continue;
             }
+            // Renamed dependency: the lockfile pins the real
+            // package name, the manifest key is only an alias.
+            let real = toml_field(value, "package").unwrap_or_default();
+            let (name, alias) = if real.is_empty() || real == key {
+                (key, String::new())
+            } else {
+                (real, key)
+            };
             let version = toml_field(value, "version").unwrap_or_else(|| toml_string_value(value));
+            // Closure23: `optional = true` is its own
+            // kind, so an optional lock row annotates
+            // as optional instead of direct/target.
+            let optional = toml_field(value, "optional").is_some_and(|v| v == "true")
+                || value.contains("optional = true")
+                || value.contains("optional=true");
+            // Closure24: optional dev/build (and
+            // their target forms) keep both facts;
+            // before, an optional dev-dependency
+            // annotated its lock row as plain dev and
+            // the optional pin kind vanished.
+            let kind = if optional {
+                match section_kind {
+                    "direct" => "optional",
+                    "target" => "target-optional",
+                    "dev" => "optional-dev",
+                    "build" => "optional-build",
+                    "target-dev" => "target-optional-dev",
+                    "target-build" => "target-optional-build",
+                    other => other,
+                }
+            } else {
+                section_kind
+            };
             manifest_rows.push(PackageRow {
                 name,
+                alias,
+                requirement: version.clone(),
                 version,
                 source: toml_field(value, "source")
                     .or_else(|| toml_field(value, "path"))
                     .unwrap_or_default(),
                 license: toml_field(value, "license").unwrap_or_default(),
-                kind: section_kind.to_string(),
-                direct: section_kind == "direct",
+                kind: kind.to_string(),
+                direct: kind == "direct",
                 ..Default::default()
             });
         }
@@ -1064,7 +1378,17 @@ fn packages_json(manifest: &str, lock: &str) -> String {
 
     // Lockfile rows: real v2 lines plus [[package]] compat.
     let mut lock_rows: Vec<PackageRow> = Vec::new();
-    let mut diagnostics: Vec<String> = Vec::new();
+    // (is_sha256, pin key, pin value), applied after the
+    // whole lockfile is read so pin lines may precede the
+    // dependency lines they annotate.
+    let mut pins: Vec<(bool, String, String, String)> = Vec::new();
+    let mut diagnostics: Vec<String> = manifest_diagnostics;
+    if !build_includes.is_empty() && build_script.is_empty() {
+        diagnostics.push(
+            "[build] include declares generated files but no build script generates them"
+                .to_string(),
+        );
+    }
     let mut current: Option<PackageRow> = None;
     let flush = |current: &mut Option<PackageRow>, rows: &mut Vec<PackageRow>| {
         if let Some(row) = current.take() {
@@ -1110,58 +1434,120 @@ fn packages_json(manifest: &str, lock: &str) -> String {
                 diagnostics.push(format!("unsupported lock-version {value}"));
             }
             "member" => {
-                let mut parts = value.split_whitespace();
-                if let (Some(name), Some(version)) = (parts.next(), parts.next()) {
-                    lock_rows.push(PackageRow {
-                        name: name.to_string(),
-                        version: version.to_string(),
-                        kind: "member".to_string(),
-                        locked: true,
-                        ..Default::default()
-                    });
+                let parts: Vec<&str> = value.split_whitespace().collect();
+                if parts.len() == 2 {
+                    if lock_rows
+                        .iter()
+                        .any(|r| r.kind == "member" && r.name == parts[0])
+                    {
+                        diagnostics.push(format!("duplicate member pin: {value}"));
+                    } else {
+                        lock_rows.push(PackageRow {
+                            name: parts[0].to_string(),
+                            version: parts[1].to_string(),
+                            kind: "member".to_string(),
+                            locked: true,
+                            ..Default::default()
+                        });
+                    }
+                } else {
+                    diagnostics.push(format!("malformed member pin: {value}"));
                 }
             }
-            "dependency" => {
-                let mut parts = value.split_whitespace();
-                if let (Some(name), Some(version)) = (parts.next(), parts.next()) {
-                    lock_rows.push(PackageRow {
-                        name: name.to_string(),
-                        version: version.to_string(),
-                        kind: "transitive".to_string(),
-                        locked: true,
-                        ..Default::default()
-                    });
+            "dependency" | "dev-dependency" | "build-dependency" | "optional-dependency" => {
+                let parts: Vec<&str> = value.split_whitespace().collect();
+                if parts.len() == 2 || parts.len() == 3 {
+                    if lock_rows
+                        .iter()
+                        .any(|r| r.kind != "member" && r.name == parts[0] && r.version == parts[1])
+                    {
+                        diagnostics.push(format!("duplicate dependency pin: {value}"));
+                    } else {
+                        lock_rows.push(PackageRow {
+                            name: parts[0].to_string(),
+                            version: parts[1].to_string(),
+                            entry_hash: parts.get(2).unwrap_or(&"").to_string(),
+                            // Closure22: dev-only pins (21-b)
+                            // are dev rows, not invisible.
+                            // Closure23: build/optional pins
+                            // (22-b) likewise.
+                            kind: match key {
+                                "dev-dependency" => "dev",
+                                "build-dependency" => "build",
+                                "optional-dependency" => "optional",
+                                _ => "transitive",
+                            }
+                            .to_string(),
+                            locked: true,
+                            ..Default::default()
+                        });
+                    }
                 } else {
                     diagnostics.push(format!("malformed dependency pin: {value}"));
                 }
             }
-            "dependency-sha256" | "dependency-signer" => {
-                let mut parts = value.splitn(2, char::is_whitespace);
-                if let (Some(pin_key), Some(pin_value)) = (parts.next(), parts.next()) {
-                    let pin_value = pin_value.trim().to_string();
-                    // Pin key is `name`, or `name@version`
-                    // when the name resolves at several
-                    // versions; a bare name pin applies to
-                    // the (single) row of that name.
-                    let (pin_name, pin_version) = match pin_key.rsplit_once('@') {
-                        Some((n, v)) if !v.is_empty() => (n, Some(v)),
-                        _ => (pin_key, None),
-                    };
-                    for row in lock_rows.iter_mut().filter(|r| {
-                        r.name == pin_name && pin_version.is_none_or(|v| v == r.version)
-                    }) {
-                        if key == "dependency-sha256" {
-                            row.checksum = pin_value.clone();
-                        } else {
-                            row.signer = pin_value.clone();
-                        }
-                    }
+            "dependency-sha256"
+            | "dependency-signer"
+            | "dev-dependency-sha256"
+            | "dev-dependency-signer"
+            | "build-dependency-sha256"
+            | "build-dependency-signer"
+            | "optional-dependency-sha256"
+            | "optional-dependency-signer" => {
+                let parts: Vec<&str> = value.split_whitespace().collect();
+                if parts.len() == 2 {
+                    pins.push((
+                        key.ends_with("-sha256"),
+                        parts[0].to_string(),
+                        parts[1].to_string(),
+                        key.to_string(),
+                    ));
+                } else {
+                    diagnostics.push(format!("malformed {key} pin: {value}"));
                 }
+            }
+            // Closure24: an unknown dependency-shaped
+            // lock key (a future pin kind) is a
+            // diagnostic, never silently dropped like
+            // build/optional pins once were.
+            other if other.contains("dependency") => {
+                diagnostics.push(format!("unsupported lock key `{other}`"));
             }
             _ => {}
         }
     }
     flush(&mut current, &mut lock_rows);
+    for (is_sha256, pin_key, pin_value, pin_label) in &pins {
+        // Pin key is `name`, or `name@version` when the name
+        // resolves at several versions; a bare name pin
+        // applies to the (single) row of that name.
+        let (pin_name, pin_version) = match pin_key.rsplit_once('@') {
+            Some((n, v)) if !v.is_empty() => (n, Some(v)),
+            _ => (pin_key.as_str(), None),
+        };
+        let mut matched = false;
+        for row in lock_rows
+            .iter_mut()
+            .filter(|r| r.name == pin_name && pin_version.is_none_or(|v| v == r.version))
+        {
+            matched = true;
+            let slot = if *is_sha256 {
+                &mut row.checksum
+            } else {
+                &mut row.signer
+            };
+            if !slot.is_empty() && *slot != *pin_value {
+                diagnostics.push(format!("conflicting {pin_label} pin for {pin_key}"));
+            } else {
+                *slot = pin_value.clone();
+            }
+        }
+        if !matched {
+            diagnostics.push(format!(
+                "{pin_label} pin for {pin_key} has no dependency pin"
+            ));
+        }
+    }
     if !lock.trim().is_empty() && lock_rows.is_empty() {
         diagnostics.push("no packages parsed from lockfile text".to_string());
     }
@@ -1170,8 +1556,28 @@ fn packages_json(manifest: &str, lock: &str) -> String {
     if lock_rows.is_empty() {
         rows = manifest_rows;
     } else {
+        // Strongest requirement kind wins when one package is
+        // required several ways (direct + dev, two aliases).
+        let kind_rank = |kind: &str| match kind {
+            "direct" => 0,
+            "build" => 1,
+            "target" => 2,
+            "dev" => 3,
+            "target-build" => 4,
+            "target-dev" => 5,
+            "optional" => 6,
+            "target-optional" => 7,
+            "workspace" => 8,
+            "optional-dev" | "optional-build" => 9,
+            "target-optional-dev" | "target-optional-build" => 10,
+            _ => 11,
+        };
         for mut row in lock_rows {
-            if let Some(req) = manifest_rows.iter().find(|r| r.name == row.name) {
+            let reqs: Vec<&PackageRow> = manifest_rows
+                .iter()
+                .filter(|r| r.name == row.name)
+                .collect();
+            if let Some(req) = reqs.iter().min_by_key(|r| kind_rank(&r.kind)) {
                 row.kind = req.kind.clone();
                 row.direct = req.direct;
                 if row.license.is_empty() {
@@ -1181,6 +1587,28 @@ fn packages_json(manifest: &str, lock: &str) -> String {
                     row.source = req.source.clone();
                 }
             }
+            // Closure24: every distinct manifest
+            // requirement behind this pin, kind-tagged
+            // when several declarations apply.
+            let mut req_texts: Vec<String> = Vec::new();
+            for req in &reqs {
+                let text = if reqs.len() > 1 {
+                    format!("{} {}", req.kind, req.requirement)
+                } else {
+                    req.requirement.clone()
+                };
+                if !req.requirement.is_empty() && !req_texts.contains(&text) {
+                    req_texts.push(text);
+                }
+            }
+            row.requirement = req_texts.join("; ");
+            let mut aliases: Vec<&str> = Vec::new();
+            for req in &reqs {
+                if !req.alias.is_empty() && !aliases.contains(&req.alias.as_str()) {
+                    aliases.push(req.alias.as_str());
+                }
+            }
+            row.alias = aliases.join(", ");
             rows.push(row);
         }
         // Requirements the lock does not cover stay visible,
@@ -1191,28 +1619,200 @@ fn packages_json(manifest: &str, lock: &str) -> String {
             }
         }
     }
+    // Closure22: integrity verdicts from supplied bundles.
+    for row in rows.iter_mut() {
+        row.integrity = "not-provided".to_string();
+    }
+    for bundle in verify {
+        let (m_name, m_version, m_entry) = package_manifest_fields(&bundle.manifest);
+        let version = if !bundle.version.is_empty() {
+            bundle.version.clone()
+        } else {
+            m_version.clone()
+        };
+        let Some(row) = rows
+            .iter_mut()
+            .find(|r| r.name == bundle.name && (version.is_empty() || r.version == version))
+        else {
+            diagnostics.push(format!(
+                "verify bundle for {} {} matches no package row",
+                bundle.name,
+                if version.is_empty() {
+                    "(any version)"
+                } else {
+                    &version
+                }
+            ));
+            continue;
+        };
+        if row.integrity != "not-provided" {
+            diagnostics.push(format!(
+                "duplicate verify bundle for {} {}",
+                row.name, row.version
+            ));
+            continue;
+        }
+        let entry = if !bundle.entry.is_empty() {
+            bundle.entry.clone()
+        } else if !m_entry.is_empty() {
+            m_entry.clone()
+        } else {
+            "src/main.yev".to_string()
+        };
+        let fail = |row: &mut PackageRow, diagnostics: &mut Vec<String>, why: String| {
+            row.integrity = "error".to_string();
+            diagnostics.push(format!("verify {} {}: {why}", row.name, row.version));
+        };
+        if !m_name.is_empty() && m_name != bundle.name {
+            fail(
+                row,
+                &mut diagnostics,
+                format!("supplied manifest names package `{m_name}`"),
+            );
+            continue;
+        }
+        if !m_version.is_empty() && !row.version.is_empty() && m_version != row.version {
+            fail(
+                row,
+                &mut diagnostics,
+                format!(
+                    "supplied manifest version {m_version} != locked {}",
+                    row.version
+                ),
+            );
+            continue;
+        }
+        let Some((_, entry_bytes)) = bundle.files.iter().find(|(p, _)| *p == entry) else {
+            fail(
+                row,
+                &mut diagnostics,
+                format!("entry file `{entry}` is not in the supplied files"),
+            );
+            continue;
+        };
+        let entry_hash = crate::hash::fnv_hash(entry_bytes);
+        let package_files: Vec<crate::sign::PackageFile> = bundle
+            .files
+            .iter()
+            .map(|(path, bytes)| crate::sign::PackageFile {
+                path: path.clone(),
+                sha256: crate::hash::sha256_hex(bytes),
+                size: bytes.len() as u64,
+            })
+            .collect();
+        let payload = crate::sign::canonical_package_payload(
+            &row.name,
+            &row.version,
+            &entry,
+            &entry_hash,
+            &package_files,
+        );
+        row.digest = crate::hash::sha256_hex(&payload);
+        if row.checksum.is_empty() && row.entry_hash.is_empty() {
+            row.integrity = "no-pin".to_string();
+            diagnostics.push(format!(
+                "verify {} {}: lockfile has no sha256/entry-hash pin to check against",
+                row.name, row.version
+            ));
+            continue;
+        }
+        let sha_ok = row.checksum.is_empty()
+            || crate::hash::token_eq(&row.digest, &row.checksum.to_ascii_lowercase());
+        let entry_ok = row.entry_hash.is_empty() || entry_hash == row.entry_hash;
+        if !sha_ok || !entry_ok {
+            row.integrity = "mismatch".to_string();
+            diagnostics.push(format!(
+                "verify {} {}: supplied bytes do not match the lockfile pin \
+                 (digest {}, pin {})",
+                row.name,
+                row.version,
+                &row.digest[..12.min(row.digest.len())],
+                &row.checksum[..12.min(row.checksum.len())]
+            ));
+            continue;
+        }
+        if row.signer.is_empty() {
+            row.integrity = "verified-unsigned".to_string();
+        } else if bundle.signature.is_empty() {
+            row.integrity = "sha256-only".to_string();
+            diagnostics.push(format!(
+                "verify {} {}: sha256 pin matches but no signature was supplied \
+                 for signer pin {}",
+                row.name,
+                row.version,
+                crate::sign::key_fingerprint(&row.signer)
+            ));
+        } else {
+            match crate::sign::verify_package_signature(
+                &row.name,
+                &row.version,
+                &entry,
+                &entry_hash,
+                &package_files,
+                &row.signer,
+                &bundle.signature,
+            ) {
+                Ok(_) => row.integrity = "verified".to_string(),
+                Err(e) => {
+                    row.integrity = "signature-invalid".to_string();
+                    diagnostics.push(format!("verify {} {}: {e}", row.name, row.version));
+                }
+            }
+        }
+    }
     rows.sort_by(|a, b| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
     let items: Vec<String> = rows
         .iter()
         .map(|r| {
             format!(
-                "{{\"name\":{},\"version\":{},\"source\":{},\"license\":{},\"checksum\":{},\"signer\":{},\"kind\":{},\"direct\":{},\"locked\":{}}}",
+                "{{\"name\":{},\"alias\":{},\"version\":{},\"source\":{},\"license\":{},\"checksum\":{},\"signer\":{},\"signer_fingerprint\":{},\"entry_hash\":{},\"digest\":{},\"integrity\":{},\"kind\":{},\"direct\":{},\"locked\":{},\"requirement\":{}}}",
                 json::quoted(&r.name),
+                json::quoted(&r.alias),
                 json::quoted(&r.version),
                 json::quoted(&r.source),
                 json::quoted(&r.license),
                 json::quoted(&r.checksum),
                 json::quoted(&r.signer),
+                json::quoted(&if r.signer.is_empty() {
+                    String::new()
+                } else {
+                    crate::sign::key_fingerprint(&r.signer)
+                }),
+                json::quoted(&r.entry_hash),
+                json::quoted(&r.digest),
+                json::quoted(&r.integrity),
                 json::quoted(&r.kind),
                 r.direct,
-                r.locked
+                r.locked,
+                json::quoted(&r.requirement)
             )
         })
         .collect();
     let diags: Vec<String> = diagnostics.iter().map(|d| json::quoted(d)).collect();
+    // Closure24: the build-script trust surface, or
+    // null when the manifest declares none.
+    let build_script_json =
+        if build_script.is_empty() && build_permissions.is_empty() && build_includes.is_empty() {
+            "null".to_string()
+        } else {
+            let quoted_list = |values: &[String]| {
+                values
+                    .iter()
+                    .map(|v| json::quoted(v))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            format!(
+                "{{\"script\":{},\"permissions\":[{}],\"include\":[{}]}}",
+                json::quoted(&build_script),
+                quoted_list(&build_permissions),
+                quoted_list(&build_includes)
+            )
+        };
     format!(
-        "{{\"ok\":true,\"phase\":\"packages\",\"packages\":[{}],\"diagnostics\":[{}]}}\n",
+        "{{\"ok\":true,\"phase\":\"packages\",\"packages\":[{}],\"build_script\":{},\"diagnostics\":[{}]}}\n",
         items.join(","),
+        build_script_json,
         diags.join(",")
     )
 }
@@ -1390,6 +1990,226 @@ mod tests {
         // Garbage lock text is a diagnostic, not silent zero.
         let bad = packages_json("", "hello\n");
         assert!(bad.contains("no packages parsed"), "{bad}");
+    }
+
+    #[test]
+    fn packages_renamed_build_target_and_pin_order() {
+        // Closure21-d: a renamed dependency annotates its
+        // real lock row (alias kept, no phantom unlocked
+        // row), build/target kinds are labelled distinctly,
+        // pins apply regardless of line order, and orphan /
+        // conflicting / duplicate pins are diagnostics.
+        let manifest = "[dependencies]\n\
+                        alias = { package = \"real\", version = \"^1.0.0\" }\n\
+                        real = \"^1.0.0\"\n\n\
+                        [build-dependencies]\ncodegen = \"^0.2.0\"\n\n\
+                        [target.'cfg(unix)'.dev-dependencies] # unix only\n\
+                        unixonly = \"^3.0.0\"\n";
+        let lock = "lock-version = \"2\"\n\
+                    dependency-sha256 = \"real aaaa1111\"\n\
+                    dependency = \"real 1.4.0 h1\"\n\
+                    dependency = \"real 1.4.0 h1\"\n\
+                    dependency-sha256 = \"real bbbb2222\"\n\
+                    dependency-sha256 = \"ghost cccc3333\"\n\
+                    dependency = \"codegen 0.2.1 h2\"\n\
+                    member = \"broken\"\n";
+        let json = packages_json(manifest, lock);
+        assert_eq!(json.matches("\"name\":").count(), 3, "{json}");
+        assert!(json.contains("\"alias\":\"alias\""), "{json}");
+        assert!(json.contains("\"checksum\":\"aaaa1111\""), "{json}");
+        assert!(json.contains("\"kind\":\"direct\""), "{json}");
+        assert!(json.contains("\"kind\":\"build\""), "{json}");
+        assert!(json.contains("\"kind\":\"target-dev\""), "{json}");
+        assert!(json.contains("\"locked\":false"), "{json}");
+        assert!(json.contains("duplicate dependency pin"), "{json}");
+        assert!(json.contains("conflicting dependency-sha256 pin"), "{json}");
+        assert!(
+            json.contains("pin for ghost has no dependency pin"),
+            "{json}"
+        );
+        assert!(json.contains("malformed member pin"), "{json}");
+    }
+
+    #[test]
+    fn packages_verify_bundles_and_dev_pins() {
+        // Closure22: dev-dependency lock lines parse as dev
+        // rows, and supplied bundles verify against the
+        // sha256/signer pins (digest recomputed as yevc
+        // computes it); tampering and missing bundles are
+        // named verdicts, never silent ok.
+        let entry = b"fn core_value() -> Int { return 1; }\n".to_vec();
+        let files = vec![crate::sign::PackageFile {
+            path: "src/main.yev".to_string(),
+            sha256: crate::hash::sha256_hex(&entry),
+            size: entry.len() as u64,
+        }];
+        let entry_hash = crate::hash::fnv_hash(&entry);
+        let payload = crate::sign::canonical_package_payload(
+            "core",
+            "1.2.0",
+            "src/main.yev",
+            &entry_hash,
+            &files,
+        );
+        let digest = crate::hash::sha256_hex(&payload);
+        let seed: [u8; 32] = crate::sign::hex_decode(
+            "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let (signer, signature) =
+            crate::sign::sign_package(&seed, "core", "1.2.0", "src/main.yev", &entry_hash, &files);
+        let lock = format!(
+            "lock-version = \"2\"\n\
+             dependency = \"core 1.2.0 {entry_hash}\"\n\
+             dependency-sha256 = \"core {digest}\"\n\
+             dependency-signer = \"core {signer}\"\n\
+             dev-dependency = \"helper 0.3.0 h9\"\n\
+             dev-dependency-sha256 = \"helper feedface\"\n\
+             build-dependency = \"codegen 0.2.1 hb\"\n\
+             build-dependency-sha256 = \"codegen cafebabe\"\n\
+             build-dependency-signer = \"codegen buildsigner\"\n\
+             optional-dependency = \"optlib 1.0.0 ho\"\n\
+             optional-dependency-sha256 = \"optlib 0123abcd\"\n\
+             optional-dependency-signer = \"optlib optsigner\"\n"
+        );
+        let bundle = VerifyPackage {
+            name: "core".to_string(),
+            version: "1.2.0".to_string(),
+            entry: String::new(),
+            manifest: "[package]\nname = \"core\"\nversion = \"1.2.0\"\n".to_string(),
+            signature: signature.clone(),
+            files: vec![("src/main.yev".to_string(), entry.clone())],
+        };
+        let json = packages_json_verify("", &lock, &[bundle]);
+        assert!(json.contains("\"integrity\":\"verified\""), "{json}");
+        assert!(json.contains("\"kind\":\"dev\""), "{json}");
+        assert!(json.contains("\"checksum\":\"feedface\""), "{json}");
+        // Closure23: build/optional pins parse as
+        // build/optional rows with checksum+signer.
+        assert!(json.contains("\"kind\":\"build\""), "{json}");
+        assert!(json.contains("\"checksum\":\"cafebabe\""), "{json}");
+        assert!(json.contains("\"signer\":\"buildsigner\""), "{json}");
+        assert!(json.contains("\"kind\":\"optional\""), "{json}");
+        assert!(json.contains("\"checksum\":\"0123abcd\""), "{json}");
+        assert!(json.contains("\"signer\":\"optsigner\""), "{json}");
+        // Manifest optional=true annotates optional,
+        // not direct; orphan build pin is a diagnostic.
+        let manifest = "[dependencies]\n\
+                        optlib = { version = \"^1.0.0\", optional = true }\n";
+        let json = packages_json(manifest, &lock);
+        assert_eq!(json.matches("\"kind\":\"optional\"").count(), 1, "{json}");
+        assert!(!json.contains("\"kind\":\"direct\""), "{json}");
+        let orphan = packages_json(
+            "",
+            "lock-version = \"2\"\n\
+             build-dependency-sha256 = \"ghost aaaa\"\n\
+             optional-dependency = \"broken\"\n",
+        );
+        assert!(
+            orphan.contains("build-dependency-sha256 pin for ghost has no dependency pin"),
+            "{orphan}"
+        );
+        assert!(
+            orphan.contains("malformed dependency pin: broken"),
+            "{orphan}"
+        );
+        // Verify bundles check build/optional pins
+        // exactly like dev pins.
+        let tool_entry = b"fn tool() -> Int { return 2; }\n".to_vec();
+        let tool_files = vec![crate::sign::PackageFile {
+            path: "src/main.yev".to_string(),
+            sha256: crate::hash::sha256_hex(&tool_entry),
+            size: tool_entry.len() as u64,
+        }];
+        let tool_hash = crate::hash::fnv_hash(&tool_entry);
+        let tool_digest = crate::hash::sha256_hex(&crate::sign::canonical_package_payload(
+            "codegen",
+            "0.2.1",
+            "src/main.yev",
+            &tool_hash,
+            &tool_files,
+        ));
+        let tool_lock = format!(
+            "lock-version = \"2\"\n\
+             build-dependency = \"codegen 0.2.1 {tool_hash}\"\n\
+             build-dependency-sha256 = \"codegen {tool_digest}\"\n\
+             optional-dependency = \"optlib 1.0.0 {tool_hash}\"\n\
+             optional-dependency-sha256 = \"optlib {tool_digest}\"\n"
+        );
+        let tool_bundle = VerifyPackage {
+            name: "codegen".to_string(),
+            version: "0.2.1".to_string(),
+            entry: String::new(),
+            manifest: String::new(),
+            signature: String::new(),
+            files: vec![("src/main.yev".to_string(), tool_entry.clone())],
+        };
+        let json = packages_json_verify("", &tool_lock, &[tool_bundle]);
+        assert!(
+            json.contains("\"integrity\":\"verified-unsigned\""),
+            "{json}"
+        );
+        assert!(json.contains("\"kind\":\"optional\""), "{json}");
+        assert!(json.contains("\"integrity\":\"not-provided\""), "{json}");
+        // Tampered bytes mismatch; no signature is sha256-only.
+        let tampered = VerifyPackage {
+            name: "core".to_string(),
+            version: String::new(),
+            entry: String::new(),
+            manifest: String::new(),
+            signature,
+            files: vec![("src/main.yev".to_string(), b"evil\n".to_vec())],
+        };
+        let json = packages_json_verify("", &lock, &[tampered]);
+        assert!(json.contains("\"integrity\":\"mismatch\""), "{json}");
+        let unsigned = VerifyPackage {
+            name: "core".to_string(),
+            version: String::new(),
+            entry: String::new(),
+            manifest: String::new(),
+            signature: String::new(),
+            files: vec![("src/main.yev".to_string(), entry)],
+        };
+        let json = packages_json_verify("", &lock, &[unsigned]);
+        assert!(json.contains("\"integrity\":\"sha256-only\""), "{json}");
+    }
+
+    #[test]
+    fn closure24_viewer_build_script_workspace_and_requirements() {
+        let manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\
+                        entry = \"src/main.yev\"\nbuild = \"build.yev\"\n\n\
+                        [build]\npermissions = [\"env\",\n  \"network\"]\n\
+                        include = [\"generated.yev\"]\n\n\
+                        [dependencies]\ncore = \"latest\"\n\n\
+                        [target.linux.dependencies]\ncore = \"^1.0.0\"\n\n\
+                        [workspace.dependencies]\nshared = \"^2.0.0\"\n\n\
+                        [dev-dependencies]\nhelper = { version = \"^0.3.0\", optional = true }\n";
+        let lock = "lock-version = \"2\"\n\
+                    dependency = \"core 1.4.0 h1\"\n\
+                    optional-dependency = \"helper 0.3.0 h2\"\n\
+                    target-dependency = \"ghost 9.9.9 h3\"\n";
+        let json = packages_json(manifest, lock);
+        assert!(
+            json.contains("\"build_script\":{\"script\":\"build.yev\""),
+            "{json}"
+        );
+        assert!(
+            json.contains("\"permissions\":[\"env\",\"network\"]"),
+            "{json}"
+        );
+        assert!(json.contains("\"include\":[\"generated.yev\"]"), "{json}");
+        assert!(json.contains("\"kind\":\"workspace\""), "{json}");
+        assert!(json.contains("direct latest; target ^1.0.0"), "{json}");
+        assert!(json.contains("\"kind\":\"optional-dev\""), "{json}");
+        assert!(
+            json.contains("unsupported lock key `target-dependency`"),
+            "{json}"
+        );
+        // Include without a script is a diagnostic.
+        let json = packages_json("[build]\ninclude = [\"generated.yev\"]\n", "");
+        assert!(json.contains("no build script generates them"), "{json}");
     }
 
     #[test]
