@@ -28,10 +28,6 @@
 use crate::ast::*;
 use crate::diag::Span;
 
-pub fn format_program(prog: &Program) -> String {
-    format_program_with_source(prog, "")
-}
-
 /// Format, preserving comments found in `source` (the text
 /// `prog` was parsed from).
 pub fn format_program_with_source(prog: &Program, source: &str) -> String {
@@ -7404,6 +7400,7 @@ fn member_prefix(
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
 
@@ -7808,11 +7805,8 @@ mod tests {
                    class Derived<T /* tp */> /* after-tp */ extends /* before-parent */ Base /* before-args */<Int /* arg */> implements /* before-impl */ Named /* after-impl */ { extra: Int, fn name(self: &Self) -> String { return \"d\"; } }\n\
                    fn main() -> Int { println(1); return 0; }\n";
         let once = fmt(src);
-        for want in [
-            "class Derived<T /* tp */> /* after-tp */ extends /* before-parent */ Base /* before-args */<Int /* arg */> implements /* before-impl */ Named /* after-impl */ {",
-        ] {
-            assert!(once.contains(want), "missing {want:?} in:\n{once}");
-        }
+        let want = "class Derived<T /* tp */> /* after-tp */ extends /* before-parent */ Base /* before-args */<Int /* arg */> implements /* before-impl */ Named /* after-impl */ {";
+        assert!(once.contains(want), "missing {want:?} in:\n{once}");
         assert_eq!(fmt(&once), once);
     }
 

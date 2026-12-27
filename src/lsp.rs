@@ -763,6 +763,7 @@ const BUILTINS: &[&str] = &[
     "sock_get_reuseaddr",
     "net_clear_error",
     "net_idna_to_ascii",
+    "net_dnssec_last_status",
     "net_search_domains",
     "tcp_connect_happy",
     "tcp_connect_start",
@@ -3011,6 +3012,7 @@ fn attributed_member_occurrences(
 /// unique in the declaring file (code-lens counts);
 /// references/rename for a shared name pass false, so
 /// unknown receivers are never guessed.
+#[cfg(test)]
 fn attributed_member_occurrences_ex(
     source: &str,
     name: &str,
@@ -5856,6 +5858,7 @@ const BUILTIN_SIGS: &[(&str, &str)] = &[
     ),
     ("net_clear_error", "fn net_clear_error() -> Int"),
     ("net_idna_to_ascii", "fn net_idna_to_ascii(host: String) -> String"),
+        ("net_dnssec_last_status", "fn net_dnssec_last_status() -> Int"),
     ("net_search_domains", "fn net_search_domains() -> String"),
     ("tcp_connect_happy", "fn tcp_connect_happy(host: String, port: Int, timeout_ms: Int, delay_ms: Int) -> Int"),
     ("tcp_connect_start", "fn tcp_connect_start(host: String, port: Int) -> Int"),
@@ -6339,17 +6342,6 @@ fn receiver_type_full(
         }
         _ => None,
     }
-}
-
-fn receiver_type(
-    source: &str,
-    toks: &[crate::lexer::Token],
-    dot_idx: usize,
-    pos: Span,
-    decls: &[DeclInfo],
-    locals: &[LocalInfo],
-) -> Option<String> {
-    receiver_type_full(source, toks, dot_idx, pos, decls, locals).map(|ty| base_type_name(&ty))
 }
 
 /// Member of `type_name` (following class `extends` chains),
