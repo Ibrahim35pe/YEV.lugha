@@ -145,7 +145,6 @@ mod host {
     const PTRACE_GETREGS: i64 = 12;
     const PTRACE_SETREGS: i64 = 13;
     const PTRACE_ATTACH: i64 = 16;
-    const PTRACE_DETACH: i64 = 17;
     const SIGTRAP: i32 = 5;
     const SIGSTOP: i32 = 19;
 
@@ -154,7 +153,6 @@ mod host {
         fn fork() -> i32;
         fn execv(path: *const u8, argv: *const *const u8) -> i32;
         fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
-        fn kill(pid: i32, sig: i32) -> i32;
         fn _exit(code: i32) -> !;
         fn raise(sig: i32) -> i32;
     }
@@ -313,11 +311,6 @@ mod host {
             pt(PTRACE_POKETEXT, pid, hit, (orig & !0xff) as u64 | 0xcc);
             pt(PTRACE_CONT, pid, 0, 0);
         }
-    }
-
-    pub fn detach_note(pid: i32) {
-        let _ = pt(PTRACE_DETACH, pid, 0, 0);
-        let _ = unsafe { kill(pid, 0) };
     }
 }
 

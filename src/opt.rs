@@ -61,25 +61,6 @@ pub struct OptStats {
     pub vectorized: usize,
 }
 
-impl OptStats {
-    pub fn total(&self) -> usize {
-        self.inlined
-            + self.dead_fns
-            + self.folded
-            + self.algebraic
-            + self.cse
-            + self.local_prop
-            + self.branches
-            + self.unreachable
-            + self.dead_stores
-            + self.dead_insts
-            + self.devirtualized
-            + self.escape_stacked
-            + self.unrolled
-            + self.vectorized
-    }
-}
-
 impl std::fmt::Display for OptStats {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
