@@ -12430,6 +12430,255 @@ yev_rt_io_chmod:
     jz .Lio_zero
     neg rax
     ret
+# ---- closure25-a: fd-based positioned I/O + POSIX locks ----
+# io_open_rw: rdi=&String path, rsi=create Bool -> Int fd or
+# -errno. O_RDWR|O_CLOEXEC, plus O_CREAT (0644 & umask) when
+# create. The fd is the caller's to close (io_close_fd);
+# POSIX byte-range locks taken on it are released when any
+# fd for the same file is closed in this process, so callers
+# must not open/close the same path while holding locks.
+    .globl yev_rt_io_open_rw
+yev_rt_io_open_rw:
+    mov rdx, 524290
+    test rsi, rsi
+    jz .Lio_orw_flags
+    mov rdx, 524354
+.Lio_orw_flags:
+    mov rsi, rdx
+    mov rdi, [rdi]
+    mov rdx, 420
+    mov rax, 2
+    syscall
+    ret
+# io_pread: rdi=fd, rsi=offset, rdx=length ->
+# Result<String, Int errno>. At most length bytes (short at
+# EOF); the file position is not used or changed.
+    .globl yev_rt_io_pread
+yev_rt_io_pread:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    cmp rdi, 0
+    jl .Lio_pr_einval
+    test rsi, rsi
+    js .Lio_pr_einval
+    test rdx, rdx
+    js .Lio_pr_einval
+    mov r12, rdi
+    mov r14, rsi
+    mov r15, rdx
+    lea rdi, [r15 + 16]
+    call yev_rt_alloc_zero
+    mov r13, rax
+    xor ebx, ebx
+.Lio_pr_loop:
+    cmp rbx, r15
+    jae .Lio_pr_done
+    mov rax, 17
+    mov rdi, r12
+    lea rsi, [r13 + rbx]
+    mov rdx, r15
+    sub rdx, rbx
+    lea r10, [r14 + rbx]
+    syscall
+    cmp rax, -4
+    je .Lio_pr_loop
+    test rax, rax
+    js .Lio_pr_err
+    jz .Lio_pr_done
+    add rbx, rax
+    jmp .Lio_pr_loop
+.Lio_pr_done:
+    mov edi, 24
+    call yev_rt_alloc_zero
+    mov [rax], r13
+    mov [rax + 8], rbx
+    lea rcx, [r15 + 16]
+    mov [rax + 16], rcx
+    mov rbx, rax
+    mov edi, 16
+    call yev_rt_alloc_zero
+    mov qword ptr [rax], 0
+    mov [rax + 8], rbx
+    jmp .Lio_pr_ret
+.Lio_pr_einval:
+    mov rax, -22
+.Lio_pr_err:
+    neg rax
+    mov rbx, rax
+    mov edi, 16
+    call yev_rt_alloc_zero
+    mov qword ptr [rax], 1
+    mov [rax + 8], rbx
+.Lio_pr_ret:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+# io_pwrite: rdi=fd, rsi=offset, rdx=&String contents ->
+# Int errno. Writes every byte at offset (extending the
+# file, zero-filling any gap) or reports the error.
+    .globl yev_rt_io_pwrite
+yev_rt_io_pwrite:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    cmp rdi, 0
+    jl .Lio_pw_einval
+    test rsi, rsi
+    js .Lio_pw_einval
+    mov r12, rdi
+    mov r14, rsi
+    mov r13, [rdx]
+    mov r15, [rdx + 8]
+    xor ebx, ebx
+.Lio_pw_loop:
+    cmp rbx, r15
+    jae .Lio_pw_ok
+    mov rax, 18
+    mov rdi, r12
+    lea rsi, [r13 + rbx]
+    mov rdx, r15
+    sub rdx, rbx
+    lea r10, [r14 + rbx]
+    syscall
+    cmp rax, -4
+    je .Lio_pw_loop
+    test rax, rax
+    jg .Lio_pw_advance
+    test rax, rax
+    jz .Lio_pw_eio
+    neg rax
+    jmp .Lio_pw_ret
+.Lio_pw_advance:
+    add rbx, rax
+    jmp .Lio_pw_loop
+.Lio_pw_eio:
+    mov rax, 5
+    jmp .Lio_pw_ret
+.Lio_pw_einval:
+    mov rax, 22
+    jmp .Lio_pw_ret
+.Lio_pw_ok:
+    xor eax, eax
+.Lio_pw_ret:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+# io_lock_range / io_unlock_range: rdi=fd, rsi=offset,
+# rdx=length, rcx=exclusive Bool (lock only) -> Int errno.
+# Non-blocking POSIX fcntl F_SETLK byte-range lock
+# (F_WRLCK when exclusive, F_RDLCK otherwise; F_UNLCK to
+# release). EACCES/EAGAIN when another process holds a
+# conflicting lock. struct flock (x86-64): l_type i16 @0,
+# l_whence i16 @2, l_start i64 @8, l_len i64 @16, l_pid @24.
+    .globl yev_rt_io_lock_range
+yev_rt_io_lock_range:
+    mov r8, rcx
+    test r8, r8
+    jz .Lio_lk_shared
+    mov r8, 1
+    jmp yev_io_lock_common
+.Lio_lk_shared:
+    xor r8d, r8d
+    jmp yev_io_lock_common
+    .globl yev_rt_io_unlock_range
+yev_rt_io_unlock_range:
+    mov r8, 2
+yev_io_lock_common:
+    cmp rdi, 0
+    jl .Lio_lk_einval
+    test rsi, rsi
+    js .Lio_lk_einval
+    cmp rdx, 0
+    jle .Lio_lk_einval
+    sub rsp, 40
+    mov dword ptr [rsp], r8d
+    mov dword ptr [rsp + 4], 0
+    mov [rsp + 8], rsi
+    mov [rsp + 16], rdx
+    mov dword ptr [rsp + 24], 0
+    mov dword ptr [rsp + 28], 0
+    mov rdx, rsp
+    mov rsi, 6
+    mov rax, 72
+    syscall
+    add rsp, 40
+    test rax, rax
+    jz .Lio_lk_ok
+    neg rax
+    ret
+.Lio_lk_ok:
+    xor eax, eax
+    ret
+.Lio_lk_einval:
+    mov rax, 22
+    ret
+# io_close_fd: rdi=fd -> Int errno.
+    .globl yev_rt_io_close_fd
+yev_rt_io_close_fd:
+    cmp rdi, 0
+    jl .Lio_cf_einval
+    mov rax, 3
+    syscall
+    test rax, rax
+    jz .Lio_cf_ok
+    neg rax
+    ret
+.Lio_cf_ok:
+    xor eax, eax
+    ret
+.Lio_cf_einval:
+    mov rax, 22
+    ret
+# io_fsync_fd: rdi=fd -> Int errno (fsync, EINTR retried).
+    .globl yev_rt_io_fsync_fd
+yev_rt_io_fsync_fd:
+    cmp rdi, 0
+    jl .Lio_ff_einval
+.Lio_ff_loop:
+    mov rax, 74
+    syscall
+    cmp rax, -4
+    je .Lio_ff_loop
+    test rax, rax
+    jz .Lio_ff_ok
+    neg rax
+    ret
+.Lio_ff_ok:
+    xor eax, eax
+    ret
+.Lio_ff_einval:
+    mov rax, 22
+    ret
+# io_ftruncate: rdi=fd, rsi=size -> Int errno.
+    .globl yev_rt_io_ftruncate
+yev_rt_io_ftruncate:
+    cmp rdi, 0
+    jl .Lio_ft_einval
+    test rsi, rsi
+    js .Lio_ft_einval
+    mov rax, 77
+    syscall
+    test rax, rax
+    jz .Lio_ft_ok
+    neg rax
+    ret
+.Lio_ft_ok:
+    xor eax, eax
+    ret
+.Lio_ft_einval:
+    mov rax, 22
+    ret
     .globl yev_rt_io_remove
 yev_rt_io_remove:
     mov rax, 87

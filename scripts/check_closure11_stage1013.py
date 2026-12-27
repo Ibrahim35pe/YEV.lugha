@@ -665,7 +665,9 @@ def main():
               int(nxt()) == match.start())
         check("byte span end", int(nxt()) == match.end())
         check("byte (?i-u) full match", nxt() == "true")
-        check("mixed (?-u) refused", nxt() == "false")
+        # Closure25: mixed byte/Unicode now compiles to
+        # one NFA instead of being refused.
+        check("mixed (?-u) accepted", nxt() == "true")
         check("scoped (?-u:...) whole pattern",
               nxt() == "true")
         check("unicode default not byte mode",
