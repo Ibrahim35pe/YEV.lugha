@@ -6883,7 +6883,7 @@ yev_w12_dns_query:
 # Frame: servers rsp+0 (128), ctx rsp+128 (64),
 # name rsp+192 (256), cname rsp+448 (256), hops rsp+704,
 # server count rsp+712, qtype rsp+720, srv idx rsp+728.
-yev_w12_dns_resolve:
+yev_w12_dns_resolve_plain:
     push rbx
     push r12
     push r13
@@ -7044,25 +7044,17 @@ yev_w12_resolve:
     test r8, r8
     jnz .Lw12_res_fail
 .Lw12_res_not_quad:
-    xor ecx, ecx
-.Lw13_res_idna_scan:
-    cmp rcx, r12
-    jae .Lw13_res_idna_done
-    cmp byte ptr [rbx + rcx], 128
-    jae .Lw13_res_idna_encode
-    inc rcx
-    jmp .Lw13_res_idna_scan
-.Lw13_res_idna_encode:
+    # Full UTS #46 processing for every name (closure34a):
+    # mapping, NFC, validation, A-label conversion.
     mov rdi, rbx
     mov rsi, r12
     lea rdx, [rsp + 80]
     mov rcx, 512
-    call yev_w13_idna_encode
+    call yev_w34_idna_encode
     cmp rax, -1
     je .Lw12_res_fail
     lea rbx, [rsp + 80]
     mov r12, rax
-.Lw13_res_idna_done:
     mov rdi, rbx
     mov rsi, r12
     lea rdx, [rip + .Lw12_str_localhost]
@@ -9537,9 +9529,10 @@ yev_rt_udp_shutdown:
     xor eax, eax
     ret
 
-# ---- IDNA (RFC 3492 punycode; declared subset of UTS #46:
-# ---- ASCII + Latin-1 + Greek + Cyrillic simple lowercasing,
-# ---- LDH validation, no bidi/joiner/context rules) ----
+# ---- IDNA wave-13 helpers (RFC 3492 punycode adapt/digit
+# ---- are reused by closure34a; the wave-13 encoder was a
+# ---- declared UTS #46 subset and is superseded by the
+# ---- full closure34a UTS #46 processing below) ----
 
 # utf8_decode: rdi = ptr, rsi = len, rdx = out qwords
 # (cap 128) -> rax = codepoint count or -1 (strict: no
@@ -10137,7 +10130,7 @@ yev_rt_net_idna_to_ascii:
     mov rdi, rax
     lea rdx, [rsp + 8]
     mov rcx, 512
-    call yev_w13_idna_encode
+    call yev_w34_idna_encode
     cmp rax, -1
     je .Lw13_ia_fail
     mov rsi, rax
@@ -10151,6 +10144,16064 @@ yev_rt_net_idna_to_ascii:
     add rsp, 528
     pop rbx
     ret
+
+# ==== closure34a block begin ====
+# ==== closure34a logic begin ====
+# Closure batch 34 track A: full UTS #46 IDNA processing
+# and DNSSEC validation in the x86-64 runtime resolver
+# path (shared verbatim by the syscall and libc runtimes;
+# the self-host compiler embeds the same block). This
+# supersedes the wave-13 declared IDNA subset (ASCII +
+# Latin-1/Greek/Cyrillic lowercasing, no mapping table,
+# no bidi/joiner/context rules) and the unvalidated
+# wave-12 DNS stub.
+#
+# UTS #46 profile: nontransitional processing (deviation
+# characters ß, ς, ZWJ/ZWNJ keep their IDNA2008 meaning),
+# STD3 rules on, with one declared deviation kept for
+# resolver compatibility: underscore is accepted in
+# labels (service names such as _dmarc), as the wave-12
+# resolver always allowed. Mapping, IDNA2008 derived
+# properties, joining types, bidi classes, combining
+# classes and NFC decomposition/composition come from
+# the generated tables below (scripts/
+# gen_closure34a_tables.py; Python idna package tables +
+# unicodedata, verified against that oracle).
+#
+# DNSSEC profile: validating stub resolver. Queries go
+# to the configured nameservers with EDNS DO=1, CD=1
+# (the upstream AD bit is never trusted); the chain of
+# trust is walked from the root trust anchor (IANA
+# KSK-2017 + KSK-2024 DS) through DS/DNSKEY/RRSIG at
+# every zone cut, with NSEC/NSEC3 denial of existence,
+# wildcard proofs and CNAME/DNAME chasing. Algorithms
+# 5, 7, 8, 10, 13, 14, 15; DS digests 1, 2, 4. A proven
+# insecure delegation resolves; anything bogus or
+# indeterminate fails closed (no addresses). Overrides:
+# YEV_DNSSEC=off disables validation (plain wave-12
+# stub), YEV_DNSSEC_ANCHOR="zone=tag,alg,digest,hex[;..]"
+# replaces the anchor, YEV_DNS_NAMESERVER="ip[:port]"
+# replaces the nameserver list. /etc/hosts, localhost
+# and IP literals are not DNS and are not validated.
+# State is process-global BSS (like yev_w12_last_error);
+# resolution is not thread-safe, as before. The only
+# exported closure34a symbols are the resolver entry,
+# the status builtin, and yev_w34_idna_encode /
+# yev_w34_verify_signature for the check harness.
+
+    .section .bss
+yev_w34_cps: .zero 8192
+yev_w34_cps2: .zero 8192
+yev_w34_label: .zero 2048
+yev_w34_dnssec_status: .zero 8
+yev_w34_dns_port: .zero 8
+yev_w34_env_done: .zero 8
+yev_w34_dnssec_off: .zero 8
+yev_w34_anchor_zone: .zero 256
+yev_w34_anchor_zone_len: .zero 8
+yev_w34_anchor_ds: .zero 4096
+yev_w34_anchor_ds_len: .zero 8
+yev_w34_ns_entry: .zero 32
+yev_w34_ns_set: .zero 8
+    .text
+
+# u24: rdi = ptr -> rax = little-endian u24.
+yev_w34_u24:
+    movzx eax, byte ptr [rdi]
+    movzx ecx, byte ptr [rdi + 1]
+    shl rcx, 8
+    or rax, rcx
+    movzx ecx, byte ptr [rdi + 2]
+    shl rcx, 16
+    or rax, rcx
+    ret
+
+# map_lookup: rdi = cp -> rax = status byte, rdx =
+# kindlen byte, rcx = value (sign-extended). Binary
+# search over 12-byte entries.
+yev_w34_map_lookup:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    xor r12d, r12d
+    mov r13, [rip + .Lw34_map_n]
+.Lw34_ml_loop:
+    cmp r12, r13
+    jae .Lw34_ml_miss
+    mov rax, r12
+    add rax, r13
+    shr rax, 1
+    mov rcx, rax
+    shl rcx, 2
+    lea rcx, [rcx + rax * 8]
+    lea rdi, [rip + yev_w34_map_table]
+    add rdi, rcx
+    push rax
+    push rdi
+    call yev_w34_u24
+    pop rdi
+    pop rcx
+    cmp rbx, rax
+    jb .Lw34_ml_left
+    push rcx
+    push rdi
+    lea rdi, [rdi + 3]
+    call yev_w34_u24
+    pop rdi
+    pop rcx
+    cmp rbx, rax
+    ja .Lw34_ml_right
+    movzx eax, byte ptr [rdi + 6]
+    movzx edx, byte ptr [rdi + 7]
+    mov ecx, [rdi + 8]
+    shl rcx, 32
+    sar rcx, 32
+    jmp .Lw34_ml_ret
+.Lw34_ml_left:
+    mov r13, rcx
+    jmp .Lw34_ml_loop
+.Lw34_ml_right:
+    lea r12, [rcx + 1]
+    jmp .Lw34_ml_loop
+.Lw34_ml_miss:
+    mov rax, 88
+    xor edx, edx
+    xor ecx, ecx
+.Lw34_ml_ret:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# in_ranges: rdi = table, rsi = count, rdx = cp ->
+# rax = 1/0. 6-byte entries.
+yev_w34_in_ranges:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx, rdi
+    mov r12, rdx
+    xor r13d, r13d
+    mov r14, rsi
+.Lw34_ir_loop:
+    cmp r13, r14
+    jae .Lw34_ir_no
+    mov rax, r13
+    add rax, r14
+    shr rax, 1
+    mov rcx, rax
+    lea rcx, [rcx + rax * 2]
+    shl rcx, 1
+    lea rdi, [rbx + rcx]
+    push rax
+    push rdi
+    call yev_w34_u24
+    pop rdi
+    pop rcx
+    cmp r12, rax
+    jb .Lw34_ir_left
+    push rcx
+    push rdi
+    lea rdi, [rdi + 3]
+    call yev_w34_u24
+    pop rdi
+    pop rcx
+    cmp r12, rax
+    ja .Lw34_ir_right
+    mov rax, 1
+    jmp .Lw34_ir_ret
+.Lw34_ir_left:
+    mov r14, rcx
+    jmp .Lw34_ir_loop
+.Lw34_ir_right:
+    lea r13, [rcx + 1]
+    jmp .Lw34_ir_loop
+.Lw34_ir_no:
+    xor eax, eax
+.Lw34_ir_ret:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# class_lookup: rdi = table, rsi = count, rdx = cp ->
+# rax = class byte or 0. 8-byte entries.
+yev_w34_class_lookup:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx, rdi
+    mov r12, rdx
+    xor r13d, r13d
+    mov r14, rsi
+.Lw34_cl_loop:
+    cmp r13, r14
+    jae .Lw34_cl_no
+    mov rax, r13
+    add rax, r14
+    shr rax, 1
+    lea rdi, [rbx + rax * 8]
+    push rax
+    push rdi
+    call yev_w34_u24
+    pop rdi
+    pop rcx
+    cmp r12, rax
+    jb .Lw34_cl_left
+    push rcx
+    push rdi
+    lea rdi, [rdi + 3]
+    call yev_w34_u24
+    pop rdi
+    pop rcx
+    cmp r12, rax
+    ja .Lw34_cl_right
+    movzx eax, byte ptr [rdi + 6]
+    jmp .Lw34_cl_ret
+.Lw34_cl_left:
+    mov r14, rcx
+    jmp .Lw34_cl_loop
+.Lw34_cl_right:
+    lea r13, [rcx + 1]
+    jmp .Lw34_cl_loop
+.Lw34_cl_no:
+    xor eax, eax
+.Lw34_cl_ret:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# ccc: rdi = cp -> rax = combining class.
+yev_w34_ccc:
+    mov rdx, rdi
+    lea rdi, [rip + yev_w34_ccc_table]
+    mov rsi, [rip + .Lw34_ccc_n]
+    jmp yev_w34_class_lookup
+
+# bidi: rdi = cp -> rax = bidi class code, 0 when the
+# codepoint is unassigned in this Unicode version.
+yev_w34_bidi:
+    mov rdx, rdi
+    lea rdi, [rip + yev_w34_bidi_table]
+    mov rsi, [rip + .Lw34_bidi_n]
+    jmp yev_w34_class_lookup
+
+# joining: rdi = cp -> rax = joining type letter or 0.
+yev_w34_joining:
+    mov rdx, rdi
+    lea rdi, [rip + yev_w34_joining_table]
+    mov rsi, [rip + .Lw34_joining_n]
+    jmp yev_w34_class_lookup
+
+# script_is: rdi = table, rsi = count, rdx = cp -> 1/0.
+yev_w34_script_is:
+    jmp yev_w34_in_ranges
+
+# decomp_lookup: rdi = cp -> rax = pool offset or -1,
+# rdx = length. 8-byte entries keyed by cp.
+yev_w34_decomp_lookup:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    xor r12d, r12d
+    mov r13, [rip + .Lw34_decomp_n]
+.Lw34_dl_loop:
+    cmp r12, r13
+    jae .Lw34_dl_miss
+    mov rax, r12
+    add rax, r13
+    shr rax, 1
+    lea rdi, [rip + yev_w34_decomp_table]
+    lea rdi, [rdi + rax * 8]
+    push rax
+    push rdi
+    call yev_w34_u24
+    pop rdi
+    pop rcx
+    cmp rbx, rax
+    jb .Lw34_dl_left
+    ja .Lw34_dl_right
+    movzx edx, byte ptr [rdi + 6]
+    push rdx
+    lea rdi, [rdi + 3]
+    call yev_w34_u24
+    pop rdx
+    jmp .Lw34_dl_ret
+.Lw34_dl_left:
+    mov r13, rcx
+    jmp .Lw34_dl_loop
+.Lw34_dl_right:
+    lea r12, [rcx + 1]
+    jmp .Lw34_dl_loop
+.Lw34_dl_miss:
+    mov rax, -1
+    xor edx, edx
+.Lw34_dl_ret:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# comp_lookup: rdi = starter, rsi = second -> rax =
+# composite cp or -1. 9-byte entries sorted by pair.
+yev_w34_comp_lookup:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx, rdi
+    mov r12, rsi
+    xor r13d, r13d
+    mov r14, [rip + .Lw34_comp_n]
+.Lw34_cp_loop:
+    cmp r13, r14
+    jae .Lw34_cp_miss
+    mov rax, r13
+    add rax, r14
+    shr rax, 1
+    mov rcx, rax
+    lea rcx, [rcx + rax * 8]
+    lea rdi, [rip + yev_w34_comp_table]
+    add rdi, rcx
+    push rax
+    push rdi
+    call yev_w34_u24
+    pop rdi
+    pop rcx
+    cmp rbx, rax
+    jb .Lw34_cp_left
+    ja .Lw34_cp_right
+    push rcx
+    push rdi
+    lea rdi, [rdi + 3]
+    call yev_w34_u24
+    pop rdi
+    pop rcx
+    cmp r12, rax
+    jb .Lw34_cp_left
+    ja .Lw34_cp_right
+    lea rdi, [rdi + 6]
+    call yev_w34_u24
+    jmp .Lw34_cp_ret
+.Lw34_cp_left:
+    mov r14, rcx
+    jmp .Lw34_cp_loop
+.Lw34_cp_right:
+    lea r13, [rcx + 1]
+    jmp .Lw34_cp_loop
+.Lw34_cp_miss:
+    mov rax, -1
+.Lw34_cp_ret:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# nfc: rdi = in cps (u32), rsi = len, rdx = out cps,
+# rcx = cap -> rax = out len or -1. Full NFC: canonical
+# decomposition (Hangul algorithmic), canonical ordering,
+# primary composition.
+yev_w34_nfc:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 56
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov [rsp + 40], rcx
+    xor r14d, r14d
+    xor r15d, r15d
+.Lw34_nfc_decomp:
+    cmp r15, r12
+    jae .Lw34_nfc_order
+    mov edi, [rbx + r15 * 4]
+    cmp rdi, 44032
+    jb .Lw34_nfc_decomp_table
+    cmp rdi, 55203
+    ja .Lw34_nfc_decomp_table
+    # Hangul syllable: SIndex = cp - 0xAC00
+    mov rax, rdi
+    sub rax, 44032
+    mov rcx, 588
+    xor edx, edx
+    div rcx
+    # rax = LIndex, rdx = remainder
+    mov [rsp], rax
+    mov [rsp + 8], rdx
+    cmp r14, [rsp + 40]
+    jae .Lw34_nfc_fail
+    add rax, 4352
+    mov [r13 + r14 * 4], eax
+    inc r14
+    mov rax, [rsp + 8]
+    xor edx, edx
+    mov rcx, 28
+    div rcx
+    mov [rsp + 16], rdx
+    cmp r14, [rsp + 40]
+    jae .Lw34_nfc_fail
+    add rax, 4449
+    mov [r13 + r14 * 4], eax
+    inc r14
+    cmp qword ptr [rsp + 16], 0
+    je .Lw34_nfc_next
+    cmp r14, [rsp + 40]
+    jae .Lw34_nfc_fail
+    mov rax, [rsp + 16]
+    add rax, 4519
+    mov [r13 + r14 * 4], eax
+    inc r14
+    jmp .Lw34_nfc_next
+.Lw34_nfc_decomp_table:
+    push rdi
+    call yev_w34_decomp_lookup
+    pop rdi
+    cmp rax, -1
+    je .Lw34_nfc_single
+    # copy rdx cps from pool at offset rax
+    mov [rsp], rax
+    mov [rsp + 8], rdx
+    xor ecx, ecx
+.Lw34_nfc_copy:
+    cmp rcx, [rsp + 8]
+    jae .Lw34_nfc_next
+    cmp r14, [rsp + 40]
+    jae .Lw34_nfc_fail
+    mov rax, [rsp]
+    add rax, rcx
+    lea rax, [rax + rax * 2]
+    lea rdi, [rip + yev_w34_decomp_pool]
+    add rdi, rax
+    push rcx
+    call yev_w34_u24
+    pop rcx
+    mov [r13 + r14 * 4], eax
+    inc r14
+    inc rcx
+    jmp .Lw34_nfc_copy
+.Lw34_nfc_single:
+    cmp r14, [rsp + 40]
+    jae .Lw34_nfc_fail
+    mov [r13 + r14 * 4], edi
+    inc r14
+.Lw34_nfc_next:
+    inc r15
+    jmp .Lw34_nfc_decomp
+.Lw34_nfc_order:
+    # Stable insertion sort by ccc (canonical ordering):
+    # bubble each element left while prev ccc > its ccc
+    # and its ccc != 0.
+    mov r15, 1
+.Lw34_nfc_ord_i:
+    cmp r15, r14
+    jae .Lw34_nfc_compose
+    mov edi, [r13 + r15 * 4]
+    call yev_w34_ccc
+    test rax, rax
+    jz .Lw34_nfc_ord_next
+    mov [rsp], rax
+    mov rax, r15
+    mov [rsp + 8], rax
+.Lw34_nfc_ord_j:
+    cmp qword ptr [rsp + 8], 0
+    je .Lw34_nfc_ord_next
+    mov rax, [rsp + 8]
+    dec rax
+    mov edi, [r13 + rax * 4]
+    call yev_w34_ccc
+    cmp rax, [rsp]
+    jbe .Lw34_nfc_ord_next
+    # swap [j-1] and [j]
+    mov rax, [rsp + 8]
+    mov ecx, [r13 + rax * 4]
+    dec rax
+    mov edx, [r13 + rax * 4]
+    mov [r13 + rax * 4], ecx
+    inc rax
+    mov [r13 + rax * 4], edx
+    dec qword ptr [rsp + 8]
+    jmp .Lw34_nfc_ord_j
+.Lw34_nfc_ord_next:
+    inc r15
+    jmp .Lw34_nfc_ord_i
+.Lw34_nfc_compose:
+    # Composition in place: r15 = read idx, [rsp+24] =
+    # write len, [rsp+32] = last starter write idx or -1,
+    # [rsp+48] = last ccc seen since starter.
+    xor r15d, r15d
+    mov qword ptr [rsp + 24], 0
+    mov qword ptr [rsp + 32], -1
+    mov qword ptr [rsp + 48], 0
+.Lw34_nfc_comp_loop:
+    cmp r15, r14
+    jae .Lw34_nfc_done
+    mov edi, [r13 + r15 * 4]
+    mov [rsp], rdi
+    call yev_w34_ccc
+    mov [rsp + 8], rax
+    cmp qword ptr [rsp + 32], -1
+    je .Lw34_nfc_comp_emit
+    # Hangul composition first.
+    mov rax, [rsp + 32]
+    mov edi, [r13 + rax * 4]
+    cmp rdi, 4352
+    jb .Lw34_nfc_comp_table
+    cmp rdi, 4370
+    ja .Lw34_nfc_comp_lv
+    mov rax, [rsp]
+    cmp rax, 4449
+    jb .Lw34_nfc_comp_table
+    cmp rax, 4469
+    ja .Lw34_nfc_comp_table
+    # L + V -> LV syllable (only if not blocked: last
+    # ccc must be 0, which holds right after a starter)
+    cmp qword ptr [rsp + 48], 0
+    jne .Lw34_nfc_comp_table
+    sub rdi, 4352
+    mov rax, rdi
+    mov rcx, 588
+    imul rax, rcx
+    mov rcx, [rsp]
+    sub rcx, 4449
+    imul rcx, rcx
+    # rcx = VIndex * 28: recompute properly below
+    mov rcx, [rsp]
+    sub rcx, 4449
+    mov rdx, rcx
+    shl rcx, 5
+    sub rcx, rdx
+    sub rcx, rdx
+    sub rcx, rdx
+    sub rcx, rdx
+    add rax, rcx
+    add rax, 44032
+    mov rcx, [rsp + 32]
+    mov [r13 + rcx * 4], eax
+    jmp .Lw34_nfc_comp_next
+.Lw34_nfc_comp_lv:
+    cmp rdi, 44032
+    jb .Lw34_nfc_comp_table
+    cmp rdi, 55203
+    ja .Lw34_nfc_comp_table
+    mov rax, rdi
+    sub rax, 44032
+    xor edx, edx
+    mov rcx, 28
+    div rcx
+    test rdx, rdx
+    jnz .Lw34_nfc_comp_table
+    mov rax, [rsp]
+    cmp rax, 4520
+    jb .Lw34_nfc_comp_table
+    cmp rax, 4546
+    ja .Lw34_nfc_comp_table
+    cmp qword ptr [rsp + 48], 0
+    jne .Lw34_nfc_comp_table
+    mov rax, [rsp]
+    sub rax, 4519
+    add rax, rdi
+    mov rcx, [rsp + 32]
+    mov [r13 + rcx * 4], eax
+    jmp .Lw34_nfc_comp_next
+.Lw34_nfc_comp_table:
+    # Blocked if last ccc >= this ccc (and this ccc != 0
+    # or last ccc != 0): standard composition rule.
+    cmp qword ptr [rsp + 48], 0
+    je .Lw34_nfc_comp_try
+    mov rax, [rsp + 48]
+    cmp rax, [rsp + 8]
+    jae .Lw34_nfc_comp_emit
+.Lw34_nfc_comp_try:
+    mov rax, [rsp + 32]
+    mov edi, [r13 + rax * 4]
+    mov rsi, [rsp]
+    call yev_w34_comp_lookup
+    cmp rax, -1
+    je .Lw34_nfc_comp_emit
+    mov rcx, [rsp + 32]
+    mov [r13 + rcx * 4], eax
+    jmp .Lw34_nfc_comp_next
+.Lw34_nfc_comp_emit:
+    mov rax, [rsp + 24]
+    mov rcx, [rsp]
+    mov [r13 + rax * 4], ecx
+    cmp qword ptr [rsp + 8], 0
+    jne .Lw34_nfc_comp_emit_cc
+    mov [rsp + 32], rax
+.Lw34_nfc_comp_emit_cc:
+    mov rax, [rsp + 8]
+    mov [rsp + 48], rax
+    inc qword ptr [rsp + 24]
+.Lw34_nfc_comp_next:
+    inc r15
+    jmp .Lw34_nfc_comp_loop
+.Lw34_nfc_done:
+    mov rax, [rsp + 24]
+    jmp .Lw34_nfc_ret
+.Lw34_nfc_fail:
+    mov rax, -1
+.Lw34_nfc_ret:
+    add rsp, 56
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# contexto_ok: rdi = cps, rsi = len, rdx = pos -> 1/0.
+# RFC 5892 CONTEXTO rules as in the idna oracle.
+yev_w34_contexto_ok:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov eax, [rbx + r13 * 4]
+    cmp rax, 183
+    je .Lw34_co_middot
+    cmp rax, 885
+    je .Lw34_co_keraia
+    cmp rax, 1523
+    je .Lw34_co_hebrew
+    cmp rax, 1524
+    je .Lw34_co_hebrew
+    cmp rax, 12539
+    je .Lw34_co_katakana
+    cmp rax, 1632
+    jb .Lw34_co_no
+    cmp rax, 1641
+    jbe .Lw34_co_arabic_indic
+    cmp rax, 1776
+    jb .Lw34_co_no
+    cmp rax, 1785
+    jbe .Lw34_co_extended
+    jmp .Lw34_co_no
+.Lw34_co_middot:
+    test r13, r13
+    jz .Lw34_co_no
+    lea rax, [r13 + 1]
+    cmp rax, r12
+    jae .Lw34_co_no
+    mov rax, r13
+    dec rax
+    cmp dword ptr [rbx + rax * 4], 108
+    jne .Lw34_co_no
+    lea rax, [r13 + 1]
+    cmp dword ptr [rbx + rax * 4], 108
+    jne .Lw34_co_no
+    jmp .Lw34_co_yes
+.Lw34_co_keraia:
+    lea rax, [r13 + 1]
+    cmp rax, r12
+    jae .Lw34_co_no
+    cmp r12, 1
+    jbe .Lw34_co_no
+    mov edx, [rbx + rax * 4]
+    lea rdi, [rip + yev_w34_script_greek_table]
+    mov rsi, [rip + .Lw34_script_greek_n]
+    call yev_w34_in_ranges
+    jmp .Lw34_co_ret
+.Lw34_co_hebrew:
+    test r13, r13
+    jz .Lw34_co_no
+    mov rax, r13
+    dec rax
+    mov edx, [rbx + rax * 4]
+    lea rdi, [rip + yev_w34_script_hebrew_table]
+    mov rsi, [rip + .Lw34_script_hebrew_n]
+    call yev_w34_in_ranges
+    jmp .Lw34_co_ret
+.Lw34_co_katakana:
+    xor r14d, r14d
+.Lw34_co_kat_loop:
+    cmp r14, r12
+    jae .Lw34_co_no
+    mov eax, [rbx + r14 * 4]
+    cmp rax, 12539
+    je .Lw34_co_kat_next
+    mov rdx, rax
+    lea rdi, [rip + yev_w34_script_hiragana_table]
+    mov rsi, [rip + .Lw34_script_hiragana_n]
+    push rdx
+    call yev_w34_in_ranges
+    pop rdx
+    test rax, rax
+    jnz .Lw34_co_yes
+    lea rdi, [rip + yev_w34_script_katakana_table]
+    mov rsi, [rip + .Lw34_script_katakana_n]
+    push rdx
+    call yev_w34_in_ranges
+    pop rdx
+    test rax, rax
+    jnz .Lw34_co_yes
+    lea rdi, [rip + yev_w34_script_han_table]
+    mov rsi, [rip + .Lw34_script_han_n]
+    call yev_w34_in_ranges
+    test rax, rax
+    jnz .Lw34_co_yes
+.Lw34_co_kat_next:
+    inc r14
+    jmp .Lw34_co_kat_loop
+.Lw34_co_arabic_indic:
+    xor r14d, r14d
+.Lw34_co_ai_loop:
+    cmp r14, r12
+    jae .Lw34_co_yes
+    mov eax, [rbx + r14 * 4]
+    cmp rax, 1776
+    jb .Lw34_co_ai_next
+    cmp rax, 1785
+    jbe .Lw34_co_no
+.Lw34_co_ai_next:
+    inc r14
+    jmp .Lw34_co_ai_loop
+.Lw34_co_extended:
+    xor r14d, r14d
+.Lw34_co_ex_loop:
+    cmp r14, r12
+    jae .Lw34_co_yes
+    mov eax, [rbx + r14 * 4]
+    cmp rax, 1632
+    jb .Lw34_co_ex_next
+    cmp rax, 1641
+    jbe .Lw34_co_no
+.Lw34_co_ex_next:
+    inc r14
+    jmp .Lw34_co_ex_loop
+.Lw34_co_yes:
+    mov rax, 1
+    jmp .Lw34_co_ret
+.Lw34_co_no:
+    xor eax, eax
+.Lw34_co_ret:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# contextj_ok: rdi = cps, rsi = len, rdx = pos -> 1/0.
+# ZWNJ/ZWJ rules (RFC 5892 appendix A).
+yev_w34_contextj_ok:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov eax, [rbx + r13 * 4]
+    cmp rax, 8204
+    je .Lw34_cj_zwnj
+    cmp rax, 8205
+    je .Lw34_cj_zwj
+    xor eax, eax
+    jmp .Lw34_cj_ret
+.Lw34_cj_zwj:
+    test r13, r13
+    jz .Lw34_cj_no
+    mov rax, r13
+    dec rax
+    mov edi, [rbx + rax * 4]
+    call yev_w34_ccc
+    cmp rax, 9
+    je .Lw34_cj_yes
+    jmp .Lw34_cj_no
+.Lw34_cj_zwnj:
+    test r13, r13
+    jz .Lw34_cj_zwnj_scan
+    mov rax, r13
+    dec rax
+    mov edi, [rbx + rax * 4]
+    call yev_w34_ccc
+    cmp rax, 9
+    je .Lw34_cj_yes
+.Lw34_cj_zwnj_scan:
+    # Left: skip joining type T; need L or D.
+    mov r14, r13
+.Lw34_cj_left:
+    test r14, r14
+    jz .Lw34_cj_no
+    dec r14
+    mov edi, [rbx + r14 * 4]
+    call yev_w34_joining
+    cmp rax, 84
+    je .Lw34_cj_left
+    cmp rax, 76
+    je .Lw34_cj_right_init
+    cmp rax, 68
+    je .Lw34_cj_right_init
+    jmp .Lw34_cj_no
+.Lw34_cj_right_init:
+    lea r14, [r13 + 1]
+.Lw34_cj_right:
+    cmp r14, r12
+    jae .Lw34_cj_no
+    mov edi, [rbx + r14 * 4]
+    call yev_w34_joining
+    cmp rax, 84
+    je .Lw34_cj_right_next
+    cmp rax, 82
+    je .Lw34_cj_yes
+    cmp rax, 68
+    je .Lw34_cj_yes
+    jmp .Lw34_cj_no
+.Lw34_cj_right_next:
+    inc r14
+    jmp .Lw34_cj_right
+.Lw34_cj_yes:
+    mov rax, 1
+    jmp .Lw34_cj_ret
+.Lw34_cj_no:
+    xor eax, eax
+.Lw34_cj_ret:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# bidi_ok: rdi = cps, rsi = len -> 1/0. RFC 5893 rules
+# as applied by UTS #46 checkBidi (only when the label
+# contains an RTL character class R/AL/AN).
+yev_w34_bidi_ok:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 24
+    mov rbx, rdi
+    mov r12, rsi
+    xor r13d, r13d
+    xor r14d, r14d
+.Lw34_bd_scan:
+    cmp r13, r12
+    jae .Lw34_bd_scanned
+    mov edi, [rbx + r13 * 4]
+    call yev_w34_bidi
+    test rax, rax
+    jz .Lw34_bd_no
+    cmp rax, 2
+    je .Lw34_bd_rtl_found
+    cmp rax, 3
+    je .Lw34_bd_rtl_found
+    cmp rax, 4
+    je .Lw34_bd_rtl_found
+    inc r13
+    jmp .Lw34_bd_scan
+.Lw34_bd_rtl_found:
+    mov r14, 1
+.Lw34_bd_scanned:
+    test r14, r14
+    jz .Lw34_bd_yes
+    mov edi, [rbx]
+    call yev_w34_bidi
+    cmp rax, 2
+    je .Lw34_bd_rtl_label
+    cmp rax, 3
+    je .Lw34_bd_rtl_label
+    cmp rax, 1
+    je .Lw34_bd_ltr_label
+    jmp .Lw34_bd_no
+.Lw34_bd_rtl_label:
+    mov qword ptr [rsp], 1
+    jmp .Lw34_bd_loop_init
+.Lw34_bd_ltr_label:
+    mov qword ptr [rsp], 0
+.Lw34_bd_loop_init:
+    mov qword ptr [rsp + 8], 0
+    mov qword ptr [rsp + 16], 0
+    xor r13d, r13d
+.Lw34_bd_loop:
+    cmp r13, r12
+    jae .Lw34_bd_end
+    mov edi, [rbx + r13 * 4]
+    call yev_w34_bidi
+    mov r15, rax
+    cmp qword ptr [rsp], 1
+    je .Lw34_bd_rtl_rules
+    # LTR: allowed L EN ES CS ET ON BN NSM (1,5,6,7,8,9,10,11)
+    cmp r15, 1
+    je .Lw34_bd_ltr_ending
+    cmp r15, 5
+    je .Lw34_bd_ltr_ending
+    cmp r15, 6
+    je .Lw34_bd_ltr_mid
+    cmp r15, 7
+    je .Lw34_bd_ltr_mid
+    cmp r15, 8
+    je .Lw34_bd_ltr_mid
+    cmp r15, 9
+    je .Lw34_bd_ltr_mid
+    cmp r15, 10
+    je .Lw34_bd_ltr_mid
+    cmp r15, 11
+    je .Lw34_bd_next
+    jmp .Lw34_bd_no
+.Lw34_bd_ltr_ending:
+    mov qword ptr [rsp + 8], 1
+    jmp .Lw34_bd_next
+.Lw34_bd_ltr_mid:
+    mov qword ptr [rsp + 8], 0
+    jmp .Lw34_bd_next
+.Lw34_bd_rtl_rules:
+    # RTL: allowed R AL AN EN ES CS ET ON BN NSM
+    cmp r15, 2
+    je .Lw34_bd_rtl_ending
+    cmp r15, 3
+    je .Lw34_bd_rtl_ending
+    cmp r15, 4
+    je .Lw34_bd_rtl_num
+    cmp r15, 5
+    je .Lw34_bd_rtl_num
+    cmp r15, 6
+    je .Lw34_bd_rtl_mid
+    cmp r15, 7
+    je .Lw34_bd_rtl_mid
+    cmp r15, 8
+    je .Lw34_bd_rtl_mid
+    cmp r15, 9
+    je .Lw34_bd_rtl_mid
+    cmp r15, 10
+    je .Lw34_bd_rtl_mid
+    cmp r15, 11
+    je .Lw34_bd_next
+    jmp .Lw34_bd_no
+.Lw34_bd_rtl_ending:
+    mov qword ptr [rsp + 8], 1
+    jmp .Lw34_bd_next
+.Lw34_bd_rtl_num:
+    mov qword ptr [rsp + 8], 1
+    cmp qword ptr [rsp + 16], 0
+    je .Lw34_bd_num_set
+    cmp [rsp + 16], r15
+    jne .Lw34_bd_no
+    jmp .Lw34_bd_next
+.Lw34_bd_num_set:
+    mov [rsp + 16], r15
+    jmp .Lw34_bd_next
+.Lw34_bd_rtl_mid:
+    mov qword ptr [rsp + 8], 0
+.Lw34_bd_next:
+    inc r13
+    jmp .Lw34_bd_loop
+.Lw34_bd_end:
+    cmp qword ptr [rsp + 8], 1
+    jne .Lw34_bd_no
+.Lw34_bd_yes:
+    mov rax, 1
+    jmp .Lw34_bd_ret
+.Lw34_bd_no:
+    xor eax, eax
+.Lw34_bd_ret:
+    add rsp, 24
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# validate_label: rdi = cps, rsi = len -> 1/0. UTS #46
+# validate step for a U-label (already mapped + NFC):
+# hyphens, initial combiner, IDNA2008 properties with
+# context rules, bidi. Underscore is the one declared
+# resolver-compatibility exception.
+yev_w34_validate_label:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12, rsi
+    test r12, r12
+    jz .Lw34_vl_no
+    cmp dword ptr [rbx], 45
+    je .Lw34_vl_no
+    mov rax, r12
+    dec rax
+    cmp dword ptr [rbx + rax * 4], 45
+    je .Lw34_vl_no
+    cmp r12, 4
+    jb .Lw34_vl_hyphens_ok
+    cmp dword ptr [rbx + 8], 45
+    jne .Lw34_vl_hyphens_ok
+    cmp dword ptr [rbx + 12], 45
+    je .Lw34_vl_no
+.Lw34_vl_hyphens_ok:
+    mov edx, [rbx]
+    lea rdi, [rip + yev_w34_mark_table]
+    mov rsi, [rip + .Lw34_mark_n]
+    call yev_w34_in_ranges
+    test rax, rax
+    jnz .Lw34_vl_no
+    xor r13d, r13d
+.Lw34_vl_loop:
+    cmp r13, r12
+    jae .Lw34_vl_bidi
+    mov eax, [rbx + r13 * 4]
+    cmp rax, 95
+    je .Lw34_vl_next
+    mov rdx, rax
+    lea rdi, [rip + yev_w34_pvalid_table]
+    mov rsi, [rip + .Lw34_pvalid_n]
+    push rdx
+    call yev_w34_in_ranges
+    pop rdx
+    test rax, rax
+    jnz .Lw34_vl_next
+    lea rdi, [rip + yev_w34_contextj_table]
+    mov rsi, [rip + .Lw34_contextj_n]
+    push rdx
+    call yev_w34_in_ranges
+    pop rdx
+    test rax, rax
+    jz .Lw34_vl_contexto
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    call yev_w34_contextj_ok
+    test rax, rax
+    jz .Lw34_vl_no
+    jmp .Lw34_vl_next
+.Lw34_vl_contexto:
+    lea rdi, [rip + yev_w34_contexto_table]
+    mov rsi, [rip + .Lw34_contexto_n]
+    call yev_w34_in_ranges
+    test rax, rax
+    jz .Lw34_vl_no
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    call yev_w34_contexto_ok
+    test rax, rax
+    jz .Lw34_vl_no
+.Lw34_vl_next:
+    inc r13
+    jmp .Lw34_vl_loop
+.Lw34_vl_bidi:
+    mov rdi, rbx
+    mov rsi, r12
+    call yev_w34_bidi_ok
+    jmp .Lw34_vl_ret
+.Lw34_vl_no:
+    xor eax, eax
+.Lw34_vl_ret:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# puny_encode: rdi = cps, rsi = len, rdx = out,
+# rcx = cap -> rax = out len or -1. RFC 3492 with the
+# xn-- prefix; caller validated the label.
+yev_w34_puny_encode:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 72
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov [rsp + 64], rcx
+    cmp rcx, 4
+    jb .Lw34_pe_fail
+    mov byte ptr [r13], 120
+    mov byte ptr [r13 + 1], 110
+    mov byte ptr [r13 + 2], 45
+    mov byte ptr [r13 + 3], 45
+    mov r15, 4
+    xor ecx, ecx
+    xor r8d, r8d
+.Lw34_pe_basic:
+    cmp rcx, r12
+    jae .Lw34_pe_basic_done
+    mov eax, [rbx + rcx * 4]
+    cmp rax, 128
+    jae .Lw34_pe_basic_next
+    cmp r15, [rsp + 64]
+    jae .Lw34_pe_fail
+    mov [r13 + r15], al
+    inc r15
+    inc r8
+.Lw34_pe_basic_next:
+    inc rcx
+    jmp .Lw34_pe_basic
+.Lw34_pe_basic_done:
+    mov [rsp], r8
+    test r8, r8
+    jz .Lw34_pe_init
+    cmp r15, [rsp + 64]
+    jae .Lw34_pe_fail
+    mov byte ptr [r13 + r15], 45
+    inc r15
+.Lw34_pe_init:
+    mov qword ptr [rsp + 8], 128
+    mov qword ptr [rsp + 16], 0
+    mov qword ptr [rsp + 24], 72
+    mov [rsp + 32], r8
+.Lw34_pe_loop:
+    mov rax, [rsp + 32]
+    cmp rax, r12
+    jae .Lw34_pe_done
+    mov qword ptr [rsp + 40], -1
+    xor ecx, ecx
+.Lw34_pe_find_m:
+    cmp rcx, r12
+    jae .Lw34_pe_m_done
+    mov eax, [rbx + rcx * 4]
+    cmp rax, [rsp + 8]
+    jb .Lw34_pe_m_next
+    cmp rax, [rsp + 40]
+    jae .Lw34_pe_m_next
+    mov [rsp + 40], rax
+.Lw34_pe_m_next:
+    inc rcx
+    jmp .Lw34_pe_find_m
+.Lw34_pe_m_done:
+    cmp qword ptr [rsp + 40], -1
+    je .Lw34_pe_fail
+    mov rax, [rsp + 40]
+    sub rax, [rsp + 8]
+    mov rcx, [rsp + 32]
+    inc rcx
+    imul rax, rcx
+    add [rsp + 16], rax
+    mov rax, [rsp + 40]
+    mov [rsp + 8], rax
+    xor r14d, r14d
+.Lw34_pe_each:
+    cmp r14, r12
+    jae .Lw34_pe_each_done
+    mov eax, [rbx + r14 * 4]
+    cmp rax, [rsp + 8]
+    jb .Lw34_pe_each_inc
+    ja .Lw34_pe_each_next
+    mov r8, [rsp + 16]
+    mov r9, 36
+.Lw34_pe_var:
+    mov rax, [rsp + 24]
+    cmp r9, rax
+    jbe .Lw34_pe_var_t1
+    mov rax, r9
+    sub rax, [rsp + 24]
+    cmp rax, 26
+    jae .Lw34_pe_var_t26
+    mov r10, rax
+    jmp .Lw34_pe_var_have_t
+.Lw34_pe_var_t1:
+    mov r10, 1
+    jmp .Lw34_pe_var_have_t
+.Lw34_pe_var_t26:
+    mov r10, 26
+.Lw34_pe_var_have_t:
+    cmp r8, r10
+    jb .Lw34_pe_var_last
+    mov rax, r8
+    sub rax, r10
+    mov r11, 36
+    sub r11, r10
+    xor edx, edx
+    div r11
+    mov r8, rax
+    mov rax, rdx
+    add rax, r10
+    call yev_w13_puny_digit
+    cmp r15, [rsp + 64]
+    jae .Lw34_pe_fail
+    mov [r13 + r15], al
+    inc r15
+    add r9, 36
+    jmp .Lw34_pe_var
+.Lw34_pe_var_last:
+    mov rax, r8
+    call yev_w13_puny_digit
+    cmp r15, [rsp + 64]
+    jae .Lw34_pe_fail
+    mov [r13 + r15], al
+    inc r15
+    mov rdi, [rsp + 16]
+    mov rsi, [rsp + 32]
+    inc rsi
+    xor edx, edx
+    mov rax, [rsp + 32]
+    cmp rax, [rsp]
+    jne .Lw34_pe_adapt
+    mov rdx, 1
+.Lw34_pe_adapt:
+    call yev_w13_puny_adapt
+    mov [rsp + 24], rax
+    mov qword ptr [rsp + 16], 0
+    inc qword ptr [rsp + 32]
+    jmp .Lw34_pe_each_next
+.Lw34_pe_each_inc:
+    inc qword ptr [rsp + 16]
+.Lw34_pe_each_next:
+    inc r14
+    jmp .Lw34_pe_each
+.Lw34_pe_each_done:
+    inc qword ptr [rsp + 16]
+    inc qword ptr [rsp + 8]
+    jmp .Lw34_pe_loop
+.Lw34_pe_done:
+    cmp r15, 63
+    ja .Lw34_pe_fail
+    mov rax, r15
+    jmp .Lw34_pe_ret
+.Lw34_pe_fail:
+    mov rax, -1
+.Lw34_pe_ret:
+    add rsp, 72
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# puny_decode: rdi = ptr (after xn--), rsi = len,
+# rdx = out cps, rcx = cap -> rax = cp count or -1.
+# RFC 3492 decode with overflow checks.
+yev_w34_puny_decode:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 72
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov [rsp + 64], rcx
+    # find last '-'
+    mov r14, -1
+    xor ecx, ecx
+.Lw34_pd_scan:
+    cmp rcx, r12
+    jae .Lw34_pd_scanned
+    cmp byte ptr [rbx + rcx], 45
+    jne .Lw34_pd_scan_next
+    mov r14, rcx
+.Lw34_pd_scan_next:
+    inc rcx
+    jmp .Lw34_pd_scan
+.Lw34_pd_scanned:
+    xor r15d, r15d
+    xor ecx, ecx
+    cmp r14, -1
+    je .Lw34_pd_init
+.Lw34_pd_basic:
+    cmp rcx, r14
+    jae .Lw34_pd_basic_done
+    movzx eax, byte ptr [rbx + rcx]
+    cmp rax, 128
+    jae .Lw34_pd_fail
+    cmp r15, [rsp + 64]
+    jae .Lw34_pd_fail
+    mov [r13 + r15 * 4], eax
+    inc r15
+    inc rcx
+    jmp .Lw34_pd_basic
+.Lw34_pd_basic_done:
+    lea rcx, [r14 + 1]
+.Lw34_pd_init:
+    mov [rsp], rcx
+    mov qword ptr [rsp + 8], 128
+    mov qword ptr [rsp + 16], 0
+    mov qword ptr [rsp + 24], 72
+.Lw34_pd_loop:
+    mov rax, [rsp]
+    cmp rax, r12
+    jae .Lw34_pd_done
+    mov rax, [rsp + 16]
+    mov [rsp + 32], rax
+    mov qword ptr [rsp + 40], 1
+    mov qword ptr [rsp + 48], 36
+.Lw34_pd_var:
+    mov rax, [rsp]
+    cmp rax, r12
+    jae .Lw34_pd_fail
+    movzx eax, byte ptr [rbx + rax]
+    inc qword ptr [rsp]
+    # digit value
+    cmp rax, 97
+    jb .Lw34_pd_digit_num
+    cmp rax, 122
+    ja .Lw34_pd_fail
+    sub rax, 97
+    jmp .Lw34_pd_digit_have
+.Lw34_pd_digit_num:
+    cmp rax, 65
+    jb .Lw34_pd_digit_num2
+    cmp rax, 90
+    ja .Lw34_pd_fail
+    sub rax, 65
+    jmp .Lw34_pd_digit_have
+.Lw34_pd_digit_num2:
+    cmp rax, 48
+    jb .Lw34_pd_fail
+    cmp rax, 57
+    ja .Lw34_pd_fail
+    sub rax, 22
+.Lw34_pd_digit_have:
+    mov rcx, rax
+    mov r10, [rsp + 40]
+    imul rax, r10
+    add [rsp + 16], rax
+    cmp qword ptr [rsp + 16], 0x7fffffff
+    ja .Lw34_pd_fail
+    mov rax, [rsp + 24]
+    cmp [rsp + 48], rax
+    jbe .Lw34_pd_t1
+    mov rax, [rsp + 48]
+    sub rax, [rsp + 24]
+    cmp rax, 26
+    jae .Lw34_pd_t26
+    mov r10, rax
+    jmp .Lw34_pd_have_t
+.Lw34_pd_t1:
+    mov r10, 1
+    jmp .Lw34_pd_have_t
+.Lw34_pd_t26:
+    mov r10, 26
+.Lw34_pd_have_t:
+    cmp rcx, r10
+    jb .Lw34_pd_var_done
+    mov rax, 36
+    sub rax, r10
+    mov r11, [rsp + 40]
+    imul rax, r11
+    mov [rsp + 40], rax
+    cmp rax, 0x7fffffff
+    ja .Lw34_pd_fail
+    add qword ptr [rsp + 48], 36
+    jmp .Lw34_pd_var
+.Lw34_pd_var_done:
+    mov rdi, [rsp + 16]
+    sub rdi, [rsp + 32]
+    lea rsi, [r15 + 1]
+    xor edx, edx
+    cmp qword ptr [rsp + 32], 0
+    jne .Lw34_pd_adapt
+    mov rdx, 1
+.Lw34_pd_adapt:
+    call yev_w13_puny_adapt
+    mov [rsp + 24], rax
+    lea rax, [r15 + 1]
+    mov rcx, rax
+    mov rax, [rsp + 16]
+    xor edx, edx
+    div rcx
+    add [rsp + 8], rax
+    cmp qword ptr [rsp + 8], 0x10ffff
+    ja .Lw34_pd_fail
+    mov rax, [rsp + 16]
+    xor edx, edx
+    div rcx
+    mov [rsp + 16], rdx
+    # insert cp [rsp+8] at position [rsp+16]
+    cmp r15, [rsp + 64]
+    jae .Lw34_pd_fail
+    mov rcx, r15
+.Lw34_pd_shift:
+    cmp rcx, [rsp + 16]
+    jbe .Lw34_pd_insert
+    mov rax, rcx
+    dec rax
+    mov eax, [r13 + rax * 4]
+    mov [r13 + rcx * 4], eax
+    dec rcx
+    jmp .Lw34_pd_shift
+.Lw34_pd_insert:
+    mov rax, [rsp + 16]
+    mov ecx, [rsp + 8]
+    mov [r13 + rax * 4], ecx
+    inc r15
+    inc qword ptr [rsp + 16]
+    jmp .Lw34_pd_loop
+.Lw34_pd_done:
+    mov rax, r15
+    jmp .Lw34_pd_ret
+.Lw34_pd_fail:
+    mov rax, -1
+.Lw34_pd_ret:
+    add rsp, 72
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# utf8_decode32: rdi = ptr, rsi = len, rdx = out cps,
+# rcx = cap -> rax = count or -1 (strict UTF-8).
+yev_w34_utf8_decode32:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+    xor r15d, r15d
+    xor ecx, ecx
+.Lw34_u8_loop:
+    cmp rcx, r12
+    jae .Lw34_u8_done
+    cmp r15, r14
+    jae .Lw34_u8_fail
+    movzx eax, byte ptr [rbx + rcx]
+    cmp rax, 128
+    jb .Lw34_u8_1
+    cmp rax, 194
+    jb .Lw34_u8_fail
+    cmp rax, 224
+    jb .Lw34_u8_2
+    cmp rax, 240
+    jb .Lw34_u8_3
+    cmp rax, 245
+    jb .Lw34_u8_4
+    jmp .Lw34_u8_fail
+.Lw34_u8_1:
+    mov [r13 + r15 * 4], eax
+    inc r15
+    inc rcx
+    jmp .Lw34_u8_loop
+.Lw34_u8_2:
+    lea r8, [rcx + 2]
+    cmp r8, r12
+    ja .Lw34_u8_fail
+    and rax, 31
+    shl rax, 6
+    movzx edx, byte ptr [rbx + rcx + 1]
+    mov r9, rdx
+    and r9, 192
+    cmp r9, 128
+    jne .Lw34_u8_fail
+    and rdx, 63
+    or rax, rdx
+    cmp rax, 128
+    jb .Lw34_u8_fail
+    mov [r13 + r15 * 4], eax
+    inc r15
+    add rcx, 2
+    jmp .Lw34_u8_loop
+.Lw34_u8_3:
+    lea r8, [rcx + 3]
+    cmp r8, r12
+    ja .Lw34_u8_fail
+    and rax, 15
+    shl rax, 12
+    movzx edx, byte ptr [rbx + rcx + 1]
+    mov r9, rdx
+    and r9, 192
+    cmp r9, 128
+    jne .Lw34_u8_fail
+    and rdx, 63
+    shl rdx, 6
+    or rax, rdx
+    movzx edx, byte ptr [rbx + rcx + 2]
+    mov r9, rdx
+    and r9, 192
+    cmp r9, 128
+    jne .Lw34_u8_fail
+    and rdx, 63
+    or rax, rdx
+    cmp rax, 2048
+    jb .Lw34_u8_fail
+    cmp rax, 55296
+    jb .Lw34_u8_3_ok
+    cmp rax, 57344
+    jb .Lw34_u8_fail
+.Lw34_u8_3_ok:
+    mov [r13 + r15 * 4], eax
+    inc r15
+    add rcx, 3
+    jmp .Lw34_u8_loop
+.Lw34_u8_4:
+    lea r8, [rcx + 4]
+    cmp r8, r12
+    ja .Lw34_u8_fail
+    and rax, 7
+    shl rax, 18
+    movzx edx, byte ptr [rbx + rcx + 1]
+    mov r9, rdx
+    and r9, 192
+    cmp r9, 128
+    jne .Lw34_u8_fail
+    and rdx, 63
+    shl rdx, 12
+    or rax, rdx
+    movzx edx, byte ptr [rbx + rcx + 2]
+    mov r9, rdx
+    and r9, 192
+    cmp r9, 128
+    jne .Lw34_u8_fail
+    and rdx, 63
+    shl rdx, 6
+    or rax, rdx
+    movzx edx, byte ptr [rbx + rcx + 3]
+    mov r9, rdx
+    and r9, 192
+    cmp r9, 128
+    jne .Lw34_u8_fail
+    and rdx, 63
+    or rax, rdx
+    cmp rax, 65536
+    jb .Lw34_u8_fail
+    cmp rax, 1114111
+    ja .Lw34_u8_fail
+    mov [r13 + r15 * 4], eax
+    inc r15
+    add rcx, 4
+    jmp .Lw34_u8_loop
+.Lw34_u8_done:
+    mov rax, r15
+    jmp .Lw34_u8_ret
+.Lw34_u8_fail:
+    mov rax, -1
+.Lw34_u8_ret:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# idna_encode34: rdi = ptr, rsi = len, rdx = out,
+# rcx = cap -> rax = out len or -1. Full UTS #46
+# processing (map, NFC, break, validate/convert).
+# Buffers are BSS; not reentrant.
+    .globl yev_w34_idna_encode
+yev_w34_idna_encode:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 88
+    mov rbx, rdx
+    mov r12, rcx
+    test rsi, rsi
+    jz .Lw34_ie_fail
+    cmp rsi, 1024
+    ja .Lw34_ie_fail
+    lea rdx, [rip + yev_w34_cps]
+    mov rcx, 1024
+    call yev_w34_utf8_decode32
+    cmp rax, -1
+    je .Lw34_ie_fail
+    mov [rsp], rax
+    # Map into cps2.
+    xor r13d, r13d
+    xor r14d, r14d
+.Lw34_ie_map:
+    cmp r13, [rsp]
+    jae .Lw34_ie_mapped
+    lea rax, [rip + yev_w34_cps]
+    mov edi, [rax + r13 * 4]
+    mov [rsp + 8], rdi
+    call yev_w34_map_lookup
+    mov [rsp + 16], rax
+    mov [rsp + 24], rdx
+    mov [rsp + 32], rcx
+    cmp rax, 86
+    je .Lw34_ie_map_keep
+    cmp rax, 68
+    je .Lw34_ie_map_keep
+    cmp rax, 73
+    je .Lw34_ie_map_next
+    cmp rax, 77
+    je .Lw34_ie_map_replace
+    cmp rax, 51
+    je .Lw34_ie_map_std3
+    jmp .Lw34_ie_fail
+.Lw34_ie_map_keep:
+    cmp r14, 2048
+    jae .Lw34_ie_fail
+    lea rax, [rip + yev_w34_cps2]
+    mov ecx, [rsp + 8]
+    mov [rax + r14 * 4], ecx
+    inc r14
+    jmp .Lw34_ie_map_next
+.Lw34_ie_map_std3:
+    mov rax, [rsp + 24]
+    and rax, 3
+    test rax, rax
+    jnz .Lw34_ie_map_replace
+    cmp qword ptr [rsp + 8], 95
+    je .Lw34_ie_map_keep
+    jmp .Lw34_ie_fail
+.Lw34_ie_map_replace:
+    mov rax, [rsp + 24]
+    and rax, 3
+    cmp rax, 2
+    je .Lw34_ie_map_delta
+    cmp rax, 1
+    jne .Lw34_ie_fail
+    # pool replacement: len = kindlen >> 2
+    mov rax, [rsp + 24]
+    shr rax, 2
+    mov [rsp + 40], rax
+    xor r15d, r15d
+.Lw34_ie_map_pool:
+    cmp r15, [rsp + 40]
+    jae .Lw34_ie_map_next
+    cmp r14, 2048
+    jae .Lw34_ie_fail
+    mov rax, [rsp + 32]
+    add rax, r15
+    lea rax, [rax + rax * 2]
+    lea rdi, [rip + yev_w34_map_pool]
+    add rdi, rax
+    push r15
+    call yev_w34_u24
+    pop r15
+    lea rcx, [rip + yev_w34_cps2]
+    mov [rcx + r14 * 4], eax
+    inc r14
+    inc r15
+    jmp .Lw34_ie_map_pool
+.Lw34_ie_map_delta:
+    cmp r14, 2048
+    jae .Lw34_ie_fail
+    mov rax, [rsp + 8]
+    add rax, [rsp + 32]
+    lea rcx, [rip + yev_w34_cps2]
+    mov [rcx + r14 * 4], eax
+    inc r14
+.Lw34_ie_map_next:
+    inc r13
+    jmp .Lw34_ie_map
+.Lw34_ie_mapped:
+    test r14, r14
+    jz .Lw34_ie_fail
+    # NFC cps2 -> cps.
+    lea rdi, [rip + yev_w34_cps2]
+    mov rsi, r14
+    lea rdx, [rip + yev_w34_cps]
+    mov rcx, 2048
+    call yev_w34_nfc
+    cmp rax, -1
+    je .Lw34_ie_fail
+    mov [rsp], rax
+    # Break into labels on '.', convert each.
+    xor r13d, r13d
+    xor r14d, r14d
+    mov qword ptr [rsp + 48], 0
+.Lw34_ie_label:
+    cmp r13, [rsp]
+    jae .Lw34_ie_labels_done
+    mov r15, r13
+.Lw34_ie_label_scan:
+    cmp r15, [rsp]
+    jae .Lw34_ie_label_have
+    lea rax, [rip + yev_w34_cps]
+    cmp dword ptr [rax + r15 * 4], 46
+    je .Lw34_ie_label_have
+    inc r15
+    jmp .Lw34_ie_label_scan
+.Lw34_ie_label_have:
+    mov rax, r15
+    sub rax, r13
+    mov [rsp + 56], rax
+    test rax, rax
+    jz .Lw34_ie_fail
+.Lw34_ie_label_convert:
+    mov [rsp + 64], r15
+    lea rdi, [rip + yev_w34_cps]
+    lea rdi, [rdi + r13 * 4]
+    mov rsi, [rsp + 56]
+    lea rdx, [rbx + r14]
+    mov rcx, r12
+    sub rcx, r14
+    call yev_w34_convert_label
+    cmp rax, -1
+    je .Lw34_ie_fail
+    add r14, rax
+    mov r15, [rsp + 64]
+    cmp r15, [rsp]
+    jae .Lw34_ie_labels_done
+    cmp r14, r12
+    jae .Lw34_ie_fail
+    mov byte ptr [rbx + r14], 46
+    inc r14
+    lea r13, [r15 + 1]
+    cmp r13, [rsp]
+    jb .Lw34_ie_label
+    # Trailing dot was the separator just emitted; the
+    # empty final label is the root marker, done.
+    jmp .Lw34_ie_labels_done
+.Lw34_ie_labels_done:
+    test r14, r14
+    jz .Lw34_ie_fail
+    cmp r14, 254
+    ja .Lw34_ie_fail
+    mov rax, r14
+    jmp .Lw34_ie_ret
+.Lw34_ie_fail:
+    mov rax, -1
+.Lw34_ie_ret:
+    add rsp, 88
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# convert_label: rdi = cps, rsi = len, rdx = out,
+# rcx = cap -> rax = out len or -1.
+yev_w34_convert_label:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 128
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov [rsp + 120], rcx
+    cmp r12, 512
+    ja .Lw34_clab_fail
+    xor ecx, ecx
+    xor r8d, r8d
+.Lw34_clab_scan:
+    cmp rcx, r12
+    jae .Lw34_clab_scanned
+    cmp dword ptr [rbx + rcx * 4], 128
+    jb .Lw34_clab_scan_next
+    mov r8, 1
+.Lw34_clab_scan_next:
+    inc rcx
+    jmp .Lw34_clab_scan
+.Lw34_clab_scanned:
+    test r8, r8
+    jnz .Lw34_clab_unicode
+    # ASCII label: LDH + underscore exception, hyphen
+    # ends; the '--' at 3-4 rule is the A-label check
+    # below, not a rejection here.
+    cmp dword ptr [rbx], 45
+    je .Lw34_clab_fail
+    mov rax, r12
+    dec rax
+    cmp dword ptr [rbx + rax * 4], 45
+    je .Lw34_clab_fail
+    xor ecx, ecx
+.Lw34_clab_ascii_check:
+    cmp rcx, r12
+    jae .Lw34_clab_ascii_checked
+    mov eax, [rbx + rcx * 4]
+    cmp rax, 97
+    jb .Lw34_clab_ascii_num
+    cmp rax, 122
+    jbe .Lw34_clab_ascii_next
+    jmp .Lw34_clab_fail
+.Lw34_clab_ascii_num:
+    cmp rax, 48
+    jb .Lw34_clab_ascii_punct
+    cmp rax, 57
+    jbe .Lw34_clab_ascii_next
+    jmp .Lw34_clab_ascii_punct
+.Lw34_clab_ascii_punct:
+    cmp rax, 45
+    je .Lw34_clab_ascii_next
+    cmp rax, 95
+    je .Lw34_clab_ascii_next
+    jmp .Lw34_clab_fail
+.Lw34_clab_ascii_next:
+    inc rcx
+    jmp .Lw34_clab_ascii_check
+.Lw34_clab_ascii_checked:
+    cmp r12, 63
+    ja .Lw34_clab_fail
+    cmp r12, [rsp + 120]
+    ja .Lw34_clab_fail
+    xor ecx, ecx
+.Lw34_clab_copy:
+    cmp rcx, r12
+    jae .Lw34_clab_copied
+    mov eax, [rbx + rcx * 4]
+    mov [r13 + rcx], al
+    inc rcx
+    jmp .Lw34_clab_copy
+.Lw34_clab_copied:
+    cmp r12, 4
+    jb .Lw34_clab_ascii_done
+    cmp byte ptr [r13], 120
+    jne .Lw34_clab_ascii_done_check
+    cmp byte ptr [r13 + 1], 110
+    jne .Lw34_clab_ascii_done_check
+    cmp byte ptr [r13 + 2], 45
+    jne .Lw34_clab_ascii_done_check
+    cmp byte ptr [r13 + 3], 45
+    jne .Lw34_clab_ascii_done
+    jmp .Lw34_clab_alabel
+.Lw34_clab_ascii_done_check:
+    cmp r12, 4
+    jb .Lw34_clab_ascii_done
+    cmp byte ptr [r13 + 2], 45
+    jne .Lw34_clab_ascii_done
+    cmp byte ptr [r13 + 3], 45
+    je .Lw34_clab_fail
+    jmp .Lw34_clab_ascii_done
+.Lw34_clab_alabel:
+    # A-label: decode, validate U-label, re-encode and
+    # require byte equality (no spoofed A-labels).
+    lea rdi, [r13 + 4]
+    lea rsi, [r12 - 4]
+    lea rdx, [rip + yev_w34_label]
+    mov rcx, 512
+    call yev_w34_puny_decode
+    cmp rax, -1
+    je .Lw34_clab_fail
+    test rax, rax
+    jz .Lw34_clab_fail
+    mov [rsp], rax
+    # Decoded must contain a non-ASCII cp and be NFC.
+    lea rdi, [rip + yev_w34_label]
+    mov rsi, rax
+    lea rdx, [rip + yev_w34_cps2]
+    mov rcx, 2048
+    call yev_w34_nfc
+    cmp rax, [rsp]
+    jne .Lw34_clab_fail
+    xor ecx, ecx
+.Lw34_clab_nfc_cmp:
+    cmp rcx, [rsp]
+    jae .Lw34_clab_nfc_ok
+    lea rax, [rip + yev_w34_label]
+    mov eax, [rax + rcx * 4]
+    lea rdx, [rip + yev_w34_cps2]
+    cmp eax, [rdx + rcx * 4]
+    jne .Lw34_clab_fail
+    inc rcx
+    jmp .Lw34_clab_nfc_cmp
+.Lw34_clab_nfc_ok:
+    lea rdi, [rip + yev_w34_label]
+    mov rsi, [rsp]
+    call yev_w34_validate_label
+    test rax, rax
+    jz .Lw34_clab_fail
+    # U-label must not itself be all-ASCII.
+    xor ecx, ecx
+    xor r8d, r8d
+.Lw34_clab_u_scan:
+    cmp rcx, [rsp]
+    jae .Lw34_clab_u_scanned
+    lea rax, [rip + yev_w34_label]
+    cmp dword ptr [rax + rcx * 4], 128
+    jb .Lw34_clab_u_next
+    mov r8, 1
+.Lw34_clab_u_next:
+    inc rcx
+    jmp .Lw34_clab_u_scan
+.Lw34_clab_u_scanned:
+    test r8, r8
+    jz .Lw34_clab_fail
+    lea rdi, [rip + yev_w34_label]
+    mov rsi, [rsp]
+    lea rdx, [rsp + 8]
+    mov rcx, 64
+    call yev_w34_puny_encode
+    cmp rax, r12
+    jne .Lw34_clab_fail
+    xor ecx, ecx
+.Lw34_clab_re_cmp:
+    cmp rcx, r12
+    jae .Lw34_clab_ascii_done
+    movzx eax, byte ptr [rsp + 8 + rcx]
+    cmp al, [r13 + rcx]
+    jne .Lw34_clab_fail
+    inc rcx
+    jmp .Lw34_clab_re_cmp
+.Lw34_clab_ascii_done:
+    mov rax, r12
+    jmp .Lw34_clab_ret
+.Lw34_clab_unicode:
+    mov rdi, rbx
+    mov rsi, r12
+    call yev_w34_validate_label
+    test rax, rax
+    jz .Lw34_clab_fail
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    mov rcx, [rsp + 120]
+    call yev_w34_puny_encode
+    jmp .Lw34_clab_ret
+.Lw34_clab_fail:
+    mov rax, -1
+.Lw34_clab_ret:
+    add rsp, 128
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# ---- DNSSEC cryptography (closure34a) ----
+# Hashes and bignum arithmetic for signature validation.
+# Bignums are 32-bit little-endian limbs, fixed maximum
+# 160 limbs (5120 bits); buffers are BSS slots.
+
+    .section .bss
+yev_w34_hash_buf: .zero 131072
+yev_w34_bn_a: .zero 640
+yev_w34_bn_b: .zero 640
+yev_w34_bn_c: .zero 640
+yev_w34_bn_d: .zero 640
+yev_w34_bn_e: .zero 640
+yev_w34_bn_f: .zero 640
+yev_w34_bn_g: .zero 640
+yev_w34_bn_h: .zero 640
+yev_w34_bn_tmp: .zero 1280
+yev_w34_bn_tmp2: .zero 1280
+yev_w34_bn_limbs: .zero 8
+yev_w34_ec_bits: .zero 8
+    .text
+
+# be32: rdi = ptr -> rax = big-endian u32.
+yev_w34_be32:
+    movzx eax, byte ptr [rdi]
+    shl rax, 8
+    movzx ecx, byte ptr [rdi + 1]
+    or rax, rcx
+    shl rax, 8
+    movzx ecx, byte ptr [rdi + 2]
+    or rax, rcx
+    shl rax, 8
+    movzx ecx, byte ptr [rdi + 3]
+    or rax, rcx
+    ret
+
+# be64: rdi = ptr -> rax = big-endian u64.
+yev_w34_be64:
+    push rbx
+    xor ebx, ebx
+    xor ecx, ecx
+.Lw34_be64_loop:
+    cmp rcx, 8
+    jae .Lw34_be64_done
+    shl rbx, 8
+    movzx eax, byte ptr [rdi + rcx]
+    or rbx, rax
+    inc rcx
+    jmp .Lw34_be64_loop
+.Lw34_be64_done:
+    mov rax, rbx
+    pop rbx
+    ret
+
+# store_be32: rdi = ptr, rsi = value.
+yev_w34_store_be32:
+    mov rax, rsi
+    shr rax, 24
+    mov [rdi], al
+    mov rax, rsi
+    shr rax, 16
+    mov [rdi + 1], al
+    mov rax, rsi
+    shr rax, 8
+    mov [rdi + 2], al
+    mov rax, rsi
+    mov [rdi + 3], al
+    ret
+
+# store_be64: rdi = ptr, rsi = value.
+yev_w34_store_be64:
+    xor ecx, ecx
+.Lw34_sb64_loop:
+    cmp rcx, 8
+    jae .Lw34_sb64_done
+    mov rax, rsi
+    mov rdx, 7
+    sub rdx, rcx
+    shl rdx, 3
+    push rcx
+    mov rcx, rdx
+    shr rax, cl
+    pop rcx
+    mov [rdi + rcx], al
+    inc rcx
+    jmp .Lw34_sb64_loop
+.Lw34_sb64_done:
+    ret
+
+# rotr32: rdi = value, rsi = n -> rax.
+yev_w34_rotr32:
+    mov rax, rdi
+    mov rcx, rsi
+    shr rax, cl
+    mov rdx, rdi
+    mov rcx, 32
+    sub rcx, rsi
+    shl rdx, cl
+    or rax, rdx
+    mov ecx, eax
+    mov rax, rcx
+    ret
+
+# rotr64: rdi = value, rsi = n -> rax.
+yev_w34_rotr64:
+    mov rax, rdi
+    mov rcx, rsi
+    shr rax, cl
+    mov rdx, rdi
+    mov rcx, 64
+    sub rcx, rsi
+    shl rdx, cl
+    or rax, rdx
+    ret
+
+# hash_pad: rdi = ptr, rsi = len, rdx = block size
+# (64/128), rcx = length field size (8/16) -> rax =
+# padded length in yev_w34_hash_buf, or -1.
+yev_w34_hash_pad:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+    cmp r12, 130000
+    ja .Lw34_hp_fail
+    lea rdi, [rip + yev_w34_hash_buf]
+    mov rsi, rbx
+    mov rdx, r12
+    call yev_w12_memcpy
+    lea rax, [rip + yev_w34_hash_buf]
+    mov byte ptr [rax + r12], 128
+    lea rcx, [r12 + 1]
+    # total = round up (len + 1 + lenfield) to block
+    mov rax, r12
+    add rax, 1
+    add rax, r14
+    add rax, r13
+    dec rax
+    xor edx, edx
+    div r13
+    imul rax, r13
+    mov rbx, rax
+.Lw34_hp_zero:
+    cmp rcx, rbx
+    jae .Lw34_hp_len
+    lea rax, [rip + yev_w34_hash_buf]
+    mov byte ptr [rax + rcx], 0
+    inc rcx
+    jmp .Lw34_hp_zero
+.Lw34_hp_len:
+    # bit length in the last 8 bytes (inputs < 2^29).
+    mov rax, r12
+    shl rax, 3
+    lea rdi, [rip + yev_w34_hash_buf]
+    add rdi, rbx
+    sub rdi, 8
+    mov rsi, rax
+    call yev_w34_store_be64
+    mov rax, rbx
+    jmp .Lw34_hp_ret
+.Lw34_hp_fail:
+    mov rax, -1
+.Lw34_hp_ret:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# sha1: rdi = ptr, rsi = len, rdx = out (20 bytes).
+yev_w34_sha1:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 768
+    mov [rsp + 728], rdx
+    mov rdx, 64
+    mov rcx, 8
+    call yev_w34_hash_pad
+    cmp rax, -1
+    je .Lw34_s1_ret
+    mov [rsp + 720], rax
+    mov eax, 0x67452301
+    mov [rsp + 640], rax
+    mov eax, 0xefcdab89
+    mov [rsp + 648], rax
+    mov eax, 0x98badcfe
+    mov [rsp + 656], rax
+    mov eax, 0x10325476
+    mov [rsp + 664], rax
+    mov eax, 0xc3d2e1f0
+    mov [rsp + 672], rax
+    xor r12d, r12d
+.Lw34_s1_block:
+    cmp r12, [rsp + 720]
+    jae .Lw34_s1_out
+    xor ecx, ecx
+.Lw34_s1_w16:
+    cmp rcx, 16
+    jae .Lw34_s1_w80
+    lea rdi, [rip + yev_w34_hash_buf]
+    add rdi, r12
+    lea rdi, [rdi + rcx * 4]
+    push rcx
+    call yev_w34_be32
+    pop rcx
+    mov [rsp + rcx * 8], rax
+    inc rcx
+    jmp .Lw34_s1_w16
+.Lw34_s1_w80:
+    cmp rcx, 80
+    jae .Lw34_s1_rounds_init
+    mov rax, rcx
+    sub rax, 3
+    mov rax, [rsp + rax * 8]
+    mov rdx, rcx
+    sub rdx, 8
+    xor rax, [rsp + rdx * 8]
+    mov rdx, rcx
+    sub rdx, 14
+    xor rax, [rsp + rdx * 8]
+    mov rdx, rcx
+    sub rdx, 16
+    xor rax, [rsp + rdx * 8]
+    mov rdi, rax
+    mov rsi, 31
+    push rcx
+    call yev_w34_rotr32
+    pop rcx
+    mov [rsp + rcx * 8], rax
+    inc rcx
+    jmp .Lw34_s1_w80
+.Lw34_s1_rounds_init:
+    mov rax, [rsp + 640]
+    mov [rsp + 688], rax
+    mov rax, [rsp + 648]
+    mov [rsp + 696], rax
+    mov rax, [rsp + 656]
+    mov [rsp + 704], rax
+    mov rax, [rsp + 664]
+    mov [rsp + 712], rax
+    mov rax, [rsp + 672]
+    mov [rsp + 736], rax
+    xor r13d, r13d
+.Lw34_s1_round:
+    cmp r13, 80
+    jae .Lw34_s1_block_done
+    cmp r13, 20
+    jb .Lw34_s1_f1
+    cmp r13, 40
+    jb .Lw34_s1_f2
+    cmp r13, 60
+    jb .Lw34_s1_f3
+    jmp .Lw34_s1_f2
+.Lw34_s1_f1:
+    mov rax, [rsp + 696]
+    and rax, [rsp + 704]
+    mov rcx, [rsp + 696]
+    xor rcx, -1
+    and rcx, [rsp + 712]
+    or rax, rcx
+    mov r14, 0x5a827999
+    jmp .Lw34_s1_temp
+.Lw34_s1_f2:
+    mov rax, [rsp + 696]
+    xor rax, [rsp + 704]
+    xor rax, [rsp + 712]
+    cmp r13, 40
+    jb .Lw34_s1_k2
+    mov r14, 0xca62c1d6
+    jmp .Lw34_s1_temp
+.Lw34_s1_k2:
+    mov r14, 0x6ed9eba1
+    jmp .Lw34_s1_temp
+.Lw34_s1_f3:
+    mov rax, [rsp + 696]
+    and rax, [rsp + 704]
+    mov rcx, [rsp + 696]
+    and rcx, [rsp + 712]
+    or rax, rcx
+    mov rcx, [rsp + 704]
+    and rcx, [rsp + 712]
+    or rax, rcx
+    mov r14, 0x8f1bbcdc
+.Lw34_s1_temp:
+    mov ecx, eax
+    mov [rsp + 744], rcx
+    mov rdi, [rsp + 688]
+    mov rsi, 27
+    call yev_w34_rotr32
+    add rax, [rsp + 736]
+    add rax, [rsp + r13 * 8]
+    add rax, r14
+    add rax, [rsp + 744]
+    mov ecx, eax
+    # rotate registers: e=d, d=c, c=rotr(b,2), b=a, a=temp
+    mov rax, [rsp + 712]
+    mov [rsp + 736], rax
+    mov rax, [rsp + 704]
+    mov [rsp + 712], rax
+    mov rdi, [rsp + 696]
+    mov rsi, 2
+    push rcx
+    call yev_w34_rotr32
+    pop rcx
+    mov [rsp + 704], rax
+    mov rax, [rsp + 688]
+    mov [rsp + 696], rax
+    mov [rsp + 688], rcx
+    inc r13
+    jmp .Lw34_s1_round
+.Lw34_s1_block_done:
+    mov rax, [rsp + 688]
+    add [rsp + 640], rax
+    mov ecx, [rsp + 640]
+    mov [rsp + 640], rcx
+    mov rax, [rsp + 696]
+    add [rsp + 648], rax
+    mov ecx, [rsp + 648]
+    mov [rsp + 648], rcx
+    mov rax, [rsp + 704]
+    add [rsp + 656], rax
+    mov ecx, [rsp + 656]
+    mov [rsp + 656], rcx
+    mov rax, [rsp + 712]
+    add [rsp + 664], rax
+    mov ecx, [rsp + 664]
+    mov [rsp + 664], rcx
+    mov rax, [rsp + 736]
+    add [rsp + 672], rax
+    mov ecx, [rsp + 672]
+    mov [rsp + 672], rcx
+    add r12, 64
+    jmp .Lw34_s1_block
+.Lw34_s1_out:
+    xor ecx, ecx
+.Lw34_s1_store:
+    cmp rcx, 5
+    jae .Lw34_s1_ret
+    mov rdi, [rsp + 728]
+    lea rdi, [rdi + rcx * 4]
+    mov rsi, [rsp + rcx * 8 + 640]
+    push rcx
+    call yev_w34_store_be32
+    pop rcx
+    inc rcx
+    jmp .Lw34_s1_store
+.Lw34_s1_ret:
+    add rsp, 768
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# sha256: rdi = ptr, rsi = len, rdx = out (32 bytes).
+yev_w34_sha256:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 704
+    mov [rsp + 688], rdx
+    mov rdx, 64
+    mov rcx, 8
+    call yev_w34_hash_pad
+    cmp rax, -1
+    je .Lw34_s2_ret
+    mov [rsp + 680], rax
+    xor ecx, ecx
+.Lw34_s2_h0:
+    cmp rcx, 8
+    jae .Lw34_s2_blocks_init
+    lea rdi, [rip + yev_w34_sha256_h0]
+    lea rdi, [rdi + rcx * 4]
+    push rcx
+    call yev_w34_be32
+    pop rcx
+    mov [rsp + rcx * 8 + 512], rax
+    inc rcx
+    jmp .Lw34_s2_h0
+.Lw34_s2_blocks_init:
+    xor r12d, r12d
+.Lw34_s2_block:
+    cmp r12, [rsp + 680]
+    jae .Lw34_s2_out
+    xor ecx, ecx
+.Lw34_s2_w16:
+    cmp rcx, 16
+    jae .Lw34_s2_w64
+    lea rdi, [rip + yev_w34_hash_buf]
+    add rdi, r12
+    lea rdi, [rdi + rcx * 4]
+    push rcx
+    call yev_w34_be32
+    pop rcx
+    mov [rsp + rcx * 8], rax
+    inc rcx
+    jmp .Lw34_s2_w16
+.Lw34_s2_w64:
+    cmp rcx, 64
+    jae .Lw34_s2_rounds_init
+    mov [rsp + 696], rcx
+    # s0 = rotr(w[i-15],7) ^ rotr(,18) ^ shr(,3)
+    mov rax, rcx
+    sub rax, 15
+    mov rbx, [rsp + rax * 8]
+    mov rdi, rbx
+    mov rsi, 7
+    call yev_w34_rotr32
+    mov r14, rax
+    mov rdi, rbx
+    mov rsi, 18
+    call yev_w34_rotr32
+    xor r14, rax
+    mov rax, rbx
+    shr rax, 3
+    xor r14, rax
+    # s1 = rotr(w[i-2],17) ^ rotr(,19) ^ shr(,10)
+    mov rcx, [rsp + 696]
+    mov rax, rcx
+    sub rax, 2
+    mov rbx, [rsp + rax * 8]
+    mov rdi, rbx
+    mov rsi, 17
+    call yev_w34_rotr32
+    mov r15, rax
+    mov rdi, rbx
+    mov rsi, 19
+    call yev_w34_rotr32
+    xor r15, rax
+    mov rax, rbx
+    shr rax, 10
+    xor r15, rax
+    mov rcx, [rsp + 696]
+    mov rax, rcx
+    sub rax, 16
+    mov rax, [rsp + rax * 8]
+    add rax, r14
+    mov rdx, rcx
+    sub rdx, 7
+    add rax, [rsp + rdx * 8]
+    add rax, r15
+    mov ecx, eax
+    mov rax, [rsp + 696]
+    mov [rsp + rax * 8], rcx
+    mov rcx, [rsp + 696]
+    inc rcx
+    jmp .Lw34_s2_w64
+.Lw34_s2_rounds_init:
+    xor ecx, ecx
+.Lw34_s2_copy_h:
+    cmp rcx, 8
+    jae .Lw34_s2_rounds
+    mov rax, [rsp + rcx * 8 + 512]
+    mov [rsp + rcx * 8 + 576], rax
+    inc rcx
+    jmp .Lw34_s2_copy_h
+.Lw34_s2_rounds:
+    xor r13d, r13d
+.Lw34_s2_round:
+    cmp r13, 64
+    jae .Lw34_s2_block_done
+    # S1 = rotr(e,6)^rotr(e,11)^rotr(e,25); e=[rsp+608]
+    mov rbx, [rsp + 608]
+    mov rdi, rbx
+    mov rsi, 6
+    call yev_w34_rotr32
+    mov r14, rax
+    mov rdi, rbx
+    mov rsi, 11
+    call yev_w34_rotr32
+    xor r14, rax
+    mov rdi, rbx
+    mov rsi, 25
+    call yev_w34_rotr32
+    xor r14, rax
+    # ch = (e & f) ^ (~e & g)
+    mov rax, rbx
+    and rax, [rsp + 616]
+    mov rcx, rbx
+    xor rcx, -1
+    and rcx, [rsp + 624]
+    xor rax, rcx
+    mov ecx, eax
+    # temp1 = h + S1 + ch + k[i] + w[i]
+    lea rdi, [rip + yev_w34_sha256_k]
+    lea rdi, [rdi + r13 * 4]
+    push rcx
+    call yev_w34_be32
+    pop rcx
+    add rax, [rsp + 632]
+    add rax, r14
+    add rax, rcx
+    add rax, [rsp + r13 * 8]
+    mov ecx, eax
+    mov [rsp + 640], rcx
+    # S0 = rotr(a,2)^rotr(a,13)^rotr(a,22); a=[rsp+576]
+    mov rbx, [rsp + 576]
+    mov rdi, rbx
+    mov rsi, 2
+    call yev_w34_rotr32
+    mov r14, rax
+    mov rdi, rbx
+    mov rsi, 13
+    call yev_w34_rotr32
+    xor r14, rax
+    mov rdi, rbx
+    mov rsi, 22
+    call yev_w34_rotr32
+    xor r14, rax
+    # maj = (a&b)^(a&c)^(b&c)
+    mov rax, rbx
+    and rax, [rsp + 584]
+    mov rcx, rbx
+    and rcx, [rsp + 592]
+    xor rax, rcx
+    mov rcx, [rsp + 584]
+    and rcx, [rsp + 592]
+    xor rax, rcx
+    mov ecx, eax
+    add rcx, r14
+    mov [rsp + 648], rcx
+    # shift working vars
+    mov rax, [rsp + 624]
+    mov [rsp + 632], rax
+    mov rax, [rsp + 616]
+    mov [rsp + 624], rax
+    mov rax, [rsp + 608]
+    mov [rsp + 616], rax
+    mov rax, [rsp + 600]
+    add rax, [rsp + 640]
+    mov ecx, eax
+    mov [rsp + 608], rcx
+    mov rax, [rsp + 592]
+    mov [rsp + 600], rax
+    mov rax, [rsp + 584]
+    mov [rsp + 592], rax
+    mov rax, [rsp + 576]
+    mov [rsp + 584], rax
+    mov rax, [rsp + 640]
+    add rax, [rsp + 648]
+    mov ecx, eax
+    mov [rsp + 576], rcx
+    inc r13
+    jmp .Lw34_s2_round
+.Lw34_s2_block_done:
+    xor ecx, ecx
+.Lw34_s2_add_h:
+    cmp rcx, 8
+    jae .Lw34_s2_next_block
+    mov rax, [rsp + rcx * 8 + 576]
+    add [rsp + rcx * 8 + 512], rax
+    mov eax, [rsp + rcx * 8 + 512]
+    mov [rsp + rcx * 8 + 512], rax
+    inc rcx
+    jmp .Lw34_s2_add_h
+.Lw34_s2_next_block:
+    add r12, 64
+    jmp .Lw34_s2_block
+.Lw34_s2_out:
+    xor ecx, ecx
+.Lw34_s2_store:
+    cmp rcx, 8
+    jae .Lw34_s2_ret
+    mov rdi, [rsp + 688]
+    lea rdi, [rdi + rcx * 4]
+    mov rsi, [rsp + rcx * 8 + 512]
+    push rcx
+    call yev_w34_store_be32
+    pop rcx
+    inc rcx
+    jmp .Lw34_s2_store
+.Lw34_s2_ret:
+    add rsp, 704
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# sha512_core: rdi = ptr, rsi = len, rdx = out,
+# rcx = out words (6 for SHA-384, 8 for SHA-512),
+# r8 = initial-values table.
+yev_w34_sha512_core:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 840
+    mov [rsp + 800], rdx
+    mov [rsp + 808], rcx
+    mov [rsp + 816], r8
+    mov rdx, 128
+    mov rcx, 16
+    call yev_w34_hash_pad
+    cmp rax, -1
+    je .Lw34_s5_ret
+    mov [rsp + 792], rax
+    xor ecx, ecx
+.Lw34_s5_h0:
+    cmp rcx, 8
+    jae .Lw34_s5_blocks_init
+    mov rdi, [rsp + 816]
+    lea rdi, [rdi + rcx * 8]
+    push rcx
+    call yev_w34_be64
+    pop rcx
+    mov [rsp + rcx * 8 + 640], rax
+    inc rcx
+    jmp .Lw34_s5_h0
+.Lw34_s5_blocks_init:
+    xor r12d, r12d
+.Lw34_s5_block:
+    cmp r12, [rsp + 792]
+    jae .Lw34_s5_out
+    xor ecx, ecx
+.Lw34_s5_w16:
+    cmp rcx, 16
+    jae .Lw34_s5_w80
+    lea rdi, [rip + yev_w34_hash_buf]
+    add rdi, r12
+    lea rdi, [rdi + rcx * 8]
+    push rcx
+    call yev_w34_be64
+    pop rcx
+    mov [rsp + rcx * 8], rax
+    inc rcx
+    jmp .Lw34_s5_w16
+.Lw34_s5_w80:
+    cmp rcx, 80
+    jae .Lw34_s5_rounds_init
+    mov [rsp + 824], rcx
+    mov rax, rcx
+    sub rax, 15
+    mov rbx, [rsp + rax * 8]
+    mov rdi, rbx
+    mov rsi, 1
+    call yev_w34_rotr64
+    mov r14, rax
+    mov rdi, rbx
+    mov rsi, 8
+    call yev_w34_rotr64
+    xor r14, rax
+    mov rax, rbx
+    shr rax, 7
+    xor r14, rax
+    mov rcx, [rsp + 824]
+    mov rax, rcx
+    sub rax, 2
+    mov rbx, [rsp + rax * 8]
+    mov rdi, rbx
+    mov rsi, 19
+    call yev_w34_rotr64
+    mov r15, rax
+    mov rdi, rbx
+    mov rsi, 61
+    call yev_w34_rotr64
+    xor r15, rax
+    mov rax, rbx
+    shr rax, 6
+    xor r15, rax
+    mov rcx, [rsp + 824]
+    mov rax, rcx
+    sub rax, 16
+    mov rax, [rsp + rax * 8]
+    add rax, r14
+    mov rdx, rcx
+    sub rdx, 7
+    add rax, [rsp + rdx * 8]
+    add rax, r15
+    mov [rsp + rcx * 8], rax
+    inc rcx
+    jmp .Lw34_s5_w80
+.Lw34_s5_rounds_init:
+    xor ecx, ecx
+.Lw34_s5_copy_h:
+    cmp rcx, 8
+    jae .Lw34_s5_rounds
+    mov rax, [rsp + rcx * 8 + 640]
+    mov [rsp + rcx * 8 + 704], rax
+    inc rcx
+    jmp .Lw34_s5_copy_h
+.Lw34_s5_rounds:
+    xor r13d, r13d
+.Lw34_s5_round:
+    cmp r13, 80
+    jae .Lw34_s5_block_done
+    mov rbx, [rsp + 736]
+    mov rdi, rbx
+    mov rsi, 14
+    call yev_w34_rotr64
+    mov r14, rax
+    mov rdi, rbx
+    mov rsi, 18
+    call yev_w34_rotr64
+    xor r14, rax
+    mov rdi, rbx
+    mov rsi, 41
+    call yev_w34_rotr64
+    xor r14, rax
+    mov rax, rbx
+    and rax, [rsp + 744]
+    mov rcx, rbx
+    xor rcx, -1
+    and rcx, [rsp + 752]
+    xor rax, rcx
+    mov [rsp + 768], rax
+    lea rdi, [rip + yev_w34_sha512_k]
+    lea rdi, [rdi + r13 * 8]
+    call yev_w34_be64
+    add rax, [rsp + 760]
+    add rax, r14
+    add rax, [rsp + 768]
+    add rax, [rsp + r13 * 8]
+    mov [rsp + 768], rax
+    mov rbx, [rsp + 704]
+    mov rdi, rbx
+    mov rsi, 28
+    call yev_w34_rotr64
+    mov r14, rax
+    mov rdi, rbx
+    mov rsi, 34
+    call yev_w34_rotr64
+    xor r14, rax
+    mov rdi, rbx
+    mov rsi, 39
+    call yev_w34_rotr64
+    xor r14, rax
+    mov rax, rbx
+    and rax, [rsp + 712]
+    mov rcx, rbx
+    and rcx, [rsp + 720]
+    xor rax, rcx
+    mov rcx, [rsp + 712]
+    and rcx, [rsp + 720]
+    xor rax, rcx
+    add rax, r14
+    mov [rsp + 776], rax
+    mov rax, [rsp + 752]
+    mov [rsp + 760], rax
+    mov rax, [rsp + 744]
+    mov [rsp + 752], rax
+    mov rax, [rsp + 736]
+    mov [rsp + 744], rax
+    mov rax, [rsp + 728]
+    add rax, [rsp + 768]
+    mov [rsp + 736], rax
+    mov rax, [rsp + 720]
+    mov [rsp + 728], rax
+    mov rax, [rsp + 712]
+    mov [rsp + 720], rax
+    mov rax, [rsp + 704]
+    mov [rsp + 712], rax
+    mov rax, [rsp + 768]
+    add rax, [rsp + 776]
+    mov [rsp + 704], rax
+    inc r13
+    jmp .Lw34_s5_round
+.Lw34_s5_block_done:
+    xor ecx, ecx
+.Lw34_s5_add_h:
+    cmp rcx, 8
+    jae .Lw34_s5_next_block
+    mov rax, [rsp + rcx * 8 + 704]
+    add [rsp + rcx * 8 + 640], rax
+    inc rcx
+    jmp .Lw34_s5_add_h
+.Lw34_s5_next_block:
+    add r12, 128
+    jmp .Lw34_s5_block
+.Lw34_s5_out:
+    xor ecx, ecx
+.Lw34_s5_store:
+    cmp rcx, [rsp + 808]
+    jae .Lw34_s5_ret
+    mov rdi, [rsp + 800]
+    lea rdi, [rdi + rcx * 8]
+    mov rsi, [rsp + rcx * 8 + 640]
+    push rcx
+    call yev_w34_store_be64
+    pop rcx
+    inc rcx
+    jmp .Lw34_s5_store
+.Lw34_s5_ret:
+    add rsp, 840
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# hash: rdi = digest id (1 SHA1, 2 SHA256, 3 SHA384,
+# 4 SHA512), rsi = ptr, rdx = len, rcx = out ->
+# rax = digest length or -1.
+yev_w34_hash:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rsi
+    mov r12, rdx
+    mov r13, rcx
+    cmp rdi, 1
+    je .Lw34_hash_sha1
+    cmp rdi, 2
+    je .Lw34_hash_sha256
+    cmp rdi, 3
+    je .Lw34_hash_sha384
+    cmp rdi, 4
+    je .Lw34_hash_sha512
+    mov rax, -1
+    jmp .Lw34_hash_ret
+.Lw34_hash_sha1:
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    call yev_w34_sha1
+    mov rax, 20
+    jmp .Lw34_hash_ret
+.Lw34_hash_sha256:
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    call yev_w34_sha256
+    mov rax, 32
+    jmp .Lw34_hash_ret
+.Lw34_hash_sha384:
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    mov rcx, 6
+    lea r8, [rip + yev_w34_sha384_h0]
+    call yev_w34_sha512_core
+    mov rax, 48
+    jmp .Lw34_hash_ret
+.Lw34_hash_sha512:
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    mov rcx, 8
+    lea r8, [rip + yev_w34_sha512_h0]
+    call yev_w34_sha512_core
+    mov rax, 64
+.Lw34_hash_ret:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# ---- bignum: 32-bit little-endian limbs, max 160 ----
+# bn_zero: rdi = bn.
+yev_w34_bn_zero:
+    xor ecx, ecx
+.Lw34_bnz_loop:
+    cmp rcx, 160
+    jae .Lw34_bnz_done
+    xor eax, eax
+    mov [rdi + rcx * 4], eax
+    inc rcx
+    jmp .Lw34_bnz_loop
+.Lw34_bnz_done:
+    ret
+
+# bn_copy: rdi = dst, rsi = src.
+yev_w34_bn_copy:
+    xor ecx, ecx
+.Lw34_bnc_loop:
+    cmp rcx, 160
+    jae .Lw34_bnc_done
+    mov eax, [rsi + rcx * 4]
+    mov [rdi + rcx * 4], eax
+    inc rcx
+    jmp .Lw34_bnc_loop
+.Lw34_bnc_done:
+    ret
+
+# bn_from_bytes: rdi = bn, rsi = ptr, rdx = len
+# (big-endian). -> rax = 1 ok / 0 too long.
+yev_w34_bn_from_bytes:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    cmp r13, 640
+    ja .Lw34_bnfb_fail
+    mov rdi, rbx
+    call yev_w34_bn_zero
+    xor ecx, ecx
+.Lw34_bnfb_loop:
+    cmp rcx, r13
+    jae .Lw34_bnfb_ok
+    # byte index from end: pos = len-1-rcx, limb = pos/4
+    mov rax, r13
+    dec rax
+    sub rax, rcx
+    mov r8, rax
+    shr r8, 2
+    and rax, 3
+    shl rax, 3
+    movzx edx, byte ptr [r12 + rcx]
+    push rcx
+    mov rcx, rax
+    shl rdx, cl
+    pop rcx
+    or [rbx + r8 * 4], edx
+    inc rcx
+    jmp .Lw34_bnfb_loop
+.Lw34_bnfb_ok:
+    mov rax, 1
+    jmp .Lw34_bnfb_ret
+.Lw34_bnfb_fail:
+    xor eax, eax
+.Lw34_bnfb_ret:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# bn_to_bytes: rdi = bn, rsi = out, rdx = len
+# (big-endian, zero-padded; caller ensures fit).
+yev_w34_bn_to_bytes:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    xor ecx, ecx
+.Lw34_bntb_loop:
+    cmp rcx, r13
+    jae .Lw34_bntb_done
+    mov rax, r13
+    dec rax
+    sub rax, rcx
+    mov r8, rax
+    shr r8, 2
+    and rax, 3
+    shl rax, 3
+    mov edx, [rbx + r8 * 4]
+    push rcx
+    mov rcx, rax
+    shr rdx, cl
+    pop rcx
+    mov [r12 + rcx], dl
+    inc rcx
+    jmp .Lw34_bntb_loop
+.Lw34_bntb_done:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# bn_cmp: rdi = a, rsi = b -> rax = -1/0/1.
+yev_w34_bn_cmp:
+    mov rcx, [rip + yev_w34_bn_limbs]
+    test rcx, rcx
+    jnz .Lw34_bncm_have
+    mov rcx, 160
+.Lw34_bncm_have:
+    dec rcx
+.Lw34_bncm_loop:
+    mov eax, [rdi + rcx * 4]
+    cmp eax, [rsi + rcx * 4]
+    ja .Lw34_bncm_gt
+    jb .Lw34_bncm_lt
+    test rcx, rcx
+    jz .Lw34_bncm_eq
+    dec rcx
+    jmp .Lw34_bncm_loop
+.Lw34_bncm_gt:
+    mov rax, 1
+    ret
+.Lw34_bncm_lt:
+    mov rax, -1
+    ret
+.Lw34_bncm_eq:
+    xor eax, eax
+    ret
+
+# bn_is_zero: rdi = bn -> rax = 1/0.
+yev_w34_bn_is_zero:
+    xor ecx, ecx
+.Lw34_bniz_loop:
+    cmp rcx, [rip + yev_w34_bn_limbs]
+    jae .Lw34_bniz_yes
+    cmp dword ptr [rdi + rcx * 4], 0
+    jne .Lw34_bniz_no
+    inc rcx
+    jmp .Lw34_bniz_loop
+.Lw34_bniz_yes:
+    mov rax, 1
+    ret
+.Lw34_bniz_no:
+    xor eax, eax
+    ret
+
+# bn_add: rdi = out, rsi = a, rdx = b (out may alias).
+yev_w34_bn_add:
+    xor ecx, ecx
+    xor r8d, r8d
+.Lw34_bna_loop:
+    cmp rcx, [rip + yev_w34_bn_limbs]
+    jae .Lw34_bna_done
+    mov eax, [rsi + rcx * 4]
+    add rax, r8
+    mov r9d, [rdx + rcx * 4]
+    add rax, r9
+    mov [rdi + rcx * 4], eax
+    mov r8, rax
+    shr r8, 32
+    inc rcx
+    jmp .Lw34_bna_loop
+.Lw34_bna_done:
+    ret
+
+# bn_sub: rdi = out, rsi = a, rdx = b; requires a >= b.
+yev_w34_bn_sub:
+    xor ecx, ecx
+    xor r8d, r8d
+.Lw34_bns_loop:
+    cmp rcx, [rip + yev_w34_bn_limbs]
+    jae .Lw34_bns_done
+    mov eax, [rsi + rcx * 4]
+    sub rax, r8
+    mov r9d, [rdx + rcx * 4]
+    sub rax, r9
+    mov [rdi + rcx * 4], eax
+    mov r8, rax
+    shr r8, 63
+    inc rcx
+    jmp .Lw34_bns_loop
+.Lw34_bns_done:
+    ret
+
+# bn_mul: rdi = out (320 limbs), rsi = a, rdx = b.
+yev_w34_bn_mul:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    xor ecx, ecx
+.Lw34_bnm_zero:
+    mov rax, [rip + yev_w34_bn_limbs]
+    add rax, rax
+    cmp rcx, rax
+    jae .Lw34_bnm_outer_init
+    xor eax, eax
+    mov [rbx + rcx * 4], eax
+    inc rcx
+    jmp .Lw34_bnm_zero
+.Lw34_bnm_outer_init:
+    xor r14d, r14d
+.Lw34_bnm_outer:
+    cmp r14, [rip + yev_w34_bn_limbs]
+    jae .Lw34_bnm_done
+    cmp dword ptr [r12 + r14 * 4], 0
+    je .Lw34_bnm_outer_next
+    xor r15d, r15d
+    xor ecx, ecx
+.Lw34_bnm_inner:
+    cmp rcx, [rip + yev_w34_bn_limbs]
+    jae .Lw34_bnm_carry
+    mov eax, [r12 + r14 * 4]
+    mov edx, [r13 + rcx * 4]
+    imul rax, rdx
+    add rax, r15
+    lea r8, [r14 + rcx]
+    mov edx, [rbx + r8 * 4]
+    add rax, rdx
+    mov [rbx + r8 * 4], eax
+    mov r15, rax
+    shr r15, 32
+    inc rcx
+    jmp .Lw34_bnm_inner
+.Lw34_bnm_carry:
+    mov r8, r14
+    add r8, [rip + yev_w34_bn_limbs]
+.Lw34_bnm_carry_loop:
+    test r15, r15
+    jz .Lw34_bnm_outer_next
+    mov rax, [rip + yev_w34_bn_limbs]
+    add rax, rax
+    cmp r8, rax
+    jae .Lw34_bnm_outer_next
+    mov eax, [rbx + r8 * 4]
+    add rax, r15
+    mov [rbx + r8 * 4], eax
+    mov r15, rax
+    shr r15, 32
+    inc r8
+    jmp .Lw34_bnm_carry_loop
+.Lw34_bnm_outer_next:
+    inc r14
+    jmp .Lw34_bnm_outer
+.Lw34_bnm_done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# bn_mod: rdi = out (160 limbs), rsi = in (320 limbs),
+# rdx = modulus (160 limbs, nonzero). Bit-by-bit long
+# division; out may not alias in/modulus.
+yev_w34_bn_mod:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 16
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov rdi, rbx
+    call yev_w34_bn_zero
+    mov r14, [rip + yev_w34_bn_limbs]
+    add r14, r14
+    # Remainder needs limbs+1: shifting a remainder just
+    # below a modulus near 2^(32*limbs) overflows limbs.
+    inc qword ptr [rip + yev_w34_bn_limbs]
+.Lw34_bnmod_limb:
+    test r14, r14
+    jz .Lw34_bnmod_done
+    dec r14
+    mov r15, 32
+.Lw34_bnmod_bit:
+    test r15, r15
+    jz .Lw34_bnmod_limb
+    dec r15
+    # out <<= 1
+    xor ecx, ecx
+    xor r8d, r8d
+.Lw34_bnmod_shl:
+    cmp rcx, [rip + yev_w34_bn_limbs]
+    jae .Lw34_bnmod_bring
+    mov eax, [rbx + rcx * 4]
+    mov r9, rax
+    shl rax, 1
+    or rax, r8
+    mov [rbx + rcx * 4], eax
+    mov r8, r9
+    shr r8, 31
+    inc rcx
+    jmp .Lw34_bnmod_shl
+.Lw34_bnmod_bring:
+    mov eax, [r12 + r14 * 4]
+    mov rcx, r15
+    shr rax, cl
+    and rax, 1
+    or [rbx], eax
+    mov rdi, rbx
+    mov rsi, r13
+    call yev_w34_bn_cmp
+    cmp rax, 0
+    jl .Lw34_bnmod_bit
+    mov rdi, rbx
+    mov rsi, rbx
+    mov rdx, r13
+    call yev_w34_bn_sub
+    jmp .Lw34_bnmod_bit
+.Lw34_bnmod_done:
+    dec qword ptr [rip + yev_w34_bn_limbs]
+    add rsp, 16
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# bn_modmul: rdi = out, rsi = a, rdx = b, rcx = modulus.
+# Uses bn_tmp for the product; out may alias a/b.
+yev_w34_bn_modmul:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12, rdx
+    mov r13, rcx
+    lea rdi, [rip + yev_w34_bn_tmp]
+    # rsi = a already, rdx = b already
+    call yev_w34_bn_mul
+    mov rdi, rbx
+    lea rsi, [rip + yev_w34_bn_tmp]
+    mov rdx, r13
+    call yev_w34_bn_mod
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# bn_modadd: rdi = out, rsi = a, rdx = b, rcx = modulus
+# (a, b < modulus).
+yev_w34_bn_modadd:
+    push rbx
+    push r12
+    mov rbx, rdi
+    mov r12, rcx
+    # a + b can carry past the precision (modulus near
+    # 2^(32*limbs)); work one limb wider.
+    inc qword ptr [rip + yev_w34_bn_limbs]
+    call yev_w34_bn_add
+    mov rdi, rbx
+    mov rsi, r12
+    call yev_w34_bn_cmp
+    cmp rax, 0
+    jl .Lw34_bnma_done
+    mov rdi, rbx
+    mov rsi, rbx
+    mov rdx, r12
+    call yev_w34_bn_sub
+.Lw34_bnma_done:
+    dec qword ptr [rip + yev_w34_bn_limbs]
+    pop r12
+    pop rbx
+    ret
+
+# bn_modsub: rdi = out, rsi = a, rdx = b, rcx = modulus.
+yev_w34_bn_modsub:
+    push rbx
+    push r12
+    push r13
+    inc qword ptr [rip + yev_w34_bn_limbs]
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rcx
+    mov rsi, rdx
+    # cmp a, b: rdi must be a; save b in stack
+    push rdx
+    mov rdi, r12
+    call yev_w34_bn_cmp
+    pop rdx
+    cmp rax, 0
+    jl .Lw34_bnms_wrap
+    mov rdi, rbx
+    mov rsi, r12
+    call yev_w34_bn_sub
+    jmp .Lw34_bnms_done
+.Lw34_bnms_wrap:
+    # out = a + modulus - b, via bn_tmp2 low half
+    lea rdi, [rip + yev_w34_bn_tmp2]
+    mov rsi, r12
+    push rdx
+    mov rdx, r13
+    call yev_w34_bn_add
+    pop rdx
+    mov rdi, rbx
+    lea rsi, [rip + yev_w34_bn_tmp2]
+    call yev_w34_bn_sub
+.Lw34_bnms_done:
+    dec qword ptr [rip + yev_w34_bn_limbs]
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# bn_modexp_bytes: rdi = out, rsi = base, rdx = exp ptr,
+# rcx = exp len, r8 = modulus. Square-and-multiply.
+# Uses bn_e (result) and bn_f (base copy) as scratch;
+# out may alias base.
+yev_w34_bn_modexp_bytes:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 24
+    mov rbx, rdi
+    mov r12, rdx
+    mov r13, rcx
+    mov [rsp], r8
+    lea rdi, [rip + yev_w34_bn_f]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_bn_e]
+    call yev_w34_bn_zero
+    lea rax, [rip + yev_w34_bn_e]
+    mov qword ptr [rax], 1
+    xor r14d, r14d
+.Lw34_bnme_skip:
+    cmp r14, r13
+    jae .Lw34_bnme_done
+    cmp byte ptr [r12 + r14], 0
+    jne .Lw34_bnme_byte
+    inc r14
+    jmp .Lw34_bnme_skip
+.Lw34_bnme_byte:
+    cmp r14, r13
+    jae .Lw34_bnme_done
+    mov r15, 8
+.Lw34_bnme_bit:
+    test r15, r15
+    jz .Lw34_bnme_byte_next
+    dec r15
+    lea rdi, [rip + yev_w34_bn_e]
+    mov rsi, rdi
+    mov rdx, rdi
+    mov rcx, [rsp]
+    call yev_w34_bn_modmul
+    movzx eax, byte ptr [r12 + r14]
+    mov rcx, r15
+    shr rax, cl
+    and rax, 1
+    test rax, rax
+    jz .Lw34_bnme_bit
+    lea rdi, [rip + yev_w34_bn_e]
+    mov rsi, rdi
+    lea rdx, [rip + yev_w34_bn_f]
+    mov rcx, [rsp]
+    call yev_w34_bn_modmul
+    jmp .Lw34_bnme_bit
+.Lw34_bnme_byte_next:
+    inc r14
+    jmp .Lw34_bnme_byte
+.Lw34_bnme_done:
+    mov rdi, rbx
+    lea rsi, [rip + yev_w34_bn_e]
+    call yev_w34_bn_copy
+    add rsp, 24
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# bn_modexp_bn: rdi = out, rsi = base, rdx = exp bn,
+# rcx = modulus. Uses bn_g (exp copy) plus modexp_bytes
+# scratch. out may alias base.
+yev_w34_bn_modexp_bn:
+    push rbx
+    push r12
+    sub rsp, 680
+    mov rbx, rdi
+    mov r12, rcx
+    mov [rsp + 648], rsi
+    mov rdi, rdx
+    lea rsi, [rsp]
+    mov rdx, 640
+    call yev_w34_bn_to_bytes
+    mov rdi, rbx
+    mov rsi, [rsp + 648]
+    lea rdx, [rsp]
+    mov rcx, 640
+    mov r8, r12
+    call yev_w34_bn_modexp_bytes
+    add rsp, 680
+    pop r12
+    pop rbx
+    ret
+
+    .section .bss
+yev_w34_bn_t0: .zero 640
+yev_w34_bn_t1: .zero 640
+yev_w34_bn_t2: .zero 640
+yev_w34_bn_t3: .zero 640
+yev_w34_bn_t4: .zero 640
+yev_w34_bn_t5: .zero 640
+yev_w34_bn_t6: .zero 640
+yev_w34_bn_t7: .zero 640
+yev_w34_ec_mod: .zero 8
+yev_w34_ec_px: .zero 640
+yev_w34_ec_py: .zero 640
+yev_w34_ec_pz: .zero 640
+yev_w34_ec_qx: .zero 640
+yev_w34_ec_qy: .zero 640
+yev_w34_ec_qz: .zero 640
+yev_w34_ec_rx: .zero 640
+yev_w34_ec_ry: .zero 640
+yev_w34_ec_rz: .zero 640
+    .text
+
+# ec_double: R = 2P (Jacobian, a = -3 curves).
+yev_w34_ec_double:
+    push rbx
+    lea rdi, [rip + yev_w34_ec_pz]
+    call yev_w34_bn_is_zero
+    test rax, rax
+    jnz .Lw34_ecd_inf
+    lea rdi, [rip + yev_w34_ec_py]
+    call yev_w34_bn_is_zero
+    test rax, rax
+    jnz .Lw34_ecd_inf
+    lea rdi, [rip + yev_w34_bn_t0]
+    lea rsi, [rip + yev_w34_ec_pz]
+    lea rdx, [rip + yev_w34_ec_pz]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t1]
+    lea rsi, [rip + yev_w34_ec_py]
+    lea rdx, [rip + yev_w34_ec_py]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t2]
+    lea rsi, [rip + yev_w34_ec_px]
+    lea rdx, [rip + yev_w34_bn_t1]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t3]
+    lea rsi, [rip + yev_w34_ec_px]
+    lea rdx, [rip + yev_w34_bn_t0]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modsub
+    lea rdi, [rip + yev_w34_bn_t4]
+    lea rsi, [rip + yev_w34_ec_px]
+    lea rdx, [rip + yev_w34_bn_t0]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modadd
+    lea rdi, [rip + yev_w34_bn_t3]
+    lea rsi, [rip + yev_w34_bn_t3]
+    lea rdx, [rip + yev_w34_bn_t4]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t4]
+    lea rsi, [rip + yev_w34_bn_t3]
+    lea rdx, [rip + yev_w34_bn_t3]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modadd
+    lea rdi, [rip + yev_w34_bn_t3]
+    lea rsi, [rip + yev_w34_bn_t4]
+    lea rdx, [rip + yev_w34_bn_t3]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modadd
+    lea rdi, [rip + yev_w34_ec_rx]
+    lea rsi, [rip + yev_w34_bn_t3]
+    lea rdx, [rip + yev_w34_bn_t3]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t4]
+    lea rsi, [rip + yev_w34_bn_t2]
+    lea rdx, [rip + yev_w34_bn_t2]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modadd
+    lea rdi, [rip + yev_w34_bn_t4]
+    lea rsi, [rip + yev_w34_bn_t4]
+    lea rdx, [rip + yev_w34_bn_t4]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modadd
+    lea rdi, [rip + yev_w34_bn_t4]
+    lea rsi, [rip + yev_w34_bn_t4]
+    lea rdx, [rip + yev_w34_bn_t4]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modadd
+    lea rdi, [rip + yev_w34_ec_rx]
+    lea rsi, [rip + yev_w34_ec_rx]
+    lea rdx, [rip + yev_w34_bn_t4]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modsub
+    lea rdi, [rip + yev_w34_bn_t4]
+    lea rsi, [rip + yev_w34_ec_py]
+    lea rdx, [rip + yev_w34_ec_pz]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modadd
+    lea rdi, [rip + yev_w34_bn_t4]
+    lea rsi, [rip + yev_w34_bn_t4]
+    lea rdx, [rip + yev_w34_bn_t4]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t4]
+    lea rsi, [rip + yev_w34_bn_t4]
+    lea rdx, [rip + yev_w34_bn_t1]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modsub
+    lea rdi, [rip + yev_w34_ec_rz]
+    lea rsi, [rip + yev_w34_bn_t4]
+    lea rdx, [rip + yev_w34_bn_t0]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modsub
+    lea rdi, [rip + yev_w34_bn_t4]
+    lea rsi, [rip + yev_w34_bn_t2]
+    lea rdx, [rip + yev_w34_bn_t2]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modadd
+    lea rdi, [rip + yev_w34_bn_t4]
+    lea rsi, [rip + yev_w34_bn_t4]
+    lea rdx, [rip + yev_w34_bn_t4]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modadd
+    lea rdi, [rip + yev_w34_bn_t4]
+    lea rsi, [rip + yev_w34_bn_t4]
+    lea rdx, [rip + yev_w34_ec_rx]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modsub
+    lea rdi, [rip + yev_w34_bn_t4]
+    lea rsi, [rip + yev_w34_bn_t3]
+    lea rdx, [rip + yev_w34_bn_t4]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t5]
+    lea rsi, [rip + yev_w34_bn_t1]
+    lea rdx, [rip + yev_w34_bn_t1]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t5]
+    lea rsi, [rip + yev_w34_bn_t5]
+    lea rdx, [rip + yev_w34_bn_t5]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modadd
+    lea rdi, [rip + yev_w34_bn_t5]
+    lea rsi, [rip + yev_w34_bn_t5]
+    lea rdx, [rip + yev_w34_bn_t5]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modadd
+    lea rdi, [rip + yev_w34_bn_t5]
+    lea rsi, [rip + yev_w34_bn_t5]
+    lea rdx, [rip + yev_w34_bn_t5]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modadd
+    lea rdi, [rip + yev_w34_ec_ry]
+    lea rsi, [rip + yev_w34_bn_t4]
+    lea rdx, [rip + yev_w34_bn_t5]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modsub
+    jmp .Lw34_ecd_ret
+.Lw34_ecd_inf:
+    lea rdi, [rip + yev_w34_ec_rx]
+    call yev_w34_bn_zero
+    lea rdi, [rip + yev_w34_ec_ry]
+    call yev_w34_bn_zero
+    lea rdi, [rip + yev_w34_ec_rz]
+    call yev_w34_bn_zero
+    lea rax, [rip + yev_w34_ec_ry]
+    mov qword ptr [rax], 1
+.Lw34_ecd_ret:
+    pop rbx
+    ret
+
+# ec_add: R = P + Q (Jacobian).
+yev_w34_ec_add:
+    push rbx
+    lea rdi, [rip + yev_w34_ec_pz]
+    call yev_w34_bn_is_zero
+    test rax, rax
+    jnz .Lw34_eca_pinf
+    lea rdi, [rip + yev_w34_ec_qz]
+    call yev_w34_bn_is_zero
+    test rax, rax
+    jnz .Lw34_eca_qinf
+    lea rdi, [rip + yev_w34_bn_t0]
+    lea rsi, [rip + yev_w34_ec_pz]
+    lea rdx, [rip + yev_w34_ec_pz]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t1]
+    lea rsi, [rip + yev_w34_ec_qz]
+    lea rdx, [rip + yev_w34_ec_qz]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t2]
+    lea rsi, [rip + yev_w34_ec_px]
+    lea rdx, [rip + yev_w34_bn_t1]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t3]
+    lea rsi, [rip + yev_w34_ec_qx]
+    lea rdx, [rip + yev_w34_bn_t0]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t4]
+    lea rsi, [rip + yev_w34_ec_py]
+    lea rdx, [rip + yev_w34_ec_qz]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t4]
+    lea rsi, [rip + yev_w34_bn_t4]
+    lea rdx, [rip + yev_w34_bn_t1]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t5]
+    lea rsi, [rip + yev_w34_ec_qy]
+    lea rdx, [rip + yev_w34_ec_pz]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t5]
+    lea rsi, [rip + yev_w34_bn_t5]
+    lea rdx, [rip + yev_w34_bn_t0]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t6]
+    lea rsi, [rip + yev_w34_bn_t3]
+    lea rdx, [rip + yev_w34_bn_t2]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modsub
+    lea rdi, [rip + yev_w34_bn_t6]
+    call yev_w34_bn_is_zero
+    test rax, rax
+    jnz .Lw34_eca_h0
+    lea rdi, [rip + yev_w34_bn_t7]
+    lea rsi, [rip + yev_w34_bn_t6]
+    lea rdx, [rip + yev_w34_bn_t6]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modadd
+    lea rdi, [rip + yev_w34_bn_t7]
+    lea rsi, [rip + yev_w34_bn_t7]
+    lea rdx, [rip + yev_w34_bn_t7]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t0]
+    lea rsi, [rip + yev_w34_bn_t6]
+    lea rdx, [rip + yev_w34_bn_t7]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t1]
+    lea rsi, [rip + yev_w34_bn_t5]
+    lea rdx, [rip + yev_w34_bn_t4]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modsub
+    lea rdi, [rip + yev_w34_bn_t1]
+    lea rsi, [rip + yev_w34_bn_t1]
+    lea rdx, [rip + yev_w34_bn_t1]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modadd
+    lea rdi, [rip + yev_w34_bn_t2]
+    lea rsi, [rip + yev_w34_bn_t2]
+    lea rdx, [rip + yev_w34_bn_t7]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_ec_rx]
+    lea rsi, [rip + yev_w34_bn_t1]
+    lea rdx, [rip + yev_w34_bn_t1]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_ec_rx]
+    lea rsi, [rip + yev_w34_ec_rx]
+    lea rdx, [rip + yev_w34_bn_t0]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modsub
+    lea rdi, [rip + yev_w34_bn_t3]
+    lea rsi, [rip + yev_w34_bn_t2]
+    lea rdx, [rip + yev_w34_bn_t2]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modadd
+    lea rdi, [rip + yev_w34_ec_rx]
+    lea rsi, [rip + yev_w34_ec_rx]
+    lea rdx, [rip + yev_w34_bn_t3]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modsub
+    lea rdi, [rip + yev_w34_bn_t3]
+    lea rsi, [rip + yev_w34_bn_t2]
+    lea rdx, [rip + yev_w34_ec_rx]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modsub
+    lea rdi, [rip + yev_w34_bn_t3]
+    lea rsi, [rip + yev_w34_bn_t1]
+    lea rdx, [rip + yev_w34_bn_t3]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t4]
+    lea rsi, [rip + yev_w34_bn_t4]
+    lea rdx, [rip + yev_w34_bn_t0]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t4]
+    lea rsi, [rip + yev_w34_bn_t4]
+    lea rdx, [rip + yev_w34_bn_t4]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modadd
+    lea rdi, [rip + yev_w34_ec_ry]
+    lea rsi, [rip + yev_w34_bn_t3]
+    lea rdx, [rip + yev_w34_bn_t4]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modsub
+    lea rdi, [rip + yev_w34_bn_t3]
+    lea rsi, [rip + yev_w34_ec_pz]
+    lea rdx, [rip + yev_w34_ec_pz]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t4]
+    lea rsi, [rip + yev_w34_ec_qz]
+    lea rdx, [rip + yev_w34_ec_qz]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t5]
+    lea rsi, [rip + yev_w34_ec_pz]
+    lea rdx, [rip + yev_w34_ec_qz]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modadd
+    lea rdi, [rip + yev_w34_bn_t5]
+    lea rsi, [rip + yev_w34_bn_t5]
+    lea rdx, [rip + yev_w34_bn_t5]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t5]
+    lea rsi, [rip + yev_w34_bn_t5]
+    lea rdx, [rip + yev_w34_bn_t3]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modsub
+    lea rdi, [rip + yev_w34_bn_t5]
+    lea rsi, [rip + yev_w34_bn_t5]
+    lea rdx, [rip + yev_w34_bn_t4]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modsub
+    lea rdi, [rip + yev_w34_ec_rz]
+    lea rsi, [rip + yev_w34_bn_t5]
+    lea rdx, [rip + yev_w34_bn_t6]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    jmp .Lw34_eca_ret
+.Lw34_eca_h0:
+    lea rdi, [rip + yev_w34_bn_t1]
+    lea rsi, [rip + yev_w34_bn_t5]
+    lea rdx, [rip + yev_w34_bn_t4]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modsub
+    lea rdi, [rip + yev_w34_bn_t1]
+    call yev_w34_bn_is_zero
+    test rax, rax
+    jnz .Lw34_eca_double
+    lea rdi, [rip + yev_w34_ec_rx]
+    call yev_w34_bn_zero
+    lea rdi, [rip + yev_w34_ec_ry]
+    call yev_w34_bn_zero
+    lea rdi, [rip + yev_w34_ec_rz]
+    call yev_w34_bn_zero
+    lea rax, [rip + yev_w34_ec_ry]
+    mov qword ptr [rax], 1
+    jmp .Lw34_eca_ret
+.Lw34_eca_double:
+    call yev_w34_ec_double
+    jmp .Lw34_eca_ret
+.Lw34_eca_pinf:
+    lea rdi, [rip + yev_w34_ec_rx]
+    lea rsi, [rip + yev_w34_ec_qx]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_ec_ry]
+    lea rsi, [rip + yev_w34_ec_qy]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_ec_rz]
+    lea rsi, [rip + yev_w34_ec_qz]
+    call yev_w34_bn_copy
+    jmp .Lw34_eca_ret
+.Lw34_eca_qinf:
+    lea rdi, [rip + yev_w34_ec_rx]
+    lea rsi, [rip + yev_w34_ec_px]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_ec_ry]
+    lea rsi, [rip + yev_w34_ec_py]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_ec_rz]
+    lea rsi, [rip + yev_w34_ec_pz]
+    call yev_w34_bn_copy
+.Lw34_eca_ret:
+    pop rbx
+    ret
+
+# ec_copy_r_to_p / r_to_q
+yev_w34_ec_r_to_p:
+    lea rdi, [rip + yev_w34_ec_px]
+    lea rsi, [rip + yev_w34_ec_rx]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_ec_py]
+    lea rsi, [rip + yev_w34_ec_ry]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_ec_pz]
+    lea rsi, [rip + yev_w34_ec_rz]
+    call yev_w34_bn_copy
+    ret
+yev_w34_ec_r_to_q:
+    lea rdi, [rip + yev_w34_ec_qx]
+    lea rsi, [rip + yev_w34_ec_rx]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_ec_qy]
+    lea rsi, [rip + yev_w34_ec_ry]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_ec_qz]
+    lea rsi, [rip + yev_w34_ec_rz]
+    call yev_w34_bn_copy
+    ret
+
+# ec_scalar_mul: rdi = scalar bn, rsi = x bn,
+# rdx = y bn -> R. Modulus in yev_w34_ec_mod.
+yev_w34_ec_scalar_mul:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    lea rdi, [rip + yev_w34_ec_qx]
+    mov rsi, r12
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_ec_qy]
+    mov rsi, r13
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_ec_qz]
+    call yev_w34_bn_zero
+    lea rax, [rip + yev_w34_ec_qz]
+    mov qword ptr [rax], 1
+    lea rdi, [rip + yev_w34_ec_px]
+    call yev_w34_bn_zero
+    lea rdi, [rip + yev_w34_ec_py]
+    call yev_w34_bn_zero
+    lea rdi, [rip + yev_w34_ec_pz]
+    call yev_w34_bn_zero
+    lea rax, [rip + yev_w34_ec_py]
+    mov qword ptr [rax], 1
+    mov r14, [rip + yev_w34_ec_bits]
+    dec r14
+.Lw34_ecsm_bit:
+    cmp r14, 0
+    jl .Lw34_ecsm_done
+    call yev_w34_ec_double
+    call yev_w34_ec_r_to_p
+    mov rax, r14
+    shr rax, 5
+    mov eax, [rbx + rax * 4]
+    mov rcx, r14
+    and rcx, 31
+    shr rax, cl
+    and rax, 1
+    test rax, rax
+    jz .Lw34_ecsm_next
+    call yev_w34_ec_add
+    call yev_w34_ec_r_to_p
+.Lw34_ecsm_next:
+    dec r14
+    jmp .Lw34_ecsm_bit
+.Lw34_ecsm_done:
+    lea rdi, [rip + yev_w34_ec_rx]
+    lea rsi, [rip + yev_w34_ec_px]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_ec_ry]
+    lea rsi, [rip + yev_w34_ec_py]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_ec_rz]
+    lea rsi, [rip + yev_w34_ec_pz]
+    call yev_w34_bn_copy
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+    .section .bss
+yev_w34_ed_pt: .zero 640
+yev_w34_ed_qt: .zero 640
+yev_w34_ed_rt: .zero 640
+yev_w34_ed_d_bn: .zero 640
+    .text
+
+# ed_add: R = P + Q (extended twisted Edwards,
+# modulus/d preset by caller).
+yev_w34_ed_add:
+    push rbx
+    lea rdi, [rip + yev_w34_bn_t0]
+    lea rsi, [rip + yev_w34_ec_py]
+    lea rdx, [rip + yev_w34_ec_px]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modsub
+    lea rdi, [rip + yev_w34_bn_t2]
+    lea rsi, [rip + yev_w34_ec_qy]
+    lea rdx, [rip + yev_w34_ec_qx]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modsub
+    lea rdi, [rip + yev_w34_bn_t0]
+    lea rsi, [rip + yev_w34_bn_t0]
+    lea rdx, [rip + yev_w34_bn_t2]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t1]
+    lea rsi, [rip + yev_w34_ec_py]
+    lea rdx, [rip + yev_w34_ec_px]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modadd
+    lea rdi, [rip + yev_w34_bn_t2]
+    lea rsi, [rip + yev_w34_ec_qy]
+    lea rdx, [rip + yev_w34_ec_qx]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modadd
+    lea rdi, [rip + yev_w34_bn_t1]
+    lea rsi, [rip + yev_w34_bn_t1]
+    lea rdx, [rip + yev_w34_bn_t2]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t2]
+    lea rsi, [rip + yev_w34_ed_d_bn]
+    lea rdx, [rip + yev_w34_ed_pt]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t2]
+    lea rsi, [rip + yev_w34_bn_t2]
+    lea rdx, [rip + yev_w34_ed_qt]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t2]
+    lea rsi, [rip + yev_w34_bn_t2]
+    lea rdx, [rip + yev_w34_bn_t2]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modadd
+    lea rdi, [rip + yev_w34_bn_t3]
+    lea rsi, [rip + yev_w34_ec_pz]
+    lea rdx, [rip + yev_w34_ec_qz]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t3]
+    lea rsi, [rip + yev_w34_bn_t3]
+    lea rdx, [rip + yev_w34_bn_t3]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modadd
+    lea rdi, [rip + yev_w34_bn_t4]
+    lea rsi, [rip + yev_w34_bn_t1]
+    lea rdx, [rip + yev_w34_bn_t0]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modsub
+    lea rdi, [rip + yev_w34_bn_t5]
+    lea rsi, [rip + yev_w34_bn_t3]
+    lea rdx, [rip + yev_w34_bn_t2]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modsub
+    lea rdi, [rip + yev_w34_bn_t6]
+    lea rsi, [rip + yev_w34_bn_t3]
+    lea rdx, [rip + yev_w34_bn_t2]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modadd
+    lea rdi, [rip + yev_w34_bn_t7]
+    lea rsi, [rip + yev_w34_bn_t1]
+    lea rdx, [rip + yev_w34_bn_t0]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modadd
+    lea rdi, [rip + yev_w34_ec_rx]
+    lea rsi, [rip + yev_w34_bn_t4]
+    lea rdx, [rip + yev_w34_bn_t5]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_ec_ry]
+    lea rsi, [rip + yev_w34_bn_t6]
+    lea rdx, [rip + yev_w34_bn_t7]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_ed_rt]
+    lea rsi, [rip + yev_w34_bn_t4]
+    lea rdx, [rip + yev_w34_bn_t7]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_ec_rz]
+    lea rsi, [rip + yev_w34_bn_t5]
+    lea rdx, [rip + yev_w34_bn_t6]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    pop rbx
+    ret
+
+# ed_double: R = 2P (extended).
+yev_w34_ed_double:
+    push rbx
+    lea rdi, [rip + yev_w34_bn_t0]
+    lea rsi, [rip + yev_w34_ec_px]
+    lea rdx, [rip + yev_w34_ec_px]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t1]
+    lea rsi, [rip + yev_w34_ec_py]
+    lea rdx, [rip + yev_w34_ec_py]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t2]
+    lea rsi, [rip + yev_w34_ec_pz]
+    lea rdx, [rip + yev_w34_ec_pz]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t2]
+    lea rsi, [rip + yev_w34_bn_t2]
+    lea rdx, [rip + yev_w34_bn_t2]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modadd
+    lea rdi, [rip + yev_w34_bn_t3]
+    call yev_w34_bn_zero
+    lea rdi, [rip + yev_w34_bn_t3]
+    lea rsi, [rip + yev_w34_bn_t3]
+    lea rdx, [rip + yev_w34_bn_t0]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modsub
+    lea rdi, [rip + yev_w34_bn_t4]
+    lea rsi, [rip + yev_w34_ec_px]
+    lea rdx, [rip + yev_w34_ec_py]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modadd
+    lea rdi, [rip + yev_w34_bn_t4]
+    lea rsi, [rip + yev_w34_bn_t4]
+    lea rdx, [rip + yev_w34_bn_t4]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t4]
+    lea rsi, [rip + yev_w34_bn_t4]
+    lea rdx, [rip + yev_w34_bn_t0]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modsub
+    lea rdi, [rip + yev_w34_bn_t4]
+    lea rsi, [rip + yev_w34_bn_t4]
+    lea rdx, [rip + yev_w34_bn_t1]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modsub
+    lea rdi, [rip + yev_w34_bn_t5]
+    lea rsi, [rip + yev_w34_bn_t3]
+    lea rdx, [rip + yev_w34_bn_t1]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modadd
+    lea rdi, [rip + yev_w34_bn_t6]
+    lea rsi, [rip + yev_w34_bn_t5]
+    lea rdx, [rip + yev_w34_bn_t2]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modsub
+    lea rdi, [rip + yev_w34_bn_t7]
+    lea rsi, [rip + yev_w34_bn_t3]
+    lea rdx, [rip + yev_w34_bn_t1]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modsub
+    lea rdi, [rip + yev_w34_ec_rx]
+    lea rsi, [rip + yev_w34_bn_t4]
+    lea rdx, [rip + yev_w34_bn_t6]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_ec_ry]
+    lea rsi, [rip + yev_w34_bn_t5]
+    lea rdx, [rip + yev_w34_bn_t7]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_ed_rt]
+    lea rsi, [rip + yev_w34_bn_t4]
+    lea rdx, [rip + yev_w34_bn_t7]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_ec_rz]
+    lea rsi, [rip + yev_w34_bn_t6]
+    lea rdx, [rip + yev_w34_bn_t5]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    pop rbx
+    ret
+
+yev_w34_ed_r_to_p:
+    lea rdi, [rip + yev_w34_ec_px]
+    lea rsi, [rip + yev_w34_ec_rx]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_ec_py]
+    lea rsi, [rip + yev_w34_ec_ry]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_ec_pz]
+    lea rsi, [rip + yev_w34_ec_rz]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_ed_pt]
+    lea rsi, [rip + yev_w34_ed_rt]
+    call yev_w34_bn_copy
+    ret
+
+# ed_scalar_mul: rdi = scalar bn, rsi = x, rdx = y
+# (affine) -> R extended. Modulus/d preset.
+yev_w34_ed_scalar_mul:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    lea rdi, [rip + yev_w34_ec_qx]
+    mov rsi, r12
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_ec_qy]
+    mov rsi, r13
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_ec_qz]
+    call yev_w34_bn_zero
+    lea rax, [rip + yev_w34_ec_qz]
+    mov qword ptr [rax], 1
+    lea rdi, [rip + yev_w34_ed_qt]
+    lea rsi, [rip + yev_w34_ec_qx]
+    lea rdx, [rip + yev_w34_ec_qy]
+    mov rcx, [rip + yev_w34_ec_mod]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_ec_px]
+    call yev_w34_bn_zero
+    lea rdi, [rip + yev_w34_ec_py]
+    call yev_w34_bn_zero
+    lea rdi, [rip + yev_w34_ec_pz]
+    call yev_w34_bn_zero
+    lea rdi, [rip + yev_w34_ed_pt]
+    call yev_w34_bn_zero
+    lea rax, [rip + yev_w34_ec_py]
+    mov qword ptr [rax], 1
+    lea rax, [rip + yev_w34_ec_pz]
+    mov qword ptr [rax], 1
+    mov r14, 255
+.Lw34_edsm_bit:
+    cmp r14, 0
+    jl .Lw34_edsm_done
+    call yev_w34_ed_double
+    call yev_w34_ed_r_to_p
+    mov rax, r14
+    shr rax, 5
+    mov eax, [rbx + rax * 4]
+    mov rcx, r14
+    and rcx, 31
+    shr rax, cl
+    and rax, 1
+    test rax, rax
+    jz .Lw34_edsm_next
+    call yev_w34_ed_add
+    call yev_w34_ed_r_to_p
+.Lw34_edsm_next:
+    dec r14
+    jmp .Lw34_edsm_bit
+.Lw34_edsm_done:
+    lea rdi, [rip + yev_w34_ec_rx]
+    lea rsi, [rip + yev_w34_ec_px]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_ec_ry]
+    lea rsi, [rip + yev_w34_ec_py]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_ec_rz]
+    lea rsi, [rip + yev_w34_ec_pz]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_ed_rt]
+    lea rsi, [rip + yev_w34_ed_pt]
+    call yev_w34_bn_copy
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+    .section .bss
+yev_w34_ec_p_bn: .zero 640
+yev_w34_ec_n_bn: .zero 640
+yev_w34_ec_gx_bn: .zero 640
+yev_w34_ec_gy_bn: .zero 640
+yev_w34_save_x: .zero 640
+yev_w34_save_y: .zero 640
+yev_w34_save_z: .zero 640
+yev_w34_save_t: .zero 640
+yev_w34_scalar1: .zero 640
+yev_w34_scalar2: .zero 640
+yev_w34_digest: .zero 64
+yev_w34_signed: .zero 65536
+yev_w34_ed_msg: .zero 65536
+yev_w34_signed_len: .zero 8
+    .text
+
+# bn_sub_small: rdi = bn, rsi = small value (in place).
+yev_w34_bn_sub_small:
+    xor ecx, ecx
+    mov r8, rsi
+.Lw34_bnss_loop:
+    cmp rcx, 160
+    jae .Lw34_bnss_done
+    test r8, r8
+    jz .Lw34_bnss_done
+    mov eax, [rdi + rcx * 4]
+    sub rax, r8
+    mov [rdi + rcx * 4], eax
+    mov r8, rax
+    shr r8, 63
+    inc rcx
+    jmp .Lw34_bnss_loop
+.Lw34_bnss_done:
+    ret
+
+# rsa_verify: rdi = key rdata, rsi = key len, rdx = sig,
+# rcx = sig len, r8 = data, r9 = data len, stack arg
+# [rsp+8] at entry = hash id. -> rax = 1/0.
+yev_w34_rsa_verify:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 1040
+    mov rax, [rsp + 1040 + 40 + 8]
+    mov [rsp + 1024], rax
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov [rsp + 1032], rcx
+    mov [rsp + 1008], r8
+    mov [rsp + 1016], r9
+    cmp r12, 5
+    jb .Lw34_rsa_no
+    # exponent: byte at +4, or 0 then u16 length
+    movzx eax, byte ptr [rbx + 4]
+    test rax, rax
+    jnz .Lw34_rsa_exp_short
+    cmp r12, 7
+    jb .Lw34_rsa_no
+    movzx eax, byte ptr [rbx + 5]
+    shl rax, 8
+    movzx ecx, byte ptr [rbx + 6]
+    or rax, rcx
+    mov [rsp + 992], rax
+    lea rax, [rbx + 7]
+    mov [rsp + 984], rax
+    jmp .Lw34_rsa_exp_have
+.Lw34_rsa_exp_short:
+    mov [rsp + 992], rax
+    lea rax, [rbx + 5]
+    mov [rsp + 984], rax
+.Lw34_rsa_exp_have:
+    mov rax, [rsp + 992]
+    test rax, rax
+    jz .Lw34_rsa_no
+    cmp rax, 512
+    ja .Lw34_rsa_no
+    mov rcx, [rsp + 984]
+    sub rcx, rbx
+    add rcx, rax
+    cmp rcx, r12
+    jae .Lw34_rsa_no
+    # modulus = rest
+    mov rax, r12
+    sub rax, rcx
+    mov [rsp + 976], rax
+    cmp rax, 128
+    jb .Lw34_rsa_no
+    cmp rax, 512
+    ja .Lw34_rsa_no
+    cmp rax, [rsp + 1032]
+    jne .Lw34_rsa_no
+    mov rax, [rsp + 976]
+    add rax, 3
+    shr rax, 2
+    mov [rip + yev_w34_bn_limbs], rax
+    lea rdi, [rip + yev_w34_bn_a]
+    mov rsi, [rsp + 984]
+    add rsi, [rsp + 992]
+    mov rdx, [rsp + 976]
+    call yev_w34_bn_from_bytes
+    test rax, rax
+    jz .Lw34_rsa_no
+    lea rdi, [rip + yev_w34_bn_b]
+    mov rsi, r13
+    mov rdx, [rsp + 1032]
+    call yev_w34_bn_from_bytes
+    test rax, rax
+    jz .Lw34_rsa_no
+    # sig < modulus
+    lea rdi, [rip + yev_w34_bn_b]
+    lea rsi, [rip + yev_w34_bn_a]
+    call yev_w34_bn_cmp
+    cmp rax, 0
+    jge .Lw34_rsa_no
+    lea rdi, [rip + yev_w34_bn_b]
+    mov rsi, rdi
+    mov rdx, [rsp + 984]
+    mov rcx, [rsp + 992]
+    lea r8, [rip + yev_w34_bn_a]
+    call yev_w34_bn_modexp_bytes
+    lea rdi, [rip + yev_w34_bn_b]
+    mov rsi, rsp
+    mov rdx, [rsp + 976]
+    call yev_w34_bn_to_bytes
+    # EM: 00 01 FF.. 00 || DigestInfo || H
+    cmp byte ptr [rsp], 0
+    jne .Lw34_rsa_no
+    cmp byte ptr [rsp + 1], 1
+    jne .Lw34_rsa_no
+    mov rcx, 2
+.Lw34_rsa_ps:
+    cmp rcx, [rsp + 976]
+    jae .Lw34_rsa_no
+    cmp byte ptr [rsp + rcx], 255
+    jne .Lw34_rsa_ps_done
+    inc rcx
+    jmp .Lw34_rsa_ps
+.Lw34_rsa_ps_done:
+    cmp rcx, 10
+    jb .Lw34_rsa_no
+    cmp byte ptr [rsp + rcx], 0
+    jne .Lw34_rsa_no
+    inc rcx
+    mov [rsp + 968], rcx
+    # digest of data
+    mov rdi, [rsp + 1024]
+    mov rsi, [rsp + 1008]
+    mov rdx, [rsp + 1016]
+    lea rcx, [rip + yev_w34_digest]
+    call yev_w34_hash
+    cmp rax, -1
+    je .Lw34_rsa_no
+    mov [rsp + 960], rax
+    # DigestInfo prefix by hash id into rsp+768, len rsp+952
+    mov rax, [rsp + 1024]
+    cmp rax, 1
+    je .Lw34_rsa_di_sha1
+    cmp rax, 2
+    je .Lw34_rsa_di_sha256
+    cmp rax, 4
+    je .Lw34_rsa_di_sha512
+    jmp .Lw34_rsa_no
+.Lw34_rsa_di_sha1:
+    lea rsi, [rip + .Lw34_di_sha1]
+    mov qword ptr [rsp + 952], 15
+    jmp .Lw34_rsa_di_copy
+.Lw34_rsa_di_sha256:
+    lea rsi, [rip + .Lw34_di_sha256]
+    mov qword ptr [rsp + 952], 19
+    jmp .Lw34_rsa_di_copy
+.Lw34_rsa_di_sha512:
+    lea rsi, [rip + .Lw34_di_sha512]
+    mov qword ptr [rsp + 952], 19
+.Lw34_rsa_di_copy:
+    lea rdi, [rsp + 768]
+    mov rdx, [rsp + 952]
+    call yev_w12_memcpy
+    mov rax, [rsp + 968]
+    add rax, [rsp + 952]
+    add rax, [rsp + 960]
+    cmp rax, [rsp + 976]
+    jne .Lw34_rsa_no
+    xor ecx, ecx
+.Lw34_rsa_di_cmp:
+    cmp rcx, [rsp + 952]
+    jae .Lw34_rsa_digest_cmp_init
+    mov rax, [rsp + 968]
+    movzx eax, byte ptr [rsp + rax]
+    cmp al, [rsp + 768 + rcx]
+    jne .Lw34_rsa_no
+    inc qword ptr [rsp + 968]
+    inc rcx
+    jmp .Lw34_rsa_di_cmp
+.Lw34_rsa_digest_cmp_init:
+    xor ecx, ecx
+.Lw34_rsa_digest_cmp:
+    cmp rcx, [rsp + 960]
+    jae .Lw34_rsa_yes
+    mov rax, [rsp + 968]
+    movzx eax, byte ptr [rsp + rax]
+    lea rdx, [rip + yev_w34_digest]
+    cmp al, [rdx + rcx]
+    jne .Lw34_rsa_no
+    inc qword ptr [rsp + 968]
+    inc rcx
+    jmp .Lw34_rsa_digest_cmp
+.Lw34_rsa_yes:
+    mov rax, 1
+    jmp .Lw34_rsa_ret
+.Lw34_rsa_no:
+    xor eax, eax
+.Lw34_rsa_ret:
+    add rsp, 1040
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+    .section .rodata
+.Lw34_di_sha1: .byte 48,33,48,9,6,5,43,14,3,2,26,5,0,4,20
+.Lw34_di_sha256: .byte 48,49,48,13,6,9,96,134,72,1,101,3,4,2,1,5,0,4,32
+.Lw34_di_sha512: .byte 48,81,48,13,6,9,96,134,72,1,101,3,4,2,3,5,0,4,64
+    .text
+
+# ecdsa_verify: rdi = alg (13/14), rsi = key rdata,
+# rdx = key len, rcx = sig, r8 = sig len, r9 = data,
+# stack [rsp+8] = data len. -> rax = 1/0.
+yev_w34_ecdsa_verify:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 72
+    mov rax, [rsp + 72 + 40 + 8]
+    mov [rsp + 64], rax
+    mov rbx, rsi
+    mov r12, rdx
+    mov r13, rcx
+    mov [rsp + 56], r8
+    mov [rsp + 48], r9
+    cmp rdi, 13
+    je .Lw34_ec_p256
+    cmp rdi, 14
+    je .Lw34_ec_p384
+    jmp .Lw34_ec_no
+.Lw34_ec_p256:
+    mov qword ptr [rsp], 32
+    mov qword ptr [rsp + 8], 2
+    lea rax, [rip + yev_w34_p256_p]
+    mov [rsp + 16], rax
+    lea rax, [rip + yev_w34_p256_n]
+    mov [rsp + 24], rax
+    lea rax, [rip + yev_w34_p256_gx]
+    mov [rsp + 32], rax
+    lea rax, [rip + yev_w34_p256_gy]
+    mov [rsp + 40], rax
+    jmp .Lw34_ec_params
+.Lw34_ec_p384:
+    mov qword ptr [rsp], 48
+    mov qword ptr [rsp + 8], 3
+    lea rax, [rip + yev_w34_p384_p]
+    mov [rsp + 16], rax
+    lea rax, [rip + yev_w34_p384_n]
+    mov [rsp + 24], rax
+    lea rax, [rip + yev_w34_p384_gx]
+    mov [rsp + 32], rax
+    lea rax, [rip + yev_w34_p384_gy]
+    mov [rsp + 40], rax
+.Lw34_ec_params:
+    mov rax, [rsp]
+    lea rax, [rax + rax + 4]
+    cmp r12, rax
+    jne .Lw34_ec_no
+    mov rax, [rsp]
+    add rax, rax
+    cmp [rsp + 56], rax
+    jne .Lw34_ec_no
+    mov rax, [rsp]
+    shr rax, 2
+    mov [rip + yev_w34_bn_limbs], rax
+    mov rax, [rsp]
+    shl rax, 3
+    mov [rip + yev_w34_ec_bits], rax
+    lea rdi, [rip + yev_w34_ec_p_bn]
+    mov rsi, [rsp + 16]
+    mov rdx, [rsp]
+    call yev_w34_bn_from_bytes
+    lea rdi, [rip + yev_w34_ec_n_bn]
+    mov rsi, [rsp + 24]
+    mov rdx, [rsp]
+    call yev_w34_bn_from_bytes
+    lea rdi, [rip + yev_w34_ec_gx_bn]
+    mov rsi, [rsp + 32]
+    mov rdx, [rsp]
+    call yev_w34_bn_from_bytes
+    lea rdi, [rip + yev_w34_ec_gy_bn]
+    mov rsi, [rsp + 40]
+    mov rdx, [rsp]
+    call yev_w34_bn_from_bytes
+    lea rax, [rip + yev_w34_ec_p_bn]
+    mov [rip + yev_w34_ec_mod], rax
+    # Qx -> bn_a, Qy -> bn_b, r -> bn_c, s -> bn_d
+    lea rdi, [rip + yev_w34_bn_a]
+    lea rsi, [rbx + 4]
+    mov rdx, [rsp]
+    call yev_w34_bn_from_bytes
+    lea rdi, [rip + yev_w34_bn_b]
+    lea rsi, [rbx + 4]
+    add rsi, [rsp]
+    mov rdx, [rsp]
+    call yev_w34_bn_from_bytes
+    lea rdi, [rip + yev_w34_bn_c]
+    mov rsi, r13
+    mov rdx, [rsp]
+    call yev_w34_bn_from_bytes
+    lea rdi, [rip + yev_w34_bn_d]
+    mov rsi, r13
+    add rsi, [rsp]
+    mov rdx, [rsp]
+    call yev_w34_bn_from_bytes
+    # 0 < r,s < n ; Qx,Qy < p
+    lea rdi, [rip + yev_w34_bn_c]
+    call yev_w34_bn_is_zero
+    test rax, rax
+    jnz .Lw34_ec_no
+    lea rdi, [rip + yev_w34_bn_d]
+    call yev_w34_bn_is_zero
+    test rax, rax
+    jnz .Lw34_ec_no
+    lea rdi, [rip + yev_w34_bn_c]
+    lea rsi, [rip + yev_w34_ec_n_bn]
+    call yev_w34_bn_cmp
+    cmp rax, 0
+    jge .Lw34_ec_no
+    lea rdi, [rip + yev_w34_bn_d]
+    lea rsi, [rip + yev_w34_ec_n_bn]
+    call yev_w34_bn_cmp
+    cmp rax, 0
+    jge .Lw34_ec_no
+    lea rdi, [rip + yev_w34_bn_a]
+    lea rsi, [rip + yev_w34_ec_p_bn]
+    call yev_w34_bn_cmp
+    cmp rax, 0
+    jge .Lw34_ec_no
+    lea rdi, [rip + yev_w34_bn_b]
+    lea rsi, [rip + yev_w34_ec_p_bn]
+    call yev_w34_bn_cmp
+    cmp rax, 0
+    jge .Lw34_ec_no
+    # e = hash(data) -> bn_g (digest len == coord len)
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 48]
+    mov rdx, [rsp + 64]
+    lea rcx, [rip + yev_w34_digest]
+    call yev_w34_hash
+    lea rdi, [rip + yev_w34_bn_g]
+    lea rsi, [rip + yev_w34_digest]
+    mov rdx, [rsp]
+    call yev_w34_bn_from_bytes
+    # w = s^(n-2) mod n -> bn_h; exponent in bn_t0
+    lea rdi, [rip + yev_w34_bn_t0]
+    lea rsi, [rip + yev_w34_ec_n_bn]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_bn_t0]
+    mov rsi, 2
+    call yev_w34_bn_sub_small
+    lea rdi, [rip + yev_w34_bn_h]
+    lea rsi, [rip + yev_w34_bn_d]
+    lea rdx, [rip + yev_w34_bn_t0]
+    lea rcx, [rip + yev_w34_ec_n_bn]
+    call yev_w34_bn_modexp_bn
+    # u1 = e*w mod n, u2 = r*w mod n (dedicated slots:
+    # EC point ops use bn_t0..t7 as temps)
+    lea rdi, [rip + yev_w34_scalar1]
+    lea rsi, [rip + yev_w34_bn_g]
+    lea rdx, [rip + yev_w34_bn_h]
+    lea rcx, [rip + yev_w34_ec_n_bn]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_scalar2]
+    lea rsi, [rip + yev_w34_bn_c]
+    lea rdx, [rip + yev_w34_bn_h]
+    lea rcx, [rip + yev_w34_ec_n_bn]
+    call yev_w34_bn_modmul
+    # point1 = u1*G, save Jacobian
+    lea rdi, [rip + yev_w34_scalar1]
+    lea rsi, [rip + yev_w34_ec_gx_bn]
+    lea rdx, [rip + yev_w34_ec_gy_bn]
+    call yev_w34_ec_scalar_mul
+    lea rdi, [rip + yev_w34_save_x]
+    lea rsi, [rip + yev_w34_ec_rx]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_save_y]
+    lea rsi, [rip + yev_w34_ec_ry]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_save_z]
+    lea rsi, [rip + yev_w34_ec_rz]
+    call yev_w34_bn_copy
+    # point2 = u2*Q
+    lea rdi, [rip + yev_w34_scalar2]
+    lea rsi, [rip + yev_w34_bn_a]
+    lea rdx, [rip + yev_w34_bn_b]
+    call yev_w34_ec_scalar_mul
+    # P = saved, Q = R, R = P + Q
+    lea rdi, [rip + yev_w34_ec_qx]
+    lea rsi, [rip + yev_w34_ec_rx]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_ec_qy]
+    lea rsi, [rip + yev_w34_ec_ry]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_ec_qz]
+    lea rsi, [rip + yev_w34_ec_rz]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_ec_px]
+    lea rsi, [rip + yev_w34_save_x]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_ec_py]
+    lea rsi, [rip + yev_w34_save_y]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_ec_pz]
+    lea rsi, [rip + yev_w34_save_z]
+    call yev_w34_bn_copy
+    call yev_w34_ec_add
+    lea rdi, [rip + yev_w34_ec_rz]
+    call yev_w34_bn_is_zero
+    test rax, rax
+    jnz .Lw34_ec_no
+    # x_affine = X * (Z^-1)^2 mod p
+    lea rdi, [rip + yev_w34_bn_t0]
+    lea rsi, [rip + yev_w34_ec_p_bn]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_bn_t0]
+    mov rsi, 2
+    call yev_w34_bn_sub_small
+    lea rdi, [rip + yev_w34_bn_t3]
+    lea rsi, [rip + yev_w34_ec_rz]
+    lea rdx, [rip + yev_w34_bn_t0]
+    lea rcx, [rip + yev_w34_ec_p_bn]
+    call yev_w34_bn_modexp_bn
+    lea rdi, [rip + yev_w34_bn_t3]
+    mov rsi, rdi
+    mov rdx, rdi
+    lea rcx, [rip + yev_w34_ec_p_bn]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t4]
+    lea rsi, [rip + yev_w34_ec_rx]
+    lea rdx, [rip + yev_w34_bn_t3]
+    lea rcx, [rip + yev_w34_ec_p_bn]
+    call yev_w34_bn_modmul
+    # x mod n == r : copy x into bn_tmp2 (320 limbs)
+    lea rdi, [rip + yev_w34_bn_tmp2]
+    xor ecx, ecx
+.Lw34_ec_zero_tmp2:
+    cmp rcx, 320
+    jae .Lw34_ec_copy_x
+    xor eax, eax
+    mov [rdi + rcx * 4], eax
+    inc rcx
+    jmp .Lw34_ec_zero_tmp2
+.Lw34_ec_copy_x:
+    lea rdi, [rip + yev_w34_bn_tmp2]
+    lea rsi, [rip + yev_w34_bn_t4]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_bn_t5]
+    lea rsi, [rip + yev_w34_bn_tmp2]
+    lea rdx, [rip + yev_w34_ec_n_bn]
+    call yev_w34_bn_mod
+    lea rdi, [rip + yev_w34_bn_t5]
+    lea rsi, [rip + yev_w34_bn_c]
+    call yev_w34_bn_cmp
+    test rax, rax
+    jnz .Lw34_ec_no
+    mov rax, 1
+    jmp .Lw34_ec_ret
+.Lw34_ec_no:
+    xor eax, eax
+.Lw34_ec_ret:
+    add rsp, 72
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# ed_load_bn: rdi = bn, rsi = 32-byte big-endian table.
+yev_w34_ed_load_bn:
+    mov rdx, 32
+    jmp yev_w34_bn_from_bytes
+
+# ed_decompress: rdi = 32-byte encoding, rsi = out x bn,
+# rdx = out y bn -> rax = 1/0. Modulus/d preset; uses
+# bn_t0..t5.
+yev_w34_ed_decompress:
+    push rbx
+    push r12
+    push r13
+    sub rsp, 40
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    # y bytes little-endian with sign bit in top bit:
+    # reverse into stack, clear sign.
+    xor ecx, ecx
+.Lw34_eddc_rev:
+    cmp rcx, 32
+    jae .Lw34_eddc_sign
+    mov rax, 31
+    sub rax, rcx
+    movzx eax, byte ptr [rbx + rax]
+    mov [rsp + rcx], al
+    inc rcx
+    jmp .Lw34_eddc_rev
+.Lw34_eddc_sign:
+    movzx eax, byte ptr [rsp]
+    shr rax, 7
+    mov [rsp + 32], rax
+    and byte ptr [rsp], 127
+    mov rdi, r13
+    mov rsi, rsp
+    mov rdx, 32
+    call yev_w34_bn_from_bytes
+    # y must be < p
+    mov rdi, r13
+    lea rsi, [rip + yev_w34_ec_p_bn]
+    call yev_w34_bn_cmp
+    cmp rax, 0
+    jge .Lw34_eddc_no
+    # u = y^2 - 1 (t0), v = d*y^2 + 1 (t1)
+    lea rdi, [rip + yev_w34_bn_t0]
+    mov rsi, r13
+    mov rdx, r13
+    lea rcx, [rip + yev_w34_ec_p_bn]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t1]
+    lea rsi, [rip + yev_w34_ed_d_bn]
+    lea rdx, [rip + yev_w34_bn_t0]
+    lea rcx, [rip + yev_w34_ec_p_bn]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t2]
+    call yev_w34_bn_zero
+    lea rax, [rip + yev_w34_bn_t2]
+    mov qword ptr [rax], 1
+    lea rdi, [rip + yev_w34_bn_t1]
+    mov rsi, rdi
+    lea rdx, [rip + yev_w34_bn_t2]
+    lea rcx, [rip + yev_w34_ec_p_bn]
+    call yev_w34_bn_modadd
+    lea rdi, [rip + yev_w34_bn_t0]
+    mov rsi, rdi
+    lea rdx, [rip + yev_w34_bn_t2]
+    lea rcx, [rip + yev_w34_ec_p_bn]
+    call yev_w34_bn_modsub
+    # x = (u * v^3) * (u * v^7)^((p-5)/8)  [RFC 8032]
+    # v2 = v^2 t3, v3 = v2*v t3, v4 = v2^2 t4, v7 = v4*v3 t4
+    lea rdi, [rip + yev_w34_bn_t3]
+    lea rsi, [rip + yev_w34_bn_t1]
+    mov rdx, rsi
+    lea rcx, [rip + yev_w34_ec_p_bn]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t4]
+    lea rsi, [rip + yev_w34_bn_t3]
+    mov rdx, rsi
+    lea rcx, [rip + yev_w34_ec_p_bn]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t3]
+    mov rsi, rdi
+    lea rdx, [rip + yev_w34_bn_t1]
+    lea rcx, [rip + yev_w34_ec_p_bn]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t4]
+    mov rsi, rdi
+    lea rdx, [rip + yev_w34_bn_t3]
+    lea rcx, [rip + yev_w34_ec_p_bn]
+    call yev_w34_bn_modmul
+    # t5 = u * v7 ; t5 = t5^sqrtexp' where exponent is
+    # (p-5)/8 = sqrtexp - 1
+    lea rdi, [rip + yev_w34_bn_t5]
+    lea rsi, [rip + yev_w34_bn_t0]
+    lea rdx, [rip + yev_w34_bn_t4]
+    lea rcx, [rip + yev_w34_ec_p_bn]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t6]
+    lea rsi, [rip + yev_w34_ed_sqrtexp]
+    call yev_w34_ed_load_bn
+    lea rdi, [rip + yev_w34_bn_t6]
+    mov rsi, 1
+    call yev_w34_bn_sub_small
+    lea rdi, [rip + yev_w34_bn_t5]
+    mov rsi, rdi
+    lea rdx, [rip + yev_w34_bn_t6]
+    lea rcx, [rip + yev_w34_ec_p_bn]
+    call yev_w34_bn_modexp_bn
+    # x = u * v3 * t5
+    mov rdi, r12
+    lea rsi, [rip + yev_w34_bn_t0]
+    lea rdx, [rip + yev_w34_bn_t3]
+    lea rcx, [rip + yev_w34_ec_p_bn]
+    call yev_w34_bn_modmul
+    mov rdi, r12
+    mov rsi, rdi
+    lea rdx, [rip + yev_w34_bn_t5]
+    lea rcx, [rip + yev_w34_ec_p_bn]
+    call yev_w34_bn_modmul
+    # check v*x^2 == u or == -u (then x *= i)
+    lea rdi, [rip + yev_w34_bn_t3]
+    mov rsi, r12
+    mov rdx, r12
+    lea rcx, [rip + yev_w34_ec_p_bn]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t3]
+    mov rsi, rdi
+    lea rdx, [rip + yev_w34_bn_t1]
+    lea rcx, [rip + yev_w34_ec_p_bn]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t3]
+    lea rsi, [rip + yev_w34_bn_t0]
+    call yev_w34_bn_cmp
+    test rax, rax
+    jz .Lw34_eddc_sign_fix
+    lea rdi, [rip + yev_w34_bn_t4]
+    call yev_w34_bn_zero
+    lea rdi, [rip + yev_w34_bn_t4]
+    mov rsi, rdi
+    lea rdx, [rip + yev_w34_bn_t0]
+    lea rcx, [rip + yev_w34_ec_p_bn]
+    call yev_w34_bn_modsub
+    lea rdi, [rip + yev_w34_bn_t3]
+    lea rsi, [rip + yev_w34_bn_t4]
+    call yev_w34_bn_cmp
+    test rax, rax
+    jnz .Lw34_eddc_no
+    lea rdi, [rip + yev_w34_bn_t4]
+    lea rsi, [rip + yev_w34_ed_i]
+    call yev_w34_ed_load_bn
+    mov rdi, r12
+    mov rsi, rdi
+    lea rdx, [rip + yev_w34_bn_t4]
+    lea rcx, [rip + yev_w34_ec_p_bn]
+    call yev_w34_bn_modmul
+.Lw34_eddc_sign_fix:
+    mov eax, [r12]
+    and rax, 1
+    cmp rax, [rsp + 32]
+    je .Lw34_eddc_yes
+    lea rdi, [rip + yev_w34_bn_t3]
+    call yev_w34_bn_zero
+    lea rdi, [rip + yev_w34_bn_t3]
+    mov rsi, rdi
+    mov rdx, r12
+    lea rcx, [rip + yev_w34_ec_p_bn]
+    call yev_w34_bn_modsub
+    mov rdi, r12
+    lea rsi, [rip + yev_w34_bn_t3]
+    call yev_w34_bn_copy
+.Lw34_eddc_yes:
+    mov rax, 1
+    jmp .Lw34_eddc_ret
+.Lw34_eddc_no:
+    xor eax, eax
+.Lw34_eddc_ret:
+    add rsp, 40
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# ed25519_verify: rdi = key rdata, rsi = key len,
+# rdx = sig, rcx = sig len, r8 = data, r9 = data len.
+yev_w34_ed25519_verify:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 72
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov [rsp + 64], rcx
+    mov [rsp + 56], r8
+    mov [rsp + 48], r9
+    cmp r12, 36
+    jne .Lw34_ed_no
+    cmp qword ptr [rsp + 64], 64
+    jne .Lw34_ed_no
+    mov qword ptr [rip + yev_w34_bn_limbs], 8
+    lea rdi, [rip + yev_w34_ec_p_bn]
+    lea rsi, [rip + yev_w34_ed_p]
+    call yev_w34_ed_load_bn
+    lea rdi, [rip + yev_w34_ed_d_bn]
+    lea rsi, [rip + yev_w34_ed_d]
+    call yev_w34_ed_load_bn
+    lea rax, [rip + yev_w34_ec_p_bn]
+    mov [rip + yev_w34_ec_mod], rax
+    # A = decompress(key+4) -> bn_a, bn_b
+    lea rdi, [rbx + 4]
+    lea rsi, [rip + yev_w34_bn_a]
+    lea rdx, [rip + yev_w34_bn_b]
+    call yev_w34_ed_decompress
+    test rax, rax
+    jz .Lw34_ed_no
+    # R = decompress(sig) -> bn_c, bn_d
+    mov rdi, r13
+    lea rsi, [rip + yev_w34_bn_c]
+    lea rdx, [rip + yev_w34_bn_d]
+    call yev_w34_ed_decompress
+    test rax, rax
+    jz .Lw34_ed_no
+    # S = little-endian sig+32 -> bn_g; S < L
+    sub rsp, 32
+    xor ecx, ecx
+.Lw34_ed_s_rev:
+    cmp rcx, 32
+    jae .Lw34_ed_s_load
+    mov rax, 31
+    sub rax, rcx
+    movzx eax, byte ptr [r13 + 32 + rax]
+    mov [rsp + rcx], al
+    inc rcx
+    jmp .Lw34_ed_s_rev
+.Lw34_ed_s_load:
+    lea rdi, [rip + yev_w34_bn_g]
+    mov rsi, rsp
+    mov rdx, 32
+    call yev_w34_bn_from_bytes
+    add rsp, 32
+    lea rdi, [rip + yev_w34_bn_h]
+    lea rsi, [rip + yev_w34_ed_l]
+    call yev_w34_ed_load_bn
+    lea rdi, [rip + yev_w34_bn_g]
+    lea rsi, [rip + yev_w34_bn_h]
+    call yev_w34_bn_cmp
+    cmp rax, 0
+    jge .Lw34_ed_no
+    # h = SHA512(R_enc || A_enc || M) mod L -> bn_t7
+    # assemble into yev_w34_ed_msg (data len capped there
+    # by caller at 65536; here require <= 65472)
+    cmp qword ptr [rsp + 48], 65472
+    ja .Lw34_ed_no
+    lea rdi, [rip + yev_w34_ed_msg]
+    mov rsi, r13
+    mov rdx, 32
+    call yev_w12_memcpy
+    lea rdi, [rip + yev_w34_ed_msg]
+    add rdi, 32
+    lea rsi, [rbx + 4]
+    mov rdx, 32
+    call yev_w12_memcpy
+    lea rdi, [rip + yev_w34_ed_msg]
+    add rdi, 64
+    mov rsi, [rsp + 56]
+    mov rdx, [rsp + 48]
+    call yev_w12_memcpy
+    mov rdi, 4
+    lea rsi, [rip + yev_w34_ed_msg]
+    mov rdx, [rsp + 48]
+    add rdx, 64
+    lea rcx, [rip + yev_w34_digest]
+    call yev_w34_hash
+    # digest little-endian -> bn via reversed copy
+    sub rsp, 64
+    xor ecx, ecx
+.Lw34_ed_h_rev:
+    cmp rcx, 64
+    jae .Lw34_ed_h_load
+    mov rax, 63
+    sub rax, rcx
+    lea rdx, [rip + yev_w34_digest]
+    movzx eax, byte ptr [rdx + rax]
+    mov [rsp + rcx], al
+    inc rcx
+    jmp .Lw34_ed_h_rev
+.Lw34_ed_h_load:
+    lea rdi, [rip + yev_w34_scalar1]
+    mov rsi, rsp
+    mov rdx, 64
+    call yev_w34_bn_from_bytes
+    add rsp, 64
+    # h mod L: bn_mod needs 320-limb input; t7 is in a
+    # 640-byte slot followed by ec_mod... use bn_tmp2.
+    lea rdi, [rip + yev_w34_bn_tmp2]
+    xor ecx, ecx
+.Lw34_ed_zero_tmp2:
+    cmp rcx, 320
+    jae .Lw34_ed_h_copy
+    xor eax, eax
+    mov [rdi + rcx * 4], eax
+    inc rcx
+    jmp .Lw34_ed_zero_tmp2
+.Lw34_ed_h_copy:
+    lea rdi, [rip + yev_w34_bn_tmp2]
+    lea rsi, [rip + yev_w34_scalar1]
+    call yev_w34_bn_copy
+    mov qword ptr [rip + yev_w34_bn_limbs], 16
+    lea rdi, [rip + yev_w34_scalar1]
+    lea rsi, [rip + yev_w34_bn_tmp2]
+    lea rdx, [rip + yev_w34_bn_h]
+    call yev_w34_bn_mod
+    mov qword ptr [rip + yev_w34_bn_limbs], 8
+    # left = [S]B -> save extended
+    lea rdi, [rip + yev_w34_bn_t0]
+    lea rsi, [rip + yev_w34_ed_bx]
+    call yev_w34_ed_load_bn
+    lea rdi, [rip + yev_w34_bn_t1]
+    lea rsi, [rip + yev_w34_ed_by]
+    call yev_w34_ed_load_bn
+    lea rdi, [rip + yev_w34_bn_g]
+    lea rsi, [rip + yev_w34_bn_t0]
+    lea rdx, [rip + yev_w34_bn_t1]
+    call yev_w34_ed_scalar_mul
+    lea rdi, [rip + yev_w34_save_x]
+    lea rsi, [rip + yev_w34_ec_rx]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_save_y]
+    lea rsi, [rip + yev_w34_ec_ry]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_save_z]
+    lea rsi, [rip + yev_w34_ec_rz]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_save_t]
+    lea rsi, [rip + yev_w34_ed_rt]
+    call yev_w34_bn_copy
+    # right = R + [h]A : scalar mul h*A, then add R point
+    lea rdi, [rip + yev_w34_scalar1]
+    lea rsi, [rip + yev_w34_bn_a]
+    lea rdx, [rip + yev_w34_bn_b]
+    call yev_w34_ed_scalar_mul
+    # Q = R_result, P = (bn_c, bn_d, 1, c*d)
+    lea rdi, [rip + yev_w34_ec_qx]
+    lea rsi, [rip + yev_w34_ec_rx]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_ec_qy]
+    lea rsi, [rip + yev_w34_ec_ry]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_ec_qz]
+    lea rsi, [rip + yev_w34_ec_rz]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_ed_qt]
+    lea rsi, [rip + yev_w34_ed_rt]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_ec_px]
+    lea rsi, [rip + yev_w34_bn_c]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_ec_py]
+    lea rsi, [rip + yev_w34_bn_d]
+    call yev_w34_bn_copy
+    lea rdi, [rip + yev_w34_ec_pz]
+    call yev_w34_bn_zero
+    lea rax, [rip + yev_w34_ec_pz]
+    mov qword ptr [rax], 1
+    lea rdi, [rip + yev_w34_ed_pt]
+    lea rsi, [rip + yev_w34_bn_c]
+    lea rdx, [rip + yev_w34_bn_d]
+    lea rcx, [rip + yev_w34_ec_p_bn]
+    call yev_w34_bn_modmul
+    call yev_w34_ed_add
+    # compare left (save) vs right (R): X1*Z2==X2*Z1,
+    # Y1*Z2==Y2*Z1 (mod p)
+    lea rdi, [rip + yev_w34_bn_t0]
+    lea rsi, [rip + yev_w34_save_x]
+    lea rdx, [rip + yev_w34_ec_rz]
+    lea rcx, [rip + yev_w34_ec_p_bn]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t1]
+    lea rsi, [rip + yev_w34_ec_rx]
+    lea rdx, [rip + yev_w34_save_z]
+    lea rcx, [rip + yev_w34_ec_p_bn]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t0]
+    lea rsi, [rip + yev_w34_bn_t1]
+    call yev_w34_bn_cmp
+    test rax, rax
+    jnz .Lw34_ed_no
+    lea rdi, [rip + yev_w34_bn_t0]
+    lea rsi, [rip + yev_w34_save_y]
+    lea rdx, [rip + yev_w34_ec_rz]
+    lea rcx, [rip + yev_w34_ec_p_bn]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t1]
+    lea rsi, [rip + yev_w34_ec_ry]
+    lea rdx, [rip + yev_w34_save_z]
+    lea rcx, [rip + yev_w34_ec_p_bn]
+    call yev_w34_bn_modmul
+    lea rdi, [rip + yev_w34_bn_t0]
+    lea rsi, [rip + yev_w34_bn_t1]
+    call yev_w34_bn_cmp
+    test rax, rax
+    jnz .Lw34_ed_no
+    mov rax, 1
+    jmp .Lw34_ed_ret
+.Lw34_ed_no:
+    xor eax, eax
+.Lw34_ed_ret:
+    add rsp, 72
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# verify_signature: rdi = alg, rsi = key rdata,
+# rdx = key len, rcx = sig, r8 = sig len, r9 = data,
+# stack [rsp+8] = data len -> rax = 1 valid / 0 invalid
+# / -1 unsupported algorithm.
+    .globl yev_w34_verify_signature
+yev_w34_verify_signature:
+    push rbx
+    sub rsp, 24
+    mov rax, [rsp + 24 + 8 + 8]
+    mov [rsp], rax
+    mov rbx, rdi
+    mov qword ptr [rip + yev_w34_bn_limbs], 160
+    cmp rbx, 5
+    je .Lw34_vs_rsa_sha1
+    cmp rbx, 7
+    je .Lw34_vs_rsa_sha1
+    cmp rbx, 8
+    je .Lw34_vs_rsa_sha256
+    cmp rbx, 10
+    je .Lw34_vs_rsa_sha512
+    cmp rbx, 13
+    je .Lw34_vs_ecdsa
+    cmp rbx, 14
+    je .Lw34_vs_ecdsa
+    cmp rbx, 15
+    je .Lw34_vs_ed
+    mov rax, -1
+    jmp .Lw34_vs_ret
+.Lw34_vs_rsa_sha1:
+    mov rax, 1
+    jmp .Lw34_vs_rsa
+.Lw34_vs_rsa_sha256:
+    mov rax, 2
+    jmp .Lw34_vs_rsa
+.Lw34_vs_rsa_sha512:
+    mov rax, 4
+.Lw34_vs_rsa:
+    # rsa_verify(key, keylen, sig, siglen, data, datalen,
+    # hash id on stack): shift args
+    push rax
+    mov rdi, rsi
+    mov rsi, rdx
+    mov rdx, rcx
+    mov rcx, r8
+    mov r8, r9
+    mov r9, [rsp + 8]
+    call yev_w34_rsa_verify
+    add rsp, 8
+    jmp .Lw34_vs_ret
+.Lw34_vs_ecdsa:
+    mov rax, [rsp]
+    push rax
+    mov rdi, rbx
+    # rsi..r9 already key/keylen/sig/siglen/data
+    call yev_w34_ecdsa_verify
+    add rsp, 8
+    jmp .Lw34_vs_ret
+.Lw34_vs_ed:
+    mov rdi, rsi
+    mov rsi, rdx
+    mov rdx, rcx
+    mov rcx, r8
+    mov r8, r9
+    mov r9, [rsp]
+    call yev_w34_ed25519_verify
+.Lw34_vs_ret:
+    add rsp, 24
+    pop rbx
+    ret
+
+# ---- DNSSEC validating stub resolver (closure34a) ----
+# Record struct (96 bytes): +0 owner ptr, +8 owner len,
+# +16 type, +24 class, +32 ttl, +40 rdata msg offset,
+# +48 rdata len, +56 canon rdata ptr, +64 canon len,
+# +72 section (0 answer, 1 authority, 2 additional),
+# +80 validated flag. Owner/canon bytes live in the pool,
+# reset on every parsed message.
+    .section .bss
+yev_w34_msg: .zero 65536
+yev_w34_msg_len: .zero 8
+yev_w34_msg_rcode: .zero 8
+yev_w34_query_buf: .zero 1024
+yev_w34_servers: .zero 128
+yev_w34_server_count: .zero 8
+yev_w34_records: .zero 24576
+yev_w34_rec_count: .zero 8
+yev_w34_pool: .zero 262144
+yev_w34_pool_len: .zero 8
+yev_w34_keys: .zero 17408
+yev_w34_key_count: .zero 8
+yev_w34_zone: .zero 256
+yev_w34_zone_len: .zero 8
+yev_w34_qname_w: .zero 256
+yev_w34_qname_len: .zero 8
+yev_w34_cur_w: .zero 256
+yev_w34_cur_len: .zero 8
+yev_w34_target_w: .zero 256
+yev_w34_target_len: .zero 8
+yev_w34_tmpa: .zero 256
+yev_w34_tmpa_len: .zero 8
+yev_w34_tmpb: .zero 256
+yev_w34_tmpb_len: .zero 8
+yev_w34_tmpc: .zero 256
+yev_w34_tmpc_len: .zero 8
+yev_w34_tmpd: .zero 256
+yev_w34_tmpd_len: .zero 8
+yev_w34_ds_store: .zero 2560
+yev_w34_ds_count: .zero 8
+yev_w34_rrset_wild: .zero 8
+yev_w34_wild_owner: .zero 256
+yev_w34_wild_owner_len: .zero 8
+yev_w34_sort_idx: .zero 512
+yev_w34_anchor_bad: .zero 8
+yev_w34_list_ptr: .zero 8
+yev_w34_want: .zero 8
+yev_w34_addr_count: .zero 8
+yev_w34_hash_input: .zero 4096
+yev_w34_nsec3_salt: .zero 256
+yev_w34_nsec3_salt_len: .zero 8
+yev_w34_nsec3_iter: .zero 8
+yev_w34_hash_a: .zero 64
+yev_w34_hash_b: .zero 64
+yev_w34_hash_c: .zero 64
+yev_w34_env_str: .zero 64
+yev_w34_parse_owner: .zero 256
+yev_w34_qcheck: .zero 256
+yev_w34_tcp_len: .zero 8
+yev_w34_salt_save: .zero 256
+    .text
+
+# memeq: rdi, rsi, rdx = len -> rax = 1/0.
+yev_w34_memeq:
+    xor ecx, ecx
+.Lw34_me_loop:
+    cmp rcx, rdx
+    jae .Lw34_me_yes
+    movzx eax, byte ptr [rdi + rcx]
+    cmp al, [rsi + rcx]
+    jne .Lw34_me_no
+    inc rcx
+    jmp .Lw34_me_loop
+.Lw34_me_yes:
+    mov rax, 1
+    ret
+.Lw34_me_no:
+    xor eax, eax
+    ret
+
+# bytes_cmp: rdi = a, rsi = b, rdx = a len, rcx = b len
+# -> rax = -1/0/1 lexicographic.
+yev_w34_bytes_cmp:
+    xor r8d, r8d
+.Lw34_bc_loop:
+    cmp r8, rdx
+    jae .Lw34_bc_a_done
+    cmp r8, rcx
+    jae .Lw34_bc_gt
+    movzx eax, byte ptr [rdi + r8]
+    movzx r9d, byte ptr [rsi + r8]
+    cmp rax, r9
+    jb .Lw34_bc_lt
+    ja .Lw34_bc_gt
+    inc r8
+    jmp .Lw34_bc_loop
+.Lw34_bc_a_done:
+    cmp rdx, rcx
+    jb .Lw34_bc_lt
+    ja .Lw34_bc_gt
+    xor eax, eax
+    ret
+.Lw34_bc_lt:
+    mov rax, -1
+    ret
+.Lw34_bc_gt:
+    mov rax, 1
+    ret
+
+# wire_labels: rdi = wire, rsi = len -> rax = label count.
+yev_w34_wire_labels:
+    xor eax, eax
+    xor ecx, ecx
+.Lw34_wl_loop:
+    cmp rcx, rsi
+    jae .Lw34_wl_ret
+    movzx edx, byte ptr [rdi + rcx]
+    test rdx, rdx
+    jz .Lw34_wl_ret
+    inc rax
+    lea rcx, [rcx + rdx + 1]
+    jmp .Lw34_wl_loop
+.Lw34_wl_ret:
+    ret
+
+# wire_label_at: rdi = wire, rsi = len, rdx = index from
+# left -> rax = offset, rdx = label length; rax = -1 miss.
+yev_w34_wire_label_at:
+    xor ecx, ecx
+    xor r8d, r8d
+.Lw34_wla_loop:
+    cmp rcx, rsi
+    jae .Lw34_wla_miss
+    movzx eax, byte ptr [rdi + rcx]
+    test rax, rax
+    jz .Lw34_wla_miss
+    cmp r8, rdx
+    je .Lw34_wla_hit
+    lea rcx, [rcx + rax + 1]
+    inc r8
+    jmp .Lw34_wla_loop
+.Lw34_wla_hit:
+    mov rdx, rax
+    lea rax, [rcx + 1]
+    ret
+.Lw34_wla_miss:
+    mov rax, -1
+    ret
+
+# wire_suffix: rdi = wire, rsi = len, rdx = labels wanted,
+# rcx = out -> rax = suffix wire len or -1.
+yev_w34_wire_suffix:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+    call yev_w34_wire_labels
+    cmp r13, rax
+    ja .Lw34_ws_fail
+    test r13, r13
+    jnz .Lw34_ws_nonroot
+    mov byte ptr [r14], 0
+    mov rax, 1
+    jmp .Lw34_ws_ret
+.Lw34_ws_nonroot:
+    sub rax, r13
+    mov rdx, rax
+    mov rdi, rbx
+    mov rsi, r12
+    call yev_w34_wire_label_at
+    cmp rax, -1
+    je .Lw34_ws_fail
+    dec rax
+    mov rdx, r12
+    sub rdx, rax
+    lea rsi, [rbx + rax]
+    mov rdi, r14
+    push rdx
+    call yev_w12_memcpy
+    pop rax
+    jmp .Lw34_ws_ret
+.Lw34_ws_fail:
+    mov rax, -1
+.Lw34_ws_ret:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# wire_is_subdomain: rdi = child, rsi = child len,
+# rdx = parent, rcx = parent len -> rax = 1/0.
+yev_w34_wire_is_subdomain:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+    cmp r12, r14
+    jb .Lw34_wis_no
+    mov rdi, rbx
+    mov rsi, r12
+    call yev_w34_wire_labels
+    mov r8, rax
+    mov rdi, r13
+    mov rsi, r14
+    call yev_w34_wire_labels
+    cmp rax, r8
+    ja .Lw34_wis_no
+    mov rdx, rax
+    lea rcx, [rip + yev_w34_tmpd]
+    mov rdi, rbx
+    mov rsi, r12
+    call yev_w34_wire_suffix
+    cmp rax, r14
+    jne .Lw34_wis_no
+    lea rdi, [rip + yev_w34_tmpd]
+    mov rsi, r13
+    mov rdx, r14
+    call yev_w34_memeq
+    jmp .Lw34_wis_ret
+.Lw34_wis_no:
+    xor eax, eax
+.Lw34_wis_ret:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# wire_cmp: canonical DNS name order (RFC 4034 6.1).
+# rdi = a, rsi = a len, rdx = b, rcx = b len -> -1/0/1.
+yev_w34_wire_cmp:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 64
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+    mov rdi, rbx
+    mov rsi, r12
+    call yev_w34_wire_labels
+    mov [rsp], rax
+    mov rdi, r13
+    mov rsi, r14
+    call yev_w34_wire_labels
+    mov [rsp + 8], rax
+    mov qword ptr [rsp + 16], 0
+.Lw34_wc_loop:
+    mov rax, [rsp + 16]
+    cmp rax, [rsp]
+    jae .Lw34_wc_a_done
+    cmp rax, [rsp + 8]
+    jae .Lw34_wc_gt
+    mov rdx, [rsp]
+    dec rdx
+    sub rdx, rax
+    mov rdi, rbx
+    mov rsi, r12
+    call yev_w34_wire_label_at
+    lea rax, [rbx + rax]
+    mov [rsp + 24], rax
+    mov [rsp + 32], rdx
+    mov rax, [rsp + 16]
+    mov rdx, [rsp + 8]
+    dec rdx
+    sub rdx, rax
+    mov rdi, r13
+    mov rsi, r14
+    call yev_w34_wire_label_at
+    lea rax, [r13 + rax]
+    mov rsi, rax
+    mov rcx, rdx
+    mov rdi, [rsp + 24]
+    mov rdx, [rsp + 32]
+    call yev_w34_bytes_cmp
+    test rax, rax
+    jnz .Lw34_wc_ret
+    inc qword ptr [rsp + 16]
+    jmp .Lw34_wc_loop
+.Lw34_wc_a_done:
+    mov rax, [rsp]
+    cmp rax, [rsp + 8]
+    jb .Lw34_wc_lt
+    ja .Lw34_wc_gt
+    xor eax, eax
+    jmp .Lw34_wc_ret
+.Lw34_wc_lt:
+    mov rax, -1
+    jmp .Lw34_wc_ret
+.Lw34_wc_gt:
+    mov rax, 1
+.Lw34_wc_ret:
+    add rsp, 64
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# name_to_wire: rdi = presentation ptr, rsi = len,
+# rdx = out (256) -> rax = wire len or -1. Lowercases.
+yev_w34_name_to_wire:
+    push rbx
+    push r12
+    push r13
+    sub rsp, 32
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    test r12, r12
+    jz .Lw34_ntw_root
+    cmp r12, 1
+    jne .Lw34_ntw_labels
+    cmp byte ptr [rbx], 46
+    je .Lw34_ntw_root
+.Lw34_ntw_labels:
+    cmp byte ptr [rbx + r12 - 1], 46
+    jne .Lw34_ntw_go
+    dec r12
+    test r12, r12
+    jz .Lw34_ntw_fail
+.Lw34_ntw_go:
+    mov qword ptr [rsp], 0
+    mov qword ptr [rsp + 8], 0
+.Lw34_ntw_label:
+    mov rax, [rsp + 8]
+    cmp rax, r12
+    jae .Lw34_ntw_done
+    mov rcx, rax
+.Lw34_ntw_scan:
+    cmp rcx, r12
+    jae .Lw34_ntw_have
+    cmp byte ptr [rbx + rcx], 46
+    je .Lw34_ntw_have
+    inc rcx
+    jmp .Lw34_ntw_scan
+.Lw34_ntw_have:
+    mov rdx, rcx
+    sub rdx, [rsp + 8]
+    test rdx, rdx
+    jz .Lw34_ntw_fail
+    cmp rdx, 63
+    ja .Lw34_ntw_fail
+    mov rax, [rsp]
+    lea rax, [rax + rdx + 2]
+    cmp rax, 255
+    ja .Lw34_ntw_fail
+    mov rax, [rsp]
+    mov [r13 + rax], dl
+    inc qword ptr [rsp]
+    xor r8d, r8d
+.Lw34_ntw_copy:
+    cmp r8, rdx
+    jae .Lw34_ntw_copied
+    mov rax, [rsp + 8]
+    add rax, r8
+    movzx eax, byte ptr [rbx + rax]
+    cmp rax, 65
+    jb .Lw34_ntw_store
+    cmp rax, 90
+    ja .Lw34_ntw_store
+    add rax, 32
+.Lw34_ntw_store:
+    mov rcx, [rsp]
+    mov [r13 + rcx], al
+    inc qword ptr [rsp]
+    inc r8
+    jmp .Lw34_ntw_copy
+.Lw34_ntw_copied:
+    mov rax, [rsp + 8]
+    add rax, rdx
+    inc rax
+    mov [rsp + 8], rax
+    jmp .Lw34_ntw_label
+.Lw34_ntw_done:
+    mov rax, [rsp]
+    mov byte ptr [r13 + rax], 0
+    inc rax
+    jmp .Lw34_ntw_ret
+.Lw34_ntw_root:
+    mov byte ptr [r13], 0
+    mov rax, 1
+    jmp .Lw34_ntw_ret
+.Lw34_ntw_fail:
+    mov rax, -1
+.Lw34_ntw_ret:
+    add rsp, 32
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# decode_name_msg: rdi = msg pos, rsi = out (256)
+# -> rax = wire len or -1. Lowercases; pointer-safe.
+yev_w34_decode_name_msg:
+    push rbx
+    push r12
+    push r13
+    sub rsp, 48
+    mov rbx, rdi
+    mov r12, rsi
+    mov qword ptr [rsp], 0
+    mov qword ptr [rsp + 8], 0
+.Lw34_dnm_loop:
+    cmp rbx, [rip + yev_w34_msg_len]
+    jae .Lw34_dnm_fail
+    lea rax, [rip + yev_w34_msg]
+    movzx eax, byte ptr [rax + rbx]
+    test rax, rax
+    jz .Lw34_dnm_done
+    cmp rax, 192
+    jae .Lw34_dnm_ptr
+    cmp rax, 63
+    ja .Lw34_dnm_fail
+    mov r13, rax
+    lea rax, [rbx + r13 + 1]
+    cmp rax, [rip + yev_w34_msg_len]
+    ja .Lw34_dnm_fail
+    mov rax, [rsp]
+    lea rax, [rax + r13 + 2]
+    cmp rax, 255
+    ja .Lw34_dnm_fail
+    mov rax, [rsp]
+    mov rdx, rax
+    mov rax, r13
+    mov [r12 + rdx], al
+    inc qword ptr [rsp]
+    xor ecx, ecx
+.Lw34_dnm_copy:
+    cmp rcx, r13
+    jae .Lw34_dnm_copied
+    lea rax, [rip + yev_w34_msg]
+    lea rax, [rax + rbx + 1]
+    movzx eax, byte ptr [rax + rcx]
+    cmp rax, 65
+    jb .Lw34_dnm_store
+    cmp rax, 90
+    ja .Lw34_dnm_store
+    add rax, 32
+.Lw34_dnm_store:
+    mov rdx, [rsp]
+    mov [r12 + rdx], al
+    inc qword ptr [rsp]
+    inc rcx
+    jmp .Lw34_dnm_copy
+.Lw34_dnm_copied:
+    lea rbx, [rbx + r13 + 1]
+    jmp .Lw34_dnm_loop
+.Lw34_dnm_ptr:
+    lea rax, [rbx + 2]
+    cmp rax, [rip + yev_w34_msg_len]
+    ja .Lw34_dnm_fail
+    lea rax, [rip + yev_w34_msg]
+    movzx eax, byte ptr [rax + rbx]
+    and rax, 63
+    shl rax, 8
+    lea rdx, [rip + yev_w34_msg]
+    movzx edx, byte ptr [rdx + rbx + 1]
+    or rax, rdx
+    mov rbx, rax
+    inc qword ptr [rsp + 8]
+    cmp qword ptr [rsp + 8], 16
+    ja .Lw34_dnm_fail
+    jmp .Lw34_dnm_loop
+.Lw34_dnm_done:
+    mov rax, [rsp]
+    mov byte ptr [r12 + rax], 0
+    inc rax
+    jmp .Lw34_dnm_ret
+.Lw34_dnm_fail:
+    mov rax, -1
+.Lw34_dnm_ret:
+    add rsp, 48
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# pool_alloc: rdi = len -> rax = ptr or 0.
+yev_w34_pool_alloc:
+    mov rax, [rip + yev_w34_pool_len]
+    add rax, rdi
+    cmp rax, 262144
+    ja .Lw34_pa_fail
+    lea rax, [rip + yev_w34_pool]
+    add rax, [rip + yev_w34_pool_len]
+    add [rip + yev_w34_pool_len], rdi
+    ret
+.Lw34_pa_fail:
+    xor eax, eax
+    ret
+
+# rec_ptr: rdi = index -> rax = record ptr.
+yev_w34_rec_ptr:
+    lea rax, [rdi * 8]
+    lea rax, [rax + rdi * 4]
+    shl rax, 3
+    lea rcx, [rip + yev_w34_records]
+    add rax, rcx
+    ret
+
+# canon_rdata: rdi = type, rsi = rdata msg pos,
+# rdx = rdata len, rcx = out (pool, cap 70000)
+# -> rax = canonical length or -1 (RFC 4034 6.3: embedded
+# names decompressed + lowercased for the types that have
+# them; everything else verbatim).
+yev_w34_canon_rdata:
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp, 64
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+    mov qword ptr [rsp], 0
+    # single-name types: NS 2, CNAME 5, PTR 12, DNAME 39
+    cmp rbx, 2
+    je .Lw34_cr_name
+    cmp rbx, 5
+    je .Lw34_cr_name
+    cmp rbx, 12
+    je .Lw34_cr_name
+    cmp rbx, 39
+    je .Lw34_cr_name
+    cmp rbx, 6
+    je .Lw34_cr_soa
+    cmp rbx, 15
+    je .Lw34_cr_mx
+    cmp rbx, 33
+    je .Lw34_cr_srv
+    cmp rbx, 46
+    je .Lw34_cr_rrsig
+    cmp rbx, 47
+    je .Lw34_cr_nsec
+    jmp .Lw34_cr_verbatim
+.Lw34_cr_name:
+    mov rdi, r12
+    mov rsi, r14
+    call yev_w34_decode_name_msg
+    jmp .Lw34_cr_ret
+.Lw34_cr_soa:
+    mov rdi, r12
+    mov rsi, r14
+    call yev_w34_decode_name_msg
+    cmp rax, -1
+    je .Lw34_cr_ret
+    mov [rsp], rax
+    lea rdi, [rip + yev_w34_msg]
+    mov rsi, [rip + yev_w34_msg_len]
+    mov rdx, r12
+    call yev_w12_dns_skip_name
+    cmp rax, -1
+    je .Lw34_cr_fail
+    mov [rsp + 8], rax
+    mov rdi, rax
+    lea rsi, [r14 + rax]
+    sub rsi, r12
+    # second name into out + first len: recompute dst
+    mov rsi, r14
+    add rsi, [rsp]
+    call yev_w34_decode_name_msg
+    cmp rax, -1
+    je .Lw34_cr_ret
+    add [rsp], rax
+    lea rdi, [rip + yev_w34_msg]
+    mov rsi, [rip + yev_w34_msg_len]
+    mov rdx, [rsp + 8]
+    call yev_w12_dns_skip_name
+    cmp rax, -1
+    je .Lw34_cr_fail
+    mov rcx, r12
+    add rcx, r13
+    sub rcx, rax
+    cmp rcx, 20
+    jne .Lw34_cr_fail
+    lea rsi, [rip + yev_w34_msg]
+    add rsi, rax
+    mov rdi, r14
+    add rdi, [rsp]
+    mov rdx, 20
+    call yev_w12_memcpy
+    mov rax, [rsp]
+    add rax, 20
+    jmp .Lw34_cr_ret
+.Lw34_cr_mx:
+    cmp r13, 3
+    jb .Lw34_cr_fail
+    lea rsi, [rip + yev_w34_msg]
+    add rsi, r12
+    mov rdi, r14
+    mov rdx, 2
+    call yev_w12_memcpy
+    lea rdi, [r12 + 2]
+    lea rsi, [r14 + 2]
+    call yev_w34_decode_name_msg
+    cmp rax, -1
+    je .Lw34_cr_ret
+    add rax, 2
+    jmp .Lw34_cr_ret
+.Lw34_cr_srv:
+    cmp r13, 7
+    jb .Lw34_cr_fail
+    lea rsi, [rip + yev_w34_msg]
+    add rsi, r12
+    mov rdi, r14
+    mov rdx, 6
+    call yev_w12_memcpy
+    lea rdi, [r12 + 6]
+    lea rsi, [r14 + 6]
+    call yev_w34_decode_name_msg
+    cmp rax, -1
+    je .Lw34_cr_ret
+    add rax, 6
+    jmp .Lw34_cr_ret
+.Lw34_cr_rrsig:
+    cmp r13, 19
+    jb .Lw34_cr_fail
+    lea rsi, [rip + yev_w34_msg]
+    add rsi, r12
+    mov rdi, r14
+    mov rdx, 18
+    call yev_w12_memcpy
+    lea rdi, [r12 + 18]
+    lea rsi, [r14 + 18]
+    call yev_w34_decode_name_msg
+    cmp rax, -1
+    je .Lw34_cr_ret
+    mov [rsp], rax
+    lea rdi, [rip + yev_w34_msg]
+    mov rsi, [rip + yev_w34_msg_len]
+    lea rdx, [r12 + 18]
+    call yev_w12_dns_skip_name
+    cmp rax, -1
+    je .Lw34_cr_fail
+    mov rcx, r12
+    add rcx, r13
+    sub rcx, rax
+    lea rsi, [rip + yev_w34_msg]
+    add rsi, rax
+    mov rdi, r14
+    add rdi, 18
+    add rdi, [rsp]
+    mov rdx, rcx
+    push rcx
+    call yev_w12_memcpy
+    pop rcx
+    mov rax, [rsp]
+    add rax, 18
+    add rax, rcx
+    jmp .Lw34_cr_ret
+.Lw34_cr_nsec:
+    mov rdi, r12
+    mov rsi, r14
+    call yev_w34_decode_name_msg
+    cmp rax, -1
+    je .Lw34_cr_ret
+    mov [rsp], rax
+    lea rdi, [rip + yev_w34_msg]
+    mov rsi, [rip + yev_w34_msg_len]
+    mov rdx, r12
+    call yev_w12_dns_skip_name
+    cmp rax, -1
+    je .Lw34_cr_fail
+    mov rcx, r12
+    add rcx, r13
+    sub rcx, rax
+    lea rsi, [rip + yev_w34_msg]
+    add rsi, rax
+    mov rdi, r14
+    add rdi, [rsp]
+    mov rdx, rcx
+    push rcx
+    call yev_w12_memcpy
+    pop rcx
+    mov rax, [rsp]
+    add rax, rcx
+    jmp .Lw34_cr_ret
+.Lw34_cr_verbatim:
+    lea rsi, [rip + yev_w34_msg]
+    add rsi, r12
+    mov rdi, r14
+    mov rdx, r13
+    call yev_w12_memcpy
+    mov rax, r13
+    jmp .Lw34_cr_ret
+.Lw34_cr_fail:
+    mov rax, -1
+.Lw34_cr_ret:
+    add rsp, 64
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# parse_msg: parse yev_w34_msg into records.
+# -> rax = 1 ok / 0 malformed. Question already checked.
+yev_w34_parse_msg:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 96
+    mov qword ptr [rip + yev_w34_rec_count], 0
+    mov qword ptr [rip + yev_w34_pool_len], 0
+    cmp qword ptr [rip + yev_w34_msg_len], 12
+    jb .Lw34_pm_fail
+    lea rax, [rip + yev_w34_msg]
+    movzx eax, byte ptr [rax + 3]
+    and rax, 15
+    mov [rip + yev_w34_msg_rcode], rax
+    # skip questions
+    lea rax, [rip + yev_w34_msg]
+    movzx r8d, byte ptr [rax + 4]
+    shl r8, 8
+    movzx eax, byte ptr [rax + 5]
+    or r8, rax
+    mov [rsp], r8
+    mov qword ptr [rsp + 8], 12
+.Lw34_pm_skip_q:
+    cmp qword ptr [rsp], 0
+    je .Lw34_pm_sections
+    lea rdi, [rip + yev_w34_msg]
+    mov rsi, [rip + yev_w34_msg_len]
+    mov rdx, [rsp + 8]
+    call yev_w12_dns_skip_name
+    cmp rax, -1
+    je .Lw34_pm_fail
+    add rax, 4
+    cmp rax, [rip + yev_w34_msg_len]
+    ja .Lw34_pm_fail
+    mov [rsp + 8], rax
+    dec qword ptr [rsp]
+    jmp .Lw34_pm_skip_q
+.Lw34_pm_sections:
+    mov qword ptr [rsp + 16], 0
+.Lw34_pm_section:
+    cmp qword ptr [rsp + 16], 3
+    jae .Lw34_pm_ok
+    mov rax, [rsp + 16]
+    lea rcx, [rip + yev_w34_msg]
+    movzx r8d, byte ptr [rcx + rax * 2 + 6]
+    shl r8, 8
+    movzx eax, byte ptr [rcx + rax * 2 + 7]
+    or r8, rax
+    mov [rsp + 24], r8
+.Lw34_pm_rr:
+    cmp qword ptr [rsp + 24], 0
+    je .Lw34_pm_next_section
+    dec qword ptr [rsp + 24]
+    cmp qword ptr [rip + yev_w34_rec_count], 256
+    jae .Lw34_pm_fail
+    # owner into tmpa, then pool copy
+    mov rdi, [rsp + 8]
+    lea rsi, [rip + yev_w34_parse_owner]
+    call yev_w34_decode_name_msg
+    cmp rax, -1
+    je .Lw34_pm_fail
+    mov [rsp + 32], rax
+    lea rdi, [rip + yev_w34_msg]
+    mov rsi, [rip + yev_w34_msg_len]
+    mov rdx, [rsp + 8]
+    call yev_w12_dns_skip_name
+    cmp rax, -1
+    je .Lw34_pm_fail
+    mov [rsp + 8], rax
+    lea rax, [rax + 10]
+    cmp rax, [rip + yev_w34_msg_len]
+    ja .Lw34_pm_fail
+    lea rcx, [rip + yev_w34_msg]
+    add rcx, [rsp + 8]
+    movzx eax, byte ptr [rcx]
+    shl rax, 8
+    movzx edx, byte ptr [rcx + 1]
+    or rax, rdx
+    mov [rsp + 40], rax
+    movzx eax, byte ptr [rcx + 2]
+    shl rax, 8
+    movzx edx, byte ptr [rcx + 3]
+    or rax, rdx
+    mov [rsp + 48], rax
+    lea rdi, [rcx + 4]
+    push rcx
+    call yev_w34_be32
+    pop rcx
+    mov [rsp + 56], rax
+    movzx eax, byte ptr [rcx + 8]
+    shl rax, 8
+    movzx edx, byte ptr [rcx + 9]
+    or rax, rdx
+    mov [rsp + 64], rax
+    add qword ptr [rsp + 8], 10
+    mov rax, [rsp + 8]
+    add rax, [rsp + 64]
+    cmp rax, [rip + yev_w34_msg_len]
+    ja .Lw34_pm_fail
+    # skip OPT pseudo-record
+    cmp qword ptr [rsp + 40], 41
+    je .Lw34_pm_skip_rr
+    mov rdi, [rip + yev_w34_rec_count]
+    call yev_w34_rec_ptr
+    mov rbx, rax
+    mov rdi, [rsp + 32]
+    call yev_w34_pool_alloc
+    test rax, rax
+    jz .Lw34_pm_fail
+    mov [rbx], rax
+    mov rax, [rsp + 32]
+    mov [rbx + 8], rax
+    mov rdi, [rbx]
+    lea rsi, [rip + yev_w34_parse_owner]
+    mov rdx, [rsp + 32]
+    call yev_w12_memcpy
+    mov rax, [rsp + 40]
+    mov [rbx + 16], rax
+    mov rax, [rsp + 48]
+    mov [rbx + 24], rax
+    mov rax, [rsp + 56]
+    mov [rbx + 32], rax
+    mov rax, [rsp + 8]
+    mov [rbx + 40], rax
+    mov rax, [rsp + 64]
+    mov [rbx + 48], rax
+    mov rax, [rsp + 16]
+    mov [rbx + 72], rax
+    mov qword ptr [rbx + 80], 0
+    # canon rdata: alloc rdlen + 512 slack for decompression
+    mov rdi, [rsp + 64]
+    add rdi, 512
+    call yev_w34_pool_alloc
+    test rax, rax
+    jz .Lw34_pm_fail
+    mov [rbx + 56], rax
+    mov rdi, [rsp + 40]
+    mov rsi, [rsp + 8]
+    mov rdx, [rsp + 64]
+    mov rcx, rax
+    call yev_w34_canon_rdata
+    cmp rax, -1
+    je .Lw34_pm_fail
+    mov [rbx + 64], rax
+    inc qword ptr [rip + yev_w34_rec_count]
+.Lw34_pm_skip_rr:
+    mov rax, [rsp + 64]
+    add [rsp + 8], rax
+    jmp .Lw34_pm_rr
+.Lw34_pm_next_section:
+    inc qword ptr [rsp + 16]
+    jmp .Lw34_pm_section
+.Lw34_pm_ok:
+    mov rax, 1
+    jmp .Lw34_pm_ret
+.Lw34_pm_fail:
+    xor eax, eax
+.Lw34_pm_ret:
+    add rsp, 96
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# check_response: rdi = qname wire, rsi = len, rdx = qtype,
+# rcx = id -> rax = 1 if msg answers the question.
+yev_w34_check_response:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+    cmp qword ptr [rip + yev_w34_msg_len], 12
+    jb .Lw34_chr_no
+    lea rax, [rip + yev_w34_msg]
+    movzx ecx, byte ptr [rax]
+    shl rcx, 8
+    movzx eax, byte ptr [rax + 1]
+    or rcx, rax
+    cmp rcx, r14
+    jne .Lw34_chr_no
+    lea rax, [rip + yev_w34_msg]
+    movzx eax, byte ptr [rax + 2]
+    and rax, 128
+    jz .Lw34_chr_no
+    lea rax, [rip + yev_w34_msg]
+    movzx eax, byte ptr [rax + 4]
+    test rax, rax
+    jnz .Lw34_chr_no
+    lea rax, [rip + yev_w34_msg]
+    movzx eax, byte ptr [rax + 5]
+    cmp rax, 1
+    jne .Lw34_chr_no
+    mov rdi, 12
+    lea rsi, [rip + yev_w34_qcheck]
+    call yev_w34_decode_name_msg
+    cmp rax, r12
+    jne .Lw34_chr_no
+    lea rdi, [rip + yev_w34_qcheck]
+    mov rsi, rbx
+    mov rdx, r12
+    call yev_w34_memeq
+    test rax, rax
+    jz .Lw34_chr_no
+    lea rdi, [rip + yev_w34_msg]
+    mov rsi, [rip + yev_w34_msg_len]
+    mov rdx, 12
+    call yev_w12_dns_skip_name
+    cmp rax, -1
+    je .Lw34_chr_no
+    lea rcx, [rax + 4]
+    cmp rcx, [rip + yev_w34_msg_len]
+    ja .Lw34_chr_no
+    lea rcx, [rip + yev_w34_msg]
+    movzx edx, byte ptr [rcx + rax]
+    shl rdx, 8
+    movzx eax, byte ptr [rcx + rax + 1]
+    or rdx, rax
+    cmp rdx, r13
+    jne .Lw34_chr_no
+    mov rax, 1
+    jmp .Lw34_chr_ret
+.Lw34_chr_no:
+    xor eax, eax
+.Lw34_chr_ret:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# build_query: rdi = wire, rsi = len, rdx = qtype,
+# rcx = id -> rax = query length. RD=1, CD=1, EDNS
+# DO=1, UDP size 4096.
+yev_w34_build_query:
+    push rbx
+    push r12
+    lea rbx, [rip + yev_w34_query_buf]
+    mov rax, rcx
+    shr rax, 8
+    mov [rbx], al
+    mov [rbx + 1], cl
+    mov byte ptr [rbx + 2], 1
+    mov byte ptr [rbx + 3], 16
+    mov byte ptr [rbx + 4], 0
+    mov byte ptr [rbx + 5], 1
+    mov byte ptr [rbx + 6], 0
+    mov byte ptr [rbx + 7], 0
+    mov byte ptr [rbx + 8], 0
+    mov byte ptr [rbx + 9], 0
+    mov byte ptr [rbx + 10], 0
+    mov byte ptr [rbx + 11], 1
+    lea r12, [rbx + 12]
+    push rdx
+    push rsi
+    mov rdx, rsi
+    mov rsi, rdi
+    mov rdi, r12
+    call yev_w12_memcpy
+    pop rsi
+    pop rdx
+    lea rax, [r12 + rsi]
+    mov rcx, rdx
+    shr rcx, 8
+    mov [rax], cl
+    mov [rax + 1], dl
+    mov byte ptr [rax + 2], 0
+    mov byte ptr [rax + 3], 1
+    mov byte ptr [rax + 4], 0
+    mov byte ptr [rax + 5], 0
+    mov byte ptr [rax + 6], 41
+    mov byte ptr [rax + 7], 16
+    mov byte ptr [rax + 8], 0
+    mov byte ptr [rax + 9], 0
+    mov byte ptr [rax + 10], 0
+    mov byte ptr [rax + 11], 0
+    mov byte ptr [rax + 12], 128
+    mov byte ptr [rax + 13], 0
+    mov byte ptr [rax + 14], 0
+    mov byte ptr [rax + 15], 0
+    lea rax, [rax + 16]
+    sub rax, rbx
+    pop r12
+    pop rbx
+    ret
+
+# query_one_server: rdi = server entry, rsi = wire,
+# rdx = len, rcx = qtype -> rax = 1 ok (msg parsed),
+# 0 transport/rcode failure (try next server).
+yev_w34_query_one:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 160
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+    mov qword ptr [rsp + 96], -1
+    # random id
+    mov rax, 318
+    lea rdi, [rsp + 104]
+    mov rsi, 2
+    xor edx, edx
+    syscall
+    cmp rax, 2
+    je .Lw34_qo_id
+    mov rax, 228
+    xor edi, edi
+    lea rsi, [rsp + 112]
+    syscall
+    mov rax, [rsp + 120]
+    mov [rsp + 104], rax
+.Lw34_qo_id:
+    movzx eax, byte ptr [rsp + 104]
+    shl rax, 8
+    movzx ecx, byte ptr [rsp + 105]
+    or rax, rcx
+    mov [rsp + 104], rax
+    mov rdi, r12
+    mov rsi, r13
+    mov rdx, r14
+    mov rcx, rax
+    call yev_w34_build_query
+    mov [rsp + 88], rax
+    # UDP socket
+    mov rax, 41
+    mov rdi, [rbx]
+    mov rsi, 2
+    xor edx, edx
+    syscall
+    test rax, rax
+    js .Lw34_qo_fail
+    mov [rsp + 96], rax
+    mov rdi, rbx
+    mov rsi, [rip + yev_w34_dns_port]
+    lea rdx, [rsp + 32]
+    call yev_w12_sockaddr
+    mov [rsp + 80], rax
+    mov rax, 42
+    mov rdi, [rsp + 96]
+    lea rsi, [rsp + 32]
+    mov rdx, [rsp + 80]
+    syscall
+    test rax, rax
+    jnz .Lw34_qo_close_fail
+    mov qword ptr [rsp + 64], 2
+    mov qword ptr [rsp + 72], 0
+    mov rax, 54
+    mov rdi, [rsp + 96]
+    mov rsi, 1
+    mov rdx, 20
+    lea r10, [rsp + 64]
+    mov r8, 16
+    syscall
+    mov qword ptr [rsp + 144], 0
+.Lw34_qo_send:
+    mov rax, 44
+    mov rdi, [rsp + 96]
+    lea rsi, [rip + yev_w34_query_buf]
+    mov rdx, [rsp + 88]
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    syscall
+    cmp rax, [rsp + 88]
+    jne .Lw34_qo_retry
+    mov qword ptr [rsp + 128], 0
+.Lw34_qo_recv:
+    cmp qword ptr [rsp + 128], 4
+    jae .Lw34_qo_close_fail
+    inc qword ptr [rsp + 128]
+    mov rax, 45
+    mov rdi, [rsp + 96]
+    lea rsi, [rip + yev_w34_msg]
+    mov rdx, 65536
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    syscall
+    cmp rax, -4
+    je .Lw34_qo_recv
+    test rax, rax
+    js .Lw34_qo_retry
+    mov [rip + yev_w34_msg_len], rax
+    mov rdi, r12
+    mov rsi, r13
+    mov rdx, r14
+    mov rcx, [rsp + 104]
+    call yev_w34_check_response
+    test rax, rax
+    jz .Lw34_qo_recv
+    # TC bit -> TCP fallback
+    lea rax, [rip + yev_w34_msg]
+    movzx eax, byte ptr [rax + 2]
+    and rax, 2
+    jnz .Lw34_qo_tcp
+    jmp .Lw34_qo_parse
+.Lw34_qo_retry:
+    inc qword ptr [rsp + 144]
+    cmp qword ptr [rsp + 144], 3
+    jb .Lw34_qo_send
+    jmp .Lw34_qo_close_fail
+.Lw34_qo_tcp:
+    mov rax, 3
+    mov rdi, [rsp + 96]
+    syscall
+    mov qword ptr [rsp + 96], -1
+    mov rax, 41
+    mov rdi, [rbx]
+    mov rsi, 1
+    xor edx, edx
+    syscall
+    test rax, rax
+    js .Lw34_qo_fail
+    mov [rsp + 96], rax
+    mov qword ptr [rsp + 64], 5
+    mov qword ptr [rsp + 72], 0
+    mov rax, 54
+    mov rdi, [rsp + 96]
+    mov rsi, 1
+    mov rdx, 20
+    lea r10, [rsp + 64]
+    mov r8, 16
+    syscall
+    mov rax, 54
+    mov rdi, [rsp + 96]
+    mov rsi, 1
+    mov rdx, 21
+    lea r10, [rsp + 64]
+    mov r8, 16
+    syscall
+    mov rax, 42
+    mov rdi, [rsp + 96]
+    lea rsi, [rsp + 32]
+    mov rdx, [rsp + 80]
+    syscall
+    test rax, rax
+    jnz .Lw34_qo_close_fail
+    # frame: 2-byte length in tmpa, then query
+    mov rax, [rsp + 88]
+    lea rcx, [rip + yev_w34_tcp_len]
+    mov rdx, rax
+    shr rdx, 8
+    mov [rcx], dl
+    mov [rcx + 1], al
+    mov qword ptr [rsp + 128], 0
+.Lw34_qo_tcp_send_len:
+    cmp qword ptr [rsp + 128], 2
+    jae .Lw34_qo_tcp_send_q_init
+    mov rax, 44
+    mov rdi, [rsp + 96]
+    lea rsi, [rip + yev_w34_tcp_len]
+    add rsi, [rsp + 128]
+    mov rdx, 2
+    sub rdx, [rsp + 128]
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    syscall
+    cmp rax, -4
+    je .Lw34_qo_tcp_send_len
+    test rax, rax
+    jle .Lw34_qo_close_fail
+    add [rsp + 128], rax
+    jmp .Lw34_qo_tcp_send_len
+.Lw34_qo_tcp_send_q_init:
+    mov qword ptr [rsp + 128], 0
+.Lw34_qo_tcp_send_q:
+    mov rax, [rsp + 128]
+    cmp rax, [rsp + 88]
+    jae .Lw34_qo_tcp_recv_len_init
+    mov rax, 44
+    mov rdi, [rsp + 96]
+    lea rsi, [rip + yev_w34_query_buf]
+    add rsi, [rsp + 128]
+    mov rdx, [rsp + 88]
+    sub rdx, [rsp + 128]
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    syscall
+    cmp rax, -4
+    je .Lw34_qo_tcp_send_q
+    test rax, rax
+    jle .Lw34_qo_close_fail
+    add [rsp + 128], rax
+    jmp .Lw34_qo_tcp_send_q
+.Lw34_qo_tcp_recv_len_init:
+    mov qword ptr [rsp + 128], 0
+.Lw34_qo_tcp_recv_len:
+    cmp qword ptr [rsp + 128], 2
+    jae .Lw34_qo_tcp_have_len
+    mov rax, 45
+    mov rdi, [rsp + 96]
+    lea rsi, [rip + yev_w34_tcp_len]
+    add rsi, [rsp + 128]
+    mov rdx, 2
+    sub rdx, [rsp + 128]
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    syscall
+    cmp rax, -4
+    je .Lw34_qo_tcp_recv_len
+    test rax, rax
+    jle .Lw34_qo_close_fail
+    add [rsp + 128], rax
+    jmp .Lw34_qo_tcp_recv_len
+.Lw34_qo_tcp_have_len:
+    lea rax, [rip + yev_w34_tcp_len]
+    movzx ecx, byte ptr [rax]
+    shl rcx, 8
+    movzx eax, byte ptr [rax + 1]
+    or rcx, rax
+    cmp rcx, 12
+    jb .Lw34_qo_close_fail
+    mov [rsp + 136], rcx
+    mov qword ptr [rsp + 128], 0
+.Lw34_qo_tcp_recv:
+    mov rax, [rsp + 128]
+    cmp rax, [rsp + 136]
+    jae .Lw34_qo_tcp_done
+    mov rax, 45
+    mov rdi, [rsp + 96]
+    lea rsi, [rip + yev_w34_msg]
+    add rsi, [rsp + 128]
+    mov rdx, [rsp + 136]
+    sub rdx, [rsp + 128]
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    syscall
+    cmp rax, -4
+    je .Lw34_qo_tcp_recv
+    test rax, rax
+    jle .Lw34_qo_close_fail
+    add [rsp + 128], rax
+    jmp .Lw34_qo_tcp_recv
+.Lw34_qo_tcp_done:
+    mov rax, [rsp + 136]
+    mov [rip + yev_w34_msg_len], rax
+    mov rdi, r12
+    mov rsi, r13
+    mov rdx, r14
+    mov rcx, [rsp + 104]
+    call yev_w34_check_response
+    test rax, rax
+    jz .Lw34_qo_close_fail
+.Lw34_qo_parse:
+    call yev_w34_parse_msg
+    test rax, rax
+    jz .Lw34_qo_close_fail
+    cmp qword ptr [rip + yev_w34_msg_rcode], 0
+    je .Lw34_qo_ok
+    cmp qword ptr [rip + yev_w34_msg_rcode], 3
+    je .Lw34_qo_ok
+    jmp .Lw34_qo_close_fail
+.Lw34_qo_ok:
+    mov rax, 3
+    mov rdi, [rsp + 96]
+    syscall
+    mov rax, 1
+    jmp .Lw34_qo_ret
+.Lw34_qo_close_fail:
+    cmp qword ptr [rsp + 96], 0
+    jl .Lw34_qo_fail
+    mov rax, 3
+    mov rdi, [rsp + 96]
+    syscall
+.Lw34_qo_fail:
+    xor eax, eax
+.Lw34_qo_ret:
+    add rsp, 160
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# query: rdi = wire, rsi = len, rdx = qtype -> rax = 1
+# when some server answered (rcode 0/3, parsed).
+yev_w34_query:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    xor r14d, r14d
+.Lw34_q_loop:
+    cmp r14, [rip + yev_w34_server_count]
+    jae .Lw34_q_fail
+    lea rax, [r14 * 4]
+    shl rax, 3
+    lea rdi, [rip + yev_w34_servers]
+    add rdi, rax
+    mov rsi, rbx
+    mov rdx, r12
+    mov rcx, r13
+    call yev_w34_query_one
+    test rax, rax
+    jnz .Lw34_q_ok
+    inc r14
+    jmp .Lw34_q_loop
+.Lw34_q_ok:
+    mov rax, 1
+    jmp .Lw34_q_ret
+.Lw34_q_fail:
+    xor eax, eax
+.Lw34_q_ret:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# load_servers: override entry or /etc/resolv.conf.
+yev_w34_load_servers:
+    cmp qword ptr [rip + yev_w34_ns_set], 0
+    je .Lw34_ls_resolv
+    lea rdi, [rip + yev_w34_servers]
+    lea rsi, [rip + yev_w34_ns_entry]
+    mov rdx, 32
+    call yev_w12_memcpy
+    mov qword ptr [rip + yev_w34_server_count], 1
+    ret
+.Lw34_ls_resolv:
+    lea rdi, [rip + yev_w34_servers]
+    call yev_w12_resolv_servers
+    mov [rip + yev_w34_server_count], rax
+    ret
+
+# env_get: rdi = name ptr, rsi = name len -> rax = value
+# ptr (NUL-terminated) or 0.
+yev_w34_env_get:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx, rdi
+    mov r12, rsi
+    mov rax, [rip + yev_argv]
+    test rax, rax
+    jz .Lw34_eg_none
+    mov rcx, [rip + yev_argc]
+    lea r13, [rax + rcx * 8 + 8]
+.Lw34_eg_next:
+    mov r14, [r13]
+    test r14, r14
+    jz .Lw34_eg_none
+    xor ecx, ecx
+.Lw34_eg_cmp:
+    cmp rcx, r12
+    jae .Lw34_eg_eq
+    movzx eax, byte ptr [rbx + rcx]
+    cmp al, [r14 + rcx]
+    jne .Lw34_eg_no
+    inc rcx
+    jmp .Lw34_eg_cmp
+.Lw34_eg_eq:
+    cmp byte ptr [r14 + rcx], 61
+    jne .Lw34_eg_no
+    lea rax, [r14 + rcx + 1]
+    jmp .Lw34_eg_ret
+.Lw34_eg_no:
+    add r13, 8
+    jmp .Lw34_eg_next
+.Lw34_eg_none:
+    xor eax, eax
+.Lw34_eg_ret:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# str_len: rdi = ptr -> rax.
+yev_w34_str_len:
+    xor eax, eax
+.Lw34_sl_loop:
+    cmp byte ptr [rdi + rax], 0
+    je .Lw34_sl_ret
+    inc rax
+    jmp .Lw34_sl_loop
+.Lw34_sl_ret:
+    ret
+
+# parse_dec: rdi = ptr, rsi = len -> rax = value or -1.
+yev_w34_parse_dec:
+    test rsi, rsi
+    jz .Lw34_pdec_fail
+    xor eax, eax
+    xor ecx, ecx
+.Lw34_pdec_loop:
+    cmp rcx, rsi
+    jae .Lw34_pdec_ret
+    movzx edx, byte ptr [rdi + rcx]
+    cmp rdx, 48
+    jb .Lw34_pdec_fail
+    cmp rdx, 57
+    ja .Lw34_pdec_fail
+    mov r8, rax
+    shl rax, 3
+    lea rax, [rax + r8 * 2]
+    lea rax, [rax + rdx - 48]
+    cmp rax, 100000000
+    ja .Lw34_pdec_fail
+    inc rcx
+    jmp .Lw34_pdec_loop
+.Lw34_pdec_fail:
+    mov rax, -1
+.Lw34_pdec_ret:
+    ret
+
+# hex_val: al = char -> rax = 0..15 or -1.
+yev_w34_hex_val:
+    movzx eax, al
+    cmp rax, 48
+    jb .Lw34_hv_fail
+    cmp rax, 57
+    jbe .Lw34_hv_digit
+    cmp rax, 97
+    jb .Lw34_hv_upper
+    cmp rax, 102
+    ja .Lw34_hv_fail
+    sub rax, 87
+    ret
+.Lw34_hv_upper:
+    cmp rax, 65
+    jb .Lw34_hv_fail
+    cmp rax, 70
+    ja .Lw34_hv_fail
+    sub rax, 55
+    ret
+.Lw34_hv_digit:
+    sub rax, 48
+    ret
+.Lw34_hv_fail:
+    mov rax, -1
+    ret
+
+    .section .rodata
+.Lw34_env_dnssec: .asciz "YEV_DNSSEC"
+.Lw34_env_anchor: .asciz "YEV_DNSSEC_ANCHOR"
+.Lw34_env_ns: .asciz "YEV_DNS_NAMESERVER"
+    .text
+
+# env_init: defaults + overrides, once. Malformed
+# override sets anchor_bad (fail closed), never silently
+# falls back to the root anchor / plain resolution.
+yev_w34_env_init:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 96
+    cmp qword ptr [rip + yev_w34_env_done], 0
+    jne .Lw34_ei_ret
+    mov qword ptr [rip + yev_w34_env_done], 1
+    mov qword ptr [rip + yev_w34_dns_port], 53
+    mov qword ptr [rip + yev_w34_dnssec_off], 0
+    mov qword ptr [rip + yev_w34_anchor_bad], 0
+    mov qword ptr [rip + yev_w34_ns_set], 0
+    lea rax, [rip + yev_w34_anchor_zone]
+    mov byte ptr [rax], 0
+    mov qword ptr [rip + yev_w34_anchor_zone_len], 1
+    lea rdi, [rip + yev_w34_anchor_ds]
+    lea rsi, [rip + yev_w34_root_anchor_ds]
+    mov rdx, [rip + .Lw34_root_anchor_ds_len]
+    mov [rip + yev_w34_anchor_ds_len], rdx
+    call yev_w12_memcpy
+    # YEV_DNSSEC
+    lea rdi, [rip + .Lw34_env_dnssec]
+    mov rsi, 10
+    call yev_w34_env_get
+    test rax, rax
+    jz .Lw34_ei_ns
+    mov rbx, rax
+    mov rdi, rax
+    call yev_w34_str_len
+    cmp rax, 3
+    je .Lw34_ei_off_check
+    cmp rax, 2
+    je .Lw34_ei_on_check
+    jmp .Lw34_ei_bad
+.Lw34_ei_off_check:
+    cmp byte ptr [rbx], 111
+    jne .Lw34_ei_bad
+    cmp byte ptr [rbx + 1], 102
+    jne .Lw34_ei_bad
+    cmp byte ptr [rbx + 2], 102
+    jne .Lw34_ei_bad
+    mov qword ptr [rip + yev_w34_dnssec_off], 1
+    mov qword ptr [rip + yev_w34_dnssec_status], 4
+    jmp .Lw34_ei_ns
+.Lw34_ei_on_check:
+    cmp byte ptr [rbx], 111
+    jne .Lw34_ei_bad
+    cmp byte ptr [rbx + 1], 110
+    jne .Lw34_ei_bad
+    jmp .Lw34_ei_ns
+.Lw34_ei_bad:
+    mov qword ptr [rip + yev_w34_anchor_bad], 1
+.Lw34_ei_ns:
+    lea rdi, [rip + .Lw34_env_ns]
+    mov rsi, 18
+    call yev_w34_env_get
+    test rax, rax
+    jz .Lw34_ei_anchor
+    mov rbx, rax
+    mov rdi, rax
+    call yev_w34_str_len
+    mov r12, rax
+    # split ip[:port]; [v6]:port keeps brackets for parse
+    mov qword ptr [rsp], 0
+    cmp byte ptr [rbx], 91
+    je .Lw34_ei_ns_bracket
+    xor ecx, ecx
+    mov qword ptr [rsp + 8], -1
+.Lw34_ei_ns_scan:
+    cmp rcx, r12
+    jae .Lw34_ei_ns_have
+    cmp byte ptr [rbx + rcx], 58
+    jne .Lw34_ei_ns_scan_next
+    mov [rsp + 8], rcx
+.Lw34_ei_ns_scan_next:
+    inc rcx
+    jmp .Lw34_ei_ns_scan
+.Lw34_ei_ns_have:
+    cmp qword ptr [rsp + 8], -1
+    je .Lw34_ei_ns_ip_only
+    # exactly one colon for IPv4 form: last colon split;
+    # parse_ip rejects extra colons in the ip part
+    mov rax, [rsp + 8]
+    mov [rsp], rax
+    lea rdi, [rbx + rax + 1]
+    mov rsi, r12
+    sub rsi, rax
+    dec rsi
+    call yev_w34_parse_dec
+    cmp rax, -1
+    je .Lw34_ei_ns_bad
+    test rax, rax
+    jz .Lw34_ei_ns_bad
+    cmp rax, 65535
+    ja .Lw34_ei_ns_bad
+    mov [rip + yev_w34_dns_port], rax
+    jmp .Lw34_ei_ns_parse_ip
+.Lw34_ei_ns_ip_only:
+    mov [rsp], r12
+    jmp .Lw34_ei_ns_parse_ip
+.Lw34_ei_ns_bracket:
+    xor ecx, ecx
+.Lw34_ei_ns_bscan:
+    cmp rcx, r12
+    jae .Lw34_ei_ns_bad
+    cmp byte ptr [rbx + rcx], 93
+    je .Lw34_ei_ns_bhave
+    inc rcx
+    jmp .Lw34_ei_ns_bscan
+.Lw34_ei_ns_bhave:
+    lea rax, [rcx + 1]
+    mov [rsp], rax
+    cmp rax, r12
+    jae .Lw34_ei_ns_parse_ip
+    cmp byte ptr [rbx + rax], 58
+    jne .Lw34_ei_ns_bad
+    lea rdi, [rbx + rax + 1]
+    mov rsi, r12
+    sub rsi, rax
+    dec rsi
+    call yev_w34_parse_dec
+    cmp rax, -1
+    je .Lw34_ei_ns_bad
+    test rax, rax
+    jz .Lw34_ei_ns_bad
+    cmp rax, 65535
+    ja .Lw34_ei_ns_bad
+    mov [rip + yev_w34_dns_port], rax
+.Lw34_ei_ns_parse_ip:
+    mov rdi, rbx
+    mov rsi, [rsp]
+    lea rdx, [rip + yev_w34_ns_entry]
+    call yev_w12_parse_ip
+    test rax, rax
+    jz .Lw34_ei_ns_bad
+    mov qword ptr [rip + yev_w34_ns_set], 1
+    jmp .Lw34_ei_anchor
+.Lw34_ei_ns_bad:
+    mov qword ptr [rip + yev_w34_anchor_bad], 1
+.Lw34_ei_anchor:
+    lea rdi, [rip + .Lw34_env_anchor]
+    mov rsi, 17
+    call yev_w34_env_get
+    test rax, rax
+    jz .Lw34_ei_ret
+    mov rbx, rax
+    mov rdi, rax
+    call yev_w34_str_len
+    mov r12, rax
+    # zone up to '='
+    xor ecx, ecx
+.Lw34_ei_zone_scan:
+    cmp rcx, r12
+    jae .Lw34_ei_anchor_bad
+    cmp byte ptr [rbx + rcx], 61
+    je .Lw34_ei_zone_have
+    inc rcx
+    jmp .Lw34_ei_zone_scan
+.Lw34_ei_zone_have:
+    mov [rsp + 16], rcx
+    mov rdi, rbx
+    mov rsi, rcx
+    lea rdx, [rip + yev_w34_anchor_zone]
+    call yev_w34_name_to_wire
+    cmp rax, -1
+    je .Lw34_ei_anchor_bad
+    mov [rip + yev_w34_anchor_zone_len], rax
+    mov qword ptr [rip + yev_w34_anchor_ds_len], 0
+    mov rax, [rsp + 16]
+    inc rax
+    mov [rsp + 24], rax
+.Lw34_ei_entry:
+    mov rax, [rsp + 24]
+    cmp rax, r12
+    jae .Lw34_ei_anchor_done
+    # entry end at ';' or end
+    mov rcx, rax
+.Lw34_ei_entry_scan:
+    cmp rcx, r12
+    jae .Lw34_ei_entry_have
+    cmp byte ptr [rbx + rcx], 59
+    je .Lw34_ei_entry_have
+    inc rcx
+    jmp .Lw34_ei_entry_scan
+.Lw34_ei_entry_have:
+    mov [rsp + 32], rcx
+    # fields tag,alg,digest,hex within [rsp+24, rsp+32)
+    mov qword ptr [rsp + 40], 0
+    mov rax, [rsp + 24]
+    mov [rsp + 48], rax
+.Lw34_ei_field:
+    cmp qword ptr [rsp + 40], 3
+    jae .Lw34_ei_hex
+    mov rcx, [rsp + 48]
+.Lw34_ei_field_scan:
+    cmp rcx, [rsp + 32]
+    jae .Lw34_ei_anchor_bad
+    cmp byte ptr [rbx + rcx], 44
+    je .Lw34_ei_field_have
+    inc rcx
+    jmp .Lw34_ei_field_scan
+.Lw34_ei_field_have:
+    lea rdi, [rbx]
+    add rdi, [rsp + 48]
+    mov rsi, rcx
+    sub rsi, [rsp + 48]
+    push rcx
+    call yev_w34_parse_dec
+    pop rcx
+    cmp rax, -1
+    je .Lw34_ei_anchor_bad
+    mov rdx, [rsp + 40]
+    mov [rsp + rdx * 8 + 56], rax
+    lea rax, [rcx + 1]
+    mov [rsp + 48], rax
+    inc qword ptr [rsp + 40]
+    jmp .Lw34_ei_field
+.Lw34_ei_hex:
+    cmp qword ptr [rsp + 56], 65535
+    ja .Lw34_ei_anchor_bad
+    cmp qword ptr [rsp + 64], 255
+    ja .Lw34_ei_anchor_bad
+    cmp qword ptr [rsp + 72], 255
+    ja .Lw34_ei_anchor_bad
+    mov rax, [rsp + 32]
+    sub rax, [rsp + 48]
+    test rax, rax
+    jz .Lw34_ei_anchor_bad
+    mov rcx, rax
+    and rcx, 1
+    jnz .Lw34_ei_anchor_bad
+    shr rax, 1
+    add rax, 4
+    cmp rax, 255
+    ja .Lw34_ei_anchor_bad
+    mov r13, rax
+    mov rax, [rip + yev_w34_anchor_ds_len]
+    lea rax, [rax + r13 + 1]
+    cmp rax, 4096
+    ja .Lw34_ei_anchor_bad
+    lea r14, [rip + yev_w34_anchor_ds]
+    add r14, [rip + yev_w34_anchor_ds_len]
+    mov rax, r13
+    mov [r14], al
+    mov rax, [rsp + 56]
+    mov rcx, rax
+    shr rcx, 8
+    mov [r14 + 1], cl
+    mov [r14 + 2], al
+    mov rax, [rsp + 64]
+    mov [r14 + 3], al
+    mov rax, [rsp + 72]
+    mov [r14 + 4], al
+    xor r15d, r15d
+.Lw34_ei_hex_loop:
+    lea rax, [r15 + 4]
+    cmp rax, r13
+    jae .Lw34_ei_entry_done
+    mov rax, [rsp + 48]
+    lea rax, [rax + r15 * 2]
+    movzx eax, byte ptr [rbx + rax]
+    call yev_w34_hex_val
+    cmp rax, -1
+    je .Lw34_ei_anchor_bad
+    shl rax, 4
+    mov [rsp + 80], rax
+    mov rax, [rsp + 48]
+    lea rax, [rax + r15 * 2 + 1]
+    movzx eax, byte ptr [rbx + rax]
+    call yev_w34_hex_val
+    cmp rax, -1
+    je .Lw34_ei_anchor_bad
+    or rax, [rsp + 80]
+    lea rcx, [r15 + 5]
+    mov [r14 + rcx], al
+    inc r15
+    jmp .Lw34_ei_hex_loop
+.Lw34_ei_entry_done:
+    lea rax, [r13 + 1]
+    add [rip + yev_w34_anchor_ds_len], rax
+    mov rax, [rsp + 32]
+    inc rax
+    mov [rsp + 24], rax
+    jmp .Lw34_ei_entry
+.Lw34_ei_anchor_done:
+    cmp qword ptr [rip + yev_w34_anchor_ds_len], 0
+    je .Lw34_ei_anchor_bad
+    jmp .Lw34_ei_ret
+.Lw34_ei_anchor_bad:
+    mov qword ptr [rip + yev_w34_anchor_bad], 1
+.Lw34_ei_ret:
+    add rsp, 96
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+
+# now_seconds -> rax (realtime).
+yev_w34_now_seconds:
+    sub rsp, 24
+    mov rax, 228
+    xor edi, edi
+    mov rsi, rsp
+    syscall
+    mov rax, [rsp]
+    add rsp, 24
+    ret
+
+# key_tag: rdi = DNSKEY rdata, rsi = len -> rax.
+yev_w34_key_tag:
+    xor eax, eax
+    xor ecx, ecx
+.Lw34_kt_loop:
+    cmp rcx, rsi
+    jae .Lw34_kt_done
+    movzx edx, byte ptr [rdi + rcx]
+    mov r8, rcx
+    and r8, 1
+    jnz .Lw34_kt_odd
+    shl rdx, 8
+.Lw34_kt_odd:
+    add rax, rdx
+    inc rcx
+    jmp .Lw34_kt_loop
+.Lw34_kt_done:
+    mov rcx, rax
+    shr rcx, 16
+    and rax, 65535
+    add rax, rcx
+    and rax, 65535
+    ret
+
+# alg_supported: rdi = alg -> rax = 1/0.
+yev_w34_alg_supported:
+    cmp rdi, 5
+    je .Lw34_as_yes
+    cmp rdi, 7
+    je .Lw34_as_yes
+    cmp rdi, 8
+    je .Lw34_as_yes
+    cmp rdi, 10
+    je .Lw34_as_yes
+    cmp rdi, 13
+    je .Lw34_as_yes
+    cmp rdi, 14
+    je .Lw34_as_yes
+    cmp rdi, 15
+    je .Lw34_as_yes
+    xor eax, eax
+    ret
+.Lw34_as_yes:
+    mov rax, 1
+    ret
+
+# find_rrset: rdi = owner, rsi = len, rdx = type ->
+# rax = count; indices in yev_w34_sort_idx (max 64).
+yev_w34_find_rrset:
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp, 32
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov qword ptr [rsp], 0
+    mov qword ptr [rsp + 8], 0
+.Lw34_fr_loop:
+    mov rax, [rsp + 8]
+    cmp rax, [rip + yev_w34_rec_count]
+    jae .Lw34_fr_done
+    mov rdi, rax
+    call yev_w34_rec_ptr
+    mov r14, rax
+    cmp [r14 + 16], r13
+    jne .Lw34_fr_next
+    cmp qword ptr [r14 + 24], 1
+    jne .Lw34_fr_next
+    cmp [r14 + 8], r12
+    jne .Lw34_fr_next
+    mov rdi, [r14]
+    mov rsi, rbx
+    mov rdx, r12
+    call yev_w34_memeq
+    test rax, rax
+    jz .Lw34_fr_next
+    cmp qword ptr [rsp], 64
+    jae .Lw34_fr_done
+    lea rax, [rip + yev_w34_sort_idx]
+    mov rcx, [rsp]
+    mov rdx, [rsp + 8]
+    mov [rax + rcx * 8], rdx
+    inc qword ptr [rsp]
+.Lw34_fr_next:
+    inc qword ptr [rsp + 8]
+    jmp .Lw34_fr_loop
+.Lw34_fr_done:
+    mov rax, [rsp]
+    add rsp, 32
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# validate_rrset: rdi = owner wire, rsi = len, rdx = type
+# -> rax = 1 secure, 0 bogus, -1 absent/unsupported only.
+# Uses current zone + validated keys globals. Sets
+# yev_w34_rrset_wild / wild_owner for wildcard answers.
+yev_w34_validate_rrset:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 704
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov qword ptr [rip + yev_w34_rrset_wild], 0
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    call yev_w34_find_rrset
+    test rax, rax
+    jz .Lw34_vr_absent
+    mov [rsp], rax
+    # copy indices aside (find_rrset reuse by callers of
+    # denial marking must not clobber during our sort)
+    xor ecx, ecx
+.Lw34_vr_copy_idx:
+    cmp rcx, [rsp]
+    jae .Lw34_vr_sort_init
+    lea rax, [rip + yev_w34_sort_idx]
+    mov rax, [rax + rcx * 8]
+    mov [rsp + rcx * 8 + 64], rax
+    inc rcx
+    jmp .Lw34_vr_copy_idx
+.Lw34_vr_sort_init:
+    # bubble sort indices by canon rdata
+    mov qword ptr [rsp + 8], 0
+.Lw34_vr_sort_outer:
+    mov rax, [rsp + 8]
+    cmp rax, [rsp]
+    jae .Lw34_vr_sig_init
+    mov qword ptr [rsp + 16], 0
+.Lw34_vr_sort_inner:
+    mov rax, [rsp]
+    dec rax
+    cmp [rsp + 16], rax
+    jae .Lw34_vr_sort_outer_next
+    mov rcx, [rsp + 16]
+    mov rdi, [rsp + rcx * 8 + 64]
+    call yev_w34_rec_ptr
+    mov r14, rax
+    mov rcx, [rsp + 16]
+    mov rdi, [rsp + rcx * 8 + 72]
+    call yev_w34_rec_ptr
+    mov r15, rax
+    mov rdi, [r14 + 56]
+    mov rsi, [r15 + 56]
+    mov rdx, [r14 + 64]
+    mov rcx, [r15 + 64]
+    call yev_w34_bytes_cmp
+    cmp rax, 0
+    jle .Lw34_vr_sort_inner_next
+    mov rcx, [rsp + 16]
+    mov rax, [rsp + rcx * 8 + 64]
+    mov rdx, [rsp + rcx * 8 + 72]
+    mov [rsp + rcx * 8 + 64], rdx
+    mov [rsp + rcx * 8 + 72], rax
+.Lw34_vr_sort_inner_next:
+    inc qword ptr [rsp + 16]
+    jmp .Lw34_vr_sort_inner
+.Lw34_vr_sort_outer_next:
+    inc qword ptr [rsp + 8]
+    jmp .Lw34_vr_sort_outer
+.Lw34_vr_sig_init:
+    mov qword ptr [rsp + 24], 0
+    mov qword ptr [rsp + 32], 0
+.Lw34_vr_sig_loop:
+    mov rax, [rsp + 24]
+    cmp rax, [rip + yev_w34_rec_count]
+    jae .Lw34_vr_no_sig
+    mov rdi, rax
+    call yev_w34_rec_ptr
+    mov r14, rax
+    cmp qword ptr [r14 + 16], 46
+    jne .Lw34_vr_sig_next
+    cmp qword ptr [r14 + 24], 1
+    jne .Lw34_vr_sig_next
+    cmp [r14 + 8], r12
+    jne .Lw34_vr_sig_next
+    mov rdi, [r14]
+    mov rsi, rbx
+    mov rdx, r12
+    call yev_w34_memeq
+    test rax, rax
+    jz .Lw34_vr_sig_next
+    cmp qword ptr [r14 + 64], 19
+    jb .Lw34_vr_sig_next
+    mov rax, [r14 + 56]
+    movzx ecx, byte ptr [rax]
+    shl rcx, 8
+    movzx edx, byte ptr [rax + 1]
+    or rcx, rdx
+    cmp rcx, r13
+    jne .Lw34_vr_sig_next
+    movzx eax, byte ptr [rax + 2]
+    mov [rsp + 40], rax
+    mov rdi, rax
+    call yev_w34_alg_supported
+    test rax, rax
+    jz .Lw34_vr_sig_unsupported
+    mov qword ptr [rsp + 32], 1
+    # signer name at canon+18 must equal zone
+    mov rax, [r14 + 56]
+    lea rdi, [rax + 18]
+    mov rsi, [r14 + 64]
+    sub rsi, 18
+    # signer wire length: scan labels
+    xor ecx, ecx
+.Lw34_vr_signer_scan:
+    cmp rcx, rsi
+    jae .Lw34_vr_sig_next
+    movzx eax, byte ptr [rdi + rcx]
+    test rax, rax
+    jz .Lw34_vr_signer_have
+    lea rcx, [rcx + rax + 1]
+    jmp .Lw34_vr_signer_scan
+.Lw34_vr_signer_have:
+    inc rcx
+    mov [rsp + 48], rcx
+    cmp rcx, [rip + yev_w34_zone_len]
+    jne .Lw34_vr_sig_next
+    lea rsi, [rip + yev_w34_zone]
+    mov rdx, rcx
+    call yev_w34_memeq
+    test rax, rax
+    jz .Lw34_vr_sig_next
+    # labels check
+    mov rax, [r14 + 56]
+    movzx eax, byte ptr [rax + 3]
+    mov [rsp + 56], rax
+    mov rdi, rbx
+    mov rsi, r12
+    call yev_w34_wire_labels
+    cmp [rsp + 56], rax
+    ja .Lw34_vr_sig_next
+    mov [rsp + 128], rax
+    # time validity with 300s skew, serial arithmetic
+    call yev_w34_now_seconds
+    mov [rsp + 136], rax
+    mov rdi, [r14 + 56]
+    add rdi, 8
+    call yev_w34_be32
+    mov [rsp + 144], rax
+    mov rdi, [r14 + 56]
+    add rdi, 12
+    call yev_w34_be32
+    mov rcx, [rsp + 136]
+    sub rcx, rax
+    shl rcx, 32
+    sar rcx, 32
+    cmp rcx, -300
+    jl .Lw34_vr_sig_next
+    mov rcx, [rsp + 144]
+    sub rcx, [rsp + 136]
+    shl rcx, 32
+    sar rcx, 32
+    cmp rcx, -300
+    jl .Lw34_vr_sig_next
+    # signed owner: wildcard substitution if labels < owner
+    mov rax, [rsp + 56]
+    cmp rax, [rsp + 128]
+    jae .Lw34_vr_owner_exact
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, [rsp + 56]
+    lea rcx, [rip + yev_w34_tmpb]
+    call yev_w34_wire_suffix
+    cmp rax, -1
+    je .Lw34_vr_sig_next
+    lea rcx, [rip + yev_w34_wild_owner]
+    mov byte ptr [rcx], 1
+    mov byte ptr [rcx + 1], 42
+    lea rdi, [rcx + 2]
+    lea rsi, [rip + yev_w34_tmpb]
+    mov rdx, rax
+    push rax
+    call yev_w12_memcpy
+    pop rax
+    add rax, 2
+    mov [rip + yev_w34_wild_owner_len], rax
+    mov qword ptr [rip + yev_w34_rrset_wild], 1
+    jmp .Lw34_vr_build
+.Lw34_vr_owner_exact:
+    lea rdi, [rip + yev_w34_wild_owner]
+    mov rsi, rbx
+    mov rdx, r12
+    call yev_w12_memcpy
+    mov [rip + yev_w34_wild_owner_len], r12
+    mov qword ptr [rip + yev_w34_rrset_wild], 0
+.Lw34_vr_build:
+    # signed = rrsig[0..18] + signer + sorted RRs
+    lea rdi, [rip + yev_w34_signed]
+    mov rsi, [r14 + 56]
+    mov rdx, 18
+    call yev_w12_memcpy
+    lea rdi, [rip + yev_w34_signed]
+    add rdi, 18
+    mov rsi, [r14 + 56]
+    add rsi, 18
+    mov rdx, [rsp + 48]
+    call yev_w12_memcpy
+    mov rax, [rsp + 48]
+    add rax, 18
+    mov [rsp + 104], rax
+    mov qword ptr [rsp + 112], 0
+    mov qword ptr [rsp + 120], -1
+.Lw34_vr_rr_loop:
+    mov rax, [rsp + 112]
+    cmp rax, [rsp]
+    jae .Lw34_vr_try_keys
+    mov rcx, rax
+    mov rdi, [rsp + rcx * 8 + 64]
+    call yev_w34_rec_ptr
+    mov r15, rax
+    # dedup identical canon rdata
+    cmp qword ptr [rsp + 120], -1
+    je .Lw34_vr_rr_add
+    mov rdi, [rsp + 120]
+    call yev_w34_rec_ptr
+    mov rcx, [rax + 64]
+    cmp rcx, [r15 + 64]
+    jne .Lw34_vr_rr_add
+    mov rdi, [rax + 56]
+    mov rsi, [r15 + 56]
+    mov rdx, rcx
+    call yev_w34_memeq
+    test rax, rax
+    jnz .Lw34_vr_rr_next
+.Lw34_vr_rr_add:
+    mov rax, [rsp + 112]
+    mov rcx, rax
+    mov rax, [rsp + rcx * 8 + 64]
+    mov [rsp + 120], rax
+    mov rax, [rsp + 104]
+    add rax, [rip + yev_w34_wild_owner_len]
+    add rax, 10
+    add rax, [r15 + 64]
+    cmp rax, 60000
+    ja .Lw34_vr_sig_next
+    lea rdi, [rip + yev_w34_signed]
+    add rdi, [rsp + 104]
+    lea rsi, [rip + yev_w34_wild_owner]
+    mov rdx, [rip + yev_w34_wild_owner_len]
+    call yev_w12_memcpy
+    mov rax, [rip + yev_w34_wild_owner_len]
+    add [rsp + 104], rax
+    lea rcx, [rip + yev_w34_signed]
+    add rcx, [rsp + 104]
+    mov rax, r13
+    shr rax, 8
+    mov [rcx], al
+    mov rax, r13
+    mov [rcx + 1], al
+    mov byte ptr [rcx + 2], 0
+    mov byte ptr [rcx + 3], 1
+    mov rax, [r14 + 56]
+    mov eax, [rax + 4]
+    mov [rcx + 4], eax
+    mov rax, [r15 + 64]
+    mov rdx, rax
+    shr rdx, 8
+    mov [rcx + 8], dl
+    mov [rcx + 9], al
+    add qword ptr [rsp + 104], 10
+    lea rdi, [rip + yev_w34_signed]
+    add rdi, [rsp + 104]
+    mov rsi, [r15 + 56]
+    mov rdx, [r15 + 64]
+    call yev_w12_memcpy
+    mov rax, [r15 + 64]
+    add [rsp + 104], rax
+.Lw34_vr_rr_next:
+    inc qword ptr [rsp + 112]
+    jmp .Lw34_vr_rr_loop
+.Lw34_vr_try_keys:
+    mov rax, [r14 + 56]
+    movzx ecx, byte ptr [rax + 16]
+    shl rcx, 8
+    movzx edx, byte ptr [rax + 17]
+    or rcx, rdx
+    mov [rsp + 152], rcx
+    mov qword ptr [rsp + 96], 0
+.Lw34_vr_key_loop:
+    mov rax, [rsp + 96]
+    cmp rax, [rip + yev_w34_key_count]
+    jae .Lw34_vr_sig_next
+    lea rcx, [rax * 8]
+    shl rcx, 7
+    lea r15, [rip + yev_w34_keys]
+    add r15, rcx
+    mov rax, [r15 + 16]
+    cmp rax, [rsp + 40]
+    jne .Lw34_vr_key_next
+    mov rax, [r15 + 8]
+    cmp rax, [rsp + 152]
+    jne .Lw34_vr_key_next
+    # verify_signature(alg, key, keylen, sig, siglen,
+    # signed, signed_len on stack)
+    mov rax, [r14 + 56]
+    add rax, 18
+    add rax, [rsp + 48]
+    mov rcx, rax
+    mov rax, [r14 + 64]
+    sub rax, 18
+    sub rax, [rsp + 48]
+    mov r8, rax
+    mov rax, [rsp + 104]
+    push rax
+    mov rdi, [rsp + 48]
+    lea rsi, [r15 + 32]
+    mov rdx, [r15]
+    lea r9, [rip + yev_w34_signed]
+    call yev_w34_verify_signature
+    add rsp, 8
+    cmp rax, 1
+    je .Lw34_vr_secure
+.Lw34_vr_key_next:
+    inc qword ptr [rsp + 96]
+    jmp .Lw34_vr_key_loop
+.Lw34_vr_sig_unsupported:
+    jmp .Lw34_vr_sig_next
+.Lw34_vr_sig_next:
+    inc qword ptr [rsp + 24]
+    jmp .Lw34_vr_sig_loop
+.Lw34_vr_no_sig:
+    cmp qword ptr [rsp + 32], 0
+    je .Lw34_vr_absent
+    xor eax, eax
+    jmp .Lw34_vr_ret
+.Lw34_vr_absent:
+    mov rax, -1
+    jmp .Lw34_vr_ret
+.Lw34_vr_secure:
+    mov rax, 1
+.Lw34_vr_ret:
+    add rsp, 704
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# ds_match_key: rdi = DS rdata, rsi = DS len,
+# rdx = owner wire, rcx = owner len, r8 = key rdata,
+# r9 = key len -> rax = 1 match, 0 no, -1 unsupported.
+yev_w34_ds_match_key:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 64
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+    mov r15, r8
+    mov [rsp], r9
+    cmp r12, 5
+    jb .Lw34_dm_no
+    cmp qword ptr [rsp], 4
+    jb .Lw34_dm_no
+    movzx eax, byte ptr [rbx + 2]
+    cmp al, [r15 + 3]
+    jne .Lw34_dm_no
+    mov rdi, r15
+    mov rsi, [rsp]
+    call yev_w34_key_tag
+    movzx ecx, byte ptr [rbx]
+    shl rcx, 8
+    movzx edx, byte ptr [rbx + 1]
+    or rcx, rdx
+    cmp rax, rcx
+    jne .Lw34_dm_no
+    movzx eax, byte ptr [rbx + 3]
+    cmp rax, 1
+    je .Lw34_dm_sha1
+    cmp rax, 2
+    je .Lw34_dm_sha256
+    cmp rax, 4
+    je .Lw34_dm_sha384
+    mov rax, -1
+    jmp .Lw34_dm_ret
+.Lw34_dm_sha1:
+    mov qword ptr [rsp + 8], 1
+    mov qword ptr [rsp + 16], 20
+    jmp .Lw34_dm_hash
+.Lw34_dm_sha256:
+    mov qword ptr [rsp + 8], 2
+    mov qword ptr [rsp + 16], 32
+    jmp .Lw34_dm_hash
+.Lw34_dm_sha384:
+    mov qword ptr [rsp + 8], 3
+    mov qword ptr [rsp + 16], 48
+.Lw34_dm_hash:
+    mov rax, r12
+    sub rax, 4
+    cmp rax, [rsp + 16]
+    jne .Lw34_dm_no
+    mov rax, r14
+    add rax, [rsp]
+    cmp rax, 4096
+    ja .Lw34_dm_no
+    lea rdi, [rip + yev_w34_hash_input]
+    mov rsi, r13
+    mov rdx, r14
+    call yev_w12_memcpy
+    lea rdi, [rip + yev_w34_hash_input]
+    add rdi, r14
+    mov rsi, r15
+    mov rdx, [rsp]
+    call yev_w12_memcpy
+    mov rdi, [rsp + 8]
+    lea rsi, [rip + yev_w34_hash_input]
+    mov rdx, r14
+    add rdx, [rsp]
+    lea rcx, [rip + yev_w34_digest]
+    call yev_w34_hash
+    lea rdi, [rip + yev_w34_digest]
+    lea rsi, [rbx + 4]
+    mov rdx, [rsp + 16]
+    call yev_w34_memeq
+    jmp .Lw34_dm_ret
+.Lw34_dm_no:
+    xor eax, eax
+.Lw34_dm_ret:
+    add rsp, 64
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# load_anchor_ds: anchor_ds length-prefixed blobs ->
+# ds_store. -> rax = count.
+yev_w34_load_anchor_ds:
+    push rbx
+    push r12
+    sub rsp, 32
+    mov qword ptr [rip + yev_w34_ds_count], 0
+    mov qword ptr [rsp], 0
+.Lw34_lad_loop:
+    mov rax, [rsp]
+    cmp rax, [rip + yev_w34_anchor_ds_len]
+    jae .Lw34_lad_done
+    lea rbx, [rip + yev_w34_anchor_ds]
+    add rbx, rax
+    movzx r12d, byte ptr [rbx]
+    test r12, r12
+    jz .Lw34_lad_done
+    cmp qword ptr [rip + yev_w34_ds_count], 16
+    jae .Lw34_lad_done
+    mov rax, [rip + yev_w34_ds_count]
+    lea rcx, [rax * 8]
+    shl rcx, 4
+    lea rdi, [rip + yev_w34_ds_store]
+    add rdi, rcx
+    mov [rdi], r12
+    lea rsi, [rbx + 1]
+    push rdi
+    lea rdi, [rdi + 8]
+    mov rdx, r12
+    call yev_w12_memcpy
+    pop rdi
+    inc qword ptr [rip + yev_w34_ds_count]
+    lea rax, [r12 + 1]
+    add [rsp], rax
+    jmp .Lw34_lad_loop
+.Lw34_lad_done:
+    mov rax, [rip + yev_w34_ds_count]
+    add rsp, 32
+    pop r12
+    pop rbx
+    ret
+
+# collect_ds: rdi = owner, rsi = len. Copy DS records
+# from current message into ds_store -> rax = count.
+yev_w34_collect_ds:
+    push rbx
+    push r12
+    push r13
+    sub rsp, 48
+    mov rbx, rdi
+    mov r12, rsi
+    mov qword ptr [rip + yev_w34_ds_count], 0
+    mov qword ptr [rsp], 0
+.Lw34_cd_loop:
+    mov rax, [rsp]
+    cmp rax, [rip + yev_w34_rec_count]
+    jae .Lw34_cd_done
+    mov rdi, rax
+    call yev_w34_rec_ptr
+    mov r13, rax
+    cmp qword ptr [r13 + 16], 43
+    jne .Lw34_cd_next
+    cmp [r13 + 8], r12
+    jne .Lw34_cd_next
+    mov rdi, [r13]
+    mov rsi, rbx
+    mov rdx, r12
+    call yev_w34_memeq
+    test rax, rax
+    jz .Lw34_cd_next
+    cmp qword ptr [r13 + 64], 152
+    ja .Lw34_cd_next
+    cmp qword ptr [rip + yev_w34_ds_count], 16
+    jae .Lw34_cd_done
+    mov rax, [rip + yev_w34_ds_count]
+    lea rcx, [rax * 8]
+    shl rcx, 4
+    lea rdi, [rip + yev_w34_ds_store]
+    add rdi, rcx
+    mov rax, [r13 + 64]
+    mov [rdi], rax
+    lea rdi, [rdi + 8]
+    mov rsi, [r13 + 56]
+    mov rdx, [r13 + 64]
+    call yev_w12_memcpy
+    inc qword ptr [rip + yev_w34_ds_count]
+.Lw34_cd_next:
+    inc qword ptr [rsp]
+    jmp .Lw34_cd_loop
+.Lw34_cd_done:
+    mov rax, [rip + yev_w34_ds_count]
+    add rsp, 48
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# copy_key_record: rdi = record index, rsi = key slot.
+yev_w34_copy_key_record:
+    push rbx
+    push r12
+    mov r12, rsi
+    call yev_w34_rec_ptr
+    mov rbx, rax
+    lea rax, [r12 * 8]
+    shl rax, 7
+    lea rcx, [rip + yev_w34_keys]
+    add rcx, rax
+    mov rax, [rbx + 64]
+    mov [rcx], rax
+    mov rax, [rbx + 56]
+    movzx eax, byte ptr [rax + 3]
+    mov [rcx + 16], rax
+    push rcx
+    lea rdi, [rcx + 32]
+    mov rsi, [rbx + 56]
+    mov rdx, [rbx + 64]
+    call yev_w12_memcpy
+    pop rcx
+    lea rdi, [rcx + 32]
+    mov rsi, [rcx]
+    push rcx
+    call yev_w34_key_tag
+    pop rcx
+    mov [rcx + 8], rax
+    pop r12
+    pop rbx
+    ret
+
+# fetch_keys: zone globals set, ds_store loaded.
+# Query DNSKEY at zone, match DS, self-validate, collect
+# zone keys. -> rax = 1 secure / 0 bogus.
+yev_w34_fetch_keys:
+    push rbx
+    push r12
+    push r13
+    sub rsp, 96
+    lea rdi, [rip + yev_w34_zone]
+    mov rsi, [rip + yev_w34_zone_len]
+    mov rdx, 48
+    call yev_w34_query
+    test rax, rax
+    jz .Lw34_fk_fail
+    cmp qword ptr [rip + yev_w34_msg_rcode], 0
+    jne .Lw34_fk_fail
+    mov qword ptr [rsp], 0
+.Lw34_fk_candidate:
+    mov rax, [rsp]
+    cmp rax, [rip + yev_w34_rec_count]
+    jae .Lw34_fk_fail
+    mov rdi, rax
+    call yev_w34_rec_ptr
+    mov rbx, rax
+    cmp qword ptr [rbx + 16], 48
+    jne .Lw34_fk_next
+    mov rax, [rip + yev_w34_zone_len]
+    cmp [rbx + 8], rax
+    jne .Lw34_fk_next
+    mov rdi, [rbx]
+    lea rsi, [rip + yev_w34_zone]
+    mov rdx, [rip + yev_w34_zone_len]
+    call yev_w34_memeq
+    test rax, rax
+    jz .Lw34_fk_next
+    cmp qword ptr [rbx + 64], 4
+    jb .Lw34_fk_next
+    cmp qword ptr [rbx + 64], 1024
+    ja .Lw34_fk_next
+    mov rax, [rbx + 56]
+    cmp byte ptr [rax + 2], 3
+    jne .Lw34_fk_next
+    movzx eax, byte ptr [rax]
+    and rax, 1
+    jz .Lw34_fk_next
+    mov rax, [rbx + 56]
+    movzx edi, byte ptr [rax + 3]
+    call yev_w34_alg_supported
+    test rax, rax
+    jz .Lw34_fk_next
+    # any DS match?
+    mov qword ptr [rsp + 8], 0
+    mov qword ptr [rsp + 16], 0
+.Lw34_fk_ds_loop:
+    mov rax, [rsp + 16]
+    cmp rax, [rip + yev_w34_ds_count]
+    jae .Lw34_fk_ds_done
+    lea rcx, [rax * 8]
+    shl rcx, 4
+    lea r12, [rip + yev_w34_ds_store]
+    add r12, rcx
+    lea rdi, [r12 + 8]
+    mov rsi, [r12]
+    lea rdx, [rip + yev_w34_zone]
+    mov rcx, [rip + yev_w34_zone_len]
+    mov r8, [rbx + 56]
+    mov r9, [rbx + 64]
+    call yev_w34_ds_match_key
+    cmp rax, 1
+    je .Lw34_fk_ds_match
+    inc qword ptr [rsp + 16]
+    jmp .Lw34_fk_ds_loop
+.Lw34_fk_ds_match:
+    mov qword ptr [rsp + 8], 1
+.Lw34_fk_ds_done:
+    cmp qword ptr [rsp + 8], 0
+    je .Lw34_fk_next
+    mov rdi, [rsp]
+    xor esi, esi
+    call yev_w34_copy_key_record
+    mov qword ptr [rip + yev_w34_key_count], 1
+    lea rdi, [rip + yev_w34_zone]
+    mov rsi, [rip + yev_w34_zone_len]
+    mov rdx, 48
+    call yev_w34_validate_rrset
+    cmp rax, 1
+    je .Lw34_fk_collect
+.Lw34_fk_next:
+    inc qword ptr [rsp]
+    jmp .Lw34_fk_candidate
+.Lw34_fk_collect:
+    mov qword ptr [rip + yev_w34_key_count], 0
+    mov qword ptr [rsp + 24], 0
+.Lw34_fk_collect_loop:
+    mov rax, [rsp + 24]
+    cmp rax, [rip + yev_w34_rec_count]
+    jae .Lw34_fk_collected
+    mov rdi, rax
+    call yev_w34_rec_ptr
+    mov rbx, rax
+    cmp qword ptr [rbx + 16], 48
+    jne .Lw34_fk_collect_next
+    mov rax, [rip + yev_w34_zone_len]
+    cmp [rbx + 8], rax
+    jne .Lw34_fk_collect_next
+    mov rdi, [rbx]
+    lea rsi, [rip + yev_w34_zone]
+    mov rdx, [rip + yev_w34_zone_len]
+    call yev_w34_memeq
+    test rax, rax
+    jz .Lw34_fk_collect_next
+    cmp qword ptr [rbx + 64], 4
+    jb .Lw34_fk_collect_next
+    cmp qword ptr [rbx + 64], 1024
+    ja .Lw34_fk_collect_next
+    mov rax, [rbx + 56]
+    cmp byte ptr [rax + 2], 3
+    jne .Lw34_fk_collect_next
+    movzx eax, byte ptr [rax]
+    and rax, 1
+    jz .Lw34_fk_collect_next
+    mov rax, [rbx + 56]
+    movzx edi, byte ptr [rax + 3]
+    call yev_w34_alg_supported
+    test rax, rax
+    jz .Lw34_fk_collect_next
+    cmp qword ptr [rip + yev_w34_key_count], 16
+    jae .Lw34_fk_collected
+    mov rdi, [rsp + 24]
+    mov rsi, [rip + yev_w34_key_count]
+    call yev_w34_copy_key_record
+    inc qword ptr [rip + yev_w34_key_count]
+.Lw34_fk_collect_next:
+    inc qword ptr [rsp + 24]
+    jmp .Lw34_fk_collect_loop
+.Lw34_fk_collected:
+    cmp qword ptr [rip + yev_w34_key_count], 0
+    je .Lw34_fk_fail
+    mov rax, 1
+    jmp .Lw34_fk_ret
+.Lw34_fk_fail:
+    xor eax, eax
+.Lw34_fk_ret:
+    add rsp, 96
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# bitmap_has: rdi = bitmap ptr, rsi = len, rdx = type
+# -> rax = 1/0.
+yev_w34_bitmap_has:
+    xor ecx, ecx
+.Lw34_bh_loop:
+    lea rax, [rcx + 2]
+    cmp rax, rsi
+    ja .Lw34_bh_no
+    movzx eax, byte ptr [rdi + rcx]
+    mov r8, rdx
+    shr r8, 8
+    cmp rax, r8
+    jne .Lw34_bh_skip
+    movzx eax, byte ptr [rdi + rcx + 1]
+    mov r8, rdx
+    and r8, 255
+    mov r9, r8
+    shr r9, 3
+    cmp r9, rax
+    jae .Lw34_bh_no
+    lea rax, [rcx + 2]
+    add rax, r9
+    movzx eax, byte ptr [rdi + rax]
+    and r8, 7
+    mov rcx, 7
+    sub rcx, r8
+    shr rax, cl
+    and rax, 1
+    ret
+.Lw34_bh_skip:
+    movzx eax, byte ptr [rdi + rcx + 1]
+    lea rcx, [rcx + rax + 2]
+    jmp .Lw34_bh_loop
+.Lw34_bh_no:
+    xor eax, eax
+    ret
+
+# mark_validated: rdi = type (47/50). Validate each
+# distinct owner RRset of that type in current message;
+# set validated flag on its records. -> rax = validated
+# record count.
+yev_w34_mark_validated:
+    push rbx
+    push r12
+    push r13
+    sub rsp, 80
+    mov rbx, rdi
+    mov qword ptr [rsp], 0
+.Lw34_mv_loop:
+    mov rax, [rsp]
+    cmp rax, [rip + yev_w34_rec_count]
+    jae .Lw34_mv_count
+    mov rdi, rax
+    call yev_w34_rec_ptr
+    mov r12, rax
+    cmp [r12 + 16], rbx
+    jne .Lw34_mv_next
+    cmp qword ptr [r12 + 80], 0
+    jne .Lw34_mv_next
+    # already tried this owner?
+    mov qword ptr [rsp + 8], 0
+    mov qword ptr [rsp + 16], 0
+.Lw34_mv_seen:
+    mov rax, [rsp + 16]
+    cmp rax, [rsp]
+    jae .Lw34_mv_try
+    mov rdi, rax
+    call yev_w34_rec_ptr
+    cmp [rax + 16], rbx
+    jne .Lw34_mv_seen_next
+    mov rcx, [rax + 8]
+    cmp rcx, [r12 + 8]
+    jne .Lw34_mv_seen_next
+    mov rdi, [rax]
+    mov rsi, [r12]
+    mov rdx, rcx
+    push rax
+    call yev_w34_memeq
+    pop rcx
+    test rax, rax
+    jz .Lw34_mv_seen_next
+    mov qword ptr [rsp + 8], 1
+    jmp .Lw34_mv_try
+.Lw34_mv_seen_next:
+    inc qword ptr [rsp + 16]
+    jmp .Lw34_mv_seen
+.Lw34_mv_try:
+    cmp qword ptr [rsp + 8], 0
+    jne .Lw34_mv_next
+    # owner must be in zone
+    mov rdi, [r12]
+    mov rsi, [r12 + 8]
+    lea rdx, [rip + yev_w34_zone]
+    mov rcx, [rip + yev_w34_zone_len]
+    call yev_w34_wire_is_subdomain
+    test rax, rax
+    jz .Lw34_mv_next
+    mov rdi, [r12]
+    mov rsi, [r12 + 8]
+    mov rdx, rbx
+    call yev_w34_validate_rrset
+    cmp rax, 1
+    jne .Lw34_mv_next
+    mov qword ptr [rsp + 24], 0
+.Lw34_mv_mark:
+    mov rax, [rsp + 24]
+    cmp rax, [rip + yev_w34_rec_count]
+    jae .Lw34_mv_next
+    mov rdi, rax
+    call yev_w34_rec_ptr
+    mov r13, rax
+    cmp [r13 + 16], rbx
+    jne .Lw34_mv_mark_next
+    mov rax, [r12 + 8]
+    cmp [r13 + 8], rax
+    jne .Lw34_mv_mark_next
+    mov rdi, [r13]
+    mov rsi, [r12]
+    mov rdx, rax
+    call yev_w34_memeq
+    test rax, rax
+    jz .Lw34_mv_mark_next
+    mov qword ptr [r13 + 80], 1
+.Lw34_mv_mark_next:
+    inc qword ptr [rsp + 24]
+    jmp .Lw34_mv_mark
+.Lw34_mv_next:
+    inc qword ptr [rsp]
+    jmp .Lw34_mv_loop
+.Lw34_mv_count:
+    mov qword ptr [rsp + 32], 0
+    mov qword ptr [rsp + 40], 0
+.Lw34_mv_count_loop:
+    mov rax, [rsp + 40]
+    cmp rax, [rip + yev_w34_rec_count]
+    jae .Lw34_mv_count_done
+    mov rdi, rax
+    call yev_w34_rec_ptr
+    cmp [rax + 16], rbx
+    jne .Lw34_mv_count_next
+    cmp qword ptr [rax + 80], 0
+    je .Lw34_mv_count_next
+    inc qword ptr [rsp + 32]
+.Lw34_mv_count_next:
+    inc qword ptr [rsp + 40]
+    jmp .Lw34_mv_count_loop
+.Lw34_mv_count_done:
+    mov rax, [rsp + 32]
+.Lw34_mv_ret:
+    add rsp, 80
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# nsec_next: rdi = record ptr -> rax = next wire ptr,
+# rdx = next len, rcx = bitmap ptr, r8 = bitmap len.
+# rax = 0 on malformed.
+yev_w34_nsec_next:
+    mov rax, [rdi + 56]
+    mov rcx, [rdi + 64]
+    xor edx, edx
+.Lw34_nn_scan:
+    cmp rdx, rcx
+    jae .Lw34_nn_bad
+    movzx r8d, byte ptr [rax + rdx]
+    test r8, r8
+    jz .Lw34_nn_have
+    lea rdx, [rdx + r8 + 1]
+    jmp .Lw34_nn_scan
+.Lw34_nn_have:
+    inc rdx
+    lea rcx, [rax + rdx]
+    mov r8, [rdi + 64]
+    sub r8, rdx
+    ret
+.Lw34_nn_bad:
+    xor eax, eax
+    ret
+
+# nsec_covers: rdi = owner, rsi = owner len, rdx = next,
+# rcx = next len, r8 = name, r9 = name len -> rax = 1/0.
+yev_w34_nsec_covers:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 48
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+    mov [rsp], r8
+    mov [rsp + 8], r9
+    mov rdi, r13
+    mov rsi, r14
+    mov rdx, rbx
+    mov rcx, r12
+    call yev_w34_wire_cmp
+    mov [rsp + 16], rax
+    mov rdi, [rsp]
+    mov rsi, [rsp + 8]
+    mov rdx, rbx
+    mov rcx, r12
+    call yev_w34_wire_cmp
+    mov [rsp + 24], rax
+    mov rdi, [rsp]
+    mov rsi, [rsp + 8]
+    mov rdx, r13
+    mov rcx, r14
+    call yev_w34_wire_cmp
+    mov [rsp + 32], rax
+    cmp qword ptr [rsp + 16], 0
+    jg .Lw34_nc_normal
+    cmp qword ptr [rsp + 24], 0
+    jg .Lw34_nc_yes
+    cmp qword ptr [rsp + 32], 0
+    jl .Lw34_nc_yes
+    jmp .Lw34_nc_no
+.Lw34_nc_normal:
+    cmp qword ptr [rsp + 24], 0
+    jle .Lw34_nc_no
+    cmp qword ptr [rsp + 32], 0
+    jl .Lw34_nc_yes
+    jmp .Lw34_nc_no
+.Lw34_nc_yes:
+    mov rax, 1
+    jmp .Lw34_nc_ret
+.Lw34_nc_no:
+    xor eax, eax
+.Lw34_nc_ret:
+    add rsp, 48
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# denial_nsec: rdi = qname, rsi = len, rdx = qtype,
+# rcx = rcode -> 1 proven, 2 insecure delegation, 0 bogus.
+yev_w34_denial_nsec:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 160
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+    mov rdi, 47
+    call yev_w34_mark_validated
+    # exact owner
+    mov qword ptr [rsp], 0
+.Lw34_dn_exact:
+    mov rax, [rsp]
+    cmp rax, [rip + yev_w34_rec_count]
+    jae .Lw34_dn_cover_init
+    mov rdi, rax
+    call yev_w34_rec_ptr
+    mov r15, rax
+    cmp qword ptr [r15 + 16], 47
+    jne .Lw34_dn_exact_next
+    cmp qword ptr [r15 + 80], 0
+    je .Lw34_dn_exact_next
+    cmp [r15 + 8], r12
+    jne .Lw34_dn_exact_next
+    mov rdi, [r15]
+    mov rsi, rbx
+    mov rdx, r12
+    call yev_w34_memeq
+    test rax, rax
+    jz .Lw34_dn_exact_next
+    mov rdi, r15
+    call yev_w34_nsec_next
+    test rax, rax
+    jz .Lw34_dn_bogus
+    mov [rsp + 8], rcx
+    mov [rsp + 16], r8
+    cmp r13, 43
+    jne .Lw34_dn_exact_nodata
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    mov rdx, 2
+    call yev_w34_bitmap_has
+    test rax, rax
+    jz .Lw34_dn_exact_nodata
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    mov rdx, 43
+    call yev_w34_bitmap_has
+    test rax, rax
+    jnz .Lw34_dn_bogus
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    mov rdx, 6
+    call yev_w34_bitmap_has
+    test rax, rax
+    jnz .Lw34_dn_bogus
+    mov rax, 2
+    jmp .Lw34_dn_ret
+.Lw34_dn_exact_nodata:
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    mov rdx, r13
+    call yev_w34_bitmap_has
+    test rax, rax
+    jnz .Lw34_dn_bogus
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    mov rdx, 5
+    call yev_w34_bitmap_has
+    test rax, rax
+    jnz .Lw34_dn_bogus
+    mov rax, 1
+    jmp .Lw34_dn_ret
+.Lw34_dn_exact_next:
+    inc qword ptr [rsp]
+    jmp .Lw34_dn_exact
+.Lw34_dn_cover_init:
+    mov qword ptr [rsp + 24], -1
+    mov qword ptr [rsp], 0
+.Lw34_dn_cover:
+    mov rax, [rsp]
+    cmp rax, [rip + yev_w34_rec_count]
+    jae .Lw34_dn_cover_done
+    mov rdi, rax
+    call yev_w34_rec_ptr
+    mov r15, rax
+    cmp qword ptr [r15 + 16], 47
+    jne .Lw34_dn_cover_next
+    cmp qword ptr [r15 + 80], 0
+    je .Lw34_dn_cover_next
+    mov rdi, r15
+    call yev_w34_nsec_next
+    test rax, rax
+    jz .Lw34_dn_cover_next
+    mov rdi, [r15]
+    mov rsi, [r15 + 8]
+    mov rcx, rdx
+    mov rdx, rax
+    mov r8, rbx
+    mov r9, r12
+    call yev_w34_nsec_covers
+    test rax, rax
+    jz .Lw34_dn_cover_next
+    mov rax, [rsp]
+    mov [rsp + 24], rax
+.Lw34_dn_cover_next:
+    inc qword ptr [rsp]
+    jmp .Lw34_dn_cover
+.Lw34_dn_cover_done:
+    cmp qword ptr [rsp + 24], -1
+    je .Lw34_dn_bogus
+    mov rdi, [rsp + 24]
+    call yev_w34_rec_ptr
+    mov r15, rax
+    mov rdi, r15
+    call yev_w34_nsec_next
+    test rax, rax
+    jz .Lw34_dn_bogus
+    mov [rsp + 32], rax
+    mov [rsp + 40], rdx
+    # empty non-terminal: rcode 0 and qname ancestor of
+    # covering owner or next
+    cmp r14, 0
+    jne .Lw34_dn_closest
+    mov rdi, [r15]
+    mov rsi, [r15 + 8]
+    mov rdx, rbx
+    mov rcx, r12
+    call yev_w34_wire_is_subdomain
+    test rax, rax
+    jnz .Lw34_dn_ent_check
+    mov rdi, [rsp + 32]
+    mov rsi, [rsp + 40]
+    mov rdx, rbx
+    mov rcx, r12
+    call yev_w34_wire_is_subdomain
+    test rax, rax
+    jz .Lw34_dn_closest
+.Lw34_dn_ent_check:
+    mov rax, [r15 + 8]
+    cmp rax, r12
+    je .Lw34_dn_closest
+    mov rax, 1
+    jmp .Lw34_dn_ret
+.Lw34_dn_closest:
+    # closest encloser: longest suffix of qname that is
+    # ancestor of covering owner; at least zone
+    mov rdi, rbx
+    mov rsi, r12
+    call yev_w34_wire_labels
+    mov [rsp + 48], rax
+    lea rdi, [rip + yev_w34_zone]
+    mov rsi, [rip + yev_w34_zone_len]
+    lea rdx, [rip + yev_w34_tmpb]
+    mov rcx, [rip + yev_w34_zone_len]
+    mov rsi, rcx
+    lea rdi, [rip + yev_w34_tmpb]
+    lea rsi, [rip + yev_w34_zone]
+    mov rdx, rcx
+    call yev_w12_memcpy
+    mov rax, [rip + yev_w34_zone_len]
+    mov [rsp + 56], rax
+.Lw34_dn_closest_loop:
+    cmp qword ptr [rsp + 48], 0
+    je .Lw34_dn_wildcard
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, [rsp + 48]
+    lea rcx, [rip + yev_w34_tmpc]
+    call yev_w34_wire_suffix
+    cmp rax, -1
+    je .Lw34_dn_closest_dec
+    mov [rsp + 64], rax
+    mov rdi, [r15]
+    mov rsi, [r15 + 8]
+    lea rdx, [rip + yev_w34_tmpc]
+    mov rcx, rax
+    call yev_w34_wire_is_subdomain
+    test rax, rax
+    jz .Lw34_dn_closest_dec
+    lea rdi, [rip + yev_w34_tmpb]
+    lea rsi, [rip + yev_w34_tmpc]
+    mov rdx, [rsp + 64]
+    call yev_w12_memcpy
+    mov rax, [rsp + 64]
+    mov [rsp + 56], rax
+    jmp .Lw34_dn_wildcard
+.Lw34_dn_closest_dec:
+    dec qword ptr [rsp + 48]
+    jmp .Lw34_dn_closest_loop
+.Lw34_dn_wildcard:
+    # wildcard = *.closest in tmpd
+    lea rax, [rip + yev_w34_tmpd]
+    mov byte ptr [rax], 1
+    mov byte ptr [rax + 1], 42
+    lea rdi, [rax + 2]
+    lea rsi, [rip + yev_w34_tmpb]
+    mov rdx, [rsp + 56]
+    call yev_w12_memcpy
+    mov rax, [rsp + 56]
+    add rax, 2
+    mov [rsp + 72], rax
+    # wildcard NSEC present?
+    mov qword ptr [rsp], 0
+.Lw34_dn_wild_exact:
+    mov rax, [rsp]
+    cmp rax, [rip + yev_w34_rec_count]
+    jae .Lw34_dn_wild_cover_init
+    mov rdi, rax
+    call yev_w34_rec_ptr
+    mov r15, rax
+    cmp qword ptr [r15 + 16], 47
+    jne .Lw34_dn_wild_exact_next
+    cmp qword ptr [r15 + 80], 0
+    je .Lw34_dn_wild_exact_next
+    mov rax, [rsp + 72]
+    cmp [r15 + 8], rax
+    jne .Lw34_dn_wild_exact_next
+    mov rdi, [r15]
+    lea rsi, [rip + yev_w34_tmpd]
+    mov rdx, rax
+    call yev_w34_memeq
+    test rax, rax
+    jz .Lw34_dn_wild_exact_next
+    cmp r14, 0
+    jne .Lw34_dn_bogus
+    mov rdi, r15
+    call yev_w34_nsec_next
+    test rax, rax
+    jz .Lw34_dn_bogus
+    mov rdi, rcx
+    mov rsi, r8
+    mov rdx, r13
+    push rcx
+    push r8
+    call yev_w34_bitmap_has
+    pop r8
+    pop rcx
+    test rax, rax
+    jnz .Lw34_dn_bogus
+    mov rdi, rcx
+    mov rsi, r8
+    mov rdx, 5
+    call yev_w34_bitmap_has
+    test rax, rax
+    jnz .Lw34_dn_bogus
+    mov rax, 1
+    jmp .Lw34_dn_ret
+.Lw34_dn_wild_exact_next:
+    inc qword ptr [rsp]
+    jmp .Lw34_dn_wild_exact
+.Lw34_dn_wild_cover_init:
+    mov qword ptr [rsp], 0
+.Lw34_dn_wild_cover:
+    mov rax, [rsp]
+    cmp rax, [rip + yev_w34_rec_count]
+    jae .Lw34_dn_bogus
+    mov rdi, rax
+    call yev_w34_rec_ptr
+    mov r15, rax
+    cmp qword ptr [r15 + 16], 47
+    jne .Lw34_dn_wild_cover_next
+    cmp qword ptr [r15 + 80], 0
+    je .Lw34_dn_wild_cover_next
+    mov rdi, r15
+    call yev_w34_nsec_next
+    test rax, rax
+    jz .Lw34_dn_wild_cover_next
+    mov rdi, [r15]
+    mov rsi, [r15 + 8]
+    mov rcx, rdx
+    mov rdx, rax
+    lea r8, [rip + yev_w34_tmpd]
+    mov r9, [rsp + 72]
+    call yev_w34_nsec_covers
+    test rax, rax
+    jz .Lw34_dn_wild_cover_next
+    cmp r14, 3
+    je .Lw34_dn_proven
+    # DS query for nonexistent name: not a delegation
+    cmp r13, 43
+    je .Lw34_dn_proven
+    jmp .Lw34_dn_bogus
+.Lw34_dn_wild_cover_next:
+    inc qword ptr [rsp]
+    jmp .Lw34_dn_wild_cover
+.Lw34_dn_proven:
+    mov rax, 1
+    jmp .Lw34_dn_ret
+.Lw34_dn_bogus:
+    xor eax, eax
+.Lw34_dn_ret:
+    add rsp, 160
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# base32hex_decode: rdi = ptr, rsi = len, rdx = out
+# -> rax = decoded len or -1.
+yev_w34_b32_decode:
+    xor ecx, ecx
+    xor r8d, r8d
+    xor r9d, r9d
+    xor r10d, r10d
+.Lw34_b32_loop:
+    cmp rcx, rsi
+    jae .Lw34_b32_done
+    movzx eax, byte ptr [rdi + rcx]
+    cmp rax, 65
+    jb .Lw34_b32_digit
+    cmp rax, 90
+    ja .Lw34_b32_lower
+    add rax, 32
+    jmp .Lw34_b32_alpha
+.Lw34_b32_lower:
+    cmp rax, 97
+    jb .Lw34_b32_fail
+    cmp rax, 118
+    ja .Lw34_b32_fail
+.Lw34_b32_alpha:
+    sub rax, 87
+    jmp .Lw34_b32_have
+.Lw34_b32_digit:
+    cmp rax, 48
+    jb .Lw34_b32_fail
+    cmp rax, 57
+    ja .Lw34_b32_fail
+    sub rax, 48
+.Lw34_b32_have:
+    shl r8, 5
+    or r8, rax
+    add r9, 5
+    cmp r9, 8
+    jb .Lw34_b32_next
+    sub r9, 8
+    mov rax, r8
+    mov rcx, rcx
+    push rcx
+    mov rcx, r9
+    shr rax, cl
+    pop rcx
+    mov [rdx + r10], al
+    inc r10
+    mov rax, 1
+    push rcx
+    mov rcx, r9
+    shl rax, cl
+    pop rcx
+    dec rax
+    and r8, rax
+.Lw34_b32_next:
+    inc rcx
+    jmp .Lw34_b32_loop
+.Lw34_b32_done:
+    test r8, r8
+    jnz .Lw34_b32_fail
+    mov rax, r10
+    ret
+.Lw34_b32_fail:
+    mov rax, -1
+    ret
+
+# nsec3_params: rdi = record ptr -> rax = 1 ok / 0.
+# Sets salt/iter globals; rdx = next hash ptr, rcx = next
+# len, r8 = bitmap ptr, r9 = bitmap len, [rsp] caller
+# reads opt-out via yev_w34_nsec3_optout global.
+    .section .bss
+yev_w34_nsec3_optout: .zero 8
+yev_w34_nsec3_alg: .zero 8
+    .text
+yev_w34_nsec3_params:
+    mov rax, [rdi + 56]
+    mov rcx, [rdi + 64]
+    cmp rcx, 6
+    jb .Lw34_np_fail
+    movzx edx, byte ptr [rax]
+    mov [rip + yev_w34_nsec3_alg], rdx
+    movzx edx, byte ptr [rax + 1]
+    and rdx, 1
+    mov [rip + yev_w34_nsec3_optout], rdx
+    movzx edx, byte ptr [rax + 2]
+    shl rdx, 8
+    movzx r8d, byte ptr [rax + 3]
+    or rdx, r8
+    mov [rip + yev_w34_nsec3_iter], rdx
+    movzx edx, byte ptr [rax + 4]
+    mov [rip + yev_w34_nsec3_salt_len], rdx
+    lea r8, [rdx + 6]
+    cmp r8, rcx
+    ja .Lw34_np_fail
+    push rax
+    push rcx
+    push rdi
+    lea rdi, [rip + yev_w34_nsec3_salt]
+    lea rsi, [rax + 5]
+    mov rdx, [rip + yev_w34_nsec3_salt_len]
+    call yev_w12_memcpy
+    pop rdi
+    pop rcx
+    pop rax
+    mov rdx, [rip + yev_w34_nsec3_salt_len]
+    lea rdx, [rax + rdx + 5]
+    movzx ecx, byte ptr [rdx]
+    inc rdx
+    lea r8, [rdx + rcx]
+    mov r9, [rdi + 64]
+    add r9, rax
+    sub r9, r8
+    cmp r9, 0
+    jl .Lw34_np_fail
+    mov rax, 1
+    ret
+.Lw34_np_fail:
+    xor eax, eax
+    ret
+
+# nsec3_owner_hash: rdi = record ptr, rsi = out
+# -> rax = hash len or -1. Owner must be <hash>.<zone>.
+yev_w34_nsec3_owner_hash:
+    push rbx
+    push r12
+    mov rbx, rdi
+    mov r12, rsi
+    mov rdi, [rbx]
+    mov rsi, [rbx + 8]
+    call yev_w34_wire_labels
+    mov rcx, rax
+    lea rdi, [rip + yev_w34_zone]
+    mov rsi, [rip + yev_w34_zone_len]
+    push rcx
+    call yev_w34_wire_labels
+    pop rcx
+    inc rax
+    cmp rcx, rax
+    jne .Lw34_noh_fail
+    mov rax, [rbx]
+    movzx ecx, byte ptr [rax]
+    lea rdi, [rax + 1]
+    mov rsi, rcx
+    mov rdx, r12
+    call yev_w34_b32_decode
+    jmp .Lw34_noh_ret
+.Lw34_noh_fail:
+    mov rax, -1
+.Lw34_noh_ret:
+    pop r12
+    pop rbx
+    ret
+
+# nsec3_hash: rdi = name wire, rsi = len, rdx = out (20).
+# Uses salt/iter globals.
+yev_w34_nsec3_hash:
+    push rbx
+    push r12
+    push r13
+    sub rsp, 48
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    lea rdi, [rip + yev_w34_hash_input]
+    mov rsi, rbx
+    mov rdx, r12
+    call yev_w12_memcpy
+    lea rdi, [rip + yev_w34_hash_input]
+    add rdi, r12
+    lea rsi, [rip + yev_w34_nsec3_salt]
+    mov rdx, [rip + yev_w34_nsec3_salt_len]
+    call yev_w12_memcpy
+    mov rdi, 1
+    lea rsi, [rip + yev_w34_hash_input]
+    mov rdx, r12
+    add rdx, [rip + yev_w34_nsec3_salt_len]
+    mov rcx, r13
+    call yev_w34_hash
+    mov qword ptr [rsp], 0
+.Lw34_nh_loop:
+    mov rax, [rsp]
+    cmp rax, [rip + yev_w34_nsec3_iter]
+    jae .Lw34_nh_done
+    lea rdi, [rip + yev_w34_hash_input]
+    mov rsi, r13
+    mov rdx, 20
+    call yev_w12_memcpy
+    lea rdi, [rip + yev_w34_hash_input]
+    add rdi, 20
+    lea rsi, [rip + yev_w34_nsec3_salt]
+    mov rdx, [rip + yev_w34_nsec3_salt_len]
+    call yev_w12_memcpy
+    mov rdi, 1
+    lea rsi, [rip + yev_w34_hash_input]
+    mov rdx, 20
+    add rdx, [rip + yev_w34_nsec3_salt_len]
+    lea rcx, [rip + yev_w34_hash_c]
+    call yev_w34_hash
+    mov rdi, r13
+    lea rsi, [rip + yev_w34_hash_c]
+    mov rdx, 20
+    call yev_w12_memcpy
+    inc qword ptr [rsp]
+    jmp .Lw34_nh_loop
+.Lw34_nh_done:
+    add rsp, 48
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# hash_covers: rdi = owner hash, rsi = next hash,
+# rdx = hash, rcx = len -> rax = 1/0.
+yev_w34_hash_covers:
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp, 48
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+    mov rdi, r12
+    mov rsi, rbx
+    mov rdx, r14
+    mov rcx, r14
+    call yev_w34_bytes_cmp
+    mov [rsp], rax
+    mov rdi, r13
+    mov rsi, rbx
+    mov rdx, r14
+    mov rcx, r14
+    call yev_w34_bytes_cmp
+    mov [rsp + 8], rax
+    mov rdi, r13
+    mov rsi, r12
+    mov rdx, r14
+    mov rcx, r14
+    call yev_w34_bytes_cmp
+    mov [rsp + 16], rax
+    cmp qword ptr [rsp], 0
+    jg .Lw34_hc_normal
+    cmp qword ptr [rsp + 8], 0
+    jg .Lw34_hc_yes
+    cmp qword ptr [rsp + 16], 0
+    jl .Lw34_hc_yes
+    jmp .Lw34_hc_no
+.Lw34_hc_normal:
+    cmp qword ptr [rsp + 8], 0
+    jle .Lw34_hc_no
+    cmp qword ptr [rsp + 16], 0
+    jl .Lw34_hc_yes
+    jmp .Lw34_hc_no
+.Lw34_hc_yes:
+    mov rax, 1
+    jmp .Lw34_hc_ret
+.Lw34_hc_no:
+    xor eax, eax
+.Lw34_hc_ret:
+    add rsp, 48
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# denial_nsec3: same contract as denial_nsec.
+yev_w34_denial_nsec3:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 192
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+    mov rdi, 50
+    call yev_w34_mark_validated
+    test rax, rax
+    jz .Lw34_d3_bogus
+    # parameters from first validated record; consistency
+    mov qword ptr [rsp], 0
+    mov qword ptr [rsp + 8], -1
+.Lw34_d3_first:
+    mov rax, [rsp]
+    cmp rax, [rip + yev_w34_rec_count]
+    jae .Lw34_d3_first_done
+    mov rdi, rax
+    call yev_w34_rec_ptr
+    cmp qword ptr [rax + 16], 50
+    jne .Lw34_d3_first_next
+    cmp qword ptr [rax + 80], 0
+    je .Lw34_d3_first_next
+    mov [rsp + 8], rax
+    jmp .Lw34_d3_first_done
+.Lw34_d3_first_next:
+    inc qword ptr [rsp]
+    jmp .Lw34_d3_first
+.Lw34_d3_first_done:
+    cmp qword ptr [rsp + 8], -1
+    je .Lw34_d3_bogus
+    mov rdi, [rsp + 8]
+    call yev_w34_nsec3_params
+    test rax, rax
+    jz .Lw34_d3_bogus
+    cmp qword ptr [rip + yev_w34_nsec3_alg], 1
+    jne .Lw34_d3_bogus
+    cmp qword ptr [rip + yev_w34_nsec3_iter], 150
+    ja .Lw34_d3_insecure_iter
+    # save salt/iter, check consistency of all validated
+    lea rdi, [rip + yev_w34_salt_save]
+    lea rsi, [rip + yev_w34_nsec3_salt]
+    mov rdx, [rip + yev_w34_nsec3_salt_len]
+    call yev_w12_memcpy
+    mov rax, [rip + yev_w34_nsec3_salt_len]
+    mov [rsp + 16], rax
+    mov rax, [rip + yev_w34_nsec3_iter]
+    mov [rsp + 24], rax
+    mov qword ptr [rsp], 0
+.Lw34_d3_consist:
+    mov rax, [rsp]
+    cmp rax, [rip + yev_w34_rec_count]
+    jae .Lw34_d3_closest_init
+    mov rdi, rax
+    call yev_w34_rec_ptr
+    mov r15, rax
+    cmp qword ptr [r15 + 16], 50
+    jne .Lw34_d3_consist_next
+    cmp qword ptr [r15 + 80], 0
+    je .Lw34_d3_consist_next
+    mov rdi, r15
+    call yev_w34_nsec3_params
+    test rax, rax
+    jz .Lw34_d3_bogus
+    cmp qword ptr [rip + yev_w34_nsec3_alg], 1
+    jne .Lw34_d3_bogus
+    mov rax, [rsp + 24]
+    cmp [rip + yev_w34_nsec3_iter], rax
+    jne .Lw34_d3_bogus
+    mov rax, [rsp + 16]
+    cmp [rip + yev_w34_nsec3_salt_len], rax
+    jne .Lw34_d3_bogus
+    lea rdi, [rip + yev_w34_nsec3_salt]
+    lea rsi, [rip + yev_w34_salt_save]
+    mov rdx, rax
+    call yev_w34_memeq
+    test rax, rax
+    jz .Lw34_d3_bogus
+.Lw34_d3_consist_next:
+    inc qword ptr [rsp]
+    jmp .Lw34_d3_consist
+.Lw34_d3_closest_init:
+    # closest encloser: longest ancestor incl qname
+    mov rdi, rbx
+    mov rsi, r12
+    call yev_w34_wire_labels
+    mov [rsp + 32], rax
+    lea rdi, [rip + yev_w34_zone]
+    mov rsi, [rip + yev_w34_zone_len]
+    call yev_w34_wire_labels
+    mov [rsp + 40], rax
+    mov qword ptr [rsp + 48], -1
+.Lw34_d3_closest_loop:
+    mov rax, [rsp + 32]
+    cmp rax, [rsp + 40]
+    jb .Lw34_d3_closest_done
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, rax
+    lea rcx, [rip + yev_w34_tmpb]
+    call yev_w34_wire_suffix
+    cmp rax, -1
+    je .Lw34_d3_closest_dec
+    mov [rsp + 56], rax
+    lea rdi, [rip + yev_w34_tmpb]
+    mov rsi, rax
+    lea rdx, [rip + yev_w34_hash_a]
+    call yev_w34_nsec3_hash
+    mov qword ptr [rsp], 0
+.Lw34_d3_closest_scan:
+    mov rax, [rsp]
+    cmp rax, [rip + yev_w34_rec_count]
+    jae .Lw34_d3_closest_dec
+    mov rdi, rax
+    call yev_w34_rec_ptr
+    mov r15, rax
+    cmp qword ptr [r15 + 16], 50
+    jne .Lw34_d3_closest_scan_next
+    cmp qword ptr [r15 + 80], 0
+    je .Lw34_d3_closest_scan_next
+    mov rdi, r15
+    lea rsi, [rip + yev_w34_hash_b]
+    call yev_w34_nsec3_owner_hash
+    cmp rax, 20
+    jne .Lw34_d3_closest_scan_next
+    lea rdi, [rip + yev_w34_hash_a]
+    lea rsi, [rip + yev_w34_hash_b]
+    mov rdx, 20
+    call yev_w34_memeq
+    test rax, rax
+    jz .Lw34_d3_closest_scan_next
+    mov rax, [rsp]
+    mov [rsp + 48], rax
+    lea rdi, [rip + yev_w34_tmpc]
+    lea rsi, [rip + yev_w34_tmpb]
+    mov rdx, [rsp + 56]
+    call yev_w12_memcpy
+    mov rax, [rsp + 56]
+    mov [rsp + 64], rax
+    jmp .Lw34_d3_closest_done
+.Lw34_d3_closest_scan_next:
+    inc qword ptr [rsp]
+    jmp .Lw34_d3_closest_scan
+.Lw34_d3_closest_dec:
+    dec qword ptr [rsp + 32]
+    jmp .Lw34_d3_closest_loop
+.Lw34_d3_closest_done:
+    cmp qword ptr [rsp + 48], -1
+    je .Lw34_d3_bogus
+    mov rax, [rsp + 64]
+    cmp rax, r12
+    jne .Lw34_d3_next_closer
+    lea rdi, [rip + yev_w34_tmpc]
+    mov rsi, rbx
+    mov rdx, r12
+    call yev_w34_memeq
+    test rax, rax
+    jz .Lw34_d3_next_closer
+    # exact: bitmap checks
+    mov rdi, [rsp + 48]
+    call yev_w34_rec_ptr
+    mov rdi, rax
+    call yev_w34_nsec3_params
+    test rax, rax
+    jz .Lw34_d3_bogus
+    mov [rsp + 72], r8
+    mov [rsp + 80], r9
+    cmp r13, 43
+    jne .Lw34_d3_exact_nodata
+    mov rdi, [rsp + 72]
+    mov rsi, [rsp + 80]
+    mov rdx, 2
+    call yev_w34_bitmap_has
+    test rax, rax
+    jz .Lw34_d3_exact_nodata
+    mov rdi, [rsp + 72]
+    mov rsi, [rsp + 80]
+    mov rdx, 43
+    call yev_w34_bitmap_has
+    test rax, rax
+    jnz .Lw34_d3_bogus
+    mov rdi, [rsp + 72]
+    mov rsi, [rsp + 80]
+    mov rdx, 6
+    call yev_w34_bitmap_has
+    test rax, rax
+    jnz .Lw34_d3_bogus
+    mov rax, 2
+    jmp .Lw34_d3_ret
+.Lw34_d3_exact_nodata:
+    mov rdi, [rsp + 72]
+    mov rsi, [rsp + 80]
+    mov rdx, r13
+    call yev_w34_bitmap_has
+    test rax, rax
+    jnz .Lw34_d3_bogus
+    mov rdi, [rsp + 72]
+    mov rsi, [rsp + 80]
+    mov rdx, 5
+    call yev_w34_bitmap_has
+    test rax, rax
+    jnz .Lw34_d3_bogus
+    mov rax, 1
+    jmp .Lw34_d3_ret
+.Lw34_d3_next_closer:
+    lea rdi, [rip + yev_w34_tmpc]
+    mov rsi, [rsp + 64]
+    call yev_w34_wire_labels
+    inc rax
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, rax
+    lea rcx, [rip + yev_w34_tmpb]
+    call yev_w34_wire_suffix
+    cmp rax, -1
+    je .Lw34_d3_bogus
+    mov [rsp + 88], rax
+    lea rdi, [rip + yev_w34_tmpb]
+    mov rsi, rax
+    lea rdx, [rip + yev_w34_hash_a]
+    call yev_w34_nsec3_hash
+    mov qword ptr [rsp + 96], -1
+    mov qword ptr [rsp], 0
+.Lw34_d3_cover_scan:
+    mov rax, [rsp]
+    cmp rax, [rip + yev_w34_rec_count]
+    jae .Lw34_d3_cover_done
+    mov rdi, rax
+    call yev_w34_rec_ptr
+    mov r15, rax
+    cmp qword ptr [r15 + 16], 50
+    jne .Lw34_d3_cover_next
+    cmp qword ptr [r15 + 80], 0
+    je .Lw34_d3_cover_next
+    mov rdi, r15
+    call yev_w34_nsec3_params
+    test rax, rax
+    jz .Lw34_d3_cover_next
+    cmp rcx, 20
+    jne .Lw34_d3_cover_next
+    mov [rsp + 104], rdx
+    mov rax, [rip + yev_w34_nsec3_optout]
+    mov [rsp + 112], rax
+    mov rdi, r15
+    lea rsi, [rip + yev_w34_hash_b]
+    call yev_w34_nsec3_owner_hash
+    cmp rax, 20
+    jne .Lw34_d3_cover_next
+    lea rdi, [rip + yev_w34_hash_b]
+    mov rsi, [rsp + 104]
+    lea rdx, [rip + yev_w34_hash_a]
+    mov rcx, 20
+    call yev_w34_hash_covers
+    test rax, rax
+    jz .Lw34_d3_cover_next
+    mov rax, [rsp]
+    mov [rsp + 96], rax
+    mov rax, [rsp + 112]
+    mov [rsp + 120], rax
+.Lw34_d3_cover_next:
+    inc qword ptr [rsp]
+    jmp .Lw34_d3_cover_scan
+.Lw34_d3_cover_done:
+    cmp qword ptr [rsp + 96], -1
+    je .Lw34_d3_bogus
+    cmp r13, 43
+    jne .Lw34_d3_wildcard
+    cmp qword ptr [rsp + 120], 0
+    je .Lw34_d3_wildcard
+    cmp r14, 0
+    jne .Lw34_d3_wildcard
+    mov rax, [rsp + 88]
+    cmp rax, r12
+    jne .Lw34_d3_wildcard
+    lea rdi, [rip + yev_w34_tmpb]
+    mov rsi, rbx
+    mov rdx, r12
+    call yev_w34_memeq
+    test rax, rax
+    jz .Lw34_d3_wildcard
+    mov rax, 2
+    jmp .Lw34_d3_ret
+.Lw34_d3_wildcard:
+    lea rax, [rip + yev_w34_tmpd]
+    mov byte ptr [rax], 1
+    mov byte ptr [rax + 1], 42
+    lea rdi, [rax + 2]
+    lea rsi, [rip + yev_w34_tmpc]
+    mov rdx, [rsp + 64]
+    call yev_w12_memcpy
+    mov rax, [rsp + 64]
+    add rax, 2
+    mov [rsp + 128], rax
+    lea rdi, [rip + yev_w34_tmpd]
+    mov rsi, rax
+    lea rdx, [rip + yev_w34_hash_a]
+    call yev_w34_nsec3_hash
+    mov qword ptr [rsp], 0
+.Lw34_d3_wild_exact:
+    mov rax, [rsp]
+    cmp rax, [rip + yev_w34_rec_count]
+    jae .Lw34_d3_wild_cover_init
+    mov rdi, rax
+    call yev_w34_rec_ptr
+    mov r15, rax
+    cmp qword ptr [r15 + 16], 50
+    jne .Lw34_d3_wild_exact_next
+    cmp qword ptr [r15 + 80], 0
+    je .Lw34_d3_wild_exact_next
+    mov rdi, r15
+    lea rsi, [rip + yev_w34_hash_b]
+    call yev_w34_nsec3_owner_hash
+    cmp rax, 20
+    jne .Lw34_d3_wild_exact_next
+    lea rdi, [rip + yev_w34_hash_a]
+    lea rsi, [rip + yev_w34_hash_b]
+    mov rdx, 20
+    call yev_w34_memeq
+    test rax, rax
+    jz .Lw34_d3_wild_exact_next
+    cmp r14, 0
+    jne .Lw34_d3_bogus
+    mov rdi, r15
+    call yev_w34_nsec3_params
+    test rax, rax
+    jz .Lw34_d3_bogus
+    mov rdi, r8
+    mov rsi, r9
+    mov rdx, r13
+    push r8
+    push r9
+    call yev_w34_bitmap_has
+    pop r9
+    pop r8
+    test rax, rax
+    jnz .Lw34_d3_bogus
+    mov rdi, r8
+    mov rsi, r9
+    mov rdx, 5
+    call yev_w34_bitmap_has
+    test rax, rax
+    jnz .Lw34_d3_bogus
+    mov rax, 1
+    jmp .Lw34_d3_ret
+.Lw34_d3_wild_exact_next:
+    inc qword ptr [rsp]
+    jmp .Lw34_d3_wild_exact
+.Lw34_d3_wild_cover_init:
+    mov qword ptr [rsp], 0
+.Lw34_d3_wild_cover:
+    mov rax, [rsp]
+    cmp rax, [rip + yev_w34_rec_count]
+    jae .Lw34_d3_bogus
+    mov rdi, rax
+    call yev_w34_rec_ptr
+    mov r15, rax
+    cmp qword ptr [r15 + 16], 50
+    jne .Lw34_d3_wild_cover_next
+    cmp qword ptr [r15 + 80], 0
+    je .Lw34_d3_wild_cover_next
+    mov rdi, r15
+    call yev_w34_nsec3_params
+    test rax, rax
+    jz .Lw34_d3_wild_cover_next
+    cmp rcx, 20
+    jne .Lw34_d3_wild_cover_next
+    mov [rsp + 104], rdx
+    mov rdi, r15
+    lea rsi, [rip + yev_w34_hash_b]
+    call yev_w34_nsec3_owner_hash
+    cmp rax, 20
+    jne .Lw34_d3_wild_cover_next
+    lea rdi, [rip + yev_w34_hash_b]
+    mov rsi, [rsp + 104]
+    lea rdx, [rip + yev_w34_hash_a]
+    mov rcx, 20
+    call yev_w34_hash_covers
+    test rax, rax
+    jz .Lw34_d3_wild_cover_next
+    cmp r14, 3
+    je .Lw34_d3_proven
+    cmp r13, 43
+    je .Lw34_d3_proven
+    jmp .Lw34_d3_bogus
+.Lw34_d3_wild_cover_next:
+    inc qword ptr [rsp]
+    jmp .Lw34_d3_wild_cover
+.Lw34_d3_proven:
+    mov rax, 1
+    jmp .Lw34_d3_ret
+.Lw34_d3_insecure_iter:
+    cmp r13, 43
+    je .Lw34_d3_insecure_ret
+    xor eax, eax
+    jmp .Lw34_d3_ret
+.Lw34_d3_insecure_ret:
+    mov rax, 2
+    jmp .Lw34_d3_ret
+.Lw34_d3_bogus:
+    xor eax, eax
+.Lw34_d3_ret:
+    add rsp, 192
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# denial: dispatch NSEC3 when present without NSEC.
+yev_w34_denial:
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp, 48
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+    mov qword ptr [rsp], 0
+    mov qword ptr [rsp + 8], 0
+    mov qword ptr [rsp + 16], 0
+.Lw34_den_scan:
+    mov rax, [rsp]
+    cmp rax, [rip + yev_w34_rec_count]
+    jae .Lw34_den_dispatch
+    mov rdi, rax
+    call yev_w34_rec_ptr
+    cmp qword ptr [rax + 16], 47
+    je .Lw34_den_nsec
+    cmp qword ptr [rax + 16], 50
+    je .Lw34_den_nsec3
+    jmp .Lw34_den_next
+.Lw34_den_nsec:
+    mov qword ptr [rsp + 8], 1
+    jmp .Lw34_den_next
+.Lw34_den_nsec3:
+    mov qword ptr [rsp + 16], 1
+.Lw34_den_next:
+    inc qword ptr [rsp]
+    jmp .Lw34_den_scan
+.Lw34_den_dispatch:
+    cmp qword ptr [rsp + 16], 0
+    je .Lw34_den_use_nsec
+    cmp qword ptr [rsp + 8], 0
+    jne .Lw34_den_use_nsec
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    mov rcx, r14
+    call yev_w34_denial_nsec3
+    jmp .Lw34_den_ret
+.Lw34_den_use_nsec:
+    cmp qword ptr [rsp + 8], 0
+    je .Lw34_den_bogus
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    mov rcx, r14
+    call yev_w34_denial_nsec
+    jmp .Lw34_den_ret
+.Lw34_den_bogus:
+    xor eax, eax
+.Lw34_den_ret:
+    add rsp, 48
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# wildcard_proof: rdi = qname, rsi = len,
+# rdx = wildcard owner, rcx = len -> rax = 1/0.
+# Exact name must not exist; closest encloser is the
+# wildcard's parent. Reuses denial machinery by asking
+# for NXDOMAIN proof shape with qtype 0: NSEC covering +
+# wildcard NSEC present would be bogus there, so this is
+# a dedicated check.
+yev_w34_wildcard_proof:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 160
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+    # parent of wildcard into tmpb
+    mov rdi, r13
+    mov rsi, r14
+    call yev_w34_wire_labels
+    dec rax
+    mov rdi, r13
+    mov rsi, r14
+    mov rdx, rax
+    lea rcx, [rip + yev_w34_tmpb]
+    call yev_w34_wire_suffix
+    cmp rax, -1
+    je .Lw34_wp_no
+    mov [rsp], rax
+    # qname must be subdomain of parent, not equal
+    mov rdi, rbx
+    mov rsi, r12
+    lea rdx, [rip + yev_w34_tmpb]
+    mov rcx, rax
+    call yev_w34_wire_is_subdomain
+    test rax, rax
+    jz .Lw34_wp_no
+    cmp r12, [rsp]
+    je .Lw34_wp_no
+    # dispatch on proof type present
+    mov qword ptr [rsp + 8], 0
+    mov qword ptr [rsp + 16], 0
+    mov qword ptr [rsp + 24], 0
+.Lw34_wp_scan:
+    mov rax, [rsp + 24]
+    cmp rax, [rip + yev_w34_rec_count]
+    jae .Lw34_wp_dispatch
+    mov rdi, rax
+    call yev_w34_rec_ptr
+    cmp qword ptr [rax + 16], 47
+    je .Lw34_wp_has_nsec
+    cmp qword ptr [rax + 16], 50
+    je .Lw34_wp_has_nsec3
+    jmp .Lw34_wp_scan_next
+.Lw34_wp_has_nsec:
+    mov qword ptr [rsp + 8], 1
+    jmp .Lw34_wp_scan_next
+.Lw34_wp_has_nsec3:
+    mov qword ptr [rsp + 16], 1
+.Lw34_wp_scan_next:
+    inc qword ptr [rsp + 24]
+    jmp .Lw34_wp_scan
+.Lw34_wp_dispatch:
+    cmp qword ptr [rsp + 16], 0
+    je .Lw34_wp_nsec
+    cmp qword ptr [rsp + 8], 0
+    jne .Lw34_wp_nsec
+    jmp .Lw34_wp_nsec3
+.Lw34_wp_nsec:
+    cmp qword ptr [rsp + 8], 0
+    je .Lw34_wp_no
+    mov rdi, 47
+    call yev_w34_mark_validated
+    mov qword ptr [rsp + 24], 0
+    mov qword ptr [rsp + 32], 0
+.Lw34_wp_nsec_loop:
+    mov rax, [rsp + 24]
+    cmp rax, [rip + yev_w34_rec_count]
+    jae .Lw34_wp_nsec_done
+    mov rdi, rax
+    call yev_w34_rec_ptr
+    mov r15, rax
+    cmp qword ptr [r15 + 16], 47
+    jne .Lw34_wp_nsec_next
+    cmp qword ptr [r15 + 80], 0
+    je .Lw34_wp_nsec_next
+    cmp [r15 + 8], r12
+    jne .Lw34_wp_nsec_cover
+    mov rdi, [r15]
+    mov rsi, rbx
+    mov rdx, r12
+    call yev_w34_memeq
+    test rax, rax
+    jnz .Lw34_wp_no
+.Lw34_wp_nsec_cover:
+    mov rdi, r15
+    call yev_w34_nsec_next
+    test rax, rax
+    jz .Lw34_wp_nsec_next
+    mov rdi, [r15]
+    mov rsi, [r15 + 8]
+    mov rcx, rdx
+    mov rdx, rax
+    mov r8, rbx
+    mov r9, r12
+    call yev_w34_nsec_covers
+    test rax, rax
+    jz .Lw34_wp_nsec_next
+    mov qword ptr [rsp + 32], 1
+.Lw34_wp_nsec_next:
+    inc qword ptr [rsp + 24]
+    jmp .Lw34_wp_nsec_loop
+.Lw34_wp_nsec_done:
+    mov rax, [rsp + 32]
+    jmp .Lw34_wp_ret
+.Lw34_wp_nsec3:
+    mov rdi, 50
+    call yev_w34_mark_validated
+    test rax, rax
+    jz .Lw34_wp_no
+    # params from first validated
+    mov qword ptr [rsp + 24], 0
+.Lw34_wp_p_loop:
+    mov rax, [rsp + 24]
+    cmp rax, [rip + yev_w34_rec_count]
+    jae .Lw34_wp_no
+    mov rdi, rax
+    call yev_w34_rec_ptr
+    cmp qword ptr [rax + 16], 50
+    jne .Lw34_wp_p_next
+    cmp qword ptr [rax + 80], 0
+    je .Lw34_wp_p_next
+    mov rdi, rax
+    call yev_w34_nsec3_params
+    test rax, rax
+    jz .Lw34_wp_no
+    jmp .Lw34_wp_p_done
+.Lw34_wp_p_next:
+    inc qword ptr [rsp + 24]
+    jmp .Lw34_wp_p_loop
+.Lw34_wp_p_done:
+    cmp qword ptr [rip + yev_w34_nsec3_alg], 1
+    jne .Lw34_wp_no
+    cmp qword ptr [rip + yev_w34_nsec3_iter], 150
+    ja .Lw34_wp_no
+    # closest encloser (tmpb) hash must match an owner
+    lea rdi, [rip + yev_w34_tmpb]
+    mov rsi, [rsp]
+    lea rdx, [rip + yev_w34_hash_a]
+    call yev_w34_nsec3_hash
+    mov qword ptr [rsp + 32], 0
+    mov qword ptr [rsp + 24], 0
+.Lw34_wp_ce_loop:
+    mov rax, [rsp + 24]
+    cmp rax, [rip + yev_w34_rec_count]
+    jae .Lw34_wp_ce_done
+    mov rdi, rax
+    call yev_w34_rec_ptr
+    mov r15, rax
+    cmp qword ptr [r15 + 16], 50
+    jne .Lw34_wp_ce_next
+    cmp qword ptr [r15 + 80], 0
+    je .Lw34_wp_ce_next
+    mov rdi, r15
+    lea rsi, [rip + yev_w34_hash_b]
+    call yev_w34_nsec3_owner_hash
+    cmp rax, 20
+    jne .Lw34_wp_ce_next
+    lea rdi, [rip + yev_w34_hash_a]
+    lea rsi, [rip + yev_w34_hash_b]
+    mov rdx, 20
+    call yev_w34_memeq
+    test rax, rax
+    jz .Lw34_wp_ce_next
+    mov qword ptr [rsp + 32], 1
+.Lw34_wp_ce_next:
+    inc qword ptr [rsp + 24]
+    jmp .Lw34_wp_ce_loop
+.Lw34_wp_ce_done:
+    cmp qword ptr [rsp + 32], 0
+    je .Lw34_wp_no
+    # next closer covered
+    lea rdi, [rip + yev_w34_tmpb]
+    mov rsi, [rsp]
+    call yev_w34_wire_labels
+    inc rax
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, rax
+    lea rcx, [rip + yev_w34_tmpc]
+    call yev_w34_wire_suffix
+    cmp rax, -1
+    je .Lw34_wp_no
+    lea rdi, [rip + yev_w34_tmpc]
+    mov rsi, rax
+    lea rdx, [rip + yev_w34_hash_a]
+    call yev_w34_nsec3_hash
+    mov qword ptr [rsp + 24], 0
+.Lw34_wp_cov_loop:
+    mov rax, [rsp + 24]
+    cmp rax, [rip + yev_w34_rec_count]
+    jae .Lw34_wp_no
+    mov rdi, rax
+    call yev_w34_rec_ptr
+    mov r15, rax
+    cmp qword ptr [r15 + 16], 50
+    jne .Lw34_wp_cov_next
+    cmp qword ptr [r15 + 80], 0
+    je .Lw34_wp_cov_next
+    mov rdi, r15
+    call yev_w34_nsec3_params
+    test rax, rax
+    jz .Lw34_wp_cov_next
+    cmp rcx, 20
+    jne .Lw34_wp_cov_next
+    mov [rsp + 40], rdx
+    mov rdi, r15
+    lea rsi, [rip + yev_w34_hash_b]
+    call yev_w34_nsec3_owner_hash
+    cmp rax, 20
+    jne .Lw34_wp_cov_next
+    lea rdi, [rip + yev_w34_hash_b]
+    mov rsi, [rsp + 40]
+    lea rdx, [rip + yev_w34_hash_a]
+    mov rcx, 20
+    call yev_w34_hash_covers
+    test rax, rax
+    jnz .Lw34_wp_yes
+.Lw34_wp_cov_next:
+    inc qword ptr [rsp + 24]
+    jmp .Lw34_wp_cov_loop
+.Lw34_wp_yes:
+    mov rax, 1
+    jmp .Lw34_wp_ret
+.Lw34_wp_no:
+    xor eax, eax
+.Lw34_wp_ret:
+    add rsp, 160
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# add_addresses: rdi = owner, rsi = len, rdx = qtype.
+# Add A/AAAA records from current message to list globals.
+# -> rax = addresses added.
+yev_w34_add_addresses:
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp, 96
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov qword ptr [rsp + 64], 0
+    mov qword ptr [rsp + 72], 0
+.Lw34_aa_loop:
+    mov rax, [rsp + 72]
+    cmp rax, [rip + yev_w34_rec_count]
+    jae .Lw34_aa_done
+    mov rdi, rax
+    call yev_w34_rec_ptr
+    mov r14, rax
+    cmp [r14 + 16], r13
+    jne .Lw34_aa_next
+    cmp [r14 + 8], r12
+    jne .Lw34_aa_next
+    mov rdi, [r14]
+    mov rsi, rbx
+    mov rdx, r12
+    call yev_w34_memeq
+    test rax, rax
+    jz .Lw34_aa_next
+    lea rdi, [rsp]
+    mov rsi, 32
+    call yev_w12_memzero
+    cmp r13, 1
+    je .Lw34_aa_a
+    cmp r13, 28
+    je .Lw34_aa_aaaa
+    jmp .Lw34_aa_next
+.Lw34_aa_a:
+    cmp qword ptr [r14 + 64], 4
+    jne .Lw34_aa_next
+    mov qword ptr [rsp], 2
+    lea rdi, [rsp + 8]
+    mov rsi, [r14 + 56]
+    mov rdx, 4
+    call yev_w12_memcpy
+    jmp .Lw34_aa_add
+.Lw34_aa_aaaa:
+    cmp qword ptr [r14 + 64], 16
+    jne .Lw34_aa_next
+    mov qword ptr [rsp], 10
+    lea rdi, [rsp + 8]
+    mov rsi, [r14 + 56]
+    mov rdx, 16
+    call yev_w12_memcpy
+.Lw34_aa_add:
+    mov rdi, [rip + yev_w34_list_ptr]
+    mov rsi, [rip + yev_w34_addr_count]
+    lea rdx, [rsp]
+    mov rcx, [rip + yev_w34_want]
+    call yev_w12_add_entry
+    cmp rax, [rip + yev_w34_addr_count]
+    je .Lw34_aa_next
+    mov [rip + yev_w34_addr_count], rax
+    inc qword ptr [rsp + 64]
+.Lw34_aa_next:
+    inc qword ptr [rsp + 72]
+    jmp .Lw34_aa_loop
+.Lw34_aa_done:
+    mov rax, [rsp + 64]
+    add rsp, 96
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# has_rrset: rdi = owner, rsi = len, rdx = type -> 1/0.
+yev_w34_has_rrset:
+    call yev_w34_find_rrset
+    test rax, rax
+    jz .Lw34_hr_no
+    mov rax, 1
+    ret
+.Lw34_hr_no:
+    xor eax, eax
+    ret
+
+# insecure_final: cur globals + rdi = qtype.
+# -> 1 addresses, 2 CNAME target set, 3 nodata/nxdomain,
+# 0 failure. No validation (proven insecure / off mode).
+yev_w34_insecure_final:
+    push rbx
+    push r12
+    sub rsp, 64
+    mov rbx, rdi
+    lea rdi, [rip + yev_w34_cur_w]
+    mov rsi, [rip + yev_w34_cur_len]
+    mov rdx, rbx
+    call yev_w34_query
+    test rax, rax
+    jz .Lw34_if_fail
+    cmp qword ptr [rip + yev_w34_msg_rcode], 3
+    je .Lw34_if_nodata
+    lea rdi, [rip + yev_w34_cur_w]
+    mov rsi, [rip + yev_w34_cur_len]
+    mov rdx, rbx
+    call yev_w34_has_rrset
+    test rax, rax
+    jz .Lw34_if_cname
+    lea rdi, [rip + yev_w34_cur_w]
+    mov rsi, [rip + yev_w34_cur_len]
+    mov rdx, rbx
+    call yev_w34_add_addresses
+    test rax, rax
+    jz .Lw34_if_nodata
+    mov rax, 1
+    jmp .Lw34_if_ret
+.Lw34_if_cname:
+    lea rdi, [rip + yev_w34_cur_w]
+    mov rsi, [rip + yev_w34_cur_len]
+    mov rdx, 5
+    call yev_w34_find_rrset
+    test rax, rax
+    jz .Lw34_if_nodata
+    lea rax, [rip + yev_w34_sort_idx]
+    mov rdi, [rax]
+    call yev_w34_rec_ptr
+    mov rcx, [rax + 64]
+    cmp rcx, 255
+    ja .Lw34_if_fail
+    mov [rip + yev_w34_target_len], rcx
+    lea rdi, [rip + yev_w34_target_w]
+    mov rsi, [rax + 56]
+    mov rdx, rcx
+    call yev_w12_memcpy
+    mov rax, 2
+    jmp .Lw34_if_ret
+.Lw34_if_nodata:
+    mov rax, 3
+    jmp .Lw34_if_ret
+.Lw34_if_fail:
+    xor eax, eax
+.Lw34_if_ret:
+    add rsp, 64
+    pop r12
+    pop rbx
+    ret
+
+# chain_query: cur globals + rdi = qtype.
+# Walk chain of trust from anchor to cur, then final
+# query. -> 1 secure addresses, 2 CNAME target set
+# (secure), 3 secure nodata/nxdomain, 4 insecure
+# addresses, 5 insecure CNAME, 6 insecure nodata,
+# 0 bogus/failure (fail closed).
+yev_w34_chain_query:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 128
+    mov rbx, rdi
+    # cur must be under anchor zone
+    lea rdi, [rip + yev_w34_cur_w]
+    mov rsi, [rip + yev_w34_cur_len]
+    lea rdx, [rip + yev_w34_anchor_zone]
+    mov rcx, [rip + yev_w34_anchor_zone_len]
+    call yev_w34_wire_is_subdomain
+    test rax, rax
+    jz .Lw34_cq_bogus
+    lea rdi, [rip + yev_w34_zone]
+    lea rsi, [rip + yev_w34_anchor_zone]
+    mov rdx, [rip + yev_w34_anchor_zone_len]
+    call yev_w12_memcpy
+    mov rax, [rip + yev_w34_anchor_zone_len]
+    mov [rip + yev_w34_zone_len], rax
+    call yev_w34_load_anchor_ds
+    test rax, rax
+    jz .Lw34_cq_bogus
+    call yev_w34_fetch_keys
+    test rax, rax
+    jz .Lw34_cq_bogus
+.Lw34_cq_descend:
+    lea rdi, [rip + yev_w34_zone]
+    mov rsi, [rip + yev_w34_zone_len]
+    call yev_w34_wire_labels
+    mov [rsp], rax
+    lea rdi, [rip + yev_w34_cur_w]
+    mov rsi, [rip + yev_w34_cur_len]
+    call yev_w34_wire_labels
+    cmp rax, [rsp]
+    jbe .Lw34_cq_final
+    mov rax, [rsp]
+    inc rax
+    lea rdi, [rip + yev_w34_cur_w]
+    mov rsi, [rip + yev_w34_cur_len]
+    mov rdx, rax
+    lea rcx, [rip + yev_w34_tmpa]
+    call yev_w34_wire_suffix
+    cmp rax, -1
+    je .Lw34_cq_bogus
+    mov [rsp + 8], rax
+    # query DS at child (tmpa)
+    lea rdi, [rip + yev_w34_tmpa]
+    mov rsi, rax
+    mov rdx, 43
+    call yev_w34_query
+    test rax, rax
+    jz .Lw34_cq_bogus
+    # CNAME at child: not a delegation; final in parent
+    lea rdi, [rip + yev_w34_tmpa]
+    mov rsi, [rsp + 8]
+    mov rdx, 5
+    call yev_w34_has_rrset
+    test rax, rax
+    jnz .Lw34_cq_final
+    lea rdi, [rip + yev_w34_tmpa]
+    mov rsi, [rsp + 8]
+    mov rdx, 43
+    call yev_w34_has_rrset
+    test rax, rax
+    jz .Lw34_cq_no_ds
+    cmp qword ptr [rip + yev_w34_msg_rcode], 0
+    jne .Lw34_cq_bogus
+    lea rdi, [rip + yev_w34_tmpa]
+    mov rsi, [rsp + 8]
+    mov rdx, 43
+    call yev_w34_validate_rrset
+    cmp rax, 1
+    jne .Lw34_cq_bogus
+    lea rdi, [rip + yev_w34_tmpa]
+    mov rsi, [rsp + 8]
+    call yev_w34_collect_ds
+    test rax, rax
+    jz .Lw34_cq_bogus
+    lea rdi, [rip + yev_w34_zone]
+    lea rsi, [rip + yev_w34_tmpa]
+    mov rdx, [rsp + 8]
+    call yev_w12_memcpy
+    mov rax, [rsp + 8]
+    mov [rip + yev_w34_zone_len], rax
+    call yev_w34_fetch_keys
+    test rax, rax
+    jz .Lw34_cq_bogus
+    jmp .Lw34_cq_descend
+.Lw34_cq_no_ds:
+    lea rdi, [rip + yev_w34_tmpa]
+    mov rsi, [rsp + 8]
+    mov rdx, 43
+    mov rcx, [rip + yev_w34_msg_rcode]
+    call yev_w34_denial
+    cmp rax, 2
+    je .Lw34_cq_insecure
+    cmp rax, 1
+    je .Lw34_cq_final
+    jmp .Lw34_cq_bogus
+.Lw34_cq_insecure:
+    mov rdi, rbx
+    call yev_w34_insecure_final
+    cmp rax, 1
+    je .Lw34_cq_insecure_addr
+    cmp rax, 2
+    je .Lw34_cq_insecure_cname
+    cmp rax, 3
+    je .Lw34_cq_insecure_nodata
+    jmp .Lw34_cq_bogus
+.Lw34_cq_insecure_addr:
+    mov rax, 4
+    jmp .Lw34_cq_ret
+.Lw34_cq_insecure_cname:
+    mov rax, 5
+    jmp .Lw34_cq_ret
+.Lw34_cq_insecure_nodata:
+    mov rax, 6
+    jmp .Lw34_cq_ret
+.Lw34_cq_final:
+    lea rdi, [rip + yev_w34_cur_w]
+    mov rsi, [rip + yev_w34_cur_len]
+    mov rdx, rbx
+    call yev_w34_query
+    test rax, rax
+    jz .Lw34_cq_bogus
+    cmp qword ptr [rip + yev_w34_msg_rcode], 3
+    je .Lw34_cq_nxdomain
+    # answer RRset?
+    lea rdi, [rip + yev_w34_cur_w]
+    mov rsi, [rip + yev_w34_cur_len]
+    mov rdx, rbx
+    call yev_w34_has_rrset
+    test rax, rax
+    jnz .Lw34_cq_answer
+    # CNAME?
+    lea rdi, [rip + yev_w34_cur_w]
+    mov rsi, [rip + yev_w34_cur_len]
+    mov rdx, 5
+    call yev_w34_has_rrset
+    test rax, rax
+    jnz .Lw34_cq_cname
+    # DNAME at ancestor?
+    jmp .Lw34_cq_dname_init
+.Lw34_cq_answer:
+    lea rdi, [rip + yev_w34_cur_w]
+    mov rsi, [rip + yev_w34_cur_len]
+    mov rdx, rbx
+    call yev_w34_validate_rrset
+    cmp rax, 1
+    jne .Lw34_cq_bogus
+    cmp qword ptr [rip + yev_w34_rrset_wild], 0
+    je .Lw34_cq_add
+    # save wild owner (denial marking may reuse tmp bufs)
+    lea rdi, [rip + yev_w34_tmpd]
+    lea rsi, [rip + yev_w34_wild_owner]
+    mov rdx, [rip + yev_w34_wild_owner_len]
+    call yev_w12_memcpy
+    mov rax, [rip + yev_w34_wild_owner_len]
+    mov [rsp + 16], rax
+    lea rdi, [rip + yev_w34_cur_w]
+    mov rsi, [rip + yev_w34_cur_len]
+    lea rdx, [rip + yev_w34_tmpd]
+    mov rcx, rax
+    call yev_w34_wildcard_proof
+    test rax, rax
+    jz .Lw34_cq_bogus
+.Lw34_cq_add:
+    lea rdi, [rip + yev_w34_cur_w]
+    mov rsi, [rip + yev_w34_cur_len]
+    mov rdx, rbx
+    call yev_w34_add_addresses
+    test rax, rax
+    jz .Lw34_cq_bogus
+    mov rax, 1
+    jmp .Lw34_cq_ret
+.Lw34_cq_cname:
+    lea rdi, [rip + yev_w34_cur_w]
+    mov rsi, [rip + yev_w34_cur_len]
+    mov rdx, 5
+    call yev_w34_validate_rrset
+    cmp rax, 1
+    jne .Lw34_cq_bogus
+    cmp qword ptr [rip + yev_w34_rrset_wild], 0
+    je .Lw34_cq_cname_target
+    lea rdi, [rip + yev_w34_tmpd]
+    lea rsi, [rip + yev_w34_wild_owner]
+    mov rdx, [rip + yev_w34_wild_owner_len]
+    call yev_w12_memcpy
+    mov rax, [rip + yev_w34_wild_owner_len]
+    mov [rsp + 16], rax
+    lea rdi, [rip + yev_w34_cur_w]
+    mov rsi, [rip + yev_w34_cur_len]
+    lea rdx, [rip + yev_w34_tmpd]
+    mov rcx, rax
+    call yev_w34_wildcard_proof
+    test rax, rax
+    jz .Lw34_cq_bogus
+.Lw34_cq_cname_target:
+    lea rdi, [rip + yev_w34_cur_w]
+    mov rsi, [rip + yev_w34_cur_len]
+    mov rdx, 5
+    call yev_w34_find_rrset
+    test rax, rax
+    jz .Lw34_cq_bogus
+    lea rax, [rip + yev_w34_sort_idx]
+    mov rdi, [rax]
+    call yev_w34_rec_ptr
+    mov rcx, [rax + 64]
+    cmp rcx, 255
+    ja .Lw34_cq_bogus
+    mov [rip + yev_w34_target_len], rcx
+    lea rdi, [rip + yev_w34_target_w]
+    mov rsi, [rax + 56]
+    mov rdx, rcx
+    call yev_w12_memcpy
+    mov rax, 2
+    jmp .Lw34_cq_ret
+.Lw34_cq_dname_init:
+    # ancestors of cur strictly below/at zone, above cur
+    lea rdi, [rip + yev_w34_cur_w]
+    mov rsi, [rip + yev_w34_cur_len]
+    call yev_w34_wire_labels
+    mov [rsp + 24], rax
+    lea rdi, [rip + yev_w34_zone]
+    mov rsi, [rip + yev_w34_zone_len]
+    call yev_w34_wire_labels
+    mov [rsp + 32], rax
+.Lw34_cq_dname_loop:
+    mov rax, [rsp + 24]
+    dec rax
+    cmp rax, [rsp + 32]
+    jb .Lw34_cq_nodata
+    mov [rsp + 24], rax
+    lea rdi, [rip + yev_w34_cur_w]
+    mov rsi, [rip + yev_w34_cur_len]
+    mov rdx, rax
+    lea rcx, [rip + yev_w34_tmpa]
+    call yev_w34_wire_suffix
+    cmp rax, -1
+    je .Lw34_cq_dname_loop
+    mov [rsp + 40], rax
+    lea rdi, [rip + yev_w34_tmpa]
+    mov rsi, rax
+    mov rdx, 39
+    call yev_w34_has_rrset
+    test rax, rax
+    jz .Lw34_cq_dname_loop
+    lea rdi, [rip + yev_w34_tmpa]
+    mov rsi, [rsp + 40]
+    mov rdx, 39
+    call yev_w34_validate_rrset
+    cmp rax, 1
+    jne .Lw34_cq_bogus
+    lea rdi, [rip + yev_w34_tmpa]
+    mov rsi, [rsp + 40]
+    mov rdx, 39
+    call yev_w34_find_rrset
+    test rax, rax
+    jz .Lw34_cq_bogus
+    lea rax, [rip + yev_w34_sort_idx]
+    mov rdi, [rax]
+    call yev_w34_rec_ptr
+    mov rcx, [rax + 64]
+    mov [rsp + 48], rcx
+    lea rdi, [rip + yev_w34_tmpc]
+    mov rsi, [rax + 56]
+    mov rdx, rcx
+    call yev_w12_memcpy
+    # target = cur prefix labels + dname target
+    mov rax, [rip + yev_w34_cur_len]
+    sub rax, [rsp + 40]
+    mov [rsp + 56], rax
+    add rax, [rsp + 48]
+    cmp rax, 255
+    ja .Lw34_cq_bogus
+    mov [rip + yev_w34_target_len], rax
+    lea rdi, [rip + yev_w34_target_w]
+    lea rsi, [rip + yev_w34_cur_w]
+    mov rdx, [rsp + 56]
+    call yev_w12_memcpy
+    lea rdi, [rip + yev_w34_target_w]
+    add rdi, [rsp + 56]
+    lea rsi, [rip + yev_w34_tmpc]
+    mov rdx, [rsp + 48]
+    call yev_w12_memcpy
+    mov rax, 2
+    jmp .Lw34_cq_ret
+.Lw34_cq_nodata:
+    lea rdi, [rip + yev_w34_cur_w]
+    mov rsi, [rip + yev_w34_cur_len]
+    mov rdx, rbx
+    xor ecx, ecx
+    call yev_w34_denial
+    cmp rax, 1
+    je .Lw34_cq_secure_nodata
+    jmp .Lw34_cq_bogus
+.Lw34_cq_nxdomain:
+    lea rdi, [rip + yev_w34_cur_w]
+    mov rsi, [rip + yev_w34_cur_len]
+    mov rdx, rbx
+    mov rcx, 3
+    call yev_w34_denial
+    cmp rax, 1
+    je .Lw34_cq_secure_nodata
+    jmp .Lw34_cq_bogus
+.Lw34_cq_secure_nodata:
+    mov rax, 3
+    jmp .Lw34_cq_ret
+.Lw34_cq_bogus:
+    xor eax, eax
+.Lw34_cq_ret:
+    add rsp, 128
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# resolve_qtype: rdi = qtype. qname globals set.
+# -> 1 addresses, 3 nodata, 0 bogus. Sets status.
+yev_w34_resolve_qtype:
+    push rbx
+    push r12
+    sub rsp, 64
+    mov rbx, rdi
+    lea rdi, [rip + yev_w34_cur_w]
+    lea rsi, [rip + yev_w34_qname_w]
+    mov rdx, [rip + yev_w34_qname_len]
+    call yev_w12_memcpy
+    mov rax, [rip + yev_w34_qname_len]
+    mov [rip + yev_w34_cur_len], rax
+    mov qword ptr [rsp], 0
+    mov qword ptr [rsp + 8], 1
+.Lw34_rq_loop:
+    cmp qword ptr [rsp], 8
+    jae .Lw34_rq_bogus
+    inc qword ptr [rsp]
+    cmp qword ptr [rip + yev_w34_dnssec_off], 0
+    jne .Lw34_rq_plain
+    mov rdi, rbx
+    call yev_w34_chain_query
+    jmp .Lw34_rq_dispatch
+.Lw34_rq_plain:
+    mov rdi, rbx
+    call yev_w34_insecure_final
+    cmp rax, 1
+    je .Lw34_rq_plain_addr
+    cmp rax, 2
+    je .Lw34_rq_plain_cname
+    cmp rax, 3
+    je .Lw34_rq_plain_nodata
+    jmp .Lw34_rq_bogus
+.Lw34_rq_plain_addr:
+    mov rax, 4
+    jmp .Lw34_rq_dispatch
+.Lw34_rq_plain_cname:
+    mov rax, 5
+    jmp .Lw34_rq_dispatch
+.Lw34_rq_plain_nodata:
+    mov rax, 6
+.Lw34_rq_dispatch:
+    cmp rax, 1
+    je .Lw34_rq_secure_addr
+    cmp rax, 2
+    je .Lw34_rq_cname
+    cmp rax, 3
+    je .Lw34_rq_secure_nodata
+    cmp rax, 4
+    je .Lw34_rq_insecure_addr
+    cmp rax, 5
+    je .Lw34_rq_insecure_cname
+    cmp rax, 6
+    je .Lw34_rq_insecure_nodata
+    jmp .Lw34_rq_bogus
+.Lw34_rq_secure_addr:
+    cmp qword ptr [rsp + 8], 1
+    jne .Lw34_rq_addr_done
+    mov qword ptr [rip + yev_w34_dnssec_status], 1
+    jmp .Lw34_rq_addr_done
+.Lw34_rq_insecure_addr:
+    mov qword ptr [rip + yev_w34_dnssec_status], 2
+    cmp qword ptr [rip + yev_w34_dnssec_off], 0
+    je .Lw34_rq_addr_done
+    mov qword ptr [rip + yev_w34_dnssec_status], 4
+.Lw34_rq_addr_done:
+    mov rax, 1
+    jmp .Lw34_rq_ret
+.Lw34_rq_cname:
+    jmp .Lw34_rq_follow
+.Lw34_rq_insecure_cname:
+    mov qword ptr [rsp + 8], 2
+.Lw34_rq_follow:
+    lea rdi, [rip + yev_w34_cur_w]
+    lea rsi, [rip + yev_w34_target_w]
+    mov rdx, [rip + yev_w34_target_len]
+    call yev_w12_memcpy
+    mov rax, [rip + yev_w34_target_len]
+    mov [rip + yev_w34_cur_len], rax
+    jmp .Lw34_rq_loop
+.Lw34_rq_secure_nodata:
+    cmp qword ptr [rsp + 8], 1
+    jne .Lw34_rq_nodata_done
+    mov qword ptr [rip + yev_w34_dnssec_status], 1
+    jmp .Lw34_rq_nodata_done
+.Lw34_rq_insecure_nodata:
+    mov qword ptr [rip + yev_w34_dnssec_status], 2
+    cmp qword ptr [rip + yev_w34_dnssec_off], 0
+    je .Lw34_rq_nodata_done
+    mov qword ptr [rip + yev_w34_dnssec_status], 4
+.Lw34_rq_nodata_done:
+    mov rax, 3
+    jmp .Lw34_rq_ret
+.Lw34_rq_bogus:
+    mov qword ptr [rip + yev_w34_dnssec_status], 3
+    xor eax, eax
+.Lw34_rq_ret:
+    add rsp, 64
+    pop r12
+    pop rbx
+    ret
+
+# dns_resolve_validated: rdi = host ptr, rsi = len,
+# rdx = list, rcx = want -> rax = count.
+yev_w34_dns_resolve_validated:
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp, 64
+    mov rbx, rdi
+    mov r12, rsi
+    mov [rip + yev_w34_list_ptr], rdx
+    mov [rip + yev_w34_want], rcx
+    mov qword ptr [rip + yev_w34_addr_count], 0
+    cmp qword ptr [rip + yev_w34_anchor_bad], 0
+    jne .Lw34_drv_bogus
+    mov rdi, rbx
+    mov rsi, r12
+    lea rdx, [rip + yev_w34_qname_w]
+    call yev_w34_name_to_wire
+    cmp rax, -1
+    je .Lw34_drv_bogus
+    cmp rax, 1
+    je .Lw34_drv_bogus
+    mov [rip + yev_w34_qname_len], rax
+    call yev_w34_load_servers
+    cmp qword ptr [rip + yev_w34_server_count], 0
+    je .Lw34_drv_bogus
+    mov qword ptr [rsp], 0
+    # AAAA first unless want == 2
+    cmp qword ptr [rip + yev_w34_want], 2
+    je .Lw34_drv_a
+    mov rdi, 28
+    call yev_w34_resolve_qtype
+    test rax, rax
+    jz .Lw34_drv_bogus
+    cmp rax, 1
+    jne .Lw34_drv_a
+    mov qword ptr [rsp], 1
+.Lw34_drv_a:
+    cmp qword ptr [rip + yev_w34_want], 10
+    je .Lw34_drv_done
+    mov rdi, 1
+    call yev_w34_resolve_qtype
+    test rax, rax
+    jz .Lw34_drv_bogus_or_partial
+    cmp rax, 1
+    jne .Lw34_drv_done
+    mov qword ptr [rsp], 1
+    jmp .Lw34_drv_done
+.Lw34_drv_bogus_or_partial:
+    # A bogus after AAAA secure: fail closed overall
+    jmp .Lw34_drv_bogus
+.Lw34_drv_done:
+    mov rax, [rip + yev_w34_addr_count]
+    jmp .Lw34_drv_ret
+.Lw34_drv_bogus:
+    mov qword ptr [rip + yev_w34_dnssec_status], 3
+    xor eax, eax
+.Lw34_drv_ret:
+    add rsp, 64
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# dns_resolve wrapper: replaces wave-12 stub entry.
+# Plain body renamed yev_w12_dns_resolve_plain in the
+# three runtime copies.
+    .globl yev_w12_dns_resolve
+yev_w12_dns_resolve:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+    call yev_w34_env_init
+    cmp qword ptr [rip + yev_w34_dnssec_off], 0
+    je .Lw34_wrap_validated
+    cmp qword ptr [rip + yev_w34_ns_set], 0
+    jne .Lw34_wrap_validated
+    cmp qword ptr [rip + yev_w34_anchor_bad], 0
+    jne .Lw34_wrap_bogus
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    mov rcx, r14
+    call yev_w12_dns_resolve_plain
+    jmp .Lw34_wrap_ret
+.Lw34_wrap_validated:
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    mov rcx, r14
+    call yev_w34_dns_resolve_validated
+    jmp .Lw34_wrap_ret
+.Lw34_wrap_bogus:
+    mov qword ptr [rip + yev_w34_dnssec_status], 3
+    xor eax, eax
+.Lw34_wrap_ret:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# net_dnssec_last_status builtin: -> Int
+# 0 none, 1 secure, 2 insecure, 3 bogus, 4 off.
+    .globl yev_rt_net_dnssec_last_status
+yev_rt_net_dnssec_last_status:
+    call yev_w34_env_init
+    mov rax, [rip + yev_w34_dnssec_status]
+    ret
+# ==== closure34a tables begin (generated) ====
+# Generated by scripts/gen_closure34a_tables.py
+# from the Python idna package tables +
+# unicodedata 15.0.0.
+    .section .rodata
+# uts46 map entries=6044 pool_cps=2632
+yev_w34_map_table:
+    .byte 0,0,0,44,0,0,51,0,0,0,0,0,45,0,0,46,0,0,86,0,0,0,0,0
+    .byte 47,0,0,47,0,0,51,0,0,0,0,0,48,0,0,57,0,0,86,0,0,0,0,0
+    .byte 58,0,0,64,0,0,51,0,0,0,0,0,65,0,0,90,0,0,77,6,32,0,0,0
+    .byte 91,0,0,96,0,0,51,0,0,0,0,0,97,0,0,122,0,0,86,0,0,0,0,0
+    .byte 123,0,0,127,0,0,51,0,0,0,0,0,128,0,0,159,0,0,88,0,0,0,0,0
+    .byte 160,0,0,160,0,0,51,6,128,255,255,255,161,0,0,167,0,0,86,0,0,0,0,0
+    .byte 168,0,0,168,0,0,51,9,0,0,0,0,169,0,0,169,0,0,86,0,0,0,0,0
+    .byte 170,0,0,170,0,0,77,6,183,255,255,255,171,0,0,172,0,0,86,0,0,0,0,0
+    .byte 173,0,0,173,0,0,73,0,0,0,0,0,174,0,0,174,0,0,86,0,0,0,0,0
+    .byte 175,0,0,175,0,0,51,9,2,0,0,0,176,0,0,177,0,0,86,0,0,0,0,0
+    .byte 178,0,0,179,0,0,77,6,128,255,255,255,180,0,0,180,0,0,51,9,4,0,0,0
+    .byte 181,0,0,181,0,0,77,6,7,3,0,0,182,0,0,183,0,0,86,0,0,0,0,0
+    .byte 184,0,0,184,0,0,51,9,6,0,0,0,185,0,0,185,0,0,77,6,120,255,255,255
+    .byte 186,0,0,186,0,0,77,6,181,255,255,255,187,0,0,187,0,0,86,0,0,0,0,0
+    .byte 188,0,0,188,0,0,77,13,8,0,0,0,189,0,0,189,0,0,77,13,11,0,0,0
+    .byte 190,0,0,190,0,0,77,13,14,0,0,0,191,0,0,191,0,0,86,0,0,0,0,0
+    .byte 192,0,0,214,0,0,77,6,32,0,0,0,215,0,0,215,0,0,86,0,0,0,0,0
+    .byte 216,0,0,222,0,0,77,6,32,0,0,0,223,0,0,223,0,0,68,9,17,0,0,0
+    .byte 224,0,0,255,0,0,86,0,0,0,0,0,0,1,0,0,1,0,77,6,1,0,0,0
+    .byte 1,1,0,1,1,0,86,0,0,0,0,0,2,1,0,2,1,0,77,6,1,0,0,0
+    .byte 3,1,0,3,1,0,86,0,0,0,0,0,4,1,0,4,1,0,77,6,1,0,0,0
+    .byte 5,1,0,5,1,0,86,0,0,0,0,0,6,1,0,6,1,0,77,6,1,0,0,0
+    .byte 7,1,0,7,1,0,86,0,0,0,0,0,8,1,0,8,1,0,77,6,1,0,0,0
+    .byte 9,1,0,9,1,0,86,0,0,0,0,0,10,1,0,10,1,0,77,6,1,0,0,0
+    .byte 11,1,0,11,1,0,86,0,0,0,0,0,12,1,0,12,1,0,77,6,1,0,0,0
+    .byte 13,1,0,13,1,0,86,0,0,0,0,0,14,1,0,14,1,0,77,6,1,0,0,0
+    .byte 15,1,0,15,1,0,86,0,0,0,0,0,16,1,0,16,1,0,77,6,1,0,0,0
+    .byte 17,1,0,17,1,0,86,0,0,0,0,0,18,1,0,18,1,0,77,6,1,0,0,0
+    .byte 19,1,0,19,1,0,86,0,0,0,0,0,20,1,0,20,1,0,77,6,1,0,0,0
+    .byte 21,1,0,21,1,0,86,0,0,0,0,0,22,1,0,22,1,0,77,6,1,0,0,0
+    .byte 23,1,0,23,1,0,86,0,0,0,0,0,24,1,0,24,1,0,77,6,1,0,0,0
+    .byte 25,1,0,25,1,0,86,0,0,0,0,0,26,1,0,26,1,0,77,6,1,0,0,0
+    .byte 27,1,0,27,1,0,86,0,0,0,0,0,28,1,0,28,1,0,77,6,1,0,0,0
+    .byte 29,1,0,29,1,0,86,0,0,0,0,0,30,1,0,30,1,0,77,6,1,0,0,0
+    .byte 31,1,0,31,1,0,86,0,0,0,0,0,32,1,0,32,1,0,77,6,1,0,0,0
+    .byte 33,1,0,33,1,0,86,0,0,0,0,0,34,1,0,34,1,0,77,6,1,0,0,0
+    .byte 35,1,0,35,1,0,86,0,0,0,0,0,36,1,0,36,1,0,77,6,1,0,0,0
+    .byte 37,1,0,37,1,0,86,0,0,0,0,0,38,1,0,38,1,0,77,6,1,0,0,0
+    .byte 39,1,0,39,1,0,86,0,0,0,0,0,40,1,0,40,1,0,77,6,1,0,0,0
+    .byte 41,1,0,41,1,0,86,0,0,0,0,0,42,1,0,42,1,0,77,6,1,0,0,0
+    .byte 43,1,0,43,1,0,86,0,0,0,0,0,44,1,0,44,1,0,77,6,1,0,0,0
+    .byte 45,1,0,45,1,0,86,0,0,0,0,0,46,1,0,46,1,0,77,6,1,0,0,0
+    .byte 47,1,0,47,1,0,86,0,0,0,0,0,48,1,0,48,1,0,77,9,19,0,0,0
+    .byte 49,1,0,49,1,0,86,0,0,0,0,0,50,1,0,51,1,0,77,9,21,0,0,0
+    .byte 52,1,0,52,1,0,77,6,1,0,0,0,53,1,0,53,1,0,86,0,0,0,0,0
+    .byte 54,1,0,54,1,0,77,6,1,0,0,0,55,1,0,56,1,0,86,0,0,0,0,0
+    .byte 57,1,0,57,1,0,77,6,1,0,0,0,58,1,0,58,1,0,86,0,0,0,0,0
+    .byte 59,1,0,59,1,0,77,6,1,0,0,0,60,1,0,60,1,0,86,0,0,0,0,0
+    .byte 61,1,0,61,1,0,77,6,1,0,0,0,62,1,0,62,1,0,86,0,0,0,0,0
+    .byte 63,1,0,64,1,0,77,9,23,0,0,0,65,1,0,65,1,0,77,6,1,0,0,0
+    .byte 66,1,0,66,1,0,86,0,0,0,0,0,67,1,0,67,1,0,77,6,1,0,0,0
+    .byte 68,1,0,68,1,0,86,0,0,0,0,0,69,1,0,69,1,0,77,6,1,0,0,0
+    .byte 70,1,0,70,1,0,86,0,0,0,0,0,71,1,0,71,1,0,77,6,1,0,0,0
+    .byte 72,1,0,72,1,0,86,0,0,0,0,0,73,1,0,73,1,0,77,9,25,0,0,0
+    .byte 74,1,0,74,1,0,77,6,1,0,0,0,75,1,0,75,1,0,86,0,0,0,0,0
+    .byte 76,1,0,76,1,0,77,6,1,0,0,0,77,1,0,77,1,0,86,0,0,0,0,0
+    .byte 78,1,0,78,1,0,77,6,1,0,0,0,79,1,0,79,1,0,86,0,0,0,0,0
+    .byte 80,1,0,80,1,0,77,6,1,0,0,0,81,1,0,81,1,0,86,0,0,0,0,0
+    .byte 82,1,0,82,1,0,77,6,1,0,0,0,83,1,0,83,1,0,86,0,0,0,0,0
+    .byte 84,1,0,84,1,0,77,6,1,0,0,0,85,1,0,85,1,0,86,0,0,0,0,0
+    .byte 86,1,0,86,1,0,77,6,1,0,0,0,87,1,0,87,1,0,86,0,0,0,0,0
+    .byte 88,1,0,88,1,0,77,6,1,0,0,0,89,1,0,89,1,0,86,0,0,0,0,0
+    .byte 90,1,0,90,1,0,77,6,1,0,0,0,91,1,0,91,1,0,86,0,0,0,0,0
+    .byte 92,1,0,92,1,0,77,6,1,0,0,0,93,1,0,93,1,0,86,0,0,0,0,0
+    .byte 94,1,0,94,1,0,77,6,1,0,0,0,95,1,0,95,1,0,86,0,0,0,0,0
+    .byte 96,1,0,96,1,0,77,6,1,0,0,0,97,1,0,97,1,0,86,0,0,0,0,0
+    .byte 98,1,0,98,1,0,77,6,1,0,0,0,99,1,0,99,1,0,86,0,0,0,0,0
+    .byte 100,1,0,100,1,0,77,6,1,0,0,0,101,1,0,101,1,0,86,0,0,0,0,0
+    .byte 102,1,0,102,1,0,77,6,1,0,0,0,103,1,0,103,1,0,86,0,0,0,0,0
+    .byte 104,1,0,104,1,0,77,6,1,0,0,0,105,1,0,105,1,0,86,0,0,0,0,0
+    .byte 106,1,0,106,1,0,77,6,1,0,0,0,107,1,0,107,1,0,86,0,0,0,0,0
+    .byte 108,1,0,108,1,0,77,6,1,0,0,0,109,1,0,109,1,0,86,0,0,0,0,0
+    .byte 110,1,0,110,1,0,77,6,1,0,0,0,111,1,0,111,1,0,86,0,0,0,0,0
+    .byte 112,1,0,112,1,0,77,6,1,0,0,0,113,1,0,113,1,0,86,0,0,0,0,0
+    .byte 114,1,0,114,1,0,77,6,1,0,0,0,115,1,0,115,1,0,86,0,0,0,0,0
+    .byte 116,1,0,116,1,0,77,6,1,0,0,0,117,1,0,117,1,0,86,0,0,0,0,0
+    .byte 118,1,0,118,1,0,77,6,1,0,0,0,119,1,0,119,1,0,86,0,0,0,0,0
+    .byte 120,1,0,120,1,0,77,6,135,255,255,255,121,1,0,121,1,0,77,6,1,0,0,0
+    .byte 122,1,0,122,1,0,86,0,0,0,0,0,123,1,0,123,1,0,77,6,1,0,0,0
+    .byte 124,1,0,124,1,0,86,0,0,0,0,0,125,1,0,125,1,0,77,6,1,0,0,0
+    .byte 126,1,0,126,1,0,86,0,0,0,0,0,127,1,0,127,1,0,77,6,244,254,255,255
+    .byte 128,1,0,128,1,0,86,0,0,0,0,0,129,1,0,129,1,0,77,6,210,0,0,0
+    .byte 130,1,0,130,1,0,77,6,1,0,0,0,131,1,0,131,1,0,86,0,0,0,0,0
+    .byte 132,1,0,132,1,0,77,6,1,0,0,0,133,1,0,133,1,0,86,0,0,0,0,0
+    .byte 134,1,0,134,1,0,77,6,206,0,0,0,135,1,0,135,1,0,77,6,1,0,0,0
+    .byte 136,1,0,136,1,0,86,0,0,0,0,0,137,1,0,138,1,0,77,6,205,0,0,0
+    .byte 139,1,0,139,1,0,77,6,1,0,0,0,140,1,0,141,1,0,86,0,0,0,0,0
+    .byte 142,1,0,142,1,0,77,6,79,0,0,0,143,1,0,143,1,0,77,6,202,0,0,0
+    .byte 144,1,0,144,1,0,77,6,203,0,0,0,145,1,0,145,1,0,77,6,1,0,0,0
+    .byte 146,1,0,146,1,0,86,0,0,0,0,0,147,1,0,147,1,0,77,6,205,0,0,0
+    .byte 148,1,0,148,1,0,77,6,207,0,0,0,149,1,0,149,1,0,86,0,0,0,0,0
+    .byte 150,1,0,150,1,0,77,6,211,0,0,0,151,1,0,151,1,0,77,6,209,0,0,0
+    .byte 152,1,0,152,1,0,77,6,1,0,0,0,153,1,0,155,1,0,86,0,0,0,0,0
+    .byte 156,1,0,156,1,0,77,6,211,0,0,0,157,1,0,157,1,0,77,6,213,0,0,0
+    .byte 158,1,0,158,1,0,86,0,0,0,0,0,159,1,0,159,1,0,77,6,214,0,0,0
+    .byte 160,1,0,160,1,0,77,6,1,0,0,0,161,1,0,161,1,0,86,0,0,0,0,0
+    .byte 162,1,0,162,1,0,77,6,1,0,0,0,163,1,0,163,1,0,86,0,0,0,0,0
+    .byte 164,1,0,164,1,0,77,6,1,0,0,0,165,1,0,165,1,0,86,0,0,0,0,0
+    .byte 166,1,0,166,1,0,77,6,218,0,0,0,167,1,0,167,1,0,77,6,1,0,0,0
+    .byte 168,1,0,168,1,0,86,0,0,0,0,0,169,1,0,169,1,0,77,6,218,0,0,0
+    .byte 170,1,0,171,1,0,86,0,0,0,0,0,172,1,0,172,1,0,77,6,1,0,0,0
+    .byte 173,1,0,173,1,0,86,0,0,0,0,0,174,1,0,174,1,0,77,6,218,0,0,0
+    .byte 175,1,0,175,1,0,77,6,1,0,0,0,176,1,0,176,1,0,86,0,0,0,0,0
+    .byte 177,1,0,178,1,0,77,6,217,0,0,0,179,1,0,179,1,0,77,6,1,0,0,0
+    .byte 180,1,0,180,1,0,86,0,0,0,0,0,181,1,0,181,1,0,77,6,1,0,0,0
+    .byte 182,1,0,182,1,0,86,0,0,0,0,0,183,1,0,183,1,0,77,6,219,0,0,0
+    .byte 184,1,0,184,1,0,77,6,1,0,0,0,185,1,0,187,1,0,86,0,0,0,0,0
+    .byte 188,1,0,188,1,0,77,6,1,0,0,0,189,1,0,195,1,0,86,0,0,0,0,0
+    .byte 196,1,0,198,1,0,77,9,27,0,0,0,199,1,0,201,1,0,77,9,29,0,0,0
+    .byte 202,1,0,204,1,0,77,9,31,0,0,0,205,1,0,205,1,0,77,6,1,0,0,0
+    .byte 206,1,0,206,1,0,86,0,0,0,0,0,207,1,0,207,1,0,77,6,1,0,0,0
+    .byte 208,1,0,208,1,0,86,0,0,0,0,0,209,1,0,209,1,0,77,6,1,0,0,0
+    .byte 210,1,0,210,1,0,86,0,0,0,0,0,211,1,0,211,1,0,77,6,1,0,0,0
+    .byte 212,1,0,212,1,0,86,0,0,0,0,0,213,1,0,213,1,0,77,6,1,0,0,0
+    .byte 214,1,0,214,1,0,86,0,0,0,0,0,215,1,0,215,1,0,77,6,1,0,0,0
+    .byte 216,1,0,216,1,0,86,0,0,0,0,0,217,1,0,217,1,0,77,6,1,0,0,0
+    .byte 218,1,0,218,1,0,86,0,0,0,0,0,219,1,0,219,1,0,77,6,1,0,0,0
+    .byte 220,1,0,221,1,0,86,0,0,0,0,0,222,1,0,222,1,0,77,6,1,0,0,0
+    .byte 223,1,0,223,1,0,86,0,0,0,0,0,224,1,0,224,1,0,77,6,1,0,0,0
+    .byte 225,1,0,225,1,0,86,0,0,0,0,0,226,1,0,226,1,0,77,6,1,0,0,0
+    .byte 227,1,0,227,1,0,86,0,0,0,0,0,228,1,0,228,1,0,77,6,1,0,0,0
+    .byte 229,1,0,229,1,0,86,0,0,0,0,0,230,1,0,230,1,0,77,6,1,0,0,0
+    .byte 231,1,0,231,1,0,86,0,0,0,0,0,232,1,0,232,1,0,77,6,1,0,0,0
+    .byte 233,1,0,233,1,0,86,0,0,0,0,0,234,1,0,234,1,0,77,6,1,0,0,0
+    .byte 235,1,0,235,1,0,86,0,0,0,0,0,236,1,0,236,1,0,77,6,1,0,0,0
+    .byte 237,1,0,237,1,0,86,0,0,0,0,0,238,1,0,238,1,0,77,6,1,0,0,0
+    .byte 239,1,0,240,1,0,86,0,0,0,0,0,241,1,0,243,1,0,77,9,33,0,0,0
+    .byte 244,1,0,244,1,0,77,6,1,0,0,0,245,1,0,245,1,0,86,0,0,0,0,0
+    .byte 246,1,0,246,1,0,77,6,159,255,255,255,247,1,0,247,1,0,77,6,200,255,255,255
+    .byte 248,1,0,248,1,0,77,6,1,0,0,0,249,1,0,249,1,0,86,0,0,0,0,0
+    .byte 250,1,0,250,1,0,77,6,1,0,0,0,251,1,0,251,1,0,86,0,0,0,0,0
+    .byte 252,1,0,252,1,0,77,6,1,0,0,0,253,1,0,253,1,0,86,0,0,0,0,0
+    .byte 254,1,0,254,1,0,77,6,1,0,0,0,255,1,0,255,1,0,86,0,0,0,0,0
+    .byte 0,2,0,0,2,0,77,6,1,0,0,0,1,2,0,1,2,0,86,0,0,0,0,0
+    .byte 2,2,0,2,2,0,77,6,1,0,0,0,3,2,0,3,2,0,86,0,0,0,0,0
+    .byte 4,2,0,4,2,0,77,6,1,0,0,0,5,2,0,5,2,0,86,0,0,0,0,0
+    .byte 6,2,0,6,2,0,77,6,1,0,0,0,7,2,0,7,2,0,86,0,0,0,0,0
+    .byte 8,2,0,8,2,0,77,6,1,0,0,0,9,2,0,9,2,0,86,0,0,0,0,0
+    .byte 10,2,0,10,2,0,77,6,1,0,0,0,11,2,0,11,2,0,86,0,0,0,0,0
+    .byte 12,2,0,12,2,0,77,6,1,0,0,0,13,2,0,13,2,0,86,0,0,0,0,0
+    .byte 14,2,0,14,2,0,77,6,1,0,0,0,15,2,0,15,2,0,86,0,0,0,0,0
+    .byte 16,2,0,16,2,0,77,6,1,0,0,0,17,2,0,17,2,0,86,0,0,0,0,0
+    .byte 18,2,0,18,2,0,77,6,1,0,0,0,19,2,0,19,2,0,86,0,0,0,0,0
+    .byte 20,2,0,20,2,0,77,6,1,0,0,0,21,2,0,21,2,0,86,0,0,0,0,0
+    .byte 22,2,0,22,2,0,77,6,1,0,0,0,23,2,0,23,2,0,86,0,0,0,0,0
+    .byte 24,2,0,24,2,0,77,6,1,0,0,0,25,2,0,25,2,0,86,0,0,0,0,0
+    .byte 26,2,0,26,2,0,77,6,1,0,0,0,27,2,0,27,2,0,86,0,0,0,0,0
+    .byte 28,2,0,28,2,0,77,6,1,0,0,0,29,2,0,29,2,0,86,0,0,0,0,0
+    .byte 30,2,0,30,2,0,77,6,1,0,0,0,31,2,0,31,2,0,86,0,0,0,0,0
+    .byte 32,2,0,32,2,0,77,6,126,255,255,255,33,2,0,33,2,0,86,0,0,0,0,0
+    .byte 34,2,0,34,2,0,77,6,1,0,0,0,35,2,0,35,2,0,86,0,0,0,0,0
+    .byte 36,2,0,36,2,0,77,6,1,0,0,0,37,2,0,37,2,0,86,0,0,0,0,0
+    .byte 38,2,0,38,2,0,77,6,1,0,0,0,39,2,0,39,2,0,86,0,0,0,0,0
+    .byte 40,2,0,40,2,0,77,6,1,0,0,0,41,2,0,41,2,0,86,0,0,0,0,0
+    .byte 42,2,0,42,2,0,77,6,1,0,0,0,43,2,0,43,2,0,86,0,0,0,0,0
+    .byte 44,2,0,44,2,0,77,6,1,0,0,0,45,2,0,45,2,0,86,0,0,0,0,0
+    .byte 46,2,0,46,2,0,77,6,1,0,0,0,47,2,0,47,2,0,86,0,0,0,0,0
+    .byte 48,2,0,48,2,0,77,6,1,0,0,0,49,2,0,49,2,0,86,0,0,0,0,0
+    .byte 50,2,0,50,2,0,77,6,1,0,0,0,51,2,0,57,2,0,86,0,0,0,0,0
+    .byte 58,2,0,58,2,0,77,6,43,42,0,0,59,2,0,59,2,0,77,6,1,0,0,0
+    .byte 60,2,0,60,2,0,86,0,0,0,0,0,61,2,0,61,2,0,77,6,93,255,255,255
+    .byte 62,2,0,62,2,0,77,6,40,42,0,0,63,2,0,64,2,0,86,0,0,0,0,0
+    .byte 65,2,0,65,2,0,77,6,1,0,0,0,66,2,0,66,2,0,86,0,0,0,0,0
+    .byte 67,2,0,67,2,0,77,6,61,255,255,255,68,2,0,68,2,0,77,6,69,0,0,0
+    .byte 69,2,0,69,2,0,77,6,71,0,0,0,70,2,0,70,2,0,77,6,1,0,0,0
+    .byte 71,2,0,71,2,0,86,0,0,0,0,0,72,2,0,72,2,0,77,6,1,0,0,0
+    .byte 73,2,0,73,2,0,86,0,0,0,0,0,74,2,0,74,2,0,77,6,1,0,0,0
+    .byte 75,2,0,75,2,0,86,0,0,0,0,0,76,2,0,76,2,0,77,6,1,0,0,0
+    .byte 77,2,0,77,2,0,86,0,0,0,0,0,78,2,0,78,2,0,77,6,1,0,0,0
+    .byte 79,2,0,175,2,0,86,0,0,0,0,0,176,2,0,176,2,0,77,6,184,253,255,255
+    .byte 177,2,0,177,2,0,77,6,181,255,255,255,178,2,0,178,2,0,77,6,184,253,255,255
+    .byte 179,2,0,179,2,0,77,6,191,253,255,255,180,2,0,180,2,0,77,6,197,255,255,255
+    .byte 181,2,0,181,2,0,77,6,198,255,255,255,182,2,0,182,2,0,77,6,203,255,255,255
+    .byte 183,2,0,183,2,0,77,6,192,253,255,255,184,2,0,184,2,0,77,6,193,253,255,255
+    .byte 185,2,0,215,2,0,86,0,0,0,0,0,216,2,0,216,2,0,51,9,35,0,0,0
+    .byte 217,2,0,217,2,0,51,9,37,0,0,0,218,2,0,218,2,0,51,9,39,0,0,0
+    .byte 219,2,0,219,2,0,51,9,41,0,0,0,220,2,0,220,2,0,51,9,43,0,0,0
+    .byte 221,2,0,221,2,0,51,9,45,0,0,0,222,2,0,223,2,0,86,0,0,0,0,0
+    .byte 224,2,0,224,2,0,77,6,131,255,255,255,225,2,0,225,2,0,77,6,139,253,255,255
+    .byte 226,2,0,226,2,0,77,6,145,253,255,255,227,2,0,227,2,0,77,6,149,253,255,255
+    .byte 228,2,0,228,2,0,77,6,177,255,255,255,229,2,0,63,3,0,86,0,0,0,0,0
+    .byte 64,3,0,65,3,0,77,6,192,255,255,255,66,3,0,66,3,0,86,0,0,0,0,0
+    .byte 67,3,0,67,3,0,77,6,208,255,255,255,68,3,0,68,3,0,77,9,47,0,0,0
+    .byte 69,3,0,69,3,0,77,6,116,0,0,0,70,3,0,78,3,0,86,0,0,0,0,0
+    .byte 79,3,0,79,3,0,73,0,0,0,0,0,80,3,0,111,3,0,86,0,0,0,0,0
+    .byte 112,3,0,112,3,0,77,6,1,0,0,0,113,3,0,113,3,0,86,0,0,0,0,0
+    .byte 114,3,0,114,3,0,77,6,1,0,0,0,115,3,0,115,3,0,86,0,0,0,0,0
+    .byte 116,3,0,116,3,0,77,6,69,255,255,255,117,3,0,117,3,0,86,0,0,0,0,0
+    .byte 118,3,0,118,3,0,77,6,1,0,0,0,119,3,0,119,3,0,86,0,0,0,0,0
+    .byte 120,3,0,121,3,0,88,0,0,0,0,0,122,3,0,122,3,0,51,9,49,0,0,0
+    .byte 123,3,0,125,3,0,86,0,0,0,0,0,126,3,0,126,3,0,51,6,189,252,255,255
+    .byte 127,3,0,127,3,0,77,6,116,0,0,0,128,3,0,131,3,0,88,0,0,0,0,0
+    .byte 132,3,0,132,3,0,51,9,4,0,0,0,133,3,0,133,3,0,51,13,51,0,0,0
+    .byte 134,3,0,134,3,0,77,6,38,0,0,0,135,3,0,135,3,0,77,6,48,253,255,255
+    .byte 136,3,0,138,3,0,77,6,37,0,0,0,139,3,0,139,3,0,88,0,0,0,0,0
+    .byte 140,3,0,140,3,0,77,6,64,0,0,0,141,3,0,141,3,0,88,0,0,0,0,0
+    .byte 142,3,0,143,3,0,77,6,63,0,0,0,144,3,0,144,3,0,86,0,0,0,0,0
+    .byte 145,3,0,161,3,0,77,6,32,0,0,0,162,3,0,162,3,0,88,0,0,0,0,0
+    .byte 163,3,0,171,3,0,77,6,32,0,0,0,172,3,0,193,3,0,86,0,0,0,0,0
+    .byte 194,3,0,194,3,0,68,6,1,0,0,0,195,3,0,206,3,0,86,0,0,0,0,0
+    .byte 207,3,0,207,3,0,77,6,8,0,0,0,208,3,0,208,3,0,77,6,226,255,255,255
+    .byte 209,3,0,209,3,0,77,6,231,255,255,255,210,3,0,210,3,0,77,6,243,255,255,255
+    .byte 211,3,0,211,3,0,77,6,250,255,255,255,212,3,0,212,3,0,77,6,247,255,255,255
+    .byte 213,3,0,213,3,0,77,6,241,255,255,255,214,3,0,214,3,0,77,6,234,255,255,255
+    .byte 215,3,0,215,3,0,86,0,0,0,0,0,216,3,0,216,3,0,77,6,1,0,0,0
+    .byte 217,3,0,217,3,0,86,0,0,0,0,0,218,3,0,218,3,0,77,6,1,0,0,0
+    .byte 219,3,0,219,3,0,86,0,0,0,0,0,220,3,0,220,3,0,77,6,1,0,0,0
+    .byte 221,3,0,221,3,0,86,0,0,0,0,0,222,3,0,222,3,0,77,6,1,0,0,0
+    .byte 223,3,0,223,3,0,86,0,0,0,0,0,224,3,0,224,3,0,77,6,1,0,0,0
+    .byte 225,3,0,225,3,0,86,0,0,0,0,0,226,3,0,226,3,0,77,6,1,0,0,0
+    .byte 227,3,0,227,3,0,86,0,0,0,0,0,228,3,0,228,3,0,77,6,1,0,0,0
+    .byte 229,3,0,229,3,0,86,0,0,0,0,0,230,3,0,230,3,0,77,6,1,0,0,0
+    .byte 231,3,0,231,3,0,86,0,0,0,0,0,232,3,0,232,3,0,77,6,1,0,0,0
+    .byte 233,3,0,233,3,0,86,0,0,0,0,0,234,3,0,234,3,0,77,6,1,0,0,0
+    .byte 235,3,0,235,3,0,86,0,0,0,0,0,236,3,0,236,3,0,77,6,1,0,0,0
+    .byte 237,3,0,237,3,0,86,0,0,0,0,0,238,3,0,238,3,0,77,6,1,0,0,0
+    .byte 239,3,0,239,3,0,86,0,0,0,0,0,240,3,0,240,3,0,77,6,202,255,255,255
+    .byte 241,3,0,241,3,0,77,6,208,255,255,255,242,3,0,242,3,0,77,6,209,255,255,255
+    .byte 243,3,0,243,3,0,86,0,0,0,0,0,244,3,0,244,3,0,77,6,196,255,255,255
+    .byte 245,3,0,245,3,0,77,6,192,255,255,255,246,3,0,246,3,0,86,0,0,0,0,0
+    .byte 247,3,0,247,3,0,77,6,1,0,0,0,248,3,0,248,3,0,86,0,0,0,0,0
+    .byte 249,3,0,249,3,0,77,6,202,255,255,255,250,3,0,250,3,0,77,6,1,0,0,0
+    .byte 251,3,0,252,3,0,86,0,0,0,0,0,253,3,0,255,3,0,77,6,126,255,255,255
+    .byte 0,4,0,15,4,0,77,6,80,0,0,0,16,4,0,47,4,0,77,6,32,0,0,0
+    .byte 48,4,0,95,4,0,86,0,0,0,0,0,96,4,0,96,4,0,77,6,1,0,0,0
+    .byte 97,4,0,97,4,0,86,0,0,0,0,0,98,4,0,98,4,0,77,6,1,0,0,0
+    .byte 99,4,0,99,4,0,86,0,0,0,0,0,100,4,0,100,4,0,77,6,1,0,0,0
+    .byte 101,4,0,101,4,0,86,0,0,0,0,0,102,4,0,102,4,0,77,6,1,0,0,0
+    .byte 103,4,0,103,4,0,86,0,0,0,0,0,104,4,0,104,4,0,77,6,1,0,0,0
+    .byte 105,4,0,105,4,0,86,0,0,0,0,0,106,4,0,106,4,0,77,6,1,0,0,0
+    .byte 107,4,0,107,4,0,86,0,0,0,0,0,108,4,0,108,4,0,77,6,1,0,0,0
+    .byte 109,4,0,109,4,0,86,0,0,0,0,0,110,4,0,110,4,0,77,6,1,0,0,0
+    .byte 111,4,0,111,4,0,86,0,0,0,0,0,112,4,0,112,4,0,77,6,1,0,0,0
+    .byte 113,4,0,113,4,0,86,0,0,0,0,0,114,4,0,114,4,0,77,6,1,0,0,0
+    .byte 115,4,0,115,4,0,86,0,0,0,0,0,116,4,0,116,4,0,77,6,1,0,0,0
+    .byte 117,4,0,117,4,0,86,0,0,0,0,0,118,4,0,118,4,0,77,6,1,0,0,0
+    .byte 119,4,0,119,4,0,86,0,0,0,0,0,120,4,0,120,4,0,77,6,1,0,0,0
+    .byte 121,4,0,121,4,0,86,0,0,0,0,0,122,4,0,122,4,0,77,6,1,0,0,0
+    .byte 123,4,0,123,4,0,86,0,0,0,0,0,124,4,0,124,4,0,77,6,1,0,0,0
+    .byte 125,4,0,125,4,0,86,0,0,0,0,0,126,4,0,126,4,0,77,6,1,0,0,0
+    .byte 127,4,0,127,4,0,86,0,0,0,0,0,128,4,0,128,4,0,77,6,1,0,0,0
+    .byte 129,4,0,137,4,0,86,0,0,0,0,0,138,4,0,138,4,0,77,6,1,0,0,0
+    .byte 139,4,0,139,4,0,86,0,0,0,0,0,140,4,0,140,4,0,77,6,1,0,0,0
+    .byte 141,4,0,141,4,0,86,0,0,0,0,0,142,4,0,142,4,0,77,6,1,0,0,0
+    .byte 143,4,0,143,4,0,86,0,0,0,0,0,144,4,0,144,4,0,77,6,1,0,0,0
+    .byte 145,4,0,145,4,0,86,0,0,0,0,0,146,4,0,146,4,0,77,6,1,0,0,0
+    .byte 147,4,0,147,4,0,86,0,0,0,0,0,148,4,0,148,4,0,77,6,1,0,0,0
+    .byte 149,4,0,149,4,0,86,0,0,0,0,0,150,4,0,150,4,0,77,6,1,0,0,0
+    .byte 151,4,0,151,4,0,86,0,0,0,0,0,152,4,0,152,4,0,77,6,1,0,0,0
+    .byte 153,4,0,153,4,0,86,0,0,0,0,0,154,4,0,154,4,0,77,6,1,0,0,0
+    .byte 155,4,0,155,4,0,86,0,0,0,0,0,156,4,0,156,4,0,77,6,1,0,0,0
+    .byte 157,4,0,157,4,0,86,0,0,0,0,0,158,4,0,158,4,0,77,6,1,0,0,0
+    .byte 159,4,0,159,4,0,86,0,0,0,0,0,160,4,0,160,4,0,77,6,1,0,0,0
+    .byte 161,4,0,161,4,0,86,0,0,0,0,0,162,4,0,162,4,0,77,6,1,0,0,0
+    .byte 163,4,0,163,4,0,86,0,0,0,0,0,164,4,0,164,4,0,77,6,1,0,0,0
+    .byte 165,4,0,165,4,0,86,0,0,0,0,0,166,4,0,166,4,0,77,6,1,0,0,0
+    .byte 167,4,0,167,4,0,86,0,0,0,0,0,168,4,0,168,4,0,77,6,1,0,0,0
+    .byte 169,4,0,169,4,0,86,0,0,0,0,0,170,4,0,170,4,0,77,6,1,0,0,0
+    .byte 171,4,0,171,4,0,86,0,0,0,0,0,172,4,0,172,4,0,77,6,1,0,0,0
+    .byte 173,4,0,173,4,0,86,0,0,0,0,0,174,4,0,174,4,0,77,6,1,0,0,0
+    .byte 175,4,0,175,4,0,86,0,0,0,0,0,176,4,0,176,4,0,77,6,1,0,0,0
+    .byte 177,4,0,177,4,0,86,0,0,0,0,0,178,4,0,178,4,0,77,6,1,0,0,0
+    .byte 179,4,0,179,4,0,86,0,0,0,0,0,180,4,0,180,4,0,77,6,1,0,0,0
+    .byte 181,4,0,181,4,0,86,0,0,0,0,0,182,4,0,182,4,0,77,6,1,0,0,0
+    .byte 183,4,0,183,4,0,86,0,0,0,0,0,184,4,0,184,4,0,77,6,1,0,0,0
+    .byte 185,4,0,185,4,0,86,0,0,0,0,0,186,4,0,186,4,0,77,6,1,0,0,0
+    .byte 187,4,0,187,4,0,86,0,0,0,0,0,188,4,0,188,4,0,77,6,1,0,0,0
+    .byte 189,4,0,189,4,0,86,0,0,0,0,0,190,4,0,190,4,0,77,6,1,0,0,0
+    .byte 191,4,0,191,4,0,86,0,0,0,0,0,192,4,0,192,4,0,88,0,0,0,0,0
+    .byte 193,4,0,193,4,0,77,6,1,0,0,0,194,4,0,194,4,0,86,0,0,0,0,0
+    .byte 195,4,0,195,4,0,77,6,1,0,0,0,196,4,0,196,4,0,86,0,0,0,0,0
+    .byte 197,4,0,197,4,0,77,6,1,0,0,0,198,4,0,198,4,0,86,0,0,0,0,0
+    .byte 199,4,0,199,4,0,77,6,1,0,0,0,200,4,0,200,4,0,86,0,0,0,0,0
+    .byte 201,4,0,201,4,0,77,6,1,0,0,0,202,4,0,202,4,0,86,0,0,0,0,0
+    .byte 203,4,0,203,4,0,77,6,1,0,0,0,204,4,0,204,4,0,86,0,0,0,0,0
+    .byte 205,4,0,205,4,0,77,6,1,0,0,0,206,4,0,207,4,0,86,0,0,0,0,0
+    .byte 208,4,0,208,4,0,77,6,1,0,0,0,209,4,0,209,4,0,86,0,0,0,0,0
+    .byte 210,4,0,210,4,0,77,6,1,0,0,0,211,4,0,211,4,0,86,0,0,0,0,0
+    .byte 212,4,0,212,4,0,77,6,1,0,0,0,213,4,0,213,4,0,86,0,0,0,0,0
+    .byte 214,4,0,214,4,0,77,6,1,0,0,0,215,4,0,215,4,0,86,0,0,0,0,0
+    .byte 216,4,0,216,4,0,77,6,1,0,0,0,217,4,0,217,4,0,86,0,0,0,0,0
+    .byte 218,4,0,218,4,0,77,6,1,0,0,0,219,4,0,219,4,0,86,0,0,0,0,0
+    .byte 220,4,0,220,4,0,77,6,1,0,0,0,221,4,0,221,4,0,86,0,0,0,0,0
+    .byte 222,4,0,222,4,0,77,6,1,0,0,0,223,4,0,223,4,0,86,0,0,0,0,0
+    .byte 224,4,0,224,4,0,77,6,1,0,0,0,225,4,0,225,4,0,86,0,0,0,0,0
+    .byte 226,4,0,226,4,0,77,6,1,0,0,0,227,4,0,227,4,0,86,0,0,0,0,0
+    .byte 228,4,0,228,4,0,77,6,1,0,0,0,229,4,0,229,4,0,86,0,0,0,0,0
+    .byte 230,4,0,230,4,0,77,6,1,0,0,0,231,4,0,231,4,0,86,0,0,0,0,0
+    .byte 232,4,0,232,4,0,77,6,1,0,0,0,233,4,0,233,4,0,86,0,0,0,0,0
+    .byte 234,4,0,234,4,0,77,6,1,0,0,0,235,4,0,235,4,0,86,0,0,0,0,0
+    .byte 236,4,0,236,4,0,77,6,1,0,0,0,237,4,0,237,4,0,86,0,0,0,0,0
+    .byte 238,4,0,238,4,0,77,6,1,0,0,0,239,4,0,239,4,0,86,0,0,0,0,0
+    .byte 240,4,0,240,4,0,77,6,1,0,0,0,241,4,0,241,4,0,86,0,0,0,0,0
+    .byte 242,4,0,242,4,0,77,6,1,0,0,0,243,4,0,243,4,0,86,0,0,0,0,0
+    .byte 244,4,0,244,4,0,77,6,1,0,0,0,245,4,0,245,4,0,86,0,0,0,0,0
+    .byte 246,4,0,246,4,0,77,6,1,0,0,0,247,4,0,247,4,0,86,0,0,0,0,0
+    .byte 248,4,0,248,4,0,77,6,1,0,0,0,249,4,0,249,4,0,86,0,0,0,0,0
+    .byte 250,4,0,250,4,0,77,6,1,0,0,0,251,4,0,251,4,0,86,0,0,0,0,0
+    .byte 252,4,0,252,4,0,77,6,1,0,0,0,253,4,0,253,4,0,86,0,0,0,0,0
+    .byte 254,4,0,254,4,0,77,6,1,0,0,0,255,4,0,255,4,0,86,0,0,0,0,0
+    .byte 0,5,0,0,5,0,77,6,1,0,0,0,1,5,0,1,5,0,86,0,0,0,0,0
+    .byte 2,5,0,2,5,0,77,6,1,0,0,0,3,5,0,3,5,0,86,0,0,0,0,0
+    .byte 4,5,0,4,5,0,77,6,1,0,0,0,5,5,0,5,5,0,86,0,0,0,0,0
+    .byte 6,5,0,6,5,0,77,6,1,0,0,0,7,5,0,7,5,0,86,0,0,0,0,0
+    .byte 8,5,0,8,5,0,77,6,1,0,0,0,9,5,0,9,5,0,86,0,0,0,0,0
+    .byte 10,5,0,10,5,0,77,6,1,0,0,0,11,5,0,11,5,0,86,0,0,0,0,0
+    .byte 12,5,0,12,5,0,77,6,1,0,0,0,13,5,0,13,5,0,86,0,0,0,0,0
+    .byte 14,5,0,14,5,0,77,6,1,0,0,0,15,5,0,15,5,0,86,0,0,0,0,0
+    .byte 16,5,0,16,5,0,77,6,1,0,0,0,17,5,0,17,5,0,86,0,0,0,0,0
+    .byte 18,5,0,18,5,0,77,6,1,0,0,0,19,5,0,19,5,0,86,0,0,0,0,0
+    .byte 20,5,0,20,5,0,77,6,1,0,0,0,21,5,0,21,5,0,86,0,0,0,0,0
+    .byte 22,5,0,22,5,0,77,6,1,0,0,0,23,5,0,23,5,0,86,0,0,0,0,0
+    .byte 24,5,0,24,5,0,77,6,1,0,0,0,25,5,0,25,5,0,86,0,0,0,0,0
+    .byte 26,5,0,26,5,0,77,6,1,0,0,0,27,5,0,27,5,0,86,0,0,0,0,0
+    .byte 28,5,0,28,5,0,77,6,1,0,0,0,29,5,0,29,5,0,86,0,0,0,0,0
+    .byte 30,5,0,30,5,0,77,6,1,0,0,0,31,5,0,31,5,0,86,0,0,0,0,0
+    .byte 32,5,0,32,5,0,77,6,1,0,0,0,33,5,0,33,5,0,86,0,0,0,0,0
+    .byte 34,5,0,34,5,0,77,6,1,0,0,0,35,5,0,35,5,0,86,0,0,0,0,0
+    .byte 36,5,0,36,5,0,77,6,1,0,0,0,37,5,0,37,5,0,86,0,0,0,0,0
+    .byte 38,5,0,38,5,0,77,6,1,0,0,0,39,5,0,39,5,0,86,0,0,0,0,0
+    .byte 40,5,0,40,5,0,77,6,1,0,0,0,41,5,0,41,5,0,86,0,0,0,0,0
+    .byte 42,5,0,42,5,0,77,6,1,0,0,0,43,5,0,43,5,0,86,0,0,0,0,0
+    .byte 44,5,0,44,5,0,77,6,1,0,0,0,45,5,0,45,5,0,86,0,0,0,0,0
+    .byte 46,5,0,46,5,0,77,6,1,0,0,0,47,5,0,47,5,0,86,0,0,0,0,0
+    .byte 48,5,0,48,5,0,88,0,0,0,0,0,49,5,0,86,5,0,77,6,48,0,0,0
+    .byte 87,5,0,88,5,0,88,0,0,0,0,0,89,5,0,134,5,0,86,0,0,0,0,0
+    .byte 135,5,0,135,5,0,77,9,54,0,0,0,136,5,0,138,5,0,86,0,0,0,0,0
+    .byte 139,5,0,140,5,0,88,0,0,0,0,0,141,5,0,143,5,0,86,0,0,0,0,0
+    .byte 144,5,0,144,5,0,88,0,0,0,0,0,145,5,0,199,5,0,86,0,0,0,0,0
+    .byte 200,5,0,207,5,0,88,0,0,0,0,0,208,5,0,234,5,0,86,0,0,0,0,0
+    .byte 235,5,0,238,5,0,88,0,0,0,0,0,239,5,0,244,5,0,86,0,0,0,0,0
+    .byte 245,5,0,5,6,0,88,0,0,0,0,0,6,6,0,27,6,0,86,0,0,0,0,0
+    .byte 28,6,0,28,6,0,88,0,0,0,0,0,29,6,0,116,6,0,86,0,0,0,0,0
+    .byte 117,6,0,117,6,0,77,9,56,0,0,0,118,6,0,118,6,0,77,9,58,0,0,0
+    .byte 119,6,0,119,6,0,77,9,60,0,0,0,120,6,0,120,6,0,77,9,62,0,0,0
+    .byte 121,6,0,220,6,0,86,0,0,0,0,0,221,6,0,221,6,0,88,0,0,0,0,0
+    .byte 222,6,0,13,7,0,86,0,0,0,0,0,14,7,0,15,7,0,88,0,0,0,0,0
+    .byte 16,7,0,74,7,0,86,0,0,0,0,0,75,7,0,76,7,0,88,0,0,0,0,0
+    .byte 77,7,0,177,7,0,86,0,0,0,0,0,178,7,0,191,7,0,88,0,0,0,0,0
+    .byte 192,7,0,250,7,0,86,0,0,0,0,0,251,7,0,252,7,0,88,0,0,0,0,0
+    .byte 253,7,0,45,8,0,86,0,0,0,0,0,46,8,0,47,8,0,88,0,0,0,0,0
+    .byte 48,8,0,62,8,0,86,0,0,0,0,0,63,8,0,63,8,0,88,0,0,0,0,0
+    .byte 64,8,0,91,8,0,86,0,0,0,0,0,92,8,0,93,8,0,88,0,0,0,0,0
+    .byte 94,8,0,94,8,0,86,0,0,0,0,0,95,8,0,95,8,0,88,0,0,0,0,0
+    .byte 96,8,0,106,8,0,86,0,0,0,0,0,107,8,0,111,8,0,88,0,0,0,0,0
+    .byte 112,8,0,142,8,0,86,0,0,0,0,0,143,8,0,151,8,0,88,0,0,0,0,0
+    .byte 152,8,0,225,8,0,86,0,0,0,0,0,226,8,0,226,8,0,88,0,0,0,0,0
+    .byte 227,8,0,87,9,0,86,0,0,0,0,0,88,9,0,88,9,0,77,9,64,0,0,0
+    .byte 89,9,0,89,9,0,77,9,66,0,0,0,90,9,0,90,9,0,77,9,68,0,0,0
+    .byte 91,9,0,91,9,0,77,9,70,0,0,0,92,9,0,92,9,0,77,9,72,0,0,0
+    .byte 93,9,0,93,9,0,77,9,74,0,0,0,94,9,0,94,9,0,77,9,76,0,0,0
+    .byte 95,9,0,95,9,0,77,9,78,0,0,0,96,9,0,131,9,0,86,0,0,0,0,0
+    .byte 132,9,0,132,9,0,88,0,0,0,0,0,133,9,0,140,9,0,86,0,0,0,0,0
+    .byte 141,9,0,142,9,0,88,0,0,0,0,0,143,9,0,144,9,0,86,0,0,0,0,0
+    .byte 145,9,0,146,9,0,88,0,0,0,0,0,147,9,0,168,9,0,86,0,0,0,0,0
+    .byte 169,9,0,169,9,0,88,0,0,0,0,0,170,9,0,176,9,0,86,0,0,0,0,0
+    .byte 177,9,0,177,9,0,88,0,0,0,0,0,178,9,0,178,9,0,86,0,0,0,0,0
+    .byte 179,9,0,181,9,0,88,0,0,0,0,0,182,9,0,185,9,0,86,0,0,0,0,0
+    .byte 186,9,0,187,9,0,88,0,0,0,0,0,188,9,0,196,9,0,86,0,0,0,0,0
+    .byte 197,9,0,198,9,0,88,0,0,0,0,0,199,9,0,200,9,0,86,0,0,0,0,0
+    .byte 201,9,0,202,9,0,88,0,0,0,0,0,203,9,0,206,9,0,86,0,0,0,0,0
+    .byte 207,9,0,214,9,0,88,0,0,0,0,0,215,9,0,215,9,0,86,0,0,0,0,0
+    .byte 216,9,0,219,9,0,88,0,0,0,0,0,220,9,0,220,9,0,77,9,80,0,0,0
+    .byte 221,9,0,221,9,0,77,9,82,0,0,0,222,9,0,222,9,0,88,0,0,0,0,0
+    .byte 223,9,0,223,9,0,77,9,84,0,0,0,224,9,0,227,9,0,86,0,0,0,0,0
+    .byte 228,9,0,229,9,0,88,0,0,0,0,0,230,9,0,254,9,0,86,0,0,0,0,0
+    .byte 255,9,0,0,10,0,88,0,0,0,0,0,1,10,0,3,10,0,86,0,0,0,0,0
+    .byte 4,10,0,4,10,0,88,0,0,0,0,0,5,10,0,10,10,0,86,0,0,0,0,0
+    .byte 11,10,0,14,10,0,88,0,0,0,0,0,15,10,0,16,10,0,86,0,0,0,0,0
+    .byte 17,10,0,18,10,0,88,0,0,0,0,0,19,10,0,40,10,0,86,0,0,0,0,0
+    .byte 41,10,0,41,10,0,88,0,0,0,0,0,42,10,0,48,10,0,86,0,0,0,0,0
+    .byte 49,10,0,49,10,0,88,0,0,0,0,0,50,10,0,50,10,0,86,0,0,0,0,0
+    .byte 51,10,0,51,10,0,77,9,86,0,0,0,52,10,0,52,10,0,88,0,0,0,0,0
+    .byte 53,10,0,53,10,0,86,0,0,0,0,0,54,10,0,54,10,0,77,9,88,0,0,0
+    .byte 55,10,0,55,10,0,88,0,0,0,0,0,56,10,0,57,10,0,86,0,0,0,0,0
+    .byte 58,10,0,59,10,0,88,0,0,0,0,0,60,10,0,60,10,0,86,0,0,0,0,0
+    .byte 61,10,0,61,10,0,88,0,0,0,0,0,62,10,0,66,10,0,86,0,0,0,0,0
+    .byte 67,10,0,70,10,0,88,0,0,0,0,0,71,10,0,72,10,0,86,0,0,0,0,0
+    .byte 73,10,0,74,10,0,88,0,0,0,0,0,75,10,0,77,10,0,86,0,0,0,0,0
+    .byte 78,10,0,80,10,0,88,0,0,0,0,0,81,10,0,81,10,0,86,0,0,0,0,0
+    .byte 82,10,0,88,10,0,88,0,0,0,0,0,89,10,0,89,10,0,77,9,90,0,0,0
+    .byte 90,10,0,90,10,0,77,9,92,0,0,0,91,10,0,91,10,0,77,9,94,0,0,0
+    .byte 92,10,0,92,10,0,86,0,0,0,0,0,93,10,0,93,10,0,88,0,0,0,0,0
+    .byte 94,10,0,94,10,0,77,9,96,0,0,0,95,10,0,101,10,0,88,0,0,0,0,0
+    .byte 102,10,0,118,10,0,86,0,0,0,0,0,119,10,0,128,10,0,88,0,0,0,0,0
+    .byte 129,10,0,131,10,0,86,0,0,0,0,0,132,10,0,132,10,0,88,0,0,0,0,0
+    .byte 133,10,0,141,10,0,86,0,0,0,0,0,142,10,0,142,10,0,88,0,0,0,0,0
+    .byte 143,10,0,145,10,0,86,0,0,0,0,0,146,10,0,146,10,0,88,0,0,0,0,0
+    .byte 147,10,0,168,10,0,86,0,0,0,0,0,169,10,0,169,10,0,88,0,0,0,0,0
+    .byte 170,10,0,176,10,0,86,0,0,0,0,0,177,10,0,177,10,0,88,0,0,0,0,0
+    .byte 178,10,0,179,10,0,86,0,0,0,0,0,180,10,0,180,10,0,88,0,0,0,0,0
+    .byte 181,10,0,185,10,0,86,0,0,0,0,0,186,10,0,187,10,0,88,0,0,0,0,0
+    .byte 188,10,0,197,10,0,86,0,0,0,0,0,198,10,0,198,10,0,88,0,0,0,0,0
+    .byte 199,10,0,201,10,0,86,0,0,0,0,0,202,10,0,202,10,0,88,0,0,0,0,0
+    .byte 203,10,0,205,10,0,86,0,0,0,0,0,206,10,0,207,10,0,88,0,0,0,0,0
+    .byte 208,10,0,208,10,0,86,0,0,0,0,0,209,10,0,223,10,0,88,0,0,0,0,0
+    .byte 224,10,0,227,10,0,86,0,0,0,0,0,228,10,0,229,10,0,88,0,0,0,0,0
+    .byte 230,10,0,241,10,0,86,0,0,0,0,0,242,10,0,248,10,0,88,0,0,0,0,0
+    .byte 249,10,0,255,10,0,86,0,0,0,0,0,0,11,0,0,11,0,88,0,0,0,0,0
+    .byte 1,11,0,3,11,0,86,0,0,0,0,0,4,11,0,4,11,0,88,0,0,0,0,0
+    .byte 5,11,0,12,11,0,86,0,0,0,0,0,13,11,0,14,11,0,88,0,0,0,0,0
+    .byte 15,11,0,16,11,0,86,0,0,0,0,0,17,11,0,18,11,0,88,0,0,0,0,0
+    .byte 19,11,0,40,11,0,86,0,0,0,0,0,41,11,0,41,11,0,88,0,0,0,0,0
+    .byte 42,11,0,48,11,0,86,0,0,0,0,0,49,11,0,49,11,0,88,0,0,0,0,0
+    .byte 50,11,0,51,11,0,86,0,0,0,0,0,52,11,0,52,11,0,88,0,0,0,0,0
+    .byte 53,11,0,57,11,0,86,0,0,0,0,0,58,11,0,59,11,0,88,0,0,0,0,0
+    .byte 60,11,0,68,11,0,86,0,0,0,0,0,69,11,0,70,11,0,88,0,0,0,0,0
+    .byte 71,11,0,72,11,0,86,0,0,0,0,0,73,11,0,74,11,0,88,0,0,0,0,0
+    .byte 75,11,0,77,11,0,86,0,0,0,0,0,78,11,0,84,11,0,88,0,0,0,0,0
+    .byte 85,11,0,87,11,0,86,0,0,0,0,0,88,11,0,91,11,0,88,0,0,0,0,0
+    .byte 92,11,0,92,11,0,77,9,98,0,0,0,93,11,0,93,11,0,77,9,100,0,0,0
+    .byte 94,11,0,94,11,0,88,0,0,0,0,0,95,11,0,99,11,0,86,0,0,0,0,0
+    .byte 100,11,0,101,11,0,88,0,0,0,0,0,102,11,0,119,11,0,86,0,0,0,0,0
+    .byte 120,11,0,129,11,0,88,0,0,0,0,0,130,11,0,131,11,0,86,0,0,0,0,0
+    .byte 132,11,0,132,11,0,88,0,0,0,0,0,133,11,0,138,11,0,86,0,0,0,0,0
+    .byte 139,11,0,141,11,0,88,0,0,0,0,0,142,11,0,144,11,0,86,0,0,0,0,0
+    .byte 145,11,0,145,11,0,88,0,0,0,0,0,146,11,0,149,11,0,86,0,0,0,0,0
+    .byte 150,11,0,152,11,0,88,0,0,0,0,0,153,11,0,154,11,0,86,0,0,0,0,0
+    .byte 155,11,0,155,11,0,88,0,0,0,0,0,156,11,0,156,11,0,86,0,0,0,0,0
+    .byte 157,11,0,157,11,0,88,0,0,0,0,0,158,11,0,159,11,0,86,0,0,0,0,0
+    .byte 160,11,0,162,11,0,88,0,0,0,0,0,163,11,0,164,11,0,86,0,0,0,0,0
+    .byte 165,11,0,167,11,0,88,0,0,0,0,0,168,11,0,170,11,0,86,0,0,0,0,0
+    .byte 171,11,0,173,11,0,88,0,0,0,0,0,174,11,0,185,11,0,86,0,0,0,0,0
+    .byte 186,11,0,189,11,0,88,0,0,0,0,0,190,11,0,194,11,0,86,0,0,0,0,0
+    .byte 195,11,0,197,11,0,88,0,0,0,0,0,198,11,0,200,11,0,86,0,0,0,0,0
+    .byte 201,11,0,201,11,0,88,0,0,0,0,0,202,11,0,205,11,0,86,0,0,0,0,0
+    .byte 206,11,0,207,11,0,88,0,0,0,0,0,208,11,0,208,11,0,86,0,0,0,0,0
+    .byte 209,11,0,214,11,0,88,0,0,0,0,0,215,11,0,215,11,0,86,0,0,0,0,0
+    .byte 216,11,0,229,11,0,88,0,0,0,0,0,230,11,0,250,11,0,86,0,0,0,0,0
+    .byte 251,11,0,255,11,0,88,0,0,0,0,0,0,12,0,12,12,0,86,0,0,0,0,0
+    .byte 13,12,0,13,12,0,88,0,0,0,0,0,14,12,0,16,12,0,86,0,0,0,0,0
+    .byte 17,12,0,17,12,0,88,0,0,0,0,0,18,12,0,40,12,0,86,0,0,0,0,0
+    .byte 41,12,0,41,12,0,88,0,0,0,0,0,42,12,0,57,12,0,86,0,0,0,0,0
+    .byte 58,12,0,59,12,0,88,0,0,0,0,0,60,12,0,68,12,0,86,0,0,0,0,0
+    .byte 69,12,0,69,12,0,88,0,0,0,0,0,70,12,0,72,12,0,86,0,0,0,0,0
+    .byte 73,12,0,73,12,0,88,0,0,0,0,0,74,12,0,77,12,0,86,0,0,0,0,0
+    .byte 78,12,0,84,12,0,88,0,0,0,0,0,85,12,0,86,12,0,86,0,0,0,0,0
+    .byte 87,12,0,87,12,0,88,0,0,0,0,0,88,12,0,90,12,0,86,0,0,0,0,0
+    .byte 91,12,0,92,12,0,88,0,0,0,0,0,93,12,0,93,12,0,86,0,0,0,0,0
+    .byte 94,12,0,95,12,0,88,0,0,0,0,0,96,12,0,99,12,0,86,0,0,0,0,0
+    .byte 100,12,0,101,12,0,88,0,0,0,0,0,102,12,0,111,12,0,86,0,0,0,0,0
+    .byte 112,12,0,118,12,0,88,0,0,0,0,0,119,12,0,140,12,0,86,0,0,0,0,0
+    .byte 141,12,0,141,12,0,88,0,0,0,0,0,142,12,0,144,12,0,86,0,0,0,0,0
+    .byte 145,12,0,145,12,0,88,0,0,0,0,0,146,12,0,168,12,0,86,0,0,0,0,0
+    .byte 169,12,0,169,12,0,88,0,0,0,0,0,170,12,0,179,12,0,86,0,0,0,0,0
+    .byte 180,12,0,180,12,0,88,0,0,0,0,0,181,12,0,185,12,0,86,0,0,0,0,0
+    .byte 186,12,0,187,12,0,88,0,0,0,0,0,188,12,0,196,12,0,86,0,0,0,0,0
+    .byte 197,12,0,197,12,0,88,0,0,0,0,0,198,12,0,200,12,0,86,0,0,0,0,0
+    .byte 201,12,0,201,12,0,88,0,0,0,0,0,202,12,0,205,12,0,86,0,0,0,0,0
+    .byte 206,12,0,212,12,0,88,0,0,0,0,0,213,12,0,214,12,0,86,0,0,0,0,0
+    .byte 215,12,0,220,12,0,88,0,0,0,0,0,221,12,0,222,12,0,86,0,0,0,0,0
+    .byte 223,12,0,223,12,0,88,0,0,0,0,0,224,12,0,227,12,0,86,0,0,0,0,0
+    .byte 228,12,0,229,12,0,88,0,0,0,0,0,230,12,0,239,12,0,86,0,0,0,0,0
+    .byte 240,12,0,240,12,0,88,0,0,0,0,0,241,12,0,243,12,0,86,0,0,0,0,0
+    .byte 244,12,0,255,12,0,88,0,0,0,0,0,0,13,0,12,13,0,86,0,0,0,0,0
+    .byte 13,13,0,13,13,0,88,0,0,0,0,0,14,13,0,16,13,0,86,0,0,0,0,0
+    .byte 17,13,0,17,13,0,88,0,0,0,0,0,18,13,0,68,13,0,86,0,0,0,0,0
+    .byte 69,13,0,69,13,0,88,0,0,0,0,0,70,13,0,72,13,0,86,0,0,0,0,0
+    .byte 73,13,0,73,13,0,88,0,0,0,0,0,74,13,0,79,13,0,86,0,0,0,0,0
+    .byte 80,13,0,83,13,0,88,0,0,0,0,0,84,13,0,99,13,0,86,0,0,0,0,0
+    .byte 100,13,0,101,13,0,88,0,0,0,0,0,102,13,0,127,13,0,86,0,0,0,0,0
+    .byte 128,13,0,128,13,0,88,0,0,0,0,0,129,13,0,131,13,0,86,0,0,0,0,0
+    .byte 132,13,0,132,13,0,88,0,0,0,0,0,133,13,0,150,13,0,86,0,0,0,0,0
+    .byte 151,13,0,153,13,0,88,0,0,0,0,0,154,13,0,177,13,0,86,0,0,0,0,0
+    .byte 178,13,0,178,13,0,88,0,0,0,0,0,179,13,0,187,13,0,86,0,0,0,0,0
+    .byte 188,13,0,188,13,0,88,0,0,0,0,0,189,13,0,189,13,0,86,0,0,0,0,0
+    .byte 190,13,0,191,13,0,88,0,0,0,0,0,192,13,0,198,13,0,86,0,0,0,0,0
+    .byte 199,13,0,201,13,0,88,0,0,0,0,0,202,13,0,202,13,0,86,0,0,0,0,0
+    .byte 203,13,0,206,13,0,88,0,0,0,0,0,207,13,0,212,13,0,86,0,0,0,0,0
+    .byte 213,13,0,213,13,0,88,0,0,0,0,0,214,13,0,214,13,0,86,0,0,0,0,0
+    .byte 215,13,0,215,13,0,88,0,0,0,0,0,216,13,0,223,13,0,86,0,0,0,0,0
+    .byte 224,13,0,229,13,0,88,0,0,0,0,0,230,13,0,239,13,0,86,0,0,0,0,0
+    .byte 240,13,0,241,13,0,88,0,0,0,0,0,242,13,0,244,13,0,86,0,0,0,0,0
+    .byte 245,13,0,0,14,0,88,0,0,0,0,0,1,14,0,50,14,0,86,0,0,0,0,0
+    .byte 51,14,0,51,14,0,77,9,102,0,0,0,52,14,0,58,14,0,86,0,0,0,0,0
+    .byte 59,14,0,62,14,0,88,0,0,0,0,0,63,14,0,91,14,0,86,0,0,0,0,0
+    .byte 92,14,0,128,14,0,88,0,0,0,0,0,129,14,0,130,14,0,86,0,0,0,0,0
+    .byte 131,14,0,131,14,0,88,0,0,0,0,0,132,14,0,132,14,0,86,0,0,0,0,0
+    .byte 133,14,0,133,14,0,88,0,0,0,0,0,134,14,0,138,14,0,86,0,0,0,0,0
+    .byte 139,14,0,139,14,0,88,0,0,0,0,0,140,14,0,163,14,0,86,0,0,0,0,0
+    .byte 164,14,0,164,14,0,88,0,0,0,0,0,165,14,0,165,14,0,86,0,0,0,0,0
+    .byte 166,14,0,166,14,0,88,0,0,0,0,0,167,14,0,178,14,0,86,0,0,0,0,0
+    .byte 179,14,0,179,14,0,77,9,104,0,0,0,180,14,0,189,14,0,86,0,0,0,0,0
+    .byte 190,14,0,191,14,0,88,0,0,0,0,0,192,14,0,196,14,0,86,0,0,0,0,0
+    .byte 197,14,0,197,14,0,88,0,0,0,0,0,198,14,0,198,14,0,86,0,0,0,0,0
+    .byte 199,14,0,199,14,0,88,0,0,0,0,0,200,14,0,206,14,0,86,0,0,0,0,0
+    .byte 207,14,0,207,14,0,88,0,0,0,0,0,208,14,0,217,14,0,86,0,0,0,0,0
+    .byte 218,14,0,219,14,0,88,0,0,0,0,0,220,14,0,220,14,0,77,9,106,0,0,0
+    .byte 221,14,0,221,14,0,77,9,108,0,0,0,222,14,0,223,14,0,86,0,0,0,0,0
+    .byte 224,14,0,255,14,0,88,0,0,0,0,0,0,15,0,11,15,0,86,0,0,0,0,0
+    .byte 12,15,0,12,15,0,77,6,255,255,255,255,13,15,0,66,15,0,86,0,0,0,0,0
+    .byte 67,15,0,67,15,0,77,9,110,0,0,0,68,15,0,71,15,0,86,0,0,0,0,0
+    .byte 72,15,0,72,15,0,88,0,0,0,0,0,73,15,0,76,15,0,86,0,0,0,0,0
+    .byte 77,15,0,77,15,0,77,9,112,0,0,0,78,15,0,81,15,0,86,0,0,0,0,0
+    .byte 82,15,0,82,15,0,77,9,114,0,0,0,83,15,0,86,15,0,86,0,0,0,0,0
+    .byte 87,15,0,87,15,0,77,9,116,0,0,0,88,15,0,91,15,0,86,0,0,0,0,0
+    .byte 92,15,0,92,15,0,77,9,118,0,0,0,93,15,0,104,15,0,86,0,0,0,0,0
+    .byte 105,15,0,105,15,0,77,9,120,0,0,0,106,15,0,108,15,0,86,0,0,0,0,0
+    .byte 109,15,0,112,15,0,88,0,0,0,0,0,113,15,0,114,15,0,86,0,0,0,0,0
+    .byte 115,15,0,115,15,0,77,9,122,0,0,0,116,15,0,116,15,0,86,0,0,0,0,0
+    .byte 117,15,0,117,15,0,77,9,124,0,0,0,118,15,0,118,15,0,77,9,126,0,0,0
+    .byte 119,15,0,119,15,0,77,13,128,0,0,0,120,15,0,120,15,0,77,9,131,0,0,0
+    .byte 121,15,0,121,15,0,77,13,133,0,0,0,122,15,0,128,15,0,86,0,0,0,0,0
+    .byte 129,15,0,129,15,0,77,9,136,0,0,0,130,15,0,146,15,0,86,0,0,0,0,0
+    .byte 147,15,0,147,15,0,77,9,138,0,0,0,148,15,0,151,15,0,86,0,0,0,0,0
+    .byte 152,15,0,152,15,0,88,0,0,0,0,0,153,15,0,156,15,0,86,0,0,0,0,0
+    .byte 157,15,0,157,15,0,77,9,140,0,0,0,158,15,0,161,15,0,86,0,0,0,0,0
+    .byte 162,15,0,162,15,0,77,9,142,0,0,0,163,15,0,166,15,0,86,0,0,0,0,0
+    .byte 167,15,0,167,15,0,77,9,144,0,0,0,168,15,0,171,15,0,86,0,0,0,0,0
+    .byte 172,15,0,172,15,0,77,9,146,0,0,0,173,15,0,184,15,0,86,0,0,0,0,0
+    .byte 185,15,0,185,15,0,77,9,148,0,0,0,186,15,0,188,15,0,86,0,0,0,0,0
+    .byte 189,15,0,189,15,0,88,0,0,0,0,0,190,15,0,204,15,0,86,0,0,0,0,0
+    .byte 205,15,0,205,15,0,88,0,0,0,0,0,206,15,0,218,15,0,86,0,0,0,0,0
+    .byte 219,15,0,255,15,0,88,0,0,0,0,0,0,16,0,159,16,0,86,0,0,0,0,0
+    .byte 160,16,0,198,16,0,88,0,0,0,0,0,199,16,0,199,16,0,77,6,96,28,0,0
+    .byte 200,16,0,204,16,0,88,0,0,0,0,0,205,16,0,205,16,0,77,6,96,28,0,0
+    .byte 206,16,0,207,16,0,88,0,0,0,0,0,208,16,0,251,16,0,86,0,0,0,0,0
+    .byte 252,16,0,252,16,0,77,6,224,255,255,255,253,16,0,94,17,0,86,0,0,0,0,0
+    .byte 95,17,0,96,17,0,88,0,0,0,0,0,97,17,0,72,18,0,86,0,0,0,0,0
+    .byte 73,18,0,73,18,0,88,0,0,0,0,0,74,18,0,77,18,0,86,0,0,0,0,0
+    .byte 78,18,0,79,18,0,88,0,0,0,0,0,80,18,0,86,18,0,86,0,0,0,0,0
+    .byte 87,18,0,87,18,0,88,0,0,0,0,0,88,18,0,88,18,0,86,0,0,0,0,0
+    .byte 89,18,0,89,18,0,88,0,0,0,0,0,90,18,0,93,18,0,86,0,0,0,0,0
+    .byte 94,18,0,95,18,0,88,0,0,0,0,0,96,18,0,136,18,0,86,0,0,0,0,0
+    .byte 137,18,0,137,18,0,88,0,0,0,0,0,138,18,0,141,18,0,86,0,0,0,0,0
+    .byte 142,18,0,143,18,0,88,0,0,0,0,0,144,18,0,176,18,0,86,0,0,0,0,0
+    .byte 177,18,0,177,18,0,88,0,0,0,0,0,178,18,0,181,18,0,86,0,0,0,0,0
+    .byte 182,18,0,183,18,0,88,0,0,0,0,0,184,18,0,190,18,0,86,0,0,0,0,0
+    .byte 191,18,0,191,18,0,88,0,0,0,0,0,192,18,0,192,18,0,86,0,0,0,0,0
+    .byte 193,18,0,193,18,0,88,0,0,0,0,0,194,18,0,197,18,0,86,0,0,0,0,0
+    .byte 198,18,0,199,18,0,88,0,0,0,0,0,200,18,0,214,18,0,86,0,0,0,0,0
+    .byte 215,18,0,215,18,0,88,0,0,0,0,0,216,18,0,16,19,0,86,0,0,0,0,0
+    .byte 17,19,0,17,19,0,88,0,0,0,0,0,18,19,0,21,19,0,86,0,0,0,0,0
+    .byte 22,19,0,23,19,0,88,0,0,0,0,0,24,19,0,90,19,0,86,0,0,0,0,0
+    .byte 91,19,0,92,19,0,88,0,0,0,0,0,93,19,0,124,19,0,86,0,0,0,0,0
+    .byte 125,19,0,127,19,0,88,0,0,0,0,0,128,19,0,153,19,0,86,0,0,0,0,0
+    .byte 154,19,0,159,19,0,88,0,0,0,0,0,160,19,0,245,19,0,86,0,0,0,0,0
+    .byte 246,19,0,247,19,0,88,0,0,0,0,0,248,19,0,253,19,0,77,6,248,255,255,255
+    .byte 254,19,0,255,19,0,88,0,0,0,0,0,0,20,0,127,22,0,86,0,0,0,0,0
+    .byte 128,22,0,128,22,0,88,0,0,0,0,0,129,22,0,156,22,0,86,0,0,0,0,0
+    .byte 157,22,0,159,22,0,88,0,0,0,0,0,160,22,0,248,22,0,86,0,0,0,0,0
+    .byte 249,22,0,255,22,0,88,0,0,0,0,0,0,23,0,21,23,0,86,0,0,0,0,0
+    .byte 22,23,0,30,23,0,88,0,0,0,0,0,31,23,0,54,23,0,86,0,0,0,0,0
+    .byte 55,23,0,63,23,0,88,0,0,0,0,0,64,23,0,83,23,0,86,0,0,0,0,0
+    .byte 84,23,0,95,23,0,88,0,0,0,0,0,96,23,0,108,23,0,86,0,0,0,0,0
+    .byte 109,23,0,109,23,0,88,0,0,0,0,0,110,23,0,112,23,0,86,0,0,0,0,0
+    .byte 113,23,0,113,23,0,88,0,0,0,0,0,114,23,0,115,23,0,86,0,0,0,0,0
+    .byte 116,23,0,127,23,0,88,0,0,0,0,0,128,23,0,179,23,0,86,0,0,0,0,0
+    .byte 180,23,0,181,23,0,88,0,0,0,0,0,182,23,0,221,23,0,86,0,0,0,0,0
+    .byte 222,23,0,223,23,0,88,0,0,0,0,0,224,23,0,233,23,0,86,0,0,0,0,0
+    .byte 234,23,0,239,23,0,88,0,0,0,0,0,240,23,0,249,23,0,86,0,0,0,0,0
+    .byte 250,23,0,255,23,0,88,0,0,0,0,0,0,24,0,5,24,0,86,0,0,0,0,0
+    .byte 6,24,0,6,24,0,88,0,0,0,0,0,7,24,0,10,24,0,86,0,0,0,0,0
+    .byte 11,24,0,13,24,0,73,0,0,0,0,0,14,24,0,14,24,0,88,0,0,0,0,0
+    .byte 15,24,0,15,24,0,73,0,0,0,0,0,16,24,0,25,24,0,86,0,0,0,0,0
+    .byte 26,24,0,31,24,0,88,0,0,0,0,0,32,24,0,120,24,0,86,0,0,0,0,0
+    .byte 121,24,0,127,24,0,88,0,0,0,0,0,128,24,0,170,24,0,86,0,0,0,0,0
+    .byte 171,24,0,175,24,0,88,0,0,0,0,0,176,24,0,245,24,0,86,0,0,0,0,0
+    .byte 246,24,0,255,24,0,88,0,0,0,0,0,0,25,0,30,25,0,86,0,0,0,0,0
+    .byte 31,25,0,31,25,0,88,0,0,0,0,0,32,25,0,43,25,0,86,0,0,0,0,0
+    .byte 44,25,0,47,25,0,88,0,0,0,0,0,48,25,0,59,25,0,86,0,0,0,0,0
+    .byte 60,25,0,63,25,0,88,0,0,0,0,0,64,25,0,64,25,0,86,0,0,0,0,0
+    .byte 65,25,0,67,25,0,88,0,0,0,0,0,68,25,0,109,25,0,86,0,0,0,0,0
+    .byte 110,25,0,111,25,0,88,0,0,0,0,0,112,25,0,116,25,0,86,0,0,0,0,0
+    .byte 117,25,0,127,25,0,88,0,0,0,0,0,128,25,0,171,25,0,86,0,0,0,0,0
+    .byte 172,25,0,175,25,0,88,0,0,0,0,0,176,25,0,201,25,0,86,0,0,0,0,0
+    .byte 202,25,0,207,25,0,88,0,0,0,0,0,208,25,0,218,25,0,86,0,0,0,0,0
+    .byte 219,25,0,221,25,0,88,0,0,0,0,0,222,25,0,27,26,0,86,0,0,0,0,0
+    .byte 28,26,0,29,26,0,88,0,0,0,0,0,30,26,0,94,26,0,86,0,0,0,0,0
+    .byte 95,26,0,95,26,0,88,0,0,0,0,0,96,26,0,124,26,0,86,0,0,0,0,0
+    .byte 125,26,0,126,26,0,88,0,0,0,0,0,127,26,0,137,26,0,86,0,0,0,0,0
+    .byte 138,26,0,143,26,0,88,0,0,0,0,0,144,26,0,153,26,0,86,0,0,0,0,0
+    .byte 154,26,0,159,26,0,88,0,0,0,0,0,160,26,0,173,26,0,86,0,0,0,0,0
+    .byte 174,26,0,175,26,0,88,0,0,0,0,0,176,26,0,206,26,0,86,0,0,0,0,0
+    .byte 207,26,0,255,26,0,88,0,0,0,0,0,0,27,0,76,27,0,86,0,0,0,0,0
+    .byte 77,27,0,79,27,0,88,0,0,0,0,0,80,27,0,126,27,0,86,0,0,0,0,0
+    .byte 127,27,0,127,27,0,88,0,0,0,0,0,128,27,0,243,27,0,86,0,0,0,0,0
+    .byte 244,27,0,251,27,0,88,0,0,0,0,0,252,27,0,55,28,0,86,0,0,0,0,0
+    .byte 56,28,0,58,28,0,88,0,0,0,0,0,59,28,0,73,28,0,86,0,0,0,0,0
+    .byte 74,28,0,76,28,0,88,0,0,0,0,0,77,28,0,127,28,0,86,0,0,0,0,0
+    .byte 128,28,0,128,28,0,77,6,178,231,255,255,129,28,0,129,28,0,77,6,179,231,255,255
+    .byte 130,28,0,130,28,0,77,6,188,231,255,255,131,28,0,131,28,0,77,6,190,231,255,255
+    .byte 132,28,0,133,28,0,77,5,150,0,0,0,134,28,0,134,28,0,77,6,196,231,255,255
+    .byte 135,28,0,135,28,0,77,6,220,231,255,255,136,28,0,136,28,0,77,6,195,137,0,0
+    .byte 137,28,0,143,28,0,88,0,0,0,0,0,144,28,0,186,28,0,77,6,64,244,255,255
+    .byte 187,28,0,188,28,0,88,0,0,0,0,0,189,28,0,191,28,0,77,6,64,244,255,255
+    .byte 192,28,0,199,28,0,86,0,0,0,0,0,200,28,0,207,28,0,88,0,0,0,0,0
+    .byte 208,28,0,250,28,0,86,0,0,0,0,0,251,28,0,255,28,0,88,0,0,0,0,0
+    .byte 0,29,0,43,29,0,86,0,0,0,0,0,44,29,0,44,29,0,77,6,53,227,255,255
+    .byte 45,29,0,45,29,0,77,6,185,227,255,255,46,29,0,46,29,0,77,6,52,227,255,255
+    .byte 47,29,0,47,29,0,86,0,0,0,0,0,48,29,0,49,29,0,77,6,52,227,255,255
+    .byte 50,29,0,50,29,0,77,6,171,228,255,255,51,29,0,58,29,0,77,6,52,227,255,255
+    .byte 59,29,0,59,29,0,86,0,0,0,0,0,60,29,0,60,29,0,77,6,51,227,255,255
+    .byte 61,29,0,61,29,0,77,6,230,228,255,255,62,29,0,62,29,0,77,6,50,227,255,255
+    .byte 63,29,0,63,29,0,77,6,51,227,255,255,64,29,0,65,29,0,77,6,52,227,255,255
+    .byte 66,29,0,66,29,0,77,6,53,227,255,255,67,29,0,67,29,0,77,6,30,227,255,255
+    .byte 68,29,0,69,29,0,77,6,12,229,255,255,70,29,0,70,29,0,77,6,188,255,255,255
+    .byte 71,29,0,71,29,0,77,6,27,227,255,255,72,29,0,73,29,0,77,6,28,227,255,255
+    .byte 74,29,0,74,29,0,77,6,15,229,255,255,75,29,0,76,29,0,77,6,16,229,255,255
+    .byte 77,29,0,77,29,0,77,6,26,227,255,255,78,29,0,78,29,0,86,0,0,0,0,0
+    .byte 79,29,0,79,29,0,77,6,28,227,255,255,80,29,0,80,29,0,77,6,29,227,255,255
+    .byte 81,29,0,81,29,0,77,6,250,227,255,255,82,29,0,82,29,0,77,6,29,227,255,255
+    .byte 83,29,0,83,29,0,77,6,1,229,255,255,84,29,0,85,29,0,77,6,194,255,255,255
+    .byte 86,29,0,86,29,0,77,6,26,227,255,255,87,29,0,88,29,0,77,6,29,227,255,255
+    .byte 89,29,0,89,29,0,77,6,196,255,255,255,90,29,0,90,29,0,77,6,21,229,255,255
+    .byte 91,29,0,91,29,0,77,6,27,227,255,255,92,29,0,92,29,0,77,6,201,255,255,255
+    .byte 93,29,0,95,29,0,77,6,85,230,255,255,96,29,0,97,29,0,77,6,102,230,255,255
+    .byte 98,29,0,98,29,0,77,6,7,227,255,255,99,29,0,99,29,0,77,6,15,227,255,255
+    .byte 100,29,0,101,29,0,77,6,17,227,255,255,102,29,0,103,29,0,77,6,76,230,255,255
+    .byte 104,29,0,104,29,0,77,6,89,230,255,255,105,29,0,106,29,0,77,6,93,230,255,255
+    .byte 107,29,0,119,29,0,86,0,0,0,0,0,120,29,0,120,29,0,77,6,197,230,255,255
+    .byte 121,29,0,154,29,0,86,0,0,0,0,0,155,29,0,155,29,0,77,6,183,228,255,255
+    .byte 156,29,0,156,29,0,77,6,199,226,255,255,157,29,0,157,29,0,77,6,184,228,255,255
+    .byte 158,29,0,158,29,0,77,6,82,227,255,255,159,29,0,159,29,0,77,6,189,228,255,255
+    .byte 160,29,0,160,29,0,77,6,198,226,255,255,161,29,0,161,29,0,77,6,190,228,255,255
+    .byte 162,29,0,162,29,0,77,6,191,228,255,255,163,29,0,163,29,0,77,6,194,228,255,255
+    .byte 164,29,0,166,29,0,77,6,196,228,255,255,167,29,0,167,29,0,77,6,212,255,255,255
+    .byte 168,29,0,168,29,0,77,6,245,228,255,255,169,29,0,169,29,0,77,6,196,228,255,255
+    .byte 170,29,0,170,29,0,77,6,219,255,255,255,171,29,0,171,29,0,77,6,244,228,255,255
+    .byte 172,29,0,172,29,0,77,6,197,228,255,255,173,29,0,173,29,0,77,6,195,228,255,255
+    .byte 174,29,0,177,29,0,77,6,196,228,255,255,178,29,0,178,29,0,77,6,198,228,255,255
+    .byte 179,29,0,180,29,0,77,6,207,228,255,255,181,29,0,181,29,0,77,6,246,227,255,255
+    .byte 182,29,0,183,29,0,77,6,211,228,255,255,184,29,0,184,29,0,77,6,100,255,255,255
+    .byte 185,29,0,186,29,0,77,6,210,228,255,255,187,29,0,187,29,0,77,6,191,226,255,255
+    .byte 188,29,0,190,29,0,77,6,212,228,255,255,191,29,0,191,29,0,77,6,249,229,255,255
+    .byte 192,29,0,255,29,0,86,0,0,0,0,0,0,30,0,0,30,0,77,6,1,0,0,0
+    .byte 1,30,0,1,30,0,86,0,0,0,0,0,2,30,0,2,30,0,77,6,1,0,0,0
+    .byte 3,30,0,3,30,0,86,0,0,0,0,0,4,30,0,4,30,0,77,6,1,0,0,0
+    .byte 5,30,0,5,30,0,86,0,0,0,0,0,6,30,0,6,30,0,77,6,1,0,0,0
+    .byte 7,30,0,7,30,0,86,0,0,0,0,0,8,30,0,8,30,0,77,6,1,0,0,0
+    .byte 9,30,0,9,30,0,86,0,0,0,0,0,10,30,0,10,30,0,77,6,1,0,0,0
+    .byte 11,30,0,11,30,0,86,0,0,0,0,0,12,30,0,12,30,0,77,6,1,0,0,0
+    .byte 13,30,0,13,30,0,86,0,0,0,0,0,14,30,0,14,30,0,77,6,1,0,0,0
+    .byte 15,30,0,15,30,0,86,0,0,0,0,0,16,30,0,16,30,0,77,6,1,0,0,0
+    .byte 17,30,0,17,30,0,86,0,0,0,0,0,18,30,0,18,30,0,77,6,1,0,0,0
+    .byte 19,30,0,19,30,0,86,0,0,0,0,0,20,30,0,20,30,0,77,6,1,0,0,0
+    .byte 21,30,0,21,30,0,86,0,0,0,0,0,22,30,0,22,30,0,77,6,1,0,0,0
+    .byte 23,30,0,23,30,0,86,0,0,0,0,0,24,30,0,24,30,0,77,6,1,0,0,0
+    .byte 25,30,0,25,30,0,86,0,0,0,0,0,26,30,0,26,30,0,77,6,1,0,0,0
+    .byte 27,30,0,27,30,0,86,0,0,0,0,0,28,30,0,28,30,0,77,6,1,0,0,0
+    .byte 29,30,0,29,30,0,86,0,0,0,0,0,30,30,0,30,30,0,77,6,1,0,0,0
+    .byte 31,30,0,31,30,0,86,0,0,0,0,0,32,30,0,32,30,0,77,6,1,0,0,0
+    .byte 33,30,0,33,30,0,86,0,0,0,0,0,34,30,0,34,30,0,77,6,1,0,0,0
+    .byte 35,30,0,35,30,0,86,0,0,0,0,0,36,30,0,36,30,0,77,6,1,0,0,0
+    .byte 37,30,0,37,30,0,86,0,0,0,0,0,38,30,0,38,30,0,77,6,1,0,0,0
+    .byte 39,30,0,39,30,0,86,0,0,0,0,0,40,30,0,40,30,0,77,6,1,0,0,0
+    .byte 41,30,0,41,30,0,86,0,0,0,0,0,42,30,0,42,30,0,77,6,1,0,0,0
+    .byte 43,30,0,43,30,0,86,0,0,0,0,0,44,30,0,44,30,0,77,6,1,0,0,0
+    .byte 45,30,0,45,30,0,86,0,0,0,0,0,46,30,0,46,30,0,77,6,1,0,0,0
+    .byte 47,30,0,47,30,0,86,0,0,0,0,0,48,30,0,48,30,0,77,6,1,0,0,0
+    .byte 49,30,0,49,30,0,86,0,0,0,0,0,50,30,0,50,30,0,77,6,1,0,0,0
+    .byte 51,30,0,51,30,0,86,0,0,0,0,0,52,30,0,52,30,0,77,6,1,0,0,0
+    .byte 53,30,0,53,30,0,86,0,0,0,0,0,54,30,0,54,30,0,77,6,1,0,0,0
+    .byte 55,30,0,55,30,0,86,0,0,0,0,0,56,30,0,56,30,0,77,6,1,0,0,0
+    .byte 57,30,0,57,30,0,86,0,0,0,0,0,58,30,0,58,30,0,77,6,1,0,0,0
+    .byte 59,30,0,59,30,0,86,0,0,0,0,0,60,30,0,60,30,0,77,6,1,0,0,0
+    .byte 61,30,0,61,30,0,86,0,0,0,0,0,62,30,0,62,30,0,77,6,1,0,0,0
+    .byte 63,30,0,63,30,0,86,0,0,0,0,0,64,30,0,64,30,0,77,6,1,0,0,0
+    .byte 65,30,0,65,30,0,86,0,0,0,0,0,66,30,0,66,30,0,77,6,1,0,0,0
+    .byte 67,30,0,67,30,0,86,0,0,0,0,0,68,30,0,68,30,0,77,6,1,0,0,0
+    .byte 69,30,0,69,30,0,86,0,0,0,0,0,70,30,0,70,30,0,77,6,1,0,0,0
+    .byte 71,30,0,71,30,0,86,0,0,0,0,0,72,30,0,72,30,0,77,6,1,0,0,0
+    .byte 73,30,0,73,30,0,86,0,0,0,0,0,74,30,0,74,30,0,77,6,1,0,0,0
+    .byte 75,30,0,75,30,0,86,0,0,0,0,0,76,30,0,76,30,0,77,6,1,0,0,0
+    .byte 77,30,0,77,30,0,86,0,0,0,0,0,78,30,0,78,30,0,77,6,1,0,0,0
+    .byte 79,30,0,79,30,0,86,0,0,0,0,0,80,30,0,80,30,0,77,6,1,0,0,0
+    .byte 81,30,0,81,30,0,86,0,0,0,0,0,82,30,0,82,30,0,77,6,1,0,0,0
+    .byte 83,30,0,83,30,0,86,0,0,0,0,0,84,30,0,84,30,0,77,6,1,0,0,0
+    .byte 85,30,0,85,30,0,86,0,0,0,0,0,86,30,0,86,30,0,77,6,1,0,0,0
+    .byte 87,30,0,87,30,0,86,0,0,0,0,0,88,30,0,88,30,0,77,6,1,0,0,0
+    .byte 89,30,0,89,30,0,86,0,0,0,0,0,90,30,0,90,30,0,77,6,1,0,0,0
+    .byte 91,30,0,91,30,0,86,0,0,0,0,0,92,30,0,92,30,0,77,6,1,0,0,0
+    .byte 93,30,0,93,30,0,86,0,0,0,0,0,94,30,0,94,30,0,77,6,1,0,0,0
+    .byte 95,30,0,95,30,0,86,0,0,0,0,0,96,30,0,96,30,0,77,6,1,0,0,0
+    .byte 97,30,0,97,30,0,86,0,0,0,0,0,98,30,0,98,30,0,77,6,1,0,0,0
+    .byte 99,30,0,99,30,0,86,0,0,0,0,0,100,30,0,100,30,0,77,6,1,0,0,0
+    .byte 101,30,0,101,30,0,86,0,0,0,0,0,102,30,0,102,30,0,77,6,1,0,0,0
+    .byte 103,30,0,103,30,0,86,0,0,0,0,0,104,30,0,104,30,0,77,6,1,0,0,0
+    .byte 105,30,0,105,30,0,86,0,0,0,0,0,106,30,0,106,30,0,77,6,1,0,0,0
+    .byte 107,30,0,107,30,0,86,0,0,0,0,0,108,30,0,108,30,0,77,6,1,0,0,0
+    .byte 109,30,0,109,30,0,86,0,0,0,0,0,110,30,0,110,30,0,77,6,1,0,0,0
+    .byte 111,30,0,111,30,0,86,0,0,0,0,0,112,30,0,112,30,0,77,6,1,0,0,0
+    .byte 113,30,0,113,30,0,86,0,0,0,0,0,114,30,0,114,30,0,77,6,1,0,0,0
+    .byte 115,30,0,115,30,0,86,0,0,0,0,0,116,30,0,116,30,0,77,6,1,0,0,0
+    .byte 117,30,0,117,30,0,86,0,0,0,0,0,118,30,0,118,30,0,77,6,1,0,0,0
+    .byte 119,30,0,119,30,0,86,0,0,0,0,0,120,30,0,120,30,0,77,6,1,0,0,0
+    .byte 121,30,0,121,30,0,86,0,0,0,0,0,122,30,0,122,30,0,77,6,1,0,0,0
+    .byte 123,30,0,123,30,0,86,0,0,0,0,0,124,30,0,124,30,0,77,6,1,0,0,0
+    .byte 125,30,0,125,30,0,86,0,0,0,0,0,126,30,0,126,30,0,77,6,1,0,0,0
+    .byte 127,30,0,127,30,0,86,0,0,0,0,0,128,30,0,128,30,0,77,6,1,0,0,0
+    .byte 129,30,0,129,30,0,86,0,0,0,0,0,130,30,0,130,30,0,77,6,1,0,0,0
+    .byte 131,30,0,131,30,0,86,0,0,0,0,0,132,30,0,132,30,0,77,6,1,0,0,0
+    .byte 133,30,0,133,30,0,86,0,0,0,0,0,134,30,0,134,30,0,77,6,1,0,0,0
+    .byte 135,30,0,135,30,0,86,0,0,0,0,0,136,30,0,136,30,0,77,6,1,0,0,0
+    .byte 137,30,0,137,30,0,86,0,0,0,0,0,138,30,0,138,30,0,77,6,1,0,0,0
+    .byte 139,30,0,139,30,0,86,0,0,0,0,0,140,30,0,140,30,0,77,6,1,0,0,0
+    .byte 141,30,0,141,30,0,86,0,0,0,0,0,142,30,0,142,30,0,77,6,1,0,0,0
+    .byte 143,30,0,143,30,0,86,0,0,0,0,0,144,30,0,144,30,0,77,6,1,0,0,0
+    .byte 145,30,0,145,30,0,86,0,0,0,0,0,146,30,0,146,30,0,77,6,1,0,0,0
+    .byte 147,30,0,147,30,0,86,0,0,0,0,0,148,30,0,148,30,0,77,6,1,0,0,0
+    .byte 149,30,0,153,30,0,86,0,0,0,0,0,154,30,0,154,30,0,77,9,151,0,0,0
+    .byte 155,30,0,155,30,0,77,6,198,255,255,255,156,30,0,157,30,0,86,0,0,0,0,0
+    .byte 158,30,0,158,30,0,77,6,65,226,255,255,159,30,0,159,30,0,86,0,0,0,0,0
+    .byte 160,30,0,160,30,0,77,6,1,0,0,0,161,30,0,161,30,0,86,0,0,0,0,0
+    .byte 162,30,0,162,30,0,77,6,1,0,0,0,163,30,0,163,30,0,86,0,0,0,0,0
+    .byte 164,30,0,164,30,0,77,6,1,0,0,0,165,30,0,165,30,0,86,0,0,0,0,0
+    .byte 166,30,0,166,30,0,77,6,1,0,0,0,167,30,0,167,30,0,86,0,0,0,0,0
+    .byte 168,30,0,168,30,0,77,6,1,0,0,0,169,30,0,169,30,0,86,0,0,0,0,0
+    .byte 170,30,0,170,30,0,77,6,1,0,0,0,171,30,0,171,30,0,86,0,0,0,0,0
+    .byte 172,30,0,172,30,0,77,6,1,0,0,0,173,30,0,173,30,0,86,0,0,0,0,0
+    .byte 174,30,0,174,30,0,77,6,1,0,0,0,175,30,0,175,30,0,86,0,0,0,0,0
+    .byte 176,30,0,176,30,0,77,6,1,0,0,0,177,30,0,177,30,0,86,0,0,0,0,0
+    .byte 178,30,0,178,30,0,77,6,1,0,0,0,179,30,0,179,30,0,86,0,0,0,0,0
+    .byte 180,30,0,180,30,0,77,6,1,0,0,0,181,30,0,181,30,0,86,0,0,0,0,0
+    .byte 182,30,0,182,30,0,77,6,1,0,0,0,183,30,0,183,30,0,86,0,0,0,0,0
+    .byte 184,30,0,184,30,0,77,6,1,0,0,0,185,30,0,185,30,0,86,0,0,0,0,0
+    .byte 186,30,0,186,30,0,77,6,1,0,0,0,187,30,0,187,30,0,86,0,0,0,0,0
+    .byte 188,30,0,188,30,0,77,6,1,0,0,0,189,30,0,189,30,0,86,0,0,0,0,0
+    .byte 190,30,0,190,30,0,77,6,1,0,0,0,191,30,0,191,30,0,86,0,0,0,0,0
+    .byte 192,30,0,192,30,0,77,6,1,0,0,0,193,30,0,193,30,0,86,0,0,0,0,0
+    .byte 194,30,0,194,30,0,77,6,1,0,0,0,195,30,0,195,30,0,86,0,0,0,0,0
+    .byte 196,30,0,196,30,0,77,6,1,0,0,0,197,30,0,197,30,0,86,0,0,0,0,0
+    .byte 198,30,0,198,30,0,77,6,1,0,0,0,199,30,0,199,30,0,86,0,0,0,0,0
+    .byte 200,30,0,200,30,0,77,6,1,0,0,0,201,30,0,201,30,0,86,0,0,0,0,0
+    .byte 202,30,0,202,30,0,77,6,1,0,0,0,203,30,0,203,30,0,86,0,0,0,0,0
+    .byte 204,30,0,204,30,0,77,6,1,0,0,0,205,30,0,205,30,0,86,0,0,0,0,0
+    .byte 206,30,0,206,30,0,77,6,1,0,0,0,207,30,0,207,30,0,86,0,0,0,0,0
+    .byte 208,30,0,208,30,0,77,6,1,0,0,0,209,30,0,209,30,0,86,0,0,0,0,0
+    .byte 210,30,0,210,30,0,77,6,1,0,0,0,211,30,0,211,30,0,86,0,0,0,0,0
+    .byte 212,30,0,212,30,0,77,6,1,0,0,0,213,30,0,213,30,0,86,0,0,0,0,0
+    .byte 214,30,0,214,30,0,77,6,1,0,0,0,215,30,0,215,30,0,86,0,0,0,0,0
+    .byte 216,30,0,216,30,0,77,6,1,0,0,0,217,30,0,217,30,0,86,0,0,0,0,0
+    .byte 218,30,0,218,30,0,77,6,1,0,0,0,219,30,0,219,30,0,86,0,0,0,0,0
+    .byte 220,30,0,220,30,0,77,6,1,0,0,0,221,30,0,221,30,0,86,0,0,0,0,0
+    .byte 222,30,0,222,30,0,77,6,1,0,0,0,223,30,0,223,30,0,86,0,0,0,0,0
+    .byte 224,30,0,224,30,0,77,6,1,0,0,0,225,30,0,225,30,0,86,0,0,0,0,0
+    .byte 226,30,0,226,30,0,77,6,1,0,0,0,227,30,0,227,30,0,86,0,0,0,0,0
+    .byte 228,30,0,228,30,0,77,6,1,0,0,0,229,30,0,229,30,0,86,0,0,0,0,0
+    .byte 230,30,0,230,30,0,77,6,1,0,0,0,231,30,0,231,30,0,86,0,0,0,0,0
+    .byte 232,30,0,232,30,0,77,6,1,0,0,0,233,30,0,233,30,0,86,0,0,0,0,0
+    .byte 234,30,0,234,30,0,77,6,1,0,0,0,235,30,0,235,30,0,86,0,0,0,0,0
+    .byte 236,30,0,236,30,0,77,6,1,0,0,0,237,30,0,237,30,0,86,0,0,0,0,0
+    .byte 238,30,0,238,30,0,77,6,1,0,0,0,239,30,0,239,30,0,86,0,0,0,0,0
+    .byte 240,30,0,240,30,0,77,6,1,0,0,0,241,30,0,241,30,0,86,0,0,0,0,0
+    .byte 242,30,0,242,30,0,77,6,1,0,0,0,243,30,0,243,30,0,86,0,0,0,0,0
+    .byte 244,30,0,244,30,0,77,6,1,0,0,0,245,30,0,245,30,0,86,0,0,0,0,0
+    .byte 246,30,0,246,30,0,77,6,1,0,0,0,247,30,0,247,30,0,86,0,0,0,0,0
+    .byte 248,30,0,248,30,0,77,6,1,0,0,0,249,30,0,249,30,0,86,0,0,0,0,0
+    .byte 250,30,0,250,30,0,77,6,1,0,0,0,251,30,0,251,30,0,86,0,0,0,0,0
+    .byte 252,30,0,252,30,0,77,6,1,0,0,0,253,30,0,253,30,0,86,0,0,0,0,0
+    .byte 254,30,0,254,30,0,77,6,1,0,0,0,255,30,0,7,31,0,86,0,0,0,0,0
+    .byte 8,31,0,15,31,0,77,6,248,255,255,255,16,31,0,21,31,0,86,0,0,0,0,0
+    .byte 22,31,0,23,31,0,88,0,0,0,0,0,24,31,0,29,31,0,77,6,248,255,255,255
+    .byte 30,31,0,31,31,0,88,0,0,0,0,0,32,31,0,39,31,0,86,0,0,0,0,0
+    .byte 40,31,0,47,31,0,77,6,248,255,255,255,48,31,0,55,31,0,86,0,0,0,0,0
+    .byte 56,31,0,63,31,0,77,6,248,255,255,255,64,31,0,69,31,0,86,0,0,0,0,0
+    .byte 70,31,0,71,31,0,88,0,0,0,0,0,72,31,0,77,31,0,77,6,248,255,255,255
+    .byte 78,31,0,79,31,0,88,0,0,0,0,0,80,31,0,87,31,0,86,0,0,0,0,0
+    .byte 88,31,0,88,31,0,88,0,0,0,0,0,89,31,0,89,31,0,77,6,248,255,255,255
+    .byte 90,31,0,90,31,0,88,0,0,0,0,0,91,31,0,91,31,0,77,6,248,255,255,255
+    .byte 92,31,0,92,31,0,88,0,0,0,0,0,93,31,0,93,31,0,77,6,248,255,255,255
+    .byte 94,31,0,94,31,0,88,0,0,0,0,0,95,31,0,95,31,0,77,6,248,255,255,255
+    .byte 96,31,0,103,31,0,86,0,0,0,0,0,104,31,0,111,31,0,77,6,248,255,255,255
+    .byte 112,31,0,112,31,0,86,0,0,0,0,0,113,31,0,113,31,0,77,6,59,228,255,255
+    .byte 114,31,0,114,31,0,86,0,0,0,0,0,115,31,0,115,31,0,77,6,58,228,255,255
+    .byte 116,31,0,116,31,0,86,0,0,0,0,0,117,31,0,117,31,0,77,6,57,228,255,255
+    .byte 118,31,0,118,31,0,86,0,0,0,0,0,119,31,0,119,31,0,77,6,56,228,255,255
+    .byte 120,31,0,120,31,0,86,0,0,0,0,0,121,31,0,121,31,0,77,6,83,228,255,255
+    .byte 122,31,0,122,31,0,86,0,0,0,0,0,123,31,0,123,31,0,77,6,82,228,255,255
+    .byte 124,31,0,124,31,0,86,0,0,0,0,0,125,31,0,125,31,0,77,6,81,228,255,255
+    .byte 126,31,0,127,31,0,88,0,0,0,0,0,128,31,0,128,31,0,77,9,153,0,0,0
+    .byte 129,31,0,129,31,0,77,9,155,0,0,0,130,31,0,130,31,0,77,9,157,0,0,0
+    .byte 131,31,0,131,31,0,77,9,159,0,0,0,132,31,0,132,31,0,77,9,161,0,0,0
+    .byte 133,31,0,133,31,0,77,9,163,0,0,0,134,31,0,134,31,0,77,9,165,0,0,0
+    .byte 135,31,0,135,31,0,77,9,167,0,0,0,136,31,0,136,31,0,77,9,153,0,0,0
+    .byte 137,31,0,137,31,0,77,9,155,0,0,0,138,31,0,138,31,0,77,9,157,0,0,0
+    .byte 139,31,0,139,31,0,77,9,159,0,0,0,140,31,0,140,31,0,77,9,161,0,0,0
+    .byte 141,31,0,141,31,0,77,9,163,0,0,0,142,31,0,142,31,0,77,9,165,0,0,0
+    .byte 143,31,0,143,31,0,77,9,167,0,0,0,144,31,0,144,31,0,77,9,169,0,0,0
+    .byte 145,31,0,145,31,0,77,9,171,0,0,0,146,31,0,146,31,0,77,9,173,0,0,0
+    .byte 147,31,0,147,31,0,77,9,175,0,0,0,148,31,0,148,31,0,77,9,177,0,0,0
+    .byte 149,31,0,149,31,0,77,9,179,0,0,0,150,31,0,150,31,0,77,9,181,0,0,0
+    .byte 151,31,0,151,31,0,77,9,183,0,0,0,152,31,0,152,31,0,77,9,169,0,0,0
+    .byte 153,31,0,153,31,0,77,9,171,0,0,0,154,31,0,154,31,0,77,9,173,0,0,0
+    .byte 155,31,0,155,31,0,77,9,175,0,0,0,156,31,0,156,31,0,77,9,177,0,0,0
+    .byte 157,31,0,157,31,0,77,9,179,0,0,0,158,31,0,158,31,0,77,9,181,0,0,0
+    .byte 159,31,0,159,31,0,77,9,183,0,0,0,160,31,0,160,31,0,77,9,185,0,0,0
+    .byte 161,31,0,161,31,0,77,9,187,0,0,0,162,31,0,162,31,0,77,9,189,0,0,0
+    .byte 163,31,0,163,31,0,77,9,191,0,0,0,164,31,0,164,31,0,77,9,193,0,0,0
+    .byte 165,31,0,165,31,0,77,9,195,0,0,0,166,31,0,166,31,0,77,9,197,0,0,0
+    .byte 167,31,0,167,31,0,77,9,199,0,0,0,168,31,0,168,31,0,77,9,185,0,0,0
+    .byte 169,31,0,169,31,0,77,9,187,0,0,0,170,31,0,170,31,0,77,9,189,0,0,0
+    .byte 171,31,0,171,31,0,77,9,191,0,0,0,172,31,0,172,31,0,77,9,193,0,0,0
+    .byte 173,31,0,173,31,0,77,9,195,0,0,0,174,31,0,174,31,0,77,9,197,0,0,0
+    .byte 175,31,0,175,31,0,77,9,199,0,0,0,176,31,0,177,31,0,86,0,0,0,0,0
+    .byte 178,31,0,178,31,0,77,9,201,0,0,0,179,31,0,179,31,0,77,9,203,0,0,0
+    .byte 180,31,0,180,31,0,77,9,205,0,0,0,181,31,0,181,31,0,88,0,0,0,0,0
+    .byte 182,31,0,182,31,0,86,0,0,0,0,0,183,31,0,183,31,0,77,9,207,0,0,0
+    .byte 184,31,0,185,31,0,77,6,248,255,255,255,186,31,0,186,31,0,77,6,182,255,255,255
+    .byte 187,31,0,187,31,0,77,6,241,227,255,255,188,31,0,188,31,0,77,9,203,0,0,0
+    .byte 189,31,0,189,31,0,51,9,209,0,0,0,190,31,0,190,31,0,77,6,251,227,255,255
+    .byte 191,31,0,191,31,0,51,9,209,0,0,0,192,31,0,192,31,0,51,9,211,0,0,0
+    .byte 193,31,0,193,31,0,51,13,213,0,0,0,194,31,0,194,31,0,77,9,216,0,0,0
+    .byte 195,31,0,195,31,0,77,9,218,0,0,0,196,31,0,196,31,0,77,9,220,0,0,0
+    .byte 197,31,0,197,31,0,88,0,0,0,0,0,198,31,0,198,31,0,86,0,0,0,0,0
+    .byte 199,31,0,199,31,0,77,9,222,0,0,0,200,31,0,200,31,0,77,6,170,255,255,255
+    .byte 201,31,0,201,31,0,77,6,228,227,255,255,202,31,0,202,31,0,77,6,170,255,255,255
+    .byte 203,31,0,203,31,0,77,6,227,227,255,255,204,31,0,204,31,0,77,9,218,0,0,0
+    .byte 205,31,0,205,31,0,51,13,224,0,0,0,206,31,0,206,31,0,51,13,227,0,0,0
+    .byte 207,31,0,207,31,0,51,13,230,0,0,0,208,31,0,210,31,0,86,0,0,0,0,0
+    .byte 211,31,0,211,31,0,77,6,189,227,255,255,212,31,0,213,31,0,88,0,0,0,0,0
+    .byte 214,31,0,215,31,0,86,0,0,0,0,0,216,31,0,217,31,0,77,6,248,255,255,255
+    .byte 218,31,0,218,31,0,77,6,156,255,255,255,219,31,0,219,31,0,77,6,212,227,255,255
+    .byte 220,31,0,220,31,0,88,0,0,0,0,0,221,31,0,221,31,0,51,13,233,0,0,0
+    .byte 222,31,0,222,31,0,51,13,236,0,0,0,223,31,0,223,31,0,51,13,239,0,0,0
+    .byte 224,31,0,226,31,0,86,0,0,0,0,0,227,31,0,227,31,0,77,6,205,227,255,255
+    .byte 228,31,0,231,31,0,86,0,0,0,0,0,232,31,0,233,31,0,77,6,248,255,255,255
+    .byte 234,31,0,234,31,0,77,6,144,255,255,255,235,31,0,235,31,0,77,6,226,227,255,255
+    .byte 236,31,0,236,31,0,77,6,249,255,255,255,237,31,0,237,31,0,51,13,242,0,0,0
+    .byte 238,31,0,238,31,0,51,13,51,0,0,0,239,31,0,239,31,0,51,6,113,224,255,255
+    .byte 240,31,0,241,31,0,88,0,0,0,0,0,242,31,0,242,31,0,77,9,245,0,0,0
+    .byte 243,31,0,243,31,0,77,9,247,0,0,0,244,31,0,244,31,0,77,9,249,0,0,0
+    .byte 245,31,0,245,31,0,88,0,0,0,0,0,246,31,0,246,31,0,86,0,0,0,0,0
+    .byte 247,31,0,247,31,0,77,9,251,0,0,0,248,31,0,248,31,0,77,6,128,255,255,255
+    .byte 249,31,0,249,31,0,77,6,211,227,255,255,250,31,0,250,31,0,77,6,130,255,255,255
+    .byte 251,31,0,251,31,0,77,6,211,227,255,255,252,31,0,252,31,0,77,9,247,0,0,0
+    .byte 253,31,0,253,31,0,51,9,4,0,0,0,254,31,0,254,31,0,51,9,253,0,0,0
+    .byte 255,31,0,255,31,0,88,0,0,0,0,0,0,32,0,10,32,0,51,5,255,0,0,0
+    .byte 11,32,0,11,32,0,73,0,0,0,0,0,12,32,0,13,32,0,68,1,0,1,0,0
+    .byte 14,32,0,15,32,0,88,0,0,0,0,0,16,32,0,16,32,0,86,0,0,0,0,0
+    .byte 17,32,0,17,32,0,77,6,255,255,255,255,18,32,0,22,32,0,86,0,0,0,0,0
+    .byte 23,32,0,23,32,0,51,9,0,1,0,0,24,32,0,35,32,0,86,0,0,0,0,0
+    .byte 36,32,0,38,32,0,88,0,0,0,0,0,39,32,0,39,32,0,86,0,0,0,0,0
+    .byte 40,32,0,46,32,0,88,0,0,0,0,0,47,32,0,47,32,0,51,6,241,223,255,255
+    .byte 48,32,0,50,32,0,86,0,0,0,0,0,51,32,0,51,32,0,77,9,2,1,0,0
+    .byte 52,32,0,52,32,0,77,13,4,1,0,0,53,32,0,53,32,0,86,0,0,0,0,0
+    .byte 54,32,0,54,32,0,77,9,7,1,0,0,55,32,0,55,32,0,77,13,9,1,0,0
+    .byte 56,32,0,59,32,0,86,0,0,0,0,0,60,32,0,60,32,0,51,9,12,1,0,0
+    .byte 61,32,0,61,32,0,86,0,0,0,0,0,62,32,0,62,32,0,51,9,14,1,0,0
+    .byte 63,32,0,70,32,0,86,0,0,0,0,0,71,32,0,71,32,0,51,9,16,1,0,0
+    .byte 72,32,0,72,32,0,51,9,18,1,0,0,73,32,0,73,32,0,51,9,20,1,0,0
+    .byte 74,32,0,86,32,0,86,0,0,0,0,0,87,32,0,87,32,0,77,17,22,1,0,0
+    .byte 88,32,0,94,32,0,86,0,0,0,0,0,95,32,0,95,32,0,51,6,193,223,255,255
+    .byte 96,32,0,96,32,0,73,0,0,0,0,0,97,32,0,99,32,0,88,0,0,0,0,0
+    .byte 100,32,0,100,32,0,73,0,0,0,0,0,101,32,0,111,32,0,88,0,0,0,0,0
+    .byte 112,32,0,112,32,0,77,6,192,223,255,255,113,32,0,113,32,0,77,6,248,223,255,255
+    .byte 114,32,0,115,32,0,88,0,0,0,0,0,116,32,0,121,32,0,77,6,192,223,255,255
+    .byte 122,32,0,122,32,0,51,6,177,223,255,255,123,32,0,123,32,0,77,6,151,1,0,0
+    .byte 124,32,0,124,32,0,51,6,193,223,255,255,125,32,0,126,32,0,51,6,171,223,255,255
+    .byte 127,32,0,127,32,0,77,6,239,223,255,255,128,32,0,137,32,0,77,6,176,223,255,255
+    .byte 138,32,0,138,32,0,51,6,161,223,255,255,139,32,0,139,32,0,77,6,135,1,0,0
+    .byte 140,32,0,140,32,0,51,6,177,223,255,255,141,32,0,142,32,0,51,6,155,223,255,255
+    .byte 143,32,0,143,32,0,88,0,0,0,0,0,144,32,0,144,32,0,77,6,209,223,255,255
+    .byte 145,32,0,145,32,0,77,6,212,223,255,255,146,32,0,146,32,0,77,6,221,223,255,255
+    .byte 147,32,0,147,32,0,77,6,229,223,255,255,148,32,0,148,32,0,77,6,197,225,255,255
+    .byte 149,32,0,149,32,0,77,6,211,223,255,255,150,32,0,153,32,0,77,6,213,223,255,255
+    .byte 154,32,0,154,32,0,77,6,214,223,255,255,155,32,0,156,32,0,77,6,216,223,255,255
+    .byte 157,32,0,159,32,0,88,0,0,0,0,0,160,32,0,167,32,0,86,0,0,0,0,0
+    .byte 168,32,0,168,32,0,77,9,26,1,0,0,169,32,0,192,32,0,86,0,0,0,0,0
+    .byte 193,32,0,207,32,0,88,0,0,0,0,0,208,32,0,240,32,0,86,0,0,0,0,0
+    .byte 241,32,0,255,32,0,88,0,0,0,0,0,0,33,0,0,33,0,51,13,28,1,0,0
+    .byte 1,33,0,1,33,0,51,13,31,1,0,0,2,33,0,2,33,0,77,6,97,223,255,255
+    .byte 3,33,0,3,33,0,77,9,34,1,0,0,4,33,0,4,33,0,86,0,0,0,0,0
+    .byte 5,33,0,5,33,0,51,13,36,1,0,0,6,33,0,6,33,0,51,13,39,1,0,0
+    .byte 7,33,0,7,33,0,77,6,84,225,255,255,8,33,0,8,33,0,86,0,0,0,0,0
+    .byte 9,33,0,9,33,0,77,9,42,1,0,0,10,33,0,10,33,0,77,6,93,223,255,255
+    .byte 11,33,0,14,33,0,77,5,44,1,0,0,15,33,0,15,33,0,77,6,24,224,255,255
+    .byte 16,33,0,17,33,0,77,5,45,1,0,0,18,33,0,19,33,0,77,5,46,1,0,0
+    .byte 20,33,0,20,33,0,86,0,0,0,0,0,21,33,0,21,33,0,77,6,89,223,255,255
+    .byte 22,33,0,22,33,0,77,9,47,1,0,0,23,33,0,24,33,0,86,0,0,0,0,0
+    .byte 25,33,0,26,33,0,77,6,87,223,255,255,27,33,0,29,33,0,77,5,49,1,0,0
+    .byte 30,33,0,31,33,0,86,0,0,0,0,0,32,33,0,32,33,0,77,9,50,1,0,0
+    .byte 33,33,0,33,33,0,77,13,52,1,0,0,34,33,0,34,33,0,77,9,55,1,0,0
+    .byte 35,33,0,35,33,0,86,0,0,0,0,0,36,33,0,36,33,0,77,6,86,223,255,255
+    .byte 37,33,0,37,33,0,86,0,0,0,0,0,38,33,0,38,33,0,77,6,163,226,255,255
+    .byte 39,33,0,39,33,0,86,0,0,0,0,0,40,33,0,40,33,0,77,6,82,223,255,255
+    .byte 41,33,0,41,33,0,86,0,0,0,0,0,42,33,0,42,33,0,77,6,65,223,255,255
+    .byte 43,33,0,43,33,0,77,6,186,223,255,255,44,33,0,45,33,0,77,6,54,223,255,255
+    .byte 46,33,0,46,33,0,86,0,0,0,0,0,47,33,0,48,33,0,77,5,57,1,0,0
+    .byte 49,33,0,49,33,0,77,6,53,223,255,255,50,33,0,50,33,0,88,0,0,0,0,0
+    .byte 51,33,0,51,33,0,77,6,58,223,255,255,52,33,0,52,33,0,77,6,59,223,255,255
+    .byte 53,33,0,56,33,0,77,6,155,228,255,255,57,33,0,57,33,0,77,6,48,223,255,255
+    .byte 58,33,0,58,33,0,86,0,0,0,0,0,59,33,0,59,33,0,77,13,58,1,0,0
+    .byte 60,33,0,60,33,0,77,6,132,226,255,255,61,33,0,62,33,0,77,5,61,1,0,0
+    .byte 63,33,0,63,33,0,77,6,129,226,255,255,64,33,0,64,33,0,77,6,209,0,0,0
+    .byte 65,33,0,68,33,0,86,0,0,0,0,0,69,33,0,70,33,0,77,5,62,1,0,0
+    .byte 71,33,0,71,33,0,77,6,30,223,255,255,72,33,0,73,33,0,77,6,33,223,255,255
+    .byte 74,33,0,79,33,0,86,0,0,0,0,0,80,33,0,80,33,0,77,13,63,1,0,0
+    .byte 81,33,0,81,33,0,77,13,66,1,0,0,82,33,0,82,33,0,77,17,69,1,0,0
+    .byte 83,33,0,83,33,0,77,13,73,1,0,0,84,33,0,84,33,0,77,13,76,1,0,0
+    .byte 85,33,0,85,33,0,77,13,79,1,0,0,86,33,0,86,33,0,77,13,82,1,0,0
+    .byte 87,33,0,87,33,0,77,13,85,1,0,0,88,33,0,88,33,0,77,13,88,1,0,0
+    .byte 89,33,0,89,33,0,77,13,91,1,0,0,90,33,0,90,33,0,77,13,94,1,0,0
+    .byte 91,33,0,91,33,0,77,13,97,1,0,0,92,33,0,92,33,0,77,13,100,1,0,0
+    .byte 93,33,0,93,33,0,77,13,103,1,0,0,94,33,0,94,33,0,77,13,106,1,0,0
+    .byte 95,33,0,95,33,0,77,9,109,1,0,0,96,33,0,96,33,0,77,6,9,223,255,255
+    .byte 97,33,0,97,33,0,77,9,111,1,0,0,98,33,0,98,33,0,77,13,113,1,0,0
+    .byte 99,33,0,99,33,0,77,9,116,1,0,0,100,33,0,100,33,0,77,6,18,223,255,255
+    .byte 101,33,0,101,33,0,77,9,118,1,0,0,102,33,0,102,33,0,77,13,120,1,0,0
+    .byte 103,33,0,103,33,0,77,17,123,1,0,0,104,33,0,104,33,0,77,9,127,1,0,0
+    .byte 105,33,0,105,33,0,77,6,15,223,255,255,106,33,0,106,33,0,77,9,129,1,0,0
+    .byte 107,33,0,107,33,0,77,13,131,1,0,0,108,33,0,108,33,0,77,6,0,223,255,255
+    .byte 109,33,0,110,33,0,77,6,246,222,255,255,111,33,0,111,33,0,77,6,254,222,255,255
+    .byte 112,33,0,112,33,0,77,6,249,222,255,255,113,33,0,113,33,0,77,9,111,1,0,0
+    .byte 114,33,0,114,33,0,77,13,113,1,0,0,115,33,0,115,33,0,77,9,116,1,0,0
+    .byte 116,33,0,116,33,0,77,6,2,223,255,255,117,33,0,117,33,0,77,9,118,1,0,0
+    .byte 118,33,0,118,33,0,77,13,120,1,0,0,119,33,0,119,33,0,77,17,123,1,0,0
+    .byte 120,33,0,120,33,0,77,9,127,1,0,0,121,33,0,121,33,0,77,6,255,222,255,255
+    .byte 122,33,0,122,33,0,77,9,129,1,0,0,123,33,0,123,33,0,77,13,131,1,0,0
+    .byte 124,33,0,124,33,0,77,6,240,222,255,255,125,33,0,126,33,0,77,6,230,222,255,255
+    .byte 127,33,0,127,33,0,77,6,238,222,255,255,128,33,0,130,33,0,86,0,0,0,0,0
+    .byte 131,33,0,131,33,0,88,0,0,0,0,0,132,33,0,136,33,0,86,0,0,0,0,0
+    .byte 137,33,0,137,33,0,77,13,134,1,0,0,138,33,0,139,33,0,86,0,0,0,0,0
+    .byte 140,33,0,143,33,0,88,0,0,0,0,0,144,33,0,43,34,0,86,0,0,0,0,0
+    .byte 44,34,0,44,34,0,77,9,137,1,0,0,45,34,0,45,34,0,77,13,139,1,0,0
+    .byte 46,34,0,46,34,0,86,0,0,0,0,0,47,34,0,47,34,0,77,9,142,1,0,0
+    .byte 48,34,0,48,34,0,77,13,144,1,0,0,49,34,0,40,35,0,86,0,0,0,0,0
+    .byte 41,35,0,42,35,0,77,6,223,12,0,0,43,35,0,38,36,0,86,0,0,0,0,0
+    .byte 39,36,0,63,36,0,88,0,0,0,0,0,64,36,0,74,36,0,86,0,0,0,0,0
+    .byte 75,36,0,95,36,0,88,0,0,0,0,0,96,36,0,104,36,0,77,6,209,219,255,255
+    .byte 105,36,0,105,36,0,77,9,147,1,0,0,106,36,0,106,36,0,77,9,149,1,0,0
+    .byte 107,36,0,107,36,0,77,9,151,1,0,0,108,36,0,108,36,0,77,9,153,1,0,0
+    .byte 109,36,0,109,36,0,77,9,155,1,0,0,110,36,0,110,36,0,77,9,157,1,0,0
+    .byte 111,36,0,111,36,0,77,9,159,1,0,0,112,36,0,112,36,0,77,9,161,1,0,0
+    .byte 113,36,0,113,36,0,77,9,163,1,0,0,114,36,0,114,36,0,77,9,165,1,0,0
+    .byte 115,36,0,115,36,0,77,9,167,1,0,0,116,36,0,116,36,0,51,13,169,1,0,0
+    .byte 117,36,0,117,36,0,51,13,172,1,0,0,118,36,0,118,36,0,51,13,175,1,0,0
+    .byte 119,36,0,119,36,0,51,13,178,1,0,0,120,36,0,120,36,0,51,13,181,1,0,0
+    .byte 121,36,0,121,36,0,51,13,184,1,0,0,122,36,0,122,36,0,51,13,187,1,0,0
+    .byte 123,36,0,123,36,0,51,13,190,1,0,0,124,36,0,124,36,0,51,13,193,1,0,0
+    .byte 125,36,0,125,36,0,51,17,196,1,0,0,126,36,0,126,36,0,51,17,200,1,0,0
+    .byte 127,36,0,127,36,0,51,17,204,1,0,0,128,36,0,128,36,0,51,17,208,1,0,0
+    .byte 129,36,0,129,36,0,51,17,212,1,0,0,130,36,0,130,36,0,51,17,216,1,0,0
+    .byte 131,36,0,131,36,0,51,17,220,1,0,0,132,36,0,132,36,0,51,17,224,1,0,0
+    .byte 133,36,0,133,36,0,51,17,228,1,0,0,134,36,0,134,36,0,51,17,232,1,0,0
+    .byte 135,36,0,135,36,0,51,17,236,1,0,0,136,36,0,155,36,0,88,0,0,0,0,0
+    .byte 156,36,0,156,36,0,51,13,240,1,0,0,157,36,0,157,36,0,51,13,243,1,0,0
+    .byte 158,36,0,158,36,0,51,13,246,1,0,0,159,36,0,159,36,0,51,13,249,1,0,0
+    .byte 160,36,0,160,36,0,51,13,252,1,0,0,161,36,0,161,36,0,51,13,255,1,0,0
+    .byte 162,36,0,162,36,0,51,13,2,2,0,0,163,36,0,163,36,0,51,13,5,2,0,0
+    .byte 164,36,0,164,36,0,51,13,8,2,0,0,165,36,0,165,36,0,51,13,11,2,0,0
+    .byte 166,36,0,166,36,0,51,13,14,2,0,0,167,36,0,167,36,0,51,13,17,2,0,0
+    .byte 168,36,0,168,36,0,51,13,20,2,0,0,169,36,0,169,36,0,51,13,23,2,0,0
+    .byte 170,36,0,170,36,0,51,13,26,2,0,0,171,36,0,171,36,0,51,13,29,2,0,0
+    .byte 172,36,0,172,36,0,51,13,32,2,0,0,173,36,0,173,36,0,51,13,35,2,0,0
+    .byte 174,36,0,174,36,0,51,13,38,2,0,0,175,36,0,175,36,0,51,13,41,2,0,0
+    .byte 176,36,0,176,36,0,51,13,44,2,0,0,177,36,0,177,36,0,51,13,47,2,0,0
+    .byte 178,36,0,178,36,0,51,13,50,2,0,0,179,36,0,179,36,0,51,13,53,2,0,0
+    .byte 180,36,0,180,36,0,51,13,56,2,0,0,181,36,0,181,36,0,51,13,59,2,0,0
+    .byte 182,36,0,207,36,0,77,6,171,219,255,255,208,36,0,233,36,0,77,6,145,219,255,255
+    .byte 234,36,0,234,36,0,77,6,70,219,255,255,235,36,0,11,42,0,86,0,0,0,0,0
+    .byte 12,42,0,12,42,0,77,17,62,2,0,0,13,42,0,115,42,0,86,0,0,0,0,0
+    .byte 116,42,0,116,42,0,51,13,66,2,0,0,117,42,0,117,42,0,51,9,69,2,0,0
+    .byte 118,42,0,118,42,0,51,13,71,2,0,0,119,42,0,219,42,0,86,0,0,0,0,0
+    .byte 220,42,0,220,42,0,77,9,74,2,0,0,221,42,0,115,43,0,86,0,0,0,0,0
+    .byte 116,43,0,117,43,0,88,0,0,0,0,0,118,43,0,149,43,0,86,0,0,0,0,0
+    .byte 150,43,0,150,43,0,88,0,0,0,0,0,151,43,0,255,43,0,86,0,0,0,0,0
+    .byte 0,44,0,47,44,0,77,6,48,0,0,0,48,44,0,95,44,0,86,0,0,0,0,0
+    .byte 96,44,0,96,44,0,77,6,1,0,0,0,97,44,0,97,44,0,86,0,0,0,0,0
+    .byte 98,44,0,98,44,0,77,6,9,214,255,255,99,44,0,99,44,0,77,6,26,241,255,255
+    .byte 100,44,0,100,44,0,77,6,25,214,255,255,101,44,0,102,44,0,86,0,0,0,0,0
+    .byte 103,44,0,103,44,0,77,6,1,0,0,0,104,44,0,104,44,0,86,0,0,0,0,0
+    .byte 105,44,0,105,44,0,77,6,1,0,0,0,106,44,0,106,44,0,86,0,0,0,0,0
+    .byte 107,44,0,107,44,0,77,6,1,0,0,0,108,44,0,108,44,0,86,0,0,0,0,0
+    .byte 109,44,0,109,44,0,77,6,228,213,255,255,110,44,0,110,44,0,77,6,3,214,255,255
+    .byte 111,44,0,111,44,0,77,6,225,213,255,255,112,44,0,112,44,0,77,6,226,213,255,255
+    .byte 113,44,0,113,44,0,86,0,0,0,0,0,114,44,0,114,44,0,77,6,1,0,0,0
+    .byte 115,44,0,116,44,0,86,0,0,0,0,0,117,44,0,117,44,0,77,6,1,0,0,0
+    .byte 118,44,0,123,44,0,86,0,0,0,0,0,124,44,0,124,44,0,77,6,238,211,255,255
+    .byte 125,44,0,125,44,0,77,6,249,211,255,255,126,44,0,127,44,0,77,6,193,213,255,255
+    .byte 128,44,0,128,44,0,77,6,1,0,0,0,129,44,0,129,44,0,86,0,0,0,0,0
+    .byte 130,44,0,130,44,0,77,6,1,0,0,0,131,44,0,131,44,0,86,0,0,0,0,0
+    .byte 132,44,0,132,44,0,77,6,1,0,0,0,133,44,0,133,44,0,86,0,0,0,0,0
+    .byte 134,44,0,134,44,0,77,6,1,0,0,0,135,44,0,135,44,0,86,0,0,0,0,0
+    .byte 136,44,0,136,44,0,77,6,1,0,0,0,137,44,0,137,44,0,86,0,0,0,0,0
+    .byte 138,44,0,138,44,0,77,6,1,0,0,0,139,44,0,139,44,0,86,0,0,0,0,0
+    .byte 140,44,0,140,44,0,77,6,1,0,0,0,141,44,0,141,44,0,86,0,0,0,0,0
+    .byte 142,44,0,142,44,0,77,6,1,0,0,0,143,44,0,143,44,0,86,0,0,0,0,0
+    .byte 144,44,0,144,44,0,77,6,1,0,0,0,145,44,0,145,44,0,86,0,0,0,0,0
+    .byte 146,44,0,146,44,0,77,6,1,0,0,0,147,44,0,147,44,0,86,0,0,0,0,0
+    .byte 148,44,0,148,44,0,77,6,1,0,0,0,149,44,0,149,44,0,86,0,0,0,0,0
+    .byte 150,44,0,150,44,0,77,6,1,0,0,0,151,44,0,151,44,0,86,0,0,0,0,0
+    .byte 152,44,0,152,44,0,77,6,1,0,0,0,153,44,0,153,44,0,86,0,0,0,0,0
+    .byte 154,44,0,154,44,0,77,6,1,0,0,0,155,44,0,155,44,0,86,0,0,0,0,0
+    .byte 156,44,0,156,44,0,77,6,1,0,0,0,157,44,0,157,44,0,86,0,0,0,0,0
+    .byte 158,44,0,158,44,0,77,6,1,0,0,0,159,44,0,159,44,0,86,0,0,0,0,0
+    .byte 160,44,0,160,44,0,77,6,1,0,0,0,161,44,0,161,44,0,86,0,0,0,0,0
+    .byte 162,44,0,162,44,0,77,6,1,0,0,0,163,44,0,163,44,0,86,0,0,0,0,0
+    .byte 164,44,0,164,44,0,77,6,1,0,0,0,165,44,0,165,44,0,86,0,0,0,0,0
+    .byte 166,44,0,166,44,0,77,6,1,0,0,0,167,44,0,167,44,0,86,0,0,0,0,0
+    .byte 168,44,0,168,44,0,77,6,1,0,0,0,169,44,0,169,44,0,86,0,0,0,0,0
+    .byte 170,44,0,170,44,0,77,6,1,0,0,0,171,44,0,171,44,0,86,0,0,0,0,0
+    .byte 172,44,0,172,44,0,77,6,1,0,0,0,173,44,0,173,44,0,86,0,0,0,0,0
+    .byte 174,44,0,174,44,0,77,6,1,0,0,0,175,44,0,175,44,0,86,0,0,0,0,0
+    .byte 176,44,0,176,44,0,77,6,1,0,0,0,177,44,0,177,44,0,86,0,0,0,0,0
+    .byte 178,44,0,178,44,0,77,6,1,0,0,0,179,44,0,179,44,0,86,0,0,0,0,0
+    .byte 180,44,0,180,44,0,77,6,1,0,0,0,181,44,0,181,44,0,86,0,0,0,0,0
+    .byte 182,44,0,182,44,0,77,6,1,0,0,0,183,44,0,183,44,0,86,0,0,0,0,0
+    .byte 184,44,0,184,44,0,77,6,1,0,0,0,185,44,0,185,44,0,86,0,0,0,0,0
+    .byte 186,44,0,186,44,0,77,6,1,0,0,0,187,44,0,187,44,0,86,0,0,0,0,0
+    .byte 188,44,0,188,44,0,77,6,1,0,0,0,189,44,0,189,44,0,86,0,0,0,0,0
+    .byte 190,44,0,190,44,0,77,6,1,0,0,0,191,44,0,191,44,0,86,0,0,0,0,0
+    .byte 192,44,0,192,44,0,77,6,1,0,0,0,193,44,0,193,44,0,86,0,0,0,0,0
+    .byte 194,44,0,194,44,0,77,6,1,0,0,0,195,44,0,195,44,0,86,0,0,0,0,0
+    .byte 196,44,0,196,44,0,77,6,1,0,0,0,197,44,0,197,44,0,86,0,0,0,0,0
+    .byte 198,44,0,198,44,0,77,6,1,0,0,0,199,44,0,199,44,0,86,0,0,0,0,0
+    .byte 200,44,0,200,44,0,77,6,1,0,0,0,201,44,0,201,44,0,86,0,0,0,0,0
+    .byte 202,44,0,202,44,0,77,6,1,0,0,0,203,44,0,203,44,0,86,0,0,0,0,0
+    .byte 204,44,0,204,44,0,77,6,1,0,0,0,205,44,0,205,44,0,86,0,0,0,0,0
+    .byte 206,44,0,206,44,0,77,6,1,0,0,0,207,44,0,207,44,0,86,0,0,0,0,0
+    .byte 208,44,0,208,44,0,77,6,1,0,0,0,209,44,0,209,44,0,86,0,0,0,0,0
+    .byte 210,44,0,210,44,0,77,6,1,0,0,0,211,44,0,211,44,0,86,0,0,0,0,0
+    .byte 212,44,0,212,44,0,77,6,1,0,0,0,213,44,0,213,44,0,86,0,0,0,0,0
+    .byte 214,44,0,214,44,0,77,6,1,0,0,0,215,44,0,215,44,0,86,0,0,0,0,0
+    .byte 216,44,0,216,44,0,77,6,1,0,0,0,217,44,0,217,44,0,86,0,0,0,0,0
+    .byte 218,44,0,218,44,0,77,6,1,0,0,0,219,44,0,219,44,0,86,0,0,0,0,0
+    .byte 220,44,0,220,44,0,77,6,1,0,0,0,221,44,0,221,44,0,86,0,0,0,0,0
+    .byte 222,44,0,222,44,0,77,6,1,0,0,0,223,44,0,223,44,0,86,0,0,0,0,0
+    .byte 224,44,0,224,44,0,77,6,1,0,0,0,225,44,0,225,44,0,86,0,0,0,0,0
+    .byte 226,44,0,226,44,0,77,6,1,0,0,0,227,44,0,234,44,0,86,0,0,0,0,0
+    .byte 235,44,0,235,44,0,77,6,1,0,0,0,236,44,0,236,44,0,86,0,0,0,0,0
+    .byte 237,44,0,237,44,0,77,6,1,0,0,0,238,44,0,241,44,0,86,0,0,0,0,0
+    .byte 242,44,0,242,44,0,77,6,1,0,0,0,243,44,0,243,44,0,86,0,0,0,0,0
+    .byte 244,44,0,248,44,0,88,0,0,0,0,0,249,44,0,37,45,0,86,0,0,0,0,0
+    .byte 38,45,0,38,45,0,88,0,0,0,0,0,39,45,0,39,45,0,86,0,0,0,0,0
+    .byte 40,45,0,44,45,0,88,0,0,0,0,0,45,45,0,45,45,0,86,0,0,0,0,0
+    .byte 46,45,0,47,45,0,88,0,0,0,0,0,48,45,0,103,45,0,86,0,0,0,0,0
+    .byte 104,45,0,110,45,0,88,0,0,0,0,0,111,45,0,111,45,0,77,6,242,255,255,255
+    .byte 112,45,0,112,45,0,86,0,0,0,0,0,113,45,0,126,45,0,88,0,0,0,0,0
+    .byte 127,45,0,150,45,0,86,0,0,0,0,0,151,45,0,159,45,0,88,0,0,0,0,0
+    .byte 160,45,0,166,45,0,86,0,0,0,0,0,167,45,0,167,45,0,88,0,0,0,0,0
+    .byte 168,45,0,174,45,0,86,0,0,0,0,0,175,45,0,175,45,0,88,0,0,0,0,0
+    .byte 176,45,0,182,45,0,86,0,0,0,0,0,183,45,0,183,45,0,88,0,0,0,0,0
+    .byte 184,45,0,190,45,0,86,0,0,0,0,0,191,45,0,191,45,0,88,0,0,0,0,0
+    .byte 192,45,0,198,45,0,86,0,0,0,0,0,199,45,0,199,45,0,88,0,0,0,0,0
+    .byte 200,45,0,206,45,0,86,0,0,0,0,0,207,45,0,207,45,0,88,0,0,0,0,0
+    .byte 208,45,0,214,45,0,86,0,0,0,0,0,215,45,0,215,45,0,88,0,0,0,0,0
+    .byte 216,45,0,222,45,0,86,0,0,0,0,0,223,45,0,223,45,0,88,0,0,0,0,0
+    .byte 224,45,0,93,46,0,86,0,0,0,0,0,94,46,0,127,46,0,88,0,0,0,0,0
+    .byte 128,46,0,153,46,0,86,0,0,0,0,0,154,46,0,154,46,0,88,0,0,0,0,0
+    .byte 155,46,0,158,46,0,86,0,0,0,0,0,159,46,0,159,46,0,77,6,46,61,0,0
+    .byte 160,46,0,242,46,0,86,0,0,0,0,0,243,46,0,243,46,0,77,6,172,112,0,0
+    .byte 244,46,0,255,46,0,88,0,0,0,0,0,0,47,0,0,47,0,77,6,0,31,0,0
+    .byte 1,47,0,1,47,0,77,6,39,31,0,0,2,47,0,2,47,0,77,6,52,31,0,0
+    .byte 3,47,0,3,47,0,77,6,60,31,0,0,4,47,0,4,47,0,77,6,85,31,0,0
+    .byte 5,47,0,5,47,0,77,6,128,31,0,0,6,47,0,6,47,0,77,6,134,31,0,0
+    .byte 7,47,0,7,47,0,77,6,153,31,0,0,8,47,0,8,47,0,77,6,178,31,0,0
+    .byte 9,47,0,9,47,0,77,6,54,34,0,0,10,47,0,10,47,0,77,6,91,34,0,0
+    .byte 11,47,0,11,47,0,77,6,96,34,0,0,12,47,0,12,47,0,77,6,118,34,0,0
+    .byte 13,47,0,13,47,0,77,6,137,34,0,0,14,47,0,14,47,0,77,6,157,34,0,0
+    .byte 15,47,0,15,47,0,77,6,209,34,0,0,16,47,0,16,47,0,77,6,229,34,0,0
+    .byte 17,47,0,17,47,0,77,6,239,34,0,0,18,47,0,18,47,0,77,6,137,35,0,0
+    .byte 19,47,0,19,47,0,77,6,230,35,0,0,20,47,0,20,47,0,77,6,1,36,0,0
+    .byte 21,47,0,21,47,0,77,6,5,36,0,0,22,47,0,22,47,0,77,6,34,36,0,0
+    .byte 23,47,0,23,47,0,77,6,42,36,0,0,24,47,0,24,47,0,77,6,68,36,0,0
+    .byte 25,47,0,25,47,0,77,6,80,36,0,0,26,47,0,26,47,0,77,6,104,36,0,0
+    .byte 27,47,0,27,47,0,77,6,155,36,0,0,28,47,0,28,47,0,77,6,172,36,0,0
+    .byte 29,47,0,29,47,0,77,6,198,36,0,0,30,47,0,30,47,0,77,6,185,39,0,0
+    .byte 31,47,0,31,47,0,77,6,0,40,0,0,32,47,0,32,47,0,77,6,203,41,0,0
+    .byte 33,47,0,33,47,0,77,6,225,41,0,0,34,47,0,34,47,0,77,6,232,41,0,0
+    .byte 35,47,0,35,47,0,77,6,242,41,0,0,36,47,0,36,47,0,77,6,3,42,0,0
+    .byte 37,47,0,37,47,0,77,6,78,42,0,0,38,47,0,38,47,0,77,6,42,44,0,0
+    .byte 39,47,0,39,47,0,77,6,89,44,0,0,40,47,0,40,47,0,77,6,208,44,0,0
+    .byte 41,47,0,41,47,0,77,6,230,44,0,0,42,47,0,42,47,0,77,6,248,44,0,0
+    .byte 43,47,0,43,47,0,77,6,13,45,0,0,44,47,0,44,47,0,77,6,66,45,0,0
+    .byte 45,47,0,45,47,0,77,6,68,45,0,0,46,47,0,46,47,0,77,6,173,46,0,0
+    .byte 47,47,0,47,47,0,77,6,182,46,0,0,48,47,0,48,47,0,77,6,193,46,0,0
+    .byte 49,47,0,49,47,0,77,6,205,46,0,0,50,47,0,50,47,0,77,6,64,47,0,0
+    .byte 51,47,0,51,47,0,77,6,71,47,0,0,52,47,0,52,47,0,77,6,75,47,0,0
+    .byte 53,47,0,53,47,0,77,6,191,47,0,0,54,47,0,54,47,0,77,6,200,47,0,0
+    .byte 55,47,0,55,47,0,77,6,212,47,0,0,56,47,0,56,47,0,77,6,219,47,0,0
+    .byte 57,47,0,57,47,0,77,6,23,48,0,0,58,47,0,58,47,0,77,6,39,48,0,0
+    .byte 59,47,0,59,47,0,77,6,56,48,0,0,60,47,0,60,47,0,77,6,135,48,0,0
+    .byte 61,47,0,61,47,0,77,6,203,50,0,0,62,47,0,62,47,0,77,6,248,50,0,0
+    .byte 63,47,0,63,47,0,77,6,12,51,0,0,64,47,0,64,47,0,77,6,239,53,0,0
+    .byte 65,47,0,65,47,0,77,6,243,53,0,0,66,47,0,66,47,0,77,6,69,54,0,0
+    .byte 67,47,0,67,47,0,77,6,84,54,0,0,68,47,0,68,47,0,77,6,96,54,0,0
+    .byte 69,47,0,69,47,0,77,6,116,54,0,0,70,47,0,70,47,0,77,6,154,54,0,0
+    .byte 71,47,0,71,47,0,77,6,158,54,0,0,72,47,0,72,47,0,77,6,168,55,0,0
+    .byte 73,47,0,73,47,0,77,6,191,55,0,0,74,47,0,74,47,0,77,6,222,55,0,0
+    .byte 75,47,0,75,47,0,77,6,213,59,0,0,76,47,0,76,47,0,77,6,22,60,0,0
+    .byte 77,47,0,77,47,0,77,6,44,60,0,0,78,47,0,78,47,0,77,6,101,60,0,0
+    .byte 79,47,0,79,47,0,77,6,124,60,0,0,80,47,0,80,47,0,77,6,132,60,0,0
+    .byte 81,47,0,81,47,0,77,6,138,60,0,0,82,47,0,82,47,0,77,6,189,60,0,0
+    .byte 83,47,0,83,47,0,77,6,193,60,0,0,84,47,0,84,47,0,77,6,224,60,0,0
+    .byte 85,47,0,85,47,0,77,6,22,65,0,0,86,47,0,86,47,0,77,6,212,66,0,0
+    .byte 87,47,0,87,47,0,77,6,223,66,0,0,88,47,0,88,47,0,77,6,227,66,0,0
+    .byte 89,47,0,89,47,0,77,6,230,66,0,0,90,47,0,90,47,0,77,6,237,66,0,0
+    .byte 91,47,0,91,47,0,77,6,254,66,0,0,92,47,0,92,47,0,77,6,255,66,0,0
+    .byte 93,47,0,93,47,0,77,6,79,67,0,0,94,47,0,94,47,0,77,6,38,68,0,0
+    .byte 95,47,0,95,47,0,77,6,42,68,0,0,96,47,0,96,47,0,77,6,124,69,0,0
+    .byte 97,47,0,97,47,0,77,6,133,69,0,0,98,47,0,98,47,0,77,6,182,69,0,0
+    .byte 99,47,0,99,47,0,77,6,188,69,0,0,100,47,0,100,47,0,77,6,196,69,0,0
+    .byte 101,47,0,101,47,0,77,6,203,69,0,0,102,47,0,102,47,0,77,6,37,70,0,0
+    .byte 103,47,0,103,47,0,77,6,43,70,0,0,104,47,0,104,47,0,77,6,14,71,0,0
+    .byte 105,47,0,105,47,0,77,6,20,71,0,0,106,47,0,106,47,0,77,6,68,71,0,0
+    .byte 107,47,0,107,47,0,77,6,84,71,0,0,108,47,0,108,47,0,77,6,130,71,0,0
+    .byte 109,47,0,109,47,0,77,6,110,72,0,0,110,47,0,110,47,0,77,6,116,72,0,0
+    .byte 111,47,0,111,47,0,77,6,132,72,0,0,112,47,0,112,47,0,77,6,202,73,0,0
+    .byte 113,47,0,113,47,0,77,6,71,74,0,0,114,47,0,114,47,0,77,6,76,74,0,0
+    .byte 115,47,0,115,47,0,77,6,1,75,0,0,116,47,0,116,47,0,77,6,87,75,0,0
+    .byte 117,47,0,117,47,0,77,6,132,75,0,0,118,47,0,118,47,0,77,6,253,76,0,0
+    .byte 119,47,0,119,47,0,77,6,129,77,0,0,120,47,0,120,47,0,77,6,190,79,0,0
+    .byte 121,47,0,121,47,0,77,6,216,79,0,0,122,47,0,122,47,0,77,6,16,80,0,0
+    .byte 123,47,0,123,47,0,77,6,66,80,0,0,124,47,0,124,47,0,77,6,133,80,0,0
+    .byte 125,47,0,125,47,0,77,6,143,80,0,0,126,47,0,126,47,0,77,6,148,80,0,0
+    .byte 127,47,0,127,47,0,77,6,180,80,0,0,128,47,0,128,47,0,77,6,255,80,0,0
+    .byte 129,47,0,129,47,0,77,6,8,81,0,0,130,47,0,130,47,0,77,6,97,82,0,0
+    .byte 131,47,0,131,47,0,77,6,103,82,0,0,132,47,0,132,47,0,77,6,111,82,0,0
+    .byte 133,47,0,133,47,0,77,6,119,82,0,0,134,47,0,134,47,0,77,6,134,82,0,0
+    .byte 135,47,0,135,47,0,77,6,148,82,0,0,136,47,0,136,47,0,77,6,151,82,0,0
+    .byte 137,47,0,137,47,0,77,6,229,82,0,0,138,47,0,138,47,0,77,6,232,82,0,0
+    .byte 139,47,0,139,47,0,77,6,237,82,0,0,140,47,0,140,47,0,77,6,193,86,0,0
+    .byte 141,47,0,141,47,0,77,6,222,86,0,0,142,47,0,142,47,0,77,6,178,88,0,0
+    .byte 143,47,0,143,47,0,77,6,189,88,0,0,144,47,0,144,47,0,77,6,211,88,0,0
+    .byte 145,47,0,145,47,0,77,6,237,89,0,0,146,47,0,146,47,0,77,6,249,89,0,0
+    .byte 147,47,0,147,47,0,77,6,63,90,0,0,148,47,0,148,47,0,77,6,108,90,0,0
+    .byte 149,47,0,149,47,0,77,6,162,92,0,0,150,47,0,150,47,0,77,6,176,92,0,0
+    .byte 151,47,0,151,47,0,77,6,190,92,0,0,152,47,0,152,47,0,77,6,224,92,0,0
+    .byte 153,47,0,153,47,0,77,6,4,93,0,0,154,47,0,154,47,0,77,6,202,93,0,0
+    .byte 155,47,0,155,47,0,77,6,213,93,0,0,156,47,0,156,47,0,77,6,23,94,0,0
+    .byte 157,47,0,157,47,0,77,6,14,95,0,0,158,47,0,158,47,0,77,6,44,95,0,0
+    .byte 159,47,0,159,47,0,77,6,252,95,0,0,160,47,0,160,47,0,77,6,16,96,0,0
+    .byte 161,47,0,161,47,0,77,6,20,96,0,0,162,47,0,162,47,0,77,6,239,96,0,0
+    .byte 163,47,0,163,47,0,77,6,166,97,0,0,164,47,0,164,47,0,77,6,34,98,0,0
+    .byte 165,47,0,165,47,0,77,6,39,98,0,0,166,47,0,166,47,0,77,6,43,98,0,0
+    .byte 167,47,0,167,47,0,77,6,208,101,0,0,168,47,0,168,47,0,77,6,216,101,0,0
+    .byte 169,47,0,169,47,0,77,6,115,102,0,0,170,47,0,170,47,0,77,6,12,103,0,0
+    .byte 171,47,0,171,47,0,77,6,14,103,0,0,172,47,0,172,47,0,77,6,60,103,0,0
+    .byte 173,47,0,173,47,0,77,6,164,103,0,0,174,47,0,174,47,0,77,6,176,103,0,0
+    .byte 175,47,0,175,47,0,77,6,179,103,0,0,176,47,0,176,47,0,77,6,185,103,0,0
+    .byte 177,47,0,177,47,0,77,6,26,104,0,0,178,47,0,178,47,0,77,6,59,104,0,0
+    .byte 179,47,0,179,47,0,77,6,64,104,0,0,180,47,0,180,47,0,77,6,77,104,0,0
+    .byte 181,47,0,181,47,0,77,6,243,104,0,0,182,47,0,182,47,0,77,6,37,105,0,0
+    .byte 183,47,0,183,47,0,77,6,40,105,0,0,184,47,0,184,47,0,77,6,222,105,0,0
+    .byte 185,47,0,185,47,0,77,6,224,105,0,0,186,47,0,186,47,0,77,6,242,105,0,0
+    .byte 187,47,0,187,47,0,77,6,237,106,0,0,188,47,0,188,47,0,77,6,28,107,0,0
+    .byte 189,47,0,189,47,0,77,6,34,107,0,0,190,47,0,190,47,0,77,6,103,107,0,0
+    .byte 191,47,0,191,47,0,77,6,112,107,0,0,192,47,0,192,47,0,77,6,114,107,0,0
+    .byte 193,47,0,193,47,0,77,6,123,107,0,0,194,47,0,194,47,0,77,6,152,107,0,0
+    .byte 195,47,0,195,47,0,77,6,34,109,0,0,196,47,0,196,47,0,77,6,177,110,0,0
+    .byte 197,47,0,197,47,0,77,6,186,110,0,0,198,47,0,198,47,0,77,6,223,110,0,0
+    .byte 199,47,0,199,47,0,77,6,244,110,0,0,200,47,0,200,47,0,77,6,251,110,0,0
+    .byte 201,47,0,201,47,0,77,6,4,111,0,0,202,47,0,202,47,0,77,6,7,111,0,0
+    .byte 203,47,0,203,47,0,77,6,46,111,0,0,204,47,0,204,47,0,77,6,49,111,0,0
+    .byte 205,47,0,205,47,0,77,6,65,111,0,0,206,47,0,206,47,0,77,6,69,111,0,0
+    .byte 207,47,0,207,47,0,77,6,81,111,0,0,208,47,0,208,47,0,77,6,107,111,0,0
+    .byte 209,47,0,209,47,0,77,6,121,111,0,0,210,47,0,210,47,0,77,6,128,111,0,0
+    .byte 211,47,0,211,47,0,77,6,186,111,0,0,212,47,0,212,47,0,77,6,200,111,0,0
+    .byte 213,47,0,213,47,0,77,6,203,111,0,0,214,47,0,255,47,0,88,0,0,0,0,0
+    .byte 0,48,0,0,48,0,51,6,32,208,255,255,1,48,0,1,48,0,86,0,0,0,0,0
+    .byte 2,48,0,2,48,0,77,6,44,208,255,255,3,48,0,53,48,0,86,0,0,0,0,0
+    .byte 54,48,0,54,48,0,77,6,220,255,255,255,55,48,0,55,48,0,86,0,0,0,0,0
+    .byte 56,48,0,56,48,0,77,6,9,35,0,0,57,48,0,58,48,0,77,6,11,35,0,0
+    .byte 59,48,0,63,48,0,86,0,0,0,0,0,64,48,0,64,48,0,88,0,0,0,0,0
+    .byte 65,48,0,150,48,0,86,0,0,0,0,0,151,48,0,152,48,0,88,0,0,0,0,0
+    .byte 153,48,0,154,48,0,86,0,0,0,0,0,155,48,0,155,48,0,51,9,76,2,0,0
+    .byte 156,48,0,156,48,0,51,9,78,2,0,0,157,48,0,158,48,0,86,0,0,0,0,0
+    .byte 159,48,0,159,48,0,77,9,80,2,0,0,160,48,0,254,48,0,86,0,0,0,0,0
+    .byte 255,48,0,255,48,0,77,9,82,2,0,0,0,49,0,4,49,0,88,0,0,0,0,0
+    .byte 5,49,0,47,49,0,86,0,0,0,0,0,48,49,0,48,49,0,88,0,0,0,0,0
+    .byte 49,49,0,50,49,0,77,6,207,223,255,255,51,49,0,51,49,0,77,6,119,224,255,255
+    .byte 52,49,0,52,49,0,77,6,206,223,255,255,53,49,0,54,49,0,77,6,119,224,255,255
+    .byte 55,49,0,57,49,0,77,6,204,223,255,255,58,49,0,63,49,0,77,6,118,224,255,255
+    .byte 64,49,0,64,49,0,77,6,218,223,255,255,65,49,0,67,49,0,77,6,197,223,255,255
+    .byte 68,49,0,68,49,0,77,6,221,223,255,255,69,49,0,78,49,0,77,6,196,223,255,255
+    .byte 79,49,0,99,49,0,77,6,18,224,255,255,100,49,0,100,49,0,88,0,0,0,0,0
+    .byte 101,49,0,102,49,0,77,6,175,223,255,255,103,49,0,104,49,0,77,6,96,224,255,255
+    .byte 105,49,0,105,49,0,77,6,99,224,255,255,106,49,0,106,49,0,77,6,100,224,255,255
+    .byte 107,49,0,107,49,0,77,6,104,224,255,255,108,49,0,108,49,0,77,6,107,224,255,255
+    .byte 109,49,0,109,49,0,77,6,108,224,255,255,110,49,0,110,49,0,77,6,174,223,255,255
+    .byte 111,49,0,111,49,0,77,6,110,224,255,255,112,49,0,112,49,0,77,6,111,224,255,255
+    .byte 113,49,0,114,49,0,77,6,172,223,255,255,115,49,0,115,49,0,77,6,173,223,255,255
+    .byte 116,49,0,117,49,0,77,6,174,223,255,255,118,49,0,118,49,0,77,6,177,223,255,255
+    .byte 119,49,0,119,49,0,77,6,178,223,255,255,120,49,0,124,49,0,77,6,179,223,255,255
+    .byte 125,49,0,125,49,0,77,6,181,223,255,255,126,49,0,126,49,0,77,6,184,223,255,255
+    .byte 127,49,0,127,49,0,77,6,193,223,255,255,128,49,0,128,49,0,77,6,199,223,255,255
+    .byte 129,49,0,129,49,0,77,6,203,223,255,255,130,49,0,131,49,0,77,6,111,224,255,255
+    .byte 132,49,0,134,49,0,77,6,211,223,255,255,135,49,0,136,49,0,77,6,253,223,255,255
+    .byte 137,49,0,137,49,0,77,6,255,223,255,255,138,49,0,139,49,0,77,6,7,224,255,255
+    .byte 140,49,0,140,49,0,77,6,8,224,255,255,141,49,0,141,49,0,77,6,17,224,255,255
+    .byte 142,49,0,142,49,0,77,6,19,224,255,255,143,49,0,143,49,0,88,0,0,0,0,0
+    .byte 144,49,0,145,49,0,86,0,0,0,0,0,146,49,0,146,49,0,77,6,110,28,0,0
+    .byte 147,49,0,147,49,0,77,6,249,28,0,0,148,49,0,148,49,0,77,6,117,28,0,0
+    .byte 149,49,0,149,49,0,77,6,70,37,0,0,150,49,0,150,49,0,77,6,116,28,0,0
+    .byte 151,49,0,151,49,0,77,6,150,28,0,0,152,49,0,152,49,0,77,6,115,28,0,0
+    .byte 153,49,0,153,49,0,77,6,153,67,0,0,154,49,0,154,49,0,77,6,191,28,0,0
+    .byte 155,49,0,155,49,0,77,6,126,28,0,0,156,49,0,156,49,0,77,6,101,28,0,0
+    .byte 157,49,0,157,49,0,77,6,140,39,0,0,158,49,0,158,49,0,77,6,146,37,0,0
+    .byte 159,49,0,159,49,0,77,6,27,29,0,0,160,49,0,227,49,0,86,0,0,0,0,0
+    .byte 228,49,0,239,49,0,88,0,0,0,0,0,240,49,0,255,49,0,86,0,0,0,0,0
+    .byte 0,50,0,0,50,0,51,13,84,2,0,0,1,50,0,1,50,0,51,13,87,2,0,0
+    .byte 2,50,0,2,50,0,51,13,90,2,0,0,3,50,0,3,50,0,51,13,93,2,0,0
+    .byte 4,50,0,4,50,0,51,13,96,2,0,0,5,50,0,5,50,0,51,13,99,2,0,0
+    .byte 6,50,0,6,50,0,51,13,102,2,0,0,7,50,0,7,50,0,51,13,105,2,0,0
+    .byte 8,50,0,8,50,0,51,13,108,2,0,0,9,50,0,9,50,0,51,13,111,2,0,0
+    .byte 10,50,0,10,50,0,51,13,114,2,0,0,11,50,0,11,50,0,51,13,117,2,0,0
+    .byte 12,50,0,12,50,0,51,13,120,2,0,0,13,50,0,13,50,0,51,13,123,2,0,0
+    .byte 14,50,0,14,50,0,51,13,126,2,0,0,15,50,0,15,50,0,51,13,129,2,0,0
+    .byte 16,50,0,16,50,0,51,13,132,2,0,0,17,50,0,17,50,0,51,13,135,2,0,0
+    .byte 18,50,0,18,50,0,51,13,138,2,0,0,19,50,0,19,50,0,51,13,141,2,0,0
+    .byte 20,50,0,20,50,0,51,13,144,2,0,0,21,50,0,21,50,0,51,13,147,2,0,0
+    .byte 22,50,0,22,50,0,51,13,150,2,0,0,23,50,0,23,50,0,51,13,153,2,0,0
+    .byte 24,50,0,24,50,0,51,13,156,2,0,0,25,50,0,25,50,0,51,13,159,2,0,0
+    .byte 26,50,0,26,50,0,51,13,162,2,0,0,27,50,0,27,50,0,51,13,165,2,0,0
+    .byte 28,50,0,28,50,0,51,13,168,2,0,0,29,50,0,29,50,0,51,17,171,2,0,0
+    .byte 30,50,0,30,50,0,51,17,175,2,0,0,31,50,0,31,50,0,88,0,0,0,0,0
+    .byte 32,50,0,32,50,0,51,13,179,2,0,0,33,50,0,33,50,0,51,13,182,2,0,0
+    .byte 34,50,0,34,50,0,51,13,185,2,0,0,35,50,0,35,50,0,51,13,188,2,0,0
+    .byte 36,50,0,36,50,0,51,13,191,2,0,0,37,50,0,37,50,0,51,13,194,2,0,0
+    .byte 38,50,0,38,50,0,51,13,197,2,0,0,39,50,0,39,50,0,51,13,200,2,0,0
+    .byte 40,50,0,40,50,0,51,13,203,2,0,0,41,50,0,41,50,0,51,13,206,2,0,0
+    .byte 42,50,0,42,50,0,51,13,209,2,0,0,43,50,0,43,50,0,51,13,212,2,0,0
+    .byte 44,50,0,44,50,0,51,13,215,2,0,0,45,50,0,45,50,0,51,13,218,2,0,0
+    .byte 46,50,0,46,50,0,51,13,221,2,0,0,47,50,0,47,50,0,51,13,224,2,0,0
+    .byte 48,50,0,48,50,0,51,13,227,2,0,0,49,50,0,49,50,0,51,13,230,2,0,0
+    .byte 50,50,0,50,50,0,51,13,233,2,0,0,51,50,0,51,50,0,51,13,236,2,0,0
+    .byte 52,50,0,52,50,0,51,13,239,2,0,0,53,50,0,53,50,0,51,13,242,2,0,0
+    .byte 54,50,0,54,50,0,51,13,245,2,0,0,55,50,0,55,50,0,51,13,248,2,0,0
+    .byte 56,50,0,56,50,0,51,13,251,2,0,0,57,50,0,57,50,0,51,13,254,2,0,0
+    .byte 58,50,0,58,50,0,51,13,1,3,0,0,59,50,0,59,50,0,51,13,4,3,0,0
+    .byte 60,50,0,60,50,0,51,13,7,3,0,0,61,50,0,61,50,0,51,13,10,3,0,0
+    .byte 62,50,0,62,50,0,51,13,13,3,0,0,63,50,0,63,50,0,51,13,16,3,0,0
+    .byte 64,50,0,64,50,0,51,13,19,3,0,0,65,50,0,65,50,0,51,13,22,3,0,0
+    .byte 66,50,0,66,50,0,51,13,25,3,0,0,67,50,0,67,50,0,51,13,28,3,0,0
+    .byte 68,50,0,68,50,0,77,6,11,35,0,0,69,50,0,69,50,0,77,6,55,44,0,0
+    .byte 70,50,0,70,50,0,77,6,65,51,0,0,71,50,0,71,50,0,77,6,72,73,0,0
+    .byte 72,50,0,79,50,0,86,0,0,0,0,0,80,50,0,80,50,0,77,13,31,3,0,0
+    .byte 81,50,0,81,50,0,77,9,34,3,0,0,82,50,0,82,50,0,77,9,36,3,0,0
+    .byte 83,50,0,83,50,0,77,9,38,3,0,0,84,50,0,84,50,0,77,9,40,3,0,0
+    .byte 85,50,0,85,50,0,77,9,42,3,0,0,86,50,0,86,50,0,77,9,44,3,0,0
+    .byte 87,50,0,87,50,0,77,9,46,3,0,0,88,50,0,88,50,0,77,9,48,3,0,0
+    .byte 89,50,0,89,50,0,77,9,50,3,0,0,90,50,0,90,50,0,77,9,52,3,0,0
+    .byte 91,50,0,91,50,0,77,9,54,3,0,0,92,50,0,92,50,0,77,9,56,3,0,0
+    .byte 93,50,0,93,50,0,77,9,58,3,0,0,94,50,0,94,50,0,77,9,60,3,0,0
+    .byte 95,50,0,95,50,0,77,9,62,3,0,0,96,50,0,96,50,0,77,6,160,222,255,255
+    .byte 97,50,0,98,50,0,77,6,161,222,255,255,99,50,0,101,50,0,77,6,162,222,255,255
+    .byte 102,50,0,102,50,0,77,6,163,222,255,255,103,50,0,104,50,0,77,6,164,222,255,255
+    .byte 105,50,0,109,50,0,77,6,165,222,255,255,110,50,0,110,50,0,77,6,146,121,0,0
+    .byte 111,50,0,111,50,0,77,6,41,126,0,0,112,50,0,112,50,0,77,6,116,128,0,0
+    .byte 113,50,0,113,50,0,77,6,11,133,0,0,114,50,0,114,50,0,77,6,86,135,0,0
+    .byte 115,50,0,115,50,0,77,6,161,137,0,0,116,50,0,116,50,0,77,6,56,142,0,0
+    .byte 117,50,0,117,50,0,77,6,207,146,0,0,118,50,0,118,50,0,77,6,26,149,0,0
+    .byte 119,50,0,119,50,0,77,6,177,153,0,0,120,50,0,120,50,0,77,6,252,155,0,0
+    .byte 121,50,0,121,50,0,77,6,71,158,0,0,122,50,0,122,50,0,77,6,146,160,0,0
+    .byte 123,50,0,123,50,0,77,6,221,162,0,0,124,50,0,124,50,0,77,9,64,3,0,0
+    .byte 125,50,0,125,50,0,77,9,66,3,0,0,126,50,0,126,50,0,77,6,50,148,0,0
+    .byte 127,50,0,127,50,0,86,0,0,0,0,0,128,50,0,128,50,0,77,6,128,27,0,0
+    .byte 129,50,0,129,50,0,77,6,11,28,0,0,130,50,0,130,50,0,77,6,135,27,0,0
+    .byte 131,50,0,131,50,0,77,6,88,36,0,0,132,50,0,132,50,0,77,6,16,28,0,0
+    .byte 133,50,0,133,50,0,77,6,232,30,0,0,134,50,0,134,50,0,77,6,125,27,0,0
+    .byte 135,50,0,135,50,0,77,6,228,30,0,0,136,50,0,136,50,0,77,6,213,27,0,0
+    .byte 137,50,0,137,50,0,77,6,184,32,0,0,138,50,0,138,50,0,77,6,126,52,0,0
+    .byte 139,50,0,139,50,0,77,6,224,61,0,0,140,50,0,140,50,0,77,6,168,57,0,0
+    .byte 141,50,0,141,50,0,77,6,155,52,0,0,142,50,0,142,50,0,77,6,67,95,0,0
+    .byte 143,50,0,143,50,0,77,6,144,36,0,0,144,50,0,144,50,0,77,6,85,51,0,0
+    .byte 145,50,0,145,50,0,77,6,153,53,0,0,146,50,0,146,50,0,77,6,119,52,0,0
+    .byte 147,50,0,147,50,0,77,6,171,70,0,0,148,50,0,148,50,0,77,6,121,33,0,0
+    .byte 149,50,0,149,50,0,77,6,228,63,0,0,150,50,0,150,50,0,77,6,11,90,0,0
+    .byte 151,50,0,151,50,0,77,6,198,70,0,0,152,50,0,152,50,0,77,6,28,32,0,0
+    .byte 153,50,0,153,50,0,77,6,63,71,0,0,154,50,0,154,50,0,77,6,157,66,0,0
+    .byte 155,50,0,155,50,0,77,6,216,38,0,0,156,50,0,156,50,0,77,6,205,93,0,0
+    .byte 157,50,0,157,50,0,77,6,141,30,0,0,158,50,0,158,50,0,77,6,210,32,0,0
+    .byte 159,50,0,159,50,0,77,6,73,58,0,0,160,50,0,160,50,0,77,6,101,101,0,0
+    .byte 161,50,0,161,50,0,77,6,112,28,0,0,162,50,0,162,50,0,77,6,247,30,0,0
+    .byte 163,50,0,163,50,0,77,6,192,56,0,0,164,50,0,164,50,0,77,6,102,27,0,0
+    .byte 165,50,0,165,50,0,77,6,136,27,0,0,166,50,0,166,50,0,77,6,101,27,0,0
+    .byte 167,50,0,167,50,0,77,6,63,43,0,0,168,50,0,168,50,0,77,6,75,33,0,0
+    .byte 169,50,0,169,50,0,77,6,146,32,0,0,170,50,0,170,50,0,77,6,237,40,0,0
+    .byte 171,50,0,171,50,0,77,6,187,40,0,0,172,50,0,172,50,0,77,6,55,68,0,0
+    .byte 173,50,0,173,50,0,77,6,84,28,0,0,174,50,0,174,50,0,77,6,25,90,0,0
+    .byte 175,50,0,175,50,0,77,6,165,32,0,0,176,50,0,176,50,0,77,6,108,38,0,0
+    .byte 177,50,0,177,50,0,77,9,68,3,0,0,178,50,0,178,50,0,77,9,70,3,0,0
+    .byte 179,50,0,179,50,0,77,9,72,3,0,0,180,50,0,180,50,0,77,9,74,3,0,0
+    .byte 181,50,0,181,50,0,77,9,76,3,0,0,182,50,0,182,50,0,77,9,78,3,0,0
+    .byte 183,50,0,183,50,0,77,9,80,3,0,0,184,50,0,184,50,0,77,9,82,3,0,0
+    .byte 185,50,0,185,50,0,77,9,84,3,0,0,186,50,0,186,50,0,77,9,86,3,0,0
+    .byte 187,50,0,187,50,0,77,9,88,3,0,0,188,50,0,188,50,0,77,9,90,3,0,0
+    .byte 189,50,0,189,50,0,77,9,92,3,0,0,190,50,0,190,50,0,77,9,94,3,0,0
+    .byte 191,50,0,191,50,0,77,9,96,3,0,0,192,50,0,192,50,0,77,9,98,3,0,0
+    .byte 193,50,0,193,50,0,77,9,100,3,0,0,194,50,0,194,50,0,77,9,102,3,0,0
+    .byte 195,50,0,195,50,0,77,9,104,3,0,0,196,50,0,196,50,0,77,9,106,3,0,0
+    .byte 197,50,0,197,50,0,77,9,108,3,0,0,198,50,0,198,50,0,77,9,110,3,0,0
+    .byte 199,50,0,199,50,0,77,9,112,3,0,0,200,50,0,200,50,0,77,9,114,3,0,0
+    .byte 201,50,0,201,50,0,77,13,116,3,0,0,202,50,0,202,50,0,77,13,119,3,0,0
+    .byte 203,50,0,203,50,0,77,13,122,3,0,0,204,50,0,204,50,0,77,9,125,3,0,0
+    .byte 205,50,0,205,50,0,77,13,127,3,0,0,206,50,0,206,50,0,77,9,130,3,0,0
+    .byte 207,50,0,207,50,0,77,13,132,3,0,0,208,50,0,208,50,0,77,6,210,253,255,255
+    .byte 209,50,0,209,50,0,77,6,211,253,255,255,210,50,0,210,50,0,77,6,212,253,255,255
+    .byte 211,50,0,211,50,0,77,6,213,253,255,255,212,50,0,213,50,0,77,6,214,253,255,255
+    .byte 214,50,0,214,50,0,77,6,215,253,255,255,215,50,0,215,50,0,77,6,216,253,255,255
+    .byte 216,50,0,216,50,0,77,6,217,253,255,255,217,50,0,217,50,0,77,6,218,253,255,255
+    .byte 218,50,0,218,50,0,77,6,219,253,255,255,219,50,0,219,50,0,77,6,220,253,255,255
+    .byte 220,50,0,220,50,0,77,6,221,253,255,255,221,50,0,221,50,0,77,6,222,253,255,255
+    .byte 222,50,0,222,50,0,77,6,223,253,255,255,223,50,0,223,50,0,77,6,224,253,255,255
+    .byte 224,50,0,224,50,0,77,6,225,253,255,255,225,50,0,225,50,0,77,6,227,253,255,255
+    .byte 226,50,0,226,50,0,77,6,228,253,255,255,227,50,0,227,50,0,77,6,229,253,255,255
+    .byte 228,50,0,233,50,0,77,6,230,253,255,255,234,50,0,234,50,0,77,6,232,253,255,255
+    .byte 235,50,0,235,50,0,77,6,234,253,255,255,236,50,0,236,50,0,77,6,236,253,255,255
+    .byte 237,50,0,237,50,0,77,6,238,253,255,255,238,50,0,242,50,0,77,6,240,253,255,255
+    .byte 243,50,0,243,50,0,77,6,241,253,255,255,244,50,0,244,50,0,77,6,242,253,255,255
+    .byte 245,50,0,250,50,0,77,6,243,253,255,255,251,50,0,254,50,0,77,6,244,253,255,255
+    .byte 255,50,0,255,50,0,77,9,135,3,0,0,0,51,0,0,51,0,77,17,137,3,0,0
+    .byte 1,51,0,1,51,0,77,17,141,3,0,0,2,51,0,2,51,0,77,17,145,3,0,0
+    .byte 3,51,0,3,51,0,77,13,149,3,0,0,4,51,0,4,51,0,77,17,152,3,0,0
+    .byte 5,51,0,5,51,0,77,13,156,3,0,0,6,51,0,6,51,0,77,13,159,3,0,0
+    .byte 7,51,0,7,51,0,77,21,162,3,0,0,8,51,0,8,51,0,77,17,167,3,0,0
+    .byte 9,51,0,9,51,0,77,13,171,3,0,0,10,51,0,10,51,0,77,13,174,3,0,0
+    .byte 11,51,0,11,51,0,77,13,177,3,0,0,12,51,0,12,51,0,77,17,180,3,0,0
+    .byte 13,51,0,13,51,0,77,17,184,3,0,0,14,51,0,14,51,0,77,13,188,3,0,0
+    .byte 15,51,0,15,51,0,77,13,191,3,0,0,16,51,0,16,51,0,77,9,194,3,0,0
+    .byte 17,51,0,17,51,0,77,13,196,3,0,0,18,51,0,18,51,0,77,17,199,3,0,0
+    .byte 19,51,0,19,51,0,77,17,203,3,0,0,20,51,0,20,51,0,77,9,207,3,0,0
+    .byte 21,51,0,21,51,0,77,21,209,3,0,0,22,51,0,22,51,0,77,25,214,3,0,0
+    .byte 23,51,0,23,51,0,77,21,220,3,0,0,24,51,0,24,51,0,77,13,225,3,0,0
+    .byte 25,51,0,25,51,0,77,21,228,3,0,0,26,51,0,26,51,0,77,21,233,3,0,0
+    .byte 27,51,0,27,51,0,77,17,238,3,0,0,28,51,0,28,51,0,77,13,242,3,0,0
+    .byte 29,51,0,29,51,0,77,13,245,3,0,0,30,51,0,30,51,0,77,13,248,3,0,0
+    .byte 31,51,0,31,51,0,77,17,251,3,0,0,32,51,0,32,51,0,77,21,255,3,0,0
+    .byte 33,51,0,33,51,0,77,17,4,4,0,0,34,51,0,34,51,0,77,13,8,4,0,0
+    .byte 35,51,0,35,51,0,77,13,11,4,0,0,36,51,0,36,51,0,77,13,14,4,0,0
+    .byte 37,51,0,37,51,0,77,9,17,4,0,0,38,51,0,38,51,0,77,9,19,4,0,0
+    .byte 39,51,0,39,51,0,77,9,21,4,0,0,40,51,0,40,51,0,77,9,23,4,0,0
+    .byte 41,51,0,41,51,0,77,13,25,4,0,0,42,51,0,42,51,0,77,13,28,4,0,0
+    .byte 43,51,0,43,51,0,77,21,31,4,0,0,44,51,0,44,51,0,77,13,36,4,0,0
+    .byte 45,51,0,45,51,0,77,17,39,4,0,0,46,51,0,46,51,0,77,21,43,4,0,0
+    .byte 47,51,0,47,51,0,77,13,48,4,0,0,48,51,0,48,51,0,77,9,51,4,0,0
+    .byte 49,51,0,49,51,0,77,9,53,4,0,0,50,51,0,50,51,0,77,21,55,4,0,0
+    .byte 51,51,0,51,51,0,77,17,60,4,0,0,52,51,0,52,51,0,77,21,64,4,0,0
+    .byte 53,51,0,53,51,0,77,13,69,4,0,0,54,51,0,54,51,0,77,21,72,4,0,0
+    .byte 55,51,0,55,51,0,77,9,77,4,0,0,56,51,0,56,51,0,77,13,79,4,0,0
+    .byte 57,51,0,57,51,0,77,13,82,4,0,0,58,51,0,58,51,0,77,13,85,4,0,0
+    .byte 59,51,0,59,51,0,77,13,88,4,0,0,60,51,0,60,51,0,77,13,91,4,0,0
+    .byte 61,51,0,61,51,0,77,17,94,4,0,0,62,51,0,62,51,0,77,13,98,4,0,0
+    .byte 63,51,0,63,51,0,77,9,101,4,0,0,64,51,0,64,51,0,77,13,103,4,0,0
+    .byte 65,51,0,65,51,0,77,13,106,4,0,0,66,51,0,66,51,0,77,13,109,4,0,0
+    .byte 67,51,0,67,51,0,77,17,112,4,0,0,68,51,0,68,51,0,77,13,116,4,0,0
+    .byte 69,51,0,69,51,0,77,13,119,4,0,0,70,51,0,70,51,0,77,13,122,4,0,0
+    .byte 71,51,0,71,51,0,77,21,125,4,0,0,72,51,0,72,51,0,77,17,130,4,0,0
+    .byte 73,51,0,73,51,0,77,9,134,4,0,0,74,51,0,74,51,0,77,21,136,4,0,0
+    .byte 75,51,0,75,51,0,77,9,141,4,0,0,76,51,0,76,51,0,77,17,143,4,0,0
+    .byte 77,51,0,77,51,0,77,17,147,4,0,0,78,51,0,78,51,0,77,13,151,4,0,0
+    .byte 79,51,0,79,51,0,77,13,154,4,0,0,80,51,0,80,51,0,77,13,157,4,0,0
+    .byte 81,51,0,81,51,0,77,17,160,4,0,0,82,51,0,82,51,0,77,9,164,4,0,0
+    .byte 83,51,0,83,51,0,77,13,166,4,0,0,84,51,0,84,51,0,77,17,169,4,0,0
+    .byte 85,51,0,85,51,0,77,9,173,4,0,0,86,51,0,86,51,0,77,21,175,4,0,0
+    .byte 87,51,0,87,51,0,77,13,180,4,0,0,88,51,0,88,51,0,77,9,183,4,0,0
+    .byte 89,51,0,89,51,0,77,9,185,4,0,0,90,51,0,90,51,0,77,9,187,4,0,0
+    .byte 91,51,0,91,51,0,77,9,189,4,0,0,92,51,0,92,51,0,77,9,191,4,0,0
+    .byte 93,51,0,93,51,0,77,9,193,4,0,0,94,51,0,94,51,0,77,9,195,4,0,0
+    .byte 95,51,0,95,51,0,77,9,197,4,0,0,96,51,0,96,51,0,77,9,199,4,0,0
+    .byte 97,51,0,97,51,0,77,9,201,4,0,0,98,51,0,98,51,0,77,13,203,4,0,0
+    .byte 99,51,0,99,51,0,77,13,206,4,0,0,100,51,0,100,51,0,77,13,209,4,0,0
+    .byte 101,51,0,101,51,0,77,13,212,4,0,0,102,51,0,102,51,0,77,13,215,4,0,0
+    .byte 103,51,0,103,51,0,77,13,218,4,0,0,104,51,0,104,51,0,77,13,221,4,0,0
+    .byte 105,51,0,105,51,0,77,13,224,4,0,0,106,51,0,106,51,0,77,13,227,4,0,0
+    .byte 107,51,0,107,51,0,77,13,230,4,0,0,108,51,0,108,51,0,77,13,233,4,0,0
+    .byte 109,51,0,109,51,0,77,13,236,4,0,0,110,51,0,110,51,0,77,13,239,4,0,0
+    .byte 111,51,0,111,51,0,77,13,242,4,0,0,112,51,0,112,51,0,77,13,245,4,0,0
+    .byte 113,51,0,113,51,0,77,13,248,4,0,0,114,51,0,114,51,0,77,9,251,4,0,0
+    .byte 115,51,0,115,51,0,77,9,253,4,0,0,116,51,0,116,51,0,77,13,255,4,0,0
+    .byte 117,51,0,117,51,0,77,9,2,5,0,0,118,51,0,118,51,0,77,9,4,5,0,0
+    .byte 119,51,0,119,51,0,77,9,6,5,0,0,120,51,0,120,51,0,77,13,8,5,0,0
+    .byte 121,51,0,121,51,0,77,13,11,5,0,0,122,51,0,122,51,0,77,9,14,5,0,0
+    .byte 123,51,0,123,51,0,77,9,16,5,0,0,124,51,0,124,51,0,77,9,18,5,0,0
+    .byte 125,51,0,125,51,0,77,9,20,5,0,0,126,51,0,126,51,0,77,9,22,5,0,0
+    .byte 127,51,0,127,51,0,77,17,24,5,0,0,128,51,0,128,51,0,77,9,28,5,0,0
+    .byte 129,51,0,129,51,0,77,9,30,5,0,0,130,51,0,130,51,0,77,9,32,5,0,0
+    .byte 131,51,0,131,51,0,77,9,34,5,0,0,132,51,0,132,51,0,77,9,36,5,0,0
+    .byte 133,51,0,133,51,0,77,9,38,5,0,0,134,51,0,134,51,0,77,9,40,5,0,0
+    .byte 135,51,0,135,51,0,77,9,42,5,0,0,136,51,0,136,51,0,77,13,44,5,0,0
+    .byte 137,51,0,137,51,0,77,17,47,5,0,0,138,51,0,138,51,0,77,9,51,5,0,0
+    .byte 139,51,0,139,51,0,77,9,53,5,0,0,140,51,0,140,51,0,77,9,55,5,0,0
+    .byte 141,51,0,141,51,0,77,9,57,5,0,0,142,51,0,142,51,0,77,9,59,5,0,0
+    .byte 143,51,0,143,51,0,77,9,61,5,0,0,144,51,0,144,51,0,77,9,63,5,0,0
+    .byte 145,51,0,145,51,0,77,13,65,5,0,0,146,51,0,146,51,0,77,13,68,5,0,0
+    .byte 147,51,0,147,51,0,77,13,71,5,0,0,148,51,0,148,51,0,77,13,74,5,0,0
+    .byte 149,51,0,149,51,0,77,9,77,5,0,0,150,51,0,150,51,0,77,9,79,5,0,0
+    .byte 151,51,0,151,51,0,77,9,81,5,0,0,152,51,0,152,51,0,77,9,83,5,0,0
+    .byte 153,51,0,153,51,0,77,9,85,5,0,0,154,51,0,154,51,0,77,9,87,5,0,0
+    .byte 155,51,0,155,51,0,77,9,89,5,0,0,156,51,0,156,51,0,77,9,91,5,0,0
+    .byte 157,51,0,157,51,0,77,9,93,5,0,0,158,51,0,158,51,0,77,9,95,5,0,0
+    .byte 159,51,0,159,51,0,77,13,97,5,0,0,160,51,0,160,51,0,77,13,100,5,0,0
+    .byte 161,51,0,161,51,0,77,9,103,5,0,0,162,51,0,162,51,0,77,13,105,5,0,0
+    .byte 163,51,0,163,51,0,77,13,108,5,0,0,164,51,0,164,51,0,77,13,111,5,0,0
+    .byte 165,51,0,165,51,0,77,9,114,5,0,0,166,51,0,166,51,0,77,13,116,5,0,0
+    .byte 167,51,0,167,51,0,77,13,119,5,0,0,168,51,0,168,51,0,77,17,122,5,0,0
+    .byte 169,51,0,169,51,0,77,9,28,5,0,0,170,51,0,170,51,0,77,13,126,5,0,0
+    .byte 171,51,0,171,51,0,77,13,129,5,0,0,172,51,0,172,51,0,77,13,132,5,0,0
+    .byte 173,51,0,173,51,0,77,13,135,5,0,0,174,51,0,174,51,0,77,21,138,5,0,0
+    .byte 175,51,0,175,51,0,77,25,143,5,0,0,176,51,0,176,51,0,77,9,149,5,0,0
+    .byte 177,51,0,177,51,0,77,9,151,5,0,0,178,51,0,178,51,0,77,9,153,5,0,0
+    .byte 179,51,0,179,51,0,77,9,155,5,0,0,180,51,0,180,51,0,77,9,157,5,0,0
+    .byte 181,51,0,181,51,0,77,9,159,5,0,0,182,51,0,182,51,0,77,9,161,5,0,0
+    .byte 183,51,0,183,51,0,77,9,163,5,0,0,184,51,0,184,51,0,77,9,165,5,0,0
+    .byte 185,51,0,185,51,0,77,9,163,5,0,0,186,51,0,186,51,0,77,9,167,5,0,0
+    .byte 187,51,0,187,51,0,77,9,169,5,0,0,188,51,0,188,51,0,77,9,171,5,0,0
+    .byte 189,51,0,189,51,0,77,9,173,5,0,0,190,51,0,190,51,0,77,9,175,5,0,0
+    .byte 191,51,0,191,51,0,77,9,173,5,0,0,192,51,0,192,51,0,77,9,177,5,0,0
+    .byte 193,51,0,193,51,0,77,9,179,5,0,0,194,51,0,194,51,0,88,0,0,0,0,0
+    .byte 195,51,0,195,51,0,77,9,181,5,0,0,196,51,0,196,51,0,77,9,183,5,0,0
+    .byte 197,51,0,197,51,0,77,9,185,5,0,0,198,51,0,198,51,0,77,17,187,5,0,0
+    .byte 199,51,0,199,51,0,88,0,0,0,0,0,200,51,0,200,51,0,77,9,191,5,0,0
+    .byte 201,51,0,201,51,0,77,9,193,5,0,0,202,51,0,202,51,0,77,9,195,5,0,0
+    .byte 203,51,0,203,51,0,77,9,197,5,0,0,204,51,0,204,51,0,77,9,199,5,0,0
+    .byte 205,51,0,205,51,0,77,9,201,5,0,0,206,51,0,206,51,0,77,9,95,5,0,0
+    .byte 207,51,0,207,51,0,77,9,203,5,0,0,208,51,0,208,51,0,77,9,205,5,0,0
+    .byte 209,51,0,209,51,0,77,9,207,5,0,0,210,51,0,210,51,0,77,13,209,5,0,0
+    .byte 211,51,0,211,51,0,77,9,212,5,0,0,212,51,0,212,51,0,77,9,40,5,0,0
+    .byte 213,51,0,213,51,0,77,13,214,5,0,0,214,51,0,214,51,0,77,13,217,5,0,0
+    .byte 215,51,0,215,51,0,77,9,220,5,0,0,216,51,0,216,51,0,88,0,0,0,0,0
+    .byte 217,51,0,217,51,0,77,13,222,5,0,0,218,51,0,218,51,0,77,9,225,5,0,0
+    .byte 219,51,0,219,51,0,77,9,227,5,0,0,220,51,0,220,51,0,77,9,229,5,0,0
+    .byte 221,51,0,221,51,0,77,9,231,5,0,0,222,51,0,222,51,0,77,13,233,5,0,0
+    .byte 223,51,0,223,51,0,77,13,236,5,0,0,224,51,0,224,51,0,77,9,239,5,0,0
+    .byte 225,51,0,225,51,0,77,9,241,5,0,0,226,51,0,226,51,0,77,9,243,5,0,0
+    .byte 227,51,0,227,51,0,77,9,245,5,0,0,228,51,0,228,51,0,77,9,247,5,0,0
+    .byte 229,51,0,229,51,0,77,9,249,5,0,0,230,51,0,230,51,0,77,9,251,5,0,0
+    .byte 231,51,0,231,51,0,77,9,253,5,0,0,232,51,0,232,51,0,77,9,255,5,0,0
+    .byte 233,51,0,233,51,0,77,13,1,6,0,0,234,51,0,234,51,0,77,13,4,6,0,0
+    .byte 235,51,0,235,51,0,77,13,7,6,0,0,236,51,0,236,51,0,77,13,10,6,0,0
+    .byte 237,51,0,237,51,0,77,13,13,6,0,0,238,51,0,238,51,0,77,13,16,6,0,0
+    .byte 239,51,0,239,51,0,77,13,19,6,0,0,240,51,0,240,51,0,77,13,22,6,0,0
+    .byte 241,51,0,241,51,0,77,13,25,6,0,0,242,51,0,242,51,0,77,13,28,6,0,0
+    .byte 243,51,0,243,51,0,77,13,31,6,0,0,244,51,0,244,51,0,77,13,34,6,0,0
+    .byte 245,51,0,245,51,0,77,13,37,6,0,0,246,51,0,246,51,0,77,13,40,6,0,0
+    .byte 247,51,0,247,51,0,77,13,43,6,0,0,248,51,0,248,51,0,77,13,46,6,0,0
+    .byte 249,51,0,249,51,0,77,13,49,6,0,0,250,51,0,250,51,0,77,13,52,6,0,0
+    .byte 251,51,0,251,51,0,77,13,55,6,0,0,252,51,0,252,51,0,77,13,58,6,0,0
+    .byte 253,51,0,253,51,0,77,13,61,6,0,0,254,51,0,254,51,0,77,13,64,6,0,0
+    .byte 255,51,0,255,51,0,77,13,67,6,0,0,0,52,0,140,164,0,86,0,0,0,0,0
+    .byte 141,164,0,143,164,0,88,0,0,0,0,0,144,164,0,198,164,0,86,0,0,0,0,0
+    .byte 199,164,0,207,164,0,88,0,0,0,0,0,208,164,0,43,166,0,86,0,0,0,0,0
+    .byte 44,166,0,63,166,0,88,0,0,0,0,0,64,166,0,64,166,0,77,6,1,0,0,0
+    .byte 65,166,0,65,166,0,86,0,0,0,0,0,66,166,0,66,166,0,77,6,1,0,0,0
+    .byte 67,166,0,67,166,0,86,0,0,0,0,0,68,166,0,68,166,0,77,6,1,0,0,0
+    .byte 69,166,0,69,166,0,86,0,0,0,0,0,70,166,0,70,166,0,77,6,1,0,0,0
+    .byte 71,166,0,71,166,0,86,0,0,0,0,0,72,166,0,72,166,0,77,6,1,0,0,0
+    .byte 73,166,0,73,166,0,86,0,0,0,0,0,74,166,0,74,166,0,77,6,1,0,0,0
+    .byte 75,166,0,75,166,0,86,0,0,0,0,0,76,166,0,76,166,0,77,6,1,0,0,0
+    .byte 77,166,0,77,166,0,86,0,0,0,0,0,78,166,0,78,166,0,77,6,1,0,0,0
+    .byte 79,166,0,79,166,0,86,0,0,0,0,0,80,166,0,80,166,0,77,6,1,0,0,0
+    .byte 81,166,0,81,166,0,86,0,0,0,0,0,82,166,0,82,166,0,77,6,1,0,0,0
+    .byte 83,166,0,83,166,0,86,0,0,0,0,0,84,166,0,84,166,0,77,6,1,0,0,0
+    .byte 85,166,0,85,166,0,86,0,0,0,0,0,86,166,0,86,166,0,77,6,1,0,0,0
+    .byte 87,166,0,87,166,0,86,0,0,0,0,0,88,166,0,88,166,0,77,6,1,0,0,0
+    .byte 89,166,0,89,166,0,86,0,0,0,0,0,90,166,0,90,166,0,77,6,1,0,0,0
+    .byte 91,166,0,91,166,0,86,0,0,0,0,0,92,166,0,92,166,0,77,6,1,0,0,0
+    .byte 93,166,0,93,166,0,86,0,0,0,0,0,94,166,0,94,166,0,77,6,1,0,0,0
+    .byte 95,166,0,95,166,0,86,0,0,0,0,0,96,166,0,96,166,0,77,6,1,0,0,0
+    .byte 97,166,0,97,166,0,86,0,0,0,0,0,98,166,0,98,166,0,77,6,1,0,0,0
+    .byte 99,166,0,99,166,0,86,0,0,0,0,0,100,166,0,100,166,0,77,6,1,0,0,0
+    .byte 101,166,0,101,166,0,86,0,0,0,0,0,102,166,0,102,166,0,77,6,1,0,0,0
+    .byte 103,166,0,103,166,0,86,0,0,0,0,0,104,166,0,104,166,0,77,6,1,0,0,0
+    .byte 105,166,0,105,166,0,86,0,0,0,0,0,106,166,0,106,166,0,77,6,1,0,0,0
+    .byte 107,166,0,107,166,0,86,0,0,0,0,0,108,166,0,108,166,0,77,6,1,0,0,0
+    .byte 109,166,0,127,166,0,86,0,0,0,0,0,128,166,0,128,166,0,77,6,1,0,0,0
+    .byte 129,166,0,129,166,0,86,0,0,0,0,0,130,166,0,130,166,0,77,6,1,0,0,0
+    .byte 131,166,0,131,166,0,86,0,0,0,0,0,132,166,0,132,166,0,77,6,1,0,0,0
+    .byte 133,166,0,133,166,0,86,0,0,0,0,0,134,166,0,134,166,0,77,6,1,0,0,0
+    .byte 135,166,0,135,166,0,86,0,0,0,0,0,136,166,0,136,166,0,77,6,1,0,0,0
+    .byte 137,166,0,137,166,0,86,0,0,0,0,0,138,166,0,138,166,0,77,6,1,0,0,0
+    .byte 139,166,0,139,166,0,86,0,0,0,0,0,140,166,0,140,166,0,77,6,1,0,0,0
+    .byte 141,166,0,141,166,0,86,0,0,0,0,0,142,166,0,142,166,0,77,6,1,0,0,0
+    .byte 143,166,0,143,166,0,86,0,0,0,0,0,144,166,0,144,166,0,77,6,1,0,0,0
+    .byte 145,166,0,145,166,0,86,0,0,0,0,0,146,166,0,146,166,0,77,6,1,0,0,0
+    .byte 147,166,0,147,166,0,86,0,0,0,0,0,148,166,0,148,166,0,77,6,1,0,0,0
+    .byte 149,166,0,149,166,0,86,0,0,0,0,0,150,166,0,150,166,0,77,6,1,0,0,0
+    .byte 151,166,0,151,166,0,86,0,0,0,0,0,152,166,0,152,166,0,77,6,1,0,0,0
+    .byte 153,166,0,153,166,0,86,0,0,0,0,0,154,166,0,154,166,0,77,6,1,0,0,0
+    .byte 155,166,0,155,166,0,86,0,0,0,0,0,156,166,0,156,166,0,77,6,174,93,255,255
+    .byte 157,166,0,157,166,0,77,6,175,93,255,255,158,166,0,247,166,0,86,0,0,0,0,0
+    .byte 248,166,0,255,166,0,88,0,0,0,0,0,0,167,0,33,167,0,86,0,0,0,0,0
+    .byte 34,167,0,34,167,0,77,6,1,0,0,0,35,167,0,35,167,0,86,0,0,0,0,0
+    .byte 36,167,0,36,167,0,77,6,1,0,0,0,37,167,0,37,167,0,86,0,0,0,0,0
+    .byte 38,167,0,38,167,0,77,6,1,0,0,0,39,167,0,39,167,0,86,0,0,0,0,0
+    .byte 40,167,0,40,167,0,77,6,1,0,0,0,41,167,0,41,167,0,86,0,0,0,0,0
+    .byte 42,167,0,42,167,0,77,6,1,0,0,0,43,167,0,43,167,0,86,0,0,0,0,0
+    .byte 44,167,0,44,167,0,77,6,1,0,0,0,45,167,0,45,167,0,86,0,0,0,0,0
+    .byte 46,167,0,46,167,0,77,6,1,0,0,0,47,167,0,49,167,0,86,0,0,0,0,0
+    .byte 50,167,0,50,167,0,77,6,1,0,0,0,51,167,0,51,167,0,86,0,0,0,0,0
+    .byte 52,167,0,52,167,0,77,6,1,0,0,0,53,167,0,53,167,0,86,0,0,0,0,0
+    .byte 54,167,0,54,167,0,77,6,1,0,0,0,55,167,0,55,167,0,86,0,0,0,0,0
+    .byte 56,167,0,56,167,0,77,6,1,0,0,0,57,167,0,57,167,0,86,0,0,0,0,0
+    .byte 58,167,0,58,167,0,77,6,1,0,0,0,59,167,0,59,167,0,86,0,0,0,0,0
+    .byte 60,167,0,60,167,0,77,6,1,0,0,0,61,167,0,61,167,0,86,0,0,0,0,0
+    .byte 62,167,0,62,167,0,77,6,1,0,0,0,63,167,0,63,167,0,86,0,0,0,0,0
+    .byte 64,167,0,64,167,0,77,6,1,0,0,0,65,167,0,65,167,0,86,0,0,0,0,0
+    .byte 66,167,0,66,167,0,77,6,1,0,0,0,67,167,0,67,167,0,86,0,0,0,0,0
+    .byte 68,167,0,68,167,0,77,6,1,0,0,0,69,167,0,69,167,0,86,0,0,0,0,0
+    .byte 70,167,0,70,167,0,77,6,1,0,0,0,71,167,0,71,167,0,86,0,0,0,0,0
+    .byte 72,167,0,72,167,0,77,6,1,0,0,0,73,167,0,73,167,0,86,0,0,0,0,0
+    .byte 74,167,0,74,167,0,77,6,1,0,0,0,75,167,0,75,167,0,86,0,0,0,0,0
+    .byte 76,167,0,76,167,0,77,6,1,0,0,0,77,167,0,77,167,0,86,0,0,0,0,0
+    .byte 78,167,0,78,167,0,77,6,1,0,0,0,79,167,0,79,167,0,86,0,0,0,0,0
+    .byte 80,167,0,80,167,0,77,6,1,0,0,0,81,167,0,81,167,0,86,0,0,0,0,0
+    .byte 82,167,0,82,167,0,77,6,1,0,0,0,83,167,0,83,167,0,86,0,0,0,0,0
+    .byte 84,167,0,84,167,0,77,6,1,0,0,0,85,167,0,85,167,0,86,0,0,0,0,0
+    .byte 86,167,0,86,167,0,77,6,1,0,0,0,87,167,0,87,167,0,86,0,0,0,0,0
+    .byte 88,167,0,88,167,0,77,6,1,0,0,0,89,167,0,89,167,0,86,0,0,0,0,0
+    .byte 90,167,0,90,167,0,77,6,1,0,0,0,91,167,0,91,167,0,86,0,0,0,0,0
+    .byte 92,167,0,92,167,0,77,6,1,0,0,0,93,167,0,93,167,0,86,0,0,0,0,0
+    .byte 94,167,0,94,167,0,77,6,1,0,0,0,95,167,0,95,167,0,86,0,0,0,0,0
+    .byte 96,167,0,96,167,0,77,6,1,0,0,0,97,167,0,97,167,0,86,0,0,0,0,0
+    .byte 98,167,0,98,167,0,77,6,1,0,0,0,99,167,0,99,167,0,86,0,0,0,0,0
+    .byte 100,167,0,100,167,0,77,6,1,0,0,0,101,167,0,101,167,0,86,0,0,0,0,0
+    .byte 102,167,0,102,167,0,77,6,1,0,0,0,103,167,0,103,167,0,86,0,0,0,0,0
+    .byte 104,167,0,104,167,0,77,6,1,0,0,0,105,167,0,105,167,0,86,0,0,0,0,0
+    .byte 106,167,0,106,167,0,77,6,1,0,0,0,107,167,0,107,167,0,86,0,0,0,0,0
+    .byte 108,167,0,108,167,0,77,6,1,0,0,0,109,167,0,109,167,0,86,0,0,0,0,0
+    .byte 110,167,0,110,167,0,77,6,1,0,0,0,111,167,0,111,167,0,86,0,0,0,0,0
+    .byte 112,167,0,112,167,0,77,6,255,255,255,255,113,167,0,120,167,0,86,0,0,0,0,0
+    .byte 121,167,0,121,167,0,77,6,1,0,0,0,122,167,0,122,167,0,86,0,0,0,0,0
+    .byte 123,167,0,123,167,0,77,6,1,0,0,0,124,167,0,124,167,0,86,0,0,0,0,0
+    .byte 125,167,0,125,167,0,77,6,252,117,255,255,126,167,0,126,167,0,77,6,1,0,0,0
+    .byte 127,167,0,127,167,0,86,0,0,0,0,0,128,167,0,128,167,0,77,6,1,0,0,0
+    .byte 129,167,0,129,167,0,86,0,0,0,0,0,130,167,0,130,167,0,77,6,1,0,0,0
+    .byte 131,167,0,131,167,0,86,0,0,0,0,0,132,167,0,132,167,0,77,6,1,0,0,0
+    .byte 133,167,0,133,167,0,86,0,0,0,0,0,134,167,0,134,167,0,77,6,1,0,0,0
+    .byte 135,167,0,138,167,0,86,0,0,0,0,0,139,167,0,139,167,0,77,6,1,0,0,0
+    .byte 140,167,0,140,167,0,86,0,0,0,0,0,141,167,0,141,167,0,77,6,216,90,255,255
+    .byte 142,167,0,143,167,0,86,0,0,0,0,0,144,167,0,144,167,0,77,6,1,0,0,0
+    .byte 145,167,0,145,167,0,86,0,0,0,0,0,146,167,0,146,167,0,77,6,1,0,0,0
+    .byte 147,167,0,149,167,0,86,0,0,0,0,0,150,167,0,150,167,0,77,6,1,0,0,0
+    .byte 151,167,0,151,167,0,86,0,0,0,0,0,152,167,0,152,167,0,77,6,1,0,0,0
+    .byte 153,167,0,153,167,0,86,0,0,0,0,0,154,167,0,154,167,0,77,6,1,0,0,0
+    .byte 155,167,0,155,167,0,86,0,0,0,0,0,156,167,0,156,167,0,77,6,1,0,0,0
+    .byte 157,167,0,157,167,0,86,0,0,0,0,0,158,167,0,158,167,0,77,6,1,0,0,0
+    .byte 159,167,0,159,167,0,86,0,0,0,0,0,160,167,0,160,167,0,77,6,1,0,0,0
+    .byte 161,167,0,161,167,0,86,0,0,0,0,0,162,167,0,162,167,0,77,6,1,0,0,0
+    .byte 163,167,0,163,167,0,86,0,0,0,0,0,164,167,0,164,167,0,77,6,1,0,0,0
+    .byte 165,167,0,165,167,0,86,0,0,0,0,0,166,167,0,166,167,0,77,6,1,0,0,0
+    .byte 167,167,0,167,167,0,86,0,0,0,0,0,168,167,0,168,167,0,77,6,1,0,0,0
+    .byte 169,167,0,169,167,0,86,0,0,0,0,0,170,167,0,170,167,0,77,6,188,90,255,255
+    .byte 171,167,0,171,167,0,77,6,177,90,255,255,172,167,0,172,167,0,77,6,181,90,255,255
+    .byte 173,167,0,173,167,0,77,6,191,90,255,255,174,167,0,174,167,0,77,6,188,90,255,255
+    .byte 175,167,0,175,167,0,86,0,0,0,0,0,176,167,0,176,167,0,77,6,238,90,255,255
+    .byte 177,167,0,177,167,0,77,6,214,90,255,255,178,167,0,178,167,0,77,6,235,90,255,255
+    .byte 179,167,0,179,167,0,77,6,160,3,0,0,180,167,0,180,167,0,77,6,1,0,0,0
+    .byte 181,167,0,181,167,0,86,0,0,0,0,0,182,167,0,182,167,0,77,6,1,0,0,0
+    .byte 183,167,0,183,167,0,86,0,0,0,0,0,184,167,0,184,167,0,77,6,1,0,0,0
+    .byte 185,167,0,185,167,0,86,0,0,0,0,0,186,167,0,186,167,0,77,6,1,0,0,0
+    .byte 187,167,0,187,167,0,86,0,0,0,0,0,188,167,0,188,167,0,77,6,1,0,0,0
+    .byte 189,167,0,189,167,0,86,0,0,0,0,0,190,167,0,190,167,0,77,6,1,0,0,0
+    .byte 191,167,0,191,167,0,86,0,0,0,0,0,192,167,0,192,167,0,77,6,1,0,0,0
+    .byte 193,167,0,193,167,0,86,0,0,0,0,0,194,167,0,194,167,0,77,6,1,0,0,0
+    .byte 195,167,0,195,167,0,86,0,0,0,0,0,196,167,0,196,167,0,77,6,208,255,255,255
+    .byte 197,167,0,197,167,0,77,6,189,90,255,255,198,167,0,198,167,0,77,6,200,117,255,255
+    .byte 199,167,0,199,167,0,77,6,1,0,0,0,200,167,0,200,167,0,86,0,0,0,0,0
+    .byte 201,167,0,201,167,0,77,6,1,0,0,0,202,167,0,202,167,0,86,0,0,0,0,0
+    .byte 203,167,0,207,167,0,88,0,0,0,0,0,208,167,0,208,167,0,77,6,1,0,0,0
+    .byte 209,167,0,209,167,0,86,0,0,0,0,0,210,167,0,210,167,0,88,0,0,0,0,0
+    .byte 211,167,0,211,167,0,86,0,0,0,0,0,212,167,0,212,167,0,88,0,0,0,0,0
+    .byte 213,167,0,213,167,0,86,0,0,0,0,0,214,167,0,214,167,0,77,6,1,0,0,0
+    .byte 215,167,0,215,167,0,86,0,0,0,0,0,216,167,0,216,167,0,77,6,1,0,0,0
+    .byte 217,167,0,217,167,0,86,0,0,0,0,0,218,167,0,241,167,0,88,0,0,0,0,0
+    .byte 242,167,0,242,167,0,77,6,113,88,255,255,243,167,0,243,167,0,77,6,115,88,255,255
+    .byte 244,167,0,244,167,0,77,6,125,88,255,255,245,167,0,245,167,0,77,6,1,0,0,0
+    .byte 246,167,0,247,167,0,86,0,0,0,0,0,248,167,0,248,167,0,77,6,47,89,255,255
+    .byte 249,167,0,249,167,0,77,6,90,89,255,255,250,167,0,44,168,0,86,0,0,0,0,0
+    .byte 45,168,0,47,168,0,88,0,0,0,0,0,48,168,0,57,168,0,86,0,0,0,0,0
+    .byte 58,168,0,63,168,0,88,0,0,0,0,0,64,168,0,119,168,0,86,0,0,0,0,0
+    .byte 120,168,0,127,168,0,88,0,0,0,0,0,128,168,0,197,168,0,86,0,0,0,0,0
+    .byte 198,168,0,205,168,0,88,0,0,0,0,0,206,168,0,217,168,0,86,0,0,0,0,0
+    .byte 218,168,0,223,168,0,88,0,0,0,0,0,224,168,0,83,169,0,86,0,0,0,0,0
+    .byte 84,169,0,94,169,0,88,0,0,0,0,0,95,169,0,124,169,0,86,0,0,0,0,0
+    .byte 125,169,0,127,169,0,88,0,0,0,0,0,128,169,0,205,169,0,86,0,0,0,0,0
+    .byte 206,169,0,206,169,0,88,0,0,0,0,0,207,169,0,217,169,0,86,0,0,0,0,0
+    .byte 218,169,0,221,169,0,88,0,0,0,0,0,222,169,0,254,169,0,86,0,0,0,0,0
+    .byte 255,169,0,255,169,0,88,0,0,0,0,0,0,170,0,54,170,0,86,0,0,0,0,0
+    .byte 55,170,0,63,170,0,88,0,0,0,0,0,64,170,0,77,170,0,86,0,0,0,0,0
+    .byte 78,170,0,79,170,0,88,0,0,0,0,0,80,170,0,89,170,0,86,0,0,0,0,0
+    .byte 90,170,0,91,170,0,88,0,0,0,0,0,92,170,0,194,170,0,86,0,0,0,0,0
+    .byte 195,170,0,218,170,0,88,0,0,0,0,0,219,170,0,246,170,0,86,0,0,0,0,0
+    .byte 247,170,0,0,171,0,88,0,0,0,0,0,1,171,0,6,171,0,86,0,0,0,0,0
+    .byte 7,171,0,8,171,0,88,0,0,0,0,0,9,171,0,14,171,0,86,0,0,0,0,0
+    .byte 15,171,0,16,171,0,88,0,0,0,0,0,17,171,0,22,171,0,86,0,0,0,0,0
+    .byte 23,171,0,31,171,0,88,0,0,0,0,0,32,171,0,38,171,0,86,0,0,0,0,0
+    .byte 39,171,0,39,171,0,88,0,0,0,0,0,40,171,0,46,171,0,86,0,0,0,0,0
+    .byte 47,171,0,47,171,0,88,0,0,0,0,0,48,171,0,91,171,0,86,0,0,0,0,0
+    .byte 92,171,0,92,171,0,77,6,203,251,255,255,93,171,0,93,171,0,77,6,218,255,255,255
+    .byte 94,171,0,94,171,0,77,6,13,87,255,255,95,171,0,95,171,0,77,6,243,255,255,255
+    .byte 96,171,0,104,171,0,86,0,0,0,0,0,105,171,0,105,171,0,77,6,36,87,255,255
+    .byte 106,171,0,107,171,0,86,0,0,0,0,0,108,171,0,111,171,0,88,0,0,0,0,0
+    .byte 112,171,0,191,171,0,77,6,48,104,255,255,192,171,0,237,171,0,86,0,0,0,0,0
+    .byte 238,171,0,239,171,0,88,0,0,0,0,0,240,171,0,249,171,0,86,0,0,0,0,0
+    .byte 250,171,0,255,171,0,88,0,0,0,0,0,0,172,0,163,215,0,86,0,0,0,0,0
+    .byte 164,215,0,175,215,0,88,0,0,0,0,0,176,215,0,198,215,0,86,0,0,0,0,0
+    .byte 199,215,0,202,215,0,88,0,0,0,0,0,203,215,0,251,215,0,86,0,0,0,0,0
+    .byte 252,215,0,255,248,0,88,0,0,0,0,0,0,249,0,0,249,0,77,6,72,147,255,255
+    .byte 1,249,0,1,249,0,77,6,243,109,255,255,2,249,0,2,249,0,77,6,200,149,255,255
+    .byte 3,249,0,3,249,0,77,6,197,147,255,255,4,249,0,4,249,0,77,6,205,117,255,255
+    .byte 5,249,0,5,249,0,77,6,45,85,255,255,6,249,0,6,249,0,77,6,223,90,255,255
+    .byte 7,249,0,8,249,0,77,5,70,6,0,0,9,249,0,9,249,0,77,6,72,96,255,255
+    .byte 10,249,0,10,249,0,77,6,199,152,255,255,11,249,0,11,249,0,77,6,124,92,255,255
+    .byte 12,249,0,12,249,0,77,6,60,96,255,255,13,249,0,13,249,0,77,6,233,104,255,255
+    .byte 14,249,0,14,249,0,77,6,91,125,255,255,15,249,0,15,249,0,77,6,118,134,255,255
+    .byte 16,249,0,16,249,0,77,6,47,141,255,255,17,249,0,17,249,0,77,6,169,142,255,255
+    .byte 18,249,0,18,249,0,77,6,230,143,255,255,19,249,0,19,249,0,77,6,124,151,255,255
+    .byte 20,249,0,20,249,0,77,6,238,112,255,255,21,249,0,21,249,0,77,6,6,116,255,255
+    .byte 22,249,0,22,249,0,77,6,195,119,255,255,23,249,0,23,249,0,77,6,199,122,255,255
+    .byte 24,249,0,24,249,0,77,6,37,139,255,255,25,249,0,25,249,0,77,6,81,152,255,255
+    .byte 26,249,0,26,249,0,77,6,215,160,255,255,27,249,0,27,249,0,77,6,103,85,255,255
+    .byte 28,249,0,28,249,0,77,6,89,90,255,255,29,249,0,29,249,0,77,6,231,113,255,255
+    .byte 30,249,0,30,249,0,77,6,253,120,255,255,31,249,0,31,249,0,77,6,14,141,255,255
+    .byte 32,249,0,32,249,0,77,6,254,164,255,255,33,249,0,33,249,0,77,6,47,100,255,255
+    .byte 34,249,0,34,249,0,77,6,201,118,255,255,35,249,0,35,249,0,77,6,170,140,255,255
+    .byte 36,249,0,36,249,0,77,6,64,144,255,255,37,249,0,37,249,0,77,6,164,105,255,255
+    .byte 38,249,0,38,249,0,77,6,178,136,255,255,39,249,0,39,249,0,77,6,248,142,255,255
+    .byte 40,249,0,40,249,0,77,6,162,101,255,255,41,249,0,41,249,0,77,6,238,109,255,255
+    .byte 42,249,0,42,249,0,77,6,64,116,255,255,43,249,0,43,249,0,77,6,209,121,255,255
+    .byte 44,249,0,44,249,0,77,6,162,151,255,255,45,249,0,45,249,0,77,6,89,86,255,255
+    .byte 46,249,0,46,249,0,77,6,137,88,255,255,47,249,0,47,249,0,77,6,175,89,255,255
+    .byte 48,249,0,48,249,0,77,6,148,107,255,255,49,249,0,49,249,0,77,6,162,113,255,255
+    .byte 50,249,0,50,249,0,77,6,222,120,255,255,51,249,0,51,249,0,77,6,180,125,255,255
+    .byte 52,249,0,52,249,0,77,6,205,134,255,255,53,249,0,53,249,0,77,6,209,140,255,255
+    .byte 54,249,0,54,249,0,77,6,38,141,255,255,55,249,0,55,249,0,77,6,184,148,255,255
+    .byte 56,249,0,56,249,0,77,6,250,157,255,255,57,249,0,57,249,0,77,6,54,162,255,255
+    .byte 58,249,0,58,249,0,77,6,192,164,255,255,59,249,0,59,249,0,77,6,81,127,255,255
+    .byte 60,249,0,60,249,0,77,6,67,128,255,255,61,249,0,61,249,0,77,6,99,132,255,255
+    .byte 62,249,0,62,249,0,77,6,139,138,255,255,63,249,0,63,249,0,77,6,197,153,255,255
+    .byte 64,249,0,64,249,0,77,6,63,165,255,255,65,249,0,65,249,0,77,6,149,145,255,255
+    .byte 66,249,0,66,249,0,77,6,157,95,255,255,67,249,0,67,249,0,77,6,193,101,255,255
+    .byte 68,249,0,68,249,0,77,6,28,131,255,255,69,249,0,69,249,0,77,6,57,135,255,255
+    .byte 70,249,0,70,249,0,77,6,28,121,255,255,71,249,0,71,249,0,77,6,131,127,255,255
+    .byte 72,249,0,72,249,0,77,6,122,147,255,255,73,249,0,73,249,0,77,6,174,157,255,255
+    .byte 74,249,0,74,249,0,77,6,142,95,255,255,75,249,0,75,249,0,77,6,23,99,255,255
+    .byte 76,249,0,76,249,0,77,6,199,112,255,255,77,249,0,77,249,0,77,6,141,116,255,255
+    .byte 78,249,0,78,249,0,77,6,193,117,255,255,79,249,0,79,249,0,77,6,224,131,255,255
+    .byte 80,249,0,80,249,0,77,6,231,132,255,255,81,249,0,81,249,0,77,6,250,156,255,255
+    .byte 82,249,0,82,249,0,77,6,128,89,255,255,83,249,0,83,249,0,77,6,56,135,255,255
+    .byte 84,249,0,84,249,0,77,6,136,88,255,255,85,249,0,85,249,0,77,6,119,88,255,255
+    .byte 86,249,0,86,249,0,77,6,198,128,255,255,87,249,0,87,249,0,77,6,103,132,255,255
+    .byte 88,249,0,88,249,0,77,6,153,138,255,255,89,249,0,89,249,0,77,6,28,157,255,255
+    .byte 90,249,0,90,249,0,77,6,38,146,255,255,91,249,0,91,249,0,77,6,116,105,255,255
+    .byte 92,249,0,92,249,0,77,6,166,112,255,255,93,249,0,93,249,0,77,6,161,145,255,255
+    .byte 94,249,0,94,249,0,77,6,219,84,255,255,95,249,0,95,249,0,77,6,136,98,255,255
+    .byte 96,249,0,96,249,0,77,6,178,102,255,255,97,249,0,97,249,0,77,6,38,122,255,255
+    .byte 98,249,0,98,249,0,77,6,14,124,255,255,99,249,0,99,249,0,77,6,180,89,255,255
+    .byte 100,249,0,100,249,0,77,6,151,127,255,255,101,249,0,101,249,0,77,6,90,86,255,255
+    .byte 102,249,0,102,249,0,77,6,67,102,255,255,103,249,0,103,249,0,77,6,166,84,255,255
+    .byte 104,249,0,104,249,0,77,6,100,115,255,255,105,249,0,105,249,0,77,6,15,108,255,255
+    .byte 106,249,0,106,249,0,77,6,184,131,255,255,107,249,0,107,249,0,77,6,88,90,255,255
+    .byte 108,249,0,108,249,0,77,6,242,94,255,255,109,249,0,109,249,0,77,6,148,125,255,255
+    .byte 110,249,0,110,249,0,77,6,219,138,255,255,111,249,0,111,249,0,77,6,59,145,255,255
+    .byte 112,249,0,112,249,0,77,6,74,114,255,255,113,249,0,113,249,0,77,6,63,150,255,255
+    .byte 114,249,0,114,249,0,77,6,22,115,255,255,115,249,0,115,249,0,77,6,139,105,255,255
+    .byte 116,249,0,116,249,0,77,6,113,137,255,255,117,249,0,117,249,0,77,6,43,106,255,255
+    .byte 118,249,0,118,249,0,77,6,239,123,255,255,119,249,0,119,249,0,77,6,55,85,255,255
+    .byte 120,249,0,120,249,0,77,6,241,87,255,255,121,249,0,121,249,0,77,6,80,88,255,255
+    .byte 122,249,0,122,249,0,77,6,7,111,255,255,123,249,0,123,249,0,77,6,108,131,255,255
+    .byte 124,249,0,124,249,0,77,6,243,136,255,255,125,249,0,125,249,0,77,6,85,145,255,255
+    .byte 126,249,0,126,249,0,77,6,81,152,255,255,127,249,0,127,249,0,77,6,118,89,255,255
+    .byte 128,249,0,128,249,0,77,6,194,90,255,255,129,249,0,129,249,0,77,6,242,95,255,255
+    .byte 130,249,0,130,249,0,77,6,106,101,255,255,131,249,0,131,249,0,77,6,66,108,255,255
+    .byte 132,249,0,132,249,0,77,6,122,118,255,255,133,249,0,133,249,0,77,6,165,127,255,255
+    .byte 134,249,0,134,249,0,77,6,39,156,255,255,135,249,0,135,249,0,77,6,227,160,255,255
+    .byte 136,249,0,136,249,0,77,6,15,165,255,255,137,249,0,137,249,0,77,6,69,165,255,255
+    .byte 138,249,0,138,249,0,77,6,17,89,255,255,139,249,0,139,249,0,77,6,59,109,255,255
+    .byte 140,249,0,140,249,0,77,6,235,113,255,255,141,249,0,141,249,0,77,6,213,149,255,255
+    .byte 142,249,0,142,249,0,77,6,230,100,255,255,143,249,0,143,249,0,77,6,1,104,255,255
+    .byte 144,249,0,144,249,0,77,6,112,104,255,255,145,249,0,145,249,0,77,6,9,107,255,255
+    .byte 146,249,0,146,249,0,77,6,145,117,255,255,147,249,0,147,249,0,77,6,182,119,255,255
+    .byte 148,249,0,148,249,0,77,6,245,122,255,255,149,249,0,149,249,0,77,6,53,128,255,255
+    .byte 150,249,0,150,249,0,77,6,94,132,255,255,151,249,0,151,249,0,77,6,216,134,255,255
+    .byte 152,249,0,152,249,0,77,6,142,149,255,255,153,249,0,153,249,0,77,6,85,139,255,255
+    .byte 154,249,0,154,249,0,77,6,137,150,255,255,155,249,0,155,249,0,77,6,175,153,255,255
+    .byte 156,249,0,156,249,0,77,6,123,88,255,255,157,249,0,157,249,0,77,6,6,89,255,255
+    .byte 158,249,0,158,249,0,77,6,31,91,255,255,159,249,0,159,249,0,77,6,41,119,255,255
+    .byte 160,249,0,160,249,0,77,6,34,143,255,255,161,249,0,161,249,0,77,6,9,145,255,255
+    .byte 162,249,0,162,249,0,77,6,39,101,255,255,163,249,0,163,249,0,77,6,82,102,255,255
+    .byte 164,249,0,164,249,0,77,6,215,105,255,255,165,249,0,165,249,0,77,6,9,114,255,255
+    .byte 166,249,0,166,249,0,77,6,152,130,255,255,167,249,0,167,249,0,77,6,206,121,255,255
+    .byte 168,249,0,168,249,0,77,6,60,85,255,255,169,249,0,169,249,0,77,6,80,93,255,255
+    .byte 170,249,0,170,249,0,77,6,61,98,255,255,171,249,0,171,249,0,77,6,15,100,255,255
+    .byte 172,249,0,172,249,0,77,6,112,102,255,255,173,249,0,173,249,0,77,6,5,122,255,255
+    .byte 174,249,0,174,249,0,77,6,187,122,255,255,175,249,0,175,249,0,77,6,235,133,255,255
+    .byte 176,249,0,176,249,0,77,6,150,134,255,255,177,249,0,177,249,0,77,6,131,152,255,255
+    .byte 178,249,0,178,249,0,77,6,68,157,255,255,179,249,0,179,249,0,77,6,149,157,255,255
+    .byte 180,249,0,180,249,0,77,6,100,158,255,255,181,249,0,181,249,0,77,6,214,85,255,255
+    .byte 182,249,0,182,249,0,77,6,248,127,255,255,183,249,0,183,249,0,77,6,253,151,255,255
+    .byte 184,249,0,184,249,0,77,6,0,157,255,255,185,249,0,185,249,0,77,6,40,103,255,255
+    .byte 186,249,0,186,249,0,77,6,204,84,255,255,187,249,0,187,249,0,77,6,31,87,255,255
+    .byte 188,249,0,188,249,0,77,6,50,98,255,255,189,249,0,189,249,0,77,6,130,98,255,255
+    .byte 190,249,0,190,249,0,77,6,219,107,255,255,191,249,0,191,249,0,77,6,67,112,255,255
+    .byte 192,249,0,192,249,0,77,6,14,120,255,255,193,249,0,193,249,0,77,6,129,124,255,255
+    .byte 194,249,0,194,249,0,77,6,58,139,255,255,195,249,0,195,249,0,77,6,185,150,255,255
+    .byte 196,249,0,196,249,0,77,6,201,165,255,255,197,249,0,197,249,0,77,6,195,108,255,255
+    .byte 198,249,0,198,249,0,77,6,104,156,255,255,199,249,0,199,249,0,77,6,194,88,255,255
+    .byte 200,249,0,200,249,0,77,6,179,109,255,255,201,249,0,201,249,0,77,6,42,110,255,255
+    .byte 202,249,0,202,249,0,77,6,119,115,255,255,203,249,0,203,249,0,77,6,209,116,255,255
+    .byte 204,249,0,204,249,0,77,6,61,122,255,255,205,249,0,205,249,0,77,6,140,123,255,255
+    .byte 206,249,0,206,249,0,77,6,157,126,255,255,207,249,0,207,249,0,77,6,65,131,255,255
+    .byte 208,249,0,208,249,0,77,6,142,158,255,255,209,249,0,209,249,0,77,6,156,87,255,255
+    .byte 210,249,0,210,249,0,77,6,92,104,255,255,211,249,0,211,249,0,77,6,165,156,255,255
+    .byte 212,249,0,212,249,0,77,6,87,86,255,255,213,249,0,213,249,0,77,6,68,99,255,255
+    .byte 214,249,0,214,249,0,77,6,20,116,255,255,215,249,0,215,249,0,77,6,83,149,255,255
+    .byte 216,249,0,216,249,0,77,6,179,101,255,255,217,249,0,217,249,0,77,6,107,103,255,255
+    .byte 218,249,0,218,249,0,77,6,61,110,255,255,219,249,0,219,249,0,77,6,172,121,255,255
+    .byte 220,249,0,220,249,0,77,6,170,156,255,255,221,249,0,221,249,0,77,6,76,88,255,255
+    .byte 222,249,0,222,249,0,77,6,49,90,255,255,223,249,0,223,249,0,77,6,134,98,255,255
+    .byte 224,249,0,224,249,0,77,6,51,108,255,255,225,249,0,225,249,0,77,6,109,109,255,255
+    .byte 226,249,0,226,249,0,77,6,198,110,255,255,227,249,0,227,249,0,77,6,2,115,255,255
+    .byte 228,249,0,228,249,0,77,6,34,122,255,255,229,249,0,229,249,0,77,6,253,123,255,255
+    .byte 230,249,0,230,249,0,77,6,147,133,255,255,231,249,0,231,249,0,77,6,232,142,255,255
+    .byte 232,249,0,232,249,0,77,6,249,142,255,255,233,249,0,233,249,0,77,6,227,151,255,255
+    .byte 234,249,0,234,249,0,77,6,248,156,255,255,235,249,0,235,249,0,77,6,84,89,255,255
+    .byte 236,249,0,236,249,0,77,6,206,116,255,255,237,249,0,237,249,0,77,6,48,90,255,255
+    .byte 238,249,0,238,249,0,77,6,226,119,255,255,239,249,0,239,249,0,77,6,169,122,255,255
+    .byte 240,249,0,240,249,0,77,6,10,140,255,255,241,249,0,241,249,0,77,6,178,156,255,255
+    .byte 242,249,0,242,249,0,77,6,101,162,255,255,243,249,0,243,249,0,77,6,172,164,255,255
+    .byte 244,249,0,244,249,0,77,6,163,109,255,255,245,249,0,245,249,0,77,6,214,115,255,255
+    .byte 246,249,0,246,249,0,77,6,242,135,255,255,247,249,0,247,249,0,77,6,212,128,255,255
+    .byte 248,249,0,248,249,0,77,6,40,129,255,255,249,249,0,249,249,0,77,6,153,130,255,255
+    .byte 250,249,0,250,249,0,77,6,198,120,255,255,251,249,0,251,249,0,77,6,158,118,255,255
+    .byte 252,249,0,252,249,0,77,6,92,145,255,255,253,249,0,253,249,0,77,6,195,84,255,255
+    .byte 254,249,0,254,249,0,77,6,56,137,255,255,255,249,0,255,249,0,77,6,59,88,255,255
+    .byte 0,250,0,0,250,0,77,6,7,88,255,255,1,250,0,1,250,0,77,6,165,100,255,255
+    .byte 2,250,0,2,250,0,77,6,209,104,255,255,3,250,0,3,250,0,77,6,211,130,255,255
+    .byte 4,250,0,4,250,0,77,6,129,97,255,255,5,250,0,5,250,0,77,6,25,115,255,255
+    .byte 6,250,0,6,250,0,77,6,174,108,255,255,7,250,0,7,250,0,77,6,52,149,255,255
+    .byte 8,250,0,8,250,0,77,6,68,142,255,255,9,250,0,9,250,0,77,6,68,156,255,255
+    .byte 10,250,0,10,250,0,77,6,129,143,255,255,11,250,0,11,250,0,77,6,200,100,255,255
+    .byte 12,250,0,12,250,0,77,6,52,87,255,255,13,250,0,13,250,0,77,6,179,91,255,255
+    .byte 14,250,0,15,250,0,86,0,0,0,0,0,16,250,0,16,250,0,77,6,74,94,255,255
+    .byte 17,250,0,17,250,0,86,0,0,0,0,0,18,250,0,18,250,0,77,6,98,108,255,255
+    .byte 19,250,0,20,250,0,86,0,0,0,0,0,21,250,0,21,250,0,77,6,201,87,255,255
+    .byte 22,250,0,22,250,0,77,6,20,121,255,255,23,250,0,23,250,0,77,6,179,124,255,255
+    .byte 24,250,0,24,250,0,77,6,36,127,255,255,25,250,0,25,250,0,77,6,69,127,255,255
+    .byte 26,250,0,26,250,0,77,6,75,127,255,255,27,250,0,27,250,0,77,6,116,127,255,255
+    .byte 28,250,0,28,250,0,77,6,58,157,255,255,29,250,0,29,250,0,77,6,161,130,255,255
+    .byte 30,250,0,30,250,0,77,6,159,133,255,255,31,250,0,31,250,0,86,0,0,0,0,0
+    .byte 32,250,0,32,250,0,77,6,242,139,255,255,33,250,0,33,250,0,86,0,0,0,0,0
+    .byte 34,250,0,34,250,0,77,6,214,144,255,255,35,250,0,36,250,0,86,0,0,0,0,0
+    .byte 37,250,0,37,250,0,77,6,19,150,255,255,38,250,0,38,250,0,77,6,215,150,255,255
+    .byte 39,250,0,41,250,0,86,0,0,0,0,0,42,250,0,42,250,0,77,6,197,158,255,255
+    .byte 43,250,0,43,250,0,77,6,209,158,255,255,44,250,0,44,250,0,77,6,252,158,255,255
+    .byte 45,250,0,45,250,0,77,6,135,163,255,255,46,250,0,46,250,0,77,6,176,150,255,255
+    .byte 47,250,0,47,250,0,77,6,136,156,255,255,48,250,0,48,250,0,77,6,126,85,255,255
+    .byte 49,250,0,49,250,0,77,6,182,86,255,255,50,250,0,50,250,0,77,6,27,87,255,255
+    .byte 51,250,0,51,250,0,77,6,150,88,255,255,52,250,0,52,250,0,77,6,176,88,255,255
+    .byte 53,250,0,53,250,0,77,6,28,89,255,255,54,250,0,54,250,0,77,6,103,91,255,255
+    .byte 55,250,0,55,250,0,77,6,207,91,255,255,56,250,0,56,250,0,77,6,48,92,255,255
+    .byte 57,250,0,57,250,0,77,6,7,94,255,255,58,250,0,58,250,0,77,6,110,94,255,255
+    .byte 59,250,0,59,250,0,77,6,41,98,255,255,60,250,0,60,250,0,77,6,50,98,255,255
+    .byte 61,250,0,61,250,0,77,6,87,102,255,255,62,250,0,62,250,0,77,6,42,103,255,255
+    .byte 63,250,0,63,250,0,77,6,79,103,255,255,64,250,0,64,250,0,77,6,178,103,255,255
+    .byte 65,250,0,65,250,0,77,6,14,107,255,255,66,250,0,66,250,0,77,6,160,107,255,255
+    .byte 67,250,0,67,250,0,77,6,78,108,255,255,68,250,0,68,250,0,77,6,65,110,255,255
+    .byte 69,250,0,69,250,0,77,6,50,115,255,255,70,250,0,70,250,0,77,6,212,115,255,255
+    .byte 71,250,0,71,250,0,77,6,219,116,255,255,72,250,0,72,250,0,77,6,38,119,255,255
+    .byte 73,250,0,73,250,0,77,6,226,119,255,255,74,250,0,74,250,0,77,6,216,121,255,255
+    .byte 75,250,0,75,250,0,77,6,70,126,255,255,76,250,0,76,250,0,77,6,242,126,255,255
+    .byte 77,250,0,77,250,0,77,6,252,126,255,255,78,250,0,78,250,0,77,6,250,126,255,255
+    .byte 79,250,0,79,250,0,77,6,1,127,255,255,80,250,0,80,250,0,77,6,6,127,255,255
+    .byte 81,250,0,81,250,0,77,6,12,127,255,255,82,250,0,83,250,0,77,6,59,127,255,255
+    .byte 84,250,0,84,250,0,77,6,236,127,255,255,85,250,0,85,250,0,77,6,44,128,255,255
+    .byte 86,250,0,86,250,0,77,6,106,129,255,255,87,250,0,87,250,0,77,6,157,131,255,255
+    .byte 88,250,0,88,250,0,77,6,177,131,255,255,89,250,0,89,250,0,77,6,232,131,255,255
+    .byte 90,250,0,90,250,0,77,6,24,133,255,255,91,250,0,91,250,0,77,6,170,133,255,255
+    .byte 92,250,0,92,250,0,77,6,145,135,255,255,93,250,0,94,250,0,77,5,71,6,0,0
+    .byte 95,250,0,95,250,0,77,6,248,137,255,255,96,250,0,96,250,0,77,6,176,142,255,255
+    .byte 97,250,0,97,250,0,77,6,53,143,255,255,98,250,0,98,250,0,77,6,159,144,255,255
+    .byte 99,250,0,99,250,0,77,6,214,144,255,255,100,250,0,100,250,0,77,6,111,146,255,255
+    .byte 101,250,0,101,250,0,77,6,163,146,255,255,102,250,0,102,250,0,77,6,80,149,255,255
+    .byte 103,250,0,103,250,0,77,6,209,149,255,255,104,250,0,104,250,0,77,6,123,156,255,255
+    .byte 105,250,0,105,250,0,77,6,150,157,255,255,106,250,0,106,250,0,77,6,209,157,255,255
+    .byte 107,250,0,107,250,0,77,6,10,102,255,255,108,250,0,108,250,0,77,6,130,72,1,0
+    .byte 109,250,0,109,250,0,77,6,171,135,255,255,110,250,0,111,250,0,88,0,0,0,0,0
+    .byte 112,250,0,112,250,0,77,6,182,83,255,255,113,250,0,113,250,0,77,6,68,87,255,255
+    .byte 114,250,0,114,250,0,77,6,246,86,255,255,115,250,0,115,250,0,77,6,13,85,255,255
+    .byte 116,250,0,116,250,0,77,6,209,86,255,255,117,250,0,117,250,0,77,6,11,87,255,255
+    .byte 118,250,0,118,250,0,77,6,81,88,255,255,119,250,0,119,250,0,77,6,131,88,255,255
+    .byte 120,250,0,120,250,0,77,6,37,91,255,255,121,250,0,121,250,0,77,6,220,90,255,255
+    .byte 122,250,0,122,250,0,77,6,31,91,255,255,123,250,0,123,250,0,77,6,103,91,255,255
+    .byte 124,250,0,124,250,0,77,6,222,93,255,255,125,250,0,125,250,0,77,6,54,94,255,255
+    .byte 126,250,0,126,250,0,77,6,198,94,255,255,127,250,0,127,250,0,77,6,213,94,255,255
+    .byte 128,250,0,128,250,0,77,6,226,95,255,255,129,250,0,129,250,0,77,6,167,96,255,255
+    .byte 130,250,0,130,250,0,77,6,80,100,255,255,131,250,0,131,250,0,77,6,86,100,255,255
+    .byte 132,250,0,132,250,0,77,6,229,100,255,255,133,250,0,133,250,0,77,6,40,101,255,255
+    .byte 134,250,0,134,250,0,77,6,82,102,255,255,135,250,0,135,250,0,77,6,199,102,255,255
+    .byte 136,250,0,136,250,0,77,6,128,102,255,255,137,250,0,137,250,0,77,6,5,103,255,255
+    .byte 138,250,0,138,250,0,77,6,214,102,255,255,139,250,0,139,250,0,77,6,103,103,255,255
+    .byte 140,250,0,140,250,0,77,6,168,103,255,255,141,250,0,141,250,0,77,6,55,105,255,255
+    .byte 142,250,0,142,250,0,77,6,142,105,255,255,143,250,0,143,250,0,77,6,195,105,255,255
+    .byte 144,250,0,144,250,0,77,6,198,106,255,255,145,250,0,145,250,0,77,6,227,107,255,255
+    .byte 146,250,0,146,250,0,77,6,133,108,255,255,147,250,0,147,250,0,77,6,136,108,255,255
+    .byte 148,250,0,148,250,0,77,6,194,108,255,255,149,250,0,149,250,0,77,6,228,112,255,255
+    .byte 150,250,0,150,250,0,77,6,36,113,255,255,151,250,0,151,250,0,77,6,170,114,255,255
+    .byte 152,250,0,152,250,0,77,6,67,116,255,255,153,250,0,153,250,0,77,6,50,116,255,255
+    .byte 154,250,0,154,250,0,77,6,136,116,255,255,155,250,0,155,250,0,77,6,131,117,255,255
+    .byte 156,250,0,156,250,0,77,6,210,118,255,255,157,250,0,157,250,0,77,6,10,125,255,255
+    .byte 158,250,0,158,250,0,77,6,151,119,255,255,159,250,0,159,250,0,77,6,16,120,255,255
+    .byte 160,250,0,160,250,0,77,6,138,120,255,255,161,250,0,161,250,0,77,6,208,121,255,255
+    .byte 162,250,0,162,250,0,77,6,100,122,255,255,163,250,0,163,250,0,77,6,152,122,255,255
+    .byte 164,250,0,164,250,0,77,6,121,123,255,255,165,250,0,165,250,0,77,6,122,123,255,255
+    .byte 166,250,0,166,250,0,77,6,36,124,255,255,167,250,0,167,250,0,77,6,52,124,255,255
+    .byte 168,250,0,168,250,0,77,6,76,124,255,255,169,250,0,169,250,0,77,6,161,124,255,255
+    .byte 170,250,0,170,250,0,77,6,150,124,255,255,171,250,0,171,250,0,77,6,33,126,255,255
+    .byte 172,250,0,172,250,0,77,6,5,128,255,255,173,250,0,173,250,0,77,6,19,129,255,255
+    .byte 174,250,0,174,250,0,77,6,205,129,255,255,175,250,0,175,250,0,77,6,172,130,255,255
+    .byte 176,250,0,176,250,0,77,6,68,131,255,255,177,250,0,177,250,0,77,6,141,132,255,255
+    .byte 178,250,0,178,250,0,77,6,83,133,255,255,179,250,0,179,250,0,77,6,159,136,255,255
+    .byte 180,250,0,180,250,0,77,6,59,137,255,255,181,250,0,181,250,0,77,6,196,140,255,255
+    .byte 182,250,0,182,250,0,77,6,139,142,255,255,183,250,0,183,250,0,77,6,207,142,255,255
+    .byte 184,250,0,184,250,0,77,6,222,142,255,255,185,250,0,185,250,0,77,6,6,144,255,255
+    .byte 186,250,0,186,250,0,77,6,62,144,255,255,187,250,0,187,250,0,77,6,16,144,255,255
+    .byte 188,250,0,188,250,0,77,6,69,144,255,255,189,250,0,189,250,0,77,6,65,144,255,255
+    .byte 190,250,0,190,250,0,77,6,47,144,255,255,191,250,0,191,250,0,77,6,122,144,255,255
+    .byte 192,250,0,192,250,0,77,6,202,144,255,255,193,250,0,193,250,0,77,6,71,146,255,255
+    .byte 194,250,0,194,250,0,77,6,118,148,255,255,195,250,0,195,250,0,77,6,175,149,255,255
+    .byte 196,250,0,196,250,0,77,6,213,150,255,255,197,250,0,197,250,0,77,6,177,151,255,255
+    .byte 198,250,0,198,250,0,77,6,182,155,255,255,199,250,0,199,250,0,77,6,28,156,255,255
+    .byte 200,250,0,200,250,0,77,6,142,156,255,255,201,250,0,201,250,0,77,6,18,157,255,255
+    .byte 202,250,0,202,250,0,77,6,53,157,255,255,203,250,0,203,250,0,77,6,64,157,255,255
+    .byte 204,250,0,204,250,0,77,6,111,157,255,255,205,250,0,205,250,0,77,6,69,160,255,255
+    .byte 206,250,0,206,250,0,77,6,206,164,255,255,207,250,0,207,250,0,77,6,123,45,1,0
+    .byte 208,250,0,208,250,0,77,6,116,45,1,0,209,250,0,209,250,0,77,6,4,57,1,0
+    .byte 210,250,0,210,250,0,77,6,203,64,255,255,211,250,0,211,250,0,77,6,69,69,255,255
+    .byte 212,250,0,212,250,0,77,6,101,69,255,255,213,250,0,213,250,0,77,6,116,87,1,0
+    .byte 214,250,0,214,250,0,77,6,250,97,1,0,215,250,0,215,250,0,77,6,252,131,1,0
+    .byte 216,250,0,216,250,0,77,6,107,164,255,255,217,250,0,217,250,0,77,6,181,164,255,255
+    .byte 218,250,0,255,250,0,88,0,0,0,0,0,0,251,0,0,251,0,77,9,72,6,0,0
+    .byte 1,251,0,1,251,0,77,9,74,6,0,0,2,251,0,2,251,0,77,9,76,6,0,0
+    .byte 3,251,0,3,251,0,77,13,78,6,0,0,4,251,0,4,251,0,77,13,81,6,0,0
+    .byte 5,251,0,6,251,0,77,9,84,6,0,0,7,251,0,18,251,0,88,0,0,0,0,0
+    .byte 19,251,0,19,251,0,77,9,86,6,0,0,20,251,0,20,251,0,77,9,88,6,0,0
+    .byte 21,251,0,21,251,0,77,9,90,6,0,0,22,251,0,22,251,0,77,9,92,6,0,0
+    .byte 23,251,0,23,251,0,77,9,94,6,0,0,24,251,0,28,251,0,88,0,0,0,0,0
+    .byte 29,251,0,29,251,0,77,9,96,6,0,0,30,251,0,30,251,0,86,0,0,0,0,0
+    .byte 31,251,0,31,251,0,77,9,98,6,0,0,32,251,0,32,251,0,77,6,194,10,255,255
+    .byte 33,251,0,33,251,0,77,6,175,10,255,255,34,251,0,35,251,0,77,6,177,10,255,255
+    .byte 36,251,0,38,251,0,77,6,183,10,255,255,39,251,0,39,251,0,77,6,193,10,255,255
+    .byte 40,251,0,40,251,0,77,6,194,10,255,255,41,251,0,41,251,0,51,6,2,5,255,255
+    .byte 42,251,0,42,251,0,77,9,100,6,0,0,43,251,0,43,251,0,77,9,102,6,0,0
+    .byte 44,251,0,44,251,0,77,13,104,6,0,0,45,251,0,45,251,0,77,13,107,6,0,0
+    .byte 46,251,0,46,251,0,77,9,110,6,0,0,47,251,0,47,251,0,77,9,112,6,0,0
+    .byte 48,251,0,48,251,0,77,9,114,6,0,0,49,251,0,49,251,0,77,9,116,6,0,0
+    .byte 50,251,0,50,251,0,77,9,118,6,0,0,51,251,0,51,251,0,77,9,120,6,0,0
+    .byte 52,251,0,52,251,0,77,9,122,6,0,0,53,251,0,53,251,0,77,9,124,6,0,0
+    .byte 54,251,0,54,251,0,77,9,126,6,0,0,55,251,0,55,251,0,88,0,0,0,0,0
+    .byte 56,251,0,56,251,0,77,9,128,6,0,0,57,251,0,57,251,0,77,9,130,6,0,0
+    .byte 58,251,0,58,251,0,77,9,132,6,0,0,59,251,0,59,251,0,77,9,134,6,0,0
+    .byte 60,251,0,60,251,0,77,9,136,6,0,0,61,251,0,61,251,0,88,0,0,0,0,0
+    .byte 62,251,0,62,251,0,77,9,138,6,0,0,63,251,0,63,251,0,88,0,0,0,0,0
+    .byte 64,251,0,64,251,0,77,9,140,6,0,0,65,251,0,65,251,0,77,9,142,6,0,0
+    .byte 66,251,0,66,251,0,88,0,0,0,0,0,67,251,0,67,251,0,77,9,144,6,0,0
+    .byte 68,251,0,68,251,0,77,9,146,6,0,0,69,251,0,69,251,0,88,0,0,0,0,0
+    .byte 70,251,0,70,251,0,77,9,148,6,0,0,71,251,0,71,251,0,77,9,150,6,0,0
+    .byte 72,251,0,72,251,0,77,9,152,6,0,0,73,251,0,73,251,0,77,9,154,6,0,0
+    .byte 74,251,0,74,251,0,77,9,156,6,0,0,75,251,0,75,251,0,77,9,158,6,0,0
+    .byte 76,251,0,76,251,0,77,9,160,6,0,0,77,251,0,77,251,0,77,9,162,6,0,0
+    .byte 78,251,0,78,251,0,77,9,164,6,0,0,79,251,0,79,251,0,77,9,166,6,0,0
+    .byte 80,251,0,81,251,0,77,5,168,6,0,0,82,251,0,85,251,0,77,5,169,6,0,0
+    .byte 86,251,0,89,251,0,77,5,170,6,0,0,90,251,0,93,251,0,77,5,171,6,0,0
+    .byte 94,251,0,97,251,0,77,5,172,6,0,0,98,251,0,101,251,0,77,5,173,6,0,0
+    .byte 102,251,0,105,251,0,77,5,174,6,0,0,106,251,0,109,251,0,77,5,175,6,0,0
+    .byte 110,251,0,113,251,0,77,5,176,6,0,0,114,251,0,117,251,0,77,5,177,6,0,0
+    .byte 118,251,0,121,251,0,77,5,178,6,0,0,122,251,0,125,251,0,77,5,179,6,0,0
+    .byte 126,251,0,129,251,0,77,5,180,6,0,0,130,251,0,131,251,0,77,5,181,6,0,0
+    .byte 132,251,0,133,251,0,77,5,182,6,0,0,134,251,0,135,251,0,77,5,183,6,0,0
+    .byte 136,251,0,137,251,0,77,5,184,6,0,0,138,251,0,139,251,0,77,5,185,6,0,0
+    .byte 140,251,0,141,251,0,77,5,186,6,0,0,142,251,0,145,251,0,77,5,187,6,0,0
+    .byte 146,251,0,149,251,0,77,5,188,6,0,0,150,251,0,153,251,0,77,5,189,6,0,0
+    .byte 154,251,0,157,251,0,77,5,190,6,0,0,158,251,0,159,251,0,77,5,191,6,0,0
+    .byte 160,251,0,163,251,0,77,5,192,6,0,0,164,251,0,165,251,0,77,5,193,6,0,0
+    .byte 166,251,0,169,251,0,77,5,194,6,0,0,170,251,0,173,251,0,77,5,195,6,0,0
+    .byte 174,251,0,175,251,0,77,5,196,6,0,0,176,251,0,177,251,0,77,5,197,6,0,0
+    .byte 178,251,0,194,251,0,86,0,0,0,0,0,195,251,0,210,251,0,88,0,0,0,0,0
+    .byte 211,251,0,214,251,0,77,5,198,6,0,0,215,251,0,216,251,0,77,5,199,6,0,0
+    .byte 217,251,0,218,251,0,77,5,200,6,0,0,219,251,0,220,251,0,77,5,201,6,0,0
+    .byte 221,251,0,221,251,0,77,9,60,0,0,0,222,251,0,223,251,0,77,5,202,6,0,0
+    .byte 224,251,0,225,251,0,77,5,203,6,0,0,226,251,0,227,251,0,77,5,204,6,0,0
+    .byte 228,251,0,231,251,0,77,5,205,6,0,0,232,251,0,233,251,0,77,5,206,6,0,0
+    .byte 234,251,0,235,251,0,77,9,207,6,0,0,236,251,0,237,251,0,77,9,209,6,0,0
+    .byte 238,251,0,239,251,0,77,9,211,6,0,0,240,251,0,241,251,0,77,9,213,6,0,0
+    .byte 242,251,0,243,251,0,77,9,215,6,0,0,244,251,0,245,251,0,77,9,217,6,0,0
+    .byte 246,251,0,248,251,0,77,9,219,6,0,0,249,251,0,251,251,0,77,9,221,6,0,0
+    .byte 252,251,0,255,251,0,77,5,223,6,0,0,0,252,0,0,252,0,77,9,224,6,0,0
+    .byte 1,252,0,1,252,0,77,9,226,6,0,0,2,252,0,2,252,0,77,9,228,6,0,0
+    .byte 3,252,0,3,252,0,77,9,221,6,0,0,4,252,0,4,252,0,77,9,230,6,0,0
+    .byte 5,252,0,5,252,0,77,9,232,6,0,0,6,252,0,6,252,0,77,9,234,6,0,0
+    .byte 7,252,0,7,252,0,77,9,236,6,0,0,8,252,0,8,252,0,77,9,238,6,0,0
+    .byte 9,252,0,9,252,0,77,9,240,6,0,0,10,252,0,10,252,0,77,9,242,6,0,0
+    .byte 11,252,0,11,252,0,77,9,244,6,0,0,12,252,0,12,252,0,77,9,246,6,0,0
+    .byte 13,252,0,13,252,0,77,9,248,6,0,0,14,252,0,14,252,0,77,9,250,6,0,0
+    .byte 15,252,0,15,252,0,77,9,252,6,0,0,16,252,0,16,252,0,77,9,254,6,0,0
+    .byte 17,252,0,17,252,0,77,9,0,7,0,0,18,252,0,18,252,0,77,9,2,7,0,0
+    .byte 19,252,0,19,252,0,77,9,4,7,0,0,20,252,0,20,252,0,77,9,6,7,0,0
+    .byte 21,252,0,21,252,0,77,9,8,7,0,0,22,252,0,22,252,0,77,9,10,7,0,0
+    .byte 23,252,0,23,252,0,77,9,12,7,0,0,24,252,0,24,252,0,77,9,14,7,0,0
+    .byte 25,252,0,25,252,0,77,9,16,7,0,0,26,252,0,26,252,0,77,9,18,7,0,0
+    .byte 27,252,0,27,252,0,77,9,20,7,0,0,28,252,0,28,252,0,77,9,22,7,0,0
+    .byte 29,252,0,29,252,0,77,9,24,7,0,0,30,252,0,30,252,0,77,9,26,7,0,0
+    .byte 31,252,0,31,252,0,77,9,28,7,0,0,32,252,0,32,252,0,77,9,30,7,0,0
+    .byte 33,252,0,33,252,0,77,9,32,7,0,0,34,252,0,34,252,0,77,9,34,7,0,0
+    .byte 35,252,0,35,252,0,77,9,36,7,0,0,36,252,0,36,252,0,77,9,38,7,0,0
+    .byte 37,252,0,37,252,0,77,9,40,7,0,0,38,252,0,38,252,0,77,9,42,7,0,0
+    .byte 39,252,0,39,252,0,77,9,44,7,0,0,40,252,0,40,252,0,77,9,46,7,0,0
+    .byte 41,252,0,41,252,0,77,9,48,7,0,0,42,252,0,42,252,0,77,9,50,7,0,0
+    .byte 43,252,0,43,252,0,77,9,52,7,0,0,44,252,0,44,252,0,77,9,54,7,0,0
+    .byte 45,252,0,45,252,0,77,9,56,7,0,0,46,252,0,46,252,0,77,9,58,7,0,0
+    .byte 47,252,0,47,252,0,77,9,60,7,0,0,48,252,0,48,252,0,77,9,62,7,0,0
+    .byte 49,252,0,49,252,0,77,9,64,7,0,0,50,252,0,50,252,0,77,9,66,7,0,0
+    .byte 51,252,0,51,252,0,77,9,68,7,0,0,52,252,0,52,252,0,77,9,70,7,0,0
+    .byte 53,252,0,53,252,0,77,9,72,7,0,0,54,252,0,54,252,0,77,9,74,7,0,0
+    .byte 55,252,0,55,252,0,77,9,76,7,0,0,56,252,0,56,252,0,77,9,78,7,0,0
+    .byte 57,252,0,57,252,0,77,9,80,7,0,0,58,252,0,58,252,0,77,9,82,7,0,0
+    .byte 59,252,0,59,252,0,77,9,84,7,0,0,60,252,0,60,252,0,77,9,86,7,0,0
+    .byte 61,252,0,61,252,0,77,9,88,7,0,0,62,252,0,62,252,0,77,9,90,7,0,0
+    .byte 63,252,0,63,252,0,77,9,92,7,0,0,64,252,0,64,252,0,77,9,94,7,0,0
+    .byte 65,252,0,65,252,0,77,9,96,7,0,0,66,252,0,66,252,0,77,9,98,7,0,0
+    .byte 67,252,0,67,252,0,77,9,100,7,0,0,68,252,0,68,252,0,77,9,102,7,0,0
+    .byte 69,252,0,69,252,0,77,9,104,7,0,0,70,252,0,70,252,0,77,9,106,7,0,0
+    .byte 71,252,0,71,252,0,77,9,108,7,0,0,72,252,0,72,252,0,77,9,110,7,0,0
+    .byte 73,252,0,73,252,0,77,9,112,7,0,0,74,252,0,74,252,0,77,9,114,7,0,0
+    .byte 75,252,0,75,252,0,77,9,116,7,0,0,76,252,0,76,252,0,77,9,118,7,0,0
+    .byte 77,252,0,77,252,0,77,9,120,7,0,0,78,252,0,78,252,0,77,9,122,7,0,0
+    .byte 79,252,0,79,252,0,77,9,124,7,0,0,80,252,0,80,252,0,77,9,126,7,0,0
+    .byte 81,252,0,81,252,0,77,9,128,7,0,0,82,252,0,82,252,0,77,9,130,7,0,0
+    .byte 83,252,0,83,252,0,77,9,132,7,0,0,84,252,0,84,252,0,77,9,134,7,0,0
+    .byte 85,252,0,85,252,0,77,9,136,7,0,0,86,252,0,86,252,0,77,9,138,7,0,0
+    .byte 87,252,0,87,252,0,77,9,140,7,0,0,88,252,0,88,252,0,77,9,142,7,0,0
+    .byte 89,252,0,89,252,0,77,9,144,7,0,0,90,252,0,90,252,0,77,9,146,7,0,0
+    .byte 91,252,0,91,252,0,77,9,148,7,0,0,92,252,0,92,252,0,77,9,150,7,0,0
+    .byte 93,252,0,93,252,0,77,9,152,7,0,0,94,252,0,94,252,0,51,13,154,7,0,0
+    .byte 95,252,0,95,252,0,51,13,157,7,0,0,96,252,0,96,252,0,51,13,160,7,0,0
+    .byte 97,252,0,97,252,0,51,13,163,7,0,0,98,252,0,98,252,0,51,13,166,7,0,0
+    .byte 99,252,0,99,252,0,51,13,169,7,0,0,100,252,0,100,252,0,77,9,172,7,0,0
+    .byte 101,252,0,101,252,0,77,9,174,7,0,0,102,252,0,102,252,0,77,9,228,6,0,0
+    .byte 103,252,0,103,252,0,77,9,176,7,0,0,104,252,0,104,252,0,77,9,221,6,0,0
+    .byte 105,252,0,105,252,0,77,9,230,6,0,0,106,252,0,106,252,0,77,9,178,7,0,0
+    .byte 107,252,0,107,252,0,77,9,180,7,0,0,108,252,0,108,252,0,77,9,238,6,0,0
+    .byte 109,252,0,109,252,0,77,9,182,7,0,0,110,252,0,110,252,0,77,9,240,6,0,0
+    .byte 111,252,0,111,252,0,77,9,242,6,0,0,112,252,0,112,252,0,77,9,184,7,0,0
+    .byte 113,252,0,113,252,0,77,9,186,7,0,0,114,252,0,114,252,0,77,9,250,6,0,0
+    .byte 115,252,0,115,252,0,77,9,188,7,0,0,116,252,0,116,252,0,77,9,252,6,0,0
+    .byte 117,252,0,117,252,0,77,9,254,6,0,0,118,252,0,118,252,0,77,9,190,7,0,0
+    .byte 119,252,0,119,252,0,77,9,192,7,0,0,120,252,0,120,252,0,77,9,2,7,0,0
+    .byte 121,252,0,121,252,0,77,9,194,7,0,0,122,252,0,122,252,0,77,9,4,7,0,0
+    .byte 123,252,0,123,252,0,77,9,6,7,0,0,124,252,0,124,252,0,77,9,64,7,0,0
+    .byte 125,252,0,125,252,0,77,9,66,7,0,0,126,252,0,126,252,0,77,9,72,7,0,0
+    .byte 127,252,0,127,252,0,77,9,74,7,0,0,128,252,0,128,252,0,77,9,76,7,0,0
+    .byte 129,252,0,129,252,0,77,9,84,7,0,0,130,252,0,130,252,0,77,9,86,7,0,0
+    .byte 131,252,0,131,252,0,77,9,88,7,0,0,132,252,0,132,252,0,77,9,90,7,0,0
+    .byte 133,252,0,133,252,0,77,9,98,7,0,0,134,252,0,134,252,0,77,9,100,7,0,0
+    .byte 135,252,0,135,252,0,77,9,102,7,0,0,136,252,0,136,252,0,77,9,196,7,0,0
+    .byte 137,252,0,137,252,0,77,9,110,7,0,0,138,252,0,138,252,0,77,9,198,7,0,0
+    .byte 139,252,0,139,252,0,77,9,200,7,0,0,140,252,0,140,252,0,77,9,122,7,0,0
+    .byte 141,252,0,141,252,0,77,9,202,7,0,0,142,252,0,142,252,0,77,9,124,7,0,0
+    .byte 143,252,0,143,252,0,77,9,126,7,0,0,144,252,0,144,252,0,77,9,152,7,0,0
+    .byte 145,252,0,145,252,0,77,9,204,7,0,0,146,252,0,146,252,0,77,9,206,7,0,0
+    .byte 147,252,0,147,252,0,77,9,142,7,0,0,148,252,0,148,252,0,77,9,208,7,0,0
+    .byte 149,252,0,149,252,0,77,9,144,7,0,0,150,252,0,150,252,0,77,9,146,7,0,0
+    .byte 151,252,0,151,252,0,77,9,224,6,0,0,152,252,0,152,252,0,77,9,226,6,0,0
+    .byte 153,252,0,153,252,0,77,9,210,7,0,0,154,252,0,154,252,0,77,9,228,6,0,0
+    .byte 155,252,0,155,252,0,77,9,212,7,0,0,156,252,0,156,252,0,77,9,232,6,0,0
+    .byte 157,252,0,157,252,0,77,9,234,6,0,0,158,252,0,158,252,0,77,9,236,6,0,0
+    .byte 159,252,0,159,252,0,77,9,238,6,0,0,160,252,0,160,252,0,77,9,214,7,0,0
+    .byte 161,252,0,161,252,0,77,9,244,6,0,0,162,252,0,162,252,0,77,9,246,6,0,0
+    .byte 163,252,0,163,252,0,77,9,248,6,0,0,164,252,0,164,252,0,77,9,250,6,0,0
+    .byte 165,252,0,165,252,0,77,9,216,7,0,0,166,252,0,166,252,0,77,9,2,7,0,0
+    .byte 167,252,0,167,252,0,77,9,8,7,0,0,168,252,0,168,252,0,77,9,10,7,0,0
+    .byte 169,252,0,169,252,0,77,9,12,7,0,0,170,252,0,170,252,0,77,9,14,7,0,0
+    .byte 171,252,0,171,252,0,77,9,16,7,0,0,172,252,0,172,252,0,77,9,20,7,0,0
+    .byte 173,252,0,173,252,0,77,9,22,7,0,0,174,252,0,174,252,0,77,9,24,7,0,0
+    .byte 175,252,0,175,252,0,77,9,26,7,0,0,176,252,0,176,252,0,77,9,28,7,0,0
+    .byte 177,252,0,177,252,0,77,9,30,7,0,0,178,252,0,178,252,0,77,9,218,7,0,0
+    .byte 179,252,0,179,252,0,77,9,32,7,0,0,180,252,0,180,252,0,77,9,34,7,0,0
+    .byte 181,252,0,181,252,0,77,9,36,7,0,0,182,252,0,182,252,0,77,9,38,7,0,0
+    .byte 183,252,0,183,252,0,77,9,40,7,0,0,184,252,0,184,252,0,77,9,42,7,0,0
+    .byte 185,252,0,185,252,0,77,9,46,7,0,0,186,252,0,186,252,0,77,9,48,7,0,0
+    .byte 187,252,0,187,252,0,77,9,50,7,0,0,188,252,0,188,252,0,77,9,52,7,0,0
+    .byte 189,252,0,189,252,0,77,9,54,7,0,0,190,252,0,190,252,0,77,9,56,7,0,0
+    .byte 191,252,0,191,252,0,77,9,58,7,0,0,192,252,0,192,252,0,77,9,60,7,0,0
+    .byte 193,252,0,193,252,0,77,9,62,7,0,0,194,252,0,194,252,0,77,9,68,7,0,0
+    .byte 195,252,0,195,252,0,77,9,70,7,0,0,196,252,0,196,252,0,77,9,78,7,0,0
+    .byte 197,252,0,197,252,0,77,9,80,7,0,0,198,252,0,198,252,0,77,9,82,7,0,0
+    .byte 199,252,0,199,252,0,77,9,84,7,0,0,200,252,0,200,252,0,77,9,86,7,0,0
+    .byte 201,252,0,201,252,0,77,9,92,7,0,0,202,252,0,202,252,0,77,9,94,7,0,0
+    .byte 203,252,0,203,252,0,77,9,96,7,0,0,204,252,0,204,252,0,77,9,98,7,0,0
+    .byte 205,252,0,205,252,0,77,9,220,7,0,0,206,252,0,206,252,0,77,9,104,7,0,0
+    .byte 207,252,0,207,252,0,77,9,106,7,0,0,208,252,0,208,252,0,77,9,108,7,0,0
+    .byte 209,252,0,209,252,0,77,9,110,7,0,0,210,252,0,210,252,0,77,9,116,7,0,0
+    .byte 211,252,0,211,252,0,77,9,118,7,0,0,212,252,0,212,252,0,77,9,120,7,0,0
+    .byte 213,252,0,213,252,0,77,9,122,7,0,0,214,252,0,214,252,0,77,9,222,7,0,0
+    .byte 215,252,0,215,252,0,77,9,128,7,0,0,216,252,0,216,252,0,77,9,130,7,0,0
+    .byte 217,252,0,217,252,0,77,9,224,7,0,0,218,252,0,218,252,0,77,9,136,7,0,0
+    .byte 219,252,0,219,252,0,77,9,138,7,0,0,220,252,0,220,252,0,77,9,140,7,0,0
+    .byte 221,252,0,221,252,0,77,9,142,7,0,0,222,252,0,222,252,0,77,9,226,7,0,0
+    .byte 223,252,0,223,252,0,77,9,228,6,0,0,224,252,0,224,252,0,77,9,212,7,0,0
+    .byte 225,252,0,225,252,0,77,9,238,6,0,0,226,252,0,226,252,0,77,9,214,7,0,0
+    .byte 227,252,0,227,252,0,77,9,250,6,0,0,228,252,0,228,252,0,77,9,216,7,0,0
+    .byte 229,252,0,229,252,0,77,9,2,7,0,0,230,252,0,230,252,0,77,9,228,7,0,0
+    .byte 231,252,0,231,252,0,77,9,28,7,0,0,232,252,0,232,252,0,77,9,230,7,0,0
+    .byte 233,252,0,233,252,0,77,9,232,7,0,0,234,252,0,234,252,0,77,9,234,7,0,0
+    .byte 235,252,0,235,252,0,77,9,84,7,0,0,236,252,0,236,252,0,77,9,86,7,0,0
+    .byte 237,252,0,237,252,0,77,9,98,7,0,0,238,252,0,238,252,0,77,9,122,7,0,0
+    .byte 239,252,0,239,252,0,77,9,222,7,0,0,240,252,0,240,252,0,77,9,142,7,0,0
+    .byte 241,252,0,241,252,0,77,9,226,7,0,0,242,252,0,242,252,0,77,13,236,7,0,0
+    .byte 243,252,0,243,252,0,77,13,239,7,0,0,244,252,0,244,252,0,77,13,242,7,0,0
+    .byte 245,252,0,245,252,0,77,9,245,7,0,0,246,252,0,246,252,0,77,9,247,7,0,0
+    .byte 247,252,0,247,252,0,77,9,249,7,0,0,248,252,0,248,252,0,77,9,251,7,0,0
+    .byte 249,252,0,249,252,0,77,9,253,7,0,0,250,252,0,250,252,0,77,9,255,7,0,0
+    .byte 251,252,0,251,252,0,77,9,1,8,0,0,252,252,0,252,252,0,77,9,3,8,0,0
+    .byte 253,252,0,253,252,0,77,9,5,8,0,0,254,252,0,254,252,0,77,9,7,8,0,0
+    .byte 255,252,0,255,252,0,77,9,9,8,0,0,0,253,0,0,253,0,77,9,11,8,0,0
+    .byte 1,253,0,1,253,0,77,9,13,8,0,0,2,253,0,2,253,0,77,9,15,8,0,0
+    .byte 3,253,0,3,253,0,77,9,17,8,0,0,4,253,0,4,253,0,77,9,19,8,0,0
+    .byte 5,253,0,5,253,0,77,9,21,8,0,0,6,253,0,6,253,0,77,9,23,8,0,0
+    .byte 7,253,0,7,253,0,77,9,25,8,0,0,8,253,0,8,253,0,77,9,27,8,0,0
+    .byte 9,253,0,9,253,0,77,9,29,8,0,0,10,253,0,10,253,0,77,9,31,8,0,0
+    .byte 11,253,0,11,253,0,77,9,33,8,0,0,12,253,0,12,253,0,77,9,232,7,0,0
+    .byte 13,253,0,13,253,0,77,9,35,8,0,0,14,253,0,14,253,0,77,9,37,8,0,0
+    .byte 15,253,0,15,253,0,77,9,39,8,0,0,16,253,0,16,253,0,77,9,41,8,0,0
+    .byte 17,253,0,17,253,0,77,9,245,7,0,0,18,253,0,18,253,0,77,9,247,7,0,0
+    .byte 19,253,0,19,253,0,77,9,249,7,0,0,20,253,0,20,253,0,77,9,251,7,0,0
+    .byte 21,253,0,21,253,0,77,9,253,7,0,0,22,253,0,22,253,0,77,9,255,7,0,0
+    .byte 23,253,0,23,253,0,77,9,1,8,0,0,24,253,0,24,253,0,77,9,3,8,0,0
+    .byte 25,253,0,25,253,0,77,9,5,8,0,0,26,253,0,26,253,0,77,9,7,8,0,0
+    .byte 27,253,0,27,253,0,77,9,9,8,0,0,28,253,0,28,253,0,77,9,11,8,0,0
+    .byte 29,253,0,29,253,0,77,9,13,8,0,0,30,253,0,30,253,0,77,9,15,8,0,0
+    .byte 31,253,0,31,253,0,77,9,17,8,0,0,32,253,0,32,253,0,77,9,19,8,0,0
+    .byte 33,253,0,33,253,0,77,9,21,8,0,0,34,253,0,34,253,0,77,9,23,8,0,0
+    .byte 35,253,0,35,253,0,77,9,25,8,0,0,36,253,0,36,253,0,77,9,27,8,0,0
+    .byte 37,253,0,37,253,0,77,9,29,8,0,0,38,253,0,38,253,0,77,9,31,8,0,0
+    .byte 39,253,0,39,253,0,77,9,33,8,0,0,40,253,0,40,253,0,77,9,232,7,0,0
+    .byte 41,253,0,41,253,0,77,9,35,8,0,0,42,253,0,42,253,0,77,9,37,8,0,0
+    .byte 43,253,0,43,253,0,77,9,39,8,0,0,44,253,0,44,253,0,77,9,41,8,0,0
+    .byte 45,253,0,45,253,0,77,9,29,8,0,0,46,253,0,46,253,0,77,9,31,8,0,0
+    .byte 47,253,0,47,253,0,77,9,33,8,0,0,48,253,0,48,253,0,77,9,232,7,0,0
+    .byte 49,253,0,49,253,0,77,9,230,7,0,0,50,253,0,50,253,0,77,9,234,7,0,0
+    .byte 51,253,0,51,253,0,77,9,44,7,0,0,52,253,0,52,253,0,77,9,22,7,0,0
+    .byte 53,253,0,53,253,0,77,9,24,7,0,0,54,253,0,54,253,0,77,9,26,7,0,0
+    .byte 55,253,0,55,253,0,77,9,29,8,0,0,56,253,0,56,253,0,77,9,31,8,0,0
+    .byte 57,253,0,57,253,0,77,9,33,8,0,0,58,253,0,58,253,0,77,9,44,7,0,0
+    .byte 59,253,0,59,253,0,77,9,46,7,0,0,60,253,0,61,253,0,77,9,43,8,0,0
+    .byte 62,253,0,79,253,0,86,0,0,0,0,0,80,253,0,80,253,0,77,13,45,8,0,0
+    .byte 81,253,0,82,253,0,77,13,48,8,0,0,83,253,0,83,253,0,77,13,51,8,0,0
+    .byte 84,253,0,84,253,0,77,13,54,8,0,0,85,253,0,85,253,0,77,13,57,8,0,0
+    .byte 86,253,0,86,253,0,77,13,60,8,0,0,87,253,0,87,253,0,77,13,63,8,0,0
+    .byte 88,253,0,89,253,0,77,13,66,8,0,0,90,253,0,90,253,0,77,13,69,8,0,0
+    .byte 91,253,0,91,253,0,77,13,72,8,0,0,92,253,0,92,253,0,77,13,75,8,0,0
+    .byte 93,253,0,93,253,0,77,13,78,8,0,0,94,253,0,94,253,0,77,13,81,8,0,0
+    .byte 95,253,0,96,253,0,77,13,84,8,0,0,97,253,0,97,253,0,77,13,87,8,0,0
+    .byte 98,253,0,99,253,0,77,13,90,8,0,0,100,253,0,101,253,0,77,13,93,8,0,0
+    .byte 102,253,0,102,253,0,77,13,96,8,0,0,103,253,0,104,253,0,77,13,99,8,0,0
+    .byte 105,253,0,105,253,0,77,13,102,8,0,0,106,253,0,107,253,0,77,13,105,8,0,0
+    .byte 108,253,0,109,253,0,77,13,108,8,0,0,110,253,0,110,253,0,77,13,111,8,0,0
+    .byte 111,253,0,112,253,0,77,13,114,8,0,0,113,253,0,114,253,0,77,13,117,8,0,0
+    .byte 115,253,0,115,253,0,77,13,120,8,0,0,116,253,0,116,253,0,77,13,123,8,0,0
+    .byte 117,253,0,117,253,0,77,13,126,8,0,0,118,253,0,119,253,0,77,13,129,8,0,0
+    .byte 120,253,0,120,253,0,77,13,132,8,0,0,121,253,0,121,253,0,77,13,135,8,0,0
+    .byte 122,253,0,122,253,0,77,13,138,8,0,0,123,253,0,123,253,0,77,13,141,8,0,0
+    .byte 124,253,0,125,253,0,77,13,144,8,0,0,126,253,0,126,253,0,77,13,147,8,0,0
+    .byte 127,253,0,127,253,0,77,13,150,8,0,0,128,253,0,128,253,0,77,13,153,8,0,0
+    .byte 129,253,0,129,253,0,77,13,156,8,0,0,130,253,0,130,253,0,77,13,159,8,0,0
+    .byte 131,253,0,132,253,0,77,13,162,8,0,0,133,253,0,134,253,0,77,13,165,8,0,0
+    .byte 135,253,0,136,253,0,77,13,168,8,0,0,137,253,0,137,253,0,77,13,171,8,0,0
+    .byte 138,253,0,138,253,0,77,13,174,8,0,0,139,253,0,139,253,0,77,13,177,8,0,0
+    .byte 140,253,0,140,253,0,77,13,180,8,0,0,141,253,0,141,253,0,77,13,183,8,0,0
+    .byte 142,253,0,142,253,0,77,13,186,8,0,0,143,253,0,143,253,0,77,13,189,8,0,0
+    .byte 144,253,0,145,253,0,88,0,0,0,0,0,146,253,0,146,253,0,77,13,192,8,0,0
+    .byte 147,253,0,147,253,0,77,13,195,8,0,0,148,253,0,148,253,0,77,13,198,8,0,0
+    .byte 149,253,0,149,253,0,77,13,201,8,0,0,150,253,0,150,253,0,77,13,204,8,0,0
+    .byte 151,253,0,152,253,0,77,13,207,8,0,0,153,253,0,153,253,0,77,13,210,8,0,0
+    .byte 154,253,0,154,253,0,77,13,213,8,0,0,155,253,0,155,253,0,77,13,216,8,0,0
+    .byte 156,253,0,157,253,0,77,13,219,8,0,0,158,253,0,158,253,0,77,13,222,8,0,0
+    .byte 159,253,0,159,253,0,77,13,225,8,0,0,160,253,0,160,253,0,77,13,228,8,0,0
+    .byte 161,253,0,161,253,0,77,13,231,8,0,0,162,253,0,162,253,0,77,13,234,8,0,0
+    .byte 163,253,0,163,253,0,77,13,237,8,0,0,164,253,0,164,253,0,77,13,240,8,0,0
+    .byte 165,253,0,165,253,0,77,13,243,8,0,0,166,253,0,166,253,0,77,13,246,8,0,0
+    .byte 167,253,0,167,253,0,77,13,249,8,0,0,168,253,0,168,253,0,77,13,252,8,0,0
+    .byte 169,253,0,169,253,0,77,13,255,8,0,0,170,253,0,170,253,0,77,13,2,9,0,0
+    .byte 171,253,0,171,253,0,77,13,5,9,0,0,172,253,0,172,253,0,77,13,8,9,0,0
+    .byte 173,253,0,173,253,0,77,13,11,9,0,0,174,253,0,174,253,0,77,13,14,9,0,0
+    .byte 175,253,0,175,253,0,77,13,17,9,0,0,176,253,0,176,253,0,77,13,20,9,0,0
+    .byte 177,253,0,177,253,0,77,13,23,9,0,0,178,253,0,178,253,0,77,13,26,9,0,0
+    .byte 179,253,0,179,253,0,77,13,29,9,0,0,180,253,0,180,253,0,77,13,147,8,0,0
+    .byte 181,253,0,181,253,0,77,13,153,8,0,0,182,253,0,182,253,0,77,13,32,9,0,0
+    .byte 183,253,0,183,253,0,77,13,35,9,0,0,184,253,0,184,253,0,77,13,38,9,0,0
+    .byte 185,253,0,185,253,0,77,13,41,9,0,0,186,253,0,186,253,0,77,13,44,9,0,0
+    .byte 187,253,0,187,253,0,77,13,47,9,0,0,188,253,0,188,253,0,77,13,44,9,0,0
+    .byte 189,253,0,189,253,0,77,13,38,9,0,0,190,253,0,190,253,0,77,13,50,9,0,0
+    .byte 191,253,0,191,253,0,77,13,53,9,0,0,192,253,0,192,253,0,77,13,56,9,0,0
+    .byte 193,253,0,193,253,0,77,13,59,9,0,0,194,253,0,194,253,0,77,13,62,9,0,0
+    .byte 195,253,0,195,253,0,77,13,47,9,0,0,196,253,0,196,253,0,77,13,126,8,0,0
+    .byte 197,253,0,197,253,0,77,13,96,8,0,0,198,253,0,198,253,0,77,13,65,9,0,0
+    .byte 199,253,0,199,253,0,77,13,68,9,0,0,200,253,0,206,253,0,88,0,0,0,0,0
+    .byte 207,253,0,207,253,0,86,0,0,0,0,0,208,253,0,239,253,0,88,0,0,0,0,0
+    .byte 240,253,0,240,253,0,77,13,71,9,0,0,241,253,0,241,253,0,77,13,74,9,0,0
+    .byte 242,253,0,242,253,0,77,17,77,9,0,0,243,253,0,243,253,0,77,17,81,9,0,0
+    .byte 244,253,0,244,253,0,77,17,85,9,0,0,245,253,0,245,253,0,77,17,89,9,0,0
+    .byte 246,253,0,246,253,0,77,17,93,9,0,0,247,253,0,247,253,0,77,17,97,9,0,0
+    .byte 248,253,0,248,253,0,77,17,101,9,0,0,249,253,0,249,253,0,77,13,105,9,0,0
+    .byte 250,253,0,250,253,0,51,73,108,9,0,0,251,253,0,251,253,0,51,33,126,9,0,0
+    .byte 252,253,0,252,253,0,77,17,134,9,0,0,253,253,0,255,253,0,86,0,0,0,0,0
+    .byte 0,254,0,15,254,0,73,0,0,0,0,0,16,254,0,16,254,0,51,6,28,2,255,255
+    .byte 17,254,0,17,254,0,77,6,240,49,255,255,18,254,0,18,254,0,88,0,0,0,0,0
+    .byte 19,254,0,20,254,0,51,6,39,2,255,255,21,254,0,21,254,0,51,6,12,2,255,255
+    .byte 22,254,0,22,254,0,51,6,41,2,255,255,23,254,0,24,254,0,77,6,255,49,255,255
+    .byte 25,254,0,31,254,0,88,0,0,0,0,0,32,254,0,47,254,0,86,0,0,0,0,0
+    .byte 48,254,0,48,254,0,88,0,0,0,0,0,49,254,0,49,254,0,77,6,227,33,255,255
+    .byte 50,254,0,50,254,0,77,6,225,33,255,255,51,254,0,52,254,0,51,5,138,9,0,0
+    .byte 53,254,0,54,254,0,51,6,243,1,255,255,55,254,0,55,254,0,51,6,68,2,255,255
+    .byte 56,254,0,56,254,0,51,6,69,2,255,255,57,254,0,58,254,0,77,6,219,49,255,255
+    .byte 59,254,0,60,254,0,77,6,213,49,255,255,61,254,0,62,254,0,77,6,205,49,255,255
+    .byte 63,254,0,64,254,0,77,6,201,49,255,255,65,254,0,68,254,0,77,6,203,49,255,255
+    .byte 69,254,0,70,254,0,86,0,0,0,0,0,71,254,0,71,254,0,51,6,20,2,255,255
+    .byte 72,254,0,72,254,0,51,6,21,2,255,255,73,254,0,76,254,0,51,9,14,1,0,0
+    .byte 77,254,0,79,254,0,51,5,138,9,0,0,80,254,0,80,254,0,51,6,220,1,255,255
+    .byte 81,254,0,81,254,0,77,6,176,49,255,255,82,254,0,83,254,0,88,0,0,0,0,0
+    .byte 84,254,0,84,254,0,51,6,231,1,255,255,85,254,0,85,254,0,51,6,229,1,255,255
+    .byte 86,254,0,86,254,0,51,6,233,1,255,255,87,254,0,87,254,0,51,6,202,1,255,255
+    .byte 88,254,0,88,254,0,77,6,188,33,255,255,89,254,0,90,254,0,51,6,207,1,255,255
+    .byte 91,254,0,91,254,0,51,6,32,2,255,255,92,254,0,92,254,0,51,6,33,2,255,255
+    .byte 93,254,0,94,254,0,77,6,183,49,255,255,95,254,0,95,254,0,51,6,196,1,255,255
+    .byte 96,254,0,96,254,0,51,6,198,1,255,255,97,254,0,98,254,0,51,6,201,1,255,255
+    .byte 99,254,0,99,254,0,77,6,202,1,255,255,100,254,0,100,254,0,51,6,216,1,255,255
+    .byte 101,254,0,101,254,0,51,6,217,1,255,255,102,254,0,102,254,0,51,6,215,1,255,255
+    .byte 103,254,0,103,254,0,88,0,0,0,0,0,104,254,0,104,254,0,51,6,244,1,255,255
+    .byte 105,254,0,106,254,0,51,6,187,1,255,255,107,254,0,107,254,0,51,6,213,1,255,255
+    .byte 108,254,0,111,254,0,88,0,0,0,0,0,112,254,0,112,254,0,51,9,139,9,0,0
+    .byte 113,254,0,113,254,0,77,9,141,9,0,0,114,254,0,114,254,0,51,9,143,9,0,0
+    .byte 115,254,0,115,254,0,86,0,0,0,0,0,116,254,0,116,254,0,51,9,145,9,0,0
+    .byte 117,254,0,117,254,0,88,0,0,0,0,0,118,254,0,118,254,0,51,9,147,9,0,0
+    .byte 119,254,0,119,254,0,77,9,149,9,0,0,120,254,0,120,254,0,51,9,151,9,0,0
+    .byte 121,254,0,121,254,0,77,9,153,9,0,0,122,254,0,122,254,0,51,9,155,9,0,0
+    .byte 123,254,0,123,254,0,77,9,157,9,0,0,124,254,0,124,254,0,51,9,159,9,0,0
+    .byte 125,254,0,125,254,0,77,9,161,9,0,0,126,254,0,126,254,0,51,9,163,9,0,0
+    .byte 127,254,0,127,254,0,77,9,165,9,0,0,128,254,0,128,254,0,77,6,161,7,255,255
+    .byte 129,254,0,130,254,0,77,5,167,9,0,0,131,254,0,132,254,0,77,5,168,9,0,0
+    .byte 133,254,0,134,254,0,77,5,169,9,0,0,135,254,0,136,254,0,77,5,170,9,0,0
+    .byte 137,254,0,140,254,0,77,5,171,9,0,0,141,254,0,142,254,0,77,5,172,9,0,0
+    .byte 143,254,0,146,254,0,77,5,173,9,0,0,147,254,0,148,254,0,77,5,174,9,0,0
+    .byte 149,254,0,152,254,0,77,5,175,9,0,0,153,254,0,156,254,0,77,5,176,9,0,0
+    .byte 157,254,0,160,254,0,77,5,177,9,0,0,161,254,0,164,254,0,77,5,178,9,0,0
+    .byte 165,254,0,168,254,0,77,5,179,9,0,0,169,254,0,170,254,0,77,5,180,9,0,0
+    .byte 171,254,0,172,254,0,77,5,181,9,0,0,173,254,0,174,254,0,77,5,182,9,0,0
+    .byte 175,254,0,176,254,0,77,5,183,9,0,0,177,254,0,180,254,0,77,5,184,9,0,0
+    .byte 181,254,0,184,254,0,77,5,185,9,0,0,185,254,0,188,254,0,77,5,186,9,0,0
+    .byte 189,254,0,192,254,0,77,5,187,9,0,0,193,254,0,196,254,0,77,5,188,9,0,0
+    .byte 197,254,0,200,254,0,77,5,189,9,0,0,201,254,0,204,254,0,77,5,190,9,0,0
+    .byte 205,254,0,208,254,0,77,5,191,9,0,0,209,254,0,212,254,0,77,5,192,9,0,0
+    .byte 213,254,0,216,254,0,77,5,193,9,0,0,217,254,0,220,254,0,77,5,194,9,0,0
+    .byte 221,254,0,224,254,0,77,5,195,9,0,0,225,254,0,228,254,0,77,5,196,9,0,0
+    .byte 229,254,0,232,254,0,77,5,197,9,0,0,233,254,0,236,254,0,77,5,198,9,0,0
+    .byte 237,254,0,238,254,0,77,5,199,9,0,0,239,254,0,240,254,0,77,5,206,6,0,0
+    .byte 241,254,0,244,254,0,77,5,200,9,0,0,245,254,0,246,254,0,77,9,201,9,0,0
+    .byte 247,254,0,248,254,0,77,9,203,9,0,0,249,254,0,250,254,0,77,9,205,9,0,0
+    .byte 251,254,0,252,254,0,77,9,207,9,0,0,253,254,0,254,254,0,88,0,0,0,0,0
+    .byte 255,254,0,255,254,0,73,0,0,0,0,0,0,255,0,0,255,0,88,0,0,0,0,0
+    .byte 1,255,0,12,255,0,51,6,32,1,255,255,13,255,0,14,255,0,77,6,32,1,255,255
+    .byte 15,255,0,15,255,0,51,6,32,1,255,255,16,255,0,25,255,0,77,6,32,1,255,255
+    .byte 26,255,0,32,255,0,51,6,32,1,255,255,33,255,0,58,255,0,77,6,64,1,255,255
+    .byte 59,255,0,64,255,0,51,6,32,1,255,255,65,255,0,90,255,0,77,6,32,1,255,255
+    .byte 91,255,0,94,255,0,51,6,32,1,255,255,95,255,0,96,255,0,77,6,38,42,255,255
+    .byte 97,255,0,97,255,0,77,6,205,0,255,255,98,255,0,99,255,0,77,6,170,48,255,255
+    .byte 100,255,0,100,255,0,77,6,157,48,255,255,101,255,0,101,255,0,77,6,150,49,255,255
+    .byte 102,255,0,102,255,0,77,6,140,49,255,255,103,255,0,103,255,0,77,6,58,49,255,255
+    .byte 104,255,0,104,255,0,77,6,59,49,255,255,105,255,0,105,255,0,77,6,60,49,255,255
+    .byte 106,255,0,106,255,0,77,6,61,49,255,255,107,255,0,107,255,0,77,6,62,49,255,255
+    .byte 108,255,0,108,255,0,77,6,119,49,255,255,109,255,0,109,255,0,77,6,120,49,255,255
+    .byte 110,255,0,110,255,0,77,6,121,49,255,255,111,255,0,111,255,0,77,6,84,49,255,255
+    .byte 112,255,0,112,255,0,77,6,140,49,255,255,113,255,0,113,255,0,77,6,49,49,255,255
+    .byte 114,255,0,114,255,0,77,6,50,49,255,255,115,255,0,115,255,0,77,6,51,49,255,255
+    .byte 116,255,0,116,255,0,77,6,52,49,255,255,117,255,0,118,255,0,77,6,53,49,255,255
+    .byte 119,255,0,119,255,0,77,6,54,49,255,255,120,255,0,120,255,0,77,6,55,49,255,255
+    .byte 121,255,0,121,255,0,77,6,56,49,255,255,122,255,0,122,255,0,77,6,57,49,255,255
+    .byte 123,255,0,123,255,0,77,6,58,49,255,255,124,255,0,124,255,0,77,6,59,49,255,255
+    .byte 125,255,0,125,255,0,77,6,60,49,255,255,126,255,0,126,255,0,77,6,61,49,255,255
+    .byte 127,255,0,127,255,0,77,6,62,49,255,255,128,255,0,128,255,0,77,6,63,49,255,255
+    .byte 129,255,0,129,255,0,77,6,64,49,255,255,130,255,0,130,255,0,77,6,66,49,255,255
+    .byte 131,255,0,131,255,0,77,6,67,49,255,255,132,255,0,132,255,0,77,6,68,49,255,255
+    .byte 133,255,0,138,255,0,77,6,69,49,255,255,139,255,0,139,255,0,77,6,71,49,255,255
+    .byte 140,255,0,140,255,0,77,6,73,49,255,255,141,255,0,141,255,0,77,6,75,49,255,255
+    .byte 142,255,0,142,255,0,77,6,77,49,255,255,143,255,0,147,255,0,77,6,79,49,255,255
+    .byte 148,255,0,148,255,0,77,6,80,49,255,255,149,255,0,149,255,0,77,6,81,49,255,255
+    .byte 150,255,0,155,255,0,77,6,82,49,255,255,156,255,0,156,255,0,77,6,83,49,255,255
+    .byte 157,255,0,157,255,0,77,6,86,49,255,255,158,255,0,159,255,0,77,6,251,48,255,255
+    .byte 160,255,0,160,255,0,88,0,0,0,0,0,161,255,0,162,255,0,77,6,95,17,255,255
+    .byte 163,255,0,163,255,0,77,6,7,18,255,255,164,255,0,164,255,0,77,6,94,17,255,255
+    .byte 165,255,0,166,255,0,77,6,7,18,255,255,167,255,0,169,255,0,77,6,92,17,255,255
+    .byte 170,255,0,175,255,0,77,6,6,18,255,255,176,255,0,176,255,0,77,6,106,17,255,255
+    .byte 177,255,0,179,255,0,77,6,85,17,255,255,180,255,0,180,255,0,77,6,109,17,255,255
+    .byte 181,255,0,190,255,0,77,6,84,17,255,255,191,255,0,193,255,0,88,0,0,0,0,0
+    .byte 194,255,0,199,255,0,77,6,159,17,255,255,200,255,0,201,255,0,88,0,0,0,0,0
+    .byte 202,255,0,207,255,0,77,6,157,17,255,255,208,255,0,209,255,0,88,0,0,0,0,0
+    .byte 210,255,0,215,255,0,77,6,155,17,255,255,216,255,0,217,255,0,88,0,0,0,0,0
+    .byte 218,255,0,220,255,0,77,6,153,17,255,255,221,255,0,223,255,0,88,0,0,0,0,0
+    .byte 224,255,0,225,255,0,77,6,194,0,255,255,226,255,0,226,255,0,77,6,202,0,255,255
+    .byte 227,255,0,227,255,0,51,9,2,0,0,0,228,255,0,228,255,0,77,6,194,0,255,255
+    .byte 229,255,0,229,255,0,77,6,192,0,255,255,230,255,0,230,255,0,77,6,195,32,255,255
+    .byte 231,255,0,231,255,0,88,0,0,0,0,0,232,255,0,232,255,0,77,6,26,37,255,255
+    .byte 233,255,0,236,255,0,77,6,167,33,255,255,237,255,0,237,255,0,77,6,179,37,255,255
+    .byte 238,255,0,238,255,0,77,6,221,37,255,255,239,255,0,255,255,0,88,0,0,0,0,0
+    .byte 0,0,1,11,0,1,86,0,0,0,0,0,12,0,1,12,0,1,88,0,0,0,0,0
+    .byte 13,0,1,38,0,1,86,0,0,0,0,0,39,0,1,39,0,1,88,0,0,0,0,0
+    .byte 40,0,1,58,0,1,86,0,0,0,0,0,59,0,1,59,0,1,88,0,0,0,0,0
+    .byte 60,0,1,61,0,1,86,0,0,0,0,0,62,0,1,62,0,1,88,0,0,0,0,0
+    .byte 63,0,1,77,0,1,86,0,0,0,0,0,78,0,1,79,0,1,88,0,0,0,0,0
+    .byte 80,0,1,93,0,1,86,0,0,0,0,0,94,0,1,127,0,1,88,0,0,0,0,0
+    .byte 128,0,1,250,0,1,86,0,0,0,0,0,251,0,1,255,0,1,88,0,0,0,0,0
+    .byte 0,1,1,2,1,1,86,0,0,0,0,0,3,1,1,6,1,1,88,0,0,0,0,0
+    .byte 7,1,1,51,1,1,86,0,0,0,0,0,52,1,1,54,1,1,88,0,0,0,0,0
+    .byte 55,1,1,142,1,1,86,0,0,0,0,0,143,1,1,143,1,1,88,0,0,0,0,0
+    .byte 144,1,1,156,1,1,86,0,0,0,0,0,157,1,1,159,1,1,88,0,0,0,0,0
+    .byte 160,1,1,160,1,1,86,0,0,0,0,0,161,1,1,207,1,1,88,0,0,0,0,0
+    .byte 208,1,1,253,1,1,86,0,0,0,0,0,254,1,1,127,2,1,88,0,0,0,0,0
+    .byte 128,2,1,156,2,1,86,0,0,0,0,0,157,2,1,159,2,1,88,0,0,0,0,0
+    .byte 160,2,1,208,2,1,86,0,0,0,0,0,209,2,1,223,2,1,88,0,0,0,0,0
+    .byte 224,2,1,251,2,1,86,0,0,0,0,0,252,2,1,255,2,1,88,0,0,0,0,0
+    .byte 0,3,1,35,3,1,86,0,0,0,0,0,36,3,1,44,3,1,88,0,0,0,0,0
+    .byte 45,3,1,74,3,1,86,0,0,0,0,0,75,3,1,79,3,1,88,0,0,0,0,0
+    .byte 80,3,1,122,3,1,86,0,0,0,0,0,123,3,1,127,3,1,88,0,0,0,0,0
+    .byte 128,3,1,157,3,1,86,0,0,0,0,0,158,3,1,158,3,1,88,0,0,0,0,0
+    .byte 159,3,1,195,3,1,86,0,0,0,0,0,196,3,1,199,3,1,88,0,0,0,0,0
+    .byte 200,3,1,213,3,1,86,0,0,0,0,0,214,3,1,255,3,1,88,0,0,0,0,0
+    .byte 0,4,1,39,4,1,77,6,40,0,0,0,40,4,1,157,4,1,86,0,0,0,0,0
+    .byte 158,4,1,159,4,1,88,0,0,0,0,0,160,4,1,169,4,1,86,0,0,0,0,0
+    .byte 170,4,1,175,4,1,88,0,0,0,0,0,176,4,1,211,4,1,77,6,40,0,0,0
+    .byte 212,4,1,215,4,1,88,0,0,0,0,0,216,4,1,251,4,1,86,0,0,0,0,0
+    .byte 252,4,1,255,4,1,88,0,0,0,0,0,0,5,1,39,5,1,86,0,0,0,0,0
+    .byte 40,5,1,47,5,1,88,0,0,0,0,0,48,5,1,99,5,1,86,0,0,0,0,0
+    .byte 100,5,1,110,5,1,88,0,0,0,0,0,111,5,1,111,5,1,86,0,0,0,0,0
+    .byte 112,5,1,122,5,1,77,6,39,0,0,0,123,5,1,123,5,1,88,0,0,0,0,0
+    .byte 124,5,1,138,5,1,77,6,39,0,0,0,139,5,1,139,5,1,88,0,0,0,0,0
+    .byte 140,5,1,146,5,1,77,6,39,0,0,0,147,5,1,147,5,1,88,0,0,0,0,0
+    .byte 148,5,1,149,5,1,77,6,39,0,0,0,150,5,1,150,5,1,88,0,0,0,0,0
+    .byte 151,5,1,161,5,1,86,0,0,0,0,0,162,5,1,162,5,1,88,0,0,0,0,0
+    .byte 163,5,1,177,5,1,86,0,0,0,0,0,178,5,1,178,5,1,88,0,0,0,0,0
+    .byte 179,5,1,185,5,1,86,0,0,0,0,0,186,5,1,186,5,1,88,0,0,0,0,0
+    .byte 187,5,1,188,5,1,86,0,0,0,0,0,189,5,1,255,5,1,88,0,0,0,0,0
+    .byte 0,6,1,54,7,1,86,0,0,0,0,0,55,7,1,63,7,1,88,0,0,0,0,0
+    .byte 64,7,1,85,7,1,86,0,0,0,0,0,86,7,1,95,7,1,88,0,0,0,0,0
+    .byte 96,7,1,103,7,1,86,0,0,0,0,0,104,7,1,127,7,1,88,0,0,0,0,0
+    .byte 128,7,1,128,7,1,86,0,0,0,0,0,129,7,1,130,7,1,77,6,79,251,254,255
+    .byte 131,7,1,131,7,1,77,6,99,249,254,255,132,7,1,132,7,1,77,6,21,251,254,255
+    .byte 133,7,1,133,7,1,77,6,206,250,254,255,134,7,1,134,7,1,88,0,0,0,0,0
+    .byte 135,7,1,135,7,1,77,6,28,251,254,255,136,7,1,136,7,1,77,6,222,163,255,255
+    .byte 137,7,1,137,7,1,77,6,28,251,254,255,138,7,1,138,7,1,77,6,26,251,254,255
+    .byte 139,7,1,140,7,1,77,6,203,250,254,255,141,7,1,141,7,1,77,6,4,22,255,255
+    .byte 142,7,1,142,7,1,77,6,202,250,254,255,143,7,1,143,7,1,77,6,207,250,254,255
+    .byte 144,7,1,144,7,1,77,6,25,251,254,255,145,7,1,145,7,1,77,6,211,250,254,255
+    .byte 146,7,1,146,7,1,77,6,208,250,254,255,147,7,1,147,7,1,77,6,205,250,254,255
+    .byte 148,7,1,148,7,1,77,6,7,251,254,255,149,7,1,149,7,1,77,6,146,249,254,255
+    .byte 150,7,1,150,7,1,77,6,6,251,254,255,151,7,1,151,7,1,77,6,208,250,254,255
+    .byte 152,7,1,152,7,1,77,6,236,250,254,255,153,7,1,154,7,1,77,6,17,251,254,255
+    .byte 155,7,1,155,7,1,77,6,209,250,254,255,156,7,1,156,7,1,77,6,104,215,0,0
+    .byte 157,7,1,157,7,1,77,6,241,159,255,255,158,7,1,158,7,1,77,6,208,250,254,255
+    .byte 159,7,1,159,7,1,77,6,102,215,0,0,160,7,1,160,7,1,77,6,238,250,254,255
+    .byte 161,7,1,161,7,1,77,6,101,215,0,0,162,7,1,162,7,1,77,6,86,249,254,255
+    .byte 163,7,1,164,7,1,77,6,211,250,254,255,165,7,1,165,7,1,77,6,204,248,254,255
+    .byte 166,7,1,166,7,1,77,6,212,250,254,255,167,7,1,167,7,1,77,6,97,215,0,0
+    .byte 168,7,1,169,7,1,77,6,213,250,254,255,170,7,1,170,7,1,77,6,214,250,254,255
+    .byte 171,7,1,171,7,1,77,6,253,250,254,255,172,7,1,172,7,1,77,6,250,250,254,255
+    .byte 173,7,1,173,7,1,77,6,186,163,255,255,174,7,1,174,7,1,77,6,249,250,254,255
+    .byte 175,7,1,175,7,1,77,6,217,250,254,255,176,7,1,176,7,1,77,6,193,36,255,255
+    .byte 177,7,1,177,7,1,88,0,0,0,0,0,178,7,1,178,7,1,77,6,221,250,254,255
+    .byte 179,7,1,180,7,1,77,6,238,250,254,255,181,7,1,181,7,1,77,6,227,250,254,255
+    .byte 182,7,1,184,7,1,77,6,10,250,254,255,185,7,1,185,7,1,77,6,81,215,0,0
+    .byte 186,7,1,186,7,1,77,6,100,215,0,0,187,7,1,255,7,1,88,0,0,0,0,0
+    .byte 0,8,1,5,8,1,86,0,0,0,0,0,6,8,1,7,8,1,88,0,0,0,0,0
+    .byte 8,8,1,8,8,1,86,0,0,0,0,0,9,8,1,9,8,1,88,0,0,0,0,0
+    .byte 10,8,1,53,8,1,86,0,0,0,0,0,54,8,1,54,8,1,88,0,0,0,0,0
+    .byte 55,8,1,56,8,1,86,0,0,0,0,0,57,8,1,59,8,1,88,0,0,0,0,0
+    .byte 60,8,1,60,8,1,86,0,0,0,0,0,61,8,1,62,8,1,88,0,0,0,0,0
+    .byte 63,8,1,85,8,1,86,0,0,0,0,0,86,8,1,86,8,1,88,0,0,0,0,0
+    .byte 87,8,1,158,8,1,86,0,0,0,0,0,159,8,1,166,8,1,88,0,0,0,0,0
+    .byte 167,8,1,175,8,1,86,0,0,0,0,0,176,8,1,223,8,1,88,0,0,0,0,0
+    .byte 224,8,1,242,8,1,86,0,0,0,0,0,243,8,1,243,8,1,88,0,0,0,0,0
+    .byte 244,8,1,245,8,1,86,0,0,0,0,0,246,8,1,250,8,1,88,0,0,0,0,0
+    .byte 251,8,1,27,9,1,86,0,0,0,0,0,28,9,1,30,9,1,88,0,0,0,0,0
+    .byte 31,9,1,57,9,1,86,0,0,0,0,0,58,9,1,62,9,1,88,0,0,0,0,0
+    .byte 63,9,1,63,9,1,86,0,0,0,0,0,64,9,1,127,9,1,88,0,0,0,0,0
+    .byte 128,9,1,183,9,1,86,0,0,0,0,0,184,9,1,187,9,1,88,0,0,0,0,0
+    .byte 188,9,1,207,9,1,86,0,0,0,0,0,208,9,1,209,9,1,88,0,0,0,0,0
+    .byte 210,9,1,3,10,1,86,0,0,0,0,0,4,10,1,4,10,1,88,0,0,0,0,0
+    .byte 5,10,1,6,10,1,86,0,0,0,0,0,7,10,1,11,10,1,88,0,0,0,0,0
+    .byte 12,10,1,19,10,1,86,0,0,0,0,0,20,10,1,20,10,1,88,0,0,0,0,0
+    .byte 21,10,1,23,10,1,86,0,0,0,0,0,24,10,1,24,10,1,88,0,0,0,0,0
+    .byte 25,10,1,53,10,1,86,0,0,0,0,0,54,10,1,55,10,1,88,0,0,0,0,0
+    .byte 56,10,1,58,10,1,86,0,0,0,0,0,59,10,1,62,10,1,88,0,0,0,0,0
+    .byte 63,10,1,72,10,1,86,0,0,0,0,0,73,10,1,79,10,1,88,0,0,0,0,0
+    .byte 80,10,1,88,10,1,86,0,0,0,0,0,89,10,1,95,10,1,88,0,0,0,0,0
+    .byte 96,10,1,159,10,1,86,0,0,0,0,0,160,10,1,191,10,1,88,0,0,0,0,0
+    .byte 192,10,1,230,10,1,86,0,0,0,0,0,231,10,1,234,10,1,88,0,0,0,0,0
+    .byte 235,10,1,246,10,1,86,0,0,0,0,0,247,10,1,255,10,1,88,0,0,0,0,0
+    .byte 0,11,1,53,11,1,86,0,0,0,0,0,54,11,1,56,11,1,88,0,0,0,0,0
+    .byte 57,11,1,85,11,1,86,0,0,0,0,0,86,11,1,87,11,1,88,0,0,0,0,0
+    .byte 88,11,1,114,11,1,86,0,0,0,0,0,115,11,1,119,11,1,88,0,0,0,0,0
+    .byte 120,11,1,145,11,1,86,0,0,0,0,0,146,11,1,152,11,1,88,0,0,0,0,0
+    .byte 153,11,1,156,11,1,86,0,0,0,0,0,157,11,1,168,11,1,88,0,0,0,0,0
+    .byte 169,11,1,175,11,1,86,0,0,0,0,0,176,11,1,255,11,1,88,0,0,0,0,0
+    .byte 0,12,1,72,12,1,86,0,0,0,0,0,73,12,1,127,12,1,88,0,0,0,0,0
+    .byte 128,12,1,178,12,1,77,6,64,0,0,0,179,12,1,191,12,1,88,0,0,0,0,0
+    .byte 192,12,1,242,12,1,86,0,0,0,0,0,243,12,1,249,12,1,88,0,0,0,0,0
+    .byte 250,12,1,39,13,1,86,0,0,0,0,0,40,13,1,47,13,1,88,0,0,0,0,0
+    .byte 48,13,1,57,13,1,86,0,0,0,0,0,58,13,1,95,14,1,88,0,0,0,0,0
+    .byte 96,14,1,126,14,1,86,0,0,0,0,0,127,14,1,127,14,1,88,0,0,0,0,0
+    .byte 128,14,1,169,14,1,86,0,0,0,0,0,170,14,1,170,14,1,88,0,0,0,0,0
+    .byte 171,14,1,173,14,1,86,0,0,0,0,0,174,14,1,175,14,1,88,0,0,0,0,0
+    .byte 176,14,1,177,14,1,86,0,0,0,0,0,178,14,1,252,14,1,88,0,0,0,0,0
+    .byte 253,14,1,39,15,1,86,0,0,0,0,0,40,15,1,47,15,1,88,0,0,0,0,0
+    .byte 48,15,1,89,15,1,86,0,0,0,0,0,90,15,1,111,15,1,88,0,0,0,0,0
+    .byte 112,15,1,137,15,1,86,0,0,0,0,0,138,15,1,175,15,1,88,0,0,0,0,0
+    .byte 176,15,1,203,15,1,86,0,0,0,0,0,204,15,1,223,15,1,88,0,0,0,0,0
+    .byte 224,15,1,246,15,1,86,0,0,0,0,0,247,15,1,255,15,1,88,0,0,0,0,0
+    .byte 0,16,1,77,16,1,86,0,0,0,0,0,78,16,1,81,16,1,88,0,0,0,0,0
+    .byte 82,16,1,117,16,1,86,0,0,0,0,0,118,16,1,126,16,1,88,0,0,0,0,0
+    .byte 127,16,1,188,16,1,86,0,0,0,0,0,189,16,1,189,16,1,88,0,0,0,0,0
+    .byte 190,16,1,194,16,1,86,0,0,0,0,0,195,16,1,207,16,1,88,0,0,0,0,0
+    .byte 208,16,1,232,16,1,86,0,0,0,0,0,233,16,1,239,16,1,88,0,0,0,0,0
+    .byte 240,16,1,249,16,1,86,0,0,0,0,0,250,16,1,255,16,1,88,0,0,0,0,0
+    .byte 0,17,1,52,17,1,86,0,0,0,0,0,53,17,1,53,17,1,88,0,0,0,0,0
+    .byte 54,17,1,71,17,1,86,0,0,0,0,0,72,17,1,79,17,1,88,0,0,0,0,0
+    .byte 80,17,1,118,17,1,86,0,0,0,0,0,119,17,1,127,17,1,88,0,0,0,0,0
+    .byte 128,17,1,223,17,1,86,0,0,0,0,0,224,17,1,224,17,1,88,0,0,0,0,0
+    .byte 225,17,1,244,17,1,86,0,0,0,0,0,245,17,1,255,17,1,88,0,0,0,0,0
+    .byte 0,18,1,17,18,1,86,0,0,0,0,0,18,18,1,18,18,1,88,0,0,0,0,0
+    .byte 19,18,1,65,18,1,86,0,0,0,0,0,66,18,1,127,18,1,88,0,0,0,0,0
+    .byte 128,18,1,134,18,1,86,0,0,0,0,0,135,18,1,135,18,1,88,0,0,0,0,0
+    .byte 136,18,1,136,18,1,86,0,0,0,0,0,137,18,1,137,18,1,88,0,0,0,0,0
+    .byte 138,18,1,141,18,1,86,0,0,0,0,0,142,18,1,142,18,1,88,0,0,0,0,0
+    .byte 143,18,1,157,18,1,86,0,0,0,0,0,158,18,1,158,18,1,88,0,0,0,0,0
+    .byte 159,18,1,169,18,1,86,0,0,0,0,0,170,18,1,175,18,1,88,0,0,0,0,0
+    .byte 176,18,1,234,18,1,86,0,0,0,0,0,235,18,1,239,18,1,88,0,0,0,0,0
+    .byte 240,18,1,249,18,1,86,0,0,0,0,0,250,18,1,255,18,1,88,0,0,0,0,0
+    .byte 0,19,1,3,19,1,86,0,0,0,0,0,4,19,1,4,19,1,88,0,0,0,0,0
+    .byte 5,19,1,12,19,1,86,0,0,0,0,0,13,19,1,14,19,1,88,0,0,0,0,0
+    .byte 15,19,1,16,19,1,86,0,0,0,0,0,17,19,1,18,19,1,88,0,0,0,0,0
+    .byte 19,19,1,40,19,1,86,0,0,0,0,0,41,19,1,41,19,1,88,0,0,0,0,0
+    .byte 42,19,1,48,19,1,86,0,0,0,0,0,49,19,1,49,19,1,88,0,0,0,0,0
+    .byte 50,19,1,51,19,1,86,0,0,0,0,0,52,19,1,52,19,1,88,0,0,0,0,0
+    .byte 53,19,1,57,19,1,86,0,0,0,0,0,58,19,1,58,19,1,88,0,0,0,0,0
+    .byte 59,19,1,68,19,1,86,0,0,0,0,0,69,19,1,70,19,1,88,0,0,0,0,0
+    .byte 71,19,1,72,19,1,86,0,0,0,0,0,73,19,1,74,19,1,88,0,0,0,0,0
+    .byte 75,19,1,77,19,1,86,0,0,0,0,0,78,19,1,79,19,1,88,0,0,0,0,0
+    .byte 80,19,1,80,19,1,86,0,0,0,0,0,81,19,1,86,19,1,88,0,0,0,0,0
+    .byte 87,19,1,87,19,1,86,0,0,0,0,0,88,19,1,92,19,1,88,0,0,0,0,0
+    .byte 93,19,1,99,19,1,86,0,0,0,0,0,100,19,1,101,19,1,88,0,0,0,0,0
+    .byte 102,19,1,108,19,1,86,0,0,0,0,0,109,19,1,111,19,1,88,0,0,0,0,0
+    .byte 112,19,1,116,19,1,86,0,0,0,0,0,117,19,1,255,19,1,88,0,0,0,0,0
+    .byte 0,20,1,91,20,1,86,0,0,0,0,0,92,20,1,92,20,1,88,0,0,0,0,0
+    .byte 93,20,1,97,20,1,86,0,0,0,0,0,98,20,1,127,20,1,88,0,0,0,0,0
+    .byte 128,20,1,199,20,1,86,0,0,0,0,0,200,20,1,207,20,1,88,0,0,0,0,0
+    .byte 208,20,1,217,20,1,86,0,0,0,0,0,218,20,1,127,21,1,88,0,0,0,0,0
+    .byte 128,21,1,181,21,1,86,0,0,0,0,0,182,21,1,183,21,1,88,0,0,0,0,0
+    .byte 184,21,1,221,21,1,86,0,0,0,0,0,222,21,1,255,21,1,88,0,0,0,0,0
+    .byte 0,22,1,68,22,1,86,0,0,0,0,0,69,22,1,79,22,1,88,0,0,0,0,0
+    .byte 80,22,1,89,22,1,86,0,0,0,0,0,90,22,1,95,22,1,88,0,0,0,0,0
+    .byte 96,22,1,108,22,1,86,0,0,0,0,0,109,22,1,127,22,1,88,0,0,0,0,0
+    .byte 128,22,1,185,22,1,86,0,0,0,0,0,186,22,1,191,22,1,88,0,0,0,0,0
+    .byte 192,22,1,201,22,1,86,0,0,0,0,0,202,22,1,255,22,1,88,0,0,0,0,0
+    .byte 0,23,1,26,23,1,86,0,0,0,0,0,27,23,1,28,23,1,88,0,0,0,0,0
+    .byte 29,23,1,43,23,1,86,0,0,0,0,0,44,23,1,47,23,1,88,0,0,0,0,0
+    .byte 48,23,1,70,23,1,86,0,0,0,0,0,71,23,1,255,23,1,88,0,0,0,0,0
+    .byte 0,24,1,59,24,1,86,0,0,0,0,0,60,24,1,159,24,1,88,0,0,0,0,0
+    .byte 160,24,1,191,24,1,77,6,32,0,0,0,192,24,1,242,24,1,86,0,0,0,0,0
+    .byte 243,24,1,254,24,1,88,0,0,0,0,0,255,24,1,6,25,1,86,0,0,0,0,0
+    .byte 7,25,1,8,25,1,88,0,0,0,0,0,9,25,1,9,25,1,86,0,0,0,0,0
+    .byte 10,25,1,11,25,1,88,0,0,0,0,0,12,25,1,19,25,1,86,0,0,0,0,0
+    .byte 20,25,1,20,25,1,88,0,0,0,0,0,21,25,1,22,25,1,86,0,0,0,0,0
+    .byte 23,25,1,23,25,1,88,0,0,0,0,0,24,25,1,53,25,1,86,0,0,0,0,0
+    .byte 54,25,1,54,25,1,88,0,0,0,0,0,55,25,1,56,25,1,86,0,0,0,0,0
+    .byte 57,25,1,58,25,1,88,0,0,0,0,0,59,25,1,70,25,1,86,0,0,0,0,0
+    .byte 71,25,1,79,25,1,88,0,0,0,0,0,80,25,1,89,25,1,86,0,0,0,0,0
+    .byte 90,25,1,159,25,1,88,0,0,0,0,0,160,25,1,167,25,1,86,0,0,0,0,0
+    .byte 168,25,1,169,25,1,88,0,0,0,0,0,170,25,1,215,25,1,86,0,0,0,0,0
+    .byte 216,25,1,217,25,1,88,0,0,0,0,0,218,25,1,228,25,1,86,0,0,0,0,0
+    .byte 229,25,1,255,25,1,88,0,0,0,0,0,0,26,1,71,26,1,86,0,0,0,0,0
+    .byte 72,26,1,79,26,1,88,0,0,0,0,0,80,26,1,162,26,1,86,0,0,0,0,0
+    .byte 163,26,1,175,26,1,88,0,0,0,0,0,176,26,1,248,26,1,86,0,0,0,0,0
+    .byte 249,26,1,255,26,1,88,0,0,0,0,0,0,27,1,9,27,1,86,0,0,0,0,0
+    .byte 10,27,1,255,27,1,88,0,0,0,0,0,0,28,1,8,28,1,86,0,0,0,0,0
+    .byte 9,28,1,9,28,1,88,0,0,0,0,0,10,28,1,54,28,1,86,0,0,0,0,0
+    .byte 55,28,1,55,28,1,88,0,0,0,0,0,56,28,1,69,28,1,86,0,0,0,0,0
+    .byte 70,28,1,79,28,1,88,0,0,0,0,0,80,28,1,108,28,1,86,0,0,0,0,0
+    .byte 109,28,1,111,28,1,88,0,0,0,0,0,112,28,1,143,28,1,86,0,0,0,0,0
+    .byte 144,28,1,145,28,1,88,0,0,0,0,0,146,28,1,167,28,1,86,0,0,0,0,0
+    .byte 168,28,1,168,28,1,88,0,0,0,0,0,169,28,1,182,28,1,86,0,0,0,0,0
+    .byte 183,28,1,255,28,1,88,0,0,0,0,0,0,29,1,6,29,1,86,0,0,0,0,0
+    .byte 7,29,1,7,29,1,88,0,0,0,0,0,8,29,1,9,29,1,86,0,0,0,0,0
+    .byte 10,29,1,10,29,1,88,0,0,0,0,0,11,29,1,54,29,1,86,0,0,0,0,0
+    .byte 55,29,1,57,29,1,88,0,0,0,0,0,58,29,1,58,29,1,86,0,0,0,0,0
+    .byte 59,29,1,59,29,1,88,0,0,0,0,0,60,29,1,61,29,1,86,0,0,0,0,0
+    .byte 62,29,1,62,29,1,88,0,0,0,0,0,63,29,1,71,29,1,86,0,0,0,0,0
+    .byte 72,29,1,79,29,1,88,0,0,0,0,0,80,29,1,89,29,1,86,0,0,0,0,0
+    .byte 90,29,1,95,29,1,88,0,0,0,0,0,96,29,1,101,29,1,86,0,0,0,0,0
+    .byte 102,29,1,102,29,1,88,0,0,0,0,0,103,29,1,104,29,1,86,0,0,0,0,0
+    .byte 105,29,1,105,29,1,88,0,0,0,0,0,106,29,1,142,29,1,86,0,0,0,0,0
+    .byte 143,29,1,143,29,1,88,0,0,0,0,0,144,29,1,145,29,1,86,0,0,0,0,0
+    .byte 146,29,1,146,29,1,88,0,0,0,0,0,147,29,1,152,29,1,86,0,0,0,0,0
+    .byte 153,29,1,159,29,1,88,0,0,0,0,0,160,29,1,169,29,1,86,0,0,0,0,0
+    .byte 170,29,1,223,30,1,88,0,0,0,0,0,224,30,1,248,30,1,86,0,0,0,0,0
+    .byte 249,30,1,255,30,1,88,0,0,0,0,0,0,31,1,16,31,1,86,0,0,0,0,0
+    .byte 17,31,1,17,31,1,88,0,0,0,0,0,18,31,1,58,31,1,86,0,0,0,0,0
+    .byte 59,31,1,61,31,1,88,0,0,0,0,0,62,31,1,89,31,1,86,0,0,0,0,0
+    .byte 90,31,1,175,31,1,88,0,0,0,0,0,176,31,1,176,31,1,86,0,0,0,0,0
+    .byte 177,31,1,191,31,1,88,0,0,0,0,0,192,31,1,241,31,1,86,0,0,0,0,0
+    .byte 242,31,1,254,31,1,88,0,0,0,0,0,255,31,1,153,35,1,86,0,0,0,0,0
+    .byte 154,35,1,255,35,1,88,0,0,0,0,0,0,36,1,110,36,1,86,0,0,0,0,0
+    .byte 111,36,1,111,36,1,88,0,0,0,0,0,112,36,1,116,36,1,86,0,0,0,0,0
+    .byte 117,36,1,127,36,1,88,0,0,0,0,0,128,36,1,67,37,1,86,0,0,0,0,0
+    .byte 68,37,1,143,47,1,88,0,0,0,0,0,144,47,1,242,47,1,86,0,0,0,0,0
+    .byte 243,47,1,255,47,1,88,0,0,0,0,0,0,48,1,47,52,1,86,0,0,0,0,0
+    .byte 48,52,1,63,52,1,88,0,0,0,0,0,64,52,1,85,52,1,86,0,0,0,0,0
+    .byte 86,52,1,255,67,1,88,0,0,0,0,0,0,68,1,70,70,1,86,0,0,0,0,0
+    .byte 71,70,1,255,103,1,88,0,0,0,0,0,0,104,1,56,106,1,86,0,0,0,0,0
+    .byte 57,106,1,63,106,1,88,0,0,0,0,0,64,106,1,94,106,1,86,0,0,0,0,0
+    .byte 95,106,1,95,106,1,88,0,0,0,0,0,96,106,1,105,106,1,86,0,0,0,0,0
+    .byte 106,106,1,109,106,1,88,0,0,0,0,0,110,106,1,190,106,1,86,0,0,0,0,0
+    .byte 191,106,1,191,106,1,88,0,0,0,0,0,192,106,1,201,106,1,86,0,0,0,0,0
+    .byte 202,106,1,207,106,1,88,0,0,0,0,0,208,106,1,237,106,1,86,0,0,0,0,0
+    .byte 238,106,1,239,106,1,88,0,0,0,0,0,240,106,1,245,106,1,86,0,0,0,0,0
+    .byte 246,106,1,255,106,1,88,0,0,0,0,0,0,107,1,69,107,1,86,0,0,0,0,0
+    .byte 70,107,1,79,107,1,88,0,0,0,0,0,80,107,1,89,107,1,86,0,0,0,0,0
+    .byte 90,107,1,90,107,1,88,0,0,0,0,0,91,107,1,97,107,1,86,0,0,0,0,0
+    .byte 98,107,1,98,107,1,88,0,0,0,0,0,99,107,1,119,107,1,86,0,0,0,0,0
+    .byte 120,107,1,124,107,1,88,0,0,0,0,0,125,107,1,143,107,1,86,0,0,0,0,0
+    .byte 144,107,1,63,110,1,88,0,0,0,0,0,64,110,1,95,110,1,77,6,32,0,0,0
+    .byte 96,110,1,154,110,1,86,0,0,0,0,0,155,110,1,255,110,1,88,0,0,0,0,0
+    .byte 0,111,1,74,111,1,86,0,0,0,0,0,75,111,1,78,111,1,88,0,0,0,0,0
+    .byte 79,111,1,135,111,1,86,0,0,0,0,0,136,111,1,142,111,1,88,0,0,0,0,0
+    .byte 143,111,1,159,111,1,86,0,0,0,0,0,160,111,1,223,111,1,88,0,0,0,0,0
+    .byte 224,111,1,228,111,1,86,0,0,0,0,0,229,111,1,239,111,1,88,0,0,0,0,0
+    .byte 240,111,1,241,111,1,86,0,0,0,0,0,242,111,1,255,111,1,88,0,0,0,0,0
+    .byte 0,112,1,247,135,1,86,0,0,0,0,0,248,135,1,255,135,1,88,0,0,0,0,0
+    .byte 0,136,1,213,140,1,86,0,0,0,0,0,214,140,1,255,140,1,88,0,0,0,0,0
+    .byte 0,141,1,8,141,1,86,0,0,0,0,0,9,141,1,239,175,1,88,0,0,0,0,0
+    .byte 240,175,1,243,175,1,86,0,0,0,0,0,244,175,1,244,175,1,88,0,0,0,0,0
+    .byte 245,175,1,251,175,1,86,0,0,0,0,0,252,175,1,252,175,1,88,0,0,0,0,0
+    .byte 253,175,1,254,175,1,86,0,0,0,0,0,255,175,1,255,175,1,88,0,0,0,0,0
+    .byte 0,176,1,34,177,1,86,0,0,0,0,0,35,177,1,49,177,1,88,0,0,0,0,0
+    .byte 50,177,1,50,177,1,86,0,0,0,0,0,51,177,1,79,177,1,88,0,0,0,0,0
+    .byte 80,177,1,82,177,1,86,0,0,0,0,0,83,177,1,84,177,1,88,0,0,0,0,0
+    .byte 85,177,1,85,177,1,86,0,0,0,0,0,86,177,1,99,177,1,88,0,0,0,0,0
+    .byte 100,177,1,103,177,1,86,0,0,0,0,0,104,177,1,111,177,1,88,0,0,0,0,0
+    .byte 112,177,1,251,178,1,86,0,0,0,0,0,252,178,1,255,187,1,88,0,0,0,0,0
+    .byte 0,188,1,106,188,1,86,0,0,0,0,0,107,188,1,111,188,1,88,0,0,0,0,0
+    .byte 112,188,1,124,188,1,86,0,0,0,0,0,125,188,1,127,188,1,88,0,0,0,0,0
+    .byte 128,188,1,136,188,1,86,0,0,0,0,0,137,188,1,143,188,1,88,0,0,0,0,0
+    .byte 144,188,1,153,188,1,86,0,0,0,0,0,154,188,1,155,188,1,88,0,0,0,0,0
+    .byte 156,188,1,159,188,1,86,0,0,0,0,0,160,188,1,163,188,1,73,0,0,0,0,0
+    .byte 164,188,1,255,206,1,88,0,0,0,0,0,0,207,1,45,207,1,86,0,0,0,0,0
+    .byte 46,207,1,47,207,1,88,0,0,0,0,0,48,207,1,70,207,1,86,0,0,0,0,0
+    .byte 71,207,1,79,207,1,88,0,0,0,0,0,80,207,1,195,207,1,86,0,0,0,0,0
+    .byte 196,207,1,255,207,1,88,0,0,0,0,0,0,208,1,245,208,1,86,0,0,0,0,0
+    .byte 246,208,1,255,208,1,88,0,0,0,0,0,0,209,1,38,209,1,86,0,0,0,0,0
+    .byte 39,209,1,40,209,1,88,0,0,0,0,0,41,209,1,93,209,1,86,0,0,0,0,0
+    .byte 94,209,1,94,209,1,77,9,209,9,0,0,95,209,1,95,209,1,77,9,211,9,0,0
+    .byte 96,209,1,96,209,1,77,13,213,9,0,0,97,209,1,97,209,1,77,13,216,9,0,0
+    .byte 98,209,1,98,209,1,77,13,219,9,0,0,99,209,1,99,209,1,77,13,222,9,0,0
+    .byte 100,209,1,100,209,1,77,13,225,9,0,0,101,209,1,114,209,1,86,0,0,0,0,0
+    .byte 115,209,1,122,209,1,88,0,0,0,0,0,123,209,1,186,209,1,86,0,0,0,0,0
+    .byte 187,209,1,187,209,1,77,9,228,9,0,0,188,209,1,188,209,1,77,9,230,9,0,0
+    .byte 189,209,1,189,209,1,77,13,232,9,0,0,190,209,1,190,209,1,77,13,235,9,0,0
+    .byte 191,209,1,191,209,1,77,13,238,9,0,0,192,209,1,192,209,1,77,13,241,9,0,0
+    .byte 193,209,1,234,209,1,86,0,0,0,0,0,235,209,1,255,209,1,88,0,0,0,0,0
+    .byte 0,210,1,69,210,1,86,0,0,0,0,0,70,210,1,191,210,1,88,0,0,0,0,0
+    .byte 192,210,1,211,210,1,86,0,0,0,0,0,212,210,1,223,210,1,88,0,0,0,0,0
+    .byte 224,210,1,243,210,1,86,0,0,0,0,0,244,210,1,255,210,1,88,0,0,0,0,0
+    .byte 0,211,1,86,211,1,86,0,0,0,0,0,87,211,1,95,211,1,88,0,0,0,0,0
+    .byte 96,211,1,120,211,1,86,0,0,0,0,0,121,211,1,255,211,1,88,0,0,0,0,0
+    .byte 0,212,1,25,212,1,77,6,97,44,254,255,26,212,1,51,212,1,77,6,71,44,254,255
+    .byte 52,212,1,77,212,1,77,6,45,44,254,255,78,212,1,84,212,1,77,6,19,44,254,255
+    .byte 85,212,1,85,212,1,88,0,0,0,0,0,86,212,1,103,212,1,77,6,19,44,254,255
+    .byte 104,212,1,129,212,1,77,6,249,43,254,255,130,212,1,155,212,1,77,6,223,43,254,255
+    .byte 156,212,1,156,212,1,77,6,197,43,254,255,157,212,1,157,212,1,88,0,0,0,0,0
+    .byte 158,212,1,159,212,1,77,6,197,43,254,255,160,212,1,161,212,1,88,0,0,0,0,0
+    .byte 162,212,1,162,212,1,77,6,197,43,254,255,163,212,1,164,212,1,88,0,0,0,0,0
+    .byte 165,212,1,166,212,1,77,6,197,43,254,255,167,212,1,168,212,1,88,0,0,0,0,0
+    .byte 169,212,1,172,212,1,77,6,197,43,254,255,173,212,1,173,212,1,88,0,0,0,0,0
+    .byte 174,212,1,181,212,1,77,6,197,43,254,255,182,212,1,185,212,1,77,6,171,43,254,255
+    .byte 186,212,1,186,212,1,88,0,0,0,0,0,187,212,1,187,212,1,77,6,171,43,254,255
+    .byte 188,212,1,188,212,1,88,0,0,0,0,0,189,212,1,195,212,1,77,6,171,43,254,255
+    .byte 196,212,1,196,212,1,88,0,0,0,0,0,197,212,1,207,212,1,77,6,171,43,254,255
+    .byte 208,212,1,233,212,1,77,6,145,43,254,255,234,212,1,3,213,1,77,6,119,43,254,255
+    .byte 4,213,1,5,213,1,77,6,93,43,254,255,6,213,1,6,213,1,88,0,0,0,0,0
+    .byte 7,213,1,10,213,1,77,6,93,43,254,255,11,213,1,12,213,1,88,0,0,0,0,0
+    .byte 13,213,1,20,213,1,77,6,93,43,254,255,21,213,1,21,213,1,88,0,0,0,0,0
+    .byte 22,213,1,28,213,1,77,6,93,43,254,255,29,213,1,29,213,1,88,0,0,0,0,0
+    .byte 30,213,1,55,213,1,77,6,67,43,254,255,56,213,1,57,213,1,77,6,41,43,254,255
+    .byte 58,213,1,58,213,1,88,0,0,0,0,0,59,213,1,62,213,1,77,6,41,43,254,255
+    .byte 63,213,1,63,213,1,88,0,0,0,0,0,64,213,1,68,213,1,77,6,41,43,254,255
+    .byte 69,213,1,69,213,1,88,0,0,0,0,0,70,213,1,70,213,1,77,6,41,43,254,255
+    .byte 71,213,1,73,213,1,88,0,0,0,0,0,74,213,1,80,213,1,77,6,41,43,254,255
+    .byte 81,213,1,81,213,1,88,0,0,0,0,0,82,213,1,107,213,1,77,6,15,43,254,255
+    .byte 108,213,1,133,213,1,77,6,245,42,254,255,134,213,1,159,213,1,77,6,219,42,254,255
+    .byte 160,213,1,185,213,1,77,6,193,42,254,255,186,213,1,211,213,1,77,6,167,42,254,255
+    .byte 212,213,1,237,213,1,77,6,141,42,254,255,238,213,1,7,214,1,77,6,115,42,254,255
+    .byte 8,214,1,33,214,1,77,6,89,42,254,255,34,214,1,59,214,1,77,6,63,42,254,255
+    .byte 60,214,1,85,214,1,77,6,37,42,254,255,86,214,1,111,214,1,77,6,11,42,254,255
+    .byte 112,214,1,137,214,1,77,6,241,41,254,255,138,214,1,163,214,1,77,6,215,41,254,255
+    .byte 164,214,1,164,214,1,77,6,141,42,254,255,165,214,1,165,214,1,77,6,146,43,254,255
+    .byte 166,214,1,167,214,1,88,0,0,0,0,0,168,214,1,184,214,1,77,6,9,45,254,255
+    .byte 185,214,1,185,214,1,77,6,255,44,254,255,186,214,1,192,214,1,77,6,9,45,254,255
+    .byte 193,214,1,193,214,1,77,6,70,75,254,255,194,214,1,210,214,1,77,6,239,44,254,255
+    .byte 211,214,1,212,214,1,77,5,244,9,0,0,213,214,1,218,214,1,77,6,239,44,254,255
+    .byte 219,214,1,219,214,1,77,6,39,75,254,255,220,214,1,220,214,1,77,6,217,44,254,255
+    .byte 221,214,1,221,214,1,77,6,219,44,254,255,222,214,1,222,214,1,77,6,220,44,254,255
+    .byte 223,214,1,223,214,1,77,6,231,44,254,255,224,214,1,224,214,1,77,6,225,44,254,255
+    .byte 225,214,1,225,214,1,77,6,223,44,254,255,226,214,1,242,214,1,77,6,207,44,254,255
+    .byte 243,214,1,243,214,1,77,6,197,44,254,255,244,214,1,250,214,1,77,6,207,44,254,255
+    .byte 251,214,1,251,214,1,77,6,12,75,254,255,252,214,1,12,215,1,77,6,181,44,254,255
+    .byte 13,215,1,14,215,1,77,5,244,9,0,0,15,215,1,20,215,1,77,6,181,44,254,255
+    .byte 21,215,1,21,215,1,77,6,237,74,254,255,22,215,1,22,215,1,77,6,159,44,254,255
+    .byte 23,215,1,23,215,1,77,6,161,44,254,255,24,215,1,24,215,1,77,6,162,44,254,255
+    .byte 25,215,1,25,215,1,77,6,173,44,254,255,26,215,1,26,215,1,77,6,167,44,254,255
+    .byte 27,215,1,27,215,1,77,6,165,44,254,255,28,215,1,44,215,1,77,6,149,44,254,255
+    .byte 45,215,1,45,215,1,77,6,139,44,254,255,46,215,1,52,215,1,77,6,149,44,254,255
+    .byte 53,215,1,53,215,1,77,6,210,74,254,255,54,215,1,70,215,1,77,6,123,44,254,255
+    .byte 71,215,1,72,215,1,77,5,244,9,0,0,73,215,1,78,215,1,77,6,123,44,254,255
+    .byte 79,215,1,79,215,1,77,6,179,74,254,255,80,215,1,80,215,1,77,6,101,44,254,255
+    .byte 81,215,1,81,215,1,77,6,103,44,254,255,82,215,1,82,215,1,77,6,104,44,254,255
+    .byte 83,215,1,83,215,1,77,6,115,44,254,255,84,215,1,84,215,1,77,6,109,44,254,255
+    .byte 85,215,1,85,215,1,77,6,107,44,254,255,86,215,1,102,215,1,77,6,91,44,254,255
+    .byte 103,215,1,103,215,1,77,6,81,44,254,255,104,215,1,110,215,1,77,6,91,44,254,255
+    .byte 111,215,1,111,215,1,77,6,152,74,254,255,112,215,1,128,215,1,77,6,65,44,254,255
+    .byte 129,215,1,130,215,1,77,5,244,9,0,0,131,215,1,136,215,1,77,6,65,44,254,255
+    .byte 137,215,1,137,215,1,77,6,121,74,254,255,138,215,1,138,215,1,77,6,43,44,254,255
+    .byte 139,215,1,139,215,1,77,6,45,44,254,255,140,215,1,140,215,1,77,6,46,44,254,255
+    .byte 141,215,1,141,215,1,77,6,57,44,254,255,142,215,1,142,215,1,77,6,51,44,254,255
+    .byte 143,215,1,143,215,1,77,6,49,44,254,255,144,215,1,160,215,1,77,6,33,44,254,255
+    .byte 161,215,1,161,215,1,77,6,23,44,254,255,162,215,1,168,215,1,77,6,33,44,254,255
+    .byte 169,215,1,169,215,1,77,6,94,74,254,255,170,215,1,186,215,1,77,6,7,44,254,255
+    .byte 187,215,1,188,215,1,77,5,244,9,0,0,189,215,1,194,215,1,77,6,7,44,254,255
+    .byte 195,215,1,195,215,1,77,6,63,74,254,255,196,215,1,196,215,1,77,6,241,43,254,255
+    .byte 197,215,1,197,215,1,77,6,243,43,254,255,198,215,1,198,215,1,77,6,244,43,254,255
+    .byte 199,215,1,199,215,1,77,6,255,43,254,255,200,215,1,200,215,1,77,6,249,43,254,255
+    .byte 201,215,1,201,215,1,77,6,247,43,254,255,202,215,1,203,215,1,77,5,245,9,0,0
+    .byte 204,215,1,205,215,1,88,0,0,0,0,0,206,215,1,215,215,1,77,6,98,40,254,255
+    .byte 216,215,1,225,215,1,77,6,88,40,254,255,226,215,1,235,215,1,77,6,78,40,254,255
+    .byte 236,215,1,245,215,1,77,6,68,40,254,255,246,215,1,255,215,1,77,6,58,40,254,255
+    .byte 0,216,1,139,218,1,86,0,0,0,0,0,140,218,1,154,218,1,88,0,0,0,0,0
+    .byte 155,218,1,159,218,1,86,0,0,0,0,0,160,218,1,160,218,1,88,0,0,0,0,0
+    .byte 161,218,1,175,218,1,86,0,0,0,0,0,176,218,1,255,222,1,88,0,0,0,0,0
+    .byte 0,223,1,30,223,1,86,0,0,0,0,0,31,223,1,36,223,1,88,0,0,0,0,0
+    .byte 37,223,1,42,223,1,86,0,0,0,0,0,43,223,1,255,223,1,88,0,0,0,0,0
+    .byte 0,224,1,6,224,1,86,0,0,0,0,0,7,224,1,7,224,1,88,0,0,0,0,0
+    .byte 8,224,1,24,224,1,86,0,0,0,0,0,25,224,1,26,224,1,88,0,0,0,0,0
+    .byte 27,224,1,33,224,1,86,0,0,0,0,0,34,224,1,34,224,1,88,0,0,0,0,0
+    .byte 35,224,1,36,224,1,86,0,0,0,0,0,37,224,1,37,224,1,88,0,0,0,0,0
+    .byte 38,224,1,42,224,1,86,0,0,0,0,0,43,224,1,47,224,1,88,0,0,0,0,0
+    .byte 48,224,1,56,224,1,77,6,0,36,254,255,57,224,1,59,224,1,77,6,1,36,254,255
+    .byte 60,224,1,70,224,1,77,6,2,36,254,255,71,224,1,71,224,1,77,6,4,36,254,255
+    .byte 72,224,1,73,224,1,77,6,5,36,254,255,74,224,1,74,224,1,77,6,63,198,254,255
+    .byte 75,224,1,75,224,1,77,6,142,36,254,255,76,224,1,76,224,1,77,6,10,36,254,255
+    .byte 77,224,1,77,224,1,77,6,11,36,254,255,78,224,1,78,224,1,77,6,155,36,254,255
+    .byte 79,224,1,79,224,1,77,6,96,36,254,255,80,224,1,80,224,1,77,6,127,36,254,255
+    .byte 81,224,1,89,224,1,77,6,223,35,254,255,90,224,1,91,224,1,77,6,224,35,254,255
+    .byte 92,224,1,93,224,1,77,6,226,35,254,255,94,224,1,94,224,1,77,6,227,35,254,255
+    .byte 95,224,1,100,224,1,77,6,228,35,254,255,101,224,1,102,224,1,77,6,229,35,254,255
+    .byte 103,224,1,103,224,1,77,6,42,36,254,255,104,224,1,104,224,1,77,6,238,35,254,255
+    .byte 105,224,1,105,224,1,77,6,236,35,254,255,106,224,1,106,224,1,77,6,245,35,254,255
+    .byte 107,224,1,107,224,1,77,6,64,36,254,255,108,224,1,108,224,1,77,6,229,197,254,255
+    .byte 109,224,1,109,224,1,77,6,68,36,254,255,110,224,1,142,224,1,88,0,0,0,0,0
+    .byte 143,224,1,143,224,1,86,0,0,0,0,0,144,224,1,255,224,1,88,0,0,0,0,0
+    .byte 0,225,1,44,225,1,86,0,0,0,0,0,45,225,1,47,225,1,88,0,0,0,0,0
+    .byte 48,225,1,61,225,1,86,0,0,0,0,0,62,225,1,63,225,1,88,0,0,0,0,0
+    .byte 64,225,1,73,225,1,86,0,0,0,0,0,74,225,1,77,225,1,88,0,0,0,0,0
+    .byte 78,225,1,79,225,1,86,0,0,0,0,0,80,225,1,143,226,1,88,0,0,0,0,0
+    .byte 144,226,1,174,226,1,86,0,0,0,0,0,175,226,1,191,226,1,88,0,0,0,0,0
+    .byte 192,226,1,249,226,1,86,0,0,0,0,0,250,226,1,254,226,1,88,0,0,0,0,0
+    .byte 255,226,1,255,226,1,86,0,0,0,0,0,0,227,1,207,228,1,88,0,0,0,0,0
+    .byte 208,228,1,249,228,1,86,0,0,0,0,0,250,228,1,223,231,1,88,0,0,0,0,0
+    .byte 224,231,1,230,231,1,86,0,0,0,0,0,231,231,1,231,231,1,88,0,0,0,0,0
+    .byte 232,231,1,235,231,1,86,0,0,0,0,0,236,231,1,236,231,1,88,0,0,0,0,0
+    .byte 237,231,1,238,231,1,86,0,0,0,0,0,239,231,1,239,231,1,88,0,0,0,0,0
+    .byte 240,231,1,254,231,1,86,0,0,0,0,0,255,231,1,255,231,1,88,0,0,0,0,0
+    .byte 0,232,1,196,232,1,86,0,0,0,0,0,197,232,1,198,232,1,88,0,0,0,0,0
+    .byte 199,232,1,214,232,1,86,0,0,0,0,0,215,232,1,255,232,1,88,0,0,0,0,0
+    .byte 0,233,1,33,233,1,77,6,34,0,0,0,34,233,1,75,233,1,86,0,0,0,0,0
+    .byte 76,233,1,79,233,1,88,0,0,0,0,0,80,233,1,89,233,1,86,0,0,0,0,0
+    .byte 90,233,1,93,233,1,88,0,0,0,0,0,94,233,1,95,233,1,86,0,0,0,0,0
+    .byte 96,233,1,112,236,1,88,0,0,0,0,0,113,236,1,180,236,1,86,0,0,0,0,0
+    .byte 181,236,1,0,237,1,88,0,0,0,0,0,1,237,1,61,237,1,86,0,0,0,0,0
+    .byte 62,237,1,255,237,1,88,0,0,0,0,0,0,238,1,1,238,1,77,6,39,24,254,255
+    .byte 2,238,1,2,238,1,77,6,42,24,254,255,3,238,1,3,238,1,77,6,44,24,254,255
+    .byte 4,238,1,4,238,1,88,0,0,0,0,0,5,238,1,5,238,1,77,6,67,24,254,255
+    .byte 6,238,1,6,238,1,77,6,44,24,254,255,7,238,1,7,238,1,77,6,38,24,254,255
+    .byte 8,238,1,8,238,1,77,6,47,24,254,255,9,238,1,9,238,1,77,6,65,24,254,255
+    .byte 10,238,1,13,238,1,77,6,57,24,254,255,14,238,1,14,238,1,77,6,37,24,254,255
+    .byte 15,238,1,15,238,1,77,6,42,24,254,255,16,238,1,16,238,1,77,6,49,24,254,255
+    .byte 17,238,1,17,238,1,77,6,36,24,254,255,18,238,1,18,238,1,77,6,48,24,254,255
+    .byte 19,238,1,19,238,1,77,6,30,24,254,255,20,238,1,20,238,1,77,6,32,24,254,255
+    .byte 21,238,1,22,238,1,77,6,21,24,254,255,23,238,1,23,238,1,77,6,23,24,254,255
+    .byte 24,238,1,24,238,1,77,6,24,24,254,255,25,238,1,25,238,1,77,6,29,24,254,255
+    .byte 26,238,1,26,238,1,77,6,30,24,254,255,27,238,1,27,238,1,77,6,31,24,254,255
+    .byte 28,238,1,28,238,1,77,6,82,24,254,255,29,238,1,29,238,1,77,6,157,24,254,255
+    .byte 30,238,1,30,238,1,77,6,131,24,254,255,31,238,1,31,238,1,77,6,80,24,254,255
+    .byte 32,238,1,32,238,1,88,0,0,0,0,0,33,238,1,33,238,1,77,6,7,24,254,255
+    .byte 34,238,1,34,238,1,77,6,10,24,254,255,35,238,1,35,238,1,88,0,0,0,0,0
+    .byte 36,238,1,36,238,1,77,6,35,24,254,255,37,238,1,38,238,1,88,0,0,0,0,0
+    .byte 39,238,1,39,238,1,77,6,6,24,254,255,40,238,1,40,238,1,88,0,0,0,0,0
+    .byte 41,238,1,41,238,1,77,6,33,24,254,255,42,238,1,45,238,1,77,6,25,24,254,255
+    .byte 46,238,1,46,238,1,77,6,5,24,254,255,47,238,1,47,238,1,77,6,10,24,254,255
+    .byte 48,238,1,48,238,1,77,6,17,24,254,255,49,238,1,49,238,1,77,6,4,24,254,255
+    .byte 50,238,1,50,238,1,77,6,16,24,254,255,51,238,1,51,238,1,88,0,0,0,0,0
+    .byte 52,238,1,52,238,1,77,6,0,24,254,255,53,238,1,54,238,1,77,6,245,23,254,255
+    .byte 55,238,1,55,238,1,77,6,247,23,254,255,56,238,1,56,238,1,88,0,0,0,0,0
+    .byte 57,238,1,57,238,1,77,6,253,23,254,255,58,238,1,58,238,1,88,0,0,0,0,0
+    .byte 59,238,1,59,238,1,77,6,255,23,254,255,60,238,1,65,238,1,88,0,0,0,0,0
+    .byte 66,238,1,66,238,1,77,6,234,23,254,255,67,238,1,70,238,1,88,0,0,0,0,0
+    .byte 71,238,1,71,238,1,77,6,230,23,254,255,72,238,1,72,238,1,88,0,0,0,0,0
+    .byte 73,238,1,73,238,1,77,6,1,24,254,255,74,238,1,74,238,1,88,0,0,0,0,0
+    .byte 75,238,1,75,238,1,77,6,249,23,254,255,76,238,1,76,238,1,88,0,0,0,0,0
+    .byte 77,238,1,77,238,1,77,6,249,23,254,255,78,238,1,78,238,1,77,6,229,23,254,255
+    .byte 79,238,1,79,238,1,77,6,234,23,254,255,80,238,1,80,238,1,88,0,0,0,0,0
+    .byte 81,238,1,81,238,1,77,6,228,23,254,255,82,238,1,82,238,1,77,6,240,23,254,255
+    .byte 83,238,1,83,238,1,88,0,0,0,0,0,84,238,1,84,238,1,77,6,224,23,254,255
+    .byte 85,238,1,86,238,1,88,0,0,0,0,0,87,238,1,87,238,1,77,6,215,23,254,255
+    .byte 88,238,1,88,238,1,88,0,0,0,0,0,89,238,1,89,238,1,77,6,221,23,254,255
+    .byte 90,238,1,90,238,1,88,0,0,0,0,0,91,238,1,91,238,1,77,6,223,23,254,255
+    .byte 92,238,1,92,238,1,88,0,0,0,0,0,93,238,1,93,238,1,77,6,93,24,254,255
+    .byte 94,238,1,94,238,1,88,0,0,0,0,0,95,238,1,95,238,1,77,6,16,24,254,255
+    .byte 96,238,1,96,238,1,88,0,0,0,0,0,97,238,1,97,238,1,77,6,199,23,254,255
+    .byte 98,238,1,98,238,1,77,6,202,23,254,255,99,238,1,99,238,1,88,0,0,0,0,0
+    .byte 100,238,1,100,238,1,77,6,227,23,254,255,101,238,1,102,238,1,88,0,0,0,0,0
+    .byte 103,238,1,103,238,1,77,6,198,23,254,255,104,238,1,104,238,1,77,6,207,23,254,255
+    .byte 105,238,1,105,238,1,77,6,225,23,254,255,106,238,1,106,238,1,77,6,217,23,254,255
+    .byte 107,238,1,107,238,1,88,0,0,0,0,0,108,238,1,109,238,1,77,6,217,23,254,255
+    .byte 110,238,1,110,238,1,77,6,197,23,254,255,111,238,1,111,238,1,77,6,202,23,254,255
+    .byte 112,238,1,112,238,1,77,6,209,23,254,255,113,238,1,113,238,1,77,6,196,23,254,255
+    .byte 114,238,1,114,238,1,77,6,208,23,254,255,115,238,1,115,238,1,88,0,0,0,0,0
+    .byte 116,238,1,116,238,1,77,6,192,23,254,255,117,238,1,118,238,1,77,6,181,23,254,255
+    .byte 119,238,1,119,238,1,77,6,183,23,254,255,120,238,1,120,238,1,88,0,0,0,0,0
+    .byte 121,238,1,121,238,1,77,6,189,23,254,255,122,238,1,122,238,1,77,6,190,23,254,255
+    .byte 123,238,1,123,238,1,77,6,191,23,254,255,124,238,1,124,238,1,77,6,242,23,254,255
+    .byte 125,238,1,125,238,1,88,0,0,0,0,0,126,238,1,126,238,1,77,6,35,24,254,255
+    .byte 127,238,1,127,238,1,88,0,0,0,0,0,128,238,1,129,238,1,77,6,167,23,254,255
+    .byte 130,238,1,130,238,1,77,6,170,23,254,255,131,238,1,131,238,1,77,6,172,23,254,255
+    .byte 132,238,1,133,238,1,77,6,195,23,254,255,134,238,1,134,238,1,77,6,172,23,254,255
+    .byte 135,238,1,135,238,1,77,6,166,23,254,255,136,238,1,136,238,1,77,6,175,23,254,255
+    .byte 137,238,1,137,238,1,77,6,193,23,254,255,138,238,1,138,238,1,88,0,0,0,0,0
+    .byte 139,238,1,141,238,1,77,6,185,23,254,255,142,238,1,142,238,1,77,6,165,23,254,255
+    .byte 143,238,1,143,238,1,77,6,170,23,254,255,144,238,1,144,238,1,77,6,177,23,254,255
+    .byte 145,238,1,145,238,1,77,6,164,23,254,255,146,238,1,146,238,1,77,6,176,23,254,255
+    .byte 147,238,1,147,238,1,77,6,158,23,254,255,148,238,1,148,238,1,77,6,160,23,254,255
+    .byte 149,238,1,150,238,1,77,6,149,23,254,255,151,238,1,151,238,1,77,6,151,23,254,255
+    .byte 152,238,1,152,238,1,77,6,152,23,254,255,153,238,1,153,238,1,77,6,157,23,254,255
+    .byte 154,238,1,154,238,1,77,6,158,23,254,255,155,238,1,155,238,1,77,6,159,23,254,255
+    .byte 156,238,1,160,238,1,88,0,0,0,0,0,161,238,1,161,238,1,77,6,135,23,254,255
+    .byte 162,238,1,162,238,1,77,6,138,23,254,255,163,238,1,163,238,1,77,6,140,23,254,255
+    .byte 164,238,1,164,238,1,88,0,0,0,0,0,165,238,1,165,238,1,77,6,163,23,254,255
+    .byte 166,238,1,166,238,1,77,6,140,23,254,255,167,238,1,167,238,1,77,6,134,23,254,255
+    .byte 168,238,1,168,238,1,77,6,143,23,254,255,169,238,1,169,238,1,77,6,161,23,254,255
+    .byte 170,238,1,170,238,1,88,0,0,0,0,0,171,238,1,173,238,1,77,6,153,23,254,255
+    .byte 174,238,1,174,238,1,77,6,133,23,254,255,175,238,1,175,238,1,77,6,138,23,254,255
+    .byte 176,238,1,176,238,1,77,6,145,23,254,255,177,238,1,177,238,1,77,6,132,23,254,255
+    .byte 178,238,1,178,238,1,77,6,144,23,254,255,179,238,1,179,238,1,77,6,126,23,254,255
+    .byte 180,238,1,180,238,1,77,6,128,23,254,255,181,238,1,182,238,1,77,6,117,23,254,255
+    .byte 183,238,1,183,238,1,77,6,119,23,254,255,184,238,1,184,238,1,77,6,120,23,254,255
+    .byte 185,238,1,185,238,1,77,6,125,23,254,255,186,238,1,186,238,1,77,6,126,23,254,255
+    .byte 187,238,1,187,238,1,77,6,127,23,254,255,188,238,1,239,238,1,88,0,0,0,0,0
+    .byte 240,238,1,241,238,1,86,0,0,0,0,0,242,238,1,255,239,1,88,0,0,0,0,0
+    .byte 0,240,1,43,240,1,86,0,0,0,0,0,44,240,1,47,240,1,88,0,0,0,0,0
+    .byte 48,240,1,147,240,1,86,0,0,0,0,0,148,240,1,159,240,1,88,0,0,0,0,0
+    .byte 160,240,1,174,240,1,86,0,0,0,0,0,175,240,1,176,240,1,88,0,0,0,0,0
+    .byte 177,240,1,191,240,1,86,0,0,0,0,0,192,240,1,192,240,1,88,0,0,0,0,0
+    .byte 193,240,1,207,240,1,86,0,0,0,0,0,208,240,1,208,240,1,88,0,0,0,0,0
+    .byte 209,240,1,245,240,1,86,0,0,0,0,0,246,240,1,0,241,1,88,0,0,0,0,0
+    .byte 1,241,1,1,241,1,51,9,246,9,0,0,2,241,1,2,241,1,51,9,248,9,0,0
+    .byte 3,241,1,3,241,1,51,9,250,9,0,0,4,241,1,4,241,1,51,9,252,9,0,0
+    .byte 5,241,1,5,241,1,51,9,254,9,0,0,6,241,1,6,241,1,51,9,0,10,0,0
+    .byte 7,241,1,7,241,1,51,9,2,10,0,0,8,241,1,8,241,1,51,9,4,10,0,0
+    .byte 9,241,1,9,241,1,51,9,6,10,0,0,10,241,1,10,241,1,51,9,8,10,0,0
+    .byte 11,241,1,15,241,1,86,0,0,0,0,0,16,241,1,16,241,1,51,13,240,1,0,0
+    .byte 17,241,1,17,241,1,51,13,243,1,0,0,18,241,1,18,241,1,51,13,246,1,0,0
+    .byte 19,241,1,19,241,1,51,13,249,1,0,0,20,241,1,20,241,1,51,13,252,1,0,0
+    .byte 21,241,1,21,241,1,51,13,255,1,0,0,22,241,1,22,241,1,51,13,2,2,0,0
+    .byte 23,241,1,23,241,1,51,13,5,2,0,0,24,241,1,24,241,1,51,13,8,2,0,0
+    .byte 25,241,1,25,241,1,51,13,11,2,0,0,26,241,1,26,241,1,51,13,14,2,0,0
+    .byte 27,241,1,27,241,1,51,13,17,2,0,0,28,241,1,28,241,1,51,13,20,2,0,0
+    .byte 29,241,1,29,241,1,51,13,23,2,0,0,30,241,1,30,241,1,51,13,26,2,0,0
+    .byte 31,241,1,31,241,1,51,13,29,2,0,0,32,241,1,32,241,1,51,13,32,2,0,0
+    .byte 33,241,1,33,241,1,51,13,35,2,0,0,34,241,1,34,241,1,51,13,38,2,0,0
+    .byte 35,241,1,35,241,1,51,13,41,2,0,0,36,241,1,36,241,1,51,13,44,2,0,0
+    .byte 37,241,1,37,241,1,51,13,47,2,0,0,38,241,1,38,241,1,51,13,50,2,0,0
+    .byte 39,241,1,39,241,1,51,13,53,2,0,0,40,241,1,40,241,1,51,13,56,2,0,0
+    .byte 41,241,1,41,241,1,51,13,59,2,0,0,42,241,1,42,241,1,77,13,10,10,0,0
+    .byte 43,241,1,43,241,1,77,6,56,15,254,255,44,241,1,44,241,1,77,6,70,15,254,255
+    .byte 45,241,1,45,241,1,77,9,185,5,0,0,46,241,1,46,241,1,77,9,13,10,0,0
+    .byte 47,241,1,47,241,1,86,0,0,0,0,0,48,241,1,73,241,1,77,6,49,15,254,255
+    .byte 74,241,1,74,241,1,77,9,15,10,0,0,75,241,1,75,241,1,77,9,163,5,0,0
+    .byte 76,241,1,76,241,1,77,9,17,10,0,0,77,241,1,77,241,1,77,9,17,0,0,0
+    .byte 78,241,1,78,241,1,77,13,19,10,0,0,79,241,1,79,241,1,77,9,22,10,0,0
+    .byte 80,241,1,105,241,1,86,0,0,0,0,0,106,241,1,106,241,1,77,9,24,10,0,0
+    .byte 107,241,1,107,241,1,77,9,26,10,0,0,108,241,1,108,241,1,77,9,28,10,0,0
+    .byte 109,241,1,143,241,1,86,0,0,0,0,0,144,241,1,144,241,1,77,9,30,10,0,0
+    .byte 145,241,1,173,241,1,86,0,0,0,0,0,174,241,1,229,241,1,88,0,0,0,0,0
+    .byte 230,241,1,255,241,1,86,0,0,0,0,0,0,242,1,0,242,1,77,9,32,10,0,0
+    .byte 1,242,1,1,242,1,77,9,34,10,0,0,2,242,1,2,242,1,77,6,179,62,254,255
+    .byte 3,242,1,15,242,1,88,0,0,0,0,0,16,242,1,16,242,1,77,6,59,112,254,255
+    .byte 17,242,1,17,242,1,77,6,70,105,254,255,18,242,1,18,242,1,77,6,186,97,254,255
+    .byte 19,242,1,19,242,1,77,6,180,62,254,255,20,242,1,20,242,1,77,6,120,92,254,255
+    .byte 21,242,1,21,242,1,77,6,5,103,254,255,22,242,1,22,242,1,77,6,205,151,254,255
+    .byte 23,242,1,23,242,1,77,6,18,103,254,255,24,242,1,24,242,1,77,6,140,92,254,255
+    .byte 25,242,1,25,242,1,77,6,7,116,254,255,26,242,1,26,242,1,77,6,7,127,254,255
+    .byte 27,242,1,27,242,1,77,6,126,115,254,255,28,242,1,28,242,1,77,6,49,96,254,255
+    .byte 29,242,1,29,242,1,77,6,111,109,254,255,30,242,1,30,242,1,77,6,111,95,254,255
+    .byte 31,242,1,31,242,1,77,6,145,115,254,255,32,242,1,32,242,1,77,6,253,95,254,255
+    .byte 33,242,1,33,242,1,77,6,33,139,254,255,34,242,1,34,242,1,77,6,253,130,254,255
+    .byte 35,242,1,35,242,1,77,6,134,154,254,255,36,242,1,36,242,1,77,6,204,102,254,255
+    .byte 37,242,1,37,242,1,77,6,20,98,254,255,38,242,1,38,242,1,77,6,238,124,254,255
+    .byte 39,242,1,39,242,1,77,6,110,112,254,255,40,242,1,40,242,1,77,6,45,113,254,255
+    .byte 41,242,1,41,242,1,77,6,215,91,254,255,42,242,1,42,242,1,77,6,223,91,254,255
+    .byte 43,242,1,43,242,1,77,6,31,158,254,255,44,242,1,44,242,1,77,6,186,107,254,255
+    .byte 45,242,1,45,242,1,77,6,0,92,254,255,46,242,1,46,242,1,77,6,197,97,254,255
+    .byte 47,242,1,47,242,1,77,6,216,112,254,255,48,242,1,48,242,1,77,6,64,155,254,255
+    .byte 49,242,1,49,242,1,77,6,34,112,254,255,50,242,1,50,242,1,77,6,79,135,254,255
+    .byte 51,242,1,51,242,1,77,6,71,136,254,255,52,242,1,52,242,1,77,6,212,97,254,255
+    .byte 53,242,1,53,242,1,77,6,75,124,254,255,54,242,1,54,242,1,77,6,211,116,254,255
+    .byte 55,242,1,55,242,1,77,6,209,116,254,255,56,242,1,56,242,1,77,6,251,130,254,255
+    .byte 57,242,1,57,242,1,77,6,57,96,254,255,58,242,1,58,242,1,77,6,124,99,254,255
+    .byte 59,242,1,59,242,1,77,6,18,159,254,255,60,242,1,63,242,1,88,0,0,0,0,0
+    .byte 64,242,1,64,242,1,77,13,36,10,0,0,65,242,1,65,242,1,77,13,39,10,0,0
+    .byte 66,242,1,66,242,1,77,13,42,10,0,0,67,242,1,67,242,1,77,13,45,10,0,0
+    .byte 68,242,1,68,242,1,77,13,48,10,0,0,69,242,1,69,242,1,77,13,51,10,0,0
+    .byte 70,242,1,70,242,1,77,13,54,10,0,0,71,242,1,71,242,1,77,13,57,10,0,0
+    .byte 72,242,1,72,242,1,77,13,60,10,0,0,73,242,1,79,242,1,88,0,0,0,0,0
+    .byte 80,242,1,80,242,1,77,6,71,109,254,255,81,242,1,81,242,1,77,6,158,97,254,255
+    .byte 82,242,1,95,242,1,88,0,0,0,0,0,96,242,1,101,242,1,86,0,0,0,0,0
+    .byte 102,242,1,255,242,1,88,0,0,0,0,0,0,243,1,215,246,1,86,0,0,0,0,0
+    .byte 216,246,1,219,246,1,88,0,0,0,0,0,220,246,1,236,246,1,86,0,0,0,0,0
+    .byte 237,246,1,239,246,1,88,0,0,0,0,0,240,246,1,252,246,1,86,0,0,0,0,0
+    .byte 253,246,1,255,246,1,88,0,0,0,0,0,0,247,1,118,247,1,86,0,0,0,0,0
+    .byte 119,247,1,122,247,1,88,0,0,0,0,0,123,247,1,217,247,1,86,0,0,0,0,0
+    .byte 218,247,1,223,247,1,88,0,0,0,0,0,224,247,1,235,247,1,86,0,0,0,0,0
+    .byte 236,247,1,239,247,1,88,0,0,0,0,0,240,247,1,240,247,1,86,0,0,0,0,0
+    .byte 241,247,1,255,247,1,88,0,0,0,0,0,0,248,1,11,248,1,86,0,0,0,0,0
+    .byte 12,248,1,15,248,1,88,0,0,0,0,0,16,248,1,71,248,1,86,0,0,0,0,0
+    .byte 72,248,1,79,248,1,88,0,0,0,0,0,80,248,1,89,248,1,86,0,0,0,0,0
+    .byte 90,248,1,95,248,1,88,0,0,0,0,0,96,248,1,135,248,1,86,0,0,0,0,0
+    .byte 136,248,1,143,248,1,88,0,0,0,0,0,144,248,1,173,248,1,86,0,0,0,0,0
+    .byte 174,248,1,175,248,1,88,0,0,0,0,0,176,248,1,177,248,1,86,0,0,0,0,0
+    .byte 178,248,1,255,248,1,88,0,0,0,0,0,0,249,1,83,250,1,86,0,0,0,0,0
+    .byte 84,250,1,95,250,1,88,0,0,0,0,0,96,250,1,109,250,1,86,0,0,0,0,0
+    .byte 110,250,1,111,250,1,88,0,0,0,0,0,112,250,1,124,250,1,86,0,0,0,0,0
+    .byte 125,250,1,127,250,1,88,0,0,0,0,0,128,250,1,136,250,1,86,0,0,0,0,0
+    .byte 137,250,1,143,250,1,88,0,0,0,0,0,144,250,1,189,250,1,86,0,0,0,0,0
+    .byte 190,250,1,190,250,1,88,0,0,0,0,0,191,250,1,197,250,1,86,0,0,0,0,0
+    .byte 198,250,1,205,250,1,88,0,0,0,0,0,206,250,1,219,250,1,86,0,0,0,0,0
+    .byte 220,250,1,223,250,1,88,0,0,0,0,0,224,250,1,232,250,1,86,0,0,0,0,0
+    .byte 233,250,1,239,250,1,88,0,0,0,0,0,240,250,1,248,250,1,86,0,0,0,0,0
+    .byte 249,250,1,255,250,1,88,0,0,0,0,0,0,251,1,146,251,1,86,0,0,0,0,0
+    .byte 147,251,1,147,251,1,88,0,0,0,0,0,148,251,1,202,251,1,86,0,0,0,0,0
+    .byte 203,251,1,239,251,1,88,0,0,0,0,0,240,251,1,249,251,1,77,6,64,4,254,255
+    .byte 250,251,1,255,255,1,88,0,0,0,0,0,0,0,2,223,166,2,86,0,0,0,0,0
+    .byte 224,166,2,255,166,2,88,0,0,0,0,0,0,167,2,57,183,2,86,0,0,0,0,0
+    .byte 58,183,2,63,183,2,88,0,0,0,0,0,64,183,2,29,184,2,86,0,0,0,0,0
+    .byte 30,184,2,31,184,2,88,0,0,0,0,0,32,184,2,161,206,2,86,0,0,0,0,0
+    .byte 162,206,2,175,206,2,88,0,0,0,0,0,176,206,2,224,235,2,86,0,0,0,0,0
+    .byte 225,235,2,239,235,2,88,0,0,0,0,0,240,235,2,93,238,2,86,0,0,0,0,0
+    .byte 94,238,2,255,247,2,88,0,0,0,0,0,0,248,2,0,248,2,77,6,61,86,253,255
+    .byte 1,248,2,1,248,2,77,6,55,86,253,255,2,248,2,2,248,2,77,6,63,86,253,255
+    .byte 3,248,2,3,248,2,77,6,31,9,255,255,4,248,2,4,248,2,77,6,92,87,253,255
+    .byte 5,248,2,5,248,2,77,6,169,87,253,255,6,248,2,6,248,2,77,6,181,87,253,255
+    .byte 7,248,2,7,248,2,77,6,251,87,253,255,8,248,2,8,248,2,77,6,114,88,253,255
+    .byte 9,248,2,9,248,2,77,6,144,88,253,255,10,248,2,10,248,2,77,6,221,88,253,255
+    .byte 11,248,2,11,248,2,77,6,196,88,253,255,12,248,2,12,248,2,77,6,146,60,253,255
+    .byte 13,248,2,13,248,2,77,6,45,14,255,255,14,248,2,14,248,2,77,6,63,89,253,255
+    .byte 15,248,2,15,248,2,77,6,69,89,253,255,16,248,2,16,248,2,77,6,84,89,253,255
+    .byte 17,248,2,17,248,2,77,6,102,89,253,255,18,248,2,18,248,2,77,6,10,13,255,255
+    .byte 19,248,2,19,248,2,77,6,166,60,253,255,20,248,2,20,248,2,77,6,83,89,253,255
+    .byte 21,248,2,21,248,2,77,6,120,89,253,255,22,248,2,22,248,2,77,6,53,13,255,255
+    .byte 23,248,2,23,248,2,77,6,128,89,253,255,24,248,2,24,248,2,77,6,140,89,253,255
+    .byte 25,248,2,25,248,2,77,6,179,86,253,255,26,248,2,26,248,2,77,6,146,89,253,255
+    .byte 27,248,2,27,248,2,77,6,154,89,253,255,28,248,2,28,248,2,77,6,195,153,255,255
+    .byte 29,248,2,29,248,2,77,6,216,89,253,255,30,248,2,30,248,2,77,6,229,89,253,255
+    .byte 31,248,2,31,248,2,77,6,192,60,253,255,32,248,2,32,248,2,77,6,27,90,253,255
+    .byte 33,248,2,33,248,2,77,6,37,90,253,255,34,248,2,34,248,2,77,6,80,90,253,255
+    .byte 35,248,2,35,248,2,77,6,84,90,253,255,36,248,2,36,248,2,77,6,241,60,253,255
+    .byte 37,248,2,37,248,2,77,6,162,90,253,255,38,248,2,38,248,2,77,6,163,90,253,255
+    .byte 39,248,2,39,248,2,77,6,189,90,253,255,40,248,2,40,248,2,77,6,210,90,253,255
+    .byte 41,248,2,42,248,2,77,6,220,90,253,255,43,248,2,43,248,2,77,6,236,90,253,255
+    .byte 44,248,2,44,248,2,77,6,29,91,253,255,45,248,2,45,248,2,77,6,36,91,253,255
+    .byte 46,248,2,46,248,2,77,6,44,91,253,255,47,248,2,47,248,2,77,6,68,91,253,255
+    .byte 48,248,2,48,248,2,77,6,77,91,253,255,49,248,2,51,248,2,77,5,63,10,0,0
+    .byte 52,248,2,52,248,2,77,6,248,17,255,255,53,248,2,53,248,2,77,6,59,120,253,255
+    .byte 54,248,2,54,248,2,77,6,148,91,253,255,55,248,2,55,248,2,77,6,168,91,253,255
+    .byte 56,248,2,56,248,2,77,6,43,19,255,255,57,248,2,57,248,2,77,6,178,91,253,255
+    .byte 58,248,2,58,248,2,77,6,183,91,253,255,59,248,2,59,248,2,77,6,203,91,253,255
+    .byte 60,248,2,60,248,2,77,6,98,92,253,255,61,248,2,61,248,2,77,6,251,91,253,255
+    .byte 62,248,2,62,248,2,77,6,10,92,253,255,63,248,2,63,248,2,77,6,41,92,253,255
+    .byte 64,248,2,64,248,2,77,6,98,92,253,255,65,248,2,65,248,2,77,6,181,92,253,255
+    .byte 66,248,2,66,248,2,77,6,206,92,253,255,67,248,2,67,248,2,77,6,16,93,253,255
+    .byte 68,248,2,68,248,2,77,6,31,93,253,255,69,248,2,70,248,2,77,5,64,10,0,0
+    .byte 71,248,2,71,248,2,77,6,82,93,253,255,72,248,2,72,248,2,77,6,99,93,253,255
+    .byte 73,248,2,73,248,2,77,6,106,93,253,255,74,248,2,74,248,2,77,6,120,93,253,255
+    .byte 75,248,2,75,248,2,77,6,203,94,253,255,76,248,2,76,248,2,77,6,186,93,253,255
+    .byte 77,248,2,77,248,2,77,6,202,94,253,255,78,248,2,78,248,2,77,6,3,94,253,255
+    .byte 79,248,2,79,248,2,77,6,37,94,253,255,80,248,2,80,248,2,77,6,183,89,253,255
+    .byte 81,248,2,81,248,2,77,6,157,96,253,255,82,248,2,82,248,2,77,6,124,95,253,255
+    .byte 83,248,2,83,248,2,77,6,161,95,253,255,84,248,2,84,248,2,77,6,185,95,253,255
+    .byte 85,248,2,85,248,2,77,6,54,95,253,255,86,248,2,86,248,2,77,6,220,95,253,255
+    .byte 87,248,2,87,248,2,77,6,218,95,253,255,88,248,2,88,248,2,77,6,84,96,253,255
+    .byte 89,248,2,89,248,2,77,6,139,28,255,255,90,248,2,90,248,2,77,6,152,96,253,255
+    .byte 91,248,2,91,248,2,77,6,156,96,253,255,92,248,2,92,248,2,77,6,170,96,253,255
+    .byte 93,248,2,93,248,2,77,6,189,96,253,255,94,248,2,94,248,2,77,6,196,96,253,255
+    .byte 95,248,2,95,248,2,77,6,3,97,253,255,96,248,2,96,248,2,77,6,72,30,255,255
+    .byte 97,248,2,97,248,2,77,6,137,30,255,255,98,248,2,98,248,2,77,6,138,97,253,255
+    .byte 99,248,2,99,248,2,77,6,184,97,253,255,100,248,2,100,248,2,77,6,195,97,253,255
+    .byte 101,248,2,101,248,2,77,6,115,97,253,255,102,248,2,102,248,2,77,6,0,98,253,255
+    .byte 103,248,2,103,248,2,77,6,135,62,253,255,104,248,2,104,248,2,88,0,0,0,0,0
+    .byte 105,248,2,105,248,2,77,6,159,98,253,255,106,248,2,107,248,2,77,5,65,10,0,0
+    .byte 108,248,2,108,248,2,77,6,92,33,255,255,109,248,2,109,248,2,77,6,86,99,253,255
+    .byte 110,248,2,110,248,2,77,6,106,99,253,255,111,248,2,111,248,2,77,6,120,99,253,255
+    .byte 112,248,2,112,248,2,77,6,131,99,253,255,113,248,2,113,248,2,77,6,167,34,255,255
+    .byte 114,248,2,114,248,2,77,6,141,99,253,255,115,248,2,115,248,2,77,6,147,99,253,255
+    .byte 116,248,2,116,248,2,88,0,0,0,0,0,117,248,2,117,248,2,77,6,173,99,253,255
+    .byte 118,248,2,118,248,2,77,6,11,63,253,255,119,248,2,119,248,2,77,6,233,99,253,255
+    .byte 120,248,2,120,248,2,77,6,246,99,253,255,121,248,2,121,248,2,77,6,71,100,253,255
+    .byte 122,248,2,122,248,2,77,6,19,100,253,255,123,248,2,123,248,2,77,6,105,37,255,255
+    .byte 124,248,2,124,248,2,77,6,199,100,253,255,125,248,2,125,248,2,77,6,105,37,255,255
+    .byte 126,248,2,126,248,2,77,6,240,100,253,255,127,248,2,127,248,2,77,6,236,100,253,255
+    .byte 128,248,2,128,248,2,77,6,252,100,253,255,129,248,2,130,248,2,77,6,96,101,253,255
+    .byte 131,248,2,131,248,2,77,6,172,63,253,255,132,248,2,132,248,2,77,6,121,101,253,255
+    .byte 133,248,2,133,248,2,77,6,163,101,253,255,134,248,2,134,248,2,77,6,183,101,253,255
+    .byte 135,248,2,135,248,2,77,6,226,101,253,255,136,248,2,136,248,2,77,6,218,63,253,255
+    .byte 137,248,2,137,248,2,77,6,250,40,255,255,138,248,2,138,248,2,77,6,242,63,253,255
+    .byte 139,248,2,139,248,2,77,6,37,102,253,255,140,248,2,140,248,2,77,6,39,102,253,255
+    .byte 141,248,2,141,248,2,77,6,41,102,253,255,142,248,2,142,248,2,77,6,60,102,253,255
+    .byte 143,248,2,143,248,2,77,6,3,171,255,255,144,248,2,144,248,2,77,6,110,102,253,255
+    .byte 145,248,2,146,248,2,77,5,66,10,0,0,147,248,2,147,248,2,77,6,110,137,253,255
+    .byte 148,248,2,149,248,2,77,5,67,10,0,0,150,248,2,150,248,2,77,6,49,64,253,255
+    .byte 151,248,2,151,248,2,77,6,33,58,255,255,152,248,2,152,248,2,77,6,66,105,255,255
+    .byte 153,248,2,153,248,2,77,6,201,102,253,255,154,248,2,154,248,2,77,6,209,102,253,255
+    .byte 155,248,2,155,248,2,77,6,72,64,253,255,156,248,2,156,248,2,77,6,254,102,253,255
+    .byte 157,248,2,157,248,2,77,6,48,103,253,255,158,248,2,158,248,2,77,6,57,103,253,255
+    .byte 159,248,2,159,248,2,77,6,90,103,253,255,160,248,2,160,248,2,77,6,225,103,253,255
+    .byte 161,248,2,161,248,2,77,6,153,64,253,255,162,248,2,162,248,2,77,6,122,64,253,255
+    .byte 163,248,2,163,248,2,77,6,241,103,253,255,164,248,2,164,248,2,77,6,48,46,255,255
+    .byte 165,248,2,165,248,2,77,6,34,104,253,255,166,248,2,166,248,2,77,6,162,104,253,255
+    .byte 167,248,2,167,248,2,77,6,165,104,253,255,168,248,2,168,248,2,77,6,166,104,253,255
+    .byte 169,248,2,169,248,2,77,6,163,104,253,255,170,248,2,170,248,2,77,6,208,104,253,255
+    .byte 171,248,2,171,248,2,77,6,227,104,253,255,172,248,2,172,248,2,77,6,6,105,253,255
+    .byte 173,248,2,173,248,2,77,6,247,104,253,255,174,248,2,174,248,2,77,6,1,105,253,255
+    .byte 175,248,2,175,248,2,77,6,47,105,253,255,176,248,2,176,248,2,77,6,66,105,253,255
+    .byte 177,248,2,177,248,2,77,6,69,105,253,255,178,248,2,178,248,2,77,6,94,105,253,255
+    .byte 179,248,2,179,248,2,77,6,104,105,253,255,180,248,2,180,248,2,77,6,169,105,253,255
+    .byte 181,248,2,181,248,2,77,6,252,105,253,255,182,248,2,182,248,2,77,6,30,106,253,255
+    .byte 183,248,2,183,248,2,77,6,153,106,253,255,184,248,2,184,248,2,77,6,84,50,255,255
+    .byte 185,248,2,185,248,2,77,6,132,106,253,255,186,248,2,186,248,2,77,6,66,106,253,255
+    .byte 187,248,2,187,248,2,77,6,173,106,253,255,188,248,2,188,248,2,77,6,199,106,253,255
+    .byte 189,248,2,189,248,2,77,6,39,107,253,255,190,248,2,190,248,2,77,6,51,51,255,255
+    .byte 191,248,2,191,248,2,77,6,99,107,253,255,192,248,2,192,248,2,77,6,5,107,253,255
+    .byte 193,248,2,193,248,2,77,6,232,106,253,255,194,248,2,194,248,2,77,6,108,65,253,255
+    .byte 195,248,2,195,248,2,77,6,166,107,253,255,196,248,2,196,248,2,77,6,186,107,253,255
+    .byte 197,248,2,197,248,2,77,6,216,107,253,255,198,248,2,198,248,2,77,6,177,107,253,255
+    .byte 199,248,2,199,248,2,77,6,165,65,253,255,200,248,2,200,248,2,77,6,135,108,253,255
+    .byte 201,248,2,201,248,2,77,6,163,108,253,255,202,248,2,202,248,2,77,6,64,55,255,255
+    .byte 203,248,2,203,248,2,77,6,24,109,253,255,204,248,2,204,248,2,77,6,44,110,253,255
+    .byte 205,248,2,205,248,2,77,6,124,109,253,255,206,248,2,206,248,2,77,6,75,66,253,255
+    .byte 207,248,2,207,248,2,77,6,194,109,253,255,208,248,2,208,248,2,77,6,56,66,253,255
+    .byte 209,248,2,209,248,2,77,6,19,66,253,255,210,248,2,210,248,2,77,6,192,88,253,255
+    .byte 211,248,2,211,248,2,77,6,194,88,253,255,212,248,2,212,248,2,77,6,44,110,253,255
+    .byte 213,248,2,213,248,2,77,6,199,109,253,255,214,248,2,214,248,2,77,6,215,135,253,255
+    .byte 215,248,2,215,248,2,77,6,2,75,253,255,216,248,2,216,248,2,77,6,63,110,253,255
+    .byte 217,248,2,217,248,2,77,6,66,110,253,255,218,248,2,218,248,2,77,6,71,110,253,255
+    .byte 219,248,2,219,248,2,77,6,131,110,253,255,220,248,2,220,248,2,77,6,119,110,253,255
+    .byte 221,248,2,221,248,2,77,6,230,58,255,255,222,248,2,222,248,2,77,6,107,66,253,255
+    .byte 223,248,2,223,248,2,77,6,27,111,253,255,224,248,2,224,248,2,77,6,165,110,253,255
+    .byte 225,248,2,225,248,2,77,6,113,111,253,255,226,248,2,226,248,2,77,6,163,111,253,255
+    .byte 227,248,2,227,248,2,77,6,138,59,255,255,228,248,2,228,248,2,77,6,170,111,253,255
+    .byte 229,248,2,229,248,2,77,6,58,111,253,255,230,248,2,230,248,2,77,6,46,112,253,255
+    .byte 231,248,2,231,248,2,77,6,182,66,253,255,232,248,2,232,248,2,77,6,90,112,253,255
+    .byte 233,248,2,233,248,2,77,6,186,112,253,255,234,248,2,234,248,2,77,6,0,113,253,255
+    .byte 235,248,2,235,248,2,77,6,189,113,253,255,236,248,2,236,248,2,77,6,183,61,255,255
+    .byte 237,248,2,237,248,2,77,6,238,113,253,255,238,248,2,238,248,2,77,6,42,67,253,255
+    .byte 239,248,2,239,248,2,77,6,50,114,253,255,240,248,2,240,248,2,77,6,183,63,255,255
+    .byte 241,248,2,241,248,2,77,6,99,114,253,255,242,248,2,242,248,2,77,6,92,67,253,255
+    .byte 243,248,2,243,248,2,77,6,127,114,253,255,244,248,2,244,248,2,77,6,171,114,253,255
+    .byte 245,248,2,246,248,2,77,6,197,114,253,255,247,248,2,247,248,2,77,6,150,65,255,255
+    .byte 248,248,2,248,248,2,77,6,19,36,255,255,249,248,2,249,248,2,77,6,1,66,255,255
+    .byte 250,248,2,250,248,2,77,6,84,115,253,255,251,248,2,251,248,2,77,6,193,67,255,255
+    .byte 252,248,2,252,248,2,77,6,195,115,253,255,253,248,2,253,248,2,77,6,208,115,253,255
+    .byte 254,248,2,254,248,2,77,6,105,115,253,255,255,248,2,255,248,2,77,6,23,116,253,255
+    .byte 0,249,2,0,249,2,77,6,62,116,253,255,1,249,2,1,249,2,77,6,118,116,253,255
+    .byte 2,249,2,2,249,2,77,6,63,116,253,255,3,249,2,3,249,2,77,6,102,116,253,255
+    .byte 4,249,2,4,249,2,77,6,116,116,253,255,5,249,2,5,249,2,77,6,128,116,253,255
+    .byte 6,249,2,6,249,2,77,6,24,68,255,255,7,249,2,7,249,2,77,6,45,116,253,255
+    .byte 8,249,2,8,249,2,77,6,39,117,253,255,9,249,2,9,249,2,77,6,101,117,253,255
+    .byte 10,249,2,10,249,2,77,6,41,68,253,255,11,249,2,11,249,2,77,6,192,117,253,255
+    .byte 12,249,2,12,249,2,77,6,187,117,253,255,13,249,2,13,249,2,77,6,196,69,255,255
+    .byte 14,249,2,14,249,2,77,6,235,116,253,255,15,249,2,15,249,2,77,6,95,118,253,255
+    .byte 16,249,2,16,249,2,77,6,78,70,255,255,17,249,2,17,249,2,77,6,125,70,255,255
+    .byte 18,249,2,18,249,2,77,6,180,118,253,255,19,249,2,19,249,2,77,6,38,119,253,255
+    .byte 20,249,2,20,249,2,77,6,10,119,253,255,21,249,2,21,249,2,77,6,6,119,253,255
+    .byte 22,249,2,22,249,2,77,6,128,68,253,255,23,249,2,23,249,2,77,6,51,119,253,255
+    .byte 24,249,2,24,249,2,77,6,101,119,253,255,25,249,2,25,249,2,77,6,94,119,253,255
+    .byte 26,249,2,26,249,2,77,6,147,119,253,255,27,249,2,27,249,2,77,6,10,12,255,255
+    .byte 28,249,2,28,249,2,77,6,41,120,253,255,29,249,2,29,249,2,77,6,70,73,255,255
+    .byte 30,249,2,30,249,2,77,6,126,120,253,255,31,249,2,31,249,2,88,0,0,0,0,0
+    .byte 32,249,2,32,249,2,77,6,8,121,253,255,33,249,2,33,249,2,77,6,20,121,253,255
+    .byte 34,249,2,34,249,2,77,6,46,121,253,255,35,249,2,35,249,2,77,6,229,76,255,255
+    .byte 36,249,2,36,249,2,77,6,92,121,253,255,37,249,2,37,249,2,77,6,112,121,253,255
+    .byte 38,249,2,38,249,2,77,6,15,78,255,255,39,249,2,39,249,2,77,6,237,78,255,255
+    .byte 40,249,2,40,249,2,77,6,82,122,253,255,41,249,2,41,249,2,77,6,98,122,253,255
+    .byte 42,249,2,42,249,2,77,6,130,69,253,255,43,249,2,43,249,2,77,6,122,122,253,255
+    .byte 44,249,2,45,249,2,77,5,68,10,0,0,46,249,2,46,249,2,77,6,25,123,253,255
+    .byte 47,249,2,47,249,2,77,6,45,123,253,255,48,249,2,48,249,2,77,6,65,123,253,255
+    .byte 49,249,2,49,249,2,77,6,84,123,253,255,50,249,2,50,249,2,77,6,152,123,253,255
+    .byte 51,249,2,51,249,2,77,6,232,69,253,255,52,249,2,52,249,2,77,6,240,123,253,255
+    .byte 53,249,2,53,249,2,77,6,1,83,255,255,54,249,2,54,249,2,77,6,8,124,253,255
+    .byte 55,249,2,55,249,2,77,6,91,83,255,255,56,249,2,56,249,2,77,6,56,124,253,255
+    .byte 57,249,2,57,249,2,77,6,102,40,255,255,58,249,2,58,249,2,77,6,214,124,253,255
+    .byte 59,249,2,59,249,2,77,6,102,86,255,255,60,249,2,60,249,2,77,6,124,86,255,255
+    .byte 61,249,2,61,249,2,77,6,7,87,255,255,62,249,2,62,249,2,77,6,190,70,253,255
+    .byte 63,249,2,63,249,2,77,6,201,70,253,255,64,249,2,64,249,2,77,6,180,125,253,255
+    .byte 65,249,2,65,249,2,77,6,178,87,255,255,66,249,2,66,249,2,77,6,176,87,255,255
+    .byte 67,249,2,67,249,2,77,6,214,87,255,255,68,249,2,68,249,2,77,6,239,87,255,255
+    .byte 69,249,2,69,249,2,77,6,217,125,253,255,70,249,2,71,249,2,77,5,69,10,0,0
+    .byte 72,249,2,72,249,2,77,6,2,126,253,255,73,249,2,73,249,2,77,6,240,70,253,255
+    .byte 74,249,2,74,249,2,77,6,65,126,253,255,75,249,2,75,249,2,77,6,251,70,253,255
+    .byte 76,249,2,76,249,2,77,6,74,71,253,255,77,249,2,77,249,2,77,6,208,90,255,255
+    .byte 78,249,2,78,249,2,77,6,0,127,253,255,79,249,2,79,249,2,77,6,61,127,253,255
+    .byte 80,249,2,80,249,2,77,6,124,127,253,255,81,249,2,81,249,2,77,6,146,71,253,255
+    .byte 82,249,2,82,249,2,77,6,212,92,255,255,83,249,2,83,249,2,77,6,3,128,253,255
+    .byte 84,249,2,84,249,2,77,6,70,93,255,255,85,249,2,85,249,2,77,6,112,93,255,255
+    .byte 86,249,2,86,249,2,77,6,57,128,253,255,87,249,2,87,249,2,77,6,148,128,253,255
+    .byte 88,249,2,88,249,2,77,6,215,71,253,255,89,249,2,89,249,2,77,6,231,128,253,255
+    .byte 90,249,2,90,249,2,77,6,240,128,253,255,91,249,2,91,249,2,77,6,244,128,253,255
+    .byte 92,249,2,92,249,2,77,6,32,96,255,255,93,249,2,94,249,2,77,5,70,10,0,0
+    .byte 95,249,2,95,249,2,88,0,0,0,0,0,96,249,2,96,249,2,77,6,162,72,253,255
+    .byte 97,249,2,97,249,2,77,6,74,98,255,255,98,249,2,98,249,2,77,6,100,130,253,255
+    .byte 99,249,2,99,249,2,77,6,102,130,253,255,100,249,2,100,249,2,77,6,195,72,253,255
+    .byte 101,249,2,101,249,2,77,6,27,99,255,255,102,249,2,102,249,2,77,6,108,131,253,255
+    .byte 103,249,2,103,249,2,77,6,57,73,253,255,104,249,2,104,249,2,77,6,128,131,253,255
+    .byte 105,249,2,105,249,2,77,6,122,131,253,255,106,249,2,106,249,2,77,6,150,131,253,255
+    .byte 107,249,2,107,249,2,77,6,27,102,255,255,108,249,2,108,249,2,77,6,247,131,253,255
+    .byte 109,249,2,109,249,2,77,6,148,73,253,255,110,249,2,110,249,2,77,6,89,132,253,255
+    .byte 111,249,2,111,249,2,77,6,147,132,253,255,112,249,2,112,249,2,77,6,213,132,253,255
+    .byte 113,249,2,113,249,2,77,6,195,73,253,255,114,249,2,114,249,2,77,6,182,104,255,255
+    .byte 115,249,2,115,249,2,77,6,212,104,255,255,116,249,2,116,249,2,77,6,229,73,253,255
+    .byte 117,249,2,117,249,2,77,6,100,105,255,255,118,249,2,118,249,2,77,6,4,134,253,255
+    .byte 119,249,2,119,249,2,77,6,199,105,255,255,120,249,2,120,249,2,77,6,29,134,253,255
+    .byte 121,249,2,121,249,2,77,6,129,134,253,255,122,249,2,122,249,2,77,6,139,134,253,255
+    .byte 123,249,2,123,249,2,77,6,95,107,255,255,124,249,2,124,249,2,77,6,167,107,255,255
+    .byte 125,249,2,125,249,2,77,6,227,134,253,255,126,249,2,126,249,2,77,6,42,108,255,255
+    .byte 127,249,2,127,249,2,77,6,241,134,253,255,128,249,2,128,249,2,77,6,223,57,255,255
+    .byte 129,249,2,129,249,2,77,6,84,74,253,255,130,249,2,130,249,2,77,6,48,135,253,255
+    .byte 131,249,2,131,249,2,77,6,128,135,253,255,132,249,2,132,249,2,77,6,135,74,253,255
+    .byte 133,249,2,133,249,2,77,6,185,135,253,255,134,249,2,134,249,2,77,6,47,97,253,255
+    .byte 135,249,2,135,249,2,77,6,32,110,255,255,136,249,2,136,249,2,77,6,45,110,255,255
+    .byte 137,249,2,137,249,2,77,6,10,58,255,255,138,249,2,138,249,2,77,6,18,58,255,255
+    .byte 139,249,2,139,249,2,77,6,118,136,253,255,140,249,2,140,249,2,77,6,120,136,253,255
+    .byte 141,249,2,141,249,2,77,6,17,150,253,255,142,249,2,142,249,2,77,6,221,74,253,255
+    .byte 143,249,2,143,249,2,77,6,2,137,253,255,144,249,2,144,249,2,77,6,251,136,253,255
+    .byte 145,249,2,145,249,2,77,6,12,137,253,255,146,249,2,146,249,2,77,6,33,89,253,255
+    .byte 147,249,2,147,249,2,77,6,30,137,253,255,148,249,2,148,249,2,77,6,31,137,253,255
+    .byte 149,249,2,149,249,2,77,6,40,137,253,255,150,249,2,150,249,2,77,6,80,137,253,255
+    .byte 151,249,2,151,249,2,77,6,165,113,255,255,152,249,2,152,249,2,77,6,77,137,253,255
+    .byte 153,249,2,153,249,2,77,6,132,137,253,255,154,249,2,154,249,2,77,6,201,137,253,255
+    .byte 155,249,2,155,249,2,77,6,18,138,253,255,156,249,2,156,249,2,77,6,135,137,253,255
+    .byte 157,249,2,157,249,2,77,6,32,138,253,255,158,249,2,158,249,2,77,6,73,138,253,255
+    .byte 159,249,2,159,249,2,77,6,184,138,253,255,160,249,2,160,249,2,77,6,179,137,253,255
+    .byte 161,249,2,161,249,2,77,6,41,138,253,255,162,249,2,162,249,2,77,6,42,138,253,255
+    .byte 163,249,2,163,249,2,77,6,57,138,253,255,164,249,2,164,249,2,77,6,146,114,255,255
+    .byte 165,249,2,165,249,2,77,6,198,115,255,255,166,249,2,166,249,2,77,6,47,115,255,255
+    .byte 167,249,2,167,249,2,77,6,132,75,253,255,168,249,2,168,249,2,77,6,73,139,253,255
+    .byte 169,249,2,169,249,2,77,6,74,139,253,255,170,249,2,170,249,2,77,6,108,139,253,255
+    .byte 171,249,2,171,249,2,77,6,31,122,255,255,172,249,2,172,249,2,77,6,184,139,253,255
+    .byte 173,249,2,173,249,2,77,6,127,117,255,255,174,249,2,174,249,2,77,6,175,75,253,255
+    .byte 175,249,2,175,249,2,77,6,178,75,253,255,176,249,2,176,249,2,77,6,1,118,255,255
+    .byte 177,249,2,177,249,2,77,6,33,119,255,255,178,249,2,178,249,2,77,6,185,75,253,255
+    .byte 179,249,2,179,249,2,77,6,157,140,253,255,180,249,2,180,249,2,77,6,168,140,253,255
+    .byte 181,249,2,181,249,2,77,6,178,140,253,255,182,249,2,182,249,2,77,6,179,140,253,255
+    .byte 183,249,2,183,249,2,77,6,242,140,253,255,184,249,2,184,249,2,77,6,208,140,253,255
+    .byte 185,249,2,185,249,2,77,6,85,141,253,255,186,249,2,186,249,2,77,6,40,141,253,255
+    .byte 187,249,2,187,249,2,77,6,190,141,253,255,188,249,2,188,249,2,77,6,108,141,253,255
+    .byte 189,249,2,189,249,2,77,6,174,141,253,255,190,249,2,190,249,2,77,6,200,141,253,255
+    .byte 191,249,2,191,249,2,88,0,0,0,0,0,192,249,2,192,249,2,77,6,33,142,253,255
+    .byte 193,249,2,193,249,2,77,6,64,142,253,255,194,249,2,194,249,2,77,6,55,76,253,255
+    .byte 195,249,2,195,249,2,77,6,157,142,253,255,196,249,2,196,249,2,77,6,159,142,253,255
+    .byte 197,249,2,197,249,2,77,6,162,124,255,255,198,249,2,198,249,2,77,6,17,143,253,255
+    .byte 199,249,2,199,249,2,77,6,23,143,253,255,200,249,2,200,249,2,77,6,109,76,253,255
+    .byte 201,249,2,201,249,2,77,6,49,143,253,255,202,249,2,202,249,2,77,6,241,58,253,255
+    .byte 203,249,2,203,249,2,77,6,227,126,255,255,204,249,2,204,249,2,77,6,154,127,255,255
+    .byte 205,249,2,205,249,2,77,6,241,76,253,255,206,249,2,206,249,2,77,6,249,76,253,255
+    .byte 207,249,2,207,249,2,77,6,209,144,253,255,208,249,2,208,249,2,77,6,29,145,253,255
+    .byte 209,249,2,209,249,2,77,6,185,145,253,255,210,249,2,210,249,2,77,6,131,146,253,255
+    .byte 211,249,2,211,249,2,77,6,213,130,255,255,212,249,2,212,249,2,77,6,215,146,253,255
+    .byte 213,249,2,213,249,2,77,6,236,146,253,255,214,249,2,214,249,2,77,6,69,147,253,255
+    .byte 215,249,2,215,249,2,77,6,160,147,253,255,216,249,2,216,249,2,77,6,87,133,255,255
+    .byte 217,249,2,217,249,2,77,6,43,14,255,255,218,249,2,218,249,2,77,6,241,147,253,255
+    .byte 219,249,2,219,249,2,77,6,225,147,253,255,220,249,2,220,249,2,77,6,20,148,253,255
+    .byte 221,249,2,221,249,2,77,6,1,15,255,255,222,249,2,222,249,2,77,6,246,148,253,255
+    .byte 223,249,2,223,249,2,77,6,89,149,253,255,224,249,2,224,249,2,77,6,242,139,255,255
+    .byte 225,249,2,225,249,2,77,6,12,140,255,255,226,249,2,226,249,2,77,6,178,150,253,255
+    .byte 227,249,2,227,249,2,77,6,14,151,253,255,228,249,2,228,249,2,77,6,45,151,253,255
+    .byte 229,249,2,229,249,2,77,6,73,141,255,255,230,249,2,230,249,2,77,6,53,151,253,255
+    .byte 231,249,2,231,249,2,77,6,81,152,253,255,232,249,2,233,249,2,77,6,239,152,253,255
+    .byte 234,249,2,234,249,2,77,6,146,152,253,255,235,249,2,235,249,2,77,6,14,154,253,255
+    .byte 236,249,2,236,249,2,77,6,41,154,253,255,237,249,2,237,249,2,77,6,13,146,255,255
+    .byte 238,249,2,238,249,2,77,6,157,155,253,255,239,249,2,239,249,2,77,6,166,79,253,255
+    .byte 240,249,2,240,249,2,77,6,199,155,253,255,241,249,2,241,249,2,77,6,134,147,255,255
+    .byte 242,249,2,242,249,2,77,6,244,79,253,255,243,249,2,243,249,2,77,6,208,156,253,255
+    .byte 244,249,2,244,249,2,77,6,190,99,253,255,245,249,2,245,249,2,77,6,46,157,253,255
+    .byte 246,249,2,246,249,2,77,6,79,151,255,255,247,249,2,247,249,2,77,6,35,152,255,255
+    .byte 248,249,2,248,249,2,77,6,118,80,253,255,249,249,2,249,249,2,77,6,125,80,253,255
+    .byte 250,249,2,250,249,2,77,6,230,157,253,255,251,249,2,251,249,2,77,6,15,154,255,255
+    .byte 252,249,2,252,249,2,77,6,182,80,253,255,253,249,2,253,249,2,77,6,153,154,255,255
+    .byte 254,249,2,255,249,2,77,5,71,10,0,0,0,250,2,0,250,2,77,6,41,158,253,255
+    .byte 1,250,2,1,250,2,77,6,181,155,255,255,2,250,2,2,250,2,77,6,224,158,253,255
+    .byte 3,250,2,3,250,2,77,6,48,81,253,255,4,250,2,4,250,2,77,6,37,159,253,255
+    .byte 5,250,2,5,250,2,77,6,162,159,253,255,6,250,2,6,250,2,77,6,188,159,253,255
+    .byte 7,250,2,7,250,2,77,6,247,159,253,255,8,250,2,8,250,2,77,6,198,81,253,255
+    .byte 9,250,2,9,250,2,77,6,39,161,255,255,10,250,2,10,250,2,77,6,8,161,253,255
+    .byte 11,250,2,11,250,2,77,6,53,162,253,255,12,250,2,12,250,2,77,6,241,162,253,255
+    .byte 13,250,2,13,250,2,77,6,193,82,253,255,14,250,2,14,250,2,77,6,223,82,253,255
+    .byte 15,250,2,15,250,2,77,6,88,163,253,255,16,250,2,16,250,2,77,6,190,166,255,255
+    .byte 17,250,2,17,250,2,77,6,231,82,253,255,18,250,2,18,250,2,77,6,243,166,255,255
+    .byte 19,250,2,19,250,2,77,6,251,167,255,255,20,250,2,20,250,2,77,6,125,168,255,255
+    .byte 21,250,2,21,250,2,77,6,166,164,253,255,22,250,2,22,250,2,77,6,64,83,253,255
+    .byte 23,250,2,23,250,2,77,6,226,164,253,255,24,250,2,24,250,2,77,6,230,164,253,255
+    .byte 25,250,2,25,250,2,77,6,236,164,253,255,26,250,2,26,250,2,77,6,245,164,253,255
+    .byte 27,250,2,27,250,2,77,6,251,164,253,255,28,250,2,28,250,2,77,6,31,165,253,255
+    .byte 29,250,2,29,250,2,77,6,227,171,255,255,30,250,2,255,255,2,88,0,0,0,0,0
+    .byte 0,0,3,74,19,3,86,0,0,0,0,0,75,19,3,79,19,3,88,0,0,0,0,0
+    .byte 80,19,3,175,35,3,86,0,0,0,0,0,176,35,3,255,0,14,88,0,0,0,0,0
+    .byte 0,1,14,239,1,14,73,0,0,0,0,0,240,1,14,255,255,16,88,0,0,0,0,0
+yev_w34_map_pool:
+    .byte 32,0,0,8,3,0,32,0,0,4,3,0,32,0,0,1,3,0,32,0,0,39,3,0
+    .byte 49,0,0,68,32,0,52,0,0,49,0,0,68,32,0,50,0,0,51,0,0,68,32,0
+    .byte 52,0,0,115,0,0,115,0,0,105,0,0,7,3,0,105,0,0,106,0,0,108,0,0
+    .byte 183,0,0,188,2,0,110,0,0,100,0,0,126,1,0,108,0,0,106,0,0,110,0,0
+    .byte 106,0,0,100,0,0,122,0,0,32,0,0,6,3,0,32,0,0,7,3,0,32,0,0
+    .byte 10,3,0,32,0,0,40,3,0,32,0,0,3,3,0,32,0,0,11,3,0,8,3,0
+    .byte 1,3,0,32,0,0,185,3,0,32,0,0,8,3,0,1,3,0,101,5,0,130,5,0
+    .byte 39,6,0,116,6,0,72,6,0,116,6,0,199,6,0,116,6,0,74,6,0,116,6,0
+    .byte 21,9,0,60,9,0,22,9,0,60,9,0,23,9,0,60,9,0,28,9,0,60,9,0
+    .byte 33,9,0,60,9,0,34,9,0,60,9,0,43,9,0,60,9,0,47,9,0,60,9,0
+    .byte 161,9,0,188,9,0,162,9,0,188,9,0,175,9,0,188,9,0,50,10,0,60,10,0
+    .byte 56,10,0,60,10,0,22,10,0,60,10,0,23,10,0,60,10,0,28,10,0,60,10,0
+    .byte 43,10,0,60,10,0,33,11,0,60,11,0,34,11,0,60,11,0,77,14,0,50,14,0
+    .byte 205,14,0,178,14,0,171,14,0,153,14,0,171,14,0,161,14,0,66,15,0,183,15,0
+    .byte 76,15,0,183,15,0,81,15,0,183,15,0,86,15,0,183,15,0,91,15,0,183,15,0
+    .byte 64,15,0,181,15,0,113,15,0,114,15,0,113,15,0,116,15,0,178,15,0,128,15,0
+    .byte 178,15,0,113,15,0,128,15,0,179,15,0,128,15,0,179,15,0,113,15,0,128,15,0
+    .byte 113,15,0,128,15,0,146,15,0,183,15,0,156,15,0,183,15,0,161,15,0,183,15,0
+    .byte 166,15,0,183,15,0,171,15,0,183,15,0,144,15,0,181,15,0,66,4,0,97,0,0
+    .byte 190,2,0,0,31,0,185,3,0,1,31,0,185,3,0,2,31,0,185,3,0,3,31,0
+    .byte 185,3,0,4,31,0,185,3,0,5,31,0,185,3,0,6,31,0,185,3,0,7,31,0
+    .byte 185,3,0,32,31,0,185,3,0,33,31,0,185,3,0,34,31,0,185,3,0,35,31,0
+    .byte 185,3,0,36,31,0,185,3,0,37,31,0,185,3,0,38,31,0,185,3,0,39,31,0
+    .byte 185,3,0,96,31,0,185,3,0,97,31,0,185,3,0,98,31,0,185,3,0,99,31,0
+    .byte 185,3,0,100,31,0,185,3,0,101,31,0,185,3,0,102,31,0,185,3,0,103,31,0
+    .byte 185,3,0,112,31,0,185,3,0,177,3,0,185,3,0,172,3,0,185,3,0,182,31,0
+    .byte 185,3,0,32,0,0,19,3,0,32,0,0,66,3,0,32,0,0,8,3,0,66,3,0
+    .byte 116,31,0,185,3,0,183,3,0,185,3,0,174,3,0,185,3,0,198,31,0,185,3,0
+    .byte 32,0,0,19,3,0,0,3,0,32,0,0,19,3,0,1,3,0,32,0,0,19,3,0
+    .byte 66,3,0,32,0,0,20,3,0,0,3,0,32,0,0,20,3,0,1,3,0,32,0,0
+    .byte 20,3,0,66,3,0,32,0,0,8,3,0,0,3,0,124,31,0,185,3,0,201,3,0
+    .byte 185,3,0,206,3,0,185,3,0,246,31,0,185,3,0,32,0,0,20,3,0,32,0,0
+    .byte 32,0,0,51,3,0,50,32,0,50,32,0,50,32,0,50,32,0,50,32,0,53,32,0
+    .byte 53,32,0,53,32,0,53,32,0,53,32,0,33,0,0,33,0,0,32,0,0,5,3,0
+    .byte 63,0,0,63,0,0,63,0,0,33,0,0,33,0,0,63,0,0,50,32,0,50,32,0
+    .byte 50,32,0,50,32,0,114,0,0,115,0,0,97,0,0,47,0,0,99,0,0,97,0,0
+    .byte 47,0,0,115,0,0,176,0,0,99,0,0,99,0,0,47,0,0,111,0,0,99,0,0
+    .byte 47,0,0,117,0,0,176,0,0,102,0,0,104,0,0,105,0,0,108,0,0,110,0,0
+    .byte 111,0,0,114,0,0,115,0,0,109,0,0,116,0,0,101,0,0,108,0,0,116,0,0
+    .byte 109,0,0,101,0,0,102,0,0,97,0,0,120,0,0,179,3,0,100,0,0,49,0,0
+    .byte 68,32,0,55,0,0,49,0,0,68,32,0,57,0,0,49,0,0,68,32,0,49,0,0
+    .byte 48,0,0,49,0,0,68,32,0,51,0,0,50,0,0,68,32,0,51,0,0,49,0,0
+    .byte 68,32,0,53,0,0,50,0,0,68,32,0,53,0,0,51,0,0,68,32,0,53,0,0
+    .byte 52,0,0,68,32,0,53,0,0,49,0,0,68,32,0,54,0,0,53,0,0,68,32,0
+    .byte 54,0,0,49,0,0,68,32,0,56,0,0,51,0,0,68,32,0,56,0,0,53,0,0
+    .byte 68,32,0,56,0,0,55,0,0,68,32,0,56,0,0,49,0,0,68,32,0,105,0,0
+    .byte 105,0,0,105,0,0,105,0,0,105,0,0,105,0,0,118,0,0,118,0,0,105,0,0
+    .byte 118,0,0,105,0,0,105,0,0,118,0,0,105,0,0,105,0,0,105,0,0,105,0,0
+    .byte 120,0,0,120,0,0,105,0,0,120,0,0,105,0,0,105,0,0,48,0,0,68,32,0
+    .byte 51,0,0,43,34,0,43,34,0,43,34,0,43,34,0,43,34,0,46,34,0,46,34,0
+    .byte 46,34,0,46,34,0,46,34,0,49,0,0,48,0,0,49,0,0,49,0,0,49,0,0
+    .byte 50,0,0,49,0,0,51,0,0,49,0,0,52,0,0,49,0,0,53,0,0,49,0,0
+    .byte 54,0,0,49,0,0,55,0,0,49,0,0,56,0,0,49,0,0,57,0,0,50,0,0
+    .byte 48,0,0,40,0,0,49,0,0,41,0,0,40,0,0,50,0,0,41,0,0,40,0,0
+    .byte 51,0,0,41,0,0,40,0,0,52,0,0,41,0,0,40,0,0,53,0,0,41,0,0
+    .byte 40,0,0,54,0,0,41,0,0,40,0,0,55,0,0,41,0,0,40,0,0,56,0,0
+    .byte 41,0,0,40,0,0,57,0,0,41,0,0,40,0,0,49,0,0,48,0,0,41,0,0
+    .byte 40,0,0,49,0,0,49,0,0,41,0,0,40,0,0,49,0,0,50,0,0,41,0,0
+    .byte 40,0,0,49,0,0,51,0,0,41,0,0,40,0,0,49,0,0,52,0,0,41,0,0
+    .byte 40,0,0,49,0,0,53,0,0,41,0,0,40,0,0,49,0,0,54,0,0,41,0,0
+    .byte 40,0,0,49,0,0,55,0,0,41,0,0,40,0,0,49,0,0,56,0,0,41,0,0
+    .byte 40,0,0,49,0,0,57,0,0,41,0,0,40,0,0,50,0,0,48,0,0,41,0,0
+    .byte 40,0,0,97,0,0,41,0,0,40,0,0,98,0,0,41,0,0,40,0,0,99,0,0
+    .byte 41,0,0,40,0,0,100,0,0,41,0,0,40,0,0,101,0,0,41,0,0,40,0,0
+    .byte 102,0,0,41,0,0,40,0,0,103,0,0,41,0,0,40,0,0,104,0,0,41,0,0
+    .byte 40,0,0,105,0,0,41,0,0,40,0,0,106,0,0,41,0,0,40,0,0,107,0,0
+    .byte 41,0,0,40,0,0,108,0,0,41,0,0,40,0,0,109,0,0,41,0,0,40,0,0
+    .byte 110,0,0,41,0,0,40,0,0,111,0,0,41,0,0,40,0,0,112,0,0,41,0,0
+    .byte 40,0,0,113,0,0,41,0,0,40,0,0,114,0,0,41,0,0,40,0,0,115,0,0
+    .byte 41,0,0,40,0,0,116,0,0,41,0,0,40,0,0,117,0,0,41,0,0,40,0,0
+    .byte 118,0,0,41,0,0,40,0,0,119,0,0,41,0,0,40,0,0,120,0,0,41,0,0
+    .byte 40,0,0,121,0,0,41,0,0,40,0,0,122,0,0,41,0,0,43,34,0,43,34,0
+    .byte 43,34,0,43,34,0,58,0,0,58,0,0,61,0,0,61,0,0,61,0,0,61,0,0
+    .byte 61,0,0,61,0,0,221,42,0,56,3,0,32,0,0,153,48,0,32,0,0,154,48,0
+    .byte 136,48,0,138,48,0,179,48,0,200,48,0,40,0,0,0,17,0,41,0,0,40,0,0
+    .byte 2,17,0,41,0,0,40,0,0,3,17,0,41,0,0,40,0,0,5,17,0,41,0,0
+    .byte 40,0,0,6,17,0,41,0,0,40,0,0,7,17,0,41,0,0,40,0,0,9,17,0
+    .byte 41,0,0,40,0,0,11,17,0,41,0,0,40,0,0,12,17,0,41,0,0,40,0,0
+    .byte 14,17,0,41,0,0,40,0,0,15,17,0,41,0,0,40,0,0,16,17,0,41,0,0
+    .byte 40,0,0,17,17,0,41,0,0,40,0,0,18,17,0,41,0,0,40,0,0,0,172,0
+    .byte 41,0,0,40,0,0,152,176,0,41,0,0,40,0,0,228,178,0,41,0,0,40,0,0
+    .byte 124,183,0,41,0,0,40,0,0,200,185,0,41,0,0,40,0,0,20,188,0,41,0,0
+    .byte 40,0,0,172,192,0,41,0,0,40,0,0,68,197,0,41,0,0,40,0,0,144,199,0
+    .byte 41,0,0,40,0,0,40,204,0,41,0,0,40,0,0,116,206,0,41,0,0,40,0,0
+    .byte 192,208,0,41,0,0,40,0,0,12,211,0,41,0,0,40,0,0,88,213,0,41,0,0
+    .byte 40,0,0,252,200,0,41,0,0,40,0,0,36,198,0,4,200,0,41,0,0,40,0,0
+    .byte 36,198,0,196,214,0,41,0,0,40,0,0,0,78,0,41,0,0,40,0,0,140,78,0
+    .byte 41,0,0,40,0,0,9,78,0,41,0,0,40,0,0,219,86,0,41,0,0,40,0,0
+    .byte 148,78,0,41,0,0,40,0,0,109,81,0,41,0,0,40,0,0,3,78,0,41,0,0
+    .byte 40,0,0,107,81,0,41,0,0,40,0,0,93,78,0,41,0,0,40,0,0,65,83,0
+    .byte 41,0,0,40,0,0,8,103,0,41,0,0,40,0,0,107,112,0,41,0,0,40,0,0
+    .byte 52,108,0,41,0,0,40,0,0,40,103,0,41,0,0,40,0,0,209,145,0,41,0,0
+    .byte 40,0,0,31,87,0,41,0,0,40,0,0,229,101,0,41,0,0,40,0,0,42,104,0
+    .byte 41,0,0,40,0,0,9,103,0,41,0,0,40,0,0,62,121,0,41,0,0,40,0,0
+    .byte 13,84,0,41,0,0,40,0,0,121,114,0,41,0,0,40,0,0,161,140,0,41,0,0
+    .byte 40,0,0,93,121,0,41,0,0,40,0,0,180,82,0,41,0,0,40,0,0,227,78,0
+    .byte 41,0,0,40,0,0,124,84,0,41,0,0,40,0,0,102,91,0,41,0,0,40,0,0
+    .byte 227,118,0,41,0,0,40,0,0,1,79,0,41,0,0,40,0,0,199,140,0,41,0,0
+    .byte 40,0,0,84,83,0,41,0,0,40,0,0,109,121,0,41,0,0,40,0,0,17,79,0
+    .byte 41,0,0,40,0,0,234,129,0,41,0,0,40,0,0,243,129,0,41,0,0,112,0,0
+    .byte 116,0,0,101,0,0,50,0,0,49,0,0,50,0,0,50,0,0,50,0,0,51,0,0
+    .byte 50,0,0,52,0,0,50,0,0,53,0,0,50,0,0,54,0,0,50,0,0,55,0,0
+    .byte 50,0,0,56,0,0,50,0,0,57,0,0,51,0,0,48,0,0,51,0,0,49,0,0
+    .byte 51,0,0,50,0,0,51,0,0,51,0,0,51,0,0,52,0,0,51,0,0,53,0,0
+    .byte 56,204,0,224,172,0,252,200,0,88,199,0,51,0,0,54,0,0,51,0,0,55,0,0
+    .byte 51,0,0,56,0,0,51,0,0,57,0,0,52,0,0,48,0,0,52,0,0,49,0,0
+    .byte 52,0,0,50,0,0,52,0,0,51,0,0,52,0,0,52,0,0,52,0,0,53,0,0
+    .byte 52,0,0,54,0,0,52,0,0,55,0,0,52,0,0,56,0,0,52,0,0,57,0,0
+    .byte 53,0,0,48,0,0,49,0,0,8,103,0,50,0,0,8,103,0,51,0,0,8,103,0
+    .byte 52,0,0,8,103,0,53,0,0,8,103,0,54,0,0,8,103,0,55,0,0,8,103,0
+    .byte 56,0,0,8,103,0,57,0,0,8,103,0,49,0,0,48,0,0,8,103,0,49,0,0
+    .byte 49,0,0,8,103,0,49,0,0,50,0,0,8,103,0,104,0,0,103,0,0,101,0,0
+    .byte 114,0,0,103,0,0,101,0,0,118,0,0,108,0,0,116,0,0,100,0,0,228,78,0
+    .byte 140,84,0,162,48,0,209,48,0,252,48,0,200,48,0,162,48,0,235,48,0,213,48,0
+    .byte 161,48,0,162,48,0,243,48,0,218,48,0,162,48,0,162,48,0,252,48,0,235,48,0
+    .byte 164,48,0,203,48,0,243,48,0,176,48,0,164,48,0,243,48,0,193,48,0,166,48,0
+    .byte 169,48,0,243,48,0,168,48,0,185,48,0,175,48,0,252,48,0,201,48,0,168,48,0
+    .byte 252,48,0,171,48,0,252,48,0,170,48,0,243,48,0,185,48,0,170,48,0,252,48,0
+    .byte 224,48,0,171,48,0,164,48,0,234,48,0,171,48,0,233,48,0,195,48,0,200,48,0
+    .byte 171,48,0,237,48,0,234,48,0,252,48,0,172,48,0,237,48,0,243,48,0,172,48,0
+    .byte 243,48,0,222,48,0,174,48,0,172,48,0,174,48,0,203,48,0,252,48,0,173,48,0
+    .byte 229,48,0,234,48,0,252,48,0,174,48,0,235,48,0,192,48,0,252,48,0,173,48,0
+    .byte 237,48,0,173,48,0,237,48,0,176,48,0,233,48,0,224,48,0,173,48,0,237,48,0
+    .byte 225,48,0,252,48,0,200,48,0,235,48,0,173,48,0,237,48,0,239,48,0,195,48,0
+    .byte 200,48,0,176,48,0,233,48,0,224,48,0,176,48,0,233,48,0,224,48,0,200,48,0
+    .byte 243,48,0,175,48,0,235,48,0,188,48,0,164,48,0,237,48,0,175,48,0,237,48,0
+    .byte 252,48,0,205,48,0,177,48,0,252,48,0,185,48,0,179,48,0,235,48,0,202,48,0
+    .byte 179,48,0,252,48,0,221,48,0,181,48,0,164,48,0,175,48,0,235,48,0,181,48,0
+    .byte 243,48,0,193,48,0,252,48,0,224,48,0,183,48,0,234,48,0,243,48,0,176,48,0
+    .byte 187,48,0,243,48,0,193,48,0,187,48,0,243,48,0,200,48,0,192,48,0,252,48,0
+    .byte 185,48,0,199,48,0,183,48,0,201,48,0,235,48,0,200,48,0,243,48,0,202,48,0
+    .byte 206,48,0,206,48,0,195,48,0,200,48,0,207,48,0,164,48,0,196,48,0,209,48,0
+    .byte 252,48,0,187,48,0,243,48,0,200,48,0,209,48,0,252,48,0,196,48,0,208,48,0
+    .byte 252,48,0,236,48,0,235,48,0,212,48,0,162,48,0,185,48,0,200,48,0,235,48,0
+    .byte 212,48,0,175,48,0,235,48,0,212,48,0,179,48,0,211,48,0,235,48,0,213,48,0
+    .byte 161,48,0,233,48,0,195,48,0,201,48,0,213,48,0,163,48,0,252,48,0,200,48,0
+    .byte 214,48,0,195,48,0,183,48,0,167,48,0,235,48,0,213,48,0,233,48,0,243,48,0
+    .byte 216,48,0,175,48,0,191,48,0,252,48,0,235,48,0,218,48,0,189,48,0,218,48,0
+    .byte 203,48,0,210,48,0,216,48,0,235,48,0,196,48,0,218,48,0,243,48,0,185,48,0
+    .byte 218,48,0,252,48,0,184,48,0,217,48,0,252,48,0,191,48,0,221,48,0,164,48,0
+    .byte 243,48,0,200,48,0,220,48,0,235,48,0,200,48,0,219,48,0,243,48,0,221,48,0
+    .byte 243,48,0,201,48,0,219,48,0,252,48,0,235,48,0,219,48,0,252,48,0,243,48,0
+    .byte 222,48,0,164,48,0,175,48,0,237,48,0,222,48,0,164,48,0,235,48,0,222,48,0
+    .byte 195,48,0,207,48,0,222,48,0,235,48,0,175,48,0,222,48,0,243,48,0,183,48,0
+    .byte 231,48,0,243,48,0,223,48,0,175,48,0,237,48,0,243,48,0,223,48,0,234,48,0
+    .byte 223,48,0,234,48,0,208,48,0,252,48,0,235,48,0,225,48,0,172,48,0,225,48,0
+    .byte 172,48,0,200,48,0,243,48,0,225,48,0,252,48,0,200,48,0,235,48,0,228,48,0
+    .byte 252,48,0,201,48,0,228,48,0,252,48,0,235,48,0,230,48,0,162,48,0,243,48,0
+    .byte 234,48,0,195,48,0,200,48,0,235,48,0,234,48,0,233,48,0,235,48,0,212,48,0
+    .byte 252,48,0,235,48,0,252,48,0,214,48,0,235,48,0,236,48,0,224,48,0,236,48,0
+    .byte 243,48,0,200,48,0,178,48,0,243,48,0,239,48,0,195,48,0,200,48,0,48,0,0
+    .byte 185,112,0,49,0,0,185,112,0,50,0,0,185,112,0,51,0,0,185,112,0,52,0,0
+    .byte 185,112,0,53,0,0,185,112,0,54,0,0,185,112,0,55,0,0,185,112,0,56,0,0
+    .byte 185,112,0,57,0,0,185,112,0,49,0,0,48,0,0,185,112,0,49,0,0,49,0,0
+    .byte 185,112,0,49,0,0,50,0,0,185,112,0,49,0,0,51,0,0,185,112,0,49,0,0
+    .byte 52,0,0,185,112,0,49,0,0,53,0,0,185,112,0,49,0,0,54,0,0,185,112,0
+    .byte 49,0,0,55,0,0,185,112,0,49,0,0,56,0,0,185,112,0,49,0,0,57,0,0
+    .byte 185,112,0,50,0,0,48,0,0,185,112,0,50,0,0,49,0,0,185,112,0,50,0,0
+    .byte 50,0,0,185,112,0,50,0,0,51,0,0,185,112,0,50,0,0,52,0,0,185,112,0
+    .byte 104,0,0,112,0,0,97,0,0,100,0,0,97,0,0,97,0,0,117,0,0,98,0,0
+    .byte 97,0,0,114,0,0,111,0,0,118,0,0,112,0,0,99,0,0,100,0,0,109,0,0
+    .byte 100,0,0,109,0,0,50,0,0,100,0,0,109,0,0,51,0,0,105,0,0,117,0,0
+    .byte 115,94,0,16,98,0,45,102,0,140,84,0,39,89,0,99,107,0,14,102,0,187,108,0
+    .byte 42,104,0,15,95,0,26,79,0,62,121,0,112,0,0,97,0,0,110,0,0,97,0,0
+    .byte 188,3,0,97,0,0,109,0,0,97,0,0,107,0,0,97,0,0,107,0,0,98,0,0
+    .byte 109,0,0,98,0,0,103,0,0,98,0,0,99,0,0,97,0,0,108,0,0,107,0,0
+    .byte 99,0,0,97,0,0,108,0,0,112,0,0,102,0,0,110,0,0,102,0,0,188,3,0
+    .byte 102,0,0,188,3,0,103,0,0,109,0,0,103,0,0,107,0,0,103,0,0,104,0,0
+    .byte 122,0,0,107,0,0,104,0,0,122,0,0,109,0,0,104,0,0,122,0,0,103,0,0
+    .byte 104,0,0,122,0,0,116,0,0,104,0,0,122,0,0,188,3,0,108,0,0,109,0,0
+    .byte 108,0,0,100,0,0,108,0,0,107,0,0,108,0,0,102,0,0,109,0,0,110,0,0
+    .byte 109,0,0,188,3,0,109,0,0,109,0,0,109,0,0,99,0,0,109,0,0,107,0,0
+    .byte 109,0,0,109,0,0,109,0,0,50,0,0,99,0,0,109,0,0,50,0,0,109,0,0
+    .byte 50,0,0,107,0,0,109,0,0,50,0,0,109,0,0,109,0,0,51,0,0,99,0,0
+    .byte 109,0,0,51,0,0,109,0,0,51,0,0,107,0,0,109,0,0,51,0,0,109,0,0
+    .byte 21,34,0,115,0,0,109,0,0,21,34,0,115,0,0,50,0,0,107,0,0,112,0,0
+    .byte 97,0,0,109,0,0,112,0,0,97,0,0,103,0,0,112,0,0,97,0,0,114,0,0
+    .byte 97,0,0,100,0,0,114,0,0,97,0,0,100,0,0,21,34,0,115,0,0,114,0,0
+    .byte 97,0,0,100,0,0,21,34,0,115,0,0,50,0,0,112,0,0,115,0,0,110,0,0
+    .byte 115,0,0,188,3,0,115,0,0,109,0,0,115,0,0,112,0,0,118,0,0,110,0,0
+    .byte 118,0,0,188,3,0,118,0,0,109,0,0,118,0,0,107,0,0,118,0,0,112,0,0
+    .byte 119,0,0,110,0,0,119,0,0,188,3,0,119,0,0,109,0,0,119,0,0,107,0,0
+    .byte 119,0,0,107,0,0,201,3,0,109,0,0,201,3,0,98,0,0,113,0,0,99,0,0
+    .byte 99,0,0,99,0,0,100,0,0,99,0,0,21,34,0,107,0,0,103,0,0,100,0,0
+    .byte 98,0,0,103,0,0,121,0,0,104,0,0,97,0,0,104,0,0,112,0,0,105,0,0
+    .byte 110,0,0,107,0,0,107,0,0,107,0,0,116,0,0,108,0,0,109,0,0,108,0,0
+    .byte 110,0,0,108,0,0,111,0,0,103,0,0,108,0,0,120,0,0,109,0,0,105,0,0
+    .byte 108,0,0,109,0,0,111,0,0,108,0,0,112,0,0,104,0,0,112,0,0,112,0,0
+    .byte 109,0,0,112,0,0,114,0,0,115,0,0,114,0,0,115,0,0,118,0,0,119,0,0
+    .byte 98,0,0,118,0,0,21,34,0,109,0,0,97,0,0,21,34,0,109,0,0,49,0,0
+    .byte 229,101,0,50,0,0,229,101,0,51,0,0,229,101,0,52,0,0,229,101,0,53,0,0
+    .byte 229,101,0,54,0,0,229,101,0,55,0,0,229,101,0,56,0,0,229,101,0,57,0,0
+    .byte 229,101,0,49,0,0,48,0,0,229,101,0,49,0,0,49,0,0,229,101,0,49,0,0
+    .byte 50,0,0,229,101,0,49,0,0,51,0,0,229,101,0,49,0,0,52,0,0,229,101,0
+    .byte 49,0,0,53,0,0,229,101,0,49,0,0,54,0,0,229,101,0,49,0,0,55,0,0
+    .byte 229,101,0,49,0,0,56,0,0,229,101,0,49,0,0,57,0,0,229,101,0,50,0,0
+    .byte 48,0,0,229,101,0,50,0,0,49,0,0,229,101,0,50,0,0,50,0,0,229,101,0
+    .byte 50,0,0,51,0,0,229,101,0,50,0,0,52,0,0,229,101,0,50,0,0,53,0,0
+    .byte 229,101,0,50,0,0,54,0,0,229,101,0,50,0,0,55,0,0,229,101,0,50,0,0
+    .byte 56,0,0,229,101,0,50,0,0,57,0,0,229,101,0,51,0,0,48,0,0,229,101,0
+    .byte 51,0,0,49,0,0,229,101,0,103,0,0,97,0,0,108,0,0,156,159,0,121,130,0
+    .byte 102,0,0,102,0,0,102,0,0,105,0,0,102,0,0,108,0,0,102,0,0,102,0,0
+    .byte 105,0,0,102,0,0,102,0,0,108,0,0,115,0,0,116,0,0,116,5,0,118,5,0
+    .byte 116,5,0,101,5,0,116,5,0,107,5,0,126,5,0,118,5,0,116,5,0,109,5,0
+    .byte 217,5,0,180,5,0,242,5,0,183,5,0,233,5,0,193,5,0,233,5,0,194,5,0
+    .byte 233,5,0,188,5,0,193,5,0,233,5,0,188,5,0,194,5,0,208,5,0,183,5,0
+    .byte 208,5,0,184,5,0,208,5,0,188,5,0,209,5,0,188,5,0,210,5,0,188,5,0
+    .byte 211,5,0,188,5,0,212,5,0,188,5,0,213,5,0,188,5,0,214,5,0,188,5,0
+    .byte 216,5,0,188,5,0,217,5,0,188,5,0,218,5,0,188,5,0,219,5,0,188,5,0
+    .byte 220,5,0,188,5,0,222,5,0,188,5,0,224,5,0,188,5,0,225,5,0,188,5,0
+    .byte 227,5,0,188,5,0,228,5,0,188,5,0,230,5,0,188,5,0,231,5,0,188,5,0
+    .byte 232,5,0,188,5,0,233,5,0,188,5,0,234,5,0,188,5,0,213,5,0,185,5,0
+    .byte 209,5,0,191,5,0,219,5,0,191,5,0,228,5,0,191,5,0,208,5,0,220,5,0
+    .byte 113,6,0,123,6,0,126,6,0,128,6,0,122,6,0,127,6,0,121,6,0,164,6,0
+    .byte 166,6,0,132,6,0,131,6,0,134,6,0,135,6,0,141,6,0,140,6,0,142,6,0
+    .byte 136,6,0,152,6,0,145,6,0,169,6,0,175,6,0,179,6,0,177,6,0,186,6,0
+    .byte 187,6,0,192,6,0,193,6,0,190,6,0,210,6,0,211,6,0,173,6,0,199,6,0
+    .byte 198,6,0,200,6,0,203,6,0,197,6,0,201,6,0,208,6,0,73,6,0,38,6,0
+    .byte 39,6,0,38,6,0,213,6,0,38,6,0,72,6,0,38,6,0,199,6,0,38,6,0
+    .byte 198,6,0,38,6,0,200,6,0,38,6,0,208,6,0,38,6,0,73,6,0,204,6,0
+    .byte 38,6,0,44,6,0,38,6,0,45,6,0,38,6,0,69,6,0,38,6,0,74,6,0
+    .byte 40,6,0,44,6,0,40,6,0,45,6,0,40,6,0,46,6,0,40,6,0,69,6,0
+    .byte 40,6,0,73,6,0,40,6,0,74,6,0,42,6,0,44,6,0,42,6,0,45,6,0
+    .byte 42,6,0,46,6,0,42,6,0,69,6,0,42,6,0,73,6,0,42,6,0,74,6,0
+    .byte 43,6,0,44,6,0,43,6,0,69,6,0,43,6,0,73,6,0,43,6,0,74,6,0
+    .byte 44,6,0,45,6,0,44,6,0,69,6,0,45,6,0,44,6,0,45,6,0,69,6,0
+    .byte 46,6,0,44,6,0,46,6,0,45,6,0,46,6,0,69,6,0,51,6,0,44,6,0
+    .byte 51,6,0,45,6,0,51,6,0,46,6,0,51,6,0,69,6,0,53,6,0,45,6,0
+    .byte 53,6,0,69,6,0,54,6,0,44,6,0,54,6,0,45,6,0,54,6,0,46,6,0
+    .byte 54,6,0,69,6,0,55,6,0,45,6,0,55,6,0,69,6,0,56,6,0,69,6,0
+    .byte 57,6,0,44,6,0,57,6,0,69,6,0,58,6,0,44,6,0,58,6,0,69,6,0
+    .byte 65,6,0,44,6,0,65,6,0,45,6,0,65,6,0,46,6,0,65,6,0,69,6,0
+    .byte 65,6,0,73,6,0,65,6,0,74,6,0,66,6,0,45,6,0,66,6,0,69,6,0
+    .byte 66,6,0,73,6,0,66,6,0,74,6,0,67,6,0,39,6,0,67,6,0,44,6,0
+    .byte 67,6,0,45,6,0,67,6,0,46,6,0,67,6,0,68,6,0,67,6,0,69,6,0
+    .byte 67,6,0,73,6,0,67,6,0,74,6,0,68,6,0,44,6,0,68,6,0,45,6,0
+    .byte 68,6,0,46,6,0,68,6,0,69,6,0,68,6,0,73,6,0,68,6,0,74,6,0
+    .byte 69,6,0,44,6,0,69,6,0,45,6,0,69,6,0,46,6,0,69,6,0,69,6,0
+    .byte 69,6,0,73,6,0,69,6,0,74,6,0,70,6,0,44,6,0,70,6,0,45,6,0
+    .byte 70,6,0,46,6,0,70,6,0,69,6,0,70,6,0,73,6,0,70,6,0,74,6,0
+    .byte 71,6,0,44,6,0,71,6,0,69,6,0,71,6,0,73,6,0,71,6,0,74,6,0
+    .byte 74,6,0,44,6,0,74,6,0,45,6,0,74,6,0,46,6,0,74,6,0,69,6,0
+    .byte 74,6,0,73,6,0,74,6,0,74,6,0,48,6,0,112,6,0,49,6,0,112,6,0
+    .byte 73,6,0,112,6,0,32,0,0,76,6,0,81,6,0,32,0,0,77,6,0,81,6,0
+    .byte 32,0,0,78,6,0,81,6,0,32,0,0,79,6,0,81,6,0,32,0,0,80,6,0
+    .byte 81,6,0,32,0,0,81,6,0,112,6,0,38,6,0,49,6,0,38,6,0,50,6,0
+    .byte 38,6,0,70,6,0,40,6,0,49,6,0,40,6,0,50,6,0,40,6,0,70,6,0
+    .byte 42,6,0,49,6,0,42,6,0,50,6,0,42,6,0,70,6,0,43,6,0,49,6,0
+    .byte 43,6,0,50,6,0,43,6,0,70,6,0,69,6,0,39,6,0,70,6,0,49,6,0
+    .byte 70,6,0,50,6,0,70,6,0,70,6,0,74,6,0,49,6,0,74,6,0,50,6,0
+    .byte 74,6,0,70,6,0,38,6,0,46,6,0,38,6,0,71,6,0,40,6,0,71,6,0
+    .byte 42,6,0,71,6,0,53,6,0,46,6,0,68,6,0,71,6,0,70,6,0,71,6,0
+    .byte 71,6,0,112,6,0,74,6,0,71,6,0,43,6,0,71,6,0,51,6,0,71,6,0
+    .byte 52,6,0,69,6,0,52,6,0,71,6,0,64,6,0,78,6,0,81,6,0,64,6,0
+    .byte 79,6,0,81,6,0,64,6,0,80,6,0,81,6,0,55,6,0,73,6,0,55,6,0
+    .byte 74,6,0,57,6,0,73,6,0,57,6,0,74,6,0,58,6,0,73,6,0,58,6,0
+    .byte 74,6,0,51,6,0,73,6,0,51,6,0,74,6,0,52,6,0,73,6,0,52,6,0
+    .byte 74,6,0,45,6,0,73,6,0,45,6,0,74,6,0,44,6,0,73,6,0,44,6,0
+    .byte 74,6,0,46,6,0,73,6,0,46,6,0,74,6,0,53,6,0,73,6,0,53,6,0
+    .byte 74,6,0,54,6,0,73,6,0,54,6,0,74,6,0,52,6,0,44,6,0,52,6,0
+    .byte 45,6,0,52,6,0,46,6,0,52,6,0,49,6,0,51,6,0,49,6,0,53,6,0
+    .byte 49,6,0,54,6,0,49,6,0,39,6,0,75,6,0,42,6,0,44,6,0,69,6,0
+    .byte 42,6,0,45,6,0,44,6,0,42,6,0,45,6,0,69,6,0,42,6,0,46,6,0
+    .byte 69,6,0,42,6,0,69,6,0,44,6,0,42,6,0,69,6,0,45,6,0,42,6,0
+    .byte 69,6,0,46,6,0,44,6,0,69,6,0,45,6,0,45,6,0,69,6,0,74,6,0
+    .byte 45,6,0,69,6,0,73,6,0,51,6,0,45,6,0,44,6,0,51,6,0,44,6,0
+    .byte 45,6,0,51,6,0,44,6,0,73,6,0,51,6,0,69,6,0,45,6,0,51,6,0
+    .byte 69,6,0,44,6,0,51,6,0,69,6,0,69,6,0,53,6,0,45,6,0,45,6,0
+    .byte 53,6,0,69,6,0,69,6,0,52,6,0,45,6,0,69,6,0,52,6,0,44,6,0
+    .byte 74,6,0,52,6,0,69,6,0,46,6,0,52,6,0,69,6,0,69,6,0,54,6,0
+    .byte 45,6,0,73,6,0,54,6,0,46,6,0,69,6,0,55,6,0,69,6,0,45,6,0
+    .byte 55,6,0,69,6,0,69,6,0,55,6,0,69,6,0,74,6,0,57,6,0,44,6,0
+    .byte 69,6,0,57,6,0,69,6,0,69,6,0,57,6,0,69,6,0,73,6,0,58,6,0
+    .byte 69,6,0,69,6,0,58,6,0,69,6,0,74,6,0,58,6,0,69,6,0,73,6,0
+    .byte 65,6,0,46,6,0,69,6,0,66,6,0,69,6,0,45,6,0,66,6,0,69,6,0
+    .byte 69,6,0,68,6,0,45,6,0,69,6,0,68,6,0,45,6,0,74,6,0,68,6,0
+    .byte 45,6,0,73,6,0,68,6,0,44,6,0,44,6,0,68,6,0,46,6,0,69,6,0
+    .byte 68,6,0,69,6,0,45,6,0,69,6,0,45,6,0,44,6,0,69,6,0,45,6,0
+    .byte 69,6,0,69,6,0,45,6,0,74,6,0,69,6,0,44,6,0,45,6,0,69,6,0
+    .byte 44,6,0,69,6,0,69,6,0,46,6,0,44,6,0,69,6,0,46,6,0,69,6,0
+    .byte 69,6,0,44,6,0,46,6,0,71,6,0,69,6,0,44,6,0,71,6,0,69,6,0
+    .byte 69,6,0,70,6,0,45,6,0,69,6,0,70,6,0,45,6,0,73,6,0,70,6,0
+    .byte 44,6,0,69,6,0,70,6,0,44,6,0,73,6,0,70,6,0,69,6,0,74,6,0
+    .byte 70,6,0,69,6,0,73,6,0,74,6,0,69,6,0,69,6,0,40,6,0,46,6,0
+    .byte 74,6,0,42,6,0,44,6,0,74,6,0,42,6,0,44,6,0,73,6,0,42,6,0
+    .byte 46,6,0,74,6,0,42,6,0,46,6,0,73,6,0,42,6,0,69,6,0,74,6,0
+    .byte 42,6,0,69,6,0,73,6,0,44,6,0,69,6,0,74,6,0,44,6,0,45,6,0
+    .byte 73,6,0,44,6,0,69,6,0,73,6,0,51,6,0,46,6,0,73,6,0,53,6,0
+    .byte 45,6,0,74,6,0,52,6,0,45,6,0,74,6,0,54,6,0,45,6,0,74,6,0
+    .byte 68,6,0,44,6,0,74,6,0,68,6,0,69,6,0,74,6,0,74,6,0,45,6,0
+    .byte 74,6,0,74,6,0,44,6,0,74,6,0,74,6,0,69,6,0,74,6,0,69,6,0
+    .byte 69,6,0,74,6,0,66,6,0,69,6,0,74,6,0,70,6,0,45,6,0,74,6,0
+    .byte 57,6,0,69,6,0,74,6,0,67,6,0,69,6,0,74,6,0,70,6,0,44,6,0
+    .byte 45,6,0,69,6,0,46,6,0,74,6,0,68,6,0,44,6,0,69,6,0,67,6,0
+    .byte 69,6,0,69,6,0,44,6,0,45,6,0,74,6,0,45,6,0,44,6,0,74,6,0
+    .byte 69,6,0,44,6,0,74,6,0,65,6,0,69,6,0,74,6,0,40,6,0,45,6,0
+    .byte 74,6,0,51,6,0,46,6,0,74,6,0,70,6,0,44,6,0,74,6,0,53,6,0
+    .byte 68,6,0,210,6,0,66,6,0,68,6,0,210,6,0,39,6,0,68,6,0,68,6,0
+    .byte 71,6,0,39,6,0,67,6,0,40,6,0,49,6,0,69,6,0,45,6,0,69,6,0
+    .byte 47,6,0,53,6,0,68,6,0,57,6,0,69,6,0,49,6,0,51,6,0,72,6,0
+    .byte 68,6,0,57,6,0,68,6,0,74,6,0,71,6,0,72,6,0,51,6,0,68,6,0
+    .byte 69,6,0,53,6,0,68,6,0,73,6,0,53,6,0,68,6,0,73,6,0,32,0,0
+    .byte 39,6,0,68,6,0,68,6,0,71,6,0,32,0,0,57,6,0,68,6,0,74,6,0
+    .byte 71,6,0,32,0,0,72,6,0,51,6,0,68,6,0,69,6,0,44,6,0,68,6,0
+    .byte 32,0,0,44,6,0,68,6,0,39,6,0,68,6,0,71,6,0,49,6,0,204,6,0
+    .byte 39,6,0,68,6,0,95,0,0,32,0,0,75,6,0,64,6,0,75,6,0,32,0,0
+    .byte 76,6,0,32,0,0,77,6,0,32,0,0,78,6,0,64,6,0,78,6,0,32,0,0
+    .byte 79,6,0,64,6,0,79,6,0,32,0,0,80,6,0,64,6,0,80,6,0,32,0,0
+    .byte 81,6,0,64,6,0,81,6,0,32,0,0,82,6,0,64,6,0,82,6,0,34,6,0
+    .byte 35,6,0,36,6,0,37,6,0,38,6,0,39,6,0,40,6,0,41,6,0,42,6,0
+    .byte 43,6,0,44,6,0,45,6,0,46,6,0,47,6,0,48,6,0,49,6,0,50,6,0
+    .byte 51,6,0,52,6,0,53,6,0,54,6,0,55,6,0,56,6,0,57,6,0,58,6,0
+    .byte 65,6,0,66,6,0,67,6,0,68,6,0,69,6,0,70,6,0,71,6,0,72,6,0
+    .byte 74,6,0,68,6,0,34,6,0,68,6,0,35,6,0,68,6,0,37,6,0,68,6,0
+    .byte 39,6,0,87,209,1,101,209,1,88,209,1,101,209,1,88,209,1,101,209,1,110,209,1
+    .byte 88,209,1,101,209,1,111,209,1,88,209,1,101,209,1,112,209,1,88,209,1,101,209,1
+    .byte 113,209,1,88,209,1,101,209,1,114,209,1,185,209,1,101,209,1,186,209,1,101,209,1
+    .byte 185,209,1,101,209,1,110,209,1,186,209,1,101,209,1,110,209,1,185,209,1,101,209,1
+    .byte 111,209,1,186,209,1,101,209,1,111,209,1,195,3,0,221,3,0,48,0,0,44,0,0
+    .byte 49,0,0,44,0,0,50,0,0,44,0,0,51,0,0,44,0,0,52,0,0,44,0,0
+    .byte 53,0,0,44,0,0,54,0,0,44,0,0,55,0,0,44,0,0,56,0,0,44,0,0
+    .byte 57,0,0,44,0,0,20,48,0,115,0,0,21,48,0,119,0,0,122,0,0,104,0,0
+    .byte 118,0,0,115,0,0,100,0,0,112,0,0,112,0,0,118,0,0,119,0,0,99,0,0
+    .byte 109,0,0,99,0,0,109,0,0,100,0,0,109,0,0,114,0,0,100,0,0,106,0,0
+    .byte 123,48,0,75,48,0,179,48,0,179,48,0,20,48,0,44,103,0,21,48,0,20,48,0
+    .byte 9,78,0,21,48,0,20,48,0,140,78,0,21,48,0,20,48,0,137,91,0,21,48,0
+    .byte 20,48,0,185,112,0,21,48,0,20,48,0,83,98,0,21,48,0,20,48,0,215,118,0
+    .byte 21,48,0,20,48,0,221,82,0,21,48,0,20,48,0,87,101,0,21,48,0,127,83,0
+    .byte 132,85,0,62,91,0,49,35,2,34,95,0,184,62,0,31,119,0,167,90,2,11,152,0
+.Lw34_map_n: .byte 156,23,0,0,0,0,0,0
+# pvalid ranges=1202
+yev_w34_pvalid_table:
+    .byte 45,0,0,45,0,0,48,0,0,57,0,0,97,0,0,122,0,0,223,0,0,246,0,0
+    .byte 248,0,0,255,0,0,1,1,0,1,1,0,3,1,0,3,1,0,5,1,0,5,1,0
+    .byte 7,1,0,7,1,0,9,1,0,9,1,0,11,1,0,11,1,0,13,1,0,13,1,0
+    .byte 15,1,0,15,1,0,17,1,0,17,1,0,19,1,0,19,1,0,21,1,0,21,1,0
+    .byte 23,1,0,23,1,0,25,1,0,25,1,0,27,1,0,27,1,0,29,1,0,29,1,0
+    .byte 31,1,0,31,1,0,33,1,0,33,1,0,35,1,0,35,1,0,37,1,0,37,1,0
+    .byte 39,1,0,39,1,0,41,1,0,41,1,0,43,1,0,43,1,0,45,1,0,45,1,0
+    .byte 47,1,0,47,1,0,49,1,0,49,1,0,53,1,0,53,1,0,55,1,0,56,1,0
+    .byte 58,1,0,58,1,0,60,1,0,60,1,0,62,1,0,62,1,0,66,1,0,66,1,0
+    .byte 68,1,0,68,1,0,70,1,0,70,1,0,72,1,0,72,1,0,75,1,0,75,1,0
+    .byte 77,1,0,77,1,0,79,1,0,79,1,0,81,1,0,81,1,0,83,1,0,83,1,0
+    .byte 85,1,0,85,1,0,87,1,0,87,1,0,89,1,0,89,1,0,91,1,0,91,1,0
+    .byte 93,1,0,93,1,0,95,1,0,95,1,0,97,1,0,97,1,0,99,1,0,99,1,0
+    .byte 101,1,0,101,1,0,103,1,0,103,1,0,105,1,0,105,1,0,107,1,0,107,1,0
+    .byte 109,1,0,109,1,0,111,1,0,111,1,0,113,1,0,113,1,0,115,1,0,115,1,0
+    .byte 117,1,0,117,1,0,119,1,0,119,1,0,122,1,0,122,1,0,124,1,0,124,1,0
+    .byte 126,1,0,126,1,0,128,1,0,128,1,0,131,1,0,131,1,0,133,1,0,133,1,0
+    .byte 136,1,0,136,1,0,140,1,0,141,1,0,146,1,0,146,1,0,149,1,0,149,1,0
+    .byte 153,1,0,155,1,0,158,1,0,158,1,0,161,1,0,161,1,0,163,1,0,163,1,0
+    .byte 165,1,0,165,1,0,168,1,0,168,1,0,170,1,0,171,1,0,173,1,0,173,1,0
+    .byte 176,1,0,176,1,0,180,1,0,180,1,0,182,1,0,182,1,0,185,1,0,187,1,0
+    .byte 189,1,0,195,1,0,206,1,0,206,1,0,208,1,0,208,1,0,210,1,0,210,1,0
+    .byte 212,1,0,212,1,0,214,1,0,214,1,0,216,1,0,216,1,0,218,1,0,218,1,0
+    .byte 220,1,0,221,1,0,223,1,0,223,1,0,225,1,0,225,1,0,227,1,0,227,1,0
+    .byte 229,1,0,229,1,0,231,1,0,231,1,0,233,1,0,233,1,0,235,1,0,235,1,0
+    .byte 237,1,0,237,1,0,239,1,0,240,1,0,245,1,0,245,1,0,249,1,0,249,1,0
+    .byte 251,1,0,251,1,0,253,1,0,253,1,0,255,1,0,255,1,0,1,2,0,1,2,0
+    .byte 3,2,0,3,2,0,5,2,0,5,2,0,7,2,0,7,2,0,9,2,0,9,2,0
+    .byte 11,2,0,11,2,0,13,2,0,13,2,0,15,2,0,15,2,0,17,2,0,17,2,0
+    .byte 19,2,0,19,2,0,21,2,0,21,2,0,23,2,0,23,2,0,25,2,0,25,2,0
+    .byte 27,2,0,27,2,0,29,2,0,29,2,0,31,2,0,31,2,0,33,2,0,33,2,0
+    .byte 35,2,0,35,2,0,37,2,0,37,2,0,39,2,0,39,2,0,41,2,0,41,2,0
+    .byte 43,2,0,43,2,0,45,2,0,45,2,0,47,2,0,47,2,0,49,2,0,49,2,0
+    .byte 51,2,0,57,2,0,60,2,0,60,2,0,63,2,0,64,2,0,66,2,0,66,2,0
+    .byte 71,2,0,71,2,0,73,2,0,73,2,0,75,2,0,75,2,0,77,2,0,77,2,0
+    .byte 79,2,0,175,2,0,185,2,0,193,2,0,198,2,0,209,2,0,236,2,0,236,2,0
+    .byte 238,2,0,238,2,0,0,3,0,63,3,0,66,3,0,66,3,0,70,3,0,78,3,0
+    .byte 80,3,0,111,3,0,113,3,0,113,3,0,115,3,0,115,3,0,119,3,0,119,3,0
+    .byte 123,3,0,125,3,0,144,3,0,144,3,0,172,3,0,206,3,0,215,3,0,215,3,0
+    .byte 217,3,0,217,3,0,219,3,0,219,3,0,221,3,0,221,3,0,223,3,0,223,3,0
+    .byte 225,3,0,225,3,0,227,3,0,227,3,0,229,3,0,229,3,0,231,3,0,231,3,0
+    .byte 233,3,0,233,3,0,235,3,0,235,3,0,237,3,0,237,3,0,239,3,0,239,3,0
+    .byte 243,3,0,243,3,0,248,3,0,248,3,0,251,3,0,252,3,0,48,4,0,95,4,0
+    .byte 97,4,0,97,4,0,99,4,0,99,4,0,101,4,0,101,4,0,103,4,0,103,4,0
+    .byte 105,4,0,105,4,0,107,4,0,107,4,0,109,4,0,109,4,0,111,4,0,111,4,0
+    .byte 113,4,0,113,4,0,115,4,0,115,4,0,117,4,0,117,4,0,119,4,0,119,4,0
+    .byte 121,4,0,121,4,0,123,4,0,123,4,0,125,4,0,125,4,0,127,4,0,127,4,0
+    .byte 129,4,0,129,4,0,131,4,0,135,4,0,139,4,0,139,4,0,141,4,0,141,4,0
+    .byte 143,4,0,143,4,0,145,4,0,145,4,0,147,4,0,147,4,0,149,4,0,149,4,0
+    .byte 151,4,0,151,4,0,153,4,0,153,4,0,155,4,0,155,4,0,157,4,0,157,4,0
+    .byte 159,4,0,159,4,0,161,4,0,161,4,0,163,4,0,163,4,0,165,4,0,165,4,0
+    .byte 167,4,0,167,4,0,169,4,0,169,4,0,171,4,0,171,4,0,173,4,0,173,4,0
+    .byte 175,4,0,175,4,0,177,4,0,177,4,0,179,4,0,179,4,0,181,4,0,181,4,0
+    .byte 183,4,0,183,4,0,185,4,0,185,4,0,187,4,0,187,4,0,189,4,0,189,4,0
+    .byte 191,4,0,191,4,0,194,4,0,194,4,0,196,4,0,196,4,0,198,4,0,198,4,0
+    .byte 200,4,0,200,4,0,202,4,0,202,4,0,204,4,0,204,4,0,206,4,0,207,4,0
+    .byte 209,4,0,209,4,0,211,4,0,211,4,0,213,4,0,213,4,0,215,4,0,215,4,0
+    .byte 217,4,0,217,4,0,219,4,0,219,4,0,221,4,0,221,4,0,223,4,0,223,4,0
+    .byte 225,4,0,225,4,0,227,4,0,227,4,0,229,4,0,229,4,0,231,4,0,231,4,0
+    .byte 233,4,0,233,4,0,235,4,0,235,4,0,237,4,0,237,4,0,239,4,0,239,4,0
+    .byte 241,4,0,241,4,0,243,4,0,243,4,0,245,4,0,245,4,0,247,4,0,247,4,0
+    .byte 249,4,0,249,4,0,251,4,0,251,4,0,253,4,0,253,4,0,255,4,0,255,4,0
+    .byte 1,5,0,1,5,0,3,5,0,3,5,0,5,5,0,5,5,0,7,5,0,7,5,0
+    .byte 9,5,0,9,5,0,11,5,0,11,5,0,13,5,0,13,5,0,15,5,0,15,5,0
+    .byte 17,5,0,17,5,0,19,5,0,19,5,0,21,5,0,21,5,0,23,5,0,23,5,0
+    .byte 25,5,0,25,5,0,27,5,0,27,5,0,29,5,0,29,5,0,31,5,0,31,5,0
+    .byte 33,5,0,33,5,0,35,5,0,35,5,0,37,5,0,37,5,0,39,5,0,39,5,0
+    .byte 41,5,0,41,5,0,43,5,0,43,5,0,45,5,0,45,5,0,47,5,0,47,5,0
+    .byte 89,5,0,89,5,0,96,5,0,134,5,0,136,5,0,136,5,0,145,5,0,189,5,0
+    .byte 191,5,0,191,5,0,193,5,0,194,5,0,196,5,0,197,5,0,199,5,0,199,5,0
+    .byte 208,5,0,234,5,0,239,5,0,242,5,0,16,6,0,26,6,0,32,6,0,63,6,0
+    .byte 65,6,0,95,6,0,110,6,0,116,6,0,121,6,0,211,6,0,213,6,0,220,6,0
+    .byte 223,6,0,232,6,0,234,6,0,239,6,0,250,6,0,255,6,0,16,7,0,74,7,0
+    .byte 77,7,0,177,7,0,192,7,0,245,7,0,253,7,0,253,7,0,0,8,0,45,8,0
+    .byte 64,8,0,91,8,0,96,8,0,106,8,0,112,8,0,135,8,0,137,8,0,142,8,0
+    .byte 152,8,0,225,8,0,227,8,0,87,9,0,96,9,0,99,9,0,102,9,0,111,9,0
+    .byte 113,9,0,131,9,0,133,9,0,140,9,0,143,9,0,144,9,0,147,9,0,168,9,0
+    .byte 170,9,0,176,9,0,178,9,0,178,9,0,182,9,0,185,9,0,188,9,0,196,9,0
+    .byte 199,9,0,200,9,0,203,9,0,206,9,0,215,9,0,215,9,0,224,9,0,227,9,0
+    .byte 230,9,0,241,9,0,252,9,0,252,9,0,254,9,0,254,9,0,1,10,0,3,10,0
+    .byte 5,10,0,10,10,0,15,10,0,16,10,0,19,10,0,40,10,0,42,10,0,48,10,0
+    .byte 50,10,0,50,10,0,53,10,0,53,10,0,56,10,0,57,10,0,60,10,0,60,10,0
+    .byte 62,10,0,66,10,0,71,10,0,72,10,0,75,10,0,77,10,0,81,10,0,81,10,0
+    .byte 92,10,0,92,10,0,102,10,0,117,10,0,129,10,0,131,10,0,133,10,0,141,10,0
+    .byte 143,10,0,145,10,0,147,10,0,168,10,0,170,10,0,176,10,0,178,10,0,179,10,0
+    .byte 181,10,0,185,10,0,188,10,0,197,10,0,199,10,0,201,10,0,203,10,0,205,10,0
+    .byte 208,10,0,208,10,0,224,10,0,227,10,0,230,10,0,239,10,0,249,10,0,255,10,0
+    .byte 1,11,0,3,11,0,5,11,0,12,11,0,15,11,0,16,11,0,19,11,0,40,11,0
+    .byte 42,11,0,48,11,0,50,11,0,51,11,0,53,11,0,57,11,0,60,11,0,68,11,0
+    .byte 71,11,0,72,11,0,75,11,0,77,11,0,85,11,0,87,11,0,95,11,0,99,11,0
+    .byte 102,11,0,111,11,0,113,11,0,113,11,0,130,11,0,131,11,0,133,11,0,138,11,0
+    .byte 142,11,0,144,11,0,146,11,0,149,11,0,153,11,0,154,11,0,156,11,0,156,11,0
+    .byte 158,11,0,159,11,0,163,11,0,164,11,0,168,11,0,170,11,0,174,11,0,185,11,0
+    .byte 190,11,0,194,11,0,198,11,0,200,11,0,202,11,0,205,11,0,208,11,0,208,11,0
+    .byte 215,11,0,215,11,0,230,11,0,239,11,0,0,12,0,12,12,0,14,12,0,16,12,0
+    .byte 18,12,0,40,12,0,42,12,0,57,12,0,60,12,0,68,12,0,70,12,0,72,12,0
+    .byte 74,12,0,77,12,0,85,12,0,86,12,0,88,12,0,90,12,0,93,12,0,93,12,0
+    .byte 96,12,0,99,12,0,102,12,0,111,12,0,128,12,0,131,12,0,133,12,0,140,12,0
+    .byte 142,12,0,144,12,0,146,12,0,168,12,0,170,12,0,179,12,0,181,12,0,185,12,0
+    .byte 188,12,0,196,12,0,198,12,0,200,12,0,202,12,0,205,12,0,213,12,0,214,12,0
+    .byte 221,12,0,222,12,0,224,12,0,227,12,0,230,12,0,239,12,0,241,12,0,243,12,0
+    .byte 0,13,0,12,13,0,14,13,0,16,13,0,18,13,0,68,13,0,70,13,0,72,13,0
+    .byte 74,13,0,78,13,0,84,13,0,87,13,0,95,13,0,99,13,0,102,13,0,111,13,0
+    .byte 122,13,0,127,13,0,129,13,0,131,13,0,133,13,0,150,13,0,154,13,0,177,13,0
+    .byte 179,13,0,187,13,0,189,13,0,189,13,0,192,13,0,198,13,0,202,13,0,202,13,0
+    .byte 207,13,0,212,13,0,214,13,0,214,13,0,216,13,0,223,13,0,230,13,0,239,13,0
+    .byte 242,13,0,243,13,0,1,14,0,50,14,0,52,14,0,58,14,0,64,14,0,78,14,0
+    .byte 80,14,0,89,14,0,129,14,0,130,14,0,132,14,0,132,14,0,134,14,0,138,14,0
+    .byte 140,14,0,163,14,0,165,14,0,165,14,0,167,14,0,178,14,0,180,14,0,189,14,0
+    .byte 192,14,0,196,14,0,198,14,0,198,14,0,200,14,0,206,14,0,208,14,0,217,14,0
+    .byte 222,14,0,223,14,0,0,15,0,0,15,0,11,15,0,11,15,0,24,15,0,25,15,0
+    .byte 32,15,0,41,15,0,53,15,0,53,15,0,55,15,0,55,15,0,57,15,0,57,15,0
+    .byte 62,15,0,66,15,0,68,15,0,71,15,0,73,15,0,76,15,0,78,15,0,81,15,0
+    .byte 83,15,0,86,15,0,88,15,0,91,15,0,93,15,0,104,15,0,106,15,0,108,15,0
+    .byte 113,15,0,114,15,0,116,15,0,116,15,0,122,15,0,128,15,0,130,15,0,132,15,0
+    .byte 134,15,0,146,15,0,148,15,0,151,15,0,153,15,0,156,15,0,158,15,0,161,15,0
+    .byte 163,15,0,166,15,0,168,15,0,171,15,0,173,15,0,184,15,0,186,15,0,188,15,0
+    .byte 198,15,0,198,15,0,0,16,0,73,16,0,80,16,0,157,16,0,208,16,0,250,16,0
+    .byte 253,16,0,255,16,0,0,18,0,72,18,0,74,18,0,77,18,0,80,18,0,86,18,0
+    .byte 88,18,0,88,18,0,90,18,0,93,18,0,96,18,0,136,18,0,138,18,0,141,18,0
+    .byte 144,18,0,176,18,0,178,18,0,181,18,0,184,18,0,190,18,0,192,18,0,192,18,0
+    .byte 194,18,0,197,18,0,200,18,0,214,18,0,216,18,0,16,19,0,18,19,0,21,19,0
+    .byte 24,19,0,90,19,0,93,19,0,95,19,0,128,19,0,143,19,0,160,19,0,245,19,0
+    .byte 1,20,0,108,22,0,111,22,0,127,22,0,129,22,0,154,22,0,160,22,0,234,22,0
+    .byte 241,22,0,248,22,0,0,23,0,21,23,0,31,23,0,52,23,0,64,23,0,83,23,0
+    .byte 96,23,0,108,23,0,110,23,0,112,23,0,114,23,0,115,23,0,128,23,0,179,23,0
+    .byte 182,23,0,211,23,0,215,23,0,215,23,0,220,23,0,221,23,0,224,23,0,233,23,0
+    .byte 16,24,0,25,24,0,32,24,0,120,24,0,128,24,0,170,24,0,176,24,0,245,24,0
+    .byte 0,25,0,30,25,0,32,25,0,43,25,0,48,25,0,59,25,0,70,25,0,109,25,0
+    .byte 112,25,0,116,25,0,128,25,0,171,25,0,176,25,0,201,25,0,208,25,0,217,25,0
+    .byte 0,26,0,27,26,0,32,26,0,94,26,0,96,26,0,124,26,0,127,26,0,137,26,0
+    .byte 144,26,0,153,26,0,167,26,0,167,26,0,176,26,0,189,26,0,191,26,0,206,26,0
+    .byte 0,27,0,76,27,0,80,27,0,89,27,0,107,27,0,115,27,0,128,27,0,243,27,0
+    .byte 0,28,0,55,28,0,64,28,0,73,28,0,77,28,0,125,28,0,208,28,0,210,28,0
+    .byte 212,28,0,250,28,0,0,29,0,43,29,0,47,29,0,47,29,0,59,29,0,59,29,0
+    .byte 78,29,0,78,29,0,107,29,0,119,29,0,121,29,0,154,29,0,192,29,0,255,29,0
+    .byte 1,30,0,1,30,0,3,30,0,3,30,0,5,30,0,5,30,0,7,30,0,7,30,0
+    .byte 9,30,0,9,30,0,11,30,0,11,30,0,13,30,0,13,30,0,15,30,0,15,30,0
+    .byte 17,30,0,17,30,0,19,30,0,19,30,0,21,30,0,21,30,0,23,30,0,23,30,0
+    .byte 25,30,0,25,30,0,27,30,0,27,30,0,29,30,0,29,30,0,31,30,0,31,30,0
+    .byte 33,30,0,33,30,0,35,30,0,35,30,0,37,30,0,37,30,0,39,30,0,39,30,0
+    .byte 41,30,0,41,30,0,43,30,0,43,30,0,45,30,0,45,30,0,47,30,0,47,30,0
+    .byte 49,30,0,49,30,0,51,30,0,51,30,0,53,30,0,53,30,0,55,30,0,55,30,0
+    .byte 57,30,0,57,30,0,59,30,0,59,30,0,61,30,0,61,30,0,63,30,0,63,30,0
+    .byte 65,30,0,65,30,0,67,30,0,67,30,0,69,30,0,69,30,0,71,30,0,71,30,0
+    .byte 73,30,0,73,30,0,75,30,0,75,30,0,77,30,0,77,30,0,79,30,0,79,30,0
+    .byte 81,30,0,81,30,0,83,30,0,83,30,0,85,30,0,85,30,0,87,30,0,87,30,0
+    .byte 89,30,0,89,30,0,91,30,0,91,30,0,93,30,0,93,30,0,95,30,0,95,30,0
+    .byte 97,30,0,97,30,0,99,30,0,99,30,0,101,30,0,101,30,0,103,30,0,103,30,0
+    .byte 105,30,0,105,30,0,107,30,0,107,30,0,109,30,0,109,30,0,111,30,0,111,30,0
+    .byte 113,30,0,113,30,0,115,30,0,115,30,0,117,30,0,117,30,0,119,30,0,119,30,0
+    .byte 121,30,0,121,30,0,123,30,0,123,30,0,125,30,0,125,30,0,127,30,0,127,30,0
+    .byte 129,30,0,129,30,0,131,30,0,131,30,0,133,30,0,133,30,0,135,30,0,135,30,0
+    .byte 137,30,0,137,30,0,139,30,0,139,30,0,141,30,0,141,30,0,143,30,0,143,30,0
+    .byte 145,30,0,145,30,0,147,30,0,147,30,0,149,30,0,153,30,0,156,30,0,157,30,0
+    .byte 159,30,0,159,30,0,161,30,0,161,30,0,163,30,0,163,30,0,165,30,0,165,30,0
+    .byte 167,30,0,167,30,0,169,30,0,169,30,0,171,30,0,171,30,0,173,30,0,173,30,0
+    .byte 175,30,0,175,30,0,177,30,0,177,30,0,179,30,0,179,30,0,181,30,0,181,30,0
+    .byte 183,30,0,183,30,0,185,30,0,185,30,0,187,30,0,187,30,0,189,30,0,189,30,0
+    .byte 191,30,0,191,30,0,193,30,0,193,30,0,195,30,0,195,30,0,197,30,0,197,30,0
+    .byte 199,30,0,199,30,0,201,30,0,201,30,0,203,30,0,203,30,0,205,30,0,205,30,0
+    .byte 207,30,0,207,30,0,209,30,0,209,30,0,211,30,0,211,30,0,213,30,0,213,30,0
+    .byte 215,30,0,215,30,0,217,30,0,217,30,0,219,30,0,219,30,0,221,30,0,221,30,0
+    .byte 223,30,0,223,30,0,225,30,0,225,30,0,227,30,0,227,30,0,229,30,0,229,30,0
+    .byte 231,30,0,231,30,0,233,30,0,233,30,0,235,30,0,235,30,0,237,30,0,237,30,0
+    .byte 239,30,0,239,30,0,241,30,0,241,30,0,243,30,0,243,30,0,245,30,0,245,30,0
+    .byte 247,30,0,247,30,0,249,30,0,249,30,0,251,30,0,251,30,0,253,30,0,253,30,0
+    .byte 255,30,0,7,31,0,16,31,0,21,31,0,32,31,0,39,31,0,48,31,0,55,31,0
+    .byte 64,31,0,69,31,0,80,31,0,87,31,0,96,31,0,103,31,0,112,31,0,112,31,0
+    .byte 114,31,0,114,31,0,116,31,0,116,31,0,118,31,0,118,31,0,120,31,0,120,31,0
+    .byte 122,31,0,122,31,0,124,31,0,124,31,0,176,31,0,177,31,0,182,31,0,182,31,0
+    .byte 198,31,0,198,31,0,208,31,0,210,31,0,214,31,0,215,31,0,224,31,0,226,31,0
+    .byte 228,31,0,231,31,0,246,31,0,246,31,0,78,33,0,78,33,0,132,33,0,132,33,0
+    .byte 48,44,0,95,44,0,97,44,0,97,44,0,101,44,0,102,44,0,104,44,0,104,44,0
+    .byte 106,44,0,106,44,0,108,44,0,108,44,0,113,44,0,113,44,0,115,44,0,116,44,0
+    .byte 118,44,0,123,44,0,129,44,0,129,44,0,131,44,0,131,44,0,133,44,0,133,44,0
+    .byte 135,44,0,135,44,0,137,44,0,137,44,0,139,44,0,139,44,0,141,44,0,141,44,0
+    .byte 143,44,0,143,44,0,145,44,0,145,44,0,147,44,0,147,44,0,149,44,0,149,44,0
+    .byte 151,44,0,151,44,0,153,44,0,153,44,0,155,44,0,155,44,0,157,44,0,157,44,0
+    .byte 159,44,0,159,44,0,161,44,0,161,44,0,163,44,0,163,44,0,165,44,0,165,44,0
+    .byte 167,44,0,167,44,0,169,44,0,169,44,0,171,44,0,171,44,0,173,44,0,173,44,0
+    .byte 175,44,0,175,44,0,177,44,0,177,44,0,179,44,0,179,44,0,181,44,0,181,44,0
+    .byte 183,44,0,183,44,0,185,44,0,185,44,0,187,44,0,187,44,0,189,44,0,189,44,0
+    .byte 191,44,0,191,44,0,193,44,0,193,44,0,195,44,0,195,44,0,197,44,0,197,44,0
+    .byte 199,44,0,199,44,0,201,44,0,201,44,0,203,44,0,203,44,0,205,44,0,205,44,0
+    .byte 207,44,0,207,44,0,209,44,0,209,44,0,211,44,0,211,44,0,213,44,0,213,44,0
+    .byte 215,44,0,215,44,0,217,44,0,217,44,0,219,44,0,219,44,0,221,44,0,221,44,0
+    .byte 223,44,0,223,44,0,225,44,0,225,44,0,227,44,0,228,44,0,236,44,0,236,44,0
+    .byte 238,44,0,241,44,0,243,44,0,243,44,0,0,45,0,37,45,0,39,45,0,39,45,0
+    .byte 45,45,0,45,45,0,48,45,0,103,45,0,127,45,0,150,45,0,160,45,0,166,45,0
+    .byte 168,45,0,174,45,0,176,45,0,182,45,0,184,45,0,190,45,0,192,45,0,198,45,0
+    .byte 200,45,0,206,45,0,208,45,0,214,45,0,216,45,0,222,45,0,224,45,0,255,45,0
+    .byte 47,46,0,47,46,0,5,48,0,7,48,0,42,48,0,45,48,0,60,48,0,60,48,0
+    .byte 65,48,0,150,48,0,153,48,0,154,48,0,157,48,0,158,48,0,161,48,0,250,48,0
+    .byte 252,48,0,254,48,0,5,49,0,47,49,0,160,49,0,191,49,0,240,49,0,255,49,0
+    .byte 0,52,0,191,77,0,0,78,0,140,164,0,208,164,0,253,164,0,0,165,0,12,166,0
+    .byte 16,166,0,43,166,0,65,166,0,65,166,0,67,166,0,67,166,0,69,166,0,69,166,0
+    .byte 71,166,0,71,166,0,73,166,0,73,166,0,75,166,0,75,166,0,77,166,0,77,166,0
+    .byte 79,166,0,79,166,0,81,166,0,81,166,0,83,166,0,83,166,0,85,166,0,85,166,0
+    .byte 87,166,0,87,166,0,89,166,0,89,166,0,91,166,0,91,166,0,93,166,0,93,166,0
+    .byte 95,166,0,95,166,0,97,166,0,97,166,0,99,166,0,99,166,0,101,166,0,101,166,0
+    .byte 103,166,0,103,166,0,105,166,0,105,166,0,107,166,0,107,166,0,109,166,0,111,166,0
+    .byte 116,166,0,125,166,0,127,166,0,127,166,0,129,166,0,129,166,0,131,166,0,131,166,0
+    .byte 133,166,0,133,166,0,135,166,0,135,166,0,137,166,0,137,166,0,139,166,0,139,166,0
+    .byte 141,166,0,141,166,0,143,166,0,143,166,0,145,166,0,145,166,0,147,166,0,147,166,0
+    .byte 149,166,0,149,166,0,151,166,0,151,166,0,153,166,0,153,166,0,155,166,0,155,166,0
+    .byte 158,166,0,229,166,0,240,166,0,241,166,0,23,167,0,31,167,0,35,167,0,35,167,0
+    .byte 37,167,0,37,167,0,39,167,0,39,167,0,41,167,0,41,167,0,43,167,0,43,167,0
+    .byte 45,167,0,45,167,0,47,167,0,49,167,0,51,167,0,51,167,0,53,167,0,53,167,0
+    .byte 55,167,0,55,167,0,57,167,0,57,167,0,59,167,0,59,167,0,61,167,0,61,167,0
+    .byte 63,167,0,63,167,0,65,167,0,65,167,0,67,167,0,67,167,0,69,167,0,69,167,0
+    .byte 71,167,0,71,167,0,73,167,0,73,167,0,75,167,0,75,167,0,77,167,0,77,167,0
+    .byte 79,167,0,79,167,0,81,167,0,81,167,0,83,167,0,83,167,0,85,167,0,85,167,0
+    .byte 87,167,0,87,167,0,89,167,0,89,167,0,91,167,0,91,167,0,93,167,0,93,167,0
+    .byte 95,167,0,95,167,0,97,167,0,97,167,0,99,167,0,99,167,0,101,167,0,101,167,0
+    .byte 103,167,0,103,167,0,105,167,0,105,167,0,107,167,0,107,167,0,109,167,0,109,167,0
+    .byte 111,167,0,111,167,0,113,167,0,120,167,0,122,167,0,122,167,0,124,167,0,124,167,0
+    .byte 127,167,0,127,167,0,129,167,0,129,167,0,131,167,0,131,167,0,133,167,0,133,167,0
+    .byte 135,167,0,136,167,0,140,167,0,140,167,0,142,167,0,143,167,0,145,167,0,145,167,0
+    .byte 147,167,0,149,167,0,151,167,0,151,167,0,153,167,0,153,167,0,155,167,0,155,167,0
+    .byte 157,167,0,157,167,0,159,167,0,159,167,0,161,167,0,161,167,0,163,167,0,163,167,0
+    .byte 165,167,0,165,167,0,167,167,0,167,167,0,169,167,0,169,167,0,175,167,0,175,167,0
+    .byte 181,167,0,181,167,0,183,167,0,183,167,0,185,167,0,185,167,0,187,167,0,187,167,0
+    .byte 189,167,0,189,167,0,191,167,0,191,167,0,193,167,0,193,167,0,195,167,0,195,167,0
+    .byte 200,167,0,200,167,0,202,167,0,202,167,0,209,167,0,209,167,0,211,167,0,211,167,0
+    .byte 213,167,0,213,167,0,215,167,0,215,167,0,217,167,0,217,167,0,246,167,0,247,167,0
+    .byte 250,167,0,39,168,0,44,168,0,44,168,0,64,168,0,115,168,0,128,168,0,197,168,0
+    .byte 208,168,0,217,168,0,224,168,0,247,168,0,251,168,0,251,168,0,253,168,0,45,169,0
+    .byte 48,169,0,83,169,0,128,169,0,192,169,0,207,169,0,217,169,0,224,169,0,254,169,0
+    .byte 0,170,0,54,170,0,64,170,0,77,170,0,80,170,0,89,170,0,96,170,0,118,170,0
+    .byte 122,170,0,194,170,0,219,170,0,221,170,0,224,170,0,239,170,0,242,170,0,246,170,0
+    .byte 1,171,0,6,171,0,9,171,0,14,171,0,17,171,0,22,171,0,32,171,0,38,171,0
+    .byte 40,171,0,46,171,0,48,171,0,90,171,0,96,171,0,104,171,0,192,171,0,234,171,0
+    .byte 236,171,0,237,171,0,240,171,0,249,171,0,0,172,0,163,215,0,14,250,0,15,250,0
+    .byte 17,250,0,17,250,0,19,250,0,20,250,0,31,250,0,31,250,0,33,250,0,33,250,0
+    .byte 35,250,0,36,250,0,39,250,0,41,250,0,30,251,0,30,251,0,32,254,0,47,254,0
+    .byte 115,254,0,115,254,0,0,0,1,11,0,1,13,0,1,38,0,1,40,0,1,58,0,1
+    .byte 60,0,1,61,0,1,63,0,1,77,0,1,80,0,1,93,0,1,128,0,1,250,0,1
+    .byte 253,1,1,253,1,1,128,2,1,156,2,1,160,2,1,208,2,1,224,2,1,224,2,1
+    .byte 0,3,1,31,3,1,45,3,1,64,3,1,66,3,1,73,3,1,80,3,1,122,3,1
+    .byte 128,3,1,157,3,1,160,3,1,195,3,1,200,3,1,207,3,1,40,4,1,157,4,1
+    .byte 160,4,1,169,4,1,216,4,1,251,4,1,0,5,1,39,5,1,48,5,1,99,5,1
+    .byte 151,5,1,161,5,1,163,5,1,177,5,1,179,5,1,185,5,1,187,5,1,188,5,1
+    .byte 0,6,1,54,7,1,64,7,1,85,7,1,96,7,1,103,7,1,128,7,1,128,7,1
+    .byte 0,8,1,5,8,1,8,8,1,8,8,1,10,8,1,53,8,1,55,8,1,56,8,1
+    .byte 60,8,1,60,8,1,63,8,1,85,8,1,96,8,1,118,8,1,128,8,1,158,8,1
+    .byte 224,8,1,242,8,1,244,8,1,245,8,1,0,9,1,21,9,1,32,9,1,57,9,1
+    .byte 128,9,1,183,9,1,190,9,1,191,9,1,0,10,1,3,10,1,5,10,1,6,10,1
+    .byte 12,10,1,19,10,1,21,10,1,23,10,1,25,10,1,53,10,1,56,10,1,58,10,1
+    .byte 63,10,1,63,10,1,96,10,1,124,10,1,128,10,1,156,10,1,192,10,1,199,10,1
+    .byte 201,10,1,230,10,1,0,11,1,53,11,1,64,11,1,85,11,1,96,11,1,114,11,1
+    .byte 128,11,1,145,11,1,0,12,1,72,12,1,192,12,1,242,12,1,0,13,1,39,13,1
+    .byte 48,13,1,57,13,1,128,14,1,169,14,1,171,14,1,172,14,1,176,14,1,177,14,1
+    .byte 253,14,1,28,15,1,39,15,1,39,15,1,48,15,1,80,15,1,112,15,1,133,15,1
+    .byte 176,15,1,196,15,1,224,15,1,246,15,1,0,16,1,70,16,1,102,16,1,117,16,1
+    .byte 127,16,1,186,16,1,194,16,1,194,16,1,208,16,1,232,16,1,240,16,1,249,16,1
+    .byte 0,17,1,52,17,1,54,17,1,63,17,1,68,17,1,71,17,1,80,17,1,115,17,1
+    .byte 118,17,1,118,17,1,128,17,1,196,17,1,201,17,1,204,17,1,206,17,1,218,17,1
+    .byte 220,17,1,220,17,1,0,18,1,17,18,1,19,18,1,55,18,1,62,18,1,65,18,1
+    .byte 128,18,1,134,18,1,136,18,1,136,18,1,138,18,1,141,18,1,143,18,1,157,18,1
+    .byte 159,18,1,168,18,1,176,18,1,234,18,1,240,18,1,249,18,1,0,19,1,3,19,1
+    .byte 5,19,1,12,19,1,15,19,1,16,19,1,19,19,1,40,19,1,42,19,1,48,19,1
+    .byte 50,19,1,51,19,1,53,19,1,57,19,1,59,19,1,68,19,1,71,19,1,72,19,1
+    .byte 75,19,1,77,19,1,80,19,1,80,19,1,87,19,1,87,19,1,93,19,1,99,19,1
+    .byte 102,19,1,108,19,1,112,19,1,116,19,1,0,20,1,74,20,1,80,20,1,89,20,1
+    .byte 94,20,1,97,20,1,128,20,1,197,20,1,199,20,1,199,20,1,208,20,1,217,20,1
+    .byte 128,21,1,181,21,1,184,21,1,192,21,1,216,21,1,221,21,1,0,22,1,64,22,1
+    .byte 68,22,1,68,22,1,80,22,1,89,22,1,128,22,1,184,22,1,192,22,1,201,22,1
+    .byte 0,23,1,26,23,1,29,23,1,43,23,1,48,23,1,57,23,1,64,23,1,70,23,1
+    .byte 0,24,1,58,24,1,192,24,1,233,24,1,255,24,1,6,25,1,9,25,1,9,25,1
+    .byte 12,25,1,19,25,1,21,25,1,22,25,1,24,25,1,53,25,1,55,25,1,56,25,1
+    .byte 59,25,1,67,25,1,80,25,1,89,25,1,160,25,1,167,25,1,170,25,1,215,25,1
+    .byte 218,25,1,225,25,1,227,25,1,228,25,1,0,26,1,62,26,1,71,26,1,71,26,1
+    .byte 80,26,1,153,26,1,157,26,1,157,26,1,176,26,1,248,26,1,0,28,1,8,28,1
+    .byte 10,28,1,54,28,1,56,28,1,64,28,1,80,28,1,89,28,1,114,28,1,143,28,1
+    .byte 146,28,1,167,28,1,169,28,1,182,28,1,0,29,1,6,29,1,8,29,1,9,29,1
+    .byte 11,29,1,54,29,1,58,29,1,58,29,1,60,29,1,61,29,1,63,29,1,71,29,1
+    .byte 80,29,1,89,29,1,96,29,1,101,29,1,103,29,1,104,29,1,106,29,1,142,29,1
+    .byte 144,29,1,145,29,1,147,29,1,152,29,1,160,29,1,169,29,1,224,30,1,246,30,1
+    .byte 0,31,1,16,31,1,18,31,1,58,31,1,62,31,1,66,31,1,80,31,1,89,31,1
+    .byte 176,31,1,176,31,1,0,32,1,153,35,1,128,36,1,67,37,1,144,47,1,240,47,1
+    .byte 0,48,1,47,52,1,64,52,1,85,52,1,0,68,1,70,70,1,0,104,1,56,106,1
+    .byte 64,106,1,94,106,1,96,106,1,105,106,1,112,106,1,190,106,1,192,106,1,201,106,1
+    .byte 208,106,1,237,106,1,240,106,1,244,106,1,0,107,1,54,107,1,64,107,1,67,107,1
+    .byte 80,107,1,89,107,1,99,107,1,119,107,1,125,107,1,143,107,1,96,110,1,127,110,1
+    .byte 0,111,1,74,111,1,79,111,1,135,111,1,143,111,1,159,111,1,224,111,1,225,111,1
+    .byte 227,111,1,228,111,1,240,111,1,241,111,1,0,112,1,247,135,1,0,136,1,213,140,1
+    .byte 0,141,1,8,141,1,240,175,1,243,175,1,245,175,1,251,175,1,253,175,1,254,175,1
+    .byte 0,176,1,34,177,1,50,177,1,50,177,1,80,177,1,82,177,1,85,177,1,85,177,1
+    .byte 100,177,1,103,177,1,112,177,1,251,178,1,0,188,1,106,188,1,112,188,1,124,188,1
+    .byte 128,188,1,136,188,1,144,188,1,153,188,1,157,188,1,158,188,1,0,207,1,45,207,1
+    .byte 48,207,1,70,207,1,0,218,1,54,218,1,59,218,1,108,218,1,117,218,1,117,218,1
+    .byte 132,218,1,132,218,1,155,218,1,159,218,1,161,218,1,175,218,1,0,223,1,30,223,1
+    .byte 37,223,1,42,223,1,0,224,1,6,224,1,8,224,1,24,224,1,27,224,1,33,224,1
+    .byte 35,224,1,36,224,1,38,224,1,42,224,1,143,224,1,143,224,1,0,225,1,44,225,1
+    .byte 48,225,1,61,225,1,64,225,1,73,225,1,78,225,1,78,225,1,144,226,1,174,226,1
+    .byte 192,226,1,249,226,1,208,228,1,249,228,1,224,231,1,230,231,1,232,231,1,235,231,1
+    .byte 237,231,1,238,231,1,240,231,1,254,231,1,0,232,1,196,232,1,208,232,1,214,232,1
+    .byte 34,233,1,75,233,1,80,233,1,89,233,1,0,0,2,223,166,2,0,167,2,57,183,2
+    .byte 64,183,2,29,184,2,32,184,2,161,206,2,176,206,2,224,235,2,240,235,2,93,238,2
+    .byte 0,0,3,74,19,3,80,19,3,175,35,3
+.Lw34_pvalid_n: .byte 178,4,0,0,0,0,0,0
+# contextj ranges=1
+yev_w34_contextj_table:
+    .byte 12,32,0,13,32,0
+.Lw34_contextj_n: .byte 1,0,0,0,0,0,0,0
+# contexto ranges=6
+yev_w34_contexto_table:
+    .byte 183,0,0,183,0,0,117,3,0,117,3,0,243,5,0,244,5,0,96,6,0,105,6,0
+    .byte 240,6,0,249,6,0,251,48,0,251,48,0
+.Lw34_contexto_n: .byte 6,0,0,0,0,0,0,0
+yev_w34_script_greek_table:
+    .byte 112,3,0,115,3,0,117,3,0,119,3,0,122,3,0,125,3,0,127,3,0,127,3,0
+    .byte 132,3,0,132,3,0,134,3,0,134,3,0,136,3,0,138,3,0,140,3,0,140,3,0
+    .byte 142,3,0,161,3,0,163,3,0,225,3,0,240,3,0,255,3,0,38,29,0,42,29,0
+    .byte 93,29,0,97,29,0,102,29,0,106,29,0,191,29,0,191,29,0,0,31,0,21,31,0
+    .byte 24,31,0,29,31,0,32,31,0,69,31,0,72,31,0,77,31,0,80,31,0,87,31,0
+    .byte 89,31,0,89,31,0,91,31,0,91,31,0,93,31,0,93,31,0,95,31,0,125,31,0
+    .byte 128,31,0,180,31,0,182,31,0,196,31,0,198,31,0,211,31,0,214,31,0,219,31,0
+    .byte 221,31,0,239,31,0,242,31,0,244,31,0,246,31,0,254,31,0,38,33,0,38,33,0
+    .byte 101,171,0,101,171,0,64,1,1,142,1,1,160,1,1,160,1,1,0,210,1,69,210,1
+.Lw34_script_greek_n: .byte 36,0,0,0,0,0,0,0
+yev_w34_script_hebrew_table:
+    .byte 145,5,0,199,5,0,208,5,0,234,5,0,239,5,0,244,5,0,29,251,0,54,251,0
+    .byte 56,251,0,60,251,0,62,251,0,62,251,0,64,251,0,65,251,0,67,251,0,68,251,0
+    .byte 70,251,0,79,251,0
+.Lw34_script_hebrew_n: .byte 9,0,0,0,0,0,0,0
+yev_w34_script_hiragana_table:
+    .byte 65,48,0,150,48,0,157,48,0,159,48,0,1,176,1,31,177,1,50,177,1,50,177,1
+    .byte 80,177,1,82,177,1,0,242,1,0,242,1
+.Lw34_script_hiragana_n: .byte 6,0,0,0,0,0,0,0
+yev_w34_script_katakana_table:
+    .byte 161,48,0,250,48,0,253,48,0,255,48,0,240,49,0,255,49,0,208,50,0,254,50,0
+    .byte 0,51,0,87,51,0,102,255,0,111,255,0,113,255,0,157,255,0,240,175,1,243,175,1
+    .byte 245,175,1,251,175,1,253,175,1,254,175,1,0,176,1,0,176,1,32,177,1,34,177,1
+    .byte 85,177,1,85,177,1,100,177,1,103,177,1
+.Lw34_script_katakana_n: .byte 14,0,0,0,0,0,0,0
+yev_w34_script_han_table:
+    .byte 128,46,0,153,46,0,155,46,0,243,46,0,0,47,0,213,47,0,5,48,0,5,48,0
+    .byte 7,48,0,7,48,0,33,48,0,41,48,0,56,48,0,59,48,0,0,52,0,191,77,0
+    .byte 0,78,0,255,159,0,0,249,0,109,250,0,112,250,0,217,250,0,226,111,1,227,111,1
+    .byte 240,111,1,241,111,1,0,0,2,223,166,2,0,167,2,57,183,2,64,183,2,29,184,2
+    .byte 32,184,2,161,206,2,176,206,2,224,235,2,240,235,2,93,238,2,0,248,2,29,250,2
+    .byte 0,0,3,74,19,3,80,19,3,175,35,3
+.Lw34_script_han_n: .byte 22,0,0,0,0,0,0,0
+# bidi ranges=1495
+yev_w34_bidi_table:
+    .byte 0,0,0,8,0,0,10,0,9,0,0,13,0,0,12,0,14,0,0,27,0,0,10,0
+    .byte 28,0,0,32,0,0,12,0,33,0,0,34,0,0,9,0,35,0,0,37,0,0,8,0
+    .byte 38,0,0,42,0,0,9,0,43,0,0,43,0,0,6,0,44,0,0,44,0,0,7,0
+    .byte 45,0,0,45,0,0,6,0,46,0,0,47,0,0,7,0,48,0,0,57,0,0,5,0
+    .byte 58,0,0,58,0,0,7,0,59,0,0,64,0,0,9,0,65,0,0,90,0,0,1,0
+    .byte 91,0,0,96,0,0,9,0,97,0,0,122,0,0,1,0,123,0,0,126,0,0,9,0
+    .byte 127,0,0,132,0,0,10,0,133,0,0,133,0,0,12,0,134,0,0,159,0,0,10,0
+    .byte 160,0,0,160,0,0,7,0,161,0,0,161,0,0,9,0,162,0,0,165,0,0,8,0
+    .byte 166,0,0,169,0,0,9,0,170,0,0,170,0,0,1,0,171,0,0,172,0,0,9,0
+    .byte 173,0,0,173,0,0,10,0,174,0,0,175,0,0,9,0,176,0,0,177,0,0,8,0
+    .byte 178,0,0,179,0,0,5,0,180,0,0,180,0,0,9,0,181,0,0,181,0,0,1,0
+    .byte 182,0,0,184,0,0,9,0,185,0,0,185,0,0,5,0,186,0,0,186,0,0,1,0
+    .byte 187,0,0,191,0,0,9,0,192,0,0,214,0,0,1,0,215,0,0,215,0,0,9,0
+    .byte 216,0,0,246,0,0,1,0,247,0,0,247,0,0,9,0,248,0,0,184,2,0,1,0
+    .byte 185,2,0,186,2,0,9,0,187,2,0,193,2,0,1,0,194,2,0,207,2,0,9,0
+    .byte 208,2,0,209,2,0,1,0,210,2,0,223,2,0,9,0,224,2,0,228,2,0,1,0
+    .byte 229,2,0,237,2,0,9,0,238,2,0,238,2,0,1,0,239,2,0,255,2,0,9,0
+    .byte 0,3,0,111,3,0,11,0,112,3,0,115,3,0,1,0,116,3,0,117,3,0,9,0
+    .byte 118,3,0,119,3,0,1,0,122,3,0,125,3,0,1,0,126,3,0,126,3,0,9,0
+    .byte 127,3,0,127,3,0,1,0,132,3,0,133,3,0,9,0,134,3,0,134,3,0,1,0
+    .byte 135,3,0,135,3,0,9,0,136,3,0,138,3,0,1,0,140,3,0,140,3,0,1,0
+    .byte 142,3,0,161,3,0,1,0,163,3,0,245,3,0,1,0,246,3,0,246,3,0,9,0
+    .byte 247,3,0,130,4,0,1,0,131,4,0,137,4,0,11,0,138,4,0,47,5,0,1,0
+    .byte 49,5,0,86,5,0,1,0,89,5,0,137,5,0,1,0,138,5,0,138,5,0,9,0
+    .byte 141,5,0,142,5,0,9,0,143,5,0,143,5,0,8,0,145,5,0,189,5,0,11,0
+    .byte 190,5,0,190,5,0,2,0,191,5,0,191,5,0,11,0,192,5,0,192,5,0,2,0
+    .byte 193,5,0,194,5,0,11,0,195,5,0,195,5,0,2,0,196,5,0,197,5,0,11,0
+    .byte 198,5,0,198,5,0,2,0,199,5,0,199,5,0,11,0,208,5,0,234,5,0,2,0
+    .byte 239,5,0,244,5,0,2,0,0,6,0,5,6,0,4,0,6,6,0,7,6,0,9,0
+    .byte 8,6,0,8,6,0,3,0,9,6,0,10,6,0,8,0,11,6,0,11,6,0,3,0
+    .byte 12,6,0,12,6,0,7,0,13,6,0,13,6,0,3,0,14,6,0,15,6,0,9,0
+    .byte 16,6,0,26,6,0,11,0,27,6,0,74,6,0,3,0,75,6,0,95,6,0,11,0
+    .byte 96,6,0,105,6,0,4,0,106,6,0,106,6,0,8,0,107,6,0,108,6,0,4,0
+    .byte 109,6,0,111,6,0,3,0,112,6,0,112,6,0,11,0,113,6,0,213,6,0,3,0
+    .byte 214,6,0,220,6,0,11,0,221,6,0,221,6,0,4,0,222,6,0,222,6,0,9,0
+    .byte 223,6,0,228,6,0,11,0,229,6,0,230,6,0,3,0,231,6,0,232,6,0,11,0
+    .byte 233,6,0,233,6,0,9,0,234,6,0,237,6,0,11,0,238,6,0,239,6,0,3,0
+    .byte 240,6,0,249,6,0,5,0,250,6,0,13,7,0,3,0,15,7,0,16,7,0,3,0
+    .byte 17,7,0,17,7,0,11,0,18,7,0,47,7,0,3,0,48,7,0,74,7,0,11,0
+    .byte 77,7,0,165,7,0,3,0,166,7,0,176,7,0,11,0,177,7,0,177,7,0,3,0
+    .byte 192,7,0,234,7,0,2,0,235,7,0,243,7,0,11,0,244,7,0,245,7,0,2,0
+    .byte 246,7,0,249,7,0,9,0,250,7,0,250,7,0,2,0,253,7,0,253,7,0,11,0
+    .byte 254,7,0,21,8,0,2,0,22,8,0,25,8,0,11,0,26,8,0,26,8,0,2,0
+    .byte 27,8,0,35,8,0,11,0,36,8,0,36,8,0,2,0,37,8,0,39,8,0,11,0
+    .byte 40,8,0,40,8,0,2,0,41,8,0,45,8,0,11,0,48,8,0,62,8,0,2,0
+    .byte 64,8,0,88,8,0,2,0,89,8,0,91,8,0,11,0,94,8,0,94,8,0,2,0
+    .byte 96,8,0,106,8,0,3,0,112,8,0,142,8,0,3,0,144,8,0,145,8,0,4,0
+    .byte 152,8,0,159,8,0,11,0,160,8,0,201,8,0,3,0,202,8,0,225,8,0,11,0
+    .byte 226,8,0,226,8,0,4,0,227,8,0,2,9,0,11,0,3,9,0,57,9,0,1,0
+    .byte 58,9,0,58,9,0,11,0,59,9,0,59,9,0,1,0,60,9,0,60,9,0,11,0
+    .byte 61,9,0,64,9,0,1,0,65,9,0,72,9,0,11,0,73,9,0,76,9,0,1,0
+    .byte 77,9,0,77,9,0,11,0,78,9,0,80,9,0,1,0,81,9,0,87,9,0,11,0
+    .byte 88,9,0,97,9,0,1,0,98,9,0,99,9,0,11,0,100,9,0,128,9,0,1,0
+    .byte 129,9,0,129,9,0,11,0,130,9,0,131,9,0,1,0,133,9,0,140,9,0,1,0
+    .byte 143,9,0,144,9,0,1,0,147,9,0,168,9,0,1,0,170,9,0,176,9,0,1,0
+    .byte 178,9,0,178,9,0,1,0,182,9,0,185,9,0,1,0,188,9,0,188,9,0,11,0
+    .byte 189,9,0,192,9,0,1,0,193,9,0,196,9,0,11,0,199,9,0,200,9,0,1,0
+    .byte 203,9,0,204,9,0,1,0,205,9,0,205,9,0,11,0,206,9,0,206,9,0,1,0
+    .byte 215,9,0,215,9,0,1,0,220,9,0,221,9,0,1,0,223,9,0,225,9,0,1,0
+    .byte 226,9,0,227,9,0,11,0,230,9,0,241,9,0,1,0,242,9,0,243,9,0,8,0
+    .byte 244,9,0,250,9,0,1,0,251,9,0,251,9,0,8,0,252,9,0,253,9,0,1,0
+    .byte 254,9,0,254,9,0,11,0,1,10,0,2,10,0,11,0,3,10,0,3,10,0,1,0
+    .byte 5,10,0,10,10,0,1,0,15,10,0,16,10,0,1,0,19,10,0,40,10,0,1,0
+    .byte 42,10,0,48,10,0,1,0,50,10,0,51,10,0,1,0,53,10,0,54,10,0,1,0
+    .byte 56,10,0,57,10,0,1,0,60,10,0,60,10,0,11,0,62,10,0,64,10,0,1,0
+    .byte 65,10,0,66,10,0,11,0,71,10,0,72,10,0,11,0,75,10,0,77,10,0,11,0
+    .byte 81,10,0,81,10,0,11,0,89,10,0,92,10,0,1,0,94,10,0,94,10,0,1,0
+    .byte 102,10,0,111,10,0,1,0,112,10,0,113,10,0,11,0,114,10,0,116,10,0,1,0
+    .byte 117,10,0,117,10,0,11,0,118,10,0,118,10,0,1,0,129,10,0,130,10,0,11,0
+    .byte 131,10,0,131,10,0,1,0,133,10,0,141,10,0,1,0,143,10,0,145,10,0,1,0
+    .byte 147,10,0,168,10,0,1,0,170,10,0,176,10,0,1,0,178,10,0,179,10,0,1,0
+    .byte 181,10,0,185,10,0,1,0,188,10,0,188,10,0,11,0,189,10,0,192,10,0,1,0
+    .byte 193,10,0,197,10,0,11,0,199,10,0,200,10,0,11,0,201,10,0,201,10,0,1,0
+    .byte 203,10,0,204,10,0,1,0,205,10,0,205,10,0,11,0,208,10,0,208,10,0,1,0
+    .byte 224,10,0,225,10,0,1,0,226,10,0,227,10,0,11,0,230,10,0,240,10,0,1,0
+    .byte 241,10,0,241,10,0,8,0,249,10,0,249,10,0,1,0,250,10,0,255,10,0,11,0
+    .byte 1,11,0,1,11,0,11,0,2,11,0,3,11,0,1,0,5,11,0,12,11,0,1,0
+    .byte 15,11,0,16,11,0,1,0,19,11,0,40,11,0,1,0,42,11,0,48,11,0,1,0
+    .byte 50,11,0,51,11,0,1,0,53,11,0,57,11,0,1,0,60,11,0,60,11,0,11,0
+    .byte 61,11,0,62,11,0,1,0,63,11,0,63,11,0,11,0,64,11,0,64,11,0,1,0
+    .byte 65,11,0,68,11,0,11,0,71,11,0,72,11,0,1,0,75,11,0,76,11,0,1,0
+    .byte 77,11,0,77,11,0,11,0,85,11,0,86,11,0,11,0,87,11,0,87,11,0,1,0
+    .byte 92,11,0,93,11,0,1,0,95,11,0,97,11,0,1,0,98,11,0,99,11,0,11,0
+    .byte 102,11,0,119,11,0,1,0,130,11,0,130,11,0,11,0,131,11,0,131,11,0,1,0
+    .byte 133,11,0,138,11,0,1,0,142,11,0,144,11,0,1,0,146,11,0,149,11,0,1,0
+    .byte 153,11,0,154,11,0,1,0,156,11,0,156,11,0,1,0,158,11,0,159,11,0,1,0
+    .byte 163,11,0,164,11,0,1,0,168,11,0,170,11,0,1,0,174,11,0,185,11,0,1,0
+    .byte 190,11,0,191,11,0,1,0,192,11,0,192,11,0,11,0,193,11,0,194,11,0,1,0
+    .byte 198,11,0,200,11,0,1,0,202,11,0,204,11,0,1,0,205,11,0,205,11,0,11,0
+    .byte 208,11,0,208,11,0,1,0,215,11,0,215,11,0,1,0,230,11,0,242,11,0,1,0
+    .byte 243,11,0,248,11,0,9,0,249,11,0,249,11,0,8,0,250,11,0,250,11,0,9,0
+    .byte 0,12,0,0,12,0,11,0,1,12,0,3,12,0,1,0,4,12,0,4,12,0,11,0
+    .byte 5,12,0,12,12,0,1,0,14,12,0,16,12,0,1,0,18,12,0,40,12,0,1,0
+    .byte 42,12,0,57,12,0,1,0,60,12,0,60,12,0,11,0,61,12,0,61,12,0,1,0
+    .byte 62,12,0,64,12,0,11,0,65,12,0,68,12,0,1,0,70,12,0,72,12,0,11,0
+    .byte 74,12,0,77,12,0,11,0,85,12,0,86,12,0,11,0,88,12,0,90,12,0,1,0
+    .byte 93,12,0,93,12,0,1,0,96,12,0,97,12,0,1,0,98,12,0,99,12,0,11,0
+    .byte 102,12,0,111,12,0,1,0,119,12,0,119,12,0,1,0,120,12,0,126,12,0,9,0
+    .byte 127,12,0,128,12,0,1,0,129,12,0,129,12,0,11,0,130,12,0,140,12,0,1,0
+    .byte 142,12,0,144,12,0,1,0,146,12,0,168,12,0,1,0,170,12,0,179,12,0,1,0
+    .byte 181,12,0,185,12,0,1,0,188,12,0,188,12,0,11,0,189,12,0,196,12,0,1,0
+    .byte 198,12,0,200,12,0,1,0,202,12,0,203,12,0,1,0,204,12,0,205,12,0,11,0
+    .byte 213,12,0,214,12,0,1,0,221,12,0,222,12,0,1,0,224,12,0,225,12,0,1,0
+    .byte 226,12,0,227,12,0,11,0,230,12,0,239,12,0,1,0,241,12,0,243,12,0,1,0
+    .byte 0,13,0,1,13,0,11,0,2,13,0,12,13,0,1,0,14,13,0,16,13,0,1,0
+    .byte 18,13,0,58,13,0,1,0,59,13,0,60,13,0,11,0,61,13,0,64,13,0,1,0
+    .byte 65,13,0,68,13,0,11,0,70,13,0,72,13,0,1,0,74,13,0,76,13,0,1,0
+    .byte 77,13,0,77,13,0,11,0,78,13,0,79,13,0,1,0,84,13,0,97,13,0,1,0
+    .byte 98,13,0,99,13,0,11,0,102,13,0,127,13,0,1,0,129,13,0,129,13,0,11,0
+    .byte 130,13,0,131,13,0,1,0,133,13,0,150,13,0,1,0,154,13,0,177,13,0,1,0
+    .byte 179,13,0,187,13,0,1,0,189,13,0,189,13,0,1,0,192,13,0,198,13,0,1,0
+    .byte 202,13,0,202,13,0,11,0,207,13,0,209,13,0,1,0,210,13,0,212,13,0,11,0
+    .byte 214,13,0,214,13,0,11,0,216,13,0,223,13,0,1,0,230,13,0,239,13,0,1,0
+    .byte 242,13,0,244,13,0,1,0,1,14,0,48,14,0,1,0,49,14,0,49,14,0,11,0
+    .byte 50,14,0,51,14,0,1,0,52,14,0,58,14,0,11,0,63,14,0,63,14,0,8,0
+    .byte 64,14,0,70,14,0,1,0,71,14,0,78,14,0,11,0,79,14,0,91,14,0,1,0
+    .byte 129,14,0,130,14,0,1,0,132,14,0,132,14,0,1,0,134,14,0,138,14,0,1,0
+    .byte 140,14,0,163,14,0,1,0,165,14,0,165,14,0,1,0,167,14,0,176,14,0,1,0
+    .byte 177,14,0,177,14,0,11,0,178,14,0,179,14,0,1,0,180,14,0,188,14,0,11,0
+    .byte 189,14,0,189,14,0,1,0,192,14,0,196,14,0,1,0,198,14,0,198,14,0,1,0
+    .byte 200,14,0,206,14,0,11,0,208,14,0,217,14,0,1,0,220,14,0,223,14,0,1,0
+    .byte 0,15,0,23,15,0,1,0,24,15,0,25,15,0,11,0,26,15,0,52,15,0,1,0
+    .byte 53,15,0,53,15,0,11,0,54,15,0,54,15,0,1,0,55,15,0,55,15,0,11,0
+    .byte 56,15,0,56,15,0,1,0,57,15,0,57,15,0,11,0,58,15,0,61,15,0,9,0
+    .byte 62,15,0,71,15,0,1,0,73,15,0,108,15,0,1,0,113,15,0,126,15,0,11,0
+    .byte 127,15,0,127,15,0,1,0,128,15,0,132,15,0,11,0,133,15,0,133,15,0,1,0
+    .byte 134,15,0,135,15,0,11,0,136,15,0,140,15,0,1,0,141,15,0,151,15,0,11,0
+    .byte 153,15,0,188,15,0,11,0,190,15,0,197,15,0,1,0,198,15,0,198,15,0,11,0
+    .byte 199,15,0,204,15,0,1,0,206,15,0,218,15,0,1,0,0,16,0,44,16,0,1,0
+    .byte 45,16,0,48,16,0,11,0,49,16,0,49,16,0,1,0,50,16,0,55,16,0,11,0
+    .byte 56,16,0,56,16,0,1,0,57,16,0,58,16,0,11,0,59,16,0,60,16,0,1,0
+    .byte 61,16,0,62,16,0,11,0,63,16,0,87,16,0,1,0,88,16,0,89,16,0,11,0
+    .byte 90,16,0,93,16,0,1,0,94,16,0,96,16,0,11,0,97,16,0,112,16,0,1,0
+    .byte 113,16,0,116,16,0,11,0,117,16,0,129,16,0,1,0,130,16,0,130,16,0,11,0
+    .byte 131,16,0,132,16,0,1,0,133,16,0,134,16,0,11,0,135,16,0,140,16,0,1,0
+    .byte 141,16,0,141,16,0,11,0,142,16,0,156,16,0,1,0,157,16,0,157,16,0,11,0
+    .byte 158,16,0,197,16,0,1,0,199,16,0,199,16,0,1,0,205,16,0,205,16,0,1,0
+    .byte 208,16,0,72,18,0,1,0,74,18,0,77,18,0,1,0,80,18,0,86,18,0,1,0
+    .byte 88,18,0,88,18,0,1,0,90,18,0,93,18,0,1,0,96,18,0,136,18,0,1,0
+    .byte 138,18,0,141,18,0,1,0,144,18,0,176,18,0,1,0,178,18,0,181,18,0,1,0
+    .byte 184,18,0,190,18,0,1,0,192,18,0,192,18,0,1,0,194,18,0,197,18,0,1,0
+    .byte 200,18,0,214,18,0,1,0,216,18,0,16,19,0,1,0,18,19,0,21,19,0,1,0
+    .byte 24,19,0,90,19,0,1,0,93,19,0,95,19,0,11,0,96,19,0,124,19,0,1,0
+    .byte 128,19,0,143,19,0,1,0,144,19,0,153,19,0,9,0,160,19,0,245,19,0,1,0
+    .byte 248,19,0,253,19,0,1,0,0,20,0,0,20,0,9,0,1,20,0,127,22,0,1,0
+    .byte 128,22,0,128,22,0,12,0,129,22,0,154,22,0,1,0,155,22,0,156,22,0,9,0
+    .byte 160,22,0,248,22,0,1,0,0,23,0,17,23,0,1,0,18,23,0,20,23,0,11,0
+    .byte 21,23,0,21,23,0,1,0,31,23,0,49,23,0,1,0,50,23,0,51,23,0,11,0
+    .byte 52,23,0,54,23,0,1,0,64,23,0,81,23,0,1,0,82,23,0,83,23,0,11,0
+    .byte 96,23,0,108,23,0,1,0,110,23,0,112,23,0,1,0,114,23,0,115,23,0,11,0
+    .byte 128,23,0,179,23,0,1,0,180,23,0,181,23,0,11,0,182,23,0,182,23,0,1,0
+    .byte 183,23,0,189,23,0,11,0,190,23,0,197,23,0,1,0,198,23,0,198,23,0,11,0
+    .byte 199,23,0,200,23,0,1,0,201,23,0,211,23,0,11,0,212,23,0,218,23,0,1,0
+    .byte 219,23,0,219,23,0,8,0,220,23,0,220,23,0,1,0,221,23,0,221,23,0,11,0
+    .byte 224,23,0,233,23,0,1,0,240,23,0,249,23,0,9,0,0,24,0,10,24,0,9,0
+    .byte 11,24,0,13,24,0,11,0,14,24,0,14,24,0,10,0,15,24,0,15,24,0,11,0
+    .byte 16,24,0,25,24,0,1,0,32,24,0,120,24,0,1,0,128,24,0,132,24,0,1,0
+    .byte 133,24,0,134,24,0,11,0,135,24,0,168,24,0,1,0,169,24,0,169,24,0,11,0
+    .byte 170,24,0,170,24,0,1,0,176,24,0,245,24,0,1,0,0,25,0,30,25,0,1,0
+    .byte 32,25,0,34,25,0,11,0,35,25,0,38,25,0,1,0,39,25,0,40,25,0,11,0
+    .byte 41,25,0,43,25,0,1,0,48,25,0,49,25,0,1,0,50,25,0,50,25,0,11,0
+    .byte 51,25,0,56,25,0,1,0,57,25,0,59,25,0,11,0,64,25,0,64,25,0,9,0
+    .byte 68,25,0,69,25,0,9,0,70,25,0,109,25,0,1,0,112,25,0,116,25,0,1,0
+    .byte 128,25,0,171,25,0,1,0,176,25,0,201,25,0,1,0,208,25,0,218,25,0,1,0
+    .byte 222,25,0,255,25,0,9,0,0,26,0,22,26,0,1,0,23,26,0,24,26,0,11,0
+    .byte 25,26,0,26,26,0,1,0,27,26,0,27,26,0,11,0,30,26,0,85,26,0,1,0
+    .byte 86,26,0,86,26,0,11,0,87,26,0,87,26,0,1,0,88,26,0,94,26,0,11,0
+    .byte 96,26,0,96,26,0,11,0,97,26,0,97,26,0,1,0,98,26,0,98,26,0,11,0
+    .byte 99,26,0,100,26,0,1,0,101,26,0,108,26,0,11,0,109,26,0,114,26,0,1,0
+    .byte 115,26,0,124,26,0,11,0,127,26,0,127,26,0,11,0,128,26,0,137,26,0,1,0
+    .byte 144,26,0,153,26,0,1,0,160,26,0,173,26,0,1,0,176,26,0,206,26,0,11,0
+    .byte 0,27,0,3,27,0,11,0,4,27,0,51,27,0,1,0,52,27,0,52,27,0,11,0
+    .byte 53,27,0,53,27,0,1,0,54,27,0,58,27,0,11,0,59,27,0,59,27,0,1,0
+    .byte 60,27,0,60,27,0,11,0,61,27,0,65,27,0,1,0,66,27,0,66,27,0,11,0
+    .byte 67,27,0,76,27,0,1,0,80,27,0,106,27,0,1,0,107,27,0,115,27,0,11,0
+    .byte 116,27,0,126,27,0,1,0,128,27,0,129,27,0,11,0,130,27,0,161,27,0,1,0
+    .byte 162,27,0,165,27,0,11,0,166,27,0,167,27,0,1,0,168,27,0,169,27,0,11,0
+    .byte 170,27,0,170,27,0,1,0,171,27,0,173,27,0,11,0,174,27,0,229,27,0,1,0
+    .byte 230,27,0,230,27,0,11,0,231,27,0,231,27,0,1,0,232,27,0,233,27,0,11,0
+    .byte 234,27,0,236,27,0,1,0,237,27,0,237,27,0,11,0,238,27,0,238,27,0,1,0
+    .byte 239,27,0,241,27,0,11,0,242,27,0,243,27,0,1,0,252,27,0,43,28,0,1,0
+    .byte 44,28,0,51,28,0,11,0,52,28,0,53,28,0,1,0,54,28,0,55,28,0,11,0
+    .byte 59,28,0,73,28,0,1,0,77,28,0,136,28,0,1,0,144,28,0,186,28,0,1,0
+    .byte 189,28,0,199,28,0,1,0,208,28,0,210,28,0,11,0,211,28,0,211,28,0,1,0
+    .byte 212,28,0,224,28,0,11,0,225,28,0,225,28,0,1,0,226,28,0,232,28,0,11,0
+    .byte 233,28,0,236,28,0,1,0,237,28,0,237,28,0,11,0,238,28,0,243,28,0,1,0
+    .byte 244,28,0,244,28,0,11,0,245,28,0,247,28,0,1,0,248,28,0,249,28,0,11,0
+    .byte 250,28,0,250,28,0,1,0,0,29,0,191,29,0,1,0,192,29,0,255,29,0,11,0
+    .byte 0,30,0,21,31,0,1,0,24,31,0,29,31,0,1,0,32,31,0,69,31,0,1,0
+    .byte 72,31,0,77,31,0,1,0,80,31,0,87,31,0,1,0,89,31,0,89,31,0,1,0
+    .byte 91,31,0,91,31,0,1,0,93,31,0,93,31,0,1,0,95,31,0,125,31,0,1,0
+    .byte 128,31,0,180,31,0,1,0,182,31,0,188,31,0,1,0,189,31,0,189,31,0,9,0
+    .byte 190,31,0,190,31,0,1,0,191,31,0,193,31,0,9,0,194,31,0,196,31,0,1,0
+    .byte 198,31,0,204,31,0,1,0,205,31,0,207,31,0,9,0,208,31,0,211,31,0,1,0
+    .byte 214,31,0,219,31,0,1,0,221,31,0,223,31,0,9,0,224,31,0,236,31,0,1,0
+    .byte 237,31,0,239,31,0,9,0,242,31,0,244,31,0,1,0,246,31,0,252,31,0,1,0
+    .byte 253,31,0,254,31,0,9,0,0,32,0,10,32,0,12,0,11,32,0,13,32,0,10,0
+    .byte 14,32,0,14,32,0,1,0,15,32,0,15,32,0,2,0,16,32,0,39,32,0,9,0
+    .byte 40,32,0,46,32,0,12,0,47,32,0,47,32,0,7,0,48,32,0,52,32,0,8,0
+    .byte 53,32,0,67,32,0,9,0,68,32,0,68,32,0,7,0,69,32,0,94,32,0,9,0
+    .byte 95,32,0,95,32,0,12,0,96,32,0,100,32,0,10,0,102,32,0,105,32,0,12,0
+    .byte 106,32,0,111,32,0,10,0,112,32,0,112,32,0,5,0,113,32,0,113,32,0,1,0
+    .byte 116,32,0,121,32,0,5,0,122,32,0,123,32,0,6,0,124,32,0,126,32,0,9,0
+    .byte 127,32,0,127,32,0,1,0,128,32,0,137,32,0,5,0,138,32,0,139,32,0,6,0
+    .byte 140,32,0,142,32,0,9,0,144,32,0,156,32,0,1,0,160,32,0,192,32,0,8,0
+    .byte 208,32,0,240,32,0,11,0,0,33,0,1,33,0,9,0,2,33,0,2,33,0,1,0
+    .byte 3,33,0,6,33,0,9,0,7,33,0,7,33,0,1,0,8,33,0,9,33,0,9,0
+    .byte 10,33,0,19,33,0,1,0,20,33,0,20,33,0,9,0,21,33,0,21,33,0,1,0
+    .byte 22,33,0,24,33,0,9,0,25,33,0,29,33,0,1,0,30,33,0,35,33,0,9,0
+    .byte 36,33,0,36,33,0,1,0,37,33,0,37,33,0,9,0,38,33,0,38,33,0,1,0
+    .byte 39,33,0,39,33,0,9,0,40,33,0,40,33,0,1,0,41,33,0,41,33,0,9,0
+    .byte 42,33,0,45,33,0,1,0,46,33,0,46,33,0,8,0,47,33,0,57,33,0,1,0
+    .byte 58,33,0,59,33,0,9,0,60,33,0,63,33,0,1,0,64,33,0,68,33,0,9,0
+    .byte 69,33,0,73,33,0,1,0,74,33,0,77,33,0,9,0,78,33,0,79,33,0,1,0
+    .byte 80,33,0,95,33,0,9,0,96,33,0,136,33,0,1,0,137,33,0,139,33,0,9,0
+    .byte 144,33,0,17,34,0,9,0,18,34,0,18,34,0,6,0,19,34,0,19,34,0,8,0
+    .byte 20,34,0,53,35,0,9,0,54,35,0,122,35,0,1,0,123,35,0,148,35,0,9,0
+    .byte 149,35,0,149,35,0,1,0,150,35,0,38,36,0,9,0,64,36,0,74,36,0,9,0
+    .byte 96,36,0,135,36,0,9,0,136,36,0,155,36,0,5,0,156,36,0,233,36,0,1,0
+    .byte 234,36,0,171,38,0,9,0,172,38,0,172,38,0,1,0,173,38,0,255,39,0,9,0
+    .byte 0,40,0,255,40,0,1,0,0,41,0,115,43,0,9,0,118,43,0,149,43,0,9,0
+    .byte 151,43,0,255,43,0,9,0,0,44,0,228,44,0,1,0,229,44,0,234,44,0,9,0
+    .byte 235,44,0,238,44,0,1,0,239,44,0,241,44,0,11,0,242,44,0,243,44,0,1,0
+    .byte 249,44,0,255,44,0,9,0,0,45,0,37,45,0,1,0,39,45,0,39,45,0,1,0
+    .byte 45,45,0,45,45,0,1,0,48,45,0,103,45,0,1,0,111,45,0,112,45,0,1,0
+    .byte 127,45,0,127,45,0,11,0,128,45,0,150,45,0,1,0,160,45,0,166,45,0,1,0
+    .byte 168,45,0,174,45,0,1,0,176,45,0,182,45,0,1,0,184,45,0,190,45,0,1,0
+    .byte 192,45,0,198,45,0,1,0,200,45,0,206,45,0,1,0,208,45,0,214,45,0,1,0
+    .byte 216,45,0,222,45,0,1,0,224,45,0,255,45,0,11,0,0,46,0,93,46,0,9,0
+    .byte 128,46,0,153,46,0,9,0,155,46,0,243,46,0,9,0,0,47,0,213,47,0,9,0
+    .byte 240,47,0,251,47,0,9,0,0,48,0,0,48,0,12,0,1,48,0,4,48,0,9,0
+    .byte 5,48,0,7,48,0,1,0,8,48,0,32,48,0,9,0,33,48,0,41,48,0,1,0
+    .byte 42,48,0,45,48,0,11,0,46,48,0,47,48,0,1,0,48,48,0,48,48,0,9,0
+    .byte 49,48,0,53,48,0,1,0,54,48,0,55,48,0,9,0,56,48,0,60,48,0,1,0
+    .byte 61,48,0,63,48,0,9,0,65,48,0,150,48,0,1,0,153,48,0,154,48,0,11,0
+    .byte 155,48,0,156,48,0,9,0,157,48,0,159,48,0,1,0,160,48,0,160,48,0,9,0
+    .byte 161,48,0,250,48,0,1,0,251,48,0,251,48,0,9,0,252,48,0,255,48,0,1,0
+    .byte 5,49,0,47,49,0,1,0,49,49,0,142,49,0,1,0,144,49,0,191,49,0,1,0
+    .byte 192,49,0,227,49,0,9,0,240,49,0,28,50,0,1,0,29,50,0,30,50,0,9,0
+    .byte 32,50,0,79,50,0,1,0,80,50,0,95,50,0,9,0,96,50,0,123,50,0,1,0
+    .byte 124,50,0,126,50,0,9,0,127,50,0,176,50,0,1,0,177,50,0,191,50,0,9,0
+    .byte 192,50,0,203,50,0,1,0,204,50,0,207,50,0,9,0,208,50,0,118,51,0,1,0
+    .byte 119,51,0,122,51,0,9,0,123,51,0,221,51,0,1,0,222,51,0,223,51,0,9,0
+    .byte 224,51,0,254,51,0,1,0,255,51,0,255,51,0,9,0,0,52,0,191,77,0,1,0
+    .byte 192,77,0,255,77,0,9,0,0,78,0,140,164,0,1,0,144,164,0,198,164,0,9,0
+    .byte 208,164,0,12,166,0,1,0,13,166,0,15,166,0,9,0,16,166,0,43,166,0,1,0
+    .byte 64,166,0,110,166,0,1,0,111,166,0,114,166,0,11,0,115,166,0,115,166,0,9,0
+    .byte 116,166,0,125,166,0,11,0,126,166,0,127,166,0,9,0,128,166,0,157,166,0,1,0
+    .byte 158,166,0,159,166,0,11,0,160,166,0,239,166,0,1,0,240,166,0,241,166,0,11,0
+    .byte 242,166,0,247,166,0,1,0,0,167,0,33,167,0,9,0,34,167,0,135,167,0,1,0
+    .byte 136,167,0,136,167,0,9,0,137,167,0,202,167,0,1,0,208,167,0,209,167,0,1,0
+    .byte 211,167,0,211,167,0,1,0,213,167,0,217,167,0,1,0,242,167,0,1,168,0,1,0
+    .byte 2,168,0,2,168,0,11,0,3,168,0,5,168,0,1,0,6,168,0,6,168,0,11,0
+    .byte 7,168,0,10,168,0,1,0,11,168,0,11,168,0,11,0,12,168,0,36,168,0,1,0
+    .byte 37,168,0,38,168,0,11,0,39,168,0,39,168,0,1,0,40,168,0,43,168,0,9,0
+    .byte 44,168,0,44,168,0,11,0,48,168,0,55,168,0,1,0,56,168,0,57,168,0,8,0
+    .byte 64,168,0,115,168,0,1,0,116,168,0,119,168,0,9,0,128,168,0,195,168,0,1,0
+    .byte 196,168,0,197,168,0,11,0,206,168,0,217,168,0,1,0,224,168,0,241,168,0,11,0
+    .byte 242,168,0,254,168,0,1,0,255,168,0,255,168,0,11,0,0,169,0,37,169,0,1,0
+    .byte 38,169,0,45,169,0,11,0,46,169,0,70,169,0,1,0,71,169,0,81,169,0,11,0
+    .byte 82,169,0,83,169,0,1,0,95,169,0,124,169,0,1,0,128,169,0,130,169,0,11,0
+    .byte 131,169,0,178,169,0,1,0,179,169,0,179,169,0,11,0,180,169,0,181,169,0,1,0
+    .byte 182,169,0,185,169,0,11,0,186,169,0,187,169,0,1,0,188,169,0,189,169,0,11,0
+    .byte 190,169,0,205,169,0,1,0,207,169,0,217,169,0,1,0,222,169,0,228,169,0,1,0
+    .byte 229,169,0,229,169,0,11,0,230,169,0,254,169,0,1,0,0,170,0,40,170,0,1,0
+    .byte 41,170,0,46,170,0,11,0,47,170,0,48,170,0,1,0,49,170,0,50,170,0,11,0
+    .byte 51,170,0,52,170,0,1,0,53,170,0,54,170,0,11,0,64,170,0,66,170,0,1,0
+    .byte 67,170,0,67,170,0,11,0,68,170,0,75,170,0,1,0,76,170,0,76,170,0,11,0
+    .byte 77,170,0,77,170,0,1,0,80,170,0,89,170,0,1,0,92,170,0,123,170,0,1,0
+    .byte 124,170,0,124,170,0,11,0,125,170,0,175,170,0,1,0,176,170,0,176,170,0,11,0
+    .byte 177,170,0,177,170,0,1,0,178,170,0,180,170,0,11,0,181,170,0,182,170,0,1,0
+    .byte 183,170,0,184,170,0,11,0,185,170,0,189,170,0,1,0,190,170,0,191,170,0,11,0
+    .byte 192,170,0,192,170,0,1,0,193,170,0,193,170,0,11,0,194,170,0,194,170,0,1,0
+    .byte 219,170,0,235,170,0,1,0,236,170,0,237,170,0,11,0,238,170,0,245,170,0,1,0
+    .byte 246,170,0,246,170,0,11,0,1,171,0,6,171,0,1,0,9,171,0,14,171,0,1,0
+    .byte 17,171,0,22,171,0,1,0,32,171,0,38,171,0,1,0,40,171,0,46,171,0,1,0
+    .byte 48,171,0,105,171,0,1,0,106,171,0,107,171,0,9,0,112,171,0,228,171,0,1,0
+    .byte 229,171,0,229,171,0,11,0,230,171,0,231,171,0,1,0,232,171,0,232,171,0,11,0
+    .byte 233,171,0,236,171,0,1,0,237,171,0,237,171,0,11,0,240,171,0,249,171,0,1,0
+    .byte 0,172,0,163,215,0,1,0,176,215,0,198,215,0,1,0,203,215,0,251,215,0,1,0
+    .byte 0,216,0,109,250,0,1,0,112,250,0,217,250,0,1,0,0,251,0,6,251,0,1,0
+    .byte 19,251,0,23,251,0,1,0,29,251,0,29,251,0,2,0,30,251,0,30,251,0,11,0
+    .byte 31,251,0,40,251,0,2,0,41,251,0,41,251,0,6,0,42,251,0,54,251,0,2,0
+    .byte 56,251,0,60,251,0,2,0,62,251,0,62,251,0,2,0,64,251,0,65,251,0,2,0
+    .byte 67,251,0,68,251,0,2,0,70,251,0,79,251,0,2,0,80,251,0,194,251,0,3,0
+    .byte 211,251,0,61,253,0,3,0,62,253,0,79,253,0,9,0,80,253,0,143,253,0,3,0
+    .byte 146,253,0,199,253,0,3,0,207,253,0,207,253,0,9,0,240,253,0,252,253,0,3,0
+    .byte 253,253,0,255,253,0,9,0,0,254,0,15,254,0,11,0,16,254,0,25,254,0,9,0
+    .byte 32,254,0,47,254,0,11,0,48,254,0,79,254,0,9,0,80,254,0,80,254,0,7,0
+    .byte 81,254,0,81,254,0,9,0,82,254,0,82,254,0,7,0,84,254,0,84,254,0,9,0
+    .byte 85,254,0,85,254,0,7,0,86,254,0,94,254,0,9,0,95,254,0,95,254,0,8,0
+    .byte 96,254,0,97,254,0,9,0,98,254,0,99,254,0,6,0,100,254,0,102,254,0,9,0
+    .byte 104,254,0,104,254,0,9,0,105,254,0,106,254,0,8,0,107,254,0,107,254,0,9,0
+    .byte 112,254,0,116,254,0,3,0,118,254,0,252,254,0,3,0,255,254,0,255,254,0,10,0
+    .byte 1,255,0,2,255,0,9,0,3,255,0,5,255,0,8,0,6,255,0,10,255,0,9,0
+    .byte 11,255,0,11,255,0,6,0,12,255,0,12,255,0,7,0,13,255,0,13,255,0,6,0
+    .byte 14,255,0,15,255,0,7,0,16,255,0,25,255,0,5,0,26,255,0,26,255,0,7,0
+    .byte 27,255,0,32,255,0,9,0,33,255,0,58,255,0,1,0,59,255,0,64,255,0,9,0
+    .byte 65,255,0,90,255,0,1,0,91,255,0,101,255,0,9,0,102,255,0,190,255,0,1,0
+    .byte 194,255,0,199,255,0,1,0,202,255,0,207,255,0,1,0,210,255,0,215,255,0,1,0
+    .byte 218,255,0,220,255,0,1,0,224,255,0,225,255,0,8,0,226,255,0,228,255,0,9,0
+    .byte 229,255,0,230,255,0,8,0,232,255,0,238,255,0,9,0,249,255,0,253,255,0,9,0
+    .byte 0,0,1,11,0,1,1,0,13,0,1,38,0,1,1,0,40,0,1,58,0,1,1,0
+    .byte 60,0,1,61,0,1,1,0,63,0,1,77,0,1,1,0,80,0,1,93,0,1,1,0
+    .byte 128,0,1,250,0,1,1,0,0,1,1,0,1,1,1,0,1,1,1,1,1,1,9,0
+    .byte 2,1,1,2,1,1,1,0,7,1,1,51,1,1,1,0,55,1,1,63,1,1,1,0
+    .byte 64,1,1,140,1,1,9,0,141,1,1,142,1,1,1,0,144,1,1,156,1,1,9,0
+    .byte 160,1,1,160,1,1,9,0,208,1,1,252,1,1,1,0,253,1,1,253,1,1,11,0
+    .byte 128,2,1,156,2,1,1,0,160,2,1,208,2,1,1,0,224,2,1,224,2,1,11,0
+    .byte 225,2,1,251,2,1,5,0,0,3,1,35,3,1,1,0,45,3,1,74,3,1,1,0
+    .byte 80,3,1,117,3,1,1,0,118,3,1,122,3,1,11,0,128,3,1,157,3,1,1,0
+    .byte 159,3,1,195,3,1,1,0,200,3,1,213,3,1,1,0,0,4,1,157,4,1,1,0
+    .byte 160,4,1,169,4,1,1,0,176,4,1,211,4,1,1,0,216,4,1,251,4,1,1,0
+    .byte 0,5,1,39,5,1,1,0,48,5,1,99,5,1,1,0,111,5,1,122,5,1,1,0
+    .byte 124,5,1,138,5,1,1,0,140,5,1,146,5,1,1,0,148,5,1,149,5,1,1,0
+    .byte 151,5,1,161,5,1,1,0,163,5,1,177,5,1,1,0,179,5,1,185,5,1,1,0
+    .byte 187,5,1,188,5,1,1,0,0,6,1,54,7,1,1,0,64,7,1,85,7,1,1,0
+    .byte 96,7,1,103,7,1,1,0,128,7,1,133,7,1,1,0,135,7,1,176,7,1,1,0
+    .byte 178,7,1,186,7,1,1,0,0,8,1,5,8,1,2,0,8,8,1,8,8,1,2,0
+    .byte 10,8,1,53,8,1,2,0,55,8,1,56,8,1,2,0,60,8,1,60,8,1,2,0
+    .byte 63,8,1,85,8,1,2,0,87,8,1,158,8,1,2,0,167,8,1,175,8,1,2,0
+    .byte 224,8,1,242,8,1,2,0,244,8,1,245,8,1,2,0,251,8,1,27,9,1,2,0
+    .byte 31,9,1,31,9,1,9,0,32,9,1,57,9,1,2,0,63,9,1,63,9,1,2,0
+    .byte 128,9,1,183,9,1,2,0,188,9,1,207,9,1,2,0,210,9,1,0,10,1,2,0
+    .byte 1,10,1,3,10,1,11,0,5,10,1,6,10,1,11,0,12,10,1,15,10,1,11,0
+    .byte 16,10,1,19,10,1,2,0,21,10,1,23,10,1,2,0,25,10,1,53,10,1,2,0
+    .byte 56,10,1,58,10,1,11,0,63,10,1,63,10,1,11,0,64,10,1,72,10,1,2,0
+    .byte 80,10,1,88,10,1,2,0,96,10,1,159,10,1,2,0,192,10,1,228,10,1,2,0
+    .byte 229,10,1,230,10,1,11,0,235,10,1,246,10,1,2,0,0,11,1,53,11,1,2,0
+    .byte 57,11,1,63,11,1,9,0,64,11,1,85,11,1,2,0,88,11,1,114,11,1,2,0
+    .byte 120,11,1,145,11,1,2,0,153,11,1,156,11,1,2,0,169,11,1,175,11,1,2,0
+    .byte 0,12,1,72,12,1,2,0,128,12,1,178,12,1,2,0,192,12,1,242,12,1,2,0
+    .byte 250,12,1,255,12,1,2,0,0,13,1,35,13,1,3,0,36,13,1,39,13,1,11,0
+    .byte 48,13,1,57,13,1,4,0,96,14,1,126,14,1,4,0,128,14,1,169,14,1,2,0
+    .byte 171,14,1,172,14,1,11,0,173,14,1,173,14,1,2,0,176,14,1,177,14,1,2,0
+    .byte 253,14,1,255,14,1,11,0,0,15,1,39,15,1,2,0,48,15,1,69,15,1,3,0
+    .byte 70,15,1,80,15,1,11,0,81,15,1,89,15,1,3,0,112,15,1,129,15,1,2,0
+    .byte 130,15,1,133,15,1,11,0,134,15,1,137,15,1,2,0,176,15,1,203,15,1,2,0
+    .byte 224,15,1,246,15,1,2,0,0,16,1,0,16,1,1,0,1,16,1,1,16,1,11,0
+    .byte 2,16,1,55,16,1,1,0,56,16,1,70,16,1,11,0,71,16,1,77,16,1,1,0
+    .byte 82,16,1,101,16,1,9,0,102,16,1,111,16,1,1,0,112,16,1,112,16,1,11,0
+    .byte 113,16,1,114,16,1,1,0,115,16,1,116,16,1,11,0,117,16,1,117,16,1,1,0
+    .byte 127,16,1,129,16,1,11,0,130,16,1,178,16,1,1,0,179,16,1,182,16,1,11,0
+    .byte 183,16,1,184,16,1,1,0,185,16,1,186,16,1,11,0,187,16,1,193,16,1,1,0
+    .byte 194,16,1,194,16,1,11,0,205,16,1,205,16,1,1,0,208,16,1,232,16,1,1,0
+    .byte 240,16,1,249,16,1,1,0,0,17,1,2,17,1,11,0,3,17,1,38,17,1,1,0
+    .byte 39,17,1,43,17,1,11,0,44,17,1,44,17,1,1,0,45,17,1,52,17,1,11,0
+    .byte 54,17,1,71,17,1,1,0,80,17,1,114,17,1,1,0,115,17,1,115,17,1,11,0
+    .byte 116,17,1,118,17,1,1,0,128,17,1,129,17,1,11,0,130,17,1,181,17,1,1,0
+    .byte 182,17,1,190,17,1,11,0,191,17,1,200,17,1,1,0,201,17,1,204,17,1,11,0
+    .byte 205,17,1,206,17,1,1,0,207,17,1,207,17,1,11,0,208,17,1,223,17,1,1,0
+    .byte 225,17,1,244,17,1,1,0,0,18,1,17,18,1,1,0,19,18,1,46,18,1,1,0
+    .byte 47,18,1,49,18,1,11,0,50,18,1,51,18,1,1,0,52,18,1,52,18,1,11,0
+    .byte 53,18,1,53,18,1,1,0,54,18,1,55,18,1,11,0,56,18,1,61,18,1,1,0
+    .byte 62,18,1,62,18,1,11,0,63,18,1,64,18,1,1,0,65,18,1,65,18,1,11,0
+    .byte 128,18,1,134,18,1,1,0,136,18,1,136,18,1,1,0,138,18,1,141,18,1,1,0
+    .byte 143,18,1,157,18,1,1,0,159,18,1,169,18,1,1,0,176,18,1,222,18,1,1,0
+    .byte 223,18,1,223,18,1,11,0,224,18,1,226,18,1,1,0,227,18,1,234,18,1,11,0
+    .byte 240,18,1,249,18,1,1,0,0,19,1,1,19,1,11,0,2,19,1,3,19,1,1,0
+    .byte 5,19,1,12,19,1,1,0,15,19,1,16,19,1,1,0,19,19,1,40,19,1,1,0
+    .byte 42,19,1,48,19,1,1,0,50,19,1,51,19,1,1,0,53,19,1,57,19,1,1,0
+    .byte 59,19,1,60,19,1,11,0,61,19,1,63,19,1,1,0,64,19,1,64,19,1,11,0
+    .byte 65,19,1,68,19,1,1,0,71,19,1,72,19,1,1,0,75,19,1,77,19,1,1,0
+    .byte 80,19,1,80,19,1,1,0,87,19,1,87,19,1,1,0,93,19,1,99,19,1,1,0
+    .byte 102,19,1,108,19,1,11,0,112,19,1,116,19,1,11,0,0,20,1,55,20,1,1,0
+    .byte 56,20,1,63,20,1,11,0,64,20,1,65,20,1,1,0,66,20,1,68,20,1,11,0
+    .byte 69,20,1,69,20,1,1,0,70,20,1,70,20,1,11,0,71,20,1,91,20,1,1,0
+    .byte 93,20,1,93,20,1,1,0,94,20,1,94,20,1,11,0,95,20,1,97,20,1,1,0
+    .byte 128,20,1,178,20,1,1,0,179,20,1,184,20,1,11,0,185,20,1,185,20,1,1,0
+    .byte 186,20,1,186,20,1,11,0,187,20,1,190,20,1,1,0,191,20,1,192,20,1,11,0
+    .byte 193,20,1,193,20,1,1,0,194,20,1,195,20,1,11,0,196,20,1,199,20,1,1,0
+    .byte 208,20,1,217,20,1,1,0,128,21,1,177,21,1,1,0,178,21,1,181,21,1,11,0
+    .byte 184,21,1,187,21,1,1,0,188,21,1,189,21,1,11,0,190,21,1,190,21,1,1,0
+    .byte 191,21,1,192,21,1,11,0,193,21,1,219,21,1,1,0,220,21,1,221,21,1,11,0
+    .byte 0,22,1,50,22,1,1,0,51,22,1,58,22,1,11,0,59,22,1,60,22,1,1,0
+    .byte 61,22,1,61,22,1,11,0,62,22,1,62,22,1,1,0,63,22,1,64,22,1,11,0
+    .byte 65,22,1,68,22,1,1,0,80,22,1,89,22,1,1,0,96,22,1,108,22,1,9,0
+    .byte 128,22,1,170,22,1,1,0,171,22,1,171,22,1,11,0,172,22,1,172,22,1,1,0
+    .byte 173,22,1,173,22,1,11,0,174,22,1,175,22,1,1,0,176,22,1,181,22,1,11,0
+    .byte 182,22,1,182,22,1,1,0,183,22,1,183,22,1,11,0,184,22,1,185,22,1,1,0
+    .byte 192,22,1,201,22,1,1,0,0,23,1,26,23,1,1,0,29,23,1,31,23,1,11,0
+    .byte 32,23,1,33,23,1,1,0,34,23,1,37,23,1,11,0,38,23,1,38,23,1,1,0
+    .byte 39,23,1,43,23,1,11,0,48,23,1,70,23,1,1,0,0,24,1,46,24,1,1,0
+    .byte 47,24,1,55,24,1,11,0,56,24,1,56,24,1,1,0,57,24,1,58,24,1,11,0
+    .byte 59,24,1,59,24,1,1,0,160,24,1,242,24,1,1,0,255,24,1,6,25,1,1,0
+    .byte 9,25,1,9,25,1,1,0,12,25,1,19,25,1,1,0,21,25,1,22,25,1,1,0
+    .byte 24,25,1,53,25,1,1,0,55,25,1,56,25,1,1,0,59,25,1,60,25,1,11,0
+    .byte 61,25,1,61,25,1,1,0,62,25,1,62,25,1,11,0,63,25,1,66,25,1,1,0
+    .byte 67,25,1,67,25,1,11,0,68,25,1,70,25,1,1,0,80,25,1,89,25,1,1,0
+    .byte 160,25,1,167,25,1,1,0,170,25,1,211,25,1,1,0,212,25,1,215,25,1,11,0
+    .byte 218,25,1,219,25,1,11,0,220,25,1,223,25,1,1,0,224,25,1,224,25,1,11,0
+    .byte 225,25,1,228,25,1,1,0,0,26,1,0,26,1,1,0,1,26,1,6,26,1,11,0
+    .byte 7,26,1,8,26,1,1,0,9,26,1,10,26,1,11,0,11,26,1,50,26,1,1,0
+    .byte 51,26,1,56,26,1,11,0,57,26,1,58,26,1,1,0,59,26,1,62,26,1,11,0
+    .byte 63,26,1,70,26,1,1,0,71,26,1,71,26,1,11,0,80,26,1,80,26,1,1,0
+    .byte 81,26,1,86,26,1,11,0,87,26,1,88,26,1,1,0,89,26,1,91,26,1,11,0
+    .byte 92,26,1,137,26,1,1,0,138,26,1,150,26,1,11,0,151,26,1,151,26,1,1,0
+    .byte 152,26,1,153,26,1,11,0,154,26,1,162,26,1,1,0,176,26,1,248,26,1,1,0
+    .byte 0,27,1,9,27,1,1,0,0,28,1,8,28,1,1,0,10,28,1,47,28,1,1,0
+    .byte 48,28,1,54,28,1,11,0,56,28,1,61,28,1,11,0,62,28,1,69,28,1,1,0
+    .byte 80,28,1,108,28,1,1,0,112,28,1,143,28,1,1,0,146,28,1,167,28,1,11,0
+    .byte 169,28,1,169,28,1,1,0,170,28,1,176,28,1,11,0,177,28,1,177,28,1,1,0
+    .byte 178,28,1,179,28,1,11,0,180,28,1,180,28,1,1,0,181,28,1,182,28,1,11,0
+    .byte 0,29,1,6,29,1,1,0,8,29,1,9,29,1,1,0,11,29,1,48,29,1,1,0
+    .byte 49,29,1,54,29,1,11,0,58,29,1,58,29,1,11,0,60,29,1,61,29,1,11,0
+    .byte 63,29,1,69,29,1,11,0,70,29,1,70,29,1,1,0,71,29,1,71,29,1,11,0
+    .byte 80,29,1,89,29,1,1,0,96,29,1,101,29,1,1,0,103,29,1,104,29,1,1,0
+    .byte 106,29,1,142,29,1,1,0,144,29,1,145,29,1,11,0,147,29,1,148,29,1,1,0
+    .byte 149,29,1,149,29,1,11,0,150,29,1,150,29,1,1,0,151,29,1,151,29,1,11,0
+    .byte 152,29,1,152,29,1,1,0,160,29,1,169,29,1,1,0,224,30,1,242,30,1,1,0
+    .byte 243,30,1,244,30,1,11,0,245,30,1,248,30,1,1,0,0,31,1,1,31,1,11,0
+    .byte 2,31,1,16,31,1,1,0,18,31,1,53,31,1,1,0,54,31,1,58,31,1,11,0
+    .byte 62,31,1,63,31,1,1,0,64,31,1,64,31,1,11,0,65,31,1,65,31,1,1,0
+    .byte 66,31,1,66,31,1,11,0,67,31,1,89,31,1,1,0,176,31,1,176,31,1,1,0
+    .byte 192,31,1,212,31,1,1,0,213,31,1,220,31,1,9,0,221,31,1,224,31,1,8,0
+    .byte 225,31,1,241,31,1,9,0,255,31,1,153,35,1,1,0,0,36,1,110,36,1,1,0
+    .byte 112,36,1,116,36,1,1,0,128,36,1,67,37,1,1,0,144,47,1,242,47,1,1,0
+    .byte 0,48,1,63,52,1,1,0,64,52,1,64,52,1,11,0,65,52,1,70,52,1,1,0
+    .byte 71,52,1,85,52,1,11,0,0,68,1,70,70,1,1,0,0,104,1,56,106,1,1,0
+    .byte 64,106,1,94,106,1,1,0,96,106,1,105,106,1,1,0,110,106,1,190,106,1,1,0
+    .byte 192,106,1,201,106,1,1,0,208,106,1,237,106,1,1,0,240,106,1,244,106,1,11,0
+    .byte 245,106,1,245,106,1,1,0,0,107,1,47,107,1,1,0,48,107,1,54,107,1,11,0
+    .byte 55,107,1,69,107,1,1,0,80,107,1,89,107,1,1,0,91,107,1,97,107,1,1,0
+    .byte 99,107,1,119,107,1,1,0,125,107,1,143,107,1,1,0,64,110,1,154,110,1,1,0
+    .byte 0,111,1,74,111,1,1,0,79,111,1,79,111,1,11,0,80,111,1,135,111,1,1,0
+    .byte 143,111,1,146,111,1,11,0,147,111,1,159,111,1,1,0,224,111,1,225,111,1,1,0
+    .byte 226,111,1,226,111,1,9,0,227,111,1,227,111,1,1,0,228,111,1,228,111,1,11,0
+    .byte 240,111,1,241,111,1,1,0,0,112,1,247,135,1,1,0,0,136,1,213,140,1,1,0
+    .byte 0,141,1,8,141,1,1,0,240,175,1,243,175,1,1,0,245,175,1,251,175,1,1,0
+    .byte 253,175,1,254,175,1,1,0,0,176,1,34,177,1,1,0,50,177,1,50,177,1,1,0
+    .byte 80,177,1,82,177,1,1,0,85,177,1,85,177,1,1,0,100,177,1,103,177,1,1,0
+    .byte 112,177,1,251,178,1,1,0,0,188,1,106,188,1,1,0,112,188,1,124,188,1,1,0
+    .byte 128,188,1,136,188,1,1,0,144,188,1,153,188,1,1,0,156,188,1,156,188,1,1,0
+    .byte 157,188,1,158,188,1,11,0,159,188,1,159,188,1,1,0,160,188,1,163,188,1,10,0
+    .byte 0,207,1,45,207,1,11,0,48,207,1,70,207,1,11,0,80,207,1,195,207,1,1,0
+    .byte 0,208,1,245,208,1,1,0,0,209,1,38,209,1,1,0,41,209,1,102,209,1,1,0
+    .byte 103,209,1,105,209,1,11,0,106,209,1,114,209,1,1,0,115,209,1,122,209,1,10,0
+    .byte 123,209,1,130,209,1,11,0,131,209,1,132,209,1,1,0,133,209,1,139,209,1,11,0
+    .byte 140,209,1,169,209,1,1,0,170,209,1,173,209,1,11,0,174,209,1,232,209,1,1,0
+    .byte 233,209,1,234,209,1,9,0,0,210,1,65,210,1,9,0,66,210,1,68,210,1,11,0
+    .byte 69,210,1,69,210,1,9,0,192,210,1,211,210,1,1,0,224,210,1,243,210,1,1,0
+    .byte 0,211,1,86,211,1,9,0,96,211,1,120,211,1,1,0,0,212,1,84,212,1,1,0
+    .byte 86,212,1,156,212,1,1,0,158,212,1,159,212,1,1,0,162,212,1,162,212,1,1,0
+    .byte 165,212,1,166,212,1,1,0,169,212,1,172,212,1,1,0,174,212,1,185,212,1,1,0
+    .byte 187,212,1,187,212,1,1,0,189,212,1,195,212,1,1,0,197,212,1,5,213,1,1,0
+    .byte 7,213,1,10,213,1,1,0,13,213,1,20,213,1,1,0,22,213,1,28,213,1,1,0
+    .byte 30,213,1,57,213,1,1,0,59,213,1,62,213,1,1,0,64,213,1,68,213,1,1,0
+    .byte 70,213,1,70,213,1,1,0,74,213,1,80,213,1,1,0,82,213,1,165,214,1,1,0
+    .byte 168,214,1,218,214,1,1,0,219,214,1,219,214,1,9,0,220,214,1,20,215,1,1,0
+    .byte 21,215,1,21,215,1,9,0,22,215,1,78,215,1,1,0,79,215,1,79,215,1,9,0
+    .byte 80,215,1,136,215,1,1,0,137,215,1,137,215,1,9,0,138,215,1,194,215,1,1,0
+    .byte 195,215,1,195,215,1,9,0,196,215,1,203,215,1,1,0,206,215,1,255,215,1,5,0
+    .byte 0,216,1,255,217,1,1,0,0,218,1,54,218,1,11,0,55,218,1,58,218,1,1,0
+    .byte 59,218,1,108,218,1,11,0,109,218,1,116,218,1,1,0,117,218,1,117,218,1,11,0
+    .byte 118,218,1,131,218,1,1,0,132,218,1,132,218,1,11,0,133,218,1,139,218,1,1,0
+    .byte 155,218,1,159,218,1,11,0,161,218,1,175,218,1,11,0,0,223,1,30,223,1,1,0
+    .byte 37,223,1,42,223,1,1,0,0,224,1,6,224,1,11,0,8,224,1,24,224,1,11,0
+    .byte 27,224,1,33,224,1,11,0,35,224,1,36,224,1,11,0,38,224,1,42,224,1,11,0
+    .byte 48,224,1,109,224,1,1,0,143,224,1,143,224,1,11,0,0,225,1,44,225,1,1,0
+    .byte 48,225,1,54,225,1,11,0,55,225,1,61,225,1,1,0,64,225,1,73,225,1,1,0
+    .byte 78,225,1,79,225,1,1,0,144,226,1,173,226,1,1,0,174,226,1,174,226,1,11,0
+    .byte 192,226,1,235,226,1,1,0,236,226,1,239,226,1,11,0,240,226,1,249,226,1,1,0
+    .byte 255,226,1,255,226,1,8,0,208,228,1,235,228,1,1,0,236,228,1,239,228,1,11,0
+    .byte 240,228,1,249,228,1,1,0,224,231,1,230,231,1,1,0,232,231,1,235,231,1,1,0
+    .byte 237,231,1,238,231,1,1,0,240,231,1,254,231,1,1,0,0,232,1,196,232,1,2,0
+    .byte 199,232,1,207,232,1,2,0,208,232,1,214,232,1,11,0,0,233,1,67,233,1,2,0
+    .byte 68,233,1,74,233,1,11,0,75,233,1,75,233,1,2,0,80,233,1,89,233,1,2,0
+    .byte 94,233,1,95,233,1,2,0,113,236,1,180,236,1,3,0,1,237,1,61,237,1,3,0
+    .byte 0,238,1,3,238,1,3,0,5,238,1,31,238,1,3,0,33,238,1,34,238,1,3,0
+    .byte 36,238,1,36,238,1,3,0,39,238,1,39,238,1,3,0,41,238,1,50,238,1,3,0
+    .byte 52,238,1,55,238,1,3,0,57,238,1,57,238,1,3,0,59,238,1,59,238,1,3,0
+    .byte 66,238,1,66,238,1,3,0,71,238,1,71,238,1,3,0,73,238,1,73,238,1,3,0
+    .byte 75,238,1,75,238,1,3,0,77,238,1,79,238,1,3,0,81,238,1,82,238,1,3,0
+    .byte 84,238,1,84,238,1,3,0,87,238,1,87,238,1,3,0,89,238,1,89,238,1,3,0
+    .byte 91,238,1,91,238,1,3,0,93,238,1,93,238,1,3,0,95,238,1,95,238,1,3,0
+    .byte 97,238,1,98,238,1,3,0,100,238,1,100,238,1,3,0,103,238,1,106,238,1,3,0
+    .byte 108,238,1,114,238,1,3,0,116,238,1,119,238,1,3,0,121,238,1,124,238,1,3,0
+    .byte 126,238,1,126,238,1,3,0,128,238,1,137,238,1,3,0,139,238,1,155,238,1,3,0
+    .byte 161,238,1,163,238,1,3,0,165,238,1,169,238,1,3,0,171,238,1,187,238,1,3,0
+    .byte 240,238,1,241,238,1,9,0,0,240,1,43,240,1,9,0,48,240,1,147,240,1,9,0
+    .byte 160,240,1,174,240,1,9,0,177,240,1,191,240,1,9,0,193,240,1,207,240,1,9,0
+    .byte 209,240,1,245,240,1,9,0,0,241,1,10,241,1,5,0,11,241,1,15,241,1,9,0
+    .byte 16,241,1,46,241,1,1,0,47,241,1,47,241,1,9,0,48,241,1,105,241,1,1,0
+    .byte 106,241,1,111,241,1,9,0,112,241,1,172,241,1,1,0,173,241,1,173,241,1,9,0
+    .byte 230,241,1,2,242,1,1,0,16,242,1,59,242,1,1,0,64,242,1,72,242,1,1,0
+    .byte 80,242,1,81,242,1,1,0,96,242,1,101,242,1,9,0,0,243,1,215,246,1,9,0
+    .byte 220,246,1,236,246,1,9,0,240,246,1,252,246,1,9,0,0,247,1,118,247,1,9,0
+    .byte 123,247,1,217,247,1,9,0,224,247,1,235,247,1,9,0,240,247,1,240,247,1,9,0
+    .byte 0,248,1,11,248,1,9,0,16,248,1,71,248,1,9,0,80,248,1,89,248,1,9,0
+    .byte 96,248,1,135,248,1,9,0,144,248,1,173,248,1,9,0,176,248,1,177,248,1,9,0
+    .byte 0,249,1,83,250,1,9,0,96,250,1,109,250,1,9,0,112,250,1,124,250,1,9,0
+    .byte 128,250,1,136,250,1,9,0,144,250,1,189,250,1,9,0,191,250,1,197,250,1,9,0
+    .byte 206,250,1,219,250,1,9,0,224,250,1,232,250,1,9,0,240,250,1,248,250,1,9,0
+    .byte 0,251,1,146,251,1,9,0,148,251,1,202,251,1,9,0,240,251,1,249,251,1,5,0
+    .byte 0,0,2,223,166,2,1,0,0,167,2,57,183,2,1,0,64,183,2,29,184,2,1,0
+    .byte 32,184,2,161,206,2,1,0,176,206,2,224,235,2,1,0,0,248,2,29,250,2,1,0
+    .byte 0,0,3,74,19,3,1,0,80,19,3,175,35,3,1,0,1,0,14,1,0,14,10,0
+    .byte 32,0,14,127,0,14,10,0,0,1,14,239,1,14,11,0,0,0,15,253,255,15,1,0
+    .byte 0,0,16,253,255,16,1,0
+.Lw34_bidi_n: .byte 215,5,0,0,0,0,0,0
+# joining ranges=506
+yev_w34_joining_table:
+    .byte 173,0,0,173,0,0,84,0,0,3,0,111,3,0,84,0,131,4,0,137,4,0,84,0
+    .byte 145,5,0,189,5,0,84,0,191,5,0,191,5,0,84,0,193,5,0,194,5,0,84,0
+    .byte 196,5,0,197,5,0,84,0,199,5,0,199,5,0,84,0,16,6,0,26,6,0,84,0
+    .byte 28,6,0,28,6,0,84,0,32,6,0,32,6,0,68,0,34,6,0,37,6,0,82,0
+    .byte 38,6,0,38,6,0,68,0,39,6,0,39,6,0,82,0,40,6,0,40,6,0,68,0
+    .byte 41,6,0,41,6,0,82,0,42,6,0,46,6,0,68,0,47,6,0,50,6,0,82,0
+    .byte 51,6,0,63,6,0,68,0,64,6,0,64,6,0,67,0,65,6,0,71,6,0,68,0
+    .byte 72,6,0,72,6,0,82,0,73,6,0,74,6,0,68,0,75,6,0,95,6,0,84,0
+    .byte 110,6,0,111,6,0,68,0,112,6,0,112,6,0,84,0,113,6,0,115,6,0,82,0
+    .byte 117,6,0,119,6,0,82,0,120,6,0,135,6,0,68,0,136,6,0,153,6,0,82,0
+    .byte 154,6,0,191,6,0,68,0,192,6,0,192,6,0,82,0,193,6,0,194,6,0,68,0
+    .byte 195,6,0,203,6,0,82,0,204,6,0,204,6,0,68,0,205,6,0,205,6,0,82,0
+    .byte 206,6,0,206,6,0,68,0,207,6,0,207,6,0,82,0,208,6,0,209,6,0,68,0
+    .byte 210,6,0,211,6,0,82,0,213,6,0,213,6,0,82,0,214,6,0,220,6,0,84,0
+    .byte 223,6,0,228,6,0,84,0,231,6,0,232,6,0,84,0,234,6,0,237,6,0,84,0
+    .byte 238,6,0,239,6,0,82,0,250,6,0,252,6,0,68,0,255,6,0,255,6,0,68,0
+    .byte 15,7,0,15,7,0,84,0,16,7,0,16,7,0,82,0,17,7,0,17,7,0,84,0
+    .byte 18,7,0,20,7,0,68,0,21,7,0,25,7,0,82,0,26,7,0,29,7,0,68,0
+    .byte 30,7,0,30,7,0,82,0,31,7,0,39,7,0,68,0,40,7,0,40,7,0,82,0
+    .byte 41,7,0,41,7,0,68,0,42,7,0,42,7,0,82,0,43,7,0,43,7,0,68,0
+    .byte 44,7,0,44,7,0,82,0,45,7,0,46,7,0,68,0,47,7,0,47,7,0,82,0
+    .byte 48,7,0,74,7,0,84,0,77,7,0,77,7,0,82,0,78,7,0,88,7,0,68,0
+    .byte 89,7,0,91,7,0,82,0,92,7,0,106,7,0,68,0,107,7,0,108,7,0,82,0
+    .byte 109,7,0,112,7,0,68,0,113,7,0,113,7,0,82,0,114,7,0,114,7,0,68,0
+    .byte 115,7,0,116,7,0,82,0,117,7,0,119,7,0,68,0,120,7,0,121,7,0,82,0
+    .byte 122,7,0,127,7,0,68,0,166,7,0,176,7,0,84,0,202,7,0,234,7,0,68,0
+    .byte 235,7,0,243,7,0,84,0,250,7,0,250,7,0,67,0,253,7,0,253,7,0,84,0
+    .byte 22,8,0,25,8,0,84,0,27,8,0,35,8,0,84,0,37,8,0,39,8,0,84,0
+    .byte 41,8,0,45,8,0,84,0,64,8,0,64,8,0,82,0,65,8,0,69,8,0,68,0
+    .byte 70,8,0,71,8,0,82,0,72,8,0,72,8,0,68,0,73,8,0,73,8,0,82,0
+    .byte 74,8,0,83,8,0,68,0,84,8,0,84,8,0,82,0,85,8,0,85,8,0,68,0
+    .byte 86,8,0,88,8,0,82,0,89,8,0,91,8,0,84,0,96,8,0,96,8,0,68,0
+    .byte 98,8,0,101,8,0,68,0,103,8,0,103,8,0,82,0,104,8,0,104,8,0,68,0
+    .byte 105,8,0,106,8,0,82,0,112,8,0,130,8,0,82,0,131,8,0,133,8,0,67,0
+    .byte 134,8,0,134,8,0,68,0,137,8,0,141,8,0,68,0,142,8,0,142,8,0,82,0
+    .byte 152,8,0,159,8,0,84,0,160,8,0,169,8,0,68,0,170,8,0,172,8,0,82,0
+    .byte 174,8,0,174,8,0,82,0,175,8,0,176,8,0,68,0,177,8,0,178,8,0,82,0
+    .byte 179,8,0,184,8,0,68,0,185,8,0,185,8,0,82,0,186,8,0,200,8,0,68,0
+    .byte 202,8,0,225,8,0,84,0,227,8,0,2,9,0,84,0,58,9,0,58,9,0,84,0
+    .byte 60,9,0,60,9,0,84,0,65,9,0,72,9,0,84,0,77,9,0,77,9,0,84,0
+    .byte 81,9,0,87,9,0,84,0,98,9,0,99,9,0,84,0,129,9,0,129,9,0,84,0
+    .byte 188,9,0,188,9,0,84,0,193,9,0,196,9,0,84,0,205,9,0,205,9,0,84,0
+    .byte 226,9,0,227,9,0,84,0,254,9,0,254,9,0,84,0,1,10,0,2,10,0,84,0
+    .byte 60,10,0,60,10,0,84,0,65,10,0,66,10,0,84,0,71,10,0,72,10,0,84,0
+    .byte 75,10,0,77,10,0,84,0,81,10,0,81,10,0,84,0,112,10,0,113,10,0,84,0
+    .byte 117,10,0,117,10,0,84,0,129,10,0,130,10,0,84,0,188,10,0,188,10,0,84,0
+    .byte 193,10,0,197,10,0,84,0,199,10,0,200,10,0,84,0,205,10,0,205,10,0,84,0
+    .byte 226,10,0,227,10,0,84,0,250,10,0,255,10,0,84,0,1,11,0,1,11,0,84,0
+    .byte 60,11,0,60,11,0,84,0,63,11,0,63,11,0,84,0,65,11,0,68,11,0,84,0
+    .byte 77,11,0,77,11,0,84,0,85,11,0,86,11,0,84,0,98,11,0,99,11,0,84,0
+    .byte 130,11,0,130,11,0,84,0,192,11,0,192,11,0,84,0,205,11,0,205,11,0,84,0
+    .byte 0,12,0,0,12,0,84,0,4,12,0,4,12,0,84,0,60,12,0,60,12,0,84,0
+    .byte 62,12,0,64,12,0,84,0,70,12,0,72,12,0,84,0,74,12,0,77,12,0,84,0
+    .byte 85,12,0,86,12,0,84,0,98,12,0,99,12,0,84,0,129,12,0,129,12,0,84,0
+    .byte 188,12,0,188,12,0,84,0,191,12,0,191,12,0,84,0,198,12,0,198,12,0,84,0
+    .byte 204,12,0,205,12,0,84,0,226,12,0,227,12,0,84,0,0,13,0,1,13,0,84,0
+    .byte 59,13,0,60,13,0,84,0,65,13,0,68,13,0,84,0,77,13,0,77,13,0,84,0
+    .byte 98,13,0,99,13,0,84,0,129,13,0,129,13,0,84,0,202,13,0,202,13,0,84,0
+    .byte 210,13,0,212,13,0,84,0,214,13,0,214,13,0,84,0,49,14,0,49,14,0,84,0
+    .byte 52,14,0,58,14,0,84,0,71,14,0,78,14,0,84,0,177,14,0,177,14,0,84,0
+    .byte 180,14,0,188,14,0,84,0,200,14,0,206,14,0,84,0,24,15,0,25,15,0,84,0
+    .byte 53,15,0,53,15,0,84,0,55,15,0,55,15,0,84,0,57,15,0,57,15,0,84,0
+    .byte 113,15,0,126,15,0,84,0,128,15,0,132,15,0,84,0,134,15,0,135,15,0,84,0
+    .byte 141,15,0,151,15,0,84,0,153,15,0,188,15,0,84,0,198,15,0,198,15,0,84,0
+    .byte 45,16,0,48,16,0,84,0,50,16,0,55,16,0,84,0,57,16,0,58,16,0,84,0
+    .byte 61,16,0,62,16,0,84,0,88,16,0,89,16,0,84,0,94,16,0,96,16,0,84,0
+    .byte 113,16,0,116,16,0,84,0,130,16,0,130,16,0,84,0,133,16,0,134,16,0,84,0
+    .byte 141,16,0,141,16,0,84,0,157,16,0,157,16,0,84,0,93,19,0,95,19,0,84,0
+    .byte 18,23,0,20,23,0,84,0,50,23,0,51,23,0,84,0,82,23,0,83,23,0,84,0
+    .byte 114,23,0,115,23,0,84,0,180,23,0,181,23,0,84,0,183,23,0,189,23,0,84,0
+    .byte 198,23,0,198,23,0,84,0,201,23,0,211,23,0,84,0,221,23,0,221,23,0,84,0
+    .byte 7,24,0,7,24,0,68,0,10,24,0,10,24,0,67,0,11,24,0,13,24,0,84,0
+    .byte 15,24,0,15,24,0,84,0,32,24,0,120,24,0,68,0,133,24,0,134,24,0,84,0
+    .byte 135,24,0,168,24,0,68,0,169,24,0,169,24,0,84,0,170,24,0,170,24,0,68,0
+    .byte 32,25,0,34,25,0,84,0,39,25,0,40,25,0,84,0,50,25,0,50,25,0,84,0
+    .byte 57,25,0,59,25,0,84,0,23,26,0,24,26,0,84,0,27,26,0,27,26,0,84,0
+    .byte 86,26,0,86,26,0,84,0,88,26,0,94,26,0,84,0,96,26,0,96,26,0,84,0
+    .byte 98,26,0,98,26,0,84,0,101,26,0,108,26,0,84,0,115,26,0,124,26,0,84,0
+    .byte 127,26,0,127,26,0,84,0,176,26,0,206,26,0,84,0,0,27,0,3,27,0,84,0
+    .byte 52,27,0,52,27,0,84,0,54,27,0,58,27,0,84,0,60,27,0,60,27,0,84,0
+    .byte 66,27,0,66,27,0,84,0,107,27,0,115,27,0,84,0,128,27,0,129,27,0,84,0
+    .byte 162,27,0,165,27,0,84,0,168,27,0,169,27,0,84,0,171,27,0,173,27,0,84,0
+    .byte 230,27,0,230,27,0,84,0,232,27,0,233,27,0,84,0,237,27,0,237,27,0,84,0
+    .byte 239,27,0,241,27,0,84,0,44,28,0,51,28,0,84,0,54,28,0,55,28,0,84,0
+    .byte 208,28,0,210,28,0,84,0,212,28,0,224,28,0,84,0,226,28,0,232,28,0,84,0
+    .byte 237,28,0,237,28,0,84,0,244,28,0,244,28,0,84,0,248,28,0,249,28,0,84,0
+    .byte 192,29,0,255,29,0,84,0,11,32,0,11,32,0,84,0,13,32,0,13,32,0,67,0
+    .byte 14,32,0,15,32,0,84,0,42,32,0,46,32,0,84,0,96,32,0,100,32,0,84,0
+    .byte 106,32,0,111,32,0,84,0,208,32,0,240,32,0,84,0,239,44,0,241,44,0,84,0
+    .byte 127,45,0,127,45,0,84,0,224,45,0,255,45,0,84,0,42,48,0,45,48,0,84,0
+    .byte 153,48,0,154,48,0,84,0,111,166,0,114,166,0,84,0,116,166,0,125,166,0,84,0
+    .byte 158,166,0,159,166,0,84,0,240,166,0,241,166,0,84,0,2,168,0,2,168,0,84,0
+    .byte 6,168,0,6,168,0,84,0,11,168,0,11,168,0,84,0,37,168,0,38,168,0,84,0
+    .byte 44,168,0,44,168,0,84,0,64,168,0,113,168,0,68,0,114,168,0,114,168,0,76,0
+    .byte 196,168,0,197,168,0,84,0,224,168,0,241,168,0,84,0,255,168,0,255,168,0,84,0
+    .byte 38,169,0,45,169,0,84,0,71,169,0,81,169,0,84,0,128,169,0,130,169,0,84,0
+    .byte 179,169,0,179,169,0,84,0,182,169,0,185,169,0,84,0,188,169,0,189,169,0,84,0
+    .byte 229,169,0,229,169,0,84,0,41,170,0,46,170,0,84,0,49,170,0,50,170,0,84,0
+    .byte 53,170,0,54,170,0,84,0,67,170,0,67,170,0,84,0,76,170,0,76,170,0,84,0
+    .byte 124,170,0,124,170,0,84,0,176,170,0,176,170,0,84,0,178,170,0,180,170,0,84,0
+    .byte 183,170,0,184,170,0,84,0,190,170,0,191,170,0,84,0,193,170,0,193,170,0,84,0
+    .byte 236,170,0,237,170,0,84,0,246,170,0,246,170,0,84,0,229,171,0,229,171,0,84,0
+    .byte 232,171,0,232,171,0,84,0,237,171,0,237,171,0,84,0,30,251,0,30,251,0,84,0
+    .byte 0,254,0,15,254,0,84,0,32,254,0,47,254,0,84,0,255,254,0,255,254,0,84,0
+    .byte 249,255,0,251,255,0,84,0,253,1,1,253,1,1,84,0,224,2,1,224,2,1,84,0
+    .byte 118,3,1,122,3,1,84,0,1,10,1,3,10,1,84,0,5,10,1,6,10,1,84,0
+    .byte 12,10,1,15,10,1,84,0,56,10,1,58,10,1,84,0,63,10,1,63,10,1,84,0
+    .byte 192,10,1,196,10,1,68,0,197,10,1,197,10,1,82,0,199,10,1,199,10,1,82,0
+    .byte 201,10,1,202,10,1,82,0,205,10,1,205,10,1,76,0,206,10,1,210,10,1,82,0
+    .byte 211,10,1,214,10,1,68,0,215,10,1,215,10,1,76,0,216,10,1,220,10,1,68,0
+    .byte 221,10,1,221,10,1,82,0,222,10,1,224,10,1,68,0,225,10,1,225,10,1,82,0
+    .byte 228,10,1,228,10,1,82,0,229,10,1,230,10,1,84,0,235,10,1,238,10,1,68,0
+    .byte 239,10,1,239,10,1,82,0,128,11,1,128,11,1,68,0,129,11,1,129,11,1,82,0
+    .byte 130,11,1,130,11,1,68,0,131,11,1,133,11,1,82,0,134,11,1,136,11,1,68,0
+    .byte 137,11,1,137,11,1,82,0,138,11,1,139,11,1,68,0,140,11,1,140,11,1,82,0
+    .byte 141,11,1,141,11,1,68,0,142,11,1,143,11,1,82,0,144,11,1,144,11,1,68,0
+    .byte 145,11,1,145,11,1,82,0,169,11,1,172,11,1,82,0,173,11,1,174,11,1,68,0
+    .byte 0,13,1,0,13,1,76,0,1,13,1,33,13,1,68,0,34,13,1,34,13,1,82,0
+    .byte 35,13,1,35,13,1,68,0,36,13,1,39,13,1,84,0,171,14,1,172,14,1,84,0
+    .byte 253,14,1,255,14,1,84,0,48,15,1,50,15,1,68,0,51,15,1,51,15,1,82,0
+    .byte 52,15,1,68,15,1,68,0,70,15,1,80,15,1,84,0,81,15,1,83,15,1,68,0
+    .byte 84,15,1,84,15,1,82,0,112,15,1,115,15,1,68,0,116,15,1,117,15,1,82,0
+    .byte 118,15,1,129,15,1,68,0,130,15,1,133,15,1,84,0,176,15,1,176,15,1,68,0
+    .byte 178,15,1,179,15,1,68,0,180,15,1,182,15,1,82,0,184,15,1,184,15,1,68,0
+    .byte 185,15,1,186,15,1,82,0,187,15,1,188,15,1,68,0,189,15,1,189,15,1,82,0
+    .byte 190,15,1,191,15,1,68,0,193,15,1,193,15,1,68,0,194,15,1,195,15,1,82,0
+    .byte 196,15,1,196,15,1,68,0,201,15,1,201,15,1,82,0,202,15,1,202,15,1,68,0
+    .byte 203,15,1,203,15,1,76,0,1,16,1,1,16,1,84,0,56,16,1,70,16,1,84,0
+    .byte 112,16,1,112,16,1,84,0,115,16,1,116,16,1,84,0,127,16,1,129,16,1,84,0
+    .byte 179,16,1,182,16,1,84,0,185,16,1,186,16,1,84,0,194,16,1,194,16,1,84,0
+    .byte 0,17,1,2,17,1,84,0,39,17,1,43,17,1,84,0,45,17,1,52,17,1,84,0
+    .byte 115,17,1,115,17,1,84,0,128,17,1,129,17,1,84,0,182,17,1,190,17,1,84,0
+    .byte 201,17,1,204,17,1,84,0,207,17,1,207,17,1,84,0,47,18,1,49,18,1,84,0
+    .byte 52,18,1,52,18,1,84,0,54,18,1,55,18,1,84,0,62,18,1,62,18,1,84,0
+    .byte 65,18,1,65,18,1,84,0,223,18,1,223,18,1,84,0,227,18,1,234,18,1,84,0
+    .byte 0,19,1,1,19,1,84,0,59,19,1,60,19,1,84,0,64,19,1,64,19,1,84,0
+    .byte 102,19,1,108,19,1,84,0,112,19,1,116,19,1,84,0,56,20,1,63,20,1,84,0
+    .byte 66,20,1,68,20,1,84,0,70,20,1,70,20,1,84,0,94,20,1,94,20,1,84,0
+    .byte 179,20,1,184,20,1,84,0,186,20,1,186,20,1,84,0,191,20,1,192,20,1,84,0
+    .byte 194,20,1,195,20,1,84,0,178,21,1,181,21,1,84,0,188,21,1,189,21,1,84,0
+    .byte 191,21,1,192,21,1,84,0,220,21,1,221,21,1,84,0,51,22,1,58,22,1,84,0
+    .byte 61,22,1,61,22,1,84,0,63,22,1,64,22,1,84,0,171,22,1,171,22,1,84,0
+    .byte 173,22,1,173,22,1,84,0,176,22,1,181,22,1,84,0,183,22,1,183,22,1,84,0
+    .byte 29,23,1,31,23,1,84,0,34,23,1,37,23,1,84,0,39,23,1,43,23,1,84,0
+    .byte 47,24,1,55,24,1,84,0,57,24,1,58,24,1,84,0,59,25,1,60,25,1,84,0
+    .byte 62,25,1,62,25,1,84,0,67,25,1,67,25,1,84,0,212,25,1,215,25,1,84,0
+    .byte 218,25,1,219,25,1,84,0,224,25,1,224,25,1,84,0,1,26,1,10,26,1,84,0
+    .byte 51,26,1,56,26,1,84,0,59,26,1,62,26,1,84,0,71,26,1,71,26,1,84,0
+    .byte 81,26,1,86,26,1,84,0,89,26,1,91,26,1,84,0,138,26,1,150,26,1,84,0
+    .byte 152,26,1,153,26,1,84,0,48,28,1,54,28,1,84,0,56,28,1,61,28,1,84,0
+    .byte 63,28,1,63,28,1,84,0,146,28,1,167,28,1,84,0,170,28,1,176,28,1,84,0
+    .byte 178,28,1,179,28,1,84,0,181,28,1,182,28,1,84,0,49,29,1,54,29,1,84,0
+    .byte 58,29,1,58,29,1,84,0,60,29,1,61,29,1,84,0,63,29,1,69,29,1,84,0
+    .byte 71,29,1,71,29,1,84,0,144,29,1,145,29,1,84,0,149,29,1,149,29,1,84,0
+    .byte 151,29,1,151,29,1,84,0,243,30,1,244,30,1,84,0,0,31,1,1,31,1,84,0
+    .byte 54,31,1,58,31,1,84,0,64,31,1,64,31,1,84,0,66,31,1,66,31,1,84,0
+    .byte 48,52,1,64,52,1,84,0,71,52,1,85,52,1,84,0,240,106,1,244,106,1,84,0
+    .byte 48,107,1,54,107,1,84,0,79,111,1,79,111,1,84,0,143,111,1,146,111,1,84,0
+    .byte 228,111,1,228,111,1,84,0,157,188,1,158,188,1,84,0,160,188,1,163,188,1,84,0
+    .byte 0,207,1,45,207,1,84,0,48,207,1,70,207,1,84,0,103,209,1,105,209,1,84,0
+    .byte 115,209,1,130,209,1,84,0,133,209,1,139,209,1,84,0,170,209,1,173,209,1,84,0
+    .byte 66,210,1,68,210,1,84,0,0,218,1,54,218,1,84,0,59,218,1,108,218,1,84,0
+    .byte 117,218,1,117,218,1,84,0,132,218,1,132,218,1,84,0,155,218,1,159,218,1,84,0
+    .byte 161,218,1,175,218,1,84,0,0,224,1,6,224,1,84,0,8,224,1,24,224,1,84,0
+    .byte 27,224,1,33,224,1,84,0,35,224,1,36,224,1,84,0,38,224,1,42,224,1,84,0
+    .byte 143,224,1,143,224,1,84,0,48,225,1,54,225,1,84,0,174,226,1,174,226,1,84,0
+    .byte 236,226,1,239,226,1,84,0,236,228,1,239,228,1,84,0,208,232,1,214,232,1,84,0
+    .byte 0,233,1,67,233,1,68,0,68,233,1,75,233,1,84,0,1,0,14,1,0,14,84,0
+    .byte 32,0,14,127,0,14,84,0,0,1,14,239,1,14,84,0
+.Lw34_joining_n: .byte 250,1,0,0,0,0,0,0
+# ccc ranges=388
+yev_w34_ccc_table:
+    .byte 0,3,0,20,3,0,230,0,21,3,0,21,3,0,232,0,22,3,0,25,3,0,220,0
+    .byte 26,3,0,26,3,0,232,0,27,3,0,27,3,0,216,0,28,3,0,32,3,0,220,0
+    .byte 33,3,0,34,3,0,202,0,35,3,0,38,3,0,220,0,39,3,0,40,3,0,202,0
+    .byte 41,3,0,51,3,0,220,0,52,3,0,56,3,0,1,0,57,3,0,60,3,0,220,0
+    .byte 61,3,0,68,3,0,230,0,69,3,0,69,3,0,240,0,70,3,0,70,3,0,230,0
+    .byte 71,3,0,73,3,0,220,0,74,3,0,76,3,0,230,0,77,3,0,78,3,0,220,0
+    .byte 80,3,0,82,3,0,230,0,83,3,0,86,3,0,220,0,87,3,0,87,3,0,230,0
+    .byte 88,3,0,88,3,0,232,0,89,3,0,90,3,0,220,0,91,3,0,91,3,0,230,0
+    .byte 92,3,0,92,3,0,233,0,93,3,0,94,3,0,234,0,95,3,0,95,3,0,233,0
+    .byte 96,3,0,97,3,0,234,0,98,3,0,98,3,0,233,0,99,3,0,111,3,0,230,0
+    .byte 131,4,0,135,4,0,230,0,145,5,0,145,5,0,220,0,146,5,0,149,5,0,230,0
+    .byte 150,5,0,150,5,0,220,0,151,5,0,153,5,0,230,0,154,5,0,154,5,0,222,0
+    .byte 155,5,0,155,5,0,220,0,156,5,0,161,5,0,230,0,162,5,0,167,5,0,220,0
+    .byte 168,5,0,169,5,0,230,0,170,5,0,170,5,0,220,0,171,5,0,172,5,0,230,0
+    .byte 173,5,0,173,5,0,222,0,174,5,0,174,5,0,228,0,175,5,0,175,5,0,230,0
+    .byte 176,5,0,176,5,0,10,0,177,5,0,177,5,0,11,0,178,5,0,178,5,0,12,0
+    .byte 179,5,0,179,5,0,13,0,180,5,0,180,5,0,14,0,181,5,0,181,5,0,15,0
+    .byte 182,5,0,182,5,0,16,0,183,5,0,183,5,0,17,0,184,5,0,184,5,0,18,0
+    .byte 185,5,0,186,5,0,19,0,187,5,0,187,5,0,20,0,188,5,0,188,5,0,21,0
+    .byte 189,5,0,189,5,0,22,0,191,5,0,191,5,0,23,0,193,5,0,193,5,0,24,0
+    .byte 194,5,0,194,5,0,25,0,196,5,0,196,5,0,230,0,197,5,0,197,5,0,220,0
+    .byte 199,5,0,199,5,0,18,0,16,6,0,23,6,0,230,0,24,6,0,24,6,0,30,0
+    .byte 25,6,0,25,6,0,31,0,26,6,0,26,6,0,32,0,75,6,0,75,6,0,27,0
+    .byte 76,6,0,76,6,0,28,0,77,6,0,77,6,0,29,0,78,6,0,78,6,0,30,0
+    .byte 79,6,0,79,6,0,31,0,80,6,0,80,6,0,32,0,81,6,0,81,6,0,33,0
+    .byte 82,6,0,82,6,0,34,0,83,6,0,84,6,0,230,0,85,6,0,86,6,0,220,0
+    .byte 87,6,0,91,6,0,230,0,92,6,0,92,6,0,220,0,93,6,0,94,6,0,230,0
+    .byte 95,6,0,95,6,0,220,0,112,6,0,112,6,0,35,0,214,6,0,220,6,0,230,0
+    .byte 223,6,0,226,6,0,230,0,227,6,0,227,6,0,220,0,228,6,0,228,6,0,230,0
+    .byte 231,6,0,232,6,0,230,0,234,6,0,234,6,0,220,0,235,6,0,236,6,0,230,0
+    .byte 237,6,0,237,6,0,220,0,17,7,0,17,7,0,36,0,48,7,0,48,7,0,230,0
+    .byte 49,7,0,49,7,0,220,0,50,7,0,51,7,0,230,0,52,7,0,52,7,0,220,0
+    .byte 53,7,0,54,7,0,230,0,55,7,0,57,7,0,220,0,58,7,0,58,7,0,230,0
+    .byte 59,7,0,60,7,0,220,0,61,7,0,61,7,0,230,0,62,7,0,62,7,0,220,0
+    .byte 63,7,0,65,7,0,230,0,66,7,0,66,7,0,220,0,67,7,0,67,7,0,230,0
+    .byte 68,7,0,68,7,0,220,0,69,7,0,69,7,0,230,0,70,7,0,70,7,0,220,0
+    .byte 71,7,0,71,7,0,230,0,72,7,0,72,7,0,220,0,73,7,0,74,7,0,230,0
+    .byte 235,7,0,241,7,0,230,0,242,7,0,242,7,0,220,0,243,7,0,243,7,0,230,0
+    .byte 253,7,0,253,7,0,220,0,22,8,0,25,8,0,230,0,27,8,0,35,8,0,230,0
+    .byte 37,8,0,39,8,0,230,0,41,8,0,45,8,0,230,0,89,8,0,91,8,0,220,0
+    .byte 152,8,0,152,8,0,230,0,153,8,0,155,8,0,220,0,156,8,0,159,8,0,230,0
+    .byte 202,8,0,206,8,0,230,0,207,8,0,211,8,0,220,0,212,8,0,225,8,0,230,0
+    .byte 227,8,0,227,8,0,220,0,228,8,0,229,8,0,230,0,230,8,0,230,8,0,220,0
+    .byte 231,8,0,232,8,0,230,0,233,8,0,233,8,0,220,0,234,8,0,236,8,0,230,0
+    .byte 237,8,0,239,8,0,220,0,240,8,0,240,8,0,27,0,241,8,0,241,8,0,28,0
+    .byte 242,8,0,242,8,0,29,0,243,8,0,245,8,0,230,0,246,8,0,246,8,0,220,0
+    .byte 247,8,0,248,8,0,230,0,249,8,0,250,8,0,220,0,251,8,0,255,8,0,230,0
+    .byte 60,9,0,60,9,0,7,0,77,9,0,77,9,0,9,0,81,9,0,81,9,0,230,0
+    .byte 82,9,0,82,9,0,220,0,83,9,0,84,9,0,230,0,188,9,0,188,9,0,7,0
+    .byte 205,9,0,205,9,0,9,0,254,9,0,254,9,0,230,0,60,10,0,60,10,0,7,0
+    .byte 77,10,0,77,10,0,9,0,188,10,0,188,10,0,7,0,205,10,0,205,10,0,9,0
+    .byte 60,11,0,60,11,0,7,0,77,11,0,77,11,0,9,0,205,11,0,205,11,0,9,0
+    .byte 60,12,0,60,12,0,7,0,77,12,0,77,12,0,9,0,85,12,0,85,12,0,84,0
+    .byte 86,12,0,86,12,0,91,0,188,12,0,188,12,0,7,0,205,12,0,205,12,0,9,0
+    .byte 59,13,0,60,13,0,9,0,77,13,0,77,13,0,9,0,202,13,0,202,13,0,9,0
+    .byte 56,14,0,57,14,0,103,0,58,14,0,58,14,0,9,0,72,14,0,75,14,0,107,0
+    .byte 184,14,0,185,14,0,118,0,186,14,0,186,14,0,9,0,200,14,0,203,14,0,122,0
+    .byte 24,15,0,25,15,0,220,0,53,15,0,53,15,0,220,0,55,15,0,55,15,0,220,0
+    .byte 57,15,0,57,15,0,216,0,113,15,0,113,15,0,129,0,114,15,0,114,15,0,130,0
+    .byte 116,15,0,116,15,0,132,0,122,15,0,125,15,0,130,0,128,15,0,128,15,0,130,0
+    .byte 130,15,0,131,15,0,230,0,132,15,0,132,15,0,9,0,134,15,0,135,15,0,230,0
+    .byte 198,15,0,198,15,0,220,0,55,16,0,55,16,0,7,0,57,16,0,58,16,0,9,0
+    .byte 141,16,0,141,16,0,220,0,93,19,0,95,19,0,230,0,20,23,0,21,23,0,9,0
+    .byte 52,23,0,52,23,0,9,0,210,23,0,210,23,0,9,0,221,23,0,221,23,0,230,0
+    .byte 169,24,0,169,24,0,228,0,57,25,0,57,25,0,222,0,58,25,0,58,25,0,230,0
+    .byte 59,25,0,59,25,0,220,0,23,26,0,23,26,0,230,0,24,26,0,24,26,0,220,0
+    .byte 96,26,0,96,26,0,9,0,117,26,0,124,26,0,230,0,127,26,0,127,26,0,220,0
+    .byte 176,26,0,180,26,0,230,0,181,26,0,186,26,0,220,0,187,26,0,188,26,0,230,0
+    .byte 189,26,0,189,26,0,220,0,191,26,0,192,26,0,220,0,193,26,0,194,26,0,230,0
+    .byte 195,26,0,196,26,0,220,0,197,26,0,201,26,0,230,0,202,26,0,202,26,0,220,0
+    .byte 203,26,0,206,26,0,230,0,52,27,0,52,27,0,7,0,68,27,0,68,27,0,9,0
+    .byte 107,27,0,107,27,0,230,0,108,27,0,108,27,0,220,0,109,27,0,115,27,0,230,0
+    .byte 170,27,0,171,27,0,9,0,230,27,0,230,27,0,7,0,242,27,0,243,27,0,9,0
+    .byte 55,28,0,55,28,0,7,0,208,28,0,210,28,0,230,0,212,28,0,212,28,0,1,0
+    .byte 213,28,0,217,28,0,220,0,218,28,0,219,28,0,230,0,220,28,0,223,28,0,220,0
+    .byte 224,28,0,224,28,0,230,0,226,28,0,232,28,0,1,0,237,28,0,237,28,0,220,0
+    .byte 244,28,0,244,28,0,230,0,248,28,0,249,28,0,230,0,192,29,0,193,29,0,230,0
+    .byte 194,29,0,194,29,0,220,0,195,29,0,201,29,0,230,0,202,29,0,202,29,0,220,0
+    .byte 203,29,0,204,29,0,230,0,205,29,0,205,29,0,234,0,206,29,0,206,29,0,214,0
+    .byte 207,29,0,207,29,0,220,0,208,29,0,208,29,0,202,0,209,29,0,245,29,0,230,0
+    .byte 246,29,0,246,29,0,232,0,247,29,0,248,29,0,228,0,249,29,0,249,29,0,220,0
+    .byte 250,29,0,250,29,0,218,0,251,29,0,251,29,0,230,0,252,29,0,252,29,0,233,0
+    .byte 253,29,0,253,29,0,220,0,254,29,0,254,29,0,230,0,255,29,0,255,29,0,220,0
+    .byte 208,32,0,209,32,0,230,0,210,32,0,211,32,0,1,0,212,32,0,215,32,0,230,0
+    .byte 216,32,0,218,32,0,1,0,219,32,0,220,32,0,230,0,225,32,0,225,32,0,230,0
+    .byte 229,32,0,230,32,0,1,0,231,32,0,231,32,0,230,0,232,32,0,232,32,0,220,0
+    .byte 233,32,0,233,32,0,230,0,234,32,0,235,32,0,1,0,236,32,0,239,32,0,220,0
+    .byte 240,32,0,240,32,0,230,0,239,44,0,241,44,0,230,0,127,45,0,127,45,0,9,0
+    .byte 224,45,0,255,45,0,230,0,42,48,0,42,48,0,218,0,43,48,0,43,48,0,228,0
+    .byte 44,48,0,44,48,0,232,0,45,48,0,45,48,0,222,0,46,48,0,47,48,0,224,0
+    .byte 153,48,0,154,48,0,8,0,111,166,0,111,166,0,230,0,116,166,0,125,166,0,230,0
+    .byte 158,166,0,159,166,0,230,0,240,166,0,241,166,0,230,0,6,168,0,6,168,0,9,0
+    .byte 44,168,0,44,168,0,9,0,196,168,0,196,168,0,9,0,224,168,0,241,168,0,230,0
+    .byte 43,169,0,45,169,0,220,0,83,169,0,83,169,0,9,0,179,169,0,179,169,0,7,0
+    .byte 192,169,0,192,169,0,9,0,176,170,0,176,170,0,230,0,178,170,0,179,170,0,230,0
+    .byte 180,170,0,180,170,0,220,0,183,170,0,184,170,0,230,0,190,170,0,191,170,0,230,0
+    .byte 193,170,0,193,170,0,230,0,246,170,0,246,170,0,9,0,237,171,0,237,171,0,9,0
+    .byte 30,251,0,30,251,0,26,0,32,254,0,38,254,0,230,0,39,254,0,45,254,0,220,0
+    .byte 46,254,0,47,254,0,230,0,253,1,1,253,1,1,220,0,224,2,1,224,2,1,220,0
+    .byte 118,3,1,122,3,1,230,0,13,10,1,13,10,1,220,0,15,10,1,15,10,1,230,0
+    .byte 56,10,1,56,10,1,230,0,57,10,1,57,10,1,1,0,58,10,1,58,10,1,220,0
+    .byte 63,10,1,63,10,1,9,0,229,10,1,229,10,1,230,0,230,10,1,230,10,1,220,0
+    .byte 36,13,1,39,13,1,230,0,171,14,1,172,14,1,230,0,253,14,1,255,14,1,220,0
+    .byte 70,15,1,71,15,1,220,0,72,15,1,74,15,1,230,0,75,15,1,75,15,1,220,0
+    .byte 76,15,1,76,15,1,230,0,77,15,1,80,15,1,220,0,130,15,1,130,15,1,230,0
+    .byte 131,15,1,131,15,1,220,0,132,15,1,132,15,1,230,0,133,15,1,133,15,1,220,0
+    .byte 70,16,1,70,16,1,9,0,112,16,1,112,16,1,9,0,127,16,1,127,16,1,9,0
+    .byte 185,16,1,185,16,1,9,0,186,16,1,186,16,1,7,0,0,17,1,2,17,1,230,0
+    .byte 51,17,1,52,17,1,9,0,115,17,1,115,17,1,7,0,192,17,1,192,17,1,9,0
+    .byte 202,17,1,202,17,1,7,0,53,18,1,53,18,1,9,0,54,18,1,54,18,1,7,0
+    .byte 233,18,1,233,18,1,7,0,234,18,1,234,18,1,9,0,59,19,1,60,19,1,7,0
+    .byte 77,19,1,77,19,1,9,0,102,19,1,108,19,1,230,0,112,19,1,116,19,1,230,0
+    .byte 66,20,1,66,20,1,9,0,70,20,1,70,20,1,7,0,94,20,1,94,20,1,230,0
+    .byte 194,20,1,194,20,1,9,0,195,20,1,195,20,1,7,0,191,21,1,191,21,1,9,0
+    .byte 192,21,1,192,21,1,7,0,63,22,1,63,22,1,9,0,182,22,1,182,22,1,9,0
+    .byte 183,22,1,183,22,1,7,0,43,23,1,43,23,1,9,0,57,24,1,57,24,1,9,0
+    .byte 58,24,1,58,24,1,7,0,61,25,1,62,25,1,9,0,67,25,1,67,25,1,7,0
+    .byte 224,25,1,224,25,1,9,0,52,26,1,52,26,1,9,0,71,26,1,71,26,1,9,0
+    .byte 153,26,1,153,26,1,9,0,63,28,1,63,28,1,9,0,66,29,1,66,29,1,7,0
+    .byte 68,29,1,69,29,1,9,0,151,29,1,151,29,1,9,0,65,31,1,66,31,1,9,0
+    .byte 240,106,1,244,106,1,1,0,48,107,1,54,107,1,230,0,240,111,1,241,111,1,6,0
+    .byte 158,188,1,158,188,1,1,0,101,209,1,102,209,1,216,0,103,209,1,105,209,1,1,0
+    .byte 109,209,1,109,209,1,226,0,110,209,1,114,209,1,216,0,123,209,1,130,209,1,220,0
+    .byte 133,209,1,137,209,1,230,0,138,209,1,139,209,1,220,0,170,209,1,173,209,1,230,0
+    .byte 66,210,1,68,210,1,230,0,0,224,1,6,224,1,230,0,8,224,1,24,224,1,230,0
+    .byte 27,224,1,33,224,1,230,0,35,224,1,36,224,1,230,0,38,224,1,42,224,1,230,0
+    .byte 143,224,1,143,224,1,230,0,48,225,1,54,225,1,230,0,174,226,1,174,226,1,230,0
+    .byte 236,226,1,239,226,1,230,0,236,228,1,237,228,1,232,0,238,228,1,238,228,1,220,0
+    .byte 239,228,1,239,228,1,230,0,208,232,1,214,232,1,220,0,68,233,1,73,233,1,230,0
+    .byte 74,233,1,74,233,1,7,0
+.Lw34_ccc_n: .byte 132,1,0,0,0,0,0,0
+# mark ranges=310
+yev_w34_mark_table:
+    .byte 0,3,0,111,3,0,131,4,0,137,4,0,145,5,0,189,5,0,191,5,0,191,5,0
+    .byte 193,5,0,194,5,0,196,5,0,197,5,0,199,5,0,199,5,0,16,6,0,26,6,0
+    .byte 75,6,0,95,6,0,112,6,0,112,6,0,214,6,0,220,6,0,223,6,0,228,6,0
+    .byte 231,6,0,232,6,0,234,6,0,237,6,0,17,7,0,17,7,0,48,7,0,74,7,0
+    .byte 166,7,0,176,7,0,235,7,0,243,7,0,253,7,0,253,7,0,22,8,0,25,8,0
+    .byte 27,8,0,35,8,0,37,8,0,39,8,0,41,8,0,45,8,0,89,8,0,91,8,0
+    .byte 152,8,0,159,8,0,202,8,0,225,8,0,227,8,0,3,9,0,58,9,0,60,9,0
+    .byte 62,9,0,79,9,0,81,9,0,87,9,0,98,9,0,99,9,0,129,9,0,131,9,0
+    .byte 188,9,0,188,9,0,190,9,0,196,9,0,199,9,0,200,9,0,203,9,0,205,9,0
+    .byte 215,9,0,215,9,0,226,9,0,227,9,0,254,9,0,254,9,0,1,10,0,3,10,0
+    .byte 60,10,0,60,10,0,62,10,0,66,10,0,71,10,0,72,10,0,75,10,0,77,10,0
+    .byte 81,10,0,81,10,0,112,10,0,113,10,0,117,10,0,117,10,0,129,10,0,131,10,0
+    .byte 188,10,0,188,10,0,190,10,0,197,10,0,199,10,0,201,10,0,203,10,0,205,10,0
+    .byte 226,10,0,227,10,0,250,10,0,255,10,0,1,11,0,3,11,0,60,11,0,60,11,0
+    .byte 62,11,0,68,11,0,71,11,0,72,11,0,75,11,0,77,11,0,85,11,0,87,11,0
+    .byte 98,11,0,99,11,0,130,11,0,130,11,0,190,11,0,194,11,0,198,11,0,200,11,0
+    .byte 202,11,0,205,11,0,215,11,0,215,11,0,0,12,0,4,12,0,60,12,0,60,12,0
+    .byte 62,12,0,68,12,0,70,12,0,72,12,0,74,12,0,77,12,0,85,12,0,86,12,0
+    .byte 98,12,0,99,12,0,129,12,0,131,12,0,188,12,0,188,12,0,190,12,0,196,12,0
+    .byte 198,12,0,200,12,0,202,12,0,205,12,0,213,12,0,214,12,0,226,12,0,227,12,0
+    .byte 243,12,0,243,12,0,0,13,0,3,13,0,59,13,0,60,13,0,62,13,0,68,13,0
+    .byte 70,13,0,72,13,0,74,13,0,77,13,0,87,13,0,87,13,0,98,13,0,99,13,0
+    .byte 129,13,0,131,13,0,202,13,0,202,13,0,207,13,0,212,13,0,214,13,0,214,13,0
+    .byte 216,13,0,223,13,0,242,13,0,243,13,0,49,14,0,49,14,0,52,14,0,58,14,0
+    .byte 71,14,0,78,14,0,177,14,0,177,14,0,180,14,0,188,14,0,200,14,0,206,14,0
+    .byte 24,15,0,25,15,0,53,15,0,53,15,0,55,15,0,55,15,0,57,15,0,57,15,0
+    .byte 62,15,0,63,15,0,113,15,0,132,15,0,134,15,0,135,15,0,141,15,0,151,15,0
+    .byte 153,15,0,188,15,0,198,15,0,198,15,0,43,16,0,62,16,0,86,16,0,89,16,0
+    .byte 94,16,0,96,16,0,98,16,0,100,16,0,103,16,0,109,16,0,113,16,0,116,16,0
+    .byte 130,16,0,141,16,0,143,16,0,143,16,0,154,16,0,157,16,0,93,19,0,95,19,0
+    .byte 18,23,0,21,23,0,50,23,0,52,23,0,82,23,0,83,23,0,114,23,0,115,23,0
+    .byte 180,23,0,211,23,0,221,23,0,221,23,0,11,24,0,13,24,0,15,24,0,15,24,0
+    .byte 133,24,0,134,24,0,169,24,0,169,24,0,32,25,0,43,25,0,48,25,0,59,25,0
+    .byte 23,26,0,27,26,0,85,26,0,94,26,0,96,26,0,124,26,0,127,26,0,127,26,0
+    .byte 176,26,0,206,26,0,0,27,0,4,27,0,52,27,0,68,27,0,107,27,0,115,27,0
+    .byte 128,27,0,130,27,0,161,27,0,173,27,0,230,27,0,243,27,0,36,28,0,55,28,0
+    .byte 208,28,0,210,28,0,212,28,0,232,28,0,237,28,0,237,28,0,244,28,0,244,28,0
+    .byte 247,28,0,249,28,0,192,29,0,255,29,0,208,32,0,240,32,0,239,44,0,241,44,0
+    .byte 127,45,0,127,45,0,224,45,0,255,45,0,42,48,0,47,48,0,153,48,0,154,48,0
+    .byte 111,166,0,114,166,0,116,166,0,125,166,0,158,166,0,159,166,0,240,166,0,241,166,0
+    .byte 2,168,0,2,168,0,6,168,0,6,168,0,11,168,0,11,168,0,35,168,0,39,168,0
+    .byte 44,168,0,44,168,0,128,168,0,129,168,0,180,168,0,197,168,0,224,168,0,241,168,0
+    .byte 255,168,0,255,168,0,38,169,0,45,169,0,71,169,0,83,169,0,128,169,0,131,169,0
+    .byte 179,169,0,192,169,0,229,169,0,229,169,0,41,170,0,54,170,0,67,170,0,67,170,0
+    .byte 76,170,0,77,170,0,123,170,0,125,170,0,176,170,0,176,170,0,178,170,0,180,170,0
+    .byte 183,170,0,184,170,0,190,170,0,191,170,0,193,170,0,193,170,0,235,170,0,239,170,0
+    .byte 245,170,0,246,170,0,227,171,0,234,171,0,236,171,0,237,171,0,30,251,0,30,251,0
+    .byte 0,254,0,15,254,0,32,254,0,47,254,0,253,1,1,253,1,1,224,2,1,224,2,1
+    .byte 118,3,1,122,3,1,1,10,1,3,10,1,5,10,1,6,10,1,12,10,1,15,10,1
+    .byte 56,10,1,58,10,1,63,10,1,63,10,1,229,10,1,230,10,1,36,13,1,39,13,1
+    .byte 171,14,1,172,14,1,253,14,1,255,14,1,70,15,1,80,15,1,130,15,1,133,15,1
+    .byte 0,16,1,2,16,1,56,16,1,70,16,1,112,16,1,112,16,1,115,16,1,116,16,1
+    .byte 127,16,1,130,16,1,176,16,1,186,16,1,194,16,1,194,16,1,0,17,1,2,17,1
+    .byte 39,17,1,52,17,1,69,17,1,70,17,1,115,17,1,115,17,1,128,17,1,130,17,1
+    .byte 179,17,1,192,17,1,201,17,1,204,17,1,206,17,1,207,17,1,44,18,1,55,18,1
+    .byte 62,18,1,62,18,1,65,18,1,65,18,1,223,18,1,234,18,1,0,19,1,3,19,1
+    .byte 59,19,1,60,19,1,62,19,1,68,19,1,71,19,1,72,19,1,75,19,1,77,19,1
+    .byte 87,19,1,87,19,1,98,19,1,99,19,1,102,19,1,108,19,1,112,19,1,116,19,1
+    .byte 53,20,1,70,20,1,94,20,1,94,20,1,176,20,1,195,20,1,175,21,1,181,21,1
+    .byte 184,21,1,192,21,1,220,21,1,221,21,1,48,22,1,64,22,1,171,22,1,183,22,1
+    .byte 29,23,1,43,23,1,44,24,1,58,24,1,48,25,1,53,25,1,55,25,1,56,25,1
+    .byte 59,25,1,62,25,1,64,25,1,64,25,1,66,25,1,67,25,1,209,25,1,215,25,1
+    .byte 218,25,1,224,25,1,228,25,1,228,25,1,1,26,1,10,26,1,51,26,1,57,26,1
+    .byte 59,26,1,62,26,1,71,26,1,71,26,1,81,26,1,91,26,1,138,26,1,153,26,1
+    .byte 47,28,1,54,28,1,56,28,1,63,28,1,146,28,1,167,28,1,169,28,1,182,28,1
+    .byte 49,29,1,54,29,1,58,29,1,58,29,1,60,29,1,61,29,1,63,29,1,69,29,1
+    .byte 71,29,1,71,29,1,138,29,1,142,29,1,144,29,1,145,29,1,147,29,1,151,29,1
+    .byte 243,30,1,246,30,1,0,31,1,1,31,1,3,31,1,3,31,1,52,31,1,58,31,1
+    .byte 62,31,1,66,31,1,64,52,1,64,52,1,71,52,1,85,52,1,240,106,1,244,106,1
+    .byte 48,107,1,54,107,1,79,111,1,79,111,1,81,111,1,135,111,1,143,111,1,146,111,1
+    .byte 228,111,1,228,111,1,240,111,1,241,111,1,157,188,1,158,188,1,0,207,1,45,207,1
+    .byte 48,207,1,70,207,1,101,209,1,105,209,1,109,209,1,114,209,1,123,209,1,130,209,1
+    .byte 133,209,1,139,209,1,170,209,1,173,209,1,66,210,1,68,210,1,0,218,1,54,218,1
+    .byte 59,218,1,108,218,1,117,218,1,117,218,1,132,218,1,132,218,1,155,218,1,159,218,1
+    .byte 161,218,1,175,218,1,0,224,1,6,224,1,8,224,1,24,224,1,27,224,1,33,224,1
+    .byte 35,224,1,36,224,1,38,224,1,42,224,1,143,224,1,143,224,1,48,225,1,54,225,1
+    .byte 174,226,1,174,226,1,236,226,1,239,226,1,236,228,1,239,228,1,208,232,1,214,232,1
+    .byte 68,233,1,74,233,1,0,1,14,239,1,14
+.Lw34_mark_n: .byte 54,1,0,0,0,0,0,0
+# decomp entries=2061
+yev_w34_decomp_table:
+    .byte 192,0,0,0,0,0,2,0,193,0,0,2,0,0,2,0,194,0,0,4,0,0,2,0
+    .byte 195,0,0,6,0,0,2,0,196,0,0,8,0,0,2,0,197,0,0,10,0,0,2,0
+    .byte 199,0,0,12,0,0,2,0,200,0,0,14,0,0,2,0,201,0,0,16,0,0,2,0
+    .byte 202,0,0,18,0,0,2,0,203,0,0,20,0,0,2,0,204,0,0,22,0,0,2,0
+    .byte 205,0,0,24,0,0,2,0,206,0,0,26,0,0,2,0,207,0,0,28,0,0,2,0
+    .byte 209,0,0,30,0,0,2,0,210,0,0,32,0,0,2,0,211,0,0,34,0,0,2,0
+    .byte 212,0,0,36,0,0,2,0,213,0,0,38,0,0,2,0,214,0,0,40,0,0,2,0
+    .byte 217,0,0,42,0,0,2,0,218,0,0,44,0,0,2,0,219,0,0,46,0,0,2,0
+    .byte 220,0,0,48,0,0,2,0,221,0,0,50,0,0,2,0,224,0,0,52,0,0,2,0
+    .byte 225,0,0,54,0,0,2,0,226,0,0,56,0,0,2,0,227,0,0,58,0,0,2,0
+    .byte 228,0,0,60,0,0,2,0,229,0,0,62,0,0,2,0,231,0,0,64,0,0,2,0
+    .byte 232,0,0,66,0,0,2,0,233,0,0,68,0,0,2,0,234,0,0,70,0,0,2,0
+    .byte 235,0,0,72,0,0,2,0,236,0,0,74,0,0,2,0,237,0,0,76,0,0,2,0
+    .byte 238,0,0,78,0,0,2,0,239,0,0,80,0,0,2,0,241,0,0,82,0,0,2,0
+    .byte 242,0,0,84,0,0,2,0,243,0,0,86,0,0,2,0,244,0,0,88,0,0,2,0
+    .byte 245,0,0,90,0,0,2,0,246,0,0,92,0,0,2,0,249,0,0,94,0,0,2,0
+    .byte 250,0,0,96,0,0,2,0,251,0,0,98,0,0,2,0,252,0,0,100,0,0,2,0
+    .byte 253,0,0,102,0,0,2,0,255,0,0,104,0,0,2,0,0,1,0,106,0,0,2,0
+    .byte 1,1,0,108,0,0,2,0,2,1,0,110,0,0,2,0,3,1,0,112,0,0,2,0
+    .byte 4,1,0,114,0,0,2,0,5,1,0,116,0,0,2,0,6,1,0,118,0,0,2,0
+    .byte 7,1,0,120,0,0,2,0,8,1,0,122,0,0,2,0,9,1,0,124,0,0,2,0
+    .byte 10,1,0,126,0,0,2,0,11,1,0,128,0,0,2,0,12,1,0,130,0,0,2,0
+    .byte 13,1,0,132,0,0,2,0,14,1,0,134,0,0,2,0,15,1,0,136,0,0,2,0
+    .byte 18,1,0,138,0,0,2,0,19,1,0,140,0,0,2,0,20,1,0,142,0,0,2,0
+    .byte 21,1,0,144,0,0,2,0,22,1,0,146,0,0,2,0,23,1,0,148,0,0,2,0
+    .byte 24,1,0,150,0,0,2,0,25,1,0,152,0,0,2,0,26,1,0,154,0,0,2,0
+    .byte 27,1,0,156,0,0,2,0,28,1,0,158,0,0,2,0,29,1,0,160,0,0,2,0
+    .byte 30,1,0,162,0,0,2,0,31,1,0,164,0,0,2,0,32,1,0,166,0,0,2,0
+    .byte 33,1,0,168,0,0,2,0,34,1,0,170,0,0,2,0,35,1,0,172,0,0,2,0
+    .byte 36,1,0,174,0,0,2,0,37,1,0,176,0,0,2,0,40,1,0,178,0,0,2,0
+    .byte 41,1,0,180,0,0,2,0,42,1,0,182,0,0,2,0,43,1,0,184,0,0,2,0
+    .byte 44,1,0,186,0,0,2,0,45,1,0,188,0,0,2,0,46,1,0,190,0,0,2,0
+    .byte 47,1,0,192,0,0,2,0,48,1,0,194,0,0,2,0,52,1,0,196,0,0,2,0
+    .byte 53,1,0,198,0,0,2,0,54,1,0,200,0,0,2,0,55,1,0,202,0,0,2,0
+    .byte 57,1,0,204,0,0,2,0,58,1,0,206,0,0,2,0,59,1,0,208,0,0,2,0
+    .byte 60,1,0,210,0,0,2,0,61,1,0,212,0,0,2,0,62,1,0,214,0,0,2,0
+    .byte 67,1,0,216,0,0,2,0,68,1,0,218,0,0,2,0,69,1,0,220,0,0,2,0
+    .byte 70,1,0,222,0,0,2,0,71,1,0,224,0,0,2,0,72,1,0,226,0,0,2,0
+    .byte 76,1,0,228,0,0,2,0,77,1,0,230,0,0,2,0,78,1,0,232,0,0,2,0
+    .byte 79,1,0,234,0,0,2,0,80,1,0,236,0,0,2,0,81,1,0,238,0,0,2,0
+    .byte 84,1,0,240,0,0,2,0,85,1,0,242,0,0,2,0,86,1,0,244,0,0,2,0
+    .byte 87,1,0,246,0,0,2,0,88,1,0,248,0,0,2,0,89,1,0,250,0,0,2,0
+    .byte 90,1,0,252,0,0,2,0,91,1,0,254,0,0,2,0,92,1,0,0,1,0,2,0
+    .byte 93,1,0,2,1,0,2,0,94,1,0,4,1,0,2,0,95,1,0,6,1,0,2,0
+    .byte 96,1,0,8,1,0,2,0,97,1,0,10,1,0,2,0,98,1,0,12,1,0,2,0
+    .byte 99,1,0,14,1,0,2,0,100,1,0,16,1,0,2,0,101,1,0,18,1,0,2,0
+    .byte 104,1,0,20,1,0,2,0,105,1,0,22,1,0,2,0,106,1,0,24,1,0,2,0
+    .byte 107,1,0,26,1,0,2,0,108,1,0,28,1,0,2,0,109,1,0,30,1,0,2,0
+    .byte 110,1,0,32,1,0,2,0,111,1,0,34,1,0,2,0,112,1,0,36,1,0,2,0
+    .byte 113,1,0,38,1,0,2,0,114,1,0,40,1,0,2,0,115,1,0,42,1,0,2,0
+    .byte 116,1,0,44,1,0,2,0,117,1,0,46,1,0,2,0,118,1,0,48,1,0,2,0
+    .byte 119,1,0,50,1,0,2,0,120,1,0,52,1,0,2,0,121,1,0,54,1,0,2,0
+    .byte 122,1,0,56,1,0,2,0,123,1,0,58,1,0,2,0,124,1,0,60,1,0,2,0
+    .byte 125,1,0,62,1,0,2,0,126,1,0,64,1,0,2,0,160,1,0,66,1,0,2,0
+    .byte 161,1,0,68,1,0,2,0,175,1,0,70,1,0,2,0,176,1,0,72,1,0,2,0
+    .byte 205,1,0,74,1,0,2,0,206,1,0,76,1,0,2,0,207,1,0,78,1,0,2,0
+    .byte 208,1,0,80,1,0,2,0,209,1,0,82,1,0,2,0,210,1,0,84,1,0,2,0
+    .byte 211,1,0,86,1,0,2,0,212,1,0,88,1,0,2,0,213,1,0,90,1,0,3,0
+    .byte 214,1,0,93,1,0,3,0,215,1,0,96,1,0,3,0,216,1,0,99,1,0,3,0
+    .byte 217,1,0,102,1,0,3,0,218,1,0,105,1,0,3,0,219,1,0,108,1,0,3,0
+    .byte 220,1,0,111,1,0,3,0,222,1,0,114,1,0,3,0,223,1,0,117,1,0,3,0
+    .byte 224,1,0,120,1,0,3,0,225,1,0,123,1,0,3,0,226,1,0,126,1,0,2,0
+    .byte 227,1,0,128,1,0,2,0,230,1,0,130,1,0,2,0,231,1,0,132,1,0,2,0
+    .byte 232,1,0,134,1,0,2,0,233,1,0,136,1,0,2,0,234,1,0,138,1,0,2,0
+    .byte 235,1,0,140,1,0,2,0,236,1,0,142,1,0,3,0,237,1,0,145,1,0,3,0
+    .byte 238,1,0,148,1,0,2,0,239,1,0,150,1,0,2,0,240,1,0,152,1,0,2,0
+    .byte 244,1,0,154,1,0,2,0,245,1,0,156,1,0,2,0,248,1,0,158,1,0,2,0
+    .byte 249,1,0,160,1,0,2,0,250,1,0,162,1,0,3,0,251,1,0,165,1,0,3,0
+    .byte 252,1,0,168,1,0,2,0,253,1,0,170,1,0,2,0,254,1,0,172,1,0,2,0
+    .byte 255,1,0,174,1,0,2,0,0,2,0,176,1,0,2,0,1,2,0,178,1,0,2,0
+    .byte 2,2,0,180,1,0,2,0,3,2,0,182,1,0,2,0,4,2,0,184,1,0,2,0
+    .byte 5,2,0,186,1,0,2,0,6,2,0,188,1,0,2,0,7,2,0,190,1,0,2,0
+    .byte 8,2,0,192,1,0,2,0,9,2,0,194,1,0,2,0,10,2,0,196,1,0,2,0
+    .byte 11,2,0,198,1,0,2,0,12,2,0,200,1,0,2,0,13,2,0,202,1,0,2,0
+    .byte 14,2,0,204,1,0,2,0,15,2,0,206,1,0,2,0,16,2,0,208,1,0,2,0
+    .byte 17,2,0,210,1,0,2,0,18,2,0,212,1,0,2,0,19,2,0,214,1,0,2,0
+    .byte 20,2,0,216,1,0,2,0,21,2,0,218,1,0,2,0,22,2,0,220,1,0,2,0
+    .byte 23,2,0,222,1,0,2,0,24,2,0,224,1,0,2,0,25,2,0,226,1,0,2,0
+    .byte 26,2,0,228,1,0,2,0,27,2,0,230,1,0,2,0,30,2,0,232,1,0,2,0
+    .byte 31,2,0,234,1,0,2,0,38,2,0,236,1,0,2,0,39,2,0,238,1,0,2,0
+    .byte 40,2,0,240,1,0,2,0,41,2,0,242,1,0,2,0,42,2,0,244,1,0,3,0
+    .byte 43,2,0,247,1,0,3,0,44,2,0,250,1,0,3,0,45,2,0,253,1,0,3,0
+    .byte 46,2,0,0,2,0,2,0,47,2,0,2,2,0,2,0,48,2,0,4,2,0,3,0
+    .byte 49,2,0,7,2,0,3,0,50,2,0,10,2,0,2,0,51,2,0,12,2,0,2,0
+    .byte 64,3,0,14,2,0,1,0,65,3,0,15,2,0,1,0,67,3,0,16,2,0,1,0
+    .byte 68,3,0,17,2,0,2,0,116,3,0,19,2,0,1,0,126,3,0,20,2,0,1,0
+    .byte 133,3,0,21,2,0,2,0,134,3,0,23,2,0,2,0,135,3,0,25,2,0,1,0
+    .byte 136,3,0,26,2,0,2,0,137,3,0,28,2,0,2,0,138,3,0,30,2,0,2,0
+    .byte 140,3,0,32,2,0,2,0,142,3,0,34,2,0,2,0,143,3,0,36,2,0,2,0
+    .byte 144,3,0,38,2,0,3,0,170,3,0,41,2,0,2,0,171,3,0,43,2,0,2,0
+    .byte 172,3,0,45,2,0,2,0,173,3,0,47,2,0,2,0,174,3,0,49,2,0,2,0
+    .byte 175,3,0,51,2,0,2,0,176,3,0,53,2,0,3,0,202,3,0,56,2,0,2,0
+    .byte 203,3,0,58,2,0,2,0,204,3,0,60,2,0,2,0,205,3,0,62,2,0,2,0
+    .byte 206,3,0,64,2,0,2,0,211,3,0,66,2,0,2,0,212,3,0,68,2,0,2,0
+    .byte 0,4,0,70,2,0,2,0,1,4,0,72,2,0,2,0,3,4,0,74,2,0,2,0
+    .byte 7,4,0,76,2,0,2,0,12,4,0,78,2,0,2,0,13,4,0,80,2,0,2,0
+    .byte 14,4,0,82,2,0,2,0,25,4,0,84,2,0,2,0,57,4,0,86,2,0,2,0
+    .byte 80,4,0,88,2,0,2,0,81,4,0,90,2,0,2,0,83,4,0,92,2,0,2,0
+    .byte 87,4,0,94,2,0,2,0,92,4,0,96,2,0,2,0,93,4,0,98,2,0,2,0
+    .byte 94,4,0,100,2,0,2,0,118,4,0,102,2,0,2,0,119,4,0,104,2,0,2,0
+    .byte 193,4,0,106,2,0,2,0,194,4,0,108,2,0,2,0,208,4,0,110,2,0,2,0
+    .byte 209,4,0,112,2,0,2,0,210,4,0,114,2,0,2,0,211,4,0,116,2,0,2,0
+    .byte 214,4,0,118,2,0,2,0,215,4,0,120,2,0,2,0,218,4,0,122,2,0,2,0
+    .byte 219,4,0,124,2,0,2,0,220,4,0,126,2,0,2,0,221,4,0,128,2,0,2,0
+    .byte 222,4,0,130,2,0,2,0,223,4,0,132,2,0,2,0,226,4,0,134,2,0,2,0
+    .byte 227,4,0,136,2,0,2,0,228,4,0,138,2,0,2,0,229,4,0,140,2,0,2,0
+    .byte 230,4,0,142,2,0,2,0,231,4,0,144,2,0,2,0,234,4,0,146,2,0,2,0
+    .byte 235,4,0,148,2,0,2,0,236,4,0,150,2,0,2,0,237,4,0,152,2,0,2,0
+    .byte 238,4,0,154,2,0,2,0,239,4,0,156,2,0,2,0,240,4,0,158,2,0,2,0
+    .byte 241,4,0,160,2,0,2,0,242,4,0,162,2,0,2,0,243,4,0,164,2,0,2,0
+    .byte 244,4,0,166,2,0,2,0,245,4,0,168,2,0,2,0,248,4,0,170,2,0,2,0
+    .byte 249,4,0,172,2,0,2,0,34,6,0,174,2,0,2,0,35,6,0,176,2,0,2,0
+    .byte 36,6,0,178,2,0,2,0,37,6,0,180,2,0,2,0,38,6,0,182,2,0,2,0
+    .byte 192,6,0,184,2,0,2,0,194,6,0,186,2,0,2,0,211,6,0,188,2,0,2,0
+    .byte 41,9,0,190,2,0,2,0,49,9,0,192,2,0,2,0,52,9,0,194,2,0,2,0
+    .byte 88,9,0,196,2,0,2,0,89,9,0,198,2,0,2,0,90,9,0,200,2,0,2,0
+    .byte 91,9,0,202,2,0,2,0,92,9,0,204,2,0,2,0,93,9,0,206,2,0,2,0
+    .byte 94,9,0,208,2,0,2,0,95,9,0,210,2,0,2,0,203,9,0,212,2,0,2,0
+    .byte 204,9,0,214,2,0,2,0,220,9,0,216,2,0,2,0,221,9,0,218,2,0,2,0
+    .byte 223,9,0,220,2,0,2,0,51,10,0,222,2,0,2,0,54,10,0,224,2,0,2,0
+    .byte 89,10,0,226,2,0,2,0,90,10,0,228,2,0,2,0,91,10,0,230,2,0,2,0
+    .byte 94,10,0,232,2,0,2,0,72,11,0,234,2,0,2,0,75,11,0,236,2,0,2,0
+    .byte 76,11,0,238,2,0,2,0,92,11,0,240,2,0,2,0,93,11,0,242,2,0,2,0
+    .byte 148,11,0,244,2,0,2,0,202,11,0,246,2,0,2,0,203,11,0,248,2,0,2,0
+    .byte 204,11,0,250,2,0,2,0,72,12,0,252,2,0,2,0,192,12,0,254,2,0,2,0
+    .byte 199,12,0,0,3,0,2,0,200,12,0,2,3,0,2,0,202,12,0,4,3,0,2,0
+    .byte 203,12,0,6,3,0,3,0,74,13,0,9,3,0,2,0,75,13,0,11,3,0,2,0
+    .byte 76,13,0,13,3,0,2,0,218,13,0,15,3,0,2,0,220,13,0,17,3,0,2,0
+    .byte 221,13,0,19,3,0,3,0,222,13,0,22,3,0,2,0,67,15,0,24,3,0,2,0
+    .byte 77,15,0,26,3,0,2,0,82,15,0,28,3,0,2,0,87,15,0,30,3,0,2,0
+    .byte 92,15,0,32,3,0,2,0,105,15,0,34,3,0,2,0,115,15,0,36,3,0,2,0
+    .byte 117,15,0,38,3,0,2,0,118,15,0,40,3,0,2,0,120,15,0,42,3,0,2,0
+    .byte 129,15,0,44,3,0,2,0,147,15,0,46,3,0,2,0,157,15,0,48,3,0,2,0
+    .byte 162,15,0,50,3,0,2,0,167,15,0,52,3,0,2,0,172,15,0,54,3,0,2,0
+    .byte 185,15,0,56,3,0,2,0,38,16,0,58,3,0,2,0,6,27,0,60,3,0,2,0
+    .byte 8,27,0,62,3,0,2,0,10,27,0,64,3,0,2,0,12,27,0,66,3,0,2,0
+    .byte 14,27,0,68,3,0,2,0,18,27,0,70,3,0,2,0,59,27,0,72,3,0,2,0
+    .byte 61,27,0,74,3,0,2,0,64,27,0,76,3,0,2,0,65,27,0,78,3,0,2,0
+    .byte 67,27,0,80,3,0,2,0,0,30,0,82,3,0,2,0,1,30,0,84,3,0,2,0
+    .byte 2,30,0,86,3,0,2,0,3,30,0,88,3,0,2,0,4,30,0,90,3,0,2,0
+    .byte 5,30,0,92,3,0,2,0,6,30,0,94,3,0,2,0,7,30,0,96,3,0,2,0
+    .byte 8,30,0,98,3,0,3,0,9,30,0,101,3,0,3,0,10,30,0,104,3,0,2,0
+    .byte 11,30,0,106,3,0,2,0,12,30,0,108,3,0,2,0,13,30,0,110,3,0,2,0
+    .byte 14,30,0,112,3,0,2,0,15,30,0,114,3,0,2,0,16,30,0,116,3,0,2,0
+    .byte 17,30,0,118,3,0,2,0,18,30,0,120,3,0,2,0,19,30,0,122,3,0,2,0
+    .byte 20,30,0,124,3,0,3,0,21,30,0,127,3,0,3,0,22,30,0,130,3,0,3,0
+    .byte 23,30,0,133,3,0,3,0,24,30,0,136,3,0,2,0,25,30,0,138,3,0,2,0
+    .byte 26,30,0,140,3,0,2,0,27,30,0,142,3,0,2,0,28,30,0,144,3,0,3,0
+    .byte 29,30,0,147,3,0,3,0,30,30,0,150,3,0,2,0,31,30,0,152,3,0,2,0
+    .byte 32,30,0,154,3,0,2,0,33,30,0,156,3,0,2,0,34,30,0,158,3,0,2,0
+    .byte 35,30,0,160,3,0,2,0,36,30,0,162,3,0,2,0,37,30,0,164,3,0,2,0
+    .byte 38,30,0,166,3,0,2,0,39,30,0,168,3,0,2,0,40,30,0,170,3,0,2,0
+    .byte 41,30,0,172,3,0,2,0,42,30,0,174,3,0,2,0,43,30,0,176,3,0,2,0
+    .byte 44,30,0,178,3,0,2,0,45,30,0,180,3,0,2,0,46,30,0,182,3,0,3,0
+    .byte 47,30,0,185,3,0,3,0,48,30,0,188,3,0,2,0,49,30,0,190,3,0,2,0
+    .byte 50,30,0,192,3,0,2,0,51,30,0,194,3,0,2,0,52,30,0,196,3,0,2,0
+    .byte 53,30,0,198,3,0,2,0,54,30,0,200,3,0,2,0,55,30,0,202,3,0,2,0
+    .byte 56,30,0,204,3,0,3,0,57,30,0,207,3,0,3,0,58,30,0,210,3,0,2,0
+    .byte 59,30,0,212,3,0,2,0,60,30,0,214,3,0,2,0,61,30,0,216,3,0,2,0
+    .byte 62,30,0,218,3,0,2,0,63,30,0,220,3,0,2,0,64,30,0,222,3,0,2,0
+    .byte 65,30,0,224,3,0,2,0,66,30,0,226,3,0,2,0,67,30,0,228,3,0,2,0
+    .byte 68,30,0,230,3,0,2,0,69,30,0,232,3,0,2,0,70,30,0,234,3,0,2,0
+    .byte 71,30,0,236,3,0,2,0,72,30,0,238,3,0,2,0,73,30,0,240,3,0,2,0
+    .byte 74,30,0,242,3,0,2,0,75,30,0,244,3,0,2,0,76,30,0,246,3,0,3,0
+    .byte 77,30,0,249,3,0,3,0,78,30,0,252,3,0,3,0,79,30,0,255,3,0,3,0
+    .byte 80,30,0,2,4,0,3,0,81,30,0,5,4,0,3,0,82,30,0,8,4,0,3,0
+    .byte 83,30,0,11,4,0,3,0,84,30,0,14,4,0,2,0,85,30,0,16,4,0,2,0
+    .byte 86,30,0,18,4,0,2,0,87,30,0,20,4,0,2,0,88,30,0,22,4,0,2,0
+    .byte 89,30,0,24,4,0,2,0,90,30,0,26,4,0,2,0,91,30,0,28,4,0,2,0
+    .byte 92,30,0,30,4,0,3,0,93,30,0,33,4,0,3,0,94,30,0,36,4,0,2,0
+    .byte 95,30,0,38,4,0,2,0,96,30,0,40,4,0,2,0,97,30,0,42,4,0,2,0
+    .byte 98,30,0,44,4,0,2,0,99,30,0,46,4,0,2,0,100,30,0,48,4,0,3,0
+    .byte 101,30,0,51,4,0,3,0,102,30,0,54,4,0,3,0,103,30,0,57,4,0,3,0
+    .byte 104,30,0,60,4,0,3,0,105,30,0,63,4,0,3,0,106,30,0,66,4,0,2,0
+    .byte 107,30,0,68,4,0,2,0,108,30,0,70,4,0,2,0,109,30,0,72,4,0,2,0
+    .byte 110,30,0,74,4,0,2,0,111,30,0,76,4,0,2,0,112,30,0,78,4,0,2,0
+    .byte 113,30,0,80,4,0,2,0,114,30,0,82,4,0,2,0,115,30,0,84,4,0,2,0
+    .byte 116,30,0,86,4,0,2,0,117,30,0,88,4,0,2,0,118,30,0,90,4,0,2,0
+    .byte 119,30,0,92,4,0,2,0,120,30,0,94,4,0,3,0,121,30,0,97,4,0,3,0
+    .byte 122,30,0,100,4,0,3,0,123,30,0,103,4,0,3,0,124,30,0,106,4,0,2,0
+    .byte 125,30,0,108,4,0,2,0,126,30,0,110,4,0,2,0,127,30,0,112,4,0,2,0
+    .byte 128,30,0,114,4,0,2,0,129,30,0,116,4,0,2,0,130,30,0,118,4,0,2,0
+    .byte 131,30,0,120,4,0,2,0,132,30,0,122,4,0,2,0,133,30,0,124,4,0,2,0
+    .byte 134,30,0,126,4,0,2,0,135,30,0,128,4,0,2,0,136,30,0,130,4,0,2,0
+    .byte 137,30,0,132,4,0,2,0,138,30,0,134,4,0,2,0,139,30,0,136,4,0,2,0
+    .byte 140,30,0,138,4,0,2,0,141,30,0,140,4,0,2,0,142,30,0,142,4,0,2,0
+    .byte 143,30,0,144,4,0,2,0,144,30,0,146,4,0,2,0,145,30,0,148,4,0,2,0
+    .byte 146,30,0,150,4,0,2,0,147,30,0,152,4,0,2,0,148,30,0,154,4,0,2,0
+    .byte 149,30,0,156,4,0,2,0,150,30,0,158,4,0,2,0,151,30,0,160,4,0,2,0
+    .byte 152,30,0,162,4,0,2,0,153,30,0,164,4,0,2,0,155,30,0,166,4,0,2,0
+    .byte 160,30,0,168,4,0,2,0,161,30,0,170,4,0,2,0,162,30,0,172,4,0,2,0
+    .byte 163,30,0,174,4,0,2,0,164,30,0,176,4,0,3,0,165,30,0,179,4,0,3,0
+    .byte 166,30,0,182,4,0,3,0,167,30,0,185,4,0,3,0,168,30,0,188,4,0,3,0
+    .byte 169,30,0,191,4,0,3,0,170,30,0,194,4,0,3,0,171,30,0,197,4,0,3,0
+    .byte 172,30,0,200,4,0,3,0,173,30,0,203,4,0,3,0,174,30,0,206,4,0,3,0
+    .byte 175,30,0,209,4,0,3,0,176,30,0,212,4,0,3,0,177,30,0,215,4,0,3,0
+    .byte 178,30,0,218,4,0,3,0,179,30,0,221,4,0,3,0,180,30,0,224,4,0,3,0
+    .byte 181,30,0,227,4,0,3,0,182,30,0,230,4,0,3,0,183,30,0,233,4,0,3,0
+    .byte 184,30,0,236,4,0,2,0,185,30,0,238,4,0,2,0,186,30,0,240,4,0,2,0
+    .byte 187,30,0,242,4,0,2,0,188,30,0,244,4,0,2,0,189,30,0,246,4,0,2,0
+    .byte 190,30,0,248,4,0,3,0,191,30,0,251,4,0,3,0,192,30,0,254,4,0,3,0
+    .byte 193,30,0,1,5,0,3,0,194,30,0,4,5,0,3,0,195,30,0,7,5,0,3,0
+    .byte 196,30,0,10,5,0,3,0,197,30,0,13,5,0,3,0,198,30,0,16,5,0,3,0
+    .byte 199,30,0,19,5,0,3,0,200,30,0,22,5,0,2,0,201,30,0,24,5,0,2,0
+    .byte 202,30,0,26,5,0,2,0,203,30,0,28,5,0,2,0,204,30,0,30,5,0,2,0
+    .byte 205,30,0,32,5,0,2,0,206,30,0,34,5,0,2,0,207,30,0,36,5,0,2,0
+    .byte 208,30,0,38,5,0,3,0,209,30,0,41,5,0,3,0,210,30,0,44,5,0,3,0
+    .byte 211,30,0,47,5,0,3,0,212,30,0,50,5,0,3,0,213,30,0,53,5,0,3,0
+    .byte 214,30,0,56,5,0,3,0,215,30,0,59,5,0,3,0,216,30,0,62,5,0,3,0
+    .byte 217,30,0,65,5,0,3,0,218,30,0,68,5,0,3,0,219,30,0,71,5,0,3,0
+    .byte 220,30,0,74,5,0,3,0,221,30,0,77,5,0,3,0,222,30,0,80,5,0,3,0
+    .byte 223,30,0,83,5,0,3,0,224,30,0,86,5,0,3,0,225,30,0,89,5,0,3,0
+    .byte 226,30,0,92,5,0,3,0,227,30,0,95,5,0,3,0,228,30,0,98,5,0,2,0
+    .byte 229,30,0,100,5,0,2,0,230,30,0,102,5,0,2,0,231,30,0,104,5,0,2,0
+    .byte 232,30,0,106,5,0,3,0,233,30,0,109,5,0,3,0,234,30,0,112,5,0,3,0
+    .byte 235,30,0,115,5,0,3,0,236,30,0,118,5,0,3,0,237,30,0,121,5,0,3,0
+    .byte 238,30,0,124,5,0,3,0,239,30,0,127,5,0,3,0,240,30,0,130,5,0,3,0
+    .byte 241,30,0,133,5,0,3,0,242,30,0,136,5,0,2,0,243,30,0,138,5,0,2,0
+    .byte 244,30,0,140,5,0,2,0,245,30,0,142,5,0,2,0,246,30,0,144,5,0,2,0
+    .byte 247,30,0,146,5,0,2,0,248,30,0,148,5,0,2,0,249,30,0,150,5,0,2,0
+    .byte 0,31,0,152,5,0,2,0,1,31,0,154,5,0,2,0,2,31,0,156,5,0,3,0
+    .byte 3,31,0,159,5,0,3,0,4,31,0,162,5,0,3,0,5,31,0,165,5,0,3,0
+    .byte 6,31,0,168,5,0,3,0,7,31,0,171,5,0,3,0,8,31,0,174,5,0,2,0
+    .byte 9,31,0,176,5,0,2,0,10,31,0,178,5,0,3,0,11,31,0,181,5,0,3,0
+    .byte 12,31,0,184,5,0,3,0,13,31,0,187,5,0,3,0,14,31,0,190,5,0,3,0
+    .byte 15,31,0,193,5,0,3,0,16,31,0,196,5,0,2,0,17,31,0,198,5,0,2,0
+    .byte 18,31,0,200,5,0,3,0,19,31,0,203,5,0,3,0,20,31,0,206,5,0,3,0
+    .byte 21,31,0,209,5,0,3,0,24,31,0,212,5,0,2,0,25,31,0,214,5,0,2,0
+    .byte 26,31,0,216,5,0,3,0,27,31,0,219,5,0,3,0,28,31,0,222,5,0,3,0
+    .byte 29,31,0,225,5,0,3,0,32,31,0,228,5,0,2,0,33,31,0,230,5,0,2,0
+    .byte 34,31,0,232,5,0,3,0,35,31,0,235,5,0,3,0,36,31,0,238,5,0,3,0
+    .byte 37,31,0,241,5,0,3,0,38,31,0,244,5,0,3,0,39,31,0,247,5,0,3,0
+    .byte 40,31,0,250,5,0,2,0,41,31,0,252,5,0,2,0,42,31,0,254,5,0,3,0
+    .byte 43,31,0,1,6,0,3,0,44,31,0,4,6,0,3,0,45,31,0,7,6,0,3,0
+    .byte 46,31,0,10,6,0,3,0,47,31,0,13,6,0,3,0,48,31,0,16,6,0,2,0
+    .byte 49,31,0,18,6,0,2,0,50,31,0,20,6,0,3,0,51,31,0,23,6,0,3,0
+    .byte 52,31,0,26,6,0,3,0,53,31,0,29,6,0,3,0,54,31,0,32,6,0,3,0
+    .byte 55,31,0,35,6,0,3,0,56,31,0,38,6,0,2,0,57,31,0,40,6,0,2,0
+    .byte 58,31,0,42,6,0,3,0,59,31,0,45,6,0,3,0,60,31,0,48,6,0,3,0
+    .byte 61,31,0,51,6,0,3,0,62,31,0,54,6,0,3,0,63,31,0,57,6,0,3,0
+    .byte 64,31,0,60,6,0,2,0,65,31,0,62,6,0,2,0,66,31,0,64,6,0,3,0
+    .byte 67,31,0,67,6,0,3,0,68,31,0,70,6,0,3,0,69,31,0,73,6,0,3,0
+    .byte 72,31,0,76,6,0,2,0,73,31,0,78,6,0,2,0,74,31,0,80,6,0,3,0
+    .byte 75,31,0,83,6,0,3,0,76,31,0,86,6,0,3,0,77,31,0,89,6,0,3,0
+    .byte 80,31,0,92,6,0,2,0,81,31,0,94,6,0,2,0,82,31,0,96,6,0,3,0
+    .byte 83,31,0,99,6,0,3,0,84,31,0,102,6,0,3,0,85,31,0,105,6,0,3,0
+    .byte 86,31,0,108,6,0,3,0,87,31,0,111,6,0,3,0,89,31,0,114,6,0,2,0
+    .byte 91,31,0,116,6,0,3,0,93,31,0,119,6,0,3,0,95,31,0,122,6,0,3,0
+    .byte 96,31,0,125,6,0,2,0,97,31,0,127,6,0,2,0,98,31,0,129,6,0,3,0
+    .byte 99,31,0,132,6,0,3,0,100,31,0,135,6,0,3,0,101,31,0,138,6,0,3,0
+    .byte 102,31,0,141,6,0,3,0,103,31,0,144,6,0,3,0,104,31,0,147,6,0,2,0
+    .byte 105,31,0,149,6,0,2,0,106,31,0,151,6,0,3,0,107,31,0,154,6,0,3,0
+    .byte 108,31,0,157,6,0,3,0,109,31,0,160,6,0,3,0,110,31,0,163,6,0,3,0
+    .byte 111,31,0,166,6,0,3,0,112,31,0,169,6,0,2,0,113,31,0,171,6,0,2,0
+    .byte 114,31,0,173,6,0,2,0,115,31,0,175,6,0,2,0,116,31,0,177,6,0,2,0
+    .byte 117,31,0,179,6,0,2,0,118,31,0,181,6,0,2,0,119,31,0,183,6,0,2,0
+    .byte 120,31,0,185,6,0,2,0,121,31,0,187,6,0,2,0,122,31,0,189,6,0,2,0
+    .byte 123,31,0,191,6,0,2,0,124,31,0,193,6,0,2,0,125,31,0,195,6,0,2,0
+    .byte 128,31,0,197,6,0,3,0,129,31,0,200,6,0,3,0,130,31,0,203,6,0,4,0
+    .byte 131,31,0,207,6,0,4,0,132,31,0,211,6,0,4,0,133,31,0,215,6,0,4,0
+    .byte 134,31,0,219,6,0,4,0,135,31,0,223,6,0,4,0,136,31,0,227,6,0,3,0
+    .byte 137,31,0,230,6,0,3,0,138,31,0,233,6,0,4,0,139,31,0,237,6,0,4,0
+    .byte 140,31,0,241,6,0,4,0,141,31,0,245,6,0,4,0,142,31,0,249,6,0,4,0
+    .byte 143,31,0,253,6,0,4,0,144,31,0,1,7,0,3,0,145,31,0,4,7,0,3,0
+    .byte 146,31,0,7,7,0,4,0,147,31,0,11,7,0,4,0,148,31,0,15,7,0,4,0
+    .byte 149,31,0,19,7,0,4,0,150,31,0,23,7,0,4,0,151,31,0,27,7,0,4,0
+    .byte 152,31,0,31,7,0,3,0,153,31,0,34,7,0,3,0,154,31,0,37,7,0,4,0
+    .byte 155,31,0,41,7,0,4,0,156,31,0,45,7,0,4,0,157,31,0,49,7,0,4,0
+    .byte 158,31,0,53,7,0,4,0,159,31,0,57,7,0,4,0,160,31,0,61,7,0,3,0
+    .byte 161,31,0,64,7,0,3,0,162,31,0,67,7,0,4,0,163,31,0,71,7,0,4,0
+    .byte 164,31,0,75,7,0,4,0,165,31,0,79,7,0,4,0,166,31,0,83,7,0,4,0
+    .byte 167,31,0,87,7,0,4,0,168,31,0,91,7,0,3,0,169,31,0,94,7,0,3,0
+    .byte 170,31,0,97,7,0,4,0,171,31,0,101,7,0,4,0,172,31,0,105,7,0,4,0
+    .byte 173,31,0,109,7,0,4,0,174,31,0,113,7,0,4,0,175,31,0,117,7,0,4,0
+    .byte 176,31,0,121,7,0,2,0,177,31,0,123,7,0,2,0,178,31,0,125,7,0,3,0
+    .byte 179,31,0,128,7,0,2,0,180,31,0,130,7,0,3,0,182,31,0,133,7,0,2,0
+    .byte 183,31,0,135,7,0,3,0,184,31,0,138,7,0,2,0,185,31,0,140,7,0,2,0
+    .byte 186,31,0,142,7,0,2,0,187,31,0,144,7,0,2,0,188,31,0,146,7,0,2,0
+    .byte 190,31,0,148,7,0,1,0,193,31,0,149,7,0,2,0,194,31,0,151,7,0,3,0
+    .byte 195,31,0,154,7,0,2,0,196,31,0,156,7,0,3,0,198,31,0,159,7,0,2,0
+    .byte 199,31,0,161,7,0,3,0,200,31,0,164,7,0,2,0,201,31,0,166,7,0,2,0
+    .byte 202,31,0,168,7,0,2,0,203,31,0,170,7,0,2,0,204,31,0,172,7,0,2,0
+    .byte 205,31,0,174,7,0,2,0,206,31,0,176,7,0,2,0,207,31,0,178,7,0,2,0
+    .byte 208,31,0,180,7,0,2,0,209,31,0,182,7,0,2,0,210,31,0,184,7,0,3,0
+    .byte 211,31,0,187,7,0,3,0,214,31,0,190,7,0,2,0,215,31,0,192,7,0,3,0
+    .byte 216,31,0,195,7,0,2,0,217,31,0,197,7,0,2,0,218,31,0,199,7,0,2,0
+    .byte 219,31,0,201,7,0,2,0,221,31,0,203,7,0,2,0,222,31,0,205,7,0,2,0
+    .byte 223,31,0,207,7,0,2,0,224,31,0,209,7,0,2,0,225,31,0,211,7,0,2,0
+    .byte 226,31,0,213,7,0,3,0,227,31,0,216,7,0,3,0,228,31,0,219,7,0,2,0
+    .byte 229,31,0,221,7,0,2,0,230,31,0,223,7,0,2,0,231,31,0,225,7,0,3,0
+    .byte 232,31,0,228,7,0,2,0,233,31,0,230,7,0,2,0,234,31,0,232,7,0,2,0
+    .byte 235,31,0,234,7,0,2,0,236,31,0,236,7,0,2,0,237,31,0,238,7,0,2,0
+    .byte 238,31,0,240,7,0,2,0,239,31,0,242,7,0,1,0,242,31,0,243,7,0,3,0
+    .byte 243,31,0,246,7,0,2,0,244,31,0,248,7,0,3,0,246,31,0,251,7,0,2,0
+    .byte 247,31,0,253,7,0,3,0,248,31,0,0,8,0,2,0,249,31,0,2,8,0,2,0
+    .byte 250,31,0,4,8,0,2,0,251,31,0,6,8,0,2,0,252,31,0,8,8,0,2,0
+    .byte 253,31,0,10,8,0,1,0,0,32,0,11,8,0,1,0,1,32,0,12,8,0,1,0
+    .byte 38,33,0,13,8,0,1,0,42,33,0,14,8,0,1,0,43,33,0,15,8,0,2,0
+    .byte 154,33,0,17,8,0,2,0,155,33,0,19,8,0,2,0,174,33,0,21,8,0,2,0
+    .byte 205,33,0,23,8,0,2,0,206,33,0,25,8,0,2,0,207,33,0,27,8,0,2,0
+    .byte 4,34,0,29,8,0,2,0,9,34,0,31,8,0,2,0,12,34,0,33,8,0,2,0
+    .byte 36,34,0,35,8,0,2,0,38,34,0,37,8,0,2,0,65,34,0,39,8,0,2,0
+    .byte 68,34,0,41,8,0,2,0,71,34,0,43,8,0,2,0,73,34,0,45,8,0,2,0
+    .byte 96,34,0,47,8,0,2,0,98,34,0,49,8,0,2,0,109,34,0,51,8,0,2,0
+    .byte 110,34,0,53,8,0,2,0,111,34,0,55,8,0,2,0,112,34,0,57,8,0,2,0
+    .byte 113,34,0,59,8,0,2,0,116,34,0,61,8,0,2,0,117,34,0,63,8,0,2,0
+    .byte 120,34,0,65,8,0,2,0,121,34,0,67,8,0,2,0,128,34,0,69,8,0,2,0
+    .byte 129,34,0,71,8,0,2,0,132,34,0,73,8,0,2,0,133,34,0,75,8,0,2,0
+    .byte 136,34,0,77,8,0,2,0,137,34,0,79,8,0,2,0,172,34,0,81,8,0,2,0
+    .byte 173,34,0,83,8,0,2,0,174,34,0,85,8,0,2,0,175,34,0,87,8,0,2,0
+    .byte 224,34,0,89,8,0,2,0,225,34,0,91,8,0,2,0,226,34,0,93,8,0,2,0
+    .byte 227,34,0,95,8,0,2,0,234,34,0,97,8,0,2,0,235,34,0,99,8,0,2,0
+    .byte 236,34,0,101,8,0,2,0,237,34,0,103,8,0,2,0,41,35,0,105,8,0,1,0
+    .byte 42,35,0,106,8,0,1,0,220,42,0,107,8,0,2,0,76,48,0,109,8,0,2,0
+    .byte 78,48,0,111,8,0,2,0,80,48,0,113,8,0,2,0,82,48,0,115,8,0,2,0
+    .byte 84,48,0,117,8,0,2,0,86,48,0,119,8,0,2,0,88,48,0,121,8,0,2,0
+    .byte 90,48,0,123,8,0,2,0,92,48,0,125,8,0,2,0,94,48,0,127,8,0,2,0
+    .byte 96,48,0,129,8,0,2,0,98,48,0,131,8,0,2,0,101,48,0,133,8,0,2,0
+    .byte 103,48,0,135,8,0,2,0,105,48,0,137,8,0,2,0,112,48,0,139,8,0,2,0
+    .byte 113,48,0,141,8,0,2,0,115,48,0,143,8,0,2,0,116,48,0,145,8,0,2,0
+    .byte 118,48,0,147,8,0,2,0,119,48,0,149,8,0,2,0,121,48,0,151,8,0,2,0
+    .byte 122,48,0,153,8,0,2,0,124,48,0,155,8,0,2,0,125,48,0,157,8,0,2,0
+    .byte 148,48,0,159,8,0,2,0,158,48,0,161,8,0,2,0,172,48,0,163,8,0,2,0
+    .byte 174,48,0,165,8,0,2,0,176,48,0,167,8,0,2,0,178,48,0,169,8,0,2,0
+    .byte 180,48,0,171,8,0,2,0,182,48,0,173,8,0,2,0,184,48,0,175,8,0,2,0
+    .byte 186,48,0,177,8,0,2,0,188,48,0,179,8,0,2,0,190,48,0,181,8,0,2,0
+    .byte 192,48,0,183,8,0,2,0,194,48,0,185,8,0,2,0,197,48,0,187,8,0,2,0
+    .byte 199,48,0,189,8,0,2,0,201,48,0,191,8,0,2,0,208,48,0,193,8,0,2,0
+    .byte 209,48,0,195,8,0,2,0,211,48,0,197,8,0,2,0,212,48,0,199,8,0,2,0
+    .byte 214,48,0,201,8,0,2,0,215,48,0,203,8,0,2,0,217,48,0,205,8,0,2,0
+    .byte 218,48,0,207,8,0,2,0,220,48,0,209,8,0,2,0,221,48,0,211,8,0,2,0
+    .byte 244,48,0,213,8,0,2,0,247,48,0,215,8,0,2,0,248,48,0,217,8,0,2,0
+    .byte 249,48,0,219,8,0,2,0,250,48,0,221,8,0,2,0,254,48,0,223,8,0,2,0
+    .byte 0,249,0,225,8,0,1,0,1,249,0,226,8,0,1,0,2,249,0,227,8,0,1,0
+    .byte 3,249,0,228,8,0,1,0,4,249,0,229,8,0,1,0,5,249,0,230,8,0,1,0
+    .byte 6,249,0,231,8,0,1,0,7,249,0,232,8,0,1,0,8,249,0,233,8,0,1,0
+    .byte 9,249,0,234,8,0,1,0,10,249,0,235,8,0,1,0,11,249,0,236,8,0,1,0
+    .byte 12,249,0,237,8,0,1,0,13,249,0,238,8,0,1,0,14,249,0,239,8,0,1,0
+    .byte 15,249,0,240,8,0,1,0,16,249,0,241,8,0,1,0,17,249,0,242,8,0,1,0
+    .byte 18,249,0,243,8,0,1,0,19,249,0,244,8,0,1,0,20,249,0,245,8,0,1,0
+    .byte 21,249,0,246,8,0,1,0,22,249,0,247,8,0,1,0,23,249,0,248,8,0,1,0
+    .byte 24,249,0,249,8,0,1,0,25,249,0,250,8,0,1,0,26,249,0,251,8,0,1,0
+    .byte 27,249,0,252,8,0,1,0,28,249,0,253,8,0,1,0,29,249,0,254,8,0,1,0
+    .byte 30,249,0,255,8,0,1,0,31,249,0,0,9,0,1,0,32,249,0,1,9,0,1,0
+    .byte 33,249,0,2,9,0,1,0,34,249,0,3,9,0,1,0,35,249,0,4,9,0,1,0
+    .byte 36,249,0,5,9,0,1,0,37,249,0,6,9,0,1,0,38,249,0,7,9,0,1,0
+    .byte 39,249,0,8,9,0,1,0,40,249,0,9,9,0,1,0,41,249,0,10,9,0,1,0
+    .byte 42,249,0,11,9,0,1,0,43,249,0,12,9,0,1,0,44,249,0,13,9,0,1,0
+    .byte 45,249,0,14,9,0,1,0,46,249,0,15,9,0,1,0,47,249,0,16,9,0,1,0
+    .byte 48,249,0,17,9,0,1,0,49,249,0,18,9,0,1,0,50,249,0,19,9,0,1,0
+    .byte 51,249,0,20,9,0,1,0,52,249,0,21,9,0,1,0,53,249,0,22,9,0,1,0
+    .byte 54,249,0,23,9,0,1,0,55,249,0,24,9,0,1,0,56,249,0,25,9,0,1,0
+    .byte 57,249,0,26,9,0,1,0,58,249,0,27,9,0,1,0,59,249,0,28,9,0,1,0
+    .byte 60,249,0,29,9,0,1,0,61,249,0,30,9,0,1,0,62,249,0,31,9,0,1,0
+    .byte 63,249,0,32,9,0,1,0,64,249,0,33,9,0,1,0,65,249,0,34,9,0,1,0
+    .byte 66,249,0,35,9,0,1,0,67,249,0,36,9,0,1,0,68,249,0,37,9,0,1,0
+    .byte 69,249,0,38,9,0,1,0,70,249,0,39,9,0,1,0,71,249,0,40,9,0,1,0
+    .byte 72,249,0,41,9,0,1,0,73,249,0,42,9,0,1,0,74,249,0,43,9,0,1,0
+    .byte 75,249,0,44,9,0,1,0,76,249,0,45,9,0,1,0,77,249,0,46,9,0,1,0
+    .byte 78,249,0,47,9,0,1,0,79,249,0,48,9,0,1,0,80,249,0,49,9,0,1,0
+    .byte 81,249,0,50,9,0,1,0,82,249,0,51,9,0,1,0,83,249,0,52,9,0,1,0
+    .byte 84,249,0,53,9,0,1,0,85,249,0,54,9,0,1,0,86,249,0,55,9,0,1,0
+    .byte 87,249,0,56,9,0,1,0,88,249,0,57,9,0,1,0,89,249,0,58,9,0,1,0
+    .byte 90,249,0,59,9,0,1,0,91,249,0,60,9,0,1,0,92,249,0,61,9,0,1,0
+    .byte 93,249,0,62,9,0,1,0,94,249,0,63,9,0,1,0,95,249,0,64,9,0,1,0
+    .byte 96,249,0,65,9,0,1,0,97,249,0,66,9,0,1,0,98,249,0,67,9,0,1,0
+    .byte 99,249,0,68,9,0,1,0,100,249,0,69,9,0,1,0,101,249,0,70,9,0,1,0
+    .byte 102,249,0,71,9,0,1,0,103,249,0,72,9,0,1,0,104,249,0,73,9,0,1,0
+    .byte 105,249,0,74,9,0,1,0,106,249,0,75,9,0,1,0,107,249,0,76,9,0,1,0
+    .byte 108,249,0,77,9,0,1,0,109,249,0,78,9,0,1,0,110,249,0,79,9,0,1,0
+    .byte 111,249,0,80,9,0,1,0,112,249,0,81,9,0,1,0,113,249,0,82,9,0,1,0
+    .byte 114,249,0,83,9,0,1,0,115,249,0,84,9,0,1,0,116,249,0,85,9,0,1,0
+    .byte 117,249,0,86,9,0,1,0,118,249,0,87,9,0,1,0,119,249,0,88,9,0,1,0
+    .byte 120,249,0,89,9,0,1,0,121,249,0,90,9,0,1,0,122,249,0,91,9,0,1,0
+    .byte 123,249,0,92,9,0,1,0,124,249,0,93,9,0,1,0,125,249,0,94,9,0,1,0
+    .byte 126,249,0,95,9,0,1,0,127,249,0,96,9,0,1,0,128,249,0,97,9,0,1,0
+    .byte 129,249,0,98,9,0,1,0,130,249,0,99,9,0,1,0,131,249,0,100,9,0,1,0
+    .byte 132,249,0,101,9,0,1,0,133,249,0,102,9,0,1,0,134,249,0,103,9,0,1,0
+    .byte 135,249,0,104,9,0,1,0,136,249,0,105,9,0,1,0,137,249,0,106,9,0,1,0
+    .byte 138,249,0,107,9,0,1,0,139,249,0,108,9,0,1,0,140,249,0,109,9,0,1,0
+    .byte 141,249,0,110,9,0,1,0,142,249,0,111,9,0,1,0,143,249,0,112,9,0,1,0
+    .byte 144,249,0,113,9,0,1,0,145,249,0,114,9,0,1,0,146,249,0,115,9,0,1,0
+    .byte 147,249,0,116,9,0,1,0,148,249,0,117,9,0,1,0,149,249,0,118,9,0,1,0
+    .byte 150,249,0,119,9,0,1,0,151,249,0,120,9,0,1,0,152,249,0,121,9,0,1,0
+    .byte 153,249,0,122,9,0,1,0,154,249,0,123,9,0,1,0,155,249,0,124,9,0,1,0
+    .byte 156,249,0,125,9,0,1,0,157,249,0,126,9,0,1,0,158,249,0,127,9,0,1,0
+    .byte 159,249,0,128,9,0,1,0,160,249,0,129,9,0,1,0,161,249,0,130,9,0,1,0
+    .byte 162,249,0,131,9,0,1,0,163,249,0,132,9,0,1,0,164,249,0,133,9,0,1,0
+    .byte 165,249,0,134,9,0,1,0,166,249,0,135,9,0,1,0,167,249,0,136,9,0,1,0
+    .byte 168,249,0,137,9,0,1,0,169,249,0,138,9,0,1,0,170,249,0,139,9,0,1,0
+    .byte 171,249,0,140,9,0,1,0,172,249,0,141,9,0,1,0,173,249,0,142,9,0,1,0
+    .byte 174,249,0,143,9,0,1,0,175,249,0,144,9,0,1,0,176,249,0,145,9,0,1,0
+    .byte 177,249,0,146,9,0,1,0,178,249,0,147,9,0,1,0,179,249,0,148,9,0,1,0
+    .byte 180,249,0,149,9,0,1,0,181,249,0,150,9,0,1,0,182,249,0,151,9,0,1,0
+    .byte 183,249,0,152,9,0,1,0,184,249,0,153,9,0,1,0,185,249,0,154,9,0,1,0
+    .byte 186,249,0,155,9,0,1,0,187,249,0,156,9,0,1,0,188,249,0,157,9,0,1,0
+    .byte 189,249,0,158,9,0,1,0,190,249,0,159,9,0,1,0,191,249,0,160,9,0,1,0
+    .byte 192,249,0,161,9,0,1,0,193,249,0,162,9,0,1,0,194,249,0,163,9,0,1,0
+    .byte 195,249,0,164,9,0,1,0,196,249,0,165,9,0,1,0,197,249,0,166,9,0,1,0
+    .byte 198,249,0,167,9,0,1,0,199,249,0,168,9,0,1,0,200,249,0,169,9,0,1,0
+    .byte 201,249,0,170,9,0,1,0,202,249,0,171,9,0,1,0,203,249,0,172,9,0,1,0
+    .byte 204,249,0,173,9,0,1,0,205,249,0,174,9,0,1,0,206,249,0,175,9,0,1,0
+    .byte 207,249,0,176,9,0,1,0,208,249,0,177,9,0,1,0,209,249,0,178,9,0,1,0
+    .byte 210,249,0,179,9,0,1,0,211,249,0,180,9,0,1,0,212,249,0,181,9,0,1,0
+    .byte 213,249,0,182,9,0,1,0,214,249,0,183,9,0,1,0,215,249,0,184,9,0,1,0
+    .byte 216,249,0,185,9,0,1,0,217,249,0,186,9,0,1,0,218,249,0,187,9,0,1,0
+    .byte 219,249,0,188,9,0,1,0,220,249,0,189,9,0,1,0,221,249,0,190,9,0,1,0
+    .byte 222,249,0,191,9,0,1,0,223,249,0,192,9,0,1,0,224,249,0,193,9,0,1,0
+    .byte 225,249,0,194,9,0,1,0,226,249,0,195,9,0,1,0,227,249,0,196,9,0,1,0
+    .byte 228,249,0,197,9,0,1,0,229,249,0,198,9,0,1,0,230,249,0,199,9,0,1,0
+    .byte 231,249,0,200,9,0,1,0,232,249,0,201,9,0,1,0,233,249,0,202,9,0,1,0
+    .byte 234,249,0,203,9,0,1,0,235,249,0,204,9,0,1,0,236,249,0,205,9,0,1,0
+    .byte 237,249,0,206,9,0,1,0,238,249,0,207,9,0,1,0,239,249,0,208,9,0,1,0
+    .byte 240,249,0,209,9,0,1,0,241,249,0,210,9,0,1,0,242,249,0,211,9,0,1,0
+    .byte 243,249,0,212,9,0,1,0,244,249,0,213,9,0,1,0,245,249,0,214,9,0,1,0
+    .byte 246,249,0,215,9,0,1,0,247,249,0,216,9,0,1,0,248,249,0,217,9,0,1,0
+    .byte 249,249,0,218,9,0,1,0,250,249,0,219,9,0,1,0,251,249,0,220,9,0,1,0
+    .byte 252,249,0,221,9,0,1,0,253,249,0,222,9,0,1,0,254,249,0,223,9,0,1,0
+    .byte 255,249,0,224,9,0,1,0,0,250,0,225,9,0,1,0,1,250,0,226,9,0,1,0
+    .byte 2,250,0,227,9,0,1,0,3,250,0,228,9,0,1,0,4,250,0,229,9,0,1,0
+    .byte 5,250,0,230,9,0,1,0,6,250,0,231,9,0,1,0,7,250,0,232,9,0,1,0
+    .byte 8,250,0,233,9,0,1,0,9,250,0,234,9,0,1,0,10,250,0,235,9,0,1,0
+    .byte 11,250,0,236,9,0,1,0,12,250,0,237,9,0,1,0,13,250,0,238,9,0,1,0
+    .byte 16,250,0,239,9,0,1,0,18,250,0,240,9,0,1,0,21,250,0,241,9,0,1,0
+    .byte 22,250,0,242,9,0,1,0,23,250,0,243,9,0,1,0,24,250,0,244,9,0,1,0
+    .byte 25,250,0,245,9,0,1,0,26,250,0,246,9,0,1,0,27,250,0,247,9,0,1,0
+    .byte 28,250,0,248,9,0,1,0,29,250,0,249,9,0,1,0,30,250,0,250,9,0,1,0
+    .byte 32,250,0,251,9,0,1,0,34,250,0,252,9,0,1,0,37,250,0,253,9,0,1,0
+    .byte 38,250,0,254,9,0,1,0,42,250,0,255,9,0,1,0,43,250,0,0,10,0,1,0
+    .byte 44,250,0,1,10,0,1,0,45,250,0,2,10,0,1,0,46,250,0,3,10,0,1,0
+    .byte 47,250,0,4,10,0,1,0,48,250,0,5,10,0,1,0,49,250,0,6,10,0,1,0
+    .byte 50,250,0,7,10,0,1,0,51,250,0,8,10,0,1,0,52,250,0,9,10,0,1,0
+    .byte 53,250,0,10,10,0,1,0,54,250,0,11,10,0,1,0,55,250,0,12,10,0,1,0
+    .byte 56,250,0,13,10,0,1,0,57,250,0,14,10,0,1,0,58,250,0,15,10,0,1,0
+    .byte 59,250,0,16,10,0,1,0,60,250,0,17,10,0,1,0,61,250,0,18,10,0,1,0
+    .byte 62,250,0,19,10,0,1,0,63,250,0,20,10,0,1,0,64,250,0,21,10,0,1,0
+    .byte 65,250,0,22,10,0,1,0,66,250,0,23,10,0,1,0,67,250,0,24,10,0,1,0
+    .byte 68,250,0,25,10,0,1,0,69,250,0,26,10,0,1,0,70,250,0,27,10,0,1,0
+    .byte 71,250,0,28,10,0,1,0,72,250,0,29,10,0,1,0,73,250,0,30,10,0,1,0
+    .byte 74,250,0,31,10,0,1,0,75,250,0,32,10,0,1,0,76,250,0,33,10,0,1,0
+    .byte 77,250,0,34,10,0,1,0,78,250,0,35,10,0,1,0,79,250,0,36,10,0,1,0
+    .byte 80,250,0,37,10,0,1,0,81,250,0,38,10,0,1,0,82,250,0,39,10,0,1,0
+    .byte 83,250,0,40,10,0,1,0,84,250,0,41,10,0,1,0,85,250,0,42,10,0,1,0
+    .byte 86,250,0,43,10,0,1,0,87,250,0,44,10,0,1,0,88,250,0,45,10,0,1,0
+    .byte 89,250,0,46,10,0,1,0,90,250,0,47,10,0,1,0,91,250,0,48,10,0,1,0
+    .byte 92,250,0,49,10,0,1,0,93,250,0,50,10,0,1,0,94,250,0,51,10,0,1,0
+    .byte 95,250,0,52,10,0,1,0,96,250,0,53,10,0,1,0,97,250,0,54,10,0,1,0
+    .byte 98,250,0,55,10,0,1,0,99,250,0,56,10,0,1,0,100,250,0,57,10,0,1,0
+    .byte 101,250,0,58,10,0,1,0,102,250,0,59,10,0,1,0,103,250,0,60,10,0,1,0
+    .byte 104,250,0,61,10,0,1,0,105,250,0,62,10,0,1,0,106,250,0,63,10,0,1,0
+    .byte 107,250,0,64,10,0,1,0,108,250,0,65,10,0,1,0,109,250,0,66,10,0,1,0
+    .byte 112,250,0,67,10,0,1,0,113,250,0,68,10,0,1,0,114,250,0,69,10,0,1,0
+    .byte 115,250,0,70,10,0,1,0,116,250,0,71,10,0,1,0,117,250,0,72,10,0,1,0
+    .byte 118,250,0,73,10,0,1,0,119,250,0,74,10,0,1,0,120,250,0,75,10,0,1,0
+    .byte 121,250,0,76,10,0,1,0,122,250,0,77,10,0,1,0,123,250,0,78,10,0,1,0
+    .byte 124,250,0,79,10,0,1,0,125,250,0,80,10,0,1,0,126,250,0,81,10,0,1,0
+    .byte 127,250,0,82,10,0,1,0,128,250,0,83,10,0,1,0,129,250,0,84,10,0,1,0
+    .byte 130,250,0,85,10,0,1,0,131,250,0,86,10,0,1,0,132,250,0,87,10,0,1,0
+    .byte 133,250,0,88,10,0,1,0,134,250,0,89,10,0,1,0,135,250,0,90,10,0,1,0
+    .byte 136,250,0,91,10,0,1,0,137,250,0,92,10,0,1,0,138,250,0,93,10,0,1,0
+    .byte 139,250,0,94,10,0,1,0,140,250,0,95,10,0,1,0,141,250,0,96,10,0,1,0
+    .byte 142,250,0,97,10,0,1,0,143,250,0,98,10,0,1,0,144,250,0,99,10,0,1,0
+    .byte 145,250,0,100,10,0,1,0,146,250,0,101,10,0,1,0,147,250,0,102,10,0,1,0
+    .byte 148,250,0,103,10,0,1,0,149,250,0,104,10,0,1,0,150,250,0,105,10,0,1,0
+    .byte 151,250,0,106,10,0,1,0,152,250,0,107,10,0,1,0,153,250,0,108,10,0,1,0
+    .byte 154,250,0,109,10,0,1,0,155,250,0,110,10,0,1,0,156,250,0,111,10,0,1,0
+    .byte 157,250,0,112,10,0,1,0,158,250,0,113,10,0,1,0,159,250,0,114,10,0,1,0
+    .byte 160,250,0,115,10,0,1,0,161,250,0,116,10,0,1,0,162,250,0,117,10,0,1,0
+    .byte 163,250,0,118,10,0,1,0,164,250,0,119,10,0,1,0,165,250,0,120,10,0,1,0
+    .byte 166,250,0,121,10,0,1,0,167,250,0,122,10,0,1,0,168,250,0,123,10,0,1,0
+    .byte 169,250,0,124,10,0,1,0,170,250,0,125,10,0,1,0,171,250,0,126,10,0,1,0
+    .byte 172,250,0,127,10,0,1,0,173,250,0,128,10,0,1,0,174,250,0,129,10,0,1,0
+    .byte 175,250,0,130,10,0,1,0,176,250,0,131,10,0,1,0,177,250,0,132,10,0,1,0
+    .byte 178,250,0,133,10,0,1,0,179,250,0,134,10,0,1,0,180,250,0,135,10,0,1,0
+    .byte 181,250,0,136,10,0,1,0,182,250,0,137,10,0,1,0,183,250,0,138,10,0,1,0
+    .byte 184,250,0,139,10,0,1,0,185,250,0,140,10,0,1,0,186,250,0,141,10,0,1,0
+    .byte 187,250,0,142,10,0,1,0,188,250,0,143,10,0,1,0,189,250,0,144,10,0,1,0
+    .byte 190,250,0,145,10,0,1,0,191,250,0,146,10,0,1,0,192,250,0,147,10,0,1,0
+    .byte 193,250,0,148,10,0,1,0,194,250,0,149,10,0,1,0,195,250,0,150,10,0,1,0
+    .byte 196,250,0,151,10,0,1,0,197,250,0,152,10,0,1,0,198,250,0,153,10,0,1,0
+    .byte 199,250,0,154,10,0,1,0,200,250,0,155,10,0,1,0,201,250,0,156,10,0,1,0
+    .byte 202,250,0,157,10,0,1,0,203,250,0,158,10,0,1,0,204,250,0,159,10,0,1,0
+    .byte 205,250,0,160,10,0,1,0,206,250,0,161,10,0,1,0,207,250,0,162,10,0,1,0
+    .byte 208,250,0,163,10,0,1,0,209,250,0,164,10,0,1,0,210,250,0,165,10,0,1,0
+    .byte 211,250,0,166,10,0,1,0,212,250,0,167,10,0,1,0,213,250,0,168,10,0,1,0
+    .byte 214,250,0,169,10,0,1,0,215,250,0,170,10,0,1,0,216,250,0,171,10,0,1,0
+    .byte 217,250,0,172,10,0,1,0,29,251,0,173,10,0,2,0,31,251,0,175,10,0,2,0
+    .byte 42,251,0,177,10,0,2,0,43,251,0,179,10,0,2,0,44,251,0,181,10,0,3,0
+    .byte 45,251,0,184,10,0,3,0,46,251,0,187,10,0,2,0,47,251,0,189,10,0,2,0
+    .byte 48,251,0,191,10,0,2,0,49,251,0,193,10,0,2,0,50,251,0,195,10,0,2,0
+    .byte 51,251,0,197,10,0,2,0,52,251,0,199,10,0,2,0,53,251,0,201,10,0,2,0
+    .byte 54,251,0,203,10,0,2,0,56,251,0,205,10,0,2,0,57,251,0,207,10,0,2,0
+    .byte 58,251,0,209,10,0,2,0,59,251,0,211,10,0,2,0,60,251,0,213,10,0,2,0
+    .byte 62,251,0,215,10,0,2,0,64,251,0,217,10,0,2,0,65,251,0,219,10,0,2,0
+    .byte 67,251,0,221,10,0,2,0,68,251,0,223,10,0,2,0,70,251,0,225,10,0,2,0
+    .byte 71,251,0,227,10,0,2,0,72,251,0,229,10,0,2,0,73,251,0,231,10,0,2,0
+    .byte 74,251,0,233,10,0,2,0,75,251,0,235,10,0,2,0,76,251,0,237,10,0,2,0
+    .byte 77,251,0,239,10,0,2,0,78,251,0,241,10,0,2,0,154,16,1,243,10,0,2,0
+    .byte 156,16,1,245,10,0,2,0,171,16,1,247,10,0,2,0,46,17,1,249,10,0,2,0
+    .byte 47,17,1,251,10,0,2,0,75,19,1,253,10,0,2,0,76,19,1,255,10,0,2,0
+    .byte 187,20,1,1,11,0,2,0,188,20,1,3,11,0,2,0,190,20,1,5,11,0,2,0
+    .byte 186,21,1,7,11,0,2,0,187,21,1,9,11,0,2,0,56,25,1,11,11,0,2,0
+    .byte 94,209,1,13,11,0,2,0,95,209,1,15,11,0,2,0,96,209,1,17,11,0,3,0
+    .byte 97,209,1,20,11,0,3,0,98,209,1,23,11,0,3,0,99,209,1,26,11,0,3,0
+    .byte 100,209,1,29,11,0,3,0,187,209,1,32,11,0,2,0,188,209,1,34,11,0,2,0
+    .byte 189,209,1,36,11,0,3,0,190,209,1,39,11,0,3,0,191,209,1,42,11,0,3,0
+    .byte 192,209,1,45,11,0,3,0,0,248,2,48,11,0,1,0,1,248,2,49,11,0,1,0
+    .byte 2,248,2,50,11,0,1,0,3,248,2,51,11,0,1,0,4,248,2,52,11,0,1,0
+    .byte 5,248,2,53,11,0,1,0,6,248,2,54,11,0,1,0,7,248,2,55,11,0,1,0
+    .byte 8,248,2,56,11,0,1,0,9,248,2,57,11,0,1,0,10,248,2,58,11,0,1,0
+    .byte 11,248,2,59,11,0,1,0,12,248,2,60,11,0,1,0,13,248,2,61,11,0,1,0
+    .byte 14,248,2,62,11,0,1,0,15,248,2,63,11,0,1,0,16,248,2,64,11,0,1,0
+    .byte 17,248,2,65,11,0,1,0,18,248,2,66,11,0,1,0,19,248,2,67,11,0,1,0
+    .byte 20,248,2,68,11,0,1,0,21,248,2,69,11,0,1,0,22,248,2,70,11,0,1,0
+    .byte 23,248,2,71,11,0,1,0,24,248,2,72,11,0,1,0,25,248,2,73,11,0,1,0
+    .byte 26,248,2,74,11,0,1,0,27,248,2,75,11,0,1,0,28,248,2,76,11,0,1,0
+    .byte 29,248,2,77,11,0,1,0,30,248,2,78,11,0,1,0,31,248,2,79,11,0,1,0
+    .byte 32,248,2,80,11,0,1,0,33,248,2,81,11,0,1,0,34,248,2,82,11,0,1,0
+    .byte 35,248,2,83,11,0,1,0,36,248,2,84,11,0,1,0,37,248,2,85,11,0,1,0
+    .byte 38,248,2,86,11,0,1,0,39,248,2,87,11,0,1,0,40,248,2,88,11,0,1,0
+    .byte 41,248,2,89,11,0,1,0,42,248,2,90,11,0,1,0,43,248,2,91,11,0,1,0
+    .byte 44,248,2,92,11,0,1,0,45,248,2,93,11,0,1,0,46,248,2,94,11,0,1,0
+    .byte 47,248,2,95,11,0,1,0,48,248,2,96,11,0,1,0,49,248,2,97,11,0,1,0
+    .byte 50,248,2,98,11,0,1,0,51,248,2,99,11,0,1,0,52,248,2,100,11,0,1,0
+    .byte 53,248,2,101,11,0,1,0,54,248,2,102,11,0,1,0,55,248,2,103,11,0,1,0
+    .byte 56,248,2,104,11,0,1,0,57,248,2,105,11,0,1,0,58,248,2,106,11,0,1,0
+    .byte 59,248,2,107,11,0,1,0,60,248,2,108,11,0,1,0,61,248,2,109,11,0,1,0
+    .byte 62,248,2,110,11,0,1,0,63,248,2,111,11,0,1,0,64,248,2,112,11,0,1,0
+    .byte 65,248,2,113,11,0,1,0,66,248,2,114,11,0,1,0,67,248,2,115,11,0,1,0
+    .byte 68,248,2,116,11,0,1,0,69,248,2,117,11,0,1,0,70,248,2,118,11,0,1,0
+    .byte 71,248,2,119,11,0,1,0,72,248,2,120,11,0,1,0,73,248,2,121,11,0,1,0
+    .byte 74,248,2,122,11,0,1,0,75,248,2,123,11,0,1,0,76,248,2,124,11,0,1,0
+    .byte 77,248,2,125,11,0,1,0,78,248,2,126,11,0,1,0,79,248,2,127,11,0,1,0
+    .byte 80,248,2,128,11,0,1,0,81,248,2,129,11,0,1,0,82,248,2,130,11,0,1,0
+    .byte 83,248,2,131,11,0,1,0,84,248,2,132,11,0,1,0,85,248,2,133,11,0,1,0
+    .byte 86,248,2,134,11,0,1,0,87,248,2,135,11,0,1,0,88,248,2,136,11,0,1,0
+    .byte 89,248,2,137,11,0,1,0,90,248,2,138,11,0,1,0,91,248,2,139,11,0,1,0
+    .byte 92,248,2,140,11,0,1,0,93,248,2,141,11,0,1,0,94,248,2,142,11,0,1,0
+    .byte 95,248,2,143,11,0,1,0,96,248,2,144,11,0,1,0,97,248,2,145,11,0,1,0
+    .byte 98,248,2,146,11,0,1,0,99,248,2,147,11,0,1,0,100,248,2,148,11,0,1,0
+    .byte 101,248,2,149,11,0,1,0,102,248,2,150,11,0,1,0,103,248,2,151,11,0,1,0
+    .byte 104,248,2,152,11,0,1,0,105,248,2,153,11,0,1,0,106,248,2,154,11,0,1,0
+    .byte 107,248,2,155,11,0,1,0,108,248,2,156,11,0,1,0,109,248,2,157,11,0,1,0
+    .byte 110,248,2,158,11,0,1,0,111,248,2,159,11,0,1,0,112,248,2,160,11,0,1,0
+    .byte 113,248,2,161,11,0,1,0,114,248,2,162,11,0,1,0,115,248,2,163,11,0,1,0
+    .byte 116,248,2,164,11,0,1,0,117,248,2,165,11,0,1,0,118,248,2,166,11,0,1,0
+    .byte 119,248,2,167,11,0,1,0,120,248,2,168,11,0,1,0,121,248,2,169,11,0,1,0
+    .byte 122,248,2,170,11,0,1,0,123,248,2,171,11,0,1,0,124,248,2,172,11,0,1,0
+    .byte 125,248,2,173,11,0,1,0,126,248,2,174,11,0,1,0,127,248,2,175,11,0,1,0
+    .byte 128,248,2,176,11,0,1,0,129,248,2,177,11,0,1,0,130,248,2,178,11,0,1,0
+    .byte 131,248,2,179,11,0,1,0,132,248,2,180,11,0,1,0,133,248,2,181,11,0,1,0
+    .byte 134,248,2,182,11,0,1,0,135,248,2,183,11,0,1,0,136,248,2,184,11,0,1,0
+    .byte 137,248,2,185,11,0,1,0,138,248,2,186,11,0,1,0,139,248,2,187,11,0,1,0
+    .byte 140,248,2,188,11,0,1,0,141,248,2,189,11,0,1,0,142,248,2,190,11,0,1,0
+    .byte 143,248,2,191,11,0,1,0,144,248,2,192,11,0,1,0,145,248,2,193,11,0,1,0
+    .byte 146,248,2,194,11,0,1,0,147,248,2,195,11,0,1,0,148,248,2,196,11,0,1,0
+    .byte 149,248,2,197,11,0,1,0,150,248,2,198,11,0,1,0,151,248,2,199,11,0,1,0
+    .byte 152,248,2,200,11,0,1,0,153,248,2,201,11,0,1,0,154,248,2,202,11,0,1,0
+    .byte 155,248,2,203,11,0,1,0,156,248,2,204,11,0,1,0,157,248,2,205,11,0,1,0
+    .byte 158,248,2,206,11,0,1,0,159,248,2,207,11,0,1,0,160,248,2,208,11,0,1,0
+    .byte 161,248,2,209,11,0,1,0,162,248,2,210,11,0,1,0,163,248,2,211,11,0,1,0
+    .byte 164,248,2,212,11,0,1,0,165,248,2,213,11,0,1,0,166,248,2,214,11,0,1,0
+    .byte 167,248,2,215,11,0,1,0,168,248,2,216,11,0,1,0,169,248,2,217,11,0,1,0
+    .byte 170,248,2,218,11,0,1,0,171,248,2,219,11,0,1,0,172,248,2,220,11,0,1,0
+    .byte 173,248,2,221,11,0,1,0,174,248,2,222,11,0,1,0,175,248,2,223,11,0,1,0
+    .byte 176,248,2,224,11,0,1,0,177,248,2,225,11,0,1,0,178,248,2,226,11,0,1,0
+    .byte 179,248,2,227,11,0,1,0,180,248,2,228,11,0,1,0,181,248,2,229,11,0,1,0
+    .byte 182,248,2,230,11,0,1,0,183,248,2,231,11,0,1,0,184,248,2,232,11,0,1,0
+    .byte 185,248,2,233,11,0,1,0,186,248,2,234,11,0,1,0,187,248,2,235,11,0,1,0
+    .byte 188,248,2,236,11,0,1,0,189,248,2,237,11,0,1,0,190,248,2,238,11,0,1,0
+    .byte 191,248,2,239,11,0,1,0,192,248,2,240,11,0,1,0,193,248,2,241,11,0,1,0
+    .byte 194,248,2,242,11,0,1,0,195,248,2,243,11,0,1,0,196,248,2,244,11,0,1,0
+    .byte 197,248,2,245,11,0,1,0,198,248,2,246,11,0,1,0,199,248,2,247,11,0,1,0
+    .byte 200,248,2,248,11,0,1,0,201,248,2,249,11,0,1,0,202,248,2,250,11,0,1,0
+    .byte 203,248,2,251,11,0,1,0,204,248,2,252,11,0,1,0,205,248,2,253,11,0,1,0
+    .byte 206,248,2,254,11,0,1,0,207,248,2,255,11,0,1,0,208,248,2,0,12,0,1,0
+    .byte 209,248,2,1,12,0,1,0,210,248,2,2,12,0,1,0,211,248,2,3,12,0,1,0
+    .byte 212,248,2,4,12,0,1,0,213,248,2,5,12,0,1,0,214,248,2,6,12,0,1,0
+    .byte 215,248,2,7,12,0,1,0,216,248,2,8,12,0,1,0,217,248,2,9,12,0,1,0
+    .byte 218,248,2,10,12,0,1,0,219,248,2,11,12,0,1,0,220,248,2,12,12,0,1,0
+    .byte 221,248,2,13,12,0,1,0,222,248,2,14,12,0,1,0,223,248,2,15,12,0,1,0
+    .byte 224,248,2,16,12,0,1,0,225,248,2,17,12,0,1,0,226,248,2,18,12,0,1,0
+    .byte 227,248,2,19,12,0,1,0,228,248,2,20,12,0,1,0,229,248,2,21,12,0,1,0
+    .byte 230,248,2,22,12,0,1,0,231,248,2,23,12,0,1,0,232,248,2,24,12,0,1,0
+    .byte 233,248,2,25,12,0,1,0,234,248,2,26,12,0,1,0,235,248,2,27,12,0,1,0
+    .byte 236,248,2,28,12,0,1,0,237,248,2,29,12,0,1,0,238,248,2,30,12,0,1,0
+    .byte 239,248,2,31,12,0,1,0,240,248,2,32,12,0,1,0,241,248,2,33,12,0,1,0
+    .byte 242,248,2,34,12,0,1,0,243,248,2,35,12,0,1,0,244,248,2,36,12,0,1,0
+    .byte 245,248,2,37,12,0,1,0,246,248,2,38,12,0,1,0,247,248,2,39,12,0,1,0
+    .byte 248,248,2,40,12,0,1,0,249,248,2,41,12,0,1,0,250,248,2,42,12,0,1,0
+    .byte 251,248,2,43,12,0,1,0,252,248,2,44,12,0,1,0,253,248,2,45,12,0,1,0
+    .byte 254,248,2,46,12,0,1,0,255,248,2,47,12,0,1,0,0,249,2,48,12,0,1,0
+    .byte 1,249,2,49,12,0,1,0,2,249,2,50,12,0,1,0,3,249,2,51,12,0,1,0
+    .byte 4,249,2,52,12,0,1,0,5,249,2,53,12,0,1,0,6,249,2,54,12,0,1,0
+    .byte 7,249,2,55,12,0,1,0,8,249,2,56,12,0,1,0,9,249,2,57,12,0,1,0
+    .byte 10,249,2,58,12,0,1,0,11,249,2,59,12,0,1,0,12,249,2,60,12,0,1,0
+    .byte 13,249,2,61,12,0,1,0,14,249,2,62,12,0,1,0,15,249,2,63,12,0,1,0
+    .byte 16,249,2,64,12,0,1,0,17,249,2,65,12,0,1,0,18,249,2,66,12,0,1,0
+    .byte 19,249,2,67,12,0,1,0,20,249,2,68,12,0,1,0,21,249,2,69,12,0,1,0
+    .byte 22,249,2,70,12,0,1,0,23,249,2,71,12,0,1,0,24,249,2,72,12,0,1,0
+    .byte 25,249,2,73,12,0,1,0,26,249,2,74,12,0,1,0,27,249,2,75,12,0,1,0
+    .byte 28,249,2,76,12,0,1,0,29,249,2,77,12,0,1,0,30,249,2,78,12,0,1,0
+    .byte 31,249,2,79,12,0,1,0,32,249,2,80,12,0,1,0,33,249,2,81,12,0,1,0
+    .byte 34,249,2,82,12,0,1,0,35,249,2,83,12,0,1,0,36,249,2,84,12,0,1,0
+    .byte 37,249,2,85,12,0,1,0,38,249,2,86,12,0,1,0,39,249,2,87,12,0,1,0
+    .byte 40,249,2,88,12,0,1,0,41,249,2,89,12,0,1,0,42,249,2,90,12,0,1,0
+    .byte 43,249,2,91,12,0,1,0,44,249,2,92,12,0,1,0,45,249,2,93,12,0,1,0
+    .byte 46,249,2,94,12,0,1,0,47,249,2,95,12,0,1,0,48,249,2,96,12,0,1,0
+    .byte 49,249,2,97,12,0,1,0,50,249,2,98,12,0,1,0,51,249,2,99,12,0,1,0
+    .byte 52,249,2,100,12,0,1,0,53,249,2,101,12,0,1,0,54,249,2,102,12,0,1,0
+    .byte 55,249,2,103,12,0,1,0,56,249,2,104,12,0,1,0,57,249,2,105,12,0,1,0
+    .byte 58,249,2,106,12,0,1,0,59,249,2,107,12,0,1,0,60,249,2,108,12,0,1,0
+    .byte 61,249,2,109,12,0,1,0,62,249,2,110,12,0,1,0,63,249,2,111,12,0,1,0
+    .byte 64,249,2,112,12,0,1,0,65,249,2,113,12,0,1,0,66,249,2,114,12,0,1,0
+    .byte 67,249,2,115,12,0,1,0,68,249,2,116,12,0,1,0,69,249,2,117,12,0,1,0
+    .byte 70,249,2,118,12,0,1,0,71,249,2,119,12,0,1,0,72,249,2,120,12,0,1,0
+    .byte 73,249,2,121,12,0,1,0,74,249,2,122,12,0,1,0,75,249,2,123,12,0,1,0
+    .byte 76,249,2,124,12,0,1,0,77,249,2,125,12,0,1,0,78,249,2,126,12,0,1,0
+    .byte 79,249,2,127,12,0,1,0,80,249,2,128,12,0,1,0,81,249,2,129,12,0,1,0
+    .byte 82,249,2,130,12,0,1,0,83,249,2,131,12,0,1,0,84,249,2,132,12,0,1,0
+    .byte 85,249,2,133,12,0,1,0,86,249,2,134,12,0,1,0,87,249,2,135,12,0,1,0
+    .byte 88,249,2,136,12,0,1,0,89,249,2,137,12,0,1,0,90,249,2,138,12,0,1,0
+    .byte 91,249,2,139,12,0,1,0,92,249,2,140,12,0,1,0,93,249,2,141,12,0,1,0
+    .byte 94,249,2,142,12,0,1,0,95,249,2,143,12,0,1,0,96,249,2,144,12,0,1,0
+    .byte 97,249,2,145,12,0,1,0,98,249,2,146,12,0,1,0,99,249,2,147,12,0,1,0
+    .byte 100,249,2,148,12,0,1,0,101,249,2,149,12,0,1,0,102,249,2,150,12,0,1,0
+    .byte 103,249,2,151,12,0,1,0,104,249,2,152,12,0,1,0,105,249,2,153,12,0,1,0
+    .byte 106,249,2,154,12,0,1,0,107,249,2,155,12,0,1,0,108,249,2,156,12,0,1,0
+    .byte 109,249,2,157,12,0,1,0,110,249,2,158,12,0,1,0,111,249,2,159,12,0,1,0
+    .byte 112,249,2,160,12,0,1,0,113,249,2,161,12,0,1,0,114,249,2,162,12,0,1,0
+    .byte 115,249,2,163,12,0,1,0,116,249,2,164,12,0,1,0,117,249,2,165,12,0,1,0
+    .byte 118,249,2,166,12,0,1,0,119,249,2,167,12,0,1,0,120,249,2,168,12,0,1,0
+    .byte 121,249,2,169,12,0,1,0,122,249,2,170,12,0,1,0,123,249,2,171,12,0,1,0
+    .byte 124,249,2,172,12,0,1,0,125,249,2,173,12,0,1,0,126,249,2,174,12,0,1,0
+    .byte 127,249,2,175,12,0,1,0,128,249,2,176,12,0,1,0,129,249,2,177,12,0,1,0
+    .byte 130,249,2,178,12,0,1,0,131,249,2,179,12,0,1,0,132,249,2,180,12,0,1,0
+    .byte 133,249,2,181,12,0,1,0,134,249,2,182,12,0,1,0,135,249,2,183,12,0,1,0
+    .byte 136,249,2,184,12,0,1,0,137,249,2,185,12,0,1,0,138,249,2,186,12,0,1,0
+    .byte 139,249,2,187,12,0,1,0,140,249,2,188,12,0,1,0,141,249,2,189,12,0,1,0
+    .byte 142,249,2,190,12,0,1,0,143,249,2,191,12,0,1,0,144,249,2,192,12,0,1,0
+    .byte 145,249,2,193,12,0,1,0,146,249,2,194,12,0,1,0,147,249,2,195,12,0,1,0
+    .byte 148,249,2,196,12,0,1,0,149,249,2,197,12,0,1,0,150,249,2,198,12,0,1,0
+    .byte 151,249,2,199,12,0,1,0,152,249,2,200,12,0,1,0,153,249,2,201,12,0,1,0
+    .byte 154,249,2,202,12,0,1,0,155,249,2,203,12,0,1,0,156,249,2,204,12,0,1,0
+    .byte 157,249,2,205,12,0,1,0,158,249,2,206,12,0,1,0,159,249,2,207,12,0,1,0
+    .byte 160,249,2,208,12,0,1,0,161,249,2,209,12,0,1,0,162,249,2,210,12,0,1,0
+    .byte 163,249,2,211,12,0,1,0,164,249,2,212,12,0,1,0,165,249,2,213,12,0,1,0
+    .byte 166,249,2,214,12,0,1,0,167,249,2,215,12,0,1,0,168,249,2,216,12,0,1,0
+    .byte 169,249,2,217,12,0,1,0,170,249,2,218,12,0,1,0,171,249,2,219,12,0,1,0
+    .byte 172,249,2,220,12,0,1,0,173,249,2,221,12,0,1,0,174,249,2,222,12,0,1,0
+    .byte 175,249,2,223,12,0,1,0,176,249,2,224,12,0,1,0,177,249,2,225,12,0,1,0
+    .byte 178,249,2,226,12,0,1,0,179,249,2,227,12,0,1,0,180,249,2,228,12,0,1,0
+    .byte 181,249,2,229,12,0,1,0,182,249,2,230,12,0,1,0,183,249,2,231,12,0,1,0
+    .byte 184,249,2,232,12,0,1,0,185,249,2,233,12,0,1,0,186,249,2,234,12,0,1,0
+    .byte 187,249,2,235,12,0,1,0,188,249,2,236,12,0,1,0,189,249,2,237,12,0,1,0
+    .byte 190,249,2,238,12,0,1,0,191,249,2,239,12,0,1,0,192,249,2,240,12,0,1,0
+    .byte 193,249,2,241,12,0,1,0,194,249,2,242,12,0,1,0,195,249,2,243,12,0,1,0
+    .byte 196,249,2,244,12,0,1,0,197,249,2,245,12,0,1,0,198,249,2,246,12,0,1,0
+    .byte 199,249,2,247,12,0,1,0,200,249,2,248,12,0,1,0,201,249,2,249,12,0,1,0
+    .byte 202,249,2,250,12,0,1,0,203,249,2,251,12,0,1,0,204,249,2,252,12,0,1,0
+    .byte 205,249,2,253,12,0,1,0,206,249,2,254,12,0,1,0,207,249,2,255,12,0,1,0
+    .byte 208,249,2,0,13,0,1,0,209,249,2,1,13,0,1,0,210,249,2,2,13,0,1,0
+    .byte 211,249,2,3,13,0,1,0,212,249,2,4,13,0,1,0,213,249,2,5,13,0,1,0
+    .byte 214,249,2,6,13,0,1,0,215,249,2,7,13,0,1,0,216,249,2,8,13,0,1,0
+    .byte 217,249,2,9,13,0,1,0,218,249,2,10,13,0,1,0,219,249,2,11,13,0,1,0
+    .byte 220,249,2,12,13,0,1,0,221,249,2,13,13,0,1,0,222,249,2,14,13,0,1,0
+    .byte 223,249,2,15,13,0,1,0,224,249,2,16,13,0,1,0,225,249,2,17,13,0,1,0
+    .byte 226,249,2,18,13,0,1,0,227,249,2,19,13,0,1,0,228,249,2,20,13,0,1,0
+    .byte 229,249,2,21,13,0,1,0,230,249,2,22,13,0,1,0,231,249,2,23,13,0,1,0
+    .byte 232,249,2,24,13,0,1,0,233,249,2,25,13,0,1,0,234,249,2,26,13,0,1,0
+    .byte 235,249,2,27,13,0,1,0,236,249,2,28,13,0,1,0,237,249,2,29,13,0,1,0
+    .byte 238,249,2,30,13,0,1,0,239,249,2,31,13,0,1,0,240,249,2,32,13,0,1,0
+    .byte 241,249,2,33,13,0,1,0,242,249,2,34,13,0,1,0,243,249,2,35,13,0,1,0
+    .byte 244,249,2,36,13,0,1,0,245,249,2,37,13,0,1,0,246,249,2,38,13,0,1,0
+    .byte 247,249,2,39,13,0,1,0,248,249,2,40,13,0,1,0,249,249,2,41,13,0,1,0
+    .byte 250,249,2,42,13,0,1,0,251,249,2,43,13,0,1,0,252,249,2,44,13,0,1,0
+    .byte 253,249,2,45,13,0,1,0,254,249,2,46,13,0,1,0,255,249,2,47,13,0,1,0
+    .byte 0,250,2,48,13,0,1,0,1,250,2,49,13,0,1,0,2,250,2,50,13,0,1,0
+    .byte 3,250,2,51,13,0,1,0,4,250,2,52,13,0,1,0,5,250,2,53,13,0,1,0
+    .byte 6,250,2,54,13,0,1,0,7,250,2,55,13,0,1,0,8,250,2,56,13,0,1,0
+    .byte 9,250,2,57,13,0,1,0,10,250,2,58,13,0,1,0,11,250,2,59,13,0,1,0
+    .byte 12,250,2,60,13,0,1,0,13,250,2,61,13,0,1,0,14,250,2,62,13,0,1,0
+    .byte 15,250,2,63,13,0,1,0,16,250,2,64,13,0,1,0,17,250,2,65,13,0,1,0
+    .byte 18,250,2,66,13,0,1,0,19,250,2,67,13,0,1,0,20,250,2,68,13,0,1,0
+    .byte 21,250,2,69,13,0,1,0,22,250,2,70,13,0,1,0,23,250,2,71,13,0,1,0
+    .byte 24,250,2,72,13,0,1,0,25,250,2,73,13,0,1,0,26,250,2,74,13,0,1,0
+    .byte 27,250,2,75,13,0,1,0,28,250,2,76,13,0,1,0,29,250,2,77,13,0,1,0
+yev_w34_decomp_pool:
+    .byte 65,0,0,0,3,0,65,0,0,1,3,0,65,0,0,2,3,0,65,0,0,3,3,0
+    .byte 65,0,0,8,3,0,65,0,0,10,3,0,67,0,0,39,3,0,69,0,0,0,3,0
+    .byte 69,0,0,1,3,0,69,0,0,2,3,0,69,0,0,8,3,0,73,0,0,0,3,0
+    .byte 73,0,0,1,3,0,73,0,0,2,3,0,73,0,0,8,3,0,78,0,0,3,3,0
+    .byte 79,0,0,0,3,0,79,0,0,1,3,0,79,0,0,2,3,0,79,0,0,3,3,0
+    .byte 79,0,0,8,3,0,85,0,0,0,3,0,85,0,0,1,3,0,85,0,0,2,3,0
+    .byte 85,0,0,8,3,0,89,0,0,1,3,0,97,0,0,0,3,0,97,0,0,1,3,0
+    .byte 97,0,0,2,3,0,97,0,0,3,3,0,97,0,0,8,3,0,97,0,0,10,3,0
+    .byte 99,0,0,39,3,0,101,0,0,0,3,0,101,0,0,1,3,0,101,0,0,2,3,0
+    .byte 101,0,0,8,3,0,105,0,0,0,3,0,105,0,0,1,3,0,105,0,0,2,3,0
+    .byte 105,0,0,8,3,0,110,0,0,3,3,0,111,0,0,0,3,0,111,0,0,1,3,0
+    .byte 111,0,0,2,3,0,111,0,0,3,3,0,111,0,0,8,3,0,117,0,0,0,3,0
+    .byte 117,0,0,1,3,0,117,0,0,2,3,0,117,0,0,8,3,0,121,0,0,1,3,0
+    .byte 121,0,0,8,3,0,65,0,0,4,3,0,97,0,0,4,3,0,65,0,0,6,3,0
+    .byte 97,0,0,6,3,0,65,0,0,40,3,0,97,0,0,40,3,0,67,0,0,1,3,0
+    .byte 99,0,0,1,3,0,67,0,0,2,3,0,99,0,0,2,3,0,67,0,0,7,3,0
+    .byte 99,0,0,7,3,0,67,0,0,12,3,0,99,0,0,12,3,0,68,0,0,12,3,0
+    .byte 100,0,0,12,3,0,69,0,0,4,3,0,101,0,0,4,3,0,69,0,0,6,3,0
+    .byte 101,0,0,6,3,0,69,0,0,7,3,0,101,0,0,7,3,0,69,0,0,40,3,0
+    .byte 101,0,0,40,3,0,69,0,0,12,3,0,101,0,0,12,3,0,71,0,0,2,3,0
+    .byte 103,0,0,2,3,0,71,0,0,6,3,0,103,0,0,6,3,0,71,0,0,7,3,0
+    .byte 103,0,0,7,3,0,71,0,0,39,3,0,103,0,0,39,3,0,72,0,0,2,3,0
+    .byte 104,0,0,2,3,0,73,0,0,3,3,0,105,0,0,3,3,0,73,0,0,4,3,0
+    .byte 105,0,0,4,3,0,73,0,0,6,3,0,105,0,0,6,3,0,73,0,0,40,3,0
+    .byte 105,0,0,40,3,0,73,0,0,7,3,0,74,0,0,2,3,0,106,0,0,2,3,0
+    .byte 75,0,0,39,3,0,107,0,0,39,3,0,76,0,0,1,3,0,108,0,0,1,3,0
+    .byte 76,0,0,39,3,0,108,0,0,39,3,0,76,0,0,12,3,0,108,0,0,12,3,0
+    .byte 78,0,0,1,3,0,110,0,0,1,3,0,78,0,0,39,3,0,110,0,0,39,3,0
+    .byte 78,0,0,12,3,0,110,0,0,12,3,0,79,0,0,4,3,0,111,0,0,4,3,0
+    .byte 79,0,0,6,3,0,111,0,0,6,3,0,79,0,0,11,3,0,111,0,0,11,3,0
+    .byte 82,0,0,1,3,0,114,0,0,1,3,0,82,0,0,39,3,0,114,0,0,39,3,0
+    .byte 82,0,0,12,3,0,114,0,0,12,3,0,83,0,0,1,3,0,115,0,0,1,3,0
+    .byte 83,0,0,2,3,0,115,0,0,2,3,0,83,0,0,39,3,0,115,0,0,39,3,0
+    .byte 83,0,0,12,3,0,115,0,0,12,3,0,84,0,0,39,3,0,116,0,0,39,3,0
+    .byte 84,0,0,12,3,0,116,0,0,12,3,0,85,0,0,3,3,0,117,0,0,3,3,0
+    .byte 85,0,0,4,3,0,117,0,0,4,3,0,85,0,0,6,3,0,117,0,0,6,3,0
+    .byte 85,0,0,10,3,0,117,0,0,10,3,0,85,0,0,11,3,0,117,0,0,11,3,0
+    .byte 85,0,0,40,3,0,117,0,0,40,3,0,87,0,0,2,3,0,119,0,0,2,3,0
+    .byte 89,0,0,2,3,0,121,0,0,2,3,0,89,0,0,8,3,0,90,0,0,1,3,0
+    .byte 122,0,0,1,3,0,90,0,0,7,3,0,122,0,0,7,3,0,90,0,0,12,3,0
+    .byte 122,0,0,12,3,0,79,0,0,27,3,0,111,0,0,27,3,0,85,0,0,27,3,0
+    .byte 117,0,0,27,3,0,65,0,0,12,3,0,97,0,0,12,3,0,73,0,0,12,3,0
+    .byte 105,0,0,12,3,0,79,0,0,12,3,0,111,0,0,12,3,0,85,0,0,12,3,0
+    .byte 117,0,0,12,3,0,85,0,0,8,3,0,4,3,0,117,0,0,8,3,0,4,3,0
+    .byte 85,0,0,8,3,0,1,3,0,117,0,0,8,3,0,1,3,0,85,0,0,8,3,0
+    .byte 12,3,0,117,0,0,8,3,0,12,3,0,85,0,0,8,3,0,0,3,0,117,0,0
+    .byte 8,3,0,0,3,0,65,0,0,8,3,0,4,3,0,97,0,0,8,3,0,4,3,0
+    .byte 65,0,0,7,3,0,4,3,0,97,0,0,7,3,0,4,3,0,198,0,0,4,3,0
+    .byte 230,0,0,4,3,0,71,0,0,12,3,0,103,0,0,12,3,0,75,0,0,12,3,0
+    .byte 107,0,0,12,3,0,79,0,0,40,3,0,111,0,0,40,3,0,79,0,0,40,3,0
+    .byte 4,3,0,111,0,0,40,3,0,4,3,0,183,1,0,12,3,0,146,2,0,12,3,0
+    .byte 106,0,0,12,3,0,71,0,0,1,3,0,103,0,0,1,3,0,78,0,0,0,3,0
+    .byte 110,0,0,0,3,0,65,0,0,10,3,0,1,3,0,97,0,0,10,3,0,1,3,0
+    .byte 198,0,0,1,3,0,230,0,0,1,3,0,216,0,0,1,3,0,248,0,0,1,3,0
+    .byte 65,0,0,15,3,0,97,0,0,15,3,0,65,0,0,17,3,0,97,0,0,17,3,0
+    .byte 69,0,0,15,3,0,101,0,0,15,3,0,69,0,0,17,3,0,101,0,0,17,3,0
+    .byte 73,0,0,15,3,0,105,0,0,15,3,0,73,0,0,17,3,0,105,0,0,17,3,0
+    .byte 79,0,0,15,3,0,111,0,0,15,3,0,79,0,0,17,3,0,111,0,0,17,3,0
+    .byte 82,0,0,15,3,0,114,0,0,15,3,0,82,0,0,17,3,0,114,0,0,17,3,0
+    .byte 85,0,0,15,3,0,117,0,0,15,3,0,85,0,0,17,3,0,117,0,0,17,3,0
+    .byte 83,0,0,38,3,0,115,0,0,38,3,0,84,0,0,38,3,0,116,0,0,38,3,0
+    .byte 72,0,0,12,3,0,104,0,0,12,3,0,65,0,0,7,3,0,97,0,0,7,3,0
+    .byte 69,0,0,39,3,0,101,0,0,39,3,0,79,0,0,8,3,0,4,3,0,111,0,0
+    .byte 8,3,0,4,3,0,79,0,0,3,3,0,4,3,0,111,0,0,3,3,0,4,3,0
+    .byte 79,0,0,7,3,0,111,0,0,7,3,0,79,0,0,7,3,0,4,3,0,111,0,0
+    .byte 7,3,0,4,3,0,89,0,0,4,3,0,121,0,0,4,3,0,0,3,0,1,3,0
+    .byte 19,3,0,8,3,0,1,3,0,185,2,0,59,0,0,168,0,0,1,3,0,145,3,0
+    .byte 1,3,0,183,0,0,149,3,0,1,3,0,151,3,0,1,3,0,153,3,0,1,3,0
+    .byte 159,3,0,1,3,0,165,3,0,1,3,0,169,3,0,1,3,0,185,3,0,8,3,0
+    .byte 1,3,0,153,3,0,8,3,0,165,3,0,8,3,0,177,3,0,1,3,0,181,3,0
+    .byte 1,3,0,183,3,0,1,3,0,185,3,0,1,3,0,197,3,0,8,3,0,1,3,0
+    .byte 185,3,0,8,3,0,197,3,0,8,3,0,191,3,0,1,3,0,197,3,0,1,3,0
+    .byte 201,3,0,1,3,0,210,3,0,1,3,0,210,3,0,8,3,0,21,4,0,0,3,0
+    .byte 21,4,0,8,3,0,19,4,0,1,3,0,6,4,0,8,3,0,26,4,0,1,3,0
+    .byte 24,4,0,0,3,0,35,4,0,6,3,0,24,4,0,6,3,0,56,4,0,6,3,0
+    .byte 53,4,0,0,3,0,53,4,0,8,3,0,51,4,0,1,3,0,86,4,0,8,3,0
+    .byte 58,4,0,1,3,0,56,4,0,0,3,0,67,4,0,6,3,0,116,4,0,15,3,0
+    .byte 117,4,0,15,3,0,22,4,0,6,3,0,54,4,0,6,3,0,16,4,0,6,3,0
+    .byte 48,4,0,6,3,0,16,4,0,8,3,0,48,4,0,8,3,0,21,4,0,6,3,0
+    .byte 53,4,0,6,3,0,216,4,0,8,3,0,217,4,0,8,3,0,22,4,0,8,3,0
+    .byte 54,4,0,8,3,0,23,4,0,8,3,0,55,4,0,8,3,0,24,4,0,4,3,0
+    .byte 56,4,0,4,3,0,24,4,0,8,3,0,56,4,0,8,3,0,30,4,0,8,3,0
+    .byte 62,4,0,8,3,0,232,4,0,8,3,0,233,4,0,8,3,0,45,4,0,8,3,0
+    .byte 77,4,0,8,3,0,35,4,0,4,3,0,67,4,0,4,3,0,35,4,0,8,3,0
+    .byte 67,4,0,8,3,0,35,4,0,11,3,0,67,4,0,11,3,0,39,4,0,8,3,0
+    .byte 71,4,0,8,3,0,43,4,0,8,3,0,75,4,0,8,3,0,39,6,0,83,6,0
+    .byte 39,6,0,84,6,0,72,6,0,84,6,0,39,6,0,85,6,0,74,6,0,84,6,0
+    .byte 213,6,0,84,6,0,193,6,0,84,6,0,210,6,0,84,6,0,40,9,0,60,9,0
+    .byte 48,9,0,60,9,0,51,9,0,60,9,0,21,9,0,60,9,0,22,9,0,60,9,0
+    .byte 23,9,0,60,9,0,28,9,0,60,9,0,33,9,0,60,9,0,34,9,0,60,9,0
+    .byte 43,9,0,60,9,0,47,9,0,60,9,0,199,9,0,190,9,0,199,9,0,215,9,0
+    .byte 161,9,0,188,9,0,162,9,0,188,9,0,175,9,0,188,9,0,50,10,0,60,10,0
+    .byte 56,10,0,60,10,0,22,10,0,60,10,0,23,10,0,60,10,0,28,10,0,60,10,0
+    .byte 43,10,0,60,10,0,71,11,0,86,11,0,71,11,0,62,11,0,71,11,0,87,11,0
+    .byte 33,11,0,60,11,0,34,11,0,60,11,0,146,11,0,215,11,0,198,11,0,190,11,0
+    .byte 199,11,0,190,11,0,198,11,0,215,11,0,70,12,0,86,12,0,191,12,0,213,12,0
+    .byte 198,12,0,213,12,0,198,12,0,214,12,0,198,12,0,194,12,0,198,12,0,194,12,0
+    .byte 213,12,0,70,13,0,62,13,0,71,13,0,62,13,0,70,13,0,87,13,0,217,13,0
+    .byte 202,13,0,217,13,0,207,13,0,217,13,0,207,13,0,202,13,0,217,13,0,223,13,0
+    .byte 66,15,0,183,15,0,76,15,0,183,15,0,81,15,0,183,15,0,86,15,0,183,15,0
+    .byte 91,15,0,183,15,0,64,15,0,181,15,0,113,15,0,114,15,0,113,15,0,116,15,0
+    .byte 178,15,0,128,15,0,179,15,0,128,15,0,113,15,0,128,15,0,146,15,0,183,15,0
+    .byte 156,15,0,183,15,0,161,15,0,183,15,0,166,15,0,183,15,0,171,15,0,183,15,0
+    .byte 144,15,0,181,15,0,37,16,0,46,16,0,5,27,0,53,27,0,7,27,0,53,27,0
+    .byte 9,27,0,53,27,0,11,27,0,53,27,0,13,27,0,53,27,0,17,27,0,53,27,0
+    .byte 58,27,0,53,27,0,60,27,0,53,27,0,62,27,0,53,27,0,63,27,0,53,27,0
+    .byte 66,27,0,53,27,0,65,0,0,37,3,0,97,0,0,37,3,0,66,0,0,7,3,0
+    .byte 98,0,0,7,3,0,66,0,0,35,3,0,98,0,0,35,3,0,66,0,0,49,3,0
+    .byte 98,0,0,49,3,0,67,0,0,39,3,0,1,3,0,99,0,0,39,3,0,1,3,0
+    .byte 68,0,0,7,3,0,100,0,0,7,3,0,68,0,0,35,3,0,100,0,0,35,3,0
+    .byte 68,0,0,49,3,0,100,0,0,49,3,0,68,0,0,39,3,0,100,0,0,39,3,0
+    .byte 68,0,0,45,3,0,100,0,0,45,3,0,69,0,0,4,3,0,0,3,0,101,0,0
+    .byte 4,3,0,0,3,0,69,0,0,4,3,0,1,3,0,101,0,0,4,3,0,1,3,0
+    .byte 69,0,0,45,3,0,101,0,0,45,3,0,69,0,0,48,3,0,101,0,0,48,3,0
+    .byte 69,0,0,39,3,0,6,3,0,101,0,0,39,3,0,6,3,0,70,0,0,7,3,0
+    .byte 102,0,0,7,3,0,71,0,0,4,3,0,103,0,0,4,3,0,72,0,0,7,3,0
+    .byte 104,0,0,7,3,0,72,0,0,35,3,0,104,0,0,35,3,0,72,0,0,8,3,0
+    .byte 104,0,0,8,3,0,72,0,0,39,3,0,104,0,0,39,3,0,72,0,0,46,3,0
+    .byte 104,0,0,46,3,0,73,0,0,48,3,0,105,0,0,48,3,0,73,0,0,8,3,0
+    .byte 1,3,0,105,0,0,8,3,0,1,3,0,75,0,0,1,3,0,107,0,0,1,3,0
+    .byte 75,0,0,35,3,0,107,0,0,35,3,0,75,0,0,49,3,0,107,0,0,49,3,0
+    .byte 76,0,0,35,3,0,108,0,0,35,3,0,76,0,0,35,3,0,4,3,0,108,0,0
+    .byte 35,3,0,4,3,0,76,0,0,49,3,0,108,0,0,49,3,0,76,0,0,45,3,0
+    .byte 108,0,0,45,3,0,77,0,0,1,3,0,109,0,0,1,3,0,77,0,0,7,3,0
+    .byte 109,0,0,7,3,0,77,0,0,35,3,0,109,0,0,35,3,0,78,0,0,7,3,0
+    .byte 110,0,0,7,3,0,78,0,0,35,3,0,110,0,0,35,3,0,78,0,0,49,3,0
+    .byte 110,0,0,49,3,0,78,0,0,45,3,0,110,0,0,45,3,0,79,0,0,3,3,0
+    .byte 1,3,0,111,0,0,3,3,0,1,3,0,79,0,0,3,3,0,8,3,0,111,0,0
+    .byte 3,3,0,8,3,0,79,0,0,4,3,0,0,3,0,111,0,0,4,3,0,0,3,0
+    .byte 79,0,0,4,3,0,1,3,0,111,0,0,4,3,0,1,3,0,80,0,0,1,3,0
+    .byte 112,0,0,1,3,0,80,0,0,7,3,0,112,0,0,7,3,0,82,0,0,7,3,0
+    .byte 114,0,0,7,3,0,82,0,0,35,3,0,114,0,0,35,3,0,82,0,0,35,3,0
+    .byte 4,3,0,114,0,0,35,3,0,4,3,0,82,0,0,49,3,0,114,0,0,49,3,0
+    .byte 83,0,0,7,3,0,115,0,0,7,3,0,83,0,0,35,3,0,115,0,0,35,3,0
+    .byte 83,0,0,1,3,0,7,3,0,115,0,0,1,3,0,7,3,0,83,0,0,12,3,0
+    .byte 7,3,0,115,0,0,12,3,0,7,3,0,83,0,0,35,3,0,7,3,0,115,0,0
+    .byte 35,3,0,7,3,0,84,0,0,7,3,0,116,0,0,7,3,0,84,0,0,35,3,0
+    .byte 116,0,0,35,3,0,84,0,0,49,3,0,116,0,0,49,3,0,84,0,0,45,3,0
+    .byte 116,0,0,45,3,0,85,0,0,36,3,0,117,0,0,36,3,0,85,0,0,48,3,0
+    .byte 117,0,0,48,3,0,85,0,0,45,3,0,117,0,0,45,3,0,85,0,0,3,3,0
+    .byte 1,3,0,117,0,0,3,3,0,1,3,0,85,0,0,4,3,0,8,3,0,117,0,0
+    .byte 4,3,0,8,3,0,86,0,0,3,3,0,118,0,0,3,3,0,86,0,0,35,3,0
+    .byte 118,0,0,35,3,0,87,0,0,0,3,0,119,0,0,0,3,0,87,0,0,1,3,0
+    .byte 119,0,0,1,3,0,87,0,0,8,3,0,119,0,0,8,3,0,87,0,0,7,3,0
+    .byte 119,0,0,7,3,0,87,0,0,35,3,0,119,0,0,35,3,0,88,0,0,7,3,0
+    .byte 120,0,0,7,3,0,88,0,0,8,3,0,120,0,0,8,3,0,89,0,0,7,3,0
+    .byte 121,0,0,7,3,0,90,0,0,2,3,0,122,0,0,2,3,0,90,0,0,35,3,0
+    .byte 122,0,0,35,3,0,90,0,0,49,3,0,122,0,0,49,3,0,104,0,0,49,3,0
+    .byte 116,0,0,8,3,0,119,0,0,10,3,0,121,0,0,10,3,0,127,1,0,7,3,0
+    .byte 65,0,0,35,3,0,97,0,0,35,3,0,65,0,0,9,3,0,97,0,0,9,3,0
+    .byte 65,0,0,2,3,0,1,3,0,97,0,0,2,3,0,1,3,0,65,0,0,2,3,0
+    .byte 0,3,0,97,0,0,2,3,0,0,3,0,65,0,0,2,3,0,9,3,0,97,0,0
+    .byte 2,3,0,9,3,0,65,0,0,2,3,0,3,3,0,97,0,0,2,3,0,3,3,0
+    .byte 65,0,0,35,3,0,2,3,0,97,0,0,35,3,0,2,3,0,65,0,0,6,3,0
+    .byte 1,3,0,97,0,0,6,3,0,1,3,0,65,0,0,6,3,0,0,3,0,97,0,0
+    .byte 6,3,0,0,3,0,65,0,0,6,3,0,9,3,0,97,0,0,6,3,0,9,3,0
+    .byte 65,0,0,6,3,0,3,3,0,97,0,0,6,3,0,3,3,0,65,0,0,35,3,0
+    .byte 6,3,0,97,0,0,35,3,0,6,3,0,69,0,0,35,3,0,101,0,0,35,3,0
+    .byte 69,0,0,9,3,0,101,0,0,9,3,0,69,0,0,3,3,0,101,0,0,3,3,0
+    .byte 69,0,0,2,3,0,1,3,0,101,0,0,2,3,0,1,3,0,69,0,0,2,3,0
+    .byte 0,3,0,101,0,0,2,3,0,0,3,0,69,0,0,2,3,0,9,3,0,101,0,0
+    .byte 2,3,0,9,3,0,69,0,0,2,3,0,3,3,0,101,0,0,2,3,0,3,3,0
+    .byte 69,0,0,35,3,0,2,3,0,101,0,0,35,3,0,2,3,0,73,0,0,9,3,0
+    .byte 105,0,0,9,3,0,73,0,0,35,3,0,105,0,0,35,3,0,79,0,0,35,3,0
+    .byte 111,0,0,35,3,0,79,0,0,9,3,0,111,0,0,9,3,0,79,0,0,2,3,0
+    .byte 1,3,0,111,0,0,2,3,0,1,3,0,79,0,0,2,3,0,0,3,0,111,0,0
+    .byte 2,3,0,0,3,0,79,0,0,2,3,0,9,3,0,111,0,0,2,3,0,9,3,0
+    .byte 79,0,0,2,3,0,3,3,0,111,0,0,2,3,0,3,3,0,79,0,0,35,3,0
+    .byte 2,3,0,111,0,0,35,3,0,2,3,0,79,0,0,27,3,0,1,3,0,111,0,0
+    .byte 27,3,0,1,3,0,79,0,0,27,3,0,0,3,0,111,0,0,27,3,0,0,3,0
+    .byte 79,0,0,27,3,0,9,3,0,111,0,0,27,3,0,9,3,0,79,0,0,27,3,0
+    .byte 3,3,0,111,0,0,27,3,0,3,3,0,79,0,0,27,3,0,35,3,0,111,0,0
+    .byte 27,3,0,35,3,0,85,0,0,35,3,0,117,0,0,35,3,0,85,0,0,9,3,0
+    .byte 117,0,0,9,3,0,85,0,0,27,3,0,1,3,0,117,0,0,27,3,0,1,3,0
+    .byte 85,0,0,27,3,0,0,3,0,117,0,0,27,3,0,0,3,0,85,0,0,27,3,0
+    .byte 9,3,0,117,0,0,27,3,0,9,3,0,85,0,0,27,3,0,3,3,0,117,0,0
+    .byte 27,3,0,3,3,0,85,0,0,27,3,0,35,3,0,117,0,0,27,3,0,35,3,0
+    .byte 89,0,0,0,3,0,121,0,0,0,3,0,89,0,0,35,3,0,121,0,0,35,3,0
+    .byte 89,0,0,9,3,0,121,0,0,9,3,0,89,0,0,3,3,0,121,0,0,3,3,0
+    .byte 177,3,0,19,3,0,177,3,0,20,3,0,177,3,0,19,3,0,0,3,0,177,3,0
+    .byte 20,3,0,0,3,0,177,3,0,19,3,0,1,3,0,177,3,0,20,3,0,1,3,0
+    .byte 177,3,0,19,3,0,66,3,0,177,3,0,20,3,0,66,3,0,145,3,0,19,3,0
+    .byte 145,3,0,20,3,0,145,3,0,19,3,0,0,3,0,145,3,0,20,3,0,0,3,0
+    .byte 145,3,0,19,3,0,1,3,0,145,3,0,20,3,0,1,3,0,145,3,0,19,3,0
+    .byte 66,3,0,145,3,0,20,3,0,66,3,0,181,3,0,19,3,0,181,3,0,20,3,0
+    .byte 181,3,0,19,3,0,0,3,0,181,3,0,20,3,0,0,3,0,181,3,0,19,3,0
+    .byte 1,3,0,181,3,0,20,3,0,1,3,0,149,3,0,19,3,0,149,3,0,20,3,0
+    .byte 149,3,0,19,3,0,0,3,0,149,3,0,20,3,0,0,3,0,149,3,0,19,3,0
+    .byte 1,3,0,149,3,0,20,3,0,1,3,0,183,3,0,19,3,0,183,3,0,20,3,0
+    .byte 183,3,0,19,3,0,0,3,0,183,3,0,20,3,0,0,3,0,183,3,0,19,3,0
+    .byte 1,3,0,183,3,0,20,3,0,1,3,0,183,3,0,19,3,0,66,3,0,183,3,0
+    .byte 20,3,0,66,3,0,151,3,0,19,3,0,151,3,0,20,3,0,151,3,0,19,3,0
+    .byte 0,3,0,151,3,0,20,3,0,0,3,0,151,3,0,19,3,0,1,3,0,151,3,0
+    .byte 20,3,0,1,3,0,151,3,0,19,3,0,66,3,0,151,3,0,20,3,0,66,3,0
+    .byte 185,3,0,19,3,0,185,3,0,20,3,0,185,3,0,19,3,0,0,3,0,185,3,0
+    .byte 20,3,0,0,3,0,185,3,0,19,3,0,1,3,0,185,3,0,20,3,0,1,3,0
+    .byte 185,3,0,19,3,0,66,3,0,185,3,0,20,3,0,66,3,0,153,3,0,19,3,0
+    .byte 153,3,0,20,3,0,153,3,0,19,3,0,0,3,0,153,3,0,20,3,0,0,3,0
+    .byte 153,3,0,19,3,0,1,3,0,153,3,0,20,3,0,1,3,0,153,3,0,19,3,0
+    .byte 66,3,0,153,3,0,20,3,0,66,3,0,191,3,0,19,3,0,191,3,0,20,3,0
+    .byte 191,3,0,19,3,0,0,3,0,191,3,0,20,3,0,0,3,0,191,3,0,19,3,0
+    .byte 1,3,0,191,3,0,20,3,0,1,3,0,159,3,0,19,3,0,159,3,0,20,3,0
+    .byte 159,3,0,19,3,0,0,3,0,159,3,0,20,3,0,0,3,0,159,3,0,19,3,0
+    .byte 1,3,0,159,3,0,20,3,0,1,3,0,197,3,0,19,3,0,197,3,0,20,3,0
+    .byte 197,3,0,19,3,0,0,3,0,197,3,0,20,3,0,0,3,0,197,3,0,19,3,0
+    .byte 1,3,0,197,3,0,20,3,0,1,3,0,197,3,0,19,3,0,66,3,0,197,3,0
+    .byte 20,3,0,66,3,0,165,3,0,20,3,0,165,3,0,20,3,0,0,3,0,165,3,0
+    .byte 20,3,0,1,3,0,165,3,0,20,3,0,66,3,0,201,3,0,19,3,0,201,3,0
+    .byte 20,3,0,201,3,0,19,3,0,0,3,0,201,3,0,20,3,0,0,3,0,201,3,0
+    .byte 19,3,0,1,3,0,201,3,0,20,3,0,1,3,0,201,3,0,19,3,0,66,3,0
+    .byte 201,3,0,20,3,0,66,3,0,169,3,0,19,3,0,169,3,0,20,3,0,169,3,0
+    .byte 19,3,0,0,3,0,169,3,0,20,3,0,0,3,0,169,3,0,19,3,0,1,3,0
+    .byte 169,3,0,20,3,0,1,3,0,169,3,0,19,3,0,66,3,0,169,3,0,20,3,0
+    .byte 66,3,0,177,3,0,0,3,0,177,3,0,1,3,0,181,3,0,0,3,0,181,3,0
+    .byte 1,3,0,183,3,0,0,3,0,183,3,0,1,3,0,185,3,0,0,3,0,185,3,0
+    .byte 1,3,0,191,3,0,0,3,0,191,3,0,1,3,0,197,3,0,0,3,0,197,3,0
+    .byte 1,3,0,201,3,0,0,3,0,201,3,0,1,3,0,177,3,0,19,3,0,69,3,0
+    .byte 177,3,0,20,3,0,69,3,0,177,3,0,19,3,0,0,3,0,69,3,0,177,3,0
+    .byte 20,3,0,0,3,0,69,3,0,177,3,0,19,3,0,1,3,0,69,3,0,177,3,0
+    .byte 20,3,0,1,3,0,69,3,0,177,3,0,19,3,0,66,3,0,69,3,0,177,3,0
+    .byte 20,3,0,66,3,0,69,3,0,145,3,0,19,3,0,69,3,0,145,3,0,20,3,0
+    .byte 69,3,0,145,3,0,19,3,0,0,3,0,69,3,0,145,3,0,20,3,0,0,3,0
+    .byte 69,3,0,145,3,0,19,3,0,1,3,0,69,3,0,145,3,0,20,3,0,1,3,0
+    .byte 69,3,0,145,3,0,19,3,0,66,3,0,69,3,0,145,3,0,20,3,0,66,3,0
+    .byte 69,3,0,183,3,0,19,3,0,69,3,0,183,3,0,20,3,0,69,3,0,183,3,0
+    .byte 19,3,0,0,3,0,69,3,0,183,3,0,20,3,0,0,3,0,69,3,0,183,3,0
+    .byte 19,3,0,1,3,0,69,3,0,183,3,0,20,3,0,1,3,0,69,3,0,183,3,0
+    .byte 19,3,0,66,3,0,69,3,0,183,3,0,20,3,0,66,3,0,69,3,0,151,3,0
+    .byte 19,3,0,69,3,0,151,3,0,20,3,0,69,3,0,151,3,0,19,3,0,0,3,0
+    .byte 69,3,0,151,3,0,20,3,0,0,3,0,69,3,0,151,3,0,19,3,0,1,3,0
+    .byte 69,3,0,151,3,0,20,3,0,1,3,0,69,3,0,151,3,0,19,3,0,66,3,0
+    .byte 69,3,0,151,3,0,20,3,0,66,3,0,69,3,0,201,3,0,19,3,0,69,3,0
+    .byte 201,3,0,20,3,0,69,3,0,201,3,0,19,3,0,0,3,0,69,3,0,201,3,0
+    .byte 20,3,0,0,3,0,69,3,0,201,3,0,19,3,0,1,3,0,69,3,0,201,3,0
+    .byte 20,3,0,1,3,0,69,3,0,201,3,0,19,3,0,66,3,0,69,3,0,201,3,0
+    .byte 20,3,0,66,3,0,69,3,0,169,3,0,19,3,0,69,3,0,169,3,0,20,3,0
+    .byte 69,3,0,169,3,0,19,3,0,0,3,0,69,3,0,169,3,0,20,3,0,0,3,0
+    .byte 69,3,0,169,3,0,19,3,0,1,3,0,69,3,0,169,3,0,20,3,0,1,3,0
+    .byte 69,3,0,169,3,0,19,3,0,66,3,0,69,3,0,169,3,0,20,3,0,66,3,0
+    .byte 69,3,0,177,3,0,6,3,0,177,3,0,4,3,0,177,3,0,0,3,0,69,3,0
+    .byte 177,3,0,69,3,0,177,3,0,1,3,0,69,3,0,177,3,0,66,3,0,177,3,0
+    .byte 66,3,0,69,3,0,145,3,0,6,3,0,145,3,0,4,3,0,145,3,0,0,3,0
+    .byte 145,3,0,1,3,0,145,3,0,69,3,0,185,3,0,168,0,0,66,3,0,183,3,0
+    .byte 0,3,0,69,3,0,183,3,0,69,3,0,183,3,0,1,3,0,69,3,0,183,3,0
+    .byte 66,3,0,183,3,0,66,3,0,69,3,0,149,3,0,0,3,0,149,3,0,1,3,0
+    .byte 151,3,0,0,3,0,151,3,0,1,3,0,151,3,0,69,3,0,191,31,0,0,3,0
+    .byte 191,31,0,1,3,0,191,31,0,66,3,0,185,3,0,6,3,0,185,3,0,4,3,0
+    .byte 185,3,0,8,3,0,0,3,0,185,3,0,8,3,0,1,3,0,185,3,0,66,3,0
+    .byte 185,3,0,8,3,0,66,3,0,153,3,0,6,3,0,153,3,0,4,3,0,153,3,0
+    .byte 0,3,0,153,3,0,1,3,0,254,31,0,0,3,0,254,31,0,1,3,0,254,31,0
+    .byte 66,3,0,197,3,0,6,3,0,197,3,0,4,3,0,197,3,0,8,3,0,0,3,0
+    .byte 197,3,0,8,3,0,1,3,0,193,3,0,19,3,0,193,3,0,20,3,0,197,3,0
+    .byte 66,3,0,197,3,0,8,3,0,66,3,0,165,3,0,6,3,0,165,3,0,4,3,0
+    .byte 165,3,0,0,3,0,165,3,0,1,3,0,161,3,0,20,3,0,168,0,0,0,3,0
+    .byte 168,0,0,1,3,0,96,0,0,201,3,0,0,3,0,69,3,0,201,3,0,69,3,0
+    .byte 201,3,0,1,3,0,69,3,0,201,3,0,66,3,0,201,3,0,66,3,0,69,3,0
+    .byte 159,3,0,0,3,0,159,3,0,1,3,0,169,3,0,0,3,0,169,3,0,1,3,0
+    .byte 169,3,0,69,3,0,180,0,0,2,32,0,3,32,0,169,3,0,75,0,0,65,0,0
+    .byte 10,3,0,144,33,0,56,3,0,146,33,0,56,3,0,148,33,0,56,3,0,208,33,0
+    .byte 56,3,0,212,33,0,56,3,0,210,33,0,56,3,0,3,34,0,56,3,0,8,34,0
+    .byte 56,3,0,11,34,0,56,3,0,35,34,0,56,3,0,37,34,0,56,3,0,60,34,0
+    .byte 56,3,0,67,34,0,56,3,0,69,34,0,56,3,0,72,34,0,56,3,0,61,0,0
+    .byte 56,3,0,97,34,0,56,3,0,77,34,0,56,3,0,60,0,0,56,3,0,62,0,0
+    .byte 56,3,0,100,34,0,56,3,0,101,34,0,56,3,0,114,34,0,56,3,0,115,34,0
+    .byte 56,3,0,118,34,0,56,3,0,119,34,0,56,3,0,122,34,0,56,3,0,123,34,0
+    .byte 56,3,0,130,34,0,56,3,0,131,34,0,56,3,0,134,34,0,56,3,0,135,34,0
+    .byte 56,3,0,162,34,0,56,3,0,168,34,0,56,3,0,169,34,0,56,3,0,171,34,0
+    .byte 56,3,0,124,34,0,56,3,0,125,34,0,56,3,0,145,34,0,56,3,0,146,34,0
+    .byte 56,3,0,178,34,0,56,3,0,179,34,0,56,3,0,180,34,0,56,3,0,181,34,0
+    .byte 56,3,0,8,48,0,9,48,0,221,42,0,56,3,0,75,48,0,153,48,0,77,48,0
+    .byte 153,48,0,79,48,0,153,48,0,81,48,0,153,48,0,83,48,0,153,48,0,85,48,0
+    .byte 153,48,0,87,48,0,153,48,0,89,48,0,153,48,0,91,48,0,153,48,0,93,48,0
+    .byte 153,48,0,95,48,0,153,48,0,97,48,0,153,48,0,100,48,0,153,48,0,102,48,0
+    .byte 153,48,0,104,48,0,153,48,0,111,48,0,153,48,0,111,48,0,154,48,0,114,48,0
+    .byte 153,48,0,114,48,0,154,48,0,117,48,0,153,48,0,117,48,0,154,48,0,120,48,0
+    .byte 153,48,0,120,48,0,154,48,0,123,48,0,153,48,0,123,48,0,154,48,0,70,48,0
+    .byte 153,48,0,157,48,0,153,48,0,171,48,0,153,48,0,173,48,0,153,48,0,175,48,0
+    .byte 153,48,0,177,48,0,153,48,0,179,48,0,153,48,0,181,48,0,153,48,0,183,48,0
+    .byte 153,48,0,185,48,0,153,48,0,187,48,0,153,48,0,189,48,0,153,48,0,191,48,0
+    .byte 153,48,0,193,48,0,153,48,0,196,48,0,153,48,0,198,48,0,153,48,0,200,48,0
+    .byte 153,48,0,207,48,0,153,48,0,207,48,0,154,48,0,210,48,0,153,48,0,210,48,0
+    .byte 154,48,0,213,48,0,153,48,0,213,48,0,154,48,0,216,48,0,153,48,0,216,48,0
+    .byte 154,48,0,219,48,0,153,48,0,219,48,0,154,48,0,166,48,0,153,48,0,239,48,0
+    .byte 153,48,0,240,48,0,153,48,0,241,48,0,153,48,0,242,48,0,153,48,0,253,48,0
+    .byte 153,48,0,72,140,0,244,102,0,202,142,0,200,140,0,209,110,0,50,78,0,229,83,0
+    .byte 156,159,0,156,159,0,81,89,0,209,145,0,135,85,0,72,89,0,246,97,0,105,118,0
+    .byte 133,127,0,63,134,0,186,135,0,248,136,0,143,144,0,2,106,0,27,109,0,217,112,0
+    .byte 222,115,0,61,132,0,106,145,0,241,153,0,130,78,0,117,83,0,4,107,0,27,114,0
+    .byte 45,134,0,30,158,0,80,93,0,235,111,0,205,133,0,100,137,0,201,98,0,216,129,0
+    .byte 31,136,0,202,94,0,23,103,0,106,109,0,252,114,0,206,144,0,134,79,0,183,81,0
+    .byte 222,82,0,196,100,0,211,106,0,16,114,0,231,118,0,1,128,0,6,134,0,92,134,0
+    .byte 239,141,0,50,151,0,111,155,0,250,157,0,140,120,0,127,121,0,160,125,0,201,131,0
+    .byte 4,147,0,127,158,0,214,138,0,223,88,0,4,95,0,96,124,0,126,128,0,98,114,0
+    .byte 202,120,0,194,140,0,247,150,0,216,88,0,98,92,0,19,106,0,218,109,0,15,111,0
+    .byte 47,125,0,55,126,0,75,150,0,210,82,0,139,128,0,220,81,0,204,81,0,28,122,0
+    .byte 190,125,0,241,131,0,117,150,0,128,139,0,207,98,0,2,106,0,254,138,0,57,78,0
+    .byte 231,91,0,18,96,0,135,115,0,112,117,0,23,83,0,251,120,0,191,79,0,169,95,0
+    .byte 13,78,0,204,108,0,120,101,0,34,125,0,195,83,0,94,88,0,1,119,0,73,132,0
+    .byte 170,138,0,186,107,0,176,143,0,136,108,0,254,98,0,229,130,0,160,99,0,101,117,0
+    .byte 174,78,0,105,81,0,201,81,0,129,104,0,231,124,0,111,130,0,210,138,0,207,145,0
+    .byte 245,82,0,66,84,0,115,89,0,236,94,0,197,101,0,254,111,0,42,121,0,173,149,0
+    .byte 106,154,0,151,158,0,206,158,0,155,82,0,198,102,0,119,107,0,98,143,0,116,94,0
+    .byte 144,97,0,0,98,0,154,100,0,35,111,0,73,113,0,137,116,0,202,121,0,244,125,0
+    .byte 111,128,0,38,143,0,238,132,0,35,144,0,74,147,0,23,82,0,163,82,0,189,84,0
+    .byte 200,112,0,194,136,0,170,138,0,201,94,0,245,95,0,123,99,0,174,107,0,62,124,0
+    .byte 117,115,0,228,78,0,249,86,0,231,91,0,186,93,0,28,96,0,178,115,0,105,116,0
+    .byte 154,127,0,70,128,0,52,146,0,246,150,0,72,151,0,24,152,0,139,79,0,174,121,0
+    .byte 180,145,0,184,150,0,225,96,0,134,78,0,218,80,0,238,91,0,63,92,0,153,101,0
+    .byte 2,106,0,206,113,0,66,118,0,252,132,0,124,144,0,141,159,0,136,102,0,46,150,0
+    .byte 137,82,0,123,103,0,243,103,0,65,109,0,156,110,0,9,116,0,89,117,0,107,120,0
+    .byte 16,125,0,94,152,0,109,81,0,46,98,0,120,150,0,43,80,0,25,93,0,234,109,0
+    .byte 42,143,0,139,95,0,68,97,0,23,104,0,135,115,0,134,150,0,41,82,0,15,84,0
+    .byte 101,92,0,19,102,0,78,103,0,168,104,0,229,108,0,6,116,0,226,117,0,121,127,0
+    .byte 207,136,0,225,136,0,204,145,0,226,150,0,63,83,0,186,110,0,29,84,0,208,113,0
+    .byte 152,116,0,250,133,0,163,150,0,87,156,0,159,158,0,151,103,0,203,109,0,232,129,0
+    .byte 203,122,0,32,123,0,146,124,0,192,114,0,153,112,0,88,139,0,192,78,0,54,131,0
+    .byte 58,82,0,7,82,0,166,94,0,211,98,0,214,124,0,133,91,0,30,109,0,180,102,0
+    .byte 59,143,0,76,136,0,77,150,0,139,137,0,211,94,0,64,81,0,192,85,0,90,88,0
+    .byte 116,102,0,222,81,0,42,115,0,202,118,0,60,121,0,94,121,0,101,121,0,143,121,0
+    .byte 86,151,0,190,124,0,189,127,0,18,134,0,248,138,0,56,144,0,253,144,0,239,152,0
+    .byte 252,152,0,40,153,0,180,157,0,222,144,0,183,150,0,174,79,0,231,80,0,77,81,0
+    .byte 201,82,0,228,82,0,81,83,0,157,85,0,6,86,0,104,86,0,64,88,0,168,88,0
+    .byte 100,92,0,110,92,0,148,96,0,104,97,0,142,97,0,242,97,0,79,101,0,226,101,0
+    .byte 145,102,0,133,104,0,119,109,0,26,110,0,34,111,0,110,113,0,43,114,0,34,116,0
+    .byte 145,120,0,62,121,0,73,121,0,72,121,0,80,121,0,86,121,0,93,121,0,141,121,0
+    .byte 142,121,0,64,122,0,129,122,0,192,123,0,244,125,0,9,126,0,65,126,0,114,127,0
+    .byte 5,128,0,237,129,0,121,130,0,121,130,0,87,132,0,16,137,0,150,137,0,1,139,0
+    .byte 57,139,0,211,140,0,8,141,0,182,143,0,56,144,0,227,150,0,255,151,0,59,152,0
+    .byte 117,96,0,238,66,2,24,130,0,38,78,0,181,81,0,104,81,0,128,79,0,69,81,0
+    .byte 128,81,0,199,82,0,250,82,0,157,85,0,85,85,0,153,85,0,226,85,0,90,88,0
+    .byte 179,88,0,68,89,0,84,89,0,98,90,0,40,91,0,210,94,0,217,94,0,105,95,0
+    .byte 173,95,0,216,96,0,78,97,0,8,97,0,142,97,0,96,97,0,242,97,0,52,98,0
+    .byte 196,99,0,28,100,0,82,100,0,86,101,0,116,102,0,23,103,0,27,103,0,86,103,0
+    .byte 121,107,0,186,107,0,65,109,0,219,110,0,203,110,0,34,111,0,30,112,0,110,113,0
+    .byte 167,119,0,53,114,0,175,114,0,42,115,0,113,116,0,6,117,0,59,117,0,29,118,0
+    .byte 31,118,0,202,118,0,219,118,0,244,118,0,74,119,0,64,119,0,204,120,0,177,122,0
+    .byte 192,123,0,123,124,0,91,125,0,244,125,0,62,127,0,5,128,0,82,131,0,239,131,0
+    .byte 121,135,0,65,137,0,134,137,0,150,137,0,191,138,0,248,138,0,203,138,0,1,139,0
+    .byte 254,138,0,237,138,0,57,139,0,138,139,0,8,141,0,56,143,0,114,144,0,153,145,0
+    .byte 118,146,0,124,150,0,227,150,0,86,151,0,219,151,0,255,151,0,11,152,0,59,152,0
+    .byte 18,155,0,156,159,0,74,40,2,68,40,2,213,51,2,157,59,0,24,64,0,57,64,0
+    .byte 73,82,2,208,92,2,211,126,2,67,159,0,142,159,0,217,5,0,180,5,0,242,5,0
+    .byte 183,5,0,233,5,0,193,5,0,233,5,0,194,5,0,233,5,0,188,5,0,193,5,0
+    .byte 233,5,0,188,5,0,194,5,0,208,5,0,183,5,0,208,5,0,184,5,0,208,5,0
+    .byte 188,5,0,209,5,0,188,5,0,210,5,0,188,5,0,211,5,0,188,5,0,212,5,0
+    .byte 188,5,0,213,5,0,188,5,0,214,5,0,188,5,0,216,5,0,188,5,0,217,5,0
+    .byte 188,5,0,218,5,0,188,5,0,219,5,0,188,5,0,220,5,0,188,5,0,222,5,0
+    .byte 188,5,0,224,5,0,188,5,0,225,5,0,188,5,0,227,5,0,188,5,0,228,5,0
+    .byte 188,5,0,230,5,0,188,5,0,231,5,0,188,5,0,232,5,0,188,5,0,233,5,0
+    .byte 188,5,0,234,5,0,188,5,0,213,5,0,185,5,0,209,5,0,191,5,0,219,5,0
+    .byte 191,5,0,228,5,0,191,5,0,153,16,1,186,16,1,155,16,1,186,16,1,165,16,1
+    .byte 186,16,1,49,17,1,39,17,1,50,17,1,39,17,1,71,19,1,62,19,1,71,19,1
+    .byte 87,19,1,185,20,1,186,20,1,185,20,1,176,20,1,185,20,1,189,20,1,184,21,1
+    .byte 175,21,1,185,21,1,175,21,1,53,25,1,48,25,1,87,209,1,101,209,1,88,209,1
+    .byte 101,209,1,88,209,1,101,209,1,110,209,1,88,209,1,101,209,1,111,209,1,88,209,1
+    .byte 101,209,1,112,209,1,88,209,1,101,209,1,113,209,1,88,209,1,101,209,1,114,209,1
+    .byte 185,209,1,101,209,1,186,209,1,101,209,1,185,209,1,101,209,1,110,209,1,186,209,1
+    .byte 101,209,1,110,209,1,185,209,1,101,209,1,111,209,1,186,209,1,101,209,1,111,209,1
+    .byte 61,78,0,56,78,0,65,78,0,34,1,2,96,79,0,174,79,0,187,79,0,2,80,0
+    .byte 122,80,0,153,80,0,231,80,0,207,80,0,158,52,0,58,6,2,77,81,0,84,81,0
+    .byte 100,81,0,119,81,0,28,5,2,185,52,0,103,81,0,141,81,0,75,5,2,151,81,0
+    .byte 164,81,0,204,78,0,172,81,0,181,81,0,223,145,2,245,81,0,3,82,0,223,52,0
+    .byte 59,82,0,70,82,0,114,82,0,119,82,0,21,53,0,199,82,0,201,82,0,228,82,0
+    .byte 250,82,0,5,83,0,6,83,0,23,83,0,73,83,0,81,83,0,90,83,0,115,83,0
+    .byte 125,83,0,127,83,0,127,83,0,127,83,0,44,10,2,112,112,0,202,83,0,223,83,0
+    .byte 99,11,2,235,83,0,241,83,0,6,84,0,158,84,0,56,84,0,72,84,0,104,84,0
+    .byte 162,84,0,246,84,0,16,85,0,83,85,0,99,85,0,132,85,0,132,85,0,153,85,0
+    .byte 171,85,0,179,85,0,194,85,0,22,87,0,6,86,0,23,87,0,81,86,0,116,86,0
+    .byte 7,82,0,238,88,0,206,87,0,244,87,0,13,88,0,139,87,0,50,88,0,49,88,0
+    .byte 172,88,0,228,20,2,242,88,0,247,88,0,6,89,0,26,89,0,34,89,0,98,89,0
+    .byte 168,22,2,234,22,2,236,89,0,27,90,0,39,90,0,216,89,0,102,90,0,238,54,0
+    .byte 252,54,0,8,91,0,62,91,0,62,91,0,200,25,2,195,91,0,216,91,0,231,91,0
+    .byte 243,91,0,24,27,2,255,91,0,6,92,0,83,95,0,34,92,0,129,55,0,96,92,0
+    .byte 110,92,0,192,92,0,141,92,0,228,29,2,67,93,0,230,29,2,110,93,0,107,93,0
+    .byte 124,93,0,225,93,0,226,93,0,47,56,0,253,93,0,40,94,0,61,94,0,105,94,0
+    .byte 98,56,0,131,33,2,124,56,0,176,94,0,179,94,0,182,94,0,202,94,0,146,163,2
+    .byte 254,94,0,49,35,2,49,35,2,1,130,0,34,95,0,34,95,0,199,56,0,184,50,2
+    .byte 218,97,2,98,95,0,107,95,0,227,56,0,154,95,0,205,95,0,215,95,0,249,95,0
+    .byte 129,96,0,58,57,0,28,57,0,148,96,0,212,38,2,199,96,0,72,97,0,76,97,0
+    .byte 78,97,0,76,97,0,122,97,0,142,97,0,178,97,0,164,97,0,175,97,0,222,97,0
+    .byte 242,97,0,246,97,0,16,98,0,27,98,0,93,98,0,177,98,0,212,98,0,80,99,0
+    .byte 12,43,2,61,99,0,252,98,0,104,99,0,131,99,0,228,99,0,241,43,2,34,100,0
+    .byte 197,99,0,169,99,0,46,58,0,105,100,0,126,100,0,157,100,0,119,100,0,108,58,0
+    .byte 79,101,0,108,101,0,10,48,2,227,101,0,248,102,0,73,102,0,25,59,0,145,102,0
+    .byte 8,59,0,228,58,0,146,81,0,149,81,0,0,103,0,156,102,0,173,128,0,217,67,0
+    .byte 23,103,0,27,103,0,33,103,0,94,103,0,83,103,0,195,51,2,73,59,0,250,103,0
+    .byte 133,103,0,82,104,0,133,104,0,109,52,2,142,104,0,31,104,0,20,105,0,157,59,0
+    .byte 66,105,0,163,105,0,234,105,0,168,106,0,163,54,2,219,106,0,24,60,0,33,107,0
+    .byte 167,56,2,84,107,0,78,60,0,114,107,0,159,107,0,186,107,0,187,107,0,141,58,2
+    .byte 11,29,2,250,58,2,78,108,0,188,60,2,191,108,0,205,108,0,103,108,0,22,109,0
+    .byte 62,109,0,119,109,0,65,109,0,105,109,0,120,109,0,133,109,0,30,61,2,52,109,0
+    .byte 47,110,0,110,110,0,51,61,0,203,110,0,199,110,0,209,62,2,249,109,0,110,111,0
+    .byte 94,63,2,142,63,2,198,111,0,57,112,0,30,112,0,27,112,0,150,61,0,74,112,0
+    .byte 125,112,0,119,112,0,173,112,0,37,5,2,69,113,0,99,66,2,156,113,0,171,67,2
+    .byte 40,114,0,53,114,0,80,114,0,8,70,2,128,114,0,149,114,0,53,71,2,20,72,2
+    .byte 122,115,0,139,115,0,172,62,0,165,115,0,184,62,0,184,62,0,71,116,0,92,116,0
+    .byte 113,116,0,133,116,0,202,116,0,27,63,0,36,117,0,54,76,2,62,117,0,146,76,2
+    .byte 112,117,0,159,33,2,16,118,0,161,79,2,184,79,2,68,80,2,252,63,0,8,64,0
+    .byte 244,118,0,243,80,2,242,80,2,25,81,2,51,81,2,30,119,0,31,119,0,31,119,0
+    .byte 74,119,0,57,64,0,139,119,0,70,64,0,150,64,0,29,84,2,78,120,0,140,120,0
+    .byte 204,120,0,227,64,0,38,86,2,86,121,0,154,86,2,197,86,2,143,121,0,235,121,0
+    .byte 47,65,0,64,122,0,74,122,0,79,122,0,124,89,2,167,90,2,167,90,2,238,122,0
+    .byte 2,66,0,171,91,2,198,123,0,201,123,0,39,66,0,128,92,2,210,124,0,160,66,0
+    .byte 232,124,0,227,124,0,0,125,0,134,95,2,99,125,0,1,67,0,199,125,0,2,126,0
+    .byte 69,126,0,52,67,0,40,98,2,71,98,2,89,67,0,217,98,2,122,127,0,62,99,2
+    .byte 149,127,0,250,127,0,5,128,0,218,100,2,35,101,2,96,128,0,168,101,2,112,128,0
+    .byte 95,51,2,213,67,0,178,128,0,3,129,0,11,68,0,62,129,0,181,90,0,167,103,2
+    .byte 181,103,2,147,51,2,156,51,2,1,130,0,4,130,0,158,143,0,107,68,0,145,130,0
+    .byte 139,130,0,157,130,0,179,82,0,177,130,0,179,130,0,189,130,0,230,130,0,60,107,2
+    .byte 229,130,0,29,131,0,99,131,0,173,131,0,35,131,0,189,131,0,231,131,0,87,132,0
+    .byte 83,131,0,202,131,0,204,131,0,220,131,0,54,108,2,107,109,2,213,108,2,43,69,0
+    .byte 241,132,0,243,132,0,22,133,0,202,115,2,100,133,0,44,111,2,93,69,0,97,69,0
+    .byte 177,111,2,210,112,2,107,69,0,80,134,0,92,134,0,103,134,0,105,134,0,169,134,0
+    .byte 136,134,0,14,135,0,226,134,0,121,135,0,40,135,0,107,135,0,134,135,0,215,69,0
+    .byte 225,135,0,1,136,0,249,69,0,96,136,0,99,136,0,103,118,2,215,136,0,222,136,0
+    .byte 53,70,0,250,136,0,187,52,0,174,120,2,102,121,2,190,70,0,199,70,0,160,138,0
+    .byte 237,138,0,138,139,0,85,140,0,168,124,2,171,140,0,193,140,0,27,141,0,119,141,0
+    .byte 47,127,2,4,8,2,203,141,0,188,141,0,240,141,0,222,8,2,212,142,0,56,143,0
+    .byte 210,133,2,237,133,2,148,144,0,241,144,0,17,145,0,46,135,2,27,145,0,56,146,0
+    .byte 215,146,0,216,146,0,124,146,0,249,147,0,21,148,0,250,139,2,139,149,0,149,73,0
+    .byte 183,149,0,119,141,2,230,73,0,195,150,0,178,93,0,35,151,0,69,145,2,26,146,2
+    .byte 110,74,0,118,74,0,224,151,0,10,148,2,178,74,0,150,148,2,11,152,0,11,152,0
+    .byte 41,152,0,182,149,2,226,152,0,51,75,0,41,153,0,167,153,0,194,153,0,254,153,0
+    .byte 206,75,0,48,155,2,18,155,0,64,156,0,253,156,0,206,76,0,237,76,0,103,157,0
+    .byte 206,160,2,248,76,0,5,161,2,14,162,2,145,162,2,187,158,0,86,77,0,249,158,0
+    .byte 254,158,0,5,159,0,15,159,0,22,159,0,59,159,0,0,166,2
+.Lw34_decomp_n: .byte 13,8,0,0,0,0,0,0
+# comp entries=941
+yev_w34_comp_table:
+    .byte 60,0,0,56,3,0,110,34,0,61,0,0,56,3,0,96,34,0,62,0,0,56,3,0
+    .byte 111,34,0,65,0,0,0,3,0,192,0,0,65,0,0,1,3,0,193,0,0,65,0,0
+    .byte 2,3,0,194,0,0,65,0,0,3,3,0,195,0,0,65,0,0,4,3,0,0,1,0
+    .byte 65,0,0,6,3,0,2,1,0,65,0,0,7,3,0,38,2,0,65,0,0,8,3,0
+    .byte 196,0,0,65,0,0,9,3,0,162,30,0,65,0,0,10,3,0,197,0,0,65,0,0
+    .byte 12,3,0,205,1,0,65,0,0,15,3,0,0,2,0,65,0,0,17,3,0,2,2,0
+    .byte 65,0,0,35,3,0,160,30,0,65,0,0,37,3,0,0,30,0,65,0,0,40,3,0
+    .byte 4,1,0,66,0,0,7,3,0,2,30,0,66,0,0,35,3,0,4,30,0,66,0,0
+    .byte 49,3,0,6,30,0,67,0,0,1,3,0,6,1,0,67,0,0,2,3,0,8,1,0
+    .byte 67,0,0,7,3,0,10,1,0,67,0,0,12,3,0,12,1,0,67,0,0,39,3,0
+    .byte 199,0,0,68,0,0,7,3,0,10,30,0,68,0,0,12,3,0,14,1,0,68,0,0
+    .byte 35,3,0,12,30,0,68,0,0,39,3,0,16,30,0,68,0,0,45,3,0,18,30,0
+    .byte 68,0,0,49,3,0,14,30,0,69,0,0,0,3,0,200,0,0,69,0,0,1,3,0
+    .byte 201,0,0,69,0,0,2,3,0,202,0,0,69,0,0,3,3,0,188,30,0,69,0,0
+    .byte 4,3,0,18,1,0,69,0,0,6,3,0,20,1,0,69,0,0,7,3,0,22,1,0
+    .byte 69,0,0,8,3,0,203,0,0,69,0,0,9,3,0,186,30,0,69,0,0,12,3,0
+    .byte 26,1,0,69,0,0,15,3,0,4,2,0,69,0,0,17,3,0,6,2,0,69,0,0
+    .byte 35,3,0,184,30,0,69,0,0,39,3,0,40,2,0,69,0,0,40,3,0,24,1,0
+    .byte 69,0,0,45,3,0,24,30,0,69,0,0,48,3,0,26,30,0,70,0,0,7,3,0
+    .byte 30,30,0,71,0,0,1,3,0,244,1,0,71,0,0,2,3,0,28,1,0,71,0,0
+    .byte 4,3,0,32,30,0,71,0,0,6,3,0,30,1,0,71,0,0,7,3,0,32,1,0
+    .byte 71,0,0,12,3,0,230,1,0,71,0,0,39,3,0,34,1,0,72,0,0,2,3,0
+    .byte 36,1,0,72,0,0,7,3,0,34,30,0,72,0,0,8,3,0,38,30,0,72,0,0
+    .byte 12,3,0,30,2,0,72,0,0,35,3,0,36,30,0,72,0,0,39,3,0,40,30,0
+    .byte 72,0,0,46,3,0,42,30,0,73,0,0,0,3,0,204,0,0,73,0,0,1,3,0
+    .byte 205,0,0,73,0,0,2,3,0,206,0,0,73,0,0,3,3,0,40,1,0,73,0,0
+    .byte 4,3,0,42,1,0,73,0,0,6,3,0,44,1,0,73,0,0,7,3,0,48,1,0
+    .byte 73,0,0,8,3,0,207,0,0,73,0,0,9,3,0,200,30,0,73,0,0,12,3,0
+    .byte 207,1,0,73,0,0,15,3,0,8,2,0,73,0,0,17,3,0,10,2,0,73,0,0
+    .byte 35,3,0,202,30,0,73,0,0,40,3,0,46,1,0,73,0,0,48,3,0,44,30,0
+    .byte 74,0,0,2,3,0,52,1,0,75,0,0,1,3,0,48,30,0,75,0,0,12,3,0
+    .byte 232,1,0,75,0,0,35,3,0,50,30,0,75,0,0,39,3,0,54,1,0,75,0,0
+    .byte 49,3,0,52,30,0,76,0,0,1,3,0,57,1,0,76,0,0,12,3,0,61,1,0
+    .byte 76,0,0,35,3,0,54,30,0,76,0,0,39,3,0,59,1,0,76,0,0,45,3,0
+    .byte 60,30,0,76,0,0,49,3,0,58,30,0,77,0,0,1,3,0,62,30,0,77,0,0
+    .byte 7,3,0,64,30,0,77,0,0,35,3,0,66,30,0,78,0,0,0,3,0,248,1,0
+    .byte 78,0,0,1,3,0,67,1,0,78,0,0,3,3,0,209,0,0,78,0,0,7,3,0
+    .byte 68,30,0,78,0,0,12,3,0,71,1,0,78,0,0,35,3,0,70,30,0,78,0,0
+    .byte 39,3,0,69,1,0,78,0,0,45,3,0,74,30,0,78,0,0,49,3,0,72,30,0
+    .byte 79,0,0,0,3,0,210,0,0,79,0,0,1,3,0,211,0,0,79,0,0,2,3,0
+    .byte 212,0,0,79,0,0,3,3,0,213,0,0,79,0,0,4,3,0,76,1,0,79,0,0
+    .byte 6,3,0,78,1,0,79,0,0,7,3,0,46,2,0,79,0,0,8,3,0,214,0,0
+    .byte 79,0,0,9,3,0,206,30,0,79,0,0,11,3,0,80,1,0,79,0,0,12,3,0
+    .byte 209,1,0,79,0,0,15,3,0,12,2,0,79,0,0,17,3,0,14,2,0,79,0,0
+    .byte 27,3,0,160,1,0,79,0,0,35,3,0,204,30,0,79,0,0,40,3,0,234,1,0
+    .byte 80,0,0,1,3,0,84,30,0,80,0,0,7,3,0,86,30,0,82,0,0,1,3,0
+    .byte 84,1,0,82,0,0,7,3,0,88,30,0,82,0,0,12,3,0,88,1,0,82,0,0
+    .byte 15,3,0,16,2,0,82,0,0,17,3,0,18,2,0,82,0,0,35,3,0,90,30,0
+    .byte 82,0,0,39,3,0,86,1,0,82,0,0,49,3,0,94,30,0,83,0,0,1,3,0
+    .byte 90,1,0,83,0,0,2,3,0,92,1,0,83,0,0,7,3,0,96,30,0,83,0,0
+    .byte 12,3,0,96,1,0,83,0,0,35,3,0,98,30,0,83,0,0,38,3,0,24,2,0
+    .byte 83,0,0,39,3,0,94,1,0,84,0,0,7,3,0,106,30,0,84,0,0,12,3,0
+    .byte 100,1,0,84,0,0,35,3,0,108,30,0,84,0,0,38,3,0,26,2,0,84,0,0
+    .byte 39,3,0,98,1,0,84,0,0,45,3,0,112,30,0,84,0,0,49,3,0,110,30,0
+    .byte 85,0,0,0,3,0,217,0,0,85,0,0,1,3,0,218,0,0,85,0,0,2,3,0
+    .byte 219,0,0,85,0,0,3,3,0,104,1,0,85,0,0,4,3,0,106,1,0,85,0,0
+    .byte 6,3,0,108,1,0,85,0,0,8,3,0,220,0,0,85,0,0,9,3,0,230,30,0
+    .byte 85,0,0,10,3,0,110,1,0,85,0,0,11,3,0,112,1,0,85,0,0,12,3,0
+    .byte 211,1,0,85,0,0,15,3,0,20,2,0,85,0,0,17,3,0,22,2,0,85,0,0
+    .byte 27,3,0,175,1,0,85,0,0,35,3,0,228,30,0,85,0,0,36,3,0,114,30,0
+    .byte 85,0,0,40,3,0,114,1,0,85,0,0,45,3,0,118,30,0,85,0,0,48,3,0
+    .byte 116,30,0,86,0,0,3,3,0,124,30,0,86,0,0,35,3,0,126,30,0,87,0,0
+    .byte 0,3,0,128,30,0,87,0,0,1,3,0,130,30,0,87,0,0,2,3,0,116,1,0
+    .byte 87,0,0,7,3,0,134,30,0,87,0,0,8,3,0,132,30,0,87,0,0,35,3,0
+    .byte 136,30,0,88,0,0,7,3,0,138,30,0,88,0,0,8,3,0,140,30,0,89,0,0
+    .byte 0,3,0,242,30,0,89,0,0,1,3,0,221,0,0,89,0,0,2,3,0,118,1,0
+    .byte 89,0,0,3,3,0,248,30,0,89,0,0,4,3,0,50,2,0,89,0,0,7,3,0
+    .byte 142,30,0,89,0,0,8,3,0,120,1,0,89,0,0,9,3,0,246,30,0,89,0,0
+    .byte 35,3,0,244,30,0,90,0,0,1,3,0,121,1,0,90,0,0,2,3,0,144,30,0
+    .byte 90,0,0,7,3,0,123,1,0,90,0,0,12,3,0,125,1,0,90,0,0,35,3,0
+    .byte 146,30,0,90,0,0,49,3,0,148,30,0,97,0,0,0,3,0,224,0,0,97,0,0
+    .byte 1,3,0,225,0,0,97,0,0,2,3,0,226,0,0,97,0,0,3,3,0,227,0,0
+    .byte 97,0,0,4,3,0,1,1,0,97,0,0,6,3,0,3,1,0,97,0,0,7,3,0
+    .byte 39,2,0,97,0,0,8,3,0,228,0,0,97,0,0,9,3,0,163,30,0,97,0,0
+    .byte 10,3,0,229,0,0,97,0,0,12,3,0,206,1,0,97,0,0,15,3,0,1,2,0
+    .byte 97,0,0,17,3,0,3,2,0,97,0,0,35,3,0,161,30,0,97,0,0,37,3,0
+    .byte 1,30,0,97,0,0,40,3,0,5,1,0,98,0,0,7,3,0,3,30,0,98,0,0
+    .byte 35,3,0,5,30,0,98,0,0,49,3,0,7,30,0,99,0,0,1,3,0,7,1,0
+    .byte 99,0,0,2,3,0,9,1,0,99,0,0,7,3,0,11,1,0,99,0,0,12,3,0
+    .byte 13,1,0,99,0,0,39,3,0,231,0,0,100,0,0,7,3,0,11,30,0,100,0,0
+    .byte 12,3,0,15,1,0,100,0,0,35,3,0,13,30,0,100,0,0,39,3,0,17,30,0
+    .byte 100,0,0,45,3,0,19,30,0,100,0,0,49,3,0,15,30,0,101,0,0,0,3,0
+    .byte 232,0,0,101,0,0,1,3,0,233,0,0,101,0,0,2,3,0,234,0,0,101,0,0
+    .byte 3,3,0,189,30,0,101,0,0,4,3,0,19,1,0,101,0,0,6,3,0,21,1,0
+    .byte 101,0,0,7,3,0,23,1,0,101,0,0,8,3,0,235,0,0,101,0,0,9,3,0
+    .byte 187,30,0,101,0,0,12,3,0,27,1,0,101,0,0,15,3,0,5,2,0,101,0,0
+    .byte 17,3,0,7,2,0,101,0,0,35,3,0,185,30,0,101,0,0,39,3,0,41,2,0
+    .byte 101,0,0,40,3,0,25,1,0,101,0,0,45,3,0,25,30,0,101,0,0,48,3,0
+    .byte 27,30,0,102,0,0,7,3,0,31,30,0,103,0,0,1,3,0,245,1,0,103,0,0
+    .byte 2,3,0,29,1,0,103,0,0,4,3,0,33,30,0,103,0,0,6,3,0,31,1,0
+    .byte 103,0,0,7,3,0,33,1,0,103,0,0,12,3,0,231,1,0,103,0,0,39,3,0
+    .byte 35,1,0,104,0,0,2,3,0,37,1,0,104,0,0,7,3,0,35,30,0,104,0,0
+    .byte 8,3,0,39,30,0,104,0,0,12,3,0,31,2,0,104,0,0,35,3,0,37,30,0
+    .byte 104,0,0,39,3,0,41,30,0,104,0,0,46,3,0,43,30,0,104,0,0,49,3,0
+    .byte 150,30,0,105,0,0,0,3,0,236,0,0,105,0,0,1,3,0,237,0,0,105,0,0
+    .byte 2,3,0,238,0,0,105,0,0,3,3,0,41,1,0,105,0,0,4,3,0,43,1,0
+    .byte 105,0,0,6,3,0,45,1,0,105,0,0,8,3,0,239,0,0,105,0,0,9,3,0
+    .byte 201,30,0,105,0,0,12,3,0,208,1,0,105,0,0,15,3,0,9,2,0,105,0,0
+    .byte 17,3,0,11,2,0,105,0,0,35,3,0,203,30,0,105,0,0,40,3,0,47,1,0
+    .byte 105,0,0,48,3,0,45,30,0,106,0,0,2,3,0,53,1,0,106,0,0,12,3,0
+    .byte 240,1,0,107,0,0,1,3,0,49,30,0,107,0,0,12,3,0,233,1,0,107,0,0
+    .byte 35,3,0,51,30,0,107,0,0,39,3,0,55,1,0,107,0,0,49,3,0,53,30,0
+    .byte 108,0,0,1,3,0,58,1,0,108,0,0,12,3,0,62,1,0,108,0,0,35,3,0
+    .byte 55,30,0,108,0,0,39,3,0,60,1,0,108,0,0,45,3,0,61,30,0,108,0,0
+    .byte 49,3,0,59,30,0,109,0,0,1,3,0,63,30,0,109,0,0,7,3,0,65,30,0
+    .byte 109,0,0,35,3,0,67,30,0,110,0,0,0,3,0,249,1,0,110,0,0,1,3,0
+    .byte 68,1,0,110,0,0,3,3,0,241,0,0,110,0,0,7,3,0,69,30,0,110,0,0
+    .byte 12,3,0,72,1,0,110,0,0,35,3,0,71,30,0,110,0,0,39,3,0,70,1,0
+    .byte 110,0,0,45,3,0,75,30,0,110,0,0,49,3,0,73,30,0,111,0,0,0,3,0
+    .byte 242,0,0,111,0,0,1,3,0,243,0,0,111,0,0,2,3,0,244,0,0,111,0,0
+    .byte 3,3,0,245,0,0,111,0,0,4,3,0,77,1,0,111,0,0,6,3,0,79,1,0
+    .byte 111,0,0,7,3,0,47,2,0,111,0,0,8,3,0,246,0,0,111,0,0,9,3,0
+    .byte 207,30,0,111,0,0,11,3,0,81,1,0,111,0,0,12,3,0,210,1,0,111,0,0
+    .byte 15,3,0,13,2,0,111,0,0,17,3,0,15,2,0,111,0,0,27,3,0,161,1,0
+    .byte 111,0,0,35,3,0,205,30,0,111,0,0,40,3,0,235,1,0,112,0,0,1,3,0
+    .byte 85,30,0,112,0,0,7,3,0,87,30,0,114,0,0,1,3,0,85,1,0,114,0,0
+    .byte 7,3,0,89,30,0,114,0,0,12,3,0,89,1,0,114,0,0,15,3,0,17,2,0
+    .byte 114,0,0,17,3,0,19,2,0,114,0,0,35,3,0,91,30,0,114,0,0,39,3,0
+    .byte 87,1,0,114,0,0,49,3,0,95,30,0,115,0,0,1,3,0,91,1,0,115,0,0
+    .byte 2,3,0,93,1,0,115,0,0,7,3,0,97,30,0,115,0,0,12,3,0,97,1,0
+    .byte 115,0,0,35,3,0,99,30,0,115,0,0,38,3,0,25,2,0,115,0,0,39,3,0
+    .byte 95,1,0,116,0,0,7,3,0,107,30,0,116,0,0,8,3,0,151,30,0,116,0,0
+    .byte 12,3,0,101,1,0,116,0,0,35,3,0,109,30,0,116,0,0,38,3,0,27,2,0
+    .byte 116,0,0,39,3,0,99,1,0,116,0,0,45,3,0,113,30,0,116,0,0,49,3,0
+    .byte 111,30,0,117,0,0,0,3,0,249,0,0,117,0,0,1,3,0,250,0,0,117,0,0
+    .byte 2,3,0,251,0,0,117,0,0,3,3,0,105,1,0,117,0,0,4,3,0,107,1,0
+    .byte 117,0,0,6,3,0,109,1,0,117,0,0,8,3,0,252,0,0,117,0,0,9,3,0
+    .byte 231,30,0,117,0,0,10,3,0,111,1,0,117,0,0,11,3,0,113,1,0,117,0,0
+    .byte 12,3,0,212,1,0,117,0,0,15,3,0,21,2,0,117,0,0,17,3,0,23,2,0
+    .byte 117,0,0,27,3,0,176,1,0,117,0,0,35,3,0,229,30,0,117,0,0,36,3,0
+    .byte 115,30,0,117,0,0,40,3,0,115,1,0,117,0,0,45,3,0,119,30,0,117,0,0
+    .byte 48,3,0,117,30,0,118,0,0,3,3,0,125,30,0,118,0,0,35,3,0,127,30,0
+    .byte 119,0,0,0,3,0,129,30,0,119,0,0,1,3,0,131,30,0,119,0,0,2,3,0
+    .byte 117,1,0,119,0,0,7,3,0,135,30,0,119,0,0,8,3,0,133,30,0,119,0,0
+    .byte 10,3,0,152,30,0,119,0,0,35,3,0,137,30,0,120,0,0,7,3,0,139,30,0
+    .byte 120,0,0,8,3,0,141,30,0,121,0,0,0,3,0,243,30,0,121,0,0,1,3,0
+    .byte 253,0,0,121,0,0,2,3,0,119,1,0,121,0,0,3,3,0,249,30,0,121,0,0
+    .byte 4,3,0,51,2,0,121,0,0,7,3,0,143,30,0,121,0,0,8,3,0,255,0,0
+    .byte 121,0,0,9,3,0,247,30,0,121,0,0,10,3,0,153,30,0,121,0,0,35,3,0
+    .byte 245,30,0,122,0,0,1,3,0,122,1,0,122,0,0,2,3,0,145,30,0,122,0,0
+    .byte 7,3,0,124,1,0,122,0,0,12,3,0,126,1,0,122,0,0,35,3,0,147,30,0
+    .byte 122,0,0,49,3,0,149,30,0,168,0,0,0,3,0,237,31,0,168,0,0,1,3,0
+    .byte 133,3,0,168,0,0,66,3,0,193,31,0,194,0,0,0,3,0,166,30,0,194,0,0
+    .byte 1,3,0,164,30,0,194,0,0,3,3,0,170,30,0,194,0,0,9,3,0,168,30,0
+    .byte 196,0,0,4,3,0,222,1,0,197,0,0,1,3,0,250,1,0,198,0,0,1,3,0
+    .byte 252,1,0,198,0,0,4,3,0,226,1,0,199,0,0,1,3,0,8,30,0,202,0,0
+    .byte 0,3,0,192,30,0,202,0,0,1,3,0,190,30,0,202,0,0,3,3,0,196,30,0
+    .byte 202,0,0,9,3,0,194,30,0,207,0,0,1,3,0,46,30,0,212,0,0,0,3,0
+    .byte 210,30,0,212,0,0,1,3,0,208,30,0,212,0,0,3,3,0,214,30,0,212,0,0
+    .byte 9,3,0,212,30,0,213,0,0,1,3,0,76,30,0,213,0,0,4,3,0,44,2,0
+    .byte 213,0,0,8,3,0,78,30,0,214,0,0,4,3,0,42,2,0,216,0,0,1,3,0
+    .byte 254,1,0,220,0,0,0,3,0,219,1,0,220,0,0,1,3,0,215,1,0,220,0,0
+    .byte 4,3,0,213,1,0,220,0,0,12,3,0,217,1,0,226,0,0,0,3,0,167,30,0
+    .byte 226,0,0,1,3,0,165,30,0,226,0,0,3,3,0,171,30,0,226,0,0,9,3,0
+    .byte 169,30,0,228,0,0,4,3,0,223,1,0,229,0,0,1,3,0,251,1,0,230,0,0
+    .byte 1,3,0,253,1,0,230,0,0,4,3,0,227,1,0,231,0,0,1,3,0,9,30,0
+    .byte 234,0,0,0,3,0,193,30,0,234,0,0,1,3,0,191,30,0,234,0,0,3,3,0
+    .byte 197,30,0,234,0,0,9,3,0,195,30,0,239,0,0,1,3,0,47,30,0,244,0,0
+    .byte 0,3,0,211,30,0,244,0,0,1,3,0,209,30,0,244,0,0,3,3,0,215,30,0
+    .byte 244,0,0,9,3,0,213,30,0,245,0,0,1,3,0,77,30,0,245,0,0,4,3,0
+    .byte 45,2,0,245,0,0,8,3,0,79,30,0,246,0,0,4,3,0,43,2,0,248,0,0
+    .byte 1,3,0,255,1,0,252,0,0,0,3,0,220,1,0,252,0,0,1,3,0,216,1,0
+    .byte 252,0,0,4,3,0,214,1,0,252,0,0,12,3,0,218,1,0,2,1,0,0,3,0
+    .byte 176,30,0,2,1,0,1,3,0,174,30,0,2,1,0,3,3,0,180,30,0,2,1,0
+    .byte 9,3,0,178,30,0,3,1,0,0,3,0,177,30,0,3,1,0,1,3,0,175,30,0
+    .byte 3,1,0,3,3,0,181,30,0,3,1,0,9,3,0,179,30,0,18,1,0,0,3,0
+    .byte 20,30,0,18,1,0,1,3,0,22,30,0,19,1,0,0,3,0,21,30,0,19,1,0
+    .byte 1,3,0,23,30,0,76,1,0,0,3,0,80,30,0,76,1,0,1,3,0,82,30,0
+    .byte 77,1,0,0,3,0,81,30,0,77,1,0,1,3,0,83,30,0,90,1,0,7,3,0
+    .byte 100,30,0,91,1,0,7,3,0,101,30,0,96,1,0,7,3,0,102,30,0,97,1,0
+    .byte 7,3,0,103,30,0,104,1,0,1,3,0,120,30,0,105,1,0,1,3,0,121,30,0
+    .byte 106,1,0,8,3,0,122,30,0,107,1,0,8,3,0,123,30,0,127,1,0,7,3,0
+    .byte 155,30,0,160,1,0,0,3,0,220,30,0,160,1,0,1,3,0,218,30,0,160,1,0
+    .byte 3,3,0,224,30,0,160,1,0,9,3,0,222,30,0,160,1,0,35,3,0,226,30,0
+    .byte 161,1,0,0,3,0,221,30,0,161,1,0,1,3,0,219,30,0,161,1,0,3,3,0
+    .byte 225,30,0,161,1,0,9,3,0,223,30,0,161,1,0,35,3,0,227,30,0,175,1,0
+    .byte 0,3,0,234,30,0,175,1,0,1,3,0,232,30,0,175,1,0,3,3,0,238,30,0
+    .byte 175,1,0,9,3,0,236,30,0,175,1,0,35,3,0,240,30,0,176,1,0,0,3,0
+    .byte 235,30,0,176,1,0,1,3,0,233,30,0,176,1,0,3,3,0,239,30,0,176,1,0
+    .byte 9,3,0,237,30,0,176,1,0,35,3,0,241,30,0,183,1,0,12,3,0,238,1,0
+    .byte 234,1,0,4,3,0,236,1,0,235,1,0,4,3,0,237,1,0,38,2,0,4,3,0
+    .byte 224,1,0,39,2,0,4,3,0,225,1,0,40,2,0,6,3,0,28,30,0,41,2,0
+    .byte 6,3,0,29,30,0,46,2,0,4,3,0,48,2,0,47,2,0,4,3,0,49,2,0
+    .byte 146,2,0,12,3,0,239,1,0,145,3,0,0,3,0,186,31,0,145,3,0,1,3,0
+    .byte 134,3,0,145,3,0,4,3,0,185,31,0,145,3,0,6,3,0,184,31,0,145,3,0
+    .byte 19,3,0,8,31,0,145,3,0,20,3,0,9,31,0,145,3,0,69,3,0,188,31,0
+    .byte 149,3,0,0,3,0,200,31,0,149,3,0,1,3,0,136,3,0,149,3,0,19,3,0
+    .byte 24,31,0,149,3,0,20,3,0,25,31,0,151,3,0,0,3,0,202,31,0,151,3,0
+    .byte 1,3,0,137,3,0,151,3,0,19,3,0,40,31,0,151,3,0,20,3,0,41,31,0
+    .byte 151,3,0,69,3,0,204,31,0,153,3,0,0,3,0,218,31,0,153,3,0,1,3,0
+    .byte 138,3,0,153,3,0,4,3,0,217,31,0,153,3,0,6,3,0,216,31,0,153,3,0
+    .byte 8,3,0,170,3,0,153,3,0,19,3,0,56,31,0,153,3,0,20,3,0,57,31,0
+    .byte 159,3,0,0,3,0,248,31,0,159,3,0,1,3,0,140,3,0,159,3,0,19,3,0
+    .byte 72,31,0,159,3,0,20,3,0,73,31,0,161,3,0,20,3,0,236,31,0,165,3,0
+    .byte 0,3,0,234,31,0,165,3,0,1,3,0,142,3,0,165,3,0,4,3,0,233,31,0
+    .byte 165,3,0,6,3,0,232,31,0,165,3,0,8,3,0,171,3,0,165,3,0,20,3,0
+    .byte 89,31,0,169,3,0,0,3,0,250,31,0,169,3,0,1,3,0,143,3,0,169,3,0
+    .byte 19,3,0,104,31,0,169,3,0,20,3,0,105,31,0,169,3,0,69,3,0,252,31,0
+    .byte 172,3,0,69,3,0,180,31,0,174,3,0,69,3,0,196,31,0,177,3,0,0,3,0
+    .byte 112,31,0,177,3,0,1,3,0,172,3,0,177,3,0,4,3,0,177,31,0,177,3,0
+    .byte 6,3,0,176,31,0,177,3,0,19,3,0,0,31,0,177,3,0,20,3,0,1,31,0
+    .byte 177,3,0,66,3,0,182,31,0,177,3,0,69,3,0,179,31,0,181,3,0,0,3,0
+    .byte 114,31,0,181,3,0,1,3,0,173,3,0,181,3,0,19,3,0,16,31,0,181,3,0
+    .byte 20,3,0,17,31,0,183,3,0,0,3,0,116,31,0,183,3,0,1,3,0,174,3,0
+    .byte 183,3,0,19,3,0,32,31,0,183,3,0,20,3,0,33,31,0,183,3,0,66,3,0
+    .byte 198,31,0,183,3,0,69,3,0,195,31,0,185,3,0,0,3,0,118,31,0,185,3,0
+    .byte 1,3,0,175,3,0,185,3,0,4,3,0,209,31,0,185,3,0,6,3,0,208,31,0
+    .byte 185,3,0,8,3,0,202,3,0,185,3,0,19,3,0,48,31,0,185,3,0,20,3,0
+    .byte 49,31,0,185,3,0,66,3,0,214,31,0,191,3,0,0,3,0,120,31,0,191,3,0
+    .byte 1,3,0,204,3,0,191,3,0,19,3,0,64,31,0,191,3,0,20,3,0,65,31,0
+    .byte 193,3,0,19,3,0,228,31,0,193,3,0,20,3,0,229,31,0,197,3,0,0,3,0
+    .byte 122,31,0,197,3,0,1,3,0,205,3,0,197,3,0,4,3,0,225,31,0,197,3,0
+    .byte 6,3,0,224,31,0,197,3,0,8,3,0,203,3,0,197,3,0,19,3,0,80,31,0
+    .byte 197,3,0,20,3,0,81,31,0,197,3,0,66,3,0,230,31,0,201,3,0,0,3,0
+    .byte 124,31,0,201,3,0,1,3,0,206,3,0,201,3,0,19,3,0,96,31,0,201,3,0
+    .byte 20,3,0,97,31,0,201,3,0,66,3,0,246,31,0,201,3,0,69,3,0,243,31,0
+    .byte 202,3,0,0,3,0,210,31,0,202,3,0,1,3,0,144,3,0,202,3,0,66,3,0
+    .byte 215,31,0,203,3,0,0,3,0,226,31,0,203,3,0,1,3,0,176,3,0,203,3,0
+    .byte 66,3,0,231,31,0,206,3,0,69,3,0,244,31,0,210,3,0,1,3,0,211,3,0
+    .byte 210,3,0,8,3,0,212,3,0,6,4,0,8,3,0,7,4,0,16,4,0,6,3,0
+    .byte 208,4,0,16,4,0,8,3,0,210,4,0,19,4,0,1,3,0,3,4,0,21,4,0
+    .byte 0,3,0,0,4,0,21,4,0,6,3,0,214,4,0,21,4,0,8,3,0,1,4,0
+    .byte 22,4,0,6,3,0,193,4,0,22,4,0,8,3,0,220,4,0,23,4,0,8,3,0
+    .byte 222,4,0,24,4,0,0,3,0,13,4,0,24,4,0,4,3,0,226,4,0,24,4,0
+    .byte 6,3,0,25,4,0,24,4,0,8,3,0,228,4,0,26,4,0,1,3,0,12,4,0
+    .byte 30,4,0,8,3,0,230,4,0,35,4,0,4,3,0,238,4,0,35,4,0,6,3,0
+    .byte 14,4,0,35,4,0,8,3,0,240,4,0,35,4,0,11,3,0,242,4,0,39,4,0
+    .byte 8,3,0,244,4,0,43,4,0,8,3,0,248,4,0,45,4,0,8,3,0,236,4,0
+    .byte 48,4,0,6,3,0,209,4,0,48,4,0,8,3,0,211,4,0,51,4,0,1,3,0
+    .byte 83,4,0,53,4,0,0,3,0,80,4,0,53,4,0,6,3,0,215,4,0,53,4,0
+    .byte 8,3,0,81,4,0,54,4,0,6,3,0,194,4,0,54,4,0,8,3,0,221,4,0
+    .byte 55,4,0,8,3,0,223,4,0,56,4,0,0,3,0,93,4,0,56,4,0,4,3,0
+    .byte 227,4,0,56,4,0,6,3,0,57,4,0,56,4,0,8,3,0,229,4,0,58,4,0
+    .byte 1,3,0,92,4,0,62,4,0,8,3,0,231,4,0,67,4,0,4,3,0,239,4,0
+    .byte 67,4,0,6,3,0,94,4,0,67,4,0,8,3,0,241,4,0,67,4,0,11,3,0
+    .byte 243,4,0,71,4,0,8,3,0,245,4,0,75,4,0,8,3,0,249,4,0,77,4,0
+    .byte 8,3,0,237,4,0,86,4,0,8,3,0,87,4,0,116,4,0,15,3,0,118,4,0
+    .byte 117,4,0,15,3,0,119,4,0,216,4,0,8,3,0,218,4,0,217,4,0,8,3,0
+    .byte 219,4,0,232,4,0,8,3,0,234,4,0,233,4,0,8,3,0,235,4,0,39,6,0
+    .byte 83,6,0,34,6,0,39,6,0,84,6,0,35,6,0,39,6,0,85,6,0,37,6,0
+    .byte 72,6,0,84,6,0,36,6,0,74,6,0,84,6,0,38,6,0,193,6,0,84,6,0
+    .byte 194,6,0,210,6,0,84,6,0,211,6,0,213,6,0,84,6,0,192,6,0,40,9,0
+    .byte 60,9,0,41,9,0,48,9,0,60,9,0,49,9,0,51,9,0,60,9,0,52,9,0
+    .byte 199,9,0,190,9,0,203,9,0,199,9,0,215,9,0,204,9,0,71,11,0,62,11,0
+    .byte 75,11,0,71,11,0,86,11,0,72,11,0,71,11,0,87,11,0,76,11,0,146,11,0
+    .byte 215,11,0,148,11,0,198,11,0,190,11,0,202,11,0,198,11,0,215,11,0,204,11,0
+    .byte 199,11,0,190,11,0,203,11,0,70,12,0,86,12,0,72,12,0,191,12,0,213,12,0
+    .byte 192,12,0,198,12,0,194,12,0,202,12,0,198,12,0,213,12,0,199,12,0,198,12,0
+    .byte 214,12,0,200,12,0,202,12,0,213,12,0,203,12,0,70,13,0,62,13,0,74,13,0
+    .byte 70,13,0,87,13,0,76,13,0,71,13,0,62,13,0,75,13,0,217,13,0,202,13,0
+    .byte 218,13,0,217,13,0,207,13,0,220,13,0,217,13,0,223,13,0,222,13,0,220,13,0
+    .byte 202,13,0,221,13,0,37,16,0,46,16,0,38,16,0,5,27,0,53,27,0,6,27,0
+    .byte 7,27,0,53,27,0,8,27,0,9,27,0,53,27,0,10,27,0,11,27,0,53,27,0
+    .byte 12,27,0,13,27,0,53,27,0,14,27,0,17,27,0,53,27,0,18,27,0,58,27,0
+    .byte 53,27,0,59,27,0,60,27,0,53,27,0,61,27,0,62,27,0,53,27,0,64,27,0
+    .byte 63,27,0,53,27,0,65,27,0,66,27,0,53,27,0,67,27,0,54,30,0,4,3,0
+    .byte 56,30,0,55,30,0,4,3,0,57,30,0,90,30,0,4,3,0,92,30,0,91,30,0
+    .byte 4,3,0,93,30,0,98,30,0,7,3,0,104,30,0,99,30,0,7,3,0,105,30,0
+    .byte 160,30,0,2,3,0,172,30,0,160,30,0,6,3,0,182,30,0,161,30,0,2,3,0
+    .byte 173,30,0,161,30,0,6,3,0,183,30,0,184,30,0,2,3,0,198,30,0,185,30,0
+    .byte 2,3,0,199,30,0,204,30,0,2,3,0,216,30,0,205,30,0,2,3,0,217,30,0
+    .byte 0,31,0,0,3,0,2,31,0,0,31,0,1,3,0,4,31,0,0,31,0,66,3,0
+    .byte 6,31,0,0,31,0,69,3,0,128,31,0,1,31,0,0,3,0,3,31,0,1,31,0
+    .byte 1,3,0,5,31,0,1,31,0,66,3,0,7,31,0,1,31,0,69,3,0,129,31,0
+    .byte 2,31,0,69,3,0,130,31,0,3,31,0,69,3,0,131,31,0,4,31,0,69,3,0
+    .byte 132,31,0,5,31,0,69,3,0,133,31,0,6,31,0,69,3,0,134,31,0,7,31,0
+    .byte 69,3,0,135,31,0,8,31,0,0,3,0,10,31,0,8,31,0,1,3,0,12,31,0
+    .byte 8,31,0,66,3,0,14,31,0,8,31,0,69,3,0,136,31,0,9,31,0,0,3,0
+    .byte 11,31,0,9,31,0,1,3,0,13,31,0,9,31,0,66,3,0,15,31,0,9,31,0
+    .byte 69,3,0,137,31,0,10,31,0,69,3,0,138,31,0,11,31,0,69,3,0,139,31,0
+    .byte 12,31,0,69,3,0,140,31,0,13,31,0,69,3,0,141,31,0,14,31,0,69,3,0
+    .byte 142,31,0,15,31,0,69,3,0,143,31,0,16,31,0,0,3,0,18,31,0,16,31,0
+    .byte 1,3,0,20,31,0,17,31,0,0,3,0,19,31,0,17,31,0,1,3,0,21,31,0
+    .byte 24,31,0,0,3,0,26,31,0,24,31,0,1,3,0,28,31,0,25,31,0,0,3,0
+    .byte 27,31,0,25,31,0,1,3,0,29,31,0,32,31,0,0,3,0,34,31,0,32,31,0
+    .byte 1,3,0,36,31,0,32,31,0,66,3,0,38,31,0,32,31,0,69,3,0,144,31,0
+    .byte 33,31,0,0,3,0,35,31,0,33,31,0,1,3,0,37,31,0,33,31,0,66,3,0
+    .byte 39,31,0,33,31,0,69,3,0,145,31,0,34,31,0,69,3,0,146,31,0,35,31,0
+    .byte 69,3,0,147,31,0,36,31,0,69,3,0,148,31,0,37,31,0,69,3,0,149,31,0
+    .byte 38,31,0,69,3,0,150,31,0,39,31,0,69,3,0,151,31,0,40,31,0,0,3,0
+    .byte 42,31,0,40,31,0,1,3,0,44,31,0,40,31,0,66,3,0,46,31,0,40,31,0
+    .byte 69,3,0,152,31,0,41,31,0,0,3,0,43,31,0,41,31,0,1,3,0,45,31,0
+    .byte 41,31,0,66,3,0,47,31,0,41,31,0,69,3,0,153,31,0,42,31,0,69,3,0
+    .byte 154,31,0,43,31,0,69,3,0,155,31,0,44,31,0,69,3,0,156,31,0,45,31,0
+    .byte 69,3,0,157,31,0,46,31,0,69,3,0,158,31,0,47,31,0,69,3,0,159,31,0
+    .byte 48,31,0,0,3,0,50,31,0,48,31,0,1,3,0,52,31,0,48,31,0,66,3,0
+    .byte 54,31,0,49,31,0,0,3,0,51,31,0,49,31,0,1,3,0,53,31,0,49,31,0
+    .byte 66,3,0,55,31,0,56,31,0,0,3,0,58,31,0,56,31,0,1,3,0,60,31,0
+    .byte 56,31,0,66,3,0,62,31,0,57,31,0,0,3,0,59,31,0,57,31,0,1,3,0
+    .byte 61,31,0,57,31,0,66,3,0,63,31,0,64,31,0,0,3,0,66,31,0,64,31,0
+    .byte 1,3,0,68,31,0,65,31,0,0,3,0,67,31,0,65,31,0,1,3,0,69,31,0
+    .byte 72,31,0,0,3,0,74,31,0,72,31,0,1,3,0,76,31,0,73,31,0,0,3,0
+    .byte 75,31,0,73,31,0,1,3,0,77,31,0,80,31,0,0,3,0,82,31,0,80,31,0
+    .byte 1,3,0,84,31,0,80,31,0,66,3,0,86,31,0,81,31,0,0,3,0,83,31,0
+    .byte 81,31,0,1,3,0,85,31,0,81,31,0,66,3,0,87,31,0,89,31,0,0,3,0
+    .byte 91,31,0,89,31,0,1,3,0,93,31,0,89,31,0,66,3,0,95,31,0,96,31,0
+    .byte 0,3,0,98,31,0,96,31,0,1,3,0,100,31,0,96,31,0,66,3,0,102,31,0
+    .byte 96,31,0,69,3,0,160,31,0,97,31,0,0,3,0,99,31,0,97,31,0,1,3,0
+    .byte 101,31,0,97,31,0,66,3,0,103,31,0,97,31,0,69,3,0,161,31,0,98,31,0
+    .byte 69,3,0,162,31,0,99,31,0,69,3,0,163,31,0,100,31,0,69,3,0,164,31,0
+    .byte 101,31,0,69,3,0,165,31,0,102,31,0,69,3,0,166,31,0,103,31,0,69,3,0
+    .byte 167,31,0,104,31,0,0,3,0,106,31,0,104,31,0,1,3,0,108,31,0,104,31,0
+    .byte 66,3,0,110,31,0,104,31,0,69,3,0,168,31,0,105,31,0,0,3,0,107,31,0
+    .byte 105,31,0,1,3,0,109,31,0,105,31,0,66,3,0,111,31,0,105,31,0,69,3,0
+    .byte 169,31,0,106,31,0,69,3,0,170,31,0,107,31,0,69,3,0,171,31,0,108,31,0
+    .byte 69,3,0,172,31,0,109,31,0,69,3,0,173,31,0,110,31,0,69,3,0,174,31,0
+    .byte 111,31,0,69,3,0,175,31,0,112,31,0,69,3,0,178,31,0,116,31,0,69,3,0
+    .byte 194,31,0,124,31,0,69,3,0,242,31,0,182,31,0,69,3,0,183,31,0,191,31,0
+    .byte 0,3,0,205,31,0,191,31,0,1,3,0,206,31,0,191,31,0,66,3,0,207,31,0
+    .byte 198,31,0,69,3,0,199,31,0,246,31,0,69,3,0,247,31,0,254,31,0,0,3,0
+    .byte 221,31,0,254,31,0,1,3,0,222,31,0,254,31,0,66,3,0,223,31,0,144,33,0
+    .byte 56,3,0,154,33,0,146,33,0,56,3,0,155,33,0,148,33,0,56,3,0,174,33,0
+    .byte 208,33,0,56,3,0,205,33,0,210,33,0,56,3,0,207,33,0,212,33,0,56,3,0
+    .byte 206,33,0,3,34,0,56,3,0,4,34,0,8,34,0,56,3,0,9,34,0,11,34,0
+    .byte 56,3,0,12,34,0,35,34,0,56,3,0,36,34,0,37,34,0,56,3,0,38,34,0
+    .byte 60,34,0,56,3,0,65,34,0,67,34,0,56,3,0,68,34,0,69,34,0,56,3,0
+    .byte 71,34,0,72,34,0,56,3,0,73,34,0,77,34,0,56,3,0,109,34,0,97,34,0
+    .byte 56,3,0,98,34,0,100,34,0,56,3,0,112,34,0,101,34,0,56,3,0,113,34,0
+    .byte 114,34,0,56,3,0,116,34,0,115,34,0,56,3,0,117,34,0,118,34,0,56,3,0
+    .byte 120,34,0,119,34,0,56,3,0,121,34,0,122,34,0,56,3,0,128,34,0,123,34,0
+    .byte 56,3,0,129,34,0,124,34,0,56,3,0,224,34,0,125,34,0,56,3,0,225,34,0
+    .byte 130,34,0,56,3,0,132,34,0,131,34,0,56,3,0,133,34,0,134,34,0,56,3,0
+    .byte 136,34,0,135,34,0,56,3,0,137,34,0,145,34,0,56,3,0,226,34,0,146,34,0
+    .byte 56,3,0,227,34,0,162,34,0,56,3,0,172,34,0,168,34,0,56,3,0,173,34,0
+    .byte 169,34,0,56,3,0,174,34,0,171,34,0,56,3,0,175,34,0,178,34,0,56,3,0
+    .byte 234,34,0,179,34,0,56,3,0,235,34,0,180,34,0,56,3,0,236,34,0,181,34,0
+    .byte 56,3,0,237,34,0,70,48,0,153,48,0,148,48,0,75,48,0,153,48,0,76,48,0
+    .byte 77,48,0,153,48,0,78,48,0,79,48,0,153,48,0,80,48,0,81,48,0,153,48,0
+    .byte 82,48,0,83,48,0,153,48,0,84,48,0,85,48,0,153,48,0,86,48,0,87,48,0
+    .byte 153,48,0,88,48,0,89,48,0,153,48,0,90,48,0,91,48,0,153,48,0,92,48,0
+    .byte 93,48,0,153,48,0,94,48,0,95,48,0,153,48,0,96,48,0,97,48,0,153,48,0
+    .byte 98,48,0,100,48,0,153,48,0,101,48,0,102,48,0,153,48,0,103,48,0,104,48,0
+    .byte 153,48,0,105,48,0,111,48,0,153,48,0,112,48,0,111,48,0,154,48,0,113,48,0
+    .byte 114,48,0,153,48,0,115,48,0,114,48,0,154,48,0,116,48,0,117,48,0,153,48,0
+    .byte 118,48,0,117,48,0,154,48,0,119,48,0,120,48,0,153,48,0,121,48,0,120,48,0
+    .byte 154,48,0,122,48,0,123,48,0,153,48,0,124,48,0,123,48,0,154,48,0,125,48,0
+    .byte 157,48,0,153,48,0,158,48,0,166,48,0,153,48,0,244,48,0,171,48,0,153,48,0
+    .byte 172,48,0,173,48,0,153,48,0,174,48,0,175,48,0,153,48,0,176,48,0,177,48,0
+    .byte 153,48,0,178,48,0,179,48,0,153,48,0,180,48,0,181,48,0,153,48,0,182,48,0
+    .byte 183,48,0,153,48,0,184,48,0,185,48,0,153,48,0,186,48,0,187,48,0,153,48,0
+    .byte 188,48,0,189,48,0,153,48,0,190,48,0,191,48,0,153,48,0,192,48,0,193,48,0
+    .byte 153,48,0,194,48,0,196,48,0,153,48,0,197,48,0,198,48,0,153,48,0,199,48,0
+    .byte 200,48,0,153,48,0,201,48,0,207,48,0,153,48,0,208,48,0,207,48,0,154,48,0
+    .byte 209,48,0,210,48,0,153,48,0,211,48,0,210,48,0,154,48,0,212,48,0,213,48,0
+    .byte 153,48,0,214,48,0,213,48,0,154,48,0,215,48,0,216,48,0,153,48,0,217,48,0
+    .byte 216,48,0,154,48,0,218,48,0,219,48,0,153,48,0,220,48,0,219,48,0,154,48,0
+    .byte 221,48,0,239,48,0,153,48,0,247,48,0,240,48,0,153,48,0,248,48,0,241,48,0
+    .byte 153,48,0,249,48,0,242,48,0,153,48,0,250,48,0,253,48,0,153,48,0,254,48,0
+    .byte 153,16,1,186,16,1,154,16,1,155,16,1,186,16,1,156,16,1,165,16,1,186,16,1
+    .byte 171,16,1,49,17,1,39,17,1,46,17,1,50,17,1,39,17,1,47,17,1,71,19,1
+    .byte 62,19,1,75,19,1,71,19,1,87,19,1,76,19,1,185,20,1,176,20,1,188,20,1
+    .byte 185,20,1,186,20,1,187,20,1,185,20,1,189,20,1,190,20,1,184,21,1,175,21,1
+    .byte 186,21,1,185,21,1,175,21,1,187,21,1,53,25,1,48,25,1,56,25,1
+.Lw34_comp_n: .byte 173,3,0,0,0,0,0,0
+yev_w34_sha256_k:
+    .byte 66,138,47,152,113,55,68,145,181,192,251,207,233,181,219,165,57,86,194,91,89,241,17,241
+    .byte 146,63,130,164,171,28,94,213,216,7,170,152,18,131,91,1,36,49,133,190,85,12,125,195
+    .byte 114,190,93,116,128,222,177,254,155,220,6,167,193,155,241,116,228,155,105,193,239,190,71,134
+    .byte 15,193,157,198,36,12,161,204,45,233,44,111,74,116,132,170,92,176,169,220,118,249,136,218
+    .byte 152,62,81,82,168,49,198,109,176,3,39,200,191,89,127,199,198,224,11,243,213,167,145,71
+    .byte 6,202,99,81,20,41,41,103,39,183,10,133,46,27,33,56,77,44,109,252,83,56,13,19
+    .byte 101,10,115,84,118,106,10,187,129,194,201,46,146,114,44,133,162,191,232,161,168,26,102,75
+    .byte 194,75,139,112,199,108,81,163,209,146,232,25,214,153,6,36,244,14,53,133,16,106,160,112
+    .byte 25,164,193,22,30,55,108,8,39,72,119,76,52,176,188,181,57,28,12,179,78,216,170,74
+    .byte 91,156,202,79,104,46,111,243,116,143,130,238,120,165,99,111,132,200,120,20,140,199,2,8
+    .byte 144,190,255,250,164,80,108,235,190,249,163,247,198,113,120,242
+yev_w34_sha256_h0:
+    .byte 106,9,230,103,187,103,174,133,60,110,243,114,165,79,245,58,81,14,82,127,155,5,104,140
+    .byte 31,131,217,171,91,224,205,25
+yev_w34_sha512_k:
+    .byte 66,138,47,152,215,40,174,34,113,55,68,145,35,239,101,205,181,192,251,207,236,77,59,47
+    .byte 233,181,219,165,129,137,219,188,57,86,194,91,243,72,181,56,89,241,17,241,182,5,208,25
+    .byte 146,63,130,164,175,25,79,155,171,28,94,213,218,109,129,24,216,7,170,152,163,3,2,66
+    .byte 18,131,91,1,69,112,111,190,36,49,133,190,78,228,178,140,85,12,125,195,213,255,180,226
+    .byte 114,190,93,116,242,123,137,111,128,222,177,254,59,22,150,177,155,220,6,167,37,199,18,53
+    .byte 193,155,241,116,207,105,38,148,228,155,105,193,158,241,74,210,239,190,71,134,56,79,37,227
+    .byte 15,193,157,198,139,140,213,181,36,12,161,204,119,172,156,101,45,233,44,111,89,43,2,117
+    .byte 74,116,132,170,110,166,228,131,92,176,169,220,189,65,251,212,118,249,136,218,131,17,83,181
+    .byte 152,62,81,82,238,102,223,171,168,49,198,109,45,180,50,16,176,3,39,200,152,251,33,63
+    .byte 191,89,127,199,190,239,14,228,198,224,11,243,61,168,143,194,213,167,145,71,147,10,167,37
+    .byte 6,202,99,81,224,3,130,111,20,41,41,103,10,14,110,112,39,183,10,133,70,210,47,252
+    .byte 46,27,33,56,92,38,201,38,77,44,109,252,90,196,42,237,83,56,13,19,157,149,179,223
+    .byte 101,10,115,84,139,175,99,222,118,106,10,187,60,119,178,168,129,194,201,46,71,237,174,230
+    .byte 146,114,44,133,20,130,53,59,162,191,232,161,76,241,3,100,168,26,102,75,188,66,48,1
+    .byte 194,75,139,112,208,248,151,145,199,108,81,163,6,84,190,48,209,146,232,25,214,239,82,24
+    .byte 214,153,6,36,85,101,169,16,244,14,53,133,87,113,32,42,16,106,160,112,50,187,209,184
+    .byte 25,164,193,22,184,210,208,200,30,55,108,8,81,65,171,83,39,72,119,76,223,142,235,153
+    .byte 52,176,188,181,225,155,72,168,57,28,12,179,197,201,90,99,78,216,170,74,227,65,138,203
+    .byte 91,156,202,79,119,99,227,115,104,46,111,243,214,178,184,163,116,143,130,238,93,239,178,252
+    .byte 120,165,99,111,67,23,47,96,132,200,120,20,161,240,171,114,140,199,2,8,26,100,57,236
+    .byte 144,190,255,250,35,99,30,40,164,80,108,235,222,130,189,233,190,249,163,247,178,198,121,21
+    .byte 198,113,120,242,227,114,83,43,202,39,62,206,234,38,97,156,209,134,184,199,33,192,194,7
+    .byte 234,218,125,214,205,224,235,30,245,125,79,127,238,110,209,120,6,240,103,170,114,23,111,186
+    .byte 10,99,125,197,162,200,152,166,17,63,152,4,190,249,13,174,27,113,11,53,19,28,71,27
+    .byte 40,219,119,245,35,4,125,132,50,202,171,123,64,199,36,147,60,158,190,10,21,201,190,188
+    .byte 67,29,103,196,156,16,13,76,76,197,212,190,203,62,66,182,89,127,41,156,252,101,126,42
+    .byte 95,203,111,171,58,214,250,236,108,68,25,140,74,71,88,23
+yev_w34_sha512_h0:
+    .byte 106,9,230,103,243,188,201,8,187,103,174,133,132,202,167,59,60,110,243,114,254,148,248,43
+    .byte 165,79,245,58,95,29,54,241,81,14,82,127,173,230,130,209,155,5,104,140,43,62,108,31
+    .byte 31,131,217,171,251,65,189,107,91,224,205,25,19,126,33,121
+yev_w34_sha384_h0:
+    .byte 203,187,157,93,193,5,158,216,98,154,41,42,54,124,213,7,145,89,1,90,48,112,221,23
+    .byte 21,47,236,216,247,14,89,57,103,51,38,103,255,192,11,49,142,180,74,135,104,88,21,17
+    .byte 219,12,46,13,100,249,143,167,71,181,72,29,190,250,79,164
+yev_w34_p256_p:
+    .byte 255,255,255,255,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,255,255,255,255
+    .byte 255,255,255,255,255,255,255,255
+yev_w34_p256_a:
+    .byte 255,255,255,255,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,255,255,255,255
+    .byte 255,255,255,255,255,255,255,252
+yev_w34_p256_b:
+    .byte 90,198,53,216,170,58,147,231,179,235,189,85,118,152,134,188,101,29,6,176,204,83,176,246
+    .byte 59,206,60,62,39,210,96,75
+yev_w34_p256_gx:
+    .byte 107,23,209,242,225,44,66,71,248,188,230,229,99,164,64,242,119,3,125,129,45,235,51,160
+    .byte 244,161,57,69,216,152,194,150
+yev_w34_p256_gy:
+    .byte 79,227,66,226,254,26,127,155,142,231,235,74,124,15,158,22,43,206,51,87,107,49,94,206
+    .byte 203,182,64,104,55,191,81,245
+yev_w34_p256_n:
+    .byte 255,255,255,255,0,0,0,0,255,255,255,255,255,255,255,255,188,230,250,173,167,23,158,132
+    .byte 243,185,202,194,252,99,37,81
+yev_w34_p384_p:
+    .byte 255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255
+    .byte 255,255,255,255,255,255,255,254,255,255,255,255,0,0,0,0,0,0,0,0,255,255,255,255
+yev_w34_p384_a:
+    .byte 255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255
+    .byte 255,255,255,255,255,255,255,254,255,255,255,255,0,0,0,0,0,0,0,0,255,255,255,252
+yev_w34_p384_b:
+    .byte 179,49,47,167,226,62,231,228,152,142,5,107,227,248,45,25,24,29,156,110,254,129,65,18
+    .byte 3,20,8,143,80,19,135,90,198,86,57,141,138,46,209,157,42,133,200,237,211,236,42,239
+yev_w34_p384_gx:
+    .byte 170,135,202,34,190,139,5,55,142,177,199,30,243,32,173,116,110,29,59,98,139,167,155,152
+    .byte 89,247,65,224,130,84,42,56,85,2,242,93,191,85,41,108,58,84,94,56,114,118,10,183
+yev_w34_p384_gy:
+    .byte 54,23,222,74,150,38,44,111,93,158,152,191,146,146,220,41,248,244,29,189,40,154,20,124
+    .byte 233,218,49,19,181,240,184,192,10,96,177,206,29,126,129,157,122,67,29,124,144,234,14,95
+yev_w34_p384_n:
+    .byte 255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255
+    .byte 199,99,77,129,244,55,45,223,88,26,13,178,72,176,167,122,236,236,25,106,204,197,41,115
+yev_w34_ed_p:
+    .byte 127,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255
+    .byte 255,255,255,255,255,255,255,237
+yev_w34_ed_d:
+    .byte 82,3,108,238,43,111,254,115,140,199,64,121,119,121,232,152,0,112,10,77,65,65,216,171
+    .byte 117,235,77,202,19,89,120,163
+yev_w34_ed_i:
+    .byte 43,131,36,128,79,193,223,11,43,77,0,153,61,251,215,167,47,67,24,6,173,47,228,120
+    .byte 196,238,27,39,74,14,160,176
+yev_w34_ed_bx:
+    .byte 33,105,54,211,205,110,83,254,192,164,226,49,253,214,220,92,105,44,199,96,149,37,167,178
+    .byte 201,86,45,96,143,37,213,26
+yev_w34_ed_by:
+    .byte 102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102
+    .byte 102,102,102,102,102,102,102,88
+yev_w34_ed_l:
+    .byte 16,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,20,222,249,222,162,247,156,214
+    .byte 88,18,99,26,92,245,211,237
+yev_w34_ed_sqrtexp:
+    .byte 15,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255
+    .byte 255,255,255,255,255,255,255,254
+yev_w34_ed_invexp:
+    .byte 127,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255
+    .byte 255,255,255,255,255,255,255,235
+yev_w34_root_anchor_ds:
+    .byte 36,79,102,8,2,224,109,68,184,11,143,29,57,169,92,11,13,124,101,208,132,88,232,128
+    .byte 64,155,188,104,52,87,16,66,55,199,248,236,141,36,151,40,8,2,104,61,45,10,203,140
+    .byte 155,113,42,25,72,178,127,116,18,25,41,141,10,69,13,97,44,72,58,244,68,164,192,251
+    .byte 43,22
+.Lw34_root_anchor_ds_len: .byte 74,0,0,0,0,0,0,0
+    .text
+# ==== closure34a tables end (generated) ====
+# ==== closure34a block end ====
 
 # ---- search domains / ndots (resolv.conf) ----
 

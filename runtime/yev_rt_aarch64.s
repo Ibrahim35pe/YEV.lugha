@@ -12,8 +12,8 @@ yev_rt_die_fatal:
     mov x2, x0
     adrp x1, .Lfmt_die
     add x1, x1, :lo12:.Lfmt_die
-    adrp x0, :got:stderr
-    ldr x0, [x0, :got_lo12:stderr]
+    adrp x0, :got:yev_rt_stderr_var
+    ldr x0, [x0, :got_lo12:yev_rt_stderr_var]
     ldr x0, [x0]
     bl fprintf
     mov x0, 101
@@ -2476,31 +2476,41 @@ yev_gc_internal_end:
 
     .globl yev_rt_string_from
 yev_rt_string_from:
-    stp x29, x30, [sp, -32]!
+    /* closure36-f: the seq pointer MUST NOT live at
+       [sp, 8] — that slot holds the saved x30 (LR) from
+       the stp below, so the old code overwrote the return
+       address with the heap seq pointer and `ret` jumped
+       into the heap object. First call on Android is the
+       state-path string in ANativeActivity_onCreate, so
+       the app died the instant it was tapped (x86-64 twin
+       keeps it in r13 and was unaffected). Keep it in
+       callee-saved x21, like yev_rt_string_concat. */
+    stp x29, x30, [sp, -48]!
     mov x29, sp
     str x19, [sp, 16]
     str x20, [sp, 24]
+    str x21, [sp, 32]
     mov x19, x0
     mov x20, x1
     mov x0, 24
     bl yev_rt_alloc_zero
-    str x0, [sp, 8]
+    mov x21, x0
     add x0, x20, 1
     bl yev_rt_alloc_zero
     cbz x0, .Loom
-    ldr x2, [sp, 8]
-    str x0, [x2]
-    str x20, [x2, 8]
-    str x20, [x2, 16]
+    str x0, [x21]
+    str x20, [x21, 8]
+    str x20, [x21, 16]
     mov x1, x19
     mov x2, x20
     bl memcpy
-    ldr x0, [sp, 8]
-    ldr x1, [x0]
+    ldr x1, [x21]
     strb wzr, [x1, x20]
+    mov x0, x21
     ldr x19, [sp, 16]
     ldr x20, [sp, 24]
-    ldp x29, x30, [sp], 32
+    ldr x21, [sp, 32]
+    ldp x29, x30, [sp], 48
     ret
 
     .globl yev_rt_string_concat
@@ -2648,10 +2658,12 @@ yev_rt_list_len:
     ret
 
 yev_rt_list_bounds:
+    /* x9 scratch: x2 carries list_set's value and must
+       survive this call (closure35 silent-corruption fix). */
     cmp x1, 0
     b.lt .Loob
-    ldr x2, [x0, 8]
-    cmp x1, x2
+    ldr x9, [x0, 8]
+    cmp x1, x9
     b.ge .Loob
     ret
 .Loob:
@@ -2704,8 +2716,8 @@ yev_rt_print_int:
     add x1, x1, :lo12:.Lfmt_int
 .Lpi_go:
     mov x2, x0
-    adrp x0, :got:stdout
-    ldr x0, [x0, :got_lo12:stdout]
+    adrp x0, :got:yev_rt_stdout_var
+    ldr x0, [x0, :got_lo12:yev_rt_stdout_var]
     ldr x0, [x0]
     bl fprintf
     ldp x29, x30, [sp], 16
@@ -2724,8 +2736,8 @@ yev_rt_print_uint:
     add x1, x1, :lo12:.Lfmt_uint
 .Lpui_go:
     mov x2, x0
-    adrp x0, :got:stdout
-    ldr x0, [x0, :got_lo12:stdout]
+    adrp x0, :got:yev_rt_stdout_var
+    ldr x0, [x0, :got_lo12:yev_rt_stdout_var]
     ldr x0, [x0]
     bl fprintf
     ldp x29, x30, [sp], 16
@@ -2784,8 +2796,8 @@ yev_rt_print_string:
     ldr x2, [x0, 8]
     ldr x0, [x0]
     mov x1, 1
-    adrp x3, :got:stdout
-    ldr x3, [x3, :got_lo12:stdout]
+    adrp x3, :got:yev_rt_stdout_var
+    ldr x3, [x3, :got_lo12:yev_rt_stdout_var]
     ldr x3, [x3]
     bl fwrite
     cbz x19, .Lps_done
@@ -2807,8 +2819,8 @@ yev_rt_panic:
     ldr x3, [x0]
     adrp x1, .Lfmt_panic
     add x1, x1, :lo12:.Lfmt_panic
-    adrp x0, :got:stderr
-    ldr x0, [x0, :got_lo12:stderr]
+    adrp x0, :got:yev_rt_stderr_var
+    ldr x0, [x0, :got_lo12:yev_rt_stderr_var]
     ldr x0, [x0]
     bl fprintf
     mov x0, 101
@@ -2908,6 +2920,7 @@ yev_argc: .zero 8
 yev_argv: .zero 8
     .section .init_array
     .quad yev_libc_capture_args
+    .quad yev_rt_stdio_init
     .text
 yev_libc_capture_args:
     adrp x9, yev_argc
@@ -2916,6 +2929,77 @@ yev_libc_capture_args:
     adrp x9, yev_argv
     add x9, x9, :lo12:yev_argv
     str x1, [x9]
+    ret
+    /* Portable libc surface (closure35 crash fix): bionic
+       has no __errno_location (it is __errno) and stdin/
+       stdout/stderr variables only from API 23 (before that
+       &__sF[0..2], sizeof(FILE)=152 on LP64). Referencing
+       the glibc names directly made libyev.so fail to load
+       on Android at all (BIND_NOW: every symbol resolves at
+       dlopen), so the app exited the instant it was tapped.
+       Weak references resolve to 0 where absent; the init
+       function below picks whichever surface exists. */
+    .weak __errno
+    .weak __errno_location
+    .weak stdin
+    .weak stdout
+    .weak stderr
+    .weak __sF
+    .section .bss
+    .globl yev_rt_stdin_var
+yev_rt_stdin_var: .zero 8
+    .globl yev_rt_stdout_var
+yev_rt_stdout_var: .zero 8
+    .globl yev_rt_stderr_var
+yev_rt_stderr_var: .zero 8
+    .text
+    .globl yev_rt_errno_location
+yev_rt_errno_location:
+    adrp x9, :got:__errno_location
+    ldr x9, [x9, :got_lo12:__errno_location]
+    cbz x9, .Lerrno_bionic
+    br x9
+.Lerrno_bionic:
+    adrp x9, :got:__errno
+    ldr x9, [x9, :got_lo12:__errno]
+    br x9
+yev_rt_stdio_init:
+    adrp x9, :got:stdout
+    ldr x9, [x9, :got_lo12:stdout]
+    cbz x9, .Lstdio_sf
+    ldr x10, [x9]
+    adrp x11, yev_rt_stdout_var
+    add x11, x11, :lo12:yev_rt_stdout_var
+    str x10, [x11]
+    adrp x9, :got:stdin
+    ldr x9, [x9, :got_lo12:stdin]
+    ldr x10, [x9]
+    adrp x11, yev_rt_stdin_var
+    add x11, x11, :lo12:yev_rt_stdin_var
+    str x10, [x11]
+    adrp x9, :got:stderr
+    ldr x9, [x9, :got_lo12:stderr]
+    ldr x10, [x9]
+    adrp x11, yev_rt_stderr_var
+    add x11, x11, :lo12:yev_rt_stderr_var
+    str x10, [x11]
+    ret
+.Lstdio_sf:
+    adrp x9, :got:__sF
+    ldr x9, [x9, :got_lo12:__sF]
+    cbz x9, .Lstdio_done
+    adrp x11, yev_rt_stdin_var
+    add x11, x11, :lo12:yev_rt_stdin_var
+    str x9, [x11]
+    add x10, x9, 152
+    adrp x11, yev_rt_stdout_var
+    add x11, x11, :lo12:yev_rt_stdout_var
+    str x10, [x11]
+    add x10, x9, 304
+    adrp x11, yev_rt_stderr_var
+    add x11, x11, :lo12:yev_rt_stderr_var
+    str x10, [x11]
+.Lstdio_done:
     ret
     .globl yev_rt_string_byte_at
 yev_rt_string_byte_at:
@@ -2949,14 +3033,14 @@ yev_rt_eprint_string:
     ldr x2, [x0, 8]
     ldr x0, [x0]
     mov x1, 1
-    adrp x3, :got:stderr
-    ldr x3, [x3, :got_lo12:stderr]
+    adrp x3, :got:yev_rt_stderr_var
+    ldr x3, [x3, :got_lo12:yev_rt_stderr_var]
     ldr x3, [x3]
     bl fwrite
     cbz x19, .Lpes_done
     mov x0, 10
-    adrp x1, :got:stderr
-    ldr x1, [x1, :got_lo12:stderr]
+    adrp x1, :got:yev_rt_stderr_var
+    ldr x1, [x1, :got_lo12:yev_rt_stderr_var]
     ldr x1, [x1]
     bl fputc
 .Lpes_done:
@@ -2976,8 +3060,8 @@ yev_rt_eprint_int:
     add x1, x1, :lo12:.Lfmt_int
 .Lpei_go:
     mov x2, x0
-    adrp x0, :got:stderr
-    ldr x0, [x0, :got_lo12:stderr]
+    adrp x0, :got:yev_rt_stderr_var
+    ldr x0, [x0, :got_lo12:yev_rt_stderr_var]
     ldr x0, [x0]
     bl fprintf
     ldp x29, x30, [sp], 16
@@ -2995,8 +3079,8 @@ yev_rt_eprint_uint:
     add x1, x1, :lo12:.Lfmt_uint
 .Lpeui_go:
     mov x2, x0
-    adrp x0, :got:stderr
-    ldr x0, [x0, :got_lo12:stderr]
+    adrp x0, :got:yev_rt_stderr_var
+    ldr x0, [x0, :got_lo12:yev_rt_stderr_var]
     ldr x0, [x0]
     bl fprintf
     ldp x29, x30, [sp], 16
@@ -3016,14 +3100,14 @@ yev_rt_eprint_bool:
     adrp x0, .Lstr_false
     add x0, x0, :lo12:.Lstr_false
 .Lpeb_go:
-    adrp x1, :got:stderr
-    ldr x1, [x1, :got_lo12:stderr]
+    adrp x1, :got:yev_rt_stderr_var
+    ldr x1, [x1, :got_lo12:yev_rt_stderr_var]
     ldr x1, [x1]
     bl fputs
     cbz x19, .Lpeb_done
     mov x0, 10
-    adrp x1, :got:stderr
-    ldr x1, [x1, :got_lo12:stderr]
+    adrp x1, :got:yev_rt_stderr_var
+    ldr x1, [x1, :got_lo12:yev_rt_stderr_var]
     ldr x1, [x1]
     bl fputc
 .Lpeb_done:
@@ -3413,8 +3497,8 @@ yev_rt_input:
     mov x0, 4097
     bl yev_rt_alloc_zero
     mov x19, x0
-    adrp x2, :got:stdin
-    ldr x2, [x2, :got_lo12:stdin]
+    adrp x2, :got:yev_rt_stdin_var
+    ldr x2, [x2, :got_lo12:yev_rt_stdin_var]
     ldr x2, [x2]
     mov x1, 4097
     bl fgets
@@ -4899,7 +4983,7 @@ yev_w11_udp_peers: .zero 65536
 yev_a64_record_errno:
     stp x29, x30, [sp, -16]!
     mov x29, sp
-    bl __errno_location
+    bl yev_rt_errno_location
     ldr w0, [x0]
     adrp x1, yev_w12_last_error
     add x1, x1, :lo12:yev_w12_last_error
@@ -10599,7 +10683,7 @@ yev_rt_remove_dir:
 yev_io_errno:
     stp x29, x30, [sp, -16]!
     mov x29, sp
-    bl __errno_location
+    bl yev_rt_errno_location
     ldr w0, [x0]
     ldp x29, x30, [sp], 16
     ret
@@ -11350,7 +11434,7 @@ yev_rt_io_list_dir:
     bl yev_rt_list_new
     mov x20, x0
 .La64_io_ld_loop:
-    bl __errno_location
+    bl yev_rt_errno_location
     str wzr, [x0]
     mov x0, x19
     bl readdir
