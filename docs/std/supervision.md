@@ -19,13 +19,22 @@ Err(reason) => println(reason)
 
 Semantics that matter:
 * A child reports failure by returning ChildExit::Failed.
-A YEV panic exits the whole process and cannot be
-supervised; there is no exception unwinding to catch.
+Since closure batch 27-a a child that panics (or hits a
+runtime failure) is recovered by the wrapper and
+reported as Failed("panic: <message>"), so it restarts
+under the same rules instead of exiting the process.
 * Shutdown is cooperative: the child's CancelToken is
 cancelled and the supervisor waits shutdown_ms. A child
 that ignores its token is reported timed out and
-abandoned (its late exit is ignored); threads cannot be
-killed in YEV, so there is no brutal_kill.
+abandoned (its late exit is ignored). A
+child_spec_brutal_kill child instead gets Erlang's
+brutal_kill: no grace period, the child thread is
+terminated at its next safepoint (loop iteration,
+function entry, interrupted sleep) and reported as
+Failed("brutal_kill"); the supervisor waits up to
+5000 ms for that exit before counting it timed out
+(a child blocked in a channel/socket/file call is
+killed when the call returns).
 * Restart intensity: more than max_restarts child restarts
 within period_ms escalates -- all children are terminated
 and the supervisor itself terminates with outcome
@@ -37,13 +46,24 @@ fresh state; the message being handled when the handler
 returns Crash is consumed and lost (at-most-once), so
 asks take a timeout and return Option<R>.
 
-The supervisor loop polls its control/exit channels with
-sleep_ms(1), like the latch/barrier in std/concurrent.yev:
-that costs up to a millisecond of latency, never correctness.
+The supervisor loop itself still polls its control/exit
+channels with sleep_ms(1) (it also owns restart timers, and
+processes at most one exit and one control message per
+pass, so neither can starve the other); that costs up to a
+millisecond of latency, never correctness. Everything
+waiting *on* the supervisor or an actor blocks instead
+(closure batch 14): supervisor_wait and the reply waits
+block on a done channel closed at termination, the actor
+loop blocks in recv_cancellable, and asks select on their
+reply channel -- no 1 ms polling, no wakeup races.
+
+## Status
+
+**(3) not yet complete in the documents' full sense** — component `supervision`; audit basis: not in (1)/(2) audit lists; named remainders remain (closure33-audit counter). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
 
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/supervision.yev";
@@ -109,7 +129,7 @@ max_restarts=3
 
 ## Functions
 
-49 top-level functions. Methods on the types above are documented by their declarations in `std/supervision.yev` and by `yevc doc std/supervision.yev`.
+50 top-level functions. Methods on the types above are documented by their declarations in `std/supervision.yev` and by `yevc doc std/supervision.yev`.
 
 ```text
 fn child_spec(id: String, start: fn(CancelToken) -> ChildExit, restart: RestartType, shutdown_ms: Int) -> ChildSpec
@@ -128,8 +148,8 @@ fn sup_jitter(state: &SupState) -> Int
 fn sup_backoff_delay(state: &SupState, i: Int) -> Int
 fn sup_schedule_restarts(state: &mut SupState, from: Int, to: Int) -> Unit
 fn sup_handle_exit(state: &mut SupState, exit: SupExit) -> Int
-fn sup_finish(state: &SupState, outcome_code: Int, report: Mutex<Option<SupReport>>) -> Unit
-fn sup_loop(config: SupervisorConfig, specs: List<ChildSpec>, control: Channel<SupControl>, report: Mutex<Option<SupReport>>) -> Unit
+fn sup_finish(state: &SupState, outcome_code: Int, report: Mutex<Option<SupReport>>, done_ch: Channel<Int>) -> Unit
+fn sup_loop(config: SupervisorConfig, specs: List<ChildSpec>, control: Channel<SupControl>, report: Mutex<Option<SupReport>>, done_ch: Channel<Int>) -> Unit
 fn sup_validate_config(config: &SupervisorConfig) -> String
 fn supervisor_start(config: SupervisorConfig, specs: List<ChildSpec>) -> Result<Supervisor, String>
 fn supervisor_try_wait(sup: Supervisor) -> Option<SupReport>
@@ -159,6 +179,7 @@ fn gen_actor_loop_counted<S, M>(mailbox: Channel<M>, token: CancelToken, init: f
 fn gen_actor_child<S, M>(actor: GenActor<M>, init: fn() -> S, handler: fn(&mut S, M) -> ActorFlow) -> fn(CancelToken) -> ChildExit
 fn gen_actor_spawn<S, M>(capacity: Int, init: fn() -> S, handler: fn(&mut S, M) -> ActorFlow) -> (GenActor<M>, Task<ChildExit>)
 fn child_spec_significant(id: String, start: fn(CancelToken) -> ChildExit, restart: RestartType, shutdown_ms: Int) -> ChildSpec
+fn child_spec_brutal_kill(id: String, start: fn(CancelToken) -> ChildExit, restart: RestartType) -> ChildSpec
 fn supervisor_config_auto_shutdown(config: SupervisorConfig, mode: Int) -> SupervisorConfig
 fn supervisor_count_children(sup: Supervisor) -> SupCounts
 ```

@@ -13,12 +13,14 @@ fn total(xs: ...Int) -> Int {
 }
 
 macro sum_all(xs...) => total(...xs);
+
 macro head_tail(first, rest...) => first + rest.len();
 
 @deprecated("use NewPoint")
 struct OldPoint {
     x: Int,
-    @deprecated("use x") old_x: Int
+    @deprecated("use x")
+    old_x: Int,
 }
 
 impl OldPoint {
@@ -32,14 +34,15 @@ impl OldPoint {
 
 enum Mode {
     Fast,
-    @deprecated("use Fast") Slow
+    @deprecated("use Fast")
+    Slow,
 }
 
 impl Mode {
     fn label(self: &Self) -> Int {
         return match self {
             Fast => 1,
-            Slow => 2
+            Slow => 2,
         };
     }
 }

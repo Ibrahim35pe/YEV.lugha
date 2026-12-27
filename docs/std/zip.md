@@ -11,17 +11,22 @@ directory, cross-checks each local header, extracts stored
 entries and verifies size + CRC-32 -- a corrupted archive is
 reported, never handed back as if it were good.
 
-Honest limits: no DEFLATE. A deflated entry (method 8, what
-most tools produce by default) is reported as an error naming
-the entry, not silently skipped or returned compressed.
+DEFLATE (method 8) is supported via zip_build_deflated /
+zip_build_ex and zip_parse_full (inflate with size cap +
+CRC verify); the original zip_build/zip_parse pair remains
+stored-only and rejects deflated entries explicitly.
 ZIP64, encryption, data descriptors and multi-disk archives
 are likewise rejected explicitly. Entry names are validated
 against path traversal ("..", absolute paths, backslashes)
 on both write and read, so extracting by name is safe.
 
+## Status
+
+**(3) not yet complete in the documents' full sense** — component `zip`; audit basis: not in (1)/(2) audit lists; named remainders remain (closure33-audit counter). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/zip.yev";

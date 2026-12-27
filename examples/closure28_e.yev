@@ -7,7 +7,7 @@
 // conversions. No self-host content.
 trait Iter {
     type Item = Int;
-    fn next(self: &mut Self) -> Option<Self::Item>;
+    fn next(self: & mut Self) -> Option<Self::Item>;
 }
 
 struct Counter {
@@ -15,7 +15,7 @@ struct Counter {
 }
 
 impl Iter for Counter {
-    fn next(self: &mut Self) -> Option<Int> {
+    fn next(self: & mut Self) -> Option<Int> {
         self.n += 1;
         return Option::Some(self.n);
     }
@@ -25,9 +25,9 @@ struct Box<T> {
     v: T,
 }
 
-impl Iter for Box<T> {
+impl Iter for Box {
     type Item = T;
-    fn next(self: &mut Self) -> Option<T> {
+    fn next(self: & mut Self) -> Option<T> {
         return Option::Some(self.v);
     }
 }
@@ -37,7 +37,7 @@ struct Res {
 }
 
 impl Res {
-    fn drop(self: &mut Self) -> Unit {
+    fn drop(self: & mut Self) -> Unit {
         println(self.n);
     }
 }

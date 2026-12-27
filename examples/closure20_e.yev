@@ -7,24 +7,35 @@ trait Ops {
     fn neg(self: &Self) -> Self;
     fn eq(self: &Self, other: &Self) -> Bool;
     fn get(self: &Self, i: Int) -> Int;
-    fn set(self: &mut Self, i: Int, v: Int) -> Unit;
+    fn set(self: & mut Self, i: Int, v: Int) -> Unit;
     fn val(self: &Self) -> Int;
 }
-struct V { x: Int }
+
+struct V {
+    x: Int,
+}
+
 impl Ops for V {
     fn add(self: &Self, other: &Self) -> V {
         return V { x: self.x + other.x };
     }
-    fn neg(self: &Self) -> V { return V { x: 0 - self.x }; }
+    fn neg(self: &Self) -> V {
+        return V { x: 0 - self.x };
+    }
     fn eq(self: &Self, other: &Self) -> Bool {
         return self.x == other.x;
     }
-    fn get(self: &Self, i: Int) -> Int { return self.x + i; }
-    fn set(self: &mut Self, i: Int, v: Int) -> Unit {
+    fn get(self: &Self, i: Int) -> Int {
+        return self.x + i;
+    }
+    fn set(self: & mut Self, i: Int, v: Int) -> Unit {
         self.x = v + i;
     }
-    fn val(self: &Self) -> Int { return self.x; }
+    fn val(self: &Self) -> Int {
+        return self.x;
+    }
 }
+
 fn main() -> Int {
     var a: dyn Ops = V { x: 3 };
     var b: dyn Ops = V { x: 3 };

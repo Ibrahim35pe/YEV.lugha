@@ -5,25 +5,30 @@
 // self-host compiler (scripts/check_closure26_a.py).
 trait Iter {
     type Item;
-    fn next(self: &mut Self) -> Option<Self::Item>;
+    fn next(self: & mut Self) -> Option<Self::Item>;
 }
+
 struct Box<T> {
     v: T,
 }
-impl Iter for Box<T> {
+
+impl Iter for Box {
     type Item = T;
-    fn next(self: &mut Self) -> Option<T> {
+    fn next(self: & mut Self) -> Option<T> {
         return Option::Some(self.v);
     }
 }
+
 struct Res {
     n: Int,
 }
+
 impl Res {
-    fn drop(self: &mut Self) -> Unit {
+    fn drop(self: & mut Self) -> Unit {
         println(self.n);
     }
 }
+
 fn main() -> Int {
     let a: Int128 = 170141183460469231731687303715884105727i128;
     println(a - 1i128);
@@ -32,7 +37,7 @@ fn main() -> Int {
     println(u - 1u128);
     println(toInt128(7) + 1i128);
     println(Int128::MAX == a);
-    let f: Float16 = 0.1f16;
+    let f: Float16 = 0.0999755859375f16;
     println(f + f);
     println(toFloat16(2.5) * 2.0f16);
     var b = Box { v: 7 };

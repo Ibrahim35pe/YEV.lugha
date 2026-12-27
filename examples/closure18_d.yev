@@ -4,8 +4,11 @@
 // imported together (device proof last; no request is
 // made and the kv path is a scratch file).
 import "../std/regex.yev";
+
 import "../std/kv.yev";
+
 import "../std/android_decisions.yev";
+
 import "../std/cloud.yev";
 
 fn span_str(s: Option<(Int, Int)>) -> String {
@@ -13,39 +16,29 @@ fn span_str(s: Option<(Int, Int)>) -> String {
         Some(p) => {
             return to_string(p.0) + "," + to_string(p.1);
         },
-        None => { return "none"; }
+        None => {
+            return "none";
+        },
     };
 }
 
 fn main() -> Int {
-    println("fold-ss=" + span_str(
-        regex_search_str(&"(?i)strasse",
-            &"Die Straße ist")));
-    println("fold-sharp=" + span_str(
-        regex_search_str(&"(?i)straße", &"STRASSE")));
+    println("fold-ss=" + span_str(regex_search_str(&"(?i)strasse", &"Die Straße ist")));
+    println("fold-sharp=" + span_str(regex_search_str(&"(?i)straße", &"STRASSE")));
     let path = "closure18-d-example.kv";
     remove_file(&path);
     kv_put_ttl(&path, &"old", &"v", 100000, 0);
-    println("rename=" + to_string(
-        kv_rename_at(&path, &"old", &"new", false, 1000)));
+    println("rename=" + to_string(kv_rename_at(&path, &"old", &"new", false, 1000)));
     println("renamed=" + kv_get(&path, &"new"));
-    println("expire-gt=" + to_string(
-        kv_expire_at_if(&path, &"new", 50000, &"gt",
-            1000)));
-    println("expire-lt=" + to_string(
-        kv_expire_at_if(&path, &"new", 50000, &"lt",
-            1000)));
+    println("expire-gt=" + to_string(kv_expire_at_if(&path, &"new", 50000, &"gt", 1000)));
+    println("expire-lt=" + to_string(kv_expire_at_if(&path, &"new", 50000, &"lt", 1000)));
     remove_file(&path);
-    let overlay = and11_special_access_decide(
-        34, &"overlay", true, false);
+    let overlay = and11_special_access_decide(34, &"overlay", true, false);
     println("overlay-action=" + to_string(overlay.action));
-    println("overlay-settings="
-        + and11_special_access_settings_action(
-            &"overlay"));
+    println("overlay-settings=" + and11_special_access_settings_action(&"overlay"));
     var client = cloud_client_new(&"localhost", 443);
     cloud_set_http2(&mut client, true);
     cloud_set_keep_alive(&mut client, true);
-    println("cloud-h2=" + to_string(client.prefer_h2)
-        + "," + to_string(client.h2_declined));
+    println("cloud-h2=" + to_string(client.prefer_h2) + "," + to_string(client.h2_declined));
     return 0;
 }

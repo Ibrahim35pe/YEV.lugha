@@ -17,9 +17,13 @@ fn main() -> Int {
     }
     println(line);
 
-    let sorted = net_sort_address_list(
-        &["fd00::1", "8.8.8.8", "::1", "127.0.0.1",
-          "2001:4860:4860::8888"]);
+    let sorted = net_sort_address_list(&[
+        "fd00::1",
+        "8.8.8.8",
+        "::1",
+        "127.0.0.1",
+        "2001:4860:4860::8888"
+    ]);
     line = "sorted:";
     i = 0;
     while i < sorted.len() {
@@ -30,11 +34,9 @@ fn main() -> Int {
 
     // Unbound socket: choose IPv6-only before bind.
     let listener = tcp_listen_v6only(0, true, false);
-    println("v6only listener port "
-        + to_string(tcp_local_port(listener.fd))
-        + " v6only=" + to_string(sock_get_v6only(listener.fd)));
-    let client = tcp_connect(
-        &"::1", tcp_local_port(listener.fd));
+    println("v6only listener port " + to_string(tcp_local_port(listener.fd)) + " v6only="
+        + to_string(sock_get_v6only(listener.fd)));
+    let client = tcp_connect(&"::1", tcp_local_port(listener.fd));
     let accepted = tcp_accept_timeout(listener.fd, 2000);
     println("accepted peer " + tcp_peer_host(accepted));
     tcp_close(client);
@@ -54,9 +56,8 @@ fn main() -> Int {
     let packets = udp_conn_recv_batch_from(&server, 4, 64);
     i = 0;
     while i < packets.len() {
-        println("batch " + packets[i].host + ":"
-            + to_string(packets[i].port)
-            + " " + packets[i].data);
+        println("batch " + packets[i].host + ":" + to_string(packets[i].port) + " "
+            + packets[i].data);
         i = i + 1;
     }
 
@@ -66,9 +67,8 @@ fn main() -> Int {
     let attempts = net_connect_attempts();
     i = 0;
     while i < attempts.len() {
-        println("attempt " + attempts[i].host + ":"
-            + to_string(attempts[i].port)
-            + " errno " + to_string(attempts[i].code));
+        println("attempt " + attempts[i].host + ":" + to_string(attempts[i].port) + " errno "
+            + to_string(attempts[i].code));
         i = i + 1;
     }
     return 0;

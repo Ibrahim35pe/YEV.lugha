@@ -1,9 +1,15 @@
 import "../std/quic_live15.yev";
+
 import "../std/dns_signing14.yev";
+
 import "../std/maps.yev";
+
 import "../std/contacts_calendar.yev";
+
 import "../std/video.yev";
+
 import "../std/sensors.yev";
+
 import "../std/android_transport15.yev";
 
 // Language tail (closure18-e): operators through a
@@ -13,11 +19,15 @@ trait Vec2Ops {
     fn neg(self: &Self) -> Self;
     fn eq(self: &Self, other: &Self) -> Bool;
 }
-struct Vec2 { x: Int, y: Int }
+
+struct Vec2 {
+    x: Int,
+    y: Int,
+}
+
 impl Vec2Ops for Vec2 {
     fn add(self: &Self, other: &Self) -> Vec2 {
-        return Vec2 { x: self.x + other.x,
-                       y: self.y + other.y };
+        return Vec2 { x: self.x + other.x, y: self.y + other.y };
     }
     fn neg(self: &Self) -> Vec2 {
         return Vec2 { x: 0 - self.x, y: 0 - self.y };
@@ -26,11 +36,19 @@ impl Vec2Ops for Vec2 {
         return self.x == other.x && self.y == other.y;
     }
 }
-fn twice<T: Vec2Ops>(v: &T) -> T { return v + v; }
-fn flipped<T: Vec2Ops>(v: &T) -> T { return -v; }
+
+fn twice<T: Vec2Ops>(v: &T) -> T {
+    return v + v;
+}
+
+fn flipped<T: Vec2Ops>(v: &T) -> T {
+    return -v;
+}
+
 fn same<T: Vec2Ops>(a: &T, b: &T) -> Bool {
     return a == b;
 }
+
 fn accumulate<T: Vec2Ops>(v: &T, n: Int) -> T {
     var acc = -v;
     var i = 0;
@@ -47,16 +65,17 @@ fn hex(s: &String) -> String {
     var i = 0;
     while i < s.len() {
         let b = s.byte_at(i);
-        out = out + digits.slice(b / 16, b / 16 + 1)
-            + digits.slice(b % 16, b % 16 + 1);
+        out = out + digits.slice(b / 16, b / 16 + 1) + digits.slice(b % 16, b % 16 + 1);
         i = i + 1;
     }
     return out;
 }
+
 fn chr(b: Int) -> String {
     var v: List<Int> = [b & 255];
     return crypto_string_of(&v);
 }
+
 fn main() -> Int {
     // Generic-bound operators.
     let v = Vec2 { x: 3, y: 4 };
@@ -82,10 +101,8 @@ fn main() -> Int {
     println(quic18_cc_select(0, 100000, 100000000));
     println(quic18_hystart_exit(20000, 23999));
     println(quic18_hystart_exit(20000, 24000));
-    println(quic18_pacing_tokens(100, 1000, 8000000,
-                                 500));
-    println(quic18_pacing_tokens(900, 1000, 8000000,
-                                 500));
+    println(quic18_pacing_tokens(100, 1000, 8000000, 500));
+    println(quic18_pacing_tokens(900, 1000, 8000000, 500));
     // DNS alg 14 P-384.
     var priv: List<Int> = [];
     var i = 0;
@@ -93,28 +110,26 @@ fn main() -> Int {
         priv.push(i + 1);
         i = i + 1;
     }
-    let key = dns18_p384_key_from_private(
-        &"example.com", &crypto_string_of(&priv),
-        false, 3600);
+    let key = dns18_p384_key_from_private(&"example.com", &crypto_string_of(&priv), false, 3600);
     println(key.ok);
     println(key.algorithm);
     println(hex(&key.public_key));
     println(key.key_tag);
     var rrset: List<DnsRawRecord> = [];
-    rrset.push(dns_make_record(&"www.example.com",
-        DNS_TYPE_A, 300,
-        &crypto_string_of(&[192, 0, 2, 1])));
-    let sig = dns18_p384_rrsig_sign(
-        &rrset, &key, 1700000000, 1700604800);
+    rrset.push(dns_make_record(
+        &"www.example.com",
+        DNS_TYPE_A,
+        300,
+        &crypto_string_of(&[192, 0, 2, 1])
+    ));
+    let sig = dns18_p384_rrsig_sign(&rrset, &key, 1700000000, 1700604800);
     println(sig.rdata_canonical.len());
     println(hex(&sig.rdata_canonical));
     let ds = dns18_p384_ds_record(&key, 2, 3600);
     println(hex(&ds.rdata_canonical));
-    println(dns18_p384_ds_record(&key, 1, 3600)
-        .rdata_canonical.len());
+    println(dns18_p384_ds_record(&key, 1, 3600).rdata_canonical.len());
     // maps quadkey decode / neighbours / scale.
-    let decoded = maps18_quadkey_decode(
-        &maps_quadkey(3, 5, 3));
+    let decoded = maps18_quadkey_decode(&maps_quadkey(3, 5, 3));
     println(decoded[0]);
     println(decoded[1]);
     println(decoded[2]);
@@ -123,94 +138,61 @@ fn main() -> Int {
     println(maps18_tile_neighbour_x(7, 3, 1));
     println(maps18_tile_neighbour_y(0, 3, 0 - 1));
     println(maps18_tile_neighbour_y(7, 3, 1));
-    println(toInt(maps18_scale_denominator(
-        0.0, 10, 96)));
+    println(toInt(maps18_scale_denominator(0.0, 10, 96)));
     // contacts BYHOUR/BYMINUTE/BYSECOND.
     let hours = cc18_time_list_parse(&"9,17", 23);
     let minutes = cc18_time_list_parse(&"30,0", 59);
     let seconds = cc18_time_list_parse(&"0", 60);
-    let times = cc18_expand_day_seconds(
-        1704067200, &hours, &minutes, &seconds);
+    let times = cc18_expand_day_seconds(1704067200, &hours, &minutes, &seconds);
     println(times.len());
     println(times[0]);
     println(times[3]);
     println(cc18_time_list_parse(&"24", 23).len());
-    println(cc18_expand_day_seconds(
-        0, &hours, &minutes, &[]).len());
+    println(cc18_expand_day_seconds(0, &hours, &minutes, &[]).len());
     // video box headers + timeline index.
-    let ftyp = chr(0) + chr(0) + chr(0) + chr(16)
-        + "ftyp" + "isom" + chr(0) + chr(0)
-        + chr(2) + chr(0);
+    let ftyp = chr(0) + chr(0) + chr(0) + chr(16) + "ftyp" + "isom" + chr(0) + chr(0) + chr(2)
+        + chr(0);
     let box = vid18_box_header(&ftyp, 0);
     println(box.ok);
     println(box.size);
     println(box.header_len);
     println(box.box_type);
-    let mdat = chr(0) + chr(0) + chr(0) + chr(0)
-        + "mdat" + "payload!";
+    let mdat = chr(0) + chr(0) + chr(0) + chr(0) + "mdat" + "payload!";
     let mbox = vid18_box_header(&mdat, 0);
     println(mbox.size);
-    let big = chr(0) + chr(0) + chr(0) + chr(1)
-        + "free" + chr(0) + chr(0) + chr(0) + chr(0)
-        + chr(0) + chr(0) + chr(0) + chr(24)
-        + "12345678";
+    let big = chr(0) + chr(0) + chr(0) + chr(1) + "free" + chr(0) + chr(0) + chr(0) + chr(0)
+        + chr(0) + chr(0) + chr(0) + chr(24) + "12345678";
     let bbox = vid18_box_header(&big, 0);
     println(bbox.size);
     println(bbox.header_len);
     println(vid18_box_header(&ftyp, 4).ok);
     var entries: List<Vid17TimelineEntry> = [];
-    entries.push(Vid17TimelineEntry {
-        t: 0, d: 2000, r: 2 });
-    entries.push(Vid17TimelineEntry {
-        t: 0 - 1, d: 1000, r: 0 - 1 });
-    println(vid18_timeline_index_at_time(
-        &entries, 10000, 0));
-    println(vid18_timeline_index_at_time(
-        &entries, 10000, 5999));
-    println(vid18_timeline_index_at_time(
-        &entries, 10000, 6000));
-    println(vid18_timeline_index_at_time(
-        &entries, 10000, 9999));
-    println(vid18_timeline_index_at_time(
-        &entries, 10000, 10000));
+    entries.push(Vid17TimelineEntry { t: 0, d: 2000, r: 2 });
+    entries.push(Vid17TimelineEntry { t: 0 - 1, d: 1000, r: 0 - 1 });
+    println(vid18_timeline_index_at_time(&entries, 10000, 0));
+    println(vid18_timeline_index_at_time(&entries, 10000, 5999));
+    println(vid18_timeline_index_at_time(&entries, 10000, 6000));
+    println(vid18_timeline_index_at_time(&entries, 10000, 9999));
+    println(vid18_timeline_index_at_time(&entries, 10000, 10000));
     // sensors reporting / flush / wake-up.
-    println(sens18_registration_valid(
-        SENS18_REPORTING_ONE_SHOT, 1000, 10,
-        true, true));
-    println(sens18_registration_valid(
-        SENS18_REPORTING_ONE_SHOT, 0, 0,
-        false, true));
-    println(sens18_registration_valid(
-        SENS18_REPORTING_CONTINUOUS, 100000, 10,
-        false, false));
+    println(sens18_registration_valid(SENS18_REPORTING_ONE_SHOT, 1000, 10, true, true));
+    println(sens18_registration_valid(SENS18_REPORTING_ONE_SHOT, 0, 0, false, true));
+    println(sens18_registration_valid(SENS18_REPORTING_CONTINUOUS, 100000, 10, false, false));
     println(sens18_flush_decision(10, 10, 0, 100000));
-    println(sens18_flush_decision(3, 10, 50000,
-                                  100000));
+    println(sens18_flush_decision(3, 10, 50000, 100000));
     println(sens18_flush_decision(3, 0, 50000, 0));
-    println(sens18_wake_up_required(
-        SENS18_REPORTING_CONTINUOUS, 100000, true));
-    println(sens18_wake_up_required(
-        SENS18_REPORTING_CONTINUOUS, 0, true));
-    println(sens18_wake_up_required(
-        SENS18_REPORTING_ONE_SHOT, 0, false));
+    println(sens18_wake_up_required(SENS18_REPORTING_CONTINUOUS, 100000, true));
+    println(sens18_wake_up_required(SENS18_REPORTING_CONTINUOUS, 0, true));
+    println(sens18_wake_up_required(SENS18_REPORTING_ONE_SHOT, 0, false));
     // Android service data + scan filter.
-    let sd = and18_ble_ad_service_data16(
-        0xFEAA, &"beacon");
+    let sd = and18_ble_ad_service_data16(65194, &"beacon");
     println(hex(&sd));
-    println(and18_ble_service_data_uuid(
-        &and16_ble_ad_find(&sd, 22)));
-    println(and18_ble_service_data_body(
-        &and16_ble_ad_find(&sd, 22)));
-    let adv = and16_ble_ad_encode(6, &"YEV-Node",
-                                  &[0x180F])
-        + sd;
-    println(and18_scan_match(&adv, 0x180F,
-                             &"YEV", 0 - 1));
-    println(and18_scan_match(&adv, 0xFEAA,
-                             &"", 0 - 1));
-    println(and18_scan_match(&adv, 0x180D,
-                             &"", 0 - 1));
-    println(and18_scan_match(&adv, 0 - 1,
-                             &"OTHER", 0 - 1));
+    println(and18_ble_service_data_uuid(&and16_ble_ad_find(&sd, 22)));
+    println(and18_ble_service_data_body(&and16_ble_ad_find(&sd, 22)));
+    let adv = and16_ble_ad_encode(6, &"YEV-Node", &[6159]) + sd;
+    println(and18_scan_match(&adv, 6159, &"YEV", 0 - 1));
+    println(and18_scan_match(&adv, 65194, &"", 0 - 1));
+    println(and18_scan_match(&adv, 6157, &"", 0 - 1));
+    println(and18_scan_match(&adv, 0 - 1, &"OTHER", 0 - 1));
     return 0;
 }

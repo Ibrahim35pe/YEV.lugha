@@ -39,31 +39,29 @@ fn main() -> Int {
     println("open_ok=true");
     if &mode == &"insert" {
         let value = arg(3);
-        let inserted = sqlitew_insert_cols(&mut db, &"t",
-            ["v"], [sqlitew_text(&value)]);
+        let inserted = sqlitew_insert_cols(&mut db, &"t", ["v"], [sqlitew_text(&value)]);
         println("insert_ok=" + to_string(inserted.ok));
         println("error=" + inserted.error);
-        println("frames=" + to_string(
-            sqlitew_wal_frame_count(&db)));
+        println("frames=" + to_string(sqlitew_wal_frame_count(&db)));
         // No close: closing checkpoints, which is a
         // separate step the check drives explicitly.
-        return if inserted.ok { 0 } else { 1 };
+        return if inserted.ok {
+            0
+        } else {
+            1
+        };
     }
     if &mode == &"checkpoint" {
-        let result = sqlitew_wal_checkpoint_mode(&mut db,
-            &arg(3));
+        let result = sqlitew_wal_checkpoint_mode(&mut db, &arg(3));
         println("busy=" + to_string(result.busy));
         println("log_frames=" + to_string(result.log_frames));
-        println("checkpointed="
-            + to_string(result.checkpointed));
+        println("checkpointed=" + to_string(result.checkpointed));
         println("error=" + result.error);
-        println("frames=" + to_string(
-            sqlitew_wal_frame_count(&db)));
+        println("frames=" + to_string(sqlitew_wal_frame_count(&db)));
         return 0;
     }
     if &mode == &"journal" {
-        println("journal_ok=" + to_string(
-            sqlitew_set_journal_mode(&mut db, &arg(3))));
+        println("journal_ok=" + to_string(sqlitew_set_journal_mode(&mut db, &arg(3))));
         println("error=" + db.error);
         return 0;
     }

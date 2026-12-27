@@ -1,30 +1,41 @@
 import "../std/quic_live15.yev";
+
 import "../std/dns_signing14.yev";
+
 import "../std/dns_root15.yev";
+
 import "../std/dns_update15.yev";
+
 import "../std/maps.yev";
+
 import "../std/contacts_calendar.yev";
+
 import "../std/video.yev";
+
 import "../std/sensors.yev";
+
 import "../std/android_transport15.yev";
+
 fn hex(s: &String) -> String {
     let digits = "0123456789abcdef";
     var out = "";
     var i = 0;
     while i < s.len() {
         let b = s.byte_at(i);
-        out = out + digits.slice(b / 16, b / 16 + 1)
-            + digits.slice(b % 16, b % 16 + 1);
+        out = out + digits.slice(b / 16, b / 16 + 1) + digits.slice(b % 16, b % 16 + 1);
         i = i + 1;
     }
     return out;
 }
+
 fn hex_list(v: &List<Int>) -> String {
     return hex(&crypto_string_of(v));
 }
+
 fn clone_str(s: &String) -> String {
     return s.slice(0, s.len());
 }
+
 fn filled(n: Int, b: Int) -> List<Int> {
     var out: List<Int> = [];
     var i = 0;
@@ -34,36 +45,36 @@ fn filled(n: Int, b: Int) -> List<Int> {
     }
     return out;
 }
+
 fn main() -> Int {
     // QUIC PSK resumption hello.
     let params = quic_default_transport_params();
     var suites: List<Int> = [4865];
     var no_cookie: List<Int> = [];
     let base = quic_build_client_hello(
-        &filled(32, 7), &filled(32, 9),
-        &"example.com", &"h3", &suites, &params,
-        &no_cookie);
+        &filled(32, 7),
+        &filled(32, 9),
+        &"example.com",
+        &"h3",
+        &suites,
+        &params,
+        &no_cookie
+    );
     let identity = crypto_bytes_of(&"ticket-abc");
     let psk = filled(32, 42);
-    let hello = quic17_psk_client_hello(&base,
-        &identity, &psk, 4865, true, 123456, true);
+    let hello = quic17_psk_client_hello(&base, &identity, &psk, 4865, true, 123456, true);
     println(hello.len());
-    println(hex_list(&crypto_slice(
-        &hello, hello.len() - 32, 32)));
+    println(hex_list(&crypto_slice(&hello, hello.len() - 32, 32)));
     let offer = quic17_psk_offer_parse(&hello, 4865);
     println(offer.found);
     println(crypto_string_of(&offer.identity));
     println(offer.obfuscated_age);
     println(offer.early_data_offered);
-    println(quic17_psk_binder_valid(
-        &hello, &psk, 4865, true));
-    println(quic17_psk_binder_valid(
-        &hello, &filled(32, 43), 4865, true));
+    println(quic17_psk_binder_valid(&hello, &psk, 4865, true));
+    println(quic17_psk_binder_valid(&hello, &filled(32, 43), 4865, true));
     println(hex_list(&quic17_psk_selected_ext(0)));
-    println(quic17_psk_selected_parse(
-        &quic17_psk_selected_ext(0)));
-    let ee = quic_build_encrypted_extensions(
-        false, &"h3", &params);
+    println(quic17_psk_selected_parse(&quic17_psk_selected_ext(0)));
+    let ee = quic_build_encrypted_extensions(false, &"h3", &params);
     println(quic17_ee_early_data_state(&ee));
     // DNSSEC ECDSA alg 13.
     var priv: List<Int> = [];
@@ -72,19 +83,19 @@ fn main() -> Int {
         priv.push(i + 1);
         i = i + 1;
     }
-    let ekey = dns17_ecdsa_key_from_private(
-        &"example.com", &crypto_string_of(&priv),
-        false, 3600);
+    let ekey = dns17_ecdsa_key_from_private(&"example.com", &crypto_string_of(&priv), false, 3600);
     println(ekey.ok);
     println(ekey.algorithm);
     println(hex(&ekey.public_key));
     println(ekey.key_tag);
     var rrset: List<DnsRawRecord> = [];
-    rrset.push(dns_make_record(&"www.example.com",
-        DNS_TYPE_A, 300,
-        &crypto_string_of(&[192, 0, 2, 1])));
-    let esig = dns17_ecdsa_rrsig_sign(
-        &rrset, &ekey, 1700000000, 1700604800);
+    rrset.push(dns_make_record(
+        &"www.example.com",
+        DNS_TYPE_A,
+        300,
+        &crypto_string_of(&[192, 0, 2, 1])
+    ));
+    let esig = dns17_ecdsa_rrsig_sign(&rrset, &ekey, 1700000000, 1700604800);
     println(esig.rdata_canonical.len());
     println(hex(&esig.rdata_canonical));
     // RSA public-key encoding (signing needs CRT
@@ -92,7 +103,8 @@ fn main() -> Int {
     // a generated key).
     println(hex(&dns17_rsa_public_key(
         &crypto_string_of(&[1, 0, 1]),
-        &crypto_string_of(&[192, 0, 2, 1]))));
+        &crypto_string_of(&[192, 0, 2, 1])
+    )));
     // DNS transport schedule + GSS framing.
     println(dns17_retry_timeout_ms(0, 0));
     println(dns17_retry_timeout_ms(3, 99999));
@@ -100,28 +112,23 @@ fn main() -> Int {
     println(dns17_udp_payload_size(0));
     println(dns17_udp_payload_size(9000));
     println(dns17_udp_response_action(600, false, 512));
-    let wrapped = dns17_gss_token_wrap(
-        DNS17_GSS_MECH_KERBEROS5, &"tokenbytes");
+    let wrapped = dns17_gss_token_wrap(DNS17_GSS_MECH_KERBEROS5, &"tokenbytes");
     println(hex(&wrapped));
     let unwrapped = dns17_gss_token_unwrap(&wrapped);
     println(unwrapped.ok);
     println(unwrapped.mech);
     println(unwrapped.token);
-    println(dns17_gss_token_unwrap(
-        &(wrapped + "x")).ok);
+    println(dns17_gss_token_unwrap(&(wrapped + "x")).ok);
     // maps MVT y / containment / centre.
     println(maps17_mvt_y_milli(0.0, 1, 1, 4096));
     println(maps17_mvt_y_milli(80.0, 1, 1, 4096));
     println(maps17_tile_contains(0.0, 0.0, 1, 1, 1));
     println(maps17_tile_contains(0.0, 180.0, 1, 1, 1));
-    println(toInt(maps17_tile_centre_lon(1, 1)
-        * 1000.0));
-    println(toInt(maps17_tile_centre_lat(1, 1)
-        * 1000000.0));
+    println(toInt(maps17_tile_centre_lon(1, 1) * 1e3));
+    println(toInt(maps17_tile_centre_lat(1, 1) * 1e6));
     // contacts BYSETPOS.
     var cand: List<Int> = [50, 10, 30, 20, 40, 30];
-    let picked = cc17_bysetpos_apply(
-        &cand, &cc17_bysetpos_parse(&"1,-1,3"));
+    let picked = cc17_bysetpos_apply(&cand, &cc17_bysetpos_parse(&"1,-1,3"));
     println(picked.len());
     println(picked[0]);
     println(picked[1]);
@@ -130,49 +137,34 @@ fn main() -> Int {
     println(cc17_bysetpos_valid(&[367]));
     // video SegmentTimeline.
     var entries: List<Vid17TimelineEntry> = [];
-    entries.push(Vid17TimelineEntry {
-        t: 0, d: 2000, r: 2 });
-    entries.push(Vid17TimelineEntry {
-        t: 0 - 1, d: 1000, r: 0 - 1 });
-    println(vid17_timeline_segment_count(
-        &entries, 10000));
-    println(vid17_timeline_segment_start(
-        &entries, 10000, 0));
-    println(vid17_timeline_segment_start(
-        &entries, 10000, 3));
-    println(vid17_timeline_segment_start(
-        &entries, 10000, 6));
-    println(vid17_timeline_segment_start(
-        &entries, 10000, 7));
+    entries.push(Vid17TimelineEntry { t: 0, d: 2000, r: 2 });
+    entries.push(Vid17TimelineEntry { t: 0 - 1, d: 1000, r: 0 - 1 });
+    println(vid17_timeline_segment_count(&entries, 10000));
+    println(vid17_timeline_segment_start(&entries, 10000, 0));
+    println(vid17_timeline_segment_start(&entries, 10000, 3));
+    println(vid17_timeline_segment_start(&entries, 10000, 6));
+    println(vid17_timeline_segment_start(&entries, 10000, 7));
     // sensors sampling / batching.
     println(sens17_android_delay_us(SENS17_DELAY_GAME));
     println(sens17_android_delay_us(99));
     println(sens17_effective_period_us(0, 5000, 0));
-    println(sens17_effective_period_us(
-        200000, 5000, 100000));
+    println(sens17_effective_period_us(200000, 5000, 100000));
     println(sens17_fifo_samples_needed(20000, 100000));
     println(sens17_batching_decision(20000, 100000, 3));
     println(sens17_batching_decision(20000, 100000, 0));
-    println(sens17_effective_latency_us(
-        20000, 100000, 3));
+    println(sens17_effective_latency_us(20000, 100000, 3));
     // Android BLE AD extensions.
-    let mfr = and17_ble_ad_manufacturer(
-        76, &crypto_string_of(&[2, 21]));
+    let mfr = and17_ble_ad_manufacturer(76, &crypto_string_of(&[2, 21]));
     println(hex(&mfr));
-    println(and17_ble_ad_company_id(
-        &and16_ble_ad_find(&mfr, 255)));
+    println(and17_ble_ad_company_id(&and16_ble_ad_find(&mfr, 255)));
     var uuids: List<String> = [];
-    uuids.push(crypto_string_of(
-        &[0, 1, 2, 3, 4, 5, 6, 7,
-          8, 9, 10, 11, 12, 13, 14, 15]));
+    uuids.push(crypto_string_of(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]));
     let uad = and17_ble_ad_uuid128(&uuids, true);
     println(hex(&uad));
-    println(hex(&and17_ble_ad_uuid128_first(
-        &and16_ble_ad_find(&uad, 7))));
+    println(hex(&and17_ble_ad_uuid128_first(&and16_ble_ad_find(&uad, 7))));
     let tx = and17_ble_ad_tx_power(0 - 59);
     println(hex(&tx));
-    println(and17_ble_ad_tx_power_value(
-        &and16_ble_ad_find(&tx, 10)));
+    println(and17_ble_ad_tx_power_value(&and16_ble_ad_find(&tx, 10)));
     var structures: List<String> = [];
     structures.push(mfr);
     structures.push(clone_str(&uad));

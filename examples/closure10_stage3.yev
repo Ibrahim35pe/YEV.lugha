@@ -3,17 +3,22 @@
 // encode/decode + codec decision, autograd training --
 // public API only.
 // Run: ./target/release/yevc build examples/closure10_stage3.yev
-//        -o /tmp/closure10_stage3 && /tmp/closure10_stage3
+//        -o ./closure10_stage3 && ./closure10_stage3
 import "../std/vision.yev";
+
 import "../std/audio.yev";
+
 import "../std/ml.yev";
 
 fn scene(ox: Int, oy: Int) -> VisionImage {
     var img = vision_new(96, 96, 30);
     var blobs: List<List<Int>> = [
-        [20, 22, 6, 220], [58, 18, 4, 180],
-        [36, 55, 8, 240], [72, 62, 5, 200],
-        [18, 78, 4, 160]];
+        [20, 22, 6, 220],
+        [58, 18, 4, 180],
+        [36, 55, 8, 240],
+        [72, 62, 5, 200],
+        [18, 78, 4, 160]
+    ];
     var b = 0;
     while b < blobs.len() {
         let cx = ox + blobs[b][0];
@@ -23,9 +28,8 @@ fn scene(ox: Int, oy: Int) -> VisionImage {
         while y <= cy + r + 2 {
             var x = cx - r - 2;
             while x <= cx + r + 2 {
-                if (x - cx) * (x - cx)
-                    + (y - cy) * (y - cy) <= r * r
-                    && x >= 0 && y >= 0 && x < 96 && y < 96 {
+                if (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r && x >= 0 && y >= 0 && x < 96
+                    && y < 96 {
                     img.pixels[y * 96 + x] = blobs[b][3];
                 }
                 x = x + 1;
@@ -53,11 +57,9 @@ fn main() -> Int {
     println(matches.len());
     if matches.len() > 0 {
         print("vision: first match shift = ");
-        print(kb[matches[0].train].x
-            - ka[matches[0].query].x);
+        print(kb[matches[0].train].x - ka[matches[0].query].x);
         print(", ");
-        println(kb[matches[0].train].y
-            - ka[matches[0].query].y);
+        println(kb[matches[0].train].y - ka[matches[0].query].y);
     }
     let tmpl = vision_crop(&a, 30, 40, 16, 12);
     let found = vision_template_match_fft(&a, &tmpl);
@@ -70,8 +72,7 @@ fn main() -> Int {
 
     // Audio: FLAC round-trip is lossless; the decision
     // layer says this package can decode it itself.
-    let tone = audio_tone(440.0, 500, 44100, 800,
-                          AUDIO_WAVE_SINE);
+    let tone = audio_tone(440.0, 500, 44100, 800, AUDIO_WAVE_SINE);
     let flac = audio_flac_encode(&tone);
     print("audio: flac bytes = ");
     print(flac.len());
@@ -96,7 +97,9 @@ fn main() -> Int {
             print("audio: flac roundtrip diff = ");
             println(diff);
         },
-        None => { println("audio: flac decode failed"); }
+        None => {
+            println("audio: flac decode failed");
+        },
     };
 
     // ML: fit y = 2.5x - 1 by gradient descent through
@@ -113,9 +116,11 @@ fn main() -> Int {
         var i = 0;
         while i < 8 {
             let xv = toFloat(i) / 2.0 - 1.5;
-            pred.push(ml_tape_add(&mut tape,
-                ml_tape_mul(&mut tape, wv,
-                    ml_tape_const(&mut tape, xv)), bv));
+            pred.push(ml_tape_add(
+                &mut tape,
+                ml_tape_mul(&mut tape, wv, ml_tape_const(&mut tape, xv)),
+                bv
+            ));
             target.push(2.5 * xv - 1.0);
             i = i + 1;
         }

@@ -2,14 +2,16 @@
 // Ed448 DNSSEC signing, a Kerberos AP exchange with
 // GSS-TSIG, and ECN marking on a live UDP socket.
 import "../std/dns_signing14.yev";
+
 import "../std/dns_closure11.yev";
+
 import "../std/quic_ecn13.yev";
 
 fn seed_bytes(n: Int, start: Int) -> String {
     var out = "";
     var i = 0;
     while i < n {
-        out += byte_string((start + i) & 255);
+        out += byte_string(start + i & 255);
         i = i + 1;
     }
     return out;
@@ -17,88 +19,111 @@ fn seed_bytes(n: Int, start: Int) -> String {
 
 fn main() -> Int {
     // 1. Ed448 (DNSSEC algorithm 16) zone signing key.
-    let key = dns26_ed448_key_from_seed(
-        &"example.com", &seed_bytes(57, 3), false, 3600);
+    let key = dns26_ed448_key_from_seed(&"example.com", &seed_bytes(57, 3), false, 3600);
     if !key.ok {
         println("ed448 key failed: " + key.error);
         return 1;
     }
     println("ed448 key: " + dns14_key_public_view(&key));
     var rrset: List<DnsRawRecord> = [];
-    rrset.push(dns_make_record(&"www.example.com",
-        DNS_TYPE_A, 3600,
-        &dns_rdata_a(&"192.0.2.1")));
-    let rrsig = dns14_rrsig_sign(&rrset, &key,
-                                 1700000000, 1700604800);
-    println("rrsig bytes=" + to_string(rrsig.rdata.len())
-        + " verify="
-        + to_string(dns26_rrsig_verify(&rrset, &rrsig,
-                                       &key)));
+    rrset.push(dns_make_record(&"www.example.com", DNS_TYPE_A, 3600, &dns_rdata_a(&"192.0.2.1")));
+    let rrsig = dns14_rrsig_sign(&rrset, &key, 1700000000, 1700604800);
+    println("rrsig bytes=" + to_string(rrsig.rdata.len()) + " verify="
+        + to_string(dns26_rrsig_verify(
+        &rrset,
+        &rrsig,
+        &key
+    )));
 
     // 2. Kerberos: password key, ticket, AP exchange,
     //    then GSS-TSIG over the session key.
     let client_key = krb26_string_to_key(
-        KRB26_ETYPE_AES256, &"correct horse",
-        &"EXAMPLE.COMalice", 4096);
-    println("client key etype="
-        + to_string(client_key.etype)
-        + " len=" + to_string(client_key.key.len()));
-    let session = Krb26Key {
-        etype: KRB26_ETYPE_AES256,
-        key: seed_bytes(32, 40)
-    };
-    let service_key = Krb26Key {
-        etype: KRB26_ETYPE_AES256,
-        key: seed_bytes(32, 90)
-    };
+        KRB26_ETYPE_AES256,
+        &"correct horse",
+        &"EXAMPLE.COMalice",
+        4096
+    );
+    println("client key etype=" + to_string(client_key.etype) + " len="
+        + to_string(client_key.key.len()));
+    let session = Krb26Key { etype: KRB26_ETYPE_AES256, key: seed_bytes(32, 40) };
+    let service_key = Krb26Key { etype: KRB26_ETYPE_AES256, key: seed_bytes(32, 90) };
     let now = 1700000000;
     let cname: List<String> = ["alice"];
     let sname: List<String> = ["dns", "ns1.example.com"];
     let enc_part = krb26_enc_ticket_part_der(
-        0, &session, &"EXAMPLE.COM", &cname,
-        now, now, now + 36000, now + 86400);
-    let ticket = krb26_build_ticket(&"EXAMPLE.COM",
-        &sname, &service_key, 1,
-        &enc_part, &seed_bytes(16, 7));
+        0,
+        &session,
+        &"EXAMPLE.COM",
+        &cname,
+        now,
+        now,
+        now + 36000,
+        now + 86400
+    );
+    let ticket = krb26_build_ticket(
+        &"EXAMPLE.COM",
+        &sname,
+        &service_key,
+        1,
+        &enc_part,
+        &seed_bytes(16, 7)
+    );
     let cred = Krb26Cred {
-        ok: true, error: "", crealm: "EXAMPLE.COM",
-        cname: ["alice"], srealm: "EXAMPLE.COM",
+        ok: true,
+        error: "",
+        crealm: "EXAMPLE.COM",
+        cname: ["alice"],
+        srealm: "EXAMPLE.COM",
         sname: ["dns", "ns1.example.com"],
-        session: Krb26Key { etype: 18,
-            key: seed_bytes(32, 40) }, ticket_raw: ticket,
-        flags: 0, authtime: now, starttime: now,
-        endtime: now + 36000, renew_till: now + 86400,
+        session: Krb26Key { etype: 18, key: seed_bytes(32, 40) },
+        ticket_raw: ticket,
+        flags: 0,
+        authtime: now,
+        starttime: now,
+        endtime: now + 36000,
+        renew_till: now + 86400,
         nonce: 42
     };
     let no_subkey = Krb26Key { etype: 0, key: "" };
-    let ap_req = krb26_ap_req(&cred,
-        KRB26_USAGE_AP_AUTHENTICATOR, now, 123,
-        &seed_bytes(16, 21), true, &no_subkey, 7, 46);
+    let ap_req = krb26_ap_req(
+        &cred,
+        KRB26_USAGE_AP_AUTHENTICATOR,
+        now,
+        123,
+        &seed_bytes(16, 21),
+        true,
+        &no_subkey,
+        7,
+        46
+    );
     var replay: List<String> = [];
-    let verified = krb26_ap_verify(&ap_req, &service_key,
-        KRB26_USAGE_AP_AUTHENTICATOR, now, 300,
-        &mut replay);
-    println("ap verify=" + to_string(verified.ok)
-        + " client=" + verified.cname[0]
-        + " gss_flags=" + to_string(verified.gss_flags));
-    let query = dns11_tkey_build_query(4660,
-        &"key.example.com", &"gss-tsig", now,
-        now + 3600, DNS11_TKEY_MODE_GSSAPI, 0,
-        &krb26_gss_init_token(&ap_req), &"");
-    println("tkey gss query bytes="
-        + to_string(query.len()));
-    var update = dns_u16be(4661) + dns_u16be(1024)
-        + dns_u16be(1) + dns_u16be(0) + dns_u16be(0)
-        + dns_u16be(0)
-        + dns_encode_name(&"example.com")
-        + dns_u16be(6) + dns_u16be(DNS_CLASS_IN);
-    let signed = krb26_gss_tsig_sign(&update,
-        &"key.example.com", &session, true, 1, now,
-        300, &"");
-    let checked = krb26_gss_tsig_verify(&signed,
-        &"key.example.com", &session, false, now, &"");
-    println("gss-tsig verify=" + to_string(checked.ok)
-        + " seq=" + to_string(checked.seq));
+    let verified = krb26_ap_verify(
+        &ap_req,
+        &service_key,
+        KRB26_USAGE_AP_AUTHENTICATOR,
+        now,
+        300,
+        &mut replay
+    );
+    println("ap verify=" + to_string(verified.ok) + " client=" + verified.cname[0] + " gss_flags="
+        + to_string(verified.gss_flags));
+    let query = dns11_tkey_build_query(
+        4660,
+        &"key.example.com",
+        &"gss-tsig",
+        now,
+        now + 3600,
+        DNS11_TKEY_MODE_GSSAPI,
+        0,
+        &krb26_gss_init_token(&ap_req),
+        &""
+    );
+    println("tkey gss query bytes=" + to_string(query.len()));
+    var update = dns_u16be(4661) + dns_u16be(1024) + dns_u16be(1) + dns_u16be(0) + dns_u16be(0)
+        + dns_u16be(0) + dns_encode_name(&"example.com") + dns_u16be(6) + dns_u16be(DNS_CLASS_IN);
+    let signed = krb26_gss_tsig_sign(&update, &"key.example.com", &session, true, 1, now, 300, &"");
+    let checked = krb26_gss_tsig_verify(&signed, &"key.example.com", &session, false, now, &"");
+    println("gss-tsig verify=" + to_string(checked.ok) + " seq=" + to_string(checked.seq));
 
     // 3. ECN on a live loopback UDP socket.
     let receiver = udp_bind(0);
@@ -108,22 +133,17 @@ fn main() -> Int {
         return 1;
     }
     let port = udp_local_port(receiver);
-    println("recv ecn enable="
-        + to_string(quic26_ecn_recv_enable(receiver)));
-    println("mark ECT(1) dscp46="
-        + to_string(quic26_ecn_mark_socket(sender, 46,
-                                           QUIC13_ECN_ECT1))
-        + " socket mark="
-        + to_string(quic26_ecn_socket_mark(sender))
-        + " dscp="
-        + to_string(quic26_ecn_socket_dscp(sender)));
+    println("recv ecn enable=" + to_string(quic26_ecn_recv_enable(receiver)));
+    println("mark ECT(1) dscp46=" + to_string(quic26_ecn_mark_socket(
+        sender,
+        46,
+        QUIC13_ECN_ECT1
+    )) + " socket mark=" + to_string(quic26_ecn_socket_mark(sender)) + " dscp=" + to_string(quic26_ecn_socket_dscp(sender)));
     udp_set_timeout(receiver, 2000);
-    let connected = udp_connect(sender, &"127.0.0.1",
-                                port);
+    let connected = udp_connect(sender, &"127.0.0.1", port);
     let sent = connected && udp_send(sender, &"ping");
     let got = quic26_ecn_recv(receiver);
-    println("sent=" + to_string(sent) + " got="
-        + got.data + " ecn=" + to_string(got.ecn));
+    println("sent=" + to_string(sent) + " got=" + got.data + " ecn=" + to_string(got.ecn));
     udp_close(sender);
     udp_close(receiver);
     return 0;

@@ -1,10 +1,17 @@
 import "../std/quic_live15.yev";
+
 import "../std/dns_signing14.yev";
+
 import "../std/dns_root15.yev";
+
 import "../std/maps.yev";
+
 import "../std/contacts_calendar.yev";
+
 import "../std/video.yev";
+
 import "../std/sensors.yev";
+
 import "../std/android_transport15.yev";
 
 fn hex(s: &String) -> String {
@@ -13,51 +20,43 @@ fn hex(s: &String) -> String {
     var i = 0;
     while i < s.len() {
         let b = s.byte_at(i);
-        out = out + digits.slice(b / 16, b / 16 + 1)
-            + digits.slice(b % 16, b % 16 + 1);
+        out = out + digits.slice(b / 16, b / 16 + 1) + digits.slice(b % 16, b % 16 + 1);
         i = i + 1;
     }
     return out;
 }
+
 fn chr(b: Int) -> String {
     var v: List<Int> = [b & 255];
     return crypto_string_of(&v);
 }
+
 fn u32be(v: Int) -> String {
-    return chr(v / 16777216) + chr(v / 65536)
-        + chr(v / 256) + chr(v);
+    return chr(v / 16777216) + chr(v / 65536) + chr(v / 256) + chr(v);
 }
+
 fn micro(x: Float) -> Int {
     if x >= 0.0 {
-        return toInt(x * 1000000.0 + 0.5);
+        return toInt(x * 1e6 + 0.5);
     }
-    return 0 - toInt(0.0 - x * 1000000.0 + 0.5);
+    return 0 - toInt(0.0 - x * 1e6 + 0.5);
 }
+
 fn main() -> Int {
     // QUIC loss detection + persistent congestion.
     println(quic20_loss_delay_us(100000, 80000));
     println(quic20_loss_delay_us(80000, 100000));
     println(quic20_loss_delay_us(0, 100000));
-    println(quic20_packet_lost(10, 13, 0, 0,
-                               100000, 0));
-    println(quic20_packet_lost(11, 13, 0, 112499,
-                               100000, 0));
-    println(quic20_packet_lost(11, 13, 0, 112500,
-                               100000, 0));
-    println(quic20_packet_lost(13, 13, 0, 999999,
-                               100000, 0));
-    println(quic20_packet_lost(14, 13, 0, 999999,
-                               100000, 0));
-    println(quic20_packet_lost(11, 13, 5000, 4000,
-                               100000, 0));
-    println(quic20_persistent_congestion_us(
-        100000, 50000, 25000));
-    println(quic20_is_persistent_congestion(
-        0, 975000, 100000, 50000, 25000));
-    println(quic20_is_persistent_congestion(
-        0, 975001, 100000, 50000, 25000));
-    println(quic20_is_persistent_congestion(
-        0, 999999, 0, 50000, 25000));
+    println(quic20_packet_lost(10, 13, 0, 0, 100000, 0));
+    println(quic20_packet_lost(11, 13, 0, 112499, 100000, 0));
+    println(quic20_packet_lost(11, 13, 0, 112500, 100000, 0));
+    println(quic20_packet_lost(13, 13, 0, 999999, 100000, 0));
+    println(quic20_packet_lost(14, 13, 0, 999999, 100000, 0));
+    println(quic20_packet_lost(11, 13, 5000, 4000, 100000, 0));
+    println(quic20_persistent_congestion_us(100000, 50000, 25000));
+    println(quic20_is_persistent_congestion(0, 975000, 100000, 50000, 25000));
+    println(quic20_is_persistent_congestion(0, 975001, 100000, 50000, 25000));
+    println(quic20_is_persistent_congestion(0, 999999, 0, 50000, 25000));
     // DNS RRSIG wildcard state + owner rebuild.
     let owner = dns_encode_name(&"www.example.com");
     println(dns20_rrsig_wildcard_state(&owner, 2));
@@ -75,14 +74,10 @@ fn main() -> Int {
     println(dns20_cache_remaining_ttl(3600, 3600));
     println(dns20_cache_remaining_ttl(3600, 7200));
     println(dns20_cache_remaining_ttl(0 - 1, 0));
-    println(dns20_cache_entry_state(3600, 3599,
-                                    86400));
-    println(dns20_cache_entry_state(3600, 3600,
-                                    86400));
-    println(dns20_cache_entry_state(3600, 90000,
-                                    86400));
-    println(dns20_cache_entry_state(3600, 90001,
-                                    86400));
+    println(dns20_cache_entry_state(3600, 3599, 86400));
+    println(dns20_cache_entry_state(3600, 3600, 86400));
+    println(dns20_cache_entry_state(3600, 90000, 86400));
+    println(dns20_cache_entry_state(3600, 90001, 86400));
     println(dns20_cache_entry_state(0, 0, 10));
     println(dns20_prefetch_due(3600, 3240));
     println(dns20_prefetch_due(3600, 3239));
@@ -91,122 +86,120 @@ fn main() -> Int {
     println(dns20_prefetch_due(0 - 1, 0));
     // Maps great-circle intersection + antipode.
     let cross = maps20_great_circle_intersection(
-        &maps_point(0.0, 0.0), 90.0,
-        &maps_point(10.0, 10.0), 180.0);
+        &maps_point(0.0, 0.0),
+        90.0,
+        &maps_point(10.0, 10.0),
+        180.0
+    );
     println(micro(cross.lat));
     println(micro(cross.lon));
-    let cairo_cross =
-        maps20_great_circle_intersection(
-            &maps_point(30.0444, 31.2357), 45.0,
-            &maps_point(31.2001, 29.9187), 90.0);
+    let cairo_cross = maps20_great_circle_intersection(
+        &maps_point(30.0444, 31.2357),
+        45.0,
+        &maps_point(31.2001, 29.9187),
+        90.0
+    );
     println(micro(cairo_cross.lat));
     println(micro(cairo_cross.lon));
     let same = maps20_great_circle_intersection(
-        &maps_point(0.0, 0.0), 90.0,
-        &maps_point(0.0, 10.0), 90.0);
+        &maps_point(0.0, 0.0),
+        90.0,
+        &maps_point(0.0, 10.0),
+        90.0
+    );
     println(maps_is_nan(same.lat));
-    let anti = maps20_antipode(
-        &maps_point(30.0444, 31.2357));
+    let anti = maps20_antipode(&maps_point(30.0444, 31.2357));
     println(micro(anti.lat));
     println(micro(anti.lon));
     // Contacts ISO week dates, both directions.
     let w1 = cc20_iso_week(2021, 1, 1);
-    println(w1[0]); println(w1[1]); println(w1[2]);
+    println(w1[0]);
+    println(w1[1]);
+    println(w1[2]);
     let w2 = cc20_iso_week(2025, 12, 29);
-    println(w2[0]); println(w2[1]); println(w2[2]);
+    println(w2[0]);
+    println(w2[1]);
+    println(w2[2]);
     let w3 = cc20_iso_week(2026, 12, 26);
-    println(w3[0]); println(w3[1]); println(w3[2]);
+    println(w3[0]);
+    println(w3[1]);
+    println(w3[2]);
     println(cc20_iso_week(2023, 2, 29).len());
     println(cc20_iso_weeks_in_year(2020));
     println(cc20_iso_weeks_in_year(2021));
     let d1 = cc20_date_from_iso_week(2026, 1, 1);
-    println(d1.year); println(d1.month);
+    println(d1.year);
+    println(d1.month);
     println(d1.day);
     let d2 = cc20_date_from_iso_week(2020, 53, 5);
-    println(d2.year); println(d2.month);
+    println(d2.year);
+    println(d2.month);
     println(d2.day);
     println(cc20_date_from_iso_week(2021, 53, 1).year);
     // Video moov/mvhd, versions 0 and 1.
-    let mvhd0_body = u32be(0)
-        + u32be(3782844800) + u32be(3782844800)
-        + u32be(600) + u32be(54300)
+    let mvhd0_body = u32be(0) + u32be(3782844800) + u32be(3782844800) + u32be(600) + u32be(54300)
         + u32be(65536) + u32be(256);
-    let mvhd0 = u32be(8 + mvhd0_body.len())
-        + "mvhd" + mvhd0_body;
+    let mvhd0 = u32be(8 + mvhd0_body.len()) + "mvhd" + mvhd0_body;
     let free = u32be(8) + "free";
-    let moov = u32be(8 + mvhd0.len() + free.len())
-        + "moov" + mvhd0 + free;
-    let ftyp = u32be(16) + "ftyp" + "isom"
-        + u32be(512);
+    let moov = u32be(8 + mvhd0.len() + free.len()) + "moov" + mvhd0 + free;
+    let ftyp = u32be(16) + "ftyp" + "isom" + u32be(512);
     let movie = ftyp + moov;
     println(vid20_child_box_count(&movie, &"moov"));
     println(vid20_child_box_count(&movie, &"trak"));
     let header = vid20_mvhd(&movie);
-    println(header[0]); println(header[1]);
-    println(header[2]); println(header[3]);
-    let mvhd1_body = u32be(16777216)
-        + u32be(0) + u32be(3782844800)
-        + u32be(0) + u32be(3782844800)
-        + u32be(90000)
-        + u32be(0) + u32be(8100000);
-    let mvhd1 = u32be(8 + mvhd1_body.len())
-        + "mvhd" + mvhd1_body;
-    let moov1 = u32be(8 + mvhd1.len())
-        + "moov" + mvhd1;
+    println(header[0]);
+    println(header[1]);
+    println(header[2]);
+    println(header[3]);
+    let mvhd1_body = u32be(16777216) + u32be(0) + u32be(3782844800) + u32be(0) + u32be(3782844800)
+        + u32be(90000) + u32be(0) + u32be(8100000);
+    let mvhd1 = u32be(8 + mvhd1_body.len()) + "mvhd" + mvhd1_body;
+    let moov1 = u32be(8 + mvhd1.len()) + "moov" + mvhd1;
     let header1 = vid20_mvhd(&moov1);
-    println(header1[0]); println(header1[1]);
-    println(header1[2]); println(header1[3]);
+    println(header1[0]);
+    println(header1[1]);
+    println(header1[2]);
+    println(header1[3]);
     println(vid20_mvhd(&ftyp).len());
-    println(vid20_child_box_count(
-        &(u32be(16) + "moov" + "junk"), &"moov"));
+    println(vid20_child_box_count(&(u32be(16) + "moov" + "junk"), &"moov"));
     // Sensors delta rotation vector, both ways.
     let ident = sens_quat_identity();
-    let z90 = SensQuat { w: 0.7071067811865476,
-        x: 0.0, y: 0.0, z: 0.7071067811865476 };
-    let delta = sens20_quat_delta_rotation_vector(
-        &ident, &z90);
-    println(micro(delta.x)); println(micro(delta.y));
+    let z90 = SensQuat { w: 0.7071067811865476, x: 0.0, y: 0.0, z: 0.7071067811865476 };
+    let delta = sens20_quat_delta_rotation_vector(&ident, &z90);
+    println(micro(delta.x));
+    println(micro(delta.y));
     println(micro(delta.z));
-    let back = sens20_quat_from_delta_rotation_vector(
-        &SensVec { x: 0.0, y: 0.0,
-                   z: 1.5707963267948966 });
-    println(micro(back.w)); println(micro(back.z));
-    let x180 = SensQuat { w: 0.0, x: 1.0,
-                          y: 0.0, z: 0.0 };
-    let delta180 =
-        sens20_quat_delta_rotation_vector(
-            &ident, &x180);
+    let back = sens20_quat_from_delta_rotation_vector(&SensVec {
+        x: 0.0,
+        y: 0.0,
+        z: 1.5707963267948966
+    });
+    println(micro(back.w));
+    println(micro(back.z));
+    let x180 = SensQuat { w: 0.0, x: 1.0, y: 0.0, z: 0.0 };
+    let delta180 = sens20_quat_delta_rotation_vector(&ident, &x180);
     println(micro(delta180.x));
-    let still = sens20_quat_from_delta_rotation_vector(
-        &SensVec { x: 0.0, y: 0.0, z: 0.0 });
+    let still = sens20_quat_from_delta_rotation_vector(&SensVec { x: 0.0, y: 0.0, z: 0.0 });
     println(micro(still.w));
-    let bad_delta =
-        sens20_quat_delta_rotation_vector(
-            &SensQuat { w: 0.0, x: 0.0,
-                        y: 0.0, z: 0.0 },
-            &ident);
+    let bad_delta = sens20_quat_delta_rotation_vector(
+        &SensQuat { w: 0.0, x: 0.0, y: 0.0, z: 0.0 },
+        &ident
+    );
     println(bad_delta.x != bad_delta.x);
     // Android BLE UUID32 AD list.
-    var uuids: List<Int> = [0x12345678, 0x180D];
+    var uuids: List<Int> = [305419896, 6157];
     let ad = and20_ble_ad_uuid32_list(&uuids, true);
     println(hex(&ad));
-    println(hex(&and20_ble_ad_uuid32_list(
-        &uuids, false)));
-    var dup: List<Int> = [0x180D, 0x180D];
-    println(and20_ble_ad_uuid32_list(
-        &dup, true).len());
+    println(hex(&and20_ble_ad_uuid32_list(&uuids, false)));
+    var dup: List<Int> = [6157, 6157];
+    println(and20_ble_ad_uuid32_list(&dup, true).len());
     var eight: List<Int> = [1, 2, 3, 4, 5, 6, 7, 8];
-    println(and20_ble_ad_uuid32_list(
-        &eight, true).len());
+    println(and20_ble_ad_uuid32_list(&eight, true).len());
     println(and20_ble_ad_uuid32_count(&ad));
-    let ad_dup = chr(9) + chr(5)
-        + chr(0x0D) + chr(0x18) + chr(0) + chr(0)
-        + chr(0x0D) + chr(0x18) + chr(0) + chr(0);
+    let ad_dup = chr(9) + chr(5) + chr(13) + chr(24) + chr(0) + chr(0) + chr(13) + chr(24) + chr(0)
+        + chr(0);
     println(and20_ble_ad_uuid32_count(&ad_dup));
-    println(and20_ble_ad_uuid32_count(
-        &(chr(5) + chr(3) + chr(0x0D) + chr(0x18)
-            + chr(0x0F) + chr(0x18))));
-    println(and20_ble_ad_uuid32_count(
-        &ad.slice(0, ad.len() - 1)));
+    println(and20_ble_ad_uuid32_count(&(chr(5) + chr(3) + chr(13) + chr(24) + chr(15) + chr(24))));
+    println(and20_ble_ad_uuid32_count(&ad.slice(0, ad.len() - 1)));
     return 0;
 }

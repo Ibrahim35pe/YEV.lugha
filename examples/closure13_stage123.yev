@@ -7,9 +7,10 @@
 // scripts/check_closure13_stage123.py.)
 // Run: ./target/release/yevc build \
 //        examples/closure13_stage123.yev \
-//        -o /tmp/closure13_stage123 \
-//      && /tmp/closure13_stage123
+//        -o ./closure13_stage123 \
+//      && ./closure13_stage123
 import "../std/vision.yev";
+
 import "../std/audio.yev";
 
 fn main() -> Int {
@@ -22,8 +23,7 @@ fn main() -> Int {
         var descriptor: List<Float> = [];
         var d = 0;
         while d < 16 {
-            descriptor.push(
-                toFloat(((i + 1) * (d + 3) * 37) % 101) / 101.0);
+            descriptor.push(toFloat((i + 1) * (d + 3) * 37 % 101) / 101.0);
             d = d + 1;
         }
         train.push(descriptor);
@@ -34,19 +34,14 @@ fn main() -> Int {
         var descriptor: List<Float> = [];
         var d = 0;
         while d < 16 {
-            descriptor.push(
-                toFloat(((i * 3 + 1) * (d + 3) * 37)
-                        % 101) / 101.0
-                    + 0.001);
+            descriptor.push(toFloat((i * 3 + 1) * (d + 3) * 37 % 101) / 101.0 + 1e-3);
             d = d + 1;
         }
         query.push(descriptor);
         i = i + 1;
     }
-    let brute = vision_match_descriptor_vectors(
-        &query, &train, 750, true);
-    let kd = vision_match_descriptor_vectors_kdtree(
-        &query, &train, 750, true);
+    let brute = vision_match_descriptor_vectors(&query, &train, 750, true);
+    let kd = vision_match_descriptor_vectors_kdtree(&query, &train, 750, true);
     print("vision: brute matches = ");
     print(brute.len());
     print(", kd-tree matches = ");
@@ -58,43 +53,43 @@ fn main() -> Int {
     var stereo = audio_buffer_new(44100, 2);
     i = 0;
     while i < 8820 {
-        let left = toInt(9000.0 * audio_sin(
-            6.283185307179586 * 440.0
-                * toFloat(i) / 44100.0));
+        let left = toInt(9e3 * audio_sin(6.283185307179586 * 440.0 * toFloat(i) / 44100.0));
         stereo.samples.push(left);
         stereo.samples.push(left / 2);
         i = i + 1;
     }
     let flac = audio_flac_encode_lpc(&stereo);
     var seekpoints: List<AudioFlacSeekPoint> = [
-        AudioFlacSeekPoint {
-            sample_number: 0, offset: 0,
-            frame_samples: 4096 },
-        AudioFlacSeekPoint {
-            sample_number: 4096, offset: 1200,
-            frame_samples: 4096 },
-        AudioFlacSeekPoint {
-            sample_number: 0 - 1, offset: 0,
-            frame_samples: 0 }];
-    var indices: List<AudioFlacCueIndex> = [
-        AudioFlacCueIndex { offset: 0, number: 1 }];
-    var tracks: List<AudioFlacCueTrack> = [
-        AudioFlacCueTrack {
-            offset: 0, number: 1, isrc: "USRC10000001",
-            is_audio: true, pre_emphasis: false,
-            indices: indices }];
+        AudioFlacSeekPoint { sample_number: 0, offset: 0, frame_samples: 4096 },
+        AudioFlacSeekPoint { sample_number: 4096, offset: 1200, frame_samples: 4096 },
+        AudioFlacSeekPoint { sample_number: 0 - 1, offset: 0, frame_samples: 0 }
+    ];
+    var indices: List<AudioFlacCueIndex> = [AudioFlacCueIndex { offset: 0, number: 1 }];
+    var tracks: List<AudioFlacCueTrack> = [AudioFlacCueTrack {
+        offset: 0,
+        number: 1,
+        isrc: "USRC10000001",
+        is_audio: true,
+        pre_emphasis: false,
+        indices: indices
+    }];
     let sheet = AudioFlacCuesheet {
-        catalog: "1234567890123", lead_in: 88200,
-        is_cd: true, tracks: tracks };
-    var pictures: List<AudioFlacPicture> = [
-        AudioFlacPicture {
-            picture_type: 3, mime: "image/png",
-            description: "cover", width: 1, height: 1,
-            depth: 24, colors: 0,
-            data: "fake-png-bytes" }];
-    let tagged = audio_flac_with_metadata(
-        &flac, &seekpoints, Option::Some(sheet),
-        &pictures);
+        catalog: "1234567890123",
+        lead_in: 88200,
+        is_cd: true,
+        tracks: tracks
+    };
+    var pictures: List<AudioFlacPicture> = [AudioFlacPicture {
+        picture_type: 3,
+        mime: "image/png",
+        description: "cover",
+        width: 1,
+        height: 1,
+        depth: 24,
+        colors: 0,
+        data: "fake-png-bytes"
+    }];
+    let tagged = audio_flac_with_metadata(&flac, &seekpoints, Option::Some(sheet), &pictures);
     print("audio: flac bytes ");
     print(flac.len());
     print(" -> tagged ");
@@ -112,7 +107,7 @@ fn main() -> Int {
         },
         None => {
             println("audio: cuesheet missing");
-        }
+        },
     };
     match audio_flac_decode_verified(&tagged) {
         Some(back) => {
@@ -129,7 +124,7 @@ fn main() -> Int {
         },
         None => {
             println("audio: tagged decode failed");
-        }
+        },
     };
     return 0;
 }

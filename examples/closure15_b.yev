@@ -3,11 +3,14 @@
 // formulas + clamp, geo timezone decision, SCRAM
 // round-trip, UTF-16le SQLite with a subquery trigger.
 // Run with a database path:
-//   yevc build examples/closure15_b.yev -o /tmp/trial
-//   /tmp/trial /tmp/trial.db
+//   yevc build examples/closure15_b.yev -o ./trial
+//   ./trial ./trial.db
 import "../std/contracts.yev";
+
 import "../std/geo.yev";
+
 import "../std/mqtt_broker.yev";
+
 import "../std/sqlite_write.yev";
 
 class Inner {
@@ -16,25 +19,25 @@ class Inner {
         return Inner { v: v };
     }
 }
+
 abstract class A {
     pub base: Int,
     pub tags: List<String>,
     abstract async fn get(self: Self) -> Int;
 }
+
 class B extends A {
     pub extra: Int,
     pub inner: Inner,
     pub fn new(base: Int, extra: Int) -> B {
         var tags: List<String> = [];
         tags.push("b");
-        return B { base: base, tags: tags, extra: extra,
-            inner: Inner::new(7) };
+        return B { base: base, tags: tags, extra: extra, inner: Inner::new(7) };
     }
     override async fn get(self: Self) -> Int {
         var me = self;
         me.base = me.base + 1000;
-        return me.base + me.extra + me.tags.len()
-            + me.inner.v;
+        return me.base + me.extra + me.tags.len() + me.inner.v;
     }
 }
 
@@ -44,38 +47,26 @@ async fn main() -> Int {
 
     var hyps: List<String> = [];
     hyps.push("x > 0 || x < 0");
-    let formula = contract_prove_linear(
-        &hyps, &"abs(x) >= 1");
+    let formula = contract_prove_linear(&hyps, &"abs(x) >= 1");
     println("formula_proven " + to_string(formula.status));
     var no_hyps: List<String> = [];
-    let clamped = contract_prove_linear(
-        &no_hyps, &"clamp(x, 0, 10) <= 10");
+    let clamped = contract_prove_linear(&no_hyps, &"clamp(x, 0, 10) <= 10");
     println("clamp_proven " + to_string(clamped.status));
 
-    let decision = geo_timezone_decide(
-        &geo_point(30.0444, 31.2357));
-    println("timezone " + decision.zone
-        + " confidence="
-        + to_string(decision.confidence_milli));
+    let decision = geo_timezone_decide(&geo_point(30.0444, 31.2357));
+    println("timezone " + decision.zone + " confidence=" + to_string(decision.confidence_milli));
 
-    let verifier = mqtt_scram_verifier(
-        &"alice", &"wonderland",
-        &"0123456789abcdef", 4096);
-    let bare = mqtt_scram_client_first_bare(
-        &"alice", &"trialNonce123456");
-    let server = mqtt_scram_server_first(
-        &verifier, &("n,," + bare),
-        &"serverNonceTrial42");
-    let client = mqtt_scram_client_final(
-        &"wonderland", &bare, &server.server_first);
-    let final = mqtt_scram_server_final(
-        &server, &client.client_final);
-    println("scram_roundtrip " + to_string(
-        final.ok && mqtt_scram_client_verify(
-            &client.expected_server_final, &final.data)));
+    let verifier = mqtt_scram_verifier(&"alice", &"wonderland", &"0123456789abcdef", 4096);
+    let bare = mqtt_scram_client_first_bare(&"alice", &"trialNonce123456");
+    let server = mqtt_scram_server_first(&verifier, &("n,," + bare), &"serverNonceTrial42");
+    let client = mqtt_scram_client_final(&"wonderland", &bare, &server.server_first);
+    let final = mqtt_scram_server_final(&server, &client.client_final);
+    println("scram_roundtrip " + to_string(final.ok && mqtt_scram_client_verify(
+        &client.expected_server_final,
+        &final.data
+    )));
 
-    var db = sqlitew_create_encoding(
-        &arg(1), 4096, &"UTF-16le");
+    var db = sqlitew_create_encoding(&arg(1), 4096, &"UTF-16le");
     if !db.ok {
         println("db failed: " + db.error);
         return 1;
@@ -120,13 +111,12 @@ async fn main() -> Int {
         }
         i = i + 1;
     }
-    if !sqlitew_create_trigger(&mut db,
-            &("CREATE TRIGGER trg AFTER INSERT ON b "
-                + "WHEN EXISTS (SELECT 1 FROM a "
-                + "WHERE a.x = NEW.y) "
-                + "BEGIN INSERT INTO log VALUES "
-                + "(NEW.id, 'sum=' || "
-                + "(SELECT sum(x) FROM a)); END")) {
+    if !sqlitew_create_trigger(
+        &mut db,
+        &("CREATE TRIGGER trg AFTER INSERT ON b " + "WHEN EXISTS (SELECT 1 FROM a "
+            + "WHERE a.x = NEW.y) " + "BEGIN INSERT INTO log VALUES " + "(NEW.id, 'sum=' || "
+            + "(SELECT sum(x) FROM a)); END")
+    ) {
         println(db.error);
         return 1;
     }
@@ -140,8 +130,7 @@ async fn main() -> Int {
     }
     let log_rows = sqlitew_rows(&mut db, &"log");
     if log_rows.len() > 0 {
-        println("trigger_log "
-            + log_rows[0].record.values[1].s);
+        println("trigger_log " + log_rows[0].record.values[1].s);
     }
     if !sqlitew_close(&mut db) {
         println(db.error);

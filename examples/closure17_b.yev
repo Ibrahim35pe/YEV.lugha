@@ -6,15 +6,17 @@
 // (`yevc check --prove-contracts
 // examples/closure17_b.yev`).
 //
-// Build: yevc build examples/closure17_b.yev -o /tmp/c17b
-// Run:   /tmp/c17b /tmp/c17b.db
+// Build: yevc build examples/closure17_b.yev -o ./c17b
+// Run:   ./c17b ./c17b.db
 import "../std/sqlite_write.yev";
+
 import "../std/mqtt_broker.yev";
 
 abstract class Animal {
     pub name: String,
     pub abstract fn speak(self: &Self) -> String;
 }
+
 class Dog extends Animal {
     pub breed: String,
     pub init(name: String, breed: String) {
@@ -24,6 +26,7 @@ class Dog extends Animal {
         return "woof";
     }
 }
+
 final class Cat extends Animal {
     pub lives: Int = 9,
     pub init(name: String) {
@@ -39,31 +42,28 @@ fn breed_of(a: Animal) -> String {
     // runs for every non-Dog animal.
     let Dog { breed, .. } = a else {
         return "not-dog";
-    };
+    }
     return breed;
 }
 
 fn clamp_at_least(x: Int, lo: Int) -> Int
     requires lo >= 0
     ensures result >= lo
-    ensures result >= x
-{
+    ensures result >= x {
     if x < lo {
         return lo;
     }
     return x;
 }
 
-fn cols2(a: &String, b: &String, b_type: &String)
-        -> List<SqliteWColumn> {
+fn cols2(a: &String, b: &String, b_type: &String) -> List<SqliteWColumn> {
     var cols: List<SqliteWColumn> = [];
     cols.push(sqlitew_column(a, &"INTEGER"));
     cols.push(sqlitew_column(b, b_type));
     return cols;
 }
 
-fn ins(db: &mut SqliteWDb, table: &String,
-       x: Int, y: Int) -> Bool {
+fn ins(db: & mut SqliteWDb, table: &String, x: Int, y: Int) -> Bool {
     var row: List<SqliteValue> = [];
     row.push(sqlitew_int(x));
     row.push(sqlitew_int(y));
@@ -73,30 +73,22 @@ fn ins(db: &mut SqliteWDb, table: &String,
 fn main() -> Int {
     let rex: Animal = Dog::new("rex", "lab");
     let tom: Animal = Cat::new("tom");
-    println("breed " + breed_of(rex)
-        + " / " + breed_of(tom));
-    println("clamp " + to_string(clamp_at_least(3, 10))
-        + " " + to_string(clamp_at_least(30, 10)));
+    println("breed " + breed_of(rex) + " / " + breed_of(tom));
+    println("clamp " + to_string(clamp_at_least(3, 10)) + " " + to_string(clamp_at_least(30, 10)));
 
     // Bridge SCRAM-PLUS validation: TLS + binding data
     // are required together, never a silent downgrade.
-    var bridge = mqtt_bridge_config(&"trial",
-        &"127.0.0.1", 1883, &"127.0.0.1", 8883);
-    bridge.rules.push(mqtt_bridge_rule(
-        MQTT_BRIDGE_BOTH, &"#", &"local", &"remote"));
+    var bridge = mqtt_bridge_config(&"trial", &"127.0.0.1", 1883, &"127.0.0.1", 8883);
+    bridge.rules.push(mqtt_bridge_rule(MQTT_BRIDGE_BOTH, &"#", &"local", &"remote"));
     bridge.has_remote_credentials = true;
     bridge.remote_username = "bridge-user";
     bridge.remote_password = "bridge-pass";
     bridge.remote_auth_method = "SCRAM-SHA-256-PLUS";
-    println("plus without tls: "
-        + mqtt_bridge_validate(&bridge));
+    println("plus without tls: " + mqtt_bridge_validate(&bridge));
     bridge.remote_tls_ca_pem = "ca-pem";
-    println("plus without binding: "
-        + mqtt_bridge_validate(&bridge));
-    bridge.remote_scram_channel_binding_data =
-        "cert-hash-bytes";
-    println("plus configured: ["
-        + mqtt_bridge_validate(&bridge) + "]");
+    println("plus without binding: " + mqtt_bridge_validate(&bridge));
+    bridge.remote_scram_channel_binding_data = "cert-hash-bytes";
+    println("plus configured: [" + mqtt_bridge_validate(&bridge) + "]");
 
     // SQLite: a trigger whose subqueries read a view,
     // an rtree virtual table and a recursive CTE, with
@@ -108,48 +100,80 @@ fn main() -> Int {
     }
     var pk: List<String> = [];
     pk.push("id");
-    let setup_ok =
-        sqlitew_create_table(&mut db, &"a",
-            cols2(&"id", &"x", &"INTEGER"),
-            sqlitew_copy_strings(&pk))
-        && sqlitew_create_table(&mut db, &"b",
-            cols2(&"id", &"y", &"INTEGER"),
-            sqlitew_copy_strings(&pk))
-        && sqlitew_create_table(&mut db, &"out",
-            cols2(&"id", &"msg", &"TEXT"),
-            sqlitew_copy_strings(&pk))
-        && sqlitew_create_table(&mut db, &"trig",
-            cols2(&"id", &"z", &"INTEGER"),
-            sqlitew_copy_strings(&pk))
-        && ins(&mut db, &"a", 1, 10)
-        && ins(&mut db, &"a", 2, 20)
-        && ins(&mut db, &"b", 1, 100)
-        && ins(&mut db, &"b", 3, 300)
-        && sqlitew_create_view(&mut db,
-            &"CREATE VIEW v AS SELECT a.id AS id, x, y FROM a JOIN b ON a.id = b.id")
-        && sqlitew_create_virtual_table(&mut db,
-            &"places", &"rtree",
-            &"id, x0, x1, y0, y1, +label");
+    let setup_ok = sqlitew_create_table(
+        &mut db,
+        &"a",
+        cols2(&"id", &"x", &"INTEGER"),
+        sqlitew_copy_strings(&pk)
+    ) && sqlitew_create_table(
+        &mut db,
+        &"b",
+        cols2(&"id", &"y", &"INTEGER"),
+        sqlitew_copy_strings(&pk)
+    ) && sqlitew_create_table(
+        &mut db,
+        &"out",
+        cols2(&"id", &"msg", &"TEXT"),
+        sqlitew_copy_strings(&pk)
+    ) && sqlitew_create_table(
+        &mut db,
+        &"trig",
+        cols2(&"id", &"z", &"INTEGER"),
+        sqlitew_copy_strings(&pk)
+    ) && ins(
+        &mut db,
+        &"a",
+        1,
+        10
+    ) && ins(
+        &mut db,
+        &"a",
+        2,
+        20
+    ) && ins(
+        &mut db,
+        &"b",
+        1,
+        100
+    ) && ins(
+        &mut db,
+        &"b",
+        3,
+        300
+    ) && sqlitew_create_view(
+        &mut db,
+        &"CREATE VIEW v AS SELECT a.id AS id, x, y FROM a JOIN b ON a.id = b.id"
+    ) && sqlitew_create_virtual_table(&mut db, &"places", &"rtree", &"id, x0, x1, y0, y1, +label");
     if !setup_ok {
         println("setup failed: " + db.error);
         return 1;
     }
     var places: List<List<SqliteValue>> = [];
-    places.push([sqlitew_int(1), sqlitew_real(31.0),
-        sqlitew_real(31.5), sqlitew_real(30.0),
-        sqlitew_real(30.5), sqlitew_text(&"cairo")]);
-    let inserted = sqlitew_insert_many(
-        &mut db, &"places", places);
+    places.push([
+        sqlitew_int(1),
+        sqlitew_real(31.0),
+        sqlitew_real(31.5),
+        sqlitew_real(30.0),
+        sqlitew_real(30.5),
+        sqlitew_text(&"cairo")
+    ]);
+    let inserted = sqlitew_insert_many(&mut db, &"places", places);
     let trig = "CREATE TRIGGER go AFTER INSERT ON trig BEGIN "
         + "INSERT INTO out VALUES (1, (SELECT group_concat(id || ':' || x || ':' || y) FROM v)); "
         + "INSERT INTO out VALUES (2, (SELECT label FROM places WHERE id = 1)); "
-        + "INSERT INTO out VALUES (3, (WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 5) SELECT sum(n) FROM t)); "
+       
+           
+               
+                   
+                       
+                           
+                               
+                                   
+                                        + "INSERT INTO out VALUES (3, (WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 5) SELECT sum(n) FROM t)); "
         + "INSERT INTO out VALUES (4, (SELECT group_concat(id) FROM a NATURAL JOIN b)); "
         + "INSERT INTO out VALUES (5, (SELECT group_concat(id) FROM a LEFT JOIN b USING (id))); "
         + "END";
-    if !inserted.ok
-            || !sqlitew_create_trigger(&mut db, &trig)
-            || !ins(&mut db, &"trig", 1, 0) {
+    if !inserted.ok || !sqlitew_create_trigger(&mut db, &trig) || !ins(&mut db, &"trig", 1, 0) {
         println("trigger failed: " + db.error);
         return 1;
     }

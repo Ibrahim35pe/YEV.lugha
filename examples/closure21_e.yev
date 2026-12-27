@@ -5,20 +5,25 @@
 // into a project's src/ and run
 // `yevc test <project> --exact --filter test_base64_roundtrip`.
 import "../std/encoding.yev";
+
 import "../std/hash.yev";
 
 fn test_base64_roundtrip() -> Bool {
     let payload = "yev stage9";
     match base64_decode(&base64_encode(&payload)) {
-        Some(back) => { return &back == &payload; },
-        None => { return false; }
+        Some(back) => {
+            return &back == &payload;
+        },
+        None => {
+            return false;
+        },
     };
 }
 
 fn test_hash_stable() -> Bool {
     let payload = "yev stage9";
-    return &sha512_256_hex(&payload) == &sha512_256_hex(&payload)
-        && sha512_256_hex(&payload).len() == 64;
+    return &sha512_256_hex(&payload) == &sha512_256_hex(&payload) && sha512_256_hex(&payload).len()
+        == 64;
 }
 
 fn main() -> Int {

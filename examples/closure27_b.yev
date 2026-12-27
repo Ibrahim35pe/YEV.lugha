@@ -5,17 +5,16 @@
 // isolation plan, and a loop invariant the prover
 // checks with `yevc check --prove-contracts`.
 import "../std/media.yev";
+
 import "../std/plugin.yev";
 
 fn count_to(n: Int) -> Int
     requires n >= 0
-    ensures result == n
-{
+    ensures result == n {
     var i = 0;
     while i < n
         invariant i >= 0 && i <= n
-        variant n - i
-    {
+        variant n - i {
         i = i + 1;
     }
     return i;
@@ -74,12 +73,13 @@ fn report(label: &String, data: &String, expect: &List<Int>) -> Unit {
                 }
                 i = i + 1;
             }
-            println(label + " bytes " + to_string(data.len())
-                + " planes " + to_string(img.plane_samples.len())
-                + " mismatches " + to_string(bad)
-                + " maxdiff " + to_string(max_diff));
+            println(label + " bytes " + to_string(data.len()) + " planes "
+                + to_string(img.plane_samples.len()) + " mismatches " + to_string(bad) + " maxdiff "
+                + to_string(max_diff));
         },
-        Err(e) => { println(label + " error " + e); },
+        Err(e) => {
+            println(label + " error " + e);
+        },
     };
 }
 
@@ -98,41 +98,70 @@ fn main() -> Int {
     var bounds_l: List<Int> = [0, 2, 1];
     var bounds_u: List<Int> = [1, 5, 3];
     let sof11 = media_jpeg_encode_lossless_arith_sampled(
-        32, 24, 3, 8, &hs, &vs, &predictors, &points,
-        &bounds_l, &bounds_u, 0, false, &sampled);
+        32,
+        24,
+        3,
+        8,
+        &hs,
+        &vs,
+        &predictors,
+        &points,
+        &bounds_l,
+        &bounds_u,
+        0,
+        false,
+        &sampled
+    );
     report(&"sof11-sampled", &sof11, &sampled);
     // Progressive arithmetic sampled, custom script, DAC.
-    var script: List<Int> = [0 - 1, 0, 0, 0, 0,
-        0, 1, 63, 0, 0, 1, 1, 63, 0, 0, 2, 1, 63, 0, 0];
+    var script: List<Int> = [0 - 1, 0, 0, 0, 0, 0, 1, 63, 0, 0, 1, 1, 63, 0, 0, 2, 1, 63, 0, 0];
     var dc_l: List<Int> = [1, 0, 2];
     var dc_u: List<Int> = [3, 1, 4];
     var ac_k: List<Int> = [3, 5, 9];
     let prog = media_jpeg_encode_progressive_arithmetic_sampled(
-        32, 24, 3, 8, &hs, &vs, 90, &sampled, &script, 2,
-        &dc_l, &dc_u, &ac_k);
+        32,
+        24,
+        3,
+        8,
+        &hs,
+        &vs,
+        90,
+        &sampled,
+        &script,
+        2,
+        &dc_l,
+        &dc_u,
+        &ac_k
+    );
     report(&"prog-arith-sampled", &prog, &sampled);
     // Hierarchical lossless, three levels, exact.
     let gray = plane(37, 29, 30);
-    let hier = media_jpeg_encode_hierarchical_lossless_levels(
-        37, 29, 1, 8, true, 3, &gray);
+    let hier = media_jpeg_encode_hierarchical_lossless_levels(37, 29, 1, 8, true, 3, &gray);
     report(&"hier-lossless-3level", &hier, &gray);
     // Hierarchical progressive differential (SOF14).
     let hier_dct = media_jpeg_encode_hierarchical_dct_sampled(
-        32, 24, 3, 8, true, 90, &hs, &vs, &sampled);
+        32,
+        24,
+        3,
+        8,
+        true,
+        90,
+        &hs,
+        &vs,
+        &sampled
+    );
     report(&"hier-prog-diff", &hier_dct, &sampled);
     // Plugin isolation plan (host side).
     var allowed: List<String> = ["log"];
     var reg = plugin_registry_new_sandboxed(&allowed, 10);
     let source = "// @plugin name=greeter version=1.0.0\n"
-        + "// @capability greet\n// @permission log\n"
-        + "// @entry greet_main\n"
+        + "// @capability greet\n// @permission log\n" + "// @entry greet_main\n"
         + "fn greet_main(argument: String) -> String {\n"
         + "    return \"hello \" + argument;\n}\n";
     let loaded = plugin_load_sandboxed(&mut reg, &source);
     println("plugin loaded " + to_string(loaded.ok) + " " + loaded.error);
     var granted: List<String> = ["log"];
     let plan = plugin_isolation_plan(&reg, &"greet", &granted);
-    println("isolation plan ok " + to_string(plan.ok)
-        + " entry " + plan.entry);
+    println("isolation plan ok " + to_string(plan.ok) + " entry " + plan.entry);
     return 0;
 }

@@ -19,8 +19,7 @@ fn main() -> Int {
         y = y + 1;
     }
     // SOF11: lossless arithmetic, predictor 4.
-    let sof11 = media_jpeg_encode_lossless_arith_planes(
-        17, 13, 1, 8, 4, 0, 0, &samples);
+    let sof11 = media_jpeg_encode_lossless_arith_planes(17, 13, 1, 8, 4, 0, 0, &samples);
     match media_jpeg_decode_result(&sof11) {
         Ok(img) => {
             var bad = 0;
@@ -31,15 +30,15 @@ fn main() -> Int {
                 }
                 i = i + 1;
             }
-            println("sof11 bytes " + to_string(sof11.len())
-                + " mismatches " + to_string(bad));
+            println("sof11 bytes " + to_string(sof11.len()) + " mismatches " + to_string(bad));
         },
-        Err(e) => { println("sof11 error " + e); },
+        Err(e) => {
+            println("sof11 error " + e);
+        },
     };
     // Hierarchical: DHP + half-resolution frame + EXP +
     // differential frame, exact reconstruction.
-    let hier = media_jpeg_encode_hierarchical_lossless_planes(
-        17, 13, 1, 8, true, &samples);
+    let hier = media_jpeg_encode_hierarchical_lossless_planes(17, 13, 1, 8, true, &samples);
     match media_jpeg_decode_result(&hier) {
         Ok(img) => {
             var bad = 0;
@@ -50,14 +49,15 @@ fn main() -> Int {
                 }
                 i = i + 1;
             }
-            println("hierarchical bytes " + to_string(hier.len())
-                + " mismatches " + to_string(bad));
+            println("hierarchical bytes " + to_string(hier.len()) + " mismatches "
+                + to_string(bad));
         },
-        Err(e) => { println("hierarchical error " + e); },
+        Err(e) => {
+            println("hierarchical error " + e);
+        },
     };
     // Progressive arithmetic (SOF10) encode + decode.
-    let prog = media_jpeg_encode_progressive_arithmetic_planes(
-        17, 13, 1, 8, 90, &samples);
+    let prog = media_jpeg_encode_progressive_arithmetic_planes(17, 13, 1, 8, 90, &samples);
     match media_jpeg_decode_result(&prog) {
         Ok(img) => {
             var max_diff = 0;
@@ -72,10 +72,11 @@ fn main() -> Int {
                 }
                 i = i + 1;
             }
-            println("sof10 bytes " + to_string(prog.len())
-                + " maxdiff " + to_string(max_diff));
+            println("sof10 bytes " + to_string(prog.len()) + " maxdiff " + to_string(max_diff));
         },
-        Err(e) => { println("sof10 error " + e); },
+        Err(e) => {
+            println("sof10 error " + e);
+        },
     };
     return 0;
 }

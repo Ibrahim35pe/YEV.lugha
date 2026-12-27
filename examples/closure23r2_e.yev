@@ -3,21 +3,24 @@
 // hashes with BLAKE2 personalization, TupleHash and
 // SipHash, used the way an app developer would.
 import "../std/decimal.yev";
+
 import "../std/hash.yev";
 
 fn dx(s: &String) -> DecimalX {
     return match decimalx_parse_extended(s) {
         Some(v) => v,
-        None => decimalx_nan(false)
+        None => decimalx_nan(false),
     };
 }
+
 fn show(label: &String, value: &String) -> Unit {
     println(label + "=" + value);
 }
+
 fn opt_text(value: Option<String>) -> String {
     return match value {
         Some(v) => v,
-        None => "none"
+        None => "none",
     };
 }
 
@@ -25,37 +28,40 @@ fn main() -> Int {
     // A five-digit money context: amounts round into it,
     // overflow is Infinity, and next_plus steps one unit
     // in the last place.
-    let money = match decimal_context_new(5, 0, 0 - 9, 9,
-            false) {
+    let money = match decimal_context_new(5, 0, 0 - 9, 9, false) {
         Some(c) => c,
-        None => decimal_context_default()
+        None => decimal_context_default(),
     };
     match decimalx_ctx_create_decimal(&money, &"1234.567") {
         Some(amount) => {
-            show(&"amount",
-                &decimalx_to_string_python(&amount));
+            show(&"amount", &decimalx_to_string_python(&amount));
             match decimalx_ctx_next_plus(&money, &amount) {
                 Some(next) => {
-                    show(&"next-amount",
-                        &decimalx_to_string_python(&next));
+                    show(&"next-amount", &decimalx_to_string_python(&next));
                 },
-                None => { return 1; }
+                None => {
+                    return 1;
+                },
             };
-            show(&"amount-class",
-                &decimalx_ctx_number_class(&money, &amount));
+            show(&"amount-class", &decimalx_ctx_number_class(&money, &amount));
         },
-        None => { return 1; }
+        None => {
+            return 1;
+        },
     };
-    show(&"remainder-near", &decimalx_to_string_python(
-        &decimalx_remainder_near(&dx(&"7"), &dx(&"2"))));
-    show(&"max-mag", &decimalx_to_string_python(
-        &decimalx_max_mag(&dx(&"-2.00"), &dx(&"2.0"))));
+    show(
+        &"remainder-near",
+        &decimalx_to_string_python(&decimalx_remainder_near(&dx(&"7"), &dx(&"2")))
+    );
+    show(&"max-mag", &decimalx_to_string_python(&decimalx_max_mag(&dx(&"-2.00"), &dx(&"2.0"))));
 
     // Stream a file's bytes through SHA3-256 in chunks,
     // finalising midway without consuming the stream.
     var stream = match hash_stream_new(&"sha3-256", false) {
         Some(s) => s,
-        None => { return 1; }
+        None => {
+            return 1;
+        },
     };
     let ok1 = hash_stream_update(&mut stream, &"hello ");
     show(&"sha3-midway", &hash_stream_final_hex(&stream));
@@ -65,18 +71,23 @@ fn main() -> Int {
     // BLAKE2b with salt and personalization, a TupleHash
     // over fields that must not blur together, and a
     // SipHash table hash.
-    show(&"blake2b-person", &opt_text(
-        blake2b_hex_salt_person(&"hello world", &"", 32,
-            &"salt1234salt1234", &"my-app-v1\0\0\0\0\0\0\0")));
-    show(&"tuplehash", &opt_text(tuplehash128_hex(
-        &["hello", "world"], 32, &"my-app")));
+    show(
+        &"blake2b-person",
+        &opt_text(blake2b_hex_salt_person(
+            &"hello world",
+            &"",
+            32,
+            &"salt1234salt1234",
+            &"my-app-v1\0\0\0\0\0\0\0"
+        ))
+    );
+    show(&"tuplehash", &opt_text(tuplehash128_hex(&["hello", "world"], 32, &"my-app")));
     var key: List<Int> = [];
     var i = 0;
     while i < 16 {
         key.push(i);
         i = i + 1;
     }
-    show(&"siphash", &opt_text(siphash24_hex(
-        &hash_bytes_to_string(&key), &"hello world")));
+    show(&"siphash", &opt_text(siphash24_hex(&hash_bytes_to_string(&key), &"hello world")));
     return 0;
 }

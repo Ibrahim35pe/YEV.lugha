@@ -5,6 +5,7 @@
 // directory (the check script runs it beside a real
 // sqlite3 WAL fixture); absent that, classification=absent.
 import "../std/sqlite_write.yev";
+
 import "../std/server.yev";
 
 fn main() -> Int {
@@ -17,10 +18,8 @@ fn main() -> Int {
     println("mx_frame=" + to_string(info.mx_frame));
     println("n_page=" + to_string(info.n_page));
     println("page_size=" + to_string(info.page_size));
-    println("wal_valid_frames="
-        + to_string(info.wal_valid_frames));
-    println("wal_salt_match="
-        + to_string(info.wal_salt_match));
+    println("wal_valid_frames=" + to_string(info.wal_valid_frames));
+    println("wal_salt_match=" + to_string(info.wal_salt_match));
     var marks = "";
     var i = 0;
     while i < info.read_marks.len() {
@@ -47,14 +46,10 @@ fn main() -> Int {
         param_names: [],
         param_values: []
     };
-    println("basic_ok=" + to_string(
-        server_basic_auth_check(&req, &"alice", &"s3cret")));
-    println("basic_bad_pass=" + to_string(
-        server_basic_auth_check(&req, &"alice", &"s3creu")));
-    println("basic_bad_user=" + to_string(
-        server_basic_auth_check(&req, &"alicf", &"s3cret")));
-    println("basic_empty_expected=" + to_string(
-        server_basic_auth_check(&req, &"alice", &"")));
+    println("basic_ok=" + to_string(server_basic_auth_check(&req, &"alice", &"s3cret")));
+    println("basic_bad_pass=" + to_string(server_basic_auth_check(&req, &"alice", &"s3creu")));
+    println("basic_bad_user=" + to_string(server_basic_auth_check(&req, &"alicf", &"s3cret")));
+    println("basic_empty_expected=" + to_string(server_basic_auth_check(&req, &"alice", &"")));
     let bearer = ServerRequest {
         method: "GET",
         path: "/",
@@ -64,11 +59,8 @@ fn main() -> Int {
         param_names: [],
         param_values: []
     };
-    println("bearer_ok=" + to_string(
-        server_bearer_token_check(&bearer, &"tok-123")));
-    println("bearer_bad=" + to_string(
-        server_bearer_token_check(&bearer, &"tok-124")));
-    println("bearer_empty_expected=" + to_string(
-        server_bearer_token_check(&bearer, &"")));
+    println("bearer_ok=" + to_string(server_bearer_token_check(&bearer, &"tok-123")));
+    println("bearer_bad=" + to_string(server_bearer_token_check(&bearer, &"tok-124")));
+    println("bearer_empty_expected=" + to_string(server_bearer_token_check(&bearer, &"")));
     return 0;
 }

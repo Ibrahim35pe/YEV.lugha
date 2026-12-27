@@ -5,24 +5,20 @@
 // gallery, no playback is claimed. The test_* functions
 // beside main are discoverable by `yevc test`.
 import "../std/biometric.yev";
+
 import "../std/photo.yev";
+
 import "../std/media_session.yev";
 
 fn main() -> Int {
     // Biometric prompt config: negative text required
     // without credential fallback, forbidden with it.
-    println(bio_prompt_config_error(&"Unlock", &"", &"",
-                                    &"Cancel", false));
-    println(bio_prompt_config_error(&"Unlock", &"", &"",
-                                    &"", false));
-    println(bio_prompt_config_error(&"Unlock", &"", &"",
-                                    &"Cancel", true));
-    println(bio_prompt_config_error(&"Unlock", &"", &"",
-                                    &"", true));
-    println(bio_prompt_config_error(&"  ", &"", &"",
-                                    &"Cancel", false));
-    println(bio_prompt_config_error_name(
-        BIO_PROMPT_CONFIG_NEGATIVE_FORBIDDEN));
+    println(bio_prompt_config_error(&"Unlock", &"", &"", &"Cancel", false));
+    println(bio_prompt_config_error(&"Unlock", &"", &"", &"", false));
+    println(bio_prompt_config_error(&"Unlock", &"", &"", &"Cancel", true));
+    println(bio_prompt_config_error(&"Unlock", &"", &"", &"", true));
+    println(bio_prompt_config_error(&"  ", &"", &"", &"Cancel", false));
+    println(bio_prompt_config_error_name(BIO_PROMPT_CONFIG_NEGATIVE_FORBIDDEN));
 
     // Photo selection: remaining slots drive the next
     // picker round's max_pick.
@@ -30,17 +26,14 @@ fn main() -> Int {
     sel.ids.push("a");
     println(photo_selection_remaining(&sel));
     println(photo_picker_max_pick(&sel));
-    println(photo_picker_should_open(&sel,
-                                     PHOTO_ACCESS_LIMITED));
+    println(photo_picker_should_open(&sel, PHOTO_ACCESS_LIMITED));
     sel.ids.push("b");
     sel.ids.push("c");
     println(photo_selection_remaining(&sel));
-    println(photo_picker_should_open(&sel,
-                                     PHOTO_ACCESS_FULL));
+    println(photo_picker_should_open(&sel, PHOTO_ACCESS_FULL));
     var unbounded = photo_selection_new(0);
     println(photo_selection_remaining(&unbounded));
-    println(photo_picker_should_open(&unbounded,
-                                     PHOTO_ACCESS_NONE));
+    println(photo_picker_should_open(&unbounded, PHOTO_ACCESS_NONE));
 
     // Media session: where +/-10s lands, without moving.
     var s = msess_new();
@@ -58,22 +51,28 @@ fn main() -> Int {
 }
 
 fn test_prompt_config() -> Bool {
-    return bio_prompt_config_valid(&"Pay", &"Confirm", &"",
-                                   &"Cancel", false)
-        && !bio_prompt_config_valid(&"Pay", &"", &"",
-                                    &"Cancel", true);
+    return bio_prompt_config_valid(
+        &"Pay",
+        &"Confirm",
+        &"",
+        &"Cancel",
+        false
+    ) && !bio_prompt_config_valid(&"Pay", &"", &"", &"Cancel", true);
 }
+
 fn test_selection_remaining() -> Bool {
     var sel = photo_selection_new(2);
     sel.ids.push("x");
-    return photo_selection_remaining(&sel) == 1
-        && photo_picker_should_open(&sel, PHOTO_ACCESS_FULL);
+    return photo_selection_remaining(&sel) == 1 && photo_picker_should_open(
+        &sel,
+        PHOTO_ACCESS_FULL
+    );
 }
+
 fn test_seek_preview() -> Bool {
     var s = msess_new();
     msess_add_item(&mut s, 1, &"One", &"A", 60000);
     msess_prepare(&mut s);
     msess_seek(&mut s, 50000);
-    return msess_seek_target_ms(&s, 10000) == 60000
-        && s.position_ms == 50000;
+    return msess_seek_target_ms(&s, 10000) == 60000 && s.position_ms == 50000;
 }

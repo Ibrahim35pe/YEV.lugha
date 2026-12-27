@@ -64,10 +64,19 @@ refuses a missing staple, a presented staple is always
 verified, and must-staple certificates are enforced;
 the server staples ocsp_response_hex (stage-3 name) or
 ocsp_staple_hex (stage-6 name), the same DER hex value.
+Closure batch 12: AIA caIssuers fetching over https
+(verified against the caller's roots; the nested
+handshake never fetches AIA itself, so no recursion and
+no skip-verify) beside plain http, and live OCSP
+fetching (tls_ocsp_fetch: SHA-256 request built by
+std/x509.yev, POSTed to the responder URI, response
+validated like a staple).
 No 0-RTT (early data is never sent or accepted), no
 post-handshake auth.
-tcp_connect reaches "localhost" or a dotted IPv4 literal
-only; the TLS server name is separate (SNI + hostname).
+tcp_connect resolves hostnames (own resolver on x86-64,
+getaddrinfo on AArch64) and dials IPv4/IPv6; the TLS
+server name is separate (SNI + hostname). Live TLS proof
+so far is loopback-only (see docs/TLS.md).
 The connection handle is TlsClient on both sides.
 
 Verified in tests/tls/ against openssl s_server/s_client
@@ -76,9 +85,13 @@ suites, mTLS and resumption cases (scripts/check_tls.py,
 check_tls_server.py, check_tls12.py). See docs/TLS.md
 for completion criteria, classification and limits.
 
+## Status
+
+**(3) not yet complete in the documents' full sense** — component `tls`; audit basis: not in (1)/(2) audit lists; named remainders remain (closure33-audit counter). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/tls.yev";
@@ -135,6 +148,7 @@ hash_len=32
 - `struct TlsPlainHandshake`
 - `struct Tls12Reader`
 - `struct TlsClientHandshake`
+- `struct TlsHttpFetch`
 - `struct TlsClientHello`
 - `struct TlsServerCredentials`
 - `struct TlsSessionCacheEntry`
@@ -148,7 +162,7 @@ hash_len=32
 
 ## Functions
 
-169 top-level functions. Methods on the types above are documented by their declarations in `std/tls.yev` and by `yevc doc std/tls.yev`.
+184 top-level functions. Methods on the types above are documented by their declarations in `std/tls.yev` and by `yevc doc std/tls.yev`.
 
 ```text
 fn tls_client_config(ca_pem: &String, alpn: &String) -> TlsClientConfig
@@ -195,6 +209,8 @@ fn tls_ecdhe_shared(key: &TlsEcdheKey, peer_public: &List<Int>) -> Option<List<I
 fn tls_scheme_hash_id(scheme: Int) -> Int
 fn tls_pick_sig_scheme(key_kind: Int, offered: &List<Int>, pss_only: Bool) -> Int
 fn tls_pick_sig_scheme12(key_kind: Int, offered: &List<Int>) -> Int
+fn tls_der_sequence(body: &List<Int>) -> List<Int>
+fn tls_ecdsa_der(sig: &EcdsaSignature) -> List<Int>
 fn tls_sign_digitally(key: &X509PrivateKey, message: &List<Int>, wanted_scheme: Int) -> Option<List<Int>>
 fn tls_verify_digitally(body: &List<Int>, leaf: &X509Certificate, message: &List<Int>) -> String
 fn tls_push_u32(out: &mut List<Int>, value: Int) -> Unit
@@ -247,7 +263,18 @@ fn tls12_read_message(reader: &mut Tls12Reader) -> List<Int>
 fn tls_send_plain_record(transport: &mut TlsTransport, record_type: Int, payload: &List<Int>, minor: Int) -> Bool
 fn tls_empty_credentials() -> TlsServerCredentials
 fn tls_chain_issuer(chain: &List<X509Certificate>, roots: &List<X509Certificate>, index: Int) -> X509Certificate
+fn tls_http_fetch_clone(result: &TlsHttpFetch) -> TlsHttpFetch
+fn tls_http_fetch_bad(reason: &String) -> TlsHttpFetch
+fn tls_parse_fetch_uri(uri: &String) -> (String, String, Int, String)
+fn tls_http_dechunk(body: &String) -> (String, Bool)
+fn tls_http_parse_response(response: &String) -> (TlsHttpFetch, String)
+fn tls_http_response_complete(response: &String) -> Bool
+fn tls_http_fetch(uri: &String, method: &String, body: &String, content_type: &String, accept: &String, ca_pem: &String) -> TlsHttpFetch
+fn tls_roots_to_pem(roots: &List<X509Certificate>) -> String
+fn tls_fetch_aia_certificates_with_roots(uri: &String, ca_pem: &String) -> List<X509Certificate>
 fn tls_fetch_aia_certificates(uri: &String) -> List<X509Certificate>
+fn tls_ocsp_fetch_der(uri: &String, request_der: &List<Int>, ca_pem: &String) -> List<Int>
+fn tls_ocsp_fetch(uri: &String, leaf: &X509Certificate, issuer: &X509Certificate, nonce: &List<Int>, ca_pem: &String, now_epoch: Int) -> X509OcspResult
 fn tls_verify_chain_full(chain: &List<X509Certificate>, roots: &List<X509Certificate>, hostname: &String, now_epoch: Int, purpose: Int, crl_pem: &String, require_crl: Bool, staple: &List<Int>, fetch_aia: Bool, require_ocsp: Bool) -> String
 fn tls_connect(host: &String, port: Int, server_name: &String, ca_pem: &String, alpn: &String) -> Result<TlsClient, String>
 fn tls_connect_config(host: &String, port: Int, server_name: &String, config: &TlsClientConfig) -> Result<TlsClient, String>
@@ -263,6 +290,8 @@ fn tls_version(client: &TlsClient) -> Int
 fn tls_version_name(client: &TlsClient) -> String
 fn tls_resumed(client: &TlsClient) -> Bool
 fn tls_peer_identity(client: &TlsClient) -> String
+fn tls_peer_certificate_hex(client: &TlsClient) -> String
+fn tls_channel_binding_end_point(client: &TlsClient) -> String
 fn tls_export_session(client: &TlsClient) -> String
 fn tls_clone_keys(keys: &TlsKeys) -> TlsKeys
 fn tls_send_keys(client: &TlsClient) -> TlsKeys

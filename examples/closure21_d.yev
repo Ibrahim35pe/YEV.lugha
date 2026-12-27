@@ -3,7 +3,9 @@
 // outside developer would. Decision logic only -- no device,
 // no prompt, no gallery, no playback is claimed.
 import "../std/biometric.yev";
+
 import "../std/photo.yev";
+
 import "../std/media_session.yev";
 
 fn join_ids(ids: &List<String>) -> String {
@@ -18,6 +20,7 @@ fn join_ids(ids: &List<String>) -> String {
     }
     return out;
 }
+
 fn join_ints(ids: &List<Int>) -> String {
     var out = "";
     var i = 0;
@@ -34,63 +37,52 @@ fn join_ints(ids: &List<Int>) -> String {
 fn main() -> Int {
     // --- biometric: next action per device state ---
     var engine = bio_engine_new();
-    println(bio_report_device(&mut engine,
-        BIO_KIND_FINGERPRINT, BIO_STRENGTH_STRONG,
-        true, true, 1, 1));
-    println(bio_next_action(&engine, BIO_STRENGTH_STRONG,
-                            false, 100));
+    println(bio_report_device(
+        &mut engine,
+        BIO_KIND_FINGERPRINT,
+        BIO_STRENGTH_STRONG,
+        true,
+        true,
+        1,
+        1
+    ));
+    println(bio_next_action(&engine, BIO_STRENGTH_STRONG, false, 100));
     println(bio_action_name(BIO_ACTION_ENROLL));
     var weak = bio_engine_new();
-    bio_report_device(&mut weak, BIO_KIND_FACE,
-                      BIO_STRENGTH_WEAK, true, true, 1, 1);
-    println(bio_next_action(&weak, BIO_STRENGTH_STRONG,
-                            true, 100));
-    println(bio_next_action(&weak, BIO_STRENGTH_STRONG,
-                            false, 100));
+    bio_report_device(&mut weak, BIO_KIND_FACE, BIO_STRENGTH_WEAK, true, true, 1, 1);
+    println(bio_next_action(&weak, BIO_STRENGTH_STRONG, true, 100));
+    println(bio_next_action(&weak, BIO_STRENGTH_STRONG, false, 100));
     println(bio_confirmation_recommended(BIO_KIND_FACE));
     println(bio_confirmation_recommended(BIO_KIND_FINGERPRINT));
     var none_enrolled = bio_engine_new();
-    bio_report_device(&mut none_enrolled, BIO_KIND_FACE,
-                      BIO_STRENGTH_STRONG, true, true, 0, 1);
-    println(bio_next_action(&none_enrolled,
-                            BIO_STRENGTH_STRONG, true, 100));
+    bio_report_device(&mut none_enrolled, BIO_KIND_FACE, BIO_STRENGTH_STRONG, true, true, 0, 1);
+    println(bio_next_action(&none_enrolled, BIO_STRENGTH_STRONG, true, 100));
     var busy = bio_engine_new();
-    bio_report_device(&mut busy, BIO_KIND_IRIS,
-                      BIO_STRENGTH_STRONG, true, false, 1, 1);
-    println(bio_next_action(&busy, BIO_STRENGTH_STRONG,
-                            false, 100));
+    bio_report_device(&mut busy, BIO_KIND_IRIS, BIO_STRENGTH_STRONG, true, false, 1, 1);
+    println(bio_next_action(&busy, BIO_STRENGTH_STRONG, false, 100));
     // Policy authenticator masks: strong+fallback presents,
     // weak+fallback is refused, unknown operation refused.
     var store = bio_policy_store_new();
-    bio_policy_set(&mut store, &"pay", BIO_STRENGTH_STRONG,
-                   60, true);
-    bio_policy_set(&mut store, &"open", BIO_STRENGTH_WEAK,
-                   60, true);
-    bio_policy_set(&mut store, &"view", BIO_STRENGTH_WEAK,
-                   60, false);
+    bio_policy_set(&mut store, &"pay", BIO_STRENGTH_STRONG, 60, true);
+    bio_policy_set(&mut store, &"open", BIO_STRENGTH_WEAK, 60, true);
+    bio_policy_set(&mut store, &"view", BIO_STRENGTH_WEAK, 60, false);
     println(bio_policy_authenticator_mask(&store, &"pay"));
     println(bio_policy_authenticator_mask(&store, &"open"));
     println(bio_policy_authenticator_mask(&store, &"view"));
     println(bio_policy_authenticator_mask(&store, &"missing"));
     // Prompt deadline / expiry boundary and cooldown.
-    println(bio_begin_prompt(&mut engine, &"pay",
-                             BIO_STRENGTH_STRONG, 1000));
+    println(bio_begin_prompt(&mut engine, &"pay", BIO_STRENGTH_STRONG, 1000));
     println(bio_prompt_deadline(&engine));
     println(bio_prompt_expired(&engine, 1120));
     println(bio_prompt_expired(&engine, 1121));
-    println(bio_prompt_result(&mut engine,
-                              BIO_OUTCOME_NOT_RECOGNIZED, 1010));
+    println(bio_prompt_result(&mut engine, BIO_OUTCOME_NOT_RECOGNIZED, 1010));
     println(bio_cooldown_remaining_ms(&engine, 1010));
     var locked = bio_engine_new();
-    bio_report_device(&mut locked, BIO_KIND_FINGERPRINT,
-                      BIO_STRENGTH_STRONG, true, true, 1, 1);
-    bio_begin_prompt(&mut locked, &"pay",
-                     BIO_STRENGTH_STRONG, 2000);
+    bio_report_device(&mut locked, BIO_KIND_FINGERPRINT, BIO_STRENGTH_STRONG, true, true, 1, 1);
+    bio_begin_prompt(&mut locked, &"pay", BIO_STRENGTH_STRONG, 2000);
     bio_prompt_result(&mut locked, BIO_OUTCOME_LOCKOUT, 2005);
-    println(bio_next_action(&locked, BIO_STRENGTH_STRONG,
-                            false, 2010));
-    println(bio_next_action(&locked, BIO_STRENGTH_STRONG,
-                            true, 2010));
+    println(bio_next_action(&locked, BIO_STRENGTH_STRONG, false, 2010));
+    println(bio_next_action(&locked, BIO_STRENGTH_STRONG, true, 2010));
     println(bio_cooldown_remaining_ms(&locked, 2010));
 
     // --- photo: access action, retain/prune, evict, export ---
@@ -102,14 +94,10 @@ fn main() -> Int {
     println(photo_access_action(9, true, false));
     println(photo_access_action_name(PHOTO_ACTION_OPEN_SETTINGS));
     var lib = photo_library_new(PHOTO_ACCESS_LIMITED);
-    photo_add(&mut lib, photo_meta_new(&"a", 100, 100,
-        PHOTO_FORMAT_JPEG, 1, 300, 10, &"ha", []));
-    photo_add(&mut lib, photo_meta_new(&"b", 100, 100,
-        PHOTO_FORMAT_PNG, 1, 200, 30, &"hb", []));
-    photo_add(&mut lib, photo_meta_new(&"c", 100, 100,
-        PHOTO_FORMAT_HEIC, 1, 400, 20, &"hc", []));
-    photo_add(&mut lib, photo_meta_new(&"d", 100, 100,
-        PHOTO_FORMAT_JPEG, 1, 100, 40, &"hd", []));
+    photo_add(&mut lib, photo_meta_new(&"a", 100, 100, PHOTO_FORMAT_JPEG, 1, 300, 10, &"ha", []));
+    photo_add(&mut lib, photo_meta_new(&"b", 100, 100, PHOTO_FORMAT_PNG, 1, 200, 30, &"hb", []));
+    photo_add(&mut lib, photo_meta_new(&"c", 100, 100, PHOTO_FORMAT_HEIC, 1, 400, 20, &"hc", []));
+    photo_add(&mut lib, photo_meta_new(&"d", 100, 100, PHOTO_FORMAT_JPEG, 1, 100, 40, &"hd", []));
     var sel = photo_selection_new(0);
     photo_select(&mut sel, &lib, &"a");
     photo_select(&mut sel, &lib, &"b");
@@ -124,29 +112,19 @@ fn main() -> Int {
     println(photo_count(&lib));
     // Evict oldest first down to a quota (plan only).
     var lib2 = photo_library_new(PHOTO_ACCESS_FULL);
-    photo_add(&mut lib2, photo_meta_new(&"a", 100, 100,
-        PHOTO_FORMAT_JPEG, 1, 300, 10, &"ha", []));
-    photo_add(&mut lib2, photo_meta_new(&"b", 100, 100,
-        PHOTO_FORMAT_PNG, 1, 200, 30, &"hb", []));
-    photo_add(&mut lib2, photo_meta_new(&"c", 100, 100,
-        PHOTO_FORMAT_HEIC, 1, 400, 20, &"hc", []));
-    photo_add(&mut lib2, photo_meta_new(&"d", 100, 100,
-        PHOTO_FORMAT_JPEG, 1, 100, 40, &"hd", []));
+    photo_add(&mut lib2, photo_meta_new(&"a", 100, 100, PHOTO_FORMAT_JPEG, 1, 300, 10, &"ha", []));
+    photo_add(&mut lib2, photo_meta_new(&"b", 100, 100, PHOTO_FORMAT_PNG, 1, 200, 30, &"hb", []));
+    photo_add(&mut lib2, photo_meta_new(&"c", 100, 100, PHOTO_FORMAT_HEIC, 1, 400, 20, &"hc", []));
+    photo_add(&mut lib2, photo_meta_new(&"d", 100, 100, PHOTO_FORMAT_JPEG, 1, 100, 40, &"hd", []));
     println(join_ids(&photo_evict_plan(&lib2, 600)));
     println(join_ids(&photo_evict_plan(&lib2, 1000)));
     println(join_ids(&photo_evict_plan(&lib2, 0 - 1)));
-    println(photo_export_decision(PHOTO_FORMAT_JPEG,
-                                  PHOTO_FORMAT_JPEG, false));
-    println(photo_export_decision(PHOTO_FORMAT_RAW,
-                                  PHOTO_FORMAT_PNG, false));
-    println(photo_export_decision(PHOTO_FORMAT_PNG,
-                                  PHOTO_FORMAT_JPEG, false));
-    println(photo_export_decision(PHOTO_FORMAT_PNG,
-                                  PHOTO_FORMAT_JPEG, true));
-    println(photo_export_decision(PHOTO_FORMAT_JPEG,
-                                  PHOTO_FORMAT_RAW, true));
-    println(photo_export_decision(PHOTO_FORMAT_HEIC,
-                                  PHOTO_FORMAT_PNG, false));
+    println(photo_export_decision(PHOTO_FORMAT_JPEG, PHOTO_FORMAT_JPEG, false));
+    println(photo_export_decision(PHOTO_FORMAT_RAW, PHOTO_FORMAT_PNG, false));
+    println(photo_export_decision(PHOTO_FORMAT_PNG, PHOTO_FORMAT_JPEG, false));
+    println(photo_export_decision(PHOTO_FORMAT_PNG, PHOTO_FORMAT_JPEG, true));
+    println(photo_export_decision(PHOTO_FORMAT_JPEG, PHOTO_FORMAT_RAW, true));
+    println(photo_export_decision(PHOTO_FORMAT_HEIC, PHOTO_FORMAT_PNG, false));
     println(photo_export_decision(99, PHOTO_FORMAT_PNG, true));
 
     // --- media session: actions, upcoming, audible, progress ---

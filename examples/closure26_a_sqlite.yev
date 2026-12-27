@@ -22,8 +22,7 @@ fn main() -> Int {
     if &mode == &"reader_hold" {
         // No writer open: it could checkpoint the WAL
         // before the reader mark is published.
-        var reader = sqlitew_wal_reader_register_path(
-            &path, 5000);
+        var reader = sqlitew_wal_reader_register_path(&path, 5000);
         println("reader_ok=" + to_string(reader.ok));
         println("reader_error=" + reader.error);
         println("reader_slot=" + to_string(reader.slot));
@@ -45,18 +44,18 @@ fn main() -> Int {
     println("open_ok=true");
     if &mode == &"insert" {
         let busy_ms = parse_ms(&arg(4));
-        println("busy_set=" + to_string(
-            sqlitew_set_busy_timeout(&mut db, busy_ms)));
-        println("busy_ms=" + to_string(
-            sqlitew_busy_timeout(&db)));
+        println("busy_set=" + to_string(sqlitew_set_busy_timeout(&mut db, busy_ms)));
+        println("busy_ms=" + to_string(sqlitew_busy_timeout(&db)));
         let started = time_ms();
-        let inserted = sqlitew_insert_cols(&mut db, &"t",
-            ["v"], [sqlitew_text(&arg(3))]);
+        let inserted = sqlitew_insert_cols(&mut db, &"t", ["v"], [sqlitew_text(&arg(3))]);
         println("insert_ok=" + to_string(inserted.ok));
         println("error=" + inserted.error);
-        println("elapsed_ms=" + to_string(
-            time_ms() - started));
-        return if inserted.ok { 0 } else { 1 };
+        println("elapsed_ms=" + to_string(time_ms() - started));
+        return if inserted.ok {
+            0
+        } else {
+            1
+        };
     }
     println("error=unknown mode");
     return 1;

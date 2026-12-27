@@ -16,13 +16,23 @@ Model: a UiApp owns a flat list of widgets; add order is z-order
 stable id (never reused). Panels can auto-layout their direct
 children (vbox/hbox with padding and gap) via ui_relayout, and
 free-standing layout helpers position explicit id lists.
+Text: every widget label renders through the gfx text engine
+(gfx_draw_text_unicode: Arabic shaping, bidi ordering,
+anti-aliased rasterization). The byte-wise ASCII draw_text is
+never used for widget text -- it turned Arabic labels into
+'?' glyphs (closure34-d audit).
+
 Events queue up in the app; the program polls them with
 ui_poll_event (the SDL-style model -- closures cannot be stored
 in lists and called in current YEV, so callbacks are not used).
 
+## Status
+
+**(2) complete except deferred device/platform proof** — component `ui`; audit basis: closure16-d (2) list #15. See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/ui.yev";
@@ -70,7 +80,7 @@ widgets=2
 
 ## Functions
 
-110 top-level functions. Methods on the types above are documented by their declarations in `std/ui.yev` and by `yevc doc std/ui.yev`.
+112 top-level functions. Methods on the types above are documented by their declarations in `std/ui.yev` and by `yevc doc std/ui.yev`.
 
 ```text
 fn ui_app_new(w: Int, h: Int) -> UiApp
@@ -130,6 +140,7 @@ fn ui_key(app: &mut UiApp, key: Int) -> Unit
 fn ui_widget_fg(app: &UiApp, at: Int) -> Int
 fn ui_widget_bg(app: &UiApp, at: Int) -> Int
 fn ui_maybe_disabled(color: Int, enabled: Bool) -> Int
+fn ui_draw_text(canvas: &mut GfxCanvas, x: Int, y: Int, text: &String, color: Int, scale: Int) -> Unit
 fn ui_draw_centered_text(canvas: &mut GfxCanvas, x: Int, y: Int, w: Int, h: Int, text: &String, color: Int, scale: Int) -> Unit
 fn ui_render_widget(app: &UiApp, at: Int, canvas: &mut GfxCanvas) -> Unit
 fn ui_render(app: &UiApp, canvas: &mut GfxCanvas) -> Unit
@@ -147,6 +158,7 @@ fn ui_dropdown_toggle(app: &mut UiApp, id: Int) -> Bool
 fn ui_dropdown_select(app: &mut UiApp, id: Int, index: Int) -> Int
 fn ui_dropdown_selected_text(app: &UiApp, id: Int) -> String
 fn ui_wrap_text(text: &String, max_chars: Int) -> List<String>
+fn ui_cps_to_string(cps: &List<Int>) -> String
 fn ui_mirror_rtl(app: &mut UiApp) -> Unit
 fn ui_render_extra(app: &UiApp, canvas: &mut GfxCanvas) -> Unit
 fn ui_vlist_rebuild(vl: &mut UiVirtualList) -> Unit

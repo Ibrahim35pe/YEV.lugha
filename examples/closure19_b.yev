@@ -9,15 +9,19 @@
 // (`yevc check --prove-contracts
 // examples/closure19_b.yev`).
 //
-// Build: yevc build examples/closure19_b.yev -o /tmp/c19b
-// Run:   /tmp/c19b /tmp/c19b.db
+// Build: yevc build examples/closure19_b.yev -o ./c19b
+// Run:   ./c19b ./c19b.db
 import "../std/sqlite_write.yev";
+
 import "../std/graphics3d.yev";
 
 class Animal {
     pub name: String,
-    pub fn speak(self: &Self) -> String { return "..."; }
+    pub fn speak(self: &Self) -> String {
+        return "...";
+    }
 }
+
 class Dog extends Animal {
     pub breed: String,
     pub override fn speak(self: &Self) -> String {
@@ -27,16 +31,15 @@ class Dog extends Animal {
 
 fn square_at_least(x: Int) -> Int
     requires x > 1
-    ensures result > x
-{
+    ensures result > x {
     return x * x;
 }
+
 fn remainder_bit(x: Int, y: Int) -> Int
     requires x >= 0
     requires y > 0
     ensures result >= 0
-    ensures result < y
-{
+    ensures result < y {
     return x % y;
 }
 
@@ -44,7 +47,9 @@ fn show(xs: List<String>) -> String {
     var s = "";
     var i = 0;
     while i < xs.len() {
-        if i > 0 { s = s + ","; }
+        if i > 0 {
+            s = s + ",";
+        }
         s = s + xs[i];
         i = i + 1;
     }
@@ -52,33 +57,31 @@ fn show(xs: List<String>) -> String {
 }
 
 fn main() -> Int {
-    println("square_at_least(3) "
-        + to_string(square_at_least(3)));
-    println("remainder_bit(41, 6) "
-        + to_string(remainder_bit(41, 6)));
-    println("reflection Dog fields: "
-        + show(field_names!(Dog)));
+    println("square_at_least(3) " + to_string(square_at_least(3)));
+    println("remainder_bit(41, 6) " + to_string(remainder_bit(41, 6)));
+    println("reflection Dog fields: " + show(field_names!(Dog)));
 
     var db = sqlitew_create(&arg(1), 512);
-    if !db.ok { println(db.error); return 1; }
+    if !db.ok {
+        println(db.error);
+        return 1;
+    }
     var cols: List<SqliteWColumn> = [];
     cols.push(sqlitew_column(&"a", &"INTEGER"));
     cols.push(sqlitew_column(&"b", &"TEXT"));
     var pk: List<String> = [];
     pk.push("a");
-    var ok = sqlitew_create_table(&mut db, &"t", cols,
-        sqlitew_copy_strings(&pk));
+    var ok = sqlitew_create_table(&mut db, &"t", cols, sqlitew_copy_strings(&pk));
     var log_cols: List<SqliteWColumn> = [];
     log_cols.push(sqlitew_column(&"x", &"TEXT"));
     var no_pk: List<String> = [];
-    ok = ok && sqlitew_create_table(&mut db, &"log",
-        log_cols, sqlitew_copy_strings(&no_pk));
-    ok = ok && sqlitew_create_view(&mut db,
-        &"CREATE VIEW v AS SELECT a, b FROM t");
-    ok = ok && sqlitew_create_trigger(&mut db,
+    ok = ok && sqlitew_create_table(&mut db, &"log", log_cols, sqlitew_copy_strings(&no_pk));
+    ok = ok && sqlitew_create_view(&mut db, &"CREATE VIEW v AS SELECT a, b FROM t");
+    ok = ok && sqlitew_create_trigger(
+        &mut db,
         &("CREATE TRIGGER ti INSTEAD OF INSERT ON v "
-            + "BEGIN INSERT INTO t VALUES (new.a, new.b); "
-            + "END"));
+            + "BEGIN INSERT INTO t VALUES (new.a, new.b); " + "END")
+    );
     var row: List<SqliteValue> = [];
     row.push(sqlitew_int(1));
     row.push(sqlitew_text(&"x"));
@@ -91,68 +94,71 @@ fn main() -> Int {
     trig_cols.push(sqlitew_column(&"id", &"INTEGER"));
     var pk_id: List<String> = [];
     pk_id.push("id");
-    ok = ok && sqlitew_create_table(&mut db, &"trig",
-        trig_cols, sqlitew_copy_strings(&pk_id));
-    ok = ok && sqlitew_create_trigger(&mut db,
+    ok = ok && sqlitew_create_table(&mut db, &"trig", trig_cols, sqlitew_copy_strings(&pk_id));
+    ok = ok && sqlitew_create_trigger(
+        &mut db,
         &("CREATE TRIGGER go AFTER INSERT ON trig BEGIN "
             + "INSERT OR IGNORE INTO v VALUES (1, 'y'); "
-            + "INSERT OR IGNORE INTO v VALUES (2, 'z'); "
-            + "END"));
+            + "INSERT OR IGNORE INTO v VALUES (2, 'z'); " + "END")
+    );
     var trig_row: List<SqliteValue> = [];
     trig_row.push(sqlitew_int(1));
-    ok = ok && sqlitew_insert(
-        &mut db, &"trig", trig_row).ok;
-    if !ok { println("setup " + db.error); return 1; }
-    println("view rows after or-ignore: "
-        + to_string(sqlitew_count(&mut db, &"t") - 1));
+    ok = ok && sqlitew_insert(&mut db, &"trig", trig_row).ok;
+    if !ok {
+        println("setup " + db.error);
+        return 1;
+    }
+    println("view rows after or-ignore: " + to_string(sqlitew_count(&mut db, &"t") - 1));
 
     // Complex view (join + ordering): UPDATE through it
     // enumerates OLD rows from the snapshot.
     var b_cols: List<SqliteWColumn> = [];
     b_cols.push(sqlitew_column(&"id", &"INTEGER"));
     b_cols.push(sqlitew_column(&"y", &"INTEGER"));
-    ok = sqlitew_create_table(&mut db, &"b", b_cols,
-        sqlitew_copy_strings(&pk_id));
+    ok = sqlitew_create_table(&mut db, &"b", b_cols, sqlitew_copy_strings(&pk_id));
     var a_cols: List<SqliteWColumn> = [];
     a_cols.push(sqlitew_column(&"id", &"INTEGER"));
     a_cols.push(sqlitew_column(&"x", &"INTEGER"));
-    ok = ok && sqlitew_create_table(&mut db, &"a",
-        a_cols, sqlitew_copy_strings(&pk_id));
+    ok = ok && sqlitew_create_table(&mut db, &"a", a_cols, sqlitew_copy_strings(&pk_id));
     var rows_a: List<List<SqliteValue>> = [];
     rows_a.push([sqlitew_int(1), sqlitew_int(10)]);
     rows_a.push([sqlitew_int(2), sqlitew_int(20)]);
-    ok = ok && sqlitew_insert_many(
-        &mut db, &"a", rows_a).ok;
+    ok = ok && sqlitew_insert_many(&mut db, &"a", rows_a).ok;
     var rows_b: List<List<SqliteValue>> = [];
     rows_b.push([sqlitew_int(1), sqlitew_int(100)]);
     rows_b.push([sqlitew_int(2), sqlitew_int(200)]);
-    ok = ok && sqlitew_insert_many(
-        &mut db, &"b", rows_b).ok;
-    ok = ok && sqlitew_create_view(&mut db,
+    ok = ok && sqlitew_insert_many(&mut db, &"b", rows_b).ok;
+    ok = ok && sqlitew_create_view(
+        &mut db,
         &("CREATE VIEW jv AS SELECT a.id AS id, a.x AS x, "
-            + "b.y AS y FROM a JOIN b ON b.id = a.id "
-            + "ORDER BY a.x DESC"));
-    ok = ok && sqlitew_create_trigger(&mut db,
+            + "b.y AS y FROM a JOIN b ON b.id = a.id " + "ORDER BY a.x DESC")
+    );
+    ok = ok && sqlitew_create_trigger(
+        &mut db,
         &("CREATE TRIGGER ju INSTEAD OF UPDATE ON jv "
-            + "BEGIN INSERT INTO log VALUES (old.id || ':' "
-            + "|| old.x || ':' || old.y); END"));
-    ok = ok && sqlitew_create_trigger(&mut db,
-        &("CREATE TRIGGER go2 AFTER INSERT ON trig BEGIN "
-            + "UPDATE jv SET y = 0; END"));
+            + "BEGIN INSERT INTO log VALUES (old.id || ':' " + "|| old.x || ':' || old.y); END")
+    );
+    ok = ok && sqlitew_create_trigger(
+        &mut db,
+        &("CREATE TRIGGER go2 AFTER INSERT ON trig BEGIN " + "UPDATE jv SET y = 0; END")
+    );
     var trig_row2: List<SqliteValue> = [];
     trig_row2.push(sqlitew_int(2));
     // go fires again too (both rows ignored/existing);
     // go2 enumerates the join view.
-    ok = ok && sqlitew_insert(
-        &mut db, &"trig", trig_row2).ok;
-    if !ok { println("complex " + db.error); return 1; }
+    ok = ok && sqlitew_insert(&mut db, &"trig", trig_row2).ok;
+    if !ok {
+        println("complex " + db.error);
+        return 1;
+    }
     let log_rows = sqlitew_rows(&mut db, &"log");
     var log_text = "";
     var i = 0;
     while i < log_rows.len() {
-        if i > 0 { log_text = log_text + ","; }
-        log_text = log_text
-            + log_rows[i].record.values[0].s;
+        if i > 0 {
+            log_text = log_text + ",";
+        }
+        log_text = log_text + log_rows[i].record.values[0].s;
         i = i + 1;
     }
     println("complex view log: " + log_text);
@@ -160,17 +166,16 @@ fn main() -> Int {
     // Painter renderer: a triangle crossing the near
     // plane draws its visible part.
     var mesh = g3_mesh_new();
-    let _ = g3_mesh_add_face(&mut mesh,
+    let _ = g3_mesh_add_face(
+        &mut mesh,
         g3_vec(0.0, 1.0, 1.0),
         g3_vec(0.0 - 1.0, 0.0 - 1.0, 0.0 - 2.0),
         g3_vec(1.0, 0.0 - 1.0, 0.0 - 2.0),
-        gfx_rgb(255, 0, 0));
+        gfx_rgb(255, 0, 0)
+    );
     var canvas = gfx_canvas_new(64, 64, 0);
-    let camera = g3_camera_new(g3_vec(0.0, 0.0, 0.0),
-                               g3_vec(0.0, 0.0, 0.0 - 1.0));
-    let drawn = g3_render(&mut canvas, &mesh, &camera,
-                          &g3_vec(0.0, 0.0, 1.0), false);
-    println("painter crossing drawn: "
-        + to_string(drawn));
+    let camera = g3_camera_new(g3_vec(0.0, 0.0, 0.0), g3_vec(0.0, 0.0, 0.0 - 1.0));
+    let drawn = g3_render(&mut canvas, &mesh, &camera, &g3_vec(0.0, 0.0, 1.0), false);
+    println("painter crossing drawn: " + to_string(drawn));
     return 0;
 }

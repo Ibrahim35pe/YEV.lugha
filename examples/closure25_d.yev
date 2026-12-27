@@ -21,7 +21,9 @@ fn main() -> Int {
     // POSIX: (a|ab)(b?) on "ab" gives the first group
     // the longest substring, not the first alternative.
     let posix = regex11_posix_search(&"(a|ab)(b?)", &"ab");
-    println("posix complete=" + to_string(posix.complete) + " group1=" + to_string(posix.captures[2]) + "," + to_string(posix.captures[3]) + " group2=" + to_string(posix.captures[4]) + "," + to_string(posix.captures[5]));
+    println("posix complete=" + to_string(posix.complete) + " group1="
+        + to_string(posix.captures[2]) + "," + to_string(posix.captures[3]) + " group2="
+        + to_string(posix.captures[4]) + "," + to_string(posix.captures[5]));
 
     // Single-pass search: 4000 a's with no b. The old
     // per-start search simulated from every position;

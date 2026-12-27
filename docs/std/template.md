@@ -62,19 +62,29 @@ Documented limits/differences from Jinja:
 * Booleans render as true/false, none renders as empty.
 * Printing a list or mapping directly is an error (use join
 or iterate it); there is no repr().
-* No custom filters/tests or host functions (by design), no
-cycler/joiner/lipsum globals, and no {% do %} statement.
+* No host functions (by design): custom filters/tests are
+supplied as expressions over `value`/`args`/`kwargs` via
+tpl_render_custom, never as host code. cycler/joiner/lipsum
+globals and {% do %} (incl. list append/extend and mapping
+update write-back) are supported.
 * In a child template, top-level {% set %} runs before the
 parent renders; other top-level output is ignored.
-* Case filters are ASCII-only; string iteration in for loops
+* Case filters use full Unicode 15.0 case mapping
+(every script, ß -> SS, final sigma, digraph
+titlecase), matching Jinja2/Python; string iteration
+in for loops
 is by Unicode code point. Include/extends nesting is
 capped at depth 32, expression nesting at 128.
 tpl_render_opts adds trim_blocks/lstrip_blocks whitespace
 options ({%+ ... %} opts out per tag).
 
+## Status
+
+**(3) not yet complete in the documents' full sense** — component `template`; audit basis: not in (1)/(2) audit lists; named remainders remain (closure33-audit counter). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/template.yev";
@@ -125,11 +135,11 @@ Hello YEV!
 
 ## Constants
 
-`TPL_NULL`, `TPL_BOOL`, `TPL_INT`, `TPL_FLOAT`, `TPL_STRING`, `TPL_LIST`, `TPL_MAP`, `TPL_UNDEFINED`, `TPL_MACRO`, `TPL_NAMESPACE`, `TPL_BUILTIN`, `TPL_NODE_TEXT`, `TPL_NODE_OUTPUT`, `TPL_NODE_IF`, `TPL_NODE_FOR`, `TPL_NODE_SET`, `TPL_NODE_INCLUDE`, `TPL_NODE_EXTENDS`, `TPL_NODE_BLOCK`, `TPL_NODE_MACRO`, `TPL_NODE_CALL`, `TPL_NODE_FILTER`, `TPL_NODE_WITH`, `TPL_NODE_BREAK`, `TPL_NODE_CONTINUE`, `TPL_NODE_IMPORT`, `TPL_NODE_FROM`
+`TPL_NULL`, `TPL_BOOL`, `TPL_INT`, `TPL_FLOAT`, `TPL_STRING`, `TPL_LIST`, `TPL_MAP`, `TPL_UNDEFINED`, `TPL_MACRO`, `TPL_NAMESPACE`, `TPL_BUILTIN`, `TPL_CYCLER`, `TPL_JOINER`, `TPL_NODE_TEXT`, `TPL_NODE_OUTPUT`, `TPL_NODE_IF`, `TPL_NODE_FOR`, `TPL_NODE_SET`, `TPL_NODE_INCLUDE`, `TPL_NODE_EXTENDS`, `TPL_NODE_BLOCK`, `TPL_NODE_MACRO`, `TPL_NODE_CALL`, `TPL_NODE_FILTER`, `TPL_NODE_WITH`, `TPL_NODE_BREAK`, `TPL_NODE_CONTINUE`, `TPL_NODE_IMPORT`, `TPL_NODE_FROM`, `TPL_NODE_DO`
 
 ## Functions
 
-102 top-level functions. Methods on the types above are documented by their declarations in `std/template.yev` and by `yevc doc std/template.yev`.
+122 top-level functions. Methods on the types above are documented by their declarations in `std/template.yev` and by `yevc doc std/template.yev`.
 
 ```text
 fn tpl_make(kind: Int) -> TplValue
@@ -170,6 +180,14 @@ fn tpl_parse_nodes(p: &mut TplNodeParser, stop_words: &List<String>) -> List<Tpl
 fn tpl_attach_else(node: &TplNode, body: &List<TplNode>) -> TplNode
 fn tpl_deepest_else(node: &TplNode) -> List<TplNode>
 fn tpl_parse_template(source: &String, error: &mut List<String>) -> List<TplNode>
+fn tpl_state_slot(ctx: &mut TplRenderCtx, id: Int) -> Int
+fn tpl_state_int(ctx: &mut TplRenderCtx, id: Int) -> Int
+fn tpl_state_set_int(ctx: &mut TplRenderCtx, id: Int, value: Int) -> Unit
+fn tpl_state_value(ctx: &mut TplRenderCtx, id: Int) -> TplValue
+fn tpl_state_set_value(ctx: &mut TplRenderCtx, id: Int, value: &TplValue) -> Unit
+fn tpl_next_object_id(ctx: &mut TplRenderCtx) -> Int
+fn tpl_clone_defs(defs: &List<TplFile>) -> List<TplFile>
+fn tpl_eval_custom(ctx: &mut TplRenderCtx, p: &TplExprParser, defs: &List<TplFile>, name: &String, value: &TplValue, args: &List<TplValue>, arg_names: &List<String>) -> Option<TplValue>
 fn tpl_expr_error(ctx: &mut TplRenderCtx, p: &TplExprParser, message: String) -> Unit
 fn tpl_undefined(name: &String) -> TplValue
 fn tpl_lookup(frames: &List<TplValue>, name: &String) -> TplValue
@@ -181,6 +199,16 @@ fn tpl_is_number(v: &TplValue) -> Bool
 fn tpl_skip_ws(p: &mut TplExprParser) -> Unit
 fn tpl_peek_word(p: &TplExprParser) -> String
 fn tpl_consume_word(p: &mut TplExprParser, word: &String) -> Bool
+fn tpl_decode_cp(s: &String, at: Int, len: Int) -> Int
+fn tpl_encode_cp(cp: Int) -> String
+fn tpl_upper_cp(cp: Int) -> Int
+fn tpl_lower_cp(cp: Int) -> Int
+fn tpl_upper_full(cp: Int) -> String
+fn tpl_title_full(cp: Int) -> String
+fn tpl_title_cp(cp: Int) -> Int
+fn tpl_is_cased(cp: Int) -> Bool
+fn tpl_is_case_ignorable(cp: Int) -> Bool
+fn tpl_lower_at(cps: &List<Int>, at: Int, lo: Int, hi: Int) -> String
 fn tpl_case_map(s: &String, mode: Int) -> String
 fn tpl_parse_number_text(s: &String) -> Option<Float>
 fn tpl_urlencode(s: &String) -> String
@@ -226,7 +254,7 @@ fn tpl_collect_blocks(nodes: &List<TplNode>, chains: &mut List<TplBlockChain>) -
 fn tpl_apply_whitespace_options(source: &String, trim_blocks: Bool, lstrip_blocks: Bool) -> String
 fn tpl_render_source(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, source: &String, chains: &List<TplBlockChain>) -> String
 fn tpl_render_include(ctx: &mut TplRenderCtx, frames: &mut List<TplValue>, name: &String, line: Int) -> String
-fn tpl_render_internal(source: &String, context: &TplValue, templates: &List<TplFile>, autoescape: Bool, strict: Bool, trim_blocks: Bool, lstrip_blocks: Bool) -> Result<String, String>
+fn tpl_render_internal(source: &String, context: &TplValue, templates: &List<TplFile>, autoescape: Bool, strict: Bool, trim_blocks: Bool, lstrip_blocks: Bool, custom_filters: &List<TplFile>, custom_tests: &List<TplFile>) -> Result<String, String>
 fn tpl_render(source: &String, context: &TplValue) -> Result<String, String>
 fn tpl_render_unescaped(source: &String, context: &TplValue) -> Result<String, String>
 fn tpl_render_strict(source: &String, context: &TplValue) -> Result<String, String>
@@ -234,4 +262,6 @@ fn tpl_render_with(source: &String, context: &TplValue, templates: &List<TplFile
 fn tpl_render_named(name: &String, context: &TplValue, templates: &List<TplFile>) -> Result<String, String>
 fn tpl_is_valid(source: &String) -> Bool
 fn tpl_render_opts(source: &String, context: &TplValue, templates: &List<TplFile>, autoescape: Bool, strict: Bool, trim_blocks: Bool, lstrip_blocks: Bool) -> Result<String, String>
+fn tpl_custom_def(name: &String, expr: &String) -> TplFile
+fn tpl_render_custom(source: &String, context: &TplValue, templates: &List<TplFile>, custom_filters: &List<TplFile>, custom_tests: &List<TplFile>) -> Result<String, String>
 ```

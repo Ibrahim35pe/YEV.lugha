@@ -18,7 +18,9 @@ Documented limits/differences:
 instead of becoming a structured datetime; the text is
 range-validated (month/day incl. leap years, hour/minute/
 second, offset).
-* Integers must fit in Int (tomllib accepts arbitrary size).
+* Integers must fit in Int in toml_parse (tomllib accepts
+arbitrary size); closure21-c's toml_parse_with_bigints
+keeps overflow integers exactly as TOML_BIGINT.
 * Nesting depth is capped at 128.
 * Inline tables follow TOML 1.0: no newlines between braces
 (newlines inside a nested array value are still allowed).
@@ -26,9 +28,13 @@ second, offset).
 then sub-tables, then arrays of tables); comments and original
 formatting are not preserved.
 
+## Status
+
+**(3) not yet complete in the documents' full sense** — component `toml`; audit basis: not in (1)/(2) audit lists; named remainders remain (closure33-audit counter). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/toml.yev";
@@ -69,14 +75,17 @@ port = 8080
 - `struct TomlValue`
 - `struct TomlParser`
 - `struct TomlDateTimeParts`
+- `struct TomlBigIntDivMod`
+- `struct TomlBigIntRatio`
+- `struct TomlPowModStream`
 
 ## Constants
 
-`TOML_STRING`, `TOML_INTEGER`, `TOML_FLOAT`, `TOML_BOOL`, `TOML_ARRAY`, `TOML_TABLE`, `TOML_DATETIME`
+`TOML_STRING`, `TOML_INTEGER`, `TOML_FLOAT`, `TOML_BOOL`, `TOML_ARRAY`, `TOML_TABLE`, `TOML_DATETIME`, `TOML_BIGINT`
 
 ## Functions
 
-65 top-level functions. Methods on the types above are documented by their declarations in `std/toml.yev` and by `yevc doc std/toml.yev`.
+167 top-level functions. Methods on the types above are documented by their declarations in `std/toml.yev` and by `yevc doc std/toml.yev`.
 
 ```text
 fn toml_make(kind: Int) -> TomlValue
@@ -128,6 +137,8 @@ fn toml_insert_dotted(table: TomlValue, keys: &List<String>, idx: Int, value: To
 fn toml_insert_at(root: TomlValue, path: &List<String>, idx: Int, keys: &List<String>, value: TomlValue) -> (TomlValue, Bool)
 fn toml_define_header(root: TomlValue, path: &List<String>, idx: Int, is_array: Bool) -> (TomlValue, Bool)
 fn toml_parse(src: &String) -> Result<TomlValue, String>
+fn toml_parse_with_bigints(src: &String) -> Result<TomlValue, String>
+fn toml_parse_impl(src: &String, allow_bigint: Bool) -> Result<TomlValue, String>
 fn toml_is_valid(src: &String) -> Bool
 fn toml_escape_string(s: &String) -> String
 fn toml_format_key(key: &String) -> String
@@ -144,4 +155,104 @@ fn toml_datetime_parts(text: &String) -> Option<TomlDateTimeParts>
 fn toml_datetime_epoch_seconds(text: &String) -> Option<Int>
 fn toml_value_valid(v: &TomlValue) -> Bool
 fn toml_stringify_checked(v: &TomlValue) -> Option<String>
+fn toml_decimal_mul_add(digits: &String, base: Int, add: Int) -> String
+fn toml_digits_to_decimal_string(digits: &String, base: Int, negative: Bool) -> String
+fn toml_integer_overflow_digits(p: &mut TomlParser, digits: &String, base: Int, negative: Bool) -> TomlValue
+fn toml_bigint_canonical_ok(s: &String) -> Bool
+fn toml_bigint(text: &String) -> Option<TomlValue>
+fn toml_as_bigint_string(v: &TomlValue) -> Option<String>
+fn toml_bigint_fits_int(v: &TomlValue) -> Bool
+fn toml_integer_compare(a: &TomlValue, b: &TomlValue) -> Option<Int>
+fn toml_bigint_parts(v: &TomlValue) -> Option<String>
+fn toml_bigint_from_canonical(text: &String) -> TomlValue
+fn toml_mag_strip(digits: &String) -> String
+fn toml_mag_cmp(a: &String, b: &String) -> Int
+fn toml_mag_add(a: &String, b: &String) -> String
+fn toml_mag_sub(a: &String, b: &String) -> String
+fn toml_mag_mul(a: &String, b: &String) -> String
+fn toml_mag_divmod(a: &String, b: &String) -> List<String>
+fn toml_signed_split(text: &String) -> List<String>
+fn toml_signed_join(negative: Bool, magnitude: &String) -> String
+fn toml_bigint_neg(a: &TomlValue) -> Option<TomlValue>
+fn toml_bigint_abs(a: &TomlValue) -> Option<TomlValue>
+fn toml_bigint_add(a: &TomlValue, b: &TomlValue) -> Option<TomlValue>
+fn toml_bigint_sub(a: &TomlValue, b: &TomlValue) -> Option<TomlValue>
+fn toml_bigint_mul(a: &TomlValue, b: &TomlValue) -> Option<TomlValue>
+fn toml_bigint_divmod(a: &TomlValue, b: &TomlValue) -> Option<TomlBigIntDivMod>
+fn toml_bigint_mod(a: &TomlValue, b: &TomlValue) -> Option<TomlValue>
+fn toml_bigint_div(a: &TomlValue, b: &TomlValue) -> Option<TomlValue>
+fn toml_bigint_pow(a: &TomlValue, n: Int) -> Option<TomlValue>
+fn toml_bigint_gcd(a: &TomlValue, b: &TomlValue) -> Option<TomlValue>
+fn toml_bigint_digits_of(v: &TomlValue) -> Int
+fn toml_bigint_mul_capped(a: &TomlValue, b: &TomlValue, max_digits: Int) -> Option<TomlValue>
+fn toml_bigint_pow_ext(a: &TomlValue, n: Int, max_digits: Int) -> Option<TomlValue>
+fn toml_bigint_pow_big(a: &TomlValue, exponent: &TomlValue, max_digits: Int) -> Option<TomlValue>
+fn toml_bigint_one() -> TomlValue
+fn toml_bigint_zero_value() -> TomlValue
+fn toml_bigint_mod_inverse(a: &TomlValue, modulus: &TomlValue) -> Option<TomlValue>
+fn toml_mag_to_bits(magnitude: &String) -> List<Int>
+fn toml_mag_mul_small(magnitude: &String, m: Int) -> String
+fn toml_mag_add_small(magnitude: &String, add: Int) -> String
+fn toml_bigint_bit_length(a: &TomlValue) -> Option<Int>
+fn toml_bigint_pow_mod(a: &TomlValue, exponent: &TomlValue, modulus: &TomlValue) -> Option<TomlValue>
+fn toml_bigint_pow_mod_int(a: &TomlValue, n: Int, modulus: &TomlValue) -> Option<TomlValue>
+fn toml_bigint_shl_ext(a: &TomlValue, n: Int, max_digits: Int) -> Option<TomlValue>
+fn toml_bigint_shl(a: &TomlValue, n: Int) -> Option<TomlValue>
+fn toml_bigint_shr(a: &TomlValue, n: Int) -> Option<TomlValue>
+fn toml_bigint_shl_big(a: &TomlValue, count: &TomlValue, max_digits: Int) -> Option<TomlValue>
+fn toml_bigint_shr_big(a: &TomlValue, count: &TomlValue) -> Option<TomlValue>
+fn toml_bigint_twos_bits(text: &String, width: Int) -> List<Int>
+fn toml_bigint_from_twos_bits(bits: &List<Int>) -> TomlValue
+fn toml_bigint_bitwise(a: &TomlValue, b: &TomlValue, op: Int) -> Option<TomlValue>
+fn toml_bigint_and(a: &TomlValue, b: &TomlValue) -> Option<TomlValue>
+fn toml_bigint_or(a: &TomlValue, b: &TomlValue) -> Option<TomlValue>
+fn toml_bigint_xor(a: &TomlValue, b: &TomlValue) -> Option<TomlValue>
+fn toml_bigint_not(a: &TomlValue) -> Option<TomlValue>
+fn toml_bigint_lcm(a: &TomlValue, b: &TomlValue) -> Option<TomlValue>
+fn toml_bigint_isqrt(a: &TomlValue) -> Option<TomlValue>
+fn toml_bigint_factorial_ext(n: Int, max_digits: Int) -> Option<TomlValue>
+fn toml_bigint_to_string_base(a: &TomlValue, base: Int) -> Option<String>
+fn toml_bigint_from_string_base(text: &String, base: Int) -> Option<TomlValue>
+fn toml_bigint_bit_count(a: &TomlValue) -> Option<Int>
+fn toml_bigint_is_integer(a: &TomlValue) -> Bool
+fn toml_bigint_real(a: &TomlValue) -> Option<TomlValue>
+fn toml_bigint_conjugate(a: &TomlValue) -> Option<TomlValue>
+fn toml_bigint_numerator(a: &TomlValue) -> Option<TomlValue>
+fn toml_bigint_imag(a: &TomlValue) -> Option<TomlValue>
+fn toml_bigint_denominator(a: &TomlValue) -> Option<TomlValue>
+fn toml_bigint_as_integer_ratio(a: &TomlValue) -> Option<TomlBigIntRatio>
+fn toml_bigint_byte_order_ok(order: &String) -> Bool
+fn toml_bigint_to_bytes_ext(a: &TomlValue, length: Int, order: &String, signed: Bool, max_bytes: Int) -> Option<List<Int>>
+fn toml_bigint_to_bytes(a: &TomlValue, length: Int, order: &String, signed: Bool) -> Option<List<Int>>
+fn toml_bigint_to_bytes_minimal(a: &TomlValue, order: &String, signed: Bool) -> Option<List<Int>>
+fn toml_bigint_from_bytes_ext(bytes: &List<Int>, order: &String, signed: Bool, max_bytes: Int) -> Option<TomlValue>
+fn toml_bigint_from_bytes(bytes: &List<Int>, order: &String, signed: Bool) -> Option<TomlValue>
+fn toml_bigint_to_byte_string_ext(a: &TomlValue, length: Int, order: &String, signed: Bool, max_bytes: Int) -> Option<String>
+fn toml_bigint_to_byte_string(a: &TomlValue, length: Int, order: &String, signed: Bool) -> Option<String>
+fn toml_bigint_from_byte_string_ext(text: &String, order: &String, signed: Bool, max_bytes: Int) -> Option<TomlValue>
+fn toml_bigint_from_byte_string(text: &String, order: &String, signed: Bool) -> Option<TomlValue>
+fn toml_bigint_digit_cap_ok(max_digits: Int) -> Bool
+fn toml_bigint_mul_ext(a: &TomlValue, b: &TomlValue, max_digits: Int) -> Option<TomlValue>
+fn toml_bigint_pow_capped(a: &TomlValue, n: Int, max_digits: Int) -> Option<TomlValue>
+fn toml_bigint_pow_big_capped(a: &TomlValue, exponent: &TomlValue, max_digits: Int) -> Option<TomlValue>
+fn toml_bigint_shl_capped(a: &TomlValue, n: Int, max_digits: Int) -> Option<TomlValue>
+fn toml_bigint_shl_big_capped(a: &TomlValue, count: &TomlValue, max_digits: Int) -> Option<TomlValue>
+fn toml_bigint_factorial_capped(n: Int, max_digits: Int) -> Option<TomlValue>
+fn toml_bigint_factorial(n: Int) -> Option<TomlValue>
+fn toml_bigint_mul_mod(a: &TomlValue, b: &TomlValue, modulus: &TomlValue) -> Option<TomlValue>
+fn toml_bigint_pow_mod_ext(a: &TomlValue, exponent: &TomlValue, modulus: &TomlValue, max_exp_digits: Int) -> Option<TomlValue>
+fn toml_bigint_step_cap_ok(max_steps: Int) -> Bool
+fn toml_bigint_gcd_ext(a: &TomlValue, b: &TomlValue, max_steps: Int) -> Option<TomlValue>
+fn toml_bigint_lcm_ext(a: &TomlValue, b: &TomlValue, max_steps: Int) -> Option<TomlValue>
+fn toml_bigint_mod_inverse_ext(a: &TomlValue, modulus: &TomlValue, max_steps: Int) -> Option<TomlValue>
+fn toml_bigint_isqrt_ext(a: &TomlValue, max_steps: Int) -> Option<TomlValue>
+fn toml_bigint_canonical(text: &String) -> Option<TomlValue>
+fn toml_bigint_pow_mod_stream_new(a: &TomlValue, negative_exponent: Bool, modulus: &TomlValue) -> Option<TomlPowModStream>
+fn toml_bigint_pow_mod_stream_update( stream: &mut TomlPowModStream, chunk: &String) -> Bool
+fn toml_bigint_pow_mod_stream_finish( stream: &TomlPowModStream) -> Option<TomlValue>
+fn toml_bigint_pow_mod_text(a: &TomlValue, exponent_text: &String, modulus: &TomlValue) -> Option<TomlValue>
+fn toml_bigint_pow_mod_capped(a: &TomlValue, exponent: &TomlValue, modulus: &TomlValue, max_exp_digits: Int) -> Option<TomlValue>
+fn toml_bigint_from_bytes_unbounded(bytes: &List<Int>, order: &String, signed: Bool) -> Option<TomlValue>
+fn toml_bigint_from_byte_string_unbounded( text: &String, order: &String, signed: Bool) -> Option<TomlValue>
+fn toml_bigint_to_bytes_minimal_unbounded( a: &TomlValue, order: &String, signed: Bool) -> Option<List<Int>>
 ```

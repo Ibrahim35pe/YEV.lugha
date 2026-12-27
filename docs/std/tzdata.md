@@ -10,9 +10,13 @@ documented in scripts/gen_tzdata.py. Leap-second records
 are not embedded: YEV time is POSIX time (no leap seconds),
 like Python zoneinfo and java.time.
 
+## Status
+
+**(1) complete in full here** — component `time`; audit basis: closure16-d ch.20 (1); closure-time.md. See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/tzdata.yev";

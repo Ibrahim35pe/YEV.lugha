@@ -19,9 +19,13 @@ url_resolve can consume them; url_is_absolute tells them apart.
 Host names are not IDNA/punycode processed and are kept as written
 (url_normalize lowercases them).
 
+## Status
+
+**(3) not yet complete in the documents' full sense** — component `url`; audit basis: not in (1)/(2) audit lists; named remainders remain (closure33-audit counter). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/url.yev";
@@ -59,10 +63,15 @@ url=https://example.com:8443/items?page=2
 
 - `struct Url`
 - `struct UrlQueryPair`
+- `struct UrlWhatwg`
+
+## Constants
+
+`URL_ENCODE_C0`, `URL_ENCODE_FRAGMENT`, `URL_ENCODE_QUERY`, `URL_ENCODE_SPECIAL_QUERY`, `URL_ENCODE_PATH`, `URL_ENCODE_USERINFO`, `URL_ENCODE_COMPONENT`, `URL_ENCODE_FORM`, `URL_ENCODE_OPAQUE_HOST`
 
 ## Functions
 
-60 top-level functions. Methods on the types above are documented by their declarations in `std/url.yev` and by `yevc doc std/url.yev`.
+82 top-level functions. Methods on the types above are documented by their declarations in `std/url.yev` and by `yevc doc std/url.yev`.
 
 ```text
 fn url_empty() -> Url
@@ -125,4 +134,26 @@ fn url_is_special_scheme(scheme: &String) -> Bool
 fn url_whatwg_default_port(scheme: &String) -> Int
 fn url_percent_encode_non_ascii(s: &String) -> String
 fn url_whatwg_normalize(s: &String) -> Option<String>
+fn url_ipv4_number(part: &String) -> Option<Int>
+fn url_host_ends_in_number(host: &String) -> Bool
+fn url_ipv4_parse_whatwg(host: &String) -> Option<String>
+fn url_host_canonicalize_whatwg(host: &String) -> Option<String>
+fn url_whatwg_encode_byte(b: Int, set_kind: Int) -> Bool
+fn url_whatwg_percent_encode(s: &String, set_kind: Int) -> String
+fn url_whatwg_is_drive_letter(s: &String) -> Bool
+fn url_whatwg_dot_kind(segment: &String) -> Int
+fn url_whatwg_normalize_path(path: &String) -> String
+fn url_whatwg_forbidden_host_byte(b: Int) -> Bool
+fn url_whatwg_decode_host(host: &String) -> Option<String>
+fn url_whatwg_parse(s: &String) -> Option<UrlWhatwg>
+fn url_whatwg_to_string(u: &UrlWhatwg) -> String
+fn url_whatwg_parse_string(s: &String) -> Option<String>
+fn url_ipv6_group_values(inner: &String) -> Option<List<Int> >
+fn url_whatwg_ipv6_canonical(host: &String) -> Option<String>
+fn url_whatwg_clean_ref(s: &String) -> String
+fn url_whatwg_ref_scheme(text: &String) -> String
+fn url_whatwg_clone(u: &UrlWhatwg) -> UrlWhatwg
+fn url_whatwg_resolve_relative(base: &UrlWhatwg, text: &String) -> Option<UrlWhatwg>
+fn url_whatwg_resolve(base: &String, ref: &String) -> Option<UrlWhatwg>
+fn url_whatwg_resolve_string(base: &String, ref: &String) -> Option<String>
 ```

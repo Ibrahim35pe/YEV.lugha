@@ -1,94 +1,101 @@
 // Closure23 track D outside-developer trial: decimal / toml /
 // xml / hash remainders used the way an app developer would.
 import "../std/decimal.yev";
+
 import "../std/toml.yev";
+
 import "../std/xml.yev";
+
 import "../std/hash.yev";
 
 fn show(label: &String, value: &String) -> Unit {
     println(label + "=" + value);
 }
+
 fn opt_text(value: Option<String>) -> String {
     return match value {
         Some(v) => v,
-        None => "none"
+        None => "none",
     };
 }
+
 fn dx(s: &String) -> DecimalX {
     return match decimalx_parse_extended(s) {
         Some(v) => v,
-        None => decimalx_nan(false)
+        None => decimalx_nan(false),
     };
 }
+
 fn bv(s: &String) -> TomlValue {
     return match toml_bigint(s) {
         Some(v) => v,
-        None => toml_integer(0)
+        None => toml_integer(0),
     };
 }
+
 fn show_big(label: &String, v: Option<TomlValue>) -> Unit {
     println(label + "=" + match v {
         Some(x) => match toml_as_bigint_string(&x) {
             Some(t) => t,
-            None => "?"
+            None => "?",
         },
-        None => "none"
+        None => "none",
     });
 }
 
 fn main() -> Int {
     // Signalling NaN through the ordinary operations, and a
     // finite/Infinity signed zero with its context exponent.
-    show(&"snan-add", &decimalx_to_string_ext(
-        &decimalx_add_ext(&dx(&"sNaN7"), &dx(&"1"))));
+    show(&"snan-add", &decimalx_to_string_ext(&decimalx_add_ext(&dx(&"sNaN7"), &dx(&"1"))));
     match decimalx_div_ext(&dx(&"-1"), &dx(&"Infinity"), 28, 0) {
         Some(z) => {
-            show(&"finite-over-inf",
-                &decimalx_to_string_python(&z));
+            show(&"finite-over-inf", &decimalx_to_string_python(&z));
         },
-        None => { println("none"); }
+        None => {
+            println("none");
+        },
     };
 
     // Big-integer power past the old exponent cap, modular
     // inverse and shifts.
-    show_big(&"pow-big", toml_bigint_pow_big(
-        &bv(&"3"), &bv(&"100"), 1000));
-    show_big(&"mod-inverse", toml_bigint_mod_inverse(
-        &bv(&"3"), &bv(&"11")));
-    show_big(&"pow-mod", toml_bigint_pow_mod(
-        &bv(&"2"), &bv(&"-3"), &bv(&"5")));
+    show_big(&"pow-big", toml_bigint_pow_big(&bv(&"3"), &bv(&"100"), 1000));
+    show_big(&"mod-inverse", toml_bigint_mod_inverse(&bv(&"3"), &bv(&"11")));
+    show_big(&"pow-mod", toml_bigint_pow_mod(&bv(&"2"), &bv(&"-3"), &bv(&"5")));
     show_big(&"shift", toml_bigint_shl(&bv(&"-3"), 10));
 
     // ATTLIST defaults applied, external DTD declared but
     // never fetched, exact expansion charge reported.
-    match xml_parse_dtd_document(
-            &"<!DOCTYPE r PUBLIC \"-//X//EN\" \"x.dtd\" [<!ENTITY e \"hi\"><!ATTLIST r a CDATA \"&e;!\" b CDATA #FIXED \"fx\">]><r>&e;</r>") {
+    match xml_parse_dtd_document(&"<!DOCTYPE r PUBLIC \"-//X//EN\" \"x.dtd\" [<!ENTITY e \"hi\"><!ATTLIST r a CDATA \"&e;!\" b CDATA #FIXED \"fx\">]><r>&e;</r>") {
         Ok(doc) => {
             show(&"xml", &xml_serialize(&doc.root));
-            println("expanded-bytes="
-                + to_string(doc.expanded_bytes));
-            show(&"external-dtd", &(doc.doctype.external_kind
-                + " " + doc.doctype.system_id));
+            println("expanded-bytes=" + to_string(doc.expanded_bytes));
+            show(&"external-dtd", &(doc.doctype.external_kind + " " + doc.doctype.system_id));
         },
-        Err(e) => { println(e); }
+        Err(e) => {
+            println(e);
+        },
     };
 
     // Keyed hashes beyond BLAKE2, and SHAKE squeezed in
     // chunks past the one-shot cap.
-    show(&"hmac-sha224", &opt_text(hash_hmac_hex_by_name(
-        &"sha224", &"key", &"abc", false)));
-    show(&"kmac128", &opt_text(kmac128_hex(
-        &"keykeykeykeykeyk", &"abc", 16, &"")));
+    show(&"hmac-sha224", &opt_text(hash_hmac_hex_by_name(&"sha224", &"key", &"abc", false)));
+    show(&"kmac128", &opt_text(kmac128_hex(&"keykeykeykeykeyk", &"abc", 16, &"")));
     var stream = match hash_xof_stream_new(&"shake256", &"abc") {
         Some(s) => s,
-        None => { return 1; }
+        None => {
+            return 1;
+        },
     };
     var total = 0;
     var i = 0;
     while i < 3 {
         match hash_xof_stream_squeeze(&mut stream, 500000) {
-            Some(chunk) => { total = total + chunk.len(); },
-            None => { return 1; }
+            Some(chunk) => {
+                total = total + chunk.len();
+            },
+            None => {
+                return 1;
+            },
         };
         i = i + 1;
     }

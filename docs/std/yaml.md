@@ -38,7 +38,9 @@ the underlying value is still parsed normally.
 collections) are preserved as YamlValue keys.
 * yaml_dump emits canonical block style; strings that would
 re-parse as another type are quoted, so dump/parse
-round-trips. Anchors are expanded, not preserved.
+round-trips. Collection keys use the explicit
+"? key" / ": value" form. Anchors are expanded, not
+preserved.
 
 Documented limits/differences:
 * YAML 1.2 core schema, not YAML 1.1: yes/no/on/off are plain
@@ -46,16 +48,24 @@ strings, 0777 is decimal 777 (not octal), 0o17 is 17,
 sexagesimal numbers (12:34:56) and timestamps (2026-12-25)
 are strings. PyYAML (1.1) resolves those differently.
 * Duplicate mapping keys are an error (PyYAML keeps the last).
-* Recursive anchor structures are not supported and are
-errors, never silent misreads. !!timestamp values are
+* Recursive anchor structures are errors in the tree API
+(yaml_parse), never silent misreads; yaml_parse_graph
+returns a node graph where aliases are references, so
+recursive and shared structures are represented exactly
+(yaml_graph_dump re-emits them with anchors).
+!!timestamp values are
 validated as ISO dates/times but stay strings (there is
 no timestamp kind); plain timestamps stay strings too.
 * Integers must fit in Int; nesting depth is capped at 128.
 * Tab characters may not be used for indentation.
 
+## Status
+
+**(3) not yet complete in the documents' full sense** — component `yaml`; audit basis: not in (1)/(2) audit lists; named remainders remain (closure33-audit counter). See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/yaml.yev";
@@ -96,14 +106,17 @@ port: 8080
 - `struct YamlValue`
 - `struct YamlParser`
 - `struct YamlFlow`
+- `struct YamlGraphNode`
+- `struct YamlGraph`
+- `struct YamlGraphBuilder`
 
 ## Constants
 
-`YAML_NULL`, `YAML_BOOL`, `YAML_INT`, `YAML_FLOAT`, `YAML_STRING`, `YAML_SEQ`, `YAML_MAP`
+`YAML_NULL`, `YAML_BOOL`, `YAML_INT`, `YAML_FLOAT`, `YAML_STRING`, `YAML_SEQ`, `YAML_MAP`, `YAML_ALIAS`
 
 ## Functions
 
-95 top-level functions. Methods on the types above are documented by their declarations in `std/yaml.yev` and by `yevc doc std/yaml.yev`.
+112 top-level functions. Methods on the types above are documented by their declarations in `std/yaml.yev` and by `yevc doc std/yaml.yev`.
 
 ```text
 fn yaml_make(kind: Int) -> YamlValue
@@ -154,6 +167,9 @@ fn yaml_is_doc_marker(content: &String) -> Bool
 fn yaml_peek(p: &mut YamlParser) -> Int
 fn yaml_anchor_set(p: &mut YamlParser, name: &String, value: &YamlValue) -> Unit
 fn yaml_anchor_get(p: &YamlParser, name: &String) -> Option<YamlValue>
+fn yaml_anchor_marker(name: &String) -> String
+fn yaml_mark_anchor(value: &YamlValue, name: &String) -> YamlValue
+fn yaml_alias_node(name: &String) -> YamlValue
 fn yaml_name_char(b: Int) -> Bool
 fn yaml_flow_skip(f: &mut YamlFlow) -> Unit
 fn yaml_parse_single_quoted(p: &mut YamlParser, f: &mut YamlFlow) -> YamlValue
@@ -172,6 +188,7 @@ fn yaml_b64_decode(p: &mut YamlParser, text: &String) -> String
 fn yaml_b64_encode(text: &String) -> String
 fn yaml_is_timestamp_text(text: &String) -> Bool
 fn yaml_apply_tag(p: &mut YamlParser, raw: &String, value: &YamlValue) -> YamlValue
+fn yaml_apply_tag_inner(p: &mut YamlParser, raw: &String, value: &YamlValue) -> YamlValue
 fn yaml_tag_text(tag: &String) -> String
 fn yaml_parse_flow_value(p: &mut YamlParser, f: &mut YamlFlow, in_flow: Bool, depth: Int) -> YamlValue
 fn yaml_parse_flow_key(p: &mut YamlParser, f: &mut YamlFlow, depth: Int) -> YamlValue
@@ -188,6 +205,7 @@ fn yaml_parse_mapping(p: &mut YamlParser, indent: Int, depth: Int) -> YamlValue
 fn yaml_parse_sequence(p: &mut YamlParser, indent: Int, depth: Int) -> YamlValue
 fn yaml_parse_node(p: &mut YamlParser, indent: Int, depth: Int) -> YamlValue
 fn yaml_parse_all(s: &String) -> Result<List<YamlValue>, String>
+fn yaml_parse_all_mode(s: &String, graph: Bool) -> Result<List<YamlValue>, String>
 fn yaml_parse(s: &String) -> Result<YamlValue, String>
 fn yaml_is_valid(s: &String) -> Bool
 fn yaml_double_quote(s: &String) -> String
@@ -201,4 +219,16 @@ fn yaml_dump_lines(v: &YamlValue, indent: Int) -> List<String>
 fn yaml_dump(v: &YamlValue) -> String
 fn yaml_dump_all(docs: &List<YamlValue>) -> String
 fn yaml_dump_flow(v: &YamlValue) -> String
+fn yaml_graph_clone_node(n: &YamlGraphNode) -> YamlGraphNode
+fn yaml_graph_anchor_id(b: &YamlGraphBuilder, name: &String) -> Int
+fn yaml_graph_convert(b: &mut YamlGraphBuilder, v: &YamlValue) -> Int
+fn yaml_graph_key_equals(g: &YamlGraph, a: Int, b: Int, depth: Int) -> Bool
+fn yaml_parse_graph(s: &String) -> Result<YamlGraph, String>
+fn yaml_graph_node(g: &YamlGraph, id: Int) -> Option<YamlGraphNode>
+fn yaml_graph_has_cycle_from(g: &YamlGraph, id: Int, path: &mut List<Int>) -> Bool
+fn yaml_graph_is_recursive(g: &YamlGraph) -> Bool
+fn yaml_graph_expand(g: &YamlGraph, id: Int, path: &mut List<Int>, error: &mut List<String>) -> YamlValue
+fn yaml_graph_to_value(g: &YamlGraph) -> Result<YamlValue, String>
+fn yaml_graph_flow(g: &YamlGraph, id: Int, counts: &List<Int>, emitted: &mut List<Bool>) -> String
+fn yaml_graph_dump(g: &YamlGraph) -> String
 ```

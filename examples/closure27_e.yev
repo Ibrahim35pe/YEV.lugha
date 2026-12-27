@@ -15,16 +15,16 @@ import "../std/cloud.yev";
 
 struct Point {
     x: Int,
-    label: String
+    label: String,
 }
 
 enum Shape {
     Dot,
-    Box(Int, String)
+    Box(Int, String),
 }
 
 struct Gen {
-    start: Int
+    start: Int,
 }
 
 impl Gen {
@@ -94,7 +94,7 @@ fn main() -> Int {
     println("make_len=" + to_string(xs.len() + ys.len()));
     println("empty_none=" + match none {
         Some(v) => "some",
-        None => "none"
+        None => "none",
     });
 
     let gen = Gen { start: 10 };
@@ -106,7 +106,9 @@ fn main() -> Int {
     println("eager=" + debug_render(gen.doubled(3)));
     println("describe=" + gen.describe(5));
 
-    let task = spawn(|| -> Int { return worker(6); });
+    let task = spawn(|| -> Int {
+        return worker(6);
+    });
     println("worker_result=" + to_string(task.join()));
 
     // Cloud batch request shape (sent concurrently

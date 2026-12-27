@@ -52,9 +52,13 @@ subscription order, cleanups run before a re-run and on dispose,
 and a flush limit bounds self-triggering effects instead of
 looping silently.
 
+## Status
+
+**(2) complete except deferred device/platform proof** — component `state`; audit basis: closure16-d (2) list #13. See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/state.yev";

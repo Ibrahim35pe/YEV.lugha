@@ -5,7 +5,7 @@
 // and the self-host compiler.
 trait Iter {
     type Item;
-    fn next(self: &mut Self) -> Option<Self::Item>;
+    fn next(self: & mut Self) -> Option<Self::Item>;
 }
 
 struct Counter {
@@ -14,7 +14,7 @@ struct Counter {
 
 impl Iter for Counter {
     type Item = Int;
-    fn next(self: &mut Self) -> Option<Int> {
+    fn next(self: & mut Self) -> Option<Int> {
         if self.n >= 3 {
             return Option::None;
         }
@@ -23,7 +23,7 @@ impl Iter for Counter {
     }
 }
 
-fn first<T: Iter>(it: &mut T) -> Option<T::Item> {
+fn first<T: Iter>(it: & mut T) -> Option<T::Item> {
     return it.next();
 }
 
@@ -78,10 +78,7 @@ fn main() -> Int {
     let x: Counter::Item = 42;
     println(x);
 
-    var shapes: List<dyn Shape> = [
-        Sq { side: 3 },
-        Rect { w: 2, h: 5 },
-    ];
+    var shapes: List<dyn Shape> = [Sq { side: 3 }, Rect { w: 2, h: 5 }];
     shapes.push(Sq { side: 1 });
     var total: Int = 0;
     var i: Int = 0;

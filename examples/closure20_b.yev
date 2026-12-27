@@ -6,26 +6,27 @@
 // opacity (near quad added first still occludes), and
 // the plugin sandbox refusing async/assert.
 //
-// Build: yevc build examples/closure20_b.yev -o /tmp/c20b
-// Run:   /tmp/c20b
+// Build: yevc build examples/closure20_b.yev -o ./c20b
+// Run:   ./c20b
 import "../std/geo.yev";
+
 import "../std/game.yev";
+
 import "../std/graphics3d.yev";
+
 import "../std/plugin.yev";
 
 fn quad(z: Float, half: Float, color: Int) -> G3Mesh {
     var m = g3_mesh_new();
-    g3_mesh_add_vertex(&mut m,
-        g3_vec(0.0 - half, 0.0 - half, z));
-    g3_mesh_add_vertex(&mut m,
-        g3_vec(half, 0.0 - half, z));
+    g3_mesh_add_vertex(&mut m, g3_vec(0.0 - half, 0.0 - half, z));
+    g3_mesh_add_vertex(&mut m, g3_vec(half, 0.0 - half, z));
     g3_mesh_add_vertex(&mut m, g3_vec(half, half, z));
-    g3_mesh_add_vertex(&mut m,
-        g3_vec(0.0 - half, half, z));
+    g3_mesh_add_vertex(&mut m, g3_vec(0.0 - half, half, z));
     g3_mesh_add_triangle(&mut m, 0, 1, 2, color);
     g3_mesh_add_triangle(&mut m, 0, 2, 3, color);
     return m;
 }
+
 fn hex_bytes(hex: &String) -> String {
     var out = "";
     var i = 0;
@@ -53,54 +54,45 @@ fn hex_bytes(hex: &String) -> String {
 }
 
 fn main() -> Int {
-    let set = geo_geojson_parse_any(
-        &"{\"type\":\"MultiPolygon\",\"coordinates\":[[[[0,0],[10,0],[10,10],[0,10],[0,0]],[[2,2],[4,2],[4,4],[2,4],[2,2]]]]}");
-    println("geo kind=" + set.kind
-        + " parts=" + to_string(set.geometries.len()));
+    let set = geo_geojson_parse_any(&"{\"type\":\"MultiPolygon\",\"coordinates\":[[[[0,0],[10,0],[10,10],[0,10],[0,0]],[[2,2],[4,2],[4,4],[2,4],[2,2]]]]}");
+    println("geo kind=" + set.kind + " parts=" + to_string(set.geometries.len()));
     println("geo wkt=" + geo_wkt_geometry_set(&set));
     let in_hole = geo_point(3.0, 3.0);
     let in_body = geo_point(1.0, 1.0);
-    println("geo contains body="
-        + to_string(geo_geometry_set_contains_point(
-            &set, &in_body))
-        + " hole="
-        + to_string(geo_geometry_set_contains_point(
-            &set, &in_hole)));
-    println("geo area_km2="
-        + to_string(geo_geometry_set_area_km2(&set)));
+    println("geo contains body=" + to_string(geo_geometry_set_contains_point(
+        &set,
+        &in_body
+    )) + " hole=" + to_string(geo_geometry_set_contains_point(&set, &in_hole)));
+    println("geo area_km2=" + to_string(geo_geometry_set_area_km2(&set)));
 
     let txid = hex_bytes(&"b7e7a701bc34d686fa87dfae");
-    let resp = hex_bytes(
-        &"010100302112a442b7e7a701bc34d686fa87dfae8022000b7465737420766563746f72000001000800018055c0000201002000080001a147e112a643802800049a175145");
+    let resp = hex_bytes(&"010100302112a442b7e7a701bc34d686fa87dfae8022000b7465737420766563746f72000001000800018055c0000201002000080001a147e112a643802800049a175145");
     let stun = game_stun_parse_response(&resp, &txid);
-    println("stun ok=" + to_string(stun.ok)
-        + " mapped=" + stun.mapped_host
-        + ":" + to_string(stun.mapped_port));
+    println("stun ok=" + to_string(stun.ok) + " mapped=" + stun.mapped_host + ":"
+        + to_string(stun.mapped_port));
 
-    let camera = g3_camera_new(
-        g3_vec(0.0, 0.0, 5.0), g3_vec(0.0, 0.0, 0.0));
-    var scene = g3_scene_new(
-        camera, g3_vec(0.0, 0.0, 1.0), 0);
+    let camera = g3_camera_new(g3_vec(0.0, 0.0, 5.0), g3_vec(0.0, 0.0, 0.0));
+    var scene = g3_scene_new(camera, g3_vec(0.0, 0.0, 1.0), 0);
     var red = g3_material_new(16711680);
     red.roughness_mille = 1000;
     var green = g3_material_new(65280);
     green.roughness_mille = 1000;
     // Near red first: draw order must not matter now.
     g3_scene_add(&mut scene, quad(1.0, 0.5, 16711680), red);
-    g3_scene_add(&mut scene,
-        quad(0.0 - 1.0, 2.0, 65280), green);
+    g3_scene_add(&mut scene, quad(0.0 - 1.0, 2.0, 65280), green);
     var canvas = gfx_canvas_new(41, 41, 0);
     let drawn = g3_scene_render_depth(&mut canvas, &scene);
-    println("scene drawn=" + to_string(drawn)
-        + " centre=" + to_string(canvas.get_pixel(20, 20))
-        + " side=" + to_string(canvas.get_pixel(10, 20)));
+    println("scene drawn=" + to_string(drawn) + " centre=" + to_string(canvas.get_pixel(
+        20,
+        20
+    )) + " side=" + to_string(canvas.get_pixel(10, 20)));
 
     var granted: List<String> = ["log"];
     let audit = plugin_sandbox_audit(
         &"async fn go() -> Int { assert(1 == 1); return 0; }",
-        &granted);
-    println("plugin audit ok=" + to_string(audit.ok)
-        + " violations="
+        &granted
+    );
+    println("plugin audit ok=" + to_string(audit.ok) + " violations="
         + to_string(audit.violations.len()));
     return 0;
 }

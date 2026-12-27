@@ -18,8 +18,7 @@ fn main() -> Int {
         y = y + 1;
     }
     // SOF11 lossless arithmetic with DAC bounds L=2, U=5.
-    let dac = media_jpeg_encode_lossless_arith_planes_dac(
-        37, 29, 1, 8, 4, 0, 0, &samples, 2, 5);
+    let dac = media_jpeg_encode_lossless_arith_planes_dac(37, 29, 1, 8, 4, 0, 0, &samples, 2, 5);
     match media_jpeg_decode_result(&dac) {
         Ok(img) => {
             var bad = 0;
@@ -30,15 +29,15 @@ fn main() -> Int {
                 }
                 i = i + 1;
             }
-            println("sof11-dac bytes " + to_string(dac.len())
-                + " mismatches " + to_string(bad));
+            println("sof11-dac bytes " + to_string(dac.len()) + " mismatches " + to_string(bad));
         },
-        Err(e) => { println("sof11-dac error " + e); },
+        Err(e) => {
+            println("sof11-dac error " + e);
+        },
     };
     // Hierarchical DCT: half-resolution base frame, EXP,
     // differential frame.
-    let hier = media_jpeg_encode_hierarchical_dct_planes(
-        37, 29, 1, 8, false, 90, &samples);
+    let hier = media_jpeg_encode_hierarchical_dct_planes(37, 29, 1, 8, false, 90, &samples);
     match media_jpeg_decode_result(&hier) {
         Ok(img) => {
             var max_diff = 0;
@@ -53,15 +52,24 @@ fn main() -> Int {
                 }
                 i = i + 1;
             }
-            println("hierarchical-dct bytes " + to_string(hier.len())
-                + " maxdiff " + to_string(max_diff));
+            println("hierarchical-dct bytes " + to_string(hier.len()) + " maxdiff "
+                + to_string(max_diff));
         },
-        Err(e) => { println("hierarchical-dct error " + e); },
+        Err(e) => {
+            println("hierarchical-dct error " + e);
+        },
     };
     // Progressive arithmetic (SOF10) with restart markers
     // every 2 MCUs.
     let prog = media_jpeg_encode_progressive_arithmetic_planes_restart(
-        37, 29, 1, 8, 90, &samples, 2);
+        37,
+        29,
+        1,
+        8,
+        90,
+        &samples,
+        2
+    );
     match media_jpeg_decode_result(&prog) {
         Ok(img) => {
             var max_diff = 0;
@@ -76,10 +84,12 @@ fn main() -> Int {
                 }
                 i = i + 1;
             }
-            println("sof10-restart bytes " + to_string(prog.len())
-                + " maxdiff " + to_string(max_diff));
+            println("sof10-restart bytes " + to_string(prog.len()) + " maxdiff "
+                + to_string(max_diff));
         },
-        Err(e) => { println("sof10-restart error " + e); },
+        Err(e) => {
+            println("sof10-restart error " + e);
+        },
     };
     return 0;
 }

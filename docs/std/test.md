@@ -88,9 +88,13 @@ body that hangs hangs the suite (per-file timeouts are
 `yevc test`'s job, YEV_TEST_TIMEOUT_MS). No network, no
 ambient authority beyond the snapshot directory.
 
+## Status
+
+**(2) complete except deferred device/platform proof** — component `log/test`; audit basis: closure16-d (2) list #21. See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/test.yev";
@@ -110,7 +114,7 @@ Runnable as `yevc run examples/std/test.yev` (verified by `scripts/check_closure
 // failed=0
 import "../../std/test.yev";
 
-fn checks(ctx: &mut TestContext) -> Unit {
+fn checks(ctx: & mut TestContext) -> Unit {
     assertTrue(ctx, 1 + 1 == 2);
     assertFalse(ctx, 1 == 2);
 }

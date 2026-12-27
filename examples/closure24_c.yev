@@ -4,23 +4,26 @@
 // whitespace, deferred ATTLIST defaults) and streamed /
 // raised toml bigint caps, used the way an app would.
 import "../std/toml.yev";
+
 import "../std/xml.yev";
 
 fn bv(s: &String) -> TomlValue {
     return match toml_bigint_canonical(s) {
         Some(v) => v,
-        None => toml_integer(0)
+        None => toml_integer(0),
     };
 }
+
 fn show_big(label: &String, v: Option<TomlValue>) -> Unit {
     println(label + "=" + match v {
         Some(x) => match toml_as_bigint_string(&x) {
             Some(t) => t,
-            None => "?"
+            None => "?",
         },
-        None => "none"
+        None => "none",
     });
 }
+
 fn show_doc(label: &String, src: &String) -> Unit {
     match xml_parse_dtd_strict(src) {
         Ok(doc) => {
@@ -32,7 +35,9 @@ fn show_doc(label: &String, src: &String) -> Unit {
                 i = i + 1;
             }
         },
-        Err(e) => { println(label + "-error=" + e); }
+        Err(e) => {
+            println(label + "-error=" + e);
+        },
     };
 }
 
@@ -40,63 +45,51 @@ fn main() -> Int {
     // A catalogue document: deterministic content model,
     // xml:id / xml:lang / xml:space, and an unparsed
     // entity naming the cover image (recorded, not fetched).
-    let catalogue = "<!DOCTYPE catalogue ["
-        + "<!ELEMENT catalogue (book+)>"
-        + "<!ELEMENT book EMPTY>"
-        + "<!NOTATION jpeg SYSTEM \"image/jpeg\">"
+    let catalogue = "<!DOCTYPE catalogue [" + "<!ELEMENT catalogue (book+)>"
+        + "<!ELEMENT book EMPTY>" + "<!NOTATION jpeg SYSTEM \"image/jpeg\">"
         + "<!ENTITY cover SYSTEM \"cover.jpg\" NDATA jpeg>"
-        + "<!ATTLIST catalogue xml:lang CDATA #IMPLIED "
-        + "xml:space (default|preserve) #IMPLIED>"
-        + "<!ATTLIST book xml:id ID #REQUIRED "
-        + "pic ENTITY #IMPLIED>]>"
+        + "<!ATTLIST catalogue xml:lang CDATA #IMPLIED " + "xml:space (default|preserve) #IMPLIED>"
+        + "<!ATTLIST book xml:id ID #REQUIRED " + "pic ENTITY #IMPLIED>]>"
         + "<catalogue xml:lang=\"en\" xml:space=\"preserve\">"
         + "<book xml:id=\"b1\" pic=\"cover\"/></catalogue>";
     show_doc(&"catalogue", &catalogue);
     // The same shape with an ambiguous content model and a
     // duplicate xml:id: both are named validity errors.
-    let ambiguous = "<!DOCTYPE r [<!ELEMENT r (a*,a)>"
-        + "<!ELEMENT a EMPTY>"
-        + "<!ATTLIST a xml:id ID #IMPLIED>]>"
-        + "<r><a xml:id=\"x\"/><a xml:id=\"x\"/></r>";
+    let ambiguous = "<!DOCTYPE r [<!ELEMENT r (a*,a)>" + "<!ELEMENT a EMPTY>"
+        + "<!ATTLIST a xml:id ID #IMPLIED>]>" + "<r><a xml:id=\"x\"/><a xml:id=\"x\"/></r>";
     show_doc(&"ambiguous", &ambiguous);
-    println("deterministic=" + to_string(
-        xml_content_model_deterministic(&"(a,(b|c)*,d)")));
-    let decl = xml_declaration_info(
-        &"<?xml version=\"1.0\" standalone=\"yes\"?><r/>");
+    println("deterministic=" + to_string(xml_content_model_deterministic(&"(a,(b|c)*,d)")));
+    let decl = xml_declaration_info(&"<?xml version=\"1.0\" standalone=\"yes\"?><r/>");
     println("standalone=" + decl.standalone);
     // A huge ATTLIST default for an element type that never
     // occurs no longer fails the parse against the cap.
-    let deferred = "<!DOCTYPE r ["
-        + "<!ENTITY a \"xxxxxxxxxx\">"
-        + "<!ENTITY b \"&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;\">"
-        + "<!ELEMENT r EMPTY><!ELEMENT q EMPTY>"
+    let deferred = "<!DOCTYPE r [" + "<!ENTITY a \"xxxxxxxxxx\">"
+        + "<!ENTITY b \"&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;\">" + "<!ELEMENT r EMPTY><!ELEMENT q EMPTY>"
         + "<!ATTLIST q v CDATA \"&b;\">]><r/>";
-    match xml_parse_dtd_strict_limited(
-            &deferred, 0 - 1, 256, 50) {
-        Ok(doc) => println("deferred-valid="
-            + to_string(doc.valid) + " expanded="
+    match xml_parse_dtd_strict_limited(&deferred, 0 - 1, 256, 50) {
+        Ok(doc) => println("deferred-valid=" + to_string(doc.valid) + " expanded="
             + to_string(doc.expanded_bytes)),
-        Err(e) => println("deferred-error=" + e)
+        Err(e) => println("deferred-error=" + e),
     };
 
     // Modular power with the exponent streamed in chunks:
     // no exponent-length cap, memory follows the modulus.
-    var stream = match toml_bigint_pow_mod_stream_new(
-            &bv(&"12345"), false, &bv(&"1000000007")) {
+    var stream = match toml_bigint_pow_mod_stream_new(&bv(&"12345"), false, &bv(&"1000000007")) {
         Some(v) => v,
-        None => { return 1; }
+        None => {
+            return 1;
+        },
     };
-    println("chunk-1=" + to_string(
-        toml_bigint_pow_mod_stream_update(
-            &mut stream, &"99999999999999999999")));
-    println("chunk-2=" + to_string(
-        toml_bigint_pow_mod_stream_update(
-            &mut stream, &"99999999999999999999")));
-    show_big(&"pow-mod-stream",
-        toml_bigint_pow_mod_stream_finish(&stream));
-    show_big(&"pow-mod-text", toml_bigint_pow_mod_text(
-        &bv(&"2"), &"-3", &bv(&"5")));
-    show_big(&"from-bytes", toml_bigint_from_bytes_unbounded(
-        &[255, 0, 1], &"big", true));
+    println("chunk-1=" + to_string(toml_bigint_pow_mod_stream_update(
+        &mut stream,
+        &"99999999999999999999"
+    )));
+    println("chunk-2=" + to_string(toml_bigint_pow_mod_stream_update(
+        &mut stream,
+        &"99999999999999999999"
+    )));
+    show_big(&"pow-mod-stream", toml_bigint_pow_mod_stream_finish(&stream));
+    show_big(&"pow-mod-text", toml_bigint_pow_mod_text(&bv(&"2"), &"-3", &bv(&"5")));
+    show_big(&"from-bytes", toml_bigint_from_bytes_unbounded(&[255, 0, 1], &"big", true));
     return 0;
 }

@@ -21,9 +21,13 @@ runtime's literal handling; callers in std/text.yev fetch each
 table once per public operation and pass it by reference.
 Permissions: none.
 
+## Status
+
+**(1) complete in full here** — component `text`; audit basis: closure16-d ch.20 (1); closure-text.md. See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/text_unicode.yev";

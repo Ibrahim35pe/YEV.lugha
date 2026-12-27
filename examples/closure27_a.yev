@@ -6,30 +6,35 @@
 //   yevc run examples/closure27_a.yev
 
 import "../std/markdown.yev";
+
 import "../std/crypto.yev";
+
 import "../std/supervision.yev";
 
 actor Worker {
     done: Int,
-    fn work(self: &mut Self) -> Unit {
+    fn work(self: & mut Self) -> Unit {
         self.done = self.done + 1;
     }
-    fn explode(self: &mut Self) -> Unit {
+    fn explode(self: & mut Self) -> Unit {
         self.done = self.done + 100;
         panic(&"worker exploded");
     }
-    fn spin(self: &mut Self) -> Unit {
+    fn spin(self: & mut Self) -> Unit {
         var x = 0;
-        while true { x = x + 1; }
+        while true {
+            x = x + 1;
+        }
         self.done = x;
     }
-    fn count(self: &Self) -> Int { return self.done; }
+    fn count(self: &Self) -> Int {
+        return self.done;
+    }
 }
 
 fn main() -> Int {
     // Emoji: Unicode names and GitHub aliases alike.
-    println(md_to_html(
-        &"# Ship it :rocket:\n\n:+1: :grinning_face: :flag_egypt: :waving_hand_medium_skin_tone:\n"));
+    println(md_to_html(&"# Ship it :rocket:\n\n:+1: :grinning_face: :flag_egypt: :waving_hand_medium_skin_tone:\n"));
     println(md_emoji_count());
 
     // A panicking handler stops the actor, not the
@@ -57,11 +62,13 @@ fn main() -> Int {
 
     // AES-GCM zero vector (SP 800-38D test case 2),
     // through the branchless S-box / masked GHASH paths.
-    let key: List<Int> = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
-    let nonce: List<Int> = [0,0,0,0,0,0,0,0,0,0,0,0];
-    let pt: List<Int> = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+    let key: List<Int> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let nonce: List<Int> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let pt: List<Int> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let sealed = match aes_gcm_encrypt(&key, &nonce, &pt, &[]) {
-        Some(v) => v, None => [] };
+        Some(v) => v,
+        None => [],
+    };
     println(sealed.len());
     println(sealed[0]);
     println("survived");

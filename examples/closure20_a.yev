@@ -5,6 +5,7 @@
 // initializer (model bytes built with a tiny protobuf
 // writer, as an exporter would emit).
 import "../std/markdown.yev";
+
 import "../std/ml.yev";
 
 fn ld(field: Int, payload: &String) -> String {
@@ -15,8 +16,7 @@ fn ld(field: Int, payload: &String) -> String {
         len = len / 128;
     }
     encoded = encoded + byte_string(len);
-    return byte_string(field * 8 + 2) + encoded
-        + payload.slice(0, payload.len());
+    return byte_string(field * 8 + 2) + encoded + payload.slice(0, payload.len());
 }
 
 fn vi(field: Int, value: Int) -> String {
@@ -24,26 +24,26 @@ fn vi(field: Int, value: Int) -> String {
 }
 
 fn main() -> Int {
-    print(md_to_html(
-        &"~~a *b* c~~ and *a ~~b* c~~ ==hi==\n"));
+    print(md_to_html(&"~~a *b* c~~ and *a ~~b* c~~ ==hi==\n"));
     // SparseTensorProto: values [5.0] at (0,1) of 2x2.
     // float32 5.0 little-endian bytes: 00 00 a0 40.
-    let values = vi(1, 1) + vi(2, 1)
-        + ld(4, &(byte_string(0) + byte_string(0)
-            + byte_string(160) + byte_string(64)))
-        + ld(8, &"w");
-    let indices = vi(1, 1) + vi(1, 2) + vi(2, 7)
-        + vi(7, 0) + vi(7, 1) + ld(8, &"wi");
-    let sparse = ld(1, &values) + ld(2, &indices)
-        + vi(3, 2) + vi(3, 2);
-    let add = ld(1, &"x") + ld(1, &"w") + ld(2, &"y")
-        + ld(4, &"Add");
-    let graph = ld(1, &add) + ld(11, &ld(1, &"x"))
-        + ld(12, &ld(1, &"y")) + ld(15, &sparse);
+    let values = vi(
+        1,
+        1
+    ) + vi(
+        2,
+        1
+    ) + ld(
+        4,
+        &(byte_string(0) + byte_string(0) + byte_string(160) + byte_string(64))
+    ) + ld(8, &"w");
+    let indices = vi(1, 1) + vi(1, 2) + vi(2, 7) + vi(7, 0) + vi(7, 1) + ld(8, &"wi");
+    let sparse = ld(1, &values) + ld(2, &indices) + vi(3, 2) + vi(3, 2);
+    let add = ld(1, &"x") + ld(1, &"w") + ld(2, &"y") + ld(4, &"Add");
+    let graph = ld(1, &add) + ld(11, &ld(1, &"x")) + ld(12, &ld(1, &"y")) + ld(15, &sparse);
     let model = ml_onnx_parse(&(vi(1, 8) + ld(7, &graph)));
     println(model.ok);
-    let r = ml_onnx_run(&model, &"x", &[2, 2],
-        &[1.0, 2.0, 3.0, 4.0]);
+    let r = ml_onnx_run(&model, &"x", &[2, 2], &[1.0, 2.0, 3.0, 4.0]);
     println(r.ok);
     var i = 0;
     while i < r.data.len() {

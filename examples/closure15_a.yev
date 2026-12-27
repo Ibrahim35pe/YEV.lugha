@@ -7,9 +7,11 @@
 // scripts/check_closure15_a.py.)
 // Run: ./target/release/yevc build \
 //        examples/closure15_a.yev \
-//        -o /tmp/closure15_a && /tmp/closure15_a
+//        -o ./closure15_a && ./closure15_a
 import "../std/vision.yev";
+
 import "../std/audio.yev";
+
 import "../std/ml.yev";
 
 fn main() -> Int {
@@ -20,30 +22,20 @@ fn main() -> Int {
     var state = 987654321;
     var blob = 0;
     while blob < 60 {
-        state = (state * 1103515245 + 12345)
-            % 2147483648;
+        state = (state * 1103515245 + 12345) % 2147483648;
         let cx = 25 + state % 110;
-        state = (state * 1103515245 + 12345)
-            % 2147483648;
+        state = (state * 1103515245 + 12345) % 2147483648;
         let cy = 25 + state % 110;
-        state = (state * 1103515245 + 12345)
-            % 2147483648;
+        state = (state * 1103515245 + 12345) % 2147483648;
         let radius = 2 + state % 5;
         var y = cy - radius * 3;
         while y <= cy + radius * 3 {
             var x = cx - radius * 3;
             while x <= cx + radius * 3 {
-                if x >= 0 && x < 160 && y >= 0
-                    && y < 160 {
-                    let d2 = toFloat(
-                        (x - cx) * (x - cx)
-                            + (y - cy) * (y - cy));
-                    let add = toInt(200.0 * vision_exp(
-                        0.0 - d2
-                            / toFloat(2 * radius
-                                * radius)));
-                    var v = scene.pixels[y * 160 + x]
-                        + add;
+                if x >= 0 && x < 160 && y >= 0 && y < 160 {
+                    let d2 = toFloat((x - cx) * (x - cx) + (y - cy) * (y - cy));
+                    let add = toInt(200.0 * vision_exp(0.0 - d2 / toFloat(2 * radius * radius)));
+                    var v = scene.pixels[y * 160 + x] + add;
                     if v > 255 {
                         v = 255;
                     }
@@ -55,14 +47,10 @@ fn main() -> Int {
         }
         blob = blob + 1;
     }
-    let moved = vision_rotate_scale(
-        &scene, 20000, 1200, 5, 0 - 3);
-    let query = vision_sift_keypoints_refined_lowe(
-        &scene, 200, false);
-    let train = vision_sift_keypoints_refined_lowe(
-        &moved, 200, false);
-    let matches = vision_match_keypoints_f(
-        &query, &train, 750, true);
+    let moved = vision_rotate_scale(&scene, 20000, 1200, 5, 0 - 3);
+    let query = vision_sift_keypoints_refined_lowe(&scene, 200, false);
+    let train = vision_sift_keypoints_refined_lowe(&moved, 200, false);
+    let matches = vision_match_keypoints_f(&query, &train, 750, true);
     print("lowe keypoints ");
     print(query.len());
     print(" ");
@@ -77,20 +65,15 @@ fn main() -> Int {
     var filtered = 0.0;
     state = 24680;
     while i < 4096 {
-        state = (state * 1103515245 + 12345)
-            % 2147483648;
+        state = (state * 1103515245 + 12345) % 2147483648;
         let noise = toFloat(state % 30000 - 15000);
         filtered = 0.65 * filtered + 0.35 * noise;
-        let v = filtered + 3000.0 * audio_sin(
-            6.283185307179586 * 554.0
-                * toFloat(i) / 44100.0);
+        let v = filtered + 3e3 * audio_sin(6.283185307179586 * 554.0 * toFloat(i) / 44100.0);
         buf.samples.push(toInt(v));
         i = i + 1;
     }
-    let apodized = audio_flac_encode_lpc_apodization(
-        &buf);
-    let exhaustive = audio_flac_encode_exhaustive(
-        &buf);
+    let apodized = audio_flac_encode_lpc_apodization(&buf);
+    let exhaustive = audio_flac_encode_exhaustive(&buf);
     print("flac apodization ");
     print(apodized.len());
     print(" exhaustive ");
@@ -99,6 +82,6 @@ fn main() -> Int {
     // ML: erf through the scalar helper the ONNX Erf /
     // exact-Gelu ops use.
     print("erf(0.5) x1000000 ");
-    println(toInt(ml_onnx_erf(0.5) * 1000000.0 + 0.5));
+    println(toInt(ml_onnx_erf(0.5) * 1e6 + 0.5));
     return 0;
 }

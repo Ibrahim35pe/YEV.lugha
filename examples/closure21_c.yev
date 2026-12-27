@@ -1,21 +1,29 @@
 // Closure21 track C outside-developer trial: stage-9 format
 // units used the way an app developer would combine them.
 import "../std/encoding.yev";
+
 import "../std/hash.yev";
+
 import "../std/random.yev";
+
 import "../std/decimal.yev";
+
 import "../std/url.yev";
+
 import "../std/toml.yev";
+
 import "../std/xml.yev";
+
 import "../std/ini.yev";
 
 fn show(label: &String, value: &String) -> Unit {
     println(label + "=" + value);
 }
+
 fn opt_text(value: Option<String>) -> String {
     return match value {
         Some(v) => v,
-        None => "none"
+        None => "none",
     };
 }
 
@@ -28,47 +36,48 @@ fn main() -> Int {
     show(&"crockford", &opt_text(crockford_encode(&"hi")));
 
     // Config-driven hash choice cannot pick MD5 silently.
-    show(&"md5-gated", &opt_text(hash_hex_by_name(
-        &"md5", &"abc", false)));
-    show(&"sha512-256", &opt_text(hash_hex_by_name(
-        &"SHA-512/256", &"abc", false)));
+    show(&"md5-gated", &opt_text(hash_hex_by_name(&"md5", &"abc", false)));
+    show(&"sha512-256", &opt_text(hash_hex_by_name(&"SHA-512/256", &"abc", false)));
 
     // Extended decimal: signed zero and Infinity are values.
     let neg_zero = decimalx_parse(&"-0.00");
     match neg_zero {
         Some(x) => {
             show(&"neg-zero", &decimalx_to_string(&x));
-            let inv = decimalx_div(
-                &decimalx_from_int(1), &x, 10, 0);
+            let inv = decimalx_div(&decimalx_from_int(1), &x, 10, 0);
             match inv {
                 Some(v) => {
-                    show(&"one-over-neg-zero",
-                        &decimalx_to_string(&v));
+                    show(&"one-over-neg-zero", &decimalx_to_string(&v));
                 },
-                None => { println("none"); }
+                None => {
+                    println("none");
+                },
             };
         },
-        None => { println("none"); }
+        None => {
+            println("none");
+        },
     };
 
     // Browser-style IPv4 host canonicalisation.
-    show(&"url", &opt_text(url_whatwg_normalize(
-        &"http://0x7f.1:80/a/../b")));
+    show(&"url", &opt_text(url_whatwg_normalize(&"http://0x7f.1:80/a/../b")));
 
     // A config integer beyond Int range, kept exactly.
-    match toml_parse_with_bigints(
-        &"big = 0xFFFFFFFFFFFFFFFFFF\n") {
+    match toml_parse_with_bigints(&"big = 0xFFFFFFFFFFFFFFFFFF\n") {
         Ok(doc) => {
             match toml_get(&doc, &"big") {
                 Some(v) => {
-                    show(&"bigint",
-                        &opt_text(toml_as_bigint_string(&v)));
+                    show(&"bigint", &opt_text(toml_as_bigint_string(&v)));
                 },
-                None => { println("none"); }
+                None => {
+                    println("none");
+                },
             };
             print(toml_stringify(&doc));
         },
-        Err(e) => { println(e); }
+        Err(e) => {
+            println(e);
+        },
     };
 
     // Internal DTD entity, expanded under the budget.
@@ -76,7 +85,9 @@ fn main() -> Int {
         Ok(root) => {
             show(&"xml", &xml_text_content(&root));
         },
-        Err(e) => { println(e); }
+        Err(e) => {
+            println(e);
+        },
     };
 
     // Lenient INI: last duplicate wins.
@@ -85,7 +96,9 @@ fn main() -> Int {
             show(&"ini", &opt_text(ini_get(&cfg, &"s", &"k")));
             print(ini_format_with_options(&cfg, 61, false));
         },
-        Err(e) => { println(e); }
+        Err(e) => {
+            println(e);
+        },
     };
     return 0;
 }

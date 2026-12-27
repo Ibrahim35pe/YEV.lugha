@@ -6,8 +6,8 @@
 // relaxation (`yevc check --prove-contracts
 // examples/closure18_c.yev`).
 //
-// Build: yevc build examples/closure18_c.yev -o /tmp/c18c
-// Run:   /tmp/c18c /tmp/c18c.db
+// Build: yevc build examples/closure18_c.yev -o ./c18c
+// Run:   ./c18c ./c18c.db
 import "../std/sqlite_write.yev";
 
 // Virtual associated method: every concrete Shape
@@ -16,9 +16,12 @@ abstract class Shape {
     pub abstract fn make() -> Shape;
     pub abstract fn area(self: &Self) -> Int;
 }
+
 class Circle extends Shape {
     pub r: Int,
-    pub init(r: Int) { return Circle { r: r }; }
+    pub init(r: Int) {
+        return Circle { r: r };
+    }
     pub override fn make() -> Circle {
         return Circle { r: 2 };
     }
@@ -26,9 +29,12 @@ class Circle extends Shape {
         return self.r * self.r * 3;
     }
 }
+
 class Square extends Shape {
     pub s: Int,
-    pub init(s: Int) { return Square { s: s }; }
+    pub init(s: Int) {
+        return Square { s: s };
+    }
     pub override fn make() -> Square {
         return Square { s: 3 };
     }
@@ -38,22 +44,21 @@ class Square extends Shape {
 }
 
 fn square_nonneg(x: Int) -> Int
-    ensures result >= 0
-{
+    ensures result >= 0 {
     return x * x;
 }
+
 fn remainder_bit(x: Int) -> Int
     requires x >= 0
     ensures result >= 0
-    ensures result <= 1
-{
+    ensures result <= 1 {
     return x % 2;
 }
+
 fn half_at_most(x: Int) -> Int
     requires x >= 0
     ensures result >= 0
-    ensures result * 2 <= x
-{
+    ensures result * 2 <= x {
     return x / 2;
 }
 
@@ -68,59 +73,50 @@ fn cols(names: List<String>) -> List<SqliteWColumn> {
 }
 
 fn main() -> Int {
-    println("circle area "
-        + to_string(Circle::make().area()));
-    println("square area "
-        + to_string(Square::make().area()));
-    println("square_nonneg(-7) "
-        + to_string(square_nonneg(0 - 7)));
-    println("remainder_bit(41) "
-        + to_string(remainder_bit(41)));
-    println("half_at_most(41) "
-        + to_string(half_at_most(41)));
+    println("circle area " + to_string(Circle::make().area()));
+    println("square area " + to_string(Square::make().area()));
+    println("square_nonneg(-7) " + to_string(square_nonneg(0 - 7)));
+    println("remainder_bit(41) " + to_string(remainder_bit(41)));
+    println("half_at_most(41) " + to_string(half_at_most(41)));
 
     var db = sqlitew_create(&arg(1), 512);
-    if !db.ok { println(db.error); return 1; }
+    if !db.ok {
+        println(db.error);
+        return 1;
+    }
     var no_pk: List<String> = [];
-    var ok = sqlitew_create_table(&mut db, &"t",
+    var ok = sqlitew_create_table(
+        &mut db,
+        &"t",
         cols(["id", "g", "x"]),
-        sqlitew_copy_strings(&no_pk));
+        sqlitew_copy_strings(&no_pk)
+    );
     var rows: List<List<SqliteValue>> = [];
-    rows.push([sqlitew_int(1), sqlitew_int(1),
-        sqlitew_int(10)]);
-    rows.push([sqlitew_int(2), sqlitew_int(1),
-        sqlitew_int(20)]);
-    rows.push([sqlitew_int(3), sqlitew_int(1),
-        sqlitew_int(20)]);
-    rows.push([sqlitew_int(4), sqlitew_int(2),
-        sqlitew_int(5)]);
-    rows.push([sqlitew_int(5), sqlitew_int(2),
-        sqlitew_null()]);
-    ok = ok && sqlitew_insert_many(
-        &mut db, &"t", rows).ok;
+    rows.push([sqlitew_int(1), sqlitew_int(1), sqlitew_int(10)]);
+    rows.push([sqlitew_int(2), sqlitew_int(1), sqlitew_int(20)]);
+    rows.push([sqlitew_int(3), sqlitew_int(1), sqlitew_int(20)]);
+    rows.push([sqlitew_int(4), sqlitew_int(2), sqlitew_int(5)]);
+    rows.push([sqlitew_int(5), sqlitew_int(2), sqlitew_null()]);
+    ok = ok && sqlitew_insert_many(&mut db, &"t", rows).ok;
     var out_cols: List<SqliteWColumn> = [];
     out_cols.push(sqlitew_column(&"id", &"INTEGER"));
     out_cols.push(sqlitew_column(&"msg", &"TEXT"));
     var pk: List<String> = [];
     pk.push("id");
-    ok = ok && sqlitew_create_table(&mut db, &"out",
-        out_cols, sqlitew_copy_strings(&pk));
-    ok = ok && sqlitew_create_table(&mut db, &"trig",
-        cols(["id", "z"]), sqlitew_copy_strings(&pk));
-    ok = ok && sqlitew_create_virtual_table(
-        &mut db, &"st", &"dbstat", &"");
-    if !ok { println("setup " + db.error); return 1; }
+    ok = ok && sqlitew_create_table(&mut db, &"out", out_cols, sqlitew_copy_strings(&pk));
+    ok = ok && sqlitew_create_table(&mut db, &"trig", cols(["id", "z"]), sqlitew_copy_strings(&pk));
+    ok = ok && sqlitew_create_virtual_table(&mut db, &"st", &"dbstat", &"");
+    if !ok {
+        println("setup " + db.error);
+        return 1;
+    }
     // Window functions in a trigger subquery: running
     // total per group plus rank, as one text row.
-    let trig = "CREATE TRIGGER go AFTER INSERT ON trig "
-        + "BEGIN INSERT INTO out VALUES (1, ("
+    let trig = "CREATE TRIGGER go AFTER INSERT ON trig " + "BEGIN INSERT INTO out VALUES (1, ("
         + "SELECT group_concat(id || ':' || rn || ':' "
-        + "|| coalesce(cast(s AS TEXT), '~') || ':' "
-        + "|| rk, ',' ORDER BY id) FROM ("
-        + "SELECT id, row_number() OVER w AS rn, "
-        + "sum(x) OVER (w ORDER BY x) AS s, "
-        + "rank() OVER (ORDER BY x) AS rk FROM t "
-        + "WINDOW w AS (PARTITION BY g)))); END";
+        + "|| coalesce(cast(s AS TEXT), '~') || ':' " + "|| rk, ',' ORDER BY id) FROM ("
+        + "SELECT id, row_number() OVER w AS rn, " + "sum(x) OVER (w ORDER BY x) AS s, "
+        + "rank() OVER (ORDER BY x) AS rk FROM t " + "WINDOW w AS (PARTITION BY g)))); END";
     if !sqlitew_create_trigger(&mut db, &trig) {
         println("trigger " + db.error);
         return 1;
@@ -129,22 +125,17 @@ fn main() -> Int {
     fire.push(sqlitew_int(1));
     fire.push(sqlitew_int(0));
     let fired = sqlitew_insert(&mut db, &"trig", fire);
-    println("window fired=" + to_string(fired.ok)
-        + " err=" + db.error);
+    println("window fired=" + to_string(fired.ok) + " err=" + db.error);
     // dbstat rows through the writer API.
     let stat_rows = sqlitew_rows(&mut db, &"st");
-    println("dbstat rows "
-        + to_string(stat_rows.len())
-        + " err=" + db.error);
+    println("dbstat rows " + to_string(stat_rows.len()) + " err=" + db.error);
     var i = 0;
     while i < stat_rows.len() {
         let v = &stat_rows[i].record.values;
         if v[0].s == "t" {
-            println("dbstat t " + v[1].s + " page "
-                + to_string(v[2].i) + " " + v[3].s
-                + " ncell " + to_string(v[4].i)
-                + " payload " + to_string(v[5].i)
-                + " unused " + to_string(v[6].i));
+            println("dbstat t " + v[1].s + " page " + to_string(v[2].i) + " " + v[3].s + " ncell "
+                + to_string(v[4].i) + " payload " + to_string(v[5].i) + " unused "
+                + to_string(v[6].i));
         }
         i = i + 1;
     }

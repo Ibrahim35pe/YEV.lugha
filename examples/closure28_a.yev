@@ -8,12 +8,17 @@
 //   yevc run examples/closure28_a.yev -- song.m4a
 
 import "../std/markdown.yev";
+
 import "../std/audio.yev";
 
 fn read_all(path: String) -> String {
     match read_file(&path) {
-        Ok(v) => { return v; },
-        Err(e) => { return ""; }
+        Ok(v) => {
+            return v;
+        },
+        Err(e) => {
+            return "";
+        },
     };
 }
 
@@ -21,12 +26,10 @@ fn main() -> Int {
     // Blocks and inlines the official suite exercises:
     // setext heading, nested loose list, reference link
     // with a multiline title, code span spacing.
-    println(md_to_html(
-        &"Title *one*\n===\n\n- foo\n\n      bar\n\n[foo]: /url '\ntitle\nline'\n\n[foo] and `code  \nspan`\n"));
+    println(md_to_html(&"Title *one*\n===\n\n- foo\n\n      bar\n\n[foo]: /url '\ntitle\nline'\n\n[foo] and `code  \nspan`\n"));
     // Blockquote lazy continuation, thematic break
     // interrupting a list, Unicode reference labels.
-    println(md_to_html(
-        &"> foo\nbar\n===\n\n* Foo\n* * *\n* Bar\n\n[ΑΓΩ]: /φου\n\n[αγω]\n"));
+    println(md_to_html(&"> foo\nbar\n===\n\n* Foo\n* * *\n* Bar\n\n[ΑΓΩ]: /φου\n\n[αγω]\n"));
     // The documented extension: a bare URL linkifies
     // (plain CommonMark example 611 leaves it as text).
     println(md_to_html(&"https://example.com\n"));

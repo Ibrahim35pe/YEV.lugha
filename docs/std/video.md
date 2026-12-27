@@ -28,9 +28,13 @@ silently keeps recording past the user's limit.
 explicit and counted, and export refuses to upscale unless
 the caller explicitly allows inventing pixels.
 
+## Status
+
+**(2) complete except deferred device/platform proof** — component `video`; audit basis: closure16-d (2) list #10. See [STATUS.md](STATUS.md) for all units and how the audit counter reconciles.
+
 ## Use
 
-Import paths in YEV are relative to the importing file. From `examples/std/`, the example below imports:
+Import paths in YEV are relative to the importing file. From `examples/std/`, an example imports:
 
 ```text
 import "../../std/video.yev";
@@ -102,6 +106,8 @@ codec=h264
 - `struct VidQoe`
 - `struct VidHlsKey`
 - `struct VidByteRange`
+- `struct Vid17TimelineEntry`
+- `struct Vid18Box`
 
 ## Constants
 
@@ -109,7 +115,7 @@ codec=h264
 
 ## Functions
 
-165 top-level functions. Methods on the types above are documented by their declarations in `std/video.yev` and by `yevc doc std/video.yev`.
+179 top-level functions. Methods on the types above are documented by their declarations in `std/video.yev` and by `yevc doc std/video.yev`.
 
 ```text
 fn vid_copy(s: &String) -> String
@@ -277,4 +283,18 @@ fn vid_byterange_resolve(range: &VidByteRange, previous_end: Int) -> (Int, Int)
 fn vid_days_from_civil(year: Int, month: Int, day: Int) -> Int
 fn vid_pdt_number(text: &String, start: Int, count: Int) -> Int
 fn vid_hls_program_date_time_ms(line: &String) -> Int
+fn vid16_pad(value: Int, width: Int) -> String
+fn vid16_dash_template_expand(template: &String, representation: &String, number: Int, bandwidth: Int, time: Int) -> String
+fn vid17_timeline_valid( entries: &List<Vid17TimelineEntry>, period_duration: Int) -> Bool
+fn vid17_timeline_entry_count( entries: &List<Vid17TimelineEntry>, period_duration: Int, index: Int) -> Int
+fn vid17_timeline_segment_count( entries: &List<Vid17TimelineEntry>, period_duration: Int) -> Int
+fn vid17_timeline_segment_start( entries: &List<Vid17TimelineEntry>, period_duration: Int, number: Int) -> Int
+fn vid18_box_bad() -> Vid18Box
+fn vid18_u32be(data: &String, at: Int) -> Int
+fn vid18_box_header(data: &String, offset: Int) -> Vid18Box
+fn vid18_timeline_index_at_time( entries: &List<Vid17TimelineEntry>, period_duration: Int, t: Int) -> Int
+fn vid19_box_walk(data: &String) -> List<Int>
+fn vid19_ftyp_brand_supported(data: &String, brand: &String) -> Bool
+fn vid20_child_box_count(data: &String, parent_type: &String) -> Int
+fn vid20_mvhd(data: &String) -> List<Int>
 ```

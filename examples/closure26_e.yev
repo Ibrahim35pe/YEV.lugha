@@ -12,26 +12,29 @@ import "../std/xml.yev";
 fn show(label: &String, src: &String) -> Unit {
     match xml_parse_dtd_strict_limited(src, 0 - 1, 256, 50) {
         Ok(doc) => {
-            println(label + " valid=" + to_string(doc.valid)
-                + " expanded=" + to_string(doc.expanded_bytes));
+            println(label + " valid=" + to_string(doc.valid) + " expanded="
+                + to_string(doc.expanded_bytes));
             var i = 0;
             while i < doc.errors.len() {
                 println(label + " error: " + doc.errors[i]);
                 i = i + 1;
             }
         },
-        Err(e) => { println(label + " parse error: " + e); }
+        Err(e) => {
+            println(label + " parse error: " + e);
+        },
     };
 }
 
 fn main() -> Int {
-    let decls = "<!ENTITY a \"xxxxxxxxxx\">"
-        + "<!ENTITY b \"&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;\">";
+    let decls = "<!ENTITY a \"xxxxxxxxxx\">" + "<!ENTITY b \"&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;\">";
     // 100 x's as an NMTOKEN default on an element type
     // that never occurs: legal, decided past the cap.
-    show(&"nmtoken", &("<!DOCTYPE r [" + decls
-        + "<!ELEMENT r EMPTY><!ELEMENT q EMPTY>"
-        + "<!ATTLIST q v NMTOKEN \"&b;\">]><r/>"));
+    show(
+        &"nmtoken",
+        &("<!DOCTYPE r [" + decls + "<!ELEMENT r EMPTY><!ELEMENT q EMPTY>"
+            + "<!ATTLIST q v NMTOKEN \"&b;\">]><r/>")
+    );
     // #FIXED 100 x's: the instance value is compared
     // by streaming, equal here, unequal below.
     var xs = "";
@@ -40,13 +43,15 @@ fn main() -> Int {
         xs = xs + "x";
         i = i + 1;
     }
-    show(&"fixed-equal", &("<!DOCTYPE r [" + decls
-        + "<!ELEMENT r EMPTY>"
-        + "<!ATTLIST r v CDATA #FIXED \"&b;\">]>"
-        + "<r v=\"" + xs + "\"/>"));
-    show(&"fixed-unequal", &("<!DOCTYPE r [" + decls
-        + "<!ELEMENT r EMPTY>"
-        + "<!ATTLIST r v CDATA #FIXED \"&b;\">]>"
-        + "<r v=\"hi\"/>"));
+    show(
+        &"fixed-equal",
+        &("<!DOCTYPE r [" + decls + "<!ELEMENT r EMPTY>" + "<!ATTLIST r v CDATA #FIXED \"&b;\">]>"
+            + "<r v=\"" + xs + "\"/>")
+    );
+    show(
+        &"fixed-unequal",
+        &("<!DOCTYPE r [" + decls + "<!ELEMENT r EMPTY>" + "<!ATTLIST r v CDATA #FIXED \"&b;\">]>"
+            + "<r v=\"hi\"/>")
+    );
     return 0;
 }
