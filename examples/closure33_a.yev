@@ -1,0 +1,40 @@
+// Closure batch 33 track A outside-developer example:
+// per-capability entries (@entry-for, no default @entry),
+// stored handlers, isolation plan entry selection, and
+// sandbox audit on upgrade.
+// Build and run: yevc run examples/closure33_a.yev
+import "../std/plugin.yev";
+
+fn greet_main(a: String) -> String { return "greet " + a; }
+fn shout_main(a: String) -> String { return "SHOUT " + a; }
+
+fn main() -> Int {
+    var reg = plugin_registry_new_sandboxed(&["log"], 0);
+    let src = "// @plugin name=greeter version=1.0.0\n// @capability greet\n// @capability shout\n// @permission log\n// @entry-for greet greet_main\n// @entry-for shout shout_main\nfn greet_main(a: String) -> String { return a; }\nfn shout_main(a: String) -> String { return a; }\n";
+    let r = plugin_load(&mut reg, &src);
+    println("load=" + to_string(r.ok));
+    println("entry_greet=" + plugin_entry_for(&reg.plugins[0].manifest, &"greet"));
+    println("entry_shout=" + plugin_entry_for(&reg.plugins[0].manifest, &"shout"));
+    println("reg_fn=" + to_string(plugin_register_handler_fn(&mut reg, &"greet", greet_main)));
+    println("reg_fn_dup=" + to_string(plugin_register_handler_fn(&mut reg, &"greet", greet_main)));
+    println("call1=" + plugin_call_stored(&mut reg, &"greet", &"x").output);
+    println("call2=" + plugin_call_stored(&mut reg, &"greet", &"y").output);
+    println("call_unstored_ok=" + to_string(plugin_call_stored(&mut reg, &"shout", &"z").ok));
+    let plan = plugin_isolation_plan(&reg, &"shout", &["log"]);
+    println("plan_entry=" + plan.entry + " ok=" + to_string(plan.ok));
+    // Upgrade smuggling an ungranted builtin is refused
+    // by the sandbox audit; the old version stays.
+    let bad = "// @plugin name=greeter version=2.0.0\n// @capability greet\n// @permission log\n// @entry greet_main\nfn greet_main(a: String) -> String { let t = read_file(&a); return a; }\n";
+    let up = plugin_upgrade(&mut reg, &bad);
+    println("upgrade_bad_ok=" + to_string(up.ok));
+    println("version_after=" + plugin_version_of(&reg, &"greeter"));
+    // Audit-with-imports: only the allowed path passes.
+    let with_import = "import \"sub/helper.yev\";\nfn e(a: String) -> String { return a; }\n";
+    var allowed: List<String> = ["sub/helper.yev"];
+    var granted: List<String> = ["log"];
+    println("audit_allowed_import=" + to_string(plugin_sandbox_audit_imports(&with_import, &granted, &allowed).ok));
+    println("audit_plain_import=" + to_string(plugin_sandbox_audit(&with_import, &granted).ok));
+    let net_src = "fn e(a: String) -> String { return http_get(&a); }\n";
+    println("audit_http_ungated=" + to_string(plugin_sandbox_audit(&net_src, &granted).ok));
+    return 0;
+}

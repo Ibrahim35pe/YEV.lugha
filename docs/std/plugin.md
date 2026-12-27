@@ -11,6 +11,13 @@ A plugin is a .yev source file whose header comments declare:
 // @capability shout
 // @permission log
 // @entry greet_main
+// @entry-for shout shout_main
+
+`@entry` is the default entry for every capability;
+`@entry-for <capability> <fn>` (closure batch 33) gives
+one capability its own entry function. A plugin may
+omit `@entry` when every capability has an
+`@entry-for`.
 
 Loading parses and validates that manifest against the actual
 source: the entry function must really be declared in the text
@@ -21,18 +28,24 @@ a plugin asking for more than the host allows is refused, with
 the reason. The source is fingerprinted (SHA-256) so the host
 can pin exactly what was loaded.
 
-Honest boundary: YEV has no runtime compiler or sandbox yet, so
-plugin source is not executed by this engine. The host declares
+Runtime isolation (closure batch 27): `yevc plugin-run`
+compiles and executes plugin source in an OS-sandboxed
+child process (see plugin_isolation_plan at the end of
+this file); this engine itself still does not execute
+plugin source in-process. The host declares
 a handler binding per capability (plugin_register_handler) and
 passes the handler function to plugin_call, which enforces
 enabled state, binding presence and the plugin's call quota
-before invoking it. The handler is passed per call rather than
-stored because Stage 0 currently segfaults when a function
-value is extracted from a list element more than once
-(verified with a minimal program); storing handlers in the
-registry waits on that compiler fix. Manifest / capability /
-permission / quota enforcement is real; code isolation is not
-claimed.
+before invoking it. Closure batch 33 adds stored handlers
+(plugin_register_handler_fn + plugin_call_stored): the
+Stage-0 segfault that once forced per-call passing
+still reproduces when a function value is extracted
+out of a list element into a variable (second call
+segfaults, verified batch 33), so the stored handler
+is invoked in place and never extracted. Manifest / capability /
+permission / quota enforcement is real; in-process code
+isolation is not claimed (isolation is the child-process
+runner above).
 
 ## Use
 
@@ -78,6 +91,7 @@ permissions=true
 - `struct PluginManifest`
 - `struct Plugin`
 - `struct PluginHandler`
+- `struct PluginStoredHandler`
 - `struct PluginRegistry`
 - `struct PluginResult`
 - `struct PluginCallResult`
@@ -85,10 +99,12 @@ permissions=true
 - `struct PluginPartial`
 - `struct PluginExpansion`
 - `struct PluginReloadResult`
+- `struct PluginSandboxReport`
+- `struct PluginIsolationPlan`
 
 ## Functions
 
-83 top-level functions. Methods on the types above are documented by their declarations in `std/plugin.yev` and by `yevc doc std/plugin.yev`.
+100 top-level functions. Methods on the types above are documented by their declarations in `std/plugin.yev` and by `yevc doc std/plugin.yev`.
 
 ```text
 fn plugin_copy(s: &String) -> String
@@ -102,6 +118,9 @@ fn plugin_lines(source: &String) -> List<String>
 fn plugin_words(line: &String) -> List<String>
 fn plugin_invalid_manifest(source: &String, error: &String) -> PluginManifest
 fn plugin_parse_manifest(source: &String) -> PluginManifest
+fn plugin_entry_for_cap(pair: &String) -> String
+fn plugin_entry_for_fn(pair: &String) -> String
+fn plugin_entry_for(manifest: &PluginManifest, capability: &String) -> String
 fn plugin_registry_new(allowed_permissions: &List<String>, default_call_limit: Int) -> PluginRegistry
 fn plugin_index_of(reg: &PluginRegistry, name: &String) -> Int
 fn plugin_capability_owner(reg: &PluginRegistry, capability: &String) -> Int
@@ -116,6 +135,9 @@ fn plugin_capabilities(reg: &PluginRegistry) -> List<String>
 fn plugin_calls(reg: &PluginRegistry, name: &String) -> Int
 fn plugin_set_enabled(reg: &mut PluginRegistry, name: &String, enabled: Bool) -> Bool
 fn plugin_unload(reg: &mut PluginRegistry, name: &String) -> Bool
+fn plugin_register_handler_fn(reg: &mut PluginRegistry, capability: &String, handler: fn(String) -> String) -> Bool
+fn plugin_has_stored_handler(reg: &PluginRegistry, capability: &String) -> Bool
+fn plugin_call_stored(reg: &mut PluginRegistry, capability: &String, argument: &String) -> PluginCallResult
 fn plugin_call(reg: &mut PluginRegistry, capability: &String, argument: &String, handler: fn(String) -> String) -> PluginCallResult
 fn plugin_version_parts(version: &String) -> List<Int>
 fn plugin_version_compare(a: &String, b: &String) -> Int
@@ -174,4 +196,15 @@ fn plugin_load_lifecycle(reg: &mut PluginRegistry, source: &String, handler: fn(
 fn plugin_unload_lifecycle(reg: &mut PluginRegistry, name: &String, handler: fn(String) -> String) -> Bool
 fn plugin_reload_file(reg: &mut PluginRegistry, path: &String) -> PluginReloadResult
 fn plugin_fetch_plan(reg: &PluginRegistry) -> List<String>
+fn plugin_sandbox_strip(source: &String) -> String
+fn plugin_sandbox_starts_with(name: &String, prefix: &String) -> Bool
+fn plugin_sandbox_permission_for(name: &String) -> String
+fn plugin_sandbox_has_fstring(source: &String) -> Bool
+fn plugin_sandbox_audit(source: &String, granted: &List<String>) -> PluginSandboxReport
+fn plugin_sandbox_import_path(line: &String) -> String
+fn plugin_sandbox_audit_imports(source: &String, granted: &List<String>, allowed_imports: &List<String>) -> PluginSandboxReport
+fn plugin_registry_new_sandboxed(allowed_permissions: &List<String>, default_call_limit: Int) -> PluginRegistry
+fn plugin_registry_set_sandbox(reg: &mut PluginRegistry, enabled: Bool) -> Unit
+fn plugin_load_sandboxed(reg: &mut PluginRegistry, source: &String) -> PluginResult
+fn plugin_isolation_plan(reg: &PluginRegistry, capability: &String, granted: &List<String>) -> PluginIsolationPlan
 ```

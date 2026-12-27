@@ -1,0 +1,44 @@
+// Closure33-b outside trial: the ch.18 decision/state
+// layer of std/cloud.yev (content-addressed cache
+// key, build-job state machine, CI verdict) and the
+// batch configuration surface. No network: a real
+// endpoint is the caller's (docs/closure33-b.md).
+// Build and run: yevc run examples/closure33_b.yev
+import "../std/cloud.yev";
+
+fn main() -> Int {
+    let digest_a = sha256_hex(&"source-a");
+    let digest_b = sha256_hex(&"source-b");
+    let key1 = cloud_cache_key(&"yevc-1", &"app",
+        &["b.yev", "a.yev"],
+        &[digest_b.slice(0, 64), digest_a.slice(0, 64)]);
+    let key2 = cloud_cache_key(&"yevc-1", &"app",
+        &["a.yev", "b.yev"],
+        &[digest_a.slice(0, 64), digest_b.slice(0, 64)]);
+    println("key_order_invariant="
+        + to_string(key1 == key2 && key1.len() == 64));
+    println("object_path="
+        + cloud_cache_object_path(&"/cache", &key1));
+    var job = cloud_build_job_new(&"app", &key1, 2);
+    println("job_valid="
+        + to_string(cloud_build_job_valid(&job)));
+    println("job_start="
+        + to_string(cloud_build_job_transition(
+            &mut job, CLOUD_JOB_RUNNING)));
+    println("job_fail="
+        + to_string(cloud_build_job_transition(
+            &mut job, CLOUD_JOB_FAILED)));
+    println("job_retryable="
+        + to_string(cloud_build_job_retryable(&job)));
+    println("job_requeue="
+        + to_string(cloud_build_job_transition(
+            &mut job, CLOUD_JOB_QUEUED)));
+    println("ci_verdict=" + cloud_ci_verdict(
+        &[CLOUD_JOB_SUCCEEDED, CLOUD_JOB_FAILED],
+        &[true, false]));
+    var client = cloud_client_new(&"127.0.0.1", 9);
+    cloud_set_batch_parallel(&mut client, 4);
+    println("batch_parallel="
+        + to_string(client.batch_parallel));
+    return 0;
+}

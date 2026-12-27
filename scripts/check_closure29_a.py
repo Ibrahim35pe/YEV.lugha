@@ -1318,7 +1318,20 @@ def frame_headers(data):
         if ver == 0:
             rate //= 4
         br = (BR1 if ver == 3 else BR2)[bri] * 1000
-        fl = (144*br//rate + pad) if ver == 3 else (72*br//rate + pad)
+        if bri == 0:
+            # Free format (closure33-d): frame length
+            # is the distance to the next header.
+            fl = len(data) - pos
+            for cand in range(pos + 8, len(data) - 3):
+                h2 = int.from_bytes(data[cand:cand+4], "big")
+                if (h2 >> 21 == 0x7ff
+                        and ((h2 >> 19) & 3) == ver
+                        and ((h2 >> 12) & 15) == 0
+                        and ((h2 >> 6) & 3) == mode):
+                    fl = cand - pos
+                    break
+        else:
+            fl = (144*br//rate + pad) if ver == 3 else (72*br//rate + pad)
         out.append((pos, fl, ver, prot, mode, ext))
         pos += fl
     return out
@@ -1579,14 +1592,28 @@ def main():
               f"supported={kv.get('supported_decode')})")
     fail_case("garbage", b"not audio at all........", "2")
     fail_case("truncated", mono[:2000])
+    # Superseded by closure33-d: Layer II and
+    # free-format streams now decode. Flipping the
+    # layer bits alone misaligns frame lengths (the
+    # Layer II bitrate table differs), so that stream
+    # still fails closed, now as malformed (2); the
+    # free-format flip decodes to the identical PCM.
     layer2 = bytearray(mono)
     for pos, fl, ver, prot, mode, ext in frame_headers(mono):
         layer2[pos+1] = (layer2[pos+1] & 0xF9) | (2 << 1)
-    fail_case("layer2", bytes(layer2), "3")
+    fail_case("layer2", bytes(layer2), "2")
     freefmt = bytearray(mono)
     for pos, fl, ver, prot, mode, ext in frame_headers(mono):
         freefmt[pos+2] &= 0x0F
-    fail_case("free_format", bytes(freefmt), "3")
+    mp3_case("free_format", bytes(freefmt), exp(
+        version=3, rate=44100, channels=1, frames=22,
+        total=24192, delay=576, padding=1566,
+        granule_rows=44,
+        window_switching=6, block0=38, block1=2,
+        block2=2, block3=2, pcm_frames=24192,
+        peak=26350, rms=12059, trimmed_frames=22050,
+        trimmed_peak=26350, trimmed_rms=12632),
+        {(3, 0): 22}, oracle="none")
     # Reservoir underflow: second frame claims
     # main_data_begin=511, beyond the assembled reservoir.
     under = bytearray(mono)

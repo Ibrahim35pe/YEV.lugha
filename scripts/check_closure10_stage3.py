@@ -661,10 +661,12 @@ def check_audio(exe, tmp):
               and d[8] == "0",
               f"audio: {name} decision layer",
               str(d))
+    # Superseded by closure33-d: Layer II decodes here.
     out = parse_kv(run(exe, "inspect", str(tmp / "tone.mp2")))
-    check(out["decision"][1] == "false"
-          and out["decision"][8] == "3",
-          "audio: MP2 named unsupported variant",
+    check(out["decision"][1] == "true"
+          and out["decision"][2] == "true"
+          and out["decision"][8] == "0",
+          "audio: MP2 Layer II supported variant",
           str(out["decision"]))
     mp3 = (tmp / "tone.mp3").read_bytes()
     (tmp / "trunc.mp3").write_bytes(mp3[:len(mp3) // 2])

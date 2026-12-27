@@ -20,7 +20,11 @@ Blackman windowed-sinc anti-aliased resampling, G.711
 mu-law/A-law, Standard MIDI File read/write and MFCCs. There
 is no audio device here: playback/recording/sessions/routing
 are a platform backend's job (session policy model:
-std/media_session.yev); no MP3/AAC/FLAC codec. This layer
+std/media_session.yev). Codecs: FLAC encode/decode,
+AAC-LC decode (ADTS/ADIF/MP4), MPEG audio Layer
+I/II/III decode including free-format streams and
+CRC verification (audio_mpeg_info reports layer,
+free-format and CRC-protected frames). This layer
 makes and inspects the samples. (std/media.yev has a broader
 media toolkit; this package is the focused audio one.)
 

@@ -737,7 +737,12 @@ class MtlsH2Server(threading.Thread):
         conn.sendall(h2_frame(b"", 0x4, 0x0, 0))
         streams = []
         deadline = time.time() + 15
-        while len(streams) < 3 and time.time() < deadline:
+        # Closure33-b: batch heads all open before any
+        # body is fed (interleaved DATA), so wait for
+        # the POST DATA as well as the three HEADERS.
+        while (len(streams) < 3
+               or not self.data_streams) \
+                and time.time() < deadline:
             while len(buf) < 9:
                 chunk = conn.recv(65536)
                 if not chunk:
